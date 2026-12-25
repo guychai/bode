@@ -1,0 +1,237 @@
+#!/usr/bin/env node
+// test262 runner for bode.
+//
+//   node tools/test262.mjs [paths...] [--jobs N] [--timeout MS] [--bin ./bode]
+//                          [--save] [--compare] [--verbose] [--failures]
+//
+// paths are relative to third_party/test262/test (default: built-ins language annexB).
+// --save     writes tests/test262/passing.txt and tests/test262/summary.md
+// --compare  reports tests that passed in tests/test262/passing.txt but fail now
+// --failures prints each failing test with the first line of its output
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const T262 = path.join(ROOT, "third_party/test262");
+const TEST_DIR = path.join(T262, "test");
+const HARNESS = path.join(T262, "harness");
+const OUT_DIR = path.join(ROOT, "tests/test262");
+
+// Features we deliberately skip (host- or proposal-specific, not planned soon).
+const SKIP_FEATURES = new Set([
+  "Atomics", "SharedArrayBuffer", "Atomics.waitAsync", "Atomics.pause", "Temporal", "Intl",
+  "tail-call-optimization", "IsHTMLDDA", "cross-realm", "host-gc-required",
+  "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm", "import-defer", "source-phase-imports",
+  "source-phase-imports-module-source", "explicit-resource-management", "decorators",
+  "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",
+  "json-parse-with-source", "immutable-arraybuffer", "nonextensible-applies-to-private",
+  "upsert", "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
+]);
+
+function parseArgs(argv) {
+  const o = { paths: [], jobs: os.cpus().length, timeout: 10000, bin: path.join(ROOT, "bode"),
+    save: false, compare: false, verbose: false, failures: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--jobs" || a === "-j") o.jobs = +argv[++i];
+    else if (a === "--timeout") o.timeout = +argv[++i];
+    else if (a === "--bin") o.bin = path.resolve(argv[++i]);
+    else if (a === "--save") o.save = true;
+    else if (a === "--compare") o.compare = true;
+    else if (a === "--verbose" || a === "-v") o.verbose = true;
+    else if (a === "--failures") o.failures = true;
+    else o.paths.push(a.replace(/^third_party\/test262\/test\//, "").replace(/^test\//, ""));
+  }
+  if (o.paths.length === 0) o.paths = ["built-ins", "language", "annexB"];
+  return o;
+}
+
+function walk(p, out) {
+  const full = path.join(TEST_DIR, p);
+  const st = fs.statSync(full);
+  if (st.isDirectory()) {
+    for (const e of fs.readdirSync(full).sort()) walk(path.join(p, e), out);
+  } else if (p.endsWith(".js") && !p.includes("_FIXTURE")) {
+    out.push(p);
+  }
+}
+
+function yamlList(meta, key) {
+  const inline = meta.match(new RegExp(`^${key}:\\s*\\[([^\\]]*)\\]`, "m"));
+  if (inline) return inline[1].split(",").map(s => s.trim()).filter(Boolean);
+  const block = meta.match(new RegExp(`^${key}:\\s*\\n((?:\\s+-.*\\n?)+)`, "m"));
+  if (block) return block[1].split("\n").map(s => s.replace(/^\s*-\s*/, "").trim()).filter(Boolean);
+  return [];
+}
+
+function parseMeta(src) {
+  const m = src.match(/\/\*---([\s\S]*?)---\*\//);
+  const meta = m ? m[1] : "";
+  const neg = meta.match(/^negative:\s*\n\s+phase:\s*(\S+)\s*\n\s+type:\s*(\S+)/m)
+    || meta.match(/^negative:\s*\n\s+type:\s*(\S+)\s*\n\s+phase:\s*(\S+)/m);
+  let negative = null;
+  if (neg) {
+    negative = /phase:\s*\S+\s*\n\s+type/.test(neg[0])
+      ? { phase: neg[1], type: neg[2] } : { phase: neg[2], type: neg[1] };
+  }
+  return {
+    includes: yamlList(meta, "includes"),
+    flags: yamlList(meta, "flags"),
+    features: yamlList(meta, "features"),
+    negative,
+  };
+}
+
+const harnessCache = new Map();
+function harness(name) {
+  if (!harnessCache.has(name)) harnessCache.set(name, fs.readFileSync(path.join(HARNESS, name), "utf8"));
+  return harnessCache.get(name);
+}
+
+function runOne(bin, file, args, timeout) {
+  return new Promise(resolve => {
+    const child = spawn(bin, [...args, file], { stdio: ["ignore", "pipe", "pipe"] });
+    let out = "", err = "", done = false;
+    const timer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, timeout);
+    child.stdout.on("data", d => { if (out.length < 65536) out += d; });
+    child.stderr.on("data", d => { if (err.length < 65536) err += d; });
+    child.on("close", (code, signal) => {
+      done = true;
+      clearTimeout(timer);
+      resolve({ code, signal, out, err });
+    });
+    child.on("error", e => { done = true; clearTimeout(timer); resolve({ code: -1, signal: null, out, err: String(e) }); });
+  });
+}
+
+function judge(meta, r) {
+  const output = r.out + r.err;
+  if (r.signal === "SIGKILL") return { ok: false, why: "timeout" };
+  if (r.signal) return { ok: false, why: `crash (${r.signal})` };
+  if (meta.negative) {
+    const { phase, type } = meta.negative;
+    if (r.code === 0) return { ok: false, why: `expected ${phase} ${type}, but ran to completion` };
+    if (phase === "parse") {
+      if (/Uncaught /.test(output)) return { ok: false, why: `expected early ${type}, got runtime: ${firstLine(output)}` };
+      return output.includes(type) ? { ok: true } : { ok: false, why: `expected ${type}: ${firstLine(output)}` };
+    }
+    return output.includes(`Uncaught ${type}`) || (phase === "resolution" && output.includes(type))
+      ? { ok: true } : { ok: false, why: `expected ${type}: ${firstLine(output)}` };
+  }
+  if (meta.flags.includes("async")) {
+    if (output.includes("Test262:AsyncTestComplete")) return { ok: true };
+    return { ok: false, why: firstLine(output) || "async test did not complete" };
+  }
+  if (r.code !== 0) return { ok: false, why: firstLine(output) || `exit ${r.code}` };
+  return { ok: true };
+}
+
+function firstLine(s) {
+  const l = s.split("\n").find(x => x.trim()) || "";
+  return l.length > 200 ? l.slice(0, 200) + "…" : l;
+}
+
+async function main() {
+  const o = parseArgs(process.argv.slice(2));
+  if (!fs.existsSync(o.bin)) { console.error(`missing ${o.bin}; run 'blood build' first`); process.exit(2); }
+  const files = [];
+  for (const p of o.paths) walk(p, files);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bode262-"));
+  const results = new Map(); // test path -> {status, why}
+  let next = 0, finished = 0;
+  const start = Date.now();
+
+  async function work(wid) {
+    while (next < files.length) {
+      const rel = files[next++];
+      const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
+      const meta = parseMeta(src);
+      const skipped = meta.features.find(f => SKIP_FEATURES.has(f));
+      if (skipped) { results.set(rel, { status: "skip", why: skipped }); finished++; continue; }
+      const raw = meta.flags.includes("raw");
+      const isModule = meta.flags.includes("module");
+      let prelude = "";
+      if (!raw) {
+        const inc = ["assert.js", "sta.js"];
+        if (meta.flags.includes("async")) inc.push("doneprintHandle.js");
+        for (const i of meta.includes) if (!inc.includes(i)) inc.push(i);
+        prelude = inc.map(harness).join("\n") + "\n";
+      }
+      const variants = [];
+      if (isModule || raw) variants.push(false);
+      else if (meta.flags.includes("onlyStrict")) variants.push(true);
+      else if (meta.flags.includes("noStrict")) variants.push(false);
+      else variants.push(false, true);
+      let verdict = { ok: true };
+      for (const strict of variants) {
+        const body = (strict ? '"use strict";\n' : "") + prelude + src;
+        const file = path.join(tmp, `w${wid}.js`);
+        fs.writeFileSync(file, body);
+        const r = await runOne(o.bin, file, isModule ? ["--module"] : [], o.timeout);
+        const v = judge(meta, r);
+        if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }
+      }
+      results.set(rel, { status: verdict.ok ? "pass" : "fail", why: verdict.why });
+      finished++;
+      if (o.verbose) console.log(`${verdict.ok ? "PASS" : "FAIL"} ${rel}${verdict.ok ? "" : "  " + verdict.why}`);
+      else if (process.stderr.isTTY && finished % 200 === 0) process.stderr.write(`\r${finished}/${files.length}`);
+    }
+  }
+  await Promise.all(Array.from({ length: o.jobs }, (_, i) => work(i)));
+  if (process.stderr.isTTY) process.stderr.write("\r");
+  fs.rmSync(tmp, { recursive: true, force: true });
+
+  // summary by directory (two levels: e.g. built-ins/Array)
+  const groups = new Map();
+  let pass = 0, fail = 0, skip = 0;
+  for (const [rel, r] of results) {
+    const key = rel.split("/").slice(0, 2).join("/");
+    if (!groups.has(key)) groups.set(key, { pass: 0, fail: 0, skip: 0 });
+    groups.get(key)[r.status]++;
+    if (r.status === "pass") pass++; else if (r.status === "fail") fail++; else skip++;
+  }
+  const pct = (p, t) => t ? (100 * p / t).toFixed(1) : "0.0";
+  const lines = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, g]) => `| ${k} | ${g.pass} | ${g.pass + g.fail} | ${pct(g.pass, g.pass + g.fail)}% | ${g.skip} |`);
+  const total = pass + fail;
+  const secs = ((Date.now() - start) / 1000).toFixed(1);
+
+  if (o.failures) {
+    for (const [rel, r] of [...results].sort()) if (r.status === "fail") console.log(`FAIL ${rel}  ${r.why}`);
+  }
+  if (!o.verbose && groups.size <= 60) {
+    for (const [k, g] of [...groups].sort()) console.log(`${k.padEnd(48)} ${String(g.pass).padStart(6)} / ${String(g.pass + g.fail).padEnd(6)} ${pct(g.pass, g.pass + g.fail).padStart(5)}%`);
+  }
+  console.log(`\npassed ${pass} / ${total} (${pct(pass, total)}%), skipped ${skip}, in ${secs}s`);
+
+  const passingFile = path.join(OUT_DIR, "passing.txt");
+  if (o.compare && fs.existsSync(passingFile)) {
+    const before = fs.readFileSync(passingFile, "utf8").split("\n").filter(Boolean);
+    const regressions = before.filter(t => results.has(t) && results.get(t).status === "fail");
+    if (regressions.length) {
+      console.log(`\n${regressions.length} regression(s):`);
+      for (const t of regressions) console.log(`  ${t}  ${results.get(t).why}`);
+      process.exitCode = 1;
+    } else {
+      console.log("no regressions against tests/test262/passing.txt");
+    }
+  }
+  if (o.save) {
+    fs.mkdirSync(OUT_DIR, { recursive: true });
+    const passing = [...results].filter(([, r]) => r.status === "pass").map(([t]) => t).sort();
+    fs.writeFileSync(passingFile, passing.join("\n") + "\n");
+    const md = [
+      "# test262 results", "",
+      `Generated by \`node tools/test262.mjs --save\` (${o.paths.join(", ")}).`, "",
+      `**${pass} / ${total} passing (${pct(pass, total)}%)**, ${skip} skipped by feature.`, "",
+      "| directory | pass | run | % | skipped |", "|---|---:|---:|---:|---:|", ...lines, "",
+    ].join("\n");
+    fs.writeFileSync(path.join(OUT_DIR, "summary.md"), md);
+    console.log(`wrote ${path.relative(ROOT, passingFile)} and summary.md`);
+  }
+}
+
+main();
