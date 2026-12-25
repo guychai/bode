@@ -32,9 +32,9 @@ const SKIP_FEATURES = new Set([
   "tail-call-optimization", "IsHTMLDDA", "host-gc-required",
   "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm",  
   "source-phase-imports-module-source", "decorators",
-  "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",
-  "json-parse-with-source", "immutable-arraybuffer", "nonextensible-applies-to-private",
-  "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
+  "import-text", "import-bytes", "legacy-regexp", "Math.sumPrecise",
+  "immutable-arraybuffer", "nonextensible-applies-to-private",
+  "joint-iteration", "await-dictionary", "canonical-tz",
 ]);
 
 // What intl402 is about.

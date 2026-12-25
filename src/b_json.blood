@@ -1,10 +1,15 @@
-/// JSON.parse and JSON.stringify.
+/// JSON.parse, JSON.stringify and JSON.rawJSON.
 namespace bode
+
+/// What JSON.rawJSON() returns: an object that is written as the text in it.
+pub const CLASS_RAW_JSON: u8 = 23
 
 pub fn Vm.install_json(mut vm: Vm) {
     let j = vm.new_object()
     let _ = vm.def_method(j, "parse", 2, N_JSON + 0)
     let _ = vm.def_method(j, "stringify", 3, N_JSON + 1)
+    let _ = vm.def_method(j, "rawJSON", 1, N_JSON + 2)
+    let _ = vm.def_method(j, "isRawJSON", 1, N_JSON + 3)
     vm.put(j, .Sym(SYM_TO_STRING_TAG), vm.str_value("JSON"), F_CONFIGURABLE)
     let g = vm.global
     vm.def_value(g, "JSON", .Obj(j), F_HIDDEN)
@@ -26,9 +31,32 @@ pub fn Vm.native_json(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
             let root = vm.new_object()
             vm.handles.push(.Obj(root))
             vm.put(root, .Atom(A_EMPTY), v, F_DEFAULT)
-            vm.json_internalize(root, .Atom(A_EMPTY), a1)?
+            p.pos = 0
+            let record = vm.json_record(mut p, v)?
+            vm.handles.push(record)
+            vm.json_internalize(root, .Atom(A_EMPTY), a1, record)?
         },
         1 => vm.json_stringify(a0, a1, vm.arg(base, argc, 2))?,
+        2 => {
+            let s = vm.to_string(a0)?
+            let u = vm.units(s)
+            let n = u.len()
+            let p = JsonParser { u, pos: 0 }
+            if n > 0 {
+                let c = p.u[0]
+                if c == 9 || c == 10 || c == 13 || c == 32 || c == 91 || c == 123 { fail vm.json_err(p) }
+                let z = p.u[n - 1]
+                if z == 9 || z == 10 || z == 13 || z == 32 { fail vm.throw_syntax("Invalid value for JSON.rawJSON") }
+            }
+            let r = try vm.json_parse_text(mut p)
+            if r is .Err(_) { fail vm.throw_syntax("Invalid value for JSON.rawJSON") }
+            let o = vm.alloc(Kind.Ordinary, .Null, CLASS_RAW_JSON)
+            let k = vm.intern_str("rawJSON")
+            vm.put(o, .Atom(k), .Str(s), F_ENUMERABLE)
+            let _ = vm.prevent_extensions(o)?
+            .Obj(o)
+        },
+        3 => .Bool(a0 is .Obj(o) && vm.objs[o.to_u64()].class == CLASS_RAW_JSON),
         _ => fail vm.throw_type("unknown JSON native"),
     }
 }
@@ -246,16 +274,85 @@ priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { 
     out
 }
 
-/// InternalizeJSONProperty(holder, name, reviver)
-priv fn Vm.json_internalize(mut vm: Vm, holder: u32, name: PropKey, reviver: Value) -> Value needs { Io } fails { Throw } {
+/// Where the values of a text came from, for the third argument of a reviver: an array of the value, its source when it
+/// is a primitive, and the records of its elements (an array) or properties (an object). `v` is what the text gave.
+priv fn Vm.json_record(mut vm: Vm, mut p: JsonParser, v: Value) -> Value needs { Io } fails { Throw } {
+    p.ws()
+    let c = p.peek()
+    if c == 123 {
+        p.pos += 1
+        let kids = vm.alloc(Kind.Ordinary, .Null, CLASS_OBJECT)
+        p.ws()
+        if p.peek() == 125 { p.pos += 1 } else {
+            while true {
+                p.ws()
+                let ku = vm.json_string_units(mut p)?
+                let a = vm.intern(ku)
+                let k = vm.key_of_atom(a)
+                p.ws()
+                p.pos += 1
+                // (of a name that is there twice, the last one counts)
+                let of = Value.Empty
+                if v is .Obj(o) { of = vm.own_value(o, k) }
+                let r = vm.json_record(mut p, of)?
+                let pi = vm.find_prop(kids, k)
+                if pi == NONE { vm.push_prop(kids, Prop { key: k, value: r, setter: NONE, flags: F_DEFAULT }) } else { vm.objs[kids.to_u64()].props[pi.to_u64()].value = r }
+                p.ws()
+                p.pos += 1
+                if p.u[p.pos - 1] == 125 { break }
+            }
+        }
+        return .Obj(vm.new_array([v, .Undef, .Obj(kids)]))
+    }
+    if c == 91 {
+        p.pos += 1
+        let kids: Vec<Value> = []
+        p.ws()
+        if p.peek() == 93 { p.pos += 1 } else {
+            while true {
+                let of = Value.Empty
+                if v is .Obj(o) && vm.is_array(o) && kids.len() < vm.dense_len(o) { of = vm.dense_get(o, kids.len()) }
+                let r = vm.json_record(mut p, of)?
+                kids.push(r)
+                p.ws()
+                p.pos += 1
+                if p.u[p.pos - 1] == 93 { break }
+            }
+        }
+        let list = vm.new_array(move kids)
+        return .Obj(vm.new_array([v, .Undef, .Obj(list)]))
+    }
+    let start = p.pos
+    let _ = vm.json_value(mut p, 0)?
+    let text = p.u[start..p.pos].to_vec()
+    let source = vm.new_str(move text)
+    .Obj(vm.new_array([v, source, .Undef]))
+}
+
+/// Value of the own data property `k`, or Empty.
+priv fn Vm.own_value(vm: Vm, o: u32, k: PropKey) -> Value {
+    let pi = vm.find_prop(o, k)
+    if pi == NONE { .Empty } else { vm.objs[o.to_u64()].props[pi.to_u64()].value }
+}
+
+/// InternalizeJSONProperty(holder, name, reviver, parse record)
+priv fn Vm.json_internalize(mut vm: Vm, holder: u32, name: PropKey, reviver: Value, record: Value) -> Value needs { Io } fails { Throw } {
     let val = vm.get(holder, name)?
+    // the record only counts while the value is the one that was parsed
+    let source = Value.Undef
+    let kids = Value.Undef
+    if record is .Obj(r) && vm.same_value(vm.dense_get(r, 0), val) {
+        source = vm.dense_get(r, 1)
+        kids = vm.dense_get(r, 2)
+    }
     if val is .Obj(o) {
         vm.handles.push(val)
         if vm.is_array_value(val)? {
             let len = vm.length_of(o)?
             for i in 0..len {
                 let k = vm.index_key(i)
-                let ne = vm.json_internalize(o, k, reviver)?
+                let kid = if kids is .Obj(ko) && vm.is_array(ko) && i < vm.dense_len(ko) { vm.dense_get(ko, i) } else { Value.Undef }
+                let ne = vm.json_internalize(o, k, reviver, kid)?
                 if ne is .Undef { let _ = vm.delete_prop_any(o, k)? } else { let _ = vm.create_data_prop(o, k, ne)? }
             }
         } else {
@@ -268,13 +365,16 @@ priv fn Vm.json_internalize(mut vm: Vm, holder: u32, name: PropKey, reviver: Val
                 if desc.enumerable { keys.push(k) }
             }
             for k in keys {
-                let ne = vm.json_internalize(o, k, reviver)?
+                let kid = if kids is .Obj(ko) { vm.own_value(ko, k) } else { Value.Undef }
+                let ne = vm.json_internalize(o, k, reviver, kid)?
                 if ne is .Undef { let _ = vm.delete_prop_any(o, k)? } else { let _ = vm.create_data_prop(o, k, ne)? }
             }
         }
     }
     let nv = vm.key_to_value(name)
-    vm.call(reviver, .Obj(holder), [nv, val])?
+    let context = vm.new_object()
+    if !(source is .Undef) && !(val is .Obj(_)) { let k = vm.intern_str("source"); vm.put(context, .Atom(k), source, F_DEFAULT) }
+    vm.call(reviver, .Obj(holder), [nv, val, .Obj(context)])?
 }
 
 /// [[Delete]] including Proxy.
@@ -367,6 +467,11 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
     }
     if value is .Obj(vo) {
         let c = vm.objs[vo.to_u64()].class
+        if c == CLASS_RAW_JSON {
+            let k = vm.intern_str("rawJSON")
+            if vm.get(vo, .Atom(k))? is .Str(s) { for u in vm.chars(s) { st.out.push(u) } }
+            return true
+        }
         if vm.objs[vo.to_u64()].kind is .Primitive(pv) {
             if c == CLASS_NUMBER { value = .Num(vm.to_number(value)?) }
             else if c == CLASS_STRING { value = .Str(vm.to_string(value)?) }
