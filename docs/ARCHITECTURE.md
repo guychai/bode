@@ -283,7 +283,8 @@ In `lib/internal`, on top of the records above:
   socket gives the handle back.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
-- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL: there is cryptography, but no TLS yet.
+- `lib/https.js` is the same over `node:tls`: a server, an agent that keeps sessions, and tunnels through a proxy (`CONNECT`).
+  `fetch` and `WebSocket` use it for `https:` and `wss:`.
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
 
@@ -361,6 +362,57 @@ Node's tests find out whether there is cryptography.
 - To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
   tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
   most of the code in `lib/internal/crypto` that looks odd is there for one of those.
+
+## TLS
+
+**Like the cryptography below it, this is a new implementation that nobody has audited. Do not protect anything
+with it that matters.** It speaks TLS 1.3 and 1.2 as client and server, and 1.0 and 1.1 only where a program asks
+for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
+
+| File | Contents |
+|---|---|
+| `src/tls_record.blood` | Protection of records: AES-GCM, ChaCha20-Poly1305, AES-CBC with HMAC; the PRF of TLS 1.2 and `HKDF-Expand-Label` |
+| `src/node_tls.blood` | The binding (`sys` ids 400 to 439). One call seals or opens as much as there is; keys of a direction are kept by number, with their record counter |
+| `lib/internal/tls/engine.js` | `Connection`: one side as a machine that is given bytes and gives bytes. Records, alerts, key changes, renegotiation |
+| `lib/internal/tls/client.js`, `server.js` | The handshakes, as generators that ask for one message at a time |
+| `lib/internal/tls/peer.js`, `verify.js`, `roots.js` | Certificates and signatures of the other side; chains, name constraints, revocation lists; the trusted roots |
+| `lib/internal/tls/context.js`, `session.js`, `ciphers.js`, `groups.js`, `schemes.js` | `SecureContext`, sessions and tickets, and what can be negotiated |
+| `lib/internal/tls/wrap.js` | `TLSWrap`, the handle: a `Connection` between a socket and the stream below it |
+| `lib/internal/tls/socket.js`, `common.js` | `TLSSocket`, `Server`, `connect()`, `createSecureContext()` |
+| `lib/internal/js_stream_socket.js` | A socket over any Duplex, so that TLS can run over it, or over other TLS |
+
+- **`Connection` knows nothing of sockets**: `feed()` and `read()`, `write()` and `takeOutput()`, and hooks for what a
+  program may decide (certificate, ALPN, PSK, sessions). Other protocols can use it as it is.
+- **Order**. A handshake asks for the types of message that may come next, and anything else ends the
+  connection. Keys only change when no part of a message is left over. The first error is final: it is told to
+  the other side, the keys are wiped, and nothing is read or written any more.
+- **Always checked**: CertificateVerify or the signed key exchange, Finished and PSK binders (compared in constant
+  time), the marks of a downgrade in the server's random, TLS_FALLBACK_SCSV, extensions nobody asked for, shares
+  that are not on the curve or lead to a secret of zero. A client insists on secure renegotiation.
+  Limits exist for the size of messages and chains, and for empty records, warnings and key updates in a row.
+- **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
+  branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
+  decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
+  JavaScript, where nothing promises constant time: prefer the defaults, which are ECDHE with an AEAD.
+- **Verification follows OpenSSL**, in the order of its checks and in which error is reported when there are
+  several. As in Node the engine finishes a handshake with a certificate it does not trust, and notes why;
+  `socket.js` then ends the connection unless `rejectUnauthorized` is false.
+- **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
+  `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
+  `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
+  on a system without such a file nothing is trusted until `ca` is given.
+- **Sessions** are bound to the name of the server on the client's side, and to the name and
+  `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
+- **Everything runs on the main thread**, so handshakes with large RSA keys hold up other connections.
+- **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
+  event loop and not from within the read; a write is reported done before the next read; ticks do not run
+  between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
+- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, engines, `openssl.cnf`, Node's
+  blocklist of public keys, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
+- To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
+  the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
+  message dropped, doubled, swapped, renamed, cut and with bits flipped, once with and once without a transcript that
+  agrees with the change. Broken chains are best compared with what Node says about them.
 
 ## Node modules: zlib, dgram, readline, repl
 

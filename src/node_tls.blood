@@ -1,0 +1,95 @@
+/// The binding of node:tls: records and key derivation (tls_record.blood). Everything else is in lib/internal/tls/.
+///
+///     tlsRecord(op, ...)  0 new(kind, key, iv, MAC key, hash, encrypt-then-MAC, version): a slot, or -1
+///                         1 seal(slot, type, data, longest fragment): the records as one ArrayBuffer
+///                         2 open(slot, record): the contents, or a negated RE_* number
+///                         3 free(slot)
+///                         4 how many records went through (slot)
+///     tlsPrf(hash, secret, label and seed, length)
+///     tlsExpand(hash, secret, label, context, length): HKDF-Expand-Label
+///     tlsPremaster(decrypted block, version, random): the premaster secret of RSA key exchange
+namespace bode
+
+pub struct TlsState { keys: Vec<RecordKeys> = [], free: Vec<u64> = [] }
+
+pub fn Vm.sys_tls(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let id = (vm.int_arg(base, argc, 0) & 255).to_u8()
+    match k {
+        400 => vm.tls_record(base, argc),
+        401 => {
+            let secret = vm.bytes_arg(vm.arg(base, argc, 1))
+            let out = tls_prf(id, secret, vm.bytes_arg(vm.arg(base, argc, 2)), vm.int_arg(base, argc, 3).to_u64())
+            wipe(mut secret)
+            vm.buffer_from(move out)
+        },
+        402 => {
+            let secret = vm.bytes_arg(vm.arg(base, argc, 1))
+            let out = tls_expand_label(id, secret, vm.bytes_arg(vm.arg(base, argc, 2)), vm.bytes_arg(vm.arg(base, argc, 3)), vm.int_arg(base, argc, 4).to_u64())
+            wipe(mut secret)
+            vm.buffer_from(move out)
+        },
+        403 => {
+            let em = vm.bytes_arg(vm.arg(base, argc, 0))
+            let out = tls_premaster(em, vm.int_arg(base, argc, 1).to_u64(), vm.bytes_arg(vm.arg(base, argc, 2)))
+            wipe(mut em)
+            vm.buffer_from(move out)
+        },
+        _ => .Undef,
+    }
+}
+
+priv fn Vm.tls_record(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc } {
+    let op = vm.int_arg(base, argc, 0)
+    if op == 0 {
+        let key = vm.bytes_arg(vm.arg(base, argc, 2))
+        let iv = vm.bytes_arg(vm.arg(base, argc, 3))
+        let mac = vm.bytes_arg(vm.arg(base, argc, 4))
+        let r = RecordKeys.new((vm.int_arg(base, argc, 1) & 255).to_u8(), key, iv, mac, (vm.int_arg(base, argc, 5) & 255).to_u8(), vm.int_arg(base, argc, 6) != 0, vm.int_arg(base, argc, 7).to_u64())
+        wipe(mut key)
+        wipe(mut mac)
+        let .Some(keys) = move r else { return vm.num(-1) }
+        let n = vm.node.tls.free.len()
+        if n > 0 {
+            let i = vm.node.tls.free[n - 1]
+            vm.node.tls.free.truncate(n - 1)
+            vm.node.tls.keys[i] = keys
+            return .Num(i.to_f64())
+        }
+        vm.node.tls.keys.push(keys)
+        return .Num((vm.node.tls.keys.len() - 1).to_f64())
+    }
+    let slot = vm.int_arg(base, argc, 1)
+    if slot < 0 || slot.to_u64() >= vm.node.tls.keys.len() { return vm.num(-1) }
+    let i = slot.to_u64()
+    if op == 3 {
+        // version 0 marks a free slot: freed twice, it would go to two connections
+        if vm.node.tls.keys[i].version == 0 { return .Undef }
+        vm.node.tls.keys[i].wipe()
+        vm.node.tls.keys[i].version = 0
+        vm.node.tls.free.push(i)
+        return .Undef
+    }
+    if op == 4 { return .Num(vm.node.tls.keys[i].seq.to_f64()) }
+    let data = vm.arg(base, argc, if op == 1 { 3 } else { 2 })
+    let .Some((b, off, len)) = vm.view_span(data) else { return vm.num(-1) }
+    let out: Vec<u8> = []
+    if op == 1 {
+        let kind = (vm.int_arg(base, argc, 2) & 255).to_u8()
+        let most = std.num.max(std.num.min(vm.int_arg(base, argc, 4), 16384), 1).to_u64()
+        out = Vec.with_capacity(len + (len / most + 1) * 100)
+        let at: u64 = 0
+        // TLS 1.0 takes its next vector from the last block sent: the first byte goes alone, so that nobody can choose what follows it
+        let first: u64 = if kind == 23 && len > 1 && vm.node.tls.keys[i].version == 0x301 { 1 } else { most }
+        while at < len || len == 0 {
+            let end = std.num.min(len, at + (if at == 0 { first } else { most }))
+            if !vm.node.tls.keys[i].seal(kind, vm.bufs.data[b.to_u64()].view_of()[off + at..off + end], mut out) { return vm.num(-1) }
+            at = end
+            if len == 0 { break }
+        }
+        return vm.buffer_from(move out)
+    }
+    out = Vec.with_capacity(len + 16)
+    let e = vm.node.tls.keys[i].open(vm.bufs.data[b.to_u64()].view_of()[off..off + len], mut out)
+    if e != 0 { return vm.num(-(e.to_i64())) }
+    vm.buffer_from(move out)
+}

@@ -103,7 +103,7 @@ function run(file, slot) {
     const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     running.add(child);
     let out = '', err = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, o.timeout);
+    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, file.startsWith('wpt/') ? Math.max(o.timeout, 240000) : o.timeout); // those are hundreds of tests each
     child.stdout.on('data', (d) => { if (out.length < 65536) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     child.on('exit', () => setTimeout(() => { killGroup(child); child.stdout.destroy(); child.stderr.destroy(); }, 200).unref());
