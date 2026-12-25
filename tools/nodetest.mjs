@@ -7,7 +7,7 @@
 // --rerun runs only the tests that failed in FILE (written by --out) and updates it.
 //
 // A name is a suite ("es-module"), a file, or the start of a test name after "test-" ("fs-read").
-// Default: the parallel, sequential and es-module suites.
+// Default: the parallel, sequential, es-module and test-runner suites.
 //
 // A test passes when it exits with code 0. Two kinds are not counted as passing:
 //   skipped by us      it tests Node's private internals rather than its behaviour (see `notApplicable`)
@@ -23,7 +23,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
 const TEST = path.join(NODE_DIR, 'test');
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module'];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner'];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
