@@ -287,6 +287,21 @@ In `lib/internal`, on top of the records above:
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
 
+## Workers
+
+A worker thread is a process of its own (`bode --bode-worker`), because the engine has one heap per process.
+`lib/internal/worker.js` starts it with a socket as descriptor 3, which carries control messages: the script,
+standard streams, errors, requests, the exit code. It dies with its parent.
+
+- **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
+  transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
+  one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
+- **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
+- **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and a thread costs a
+  process start. `terminate()` is SIGKILL.
+- **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
+  thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
+
 ## Cryptography
 
 **This is a new implementation that nobody has audited. It has been tested, which is not the same. Do not
@@ -359,6 +374,10 @@ Node's tests find out whether there is cryptography.
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
   - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
     `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+  - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
+    `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
+    that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
+    `lib/internal/vfs/providers/zip.js` mounts an archive.
 - **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
   `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
   wait in `queue` until poll reports room.
