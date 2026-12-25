@@ -5,6 +5,9 @@ tag=v26.15.1
 cd "$(dirname "$0")/../third_party"
 if [ -d node ]; then echo "third_party/node already exists"; exit 0; fi
 git clone -q --depth 1 --filter=blob:none --sparse --branch "$tag" https://github.com/nodejs/node.git node
-git -C node sparse-checkout set --no-cone '/*' '!/*/' '/test/' '/tools/pseudo-tty.py' \
-  '/src/node.h' '/src/node_version.h' '/src/node_api*' '/src/js_native_api*' '/deps/uv/include/' '/deps/v8/include/'
+# besides the tests themselves: files that some of them read, and the headers addons are compiled with
+git -C node sparse-checkout set --no-cone '/*' '!/*/' '/test/' '/benchmark/' '/doc/api/' '/doc/changelogs/' '/doc/node.1' \
+  '/doc/contributing/internal-api.md' '/tools/pseudo-tty.py' '/tools/test.py' '/tools/utils.py' '/tools/icu/' \
+  '/deps/acorn/' '/deps/corepack/' '/deps/npm/package.json' '/deps/uv/include/' '/deps/v8/include/' \
+  '/src/node.h' '/src/node_version.h' '/src/node_options.cc' '/src/node_api*' '/src/js_native_api*'
 echo "fetched Node $tag tests"
