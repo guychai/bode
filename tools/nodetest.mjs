@@ -25,7 +25,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events'];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report'];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);

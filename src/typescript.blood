@@ -1,0 +1,896 @@
+/// TypeScript in the parser, for running .ts files: `Parser.ts` makes the grammar accept types, and
+/// what has to go for the text to be JavaScript is noted in `ts_blank` and `ts_put`. The tree of such
+/// a parse is not used; the stripped text is compiled like any other source. Lines and columns stay
+/// as they are because every removed character leaves a space.
+///
+/// Only syntax that can be erased is accepted. Enums, namespaces with values, parameter properties
+/// and the like need code to be generated for them; they are errors that start with TS_UNSUPPORTED.
+namespace bode
+
+priv const TS_DECLARE: u8 = 1
+priv const TS_ABSTRACT: u8 = 2
+pub const TS_UNSUPPORTED: str = "\u{1}"
+
+/// The state of the parser, to try one reading and go back.
+priv struct TsMark {
+    pos: u64
+    tok: Token
+    prev_end: u32
+    nodes: u64
+    lists: u64
+    funcs: u64
+    classes: u64
+    scratch: u64
+    rest_comma: u64
+    blank: u64
+    put: u64
+    strict: bool
+    in_function: bool
+    in_async: bool
+    in_generator: bool
+    in_class_field: bool
+    in_static_block: bool
+    no_arguments: bool
+    cur_func: u32
+    loop_depth: u32
+    switch_depth: u32
+    labels: Vec<u32>
+}
+
+priv fn Parser.ts_mark(p: Parser) -> TsMark {
+    TsMark {
+        pos: p.l.pos, tok: p.tok, prev_end: p.prev_end, nodes: p.nodes.len(), lists: p.lists.len(), funcs: p.funcs.len(), classes: p.classes.len(),
+        scratch: p.scratch.len(), rest_comma: p.rest_comma.len(), blank: p.ts_blank.len(), put: p.ts_put.len(), strict: p.strict, in_function: p.in_function,
+        in_async: p.in_async, in_generator: p.in_generator, in_class_field: p.in_class_field, in_static_block: p.in_static_block, no_arguments: p.no_arguments,
+        cur_func: p.cur_func, loop_depth: p.loop_depth, switch_depth: p.switch_depth, labels: p.labels.clone(),
+    }
+}
+
+priv fn Parser.ts_reset(mut p: Parser, m: TsMark) {
+    p.l.pos = m.pos
+    p.tok = m.tok
+    p.prev_end = m.prev_end
+    p.nodes.truncate(m.nodes)
+    p.lists.truncate(m.lists)
+    p.funcs.truncate(m.funcs)
+    p.classes.truncate(m.classes)
+    p.scratch.truncate(m.scratch)
+    p.rest_comma.truncate(m.rest_comma)
+    p.ts_blank.truncate(m.blank)
+    p.ts_put.truncate(m.put)
+    p.strict = m.strict
+    p.in_function = m.in_function
+    p.in_async = m.in_async
+    p.in_generator = m.in_generator
+    p.in_class_field = m.in_class_field
+    p.in_static_block = m.in_static_block
+    p.no_arguments = m.no_arguments
+    p.cur_func = m.cur_func
+    p.loop_depth = m.loop_depth
+    p.switch_depth = m.switch_depth
+    p.labels = m.labels.clone()
+    p.ts_bodyless = false
+    p.ts_no_cond = false
+    p.ts_cond = false
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// `t` is the unescaped word `w`; the words of TypeScript are not interned.
+pub fn Parser.ts_is(p: Parser, t: Token, w: str) -> bool {
+    if t.kind != TK_NAME || t.escaped || (t.end - t.start).to_u64() != w.len() { return false }
+    (std.bytes.to_str(p.l.src[t.start.to_u64()..t.end.to_u64()]) ?? "") == w
+}
+pub fn Parser.ts_word(p: Parser, w: str) -> bool { p.ts_is(p.tok, w) }
+
+priv fn is_op(t: Token, op: u8) -> bool { t.kind == TK_PUNCT && t.op == op }
+
+/// Removes what lies between `from` and the end of the last token.
+pub fn Parser.ts_drop(mut p: Parser, from: u32) {
+    while p.ts_put.len() > 0 {
+        let (at, _) = p.ts_put[p.ts_put.len() - 1]
+        if at < from { break }
+        p.ts_put.truncate(p.ts_put.len() - 1)
+    }
+    p.ts_blank.push((from, p.prev_end))
+}
+
+/// Whether the current token would continue what comes before it, were it not for what is removed.
+priv fn Parser.ts_joins(p: Parser) -> bool {
+    p.tok.kind == TK_TEMPLATE || p.tok.kind == TK_PUNCT && (p.tok.op == P_LPAREN || p.tok.op == P_LBRACK || p.tok.op == P_PLUS || p.tok.op == P_MINUS || p.tok.op == P_SLASH || p.tok.op == P_STAR || p.tok.op == P_SLASH_ASSIGN)
+}
+
+/// Removes a statement or class member; a semicolon takes its place where the lines around it would join.
+pub fn Parser.ts_drop_line(mut p: Parser, from: u32) {
+    p.ts_drop(from)
+    if p.ts_joins() { p.ts_put.push((from, ';')) }
+}
+pub fn Parser.ts_drop_statement(mut p: Parser, from: u32) -> u32 {
+    p.ts_bodyless = false
+    if from == p.ts_first { p.ts_drop(from) } else { p.ts_drop_line(from) }
+    p.add(N.Empty, from)
+}
+
+pub fn Parser.ts_unsupported(mut p: Parser, from: u32, what: str) -> SyntaxError {
+    p.ts_end = p.prev_end
+    SyntaxError { pos: from, msg: "${TS_UNSUPPORTED}$what" }
+}
+priv fn Parser.ts_only_strip(mut p: Parser, from: u32, what: str) -> SyntaxError { p.ts_unsupported(from, "TypeScript $what is not supported in strip-only mode") }
+
+/// Takes one character off a token such as `>>` or `<<`.
+priv fn Parser.ts_split(mut p: Parser) fails { SyntaxError } {
+    p.l.pos = p.tok.start.to_u64() + 1
+    p.prev_end = p.tok.start + 1
+    p.tok = p.l.next()?
+}
+priv fn Parser.ts_at_angle(p: Parser, c: u8) -> bool { p.tok.kind == TK_PUNCT && p.l.src[p.tok.start.to_u64()] == c }
+priv fn Parser.ts_close_angle(mut p: Parser) fails { SyntaxError } {
+    if !p.ts_at_angle('>') { fail p.err_token() }
+    p.ts_split()?
+}
+
+/// Braces and what is between them.
+priv fn Parser.ts_skip_block(mut p: Parser) fails { SyntaxError } {
+    p.expect(P_LBRACE)?
+    p.ts_skip_to_brace()?
+    p.advance()?
+}
+priv fn Parser.ts_skip_to_brace(mut p: Parser) fails { SyntaxError } {
+    while !p.is_punct(P_RBRACE) {
+        if p.tok.kind == TK_EOF { fail p.err_token() }
+        if p.is_punct(P_LBRACE) { p.ts_skip_block()?; continue }
+        while p.tok.kind == TK_TEMPLATE && p.tok.tpl_cont {
+            p.advance()?
+            p.ts_skip_to_brace()?
+            p.tok = p.l.rescan_template(p.tok)?
+        }
+        p.advance()?
+    }
+}
+
+// ---------------------------------------------------------------- types
+
+pub fn Parser.ts_type(mut p: Parser) fails { SyntaxError } {
+    let no_cond = p.ts_no_cond
+    p.ts_no_cond = false
+    if p.is_punct(P_LT) || p.is_kw(KW_NEW) || p.ts_word("abstract") && (p.peek()?).sval == KW_NEW {
+        if p.ts_word("abstract") { p.advance()? }
+        let _ = p.eat_kw(KW_NEW)?
+        if p.is_punct(P_LT) { p.ts_type_params()? }
+        p.ts_function_type()?
+        p.ts_no_cond = no_cond
+        return
+    }
+    if p.is_punct(P_LPAREN) {
+        let m = p.ts_mark()
+        let r = try p.ts_function_type()
+        if r is .Ok(_) { p.ts_no_cond = no_cond; return }
+        p.ts_reset(m)
+    }
+    p.ts_union(no_cond)?
+    if !no_cond && p.is_kw(KW_EXTENDS) && !p.tok.nl_before {
+        p.advance()?
+        p.ts_no_cond = true
+        p.ts_type()?
+        p.ts_no_cond = false
+        p.expect(P_QUESTION)?
+        p.ts_type()?
+        p.expect(P_COLON)?
+        p.ts_type()?
+    }
+    p.ts_no_cond = no_cond
+}
+
+/// `(a: T, b?: U) => R`
+priv fn Parser.ts_function_type(mut p: Parser) fails { SyntaxError } {
+    p.ts_signature_params()?
+    p.expect(P_ARROW)?
+    p.ts_return_type()?
+}
+priv fn Parser.ts_signature_params(mut p: Parser) fails { SyntaxError } {
+    p.expect(P_LPAREN)?
+    while !p.is_punct(P_RPAREN) {
+        let _ = p.eat(P_ELLIPSIS)?
+        if p.is_kw(KW_THIS) { p.advance()? } else { let _ = p.parse_binding_target(false)? }
+        let _ = p.eat(P_QUESTION)?
+        if p.eat(P_COLON)? { p.ts_type()? }
+        if !p.is_punct(P_RPAREN) { p.expect(P_COMMA)? }
+    }
+    p.expect(P_RPAREN)?
+}
+/// A type, or a predicate: `x is T`, `asserts x`, `asserts x is T`.
+priv fn Parser.ts_return_type(mut p: Parser) fails { SyntaxError } {
+    if p.ts_word("asserts") {
+        let nt = p.peek()?
+        if nt.kind == TK_NAME && !nt.nl_before && !p.ts_is(nt, "is") {
+            p.advance()?
+            p.advance()?
+            if p.ts_word("is") && !p.tok.nl_before { p.advance()?; p.ts_type()? }
+            return
+        }
+    }
+    if p.tok.kind == TK_NAME {
+        let nt = p.peek()?
+        if p.ts_is(nt, "is") && !nt.nl_before { p.advance()?; p.advance()? }
+    }
+    p.ts_type()?
+}
+
+priv fn Parser.ts_union(mut p: Parser, no_cond: bool) fails { SyntaxError } {
+    let _ = p.eat(P_PIPE)? || p.eat(P_AMP)?
+    p.ts_operator(no_cond)?
+    while p.is_punct(P_PIPE) || p.is_punct(P_AMP) { p.advance()?; p.ts_operator(no_cond)? }
+}
+
+priv fn Parser.ts_operator(mut p: Parser, no_cond: bool) fails { SyntaxError } {
+    if p.ts_word("keyof") || p.ts_word("unique") || p.ts_word("readonly") {
+        let nt = p.peek()?
+        let applies = nt.kind != TK_EOF && nt.kind != TK_PUNCT && !nt.nl_before || is_op(nt, P_LBRACE) || is_op(nt, P_LPAREN) || is_op(nt, P_LBRACK) && !p.ts_word("unique")
+        if applies { p.advance()?; p.ts_operator(no_cond)?; return }
+    }
+    if p.ts_word("infer") {
+        let nt = p.peek()?
+        if nt.kind == TK_NAME && !nt.nl_before {
+            p.advance()?
+            p.advance()?
+            if p.is_kw(KW_EXTENDS) {
+                let m = p.ts_mark()
+                p.advance()?
+                p.ts_no_cond = true
+                p.ts_type()?
+                p.ts_no_cond = false
+                // `infer U extends X ? a : b` is a conditional type about U
+                if !no_cond && p.is_punct(P_QUESTION) { p.ts_reset(m) }
+            }
+            return
+        }
+    }
+    p.ts_primary()?
+    while p.is_punct(P_LBRACK) && !p.tok.nl_before {
+        p.advance()?
+        if !p.is_punct(P_RBRACK) { p.ts_type()? }
+        p.expect(P_RBRACK)?
+    }
+}
+
+priv fn Parser.ts_primary(mut p: Parser) fails { SyntaxError } {
+    match p.tok.kind {
+        TK_STR | TK_NUM | TK_BIGINT => { p.advance()?; return },
+        TK_TEMPLATE => {
+            loop {
+                if p.tok.kind != TK_TEMPLATE { fail p.err_token() }
+                let more = p.tok.tpl_cont
+                p.advance()?
+                if !more { return }
+                p.ts_type()?
+                if !p.is_punct(P_RBRACE) { fail p.err_token() }
+                p.tok = p.l.rescan_template(p.tok)?
+            }
+        },
+        TK_PUNCT => {
+            if p.eat(P_MINUS)? {
+                if p.tok.kind != TK_NUM && p.tok.kind != TK_BIGINT { fail p.err_token() }
+                p.advance()?
+                return
+            }
+            if p.is_punct(P_LBRACE) { p.ts_object_type()?; return }
+            if p.eat(P_LPAREN)? { p.ts_type()?; p.expect(P_RPAREN)?; return }
+            if p.eat(P_LBRACK)? {
+                while !p.is_punct(P_RBRACK) {
+                    let _ = p.eat(P_ELLIPSIS)?
+                    if p.tok.kind == TK_NAME {
+                        let (a, b) = p.peek2()?
+                        if is_op(a, P_COLON) { p.advance()?; p.advance()? }
+                        else if is_op(a, P_QUESTION) && is_op(b, P_COLON) { p.advance()?; p.advance()?; p.advance()? }
+                    }
+                    p.ts_type()?
+                    let _ = p.eat(P_QUESTION)?
+                    if !p.is_punct(P_RBRACK) { p.expect(P_COMMA)? }
+                }
+                p.expect(P_RBRACK)?
+                return
+            }
+            fail p.err_token()
+        },
+        TK_NAME => {},
+        _ => fail p.err_token(),
+    }
+    let query = p.is_kw(KW_TYPEOF)
+    if query { p.advance()? }
+    if p.is_kw(KW_IMPORT) {
+        p.advance()?
+        p.expect(P_LPAREN)?
+        p.ts_type()?
+        if p.eat(P_COMMA)? && !p.is_punct(P_RPAREN) { let _ = p.parse_assign(false)?; let _ = p.eat(P_COMMA)? }
+        p.expect(P_RPAREN)?
+    } else {
+        if p.tok.kind != TK_NAME { fail p.err_token() }
+        let id = p.tok.sval
+        if is_reserved_word(id, false) && id != KW_THIS && id != KW_VOID && id != KW_NULL && id != KW_TRUE && id != KW_FALSE { fail p.err_token() }
+        p.advance()?
+    }
+    while p.eat(P_DOT)? {
+        if p.tok.kind != TK_NAME && p.tok.kind != TK_PRIVATE { fail p.err_token() }
+        p.advance()?
+    }
+    if p.ts_at_angle('<') && !p.tok.nl_before { p.ts_type_args()? }
+}
+
+/// `{ a: T; b?(): U; [key: string]: V; [K in Keys]: W }`
+priv fn Parser.ts_object_type(mut p: Parser) fails { SyntaxError } {
+    p.expect(P_LBRACE)?
+    while !p.is_punct(P_RBRACE) {
+        // modifiers, as long as a member's name follows
+        loop {
+            if p.is_punct(P_PLUS) || p.is_punct(P_MINUS) { p.advance()?; continue }
+            if p.tok.kind != TK_NAME { break }
+            let nt = p.peek()?
+            let named = nt.kind == TK_NAME || nt.kind == TK_STR || nt.kind == TK_NUM || is_op(nt, P_LBRACK)
+            if !named || nt.nl_before || !(p.ts_word("readonly") || p.is_kw(KW_GET) || p.is_kw(KW_SET)) { break }
+            p.advance()?
+        }
+        let nt = p.peek()?
+        if p.is_kw(KW_NEW) && (is_op(nt, P_LPAREN) || is_op(nt, P_LT)) { p.advance()? }
+        if p.eat(P_LBRACK)? {
+            let (a, _) = p.peek2()?
+            if p.tok.kind == TK_NAME && is_op(a, P_COLON) {
+                p.advance()?
+                p.advance()?
+                p.ts_type()?
+            } else if p.tok.kind == TK_NAME && a.kind == TK_NAME && a.sval == KW_IN {
+                p.advance()?
+                p.advance()?
+                p.ts_type()?
+                if p.eat_kw(KW_AS)? { p.ts_type()? }
+            } else { let _ = p.parse_assign(false)? }
+            p.expect(P_RBRACK)?
+        } else if !p.is_punct(P_LPAREN) && !p.is_punct(P_LT) {
+            if p.tok.kind != TK_NAME && p.tok.kind != TK_STR && p.tok.kind != TK_NUM && p.tok.kind != TK_BIGINT && p.tok.kind != TK_PRIVATE { fail p.err_token() }
+            p.advance()?
+        }
+        if p.is_punct(P_PLUS) || p.is_punct(P_MINUS) { p.advance()? }
+        let _ = p.eat(P_QUESTION)?
+        if p.is_punct(P_LT) { p.ts_type_params()? }
+        if p.is_punct(P_LPAREN) {
+            p.ts_signature_params()?
+            if p.eat(P_COLON)? { p.ts_return_type()? }
+        } else if p.eat(P_COLON)? { p.ts_type()? }
+        if !(p.eat(P_SEMI)? || p.eat(P_COMMA)?) && !p.is_punct(P_RBRACE) && !p.tok.nl_before { fail p.err_token() }
+    }
+    p.expect(P_RBRACE)?
+}
+
+/// `<const T extends U = V, in out W>`
+priv fn Parser.ts_type_params(mut p: Parser) fails { SyntaxError } {
+    p.expect(P_LT)?
+    while !p.ts_at_angle('>') {
+        loop {
+            let nt = p.peek()?
+            if nt.kind != TK_NAME || nt.sval == KW_EXTENDS || !(p.is_kw(KW_CONST) || p.is_kw(KW_IN) || p.ts_word("out")) { break }
+            p.advance()?
+        }
+        if p.tok.kind != TK_NAME || is_reserved_word(p.tok.sval, false) { fail p.err_token() }
+        p.advance()?
+        if p.eat_kw(KW_EXTENDS)? { p.ts_type()? }
+        if p.eat(P_ASSIGN)? { p.ts_type()? }
+        if !p.ts_at_angle('>') { p.expect(P_COMMA)? }
+    }
+    p.ts_close_angle()?
+}
+priv fn Parser.ts_type_args(mut p: Parser) fails { SyntaxError } {
+    p.ts_split()?
+    loop {
+        p.ts_type()?
+        if !p.eat(P_COMMA)? { break }
+    }
+    p.ts_close_angle()?
+}
+
+// ---------------------------------------------------------------- types where JavaScript has none
+
+/// `: T` after a binding, `?` and `!` before it; `result`: after parameters, where predicates are allowed.
+pub fn Parser.ts_annotation(mut p: Parser, result: bool) fails { SyntaxError } {
+    if !p.ts { return }
+    let from = p.tok.start
+    if !result && (p.is_punct(P_QUESTION) || p.is_punct(P_BANG) && !p.tok.nl_before) { p.advance()?; p.ts_drop(from); from = p.tok.start }
+    if !p.eat(P_COLON)? { return }
+    if result { p.ts_return_type()? } else { p.ts_type()? }
+    p.ts_drop(from)
+}
+pub fn Parser.ts_generics(mut p: Parser) fails { SyntaxError } {
+    if !p.ts || !p.is_punct(P_LT) { return }
+    let from = p.tok.start
+    p.ts_type_params()?
+    p.ts_drop(from)
+}
+
+/// Before a parameter: decorators, `this`, and the modifiers that would make it a property. True when
+/// it was `this`, which is gone.
+pub fn Parser.ts_param_start(mut p: Parser) -> bool fails { SyntaxError } {
+    if !p.ts { return false }
+    p.ts_decorators()?
+    let from = p.tok.start
+    if p.is_kw(KW_THIS) {
+        p.advance()?
+        if p.eat(P_COLON)? { p.ts_type()? }
+        let _ = p.eat(P_COMMA)?
+        p.ts_drop(from)
+        return true
+    }
+    if p.ts_accessibility() || p.ts_word("readonly") || p.ts_word("override") {
+        let nt = p.peek()?
+        if nt.kind == TK_NAME || is_op(nt, P_LBRACE) || is_op(nt, P_LBRACK) {
+            while p.ts_accessibility() || p.ts_word("readonly") || p.ts_word("override") { p.advance()? }
+            let at = p.tok.start
+            let _ = p.parse_binding_target(false)?
+            p.ts_annotation(false)?
+            fail p.ts_only_strip(at, "parameter property")
+        }
+    }
+    false
+}
+priv fn Parser.ts_accessibility(p: Parser) -> bool { p.is_kw(KW_PUBLIC) || p.is_kw(KW_PRIVATE) || p.is_kw(KW_PROTECTED) }
+
+pub fn Parser.ts_decorators(mut p: Parser) fails { SyntaxError } {
+    while p.eat(P_AT)? { let _ = p.parse_lhs_expression()? }
+}
+
+/// `as T` and `satisfies T` after an operand. True when there was one.
+pub fn Parser.ts_as(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.tok.nl_before || !(p.is_kw(KW_AS) || p.ts_word("satisfies")) { return false }
+    let from = p.tok.start
+    p.advance()?
+    if !p.eat_kw(KW_CONST)? { p.ts_type()? }
+    p.ts_drop(from)
+    if p.tok.nl_before && (p.tok.kind == TK_TEMPLATE || p.is_punct(P_LPAREN) || p.is_punct(P_LBRACK)) { p.ts_put.push((from, ';')) }
+    true
+}
+
+/// `x!` and `f<T>` after an operand. True when there was one.
+pub fn Parser.ts_postfix(mut p: Parser) -> bool {
+    if p.is_punct(P_BANG) && !p.tok.nl_before {
+        let from = p.tok.start
+        let r = try p.advance()
+        if r is .Err(_) { return false }
+        p.ts_drop(from)
+        return true
+    }
+    p.ts_call_types()
+}
+/// Type arguments after an expression: `f<T>(x)`, `new A<T>`. False when `<` compares instead.
+pub fn Parser.ts_call_types(mut p: Parser) -> bool {
+    if !p.is_punct(P_LT) && !p.is_punct(P_SHL) { return false }
+    let from = p.tok.start
+    let m = p.ts_mark()
+    let r = try p.ts_type_args()
+    if r is .Ok(_) && p.ts_ends_call_types() { p.ts_drop(from); return true }
+    p.ts_reset(m)
+    false
+}
+priv fn Parser.ts_ends_call_types(p: Parser) -> bool {
+    let t = p.tok
+    if t.kind == TK_TEMPLATE || t.kind == TK_EOF { return true }
+    if t.kind == TK_PUNCT {
+        return match t.op {
+            P_LPAREN => true,
+            P_LT | P_GT | P_PLUS | P_MINUS => false,
+            P_LBRACE | P_LBRACK | P_BANG | P_TILDE | P_INC | P_DEC | P_SLASH | P_SLASH_ASSIGN | P_HASH | P_AT => t.nl_before,
+            _ => true,
+        }
+    }
+    t.nl_before || p.is_kw(KW_IN) || p.is_kw(KW_INSTANCEOF) || p.is_kw(KW_AS) || p.ts_word("satisfies")
+}
+/// Type arguments of a superclass, which a class body follows.
+pub fn Parser.ts_heritage(mut p: Parser) fails { SyntaxError } {
+    if !p.ts { return }
+    if p.ts_at_angle('<') { let from = p.tok.start; p.ts_type_args()?; p.ts_drop(from) }
+    if p.is_kw(KW_IMPLEMENTS) {
+        let from = p.tok.start
+        p.advance()?
+        loop { p.ts_type()?; if !p.eat(P_COMMA)? { break } }
+        p.ts_drop(from)
+    }
+}
+
+/// An arrow function with types, or any other when it starts with a parenthesis. `in_cond`: between
+/// `?` and `:`, where `(a) : b => c` may be something else.
+pub fn Parser.ts_arrow(mut p: Parser, in_cond: bool) -> u32 fails { SyntaxError } {
+    let start = p.tok.start
+    let is_async = p.is_kw(KW_ASYNC)
+    if is_async {
+        let nt = p.peek()?
+        if nt.nl_before || !(is_op(nt, P_LPAREN) || is_op(nt, P_LT)) { return NONE }
+    } else if !p.is_punct(P_LPAREN) && !p.is_punct(P_LT) { return NONE }
+    let m = p.ts_mark()
+    let head = try p.ts_arrow_head(is_async)
+    if head is .Ok((params, typed)) {
+        p.ts_cond = in_cond
+        if !(in_cond && typed) { return p.parse_arrow_body(params, is_async, start)? }
+        let f = try p.parse_arrow_body(params, is_async, start)
+        if f is .Ok(n) && p.is_punct(P_COLON) { return n }
+    }
+    p.ts_reset(m)
+    if is_async || !p.is_punct(P_LT) { return NONE }
+    fail p.ts_assertion()?
+}
+/// The error for `<T>x`.
+pub fn Parser.ts_assertion(mut p: Parser) -> SyntaxError fails { SyntaxError } {
+    let start = p.tok.start
+    p.ts_type_args()?
+    let _ = p.parse_unary()?
+    p.ts_unsupported(start, "The angle-bracket syntax for type assertions, `<T>expr`, is not supported in type strip mode. Instead, use the 'as' syntax: `expr as T`.")
+}
+/// Up to the arrow: the parameters, and whether there is a return type.
+priv fn Parser.ts_arrow_head(mut p: Parser, is_async: bool) -> (List, bool) fails { SyntaxError } {
+    if is_async { p.advance()? }
+    let from = p.tok.start
+    if p.is_punct(P_LT) {
+        p.ts_generics()?
+        // no line may end between `async` and its parenthesis
+        if is_async && p.ts_has_newline(from, p.tok.start) && p.is_punct(P_LPAREN) {
+            p.ts_put.push((from, '('))
+            p.ts_blank.push((p.tok.start, p.tok.end))
+        }
+    }
+    p.expect(P_LPAREN)?
+    let params = p.parse_formal_params()?
+    let paren = p.prev_end - 1
+    let typed = p.is_punct(P_COLON)
+    if typed {
+        p.ts_annotation(true)?
+        // nor between the parenthesis and the arrow
+        if p.ts_has_newline(paren, p.tok.start) {
+            p.ts_blank.push((paren, paren + 1))
+            p.ts_put.push((p.prev_end - 1, ')'))
+        }
+    }
+    if !p.is_punct(P_ARROW) || p.tok.nl_before { fail p.err_token() }
+    (params, typed)
+}
+priv fn Parser.ts_has_newline(p: Parser, from: u32, to: u32) -> bool {
+    for i in from.to_u64()..to.to_u64() { if p.l.src[i] == '\n' || p.l.src[i] == '\r' { return true } }
+    false
+}
+
+// ---------------------------------------------------------------- class members
+
+/// `nt` ends a member's name in TypeScript: `get<T>()`, `get?: T`, `get!: T`.
+pub fn Parser.ts_after_name(p: Parser, nt: Token) -> bool { p.ts && (nt.op == P_LT || nt.op == P_QUESTION || nt.op == P_BANG) }
+
+/// `abstract` before a class; removes it.
+pub fn Parser.ts_abstract(mut p: Parser) fails { SyntaxError } {
+    if !p.ts_word("abstract") || (p.peek()?).sval != KW_CLASS { return }
+    let from = p.tok.start
+    p.advance()?
+    p.ts_drop(from)
+    p.ts_is_abstract = true
+}
+/// A member that is only declared: a `declare` field has no value, `abstract` needs an abstract class.
+pub fn Parser.ts_check_ambient(mut p: Parser, member: u32, from: u32, erased: u8, is_abstract: bool) fails { SyntaxError } {
+    let N.Prop { value, .. } = p.node(member) else { return }
+    let msg = ""
+    if erased == TS_DECLARE && value != NONE && !p.ts_bodyless { msg = "An implementation cannot be declared in ambient contexts" }
+    if erased == TS_ABSTRACT && !is_abstract { msg = "Abstract methods can only appear within an abstract class." }
+    if msg == "" { return }
+    p.ts_end = p.prev_end
+    fail SyntaxError { pos: from, msg }
+}
+
+/// Removes modifiers in front of a member, the ones before `static` or those after it.
+/// TS_DECLARE or TS_ABSTRACT when the member exists for its type only, else 0.
+pub fn Parser.ts_modifiers(mut p: Parser, first: bool) -> u8 fails { SyntaxError } {
+    if !p.ts { return 0 }
+    let from = p.tok.start
+    let only_type: u8 = 0
+    let any = false
+    loop {
+        let erased: u8 = if p.ts_word("declare") { TS_DECLARE } else if p.ts_word("abstract") { TS_ABSTRACT } else { 0 }
+        if !(erased != 0 || p.ts_accessibility() || p.ts_word("readonly") || p.ts_word("override")) { break }
+        let nt = p.peek()?
+        if nt.nl_before || nt.kind == TK_EOF || nt.kind == TK_PUNCT && nt.op != P_LBRACK && nt.op != P_STAR && nt.op != P_LBRACE { break }
+        if erased != 0 { only_type = erased }
+        any = true
+        p.advance()?
+    }
+    if any {
+        p.ts_drop(from)
+        // a computed name or generator would join the member before it
+        let t = p.tok
+        if p.is_kw(KW_ASYNC) || p.is_kw(KW_GET) || p.is_kw(KW_SET) { t = p.peek()? }
+        if first && (is_op(t, P_LBRACK) || is_op(t, P_STAR)) { p.ts_put.push((from, ';')) }
+    }
+    only_type
+}
+/// `[key: string]: T;` in a class.
+pub fn Parser.ts_index_signature(mut p: Parser, from: u32) -> bool fails { SyntaxError } {
+    if !p.ts || !p.is_punct(P_LBRACK) { return false }
+    let (a, b) = p.peek2()?
+    if a.kind != TK_NAME || !is_op(b, P_COLON) { return false }
+    p.advance()?
+    p.advance()?
+    p.advance()?
+    p.ts_type()?
+    p.expect(P_RBRACK)?
+    if p.eat(P_COLON)? { p.ts_type()? }
+    p.consume_semi()?
+    p.ts_drop_line(from)
+    true
+}
+
+/// `get: T` with the type gone would make an accessor of the next member.
+pub fn Parser.ts_end_field(mut p: Parser, name: Token, type_at: u32) {
+    if type_at == p.tok.start || p.is_punct(P_ASSIGN) || p.is_punct(P_LPAREN) || p.is_punct(P_LT) { return }
+    if name.kind == TK_NAME && (name.sval == KW_GET || name.sval == KW_SET || name.sval == KW_STATIC) { p.ts_put.push((type_at, ';')) }
+}
+
+/// The semicolon of a statement to remove, unless it is on a line of its own.
+priv fn Parser.ts_semi(mut p: Parser) fails { SyntaxError } { if !(p.is_punct(P_SEMI) && p.tok.nl_before) { p.consume_semi()? } }
+
+// ---------------------------------------------------------------- statements
+
+/// A statement that only TypeScript has, or NONE.
+pub fn Parser.ts_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let start = p.tok.start
+    if p.is_punct(P_AT) {
+        p.ts_decorators()?
+        return if p.is_kw(KW_EXPORT) { p.parse_module_item()? } else { p.parse_statement_list_item()? }
+    }
+    if p.tok.kind != TK_NAME || p.tok.escaped { return NONE }
+    let id = p.tok.sval
+    if id == KW_ENUM || id == KW_CONST && (p.peek()?).sval == KW_ENUM && (p.peek()?).kind == TK_NAME {
+        if id == KW_CONST { p.advance()? }
+        p.ts_enum()?
+        fail p.ts_only_strip(start, "enum")
+    }
+    if id <= KW_LAST && id != KW_INTERFACE { return NONE }
+    let nt = p.peek()?
+    if nt.nl_before || nt.kind != TK_NAME && !(nt.kind == TK_STR && p.ts_word("module")) { return NONE }
+    if p.ts_word("type") {
+        let (_, b) = p.peek2()?
+        if !is_op(b, P_ASSIGN) && !is_op(b, P_LT) { return NONE }
+        p.advance()?
+        p.advance()?
+        if p.is_punct(P_LT) { p.ts_type_params()? }
+        p.expect(P_ASSIGN)?
+        p.ts_type()?
+        p.ts_semi()?
+        return p.ts_drop_statement(start)
+    }
+    if id == KW_INTERFACE {
+        p.advance()?
+        p.advance()?
+        if p.is_punct(P_LT) { p.ts_type_params()? }
+        if p.eat_kw(KW_EXTENDS)? { loop { p.ts_type()?; if !p.eat(P_COMMA)? { break } } }
+        p.ts_object_type()?
+        return p.ts_drop_statement(start)
+    }
+    if p.ts_word("abstract") && nt.sval == KW_CLASS {
+        p.ts_abstract()?
+        return p.parse_statement_list_item()?
+    }
+    if p.ts_word("declare") && p.ts_declare(nt)? { return p.ts_drop_statement(start) }
+    if p.ts_word("namespace") || p.ts_word("module") {
+        if p.ts_word("module") {
+            p.advance()?
+            if p.tok.kind == TK_STR { p.advance()?; p.ts_skip_block()?; return p.ts_drop_statement(start) }
+            fail p.ts_module_error(start)
+        }
+        p.ts_namespace_name()?
+        p.advance()?
+        let only_types = true
+        while !p.is_punct(P_RBRACE) {
+            let item = if p.is_kw(KW_EXPORT) { p.parse_export()? } else { p.parse_statement_list_item()? }
+            if !(p.node(item) is .Empty) { only_types = false }
+        }
+        p.advance()?
+        if !only_types { fail p.ts_only_strip(start, "namespace declaration") }
+        return p.ts_drop_statement(start)
+    }
+    NONE
+}
+priv fn Parser.ts_enum(mut p: Parser) fails { SyntaxError } {
+    p.expect_kw(KW_ENUM)?
+    if p.tok.kind != TK_NAME { fail p.err_token() }
+    p.advance()?
+    p.ts_skip_block()?
+}
+/// `module A`, the old way to write `namespace A`; the current token is the name.
+priv fn Parser.ts_module_error(mut p: Parser, from: u32) -> SyntaxError {
+    p.prev_end = p.tok.end
+    p.ts_unsupported(from, "`module` keyword is not supported. Use `namespace` instead.")
+}
+/// `namespace A.B`, up to the brace.
+priv fn Parser.ts_namespace_name(mut p: Parser) fails { SyntaxError } {
+    p.advance()?
+    if p.tok.kind != TK_NAME && p.tok.kind != TK_STR { fail p.err_token() }
+    p.advance()?
+    while p.eat(P_DOT)? { p.advance()? }
+    if !p.is_punct(P_LBRACE) { fail p.err_token() }
+}
+
+/// `declare ...`: no value has to exist for it. False when `declare` is an ordinary name.
+priv fn Parser.ts_declare(mut p: Parser, nt: Token) -> bool fails { SyntaxError } {
+    let id = nt.sval
+    let known = id == KW_VAR || id == KW_LET || id == KW_CONST || id == KW_FUNCTION || id == KW_CLASS || id == KW_ENUM || id == KW_ASYNC || id == KW_INTERFACE ||
+        p.ts_is(nt, "abstract") || p.ts_is(nt, "type") || p.ts_is(nt, "namespace") || p.ts_is(nt, "module") || p.ts_is(nt, "global")
+    if !known { return false }
+    p.advance()?
+    if id == KW_CONST && (p.peek()?).sval == KW_ENUM { p.advance()? }
+    if p.is_kw(KW_ENUM) { p.ts_enum()?; return true }
+    if id == KW_VAR || id == KW_LET || id == KW_CONST {
+        p.advance()?
+        loop {
+            let _ = p.parse_binding_target(false)?
+            p.ts_annotation(false)?
+            if p.eat(P_ASSIGN)? { let _ = p.parse_assign(false)? }
+            if !p.eat(P_COMMA)? { break }
+        }
+        p.ts_semi()?
+        return true
+    }
+    if id == KW_FUNCTION || id == KW_ASYNC {
+        let _ = p.eat_kw(KW_ASYNC)?
+        let n = p.parse_function_decl(false, p.tok.start)?
+        if !(p.node(n) is .Empty) { fail p.err("An implementation cannot be declared in ambient contexts") }
+        return true
+    }
+    if p.ts_word("abstract") { p.advance()? }
+    if p.eat_kw(KW_CLASS)? {
+        p.advance()?
+        if p.is_punct(P_LT) { p.ts_type_params()? }
+        if p.eat_kw(KW_EXTENDS)? { p.ts_type()? }
+        p.ts_heritage()?
+        p.ts_skip_block()?
+        return true
+    }
+    if p.ts_word("global") { p.advance()?; p.ts_skip_block()?; return true }
+    if p.ts_word("namespace") || p.ts_word("module") {
+        let quoted = (p.peek()?).kind == TK_STR
+        if quoted {
+            p.advance()?
+            p.advance()?
+            if !p.is_punct(P_LBRACE) { p.ts_semi()?; return true }
+        } else {
+            let at = p.tok.start
+            if p.ts_word("module") { p.advance()?; fail p.ts_module_error(at) }
+            p.ts_namespace_name()?
+        }
+        p.ts_skip_block()?
+        return true
+    }
+    p.ts_statement()? != NONE
+}
+
+// ---------------------------------------------------------------- imports and exports
+
+/// `import type ...` rather than an import of the name `type`. The current token is what follows `import`.
+pub fn Parser.ts_type_import(mut p: Parser) -> bool fails { SyntaxError } {
+    if !p.ts || !p.ts_word("type") { return false }
+    let (a, b) = p.peek2()?
+    if is_op(a, P_LBRACE) || is_op(a, P_STAR) { return true }
+    if a.kind != TK_NAME { return false }
+    a.sval != KW_FROM || b.kind == TK_NAME && b.sval == KW_FROM || is_op(b, P_ASSIGN)
+}
+/// `import a = ...`, after the name.
+pub fn Parser.ts_import_equals(mut p: Parser, start: u32, only_type: bool) -> u32 fails { SyntaxError } {
+    p.expect(P_ASSIGN)?
+    let _ = p.parse_lhs_expression()?
+    p.ts_semi()?
+    if !only_type { fail p.ts_only_strip(start, "import equals declaration") }
+    p.add(N.Empty, start)
+}
+/// `type A` or `type A as B` among the names of an import or export; removes it.
+pub fn Parser.ts_type_specifier(mut p: Parser) -> bool fails { SyntaxError } {
+    if !p.ts || !p.ts_word("type") { return false }
+    let from = p.tok.start
+    let (a, b) = p.peek2()?
+    if a.kind != TK_NAME && a.kind != TK_STR { return false }
+    if a.kind == TK_NAME && a.sval == KW_AS {
+        // `type as b` renames `type`; `type as` and `type as as b` are about `as`
+        if b.kind == TK_NAME && b.sval != KW_AS { return false }
+        if b.kind == TK_NAME {
+            let m = p.ts_mark()
+            p.advance()?
+            p.advance()?
+            let after = p.peek()?
+            p.ts_reset(m)
+            if after.kind != TK_NAME { return false }
+        }
+    }
+    p.advance()?
+    p.advance()?
+    if p.eat_kw(KW_AS)? { p.advance()? }
+    if !p.is_punct(P_RBRACE) { p.expect(P_COMMA)? }
+    p.ts_drop(from)
+    true
+}
+/// What may follow `export` only in TypeScript, or NONE. The current token is what follows `export`.
+pub fn Parser.ts_export(mut p: Parser, start: u32) -> u32 fails { SyntaxError } {
+    if p.eat(P_ASSIGN)? {
+        let _ = p.parse_assign(false)?
+        p.ts_semi()?
+        fail p.ts_only_strip(start, "export assignment")
+    }
+    if p.is_kw(KW_IMPORT) {
+        p.advance()?
+        p.advance()?
+        return p.ts_import_equals(start, false)?
+    }
+    if p.is_kw(KW_DEFAULT) {
+        let (a, b) = p.peek2()?
+        if a.kind == TK_NAME && a.sval == KW_INTERFACE && b.kind == TK_NAME && !b.nl_before {
+            p.advance()?
+            let _ = p.ts_statement()?
+            return p.ts_drop_statement(start)
+        }
+        return NONE
+    }
+    if p.is_punct(P_AT) { return p.ts_statement()? }
+    let nt = p.peek()?
+    if p.ts_word("type") && (is_op(nt, P_LBRACE) || is_op(nt, P_STAR)) {
+        p.advance()?
+        p.ts = false // no `type` before single names
+        let r = try p.parse_export_rest(start)
+        p.ts = true
+        let _ = r?
+        return p.ts_drop_statement(start)
+    }
+    let n = p.ts_statement()?
+    if n == NONE { return NONE }
+    if p.node(n) is .Empty { return p.ts_drop_statement(start) }
+    p.add(N.ExportDecl(n), start)
+}
+
+// ---------------------------------------------------------------- the whole text
+
+pub struct TsError { msg: str, pos: u32, end: u32 }
+
+priv fn ts_parse(move src: Vec<u8>, is_module: bool) -> Vec<u8> fails { TsError } {
+    let p = Parser.new(move src, is_module)
+    p.ts = true
+    p.strict = true
+    let r = try p.ts_program()
+    match r {
+        .Ok(_) => p.ts_output(),
+        .Err(e) => fail TsError { msg: e.msg, pos: e.pos, end: if p.ts_end > e.pos { p.ts_end } else { e.pos + 1 } },
+    }
+}
+priv fn Parser.ts_program(mut p: Parser) fails { SyntaxError } {
+    p.funcs.push(FuncNode { strict: p.strict })
+    p.advance()?
+    p.ts_first = p.tok.start
+    let _ = p.parse_body(true, P_EOF_SENTINEL)?
+}
+/// The source with a space for every character that goes, two for one that takes two in UTF-16.
+priv fn Parser.ts_output(p: Parser) -> Vec<u8> {
+    let n = p.l.src.len()
+    let gone: Vec<bool> = Vec.filled(n, false)
+    for (from, to) in p.ts_blank { for i in from.to_u64()..to.to_u64() { gone[i] = true } }
+    let put: Vec<u8> = Vec.filled(n, 0)
+    for (at, c) in p.ts_put { put[at.to_u64()] = c }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let (c, len) = p.l.cp_at(i)
+        if put[i] != 0 { out.push(put[i]) }
+        else if gone[i] && !is_line_terminator(c) && c != 9 {
+            out.push(32)
+            if c > 0xFFFF { out.push(32) }
+        } else { for k in i..i + len { out.push(p.l.src[k]) } }
+        i += len
+    }
+    out
+}
+
+/// Removes the types from TypeScript. Text that is no module may still be a script.
+pub fn strip_types(move src: Vec<u8>) -> Vec<u8> fails { TsError } {
+    let copy = src.clone()
+    let first = try ts_parse(move copy, true)
+    match first {
+        .Ok(out) => out,
+        .Err(e) => {
+            let second = try ts_parse(move src, false)
+            match second { .Ok(out) => out, .Err(_) => fail e }
+        },
+    }
+}
