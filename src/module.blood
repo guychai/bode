@@ -28,6 +28,8 @@ pub struct ModuleRec {
     /// Module id for each request (parallel to code.requests); NONE until loaded.
     loaded: Vec<u32>
     env: u32
+    /// Realm its code runs in.
+    realm: u32
     /// Evaluator of a synthetic module (called with no arguments), else Undef.
     synth_eval: Value
     status: u8
@@ -101,7 +103,7 @@ priv fn Vm.add_module(mut vm: Vm, key: str, move code: ModuleCode, env: u32, syn
     let loaded: Vec<u32> = []
     for _ in 0..code.requests.len() { loaded.push(NONE) }
     vm.mods.recs.push(ModuleRec {
-        key: key.clone(), code, loaded, env, synth_eval, status: MS_UNLINKED, has_error: false, error: .Undef,
+        key: key.clone(), code, loaded, env, realm: vm.realm, synth_eval, status: MS_UNLINKED, has_error: false, error: .Undef,
         dfs_index: 0, dfs_anc: 0, cycle_root: NONE, async_order: 0, pending: 0, async_parents: [],
         top_promise: NONE, ns: NONE, ns_env: NONE, meta: NONE,
     })
@@ -115,7 +117,7 @@ pub fn Vm.new_source_module(mut vm: Vm, key: str, move src: Vec<u8>) -> u32 fail
         .Ok(a) => a,
         .Err(e) => {
             let (line, col) = line_col(src.view_of(), e.pos.to_u64())
-            fail SyntaxError { pos: e.pos, msg: "${e.msg} ($key:$line:$col)" }
+            fail SyntaxError { pos: e.pos, msg: if vm.node.on { e.msg.clone() } else { "${e.msg} ($key:$line:$col)" } }
         },
     }
     let script = vm.scripts.len().to_u32()
@@ -203,9 +205,12 @@ priv fn Vm.load_graph(mut vm: Vm, m: u32, mut visited: Set<u32>) needs { Io } fa
 
 /// Every module of `m`'s static graph, loading what is missing: a list of
 /// [id, key, status, awaits, specifiers, ids], `m` first.
-pub fn Vm.module_graph(mut vm: Vm, m: u32) -> Value needs { Io } fails { Throw } {
-    let visited: Set<u32> = Set.new()
-    vm.load_graph(m, mut visited)?
+/// Without `load`, modules not linked yet are listed with the id NONE.
+pub fn Vm.module_graph(mut vm: Vm, m: u32, load: bool) -> Value needs { Io } fails { Throw } {
+    if load {
+        let visited: Set<u32> = Set.new()
+        vm.load_graph(m, mut visited)?
+    }
     let order: Vec<u32> = [m]
     let seen: Set<u32> = Set.new()
     let _ = seen.insert(m)
@@ -472,14 +477,18 @@ priv fn Vm.init_environment(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
         vm.mods.cells[im.target.to_u64()] = c
     }
     let init = vm.mods.recs[mi].code.init
-    if init != NONE { let _ = vm.run_module_proto(init, env)? }
+    if init != NONE { let _ = vm.run_module_proto(m, init, env)? }
 }
 
 /// Runs one of a module's protos in its environment with `this` undefined.
-priv fn Vm.run_module_proto(mut vm: Vm, p: u32, env: u32) -> Value needs { Io } fails { Throw } {
+priv fn Vm.run_module_proto(mut vm: Vm, m: u32, p: u32, env: u32) -> Value needs { Io } fails { Throw } {
+    let caller = vm.realm
+    vm.enter_realm(vm.mods.recs[m.to_u64()].realm)
     let fp = vm.proto_of(I_FUNCTION_PROTO)
-    let fo = vm.alloc(Kind.Closure { proto: p, env, this_val: .Undef, new_target: .Undef, home: .Undef, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
-    vm.call(.Obj(fo), .Undef, [])?
+    let fo = vm.alloc(Kind.Closure { proto: p, realm: vm.realm, env, this_val: .Undef, new_target: .Undef, home: .Undef, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    let r = try vm.call(.Obj(fo), .Undef, [])
+    vm.enter_realm(caller)
+    r?
 }
 
 // ---------------------------------------------------------------- evaluation
@@ -566,7 +575,7 @@ priv fn Vm.execute_module(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
     let mi = m.to_u64()
     let body = vm.mods.recs[mi].code.body
     if body != NONE {
-        let _ = vm.run_module_proto(body, vm.mods.recs[mi].env)?
+        let _ = vm.run_module_proto(m, body, vm.mods.recs[mi].env)?
     } else if !(vm.mods.recs[mi].synth_eval is .Undef) {
         let _ = vm.call(vm.mods.recs[mi].synth_eval, .Undef, [])?
     }
@@ -576,7 +585,7 @@ priv fn Vm.execute_module(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
 priv fn Vm.execute_async_module(mut vm: Vm, m: u32) needs { Io } {
     let mi = m.to_u64()
     let hmark = vm.handles.len()
-    let r = try vm.run_module_proto(vm.mods.recs[mi].code.body, vm.mods.recs[mi].env)
+    let r = try vm.run_module_proto(m, vm.mods.recs[mi].code.body, vm.mods.recs[mi].env)
     let p = match r {
         .Ok(v) => v.obj_id(),
         .Err(_) => { let ex = vm.exc; let np = vm.new_promise(); vm.reject_promise(np, ex); np },
@@ -676,7 +685,14 @@ pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> V
     let hmark = vm.handles.len()
     let p = vm.new_promise()
     vm.handles.push(.Obj(p))
-    let r = try vm.import_call_load(vm.referrer_of(script), spec, options)
+    let referrer = vm.referrer_of(script)
+    if std.bytes.starts_with(referrer, "vm:") && vm.node.dynamic is .Obj(_) {
+        let r = try vm.import_call_hook(referrer, spec, options)
+        if r is .Ok(v) { vm.resolve_promise(p, v) } else { let ex = vm.exc; vm.reject_promise(p, ex) }
+        vm.handles.truncate(hmark)
+        return .Obj(p)
+    }
+    let r = try vm.import_call_load(referrer, spec, options)
     match r {
         .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
         .Ok(m) => {
@@ -692,10 +708,32 @@ pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> V
     .Obj(p)
 }
 
+/// import() from vm module code: the JavaScript side decides what it yields.
+priv fn Vm.import_call_hook(mut vm: Vm, referrer: str, spec: Value, options: Value) -> Value needs { Io } fails { Throw } {
+    let s = vm.to_string(spec)?
+    let sa = vm.atom_of(s)
+    let list: Vec<Value> = []
+    for a in vm.import_attributes(options)? { list.push(.Str(a)) }
+    let attrs = vm.new_array(list)
+    vm.handles.push(.Obj(attrs))
+    let from = vm.str_value(referrer)
+    let hook = vm.node.dynamic
+    vm.call(hook, .Undef, [from, .Str(sa), .Obj(attrs)])?
+}
+
 priv fn Vm.import_call_load(mut vm: Vm, referrer: str, spec: Value, options: Value) -> u32 needs { Io } fails { Throw } {
     let s = vm.to_string(spec)?
-    // interned: stays valid across the option getters below
+    // interned: stays valid across the option getters
     let sa = vm.atom_of(s)
+    let attrs = vm.import_attributes(options)?
+    let m = vm.load_module(sa, attrs, referrer, true)?
+    let visited: Set<u32> = Set.new()
+    vm.load_graph(m, mut visited)?
+    m
+}
+
+/// The `with` option of import() as alternating keys and values (atoms).
+priv fn Vm.import_attributes(mut vm: Vm, options: Value) -> Vec<u32> needs { Io } fails { Throw } {
     let attrs: Vec<u32> = []
     if !(options is .Undef) {
         let .Obj(oo) = options else { fail vm.throw_type("The second argument of import() must be an object") }
@@ -725,10 +763,7 @@ priv fn Vm.import_call_load(mut vm: Vm, referrer: str, spec: Value, options: Val
             }
         }
     }
-    let m = vm.load_module(sa, attrs, referrer, true)?
-    let visited: Set<u32> = Set.new()
-    vm.load_graph(m, mut visited)?
-    m
+    attrs
 }
 
 pub fn Vm.native_module(mut vm: Vm, id: u32, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {

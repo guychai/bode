@@ -19,6 +19,7 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("compileFunction", 60), ("runScript", 61), ("setHooks", 62), ("newSourceModule", 63), ("newSyntheticModule", 64),
         ("setSyntheticExport", 65), ("runModule", 66), ("moduleNamespace", 67), ("compileBuiltin", 68), ("builtinNames", 69),
         ("moduleStatus", 70), ("parseModule", 71), ("moduleGraph", 72),
+        ("newRealm", 73), ("compileScript", 74), ("runScriptIn", 75), ("timedOut", 76), ("setModuleLinks", 77), ("moduleRequests", 78), ("linkModule", 79),
         ("decode", 80), ("encodeInto", 81), ("byteLength", 82), ("encode", 83), ("compare", 84), ("indexOf", 85), ("isUtf8", 86),
         ("detach", 87),
     ]
@@ -548,22 +549,30 @@ priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
 /// Compiles `src` as the body of a function with the given parameters. Positions and stack
 /// frames refer to `name` and to the unwrapped source.
 pub fn Vm.compile_wrapper(mut vm: Vm, src: [u8], name: str, params: str, referrer: str) -> Value needs { Io } fails { Throw } {
-    let head = "(function ($params) {"
+    vm.compile_wrapped(src, name, "(function ($params) {", "\n})", referrer, 0, 0)?
+}
+
+/// Compiles and runs `head` + `src` + `tail`.
+priv fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: str, referrer: str, line: i64, column: i64) -> Value needs { Io } fails { Throw } {
     let bytes: Vec<u8> = Vec.with_capacity(src.len() + head.len() + 4)
     bytes.append_copy(std.bytes.of_str(head))
     // a hashbang line becomes a comment
     if src.len() > 1 && src[0] == 35 && src[1] == 33 { bytes.push(47); bytes.push(47) }
     bytes.append_copy(src.to_vec())
-    bytes.append_copy(std.bytes.of_str("\n})"))
+    bytes.append_copy(std.bytes.of_str(tail))
     let prefix = head.len().to_u32()
-    let p = vm.compile_named(move bytes, name, prefix, referrer)?
+    let p = vm.compile_at(move bytes, name, prefix, referrer, line, column)?
     vm.run_proto(p)?
 }
 
 /// Parses and compiles a script; a SyntaxError carries the location in its stack.
 pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str) -> u32 needs { Io } fails { Throw } {
+    vm.compile_at(move bytes, name, prefix, referrer, 0, 0)?
+}
+
+priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64) -> u32 needs { Io } fails { Throw } {
     let script = vm.scripts.len().to_u32()
-    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix })
+    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, hidden: std.bytes.starts_with(name, "node:internal/binding/") })
     let r = try {
         let ast = parse_program(move bytes, false, false)?
         compile_script(mut vm, move ast, script)?
@@ -596,7 +605,7 @@ priv fn Vm.wrapper_proto(vm: Vm, script: u32, top: u32) -> u32 {
 /// A SyntaxError whose stack starts with "file:line", the source line and a caret.
 pub fn Vm.throw_syntax_at(mut vm: Vm, script: u32, pos: u32, msg: str) -> Throw needs { Io } {
     let t = vm.throw_syntax(msg)
-    let (line, col) = vm.source_position(script, pos)
+    let (line, col) = vm.text_position(script, pos)
     let si = script.to_u64()
     let start = vm.scripts[si].lines[(line - 1).to_u64()].to_u64()
     if line == 1 { start = vm.scripts[si].prefix.to_u64() }
@@ -604,7 +613,7 @@ pub fn Vm.throw_syntax_at(mut vm: Vm, script: u32, pos: u32, msg: str) -> Throw 
     let end = start
     while end < src.len() && src[end] != 10 { end += 1 }
     let text = decode_utf8(src[start..end])
-    let u = utf16_of("${vm.scripts[si].name}:$line\n")
+    let u = utf16_of("${vm.scripts[si].name}:${line.to_i64() + vm.scripts[si].line_offset}\n")
     u.append_copy(text)
     u.push(10)
     for _ in 1..col { u.push(32) }
@@ -627,13 +636,28 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
     let a1 = vm.arg(base, argc, 1)
     let a2 = vm.arg(base, argc, 2)
     match k {
-        // compileFunction(source, filename, "params", referrer)
+        // compileFunction(source, filename, "params", referrer, realm, line, column, scopes):
+        // with `scopes` the result takes that many scope objects and returns the function
         60 => {
             let src = vm.source_arg(a0)
             let name = vm.text_of(a1)
             let params = vm.text_of(a2)
             let r = vm.text_of(vm.arg(base, argc, 3))
-            vm.compile_wrapper(src.view_of(), name, params, if r == "" { name } else { r })?
+            let n = vm.int_arg(base, argc, 7)
+            let head = "(function ($params) {"
+            let tail = "\n})"
+            if n > 0 {
+                let outer = ""
+                let withs = ""
+                for i in 0..n { outer = "${outer}__scope$i,"; withs = "${withs}with(__scope$i)" }
+                head = "(function (${outer}) {${withs}return function ($params) {"
+                tail = "\n}})"
+            }
+            let caller = vm.realm
+            vm.enter_realm(vm.realm_arg(vm.arg(base, argc, 4)))
+            let f = try vm.compile_wrapped(src.view_of(), name, head, tail, if r == "" { name } else { r }, vm.int_arg(base, argc, 5), vm.int_arg(base, argc, 6))
+            vm.enter_realm(caller)
+            f?
         },
         // runScript(source, filename)
         61 => {
@@ -642,22 +666,39 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             let p = vm.compile_named(move src, name, 0, name)?
             vm.run_proto(p)?
         },
-        62 => { vm.node.resolve = a0; vm.node.load = a1; vm.node.meta = a2; .Undef },
-        // newSourceModule(key, source)
+        62 => {
+            vm.node.resolve = a0
+            vm.node.load = a1
+            vm.node.meta = a2
+            vm.node.dynamic = vm.arg(base, argc, 3)
+            .Undef
+        },
+        // newSourceModule(key, source, realm, name, line, column)
         63 => {
             let src = vm.source_arg(a1)
             let key = vm.text_of(a0)
+            let caller = vm.realm
+            vm.enter_realm(vm.realm_arg(a2))
             let r = try vm.new_source_module(key, src.clone())
+            vm.enter_realm(caller)
+            let shown = vm.text_of(vm.arg(base, argc, 3))
+            let (line_offset, column_offset) = (vm.int_arg(base, argc, 4), vm.int_arg(base, argc, 5))
+            if shown == "" { shown = key.clone() } else if r is .Ok(_) {
+                let si = vm.scripts.len() - 1
+                vm.scripts[si].name = shown.clone()
+                vm.scripts[si].line_offset = line_offset
+                vm.scripts[si].column_offset = column_offset
+            }
             match r {
                 .Ok(id) => .Num(id.to_f64()),
                 .Err(e) => {
                     let script = vm.scripts.len().to_u32()
-                    vm.scripts.push(Script { src, name: key })
+                    vm.scripts.push(Script { src, name: shown, line_offset, column_offset })
                     fail vm.throw_syntax_at(script, e.pos, e.msg)
                 },
             }
         },
-        // newSyntheticModule(key, names, evaluate)
+        // newSyntheticModule(key, names, evaluate, realm)
         64 => {
             let names: Vec<u32> = []
             let vals: Vec<Value> = []
@@ -666,7 +707,9 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
                     if vm.dense_get(o, i) is .Str(s) { names.push(vm.atom_of(s)); vals.push(.Undef) }
                 }
             }
-            .Num(vm.new_synthetic_module(vm.text_of(a0), names, vals, a2).to_f64())
+            let m = vm.new_synthetic_module(vm.text_of(a0), names, vals, a2)
+            vm.mods.recs[m.to_u64()].realm = vm.realm_arg(vm.arg(base, argc, 3))
+            .Num(m.to_f64())
         },
         // setSyntheticExport(id, name, value)
         65 => {
@@ -674,8 +717,8 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             if a1 is .Str(s) { let n = vm.atom_of(s); vm.set_synthetic_export(m, n, a2) }
             .Undef
         },
-        // runModule(id): evaluation promise
-        66 => .Obj(vm.run_module(vm.int_arg(base, argc, 0).to_u32())?),
+        // runModule(id, timeout, ownJobs): evaluation promise
+        66 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), true, vm.realm, if a1 is .Num(n) { n } else { -1.0 }, vm.to_boolean(a2))?,
         67 => .Obj(vm.module_namespace(vm.int_arg(base, argc, 0).to_u32())),
         // compileBuiltin(name, "params"): the wrapped function, or undefined
         68 => {
@@ -698,16 +741,64 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             let r = try parse_program(vm.source_arg(a0), true, true)
             .Bool(r is .Ok(_))
         },
-        // moduleGraph(id): links the module's graph and lists it
+        // moduleGraph(id, asIs): links the module's graph (unless asIs) and lists it
         72 => {
             let m = vm.int_arg(base, argc, 0).to_u32()
-            let g = vm.module_graph(m)?
+            let as_is = vm.to_boolean(a1)
+            let g = vm.module_graph(m, !as_is)?
             vm.handles.push(g)
-            vm.link_module(m)?
+            if !as_is { vm.link_module(m)? }
             g
         },
+        // newRealm(sandbox or undefined, allowCodegen): [realm, global]; without arguments the
+        // second one applies to the main realm
+        73 => {
+            if argc == 0 { vm.realms[0].no_codegen = true; return .Undef }
+            let r = vm.new_realm(a0)?
+            vm.realms[r.to_u64()].no_codegen = !vm.to_boolean(a1)
+            let ref_v = vm.alloc(Kind.RealmRef { id: r }, .Null, CLASS_OBJECT)
+            .Obj(vm.new_array([.Obj(ref_v), .Obj(vm.realm_global(r))]))
+        },
+        // compileScript(source, filename, referrer, line, column): script id
+        74 => {
+            let src = vm.source_arg(a0)
+            if src.len() > 1 && src[0] == 35 && src[1] == 33 { src[0] = 47; src[1] = 47 }
+            .Num(vm.compile_at(move src, vm.text_of(a1), 0, vm.text_of(a2), vm.int_arg(base, argc, 3), vm.int_arg(base, argc, 4))?.to_f64())
+        },
+        // runScriptIn(script, realm, timeout, ownJobs)
+        75 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), false, vm.realm_arg(a1), if a2 is .Num(n) { n } else { -1.0 }, vm.to_boolean(vm.arg(base, argc, 3)))?,
+        // timedOut(): whether the last failed run hit its limit
+        76 => { let t = vm.node.timed_out; vm.node.timed_out = false; .Bool(t) },
+        // setModuleLinks(id, ids)
+        77 => {
+            let m = vm.int_arg(base, argc, 0).to_u64()
+            if a1 is .Obj(o) {
+                for i in 0..std.num.min(vm.array_len(o).to_u64(), vm.mods.recs[m].loaded.len()) {
+                    if vm.dense_get(o, i) is .Num(n) { vm.mods.recs[m].loaded[i] = n.to_u32() }
+                }
+            }
+            .Undef
+        },
+        // moduleRequests(id): [specifier, attribute, value, ...] for each request
+        78 => {
+            let list = vm.new_array([])
+            vm.handles.push(.Obj(list))
+            for q in vm.mods.recs[vm.int_arg(base, argc, 0).to_u64()].code.requests.clone() {
+                let row: Vec<Value> = [.Str(q.spec)]
+                for a in q.attrs { row.push(.Str(a)) }
+                vm.array_push(list, .Obj(vm.new_array(row)))
+            }
+            .Obj(list)
+        },
+        79 => { vm.link_module(vm.int_arg(base, argc, 0).to_u32())?; .Undef },
         _ => .Undef,
     }
+}
+
+/// A realm argument: a `RealmRef`, or the main realm for anything else.
+priv fn Vm.realm_arg(vm: Vm, v: Value) -> u32 {
+    if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
+    0
 }
 
 /// Source text argument: strings keep lone surrogates, views are taken as UTF-8.

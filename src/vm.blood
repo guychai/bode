@@ -144,6 +144,8 @@ pub const I_EVAL: u64 = 36
 pub const I_ASYNC_ITERATOR_PROTO: u64 = 37
 pub const I_WEAKMAP_PROTO: u64 = 38
 pub const I_WEAKSET_PROTO: u64 = 39
+pub const I_WEAKREF_PROTO: u64 = 40
+pub const I_FINREG_PROTO: u64 = 41
 // 60..=88: buffers, typed arrays, DataView (b_buffer.blood)
 pub const I_SUPPRESSED_ERROR_PROTO: u64 = 91
 pub const I_COUNT: u64 = 92
@@ -169,6 +171,7 @@ pub struct Frame {
     args_obj: Value
     /// Generator object running this frame (Undef otherwise).
     gen: Value
+    realm: u32
 }
 
 @derive(Copy)
@@ -215,6 +218,14 @@ pub struct Vm {
     handles: Vec<Value>
     /// Pending exception value while a `Throw` failure propagates.
     exc: Value
+    /// Index of the current realm; its state is in the five fields below (realm.blood).
+    realm: u32
+    realms: Vec<Realm>
+    /// Script time limit (monotonic milliseconds, 0 for none) and the counter that paces its checks.
+    deadline: f64
+    ticks: u32
+    /// The limit was hit: exceptions pass all handlers until the timed run ends.
+    terminating: bool
     global: u32
     global_lex_names: Map<u32, u32>
     global_lex: Vec<Value>
@@ -224,7 +235,8 @@ pub struct Vm {
     gc_threshold: u64
     jobs: Vec<Job>
     natives: Vec<NativeCall>
-    templates: Map<u32, u32>
+    /// Template objects by realm and site.
+    templates: Map<u64, u32>
     /// Number of native call levels (to bound recursion).
     depth: u32
     out: std.bytes.Bytes
@@ -256,7 +268,7 @@ pub fn Vm.new() -> Vm {
     let vm = Vm {
         objs: [], free_objs: [], strs: [], free_strs: [], atoms: Map.new(), syms: [],
         sym_registry: Map.new(), protos: [], scripts: [], stack: Vec.with_capacity(1024), frames: [],
-        handlers: [], handles: [], exc: .Undef, global: 0, global_lex_names: Map.new(),
+        handlers: [], handles: [], exc: .Undef, realm: 0, realms: [Realm {}], deadline: 0.0, ticks: 0, terminating: false, global: 0, global_lex_names: Map.new(),
         global_lex: [], global_lex_const: [], intr: [], allocs: 0, gc_threshold: 200000, jobs: [], natives: [],
         templates: Map.new(), depth: 0, out: std.bytes.Bytes.new(), exit_code: 0,
         template_count: 0, bigints: BigHeap.new(), rng: 0x9E3779B97F4A7C15, rx: RxState.new(), text: TextTables {},
@@ -873,6 +885,7 @@ pub fn Vm.define_own(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool needs { 
     if vm.objs[oi].kind is .ModuleNs { .. } {
         if !(key is .Sym(_)) { return vm.ns_define(o, key, d)? }
     }
+    if vm.objs[oi].kind is .CtxGlobal { sandbox } { return vm.ctx_define(o, sandbox, key, d)? }
     if vm.objs[oi].kind is .Array { len, len_writable, .. } {
         if key == PropKey.Atom(A_LENGTH) {
             if d.is_accessor() { return false }
@@ -951,6 +964,7 @@ pub fn Vm.delete_prop(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fai
     let oi = o.to_u64()
     match vm.objs[oi].kind {
         .Proxy { .. } => return vm.proxy_delete(o, key)?,
+        .CtxGlobal { sandbox } => { if !vm.delete_prop(sandbox, key)? { return false } },
         .TypedArray { .. } => {
             let i = vm.ta_key_index(key)
             if i != TA_NOT_NUMERIC { return i >= vm.ta_view(o).len }
@@ -1014,6 +1028,7 @@ pub fn Vm.get_with(mut vm: Vm, o: u32, key: PropKey, receiver: Value) -> Value n
         // fast paths
         match vm.objs[ci].kind {
             .Proxy { .. } => return vm.proxy_get(cur, key, receiver)?,
+            .CtxGlobal { sandbox } => { if vm.ctx_get(cur, sandbox, key)? is .Some(v) { return v } },
             .MappedArgs { .. } => vm.mapped_sync(cur),
             .TypedArray { .. } => {
                 let i = vm.ta_key_index(key)
@@ -1154,6 +1169,9 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
         if vm.objs[ci].kind is .Proxy { .. } {
             return vm.proxy_set(cur, key, v, receiver)?
         }
+        if vm.objs[ci].kind is .CtxGlobal { sandbox } {
+            if vm.ctx_set(cur, sandbox, key, v, receiver)? is .Some(done) { return done }
+        }
         if vm.is_typed_array(cur) {
             let i = vm.ta_key_index(key)
             if i != TA_NOT_NUMERIC {
@@ -1244,6 +1262,7 @@ pub fn Vm.has_property(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fa
     let cur = o
     loop {
         if vm.objs[cur.to_u64()].kind is .Proxy { .. } { return vm.proxy_has(cur, key)? }
+        if vm.objs[cur.to_u64()].kind is .CtxGlobal { sandbox } { if vm.has_own(sandbox, key)? { return true } }
         if vm.get_own_desc(cur, key).is_some() { return true }
         if vm.is_typed_array(cur) { if vm.ta_key_index(key) != TA_NOT_NUMERIC { return false } }
         let p = vm.objs[cur.to_u64()].proto
@@ -1254,6 +1273,7 @@ pub fn Vm.has_property(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fa
 
 pub fn Vm.has_own(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return (vm.proxy_get_own(o, key)?).is_some() }
+    if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } { if vm.has_own(sandbox, key)? { return true } }
     vm.ns_check_tdz(o, key)?
     vm.get_own_desc(o, key).is_some()
 }
@@ -1358,8 +1378,8 @@ pub fn Vm.own_data(mut vm: Vm, o: u32, name: str) -> Value {
 /// Per-function data slot of a native function object.
 pub fn Vm.set_native_data(mut vm: Vm, f: u32, d: Value) {
     let fi = f.to_u64()
-    if vm.objs[fi].kind is .Native { id, ctor, .. } {
-        vm.objs[fi].kind = Kind.Native { id, ctor, data: d }
+    if vm.objs[fi].kind is .Native { id, realm, ctor, .. } {
+        vm.objs[fi].kind = Kind.Native { id, realm, ctor, data: d }
     }
 }
 

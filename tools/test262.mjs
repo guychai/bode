@@ -28,7 +28,7 @@ const OUT_DIR = path.join(ROOT, "tests/test262");
 // Features we deliberately skip (host- or proposal-specific, not planned soon).
 const SKIP_FEATURES = new Set([
   "Temporal", "Intl",
-  "tail-call-optimization", "IsHTMLDDA", "cross-realm", "host-gc-required",
+  "tail-call-optimization", "IsHTMLDDA", "host-gc-required",
   "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm", "import-defer", "source-phase-imports",
   "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",

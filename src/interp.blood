@@ -40,20 +40,26 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
         .Closure { .. } => {
             if vm.is_async_fn_closure(fo) { return vm.start_async_fn(fo, base, argc)? }
             let entry = vm.frames.len()
-            vm.push_frame(fo, base, argc, construct, new_target, true)?
+            let caller = vm.realm
+            let pushed = try vm.push_frame(fo, base, argc, construct, new_target, true)
+            if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
             vm.depth += 1
             let r = try vm.run(entry)
             vm.depth -= 1
+            vm.enter_realm(caller)
             r?
         },
-        .Native { id, ctor, .. } => {
+        .Native { id, realm, ctor, .. } => {
             if construct && !ctor { fail vm.throw_type("${vm.describe(f)} is not a constructor") }
             let this = vm.stack[base + 1]
             let hmark = vm.handles.len()
             vm.depth += 1
             let nt = if construct { new_target } else { Value.Undef }
             vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct })
+            let caller = vm.realm
+            vm.enter_realm(realm)
             let r = try vm.call_native(id, fo, this, base + 2, argc, nt)
+            vm.enter_realm(caller)
             vm.depth -= 1
             vm.natives.truncate(vm.natives.len() - 1)
             vm.handles.truncate(hmark)
@@ -86,9 +92,10 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
 
 /// Pushes a frame for closure `fo` whose callee sits at stack[base].
 pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool, new_target: Value, entry: bool) needs { Io } fails { Throw } {
-    let Kind.Closure { proto, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, derived, .. } = vm.objs[fo.to_u64()].kind else {
+    let Kind.Closure { proto, realm, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, derived, .. } = vm.objs[fo.to_u64()].kind else {
         fail vm.throw_type("not a function")
     }
+    vm.enter_realm(realm)
     let pi = proto.to_u64()
     let kind = vm.protos[pi].kind
     let strict = vm.protos[pi].strict
@@ -126,7 +133,7 @@ pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool,
     vm.frames.push(Frame {
         func: .Obj(fo), proto, pc: 0, env, this_val, new_target: nt,
         base: (base + 2).to_u32(), argc: argc.to_u32(), locals: locals.to_u32(),
-        construct, entry, args_obj: .Undef, gen: .Undef,
+        construct, entry, args_obj: .Undef, gen: .Undef, realm,
     })
     if vm.frames.len() > 10000 {
         vm.frames.truncate(vm.frames.len() - 1)
@@ -149,6 +156,7 @@ pub fn Vm.get_prototype_from_ctor(mut vm: Vm, nt: Value, fallback: u64) -> Value
                 _ => break,
             }
         }
+        return vm.proto_in(vm.function_realm(cur), fallback)
     }
     vm.proto_of(fallback)
 }
@@ -169,6 +177,9 @@ pub fn Vm.run(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
 /// Transfers control to the innermost handler at or above frame `entry`. Returns false (after
 /// popping frames down past `entry`) when there is none.
 pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
+    if vm.terminating {
+        while vm.handlers.len() > 0 && vm.handlers[vm.handlers.len() - 1].frame.to_u64() >= entry { vm.handlers.truncate(vm.handlers.len() - 1) }
+    }
     if vm.handlers.len() > 0 {
         let h = vm.handlers[vm.handlers.len() - 1]
         if h.frame.to_u64() >= entry {
@@ -179,6 +190,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
             vm.frames[fi].env = h.env
             vm.stack.truncate(h.sp.to_u64())
             vm.stack.push(vm.exc)
+            vm.enter_realm(vm.frames[fi].realm)
             return true
         }
     }
@@ -196,6 +208,8 @@ priv fn Vm.do_return(mut vm: Vm, r: Value) -> Value needs { Io } fails { Throw }
     let result = r
     if construct && !(r is .Obj(_)) {
         let pi = vm.frames[fi].proto.to_u64()
+        // these errors belong to the caller
+        if vm.protos[pi].derived && fi > 0 && !(vm.frames[fi].this_val is .Obj(_) && r is .Undef) { vm.enter_realm(vm.frames[fi - 1].realm) }
         if vm.protos[pi].derived && !(r is .Undef) {
             fail vm.throw_type("Derived constructors may only return object or undefined")
         }
@@ -207,6 +221,7 @@ priv fn Vm.do_return(mut vm: Vm, r: Value) -> Value needs { Io } fails { Throw }
     }
     let base = vm.frames[fi].base.to_u64() - 2
     vm.frames.truncate(vm.frames.len() - 1)
+    if fi > 0 { vm.enter_realm(vm.frames[fi - 1].realm) }
     vm.stack.truncate(base)
     result
 }
@@ -261,7 +276,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     let home = if is_arrow { vm.frame_home(fi) } else { Value.Undef }
     let fp = vm.closure_proto_for(p)
     let env = vm.frames[fi].env
-    let o = vm.alloc(Kind.Closure { proto: p, env, this_val, new_target: nt, home, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    let o = vm.alloc(Kind.Closure { proto: p, realm: vm.realm, env, this_val, new_target: nt, home, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
     let len = vm.protos[pi].length
     vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: .Num(len.to_f64()), setter: .Undef, flags: F_CONFIGURABLE })
     let name = vm.protos[pi].name
@@ -743,7 +758,10 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 vm.stack.push(.Str(s))
             },
             .Jmp(t) => {
-                if t < pc { vm.maybe_gc() }
+                if t < pc {
+                    vm.maybe_gc()
+                    if vm.deadline > 0.0 { vm.check_deadline()? }
+                }
                 vm.frames[fi].pc = t
             },
             .JmpIfFalse(t) => {
@@ -755,7 +773,10 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 let v = vm.pop()
                 let b = match v { .Bool(x) => x, _ => vm.to_boolean(v) }
                 if b {
-                    if t < pc { vm.maybe_gc() }
+                    if t < pc {
+                        vm.maybe_gc()
+                        if vm.deadline > 0.0 { vm.check_deadline()? }
+                    }
                     vm.frames[fi].pc = t
                 }
             },
@@ -1040,7 +1061,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             .AnnexBSetGlobal(a) => vm.op_annexb_set_global(a)?,
             .DeleteGlobalName(a) => vm.op_delete_global(a)?,
             .GlobalProbe(a) => {
-                let r = vm.global_lex_names.contains(a) || vm.has_property(vm.global, vm.key_of_atom(a))?
+                let r = vm.global_lex_names.contains(a) || vm.has_property(vm.global, vm.key_of_atom(a))? || vm.ctx_declares(vm.global, vm.key_of_atom(a))?
                 vm.stack.push(.Bool(r))
             },
             .SetGlobalProbed(a) => {
@@ -1217,12 +1238,14 @@ pub fn Vm.copy_data_props(mut vm: Vm, target: u32, src: Value, excluded: u32) ne
 /// [[OwnPropertyKeys]] including Proxy.
 pub fn Vm.own_property_keys(mut vm: Vm, o: u32) -> Vec<PropKey> needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.proxy_own_keys(o)? }
+    if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } { return vm.ctx_keys(o, sandbox)? }
     vm.own_keys(o)
 }
 
 /// [[GetOwnProperty]] including Proxy.
 pub fn Vm.get_own_property(mut vm: Vm, o: u32, k: PropKey) -> Option<Desc> needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.proxy_get_own(o, k)? }
+    if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } { return vm.ctx_own_property(o, sandbox, k)? }
     vm.ns_check_tdz(o, k)?
     vm.get_own_desc(o, k)
 }
@@ -1354,6 +1377,9 @@ priv fn Vm.get_global(mut vm: Vm, a: u32, for_typeof: bool) -> Value needs { Io 
     }
     let g = vm.global
     let k = vm.key_of_atom(a)
+    if vm.objs[g.to_u64()].kind is .CtxGlobal { sandbox } {
+        if vm.ctx_get(g, sandbox, k)? is .Some(v) { return v }
+    }
     // fast own data property
     let pi = vm.find_prop(g, k)
     if pi != NONE {
@@ -1378,7 +1404,7 @@ priv fn Vm.set_global(mut vm: Vm, a: u32, v: Value, strict: bool) needs { Io } f
     let g = vm.global
     let k = vm.key_of_atom(a)
     if strict {
-        if !vm.has_property(g, k)? { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
+        if !vm.has_property(g, k)? && !vm.ctx_declares(g, k)? { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
     }
     vm.put_value(.Obj(g), k, v, strict)?
 }

@@ -1,0 +1,283 @@
+/// Realms: separate sets of global object, global lexical bindings and intrinsics.
+///
+/// The current realm's state lives directly in the VM (`global`, `global_lex*`, `intr`) so that
+/// ordinary code pays nothing for it; `enter_realm` exchanges it with the table entry. Functions
+/// carry the realm they were created in, and calls, returns and exception handlers switch to the
+/// realm of the frame that runs next. Realm 0 is the program's own and always exists; others are
+/// freed once none of their functions, nor a `RealmRef`, is reachable.
+namespace bode
+
+pub struct Realm {
+    global: u32 = NONE
+    lex_names: Map<u32, u32> = Map.new()
+    lex: Vec<Value> = []
+    lex_const: Vec<bool> = []
+    intr: Vec<u32> = []
+    /// Reached in the current collection.
+    live: bool = false
+    free: bool = false
+    /// eval and Function may not compile strings here.
+    no_codegen: bool = false
+}
+
+/// Makes realm `r` current.
+pub fn Vm.enter_realm(mut vm: Vm, r: u32) {
+    if vm.realm != r { vm.switch_realm(r) }
+}
+
+priv fn Vm.switch_realm(mut vm: Vm, r: u32) {
+    let from = vm.realm.to_u64()
+    let to = r.to_u64()
+    vm.realms[from].global = vm.global
+    vm.global = vm.realms[to].global
+    let names = std.mem.replace(mut vm.realms[to].lex_names, Map.new())
+    vm.realms[from].lex_names = std.mem.replace(mut vm.global_lex_names, names)
+    let lex = std.mem.take(mut vm.realms[to].lex)
+    vm.realms[from].lex = std.mem.replace(mut vm.global_lex, lex)
+    let consts = std.mem.take(mut vm.realms[to].lex_const)
+    vm.realms[from].lex_const = std.mem.replace(mut vm.global_lex_const, consts)
+    let intr = std.mem.take(mut vm.realms[to].intr)
+    vm.realms[from].intr = std.mem.replace(mut vm.intr, intr)
+    vm.realm = r
+}
+
+/// Creates a realm with fresh builtins. With a sandbox its global object consults that first.
+pub fn Vm.new_realm(mut vm: Vm, sandbox: Value) -> u32 needs { Io } fails { Throw } {
+    let id = vm.realms.len().to_u32()
+    for i in 1..vm.realms.len() { if vm.realms[i].free { id = i.to_u32(); break } }
+    let intr: Vec<u32> = []
+    for _ in 0..I_COUNT { intr.push(NONE) }
+    let fresh = Realm { intr }
+    if id.to_u64() == vm.realms.len() { vm.realms.push(fresh) } else { vm.realms[id.to_u64()] = fresh }
+    let caller = vm.realm
+    vm.enter_realm(id)
+    vm.init_realm()
+    vm.install_silent_console()
+    let g = vm.global
+    for name in ["print", "$262"] {
+        let k = PropKey.Atom(vm.intern_str(name))
+        let pi = vm.find_prop(g, k)
+        if pi != NONE { vm.remove_prop(g, pi) }
+    }
+    let r = try vm.install_js_builtins()
+    if sandbox is .Obj(s) { vm.objs[g.to_u64()].kind = Kind.CtxGlobal { sandbox: s } }
+    vm.enter_realm(caller)
+    r?
+    id
+}
+
+/// `console` as V8 provides it without an inspector: its methods do nothing.
+priv fn Vm.install_silent_console(mut vm: Vm) {
+    let console = vm.new_object()
+    for name in ["debug", "error", "info", "log", "warn", "dir", "dirxml", "table", "trace", "group", "groupCollapsed", "groupEnd",
+        "clear", "count", "countReset", "assert", "profile", "profileEnd", "time", "timeLog", "timeEnd", "timeStamp", "context", "createTask"] {
+        let f = vm.native_fn(name, 0, N_GLOBAL + 8, false)
+        let k = PropKey.Atom(vm.intern_str(name))
+        vm.put(console, k, .Obj(f), F_DEFAULT)
+    }
+    vm.put(console, .Sym(SYM_TO_STRING_TAG), vm.str_value("console"), F_CONFIGURABLE)
+    vm.def_value(vm.global, "console", .Obj(console), F_HIDDEN)
+}
+
+/// Fails when the current realm forbids compiling strings.
+pub fn Vm.check_codegen(mut vm: Vm) fails { Throw } {
+    if vm.realms[vm.realm.to_u64()].no_codegen { fail vm.throw_error(I_EVAL_ERROR_PROTO, "Code generation from strings disallowed for this context") }
+}
+
+/// Runs script (or module, when `is_module`) `p` in realm `r` for at most `timeout` milliseconds (negative: no limit). With
+/// `own_jobs`, promise jobs it creates run before this returns, within the limit. A run that
+/// takes too long fails with the exception `null` and sets `vm.node.timed_out`.
+pub fn Vm.run_timed(mut vm: Vm, p: u32, is_module: bool, r: u32, timeout: f64, own_jobs: bool) -> Value needs { Io } fails { Throw } {
+    let caller = vm.realm
+    let outer = vm.deadline
+    if timeout >= 0.0 {
+        let mine = std.perf.now_ns().to_f64() / 1000000.0 + timeout
+        vm.deadline = if outer > 0.0 { std.f64.min(outer, mine) } else { mine }
+    }
+    let waiting: Vec<Job> = if own_jobs { std.mem.take(mut vm.jobs) } else { [] }
+    vm.enter_realm(r)
+    let res = try {
+        let v = if is_module { Value.Obj(vm.run_module(p)?) } else { vm.run_proto(p)? }
+        if own_jobs {
+            vm.handles.push(v)
+            vm.run_jobs()?
+        }
+        v
+    }
+    vm.enter_realm(caller)
+    if own_jobs { vm.jobs = waiting }
+    vm.deadline = outer
+    if vm.terminating && !(outer > 0.0 && vm.past_deadline()) {
+        vm.terminating = false
+        vm.node.timed_out = true
+        fail vm.throw_value(.Null)
+    }
+    res?
+}
+
+/// The realm a function object belongs to (GetFunctionRealm for plain functions).
+pub fn Vm.function_realm(vm: Vm, f: u32) -> u32 {
+    if f == NONE { return vm.realm }
+    match vm.objs[f.to_u64()].kind {
+        .Closure { realm, .. } => realm,
+        .Native { realm, .. } => realm,
+        _ => vm.realm,
+    }
+}
+
+/// Intrinsic `slot` of realm `r`, or NONE.
+pub fn Vm.intr_in(vm: Vm, r: u32, slot: u64) -> u32 {
+    if r == vm.realm { return vm.intr[slot] }
+    let intr = vm.realms[r.to_u64()].intr.view_of()
+    if slot < intr.len() { intr[slot] } else { NONE }
+}
+
+pub fn Vm.proto_in(mut vm: Vm, r: u32, slot: u64) -> Value {
+    let p = vm.intr_in(r, slot)
+    if p == NONE { vm.proto_of(slot) } else { .Obj(p) }
+}
+
+pub fn Vm.realm_global(vm: Vm, r: u32) -> u32 {
+    if r == vm.realm { vm.global } else { vm.realms[r.to_u64()].global }
+}
+
+// ---------------------------------------------------------------- garbage collection
+
+/// Adds the roots of realm `r` (the current realm's are always marked).
+pub fn Vm.mark_realm(mut vm: Vm, r: u32, mut work: Vec<Value>) {
+    let ri = r.to_u64()
+    if vm.realms[ri].live { return }
+    vm.realms[ri].live = true
+    if vm.realms[ri].global != NONE { work.push(.Obj(vm.realms[ri].global)) }
+    for v in vm.realms[ri].lex { work.push(v) }
+    for i in vm.realms[ri].intr { if i != NONE { work.push(.Obj(i)) } }
+}
+
+pub fn Vm.free_dead_realms(mut vm: Vm) {
+    for i in 1..vm.realms.len() {
+        if vm.realms[i].live || vm.realms[i].free { continue }
+        vm.realms[i] = Realm { free: true }
+        let dead: Vec<u64> = []
+        vm.templates.for_each { k, v => { let _ = v; if k >> 32 == i { dead.push(k) } } }
+        for k in dead { let _ = vm.templates.remove(k) }
+    }
+}
+
+// ---------------------------------------------------------------- time limits
+
+/// Fails with an uncatchable exception once the running script's time is up.
+pub fn Vm.check_deadline(mut vm: Vm) fails { Throw } {
+    vm.ticks += 1
+    if vm.terminating { fail Throw {} }
+    if vm.ticks < 512 { return }
+    vm.ticks = 0
+    if vm.past_deadline() {
+        vm.terminating = true
+        vm.exc = .Undef
+        fail Throw {}
+    }
+}
+
+pub fn Vm.past_deadline(vm: Vm) -> bool { std.perf.now_ns().to_f64() / 1000000.0 >= vm.deadline }
+
+// ---------------------------------------------------------------- contextified globals
+
+/// Reads through the sandbox; `None` when it has no such property.
+pub fn Vm.ctx_get(mut vm: Vm, g: u32, sandbox: u32, key: PropKey) -> Option<Value> needs { Io } fails { Throw } {
+    let v = vm.get_with(sandbox, key, .Obj(sandbox))?
+    if v is .Undef { if !vm.has_property(sandbox, key)? { return .None } }
+    if v.obj_id() == sandbox { return .Some(.Obj(g)) }
+    .Some(v)
+}
+
+/// Whether an assignment to the unresolvable name `key` still finds it in the sandbox.
+pub fn Vm.ctx_declares(mut vm: Vm, g: u32, key: PropKey) -> bool needs { Io } fails { Throw } {
+    let Kind.CtxGlobal { sandbox } = vm.objs[g.to_u64()].kind else { return false }
+    vm.has_property(sandbox, key)?
+}
+
+/// Assignment goes to the sandbox, except to read-only globals and through derived receivers.
+/// `None` leaves the assignment to the global object itself.
+pub fn Vm.ctx_set(mut vm: Vm, g: u32, sandbox: u32, key: PropKey, v: Value, receiver: Value) -> Option<bool> needs { Io } fails { Throw } {
+    if receiver.obj_id() != g { return .None }
+    let on_global = false
+    let cur = g
+    loop {
+        if vm.get_own_desc(cur, key) is .Some(d) {
+            if d.is_data() && !d.writable { return .Some(false) }
+            on_global = true
+            break
+        }
+        let .Obj(next) = vm.objs[cur.to_u64()].proto else { break }
+        cur = next
+    }
+    let on_sandbox = false
+    let at = Value.Obj(sandbox)
+    loop {
+        let .Obj(o) = at else { break }
+        if vm.get_own_property(o, key)? is .Some(d) {
+            if d.is_data() && !d.writable { return .Some(false) }
+            on_sandbox = true
+            break
+        }
+        at = vm.get_proto(o)?
+    }
+    if key is .Sym(_) { if !on_global && !on_sandbox { return .Some(vm.define_own_ordinary(g, key, data_desc(v, F_DEFAULT))) } }
+    let done = vm.set_with(sandbox, key, v, .Obj(sandbox))?
+    if !done && !on_sandbox && !on_global { return .Some(vm.define_own_ordinary(g, key, data_desc(v, F_DEFAULT))) }
+    // declared variables also live on the global object
+    let pi = vm.find_prop(g, key)
+    if pi != NONE {
+        let p = vm.objs[g.to_u64()].props[pi.to_u64()]
+        if p.flags & (F_ACCESSOR | F_WRITABLE) == F_WRITABLE { vm.objs[g.to_u64()].props[pi.to_u64()].value = v }
+    }
+    .Some(true)
+}
+
+/// A definition reaches both objects, unless the global's own property is fixed.
+pub fn Vm.ctx_define(mut vm: Vm, g: u32, sandbox: u32, key: PropKey, d: Desc) -> bool needs { Io } fails { Throw } {
+    if vm.get_own_desc(g, key) is .Some(own) {
+        if own.is_data() && !own.writable && !own.configurable { return vm.define_own_ordinary(g, key, d) }
+    }
+    if vm.define_own(sandbox, key, d)? { return true }
+    vm.define_own_ordinary(g, key, d)
+}
+
+pub fn Vm.ctx_own_property(mut vm: Vm, g: u32, sandbox: u32, key: PropKey) -> Option<Desc> needs { Io } fails { Throw } {
+    let d = vm.get_own_property(sandbox, key)?
+    if d is .Some(_) { return d }
+    vm.get_own_desc(g, key)
+}
+
+/// The global's own keys followed by the sandbox's.
+pub fn Vm.ctx_keys(mut vm: Vm, g: u32, sandbox: u32) -> Vec<PropKey> needs { Io } fails { Throw } {
+    let theirs = vm.own_property_keys(sandbox)?
+    let idx: Vec<u32> = []
+    let names: Vec<PropKey> = []
+    let syms: Vec<PropKey> = []
+    for k in vm.own_keys(g) {
+        match k { .Idx(i) => idx.push(i), .Sym(_) => syms.push(k), _ => names.push(k) }
+    }
+    for k in theirs {
+        if vm.find_prop(g, k) != NONE { continue }
+        match k { .Idx(i) => idx.push(i), .Sym(_) => syms.push(k), _ => names.push(k) }
+    }
+    idx.sort()
+    let out: Vec<PropKey> = []
+    for i in idx { out.push(.Idx(i)) }
+    for k in names { out.push(k) }
+    for k in syms { out.push(k) }
+    out
+}
+
+/// Declares a `var` or function of a script in a contextified realm: a plain assignment on the
+/// sandbox plus a fixed binding on the global itself.
+pub fn Vm.ctx_declare(mut vm: Vm, g: u32, sandbox: u32, key: PropKey, v: Value, flags: u8, overwrite: bool) needs { Io } fails { Throw } {
+    if overwrite || !vm.has_property(sandbox, key)? { let _ = vm.set_with(sandbox, key, v, .Obj(sandbox))? }
+    if overwrite || vm.find_prop(g, key) == NONE {
+        let own = vm.find_prop(g, key)
+        if own == NONE { vm.push_prop(g, Prop { key, value: v, setter: .Undef, flags }) } else {
+            let _ = vm.define_own_ordinary(g, key, Desc { value: v, has_value: true })
+        }
+    }
+}
