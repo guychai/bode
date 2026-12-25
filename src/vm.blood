@@ -218,6 +218,10 @@ pub struct Vm {
     code: Vec<Op>
     /// What fused instructions in `code` replaced, in order (fuse.blood).
     fused: Vec<Fused>
+    /// Shapes and inline caches (shape.blood).
+    shapes: Shapes
+    ics: Vec<Ic>
+    epoch: u32
     /// Result of the interpreter loop that ends (exec_op).
     result: Value
     scripts: Vec<Script>
@@ -290,7 +294,7 @@ pub struct Vm {
 pub fn Vm.new() -> Vm {
     let vm = Vm {
         objs: [], free_objs: [], strs: [], free_strs: [], atoms: Map.new(), syms: [],
-        sym_registry: Map.new(), protos: [], code: [], fused: [], result: .Undef, scripts: [], stack: Vec.with_capacity(1024), frames: [],
+        sym_registry: Map.new(), protos: [], code: [], fused: [], shapes: Shapes {}, ics: [], epoch: 0, result: .Undef, scripts: [], stack: Vec.with_capacity(1024), frames: [],
         handlers: [], handles: [], exc: .Undef, realm: 0, realms: [Realm {}], deadline: 0.0, ticks: 0, terminating: false, sigint: -1, global: 0, global_lex_names: Map.new(),
         global_lex: [], global_lex_const: [], intr: [], allocs: 0, gc_threshold: 200000, heap_limit: 0, heap_full: false, jobs: [], job_floor: 0, natives: [],
         templates: Map.new(), depth: 0, max_depth: 400, out: std.bytes.Bytes.new(), exit_code: 0,
@@ -427,7 +431,7 @@ pub fn Vm.alloc(mut vm: Vm, move kind: Kind, proto: Value, class: u8) -> u32 {
 /// Allocates an object with its list of values (array elements, scope slots, ...).
 pub fn Vm.alloc_with(mut vm: Vm, move kind: Kind, proto: Value, class: u8, move elems: Vec<Value>) -> u32 {
     vm.allocs += 1
-    let o = Obj { kind, proto, props: [], elems, index: [], extensible: true, mark: false, class }
+    let o = Obj { kind, proto, props: [], elems, index: [], shape: NO_SHAPE, extensible: true, mark: false, watched: false, class }
     if vm.free_objs.len() > 0 {
         let i = vm.free_objs.pop() ?? 0
         vm.objs[i.to_u64()] = o
@@ -520,6 +524,11 @@ pub fn Vm.push_prop(mut vm: Vm, o: u32, p: Prop) {
     let oi = o.to_u64()
     vm.objs[oi].props.push(p)
     let n = vm.objs[oi].props.len()
+    if vm.objs[oi].shape > DICT_SHAPE {
+        let s = if n > SHAPE_PROPS { DICT_SHAPE } else { vm.next_shape(vm.objs[oi].shape, p.key, p.flags) }
+        vm.objs[oi].shape = s
+    }
+    if vm.objs[oi].watched { vm.epoch = vm.epoch.wrapping_add(1) }
     if n <= PROPS_LINEAR { return }
     if n * 2 > vm.objs[oi].index.len() { vm.build_index(o); return }
     let mask = vm.objs[oi].index.len() - 1
@@ -547,7 +556,17 @@ priv fn Vm.build_index(mut vm: Vm, o: u32) {
 pub fn Vm.remove_prop(mut vm: Vm, o: u32, i: u32) {
     let oi = o.to_u64()
     let _ = try vm.objs[oi].props.remove(i.to_u64())
+    vm.reshaped(o)
+    // deleted keys mark a dictionary
+    vm.objs[oi].shape = DICT_SHAPE
     if vm.objs[oi].props.len() > PROPS_LINEAR { vm.build_index(o) } else { vm.objs[oi].index = [] }
+}
+
+/// Overwrites the property at place `i` with another one of the same key.
+priv fn Vm.replace_prop_at(mut vm: Vm, o: u32, i: u32, p: Prop) {
+    let changed = vm.objs[o.to_u64()].props[i.to_u64()].flags != p.flags
+    vm.objs[o.to_u64()].props[i.to_u64()] = p
+    if changed { vm.reshaped(o) }
 }
 
 /// Defines/overwrites a data property directly (no checks). For builtin setup and literals.
@@ -557,7 +576,7 @@ pub fn Vm.put(mut vm: Vm, o: u32, key: PropKey, v: Value, flags: u8) {
     }
     let pi = vm.find_prop(o, key)
     if pi != NONE {
-        vm.objs[o.to_u64()].props[pi.to_u64()] = Prop { key, value: v, setter: NONE, flags }
+        vm.replace_prop_at(o, pi, Prop { key, value: v, setter: NONE, flags })
         return
     }
     vm.push_prop(o, Prop { key, value: v, setter: NONE, flags })
@@ -572,7 +591,7 @@ pub fn Vm.put_accessor(mut vm: Vm, o: u32, key: PropKey, getter: Value, setter: 
     let pi = vm.find_prop(o, key)
     let p = Prop { key, value: getter, setter: setter.obj_id(), flags: flags | F_ACCESSOR }
     if pi != NONE {
-        vm.objs[o.to_u64()].props[pi.to_u64()] = p
+        vm.replace_prop_at(o, pi, p)
         return
     }
     vm.push_prop(o, p)
@@ -899,7 +918,7 @@ priv fn Vm.replace_prop(mut vm: Vm, o: u32, key: PropKey, p: Prop) {
         }
     }
     let pi = vm.find_prop(o, key)
-    if pi != NONE { vm.objs[oi].props[pi.to_u64()] = p } else { vm.push_prop(o, p) }
+    if pi != NONE { vm.replace_prop_at(o, pi, p) } else { vm.push_prop(o, p) }
 }
 
 priv fn Vm.bump_array_len(mut vm: Vm, o: u32, key: PropKey) {
@@ -1056,7 +1075,7 @@ pub fn Vm.set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Io } fails { T
         if vm.objs[w.to_u64()].kind is .Proxy { .. } { break }
         walk = vm.objs[w.to_u64()].proto
     }
-    vm.objs[oi].proto = p
+    vm.change_proto(o, p)
     true
 }
 

@@ -143,6 +143,42 @@ pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool,
     }
 }
 
+/// Starts a call like push_frame if it is a plain one of a closure of this realm. `argc` arguments
+/// are on the stack above the function and `this`.
+@inline
+priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
+    let locals = vm.stack.len()
+    let base = locals - argc.to_u64() - 2
+    let .Obj(fo) = vm.stack[base] else { return false }
+    let Kind.Closure { proto, realm, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, .. } = vm.objs[fo.to_u64()].kind else { return false }
+    let pi = proto.to_u64()
+    if realm != vm.realm || is_class_ctor || vm.protos[pi].is_async || vm.allocs >= vm.gc_threshold || vm.frames.len() >= 10000 { return false }
+    let this_val = vm.stack[base + 1]
+    let new_target = Value.Undef
+    if vm.protos[pi].kind == FK_ARROW {
+        this_val = cap_this
+        new_target = obj_or_undef(cap_nt)
+    } else if !vm.protos[pi].strict && !(this_val is .Obj(_)) {
+        if !this_val.is_nullish() { return false }
+        this_val = .Obj(vm.global)
+    }
+    let code = vm.protos[pi].code_at
+    for _ in 0..vm.protos[pi].nlocals { vm.stack.push(.Undef) }
+    vm.frames.push(Frame {
+        func: .Obj(fo), proto, pc: 0, env, this_val, new_target, base: (base + 2).to_u32(), argc, locals: locals.to_u32(),
+        construct: false, entry: false, gen: .Undef, realm, code,
+    })
+    true
+}
+
+/// True when returning from frame `fi` only means dropping it.
+@inline
+priv fn Vm.can_leave(vm: Vm, fi: u64) -> bool {
+    if vm.frames[fi].entry || vm.frames[fi].construct || vm.frames[fi - 1].realm != vm.realm { return false }
+    let n = vm.handlers.len()
+    n == 0 || vm.handlers[n - 1].frame.to_u64() < fi
+}
+
 /// GetPrototypeFromConstructor(newTarget, default intrinsic).
 pub fn Vm.get_prototype_from_ctor(mut vm: Vm, nt: Value, fallback: u64) -> Value needs { Io } fails { Throw } {
     if nt is .Obj(o) {
@@ -504,6 +540,109 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 continue
             },
             .TryEnd => { vm.handlers.truncate(vm.handlers.len() - 1); continue },
+            // ---- calls of JavaScript functions, and returns to them
+            .Call(argc) => {
+                vm.frames[fi].pc = (ip - code).to_u32()
+                if vm.enter_closure(argc) {
+                    fi += 1
+                    code = vm.frames[fi].code.to_u64()
+                    locals = vm.frames[fi].locals.to_u64()
+                    ip = code
+                    continue
+                }
+            },
+            .Return | .ReturnUndef => {
+                if vm.can_leave(fi) {
+                    let r = if op is .Return { vm.stack[vm.stack.len() - 1] } else { Value.Undef }
+                    vm.stack.truncate(vm.frames[fi].base.to_u64() - 2)
+                    vm.stack.push(r)
+                    vm.frames.truncate(fi)
+                    fi -= 1
+                    code = vm.frames[fi].code.to_u64()
+                    locals = vm.frames[fi].locals.to_u64()
+                    ip = code + vm.frames[fi].pc.to_u64()
+                    continue
+                }
+                if op is .ReturnUndef { vm.stack.push(.Undef); op = .Return; ip += 1 }
+            },
+            // ---- cached properties
+            .GetPropIc { ic, .. } => {
+                let n = vm.stack.len() - 1
+                let c = vm.ics[ic.to_u64()]
+                if vm.stack[n] is .Obj(o) {
+                    if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR {
+                        if c.holder == NONE { vm.stack[n] = vm.objs[o.to_u64()].props[c.idx.to_u64()].value; continue }
+                        if c.epoch == vm.epoch { vm.stack[n] = vm.objs[c.holder.to_u64()].props[c.idx.to_u64()].value; continue }
+                    }
+                }
+            },
+            .GetLengthIc { .. } => {
+                let n = vm.stack.len() - 1
+                match vm.stack[n] {
+                    .Obj(o) => if vm.objs[o.to_u64()].kind is .Array { len, .. } { vm.stack[n] = .Num(len.to_f64()); continue },
+                    .Str(s) => { vm.stack[n] = .Num(vm.strs[s.to_u64()].units.len().to_f64()); continue },
+                    _ => {},
+                }
+            },
+            .GetMethodIc { ic, .. } => {
+                let n = vm.stack.len() - 1
+                let c = vm.ics[ic.to_u64()]
+                if vm.stack[n] is .Obj(o) {
+                    if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
+                        let h = if c.holder == NONE { o } else { c.holder }
+                        vm.stack.push(vm.stack[n])
+                        vm.stack[n] = vm.objs[h.to_u64()].props[c.idx.to_u64()].value
+                        ip += 1
+                        continue
+                    }
+                }
+            },
+            .GetPropKeepIc { ic, .. } => {
+                let c = vm.ics[ic.to_u64()]
+                if vm.stack[vm.stack.len() - 1] is .Obj(o) {
+                    if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
+                        let h = if c.holder == NONE { o } else { c.holder }
+                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        continue
+                    }
+                }
+            },
+            .DefinePropIc { atom, ic } => {
+                let n = vm.stack.len()
+                if vm.add_cached(ic, vm.stack[n - 2], atom, vm.stack[n - 1]) { vm.drop_top(1); continue }
+            },
+            .SetPropIc { atom, ic } => {
+                let n = vm.stack.len()
+                let c = vm.ics[ic.to_u64()]
+                if vm.stack[n - 2] is .Obj(o) {
+                    let oi = o.to_u64()
+                    if vm.objs[oi].shape == c.shape && c.holder == NONE {
+                        vm.objs[oi].props[c.idx.to_u64()].value = vm.stack[n - 1]
+                        vm.stack[n - 2] = vm.stack[n - 1]
+                        vm.drop_top(1)
+                        continue
+                    }
+                    if vm.add_cached(ic, .Obj(o), atom, vm.stack[n - 1]) {
+                        vm.stack[n - 2] = vm.stack[n - 1]
+                        vm.drop_top(1)
+                        continue
+                    }
+                }
+            },
+            .GetGlobalIc { atom, ic } => {
+                let c = vm.ics[ic.to_u64()]
+                if c.shape == vm.realm && c.epoch.to_u64() == vm.global_lex.len() {
+                    if c.holder == 1 {
+                        if !(vm.global_lex[c.idx.to_u64()] is .Empty) { vm.stack.push(vm.global_lex[c.idx.to_u64()]); continue }
+                    } else {
+                        let g = vm.global.to_u64()
+                        if c.idx.to_u64() < vm.objs[g].props.len() {
+                            let p = vm.objs[g].props[c.idx.to_u64()]
+                            if p.key is .Atom(k) { if k == atom && p.flags & F_ACCESSOR == 0 { vm.stack.push(p.value); continue } }
+                        }
+                    }
+                }
+            },
             // ---- fused instructions
             .ArgToLocal { arg, slot } => {
                 if arg < vm.frames[fi].argc { vm.stack[locals + slot.to_u64()] = vm.stack[vm.frames[fi].base.to_u64() + arg.to_u64()] }
@@ -583,7 +722,6 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if vm.stack[n - 1] is .Num(x) { vm.stack[n - 1] = .Num(x + y); ip += 1; continue }
                 op = vm.unfuse(ip - 1)
             },
-            .ReturnUndef => { vm.stack.push(.Undef); op = .Return; ip += 1 },
             _ => {},
         }
         let at = (ip - code).to_u32()
@@ -741,7 +879,23 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             let ne = vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, move slots)
             vm.frames[fi].env = ne
         },
-        .GetGlobal(a) => { let v = vm.get_global(a, false)?; vm.stack.push(v) },
+        .GetGlobalSeen(a) => {
+            let ic = vm.new_ic()
+            vm.recode(fi, pc, .GetGlobalIc { atom: a, ic })
+            let v = vm.get_global(a, false)?
+            vm.cache_global(ic.to_u64(), a)
+            vm.stack.push(v)
+        },
+        .GetGlobalIc { atom, ic } => {
+            let v = vm.get_global(atom, false)?
+            vm.cache_global(ic.to_u64(), atom)
+            vm.stack.push(v)
+        },
+        .GetGlobal(a) => {
+            vm.recode(fi, pc, .GetGlobalSeen(a))
+            let v = vm.get_global(a, false)?
+            vm.stack.push(v)
+        },
         .GetGlobalTypeof(a) => { let v = vm.get_global(a, true)?; vm.stack.push(v) },
         .SetGlobal(a) => {
             let v = vm.top()
@@ -784,21 +938,36 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             let v = vm.top()
             if v.is_nullish() { fail vm.throw_destructure(v) }
         },
-        .GetProp(a) => {
-            let o = vm.pop()
-            let v = vm.get_prop_atom(o, a)?
-            vm.stack.push(v)
+        .GetProp(a) => { vm.recode(fi, pc, .GetPropSeen(a)); vm.op_get_prop(NONE, a)? },
+        .GetPropSeen(atom) => {
+            let ic = vm.new_ic()
+            vm.recode(fi, pc, if atom == A_LENGTH { Op.GetLengthIc { atom, ic } } else { Op.GetPropIc { atom, ic } })
+            vm.op_get_prop(ic, atom)?
         },
-        .GetPropKeep(a) => {
-            let o = vm.top()
-            let v = vm.get_prop_atom(o, a)?
-            vm.stack.push(v)
+        .GetPropIc { atom, ic } | .GetLengthIc { atom, ic } => vm.op_get_prop(ic, atom)?,
+        .GetPropKeep(a) => { vm.recode(fi, pc, .GetPropKeepSeen(a)); vm.op_get_keep(NONE, a)? },
+        .GetPropKeepSeen(atom) => {
+            let ic = vm.new_ic()
+            let next = vm.code[(vm.frames[fi].code + pc + 1).to_u64()]
+            vm.recode(fi, pc, if next is .Swap { Op.GetMethodIc { atom, ic } } else { Op.GetPropKeepIc { atom, ic } })
+            vm.op_get_keep(ic, atom)?
         },
-        .SetProp(a) => {
+        .GetPropKeepIc { atom, ic } | .GetMethodIc { atom, ic } => vm.op_get_keep(ic, atom)?,
+        .SetProp(a) | .SetPropSeen(a) => {
             let v = vm.pop()
             let o = vm.pop()
-            let k = vm.key_of_atom(a)
-            vm.put_value(o, k, v, vm.protos[pi].strict)?
+            let ic: u32 = NONE
+            if op is .SetProp(_) { vm.recode(fi, pc, .SetPropSeen(a)) } else {
+                ic = vm.new_ic()
+                vm.recode(fi, pc, .SetPropIc { atom: a, ic })
+            }
+            if ic == NONE { let k = vm.key_of_atom(a); vm.put_value(o, k, v, vm.protos[pi].strict)? } else { vm.set_cached(ic.to_u64(), o, a, v, vm.protos[pi].strict)? }
+            vm.stack.push(v)
+        },
+        .SetPropIc { atom, ic } => {
+            let v = vm.pop()
+            let o = vm.pop()
+            if !vm.add_cached(ic, o, atom, v) { vm.set_cached(ic.to_u64(), o, atom, v, vm.protos[pi].strict)? }
             vm.stack.push(v)
         },
         .GetElem => {
@@ -859,10 +1028,23 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             vm.spread_into(a, src)?
         },
         .DefineProp(at) => {
+            vm.recode(fi, pc, .DefinePropSeen(at))
             let v = vm.pop()
             let .Obj(o) = vm.top() else { return false }
             let k = vm.key_of_atom(at)
             let _ = vm.create_data_prop(o, k, v)?
+        },
+        .DefinePropSeen(at) => {
+            let ic = vm.new_ic()
+            vm.recode(fi, pc, .DefinePropIc { atom: at, ic })
+            let v = vm.pop()
+            let .Obj(o) = vm.top() else { return false }
+            vm.define_cached(ic, o, at, v)?
+        },
+        .DefinePropIc { atom, ic } => {
+            let v = vm.pop()
+            let .Obj(o) = vm.top() else { return false }
+            if !vm.add_cached(ic, .Obj(o), atom, v) { vm.define_cached(ic, o, atom, v)? }
         },
         .DefineElem => {
             let v = vm.pop()
@@ -1423,6 +1605,92 @@ pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target:
     let r = vm.invoke(base, argc, construct, new_target)?
     vm.stack.truncate(base)
     vm.stack.push(r)
+}
+
+/// Replaces the instruction at `pc` of frame `fi` by an equivalent one.
+priv fn Vm.recode(mut vm: Vm, fi: u64, pc: u32, op: Op) { vm.code[(vm.frames[fi].code + pc).to_u64()] = op }
+
+/// [obj] -> [val]. With a cache, a getter written in JavaScript runs as a call of this frame.
+priv fn Vm.op_get_prop(mut vm: Vm, ic: u32, a: u32) needs { Io } fails { Throw } {
+    let n = vm.stack.len() - 1
+    let o = vm.stack[n]
+    if ic != NONE && vm.cached(ic, o, a) {
+        let v = vm.ic_value(ic, o)
+        if v is .Empty {
+            let c = vm.ics[ic.to_u64()]
+            let h = if c.holder == NONE { o.obj_id() } else { c.holder }
+            let getter = vm.objs[h.to_u64()].props[(c.idx & ~IC_ACCESSOR).to_u64()].value
+            if getter is .Obj(_) {
+                vm.stack[n] = getter
+                vm.stack.push(o)
+                vm.call_op(n, 0, false, .Undef)?
+                return
+            }
+            v = .Undef
+        }
+        vm.stack[n] = v
+        return
+    }
+    vm.stack[n] = vm.get_prop_atom(o, a)?
+}
+
+/// [obj] -> [obj val]
+priv fn Vm.op_get_keep(mut vm: Vm, ic: u32, a: u32) needs { Io } fails { Throw } {
+    let o = vm.top()
+    if ic != NONE && vm.cached(ic, o, a) {
+        let v = vm.ic_value(ic, o)
+        if !(v is .Empty) { vm.stack.push(v); return }
+    }
+    let v = vm.get_prop_atom(o, a)?
+    vm.stack.push(v)
+}
+
+/// True when cache `ic` tells about reading `a` of `v`, after looking it up if necessary.
+priv fn Vm.cached(mut vm: Vm, ic: u32, v: Value, a: u32) -> bool {
+    let i = ic.to_u64()
+    let shape = match v { .Obj(o) => vm.objs[o.to_u64()].shape, _ => vm.prim_shape(v).0 }
+    let c = vm.ics[i]
+    if c.shape == shape && shape > DICT_SHAPE && c.epoch == vm.epoch { return true }
+    if v.is_nullish() { return false }
+    vm.ics[i] = EMPTY_IC
+    vm.cache_get(i, v, a)
+    vm.ics[i].shape != NONE
+}
+
+/// The value that cache `ic` tells for `o`; Empty for an accessor.
+@inline
+priv fn Vm.ic_value(vm: Vm, ic: u32, o: Value) -> Value {
+    let c = vm.ics[ic.to_u64()]
+    if c.idx == IC_ABSENT { return .Undef }
+    if c.idx & IC_ACCESSOR != 0 { return .Empty }
+    let h = if c.holder == NONE { o.obj_id() } else { c.holder }
+    vm.objs[h.to_u64()].props[c.idx.to_u64()].value
+}
+
+/// Adds property `a` to `target` if cache `ic` knows its shape.
+@inline
+priv fn Vm.add_cached(mut vm: Vm, ic: u32, target: Value, a: u32, v: Value) -> bool {
+    let .Obj(o) = target else { return false }
+    let oi = o.to_u64()
+    let c = vm.ics[ic.to_u64()]
+    if vm.objs[oi].shape != c.shape || c.holder == NONE || c.epoch != vm.epoch || !vm.objs[oi].extensible { return false }
+    let p = Prop { key: .Atom(a), value: v, setter: NONE, flags: F_DEFAULT }
+    if vm.objs[oi].props.len() >= PROPS_LINEAR || vm.objs[oi].watched { vm.push_prop(o, p); return true }
+    vm.objs[oi].props.push(p)
+    vm.objs[oi].shape = c.holder
+    true
+}
+
+/// CreateDataProperty of an object literal, remembering the change of shape.
+priv fn Vm.define_cached(mut vm: Vm, ic: u32, o: u32, a: u32, v: Value) needs { Io } fails { Throw } {
+    let k = vm.key_of_atom(a)
+    let before = vm.shape_of(o)
+    let _ = vm.create_data_prop(o, k, v)?
+    let n = vm.objs[o.to_u64()].props.len()
+    let after = vm.objs[o.to_u64()].shape
+    if before > DICT_SHAPE && after > DICT_SHAPE && k is .Atom(_) && after == vm.next_shape(before, k, F_DEFAULT) {
+        vm.ics[ic.to_u64()] = Ic { shape: before, holder: after, idx: (n - 1).to_u32(), epoch: vm.epoch }
+    }
 }
 
 pub fn Vm.get_prop_atom(mut vm: Vm, o: Value, a: u32) -> Value needs { Io } fails { Throw } {
