@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
-const modules = ['direct', 'values', 'objects', 'templates', 'runtime', 'buffers', 'env', 'cppgc', 'embed'];
+const modules = ['direct', 'values', 'objects', 'templates', 'runtime', 'buffers', 'env', 'cppgc', 'embed', 'zlib', 'profile'];
 
 const names = new Map(); // ours -> mangled ones
 const tables = [];
