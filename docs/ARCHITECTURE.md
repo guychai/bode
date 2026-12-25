@@ -24,7 +24,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `gc.blood` | Mark-sweep collector |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
-| `stubs.blood` | Placeholders for Proxy, BigInt, RegExp; replace them as features land |
+| `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
+| `bigint.blood` | BigInt heap (`vm.bigints`, cells of `std.bigint.BigInt`) and BigInt abstract ops |
+| `b_bigint.blood` | `BigInt` constructor and prototype |
+| `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
+| `stubs.blood` | Placeholders for RegExp; replace them as features land |
 | `main.blood` | CLI: `bode [--module] [--strict] file.js` |
 
 ## Values and heap
