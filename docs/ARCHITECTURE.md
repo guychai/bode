@@ -31,6 +31,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `defer.blood` | Library functions compiled at their first call |
+| `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
@@ -93,6 +94,9 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
+- **Searches in text.** `indexOf` and its like read their strings in place, and look for the first unit 16 at a time
+  (`scan_unit`). A regular expression knows which ASCII units a match can start with (`RxProg.first`, `RxProg.starts`) and
+  is only tried there. A native that runs no code of the program takes `vm.chars`, not a copy.
 
 ## Exceptions
 
@@ -756,6 +760,105 @@ What does not work:
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
+
+## node:ffi
+
+`lib/ffi.js` has what is about names: signatures, the caches of a library, permissions, and what is checked before memory
+is touched. `src/node_ffi.blood` does the calls, on the stack and through the library that native addons use (above).
+Linux on x86-64 only.
+
+**Calls.** A function of C is a native function object with its address, its types and the library in an `External`;
+nothing runs in JavaScript between the caller and C. The arguments are converted as they are read, into a block on the
+stack of the addons, and `ffi_call`, one routine for all signatures, loads the registers from it and copies the rest. The
+copies of strings lie below that block. No code is made for a signature, so calls work where memory may not be
+executable.
+
+**Callbacks** need an address each, so there is a region with 65535 stubs of 16 bytes: each loads its number and jumps to
+`ffi_callback`, which leaves to Blood like a call of `napi_*` does (`Vm.ffi_serve`). The region is written, then made
+executable, and never both. A stub that was let go returns zero to C until it is used again, and the one that was let go
+first is used first.
+
+**Threads.** The stubs compare the thread pointer, and end the process when C calls from another thread. Workers are
+processes here, where the address of a callback of the main thread would mean nothing: so all threads put their region at
+the same address, which the main one picks at random, and begin with different numbers. A number that a thread never
+gave out belongs to another one. A worker that dies of a signal such as SIGABRT takes the whole program with it.
+
+**What keeps what alive.** A function holds its library, a library holds its functions weakly. A callback holds its library
+until it is unregistered; `unrefCallback` lets go of the JavaScript function only. A library nobody can reach is closed
+by a FinalizationRegistry.
+
+Different from Node: `getFunction()` never throws ERR_RX_MEMORY_NOT_SUPPORTED, as it needs no executable memory. The hints
+for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`) are
+accepted and do nothing.
+
+## Single executable applications
+
+A single executable application is a copy of bode with a program in it, as an ELF note named NODE_SEA_BLOB. Whether there
+is one tells the "fuse", a text in the read-only data (`sea_fuse` in `src/node_ffi.blood`) whose last character is changed
+from 0 to 1. Both are Node's conventions, so postject works on bode as it does on Node. An ordinary start looks at that one
+byte and nothing else.
+
+- `lib/internal/sea.js` reads the program. It takes the note from `/proc/self/exe` rather than from memory, and an asset
+  only when it is asked for, so that start-up does not depend on their size. It also puts the options of the program
+  before those of the command line, runs the main script, which can load built-in modules only
+  (`restrict` in `lib/internal/esm.js` for `import`), and with `useVfs` mounts the assets as a file system.
+- `lib/internal/sea_build.js` has `--experimental-sea-config`, which writes the note's content, and `--build-sea`, which
+  writes an executable. `addNote` puts the note behind everything else, together with a longer copy of the table of
+  segments, both in a segment of their own on pages of their own. Nothing that was in the file moves.
+- The code cache holds no code, like the compile cache: it says that this version of bode compiled this source. A syntax
+  error is found when the program is built, and a cache that does not belong to the source gives Node's warning.
+- Only ELF executables of 64 bits can be written: there is no bode for other systems yet.
+
+## Startup snapshots
+
+`--build-snapshot script` runs a script and writes the heap it leaves behind to a file; `--snapshot-blob file` goes on
+with that heap in another process. `src/node_snapshot.blood` has the format, `lib/internal/snapshot.js` what happens
+before and after.
+
+- **What is written.** Everything the engine knows lives in tables of `Vm`, and one object names another by its index,
+  not by an address. So a snapshot is those tables, one after the other (`bind.Pack`, derived), and reading it needs
+  no relocation, no list of native functions and no replay of the script: closures, private fields, promises, symbols,
+  modules and realms come back as they were. Data without a table of its own, such as the source of the library, is in
+  the executable already and left out. A new field of `Vm` or `NodeState` that a running program can change has to be
+  added to `pack_state` and `load_snapshot`.
+- **What cannot be written** has state outside those tables: WebAssembly instances, native addons, callbacks of
+  `node:ffi`, open databases, shared memory, unfinished hashes and compression streams. `snapshot_obstacle` finds them
+  and the build ends with an error that names them, since a heap without them would fail later and in stranger ways.
+  Workers are refused when they are created, as in Node.
+- **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a
+  number made from the machine code (`build_number`). It, the length and a checksum are compared before anything is
+  read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
+  program that is started with it: the checksum finds damage, not malice.
+- **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
+  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget,
+  renew }` under `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in
+  `lib/internal/options.js`). `forget` runs before writing, so that neither the arguments nor the values of the
+  environment of the building process end in the file; `renew` runs in the new process.
+- **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
+  collection, writing. Serialize callbacks see a loop that has ended, as in Node.
+- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a
+  snapshot. Then the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary
+  start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
+- **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
+  the configuration says `withoutCodeCache`.
+
+## ShadowRealm
+
+`src/b_shadow.blood` has the proposal's three functions, in the bare engine always and in Node with
+`--experimental-shadow-realm`. A ShadowRealm is an ordinary realm (`src/realm.blood`) whose object is a `RealmRef`;
+the border is in `wrap_value`: primitives pass, a function is replaced by a native one that keeps the target in its
+`data`, and anything else is a TypeError. Calls switch realms as all calls do, so the interpreter knows nothing of it.
+
+- **Modules** belong to the realm: it has a module map of its own (`Realm.modules`), and its instance owns the
+  records, so that they are collected with it.
+- **The library** is there a second time. `TextEncoder` of the main realm would do in a ShadowRealm, but its
+  `constructor` leads to the main realm's `Function`, and so out. `lib/internal/shadow_realm.js` therefore runs in
+  every new realm, with a `sys` of that realm, and loads the library's modules there when a global is first used. The
+  code is compiled once (`Vm.library_function`). Modules with the state of the process (timers, options, the event
+  loop) are shared; their objects must not be handed out. Errors of the main realm are made anew, and the accessor
+  `stack` and call sites belong to the realm, too.
+- **Resolving** starts from the current directory, not from the calling file, and knows no hooks, built-in modules or
+  CommonJS, as in Node.
 
 ## Machine code
 
