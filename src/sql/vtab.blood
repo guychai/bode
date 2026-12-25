@@ -13,6 +13,9 @@ pub enum Vk {
     Rtree(Rt),
     Fts5(F5),
     Vocab(Vocab),
+    Fts3(F3),
+    Aux3(Aux3),
+    Tok3(Tokenizer),
 }
 
 pub struct VtCur {
@@ -26,6 +29,7 @@ pub struct VtCur {
     json: JsonCur = JsonCur {}
     rt: RtCur = RtCur {}
     ft: FtCur = FtCur {}
+    f3: Cur3 = Cur3 {}
     /// The iterator of the host, and whether it was told to begin.
     host: i64 = 0
     asked: bool = false
@@ -64,7 +68,7 @@ const VC_FUNCTION: u8 = 150
 
 /// The native module of a name. Those that only exist as tables of their own name are not for CREATE VIRTUAL TABLE.
 fn native_module(name: str, create: bool) -> bool {
-    if name == "dbstat" || (create && (name == "rtree" || name == "rtree_i32" || name == "geopoly" || name == "fts5" || name == "fts5vocab")) { return true }
+    if name == "dbstat" || (create && (name == "rtree" || name == "rtree_i32" || name == "geopoly" || name == "fts5" || name == "fts5vocab" || name == "fts3" || name == "fts4" || name == "fts4aux" || name == "fts3tokenize")) { return true }
     if create { return false }
     if name == "json_each" || name == "json_tree" || name == "jsonb_each" || name == "jsonb_tree" { return true }
     if !name.starts_with("pragma_") { return false }
@@ -136,6 +140,9 @@ fn Conn.make_vtab(mut c: Conn, mut v: Vtab, epo: bool, create: bool) needs { Sys
     }
     if low == "rtree" || low == "rtree_i32" || low == "geopoly" { v.decl = c.rt_make(mut v, low == "geopoly", low == "rtree_i32", create)?; return }
     if low == "fts5" { v.decl = c.f5_make(mut v, create)?; return }
+    if low == "fts3" || low == "fts4" { v.decl = c.f3_make(mut v, low == "fts4", create)?; return }
+    if low == "fts4aux" { v.decl = c.aux3_make(mut v)?; return }
+    if low == "fts3tokenize" { v.decl = fts3tokenize_make(mut v)?; return }
     if low == "fts5vocab" { v.decl = c.vocab_make(mut v)?; return }
     if low.starts_with("json") {
         v.kind = .Json { tree: low == "json_tree" || low == "jsonb_tree", blob: low.starts_with("jsonb") }
@@ -167,7 +174,8 @@ fn Conn.use_decl(mut c: Conn, t: TabRef, k: u64) needs { Sys } fails { SqlErr } 
             // HIDDEN is a word of the type
             let words: Vec<str> = []
             for w in x.cols[j].typ.split(" ") { if eq_name(w, "hidden") { x.cols[j].hidden = true } else { words.push(w.clone()) } }
-            if x.cols[j].hidden { x.cols[j].typ = join_strs(words, " "); x.cols[j].aff = affinity(x.cols[j].typ) }
+            // HIDDEN alone makes a column numeric
+            if x.cols[j].hidden { x.cols[j].aff = affinity(x.cols[j].typ); x.cols[j].typ = join_strs(words, " ") }
         }
         c.dbs[d].tabs[i].cols = move x.cols
         c.dbs[d].tabs[i].ipk = -1
@@ -195,7 +203,7 @@ fn Gen.vtab_safe(g: Gen, t: TabRef) -> bool {
     match g.c.vtabs[k].kind { .Host => !g.c.modules[g.c.vtabs[k].host.to_u64()].direct, _ => true }
 }
 fn Gen.vtab_read_only(g: Gen, t: TabRef) -> bool { !g.c.vt_writes(g.vtab_id(t).to_u64()) }
-fn Conn.vt_writes(c: Conn, k: u64) -> bool { c.vtabs[k].kind is .Rtree(_) || c.vtabs[k].kind is .Fts5(_) }
+fn Conn.vt_writes(c: Conn, k: u64) -> bool { c.vtabs[k].kind is .Rtree(_) || c.vtabs[k].kind is .Fts5(_) || c.vtabs[k].kind is .Fts3(_) }
 
 fn Gen.create_virtual(mut g: Gen, s: CreateVirtual) needs { Sys } fails { SqlErr } {
     let db = g.new_db(false, s.db, "")?
@@ -244,6 +252,17 @@ fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>
         c.vtabs[k].kind = move kind
         if move r is .Err(e) { msg = if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS5 table $db.$name" } else { "unable to validate the inverted index for FTS5 table $db.$name: ${e.msg}" } }
     }
+    if c.vtabs[k].kind is .Fts3(f) {
+        let four = if f.four { "4" } else { "3" }
+        c.flush_fts()?
+        let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+        let r: Result<bool, SqlErr> = if kind is .Fts3(f) { try c.f3_check(f) } else { .Ok(true) }
+        c.vtabs[k].kind = move kind
+        match move r {
+            .Ok(ok) => { if !ok { msg = "malformed inverted index for FTS$four table $db.$name" } },
+            .Err(e) => msg = if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS$four table $db.$name" } else { "unable to validate the inverted index for FTS$four table $db.$name: ${e.msg}" },
+        }
+    }
     if msg != "" && max > 0 { max -= 1; out.push([text_val(msg)]) }
 }
 fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr } {
@@ -257,14 +276,14 @@ fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr 
         if c.dbs[t.db.to_u64()].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
     }
     let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
-    let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, x => x }
+    let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, .Fts3(f) => { let g = move f; g.rename(db, to); .Fts3(g) }, x => x }
     c.vtabs[k].kind = move next
     // its hidden column has a new name: it is declared again
-    if c.vtabs[k].kind is .Fts5(_) { c.vtabs[k].live = false }
+    if c.vtabs[k].kind is .Fts5(_) || c.vtabs[k].kind is .Fts3(_) { c.vtabs[k].live = false }
 }
 /// The tables beside the one of a module: whether it always has them, and the end of their names.
 fn Conn.shadow_parts(c: Conn, k: u64) -> Vec<(bool, str)> {
-    match c.vtabs[k].kind { .Rtree(_) => [(true, "node"), (true, "parent"), (true, "rowid")], .Fts5(_) => [(false, "data"), (false, "idx"), (false, "config"), (false, "docsize"), (false, "content")], _ => [] }
+    match c.vtabs[k].kind { .Rtree(_) => [(true, "node"), (true, "parent"), (true, "rowid")], .Fts5(_) => [(false, "data"), (false, "idx"), (false, "config"), (false, "docsize"), (false, "content")], .Fts3(f) => if f.content is .None { [(false, "content"), (false, "segments"), (false, "segdir"), (false, "docsize"), (false, "stat")] } else { [(false, "segments"), (false, "segdir"), (false, "docsize"), (false, "stat")] }, _ => [] }
 }
 
 // ---------------------------------------------------------------- planning
@@ -432,7 +451,8 @@ fn Conn.vt_best(mut c: Conn, k: u64, mut q: VPick) needs { Sys } fails { SqlErr 
     let d = c.vtabs[k].db.to_u64()
     let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
     match kind {
-        .None => (),
+        // a table that reads itself
+        .None => fail plain_err(ERROR),
         .Host => best_host(c.modules[c.vtabs[k].host.to_u64()].hidden, mut q),
         .Pragma { name, hidden, arg } => best_pragma(pragma_cols(name), hidden, mut q),
         .Json { tree, blob } => best_json(mut q),
@@ -440,6 +460,9 @@ fn Conn.vt_best(mut c: Conn, k: u64, mut q: VPick) needs { Sys } fails { SqlErr 
         .Rtree(r) => if r.geo { best_geopoly(r, mut q) } else { best_rtree(r, mut q) },
         .Fts5(f) => best_fts5(f, mut q),
         .Vocab(_) => best_vocab(mut q),
+        .Fts3(f) => best_fts3(f, mut q),
+        .Aux3(_) => best_aux3(mut q),
+        .Tok3(_) => best_tok3(mut q),
     }
     c.vtabs[k].kind = move kind
 }
@@ -554,7 +577,7 @@ fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } f
             for d in 0..c.dbs.len() { let bt = c.dbs[d].bt; c.save_cursors(mut v, bt, 0, 0xFFFFFFFF)? }
             let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
             let x: Result<Option<i64>, SqlErr> = .Ok(.None)
-            kind = match move kind { .Rtree(t) => { x = try c.rt_update(t, args, o.p5.to_u8(), (o.p1 & 2) != 0); .Rtree(t) }, .Fts5(f) => { x = try c.f5_update(mut f, args, o.p5.to_u8(), (o.p1 >> 1).cast_unsigned()); .Fts5(f) }, q => { x = .Err(logic_err("table ${c.vtabs[k].name} may not be modified")); q } }
+            kind = match move kind { .Rtree(t) => { x = try c.rt_update(t, args, o.p5.to_u8(), (o.p1 & 2) != 0); .Rtree(t) }, .Fts5(f) => { x = try c.f5_update(mut f, args, o.p5.to_u8(), (o.p1 >> 1).cast_unsigned()); .Fts5(f) }, .Fts3(f) => { let g = move f; x = try c.f3_update(mut g, args, o.p5.to_u8()); .Fts3(g) }, q => { x = .Err(logic_err("table ${c.vtabs[k].name} may not be modified")); q } }
             c.vtabs[k].kind = move kind
             match move x {
                 .Ok(id) => { v.n_change += 1; if args.len() > 1 { if id is .Some(n) { c.last_rowid = n } } },
@@ -614,6 +637,9 @@ fn Conn.vt_filter(mut c: Conn, mut v: Vdbe, mut t: VtCur, num: i32, text: str, a
         .Json { tree, blob } => { t.json = JsonCur { tree, blob }; r = try t.json.start(num, args); t.eof = t.json.i >= t.json.end; t.rowid = 0 },
         .Rtree(q) => r = try c.rt_filter(q, mut t, num, text, args),
         .Vocab(q) => r = try c.vocab_filter(q, mut t, num, args),
+        .Fts3(f) => r = try c.f3_filter(f, mut t, num, text, args),
+        .Aux3(q) => r = try c.aux3_filter(q, mut t, num, args),
+        .Tok3(q) => r = try tok3_filter(q, mut t, num, args),
         .Fts5(_) => {
             kind = match move kind { .Fts5(f) => { r = try c.f5_filter(mut f, mut t, num, text, args); .Fts5(f) }, x => x }
         },
@@ -634,9 +660,9 @@ fn Conn.vt_next(mut c: Conn, mut v: Vdbe, mut t: VtCur) -> bool needs { Sys } fa
             return false
         },
         .Json { tree, blob } => { t.json.next()?; t.eof = t.json.i >= t.json.end; t.rowid += 1 },
-        .Rtree(_) | .Fts5(_) | .Vocab(_) => {
+        .Rtree(_) | .Fts5(_) | .Vocab(_) | .Fts3(_) => {
             let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
-            let x: Result<(), SqlErr> = match kind { .Rtree(r) => try c.rt_next(r, mut t), .Fts5(f) => try c.f5_next(f, mut t), .Vocab(w) => try c.vocab_next(w, mut t), _ => .Ok(()) }
+            let x: Result<(), SqlErr> = match kind { .Rtree(r) => try c.rt_next(r, mut t), .Fts5(f) => try c.f5_next(f, mut t), .Vocab(w) => try c.vocab_next(w, mut t), .Fts3(f) => try c.f3_next(f, mut t), _ => .Ok(()) }
             c.vtabs[k].kind = move kind
             x?
         },
@@ -667,9 +693,9 @@ fn Conn.vt_column(mut c: Conn, mut v: Vdbe, i: u64, col: i32, mut x: Val) -> boo
             if col < q { if col.to_u64() < n { x = v.cur[i].vt.rows[at][col.to_u64()].clone() } }
             else { x = v.cur[i].vt.args[(col - q).to_u64() + (if arg { 0 } else { 1u64 })].clone() }
         },
-        .Rtree(_) | .Fts5(_) => {
+        .Rtree(_) | .Fts5(_) | .Fts3(_) => {
             let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
-            let y: Result<Val, SqlErr> = match kind { .Rtree(r) => try c.rt_column(r, mut v.cur[i].vt, col), .Fts5(f) => try c.f5_column(f, mut v.cur[i].vt, col), _ => .Ok(.Null) }
+            let y: Result<Val, SqlErr> = match kind { .Rtree(r) => try c.rt_column(r, mut v.cur[i].vt, col), .Fts5(f) => try c.f5_column(f, mut v.cur[i].vt, col), .Fts3(f) => try c.f3_column(f, mut v.cur[i].vt, col), _ => .Ok(.Null) }
             c.vtabs[k].kind = move kind
             x = y?
         },
@@ -682,6 +708,16 @@ fn Conn.vt_function(mut c: Conn, mut v: Vdbe, k: u64, col: i32, cur: u64, at: u6
     let f = v.prog.calls[k].f
     let id = v.cur[cur].vt.id.to_u64()
     if v.cur[cur].kind == CK_VTAB && id < c.vtabs.len() {
+        if c.vtabs[id].kind is .Fts3(_) {
+            if f == .Snippet || f == .Offsets || f == .Matchinfo || f == .Optimize {
+                let args = v.r[at + 1..at + n].to_vec()
+                let kind = std.mem.replace(mut c.vtabs[id].kind, .None)
+                let y: Result<Val, SqlErr> = .Ok(.Null)
+                let next: Vk = match move kind { .Fts3(t) => { let g = move t; y = try c.f3_aux(mut g, mut v.cur[cur].vt, col, f, v.prog.calls[k].name.clone(), args); .Fts3(g) }, x => x }
+                c.vtabs[id].kind = move next
+                return y?
+            }
+        }
         if c.vtabs[id].kind is .Fts5(_) {
             if f == .Bm25 || f == .Highlight || f == .Snippet || f == .Fts5GetLocale {
                 let x: Val = .Null

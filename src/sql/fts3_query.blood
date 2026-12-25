@@ -1,0 +1,543 @@
+/// The queries of FTS3 and FTS4: their syntax, after SQLite's fts3_expr.c, and going over the rows that they find,
+/// after the functions fts3Eval* of fts3.c. The latter is done in the same steps as there, because the places that
+/// snippet(), offsets() and matchinfo() report depend on them.
+namespace bode.sql
+
+const Q3_NEAR: u8 = 1
+const Q3_NOT: u8 = 2
+const Q3_AND: u8 = 3
+const Q3_OR: u8 = 4
+const Q3_PHRASE: u8 = 5
+const Q3_DEPTH: i32 = 12
+
+struct T3 { text: Vec<u8>, begins: bool = false, first: bool = false }
+/// A node of a query. Links to others are their places, or -1.
+struct Q3 {
+    typ: u8
+    near: i64 = 0
+    left: i32 = -1
+    right: i32 = -1
+    up: i32 = -1
+    /// Of a phrase: its column (or the number of columns) and its words.
+    col: i64 = 0
+    words: Vec<T3> = []
+    /// Its rows, with places of its last word as `places` gives them.
+    ids: Vec<i64> = []
+    from: Vec<u32> = []
+    len: Vec<u32> = []
+    buf: Vec<i64> = []
+    /// SQLite reads such a phrase bit by bit; the places of others are cut where they are.
+    incr: bool = false
+    at: i64 = -1
+    id: i64 = 0
+    eof: bool = false
+    start: bool = false
+    has: bool = false
+    list: Vec<i64> = []
+    /// Places and rows of each column in the whole table.
+    stats: Option<Vec<[i64; 2]>> = .None
+}
+struct E3 { n: Vec<Q3> = [], root: i32 = -1, order: Vec<i32> = [], prev: i64 = 0, desc: bool = false, end: bool = false }
+
+// ---------------------------------------------------------------- syntax
+
+/// What is known while a query is read.
+struct P3Q { e: E3 = E3 {}, col: i64, nest: i32 = 0 }
+fn fts3_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+enum Got { Node(i32), Nothing, End, Wrong }
+
+/// The first token of a text, without cutting all of a long one.
+fn first_token(t: Tokenizer, z: [u8]) -> Option<(Vec<u8>, u64, u64)> {
+    if z.len() > 256 { let o = t.run(z[0..256]); if o.len() > 1 { return .Some((o.get(0).to_vec(), o.from[0].to_u64(), o.to[0].to_u64())) } }
+    let o = t.run(z)
+    if o.len() == 0 { return .None }
+    .Some((o.get(0).to_vec(), o.from[0].to_u64(), o.to[0].to_u64()))
+}
+fn P3Q.token(mut p: P3Q, f: F3, col: i64, z: [u8], mut used: u64) -> Got {
+    let i: u64 = 0
+    while i < z.len() && z[i] != '(' && z[i] != ')' && z[i] != '"' { i += 1 }
+    used = i
+    let .Some((w, from, to0)) = first_token(f.tok, z[0..i]) else { return if i > 0 { .Nothing } else { .End } }
+    let to = to0
+    let t = T3 { text: w }
+    if to < z.len() && z[to] == '*' { t.begins = true; to += 1 }
+    if f.four && from > 0 && z[from - 1] == '^' { t.first = true }
+    used = to
+    p.e.n.push(Q3 { typ: Q3_PHRASE, col, words: [move t] })
+    .Node(p.e.n.len().to_i32() - 1)
+}
+fn P3Q.node(mut p: P3Q, f: F3, z: [u8], mut used: u64) -> Got {
+    let i: u64 = 0
+    while i < z.len() && fts3_space(z[i]) { i += 1 }
+    if i >= z.len() { return .End }
+    let n = z.len()
+    for (w, typ) in [("OR", Q3_OR), ("AND", Q3_AND), ("NOT", Q3_NOT), ("NEAR", Q3_NEAR)] {
+        let b: [u8] = w
+        let k = i + b.len()
+        if k > n || z[i..k] != b { continue }
+        let near: i64 = 10
+        if typ == Q3_NEAR && k + 1 < n && z[k] == '/' && is_digit(z[k + 1]) { k += 1; near = digits_of(z, mut k) }
+        if k >= n || fts3_space(z[k]) || z[k] == '"' || z[k] == '(' || z[k] == ')' {
+            p.e.n.push(Q3 { typ, near })
+            used = k
+            return .Node(p.e.n.len().to_i32() - 1)
+        }
+    }
+    if z[i] == '"' {
+        let k = i + 1
+        while k < n && z[k] != '"' { k += 1 }
+        used = k + 1
+        if k >= n { return .Wrong }
+        let s = z[i + 1..k]
+        let t = f.tok.run(s)
+        let l: Vec<T3> = []
+        for j in 0..t.len() {
+            let (a, b) = (t.from[j].to_u64(), t.to[j].to_u64())
+            l.push(T3 { text: t.get(j).to_vec(), begins: b < s.len() && s[b] == '*', first: a > 0 && s[a - 1] == '^' })
+        }
+        p.e.n.push(Q3 { typ: Q3_PHRASE, col: p.col, words: move l })
+        return .Node(p.e.n.len().to_i32() - 1)
+    }
+    if z[i] == '(' {
+        p.nest += 1
+        if p.nest > 1000 { return .Wrong }
+        let k: u64 = 0
+        let r = p.read(f, z[i + 1..n], mut k)
+        used = i + 1 + k
+        return r
+    }
+    if z[i] == ')' { p.nest -= 1; used = i + 1; return .End }
+    let col = p.col
+    let skip = i
+    for k in 0..f.cols.len() {
+        let b: [u8] = f.cols[k]
+        if n - i > b.len() && z[i + b.len()] == ':' && eq_name(lossy(z[i..i + b.len()]), f.cols[k]) { col = k.to_i64(); skip = i + b.len() + 1; break }
+    }
+    // without the name of a column the spaces before the token count as its text
+    if skip == i { skip = 0 }
+    let k: u64 = 0
+    let r = p.token(f, col, z[skip..n], mut k)
+    used = skip + k
+    r
+}
+/// Reads up to the end or a closing parenthesis.
+fn P3Q.read(mut p: P3Q, f: F3, z: [u8], mut used: u64) -> Got {
+    let root: i32 = -1
+    let prev: i32 = -1
+    let want = true
+    let i: u64 = 0
+    loop {
+        let k: u64 = 0
+        let g = p.node(f, z[std.num.min(i, z.len())..z.len()], mut k)
+        i += k
+        match g {
+            .End => break,
+            .Wrong => return .Wrong,
+            .Nothing => { if k == 0 { break }; continue },
+            .Node(x) => {
+                let typ = p.e.n[x.to_u64()].typ
+                let phrase = typ == Q3_PHRASE || p.e.n[x.to_u64()].left >= 0
+                if !phrase && want { return .Wrong }
+                if phrase && !want {
+                    p.e.n.push(Q3 { typ: Q3_AND })
+                    let a = p.e.n.len().to_i32() - 1
+                    root = p.put(root, prev, a)
+                    prev = a
+                }
+                if prev >= 0 {
+                    let t = p.e.n[prev.to_u64()].typ
+                    if (typ == Q3_NEAR && !phrase && t != Q3_PHRASE) || (typ != Q3_PHRASE && phrase && t == Q3_NEAR) { return .Wrong }
+                }
+                if phrase {
+                    if root >= 0 { p.e.n[prev.to_u64()].right = x; p.e.n[x.to_u64()].up = prev } else { root = x }
+                } else { root = p.put(root, prev, x) }
+                want = !phrase
+                prev = x
+            },
+        }
+    }
+    used = std.num.min(i, z.len())
+    if root < 0 { return .Nothing }
+    if want { .Wrong } else { .Node(root) }
+}
+/// Puts an operator above those before it that bind closer.
+fn P3Q.put(mut p: P3Q, root: i32, prev: i32, x: i32) -> i32 {
+    let s = prev
+    loop { let u = p.e.n[s.to_u64()].up; if u < 0 || p.e.n[u.to_u64()].typ > p.e.n[x.to_u64()].typ { break }; s = u }
+    let u = p.e.n[s.to_u64()].up
+    p.e.n[x.to_u64()].left = s
+    p.e.n[x.to_u64()].up = u
+    p.e.n[s.to_u64()].up = x
+    if u >= 0 { p.e.n[u.to_u64()].right = x; root } else { x }
+}
+/// Makes chains of AND or OR flat trees. The answer is the new root, or -1 for an error and -2 for a tree that is too deep.
+fn E3.balance(mut e: E3, k: i32, max: i32) -> i32 {
+    if max == 0 { return -1 }
+    let typ = e.n[k.to_u64()].typ
+    if typ == Q3_NOT {
+        let l = e.balance(e.n[k.to_u64()].left, max - 1)
+        if l < 0 { return l }
+        let r = e.balance(e.n[k.to_u64()].right, max - 1)
+        if r < 0 { return r }
+        e.n[k.to_u64()].left = l
+        e.n[k.to_u64()].right = r
+        return k
+    }
+    if typ != Q3_AND && typ != Q3_OR { return k }
+    let leaves: Vec<i32> = []
+    let spare: Vec<i32> = []
+    let todo: Vec<i32> = [k]
+    while todo.len() > 0 {
+        let x = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if e.n[x.to_u64()].typ != typ { leaves.push(x); continue }
+        spare.push(x)
+        todo.push(e.n[x.to_u64()].right)
+        todo.push(e.n[x.to_u64()].left)
+    }
+    let at: Vec<i32> = Vec.filled(max.to_u64(), -1)
+    for x in leaves {
+        let p = e.balance(x, max - 1)
+        if p < 0 { return p }
+        let i: u64 = 0
+        while p >= 0 && i < at.len() {
+            if at[i] < 0 { at[i] = p; p = -1 } else { p = e.join(mut spare, at[i], p); at[i] = -1 }
+            i += 1
+        }
+        if p >= 0 { return -2 }
+    }
+    let p: i32 = -1
+    for x in at { if x >= 0 { p = if p < 0 { x } else { e.join(mut spare, x, p) } } }
+    p
+}
+fn E3.join(mut e: E3, mut spare: Vec<i32>, l: i32, r: i32) -> i32 {
+    let x = spare[spare.len() - 1]
+    spare.truncate(spare.len() - 1)
+    e.n[x.to_u64()].left = l
+    e.n[x.to_u64()].right = r
+    x
+}
+/// Sets the links upwards and the order of phrases; false if the tree is too deep.
+fn E3.settle(mut e: E3, k: i32, up: i32, max: i32) -> bool {
+    if max < 0 { return false }
+    let i = k.to_u64()
+    e.n[i].up = up
+    if e.n[i].typ == Q3_PHRASE { e.order.push(k); return true }
+    e.settle(e.n[i].left, k, max - 1) && e.settle(e.n[i].right, k, max - 1)
+}
+fn fts3_parse(f: F3, z: [u8], col: i64) -> E3 fails { SqlErr } {
+    let p = P3Q { col }
+    let k: u64 = 0
+    let g = p.read(f, z, mut k)
+    let bad = logic_err("malformed MATCH expression: [${lossy(z)}]")
+    if g is .Wrong || p.nest != 0 { fail bad }
+    let e = move p.e
+    if g is .Node(x) {
+        let deep = logic_err("FTS expression tree is too large (maximum depth $Q3_DEPTH)")
+        let r = e.balance(x, Q3_DEPTH)
+        if r == -1 { fail bad }
+        if r < 0 { fail deep }
+        e.root = r
+        if !e.settle(r, -1, Q3_DEPTH) { fail deep }
+    }
+    e
+}
+
+// ---------------------------------------------------------------- the rows of a phrase
+
+struct D3 { ids: Vec<i64> = [], from: Vec<u32> = [], len: Vec<u32> = [], buf: Vec<i64> = [] }
+fn D3.push(mut d: D3, id: i64, l: [i64]) { d.ids.push(id); d.from.push(d.buf.len().to_u32()); d.len.push(l.len().to_u32()); for x in l { d.buf.push(x) } }
+fn D3.at(d: D3, i: u64) -> [i64] { d.buf[d.from[i].to_u64()..(d.from[i] + d.len[i]).to_u64()] }
+
+/// The rows of a word, by their ids.
+fn Conn.f3_word(mut c: Conn, f: F3, lang: i64, w: T3, col: i64) -> D3 needs { Sys } fails { SqlErr } {
+    // an index of beginnings of this length has all of them as one term
+    let i: u64 = 0
+    if w.begins { for k in 1..f.prefix.len() { if f.prefix[k] == w.text.len() { i = k } } }
+    let how = F3_NO_EMPTY | (if w.begins && i == 0 { F3_BEGINS } else { 0u8 })
+    let only: i64 = if col < f.cols.len().to_i64() { col } else { -1 }
+    let segs = c.f3_segs(f, f.base(lang, i), F3_EVERY)?
+    let m = c.f3_merged(f, lang, i, segs, true, w.text, how)?
+    let all: Vec<(i64, u32, u32)> = []
+    let buf: Vec<i64> = []
+    let terms: i64 = 0
+    while c.f3_step(f, mut m, w.text, how, only, w.first)? {
+        terms += 1
+        for k in 0..m.docs.ids.len() { let l = places(m.docs.at(k)); all.push((m.docs.ids[k], buf.len().to_u32(), l.len().to_u32())); for x in l { buf.push(x) } }
+        if (how & F3_BEGINS) == 0 { break }
+    }
+    if terms > 1 || f.desc { all.sort_by { a, b => a.0.cmp(b.0) } }
+    let d = D3 {}
+    let k: u64 = 0
+    while k < all.len() {
+        let (id, from, n) = all[k]
+        let l = buf[from.to_u64()..(from + n).to_u64()].to_vec()
+        k += 1
+        let more = false
+        while k < all.len() && all[k].0 == id { let (_, a, m2) = all[k]; for x in buf[a.to_u64()..(a + m2).to_u64()] { l.push(x) }; k += 1; more = true }
+        if more { l.sort_by { a, b => a.cmp(b) }; l.dedup() }
+        d.push(id, l.view_of())
+    }
+    d
+}
+/// Rows in which each place of `b` comes right after one of `a`.
+fn d3_follow(a: D3, b: D3) -> D3 {
+    let o = D3 {}
+    let (i, j) = (0u64, 0u64)
+    while i < a.ids.len() && j < b.ids.len() {
+        if a.ids[i] < b.ids[j] { i += 1; continue }
+        if a.ids[i] > b.ids[j] { j += 1; continue }
+        let (x, y) = (a.at(i), b.at(j))
+        let l: Vec<i64> = []
+        let (p, q) = (0u64, 0u64)
+        while p < x.len() && q < y.len() { if x[p] + 1 < y[q] { p += 1 } else if x[p] + 1 > y[q] { q += 1 } else { l.push(y[q]); p += 1; q += 1 } }
+        if l.len() > 0 { o.push(a.ids[i], l.view_of()) }
+        i += 1
+        j += 1
+    }
+    o
+}
+fn Conn.f3_load(mut c: Conn, f: F3, mut e: E3, lang: i64) needs { Sys } fails { SqlErr } {
+    for k in e.order.clone() {
+        let i = k.to_u64()
+        let d = D3 {}
+        let incr = e.desc == f.desc && e.n[i].words.len() > 0 && e.n[i].words.len() <= 4
+        let some = false
+        for w in e.n[i].words.clone() {
+            if w.first || (w.begins && !f.prefix.contains(w.text.len())) { incr = false }
+            let x = c.f3_word(f, lang, w, e.n[i].col)?
+            d = if some { d3_follow(d, x) } else { move x }
+            some = true
+        }
+        e.n[i].incr = incr
+        e.n[i].ids = move d.ids
+        e.n[i].from = move d.from
+        e.n[i].len = move d.len
+        e.n[i].buf = move d.buf
+    }
+}
+
+// ---------------------------------------------------------------- going over the rows
+
+fn E3.before(e: E3, a: i64, b: i64) -> bool { if e.desc { a > b } else { a < b } }
+fn E3.forget_list(mut e: E3, i: u64) { e.n[i].has = false; e.n[i].list = [] }
+fn E3.next_row(mut e: E3, k: i32) {
+    let i = k.to_u64()
+    if e.n[i].eof { return }
+    e.n[i].start = true
+    let l = e.n[i].left
+    let r = e.n[i].right
+    match e.n[i].typ {
+        Q3_NEAR | Q3_AND => {
+            let (a, b) = (l.to_u64(), r.to_u64())
+            e.next_row(l)
+            e.next_row(r)
+            while !e.n[a].eof && !e.n[b].eof {
+                if e.n[a].id == e.n[b].id { break }
+                if e.before(e.n[a].id, e.n[b].id) { e.next_row(l) } else { e.next_row(r) }
+            }
+            e.n[i].id = e.n[a].id
+            e.n[i].eof = e.n[a].eof || e.n[b].eof
+            if e.n[i].typ == Q3_NEAR && e.n[i].eof {
+                // what is left of the phrases counts for nothing
+                for s in [b, a] {
+                    if e.n[s].typ == Q3_PHRASE && !e.n[s].incr && e.n[s].ids.len() > 0 { while !e.n[s].eof { e.blank(s); e.next_row(s.to_i32()) } }
+                    e.n[s].eof = true
+                }
+            }
+        },
+        Q3_OR => {
+            let (a, b) = (l.to_u64(), r.to_u64())
+            let (x, y) = (e.n[a].id, e.n[b].id)
+            if e.n[b].eof || (!e.n[a].eof && e.before(x, y)) { e.next_row(l) }
+            else if e.n[a].eof || e.before(y, x) { e.next_row(r) }
+            else { e.next_row(l); e.next_row(r) }
+            e.n[i].eof = e.n[a].eof && e.n[b].eof
+            e.n[i].id = if e.n[b].eof || (!e.n[a].eof && e.before(e.n[a].id, e.n[b].id)) { e.n[a].id } else { e.n[b].id }
+        },
+        Q3_NOT => {
+            let (a, b) = (l.to_u64(), r.to_u64())
+            if !e.n[b].start { e.next_row(r) }
+            e.next_row(l)
+            if !e.n[a].eof { while !e.n[b].eof && e.before(e.n[b].id, e.n[a].id) { e.next_row(r) } }
+            e.n[i].id = e.n[a].id
+            e.n[i].eof = e.n[a].eof
+        },
+        _ => {
+            e.forget_list(i)
+            let n = e.n[i].ids.len().to_i64()
+            let at = if e.n[i].at < 0 { if e.desc { n - 1 } else { 0i64 } } else if e.desc { e.n[i].at - 1 } else { e.n[i].at + 1 }
+            if at < 0 || at >= n { e.n[i].eof = true; return }
+            let a = at.to_u64()
+            e.n[i].at = at
+            e.n[i].id = e.n[i].ids[a]
+            e.n[i].has = true
+            e.n[i].list = e.n[i].buf[e.n[i].from[a].to_u64()..(e.n[i].from[a] + e.n[i].len[a]).to_u64()].to_vec()
+        },
+    }
+}
+fn E3.blank(mut e: E3, i: u64) { if e.n[i].at >= 0 { let a = e.n[i].at.to_u64(); e.n[i].len[a] = 0 } }
+/// Leaves of the places of a phrase those that are close enough to places of another one, in either order.
+fn E3.trim(mut e: E3, i: u64, near: i64, mut others: Vec<i64>, mut words: i64) -> bool {
+    let own = e.n[i].words.len().to_i64()
+    let after = near + own
+    let before = near + words
+    let o: Vec<i64> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    let n = others.len()
+    for x in e.n[i].list {
+        // `a` is the last one before x, `b` the first one behind it
+        while a < n && others[a] < x { a += 1 }
+        while b < n && others[b] <= x { b += 1 }
+        let hit = a > 0 && others[a - 1] + after >= x && (others[a - 1] >> 32) == (x >> 32)
+        if !hit && b < n && others[b] <= x + before && (others[b] >> 32) == (x >> 32) { hit = true }
+        if hit { o.push(x) }
+    }
+    if o.len() == 0 { return false }
+    if !e.n[i].incr && e.n[i].at >= 0 {
+        let k = e.n[i].at.to_u64()
+        let from = e.n[i].from[k].to_u64()
+        for j in 0..o.len() { e.n[i].buf[from + j] = o[j] }
+        e.n[i].len[k] = o.len().to_u32()
+    }
+    e.n[i].list = o.clone()
+    others = move o
+    words = own
+    true
+}
+/// Whether the phrases of a NEAR are close to each other.
+fn E3.close(mut e: E3, k: i32) -> bool {
+    let l: Vec<u64> = []
+    let near: Vec<i64> = []
+    let p = k
+    while e.n[p.to_u64()].typ == Q3_NEAR { l.insert(0, e.n[p.to_u64()].right.to_u64()) ?? (); near.insert(0, e.n[p.to_u64()].near) ?? (); p = e.n[p.to_u64()].left }
+    l.insert(0, p.to_u64()) ?? ()
+    let others = e.n[l[0]].list.clone()
+    let words = e.n[l[0]].words.len().to_i64()
+    for j in 1..l.len() { if !e.trim(l[j], near[j - 1], mut others, mut words) { return false } }
+    others = e.n[l[l.len() - 1]].list.clone()
+    words = e.n[l[l.len() - 1]].words.len().to_i64()
+    let j = l.len() - 1
+    while j > 0 { j -= 1; if !e.trim(l[j], near[j], mut others, mut words) { return false } }
+    true
+}
+/// Whether the row `prev` belongs to a node.
+fn E3.holds(mut e: E3, k: i32) -> bool {
+    let i = k.to_u64()
+    let l = e.n[i].left
+    let r = e.n[i].right
+    let top = e.n[i].typ == Q3_NEAR && (e.n[i].up < 0 || e.n[e.n[i].up.to_u64()].typ != Q3_NEAR)
+    match e.n[i].typ {
+        Q3_NEAR | Q3_AND => {
+            let hit = e.holds(l) && e.holds(r) && (!top || e.close(k))
+            if !hit && top {
+                let p = k
+                loop {
+                    let q = if e.n[p.to_u64()].typ == Q3_NEAR { e.n[p.to_u64()].right.to_u64() } else { p.to_u64() }
+                    if e.n[q].id == e.prev { e.forget_list(q) }
+                    if e.n[p.to_u64()].typ != Q3_NEAR { break }
+                    p = e.n[p.to_u64()].left
+                }
+            }
+            hit
+        },
+        Q3_OR => { let a = e.holds(l); let b = e.holds(r); a || b },
+        Q3_NOT => e.holds(l) && !e.holds(r),
+        _ => !e.n[i].eof && e.n[i].id == e.prev && e.n[i].has,
+    }
+}
+/// The next row of the whole query.
+fn E3.advance(mut e: E3) {
+    if e.root < 0 { e.end = true; return }
+    loop {
+        e.next_row(e.root)
+        e.end = e.n[e.root.to_u64()].eof
+        e.prev = e.n[e.root.to_u64()].id
+        if e.end || e.holds(e.root) { return }
+    }
+}
+fn E3.restart(mut e: E3, k: i32) {
+    if k < 0 { return }
+    let i = k.to_u64()
+    e.forget_list(i)
+    e.n[i].incr = false
+    e.n[i].at = -1
+    e.n[i].id = 0
+    e.n[i].eof = false
+    e.n[i].start = false
+    e.restart(e.n[i].left)
+    e.restart(e.n[i].right)
+}
+/// The places that a phrase has in the row, in a column of it.
+fn E3.places_of(mut e: E3, k: i32, col: i64, cols: i64) -> Vec<i64> {
+    let i = k.to_u64()
+    let none: Vec<i64> = []
+    if e.n[i].col < cols && e.n[i].col != col { return none }
+    let l: Vec<i64> = []
+    if e.n[i].id != e.prev || e.n[i].eof {
+        // only the phrases below an OR can be elsewhere
+        let id = e.n[i].id
+        let or = false
+        let top = k
+        let p = e.n[i].up
+        while p >= 0 { if e.n[p.to_u64()].typ == Q3_OR { or = true }; if e.n[p.to_u64()].typ == Q3_NEAR { top = p }; p = e.n[p.to_u64()].up }
+        if !or { return none }
+        if e.n[i].incr {
+            let was = e.n[top.to_u64()].eof
+            e.restart(top)
+            while !e.n[top.to_u64()].eof { e.next_row(top); if !was && e.n[top.to_u64()].id == id { break } }
+        }
+        let q = top
+        loop {
+            let s = if e.n[q.to_u64()].typ == Q3_NEAR { e.n[q.to_u64()].right.to_u64() } else { q.to_u64() }
+            if find_id(e.n[s].ids, e.prev) < 0 { return none }
+            if e.n[q.to_u64()].typ != Q3_NEAR { break }
+            q = e.n[q.to_u64()].left
+        }
+        let a = find_id(e.n[i].ids, e.prev).to_u64()
+        l = e.n[i].buf[e.n[i].from[a].to_u64()..(e.n[i].from[a] + e.n[i].len[a]).to_u64()].to_vec()
+    } else { l = e.n[i].list.clone() }
+    let o: Vec<i64> = []
+    for x in l { if (x >> 32) == col { o.push(x & 0xFFFFFFFF) } }
+    o
+}
+/// Counts the places of a phrase, and the rows with some, in the whole table; both for each column.
+fn E3.stats_of(mut e: E3, k: i32, cols: u64) -> Vec<[i64; 2]> fails { SqlErr } {
+    if e.n[k.to_u64()].stats is .Some(s) { return s.clone() }
+    let top = k
+    while e.n[top.to_u64()].up >= 0 && e.n[e.n[top.to_u64()].up.to_u64()].typ == Q3_NEAR { top = e.n[top.to_u64()].up }
+    let t = top.to_u64()
+    let l: Vec<u64> = []
+    let p = top
+    while e.n[p.to_u64()].typ == Q3_NEAR { l.push(e.n[p.to_u64()].right.to_u64()); p = e.n[p.to_u64()].left }
+    l.push(p.to_u64())
+    let sums: Vec<Vec<[i64; 2]>> = []
+    for _ in l { sums.push(Vec.filled(cols, [0i64; 2])) }
+    let (prev, id, eof) = (e.prev, e.n[t].id, e.n[t].eof)
+    e.restart(top)
+    loop {
+        // SQLite asks here whether the row belongs to the whole query, not only to the NEAR
+        loop {
+            e.next_row(top)
+            e.prev = e.n[t].id
+            if e.n[t].eof || e.n[t].typ != Q3_NEAR || e.holds(e.root) { break }
+        }
+        if e.n[t].eof { break }
+        for j in 0..l.len() {
+            if !e.n[l[j]].has { continue }
+            let was: i64 = -1
+            for x in e.n[l[j]].list { let q = (x >> 32).to_u64(); if q >= cols { fail f3_corrupt() }; sums[j][q][0] += 1; if was != x >> 32 { sums[j][q][1] += 1; was = x >> 32 } }
+        }
+    }
+    for j in 0..l.len() { e.n[l[j]].stats = .Some(sums[j].clone()) }
+    e.prev = prev
+    e.end = false
+    if eof { e.n[t].eof = true }
+    else {
+        e.restart(top)
+        loop { e.next_row(top); if e.n[t].eof { fail f3_corrupt() }; if e.n[t].id == id { break } }
+    }
+    if e.n[k.to_u64()].stats is .Some(s) { s.clone() } else { [] }
+}

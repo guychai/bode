@@ -1,0 +1,457 @@
+/// Full-text search, versions 3 and 4: the options of a table, its tables beside it, what is written to it and its
+/// commands, after SQLite's fts3.c and fts3_write.c.
+namespace bode.sql
+
+pub struct F3 {
+    db: str = ""
+    name: str = ""
+    /// FTS4, which keeps sizes and has options.
+    four: bool = false
+    cols: Vec<str> = []
+    not_indexed: Vec<bool> = []
+    /// The indexes: of whole terms (0), and of their first bytes.
+    prefix: Vec<u64> = [0]
+    tok: Tokenizer = Tokenizer {}
+    content: Option<str> = .None
+    lang: str = ""
+    docsize: bool = false
+    stat: bool = false
+    desc: bool = false
+    /// What SELECT and VALUES say to read and write the text.
+    reads: str = ""
+    writes: str = ""
+    t_content: str = ""
+    t_segments: str = ""
+    t_segdir: str = ""
+    t_docsize: str = ""
+    t_stat: str = ""
+    node: i64 = 4061
+    pend: Vec<Pend3> = []
+    pend_size: i64 = 0
+    prev_row: i64 = 0
+    prev_lang: i64 = 0
+    prev_del: bool = false
+    /// The setting automerge, below 0 if it has not been read.
+    auto: i64 = -1
+    leaves: i64 = 0
+}
+const F3_MAX_PENDING: i64 = 1048576
+
+// ---------------------------------------------------------------- options
+
+fn is_fts_id(c: u8) -> bool { c >= 0x80 || c == '_' || is_alnum(c) }
+/// The next word or string of an argument: where it is.
+fn fts_word(z: [u8], from: u64) -> Option<(u64, u64)> {
+    let i = from
+    while i < z.len() {
+        let c = z[i]
+        if c == '\'' || c == '"' || c == '`' {
+            let k = i + 1
+            while k < z.len() { if z[k] == c { if k + 1 < z.len() && z[k + 1] == c { k += 1 } else { return .Some((i, k + 1)) } }; k += 1 }
+            return .Some((i, k))
+        }
+        if c == '[' { let k = i + 1; while k < z.len() && z[k] != ']' { k += 1 }; return .Some((i, std.num.min(k + 1, z.len()))) }
+        if is_fts_id(c) { let k = i + 1; while k < z.len() && is_fts_id(z[k]) { k += 1 }; return .Some((i, k)) }
+        i += 1
+    }
+    .None
+}
+/// The tokenizer of FTS3 with these arguments, of which the first is its name.
+fn fts3_tokenizer(name: str, args: Vec<str>) -> Tokenizer fails { SqlErr } {
+    let t = Tokenizer { ascii: Vec.filled(128, false), cats: Vec.filled(FTS_CATS.len() / 2 + 1, false) }
+    match name {
+        "simple" => {
+            t.kind = 4
+            for c in 0..128u64 { t.ascii[c] = if args.len() > 1 { true } else { is_alnum(c.to_u8()) } }
+            // only its second argument has the separators
+            if args.len() > 1 { for b in std.bytes.of_str(args[1]) { if b >= 128 { fail logic_err("unknown tokenizer") }; t.ascii[b.to_u64()] = false } }
+        },
+        "porter" => { t.kind = 5; for c in 0..128u64 { t.ascii[c] = is_alnum(c.to_u8()) || c == 95 } },
+        "unicode61" => {
+            t.kind = 6
+            let l: [u8] = "L*"
+            let n: [u8] = "N*"
+            let o: [u8] = "Co"
+            let _ = t.class(l)
+            let _ = t.class(n)
+            let _ = t.class(o)
+            for c in 0..128u64 { t.ascii[c] = is_alnum(c.to_u8()) }
+            for a in args {
+                let b: [u8] = a
+                if a == "remove_diacritics=0" { t.marks = 0 } else if a == "remove_diacritics=1" { t.marks = 1 } else if a == "remove_diacritics=2" { t.marks = 2 }
+                else if a.starts_with("tokenchars=") { t.except(b[11..b.len()], true) }
+                else if a.starts_with("separators=") { t.except(b[11..b.len()], false) }
+                else { fail logic_err("unknown tokenizer") }
+            }
+        },
+        _ => fail logic_err("unknown tokenizer: $name"),
+    }
+    t
+}
+fn fts3_tokenizer_of(arg: [u8]) -> Tokenizer fails { SqlErr } {
+    let l: Vec<str> = []
+    let i: u64 = 0
+    while fts_word(arg, i) is .Some((a, b)) { l.push(dequote(lossy(arg[a..b]))); i = b + 1 }
+    let name = if l.len() == 0 { lossy(arg) } else { l.remove(0) ?? "" }
+    fts3_tokenizer(name, l)?
+}
+fn Conn.f3_make(mut c: Conn, mut v: Vtab, four: bool, create: bool) -> str needs { Sys } fails { SqlErr } {
+    let f = F3 { name: v.name.clone(), four, docsize: four, stat: four, db: c.dbs[v.db.to_u64()].name.clone() }
+    let bad = logic_err("vtable constructor failed: ${v.name}")
+    let names: Vec<str> = []
+    let prefix: str = ""
+    let not: Vec<str> = []
+    let (zip, unzip): (Option<str>, Option<str>) = (.None, .None)
+    let have = false
+    for a in v.args {
+        let z: [u8] = a
+        if !have && z.len() > 8 && eq_name(lossy(z[0..8]), "tokenize") && !is_fts_id(z[8]) { f.tok = fts3_tokenizer_of(z[9..z.len()])?; have = true; continue }
+        let k = a.find("=") ?? z.len()
+        if !four || k == z.len() { names.push(a.clone()); continue }
+        let val = dequote(lossy(z[k + 1..z.len()]))
+        match lower_name(lossy(z[0..k])) {
+            "matchinfo" => { if !eq_name(val, "fts3") { fail logic_err("unrecognized matchinfo: $val") }; f.docsize = false },
+            "prefix" => prefix = val,
+            "compress" => zip = .Some(val),
+            "uncompress" => unzip = .Some(val),
+            "order" => { if !eq_name(val, "asc") && !eq_name(val, "desc") { fail logic_err("unrecognized order: $val") }; f.desc = eq_name(val, "desc") },
+            "content" => f.content = .Some(val),
+            "languageid" => f.lang = val,
+            "notindexed" => not.push(val),
+            _ => fail logic_err("unrecognized parameter: $a"),
+        }
+    }
+    if f.content is .Some(t) {
+        zip = .None
+        unzip = .None
+        if names.len() == 0 {
+            // all columns of that table
+            let p = c.prepare("SELECT * FROM ${full_name(f.db, t)}", []) catch { e => fail logic_err(e.msg) }
+            if p.stmt >= 0 { let s = p.stmt.to_u64(); for n in c.stmts[s].prog.out.clone() { if f.lang == "" || !eq_name(n.name, f.lang) { names.push(wide_quote(n.name)) } }; c.finalize(s) }
+        }
+    }
+    if names.len() == 0 { names.push("content") }
+    if !have { f.tok = fts3_tokenizer("simple", [])? }
+    let b: [u8] = prefix
+    let i: u64 = 0
+    if prefix != "" {
+        loop {
+            let from = i
+            let n: u64 = 0
+            while i < b.len() && is_digit(b[i]) { if n < 10000000 { n = n * 10 + (b[i] - '0').to_u64() }; i += 1 }
+            if i == from { fail logic_err("error parsing prefix parameter: $prefix") }
+            if n > 0 { f.prefix.push(n) }
+            // one more for each comma, whatever is between the numbers
+            if i >= b.len() { break }
+            i += 1
+            let more = false
+            for k in from..b.len() { if k + 1 >= i && b[k] == ',' { more = true } }
+            if !more { break }
+        }
+    }
+    for n in names {
+        let z: [u8] = n
+        f.cols.push(if fts_word(z, 0) is .Some((from, to)) { dequote(lossy(z[from..to])) } else { "" })
+        f.not_indexed.push(false)
+    }
+    for n in not {
+        let hit = false
+        for k in 0..f.cols.len() { if !f.not_indexed[k] && eq_name(f.cols[k], n) { f.not_indexed[k] = true; hit = true } }
+        if !hit { fail logic_err("no such column: $n") }
+    }
+    if (zip is .None) != (unzip is .None) { fail logic_err("missing ${if zip is .None { "compress" } else { "uncompress" }} parameter in fts4 constructor") }
+    let out: Vec<str> = []
+    let made: Vec<str> = ["docid INTEGER PRIMARY KEY"]
+    let reads: Vec<str> = [if f.content is .None { "docid" } else { "rowid" }]
+    let writes: Vec<str> = ["?1"]
+    let open = if unzip is .Some(x) { x.clone() } else { "" }
+    let close = if zip is .Some(x) { x.clone() } else { "" }
+    for k in 0..f.cols.len() {
+        out.push(wide_quote(f.cols[k]))
+        made.push(narrow_quote("c$k${f.cols[k]}"))
+        let own = if f.content is .None { wide_quote("c$k${f.cols[k]}") } else { wide_quote(f.cols[k]) }
+        reads.push(if unzip is .None { "x.$own" } else { "$open(x.$own)" })
+        writes.push(if zip is .None { "?${k + 2}" } else { "$close(?${k + 2})" })
+    }
+    if f.lang != "" { made.push("langid"); reads.push(if f.content is .None { "x.langid" } else { "x.${wide_quote(f.lang)}" }); writes.push("?${f.cols.len() + 2}") }
+    f.reads = join_strs(reads, ", ")
+    f.writes = join_strs(writes, ", ")
+    f.rename(f.db.clone(), f.name.clone())
+    f.forget()
+    if create {
+        let own = "${wide_quote(f.db)}."
+        let name = f.name.clone()
+        let l: Vec<str> = []
+        if f.content is .None { l.push("CREATE TABLE $own${narrow_quote("${name}_content")}(${join_strs(made, ", ")})") }
+        l.push("CREATE TABLE $own${narrow_quote("${name}_segments")}(blockid INTEGER PRIMARY KEY, block BLOB)")
+        l.push("CREATE TABLE $own${narrow_quote("${name}_segdir")}(level INTEGER,idx INTEGER,start_block INTEGER,leaves_end_block INTEGER,end_block INTEGER,root BLOB,PRIMARY KEY(level, idx))")
+        if f.docsize { l.push("CREATE TABLE $own${narrow_quote("${name}_docsize")}(docid INTEGER PRIMARY KEY, size BLOB)") }
+        for x in l { let _ = c.sql(x, []) catch { e => fail bad } }
+        if f.stat { c.f3_make_stat(mut f) catch { e => fail bad } }
+    } else if !four { f.stat = c.dbs[v.db.to_u64()].table("${f.name}_stat") >= 0 }
+    let d = c.dbs[v.db.to_u64()].bt
+    f.node = c.bts[d].page_size.to_i64() - 35
+    out.push("${wide_quote(f.name)} HIDDEN")
+    out.push("docid HIDDEN")
+    out.push("${wide_quote(if f.lang == "" { "__langid" } else { f.lang })} HIDDEN")
+    // the names must not be used twice
+    let seen: Vec<str> = ["docid", f.name.clone(), if f.lang == "" { "__langid" } else { f.lang.clone() }]
+    for n in f.cols { for s in seen { if eq_name(s, n) { fail bad } }; seen.push(n.clone()) }
+    v.kind = .Fts3(f)
+    "CREATE TABLE x(${join_strs(out, ", ")})"
+}
+fn F3.rename(mut f: F3, db: str, to: str) {
+    f.name = to.clone()
+    f.t_content = if f.content is .Some(t) { full_name(db, t) } else { full_name(db, "${to}_content") }
+    f.t_segments = full_name(db, "${to}_segments")
+    f.t_segdir = full_name(db, "${to}_segdir")
+    f.t_docsize = full_name(db, "${to}_docsize")
+    f.t_stat = full_name(db, "${to}_stat")
+}
+fn Conn.f3_make_stat(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
+    let _ = c.sql("CREATE TABLE IF NOT EXISTS ${wide_quote(f.db)}.${narrow_quote("${f.name}_stat")}(id INTEGER PRIMARY KEY, value BLOB)", []) catch { e => fail plain_err(e.code) }
+    f.stat = true
+}
+
+// ---------------------------------------------------------------- writing rows
+
+/// The bytes of a text up to a NUL, as a C function sees them.
+fn upto_nul(v: Val) -> Vec<u8> { let b = v.bytes(); let n: u64 = 0; while n < b.len() && b[n] != 0 { n += 1 }; b.truncate(n); b }
+/// A row is written or deleted next. Rows have to come in their order, and those of a language together.
+fn Conn.f3_begin(mut c: Conn, mut f: F3, del: bool, lang: i64, row: i64) needs { Sys } fails { SqlErr } {
+    c.fts_dirty = true
+    c.fts_used = true
+    if row < f.prev_row || (row == f.prev_row && !f.prev_del) || f.prev_lang != lang || f.pend_size > F3_MAX_PENDING { c.f3_flush(mut f)? }
+    f.prev_row = row
+    f.prev_lang = lang
+    f.prev_del = del
+}
+/// Notes the tokens of a text, and says how many there are.
+fn F3.add(mut f: F3, v: Val, col: i64) -> i64 {
+    if v is .Null { return 0 }
+    let b = upto_nul(v)
+    let t = f.tok.run(b.view_of())
+    for i in 0..t.len() {
+        let w = t.get(i)
+        for k in 0..f.prefix.len() { let n = f.prefix[k]; if w.len() >= n { f.note(k, if n == 0 { w } else { w[0..n] }, col, i.to_i64()) } }
+    }
+    t.len().to_i64()
+}
+fn Conn.f3_row(mut c: Conn, f: F3, row: Val) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    c.sql("SELECT ${f.reads} FROM ${f.t_content} AS x WHERE rowid=?1", [row.clone()]) catch { e => fail plain_err(e.code) }
+}
+/// Sizes of the columns in tokens, and of all of them in bytes; false if there is no such row.
+fn Conn.f3_delete_terms(mut c: Conn, mut f: F3, row: Val, mut size: Vec<i64>) -> bool needs { Sys } fails { SqlErr } {
+    let r = c.f3_row(f, row)?
+    if r.len() == 0 { return false }
+    let n = f.cols.len()
+    let lang = if f.lang != "" { r[0][n + 1].to_int() } else { 0 }
+    c.f3_begin(mut f, true, lang, r[0][0].to_int())?
+    for i in 0..n { if !f.not_indexed[i] { size[i] += f.add(r[0][i + 1], -1); size[n] += r[0][i + 1].bytes().len().to_i64() } }
+    true
+}
+fn Conn.f3_clear(mut c: Conn, mut f: F3, content: bool) needs { Sys } fails { SqlErr } {
+    f.forget()
+    let l: Vec<str> = [f.t_segments.clone(), f.t_segdir.clone()]
+    if content { l.push(f.t_content.clone()) }
+    if f.docsize { l.push(f.t_docsize.clone()) }
+    if f.stat { l.push(f.t_stat.clone()) }
+    for t in l { let _ = c.sql("DELETE FROM $t", []) catch { e => fail plain_err(e.code) } }
+}
+fn Conn.f3_delete(mut c: Conn, mut f: F3, row: Val, mut size: Vec<i64>) -> i64 needs { Sys } fails { SqlErr } {
+    if !c.f3_delete_terms(mut f, row, mut size)? { return 0 }
+    if f.content is .None {
+        let r = c.sql("SELECT NOT EXISTS(SELECT docid FROM ${f.t_content} WHERE rowid!=?1)", [row.clone()]) catch { e => fail plain_err(e.code) }
+        // it was the last one
+        if r[0][0].truth() { c.f3_clear(mut f, true)?; for i in 0..size.len() { size[i] = 0 }; return 0 }
+        let _ = c.sql("DELETE FROM ${f.t_content} WHERE rowid = ?1", [row.clone()]) catch { e => fail plain_err(e.code) }
+    }
+    if f.docsize { let _ = c.sql("DELETE FROM ${f.t_docsize} WHERE docid = ?1", [row.clone()]) catch { e => fail plain_err(e.code) } }
+    -1
+}
+fn Conn.f3_insert(mut c: Conn, f: F3, a: Vec<Val>) -> i64 needs { Sys } fails { SqlErr } {
+    let n = f.cols.len()
+    let id = if a[n + 3] is .Null { a[1].clone() } else { a[n + 3].clone() }
+    if f.content is .Some(_) { if id is .Int(i) { return i }; fail plain_err(CONSTRAINT) }
+    if !(a[n + 3] is .Null) && a[0] is .Null && !(a[1] is .Null) { fail plain_err(ERROR) }
+    let l: Vec<Val> = [move id]
+    for i in 0..n { l.push(a[i + 2].clone()) }
+    if f.lang != "" { l.push(.Int(a[n + 4].to_int())) }
+    let _ = c.sql("INSERT INTO ${f.t_content} VALUES(${f.writes})", l.view_of()) catch { e => fail plain_err(e.code & 0xFF) }
+    c.nested_rowid
+}
+fn low_list(l: [i64]) -> Val { let b: Vec<u8> = []; for x in l { push_low(mut b, x.cast_unsigned()) }; .Blob(b) }
+fn Conn.f3_put_sizes(mut c: Conn, f: F3, row: i64, size: Vec<i64>) needs { Sys } fails { SqlErr } {
+    if f.docsize { let _ = c.sql("REPLACE INTO ${f.t_docsize} VALUES(?1,?2)", [.Int(row), low_list(size[0..f.cols.len()])]) catch { e => fail plain_err(e.code) } }
+}
+/// How many rows there are, the tokens of each column, and the bytes of all.
+fn Conn.f3_totals(mut c: Conn, f: F3) -> Vec<i64> needs { Sys } fails { SqlErr } {
+    let r = c.sql("SELECT value FROM ${f.t_stat} WHERE id=0", []) catch { e => fail plain_err(e.code) }
+    let o: Vec<i64> = []
+    if r.len() > 0 { let b = r[0][0].bytes(); let i: u64 = 0; while i < b.len() { let (v, k) = low_varint(b.view_of(), i); o.push(v.cast_signed()); i = k } }
+    o
+}
+fn Conn.f3_count(mut c: Conn, f: F3, plus: Vec<i64>, less: Vec<i64>, rows: i64) needs { Sys } fails { SqlErr } {
+    let l = c.f3_totals(f)?
+    while l.len() < f.cols.len() + 2 { l.push(0) }
+    l.truncate(f.cols.len() + 2)
+    l[0] = std.num.max(l[0] + rows, 0)
+    for i in 0..plus.len() { l[i + 1] = std.num.max(l[i + 1] + plus[i] - less[i], 0) }
+    let _ = c.sql("REPLACE INTO ${f.t_stat} VALUES(0,?1)", [low_list(l.view_of())]) catch { e => fail plain_err(e.code) }
+}
+/// What xUpdate is told: the row that was, its new id, the columns, and the hidden ones.
+fn Conn.f3_update(mut c: Conn, mut f: F3, a: Vec<Val>, oe: u8) -> Option<i64> needs { Sys } fails { SqlErr } {
+    let n = f.cols.len()
+    c.fts_used = true
+    if a.len() > 1 && a[0] is .Null && !(a[n + 2] is .Null) { c.f3_command(mut f, a[n + 2].to_text())?; return .None }
+    if a.len() > 1 && a[n + 4].to_int() < 0 { fail plain_err(CONSTRAINT) }
+    let less: Vec<i64> = Vec.filled(n + 1, 0)
+    let plus: Vec<i64> = Vec.filled(n + 1, 0)
+    let rows: i64 = 0
+    let row: Option<i64> = .None
+    if a.len() > 1 && f.content is .None {
+        let id = if a[n + 3] is .Null { a[1].clone() } else { a[n + 3].clone() }
+        if !(id is .Null) && (a[0] is .Null || a[0].to_int() != id.to_int()) {
+            if oe == OE_REPLACE { rows += c.f3_delete(mut f, id, mut less)? } else { row = .Some(c.f3_insert(f, a)?) }
+        }
+    }
+    if !(a[0] is .Null) { rows += c.f3_delete(mut f, a[0].clone(), mut less)? }
+    if a.len() > 1 {
+        if row is .None { row = .Some(c.f3_insert(f, a) catch { e => fail if e.code == CONSTRAINT && f.content is .None { f3_corrupt() } else { e } }) }
+        let id = row ?? 0
+        c.f3_begin(mut f, false, a[n + 4].to_int(), id)?
+        for i in 0..n { if !f.not_indexed[i] { plus[i] += f.add(a[i + 2], i.to_i64()); plus[n] += a[i + 2].bytes().len().to_i64() } }
+        c.f3_put_sizes(f, id, plus)?
+        rows += 1
+    }
+    if f.four { c.f3_count(f, plus, less, rows)? }
+    if a.len() > 1 { row } else { .None }
+}
+
+// ---------------------------------------------------------------- commands
+
+fn digits_of(z: [u8], mut i: u64) -> i64 { let n: i64 = 0; while i < z.len() && is_digit(z[i]) { if n < 214748363 { n = n * 10 + (z[i] - '0').to_i64() }; i += 1 }; n }
+fn Conn.f3_command(mut c: Conn, mut f: F3, s: str) needs { Sys } fails { SqlErr } {
+    c.fts_dirty = true
+    let w = lower_name(s)
+    let z: [u8] = w
+    if w == "optimize" { let _ = c.f3_optimize(mut f)?; return }
+    if w == "rebuild" { c.f3_rebuild(mut f)?; return }
+    if w == "flush" { c.f3_flush(mut f)?; return }
+    if w == "integrity-check" { if !c.f3_check(f)? { fail f3_corrupt() }; return }
+    if w.starts_with("merge=") {
+        let i: u64 = 6
+        let n = digits_of(z, mut i)
+        let least: i64 = 8
+        if i + 1 < z.len() && z[i] == ',' { i += 1; least = digits_of(z, mut i) }
+        if i < z.len() || least < 2 { fail plain_err(ERROR) }
+        if !f.stat { c.f3_make_stat(mut f)? }
+        c.f3_work(mut f, n, least)?
+        return
+    }
+    if w.starts_with("automerge=") {
+        let i: u64 = 10
+        let n = digits_of(z, mut i)
+        f.auto = if n == 1 || n > F3_FULL { 8 } else { n }
+        if !f.stat { c.f3_make_stat(mut f)? }
+        let _ = c.sql("REPLACE INTO ${f.t_stat} VALUES(2,?1)", [.Int(f.auto)]) catch { e => fail plain_err(e.code) }
+        return
+    }
+    fail plain_err(ERROR)
+}
+/// The rows of the content after one that has been read, some at a time; all at once if they are not of a table.
+fn Conn.f3_scan(mut c: Conn, f: F3, desc: bool, lo: i64, hi: i64, n: i64) -> (Vec<Vec<Val>>, bool) needs { Sys } fails { SqlErr } {
+    let whole = false
+    if f.content is .Some(t) {
+        let d = c.db(f.db).to_u64()
+        let k = c.dbs[d].table(t)
+        whole = k < 0 || c.dbs[d].tabs[k.to_u64()].kind != 't' || c.dbs[d].tabs[k.to_u64()].without_rowid
+    }
+    let range = if whole && lo == std.i64.MIN && hi == std.i64.MAX { "" } else { "WHERE rowid BETWEEN $lo AND $hi" }
+    let r = c.sql("SELECT ${f.reads} FROM ${f.t_content} AS x $range ORDER BY rowid ${if desc { "DESC" } else { "ASC" }} ${if whole { "" } else { "LIMIT $n" }}", []) catch { e => fail plain_err(e.code) }
+    let end = whole || r.len().to_i64() < n
+    (move r, end)
+}
+fn Conn.f3_rebuild(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
+    c.f3_clear(mut f, false)?
+    let n = f.cols.len()
+    let sum: Vec<i64> = Vec.filled(n + 1, 0)
+    let zero = sum.clone()
+    let count: i64 = 0
+    let lo = std.i64.MIN
+    loop {
+        let (rows, end) = c.f3_scan(f, false, lo, std.i64.MAX, 256)?
+        for r in rows {
+            let id = r[0].to_int()
+            c.f3_begin(mut f, false, if f.lang != "" { r[n + 1].to_int() } else { 0 }, id)?
+            let size = zero.clone()
+            for i in 0..n { if !f.not_indexed[i] { size[i] = f.add(r[i + 1], i.to_i64()); size[n] += r[i + 1].bytes().len().to_i64() } }
+            c.f3_put_sizes(f, id, size)?
+            for i in 0..n + 1 { sum[i] += size[i] }
+            count += 1
+            if id == std.i64.MAX { end = true } else { lo = id + 1 }
+        }
+        if end { break }
+    }
+    if f.four { c.f3_count(f, sum, zero, count)? }
+}
+fn mix3(z: [u8], lang: i64, i: u64, row: i64, col: i64, at: i64) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for b in z { h = (h ^ b.to_u64()).wrapping_mul(0x100000001B3) }
+    for x in [lang, i.to_i64(), row, col, at] { h = (h ^ x.cast_unsigned()).wrapping_mul(0x9E3779B97F4A7C15); h ^= h >> 29 }
+    h
+}
+/// Whether the index has what the content has: sums over all places of tokens are compared.
+fn Conn.f3_check(mut c: Conn, f: F3) -> bool needs { Sys } fails { SqlErr } {
+    let none: Vec<u8> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    for lang in c.f3_langs(f)? {
+        for i in 0..f.prefix.len() {
+            let segs = c.f3_segs(f, f.base(lang, i), F3_EVERY)?
+            let m = c.f3_merged(f, lang, i, segs, true, none, F3_SCAN)?
+            while c.f3_step(f, mut m, none, F3_SCAN | F3_NO_EMPTY, -1, false)? {
+                for k in 0..m.docs.ids.len() { for p in places(m.docs.at(k)) { a ^= mix3(m.term.view_of(), lang, i, m.docs.ids[k], p >> 32, p & 0xFFFFFFFF) } }
+            }
+        }
+    }
+    let n = f.cols.len()
+    let lo = std.i64.MIN
+    // a table without content has nothing to compare with
+    if f.content is .Some(t) { if t == "" { return true } }
+    loop {
+        let (rows, end) = c.f3_scan(f, false, lo, std.i64.MAX, 256)?
+        for r in rows {
+            let id = r[0].to_int()
+            let lang = if f.lang != "" { r[n + 1].to_int() } else { 0 }
+            for j in 0..n {
+                if f.not_indexed[j] { continue }
+                let text = upto_nul(r[j + 1])
+                let t = f.tok.run(text.view_of())
+                for k in 0..t.len() {
+                    let w = t.get(k)
+                    for i in 0..f.prefix.len() { let p = f.prefix[i]; if w.len() >= p { b ^= mix3(if p == 0 { w } else { w[0..p] }, lang, i, id, j.to_i64(), k.to_i64()) } }
+                }
+            }
+            if id == std.i64.MAX { end = true } else { lo = id + 1 }
+        }
+        if end { break }
+    }
+    a == b
+}
+/// Columns and places of a list, each as one number.
+fn places(z: [u8]) -> Vec<i64> {
+    let o: Vec<i64> = []
+    let i: u64 = 0
+    let col: i64 = 0
+    let at: i64 = 0
+    while i < z.len() {
+        let (v, j) = low_varint(z, i)
+        i = j
+        if v == 1 { let (n, k) = low_varint(z, i); col = (n & 0x7FFFFFFF).cast_signed(); at = 0; i = k; continue }
+        at += (v & 0x7FFFFFFF).cast_signed() - 2
+        if at < 0 { break }
+        o.push((col << 32) + (at & 0xFFFFFFFF))
+    }
+    o
+}
