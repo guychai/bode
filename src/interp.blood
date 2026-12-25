@@ -174,7 +174,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
 /// True when returning from frame `fi` only means dropping it.
 @inline
 priv fn Vm.can_leave(vm: Vm, fi: u64) -> bool {
-    if vm.frames[fi].entry || vm.frames[fi].construct || vm.frames[fi - 1].realm != vm.realm { return false }
+    if vm.frames[fi].entry || vm.frames[fi - 1].realm != vm.realm { return false }
     let n = vm.handlers.len()
     n == 0 || vm.handlers[n - 1].frame.to_u64() < fi
 }
@@ -273,9 +273,13 @@ priv fn Vm.drop_top(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) 
 /// Pushes a copy of stack slot `i`; false, with nothing pushed, when that is Empty.
 @inline
 priv fn Vm.push_copy(mut vm: Vm, i: u64) -> bool {
-    if vm.stack[i] is .Num(x) { vm.stack.push(.Num(x)); return true }
-    if vm.stack[i] is .Empty { return false }
-    vm.stack.push(vm.stack[i])
+    match vm.stack[i] {
+        .Num(x) => vm.stack.push(.Num(x)),
+        .Obj(o) => vm.stack.push(.Obj(o)),
+        .Str(s) => vm.stack.push(.Str(s)),
+        .Empty => return false,
+        v => vm.stack.push(v),
+    }
     true
 }
 
@@ -443,12 +447,58 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 vm.drop_top(1)
                 continue
             },
+            .Rot3 => {
+                let n = vm.stack.len()
+                let c = vm.stack[n - 1]
+                vm.stack[n - 1] = vm.stack[n - 2]
+                vm.stack[n - 2] = vm.stack[n - 3]
+                vm.stack[n - 3] = c
+                continue
+            },
+            .LoadCallee => { vm.stack.push(vm.frames[fi].func); continue },
+            .TypeOf => {
+                let n = vm.stack.len() - 1
+                vm.stack[n] = .Str(vm.type_name(vm.stack[n]))
+                continue
+            },
+            .Eq | .Ne => {
+                let n = vm.stack.len()
+                let a = vm.stack[n - 2]
+                let b = vm.stack[n - 1]
+                // comparisons with null and undefined, and of equal types without conversion
+                let r: Option<bool> = if b.is_nullish() { .Some(a.is_nullish()) } else if a.is_nullish() { .Some(false) } else {
+                    match a {
+                        .Num(x) => match b { .Num(y) => .Some(x == y), _ => .None },
+                        .Str(x) => match b { .Str(y) => .Some(vm.str_eq(x, y)), _ => .None },
+                        .Obj(x) => match b { .Obj(y) => .Some(x == y), _ => .None },
+                        _ => .None,
+                    }
+                }
+                if r is .Some(eq) {
+                    vm.stack[n - 2] = .Bool(eq == (op is .Eq))
+                    vm.drop_top(1)
+                    continue
+                }
+            },
             .LoadThis => { if !(vm.frames[fi].this_val is .Empty) { vm.stack.push(vm.frames[fi].this_val); continue } },
             .GetArg(i) => {
                 vm.stack.push(if i < vm.frames[fi].argc { vm.stack[vm.frames[fi].base.to_u64() + i.to_u64()] } else { Value.Undef })
                 continue
             },
             .RequireObjectCoercible => { if !vm.top().is_nullish() { continue } },
+            .JmpIfNullishUndef(_) => { if !vm.top().is_nullish() { continue } },
+            .SetElem => {
+                let n = vm.stack.len()
+                if vm.stack[n - 2] is .Num(x) {
+                    if vm.stack[n - 3] is .Obj(o) {
+                        if vm.set_elem_fast(o, x, vm.stack[n - 1]) {
+                            vm.stack[n - 3] = vm.stack[n - 1]
+                            vm.drop_top(2)
+                            continue
+                        }
+                    }
+                }
+            },
             .GetElem => {
                 let n = vm.stack.len()
                 if vm.stack[n - 1] is .Num(x) {
@@ -461,6 +511,13 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                                 continue
                             }
                         }
+                    }
+                } else if vm.stack[n - 2] is .Obj(o) {
+                    let v = vm.get_named_fast(o, vm.stack[n - 1])
+                    if !(v is .Empty) {
+                        vm.stack[n - 2] = v
+                        vm.drop_top(1)
+                        continue
                     }
                 }
             },
@@ -552,8 +609,12 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 }
             },
             .Return | .ReturnUndef => {
-                if vm.can_leave(fi) {
-                    let r = if op is .Return { vm.stack[vm.stack.len() - 1] } else { Value.Undef }
+                let r = if op is .Return { vm.stack[vm.stack.len() - 1] } else { Value.Undef }
+                if vm.frames[fi].construct && !(r is .Obj(_)) {
+                    // `this`, or Empty when it needs a closer look
+                    r = if vm.protos[vm.frames[fi].proto.to_u64()].derived { .Empty } else { vm.frames[fi].this_val }
+                }
+                if !(r is .Empty) && vm.can_leave(fi) {
                     vm.stack.truncate(vm.frames[fi].base.to_u64() - 2)
                     vm.stack.push(r)
                     vm.frames.truncate(fi)
@@ -576,10 +637,20 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     }
                 }
             },
-            .GetLengthIc { .. } => {
+            .GetLengthIc { ic, .. } => {
                 let n = vm.stack.len() - 1
                 match vm.stack[n] {
-                    .Obj(o) => if vm.objs[o.to_u64()].kind is .Array { len, .. } { vm.stack[n] = .Num(len.to_f64()); continue },
+                    .Obj(o) => match vm.objs[o.to_u64()].kind {
+                        .Array { len, .. } => { vm.stack[n] = .Num(len.to_f64()); continue },
+                        .TypedArray { .. } => {
+                            let c = vm.ics[ic.to_u64()]
+                            if vm.objs[o.to_u64()].shape == c.shape && c.epoch == vm.epoch && c.idx != IC_ABSENT && c.idx & IC_ACCESSOR != 0 && c.holder != NONE {
+                                let getter = vm.objs[c.holder.to_u64()].props[(c.idx & ~IC_ACCESSOR).to_u64()].value
+                                if vm.builtin_id(getter) == N_TYPED_LENGTH { vm.stack[n] = .Num(vm.ta_view(o).len.to_f64()); continue }
+                            }
+                        },
+                        _ => {},
+                    },
                     .Str(s) => { vm.stack[n] = .Num(vm.str_len(s).to_f64()); continue },
                     _ => {},
                 }
@@ -1602,9 +1673,132 @@ pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target:
         }
     }
     if !vm.is_callable(f) { fail vm.throw_callee(f, false) }
+    if !construct {
+        let inner = vm.unwrap_call(base, argc)
+        if inner is .Some(n) {
+            let nargs = n
+            loop {
+                if vm.unwrap_call(base, nargs) is .Some(m) { nargs = m } else { break }
+            }
+            vm.call_direct(base, nargs)?
+            return
+        }
+    }
     let r = vm.invoke(base, argc, construct, new_target)?
     vm.stack.truncate(base)
     vm.stack.push(r)
+}
+
+/// call_op of a function that needs no unwrapping.
+priv fn Vm.call_direct(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Throw } {
+    if vm.stack[base] is .Obj(fo) {
+        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !vm.is_async_fn_closure(fo) {
+            vm.maybe_gc()
+            vm.push_frame(fo, base, argc, false, .Undef, false)?
+            return
+        }
+    }
+    let r = vm.invoke(base, argc, false, .Undef)?
+    vm.stack.truncate(base)
+    vm.stack.push(r)
+}
+
+/// Function.prototype.call and apply, Reflect.apply and bound functions: puts the function they call and its
+/// arguments on the stack instead, so that it runs as if called directly. Gives the number of
+/// arguments; None, with nothing changed, for other functions and unusual arguments.
+priv fn Vm.unwrap_call(mut vm: Vm, base: u64, argc: u64) -> Option<u64> {
+    let .Obj(fo) = vm.stack[base] else { return .None }
+    let this = vm.stack[base + 1]
+    match vm.objs[fo.to_u64()].kind {
+        .Native { id: N_FUNCTION_CALL, .. } => {
+            if !vm.is_callable(this) { return .None }
+            let n = vm.stack.len()
+            vm.stack.copy_within(base, base + 1, n - base - 1)
+            if argc == 0 { vm.stack[n - 1] = .Undef; return .Some(0) }
+            vm.stack.truncate(n - 1)
+            .Some(argc - 1)
+        },
+        .Native { id: N_FUNCTION_APPLY, .. } => {
+            if !vm.is_callable(this) { return .None }
+            let list = vm.arg(base + 2, argc, 1)
+            let from = list.obj_id()
+            if from != NONE { if !vm.is_array(from) || !vm.all_dense(from) { return .None } } else if !list.is_nullish() { return .None }
+            let this_arg = vm.arg(base + 2, argc, 0)
+            vm.stack.truncate(base)
+            vm.stack.push(this)
+            vm.stack.push(this_arg)
+            if from == NONE { return .Some(0) }
+            vm.stack.append_copy(vm.objs[from.to_u64()].elems)
+            .Some(vm.objs[from.to_u64()].elems.len())
+        },
+        .Native { id: N_REFLECT, .. } => {
+            let f = vm.arg(base + 2, argc, 0)
+            let from = vm.arg(base + 2, argc, 2).obj_id()
+            if !vm.is_callable(f) || from == NONE { return .None }
+            if !vm.is_array(from) || !vm.all_dense(from) { return .None }
+            vm.stack[base] = f
+            vm.stack[base + 1] = vm.stack[base + 3]
+            vm.stack.truncate(base + 2)
+            vm.stack.append_copy(vm.objs[from.to_u64()].elems)
+            .Some(vm.objs[from.to_u64()].elems.len())
+        },
+        .Bound { target, this_val } => {
+            let args: Vec<Value> = vm.stack.slice(base + 2, base + 2 + argc)
+            vm.stack.truncate(base)
+            vm.stack.push(.Obj(target))
+            vm.stack.push(this_val)
+            vm.stack.append_copy(vm.objs[fo.to_u64()].elems)
+            vm.stack.append_copy(args)
+            .Some(vm.stack.len() - base - 2)
+        },
+        _ => .None,
+    }
+}
+
+/// True for an array without holes.
+pub fn Vm.all_dense(vm: Vm, a: u32) -> bool {
+    if vm.dense_len(a) != vm.array_len(a).to_u64() { return false }
+    for v in vm.objs[a.to_u64()].elems { if v is .Empty { return false } }
+    true
+}
+
+/// Overwrites element `x` of an array, or adds one at its end, when nothing can interfere.
+@inline
+priv fn Vm.set_elem_fast(mut vm: Vm, o: u32, x: f64, v: Value) -> bool {
+    let oi = o.to_u64()
+    let i = x.to_u64()
+    if i.to_f64() != x { return false }
+    let .Array { len, len_writable } = vm.objs[oi].kind else { return false }
+    let n = vm.objs[oi].elems.len()
+    if i < n {
+        if vm.objs[oi].elems[i] is .Empty { return false }
+        vm.objs[oi].elems[i] = v
+        return true
+    }
+    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.objs[oi].props.len() > 0 || !vm.protos_index_free(o) { return false }
+    vm.objs[oi].elems.push(v)
+    vm.objs[oi].kind = Kind.Array { len: len + 1, len_writable }
+    true
+}
+
+/// The own data property of an ordinary object with an atom or symbol as key; Empty if that is
+/// not what there is.
+@inline
+priv fn Vm.get_named_fast(vm: Vm, o: u32, key: Value) -> Value {
+    if !(vm.objs[o.to_u64()].kind is .Ordinary) { return .Empty }
+    let k: PropKey = match key {
+        .Str(s) => {
+            if !vm.strs[s.to_u64()].atom || s == A_EMPTY { return .Empty }
+            if vm.chars(s)[0] <= 57 { return .Empty }
+            .Atom(s)
+        },
+        .Sym(s) => .Sym(s),
+        _ => return .Empty,
+    }
+    let pi = vm.find_prop(o, k)
+    if pi == NONE { return .Empty }
+    let p = vm.objs[o.to_u64()].props[pi.to_u64()]
+    if p.flags & F_ACCESSOR != 0 { .Empty } else { p.value }
 }
 
 /// Replaces the instruction at `pc` of frame `fi` by an equivalent one.
@@ -1811,16 +2005,7 @@ pub fn Vm.spread_into(mut vm: Vm, a: u32, src: Value) needs { Io } fails { Throw
     if src is .Obj(so) {
         if vm.objs[so.to_u64()].kind is .Array { .. } {
             if vm.array_iteration_is_pristine(so) {
-                let n = vm.array_len(so).to_u64()
-                for i in 0..n {
-                    let v = vm.dense_get(so, i)
-                    if v is .Empty {
-                        let g = vm.get(so, .Idx(i.to_u32()))?
-                        vm.array_push(a, g)
-                    } else {
-                        vm.array_push(a, v)
-                    }
-                }
+                for i in 0..vm.dense_len(so) { vm.array_push(a, vm.dense_get(so, i)) }
                 return
             }
         }
@@ -1840,12 +2025,23 @@ pub fn Vm.spread_into(mut vm: Vm, a: u32, src: Value) needs { Io } fails { Throw
     vm.handles.truncate(vm.handles.len() - 1)
 }
 
-/// True if iterating `a` with the default iterator just reads its elements in order.
-pub fn Vm.array_iteration_is_pristine(mut vm: Vm, a: u32) -> bool {
-    if vm.objs[a.to_u64()].props.len() > 0 { return false }
+/// True if all elements of array `a` are present and iterating it just reads them in order.
+pub fn Vm.array_iteration_is_pristine(vm: Vm, a: u32) -> bool {
+    let ai = a.to_u64()
+    if vm.objs[ai].props.len() > 0 || vm.dense_len(a) != vm.array_len(a).to_u64() { return false }
     let ap = vm.intr[I_ARRAY_PROTO]
-    if vm.objs[a.to_u64()].proto.obj_id() != ap { return false }
-    false
+    if vm.objs[ai].proto.obj_id() != ap || vm.intr[I_ARRAY_ITER_PROTO] == NONE { return false }
+    if vm.builtin_id(vm.peek_data(ap, .Sym(SYM_ITERATOR))) != N_ARRAY_VALUES { return false }
+    if vm.builtin_id(vm.peek_data(vm.intr[I_ARRAY_ITER_PROTO], .Atom(A_NEXT))) != N_ARRAY_ITER_NEXT { return false }
+    for v in vm.objs[ai].elems { if v is .Empty { return false } }
+    true
+}
+
+/// The native function number of `f` if it is one of this realm, or NONE.
+@inline
+pub fn Vm.builtin_id(vm: Vm, f: Value) -> u32 {
+    let .Obj(o) = f else { return NONE }
+    match vm.objs[o.to_u64()].kind { .Native { id, realm, .. } => if realm == vm.realm { id } else { NONE }, _ => NONE }
 }
 
 /// GetIterator(obj, sync): returns (iterator, next method).
@@ -1866,6 +2062,18 @@ pub fn Vm.iterator_from(mut vm: Vm, o: Value, m: Value) -> (Value, Value) needs 
 
 /// IteratorStep + IteratorValue: the next value, or Empty when done.
 pub fn Vm.iter_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io } fails { Throw } {
+    // built-in iterators: without a result object, which nobody would see
+    if it is .Obj(io) {
+        if vm.objs[io.to_u64()].kind is .BuiltinIter { target, src, .. } {
+            match vm.builtin_id(next) {
+                N_ARRAY_ITER_NEXT => { if src == 0 && target is .Obj(t) { if vm.is_array(t) { return vm.array_iter_value(it)? } } },
+                N_STRING_ITER_NEXT => { if src == 1 { return vm.string_iter_value(it)? } },
+                N_MAP_ITER_NEXT => { if src == 2 { return vm.coll_iter_value(it, false)? } },
+                N_SET_ITER_NEXT => { if src == 3 { return vm.coll_iter_value(it, true)? } },
+                _ => {},
+            }
+        }
+    }
     let r = vm.call(next, it, [])?
     let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
     let done = vm.get(ro, .Atom(A_DONE))?
@@ -2070,6 +2278,7 @@ pub fn Vm.instance_of(mut vm: Vm, v: Value, target: Value) -> bool needs { Io } 
     if !(target is .Obj(_)) { fail vm.throw_type("Right-hand side of 'instanceof' is not an object") }
     let h = vm.get_v(target, .Sym(SYM_HAS_INSTANCE))?
     if !h.is_nullish() {
+        if vm.builtin_id(h) == N_FUNCTION + 6 { return vm.ordinary_has_instance(target, v)? }
         if !vm.is_callable(h) { fail vm.throw_type("Symbol.hasInstance is not callable") }
         let r = vm.call(h, target, [v])?
         return vm.to_boolean(r)
