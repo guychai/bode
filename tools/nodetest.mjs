@@ -56,8 +56,9 @@ function collect() {
     if (fs.existsSync(path.join(TEST, n)) && fs.statSync(path.join(TEST, n)).isFile()) { picked.add(n); continue; }
     let hit = false;
     for (const t of all) if (t.startsWith(`${n}/`) || t.split('/')[1].startsWith(`test-${n}`)) { picked.add(t); hit = true; }
-    if (!hit) { console.error(`no test matches ${n}`); process.exit(2); }
+    if (!hit) console.error(`no test matches ${n}`);
   }
+  if (picked.size === 0) process.exit(2);
   return [...picked].sort();
 }
 
