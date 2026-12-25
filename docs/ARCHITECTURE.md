@@ -675,7 +675,10 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
   The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes in tables beside the code of
   programs; it adds no instructions.
 - **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
-  `debugger.js`. The library has none, and does not show up in steps, except with `--inspect-brk-node`.
+  `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
+  into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
+- **Exceptions**: whether one is caught is read off the handlers on the stack. Functions of the library that catch only to
+  report what a program did not are listed as `reporters` by their modules, and do not count.
 - **A pause** is a call of `hook()` in `debugger.js` by the engine. It tells the clients, then reads their sockets with
   `sys.poll()` (`agent.waitForClients`) until one lets the program go on. Clients of this process itself, a
   `Session`, have to do that before their `Debugger.paused` listener returns.
@@ -691,6 +694,7 @@ are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in
 - **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
   while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
 - **`node inspect`** is `lib/internal/debugger/`, a client like any other.
+- **Previews in the REPL** (`lib/internal/repl/preview.js`) use the same evaluation without side effects.
 
 To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
 Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
