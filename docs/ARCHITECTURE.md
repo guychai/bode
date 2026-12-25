@@ -165,7 +165,8 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 
 ## Web APIs and newer library modules
 
-All of these are JavaScript in `lib/`; none has native code of its own.
+All of these are JavaScript in `lib/`. The only native code is `lockBuffer`: `transfer()` refuses a
+buffer marked with it, which protects the pools that short Buffers and strings share.
 
 - **Web streams** (`lib/internal/webstreams/`): state lives in private records, not on the objects.
   Promises that nobody asked for are not made (`record`, `PARKED`, `DEFERRED` in `util.js`), because a
@@ -188,6 +189,12 @@ All of these are JavaScript in `lib/`; none has native code of its own.
   metadata and `Sec-WebSocket-Accept` are not verified.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
+  `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
+  iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
+  policies, `multi.js` broadcast and share, `classic.js` the bridge to classic streams. Library
+  iterables are marked `kNormal`, so that they are not checked again. `lib/zlib/iter.js` drives the
+  handles of `node:zlib`; `lib/internal/fs/iter.js` adds `pull()`, `pullSync()` and `writer()` to FileHandle.
 - `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
   ERR_NO_CRYPTO, as in a Node built without OpenSSL.
 

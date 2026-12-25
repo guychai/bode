@@ -10,7 +10,7 @@ const files = fs.readdirSync(lib, { recursive: true }).filter((f) => f.endsWith(
 const names = new Set([...files.map((f) => f.slice(0, -3)), 'internal/builtins', 'readline', 'process']);
 const defined = new Set([...fs.readFileSync(path.join(lib, 'internal/errors.js'), 'utf8').matchAll(/\b[ES]\('(ERR_[A-Z0-9_]+)'/g)].map((m) => m[1]));
 // Built-ins the library refers to that are still to be written.
-const missing = new Set(['readline', 'v8', 'zlib']);
+const missing = new Set(['readline', 'v8', 'zlib', 'internal/zlib_handle']);
 const problems = [];
 for (const f of files) {
   const src = fs.readFileSync(path.join(lib, f), 'utf8');
