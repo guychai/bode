@@ -13,9 +13,14 @@
 ///                          12 [digest length, block length, extendable] (id)
 ///     cryptoDerive(op, ...)  0 pbkdf2(id, password, salt, rounds, length), 1 hkdf(id, key, salt, info, length),
 ///                          2 scrypt(password, salt, log2 N, r, p, length), 3 argon2(type, message, nonce, secret, data, lanes, KiB, passes, length)
+///     cryptoCipher(op, ...)  0 new(mode, DES, encrypt, key, iv, tag length, CS) (numbers as in crypto_cipher.blood), 1 update(slot, data), 2 finish(slot),
+///                          3 additional data(slot, data), 4 set tag(slot, tag), 5 get tag(slot), 6 padding(slot, on), 7 free(slot),
+///                          8 new MAC(kind, key, ...): 0 CMAC(DES), 1 GMAC(iv), 2 Poly1305, 3 SipHash(wide), 4 and 5 BLAKE2b and BLAKE2s(salt, custom, length);
+///                          9 update MAC(slot, data), 10 finish MAC(slot). What fails gives the negated C_* number.
 namespace bode
 
-pub enum CryptState { Free, Hash(Digest), Hmac(Hmac) }
+/// Ciphers and MACs are large, so they stay behind a vector of one.
+pub enum CryptState { Free, Hash(Digest), Hmac(Hmac), Cipher(Vec<Cipher>), Mac(Vec<MacState>) }
 
 pub fn Vm.new_crypt(mut vm: Vm, move s: CryptState) -> Value {
     let n = vm.node.crypts_free.len()
@@ -33,7 +38,10 @@ priv fn Vm.take_crypt(mut vm: Vm, i: u64) -> CryptState {
     std.mem.replace(mut vm.node.crypts[i], CryptState.Free)
 }
 priv fn Vm.free_crypt(mut vm: Vm, i: u64) {
-    if i < vm.node.crypts.len() { vm.node.crypts[i] = .Free; vm.node.crypts_free.push(i) }
+    if i >= vm.node.crypts.len() { return }
+    if vm.take_crypt(i) is .Cipher(x) { let c = x; c[0].wipe() }
+    vm.node.crypts[i] = .Free
+    vm.node.crypts_free.push(i)
 }
 
 pub fn sys_random(mut out: [u8]) -> i64 needs { Libc } {
@@ -73,6 +81,7 @@ pub fn Vm.sys_crypto(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         241 => .Bool(std.crypto.ct_eq(vm.bytes_arg(a0), vm.bytes_arg(a1))),
         242 => vm.crypto_hash(base, argc),
         243 => vm.crypto_derive(base, argc),
+        244 => vm.crypto_cipher(base, argc),
         _ => .Undef,
     }
 }
@@ -160,6 +169,65 @@ priv fn Vm.crypto_derive(mut vm: Vm, base: u64, argc: u64) -> Value {
             let params = std.crypto.Argon2Params { variant, parallelism: i6.to_u32(), mem_kib: vm.int_arg(base, argc, 7).to_u32(), iterations: vm.int_arg(base, argc, 8).to_u32() }
             let r = try std.crypto.argon2(b2, b3, b4, b5, params, vm.int_arg(base, argc, 9).to_u64())
             match move r { .Ok(v) => vm.buffer_from(v), .Err(_) => vm.num(-1) }
+        },
+    }
+}
+
+priv fn Vm.crypto_cipher(mut vm: Vm, base: u64, argc: u64) -> Value {
+    let i1 = vm.int_arg(base, argc, 1).to_u64()
+    let a2 = vm.arg(base, argc, 2)
+    let a3 = vm.arg(base, argc, 3)
+    let a4 = vm.arg(base, argc, 4)
+    let op = vm.int_arg(base, argc, 0)
+    match op {
+        0 => {
+            let key = vm.bytes_arg(a4)
+            let iv = vm.bytes_arg(vm.arg(base, argc, 5))
+            let des = vm.int_arg(base, argc, 2) != 0
+            let c = Cipher.new((i1 & 255).to_u8(), des, vm.int_arg(base, argc, 3) != 0, key, iv, vm.int_arg(base, argc, 6).to_u64(), (vm.int_arg(base, argc, 7) & 255).to_u8())
+            wipe(mut key)
+            if c is .Some(x) { vm.new_crypt(.Cipher([x])) } else { vm.num(-1) }
+        },
+        8 => {
+            let key = vm.bytes_arg(a2)
+            let b3 = vm.bytes_arg(a3)
+            let n3 = vm.int_arg(base, argc, 3)
+            let m: MacState = if i1 == 0 { .Cmac(Cmac.new(if n3 != 0 { Blk.des(key) } else { Blk.aes(key) })) }
+                else if i1 == 1 { let .Some(c) = Cipher.new(M_GCM, false, true, key, b3, 16, 0) else { return vm.num(-1) }; .Gmac(c) }
+                else if i1 == 2 { .Poly(Poly1305.new(key)) } else if i1 == 3 { .Sip(SipHash.new(key, n3 != 0)) }
+                else { .Blake(Blake2Mac.new(i1 == 5, key, b3, vm.bytes_arg(a4), vm.int_arg(base, argc, 5).to_u64())) }
+            wipe(mut key)
+            vm.new_crypt(.Mac([m]))
+        },
+        9 => {
+            if vm.take_crypt(i1) is .Mac(x) {
+                let m = x
+                if vm.view_span(a2) is .Some((b, o, n)) { m[0].update(vm.bufs.data[b.to_u64()].view_of()[o..o + n]) } else { m[0].update(vm.bytes_arg(a2)) }
+                vm.node.crypts[i1] = .Mac(m)
+            }
+            .Undef
+        },
+        10 => {
+            let out: Vec<u8> = []
+            if vm.take_crypt(i1) is .Mac(x) { let m = x; out = m[0].finish() }
+            vm.free_crypt(i1)
+            vm.buffer_from(move out)
+        },
+        7 => { vm.free_crypt(i1); .Undef },
+        _ => {
+            let s = vm.take_crypt(i1)
+            let .Cipher(x) = move s else { return vm.num(-1) }
+            let c = x
+            let out: Vec<u8> = []
+            let r: u8 = 0
+            if op == 1 { r = if vm.view_span(a2) is .Some((b, o, n)) { c[0].update(vm.bufs.data[b.to_u64()].view_of()[o..o + n], mut out) } else { c[0].update(vm.bytes_arg(a2), mut out) } }
+            else if op == 2 { r = c[0].finish(mut out) }
+            else if op == 3 { r = if c[0].add_aad(vm.bytes_arg(a2)) { 0 } else { 1 } }
+            else if op == 4 { r = if c[0].set_tag(vm.bytes_arg(a2)) { 0 } else { 1 } }
+            else if op == 5 { let n = c[0].tag_len; out.push_bytes(c[0].tag[0..n]) }
+            else { c[0].pad = vm.int_arg(base, argc, 2) != 0 }
+            vm.node.crypts[i1] = .Cipher(c)
+            if r != 0 { vm.num(-(r.to_i64())) } else { vm.buffer_from(move out) }
         },
     }
 }
