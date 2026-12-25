@@ -1,0 +1,3 @@
+import postcss from 'postcss';import autoprefixer from 'autoprefixer';import less from 'less';import * as sass from 'sass';import pug from 'pug';import {compile} from 'svelte/compiler';
+console.log((await postcss([autoprefixer({overrideBrowserslist:['ie 10','safari 8']})]).process('a{display:flex;user-select:none}',{from:undefined})).css);console.log((await less.render('@c:red;.a{.b{color:darken(@c,10%)}&:hover{x:(1+2)}}')).css);
+console.log(sass.compileString('$a:1px;@mixin m($x){w:$x*2} .a{@include m($a);.b &{c:rgba(red,.5)} @each $i in 1,2{.n#{$i}{o:$i}}}').css);console.log(pug.render('ul\n  each v in [1,2]\n    li.a(id=v)= v'));console.log(compile('<script>let {n=1}=$props();let d=$derived(n*2)</script><p>{d}</p>',{generate:'server'}).js.code);

@@ -1,0 +1,1 @@
+import {createSSRApp,ref,computed,h} from 'vue';import {renderToString} from '@vue/server-renderer';const app=createSSRApp({template:'<div :class="{a:n>1}"><span v-for="i in n" :key="i">{{i*d}}</span><c>slot</c></div>',components:{c:{template:'<b><slot/></b>'}},setup(){const n=ref(3);return{n,d:computed(()=>n.value*2)}}});console.log(await renderToString(app));

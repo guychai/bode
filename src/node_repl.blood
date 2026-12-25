@@ -1,6 +1,7 @@
 /// Native side of node:repl and node:tty.
 ///
-///     ttyMode(fd, raw): 0 or a negated errno; the mode found first is restored at exit
+///     ttyMode(fd, mode): 0 or a negated errno; mode is 0 (as found first), 1 (raw) or 2 (raw, output included);
+///         the mode found first is restored at exit
 ///     ttySize(fd): [columns, rows], or a negated errno
 ///     compileAwait(source, filename, referrer, strict): id of a script whose top level is async, for
 ///         runScriptIn, which then returns a promise of `[value of the last expression]`;
@@ -23,9 +24,18 @@ pub struct TtyState {
     saved: TermBuf = TermBuf { w: [0; 16] }
 }
 
-/// As libuv does it: no echo, no line buffering, no signals from keys, output left as it is.
-priv fn raw_termios(t: TermBuf) -> TermBuf {
+/// As libuv does it: no echo, no line buffering, no signals from keys; output left as it is, or raw as well.
+priv fn raw_termios(t: TermBuf, output: bool) -> TermBuf {
     let r = t
+    if output {
+        // IGNBRK, BRKINT, PARMRK, ISTRIP, INLCR, IGNCR, ICRNL, IXON; OPOST; ECHO, ECHONL, ICANON, ISIG, IEXTEN; CSIZE, PARENB
+        r.w[0] = r.w[0] & ~0o2753u32
+        r.w[1] = r.w[1] & ~1u32
+        r.w[2] = (r.w[2] & ~0o460u32) | 0o60
+        r.w[3] = r.w[3] & ~0o100113u32
+        r.w[5] = (r.w[5] & 0xFFFF) | (1u32 << 24)
+        return r
+    }
     // BRKINT, INPCK, ISTRIP, ICRNL, IXON
     r.w[0] = r.w[0] & ~0o2462u32
     // ONLCR
@@ -39,13 +49,41 @@ priv fn raw_termios(t: TermBuf) -> TermBuf {
     r
 }
 
-pub fn Vm.tty_mode(mut vm: Vm, fd: i32, raw: bool) -> i64 needs { Libc } {
-    let now = TermBuf { w: [0; 16] }
-    let r = sys_ioctl(fd, TCGETS, mut now)
-    if r < 0 { return r }
-    if vm.node.tty.fd < 0 { vm.node.tty = TtyState { fd, saved: now } }
-    let next = if raw { raw_termios(now) } else { vm.node.tty.saved }
+pub fn Vm.tty_mode(mut vm: Vm, fd: i32, mode: i32) -> i64 needs { Io } {
+    if vm.node.tty.fd < 0 {
+        let now = TermBuf { w: [0; 16] }
+        let r = sys_ioctl(fd, TCGETS, mut now)
+        if r < 0 { return r }
+        vm.node.tty = TtyState { fd, saved: now }
+        restore_on_signal(fd, now)
+    }
+    let next = if mode == 0 { vm.node.tty.saved } else { raw_termios(vm.node.tty.saved, mode == 2) }
     sys_ioctl(fd, TCSETSW, mut next)
+}
+
+/// SIGINT and SIGTERM give the terminal its mode back before they end the process. Nothing of the Vm can run then, so
+/// the handler is a few system calls in machine code: ioctl(fd, TCSETS, saved), sigaction(signal, default), kill(self).
+/// A program that listens for the signal gets it from a signalfd, and the handler does not run.
+priv fn restore_on_signal(fd: i32, saved: TermBuf) needs { Io } {
+    let f = fd.to_u32()
+    let code: [u8; 71] = [
+        0x53, 0x89, 0xFB, // push rbx; mov ebx, edi
+        0xBF, (f & 255).to_u8(), (f >> 8 & 255).to_u8(), (f >> 16 & 255).to_u8(), (f >> 24).to_u8(), // mov edi, fd
+        0xBE, 0x02, 0x54, 0, 0, 0x48, 0x8D, 0x15, 0xEC, 0, 0, 0, // mov esi, TCSETS; lea rdx, [rip + 256 - 20]
+        0xB8, 16, 0, 0, 0, 0x0F, 0x05, // mov eax, SYS_ioctl; syscall
+        0x89, 0xDF, 0x48, 0x8D, 0x35, 0x1C, 0x01, 0, 0, // mov edi, ebx; lea rsi, [rip + 320 - 36]
+        0x31, 0xD2, 0x41, 0xBA, 8, 0, 0, 0, // xor edx, edx; mov r10d, 8
+        0xB8, 13, 0, 0, 0, 0x0F, 0x05, // mov eax, SYS_rt_sigaction; syscall
+        0xB8, 39, 0, 0, 0, 0x0F, 0x05, // mov eax, SYS_getpid; syscall
+        0x89, 0xC7, 0x89, 0xDE, 0xB8, 62, 0, 0, 0, 0x0F, 0x05, // mov edi, eax; mov esi, ebx; mov eax, SYS_kill; syscall
+        0x5B, 0xC3, // pop rbx; ret
+    ]
+    let at = Libc.mmap_at(0, 4096, 3, 0x22, -1, 0)
+    if at == 0xFFFFFFFFFFFFFFFF { return }
+    let _ = Native.copy_in(at, code, code.len())
+    for i in 0..8 { poke64(at + 256 + i * 8, saved.w[i * 2].to_u64() | (saved.w[i * 2 + 1].to_u64() << 32)) }
+    if Native.mprotect(at, 4096, 5) != 0 { let _ = Libc.munmap_at(at, 4096); return }
+    for signal in [2i32, 15] { let _ = Libc.signal(signal, at) }
 }
 
 /// Gives the terminal the mode it had when the process started.
@@ -58,7 +96,7 @@ pub fn Vm.tty_restore(mut vm: Vm) needs { Libc } {
 pub fn Vm.sys_repl(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let a0 = vm.arg(base, argc, 0)
     match k {
-        150 => vm.num(vm.tty_mode(vm.int_arg(base, argc, 0).to_i32(), vm.to_boolean(vm.arg(base, argc, 1)))),
+        150 => vm.num(vm.tty_mode(vm.int_arg(base, argc, 0).to_i32(), vm.int_arg(base, argc, 1).to_i32())),
         151 => {
             let b = TermBuf { w: [0; 16] }
             let r = sys_ioctl(vm.int_arg(base, argc, 0).to_i32(), TIOCGWINSZ, mut b)

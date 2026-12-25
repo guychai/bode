@@ -1,0 +1,1 @@
+const {expect}=require('chai'),sinon=require('sinon');describe('m',function(){it('ok',()=>{expect([1]).to.deep.equal([1])});it('async',async()=>{const c=sinon.useFakeTimers();let x=0;setTimeout(()=>x=1,1e6);c.tick(1e6);c.restore();expect(x).equal(1)});it('fail',()=>{expect({a:1}).to.eql({a:2})})});

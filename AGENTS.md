@@ -62,6 +62,7 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
+node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.
