@@ -247,7 +247,8 @@ pub fn Compiler.collect_all_names(c: Compiler, root: u32, mut out: Set<u32>) {
             .Ident(id) => { let _ = out.insert(c.atom(id)) },
             .Func(fi) | .FuncDecl(fi) => c.push_func_nodes(fi, mut work),
             .Class(ci) | .ClassDecl(ci) => c.push_class_nodes(ci, mut work),
-            .This => { let _ = out.insert(A_EMPTY) },
+            .This => { let _ = out.insert(A_EMPTY); c.class_names(n, mut out) },
+            .Super | .PrivateName(_) | .PrivateMember { .. } => { c.class_names(n, mut out); c.children(n, mut work) },
             _ => c.children(n, mut work),
         }
     }
@@ -714,6 +715,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
         for b in c.scopes[fsi].bindings { if b.name == callee_name { exists = true } }
         if !exists { let _ = c.declare(callee_name, BK_CALLEE) }
     }
+    c.class_fn_declare(f.kind)
     let has_env = c.scopes[fsi].has_env
     if has_env {
         let _ = c.emit(Op.PushEnv(c.scopes[fsi].env_size))
@@ -726,6 +728,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
             if b.is_env { let _ = c.emit(Op.PutEnv { hops: 0, slot: b.slot }) } else { let _ = c.emit(Op.PutLocal(b.slot)) }
         }
     }
+    c.class_fn_prologue(f.kind)
     if callee_name != NONE {
         if c.resolve(callee_name) is .Env { kind: BK_CALLEE, .. } | .Local { kind: BK_CALLEE, .. } {
             let _ = c.emit(Op.LoadCallee)
@@ -764,6 +767,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
             c.compile_stmt(c.item(f.body, i))?
         }
         let _ = c.emit(Op.Undef)
+        c.class_before_return()
         let _ = c.emit(Op.Return)
     }
     c.ast.funcs[fi.to_u64()].uses_arguments = has_args_binding
@@ -964,6 +968,7 @@ pub fn Compiler.compile_binding_init(mut c: Compiler, target: u32) fails { Synta
 
 /// Assigns the value on top of stack to an assignment target (value stays on the stack).
 pub fn Compiler.compile_pattern_assign(mut c: Compiler, target: u32) fails { SyntaxError } {
+    if c.compile_class_pattern_assign(target)? { return }
     match c.node(target) {
         .Ident(id) => c.emit_set_name(c.atom(id)),
         .Paren(inner) => c.compile_pattern_assign(inner)?,
@@ -976,6 +981,8 @@ pub fn Compiler.compile_pattern_assign(mut c: Compiler, target: u32) fails { Syn
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
+            // [v obj key] -> [obj key v]
+            let _ = c.emit(Op.Rot3)
             let _ = c.emit(Op.Rot3)
             let _ = c.emit(Op.SetElem)
         },
@@ -1006,7 +1013,7 @@ pub fn Compiler.compile_destructure(mut c: Compiler, pat: u32, init: bool) fails
             }
         },
         .Paren(inner) => c.compile_destructure(inner, init)?,
-        .Member { .. } | .Index { .. } => {
+        .Member { .. } | .Index { .. } | .PrivateMember { .. } => {
             let _ = c.emit(Op.Dup)
             c.compile_pattern_assign(pat)?
             let _ = c.emit(Op.Pop)
@@ -1209,7 +1216,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
         }
     }
     match exit {
-        .Return => { let _ = c.emit(Op.Return) },
+        .Return => { c.class_before_return(); let _ = c.emit(Op.Return) },
         .Break(ci) => {
             let Ctl.Breakable { brk, .. } = c.fns[fi].ctl[ci.to_u64()] else { return }
             let j = c.emit(Op.Jmp(0))
@@ -1513,6 +1520,7 @@ priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u3
 
 pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
     c.set_pos(e)
+    if c.compile_class_expr(e)? { return }
     match c.node(e) {
         .Num(v) => { let _ = c.emit(Op.Num(v)) },
         .Str(id) => { let _ = c.emit(Op.Str(c.atom(id))) },
@@ -1567,7 +1575,6 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
         .Unary { op, arg } => c.compile_unary(op, arg)?,
         .Update { op, prefix, arg } => c.compile_update(op, prefix, arg)?,
         .Binary { op, l, r } => {
-            if op == OP_PRIVATE_IN { fail c.err(e, "private names are not supported yet") }
             c.compile_expr(l)?
             c.compile_expr(r)?
             let _ = c.emit(binary_op(op))
@@ -1595,12 +1602,10 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
             }
         },
         .Member { obj, name, .. } => {
-            if c.node(obj) is .Super { fail c.err(e, "super is not supported yet") }
             c.compile_expr(obj)?
             let _ = c.emit(Op.GetProp(c.atom(name)))
         },
         .Index { obj, prop, .. } => {
-            if c.node(obj) is .Super { fail c.err(e, "super is not supported yet") }
             c.compile_expr(obj)?
             c.compile_expr(prop)?
             let _ = c.emit(Op.GetElem)
@@ -1623,9 +1628,7 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
         .Spread(_) => fail c.err(e, "unexpected spread"),
         .Yield { .. } => fail c.err(e, "generators are not supported yet"),
         .Await(_) => fail c.err(e, "async functions are not supported yet"),
-        .PrivateMember { .. } => fail c.err(e, "private names are not supported yet"),
         .ImportCall { .. } | .ImportMeta => fail c.err(e, "modules are not supported yet"),
-        .Super => fail c.err(e, "super is not supported yet"),
         _ => fail c.err(e, "unexpected expression"),
     }
 }
@@ -1688,6 +1691,7 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { Syntax
         return
     }
     if op == OP_DELETE {
+        if c.compile_class_delete(arg)? { return }
         match c.node(arg) {
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
@@ -1736,6 +1740,7 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { Syntax
 }
 
 priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32) fails { SyntaxError } {
+    if c.compile_class_update(op, prefix, arg)? { return }
     let step = if op == P_INC { Op.Inc } else { Op.Dec }
     match c.node(arg) {
         .Ident(id) => {
@@ -1800,6 +1805,7 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
 
 priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32) fails { SyntaxError } {
     let t = c.unparen(target)
+    if c.compile_class_assign(op, t, value)? { return }
     if op == P_ASSIGN {
         match c.node(t) {
             .Ident(id) => {
@@ -1810,13 +1816,11 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
                 c.emit_set_name(nm)
             },
             .Member { obj, name, .. } => {
-                if c.node(obj) is .Super { fail c.err(t, "super is not supported yet") }
                 c.compile_expr(obj)?
                 c.compile_expr(value)?
                 let _ = c.emit(Op.SetProp(c.atom(name)))
             },
             .Index { obj, prop, .. } => {
-                if c.node(obj) is .Super { fail c.err(t, "super is not supported yet") }
                 c.compile_expr(obj)?
                 c.compile_expr(prop)?
                 c.compile_expr(value)?
@@ -1957,21 +1961,28 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
     let _ = in_chain
     let _ = unused
     let cn = c.unparen(callee)
+    if c.compile_class_callee(cn)? {
+        if c.has_spread(args) {
+            c.compile_args_array(args)?
+            let _ = c.emit(Op.CallSpread)
+        } else {
+            for i in 0..args.len { c.compile_expr(c.item(args, i))? }
+            let _ = c.emit(Op.Call(args.len))
+        }
+        return
+    }
     match c.node(cn) {
         .Member { obj, name, .. } => {
-            if c.node(obj) is .Super { fail c.err(cn, "super is not supported yet") }
             c.compile_expr(obj)?
             let _ = c.emit(Op.GetPropKeep(c.atom(name)))
             let _ = c.emit(Op.Swap)
         },
         .Index { obj, prop, .. } => {
-            if c.node(obj) is .Super { fail c.err(cn, "super is not supported yet") }
             c.compile_expr(obj)?
             c.compile_expr(prop)?
             let _ = c.emit(Op.GetElemKeep)
             let _ = c.emit(Op.Swap)
         },
-        .Super => fail c.err(cn, "super is not supported yet"),
         .Ident(id) => {
             let nm = c.atom(id)
             c.emit_get_name(nm, false)
@@ -2021,6 +2032,7 @@ priv fn Compiler.compile_opt_chain(mut c: Compiler, e: u32) fails { SyntaxError 
 /// Compiles part of an optional chain. One-value exits jump to a label that leaves undefined;
 /// two-value exits ([callee this]) pop both first.
 priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>, mut exits2: Vec<u32>) fails { SyntaxError } {
+    if c.is_super_member(e) || c.is_super_call(e) { return c.compile_expr(e)? }
     match c.node(e) {
         .Member { obj, name, optional } => {
             c.compile_chain_part(obj, mut exits, mut exits2)?
@@ -2033,9 +2045,25 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
             c.compile_expr(prop)?
             let _ = c.emit(Op.GetElem)
         },
+        .PrivateMember { obj, name, optional } => {
+            c.compile_chain_part(obj, mut exits, mut exits2)?
+            if optional { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            c.emit_private(name, e)?
+            let _ = c.emit(Op.PrivateGet)
+        },
         .Call { callee, args, optional } => {
             // callee with this
-            match c.node(callee) {
+            let sc = c.is_super_member(callee)
+            if sc { let _ = c.compile_class_callee(callee)? }
+            if !sc { match c.node(callee) {
+                .PrivateMember { obj, name, optional: popt } => {
+                    c.compile_chain_part(obj, mut exits, mut exits2)?
+                    if popt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+                    let _ = c.emit(Op.Dup)
+                    c.emit_private(name, callee)?
+                    let _ = c.emit(Op.PrivateGet)
+                    let _ = c.emit(Op.Swap)
+                },
                 .Member { obj, name, optional: mopt } => {
                     c.compile_chain_part(obj, mut exits, mut exits2)?
                     if mopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
@@ -2053,7 +2081,7 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
                     c.compile_chain_part(callee, mut exits, mut exits2)?
                     let _ = c.emit(Op.Undef)
                 },
-            }
+            } }
             if optional {
                 // [f this]: exit if f is nullish
                 let _ = c.emit(Op.Over)
@@ -2108,6 +2136,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) fails { SyntaxError } 
             let _ = c.emit(Op.Str(c.static_key_atom(key)?))
         }
         c.compile_expr(value)?
+        if kind == PROP_METHOD || kind == PROP_GET || kind == PROP_SET { let _ = c.emit(Op.SetHome) }
         let anon_name = computed && c.is_anonymous_fn(value)
         match kind {
             PROP_GET => {
@@ -2135,7 +2164,3 @@ priv fn Compiler.is_anonymous_fn(c: Compiler, v: u32) -> bool {
     }
 }
 
-priv fn Compiler.compile_class(mut c: Compiler, ci: u32) fails { SyntaxError } {
-    let _ = ci
-    fail c.err(NONE, "classes are not supported yet")
-}
