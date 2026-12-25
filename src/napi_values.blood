@@ -1,0 +1,403 @@
+/// Node-API: primitive values, strings, BigInts, dates, errors, promises and handle scopes.
+///
+/// The checks come in the order Node makes them (src/js_native_api_v8.cc), so that a wrong call gets the same status.
+namespace bode
+
+/// The arguments of a call that an addon made: six registers, then the stack (napi_shim.blood).
+@derive(Copy)
+pub struct NapiArgs { frame: u64 }
+
+@inline
+pub fn NapiArgs.at(a: NapiArgs, i: u64) -> u64 needs { Io } { peek64(a.frame + (if i < 6 { i } else { i + 9 }) * 8) }
+/// The first `double` argument.
+pub fn NapiArgs.double(a: NapiArgs) -> f64 needs { Io } { std.f64.from_bits(peek64(a.frame + 48)) }
+pub fn NapiArgs.int32(a: NapiArgs, i: u64) -> i32 needs { Io } { (a.at(i) & 0xFFFFFFFF).to_u32().cast_signed() }
+pub fn NapiArgs.uint32(a: NapiArgs, i: u64) -> u32 needs { Io } { (a.at(i) & 0xFFFFFFFF).to_u32() }
+
+pub const TEXT_LATIN1: u8 = 0
+pub const TEXT_UTF8: u8 = 1
+pub const TEXT_UTF16: u8 = 2
+
+/// Code units of a C string of `n` characters, or up to its NUL for NAPI_AUTO_LENGTH.
+pub fn units_at(at: u64, n: u64, kind: u8) -> Vec<u16> needs { Io } {
+    let len = n
+    if kind == TEXT_UTF16 {
+        if n == NAPI_AUTO_LENGTH { len = 0; while std.ffi.MutPtr.from_raw<u16>(at + len * 2).read() != 0 { len += 1 } }
+        if len == 0 { return [] }
+        let u: Vec<u16> = Vec.filled(len, 0u16)
+        let _ = Native.copy_units_out(mut u, at, len * 2)
+        return u
+    }
+    if n == NAPI_AUTO_LENGTH { len = Native.strlen(at) }
+    let b = bytes_at(at, len)
+    if kind == TEXT_UTF8 { return decode_utf8(b.view_of()) }
+    let u: Vec<u16> = Vec.with_capacity(len)
+    for c in b { u.push(c.to_u16()) }
+    u
+}
+
+/// The string at `at`, checked as CHECK_NEW_FROM_UTF8_LEN does.
+pub fn Vm.napi_text(mut vm: Vm, at: u64, n: u64) -> Value needs { Io } fails { Bad } {
+    if at == 0 || (n != NAPI_AUTO_LENGTH && n > NAPI_INT_MAX) { fail Bad { status: NS_INVALID_ARG } }
+    vm.new_str(units_at(at, n, TEXT_UTF8))
+}
+
+/// A property key from a NUL-terminated name.
+pub fn Vm.napi_key(mut vm: Vm, at: u64) -> PropKey needs { Io } fails { Bad } {
+    if at == 0 { fail Bad { status: NS_INVALID_ARG } }
+    let a = vm.intern(units_at(at, NAPI_AUTO_LENGTH, TEXT_UTF8))
+    vm.key_of_atom(a)
+}
+
+/// An error with a message that is a string value.
+pub fn Vm.napi_error(mut vm: Vm, slot: u64, msg: Value) -> Value {
+    let o = vm.alloc(Kind.Error(.Undef), vm.proto_of(slot), CLASS_ERROR)
+    vm.put(o, .Atom(A_MESSAGE), msg, F_HIDDEN)
+    vm.capture_stack(o)
+    .Obj(o)
+}
+
+/// Throws in the name of the addon: an error with a `code`.
+pub fn Vm.napi_throw_code(mut vm: Vm, slot: u64, code: str, msg: str) {
+    let m = vm.str_value(msg)
+    let e = vm.napi_error(slot, m)
+    let c = vm.str_value(code)
+    let k = vm.intern_str("code")
+    vm.put(e.obj_id(), .Atom(k), c, F_DEFAULT)
+    vm.exc = e
+    vm.napi_caught()
+}
+
+priv fn napi_error_slot(k: u32) -> u64 {
+    match k { 0 => I_ERROR_PROTO, 1 => I_TYPE_ERROR_PROTO, 2 => I_RANGE_ERROR_PROTO, _ => I_SYNTAX_ERROR_PROTO }
+}
+
+/// ToIntegerOrInfinity and the low bits, as V8 converts to int64_t.
+priv fn f64_to_i64(n: f64) -> i64 {
+    if std.f64.is_nan(n) || !std.f64.is_finite(n) { return 0 }
+    if n >= 9223372036854775807.0 { return std.i64.MAX }
+    if n <= -9223372036854775808.0 { return std.i64.MIN }
+    std.f64.trunc(n).to_i64()
+}
+
+priv fn Vm.napi_get_string(mut vm: Vm, a: NapiArgs, kind: u8) needs { Io } fails { Bad } {
+    let v = vm.napi_value(a.at(1))?
+    let .Str(s) = v else { fail Bad { status: NS_STRING_EXPECTED } }
+    let (buf, size, out) = (a.at(2), a.at(3), a.at(4))
+    if buf != 0 && size == 0 { if out != 0 { poke64(out, 0) }; return }
+    if buf == 0 { napi_given(out)? }
+    if kind != TEXT_UTF8 {
+        let n = vm.str_len(s)
+        if buf == 0 { poke64(out, n); return }
+        n = std.num.min(n, size - 1)
+        if kind == TEXT_UTF16 {
+            if n > 0 { let u = vm.chars(s).to_vec(); let _ = Native.copy_units_in(buf, u, n * 2) }
+            std.ffi.MutPtr.from_raw<u16>(buf + n * 2).write(0u16)
+        } else {
+            let b: Vec<u8> = Vec.with_capacity(n)
+            let u = vm.chars(s)
+            for i in 0..n { b.push((u[i] & 0xFF).to_u8()) }
+            if n > 0 { let _ = Native.copy_in(buf, b, n) }
+            poke8(buf + n, 0)
+        }
+        if out != 0 { poke64(out, n) }
+        return
+    }
+    let text = vm.str_to_utf8(s)
+    let b: [u8] = text
+    if buf == 0 { poke64(out, b.len()); return }
+    let n = std.num.min(b.len(), size - 1)
+    // whole characters only
+    while n > 0 && n < b.len() && b[n] & 0xC0 == 0x80 { n -= 1 }
+    if n > 0 { let _ = Native.copy_in(buf, b, n) }
+    poke8(buf + n, 0)
+    if out != 0 { poke64(out, n) }
+}
+
+/// The 64-bit words of a BigInt's absolute value.
+priv fn big_words(b: std.bigint.BigInt) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let x = b.abs()
+    while !x.is_zero() { out.push(x.to_u64_wrapping()); x = x.shr(64) }
+    out
+}
+
+priv fn Vm.napi_bigint(vm: Vm, h: u64) -> u32 fails { Bad } {
+    let v = vm.napi_value(h)?
+    let .BigInt(b) = v else { fail Bad { status: NS_BIGINT_EXPECTED } }
+    b
+}
+
+priv fn Vm.napi_number(vm: Vm, h: u64) -> f64 fails { Bad } {
+    let v = vm.napi_value(h)?
+    let .Num(n) = v else { fail Bad { status: NS_NUMBER_EXPECTED } }
+    n
+}
+
+pub fn Vm.napi_values(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad, Throw } {
+    match id {
+        0 | 1 => { napi_given(a.at(1))?; poke64(a.at(1), if id == 0 { 8 } else { 16 }) },
+        2 => { napi_given(a.at(1))?; vm.napi_put(a.at(1), .Obj(vm.global)) },
+        3 => { napi_given(a.at(2))?; poke64(a.at(2), if a.at(1) & 0xFF != 0 { 24 } else { 32 }) },
+        4 => { napi_given(a.at(1))?; let o = vm.new_object(); vm.napi_put(a.at(1), .Obj(o)) },
+        5 => { napi_given(a.at(1))?; let o = vm.new_array([]); vm.napi_put(a.at(1), .Obj(o)) },
+        // napi_create_array_with_length
+        6 => {
+            napi_given(a.at(2))?
+            let o = vm.new_array([])
+            // V8 takes the length as an int, and a negative one as 0
+            let n = a.int32(1)
+            if n > 0 { vm.set_array_len_raw(o, n.to_u32()) }
+            vm.napi_put(a.at(2), .Obj(o))
+        },
+        7 => { napi_given(a.at(1))?; vm.napi_put(a.at(1), .Num(a.double())) },
+        8 => { napi_given(a.at(2))?; vm.napi_put(a.at(2), .Num(a.int32(1).to_f64())) },
+        9 => { napi_given(a.at(2))?; vm.napi_put(a.at(2), .Num(a.uint32(1).to_f64())) },
+        10 => { napi_given(a.at(2))?; vm.napi_put(a.at(2), .Num(a.at(1).cast_signed().to_f64())) },
+        // strings: from Latin-1, UTF-8, UTF-16, the last three as property keys
+        11 | 12 | 13 | 16 | 17 | 18 => {
+            let n = a.at(2)
+            if n > 0 { napi_given(a.at(1))? }
+            napi_given(a.at(3))?
+            if n != NAPI_AUTO_LENGTH && n > NAPI_INT_MAX { fail Bad { status: NS_INVALID_ARG } }
+            let u = units_at(a.at(1), n, (if id > 13 { id - 16 } else { id - 11 }).to_u8())
+            if u.len() > MAX_STRING { fail Bad { status: NS_GENERIC_FAILURE } }
+            let v = if id > 13 { Value.Str(vm.intern(u)) } else { vm.new_str(move u) }
+            vm.napi_put(a.at(3), v)
+        },
+        // external strings: copied, and given back in the next turn of the loop
+        14 | 15 => {
+            let n = a.at(2)
+            if n > 0 { napi_given(a.at(1))? }
+            napi_given(a.at(5))?
+            if n != NAPI_AUTO_LENGTH && n > NAPI_INT_MAX { fail Bad { status: NS_INVALID_ARG } }
+            let v = vm.new_str(units_at(a.at(1), n, if id == 14 { TEXT_LATIN1 } else { TEXT_UTF16 }))
+            vm.napi_put(a.at(5), v)
+            if a.at(6) != 0 { poke8(a.at(6), 0) }
+            if a.at(3) != 0 {
+                let r = vm.napi_new_ref(vm.node.napi.env, .Empty, 0, false, a.at(3), a.at(1), a.at(4))
+                vm.napi_enqueue(r, false)
+                vm.napi_schedule()
+            }
+        },
+        // napi_create_symbol
+        19 => {
+            napi_given(a.at(2))?
+            let d = Value.Undef
+            if a.at(1) != 0 { d = vm.napi_value(a.at(1))?; if !(d is .Str(_)) { fail Bad { status: NS_STRING_EXPECTED } } }
+            vm.napi_put(a.at(2), vm.new_symbol(d))
+        },
+        // node_api_symbol_for
+        20 => {
+            napi_given(a.at(3))?
+            if a.at(2) > 0 { napi_given(a.at(1))? }
+            if a.at(2) != NAPI_AUTO_LENGTH && a.at(2) > NAPI_INT_MAX { fail Bad { status: NS_INVALID_ARG } }
+            let atom = vm.intern(units_at(a.at(1), a.at(2), TEXT_UTF8))
+            let sym = if vm.sym_registry.get_view(atom) is .Some(sy) { Value.Sym(sy.to_owned()) } else {
+                vm.syms.push(Sym { desc: .Str(atom), registered: atom })
+                let sy = (vm.syms.len() - 1).to_u32()
+                vm.sym_registry.insert(atom, sy)
+                Value.Sym(sy)
+            }
+            vm.napi_put(a.at(3), sym)
+        },
+        // napi_typeof
+        21 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            poke32(a.at(2), match v {
+                .Undef | .Empty => 0,
+                .Null => 1,
+                .Bool(_) => 2,
+                .Num(_) => 3,
+                .Str(_) => 4,
+                .Sym(_) => 5,
+                .Obj(o) => if vm.is_callable(v) { 7 } else if vm.objs[o.to_u64()].kind is .External { .. } { 8 } else { 6 },
+                .BigInt(_) => 9,
+            })
+        },
+        22 => { vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke64(a.at(2), std.f64.to_bits(vm.napi_number(a.at(1))?)) },
+        23 | 24 => { vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke32(a.at(2), to_uint32(vm.napi_number(a.at(1))?)) },
+        25 => { vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke64(a.at(2), f64_to_i64(vm.napi_number(a.at(1))?).cast_unsigned()) },
+        26 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let .Bool(b) = v else { fail Bad { status: NS_BOOLEAN_EXPECTED } }
+            poke8(a.at(2), if b { 1 } else { 0 })
+        },
+        27 | 28 | 29 => vm.napi_get_string(a, (id - 27).to_u8())?,
+        // napi_coerce_to_*
+        30 => { let v = vm.napi_value(a.at(1))?; napi_given(a.at(2))?; vm.napi_put(a.at(2), .Bool(vm.to_boolean(v))) },
+        31 | 32 | 33 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let r = try {
+                if id == 31 { Value.Num(vm.to_number(v)?) } else if id == 32 { Value.Obj(vm.to_object(v)?) } else { vm.to_string_value(v)? }
+            }
+            let .Ok(x) = r else {
+                vm.napi_caught()
+                fail Bad { status: match id { 31 => NS_NUMBER_EXPECTED, 32 => NS_OBJECT_EXPECTED, _ => NS_STRING_EXPECTED } }
+            }
+            vm.napi_put(a.at(2), x)
+        },
+        34 => { napi_given(a.at(2))?; let v = vm.bigint_value(std.bigint.BigInt.from_i64(a.at(1).cast_signed())); vm.napi_put(a.at(2), v) },
+        35 => { napi_given(a.at(2))?; let v = vm.bigint_value(std.bigint.BigInt.from_u64(a.at(1))); vm.napi_put(a.at(2), v) },
+        // napi_create_bigint_words(env, sign, count, words, result)
+        36 => {
+            napi_given(a.at(3))?
+            napi_given(a.at(4))?
+            let n = a.at(2)
+            if n > NAPI_INT_MAX { fail Bad { status: NS_INVALID_ARG } }
+            if n > 1 << 24 { fail vm.throw_range("Maximum BigInt size exceeded") }
+            let b = std.bigint.BigInt.from_u64(0)
+            let i = n
+            while i > 0 { i -= 1; b = b.shl(64).bit_or(std.bigint.BigInt.from_u64(peek64(a.at(3) + i * 8))) }
+            if a.int32(1) != 0 { b = b.neg() }
+            let v = vm.bigint_value(move b)
+            vm.napi_put(a.at(4), v)
+        },
+        37 | 38 => {
+            vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            napi_given(a.at(3))?
+            let b = vm.big(vm.napi_bigint(a.at(1))?)
+            poke64(a.at(2), b.to_u64_wrapping())
+            let exact = if id == 37 { (try b.to_i64_checked()) is .Ok(_) } else { (try b.to_u64_checked()) is .Ok(_) }
+            poke8(a.at(3), if exact { 1 } else { 0 })
+        },
+        // napi_get_value_bigint_words(env, value, sign, count, words)
+        39 => {
+            vm.napi_value(a.at(1))?
+            napi_given(a.at(3))?
+            let b = vm.big(vm.napi_bigint(a.at(1))?)
+            let words = big_words(b)
+            let room = (peek64(a.at(3)) & 0xFFFFFFFF).to_u32().cast_signed()
+            if a.at(2) != 0 || a.at(4) != 0 {
+                napi_given(a.at(2))?
+                napi_given(a.at(4))?
+                poke32(a.at(2), if b.is_neg() { 1 } else { 0 })
+                for i in 0..std.num.min(words.len(), std.num.max(room, 0).to_u64()) { poke64(a.at(4) + i * 8, words[i]) }
+            }
+            poke64(a.at(3), words.len())
+        },
+        40 => { napi_given(a.at(1))?; let d = vm.alloc(Kind.Date(time_clip(a.double())), vm.proto_of(I_DATE_PROTO), CLASS_DATE); vm.napi_put(a.at(1), .Obj(d)) },
+        41 => { let v = vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke8(a.at(2), if v is .Obj(o) && vm.objs[o.to_u64()].kind is .Date(_) { 1 } else { 0 }) },
+        42 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .Date(t) { poke64(a.at(2), std.f64.to_bits(t)); return } }
+            fail Bad { status: NS_DATE_EXPECTED }
+        },
+        43 => {
+            let x = vm.napi_value(a.at(1))?
+            let y = vm.napi_value(a.at(2))?
+            napi_given(a.at(3))?
+            poke8(a.at(3), if vm.strict_equals(x, y) { 1 } else { 0 })
+        },
+        // napi_create_error and its kin (env, code, message, result)
+        44 | 45 | 46 | 47 => {
+            let m = vm.napi_value(a.at(2))?
+            napi_given(a.at(3))?
+            if !(m is .Str(_)) { fail Bad { status: NS_STRING_EXPECTED } }
+            let code = if a.at(1) != 0 { vm.napi_value(a.at(1))? } else { Value.Undef }
+            let e = vm.napi_error(napi_error_slot(id - 44), m)
+            if a.at(1) != 0 {
+                if !(code is .Str(_)) { fail Bad { status: NS_STRING_EXPECTED } }
+                let k = vm.intern_str("code")
+                vm.put(e.obj_id(), .Atom(k), code, F_DEFAULT)
+            }
+            vm.napi_put(a.at(3), e)
+        },
+        48 => { let v = vm.napi_value(a.at(1))?; vm.exc = v; vm.napi_caught() },
+        // napi_throw_error and its kin (env, code, message)
+        49 | 50 | 51 | 52 => {
+            let m = vm.napi_text(a.at(2), NAPI_AUTO_LENGTH)?
+            let e = vm.napi_error(napi_error_slot(id - 49), m)
+            if a.at(1) != 0 {
+                let c = vm.napi_text(a.at(1), NAPI_AUTO_LENGTH)?
+                let k = vm.intern_str("code")
+                vm.put(e.obj_id(), .Atom(k), c, F_DEFAULT)
+            }
+            vm.exc = e
+            vm.napi_caught()
+        },
+        53 => { let v = vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke8(a.at(2), if v is .Obj(o) && vm.objs[o.to_u64()].kind is .Error(_) { 1 } else { 0 }) },
+        54 => { napi_given(a.at(1))?; poke8(a.at(1), if vm.node.napi.envs[vm.node.napi.env.to_u64()].threw { 1 } else { 0 }) },
+        55 => {
+            napi_given(a.at(1))?
+            let e = vm.node.napi.env.to_u64()
+            let v = std.mem.replace(mut vm.node.napi.envs[e].exc, .Undef)
+            vm.node.napi.envs[e].threw = false
+            vm.napi_put(a.at(1), v)
+        },
+        // napi_create_promise(env, deferred, promise)
+        56 => {
+            napi_given(a.at(1))?
+            napi_given(a.at(2))?
+            let p = vm.new_hooked_promise(.Undef)
+            let r = vm.napi_new_ref(vm.node.napi.env, .Obj(p), 1, true, 0, 0, 0)
+            poke64(a.at(1), vm.napi_ref_name(r))
+            vm.napi_put(a.at(2), .Obj(p))
+        },
+        57 | 58 => {
+            let v = vm.napi_value(a.at(2))?
+            let r = vm.napi_ref_of(a.at(1))?
+            let .Obj(p) = vm.node.napi.refs[r.to_u64()].value else { fail Bad { status: NS_INVALID_ARG } }
+            vm.napi_free_ref(r)
+            if id == 57 { vm.resolve_promise(p, v) } else { vm.reject_promise(p, v) }
+        },
+        59 => { let v = vm.napi_value(a.at(1))?; napi_given(a.at(2))?; poke8(a.at(2), if vm.is_promise(v) { 1 } else { 0 }) },
+        60 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let .Str(s) = v else { fail Bad { status: NS_STRING_EXPECTED } }
+            let r = try vm.eval_global(s)
+            let .Ok(x) = r else { vm.napi_caught(); fail Bad { status: NS_GENERIC_FAILURE } }
+            vm.napi_put(a.at(2), x)
+        },
+        61 => { napi_given(a.at(1))?; poke32(a.at(1), 10) },
+        62 => {
+            napi_given(a.at(1))?
+            if vm.node.napi.version_block == 0 {
+                let at = Native.calloc(1, 24)
+                for i in 0..3u64 { poke32(at + i * 4, vm.node.napi.node_version[i]) }
+                poke64(at + 16, c_copy("node"))
+                vm.node.napi.version_block = at
+            }
+            poke64(a.at(1), vm.node.napi.version_block)
+        },
+        64 => {
+            napi_given(a.at(2))?
+            let change = a.at(1).cast_signed()
+            vm.node.napi.external_memory += change
+            // memory of the addon brings the next collection closer, as that of buffers does
+            if change > 0 { vm.allocs += change.to_u64() / 64 }
+            poke64(a.at(2), vm.node.napi.external_memory.cast_unsigned())
+        },
+        65 | 67 => { napi_given(a.at(1))?; poke64(a.at(1), vm.napi_open_scope(id == 67)) },
+        66 | 68 => {
+            napi_given(a.at(1))?
+            let e = vm.node.napi.env.to_u64()
+            if vm.node.napi.envs[e].open_scopes == 0 { fail Bad { status: NS_HANDLE_SCOPE_MISMATCH } }
+            vm.napi_close_scope(a.at(1))?
+            vm.node.napi.envs[e].open_scopes -= 1
+        },
+        // napi_escape_handle(env, scope, escapee, result)
+        69 => {
+            napi_given(a.at(1))?
+            let v = vm.napi_value(a.at(2))?
+            napi_given(a.at(3))?
+            for i in 0..vm.node.napi.scopes.len() {
+                let s = vm.node.napi.scopes[i]
+                if s.id != a.at(1) { continue }
+                if s.escaped { fail Bad { status: NS_ESCAPE_TWICE } }
+                vm.node.napi.scopes[i].escaped = true
+                vm.node.napi.handles[s.slot] = v
+                poke64(a.at(3), (s.slot + 1) * 8)
+                return
+            }
+            fail Bad { status: NS_INVALID_ARG }
+        },
+        _ => fail Bad { status: NS_GENERIC_FAILURE },
+    }
+}

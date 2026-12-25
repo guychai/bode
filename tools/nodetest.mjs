@@ -12,12 +12,15 @@
 // A test passes when it exits with code 0. Two kinds are not counted as passing:
 //   skipped by us      it tests Node's private internals rather than its behaviour (see `notApplicable`)
 //   skipped by itself  it printed "1..0 # Skipped", for example because the build has no OpenSSL
+// The suites of native addons (js-native-api, node-api, addons) are built first, with the system's compiler
+// (tools/build_addons.mjs). Those for the C++ API of V8 are not counted.
 // Tests of modules bode does not have yet count as failures.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ADDON_SUITES, addonDirs, buildAddons } from './build_addons.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
@@ -25,7 +28,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report'];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', ...ADDON_SUITES];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -45,7 +48,8 @@ for (let i = 0; i < argv.length; i++) {
 
 function collect() {
   const all = [];
-  for (const s of SUITES) for (const f of fs.readdirSync(path.join(TEST, s))) if (/^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
+  for (const dir of ADDON_SUITES.flatMap(addonDirs)) for (const f of fs.readdirSync(path.join(TEST, dir))) if (f.endsWith('.js')) all.push(`${dir}/${f}`);
+  for (const s of SUITES) if (!ADDON_SUITES.includes(s)) for (const f of fs.readdirSync(path.join(TEST, s))) if (/^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
   if (o.names.length === 0) return all.sort();
   const picked = new Set();
   for (const n of o.names) {
@@ -55,6 +59,17 @@ function collect() {
     if (!hit) { console.error(`no test matches ${n}`); process.exit(2); }
   }
   return [...picked].sort();
+}
+
+const isAddonTest = (file) => ADDON_SUITES.some((s) => file.startsWith(`${s}/`));
+let notBuilt = new Map(); // directories of addons that could not be built
+/** Why the addons of a test are none of Node-API, or null. */
+function wrongAddon(file) {
+  const dir = path.dirname(file);
+  if (notBuilt.has(dir)) return `not built: ${Object.values(notBuilt.get(dir))[0].split('\n').find((l) => /error|not found/.test(l)) ?? ''}`;
+  if (!file.startsWith('addons/')) return null;
+  const sources = fs.readdirSync(path.join(TEST, dir)).filter((f) => /\.(cc|cpp|c|h)$/.test(f)).map((f) => fs.readFileSync(path.join(TEST, dir, f), 'utf8'));
+  return sources.some((s) => /\bv8::|<v8\.h>|<openssl\//.test(s)) ? 'C++ API of V8, or OpenSSL' : null;
 }
 
 /** Internals of Node that exist here under the same names. */
@@ -80,7 +95,7 @@ function parse(file) {
   const src = fs.readFileSync(path.join(TEST, file), 'utf8');
   const flags = (/\/\/\s+Flags:(.*)/.exec(src)?.[1] ?? '').trim().split(/\s+/).filter(Boolean);
   const env = Object.fromEntries((/\/\/\s+Env:(.*)/.exec(src)?.[1] ?? '').trim().split(/\s+/).filter(Boolean).map((e) => e.split('=')));
-  return { flags, env, na: notApplicable(src, flags) };
+  return { flags, env, na: notApplicable(src, flags) ?? (isAddonTest(file) ? wrongAddon(file) : null) };
 }
 
 /** A test that was killed may leave files behind that the next one in its slot cannot remove. */
@@ -137,6 +152,8 @@ if (o.merge.length > 0) {
   const earlier = o.rerun ? new Map(JSON.parse(fs.readFileSync(o.rerun, 'utf8')).map((r) => [r.file, r])) : null;
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
+  // a library of V8's API is only built for tests that load it without calling it
+  notBuilt = await buildAddons(new Set(tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`))));
   let next = 0;
   // those in sequential/ use fixed ports and the like: one at a time
   const alone = tests.filter((t) => t.startsWith('sequential/'));

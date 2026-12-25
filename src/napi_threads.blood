@@ -1,0 +1,211 @@
+/// What native addons may call from any thread: thread-safe functions, and the parts of libuv for threads.
+///
+/// These functions are exported to C and reached through the library's table (napi_shim.blood, `direct`). They run while
+/// the main thread runs too, so they know nothing of the Vm: they work on blocks of C memory only, under a mutex, and
+/// wake the event loop through an eventfd. The main thread's side is in napi_async.blood.
+namespace bode
+
+// A thread-safe function, in words: a mutex (5), a condition variable (6), then these.
+pub const TF_COND: u64 = 5
+/// The queue is a ring: address, capacity, first, count.
+pub const TF_RING: u64 = 11
+pub const TF_CAPACITY: u64 = 12
+pub const TF_HEAD: u64 = 13
+pub const TF_COUNT: u64 = 14
+/// Threads that use it.
+pub const TF_THREADS: u64 = 15
+pub const TF_STATE: u64 = 16
+pub const TF_LIMIT: u64 = 17
+pub const TF_CONTEXT: u64 = 18
+pub const TF_EVENT: u64 = 19
+/// The event loop was woken and has not looked yet.
+pub const TF_PENDING: u64 = 20
+pub const TF_WORDS: u64 = 24
+
+pub const TF_OPEN: u64 = 0
+pub const TF_CLOSING: u64 = 1
+pub const TF_CLOSED: u64 = 2
+
+/// Where a uv_async_t keeps our things: the fields of a handle that programs leave alone.
+pub const UV_PENDING: u64 = 120
+/// Where a uv_loop_t has the eventfd.
+pub const UV_EVENT: u64 = 800
+
+/// The eventfd's descriptor plus one, so that 0 means none.
+pub fn wake_loop(event: u64) needs { Native, std.Unsafe } {
+    if event == 0 { return }
+    let one = Native.malloc(8)
+    poke64(one, 1)
+    let _ = Native.write_word((event - 1).to_i32(), one, 8)
+    Native.free(one)
+}
+
+/// Tells the event loop to look at the function. The mutex is held.
+pub fn tf_send(f: u64) needs { Native, std.Unsafe } {
+    if peek64(f + TF_PENDING * 8) != 0 { return }
+    poke64(f + TF_PENDING * 8, 1)
+    wake_loop(peek64(f + TF_EVENT * 8))
+}
+
+pub fn tf_free(f: u64) needs { Native, std.Unsafe } {
+    let _ = Native.mutex_unlock(f)
+    let _ = Native.mutex_destroy(f)
+    let _ = Native.cond_destroy(f + TF_COND * 8)
+    Native.free(peek64(f + TF_RING * 8))
+    Native.free(f)
+}
+
+priv fn tf_push(f: u64, data: u64, block: bool) -> u32 needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(f)
+    let limit = peek64(f + TF_LIMIT * 8)
+    while limit > 0 && peek64(f + TF_COUNT * 8) >= limit && peek64(f + TF_STATE * 8) == TF_OPEN {
+        if !block { let _ = Native.mutex_unlock(f); return NS_QUEUE_FULL }
+        let _ = Native.cond_wait(f + TF_COND * 8, f)
+    }
+    if peek64(f + TF_STATE * 8) == TF_OPEN {
+        let count = peek64(f + TF_COUNT * 8)
+        let room = peek64(f + TF_CAPACITY * 8)
+        if count == room {
+            let more = if room == 0 { 16 } else { room * 2 }
+            let old = peek64(f + TF_RING * 8)
+            let ring = Native.malloc(more * 8)
+            let head = peek64(f + TF_HEAD * 8)
+            for i in 0..count { poke64(ring + i * 8, peek64(old + (head + i) % room * 8)) }
+            Native.free(old)
+            poke64(f + TF_RING * 8, ring)
+            poke64(f + TF_CAPACITY * 8, more)
+            poke64(f + TF_HEAD * 8, 0)
+            room = more
+        }
+        poke64(peek64(f + TF_RING * 8) + (peek64(f + TF_HEAD * 8) + count) % room * 8, data)
+        poke64(f + TF_COUNT * 8, count + 1)
+        tf_send(f)
+        let _ = Native.mutex_unlock(f)
+        return NS_OK
+    }
+    let threads = peek64(f + TF_THREADS * 8)
+    if threads == 0 { let _ = Native.mutex_unlock(f); return NS_INVALID_ARG }
+    poke64(f + TF_THREADS * 8, threads - 1)
+    if peek64(f + TF_STATE * 8) == TF_CLOSED && threads == 1 { tf_free(f) } else { let _ = Native.mutex_unlock(f) }
+    NS_CLOSING
+}
+
+priv fn tf_release(f: u64, abort: bool) -> u32 needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(f)
+    let threads = peek64(f + TF_THREADS * 8)
+    if threads == 0 { let _ = Native.mutex_unlock(f); return NS_INVALID_ARG }
+    poke64(f + TF_THREADS * 8, threads - 1)
+    if (threads == 1 || abort) && peek64(f + TF_STATE * 8) == TF_OPEN {
+        if abort {
+            poke64(f + TF_STATE * 8, TF_CLOSING)
+            let _ = Native.cond_signal(f + TF_COND * 8)
+        }
+        tf_send(f)
+    }
+    if peek64(f + TF_STATE * 8) == TF_CLOSED && threads == 1 { tf_free(f) } else { let _ = Native.mutex_unlock(f) }
+    NS_OK
+}
+
+@export("bode_napi_push")
+pub fn napi_tf_push(f: u64, data: u64, mode: u32) -> u32 {
+    provide { std.Unsafe } { provide { std.Unsafe } { provide { Native } { if f == 0 { NS_INVALID_ARG } else { tf_push(f, data, mode != 0) } } } }
+}
+
+@export("bode_napi_acquire")
+pub fn napi_tf_acquire(f: u64) -> u32 {
+    provide { std.Unsafe } { provide { Native } {
+        if f == 0 { return NS_INVALID_ARG }
+        let _ = Native.mutex_lock(f)
+        let open = peek64(f + TF_STATE * 8) == TF_OPEN
+        if open { poke64(f + TF_THREADS * 8, peek64(f + TF_THREADS * 8) + 1) }
+        let _ = Native.mutex_unlock(f)
+        if open { NS_OK } else { NS_CLOSING }
+    } }
+}
+
+@export("bode_napi_release")
+pub fn napi_tf_release(f: u64, mode: u32) -> u32 {
+    provide { std.Unsafe } { provide { std.Unsafe } { provide { Native } { if f == 0 { NS_INVALID_ARG } else { tf_release(f, mode != 0) } } } }
+}
+
+@export("bode_napi_context")
+pub fn napi_tf_context(f: u64, out: u64) -> u32 {
+    provide { std.Unsafe } { if f == 0 || out == 0 { return NS_INVALID_ARG }; poke64(out, peek64(f + TF_CONTEXT * 8)); NS_OK }
+}
+
+// ---------------------------------------------------------------- libuv
+
+@export("bode_napi_async_send")
+pub fn uv_async_send(handle: u64) -> i32 {
+    provide { std.Unsafe } { provide { Native } {
+        if peek32(handle + UV_PENDING) != 0 { return 0 }
+        poke32(handle + UV_PENDING, 1)
+        wake_loop(peek64(peek64(handle + 8) + UV_EVENT))
+        0
+    } }
+}
+
+@export("bode_napi_mutex_init")
+pub fn uv_mutex_init(at: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.mutex_init(at, 0) } } }
+
+@export("bode_napi_mutex_trylock")
+pub fn uv_mutex_trylock(at: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.mutex_trylock(at) } } }
+
+@export("bode_napi_cond_init")
+pub fn uv_cond_init(at: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.cond_init(at, 0) } } }
+
+@export("bode_napi_rwlock_init")
+pub fn uv_rwlock_init(at: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.rwlock_init(at, 0) } } }
+
+@export("bode_napi_sem_init")
+pub fn uv_sem_init(at: u64, value: u32) -> i32 { provide { std.Unsafe } { provide { Native } { Native.sem_init(at, 0, value) } } }
+
+@export("bode_napi_thread_create")
+pub fn uv_thread_create(at: u64, start: u64, arg: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.thread_create(at, 0, start, arg) } } }
+
+@export("bode_napi_thread_join")
+pub fn uv_thread_join(at: u64) -> i32 { provide { std.Unsafe } { provide { Native } { -Native.thread_join(peek64(at), 0) } } }
+
+@export("bode_napi_hrtime")
+pub fn uv_hrtime() -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let t = Native.malloc(16)
+        let _ = Native.clock_gettime(1, t)
+        let ns = peek64(t) * 1000000000 + peek64(t + 8)
+        Native.free(t)
+        ns
+    } }
+}
+
+@export("bode_napi_sleep")
+pub fn uv_sleep(ms: u32) { provide { std.Unsafe } { provide { Native } { for _ in 0..ms { let _ = Native.usleep(1000) } } } }
+
+/// The `direct` functions of the library with their addresses; those of libuv that are plain wrappers go to libc itself.
+pub fn direct_functions() -> Vec<(str, u64)> needs { Native } {
+    let out: Vec<(str, u64)> = []
+    let own = [
+        ("napi_call_threadsafe_function", Native.at_push()), ("napi_acquire_threadsafe_function", Native.at_acquire()), ("napi_release_threadsafe_function", Native.at_release()),
+        ("napi_get_threadsafe_function_context", Native.at_context()), ("uv_async_send", Native.at_async_send()), ("uv_mutex_init", Native.at_mutex_init()),
+        ("uv_mutex_trylock", Native.at_mutex_trylock()), ("uv_cond_init", Native.at_cond_init()), ("uv_thread_create", Native.at_thread_create()), ("uv_thread_join", Native.at_thread_join()),
+        ("uv_rwlock_init", Native.at_rwlock_init()), ("uv_sem_init", Native.at_sem_init()), ("uv_hrtime", Native.at_hrtime()), ("uv_sleep", Native.at_sleep()),
+    ]
+    for (name, f) in own { out.push((name.clone(), std.ffi.CFn.raw(f))) }
+    out.push(("uv_mutex_lock", Native.dlsym(0, c"pthread_mutex_lock")))
+    out.push(("uv_mutex_unlock", Native.dlsym(0, c"pthread_mutex_unlock")))
+    out.push(("uv_mutex_destroy", Native.dlsym(0, c"pthread_mutex_destroy")))
+    out.push(("uv_cond_wait", Native.dlsym(0, c"pthread_cond_wait")))
+    out.push(("uv_cond_signal", Native.dlsym(0, c"pthread_cond_signal")))
+    out.push(("uv_cond_broadcast", Native.dlsym(0, c"pthread_cond_broadcast")))
+    out.push(("uv_cond_destroy", Native.dlsym(0, c"pthread_cond_destroy")))
+    for lock in ["uv_rwlock_rdunlock", "uv_rwlock_wrunlock"] { out.push((lock.clone(), Native.dlsym(0, c"pthread_rwlock_unlock"))) }
+    out.push(("uv_rwlock_rdlock", Native.dlsym(0, c"pthread_rwlock_rdlock")))
+    out.push(("uv_rwlock_wrlock", Native.dlsym(0, c"pthread_rwlock_wrlock")))
+    out.push(("uv_rwlock_destroy", Native.dlsym(0, c"pthread_rwlock_destroy")))
+    out.push(("uv_sem_post", Native.dlsym(0, c"sem_post")))
+    out.push(("uv_sem_wait", Native.dlsym(0, c"sem_wait")))
+    out.push(("uv_sem_destroy", Native.dlsym(0, c"sem_destroy")))
+    out.push(("uv_thread_self", Native.dlsym(0, c"pthread_self")))
+    out.push(("uv_once", Native.dlsym(0, c"pthread_once")))
+    out.push(("uv_os_getpid", Native.dlsym(0, c"getpid")))
+    out
+}
