@@ -44,7 +44,8 @@ node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
 | `tools/` | Test runners and generators |
 | `tests/` | Baselines of both test suites, and smoke tests |
 
-Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `lib/internal/intl/locales/`.
+Generated, never edited by hand: `src/node_lib*.blood`, `src/unicode_tables.blood`, `src/temporal_zone_names.blood`,
+`src/temporal_calendar_tables.blood`, `lib/internal/intl/locales/`, `lib/internal/intl/calendars/`.
 Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib*.blood`, take
 either side and run `node tools/gen_lib.mjs`.
 
