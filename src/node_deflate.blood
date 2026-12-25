@@ -1,0 +1,664 @@
+/// Streaming DEFLATE compression (RFC 1951) for node:zlib.
+///
+/// The method is zlib's: hash chains over a 32 KiB window, lazy matching from level 4 up, and
+/// per block the cheapest of stored, fixed and dynamic codes. Output collects in `out`, so a
+/// call never stops in the middle of a block; the caller drains it.
+namespace bode
+
+pub const ZF_NONE: i64 = 0
+pub const ZF_PARTIAL: i64 = 1
+pub const ZF_SYNC: i64 = 2
+pub const ZF_FULL: i64 = 3
+pub const ZF_FINISH: i64 = 4
+pub const ZF_BLOCK: i64 = 5
+
+priv const ZS_HUFFMAN: i64 = 2
+priv const ZS_RLE: i64 = 3
+priv const ZS_FIXED: i64 = 4
+
+priv const MIN_MATCH: u64 = 3
+priv const MAX_MATCH: u64 = 258
+priv const LOOKAHEAD: u64 = 262
+/// A length-3 match further back than this costs more than its literals.
+priv const TOO_FAR: u64 = 4096
+/// Stop taking input once this much output waits to be collected.
+priv const OUT_HIGH: u64 = 1_048_576
+
+pub const ZL_BASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+pub const ZL_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+pub const ZD_BASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+pub const ZD_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+pub const ZC_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Length code (0..28) of a match length.
+@overflow(wrap)
+priv fn len_code(len: u64) -> u64 {
+    if len == 258 { return 28 }
+    let x = len - 3
+    if x < 8 { return x }
+    let top = 63 - x.leading_zeros()
+    ((top - 1) << 2) + ((x >> (top - 2)) & 3)
+}
+
+/// Distance code (0..29) of a distance.
+@overflow(wrap)
+priv fn dist_code(dist: u64) -> u64 {
+    let x = dist - 1
+    if x < 4 { return x }
+    let top = 63 - x.leading_zeros()
+    (top << 1) + ((x >> (top - 1)) & 1)
+}
+
+@overflow(wrap)
+pub fn reverse_code(code: u64, len: u64) -> u64 {
+    let c = code
+    let r: u64 = 0
+    for _ in 0..len { r = (r << 1) | (c & 1); c >>= 1 }
+    r
+}
+
+/// Canonical codes of `lens`, bit-reversed so they can be written LSB first.
+pub fn canonical_codes(lens: [u8]) -> Vec<u16> {
+    let count: [u64; 16] = [0; 16]
+    for l in lens { count[l.to_u64()] += 1 }
+    let next: [u64; 16] = [0; 16]
+    let code: u64 = 0
+    count[0] = 0
+    for b in 1..16u64 { code = (code + count[b - 1]) << 1; next[b] = code }
+    let out: Vec<u16> = Vec.with_capacity(lens.len())
+    for l in lens {
+        let n = l.to_u64()
+        if n == 0 { out.push(0); continue }
+        out.push(reverse_code(next[n], n).to_u16())
+        next[n] += 1
+    }
+    out
+}
+
+priv fn heap_less(freq: [u32], depth: [u8], a: u32, b: u32) -> bool {
+    let fa = freq[a.to_u64()]
+    let fb = freq[b.to_u64()]
+    fa < fb || fa == fb && depth[a.to_u64()] <= depth[b.to_u64()]
+}
+
+priv fn heap_down(mut heap: Vec<u32>, len: u64, freq: [u32], depth: [u8], at: u64) {
+    let v = heap[at]
+    let k = at
+    let j = k << 1
+    while j <= len {
+        if j < len && heap_less(freq, depth, heap[j + 1], heap[j]) { j += 1 }
+        if heap_less(freq, depth, v, heap[j]) { break }
+        heap[k] = heap[j]
+        k = j
+        j <<= 1
+    }
+    heap[k] = v
+}
+
+/// Huffman code lengths of at most `max_bits` for the symbol frequencies `f`. At least
+/// `min_used` symbols get a code, so that a decoder never sees an incomplete one.
+pub fn huffman_lengths(f: [u32], max_bits: u64, min_used: u64) -> Vec<u8> {
+    let n = f.len()
+    let freq: Vec<u32> = f.to_vec()
+    while freq.len() < 2 * n + 1 { freq.push(0) }
+    let depth: Vec<u8> = Vec.filled(2 * n + 1, 0u8)
+    let dad: Vec<u32> = Vec.filled(2 * n + 1, 0u32)
+    let lens: Vec<u8> = Vec.filled(2 * n + 1, 0u8)
+    let heap: Vec<u32> = [0]
+    for i in 0..n { if freq[i] != 0 { heap.push(i.to_u32()) } }
+    let extra: u64 = 0
+    while heap.len() - 1 < min_used && extra < n {
+        if freq[extra] == 0 { freq[extra] = 1; heap.push(extra.to_u32()) }
+        extra += 1
+    }
+    let size = heap.len() - 1
+    let used = size
+    if used == 0 { lens.truncate(n); return lens }
+    if used == 1 { lens[heap[1].to_u64()] = 1; lens.truncate(n); return lens }
+    let at = size / 2
+    while at >= 1 { heap_down(mut heap, size, freq, depth, at); at -= 1 }
+    // `order` lists nodes by increasing frequency; read backwards it goes from the root down
+    let order: Vec<u32> = []
+    let node = n
+    while size >= 2 {
+        let a = heap[1]
+        heap[1] = heap[size]
+        size -= 1
+        heap_down(mut heap, size, freq, depth, 1)
+        let b = heap[1]
+        order.push(a)
+        order.push(b)
+        freq[node] = freq[a.to_u64()] + freq[b.to_u64()]
+        depth[node] = std.num.max(depth[a.to_u64()], depth[b.to_u64()]) + 1
+        dad[a.to_u64()] = node.to_u32()
+        dad[b.to_u64()] = node.to_u32()
+        heap[1] = node.to_u32()
+        node += 1
+        heap_down(mut heap, size, freq, depth, 1)
+    }
+    let count: Vec<u64> = Vec.filled(max_bits + 1, 0u64)
+    let overflow: i64 = 0
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let v = order[i].to_u64()
+        let bits = lens[dad[v].to_u64()].to_u64() + 1
+        if bits > max_bits { bits = max_bits; overflow += 1 }
+        lens[v] = bits.to_u8()
+        if v < n { count[bits] += 1 }
+    }
+    if overflow > 0 {
+        while overflow > 0 {
+            let bits = max_bits - 1
+            while count[bits] == 0 { bits -= 1 }
+            count[bits] -= 1
+            count[bits + 1] += 2
+            count[max_bits] -= 1
+            overflow -= 2
+        }
+        // hand the lengths out again, the longest to the least frequent
+        let leaves: Vec<u32> = []
+        for v in order { if v.to_u64() < n { leaves.push(v) } }
+        let k: u64 = 0
+        let bits = max_bits
+        while bits > 0 {
+            for _ in 0..count[bits] { lens[leaves[k].to_u64()] = bits.to_u8(); k += 1 }
+            bits -= 1
+        }
+    }
+    lens.truncate(n)
+    lens
+}
+
+/// LSB-first bit writer over a byte vector owned by the caller.
+@derive(Copy)
+pub struct BitSink { acc: u64 = 0, n: u64 = 0 }
+
+@inline
+@overflow(wrap)
+pub fn BitSink.put(mut b: BitSink, mut out: Vec<u8>, value: u64, bits: u64) {
+    b.acc |= value << b.n
+    b.n += bits
+    while b.n >= 8 {
+        out.push((b.acc & 0xFF).to_u8())
+        b.acc >>= 8
+        b.n -= 8
+    }
+}
+
+/// Pads with zero bits to a byte boundary.
+pub fn BitSink.align(mut b: BitSink, mut out: Vec<u8>) {
+    if b.n > 0 { out.push((b.acc & 0xFF).to_u8()) }
+    b.acc = 0
+    b.n = 0
+}
+
+@derive(Copy)
+priv struct Tuning { good: u64, lazy: u64, nice: u64, chain: u64 }
+
+priv const TUNING: [Tuning; 10] = [
+    Tuning { good: 0, lazy: 0, nice: 0, chain: 0 }, Tuning { good: 4, lazy: 4, nice: 8, chain: 4 },
+    Tuning { good: 4, lazy: 5, nice: 16, chain: 8 }, Tuning { good: 4, lazy: 6, nice: 32, chain: 32 },
+    Tuning { good: 4, lazy: 4, nice: 16, chain: 16 }, Tuning { good: 8, lazy: 16, nice: 32, chain: 32 },
+    Tuning { good: 8, lazy: 16, nice: 128, chain: 128 }, Tuning { good: 8, lazy: 32, nice: 128, chain: 256 },
+    Tuning { good: 32, lazy: 128, nice: 258, chain: 1024 }, Tuning { good: 32, lazy: 258, nice: 258, chain: 4096 },
+]
+
+pub struct Deflater {
+    level: i64 = 6
+    strategy: i64 = 0
+    wbits: u64 = 15
+    /// 2 * window size bytes: history, then lookahead
+    win: Vec<u8> = []
+    head: Vec<u16> = []
+    prev: Vec<u16> = []
+    hash_bits: u64 = 15
+    at: u64 = 0
+    ahead: u64 = 0
+    /// strings before `at` that are not in the hash table yet
+    unhashed: u64 = 0
+    block_start: i64 = 0
+    /// lazy matching state: the match found at the previous position
+    prev_len: u64 = 2
+    prev_match: u64 = 0
+    match_len: u64 = 2
+    match_at: u64 = 0
+    have_prev: bool = false
+    /// block contents: distance << 9 | length, or a literal when the distance is 0
+    syms: Vec<u32> = []
+    sym_limit: u64 = 16383
+    lfreq: Vec<u32> = []
+    dfreq: Vec<u32> = []
+    /// level 0 only: input not yet in a stored block
+    stored: Vec<u8> = []
+    bits: BitSink = BitSink {}
+    out: Vec<u8> = []
+    fixed_codes: Vec<u16> = []
+}
+
+pub fn Deflater.new(level: i64, wbits: u64, mem_level: u64, strategy: i64) -> Deflater {
+    let w = 1u64 << wbits
+    let d = Deflater { level: if level < 0 { 6 } else { level }, strategy, wbits, hash_bits: mem_level + 7, sym_limit: (1u64 << (mem_level + 6)) - 1 }
+    d.win = Vec.filled(2 * w + 8, 0u8)
+    d.head = Vec.filled(1u64 << d.hash_bits, 0u16)
+    d.prev = Vec.filled(w, 0u16)
+    d.clear_freqs()
+    d.fixed_codes = canonical_codes(fixed_lit_lengths().view_of())
+    d
+}
+
+pub fn fixed_lit_lengths() -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(288, 8u8)
+    for i in 144..256u64 { v[i] = 9 }
+    for i in 256..280u64 { v[i] = 7 }
+    v
+}
+
+priv fn Deflater.clear_freqs(mut d: Deflater) {
+    d.lfreq = Vec.filled(286, 0u32)
+    d.dfreq = Vec.filled(30, 0u32)
+    d.syms.clear()
+}
+
+/// Back to the start of a stream with the same settings (and no dictionary).
+pub fn Deflater.reset(mut d: Deflater) {
+    d.forget_history()
+    d.stored.clear()
+    d.bits = BitSink {}
+    d.out.clear()
+    d.clear_freqs()
+}
+
+priv fn Deflater.forget_history(mut d: Deflater) {
+    for i in 0..d.head.len() { d.head[i] = 0 }
+    d.at = 0
+    d.ahead = 0
+    d.unhashed = 0
+    d.block_start = 0
+    d.prev_len = 2
+    d.match_len = 2
+    d.have_prev = false
+}
+
+/// Takes effect from the next input byte; the caller has flushed everything before.
+pub fn Deflater.params(mut d: Deflater, level: i64, strategy: i64) {
+    let next = if level < 0 { 6 } else { level }
+    if (next == 0) != (d.level == 0) { d.forget_history() }
+    d.level = next
+    d.strategy = strategy
+}
+
+pub fn Deflater.dictionary(mut d: Deflater, dict: [u8]) {
+    if d.level == 0 { return }
+    let w = 1u64 << d.wbits
+    let n = std.num.min(dict.len(), w - LOOKAHEAD)
+    d.win.copy_from_slice(0, dict, dict.len() - n, n)
+    d.at = n
+    d.block_start = n.to_i64()
+    if n >= MIN_MATCH {
+        for i in 0..n - 2 { let _ = d.insert(i) }
+    }
+    d.unhashed = std.num.min(n, 2)
+}
+
+/// Enters position `i` into the hash table and returns the previous one with the same hash
+/// (0 for none; position 0 itself is never matched, as in zlib).
+@inline
+@overflow(wrap)
+priv fn Deflater.insert(mut d: Deflater, i: u64) -> u64 {
+    let x = std.bytes.load_u32_le(d.win, i).to_u64() & 0xFFFFFF
+    let h = ((x * 0x9E3779B1) & 0xFFFFFFFF) >> (32 - d.hash_bits)
+    let was = d.head[h]
+    d.prev[i & ((1u64 << d.wbits) - 1)] = was
+    d.head[h] = i.to_u16()
+    was.to_u64()
+}
+
+/// Moves input into the window, sliding it when it is nearly full; returns bytes taken.
+priv fn Deflater.fill(mut d: Deflater, input: [u8]) -> u64 {
+    let w = 1u64 << d.wbits
+    let taken: u64 = 0
+    while d.ahead < LOOKAHEAD {
+        if d.at >= w + (w - LOOKAHEAD) {
+            d.win.copy_within(0, w, w)
+            d.at -= w
+            d.match_at = if d.match_at >= w { d.match_at - w } else { 0 }
+            d.prev_match = if d.prev_match >= w { d.prev_match - w } else { 0 }
+            d.block_start -= w.to_i64()
+            let wide = w.to_u16()
+            for i in 0..d.head.len() { let p = d.head[i]; d.head[i] = if p >= wide { p - wide } else { 0 } }
+            for i in 0..d.prev.len() { let p = d.prev[i]; d.prev[i] = if p >= wide { p - wide } else { 0 } }
+        }
+        let n = std.num.min(input.len() - taken, 2 * w - d.at - d.ahead)
+        if n == 0 { break }
+        d.win.copy_from_slice(d.at + d.ahead, input, taken, n)
+        d.ahead += n
+        taken += n
+        while d.unhashed > 0 && d.ahead + d.unhashed >= MIN_MATCH {
+            let _ = d.insert(d.at - d.unhashed)
+            d.unhashed -= 1
+        }
+    }
+    taken
+}
+
+/// Longest match for the string at `at`, starting from position `from`; longer than
+/// `d.prev_len` or not reported. Sets `match_at`.
+@overflow(wrap)
+priv fn Deflater.longest(mut d: Deflater, from: u64, t: Tuning) -> u64 {
+    let mask = (1u64 << d.wbits) - 1
+    let floor = if d.at > mask + 1 - LOOKAHEAD { d.at - (mask + 1 - LOOKAHEAD) } else { 0 }
+    let best = d.prev_len
+    let nice = std.num.min(t.nice, d.ahead)
+    let limit = std.num.min(MAX_MATCH, d.ahead)
+    let chain = if d.prev_len >= t.good { t.chain >> 2 } else { t.chain }
+    let cur = from
+    let at = d.at
+    let found: u64 = 0
+    let w = d.win.view_of()
+    if best >= limit { return limit }
+    while true {
+        if w[cur + best] == w[at + best] && w[cur] == w[at] && w[cur + 1] == w[at + 1] {
+            let n: u64 = 2
+            while n < limit {
+                let x = std.bytes.load_u64_le(w, cur + n) ^ std.bytes.load_u64_le(w, at + n)
+                if x != 0 { n += x.trailing_zeros() >> 3; break }
+                n += 8
+            }
+            if n > limit { n = limit }
+            if n > best {
+                found = cur
+                best = n
+                if n >= nice { break }
+            }
+        }
+        cur = d.prev[cur & mask].to_u64()
+        chain -= 1
+        if cur <= floor || chain == 0 { break }
+    }
+    if found != 0 { d.match_at = found }
+    best
+}
+
+@inline
+priv fn Deflater.literal(mut d: Deflater, c: u8) -> bool {
+    d.syms.push(c.to_u32())
+    d.lfreq[c.to_u64()] += 1
+    d.syms.len() >= d.sym_limit
+}
+
+@inline
+priv fn Deflater.pair(mut d: Deflater, dist: u64, len: u64) -> bool {
+    d.syms.push(((dist << 9) | len).to_u32())
+    d.lfreq[257 + len_code(len)] += 1
+    d.dfreq[dist_code(dist)] += 1
+    d.syms.len() >= d.sym_limit
+}
+
+/// Compresses `input`: (bytes taken, whether the flush was carried out). Takes less than all
+/// of it only when much output is waiting.
+pub fn Deflater.run(mut d: Deflater, input: [u8], flush: i64) -> (u64, bool) {
+    if d.level == 0 { return d.run_stored(input, flush) }
+    let taken: u64 = 0
+    let t = TUNING[d.level.to_u64()]
+    let mode: u8 = if d.strategy == ZS_HUFFMAN { 0 } else if d.strategy == ZS_RLE { 1 } else if d.level < 4 { 2 } else { 3 }
+    loop {
+        if d.out.len() >= OUT_HIGH { return (taken, false) }
+        if d.ahead < LOOKAHEAD {
+            taken += d.fill(input[taken..input.len()])
+            if d.ahead < LOOKAHEAD && flush == ZF_NONE { return (taken, false) }
+            if d.ahead == 0 { break }
+        }
+        let full = match mode {
+            0 => {
+                let c = d.win[d.at]
+                d.at += 1
+                d.ahead -= 1
+                d.literal(c)
+            },
+            1 => d.step_rle(),
+            2 => d.step_fast(t),
+            _ => d.step_lazy(t),
+        }
+        if full { d.end_block(false) }
+    }
+    if mode == 3 && d.have_prev {
+        let c = d.win[d.at - 1]
+        let _ = d.literal(c)
+        d.have_prev = false
+    }
+    d.prev_len = 2
+    d.match_len = 2
+    d.unhashed = std.num.min(d.at, 2)
+    if flush == ZF_FINISH {
+        d.end_block(true)
+        d.bits.align(mut d.out)
+        return (taken, true)
+    }
+    if d.syms.len() > 0 { d.end_block(false) }
+    match flush {
+        ZF_PARTIAL => { d.bits.put(mut d.out, 2, 3); d.bits.put(mut d.out, 0, 7) },
+        ZF_BLOCK => {},
+        _ => d.store([], false),
+    }
+    if flush == ZF_FULL { for i in 0..d.head.len() { d.head[i] = 0 } }
+    (taken, true)
+}
+
+priv fn Deflater.step_fast(mut d: Deflater, t: Tuning) -> bool {
+    let from: u64 = 0
+    if d.ahead >= MIN_MATCH { from = d.insert(d.at) }
+    let len: u64 = 2
+    d.prev_len = 2
+    if from != 0 && d.at - from <= (1u64 << d.wbits) - LOOKAHEAD { len = d.longest(from, t) }
+    if len < MIN_MATCH {
+        let c = d.win[d.at]
+        d.at += 1
+        d.ahead -= 1
+        return d.literal(c)
+    }
+    let full = d.pair(d.at - d.match_at, len)
+    d.ahead -= len
+    // long matches are not worth entering position by position at these levels
+    if len <= t.lazy && d.ahead >= MIN_MATCH { for i in 1..len { let _ = d.insert(d.at + i) } }
+    d.at += len
+    full
+}
+
+priv fn Deflater.step_lazy(mut d: Deflater, t: Tuning) -> bool {
+    let from: u64 = 0
+    if d.ahead >= MIN_MATCH { from = d.insert(d.at) }
+    d.prev_len = d.match_len
+    d.prev_match = d.match_at
+    d.match_len = 2
+    if from != 0 && d.prev_len < t.lazy && d.at - from <= (1u64 << d.wbits) - LOOKAHEAD {
+        // at most the length to beat when there is nothing better
+        d.match_len = d.longest(from, t)
+        if d.match_len <= 5 && (d.strategy == 1 || d.match_len == MIN_MATCH && d.at - d.match_at > TOO_FAR) { d.match_len = 2 }
+    }
+    if d.prev_len >= MIN_MATCH && d.match_len <= d.prev_len {
+        let last = d.at + d.ahead - MIN_MATCH
+        let full = d.pair(d.at - 1 - d.prev_match, d.prev_len)
+        let n = d.prev_len - 2
+        d.ahead -= d.prev_len - 1
+        for _ in 0..n { d.at += 1; if d.at <= last { let _ = d.insert(d.at) } }
+        d.have_prev = false
+        d.match_len = 2
+        d.at += 1
+        return full
+    }
+    let full = false
+    if d.have_prev {
+        let c = d.win[d.at - 1]
+        full = d.literal(c)
+    }
+    d.have_prev = true
+    d.at += 1
+    d.ahead -= 1
+    full
+}
+
+priv fn Deflater.step_rle(mut d: Deflater) -> bool {
+    let c = d.win[d.at]
+    let n: u64 = 0
+    if d.at > 0 && d.win[d.at - 1] == c {
+        let limit = std.num.min(MAX_MATCH, d.ahead)
+        while n < limit && d.win[d.at + n] == c { n += 1 }
+    }
+    if n >= MIN_MATCH {
+        d.at += n
+        d.ahead -= n
+        return d.pair(1, n)
+    }
+    d.at += 1
+    d.ahead -= 1
+    d.literal(c)
+}
+
+/// Level 0: copies input into stored blocks.
+priv fn Deflater.run_stored(mut d: Deflater, input: [u8], flush: i64) -> (u64, bool) {
+    let taken: u64 = 0
+    while taken < input.len() {
+        if d.out.len() >= OUT_HIGH { return (taken, false) }
+        let n = std.num.min(input.len() - taken, 65535 - d.stored.len())
+        d.stored.push_bytes(input[taken..taken + n])
+        taken += n
+        if d.stored.len() == 65535 && (taken < input.len() || flush != ZF_FINISH) { d.store_pending(false) }
+    }
+    if flush == ZF_NONE {
+        if d.stored.len() >= 32768 { d.store_pending(false) }
+        return (taken, false)
+    }
+    if flush == ZF_FINISH {
+        d.store_pending(true)
+        return (taken, true)
+    }
+    if d.stored.len() > 0 { d.store_pending(false) }
+    if flush == ZF_PARTIAL { d.bits.put(mut d.out, 2, 3); d.bits.put(mut d.out, 0, 7) }
+    else if flush != ZF_BLOCK { d.store([], false) }
+    (taken, true)
+}
+
+priv fn Deflater.store_pending(mut d: Deflater, last: bool) {
+    let bytes = std.mem.take(mut d.stored)
+    d.store(bytes.view_of(), last)
+}
+
+/// One stored block (at most 65535 bytes).
+priv fn Deflater.store(mut d: Deflater, bytes: [u8], last: bool) {
+    d.bits.put(mut d.out, if last { 1 } else { 0 }, 3)
+    d.bits.align(mut d.out)
+    let n = bytes.len()
+    for b in [n & 255, n >> 8, (n & 255) ^ 255, (n >> 8) ^ 255] { d.out.push(b.to_u8()) }
+    d.out.push_bytes(bytes)
+}
+
+/// Writes the collected symbols as one block in the cheapest form.
+priv fn Deflater.end_block(mut d: Deflater, last: bool) {
+    let raw_len: u64 = 0
+    for s in d.syms { raw_len += if s < 512 { 1 } else { (s & 511).to_u64() } }
+    d.lfreq[256] = 1
+    let ll = huffman_lengths(d.lfreq.view_of(), 15, 2)
+    let dl = huffman_lengths(d.dfreq.view_of(), 15, 2)
+    let nl: u64 = 286
+    while nl > 257 && ll[nl - 1] == 0 { nl -= 1 }
+    let nd: u64 = 30
+    while nd > 1 && dl[nd - 1] == 0 { nd -= 1 }
+    // run-length code of both length lists: symbol | extra << 5
+    let runs: Vec<u32> = []
+    code_runs(ll.view_of()[0..nl], mut runs)
+    code_runs(dl.view_of()[0..nd], mut runs)
+    let cf: Vec<u32> = Vec.filled(19, 0u32)
+    for r in runs { cf[(r & 31).to_u64()] += 1 }
+    let cl = huffman_lengths(cf.view_of(), 7, 2)
+    let nc: u64 = 19
+    while nc > 4 && cl[ZC_ORDER[nc - 1].to_u64()] == 0 { nc -= 1 }
+
+    let extra: u64 = 0
+    for i in 0..29u64 { extra += d.lfreq[257 + i].to_u64() * ZL_EXTRA[i].to_u64() }
+    for i in 0..30u64 { extra += d.dfreq[i].to_u64() * ZD_EXTRA[i].to_u64() }
+    let dynamic: u64 = 14 + nc * 3 + extra
+    let fixed: u64 = extra
+    for i in 0..286u64 {
+        let f = d.lfreq[i].to_u64()
+        dynamic += f * ll[i].to_u64()
+        fixed += f * (if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 })
+    }
+    for i in 0..30u64 { let f = d.dfreq[i].to_u64(); dynamic += f * dl[i].to_u64(); fixed += f * 5 }
+    for r in runs {
+        let s = r & 31
+        dynamic += cl[s.to_u64()].to_u64() + (if s == 16 { 2 } else if s == 17 { 3 } else if s == 18 { 7 } else { 0 })
+    }
+    let best = (dynamic + 10) >> 3
+    let fixed_bytes = (fixed + 10) >> 3
+    let use_fixed = fixed_bytes <= best || d.strategy == ZS_FIXED
+    if use_fixed { best = fixed_bytes }
+    let from = d.block_start
+    let tail: u64 = if last { 1 } else { 0 }
+    if raw_len + 4 <= best && from >= 0 && raw_len <= 65535 {
+        let bytes: Vec<u8> = d.win.slice(from.to_u64(), from.to_u64() + raw_len)
+        d.store(bytes.view_of(), last)
+    } else if use_fixed {
+        d.bits.put(mut d.out, 2 | tail, 3)
+        let codes = d.fixed_codes.clone()
+        let dcodes: Vec<u16> = []
+        for i in 0..30u64 { dcodes.push(reverse_code(i, 5).to_u16()) }
+        d.write_symbols(codes, fixed_lit_lengths(), dcodes, Vec.filled(30, 5u8))
+    } else {
+        d.bits.put(mut d.out, 4 | tail, 3)
+        d.bits.put(mut d.out, nl - 257, 5)
+        d.bits.put(mut d.out, nd - 1, 5)
+        d.bits.put(mut d.out, nc - 4, 4)
+        for i in 0..nc { d.bits.put(mut d.out, cl[ZC_ORDER[i].to_u64()].to_u64(), 3) }
+        let cc = canonical_codes(cl.view_of())
+        for r in runs {
+            let s = (r & 31).to_u64()
+            d.bits.put(mut d.out, cc[s].to_u64(), cl[s].to_u64())
+            if s >= 16 { d.bits.put(mut d.out, (r >> 5).to_u64(), if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
+        }
+        d.write_symbols(canonical_codes(ll.view_of()), ll, canonical_codes(dl.view_of()), dl)
+    }
+    d.block_start += raw_len.to_i64()
+    d.clear_freqs()
+}
+
+priv fn Deflater.write_symbols(mut d: Deflater, lc: Vec<u16>, ll: Vec<u8>, dc: Vec<u16>, dl: Vec<u8>) {
+    let b = d.bits
+    for s in d.syms {
+        if s < 512 {
+            let c = s.to_u64()
+            b.put(mut d.out, lc[c].to_u64(), ll[c].to_u64())
+            continue
+        }
+        let len = (s & 511).to_u64()
+        let dist = (s >> 9).to_u64()
+        let k = len_code(len)
+        b.put(mut d.out, lc[257 + k].to_u64(), ll[257 + k].to_u64())
+        b.put(mut d.out, len - ZL_BASE[k].to_u64(), ZL_EXTRA[k].to_u64())
+        let j = dist_code(dist)
+        b.put(mut d.out, dc[j].to_u64(), dl[j].to_u64())
+        b.put(mut d.out, dist - ZD_BASE[j].to_u64(), ZD_EXTRA[j].to_u64())
+    }
+    b.put(mut d.out, lc[256].to_u64(), ll[256].to_u64())
+    d.bits = b
+}
+
+/// Appends the run-length code of `lens` to `runs`.
+priv fn code_runs(lens: [u8], mut runs: Vec<u32>) {
+    let i: u64 = 0
+    while i < lens.len() {
+        let l = lens[i]
+        let n: u64 = 1
+        while i + n < lens.len() && lens[i + n] == l { n += 1 }
+        i += n
+        if l == 0 {
+            while n >= 11 { let k = std.num.min(n, 138); runs.push(18 | ((k - 11) << 5).to_u32()); n -= k }
+            if n >= 3 { runs.push(17 | ((n - 3) << 5).to_u32()); n = 0 }
+        } else {
+            runs.push(l.to_u32())
+            n -= 1
+            while n >= 3 { let k = std.num.min(n, 6); runs.push(16 | ((k - 3) << 5).to_u32()); n -= k }
+        }
+        for _ in 0..n { runs.push(l.to_u32()) }
+    }
+}
