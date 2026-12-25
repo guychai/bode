@@ -86,6 +86,8 @@ pub struct Vdbe {
     prag_at: u64 = 0
     /// Work done, for stat(): full scan steps, sorts, automatic indexes, steps, reprepares, runs.
     stat: [i64; 8] = [0; 8]
+    /// The host's answer was an error.
+    refused: Option<SqlErr> = .None
 }
 
 pub struct RowSet { key: u64 = 0, list: Vec<i64> = [], at: u64 = 0, sorted: bool = false, seen: Map<i64, bool> = Map.new() }
@@ -264,13 +266,15 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
         let o = v.prog.ops[pc]
         let b = v.base
         v.pc = pc + 1
+        v.stat[3] += 1
         match o.op {
             .Init | .Goto => {
                 if o.p2 != 0 { v.pc = o.p2.to_u64() }
                 ticks += 1
                 if (ticks & 1023) == 0 && c.interrupted { fail plain_err(INTERRUPT) }
             },
-            .Noop | .Explain | .TableLock | .Abortable | .Subtype => (),
+            .Noop => if c.recording && o.p4 != 0 { if !c.record_delete(mut v, o, v.cbase + o.p1.to_u64())? { v.pc = pc; return ST_HOST } },
+            .Explain | .TableLock | .Abortable | .Subtype => (),
             .Gosub => { v.r[b + o.p1.to_u64()] = .Int(pc.to_i64()); v.pc = o.p2.to_u64() },
             .Return => {
                 if v.r[b + o.p1.to_u64()] is .Int(a) && a != 0 { v.pc = a.to_u64() + 1 }
@@ -581,7 +585,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let i = v.cbase + o.p1.to_u64()
                 let row = v.r[b + o.p3.to_u64()].to_int()
                 let bt = v.cur[i].bt
-                if !v.cur[i].eph { c.save_cursors(mut v, bt, v.cur[i].c.root, i)?; if c.recording && o.p4 != 0 { c.record_insert(mut v, o, i, row)? } }
+                if !v.cur[i].eph { if c.recording && o.p4 != 0 { if !c.record_insert(mut v, o, row)? { v.pc = pc; return ST_HOST } }; c.save_cursors(mut v, bt, v.cur[i].c.root, i)? }
                 else if v.cur[i].eph && v.cur.len() > 1 { c.save_cursors(mut v, bt, v.cur[i].c.root, i)? }
                 v.cur[i].stale()
                 v.cur[i].c.skip = 0
@@ -596,7 +600,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
                 let i = v.cbase + o.p1.to_u64()
                 let bt = v.cur[i].bt
                 if v.cur[i].deferred { c.finish_seek(mut v, i)? }
-                if !v.cur[i].eph { if c.recording && o.p4 != 0 { c.record_delete(mut v, o, i)? } }
+                if !v.cur[i].eph { if c.recording && o.p4 != 0 { if !c.record_delete(mut v, o, i)? { v.pc = pc; return ST_HOST } } }
                 c.save_cursors(mut v, bt, v.cur[i].c.root, i)?
                 c.bts[bt].delete(mut v.cur[i].c)?
                 v.cur[i].fresh = false
@@ -658,6 +662,7 @@ fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
             .SorterNext => { let i = v.cbase + o.p1.to_u64(); v.cur[i].pos += 1; if v.cur[i].pos < v.cur[i].rows.len() { v.pc = o.p2.to_u64() } },
             .IdxInsert => {
                 let i = v.cbase + o.p1.to_u64()
+                if c.recording && o.p4 != 0 { if !c.record_insert(mut v, o, 0)? { v.pc = pc; return ST_HOST } }
                 let bt = v.cur[i].bt
                 c.save_cursors(mut v, bt, v.cur[i].c.root, i)?
                 v.cur[i].stale()
@@ -935,7 +940,8 @@ pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
         c.start(mut v)
     }
     c.now = 0
-    let r = try c.run(mut v)
+    let no = std.mem.replace(mut v.refused, .None)
+    let r: Result<u8, SqlErr> = if move no is .Some(e) { .Err(e) } else { try c.run(mut v) }
     let out: u8 = 0
     let bad: Option<SqlErr> = .None
     match move r {
