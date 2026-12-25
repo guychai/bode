@@ -1,0 +1,177 @@
+#!/usr/bin/env node
+// Runs Node's own test files (third_party/node/test, see tools/fetch_node_tests.sh) against bode.
+//
+//   node tools/nodetest.mjs [names...] [--jobs N] [--timeout MS] [--bin ./bode] [--verbose]
+//                           [--save] [--compare] [--failures] [--shard I/N] [--out FILE] [--merge FILE...] [--rerun FILE]
+//
+// --rerun runs only the tests that failed in FILE (written by --out) and updates it.
+//
+// A name is a suite ("es-module"), a file, or the start of a test name after "test-" ("fs-read").
+// Default: the parallel, sequential and es-module suites.
+//
+// A test passes when it exits with code 0. Two kinds are not counted as passing:
+//   skipped by us      it tests Node's private internals rather than its behaviour (see `notApplicable`)
+//   skipped by itself  it printed "1..0 # Skipped", for example because the build has no OpenSSL
+// Tests of modules bode does not have yet count as failures.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
+const TEST = path.join(NODE_DIR, 'test');
+const OUT_DIR = path.join(ROOT, 'tests/node');
+const SUITES = ['parallel', 'sequential', 'es-module'];
+
+const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
+const argv = process.argv.slice(2);
+for (let i = 0; i < argv.length; i++) {
+  const a = argv[i];
+  if (a === '--jobs' || a === '-j') o.jobs = +argv[++i];
+  else if (a === '--timeout') o.timeout = +argv[++i];
+  else if (a === '--bin') o.bin = path.resolve(argv[++i]);
+  else if (a === '--shard') o.shard = argv[++i].split('/').map(Number);
+  else if (a === '--rerun') o.rerun = path.resolve(argv[++i]);
+  else if (a === '--out') o.out = path.resolve(argv[++i]);
+  else if (a === '--merge') { while (argv[i + 1] && !argv[i + 1].startsWith('--')) o.merge.push(path.resolve(argv[++i])); }
+  else if (['--save', '--compare', '--failures', '--verbose'].includes(a)) o[a.slice(2)] = true;
+  else if (a.startsWith('-')) { console.error(`unknown option ${a}`); process.exit(2); }
+  else o.names.push(a.replace(/^(third_party\/node\/)?test\//, ''));
+}
+
+function collect() {
+  const all = [];
+  for (const s of SUITES) for (const f of fs.readdirSync(path.join(TEST, s))) if (/^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
+  if (o.names.length === 0) return all.sort();
+  const picked = new Set();
+  for (const n of o.names) {
+    if (fs.existsSync(path.join(TEST, n)) && fs.statSync(path.join(TEST, n)).isFile()) { picked.add(n); continue; }
+    let hit = false;
+    for (const t of all) if (t.startsWith(`${n}/`) || t.split('/')[1].startsWith(`test-${n}`)) { picked.add(t); hit = true; }
+    if (!hit) { console.error(`no test matches ${n}`); process.exit(2); }
+  }
+  return [...picked].sort();
+}
+
+/** Why a test says nothing about Node's public behaviour, or null. */
+function notApplicable(src, flags) {
+  if (flags.some((f) => /^--expose[-_]internals$/.test(f)) || /require\(['"]internal\/(?!test\/binding)/.test(src) && /expose[-_]internals/.test(src)) return 'uses Node internals';
+  if (/\binternalBinding\(/.test(src)) return 'uses Node internals';
+  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|trace-event|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]/.test(src)) return 'inspector, sqlite, quic, ffi, wasi';
+  return null;
+}
+
+const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
+const MEM = process.env.BODE_TEST_MEM || 2000000000;
+const running = new Set();
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
+function killGroup(child) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
+
+function parse(file) {
+  const src = fs.readFileSync(path.join(TEST, file), 'utf8');
+  const flags = (/\/\/\s+Flags:(.*)/.exec(src)?.[1] ?? '').trim().split(/\s+/).filter(Boolean);
+  const env = Object.fromEntries((/\/\/\s+Env:(.*)/.exec(src)?.[1] ?? '').trim().split(/\s+/).filter(Boolean).map((e) => e.split('=')));
+  return { flags, env, na: notApplicable(src, flags) };
+}
+
+function run(file, slot) {
+  const { flags, env, na } = parse(file);
+  if (na) return Promise.resolve({ file, status: 'na', why: na });
+  return new Promise((resolve) => {
+    const args = [...flags, path.join(TEST, file)];
+    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, o.bin, ...args]] : [o.bin, args];
+    const start = Date.now();
+    const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid}-${slot}`, TEST_THREAD_ID: `${slot}` };
+    delete base.NODE_OPTIONS;
+    delete base.NODE_PATH;
+    const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    running.add(child);
+    let out = '', err = '', timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, o.timeout);
+    child.stdout.on('data', (d) => { if (out.length < 65536) out += d; });
+    child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
+    child.on('exit', () => setTimeout(() => { killGroup(child); child.stdout.destroy(); child.stderr.destroy(); }, 200).unref());
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      running.delete(child);
+      killGroup(child);
+      const ms = Date.now() - start;
+      if (timedOut) return resolve({ file, status: 'fail', why: 'timeout', ms });
+      if (signal) return resolve({ file, status: 'fail', why: `killed by ${signal}`, ms });
+      if (code === 0) return resolve({ file, status: /^1\.\.0 # Skipped/m.test(out) ? 'selfskip' : 'pass', ms });
+      resolve({ file, status: 'fail', why: reason(out, err) || `exit ${code}`, ms, output: o.verbose ? out + err : undefined });
+    });
+  });
+}
+
+/** The most telling line of a failing test's output. */
+function reason(out, err) {
+  const lines = (err + out).split('\n');
+  const i = lines.findIndex((l) => /^(Uncaught )?(\w*Error\b.*|\[?\w*(Error|Exception).*\]?:.*|\S*: bad option.*|Mismatched .*)/.test(l));
+  let l = i >= 0 ? lines[i] : lines.find((x) => x.trim()) ?? '';
+  if (/^AssertionError/.test(l) && /:$/.test(l)) l += ' ' + lines.slice(i + 1, i + 6).filter((x) => x.trim()).join(' | ');
+  return l.length > 220 ? `${l.slice(0, 220)}…` : l;
+}
+
+let results = [];
+if (o.merge.length > 0) {
+  for (const f of o.merge) results.push(...JSON.parse(fs.readFileSync(f, 'utf8')));
+} else {
+  let tests = collect();
+  const earlier = o.rerun ? new Map(JSON.parse(fs.readFileSync(o.rerun, 'utf8')).map((r) => [r.file, r])) : null;
+  if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
+  if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
+  let next = 0;
+  await Promise.all(Array.from({ length: o.jobs }, async (_, slot) => {
+    while (next < tests.length) results.push(await run(tests[next++], slot + 1));
+  }));
+  if (earlier) {
+    const gained = results.filter((r) => r.status === 'pass').length;
+    console.log(`${gained} of ${results.length} failures now pass`);
+    for (const r of results) earlier.set(r.file, r);
+    fs.writeFileSync(o.rerun, JSON.stringify([...earlier.values()]));
+  }
+}
+results.sort((a, b) => (a.file < b.file ? -1 : 1));
+if (o.out) fs.writeFileSync(o.out, JSON.stringify(results));
+
+const by = (s) => results.filter((r) => r.status === s);
+if (o.failures || o.verbose) for (const r of by('fail')) console.log(`${r.file}: ${r.why}${r.output ? `\n${r.output}` : ''}`);
+const pass = by('pass'), fail = by('fail');
+console.log(`${pass.length} / ${pass.length + fail.length} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
+
+const passingFile = path.join(OUT_DIR, 'passing.txt');
+if (o.compare && fs.existsSync(passingFile)) {
+  const status = new Map(results.map((r) => [r.file, r]));
+  const lost = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && status.has(f) && status.get(f).status === 'fail');
+  console.log(lost.length === 0 ? 'no regressions' : `${lost.length} regressions:`);
+  for (const f of lost) console.log(`  ${f}: ${status.get(f).why}`);
+  if (lost.length > 0) process.exitCode = 1;
+}
+if (o.save) {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  fs.writeFileSync(passingFile, pass.map((r) => r.file).join('\n') + '\n');
+  const groups = new Map();
+  for (const r of results) {
+    const g = r.file.startsWith('parallel/') || r.file.startsWith('sequential/') ? r.file.split('/')[1].split(/[-.]/)[1] : r.file.split('/')[0];
+    const e = groups.get(g) ?? { pass: 0, fail: 0, selfskip: 0, na: 0 };
+    e[r.status]++;
+    groups.set(g, e);
+  }
+  const rows = [...groups].filter(([, e]) => e.pass + e.fail >= 5).sort((a, b) => b[1].pass + b[1].fail - a[1].pass - a[1].fail)
+    .map(([g, e]) => `| ${g} | ${e.pass} | ${e.pass + e.fail} | ${e.selfskip} | ${e.na} |`);
+  fs.writeFileSync(path.join(OUT_DIR, 'summary.md'), `# Node's own tests
+
+Suites: ${SUITES.join(', ')} of Node v26.15.1. Written by \`tools/nodetest.mjs --save\`.
+
+**${pass.length} / ${pass.length + fail.length} passed.** ${by('selfskip').length} tests skipped themselves (mostly for lack of OpenSSL or Intl) and ${by('na').length} test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+
+| Area | Passed | Run | Skipped themselves | Not applicable |
+| --- | ---: | ---: | ---: | ---: |
+${rows.join('\n')}
+`);
+}
+process.exit();

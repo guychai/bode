@@ -9,13 +9,15 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
     let defs: Vec<(str, u32)> = [
         ("open", 0), ("close", 1), ("read", 2), ("write", 3), ("stat", 4), ("pathop", 5), ("path2", 6), ("fdop", 7),
         ("readlink", 8), ("readdir", 9), ("utimes", 10), ("readFileText", 11), ("cwd", 12),
+        ("nonblock", 13), ("watchSignal", 14), ("unwatchSignal", 15), ("statfs", 16), ("priority", 17), ("inotify", 18), ("sock", 19),
         ("argv", 20), ("getenv", 21), ("envKeys", 22), ("ids", 23), ("umask", 24), ("kill", 25), ("exit", 26),
         ("hrtime", 27), ("now", 28), ("uname", 29), ("sysinfo", 30), ("rusage", 31), ("isatty", 32), ("poll", 33), ("rawDebug", 34),
+        ("spawn", 35), ("waitpid", 36), ("pidfd", 37), ("socketpair", 38), ("shutdown", 39),
         ("takeRejections", 40), ("runMicrotasks", 41), ("enqueueMicrotask", 42), ("promiseDetails", 43), ("proxyDetails", 44),
         ("previewEntries", 45), ("kindOf", 46), ("functionInfo", 47), ("callSites", 48), ("gc", 49), ("constructorName", 50),
         ("compileFunction", 60), ("runScript", 61), ("setHooks", 62), ("newSourceModule", 63), ("newSyntheticModule", 64),
         ("setSyntheticExport", 65), ("runModule", 66), ("moduleNamespace", 67), ("compileBuiltin", 68), ("builtinNames", 69),
-        ("moduleStatus", 70),
+        ("moduleStatus", 70), ("parseModule", 71),
         ("decode", 80), ("encodeInto", 81), ("byteLength", 82), ("encode", 83), ("compare", 84), ("indexOf", 85), ("isUtf8", 86),
         ("detach", 87),
     ]
@@ -60,6 +62,13 @@ priv fn Vm.bytes_arg(vm: Vm, v: Value) -> Vec<u8> {
     if v is .Str(s) { return std.bytes.of_str(vm.str_to_utf8(s)) }
     if vm.view_span(v) is .Some((slot, off, len)) { return vm.bufs.data[slot.to_u64()].slice(off, off + len) }
     []
+}
+
+priv fn Vm.bytes_list(vm: Vm, v: Value) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .Obj(o) = v else { return out }
+    for i in 0..vm.array_len(o).to_u64() { out.push(vm.bytes_arg(vm.dense_get(o, i))) }
+    out
 }
 
 /// An ArrayBuffer holding `bytes`.
@@ -210,7 +219,69 @@ priv fn Vm.sys_fs(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io 
             if !sys_getcwd(mut buf) { return vm.num(-2) }
             vm.str_value(c_field(buf.view_of()))
         },
+        13 => vm.num(sys_nonblock(i0.to_i32(), vm.to_boolean(a1))),
+        14 => vm.num(sys_watch_signal(i0.to_i32())),
+        15 => { sys_unwatch_signal(i0.to_i32(), i1.to_i32()); .Undef },
+        // statfs(path): [type, bsize, blocks, bfree, bavail, files, ffree]
+        16 => {
+            let w = Words32 { w: [0; 32] }
+            let r = sys_statfs(vm.bytes_arg(a0).view_of(), mut w)
+            if r < 0 { return vm.num(r) }
+            let out: Vec<f64> = []
+            for i in 0..7u64 { out.push(w.w[i].to_f64()) }
+            vm.num_array(out)
+        },
+        // priority(pid[, value])
+        17 => if a1 is .Undef { vm.num(sys_getpriority(i0.to_u32())) } else { vm.num(sys_setpriority(i0.to_u32(), i1.to_i32())) },
+        // inotify() opens an instance; inotify(fd, path, mask) adds a watch; inotify(fd, wd) removes one
+        18 => {
+            if a0 is .Undef { return vm.num(sys_inotify_init()) }
+            if a1 is .Num(_) { return vm.num(sys_inotify_rm(i0.to_i32(), i1.to_i32())) }
+            vm.num(sys_inotify_add(i0.to_i32(), vm.bytes_arg(a1).view_of(), i2.to_u32()))
+        },
+        // sock(op, ...): see lib/internal/stream_handle.js for the operations
+        19 => vm.sys_sock(i0, base, argc),
         _ => .Undef,
+    }
+}
+
+priv fn Vm.sys_sock(mut vm: Vm, op: i64, base: u64, argc: u64) -> Value needs { Io } {
+    let fd = vm.int_arg(base, argc, 1).to_i32()
+    let a2 = vm.arg(base, argc, 2)
+    let i2 = vm.int_arg(base, argc, 2).to_i32()
+    let i3 = vm.int_arg(base, argc, 3).to_i32()
+    match op {
+        0 => vm.num(sys_socket(fd, i2, i3)),
+        1 => vm.num(sys_bind(fd, vm.bytes_arg(a2).view_of())),
+        2 => vm.num(sys_listen(fd, i2)),
+        // accept: [fd, address]
+        3 => {
+            let (r, addr) = sys_sock_addr(0, fd)
+            if r < 0 { return vm.num(r) }
+            let b = vm.buffer_from(move addr)
+            vm.handles.push(b)
+            .Obj(vm.new_array([.Num(r.to_f64()), b]))
+        },
+        4 => vm.num(sys_connect(fd, vm.bytes_arg(a2).view_of())),
+        5 | 6 => {
+            let (r, addr) = sys_sock_addr((op - 4).to_u8(), fd)
+            if r < 0 { return vm.num(r) }
+            vm.buffer_from(move addr)
+        },
+        7 => vm.num(sys_setsockopt(fd, i2, i3, vm.bytes_arg(vm.arg(base, argc, 4)).view_of())),
+        8 => vm.num(sys_getsockopt(fd, i2, i3)),
+        9 => vm.num(sys_sendto(fd, vm.bytes_arg(a2).view_of(), vm.bytes_arg(vm.arg(base, argc, 3)).view_of())),
+        // recvfrom(fd, view): [length, address]
+        _ => {
+            let .Some((slot, off, len)) = vm.view_span(a2) else { return vm.num(-22) }
+            let tmp: Vec<u8> = Vec.filled(len, 0u8)
+            let (r, addr) = sys_recvfrom(fd, mut tmp)
+            if r < 0 { return vm.num(r) }
+            vm.bufs.data[slot.to_u64()].copy_from_slice(off, tmp.view_of(), 0, r.to_u64())
+            let b = vm.buffer_from(move addr)
+            vm.handles.push(b)
+            .Obj(vm.new_array([.Num(r.to_f64()), b]))
+        },
     }
 }
 
@@ -315,6 +386,34 @@ priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs 
             vm.num_array(out)
         },
         34 => { let s = vm.to_string(a0)?; vm.write_err(vm.str_to_utf8(s)); .Undef },
+        // spawn(file, argv, env, cwd, fds, detached): pid or errno
+        35 => {
+            let fds: Vec<i32> = []
+            if vm.arg(base, argc, 4) is .Obj(o) {
+                for i in 0..vm.array_len(o).to_u64() { fds.push(if vm.dense_get(o, i) is .Num(n) { n.to_i32() } else { -1 }) }
+            }
+            let r = SpawnRequest {
+                file: vm.bytes_arg(a0), argv: vm.bytes_list(vm.arg(base, argc, 1)), envp: vm.bytes_list(vm.arg(base, argc, 2)),
+                cwd: vm.bytes_arg(vm.arg(base, argc, 3)), fds, detached: vm.to_boolean(vm.arg(base, argc, 5)),
+            }
+            vm.flush_out()
+            vm.num(sys_spawn(r))
+        },
+        // waitpid(pid, nohang): undefined while it runs, [exit code, signal], or errno
+        36 => {
+            let (r, st) = sys_waitpid(i0.to_i32(), vm.to_boolean(vm.arg(base, argc, 1)))
+            if r < 0 { return vm.num(r) }
+            if r == 0 { return .Undef }
+            let sig = st & 127
+            vm.num_array([if sig == 0 { ((st >> 8) & 255).to_f64() } else { 0.0 }, sig.to_f64()])
+        },
+        37 => vm.num(sys_pidfd(i0.to_i32())),
+        38 => {
+            let (x, y) = sys_socketpair()
+            if x < 0 { return vm.num(x) }
+            vm.num_array([x.to_f64(), y.to_f64()])
+        },
+        39 => vm.num(sys_shutdown(i0.to_i32(), i1.to_i32())),
         _ => .Undef,
     }
 }
@@ -597,6 +696,11 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             let (st, he, er, tla) = (m.status, m.has_error, m.error, m.code.has_tla)
             .Obj(vm.new_array([.Num(st.to_f64()), .Bool(he), er, .Bool(tla)]))
         },
+        // parseModule(source): whether the text parses as an ES module
+        71 => {
+            let r = try parse_program(vm.source_arg(a0), true, true)
+            .Bool(r is .Ok(_))
+        },
         _ => .Undef,
     }
 }
@@ -609,6 +713,7 @@ priv fn Vm.source_arg(vm: Vm, v: Value) -> Vec<u8> {
 /// Runs `bode [options] [script] [args]` as Node: the JavaScript bootstrap takes over.
 pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
     vm.node.on = true
+    sys_ignore_sigpipe()
     let r = try {
         let sys = vm.install_sys()
         vm.handles.push(.Obj(sys))
