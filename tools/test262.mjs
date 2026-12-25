@@ -5,7 +5,8 @@
 //                          [--save] [--compare] [--verbose] [--failures]
 //                          [--shard I/N] [--out FILE] [--merge FILE...]
 //
-// paths are relative to third_party/test262/test (default: built-ins language annexB).
+// paths are relative to third_party/test262/test (default: built-ins language annexB intl402).
+// intl402 runs in the whole runtime (tools/test262_host.js), the others in the bare engine.
 // --save     writes tests/test262/passing.txt and tests/test262/summary.md
 // --compare  reports tests that passed in tests/test262/passing.txt but fail now
 // --shard    runs every Nth test; with --out, shards can run side by side and then be combined:
@@ -36,6 +37,10 @@ const SKIP_FEATURES = new Set([
   "upsert", "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
 ]);
 
+// What intl402 is about.
+const INTL_FEATURES = new Set(["Intl", "Intl.Locale-info", "Intl.DurationFormat", "canonical-tz"]);
+const HOST = path.join(ROOT, "tools/test262_host.js");
+
 function parseArgs(argv) {
   const o = { paths: [], shard: null, out: null, merge: [], jobs: os.cpus().length, timeout: 10000, bin: path.join(ROOT, "bode"),
     save: false, compare: false, verbose: false, failures: false };
@@ -53,7 +58,7 @@ function parseArgs(argv) {
     else if (a === "--merge") { while (argv[i + 1] && !argv[i + 1].startsWith("--")) o.merge.push(path.resolve(argv[++i])); }
     else o.paths.push(a.replace(/^third_party\/test262\/test\//, "").replace(/^test\//, ""));
   }
-  if (o.paths.length === 0) o.paths = ["built-ins", "language", "annexB"];
+  if (o.paths.length === 0) o.paths = ["built-ins", "language", "annexB", "intl402"];
   return o;
 }
 
@@ -106,7 +111,8 @@ function runOne(bin, file, args, timeout) {
   return new Promise(resolve => {
     // Cap each test's address space so a runaway test can't exhaust the machine's memory.
     const cmd = PRLIMIT ? PRLIMIT : bin;
-    const argv = PRLIMIT ? [`--as=${MEM_LIMIT}`, bin, "--engine", ...args, file] : ["--engine", ...args, file];
+    const own = args[0] === HOST ? [HOST, file] : ["--engine", ...args, file];
+    const argv = PRLIMIT ? [`--as=${MEM_LIMIT}`, bin, ...own] : own;
     const child = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "", done = false;
     const timer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, timeout);
@@ -170,7 +176,8 @@ async function main() {
       const rel = files[next++];
       const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
       const meta = parseMeta(src);
-      const skipped = meta.features.find(f => SKIP_FEATURES.has(f)) ||
+      const intl = rel.startsWith("intl402/");
+      const skipped = (rel.startsWith("intl402/Temporal/") ? "Temporal" : undefined) || meta.features.find(f => SKIP_FEATURES.has(f) && !(intl && INTL_FEATURES.has(f))) ||
         // these start other agents, or need a main thread that may not block
         (src.includes("$262.agent") || meta.flags.includes("CanBlockIsFalse") ? "agents" : undefined);
       if (skipped) { results.set(rel, { status: "skip", why: skipped }); finished++; continue; }
@@ -202,7 +209,7 @@ async function main() {
         } else {
           fs.writeFileSync(file, (strict ? '"use strict";\n' : "") + prelude + src);
           // Scripts using import() resolve specifiers against the test's real path.
-          r = await runOne(o.bin, file, src.includes("import") ? ["--script-path", orig] : [], o.timeout);
+          r = await runOne(o.bin, file, intl ? [HOST] : src.includes("import") ? ["--script-path", orig] : [], o.timeout);
         }
         const v = judge(meta, r);
         if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }

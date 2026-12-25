@@ -292,6 +292,31 @@ In `lib/internal`, on top of the records above:
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
 
+## Intl
+
+`Intl` and the locale-dependent methods of `Number`, `BigInt`, `Date`, `String` and arrays are written in JavaScript, in
+`lib/internal/intl/`; the bare engine (`--engine`) has none of it. `index.js` puts them into a global object: the
+`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` get
+the classes of the main realm.
+
+- **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
+  parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
+  in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
+  variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
+  files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+- **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
+  Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
+- **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
+  `zones.js` reads the system's zoneinfo files, and knows old names of zones where the system has only the new ones; so
+  that `Date` agrees, `TZ` is given to libc under the name that exists. Only the Gregorian calendar is there.
+- **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
+  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
+  dictionaries that split Chinese, Japanese and Thai into words.
+- `Date.prototype.toString` names the local zone from a table in the engine; for zones that are not in it, and if the
+  environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
+
+`node tools/test262.mjs intl402` runs the tests in the whole runtime, through `tools/test262_host.js`.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
