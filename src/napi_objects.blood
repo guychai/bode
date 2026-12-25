@@ -1,0 +1,453 @@
+/// Node-API: properties, functions and classes, wraps, externals and references.
+namespace bode
+
+/// The native id of every function an addon made; what it calls is in its `data`, an External.
+pub const N_NAPI_CALL: u32 = 3459
+
+// What a Kind.External is, in its `b` when it belongs to a function.
+priv const EXT_FUNCTION: u64 = 0
+priv const EXT_CLASS: u64 = 1
+/// A method that wants an instance of the class in its `elems`.
+priv const EXT_METHOD: u64 = 2
+
+// napi_property_attributes
+priv const NP_WRITABLE: u32 = 1
+priv const NP_ENUMERABLE: u32 = 2
+priv const NP_CONFIGURABLE: u32 = 4
+priv const NP_STATIC: u32 = 1024
+
+/// napi_property_descriptor
+@derive(Copy)
+priv struct Property { name: PropKey, name_value: Value, method: u64, getter: u64, setter: u64, value: u64, flags: u32, data: u64 }
+
+priv fn Vm.napi_property(mut vm: Vm, at: u64) -> Property needs { Io } fails { Bad } {
+    let name: Value = .Undef
+    if peek64(at) != 0 { name = .Str(vm.intern(units_at(peek64(at), NAPI_AUTO_LENGTH, TEXT_UTF8))) }
+    else {
+        name = vm.napi_value(peek64(at + 8))?
+        if !(name is .Str(_) | .Sym(_)) { fail Bad { status: NS_NAME_EXPECTED } }
+    }
+    let key: PropKey = match name { .Str(s) => vm.key_of_str(s), .Sym(s) => .Sym(s), _ => .Idx(0) }
+    Property { name: key, name_value: name, method: peek64(at + 16), getter: peek64(at + 24), setter: peek64(at + 32), value: peek64(at + 40), flags: peek32(at + 48), data: peek64(at + 56) }
+}
+
+/// Property flags of ours; accessors are never writable.
+priv fn Property.our_flags(p: Property) -> u8 { ((p.flags & 7).to_u8()) }
+
+/// A function that calls `cb`.
+priv fn Vm.napi_new_function(mut vm: Vm, cb: u64, data: u64, name: Value, role: u64) -> u32 {
+    let ext = vm.alloc(Kind.External { ptr: data, a: cb, b: role, env: vm.node.napi.env, tagged: false }, .Null, CLASS_OBJECT)
+    let f = vm.alloc(Kind.Native { id: N_NAPI_CALL, realm: vm.realm, ctor: true, data: .Obj(ext) }, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+    vm.push_prop(f, Prop { key: .Atom(A_LENGTH), value: .Num(0.0), setter: NONE, flags: F_CONFIGURABLE })
+    vm.push_prop(f, Prop { key: .Atom(A_NAME), value: name, setter: NONE, flags: F_CONFIGURABLE })
+    let p = vm.new_plain_proto()
+    if role != EXT_CLASS { vm.push_prop(p, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(f), setter: NONE, flags: F_HIDDEN }) }
+    vm.push_prop(f, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(p), setter: NONE, flags: F_WRITABLE })
+    f
+}
+
+/// The getter or setter of a property, undefined for none.
+priv fn Vm.napi_accessor(mut vm: Vm, cb: u64, data: u64) -> Value { if cb == 0 { .Undef } else { .Obj(vm.napi_new_function(cb, data, .Str(A_EMPTY), EXT_FUNCTION)) } }
+
+priv fn Vm.napi_define(mut vm: Vm, o: u32, p: Property) needs { Io } fails { Bad, Throw } {
+    if p.getter != 0 || p.setter != 0 {
+        let d = Desc { enumerable: p.flags & NP_ENUMERABLE != 0, configurable: p.flags & NP_CONFIGURABLE != 0, has_enumerable: true, has_configurable: true }
+        if p.getter != 0 { d.get = vm.napi_accessor(p.getter, p.data); d.has_get = true; let _ = vm.napi_handle(d.get) }
+        if p.setter != 0 { d.set = vm.napi_accessor(p.setter, p.data); d.has_set = true; let _ = vm.napi_handle(d.set) }
+        if !vm.define_own(o, p.name, d)? { fail Bad { status: NS_INVALID_ARG } }
+        return
+    }
+    if p.method != 0 {
+        let f = vm.napi_new_function(p.method, p.data, .Str(A_EMPTY), EXT_FUNCTION)
+        let _ = vm.napi_handle(.Obj(f))
+        if !vm.define_own(o, p.name, data_desc(.Obj(f), p.our_flags()))? { fail Bad { status: NS_GENERIC_FAILURE } }
+        return
+    }
+    let v = vm.napi_value(p.value)?
+    if !vm.define_own(o, p.name, data_desc(v, p.our_flags()))? { fail Bad { status: NS_INVALID_ARG } }
+}
+
+/// napi_define_class(env, name, length, constructor, data, count, properties, result)
+priv fn Vm.napi_define_class(mut vm: Vm, a: NapiArgs) needs { Io } fails { Bad, Throw } {
+    napi_given(a.at(7))?
+    napi_given(a.at(3))?
+    let count = a.at(5)
+    if count > 0 { napi_given(a.at(6))? }
+    let name = vm.napi_text(a.at(1), a.at(2))?
+    let c = vm.napi_new_function(a.at(3), a.at(4), name, EXT_CLASS)
+    poke64(a.at(7), vm.napi_handle(.Obj(c)))
+    let .Obj(proto) = vm.own_data_at(c, .Atom(A_PROTOTYPE)) else { return }
+    for i in 0..count {
+        let p = vm.napi_property(a.at(6) + i * 64)?
+        if p.flags & NP_STATIC != 0 { continue }
+        if p.getter != 0 || p.setter != 0 {
+            let g = vm.napi_accessor(p.getter, p.data)
+            let s = vm.napi_accessor(p.setter, p.data)
+            vm.put_accessor(proto, p.name, g, s, p.our_flags() & ~F_WRITABLE)
+        } else if p.method != 0 {
+            let f = vm.napi_new_function(p.method, p.data, p.name_value, EXT_METHOD)
+            if vm.native_data(f) is .Obj(ext) { vm.objs[ext.to_u64()].elems.push(.Obj(c)) }
+            vm.put(proto, p.name, .Obj(f), p.our_flags())
+        } else { vm.put(proto, p.name, vm.napi_value(p.value)?, p.our_flags()) }
+    }
+    vm.push_prop(proto, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(c), setter: NONE, flags: F_HIDDEN })
+    for i in 0..count {
+        let p = vm.napi_property(a.at(6) + i * 64)?
+        if p.flags & NP_STATIC != 0 { vm.napi_define(c, p)? }
+    }
+}
+
+/// JavaScript calls a function of an addon.
+pub fn Vm.napi_callback(mut vm: Vm, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let .Obj(eo) = vm.native_data(f) else { return .Undef }
+    let .External { ptr, a: cb, b: role, env, .. } = vm.objs[eo.to_u64()].kind else { return .Undef }
+    if vm.node.napi.now.len() > 0 { vm.napi_run_now() }
+    let recv = this
+    let making = !(nt is .Undef)
+    if making {
+        let p = vm.get_prototype_from_ctor(nt, I_OBJECT_PROTO)?
+        let o = vm.new_plain(p)
+        recv = .Obj(o)
+        if role == EXT_CLASS { vm.push_prop(o, Prop { key: .Sym(vm.node.napi.sym_class), value: .Obj(f), setter: NONE, flags: F_HIDDEN }) }
+    } else if this.is_nullish() { recv = .Obj(vm.global) }
+    else if !(this is .Obj(_)) { recv = .Obj(vm.to_object(this)?) }
+    if role == EXT_METHOD {
+        let class = vm.objs[eo.to_u64()].elems[0]
+        let made_by = if recv is .Obj(o) { vm.own_data_at(o, .Sym(vm.node.napi.sym_class)) } else { Value.Undef }
+        if !(made_by is .Obj(x) && class is .Obj(y) && x == y) { fail vm.throw_type("Illegal invocation") }
+    }
+    vm.node.napi.calls.push(NapiCallInfo { base, argc, this: recv, new_target: nt, data: ptr })
+    let info = vm.node.napi.calls.len() * 8
+    let r = try vm.napi_into(env, cb, info, 0, 0)
+    vm.node.napi.calls.truncate(vm.node.napi.calls.len() - 1)
+    let v = r?
+    if making && !(v is .Obj(_)) { recv } else { v }
+}
+
+priv fn Vm.napi_private(vm: Vm, o: u32, sym: u32) -> Value { vm.own_data_at(o, .Sym(sym)) }
+
+priv fn Vm.napi_wrapped(vm: Vm, o: u32) -> u32 fails { Bad } {
+    let .Num(n) = vm.napi_private(o, vm.node.napi.sym_wrap) else { fail Bad { status: NS_INVALID_ARG } }
+    vm.napi_ref_of(n.to_u64())?
+}
+
+/// The keys V8 collects: of the object, then of its prototypes, filtered.
+priv fn Vm.napi_names(mut vm: Vm, start: u32, own: bool, filter: u32, numbers: bool) -> Value needs { Io } fails { Throw } {
+    let mark = vm.handles.len()
+    let seen: Set<PropKey> = Set.new()
+    let indexes: Vec<Value> = []
+    let names: Vec<Value> = []
+    let cur = start
+    loop {
+        vm.handles.push(.Obj(cur))
+        for k in vm.own_property_keys(cur)? {
+            if k is .Sym(_) { if filter & 16 != 0 { continue } } else if filter & 8 != 0 { continue }
+            if seen.contains(k) { continue }
+            if filter & 7 != 0 {
+                let d = vm.get_own_property(cur, k)?
+                let .Some(x) = d else { continue }
+                // a property that is not enumerable hides those behind it
+                if filter & 2 != 0 && !x.enumerable { seen.insert(k); continue }
+                if filter & 1 != 0 && x.is_data() && !x.writable { continue }
+                if filter & 4 != 0 && !x.configurable { continue }
+            }
+            seen.insert(k)
+            let v = if numbers && k is .Idx(i) { Value.Num(i.to_f64()) } else { vm.key_to_value(k) }
+            vm.handles.push(v)
+            if k is .Idx(_) { indexes.push(v) } else { names.push(v) }
+        }
+        if own { break }
+        let .Obj(p) = vm.get_proto(cur)? else { break }
+        cur = p
+    }
+    for v in names { indexes.push(v) }
+    let r = vm.new_array(move indexes)
+    vm.handles.truncate(mark)
+    .Obj(r)
+}
+
+/// `argc` napi_values at an address.
+pub fn Vm.napi_arguments(vm: Vm, at: u64, argc: u64) -> Vec<Value> needs { Io } fails { Bad } {
+    let args: Vec<Value> = Vec.with_capacity(std.num.min(argc, 1024))
+    for i in 0..argc { args.push(vm.napi_value(peek64(at + i * 8))?) }
+    args
+}
+
+priv fn yes(at: u64, b: bool) needs { Io } { poke8(at, if b { 1 } else { 0 }) }
+
+pub fn Vm.napi_objects(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad, Throw } {
+    match id {
+        // node_api_create_object_with_properties(env, prototype, names, values, count, result)
+        70 => {
+            napi_given(a.at(5))?
+            let n = a.at(4)
+            if n > 0 { napi_given(a.at(2))?; napi_given(a.at(3))? }
+            let proto = if a.at(1) == 0 { Value.Null } else { vm.napi_value(a.at(1))? }
+            let keys: Vec<PropKey> = []
+            for i in 0..n {
+                match vm.napi_value(peek64(a.at(2) + i * 8))? { .Str(s) => keys.push(vm.key_of_str(s)), .Sym(s) => keys.push(.Sym(s)), _ => fail Bad { status: NS_NAME_EXPECTED } }
+            }
+            let values = vm.napi_arguments(a.at(3), n)?
+            if !(proto is .Obj(_) | .Null) { fail Bad { status: NS_INVALID_ARG } }
+            let o = vm.new_plain(proto)
+            for i in 0..n { vm.put(o, keys[i], values[i], F_DEFAULT) }
+            vm.napi_put(a.at(5), .Obj(o))
+        },
+        71 => {
+            napi_given(a.at(2))?
+            let o = vm.napi_object(a.at(1))?
+            let p = vm.napi_value(a.at(2))?
+            if !(p is .Obj(_) | .Null) || !vm.set_proto(o, p)? { fail Bad { status: NS_GENERIC_FAILURE } }
+        },
+        72 => { napi_given(a.at(2))?; let o = vm.napi_object(a.at(1))?; let p = vm.get_proto(o)?; vm.napi_put(a.at(2), p) },
+        73 => { napi_given(a.at(2))?; let o = vm.napi_object(a.at(1))?; let r = vm.napi_names(o, false, 18, false)?; vm.napi_put(a.at(2), r) },
+        // napi_get_all_property_names(env, object, mode, filter, conversion, result)
+        74 => {
+            napi_given(a.at(5))?
+            let o = vm.napi_object(a.at(1))?
+            if a.uint32(2) > 1 || a.uint32(4) > 1 { fail Bad { status: NS_INVALID_ARG } }
+            let r = vm.napi_names(o, a.uint32(2) == 1, a.uint32(3), a.uint32(4) == 0)?
+            vm.napi_put(a.at(5), r)
+        },
+        // by key: set, has, get, delete, has own
+        75 => {
+            napi_given(a.at(2))?
+            napi_given(a.at(3))?
+            let o = vm.napi_object(a.at(1))?
+            let k = vm.napi_value(a.at(2))?
+            let v = vm.napi_value(a.at(3))?
+            let key = vm.to_property_key(k)?
+            let _ = vm.set(o, key, v)?
+        },
+        76 => { napi_given(a.at(3))?; napi_given(a.at(2))?; let o = vm.napi_object(a.at(1))?; let k = vm.napi_value(a.at(2))?; let key = vm.to_property_key(k)?; yes(a.at(3), vm.has_property(o, key)?) },
+        77 => { napi_given(a.at(2))?; napi_given(a.at(3))?; let k = vm.napi_value(a.at(2))?; let o = vm.napi_object(a.at(1))?; let key = vm.to_property_key(k)?; let v = vm.get(o, key)?; vm.napi_put(a.at(3), v) },
+        78 => {
+            napi_given(a.at(2))?
+            let k = vm.napi_value(a.at(2))?
+            let o = vm.napi_object(a.at(1))?
+            let key = vm.to_property_key(k)?
+            let done = vm.delete_prop(o, key)?
+            if a.at(3) != 0 { yes(a.at(3), done) }
+        },
+        79 => {
+            napi_given(a.at(2))?
+            napi_given(a.at(3))?
+            let o = vm.napi_object(a.at(1))?
+            let k = vm.napi_value(a.at(2))?
+            if !(k is .Str(_) | .Sym(_)) { fail Bad { status: NS_NAME_EXPECTED } }
+            let key = vm.to_property_key(k)?
+            yes(a.at(3), vm.has_own(o, key)?)
+        },
+        // by name: set, has, get
+        80 => { napi_given(a.at(3))?; let o = vm.napi_object(a.at(1))?; let k = vm.napi_key(a.at(2))?; let v = vm.napi_value(a.at(3))?; let _ = vm.set(o, k, v)? },
+        81 => { napi_given(a.at(3))?; let o = vm.napi_object(a.at(1))?; let k = vm.napi_key(a.at(2))?; yes(a.at(3), vm.has_property(o, k)?) },
+        82 => { napi_given(a.at(3))?; let k = vm.napi_key(a.at(2))?; let o = vm.napi_object(a.at(1))?; let v = vm.get(o, k)?; vm.napi_put(a.at(3), v) },
+        // by index: set, has, get, delete
+        83 | 84 | 85 | 86 => {
+            if id != 86 { napi_given(a.at(3))? }
+            let o = vm.napi_object(a.at(1))?
+            let i = a.uint32(2)
+            // the largest number is not an index but a name
+            let key: PropKey = if i == NONE { vm.key_of_atom(vm.intern_str("4294967295")) } else { .Idx(i) }
+            match id {
+                83 => { let v = vm.napi_value(a.at(3))?; let _ = vm.set(o, key, v)? },
+                84 => yes(a.at(3), vm.has_property(o, key)?),
+                85 => { let v = vm.get(o, key)?; vm.napi_put(a.at(3), v) },
+                _ => { let done = vm.delete_prop(o, key)?; if a.at(3) != 0 { yes(a.at(3), done) } },
+            }
+        },
+        // napi_define_properties(env, object, count, properties)
+        87 => {
+            if a.at(2) > 0 { napi_given(a.at(3))? }
+            let o = vm.napi_object(a.at(1))?
+            for i in 0..a.at(2) { let p = vm.napi_property(a.at(3) + i * 64)?; vm.napi_define(o, p)? }
+        },
+        88 | 89 => { let o = vm.napi_object(a.at(1))?; if !vm.set_integrity(o, id == 88)? { fail Bad { status: NS_GENERIC_FAILURE } } },
+        90 => { let v = vm.napi_value(a.at(1))?; napi_given(a.at(2))?; yes(a.at(2), v is .Obj(o) && vm.is_array(o)) },
+        91 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            if v is .Obj(o) { if vm.is_array(o) { poke32(a.at(2), vm.array_len(o)); return } }
+            fail Bad { status: NS_ARRAY_EXPECTED }
+        },
+        // napi_create_function(env, name, length, cb, data, result)
+        92 => {
+            napi_given(a.at(5))?
+            napi_given(a.at(3))?
+            let name = if a.at(1) == 0 { Value.Str(A_EMPTY) } else { vm.napi_text(a.at(1), a.at(2))? }
+            let f = vm.napi_new_function(a.at(3), a.at(4), name, EXT_FUNCTION)
+            vm.napi_put(a.at(5), .Obj(f))
+        },
+        93 => vm.napi_define_class(a)?,
+        // napi_call_function(env, this, function, argc, argv, result)
+        94 => {
+            napi_given(a.at(1))?
+            if a.at(3) > 0 { napi_given(a.at(4))? }
+            let this = vm.napi_value(a.at(1))?
+            let f = vm.napi_function(a.at(2))?
+            let args = vm.napi_arguments(a.at(4), a.at(3))?
+            let v = vm.call(f, this, args)?
+            if a.at(5) != 0 { vm.napi_put(a.at(5), v) }
+        },
+        // napi_new_instance(env, constructor, argc, argv, result)
+        95 => {
+            napi_given(a.at(1))?
+            if a.at(2) > 0 { napi_given(a.at(3))? }
+            napi_given(a.at(4))?
+            let f = vm.napi_function(a.at(1))?
+            let args = vm.napi_arguments(a.at(3), a.at(2))?
+            let v = vm.construct(f, args, f)?
+            vm.napi_put(a.at(4), v)
+        },
+        96 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(3))?
+            yes(a.at(3), false)
+            let c = vm.napi_object(a.at(2))?
+            if !vm.is_callable(.Obj(c)) {
+                vm.napi_throw_code(I_TYPE_ERROR_PROTO, "ERR_NAPI_CONS_FUNCTION", "Constructor must be a function")
+                fail Bad { status: NS_FUNCTION_EXPECTED }
+            }
+            let r = try vm.instance_of(v, .Obj(c))
+            let .Ok(is) = r else { vm.napi_caught(); fail Bad { status: NS_GENERIC_FAILURE } }
+            yes(a.at(3), is)
+        },
+        // napi_get_cb_info(env, info, argc, argv, this, data)
+        97 => {
+            let i = a.at(1) / 8
+            if i == 0 || i > vm.node.napi.calls.len() { fail Bad { status: NS_INVALID_ARG } }
+            let c = vm.node.napi.calls[i - 1]
+            let (count, argv) = (a.at(2), a.at(3))
+            if argv != 0 {
+                napi_given(count)?
+                for k in 0..peek64(count) {
+                    let v = if k < c.argc { vm.stack[c.base + k] } else { Value.Undef }
+                    poke64(argv + k * 8, vm.napi_handle(v))
+                }
+            }
+            if count != 0 { poke64(count, c.argc) }
+            if a.at(4) != 0 { vm.napi_put(a.at(4), c.this) }
+            if a.at(5) != 0 { poke64(a.at(5), c.data) }
+        },
+        98 => {
+            let i = a.at(1) / 8
+            if i == 0 || i > vm.node.napi.calls.len() { fail Bad { status: NS_INVALID_ARG } }
+            napi_given(a.at(2))?
+            let nt = vm.node.napi.calls[i - 1].new_target
+            poke64(a.at(2), if nt is .Undef { 0 } else { vm.napi_handle(nt) })
+        },
+        // napi_wrap(env, object, native, finalize, hint, result)
+        99 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Obj(o) = v else { fail Bad { status: NS_INVALID_ARG } }
+            if !(vm.napi_private(o, vm.node.napi.sym_wrap) is .Undef) { fail Bad { status: NS_INVALID_ARG } }
+            if a.at(5) != 0 { napi_given(a.at(3))? }
+            let r = vm.napi_new_ref(vm.node.napi.env, v, 0, a.at(5) != 0, a.at(3), a.at(2), a.at(4))
+            let name = vm.napi_ref_name(r)
+            if a.at(5) != 0 { poke64(a.at(5), name) }
+            vm.push_prop(o, Prop { key: .Sym(vm.node.napi.sym_wrap), value: .Num(name.to_f64()), setter: NONE, flags: F_HIDDEN })
+        },
+        100 | 101 => {
+            let v = vm.napi_value(a.at(1))?
+            if id == 100 { napi_given(a.at(2))? }
+            let .Obj(o) = v else { fail Bad { status: NS_INVALID_ARG } }
+            let r = vm.napi_wrapped(o)?
+            if a.at(2) != 0 { poke64(a.at(2), vm.node.napi.refs[r.to_u64()].data) }
+            if id == 101 {
+                let at = vm.find_prop(o, .Sym(vm.node.napi.sym_wrap))
+                if at != NONE { vm.remove_prop(o, at) }
+                if vm.node.napi.refs[r.to_u64()].owned { vm.node.napi.refs[r.to_u64()].finalize = 0 } else { vm.napi_free_ref(r) }
+            }
+        },
+        // napi_create_external(env, data, finalize, hint, result)
+        102 => {
+            napi_given(a.at(4))?
+            let o = vm.alloc(Kind.External { ptr: a.at(1), a: 0, b: 0, env: vm.node.napi.env, tagged: false }, .Null, CLASS_OBJECT)
+            vm.objs[o.to_u64()].extensible = false
+            if a.at(2) != 0 { let _ = vm.napi_new_ref(vm.node.napi.env, .Obj(o), 0, false, a.at(2), a.at(1), a.at(3)) }
+            vm.napi_put(a.at(4), .Obj(o))
+        },
+        103 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .External { ptr, .. } { poke64(a.at(2), ptr); return } }
+            fail Bad { status: NS_INVALID_ARG }
+        },
+        // napi_type_tag_object(env, value, tag), napi_check_object_type_tag(env, value, tag, result)
+        104 | 105 => {
+            napi_given(a.at(1))?
+            let v = vm.napi_value(a.at(1))?
+            let ext = v is .Obj(x) && vm.objs[x.to_u64()].kind is .External { .. }
+            let o = vm.to_object(v)?
+            let _ = vm.napi_handle(.Obj(o))
+            napi_given(a.at(2))?
+            let (lower, upper) = (peek64(a.at(2)), peek64(a.at(2) + 8))
+            let tag = if ext { v } else { vm.napi_private(o, vm.node.napi.sym_tag) }
+            let has = false
+            let same = false
+            if tag is .Obj(t) {
+                if vm.objs[t.to_u64()].kind is .External { a: l, b: u, tagged, .. } { has = tagged; same = tagged && l == lower && u == upper }
+            }
+            if id == 105 { napi_given(a.at(3))?; yes(a.at(3), same); return }
+            if has { fail Bad { status: NS_INVALID_ARG } }
+            if ext {
+                if vm.objs[o.to_u64()].kind is .External { ptr, env, .. } { vm.objs[o.to_u64()].kind = Kind.External { ptr, a: lower, b: upper, env, tagged: true } }
+                return
+            }
+            let t = vm.alloc(Kind.External { ptr: 0, a: lower, b: upper, env: vm.node.napi.env, tagged: true }, .Null, CLASS_OBJECT)
+            vm.push_prop(o, Prop { key: .Sym(vm.node.napi.sym_tag), value: .Obj(t), setter: NONE, flags: F_HIDDEN })
+        },
+        // napi_add_finalizer(env, object, data, finalize, hint, result)
+        106 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(3))?
+            if !(v is .Obj(_)) { fail Bad { status: NS_INVALID_ARG } }
+            let r = vm.napi_new_ref(vm.node.napi.env, v, 0, a.at(5) != 0, a.at(3), a.at(2), a.at(4))
+            if a.at(5) != 0 { poke64(a.at(5), vm.napi_ref_name(r)) }
+        },
+        // node_api_post_finalizer(env, finalize, data, hint)
+        107 => {
+            let r = vm.napi_new_ref(vm.node.napi.env, .Empty, 0, false, a.at(1), a.at(2), a.at(3))
+            vm.napi_enqueue(r, false)
+            vm.napi_schedule()
+        },
+        108 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(3))?
+            if vm.node.napi.envs[vm.node.napi.env.to_u64()].version < 10 && !(v is .Obj(_) | .Sym(_)) { fail Bad { status: NS_INVALID_ARG } }
+            let r = vm.napi_new_ref(vm.node.napi.env, v, a.uint32(2), true, 0, 0, 0)
+            poke64(a.at(3), vm.napi_ref_name(r))
+        },
+        109 => { napi_given(a.at(1))?; let r = vm.napi_ref_of(a.at(1))?; vm.napi_free_ref(r) },
+        110 | 111 => {
+            napi_given(a.at(1))?
+            let r = vm.napi_ref_of(a.at(1))?.to_u64()
+            let count = vm.node.napi.refs[r].count
+            let gone = vm.node.napi.refs[r].value is .Empty
+            if id == 111 && count == 0 { fail Bad { status: NS_GENERIC_FAILURE } }
+            count = if gone { 0 } else if id == 110 { count + 1 } else { count - 1 }
+            vm.node.napi.refs[r].count = count
+            if count == 0 && !(vm.node.napi.refs[r].value is .Obj(_) | .Sym(_)) { vm.node.napi.refs[r].value = .Empty }
+            if a.at(2) != 0 { poke32(a.at(2), count) }
+        },
+        112 => {
+            napi_given(a.at(1))?
+            napi_given(a.at(2))?
+            let v = vm.node.napi.refs[vm.napi_ref_of(a.at(1))?.to_u64()].value
+            poke64(a.at(2), if v is .Empty { 0 } else { vm.napi_handle(v) })
+        },
+        // napi_set_instance_data(env, data, finalize, hint)
+        113 => {
+            let e = vm.node.napi.env.to_u64()
+            if vm.node.napi.envs[e].data != NONE { vm.napi_free_ref(vm.node.napi.envs[e].data) }
+            vm.node.napi.envs[e].data = vm.napi_new_ref(vm.node.napi.env, .Empty, 0, false, a.at(2), a.at(1), a.at(3))
+        },
+        114 => {
+            napi_given(a.at(1))?
+            let d = vm.node.napi.envs[vm.node.napi.env.to_u64()].data
+            poke64(a.at(1), if d == NONE { 0 } else { vm.node.napi.refs[d.to_u64()].data })
+        },
+        115 => { napi_given(a.at(1))?; poke64(a.at(1), vm.node.napi.envs[vm.node.napi.env.to_u64()].file) },
+        _ => fail Bad { status: NS_GENERIC_FAILURE },
+    }
+}

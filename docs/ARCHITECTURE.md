@@ -600,20 +600,66 @@ Error numbers and rights are those of uvwasi, with these differences on purpose:
     want a warning that coverage is not available (`test-runner-coverage`,
     `test-coverage-with-inspector-disabled`) fail, because it is.
 
-## Native addons and machine code: not built, but tried
+## Native addons
 
-A small program (Linux, x86-64) showed that both are possible in Blood without a C library:
+Addons made for Node-API load unchanged, prebuilt ones from npm included. `process.dlopen` (`lib/internal/addons.js`)
+ends in `sys.addonOpen` (`src/node_napi.blood`). Linux on x86-64 only, so far.
 
-- **Node-API.** Blood exports functions to C with `@export`, and calls what `dlsym` returns through an
-  `@indirect` operation. Blood's linker does not let a program's own exports be seen by the libraries it loads
-  (`--export-dynamic` is refused), so an addon would not find `napi_*`. What works is a tiny shared library,
-  loaded first with `RTLD_GLOBAL`, that defines each `napi_*` as a jump through a table, which bode fills with
-  the addresses of its functions (`@c_symbol`). The trial made that library with a C compiler; bode can write
-  the same few bytes of ELF itself and load them from a `memfd`. The services with `@indirect` need
-  `provide { std.Unsafe } { provide { Service } { … } }`, in that order.
-- **Addons that use V8's C++ classes** (`nan`, and old `node-gyp` packages) need more: V8's headers inline
-  the layout of its objects, so they need a layer that imitates it.
-- **A JIT.** Memory from `mmap` that may be written and run can be called through `@indirect` as well.
+**How a C function reaches the Vm.** An addon expects the symbols `napi_*` in the process. Blood's linker does not show
+a program's own functions to the libraries it loads, and a function exported to C could not get at the Vm anyway: no
+pointer to it exists. So before the first addon, `src/napi_shim.blood` writes a small ELF library into a `memfd`, without
+a compiler, and loads it with `RTLD_GLOBAL`. The conversation (`Vm.napi_run`) goes like this:
+
+1. `enter(function, a, b, c, d)` switches to a stack that only addons use, and calls the C function there.
+2. When that calls `napi_create_object`, the stub in the library saves the registers and switches back. To Blood it looks
+   as if `enter` returned, with the number of the function wanted; the arguments are in a frame on the other stack.
+3. Blood answers with everything it has (`Vm.napi_serve`), then `resume(frame, status)` lets the addon go on.
+4. In the end `enter` or `resume` returns `NAPI_RETURNED`.
+
+JavaScript that an addon calls may call an addon again: the inner call starts further down on the same stack. The code
+of the library is all that depends on the processor (`Shim.x64`); the rest of the generator would do for arm64 too.
+
+| File | Contents |
+|---|---|
+| `napi_table.blood` | Names and numbers of all functions, and what is checked before each one runs |
+| `napi_state.blood` | Environments, handles, references, finalizers: the roots for the collector |
+| `napi_values`, `napi_objects`, `napi_buffers` | The functions, checking in the order Node does |
+| `napi_async.blood` | Asynchronous work, thread-safe functions, cleanup hooks: the main thread's side |
+| `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex |
+| `napi_sys.blood` | The functions of libc used, reading and writing at addresses |
+
+Rules:
+
+- **Nothing an addon holds is an address of ours.** A `napi_value` is a place in the table of handles, a `napi_ref` a place
+  with a generation. A wrong one gets `napi_invalid_arg`. (An address that should be the addon's own is believed.)
+- **Handles** of a closed scope stay readable until the next collection. Some addons return a value of a scope they
+  closed; it works in V8, so it has to work here.
+- **The bytes of a buffer never move while it lives**, as addons keep their addresses. A resizable buffer gets all its room
+  before its address is given away. Memory of an addon becomes a buffer without a copy: a `Vec` whose three words are
+  overwritten (`foreign_bytes`). Such a `Vec` must not be dropped. Whoever empties a slot of `vm.bufs` uses `drop_bytes`,
+  which hands it to `forget_bytes`; `foreign_bytes_work` checks the layout at the start.
+- **Finalizers** run from the event loop. Only those of addons with experimental features run right after a collection,
+  where calls that touch the heap end the process, as in Node.
+- **Threads.** The stubs compare the thread pointer: on another thread they answer `napi_generic_failure`. Work runs on
+  threads that read jobs from a pipe and write them to another; thread-safe functions wake the loop through an eventfd.
+  Signals that hit a thread of an addon are passed on to the main one (`bode_forward`).
+
+What does not work:
+
+- Addons for the C++ API of V8 (`nan`, `node.h`): V8's headers inline the layout of its objects. They get a clear error.
+- libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
+  like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+  answers -1, as the loop has no descriptor to wait for.
+- A worker thread is a process of its own. It loads the addon again, so the addon's static variables are not shared.
+- External strings are copied, which the API allows and reports.
+
+`tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
+node-api` does so by itself.
+
+## Machine code
+
+Memory from `mmap` that may be written and run can be called through an `@indirect` operation of a service, so a JIT is
+possible in Blood as well. Nothing of it is built.
 
 ## Testing
 

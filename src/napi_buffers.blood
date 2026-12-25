@@ -1,0 +1,251 @@
+/// Node-API: ArrayBuffers, typed arrays, DataViews and Buffers.
+///
+/// Addons keep the addresses they get. The bytes of a buffer never move while it lives: they are in a Vec on the heap
+/// (b_buffer.blood), and a resizable one gets all the room it may need before its address is given away. Memory of an
+/// addon becomes a buffer without a copy (napi_sys.blood, `foreign_bytes`); `vm.bufs.foreign` knows these slots,
+/// and whoever lets go of such bytes hands them to `drop_bytes`.
+namespace bode
+
+/// Our element types in the order of napi_typedarray_type.
+priv fn element_type(t: u32) -> u8 {
+    match t {
+        7 => TA_FLOAT32,
+        8 => TA_FLOAT64,
+        9 => TA_BIGINT64,
+        10 => TA_BIGUINT64,
+        11 => TA_FLOAT16,
+        _ => t.to_u8(),
+    }
+}
+
+priv fn napi_type_of(kind: u8) -> u32 {
+    match kind {
+        TA_BIGINT64 => 9,
+        TA_BIGUINT64 => 10,
+        TA_FLOAT16 => 11,
+        TA_FLOAT32 => 7,
+        TA_FLOAT64 => 8,
+        _ => kind.to_u32(),
+    }
+}
+
+/// The address of a buffer's bytes; 0 when it has none.
+priv fn Vm.napi_address(mut vm: Vm, b: BufInfo, o: u32) -> u64 needs { Io } fails { Throw } {
+    let s = b.slot.to_u64()
+    if b.detached { return 0 }
+    if b.shared && !vm.bufs.foreign.contains(b.slot) {
+        // a buffer that is shared with a thread later moves then, so it does now
+        let _ = vm.share_buffer(.Obj(o))?
+        return if vm.shared_slot(b.slot) is .Some(at) { at.base } else { 0 }
+    }
+    let bytes = std.mem.replace(mut vm.bufs.data[s], [])
+    if b.resizable && b.max_len > bytes.len() { bytes.reserve(b.max_len - bytes.len()) }
+    let at: u64 = if bytes.len() == 0 { 0 } else { Libc.address_of(mut bytes, 0, 0) }
+    vm.bufs.data[s] = bytes
+    at
+}
+
+/// An ArrayBuffer over memory of the addon, which `finalize` gives back.
+priv fn Vm.napi_foreign_buffer(mut vm: Vm, at: u64, n: u64, finalize: u64, hint: u64, shared: bool) -> u32 needs { Io } fails { Bad } {
+    if !vm.node.napi.foreign_ok { fail Bad { status: NS_NO_EXTERNAL_BUFFERS } }
+    let env = vm.node.napi.env
+    let live = at != 0 && n > 0
+    let slot = vm.buf_new(if live { foreign_bytes(at, n) } else { Vec.new() })
+    let p = vm.proto_of(if shared { I_SHARED_BUFFER_PROTO } else { I_ARRAY_BUFFER_PROTO })
+    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: if live { n } else { 0 }, resizable: false }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_OBJECT })
+    let r = NONE
+    if finalize != 0 {
+        r = vm.napi_new_ref(env, if live { Value.Empty } else { Value.Obj(o) }, 0, false, finalize, at, hint)
+        vm.node.napi.refs[r.to_u64()].no_env = shared
+    }
+    if live { vm.bufs.foreign.insert(slot, r) }
+    else if at == 0 && !shared { vm.detach_buffer(o) }
+    if at == 0 && r != NONE {
+        vm.node.napi.refs[r.to_u64()].value = .Empty
+        vm.napi_enqueue(r, false)
+        vm.napi_schedule()
+    }
+    o
+}
+
+/// A Buffer over an ArrayBuffer.
+priv fn Vm.napi_buffer_over(mut vm: Vm, buffer: u32, offset: u64, len: u64) -> Value {
+    let p = vm.node.napi.buffer_proto
+    .Obj(vm.alloc(Kind.TypedArray { buffer, kind: TA_UINT8, offset, len, tracks: false }, p, CLASS_OBJECT))
+}
+
+/// What a view covers: its ArrayBuffer, offset and address.
+priv fn Vm.napi_view(mut vm: Vm, buffer: u32, offset: u64) -> u64 needs { Io } fails { Throw } {
+    let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return 0 }
+    let at = vm.napi_address(b, buffer)?
+    if at == 0 { 0 } else { at + offset }
+}
+
+priv fn put_if(at: u64, v: u64) needs { Io } { if at != 0 { poke64(at, v) } }
+
+pub fn Vm.napi_buffers(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad, Throw } {
+    match id {
+        // napi_is_arraybuffer, napi_is_detached_arraybuffer, node_api_is_sharedarraybuffer
+        120 | 125 | 138 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let yes = if vm.buffer_info(v) is .Some(b) { if id == 138 { b.shared } else { !b.shared && (id == 120 || b.detached) } } else { false }
+            poke8(a.at(2), if yes { 1 } else { 0 })
+        },
+        // napi_create_arraybuffer, node_api_create_sharedarraybuffer (env, length, data, result)
+        121 | 139 => {
+            napi_given(a.at(3))?
+            let o = vm.new_buffer(a.at(1))?
+            if id == 139 {
+                vm.objs[o.to_u64()].class = CLASS_SHARED_BUFFER
+                vm.objs[o.to_u64()].proto = vm.proto_of(I_SHARED_BUFFER_PROTO)
+            }
+            vm.napi_put(a.at(3), .Obj(o))
+            if a.at(2) != 0 { poke64(a.at(2), vm.napi_view(o, 0)?) }
+        },
+        // napi_create_external_arraybuffer, node_api_create_external_sharedarraybuffer (env, data, length, finalize, hint, result)
+        122 | 140 => {
+            napi_given(a.at(5))?
+            let o = vm.napi_foreign_buffer(a.at(1), a.at(2), a.at(3), a.at(4), id == 140)?
+            vm.napi_put(a.at(5), .Obj(o))
+        },
+        // napi_get_arraybuffer_info(env, buffer, data, length)
+        123 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Some(b) = vm.buffer_info(v) else { fail Bad { status: NS_INVALID_ARG } }
+            if a.at(2) != 0 { poke64(a.at(2), vm.napi_address(b, v.obj_id())?) }
+            put_if(a.at(3), b.len)
+        },
+        124 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Some(b) = vm.buffer_info(v) else { fail Bad { status: NS_ARRAYBUFFER_EXPECTED } }
+            if b.shared { fail Bad { status: NS_ARRAYBUFFER_EXPECTED } }
+            if vm.objs[v.obj_id().to_u64()].class == CLASS_LOCKED_BUFFER { fail Bad { status: NS_DETACHABLE_EXPECTED } }
+            vm.detach_buffer(v.obj_id())
+            vm.napi_schedule()
+        },
+        126 | 129 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let yes = v is .Obj(o) && (if id == 126 { vm.is_typed_array(o) } else { vm.objs[o.to_u64()].kind is .DataView { .. } })
+            poke8(a.at(2), if yes { 1 } else { 0 })
+        },
+        // napi_create_typedarray(env, type, length, buffer, offset, result)
+        127 => {
+            let v = vm.napi_value(a.at(3))?
+            napi_given(a.at(5))?
+            let .Some(b) = vm.buffer_info(v) else { fail Bad { status: NS_INVALID_ARG } }
+            if a.uint32(1) > 11 { fail Bad { status: NS_INVALID_ARG } }
+            let kind = element_type(a.uint32(1))
+            let (len, offset, size) = (a.at(2), a.at(4), ta_elem_size(kind))
+            if offset % size != 0 {
+                vm.napi_throw_code(I_RANGE_ERROR_PROTO, "ERR_NAPI_INVALID_TYPEDARRAY_ALIGNMENT", "start offset of ${ta_name(kind)} should be a multiple of $size")
+                fail Bad { status: NS_GENERIC_FAILURE }
+            }
+            if len > BUFFER_MAX || offset > b.len || len * size > b.len - offset {
+                vm.napi_throw_code(I_RANGE_ERROR_PROTO, "ERR_NAPI_INVALID_TYPEDARRAY_LENGTH", "Invalid typed array length")
+                fail Bad { status: NS_GENERIC_FAILURE }
+            }
+            let p = vm.proto_of(I_TA_PROTOS + kind.to_u64())
+            let t = vm.alloc(Kind.TypedArray { buffer: v.obj_id(), kind, offset, len, tracks: false }, p, CLASS_OBJECT)
+            vm.napi_put(a.at(5), .Obj(t))
+        },
+        // napi_get_typedarray_info(env, array, type, length, data, buffer, offset)
+        128 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Obj(o) = v else { fail Bad { status: NS_INVALID_ARG } }
+            if !vm.is_typed_array(o) { fail Bad { status: NS_INVALID_ARG } }
+            let t = vm.ta_view(o)
+            let offset = if t.oob { 0 } else { t.offset }
+            if a.at(2) != 0 { poke32(a.at(2), napi_type_of(t.kind)) }
+            put_if(a.at(3), t.len)
+            if a.at(4) != 0 { poke64(a.at(4), vm.napi_view(t.buffer, offset)?) }
+            if a.at(5) != 0 { vm.napi_put(a.at(5), .Obj(t.buffer)) }
+            put_if(a.at(6), offset)
+        },
+        // napi_create_dataview(env, length, buffer, offset, result)
+        130 => {
+            let v = vm.napi_value(a.at(2))?
+            napi_given(a.at(4))?
+            let .Some(b) = vm.buffer_info(v) else { fail Bad { status: NS_INVALID_ARG } }
+            let (len, offset) = (a.at(1), a.at(3))
+            if offset > b.len || len > b.len - offset {
+                vm.napi_throw_code(I_RANGE_ERROR_PROTO, "ERR_NAPI_INVALID_DATAVIEW_ARGS", "byte_offset + byte_length should be less than or equal to the size in bytes of the array passed in")
+                fail Bad { status: NS_PENDING_EXCEPTION }
+            }
+            let d = vm.alloc(Kind.DataView { buffer: v.obj_id(), offset, len, tracks: false }, vm.proto_of(I_DATAVIEW_PROTO), CLASS_OBJECT)
+            vm.napi_put(a.at(4), .Obj(d))
+        },
+        // napi_get_dataview_info(env, view, length, data, buffer, offset)
+        131 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Some(d) = vm.dv_view(v) else { fail Bad { status: NS_INVALID_ARG } }
+            put_if(a.at(2), d.len)
+            if a.at(3) != 0 { poke64(a.at(3), vm.napi_view(d.buffer, d.offset)?) }
+            if a.at(4) != 0 { vm.napi_put(a.at(4), .Obj(d.buffer)) }
+            put_if(a.at(5), d.offset)
+        },
+        // napi_create_buffer(env, length, data, result)
+        132 => {
+            napi_given(a.at(3))?
+            if a.at(1) > 0x1fffffffffffff {
+                vm.napi_throw_code(I_ERROR_PROTO, "ERR_BUFFER_TOO_LARGE", "Cannot create a Buffer larger than 0x1fffffffffffff bytes")
+                fail Bad { status: NS_GENERIC_FAILURE }
+            }
+            let o = vm.new_buffer(a.at(1))?
+            vm.napi_put(a.at(3), vm.napi_buffer_over(o, 0, a.at(1)))
+            if a.at(2) != 0 { poke64(a.at(2), vm.napi_view(o, 0)?) }
+        },
+        // napi_create_external_buffer(env, length, data, finalize, hint, result)
+        133 => {
+            napi_given(a.at(5))?
+            let n = if a.at(2) == 0 { 0 } else { a.at(1) }
+            let o = vm.napi_foreign_buffer(a.at(2), n, a.at(3), a.at(4), false)?
+            vm.napi_put(a.at(5), vm.napi_buffer_over(o, 0, n))
+        },
+        // napi_create_buffer_copy(env, length, data, result_data, result)
+        134 => {
+            napi_given(a.at(4))?
+            let n = a.at(1)
+            if n > BUFFER_MAX { fail vm.throw_range("Array buffer allocation failed") }
+            let slot = vm.buf_new(bytes_at(a.at(2), n))
+            let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: n, resizable: false }, vm.proto_of(I_ARRAY_BUFFER_PROTO), CLASS_OBJECT)
+            vm.napi_put(a.at(4), vm.napi_buffer_over(o, 0, n))
+            if a.at(3) != 0 { poke64(a.at(3), vm.napi_view(o, 0)?) }
+        },
+        // node_api_create_buffer_from_arraybuffer(env, buffer, offset, length, result)
+        135 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(4))?
+            let .Some(b) = vm.buffer_info(v) else { fail Bad { status: NS_QUIET + NS_INVALID_ARG } }
+            if b.shared { fail Bad { status: NS_QUIET + NS_INVALID_ARG } }
+            let (offset, len) = (a.at(2), a.at(3))
+            if offset > b.len || len > b.len - offset {
+                vm.napi_throw_code(I_RANGE_ERROR_PROTO, "ERR_OUT_OF_RANGE", "The byte offset + length is out of range")
+                return
+            }
+            vm.napi_put(a.at(4), vm.napi_buffer_over(v.obj_id(), offset, len))
+        },
+        // napi_is_buffer, napi_get_buffer_info: any view of a buffer, as in Node
+        136 => {
+            let v = vm.napi_value(a.at(1))?
+            napi_given(a.at(2))?
+            let yes = v is .Obj(o) && vm.objs[o.to_u64()].kind is .TypedArray { .. } | .DataView { .. }
+            poke8(a.at(2), if yes { 1 } else { 0 })
+        },
+        137 => {
+            let v = vm.napi_value(a.at(1))?
+            let .Obj(o) = v else { fail Bad { status: NS_INVALID_ARG } }
+            let (buffer, offset, len) = if vm.is_typed_array(o) {
+                let t = vm.ta_view(o)
+                (t.buffer, if t.oob { 0 } else { t.offset }, t.len * ta_elem_size(t.kind))
+            } else {
+                let .Some(d) = vm.dv_view(v) else { fail Bad { status: NS_INVALID_ARG } }
+                (d.buffer, d.offset, d.len)
+            }
+            if a.at(2) != 0 { poke64(a.at(2), vm.napi_view(buffer, offset)?) }
+            put_if(a.at(3), len)
+        },
+        _ => fail Bad { status: NS_GENERIC_FAILURE },
+    }
+}

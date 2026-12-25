@@ -33,9 +33,15 @@ pub const TA_KINDS: u8 = 12
 /// Largest buffer we allocate. Element indices therefore always fit `PropKey.Idx`.
 pub const BUFFER_MAX: u64 = 4294967294
 
-pub struct BufHeap { data: Vec<Vec<u8>>, free: Vec<u32>, shared: Vec<SharedSlot>, aliases: Vec<u32>, stale: Vec<i32> }
+pub struct BufHeap {
+    data: Vec<Vec<u8>>, free: Vec<u32>, shared: Vec<SharedSlot>, aliases: Vec<u32>, stale: Vec<i32>
+    /// Slots whose bytes are memory of a native addon, with the reference that holds its finalizer (or NONE).
+    foreign: Map<u32, u32>
+    /// Such bytes that no slot uses any more; Node-API forgets them, as they are not ours to free.
+    dropped: Vec<Vec<u8>>
+}
 
-pub fn BufHeap.new() -> BufHeap { BufHeap { data: [], free: [], shared: [], aliases: [], stale: [] } }
+pub fn BufHeap.new() -> BufHeap { BufHeap { data: [], free: [], shared: [], aliases: [], stale: [], foreign: Map.new(), dropped: [] } }
 
 pub fn ta_elem_size(kind: u8) -> u64 {
     if kind <= TA_UINT8C { 1 }
@@ -81,8 +87,19 @@ pub fn Vm.buf_new(mut vm: Vm, move bytes: Vec<u8>) -> u32 {
 /// Called by the GC when an ArrayBuffer object is swept.
 pub fn Vm.buf_release(mut vm: Vm, slot: u32) {
     if !vm.slot_unused(slot) { return }
-    vm.bufs.data[slot.to_u64()] = []
+    vm.drop_bytes(slot)
     vm.bufs.free.push(slot)
+}
+
+/// Empties a slot. Memory of an addon is not freed but given back.
+pub fn Vm.drop_bytes(mut vm: Vm, slot: u32) {
+    let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
+    if vm.bufs.foreign.len() == 0 { return }
+    let .Some(found) = vm.bufs.foreign.get_view(slot) else { return }
+    let r = found.to_owned()
+    vm.bufs.foreign.remove(slot)
+    vm.bufs.dropped.push(bytes)
+    if r != NONE { vm.napi_enqueue(r, false) }
 }
 
 /// Copies `n` bytes between slots (or within one, with memmove semantics).
@@ -198,7 +215,7 @@ pub fn Vm.buffer_info(vm: Vm, v: Value) -> Option<BufInfo> {
 pub fn Vm.detach_buffer(mut vm: Vm, o: u32) {
     let oi = o.to_u64()
     let .ArrayBuffer { slot, max_len, resizable, .. } = vm.objs[oi].kind else { return }
-    vm.bufs.data[slot.to_u64()] = []
+    vm.drop_bytes(slot)
     vm.objs[oi].kind = Kind.ArrayBuffer { slot, detached: true, max_len, resizable }
 }
 
@@ -330,11 +347,19 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
             let resizable = k == 16 && cur.resizable
             if resizable && n > cur.max_len { fail vm.throw_range("Invalid array buffer length") }
             if n > BUFFER_MAX { fail vm.throw_range("Array buffer allocation failed") }
-            // move the bytes instead of copying them
+            // move the bytes instead of copying them; those of an addon keep their size
+            let foreign = NONE
+            let is_foreign = vm.bufs.foreign.len() > 0 && vm.bufs.foreign.contains(cur.slot)
+            if is_foreign && n != cur.len { let copy = vm.bufs.data[cur.slot.to_u64()].clone(); vm.drop_bytes(cur.slot); vm.bufs.data[cur.slot.to_u64()] = copy; is_foreign = false }
+            if is_foreign {
+                if vm.bufs.foreign.get_view(cur.slot) is .Some(r) { foreign = r.to_owned() }
+                vm.bufs.foreign.remove(cur.slot)
+            }
             let bytes = std.mem.replace(mut vm.bufs.data[cur.slot.to_u64()], [])
-            bytes.resize_u8(n, 0u8)
+            if !is_foreign { bytes.resize_u8(n, 0u8) }
             vm.detach_buffer(o)
             let slot = vm.buf_new(move bytes)
+            if is_foreign { vm.bufs.foreign.insert(slot, foreign) }
             let p = vm.proto_of(I_ARRAY_BUFFER_PROTO)
             let max_len = if resizable { cur.max_len } else { n }
             .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable }, p, CLASS_OBJECT))
