@@ -30,7 +30,7 @@ const OUT_DIR = path.join(ROOT, "tests/test262");
 const SKIP_FEATURES = new Set([
   "Temporal", "Intl",
   "tail-call-optimization", "IsHTMLDDA", "host-gc-required",
-  "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm",  
+  "Intl.Locale-info", "Intl.DurationFormat",
   "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "Math.sumPrecise",
   "immutable-arraybuffer", "nonextensible-applies-to-private",

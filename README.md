@@ -15,16 +15,16 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 44,877 of the 44,930 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
-  them. Another 7,575 are skipped by feature (Temporal and a few proposals).
-- **Runtime:** 4,034 of the 4,973 [Node tests](tests/node/summary.md) that apply pass. About 700 of the others
-  need TLS or http2. Tests of V8 or Node internals are not counted.
+- **Engine:** 45,006 of the 45,059 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+  them. Another 7,446 are skipped by feature (Temporal and a few proposals).
+- **Runtime:** 4,997 of the 5,138 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+  are not counted.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl (Gregorian calendar only), sqlite, Web Storage, crypto and WebCrypto,
-  WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), ZIP archives and vfs,
+  WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
   the web's Worker, native addons through Node-API (Linux on x86-64).
-- **Missing:** http2, Temporal, the inspector and profilers, native addons that use the C++ API of V8.
+- **Missing:** Temporal, the inspector and profilers, native addons that use the C++ API of V8.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything

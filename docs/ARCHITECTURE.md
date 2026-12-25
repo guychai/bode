@@ -296,6 +296,38 @@ In `lib/internal`, on top of the records above:
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
 
+## HTTP/2
+
+There is no nghttp2 here: the protocol is bode's own, and written from RFC 9113 and RFC 7541. Where those leave a choice
+it does what nghttp2 does as Node uses it, down to the texts in GOAWAY frames, because programs see that.
+
+| File | Contents |
+|---|---|
+| `src/h2_hpack.blood` | HPACK: tables, Huffman coding, decoder and encoder |
+| `src/h2_session.blood` | `H2Session`, one side of a connection: bytes in, events and bytes out |
+| `src/node_http2.blood` | The binding (`sys` ids 460 to 479). Sessions are kept by number |
+| `lib/internal/http2/binding.js` | What Node's native binding offers: `Http2Session` and `Http2Stream` over a socket's handle |
+| `lib/internal/http2/core.js`, `util.js`, `compat.js` | Sessions, streams and servers; headers, options and settings; `Http2ServerRequest` and `Http2ServerResponse` |
+
+- **`H2Session` knows nothing of sockets, and never calls anybody.** `recv()` stops at each event, wherever that is in
+  the input, and goes on when it is called again with the same bytes; `send()` works alike. That way JavaScript
+  may do anything in answer to an event, such as resetting the stream it is about. What the session wants
+  next (to read, to write, to pause) is left in a `Uint32Array` that JavaScript owns, as the HTTP/1 parser does.
+- **The path of data.** The session takes over `handle.onread` of the socket. DATA reaches a stream as a view of what
+  the socket delivered; written data waits in the stream's queue
+  until flow control lets it into the output, where the frames of all streams become one write to the socket.
+- **Two lives of a stream**: the protocol's (`open`) and the application's (`app`). A slot is reused when both are over.
+- **When things are sent** matters to programs and tests: at the end of what was read, else in a *native immediate*
+  (`loop.queueNative()`), which runs after the poll phase and before `setImmediate()`. An RST_STREAM waits for
+  data of its stream that was written earlier. `binding.js` follows node_http2.cc in this step by step.
+- **Limits against abuse**: memory of a session with everything queued in it (`maxSessionMemory`), pings and settings without an
+  answer, streams reset per second, streams refused, invalid frames, frames that carry nothing, CONTINUATION
+  frames of a block, size and number of headers, and frames waiting to be sent.
+- Over TLS the parent is a `TLSSocket`, chosen by ALPN; `allowHTTP1` hands other connections to `_http_server`.
+- **Compare with Node** by feeding both the same frames, mutated and split at random places, and comparing events and the frames
+  that come back. Two things differ there for no reason: the order in which streams close
+  after a GOAWAY (nghttp2 goes through a hash table), and a `date` that changes in between.
+
 ## Workers
 
 A worker thread is a process of its own (`bode --bode-worker`), because the engine has one heap per process.
