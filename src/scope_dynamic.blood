@@ -1,0 +1,576 @@
+/// Dynamic scoping support: `with` object environments, the variables created by sloppy direct
+/// eval, Annex B function-in-block hoisting, and mapped `arguments` objects.
+///
+/// A *dynamic* scope is an environment object with two slots `[object, is_with]`. The compiler
+/// marks the matching `Scope` with `dyn`; every identifier reference that would resolve past
+/// such a scope first probes the object at runtime (`DynProbe`) and falls back to the statically
+/// resolved binding when no probe hits:
+///
+///     Undef  DynProbe{hops1}  DynProbe{hops2} ...    -> [base]   (object or undefined)
+///     DynGet{name, L}                                -> [v], jump L   when base is an object
+///     <static load>                                  -> [v]
+///   L:
+///
+/// Functions containing a sloppy direct eval get a DYN_VAR scope just outside their own scope.
+/// Its object is created lazily by the first eval that declares a new variable.
+namespace bode
+
+pub const DYN_NONE: u8 = 0
+pub const DYN_WITH: u8 = 1
+pub const DYN_VAR: u8 = 2
+
+/// Simple (identifier) catch parameter: `var` of the same name is allowed inside the block.
+pub const BK_CATCH_SIMPLE: u8 = 41
+
+/// Class tag of eval variable objects (never visible to JS).
+pub const CLASS_EVAL_VARS: u8 = 200
+
+/// Where a `var`-scoped declaration of a name lands, seen from the current scope.
+@derive(Copy)
+pub enum VarTarget {
+    Global,
+    Local(u32),
+    Env { hops: u32, slot: u32 },
+    /// Variable object of a DYN_VAR scope.
+    Object { hops: u32 },
+    /// A lexical binding between here and the variable scope has the same name.
+    Conflict,
+}
+
+// ---------------------------------------------------------------- compiler: dynamic references
+
+/// Hops of the dynamic scopes crossed before `name` resolves statically.
+priv fn Compiler.dyn_hops(c: Compiler, name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    // internal bindings are never looked up in objects
+    if name >= 2147483648 || name == c.atom(KW_THIS) || name == c.atom(KW_SUPER) { return out }
+    let hops: u32 = 0
+    let n = c.scopes.len()
+    for k in 0..n {
+        let si = n - 1 - k
+        for b in c.scopes[si].bindings { if b.name == name { return out } }
+        if c.scopes[si].dyn != DYN_NONE { out.push(hops) }
+        if c.scopes[si].has_env { hops += 1 }
+    }
+    out
+}
+
+/// Pushes the dynamic base of `name` (object or undefined). Emits nothing and returns false when
+/// the reference is fully static.
+pub fn Compiler.emit_dyn_base(mut c: Compiler, name: u32) -> bool {
+    let hs = c.dyn_hops(name)
+    if hs.len() == 0 { return false }
+    let _ = c.emit(Op.Undef)
+    for h in hs { let _ = c.emit(Op.DynProbe { hops: h, name }) }
+    true
+}
+
+/// Emits code to push the value of identifier `name`.
+pub fn Compiler.emit_get_name(mut c: Compiler, name: u32, for_typeof: bool) {
+    if c.emit_dyn_base(name) { c.emit_dyn_get(name, for_typeof) } else { c.emit_get_name_static(name, for_typeof) }
+}
+
+/// [base] -> [v]
+pub fn Compiler.emit_dyn_get(mut c: Compiler, name: u32, for_typeof: bool) {
+    let j = c.emit(Op.DynGet { name, target: 0 })
+    c.emit_get_name_static(name, for_typeof)
+    c.patch_here(j)
+}
+
+/// [base v] -> [v]
+pub fn Compiler.emit_dyn_set(mut c: Compiler, name: u32) {
+    let j = c.emit(Op.DynSet { name, target: 0 })
+    c.emit_set_name_static(name)
+    c.patch_here(j)
+}
+
+/// Emits code storing the top of stack into `name` (value stays on the stack).
+pub fn Compiler.emit_set_name(mut c: Compiler, name: u32) {
+    if c.emit_dyn_base(name) {
+        let _ = c.emit(Op.Swap)
+        c.emit_dyn_set(name)
+    } else {
+        c.emit_set_name_static(name)
+    }
+}
+
+/// Pushes [callee this] for a call through identifier `name`.
+pub fn Compiler.emit_name_callee(mut c: Compiler, name: u32) {
+    if c.emit_dyn_base(name) {
+        let j = c.emit(Op.DynCallee { name, target: 0 })
+        c.emit_get_name_static(name, false)
+        let _ = c.emit(Op.Undef)
+        c.patch_here(j)
+    } else {
+        c.emit_get_name_static(name, false)
+        let _ = c.emit(Op.Undef)
+    }
+}
+
+/// `delete name`
+pub fn Compiler.emit_delete_name(mut c: Compiler, name: u32) {
+    let j: u32 = NONE
+    if c.emit_dyn_base(name) { j = c.emit(Op.DynDelete { name, target: 0 }) }
+    if c.resolve(name) is .Global { let _ = c.emit(Op.DeleteGlobalName(name)) } else { let _ = c.emit(Op.False) }
+    if j != NONE { c.patch_here(j) }
+}
+
+/// `name = value`: the reference is resolved before the value is evaluated.
+pub fn Compiler.compile_name_assign(mut c: Compiler, name: u32, value: u32) fails { SyntaxError } {
+    if c.emit_dyn_base(name) {
+        c.compile_expr(value)?
+        c.emit_dyn_set(name)
+        return
+    }
+    if c.fns[c.f()].strict && c.resolve(name) is .Global && c.may_change_globals(value) {
+        let _ = c.emit(Op.GlobalProbe(name))
+        c.compile_expr(value)?
+        let _ = c.emit(Op.SetGlobalProbed(name))
+        return
+    }
+    c.compile_expr(value)?
+    c.emit_set_name_static(name)
+}
+
+/// Could evaluating `e` create or delete a global binding? (conservative)
+priv fn Compiler.may_change_globals(c: Compiler, e: u32) -> bool {
+    match c.node(e) {
+        .Num(_) | .Str(_) | .True | .False | .Null | .Func(_) | .This | .Regex { .. } | .Ident(_) | .BigInt(_) => false,
+        .Paren(x) => c.may_change_globals(x),
+        .Unary { op, arg } => op == OP_DELETE || c.may_change_globals(arg),
+        .Binary { l, r, .. } => c.may_change_globals(l) || c.may_change_globals(r),
+        _ => true,
+    }
+}
+
+/// `name op= value`
+pub fn Compiler.compile_name_compound(mut c: Compiler, op: u8, name: u32, value: u32) fails { SyntaxError } {
+    let logical = op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN
+    let is_dyn = c.emit_dyn_base(name)
+    if is_dyn {
+        let _ = c.emit(Op.Dup)
+        c.emit_dyn_get(name, false)
+    } else {
+        c.emit_get_name_static(name, false)
+    }
+    if logical {
+        let j = c.emit_logical_jump(op)
+        c.compile_expr(value)?
+        if is_dyn {
+            c.emit_dyn_set(name)
+            let jend = c.emit(Op.Jmp(0))
+            c.patch_here(j)
+            let _ = c.emit(Op.Swap)
+            let _ = c.emit(Op.Pop)
+            c.patch_here(jend)
+        } else {
+            c.emit_set_name_static(name)
+            c.patch_here(j)
+        }
+        return
+    }
+    c.compile_expr(value)?
+    let _ = c.emit(compound_op(op))
+    if is_dyn { c.emit_dyn_set(name) } else { c.emit_set_name_static(name) }
+}
+
+/// `++name` / `name++`
+pub fn Compiler.compile_name_update(mut c: Compiler, step: Op, prefix: bool, name: u32) {
+    let is_dyn = c.emit_dyn_base(name)
+    if is_dyn {
+        let _ = c.emit(Op.Dup)
+        c.emit_dyn_get(name, false)
+    } else {
+        c.emit_get_name_static(name, false)
+    }
+    let _ = c.emit(Op.ToNumeric)
+    if !prefix {
+        let _ = c.emit(Op.Dup)
+        // [base old old] -> [old base old]
+        if is_dyn { let _ = c.emit(Op.Rot3) }
+    }
+    let _ = c.emit(step)
+    if is_dyn { c.emit_dyn_set(name) } else { c.emit_set_name_static(name) }
+    if !prefix { let _ = c.emit(Op.Pop) }
+}
+
+/// Opens a dynamic scope (its environment is pushed by the emitted op; for `with` the object is
+/// on the stack).
+pub fn Compiler.push_dyn_scope(mut c: Compiler, dyn: u8) {
+    c.push_scope(false)
+    let si = c.scopes.len() - 1
+    c.scopes[si].dyn = dyn
+    c.scopes[si].has_env = true
+    c.scopes[si].env_size = 2
+    let _ = c.emit(Op.PushDyn { is_with: dyn == DYN_WITH })
+}
+
+pub fn Compiler.compile_with(mut c: Compiler, obj: u32, body: u32) fails { SyntaxError } {
+    c.compile_expr(obj)?
+    let _ = c.emit(Op.ToObject)
+    c.push_dyn_scope(DYN_WITH)
+    let fi = c.f()
+    c.fns[fi].ctl.push(Ctl.Env)
+    c.cv_reset()
+    c.compile_stmt(body)?
+    c.exit_scope_runtime()
+    c.scopes.truncate(c.scopes.len() - 1)
+}
+
+// ---------------------------------------------------------------- completion values
+
+/// Gives the function being compiled (a script or eval body) a completion value register.
+pub fn Compiler.cv_enable(mut c: Compiler) {
+    let fi = c.f()
+    c.fns[fi].cv = c.fns[fi].nlocals
+    c.fns[fi].nlocals += 1
+}
+
+/// Statements whose completion is never empty start by setting it to undefined.
+pub fn Compiler.cv_reset(mut c: Compiler) {
+    let cv = c.fns[c.f()].cv
+    if cv == NONE { return }
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.PutLocal(cv))
+}
+
+/// Consumes an expression statement's value.
+pub fn Compiler.cv_store(mut c: Compiler) {
+    let cv = c.fns[c.f()].cv
+    if cv == NONE { let _ = c.emit(Op.Pop) } else { let _ = c.emit(Op.PutLocal(cv)) }
+}
+
+/// Before a finalizer: saves the completion value. Returns the save slot (NONE when unused).
+pub fn Compiler.cv_save(mut c: Compiler) -> u32 {
+    let fi = c.f()
+    let cv = c.fns[fi].cv
+    if cv == NONE { return NONE }
+    let slot = c.fns[fi].nlocals
+    c.fns[fi].nlocals += 1
+    let _ = c.emit(Op.GetLocal(cv))
+    let _ = c.emit(Op.PutLocal(slot))
+    c.cv_reset()
+    slot
+}
+
+/// After a finalizer that completed normally: its value is discarded.
+pub fn Compiler.cv_restore(mut c: Compiler, slot: u32) {
+    if slot == NONE { return }
+    let cv = c.fns[c.f()].cv
+    let _ = c.emit(Op.GetLocal(slot))
+    let _ = c.emit(Op.PutLocal(cv))
+}
+
+// ---------------------------------------------------------------- var targets, Annex B functions
+
+/// Finds where `var name` declared at the current point belongs.
+pub fn Compiler.var_target(c: Compiler, name: u32) -> VarTarget {
+    let hops: u32 = 0
+    let n = c.scopes.len()
+    let cur_fn = (c.fns.len() - 1).to_u32()
+    let conflict = false
+    for k in 0..n {
+        let si = n - 1 - k
+        let is_var = c.scopes[si].is_var
+        if c.scopes[si].dyn == DYN_VAR { return if conflict { VarTarget.Conflict } else { VarTarget.Object { hops } } }
+        for b in c.scopes[si].bindings {
+            if b.name != name { continue }
+            let lexical = b.kind == BK_LET || b.kind == BK_CONST || b.kind == BK_CLASS || b.kind == BK_CLASS_INNER
+            if is_var {
+                if lexical || conflict { return .Conflict }
+                if b.is_env { return .Env { hops, slot: b.slot } }
+                if c.scopes[si].fn_index == cur_fn { return .Local(b.slot) }
+                return .Conflict
+            }
+            if b.kind != BK_CATCH_SIMPLE && b.kind != BK_CALLEE && b.kind != BK_CLASS_INNER { conflict = true }
+        }
+        if c.scopes[si].has_env { hops += 1 }
+    }
+    if conflict { VarTarget.Conflict } else { VarTarget.Global }
+}
+
+/// The function declaration behind `s`, looking through labels (NONE when it is not one).
+pub fn Compiler.labelled_fn(c: Compiler, s: u32) -> u32 {
+    let cur = s
+    loop {
+        if cur == NONE { return NONE }
+        match c.node(cur) {
+            .Labeled { body, .. } => cur = body,
+            .FuncDecl(_) => return cur,
+            _ => return NONE,
+        }
+    }
+}
+
+pub fn Compiler.fn_decl_name(c: Compiler, s: u32) -> u32 {
+    let N.FuncDecl(fi) = c.node(s) else { return NONE }
+    c.atom(c.ast.funcs[fi.to_u64()].name)
+}
+
+/// Names lexically declared by one statement (functions included when `funcs`).
+pub fn Compiler.lexical_names(c: Compiler, s: u32, funcs: bool, mut out: Vec<u32>) {
+    match c.node(s) {
+        .VarDecl { kind, decls } => {
+            if kind != DECL_VAR {
+                for j in 0..decls.len {
+                    if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut out) }
+                }
+            }
+        },
+        .ClassDecl(ci) => out.push(c.atom(c.ast.classes[ci.to_u64()].name)),
+        .FuncDecl(_) | .Labeled { .. } => {
+            let f = c.labelled_fn(s)
+            if funcs && f != NONE { out.push(c.fn_decl_name(f)) }
+        },
+        _ => {},
+    }
+}
+
+/// Function declarations in blocks of sloppy code that also get a `var` binding (B.3.2):
+/// those whose name could be redeclared with `var` at that point without an early error.
+pub fn Compiler.annexb_functions(c: Compiler, body: List) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let lex: Vec<u32> = []
+    for i in 0..body.len { c.lexical_names(c.item(body, i), false, mut lex) }
+    for i in 0..body.len { c.annexb_walk(c.item(body, i), mut lex, mut out) }
+    out
+}
+
+priv fn Compiler.annexb_list(c: Compiler, items: Vec<u32>, mut lex: Vec<u32>, mut out: Vec<u32>) {
+    for s in items {
+        let f = c.labelled_fn(s)
+        if f == NONE { continue }
+        let N.FuncDecl(fi) = c.node(f) else { continue }
+        if c.ast.funcs[fi.to_u64()].is_async || c.ast.funcs[fi.to_u64()].is_generator { continue }
+        if !lex.contains(c.fn_decl_name(f)) { out.push(f) }
+    }
+    let mark = lex.len()
+    for s in items { c.lexical_names(s, true, mut lex) }
+    for s in items { c.annexb_walk(s, mut lex, mut out) }
+    lex.truncate(mark)
+}
+
+priv fn Compiler.annexb_loop(c: Compiler, head: u32, body: u32, mut lex: Vec<u32>, mut out: Vec<u32>) {
+    let mark = lex.len()
+    if head != NONE { c.lexical_names(head, false, mut lex) }
+    c.annexb_walk(body, mut lex, mut out)
+    lex.truncate(mark)
+}
+
+priv fn Compiler.annexb_walk(c: Compiler, s: u32, mut lex: Vec<u32>, mut out: Vec<u32>) {
+    if s == NONE { return }
+    match c.node(s) {
+        .Block(l) => {
+            let items: Vec<u32> = []
+            c.push_list(l, mut items)
+            c.annexb_list(items, mut lex, mut out)
+        },
+        .If { cons, alt, .. } => { c.annexb_walk(cons, mut lex, mut out); c.annexb_walk(alt, mut lex, mut out) },
+        .For { init, body, .. } => c.annexb_loop(init, body, mut lex, mut out),
+        .ForIn { left, body, .. } | .ForOf { left, body, .. } => c.annexb_loop(left, body, mut lex, mut out),
+        .While { body, .. } | .DoWhile { body, .. } | .With { body, .. } => c.annexb_walk(body, mut lex, mut out),
+        .Labeled { body, .. } => c.annexb_walk(body, mut lex, mut out),
+        .Try { block, param, handler, finalizer } => {
+            c.annexb_walk(block, mut lex, mut out)
+            let mark = lex.len()
+            if param != NONE { if !(c.node(param) is .Ident(_)) { c.pattern_names(param, mut lex) } }
+            c.annexb_walk(handler, mut lex, mut out)
+            lex.truncate(mark)
+            c.annexb_walk(finalizer, mut lex, mut out)
+        },
+        .Switch { cases, .. } => {
+            let items: Vec<u32> = []
+            for i in 0..cases.len {
+                if c.node(c.item(cases, i)) is .Case { body, .. } { c.push_list(body, mut items) }
+            }
+            c.annexb_list(items, mut lex, mut out)
+        },
+        _ => {},
+    }
+}
+
+/// Evaluating a hoisted block function declaration copies it to the `var` binding.
+pub fn Compiler.compile_fn_decl_stmt(mut c: Compiler, s: u32) {
+    if !c.annexb.contains(s) { return }
+    let name = c.fn_decl_name(s)
+    c.emit_get_name_static(name, false)
+    c.emit_var_store(name)
+}
+
+/// [v] -> []: stores into the variable-scoped binding of `name`, ignoring lexical bindings in
+/// front of it (they were checked when the declaration was hoisted).
+pub fn Compiler.emit_var_store(mut c: Compiler, name: u32) {
+    let hops: u32 = 0
+    let n = c.scopes.len()
+    for k in 0..n {
+        let si = n - 1 - k
+        if c.scopes[si].dyn == DYN_VAR { let _ = c.emit(Op.EvalVarPut { hops, name }); return }
+        if c.scopes[si].is_var {
+            for b in c.scopes[si].bindings {
+                if b.name == name {
+                    if b.is_env { let _ = c.emit(Op.PutEnv { hops, slot: b.slot }) } else { let _ = c.emit(Op.PutLocal(b.slot)) }
+                    return
+                }
+            }
+        }
+        if c.scopes[si].has_env { hops += 1 }
+    }
+    let _ = c.emit(Op.AnnexBSetGlobal(name))
+}
+
+// ---------------------------------------------------------------- runtime: dynamic references
+
+/// PushDyn: with -> [obj] -> []; eval variable scope -> [] -> [].
+pub fn Vm.op_push_dyn(mut vm: Vm, fi: u64, is_with: bool) {
+    let obj = if is_with { vm.stack[vm.stack.len() - 1] } else { Value.Undef }
+    let e = vm.new_env(2, vm.frames[fi].env)
+    vm.env_set(e, 0, obj)
+    vm.env_set(e, 1, .Bool(is_with))
+    if is_with { vm.stack.truncate(vm.stack.len() - 1) }
+    vm.frames[fi].env = e
+}
+
+/// HasBinding on a dynamic environment.
+priv fn Vm.dyn_has(mut vm: Vm, e: u32, name: u32) -> bool needs { Io } fails { Throw } {
+    let .Obj(o) = vm.env_get(e, 0) else { return false }
+    let k = vm.key_of_atom(name)
+    if !vm.has_property(o, k)? { return false }
+    if vm.env_get(e, 1) is .Bool(true) {
+        let u = vm.get(o, .Sym(SYM_UNSCOPABLES))?
+        if u is .Obj(uo) {
+            let b = vm.get(uo, k)?
+            if vm.to_boolean(b) { return false }
+        }
+    }
+    true
+}
+
+/// DynProbe: [base] -> [base']
+pub fn Vm.op_dyn_probe(mut vm: Vm, hops: u32, name: u32) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    if vm.stack[n - 1] is .Obj(_) { return }
+    let e = vm.env_at(hops)
+    if vm.dyn_has(e, name)? {
+        let b = vm.env_get(e, 0)
+        vm.stack[n - 1] = b
+    }
+}
+
+/// GetBindingValue on an object environment.
+priv fn Vm.dyn_value(mut vm: Vm, o: u32, name: u32, strict: bool) -> Value needs { Io } fails { Throw } {
+    let k = vm.key_of_atom(name)
+    if vm.objs[o.to_u64()].class != CLASS_EVAL_VARS {
+        if !vm.has_property(o, k)? {
+            if strict { fail vm.throw_reference("${vm.str_to_utf8(name)} is not defined") }
+            return .Undef
+        }
+    }
+    vm.get(o, k)?
+}
+
+/// DynGet / DynCallee: true when the base was an object (the static fallback is skipped).
+pub fn Vm.op_dyn_get(mut vm: Vm, name: u32, strict: bool, callee: bool) -> bool needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let base = vm.stack[n - 1]
+    let .Obj(o) = base else { vm.stack.truncate(n - 1); return false }
+    let v = vm.dyn_value(o, name, strict)?
+    vm.stack[n - 1] = v
+    if callee { vm.stack.push(if vm.objs[o.to_u64()].class == CLASS_EVAL_VARS { Value.Undef } else { base }) }
+    true
+}
+
+/// DynSet: [base v] -> [v]
+pub fn Vm.op_dyn_set(mut vm: Vm, name: u32, strict: bool) -> bool needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let v = vm.stack[n - 1]
+    let base = vm.stack[n - 2]
+    let hit = base is .Obj(_)
+    if base is .Obj(o) {
+        let k = vm.key_of_atom(name)
+        let exists = vm.has_property(o, k)?
+        if !exists && strict { fail vm.throw_reference("${vm.str_to_utf8(name)} is not defined") }
+        vm.put_value(base, k, v, strict)?
+    }
+    vm.stack.truncate(n - 1)
+    vm.stack[n - 2] = v
+    hit
+}
+
+/// DynDelete: [base] -> [bool]
+pub fn Vm.op_dyn_delete(mut vm: Vm, name: u32) -> bool needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let .Obj(o) = vm.stack[n - 1] else { vm.stack.truncate(n - 1); return false }
+    let r = vm.delete_prop(o, vm.key_of_atom(name))?
+    vm.stack[n - 1] = .Bool(r)
+    true
+}
+
+/// The variable object of the DYN_VAR environment `hops` up, created on demand.
+priv fn Vm.eval_vars_object(mut vm: Vm, hops: u32) -> u32 {
+    let e = vm.env_at(hops)
+    if vm.env_get(e, 0) is .Obj(o) { return o }
+    let o = vm.alloc(Kind.Ordinary, .Null, CLASS_EVAL_VARS)
+    vm.env_set(e, 0, .Obj(o))
+    o
+}
+
+/// EvalVarDecl: CreateMutableBinding(name, deletable) unless present.
+pub fn Vm.op_eval_var_decl(mut vm: Vm, hops: u32, name: u32) {
+    let o = vm.eval_vars_object(hops)
+    let k = vm.key_of_atom(name)
+    if vm.find_prop(o, k) == NONE { vm.push_prop(o, Prop { key: k, value: .Undef, setter: .Undef, flags: F_DEFAULT }) }
+}
+
+/// EvalVarPut: [v] -> []
+pub fn Vm.op_eval_var_put(mut vm: Vm, hops: u32, name: u32) {
+    let v = vm.stack[vm.stack.len() - 1]
+    let o = vm.eval_vars_object(hops)
+    vm.put(o, vm.key_of_atom(name), v, F_DEFAULT)
+    vm.stack.truncate(vm.stack.len() - 1)
+}
+
+// ---------------------------------------------------------------- runtime: mapped arguments
+
+/// Copies the current parameter values into a mapped arguments object's properties. Called
+/// before the object's own properties are read.
+pub fn Vm.mapped_sync(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let Kind.MappedArgs { env, map } = vm.objs[oi].kind else { return }
+    for i in 0..map.len() {
+        if map[i] == NONE { continue }
+        let v = vm.env_get(env, map[i])
+        let pi = vm.find_prop(o, .Idx(i.to_u32()))
+        if pi != NONE { vm.objs[oi].props[pi.to_u64()].value = v }
+    }
+}
+
+priv fn Vm.mapped_slot(vm: Vm, o: u32, key: PropKey) -> (u32, u32) {
+    let Kind.MappedArgs { env, map } = vm.objs[o.to_u64()].kind else { return (NONE, NONE) }
+    let .Idx(i) = key else { return (NONE, NONE) }
+    if i.to_u64() >= map.len() { return (NONE, NONE) }
+    (env, map[i.to_u64()])
+}
+
+pub fn Vm.mapped_unmap(mut vm: Vm, o: u32, key: PropKey) {
+    let (_, slot) = vm.mapped_slot(o, key)
+    if slot == NONE { return }
+    let .Idx(i) = key else { return }
+    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .MappedArgs { env, map } => {
+            let m = map
+            m[i.to_u64()] = NONE
+            vm.objs[o.to_u64()].kind = Kind.MappedArgs { env, map: m }
+        },
+        other => { vm.objs[o.to_u64()].kind = other },
+    }
+}
+
+/// After a successful [[DefineOwnProperty]] on a mapped arguments object.
+pub fn Vm.mapped_defined(mut vm: Vm, o: u32, key: PropKey, d: Desc) {
+    let (env, slot) = vm.mapped_slot(o, key)
+    if slot == NONE { return }
+    if d.is_accessor() { vm.mapped_unmap(o, key); return }
+    if d.has_value { vm.env_set(env, slot, d.value) }
+    if d.has_writable && !d.writable { vm.mapped_unmap(o, key) }
+}

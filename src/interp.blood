@@ -232,7 +232,7 @@ priv fn Vm.pop(mut vm: Vm) -> Value { vm.stack.pop() ?? .Undef }
 priv fn Vm.top(vm: Vm) -> Value { vm.stack[vm.stack.len() - 1] }
 
 /// Environment `hops` levels up from the current frame's env.
-priv fn Vm.env_at(vm: Vm, hops: u32) -> u32 {
+pub fn Vm.env_at(vm: Vm, hops: u32) -> u32 {
     let e = vm.frames[vm.frames.len() - 1].env
     for _ in 0..hops.to_u64() {
         let Kind.Env { parent, .. } = vm.objs[e.to_u64()].kind else { return NONE }
@@ -241,14 +241,14 @@ priv fn Vm.env_at(vm: Vm, hops: u32) -> u32 {
     e
 }
 
-priv fn Vm.env_get(vm: Vm, e: u32, slot: u32) -> Value {
+pub fn Vm.env_get(vm: Vm, e: u32, slot: u32) -> Value {
     match vm.objs[e.to_u64()].kind {
         .Env { slots, .. } => slots[slot.to_u64()],
         _ => .Undef,
     }
 }
 
-priv fn Vm.env_set(mut vm: Vm, e: u32, slot: u32, v: Value) {
+pub fn Vm.env_set(mut vm: Vm, e: u32, slot: u32, v: Value) {
     let k = std.mem.replace(mut vm.objs[e.to_u64()].kind, Kind.Ordinary)
     match move k {
         .Env { slots, parent } => {
@@ -312,6 +312,18 @@ priv fn Vm.make_arguments(mut vm: Vm) -> Value {
         vm.push_prop(o, Prop { key: .Atom(A_CALLEE), value: vm.frames[fi].func, setter: .Undef, flags: F_HIDDEN })
     }
     .Obj(o)
+}
+
+/// Arguments object whose indices alias the parameter bindings of the current environment.
+priv fn Vm.make_mapped_arguments(mut vm: Vm, id: u32) -> Value {
+    let a = vm.make_arguments()
+    let .Obj(o) = a else { return a }
+    let fi = vm.frames.len() - 1
+    let argc = vm.frames[fi].argc.to_u64()
+    let map: Vec<u32> = []
+    for s in vm.lang.arg_maps[id.to_u64()] { if map.len() < argc { map.push(s) } }
+    vm.objs[o.to_u64()].kind = Kind.MappedArgs { env: vm.frames[fi].env, map }
+    a
 }
 
 /// Array.prototype.values (used for arguments[Symbol.iterator]).
@@ -450,33 +462,12 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 let strict = vm.protos[pi].strict
                 vm.set_global(a, v, strict)?
             },
-            .DeclareGlobalLex { name, is_const } => vm.declare_global_lex(name, is_const)?,
             .InitGlobalLex(a) => {
                 let v = vm.pop()
                 let Option.Some(slot) = vm.global_lex_names.lookup(a) else { continue }
                 vm.global_lex[slot.to_u64()] = v
             },
-            .DeclareGlobalVar(a) => {
-                let k = vm.key_of_atom(a)
-                let g = vm.global
-                if !vm.has_own(g, k)? {
-                    if vm.objs[g.to_u64()].extensible {
-                        let _ = vm.define_own(g, k, data_desc(.Undef, F_WRITABLE | F_ENUMERABLE))?
-                    }
-                }
-            },
-            .DeclareGlobalFunc(a) => {
-                let f = vm.pop()
-                let k = vm.key_of_atom(a)
-                let g = vm.global
-                let existing = vm.get_own_desc(g, k)
-                let full = match existing { .Some(d) => d.configurable, .None => true }
-                if full {
-                    let _ = vm.define_own(g, k, data_desc(f, F_WRITABLE | F_ENUMERABLE))?
-                } else {
-                    let _ = vm.define_own(g, k, Desc { value: f, has_value: true })?
-                }
-            },
+            .DeclareGlobalFunc(a) => vm.op_global_func(a, false)?,
             .LoadThis => {
                 let t = vm.frames[fi].this_val
                 if t is .Empty { fail vm.throw_reference("Must call super constructor in derived class before accessing 'this'") }
@@ -792,10 +783,6 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 let base = vm.stack.len() - argc.to_u64() - 2
                 vm.call_op(base, argc.to_u64(), false, .Undef)?
             },
-            .CallEval(argc) => {
-                let base = vm.stack.len() - argc.to_u64() - 2
-                vm.call_op(base, argc.to_u64(), false, .Undef)?
-            },
             .New(argc) => {
                 let base = vm.stack.len() - argc.to_u64() - 2
                 let f = vm.stack[base]
@@ -1045,17 +1032,57 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             },
             .AsyncIterStep(t) => vm.op_async_iter_step(fi, t)?,
             .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method"),
-            .CallEvalParams { argc, names, count } => {
-                let base = vm.stack.len() - argc.to_u64() - 2
-                vm.check_param_eval(pi, base, argc.to_u64(), names, count)?
-                vm.call_op(base, argc.to_u64(), false, .Undef)?
-            },
             .GetAsyncIter => {
                 let o = vm.pop()
                 let (it, next) = vm.get_async_iterator(o)?
                 vm.stack.push(it)
                 vm.stack.push(next)
             },
+            // --- language gaps ---
+            .DirectEval { argc, site } => vm.op_direct_eval(fi, argc.to_u64(), site)?,
+            .DirectEvalSpread(site) => {
+                let arr = vm.pop()
+                let .Obj(ao) = arr else { continue }
+                let n = vm.array_len(ao).to_u64()
+                for i in 0..n {
+                    let v = vm.dense_get(ao, i)
+                    vm.stack.push(if v is .Empty { Value.Undef } else { v })
+                }
+                vm.op_direct_eval(fi, n, site)?
+            },
+            .PushDyn { is_with } => vm.op_push_dyn(fi, is_with),
+            .DynProbe { hops, name } => vm.op_dyn_probe(hops, name)?,
+            .DynGet { name, target } => {
+                if vm.op_dyn_get(name, vm.protos[pi].strict, false)? { vm.frames[fi].pc = target }
+            },
+            .DynCallee { name, target } => {
+                if vm.op_dyn_get(name, vm.protos[pi].strict, true)? { vm.frames[fi].pc = target }
+            },
+            .DynSet { name, target } => {
+                if vm.op_dyn_set(name, vm.protos[pi].strict)? { vm.frames[fi].pc = target }
+            },
+            .DynDelete { name, target } => {
+                if vm.op_dyn_delete(name)? { vm.frames[fi].pc = target }
+            },
+            .EvalVarDecl { hops, name } => vm.op_eval_var_decl(hops, name),
+            .EvalVarPut { hops, name } => vm.op_eval_var_put(hops, name),
+            .GlobalCheck(id) => vm.op_global_check(id)?,
+            .GlobalVars(id) => vm.op_global_vars(id)?,
+            .DeclareEvalFunc(a) => vm.op_global_func(a, true)?,
+            .AnnexBSetGlobal(a) => vm.op_annexb_set_global(a)?,
+            .DeleteGlobalName(a) => vm.op_delete_global(a)?,
+            .GlobalProbe(a) => {
+                let r = vm.global_lex_names.contains(a) || vm.has_property(vm.global, vm.key_of_atom(a))?
+                vm.stack.push(.Bool(r))
+            },
+            .SetGlobalProbed(a) => {
+                let v = vm.pop()
+                if vm.pop() is .Bool(false) { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
+                vm.set_global(a, v, true)?
+                vm.stack.push(v)
+            },
+            .LoadMappedArguments(id) => { let a = vm.make_mapped_arguments(id); vm.stack.push(a) },
+            .TemplateObject(id) => { let t = vm.template_object(id)?; vm.stack.push(t) },
             _ => fail vm.throw_syntax("unsupported operation"),
         }
     }
@@ -1063,7 +1090,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
 
 /// Executes a Call/New op: bytecode functions get a new frame in the current loop; everything
 /// else runs immediately and its result replaces [callee this args].
-priv fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) needs { Io } fails { Throw } {
+pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) needs { Io } fails { Throw } {
     let f = vm.stack[base]
     if f is .Obj(fo) {
         if vm.objs[fo.to_u64()].kind is .Closure { .. } && !vm.is_async_fn_closure(fo) {
@@ -1323,21 +1350,6 @@ priv fn Vm.set_global(mut vm: Vm, a: u32, v: Value, strict: bool) needs { Io } f
         if !vm.has_property(g, k)? { fail vm.throw_reference("${vm.str_to_utf8(a)} is not defined") }
     }
     vm.put_value(.Obj(g), k, v, strict)?
-}
-
-priv fn Vm.declare_global_lex(mut vm: Vm, a: u32, is_const: bool) needs { Io } fails { Throw } {
-    if vm.global_lex_names.contains(a) {
-        fail vm.throw_syntax("Identifier '${vm.str_to_utf8(a)}' has already been declared")
-    }
-    let g = vm.global
-    let k = vm.key_of_atom(a)
-    if vm.get_own_desc(g, k) is .Some(d) {
-        if !d.configurable { fail vm.throw_syntax("Identifier '${vm.str_to_utf8(a)}' has already been declared") }
-    }
-    let slot = vm.global_lex.len().to_u32()
-    vm.global_lex.push(.Empty)
-    vm.global_lex_const.push(is_const)
-    vm.global_lex_names.insert(a, slot)
 }
 
 /// SetFunctionName(f, key, prefix): prefix 0 none, 1 "get", 2 "set".

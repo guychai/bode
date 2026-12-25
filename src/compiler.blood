@@ -36,6 +36,10 @@ pub struct Scope {
     is_func: bool
     /// Index into Compiler.fns of the function owning this scope.
     fn_index: u32
+    /// Variable scope: `var` declarations (also from eval) land here.
+    is_var: bool = false
+    /// DYN_*: bindings are looked up in an object at runtime (scope_dynamic.blood).
+    dyn: u8 = 0
 }
 
 @derive(Copy)
@@ -87,6 +91,8 @@ pub struct FnState {
     /// Top-level script code: var/function declarations become global object properties.
     is_script_top: bool
     has_eval: bool
+    /// Register holding the completion value (scripts and eval code), else NONE.
+    cv: u32
 }
 
 pub struct Compiler {
@@ -102,10 +108,28 @@ pub struct Compiler {
     num_atoms: Map<u64, u32>
     /// BigInt literal property keys (pool id) -> atom of their decimal string.
     big_atoms: Map<u32, u32>
+    lang: LangTables
+    /// Block function declarations that also assign a `var` binding (Annex B.3.2).
+    annexb: Set<u32>
 }
 
 /// Compiles a parsed script. Returns the index of the top-level proto in `vm.protos`.
 pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 fails { SyntaxError } {
+    let c = new_compiler(mut vm, move ast, script)
+    let top = c.compile_top()?
+    vm.finish_compiler(move c, top)
+}
+
+/// Moves the compiled protos and side tables into the VM; returns the absolute index of `top`.
+pub fn Vm.finish_compiler(mut vm: Vm, move c: Compiler, top: u32) -> u32 {
+    let base = c.proto_base
+    let Compiler { protos, lang, .. } = move c
+    for p in move protos { vm.protos.push(p) }
+    vm.add_lang_tables(move lang)
+    top + base
+}
+
+pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
     let atoms: Vec<u32> = []
     let n = ast.pool.items.len()
     for i in 0..n {
@@ -131,11 +155,10 @@ pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 fails { Syn
         }
     }
     let base = vm.protos.len().to_u32()
-    let c = Compiler { ast, atoms, protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms, big_atoms }
-    let top = c.compile_top()?
-    let Compiler { protos, .. } = move c
-    for p in move protos { vm.protos.push(p) }
-    top + base
+    Compiler {
+        ast, atoms, protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms, big_atoms,
+        lang: vm.next_lang_tables(), annexb: Set.new(),
+    }
 }
 
 // ---------------------------------------------------------------- emission helpers
@@ -168,6 +191,10 @@ pub fn Compiler.patch(mut c: Compiler, at: u32, target: u32) {
         .TryStart(_) => Op.TryStart(target),
         .ForInNext(_) => Op.ForInNext(target),
         .IterStep(_) => Op.IterStep(target),
+        .DynGet { name, .. } => Op.DynGet { name, target },
+        .DynCallee { name, .. } => Op.DynCallee { name, target },
+        .DynSet { name, .. } => Op.DynSet { name, target },
+        .DynDelete { name, .. } => Op.DynDelete { name, target },
         other => other,
     }
     c.fns[fi].code[i] = np
@@ -251,6 +278,11 @@ pub fn Compiler.collect_all_names(c: Compiler, root: u32, mut out: Set<u32>) {
             .Class(ci) | .ClassDecl(ci) => c.push_class_nodes(ci, mut work),
             .This => { let _ = out.insert(A_EMPTY); c.class_names(n, mut out) },
             .Super | .PrivateName(_) | .PrivateMember { .. } => { c.class_names(n, mut out); c.children(n, mut work) },
+            .Call { .. } => {
+                // a direct eval may reference anything (NONE)
+                if c.is_eval_call(n) { let _ = out.insert(NONE) }
+                c.children(n, mut work)
+            },
             _ => c.children(n, mut work),
         }
     }
@@ -281,10 +313,8 @@ pub fn Compiler.captured_names(c: Compiler, fi: u32) -> Set<u32> {
         match c.node(n) {
             .Func(nfi) | .FuncDecl(nfi) => c.collect_all_names(n, mut out),
             .Class(_) | .ClassDecl(_) => c.collect_all_names(n, mut out),
-            .Call { callee, .. } => {
-                if c.node(callee) is .Ident(id) {
-                    if c.atom(id) == c.atom(KW_EVAL) { let _ = out.insert(NONE) }
-                }
+            .Call { .. } => {
+                if c.is_eval_call(n) { let _ = out.insert(NONE) }
                 c.children(n, mut work)
             },
             _ => c.children(n, mut work),
@@ -396,8 +426,8 @@ pub fn Compiler.resolve(c: Compiler, name: u32) -> Loc {
 
 pub fn needs_tdz(kind: u8) -> bool { kind == BK_LET || kind == BK_CONST || kind == BK_CLASS || kind == BK_CLASS_INNER || kind == BK_PARAM_TDZ }
 
-/// Emits code to push the value of identifier `name`.
-pub fn Compiler.emit_get_name(mut c: Compiler, name: u32, for_typeof: bool) {
+/// Like emit_get_name, ignoring dynamic scopes in between.
+pub fn Compiler.emit_get_name_static(mut c: Compiler, name: u32, for_typeof: bool) {
     match c.resolve(name) {
         .Local { slot, kind } => {
             if needs_tdz(kind) { let _ = c.emit(Op.GetLocalChecked { slot, name }) } else { let _ = c.emit(Op.GetLocal(slot)) }
@@ -411,8 +441,8 @@ pub fn Compiler.emit_get_name(mut c: Compiler, name: u32, for_typeof: bool) {
     }
 }
 
-/// Emits code storing the top of stack into `name` (value stays on the stack).
-pub fn Compiler.emit_set_name(mut c: Compiler, name: u32) {
+/// Like emit_set_name, ignoring dynamic scopes in between.
+pub fn Compiler.emit_set_name_static(mut c: Compiler, name: u32) {
     let strict = c.fns[c.f()].strict
     match c.resolve(name) {
         .Local { slot, kind } => {
@@ -504,7 +534,7 @@ pub fn Compiler.declare_lexical(mut c: Compiler, l: List, mut funcs: Vec<u32>) {
     }
 }
 
-priv fn Compiler.declare_lexical_stmt(mut c: Compiler, s: u32, mut funcs: Vec<u32>) {
+pub fn Compiler.declare_lexical_stmt(mut c: Compiler, s: u32, mut funcs: Vec<u32>) {
     match c.node(s) {
         .VarDecl { kind, decls } => {
             if kind != DECL_VAR {
@@ -524,6 +554,10 @@ priv fn Compiler.declare_lexical_stmt(mut c: Compiler, s: u32, mut funcs: Vec<u3
             let nm = c.ast.funcs[fi.to_u64()].name
             let _ = c.declare(c.atom(nm), BK_FUNC)
             funcs.push(s)
+        },
+        .Labeled { .. } => {
+            let f = c.labelled_fn(s)
+            if f != NONE { c.declare_lexical_stmt(f, mut funcs) }
         },
         .ExportDecl(d) => c.declare_lexical_stmt(d, mut funcs),
         .ExportDefault(d) => c.declare_lexical_stmt(d, mut funcs),
@@ -551,34 +585,13 @@ pub fn Compiler.hoist_functions(mut c: Compiler, funcs: Vec<u32>) fails { Syntax
 pub fn Compiler.new_fn(mut c: Compiler, fnode: u32, proto_idx: u32) {
     let f = c.ast.funcs[fnode.to_u64()]
     let captured = c.captured_names(fnode)
-    let has_eval = captured.contains(NONE) || c.func_has_direct_eval(fnode)
-    let outer_eval = if c.fns.len() > 0 { c.fns[c.f()].has_eval } else { false }
+    let has_eval = captured.contains(NONE)
     c.fns.push(FnState {
         code: [], pos: [], nlocals: 0, scope_base: c.scopes.len(), captured, ctl: [], finallies: [],
         patches: [], labels: [], pending_labels: [], fnode, proto_idx, strict: f.strict,
         is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, is_script_top: false,
-        has_eval: has_eval || outer_eval,
+        has_eval, cv: NONE,
     })
-}
-
-/// Direct `eval(...)` call anywhere in the function's own body (not nested functions).
-priv fn Compiler.func_has_direct_eval(c: Compiler, fi: u32) -> bool {
-    let work: Vec<u32> = []
-    c.push_func_nodes(fi, mut work)
-    let ev = c.atom(KW_EVAL)
-    while work.len() > 0 {
-        let n = work.pop() ?? NONE
-        if n == NONE { continue }
-        match c.node(n) {
-            .Func(_) | .FuncDecl(_) => {},
-            .Call { callee, .. } => {
-                if c.node(callee) is .Ident(id) { if c.atom(id) == ev { return true } }
-                c.children(n, mut work)
-            },
-            _ => c.children(n, mut work),
-        }
-    }
-    false
 }
 
 pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
@@ -590,8 +603,10 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
     c.fns[fi].is_script_top = true
     c.push_scope(true)
     let body = c.ast.funcs[top.to_u64()].body
+    c.cv_enable()
     // Global declarations: vars and functions on the global object; lexicals in the global
     // lexical record. Nothing is a frame local at script top level.
+    let gd = GlobalDecls {}
     let vars: Vec<u32> = []
     c.collect_var_names(body, mut vars)
     let funcs: Vec<u32> = []
@@ -605,24 +620,33 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
                     for j in 0..decls.len {
                         if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut names) }
                     }
-                    for nm in names { let _ = c.emit(Op.DeclareGlobalLex { name: nm, is_const: kind == DECL_CONST }) }
+                    for nm in names { gd.lex.push(nm); gd.lex_const.push(kind == DECL_CONST) }
                 }
             },
             .ClassDecl(ci) => {
                 let nm = c.atom(c.ast.classes[ci.to_u64()].name)
-                let _ = c.emit(Op.DeclareGlobalLex { name: nm, is_const: false })
+                gd.lex.push(nm)
+                gd.lex_const.push(false)
             },
+            .Labeled { .. } => { let f = c.labelled_fn(s); if f != NONE { funcs.push(f) } },
             _ => {},
         }
     }
-    for v in vars { let _ = c.emit(Op.DeclareGlobalVar(v)) }
+    for s in funcs { gd.funcs.push(c.fn_decl_name(s)) }
+    if !c.fns[fi].strict {
+        for s in c.annexb_functions(body) { let _ = c.annexb.insert(s); gd.annexb.push(c.fn_decl_name(s)) }
+    }
+    for v in vars { if !gd.vars.contains(v) { gd.vars.push(v) } }
+    let did = c.lang.decl_base + c.lang.decls.len().to_u32()
+    c.lang.decls.push(gd)
+    let _ = c.emit(Op.GlobalCheck(did))
     c.hoist_functions(funcs)?
-    // Completion value of the script (for eval-like use): kept in a dedicated local.
+    let _ = c.emit(Op.GlobalVars(did))
     for i in 0..body.len {
         let s = c.item(body, i)
         c.compile_stmt(s)?
     }
-    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.GetLocal(c.fns[fi].cv))
     let _ = c.emit(Op.Return)
     c.finish_fn(top, idx, false)
     idx
@@ -637,7 +661,7 @@ pub fn placeholder_proto() -> FuncProto {
 
 /// Pops the current FnState and its scopes, storing the finished proto.
 pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) {
-    let st = c.fns.pop() ?? FnState { code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [], pending_labels: [], fnode: 0, proto_idx: 0, strict: false, is_arrow: false, kind: 0, cur_pos: 0, is_script_top: false, has_eval: false }
+    let st = c.fns.pop() ?? FnState { code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [], pending_labels: [], fnode: 0, proto_idx: 0, strict: false, is_arrow: false, kind: 0, cur_pos: 0, is_script_top: false, has_eval: false, cv: NONE }
     let env_size = if st.scope_base < c.scopes.len() { c.scopes[st.scope_base].env_size } else { 0 }
     c.scopes.truncate(st.scope_base)
     let f = c.ast.funcs[fnode.to_u64()]
@@ -668,50 +692,61 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     let f = c.ast.funcs[fi.to_u64()]
     c.check_params_no_yield_await(f.params)?
     if f.is_async && f.kind == FK_ARROW { c.check_async_arrow_params(f.params)? }
+    let sloppy = !f.strict
+    let pexpr = !f.simple_params && c.params_have_exprs(fi)
+    let params_eval = sloppy && c.params_have_eval(fi)
+    let body_eval = sloppy && c.body_has_eval(fi)
+    let callee_name = if f.is_named_expr { c.atom(f.name) } else { NONE }
+    if callee_name != NONE && (params_eval || body_eval) {
+        // eval may declare a variable shadowing the function's name: keep it in an outer scope
+        c.push_scope(false)
+        let _ = c.declare(callee_name, BK_CALLEE)
+        let _ = c.emit(Op.PushEnv(c.scopes[c.scopes.len() - 1].env_size))
+        let _ = c.emit(Op.LoadCallee)
+        c.emit_init_name(callee_name)
+        callee_name = NONE
+    }
+    if params_eval || (body_eval && !pexpr) { c.push_dyn_scope(DYN_VAR) }
     c.push_scope(true)
     let fsi = c.scopes.len() - 1
-    // Declarations: params, callee name, arguments, vars, top-level functions/lexicals.
+    c.scopes[fsi].is_var = !pexpr
+    // Declarations: params, arguments, vars, top-level functions/lexicals, callee name.
     let param_names: Vec<u32> = []
     for i in 0..f.params.len { c.pattern_names(c.item(f.params, i), mut param_names) }
+    let args_atom = c.atom(KW_ARGUMENTS)
+    let has_args_binding = f.kind != FK_ARROW && f.kind != FK_CLASS_FIELD_INIT && !param_names.contains(args_atom) && c.func_references(fi, args_atom)
+    if has_args_binding && !pexpr {
+        // a function or lexical declaration named arguments also shadows
+        let own: Vec<u32> = []
+        for i in 0..f.body.len { c.lexical_names(c.item(f.body, i), true, mut own) }
+        if own.contains(args_atom) { has_args_binding = false }
+    }
+    let mapped = has_args_binding && sloppy && f.simple_params && f.params.len > 0
+    if mapped {
+        // parameters aliased by the arguments object live in the environment
+        let cfi = c.f()
+        for nm in param_names { let _ = c.fns[cfi].captured.insert(nm) }
+    }
     // non-simple parameter lists initialize left to right with TDZ (x = y, y) throws
     let pk = if f.simple_params { BK_PARAM } else { BK_PARAM_TDZ }
     for nm in param_names { let _ = c.declare(nm, pk) }
-    let args_atom = c.atom(KW_ARGUMENTS)
-    let uses_args = f.kind != FK_ARROW && f.kind != FK_CLASS_FIELD_INIT && c.func_references(fi, args_atom)
-    let body_lex: Vec<u32> = []
-    let body_funcs: Vec<u32> = []
-    // var names
+    if has_args_binding { let _ = c.declare(args_atom, BK_ARGS) }
     let vars: Vec<u32> = []
     c.collect_var_names(f.body, mut vars)
-    let has_args_binding = false
-    if uses_args {
-        let shadowed = false
-        for b in c.scopes[fsi].bindings { if b.name == args_atom { shadowed = true } }
-        // a function declaration or lexical declaration named arguments also shadows
-        for i in 0..f.body.len {
-            let s = c.item(f.body, i)
-            match c.node(s) {
-                .FuncDecl(dfi) => { if c.atom(c.ast.funcs[dfi.to_u64()].name) == args_atom { shadowed = true } },
-                .VarDecl { kind, decls } => {
-                    if kind != DECL_VAR {
-                        let nms: Vec<u32> = []
-                        for j in 0..decls.len { if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut nms) } }
-                        if nms.contains(args_atom) { shadowed = true }
-                    }
-                },
-                _ => {},
-            }
-        }
-        if !shadowed {
-            let _ = c.declare(args_atom, BK_ARGS)
-            has_args_binding = true
+    if sloppy {
+        for s in c.annexb_functions(f.body) {
+            let nm = c.fn_decl_name(s)
+            if param_names.contains(nm) { continue }
+            let _ = c.annexb.insert(s)
+            vars.push(nm)
         }
     }
-    for v in vars { let _ = c.declare(v, BK_VAR) }
-    c.declare_lexical(f.body, mut body_funcs)
-    let _ = body_lex
+    let body_funcs: Vec<u32> = []
+    if !pexpr {
+        for v in vars { let _ = c.declare(v, BK_VAR) }
+        c.declare_lexical(f.body, mut body_funcs)
+    }
     // Named function expression: its own name, unless shadowed by params/vars/etc.
-    let callee_name = if f.is_named_expr { c.atom(f.name) } else { NONE }
     if callee_name != NONE {
         let exists = false
         for b in c.scopes[fsi].bindings { if b.name == callee_name { exists = true } }
@@ -738,12 +773,24 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
         }
     }
     if has_args_binding {
-        let _ = c.emit(Op.LoadArguments)
+        if mapped {
+            let map: Vec<u32> = []
+            for i in 0..param_names.len() {
+                // duplicate parameter names: the last one is the binding
+                let last = true
+                for j in (i + 1)..param_names.len() { if param_names[j] == param_names[i] { last = false } }
+                let slot: u32 = NONE
+                if last { if c.resolve(param_names[i]) is .Env { slot: ps, .. } { slot = ps } }
+                map.push(slot)
+            }
+            c.lang.arg_maps.push(map)
+            let _ = c.emit(Op.LoadMappedArguments(c.lang.arg_map_base + (c.lang.arg_maps.len() - 1).to_u32()))
+        } else {
+            let _ = c.emit(Op.LoadArguments)
+        }
         c.emit_init_name(args_atom)
     }
     // Parameters
-    let (pe_names, pe_count) = c.emit_param_eval_info(f.params)
-    let params_pc = c.here()
     for i in 0..f.params.len {
         let p = c.item(f.params, i)
         c.set_pos(p)
@@ -762,7 +809,36 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
             },
         }
     }
-    c.mark_param_evals(params_pc, pe_names, pe_count)
+    if pexpr {
+        // Separate variable environment for the body: closures in the parameters do not see its
+        // declarations. Vars named like a parameter start with the parameter's value.
+        let fnames: Vec<u32> = []
+        for i in 0..f.body.len {
+            let s = c.labelled_fn(c.item(f.body, i))
+            if s != NONE { fnames.push(c.fn_decl_name(s)) }
+        }
+        let copied: Vec<u32> = []
+        for v in vars {
+            if copied.contains(v) || fnames.contains(v) { continue }
+            if param_names.contains(v) || (has_args_binding && v == args_atom) {
+                copied.push(v)
+                c.emit_get_name_static(v, false)
+            }
+        }
+        if body_eval {
+            c.push_dyn_scope(DYN_VAR)
+            let cfi = c.f()
+            c.fns[cfi].ctl.push(Ctl.Env)
+        }
+        c.push_scope(false)
+        let bsi = c.scopes.len() - 1
+        c.scopes[bsi].is_var = true
+        for v in vars { let _ = c.declare(v, BK_VAR) }
+        c.declare_lexical(f.body, mut body_funcs)
+        c.enter_scope_runtime()
+        let nc = copied.len()
+        for k in 0..nc { c.emit_init_name(copied[nc - 1 - k]) }
+    }
     c.hoist_functions(body_funcs)?
     if f.is_generator { c.emit_gen_start() }
     if f.expr_body != NONE {
@@ -771,6 +847,10 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     } else {
         for i in 0..f.body.len {
             c.compile_stmt(c.item(f.body, i))?
+        }
+        if pexpr {
+            c.exit_scope_runtime()
+            c.scopes.truncate(c.scopes.len() - 1)
         }
         let _ = c.emit(Op.Undef)
         c.class_before_return()
@@ -790,6 +870,7 @@ priv fn Compiler.func_references(c: Compiler, fi: u32, name: u32) -> bool {
         if n == NONE { continue }
         match c.node(n) {
             .Ident(id) => { if c.atom(id) == name { return true } },
+            .Call { .. } => { if c.is_eval_call(n) { return true }; c.children(n, mut work) },
             .Func(nfi) => {
                 // arrows see the enclosing arguments; other functions have their own
                 if c.ast.funcs[nfi.to_u64()].kind == FK_ARROW { c.push_func_nodes(nfi, mut work) }
@@ -814,6 +895,7 @@ pub fn Compiler.compile_block_body(mut c: Compiler, l: List) fails { SyntaxError
         match c.node(c.item(l, i)) {
             .VarDecl { kind, .. } => { if kind != DECL_VAR { needs = true } },
             .ClassDecl(_) | .FuncDecl(_) => needs = true,
+            .Labeled { .. } => { if c.labelled_fn(c.item(l, i)) != NONE { needs = true } },
             _ => {},
         }
     }
@@ -833,10 +915,11 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
     c.set_pos(s)
     let labels = std.mem.take(mut c.fns[c.f()].pending_labels)
     match c.node(s) {
-        .ExprStmt(e) => { c.compile_expr(e)?; let _ = c.emit(Op.Pop) },
-        .Directive(_) | .Empty | .Debugger => {},
+        .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
+        .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
+        .Empty | .Debugger => {},
         .VarDecl { kind, decls } => c.compile_var_decl(kind, decls)?,
-        .FuncDecl(_) => {},
+        .FuncDecl(_) => c.compile_fn_decl_stmt(s),
         .ClassDecl(ci) => {
             c.compile_class(ci)?
             let nm = c.atom(c.ast.classes[ci.to_u64()].name)
@@ -848,6 +931,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         },
         .If { cond, cons, alt } => {
             c.compile_expr(cond)?
+            c.cv_reset()
             let j = c.emit(Op.JmpIfFalse(0))
             c.compile_stmt(cons)?
             if alt != NONE {
@@ -870,6 +954,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         },
         .Throw(e) => { c.compile_expr(e)?; let _ = c.emit(Op.Throw) },
         .While { cond, body } => {
+            c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
             c.compile_expr(cond)?
@@ -881,6 +966,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
             c.pop_breakable(bi, NONE)
         },
         .DoWhile { body, cond } => {
+            c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
             c.compile_stmt(body)?
@@ -924,7 +1010,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         },
         .Try { block, param, handler, finalizer } => c.compile_try(block, param, handler, finalizer)?,
         .Switch { disc, cases } => c.compile_switch(labels, disc, cases)?,
-        .With { .. } => fail c.err(s, "with statement is not supported yet"),
+        .With { obj, body } => c.compile_with(obj, body)?,
         .Import { .. } | .ExportNamed { .. } | .ExportAll { .. } | .ExportDecl(_) | .ExportDefault(_) => {
             fail c.err(s, "modules are not supported yet")
         },
@@ -1241,6 +1327,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
 }
 
 priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, cond: u32, update: u32, body: u32) fails { SyntaxError } {
+    c.cv_reset()
     let lexical = false
     let names: Vec<u32> = []
     if init != NONE {
@@ -1328,6 +1415,7 @@ pub fn Compiler.close_for_scope(mut c: Compiler) {
 }
 
 priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
+    c.cv_reset()
     // Annex B: for (var x = init in obj)
     if c.node(left) is .VarDecl { kind, decls } {
         let d = c.item(decls, 0)
@@ -1364,6 +1452,7 @@ priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u3
 }
 
 priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
+    c.cv_reset()
     let opened = c.open_for_scope(left)
     c.compile_expr(right)?
     if opened { c.close_for_scope() }
@@ -1400,6 +1489,7 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
 }
 
 priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u32, finalizer: u32) fails { SyntaxError } {
+    c.cv_reset()
     let fi = c.f()
     let rec: u32 = NONE
     let jtry_fin: u32 = NONE
@@ -1419,6 +1509,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
         let jend = c.emit(Op.Jmp(0))
         c.patch_here(jtry)
         // [exc]
+        c.cv_reset()
         if param == NONE {
             let _ = c.emit(Op.Pop)
             c.compile_stmt(handler)?
@@ -1426,7 +1517,8 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
             c.push_scope(false)
             let names: Vec<u32> = []
             c.pattern_names(param, mut names)
-            for nm in names { let _ = c.declare(nm, BK_CATCH) }
+            let ck = if c.node(param) is .Ident(_) { BK_CATCH_SIMPLE } else { BK_CATCH }
+            for nm in names { let _ = c.declare(nm, ck) }
             c.enter_scope_runtime()
             c.compile_binding_init(param)?
             c.compile_stmt(handler)?
@@ -1453,7 +1545,9 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
         let entries = c.fns[fi].finallies[rec.to_u64()].entries.clone()
         for e in entries { c.patch(e, fin) }
         c.fns[fi].ctl.push(Ctl.Stack(2))
+        let saved = c.cv_save()
         c.compile_stmt(finalizer)?
+        c.cv_restore(saved)
         let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
         // dispatch on kind: [value kind]
         let _ = c.emit(Op.Dup)
@@ -1485,6 +1579,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
 }
 
 priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u32, cases: List) fails { SyntaxError } {
+    c.cv_reset()
     c.compile_expr(disc)?
     let fi = c.f()
     c.fns[fi].ctl.push(Ctl.Stack(1))
@@ -1541,7 +1636,6 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
         .This => { let _ = c.emit(Op.LoadThis) },
         .Ident(id) => {
             let nm = c.atom(id)
-            if nm == A_UNDEFINED && c.resolve(nm) is .Global { let _ = c.emit(Op.GetGlobal(nm)); return }
             c.emit_get_name(nm, false)
         },
         .Paren(inner) => c.compile_expr(inner)?,
@@ -1633,8 +1727,10 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
                 let _ = c.emit(Op.New(args.len))
             }
         },
-        .TaggedTemplate { .. } => fail c.err(e, "tagged templates are not supported yet"),
-        .NewTarget => { let _ = c.emit(Op.LoadNewTarget) },
+        .TaggedTemplate { tag, quasi } => c.compile_tagged_template(tag, quasi)?,
+        .NewTarget => {
+            if c.at_script_top() { fail c.err(e, "new.target expression is not allowed here") }
+            let _ = c.emit(Op.LoadNewTarget) },
         .Spread(_) => fail c.err(e, "unexpected spread"),
         .Yield { arg, delegate } => c.compile_yield(arg, delegate)?,
         .Await(arg) => { c.compile_expr(arg)?; c.emit_await() },
@@ -1713,13 +1809,7 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { Syntax
                 let _ = c.emit(Op.DeleteElem)
             },
             .Ident(id) => {
-                let nm = c.atom(id)
-                if c.resolve(nm) is .Global {
-                    let _ = c.emit(Op.LoadGlobalObject)
-                    let _ = c.emit(Op.DeleteProp(nm))
-                } else {
-                    let _ = c.emit(Op.False)
-                }
+                c.emit_delete_name(c.atom(id))
             },
             .Paren(inner) => c.compile_unary(op, inner)?,
             .OptChain(_) => {
@@ -1754,18 +1844,7 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
     let step = if op == P_INC { Op.Inc } else { Op.Dec }
     match c.node(arg) {
         .Ident(id) => {
-            let nm = c.atom(id)
-            c.emit_get_name(nm, false)
-            let _ = c.emit(Op.ToNumeric)
-            if prefix {
-                let _ = c.emit(step)
-                c.emit_set_name(nm)
-            } else {
-                let _ = c.emit(Op.Dup)
-                let _ = c.emit(step)
-                c.emit_set_name(nm)
-                let _ = c.emit(Op.Pop)
-            }
+            c.compile_name_update(step, prefix, c.atom(id))
         },
         .Paren(inner) => c.compile_update(op, prefix, inner)?,
         .Member { obj, name, .. } => {
@@ -1819,11 +1898,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
     if op == P_ASSIGN {
         match c.node(t) {
             .Ident(id) => {
-                let nm = c.atom(id)
-                // Evaluate the reference first for unresolvable globals in strict mode: the value
-                // is computed before PutValue, which is what SetGlobal checks.
-                c.compile_expr(value)?
-                c.emit_set_name(nm)
+                c.compile_name_assign(c.atom(id), value)?
             },
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
@@ -1852,18 +1927,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
     let logical = op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN
     match c.node(t) {
         .Ident(id) => {
-            let nm = c.atom(id)
-            c.emit_get_name(nm, false)
-            if logical {
-                let j = c.emit_logical_jump(op)
-                c.compile_expr(value)?
-                c.emit_set_name(nm)
-                c.patch_here(j)
-            } else {
-                c.compile_expr(value)?
-                let _ = c.emit(compound_op(op))
-                c.emit_set_name(nm)
-            }
+            c.compile_name_compound(op, c.atom(id), value)?
         },
         .Member { obj, name, .. } => {
             let a = c.atom(name)
@@ -1918,7 +1982,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
 }
 
 /// For `a ||= b` on identifiers: jumps (keeping the value) when the assignment is skipped.
-priv fn Compiler.emit_logical_jump(mut c: Compiler, op: u8) -> u32 {
+pub fn Compiler.emit_logical_jump(mut c: Compiler, op: u8) -> u32 {
     if op == P_AND_ASSIGN { c.emit(Op.JmpIfFalseKeep(0)) }
     else if op == P_OR_ASSIGN { c.emit(Op.JmpIfTrueKeep(0)) }
     else { c.emit(Op.JmpIfNotNullishKeep(0)) }
@@ -1940,19 +2004,19 @@ priv fn Compiler.emit_logical_jump_keep2(mut c: Compiler, op: u8) -> u32 {
     }
 }
 
-priv fn Compiler.unparen(c: Compiler, n: u32) -> u32 {
+pub fn Compiler.unparen(c: Compiler, n: u32) -> u32 {
     let cur = n
     loop {
         if c.node(cur) is .Paren(inner) { if inner == NONE { break cur }; cur = inner } else { break cur }
     }
 }
 
-priv fn Compiler.has_spread(c: Compiler, args: List) -> bool {
+pub fn Compiler.has_spread(c: Compiler, args: List) -> bool {
     for i in 0..args.len { if c.node(c.item(args, i)) is .Spread(_) { return true } }
     false
 }
 
-priv fn Compiler.compile_args_array(mut c: Compiler, args: List) fails { SyntaxError } {
+pub fn Compiler.compile_args_array(mut c: Compiler, args: List) fails { SyntaxError } {
     let _ = c.emit(Op.NewArray(args.len))
     for i in 0..args.len {
         let a = c.item(args, i)
@@ -1970,17 +2034,23 @@ priv fn Compiler.compile_args_array(mut c: Compiler, args: List) fails { SyntaxE
 priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain: bool, unused: List) fails { SyntaxError } {
     let _ = in_chain
     let _ = unused
-    let cn = c.unparen(callee)
-    if c.compile_class_callee(cn)? {
-        if c.has_spread(args) {
-            c.compile_args_array(args)?
-            let _ = c.emit(Op.CallSpread)
-        } else {
-            for i in 0..args.len { c.compile_expr(c.item(args, i))? }
-            let _ = c.emit(Op.Call(args.len))
-        }
-        return
+    c.compile_callee(callee)?
+    if c.node(c.unparen(callee)) is .Ident(id) {
+        if c.atom(id) == c.atom(KW_EVAL) { return c.compile_eval_args(args)? }
     }
+    if c.has_spread(args) {
+        c.compile_args_array(args)?
+        let _ = c.emit(Op.CallSpread)
+    } else {
+        for i in 0..args.len { c.compile_expr(c.item(args, i))? }
+        let _ = c.emit(Op.Call(args.len))
+    }
+}
+
+/// Pushes [callee this] for a call or tagged template.
+pub fn Compiler.compile_callee(mut c: Compiler, callee: u32) fails { SyntaxError } {
+    let cn = c.unparen(callee)
+    if c.compile_class_callee(cn)? { return }
     match c.node(cn) {
         .Member { obj, name, .. } => {
             c.compile_expr(obj)?
@@ -1994,29 +2064,12 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
             let _ = c.emit(Op.Swap)
         },
         .Ident(id) => {
-            let nm = c.atom(id)
-            c.emit_get_name(nm, false)
-            let _ = c.emit(Op.Undef)
-            if nm == c.atom(KW_EVAL) {
-                for i in 0..args.len {
-                    if c.node(c.item(args, i)) is .Spread(_) { fail c.err(cn, "spread in eval call is not supported yet") }
-                    c.compile_expr(c.item(args, i))?
-                }
-                let _ = c.emit(Op.CallEval(args.len))
-                return
-            }
+            c.emit_name_callee(c.atom(id))
         },
         _ => {
             c.compile_expr(callee)?
             let _ = c.emit(Op.Undef)
         },
-    }
-    if c.has_spread(args) {
-        c.compile_args_array(args)?
-        let _ = c.emit(Op.CallSpread)
-    } else {
-        for i in 0..args.len { c.compile_expr(c.item(args, i))? }
-        let _ = c.emit(Op.Call(args.len))
     }
 }
 
@@ -2042,7 +2095,7 @@ priv fn Compiler.compile_opt_chain(mut c: Compiler, e: u32) fails { SyntaxError 
 /// Compiles part of an optional chain. One-value exits jump to a label that leaves undefined;
 /// two-value exits ([callee this]) pop both first.
 priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>, mut exits2: Vec<u32>) fails { SyntaxError } {
-    if c.is_super_member(e) || c.is_super_call(e) { return c.compile_expr(e)? }
+    if c.is_super_member(e) || c.is_super_call(e) || c.is_eval_call(e) { return c.compile_expr(e)? }
     match c.node(e) {
         .Member { obj, name, optional } => {
             c.compile_chain_part(obj, mut exits, mut exits2)?
@@ -2087,6 +2140,7 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
                     let _ = c.emit(Op.GetElemKeep)
                     let _ = c.emit(Op.Swap)
                 },
+                .Ident(id) => c.emit_name_callee(c.atom(id)),
                 _ => {
                     c.compile_chain_part(callee, mut exits, mut exits2)?
                     let _ = c.emit(Op.Undef)
