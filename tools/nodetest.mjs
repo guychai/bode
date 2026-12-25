@@ -83,7 +83,7 @@ function notApplicable(src, flags) {
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
   if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
-  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
   if (/require\(['"](node:)?(inspector(\/promises)?|quic)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic)['"]/.test(src)) return 'inspector, quic';
   return null;
 }

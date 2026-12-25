@@ -704,6 +704,39 @@ byte and nothing else.
   error is found when the program is built, and a cache that does not belong to the source gives Node's warning.
 - Only ELF executables of 64 bits can be written: there is no bode for other systems yet.
 
+## Startup snapshots
+
+`--build-snapshot script` runs a script and writes the heap it leaves behind to a file; `--snapshot-blob file` goes on with
+that heap in another process. `src/node_snapshot.blood` has the format, `lib/internal/snapshot.js` what happens before
+and after.
+
+- **What is written.** Everything the engine knows lives in tables of `Vm`, and one object names another by its index, not
+  by an address. So a snapshot is those tables, one after the other (`bind.Pack`, derived), and reading it needs no
+  relocation, no list of native functions and no replay of the script: closures, private fields, promises, symbols,
+  modules and realms come back as they were. Data without a table of its own, such as the source of the library, is in
+  the executable already and left out. A new field of `Vm` or `NodeState` that a running program can change has to be added to
+  `pack_state` and `load_snapshot`.
+- **What cannot be written** has state outside those tables: WebAssembly instances, native addons, callbacks of `node:ffi`,
+  open databases, shared memory, unfinished hashes and compression streams. `snapshot_obstacle` finds them and the build
+  ends with an error that names them, since a heap without them would fail later and in stranger ways. Workers are refused
+  when they are created, as in Node.
+- **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a number
+  made from the machine code (`build_number`). It, the length and a checksum are compared before anything is read. The
+  flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the program that is
+  started with it: the checksum finds damage, not malice.
+- **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn ahead,
+  signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget, renew }` under
+  `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in `lib/internal/options.js`). `forget` runs before
+  writing, so that neither the arguments nor the values of the environment of the building process end in the file; `renew` runs in
+  the new process.
+- **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
+  collection, writing. Serialize callbacks see a loop that has ended, as in Node.
+- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a snapshot. Then
+  the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary start more than
+  needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
+- **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless the
+  configuration says `withoutCodeCache`.
+
 ## Machine code
 
 Memory from `mmap` that may be written and run can be called through an `@indirect` operation of a service, so a JIT is
