@@ -1,6 +1,7 @@
 /// SharedArrayBuffer and Atomics. A SharedArrayBuffer is a buffer object of class
 /// CLASS_SHARED_BUFFER: its bytes live in `vm.bufs` like any other, but it cannot be detached or
-/// shrunk. One JavaScript thread runs per process, so plain loads and stores are atomic.
+/// shrunk. One JavaScript thread runs per process, so loads and stores are atomic by themselves, except
+/// on a buffer shared with another process, where a lock serializes them (node_share.blood).
 namespace bode
 
 pub const CLASS_SHARED_BUFFER: u8 = 21
@@ -49,7 +50,10 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             let (t, i) = vm.atomic_target(a0, a1, false)?
             vm.atomic_check(a0, i)?
             let size = ta_elem_size(t.kind)
-            vm.raw_to_value(t.kind, vm.raw_load(t.slot, t.offset + i * size, size, true))
+            let lock = vm.lock_slot(t.slot)
+            let bits = vm.raw_load(t.slot, t.offset + i * size, size, true)
+            unlock_slot(lock)
+            vm.raw_to_value(t.kind, bits)
         },
         1 => {
             let (t, i) = vm.atomic_target(a0, a1, false)?
@@ -60,7 +64,9 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             let bits = vm.value_to_raw(t.kind, v)?
             vm.atomic_check(a0, i)?
             let size = ta_elem_size(t.kind)
+            let lock = vm.lock_slot(t.slot)
             vm.raw_store(t.slot, t.offset + i * size, size, bits, true)
+            unlock_slot(lock)
             v
         },
         2 | 3 | 4 | 5 | 6 | 7 => {
@@ -69,6 +75,7 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             vm.atomic_check(a0, i)?
             let size = ta_elem_size(t.kind)
             let at = t.offset + i * size
+            let lock = vm.lock_slot(t.slot)
             let old = vm.raw_load(t.slot, at, size, true)
             let r = match k - 10 {
                 2 => std.u64.wrapping_add(old, v),
@@ -79,6 +86,7 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
                 _ => v,
             }
             vm.raw_store(t.slot, at, size, r, true)
+            unlock_slot(lock)
             vm.raw_to_value(t.kind, old)
         },
         8 => {
@@ -92,9 +100,11 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             vm.atomic_check(a0, i)?
             let size = ta_elem_size(t.kind)
             let at = t.offset + i * size
+            let lock = vm.lock_slot(t.slot)
             let old = vm.raw_load(t.slot, at, size, true)
             let mask: u64 = if size == 8 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << (size * 8).to_u32()) - 1 }
             if old == (want & mask) { vm.raw_store(t.slot, at, size, v, true) }
+            unlock_slot(lock)
             vm.raw_to_value(t.kind, old)
         },
         10 => vm.atomics_wait(a0, a1, a2, a3, false)?,
@@ -115,6 +125,7 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
                     n += 1.0
                 } else { j += 1 }
             }
+            if n < count && vm.shared_slot(t.slot) is .Some(s) { n += std.num.max(futex_wake(s.base + at, count - n), 0).to_f64() }
             .Num(n)
         },
         13 => {
@@ -176,8 +187,20 @@ priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeo
     let differs = vm.raw_load(t.slot, at, size, true) != v
     if !is_async {
         if differs { return vm.str_value("not-equal") }
-        // no other thread can wake this one
         vm.flush_out()
+        if vm.shared_slot(t.slot) is .Some(s) {
+            let started = std.perf.now_ns()
+            let left = ms
+            let low = (v & 0xFFFFFFFF).to_u32()
+            loop {
+                let r = futex_wait(s.base + at, low, left)
+                if r == 0 { return vm.str_value("ok") }
+                if r == -11 { return vm.str_value("not-equal") }
+                left = std.f64.max(ms - (std.perf.now_ns() - started).to_f64() / 1000000.0, 0.0)
+                if r == -110 || left == 0.0 { return vm.str_value("timed-out") }
+            }
+        }
+        // no other thread can wake this one
         let left = ms
         while left > 0.0 {
             let step = std.f64.min(left, 1000000000.0)
