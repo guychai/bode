@@ -1,4 +1,8 @@
 /// Command-line entry point: `bode [--module] [--strict] file.js`
+///
+/// `.mjs` files run as modules without `--module`. Two options exist for test harnesses:
+/// `--prelude file` runs a script first in the same realm, and `--script-path path` sets the
+/// path that `import()` in the script resolves against.
 namespace bode
 
 pub fn main() -> u8 {
@@ -12,9 +16,15 @@ pub fn run_cli() -> u8 needs { Io } {
     let path = ""
     let is_module = false
     let strict = false
-    for i in 0..args.len() {
+    let prelude = ""
+    let script_path = ""
+    let i: u64 = 0
+    while i < args.len() {
         let a = args[i].clone()
-        if a == "--module" { is_module = true }
+        i += 1
+        if a == "--prelude" && i < args.len() { prelude = args[i].clone(); i += 1 }
+        else if a == "--script-path" && i < args.len() { script_path = args[i].clone(); i += 1 }
+        else if a == "--module" { is_module = true }
         else if a == "--strict" { strict = true }
         else { path = a }
     }
@@ -27,14 +37,27 @@ pub fn run_cli() -> u8 needs { Io } {
         write_stderr("bode: cannot read $path\n")
         return 2
     }
-    run_source(move bytes, path, is_module, strict)
-}
-
-/// Parses, compiles and runs one script; returns the process exit code.
-pub fn run_source(move bytes: Vec<u8>, name: str, is_module: bool, strict: bool) -> u8 needs { Io } {
+    if std.bytes.ends_with(path, ".mjs") { is_module = true }
     let vm = Vm.new()
     vm.init_realm()
-    let parsed = try parse_program(bytes.clone(), is_module, strict)
+    let named = if script_path == "" { path } else { script_path }
+    // referrers and module keys are absolute real paths
+    vm.mods.base = std.sys.Fs.resolve(named) ?? named
+    if prelude != "" {
+        let .Ok(pre) = try std.sys.Fs.read(prelude) else {
+            write_stderr("bode: cannot read $prelude\n")
+            return 2
+        }
+        let code = vm.run_source(move pre, prelude, false, false)
+        if code != 0 { return code }
+    }
+    vm.run_source(move bytes, path, is_module, strict)
+}
+
+/// Parses, compiles and runs one script or module; returns the process exit code.
+pub fn Vm.run_source(mut vm: Vm, move bytes: Vec<u8>, name: str, is_module: bool, strict: bool) -> u8 needs { Io } {
+    if is_module { return vm.run_module_source(move bytes) }
+    let parsed = try parse_program(bytes.clone(), false, strict)
     let ast = match move parsed {
         .Ok(a) => a,
         .Err(e) => {
@@ -43,26 +66,64 @@ pub fn run_source(move bytes: Vec<u8>, name: str, is_module: bool, strict: bool)
             return 1
         },
     }
+    let script = vm.scripts.len().to_u32()
     vm.scripts.push(Script { src: move bytes, name: name.clone() })
-    let compiled = try compile_script(mut vm, move ast, 0)
+    let compiled = try compile_script(mut vm, move ast, script)
     let .Ok(p) = compiled else {
         if compiled is .Err(e) { write_stderr("$name: SyntaxError: ${e.msg}\n") }
         return 1
     }
     let r = try vm.run_proto(p)
-    if r is .Err(_) {
-        vm.report_uncaught()
-        vm.flush_out()
-        return 1
+    if r is .Err(_) { return vm.exit_uncaught() }
+    vm.finish_run()
+}
+
+/// Runs the entry module, whose key is `vm.mods.base`.
+priv fn Vm.run_module_source(mut vm: Vm, move bytes: Vec<u8>) -> u8 needs { Io } {
+    let key = vm.mods.base.clone()
+    let rec = try vm.new_source_module(key, move bytes)
+    let m = match move rec {
+        .Ok(id) => id,
+        .Err(e) => { write_stderr("SyntaxError: ${e.msg}\n"); return 1 },
     }
+    let .Ok(p) = try vm.run_module(m) else { return vm.exit_uncaught() }
+    // a module that failed synchronously ends the run; otherwise jobs may still settle it
+    if vm.exit_if_rejected(p) { return 1 }
+    let code = vm.finish_run()
+    if code != 0 { return code }
+    if vm.exit_if_rejected(p) { return 1 }
+    if vm.promise_state(p) == 0 {
+        vm.write_err("Warning: Detected unsettled top-level await\n")
+        return 13
+    }
+    code
+}
+
+/// Drains the job queue and returns the exit code.
+priv fn Vm.finish_run(mut vm: Vm) -> u8 needs { Io } {
     let jr = try vm.run_jobs()
-    if jr is .Err(_) {
-        vm.report_uncaught()
-        vm.flush_out()
-        return 1
-    }
+    if jr is .Err(_) { return vm.exit_uncaught() }
     vm.flush_out()
     vm.exit_code
+}
+
+priv fn Vm.exit_uncaught(mut vm: Vm) -> u8 needs { Io } {
+    vm.report_uncaught()
+    vm.flush_out()
+    1
+}
+
+priv fn Vm.exit_if_rejected(mut vm: Vm, p: u32) -> bool needs { Io } {
+    if vm.objs[p.to_u64()].kind is .Promise { state: 2, result, .. } {
+        vm.exc = result
+        let _ = vm.exit_uncaught()
+        return true
+    }
+    false
+}
+
+priv fn Vm.promise_state(vm: Vm, p: u32) -> u8 {
+    match vm.objs[p.to_u64()].kind { .Promise { state, .. } => state, _ => 1 }
 }
 
 /// Prints the pending exception as "Uncaught <Name>: <message>".

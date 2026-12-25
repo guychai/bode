@@ -174,10 +174,19 @@ async function main() {
       else variants.push(false, true);
       let verdict = { ok: true };
       for (const strict of variants) {
-        const body = (strict ? '"use strict";\n' : "") + prelude + src;
         const file = path.join(tmp, `w${wid}.js`);
-        fs.writeFileSync(file, body);
-        const r = await runOne(o.bin, file, isModule ? ["--module"] : [], o.timeout);
+        const orig = path.join(TEST_DIR, rel);
+        let r;
+        if (isModule) {
+          // The harness runs as a script; the test itself loads from its real path, so relative
+          // imports (including self-imports) resolve to the original files.
+          fs.writeFileSync(file, prelude);
+          r = await runOne(o.bin, orig, ["--module", "--prelude", file], o.timeout);
+        } else {
+          fs.writeFileSync(file, (strict ? '"use strict";\n' : "") + prelude + src);
+          // Scripts using import() resolve specifiers against the test's real path.
+          r = await runOne(o.bin, file, src.includes("import") ? ["--script-path", orig] : [], o.timeout);
+        }
         const v = judge(meta, r);
         if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }
       }
