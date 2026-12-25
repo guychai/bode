@@ -1,0 +1,680 @@
+/// RegExp compiler (RxNode tree -> bytecode) and backtracking matcher.
+///
+/// The matcher runs over UTF-16 code units (code points in unicode mode) with an explicit
+/// backtrack stack: choice points plus an undo trail for captures and loop registers, so deep
+/// patterns never recurse natively. Lookarounds are atomic: on success their inner choice points
+/// are discarded (marked dead) while the undo entries stay, so later backtracking still
+/// restores captures.
+namespace bode
+
+// Opcodes.
+pub const RO_CHAR: u8 = 0
+pub const RO_SET: u8 = 1
+pub const RO_SPLIT: u8 = 2
+pub const RO_JMP: u8 = 3
+pub const RO_SAVE: u8 = 4
+pub const RO_BOL: u8 = 5
+pub const RO_EOL: u8 = 6
+pub const RO_WORDB: u8 = 7
+pub const RO_BACKREF: u8 = 8
+pub const RO_LOOK: u8 = 9
+pub const RO_LOOK_END: u8 = 10
+pub const RO_REP_INIT: u8 = 11
+pub const RO_REP_LOOP: u8 = 12
+pub const RO_REP_ENTER: u8 = 13
+pub const RO_REP_END: u8 = 14
+pub const RO_STAR: u8 = 15
+pub const RO_MATCH: u8 = 16
+
+// Instruction flag bits.
+pub const RIF_ICASE: u8 = 1
+pub const RIF_BACK: u8 = 2
+pub const RIF_INV: u8 = 4
+pub const RIF_GREEDY: u8 = 8
+pub const RIF_ISCHAR: u8 = 16
+/// BOL/EOL: multiline; WORDB: negated
+pub const RIF_MULTI: u8 = 32
+/// WORDB: extended word characters (u/v + i)
+pub const RIF_EXT: u8 = 64
+
+@derive(Copy)
+pub struct RxIns {
+    op: u8 = 0
+    flag: u8 = 0
+    a: u32 = 0
+    b: u32 = 0
+    c: u32 = 0
+    min: u64 = 0
+    max: u64 = 0
+}
+
+pub struct RxProg {
+    code: Vec<RxIns> = []
+    sets: Vec<Vec<u32>> = []
+    /// Backreference group lists.
+    lists: Vec<u32> = []
+    ngroups: u32 = 0
+    nregs: u32 = 0
+    /// Group names by group number - 1 (empty = unnamed).
+    names: Vec<Vec<u16>> = []
+    has_named: bool = false
+    unicode: bool = false
+    flags: u32 = 0
+    /// First-unit prefilter: NONE or a code unit every match must start with.
+    first: u32 = 4294967295
+}
+
+/// Case tables, built once on first use.
+pub struct RxTables {
+    loaded: bool = false
+    /// Non-unicode Canonicalize for every code unit.
+    upper_map: Vec<u16> = []
+    upper_from: Vec<u32> = []
+    upper_to: Vec<u32> = []
+    /// Unicode Canonicalize (case-fold class representative) for the BMP.
+    fold_bmp: Vec<u32> = []
+    fold_from: Vec<u32> = []
+    fold_to: Vec<u32> = []
+}
+
+priv fn decode_pairs(s: str, mut from: Vec<u32>, mut to: Vec<u32>) {
+    let b: [u8] = s
+    let i: u64 = 0
+    let prev: u64 = 0
+    while i < b.len() {
+        let d = utab_next(b, mut i)
+        let z = utab_next(b, mut i)
+        let c = prev + d
+        let delta: i64 = if z % 2 == 0 { (z / 2).to_i64() } else { -((z + 1) / 2).to_i64() }
+        from.push(c.to_u32())
+        to.push((c.to_i64() + delta).to_u32())
+        prev = c
+    }
+}
+
+pub fn RxTables.load(mut t: RxTables) {
+    if t.loaded { return }
+    t.loaded = true
+    decode_pairs(UCASE_UPPER, mut t.upper_from, mut t.upper_to)
+    decode_pairs(UCASE_FOLD, mut t.fold_from, mut t.fold_to)
+    let um: Vec<u16> = Vec.with_capacity(65536)
+    for i in 0..65536u64 { um.push(i.to_u16()) }
+    for k in 0..t.upper_from.len() { um[t.upper_from[k].to_u64()] = t.upper_to[k].to_u16() }
+    t.upper_map = um
+    let fm: Vec<u32> = Vec.with_capacity(65536)
+    for i in 0..65536u64 { fm.push(i.to_u32()) }
+    for k in 0..t.fold_from.len() {
+        let f = t.fold_from[k]
+        if f < 65536 { fm[f.to_u64()] = t.fold_to[k] }
+    }
+    t.fold_bmp = fm
+}
+
+pub fn RxTables.canon(t: RxTables, c: u32, unicode: bool) -> u32 {
+    if unicode {
+        if c < 65536 { return t.fold_bmp[c.to_u64()] }
+        let lo: u64 = 0
+        let hi = t.fold_from.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if t.fold_from[mid] < c { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < t.fold_from.len() && t.fold_from[lo] == c { return t.fold_to[lo] }
+        return c
+    }
+    if c < 65536 { return t.upper_map[c.to_u64()].to_u32() }
+    c
+}
+
+pub fn RxTables.canon_set(t: RxTables, s: [u32], unicode: bool) -> Vec<u32> {
+    if unicode { return set_canon(s, t.fold_from.view_of(), t.fold_to.view_of()) }
+    set_canon(s, t.upper_from.view_of(), t.upper_to.view_of())
+}
+
+// ---------------------------------------------------------------- front end
+
+/// Parses and compiles a pattern. `t` must be loaded.
+pub fn rx_compile(src: [u16], flags: u32, t: RxTables) -> RxProg fails { RxError } {
+    let p = RxParser.new(src, flags)
+    if (flags & RXF_V) != 0 && (flags & RXF_I) != 0 {
+        p.fold_from = t.fold_from.clone()
+        p.fold_to = t.fold_to.clone()
+    }
+    // modifiers can enable `i` locally, so v-mode always gets the fold tables when loaded
+    if (flags & RXF_V) != 0 && t.loaded && p.fold_from.len() == 0 {
+        p.fold_from = t.fold_from.clone()
+        p.fold_to = t.fold_to.clone()
+    }
+    let root = p.parse()?
+    let c = RxComp { unicode: p.u }
+    c.prog.unicode = p.u
+    c.prog.flags = flags
+    c.prog.ngroups = p.ngroups
+    for nm in p.names {
+        if nm.len() > 0 { c.prog.has_named = true }
+        c.prog.names.push(nm.clone())
+    }
+    c.emit(p, t, root, false)
+    c.push(RxIns { op: RO_MATCH })
+    c.prog.nregs = c.nloops * 2
+    c.compute_first()
+    let RxComp { prog, .. } = move c
+    prog
+}
+
+/// Early-error check for regex literals: returns an error message or "".
+pub fn rx_validate(src: [u16], flags: [u16]) -> str {
+    let r = try rx_validate_inner(src, flags)
+    match r {
+        .Ok(_) => "",
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+priv fn rx_validate_inner(src: [u16], flags: [u16]) fails { RxError } {
+    let f = rx_parse_flags(flags)?
+    let p = RxParser.new(src, f)
+    let _ = p.parse()?
+}
+
+// ---------------------------------------------------------------- compiler
+
+priv struct RxComp {
+    prog: RxProg = RxProg {}
+    unicode: bool = false
+    nloops: u32 = 0
+}
+
+priv fn RxComp.push(mut c: RxComp, i: RxIns) -> u32 {
+    c.prog.code.push(i)
+    (c.prog.code.len() - 1).to_u32()
+}
+
+priv fn RxComp.here(c: RxComp) -> u32 { c.prog.code.len().to_u32() }
+
+priv fn RxComp.add_set(mut c: RxComp, move s: Vec<u32>) -> u32 {
+    c.prog.sets.push(s)
+    (c.prog.sets.len() - 1).to_u32()
+}
+
+priv fn RxComp.emit(mut c: RxComp, p: RxParser, t: RxTables, n: u32, back: bool) {
+    let ni = n.to_u64()
+    let icase = (p.nodes[ni].mods & RXM_I) != 0
+    let bflag: u8 = if back { RIF_BACK } else { 0 }
+    let iflag: u8 = if icase { RIF_ICASE } else { 0 }
+    let k = p.nodes[ni].kind
+    if k == RK_EMPTY { return }
+    if k == RK_CHAR {
+        let ch = if icase { t.canon(p.nodes[ni].a, c.unicode) } else { p.nodes[ni].a }
+        let _ = c.push(RxIns { op: RO_CHAR, a: ch, flag: bflag | iflag })
+        return
+    }
+    if k == RK_SET {
+        let s = p.sets[p.nodes[ni].a.to_u64()].view_of()
+        let cs = if icase { t.canon_set(s, c.unicode) } else { s.to_vec() }
+        let si = c.add_set(move cs)
+        let inv: u8 = if p.nodes[ni].flag { RIF_INV } else { 0 }
+        let _ = c.push(RxIns { op: RO_SET, a: si, flag: bflag | iflag | inv })
+        return
+    }
+    if k == RK_SEQ {
+        let m = p.nodes[ni].kids.len()
+        for i in 0..m {
+            let j = if back { m - 1 - i } else { i }
+            c.emit(p, t, p.nodes[ni].kids[j], back)
+        }
+        return
+    }
+    if k == RK_ALT {
+        let m = p.nodes[ni].kids.len()
+        let jumps: Vec<u32> = []
+        for i in 0..m {
+            if i + 1 < m {
+                let sp = c.push(RxIns { op: RO_SPLIT })
+                c.prog.code[sp.to_u64()].a = sp + 1
+                c.emit(p, t, p.nodes[ni].kids[i], back)
+                let j = c.push(RxIns { op: RO_JMP })
+                jumps.push(j)
+                c.prog.code[sp.to_u64()].b = c.here()
+            } else {
+                c.emit(p, t, p.nodes[ni].kids[i], back)
+            }
+        }
+        let end = c.here()
+        for j in jumps { c.prog.code[j.to_u64()].a = end }
+        return
+    }
+    if k == RK_GROUP {
+        let g = p.nodes[ni].a * 2
+        let _ = c.push(RxIns { op: RO_SAVE, a: if back { g + 1 } else { g } })
+        c.emit(p, t, p.nodes[ni].kids[0], back)
+        let _ = c.push(RxIns { op: RO_SAVE, a: if back { g } else { g + 1 } })
+        return
+    }
+    if k == RK_BOL || k == RK_EOL {
+        let mf: u8 = if (p.nodes[ni].mods & RXM_M) != 0 { RIF_MULTI } else { 0 }
+        let _ = c.push(RxIns { op: if k == RK_BOL { RO_BOL } else { RO_EOL }, flag: mf })
+        return
+    }
+    if k == RK_WORDB {
+        let nf: u8 = if p.nodes[ni].flag { RIF_MULTI } else { 0 }
+        let ef: u8 = if icase && c.unicode { RIF_EXT } else { 0 }
+        let _ = c.push(RxIns { op: RO_WORDB, flag: nf | ef })
+        return
+    }
+    if k == RK_LOOK {
+        let inv: u8 = if p.nodes[ni].flag { RIF_INV } else { 0 }
+        let l = c.push(RxIns { op: RO_LOOK, flag: inv })
+        c.emit(p, t, p.nodes[ni].kids[0], p.nodes[ni].a == 0)
+        let _ = c.push(RxIns { op: RO_LOOK_END })
+        c.prog.code[l.to_u64()].a = c.here()
+        return
+    }
+    if k == RK_BACKREF {
+        let start = c.prog.lists.len().to_u32()
+        for g in p.nodes[ni].kids { c.prog.lists.push(g) }
+        let _ = c.push(RxIns { op: RO_BACKREF, a: start, b: p.nodes[ni].kids.len().to_u32(), flag: bflag | iflag })
+        return
+    }
+    if k == RK_CLASS_STR {
+        // longest strings first, then the single characters
+        let strs = p.strsets[p.nodes[ni].b.to_u64()].clone()
+        let order: Vec<u64> = []
+        for i in 0..strs.len() { order.push(i) }
+        // insertion sort by length descending (stable)
+        let m = order.len()
+        for i in 1..m {
+            let j = i
+            while j > 0 && strs[order[j - 1]].len() < strs[order[j]].len() {
+                order.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        let jumps: Vec<u32> = []
+        for oi in order {
+            let s = strs[oi].view_of()
+            let sp = c.push(RxIns { op: RO_SPLIT })
+            c.prog.code[sp.to_u64()].a = sp + 1
+            let sl = s.len()
+            for q in 0..sl {
+                let ch0 = if back { s[sl - 1 - q] } else { s[q] }
+                let ch = if icase { t.canon(ch0, c.unicode) } else { ch0 }
+                let _ = c.push(RxIns { op: RO_CHAR, a: ch, flag: bflag | iflag })
+            }
+            let j = c.push(RxIns { op: RO_JMP })
+            jumps.push(j)
+            c.prog.code[sp.to_u64()].b = c.here()
+        }
+        let s = p.sets[p.nodes[ni].a.to_u64()].view_of()
+        let cs = if icase { t.canon_set(s, c.unicode) } else { s.to_vec() }
+        let si = c.add_set(move cs)
+        let _ = c.push(RxIns { op: RO_SET, a: si, flag: bflag | iflag })
+        let end = c.here()
+        for j in jumps { c.prog.code[j.to_u64()].a = end }
+        return
+    }
+    if k == RK_QUANT {
+        let min = p.nodes[ni].min
+        let max = p.nodes[ni].max
+        if max == 0 { return }
+        let child = p.nodes[ni].kids[0]
+        if min == 1 && max == 1 { c.emit(p, t, child, back); return }
+        let ck = p.nodes[child.to_u64()].kind
+        let gflag: u8 = if p.nodes[ni].flag { RIF_GREEDY } else { 0 }
+        if ck == RK_CHAR || ck == RK_SET {
+            let ci = child.to_u64()
+            let cicase = (p.nodes[ci].mods & RXM_I) != 0
+            let ciflag: u8 = if cicase { RIF_ICASE } else { 0 }
+            if ck == RK_CHAR {
+                let ch = if cicase { t.canon(p.nodes[ci].a, c.unicode) } else { p.nodes[ci].a }
+                let _ = c.push(RxIns { op: RO_STAR, a: ch, min, max, flag: bflag | ciflag | gflag | RIF_ISCHAR })
+            } else {
+                let s = p.sets[p.nodes[ci].a.to_u64()].view_of()
+                let cs = if cicase { t.canon_set(s, c.unicode) } else { s.to_vec() }
+                let si = c.add_set(move cs)
+                let inv: u8 = if p.nodes[ci].flag { RIF_INV } else { 0 }
+                let _ = c.push(RxIns { op: RO_STAR, a: si, min, max, flag: bflag | ciflag | gflag | inv })
+            }
+            return
+        }
+        let l = c.nloops
+        c.nloops += 1
+        let _ = c.push(RxIns { op: RO_REP_INIT, a: l })
+        let lp = c.push(RxIns { op: RO_REP_LOOP, a: l, min, max, flag: gflag })
+        let enter = c.push(RxIns { op: RO_REP_ENTER, a: l, b: (p.nodes[ni].a + 1) * 2, c: (p.nodes[ni].a + p.nodes[ni].b + 1) * 2 })
+        c.emit(p, t, child, back)
+        let _ = c.push(RxIns { op: RO_REP_END, a: l, b: lp, min })
+        let exit = c.here()
+        c.prog.code[lp.to_u64()].b = enter
+        c.prog.code[lp.to_u64()].c = exit
+        return
+    }
+}
+
+/// If every match must begin with one specific code unit, records it.
+priv fn RxComp.compute_first(mut c: RxComp) {
+    let i: u64 = 0
+    while i < c.prog.code.len() && c.prog.code[i].op == RO_SAVE { i += 1 }
+    if i >= c.prog.code.len() { return }
+    let ins = c.prog.code[i]
+    if ins.op == RO_CHAR && (ins.flag & (RIF_ICASE | RIF_BACK)) == 0 && ins.a < 0xD800 {
+        c.prog.first = ins.a
+    }
+    if ins.op == RO_STAR && (ins.flag & (RIF_ICASE | RIF_BACK)) == 0 && (ins.flag & RIF_ISCHAR) != 0 && ins.min > 0 && ins.a < 0xD800 {
+        c.prog.first = ins.a
+    }
+}
+
+// ---------------------------------------------------------------- matcher
+
+priv const BT_CHOICE: u8 = 0
+priv const BT_CAP: u8 = 1
+priv const BT_REG: u8 = 2
+priv const BT_LOOK: u8 = 3
+priv const BT_STAR: u8 = 4
+priv const BT_STAR_LAZY: u8 = 5
+priv const BT_DEAD: u8 = 6
+
+@derive(Copy)
+priv struct Bt {
+    kind: u8
+    pc: u32
+    a: i64
+    b: i64
+}
+
+pub struct RxMatcher {
+    caps: Vec<i64> = []
+    regs: Vec<i64> = []
+    stack: Vec<Bt> = []
+}
+
+priv fn rx_is_word(c: u32, ext: bool) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (ext && (c == 0x17F || c == 0x212A))
+}
+
+/// Reads the character at `pos` forward: (char, width); width 0 at ep.nodes[ni].
+priv fn rx_read_fwd(input: [u16], pos: u64, unicode: bool) -> (u32, u64) {
+    if pos >= input.len() { return (0, 0) }
+    let c = input[pos].to_u32()
+    if unicode && is_rx_lead(c) && pos + 1 < input.len() {
+        let d = input[pos + 1].to_u32()
+        if is_rx_trail(d) { return (0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00), 2) }
+    }
+    (c, 1)
+}
+
+/// Reads the character ending at `pos` (backward): (char, width); width 0 at start.
+priv fn rx_read_back(input: [u16], pos: u64, unicode: bool) -> (u32, u64) {
+    if pos == 0 { return (0, 0) }
+    let c = input[pos - 1].to_u32()
+    if unicode && is_rx_trail(c) && pos >= 2 {
+        let d = input[pos - 2].to_u32()
+        if is_rx_lead(d) { return (0x10000 + ((d - 0xD800) << 10) + (c - 0xDC00), 2) }
+    }
+    (c, 1)
+}
+
+/// Does one character matcher instruction accept `ch`?
+priv fn rx_char_ok(prog: RxProg, t: RxTables, ins: RxIns, ch: u32, is_char: bool) -> bool {
+    let c = if (ins.flag & RIF_ICASE) != 0 { t.canon(ch, prog.unicode) } else { ch }
+    if is_char { return c == ins.a }
+    let r = set_contains(prog.sets[ins.a.to_u64()].view_of(), c)
+    if (ins.flag & RIF_INV) != 0 { !r } else { r }
+}
+
+/// Tries one step of a character instruction at `pos`; returns the new position or -1.
+priv fn rx_step(prog: RxProg, t: RxTables, input: [u16], ins: RxIns, pos: u64, is_char: bool) -> i64 {
+    if (ins.flag & RIF_BACK) != 0 {
+        let (ch, w) = rx_read_back(input, pos, prog.unicode)
+        if w == 0 || !rx_char_ok(prog, t, ins, ch, is_char) { return -1 }
+        return (pos - w).to_i64()
+    }
+    let (ch, w) = rx_read_fwd(input, pos, prog.unicode)
+    if w == 0 || !rx_char_ok(prog, t, ins, ch, is_char) { return -1 }
+    (pos + w).to_i64()
+}
+
+priv fn RxMatcher.set_cap(mut m: RxMatcher, slot: u64, v: i64) {
+    m.stack.push(Bt { kind: BT_CAP, pc: 0, a: slot.to_i64(), b: m.caps[slot] })
+    m.caps[slot] = v
+}
+
+priv fn RxMatcher.set_reg(mut m: RxMatcher, r: u64, v: i64) {
+    m.stack.push(Bt { kind: BT_REG, pc: 0, a: r.to_i64(), b: m.regs[r] })
+    m.regs[r] = v
+}
+
+/// Searches for a match starting at or after `start` (only at `start` when sticky).
+/// On success returns true and leaves the capture slots in `m.caps`.
+pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bool, mut m: RxMatcher) -> bool {
+    let n = input.len()
+    m.caps = Vec.filled((prog.ngroups.to_u64() + 1) * 2, -1i64)
+    m.regs = Vec.filled(prog.nregs.to_u64(), 0i64)
+    let s = start
+    while s <= n {
+        if !sticky && prog.first != NONE {
+            while s < n && input[s].to_u32() != prog.first { s += 1 }
+            if s >= n { return false }
+        }
+        if rx_run(prog, t, input, s, mut m) { return true }
+        if sticky { return false }
+        if prog.unicode && s + 1 < n && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { s += 2 } else { s += 1 }
+    }
+    false
+}
+
+priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, mut m: RxMatcher) -> bool {
+    for i in 0..m.caps.len() { m.caps[i] = -1 }
+    for i in 0..m.regs.len() { m.regs[i] = 0 }
+    m.stack.clear()
+    let n = input.len()
+    let pc: u64 = 0
+    let pos = start
+    loop {
+        let ins = prog.code[pc]
+        let ok = true
+        let op = ins.op
+        if op == RO_CHAR || op == RO_SET {
+            let np = rx_step(prog, t, input, ins, pos, op == RO_CHAR)
+            if np < 0 { ok = false } else { pos = np.to_u64(); pc += 1 }
+        } else if op == RO_SPLIT {
+            m.stack.push(Bt { kind: BT_CHOICE, pc: ins.b, a: pos.to_i64(), b: 0 })
+            pc = ins.a.to_u64()
+        } else if op == RO_JMP {
+            pc = ins.a.to_u64()
+        } else if op == RO_SAVE {
+            m.set_cap(ins.a.to_u64(), pos.to_i64())
+            pc += 1
+        } else if op == RO_BOL {
+            if pos == 0 || ((ins.flag & RIF_MULTI) != 0 && is_line_term_cp(input[pos - 1].to_u32())) { pc += 1 } else { ok = false }
+        } else if op == RO_EOL {
+            if pos == n || ((ins.flag & RIF_MULTI) != 0 && is_line_term_cp(input[pos].to_u32())) { pc += 1 } else { ok = false }
+        } else if op == RO_WORDB {
+            let ext = (ins.flag & RIF_EXT) != 0
+            let a = pos > 0 && rx_is_word(input[pos - 1].to_u32(), ext)
+            let b = pos < n && rx_is_word(input[pos].to_u32(), ext)
+            let neg = (ins.flag & RIF_MULTI) != 0
+            if (a != b) != neg { pc += 1 } else { ok = false }
+        } else if op == RO_BACKREF {
+            let np = rx_backref(prog, t, input, ins, pos, m)
+            if np < 0 { ok = false } else { pos = np.to_u64(); pc += 1 }
+        } else if op == RO_LOOK {
+            let neg: i64 = if (ins.flag & RIF_INV) != 0 { 1 } else { 0 }
+            m.stack.push(Bt { kind: BT_LOOK, pc: ins.a, a: pos.to_i64(), b: neg })
+            pc += 1
+        } else if op == RO_LOOK_END {
+            // find the innermost live lookaround
+            let j = m.stack.len()
+            while j > 0 && m.stack[j - 1].kind != BT_LOOK { j -= 1 }
+            let li = j - 1
+            let e = m.stack[li]
+            if e.b == 1 {
+                // negative lookaround whose body matched: undo to the marker, then fail
+                while m.stack.len() > li + 1 {
+                    let x = m.stack.pop() ?? Bt { kind: BT_DEAD, pc: 0, a: 0, b: 0 }
+                    if x.kind == BT_CAP { m.caps[x.a.to_u64()] = x.b }
+                    else if x.kind == BT_REG { m.regs[x.a.to_u64()] = x.b }
+                }
+                m.stack.truncate(li)
+                ok = false
+            } else {
+                for q in li..m.stack.len() {
+                    let kd = m.stack[q].kind
+                    if kd == BT_CHOICE || kd == BT_STAR || kd == BT_STAR_LAZY || kd == BT_LOOK { m.stack[q].kind = BT_DEAD }
+                }
+                pos = e.a.to_u64()
+                pc = e.pc.to_u64()
+            }
+        } else if op == RO_REP_INIT {
+            m.set_reg(ins.a.to_u64() * 2, 0)
+            pc += 1
+        } else if op == RO_REP_LOOP {
+            let cnt = m.regs[ins.a.to_u64() * 2].to_u64()
+            if cnt < ins.min {
+                pc = ins.b.to_u64()
+            } else if cnt >= ins.max {
+                pc = ins.c.to_u64()
+            } else if (ins.flag & RIF_GREEDY) != 0 {
+                m.stack.push(Bt { kind: BT_CHOICE, pc: ins.c, a: pos.to_i64(), b: 0 })
+                pc = ins.b.to_u64()
+            } else {
+                m.stack.push(Bt { kind: BT_CHOICE, pc: ins.b, a: pos.to_i64(), b: 0 })
+                pc = ins.c.to_u64()
+            }
+        } else if op == RO_REP_ENTER {
+            m.set_reg(ins.a.to_u64() * 2 + 1, pos.to_i64())
+            for s in ins.b.to_u64()..ins.c.to_u64() {
+                if m.caps[s] != -1 { m.set_cap(s, -1) }
+            }
+            pc += 1
+        } else if op == RO_REP_END {
+            let r = ins.a.to_u64() * 2
+            let cnt = m.regs[r]
+            if pos.to_i64() == m.regs[r + 1] && cnt.to_u64() >= ins.min {
+                ok = false
+            } else {
+                m.set_reg(r, cnt + 1)
+                pc = ins.b.to_u64()
+            }
+        } else if op == RO_STAR {
+            let is_char = (ins.flag & RIF_ISCHAR) != 0
+            let cnt: u64 = 0
+            let p2 = pos
+            while cnt < ins.min {
+                let np = rx_step(prog, t, input, ins, p2, is_char)
+                if np < 0 { break }
+                p2 = np.to_u64()
+                cnt += 1
+            }
+            if cnt < ins.min {
+                ok = false
+            } else if (ins.flag & RIF_GREEDY) != 0 {
+                let minpos = p2
+                while cnt < ins.max {
+                    let np = rx_step(prog, t, input, ins, p2, is_char)
+                    if np < 0 { break }
+                    p2 = np.to_u64()
+                    cnt += 1
+                }
+                if p2 != minpos {
+                    m.stack.push(Bt { kind: BT_STAR, pc: pc.to_u32(), a: p2.to_i64(), b: minpos.to_i64() })
+                }
+                pos = p2
+                pc += 1
+            } else {
+                if cnt < ins.max {
+                    m.stack.push(Bt { kind: BT_STAR_LAZY, pc: pc.to_u32(), a: p2.to_i64(), b: cnt.to_i64() })
+                }
+                pos = p2
+                pc += 1
+            }
+        } else if op == RO_MATCH {
+            m.caps[0] = start.to_i64()
+            m.caps[1] = pos.to_i64()
+            return true
+        }
+        if ok { continue }
+        // backtrack
+        let resumed = false
+        while m.stack.len() > 0 {
+            let x = m.stack.pop() ?? Bt { kind: BT_DEAD, pc: 0, a: 0, b: 0 }
+            let kd = x.kind
+            if kd == BT_CAP { m.caps[x.a.to_u64()] = x.b; continue }
+            if kd == BT_REG { m.regs[x.a.to_u64()] = x.b; continue }
+            if kd == BT_CHOICE { pc = x.pc.to_u64(); pos = x.a.to_u64(); resumed = true; break }
+            if kd == BT_LOOK {
+                if x.b == 1 { pc = x.pc.to_u64(); pos = x.a.to_u64(); resumed = true; break }
+                continue
+            }
+            if kd == BT_STAR {
+                let si = prog.code[x.pc.to_u64()]
+                let cur = x.a.to_u64()
+                let minpos = x.b.to_u64()
+                let back = (si.flag & RIF_BACK) != 0
+                // give back one character
+                let np = if !back {
+                    if prog.unicode && cur >= minpos + 2 && is_rx_trail(input[cur - 1].to_u32()) && is_rx_lead(input[cur - 2].to_u32()) { cur - 2 } else { cur - 1 }
+                } else {
+                    if prog.unicode && cur + 2 <= minpos && is_rx_lead(input[cur].to_u32()) && is_rx_trail(input[cur + 1].to_u32()) { cur + 2 } else { cur + 1 }
+                }
+                if np != minpos { m.stack.push(Bt { kind: BT_STAR, pc: x.pc, a: np.to_i64(), b: x.b }) }
+                pos = np
+                pc = x.pc.to_u64() + 1
+                resumed = true
+                break
+            }
+            if kd == BT_STAR_LAZY {
+                let si = prog.code[x.pc.to_u64()]
+                let np = rx_step(prog, t, input, si, x.a.to_u64(), (si.flag & RIF_ISCHAR) != 0)
+                if np < 0 { continue }
+                let cnt = x.b.to_u64() + 1
+                if cnt < si.max { m.stack.push(Bt { kind: BT_STAR_LAZY, pc: x.pc, a: np, b: cnt.to_i64() }) }
+                pos = np.to_u64()
+                pc = x.pc.to_u64() + 1
+                resumed = true
+                break
+            }
+        }
+        if !resumed { return false }
+    }
+}
+
+priv fn rx_backref(prog: RxProg, t: RxTables, input: [u16], ins: RxIns, pos: u64, m: RxMatcher) -> i64 {
+    let s: i64 = -1
+    let e: i64 = -1
+    for k in 0..ins.b.to_u64() {
+        let g = prog.lists[ins.a.to_u64() + k].to_u64()
+        if m.caps[2 * g] >= 0 && m.caps[2 * g + 1] >= 0 { s = m.caps[2 * g]; e = m.caps[2 * g + 1] }
+    }
+    if s < 0 { return pos.to_i64() }
+    let su = s.to_u64()
+    let eu = e.to_u64()
+    let len = eu - su
+    let icase = (ins.flag & RIF_ICASE) != 0
+    if (ins.flag & RIF_BACK) != 0 {
+        if pos < len { return -1 }
+        let st = pos - len
+        if !rx_range_eq(prog, t, input, su, st, len, icase) { return -1 }
+        return st.to_i64()
+    }
+    if pos + len > input.len() { return -1 }
+    if !rx_range_eq(prog, t, input, su, pos, len, icase) { return -1 }
+    (pos + len).to_i64()
+}
+
+priv fn rx_range_eq(prog: RxProg, t: RxTables, input: [u16], a: u64, b: u64, len: u64, icase: bool) -> bool {
+    if !icase {
+        for i in 0..len { if input[a + i] != input[b + i] { return false } }
+        return true
+    }
+    let i: u64 = 0
+    while i < len {
+        let (c1, w1) = rx_read_fwd(input, a + i, prog.unicode)
+        let (c2, w2) = rx_read_fwd(input, b + i, prog.unicode)
+        if w1 != w2 { return false }
+        if t.canon(c1, prog.unicode) != t.canon(c2, prog.unicode) { return false }
+        i += w1
+    }
+    true
+}

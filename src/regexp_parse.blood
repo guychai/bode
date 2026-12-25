@@ -1,0 +1,1161 @@
+/// RegExp pattern parser: ES2025 grammar with Annex B (non-unicode), `u` and `v` modes, named
+/// groups (incl. duplicates across alternatives), lookaround, modifiers. Produces an `RxNode`
+/// tree that `regexp_exec.blood` compiles to matcher bytecode.
+namespace bode
+
+pub struct RxError { msg: str }
+
+// Flag bits.
+pub const RXF_D: u32 = 1
+pub const RXF_G: u32 = 2
+pub const RXF_I: u32 = 4
+pub const RXF_M: u32 = 8
+pub const RXF_S: u32 = 16
+pub const RXF_U: u32 = 32
+pub const RXF_V: u32 = 64
+pub const RXF_Y: u32 = 128
+
+// Modifier bits stamped on nodes.
+pub const RXM_I: u8 = 1
+pub const RXM_M: u8 = 2
+pub const RXM_S: u8 = 4
+
+// Node kinds.
+pub const RK_EMPTY: u8 = 0
+pub const RK_CHAR: u8 = 1
+pub const RK_SET: u8 = 2
+pub const RK_SEQ: u8 = 3
+pub const RK_ALT: u8 = 4
+pub const RK_GROUP: u8 = 5
+pub const RK_QUANT: u8 = 6
+pub const RK_BOL: u8 = 7
+pub const RK_EOL: u8 = 8
+pub const RK_WORDB: u8 = 9
+pub const RK_LOOK: u8 = 10
+pub const RK_BACKREF: u8 = 11
+pub const RK_NAMEDREF: u8 = 12
+pub const RK_CLASS_STR: u8 = 13
+
+pub const RX_INF: u64 = 0xFFFFFFFFFFFFFFFF
+pub const RX_MAXCP: u32 = 0x10FFFF
+
+pub struct RxNode {
+    kind: u8 = 0
+    /// CHAR: code point; SET/CLASS_STR: set index; GROUP: group number; LOOK: 1 ahead / 0 behind;
+    /// QUANT: groups before the atom; NAMEDREF: index into `ref_names`.
+    a: u32 = 0
+    /// CLASS_STR: string-list index; QUANT: number of groups inside the atom.
+    b: u32 = 0
+    min: u64 = 0
+    max: u64 = 0
+    /// SET: inverted; QUANT: greedy; LOOK/WORDB: negated.
+    flag: bool = false
+    mods: u8 = 0
+    kids: Vec<u32> = []
+}
+
+pub struct RxParser {
+    src: Vec<u32>
+    pos: u64 = 0
+    /// u or v flag
+    u: bool = false
+    v: bool = false
+    /// NamedCaptureGroups grammar parameter
+    named: bool = false
+    mods: u8 = 0
+    nodes: Vec<RxNode> = []
+    sets: Vec<Vec<u32>> = []
+    strsets: Vec<Vec<Vec<u32>>> = []
+    ngroups: u32 = 0
+    total_groups: u32 = 0
+    /// Name of each group (index = group number - 1); empty when unnamed.
+    names: Vec<Vec<u16>> = []
+    name_paths: Vec<Vec<u64>> = []
+    path: Vec<u64> = []
+    disj_count: u64 = 0
+    ref_names: Vec<Vec<u16>> = []
+    ref_nodes: Vec<u32> = []
+    /// Case folding pairs (v+i mode folds class operands eagerly).
+    fold_from: Vec<u32> = []
+    fold_to: Vec<u32> = []
+}
+
+pub fn rx_err(msg: str) -> RxError { RxError { msg: "Invalid regular expression: ${msg}" } }
+
+/// Parses a flags string into RXF_* bits.
+pub fn rx_parse_flags(f: [u16]) -> u32 fails { RxError } {
+    let bits: u32 = 0
+    for c in f {
+        let b: u32 = match c.to_u32() {
+            'd' => RXF_D, 'g' => RXF_G, 'i' => RXF_I, 'm' => RXF_M, 's' => RXF_S, 'u' => RXF_U,
+            'v' => RXF_V, 'y' => RXF_Y, _ => 0,
+        }
+        if b == 0 || (bits & b) != 0 { fail RxError { msg: "Invalid regular expression flags" } }
+        bits = bits | b
+    }
+    if (bits & RXF_U) != 0 && (bits & RXF_V) != 0 { fail RxError { msg: "Invalid regular expression flags" } }
+    bits
+}
+
+pub fn is_rx_lead(c: u32) -> bool { c >= 0xD800 && c <= 0xDBFF }
+pub fn is_rx_trail(c: u32) -> bool { c >= 0xDC00 && c <= 0xDFFF }
+pub fn is_line_term_cp(c: u32) -> bool { c == 10 || c == 13 || c == 0x2028 || c == 0x2029 }
+
+/// Pattern text as parse elements: code points in unicode mode, code units otherwise.
+pub fn rx_source_elems(src: [u16], unicode: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let c = src[i].to_u32()
+        if unicode && is_rx_lead(c) && i + 1 < n && is_rx_trail(src[i + 1].to_u32()) {
+            out.push(0x10000 + ((c - 0xD800) << 10) + (src[i + 1].to_u32() - 0xDC00))
+            i += 2
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+pub fn RxParser.new(src: [u16], flags: u32) -> RxParser {
+    let u = (flags & (RXF_U | RXF_V)) != 0
+    let mods: u8 = 0
+    if (flags & RXF_I) != 0 { mods = mods | RXM_I }
+    if (flags & RXF_M) != 0 { mods = mods | RXM_M }
+    if (flags & RXF_S) != 0 { mods = mods | RXM_S }
+    RxParser { src: rx_source_elems(src, u), u, v: (flags & RXF_V) != 0, mods }
+}
+
+// ---------------------------------------------------------------- range sets
+
+/// Sorts and merges a flat list of inclusive [lo, hi] pairs.
+pub fn set_normalize(raw: [u32]) -> Vec<u32> {
+    let n = raw.len() / 2
+    let keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { keys.push((raw[2 * i].to_u64() << 32) | raw[2 * i + 1].to_u64()) }
+    keys.sort_unstable()
+    let out: Vec<u32> = []
+    for k in keys {
+        let lo = (k >> 32).to_u32()
+        let hi = (k & 0xFFFFFFFF).to_u32()
+        let m = out.len()
+        if m > 0 && out[m - 1].to_u64() + 1 >= lo.to_u64() {
+            if hi > out[m - 1] { out[m - 1] = hi }
+        } else {
+            out.push(lo)
+            out.push(hi)
+        }
+    }
+    out
+}
+
+pub fn set_union(a: [u32], b: [u32]) -> Vec<u32> {
+    let raw: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    for x in a { raw.push(x) }
+    for x in b { raw.push(x) }
+    set_normalize(raw.view_of())
+}
+
+/// Complement within [0, RX_MAXCP]; `a` must be normalized.
+pub fn set_complement(a: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let next: u32 = 0
+    let n = a.len() / 2
+    for i in 0..n {
+        let lo = a[2 * i]
+        let hi = a[2 * i + 1]
+        if lo > next { out.push(next); out.push(lo - 1) }
+        next = hi + 1
+        if hi >= RX_MAXCP { next = RX_MAXCP + 1 }
+    }
+    if next <= RX_MAXCP { out.push(next); out.push(RX_MAXCP) }
+    out
+}
+
+pub fn set_intersect(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let lo = std.num.max(a[i], b[j])
+        let hi = std.num.min(a[i + 1], b[j + 1])
+        if lo <= hi { out.push(lo); out.push(hi) }
+        if a[i + 1] < b[j + 1] { i += 2 } else { j += 2 }
+    }
+    out
+}
+
+pub fn set_subtract(a: [u32], b: [u32]) -> Vec<u32> {
+    let cb = set_complement(b)
+    set_intersect(a, cb.view_of())
+}
+
+pub fn set_contains(a: [u32], c: u32) -> bool {
+    let n = a.len() / 2
+    if n == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if a[2 * mid + 1] < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo < n && a[2 * lo] <= c
+}
+
+/// {map(x) : x in s} where `map` is the identity outside the (from -> to) pairs.
+pub fn set_canon(s: [u32], from: [u32], to: [u32]) -> Vec<u32> {
+    if s.len() == 0 || from.len() == 0 { return s.to_vec() }
+    let dom_raw: Vec<u32> = Vec.with_capacity(from.len() * 2)
+    let mapped: Vec<u32> = []
+    for i in 0..from.len() {
+        dom_raw.push(from[i])
+        dom_raw.push(from[i])
+        if set_contains(s, from[i]) { mapped.push(to[i]); mapped.push(to[i]) }
+    }
+    let dom = set_normalize(dom_raw.view_of())
+    let rest = set_subtract(s, dom.view_of())
+    set_union(rest.view_of(), mapped.view_of())
+}
+
+pub fn set_of_range(lo: u32, hi: u32) -> Vec<u32> { [lo, hi] }
+
+pub fn rx_digit_set() -> Vec<u32> { [48, 57] }
+pub fn rx_space_set() -> Vec<u32> {
+    [9, 13, 32, 32, 0xA0, 0xA0, 0x1680, 0x1680, 0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x202F,
+     0x205F, 0x205F, 0x3000, 0x3000, 0xFEFF, 0xFEFF]
+}
+pub fn rx_word_set(ext: bool) -> Vec<u32> {
+    if ext { return [48, 57, 65, 90, 95, 95, 97, 122, 0x17F, 0x17F, 0x212A, 0x212A] }
+    [48, 57, 65, 90, 95, 95, 97, 122]
+}
+pub fn rx_dot_set(dot_all: bool) -> Vec<u32> {
+    if dot_all { return [0, RX_MAXCP] }
+    [0, 9, 11, 12, 14, 0x2027, 0x202A, RX_MAXCP]
+}
+
+// ---------------------------------------------------------------- property tables
+
+/// Decodes one varint from the table encoding (see tools/gen_unicode_tables.mjs).
+pub fn utab_next(b: [u8], mut i: u64) -> u64 {
+    let acc: u64 = 0
+    while i < b.len() {
+        let ch = b[i].to_u64()
+        i += 1
+        let v = if ch <= 91 { ch - 40 } else { ch - 41 }
+        if v >= 32 { acc = acc * 32 + (v - 32) } else { return acc * 32 + v }
+    }
+    acc
+}
+
+pub fn utab_ranges(s: str) -> Vec<u32> {
+    let b: [u8] = s
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let prev: u64 = 0
+    while i < b.len() {
+        let gap = utab_next(b, mut i)
+        let len = utab_next(b, mut i)
+        let lo = prev + gap
+        let hi = lo + len
+        out.push(lo.to_u32())
+        out.push(hi.to_u32())
+        prev = hi + 1
+    }
+    out
+}
+
+/// Finds `|key:` in a names table and returns the index after it, or -1.
+pub fn utab_lookup(names: str, key: [u16]) -> i64 {
+    let b: [u8] = names
+    let n = b.len()
+    let k = key.len()
+    let i: u64 = 0
+    while i + k + 2 <= n {
+        if b[i] == '|' {
+            let ok = true
+            for j in 0..k {
+                if b[i + 1 + j].to_u32() != key[j].to_u32() { ok = false; break }
+            }
+            if ok && b[i + 1 + k] == ':' {
+                let p = i + 2 + k
+                let v: u64 = 0
+                while p < n && b[p] >= '0' && b[p] <= '9' { v = v * 10 + (b[p] - 48).to_u64(); p += 1 }
+                return v.to_i64()
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Ranges of a binary property by name (e.g. "ID_Start"); empty if unknown.
+pub fn uprop_ranges(name: str) -> Vec<u32> {
+    let k = utf16_of(name)
+    let i = utab_lookup(UPROP_NAMES, k.view_of())
+    if i < 0 { return [] }
+    utab_ranges(uprop_data(i.to_u64()))
+}
+
+pub fn unicode_id_start(c: u32) -> bool {
+    if c < 128 { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+    let r = uprop_ranges("ID_Start")
+    set_contains(r.view_of(), c)
+}
+
+pub fn unicode_id_continue(c: u32) -> bool {
+    if c < 128 { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 }
+    let r = uprop_ranges("ID_Continue")
+    set_contains(r.view_of(), c)
+}
+
+// ---------------------------------------------------------------- parser helpers
+
+priv fn RxParser.eof(p: RxParser) -> bool { p.pos >= p.src.len() }
+priv fn RxParser.peek(p: RxParser) -> u32 { if p.pos < p.src.len() { p.src[p.pos] } else { NONE } }
+priv fn RxParser.peek_at(p: RxParser, k: u64) -> u32 { if p.pos + k < p.src.len() { p.src[p.pos + k] } else { NONE } }
+
+priv fn RxParser.add(mut p: RxParser, move n: RxNode) -> u32 {
+    p.nodes.push(n)
+    (p.nodes.len() - 1).to_u32()
+}
+
+priv fn RxParser.add_set(mut p: RxParser, move s: Vec<u32>, inv: bool) -> u32 {
+    p.sets.push(s)
+    let si = (p.sets.len() - 1).to_u32()
+    p.add(RxNode { kind: RK_SET, a: si, flag: inv, mods: p.mods })
+}
+
+priv fn RxParser.icase(p: RxParser) -> bool { (p.mods & RXM_I) != 0 }
+
+/// Applies v-mode MaybeSimpleCaseFolding to a leaf set.
+priv fn RxParser.vfold(p: RxParser, s: [u32]) -> Vec<u32> {
+    if p.v && p.icase() && p.fold_from.len() > 0 { return set_canon(s, p.fold_from.view_of(), p.fold_to.view_of()) }
+    s.to_vec()
+}
+
+priv fn RxParser.vfold_cp(p: RxParser, c: u32) -> u32 {
+    if p.v && p.icase() && p.fold_from.len() > 0 {
+        let r = set_canon([c, c], p.fold_from.view_of(), p.fold_to.view_of())
+        if r.len() > 0 { return r[0] }
+    }
+    c
+}
+
+/// CharacterComplement: within all code points, or (v+i) within the case-folded ones.
+priv fn RxParser.complement(p: RxParser, s: [u32]) -> Vec<u32> {
+    let c = set_complement(s)
+    if p.v && p.icase() && p.fold_from.len() > 0 {
+        let dom_raw: Vec<u32> = []
+        for x in p.fold_from { dom_raw.push(x); dom_raw.push(x) }
+        let dom = set_normalize(dom_raw.view_of())
+        return set_subtract(c.view_of(), dom.view_of())
+    }
+    c
+}
+
+priv fn is_hex_cp(c: u32) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) }
+priv fn hex_val_cp(c: u32) -> u32 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    c - 87
+}
+priv fn is_digit_cp(c: u32) -> bool { c >= 48 && c <= 57 }
+priv fn is_syntax_char(c: u32) -> bool {
+    c == '^' || c == '$' || c == '\\' || c == '.' || c == '*' || c == '+' || c == '?' || c == '(' ||
+    c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '|'
+}
+
+/// Counts capture groups and detects named groups before parsing (needed for \N and \k).
+priv fn RxParser.prescan(mut p: RxParser) {
+    let n = p.src.len()
+    let i: u64 = 0
+    let depth: u32 = 0
+    while i < n {
+        let c = p.src[i]
+        if c == '\\' { i += 2; continue }
+        if depth > 0 {
+            if c == ']' { depth -= 1 }
+            else if c == '[' && p.v { depth += 1 }
+        } else if c == '[' {
+            depth = 1
+        } else if c == '(' {
+            if i + 1 < n && p.src[i + 1] == '?' {
+                if i + 3 < n && p.src[i + 2] == '<' && p.src[i + 3] != '=' && p.src[i + 3] != '!' {
+                    p.total_groups += 1
+                    p.named = true
+                }
+            } else {
+                p.total_groups += 1
+            }
+        }
+        i += 1
+    }
+    if p.u { p.named = true }
+}
+
+// ---------------------------------------------------------------- grammar
+
+/// Parses the whole pattern; returns the root node.
+pub fn RxParser.parse(mut p: RxParser) -> u32 fails { RxError } {
+    p.prescan()
+    let root = p.parse_disjunction()?
+    if !p.eof() {
+        if p.peek() == ')' { fail rx_err("Unmatched ')'") }
+        fail rx_err("Unexpected character")
+    }
+    // resolve named backreferences
+    for r in 0..p.ref_nodes.len() {
+        let nm = p.ref_names[r].clone()
+        let gs: Vec<u32> = []
+        for g in 0..p.names.len() {
+            if p.names[g] == nm { gs.push((g + 1).to_u32()) }
+        }
+        if gs.len() == 0 { fail rx_err("Invalid named capture referenced") }
+        let ni = p.ref_nodes[r].to_u64()
+        p.nodes[ni].kind = RK_BACKREF
+        p.nodes[ni].kids = gs
+    }
+    root
+}
+
+priv fn RxParser.parse_disjunction(mut p: RxParser) -> u32 fails { RxError } {
+    let id = p.disj_count
+    p.disj_count += 1
+    let alts: Vec<u32> = []
+    let ai: u64 = 0
+    loop {
+        p.path.push((id << 32) | ai)
+        let a = p.parse_alternative()?
+        p.path.truncate(p.path.len() - 1)
+        alts.push(a)
+        if p.peek() == '|' { p.pos += 1; ai += 1; continue }
+        break
+    }
+    if alts.len() == 1 { return alts[0] }
+    p.add(RxNode { kind: RK_ALT, kids: alts })
+}
+
+priv fn RxParser.parse_alternative(mut p: RxParser) -> u32 fails { RxError } {
+    let terms: Vec<u32> = []
+    while !p.eof() && p.peek() != '|' && p.peek() != ')' {
+        let t = p.parse_term()?
+        terms.push(t)
+    }
+    if terms.len() == 0 { return p.add(RxNode { kind: RK_EMPTY }) }
+    if terms.len() == 1 { return terms[0] }
+    p.add(RxNode { kind: RK_SEQ, kids: terms })
+}
+
+/// Tries to read a braced quantifier at the current position without consuming on failure.
+/// Returns (ok, min, max, end position).
+priv fn RxParser.scan_braces(p: RxParser) -> (bool, u64, u64, u64) {
+    let i = p.pos
+    let n = p.src.len()
+    if i >= n || p.src[i] != '{' { return (false, 0, 0, 0) }
+    i += 1
+    if i >= n || !is_digit_cp(p.src[i]) { return (false, 0, 0, 0) }
+    let a: u64 = 0
+    while i < n && is_digit_cp(p.src[i]) {
+        a = std.u64.saturating_add(std.u64.saturating_mul(a, 10), (p.src[i] - 48).to_u64())
+        i += 1
+    }
+    let b = a
+    if i < n && p.src[i] == ',' {
+        i += 1
+        if i < n && is_digit_cp(p.src[i]) {
+            b = 0
+            while i < n && is_digit_cp(p.src[i]) {
+                b = std.u64.saturating_add(std.u64.saturating_mul(b, 10), (p.src[i] - 48).to_u64())
+                i += 1
+            }
+        } else {
+            b = RX_INF
+        }
+    }
+    if i >= n || p.src[i] != '}' { return (false, 0, 0, 0) }
+    (true, a, b, i + 1)
+}
+
+/// Is there a quantifier at the current position?
+priv fn RxParser.at_quantifier(p: RxParser) -> bool {
+    let c = p.peek()
+    if c == '*' || c == '+' || c == '?' { return true }
+    if c == '{' {
+        let (ok, _, _, _) = p.scan_braces()
+        return ok || p.u
+    }
+    false
+}
+
+priv fn RxParser.parse_term(mut p: RxParser) -> u32 fails { RxError } {
+    let c = p.peek()
+    let mods = p.mods
+    if c == '^' || c == '$' || (c == '\\' && (p.peek_at(1) == 'b' || p.peek_at(1) == 'B')) {
+        let n = if c == '^' { p.pos += 1; RxNode { kind: RK_BOL, mods } }
+            else if c == '$' { p.pos += 1; RxNode { kind: RK_EOL, mods } }
+            else { let neg = p.peek_at(1) == 'B'; p.pos += 2; RxNode { kind: RK_WORDB, flag: neg, mods } }
+        if p.at_quantifier() { fail rx_err("Nothing to repeat") }
+        return p.add(n)
+    }
+    if c == '(' && p.peek_at(1) == '?' {
+        let c2 = p.peek_at(2)
+        let behind = c2 == '<' && (p.peek_at(3) == '=' || p.peek_at(3) == '!')
+        if c2 == '=' || c2 == '!' || behind {
+            let neg = if behind { p.peek_at(3) == '!' } else { c2 == '!' }
+            p.pos += if behind { 4 } else { 3 }
+            let body = p.parse_disjunction()?
+            if p.peek() != ')' { fail rx_err("Unterminated group") }
+            p.pos += 1
+            let look = p.add(RxNode { kind: RK_LOOK, a: if behind { 0 } else { 1 }, flag: neg, kids: [body], mods })
+            if behind || p.u {
+                if p.at_quantifier() { fail rx_err("Nothing to repeat") }
+                return look
+            }
+            return p.parse_quantifier(look, p.ngroups)?
+        }
+    }
+    let before = p.ngroups
+    let atom = p.parse_atom()?
+    p.parse_quantifier(atom, before)?
+}
+
+priv fn RxParser.parse_quantifier(mut p: RxParser, atom: u32, before: u32) -> u32 fails { RxError } {
+    let c = p.peek()
+    let min: u64 = 0
+    let max: u64 = 0
+    if c == '*' { min = 0; max = RX_INF; p.pos += 1 }
+    else if c == '+' { min = 1; max = RX_INF; p.pos += 1 }
+    else if c == '?' { min = 0; max = 1; p.pos += 1 }
+    else if c == '{' {
+        let (ok, a, b, end) = p.scan_braces()
+        if !ok {
+            if p.u { fail rx_err("Incomplete quantifier") }
+            return atom
+        }
+        if a > b { fail rx_err("numbers out of order in {} quantifier") }
+        min = a
+        max = b
+        p.pos = end
+    } else {
+        return atom
+    }
+    let greedy = true
+    if p.peek() == '?' { greedy = false; p.pos += 1 }
+    p.add(RxNode { kind: RK_QUANT, kids: [atom], min, max, flag: greedy, a: before, b: p.ngroups - before, mods: p.mods })
+}
+
+priv fn RxParser.parse_atom(mut p: RxParser) -> u32 fails { RxError } {
+    let c = p.peek()
+    let mods = p.mods
+    if c == '.' {
+        p.pos += 1
+        let s = rx_dot_set((p.mods & RXM_S) != 0)
+        return p.add_set(s, false)
+    }
+    if c == '(' { return p.parse_group()? }
+    if c == '[' {
+        p.pos += 1
+        if p.v {
+            let (s, strs, _) = p.parse_vclass()?
+            return p.class_node(move s, move strs)
+        }
+        return p.parse_class()?
+    }
+    if c == '\\' { return p.parse_atom_escape()? }
+    if c == '*' || c == '+' || c == '?' { fail rx_err("Nothing to repeat") }
+    if c == '{' {
+        if p.u { fail rx_err("Lone quantifier brackets") }
+        let (ok, _, _, _) = p.scan_braces()
+        if ok { fail rx_err("Nothing to repeat") }
+    }
+    if (c == '}' || c == ']') && p.u { fail rx_err("Lone quantifier brackets") }
+    if c == ')' { fail rx_err("Unmatched ')'") }
+    p.pos += 1
+    p.add(RxNode { kind: RK_CHAR, a: c, mods })
+}
+
+/// A class result with possible strings becomes CLASS_STR; otherwise SET.
+priv fn RxParser.class_node(mut p: RxParser, move s: Vec<u32>, move strs: Vec<Vec<u32>>) -> u32 {
+    if strs.len() == 0 { return p.add_set(s, false) }
+    p.sets.push(s)
+    let si = (p.sets.len() - 1).to_u32()
+    p.strsets.push(strs)
+    let ti = (p.strsets.len() - 1).to_u32()
+    p.add(RxNode { kind: RK_CLASS_STR, a: si, b: ti, mods: p.mods })
+}
+
+priv fn RxParser.parse_group(mut p: RxParser) -> u32 fails { RxError } {
+    p.pos += 1
+    if p.peek() == '?' {
+        let c2 = p.peek_at(1)
+        if c2 == ':' {
+            p.pos += 2
+            let body = p.parse_disjunction()?
+            if p.peek() != ')' { fail rx_err("Unterminated group") }
+            p.pos += 1
+            return body
+        }
+        if c2 == '<' {
+            p.pos += 1
+            let name = p.parse_group_name()?
+            return p.finish_capture(name)?
+        }
+        // modifiers (?ims-ims:...)
+        p.pos += 1
+        let add: u8 = 0
+        let rem: u8 = 0
+        let dash = false
+        loop {
+            let c = p.peek()
+            if c == ':' { p.pos += 1; break }
+            let bit: u8 = if c == 'i' { RXM_I } else if c == 'm' { RXM_M } else if c == 's' { RXM_S } else { 0 }
+            if c == '-' && !dash { dash = true; p.pos += 1; continue }
+            if bit == 0 { fail rx_err("Invalid group") }
+            if ((add | rem) & bit) != 0 { fail rx_err("Repeated flag in modifiers") }
+            if dash { rem = rem | bit } else { add = add | bit }
+            p.pos += 1
+        }
+        if dash && add == 0 && rem == 0 { fail rx_err("Invalid modifiers") }
+        let saved = p.mods
+        p.mods = (p.mods | add) & (7 - rem)
+        let body = p.parse_disjunction()?
+        p.mods = saved
+        if p.peek() != ')' { fail rx_err("Unterminated group") }
+        p.pos += 1
+        return body
+    }
+    p.finish_capture([])?
+}
+
+priv fn RxParser.finish_capture(mut p: RxParser, move name: Vec<u16>) -> u32 fails { RxError } {
+    p.ngroups += 1
+    let g = p.ngroups
+    if name.len() > 0 {
+        for j in 0..p.names.len() {
+            if p.names[j] == name && p.might_both_participate(j) { fail rx_err("Duplicate capture group name") }
+        }
+    }
+    p.names.push(name)
+    p.name_paths.push(p.path.clone())
+    let body = p.parse_disjunction()?
+    if p.peek() != ')' { fail rx_err("Unterminated group") }
+    p.pos += 1
+    p.add(RxNode { kind: RK_GROUP, a: g, kids: [body], mods: p.mods })
+}
+
+/// Whether group `j` (0-based) and a group at the current path could both participate.
+priv fn RxParser.might_both_participate(p: RxParser, j: u64) -> bool {
+    let a = p.name_paths[j].view_of()
+    let b = p.path.view_of()
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return (a[i] >> 32) != (b[i] >> 32)
+        }
+    }
+    true
+}
+
+/// Parses `<name>` (the `<` is current). Names always allow unicode escapes.
+priv fn RxParser.parse_group_name(mut p: RxParser) -> Vec<u16> fails { RxError } {
+    if p.peek() != '<' { fail rx_err("Invalid capture group name") }
+    p.pos += 1
+    let out: Vec<u16> = []
+    let first = true
+    loop {
+        if p.eof() { fail rx_err("Invalid capture group name") }
+        let c = p.peek()
+        if c == '>' { p.pos += 1; break }
+        let cp = c
+        if c == '\\' {
+            p.pos += 1
+            if p.peek() != 'u' { fail rx_err("Invalid Unicode escape in group name") }
+            p.pos += 1
+            let (ok, v) = p.parse_unicode_escape_body(true)
+            if !ok { fail rx_err("Invalid Unicode escape in group name") }
+            cp = v
+        } else if !p.u && is_rx_lead(c) && is_rx_trail(p.peek_at(1)) {
+            cp = 0x10000 + ((c - 0xD800) << 10) + (p.peek_at(1) - 0xDC00)
+            p.pos += 2
+        } else {
+            p.pos += 1
+        }
+        let ok = if first { cp == '$' || cp == '_' || unicode_id_start(cp) }
+            else { cp == '$' || cp == 0x200C || cp == 0x200D || unicode_id_continue(cp) }
+        if !ok { fail rx_err("Invalid capture group name") }
+        push_code_point(mut out, cp)
+        first = false
+    }
+    if out.len() == 0 { fail rx_err("Invalid capture group name") }
+    out
+}
+
+/// After `\u`: parses XXXX (joining surrogate pairs written as \uXXXX\uXXXX when `umode`) or,
+/// when `umode`, {X...}. Returns (ok, code point); on failure the position is unspecified.
+priv fn RxParser.parse_unicode_escape_body(mut p: RxParser, umode: bool) -> (bool, u32) {
+    if umode && p.peek() == '{' {
+        p.pos += 1
+        let v: u32 = 0
+        let nd: u32 = 0
+        while is_hex_cp(p.peek()) {
+            v = v * 16 + hex_val_cp(p.peek())
+            if v > RX_MAXCP { return (false, 0) }
+            nd += 1
+            p.pos += 1
+        }
+        if nd == 0 || p.peek() != '}' { return (false, 0) }
+        p.pos += 1
+        return (true, v)
+    }
+    let (ok, v) = p.hex4()
+    if !ok { return (false, 0) }
+    if umode && is_rx_lead(v) && p.peek() == '\\' && p.peek_at(1) == 'u' {
+        let save = p.pos
+        p.pos += 2
+        let (ok2, w) = p.hex4()
+        if ok2 && is_rx_trail(w) {
+            return (true, 0x10000 + ((v - 0xD800) << 10) + (w - 0xDC00))
+        }
+        p.pos = save
+    }
+    (true, v)
+}
+
+priv fn RxParser.hex4(mut p: RxParser) -> (bool, u32) {
+    let v: u32 = 0
+    for k in 0..4u64 {
+        let c = p.peek_at(k)
+        if !is_hex_cp(c) { return (false, 0) }
+        v = v * 16 + hex_val_cp(c)
+    }
+    p.pos += 4
+    (true, v)
+}
+
+priv fn RxParser.parse_atom_escape(mut p: RxParser) -> u32 fails { RxError } {
+    p.pos += 1
+    if p.eof() { fail rx_err("\\ at end of pattern") }
+    let c = p.peek()
+    let mods = p.mods
+    if c >= '1' && c <= '9' {
+        let save = p.pos
+        let n: u64 = 0
+        while is_digit_cp(p.peek()) {
+            n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (p.peek() - 48).to_u64())
+            p.pos += 1
+        }
+        if n <= p.total_groups.to_u64() {
+            return p.add(RxNode { kind: RK_BACKREF, kids: [n.to_u32()], mods })
+        }
+        if p.u { fail rx_err("Invalid escape") }
+        p.pos = save
+        // legacy octal or identity escape (\8 \9)
+        if c >= '8' { p.pos += 1; return p.add(RxNode { kind: RK_CHAR, a: c, mods }) }
+        let v = p.legacy_octal()
+        return p.add(RxNode { kind: RK_CHAR, a: v, mods })
+    }
+    if c == '0' && is_digit_cp(p.peek_at(1)) {
+        if p.u { fail rx_err("Invalid decimal escape") }
+        let v = p.legacy_octal()
+        return p.add(RxNode { kind: RK_CHAR, a: v, mods })
+    }
+    if c == 'd' || c == 'D' || c == 's' || c == 'S' || c == 'w' || c == 'W' || ((c == 'p' || c == 'P') && p.u) {
+        let (s, strs) = p.class_escape()?
+        if p.v { return p.class_node(move s, move strs) }
+        return p.add_set(s, false)
+    }
+    if c == 'k' && p.named {
+        p.pos += 1
+        let name = p.parse_group_name()?
+        p.ref_names.push(name)
+        let ri = (p.ref_names.len() - 1).to_u32()
+        let ni = p.add(RxNode { kind: RK_NAMEDREF, a: ri, mods })
+        p.ref_nodes.push(ni)
+        return ni
+    }
+    let v = p.char_escape(false)?
+    p.add(RxNode { kind: RK_CHAR, a: v, mods })
+}
+
+/// Legacy octal escape (non-unicode): up to 3 octal digits, value <= 0o377.
+priv fn RxParser.legacy_octal(mut p: RxParser) -> u32 {
+    let c = p.peek()
+    let v = c - 48
+    p.pos += 1
+    let n1 = p.peek()
+    if n1 >= '0' && n1 <= '7' {
+        v = v * 8 + (n1 - 48)
+        p.pos += 1
+        let n2 = p.peek()
+        if c <= '3' && n2 >= '0' && n2 <= '7' {
+            v = v * 8 + (n2 - 48)
+            p.pos += 1
+        }
+    }
+    v
+}
+
+/// \d \D \s \S \w \W \p{..} \P{..} (current char is the letter). Returns (set, strings).
+priv fn RxParser.class_escape(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>) fails { RxError } {
+    let c = p.peek()
+    p.pos += 1
+    let ext = p.u && p.icase()
+    if c == 'p' || c == 'P' {
+        let (s, strs) = p.parse_property(c == 'P')?
+        return (s, strs)
+    }
+    let base = if c == 'd' || c == 'D' { rx_digit_set() } else if c == 's' || c == 'S' { rx_space_set() } else { rx_word_set(ext) }
+    let neg = c == 'D' || c == 'S' || c == 'W'
+    if p.v {
+        let f = p.vfold(base.view_of())
+        if neg { return (p.complement(f.view_of()), []) }
+        return (f, [])
+    }
+    if neg { return (set_complement(base.view_of()), []) }
+    (base, [])
+}
+
+priv fn RxParser.parse_property(mut p: RxParser, neg: bool) -> (Vec<u32>, Vec<Vec<u32>>) fails { RxError } {
+    if p.peek() != '{' { fail rx_err("Invalid property name") }
+    p.pos += 1
+    let name: Vec<u16> = []
+    let value: Vec<u16> = []
+    let has_eq = false
+    loop {
+        let c = p.peek()
+        if c == '}' { p.pos += 1; break }
+        if c == '=' && !has_eq { has_eq = true; p.pos += 1; continue }
+        let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == '_' || (has_eq && is_digit_cp(c))
+        if !ok { fail rx_err("Invalid property name") }
+        if has_eq { value.push(c.to_u16()) } else { name.push(c.to_u16()) }
+        p.pos += 1
+    }
+    if name.len() == 0 || (has_eq && value.len() == 0) { fail rx_err("Invalid property name") }
+    let key: Vec<u16> = []
+    if has_eq {
+        let nm = utf8_of(name.view_of())
+        let pre = if nm == "General_Category" || nm == "gc" { "gc" } else if nm == "Script" || nm == "sc" { "sc" }
+            else if nm == "Script_Extensions" || nm == "scx" { "scx" } else { "" }
+        if pre.len() == 0 { fail rx_err("Invalid property name") }
+        key = utf16_of(pre)
+        key.push(61)
+        for x in value { key.push(x) }
+        let i = utab_lookup(UPROP_NAMES, key.view_of())
+        if i < 0 { fail rx_err("Invalid property name") }
+        let s = utab_ranges(uprop_data(i.to_u64()))
+        return p.finish_property(move s, neg)
+    }
+    let gk = utf16_of("gc=")
+    for x in name { gk.push(x) }
+    let i = utab_lookup(UPROP_NAMES, gk.view_of())
+    if i < 0 {
+        // binary properties never contain '='; keys like "sc=..." can't collide
+        i = utab_lookup(UPROP_NAMES, name.view_of())
+    }
+    if i >= 0 {
+        let s = utab_ranges(uprop_data(i.to_u64()))
+        return p.finish_property(move s, neg)
+    }
+    let si = utab_lookup(USTRPROP_NAMES, name.view_of())
+    if si >= 0 && p.v {
+        if neg { fail rx_err("Negated property of strings") }
+        let s = utab_ranges(ustrprop_ranges(si.to_u64()))
+        let strs: Vec<Vec<u32>> = []
+        let sb: [u8] = ustrprop_strings(si.to_u64())
+        let j: u64 = 0
+        while j < sb.len() {
+            let n = utab_next(sb, mut j)
+            let one: Vec<u32> = []
+            for _ in 0..n { one.push(utab_next(sb, mut j).to_u32()) }
+            strs.push(one)
+        }
+        return (p.vfold(s.view_of()), p.vfold_strs(move strs))
+    }
+    fail rx_err("Invalid property name")
+}
+
+priv fn RxParser.finish_property(p: RxParser, move s: Vec<u32>, neg: bool) -> (Vec<u32>, Vec<Vec<u32>>) {
+    if p.v {
+        let f = p.vfold(s.view_of())
+        if neg { return (p.complement(f.view_of()), []) }
+        return (f, [])
+    }
+    if neg { return (set_complement(s.view_of()), []) }
+    (s, [])
+}
+
+priv fn RxParser.vfold_strs(p: RxParser, move strs: Vec<Vec<u32>>) -> Vec<Vec<u32>> {
+    if !(p.v && p.icase()) { return strs }
+    let out: Vec<Vec<u32>> = []
+    for s in strs {
+        let t: Vec<u32> = []
+        for c in s { t.push(p.vfold_cp(c)) }
+        out.push(t)
+    }
+    out
+}
+
+/// CharacterEscape after `\` (current char is the escape letter). Shared by atoms and classes.
+priv fn RxParser.char_escape(mut p: RxParser, in_class: bool) -> u32 fails { RxError } {
+    let c = p.peek()
+    p.pos += 1
+    if c == 'f' { return 12 }
+    if c == 'n' { return 10 }
+    if c == 'r' { return 13 }
+    if c == 't' { return 9 }
+    if c == 'v' { return 11 }
+    if c == 'c' {
+        let l = p.peek()
+        if (l >= 65 && l <= 90) || (l >= 97 && l <= 122) { p.pos += 1; return l % 32 }
+        if p.u { fail rx_err("Invalid unicode escape") }
+        if in_class && (is_digit_cp(l) || l == '_') { p.pos += 1; return l % 32 }
+        // `\c` is a literal backslash; the `c` is parsed next
+        p.pos -= 1
+        return '\\'
+    }
+    if c == '0' {
+        if p.u && is_digit_cp(p.peek()) { fail rx_err("Invalid decimal escape") }
+        if !p.u && is_digit_cp(p.peek()) { p.pos -= 1; return p.legacy_octal() }
+        return 0
+    }
+    if c == 'x' {
+        let a = p.peek()
+        let b = p.peek_at(1)
+        if is_hex_cp(a) && is_hex_cp(b) { p.pos += 2; return hex_val_cp(a) * 16 + hex_val_cp(b) }
+        if p.u { fail rx_err("Invalid escape") }
+        return 'x'
+    }
+    if c == 'u' {
+        let save = p.pos
+        let (ok, v) = p.parse_unicode_escape_body(p.u)
+        if ok { return v }
+        if p.u { fail rx_err("Invalid Unicode escape") }
+        p.pos = save
+        return 'u'
+    }
+    if p.u {
+        if is_syntax_char(c) || c == '/' { return c }
+        if in_class && c == '-' { return c }
+        fail rx_err("Invalid escape")
+    }
+    if in_class && is_digit_cp(c) {
+        if c >= '8' { return c }
+        p.pos -= 1
+        return p.legacy_octal()
+    }
+    if c == 'k' && p.named { fail rx_err("Invalid named reference") }
+    c
+}
+
+// ---------------------------------------------------------------- classes (non-v)
+
+/// A class atom: (is_set, code point, set).
+priv fn RxParser.class_atom(mut p: RxParser) -> (bool, u32, Vec<u32>) fails { RxError } {
+    let c = p.peek()
+    if c != '\\' { p.pos += 1; return (false, c, []) }
+    p.pos += 1
+    if p.eof() { fail rx_err("\\ at end of pattern") }
+    let e = p.peek()
+    if e == 'b' { p.pos += 1; return (false, 8, []) }
+    if p.u && e == '-' { p.pos += 1; return (false, '-', []) }
+    if e == 'd' || e == 'D' || e == 's' || e == 'S' || e == 'w' || e == 'W' || ((e == 'p' || e == 'P') && p.u) {
+        let (s, _) = p.class_escape()?
+        return (true, 0, s)
+    }
+    if p.u && is_digit_cp(e) && !(e == '0' && !is_digit_cp(p.peek_at(1))) { fail rx_err("Invalid class escape") }
+    let v = p.char_escape(true)?
+    (false, v, [])
+}
+
+priv fn RxParser.parse_class(mut p: RxParser) -> u32 fails { RxError } {
+    let inv = false
+    if p.peek() == '^' { inv = true; p.pos += 1 }
+    let raw: Vec<u32> = []
+    loop {
+        if p.eof() { fail rx_err("Unterminated character class") }
+        if p.peek() == ']' { p.pos += 1; break }
+        let (aset, ac, aranges) = p.class_atom()?
+        if p.peek() == '-' && p.peek_at(1) != ']' && p.peek_at(1) != NONE {
+            p.pos += 1
+            let (bset, bc, branges) = p.class_atom()?
+            if aset || bset {
+                if p.u { fail rx_err("Invalid character class") }
+                if aset { for x in aranges { raw.push(x) } } else { raw.push(ac); raw.push(ac) }
+                raw.push('-'); raw.push('-')
+                if bset { for x in branges { raw.push(x) } } else { raw.push(bc); raw.push(bc) }
+                continue
+            }
+            if ac > bc { fail rx_err("Range out of order in character class") }
+            raw.push(ac); raw.push(bc)
+            continue
+        }
+        if aset { for x in aranges { raw.push(x) } } else { raw.push(ac); raw.push(ac) }
+    }
+    let s = set_normalize(raw.view_of())
+    p.add_set(s, inv)
+}
+
+// ---------------------------------------------------------------- classes (v mode)
+
+priv fn is_class_set_syntax(c: u32) -> bool {
+    c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' || c == '-' || c == '\\' || c == '|'
+}
+priv fn is_class_set_reserved_double(c: u32) -> bool {
+    c == '&' || c == '!' || c == '#' || c == '$' || c == '%' || c == '*' || c == '+' || c == ',' || c == '.' ||
+    c == ':' || c == ';' || c == '<' || c == '=' || c == '>' || c == '?' || c == '@' || c == '^' || c == '`' || c == '~'
+}
+priv fn is_class_set_reserved_punct(c: u32) -> bool {
+    c == '&' || c == '-' || c == '!' || c == '#' || c == '%' || c == ',' || c == ':' || c == ';' || c == '<' ||
+    c == '=' || c == '>' || c == '@' || c == '`' || c == '~'
+}
+
+/// After `[` in v mode. Returns (set, strings, may_contain_strings).
+priv fn RxParser.parse_vclass(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) fails { RxError } {
+    let inv = false
+    if p.peek() == '^' { inv = true; p.pos += 1 }
+    let (s, strs, may) = p.parse_class_set_expr()?
+    if p.peek() != ']' { fail rx_err("Unterminated character class") }
+    p.pos += 1
+    if inv {
+        if may { fail rx_err("Negated character class may contain strings") }
+        return (p.complement(s.view_of()), [], false)
+    }
+    (s, strs, may)
+}
+
+priv fn RxParser.at_double(p: RxParser, c: u32) -> bool { p.peek() == c && p.peek_at(1) == c }
+
+/// One ClassSetOperand or ClassSetRange. Returns (set, strings, may, is_range).
+priv fn RxParser.class_set_item(mut p: RxParser, allow_range: bool) -> (Vec<u32>, Vec<Vec<u32>>, bool, bool) fails { RxError } {
+    let c = p.peek()
+    if c == NONE { fail rx_err("Unterminated character class") }
+    if c == '[' {
+        p.pos += 1
+        let (s, strs, may) = p.parse_vclass()?
+        return (s, strs, may, false)
+    }
+    if c == '\\' {
+        let e = p.peek_at(1)
+        if e == 'q' && p.peek_at(2) == '{' {
+            p.pos += 3
+            return p.parse_class_strings()?
+        }
+        if e == 'd' || e == 'D' || e == 's' || e == 'S' || e == 'w' || e == 'W' || e == 'p' || e == 'P' {
+            p.pos += 1
+            let (s, strs) = p.class_escape()?
+            let may = strs.len() > 0
+            return (s, strs, may, false)
+        }
+    }
+    let a = p.class_set_char()?
+    if allow_range && p.peek() == '-' && p.peek_at(1) != '-' {
+        p.pos += 1
+        let b = p.class_set_char()?
+        if a > b { fail rx_err("Range out of order in character class") }
+        let ab: Vec<u32> = [a, b]
+        let s = p.vfold(ab.view_of())
+        return (s, [], false, true)
+    }
+    let aa: Vec<u32> = [a, a]
+    let s = p.vfold(aa.view_of())
+    (s, [], false, false)
+}
+
+/// ClassSetCharacter.
+priv fn RxParser.class_set_char(mut p: RxParser) -> u32 fails { RxError } {
+    let c = p.peek()
+    if c == NONE { fail rx_err("Unterminated character class") }
+    if c == '\\' {
+        p.pos += 1
+        let e = p.peek()
+        if e == NONE { fail rx_err("\\ at end of pattern") }
+        if is_class_set_reserved_punct(e) { p.pos += 1; return e }
+        if e == 'b' { p.pos += 1; return 8 }
+        if is_digit_cp(e) && !(e == '0' && !is_digit_cp(p.peek_at(1))) { fail rx_err("Invalid class escape") }
+        return p.char_escape(true)?
+    }
+    if is_class_set_syntax(c) { fail rx_err("Invalid set operation in character class") }
+    if is_class_set_reserved_double(c) && p.peek_at(1) == c { fail rx_err("Invalid set operation in character class") }
+    p.pos += 1
+    c
+}
+
+/// After `\q{`.
+priv fn RxParser.parse_class_strings(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool, bool) fails { RxError } {
+    let raw: Vec<u32> = []
+    let strs: Vec<Vec<u32>> = []
+    let may = false
+    let cur: Vec<u32> = []
+    loop {
+        let c = p.peek()
+        if c == NONE { fail rx_err("Unterminated class string disjunction") }
+        if c == '}' || c == '|' {
+            p.pos += 1
+            if cur.len() == 1 { raw.push(cur[0]); raw.push(cur[0]) }
+            else {
+                may = true
+                let t: Vec<u32> = []
+                for x in cur { t.push(p.vfold_cp(x)) }
+                strs.push(t)
+            }
+            cur = []
+            if c == '}' { break }
+            continue
+        }
+        let ch = p.class_set_char()?
+        cur.push(ch)
+    }
+    let s0 = set_normalize(raw.view_of())
+    let s = p.vfold(s0.view_of())
+    (s, strs, may, false)
+}
+
+priv fn strs_contains(a: [Vec<u32>], s: [u32]) -> bool {
+    for x in a { if x.view_of() == s { return true } }
+    false
+}
+
+priv fn RxParser.parse_class_set_expr(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) fails { RxError } {
+    if p.peek() == ']' { return ([], [], false) }
+    let (s, strs, may, is_range) = p.class_set_item(true)?
+    if is_range && (p.at_double('&') || p.at_double('-')) { fail rx_err("Invalid set operation in character class") }
+    if p.at_double('&') {
+        while p.at_double('&') {
+            p.pos += 2
+            if p.peek() == '&' { fail rx_err("Invalid set operation in character class") }
+            let (s2, strs2, may2, _) = p.class_set_item(false)?
+            if p.peek() == '-' && p.peek_at(1) != '-' { fail rx_err("Invalid set operation in character class") }
+            s = set_intersect(s.view_of(), s2.view_of())
+            let keep: Vec<Vec<u32>> = []
+            for x in strs { if strs_contains(strs2.view_of(), x.view_of()) { keep.push(x.clone()) } }
+            strs = keep
+            may = may && may2
+        }
+        if p.peek() != ']' { fail rx_err("Invalid set operation in character class") }
+        return (s, strs, may)
+    }
+    if p.at_double('-') {
+        while p.at_double('-') {
+            p.pos += 2
+            let (s2, strs2, _, _) = p.class_set_item(false)?
+            if p.peek() == '-' && p.peek_at(1) != '-' { fail rx_err("Invalid set operation in character class") }
+            s = set_subtract(s.view_of(), s2.view_of())
+            let keep: Vec<Vec<u32>> = []
+            for x in strs { if !strs_contains(strs2.view_of(), x.view_of()) { keep.push(x.clone()) } }
+            strs = keep
+        }
+        if p.peek() != ']' { fail rx_err("Invalid set operation in character class") }
+        return (s, strs, may)
+    }
+    while p.peek() != ']' {
+        if p.peek() == NONE { fail rx_err("Unterminated character class") }
+        if p.at_double('&') || p.at_double('-') { fail rx_err("Invalid set operation in character class") }
+        let (s2, strs2, may2, _) = p.class_set_item(true)?
+        s = set_union(s.view_of(), s2.view_of())
+        for x in strs2 { if !strs_contains(strs.view_of(), x.view_of()) { strs.push(x.clone()) } }
+        may = may || may2
+    }
+    (s, strs, may)
+}
