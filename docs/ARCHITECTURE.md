@@ -231,7 +231,14 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   policies, `multi.js` broadcast and share, `classic.js` the bridge to classic streams. Library
   iterables are marked `kNormal`, so that they are not checked again. `lib/zlib/iter.js` drives the
   handles of `node:zlib`; `lib/internal/fs/iter.js` adds `pull()`, `pullSync()` and `writer()` to FileHandle.
-- `internal/globals.js` defines the globals, nearly all of them loaded on first use.
+- **TextDecoder** (`internal/encoding.js`): UTF-8 and Latin-1 are native, single-byte encodings are a table of 128
+  characters, and the East Asian ones (`encoding_multibyte.js`) follow ICU down to how many U+FFFD a wrong
+  sequence gives. Their tables are packed in `encoding_cjk.js` and unpacked on first use.
+- **Host names** (`internal/idna.js`): the mapping of UTS #46 and the rules on joiners and on text from right to left.
+  `idna_table.js` has the status, bidi class and joining type of each code point. Both kinds of table are made by asking
+  real Node (`tools/gen_encodings.mjs`, `tools/gen_idna.mjs`).
+- `internal/globals.js` defines the globals, nearly all of them loaded on first use. `defineLazy` makes an accessor that
+  the engine passes off as a data property (`F_LAZY`): whoever looks at its descriptor gets the value.
 ## Node's module loader
 
 In `lib/internal`, on top of the records above:
@@ -620,6 +627,8 @@ A small program (Linux, x86-64) showed that both are possible in Blood without a
 
 ## Blood details that are easy to get wrong
 
+- One source file must stay below about 8 MB, or the compiler stops with "inconsistent access input". That is why
+  `tools/gen_lib.mjs` spreads the library over eight files.
 - No imports: use full dot paths. `let` bindings are mutable. Don't use `/* */` comments, and
   `test` is a keyword.
 - Parameters are read borrows unless marked `mut`/`move`, and the call site must repeat it:
