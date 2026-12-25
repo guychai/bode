@@ -1,0 +1,264 @@
+/// Module compilation: import/export entries, the module environment, and the two protos of a
+/// module (`init` instantiates hoisted functions at link time, `body` is the module code).
+///
+/// Every top-level binding of a module lives in its environment object, so exporters and
+/// importers can share it. An imported name compiles to `GetImport(cell)`; linking points the
+/// cell (an index into `vm.mods.cells`) at the exporter's environment slot.
+namespace bode
+
+/// Binding kind: imported name; `slot` is the import cell index.
+pub const BK_IMPORT: u8 = 41
+
+/// Export entry kinds.
+pub const EX_LOCAL: u8 = 0
+pub const EX_INDIRECT: u8 = 1
+pub const EX_NAMESPACE: u8 = 2
+
+/// ModuleRequest: specifier atom and flattened [key, value, ...] attribute atoms.
+pub struct ModRequest { spec: u32, attrs: Vec<u32> }
+
+/// `name` NONE is a namespace import stored in environment slot `target`; otherwise `target` is
+/// an import cell.
+@derive(Copy)
+pub struct ModImport { req: u32, name: u32, target: u32 }
+
+/// `slot` for EX_LOCAL; `req` (and `name` for EX_INDIRECT) otherwise.
+@derive(Copy)
+pub struct ModExport { exported: u32, kind: u8, slot: u32, req: u32, name: u32 }
+
+pub struct ModuleCode {
+    requests: Vec<ModRequest>
+    imports: Vec<ModImport>
+    exports: Vec<ModExport>
+    /// Request indices of `export * from`.
+    stars: Vec<u32>
+    env_size: u32
+    /// Slots that start uninitialized (let/const/class/default).
+    tdz: Vec<u32>
+    body: u32
+    init: u32
+    has_tla: bool
+}
+
+pub fn compile_module(mut vm: Vm, move ast: Ast, script: u32) -> ModuleCode fails { SyntaxError } {
+    let c = new_compiler(mut vm, move ast, script)
+    let cell_base = vm.mods.cells.len().to_u32()
+    let out = c.compile_module_top(cell_base)?
+    let _ = vm.finish_compiler(move c, 0)
+    for im in out.imports {
+        if im.name != NONE { vm.mods.cells.push(ImportCell { env: NONE, slot: 0 }) }
+    }
+    out
+}
+
+priv fn Compiler.compile_module_top(mut c: Compiler, cell_base: u32) -> ModuleCode fails { SyntaxError } {
+    let top = c.ast.top
+    let body = c.ast.funcs[top.to_u64()].body
+    let has_tla = c.has_top_level_await(body)
+    c.ast.funcs[top.to_u64()].is_async = has_tla
+    let out = ModuleCode { requests: [], imports: [], exports: [], stars: [], env_size: 0, tdz: [], body: c.proto_base, init: 0, has_tla }
+    let base = c.proto_base
+    c.protos.push(placeholder_proto())
+    c.new_fn(top, 0)
+    c.push_scope(true)
+    c.scopes[0].has_env = true
+    c.scopes[0].is_var = true
+    // NONE in the capture set forces every binding declared now into the environment
+    let forced = c.fns[0].captured.insert(NONE)
+    // requests in source order, imports and re-exports alike
+    for i in 0..body.len {
+        let src = match c.node(c.item(body, i)) {
+            .Import { source, .. } | .ExportNamed { source, .. } | .ExportAll { source, .. } => source,
+            _ => NONE,
+        }
+        if src != NONE { let _ = c.module_request(mut out.requests, src) }
+    }
+    let next_cell = cell_base
+    for i in 0..body.len {
+        let N.Import { specs, source } = c.node(c.item(body, i)) else { continue }
+        let req = c.module_request(mut out.requests, source)
+        for j in 0..specs.len {
+            let N.ImportSpec { imported, local } = c.node(c.item(specs, j)) else { continue }
+            let nm = c.atom(local)
+            if imported == NONE {
+                let b = c.declare(nm, BK_CONST)
+                out.imports.push(ModImport { req, name: NONE, target: b.slot })
+            } else {
+                c.scopes[0].bindings.push(Binding { name: nm, kind: BK_IMPORT, is_env: true, slot: next_cell })
+                out.imports.push(ModImport { req, name: c.atom(imported), target: next_cell })
+                next_cell += 1
+            }
+        }
+    }
+    let vars: Vec<u32> = []
+    c.collect_var_names(body, mut vars)
+    for v in vars { let _ = c.declare(v, BK_VAR) }
+    let funcs: Vec<u32> = []
+    c.declare_lexical(body, mut funcs)
+    for i in 0..body.len {
+        if c.node(c.item(body, i)) is .ExportDefault(d) {
+            if c.node(d) is .ExprStmt(_) { let _ = c.declare(c.atom(KW_DEFAULT), BK_LET) }
+        }
+    }
+    if forced { let _ = c.fns[0].captured.remove(NONE) }
+    for b in c.scopes[0].bindings {
+        if b.kind != BK_IMPORT && needs_tdz(b.kind) { out.tdz.push(b.slot) }
+    }
+    out.env_size = c.scopes[0].env_size
+    c.module_exports(body, mut out)
+    // init proto: hoisted function declarations
+    let init = c.protos.len().to_u32()
+    c.protos.push(placeholder_proto())
+    c.new_fn(top, init)
+    c.hoist_functions(funcs)?
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.Return)
+    c.finish_fn(top, init, false)
+    c.protos[init.to_u64()].is_async = false
+    out.init = base + init
+    // body proto
+    c.compile_stmts(body)?
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.Return)
+    c.finish_fn(top, 0, false)
+    out
+}
+
+/// Index of the (specifier, attributes) request, adding it when new.
+priv fn Compiler.module_request(c: Compiler, mut reqs: Vec<ModRequest>, source: u32) -> u32 {
+    let N.ModuleSource { spec, attrs } = c.node(source) else { return 0 }
+    let sa = c.atom(spec)
+    let flat: Vec<u32> = []
+    for i in 0..attrs.len { flat.push(c.atom(c.item(attrs, i))) }
+    for i in 0..reqs.len() {
+        if reqs[i].spec == sa && reqs[i].attrs.len() == flat.len() {
+            let same = true
+            for k in 0..flat.len() { if reqs[i].attrs[k] != flat[k] { same = false } }
+            if same { return i.to_u32() }
+        }
+    }
+    reqs.push(ModRequest { spec: sa, attrs: flat })
+    (reqs.len() - 1).to_u32()
+}
+
+priv fn Compiler.module_exports(c: Compiler, body: List, mut out: ModuleCode) {
+    for i in 0..body.len {
+        match c.node(c.item(body, i)) {
+            .ExportAll { exported, source } => {
+                let req = c.module_request(mut out.requests, source)
+                if exported == NONE { out.stars.push(req) }
+                else { out.exports.push(ModExport { exported: c.atom(exported), kind: EX_NAMESPACE, slot: 0, req, name: NONE }) }
+            },
+            .ExportNamed { specs, source } => {
+                let req = if source == NONE { NONE } else { c.module_request(mut out.requests, source) }
+                for j in 0..specs.len {
+                    let N.ExportSpec { local, exported } = c.node(c.item(specs, j)) else { continue }
+                    if source == NONE {
+                        c.local_export(c.atom(local), c.atom(exported), mut out)
+                    } else {
+                        out.exports.push(ModExport { exported: c.atom(exported), kind: EX_INDIRECT, slot: 0, req, name: c.atom(local) })
+                    }
+                }
+            },
+            .ExportDecl(d) => {
+                match c.node(d) {
+                    .VarDecl { decls, .. } => {
+                        let names: Vec<u32> = []
+                        for j in 0..decls.len {
+                            if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut names) }
+                        }
+                        for nm in names { c.local_export(nm, nm, mut out) }
+                    },
+                    .FuncDecl(fi) => { let nm = c.atom(c.ast.funcs[fi.to_u64()].name); c.local_export(nm, nm, mut out) },
+                    .ClassDecl(ci) => { let nm = c.atom(c.ast.classes[ci.to_u64()].name); c.local_export(nm, nm, mut out) },
+                    _ => {},
+                }
+            },
+            .ExportDefault(d) => {
+                let local = match c.node(d) {
+                    .FuncDecl(fi) => c.ast.funcs[fi.to_u64()].name,
+                    .ClassDecl(ci) => c.ast.classes[ci.to_u64()].name,
+                    _ => KW_DEFAULT,
+                }
+                c.local_export(c.atom(local), A_DEFAULT, mut out)
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Export of a module-scope binding; re-exporting an imported name is an indirect export.
+priv fn Compiler.local_export(c: Compiler, local: u32, exported: u32, mut out: ModuleCode) {
+    for b in c.scopes[0].bindings {
+        if b.name != local { continue }
+        if b.kind == BK_IMPORT {
+            for im in out.imports {
+                if im.name != NONE && im.target == b.slot {
+                    out.exports.push(ModExport { exported, kind: EX_INDIRECT, slot: 0, req: im.req, name: im.name })
+                    return
+                }
+            }
+        }
+        for im in out.imports {
+            // `import * as ns` re-exported is the same binding as `export * as ns from`
+            if im.name == NONE && im.target == b.slot {
+                out.exports.push(ModExport { exported, kind: EX_NAMESPACE, slot: 0, req: im.req, name: NONE })
+                return
+            }
+        }
+        out.exports.push(ModExport { exported, kind: EX_LOCAL, slot: b.slot, req: 0, name: NONE })
+        return
+    }
+}
+
+/// `await` or `for await` outside any function (class heritage and computed keys included).
+priv fn Compiler.has_top_level_await(c: Compiler, body: List) -> bool {
+    let work: Vec<u32> = []
+    c.push_list(body, mut work)
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        match c.node(n) {
+            .Await(_) => return true,
+            .ForOf { is_await, .. } => { if is_await { return true }; c.children(n, mut work) },
+            .Class(ci) | .ClassDecl(ci) => {
+                let k = c.ast.classes[ci.to_u64()]
+                work.push(k.superclass)
+                for i in 0..k.members.len {
+                    if c.node(c.item(k.members, i)) is .Prop { key, computed: true, .. } { work.push(key) }
+                }
+            },
+            .Func(_) | .FuncDecl(_) => {},
+            _ => c.children(n, mut work),
+        }
+    }
+    false
+}
+
+pub fn Compiler.compile_module_item(mut c: Compiler, s: u32) fails { SyntaxError } {
+    match c.node(s) {
+        .ExportDecl(d) => c.compile_stmt(d)?,
+        .ExportDefault(d) => {
+            if c.node(d) is .ExprStmt(e) {
+                c.compile_expr(e)?
+                c.emit_init_name(c.atom(KW_DEFAULT))
+            } else {
+                c.compile_stmt(d)?
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Import cell bound to `name` in the current scope chain, or NONE.
+pub fn Compiler.import_cell(c: Compiler, name: u32) -> u32 {
+    if c.resolve(name) is .Env { slot, kind: BK_IMPORT, .. } { return slot }
+    NONE
+}
+
+pub fn Compiler.emit_get_import(mut c: Compiler, name: u32) -> bool {
+    let cell = c.import_cell(name)
+    if cell == NONE { return false }
+    let _ = c.emit(Op.GetImport { cell, name })
+    true
+}

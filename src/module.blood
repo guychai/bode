@@ -1,0 +1,736 @@
+/// Module records: the module map, linking, evaluation (including top-level await), namespace
+/// objects, import.meta and dynamic import().
+///
+/// Records follow the spec's Cyclic/Source Text Module Records. A binding is identified by an
+/// environment object and a slot, so resolving an import yields an `ImportCell` that both reads
+/// live values and compares equal for the same binding. Records are never freed; the GC treats
+/// everything they hold as roots.
+namespace bode
+
+pub const MS_UNLINKED: u8 = 0
+pub const MS_LINKING: u8 = 1
+pub const MS_LINKED: u8 = 2
+pub const MS_EVALUATING: u8 = 3
+pub const MS_EVALUATING_ASYNC: u8 = 4
+pub const MS_EVALUATED: u8 = 5
+
+/// [[AsyncEvaluationOrder]]: 0 is unset, this is done, anything else is the order.
+pub const ASYNC_DONE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Location of a binding: slot of an environment object.
+@derive(Copy)
+pub struct ImportCell { env: u32, slot: u32 }
+
+pub struct ModuleRec {
+    /// Host key (path); the referrer of this module's imports.
+    key: str
+    code: ModuleCode
+    /// Module id for each request (parallel to code.requests); NONE until loaded.
+    loaded: Vec<u32>
+    env: u32
+    /// Evaluator of a synthetic module (called with no arguments), else Undef.
+    synth_eval: Value
+    status: u8
+    has_error: bool
+    error: Value
+    dfs_index: u32
+    dfs_anc: u32
+    cycle_root: u32
+    async_order: u64
+    pending: u32
+    async_parents: Vec<u32>
+    /// Promise of [[TopLevelCapability]], or NONE.
+    top_promise: u32
+    /// Namespace object (NONE until created) and the one-slot environment holding it.
+    ns: u32
+    ns_env: u32
+    meta: u32
+}
+
+pub struct ModState {
+    recs: Vec<ModuleRec>
+    /// "type\nkey" -> module id.
+    map: Map<str, u32>
+    by_script: Map<u32, u32>
+    cells: Vec<ImportCell>
+    /// Referrer key per script, for import() in scripts, eval code and dynamic functions.
+    referrers: Map<u32, str>
+    /// Referrer of code started without a running script (the entry script's path).
+    base: str
+    order: u64
+    /// Modules whose ns_env still has to be filled with their namespace object.
+    ns_pending: Vec<u32>
+}
+
+pub fn ModState.new() -> ModState {
+    ModState { recs: [], map: Map.new(), by_script: Map.new(), cells: [], referrers: Map.new(), base: "", order: 0, ns_pending: [] }
+}
+
+pub fn Vm.mod_mark_roots(vm: Vm, mut work: Vec<Value>) {
+    for m in vm.mods.recs {
+        work.push(m.error)
+        work.push(m.synth_eval)
+        if m.env != NONE { work.push(.Obj(m.env)) }
+        if m.top_promise != NONE { work.push(.Obj(m.top_promise)) }
+        if m.ns != NONE { work.push(.Obj(m.ns)) }
+        if m.ns_env != NONE { work.push(.Obj(m.ns_env)) }
+        if m.meta != NONE { work.push(.Obj(m.meta)) }
+    }
+}
+
+// ---------------------------------------------------------------- referrers
+
+/// Records the referrer of a newly compiled script: that of the code compiling it (eval, new
+/// Function), or the entry path.
+pub fn Vm.note_script_referrer(mut vm: Vm, script: u32) {
+    let r = vm.mods.base.clone()
+    if vm.frames.len() > 0 {
+        let p = vm.frames[vm.frames.len() - 1].proto
+        r = vm.referrer_of(vm.protos[p.to_u64()].script)
+    }
+    vm.mods.referrers.insert(script, r)
+}
+
+priv fn Vm.referrer_of(vm: Vm, script: u32) -> str {
+    match vm.mods.referrers.get_view(script) { .Some(r) => r.to_owned(), .None => vm.mods.base.clone() }
+}
+
+// ---------------------------------------------------------------- creating records
+
+priv fn Vm.add_module(mut vm: Vm, key: str, move code: ModuleCode, env: u32, synth_eval: Value) -> u32 {
+    let loaded: Vec<u32> = []
+    for _ in 0..code.requests.len() { loaded.push(NONE) }
+    vm.mods.recs.push(ModuleRec {
+        key: key.clone(), code, loaded, env, synth_eval, status: MS_UNLINKED, has_error: false, error: .Undef,
+        dfs_index: 0, dfs_anc: 0, cycle_root: NONE, async_order: 0, pending: 0, async_parents: [],
+        top_promise: NONE, ns: NONE, ns_env: NONE, meta: NONE,
+    })
+    (vm.mods.recs.len() - 1).to_u32()
+}
+
+/// ParseModule: creates the record of a JavaScript module.
+pub fn Vm.new_source_module(mut vm: Vm, key: str, move src: Vec<u8>) -> u32 fails { SyntaxError } {
+    let parsed = try parse_program(src.clone(), true, false)
+    let ast = match move parsed {
+        .Ok(a) => a,
+        .Err(e) => {
+            let (line, col) = line_col(src.view_of(), e.pos.to_u64())
+            fail SyntaxError { pos: e.pos, msg: "${e.msg} ($key:$line:$col)" }
+        },
+    }
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: move src, name: key.clone() })
+    let code = compile_module(mut vm, move ast, script)?
+    let env = vm.new_env(code.env_size, NONE)
+    for s in code.tdz { vm.env_set(env, s, .Empty) }
+    let id = vm.add_module(key, move code, env, .Undef)
+    vm.mods.by_script.insert(script, id)
+    vm.mods.referrers.insert(script, key.clone())
+    id
+}
+
+/// A module whose exports are given values. `eval` (or Undef) is called once when the module is
+/// evaluated and may update exports with `set_synthetic_export`.
+pub fn Vm.new_synthetic_module(mut vm: Vm, key: str, names: Vec<u32>, values: Vec<Value>, eval: Value) -> u32 {
+    let exports: Vec<ModExport> = []
+    let env = vm.new_env(names.len().to_u32(), NONE)
+    for i in 0..names.len() {
+        exports.push(ModExport { exported: names[i], kind: EX_LOCAL, slot: i.to_u32(), req: 0, name: NONE })
+        vm.env_set(env, i.to_u32(), values[i])
+    }
+    let code = ModuleCode { requests: [], imports: [], exports, stars: [], env_size: names.len().to_u32(), tdz: [], body: NONE, init: NONE, has_tla: false }
+    vm.add_module(key, move code, env, eval)
+}
+
+pub fn Vm.set_synthetic_export(mut vm: Vm, m: u32, name: u32, v: Value) {
+    let env = vm.mods.recs[m.to_u64()].env
+    let slot = NONE
+    for e in vm.mods.recs[m.to_u64()].code.exports { if e.exported == name { slot = e.slot } }
+    if slot != NONE { vm.env_set(env, slot, v) }
+}
+
+pub fn Vm.new_json_module(mut vm: Vm, key: str, bytes: Vec<u8>) -> u32 needs { Io } fails { Throw } {
+    let text = std.bytes.to_str(bytes) ?? ""
+    let u = utf16_of(text)
+    if u.len() > 0 && u[0] == 0xFEFF { u = u.slice(1, u.len()) }
+    let p = JsonParser { u, pos: 0 }
+    let v = vm.json_parse_text(mut p)?
+    vm.new_synthetic_module(key, [A_DEFAULT], [v], .Undef)
+}
+
+// ---------------------------------------------------------------- loading
+
+/// Loads the module for a request through the host, using the module map.
+priv fn Vm.load_module(mut vm: Vm, spec: u32, attrs: Vec<u32>, referrer: str, dynamic: bool) -> u32 needs { Io } fails { Throw } {
+    let ty = ""
+    let i: u64 = 0
+    while i < attrs.len() {
+        let k = vm.str_to_utf8(attrs[i])
+        if k != "type" {
+            let msg = "Import attribute \"$k\" is not supported"
+            if dynamic { fail vm.throw_type(msg) }
+            fail vm.throw_syntax(msg)
+        }
+        ty = vm.str_to_utf8(attrs[i + 1])
+        i += 2
+    }
+    if attrs.len() > 0 && ty != "json" { fail vm.throw_type("Import attribute \"type\" with value \"$ty\" is not supported") }
+    let key = vm.host_resolve(vm.str_to_utf8(spec), referrer)?
+    let mk = "$ty\n$key"
+    if vm.mods.map.lookup(mk) is .Some(id) { return id }
+    let id = vm.host_load(key, ty)?
+    vm.mods.map.insert(mk, id)
+    id
+}
+
+/// LoadRequestedModules: loads the whole static graph below `m`, depth first. Already linked
+/// modules have complete graphs; others are walked again, so a failed load can be retried.
+priv fn Vm.load_graph(mut vm: Vm, m: u32, mut visited: Set<u32>) needs { Io } fails { Throw } {
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].status >= MS_LINKED || !visited.insert(m) { return }
+    for i in 0..vm.mods.recs[mi].loaded.len() {
+        let id = vm.mods.recs[mi].loaded[i]
+        if id == NONE {
+            let key = vm.mods.recs[mi].key.clone()
+            let spec = vm.mods.recs[mi].code.requests[i].spec
+            let attrs = vm.mods.recs[mi].code.requests[i].attrs.clone()
+            id = vm.load_module(spec, attrs, key, false)?
+            vm.mods.recs[mi].loaded[i] = id
+        }
+        vm.load_graph(id, mut visited)?
+    }
+}
+
+// ---------------------------------------------------------------- export resolution
+
+@derive(Copy)
+priv enum Resolved {
+    NotFound,
+    Ambiguous,
+    Found(ImportCell),
+}
+
+/// ResolveExport(m, name)
+priv fn Vm.resolve_export(mut vm: Vm, m: u32, name: u32, mut seen: Vec<(u32, u32)>) -> Resolved {
+    if m == NONE { return .NotFound }
+    for (sm, sn) in seen { if sm == m && sn == name { return .NotFound } }
+    seen.push((m, name))
+    let mi = m.to_u64()
+    for i in 0..vm.mods.recs[mi].code.exports.len() {
+        let e = vm.mods.recs[mi].code.exports[i]
+        if e.exported != name { continue }
+        if e.kind == EX_LOCAL { return .Found(ImportCell { env: vm.mods.recs[mi].env, slot: e.slot }) }
+        let target = vm.mods.recs[mi].loaded[e.req.to_u64()]
+        if e.kind == EX_INDIRECT { return vm.resolve_export(target, e.name, mut seen) }
+        if target == NONE { return .NotFound }
+        return .Found(ImportCell { env: vm.namespace_env(target), slot: 0 })
+    }
+    if name == A_DEFAULT { return .NotFound }
+    let star = Resolved.NotFound
+    for i in 0..vm.mods.recs[mi].code.stars.len() {
+        let target = vm.mods.recs[mi].loaded[vm.mods.recs[mi].code.stars[i].to_u64()]
+        match vm.resolve_export(target, name, mut seen) {
+            .Ambiguous => return .Ambiguous,
+            .Found(c) => {
+                if star is .Found(prev) {
+                    if prev.env != c.env || prev.slot != c.slot { return .Ambiguous }
+                } else {
+                    star = .Found(c)
+                }
+            },
+            .NotFound => {},
+        }
+    }
+    star
+}
+
+/// GetExportedNames(m)
+priv fn Vm.exported_names(vm: Vm, m: u32, mut visited: Vec<u32>, mut out: Vec<u32>, mut have: Set<u32>, top: bool) {
+    if m == NONE || visited.contains(m) { return }
+    visited.push(m)
+    let r = vm.mods.recs[m.to_u64()]
+    for e in r.code.exports {
+        if !top && e.exported == A_DEFAULT { continue }
+        if have.insert(e.exported) { out.push(e.exported) }
+    }
+    for s in r.code.stars { vm.exported_names(r.loaded[s.to_u64()], mut visited, mut out, mut have, false) }
+}
+
+// ---------------------------------------------------------------- namespaces
+
+/// One-slot environment that holds m's namespace object once `fill_namespaces` has run.
+priv fn Vm.namespace_env(mut vm: Vm, m: u32) -> u32 {
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].ns_env == NONE {
+        vm.mods.recs[mi].ns_env = vm.new_env(1, NONE)
+        vm.mods.ns_pending.push(m)
+    }
+    vm.mods.recs[mi].ns_env
+}
+
+priv fn Vm.fill_namespaces(mut vm: Vm) {
+    while vm.mods.ns_pending.len() > 0 {
+        let m = vm.mods.ns_pending.pop() ?? NONE
+        let ns = vm.create_namespace(m)
+        let env = vm.mods.recs[m.to_u64()].ns_env
+        vm.env_set(env, 0, .Obj(ns))
+    }
+}
+
+/// GetModuleNamespace(m)
+pub fn Vm.module_namespace(mut vm: Vm, m: u32) -> u32 {
+    let ns = vm.create_namespace(m)
+    vm.fill_namespaces()
+    ns
+}
+
+priv fn Vm.create_namespace(mut vm: Vm, m: u32) -> u32 {
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].ns != NONE { return vm.mods.recs[mi].ns }
+    let names: Vec<u32> = []
+    let visited: Vec<u32> = []
+    let have: Set<u32> = Set.new()
+    vm.exported_names(m, mut visited, mut names, mut have, true)
+    names.sort_by { a, b => units_cmp(vm.strs[a.to_u64()].units.view_of(), vm.strs[b.to_u64()].units.view_of()) }
+    let envs: Vec<u32> = []
+    let slots: Vec<u32> = []
+    let keys: Vec<PropKey> = []
+    for n in names {
+        let seen: Vec<(u32, u32)> = []
+        if vm.resolve_export(m, n, mut seen) is .Found(c) {
+            envs.push(c.env)
+            slots.push(c.slot)
+            keys.push(vm.key_of_atom(n))
+        }
+    }
+    let o = vm.alloc(Kind.ModuleNs { envs, slots }, .Null, CLASS_OBJECT)
+    for k in keys { vm.push_prop(o, Prop { key: k, value: .Undef, setter: .Undef, flags: F_WRITABLE | F_ENUMERABLE }) }
+    let tag = vm.intern_str("Module")
+    vm.push_prop(o, Prop { key: .Sym(SYM_TO_STRING_TAG), value: .Str(tag), setter: .Undef, flags: 0 })
+    vm.objs[o.to_u64()].extensible = false
+    vm.mods.recs[mi].ns = o
+    o
+}
+
+/// Code unit order.
+pub fn units_cmp(a: [u16], b: [u16]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+/// Current value of export `key` (Empty while uninitialized); None when `o` is not a namespace
+/// or has no such export.
+priv fn Vm.ns_value(vm: Vm, o: u32, key: PropKey) -> Option<Value> {
+    if key is .Sym(_) { return .None }
+    let Kind.ModuleNs { envs, slots } = vm.objs[o.to_u64()].kind else { return .None }
+    let pi = vm.find_prop(o, key)
+    if pi == NONE { return .None }
+    .Some(vm.env_get(envs[pi.to_u64()], slots[pi.to_u64()]))
+}
+
+/// [[GetOwnProperty]] of an uninitialized namespace export throws a ReferenceError.
+pub fn Vm.ns_check_tdz(mut vm: Vm, o: u32, key: PropKey) fails { Throw } {
+    if vm.ns_value(o, key) is .Some(.Empty) {
+        let kd = vm.key_display(key)
+        fail vm.throw_reference("Cannot access '$kd' before initialization")
+    }
+}
+
+pub fn Vm.ns_own_desc(vm: Vm, o: u32, key: PropKey) -> Option<Desc> {
+    let .Some(v) = vm.ns_value(o, key) else { return .None }
+    .Some(data_desc(if v is .Empty { Value.Undef } else { v }, F_WRITABLE | F_ENUMERABLE))
+}
+
+pub fn Vm.ns_get(mut vm: Vm, o: u32, key: PropKey) -> Value fails { Throw } {
+    vm.ns_check_tdz(o, key)?
+    vm.ns_value(o, key) ?? .Undef
+}
+
+pub fn Vm.ns_define(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool fails { Throw } {
+    vm.ns_check_tdz(o, key)?
+    let .Some(cur) = vm.ns_value(o, key) else { return false }
+    if d.has_configurable && d.configurable { return false }
+    if d.has_enumerable && !d.enumerable { return false }
+    if d.is_accessor() { return false }
+    if d.has_writable && !d.writable { return false }
+    if d.has_value { return vm.same_value(d.value, cur) }
+    true
+}
+
+// ---------------------------------------------------------------- linking
+
+/// Link(m)
+priv fn Vm.link_module(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
+    let stack: Vec<u32> = []
+    let index: u32 = 0
+    let r = try vm.inner_link(m, mut stack, mut index)
+    if r is .Err(_) {
+        for s in stack { vm.mods.recs[s.to_u64()].status = MS_UNLINKED }
+        fail Throw {}
+    }
+    vm.fill_namespaces()
+}
+
+priv fn Vm.inner_link(mut vm: Vm, m: u32, mut stack: Vec<u32>, mut index: u32) needs { Io } fails { Throw } {
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].status != MS_UNLINKED { return }
+    vm.mods.recs[mi].status = MS_LINKING
+    vm.mods.recs[mi].dfs_index = index
+    vm.mods.recs[mi].dfs_anc = index
+    index += 1
+    stack.push(m)
+    for i in 0..vm.mods.recs[mi].loaded.len() {
+        let q = vm.mods.recs[mi].loaded[i]
+        vm.inner_link(q, mut stack, mut index)?
+        if vm.mods.recs[q.to_u64()].status == MS_LINKING { vm.lower_ancestor(m, q) }
+    }
+    vm.init_environment(m)?
+    if vm.mods.recs[mi].dfs_anc == vm.mods.recs[mi].dfs_index {
+        loop {
+            let s = stack.pop() ?? m
+            vm.mods.recs[s.to_u64()].status = MS_LINKED
+            if s == m { break }
+        }
+    }
+}
+
+priv fn Vm.lower_ancestor(mut vm: Vm, m: u32, q: u32) {
+    let a = vm.mods.recs[q.to_u64()].dfs_anc
+    if a < vm.mods.recs[m.to_u64()].dfs_anc { vm.mods.recs[m.to_u64()].dfs_anc = a }
+}
+
+priv fn Vm.export_error(mut vm: Vm, r: Resolved, req: u32, name: u32, m: u32) -> Throw {
+    let spec = vm.str_to_utf8(vm.mods.recs[m.to_u64()].code.requests[req.to_u64()].spec)
+    let n = vm.str_to_utf8(name)
+    if r is .Ambiguous { return vm.throw_syntax("The requested module '$spec' contains conflicting star exports for name '$n'") }
+    vm.throw_syntax("The requested module '$spec' does not provide an export named '$n'")
+}
+
+/// InitializeEnvironment: checks indirect exports, binds imports, instantiates functions.
+priv fn Vm.init_environment(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
+    let mi = m.to_u64()
+    for i in 0..vm.mods.recs[mi].code.exports.len() {
+        let e = vm.mods.recs[mi].code.exports[i]
+        if e.kind != EX_INDIRECT { continue }
+        let seen: Vec<(u32, u32)> = []
+        let r = vm.resolve_export(m, e.exported, mut seen)
+        if !(r is .Found(_)) { fail vm.export_error(r, e.req, e.name, m) }
+    }
+    let env = vm.mods.recs[mi].env
+    for i in 0..vm.mods.recs[mi].code.imports.len() {
+        let im = vm.mods.recs[mi].code.imports[i]
+        let target = vm.mods.recs[mi].loaded[im.req.to_u64()]
+        if im.name == NONE {
+            let ns = vm.create_namespace(target)
+            vm.env_set(env, im.target, .Obj(ns))
+            continue
+        }
+        let seen: Vec<(u32, u32)> = []
+        let r = vm.resolve_export(target, im.name, mut seen)
+        let .Found(c) = r else { fail vm.export_error(r, im.req, im.name, m) }
+        vm.mods.cells[im.target.to_u64()] = c
+    }
+    let init = vm.mods.recs[mi].code.init
+    if init != NONE { let _ = vm.run_module_proto(init, env)? }
+}
+
+/// Runs one of a module's protos in its environment with `this` undefined.
+priv fn Vm.run_module_proto(mut vm: Vm, p: u32, env: u32) -> Value needs { Io } fails { Throw } {
+    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let fo = vm.alloc(Kind.Closure { proto: p, env, this_val: .Undef, new_target: .Undef, home: .Undef, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    vm.call(.Obj(fo), .Undef, [])?
+}
+
+// ---------------------------------------------------------------- evaluation
+
+/// Evaluate(m): returns the promise (object id) of the evaluation.
+pub fn Vm.evaluate_module(mut vm: Vm, m0: u32) -> u32 needs { Io } {
+    let m = m0
+    let st = vm.mods.recs[m.to_u64()].status
+    if st == MS_EVALUATING_ASYNC || st == MS_EVALUATED {
+        let root = vm.mods.recs[m.to_u64()].cycle_root
+        if root != NONE { m = root }
+    }
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].top_promise != NONE { return vm.mods.recs[mi].top_promise }
+    let p = vm.new_promise()
+    vm.mods.recs[mi].top_promise = p
+    let stack: Vec<u32> = []
+    let index: u32 = 0
+    let r = try vm.inner_evaluate(m, mut stack, mut index)
+    if r is .Err(_) {
+        let ex = vm.exc
+        for s in stack {
+            let si = s.to_u64()
+            vm.mods.recs[si].status = MS_EVALUATED
+            vm.mods.recs[si].has_error = true
+            vm.mods.recs[si].error = ex
+        }
+        vm.reject_promise(p, ex)
+    } else if vm.mods.recs[mi].status != MS_EVALUATING_ASYNC {
+        vm.resolve_promise(p, .Undef)
+    }
+    p
+}
+
+priv fn Vm.inner_evaluate(mut vm: Vm, m: u32, mut stack: Vec<u32>, mut index: u32) needs { Io } fails { Throw } {
+    let mi = m.to_u64()
+    let st = vm.mods.recs[mi].status
+    if st == MS_EVALUATING_ASYNC || st == MS_EVALUATED {
+        if vm.mods.recs[mi].has_error { fail vm.throw_value(vm.mods.recs[mi].error) }
+        return
+    }
+    if st == MS_EVALUATING { return }
+    vm.mods.recs[mi].status = MS_EVALUATING
+    vm.mods.recs[mi].dfs_index = index
+    vm.mods.recs[mi].dfs_anc = index
+    vm.mods.recs[mi].pending = 0
+    index += 1
+    stack.push(m)
+    for i in 0..vm.mods.recs[mi].loaded.len() {
+        let q = vm.mods.recs[mi].loaded[i]
+        vm.inner_evaluate(q, mut stack, mut index)?
+        if vm.mods.recs[q.to_u64()].status == MS_EVALUATING {
+            vm.lower_ancestor(m, q)
+        } else {
+            q = vm.mods.recs[q.to_u64()].cycle_root
+            if vm.mods.recs[q.to_u64()].has_error { fail vm.throw_value(vm.mods.recs[q.to_u64()].error) }
+        }
+        let order = vm.mods.recs[q.to_u64()].async_order
+        if order != 0 && order != ASYNC_DONE {
+            vm.mods.recs[mi].pending += 1
+            vm.mods.recs[q.to_u64()].async_parents.push(m)
+        }
+    }
+    if vm.mods.recs[mi].pending > 0 || vm.mods.recs[mi].code.has_tla {
+        vm.mods.order += 1
+        vm.mods.recs[mi].async_order = vm.mods.order
+        if vm.mods.recs[mi].pending == 0 { vm.execute_async_module(m) }
+    } else {
+        vm.execute_module(m)?
+    }
+    if vm.mods.recs[mi].dfs_anc == vm.mods.recs[mi].dfs_index {
+        loop {
+            let s = stack.pop() ?? m
+            let si = s.to_u64()
+            vm.mods.recs[si].status = if vm.mods.recs[si].async_order == 0 { MS_EVALUATED } else { MS_EVALUATING_ASYNC }
+            vm.mods.recs[si].cycle_root = m
+            if s == m { break }
+        }
+    }
+}
+
+/// ExecuteModule for a module without top-level await.
+priv fn Vm.execute_module(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
+    let mi = m.to_u64()
+    let body = vm.mods.recs[mi].code.body
+    if body != NONE {
+        let _ = vm.run_module_proto(body, vm.mods.recs[mi].env)?
+    } else if !(vm.mods.recs[mi].synth_eval is .Undef) {
+        let _ = vm.call(vm.mods.recs[mi].synth_eval, .Undef, [])?
+    }
+}
+
+/// ExecuteAsyncModule: runs the body as an async function and subscribes to its promise.
+priv fn Vm.execute_async_module(mut vm: Vm, m: u32) needs { Io } {
+    let mi = m.to_u64()
+    let hmark = vm.handles.len()
+    let r = try vm.run_module_proto(vm.mods.recs[mi].code.body, vm.mods.recs[mi].env)
+    let p = match r {
+        .Ok(v) => v.obj_id(),
+        .Err(_) => { let ex = vm.exc; let np = vm.new_promise(); vm.reject_promise(np, ex); np },
+    }
+    vm.then_native(p, N_MODULE + 0, N_MODULE + 1, .Num(m.to_f64()))
+    vm.handles.truncate(hmark)
+}
+
+/// PerformPromiseThen(p) with native reactions carrying `data`.
+priv fn Vm.then_native(mut vm: Vm, p: u32, onf_id: u32, onr_id: u32, data: Value) {
+    let hmark = vm.handles.len()
+    vm.handles.push(.Obj(p))
+    vm.handles.push(data)
+    let onf = vm.native_closure(onf_id, 1, data)
+    vm.handles.push(.Obj(onf))
+    let onr = vm.native_closure(onr_id, 1, data)
+    vm.handles.push(.Obj(onr))
+    let _ = vm.perform_then(p, .Obj(onf), .Obj(onr), .Undef, .Undef, .Undef)
+    vm.handles.truncate(hmark)
+}
+
+/// Marks an async module evaluated and settles its top-level promise.
+priv fn Vm.finish_async_module(mut vm: Vm, m: u32) needs { Io } {
+    let mi = m.to_u64()
+    vm.mods.recs[mi].async_order = ASYNC_DONE
+    vm.mods.recs[mi].status = MS_EVALUATED
+    let p = vm.mods.recs[mi].top_promise
+    if p != NONE { vm.resolve_promise(p, .Undef) }
+}
+
+/// AsyncModuleExecutionFulfilled(m)
+priv fn Vm.async_module_fulfilled(mut vm: Vm, m: u32) needs { Io } {
+    if vm.mods.recs[m.to_u64()].status == MS_EVALUATED { return }
+    vm.finish_async_module(m)
+    let ready: Vec<u32> = []
+    vm.gather_ancestors(m, mut ready)
+    ready.sort_by { a, b => vm.mods.recs[a.to_u64()].async_order.cmp(vm.mods.recs[b.to_u64()].async_order) }
+    for q in ready {
+        let qi = q.to_u64()
+        if vm.mods.recs[qi].status == MS_EVALUATED { continue }
+        if vm.mods.recs[qi].code.has_tla {
+            vm.execute_async_module(q)
+        } else {
+            let r = try vm.execute_module(q)
+            if r is .Err(_) { vm.async_module_rejected(q, vm.exc) } else { vm.finish_async_module(q) }
+        }
+    }
+}
+
+/// GatherAvailableAncestors: parents whose last pending dependency just finished.
+priv fn Vm.gather_ancestors(mut vm: Vm, m: u32, mut out: Vec<u32>) {
+    let parents = vm.mods.recs[m.to_u64()].async_parents.clone()
+    for q in parents {
+        let qi = q.to_u64()
+        if out.contains(q) { continue }
+        let root = vm.mods.recs[qi].cycle_root
+        if root != NONE { if vm.mods.recs[root.to_u64()].has_error { continue } }
+        vm.mods.recs[qi].pending -= 1
+        if vm.mods.recs[qi].pending == 0 {
+            out.push(q)
+            if !vm.mods.recs[qi].code.has_tla { vm.gather_ancestors(q, mut out) }
+        }
+    }
+}
+
+/// AsyncModuleExecutionRejected(m, error)
+priv fn Vm.async_module_rejected(mut vm: Vm, m: u32, error: Value) needs { Io } {
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].status == MS_EVALUATED { return }
+    vm.mods.recs[mi].has_error = true
+    vm.mods.recs[mi].error = error
+    vm.mods.recs[mi].status = MS_EVALUATED
+    vm.mods.recs[mi].async_order = ASYNC_DONE
+    let p = vm.mods.recs[mi].top_promise
+    if p != NONE { vm.reject_promise(p, error) }
+    let parents = vm.mods.recs[mi].async_parents.clone()
+    for q in parents { vm.async_module_rejected(q, error) }
+}
+
+// ---------------------------------------------------------------- import.meta and import()
+
+/// The import.meta object of the module compiled as `script`.
+pub fn Vm.import_meta(mut vm: Vm, script: u32) -> Value {
+    let .Some(m) = vm.mods.by_script.lookup(script) else { return .Undef }
+    let mi = m.to_u64()
+    if vm.mods.recs[mi].meta == NONE {
+        let o = vm.alloc(Kind.Ordinary, .Null, CLASS_OBJECT)
+        vm.mods.recs[mi].meta = o
+        let key = vm.mods.recs[mi].key.clone()
+        vm.host_import_meta(key, o)
+    }
+    .Obj(vm.mods.recs[mi].meta)
+}
+
+/// `import(spec, options)` evaluated in `script`: returns the promise.
+pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> Value needs { Io } {
+    let hmark = vm.handles.len()
+    let p = vm.new_promise()
+    vm.handles.push(.Obj(p))
+    let r = try vm.import_call_load(vm.referrer_of(script), spec, options)
+    match r {
+        .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
+        .Ok(m) => {
+            // linking and evaluation happen in a job once the graph is loaded
+            let rec = vm.rec_new([.Obj(p), .Num(m.to_f64())])
+            vm.handles.push(.Obj(rec))
+            let lp = vm.new_promise()
+            vm.settle_promise(lp, 1, .Undef)
+            vm.then_native(lp, N_MODULE + 2, N_MODULE + 4, .Obj(rec))
+        },
+    }
+    vm.handles.truncate(hmark)
+    .Obj(p)
+}
+
+priv fn Vm.import_call_load(mut vm: Vm, referrer: str, spec: Value, options: Value) -> u32 needs { Io } fails { Throw } {
+    let s = vm.to_string(spec)?
+    // interned: stays valid across the option getters below
+    let sa = vm.atom_of(s)
+    let attrs: Vec<u32> = []
+    if !(options is .Undef) {
+        let .Obj(oo) = options else { fail vm.throw_type("The second argument of import() must be an object") }
+        let with_atom = vm.intern_str("with")
+        let w = vm.get(oo, .Atom(with_atom))?
+        if !(w is .Undef) {
+            let .Obj(wo) = w else { fail vm.throw_type("The 'with' option of import() must be an object") }
+            vm.handles.push(w)
+            let vals: Vec<Value> = []
+            for k in vm.own_property_keys(wo)? {
+                if k is .Sym(_) { continue }
+                let d = vm.get_own_property(wo, k)?
+                if d is .Some(desc) {
+                    if desc.enumerable {
+                        let v = vm.get(wo, k)?
+                        vm.handles.push(v)
+                        let kv = vm.key_to_value(k)
+                        vm.handles.push(kv)
+                        vals.push(kv)
+                        vals.push(v)
+                    }
+                }
+            }
+            for v in vals {
+                let .Str(vs) = v else { fail vm.throw_type("Import attribute values must be strings") }
+                attrs.push(vm.atom_of(vs))
+            }
+        }
+    }
+    let m = vm.load_module(sa, attrs, referrer, true)?
+    let visited: Set<u32> = Set.new()
+    vm.load_graph(m, mut visited)?
+    m
+}
+
+pub fn Vm.native_module(mut vm: Vm, id: u32, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let data = vm.native_data(f)
+    let k = id - N_MODULE
+    if k < 2 {
+        let .Num(mn) = data else { return .Undef }
+        if k == 0 { vm.async_module_fulfilled(mn.to_u32()) } else { vm.async_module_rejected(mn.to_u32(), a0) }
+        return .Undef
+    }
+    // import() continuations: data is [promise, module id]
+    let rec = data.obj_id()
+    let p = vm.rec_get(rec, 0).obj_id()
+    let .Num(mn) = vm.rec_get(rec, 1) else { return .Undef }
+    let m = mn.to_u32()
+    match k {
+        2 => {
+            let r = try vm.link_module(m)
+            if r is .Err(_) {
+                let ex = vm.exc
+                vm.reject_promise(p, ex)
+            } else {
+                let ep = vm.evaluate_module(m)
+                vm.then_native(ep, N_MODULE + 3, N_MODULE + 4, data)
+            }
+        },
+        3 => { let ns = vm.module_namespace(m); vm.resolve_promise(p, .Obj(ns)) },
+        _ => vm.reject_promise(p, a0),
+    }
+    .Undef
+}
+
+// ---------------------------------------------------------------- entry point
+
+/// Loads, links and evaluates an already parsed entry module. Throws when loading or linking
+/// fails; otherwise returns the evaluation promise.
+pub fn Vm.run_module(mut vm: Vm, m: u32) -> u32 needs { Io } fails { Throw } {
+    let key = vm.mods.recs[m.to_u64()].key.clone()
+    vm.mods.map.insert("\n$key", m)
+    let visited: Set<u32> = Set.new()
+    vm.load_graph(m, mut visited)?
+    vm.link_module(m)?
+    vm.evaluate_module(m)
+}

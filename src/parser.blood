@@ -109,6 +109,7 @@ pub struct Parser {
 
 pub fn Parser.new(move src: Vec<u8>, is_module: bool) -> Parser {
     let l = Lexer.new(move src)
+    l.is_module = is_module
     for k in keyword_names() { let _ = l.pool.intern_str(k) }
     Parser {
         l, tok: Token {}, prev_end: 0, nodes: [], lists: [], funcs: [], classes: [], scratch: [], rest_comma: [],
@@ -131,6 +132,7 @@ priv fn Parser.finish_program(move p: Parser) -> Ast fails { SyntaxError } {
     p.advance()?
     let body = p.parse_body(true, P_EOF_SENTINEL)?
     p.funcs[0].body = body
+    if is_module { p.check_module_early(body)? }
     p.funcs[0].strict = p.strict
     let Parser { l, nodes, lists, funcs, classes, .. } = move p
     let Lexer { src, pool, .. } = move l
@@ -306,7 +308,7 @@ pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List fails
             }
             in_prologue = false
         }
-        let s = p.parse_statement_list_item()?
+        let s = if p.is_module && end == P_EOF_SENTINEL { p.parse_module_item()? } else { p.parse_statement_list_item()? }
         p.scratch.push(s)
     }
     if directives {
@@ -332,11 +334,6 @@ pub fn Parser.parse_statement_list_item(mut p: Parser) -> u32 fails { SyntaxErro
                 return p.parse_function_decl(true, start)?
             }
         }
-        if p.is_module && id == KW_IMPORT {
-            let nt = p.peek()?
-            if !(nt.kind == TK_PUNCT && (nt.op == P_LPAREN || nt.op == P_DOT)) { return p.parse_import()? }
-        }
-        if p.is_module && id == KW_EXPORT { return p.parse_export()? }
     }
     p.parse_statement()?
 }
@@ -1855,6 +1852,7 @@ priv fn Parser.parse_new(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_punct(P_DOT) {
         p.advance()?
         if !p.is_kw(KW_TARGET) { fail p.err("expected new.target") }
+        if p.is_module && !p.in_function && !p.in_class_field && !p.in_static_block { fail p.err("new.target outside function") }
         p.advance()?
         return p.add(N.NewTarget, start)
     }
@@ -1862,7 +1860,12 @@ priv fn Parser.parse_new(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.is_kw(KW_NEW) {
         callee = p.parse_new()?
     } else if p.is_kw(KW_IMPORT) {
-        fail p.err("cannot use new with import")
+        let ims = p.tok.start
+        p.advance()?
+        if !p.is_punct(P_DOT) || !p.is_module { fail p.err("cannot use new with import") }
+        p.advance()?
+        p.expect_kw(KW_META)?
+        callee = p.add(N.ImportMeta, ims)
     } else if p.is_kw(KW_SUPER) {
         p.advance()?
         callee = p.add(N.Super, start)
@@ -2163,6 +2166,16 @@ priv fn Parser.is_proto_name(p: Parser, id: u32) -> bool {
 
 // ---------------------------------------------------------------- modules
 
+/// ModuleItem: import and export declarations are only allowed at the top level.
+priv fn Parser.parse_module_item(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.is_kw(KW_IMPORT) {
+        let nt = p.peek()?
+        if !(nt.kind == TK_PUNCT && (nt.op == P_LPAREN || nt.op == P_DOT)) { return p.parse_import()? }
+    }
+    if p.is_kw(KW_EXPORT) { return p.parse_export()? }
+    p.parse_statement_list_item()?
+}
+
 priv fn Parser.module_specifier(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.tok.kind != TK_STR { fail p.err("expected module specifier") }
     let id = p.tok.sval
@@ -2170,27 +2183,41 @@ priv fn Parser.module_specifier(mut p: Parser) -> u32 fails { SyntaxError } {
     id
 }
 
-/// `with { type: "json" }` import attributes: parsed and ignored for now.
-priv fn Parser.skip_import_attributes(mut p: Parser) fails { SyntaxError } {
-    if p.is_kw(KW_WITH) && !p.tok.nl_before {
+/// Optional `with { type: "json" }` import attributes after specifier `spec`; returns the
+/// ModuleSource node.
+priv fn Parser.module_source(mut p: Parser, start: u32) -> u32 fails { SyntaxError } {
+    let spec = p.module_specifier()?
+    let keys: Vec<u32> = []
+    let flat: Vec<u32> = []
+    if p.is_kw(KW_WITH) {
         p.advance()?
         p.expect(P_LBRACE)?
         while !p.is_punct(P_RBRACE) {
             if p.tok.kind != TK_NAME && p.tok.kind != TK_STR { fail p.err("expected attribute key") }
+            if keys.contains(p.tok.sval) { fail p.err("duplicate import attribute key") }
+            keys.push(p.tok.sval)
+            flat.push(p.tok.sval)
             p.advance()?
             p.expect(P_COLON)?
             if p.tok.kind != TK_STR { fail p.err("expected attribute value") }
+            flat.push(p.tok.sval)
             p.advance()?
             if !p.is_punct(P_RBRACE) { p.expect(P_COMMA)? }
         }
         p.expect(P_RBRACE)?
     }
+    let ls = p.lists.len().to_u32()
+    for x in flat { p.lists.push(x) }
+    p.add(N.ModuleSource { spec, attrs: List { start: ls, len: flat.len().to_u32() } }, start)
 }
 
 /// Module export/import name: identifier name or string literal.
 priv fn Parser.module_export_name(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.tok.kind == TK_NAME || p.tok.kind == TK_STR {
         let id = p.tok.sval
+        if p.tok.kind == TK_STR {
+            if !units_well_formed(p.l.pool.items[id.to_u64()].view_of()) { fail p.err("module export name is not well-formed") }
+        }
         p.advance()?
         return id
     }
@@ -2202,8 +2229,7 @@ priv fn Parser.parse_import(mut p: Parser) -> u32 fails { SyntaxError } {
     p.advance()?
     let mark = p.scratch.len()
     if p.tok.kind == TK_STR {
-        let source = p.module_specifier()?
-        p.skip_import_attributes()?
+        let source = p.module_source(start)?
         p.consume_semi()?
         let specs = p.finish_list(mark)
         return p.add(N.Import { specs, source }, start)
@@ -2216,8 +2242,7 @@ priv fn Parser.parse_import(mut p: Parser) -> u32 fails { SyntaxError } {
         p.scratch.push(s)
         if !p.eat(P_COMMA)? {
             p.expect_kw(KW_FROM)?
-            let source = p.module_specifier()?
-            p.skip_import_attributes()?
+            let source = p.module_source(start)?
             p.consume_semi()?
             let specs = p.finish_list(mark)
             return p.add(N.Import { specs, source }, start)
@@ -2258,8 +2283,7 @@ priv fn Parser.parse_import(mut p: Parser) -> u32 fails { SyntaxError } {
         fail p.err("unexpected token in import")
     }
     p.expect_kw(KW_FROM)?
-    let source = p.module_specifier()?
-    p.skip_import_attributes()?
+    let source = p.module_source(start)?
     p.consume_semi()?
     let specs = p.finish_list(mark)
     p.add(N.Import { specs, source }, start)
@@ -2273,8 +2297,7 @@ priv fn Parser.parse_export(mut p: Parser) -> u32 fails { SyntaxError } {
         let exported: u32 = NONE
         if p.eat_kw(KW_AS)? { exported = p.module_export_name()? }
         p.expect_kw(KW_FROM)?
-        let source = p.module_specifier()?
-        p.skip_import_attributes()?
+        let source = p.module_source(start)?
         p.consume_semi()?
         return p.add(N.ExportAll { exported, source }, start)
     }
@@ -2331,8 +2354,7 @@ priv fn Parser.parse_export(mut p: Parser) -> u32 fails { SyntaxError } {
         p.expect(P_RBRACE)?
         let source: u32 = NONE
         if p.eat_kw(KW_FROM)? {
-            source = p.module_specifier()?
-            p.skip_import_attributes()?
+            source = p.module_source(start)?
         } else if has_str_local {
             fail p.err("string export name requires from")
         }

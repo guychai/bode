@@ -3,10 +3,14 @@
 //
 //   node tools/test262.mjs [paths...] [--jobs N] [--timeout MS] [--bin ./bode]
 //                          [--save] [--compare] [--verbose] [--failures]
+//                          [--shard I/N] [--out FILE] [--merge FILE...]
 //
 // paths are relative to third_party/test262/test (default: built-ins language annexB).
 // --save     writes tests/test262/passing.txt and tests/test262/summary.md
 // --compare  reports tests that passed in tests/test262/passing.txt but fail now
+// --shard    runs every Nth test; with --out, shards can run side by side and then be combined:
+//              node tools/test262.mjs --shard 1/2 --out a.json & node tools/test262.mjs --shard 2/2 --out b.json; wait
+//              node tools/test262.mjs --merge a.json b.json --compare --save
 // --failures prints each failing test with the first line of its output
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -33,7 +37,7 @@ const SKIP_FEATURES = new Set([
 ]);
 
 function parseArgs(argv) {
-  const o = { paths: [], jobs: os.cpus().length, timeout: 10000, bin: path.join(ROOT, "bode"),
+  const o = { paths: [], shard: null, out: null, merge: [], jobs: os.cpus().length, timeout: 10000, bin: path.join(ROOT, "bode"),
     save: false, compare: false, verbose: false, failures: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -44,6 +48,9 @@ function parseArgs(argv) {
     else if (a === "--compare") o.compare = true;
     else if (a === "--verbose" || a === "-v") o.verbose = true;
     else if (a === "--failures") o.failures = true;
+    else if (a === "--shard") o.shard = argv[++i].split("/").map(Number);
+    else if (a === "--out") o.out = path.resolve(argv[++i]);
+    else if (a === "--merge") { while (argv[i + 1] && !argv[i + 1].startsWith("--")) o.merge.push(path.resolve(argv[++i])); }
     else o.paths.push(a.replace(/^third_party\/test262\/test\//, "").replace(/^test\//, ""));
   }
   if (o.paths.length === 0) o.paths = ["built-ins", "language", "annexB"];
@@ -145,7 +152,14 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(o.bin)) { console.error(`missing ${o.bin}; run 'blood build' first`); process.exit(2); }
   const files = [];
-  for (const p of o.paths) walk(p, files);
+  if (!o.merge.length) for (const p of o.paths) walk(p, files);
+  if (o.shard) {
+    const [k, n] = o.shard;
+    if (!(n >= 1 && k >= 1 && k <= n)) { console.error("--shard wants I/N with 1 <= I <= N"); process.exit(2); }
+    files.splice(0, files.length, ...files.filter((_, i) => i % n === k - 1));
+    // A slice must not overwrite the whole-suite baseline.
+    if (o.save) { console.error("--save needs a whole run: use --out per shard, then --merge ... --save"); process.exit(2); }
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "bode262-"));
   const results = new Map(); // test path -> {status, why}
   let next = 0, finished = 0;
@@ -174,10 +188,19 @@ async function main() {
       else variants.push(false, true);
       let verdict = { ok: true };
       for (const strict of variants) {
-        const body = (strict ? '"use strict";\n' : "") + prelude + src;
         const file = path.join(tmp, `w${wid}.js`);
-        fs.writeFileSync(file, body);
-        const r = await runOne(o.bin, file, isModule ? ["--module"] : [], o.timeout);
+        const orig = path.join(TEST_DIR, rel);
+        let r;
+        if (isModule) {
+          // The harness runs as a script; the test itself loads from its real path, so relative
+          // imports (including self-imports) resolve to the original files.
+          fs.writeFileSync(file, prelude);
+          r = await runOne(o.bin, orig, ["--module", "--prelude", file], o.timeout);
+        } else {
+          fs.writeFileSync(file, (strict ? '"use strict";\n' : "") + prelude + src);
+          // Scripts using import() resolve specifiers against the test's real path.
+          r = await runOne(o.bin, file, src.includes("import") ? ["--script-path", orig] : [], o.timeout);
+        }
         const v = judge(meta, r);
         if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }
       }
@@ -188,6 +211,19 @@ async function main() {
     }
   }
   await Promise.all(Array.from({ length: o.jobs }, (_, i) => work(i)));
+  if (o.merge.length) {
+    // Refuse a partial set: every shard of the same split must be present exactly once.
+    const parts = o.merge.map(f => JSON.parse(fs.readFileSync(f, "utf8")));
+    const n = parts[0].shard[1];
+    const seen = parts.map(p => p.shard[0]).sort((a, b) => a - b).join();
+    const same = parts.every(p => p.shard[1] === n && p.paths.join() === parts[0].paths.join());
+    if (!same || seen !== Array.from({ length: n }, (_, i) => i + 1).join()) {
+      console.error(`--merge: expected all ${n} shards of one run, got ${seen}`); process.exit(2);
+    }
+    o.paths = parts[0].paths;
+    for (const p of parts) for (const [t, r] of p.results) results.set(t, r);
+  }
+  if (o.out) fs.writeFileSync(o.out, JSON.stringify({ shard: o.shard || [1, 1], paths: o.paths, results: [...results] }));
   if (process.stderr.isTTY) process.stderr.write("\r");
   fs.rmSync(tmp, { recursive: true, force: true });
 
