@@ -1,0 +1,592 @@
+/// The write-ahead log and its index in shared memory, as SQLite has them: other programs may read, write
+/// and recover the same files at the same time.
+///
+/// The index is mapped from the `-shm` file in blocks of 32 KiB. Block 0 starts with two copies of the
+/// header (48 bytes each) and what checkpoints and readers agree on (40 bytes). A block then has the page
+/// numbers of its frames and a hash table over them. Byte n of the lock area at 120 of the file is lock n.
+namespace bode.sql
+
+const WAL_MAGIC: u32 = 0x377F0682
+const WAL_VERSION: u32 = 3007000
+const SHM_BLOCK: u64 = 32768
+const LOCK_AT: u64 = 120
+const L_WRITE: u64 = 0
+const L_CKPT: u64 = 1
+const L_RECOVER: u64 = 2
+const L_READ: u64 = 3
+const NOT_USED: u32 = 0xFFFFFFFF
+/// Frames in the first block.
+const FIRST: u32 = 4062
+
+// words of the header
+const H_CHANGE: u64 = 2
+const H_SIZE: u64 = 3
+const H_FRAMES: u64 = 4
+const H_PAGES: u64 = 5
+const H_SUM: u64 = 6
+const H_SALT: u64 = 8
+
+pub struct Wal {
+    fd: i32 = -1
+    shm: i32 = -1
+    /// Addresses of the mapped blocks.
+    blocks: Vec<u64> = []
+    /// No other program: the index is ordinary memory.
+    private: bool = false
+    readonly: bool = false
+    hdr: [u32; 12] = [0; 12]
+    /// Which read mark is locked, or -1.
+    mark: i32 = -1
+    writing: bool = false
+    checkpointing: bool = false
+    min_frame: u32 = 0
+    /// The header was read outside of a transaction: the pages in memory may be older.
+    stale: bool = false
+    /// Counts the times the log was started again.
+    round: u32 = 0
+}
+
+@inline
+fn swap32(x: u32) -> u32 { ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x >> 8) & 0xFF00) | (x >> 24) }
+pub fn wal_offset(frame: u32, page_size: u64) -> u64 { 32 + (frame.to_u64() - 1) * (page_size + 24) }
+fn le32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+/// SQLite's checksum of pairs of words, carried on from (a, b).
+fn wal_sum(swap: bool, d: [u8], a: u32, b: u32) -> (u32, u32) {
+    let x = a
+    let y = b
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        let p = le32(d, i)
+        let q = le32(d, i + 4)
+        if swap { p = swap32(p); q = swap32(q) }
+        x = x.wrapping_add(p).wrapping_add(y)
+        y = y.wrapping_add(q).wrapping_add(x)
+        i += 8
+    }
+    (x, y)
+}
+
+pub fn Wal.open(path: str, readonly: bool, private: bool) -> Wal needs { Sys } fails { SqlErr } {
+    let ro = readonly
+    let fd = if readonly { -1 } else { os_open("$path-wal", O_RDWR | O_CREAT | O_NOFOLLOW) }
+    if fd < 0 { fd = os_open("$path-wal", O_RDONLY); ro = true }
+    let w = Wal { fd, private, readonly: ro }
+    if !private {
+        w.shm = os_open("$path-shm", O_RDWR | O_CREAT | O_NOFOLLOW)
+        if w.shm < 0 { os_close(fd); fail plain_err(CANTOPEN) }
+        // the first one to come starts with an empty index
+        if os_lock(w.shm, LOCK_WRITE, LOCK_AT + 8, 1) { let _ = os_truncate(w.shm, 3) }
+        if !os_lock(w.shm, LOCK_READ, LOCK_AT + 8, 1) { os_close(fd); os_close(w.shm); fail plain_err(BUSY) }
+    }
+    w
+}
+
+pub fn Wal.close(mut w: Wal, remove: bool, path: str) needs { Sys } {
+    w.end_write()
+    w.end_read()
+    for a in w.blocks { if w.private { Os.free(a) } else { let _ = Os.munmap(a, SHM_BLOCK) } }
+    w.blocks = []
+    if remove { let _ = os_unlink("$path-wal"); if !w.private { let _ = os_unlink("$path-shm") } }
+    os_close(w.fd)
+    os_close(w.shm)
+    w.fd = -1
+    w.shm = -1
+}
+
+fn Wal.lock(w: Wal, kind: u8, n: u64, count: u64) -> bool needs { Sys } { w.private || os_lock(w.shm, kind, LOCK_AT + n, count) }
+
+/// The address of a block, which is made if it is not there.
+fn Wal.block(mut w: Wal, i: u64) -> u64 needs { Sys } fails { SqlErr } {
+    while w.blocks.len() <= i {
+        let n = w.blocks.len()
+        let at: u64 = 0
+        if w.private { at = Os.malloc(SHM_BLOCK); let _ = Os.fill(at, 0, SHM_BLOCK) }
+        else {
+            let need = (n + 1) * SHM_BLOCK
+            if os_size(w.shm) < need && !os_truncate(w.shm, need) { fail plain_err(IOERR | (19 << 8)) }
+            at = Os.mmap(0, SHM_BLOCK, 3, 1, w.shm, (n * SHM_BLOCK).to_i64())
+            if at == 0 || at == std.u64.MAX { fail plain_err(IOERR | (21 << 8)) }
+        }
+        w.blocks.push(at)
+    }
+    w.blocks[i]
+}
+
+fn barrier() { std.sync.fence(.SeqCst) }
+
+// what readers and checkpoints agree on: words 24 to 33 of block 0
+fn Wal.backfilled(w: Wal) -> u32 needs { Sys } { get32(w.blocks[0] + 96) }
+fn Wal.read_mark(w: Wal, i: u64) -> u32 needs { Sys } { get32(w.blocks[0] + 100 + i * 4) }
+fn Wal.set_mark(w: Wal, i: u64, v: u32) needs { Sys } { put32(w.blocks[0] + 100 + i * 4, v) }
+
+pub fn Wal.max_frame(w: Wal) -> u32 { w.hdr[H_FRAMES] }
+pub fn Wal.db_pages(w: Wal) -> u32 { w.hdr[H_PAGES] }
+pub fn Wal.all_done(w: Wal) -> bool needs { Sys } { w.blocks.len() > 0 && w.backfilled() == w.hdr[H_FRAMES] }
+/// Whether the next frame is the first of the log.
+pub fn Wal.starts(w: Wal) -> bool needs { Sys } { w.hdr[H_FRAMES] == 0 || w.mark == 0 }
+
+fn header_sum(h: [u32; 12]) -> (u32, u32) {
+    let x: u32 = 0
+    let y: u32 = 0
+    let i: u64 = 0
+    while i < 10 { x = x.wrapping_add(h[i]).wrapping_add(y); y = y.wrapping_add(h[i + 1]).wrapping_add(x); i += 2 }
+    (x, y)
+}
+fn Wal.write_header(mut w: Wal) needs { Sys } {
+    w.hdr[0] = WAL_VERSION
+    w.hdr[H_SIZE] = (w.hdr[H_SIZE] & 0xFFFFFF00) | 1
+    let (x, y) = header_sum(w.hdr)
+    w.hdr[10] = x
+    w.hdr[11] = y
+    let at = w.blocks[0]
+    barrier()
+    for i in 0..12u64 { put32(at + 48 + i * 4, w.hdr[i]) }
+    barrier()
+    for i in 0..12u64 { put32(at + i * 4, w.hdr[i]) }
+    barrier()
+}
+/// Whether our copy of the header is still the one in shared memory.
+fn Wal.current(w: Wal) -> bool needs { Sys } {
+    for i in 0..12u64 { if get32(w.blocks[0] + i * 4) != w.hdr[i] { return false } }
+    true
+}
+/// Reads the header: .None if it is torn or missing, else whether it is new to us.
+fn Wal.try_header(mut w: Wal) -> Option<bool> needs { Sys } {
+    let at = w.blocks[0]
+    let h: [u32; 12] = [0; 12]
+    for i in 0..12u64 { h[i] = get32(at + i * 4) }
+    barrier()
+    for i in 0..12u64 { if get32(at + 48 + i * 4) != h[i] { return .None } }
+    if (h[H_SIZE] & 0xFF) == 0 { return .None }
+    let (x, y) = header_sum(h)
+    if x != h[10] || y != h[11] { return .None }
+    let changed = false
+    for i in 0..12u64 { if h[i] != w.hdr[i] { changed = true } }
+    w.hdr = h
+    .Some(changed)
+}
+fn Wal.read_header(mut w: Wal) -> bool needs { Sys } fails { SqlErr } {
+    let _ = w.block(0)?
+    let changed = false
+    let r = w.try_header()
+    if r is .Some(c) { changed = c }
+    else {
+        let mine = w.writing
+        if !mine && !w.lock(LOCK_WRITE, L_WRITE, 1) { fail plain_err(BUSY) }
+        w.writing = true
+        let again = w.try_header()
+        let r2: Result<(), SqlErr> = if again is .None { try w.recover() } else { .Ok(()) }
+        if !mine { w.writing = false; let _ = w.lock(LOCK_NONE, L_WRITE, 1) }
+        r2?
+        changed = true
+    }
+    if w.hdr[0] != WAL_VERSION { fail plain_err(CANTOPEN) }
+    changed
+}
+
+// ---------------------------------------------------------------- the index
+
+@inline
+fn block_of(frame: u32) -> u64 { ((frame + 4096 - FIRST - 1) / 4096).to_u64() }
+@inline
+fn frames_before(block: u64) -> u32 { if block == 0 { 0 } else { FIRST + (block.to_u32() - 1) * 4096 } }
+@inline
+fn numbers_at(addr: u64, block: u64) -> u64 { if block == 0 { addr + 136 } else { addr } }
+const HASH_AT: u64 = 16384
+
+fn Wal.add(mut w: Wal, frame: u32, page: u32) needs { Sys } fails { SqlErr } {
+    let k = block_of(frame)
+    let at = w.block(k)?
+    let nos = numbers_at(at, k)
+    let idx = (frame - frames_before(k)).to_u64()
+    if idx == 1 { let _ = Os.fill(nos, 0, at + SHM_BLOCK - nos) }
+    if get32(nos + (idx - 1) * 4) != 0 { w.clean() }
+    let h = (page.wrapping_mul(383) & 8191).to_u64()
+    let turns: u64 = 0
+    while get16(at + HASH_AT + h * 2) != 0 { h = (h + 1) & 8191; turns += 1; if turns > idx { fail plain_err(CORRUPT) } }
+    put32(nos + (idx - 1) * 4, page)
+    put16(at + HASH_AT + h * 2, idx.to_u16())
+}
+/// Drops what a transaction that did not commit left behind the last frame.
+fn Wal.clean(mut w: Wal) needs { Sys } {
+    let max = w.hdr[H_FRAMES]
+    if max == 0 { return }
+    let k = block_of(max)
+    if k >= w.blocks.len() { return }
+    let at = w.blocks[k]
+    let nos = numbers_at(at, k)
+    let limit = (max - frames_before(k)).to_u64()
+    for i in 0..8192u64 { if get16(at + HASH_AT + i * 2).to_u64() > limit { put16(at + HASH_AT + i * 2, 0) } }
+    let from = nos + limit * 4
+    let _ = Os.fill(from, 0, at + HASH_AT - from)
+}
+
+/// The newest frame with a page that this reader may see, or 0.
+pub fn Wal.find(w: Wal, page: u32) -> u32 needs { Sys } {
+    let last = w.hdr[H_FRAMES]
+    if last == 0 || (w.mark == 0 && !w.private) { return 0 }
+    let low = block_of(std.num.max(w.min_frame, 1))
+    let k = block_of(last)
+    while true {
+        if k < w.blocks.len() {
+            let at = w.blocks[k]
+            let nos = numbers_at(at, k)
+            let zero = frames_before(k)
+            let h = (page.wrapping_mul(383) & 8191).to_u64()
+            let found: u32 = 0
+            let turns: u64 = 0
+            while turns <= 8192 {
+                let e = get16(at + HASH_AT + h * 2).to_u32()
+                if e == 0 { break }
+                let f = e + zero
+                if f <= last && f >= w.min_frame && get32(nos + (e.to_u64() - 1) * 4) == page { found = f }
+                h = (h + 1) & 8191
+                turns += 1
+            }
+            if found != 0 { return found }
+        }
+        if k <= low { break }
+        k -= 1
+    }
+    0
+}
+/// Maps all blocks up to the last frame, so that find() needs none.
+fn Wal.map_all(mut w: Wal) needs { Sys } fails { SqlErr } { if w.hdr[H_FRAMES] > 0 { let _ = w.block(block_of(w.hdr[H_FRAMES]))? } }
+
+/// Builds the index from the log. The write lock is held.
+fn Wal.recover(mut w: Wal) needs { Sys } fails { SqlErr } {
+    if !w.lock(LOCK_WRITE, L_CKPT, 2) { fail plain_err(BUSY | (1 << 8)) }
+    let r = try w.recover_locked()
+    let _ = w.lock(LOCK_NONE, L_CKPT, 2)
+    r?
+}
+fn Wal.recover_locked(mut w: Wal) needs { Sys } fails { SqlErr } {
+    w.hdr = [0; 12]
+    let size = if w.fd >= 0 { os_size(w.fd) } else { 0 }
+    if size > 32 {
+        let head: Vec<u8> = Vec.zeroed_u8(32)
+        let _ = os_read(w.fd, mut head, 0)
+        let magic = be32(head, 0)
+        let psize = be32(head, 8).to_u64()
+        if (magic & 0xFFFFFFFE) == WAL_MAGIC && psize >= 512 && psize <= 65536 && (psize & (psize - 1)) == 0 {
+            let big = (magic & 1) == 1
+            w.round = be32(head, 12)
+            w.hdr[H_SALT] = le32(head.view_of(), 16)
+            w.hdr[H_SALT + 1] = le32(head.view_of(), 20)
+            let (x, y) = wal_sum(big, head[0..24], 0, 0)
+            if x == be32(head, 24) && y == be32(head, 28) {
+                if be32(head, 4) != WAL_VERSION { fail plain_err(CANTOPEN) }
+                w.hdr[H_SIZE] = (if big { 256u32 } else { 0u32 }) | ((((psize & 0xFF00) | (psize >> 16)).to_u32()) << 16)
+                let sum_x = x
+                let sum_y = y
+                let buf: Vec<u8> = Vec.zeroed_u8(psize + 24)
+                let at: u64 = 32
+                let frame: u32 = 0
+                let good: [u32; 5] = [0; 5]
+                // the index is built aside: someone may be reading from the old one
+                let build: Vec<u64> = []
+                let real = std.mem.replace(mut w.blocks, [])
+                let was_private = w.private
+                let shm = w.shm
+                w.private = true
+                let r = try {
+                    while at + psize + 24 <= size {
+                        frame += 1
+                        if os_read(w.fd, mut buf, at) < (psize + 24).to_i64() { break }
+                        at += psize + 24
+                        if le32(buf.view_of(), 8) != w.hdr[H_SALT] || le32(buf.view_of(), 12) != w.hdr[H_SALT + 1] { break }
+                        let no = be32(buf, 0)
+                        if no == 0 { break }
+                        let (p, q) = wal_sum(big, buf[0..8], sum_x, sum_y)
+                        let (p2, q2) = wal_sum(big, buf[24..24 + psize], p, q)
+                        if p2 != be32(buf, 16) || q2 != be32(buf, 20) { break }
+                        sum_x = p2
+                        sum_y = q2
+                        w.add(frame, no)?
+                        let commit = be32(buf, 4)
+                        if commit != 0 { good = [frame, commit, sum_x, sum_y, 1]; w.hdr[H_FRAMES] = frame }
+                    }
+                }
+                build = std.mem.replace(mut w.blocks, real)
+                w.private = was_private
+                w.shm = shm
+                let moved: Result<(), SqlErr> = try {
+                    for k in 0..build.len() {
+                        let to = w.block(k)?
+                        let from: u64 = if k == 0 { 136 } else { 0 }
+                        while from < SHM_BLOCK { let v = get32(build[k] + from); if get32(to + from) != v { put32(to + from, v) }; from += 4 }
+                    }
+                }
+                for a in build { Os.free(a) }
+                r?
+                moved?
+                w.hdr[H_FRAMES] = good[0]
+                w.hdr[H_PAGES] = good[1]
+                w.hdr[H_SUM] = good[2]
+                w.hdr[H_SUM + 1] = good[3]
+                if good[4] == 0 { w.hdr[H_SUM] = x; w.hdr[H_SUM + 1] = y }
+                w.clean()
+            }
+        }
+    }
+    w.write_header()
+    let base = w.blocks[0]
+    put32(base + 96, 0)
+    put32(base + 128, w.hdr[H_FRAMES])
+    w.set_mark(0, 0)
+    for i in 1..5u64 {
+        if w.lock(LOCK_WRITE, L_READ + i, 1) {
+            w.set_mark(i, if i == 1 && w.hdr[H_FRAMES] > 0 { w.hdr[H_FRAMES] } else { NOT_USED })
+            let _ = w.lock(LOCK_NONE, L_READ + i, 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- readers and writers
+
+/// Fixes what this reader sees. True if the database has changed since the last time.
+pub fn Wal.begin_read(mut w: Wal, busy_ms: i64) -> bool needs { Sys } fails { SqlErr } {
+    if w.mark >= 0 { return false }
+    let changed = false
+    let tries: u64 = 0
+    while !w.try_mark(false, mut changed)? {
+        tries += 1
+        if tries > 5 {
+            if tries > 100 { fail plain_err(15) }
+            let n = tries - 9
+            let _ = Os.usleep(if tries >= 10 { (n * n * 39).to_u32() } else { 1 })
+        }
+    }
+    w.map_all()?
+    if w.stale { w.stale = false; changed = true }
+    changed
+}
+fn Wal.try_mark(mut w: Wal, keep: bool, mut changed: bool) -> bool needs { Sys } fails { SqlErr } {
+    if !keep {
+        let r = try w.read_header()
+        match r {
+            .Ok(c) => { if c { changed = true } },
+            .Err(e) => {
+                if e.code != BUSY { fail e }
+                // someone is writing the first header, or recovering
+                if w.lock(LOCK_READ, L_RECOVER, 1) { let _ = w.lock(LOCK_NONE, L_RECOVER, 1); return false }
+                fail plain_err(BUSY | (1 << 8))
+            },
+        }
+    }
+    if w.private { w.mark = 1; w.min_frame = w.backfilled() + 1; return true }
+    let frames = w.hdr[H_FRAMES]
+    if w.backfilled() == frames {
+        // all of it is in the database already
+        if w.lock(LOCK_READ, L_READ, 1) {
+            barrier()
+            if !w.current() { let _ = w.lock(LOCK_NONE, L_READ, 1); return false }
+            w.mark = 0
+            return true
+        }
+    }
+    let best: u32 = 0
+    let which: u64 = 0
+    for i in 1..5u64 { let m = w.read_mark(i); if best <= m && m <= frames { best = m; which = i } }
+    if best < frames || which == 0 {
+        for i in 1..5u64 {
+            if w.lock(LOCK_WRITE, L_READ + i, 1) {
+                w.set_mark(i, frames)
+                best = frames
+                which = i
+                let _ = w.lock(LOCK_NONE, L_READ + i, 1)
+                break
+            }
+        }
+    }
+    if which == 0 { return false }
+    if !w.lock(LOCK_READ, L_READ + which, 1) { return false }
+    w.min_frame = w.backfilled() + 1
+    barrier()
+    if w.read_mark(which) != best || !w.current() { let _ = w.lock(LOCK_NONE, L_READ + which, 1); return false }
+    w.mark = which.to_i32()
+    true
+}
+pub fn Wal.end_read(mut w: Wal) needs { Sys } {
+    w.end_write()
+    if w.mark >= 0 { if !w.private { let _ = w.lock(LOCK_NONE, L_READ + w.mark.to_u64(), 1) }; w.mark = -1 }
+}
+pub fn Wal.begin_write(mut w: Wal) needs { Sys } fails { SqlErr } {
+    if w.writing { return }
+    if w.readonly { fail plain_err(READONLY) }
+    if !w.lock(LOCK_WRITE, L_WRITE, 1) { fail plain_err(BUSY) }
+    if !w.current() { let _ = w.lock(LOCK_NONE, L_WRITE, 1); fail SqlErr { code: BUSY | (2 << 8), msg: code_text(BUSY) } }
+    w.writing = true
+}
+pub fn Wal.end_write(mut w: Wal) needs { Sys } { if w.writing { let _ = w.lock(LOCK_NONE, L_WRITE, 1); w.writing = false } }
+
+/// Starts the log again from its beginning; nobody may be reading from it.
+fn Wal.restart(mut w: Wal, salt: u32) needs { Sys } {
+    w.round = w.round.wrapping_add(1)
+    w.hdr[H_FRAMES] = 0
+    w.hdr[H_SALT] = swap32(swap32(w.hdr[H_SALT]).wrapping_add(1))
+    w.hdr[H_SALT + 1] = salt
+    w.write_header()
+    let base = w.blocks[0]
+    put32(base + 96, 0)
+    put32(base + 128, 0)
+    w.set_mark(1, 0)
+    for i in 2..5u64 { w.set_mark(i, NOT_USED) }
+}
+
+/// Writes changed pages as the frames of one transaction.
+pub fn Wal.append(mut w: Wal, mut pages: Vec<Page>, list: Vec<(u32, u32)>, db_pages: u32, psize: u64, sync: bool, full: bool) needs { Sys } fails { SqlErr } {
+    if (w.mark == 0 && !w.private) || (w.private && w.hdr[H_FRAMES] > 0 && w.backfilled() == w.hdr[H_FRAMES]) {
+        if w.backfilled() > 0 {
+            let salt = (random_u64() & 0xFFFFFFFF).to_u32()
+            if w.lock(LOCK_WRITE, L_READ + 1, 4) { w.restart(salt); let _ = w.lock(LOCK_NONE, L_READ + 1, 4) }
+        }
+        if !w.private {
+            let _ = w.lock(LOCK_NONE, L_READ, 1)
+            w.mark = -1
+            let ignore = false
+            let tries: u64 = 0
+            while !w.try_mark(true, mut ignore)? { tries += 1; if tries > 1000 { fail plain_err(15) } }
+        } else { w.min_frame = w.backfilled() + 1 }
+    }
+    let frame = w.hdr[H_FRAMES]
+    let ok = true
+    if frame == 0 {
+        let head: Vec<u8> = []
+        if w.round == 0 && w.hdr[H_SALT] == 0 && w.hdr[H_SALT + 1] == 0 { let r = random_u64(); w.hdr[H_SALT] = (r & 0xFFFFFFFF).to_u32(); w.hdr[H_SALT + 1] = (r >> 32).to_u32() }
+        head.push_u32_be(WAL_MAGIC)
+        head.push_u32_be(WAL_VERSION)
+        head.push_u32_be(psize.to_u32())
+        head.push_u32_be(w.round)
+        head.push_u32_le(w.hdr[H_SALT])
+        head.push_u32_le(w.hdr[H_SALT + 1])
+        let (x, y) = wal_sum(false, head.view_of(), 0, 0)
+        head.push_u32_be(x)
+        head.push_u32_be(y)
+        w.hdr[H_SUM] = x
+        w.hdr[H_SUM + 1] = y
+        w.hdr[H_SIZE] = 0
+        ok = os_write(w.fd, head.view_of(), 0)
+        if ok { ok = os_sync(w.fd, full) }
+    }
+    let big = (w.hdr[H_SIZE] & 0xFF00) != 0
+    let x = w.hdr[H_SUM]
+    let y = w.hdr[H_SUM + 1]
+    let at = wal_offset(frame + 1, psize)
+    let out: Vec<u8> = Vec.with_capacity(psize + 24)
+    let n = list.len()
+    for k in 0..n {
+        if !ok { break }
+        let (no, slot) = list[k]
+        let data = pages[slot.to_u64()].data.view_of()
+        out.clear()
+        out.push_u32_be(no)
+        out.push_u32_be(if k + 1 == n { db_pages } else { 0 })
+        let (p, q) = wal_sum(big, out.view_of(), x, y)
+        let (p2, q2) = wal_sum(big, data, p, q)
+        x = p2
+        y = q2
+        out.push_u32_le(w.hdr[H_SALT])
+        out.push_u32_le(w.hdr[H_SALT + 1])
+        out.push_u32_be(x)
+        out.push_u32_be(y)
+        out.push_bytes(data)
+        ok = os_write(w.fd, out.view_of(), at)
+        at += psize + 24
+    }
+    if ok && sync { ok = os_sync(w.fd, full) }
+    if !ok { fail plain_err(FULL) }
+    for k in 0..n { frame += 1; w.add(frame, list[k].0)? }
+    w.hdr[H_SUM] = x
+    w.hdr[H_SUM + 1] = y
+    w.hdr[H_FRAMES] = frame
+    w.hdr[H_PAGES] = db_pages
+    w.hdr[H_CHANGE] = w.hdr[H_CHANGE].wrapping_add(1)
+    w.hdr[H_SIZE] = (w.hdr[H_SIZE] & 0xFFFF) | ((((psize & 0xFF00) | (psize >> 16)).to_u32()) << 16)
+    w.write_header()
+}
+
+// ---------------------------------------------------------------- checkpoints
+
+fn Wal.lock_wait(w: Wal, n: u64, count: u64, busy_ms: i64) -> bool needs { Sys } {
+    let tries: u64 = 0
+    while !w.lock(LOCK_WRITE, n, count) { if !busy_wait(busy_ms, tries) { return false }; tries += 1 }
+    true
+}
+
+/// Copies the log into the database. `mode`: 0 passive, 1 full, 2 restart, 3 truncate. Returns whether it
+/// had to stop early, the frames in the log, and how many of them are in the database.
+pub fn Wal.checkpoint(mut w: Wal, mode: u8, db: i32, page_size: u64, busy_ms: i64, sync: u8, full: bool) -> (bool, i32, i32) needs { Sys } fails { SqlErr } {
+    if w.readonly { fail plain_err(READONLY) }
+    if !w.lock(LOCK_WRITE, L_CKPT, 1) { fail plain_err(BUSY) }
+    let how = mode
+    let mine = false
+    let wait = busy_ms
+    if mode > 0 { if w.lock_wait(L_WRITE, 1, busy_ms) { mine = true; w.writing = true } else { how = 0; wait = 0 } }
+    let r = try w.checkpoint_locked(how, db, page_size, wait, sync, full)
+    if mine { w.writing = false; let _ = w.lock(LOCK_NONE, L_WRITE, 1) }
+    let _ = w.lock(LOCK_NONE, L_CKPT, 1)
+    let busy = false
+    if r is .Err(e) { if e.code != BUSY { fail SqlErr { code: e.code, msg: e.msg.clone() } }; busy = true }
+    (busy || how != mode, w.hdr[H_FRAMES].to_i32(), w.backfilled().to_i32())
+}
+fn Wal.checkpoint_locked(mut w: Wal, mode: u8, db: i32, page_size: u64, busy_ms: i64, sync: u8, full: bool) needs { Sys } fails { SqlErr } {
+    let changed = w.read_header()?
+    w.map_all()?
+    let r = try w.copy_back(mode, db, page_size, busy_ms, sync, full)
+    // whoever reads next has to notice that the database is not what it knew
+    if changed && w.mark < 0 { w.stale = true }
+    r?
+}
+fn Wal.copy_back(mut w: Wal, mode: u8, db: i32, page_size: u64, busy_ms: i64, sync: u8, full: bool) needs { Sys } fails { SqlErr } {
+    let frames = w.hdr[H_FRAMES]
+    let done = w.backfilled()
+    let wait = busy_ms
+    if done < frames {
+        let size = (w.hdr[H_SIZE] >> 16).to_u64()
+        if (size & 0xFF00) | ((size & 1) << 16) != page_size { fail plain_err(CORRUPT) }
+        let safe = frames
+        if !w.private {
+            for i in 1..5u64 {
+                let m = w.read_mark(i)
+                if safe > m {
+                    if w.lock_wait(L_READ + i, 1, wait) { w.set_mark(i, if i == 1 { safe } else { NOT_USED }); let _ = w.lock(LOCK_NONE, L_READ + i, 1) }
+                    else { safe = m; wait = 0 }
+                }
+            }
+        }
+        if done < safe && w.lock_wait(L_READ, 1, wait) {
+            put32(w.blocks[0] + 128, safe)
+            let ok = sync == 0 || os_sync(w.fd, full)
+            // the last frame of each page
+            let last: Map<u32, u32> = Map.new()
+            for f in done + 1..frames + 1 { let k = block_of(f); last.insert(get32(numbers_at(w.blocks[k], k) + (f - frames_before(k) - 1).to_u64() * 4), f) }
+            let list: Vec<(u32, u32)> = []
+            last.for_each { no, f => list.push((no, f)) }
+            list.sort_by { a, b => a.0.cmp(b.0) }
+            let buf: Vec<u8> = Vec.zeroed_u8(page_size)
+            for (no, f) in list {
+                if !ok { break }
+                if f > safe || no > w.hdr[H_PAGES] || no == 0 { continue }
+                ok = os_read(w.fd, mut buf, wal_offset(f, page_size) + 24) == page_size.to_i64() && os_write(db, buf.view_of(), (no.to_u64() - 1) * page_size)
+            }
+            if ok && safe == frames {
+                if os_size(db) > w.hdr[H_PAGES].to_u64() * page_size { ok = os_truncate(db, w.hdr[H_PAGES].to_u64() * page_size) }
+                if ok && sync > 0 { ok = os_sync(db, true) }
+            }
+            if ok { put32(w.blocks[0] + 96, safe) }
+            let _ = w.lock(LOCK_NONE, L_READ, 1)
+            if !ok { fail plain_err(IOERR) }
+        }
+    }
+    if mode > 0 {
+        if w.backfilled() < w.hdr[H_FRAMES] { fail plain_err(BUSY) }
+        if mode >= 2 {
+            let salt = (random_u64() & 0xFFFFFFFF).to_u32()
+            if !w.lock_wait(L_READ + 1, 4, wait) { fail plain_err(BUSY) }
+            if mode == 3 { w.restart(salt); let _ = os_truncate(w.fd, 0) }
+            let _ = w.lock(LOCK_NONE, L_READ + 1, 4)
+        }
+    }
+}

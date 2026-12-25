@@ -1,0 +1,794 @@
+/// Pages of a database file: reading and keeping them, transactions, savepoints, and the rollback journal.
+/// The write-ahead log is in wal.blood, what the pages contain in btree.blood.
+///
+/// A transaction keeps the pages it changes in memory until it commits. In the modes with a rollback
+/// journal the commit then writes the journal (whose pages are read from the file, which is still the old
+/// one), syncs it, writes the database, syncs that, and removes the journal: SQLite's order and format, so
+/// that either program can recover what the other left behind.
+namespace bode.sql
+
+pub struct Page {
+    no: u32 = 0
+    data: Vec<u8> = []
+    dirty: bool = false
+    /// For the choice of a page to forget.
+    used: bool = false
+    /// The newest savepoint that knows the content.
+    saved: u32 = 0
+    // the b-tree header, if `init`
+    init: bool = false
+    leaf: bool = false
+    intkey: bool = false
+    hdr: u64 = 0
+    ncell: u64 = 0
+    cells: u64 = 0
+}
+
+/// The content of a page before it changed, for ROLLBACK TO.
+pub struct Undo { no: u32, data: Vec<u8> }
+@derive(Copy)
+pub struct Mark { undo: u64, n_pages: u32, serial: u32 }
+
+pub const JM_DELETE: u8 = 0
+pub const JM_PERSIST: u8 = 1
+pub const JM_OFF: u8 = 2
+pub const JM_TRUNCATE: u8 = 3
+pub const JM_MEMORY: u8 = 4
+pub const JM_WAL: u8 = 5
+
+const LK_NONE: u8 = 0
+const LK_SHARED: u8 = 1
+const LK_RESERVED: u8 = 2
+const LK_EXCLUSIVE: u8 = 4
+const PENDING_BYTE: u64 = 0x40000000
+const SHARED_SIZE: u64 = 510
+
+/// One database: its file, its pages, its transaction.
+pub struct Bt {
+    path: str = ""
+    fd: i32 = -1
+    /// No file: a database in memory, or a temporary one.
+    memory: bool = true
+    readonly: bool = false
+    page_size: u64 = 4096
+    /// What a page has without the reserved bytes at its end.
+    usable: u64 = 4096
+    pages: Vec<Page> = []
+    /// For each page number the place in `pages`, plus one.
+    slot_of: Vec<u32> = []
+    dirty: Vec<u32> = []
+    hand: u64 = 0
+    cache_size: i64 = -2000
+    /// Pages of the database now, and as it was when the transaction began.
+    n_pages: u32 = 0
+    n_before: u32 = 0
+    max_pages: u32 = 0xFFFFFFFE
+    reading: bool = false
+    writing: bool = false
+    lock: u8 = 0
+    /// Bytes 24 to 39 of the header when the pages were read: another program that writes changes them.
+    seen: Vec<u8> = []
+    known: bool = false
+    /// Counts how often the pages were dropped because of someone else.
+    data_version: u32 = 1
+    undo: Vec<Undo> = []
+    marks: Vec<Mark> = []
+    serial: u32 = 0
+    journal_mode: u8 = 0
+    sync: u8 = 2
+    fullfsync: bool = false
+    exclusive: bool = false
+    has_wal: bool = false
+    wal: Wal = Wal {}
+    wal_auto: i32 = 1000
+    busy_ms: i64 = 0
+    /// 1: free pages are given back at each commit; 2: when asked.
+    auto_vacuum: u8 = 0
+    /// Overwrites what is deleted. 2: only where that costs no write.
+    secure_delete: u8 = 0
+    /// A failure left the file in a state only the journal can repair.
+    broken: bool = false
+    /// Counts what `stat()` and `PRAGMA stats` might ask for, and where rows may have moved.
+    version: u64 = 0
+}
+
+pub fn Bt.temporary() -> Bt { Bt { journal_mode: JM_DELETE } }
+
+/// Opens a file. Nothing is read or locked yet.
+pub fn Bt.open(path: str, readonly: bool, create: bool) -> Bt needs { Sys } fails { SqlErr } {
+    let ro = readonly
+    let fd = if readonly { -1 } else { os_open(path, O_RDWR | O_NOFOLLOW | (if create { O_CREAT } else { 0 })) }
+    if fd < 0 {
+        fd = os_open(path, O_RDONLY)
+        if fd < 0 { fail plain_err(CANTOPEN) }
+        ro = true
+    }
+    // a directory can be opened, but not read
+    let probe: Vec<u8> = Vec.zeroed_u8(1)
+    if os_read(fd, mut probe, 0) < 0 { os_close(fd); fail plain_err(CANTOPEN) }
+    let b = Bt { path: path.clone(), fd, memory: false, readonly: ro }
+    let head: Vec<u8> = Vec.zeroed_u8(100)
+    if os_read(fd, mut head, 0) >= 100 { let _ = b.read_sizes(head) }
+    b
+}
+
+/// Takes page size and reserved bytes from the header; false if they make no sense.
+fn Bt.read_sizes(mut b: Bt, head: Vec<u8>) -> bool {
+    let size = (be16(head, 16)).to_u64()
+    if size == 1 { size = 65536 }
+    if size < 512 || size > 65536 || (size & (size - 1)) != 0 || head[20].to_u64() + 480 > size { return false }
+    if size != b.page_size && b.pages.len() > 0 { b.forget() }
+    b.page_size = size
+    b.usable = size - head[20].to_u64()
+    true
+}
+
+pub fn Bt.lock_page(b: Bt) -> u32 { (PENDING_BYTE / b.page_size).to_u32() + 1 }
+
+// ---------------------------------------------------------------- pages
+
+/// Drops all pages. Only without a transaction, or after one was given up.
+pub fn Bt.forget(mut b: Bt) {
+    b.pages = []
+    b.slot_of = []
+    b.dirty = []
+    b.hand = 0
+    b.version += 1
+}
+
+fn Bt.limit(b: Bt) -> u64 {
+    if b.cache_size >= 0 { return std.num.max(b.cache_size.to_u64(), 10) }
+    std.num.max((0 - b.cache_size).to_u64() * 1024 / b.page_size, 10)
+}
+
+/// The place of page `no`; it stays valid until another page is asked for.
+@inline
+pub fn Bt.page(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    if no.to_u64() < b.slot_of.len() {
+        let s = b.slot_of[no.to_u64()]
+        if s != 0 { let i = s.to_u64() - 1; b.pages[i].used = true; return i }
+    }
+    b.load(no)?
+}
+
+@inline(never)
+fn Bt.load(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    if no == 0 || no > b.n_pages { fail plain_err(CORRUPT) }
+    let i = b.place(no)
+    if b.memory { b.pages[i].data = Vec.zeroed_u8(b.page_size); return i }
+    if b.pages[i].data.len() != b.page_size { b.pages[i].data = Vec.zeroed_u8(b.page_size) }
+    let ok = true
+    let frame = if b.has_wal { b.wal.find(no) } else { 0u32 }
+    if frame != 0 { ok = os_read(b.wal.fd, mut b.pages[i].data, wal_offset(frame, b.page_size) + 24) >= 0 }
+    else { ok = os_read(b.fd, mut b.pages[i].data, (no.to_u64() - 1) * b.page_size) >= 0 }
+    if !ok {
+        b.slot_of[no.to_u64()] = 0
+        b.pages[i].no = 0
+        fail plain_err(IOERR | (1 << 8))
+    }
+    i
+}
+
+/// Room for page `no`, which is not there yet.
+fn Bt.place(mut b: Bt, no: u32) -> u64 {
+    while b.slot_of.len() <= no.to_u64() { let n = std.num.max(b.slot_of.len() * 2, no.to_u64() + 64); b.slot_of.append_move(Vec.filled(n - b.slot_of.len(), 0u32)) }
+    let n = b.pages.len()
+    if !b.memory && n >= b.limit() {
+        // pages that were not used since the hand last passed go first; changed ones have to stay
+        for _ in 0..n * 2 {
+            if b.hand >= n { b.hand = 0 }
+            let i = b.hand
+            b.hand += 1
+            if b.pages[i].dirty { continue }
+            if b.pages[i].used { b.pages[i].used = false; continue }
+            if b.pages[i].no != 0 { b.slot_of[b.pages[i].no.to_u64()] = 0 }
+            b.pages[i].no = no
+            b.pages[i].used = true
+            b.pages[i].saved = 0
+            b.pages[i].init = false
+            b.slot_of[no.to_u64()] = (i + 1).to_u32()
+            return i
+        }
+    }
+    b.pages.push(Page { no, used: true })
+    b.slot_of[no.to_u64()] = (n + 1).to_u32()
+    n
+}
+
+/// The place of a page that is about to be changed.
+pub fn Bt.write(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    let i = b.page(no)?
+    b.touch(i)
+    i
+}
+@inline
+pub fn Bt.touch(mut b: Bt, i: u64) {
+    if b.marks.len() > 0 {
+        let m = b.marks[b.marks.len() - 1]
+        if b.pages[i].saved < m.serial {
+            if b.pages[i].no <= m.n_pages { let data = b.pages[i].data.clone(); b.undo.push(Undo { no: b.pages[i].no, data }) }
+            b.pages[i].saved = m.serial
+        }
+    }
+    if !b.pages[i].dirty { b.pages[i].dirty = true; b.dirty.push(i.to_u32()) }
+}
+
+/// A page whose old content does not matter, full of zeros.
+pub fn Bt.fresh(mut b: Bt, no: u32) -> u64 needs { Sys } fails { SqlErr } {
+    let there = no.to_u64() < b.slot_of.len() && b.slot_of[no.to_u64()] != 0
+    let i = if there || (b.marks.len() > 0 && no <= b.marks[b.marks.len() - 1].n_pages) { b.page(no)? } else { b.place(no) }
+    if b.pages[i].data.len() != b.page_size { b.pages[i].data = Vec.zeroed_u8(b.page_size) }
+    b.touch(i)
+    for x in mut b.pages[i].data { x = 0 }
+    b.pages[i].init = false
+    i
+}
+
+// ---------------------------------------------------------------- locks
+
+/// Waits a little if the time limit allows it.
+pub fn Bt.wait(b: Bt, tries: u64) -> bool needs { Sys } { busy_wait(b.busy_ms, tries) }
+pub fn busy_wait(limit: i64, tries: u64) -> bool needs { Sys } {
+    let delays: [i64; 12] = [1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100]
+    let totals: [i64; 12] = [0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228]
+    if limit <= 0 { return false }
+    let d = if tries < 12 { delays[tries] } else { 100 }
+    let before = if tries < 12 { totals[tries] } else { 328 + (tries.to_i64() - 12) * 100 }
+    if before + d > limit { d = limit - before; if d <= 0 { return false } }
+    let _ = Os.usleep((d * 1000).to_u32())
+    true
+}
+
+fn Bt.lock_shared(mut b: Bt) -> bool needs { Sys } {
+    if b.lock >= LK_SHARED { return true }
+    if !os_lock(b.fd, LOCK_READ, PENDING_BYTE, 1) { return false }
+    let ok = os_lock(b.fd, LOCK_READ, PENDING_BYTE + 2, SHARED_SIZE)
+    let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1)
+    if ok { b.lock = LK_SHARED }
+    ok
+}
+fn Bt.lock_reserved(mut b: Bt) -> bool needs { Sys } {
+    if b.lock >= LK_RESERVED { return true }
+    if !os_lock(b.fd, LOCK_WRITE, PENDING_BYTE + 1, 1) { return false }
+    b.lock = LK_RESERVED
+    true
+}
+fn Bt.lock_exclusive(mut b: Bt) -> bool needs { Sys } {
+    if b.lock == LK_EXCLUSIVE { return true }
+    if !os_lock(b.fd, LOCK_WRITE, PENDING_BYTE, 1) { return false }
+    if !os_lock(b.fd, LOCK_WRITE, PENDING_BYTE + 2, SHARED_SIZE) {
+        // readers are still there. New ones stay out only while we wait
+        return false
+    }
+    b.lock = LK_EXCLUSIVE
+    true
+}
+fn Bt.lock_down(mut b: Bt, to: u8) needs { Sys } {
+    if b.memory || b.lock <= to { return }
+    if to == LK_SHARED {
+        let _ = os_lock(b.fd, LOCK_READ, PENDING_BYTE + 2, SHARED_SIZE)
+        let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 2)
+    } else { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, SHARED_SIZE + 2) }
+    b.lock = to
+}
+
+// ---------------------------------------------------------------- transactions
+
+fn Bt.journal_path(b: Bt) -> str { "${b.path}-journal" }
+
+/// Starts reading: from here on the content does not change under us.
+pub fn Bt.begin_read(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if b.reading { return }
+    if b.memory { b.reading = true; return }
+    if b.broken { b.recover_self()? }
+    let tries: u64 = 0
+    while true {
+        let r = try b.try_read()
+        match r {
+            .Ok(done) => { if done { return } },
+            .Err(e) => {
+                if !b.has_wal && !b.exclusive { b.lock_down(LK_NONE) }
+                if (e.code & 0xFF) != BUSY || !b.wait(tries) { fail e }
+                tries += 1
+            },
+        }
+    }
+}
+
+/// One attempt; false: look again, something was found that changes how to read.
+fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
+    if !b.has_wal {
+        if !b.lock_shared() { fail plain_err(BUSY) }
+        if b.lock <= LK_SHARED && os_exists(b.journal_path()) { b.check_journal()? }
+        if os_exists("${b.path}-wal") {
+            if os_size(b.fd) == 0 { if !b.readonly { let _ = os_unlink("${b.path}-wal") } }
+            else { b.open_wal()? }
+        }
+    }
+    let changed = false
+    if b.has_wal { changed = b.wal.begin_read(b.busy_ms)? }
+    // whoever wrote meanwhile changed the header
+    if changed && b.known { b.known = false; b.data_version += 1 }
+    let head: Vec<u8> = Vec.zeroed_u8(100)
+    let size = os_size(b.fd)
+    if b.has_wal && b.wal.find(1) != 0 { if os_read(b.wal.fd, mut head, wal_offset(b.wal.find(1), b.page_size) + 24) < 0 { b.end_try(); fail plain_err(IOERR | (1 << 8)) } }
+    else if size > 0 { if os_read(b.fd, mut head, 0) < 0 { b.end_try(); fail plain_err(IOERR | (1 << 8)) } }
+    let empty = size == 0 && !(b.has_wal && b.wal.max_frame() > 0)
+    let seen = head.slice(24, 40)
+    if b.known && !b.has_wal && !(seen.view_of().eq(b.seen.view_of())) { b.known = false; b.data_version += 1 }
+    if !b.known { b.forget() }
+    if empty { b.n_pages = 0; b.seen = move seen; b.known = true; b.reading = true; return true }
+    let magic: [u8] = "SQLite format 3"
+    for i in 0..15u64 { if head[i] != magic[i] { b.end_try(); fail plain_err(NOTADB) } }
+    if head[19] > 2 { b.end_try(); fail plain_err(NOTADB) }
+    if head[21] != 64 || head[22] != 32 || head[23] != 32 { b.end_try(); fail plain_err(NOTADB) }
+    if head[19] == 2 && !b.has_wal {
+        b.open_wal()?
+        return false
+    }
+    if !b.read_sizes(head) { b.end_try(); fail plain_err(NOTADB) }
+    if b.has_wal && b.wal.max_frame() > 0 { b.n_pages = b.wal.db_pages() }
+    else {
+        let of_file = ((size + b.page_size - 1) / b.page_size).to_u32()
+        let of_head = be32(head, 28)
+        // the size in the header counts if whoever wrote last also kept it
+        b.n_pages = if of_head > 0 && be32(head, 24) == be32(head, 92) { of_head } else { of_file }
+        if b.n_pages > of_file { b.end_try(); fail plain_err(CORRUPT) }
+    }
+    b.auto_vacuum = if be32(head, 52) == 0 { 0 } else if be32(head, 64) == 0 { 1 } else { 2 }
+    b.seen = move seen
+    b.known = true
+    b.reading = true
+    true
+}
+fn Bt.end_try(mut b: Bt) needs { Sys } { if b.has_wal { b.wal.end_read() } }
+
+/// Ends reading. The pages stay for the next time.
+pub fn Bt.end_read(mut b: Bt) needs { Sys } {
+    if !b.reading || b.writing { return }
+    b.reading = false
+    if b.memory { return }
+    if b.has_wal { if !b.exclusive { b.wal.end_read() } }
+    else if !b.exclusive { b.lock_down(LK_NONE) }
+}
+
+/// Starts writing. `exclusive`: nobody else may read either.
+pub fn Bt.begin_write(mut b: Bt, exclusive: bool) needs { Sys } fails { SqlErr } {
+    if b.writing { return }
+    if b.readonly { fail plain_err(READONLY) }
+    let fresh = !b.reading
+    let tries: u64 = 0
+    while true {
+        b.begin_read()?
+        if b.memory { break }
+        let ok = true
+        if b.has_wal { b.wal.begin_write() catch { e => { if fresh { b.end_read() }; if e.code != BUSY || !fresh || !b.wait(tries) { fail e }; ok = false } } }
+        else {
+            ok = b.lock_reserved()
+            if ok && exclusive {
+                let n = tries
+                while !b.lock_exclusive() { if !b.wait(n) { ok = false; break }; n += 1 }
+                if !ok { b.lock_down(LK_SHARED); if fresh { b.end_read() }; fail plain_err(BUSY) }
+            }
+            if !ok {
+                // waiting while we read could wait for ourselves: the writer needs the readers gone
+                if fresh { b.end_read() }
+                if !fresh || !b.wait(tries) { fail plain_err(BUSY) }
+            }
+        }
+        if ok { break }
+        tries += 1
+    }
+    b.writing = true
+    b.n_before = b.n_pages
+    b.undo = []
+    b.marks = []
+    b.dirty = []
+    if b.memory { let _ = b.mark() }
+}
+
+/// Opens a savepoint; returns its depth.
+pub fn Bt.mark(mut b: Bt) -> u64 {
+    b.serial += 1
+    b.marks.push(Mark { undo: b.undo.len(), n_pages: b.n_pages, serial: b.serial })
+    b.marks.len() - 1
+}
+/// Goes back to the savepoint at this depth, which stays open.
+pub fn Bt.back_to(mut b: Bt, depth: u64) {
+    if depth >= b.marks.len() { return }
+    let m = b.marks[depth]
+    let i = b.undo.len()
+    while i > m.undo {
+        i -= 1
+        let no = b.undo[i].no.to_u64()
+        let data = std.mem.replace(mut b.undo[i].data, [])
+        if no < b.slot_of.len() && b.slot_of[no] != 0 {
+            let s = b.slot_of[no].to_u64() - 1
+            b.pages[s].data = move data
+            b.pages[s].init = false
+            b.pages[s].saved = 0
+        }
+    }
+    b.undo.truncate(m.undo)
+    b.marks.truncate(depth + 1)
+    b.cut(m.n_pages)
+    b.version += 1
+}
+/// Closes the savepoint at this depth and those inside of it.
+pub fn Bt.release(mut b: Bt, depth: u64) {
+    if depth < b.marks.len() { b.marks.truncate(depth) }
+    if b.marks.len() == 0 { b.undo = [] }
+}
+/// Makes the database end after `n` pages.
+pub fn Bt.cut(mut b: Bt, n: u32) {
+    if n < b.n_pages {
+        for no in n + 1..b.n_pages + 1 {
+            if no.to_u64() >= b.slot_of.len() { break }
+            let s = b.slot_of[no.to_u64()]
+            if s != 0 { b.slot_of[no.to_u64()] = 0; let i = s.to_u64() - 1; b.pages[i].no = 0; b.pages[i].init = false; b.pages[i].used = false }
+        }
+    }
+    b.n_pages = n
+}
+
+pub fn Bt.rollback(mut b: Bt) needs { Sys } {
+    if !b.writing { return }
+    if b.memory { b.back_to(0); b.settle(); b.writing = false; b.marks = []; b.undo = []; return }
+    b.writing = false
+    b.marks = []
+    b.undo = []
+    if b.dirty.len() > 0 {
+        // what was changed is read again when it is needed
+        for k in 0..b.dirty.len() {
+            let i = b.dirty[k].to_u64()
+            let no = b.pages[i].no.to_u64()
+            if no != 0 { b.slot_of[no] = 0 }
+            b.pages[i].no = 0
+            b.pages[i].dirty = false
+            b.pages[i].used = false
+            b.pages[i].init = false
+        }
+        b.dirty = []
+        b.version += 1
+    }
+    b.n_pages = b.n_before
+    if b.has_wal { b.wal.end_write() } else { b.lock_down(if b.exclusive { LK_EXCLUSIVE } else { LK_SHARED }) }
+}
+
+/// Forgets which pages were changed.
+fn Bt.settle(mut b: Bt) {
+    for k in 0..b.dirty.len() { let i = b.dirty[k].to_u64(); b.pages[i].dirty = false; b.pages[i].saved = 0 }
+    b.dirty = []
+}
+
+/// Whether the transaction changes something that has to reach the file.
+pub fn Bt.changed(b: Bt) -> bool { b.writing && (b.dirty.len() > 0 || b.n_pages != b.n_before) }
+/// Whether a commit over several files needs a super-journal for this one.
+pub fn Bt.journaled(b: Bt) -> bool { !b.memory && !b.has_wal && b.changed() && b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY && b.sync > 0 }
+
+/// The first half of a commit: afterwards the new content is in the file, and the journal can still
+/// undo it. With a log this is all of it.
+pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr } {
+    if !b.writing || b.memory || !b.changed() { return }
+    // the change counter, and which version wrote last
+    let i = b.write(1)?
+    let count = be32(b.pages[i].data, 24).wrapping_add(1)
+    if !b.has_wal {
+        b.pages[i].data.put_u32_be(24, count)
+        b.pages[i].data.put_u32_be(92, count)
+    } else if b.wal.starts() {
+        b.pages[i].data.put_u32_be(24, count)
+        b.pages[i].data.put_u32_be(92, count)
+    }
+    b.pages[i].data.put_u32_be(96, SQLITE_VERSION_NUMBER)
+    b.pages[i].data.put_u32_be(28, b.n_pages)
+    let slots: Vec<u32> = []
+    for s in b.dirty { let no = b.pages[s.to_u64()].no; if no != 0 && no <= b.n_pages { slots.push(s) } }
+    let nos: Vec<(u32, u32)> = [(b.pages[s.to_u64()].no, s) for s in slots]
+    nos.sort_by { x, y => x.0.cmp(y.0) }
+    if b.has_wal { b.wal.append(mut b.pages, nos, b.n_pages, b.page_size, b.sync >= 2, b.fullfsync)?; return }
+    let tries: u64 = 0
+    while !b.lock_exclusive() {
+        if !b.wait(tries) { if b.lock != LK_EXCLUSIVE { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1) }; fail plain_err(BUSY) }
+        tries += 1
+    }
+    let keep = b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY
+    let mem: Vec<Undo> = []
+    if keep { b.write_journal(nos, super_name)? }
+    else {
+        for (no, _) in nos { if no <= b.n_before { let old: Vec<u8> = Vec.zeroed_u8(b.page_size); let _ = os_read(b.fd, mut old, (no.to_u64() - 1) * b.page_size); mem.push(Undo { no, data: move old }) } }
+    }
+    let ok = true
+    for (no, s) in nos {
+        if no == b.lock_page() { continue }
+        if !os_write(b.fd, b.pages[s.to_u64()].data.view_of(), (no.to_u64() - 1) * b.page_size) { ok = false; break }
+    }
+    if ok && b.n_pages < b.n_before { ok = os_truncate(b.fd, b.n_pages.to_u64() * b.page_size) }
+    if ok && b.sync > 0 { ok = os_sync(b.fd, b.fullfsync || b.n_pages != b.n_before) }
+    if !ok {
+        // put the old content back
+        if keep { b.play_journal() catch { e => { b.broken = true } } }
+        else {
+            for u in mem { let _ = os_write(b.fd, u.data.view_of(), (u.no.to_u64() - 1) * b.page_size) }
+            let _ = os_truncate(b.fd, b.n_before.to_u64() * b.page_size)
+        }
+        fail plain_err(FULL)
+    }
+}
+
+/// The second half: the journal goes, and with it the old content.
+pub fn Bt.commit_finish(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if !b.writing { return }
+    let changed = b.changed()
+    if !b.memory {
+        if b.has_wal { b.wal.end_write() }
+        else {
+            if changed && b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY { b.end_journal()? }
+            if changed { let i = b.page(1)?; b.seen = b.pages[i].data.slice(24, 40) }
+            b.lock_down(if b.exclusive { LK_EXCLUSIVE } else { LK_SHARED })
+        }
+    }
+    b.settle()
+    b.writing = false
+    b.marks = []
+    b.undo = []
+    b.n_before = b.n_pages
+}
+
+/// Puts a grown log back into the database, as far as others allow.
+pub fn Bt.auto_checkpoint(mut b: Bt) needs { Sys } {
+    if b.has_wal && b.wal_auto > 0 && b.wal.max_frame() >= b.wal_auto.to_u32() && !b.reading { let _ = try b.wal.checkpoint(0, b.fd, b.page_size, 0, b.sync, b.fullfsync) }
+}
+
+pub fn Bt.close(mut b: Bt) needs { Sys } {
+    if b.fd < 0 { return }
+    b.rollback()
+    b.reading = false
+    if b.has_wal {
+        b.wal.end_read()
+        // the last one out puts the log away
+        let alone = !b.readonly && b.lock_exclusive()
+        if !b.readonly && !alone { let _ = try b.wal.checkpoint(0, b.fd, b.page_size, 0, b.sync, b.fullfsync) }
+        let clean = false
+        if alone { clean = (try b.wal.checkpoint(0, b.fd, b.page_size, 0, b.sync, b.fullfsync)) is .Ok(_) && b.wal.all_done() }
+        b.wal.close(clean, b.path)
+        b.has_wal = false
+    }
+    let l = LK_NONE
+    b.lock = if b.lock == LK_NONE { LK_SHARED } else { b.lock }
+    b.lock_down(l)
+    os_close(b.fd)
+    b.fd = -1
+    b.forget()
+}
+
+// ---------------------------------------------------------------- the rollback journal
+
+const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+const SECTOR: u64 = 4096
+
+fn journal_sum(init: u32, data: [u8]) -> u32 {
+    let s = init
+    let i = data.len().to_i64() - 200
+    while i > 0 { s = s.wrapping_add(data[i.to_u64()].to_u32()); i -= 200 }
+    s
+}
+
+fn Bt.write_journal(mut b: Bt, nos: Vec<(u32, u32)>, super_name: str) needs { Sys } fails { SqlErr } {
+    let path = b.journal_path()
+    let fresh = !os_exists(path)
+    let fd = os_open(path, O_RDWR | O_CREAT | O_NOFOLLOW)
+    if fd < 0 { fail plain_err(CANTOPEN) }
+    let init = random_u64() & 0xFFFFFFFF
+    let head: Vec<u8> = Vec.zeroed_u8(SECTOR)
+    for i in 0..8u64 { head[i] = JOURNAL_MAGIC[i] }
+    head.put_u32_be(12, init.to_u32())
+    head.put_u32_be(16, b.n_before)
+    head.put_u32_be(20, SECTOR.to_u32())
+    head.put_u32_be(24, b.page_size.to_u32())
+    let ok = os_write(fd, head.view_of(), 0)
+    let at = SECTOR
+    let count: u32 = 0
+    let rec: Vec<u8> = []
+    let old: Vec<u8> = Vec.zeroed_u8(b.page_size)
+    // pages that are cut off count too: ROLLBACK after a crash needs them
+    let all: Vec<u32> = [n.0 for n in nos]
+    if b.n_pages < b.n_before { for no in b.n_pages + 1..b.n_before + 1 { all.push(no) } }
+    for no in all {
+        if !ok { break }
+        if no > b.n_before || no == b.lock_page() { continue }
+        if os_read(b.fd, mut old, (no.to_u64() - 1) * b.page_size) < 0 { ok = false; break }
+        rec.clear()
+        rec.push_u32_be(no)
+        rec.push_bytes(old.view_of())
+        rec.push_u32_be(journal_sum(init.to_u32(), old.view_of()))
+        ok = os_write(fd, rec.view_of(), at)
+        at += rec.len()
+        count += 1
+    }
+    if ok && super_name.len() > 0 {
+        let tail: Vec<u8> = []
+        let name: [u8] = super_name
+        let sum: u32 = 0
+        for c in name { sum = sum.wrapping_add(c.to_u32()) }
+        tail.push_u32_be(b.lock_page())
+        tail.push_bytes(name)
+        tail.push_u32_be(name.len().to_u32())
+        tail.push_u32_be(sum)
+        for i in 0..8u64 { tail.push(JOURNAL_MAGIC[i]) }
+        ok = os_write(fd, tail.view_of(), at)
+        at += tail.len()
+    }
+    // what an older transaction left behind it must not be taken for ours
+    if ok && !fresh { ok = os_truncate(fd, at) }
+    if ok && b.sync >= 2 { ok = os_sync(fd, b.fullfsync || fresh) }
+    let n: Vec<u8> = []
+    n.push_u32_be(count)
+    if ok { ok = os_write(fd, n.view_of(), 8) }
+    if ok && b.sync >= 1 { ok = os_sync(fd, b.fullfsync || fresh) }
+    os_close(fd)
+    if ok && fresh && b.sync >= 1 { os_sync_dir(path) }
+    if !ok { let _ = os_unlink(path); fail plain_err(FULL) }
+}
+
+fn Bt.end_journal(mut b: Bt) needs { Sys } fails { SqlErr } {
+    let path = b.journal_path()
+    let ok = true
+    if b.journal_mode == JM_PERSIST || b.journal_mode == JM_TRUNCATE {
+        let fd = os_open(path, O_RDWR)
+        if fd < 0 { ok = false }
+        else {
+            if b.journal_mode == JM_TRUNCATE { ok = os_truncate(fd, 0) }
+            else { let zero: Vec<u8> = Vec.zeroed_u8(28); ok = os_write(fd, zero.view_of(), 0) }
+            if ok && b.sync > 0 { ok = os_sync(fd, b.fullfsync) }
+            os_close(fd)
+        }
+    } else {
+        ok = os_unlink(path)
+        if ok && b.sync >= 3 { os_sync_dir(path) }
+    }
+    if !ok { b.broken = true; fail plain_err(IOERR | (10 << 8)) }
+}
+
+/// A journal next to the file: is it that of a program that is still writing, or of one that died?
+fn Bt.check_journal(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if os_locked(b.fd, PENDING_BYTE + 1, 1) { return }
+    let path = b.journal_path()
+    let fd = os_open(path, O_RDONLY)
+    if fd < 0 { if os_exists(path) { fail plain_err(CANTOPEN) }; return }
+    let first: Vec<u8> = Vec.zeroed_u8(1)
+    let got = os_read(fd, mut first, 0)
+    os_close(fd)
+    if os_size(b.fd) == 0 && got <= 0 { return }
+    if got <= 0 || first[0] == 0 { return }
+    if b.readonly { fail plain_err(READONLY | (3 << 8)) }
+    if !b.lock_exclusive() { b.lock_down(LK_NONE); let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, SHARED_SIZE + 2); b.lock = LK_NONE; fail plain_err(BUSY) }
+    // someone else may have been faster
+    if os_exists(path) { b.play_journal()? }
+    b.known = false
+    b.lock_down(LK_SHARED)
+}
+fn Bt.recover_self(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if !b.lock_shared() || !b.lock_exclusive() { fail plain_err(BUSY) }
+    if os_exists(b.journal_path()) { b.play_journal()? }
+    b.known = false
+    b.broken = false
+    b.lock_down(LK_NONE)
+}
+
+/// The super-journal a journal names, or "".
+fn super_of(fd: i32, size: u64) -> str needs { Sys } {
+    if size < 16 { return "" }
+    let tail: Vec<u8> = Vec.zeroed_u8(16)
+    if os_read(fd, mut tail, size - 16) < 16 { return "" }
+    for i in 0..8u64 { if tail[8 + i] != JOURNAL_MAGIC[i] { return "" } }
+    let n = be32(tail, 0).to_u64()
+    if n == 0 || n > size - 16 || n > 4096 { return "" }
+    let name: Vec<u8> = Vec.zeroed_u8(n)
+    if os_read(fd, mut name, size - 16 - n) < 0 { return "" }
+    let sum: u32 = 0
+    for c in name { sum = sum.wrapping_add(c.to_u32()) }
+    if sum != be32(tail, 4) { return "" }
+    name.to_str() ?? ""
+}
+
+/// Puts the pages of the journal back and removes it. The exclusive lock is held.
+fn Bt.play_journal(mut b: Bt) needs { Sys } fails { SqlErr } {
+    let path = b.journal_path()
+    let fd = os_open(path, O_RDWR)
+    if fd < 0 { fail plain_err(CANTOPEN) }
+    let size = os_size(fd)
+    let leader = super_of(fd, size)
+    let ok = true
+    // without its super-journal, the transaction over several files is complete
+    if leader.len() == 0 || os_exists(leader) {
+        let at: u64 = 0
+        let first = true
+        let head: Vec<u8> = Vec.zeroed_u8(28)
+        while ok && at + 28 <= size {
+            if os_read(fd, mut head, at) < 28 { break }
+            let same = true
+            for i in 0..8u64 { if head[i] != JOURNAL_MAGIC[i] { same = false } }
+            if !same { break }
+            let count = be32(head, 8).to_u64()
+            let init = be32(head, 12)
+            let pages = be32(head, 16)
+            let sector = be32(head, 20).to_u64()
+            let psize = be32(head, 24).to_u64()
+            if sector < 32 || sector > 65536 || psize < 512 || psize > 65536 || (psize & (psize - 1)) != 0 { break }
+            at += sector
+            if count == 0xFFFFFFFF { count = (size - at) / (psize + 8) }
+            if first {
+                b.page_size = psize
+                let now = os_size(b.fd)
+                if now > pages.to_u64() * psize { ok = os_truncate(b.fd, pages.to_u64() * psize) }
+                first = false
+            }
+            let rec: Vec<u8> = Vec.zeroed_u8(psize + 8)
+            let sound = true
+            for _ in 0..count {
+                if at + psize + 8 > size || os_read(fd, mut rec, at) < (psize + 8).to_i64() { sound = false; break }
+                at += psize + 8
+                let no = be32(rec, 0)
+                if no == 0 || no == (PENDING_BYTE / psize).to_u32() + 1 { sound = false; break }
+                if journal_sum(init, rec[4..4 + psize]) != be32(rec, 4 + psize) { sound = false; break }
+                if no > pages { continue }
+                if !os_write(b.fd, rec[4..4 + psize], (no.to_u64() - 1) * psize) { ok = false; break }
+            }
+            if !sound { break }
+            at = (at + sector - 1) / sector * sector
+        }
+        if ok { ok = os_sync(b.fd, true) }
+    }
+    os_close(fd)
+    if !ok { fail plain_err(IOERR | (3 << 8)) }
+    if b.journal_mode == JM_PERSIST || b.journal_mode == JM_TRUNCATE { b.end_journal()? } else if !os_unlink(path) { fail plain_err(IOERR | (10 << 8)) }
+    if leader.len() > 0 { drop_super(leader) }
+}
+
+/// Removes a super-journal once no journal refers to it.
+fn drop_super(name: str) needs { Sys } {
+    let fd = os_open(name, O_RDONLY)
+    if fd < 0 { return }
+    let list: Vec<u8> = Vec.zeroed_u8(os_size(fd))
+    let _ = os_read(fd, mut list, 0)
+    os_close(fd)
+    let from: u64 = 0
+    for i in 0..list.len() {
+        if list[i] != 0 { continue }
+        let child = lossy(list[from..i])
+        from = i + 1
+        let c = os_open(child, O_RDONLY)
+        if c < 0 { continue }
+        let refers = super_of(c, os_size(c)) == name
+        os_close(c)
+        if refers { return }
+    }
+    let _ = os_unlink(name)
+}
+
+// ---------------------------------------------------------------- the log
+
+/// Starts using the write-ahead log. A shared lock is held, and stays for as long as it is used.
+pub fn Bt.open_wal(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if b.has_wal { return }
+    if !b.lock_shared() { fail plain_err(BUSY) }
+    b.wal = Wal.open(b.path, b.readonly, b.exclusive)?
+    b.has_wal = true
+    b.journal_mode = JM_WAL
+    b.known = false
+}
+/// Goes back to a rollback journal. Nobody else may use the file.
+pub fn Bt.leave_wal(mut b: Bt) needs { Sys } fails { SqlErr } {
+    if !b.has_wal { return }
+    b.wal.end_read()
+    b.reading = false
+    if !b.lock_exclusive() { let _ = os_lock(b.fd, LOCK_READ, PENDING_BYTE + 2, SHARED_SIZE); let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1); fail plain_err(BUSY) }
+    let _ = b.wal.checkpoint(0, b.fd, b.page_size, 0, b.sync, b.fullfsync)?
+    b.wal.close(true, b.path)
+    b.has_wal = false
+    b.known = false
+    b.journal_mode = JM_DELETE
+    b.lock_down(LK_NONE)
+}
+pub const SQLITE_VERSION_NUMBER: u32 = 3054001
