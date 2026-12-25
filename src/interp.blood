@@ -403,6 +403,19 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     let code = vm.frames[fi].code.to_u64()
     let locals = vm.frames[fi].locals.to_u64()
     let ip = code + vm.frames[fi].pc.to_u64()
+    // machine code takes over at the start of functions and at backward jumps (jit_run.blood)
+    let pace = vm.jit_pace()
+    let ticks = pace
+    if vm.jit.on {
+        let to = vm.jit_resume(fi)
+        if to != 0 {
+            if vm.jit_run(to)? { return vm.result }
+            fi = vm.frames.len() - 1
+            code = vm.frames[fi].code.to_u64()
+            locals = vm.frames[fi].locals.to_u64()
+            ip = code + vm.frames[fi].pc.to_u64()
+        }
+    }
     loop {
         let op = vm.code[ip]
         ip += 1
@@ -592,8 +605,24 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             },
             .ToNumeric => { if vm.top() is .Num(_) { continue } },
             .Jmp(t) => {
-                let to = code + t.to_u64()
-                if to >= ip || !vm.needs_pause() { ip = to; continue }
+                let next = code + t.to_u64()
+                if next >= ip { ip = next; continue }
+                if !vm.needs_pause() {
+                    ip = next
+                    ticks -= 1
+                    if ticks > 0 { continue }
+                    ticks = pace
+                    vm.frames[fi].pc = t
+                    let to = vm.jit_loop(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
+                    continue
+                }
             },
             .JmpIfFalse(t) => {
                 let b = match vm.stack[vm.stack.len() - 1] { .Bool(x) => x, _ => vm.to_boolean(vm.top()) }
@@ -602,11 +631,26 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 continue
             },
             .JmpIfTrue(t) => {
-                let to = code + t.to_u64()
-                if to >= ip || !vm.needs_pause() {
+                let next = code + t.to_u64()
+                if next >= ip || !vm.needs_pause() {
                     let b = match vm.stack[vm.stack.len() - 1] { .Bool(x) => x, _ => vm.to_boolean(vm.top()) }
                     vm.drop_top(1)
-                    if b { ip = to }
+                    if !b { continue }
+                    let back = next < ip
+                    ip = next
+                    if !back { continue }
+                    ticks -= 1
+                    if ticks > 0 { continue }
+                    ticks = pace
+                    vm.frames[fi].pc = t
+                    let to = vm.jit_loop(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
             },
@@ -627,6 +671,14 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     code = vm.frames[fi].code.to_u64()
                     locals = vm.frames[fi].locals.to_u64()
                     ip = code + vm.frames[fi].pc.to_u64()
+                    let to = vm.jit_start(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
             },
@@ -639,11 +691,21 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if !(r is .Empty) && vm.can_leave(fi) {
                     vm.stack.truncate(vm.frames[fi].base.to_u64() - 2)
                     vm.stack.push(r)
+                    let ret = vm.frames[fi].ret
                     vm.frames.truncate(fi)
                     fi -= 1
                     code = vm.frames[fi].code.to_u64()
                     locals = vm.frames[fi].locals.to_u64()
                     ip = code + vm.frames[fi].pc.to_u64()
+                    if ret == 0 { continue }
+                    let to = vm.jit_back(ret)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
                 if op is .ReturnUndef { vm.stack.push(.Undef); op = .Return; ip += 1 }
@@ -858,10 +920,17 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
         vm.frames[fi].pc = at
         // What an operation protects from the collector is reachable otherwise once it is done.
         let hmark = vm.handles.len()
+        let ret = vm.frames[fi].ret
+        let turn = vm.jit.turn
         let leaves = try vm.exec_op(op, fi, at - 1)
         vm.handles.truncate(hmark)
         if leaves? { return vm.result }
         // the instruction may have jumped, called or returned
+        let n = vm.frames.len() - 1
+        if n != fi {
+            let to = if n > fi { vm.jit_start(n) } else if ret != 0 && turn == vm.jit.turn { vm.jit_back(ret) } else { 0 }
+            if to != 0 { if vm.jit_run(to)? { return vm.result } }
+        }
         fi = vm.frames.len() - 1
         code = vm.frames[fi].code.to_u64()
         locals = vm.frames[fi].locals.to_u64()
@@ -899,7 +968,7 @@ priv fn num_arith(op: Op, x: f64, y: f64) -> f64 {
 
 /// Executes one instruction of frame `fi`, whose saved `pc` is already past it. True when the
 /// interpreter loop ends, with its result in `vm.result`.
-priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
+pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
     let pi = vm.frames[fi].proto.to_u64()
     match op {
         .Nop => {},

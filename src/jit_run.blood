@@ -1,0 +1,593 @@
+/// The JIT at run time: when functions are compiled, memory for machine code, and going in and out of it.
+///
+/// docs/ARCHITECTURE.md, "The JIT", tells how the parts fit together. Machine code works on the frames and the stack of
+/// the interpreter, and leaves with the number of an `JitExit` wherever it cannot go on. `jit_run` does there what has to be
+/// done and sends it in again.
+namespace bode
+
+/// What `vm.jit.table` holds for each function, in words.
+pub const JT_WORDS: u64 = 8
+/// Address of its machine code, 0 if there is none.
+pub const JT_ENTRY: u64 = 0
+/// Number of locals, and above it how many of them the arguments fill where they are.
+pub const JT_LOCALS: u64 = 1
+/// The realm it was compiled in, and above it JF_*.
+pub const JT_REALM: u64 = 2
+/// How often it was called and its loops went round, by steps of `HEAT_*`; JIT_NEVER when it is not to be compiled.
+pub const JT_HEAT: u64 = 3
+pub const JIT_NEVER: u64 = 0xFFFFFFFF
+/// `FuncProto.code_at`.
+pub const JT_CODE: u64 = 4
+/// How often it was compiled anew.
+pub const JT_AGAIN: u64 = 5
+
+/// Takes `this` as it is.
+pub const JF_STRICT: u64 = 1
+pub const JF_ARROW: u64 = 2
+
+priv const HEAT_CALL: u64 = 4
+priv const HEAT_LOOP: u64 = 64
+priv const HEAT_LIMIT: u64 = 1200
+/// The interpreter tells about one of so many backward jumps.
+pub const JIT_PACE: u32 = 32
+
+/// `JitExit.kind`: the interpreter does the instruction and machine code goes on after it.
+pub const JX_STEP: u8 = 0
+/// Something is not as it was when this was compiled. After a few times, code for how it is now gets compiled.
+pub const JX_SIDE: u8 = 1
+
+/// Why a side exit is taken, for the notes on what to do differently next time.
+pub const JR_TYPE: u8 = 0
+/// Not enough known when it was compiled.
+pub const JR_COLD: u8 = 1
+/// A number left the range of its type, or became -0.
+pub const JR_RANGE: u8 = 2
+/// A property is elsewhere, or an object of another kind.
+pub const JR_SHAPE: u8 = 3
+/// An element that is not there.
+pub const JR_HOLE: u8 = 4
+pub const JR_COUNT: u8 = 5
+
+@derive(Copy)
+pub struct JitExit {
+    /// Index in `vm.jit.funs`.
+    fun: u32
+    pc: u32
+    kind: u8
+    why: u8
+    /// Read the instruction again: it may have got a cache since.
+    fresh: bool
+    count: u32
+    op: Op
+    /// For steps: machine code for the next instruction, and for the one at `alt_pc`; 0 for none.
+    resume: u64
+    alt_pc: u32
+    alt: u64
+    /// How many values the frame then has on the stack from its first local on.
+    depth: u32
+    alt_depth: u32
+    /// It will not be compiled further.
+    done: bool
+}
+
+/// Executable memory. It is reserved at once and used from the start to the end; when it is full, all code is dropped.
+priv const JIT_REGION: u64 = 0x4000000
+priv const JIT_PAGE: u64 = 4096
+
+pub struct JitState {
+    /// For machine code: the last place on the stack where a frame may begin, and how many frames there may be.
+    words: [u64; 4] = [0, 0, 0, 0]
+    on: bool = true
+    /// Compile everything at its first use.
+    always: bool = false
+    log: bool = false
+    ready: bool = false
+    layout: JitLayout = JitLayout {}
+    table: Vec<u64> = []
+    /// By exit: where its machine code goes on instead of leaving, or 0.
+    links: Vec<u64> = []
+    exits: Vec<JitExit> = []
+    funs: Vec<JitFun> = []
+    fun_of: Map<u32, u32> = Map.new()
+    room: u64 = 0
+    used: u64 = 0
+    /// Addresses of the shared pieces of code.
+    enter: u64 = 0
+    leave: u64 = 0
+    call: u64 = 0
+    truth: u64 = 0
+    /// Advanced when all code is given up.
+    turn: u32 = 0
+    outdated: bool = false
+    /// Taken exits by instruction, for the log.
+    tally: Map<str, u64> = Map.new()
+}
+
+// ---------------------------------------------------------------- switching it on
+
+/// BODE_JIT=off, always or log, separated by commas. For tests: `always` compiles functions at their first call and loops
+/// when they first go round, `log` tells what is compiled and at the end why machine code was left.
+pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
+    let .Some(v) = std.sys.Env.var("BODE_JIT") else { return }
+    for w in v.split(",") {
+        if w == "off" { vm.jit.on = false }
+        else if w == "always" { vm.jit.always = true }
+        else if w == "log" { vm.jit.log = true }
+    }
+}
+
+/// Finds the layout of the engine's data and makes the memory for code. Without either there is no JIT.
+@inline(never)
+priv fn Vm.jit_setup(mut vm: Vm) needs { Io } {
+    vm.jit.ready = true
+    let .Some(l) = vm.jit_layout() else {
+        if vm.jit.log { vm.write_err("jit: off, unexpected layout\n") }
+        vm.jit.on = false
+        return
+    }
+    vm.jit.layout = l
+    // no access; private, anonymous, and no memory set aside
+    let at = Libc.mmap_at(0, JIT_REGION, 0, 0x4022, -1, 0)
+    if at == 0xFFFFFFFFFFFFFFFF { vm.jit.on = false; return }
+    vm.jit.room = at
+    vm.jit_shared_code()
+}
+
+/// Writes code to the end of the used memory. Memory is never writable and executable at the same time. False when that is refused.
+pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
+    let at = vm.jit.room + vm.jit.used
+    let from = at & ~(JIT_PAGE - 1)
+    let len = ((at + code.len() + JIT_PAGE - 1) & ~(JIT_PAGE - 1)) - from
+    if Native.mprotect(from, len, 3) != 0 { vm.jit.on = false; return false }
+    let _ = Native.copy_in(at, code.view_of(), code.len())
+    if Native.mprotect(from, len, 5) != 0 { vm.jit.on = false; return false }
+    vm.jit.used += (code.len() + 15) & ~15
+    true
+}
+
+pub fn Vm.jit_space(vm: Vm) -> u64 { JIT_REGION - vm.jit.used }
+
+/// Forgets all machine code, because what it relies on is no longer so. Whoever has an address of it in hand finds out by
+/// `turn`.
+@inline(never)
+pub fn Vm.jit_outdate(mut vm: Vm) {
+    if vm.jit.room == 0 { return }
+    vm.jit.outdated = true
+    vm.jit.turn += 1
+    for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
+    let i = JT_ENTRY
+    while i < vm.jit.table.len() {
+        vm.jit.table[i] = 0
+        if vm.jit.table[i + JT_HEAT] != JIT_NEVER { vm.jit.table[i + JT_HEAT] = 0 }
+        i += JT_WORDS
+    }
+    vm.jit.links.clear()
+    vm.jit.exits.clear()
+    vm.jit.funs.clear()
+    vm.jit.fun_of = Map.new()
+}
+
+/// The same, and uses its memory again.
+priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
+    if vm.jit.log { vm.write_err("jit: drops ${vm.jit.used} bytes of code\n") }
+    vm.jit_outdate()
+    vm.jit.outdated = false
+    vm.jit.used = 0
+    vm.jit_shared_code()
+}
+
+// ---------------------------------------------------------------- shared code
+
+// Registers with a fixed meaning in machine code (jit_compile.blood has the others): r15 is the address of
+// `vm.jit.words`, r14 that of the frame's first local, r13 that of `vm.objs`' data and r12 that of the frame.
+
+/// The code that all functions use: in, out, and calls.
+priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
+    let l = vm.jit.layout
+    let a = Asm.at(vm.jit.room + vm.jit.used)
+    // enter(words, address)
+    vm.jit.enter = a.here()
+    for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
+    a.sub_i(RSP, 8)
+    a.mov(R15, RDI)
+    a.load64(RAX, mem(R15, l.v_stack + 16))
+    a.shl_i(RAX, 4)
+    a.add_m(RAX, mem(R15, l.v_stack))
+    a.sub_i(RAX, (JIT_SPARE * 16).to_i32())
+    a.store64(mem(R15, 0), RAX)
+    a.load64(RAX, mem(R15, l.v_frames + 16))
+    a.imm(RCX, 10000)
+    a.cmp(RAX, RCX)
+    a.cmov(CC_A, RAX, RCX)
+    a.store64(mem(R15, 8), RAX)
+    a.load64(R13, mem(R15, l.v_objs))
+    a.load64(R12, mem(R15, l.v_frames + 8))
+    a.sub_i(R12, 1)
+    a.imul_i(R12, R12, l.frame_size.to_i32())
+    a.add_m(R12, mem(R15, l.v_frames))
+    a.load32(R14, mem(R12, l.f_locals.to_i32()))
+    a.shl_i(R14, 4)
+    a.add_m(R14, mem(R15, l.v_stack))
+    a.jmp_reg(RSI)
+    // leave: eax is the exit, edx how many values the frame has on the stack from its first local on
+    vm.jit.leave = a.here()
+    a.load64(RCX, mem(R15, l.v_links))
+    a.load64(RCX, mem_x(RCX, RAX, 3, 0))
+    a.test(RCX, RCX)
+    let out = a.label()
+    a.jcc(CC_E, out)
+    a.jmp_reg(RCX)
+    a.bind(out)
+    a.load32(RCX, mem(R12, l.f_locals.to_i32()))
+    a.add(RCX, RDX)
+    a.store64(mem(R15, l.v_stack + 8), RCX)
+    a.add_i(RSP, 8)
+    for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
+    a.ret()
+    vm.jit_shared_call(mut a)
+    vm.jit_shared_truth(mut a)
+    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
+}
+
+/// Room on the stack that the temporaries of a function may take, which is not checked for each.
+pub const JIT_SPARE: u64 = 256
+
+/// A call of the function at address rdx with ecx arguments above it and `this`. rsi is where the caller goes on,
+/// eax and ebx what `leave` gets when this is not a call of a closure with machine code.
+priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let slow = a.label()
+    vm.jit.call = a.here()
+    a.cmp8_mi(mem(RDX, 0), l.obj.to_u8())
+    a.jcc(CC_NE, slow)
+    a.load32(RDI, mem(RDX, 8))
+    a.imul_i(RDI, RDI, l.obj_size.to_i32())
+    a.add(RDI, R13)
+    a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_closure.to_u8())
+    a.jcc(CC_NE, slow)
+    a.cmp8_mi(mem(RDI, l.closure_class.to_i32()), 0)
+    a.jcc(CC_NE, slow)
+    a.load32(R8, mem(RDI, l.closure_proto.to_i32()))
+    a.shl_i(R8, 6)
+    // a proto newer than the table has no entry
+    a.mov(R9, R8)
+    a.shr_i(R9, 3)
+    a.cmp_m(R9, mem(R15, l.v_table + 8))
+    a.jcc(CC_AE, slow)
+    a.add_m(R8, mem(R15, l.v_table))
+    a.cmp64_mi(mem(R8, (JT_ENTRY * 8).to_i32()), 0)
+    a.jcc(CC_E, slow)
+    a.load32(R9, mem(RDI, l.closure_realm.to_i32()))
+    a.cmp32_m(R9, mem(R15, l.v_realm))
+    a.jcc(CC_NE, slow)
+    a.cmp32_m(R9, mem(R8, (JT_REALM * 8).to_i32()))
+    a.jcc(CC_NE, slow)
+    a.load64(R10, mem(R15, l.v_frames + 8))
+    a.cmp_m(R10, mem(R15, 8))
+    a.jcc(CC_AE, slow)
+    // the locals: after the arguments, or beginning with them
+    a.load32(R11, mem(R8, (JT_LOCALS * 8).to_i32()))
+    a.load32(R9, mem(R8, (JT_LOCALS * 8 + 4).to_i32()))
+    a.lea(R10, mem(RDX, 32))
+    a.mov(RBP, RCX)
+    a.shl_i(RBP, 4)
+    a.add(RBP, R10)                   // rbp: the end of the arguments
+    a.shl_i(R11, 4)
+    let copied = a.label()
+    let laid = a.label()
+    a.test32(R9, R9)
+    a.jcc(CC_E, copied)
+    a.shl_i(R9, 4)
+    a.add(R9, R10)                    // the end of the locals that arguments fill
+    a.cmp(RBP, R9)
+    a.cmov(CC_A, RBP, R9)             // where the others begin
+    a.add(R11, R10)
+    a.jmp(laid)
+    a.bind(copied)
+    a.mov(R10, RBP)
+    a.add(R11, RBP)
+    a.bind(laid)
+    // r10: the first local, rbp: the first to be cleared, r11: their end
+    a.cmp_m(R11, mem(R15, 0))
+    a.jcc(CC_A, slow)
+    // nothing was changed so far, except this
+    let this_done = a.label()
+    let coerce = a.label()
+    a.lea(R9, mem(RDX, 16))
+    a.load32(RAX, mem(R8, (JT_REALM * 8 + 4).to_i32()))
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, coerce)
+    a.and32_i(RAX, JF_ARROW.to_i32())
+    a.jcc(CC_E, this_done)
+    a.lea(R9, mem(RDI, l.closure_this.to_i32()))
+    a.bind(this_done)
+    // the new frame
+    a.add64_mi(mem(R15, l.v_frames + 8), 1)
+    a.add_i(R12, l.frame_size.to_i32())
+    a.load64(RAX, mem(R9, 0))
+    a.store64(mem(R12, l.f_this.to_i32()), RAX)
+    a.load64(RAX, mem(R9, 8))
+    a.store64(mem(R12, l.f_this.to_i32() + 8), RAX)
+    a.load64(RAX, mem(RDX, 0))
+    a.store64(mem(R12, l.f_func.to_i32()), RAX)
+    a.store64(mem(R12, l.f_ret.to_i32()), RSI)
+    a.load32(RAX, mem(RDI, l.closure_proto.to_i32()))
+    a.store32(mem(R12, l.f_proto.to_i32()), RAX)
+    a.load32(RAX, mem(RDI, l.closure_env.to_i32()))
+    a.store32(mem(R12, l.f_env.to_i32()), RAX)
+    a.store32_i(mem(R12, l.f_gen.to_i32()), l.undef.to_i32())
+    a.store8_i(mem(R12, l.f_construct.to_i32()), 0)
+    a.store8_i(mem(R12, l.f_entry.to_i32()), 0)
+    a.store32(mem(R12, l.f_argc.to_i32()), RCX)
+    a.load32(RAX, mem(R8, (JT_CODE * 8).to_i32()))
+    a.store32(mem(R12, l.f_code.to_i32()), RAX)
+    a.load32(RAX, mem(R8, (JT_REALM * 8).to_i32()))
+    a.store32(mem(R12, l.f_realm.to_i32()), RAX)
+    a.lea(RAX, mem(RDX, 32))
+    a.sub_m(RAX, mem(R15, l.v_stack))
+    a.shr_i(RAX, 4)
+    a.store32(mem(R12, l.f_base.to_i32()), RAX)
+    a.mov(RAX, R10)
+    a.sub_m(RAX, mem(R15, l.v_stack))
+    a.shr_i(RAX, 4)
+    a.store32(mem(R12, l.f_locals.to_i32()), RAX)
+    a.mov(R14, R10)
+    // new.target of an arrow function is that of the function around it
+    let plain_nt = a.label()
+    let nt_done = a.label()
+    a.store32_i(mem(R12, l.f_nt.to_i32()), l.undef.to_i32())
+    a.cmp32_mi(mem(R8, (JT_REALM * 8 + 4).to_i32()), JF_ARROW.to_i32())
+    a.jcc(CC_B, nt_done)
+    a.load32(RAX, mem(RDI, l.closure_nt.to_i32()))
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, plain_nt)
+    a.store32_i(mem(R12, l.f_nt.to_i32()), l.obj.to_i32())
+    a.store64(mem(R12, l.f_nt.to_i32() + 8), RAX)
+    a.bind(plain_nt)
+    a.bind(nt_done)
+    // the rest of the locals
+    let more = a.label()
+    let done = a.label()
+    a.bind(more)
+    a.cmp(RBP, R11)
+    a.jcc(CC_AE, done)
+    a.store64_i(mem(RBP, 0), l.undef.to_i32())
+    a.add_i(RBP, 16)
+    a.jmp(more)
+    a.bind(done)
+    a.jmp_mem(mem(R8, (JT_ENTRY * 8).to_i32()))
+    // a sloppy function gets the global object for null and undefined; other primitive values are for the interpreter
+    a.bind(coerce)
+    a.load8(RAX, mem(R9, 0))
+    a.cmp32_i(RAX, l.obj.to_i32())
+    a.jcc(CC_E, this_done)
+    a.cmp32_i(RAX, l.undef.to_i32())
+    let global = a.label()
+    a.jcc(CC_E, global)
+    a.cmp32_i(RAX, l.null.to_i32())
+    a.jcc(CC_E, global)
+    a.bind(slow)
+    a.mov32(RAX, RBX)
+    a.shr_i(RBX, 32)
+    a.mov(RDX, RBX)
+    a.jmp_to(vm.jit.leave)
+    a.bind(global)
+    a.load32(RAX, mem(R15, l.v_global))
+    a.store64_i(mem(R9, 0), l.obj.to_i32())
+    a.store64(mem(R9, 8), RAX)
+    a.jmp(this_done)
+}
+
+/// Sets eax to whether the value at rdx counts as true: 0, 1, or 2 if the interpreter has to tell. Changes nothing but
+/// rax, rcx and xmm0, xmm1.
+priv fn Vm.jit_shared_truth(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    vm.jit.truth = a.here()
+    let no = a.label()
+    let yes = a.label()
+    let number = a.label()
+    let text = a.label()
+    a.load8(RAX, mem(RDX, 0))
+    a.cmp32_i(RAX, l.boolean.to_i32())
+    let other = a.label()
+    a.jcc(CC_NE, other)
+    a.load8(RAX, mem(RDX, 8))
+    a.ret()
+    a.bind(other)
+    a.cmp32_i(RAX, l.obj.to_i32())
+    a.jcc(CC_E, yes)
+    a.cmp32_i(RAX, l.undef.to_i32())
+    a.jcc(CC_E, no)
+    a.cmp32_i(RAX, l.null.to_i32())
+    a.jcc(CC_E, no)
+    a.cmp32_i(RAX, l.num.to_i32())
+    a.jcc(CC_E, number)
+    a.cmp32_i(RAX, l.text.to_i32())
+    a.jcc(CC_E, text)
+    a.imm(RAX, 2)
+    a.ret()
+    a.bind(number)
+    a.fload(0, mem(RDX, 8))
+    a.fzero(1)
+    a.fcmp(0, 1)
+    // equal to 0, or NaN
+    a.jcc(CC_E, no)
+    a.bind(yes)
+    a.imm(RAX, 1)
+    a.ret()
+    a.bind(text)
+    a.load32(RAX, mem(RDX, 8))
+    a.imul_i(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RAX, l.s_len.to_i32()), 0)
+    a.jcc(CC_NE, yes)
+    a.bind(no)
+    a.imm(RAX, 0)
+    a.ret()
+}
+
+// ---------------------------------------------------------------- when
+
+/// Machine code for frame `fi`, which is at the start of its function. 0 as long as the interpreter shall run it.
+@inline
+pub fn Vm.jit_start(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    if !vm.jit.on || vm.deadline > 0.0 || vm.heap_full { return 0 }
+    let t = vm.frames[fi].proto.to_u64() * JT_WORDS
+    if t < vm.jit.table.len() {
+        if vm.jit.table[t] != 0 { return if (vm.jit.table[t + JT_REALM] & 0xFFFFFFFF) == vm.realm.to_u64() { vm.jit.table[t] } else { 0 } }
+        let heat = vm.jit.table[t + JT_HEAT]
+        if heat < HEAT_LIMIT && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_CALL; return 0 }
+        if heat == JIT_NEVER { return 0 }
+    }
+    vm.jit_warm(fi, vm.frames[fi].pc)
+}
+
+/// Address `ret` of the caller in machine code, unless that must not run now.
+@inline
+pub fn Vm.jit_back(vm: Vm, ret: u64) -> u64 { if vm.deadline > 0.0 || vm.heap_full { 0 } else { ret } }
+
+/// How many backward jumps the interpreter does for each one it tells about.
+@inline
+pub fn Vm.jit_pace(vm: Vm) -> u32 { if !vm.jit.on { 0xFFFFFFFF } else if vm.jit.always { 1 } else { JIT_PACE } }
+
+/// Machine code for a frame that the interpreter just begins or resumes. 0 if there is none.
+@inline
+pub fn Vm.jit_resume(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    let proto = vm.frames[fi].proto.to_u64()
+    if vm.frames[fi].pc == vm.protos[proto].args_in_place * 2 { vm.jit_start(fi) } else { vm.jit_loop(fi) }
+}
+
+/// The same for a frame at the header of a loop, or wherever else it goes on.
+@inline(never)
+pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    if !vm.jit.on || vm.deadline > 0.0 || vm.heap_full { return 0 }
+    let t = vm.frames[fi].proto.to_u64() * JT_WORDS
+    let pc = vm.frames[fi].pc
+    if t < vm.jit.table.len() {
+        let heat = vm.jit.table[t + JT_HEAT]
+        if heat == JIT_NEVER { return 0 }
+        if vm.jit.fun_of.lookup(vm.frames[fi].proto) is .Some(f) {
+            if vm.jit.funs[f.to_u64()].realm != vm.realm { return 0 }
+            let at = vm.jit.funs[f.to_u64()].entry_at(pc)
+            if at != 0 { return at }
+        }
+        if heat < HEAT_LIMIT && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_LOOP; return 0 }
+    }
+    vm.jit_warm(fi, pc)
+}
+
+/// Compiles the function of frame `fi` from `pc` on.
+@inline(never)
+priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
+    if vm.deadline > 0.0 || vm.heap_full { return 0 }
+    let need = vm.protos.len() * JT_WORDS
+    if vm.jit.table.len() < need {
+        vm.jit.table.reserve(need + need / 2 - vm.jit.table.len())
+        while vm.jit.table.len() < need { vm.jit.table.push(0) }
+        if !vm.jit.always { return 0 }
+    }
+    if !vm.jit.ready { vm.jit_setup() }
+    if !vm.jit.on { return 0 }
+    if vm.jit.outdated || vm.jit_space() < 0x100000 { vm.jit_drop() }
+    vm.jit_compile(fi, pc)
+}
+
+// ---------------------------------------------------------------- in and out
+
+/// Runs machine code at `to` until it leaves; the number of the exit.
+@inline(never)
+priv fn Vm.jit_enter(mut vm: Vm, to: u64) -> u64 needs { Io } {
+    // asked for each time: this also tells the compiler that the call may change all of the Vm
+    let at = Native.words_at(mut vm.jit.words, 0, 0)
+    Native.call2(vm.jit.enter, at, to)
+}
+
+/// Makes sure that machine code finds the room it does not check for.
+@inline
+priv fn Vm.jit_room(mut vm: Vm) {
+    if vm.stack.cap() - vm.stack.len() < JIT_SPARE * 2 { vm.stack.reserve(std.num.max(vm.stack.len(), 1024)) }
+    if vm.frames.cap() == vm.frames.len() { vm.frames.reserve(std.num.max(vm.frames.len(), 64)) }
+}
+
+/// Goes on with the current frame in machine code at `to`. When this returns, the interpreter takes over with the frame that is then
+/// the last one; true when its loop ends, as after `exec_op`.
+@inline(never)
+pub fn Vm.jit_run(mut vm: Vm, to: u64) -> bool needs { Io } fails { Throw } {
+    let at = to
+    loop {
+        vm.jit_room()
+        let id = vm.jit_enter(at)
+        let e = vm.jit.exits[id]
+        let fi = vm.frames.len() - 1
+        if vm.jit.log { vm.jit_note(e) }
+        if e.kind == JX_STEP {
+            let op = if e.fresh { vm.code[(vm.frames[fi].code + e.pc).to_u64()] } else { e.op }
+            vm.frames[fi].pc = e.pc + 1
+            let back = vm.frames[fi].ret
+            let turn = vm.jit.turn
+            let hmark = vm.handles.len()
+            let leaves = try vm.exec_op(op, fi, e.pc)
+            vm.handles.truncate(hmark)
+            if leaves? { return true }
+            vm.maybe_gc()
+            if vm.deadline > 0.0 || vm.heap_full || turn != vm.jit.turn { return false }
+            let n = vm.frames.len()
+            if n == fi + 1 {
+                let pc = vm.frames[fi].pc
+                let depth = vm.stack.len() - vm.frames[fi].locals.to_u64()
+                at = if pc == e.pc + 1 && depth == e.depth.to_u64() { e.resume } else if pc == e.alt_pc && depth == e.alt_depth.to_u64() { e.alt } else { 0 }
+            } else if n == fi + 2 {
+                // a frame of another realm is left by the interpreter
+                if vm.frames[fi + 1].realm != vm.frames[fi].realm { return false }
+                vm.frames[fi + 1].ret = e.resume
+                at = vm.jit_start(fi + 1)
+                // the code may just have been dropped
+                if turn != vm.jit.turn && vm.frames[fi + 1].ret == e.resume { vm.frames[fi + 1].ret = 0 }
+            } else if n == fi { at = back } else { at = 0 }
+            if at == 0 { return false }
+            continue
+        }
+        vm.frames[fi].pc = e.pc
+        vm.jit.exits[id].count = e.count + 1
+        // the first times the interpreter goes on, which also fills the caches
+        if e.done || e.count < (if vm.jit.always { 1u32 } else { 6 }) { return false }
+        at = vm.jit_extend(id, fi)
+        if at == 0 { return false }
+    }
+}
+
+/// Compiles code for the state in which side exit `id` was just taken, and links the exit to it.
+priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
+    if vm.deadline > 0.0 || vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
+    let at = vm.jit_side(id, fi)
+    if at == 0 { vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
+    at
+}
+
+// ---------------------------------------------------------------- the log
+
+priv fn exit_text(e: JitExit) -> str {
+    if e.kind == JX_STEP { return "step" }
+    match e.why { JR_TYPE => "type", JR_COLD => "cold", JR_RANGE => "range", JR_SHAPE => "shape", _ => "hole" }
+}
+
+@inline(never)
+priv fn Vm.jit_note(mut vm: Vm, e: JitExit) {
+    let proto = vm.jit.funs[e.fun.to_u64()].proto.to_u64()
+    let op = op_name(e.op)
+    let key = "${exit_text(e)} $op in ${vm.str_to_utf8(vm.protos[proto].name)}#$proto at ${e.pc}"
+    let n = vm.jit.tally.lookup(key) ?? 0
+    vm.jit.tally.insert(key, n + 1)
+}
+
+/// Prints the exits that were taken most often.
+pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
+    if !vm.jit.log || !vm.jit.on || vm.jit.tally.len() == 0 { return }
+    let all: Vec<(u64, str)> = []
+    vm.jit.tally.for_each { k, n => all.push((n, k.clone())) }
+    all.sort_by { x, y => y.0.cmp(x.0) }
+    let total: u64 = 0
+    for x in all { total += x.0 }
+    vm.write_err("jit: ${vm.jit.funs.len()} functions, ${vm.jit.used} bytes, $total exits\n")
+    for i in 0..std.num.min(all.len(), 40) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
+}
