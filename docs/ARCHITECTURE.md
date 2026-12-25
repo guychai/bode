@@ -26,6 +26,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | Mark-sweep collector |
+| `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
+| `shape.blood` | Object shapes and inline caches |
+| `fuse.blood` | Fused instructions |
+| `names.blood` | Names used by each function, for capture analysis |
+| `defer.blood` | Library functions compiled at their first call |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
@@ -49,19 +54,45 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16 (`JsStr { units: Vec<u16> }`). **Atoms** are interned strings and never
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings and never
   freed, and they are usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
   first, so each constant equals its id. Use `vm.intern_str("x")` for others.
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
-- `Obj { kind, proto, props: Vec<Prop>, index (hash, built past 12 props), extensible, class }`.
+- `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
   `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`. For an accessor,
   `value` is the getter and `setter` is the setter.
-- `Kind` carries per-object state (Array dense `elems`+`len`, Closure, Native{id}, Bound, Env,
+- `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
-  Arrays keep dense elements in `elems`. Sparse elements, or elements with non-default flags,
+  Arrays keep dense elements in `Obj.elems`, environments their slots. Sparse elements, or elements with non-default flags,
   go in `props`.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
+
+## What makes it fast
+
+`node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
+several runs, taking turns). Measure before and after a change to anything below.
+
+- **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
+  `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
+  leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
+  `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
+- **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
+  of it. The others stay in place, so jump targets and positions keep their meaning.
+- **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
+  of the object's shape. Whoever changes `props`, `proto` or `extensible` has to use `push_prop`,
+  `remove_prop`, `put` or `change_proto`, or call `reshaped`. Storing into `props[i].value` is free.
+- **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
+  functions. Parameters that are plain locals stay where the caller pushed them (`FuncProto.args_in_place`).
+- **Iteration** of built-in iterators takes values without result objects (`iter_step`).
+- **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
+- **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
+  (`defer.blood`). A compile error in a library function therefore only shows when it is called.
+- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers. The
+  library falls back to its JavaScript for arguments that need an error or a conversion.
+- **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
+  needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
+  copies it.
 
 ## Exceptions
 

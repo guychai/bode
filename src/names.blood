@@ -1,0 +1,142 @@
+/// Names used by functions, for capture analysis.
+///
+/// The compiler asks of each function which names occur in the functions and classes nested in it
+/// (their bindings then live in an environment) and whether it uses `arguments`. The answers for a
+/// function come from those for the functions inside it, so each part of the tree is walked once.
+///
+/// A name is a small code: one of the NM_ constants, or for a string of the pool twice its id plus
+/// NM_FIRST, plus one more for a private name.
+namespace bode
+
+/// A direct eval, which may use any name.
+priv const NM_ANY: u32 = 0
+/// `this` as such.
+priv const NM_EMPTY: u32 = 1
+/// The bindings of `this` and of the active function.
+priv const NM_THIS: u32 = 2
+priv const NM_FUNC: u32 = 3
+priv const NM_FIRST: u32 = 4
+
+pub struct FnNames {
+    known: bool = false
+    /// Names in nested functions and classes, each once.
+    inner: Vec<u32> = []
+    /// Names anywhere in the function, each once.
+    all: Vec<u32> = []
+    /// `arguments` or a direct eval occurs in the function's own code or that of its arrow functions.
+    uses_arguments: bool = false
+}
+
+pub struct NameTable {
+    fns: Vec<FnNames> = []
+    /// Name code -> number of the last list it was put in.
+    stamps: Vec<u32> = []
+    stamp: u32 = 0
+}
+
+/// Adds the names not yet stamped to `out`.
+priv fn NameTable.add_new(mut t: NameTable, names: Vec<u32>, mut out: Vec<u32>) {
+    let s = t.stamp
+    for nm in names {
+        let i = nm.to_u64()
+        if t.stamps[i] != s { t.stamps[i] = s; out.push(nm) }
+    }
+}
+
+/// Names of a node itself; its children are visited separately.
+priv fn Compiler.own_names(c: Compiler, n: u32, mut out: Vec<u32>) {
+    match c.node(n) {
+        .Ident(id) => out.push(NM_FIRST + id * 2),
+        .This => { out.push(NM_EMPTY); out.push(NM_THIS) },
+        .Super => { out.push(NM_THIS); out.push(NM_FUNC) },
+        .PrivateName(id) => out.push(NM_FIRST + id * 2 + 1),
+        .PrivateMember { name, .. } => out.push(NM_FIRST + name * 2 + 1),
+        .Call { .. } => { if c.is_eval_call(n) { out.push(NM_ANY) } },
+        _ => {},
+    }
+}
+
+/// Collects the names used in a class, including its functions.
+priv fn Compiler.class_inner_names(mut c: Compiler, ci: u32, mut out: Vec<u32>) {
+    let k = c.ast.classes[ci.to_u64()]
+    let ctor = k.ctor
+    let work: Vec<u32> = [k.superclass]
+    c.push_list(k.members, mut work)
+    if ctor != NONE { c.find_names(ctor); out.append_copy(c.names.fns[ctor.to_u64()].all) }
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        match c.node(n) {
+            .Func(fi) | .FuncDecl(fi) => { c.find_names(fi); out.append_copy(c.names.fns[fi.to_u64()].all) },
+            .Class(inner) | .ClassDecl(inner) => c.class_inner_names(inner, mut out),
+            _ => { c.own_names(n, mut out); c.children(n, mut work) },
+        }
+    }
+}
+
+/// Fills in `c.names.fns[fi]`.
+pub fn Compiler.find_names(mut c: Compiler, fi: u32) {
+    let at = fi.to_u64()
+    while c.names.fns.len() < c.ast.funcs.len() { c.names.fns.push(FnNames {}) }
+    if c.names.fns[at].known { return }
+    let own: Vec<u32> = []
+    let nested: Vec<u32> = []
+    let uses_arguments = false
+    let work: Vec<u32> = []
+    c.push_func_nodes(fi, mut work)
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        match c.node(n) {
+            .Ident(id) => {
+                if id == KW_ARGUMENTS { uses_arguments = true }
+                own.push(NM_FIRST + id * 2)
+            },
+            .Func(nfi) | .FuncDecl(nfi) => {
+                c.find_names(nfi)
+                let i = nfi.to_u64()
+                nested.append_copy(c.names.fns[i].all)
+                // arrows see the enclosing arguments; other functions have their own
+                if c.ast.funcs[i].kind == FK_ARROW && c.names.fns[i].uses_arguments { uses_arguments = true }
+            },
+            .Class(ci) | .ClassDecl(ci) => c.class_inner_names(ci, mut nested),
+            .Call { .. } => {
+                if c.is_eval_call(n) { nested.push(NM_ANY); uses_arguments = true }
+                c.children(n, mut work)
+            },
+            _ => { c.own_names(n, mut own); c.children(n, mut work) },
+        }
+    }
+    let codes = (NM_FIRST + c.ast.pool.items.len().to_u32() * 2).to_u64()
+    while c.names.stamps.len() < codes { c.names.stamps.push(0) }
+    c.names.stamp += 1
+    let inner: Vec<u32> = []
+    c.names.add_new(nested, mut inner)
+    let all = inner.clone()
+    c.names.add_new(own, mut all)
+    c.names.fns[at] = FnNames { known: true, inner, all, uses_arguments }
+}
+
+/// Atoms referenced inside functions nested in the given function (its captured candidates);
+/// NONE among them means any name.
+pub fn Compiler.captured_names(mut c: Compiler, fi: u32) -> Set<u32> {
+    c.find_names(fi)
+    let out: Set<u32> = Set.new()
+    for nm in c.names.fns[fi.to_u64()].inner {
+        let atom = match nm {
+            NM_ANY => NONE,
+            NM_EMPTY => A_EMPTY,
+            NM_THIS => c.atom(KW_THIS),
+            NM_FUNC => c.atom(KW_SUPER),
+            _ => { let a = c.atom((nm - NM_FIRST) / 2); if (nm - NM_FIRST) % 2 == 1 { priv_binding(a) } else { a } },
+        }
+        let _ = out.insert(atom)
+    }
+    out
+}
+
+/// The function's own code (params/body, and nested arrow functions) references `arguments`.
+pub fn Compiler.uses_arguments(mut c: Compiler, fi: u32) -> bool {
+    c.find_names(fi)
+    c.names.fns[fi.to_u64()].uses_arguments
+}

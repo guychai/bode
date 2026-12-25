@@ -285,18 +285,55 @@ pub fn Vm.add_generator_prototype(mut vm: Vm, o: u32, p: u32) {
     let slot = if vm.protos[p.to_u64()].is_async { I_ASYNC_GENERATOR_PROTO } else { I_GENERATOR_PROTO }
     let pv = vm.proto_of(slot)
     let po = vm.alloc(Kind.Ordinary, pv, CLASS_OBJECT)
-    vm.push_prop(o, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(po), setter: .Undef, flags: F_WRITABLE })
+    vm.push_prop(o, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(po), setter: NONE, flags: F_WRITABLE })
 }
 
 // ---------------------------------------------------------------- coroutine state
 
-pub fn empty_frame() -> Frame {
+/// State of a `Kind.Generator` object. While it is suspended its frame, stack segment and handlers
+/// are here, with indices relative to the start of the segment.
+pub struct GenState {
+    state: u8 = 0
+    susp: u8 = 0
+    frame: Frame
+    stack: Vec<Value> = []
+    handlers: Vec<Handler> = []
+    /// The value handed out at the last suspension.
+    sent: Value = Value.Undef
+    data: Value = Value.Undef
+    /// Requests to an async generator as (type, value, promise) triples.
+    queue: Vec<Value> = []
+}
+
+pub struct GenHeap { data: Vec<GenState> = [], free: Vec<u32> = [] }
+
+priv fn empty_frame() -> Frame {
     Frame { func: .Undef, proto: 0, pc: 0, env: NONE, this_val: .Undef, new_target: .Undef,
-        base: 0, argc: 0, locals: 0, construct: false, entry: false, args_obj: .Undef, gen: .Undef, realm: 0 }
+        base: 0, argc: 0, locals: 0, construct: false, entry: false, gen: .Undef, realm: 0, code: 0 }
 }
 
 pub fn Vm.new_gen_obj(mut vm: Vm, kind: u8, proto: Value, data: Value) -> u32 {
-    vm.alloc(Kind.Generator { state: GS_START, kind, susp: 0, frame: empty_frame(), stack: [], handlers: [], sent: .Undef, data, queue: [] }, proto, CLASS_OBJECT)
+    let g = GenState { state: GS_START, frame: empty_frame(), data }
+    let slot: u32 = 0
+    if vm.gens.free.try_pop() is .Some(s) {
+        slot = s
+        vm.gens.data[s.to_u64()] = g
+    } else {
+        slot = vm.gens.data.len().to_u32()
+        vm.gens.data.push(g)
+    }
+    vm.alloc(Kind.Generator { slot, kind }, proto, CLASS_OBJECT)
+}
+
+pub fn Vm.gen_release(mut vm: Vm, slot: u32) {
+    vm.gens.data[slot.to_u64()] = GenState { frame: empty_frame() }
+    vm.gens.free.push(slot)
+}
+
+/// Marks a coroutine as done and lets go of what its frame held.
+priv fn Vm.gen_finish(mut vm: Vm, slot: u64) {
+    vm.gens.data[slot].state = GS_DONE
+    vm.gens.data[slot].frame = empty_frame()
 }
 
 /// The generator kind of `v` (NONE-ish 255 when not a coroutine object).
@@ -308,87 +345,62 @@ pub fn Vm.gen_kind(vm: Vm, v: Value) -> u8 {
     }
 }
 
+/// Index into `vm.gens.data` of a coroutine object (NONE for another object).
+@inline
+priv fn Vm.gen_slot(vm: Vm, g: u32) -> u64 {
+    match vm.objs[g.to_u64()].kind { .Generator { slot, .. } => slot.to_u64(), _ => NONE.to_u64() }
+}
+
 pub fn Vm.gen_state(vm: Vm, g: u32) -> u8 {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { state, .. } => state,
-        _ => GS_DONE,
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { GS_DONE } else { vm.gens.data[s].state }
 }
 
 pub fn Vm.gen_susp(vm: Vm, g: u32) -> u8 {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { susp, .. } => susp,
-        _ => 0,
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { 0 } else { vm.gens.data[s].susp }
 }
 
 pub fn Vm.gen_sent(vm: Vm, g: u32) -> Value {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { sent, .. } => sent,
-        _ => .Undef,
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { .Undef } else { vm.gens.data[s].sent }
 }
 
 pub fn Vm.gen_data(vm: Vm, g: u32) -> Value {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { data, .. } => data,
-        _ => .Undef,
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { .Undef } else { vm.gens.data[s].data }
 }
 
-pub fn Vm.set_gen_state(mut vm: Vm, g: u32, s: u8) {
-    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
-            let _ = state
-            vm.objs[g.to_u64()].kind = Kind.Generator { state: s, kind, susp, frame, stack, handlers, sent, data, queue }
-        },
-        other => { vm.objs[g.to_u64()].kind = other },
-    }
+pub fn Vm.set_gen_state(mut vm: Vm, g: u32, state: u8) {
+    let s = vm.gen_slot(g)
+    if s != NONE.to_u64() { vm.gens.data[s].state = state }
 }
 
 pub fn Vm.gen_queue_push(mut vm: Vm, g: u32, t: u8, v: Value, p: Value) {
-    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
-            let q = queue
-            q.push(.Num(t.to_f64()))
-            q.push(v)
-            q.push(p)
-            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue: q }
-        },
-        other => { vm.objs[g.to_u64()].kind = other },
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { return }
+    vm.gens.data[s].queue.push(.Num(t.to_f64()))
+    vm.gens.data[s].queue.push(v)
+    vm.gens.data[s].queue.push(p)
 }
 
 pub fn Vm.gen_queue_len(vm: Vm, g: u32) -> u64 {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { queue, .. } => queue.len() / 3,
-        _ => 0,
-    }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { 0 } else { vm.gens.data[s].queue.len() / 3 }
 }
 
 /// First queued request: (type, value, promise).
 pub fn Vm.gen_queue_front(vm: Vm, g: u32) -> (u8, Value, Value) {
-    match vm.objs[g.to_u64()].kind {
-        .Generator { queue, .. } => {
-            if queue.len() < 3 { return (0, .Undef, .Undef) }
-            let t = match queue[0] { .Num(x) => x.to_u64().to_u8(), _ => 0 }
-            (t, queue[1], queue[2])
-        },
-        _ => (0, .Undef, .Undef),
-    }
+    if vm.gen_queue_len(g) == 0 { return (0, .Undef, .Undef) }
+    let q = vm.gens.data[vm.gen_slot(g)].queue.view_of()
+    let t = match q[0] { .Num(x) => x.to_u64().to_u8(), _ => 0 }
+    (t, q[1], q[2])
 }
 
 pub fn Vm.gen_queue_shift(mut vm: Vm, g: u32) {
-    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
-            let q = if queue.len() >= 3 { queue.slice(3, queue.len()) } else { queue }
-            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue: q }
-        },
-        other => { vm.objs[g.to_u64()].kind = other },
-    }
+    if vm.gen_queue_len(g) == 0 { return }
+    let s = vm.gen_slot(g)
+    vm.gens.data[s].queue.drop_front(3)
 }
 
 /// GenStart: creates the generator object for the current frame and suspends it (start state).
@@ -411,56 +423,50 @@ pub fn Vm.gen_suspend(mut vm: Vm, fi: u64, v: Value, susp: u8) {
     let g = vm.frames[fi].gen.obj_id()
     let start = vm.frames[fi].base.to_u64() - 2
     let s32 = start.to_u32()
-    let seg = vm.stack.slice(start, vm.stack.len())
+    let slot = vm.gen_slot(g)
+    // the vectors of the last suspension are used again
+    let seg = std.mem.take(mut vm.gens.data[slot].stack)
+    seg.clear()
+    for i in start..vm.stack.len() { seg.push(vm.stack[i]) }
     let k = vm.handlers.len()
     while k > 0 && vm.handlers[k - 1].frame.to_u64() >= fi { k -= 1 }
-    let hs: Vec<Handler> = []
+    let hs = std.mem.take(mut vm.gens.data[slot].handlers)
+    hs.clear()
     for j in k..vm.handlers.len() {
         let h = vm.handlers[j]
         hs.push(Handler { frame: 0, pc: h.pc, sp: h.sp - s32, env: h.env })
     }
     vm.handlers.truncate(k)
-    let fr = Frame {
-        func: vm.frames[fi].func, proto: vm.frames[fi].proto, pc: vm.frames[fi].pc, env: vm.frames[fi].env,
-        this_val: vm.frames[fi].this_val, new_target: vm.frames[fi].new_target,
-        base: vm.frames[fi].base - s32, argc: vm.frames[fi].argc, locals: vm.frames[fi].locals - s32,
-        construct: false, entry: true, args_obj: vm.frames[fi].args_obj, gen: vm.frames[fi].gen, realm: vm.frames[fi].realm,
-    }
+    let f = vm.frames[fi]
+    vm.gens.data[slot].frame = Frame { base: f.base - s32, locals: f.locals - s32, construct: false, entry: true, ..f }
+    vm.gens.data[slot].stack = seg
+    vm.gens.data[slot].handlers = hs
+    vm.gens.data[slot].sent = v
+    vm.gens.data[slot].susp = susp
     vm.frames.truncate(fi)
     vm.stack.truncate(start)
-    let old = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
-    match move old {
-        .Generator { state, kind, data, queue, .. } => {
-            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame: fr, stack: seg, handlers: hs, sent: v, data, queue }
-        },
-        other => { vm.objs[g.to_u64()].kind = other },
-    }
 }
 
 /// Reattaches generator `g`'s frame and runs it with completion (mode, v) until it suspends
 /// (returns Empty), returns (its value) or throws.
 pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io } fails { Throw } {
     if vm.depth > vm.max_depth { fail vm.throw_range("Maximum call stack size exceeded") }
-    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
-    let Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } = move k else {
-        fail vm.throw_type("not a generator")
-    }
-    let _ = state
-    let _ = susp
-    let _ = sent
+    let slot = vm.gen_slot(g)
+    if slot == NONE.to_u64() { fail vm.throw_type("not a generator") }
     let start = vm.stack.len()
     let s32 = start.to_u32()
-    for x in stack { vm.stack.push(x) }
+    vm.stack.append_copy(vm.gens.data[slot].stack)
     let fi = vm.frames.len()
-    for h in handlers { vm.handlers.push(Handler { frame: fi.to_u32(), pc: h.pc, sp: h.sp + s32, env: h.env }) }
-    vm.frames.push(Frame {
-        func: frame.func, proto: frame.proto, pc: frame.pc, env: frame.env, this_val: frame.this_val,
-        new_target: frame.new_target, base: frame.base + s32, argc: frame.argc, locals: frame.locals + s32,
-        construct: false, entry: true, args_obj: frame.args_obj, gen: frame.gen, realm: frame.realm,
-    })
+    for h in vm.gens.data[slot].handlers { vm.handlers.push(Handler { frame: fi.to_u32(), pc: h.pc, sp: h.sp + s32, env: h.env }) }
+    let frame = vm.gens.data[slot].frame
+    vm.frames.push(Frame { base: frame.base + s32, locals: frame.locals + s32, ..frame })
     let caller = vm.realm
     vm.enter_realm(frame.realm)
-    vm.objs[g.to_u64()].kind = Kind.Generator { state: GS_EXEC, kind, susp: 0, frame: empty_frame(), stack: [], handlers: [], sent: .Undef, data, queue }
+    vm.gens.data[slot].state = GS_EXEC
+    vm.gens.data[slot].susp = 0
+    vm.gens.data[slot].stack.clear()
+    vm.gens.data[slot].handlers.clear()
+    vm.gens.data[slot].sent = .Undef
     vm.stack.push(v)
     vm.stack.push(.Num(mode.to_f64()))
     vm.depth += 1
@@ -470,11 +476,11 @@ pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io
     vm.stack.truncate(start)
     match r {
         .Ok(x) => {
-            if !(x is .Empty) { vm.set_gen_state(g, GS_DONE) }
+            if !(x is .Empty) { vm.gen_finish(slot) }
             x
         },
         .Err(_) => {
-            vm.set_gen_state(g, GS_DONE)
+            vm.gen_finish(slot)
             fail Throw {}
         },
     }
@@ -593,13 +599,8 @@ pub fn Vm.get_async_iterator(mut vm: Vm, o: Value) -> (Value, Value) needs { Io 
 pub fn Vm.create_async_from_sync(mut vm: Vm, it: Value, next: Value) -> u32 {
     let p = vm.proto_of(I_ASYNC_FROM_SYNC_ITER_PROTO)
     let a = vm.new_gen_obj(GK_ASYNC_FROM_SYNC, p, it)
-    let k = std.mem.replace(mut vm.objs[a.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Generator { state, kind, susp, frame, stack, handlers, data, queue, .. } => {
-            vm.objs[a.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent: next, data, queue }
-        },
-        other => { vm.objs[a.to_u64()].kind = other },
-    }
+    let slot = vm.gen_slot(a)
+    vm.gens.data[slot].sent = next
     a
 }
 
@@ -627,7 +628,8 @@ pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value nee
 }
 
 priv fn Vm.gen_realm(vm: Vm, g: u32) -> u32 {
-    match vm.objs[g.to_u64()].kind { .Generator { frame, .. } => frame.realm, _ => vm.realm }
+    let s = vm.gen_slot(g)
+    if s == NONE.to_u64() { vm.realm } else { vm.gens.data[s].frame.realm }
 }
 
 /// Handles the outcome of running coroutine `g` (async function or async generator).
@@ -968,7 +970,7 @@ priv fn Vm.dynamic_coroutine_fn(mut vm: Vm, prefix: str, base: u64, argc: u64, n
             body = vm.units(s)
         } else {
             if i > 0 { params.push(44) }
-            for c in vm.strs[s.to_u64()].units { params.push(c) }
+            vm.append_str(mut params, s)
         }
     }
     let src: Vec<u16> = utf16_of("($prefix anonymous(")
@@ -992,7 +994,7 @@ priv fn Vm.dynamic_coroutine_fn(mut vm: Vm, prefix: str, base: u64, argc: u64, n
             if r is .Obj(ro) {
                 vm.handles.push(r)
                 let pr = vm.get_prototype_from_ctor(nt, slot)?
-                vm.objs[ro.to_u64()].proto = pr
+                vm.change_proto(ro, pr)
             }
         }
     }
@@ -1004,7 +1006,7 @@ priv fn Vm.dynamic_coroutine_fn(mut vm: Vm, prefix: str, base: u64, argc: u64, n
 priv fn Vm.make_fn_ctor(mut vm: Vm, name: str, id: u32, fn_proto: u32) -> u32 {
     let c = vm.native_fn(name, 1, id, true)
     let fctor = vm.intr[I_FUNCTION]
-    if fctor != NONE { vm.objs[c.to_u64()].proto = .Obj(fctor) }
+    if fctor != NONE { vm.change_proto(c, .Obj(fctor)) }
     vm.put(c, .Atom(A_PROTOTYPE), .Obj(fn_proto), 0)
     vm.put(fn_proto, .Atom(A_CONSTRUCTOR), .Obj(c), F_CONFIGURABLE)
     c

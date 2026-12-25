@@ -1,0 +1,164 @@
+/// Strings: UTF-16 code units in `vm.strs`, atoms for property names, and appending.
+///
+/// `s += t` in a loop must not copy all of `s` each time. A long result of `+` puts its units in a
+/// buffer of `vm.str_bufs`, and adding to a string that reaches to the end of its buffer appends
+/// there: the old string stays the first part of the same buffer. Whoever reads a string sees
+/// a plain view of units either way (`vm.chars`), so nothing ever has to be put together later.
+namespace bode
+
+/// Results of `+` with at least this many units on the left go into a shared buffer.
+const SHARE_FROM: u64 = 64
+/// Longest string, as in V8.
+pub const MAX_STRING: u64 = 536870888
+
+pub struct StrBuf {
+    units: Vec<u16>
+    /// Length of the longest living string in it, counted by the collector.
+    live: u32
+}
+
+pub fn Vm.intern(mut vm: Vm, units: Vec<u16>) -> u32 {
+    if vm.atoms.get_view(units) is .Some(id) { return id.to_owned() }
+    let id = vm.strs.len().to_u32()
+    vm.strs.push(JsStr { own: units.clone(), len: units.len().to_u32(), buf: NONE, mark: false, atom: true, free: false })
+    vm.atoms.insert(units.clone(), id)
+    id
+}
+
+pub fn Vm.intern_str(mut vm: Vm, s: str) -> u32 { vm.intern(utf16_of(s)) }
+
+/// Allocates a (non-atom) string value.
+pub fn Vm.new_str(mut vm: Vm, move units: Vec<u16>) -> Value {
+    if units.len() == 0 { return .Str(A_EMPTY) }
+    if units.len() == 1 && units[0] < 128 {
+        // single ASCII characters are interned (cheap and common)
+        return .Str(vm.intern(units))
+    }
+    // long strings count for more, so that building them triggers collection by size
+    vm.allocs += units.len() / 128
+    let len = units.len().to_u32()
+    vm.add_str(JsStr { own: units, len, buf: NONE, mark: false, atom: false, free: false })
+}
+
+priv fn Vm.add_str(mut vm: Vm, move s: JsStr) -> Value {
+    vm.allocs += 1
+    if vm.free_strs.try_pop() is .Some(i) {
+        vm.strs[i.to_u64()] = s
+        return .Str(i)
+    }
+    vm.strs.push(s)
+    .Str((vm.strs.len() - 1).to_u32())
+}
+
+pub fn Vm.str_value(mut vm: Vm, s: str) -> Value { vm.new_str(utf16_of(s)) }
+
+pub fn Vm.str_len(vm: Vm, s: u32) -> u64 { vm.strs[s.to_u64()].len.to_u64() }
+
+/// Copy of a string's code units.
+pub fn Vm.units(vm: Vm, s: u32) -> Vec<u16> { vm.chars(s).to_vec() }
+
+pub fn Vm.str_to_utf8(vm: Vm, s: u32) -> str { utf8_of(vm.chars(s)) }
+
+pub fn Vm.str_eq(vm: Vm, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = vm.chars(a)
+    let y = vm.chars(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if x[i] != y[i] { return false } }
+    true
+}
+
+pub fn Vm.str_eq_atom(vm: Vm, a: u32, atom: u32) -> bool { vm.str_eq(a, atom) }
+
+/// Atom id for string value `s` (interning it if needed).
+pub fn Vm.atom_of(mut vm: Vm, s: u32) -> u32 {
+    if vm.strs[s.to_u64()].atom { return s }
+    let u = vm.units(s)
+    vm.intern(u)
+}
+
+/// The code units of a string.
+@inline
+pub fn Vm.chars(vm: Vm, s: u32) -> [u16] {
+    let i = s.to_u64()
+    if vm.strs[i].buf == NONE { return vm.strs[i].own.view_of() }
+    vm.str_bufs[vm.strs[i].buf.to_u64()].units.view_of()[0..vm.strs[i].len.to_u64()]
+}
+
+pub fn append_units(mut out: Vec<u16>, more: [u16]) {
+    out.reserve(more.len())
+    for c in more { out.push(c) }
+}
+
+/// Adds the code units of `s` to `out`.
+pub fn Vm.append_str(vm: Vm, mut out: Vec<u16>, s: u32) {
+    if vm.strs[s.to_u64()].buf == NONE { out.append_copy(vm.strs[s.to_u64()].own) } else { append_units(mut out, vm.chars(s)) }
+}
+
+/// The two strings after each other.
+pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Value needs { Io } fails { Throw } {
+    let la = vm.str_len(a)
+    let lb = vm.str_len(b)
+    if la == 0 { return .Str(b) }
+    if lb == 0 { return .Str(a) }
+    if la + lb > MAX_STRING { fail vm.throw_range("Invalid string length") }
+    if la < SHARE_FROM {
+        let u: Vec<u16> = Vec.with_capacity(la + lb)
+        vm.append_str(mut u, a)
+        vm.append_str(mut u, b)
+        return vm.new_str(move u)
+    }
+    let buf = vm.strs[a.to_u64()].buf
+    if buf == NONE || vm.str_bufs[buf.to_u64()].units.len() != la {
+        // room for more comes with the next append: most sums are not added to
+        let u: Vec<u16> = Vec.with_capacity(la + lb)
+        vm.append_str(mut u, a)
+        vm.allocs += la / 128
+        buf = vm.new_str_buf(move u)
+    }
+    if vm.strs[b.to_u64()].buf == NONE {
+        vm.str_bufs[buf.to_u64()].units.append_copy(vm.strs[b.to_u64()].own)
+    } else {
+        // possibly the same buffer
+        let more = vm.units(b)
+        vm.str_bufs[buf.to_u64()].units.append_copy(more)
+    }
+    vm.allocs += lb / 128
+    vm.add_str(JsStr { own: [], len: (la + lb).to_u32(), buf, mark: false, atom: false, free: false })
+}
+
+priv fn Vm.new_str_buf(mut vm: Vm, move units: Vec<u16>) -> u32 {
+    if vm.free_str_bufs.try_pop() is .Some(i) {
+        vm.str_bufs[i.to_u64()] = StrBuf { units, live: 0 }
+        return i
+    }
+    vm.str_bufs.push(StrBuf { units, live: 0 })
+    (vm.str_bufs.len() - 1).to_u32()
+}
+
+/// Frees the strings that were not marked (atoms are permanent) and the buffers without strings.
+pub fn Vm.sweep_strs(mut vm: Vm) {
+    for i in 0..vm.strs.len() {
+        if vm.strs[i].mark {
+            vm.strs[i].mark = false
+            let b = vm.strs[i].buf
+            if b != NONE {
+                if vm.strs[i].len > vm.str_bufs[b.to_u64()].live { vm.str_bufs[b.to_u64()].live = vm.strs[i].len }
+            }
+        } else if !vm.strs[i].atom && !vm.strs[i].free {
+            vm.strs[i] = JsStr { own: [], len: 0, buf: NONE, mark: false, atom: false, free: true }
+            vm.free_strs.push(i.to_u32())
+        }
+    }
+    for i in 0..vm.str_bufs.len() {
+        let live = vm.str_bufs[i].live.to_u64()
+        if live > 0 {
+            // what only dead strings had is appended over
+            vm.str_bufs[i].units.truncate(live)
+            vm.str_bufs[i].live = 0
+        } else if vm.str_bufs[i].units.len() > 0 {
+            vm.str_bufs[i].units = []
+            vm.free_str_bufs.push(i.to_u32())
+        }
+    }
+}

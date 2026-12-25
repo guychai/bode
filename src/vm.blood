@@ -155,6 +155,7 @@ pub const I_ARRAY_VALUES: u64 = 94
 pub const I_ARRAY_ITER_NEXT: u64 = 95
 pub const I_COUNT: u64 = 96
 
+@derive(Copy)
 pub struct Frame {
     /// The closure being run (Obj) or Undef for top-level code.
     func: Value
@@ -173,10 +174,11 @@ pub struct Frame {
     construct: bool
     /// Returning from this frame leaves the interpreter loop.
     entry: bool
-    args_obj: Value
     /// Generator object running this frame (Undef otherwise).
     gen: Value
     realm: u32
+    /// Where the function's instructions start in `vm.code`.
+    code: u32
 }
 
 @derive(Copy)
@@ -211,10 +213,32 @@ pub struct Vm {
     free_objs: Vec<u32>
     strs: Vec<JsStr>
     free_strs: Vec<u32>
+    /// Buffers shared by strings that were made by appending (strings.blood).
+    str_bufs: Vec<StrBuf>
+    free_str_bufs: Vec<u32>
     atoms: Map<Vec<u16>, u32>
     syms: Vec<Sym>
     sym_registry: Map<u32, u32>
     protos: Vec<FuncProto>
+    /// Library functions still to be compiled (defer.blood).
+    library: Vec<LibraryUnit>
+    /// WeakRefs and weak collections found alive by the collector.
+    weak_holders: Vec<u32>
+    /// The instructions of all functions, one after the other (`FuncProto.code_at`).
+    code: Vec<Op>
+    /// What fused instructions in `code` replaced, in order (fuse.blood).
+    fused: Vec<Fused>
+    /// The same for those of fuse_prop, by place.
+    joined: Map<u32, Op>
+    /// Shapes and inline caches (shape.blood).
+    shapes: Shapes
+    ics: Vec<Ic>
+    epoch: u32
+    /// protos_index_free was true for objects with this prototype at that epoch.
+    index_free_proto: u32
+    index_free_epoch: u32
+    /// Result of the interpreter loop that ends (exec_op).
+    result: Value
     scripts: Vec<Script>
     stack: Vec<Value>
     frames: Vec<Frame>
@@ -269,6 +293,10 @@ pub struct Vm {
     text: TextTables
     /// ArrayBuffer bytes (b_buffer.blood).
     bufs: BufHeap
+    /// Entries of Map and Set objects (b_collections.blood).
+    maps: MapHeap
+    /// Suspended coroutines (generator.blood).
+    gens: GenHeap
     /// Pending Atomics.waitAsync calls (b_atomics.blood).
     waiters: Vec<Waiter>
     /// Module records, import cells and script referrers (module.blood).
@@ -280,13 +308,13 @@ pub struct Vm {
 
 pub fn Vm.new() -> Vm {
     let vm = Vm {
-        objs: [], free_objs: [], strs: [], free_strs: [], atoms: Map.new(), syms: [],
-        sym_registry: Map.new(), protos: [], scripts: [], stack: Vec.with_capacity(1024), frames: [],
+        objs: [], free_objs: [], strs: [], free_strs: [], str_bufs: [], free_str_bufs: [], atoms: Map.new(), syms: [],
+        sym_registry: Map.new(), protos: [], library: [], weak_holders: [], code: [], fused: [], joined: Map.new(), shapes: Shapes {}, ics: [], epoch: 1, index_free_proto: NONE, index_free_epoch: 0, result: .Undef, scripts: [], stack: Vec.with_capacity(1024), frames: [],
         handlers: [], handles: [], exc: .Undef, realm: 0, realms: [Realm {}], deadline: 0.0, ticks: 0, terminating: false, sigint: -1, global: 0, global_lex_names: Map.new(),
         global_lex: [], global_lex_const: [], intr: [], allocs: 0, gc_threshold: 200000, heap_limit: 0, heap_full: false, jobs: [], job_floor: 0, natives: [],
         templates: Map.new(), depth: 0, max_depth: 400, out: std.bytes.Bytes.new(), exit_code: 0,
         template_count: 0, bigints: BigHeap.new(), rng: 0x9E3779B97F4A7C15, rx: RxState.new(), text: TextTables {},
-        lang: LangTables {}, bufs: BufHeap.new(), waiters: [],
+        lang: LangTables {}, bufs: BufHeap.new(), maps: MapHeap {}, gens: GenHeap {}, waiters: [],
         mods: ModState.new(), node: NodeState {},
     }
     for a in atom_names() { let _ = vm.intern_str(a) }
@@ -299,61 +327,6 @@ pub fn Vm.new() -> Vm {
 }
 
 // ---------------------------------------------------------------- strings & atoms
-
-pub fn Vm.intern(mut vm: Vm, move units: Vec<u16>) -> u32 {
-    if vm.atoms.get_view(units) is .Some(id) { return id.to_owned() }
-    let id = vm.strs.len().to_u32()
-    vm.strs.push(JsStr { units: units.clone(), mark: false, atom: true, free: false })
-    vm.atoms.insert(move units, id)
-    id
-}
-
-pub fn Vm.intern_str(mut vm: Vm, s: str) -> u32 { vm.intern(utf16_of(s)) }
-
-/// Allocates a (non-atom) string value.
-pub fn Vm.new_str(mut vm: Vm, move units: Vec<u16>) -> Value {
-    if units.len() == 0 { return .Str(A_EMPTY) }
-    if units.len() == 1 && units[0] < 128 {
-        // single ASCII characters are interned (cheap and common)
-        return .Str(vm.intern(move units))
-    }
-    // long strings count for more, so that building them triggers collection by size
-    vm.allocs += 1 + units.len() / 128
-    if vm.free_strs.len() > 0 {
-        let i = vm.free_strs.pop() ?? 0
-        vm.strs[i.to_u64()] = JsStr { units, mark: false, atom: false, free: false }
-        return .Str(i)
-    }
-    vm.strs.push(JsStr { units, mark: false, atom: false, free: false })
-    .Str((vm.strs.len() - 1).to_u32())
-}
-
-pub fn Vm.str_value(mut vm: Vm, s: str) -> Value { vm.new_str(utf16_of(s)) }
-
-pub fn Vm.str_len(vm: Vm, s: u32) -> u64 { vm.strs[s.to_u64()].units.len() }
-
-/// Copy of a string's code units.
-pub fn Vm.units(vm: Vm, s: u32) -> Vec<u16> { vm.strs[s.to_u64()].units.clone() }
-
-pub fn Vm.str_to_utf8(vm: Vm, s: u32) -> str { utf8_of(vm.strs[s.to_u64()].units.view_of()) }
-
-pub fn Vm.str_eq(vm: Vm, a: u32, b: u32) -> bool {
-    if a == b { return true }
-    let x = vm.strs[a.to_u64()].units.view_of()
-    let y = vm.strs[b.to_u64()].units.view_of()
-    if x.len() != y.len() { return false }
-    for i in 0..x.len() { if x[i] != y[i] { return false } }
-    true
-}
-
-pub fn Vm.str_eq_atom(vm: Vm, a: u32, atom: u32) -> bool { vm.str_eq(a, atom) }
-
-/// Atom id for string value `s` (interning it if needed).
-pub fn Vm.atom_of(mut vm: Vm, s: u32) -> u32 {
-    if vm.strs[s.to_u64()].atom { return s }
-    let u = vm.units(s)
-    vm.intern(move u)
-}
 
 /// Canonical array index of a string (`"0"`..`"4294967294"`), or NONE.
 pub fn units_array_index(u: [u16]) -> u32 {
@@ -371,13 +344,13 @@ pub fn units_array_index(u: [u16]) -> u32 {
 
 /// Property key for a string value.
 pub fn Vm.key_of_str(mut vm: Vm, s: u32) -> PropKey {
-    let idx = units_array_index(vm.strs[s.to_u64()].units.view_of())
+    let idx = units_array_index(vm.chars(s))
     if idx != NONE { return .Idx(idx) }
     .Atom(vm.atom_of(s))
 }
 
 pub fn Vm.key_of_atom(vm: Vm, a: u32) -> PropKey {
-    let idx = units_array_index(vm.strs[a.to_u64()].units.view_of())
+    let idx = units_array_index(vm.chars(a))
     if idx != NONE { return .Idx(idx) }
     .Atom(a)
 }
@@ -412,8 +385,13 @@ pub fn Vm.new_symbol(mut vm: Vm, desc: Value) -> Value {
 // ---------------------------------------------------------------- objects
 
 pub fn Vm.alloc(mut vm: Vm, move kind: Kind, proto: Value, class: u8) -> u32 {
+    vm.alloc_with(move kind, proto, class, [])
+}
+
+/// Allocates an object with its list of values (array elements, scope slots, ...).
+pub fn Vm.alloc_with(mut vm: Vm, move kind: Kind, proto: Value, class: u8, move elems: Vec<Value>) -> u32 {
     vm.allocs += 1
-    let o = Obj { kind, proto, props: [], index: Map.new(), extensible: true, mark: false, class }
+    let o = Obj { kind, proto, props: [], elems, index: [], shape: NO_SHAPE, extensible: true, mark: false, watched: false, class }
     if vm.free_objs.len() > 0 {
         let i = vm.free_objs.pop() ?? 0
         vm.objs[i.to_u64()] = o
@@ -429,14 +407,21 @@ pub fn Vm.proto_of(vm: Vm, slot: u64) -> Value {
 }
 
 pub fn Vm.new_object(mut vm: Vm) -> u32 {
-    let p = vm.proto_of(I_OBJECT_PROTO)
-    vm.alloc(Kind.Ordinary, p, CLASS_OBJECT)
+    vm.new_plain(vm.proto_of(I_OBJECT_PROTO))
+}
+
+/// An ordinary object that is about to get properties: its shape is known from the start.
+pub fn Vm.new_plain(mut vm: Vm, proto: Value) -> u32 {
+    let shape = vm.root_shape(proto, 0)
+    let o = vm.alloc(Kind.Ordinary, proto, CLASS_OBJECT)
+    vm.objs[o.to_u64()].shape = shape
+    o
 }
 
 pub fn Vm.new_array(mut vm: Vm, move elems: Vec<Value>) -> u32 {
     let p = vm.proto_of(I_ARRAY_PROTO)
     let len = elems.len().to_u32()
-    vm.alloc(Kind.Array { elems, len, len_writable: true }, p, CLASS_ARRAY)
+    vm.alloc_with(Kind.Array { len, len_writable: true }, p, CLASS_ARRAY, move elems)
 }
 
 pub fn Vm.is_array(vm: Vm, o: u32) -> bool { vm.objs[o.to_u64()].kind is .Array { .. } }
@@ -465,17 +450,40 @@ pub fn Vm.is_constructor(vm: Vm, v: Value) -> bool {
     }
 }
 
+/// Objects with more properties than this keep a hash table of them.
+pub const PROPS_LINEAR: u64 = 12
+
+@overflow(wrap)
+@inline
+priv fn key_hash(k: PropKey) -> u64 {
+    let x: u64 = match k { .Atom(a) => a.to_u64(), .Sym(s) => s.to_u64() + 0x40000000, .Idx(i) => i.to_u64() + 0x9E3779B9 }
+    let h = x * 0x9E3779B97F4A7C15
+    h ^ (h >> 32)
+}
+
 /// Index of an own property in `props`, or NONE.
 pub fn Vm.find_prop(vm: Vm, o: u32, key: PropKey) -> u32 {
     let obj = vm.objs[o.to_u64()]
     let n = obj.props.len()
-    if n > 12 {
-        return obj.index.lookup(key) ?? NONE
-    }
-    for i in 0..n {
-        if obj.props[i].key == key { return i.to_u32() }
+    if n > PROPS_LINEAR { return vm.find_indexed(o, key) }
+    match key {
+        .Atom(a) => { for i in 0..n { if obj.props[i].key is .Atom(b) { if a == b { return i.to_u32() } } } },
+        .Sym(a) => { for i in 0..n { if obj.props[i].key is .Sym(b) { if a == b { return i.to_u32() } } } },
+        .Idx(a) => { for i in 0..n { if obj.props[i].key is .Idx(b) { if a == b { return i.to_u32() } } } },
     }
     NONE
+}
+
+priv fn Vm.find_indexed(vm: Vm, o: u32, key: PropKey) -> u32 {
+    let obj = vm.objs[o.to_u64()]
+    let mask = obj.index.len() - 1
+    let i = key_hash(key) & mask
+    loop {
+        let at = obj.index[i]
+        if at == NONE { return NONE }
+        if obj.props[at.to_u64()].key == key { return at }
+        i = (i + 1) & mask
+    }
 }
 
 /// Appends a property (caller ensures it is absent).
@@ -483,29 +491,49 @@ pub fn Vm.push_prop(mut vm: Vm, o: u32, p: Prop) {
     let oi = o.to_u64()
     vm.objs[oi].props.push(p)
     let n = vm.objs[oi].props.len()
-    if n == 13 {
-        // build the index
-        for i in 0..n {
-            let k = vm.objs[oi].props[i].key
-            vm.objs[oi].index.insert(k, i.to_u32())
-        }
-    } else if n > 13 {
-        vm.objs[oi].index.insert(p.key, (n - 1).to_u32())
+    if vm.objs[oi].shape > DICT_SHAPE {
+        let s = if n > SHAPE_PROPS { DICT_SHAPE } else { vm.next_shape(vm.objs[oi].shape, p.key, p.flags) }
+        vm.objs[oi].shape = s
     }
+    if vm.objs[oi].watched { vm.epoch = vm.epoch.wrapping_add(1) }
+    if n <= PROPS_LINEAR { return }
+    if n * 2 > vm.objs[oi].index.len() { vm.build_index(o); return }
+    let mask = vm.objs[oi].index.len() - 1
+    let i = key_hash(p.key) & mask
+    while vm.objs[oi].index[i] != NONE { i = (i + 1) & mask }
+    vm.objs[oi].index[i] = (n - 1).to_u32()
+}
+
+/// Makes the hash table of an object's properties, with room for as many again.
+priv fn Vm.build_index(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let n = vm.objs[oi].props.len()
+    let cap: u64 = 32
+    while cap < n * 4 { cap = cap * 2 }
+    let index: Vec<u32> = Vec.filled(cap, NONE)
+    for j in 0..n {
+        let i = key_hash(vm.objs[oi].props[j].key) & (cap - 1)
+        while index[i] != NONE { i = (i + 1) & (cap - 1) }
+        index[i] = j.to_u32()
+    }
+    vm.objs[oi].index = index
 }
 
 /// Removes property at index `i`, keeping insertion order.
 pub fn Vm.remove_prop(mut vm: Vm, o: u32, i: u32) {
     let oi = o.to_u64()
     let _ = try vm.objs[oi].props.remove(i.to_u64())
-    let n = vm.objs[oi].props.len()
-    vm.objs[oi].index.clear()
-    if n > 12 {
-        for j in 0..n {
-            let k = vm.objs[oi].props[j].key
-            vm.objs[oi].index.insert(k, j.to_u32())
-        }
-    }
+    vm.reshaped(o)
+    // deleted keys mark a dictionary
+    vm.objs[oi].shape = DICT_SHAPE
+    if vm.objs[oi].props.len() > PROPS_LINEAR { vm.build_index(o) } else { vm.objs[oi].index = [] }
+}
+
+/// Overwrites the property at place `i` with another one of the same key.
+priv fn Vm.replace_prop_at(mut vm: Vm, o: u32, i: u32, p: Prop) {
+    let changed = vm.objs[o.to_u64()].props[i.to_u64()].flags != p.flags
+    vm.objs[o.to_u64()].props[i.to_u64()] = p
+    if changed { vm.reshaped(o) }
 }
 
 /// Defines/overwrites a data property directly (no checks). For builtin setup and literals.
@@ -515,10 +543,10 @@ pub fn Vm.put(mut vm: Vm, o: u32, key: PropKey, v: Value, flags: u8) {
     }
     let pi = vm.find_prop(o, key)
     if pi != NONE {
-        vm.objs[o.to_u64()].props[pi.to_u64()] = Prop { key, value: v, setter: .Undef, flags }
+        vm.replace_prop_at(o, pi, Prop { key, value: v, setter: NONE, flags })
         return
     }
-    vm.push_prop(o, Prop { key, value: v, setter: .Undef, flags })
+    vm.push_prop(o, Prop { key, value: v, setter: NONE, flags })
 }
 
 pub fn Vm.put_atom(mut vm: Vm, o: u32, a: u32, v: Value, flags: u8) {
@@ -528,9 +556,9 @@ pub fn Vm.put_atom(mut vm: Vm, o: u32, a: u32, v: Value, flags: u8) {
 
 pub fn Vm.put_accessor(mut vm: Vm, o: u32, key: PropKey, getter: Value, setter: Value, flags: u8) {
     let pi = vm.find_prop(o, key)
-    let p = Prop { key, value: getter, setter, flags: flags | F_ACCESSOR }
+    let p = Prop { key, value: getter, setter: setter.obj_id(), flags: flags | F_ACCESSOR }
     if pi != NONE {
-        vm.objs[o.to_u64()].props[pi.to_u64()] = p
+        vm.replace_prop_at(o, pi, p)
         return
     }
     vm.push_prop(o, p)
@@ -541,12 +569,12 @@ pub fn Vm.put_accessor(mut vm: Vm, o: u32, key: PropKey, getter: Value, setter: 
 pub fn Vm.put_elem_fast(mut vm: Vm, o: u32, i: u32, v: Value, flags: u8) -> bool {
     let oi = o.to_u64()
     if flags != F_DEFAULT { return false }
-    let .Array { elems, len, len_writable } = vm.objs[oi].kind else { return false }
-    let n = elems.len()
+    let .Array { len, len_writable } = vm.objs[oi].kind else { return false }
+    let n = vm.objs[oi].elems.len()
     let idx = i.to_u64()
     if idx < n {
         // an existing sparse prop with the same index would shadow; dense wins only if none
-        if vm.objs[oi].props.len() > 0 && elems[idx] is .Empty {
+        if vm.objs[oi].props.len() > 0 && vm.objs[oi].elems[idx] is .Empty {
             if vm.find_prop(o, .Idx(i)) != NONE { return false }
         }
         vm.set_dense(o, idx, v)
@@ -566,29 +594,19 @@ pub fn Vm.put_elem_fast(mut vm: Vm, o: u32, i: u32, v: Value, flags: u8) -> bool
 }
 
 priv fn Vm.set_dense(mut vm: Vm, o: u32, idx: u64, v: Value) {
-    if vm.objs[o.to_u64()].kind is .Array { .. } {
-        let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-        let Kind.Array { elems, len, len_writable } = move k else { return }
-        let e = elems
-        e[idx] = v
-        let l = len
-        if idx + 1 > l.to_u64() { l = (idx + 1).to_u32() }
-        vm.objs[o.to_u64()].kind = Kind.Array { elems: e, len: l, len_writable }
+    let oi = o.to_u64()
+    if vm.objs[oi].kind is .Array { len, len_writable } {
+        vm.objs[oi].elems[idx] = v
+        if idx + 1 > len.to_u64() { vm.objs[oi].kind = Kind.Array { len: (idx + 1).to_u32(), len_writable } }
     }
 }
 
 /// Grows dense storage to `n` elements (filling with holes).
 pub fn Vm.grow_dense(mut vm: Vm, o: u32, n: u64) {
-    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Array { elems, len, len_writable } => {
-            let e = elems
-            while e.len() < n { e.push(.Empty) }
-            let l = len
-            if n > l.to_u64() { l = n.to_u32() }
-            vm.objs[o.to_u64()].kind = Kind.Array { elems: e, len: l, len_writable }
-        },
-        other => { vm.objs[o.to_u64()].kind = other },
+    let oi = o.to_u64()
+    if vm.objs[oi].kind is .Array { len, len_writable } {
+        while vm.objs[oi].elems.len() < n { vm.objs[oi].elems.push(.Empty) }
+        if n > len.to_u64() { vm.objs[oi].kind = Kind.Array { len: n.to_u32(), len_writable } }
     }
 }
 
@@ -601,22 +619,11 @@ pub fn Vm.shift_elems(mut vm: Vm, o: u32, n: u64, at: u64, del: u64, ins: u64) -
     if vm.dense_len(o) != n || vm.array_len(o).to_u64() != n || !vm.array_len_writable(o) || !vm.protos_index_free(o) { return false }
     let after = n - del + ins
     if after > 4294967295 { return false }
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    let Kind.Array { elems, len_writable, .. } = move k else { return false }
-    let e = elems
-    if ins < del {
-        let gap = del - ins
-        let i = at + del
-        while i < n { e[i - gap] = e[i]; i += 1 }
-        e.truncate(after)
-    } else if ins > del {
-        let gap = ins - del
-        for _ in 0..gap { e.push(.Empty) }
-        let i = n
-        while i > at + del { i -= 1; e[i + gap] = e[i] }
-    }
-    for j in at..at + ins { e[j] = .Empty }
-    vm.objs[oi].kind = Kind.Array { elems: e, len: after.to_u32(), len_writable }
+    if ins > del { for _ in 0..ins - del { vm.objs[oi].elems.push(.Empty) } }
+    if ins != del && at + del < n { vm.objs[oi].elems.copy_within(at + ins, at + del, n - at - del) }
+    if ins < del { vm.objs[oi].elems.truncate(after) }
+    for j in at..at + ins { vm.objs[oi].elems[j] = .Empty }
+    vm.objs[oi].kind = Kind.Array { len: after.to_u32(), len_writable: true }
     true
 }
 
@@ -628,78 +635,59 @@ pub fn Vm.array_len(vm: Vm, o: u32) -> u32 {
 }
 
 /// Dense element (Empty for holes or out of range).
+@inline
 pub fn Vm.dense_get(vm: Vm, o: u32, i: u64) -> Value {
-    match vm.objs[o.to_u64()].kind {
-        .Array { elems, .. } => if i < elems.len() { elems[i] } else { .Empty },
-        _ => .Empty,
-    }
+    let oi = o.to_u64()
+    if vm.objs[oi].kind is .Array { .. } && i < vm.objs[oi].elems.len() { vm.objs[oi].elems[i] } else { .Empty }
 }
 
+@inline
 pub fn Vm.dense_len(vm: Vm, o: u32) -> u64 {
-    match vm.objs[o.to_u64()].kind {
-        .Array { elems, .. } => elems.len(),
-        _ => 0,
-    }
+    if vm.objs[o.to_u64()].kind is .Array { .. } { vm.objs[o.to_u64()].elems.len() } else { 0 }
+}
+
+/// Overwrites element `i` of an array whose dense storage reaches that far.
+pub fn Vm.dense_set(mut vm: Vm, o: u32, i: u64, v: Value) {
+    if i < vm.dense_len(o) { vm.objs[o.to_u64()].elems[i] = v }
 }
 
 /// Appends to an array's dense storage (array literals).
 pub fn Vm.array_push(mut vm: Vm, o: u32, v: Value) {
-    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Array { elems, len, len_writable } => {
-            let e = elems
-            // fill any trailing holes recorded only in len
-            while e.len() < len.to_u64() { e.push(.Empty) }
-            e.push(v)
-            let l = e.len().to_u32()
-            vm.objs[o.to_u64()].kind = Kind.Array { elems: e, len: l, len_writable }
-        },
-        other => { vm.objs[o.to_u64()].kind = other },
+    let oi = o.to_u64()
+    if vm.objs[oi].kind is .Array { len, len_writable } {
+        // fill any trailing holes recorded only in len
+        while vm.objs[oi].elems.len() < len.to_u64() { vm.objs[oi].elems.push(.Empty) }
+        vm.objs[oi].elems.push(v)
+        vm.objs[oi].kind = Kind.Array { len: vm.objs[oi].elems.len().to_u32(), len_writable }
     }
+}
+
+priv fn Vm.set_array_state(mut vm: Vm, o: u32, len: u32, len_writable: bool) {
+    if vm.is_array(o) { vm.objs[o.to_u64()].kind = Kind.Array { len, len_writable } }
 }
 
 /// Sets array length field (no element deletion).
 pub fn Vm.set_array_len_raw(mut vm: Vm, o: u32, n: u32) {
-    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Array { elems, len, len_writable } => {
-            let e = elems
-            let _ = len
-            if e.len() > n.to_u64() { e.truncate(n.to_u64()) }
-            vm.objs[o.to_u64()].kind = Kind.Array { elems: e, len: n, len_writable }
-        },
-        other => { vm.objs[o.to_u64()].kind = other },
-    }
+    if vm.dense_len(o) > n.to_u64() { vm.objs[o.to_u64()].elems.truncate(n.to_u64()) }
+    vm.set_array_state(o, n, vm.array_len_writable(o))
 }
 
 pub fn Vm.array_len_writable(vm: Vm, o: u32) -> bool {
     match vm.objs[o.to_u64()].kind { .Array { len_writable, .. } => len_writable, _ => true }
 }
 
-pub fn Vm.set_array_len_writable(mut vm: Vm, o: u32, w: bool) {
-    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Array { elems, len, .. } => { vm.objs[o.to_u64()].kind = Kind.Array { elems, len, len_writable: w } },
-        other => { vm.objs[o.to_u64()].kind = other },
-    }
-}
+pub fn Vm.set_array_len_writable(mut vm: Vm, o: u32, w: bool) { vm.set_array_state(o, vm.array_len(o), w) }
 
 /// Moves all dense elements into `props` (needed before giving an element non-default flags).
 pub fn Vm.array_make_sparse(mut vm: Vm, o: u32) {
-    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Array { elems, len, len_writable } => {
-            let n = elems.len()
-            vm.objs[o.to_u64()].kind = Kind.Array { elems: [], len, len_writable }
-            // existing sparse props must stay sorted by key order at enumeration; own_keys sorts.
-            for i in 0..n {
-                let v = elems[i]
-                if !(v is .Empty) {
-                    vm.push_prop(o, Prop { key: .Idx(i.to_u32()), value: v, setter: .Undef, flags: F_DEFAULT })
-                }
-            }
-        },
-        other => { vm.objs[o.to_u64()].kind = other },
+    if !vm.is_array(o) { return }
+    let elems = std.mem.take(mut vm.objs[o.to_u64()].elems)
+    // existing sparse props must stay sorted by key order at enumeration; own_keys sorts.
+    for i in 0..elems.len() {
+        let v = elems[i]
+        if !(v is .Empty) {
+            vm.push_prop(o, Prop { key: .Idx(i.to_u32()), value: v, setter: NONE, flags: F_DEFAULT })
+        }
     }
 }
 
@@ -725,7 +713,7 @@ pub fn Desc.is_data(d: Desc) -> bool { d.has_value || d.has_writable }
 
 pub fn desc_of_prop(p: Prop) -> Desc {
     if p.flags & F_ACCESSOR != 0 {
-        Desc { get: p.value, set: p.setter, enumerable: p.flags & F_ENUMERABLE != 0,
+        Desc { get: p.value, set: obj_or_undef(p.setter), enumerable: p.flags & F_ENUMERABLE != 0,
                configurable: p.flags & F_CONFIGURABLE != 0, has_get: true, has_set: true,
                has_enumerable: true, has_configurable: true }
     } else {
@@ -746,10 +734,10 @@ pub fn Vm.get_own_desc(mut vm: Vm, o: u32, key: PropKey) -> Option<Desc> {
     let oi = o.to_u64()
     match vm.objs[oi].kind {
         .MappedArgs { .. } => vm.mapped_sync(o),
-        .Array { elems, len, len_writable } => {
+        .Array { len, len_writable } => {
             if key is .Idx(i) {
-                if i.to_u64() < elems.len() {
-                    let v = elems[i.to_u64()]
+                if i.to_u64() < vm.objs[oi].elems.len() {
+                    let v = vm.objs[oi].elems[i.to_u64()]
                     if !(v is .Empty) { return .Some(data_desc(v, F_DEFAULT)) }
                 }
             } else if key == PropKey.Atom(A_LENGTH) {
@@ -761,7 +749,7 @@ pub fn Vm.get_own_desc(mut vm: Vm, o: u32, key: PropKey) -> Option<Desc> {
             if pv is .Str(s) {
                 if key is .Idx(i) {
                     if i.to_u64() < vm.str_len(s) {
-                        let u: Vec<u16> = [vm.strs[s.to_u64()].units[i.to_u64()]]
+                        let u: Vec<u16> = [vm.chars(s)[i.to_u64()]]
                         let c = vm.new_str(move u)
                         return .Some(data_desc(c, F_ENUMERABLE))
                     }
@@ -796,8 +784,8 @@ pub fn Vm.own_keys(mut vm: Vm, o: u32) -> Vec<PropKey> {
         return out
     }
     match vm.objs[oi].kind {
-        .Array { elems, .. } => {
-            for i in 0..elems.len() { if !(elems[i] is .Empty) { idx.push(i.to_u32()) } }
+        .Array { .. } => {
+            for i in 0..vm.objs[oi].elems.len() { if !(vm.objs[oi].elems[i] is .Empty) { idx.push(i.to_u32()) } }
         },
         .Primitive(pv) => {
             if pv is .Str(s) { for i in 0..vm.str_len(s) { idx.push(i.to_u32()) } }
@@ -846,7 +834,7 @@ pub fn Vm.define_own_ordinary(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool
                     if f != F_DEFAULT { vm.array_make_sparse(o) }
                 }
             }
-            vm.push_prop(o, Prop { key, value: d.value, setter: .Undef, flags: f })
+            vm.push_prop(o, Prop { key, value: d.value, setter: NONE, flags: f })
             vm.bump_array_len(o, key)
         }
         return true
@@ -872,12 +860,12 @@ pub fn Vm.define_own_ordinary(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool
     if accessor {
         let g = if d.has_get { d.get } else if c.is_accessor() { c.get } else { Value.Undef }
         let s = if d.has_set { d.set } else if c.is_accessor() { c.set } else { Value.Undef }
-        vm.replace_prop(o, key, Prop { key, value: g, setter: s, flags: base | F_ACCESSOR })
+        vm.replace_prop(o, key, Prop { key, value: g, setter: s.obj_id(), flags: base | F_ACCESSOR })
     } else {
         let v = if d.has_value { d.value } else if c.is_data() { c.value } else { Value.Undef }
         let w = if d.has_writable { d.writable } else if c.is_data() { c.writable } else { false }
         let f = base | (if w { F_WRITABLE } else { 0 })
-        vm.replace_prop(o, key, Prop { key, value: v, setter: .Undef, flags: f })
+        vm.replace_prop(o, key, Prop { key, value: v, setter: NONE, flags: f })
     }
     true
 }
@@ -897,18 +885,14 @@ priv fn Vm.replace_prop(mut vm: Vm, o: u32, key: PropKey, p: Prop) {
         }
     }
     let pi = vm.find_prop(o, key)
-    if pi != NONE { vm.objs[oi].props[pi.to_u64()] = p } else { vm.push_prop(o, p) }
+    if pi != NONE { vm.replace_prop_at(o, pi, p) } else { vm.push_prop(o, p) }
 }
 
 priv fn Vm.bump_array_len(mut vm: Vm, o: u32, key: PropKey) {
     if key is .Idx(i) {
         if vm.objs[o.to_u64()].kind is .Array { len, .. } {
             if i >= len {
-                let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
-                match move k {
-                    .Array { elems, len_writable, .. } => { vm.objs[o.to_u64()].kind = Kind.Array { elems, len: i + 1, len_writable } },
-                    other => { vm.objs[o.to_u64()].kind = other },
-                }
+                vm.set_array_state(o, i + 1, vm.array_len_writable(o))
             }
         }
     }
@@ -1012,10 +996,10 @@ pub fn Vm.delete_prop(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fai
             let i = vm.ta_key_index(key)
             if i != TA_NOT_NUMERIC { return i >= vm.ta_view(o).len }
         },
-        .Array { elems, .. } => {
+        .Array { .. } => {
             if key is .Idx(i) {
-                if i.to_u64() < elems.len() && !(elems[i.to_u64()] is .Empty) {
-                    vm.set_dense(o, i.to_u64(), .Empty)
+                if i.to_u64() < vm.objs[oi].elems.len() && !(vm.objs[oi].elems[i.to_u64()] is .Empty) {
+                    vm.objs[oi].elems[i.to_u64()] = .Empty
                     return true
                 }
             } else if key == PropKey.Atom(A_LENGTH) { return false }
@@ -1059,7 +1043,7 @@ pub fn Vm.set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Io } fails { T
         if vm.objs[w.to_u64()].kind is .Proxy { .. } { break }
         walk = vm.objs[w.to_u64()].proto
     }
-    vm.objs[oi].proto = p
+    vm.change_proto(o, p)
     true
 }
 
@@ -1078,10 +1062,10 @@ pub fn Vm.get_with(mut vm: Vm, o: u32, key: PropKey, receiver: Value) -> Value n
                 if i != TA_NOT_NUMERIC { return vm.ta_get(cur, i) }
             },
             .ModuleNs { .. } => { if !(key is .Sym(_)) { vm.ns_touch(cur, .Some(key))?; return vm.ns_get(cur, key)? } },
-            .Array { elems, len, .. } => {
+            .Array { len, .. } => {
                 if key is .Idx(i) {
-                    if i.to_u64() < elems.len() {
-                        let v = elems[i.to_u64()]
+                    if i.to_u64() < vm.objs[ci].elems.len() {
+                        let v = vm.objs[ci].elems[i.to_u64()]
                         if !(v is .Empty) { return v }
                     }
                 } else if key == PropKey.Atom(A_LENGTH) {
@@ -1134,7 +1118,7 @@ pub fn Vm.get_v(mut vm: Vm, v: Value, key: PropKey) -> Value needs { Io } fails 
         .Str(s) => {
             if key is .Idx(i) {
                 if i.to_u64() < vm.str_len(s) {
-                    let u: Vec<u16> = [vm.strs[s.to_u64()].units[i.to_u64()]]
+                    let u: Vec<u16> = [vm.chars(s)[i.to_u64()]]
                     return vm.new_str(move u)
                 }
             }
@@ -1173,15 +1157,16 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
         if r == o {
             let oi = o.to_u64()
             match vm.objs[oi].kind {
-                .Array { elems, len, len_writable } => {
+                .Array { len, len_writable } => {
                     if key is .Idx(i) {
                         let iu = i.to_u64()
-                        if iu < elems.len() && !(elems[iu] is .Empty) {
-                            vm.set_dense(o, iu, v)
+                        let n = vm.objs[oi].elems.len()
+                        if iu < n && !(vm.objs[oi].elems[iu] is .Empty) {
+                            vm.objs[oi].elems[iu] = v
                             return true
                         }
                         // appending to a plain extensible array whose protos have no index props
-                        if iu == elems.len() && iu == len.to_u64() && len_writable && vm.objs[oi].extensible && vm.objs[oi].props.len() == 0 && vm.protos_index_free(o) {
+                        if iu == n && iu == len.to_u64() && len_writable && vm.objs[oi].extensible && vm.objs[oi].props.len() == 0 && vm.protos_index_free(o) {
                             vm.array_push(o, v)
                             return true
                         }
@@ -1256,19 +1241,34 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
 }
 
 /// True when no object on o's prototype chain has index-keyed properties or is exotic.
-pub fn Vm.protos_index_free(vm: Vm, o: u32) -> bool {
+pub fn Vm.protos_index_free(mut vm: Vm, o: u32) -> bool {
     let cur = vm.objs[o.to_u64()].proto
+    if cur is .Obj(p) {
+        // the answer of last time holds until one of the prototypes changes
+        if vm.index_free_proto == p && vm.index_free_epoch == vm.epoch { return vm.objs[p.to_u64()].elems.len() == 0 }
+    }
+    let first = cur.obj_id()
+    let simple = true
     loop {
-        let .Obj(c) = cur else { return true }
+        let .Obj(c) = cur else { break }
         let ci = c.to_u64()
+        vm.objs[ci].watched = true
         match vm.objs[ci].kind {
             .Ordinary => {},
-            .Array { elems, .. } => { if elems.len() > 0 { return false } },
+            .Array { .. } => {
+                if vm.objs[ci].elems.len() > 0 { return false }
+                if c != first { simple = false }
+            },
             _ => return false,
         }
         for p in vm.objs[ci].props { if p.key is .Idx(_) { return false } }
         cur = vm.objs[ci].proto
     }
+    if simple {
+        vm.index_free_proto = first
+        vm.index_free_epoch = vm.epoch
+    }
+    true
 }
 
 pub fn Vm.set(mut vm: Vm, o: u32, key: PropKey, v: Value) -> bool needs { Io } fails { Throw } {
@@ -1329,7 +1329,7 @@ pub fn Vm.create_data_prop(mut vm: Vm, o: u32, key: PropKey, v: Value) -> bool n
         if vm.objs[o.to_u64()].extensible {
             let pi = vm.find_prop(o, key)
             if pi == NONE {
-                vm.push_prop(o, Prop { key, value: v, setter: .Undef, flags: F_DEFAULT })
+                vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_DEFAULT })
                 return true
             }
         }
@@ -1348,8 +1348,7 @@ pub fn Vm.create_data_prop_or_throw(mut vm: Vm, o: u32, key: PropKey, v: Value) 
 pub fn Vm.set_atom_throw(mut vm: Vm, o: u32, a: u32, v: Value) needs { Io } fails { Throw } {
     let k = vm.key_of_atom(a)
     if !vm.set_with(o, k, v, .Obj(o))? {
-        let kd = vm.key_display(k)
-        fail vm.throw_type("Cannot assign to read only property '$kd'")
+        fail vm.throw_set_failed(.Obj(o), k)
     }
 }
 
@@ -1387,7 +1386,7 @@ pub fn Vm.stack_header(mut vm: Vm, o: u32) -> Value {
     if vm.peek_data(o, .Atom(A_MESSAGE)) is .Str(m) {
         if vm.str_len(m) > 0 {
             if u.len() > 0 { u.push(58); u.push(32) }
-            for c in vm.strs[m.to_u64()].units { u.push(c) }
+            vm.append_str(mut u, m)
         }
     }
     vm.new_str(move u)
@@ -1412,7 +1411,10 @@ pub fn Vm.throw_syntax(mut vm: Vm, msg: str) -> Throw { vm.throw_error(I_SYNTAX_
 /// Own data property value without invoking getters (Undef when absent or an accessor).
 pub fn Vm.own_data(mut vm: Vm, o: u32, name: str) -> Value {
     let a = vm.intern_str(name)
-    let k = vm.key_of_atom(a)
+    vm.own_data_at(o, vm.key_of_atom(a))
+}
+
+pub fn Vm.own_data_at(vm: Vm, o: u32, k: PropKey) -> Value {
     let pi = vm.find_prop(o, k)
     if pi == NONE { return .Undef }
     let p = vm.objs[o.to_u64()].props[pi.to_u64()]

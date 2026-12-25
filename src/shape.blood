@@ -1,0 +1,261 @@
+/// Shapes and inline caches.
+///
+/// A shape number stands for a prototype, a class of exotic behaviour and a list of (key, flags):
+/// two objects with the same shape have the same named properties at the same places in `props`.
+/// `Obj.shape` is NO_SHAPE until an inline cache asks for it, and NO_SHAPE again after a change
+/// other than an added property. Objects used as dictionaries (many keys, or deleted ones) get
+/// DICT_SHAPE and are not cached.
+///
+/// An instruction that reads or writes a named property remembers in `vm.ics` the shape it saw last
+/// and where the property was. A property found on a prototype, or on none, also depends on the
+/// objects passed on the way: these are marked `watched`, and a change of the properties, flags or
+/// prototype of a watched object advances `vm.epoch`, which outdates all such entries. So does a
+/// collection, because object ids are used again.
+///
+/// Whoever changes `props`, `proto` or `extensible` must go through `push_prop`, `remove_prop`,
+/// `put`, `change_proto` or call `reshaped`. Storing into `props[i].value` is free.
+namespace bode
+
+pub const NO_SHAPE: u32 = 0
+pub const DICT_SHAPE: u32 = 1
+/// Shapes of primitive values as receivers: this plus 8 * realm plus a type number.
+pub const PRIM_SHAPE: u32 = 0xFFFF0000
+/// No further shapes are made for objects with more properties than this.
+pub const SHAPE_PROPS: u64 = 128
+const MAX_SHAPES: u32 = 400000
+
+@derive(Copy, Eq, Hash)
+pub struct ShapeStep { from: u32, key: PropKey, flags: u8 }
+
+@derive(Copy)
+priv struct RootEntry { key: u64, shape: u32 }
+
+const RECENT_ROOTS: u64 = 256
+
+@derive(Copy)
+priv struct StepEntry { step: ShapeStep, to: u32 }
+
+const RECENT_STEPS: u64 = 1024
+
+pub struct Shapes {
+    /// The next shape after adding a property.
+    steps: Map<ShapeStep, u32> = Map.new()
+    /// Shapes without properties by prototype and behaviour.
+    roots: Map<u64, u32> = Map.new()
+    last: u32 = DICT_SHAPE
+    /// Steps taken lately, by a mix of their parts.
+    recent_steps: Vec<StepEntry> = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
+    /// Roots looked up lately, by the low bits of the prototype.
+    recent: Vec<RootEntry> = Vec.filled(RECENT_ROOTS, RootEntry { key: 0xFFFFFFFFFFFFFFFF, shape: 0 })
+}
+
+/// `Ic.idx` of a property that no object has, and of an accessor (added to its place).
+pub const IC_ABSENT: u32 = 0xFFFFFFFF
+pub const IC_ACCESSOR: u32 = 0x80000000
+
+/// What an instruction remembers.
+///
+/// Reads: `holder` is the object with the property, NONE for the receiver itself.
+/// Writes: `idx` is the place of the property and `holder` NONE, or `holder` is the shape that the
+/// receiver gets when the property is added.
+/// Global names: `shape` is the realm, `epoch` the number of global lexical names; `holder` is 1 for
+/// one of these.
+@derive(Copy)
+pub struct Ic { shape: u32, holder: u32, idx: u32, epoch: u32 }
+
+/// Matches no object.
+pub const EMPTY_IC: Ic = Ic { shape: NONE, holder: NONE, idx: IC_ABSENT, epoch: 0 }
+
+/// Whether and how named properties of a kind are special: NONE for objects that are never cached.
+priv fn kind_class(k: Kind) -> u32 {
+    match k {
+        .Array { .. } => 1,
+        .TypedArray { .. } => 2,
+        .Primitive(v) => if v is .Str(_) { 3 } else { 0 },
+        .Proxy { .. } | .CtxGlobal { .. } | .ModuleNs { .. } | .Free => NONE,
+        _ => 0,
+    }
+}
+
+/// True when `props` alone decides about key `a` on an object of this kind.
+priv fn Vm.plain_key(vm: Vm, o: u32, a: u32) -> bool {
+    match kind_class(vm.objs[o.to_u64()].kind) {
+        0 => true,
+        1 | 3 => a != A_LENGTH,
+        2 => vm.ta_key_index(.Atom(a)) == TA_NOT_NUMERIC,
+        _ => false,
+    }
+}
+
+priv fn Vm.new_shape(mut vm: Vm) -> u32 {
+    if vm.shapes.last >= MAX_SHAPES { return DICT_SHAPE }
+    vm.shapes.last += 1
+    vm.shapes.last
+}
+
+/// Shape of an object without properties.
+pub fn Vm.root_shape(mut vm: Vm, proto: Value, class: u32) -> u32 {
+    if class == NONE { return DICT_SHAPE }
+    let key = proto.obj_id().to_u64() | (class.to_u64() << 32)
+    let e = key % RECENT_ROOTS
+    if vm.shapes.recent[e].key == key { return vm.shapes.recent[e].shape }
+    let s = vm.shapes.roots.lookup(key) ?? NO_SHAPE
+    if s == NO_SHAPE {
+        s = vm.new_shape()
+        vm.shapes.roots.insert(key, s)
+    }
+    vm.shapes.recent[e] = RootEntry { key, shape: s }
+    s
+}
+
+pub fn Vm.next_shape(mut vm: Vm, from: u32, key: PropKey, flags: u8) -> u32 {
+    if from <= DICT_SHAPE { return from }
+    let step = ShapeStep { from, key, flags }
+    let k = match key { .Atom(a) => a, .Sym(s) => s + 77, .Idx(i) => i }
+    let e = (from.to_u64() * 37 + k.to_u64()) % RECENT_STEPS
+    if vm.shapes.recent_steps[e].step == step { return vm.shapes.recent_steps[e].to }
+    let s = vm.shapes.steps.lookup(step) ?? NO_SHAPE
+    if s == NO_SHAPE {
+        s = vm.new_shape()
+        if s == DICT_SHAPE { return s }
+        vm.shapes.steps.insert(step, s)
+    }
+    vm.shapes.recent_steps[e] = StepEntry { step, to: s }
+    s
+}
+
+/// The shape of `o`, worked out if necessary.
+pub fn Vm.shape_of(mut vm: Vm, o: u32) -> u32 {
+    let oi = o.to_u64()
+    if vm.objs[oi].shape != NO_SHAPE { return vm.objs[oi].shape }
+    let n = vm.objs[oi].props.len()
+    let s = if n > SHAPE_PROPS { DICT_SHAPE } else { vm.root_shape(vm.objs[oi].proto, kind_class(vm.objs[oi].kind)) }
+    for i in 0..n {
+        let p = vm.objs[oi].props[i]
+        s = vm.next_shape(s, p.key, p.flags)
+    }
+    vm.objs[oi].shape = s
+    s
+}
+
+/// To be called when the properties, flags or prototype of `o` changed other than by `push_prop`.
+pub fn Vm.reshaped(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    if vm.objs[oi].shape != DICT_SHAPE { vm.objs[oi].shape = NO_SHAPE }
+    if vm.objs[oi].watched { vm.epoch = vm.epoch.wrapping_add(1) }
+}
+
+pub fn Vm.change_proto(mut vm: Vm, o: u32, p: Value) {
+    vm.objs[o.to_u64()].proto = p
+    // a dictionary stays one; what it inherits is not cached by shape
+    vm.reshaped(o)
+}
+
+/// Looks for `a` on `o` and its prototypes for an inline cache, and marks the objects passed.
+/// Gives the holder (NONE for `o` itself) and the place, None if this cannot be cached.
+priv fn Vm.locate(mut vm: Vm, o: u32, a: u32) -> Option<(u32, u32)> {
+    let cur = o
+    loop {
+        if !vm.plain_key(cur, a) { return .None }
+        let pi = vm.find_prop(cur, .Atom(a))
+        if pi != NONE {
+            let at = if vm.objs[cur.to_u64()].props[pi.to_u64()].flags & F_ACCESSOR != 0 { pi | IC_ACCESSOR } else { pi }
+            return .Some((if cur == o { NONE } else { cur }, at))
+        }
+        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Some((NONE, IC_ABSENT)) }
+        vm.objs[next.to_u64()].watched = true
+        cur = next
+    }
+}
+
+/// Shape under which a primitive value is cached, and the object its lookup starts at.
+@inline
+pub fn Vm.prim_shape(vm: Vm, v: Value) -> (u32, u64) {
+    let (t, slot): (u32, u64) = match v {
+        .Str(_) => (1, I_STRING_PROTO),
+        .Num(_) => (2, I_NUMBER_PROTO),
+        .Bool(_) => (3, I_BOOLEAN_PROTO),
+        .Sym(_) => (4, I_SYMBOL_PROTO),
+        .BigInt(_) => (5, I_BIGINT_PROTO),
+        _ => return (NO_SHAPE, 0),
+    }
+    if vm.realm >= 1000 { return (NO_SHAPE, 0) }
+    (PRIM_SHAPE + vm.realm * 8 + t, slot)
+}
+
+/// Fills cache `ic` for reading `a` of `v`.
+pub fn Vm.cache_get(mut vm: Vm, ic: u64, v: Value, a: u32) {
+    let shape: u32 = NO_SHAPE
+    let from: u32 = NONE
+    if v is .Obj(o) {
+        shape = vm.shape_of(o)
+        from = o
+    } else {
+        let (s, slot) = vm.prim_shape(v)
+        if s == NO_SHAPE || vm.key_of_atom(a) is .Idx(_) || (v is .Str(_) && a == A_LENGTH) { return }
+        shape = s
+        from = vm.intr[slot]
+        if from == NONE { return }
+        vm.objs[from.to_u64()].watched = true
+    }
+    if shape == DICT_SHAPE || vm.key_of_atom(a) is .Idx(_) { return }
+    let .Some((holder, idx)) = vm.locate(from, a) else { return }
+    let h = if holder == NONE && !(v is .Obj(_)) { from } else { holder }
+    vm.ics[ic] = Ic { shape, holder: h, idx, epoch: vm.epoch }
+}
+
+/// Assigns `a` of `v`, remembering in cache `ic` where a plain store went.
+pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, strict: bool) needs { Io } fails { Throw } {
+    let k = vm.key_of_atom(a)
+    let .Obj(o) = target else { vm.put_value(target, k, v, strict)?; return }
+    let oi = o.to_u64()
+    let before = vm.shape_of(o)
+    if before == DICT_SHAPE || k is .Idx(_) || !vm.plain_key(o, a) { vm.put_value(target, k, v, strict)?; return }
+    let pi = vm.find_prop(o, k)
+    if pi != NONE {
+        if vm.objs[oi].props[pi.to_u64()].flags & (F_ACCESSOR | F_WRITABLE) == F_WRITABLE {
+            vm.ics[ic] = Ic { shape: before, holder: NONE, idx: pi, epoch: 0 }
+        }
+        vm.put_value(target, k, v, strict)?
+        return
+    }
+    // an added property: nothing on the prototypes may intercept it
+    let found = vm.locate(o, a)
+    let free = match found {
+        .Some((h, idx)) => idx == IC_ABSENT || (idx & IC_ACCESSOR == 0 && vm.objs[h.to_u64()].props[idx.to_u64()].flags & F_WRITABLE != 0),
+        .None => false,
+    }
+    vm.put_value(target, k, v, strict)?
+    let n = vm.objs[oi].props.len()
+    let after = vm.objs[oi].shape
+    if free && after > DICT_SHAPE && n > 0 && after == vm.next_shape(before, k, F_DEFAULT) {
+        vm.ics[ic] = Ic { shape: before, holder: after, idx: (n - 1).to_u32(), epoch: vm.epoch }
+    }
+}
+
+/// Fills cache `ic` for global name `a`.
+pub fn Vm.cache_global(mut vm: Vm, ic: u64, a: u32) {
+    let epoch = vm.global_lex.len().to_u32()
+    if vm.global_lex_names.lookup(a) is .Some(slot) {
+        vm.ics[ic] = Ic { shape: vm.realm, holder: 1, idx: slot, epoch }
+        return
+    }
+    let g = vm.global
+    if vm.objs[g.to_u64()].kind is .CtxGlobal { .. } { return }
+    let pi = vm.find_prop(g, vm.key_of_atom(a))
+    if pi != NONE { vm.ics[ic] = Ic { shape: vm.realm, holder: 0, idx: pi, epoch } }
+}
+
+/// Drops all shapes when there are very many, most of them of objects long gone.
+pub fn Vm.trim_shapes(mut vm: Vm) {
+    if vm.shapes.last < MAX_SHAPES / 2 { return }
+    vm.shapes = Shapes {}
+    for i in 0..vm.objs.len() { vm.objs[i].shape = NO_SHAPE }
+    for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
+}
+
+/// A new cache for the instruction at `at` in `vm.code`.
+pub fn Vm.new_ic(mut vm: Vm) -> u32 {
+    vm.ics.push(EMPTY_IC)
+    (vm.ics.len() - 1).to_u32()
+}

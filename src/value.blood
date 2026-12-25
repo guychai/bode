@@ -52,26 +52,30 @@ pub struct Prop {
     key: PropKey
     /// Data value; for accessors the getter.
     value: Value
-    /// Setter (accessors only).
-    setter: Value
+    /// Object id of the setter (accessors only), NONE for undefined.
+    setter: u32
     flags: u8
 }
 
-/// Object-kind specific state.
+/// Object-kind specific state. Keep it small (48 bytes): every object carries one, and changing a
+/// payload means replacing it. Lists of values go in `Obj.elems`, larger state in tables of `Vm`.
 pub enum Kind {
     Ordinary,
     /// Slot is on the free list.
     Free,
-    /// Dense array storage; `Empty` marks holes. `len` may exceed `elems.len()` (trailing holes).
-    Array { elems: Vec<Value>, len: u32, len_writable: bool },
+    /// The dense elements are in `Obj.elems`; `Empty` marks holes. `len` may exceed `elems.len()`
+    /// (trailing holes).
+    Array { len: u32, len_writable: bool },
     /// Bytecode function. `this_val`/`new_target`/`home` are captured for arrow functions and
-    /// methods. `realm` indexes `vm.realms` (realm.blood).
-    Closure { proto: u32, realm: u32, env: u32, this_val: Value, new_target: Value, home: Value, fields: Value, is_class_ctor: bool, derived: bool },
+    /// methods. `new_target`, `home` and `fields` are object ids or NONE. `realm` indexes
+    /// `vm.realms` (realm.blood).
+    Closure { proto: u32, realm: u32, env: u32, this_val: Value, new_target: u32, home: u32, fields: u32, is_class_ctor: bool, derived: bool },
     /// Built-in function implemented in Blood; dispatched by `id`.
     Native { id: u32, realm: u32, ctor: bool, data: Value },
-    Bound { target: u32, this_val: Value, args: Vec<Value> },
-    /// Scope environment record: captured bindings.
-    Env { slots: Vec<Value>, parent: u32 },
+    /// The bound arguments are in `Obj.elems`.
+    Bound { target: u32, this_val: Value },
+    /// Scope environment record: the captured bindings are in `Obj.elems`.
+    Env { parent: u32 },
     /// Boolean/Number/String/Symbol/BigInt wrapper objects.
     Primitive(Value),
     /// The captured stack text (Undef until captured).
@@ -82,19 +86,16 @@ pub enum Kind {
     /// itself (Annex B legacy features enabled).
     RegExp { source: u32, flags: u32, prog: u32, legacy: bool },
     ForInIter { keys: Vec<PropKey>, obj: u32, pos: u64 },
-    /// Map/Set storage. Deleted entries are `Empty` keys (kept so live iterators stay valid).
-    /// `table` is an open-addressing index of entry positions (see b_collections.blood); `used`
-    /// counts its occupied slots; `iters` counts active iterators (compaction waits for 0).
-    MapData { keys: Vec<Value>, vals: Vec<Value>, live: u64, is_set: bool, weak: bool, table: Vec<u32>, used: u64, iters: u32 },
+    /// Map/Set; the entries are in `vm.maps.data[slot]` (b_collections.blood).
+    MapData { slot: u32, is_set: bool, weak: bool },
     /// Iterator over a Map/Set/Array/String. kind: 0 keys, 1 values, 2 entries.
     BuiltinIter { target: Value, pos: u64, kind: u8, src: u8, done: bool },
-    Promise { state: u8, result: Value, fulfill: Vec<Value>, reject: Vec<Value>, handled: bool },
-    /// Generator / async function / async generator coroutine (see generator.blood). `kind`:
-    /// 0 generator, 1 async function, 2 async generator, 3 async-from-sync iterator. While
-    /// suspended, the frame and its stack segment and handlers live here (indices relative to
-    /// the segment start). `sent` is the value handed out at the last suspension; `queue` holds
-    /// async generator requests as (type, value, promise) triples.
-    Generator { state: u8, kind: u8, susp: u8, frame: Frame, stack: Vec<Value>, handlers: Vec<Handler>, sent: Value, data: Value, queue: Vec<Value> },
+    /// The waiting reactions are in `Obj.elems`, by pairs: one for fulfillment, one for rejection.
+    Promise { state: u8, result: Value, handled: bool },
+    /// Generator / async function / async generator coroutine; its state is in `vm.gens.data[slot]`
+    /// (generator.blood). `kind`: 0 generator, 1 async function, 2 async generator,
+    /// 3 async-from-sync iterator.
+    Generator { slot: u32, kind: u8 },
     Proxy { target: Value, handler: Value, callable: bool, ctor: bool },
     /// The bytes live in `vm.bufs.data[slot]` (see b_buffer.blood).
     ArrayBuffer { slot: u32, detached: bool, max_len: u64, resizable: bool },
@@ -104,15 +105,15 @@ pub enum Kind {
     WeakRef(Value),
     // --- proxy/bigint/iterator ---
     /// Iterator helper / %WrapForValidIteratorPrototype% object. kind: IH_*; state: IHS_*;
-    /// vals: [iterator, next, fn, inner iterator, inner next].
-    IterHelper { kind: u8, state: u8, count: f64, limit: f64, vals: Vec<Value> },
+    /// `Obj.elems`: [iterator, next, fn, inner iterator, inner next].
+    IterHelper { kind: u8, state: u8, count: f64, limit: f64 },
     // --- language gaps ---
     /// Mapped arguments object: index i aliases slot map[i] (NONE = unmapped) of `env`.
     MappedArgs { env: u32, map: Vec<u32> },
     // --- modules ---
     /// Module namespace exotic object. The first props are the exports in sorted order; the live
-    /// value of prop i is slot `slots[i]` of environment `envs[i]`.
-    ModuleNs { envs: Vec<u32>, slots: Vec<u32>, deferred: u32 },
+    /// value of prop i is the binding `cells[i]`.
+    ModuleNs { cells: Vec<ImportCell>, deferred: u32 },
     // --- realms ---
     /// Keeps realm `id` alive while reachable.
     RealmRef { id: u32 },
@@ -125,10 +126,17 @@ pub struct Obj {
     /// Prototype: `Obj(i)` or `Null`.
     proto: Value
     props: Vec<Prop>
-    /// Index into `props` by key, built once an object has many properties.
-    index: Map<PropKey, u32>
+    /// Dense array elements, scope slots and other lists of values, see `Kind`. Kept outside of
+    /// `kind` so that they can be written in place.
+    elems: Vec<Value>
+    /// Hash table of positions in `props` (NONE: vacant), kept once there are many (vm.blood).
+    index: Vec<u32>
+    /// Number for its prototype and property layout (shape.blood).
+    shape: u32
     extensible: bool
     mark: bool
+    /// Inline caches depend on this object as a prototype (shape.blood).
+    watched: bool
     /// Class tag for Object.prototype.toString and brand checks (CLASS_* constants).
     class: u8
 }
@@ -147,7 +155,11 @@ pub const CLASS_SYMBOL: u8 = 10
 pub const CLASS_BIGINT: u8 = 11
 
 pub struct JsStr {
-    units: Vec<u16>
+    /// The code units, unless they are the first `len` of buffer `buf` (strings.blood).
+    /// Read them through `vm.chars`.
+    own: Vec<u16>
+    len: u32
+    buf: u32
     mark: bool
     /// Interned: permanent, and usable directly as a property key.
     atom: bool
@@ -169,3 +181,7 @@ pub fn Value.is_obj(v: Value) -> bool { v is .Obj(_) }
 pub fn Value.obj_id(v: Value) -> u32 {
     match v { .Obj(i) => i, _ => NONE }
 }
+
+/// The value for an object id, Undef for NONE.
+@inline
+pub fn obj_or_undef(id: u32) -> Value { if id == NONE { .Undef } else { .Obj(id) } }

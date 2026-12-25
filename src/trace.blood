@@ -165,15 +165,19 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
     let n: u64 = 0
     while n < limit {
         let .Obj(po) = p else { return }
-        let Kind.Promise { state, fulfill, reject, .. } = vm.objs[po.to_u64()].kind else { return }
-        if state != 0 || fulfill.len() != 1 { return }
-        let .Obj(r) = fulfill[0] else { return }
+        let Kind.Promise { state, .. } = vm.objs[po.to_u64()].kind else { return }
+        if state != 0 { return }
+        let waiting = vm.objs[po.to_u64()].elems.view_of()
+        if waiting.len() != 2 { return }
+        let .Obj(r) = waiting[0] else { return }
         let h = vm.rec_get(r, 3)
         let id = vm.native_id(h)
         if id == N_GENERATOR + 50 {
             let .Obj(ho) = h else { return }
             let .Obj(g) = vm.native_data(ho) else { return }
-            let Kind.Generator { frame, stack, .. } = vm.objs[g.to_u64()].kind else { return }
+            let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
+            let frame = vm.gens.data[slot.to_u64()].frame
+            let stack = vm.gens.data[slot.to_u64()].stack.view_of()
             out.push(frame.func)
             let b = frame.base.to_u64()
             out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
@@ -182,7 +186,7 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             out.push(.Num(RF_ASYNC.to_f64()))
             n += 1
         } else {
-            let e = if id == N_PROMISE + 80 && reject.len() == 1 { if reject[0] is .Obj(rr) { vm.rec_get(rr, 3) } else { h } } else { h }
+            let e = if id == N_PROMISE + 80 { if waiting[1] is .Obj(rr) { vm.rec_get(rr, 3) } else { h } } else { h }
             let eid = vm.native_id(e)
             if eid >= N_PROMISE + 83 && eid <= N_PROMISE + 86 {
                 let .Obj(eo) = e else { return }
@@ -322,13 +326,18 @@ pub fn Vm.note_throw(mut vm: Vm, v: Value) {
     // the library passes on what was thrown elsewhere
     let from_library = false
     if vm.frames.len() > 0 {
-        let f = vm.frames[vm.frames.len() - 1]
-        from_library = std.bytes.starts_with(vm.scripts[vm.protos[f.proto.to_u64()].script.to_u64()].name, "node:")
+        let p = vm.frames[vm.frames.len() - 1].proto.to_u64()
+        from_library = vm.scripts[vm.protos[p].script.to_u64()].library
     }
     if from_library && vm.node.thrown.len() > 0 && vm.same_value(vm.node.thrown[0], v) { return }
-    let raw: Vec<Value> = [v]
-    vm.raw_sites(vm.stack_limit(), .Undef, mut raw)
-    vm.node.thrown = raw
+    // programs throw often and rarely ask where, so the list is used again
+    let raw = std.mem.take(mut vm.node.thrown)
+    raw.clear()
+    raw.push(v)
+    // only --trace-uncaught shows more than the place itself
+    let limit = vm.stack_limit()
+    vm.raw_sites(if vm.node.trace_throws { limit } else { std.num.min(limit, 1) }, .Undef, mut raw)
+    vm.node.thrown = move raw
 }
 
 /// Where `v` was thrown, if it was the last value noted.
@@ -453,10 +462,12 @@ pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str {
 
 /// Error.stackTraceLimit as a frame count.
 pub fn Vm.stack_limit(mut vm: Vm) -> u64 {
-    let ec = vm.own_data(vm.global, "Error")
-    let .Obj(e) = ec else { return 10 }
-    let k = vm.intern_str("stackTraceLimit")
-    match vm.peek_data(e, .Atom(k)) {
+    if vm.node.limit_name == NONE {
+        vm.node.error_name = vm.intern_str("Error")
+        vm.node.limit_name = vm.intern_str("stackTraceLimit")
+    }
+    let .Obj(e) = vm.own_data_at(vm.global, .Atom(vm.node.error_name)) else { return 10 }
+    match vm.peek_data(e, .Atom(vm.node.limit_name)) {
         .Num(n) => if n >= 1.0 { std.f64.min(n, 200.0).to_u64() } else { 0 },
         _ => 0,
     }
@@ -474,8 +485,10 @@ pub fn Vm.capture_stack(mut vm: Vm, o: u32) {
     vm.handles.push(trace)
     vm.objs[o.to_u64()].kind = Kind.Error(.Undef)
     let rest = std.mem.take(mut vm.objs[o.to_u64()].props)
-    vm.push_prop(o, Prop { key: .Atom(A_STACK), value: vm.node.stack_get, setter: vm.node.stack_set, flags: F_CONFIGURABLE | F_ACCESSOR })
-    vm.push_prop(o, Prop { key: .Sym(vm.node.stack_slot), value: trace, setter: .Undef, flags: F_HIDDEN })
+    vm.objs[o.to_u64()].index = []
+    vm.reshaped(o)
+    vm.push_prop(o, Prop { key: .Atom(A_STACK), value: vm.node.stack_get, setter: vm.node.stack_set.obj_id(), flags: F_CONFIGURABLE | F_ACCESSOR })
+    vm.push_prop(o, Prop { key: .Sym(vm.node.stack_slot), value: trace, setter: NONE, flags: F_HIDDEN })
     for p in rest { vm.push_prop(o, p) }
     vm.handles.truncate(mark)
 }
@@ -485,7 +498,7 @@ pub fn Vm.raw_trace(mut vm: Vm, o: u32, until: Value) -> Value {
     let raw: Vec<Value> = [vm.stack_header(o)]
     vm.raw_sites(vm.stack_limit(), until, mut raw)
     let a = vm.new_array(move raw)
-    vm.objs[a.to_u64()].proto = .Undef // marks it as internal, see is_trace
+    vm.change_proto(a, .Undef) // marks it as internal, see is_trace
     .Obj(a)
 }
 
