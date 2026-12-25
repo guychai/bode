@@ -1354,7 +1354,7 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             vm.stack.push(.Str(s))
         },
         .Jmp(t) => {
-            if t < pc {
+            if t <= pc {
                 vm.maybe_gc()
                 if vm.deadline > 0.0 || vm.heap_full { vm.check_deadline()? }
             }
@@ -1369,7 +1369,7 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             let v = vm.pop()
             let b = match v { .Bool(x) => x, _ => vm.to_boolean(v) }
             if b {
-                if t < pc {
+                if t <= pc {
                     vm.maybe_gc()
                     if vm.deadline > 0.0 || vm.heap_full { vm.check_deadline()? }
                 }
@@ -1429,6 +1429,7 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
         },
         .Throw => {
             let v = vm.pop()
+            if vm.node.on { vm.note_throw(v) }
             fail vm.throw_value(v)
         },
         .ThrowRef(a) => {
@@ -1463,9 +1464,11 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
         .GetIter => {
             let o = vm.pop()
             if o.is_nullish() { fail vm.throw_iterated(o) }
-            let m = vm.get_v(o, .Sym(SYM_ITERATOR))?
-            if !vm.is_callable(m) { fail vm.throw_iterated(o) }
-            let (it, next) = vm.iterator_from(o, m)?
+            let (it, next) = if vm.library_iterates(o) { vm.own_array_iterator(o)? } else {
+                let m = vm.get_v(o, .Sym(SYM_ITERATOR))?
+                if !vm.is_callable(m) { fail vm.throw_iterated(o) }
+                vm.iterator_from(o, m)?
+            }
             vm.stack.push(it)
             vm.stack.push(next)
         },
@@ -1705,10 +1708,10 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
             vm.stack.push(v)
         },
         .ImportMeta => { let m = vm.import_meta(vm.protos[pi].script)?; vm.stack.push(m) },
-        .ImportCall => {
+        .ImportCall(phase) => {
             let options = vm.top()
             let spec = vm.stack[vm.stack.len() - 2]
-            let p = vm.import_call(vm.protos[pi].script, spec, options)
+            let p = vm.import_call(vm.protos[pi].script, spec, options, phase)
             vm.stack.truncate(vm.stack.len() - 2)
             vm.stack.push(p)
         },
@@ -2044,6 +2047,7 @@ pub fn Vm.copy_data_props(mut vm: Vm, target: u32, src: Value, excluded: u32) ne
 pub fn Vm.own_property_keys(mut vm: Vm, o: u32) -> Vec<PropKey> needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.proxy_own_keys(o)? }
     if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } { return vm.ctx_keys(o, sandbox)? }
+    vm.ns_touch(o, .None)?
     vm.own_keys(o)
 }
 
@@ -2051,6 +2055,7 @@ pub fn Vm.own_property_keys(mut vm: Vm, o: u32) -> Vec<PropKey> needs { Io } fai
 pub fn Vm.get_own_property(mut vm: Vm, o: u32, k: PropKey) -> Option<Desc> needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.proxy_get_own(o, k)? }
     if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } { return vm.ctx_own_property(o, sandbox, k)? }
+    vm.ns_touch(o, .Some(k))?
     vm.ns_check_tdz(o, k)?
     vm.get_own_desc(o, k)
 }
@@ -2067,9 +2072,11 @@ pub fn Vm.spread_into(mut vm: Vm, a: u32, src: Value) needs { Io } fails { Throw
         }
     }
     if src.is_nullish() { fail vm.throw_iterated(src) }
-    let m = vm.get_v(src, .Sym(SYM_ITERATOR))?
-    if !vm.is_callable(m) { fail vm.throw_iterated(src) }
-    let (it, next) = vm.iterator_from(src, m)?
+    let (it, next) = if vm.library_iterates(src) { vm.own_array_iterator(src)? } else {
+        let m = vm.get_v(src, .Sym(SYM_ITERATOR))?
+        if !vm.is_callable(m) { fail vm.throw_iterated(src) }
+        vm.iterator_from(src, m)?
+    }
     vm.handles.push(it)
     vm.handles.push(next)
     loop {
@@ -2100,9 +2107,24 @@ pub fn Vm.builtin_id(vm: Vm, f: Value) -> u32 {
     match vm.objs[o.to_u64()].kind { .Native { id, realm, .. } => if realm == vm.realm { id } else { NONE }, _ => NONE }
 }
 
+/// Node's library iterates plain arrays with the iterator the engine started with, whatever a program
+/// made of `Array.prototype[Symbol.iterator]`.
+priv fn Vm.library_iterates(vm: Vm, o: Value) -> bool {
+    if !vm.node.on || vm.frames.len() == 0 { return false }
+    let .Obj(a) = o else { return false }
+    if !(vm.objs[a.to_u64()].kind is .Array { .. }) || vm.objs[a.to_u64()].proto.obj_id() != vm.intr[I_ARRAY_PROTO] || vm.find_prop(a, .Sym(SYM_ITERATOR)) != NONE { return false }
+    let p = vm.frames[vm.frames.len() - 1].proto
+    vm.scripts[vm.protos[p.to_u64()].script.to_u64()].library
+}
+priv fn Vm.own_array_iterator(mut vm: Vm, o: Value) -> (Value, Value) needs { Io } fails { Throw } {
+    let it = vm.call(.Obj(vm.intr[I_ARRAY_VALUES]), o, [])?
+    (it, .Obj(vm.intr[I_ARRAY_ITER_NEXT]))
+}
+
 /// GetIterator(obj, sync): returns (iterator, next method).
 pub fn Vm.get_iterator(mut vm: Vm, o: Value) -> (Value, Value) needs { Io } fails { Throw } {
     if o.is_nullish() { fail vm.throw_not_iterable(o) }
+    if vm.library_iterates(o) { return vm.own_array_iterator(o)? }
     let m = vm.get_v(o, .Sym(SYM_ITERATOR))?
     if !vm.is_callable(m) { fail vm.throw_not_iterable(o) }
     vm.iterator_from(o, m)?

@@ -147,8 +147,13 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 
 ## Modules
 
-- Records live in `vm.mods.recs` (`ModuleRec`) and are never freed. They follow the spec's Link and
-  Evaluate algorithms, including cycles and async evaluation order.
+- Records live in `vm.mods.recs` (`ModuleRec`). They follow the spec's Link and Evaluate algorithms,
+  including cycles and async evaluation order. Records stay for good, except those with an `owner`:
+  a `vm.Module` object. These are emptied when the object, the namespace and every function made in
+  the module are gone (`mod_mark_owned`, `mod_sweep`). Compiled code is never freed.
+- Import phases: a request carries `PH_EVALUATION`, `PH_DEFER` or `PH_SOURCE`. A deferred namespace is
+  a second namespace object that evaluates the module when it is first read. `import defer` is always
+  accepted, while Node wants a V8 flag for it. No module kind has a source phase object.
 - All top-level bindings of a module live in one `Kind.Env`. An imported name is a `BK_IMPORT`
   binding that compiles to `GetImport { cell }`; linking points `vm.mods.cells[cell]` at the
   exporter's (env, slot), which gives live bindings and TDZ checks for free.
@@ -162,6 +167,77 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
   `import()` links and evaluates in a later job.
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
+
+## Web APIs and newer library modules
+
+All of these are JavaScript in `lib/`. The only native code is `lockBuffer`: `transfer()` refuses a
+buffer marked with it, which protects the pools that short Buffers and strings share.
+
+- **Web streams** (`lib/internal/webstreams/`): state lives in private records, not on the objects.
+  Promises that nobody asked for are not made (`record`, `PARKED`, `DEFERRED` in `util.js`), because a
+  promise per chunk is what made pipes slow. A stream crosses to another thread as one end of a
+  `MessageChannel` (`transfer.js`).
+- **`node:vfs`** (`lib/vfs.js`, `lib/internal/vfs/`): providers (memory, real directory, composed) under
+  one path API. `mount.js` puts a file system at a path by wrapping the `fs` operations and the file
+  lookups of the module loaders, so nothing is paid until something is mounted.
+- **`perf_hooks`**: `internal/perf_observe.js` keeps entries and observers. Other modules ask
+  `hasObserver(type)` before they measure anything. The event loop fills `metrics` in `internal/loop.js`;
+  a worker's figures lie in shared memory, so its parent reads them without asking.
+- **`node:bench`** (`lib/internal/bench/`): `declare.js` collects suites, `harness.js` runs them and
+  takes samples, `stream.js` turns that into records, and `cli.js` runs files in shared or separate
+  processes that send their records back.
+- **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
+  normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
+- **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
+  `eventsource.js` and `websocket.js` sit on top. With no hash function in the build, integrity
+  metadata and `Sec-WebSocket-Accept` are not verified.
+- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
+  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
+  `--experimental-stream-iter`): iterables of batches of chunks. `from.js` makes any input such an
+  iterable, `pull.js` runs transforms and `pipeTo`, `push.js` has the queue with its back-pressure
+  policies, `multi.js` broadcast and share, `classic.js` the bridge to classic streams. Library
+  iterables are marked `kNormal`, so that they are not checked again. `lib/zlib/iter.js` drives the
+  handles of `node:zlib`; `lib/internal/fs/iter.js` adds `pull()`, `pullSync()` and `writer()` to FileHandle.
+- `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
+  ERR_NO_CRYPTO, as in a Node built without OpenSSL.
+## Node's module loader
+
+In `lib/internal`, on top of the records above:
+
+| File | Contents |
+|---|---|
+| `resolve.js` | Resolution for both loaders: package.json, `exports` and `imports`, conditions, package maps, error messages |
+| `cjs.js` | `require()` and the `node:module` API |
+| `esm.js` | ES modules: one *job* per URL and `type` attribute, translators, `require()` of ES modules, `import.meta` |
+| `cjs_lexer.js` | Export names of CommonJS modules, found as cjs-module-lexer finds them |
+| `module_hooks.js` | `module.registerHooks()`: synchronous hooks for both loaders |
+| `loader_worker.js` | `module.register()` and `--experimental-loader`: asynchronous hooks |
+| `source_map.js` | `findSourceMap()`, stack traces with original positions |
+| `compile_cache.js` | `module.enableCompileCache()` |
+| `typescript.js`, `src/typescript.blood` | Type stripping |
+| `run_main.js` | The entry point: file, URL, `--eval`, standard input, `--check` |
+
+- **Loading is synchronous** up to evaluation. Native code that the loader needs is in
+  `src/node_module.blood` (`sys` ids 200 to 219).
+- **Asynchronous hooks** run in a process of their own, as bode's worker threads do. The program sends
+  one request at a time and blocks for the answer. Seen from outside: `process.pid` differs in the
+  hooks, and what `register()` passes has to survive structured cloning.
+- **The compile cache holds no byte code.** An entry has what the loader works out from a file before
+  running it: whether a file that does not say so is an ES module, the names a CommonJS module
+  exports, and TypeScript without its types. It is used only while the source is unchanged. The
+  directory layout, return values and `NODE_DEBUG_NATIVE=COMPILE_CACHE` messages are as in Node, but
+  the files cannot be exchanged with Node's.
+- **TypeScript**: the parser itself accepts types when `Parser.ts` is set, and notes what to remove.
+  Every removed character leaves a space (two for one outside the BMP), so lines and columns stay.
+  Then the text is parsed again as JavaScript. Where the lines around removed text would join, a `;`
+  takes its place; Node does this in fewer places, which can change what a program does. Syntax that
+  would need code (enums, namespaces with values, parameter properties, `import x = `) is an error,
+  as in Node. Errors that need more than the grammar, such as `override` without a superclass, are not
+  reported, and the wording of syntax errors is the engine's. To compare with Node, run
+  `module.stripTypeScriptTypes()` in both over a directory of TypeScript files.
+- WebAssembly modules are recognised, and loading them fails with `ERR_WEBASSEMBLY_NOT_SUPPORTED`.
 
 ## HTTP
 

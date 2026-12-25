@@ -1,0 +1,108 @@
+/// Natives of the module loader (lib/internal/esm.js) beyond creating and linking records, which
+/// are in node_bind.blood.
+namespace bode
+
+/// Where a module's body is suspended at a top-level await: [line, column, text of the line], or
+/// undefined.
+priv fn Vm.stalled_await(mut vm: Vm, m: u32) -> Value {
+    let body = vm.mods.recs[m.to_u64()].code.body
+    if body == NONE { return .Undef }
+    let pos = NONE
+    for i in 0..vm.objs.len() {
+        if vm.objs[i].kind is .Generator { slot, .. } {
+            let g = vm.gens.data[slot.to_u64()]
+            let frame = g.frame
+            let pc = std.num.max(frame.pc, 1) - 1
+            if frame.proto == body && g.state != GS_DONE && pc.to_u64() < vm.protos[body.to_u64()].pos.len() { pos = vm.protos[body.to_u64()].pos[pc.to_u64()] }
+        }
+    }
+    if pos == NONE { return .Undef }
+    let script = vm.protos[body.to_u64()].script
+    let (line, col) = vm.text_position(script, pos)
+    let from = vm.scripts[script.to_u64()].lines[(line - 1).to_u64()].to_u64()
+    let src = vm.scripts[script.to_u64()].src.view_of()
+    let to = from
+    while to < src.len() && src[to] != 10 && src[to] != 13 { to += 1 }
+    let text = vm.str_value(std.bytes.to_str(src[from..to]) ?? "")
+    vm.handles.push(text)
+    .Obj(vm.new_array([.Num(line.to_f64()), .Num(col.to_f64()), text]))
+}
+
+priv fn Vm.is_async_graph(vm: Vm, m: u32, mut seen: Set<u32>) -> bool {
+    if !seen.insert(m) { return false }
+    if vm.mods.recs[m.to_u64()].code.has_tla { return true }
+    for q in vm.mods.recs[m.to_u64()].loaded { if q != NONE && vm.is_async_graph(q, mut seen) { return true } }
+    false
+}
+
+pub fn Vm.sys_module(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let m = vm.int_arg(base, argc, 0).to_u32()
+    match k {
+        // instantiateModule(id): links it, loading through the hooks what has no link yet
+        200 => {
+            let visited: Set<u32> = Set.new()
+            vm.load_graph(m, mut visited)?
+            vm.link_module(m)?
+            .Undef
+        },
+        // evaluateModule(id): undefined when done, a promise while top-level await is pending; throws its error
+        201 => {
+            let p = vm.evaluate_module(m)
+            if vm.take_rejection(p) is .Some(reason) { fail vm.throw_value(reason) }
+            if vm.objs[p.to_u64()].kind is .Promise { state: 0, .. } { .Obj(p) } else { .Undef }
+        },
+        // isAsyncGraph(id): whether the module or anything it imports has top-level await
+        202 => { let seen: Set<u32> = Set.new(); .Bool(vm.is_async_graph(m, mut seen)) },
+        // asyncDependencies(id): the modules that `import defer` of it has to evaluate at once
+        203 => {
+            let seen: Set<u32> = Set.new()
+            let deps: Vec<u32> = []
+            vm.gather_async_deps(m, mut seen, mut deps)
+            let out: Vec<Value> = []
+            for d in deps { out.push(.Num(d.to_f64())) }
+            .Obj(vm.new_array(out))
+        },
+        204 => vm.stalled_await(m),
+        // mapStacks(on): whether traces are formatted by the hook of setPrepareStackTrace in any case
+        205 => { vm.node.map_stacks = vm.to_boolean(vm.arg(base, argc, 0)); .Undef },
+        // magicComments(source, isModule): [sourceMappingURL, sourceURL], each undefined without such a comment
+        206 => {
+            let text = vm.source_arg(vm.arg(base, argc, 0))
+            let copy = text.clone()
+            let found = try magic_comments(move copy, vm.to_boolean(vm.arg(base, argc, 1)))
+            let (map_at, url_at) = match found { .Ok(r) => r, .Err(_) => (NONE, NONE) }
+            let out: Vec<Value> = []
+            let marks: Vec<(u32, u64)> = [(map_at, 21), (url_at, 14)]
+            for (at, skip) in marks {
+                if at == NONE { out.push(.Undef); continue }
+                let from = at.to_u64() + skip
+                let to = from
+                while to < text.len() && text[to] > 32 && text[to] != '"' && text[to] != '\'' && text[to] != '`' { to += 1 }
+                let s = vm.str_value(std.bytes.to_str(text[from..to]) ?? "")
+                vm.handles.push(s)
+                out.push(s)
+            }
+            .Obj(vm.new_array(out))
+        },
+        // ownModule(id, object): the module can be collected with the object
+        209 => { if vm.arg(base, argc, 1) is .Obj(o) { vm.mods.recs[m.to_u64()].owner = o }; .Undef },
+        // stripTypes(source): JavaScript, or [unsupported, message, from, to] for an error in it
+        208 => {
+            let text = vm.source_arg(vm.arg(base, argc, 0))
+            let copy = text.clone()
+            let r = try strip_types(move copy)
+            match r {
+                .Ok(out) => vm.new_str(decode_utf8(out)),
+                .Err(e) => {
+                    let unsupported = e.msg.starts_with(TS_UNSUPPORTED)
+                    let msg = vm.str_value(e.msg[(if unsupported { 1 } else { 0 })..])
+                    vm.handles.push(msg)
+                    let end = std.num.min(e.end.to_u64(), text.len())
+                    let from = decode_utf8(text[0..std.num.min(e.pos.to_u64(), end)]).len()
+                    .Obj(vm.new_array([.Bool(unsupported), msg, .Num(from.to_f64()), .Num(decode_utf8(text[0..end]).len().to_f64())]))
+                },
+            }
+        },
+        _ => .Undef,
+    }
+}

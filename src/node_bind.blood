@@ -22,11 +22,12 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("newRealm", 73), ("compileScript", 74), ("runScriptIn", 75), ("stopReason", 76), ("setModuleLinks", 77), ("moduleRequests", 78), ("linkModule", 79),
         ("decode", 80), ("encodeInto", 81), ("byteLength", 82), ("encode", 83), ("compare", 84), ("indexOf", 85), ("isUtf8", 86),
         ("detach", 87), ("httpParse", 100), ("httpError", 101), ("httpKeepAlive", 102), ("httpMask", 103),
-        ("isOneByte", 180), ("tracksLength", 181), ("heapStats", 182), ("shareBuffer", 183), ("attachShared", 184), ("aliasShared", 185), ("sendmsg", 186), ("recvmsg", 187), ("objectsUnder", 188), ("sealBytes", 189), ("dieWithParent", 190), ("ignoreSignal", 191), ("setHeapLimit", 192), ("ownNonIndex", 193), ("setPromiseHooks", 54), ("takeFinalized", 55), ("execve", 194),
+        ("isOneByte", 180), ("tracksLength", 181), ("heapStats", 182), ("shareBuffer", 183), ("attachShared", 184), ("aliasShared", 185), ("sendmsg", 186), ("recvmsg", 187), ("objectsUnder", 188), ("sealBytes", 189), ("dieWithParent", 190), ("ignoreSignal", 191), ("setHeapLimit", 192), ("ownNonIndex", 193), ("lockBuffer", 160), ("setPromiseHooks", 54), ("takeFinalized", 55), ("execve", 194), ("setDefaultPrepare", 195), ("setIds", 196), ("setGroups", 197), ("throwSites", 198), ("traceThrows", 199), ("setAlarm", 56), ("onHeapFull", 57),
         ("zlibNew", 120), ("zlibNewBrotli", 121), ("zlibNewZstd", 122), ("zlibWrite", 123), ("zlibParams", 124), ("zlibReset", 125),
         ("zlibClose", 126), ("crc32", 127), ("crc32c", 128), ("namedKeys", 129),
         ("ttyMode", 150), ("ttySize", 151), ("compileAwait", 152), ("syntaxState", 153), ("lexicalNames", 154),
         ("readNumber", 220), ("writeNumber", 221), ("encodeAt", 222),
+        ("instantiateModule", 200), ("evaluateModule", 201), ("isAsyncGraph", 202), ("asyncDependencies", 203), ("stalledAwait", 204), ("mapStacks", 205), ("magicComments", 206), ("stripTypes", 208), ("ownModule", 209),
     ]
     for (name, id) in defs { let _ = vm.def_method(o, name, 0, N_NODE + id) }
     o
@@ -118,6 +119,7 @@ pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
     if k >= 120 && k < 150 { return vm.sys_zlib(k, base, argc)? }
     if k >= 150 && k < 160 { return vm.sys_repl(k, base, argc)? }
     if k >= 220 && k < 240 { return vm.sys_fast(k, base, argc)? }
+    if k >= 200 && k < 220 { return vm.sys_module(k, base, argc)? }
     vm.sys_share(k, base, argc)?
 }
 
@@ -549,6 +551,15 @@ priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         52 => { let prior = vm.node.context; if argc > 0 { vm.node.context = a0 }; prior },
         50 => { let .Obj(o) = a0 else { return .Undef }; vm.str_value(vm.peek_ctor_name(o)) },
         51 => { vm.node.prepare = a0; .Undef },
+        // setAlarm(ms, fn)
+        56 => {
+            vm.node.alarm = std.perf.now_ns().to_f64() / 1000000.0 + vm.int_arg(base, argc, 0).to_f64()
+            vm.node.alarm_hook = vm.arg(base, argc, 1)
+            // makes the interpreter look at the time
+            if vm.deadline <= 0.0 { vm.deadline = 1e300 }
+            .Undef
+        },
+        57 => { vm.node.full_hook = a0; .Undef },
         // setPromiseHooks(init, before, after, settled): undefined for those not wanted
         54 => {
             let hooks: Vec<Value> = []
@@ -579,7 +590,7 @@ pub fn Vm.compile_wrapper(mut vm: Vm, src: [u8], name: str, params: str, referre
 }
 
 /// Compiles and runs `head` + `src` + `tail`.
-priv fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: str, referrer: str, line: i64, column: i64, library: bool) -> Value needs { Io } fails { Throw } {
+priv fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: str, referrer: str, line: i64, column: i64, lazy: bool) -> Value needs { Io } fails { Throw } {
     let bytes: Vec<u8> = Vec.with_capacity(src.len() + head.len() + 4)
     bytes.append_copy(std.bytes.of_str(head))
     // a hashbang line becomes a comment
@@ -587,7 +598,7 @@ priv fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: st
     bytes.append_copy(src.to_vec())
     bytes.append_copy(std.bytes.of_str(tail))
     let prefix = head.len().to_u32()
-    let p = vm.compile_at(move bytes, name, prefix, referrer, line, column, library)?
+    let p = vm.compile_at(move bytes, name, prefix, referrer, line, column, lazy)?
     vm.run_proto(p)?
 }
 
@@ -596,9 +607,9 @@ pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32,
     vm.compile_at(move bytes, name, prefix, referrer, 0, 0, false)?
 }
 
-priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, library: bool) -> u32 needs { Io } fails { Throw } {
+priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, lazy: bool) -> u32 needs { Io } fails { Throw } {
     let script = vm.scripts.len().to_u32()
-    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, library, hidden: std.bytes.starts_with(name, "node:internal/binding/") })
+    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/"), library: std.bytes.starts_with(name, "node:") })
     let r = try {
         let ast = parse_program(move bytes, false, false)?
         compile_script(mut vm, move ast, script)?
@@ -751,7 +762,8 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         },
         // runModule(id, timeout, breakOnSigint): evaluation promise
         66 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), true, vm.mods.recs[vm.int_arg(base, argc, 0).to_u64()].realm, if a1 is .Num(n) { n } else { -1.0 }, vm.to_boolean(a2))?,
-        67 => .Obj(vm.module_namespace(vm.int_arg(base, argc, 0).to_u32())),
+        // moduleNamespace(id, deferred)
+        67 => .Obj(vm.module_namespace(vm.int_arg(base, argc, 0).to_u32(), vm.to_boolean(a1))),
         // compileBuiltin(name, "params"): the wrapped function, or undefined
         68 => {
             let name = vm.text_of(a0)
@@ -813,12 +825,12 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             }
             .Undef
         },
-        // moduleRequests(id): [specifier, attribute, value, ...] for each request
+        // moduleRequests(id): [specifier, phase, attribute, value, ...] for each request
         78 => {
             let list = vm.new_array([])
             vm.handles.push(.Obj(list))
             for q in vm.mods.recs[vm.int_arg(base, argc, 0).to_u64()].code.requests.clone() {
-                let row: Vec<Value> = [.Str(q.spec)]
+                let row: Vec<Value> = [.Str(q.spec), .Num(q.phase.to_f64())]
                 for a in q.attrs { row.push(.Str(a)) }
                 vm.array_push(list, .Obj(vm.new_array(row)))
             }
@@ -845,6 +857,7 @@ pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
     vm.init_stack_accessor()
     vm.node.on = true
     sys_ignore_sigpipe()
+    sys_open_missing_stdio()
     let r = try {
         let sys = vm.install_sys()
         vm.handles.push(.Obj(sys))
