@@ -805,6 +805,7 @@ Exceptions of C++ do not cross into Blood.
 | `v8_env.blood`, `v8_embed.blood` | `node::` functions; the part that is JavaScript is `lib/internal/addons_v8.js` |
 | `v8_cppgc.blood` | V8's collector for objects of C++ |
 | `v8_zlib.blood` | The C functions of zlib, which node exports |
+| `v8_profile.blood` | `v8::CpuProfiler` and the sampling heap profiler, on top of `profile.blood` |
 
 Rules:
 
@@ -813,6 +814,10 @@ Rules:
 - An exception of JavaScript waits in the innermost `TryCatch`, and is thrown when the callback returns to JavaScript.
 - An interceptor (`SetHandler`) makes the object a proxy whose traps call the addon.
 - A store of bytes that an addon holds (`BackingStore`) is a pin: the bytes stay where they are until both sides let go.
+- A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
+
+`tools/addon_packages.mjs --bin ./bode` installs packages from npm that use this API or NAN, builds them with node-gyp run by
+bode, and uses each one. It needs the network and a C++ compiler.
 
 Not the same as in Node:
 

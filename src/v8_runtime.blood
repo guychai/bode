@@ -11,6 +11,10 @@ pub const VH_MICROTASKS: u8 = 2
 
 pub struct V8More {
     hooks: Vec<V8Hook> = []
+    /// Whether messages have a stack trace.
+    message_traces: bool = false
+    /// Contexts that say they allow no code from strings. Node allows it to all that addons make.
+    no_codegen: Vec<u32> = []
     /// Collections since the hooks were called.
     collected: u32 = 0
     hashes: u32 = 0
@@ -218,7 +222,8 @@ pub fn Vm.v8_is_node(vm: Vm, slot: u64) -> bool needs { Io } { vm.v8_realm_of(sl
 
 // ---------------------------------------------------------------- messages and stack traces
 
-priv fn Vm.v8_new_message(mut vm: Vm, e: Value) -> u32 needs { Io } {
+/// What a Message tells about `e`, which was thrown at `pos` of `script`.
+priv fn Vm.v8_new_message(mut vm: Vm, e: Value, script: u32, pos: u32) -> u32 needs { Io } {
     let mark = vm.handles.len()
     vm.handles.push(e)
     let text = "Uncaught "
@@ -228,27 +233,15 @@ priv fn Vm.v8_new_message(mut vm: Vm, e: Value) -> u32 needs { Io } {
         else { let r = try vm.to_string_value(e); if r is .Ok(v) { if v is .Str(s) { text = "Uncaught ${vm.str_to_utf8(s)}" } } else { vm.exc = .Undef } }
     } else { let r = try vm.to_string_value(e); if r is .Ok(v) { if v is .Str(s) { text = "Uncaught ${vm.str_to_utf8(s)}" } } else { vm.exc = .Undef } }
     let place: Vec<Value> = [.Undef, .Num(0.0), .Str(A_EMPTY), .Num(1.0)]
-    if e is .Obj(o) && vm.dbg.syntax == o {
-        let (line, col) = vm.source_position(vm.dbg.syntax_script, vm.dbg.syntax_pos)
-        place = [vm.str_value(vm.scripts[vm.dbg.syntax_script.to_u64()].name), .Num(line.to_f64()), vm.v8_source_line(vm.dbg.syntax_script, vm.dbg.syntax_pos), .Num(col.to_f64())]
-    } else if vm.throw_line(e) is .Obj(l) { place = [vm.v8_elem(l, 0), vm.v8_elem(l, 1), vm.v8_elem(l, 2), vm.v8_elem(l, 3)] }
-    for p in place { vm.handles.push(p) }
-    let sites = vm.throw_sites(e)
+    if script != NONE { if vm.line_at(script, pos) is .Obj(l) { vm.handles.push(.Obj(l)); place = [vm.v8_elem(l, 0), vm.v8_elem(l, 1), vm.v8_elem(l, 2), vm.v8_elem(l, 4)] } }
+    if place[0] is .Str(s) { if vm.str_len(s) == 0 { place[0] = .Undef } }
+    let sites = if vm.node.v8.more.message_traces { vm.throw_sites(e) } else { [] }
     let trace = vm.v8_trace_of(sites)
     vm.handles.push(.Obj(trace))
     let t = vm.str_value(text)
     let m = vm.v8_data_new(VD_MESSAGE, 0, 0, [t, place[0], place[1], place[2], place[3], .Obj(trace), e])
     vm.handles.truncate(mark)
     m
-}
-
-priv fn Vm.v8_source_line(mut vm: Vm, script: u32, pos: u32) -> Value {
-    let src = vm.scripts[script.to_u64()].src.view_of()
-    let from = std.num.min(pos.to_u64(), src.len())
-    let to = from
-    while from > 0 && src[from - 1] != 10 { from -= 1 }
-    while to < src.len() && src[to] != 10 { to += 1 }
-    vm.new_str(decode_utf8(src[from..to]))
 }
 
 priv fn Vm.v8_trace_of(mut vm: Vm, sites: Vec<CallSite>) -> u32 {
@@ -346,7 +339,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
             }
             vm.v8_local(e)
         },
-        V_EXCEPTION_CREATE_MESSAGE => { let m = vm.v8_new_message(vm.v8_value(a.at(1))); vm.v8_local(.Obj(m)) },
+        V_EXCEPTION_CREATE_MESSAGE => { let e = vm.v8_value(a.at(1)); let (script, pos) = vm.thrown_place(e); let m = vm.v8_new_message(e, script, pos); vm.v8_local(.Obj(m)) },
         V_EXCEPTION_GET_STACK_TRACE => {
             let e = vm.v8_value(a.at(0))
             let sites = vm.throw_sites(e)
@@ -373,7 +366,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_TRY_CATCH_MAKE => {
             for w in 0..6u64 { poke64(a.at(0) + w * 8, 0) }
             poke64(a.at(0), a.at(1))
-            vm.node.v8.tries.push(V8Try { at: a.at(0), level: vm.node.v8.levels.len(), exc: .Undef, caught: false, again: false, verbose: false, message: .Undef })
+            vm.node.v8.tries.push(V8Try { at: a.at(0), level: vm.node.v8.levels.len(), exc: .Undef, caught: false, again: false, verbose: false, silent: false, message: .Undef, script: NONE, pos: 0 })
             0
         },
         V_TRY_CATCH_END => {
@@ -397,14 +390,15 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
                 V_TRY_CATCH_RETHROW => flag(t.again),
                 V_TRY_CATCH_EXCEPTION => if t.caught { vm.v8_local(t.exc) } else { 0 },
                 V_TRY_CATCH_MESSAGE => {
-                    if !t.caught { return 0 }
-                    if t.message is .Undef { let m = vm.v8_new_message(t.exc); vm.node.v8.tries[i].message = .Obj(m) }
+                    if !t.caught || t.silent { return 0 }
+                    if t.message is .Undef { let m = vm.v8_new_message(t.exc, t.script, t.pos); vm.node.v8.tries[i].message = .Obj(m) }
                     vm.v8_local(vm.node.v8.tries[i].message)
                 },
                 V_TRY_CATCH_RE_THROW => { if !t.caught { return 0 }; vm.node.v8.tries[i].again = true; vm.v8_local(.Undef) },
                 V_TRY_CATCH_SET_RETHROW => { vm.node.v8.tries[i].again = a.at(1) & 1 != 0; 0 },
                 V_TRY_CATCH_RESET | V_TRY_CATCH_RESET_INTERNAL => { vm.node.v8.tries[i].caught = false; vm.node.v8.tries[i].again = false; vm.node.v8.tries[i].exc = .Undef; vm.node.v8.tries[i].message = .Undef; 0 },
                 V_TRY_CATCH_SET_VERBOSE => { vm.node.v8.tries[i].verbose = a.at(1) & 1 != 0; 0 },
+                V_TRY_CATCH_SET_CAPTURE_MESSAGE => { vm.node.v8.tries[i].silent = a.at(1) & 1 == 0; 0 },
                 // (this, context)
                 V_TRY_CATCH_STACK_TRACE => { if !t.caught { return 0 }; vm.v8_in(a.at(1)); vm.v8_stack_of(t.exc)? },
                 _ => 0,
@@ -567,8 +561,8 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
             if w == 0 { vm.v8_local(.Undef) } else { vm.v8_slot(w) }
         },
         V_CONTEXT_GET_NUMBER_OF_EMBEDDER_DATA_FIELDS => 64,
-        V_CONTEXT_ALLOW_CODE_GENERATION_FROM_STRINGS => { let r = vm.v8_realm_of(a.at(0)); vm.realms[r.to_u64()].no_codegen = a.at(1) & 1 == 0; 0 },
-        V_CONTEXT_IS_CODE_GENERATION_FROM_STRINGS_ALLOWED => flag(!vm.realms[vm.v8_realm_of(a.at(0)).to_u64()].no_codegen),
+        V_CONTEXT_ALLOW_CODE_GENERATION_FROM_STRINGS => { let r = vm.v8_realm_of(a.at(0)); if a.at(1) & 1 == 0 { vm.node.v8.more.no_codegen.push(r) } else { let keep: Vec<u32> = []; for x in vm.node.v8.more.no_codegen { if x != r { keep.push(x) } }; vm.node.v8.more.no_codegen = move keep }; 0 },
+        V_CONTEXT_IS_CODE_GENERATION_FROM_STRINGS_ALLOWED => { let r = vm.v8_realm_of(a.at(0)); flag(!vm.realms[r.to_u64()].no_codegen && !vm.node.v8.more.no_codegen.contains(r)) },
         V_CONTEXT_SET_SECURITY_TOKEN | V_CONTEXT_USE_DEFAULT_SECURITY_TOKEN | V_CONTEXT_SET_ERROR_MESSAGE_FOR_CODE_GENERATION_FROM_STRINGS | V_CONTEXT_SET_ERROR_MESSAGE_FOR_WASM_CODE_GENERATION
         | V_CONTEXT_DETACH_GLOBAL | V_CONTEXT_GET_MICROTASK_QUEUE | V_CONTEXT_SET_MICROTASK_QUEUE | V_CONTEXT_SET_ABORT_SCRIPT_EXECUTION => 0,
         V_CONTEXT_GET_SECURITY_TOKEN => vm.v8_local(.Obj(vm.realm_global(vm.v8_realm_of(a.at(0))))),
@@ -648,7 +642,8 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_ISOLATE_ALLOW_JAVASCRIPT_EXECUTION_SCOPE_MAKE | V_ISOLATE_ALLOW_JAVASCRIPT_EXECUTION_SCOPE_END | V_ISOLATE_DISALLOW_JAVASCRIPT_EXECUTION_SCOPE_MAKE | V_ISOLATE_DISALLOW_JAVASCRIPT_EXECUTION_SCOPE_END => 0,
         // ---- what embedders set, and Node has set already
         V_ISOLATE_ADD_MESSAGE_LISTENER | V_ISOLATE_ADD_MESSAGE_LISTENER_WITH_ERROR_LEVEL => { vm.node.v8.more.listeners.push(a.at(1)); 1 },
-        V_ISOLATE_REMOVE_MESSAGE_LISTENERS | V_ISOLATE_SET_CAPTURE_STACK_TRACE_FOR_UNCAUGHT_EXCEPTIONS | V_ISOLATE_SET_FATAL_ERROR_HANDLER | V_ISOLATE_SET_OOM_ERROR_HANDLER | V_ISOLATE_SET_ABORT_ON_UNCAUGHT_EXCEPTION_CALLBACK
+        V_ISOLATE_SET_CAPTURE_STACK_TRACE_FOR_UNCAUGHT_EXCEPTIONS => { vm.node.v8.more.message_traces = a.at(1) & 1 != 0; 0 },
+        V_ISOLATE_REMOVE_MESSAGE_LISTENERS | V_ISOLATE_SET_FATAL_ERROR_HANDLER | V_ISOLATE_SET_OOM_ERROR_HANDLER | V_ISOLATE_SET_ABORT_ON_UNCAUGHT_EXCEPTION_CALLBACK
         | V_ISOLATE_ADD_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_REMOVE_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_AUTOMATICALLY_RESTORE_INITIAL_HEAP_LIMIT | V_ISOLATE_SET_ALLOW_ATOMICS_WAIT
         | V_ISOLATE_CONTEXT_DISPOSED_NOTIFICATION | V_ISOLATE_DATE_TIME_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_LOCALE_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_CLEAR_KEPT_OBJECTS
         | V_ISOLATE_ADD_CALL_COMPLETED_CALLBACK | V_ISOLATE_REMOVE_CALL_COMPLETED_CALLBACK | V_ISOLATE_ADD_BEFORE_CALL_ENTERED_CALLBACK | V_ISOLATE_REMOVE_BEFORE_CALL_ENTERED_CALLBACK

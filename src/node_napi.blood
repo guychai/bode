@@ -92,7 +92,7 @@ pub fn Vm.napi_run(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d:
     let r = vm.napi_talk(env, target, a, b, c, d)
     vm.node.napi.top = handles
     if env != NONE { vm.napi_rethrow(env)? }
-    if !(vm.node.v8.thrown is .Empty) { fail vm.throw_value(std.mem.replace(mut vm.node.v8.thrown, .Empty)) }
+    if vm.node.v8.isolate != 0 { vm.v8_rethrow()? }
     r
 }
 
@@ -106,15 +106,11 @@ pub fn Vm.napi_talk(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d
     let resume = vm.node.napi.resume
     let stack = peek64(block + ST_CO_SP * 8)
     let level: u64 = 0
-    if vm.node.v8.isolate != 0 { if vm.node.v8.entered { vm.node.v8.entered = false } else { level = vm.v8_level_open() } }
+    if vm.node.v8.isolate != 0 { level = vm.v8_level_enter() }
     let r = Native.enter(vm.node.napi.enter, target, a, b, c, d)
     while r != NAPI_RETURNED {
         let frame = peek64(block + ST_FRAME * 8)
-        if r >= V8_CALL {
-            r = if r >= FFI_CALLBACK { Native.call2(vm.node.ffi.resume, frame, vm.ffi_serve((r - FFI_CALLBACK).to_u32(), frame)) }
-                else { let answer = vm.v8_serve((r - V8_CALL).to_u32(), frame); Native.call2(vm.node.v8.resume, frame, answer) }
-            continue
-        }
+        if r >= V8_CALL { r = vm.napi_talk_other(r, frame); continue }
         let answer = vm.napi_serve(r.to_u32(), frame)
         r = Native.call2(resume, frame, answer)
     }
@@ -127,6 +123,13 @@ pub fn Vm.napi_talk(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d
     result
 }
 
+/// Calls of node:ffi and of the C++ API of V8.
+priv fn Vm.napi_talk_other(mut vm: Vm, r: u64, frame: u64) -> u64 needs { Io } {
+    if r >= FFI_CALLBACK { return Native.call2(vm.node.ffi.resume, frame, vm.ffi_serve((r - FFI_CALLBACK).to_u32(), frame)) }
+    let answer = vm.v8_serve((r - V8_CALL).to_u32(), frame)
+    Native.call2(vm.node.v8.resume, frame, answer)
+}
+
 /// Calls `cb(env, a, b, c)`; what it returns is a napi_value or NULL.
 pub fn Vm.napi_into(mut vm: Vm, env: u32, cb: u64, a: u64, b: u64, c: u64) -> Value needs { Io } fails { Throw } {
     let handles = vm.node.napi.top
@@ -137,7 +140,7 @@ pub fn Vm.napi_into(mut vm: Vm, env: u32, cb: u64, a: u64, b: u64, c: u64) -> Va
     if h < 0x1000000000000 && h % 8 == 0 && i > 0 && i <= vm.node.napi.handles.len() { v = vm.node.napi.handles[i - 1] }
     vm.node.napi.top = handles
     vm.napi_rethrow(env)?
-    if !(vm.node.v8.thrown is .Empty) { fail vm.throw_value(std.mem.replace(mut vm.node.v8.thrown, .Empty)) }
+    if vm.node.v8.isolate != 0 { vm.v8_rethrow()? }
     v
 }
 
@@ -325,6 +328,14 @@ priv fn Vm.napi_finalize(mut vm: Vm, r: u32) needs { Io } fails { Throw } {
     if f.finalize == 0 { return }
     if f.no_env { let _ = vm.napi_run(NONE, f.finalize, f.data, f.hint, 0, 0)?; return }
     let _ = vm.napi_into(f.env, f.finalize, f.data, f.hint, 0)?
+}
+
+/// Runs what was queued last, if it lets go of a BackingStore: its deleter does not wait for the event loop.
+pub fn Vm.napi_let_go(mut vm: Vm) needs { Io } fails { Throw } {
+    let .Some(r) = vm.node.napi.queue.pop_back() else { return }
+    if vm.node.napi.refs[r.to_u64()].finalize != vm.node.v8.release { vm.node.napi.queue.push_back(r); return }
+    vm.napi_forget()
+    vm.napi_finalize(r)?
 }
 
 /// Those of addons with experimental features run at once, and may not touch the heap.
