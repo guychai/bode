@@ -163,6 +163,34 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
 
+## Web APIs and newer library modules
+
+All of these are JavaScript in `lib/`; none has native code of its own.
+
+- **Web streams** (`lib/internal/webstreams/`): state lives in private records, not on the objects.
+  Promises that nobody asked for are not made (`record`, `PARKED`, `DEFERRED` in `util.js`), because a
+  promise per chunk is what made pipes slow. A stream crosses to another thread as one end of a
+  `MessageChannel` (`transfer.js`).
+- **`node:vfs`** (`lib/vfs.js`, `lib/internal/vfs/`): providers (memory, real directory, composed) under
+  one path API. `mount.js` puts a file system at a path by wrapping the `fs` operations and the file
+  lookups of the module loaders, so nothing is paid until something is mounted.
+- **`perf_hooks`**: `internal/perf_observe.js` keeps entries and observers. Other modules ask
+  `hasObserver(type)` before they measure anything. The event loop fills `metrics` in `internal/loop.js`;
+  a worker's figures lie in shared memory, so its parent reads them without asking.
+- **`node:bench`** (`lib/internal/bench/`): `declare.js` collects suites, `harness.js` runs them and
+  takes samples, `stream.js` turns that into records, and `cli.js` runs files in shared or separate
+  processes that send their records back.
+- **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
+  normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
+- **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
+  `eventsource.js` and `websocket.js` sit on top. With no hash function in the build, integrity
+  metadata and `Sec-WebSocket-Accept` are not verified.
+- **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
+  answers travel over the control channels of workers, and a thread that ends loses its locks.
+- `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
+  ERR_NO_CRYPTO, as in a Node built without OpenSSL.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
