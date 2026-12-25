@@ -511,6 +511,49 @@ pub fn Vm.jit_push(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
+/// Array.prototype.pop. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_take_last(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let o = c.object(base + 1)
+    if o == NONE || c.guess(base + 1) != TY_OBJ || !vm.is_simple_array(o) { return NONE }
+    let have = vm.objs[o.to_u64()].elems.len()
+    if have == 0 { return NONE }
+    let sample = vm.objs[o.to_u64()].elems[have - 1]
+    c.settle()
+    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) { return NONE }
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    let d = c.object_at(base + 1)
+    c.need_kind(base + 1, d, l.k_array, CA_ARRAY)
+    let n = c.take()
+    let v = c.take_x()
+    let slow = c.other_way()
+    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.o_extensible.to_i32()), 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.load64(n, mem(d, elems + 8))
+    c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    c.a.sub_i(n, 1)
+    c.a.jcc(CC_B, slow)
+    c.a.mov(RCX, n)
+    c.a.shl_i(RCX, 4)
+    c.a.add_m(RCX, mem(d, elems))
+    c.a.cmp8_mi(mem(RCX, 0), l.empty.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.load128(v, mem(RCX, 0))
+    c.a.store64(mem(d, elems + 8), n)
+    c.a.store32(mem(d, l.array_len.to_i32()), n)
+    let i: u64 = 0
+    while i < c.facts.len() { if c.facts[i].kind == CA_ELEMS { c.drop_fact(i) } else { i += 1 } }
+    c.pops(2)
+    c.hold(v + 16)
+    c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: v, dirty: true, hint: sample })
+    c.pc + 1
+}
+
 // ---------------------------------------------------------------- new
 
 /// Properties that constructor `p` sets on what it makes, roughly.
@@ -525,44 +568,110 @@ priv fn Vm.jit_fields_of(vm: Vm, p: u32) -> u64 {
 
 pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let base = c.slots.len() - argc.to_u64() - 2
+    // for `super(...)` new.target is in the place of `this`
+    let whose = if c.op is .SuperCall(_) { base + 1 } else { base }
     let f = c.object(base)
-    if f == NONE { return if c.guess(base) == TY_UNKNOWN { c.unknown() } else { c.step() } }
+    let t = c.object(whose)
+    if f == NONE || t == NONE { return if c.guess(base) == TY_UNKNOWN || c.guess(whose) == TY_UNKNOWN { c.unknown() } else { c.step() } }
     let l = c.l
     let Kind.Closure { proto, realm, derived, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
     if c.alloc == 0 || l.packed == 0 || realm != vm.realm || !vm.is_constructor(.Obj(f)) || vm.protos[proto.to_u64()].code_at == NOT_COMPILED || c.noted(JR_SHAPE) >= 3 { return c.step() }
-    let shape = vm.shape_of(f)
-    let at = vm.find_prop(f, .Atom(A_PROTOTYPE))
-    if derived || shape <= DICT_SHAPE || at == NONE { return c.step() }
-    let q = vm.objs[f.to_u64()].props[at.to_u64()]
-    let .Obj(p) = q.value else { return c.step() }
-    let fresh = vm.root_shape(.Obj(p), 0)
-    if q.flags & F_ACCESSOR != 0 || fresh <= DICT_SHAPE || !c.need(base, TY_OBJ) { return c.step() }
+    if !c.need(base, TY_OBJ) || !c.need(whose, TY_OBJ) { return c.step() }
     let d = c.object_at(base)
-    c.need_shape(base, d, shape)
     let out = c.side(JR_SHAPE)
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
     c.a.jcc(CC_NE, out)
     c.a.cmp32_mi(mem(d, l.closure_proto.to_i32()), proto.to_i32())
     c.a.jcc(CC_NE, out)
-    c.a.load64(RAX, mem(d, l.o_props.to_i32()))
-    let value = (at * l.prop_size + l.p_value).to_i32()
-    c.a.cmp8_mi(mem(RAX, value), l.obj.to_u8())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp32_mi(mem(RAX, value + 8), p.to_i32())
-    c.a.jcc(CC_NE, out)
-    // the object
-    c.flush(c.pc)
-    let bytes = room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64())
-    c.allocate(bytes)
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
-    c.set_proto(p)
-    c.give_room(l.o_props, 0, bytes, l.prop_size.to_u64())
-    c.stamp(fresh, CLASS_OBJECT)
-    let this = c.home(base + 1)
-    c.a.store64_i(this, l.obj.to_i32())
-    c.a.store64(this.plus(8), RSI)
+    if !derived {
+        // the prototype for what is made
+        let shape = vm.shape_of(t)
+        let at = vm.find_prop(t, .Atom(A_PROTOTYPE))
+        if shape <= DICT_SHAPE || at == NONE { return c.step() }
+        let q = vm.objs[t.to_u64()].props[at.to_u64()]
+        let .Obj(p) = q.value else { return c.step() }
+        let fresh = vm.root_shape(.Obj(p), 0)
+        if q.flags & F_ACCESSOR != 0 || fresh <= DICT_SHAPE { return c.step() }
+        let dt = c.object_at(whose)
+        c.need_shape(whose, dt, shape)
+        c.a.load64(RAX, mem(dt, l.o_props.to_i32()))
+        let value = (at * l.prop_size + l.p_value).to_i32()
+        c.a.cmp8_mi(mem(RAX, value), l.obj.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.cmp32_mi(mem(RAX, value + 8), p.to_i32())
+        c.a.jcc(CC_NE, out)
+        // the object
+        c.flush(c.pc)
+        let bytes = room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64())
+        c.allocate(bytes)
+        c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
+        c.set_proto(p)
+        c.give_room(l.o_props, 0, bytes, l.prop_size.to_u64())
+        c.stamp(fresh, CLASS_OBJECT)
+        c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
+        c.a.store64(mem(R15, WORDS_THIS * 8 + 8), RSI)
+    } else {
+        // `super` will make it
+        c.flush(c.pc)
+        c.a.store64_i(mem(R15, WORDS_THIS * 8), l.empty.to_i32())
+    }
+    let target = c.home(whose)
+    c.a.load64(RAX, target.plus(8))
+    c.a.store64(mem(R15, WORDS_TARGET * 8), RAX)
     // and the call
     c.drop_facts()
     c.pins = 0
     c.call_out(argc, c.construct)
+}
+
+/// The function that `super` calls: the prototype of the one on top.
+pub fn Vm.jit_super_ctor(mut vm: Vm, mut c: Jc) -> u32 {
+    let i = c.top()
+    let o = c.object(i)
+    if o == NONE { return if c.guess(i) == TY_UNKNOWN { c.unknown() } else { c.step() } }
+    let shape = vm.shape_of(o)
+    if shape <= DICT_SHAPE || !(vm.objs[o.to_u64()].kind is .Closure { .. }) || c.noted(JR_SHAPE) >= 3 { return c.step() }
+    let .Obj(p) = vm.objs[o.to_u64()].proto else { return c.step() }
+    if !c.need(i, TY_OBJ) { return c.step() }
+    let d = c.object_at(i)
+    c.need_shape(i, d, shape)
+    c.pop()
+    c.push_k(.Obj(p))
+    c.pc + 1
+}
+
+/// The arguments from the one with number `i` on, as an array. Up to four are taken here.
+pub fn Vm.jit_rest(mut vm: Vm, mut c: Jc, i: u32) -> u32 {
+    let p = vm.intr[I_ARRAY_PROTO]
+    if p == NONE || c.alloc == 0 || i > 1000 || c.l.packed == 0 { return c.step() }
+    let l = c.l
+    let i = i.to_i32()
+    c.vacate()
+    let slow = c.other_way()
+    c.a.cmp32_mi(mem(R12, l.f_argc.to_i32()), i + 4)
+    c.a.jcc(CC_A, slow)
+    c.allocate(64)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
+    c.a.store32_i(mem(RBX, l.array_len.to_i32()), 0)
+    c.a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
+    c.set_proto(p)
+    c.give_room(l.o_elems, 0, 64, 16)
+    c.stamp(NO_SHAPE, CLASS_ARRAY)
+    let done = c.a.label()
+    c.a.load32(RCX, mem(R12, l.f_argc.to_i32()))
+    c.a.sub_i(RCX, i)
+    c.a.jcc(CC_BE, done)
+    c.a.store32(mem(RBX, l.array_len.to_i32()), RCX)
+    c.a.store64(mem(RBX, l.o_elems.to_i32() + 8), RCX)
+    c.a.load32(RDX, mem(R12, l.f_base.to_i32()))
+    c.a.shl_i(RDX, 4)
+    c.a.add_m(RDX, mem(R15, l.v_stack))
+    // those that are not there are not looked at
+    for j in 0..4i32 { c.a.load128(0, mem(RDX, (i + j) * 16)); c.a.store128(mem(RBP, j * 16), 0) }
+    c.a.bind(done)
+    c.push_reg(TY_OBJ, RSI)
+    let id = c.name_it(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+    c.pc + 1
 }

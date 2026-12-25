@@ -111,7 +111,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 36);
+    const pick = r.int(d > 2 ? 15 : 42);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -142,6 +142,13 @@ class Maker {
       case 32: { const v = `v${this.names++}`; return `${pad}{ const ${v} = [${this.num(2)}, ${this.any()}, x]; ${r.of([`${v}.push(y)`, `${v}[3] = y`, `${v}.length = 1`, `${v}.name = 1`])}; ${r.of([`log(${v})`, `keep = ${v}`, `x = ${v}[0]`, `y = ${v}.push(1, 2)`])}; }\n`; }
       case 33: return `${pad}x = ((n) => ${r.of(['n + this_', '(() => n * 2)()', 'n > 2 ? n - 1 : y', '{ n += 1; return n; }'])})(${this.num(2)});\n`;
       case 34: return `${pad}log(${r.of(['keep', 'keep.p', 'keep?.a', 'arr[arr.length - 1]'])});\n`;
+      case 35: { const v = `v${this.names++}`; return `${pad}{ const ${v} = new ${r.of(['Deep', 'Deep', 'Deeper', 'Rested', 'Sub', 'Own'])}(${this.num(2)}, ${this.any()}); ${r.of([`x = ${v}.half`, `y = ${v}.v`, `log(${v})`, `${v}.half = x; log(${v})`, `keep = ${v}`, `x = ${v}.bump?.(2)`, `z = Own.peek(${r.of([v, v, 'inst', 'x'])})`])}; }\n`; }
+      case 36: return `${pad}${r.of(['x', 'y', 'z'])} = o[${r.of(['key', 'key', 'z', 's', '["p", "q", "none"][c & 3]', '"" + x', 's[1]'])}];\n`;
+      case 37: return `${pad}${r.of(['z = s[#]', 'x = s.charCodeAt(#)', 'z = "abc"[#]', 'z = ("" + x)[#]']).replace('#', () => this.index(1))};\n`;
+      case 38: return `${pad}log(rest(${Array.from({ length: r.int(7) }, () => this.any()).join(', ')}));\n`;
+      case 39: return `${pad}${r.of(['x', 'y', 'z'])} = ${r.of(['arr', 'arr', '[1, 2, x]', '[]', 'q'])}.${r.of(['pop?.()', 'length'])};\n`;
+      case 40: return `${pad}if (${r.of(['s', 'z', '("" + x)', '[s, "a"].join("")', 's.slice(0, 5)', '(s + "x")'])} ${r.of(['===', '!==', '=='])} ${r.of(['s', '("" + y)', '[s, "a"].join("")', '(s + "a")', '"abc"', 's.slice(0, 5)'])}) ${r.of(['x', 'c'])} = ${this.num(2)};\n`;
+      case 41: return `${pad}log(typeof ${r.of(['inst', 'o', 'arr', 'keep', 'z', 'inc', 'Sub', 'Math.sin', 'null', 'q', 'arr[1]'])});\n`;
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -189,6 +196,11 @@ const K = 5;
 var g = 3;
 class Base { constructor(v) { this.v = v; } add(n) { return this.v + n; } mix(n) { this.v = n; return this.v | 0; } over(n) { return n - 1; } get dbl() { return this.v * 2; } }
 class Sub extends Base { constructor(v) { super(v); this.extra = 1; } over(n) { return super.over(n) + this.extra; } }
+class Deep extends Base { constructor(v, w) { super(w === undefined ? v : v + 1); if (v > 5) this.deep = new.target.name; } get half() { return this.v / 2; } set half(n) { this.v = n * 2; } }
+class Deeper extends Deep { f = this.v; constructor(...a) { super(...a); if (a[1] === null) return { half: a }; } get half() { return super.half + 1; } }
+class Rested extends Deep { get half() { if (this.v > 1000) throw new RangeError('big'); return rest(this.v, 1); } }
+class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
+function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }
 function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }

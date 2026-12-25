@@ -75,13 +75,18 @@ pub struct JitExit {
 }
 
 /// Executable memory. It is reserved at once and used from the start to the end; when it is full, all code is dropped.
+pub const WORDS_TARGET: i32 = 3
+pub const WORDS_THIS: i32 = 4
+pub const WORDS_CHARS: u64 = 8
+
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
 
 pub struct JitState {
-    /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, and how many more
-    /// backward jumps until it has to pause.
-    words: [u64; 4] = [0, 0, 4000, 0]
+    /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
+    /// backward jumps until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
+    /// strings of one ASCII character, two in each word.
+    words: [u64; 72] = [0; 72]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -102,6 +107,7 @@ pub struct JitState {
     enter: u64 = 0
     leave: u64 = 0
     call: u64 = 0
+    same: u64 = 0
     truth: u64 = 0
     construct: u64 = 0
     /// Makes an object; 0 if that is for the interpreter.
@@ -147,6 +153,8 @@ priv fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     let at = Libc.mmap_at(0, JIT_REGION, 0, 0x4022, -1, 0)
     if at == 0xFFFFFFFFFFFFFFFF { vm.jit.on = false; return }
     vm.jit.room = at
+    vm.jit.words[2] = JIT_ROUNDS
+    for i in 0..128u64 { vm.jit.words[WORDS_CHARS + i / 2] |= vm.intern([i.to_u16()]).to_u64() << (32 * (i % 2)) }
     vm.jit_shared_code()
 }
 
@@ -248,6 +256,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_call(mut a, true)
     vm.jit_shared_alloc(mut a)
     vm.jit_shared_truth(mut a)
+    vm.jit_shared_same(mut a)
     if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
 }
 
@@ -256,7 +265,7 @@ pub const JIT_SPARE: u64 = 256
 
 /// A call of the function at address rdx with ecx arguments above it and `this`. rsi is where the caller goes on,
 /// eax and ebx what `leave` gets when this is not a call of a closure with machine code.
-/// For `new`, `this` is an object already and the function known to be a constructor.
+/// For `new`, `this` and new.target are in `words` and the function is known to be a constructor.
 priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     let l = vm.jit.layout
     let slow = a.label()
@@ -267,8 +276,10 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     a.add(RDI, R13)
     a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_closure.to_u8())
     a.jcc(CC_NE, slow)
-    a.cmp8_mi(mem(RDI, (if news { l.closure_derived } else { l.closure_class }).to_i32()), 0)
-    a.jcc(CC_NE, slow)
+    if !news {
+        a.cmp8_mi(mem(RDI, l.closure_class.to_i32()), 0)
+        a.jcc(CC_NE, slow)
+    }
     a.load32(R8, mem(RDI, l.closure_proto.to_i32()))
     a.shl_i(R8, 6)
     // a proto newer than the table has no entry
@@ -315,7 +326,7 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     // nothing was changed so far, except this
     let this_done = a.label()
     let coerce = a.label()
-    a.lea(R9, mem(RDX, 16))
+    if news { a.lea(R9, mem(R15, WORDS_THIS * 8)) } else { a.lea(R9, mem(RDX, 16)) }
     if !news {
         a.load32(RAX, mem(R8, (JT_REALM * 8 + 4).to_i32()))
         a.test32(RAX, RAX)
@@ -362,7 +373,7 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     let nt_done = a.label()
     if news {
         a.store64_i(mem(R12, l.f_nt.to_i32()), l.obj.to_i32())
-        a.load64(RAX, mem(RDX, 8))
+        a.load64(RAX, mem(R15, WORDS_TARGET * 8))
         a.store64(mem(R12, l.f_nt.to_i32() + 8), RAX)
     } else {
         a.store64_i(mem(R12, l.f_nt.to_i32()), l.undef.to_i32())
@@ -471,6 +482,56 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.bind(fail)
     a.imm(RAX, -1)
     a.add_i(RSP, 8)
+    a.ret()
+}
+
+/// Whether the strings at rax and rdx, both of rcx units, are the same: tells it by the zero flag. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_same(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    vm.jit.same = a.here()
+    a.push(RSI)
+    a.push(RDI)
+    for (to, from) in [(RSI, RAX), (RDI, RDX)] {
+        let own = a.label()
+        let done = a.label()
+        a.load32(to, mem(from, l.s_buf.to_i32()))
+        a.cmp32_i(to, -1)
+        a.jcc(CC_E, own)
+        a.imul_i(to, to, l.strbuf_size.to_i32())
+        a.add_m(to, mem(R15, l.v_str_bufs))
+        a.load64(to, mem(to, l.sb_units.to_i32()))
+        a.jmp(done)
+        a.bind(own)
+        a.load64(to, mem(from, l.s_own.to_i32()))
+        a.bind(done)
+    }
+    let four = a.label()
+    let one = a.label()
+    let out = a.label()
+    a.bind(four)
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_B, one)
+    a.load64(RAX, mem(RSI, 0))
+    a.cmp_m(RAX, mem(RDI, 0))
+    a.jcc(CC_NE, out)
+    a.add_i(RSI, 8)
+    a.add_i(RDI, 8)
+    a.sub_i(RCX, 4)
+    a.jmp(four)
+    a.bind(one)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, out)
+    a.load16(RAX, mem(RSI, 0))
+    a.load16(RDX, mem(RDI, 0))
+    a.cmp32(RAX, RDX)
+    a.jcc(CC_NE, out)
+    a.add_i(RSI, 2)
+    a.add_i(RDI, 2)
+    a.sub_i(RCX, 1)
+    a.jmp(one)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
     a.ret()
 }
 
