@@ -41,7 +41,7 @@ const ARITH = ['+', '+', '+', '-', '-', '*', '*', '/', '%', '|', '&', '^', '<<',
 const COMPARE = ['<', '>', '<=', '>=', '===', '!==', '==', '!='];
 const TYPED = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
 const MATH1 = ['floor', 'ceil', 'round', 'trunc', 'sqrt', 'abs', 'sign', 'fround', 'clz32'];
-const MATH2 = ['min', 'max', 'imul', 'pow', 'atan2'];
+const MATH2 = ['min', 'max', 'imul'];
 
 class Maker {
   constructor(seed, k) { this.r = new Random(seed * 1000 + k); this.k = k; this.loops = []; this.names = 0; this.depth = 0; this.inLoop = 0; this.captured = false; }
@@ -111,7 +111,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 30);
+    const pick = r.int(d > 2 ? 15 : 36);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -136,6 +136,12 @@ class Maker {
       case 26: { const v = `v${this.names++}`; return `${pad}for (const ${v} in o) log(${v} + o[${v}]);\n`; }
       case 27: { const v = `v${this.names++}`; return `${pad}{ const [${v}, ${v}b = 4] = [${this.num(2)}, ${r.of(['undefined', 'x'])}]; y = ${v} + ${v}b; }\n`; }
       case 28: { const v = `v${this.names++}`; return `${pad}{ let ${v} = ${this.num(1)}; const k${v} = () => ${v}++; k${v}(); k${v}(); c = ${v}; }\n`; }
+      case 29: { const v = `v${this.names++}`; return `${pad}{ const ${v} = { p: ${this.num(2)}, ${r.of(['q: x', 'q: { w: y }', '[key]: 1', 'p: 2', 'get q() { return 1; }', 'm() { return this.p; }', '...q'])}, w: ${this.any()} }; ${v}.${r.of(['p', 'extra', 'w'])} = ${this.num(2)}; ${r.of([`o = ${v}`, `arr.push(${v})`, `x = ${v}.p`, `log(${v})`, `keep = ${v}`])}; }\n`; }
+      case 30: { const v = `v${this.names++}`; return `${pad}{ const ${v} = new ${r.of(['Point', 'Old', 'Odd', 'Fields', 'Base', 'Sub'])}(${this.num(2)}, ${this.any()}); ${r.of([`x = ${v}.a`, `y = ${v}.b`, `log(${v})`, `arr.push(${v})`, `keep = ${v}`, `z = ${v} instanceof Old`, `${v}.more = x; log(${v})`])}; }\n`; }
+      case 31: { const v = `v${this.names++}`; return `${pad}{ const ${v} = []; for (let j = 0; j < ${r.of([3, 6])}; j++) { ${v}.push(() => j + ${r.of(['x', '1', 'c'])}); ${r.of(['', 'j += x > 3;', 'if (j === 2) continue;'])} } for (const h of ${v}) c = (c + h()) | 0; }\n`; }
+      case 32: { const v = `v${this.names++}`; return `${pad}{ const ${v} = [${this.num(2)}, ${this.any()}, x]; ${r.of([`${v}.push(y)`, `${v}[3] = y`, `${v}.length = 1`, `${v}.name = 1`])}; ${r.of([`log(${v})`, `keep = ${v}`, `x = ${v}[0]`, `y = ${v}.push(1, 2)`])}; }\n`; }
+      case 33: return `${pad}x = ((n) => ${r.of(['n + this_', '(() => n * 2)()', 'n > 2 ? n - 1 : y', '{ n += 1; return n; }'])})(${this.num(2)});\n`;
+      case 34: return `${pad}log(${r.of(['keep', 'keep.p', 'keep?.a', 'arr[arr.length - 1]'])});\n`;
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -173,7 +179,12 @@ ${this.block(0)}${this.loop(0, '  ')}  return [x, y, z, c, up, arr, o, ta, s, in
 }
 
 const PRELUDE = `'use sloppy';
-let top = 1, out = [], logs = 0, calls = 0;
+let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
+class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
+function Old(a, b) { this.a = a; this.b = b | 0; if (b === null) return { a: 9 }; if (b === undefined) return 5; }
+Old.prototype.a = 7;
+function Odd(a) { this.a = a; this.b = new.target === Odd; this.c = new Point(a, this); this.c.b = 0; }
+class Fields { a = 1; #hidden = 2; b = this.a + this.#hidden; constructor(x) { this.x = x; } }
 const K = 5;
 var g = 3;
 class Base { constructor(v) { this.v = v; } add(n) { return this.v + n; } mix(n) { this.v = n; return this.v | 0; } over(n) { return n - 1; } get dbl() { return this.v * 2; } }

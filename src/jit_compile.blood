@@ -29,7 +29,7 @@ pub fn jump_targets(op: Op) -> (u32, u32) {
 }
 
 /// Whether the instruction after this one is not reached from it.
-priv fn ends_path(op: Op) -> bool { op is .Jmp(_) | .Return | .Throw | .ThrowRef(_) | .ThrowConst(_) | .ThrowTypeMsg(_) | .ThrowSuperDelete | .ThrowIterNoThrow }
+pub fn ends_path(op: Op) -> bool { op is .Jmp(_) | .Return | .Throw | .ThrowRef(_) | .ThrowConst(_) | .ThrowTypeMsg(_) | .ThrowSuperDelete | .ThrowIterNoThrow }
 
 /// Whether `vm.code` may hold another form of it by now.
 pub fn has_cache(op: Op) -> bool {
@@ -57,7 +57,7 @@ pub fn op_name(op: Op) -> str {
 
 /// How many values an instruction takes from the stack and puts on it when it does not jump. None for those that machine
 /// code does not go on after.
-priv fn stack_effect(op: Op) -> Option<(u64, u64)> {
+pub fn stack_effect(op: Op) -> Option<(u64, u64)> {
     match op {
         .Nop | .Debugger | .PushEnv(_) | .PopEnv | .CopyEnv | .SetGlobal(_) | .RequireObject | .RequireObjectCoercible | .ArrayHole | .CopyRest | .SetHome | .SetFnName { .. }
         | .TryStart(_) | .TryEnd | .TryStartBelow(_) | .IterRegsClose(_) | .IterRegsCloseQuiet(_) | .SetLocal(_) | .SetLocalChecked { .. } | .SetEnv { .. } | .SetEnvChecked { .. } => .Some((0, 0)),
@@ -209,7 +209,7 @@ priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc {
     Jc {
         a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, fun, start: vm.frames[fi].code.to_u64(), slots,
         rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
-        leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, epoch: vm.epoch, env: vm.frames[fi].env, argc: vm.frames[fi].argc, last_exit: (NONE, 0, 0, 0),
+        leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, env: vm.frames[fi].env, argc: vm.frames[fi].argc, last_exit: (NONE, 0, 0, 0),
     }
 }
 
@@ -332,6 +332,7 @@ priv fn Vm.jit_translate(mut vm: Vm, mut c: Jc, pc: u32) {
         let .Some(w) = c.ways.try_pop() else { break }
         c.a.bind(w.label)
         c.env = w.env
+        c.scopes = w.scopes
         c.slots = w.slots
         c.facts = w.facts
         c.recount()
@@ -354,8 +355,16 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) {
         if c.slots.len() > c.f.fixed + JIT_SPARE - 16 { c.failed = true }
         if c.failed { return }
         c.pins = 0
+        let back = c.pc >= pc
         c.pc = pc
         c.op = vm.jit_op_at(c.start + pc.to_u64())
+        if back && c.counted && c.f.ways[pc.to_u64()] == WAYS_LOOP {
+            let label = c.a.label()
+            let id = c.new_exit(JX_PAUSE, 0)
+            c.stub(label, id)
+            c.a.add64_mi(mem(R15, 16), -1)
+            c.a.jcc(CC_S, label)
+        }
         if c.a.code.len() > CODE_LIMIT { c.cold(); return }
         if c.f.ways[pc.to_u64()] >= 2 && !c.fresh {
             if !c.goto(pc) { return }
@@ -413,21 +422,20 @@ priv fn Jc.after_step(mut c: Jc, op: Op, pops: u64, pushes: u64) {
         .IterRegsNext(s) | .IterRegsRest(s) | .IterRegsClose(s) | .IterRegsCloseQuiet(s) => {
             for i in [s.to_u64() + 1, s.to_u64() + 2] { if i < c.f.fixed { c.unlink(i); c.slots[i] = Slot {} } }
         },
-        .PushEnv(_) => c.env = NONE,
-        .PopEnv => c.env = NONE,
+        .PushEnv(n) => c.scopes.push(n),
         _ => {},
     }
 }
 
 /// Notes a way that begins at `label` with the present state, less `pops` values.
 pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
-    c.ways.push(Way { label, pc: c.pc, to, step: false, pops, undef: false, env: c.env, slots: c.slots.clone(), facts: c.facts.clone() })
+    c.ways.push(Way { label, pc: c.pc, to, step: false, pops, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
 }
 
 /// A label for the unusual case of an instruction, in which the interpreter does it and the path goes on.
 pub fn Jc.other_way(mut c: Jc) -> u32 {
     let label = c.a.label()
-    c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, pops: 0, undef: false, env: c.env, slots: c.slots.clone(), facts: c.facts.clone() })
+    c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, pops: 0, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
     label
 }
 
@@ -506,6 +514,7 @@ priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
 priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
     let is_loop = c.f.ways[pc.to_u64()] == WAYS_LOOP
     c.settle()
+    c.drop_unnamed()
     for i in 1..c.f.fixed {
         if c.is_live(pc, i) { continue }
         c.unlink(i)

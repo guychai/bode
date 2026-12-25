@@ -825,10 +825,67 @@ the border is in `wrap_value`: primitives pass, a function is replaced by a nati
 - **Resolving** starts from the current directory, not from the calling file, and knows no hooks, built-in modules or
   CommonJS, as in Node.
 
-## Machine code
+## The JIT
 
-Memory from `mmap` that may be written and run can be called through an `@indirect` operation of a service, so a JIT is
-possible in Blood as well. Nothing of it is built.
+Functions that are called often and loops that go round often are translated to x86-64 machine code; elsewhere, and where the
+system refuses executable memory, there is only the interpreter. Files, all `src/jit_*.blood`:
+
+| File | Contents |
+|---|---|
+| `jit_asm` | The encoder: instructions as methods, labels. It knows nothing of JavaScript. Its tests compare with what GNU as makes |
+| `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
+| `jit_state` | What is known while translating: slots, types, registers, facts, exits |
+| `jit_compile` | Walking the code, versions of it, where paths meet |
+| `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
+| `jit_run` | When to compile, the code all functions share, memory, going in and out |
+
+**Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
+instruction: it writes the values it has in registers to their places (their *homes*) and gives the number of a `JitExit`.
+`jit_run` looks at its kind:
+
+- `JX_STEP`: the interpreter does this one instruction (`exec_op`), then machine code goes on. This is how an instruction is supported that
+  has no translation, and how everything is done that allocates much, throws or runs other code. Machine code itself never calls
+  Blood; of C it calls `malloc`.
+- `JX_SIDE`: something is not as when this was compiled (`JR_*` says what). The interpreter goes on. When that has happened several times,
+  the code from there on is compiled for the state the frame is in, and the exit is linked to it.
+- `JX_PAUSE`: see below.
+
+**Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
+shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
+moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
+limit; the last one expects nothing. So the first round of a loop ends in a second version, for which the checks made in the first one still
+hold, and that is the loop that runs.
+
+**Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
+xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
+2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
+
+**Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. The interpreter honours
+it as well when it does the `Return`.
+
+**Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
+goes up, which tells everybody with an address in hand.
+
+**Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
+everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and
+pauses now and then for the interpreter to look at the clock.
+
+Rules for changes elsewhere:
+
+- A new instruction needs nothing, but add it to `stack_effect` (without, machine code ends there), to `jump_targets` if it jumps, to
+  `result_type` if that is known, and to `jit_scan` if it reads or writes locals. If it overwrites the first instruction of a sequence, `jit_op_at` must
+  find the original.
+- `exec_op` must do all instructions fully, those with a fast way in `exec` too.
+- Fields that `jit_layout` looks for may move, but not change their meaning. If a check there fails the JIT is off:
+  `BODE_JIT=log` tells which.
+- Whoever changes what machine code relies on advances `vm.epoch` (prototypes: see shape.blood) or calls `vm.jit_outdate`. Values of properties may change freely, so
+  code checks those it was compiled for.
+- `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
+- A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
+  before it uses rax, rcx, rdx or the flags.
+
+`--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
+what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
 
 ## Testing
 

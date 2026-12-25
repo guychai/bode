@@ -22,6 +22,8 @@ pub struct JitLayout {
     env_parent: u32 = 0
     typed_buffer: u32 = 0, typed_kind: u32 = 0, typed_offset: u32 = 0, typed_len: u32 = 0, typed_tracks: u32 = 0
     buffer_slot: u32 = 0, buffer_detached: u32 = 0
+    k_iter: u32 = 0, iter_target: u32 = 0, iter_pos: u32 = 0, iter_kind: u32 = 0, iter_src: u32 = 0, iter_done: u32 = 0
+    handler_size: u32 = 0, h_frame: u32 = 0, h_pc: u32 = 0, h_sp: u32 = 0, h_env: u32 = 0
     // Prop
     prop_size: u32 = 0, p_key: u32 = 0, p_value: u32 = 0, p_setter: u32 = 0, p_flags: u32 = 0, key_atom: u32 = 0
     // Ic
@@ -32,6 +34,10 @@ pub struct JitLayout {
     str_size: u32 = 0, s_own: u32 = 0, s_len: u32 = 0, s_buf: u32 = 0, s_atom: u32 = 0, strbuf_size: u32 = 0, sb_units: u32 = 0
     // Vm: distances from `vm.jit.words`
     v_stack: i32 = 0, v_frames: i32 = 0, v_objs: i32 = 0, v_ics: i32 = 0, v_strs: i32 = 0, v_str_bufs: i32 = 0, v_bufs: i32 = 0, v_lex: i32 = 0, v_free: i32 = 0, v_handlers: i32 = 0, v_table: i32 = 0, v_links: i32 = 0
+    /// 1 if objects can be made in machine code: shape and flags are in one word, and vectors have their memory from malloc.
+    packed: u32 = 0
+    /// Address in a vector without memory.
+    none: u32 = 0
     v_epoch: i32 = 0, v_realm: i32 = 0, v_allocs: i32 = 0, v_threshold: i32 = 0, v_global: i32 = 0
 }
 
@@ -133,6 +139,7 @@ priv fn sample_kind(which: i32, flag: bool) -> Kind {
         6 => Kind.Native { id: MARK1 + 1, realm: 3, ctor: false, data: .Undef },
         7 => Kind.Env { parent: MARK1 + 1 },
         8 | 9 => Kind.TypedArray { buffer: MARK1 + 1, kind: if which == 8 && flag { 1 } else { 0 }, offset: WIDE, len: WIDE + 1, tracks: which == 9 && flag },
+        11 | 12 | 13 => Kind.BuiltinIter { target: .Obj(MARK1 + 1), pos: WIDE, kind: if which == 11 && flag { 1 } else { 0 }, src: if which == 12 && flag { 1 } else { 0 }, done: which == 13 && flag },
         _ => Kind.ArrayBuffer { slot: MARK1 + 1, detached: flag, max_len: 0, resizable: false },
     }
 }
@@ -287,6 +294,21 @@ pub fn Vm.jit_layout(mut vm: Vm) -> Option<JitLayout> needs { Io } {
     l.k_buffer = now[t].to_u32()
     l.buffer_slot = place32(now, MARK1 + 1)
     l.buffer_detached = flag_place(mut os, 10)
+    os.v[0].kind = sample_kind(11, false)
+    now = image(oa, size)
+    l.k_iter = now[t].to_u32()
+    l.iter_target = place32(now, MARK1 + 1)
+    if l.iter_target == NONE || l.iter_target < 8 { return unexpected(31) }
+    l.iter_target -= 8
+    l.iter_pos = place64(now, WIDE)
+    l.iter_kind = flag_place(mut os, 11)
+    l.iter_src = flag_place(mut os, 12)
+    l.iter_done = flag_place(mut os, 13)
+    let hs = LensH { words: [0, 0], v: [Handler { frame: MARK1 + 1, pc: MARK1 + 2, sp: MARK1 + 3, env: MARK1 + 4 }] }
+    l.handler_size = std.mem.size_of<Handler>().to_u32()
+    now = image(peek64(behind(mut hs.words)), l.handler_size.to_u64())
+    l.h_frame = place32(now, MARK1 + 1); l.h_pc = place32(now, MARK1 + 2); l.h_sp = place32(now, MARK1 + 3); l.h_env = place32(now, MARK1 + 4)
+    if hs.v.len() != 1 { return unexpected(32) }
     let kinds: Vec<u32> = [free_tag, l.k_ordinary, l.k_array, l.k_closure, l.k_native, l.k_env, l.k_typed, l.k_buffer]
     for i in 0..kinds.len() { for j in 0..i { if kinds[i] == kinds[j] { return unexpected(14) } } }
     os.v[0].kind = Kind.Ordinary
@@ -466,8 +488,48 @@ pub fn Vm.jit_layout(mut vm: Vm) -> Option<JitLayout> needs { Io } {
         l.o_shape, l.o_extensible, l.o_mark, l.o_watched, l.o_class, l.array_len, l.array_writable, l.closure_proto, l.closure_realm, l.closure_env, l.closure_nt, l.closure_home,
         l.closure_fields, l.closure_class, l.closure_derived, l.native_id, l.env_parent, l.typed_buffer, l.typed_offset, l.typed_len, l.typed_kind, l.typed_tracks, l.buffer_slot, l.buffer_detached,
         l.p_setter, l.p_flags, l.ic_shape, l.ic_holder, l.ic_idx, l.ic_epoch, l.f_proto, l.f_pc, l.f_env, l.f_base, l.f_argc, l.f_locals, l.f_realm, l.f_code, l.f_ret, l.f_construct, l.f_entry, l.s_len, l.s_buf, l.s_atom,
+        l.iter_pos, l.iter_kind, l.iter_src, l.iter_done, l.h_frame, l.h_pc, l.h_sp, l.h_env,
     ] { if x == NONE { return unexpected(29) } }
+    l.none = vectors_from_malloc(l)
+    let flags = [l.o_extensible, l.o_mark, l.o_watched, l.o_class]
+    let together = l.o_shape % 8 == 0
+    for x in flags { if x < l.o_shape + 4 || x >= l.o_shape + 8 { together = false } }
+    if together && l.none != NONE { l.packed = 1 }
     .Some(l)
+}
+
+/// The address that empty vectors have, or NONE if vectors do not take their memory from malloc as it is.
+@inline(never)
+priv fn vectors_from_malloc(l: JitLayout) -> u32 needs { Io } {
+    let size_of = Native.dlsym(0, c"malloc_usable_size")
+    if size_of == 0 { return NONE }
+    let os = LensO { words: [0, 0], v: [Obj { kind: .Ordinary, proto: .Null, props: [], elems: [], index: [], shape: 0, extensible: false, mark: false, watched: false, class: 0 }] }
+    let at = peek64(behind(mut os.words))
+    let none = peek64(at + l.o_props.to_u64())
+    for x in [l.o_props, l.o_elems, l.o_index] {
+        if peek64(at + x.to_u64()) != none || peek64(at + x.to_u64() + 8) != 0 || peek64(at + x.to_u64() + 16) != 0 { return NONE }
+    }
+    if none > 0xFFFF { return NONE }
+    // every size that `room_for` gives, with the one before it that must be rounded up to it
+    for n in 1..65u64 {
+        os.v[0].elems = Vec.with_capacity(n)
+        let e = peek64(at + l.o_elems.to_u64())
+        let cap = peek64(at + l.o_elems.to_u64() + 16)
+        if n >= 4 && (cap * 16 != room_for(n * 16) || !holds(size_of, e, cap * 16)) { return NONE }
+        if n > 16 { continue }
+        os.v[0].props = Vec.with_capacity(n)
+        let p = peek64(at + l.o_props.to_u64())
+        let room = peek64(at + l.o_props.to_u64() + 16) * l.prop_size.to_u64()
+        if n >= 2 && (room != room_for(n * l.prop_size.to_u64()) || !holds(size_of, p, room)) { return NONE }
+    }
+    if os.v.len() != 1 { return NONE }
+    none.to_u32()
+}
+
+/// Whether the block at `p` came from malloc for `bytes` and the ones that Blood puts behind them.
+priv fn holds(size_of: u64, p: u64, bytes: u64) -> bool needs { Io } {
+    let n = Native.call1(size_of, p)
+    n >= bytes + GUARD_BYTES && n <= bytes + GUARD_BYTES + 16
 }
 
 @inline(never)
