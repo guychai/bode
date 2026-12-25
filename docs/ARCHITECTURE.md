@@ -496,7 +496,8 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
 - **Time zones** (`temporal_zone.blood`): a zone is a number, an offset or an index into `vm`'s list of zones, whose TZif
   file is read once, when an offset is asked for; the rule at the end of the file serves the years after its table.
   `temporal_zone_names.blood` has the names and links, written by `tools/gen_zone_names.mjs` from tzdata. The identifier
-  that a program gave is kept, and equality follows the links.
+  that a program gave is kept, and equality follows the links. Before 1970 a hundred or so zones can differ from Node.js:
+  some systems keep the history of zones that ICU takes for another one's (Africa/Accra, Pacific/Majuro).
 - **Calendars** (`temporal_calendar.blood`): a day number to a date and back, by rule. Three need tables
   (`tools/gen_calendar_tables.mjs`): the Chinese and Korean ones for 1900 to 2102, Umm al-Qura for 1300 to 1600 AH, and
   the years in which the Persian calendar leaves its rule. Outside of the tables Chinese and Korean years come from mean
