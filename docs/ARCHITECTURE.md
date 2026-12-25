@@ -167,8 +167,9 @@ handler entries into that object (indices relative to the segment) and makes `ex
 `ResumeMode` dispatches on the mode, and the compiled return path runs `finally` blocks via
 `emit_exit` after `TrimStack` drops untracked expression temporaries. Async functions start
 through `start_async_fn` (from `invoke`, never as an inline frame) so a throw out of the body
-rejects the promise; `coroutine_continue` handles each outcome (await → subscribe with native
-closures holding the coroutine in `data`; async generator yields settle the request queue).
+rejects the promise; `coroutine_continue` handles each outcome (await → `wait_for`: one reaction
+record whose handler is the coroutine itself, or native closures holding it while promise hooks are on; async generator
+yields settle the request queue).
 Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drained FIFO by
 `run_jobs` after the script. The GC traces suspended frames through `mark_kind`.
 
@@ -861,7 +862,12 @@ xmm1 within an instruction; the others hold values. Numbers are kept as integers
 2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. The interpreter honours
-it as well when it does the `Return`.
+it as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
+native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
+operands down and become the plain call, so that there is only one state to go back to. Getters and `super()` are calls as well.
+
+**Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
+survive `jit_outdate`; the interpreter goes on then.
 
 **Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.

@@ -121,6 +121,23 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         },
         .LoadThis => { if !c.not_empty(0) { return c.step() }; c.push_copy_of(0); next },
         .LoadNewTarget => { c.push_mem(TY_SOME, R12, c.l.f_nt.to_i32(), vm.frames[vm.frames.len() - 1].new_target); next },
+        .CallSpread => {
+            if c.guess(n - 1) == TY_OBJ && c.object(n - 1) == NONE && c.noted(JR_COLD) < 2 { return c.unknown() }
+            let r = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { NONE } else { vm.jit_apply(mut c, n - 3, n - 3, NONE) }
+            if r != NONE || c.failed { r } else { c.step() }
+        },
+        .CallWithArgs => vm.jit_pass_on(mut c),
+        .ThisInitCheck => {
+            // it must still be empty
+            if c.slots[n - 1].ty == TY_ANY && c.noted(JR_HOLE) < 3 {
+                let out = c.side(JR_HOLE)
+                c.compare_tag(n - 1, c.tag(TY_EMPTY))
+                c.a.jcc(CC_NE, out)
+            } else if c.slots[n - 1].ty != TY_EMPTY { return c.step() }
+            c.pop()
+            next
+        },
+        .InstanceOf => vm.jit_instance_of(mut c),
         .LoadHome => { c.push_k(.Undef); next },
         .RestArgs(i) => vm.jit_rest(mut c, i),
         .PrivateGet => vm.jit_private(mut c, false),
@@ -863,7 +880,8 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 {
     let at = vm.find_prop(g, key)
     if at == NONE { return c.step() }
     let p = vm.objs[g.to_u64()].props[at.to_u64()]
-    if p.flags & F_ACCESSOR != 0 || at > 100000 { return c.step() }
+    let getter = p.flags & F_ACCESSOR != 0
+    if at > 100000 || (getter && !(p.value is .Obj(f) && vm.objs[f.to_u64()].kind is .Closure { .. })) { return c.step() }
     let l = c.l
     let d = c.take()
     let seen = c.fact(CA_GLOBAL, at) is .Some(_)
@@ -887,8 +905,16 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 {
         c.a.jcc(CC_NE, out)
         c.a.load8(RAX, mem(d, place + l.p_flags.to_i32()))
         c.a.and32_i(RAX, F_ACCESSOR.to_i32())
-        c.a.jcc(CC_NE, out)
+        c.a.jcc(if getter { CC_E } else { CC_NE }, out)
         c.add_fact(Fact { kind: CA_GLOBAL, slot: at, v: name, r1: NO_REG, r2: NO_REG })
+    }
+    if getter {
+        c.a.cmp8_mi(mem(d, place + l.p_value.to_i32()), l.obj.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.push_mem(TY_OBJ, d, place + l.p_value.to_i32(), p.value)
+        c.push_k(.Obj(g))
+        c.op = .Call(0)
+        return c.call_out(0, c.call)
     }
     c.push_mem(TY_SOME, d, place + l.p_value.to_i32(), p.value)
     c.pc + 1
@@ -951,7 +977,7 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
             if k == NONE { return c.unknown() }
             return vm.jit_get_known(mut c, k, a, keep)
         }
-        if shape <= DICT_SHAPE { return c.step() }
+        if shape <= DICT_SHAPE { return vm.jit_get_placed(mut c, o, a, keep) }
         let .Some((h, idx)) = vm.locate(o, a) else { return c.step() }
         if !c.need(i, TY_OBJ) { return c.step() }
         let d = c.object_at(i)
@@ -989,6 +1015,37 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
     c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
     if !keep { c.pop() }
     c.push_mem(TY_SOME, p, (place * l.prop_size + l.p_value).to_i32(), vm.objs[holder.to_u64()].props[place.to_u64()].value)
+    c.pc + 1
+}
+
+/// Reads property `a` of object `o` itself, which is on top each time and has too many properties for a shape.
+priv fn Vm.jit_get_placed(mut vm: Vm, mut c: Jc, o: u32, a: u32, keep: bool) -> u32 {
+    if !vm.plain_key(o, a) || c.noted(JR_SHAPE) >= 2 { return c.step() }
+    let at = vm.find_prop(o, .Atom(a))
+    if at == NONE || at > 100000 { return c.step() }
+    let p = vm.objs[o.to_u64()].props[at.to_u64()]
+    let i = c.top()
+    if p.flags & F_ACCESSOR != 0 || !c.need(i, TY_OBJ) { return c.step() }
+    let l = c.l
+    let r = c.reg(i)
+    let d = c.object_at(i)
+    let e = c.take()
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_i(r, o.cast_signed())
+    c.a.jcc(CC_NE, out)
+    let place = (at * l.prop_size).to_i32()
+    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), at.to_i32())
+    c.a.jcc(CC_BE, out)
+    c.a.load64(e, mem(d, l.o_props.to_i32()))
+    c.a.cmp32_mi(mem(e, place + l.p_key.to_i32() + 4), a.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp8_mi(mem(e, place + l.p_key.to_i32()), l.key_atom.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.load8(RAX, mem(e, place + l.p_flags.to_i32()))
+    c.a.and32_i(RAX, F_ACCESSOR.to_i32())
+    c.a.jcc(CC_NE, out)
+    if !keep { c.pop() }
+    c.push_mem(TY_SOME, e, place + l.p_value.to_i32(), p.value)
     c.pc + 1
 }
 
@@ -1315,6 +1372,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
     let i = v - 2
     if c.guess(i) == TY_UNKNOWN || c.guess(k) == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
+    if c.guess(i) == TY_OBJ && c.guess(k) == TY_STR && o != NONE && c.noted(JR_TYPE) < 3 { return vm.jit_set_named(mut c, i, o) }
     if c.guess(i) != TY_OBJ || !c.has_index(k) || c.noted(JR_SHAPE) >= 4 { return c.step() }
     if o == NONE { return c.unknown() }
     let dropped = vm.jit_then_pop(c)
@@ -1438,7 +1496,31 @@ priv fn Vm.jit_get_named(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: bo
     let p = c.take()
     let v = c.take_x()
     let slow = c.other_way()
+    let none = c.a.label()
+    let done = c.a.label()
+    c.find_named(d, r, p, none, slow)
+    c.a.load8(RAX, mem(p, l.p_flags.to_i32()))
+    c.a.and32_i(RAX, F_ACCESSOR.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.load128(v, mem(p, l.p_value.to_i32()))
+    c.a.jmp(done)
+    // there is none: undefined if there is no prototype either
+    c.a.bind(none)
+    c.a.cmp8_mi(mem(d, l.o_proto.to_i32()), l.null.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.fzero(v)
+    c.a.bind(done)
+    c.pops(if keep { 1 } else { 2 })
+    c.hold(v + 16)
+    c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: v, dirty: true, hint: sample })
+    c.pc + 1
+}
+
+/// p = the property of the ordinary object at `d` whose name is string `r`; at `none` there is no such one, and at `slow` it cannot be told.
+priv fn Jc.find_named(mut c: Jc, d: u8, r: u8, p: u8, none: u32, slow: u32) {
+    let l = c.l
     let next = c.a.label()
+    let miss = c.a.label()
     let found = c.a.label()
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     c.a.jcc(CC_NE, slow)
@@ -1453,9 +1535,8 @@ priv fn Vm.jit_get_named(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: bo
     c.a.load64(p, mem(d, l.o_props.to_i32()))
     c.a.bind(next)
     c.a.sub_i(RCX, 1)
-    c.a.jcc(CC_B, slow)
+    c.a.jcc(CC_B, none)
     c.a.cmp32_m(r, mem(p, l.p_key.to_i32() + 4))
-    let miss = c.a.label()
     c.a.jcc(CC_NE, miss)
     c.a.cmp8_mi(mem(p, l.p_key.to_i32()), l.key_atom.to_u8())
     c.a.jcc(CC_E, found)
@@ -1463,13 +1544,103 @@ priv fn Vm.jit_get_named(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: bo
     c.a.add_i(p, l.prop_size.to_i32())
     c.a.jmp(next)
     c.a.bind(found)
+}
+
+/// `o[k] = v` where `k` is the name of a property that `o` has.
+priv fn Vm.jit_set_named(mut vm: Vm, mut c: Jc, i: u64, o: u32) -> u32 {
+    if !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
+    let l = c.l
+    let dropped = vm.jit_then_pop(c)
+    c.settle()
+    if !c.need(i, TY_OBJ) || !c.need(i + 1, TY_STR) { return c.step() }
+    let d = c.object_at(i)
+    let r = c.reg(i + 1)
+    let p = c.take()
+    let slow = c.other_way()
+    c.find_named(d, r, p, slow, slow)
     c.a.load8(RAX, mem(p, l.p_flags.to_i32()))
-    c.a.and32_i(RAX, F_ACCESSOR.to_i32())
+    c.a.and32_i(RAX, (F_ACCESSOR | F_WRITABLE).to_i32())
+    c.a.cmp32_i(RAX, F_WRITABLE.to_i32())
     c.a.jcc(CC_NE, slow)
-    c.a.load128(v, mem(p, l.p_value.to_i32()))
-    c.pops(if keep { 1 } else { 2 })
-    c.hold(v + 16)
-    c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: v, dirty: true, hint: sample })
+    c.store_slot(mem(p, l.p_value.to_i32()), i + 2)
+    c.assigned(2, dropped)
+}
+
+/// Whether objects of the class on top have its `prototype` among their prototypes, as far as `instanceof` does what it always does.
+priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
+    let k = c.top()
+    let i = k - 1
+    let t = c.guess(i)
+    if t == TY_UNKNOWN || c.guess(k) == TY_UNKNOWN { return c.unknown() }
+    let f = c.object(k)
+    if f == NONE || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || t <= TY_SOME || t == TY_EMPTY { return c.step() }
+    if !(vm.objs[f.to_u64()].kind is .Closure { .. } | .Native { .. }) { return c.step() }
+    // Symbol.hasInstance is that of Function.prototype
+    let cur = f
+    loop {
+        let at = vm.find_prop(cur, .Sym(SYM_HAS_INSTANCE))
+        if at != NONE {
+            let p = vm.objs[cur.to_u64()].props[at.to_u64()]
+            if cur == f || p.flags & (F_ACCESSOR | F_WRITABLE) != 0 || vm.builtin_id(p.value) != N_FUNCTION + 6 { return c.step() }
+            break
+        }
+        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return c.step() }
+        if !(vm.objs[next.to_u64()].kind is .Closure { .. } | .Native { .. } | .Ordinary) { return c.step() }
+        vm.objs[next.to_u64()].watched = true
+        cur = next
+    }
+    let shape = vm.shape_of(f)
+    let at = vm.find_prop(f, .Atom(A_PROTOTYPE))
+    if shape <= DICT_SHAPE || at == NONE { return c.step() }
+    let q = vm.objs[f.to_u64()].props[at.to_u64()]
+    if q.flags & F_ACCESSOR != 0 || !(q.value is .Obj(_)) { return c.step() }
+    if !c.need(k, TY_OBJ) || !c.need(i, if t == TY_INT { TY_NUM } else { t }) { return c.step() }
+    let l = c.l
+    let d = c.object_at(k)
+    c.need_shape(k, d, shape)
+    c.need_epoch()
+    // something that is no function can have such a shape too
+    let kind = if vm.objs[f.to_u64()].kind is .Closure { .. } { l.k_closure } else { l.k_native }
+    let other = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), kind.to_u8())
+    c.a.jcc(CC_NE, other)
+    let from = (at * l.prop_size + l.p_value).to_i32()
+    if t != TY_OBJ {
+        let out = c.side(JR_SHAPE)
+        c.a.load64(RAX, mem(d, l.o_props.to_i32()))
+        c.a.cmp8_mi(mem(RAX, from), l.obj.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.pops(2)
+        c.push_k(.Bool(false))
+        return c.pc + 1
+    }
+    let r = c.reg(i)
+    let e = c.take()
+    let slow = c.other_way()
+    let next = c.a.label()
+    let no = c.a.label()
+    let done = c.a.label()
+    c.a.load64(RCX, mem(d, l.o_props.to_i32()))
+    c.a.cmp8_mi(mem(RCX, from), l.obj.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RCX, mem(RCX, from + 8))
+    c.a.imul_i(RDX, r, l.obj_size.to_i32())
+    c.a.imm(e, 1)
+    c.a.bind(next)
+    c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_proto.to_i32()), l.obj.to_u8())
+    c.a.jcc(CC_NE, no)
+    c.a.load32(RDX, mem_x(R13, RDX, 0, l.o_proto.to_i32() + 8))
+    c.a.cmp32(RDX, RCX)
+    c.a.jcc(CC_E, done)
+    c.a.imul_i(RDX, RDX, l.obj_size.to_i32())
+    c.a.jmp(next)
+    c.a.bind(no)
+    c.a.imm(e, 0)
+    c.a.bind(done)
+    c.pops(2)
+    c.push_reg(TY_BOOL, e)
     c.pc + 1
 }
 
@@ -1540,6 +1711,9 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let f = c.object(base)
     if f != NONE {
         if vm.objs[f.to_u64()].kind is .Native { id, .. } {
+            // how many there are in a list just made is seen when it runs
+            let list = if id == N_FUNCTION_APPLY && argc == 2 { base + 3 } else if id == N_REFLECT && argc == 3 { base + 4 } else { 0 }
+            if list != 0 && c.guess(list) == TY_OBJ && c.object(list) == NONE && c.noted(JR_COLD) < 2 { return c.unknown() }
             let r = vm.jit_native(mut c, base, argc.to_u64(), f, id)
             if r != NONE || c.failed { return r }
             return c.step()
@@ -1570,6 +1744,105 @@ pub fn Jc.call_out(mut c: Jc, argc: u32, to: u64) -> u32 {
     c.pops(argc.to_u64() + 2)
     c.push(Slot { ty: if news { TY_OBJ } else { TY_SOME } })
     c.pc + 1
+}
+
+/// Function.prototype.call of a closure: what is under the arguments is a call already, one place further up. It moves down, and the present instruction
+/// becomes that call.
+priv fn Vm.jit_call_through(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 {
+    if !vm.jit_need_closure(mut c, base, base + 1, N_FUNCTION_CALL) { return NONE }
+    c.flush(c.pc)
+    for j in base..base + argc + 1 { c.move_down(j, j + 1) }
+    c.pop()
+    c.call_moved(base, argc - 1)
+}
+
+/// `f` called with the elements of an array, as many as now: by Reflect.apply or Function.prototype.apply, whose number is `id`, or by a call with a spread, NONE.
+/// The function, `this` and the array are in slots `from` and after.
+priv fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -> u32 {
+    let o = c.object(from + 2)
+    if o == NONE || c.guess(from + 2) != TY_OBJ || !vm.is_array(o) || !vm.all_dense(o) { return NONE }
+    let n = vm.objs[o.to_u64()].elems.len()
+    if n > 8 || !vm.jit_need_closure(mut c, base, from, id) || !c.need(from + 2, TY_OBJ) { return NONE }
+    let l = c.l
+    let d = c.object_at(from + 2)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 8), n.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.array_len.to_i32()), n.to_i32())
+    c.a.jcc(CC_NE, out)
+    let e = c.take()
+    c.a.load64(e, mem(d, l.o_elems.to_i32()))
+    out = c.side(JR_SHAPE)
+    for j in 0..n {
+        c.a.cmp8_mi(mem(e, (j * 16).to_i32()), l.empty.to_u8())
+        c.a.jcc(CC_E, out)
+    }
+    c.flush(c.pc)
+    c.a.load32(RCX, c.home(from + 2).plus(8))
+    c.a.imul_i(RCX, RCX, l.obj_size.to_i32())
+    c.a.load64(RCX, mem_x(R13, RCX, 0, l.o_elems.to_i32()))
+    c.call_list(base, from, n)
+}
+
+/// Function.prototype.apply with the arguments that the running function got, as many as now.
+priv fn Vm.jit_pass_on(mut vm: Vm, mut c: Jc) -> u32 {
+    let base = c.slots.len() - 3
+    let n = vm.frames[vm.frames.len() - 1].argc
+    if n > 8 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
+    if c.guess(base) == TY_UNKNOWN || c.guess(base + 1) == TY_UNKNOWN { return c.unknown() }
+    if !vm.jit_need_closure(mut c, base, base + 1, N_FUNCTION_APPLY) { return c.step() }
+    let l = c.l
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_mi(mem(R12, l.f_argc.to_i32()), n.cast_signed())
+    c.a.jcc(CC_NE, out)
+    c.flush(c.pc)
+    c.a.load32(RCX, mem(R12, l.f_base.to_i32()))
+    c.a.shl_i(RCX, 4)
+    c.a.add_m(RCX, mem(R15, l.v_stack))
+    c.call_list(base, base + 1, n.to_u64())
+}
+
+/// Calls the function in slot `from`, with `this` after it, and the `n` arguments at rcx. All is at home; the call moves to slot `base`.
+priv fn Jc.call_list(mut c: Jc, base: u64, from: u64, n: u64) -> u32 {
+    if from != base {
+        c.move_down(base, from)
+        c.move_down(base + 1, from + 1)
+    }
+    c.pops(c.slots.len() - base)
+    for _ in 0..n + 2 { c.push(Slot { ty: TY_SOME }) }
+    for j in 0..n {
+        c.a.load128(0, mem(RCX, (j * 16).to_i32()))
+        c.a.store128(c.home(base + 2 + j), 0)
+    }
+    c.call_moved(base, n)
+}
+
+/// Whether slot `at` can be taken for a closure, called through native function `id` in slot `base`. Leaves if they are something else.
+priv fn Vm.jit_need_closure(mut vm: Vm, mut c: Jc, base: u64, at: u64, id: u32) -> bool {
+    let f = c.object(at)
+    if f == NONE || c.guess(at) != TY_OBJ || !(vm.objs[f.to_u64()].kind is .Closure { .. }) || vm.is_async_fn_closure(f) { return false }
+    if (id != NONE && !c.need_native(base, id)) || !c.need(at, TY_OBJ) { return false }
+    let d = c.object_at(at)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_closure.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.pins = 0
+    true
+}
+
+/// Copies between homes.
+priv fn Jc.move_down(mut c: Jc, to: u64, from: u64) {
+    c.a.load128(0, c.home(from))
+    c.a.store128(c.home(to), 0)
+}
+
+/// Calls what is in slot `base` and above, all at home by now.
+priv fn Jc.call_moved(mut c: Jc, base: u64, argc: u64) -> u32 {
+    for i in base..c.slots.len() { c.slots[i] = Slot { ty: TY_SOME } }
+    c.op = .Call(argc.to_u32())
+    c.call_out(argc.to_u32(), c.call)
 }
 
 /// Leaves unless the value called is this native function.
@@ -1604,6 +1877,9 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     }
     if id == N_ARRAY + 10 && argc == 1 { return vm.jit_push(mut c, base, id) }
     if id == N_ARRAY + 11 && argc == 0 { return vm.jit_take_last(mut c, base, id) }
+    if id == N_FUNCTION_CALL && argc > 0 { return vm.jit_call_through(mut c, base, argc) }
+    if id == N_FUNCTION_APPLY && argc == 2 { return vm.jit_apply(mut c, base, base + 1, id) }
+    if id == N_REFLECT && argc == 3 { return vm.jit_apply(mut c, base, base + 2, id) }
     if id < N_MATH || id > N_MATH + 46 { return NONE }
     let k = id - N_MATH
     if k == 42 {

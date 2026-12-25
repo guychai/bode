@@ -111,7 +111,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 42);
+    const pick = r.int(d > 2 ? 15 : 48);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -149,6 +149,13 @@ class Maker {
       case 39: return `${pad}${r.of(['x', 'y', 'z'])} = ${r.of(['arr', 'arr', '[1, 2, x]', '[]', 'q'])}.${r.of(['pop?.()', 'length'])};\n`;
       case 40: return `${pad}if (${r.of(['s', 'z', '("" + x)', '[s, "a"].join("")', 's.slice(0, 5)', '(s + "x")'])} ${r.of(['===', '!==', '=='])} ${r.of(['s', '("" + y)', '[s, "a"].join("")', '(s + "a")', '"abc"', 's.slice(0, 5)'])}) ${r.of(['x', 'c'])} = ${this.num(2)};\n`;
       case 41: return `${pad}log(typeof ${r.of(['inst', 'o', 'arr', 'keep', 'z', 'inc', 'Sub', 'Math.sin', 'null', 'q', 'arr[1]'])});\n`;
+      case 42: return `${pad}if (${r.of(['inst', 'o', 'keep', 'z', 'x', 'arr', 'inc', 'bare', '[inst, o, x, null][c & 3]', 'new Deeper(1)'])} instanceof ${r.of(['Base', 'Sub', 'Array', 'Object', 'Function', 'Old', 'Tested', '[Base, Sub][c & 1]'])}) ${r.of(['x', 'c'])} = ${this.num(1)}; else y++;\n`;
+      case 43: { const args = Array.from({ length: r.int(4) }, () => this.any()); return `${pad}log(${r.of(['rest', 'helper', 'who', 'inst.add', 'Math.max', '[who, rest, helper][c & 1]'])}.call(${[r.of(['inst', 'o', 'null', 'undefined', '5', 'this_']), ...args].join(', ')}));\n`; }
+      case 44: { const list = r.chance(0.6) ? `[${Array.from({ length: r.int(5) }, () => this.any()).join(', ')}]` : r.of(['arr.slice(0, 3)', 'arr.slice(0, c & 3)', '[1, , 3]', 'null', 'arr.slice(0, 9)']), f = r.of(['rest', 'helper', 'who', 'who', 'inst.add', 'Math.max', '[who, rest][c & 1]']), t = r.of(['inst', 'o', 'null', '5']);
+        return `${pad}log(${r.of([`${f}.apply(${t}, ${list})`, `Reflect.apply(${f}, ${t}, ${list} ?? [])`, `${f}(...${list} ?? [])`, `${f}(x, ...${list} ?? [])`])});\n`; }
+      case 45: return `${pad}${r.of(['o', 'bare', 'many', 'inst'])}[${r.of(['key', '["p", "q"][c & 1]', '["p", "v", "k3", "z"][c & 3]', '"k" + (c & 7)', 's'])}] = ${this.any()};\n`;
+      case 46: return `${pad}${r.of(['x = many.k7', 'y = many.p', 'many.k7 = x', 'z = many.half', 'x = many.count(y)', 'z = bare[["p", "q", "none"][c & 3]]', 'z = bare[key]', 'delete many.k3', 'x = getter', 'z = getter + y', 'getter = c'])};\n`;
+      case 47: return `${pad}for (const k in ${r.of(['o', 'inst', 'arr', 'bare', 'q', 's', 'null', 'new Deep(1)'])}) { ${r.of(['log(k);', 'x += k.length;', 'if (k === "q") continue; c++;', 'if (k === "q") delete o.r; z = o[k];'])} }\n`;
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -199,6 +206,12 @@ class Sub extends Base { constructor(v) { super(v); this.extra = 1; } over(n) { 
 class Deep extends Base { constructor(v, w) { super(w === undefined ? v : v + 1); if (v > 5) this.deep = new.target.name; } get half() { return this.v / 2; } set half(n) { this.v = n * 2; } }
 class Deeper extends Deep { f = this.v; constructor(...a) { super(...a); if (a[1] === null) return { half: a }; } get half() { return super.half + 1; } }
 class Rested extends Deep { get half() { if (this.v > 1000) throw new RangeError('big'); return rest(this.v, 1); } }
+function who(a, b) { return [typeof this, this === globalThis, a, b, arguments.length]; }
+function Tested() {} Tested.prototype = Array.prototype;
+const many = {}; for (let i = 0; i < 200; i++) many["k" + i] = i;
+many.count = function (n) { return this.k1 + n; }; many.p = 1; Object.defineProperty(many, "half", { get() { return this.k7 / 2; }, configurable: true });
+const bare = Object.create(null); bare.p = 1; bare.v = 2;
+let hidden = 1; Object.defineProperty(globalThis, "getter", { get() { if (hidden > 1e6) throw new RangeError("hidden"); return hidden + 1; }, set(v) { hidden = v; }, configurable: true });
 class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
 function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }
 function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }

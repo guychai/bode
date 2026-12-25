@@ -107,6 +107,8 @@ pub struct JitState {
     enter: u64 = 0
     leave: u64 = 0
     call: u64 = 0
+    /// For calls from native functions.
+    call_in: u64 = 0
     same: u64 = 0
     truth: u64 = 0
     construct: u64 = 0
@@ -211,8 +213,51 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
 priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     let l = vm.jit.layout
     let a = Asm.at(vm.jit.room + vm.jit.used)
+    // call_in(words, place on the stack, number of arguments)
+    vm.jit.call_in = a.here()
+    let done = a.label()
+    jit_prologue(mut a, l)
+    a.mov(RCX, RDX)
+    a.mov(RDX, RSI)
+    a.shl_i(RDX, 4)
+    a.add_m(RDX, mem(R15, l.v_stack))
+    a.address(RSI, done)
+    vm.jit_shared_call(mut a, JC_IN)
+    a.bind(done)
+    a.imm(RAX, JIT_DONE.to_i64())
+    jit_epilogue(mut a)
     // enter(words, address)
     vm.jit.enter = a.here()
+    jit_prologue(mut a, l)
+    a.load32(R14, mem(R12, l.f_locals.to_i32()))
+    a.shl_i(R14, 4)
+    a.add_m(R14, mem(R15, l.v_stack))
+    a.jmp_reg(RSI)
+    // leave: eax is the exit, edx how many values the frame has on the stack from its first local on
+    vm.jit.leave = a.here()
+    a.load64(RCX, mem(R15, l.v_links))
+    a.load64(RCX, mem_x(RCX, RAX, 3, 0))
+    a.test(RCX, RCX)
+    let out = a.label()
+    a.jcc(CC_E, out)
+    a.jmp_reg(RCX)
+    a.bind(out)
+    a.load32(RCX, mem(R12, l.f_locals.to_i32()))
+    a.add(RCX, RDX)
+    a.store64(mem(R15, l.v_stack + 8), RCX)
+    jit_epilogue(mut a)
+    vm.jit.call = a.here()
+    vm.jit_shared_call(mut a, JC_CALL)
+    vm.jit.construct = a.here()
+    vm.jit_shared_call(mut a, JC_NEW)
+    vm.jit_shared_alloc(mut a)
+    vm.jit_shared_truth(mut a)
+    vm.jit_shared_same(mut a)
+    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
+}
+
+/// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
+priv fn jit_prologue(mut a: Asm, l: JitLayout) {
     for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
     a.sub_i(RSP, 8)
     a.mov(R15, RDI)
@@ -231,34 +276,23 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.sub_i(R12, 1)
     a.imul_i(R12, R12, l.frame_size.to_i32())
     a.add_m(R12, mem(R15, l.v_frames))
-    a.load32(R14, mem(R12, l.f_locals.to_i32()))
-    a.shl_i(R14, 4)
-    a.add_m(R14, mem(R15, l.v_stack))
-    a.jmp_reg(RSI)
-    // leave: eax is the exit, edx how many values the frame has on the stack from its first local on
-    vm.jit.leave = a.here()
-    a.load64(RCX, mem(R15, l.v_links))
-    a.load64(RCX, mem_x(RCX, RAX, 3, 0))
-    a.test(RCX, RCX)
-    let out = a.label()
-    a.jcc(CC_E, out)
-    a.jmp_reg(RCX)
-    a.bind(out)
-    a.load32(RCX, mem(R12, l.f_locals.to_i32()))
-    a.add(RCX, RDX)
-    a.store64(mem(R15, l.v_stack + 8), RCX)
+}
+
+priv fn jit_epilogue(mut a: Asm) {
     a.add_i(RSP, 8)
     for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
     a.ret()
-    vm.jit.call = a.here()
-    vm.jit_shared_call(mut a, false)
-    vm.jit.construct = a.here()
-    vm.jit_shared_call(mut a, true)
-    vm.jit_shared_alloc(mut a)
-    vm.jit_shared_truth(mut a)
-    vm.jit_shared_same(mut a)
-    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
 }
+
+/// What `enter` and `call_in` give besides the numbers of exits: the function has returned, with its result where it was on the stack;
+/// it has no machine code, and nothing was done.
+pub const JIT_DONE: u64 = 0xFFFFFFFF
+pub const JIT_NOT: u64 = 0xFFFFFFFE
+
+priv const JC_CALL: u8 = 0
+priv const JC_NEW: u8 = 1
+/// A call from a native function.
+priv const JC_IN: u8 = 2
 
 /// Room on the stack that the temporaries of a function may take, which is not checked for each.
 pub const JIT_SPARE: u64 = 256
@@ -266,8 +300,9 @@ pub const JIT_SPARE: u64 = 256
 /// A call of the function at address rdx with ecx arguments above it and `this`. rsi is where the caller goes on,
 /// eax and ebx what `leave` gets when this is not a call of a closure with machine code.
 /// For `new`, `this` and new.target are in `words` and the function is known to be a constructor.
-priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
+priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     let l = vm.jit.layout
+    let news = kind == JC_NEW
     let slow = a.label()
     a.cmp8_mi(mem(RDX, 0), l.obj.to_u8())
     a.jcc(CC_NE, slow)
@@ -353,7 +388,7 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     a.store32(mem(R12, l.f_env.to_i32()), RAX)
     a.store32_i(mem(R12, l.f_gen.to_i32()), l.undef.to_i32())
     a.store8_i(mem(R12, l.f_construct.to_i32()), if news { 1 } else { 0 })
-    a.store8_i(mem(R12, l.f_entry.to_i32()), 0)
+    a.store8_i(mem(R12, l.f_entry.to_i32()), if kind == JC_IN { 1 } else { 0 })
     a.store32(mem(R12, l.f_argc.to_i32()), RCX)
     a.load32(RAX, mem(R8, (JT_CODE * 8).to_i32()))
     a.store32(mem(R12, l.f_code.to_i32()), RAX)
@@ -409,10 +444,15 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, news: bool) {
     a.cmp32_i(RAX, l.null.to_i32())
     a.jcc(CC_E, global)
     a.bind(slow)
-    a.mov32(RAX, RBX)
-    a.shr_i(RBX, 32)
-    a.mov(RDX, RBX)
-    a.jmp_to(vm.jit.leave)
+    if kind == JC_IN {
+        a.imm(RAX, JIT_NOT.to_i64())
+        jit_epilogue(mut a)
+    } else {
+        a.mov32(RAX, RBX)
+        a.shr_i(RBX, 32)
+        a.mov(RDX, RBX)
+        a.jmp_to(vm.jit.leave)
+    }
     a.bind(global)
     a.load32(RAX, mem(R15, l.v_global))
     a.store64_i(mem(R9, 0), l.obj.to_i32())
@@ -620,7 +660,7 @@ pub fn Vm.jit_goes_on(mut vm: Vm) -> bool {
 pub fn Vm.jit_resume(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     // a generator that machine code suspended
     let ret = vm.frames[fi].ret
-    if ret != 0 && vm.frames[fi].entry {
+    if ret != 0 && vm.frames[fi].entry && vm.frames[fi].gen is .Obj(_) {
         vm.frames[fi].ret = 0
         // a loop that only leaves machine code here has no other place for it
         vm.maybe_gc()
@@ -691,10 +731,32 @@ priv fn Vm.jit_room(mut vm: Vm) {
 /// the last one; true when its loop ends, as after `exec_op`.
 @inline(never)
 pub fn Vm.jit_run(mut vm: Vm, to: u64) -> bool needs { Io } fails { Throw } {
-    let at = to
+    vm.jit_room()
+    let id = vm.jit_enter(to)
+    vm.jit_handle(id)?
+}
+
+/// Calls the function at `base` on the stack, under `this` and `argc` arguments, for a native function: JIT_DONE, JIT_NOT or an exit.
+pub fn Vm.jit_call_in(mut vm: Vm, base: u64, argc: u64) -> u64 needs { Io } {
+    if !vm.jit.on || vm.heap_full || (vm.deadline > 0.0 && !vm.jit.counted) { return JIT_NOT }
+    vm.jit_room()
+    let entry = vm.frames.len()
+    let at = Native.words_at(mut vm.jit.words, 0, 0)
+    let id = Native.call3(vm.jit.call_in, at, base, argc)
+    // from here on it returns like any function that the interpreter was called for
+    if id < JIT_NOT { vm.frames[entry].ret = 0 }
+    id
+}
+
+/// Goes on after machine code was left by exit `id`. As `jit_run`.
+pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw } {
+    let id = first
+    let at: u64 = 0
     loop {
-        vm.jit_room()
-        let id = vm.jit_enter(at)
+        if at != 0 {
+            vm.jit_room()
+            id = vm.jit_enter(at)
+        }
         let e = vm.jit.exits[id]
         let fi = vm.frames.len() - 1
         if vm.jit.log { vm.jit_note(e) }
@@ -714,7 +776,7 @@ pub fn Vm.jit_run(mut vm: Vm, to: u64) -> bool needs { Io } fails { Throw } {
             let back = vm.frames[fi].ret
             let turn = vm.jit.turn
             let hmark = vm.handles.len()
-            let leaves = try vm.exec_op(op, fi, e.pc)
+            let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
             if leaves? {
                 if e.resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await { vm.gen_goes_on(gen, e.resume) }
@@ -751,6 +813,21 @@ pub fn Vm.jit_run(mut vm: Vm, to: u64) -> bool needs { Io } fails { Throw } {
         at = vm.jit_extend(id, fi)
         if at == 0 { return false }
     }
+}
+
+/// Does one instruction. Calls of most native functions take the shortest way.
+@inline
+priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
+    if op is .Call(argc) {
+        let base = vm.stack.len() - argc.to_u64() - 2
+        if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT {
+            let r = vm.invoke(base, argc.to_u64(), false, .Undef)?
+            vm.stack.truncate(base)
+            vm.stack.push(r)
+            return false
+        }
+    }
+    vm.exec_op(op, fi, pc)?
 }
 
 /// Compiles code for the state in which side exit `id` was just taken, and links the exit to it.

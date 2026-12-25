@@ -41,6 +41,18 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
             if vm.is_async_fn_closure(fo) { return vm.start_async_fn(fo, base, argc)? }
             let entry = vm.frames.len()
             let caller = vm.realm
+            if vm.jit.call_in != 0 && !construct && entry > 0 {
+                // straight into machine code, if there is some
+                let id = vm.jit_call_in(base, argc)
+                if id == JIT_DONE { return vm.stack[base] }
+                if id != JIT_NOT {
+                    vm.depth += 1
+                    let r = try vm.run_on(entry, id)
+                    vm.depth -= 1
+                    vm.enter_realm(caller)
+                    return r?
+                }
+            }
             let pushed = try vm.push_frame(fo, base, argc, construct, new_target, true)
             if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
             vm.depth += 1
@@ -212,6 +224,18 @@ pub fn Vm.run(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if !vm.unwind(entry) { fail Throw {} }
             },
         }
+    }
+}
+
+/// `run` for a frame that machine code left by exit `id`.
+priv fn Vm.run_on(mut vm: Vm, entry: u64, id: u64) -> Value needs { Io } fails { Throw } {
+    let r = try { if vm.jit_handle(id)? { vm.result } else { vm.exec(entry)? } }
+    match move r {
+        .Ok(v) => v,
+        .Err(_) => {
+            if !vm.unwind(entry) { fail Throw {} }
+            vm.run(entry)?
+        },
     }
 }
 
@@ -2322,12 +2346,31 @@ pub fn Vm.iter_close(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
     if !(r is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
 }
 
+/// Whether for-in finds nothing in the prototypes of `o`: they are ordinary objects or arrays without enumerable properties.
+priv fn Vm.shows_nothing_above(vm: Vm, o: u32) -> bool {
+    if vm.objs[o.to_u64()].kind is .Proxy { .. } { return false }
+    let v = vm.objs[o.to_u64()].proto
+    loop {
+        let .Obj(p) = v else { return v is .Null }
+        let i = p.to_u64()
+        if !(vm.objs[i].kind is .Ordinary | .Array { .. }) || vm.objs[i].elems.len() > 0 || vm.objs[i].props.len() > 200 { return false }
+        for j in 0..vm.objs[i].props.len() { if vm.objs[i].props[j].flags & F_ENUMERABLE != 0 { return false } }
+        v = vm.objs[i].proto
+    }
+}
+
 priv fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw } {
     let keys: Vec<PropKey> = []
     let obj: u32 = NONE
     if !o.is_nullish() {
         let oo = vm.to_object(o)?
         obj = oo
+        if vm.shows_nothing_above(oo) {
+            for k in vm.own_property_keys(oo)? {
+                if !(k is .Sym(_)) && vm.is_own_enumerable(oo, k)? { keys.push(k) }
+            }
+            return vm.alloc(Kind.ForInIter { keys, obj, pos: 0 }, .Null, CLASS_OBJECT)
+        }
         let seen: Set<PropKey> = Set.new()
         let cur = oo
         loop {
