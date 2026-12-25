@@ -140,3 +140,120 @@ pub fn Compiler.uses_arguments(mut c: Compiler, fi: u32) -> bool {
     c.find_names(fi)
     c.names.fns[fi.to_u64()].uses_arguments
 }
+
+/// How a node met by `reads_args_only` may use a read of `arguments`: not at all, as a value, or
+/// it belongs to a nested function, where only assignments matter.
+priv const AR_NO: u8 = 0
+priv const AR_VALUE: u8 = 1
+priv const AR_NESTED: u8 = 2
+
+/// Whether `n` is `arguments.length` or `arguments[expression]`.
+pub fn Compiler.is_args_read(c: Compiler, n: u32) -> bool {
+    match c.node(n) {
+        .Member { obj, name, optional: false } => c.node(obj) is .Ident(id) && id == KW_ARGUMENTS && c.atom(name) == A_LENGTH,
+        .Index { obj, optional: false, .. } => c.node(obj) is .Ident(id) && id == KW_ARGUMENTS,
+        _ => false,
+    }
+}
+
+/// Whether a call is `f.apply(this, arguments)`.
+pub fn Compiler.is_args_apply(c: Compiler, callee: u32, args: List) -> bool {
+    let .Member { obj, name, optional: false } = c.node(callee) else { return false }
+    args.len == 2 && c.atom(name) == A_APPLY && !(c.node(obj) is .Super) && !(c.node(c.item(args, 0)) is .Spread(_))
+        && c.node(c.item(args, 1)) is .Ident(id) && id == KW_ARGUMENTS
+}
+
+/// Whether function `fi` does nothing with its `arguments` but read the length and elements or
+/// call another function with them, so that no object is needed for it. `params` are the names of its parameters: in sloppy code
+/// (`mapped`) they share their values with the elements, which matters once one is assigned.
+pub fn Compiler.reads_args_only(mut c: Compiler, fi: u32, params: Vec<u32>, mapped: bool) -> bool {
+    let work: Vec<(u32, u8)> = []
+    let roots: Vec<u32> = []
+    c.push_func_nodes(fi, mut roots)
+    for r in roots { work.push((r, AR_VALUE)) }
+    let assigned: Vec<u32> = []
+    let indexed = false
+    while work.len() > 0 {
+        let (n, use) = work.pop() ?? (NONE, AR_NO)
+        if n == NONE { continue }
+        let nested = use == AR_NESTED
+        let value = if nested { AR_NESTED } else { AR_VALUE }
+        let target = if nested { AR_NESTED } else { AR_NO }
+        if !nested && c.is_args_read(n) {
+            if use != AR_VALUE { return false }
+            if c.node(n) is .Index { prop, .. } { indexed = true; work.push((prop, AR_VALUE)) }
+            continue
+        }
+        let kids: Vec<u32> = []
+        match c.node(n) {
+            .Ident(id) => { if !nested && id == KW_ARGUMENTS { return false } },
+            .Func(nfi) | .FuncDecl(nfi) => {
+                let nf = c.ast.funcs[nfi.to_u64()]
+                if !nested && nf.kind == FK_ARROW && c.uses_arguments(nfi) { return false }
+                if c.node(n) is .FuncDecl(_) && nf.name != NONE { assigned.push(c.atom(nf.name)) }
+                c.push_func_nodes(nfi, mut kids)
+                for k in kids { work.push((k, AR_NESTED)) }
+            },
+            .Class(ci) | .ClassDecl(ci) => {
+                if !nested { return false }
+                c.push_class_nodes(ci, mut kids)
+                for k in kids { work.push((k, AR_NESTED)) }
+            },
+            .With { .. } => return false,
+            .Assign { target: t, value: v, .. } => {
+                c.pattern_names(t, mut assigned)
+                work.push((t, target))
+                work.push((v, value))
+            },
+            .Update { arg, .. } => { c.pattern_names(arg, mut assigned); work.push((arg, target)) },
+            .Unary { op, arg } => work.push((arg, if op == OP_DELETE { target } else { value })),
+            .Declarator { target: t, init } => {
+                if init != NONE || use == AR_NO { c.pattern_names(t, mut assigned) }
+                work.push((t, target))
+                work.push((init, value))
+            },
+            .ForIn { left, right, body } | .ForOf { left, right, body, .. } => {
+                if c.node(left) is .VarDecl { decls, .. } {
+                    for i in 0..decls.len { if c.node(c.item(decls, i)) is .Declarator { target: t, .. } { c.pattern_names(t, mut assigned) } }
+                } else { c.pattern_names(left, mut assigned) }
+                work.push((left, target))
+                work.push((right, value))
+                work.push((body, value))
+            },
+            .Try { block, param, handler, finalizer } => {
+                work.push((param, target))
+                work.push((block, value))
+                work.push((handler, value))
+                work.push((finalizer, value))
+            },
+            .Call { callee, args, .. } => {
+                if !nested && c.is_eval_call(n) { return false }
+                c.push_list(args, mut kids)
+                let direct = !nested && c.is_args_apply(callee, args)
+                if direct { indexed = true; kids.truncate(1) }
+                for k in kids { work.push((k, value)) }
+                // what comes before the last name of a method call is a value, the function itself is not
+                match c.node(callee) {
+                    .Member { obj, optional: false, .. } => work.push((obj, if c.is_args_read(callee) { target } else { value })),
+                    .Index { obj, prop, optional: false } => { work.push((obj, value)); work.push((prop, value)) },
+                    _ => work.push((callee, target)),
+                }
+            },
+            .Member { .. } | .Index { .. } | .Binary { .. } | .Logical { .. } | .Cond { .. } | .New { .. } | .Array(_) | .Object(_)
+            | .Prop { .. } | .Spread(_) | .Paren(_) | .Seq(_) | .Template { .. } => {
+                c.children(n, mut kids)
+                for k in kids { work.push((k, use)) }
+            },
+            .OptChain(_) | .TaggedTemplate { .. } => {
+                c.children(n, mut kids)
+                for k in kids { work.push((k, target)) }
+            },
+            _ => {
+                c.children(n, mut kids)
+                for k in kids { work.push((k, value)) }
+            },
+        }
+    }
+    if mapped && indexed { for p in params { if assigned.contains(p) { return false } } }
+    true
+}
