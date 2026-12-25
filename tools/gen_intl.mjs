@@ -391,6 +391,30 @@ function locales() {
   return out;
 }
 
+/**
+ * Likely scripts and regions: "Latn-DE:de nds;Cyrl-RU:ru …" for languages, then full tags for what an unknown language
+ * with some script or region is, and for languages with another script or region than theirs if that changes the rest.
+ */
+function likely() {
+  const letters = [..."abcdefghijklmnopqrstuvwxyz"], max = (t) => new Intl.Locale(t).maximize().toString(), same = (t) => new Intl.Locale(t).toString() === t;
+  const languages = letters.flatMap((a) => letters.flatMap((b) => ["", ...letters].map((c) => a + b + c))).filter((l) => l !== "und" && same(l) && max(l) !== l);
+  const regions = letters.flatMap((a) => letters.map((b) => (a + b).toUpperCase())).concat(["001", "003", "005", "013", "150", "419"]).filter((r) => same(`und-${r}`) && r !== "ZZ");
+  const scripts = letters.flatMap((a) => letters.flatMap((b) => letters.flatMap((c) => letters.map((d) => a.toUpperCase() + b + c + d)))).filter((s) => s !== "Zzzz" && same(`und-${s}`) && (max(`und-${s}`) !== `en-${s}-US`));
+  const groups = {}, more = {};
+  for (const l of languages) (groups[max(l).slice(l.length + 1)] ??= []).push(l);
+  for (const r of regions) { const m = max(`und-${r}`); if (m !== `en-Latn-${r}`) more[`und-${r}`] = m; }
+  for (const s of scripts) {
+    const own = more[`und-${s}`] = max(`und-${s}`), language = own.slice(0, own.indexOf("-"));
+    for (const r of regions) { const m = max(`und-${s}-${r}`); if (m !== `${language}-${s}-${r}`) more[`und-${s}-${r}`] = m; }
+  }
+  for (const l of languages) {
+    const [script, region] = max(l).slice(l.length + 1).split("-");
+    for (const s of scripts) if (s !== script) { const m = max(`${l}-${s}`); if (m !== `${l}-${s}-${region}`) more[`${l}-${s}`] = m; }
+    for (const r of regions) if (r !== region) { const m = max(`${l}-${r}`); if (m !== `${l}-${script}-${r}`) more[`${l}-${r}`] = m; }
+  }
+  return pack([Object.entries(groups).map(([k, v]) => `${k}:${v.join(" ")}`).join(";"), more]);
+}
+
 const wanted = process.argv.slice(2), all = locales(), groups = zoneGroups();
 for (const [language, tags] of Object.entries(all)) {
   if (wanted.length > 0 && !wanted.includes(language)) continue;
@@ -408,8 +432,9 @@ for (const [language, tags] of Object.entries(all)) {
   const text = JSON.stringify([language === "en" ? base : pack(base), variants]).replace(/[\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   writeFileSync(`${out}${language}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${text};\n`);
 }
+const module = (name, value) => writeFileSync(`${out}../${name}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${JSON.stringify(value)};\n`);
+if (wanted.length === 0 || wanted.includes("likely")) module("likely", likely()); // takes some minutes
 if (wanted.length === 0 || wanted.includes("shared")) {
-  const module = (name, value) => writeFileSync(`${out}../${name}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${JSON.stringify(value)};\n`);
   module("order_root", { order: rootOrder(), expansions });
   // Japanese: the characters of JIS X 0208 in its order; the others follow by code point
   for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
