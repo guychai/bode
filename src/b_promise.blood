@@ -12,6 +12,12 @@ pub const JOB_THENABLE: u8 = 2
 /// Calls `func` with no arguments (queueMicrotask).
 pub const JOB_CALL: u8 = 3
 
+/// Indices into `vm.node.promise_hooks`.
+pub const HOOK_INIT: u64 = 0
+pub const HOOK_BEFORE: u64 = 1
+pub const HOOK_AFTER: u64 = 2
+pub const HOOK_SETTLED: u64 = 3
+
 // ---------------------------------------------------------------- records
 
 pub fn Vm.rec_new(mut vm: Vm, move elems: Vec<Value>) -> u32 {
@@ -44,6 +50,33 @@ pub fn Vm.new_promise(mut vm: Vm) -> u32 {
     vm.new_promise_with_proto(p)
 }
 
+/// Calls promise hook `which` (HOOK_INIT..) of node:async_hooks with a promise and its parent.
+/// Errors are the hook's own business: lib/internal/promise_hooks.js reports them.
+pub fn Vm.promise_hook(mut vm: Vm, which: u64, p: u32, parent: Value) needs { Io } {
+    if !vm.node.promise_hooked || vm.terminating { return }
+    let f = vm.node.promise_hooks[which]
+    if f is .Undef { return }
+    let saved = vm.exc
+    let hmark = vm.handles.len()
+    vm.handles.push(.Obj(p))
+    vm.handles.push(parent)
+    vm.handles.push(saved)
+    let _ = if which == HOOK_INIT { try vm.call(f, .Undef, [.Obj(p), parent]) } else { try vm.call(f, .Undef, [.Obj(p)]) }
+    vm.handles.truncate(hmark)
+    vm.exc = saved
+}
+
+/// new_promise with its init hook.
+pub fn Vm.new_hooked_promise(mut vm: Vm, parent: Value) -> u32 needs { Io } {
+    let p = vm.new_promise()
+    if vm.node.promise_hooked {
+        vm.handles.push(.Obj(p))
+        vm.promise_hook(HOOK_INIT, p, parent)
+        vm.handles.truncate(vm.handles.len() - 1)
+    }
+    p
+}
+
 /// CreateResolvingFunctions(promise)
 pub fn Vm.create_resolving_functions(mut vm: Vm, p: u32) -> (Value, Value) {
     let r = vm.rec_new([.Obj(p), .Bool(false)])
@@ -73,18 +106,32 @@ pub fn Vm.resolve_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
                 if vm.is_callable(then) {
                     vm.push_job(Job { func: then, arg: x, arg2: .Obj(p), kind: JOB_THENABLE, ctx: vm.node.context })
                 } else {
-                    vm.settle_promise(p, 1, x)
+                    vm.fulfill_promise(p, x)
                 }
             },
         }
         return
     }
+    vm.fulfill_promise(p, x)
+}
+
+priv fn Vm.fulfill_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
+    if vm.node.promise_hooked {
+        vm.handles.push(x)
+        vm.promise_hook(HOOK_SETTLED, p, .Undef)
+        vm.handles.truncate(vm.handles.len() - 1)
+    }
     vm.settle_promise(p, 1, x)
 }
 
-pub fn Vm.reject_promise(mut vm: Vm, p: u32, r: Value) {
+pub fn Vm.reject_promise(mut vm: Vm, p: u32, r: Value) needs { Io } {
     // a run being stopped leaves its promises as they are
     if vm.terminating { return }
+    if vm.node.promise_hooked {
+        vm.handles.push(r)
+        vm.promise_hook(HOOK_SETTLED, p, .Undef)
+        vm.handles.truncate(vm.handles.len() - 1)
+    }
     vm.settle_promise(p, 2, r)
 }
 
@@ -107,8 +154,19 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
 }
 
 /// PerformPromiseThen(promise, onFulfilled, onRejected, capability). Returns the capability's
-/// promise (or undefined).
-pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cres: Value, crej: Value) -> Value {
+/// promise (or undefined). With promise hooks on, a reaction without one gets a promise of its
+/// own for the hooks to see, in slot 6.
+pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cres: Value, crej: Value) -> Value needs { Io } {
+    if vm.node.promise_hooked {
+        let shown = if cp is .Undef { Value.Obj(vm.new_hooked_promise(.Obj(p))) } else { cp }
+        vm.handles.push(shown)
+        let c = vm.node.context
+        let f = vm.rec_new([cp, cres, crej, if vm.is_callable(onf) { onf } else { Value.Undef }, .Num(1.0), c, shown])
+        vm.handles.push(.Obj(f))
+        let r = vm.rec_new([cp, cres, crej, if vm.is_callable(onr) { onr } else { Value.Undef }, .Num(2.0), c, shown])
+        vm.handles.truncate(vm.handles.len() - 2)
+        return vm.add_reactions(p, f, r, cp)
+    }
     let f = if vm.is_callable(onf) { onf } else { Value.Undef }
     let r = if vm.is_callable(onr) { onr } else { Value.Undef }
     let ctx = vm.node.context
@@ -116,6 +174,10 @@ pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cr
     vm.handles.push(.Obj(fr))
     let rr = vm.rec_new(if ctx is .Undef { [cp, cres, crej, r, .Num(2.0)] } else { [cp, cres, crej, r, .Num(2.0), ctx] })
     vm.handles.truncate(vm.handles.len() - 1)
+    vm.add_reactions(p, fr, rr, cp)
+}
+
+priv fn Vm.add_reactions(mut vm: Vm, p: u32, fr: u32, rr: u32, cp: Value) -> Value {
     let k = std.mem.replace(mut vm.objs[p.to_u64()].kind, Kind.Ordinary)
     match move k {
         .Promise { state, result, fulfill, reject, handled } => {
@@ -223,7 +285,13 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
                 vm.node.reaction = j.func.obj_id()
                 vm.node.context = vm.rec_get(vm.node.reaction, 5)
             }
+            let shown = if j.kind == JOB_THENABLE { j.arg2 } else if j.kind == JOB_REACTION { let rec = j.func.obj_id(); let s = vm.rec_get(rec, 6); if s is .Undef { vm.rec_get(rec, 0) } else { s } } else { Value.Undef }
+            if vm.is_promise(shown) { vm.promise_hook(HOOK_BEFORE, shown.obj_id(), .Undef) }
             let r = try vm.run_job(j.func, j.arg, j.arg2, j.kind)
+            if vm.is_promise(shown) && !(r is .Err(_)) {
+                if j.kind == JOB_REACTION { if vm.rec_get(j.func.obj_id(), 0) is .Undef { vm.promise_hook(HOOK_SETTLED, shown.obj_id(), .Undef) } }
+                vm.promise_hook(HOOK_AFTER, shown.obj_id(), .Undef)
+            }
             vm.node.reaction = NONE
             vm.node.settling = .Undef
             if r is .Err(_) || vm.terminating { vm.node.context = prior; fail Throw {} }
@@ -239,7 +307,9 @@ pub fn Vm.new_promise_capability(mut vm: Vm, c: Value) -> (Value, Value, Value) 
     if c is .Obj(co) {
         if pc is .Obj(pco) {
             if co == pco {
-                let p = vm.new_promise()
+                let parent = vm.node.hook_parent
+                vm.node.hook_parent = .Undef
+                let p = vm.new_hooked_promise(parent)
                 vm.handles.push(.Obj(p))
                 let (res, rej) = vm.create_resolving_functions(p)
                 vm.handles.truncate(vm.handles.len() - 1)
@@ -441,6 +511,7 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             let proto = vm.get_prototype_from_ctor(nt, I_PROMISE_PROTO)?
             let p = vm.new_promise_with_proto(proto)
             vm.handles.push(.Obj(p))
+            if vm.node.promise_hooked { vm.promise_hook(HOOK_INIT, p, .Undef) }
             let (res, rej) = vm.create_resolving_functions(p)
             vm.handles.push(res)
             vm.handles.push(rej)
@@ -499,7 +570,10 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             if !vm.is_promise(this) { fail vm.throw_receiver("Promise.prototype.then", this) }
             let p = this.obj_id()
             let c = vm.promise_species_ctor(p)?
-            let (cp, cres, crej) = vm.new_promise_capability(c)?
+            if vm.node.promise_hooked { vm.node.hook_parent = this }
+            let cap = try vm.new_promise_capability(c)
+            vm.node.hook_parent = .Undef
+            let (cp, cres, crej) = cap?
             vm.perform_then(p, a0, a1, cp, cres, crej)
         },
         21 => vm.invoke_then(this, [.Undef, a0])?,

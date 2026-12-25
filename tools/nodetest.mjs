@@ -23,7 +23,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
 const TEST = path.join(NODE_DIR, 'test');
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner'];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks'];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
