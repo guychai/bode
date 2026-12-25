@@ -129,10 +129,15 @@ pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool,
         }
     }
     let locals = vm.stack.len()
-    let nl = vm.protos[pi].nlocals
-    for _ in 0..nl.to_u64() { vm.stack.push(.Undef) }
+    let placed = vm.protos[pi].args_in_place
+    if placed > 0 {
+        locals = base + 2
+        if argc > placed.to_u64() { vm.stack.truncate(locals + placed.to_u64()) }
+        if argc < placed.to_u64() { for _ in argc..placed.to_u64() { vm.stack.push(.Undef) } }
+    }
+    for _ in placed..vm.protos[pi].nlocals { vm.stack.push(.Undef) }
     vm.frames.push(Frame {
-        func: .Obj(fo), proto, pc: 0, env, this_val, new_target: nt,
+        func: .Obj(fo), proto, pc: placed * 2, env, this_val, new_target: nt,
         base: (base + 2).to_u32(), argc: argc.to_u32(), locals: locals.to_u32(),
         construct, entry, gen: .Undef, realm, code,
     })
@@ -163,9 +168,15 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
         this_val = .Obj(vm.global)
     }
     let code = vm.protos[pi].code_at
-    for _ in 0..vm.protos[pi].nlocals { vm.stack.push(.Undef) }
+    let placed = vm.protos[pi].args_in_place
+    if placed > 0 {
+        locals = base + 2
+        if argc > placed { vm.stack.truncate(locals + placed.to_u64()) }
+        if argc < placed { for _ in argc..placed { vm.stack.push(.Undef) } }
+    }
+    for _ in placed..vm.protos[pi].nlocals { vm.stack.push(.Undef) }
     vm.frames.push(Frame {
-        func: .Obj(fo), proto, pc: 0, env, this_val, new_target, base: (base + 2).to_u32(), argc, locals: locals.to_u32(),
+        func: .Obj(fo), proto, pc: placed * 2, env, this_val, new_target, base: (base + 2).to_u32(), argc, locals: locals.to_u32(),
         construct: false, entry: false, gen: .Undef, realm, code,
     })
     true
@@ -604,7 +615,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     fi += 1
                     code = vm.frames[fi].code.to_u64()
                     locals = vm.frames[fi].locals.to_u64()
-                    ip = code
+                    ip = code + vm.frames[fi].pc.to_u64()
                     continue
                 }
             },
@@ -689,6 +700,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     let oi = o.to_u64()
                     if vm.objs[oi].shape == c.shape && c.holder == NONE {
                         vm.objs[oi].props[c.idx.to_u64()].value = vm.stack[n - 1]
+                        if vm.code[ip] is .Pop { vm.drop_top(2); ip += 1; continue }
                         vm.stack[n - 2] = vm.stack[n - 1]
                         vm.drop_top(1)
                         continue
@@ -746,6 +758,42 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     continue
                 }
                 op = vm.unfuse(ip - 1)
+            },
+            .NullishJump { cmp, null, target } => {
+                let yes = match cmp {
+                    5 | 6 => (if null { vm.top() is .Null } else { vm.top() is .Undef }) == (cmp == 5),
+                    _ => vm.top().is_nullish() == (cmp == 7),
+                }
+                vm.drop_top(1)
+                if yes { ip += 2 } else { ip = code + target.to_u64() }
+                continue
+            },
+            .LocalPropIc { slot, ic } => {
+                let i = locals + slot.to_u64()
+                if vm.stack[i] is .Obj(o) {
+                    let c = vm.ics[ic.to_u64()]
+                    if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
+                        let h = if c.holder == NONE { o } else { c.holder }
+                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        ip += 1
+                        continue
+                    }
+                }
+                if vm.push_copy(i) { continue }
+                op = vm.joined.lookup((ip - 1).to_u32()) ?? op
+            },
+            .ThisPropIc(ic) => {
+                if vm.frames[fi].this_val is .Obj(o) {
+                    let c = vm.ics[ic.to_u64()]
+                    if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
+                        let h = if c.holder == NONE { o } else { c.holder }
+                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        ip += 1
+                        continue
+                    }
+                }
+                if !(vm.frames[fi].this_val is .Empty) { vm.stack.push(vm.frames[fi].this_val); continue }
+                op = .LoadThis
             },
             .LocalsCmpJump { cmp, a, b, target } => {
                 if vm.stack[locals + a.to_u64()] is .Num(x) {
@@ -1013,6 +1061,7 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
         .GetPropSeen(atom) => {
             let ic = vm.new_ic()
             vm.recode(fi, pc, if atom == A_LENGTH { Op.GetLengthIc { atom, ic } } else { Op.GetPropIc { atom, ic } })
+            if atom != A_LENGTH && pc > 0 { vm.fuse_prop((vm.frames[fi].code + pc).to_u64(), ic) }
             vm.op_get_prop(ic, atom)?
         },
         .GetPropIc { atom, ic } | .GetLengthIc { atom, ic } => vm.op_get_prop(ic, atom)?,
