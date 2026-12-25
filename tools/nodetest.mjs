@@ -29,7 +29,13 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', 'ffi', 'sea', ...ADDON_SUITES];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', 'ffi', 'sea',
+  'abort', 'message', 'pseudo-tty', 'pummel', 'test426', ...ADDON_SUITES];
+/** Suites whose tests pass when they print what the .out file beside them says; `*` stands for anything. */
+const OUTPUT_SUITES = ['message', 'pseudo-tty'];
+const outputOf = (file) => (OUTPUT_SUITES.includes(file.split('/')[0]) ? path.join(TEST, file.replace(/\.m?js$/, '.out')) : null);
+/** Tests of these suites are made to take long. */
+const PATIENCE = { wpt: 240000, pummel: 120000, test426: 60000 };
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -50,7 +56,7 @@ for (let i = 0; i < argv.length; i++) {
 function collect() {
   const all = [];
   for (const dir of ADDON_SUITES.flatMap(addonDirs)) for (const f of fs.readdirSync(path.join(TEST, dir))) if (f.endsWith('.js')) all.push(`${dir}/${f}`);
-  for (const s of SUITES) if (!ADDON_SUITES.includes(s)) for (const f of fs.readdirSync(path.join(TEST, s))) if (/^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
+  for (const s of SUITES) if (!ADDON_SUITES.includes(s)) for (const f of fs.readdirSync(path.join(TEST, s))) if (OUTPUT_SUITES.includes(s) ? /\.m?js$/.test(f) && fs.existsSync(outputOf(`${s}/${f}`)) : /^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
   if (o.names.length === 0) return all.sort();
   const picked = new Set();
   for (const n of o.names) {
@@ -95,6 +101,7 @@ function notApplicable(src, flags) {
 
 const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
 const MEM = process.env.BODE_TEST_MEM || 3000000000;
+const PTY = ['python3', path.join(NODE_DIR, 'tools/pseudo-tty.py')]; // runs a program on a terminal
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
 function killGroup(child) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
@@ -117,16 +124,18 @@ function run(file, slot) {
   const { flags, env, na } = parse(file);
   if (na) return Promise.resolve({ file, status: 'na', why: na });
   return new Promise((resolve) => {
-    const args = [...flags, path.join(TEST, file)];
-    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, o.bin, ...args]] : [o.bin, args];
+    const args = [...flags, path.join(TEST, file)], expected = outputOf(file), terminal = file.startsWith('pseudo-tty/');
+    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, ...(terminal ? PTY : []), o.bin, ...args]] : terminal ? [PTY[0], [PTY[1], o.bin, ...args]] : [o.bin, args];
+    const input = path.join(TEST, file.replace(/\.js$/, '.in')), stdin = terminal && fs.existsSync(input) ? fs.openSync(input) : 'ignore';
     const start = Date.now();
     const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid * 100 + slot}`, TEST_THREAD_ID: `${slot}` };
     delete base.NODE_OPTIONS;
     delete base.NODE_PATH;
-    const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: [stdin, 'pipe', 'pipe'], detached: true });
+    if (stdin !== 'ignore') fs.closeSync(stdin);
     running.add(child);
     let out = '', err = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, file.startsWith('wpt/') ? Math.max(o.timeout, 240000) : o.timeout); // those are hundreds of tests each
+    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, Math.max(o.timeout, PATIENCE[file.split('/')[0]] ?? 0));
     child.stdout.on('data', (d) => { if (out.length < 65536) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     child.on('exit', () => setTimeout(() => { killGroup(child); child.stdout.destroy(); child.stderr.destroy(); }, 200).unref());
@@ -137,10 +146,23 @@ function run(file, slot) {
       const ms = Date.now() - start;
       if (timedOut) return resolve({ file, status: 'fail', why: 'timeout', ms });
       if (signal) return resolve({ file, status: 'fail', why: `killed by ${signal}`, ms });
+      if (expected) {
+        const why = difference(fs.readFileSync(expected, 'utf8'), out + err, path.basename(file));
+        return resolve({ file, status: why ? 'fail' : 'pass', why, ms, output: why && o.verbose ? out + err : undefined });
+      }
       if (code === 0) return resolve({ file, status: /^1\.\.0 # Skipped/m.test(out) ? 'selfskip' : 'pass', ms });
       resolve({ file, status: 'fail', why: reason(out, err) || `exit ${code}`, ms, output: o.verbose ? out + err : undefined });
     });
   });
+}
+
+/** Where the output of a test is not what its .out file says, or undefined. Blank lines do not count. */
+function difference(expected, actual, basename) {
+  const got = actual.split('\n').map((l) => l.trimEnd()).filter((l) => l && !/^(==|\*\*)/.test(l));
+  const want = expected.split('\n').map((l) => l.trimEnd()).filter(Boolean).map((l) => l.replaceAll('%(basename)s', basename).replaceAll('%%', '%'));
+  const i = want.findIndex((l, k) => got[k] === undefined || !new RegExp(`^${l.split('*').map((x) => RegExp.escape(x)).join('.*')}$`).test(got[k]));
+  if (i >= 0) return `line ${i + 1}: expected ${JSON.stringify(want[i])}, got ${JSON.stringify(got[i])}`;
+  return got.length > want.length ? `unexpected line: ${JSON.stringify(got[want.length])}` : undefined;
 }
 
 /** The most telling line of a failing test's output. */

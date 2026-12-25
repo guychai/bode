@@ -810,7 +810,7 @@ byte and nothing else.
 - `lib/internal/sea.js` reads the program. It takes the note from `/proc/self/exe` rather than from memory, and an asset
   only when it is asked for, so that start-up does not depend on their size. It also puts the options of the program
   before those of the command line, runs the main script, which can load built-in modules only
-  (`restrict` in `lib/internal/esm.js` for `import`), and with `useVfs` mounts the assets as a file system.
+  (`restrict` in `lib/internal/modules/esm/loader.js` for `import`), and with `useVfs` mounts the assets as a file system.
 - `lib/internal/sea_build.js` has `--experimental-sea-config`, which writes the note's content, and `--build-sea`, which
   writes an executable. `addNote` puts the note behind everything else, together with a longer copy of the table of
   segments, both in a segment of their own on pages of their own. Nothing that was in the file moves.
