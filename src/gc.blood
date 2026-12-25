@@ -37,20 +37,22 @@ pub fn Vm.gc(mut vm: Vm) {
     vm.mod_mark_roots(mut work)
     vm.node_mark_roots(mut work)
     // mark
+    vm.weak_holders.clear()
     vm.mark_drain(mut work)
     // weak collections: ephemeron fixpoint, then clear entries whose keys died
-    let weak = vm.collect_weak_holders()
-    vm.mark_ephemerons(weak.view_of(), mut work)
-    vm.clear_dead_weak(weak.view_of())
+    vm.mark_ephemerons(mut work)
+    vm.clear_dead_weak()
     vm.mod_sweep()
     vm.free_dead_realms()
     // sweep objects
     let n = vm.objs.len()
     let live: u64 = 0
+    let extra: u64 = 0
     for i in 0..n {
         if vm.objs[i].mark {
             vm.objs[i].mark = false
             live += 1
+            extra += vm.objs[i].extra_bytes()
         } else if !(vm.objs[i].kind is .Free) {
             match vm.objs[i].kind {
                 .ArrayBuffer { slot, .. } => vm.buf_release(slot),
@@ -64,7 +66,7 @@ pub fn Vm.gc(mut vm: Vm) {
     }
     vm.sweep_strs()
     vm.bigint_sweep()
-    if vm.heap_limit > 0 && vm.heap_used() > vm.heap_limit { vm.heap_full = true }
+    if vm.heap_limit > 0 && vm.heap_used_with(extra) > vm.heap_limit { vm.heap_full = true }
     vm.allocs = 0
     // object ids will be used again
     vm.epoch = vm.epoch.wrapping_add(1)
@@ -76,12 +78,30 @@ pub fn Vm.gc(mut vm: Vm) {
 
 /// Roughly the bytes that live objects and strings take (buffers are counted apart, as in V8).
 pub fn Vm.heap_used(vm: Vm) -> u64 {
+    let extra: u64 = 0
+    for o in vm.objs { extra += o.extra_bytes() }
+    vm.heap_used_with(extra)
+}
+
+@inline
+priv fn Obj.extra_bytes(o: Obj) -> u64 { o.props.len() * 40 + (if o.kind is .Array { .. } { o.elems.len() * 16 } else { 0 }) }
+
+priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
     let units: u64 = 0
     for s in vm.strs { units += s.own.len() }
     for b in vm.str_bufs { units += b.units.len() }
-    let extra: u64 = 0
-    for o in vm.objs { extra += o.props.len() * 40; if o.kind is .Array { .. } { extra += o.elems.len() * 16 } }
     (vm.objs.len() - vm.free_objs.len()) * 160 + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra
+}
+
+/// Marks a string or number at once and queues an object not seen yet.
+@inline
+priv fn Vm.mark_value(mut vm: Vm, v: Value, mut work: Vec<Value>) {
+    match v {
+        .Obj(o) => { if !vm.objs[o.to_u64()].mark { work.push(v) } },
+        .Str(s) => { vm.strs[s.to_u64()].mark = true },
+        .BigInt(b) => vm.bigint_mark(b),
+        _ => {},
+    }
 }
 
 pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
@@ -94,14 +114,19 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
                 let oi = o.to_u64()
                 if vm.objs[oi].mark { continue }
                 vm.objs[oi].mark = true
-                work.push(vm.objs[oi].proto)
-                for p in vm.objs[oi].props {
-                    work.push(p.value)
+                vm.mark_value(vm.objs[oi].proto, mut work)
+                for i in 0..vm.objs[oi].props.len() {
+                    let p = vm.objs[oi].props[i]
+                    vm.mark_value(p.value, mut work)
                     if p.setter != NONE { work.push(.Obj(p.setter)) }
                     if p.key is .Atom(a) { vm.strs[a.to_u64()].mark = true }
                 }
-                for v in vm.objs[oi].elems { work.push(v) }
-                vm.mark_kind(o, mut work)
+                for i in 0..vm.objs[oi].elems.len() { vm.mark_value(vm.objs[oi].elems[i], mut work) }
+                match vm.objs[oi].kind {
+                    .Ordinary | .Array { .. } => {},
+                    .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(o); vm.mark_kind(o, mut work) },
+                    _ => vm.mark_kind(o, mut work),
+                }
                 if vm.realms.len() > 1 {
                     let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm, .Native { realm, .. } => realm, .RealmRef { id } => id, _ => 0 }
                     if !vm.realms[r.to_u64()].live { vm.mark_realm(r, mut work) }
