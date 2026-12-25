@@ -348,6 +348,49 @@ the classes of the main realm.
 
 `node tools/test262.mjs intl402` runs the tests in the whole runtime, through `tools/test262_host.js`.
 
+## SQLite and Web Storage
+
+The database engine is `bsqlite`, SQLite written in Blood, which comes with the toolchain and is the
+only dependency of the project (`package.blood`, `package.lock`). Its handles are kept in
+`src/node_sqlite.blood` (`sys` ids 340 to 379); `process.versions.sqlite` is what its
+`sqlite_version()` says.
+
+| File in `lib/internal` | Contents |
+|---|---|
+| `sqlite.js` | Databases, statements, iterators, tag stores, limits |
+| `sqlite_sql.js` | A tokenizer, `expandedSQL`, and SQLite's messages for the engine's error codes |
+| `sqlite_functions.js` | Functions and aggregates in JavaScript |
+| `sqlite_session.js` | Sessions, and changesets in SQLite's format |
+| `sqlite_backup.js` | `backup()` |
+| `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
+
+- **What the engine cannot do** is an error that says "not supported by the SQLite engine of this
+  runtime (bsqlite)" and what it is: `ATTACH`, temporary tables, `WITH RECURSIVE`, `EXPLAIN`, virtual
+  tables other than FTS5, databases in UTF-16. The same goes for `setAuthorizer()` with a function,
+  `createModule()` and `loadExtension()`. An authorizer guessed from the text of a statement would
+  let things through, so there is none.
+- **Functions in JavaScript**: the engine calls none. The statement is run without them to get their
+  arguments, and then again with the results in their place (`Plan`). So they work in SELECT, WHERE
+  and VALUES, and aggregates with and without GROUP BY, but not in windows, indexes and generated
+  columns; in a view or trigger the error comes when it is used.
+- **Pragmas as tables**: `pragma_table_info('t')` and its like are replaced by the rows of the pragma,
+  if the argument is a constant.
+- **Errors**: the engine gives a code and a place, no text. `describe()` finds SQLite's message by
+  looking at the statement and the schema.
+- **An open iterator** keeps the engine from changing tables. When a statement fails for that reason,
+  the rest of the rows of all iterators is read into memory and the statement is run again.
+- **Sessions** copy the tables they watch at the first write, and compare at the end. They cost
+  memory in proportion to these tables.
+- **Files that can be read but not written**: the engine does not write to a database with
+  `auto_vacuum`, with the tables that `ANALYZE` makes, or with things in its schema it cannot parse.
+  Such a database is opened for reading, and a write says why it fails. Opening for writing also
+  checks the whole file, so it takes longer the larger the file is.
+- **`localStorage`**: Node makes its file in UTF-16 and runs `PRAGMA optimize`, so the engine cannot
+  use it as it is. `sqlite_storage.js` reads the pages of such a file itself and writes a new one,
+  which Node also takes; not while another process has it open.
+- `'localtime'` uses the present offset of the time zone for all dates.
+- `stat()` of a statement counts only runs.
+
 ## Test runner, watch mode, coverage
 
 - **Tests** (`lib/internal/test_runner/`). `test.js` has the tree of tests, `harness.js` the root test
