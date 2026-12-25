@@ -106,7 +106,7 @@ function runOne(bin, file, args, timeout) {
   return new Promise(resolve => {
     // Cap each test's address space so a runaway test can't exhaust the machine's memory.
     const cmd = PRLIMIT ? PRLIMIT : bin;
-    const argv = PRLIMIT ? [`--as=${MEM_LIMIT}`, bin, ...args, file] : [...args, file];
+    const argv = PRLIMIT ? [`--as=${MEM_LIMIT}`, bin, "--engine", ...args, file] : ["--engine", ...args, file];
     const child = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "", done = false;
     const timer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, timeout);

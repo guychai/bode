@@ -1,0 +1,143 @@
+/// Stack traces: call sites from the frame stack, formatted the way V8 prints them.
+namespace bode
+
+/// One JavaScript frame of a captured trace.
+pub struct CallSite {
+    func: Value
+    this_val: Value
+    name: u32
+    file: str
+    line: u32
+    col: u32
+    construct: bool
+    top_level: bool
+    arrow: bool
+}
+
+/// Line and column (1-based, in UTF-16 units) of byte `pos` of `script`.
+pub fn Vm.source_position(mut vm: Vm, script: u32, pos: u32) -> (u32, u32) {
+    let si = script.to_u64()
+    if vm.scripts[si].lines.len() == 0 {
+        let starts: Vec<u32> = [0]
+        let src = vm.scripts[si].src.view_of()
+        for i in 0..src.len() { if src[i] == 10 { starts.push((i + 1).to_u32()) } }
+        vm.scripts[si].lines = starts
+    }
+    let lines = vm.scripts[si].lines.view_of()
+    let lo: u64 = 0
+    let hi = lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if lines[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    let src = vm.scripts[si].src.view_of()
+    let from = lines[lo].to_u64()
+    // a wrapper added in front of the source is not part of the reported column
+    if lo == 0 { from = std.num.min(vm.scripts[si].prefix.to_u64(), pos.to_u64()) }
+    let col: u32 = 1
+    let to = std.num.min(pos.to_u64(), src.len())
+    for i in from..to {
+        let c = src[i]
+        if c & 0xC0 != 0x80 { col += 1 }
+        if c >= 0xF0 { col += 1 }
+    }
+    ((lo + 1).to_u32(), col)
+}
+
+/// The innermost `limit` JavaScript frames, skipping everything above and including the call to
+/// `until` (Undef: skip nothing).
+pub fn Vm.capture_sites(mut vm: Vm, limit: u64, until: Value) -> Vec<CallSite> {
+    let out: Vec<CallSite> = []
+    let i = vm.frames.len()
+    let skipping = until is .Obj(_)
+    if skipping {
+        // an `until` function that is not running hides every frame
+        let found = false
+        for f in vm.frames { if vm.same_value(f.func, until) { found = true } }
+        if !found { return out }
+    }
+    while i > 0 && out.len() < limit {
+        i -= 1
+        let f = vm.frames[i]
+        if skipping {
+            if vm.same_value(f.func, until) { skipping = false }
+            continue
+        }
+        let pi = f.proto.to_u64()
+        let script = vm.protos[pi].script
+        let pc = if f.pc > 0 { f.pc - 1 } else { 0 }
+        let pos = if pc.to_u64() < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc.to_u64()] } else { 0 }
+        let (line, col) = vm.source_position(script, pos)
+        out.push(CallSite {
+            func: f.func, this_val: f.this_val, name: vm.protos[pi].name,
+            file: vm.scripts[script.to_u64()].name.clone(), line, col, construct: f.construct,
+            top_level: vm.scripts[script.to_u64()].wrapper == f.proto,
+            arrow: vm.protos[pi].kind == FK_ARROW,
+        })
+    }
+    out
+}
+
+/// "Type.method", "new Type", "fn" or "" for a call site.
+pub fn Vm.site_label(mut vm: Vm, s: CallSite) -> str {
+    if s.top_level { return "Object.<anonymous>" }
+    let name = vm.str_to_utf8(s.name)
+    if s.construct { return if name == "" { "new <anonymous>" } else { "new $name" } }
+    if s.this_val is .Obj(t) {
+        if t != vm.global && !s.arrow {
+            let ty = vm.peek_ctor_name(t)
+            if ty != "" { return if name == "" { "$ty.<anonymous>" } else { "$ty.$name" } }
+        }
+    }
+    name
+}
+
+/// The name of an object's constructor, read without running user code.
+pub fn Vm.peek_ctor_name(vm: Vm, o: u32) -> str {
+    if vm.objs[o.to_u64()].class == CLASS_FUNCTION { return "Function" }
+    let .Obj(c) = vm.peek_data(o, .Atom(A_CONSTRUCTOR)) else { return "" }
+    let .Str(n) = vm.peek_data(c, .Atom(A_NAME)) else { return "" }
+    vm.str_to_utf8(n)
+}
+
+pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str {
+    let label = vm.site_label(s)
+    if label == "" { "${s.file}:${s.line}:${s.col}" } else { "$label (${s.file}:${s.line}:${s.col})" }
+}
+
+/// Error.stackTraceLimit as a frame count.
+pub fn Vm.stack_limit(mut vm: Vm) -> u64 {
+    let ec = vm.own_data(vm.global, "Error")
+    let .Obj(e) = ec else { return 10 }
+    let k = vm.intern_str("stackTraceLimit")
+    match vm.peek_data(e, .Atom(k)) {
+        .Num(n) => if n >= 1.0 { std.f64.min(n, 200.0).to_u64() } else { 0 },
+        _ => 0,
+    }
+}
+
+/// Text of the `stack` of `o`: its header, then one "    at" line per frame in Node mode.
+pub fn Vm.stack_text(mut vm: Vm, o: u32, until: Value) -> Value {
+    let head = vm.stack_header(o)
+    if !vm.node.on { return head }
+    let .Str(h) = head else { return head }
+    let u = vm.units(h)
+    let limit = vm.stack_limit()
+    for s in vm.capture_sites(limit, until) {
+        let t = vm.site_text(s)
+        push_ascii(mut u, "\n    at ")
+        u.append_copy(utf16_of(t))
+    }
+    vm.new_str(move u)
+}
+
+/// Gives the new error object `o` its stack: an internal slot read by the Error.prototype
+/// accessor, or in Node mode an own property listed first, as V8 has it.
+pub fn Vm.capture_stack(mut vm: Vm, o: u32) {
+    let st = vm.stack_text(o, .Undef)
+    vm.objs[o.to_u64()].kind = Kind.Error(st)
+    if !vm.node.on { return }
+    let rest = std.mem.take(mut vm.objs[o.to_u64()].props)
+    vm.push_prop(o, Prop { key: .Atom(A_STACK), value: st, setter: .Undef, flags: F_HIDDEN })
+    for p in rest { vm.push_prop(o, p) }
+}

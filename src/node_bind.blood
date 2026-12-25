@@ -1,0 +1,628 @@
+/// The `sys` binding object: everything Node's JavaScript library (lib/) needs from Blood.
+///
+/// System calls return a non-negative number or a negated errno; lib/internal/errors.js turns
+/// the latter into Node-style errors. Paths arrive as strings or byte views.
+namespace bode
+
+pub fn Vm.install_sys(mut vm: Vm) -> u32 {
+    let o = vm.new_object()
+    let defs: Vec<(str, u32)> = [
+        ("open", 0), ("close", 1), ("read", 2), ("write", 3), ("stat", 4), ("pathop", 5), ("path2", 6), ("fdop", 7),
+        ("readlink", 8), ("readdir", 9), ("utimes", 10), ("readFileText", 11), ("cwd", 12),
+        ("argv", 20), ("getenv", 21), ("envKeys", 22), ("ids", 23), ("umask", 24), ("kill", 25), ("exit", 26),
+        ("hrtime", 27), ("now", 28), ("uname", 29), ("sysinfo", 30), ("rusage", 31), ("isatty", 32), ("poll", 33), ("rawDebug", 34),
+        ("takeRejections", 40), ("runMicrotasks", 41), ("enqueueMicrotask", 42), ("promiseDetails", 43), ("proxyDetails", 44),
+        ("previewEntries", 45), ("kindOf", 46), ("functionInfo", 47), ("callSites", 48), ("gc", 49), ("constructorName", 50),
+        ("compileFunction", 60), ("runScript", 61), ("setHooks", 62), ("newSourceModule", 63), ("newSyntheticModule", 64),
+        ("setSyntheticExport", 65), ("runModule", 66), ("moduleNamespace", 67), ("compileBuiltin", 68), ("builtinNames", 69),
+        ("moduleStatus", 70),
+        ("decode", 80), ("encodeInto", 81), ("byteLength", 82), ("encode", 83), ("compare", 84), ("indexOf", 85), ("isUtf8", 86),
+        ("detach", 87),
+    ]
+    for (name, id) in defs { let _ = vm.def_method(o, name, 0, N_NODE + id) }
+    o
+}
+
+pub fn Vm.num(vm: Vm, n: i64) -> Value { .Num(n.to_f64()) }
+
+/// A binding argument as an integer (0 when it is not a number).
+pub fn Vm.int_arg(vm: Vm, base: u64, argc: u64, i: u64) -> i64 {
+    match vm.arg(base, argc, i) {
+        .Num(n) => if std.f64.is_nan(n) { 0 } else { std.f64.max(std.f64.min(n, 9007199254740991.0), -9007199254740991.0).to_i64() },
+        .Bool(b) => if b { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+/// The bytes a typed array, DataView or ArrayBuffer covers: (slot, offset, length).
+pub fn Vm.view_span(vm: Vm, v: Value) -> Option<(u32, u64, u64)> {
+    let .Obj(o) = v else { return .None }
+    match vm.objs[o.to_u64()].kind {
+        .TypedArray { .. } => {
+            let t = vm.ta_view(o)
+            .Some((t.slot, t.offset, t.len * ta_elem_size(t.kind)))
+        },
+        .DataView { buffer, offset, len, tracks } => {
+            let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return .None }
+            if offset > b.len { return .Some((b.slot, 0, 0)) }
+            .Some((b.slot, offset, if tracks { b.len - offset } else { std.num.min(len, b.len - offset) }))
+        },
+        .ArrayBuffer { .. } => {
+            let .Some(b) = vm.buffer_info(v) else { return .None }
+            .Some((b.slot, 0, b.len))
+        },
+        _ => .None,
+    }
+}
+
+/// A path (or other byte string) argument: UTF-8 of a string, or a view's bytes.
+priv fn Vm.bytes_arg(vm: Vm, v: Value) -> Vec<u8> {
+    if v is .Str(s) { return std.bytes.of_str(vm.str_to_utf8(s)) }
+    if vm.view_span(v) is .Some((slot, off, len)) { return vm.bufs.data[slot.to_u64()].slice(off, off + len) }
+    []
+}
+
+/// An ArrayBuffer holding `bytes`.
+pub fn Vm.buffer_from(mut vm: Vm, move bytes: Vec<u8>) -> Value {
+    let n = bytes.len()
+    let slot = vm.buf_new(move bytes)
+    let p = vm.proto_of(I_ARRAY_BUFFER_PROTO)
+    .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: n, resizable: false }, p, CLASS_OBJECT))
+}
+
+priv fn Vm.str_array(mut vm: Vm, items: Vec<str>) -> Value {
+    let a = vm.new_array([])
+    vm.handles.push(.Obj(a))
+    for s in items { vm.array_push(a, vm.str_value(s)) }
+    .Obj(a)
+}
+
+priv fn Vm.num_array(mut vm: Vm, items: Vec<f64>) -> Value {
+    let vals: Vec<Value> = []
+    for n in items { vals.push(.Num(n)) }
+    .Obj(vm.new_array(move vals))
+}
+
+/// Text of a NUL-terminated field.
+priv fn c_field(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.bytes.to_str(b[0..n]) ?? ""
+}
+
+pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let _ = f
+    let k = id - N_NODE
+    if k < 20 { return vm.sys_fs(k, base, argc) }
+    if k < 40 { return vm.sys_process(k, base, argc)? }
+    if k < 60 { return vm.sys_engine(k, base, argc)? }
+    if k < 80 { return vm.sys_loader(k, base, argc)? }
+    if k < 100 { return vm.sys_encoding(k, base, argc) }
+    fail vm.throw_type("unknown Node binding $k")
+}
+
+// ---------------------------------------------------------------- files
+
+priv fn lo32(x: u64) -> f64 { (x & 0xFFFFFFFF).to_f64() }
+priv fn hi32(x: u64) -> f64 { (x >> 32).to_f64() }
+
+/// makedev(major, minor) of statx's (major, minor) word pair.
+priv fn make_dev(x: u64) -> f64 {
+    let major = x & 0xFFFFFFFF
+    let minor = x >> 32
+    (((major & 0xFFF) << 8) | (minor & 0xFF) | ((minor & 0xFFFFFF00) << 12)).to_f64()
+}
+
+priv fn Vm.sys_fs(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let i0 = vm.int_arg(base, argc, 0)
+    let i1 = vm.int_arg(base, argc, 1)
+    let i2 = vm.int_arg(base, argc, 2)
+    let i3 = vm.int_arg(base, argc, 3)
+    let i4 = vm.int_arg(base, argc, 4)
+    match k {
+        // open(path, flags, mode)
+        0 => vm.num(sys_path(SP_OPEN, vm.bytes_arg(a0).view_of(), i1, i2)),
+        1 => vm.num(sys_fd(SF_CLOSE, i0.to_i32(), 0, 0)),
+        // read(fd, view, offset, length, position), write(...) likewise
+        2 | 3 => {
+            let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
+            let at = off + std.num.min(i2.to_u64(), len)
+            let n = std.num.min(i3.to_u64(), off + len - at)
+            if k == 3 {
+                vm.flush_out()
+                return vm.num(sys_write(i0.to_i32(), vm.bufs.data[slot.to_u64()].view_of()[at..at + n], i4))
+            }
+            let tmp: Vec<u8> = Vec.filled(n, 0u8)
+            let r = sys_read(i0.to_i32(), mut tmp, i4)
+            if r > 0 { vm.bufs.data[slot.to_u64()].copy_from_slice(at, tmp.view_of(), 0, r.to_u64()) }
+            vm.num(r)
+        },
+        // stat(kind, path or fd)
+        4 => {
+            let st = StatxBuf { w: [0; 32] }
+            let p = if i0 == 2 { [] } else { vm.bytes_arg(a1) }
+            let r = sys_stat(i0.to_u8(), p.view_of(), i1.to_i32(), mut st)
+            if r < 0 { return vm.num(r) }
+            let w = st.w
+            // dev, mode, nlink, uid, gid, rdev, blksize, ino, size, blocks, then
+            // atime, mtime, ctime, birthtime as (seconds, nanoseconds)
+            vm.num_array([make_dev(w[17]), ((w[3] >> 32) & 0xFFFF).to_f64(), lo32(w[2]), hi32(w[2]), lo32(w[3]), make_dev(w[16]),
+                hi32(w[0]), w[4].to_f64(), w[5].to_f64(), w[6].to_f64(),
+                w[8].to_i64().to_f64(), lo32(w[9]), w[14].to_i64().to_f64(), lo32(w[15]),
+                w[12].to_i64().to_f64(), lo32(w[13]), w[10].to_i64().to_f64(), lo32(w[11])])
+        },
+        5 => vm.num(sys_path(i0.to_u8(), vm.bytes_arg(a1).view_of(), i2, i3)),
+        6 => vm.num(sys_path2(i0.to_u8(), vm.bytes_arg(a1).view_of(), vm.bytes_arg(vm.arg(base, argc, 2)).view_of())),
+        7 => vm.num(sys_fd(i0.to_u8(), i1.to_i32(), i2, i3)),
+        // readlink(path): ArrayBuffer
+        8 => {
+            let buf: Vec<u8> = Vec.filled(4096, 0u8)
+            let r = sys_readlink(vm.bytes_arg(a0).view_of(), mut buf)
+            if r < 0 { return vm.num(r) }
+            buf.truncate(r.to_u64())
+            vm.buffer_from(move buf)
+        },
+        // readdir(path, raw): [name, d_type, ...]; names are ArrayBuffers when raw
+        9 => {
+            let fd = sys_path(SP_OPEN, vm.bytes_arg(a0).view_of(), 0x10000, 0)
+            if fd < 0 { return vm.num(fd) }
+            let raw = vm.to_boolean(a1)
+            let out = vm.new_array([])
+            vm.handles.push(.Obj(out))
+            let buf: Vec<u8> = Vec.filled(65536, 0u8)
+            loop {
+                let n = sys_getdents(fd.to_i32(), mut buf)
+                if n < 0 { let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0); return vm.num(n) }
+                if n == 0 { break }
+                let at: u64 = 0
+                while at < n.to_u64() {
+                    let rec = buf[at + 16].to_u64() | (buf[at + 17].to_u64() << 8)
+                    let ty = buf[at + 18]
+                    let end = at + 19
+                    while buf[end] != 0 { end += 1 }
+                    let name = buf.slice(at + 19, end)
+                    at += rec
+                    if name.len() == 1 && name[0] == 46 || name.len() == 2 && name[0] == 46 && name[1] == 46 { continue }
+                    let nv = if raw { vm.buffer_from(name) } else { vm.new_str(decode_utf8(name.view_of())) }
+                    vm.array_push(out, nv)
+                    vm.array_push(out, .Num(ty.to_f64()))
+                }
+            }
+            let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
+            .Obj(out)
+        },
+        // utimes(path or fd, atime s, ns, mtime s, ns, nofollow)
+        10 => {
+            let t = TimePair { a_sec: i1, a_nsec: i2, m_sec: i3, m_nsec: i4 }
+            if a0 is .Num(_) { return vm.num(sys_futimes(i0.to_i32(), t)) }
+            vm.num(sys_utimes(vm.bytes_arg(a0).view_of(), t, vm.int_arg(base, argc, 5) != 0))
+        },
+        // readFileText(path): string or errno
+        11 => {
+            let (r, bytes) = vm.read_whole(vm.bytes_arg(a0).view_of())
+            if r < 0 { return vm.num(r) }
+            vm.new_str(decode_utf8(bytes.view_of()))
+        },
+        12 => {
+            let buf: Vec<u8> = Vec.filled(4097, 0u8)
+            if !sys_getcwd(mut buf) { return vm.num(-2) }
+            vm.str_value(c_field(buf.view_of()))
+        },
+        _ => .Undef,
+    }
+}
+
+/// Reads a file to its end: (0 or negated errno, bytes).
+pub fn Vm.read_whole(vm: Vm, path: [u8]) -> (i64, Vec<u8>) needs { Io } {
+    let _ = vm
+    let out: Vec<u8> = []
+    let fd = sys_path(SP_OPEN, path, 0, 0)
+    if fd < 0 { return (fd, out) }
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let status: i64 = 0
+    loop {
+        let n = sys_read(fd.to_i32(), mut buf, -1)
+        if n < 0 { status = n; break }
+        if n == 0 { break }
+        out.append_copy(buf.slice(0, n.to_u64()))
+    }
+    let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
+    (status, out)
+}
+
+// ---------------------------------------------------------------- process
+
+priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let i0 = vm.int_arg(base, argc, 0)
+    let i1 = vm.int_arg(base, argc, 1)
+    match k {
+        20 => {
+            let out: Vec<str> = []
+            for b in std.os.args_bytes() { out.push(b.to_str() ?? "") }
+            vm.str_array(out)
+        },
+        21 => {
+            let .Str(s) = a0 else { return .Undef }
+            match std.os.env_bytes(vm.str_to_utf8(s)) {
+                .Some(b) => vm.new_str(decode_utf8(b.view_of())),
+                .None => .Undef,
+            }
+        },
+        22 => {
+            let a = vm.new_array([])
+            vm.handles.push(.Obj(a))
+            for e in std.os.environ_bytes() {
+                let u = decode_utf8(e.view_of())
+                let n: u64 = 0
+                while n < u.len() && u[n] != 61 { n += 1 }
+                vm.array_push(a, vm.new_str(u.slice(0, n)))
+            }
+            .Obj(a)
+        },
+        // [pid, ppid, uid, euid, gid, egid]
+        23 => vm.num_array([Libc.getpid().to_f64(), Libc.getppid().to_f64(), Libc.getuid().to_f64(), Libc.geteuid().to_f64(), Libc.getgid().to_f64(), Libc.getegid().to_f64()]),
+        24 => vm.num(Libc.umask(i0.to_u32()).to_i64()),
+        25 => vm.num(sys_kill(i0.to_i32(), i1.to_i32())),
+        26 => { vm.flush_out(); Libc.exit(i0.to_i32()); .Undef },
+        27 => .Num(std.perf.now_ns().to_f64()),
+        28 => .Num(std.time.wall_ns().to_f64() / 1000000.0),
+        29 => {
+            let u = UtsBuf { b: [0; 390] }
+            let _ = try Libc.uname(mut u)
+            let out: Vec<str> = []
+            for i in 0..5u64 {
+                let part: Vec<u8> = []
+                for j in 0..65u64 { part.push(u.b[i * 65 + j]) }
+                out.push(c_field(part.view_of()))
+            }
+            vm.str_array(out)
+        },
+        // [uptime, load1, load5, load15, total, free]
+        30 => {
+            let w = Words32 { w: [0; 32] }
+            let _ = try Libc.sysinfo(mut w)
+            let unit = (w.w[13] >> 32).to_f64()
+            let u2 = if unit == 0.0 { 1.0 } else { unit }
+            vm.num_array([w.w[0].to_f64(), w.w[1].to_f64() / 65536.0, w.w[2].to_f64() / 65536.0, w.w[3].to_f64() / 65536.0, w.w[4].to_f64() * u2, w.w[5].to_f64() * u2])
+        },
+        31 => {
+            let w = Words32 { w: [0; 32] }
+            let _ = try Libc.getrusage(0, mut w)
+            let out: Vec<f64> = []
+            for i in 0..18u64 { out.push(w.w[i].to_f64()) }
+            vm.num_array(out)
+        },
+        32 => .Bool(Libc.isatty(i0.to_i32()) == 1),
+        // poll([fd, events, ...], timeout ms): [revents, ...] or errno
+        33 => {
+            let fds: Vec<PollFd> = []
+            if a0 is .Obj(o) {
+                let n = vm.array_len(o).to_u64() / 2
+                for i in 0..n {
+                    let .Num(fd) = vm.dense_get(o, i * 2) else { continue }
+                    let .Num(ev) = vm.dense_get(o, i * 2 + 1) else { continue }
+                    fds.push(PollFd { fd: fd.to_i32(), events: ev.to_i16(), revents: 0 })
+                }
+            }
+            vm.flush_out()
+            let r = try Libc.poll(mut fds, i1.to_i32())
+            if r is .Err(e) { return vm.num(-(e.code.to_i64())) }
+            let out: Vec<f64> = []
+            for p in fds { out.push(p.revents.to_f64()) }
+            vm.num_array(out)
+        },
+        34 => { let s = vm.to_string(a0)?; vm.write_err(vm.str_to_utf8(s)); .Undef },
+        _ => .Undef,
+    }
+}
+
+// ---------------------------------------------------------------- engine introspection
+
+/// Class of an object by internal slots, for util.types and util.inspect.
+priv fn Vm.kind_name(vm: Vm, o: u32) -> str {
+    match vm.objs[o.to_u64()].kind {
+        .Closure { .. } | .Native { .. } | .Bound { .. } => "Function",
+        .Array { .. } => "Array",
+        .Primitive(v) => match v {
+            .Str(_) => "String", .Num(_) => "Number", .Bool(_) => "Boolean", .Sym(_) => "Symbol", .BigInt(_) => "BigInt", _ => "Object",
+        },
+        .Error(_) => "Error",
+        .Arguments | .MappedArgs { .. } => "Arguments",
+        .Date(_) => "Date",
+        .RegExp { .. } => "RegExp",
+        .MapData { is_set, weak, .. } => if weak { if is_set { "WeakSet" } else { "WeakMap" } } else if is_set { "Set" } else { "Map" },
+        .BuiltinIter { target, .. } => {
+            let .Obj(t) = target else { return "Iterator" }
+            match vm.objs[t.to_u64()].kind {
+                .MapData { is_set, .. } => if is_set { "Set Iterator" } else { "Map Iterator" },
+                _ => "Array Iterator",
+            }
+        },
+        .Promise { .. } => "Promise",
+        .Generator { .. } => "Generator",
+        .Proxy { .. } => "Proxy",
+        .ArrayBuffer { .. } => "ArrayBuffer",
+        .TypedArray { kind, .. } => ta_name(kind),
+        .DataView { .. } => "DataView",
+        .WeakRef(_) => "WeakRef",
+        .ModuleNs { .. } => "Module",
+        _ => "Object",
+    }
+}
+
+priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    match k {
+        // takeRejections(): [handledLater, promise, reason, ...]
+        40 => {
+            let list = std.mem.take(mut vm.node.rejections)
+            let vals: Vec<Value> = []
+            for (later, p) in list {
+                let reason = Value.Undef
+                if vm.objs[p.to_u64()].kind is .Promise { result, .. } { reason = result }
+                vals.push(.Bool(later))
+                vals.push(.Obj(p))
+                vals.push(reason)
+            }
+            .Obj(vm.new_array(move vals))
+        },
+        41 => { vm.run_jobs()?; .Undef },
+        42 => { vm.jobs.push(Job { func: a0, arg: .Undef, arg2: .Undef, kind: JOB_CALL }); .Undef },
+        // promiseDetails(p): [state, result]
+        43 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let .Promise { state, result, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+            .Obj(vm.new_array([.Num(state.to_f64()), result]))
+        },
+        44 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let .Proxy { target, handler, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+            .Obj(vm.new_array([target, handler]))
+        },
+        // previewEntries(map | set | iterator): [isKeyValue, entries]
+        45 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let from: u64 = 0
+            let kind: u8 = 2
+            let src = o
+            if vm.objs[o.to_u64()].kind is .BuiltinIter { target, pos, kind: ik, done, .. } {
+                let .Obj(t) = target else { return .Undef }
+                if done { return .Obj(vm.new_array([.Bool(ik == 2), .Obj(vm.new_array([]))])) }
+                src = t
+                from = pos
+                kind = ik
+            }
+            let .MapData { keys, vals, is_set, .. } = vm.objs[src.to_u64()].kind else { return .Undef }
+            let out: Vec<Value> = []
+            for i in from..keys.len() {
+                if keys[i] is .Empty { continue }
+                if kind != 1 || is_set { out.push(keys[i]) }
+                if kind != 0 && !is_set { out.push(vals[i]) }
+                else if kind == 2 && is_set && src != o { out.push(keys[i]) }
+            }
+            let entries = vm.new_array(move out)
+            vm.handles.push(.Obj(entries))
+            .Obj(vm.new_array([.Bool(kind == 2), .Obj(entries)]))
+        },
+        46 => { let .Obj(o) = a0 else { return .Undef }; vm.str_value(vm.kind_name(o)) },
+        // functionInfo(f): bit 1 async, 2 generator, 4 class, 8 bound, 16 native
+        47 => {
+            let .Obj(o) = a0 else { return .Num(0.0) }
+            let bits: u32 = 0
+            match vm.objs[o.to_u64()].kind {
+                .Closure { proto, .. } => {
+                    let p = vm.protos[proto.to_u64()]
+                    if p.is_async { bits |= 1 }
+                    if p.is_generator { bits |= 2 }
+                    if p.is_class_ctor { bits |= 4 }
+                },
+                .Bound { .. } => { bits = 8 },
+                .Native { .. } => { bits = 16 },
+                _ => {},
+            }
+            .Num(bits.to_f64())
+        },
+        // callSites(limit, until): [function, this, name, file, line, column, flags, ...]
+        48 => {
+            let limit = std.num.max(vm.int_arg(base, argc, 0), 0).to_u64()
+            let out = vm.new_array([])
+            vm.handles.push(.Obj(out))
+            for s in vm.capture_sites(limit, vm.arg(base, argc, 1)) {
+                vm.array_push(out, s.func)
+                vm.array_push(out, s.this_val)
+                vm.array_push(out, .Str(s.name))
+                vm.array_push(out, vm.str_value(s.file))
+                vm.array_push(out, .Num(s.line.to_f64()))
+                vm.array_push(out, .Num(s.col.to_f64()))
+                let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 })
+                vm.array_push(out, .Num(fl.to_f64()))
+                vm.array_push(out, vm.str_value(vm.site_text(s)))
+            }
+            .Obj(out)
+        },
+        49 => { vm.gc(); .Undef },
+        50 => { let .Obj(o) = a0 else { return .Undef }; vm.str_value(vm.peek_ctor_name(o)) },
+        _ => .Undef,
+    }
+}
+
+// ---------------------------------------------------------------- compiling and modules
+
+/// Compiles `src` as the body of a function with the given parameters. Positions and stack
+/// frames refer to `name` and to the unwrapped source.
+pub fn Vm.compile_wrapper(mut vm: Vm, src: [u8], name: str, params: str, referrer: str) -> Value needs { Io } fails { Throw } {
+    let head = "(function ($params) {"
+    let bytes: Vec<u8> = Vec.with_capacity(src.len() + head.len() + 4)
+    bytes.append_copy(std.bytes.of_str(head))
+    // a hashbang line becomes a comment
+    if src.len() > 1 && src[0] == 35 && src[1] == 33 { bytes.push(47); bytes.push(47) }
+    bytes.append_copy(src.to_vec())
+    bytes.append_copy(std.bytes.of_str("\n})"))
+    let prefix = head.len().to_u32()
+    let p = vm.compile_named(move bytes, name, prefix, referrer)?
+    vm.run_proto(p)?
+}
+
+/// Parses and compiles a script; a SyntaxError carries the location in its stack.
+pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str) -> u32 needs { Io } fails { Throw } {
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix })
+    let r = try {
+        let ast = parse_program(move bytes, false, false)?
+        compile_script(mut vm, move ast, script)?
+    }
+    match r {
+        .Ok(p) => {
+            vm.mods.referrers.insert(script, referrer.clone())
+            // the wrapper is the function compiled right inside the script
+            if prefix > 0 { vm.scripts[script.to_u64()].wrapper = vm.wrapper_proto(script, p) }
+            p
+        },
+        .Err(e) => fail vm.throw_syntax_at(script, e.pos, e.msg),
+    }
+}
+
+/// The outermost function of a wrapped script: the one starting first.
+priv fn Vm.wrapper_proto(vm: Vm, script: u32, top: u32) -> u32 {
+    let best = NONE
+    let at = NONE
+    let i = vm.protos.len()
+    while i > 0 {
+        i -= 1
+        if vm.protos[i].script != script { break }
+        if i.to_u32() == top { continue }
+        if at == NONE || vm.protos[i].src_start < at { at = vm.protos[i].src_start; best = i.to_u32() }
+    }
+    best
+}
+
+/// A SyntaxError whose stack starts with "file:line", the source line and a caret.
+pub fn Vm.throw_syntax_at(mut vm: Vm, script: u32, pos: u32, msg: str) -> Throw {
+    let t = vm.throw_syntax(msg)
+    let (line, col) = vm.source_position(script, pos)
+    let si = script.to_u64()
+    let start = vm.scripts[si].lines[(line - 1).to_u64()].to_u64()
+    if line == 1 { start = vm.scripts[si].prefix.to_u64() }
+    let src = vm.scripts[si].src.view_of()
+    let end = start
+    while end < src.len() && src[end] != 10 { end += 1 }
+    let text = decode_utf8(src[start..end])
+    let u = utf16_of("${vm.scripts[si].name}:$line\n")
+    u.append_copy(text)
+    u.push(10)
+    for _ in 1..col { u.push(32) }
+    push_ascii(mut u, "^\n\n")
+    if vm.exc is .Obj(e) {
+        if vm.stack_text(e, .Undef) is .Str(st) { u.append_copy(vm.units(st)) }
+        let sv = vm.new_str(move u)
+        vm.put(e, .Atom(A_STACK), sv, F_HIDDEN)
+    }
+    t
+}
+
+/// A string argument as UTF-8 ("" for anything else).
+priv fn Vm.text_of(vm: Vm, v: Value) -> str { if v is .Str(s) { vm.str_to_utf8(s) } else { "" } }
+
+priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    match k {
+        // compileFunction(source, filename, "params", referrer)
+        60 => {
+            let src = vm.source_arg(a0)
+            let name = vm.text_of(a1)
+            let params = vm.text_of(a2)
+            let r = vm.text_of(vm.arg(base, argc, 3))
+            vm.compile_wrapper(src.view_of(), name, params, if r == "" { name } else { r })?
+        },
+        // runScript(source, filename)
+        61 => {
+            let src = vm.source_arg(a0)
+            let name = vm.text_of(a1)
+            let p = vm.compile_named(move src, name, 0, name)?
+            vm.run_proto(p)?
+        },
+        62 => { vm.node.resolve = a0; vm.node.load = a1; vm.node.meta = a2; .Undef },
+        // newSourceModule(key, source)
+        63 => {
+            let src = vm.source_arg(a1)
+            let key = vm.text_of(a0)
+            let r = try vm.new_source_module(key, src.clone())
+            match r {
+                .Ok(id) => .Num(id.to_f64()),
+                .Err(e) => {
+                    let script = vm.scripts.len().to_u32()
+                    vm.scripts.push(Script { src, name: key })
+                    fail vm.throw_syntax_at(script, e.pos, e.msg)
+                },
+            }
+        },
+        // newSyntheticModule(key, names, evaluate)
+        64 => {
+            let names: Vec<u32> = []
+            let vals: Vec<Value> = []
+            if a1 is .Obj(o) {
+                for i in 0..vm.array_len(o).to_u64() {
+                    if vm.dense_get(o, i) is .Str(s) { names.push(vm.atom_of(s)); vals.push(.Undef) }
+                }
+            }
+            .Num(vm.new_synthetic_module(vm.text_of(a0), names, vals, a2).to_f64())
+        },
+        // setSyntheticExport(id, name, value)
+        65 => {
+            let m = vm.int_arg(base, argc, 0).to_u32()
+            if a1 is .Str(s) { let n = vm.atom_of(s); vm.set_synthetic_export(m, n, a2) }
+            .Undef
+        },
+        // runModule(id): evaluation promise
+        66 => .Obj(vm.run_module(vm.int_arg(base, argc, 0).to_u32())?),
+        67 => .Obj(vm.module_namespace(vm.int_arg(base, argc, 0).to_u32())),
+        // compileBuiltin(name, "params"): the wrapped function, or undefined
+        68 => {
+            let name = vm.text_of(a0)
+            let src = lib_source(name)
+            if src == "" { return .Undef }
+            vm.compile_wrapper(std.bytes.of_str(src).view_of(), "node:$name", vm.text_of(a1), "node:$name")?
+        },
+        69 => {
+            vm.str_array(lib_names())
+        },
+        // moduleStatus(id): [status, hasError, error, hasTopLevelAwait]
+        70 => {
+            let m = vm.mods.recs[vm.int_arg(base, argc, 0).to_u64()]
+            let (st, he, er, tla) = (m.status, m.has_error, m.error, m.code.has_tla)
+            .Obj(vm.new_array([.Num(st.to_f64()), .Bool(he), er, .Bool(tla)]))
+        },
+        _ => .Undef,
+    }
+}
+
+/// Source text argument: strings keep lone surrogates, views are taken as UTF-8.
+priv fn Vm.source_arg(vm: Vm, v: Value) -> Vec<u8> {
+    if v is .Str(s) { wtf8_of(vm.strs[s.to_u64()].units.view_of()) } else { vm.bytes_arg(v) }
+}
+
+/// Runs `bode [options] [script] [args]` as Node: the JavaScript bootstrap takes over.
+pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
+    vm.node.on = true
+    let r = try {
+        let sys = vm.install_sys()
+        vm.handles.push(.Obj(sys))
+        let f = vm.compile_wrapper(std.bytes.of_str(lib_source("internal/bootstrap")).view_of(), "node:internal/bootstrap", "sys", "node:internal/bootstrap")?
+        vm.call(f, .Undef, [.Obj(sys)])?
+    }
+    if r is .Err(_) {
+        // only reached when the bootstrap itself is broken
+        let ex = vm.exc
+        let text = vm.safe_to_display(ex)
+        if ex is .Obj(o) { if vm.peek_data(o, .Atom(A_STACK)) is .Str(s) { text = vm.str_to_utf8(s) } }
+        vm.write_err("bode: fatal: $text\n")
+        return 7
+    }
+    vm.flush_out()
+    0
+}
