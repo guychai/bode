@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ADDON_SUITES, addonDirs, buildAddons } from './build_addons.mjs';
+import { ADDON_SUITES, FIXTURES, addonDirs, buildAddons } from './build_addons.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
@@ -28,7 +28,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', ...ADDON_SUITES];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', 'ffi', 'sea', ...ADDON_SUITES];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -73,15 +73,18 @@ function wrongAddon(file) {
 }
 
 /** Internals of Node that exist here under the same names. */
-const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants']);
+const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants', 'ffi']);
 const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding', 'internal/webidl', 'internal/crypto/keys', 'internal/crypto/util', 'internal/crypto/webidl', 'internal/crypto/x509']);
+/** Functions of V8 that only tell its compilers what to do. */
+const HINTS = new Set(['PrepareFunctionForOptimization', 'OptimizeFunctionOnNextCall', 'WaitForBackgroundOptimization']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
-  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]/.test(src)) return 'inspector, quic, ffi';
+  if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
+  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?(inspector(\/promises)?|quic)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic)['"]/.test(src)) return 'inspector, quic';
   return null;
 }
 
@@ -153,7 +156,9 @@ if (o.merge.length > 0) {
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
   // a library of V8's API is only built for tests that load it without calling it
-  notBuilt = await buildAddons(new Set(tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`))));
+  notBuilt = await buildAddons(new Set([...tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`)),
+    ...Object.entries(FIXTURES).filter(([suite]) => tests.some((t) => t.startsWith(`${suite}/`))).map(([, dir]) => dir)]));
+  for (const [dir, errors] of notBuilt) if (Object.values(FIXTURES).includes(dir)) { console.error(`${dir}: ${Object.values(errors)[0]}`); process.exit(2); }
   let next = 0;
   // those in sequential/ use fixed ports and the like: one at a time
   const alone = tests.filter((t) => t.startsWith('sequential/'));

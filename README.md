@@ -23,7 +23,8 @@ Pre-alpha: do not run anything important on it.
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
-  the web's Worker, native addons through Node-API (Linux on x86-64).
+  the web's Worker, native addons through Node-API and ffi (Linux on x86-64), single executable applications, startup
+  snapshots, ShadowRealm.
 - **Missing:** the inspector and profilers, native addons that use the C++ API of V8.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.

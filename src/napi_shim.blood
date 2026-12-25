@@ -12,6 +12,8 @@
 /// - `worker` is what the threads for asynchronous work run: read a job from a pipe, call it, write it
 ///   to another pipe.
 /// - `forward` is a signal handler that hands a signal which hit another thread to the main one.
+/// - `ffi_call` calls a C function with any arguments, for node:ffi, and `ffi_callback` is where the callbacks that
+///   node:ffi makes come in (node_ffi.blood). They leave as the calls of `napi_*` functions do; `ffi_resume` answers.
 namespace bode
 
 // The state block of the library, in words.
@@ -30,6 +32,19 @@ priv const ST_WORDS: u64 = 256
 
 /// What `enter` and `resume` return when the C function has returned.
 pub const NAPI_RETURNED: u64 = 0xFFFFFFFF
+
+/// Marks the number of a callback of node:ffi among what `enter` and `resume` return.
+pub const FFI_CALLBACK: u64 = 0x40000000
+/// The frame of such a callback: six registers, eight of floating point, the saved ones, the return address, then the stack.
+pub const FFI_FRAME_FLOATS: u64 = 6
+pub const FFI_FRAME_STACK: u64 = 21
+
+/// What `ffi_call` is given, in words: the function, how many words go on the stack, the registers and room for xmm0
+/// as the function left it; then the words for the stack.
+pub const FFI_CALL_INTS: u64 = 2
+pub const FFI_CALL_FLOATS: u64 = 8
+pub const FFI_CALL_RESULT: u64 = 16
+pub const FFI_CALL_STACK: u64 = 17
 
 priv const SHIM_PAGE: u64 = 0x10000
 priv const SHIM_DATA: u64 = 0x40000
@@ -139,6 +154,7 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
     s.put([0x89, 0xfe])                                                       // mov esi, edi
     s.state([0x8b, 0x3d], ST_TID)                                             // mov edi, [tid]
     s.put([0xb8, 0xc8, 0, 0, 0, 0x0f, 0x05, 0xc3])                            // mov eax, 200; syscall; ret
+    s.x64_ffi(leave, direct)
     for i in 0..wanted.len() {
         if wanted[i] != "" { s.define(wanted[i]) }
         // any thread may end the process
@@ -157,6 +173,48 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
         s.put([0xf3, 0x0f, 0x1e, 0xfa])
         s.state([0xff, 0x25], ST_DIRECT + i)                                  // jmp [table + i]
     }
+}
+
+/// Calls and callbacks of node:ffi.
+priv fn Shim.x64_ffi(mut s: Shim, leave: u64, direct: [str]) {
+    // ffi_call(block)
+    s.define("bode_ffi_call")
+    s.put([0x55, 0x48, 0x89, 0xe5, 0x53, 0x48, 0x83, 0xec, 0x08])             // push rbp; mov rbp, rsp; push rbx; sub rsp, 8
+    s.put([0x48, 0x89, 0xfb, 0x48, 0x8b, 0x4b, 0x08])                         // mov rbx, rdi; mov rcx, [rbx+8]
+    s.put([0x48, 0x8d, 0x41, 0x01, 0x48, 0x83, 0xe0, 0xfe])                   // lea rax, [rcx+1]; and rax, -2
+    s.put([0x48, 0xc1, 0xe0, 0x03, 0x48, 0x29, 0xc4])                         // shl rax, 3; sub rsp, rax
+    s.put([0x48, 0x8d, 0xb3, 0x88, 0, 0, 0, 0x48, 0x89, 0xe7])                // lea rsi, [rbx+136]; mov rdi, rsp
+    s.put([0xf3, 0x48, 0xa5])                                                 // rep movsq
+    for i in 0..8u8 { s.put([0xf2, 0x0f, 0x10, 0x43 | (i << 3), 64 + i * 8]) } // movsd xmm(i), [rbx+64+8i]
+    s.put([0x48, 0x8b, 0x7b, 0x10, 0x48, 0x8b, 0x73, 0x18])                   // mov rdi, [rbx+16]; mov rsi, [rbx+24]
+    s.put([0x48, 0x8b, 0x53, 0x20, 0x48, 0x8b, 0x4b, 0x28])                   // mov rdx, [rbx+32]; mov rcx, [rbx+40]
+    s.put([0x4c, 0x8b, 0x43, 0x30, 0x4c, 0x8b, 0x4b, 0x38])                   // mov r8, [rbx+48]; mov r9, [rbx+56]
+    // functions with `...` want the number of floating point registers in al
+    s.put([0xb8, 8, 0, 0, 0, 0xff, 0x13])                                     // mov eax, 8; call [rbx]
+    s.put([0xf2, 0x0f, 0x11, 0x83, 0x80, 0, 0, 0])                            // movsd [rbx+128], xmm0
+    s.put([0x48, 0x8d, 0x65, 0xf8, 0x5b, 0x5d, 0xc3])                         // lea rsp, [rbp-8]; pop rbx; pop rbp; ret
+    // ffi_callback: eax is the number of the callback
+    s.define("bode_ffi_callback")
+    s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0])                         // mov r11, fs:0
+    s.state([0x4c, 0x3b, 0x1d], ST_THREAD)                                    // cmp r11, [thread]
+    s.put([0x74, 0x06])                                                       // je +6
+    for i in 0..direct.len() { if direct[i] == "bode_ffi_other_thread" { s.state([0xff, 0x25], ST_DIRECT + i) } } // jmp [table + i]
+    s.put(x64_save())
+    s.put([0x48, 0x83, 0xec, 0x40])                                           // sub rsp, 64
+    for i in 0..8u8 { s.put([0xf2, 0x0f, 0x11, 0x44 | (i << 3), 0x24, i * 8]) } // movsd [rsp+8i], xmm(i)
+    s.put([0x41, 0x51, 0x41, 0x50, 0x51, 0x52, 0x56, 0x57])                   // push r9, r8, rcx, rdx, rsi, rdi
+    s.state([0x48, 0x89, 0x25], ST_FRAME)                                     // mov [frame], rsp
+    s.put([0x48, 0x8d, 0x4c, 0x24, 0xc0, 0x48, 0x83, 0xe1, 0xf0])             // lea rcx, [rsp-64]; and rcx, -16
+    s.state([0x48, 0x89, 0x0d], ST_CO_SP)                                     // mov [co_sp], rcx
+    s.put([0x0d, 0, 0, 0, 0x40])                                              // or eax, FFI_CALLBACK
+    s.back_to([0xe9], leave)
+    // ffi_resume(frame, result)
+    s.define("bode_ffi_resume")
+    s.put(x64_save())
+    s.state([0x48, 0x89, 0x25], ST_MAIN_SP)
+    s.put([0x48, 0x89, 0xfc, 0x48, 0x89, 0xf0, 0x66, 0x48, 0x0f, 0x6e, 0xc6]) // mov rsp, rdi; mov rax, rsi; movq xmm0, rsi
+    s.put([0x48, 0x83, 0xc4, 0x70])                                           // add rsp, 112
+    s.put(x64_restore())
 }
 
 priv fn push_word(mut b: std.bytes.Bytes, v: u64, size: u32) {

@@ -1,0 +1,304 @@
+/// Startup snapshots: the whole state of the engine as bytes, and back.
+///
+/// Everything a program has made is in tables of `Vm` that refer to each other by index, and native functions are numbers.
+/// So a snapshot is those tables one after the other, and the same binary can go on with them in another process. What is
+/// tied to the process is left out: the stack, buffers for speed, and state that other libraries or the system hold.
+/// `Vm.snapshot_obstacle` names what makes a snapshot impossible. The JavaScript side is lib/internal/snapshot.js.
+namespace bode
+
+const SNAPSHOT_MAGIC: [u8; 16] = b"bode snapshot 1\n"
+/// The magic, then the length of the rest, its checksum and the number of the build.
+const SNAPSHOT_HEAD: u64 = 40
+
+/// Why sys.loadSnapshot refuses.
+const SNAP_NOT_ONE: f64 = 1.0
+const SNAP_TRUNCATED: f64 = 2.0
+const SNAP_OTHER_BUILD: f64 = 3.0
+const SNAP_DAMAGED: f64 = 4.0
+const SNAP_OTHER_FLAGS: f64 = 5.0
+
+impl bind.Pack for BigVal {
+    fn pack(x: BigVal, mut out: buf<u8>) {
+        x.free.pack(mut out)
+        if !x.free { x.v.to_str_radix(16).pack(mut out) }
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> BigVal fails { std.Malformed } {
+        let free: bool = bind.Pack.unpack(bytes, mut r)?
+        if free { return BigVal { v: std.bigint.BigInt.zero(), mark: false, free } }
+        let text: str = bind.Pack.unpack(bytes, mut r)?
+        let v = try std.bigint.BigInt.parse_radix(text, 16)
+        match move v { .Ok(v) => BigVal { v, mark: false, free }, .Err(_) => fail std.Malformed { at: r.at } }
+    }
+}
+
+priv fn put_bytes(b: [u8], mut out: buf<u8>) {
+    std.buf.push_le(mut out, b.len(), 8)
+    std.buf.reserve(mut out, b.len())
+    for c in b { out.push(c) }
+}
+
+priv fn take_bytes(bytes: [u8], mut r: bind.Reader) -> Vec<u8> fails { std.Malformed } {
+    let n = bind.get_le(bytes, mut r, 8)?
+    if n > bytes.len() || r.at > bytes.len() - n { fail std.Malformed { at: r.at } }
+    let v = bytes[r.at..r.at + n].to_vec()
+    r.at += n
+    v
+}
+
+/// A number for the machine code of this binary: only the same code can read a snapshot, as it holds numbers of
+/// native functions and instructions as they are in memory. Code is the same when the binary carries a program.
+fn build_number() -> u64 needs { Io } {
+    let at = Native.getauxval(3)
+    let count = Native.getauxval(5)
+    let bias: u64 = 0
+    for i in 0..count { if peek32(at + i * 56) == 6 { bias = at.wrapping_sub(peek64(at + i * 56 + 16)) } }
+    let sum: u64 = 0xCBF29CE484222325
+    for i in 0..count {
+        let h = at + i * 56
+        if peek32(h) != 1 || peek32(h + 4) & 1 == 0 { continue }
+        let size = peek64(h + 32)
+        sum = mul_wrap(sum ^ size, 0x100000001B3)
+        // a sample is enough: an instruction more or less moves all that follow
+        let p = bias.wrapping_add(peek64(h + 16))
+        let end = p + size - 8
+        while p < end { sum = mul_wrap(sum ^ peek64(p), 0x100000001B3); p += 128 }
+    }
+    sum
+}
+
+/// What this heap holds that cannot be put into a snapshot, or "".
+priv fn Vm.snapshot_obstacle(vm: Vm) -> str {
+    if vm.node.wasm.modules.items.len() > 0 || vm.node.wasm.memories.items.len() > 0 { return "WebAssembly objects" }
+    if vm.node.napi.enter != 0 && vm.node.napi.envs.len() > 0 { return "native addons" }
+    if vm.node.ffi.used > 0 { return "node:ffi callbacks" }
+    if vm.node.h2.sessions.len() > vm.node.h2.free.len() { return "HTTP/2 sessions" }
+    for d in vm.node.sqlite.dbs { if d != 0 { return "open databases" } }
+    if vm.bufs.shared.len() > 0 { return "memory shared with other threads" }
+    for z in vm.node.zstreams { if z.mode != 0 { return "open compression streams" } }
+    for c in vm.node.crypts { if !(c is .Free) { return "unfinished hashes or ciphers" } }
+    ""
+}
+
+/// The tables of the engine. `load_snapshot` reads them in the same order.
+priv fn Vm.pack_state(vm: Vm, mut out: buf<u8>) {
+    vm.objs.pack(mut out)
+    vm.free_objs.pack(mut out)
+    vm.strs.pack(mut out)
+    vm.free_strs.pack(mut out)
+    vm.str_bufs.pack(mut out)
+    vm.free_str_bufs.pack(mut out)
+    vm.syms.pack(mut out)
+    vm.sym_registry.pack(mut out)
+    vm.protos.pack(mut out)
+    vm.code.pack(mut out)
+    vm.fused.pack(mut out)
+    vm.joined.pack(mut out)
+    vm.shapes.last.pack(mut out)
+    vm.ics.len().pack(mut out)
+    vm.epoch.pack(mut out)
+    vm.scripts.len().pack(mut out)
+    for s in vm.scripts { put_bytes(s.src.view_of(), mut out) }
+    for s in vm.scripts { s.pack(mut out) }
+    vm.realm.pack(mut out)
+    vm.realms.pack(mut out)
+    vm.global.pack(mut out)
+    vm.global_lex_names.pack(mut out)
+    vm.global_lex.pack(mut out)
+    vm.global_lex_const.pack(mut out)
+    vm.intr.pack(mut out)
+    vm.templates.pack(mut out)
+    vm.template_count.pack(mut out)
+    vm.bigints.vals.pack(mut out)
+    vm.bigints.free.pack(mut out)
+    vm.zones.zones.pack(mut out)
+    vm.temporal_locale.pack(mut out)
+    vm.rx.tables.loaded.pack(mut out)
+    vm.rx.progs.pack(mut out)
+    vm.rx.cache.pack(mut out)
+    vm.lang.pack(mut out)
+    vm.bufs.data.len().pack(mut out)
+    for b in vm.bufs.data { put_bytes(b.view_of(), mut out) }
+    vm.bufs.free.pack(mut out)
+    vm.maps.pack(mut out)
+    vm.gens.pack(mut out)
+    vm.mods.pack(mut out)
+    let n = vm.node
+    for v in [n.resolve, n.load, n.meta, n.dynamic, n.prepare, n.default_prepare, n.stack_get, n.stack_set, n.zone_name, n.context, n.start, n.shadow] { v.pack(mut out) }
+    for b in [n.trace_throws, n.natives, n.map_stacks, n.promise_hooked, n.zone_name_always] { b.pack(mut out) }
+    for i in [n.stack_slot, n.error_name, n.limit_name] { i.pack(mut out) }
+    n.promise_hooks.pack(mut out)
+    n.floor.pack(mut out)
+    n.zstreams.len().pack(mut out)
+    n.crypts.len().pack(mut out)
+}
+
+/// A snapshot of the heap whose restored copy runs `start`. `flags` are the engine options that have to be the same.
+priv fn Vm.make_snapshot(mut vm: Vm, start: Value, flags: str, compile_all: bool) -> Vec<u8> needs { Io } fails { Throw } {
+    let why = vm.snapshot_obstacle()
+    if why != "" { fail vm.throw_error(I_ERROR_PROTO, "A startup snapshot cannot contain $why") }
+    // the state of functions of the library that nobody called yet is with their compiler
+    let cached: u32 = 0
+    if compile_all {
+        for i in 0..vm.protos.len() { if vm.protos[i].code_at == NOT_COMPILED { vm.compile_deferred(i.to_u32())?; cached += 1 } }
+    }
+    vm.node.start = start
+    vm.node.thrown = []
+    vm.exc = .Undef
+    vm.gc()
+    vm.flush_out()
+    let body: buf<u8> = std.buf.new()
+    flags.pack(mut body)
+    cached.pack(mut body)
+    vm.pack_state(mut body)
+    vm.pack_deferred(mut body)
+    vm.node.start = .Undef
+    let out: buf<u8> = std.buf.new()
+    std.buf.reserve(mut out, body.len() + SNAPSHOT_HEAD)
+    for c in SNAPSHOT_MAGIC { out.push(c) }
+    std.buf.push_le(mut out, body.len(), 8)
+    std.buf.push_le(mut out, crc32_of(0, body.view_of()).to_u64(), 8)
+    std.buf.push_le(mut out, build_number(), 8)
+    for c in body.view_of() { out.push(c) }
+    bind.derive.vec_from_buf(out)
+}
+
+/// 0 when the snapshot can be used, else why not (SNAP_*).
+priv fn check_snapshot(bytes: [u8], flags: str) -> f64 needs { Io } {
+    let known = std.num.min(bytes.len(), 16)
+    if bytes.len() == 0 || bytes[0..known] != SNAPSHOT_MAGIC[0..known] { return SNAP_NOT_ONE }
+    if bytes.len() < SNAPSHOT_HEAD { return SNAP_TRUNCATED }
+    let r = bind.reader_with_budget(16, std.u64.MAX, std.u64.MAX)
+    let read = try {
+        let size = bind.get_le(bytes, mut r, 8)?
+        let sum = bind.get_le(bytes, mut r, 8)?
+        let build = bind.get_le(bytes, mut r, 8)?
+        if size > bytes.len() - SNAPSHOT_HEAD { SNAP_TRUNCATED }
+        else if size < bytes.len() - SNAPSHOT_HEAD { SNAP_DAMAGED }
+        else if build != build_number() { SNAP_OTHER_BUILD }
+        else if sum != crc32_of(0, bytes[SNAPSHOT_HEAD..]).to_u64() { SNAP_DAMAGED }
+        else {
+            let made_with: str = bind.Pack.unpack(bytes, mut r)?
+            if made_with != flags { SNAP_OTHER_FLAGS } else { 0.0 }
+        }
+    }
+    match read { .Ok(n) => n, .Err(_) => SNAP_DAMAGED }
+}
+
+priv fn take<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> T fails { std.Malformed } { bind.Pack.unpack(bytes, mut r)? }
+
+/// A machine in the state that a snapshot describes; `bytes` has passed `check_snapshot`.
+pub fn load_snapshot(bytes: [u8]) -> Vm needs { Io } fails { std.Malformed } {
+    let r = bind.reader_with_budget(SNAPSHOT_HEAD, std.u64.MAX, std.u64.MAX)
+    let _: str = take(bytes, mut r)?
+    let cached: u32 = take(bytes, mut r)?
+    let vm = Vm.new()
+    vm.objs = take(bytes, mut r)?
+    vm.free_objs = take(bytes, mut r)?
+    vm.strs = take(bytes, mut r)?
+    vm.free_strs = take(bytes, mut r)?
+    vm.str_bufs = take(bytes, mut r)?
+    vm.free_str_bufs = take(bytes, mut r)?
+    let atoms: Map<Vec<u16>, u32> = Map.new()
+    for i in 0..vm.strs.len() { if vm.strs[i].atom && !vm.strs[i].free { atoms.insert(vm.strs[i].own.clone(), i.to_u32()) } }
+    vm.atoms = move atoms
+    vm.syms = take(bytes, mut r)?
+    vm.sym_registry = take(bytes, mut r)?
+    vm.protos = take(bytes, mut r)?
+    vm.code = take(bytes, mut r)?
+    vm.fused = take(bytes, mut r)?
+    vm.joined = take(bytes, mut r)?
+    vm.shapes.last = take(bytes, mut r)?
+    let ics: u64 = take(bytes, mut r)?
+    vm.ics = Vec.filled(ics, EMPTY_IC)
+    vm.epoch = take(bytes, mut r)?
+    let scripts: u64 = take(bytes, mut r)?
+    let sources: Vec<Vec<u8>> = []
+    for _ in 0..scripts { sources.push(take_bytes(bytes, mut r)?) }
+    for src in move sources {
+        let s: Script = take(bytes, mut r)?
+        s.src = src
+        vm.scripts.push(s)
+    }
+    vm.realm = take(bytes, mut r)?
+    vm.realms = take(bytes, mut r)?
+    vm.global = take(bytes, mut r)?
+    vm.global_lex_names = take(bytes, mut r)?
+    vm.global_lex = take(bytes, mut r)?
+    vm.global_lex_const = take(bytes, mut r)?
+    vm.intr = take(bytes, mut r)?
+    vm.templates = take(bytes, mut r)?
+    vm.template_count = take(bytes, mut r)?
+    vm.bigints.vals = take(bytes, mut r)?
+    vm.bigints.free = take(bytes, mut r)?
+    vm.zones.zones = take(bytes, mut r)?
+    vm.temporal_locale = take(bytes, mut r)?
+    let tables: bool = take(bytes, mut r)?
+    if tables { vm.rx.tables.load() }
+    vm.rx.progs = take(bytes, mut r)?
+    vm.rx.cache = take(bytes, mut r)?
+    vm.lang = take(bytes, mut r)?
+    let bufs: u64 = take(bytes, mut r)?
+    for _ in 0..bufs { vm.bufs.data.push(take_bytes(bytes, mut r)?) }
+    vm.bufs.free = take(bytes, mut r)?
+    vm.maps = take(bytes, mut r)?
+    vm.gens = take(bytes, mut r)?
+    vm.mods = take(bytes, mut r)?
+    vm.node.on = true
+    vm.node.resolve = take(bytes, mut r)?
+    vm.node.load = take(bytes, mut r)?
+    vm.node.meta = take(bytes, mut r)?
+    vm.node.dynamic = take(bytes, mut r)?
+    vm.node.prepare = take(bytes, mut r)?
+    vm.node.default_prepare = take(bytes, mut r)?
+    vm.node.stack_get = take(bytes, mut r)?
+    vm.node.stack_set = take(bytes, mut r)?
+    vm.node.zone_name = take(bytes, mut r)?
+    vm.node.context = take(bytes, mut r)?
+    vm.node.start = take(bytes, mut r)?
+    vm.node.shadow = take(bytes, mut r)?
+    vm.node.trace_throws = take(bytes, mut r)?
+    vm.node.natives = take(bytes, mut r)?
+    vm.node.map_stacks = take(bytes, mut r)?
+    vm.node.promise_hooked = take(bytes, mut r)?
+    vm.node.zone_name_always = take(bytes, mut r)?
+    vm.node.stack_slot = take(bytes, mut r)?
+    vm.node.error_name = take(bytes, mut r)?
+    vm.node.limit_name = take(bytes, mut r)?
+    vm.node.promise_hooks = take(bytes, mut r)?
+    vm.node.floor = take(bytes, mut r)?
+    let zstreams: u64 = take(bytes, mut r)?
+    let crypts: u64 = take(bytes, mut r)?
+    for _ in 0..zstreams { vm.node.zstreams.push(ZStream {}) }
+    for i in 0..crypts { vm.node.crypts.push(.Free); vm.node.crypts_free.push(i) }
+    vm.unpack_deferred(bytes, mut r)?
+    vm.node.cached = cached
+    bind.finished(bytes, r)?
+    vm
+}
+
+/// Runs what a snapshot was made to run. The state of the process is brought up to date by that function.
+pub fn Vm.run_restored(mut vm: Vm) -> u8 needs { Io } {
+    let start = std.mem.replace(mut vm.node.start, .Undef)
+    let r = try vm.call(start, .Undef, [.Num(vm.node.cached.to_f64())])
+    vm.finish_node(r is .Err(_))
+}
+
+/// writeSnapshot(start, flags, compile): an ArrayBuffer. loadSnapshot(bytes, flags): does not return, except with the reason
+/// why the snapshot cannot be used.
+pub fn Vm.sys_snapshot(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let flags = if a1 is .Str(s) { vm.str_to_utf8(s) } else { "" }
+    if k == 517 {
+        let all = vm.to_boolean(vm.arg(base, argc, 2))
+        let bytes = vm.make_snapshot(a0, flags, all)?
+        return vm.buffer_from(move bytes)
+    }
+    let bytes = vm.bytes_arg(a0)
+    let why = check_snapshot(bytes.view_of(), flags)
+    if why != 0.0 { return .Num(why) }
+    vm.node.snapshot = bytes
+    vm.terminating = true
+    vm.exc = .Undef
+    fail Throw {}
+}

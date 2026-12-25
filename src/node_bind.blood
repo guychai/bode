@@ -40,6 +40,8 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("tlsRecord", 400), ("tlsPrf", 401), ("tlsExpand", 402), ("tlsPremaster", 403),
         ("addonsInit", 440), ("addonOpen", 441), ("addonsDue", 442), ("addonFinalize", 443), ("addonWorkDone", 444), ("addonWorkComplete", 445), ("addonTsfnNext", 446), ("addonTsfnCall", 447), ("addonTsfnFinalize", 448), ("addonTsfnAgain", 449),
         ("addonsAwake", 450), ("addonCleanup", 451), ("addonsState", 452), ("addonAddress", 453), ("addonCall", 454), ("addonMemory", 455), ("addonAsync", 456), ("addonLoop", 457), ("addonOwns", 458),
+        ("ffiOpen", 501), ("ffiClose", 502), ("ffiSymbol", 503), ("ffiFunction", 504), ("ffiCallback", 505), ("ffiAccessor", 507), ("ffiRelease", 508), ("ffiRegion", 509),
+        ("ffiText", 510), ("ffiMemory", 511), ("ffiWrite", 512), ("ffiAddress", 513), ("ffiDie", 514), ("allowNatives", 515), ("seaFuse", 516), ("writeSnapshot", 517), ("loadSnapshot", 518), ("setShadowRealms", 519),
     ]
     for (name, id) in defs { let _ = vm.def_method(o, name, 0, N_NODE + id) }
     o
@@ -225,6 +227,8 @@ pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
     if k >= 460 && k < 480 { return vm.sys_http2(k, base, argc) }
     if k >= 400 && k < 440 { return vm.sys_tls(k, base, argc)? }
     if k >= 440 && k < 460 { return vm.sys_napi(k, base, argc)? }
+    if k == 517 || k == 518 { return vm.sys_snapshot(k, base, argc)? }
+    if k >= 500 && k < 520 { return vm.sys_ffi(k, f, base, argc)? }
     if k >= 200 && k < 220 { return vm.sys_module(k, base, argc)? }
     if k >= 240 && k < 280 { return vm.sys_crypto(k, base, argc)? }
     vm.sys_share(k, base, argc)?
@@ -715,6 +719,20 @@ pub fn Vm.compile_wrapper(mut vm: Vm, src: [u8], name: str, params: str, referre
     vm.compile_wrapped(src, name, "(function ($params) {", "\n})", referrer, 0, 0, true)?
 }
 
+/// The library module `name` as a function with `params`, made in the current realm; undefined for an unknown name.
+/// The code is compiled once.
+pub fn Vm.library_function(mut vm: Vm, name: str, params: str) -> Value needs { Io } fails { Throw } {
+    if vm.node.wrappers.lookup(name) is .Some(proto) {
+        let kind = Kind.Closure { proto, realm: vm.realm, env: NONE, this_val: .Undef, new_target: NONE, home: NONE, fields: NONE, is_class_ctor: false, derived: false }
+        return .Obj(vm.alloc(kind, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION))
+    }
+    let src = lib_source(name)
+    if src == "" { return .Undef }
+    let f = vm.compile_wrapper(std.bytes.of_str(src).view_of(), "node:$name", params, "node:$name")?
+    if f is .Obj(o) { if vm.objs[o.to_u64()].kind is .Closure { proto, env: NONE, .. } { vm.node.wrappers.insert(name.clone(), proto) } }
+    f
+}
+
 /// Compiles and runs `head` + `src` + `tail`.
 priv fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: str, referrer: str, line: i64, column: i64, lazy: bool) -> Value needs { Io } fails { Throw } {
     let bytes: Vec<u8> = Vec.with_capacity(src.len() + head.len() + 4)
@@ -736,8 +754,10 @@ pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32,
 priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, lazy: bool) -> u32 needs { Io } fails { Throw } {
     let script = vm.scripts.len().to_u32()
     vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/"), library: std.bytes.starts_with(name, "node:") })
+    let natives = vm.node.natives
+    let strict = vm.node.strict && !std.bytes.starts_with(name, "node:")
     let r = try {
-        let ast = parse_program(move bytes, false, vm.node.strict && !std.bytes.starts_with(name, "node:"))?
+        let ast = parse_script(move bytes, natives, strict)?
         compile_script(mut vm, move ast, script)?
     }
     match r {
@@ -896,10 +916,8 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         // compileBuiltin(name, "params"): the wrapped function, or undefined; without params, the source
         68 => {
             let name = vm.text_of(a0)
-            let src = lib_source(name)
-            if src == "" { return .Undef }
-            if a1 is .Undef { return vm.str_value(src) }
-            vm.compile_wrapper(std.bytes.of_str(src).view_of(), "node:$name", vm.text_of(a1), "node:$name")?
+            if a1 is .Undef { let src = lib_source(name); return if src == "" { .Undef } else { vm.str_value(src) } }
+            vm.library_function(name, vm.text_of(a1))?
         },
         69 => {
             vm.str_array(lib_names())
@@ -978,10 +996,10 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
     }
 }
 
-/// A realm argument: a `RealmRef`, or the main realm for anything else.
+/// A realm argument: a `RealmRef`, or for anything else the realm this `sys` belongs to, the main one outside a ShadowRealm.
 priv fn Vm.realm_arg(vm: Vm, v: Value) -> u32 {
     if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
-    0
+    vm.realm
 }
 
 /// Source text argument: strings keep lone surrogates, views are taken as UTF-8.
@@ -1001,7 +1019,13 @@ pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
         let f = vm.compile_wrapper(std.bytes.of_str(lib_source("internal/bootstrap")).view_of(), "node:internal/bootstrap", "sys", "node:internal/bootstrap")?
         vm.call(f, .Undef, [.Obj(sys)])?
     }
-    if r is .Err(_) {
+    if vm.node.snapshot.len() > 0 { return 0 }
+    vm.finish_node(r is .Err(_))
+}
+
+/// The end of a run: what is still to be written, or why it ended.
+pub fn Vm.finish_node(mut vm: Vm, failed: bool) -> u8 needs { Io } {
+    if failed {
         // only reached when the bootstrap itself is broken
         let ex = vm.exc
         let text = vm.safe_to_display(ex)

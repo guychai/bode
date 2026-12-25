@@ -22,7 +22,12 @@ pub struct DeferredFns {
 }
 
 /// A library module with functions still to be compiled.
-pub struct LibraryUnit { script: u32, compiler: Compiler }
+pub struct LibraryUnit {
+    script: u32
+    compiler: Compiler
+    /// In a heap from a snapshot: the deferred functions of a module whose compiler has yet to be made again.
+    asleep: Vec<u32> = []
+}
 
 priv fn same_scopes(a: Vec<Scope>, b: Vec<Scope>) -> bool {
     if a.len() != b.len() { return false }
@@ -62,7 +67,7 @@ pub fn Vm.keep_compiler(mut vm: Vm, move c: Compiler) {
 @inline(never)
 pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } {
     let script = vm.protos[proto.to_u64()].script
-    let (unit, at) = vm.find_deferred(script, proto)
+    let (unit, at) = vm.find_deferred(script, proto)?
     let c = std.mem.replace(mut vm.library[unit].compiler, empty_compiler())
     let d = c.deferred.fns[at]
     c.scopes = c.deferred.scopes[d.scopes.to_u64()].clone()
@@ -90,9 +95,10 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
 }
 
 /// Place of a deferred function: module and position in its list, which is in order of protos.
-priv fn Vm.find_deferred(vm: Vm, script: u32, proto: u32) -> (u64, u64) {
+priv fn Vm.find_deferred(mut vm: Vm, script: u32, proto: u32) -> (u64, u64) needs { Io } fails { Throw } {
     let u: u64 = 0
     while vm.library[u].script != script { u += 1 }
+    if vm.library[u].asleep.len() > 0 { vm.wake_compiler(u)? }
     let lo: u64 = 0
     let hi = vm.library[u].compiler.deferred.fns.len()
     while lo < hi {
@@ -117,5 +123,47 @@ priv fn outer_fn(kind: u8, is_script_top: bool) -> FnState {
         code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [],
         pending_labels: [], fnode: 0, proto_idx: 0, strict: true, is_arrow: kind == FK_ARROW, kind, cur_pos: 0, is_script_top,
         has_eval: false, cv: NONE,
+    }
+}
+
+// ---------------------------------------------------------------- snapshots
+
+/// Writes for each library module which of its functions are still to be compiled.
+pub fn Vm.pack_deferred(vm: Vm, mut out: buf<u8>) {
+    let units: Vec<(u32, Vec<u32>)> = []
+    for u in vm.library {
+        let left = false
+        let protos: Vec<u32> = u.asleep.clone()
+        if protos.len() == 0 { for d in u.compiler.deferred.fns { protos.push(d.proto) } }
+        for p in protos { if vm.protos[p.to_u64()].code_at == NOT_COMPILED { left = true } }
+        if left { units.push((u.script, protos)) }
+    }
+    units.pack(mut out)
+}
+
+pub fn Vm.unpack_deferred(mut vm: Vm, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    let units: Vec<(u32, Vec<u32>)> = bind.Pack.unpack(bytes, mut r)?
+    for (script, asleep) in units { vm.library.push(LibraryUnit { script, compiler: empty_compiler(), asleep: asleep.clone() }) }
+}
+
+/// Compiles the wrapper of a library module again, only for the notes about its deferred functions: these come out in the
+/// same order each time, and keep the protos they had.
+priv fn Vm.wake_compiler(mut vm: Vm, unit: u64) needs { Io } fails { Throw } {
+    let script = vm.library[unit].script
+    let r = try {
+        let ast = parse_program(vm.scripts[script.to_u64()].src.clone(), false, false)?
+        let c = new_compiler(mut vm, move ast, script)
+        c.is_library = true
+        let _ = c.compile_top()?
+        c
+    }
+    match move r {
+        .Ok(c) => {
+            let protos = std.mem.take(mut vm.library[unit].asleep)
+            if protos.len() != c.deferred.fns.len() { fail vm.throw_error(I_ERROR_PROTO, "a library module changed since the snapshot") }
+            for i in 0..protos.len() { c.deferred.fns[i].proto = protos[i] }
+            vm.library[unit].compiler = c
+        },
+        .Err(e) => fail vm.throw_syntax("in the library: ${e.msg}"),
     }
 }
