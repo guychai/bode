@@ -62,6 +62,7 @@ priv fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
         vm.node.napi.resume = Native.dlsym(lib, c"bode_resume")
         vm.node.napi.block = Native.dlsym(lib, c"bode_state")
         vm.node.napi.worker = Native.dlsym(lib, c"bode_worker")
+        vm.node.napi.forward = Native.dlsym(lib, c"bode_forward")
         let block = vm.node.napi.block
         for i in 0..direct.len() { poke64(block + (ST_DIRECT + i) * 8, direct[i].1) }
         // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE; then a page nobody may touch at its end
@@ -75,8 +76,20 @@ priv fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
     vm.node.napi.modes = move modes
     vm.node.napi.foreign_ok = foreign_bytes_work()
     vm.napi_init_tables()
+    for sig in vm.node.napi.signals { let _ = Libc.signal(sig, vm.node.napi.forward) }
     vm.node.napi.uv_names = names
     true
+}
+
+/// The main thread blocks the signals it listens to and reads them from a descriptor. The threads of addons do not
+/// block them, so there a handler passes them on.
+pub fn Vm.napi_watch_signal(mut vm: Vm, sig: i32, on: bool) needs { Io } {
+    if on { vm.node.napi.signals.push(sig) }
+    else { for i in 0..vm.node.napi.signals.len() { if vm.node.napi.signals[i] == sig { let _ = try vm.node.napi.signals.remove(i); break } } }
+    if vm.node.napi.forward == 0 { return }
+    // others may still listen; SIGPIPE stays ignored
+    for s in vm.node.napi.signals { if s == sig && !on { return } }
+    let _ = Libc.signal(sig, if on { vm.node.napi.forward } else if sig == 13 || sig == 25 { 1 } else { 0 })
 }
 
 // ---------------------------------------------------------------- calls of addons
@@ -84,9 +97,9 @@ priv fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
 /// Calls a C function on the addons' stack and serves its Node-API calls until it returns. The handles it made go,
 /// and an exception that it left pending in `env` is thrown.
 pub fn Vm.napi_run(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Io } fails { Throw } {
-    let handles = vm.node.napi.handles.len()
+    let handles = vm.node.napi.top
     let r = vm.napi_talk(env, target, a, b, c, d)
-    vm.node.napi.handles.truncate(handles)
+    vm.node.napi.top = handles
     if env != NONE { vm.napi_rethrow(env)? }
     r
 }
@@ -116,18 +129,18 @@ priv fn Vm.napi_talk(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, 
 
 /// Calls `cb(env, a, b, c)`; what it returns is a napi_value or NULL.
 pub fn Vm.napi_into(mut vm: Vm, env: u32, cb: u64, a: u64, b: u64, c: u64) -> Value needs { Io } fails { Throw } {
-    let handles = vm.node.napi.handles.len()
+    let handles = vm.node.napi.top
     let h = vm.napi_talk(env, cb, vm.node.napi.envs[env.to_u64()].at, a, b, c)
     let v = Value.Undef
     let i = (h & 0xFFFFFFFFFFFF) / 8
     // callbacks declared void leave anything in the register
     if h < 0x1000000000000 && h % 8 == 0 && i > 0 && i <= vm.node.napi.handles.len() { v = vm.node.napi.handles[i - 1] }
-    vm.node.napi.handles.truncate(handles)
+    vm.node.napi.top = handles
     vm.napi_rethrow(env)?
     v
 }
 
-/// Answers one call.
+/// Answers one call of a function in the table.
 priv fn Vm.napi_serve(mut vm: Vm, id: u32, frame: u64) -> u64 needs { Io } {
     let a = NapiArgs { frame }
     let mode = vm.node.napi.modes[id.to_u64()]
@@ -154,7 +167,7 @@ priv fn Vm.napi_serve(mut vm: Vm, id: u32, frame: u64) -> u64 needs { Io } {
         Throw {} => { vm.node.napi.env = e; vm.napi_caught(); status = NS_PENDING_EXCEPTION },
     }
     vm.node.napi.env = e
-    vm.napi_set_status(e, status)
+    if status >= NS_QUIET { status -= NS_QUIET; vm.napi_set_status(e, NS_OK) } else { vm.napi_set_status(e, status) }
     status.to_u64()
 }
 
@@ -220,9 +233,9 @@ priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: V
     // hooks run newest first: those that the addon adds before the end of its environment
     vm.node.napi.env = e
     let _ = vm.napi_add_hook(3, 0, e.to_u64())
-    let h = vm.node.napi.handles.len()
+    let h = vm.node.napi.top
     let r = try vm.napi_into(e, init, vm.napi_handle(exports), 0, 0)
-    vm.node.napi.handles.truncate(h)
+    vm.node.napi.top = h
     let v = r?
     vm.handles.push(v)
     let out = vm.new_array([if v is .Undef { exports } else { v }])
@@ -268,8 +281,9 @@ priv fn Vm.napi_due(mut vm: Vm) -> u64 needs { Io } {
 /// The end of an environment: every finalizer runs now, the newest first, and JavaScript no more.
 pub fn Vm.napi_end_env(mut vm: Vm, e: u32) needs { Io } {
     let left: Vec<(u64, u32)> = []
-    let queued = std.mem.replace(mut vm.node.napi.queue, [])
-    for r in queued { if vm.node.napi.refs[r.to_u64()].env == e { let _ = try vm.napi_finalize(r) } else { vm.node.napi.queue.push(r) } }
+    let others: Vec<u32> = []
+    while vm.node.napi.queue.pop_front() is .Some(r) { if vm.node.napi.refs[r.to_u64()].env == e { let _ = try vm.napi_finalize(r) } else { others.push(r) } }
+    for r in others { vm.node.napi.queue.push_back(r) }
     vm.napi_run_now()
     let data = vm.node.napi.envs[e.to_u64()].data
     for i in 0..vm.node.napi.refs.len() {
@@ -331,7 +345,7 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
         442 => .Num(vm.napi_due().to_f64()),
         // addonFinalize(): runs the finalizer that has waited longest
         443 => {
-            if vm.node.napi.queue.len() > 0 { let r = try vm.node.napi.queue.remove(0); if r is .Ok(x) { vm.napi_finalize(x)? } }
+            if vm.node.napi.queue.pop_front() is .Some(r) { vm.napi_finalize(r)? }
             .Undef
         },
         444 => { let done = vm.napi_work_done(); .Obj(vm.new_array(move done)) },

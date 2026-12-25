@@ -30,6 +30,9 @@ pub const NS_DETACHABLE_EXPECTED: u32 = 20
 pub const NS_NO_EXTERNAL_BUFFERS: u32 = 22
 pub const NS_CANNOT_RUN_JS: u32 = 23
 
+/// Added to a status that napi_get_last_error_info does not get to know.
+pub const NS_QUIET: u32 = 256
+
 /// NAPI_VERSION_EXPERIMENTAL
 pub const NAPI_EXPERIMENTAL: u32 = 2147483647
 /// NAPI_AUTO_LENGTH
@@ -105,6 +108,9 @@ pub struct NapiState {
     env: u32 = 0
     /// The values that addons hold; the first are undefined, null, true and false.
     handles: Vec<Value> = []
+    /// How many of them are in use. Those after are of closed scopes: they can be read until the next collection, as
+    /// there are addons that return a value of a scope they closed, which works in V8 as well.
+    top: u64 = 0
     scopes: Vec<NapiScope> = []
     scope_ids: u64 = 0
     calls: Vec<NapiCallInfo> = []
@@ -112,7 +118,7 @@ pub struct NapiState {
     refs_free: Vec<u32> = []
     refs_made: u64 = 0
     /// References whose finalizer is due.
-    queue: Vec<u32> = []
+    queue: std.VecDeque<u32> = std.VecDeque.new()
     /// Those that run right after the collection.
     now: Vec<u32> = []
     /// Functions of lib/internal/addons.js by number (HOST_*), and Buffer.prototype.
@@ -132,6 +138,9 @@ pub struct NapiState {
     /// Asynchronous work, thread-safe functions and cleanup hooks (napi_async.blood).
     async: NapiAsync = NapiAsync {}
     foreign_ok: bool = false
+    /// Signals the program listens to, and the handler for threads of addons that are hit by one.
+    signals: Vec<i32> = []
+    forward: u64 = 0
     /// Fatal errors have to write a report (--report-on-fatalerror).
     reports: bool = false
     /// The version of Node to report, and the napi_node_version once it was asked for.
@@ -189,12 +198,20 @@ priv const FIXED_HANDLES: u64 = 4
 
 pub fn Vm.napi_init_tables(mut vm: Vm) {
     vm.node.napi.handles = [.Undef, .Null, .Bool(true), .Bool(false)]
+    vm.node.napi.top = FIXED_HANDLES
     for name in ["wrap", "tag", "class"] {
         let d = vm.str_value(name)
         vm.syms.push(Sym { desc: d, registered: NONE, is_private: true })
         let s = (vm.syms.len() - 1).to_u32()
         if name == "wrap" { vm.node.napi.sym_wrap = s } else if name == "tag" { vm.node.napi.sym_tag = s } else { vm.node.napi.sym_class = s }
     }
+}
+
+@inline
+priv fn Vm.napi_hold(mut vm: Vm, v: Value) {
+    let t = vm.node.napi.top
+    if t < vm.node.napi.handles.len() { vm.node.napi.handles[t] = v } else { vm.node.napi.handles.push(v) }
+    vm.node.napi.top = t + 1
 }
 
 /// A napi_value for `v`.
@@ -204,7 +221,7 @@ pub fn Vm.napi_handle(mut vm: Vm, v: Value) -> u64 {
         .Undef | .Empty => 8,
         .Null => 16,
         .Bool(b) => if b { 24 } else { 32 },
-        _ => { vm.node.napi.handles.push(v); vm.node.napi.handles.len() * 8 },
+        _ => { vm.napi_hold(v); vm.node.napi.top * 8 },
     }
 }
 
@@ -241,26 +258,27 @@ pub fn napi_given(at: u64) fails { Bad } { if at == 0 { fail Bad { status: NS_IN
 @inline
 pub fn Vm.napi_put(mut vm: Vm, at: u64, v: Value) needs { Io } { poke64(at, vm.napi_handle(v)) }
 
+/// An addon holds only values that have handles, so the collector can run here.
 pub fn Vm.napi_open_scope(mut vm: Vm, escapable: bool) -> u64 {
     // the place that an escaped value gets is outside the scope
-    let slot = vm.node.napi.handles.len()
-    if escapable { vm.node.napi.handles.push(.Undef) }
+    vm.maybe_gc()
+    let slot = vm.node.napi.top
+    if escapable { vm.napi_hold(.Undef) }
     vm.node.napi.scope_ids += 1
     let id = vm.node.napi.scope_ids * 16
-    vm.node.napi.scopes.push(NapiScope { start: vm.node.napi.handles.len(), id, escaped: !escapable, slot })
+    vm.node.napi.scopes.push(NapiScope { start: vm.node.napi.top, id, escaped: !escapable, slot })
     let e = vm.node.napi.env.to_u64()
     vm.node.napi.envs[e].open_scopes += 1
     id
 }
 
-/// Closes a scope and those opened in it. An addon may hold only values that have handles, so the collector can run here.
+/// Closes a scope and those opened in it.
 pub fn Vm.napi_close_scope(mut vm: Vm, id: u64) fails { Bad } {
     let i = vm.node.napi.scopes.len()
     while i > 0 && vm.node.napi.scopes[i - 1].id != id { i -= 1 }
     if i == 0 { fail Bad { status: NS_INVALID_ARG } }
-    vm.node.napi.handles.truncate(vm.node.napi.scopes[i - 1].start)
+    vm.node.napi.top = vm.node.napi.scopes[i - 1].start
     vm.node.napi.scopes.truncate(i - 1)
-    vm.maybe_gc()
 }
 
 // ---------------------------------------------------------------- references
@@ -307,11 +325,11 @@ pub fn Vm.napi_enqueue(mut vm: Vm, r: u32, now: bool) {
     let i = r.to_u64()
     if vm.node.napi.refs[i].queued { return }
     vm.node.napi.refs[i].queued = true
-    if now { vm.node.napi.now.push(r) } else { vm.node.napi.queue.push(r) }
+    if now { vm.node.napi.now.push(r) } else { vm.node.napi.queue.push_back(r) }
 }
 
 pub fn Vm.napi_mark_roots(vm: Vm, mut work: Vec<Value>) {
-    for v in vm.node.napi.handles { work.push(v) }
+    for i in 0..vm.node.napi.top { work.push(vm.node.napi.handles[i]) }
     for v in vm.node.napi.host { work.push(v) }
     work.push(vm.node.napi.buffer_proto)
     for e in vm.node.napi.envs { work.push(e.exc) }
@@ -322,6 +340,7 @@ pub fn Vm.napi_mark_roots(vm: Vm, mut work: Vec<Value>) {
 
 /// After marking: weak references to dead objects lose them, and their finalizers become due.
 pub fn Vm.napi_clear_dead(mut vm: Vm) {
+    vm.node.napi.handles.truncate(vm.node.napi.top)
     for i in 0..vm.node.napi.refs.len() {
         let r = vm.node.napi.refs[i]
         if !r.used || r.count > 0 { continue }
