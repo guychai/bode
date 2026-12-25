@@ -1,0 +1,98 @@
+/// Fused instructions: frequent sequences that the interpreter does in one step.
+///
+/// `fuse` runs over the code of a finished function and overwrites the *first* instruction of such a
+/// sequence; the others stay where they are and are skipped. So nothing moves: jump targets,
+/// handlers and source positions keep their meaning, and a jump into the middle of a sequence finds
+/// the plain instructions. A fused instruction only handles the usual case (numbers, initialized
+/// variables, ...). For any other it calls `unfuse`, which puts the original instruction back for
+/// good, and goes on with that.
+namespace bode
+
+/// An instruction overwritten by a fused one, with its place in `vm.code`.
+@derive(Copy)
+pub struct Fused { at: u32, op: Op }
+
+/// Comparison codes of fused instructions.
+priv fn cmp_code(op: Op) -> u8 {
+    match op { .Lt => 1, .Gt => 2, .Le => 3, .Ge => 4, .StrictEq => 5, .StrictNe => 6, _ => 0 }
+}
+
+@inline
+pub fn fused_compare(code: u8, x: f64, y: f64) -> bool {
+    match code { 1 => x < y, 2 => x > y, 3 => x <= y, 4 => x >= y, 5 => x == y, _ => x != y }
+}
+
+/// Register read by an instruction (NONE when it is something else).
+priv fn local_read(op: Op) -> u32 {
+    match op { .GetLocal(s) => s, .GetLocalChecked { slot, .. } => slot, _ => NONE }
+}
+
+priv fn local_written(op: Op) -> u32 {
+    match op { .SetLocal(s) => s, .SetLocalChecked { slot, .. } => slot, _ => NONE }
+}
+
+/// The fused instruction for the sequence that starts at `i`, or Nop.
+priv fn fused_at(code: [Op], i: u64) -> Op {
+    let left = code.len() - i
+    if left < 2 { return .Nop }
+    let next = code[i + 1]
+    match code[i] {
+        .GetArg(arg) => { if next is .PutLocal(slot) { return .ArgToLocal { arg, slot } } },
+        .Empty => { if next is .PutLocal(slot) { return .EmptyLocal(slot) } },
+        .Undef => { if next is .Return { return .ReturnUndef } },
+        .GetLocal(_) | .GetLocalChecked { .. } => {
+            let a = local_read(code[i])
+            // i++ and i-- whose value is not used
+            if left >= 7 && next is .ToNumeric && code[i + 2] is .Dup && code[i + 3] is .Inc | .Dec && local_written(code[i + 4]) == a && code[i + 5] is .Pop && code[i + 6] is .Pop {
+                return .IncLocal { slot: a, down: code[i + 3] is .Dec }
+            }
+            let b = local_read(next)
+            if left >= 4 && code[i + 3] is .JmpIfFalse(target) {
+                let cmp = cmp_code(code[i + 2])
+                if cmp != 0 && b != NONE { return .LocalsCmpJump { cmp, a, b, target } }
+                if cmp != 0 && next is .Num(_) { return .LocalNumCmpJump { cmp, a, target } }
+            }
+            if b != NONE { return .GetLocals { a, b } }
+        },
+        .SetLocal(_) | .SetLocalChecked { .. } => { if next is .Pop { return .StoreLocal(local_written(code[i])) } },
+        .Lt | .Gt | .Le | .Ge | .StrictEq | .StrictNe => { if next is .JmpIfFalse(target) { return .CmpJump { cmp: cmp_code(code[i]), target } } },
+        .Not => { if next is .JmpIfFalse(target) { return .NotJump(target) } },
+        .Num(n) => {
+            match next {
+                .Add => return .AddNum(n),
+                .Sub => return .AddNum(-n),
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    .Nop
+}
+
+/// Appends a function's code to `vm.code`, with fused instructions.
+pub fn Vm.add_code(mut vm: Vm, code: Vec<Op>) -> u32 {
+    let base = vm.code.len().to_u32()
+    vm.code.append_copy(code)
+    for i in 0..code.len() {
+        let f = fused_at(code.view_of(), i)
+        if f is .Nop { continue }
+        let at = base + i.to_u32()
+        vm.code[at.to_u64()] = f
+        vm.fused.push(Fused { at, op: code[i] })
+    }
+    base
+}
+
+/// Puts back the instruction that a fused one at `at` replaced, and returns it.
+@inline(never)
+pub fn Vm.unfuse(mut vm: Vm, at: u64) -> Op {
+    let lo: u64 = 0
+    let hi = vm.fused.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if vm.fused[mid].at.to_u64() < at { lo = mid + 1 } else { hi = mid }
+    }
+    let op = vm.fused[lo].op
+    vm.code[at] = op
+    op
+}

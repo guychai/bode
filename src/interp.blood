@@ -234,6 +234,23 @@ priv fn Vm.pop(mut vm: Vm) -> Value { vm.stack.pop() ?? .Undef }
 @overflow(wrap)
 priv fn Vm.drop_top(mut vm: Vm, n: u64) { vm.stack.truncate(vm.stack.len() - n) }
 
+/// Pushes a copy of stack slot `i`; false, with nothing pushed, when that is Empty.
+@inline
+priv fn Vm.push_copy(mut vm: Vm, i: u64) -> bool {
+    if vm.stack[i] is .Num(x) { vm.stack.push(.Num(x)); return true }
+    if vm.stack[i] is .Empty { return false }
+    vm.stack.push(vm.stack[i])
+    true
+}
+
+/// Copies the top of the stack to slot `i`.
+@inline
+@overflow(wrap)
+priv fn Vm.copy_top(mut vm: Vm, i: u64) {
+    let n = vm.stack.len() - 1
+    if vm.stack[n] is .Num(x) { vm.stack[i] = .Num(x) } else { vm.stack[i] = vm.stack[n] }
+}
+
 @inline
 priv fn Vm.top(vm: Vm) -> Value { vm.stack[vm.stack.len() - 1] }
 
@@ -344,6 +361,8 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     loop {
         let op = vm.code[ip]
         ip += 1
+        // Numbers are copied by their parts here and there: the CPU stalls when it reads 16 bytes
+        // that were just written in two pieces.
         match op {
             .Undef => { vm.stack.push(.Undef); continue },
             .Null => { vm.stack.push(.Null); continue },
@@ -353,7 +372,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             .Str(a) => { vm.stack.push(.Str(a)); continue },
             .Empty => { vm.stack.push(.Empty); continue },
             .Pop => { vm.drop_top(1); continue },
-            .Dup => { vm.stack.push(vm.top()); continue },
+            .Dup => { if !vm.push_copy(vm.stack.len() - 1) { vm.stack.push(.Empty) }; continue },
             .Swap => {
                 let n = vm.stack.len()
                 let a = vm.stack[n - 2]
@@ -363,24 +382,21 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             },
             .Over => { vm.stack.push(vm.stack[vm.stack.len() - 2]); continue },
             .Pick(k) => { vm.stack.push(vm.stack[vm.stack.len() - 1 - k.to_u64()]); continue },
-            .GetLocal(s) => { vm.stack.push(vm.stack[locals + s.to_u64()]); continue },
-            .GetLocalChecked { slot, .. } => {
-                let v = vm.stack[locals + slot.to_u64()]
-                if !(v is .Empty) { vm.stack.push(v); continue }
-            },
-            .SetLocal(s) => { vm.stack[locals + s.to_u64()] = vm.top(); continue },
+            .GetLocal(s) => { if !vm.push_copy(locals + s.to_u64()) { vm.stack.push(.Empty) }; continue },
+            .GetLocalChecked { slot, .. } => { if vm.push_copy(locals + slot.to_u64()) { continue } },
+            .SetLocal(s) => { vm.copy_top(locals + s.to_u64()); continue },
             .SetLocalChecked { slot, .. } => {
-                if !(vm.stack[locals + slot.to_u64()] is .Empty) { vm.stack[locals + slot.to_u64()] = vm.top(); continue }
+                if !(vm.stack[locals + slot.to_u64()] is .Empty) { vm.copy_top(locals + slot.to_u64()); continue }
             },
             .PutLocal(s) => {
-                vm.stack[locals + s.to_u64()] = vm.top()
+                vm.copy_top(locals + s.to_u64())
                 vm.drop_top(1)
                 continue
             },
             .GetEnv { hops, slot } => { vm.stack.push(vm.env_get(vm.env_at(hops), slot)); continue },
             .GetEnvChecked { hops, slot, .. } => {
-                let v = vm.env_get(vm.env_at(hops), slot)
-                if !(v is .Empty) { vm.stack.push(v); continue }
+                let e = vm.env_at(hops)
+                if !(vm.env_get(e, slot) is .Empty) { vm.stack.push(vm.env_get(e, slot)); continue }
             },
             .SetEnvChecked { hops, slot, .. } => {
                 let e = vm.env_at(hops)
@@ -391,10 +407,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 vm.drop_top(1)
                 continue
             },
-            .LoadThis => {
-                let t = vm.frames[fi].this_val
-                if !(t is .Empty) { vm.stack.push(t); continue }
-            },
+            .LoadThis => { if !(vm.frames[fi].this_val is .Empty) { vm.stack.push(vm.frames[fi].this_val); continue } },
             .GetArg(i) => {
                 vm.stack.push(if i < vm.frames[fi].argc { vm.stack[vm.frames[fi].base.to_u64() + i.to_u64()] } else { Value.Undef })
                 continue
@@ -406,9 +419,8 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     if vm.stack[n - 2] is .Obj(o) {
                         let i = x.to_u64()
                         if i.to_f64() == x {
-                            let v = vm.dense_get(o, i)
-                            if !(v is .Empty) {
-                                vm.stack[n - 2] = v
+                            if !(vm.dense_get(o, i) is .Empty) {
+                                vm.stack[n - 2] = vm.dense_get(o, i)
                                 vm.drop_top(1)
                                 continue
                             }
@@ -416,7 +428,17 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     }
                 }
             },
-            .Add | .Sub | .Mul | .Div | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .Mod => {
+            .Add => {
+                let n = vm.stack.len()
+                if vm.stack[n - 1] is .Num(y) {
+                    if vm.stack[n - 2] is .Num(x) {
+                        vm.stack[n - 2] = .Num(x + y)
+                        vm.drop_top(1)
+                        continue
+                    }
+                }
+            },
+            .Sub | .Mul | .Div | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .Mod => {
                 let n = vm.stack.len()
                 if vm.stack[n - 1] is .Num(y) {
                     if vm.stack[n - 2] is .Num(x) {
@@ -439,7 +461,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             .StrictEq | .StrictNe => {
                 let n = vm.stack.len()
                 let r = vm.strict_equals(vm.stack[n - 2], vm.stack[n - 1])
-                vm.stack[n - 2] = .Bool(r == op is .StrictEq)
+                vm.stack[n - 2] = .Bool(r == (op is .StrictEq))
                 vm.drop_top(1)
                 continue
             },
@@ -482,6 +504,86 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 continue
             },
             .TryEnd => { vm.handlers.truncate(vm.handlers.len() - 1); continue },
+            // ---- fused instructions
+            .ArgToLocal { arg, slot } => {
+                if arg < vm.frames[fi].argc { vm.stack[locals + slot.to_u64()] = vm.stack[vm.frames[fi].base.to_u64() + arg.to_u64()] }
+                else { vm.stack[locals + slot.to_u64()] = .Undef }
+                ip += 1
+                continue
+            },
+            .EmptyLocal(s) => { vm.stack[locals + s.to_u64()] = .Empty; ip += 1; continue },
+            .IncLocal { slot, down } => {
+                let i = locals + slot.to_u64()
+                if vm.stack[i] is .Num(x) {
+                    vm.stack[i] = .Num(if down { x - 1.0 } else { x + 1.0 })
+                    ip += 6
+                    continue
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .GetLocals { a, b } => {
+                if vm.push_copy(locals + a.to_u64()) {
+                    if vm.push_copy(locals + b.to_u64()) { ip += 1 }
+                    continue
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .StoreLocal(s) => {
+                if !(vm.stack[locals + s.to_u64()] is .Empty) {
+                    vm.copy_top(locals + s.to_u64())
+                    vm.drop_top(1)
+                    ip += 1
+                    continue
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .LocalsCmpJump { cmp, a, b, target } => {
+                if vm.stack[locals + a.to_u64()] is .Num(x) {
+                    if vm.stack[locals + b.to_u64()] is .Num(y) {
+                        if fused_compare(cmp, x, y) { ip += 3 } else { ip = code + target.to_u64() }
+                        continue
+                    }
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .LocalNumCmpJump { cmp, a, target } => {
+                if vm.stack[locals + a.to_u64()] is .Num(x) {
+                    if vm.code[ip] is .Num(y) {
+                        if fused_compare(cmp, x, y) { ip += 3 } else { ip = code + target.to_u64() }
+                        continue
+                    }
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .CmpJump { cmp, target } => {
+                let n = vm.stack.len()
+                if vm.stack[n - 1] is .Num(y) {
+                    if vm.stack[n - 2] is .Num(x) {
+                        vm.drop_top(2)
+                        if fused_compare(cmp, x, y) { ip += 1 } else { ip = code + target.to_u64() }
+                        continue
+                    }
+                }
+                if cmp >= 5 {
+                    let same = vm.strict_equals(vm.stack[n - 2], vm.stack[n - 1])
+                    vm.drop_top(2)
+                    if same == (cmp == 5) { ip += 1 } else { ip = code + target.to_u64() }
+                    continue
+                }
+                op = vm.unfuse(ip - 1)
+            },
+            .NotJump(target) => {
+                let b = match vm.stack[vm.stack.len() - 1] { .Bool(x) => x, _ => vm.to_boolean(vm.top()) }
+                vm.drop_top(1)
+                if b { ip = code + target.to_u64() } else { ip += 1 }
+                continue
+            },
+            .AddNum(y) => {
+                let n = vm.stack.len()
+                if vm.stack[n - 1] is .Num(x) { vm.stack[n - 1] = .Num(x + y); ip += 1; continue }
+                op = vm.unfuse(ip - 1)
+            },
+            .ReturnUndef => { vm.stack.push(.Undef); op = .Return; ip += 1 },
             _ => {},
         }
         let at = (ip - code).to_u32()
@@ -1303,7 +1405,7 @@ priv fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fa
         },
         _ => fail vm.throw_syntax("unsupported operation"),
     }
-    }
+    false
 }
 
 /// Executes a Call/New op: bytecode functions get a new frame in the current loop; everything
