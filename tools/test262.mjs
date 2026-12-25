@@ -15,7 +15,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const T262 = path.join(ROOT, "third_party/test262");
+// BODE_TEST262 points at a test262 checkout (lets worktrees share one copy).
+const T262 = process.env.BODE_TEST262 || path.join(ROOT, "third_party/test262");
 const TEST_DIR = path.join(T262, "test");
 const HARNESS = path.join(T262, "harness");
 const OUT_DIR = path.join(ROOT, "tests/test262");
