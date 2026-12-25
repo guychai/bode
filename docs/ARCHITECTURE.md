@@ -570,7 +570,8 @@ What does not work:
 
 - Addons for the C++ API of V8 (`nan`, `node.h`): V8's headers inline the layout of its objects. They get a clear error.
 - libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
-  like. The other functions exist, so that the addon loads, and end the process with a message when called.
+  like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+  answers -1, as the loop has no descriptor to wait for.
 - A worker thread is a process of its own. It loads the addon again, so the addon's static variables are not shared.
 - External strings are copied, which the API allows and reports.
 
