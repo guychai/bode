@@ -5,7 +5,7 @@ namespace bode
 pub struct CallSite {
     func: Value
     this_val: Value
-    name: u32
+    name: str
     file: str
     line: u32
     col: u32
@@ -13,6 +13,35 @@ pub struct CallSite {
     top_level: bool
     arrow: bool
     strict: bool
+    /// Suspended at an `await` further up the async call chain.
+    is_async: bool = false
+    /// A built-in function: no position.
+    native: bool = false
+    /// Element of Promise.all and the like, else NONE.
+    index: u32 = NONE
+    /// "eval at ..." for code made by eval or Function, else "".
+    origin: str = ""
+}
+
+/// Proto and op of the innermost JavaScript frame, for the origin of evaluated code.
+pub fn Vm.top_proto(vm: Vm) -> u32 { if vm.frames.len() == 0 { NONE } else { vm.frames[vm.frames.len() - 1].proto } }
+pub fn Vm.top_pc(vm: Vm) -> u32 { if vm.frames.len() == 0 { 0 } else { std.num.max(vm.frames[vm.frames.len() - 1].pc, 1) - 1 } }
+
+/// "eval at f (file:1:2)" for a script made by eval or Function.
+priv fn Vm.origin_text(mut vm: Vm, script: u32) -> str {
+    let si = script.to_u64()
+    let from = vm.scripts[si].origin_proto
+    if from == NONE { return "" }
+    let pi = from.to_u64()
+    let pc = vm.scripts[si].origin_pc.to_u64()
+    let up = vm.protos[pi].script
+    let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { 0 }
+    let (line, col) = vm.source_position(up, pos)
+    let name = vm.str_to_utf8(vm.protos[pi].name)
+    if name == "" { name = "<anonymous>" }
+    let outer = vm.origin_text(up)
+    let at = if outer == "" { vm.scripts[up.to_u64()].name.clone() } else { "$outer, <anonymous>" }
+    "eval at $name ($at:$line:$col)"
 }
 
 /// Line and column (1-based, in UTF-16 units) of byte `pos` of `script`.
@@ -45,13 +74,31 @@ pub fn Vm.source_position(mut vm: Vm, script: u32, pos: u32) -> (u32, u32) {
     ((lo + 1).to_u32(), col)
 }
 
-/// Values per frame in a raw trace: function, this, proto index, pc, called with `new`.
+/// Values per frame in a raw trace: function, this, proto index, pc, flags.
 priv const RAW: u64 = 5
+priv const RF_CONSTRUCT: u32 = 1
+priv const RF_ASYNC: u32 = 2
+/// A built-in function; its proto and pc are 0.
+priv const RF_NATIVE: u32 = 4
+/// An element of a promise combinator: `func` is its name, pc the index.
+priv const RF_COMBINATOR: u32 = 8
+
+/// Whether a call of native `id` appears in stack traces.
+priv fn native_shown(id: u32, construct: bool) -> bool {
+    if id == N_GLOBAL + 6 || id == N_ARRAY || id == N_REFLECT || id == N_REFLECT + 1 { return false }
+    if id >= N_PROMISE + 80 && id < N_ITER { return false }
+    if id >= N_FUNCTION && id < N_ARRAY || id >= N_ERROR && id < N_MATH { return false }
+    if id >= N_GENERATOR { return id < N_GENERATOR + 50 || id >= N_URI && id < N_MODULE || id >= N_ATOMICS && id < N_NODE }
+    if id >= N_PROMISE + 50 && id < N_ITER { return false }
+    let _ = construct
+    true
+}
 
 /// The innermost `limit` JavaScript frames in raw form, skipping everything above and including
 /// the call to `until` (Undef: skip nothing).
 priv fn Vm.raw_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
     let i = vm.frames.len()
+    let k = vm.natives.len()
     let skipping = until is .Obj(_)
     if skipping {
         // an `until` function that is not running hides every frame
@@ -60,21 +107,118 @@ priv fn Vm.raw_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
         if !found { return }
     }
     let n: u64 = 0
-    while i > 0 && n < limit {
+    while (i > 0 || k > 0) && n < limit {
+        if k > 0 && vm.natives[k - 1].at.to_u64() >= i {
+            k -= 1
+            let c = vm.natives[k]
+            if skipping || !native_shown(c.id, c.construct) { continue }
+            // the RegExp half of a String method
+            if c.id >= N_REGEXP && c.id < N_DATE && k > 0 && vm.natives[k - 1].at == c.at { continue }
+            n += 1
+            let b = c.base.to_u64()
+            out.push(vm.stack[b])
+            // a generator is named after its function, whose frame came just before
+            let gen = c.id >= N_GENERATOR && c.id < N_GENERATOR + 50 && out.len() > RAW
+            out.push(if gen { out[out.len() - 1 - RAW] } else { vm.stack[b + 1] })
+            out.push(.Num(0.0))
+            out.push(.Num(0.0))
+            out.push(.Num((RF_NATIVE | (if c.construct { RF_CONSTRUCT } else { 0 })).to_f64()))
+            continue
+        }
+        if i == 0 { break }
         i -= 1
         let f = vm.frames[i]
         if skipping {
             if vm.same_value(f.func, until) { skipping = false }
             continue
         }
+        if i < 8 && vm.is_floor(f.func) { break }
         n += 1
         out.push(f.func)
         // an arrow function's own receiver, not its lexical `this`
         out.push(if f.base > 0 && vm.protos[f.proto.to_u64()].kind == FK_ARROW { vm.stack[f.base.to_u64() - 1] } else { f.this_val })
         out.push(.Num(f.proto.to_f64()))
         out.push(.Num((if f.pc > 0 { f.pc - 1 } else { 0 }).to_f64()))
-        out.push(.Bool(f.construct))
+        out.push(.Num((if f.construct { RF_CONSTRUCT } else { 0 }).to_f64()))
     }
+    if (vm.node.reaction != NONE || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, mut out) }
+}
+
+priv fn Vm.is_floor(vm: Vm, f: Value) -> bool {
+    for x in vm.node.floor { if vm.same_value(x, f) { return true } }
+    false
+}
+
+/// The frames waiting for the running promise reaction: async functions suspended at `await`.
+priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
+    let p = if vm.node.reaction != NONE { vm.reaction_result(vm.node.reaction) } else { vm.node.settling }
+    let n: u64 = 0
+    while n < limit {
+        let .Obj(po) = p else { return }
+        let Kind.Promise { state, fulfill, reject, .. } = vm.objs[po.to_u64()].kind else { return }
+        if state != 0 || fulfill.len() != 1 { return }
+        let .Obj(r) = fulfill[0] else { return }
+        let h = vm.rec_get(r, 3)
+        let id = vm.native_id(h)
+        if id == N_GENERATOR + 50 {
+            let .Obj(ho) = h else { return }
+            let .Obj(g) = vm.native_data(ho) else { return }
+            let Kind.Generator { frame, stack, .. } = vm.objs[g.to_u64()].kind else { return }
+            out.push(frame.func)
+            let b = frame.base.to_u64()
+            out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
+            out.push(.Num(frame.proto.to_f64()))
+            out.push(.Num((if frame.pc > 0 { frame.pc - 1 } else { 0 }).to_f64()))
+            out.push(.Num(RF_ASYNC.to_f64()))
+            n += 1
+        } else {
+            let e = if id == N_PROMISE + 80 && reject.len() == 1 { if reject[0] is .Obj(rr) { vm.rec_get(rr, 3) } else { h } } else { h }
+            let eid = vm.native_id(e)
+            if eid >= N_PROMISE + 83 && eid <= N_PROMISE + 86 {
+                let .Obj(eo) = e else { return }
+                let .Obj(rec) = vm.native_data(eo) else { return }
+                out.push(e)
+                out.push(.Undef)
+                out.push(.Num(0.0))
+                out.push(vm.rec_get(rec, 1))
+                out.push(.Num((RF_COMBINATOR | RF_ASYNC).to_f64()))
+                n += 1
+            }
+        }
+        p = vm.reaction_result(r)
+    }
+}
+
+/// The promise that depends on reaction `r`: through its handler when that is one of the engine's
+/// own closures, else the one `then` returned.
+priv fn Vm.reaction_result(vm: Vm, r: u32) -> Value {
+    let h = vm.rec_get(r, 3)
+    let id = vm.native_id(h)
+    if h is .Obj(ho) {
+        if id == N_GENERATOR + 50 || id == N_GENERATOR + 51 {
+            let .Obj(g) = vm.native_data(ho) else { return .Undef }
+            if vm.gen_kind(.Obj(g)) == GK_ASYNC { return vm.gen_data(g) }
+            let (_, _, p) = vm.gen_queue_front(g)
+            return p
+        }
+        if id == N_PROMISE + 80 || id == N_PROMISE + 81 {
+            let .Obj(rec) = vm.native_data(ho) else { return .Undef }
+            return vm.rec_get(rec, 0)
+        }
+        if id >= N_PROMISE + 83 && id <= N_PROMISE + 86 {
+            // [called, index, values, resolve, remaining]
+            let .Obj(rec) = vm.native_data(ho) else { return .Undef }
+            let .Obj(target) = vm.rec_get(rec, 3) else { return .Undef }
+            let .Obj(inner) = vm.native_data(target) else { return .Undef }
+            return vm.rec_get(inner, 0)
+        }
+    }
+    vm.rec_get(r, 0)
+}
+
+priv fn Vm.native_id(vm: Vm, f: Value) -> u32 {
+    let .Obj(o) = f else { return NONE }
+    match vm.objs[o.to_u64()].kind { .Native { id, .. } => id, _ => NONE }
 }
 
 priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite> {
@@ -83,19 +227,76 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
     while i + RAW <= raw.len() {
         let proto: u32 = if raw[i + 2] is .Num(n) { n.to_u32() } else { 0 }
         let pc: u64 = if raw[i + 3] is .Num(n) { n.to_u64() } else { 0 }
+        let fl: u32 = if raw[i + 4] is .Num(n) { n.to_u32() } else { 0 }
+        let construct = fl & RF_CONSTRUCT != 0
+        if fl & (RF_NATIVE | RF_COMBINATOR) != 0 {
+            out.push(CallSite {
+                func: raw[i], this_val: raw[i + 1], name: vm.function_label(raw[i], NONE), file: "", line: 0, col: 0, construct,
+                top_level: false, arrow: false, strict: false, is_async: fl & RF_ASYNC != 0, native: true,
+                index: if fl & RF_COMBINATOR != 0 { pc.to_u32() } else { NONE },
+            })
+            i += RAW
+            continue
+        }
         let pi = proto.to_u64()
         let script = vm.protos[pi].script
         let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { 0 }
         let (line, col) = vm.source_position(script, pos)
+        let origin = vm.origin_text(script)
         out.push(CallSite {
-            func: raw[i], this_val: raw[i + 1], name: vm.protos[pi].name,
-            file: vm.scripts[script.to_u64()].name.clone(), line, col, construct: raw[i + 4] is .Bool(true),
+            func: raw[i], this_val: raw[i + 1], name: if vm.protos[pi].kind == FK_CLASS_FIELD_INIT { init_label(raw[i + 1] is .Obj(t) && vm.objs[t.to_u64()].class == CLASS_FUNCTION) } else { vm.function_label(raw[i], proto) },
+            file: if origin == "" { vm.scripts[script.to_u64()].name.clone() } else { "" }, line, col, construct,
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
-            arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict,
+            arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
+            origin: origin.clone(),
         })
         i += RAW
     }
     out
+}
+
+/// The name a trace shows for a function: its `name` property, else the one it was compiled with,
+/// else the target it was assigned to.
+priv fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str {
+    if f is .Obj(fo) {
+        if vm.peek_data(fo, .Atom(A_NAME)) is .Str(own) {
+            let t = vm.str_to_utf8(own)
+            if t != "" { return t }
+        }
+    }
+    if proto == NONE { return "" }
+    let pi = proto.to_u64()
+    let t = vm.str_to_utf8(vm.protos[pi].name)
+    if t != "" { t } else { vm.assigned_name(proto) }
+}
+
+priv fn init_label(on_class: bool) -> str { if on_class { "<static_initializer>" } else { "<instance_members_initializer>" } }
+
+/// "exports.run" for `exports.run = function() {}`, read from the source before the function.
+priv fn Vm.assigned_name(vm: Vm, proto: u32) -> str {
+    let pi = proto.to_u64()
+    let src = vm.scripts[vm.protos[pi].script.to_u64()].src.view_of()
+    let i = std.num.min(vm.protos[pi].src_start.to_u64(), src.len())
+    while i > 0 && (src[i - 1] == 32 || src[i - 1] == 40) { i -= 1 }
+    if i == 0 || src[i - 1] != 61 { return "" }
+    i -= 1
+    while i > 0 && src[i - 1] == 32 { i -= 1 }
+    let end = i
+    while i > 0 {
+        let c = src[i - 1]
+        let word = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 36 || c == 46
+        if !word { break }
+        i -= 1
+    }
+    let name = std.bytes.to_str(src[i..end]) ?? ""
+    if std.bytes.starts_with(name, "this.") { return std.bytes.to_str(src[i + 5..end]) ?? "" }
+    let at = std.bytes.rfind(std.bytes.of_str(name), std.bytes.of_str(".prototype."))
+    if at is .Some(k) {
+        let head = std.bytes.to_str(src[i..i + k]) ?? ""
+        let tail = std.bytes.to_str(src[i + k + 10..end]) ?? ""
+        return "$head$tail"
+    }
+    name.clone()
 }
 
 /// The innermost `limit` JavaScript frames.
@@ -112,11 +313,11 @@ pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value {
     for s in sites {
         vm.array_push(out, s.func)
         vm.array_push(out, s.this_val)
-        vm.array_push(out, .Str(s.name))
+        vm.array_push(out, vm.str_value(s.name))
         vm.array_push(out, vm.str_value(s.file))
         vm.array_push(out, .Num(s.line.to_f64()))
         vm.array_push(out, .Num(s.col.to_f64()))
-        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 })
+        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 })
         vm.array_push(out, .Num(fl.to_f64()))
         vm.array_push(out, vm.str_value(vm.site_text(s)))
     }
@@ -126,32 +327,58 @@ pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value {
 /// "Type.method", "new Type", "fn" or "" for a call site.
 pub fn Vm.site_label(mut vm: Vm, s: CallSite) -> str {
     if s.top_level { return "Object.<anonymous>" }
-    let name = vm.str_to_utf8(s.name)
-    if s.func is .Obj(f) {
-        // accessors are shown by their own name only
-        if vm.peek_data(f, .Atom(A_NAME)) is .Str(own) {
-            let t = vm.str_to_utf8(own)
-            if std.bytes.starts_with(t, "get ") || std.bytes.starts_with(t, "set ") { return t }
-        }
+    if s.index != NONE {
+        let id = vm.native_id(s.func)
+        return if id == N_PROMISE + 83 { "Promise.all" } else if id == N_PROMISE + 86 { "Promise.any" } else { "Promise.allSettled" }
     }
+    let name = s.name.clone()
+    if s.origin != "" && (name == "" || name == "anonymous") { name = "eval" }
     if s.construct { return if name == "" { "new <anonymous>" } else { "new $name" } }
-    if s.this_val is .Obj(t) {
-        if t != vm.global {
-            let ty = vm.peek_ctor_name(t)
-            if ty != "" {
-                let held = vm.method_name(t, s.func, s.name)
-                if name == "" { return if held == "" { "$ty.<anonymous>" } else { "$ty.$held" } }
-                let full = "$ty.$name"
-                return if held == "" || std.bytes.ends_with(name, held) { full } else { "$full [as $held]" }
-            }
-        }
+    // names that are no identifier stand alone: accessors, computed and assigned names
+    if name != "" && !is_plain_name(name) { return name }
+    let ty = vm.receiver_type(s)
+    if ty == "" { return name }
+    let held = if s.this_val is .Obj(t) { vm.method_name(t, s.func, name) } else { "" }
+    if name == "" { return if held == "" { "$ty.<anonymous>" } else { "$ty.$held" } }
+    if held == "" || held == name { "$ty.$name" } else { "$ty.$name [as $held]" }
+}
+
+priv fn is_plain_name(name: str) -> bool {
+    for c in std.bytes.of_str(name) {
+        let word = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 36 || c >= 128
+        if !word { return false }
     }
-    name
+    let b = std.bytes.of_str(name)
+    !(b[0] >= 48 && b[0] <= 57)
+}
+
+/// What a trace puts before the dot: the class of the receiver, or the function it is.
+priv fn Vm.receiver_type(vm: Vm, s: CallSite) -> str {
+    match s.this_val {
+        .Str(_) => "String",
+        .Num(_) => "Number",
+        .Bool(_) => "Boolean",
+        .Sym(_) => "Symbol",
+        .Obj(t) => {
+            if t == vm.global { return "" }
+            if vm.objs[t.to_u64()].class == CLASS_FUNCTION {
+                let n = if vm.peek_data(t, .Atom(A_NAME)) is .Str(n) { vm.str_to_utf8(n) } else { "" }
+                return if n == "" { "Function" } else { n }
+            }
+            let ty = vm.peek_ctor_name(t)
+            if ty == "" || ty == "Object" {
+                if vm.peek_data(t, .Sym(SYM_TO_STRING_TAG)) is .Str(g) { return vm.str_to_utf8(g) }
+                return "Object"
+            }
+            ty
+        },
+        _ => "",
+    }
 }
 
 /// The name of the property of `o` (or of a prototype) that holds function `f`: `name` when that
 /// one does, or "" when none or several do.
-priv fn Vm.method_name(vm: Vm, o: u32, f: Value, name: u32) -> str {
+priv fn Vm.method_name(vm: Vm, o: u32, f: Value, name: str) -> str {
     let first = ""
     let cur = o
     let steps: u64 = 0
@@ -159,8 +386,9 @@ priv fn Vm.method_name(vm: Vm, o: u32, f: Value, name: u32) -> str {
         let c = cur.to_u64()
         for p in vm.objs[c].props {
             if (p.flags & F_ACCESSOR) == 0 && p.key is .Atom(a) && vm.same_value(p.value, f) {
-                if a == name { return vm.str_to_utf8(a) }
-                if first == "" { first = vm.str_to_utf8(a) }
+                let k = vm.str_to_utf8(a)
+                if k == name { return k }
+                if first == "" { first = k }
             }
         }
         let .Obj(up) = vm.objs[c].proto else { break }
@@ -180,7 +408,11 @@ pub fn Vm.peek_ctor_name(vm: Vm, o: u32) -> str {
 
 pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str {
     let label = vm.site_label(s)
-    if label == "" { "${s.file}:${s.line}:${s.col}" } else { "$label (${s.file}:${s.line}:${s.col})" }
+    let lead = if s.is_async { "async " } else { "" }
+    if s.index != NONE { return "$lead$label (index ${s.index})" }
+    if s.native { return if label == "" { "<anonymous>" } else { "$label (<anonymous>)" } }
+    if s.origin != "" { return "$lead$label (${s.origin}, <anonymous>:${s.line}:${s.col})" }
+    if label == "" { "$lead${s.file}:${s.line}:${s.col}" } else { "$lead$label (${s.file}:${s.line}:${s.col})" }
 }
 
 /// Error.stackTraceLimit as a frame count.
