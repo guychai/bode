@@ -1,0 +1,222 @@
+/// Destructuring patterns.
+///
+/// Evaluation order follows the spec: for assignment patterns (and `var` patterns crossing a
+/// dynamic scope) the target reference is evaluated first, then the value is fetched, then the
+/// default is applied, then the value is stored.
+///
+/// Array patterns keep their iterator record in two registers (iterator, next method), not on
+/// the operand stack, so a generator `return` at a `yield` inside the pattern can still close it
+/// (`Ctl.IterRegs`). The iterator register becomes undefined once the iterator is done.
+namespace bode
+
+/// Destructures the value on top of stack into the pattern. Leaves the value on the stack.
+/// `init`: bindings are initialized (declarations) rather than assigned.
+pub fn Compiler.compile_destructure(mut c: Compiler, pat: u32, init: bool) fails { SyntaxError } {
+    match c.node(pat) {
+        .Assign { target, value, .. } => {
+            c.emit_default(value)?
+            c.compile_destructure(target, init)?
+        },
+        .Paren(inner) => c.compile_destructure(inner, init)?,
+        .Ident(_) | .Member { .. } | .Index { .. } | .PrivateMember { .. } => {
+            let _ = c.emit(Op.Dup)
+            if init { c.compile_binding_init(pat)? } else {
+                c.compile_pattern_assign(pat)?
+                let _ = c.emit(Op.Pop)
+            }
+        },
+        .Object(l) => c.compile_object_pattern(l, init)?,
+        .Array(l) => c.compile_array_pattern(l, init)?,
+        _ => fail c.err(pat, "invalid destructuring target"),
+    }
+}
+
+/// [v] -> v === undefined ? default : v
+priv fn Compiler.emit_default(mut c: Compiler, value: u32) fails { SyntaxError } {
+    let _ = c.emit(Op.Dup)
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.StrictEq)
+    let j = c.emit(Op.JmpIfFalse(0))
+    let _ = c.emit(Op.Pop)
+    c.compile_expr(value)?
+    c.patch_here(j)
+}
+
+/// Target and default value (NONE when absent) of a pattern element.
+priv fn Compiler.split_default(c: Compiler, e: u32) -> (u32, u32) {
+    match c.node(e) {
+        .Assign { target, value, .. } => (c.unparen(target), value),
+        _ => (c.unparen(e), NONE),
+    }
+}
+
+/// Evaluates the reference of an element target; returns how many values it pushed.
+priv fn Compiler.emit_target_ref(mut c: Compiler, t: u32, init: bool) -> u32 fails { SyntaxError } {
+    if init { return 0 }
+    if c.node(t) is .PrivateMember { .. } || c.is_super_member(t) { return c.compile_class_target_ref(t)? }
+    match c.node(t) {
+        .Ident(id) => if c.emit_dyn_base(c.atom(id)) { 1 } else { 0 },
+        .Member { obj, .. } => { c.compile_expr(obj)?; 1 },
+        .Index { obj, prop, .. } => { c.compile_expr(obj)?; c.compile_expr(prop)?; 2 },
+        _ => 0,
+    }
+}
+
+/// [ref.. v] -> []: stores into the target evaluated by emit_target_ref.
+priv fn Compiler.emit_target_store(mut c: Compiler, t: u32, init: bool, width: u32) fails { SyntaxError } {
+    if width == 0 {
+        match c.node(t) {
+            .Ident(id) => {
+                if init { c.compile_binding_init(t)?; return }
+                c.emit_set_name_static(c.atom(id))
+            },
+            _ => c.compile_destructure(t, init)?,
+        }
+    } else if c.node(t) is .PrivateMember { .. } {
+        let _ = c.emit(Op.PrivateSet)
+    } else if c.is_super_member(t) {
+        let _ = c.emit(Op.SetSuper)
+    } else {
+        match c.node(t) {
+            .Ident(id) => c.emit_dyn_set(c.atom(id)),
+            .Member { name, .. } => { let _ = c.emit(Op.SetProp(c.atom(name))) },
+            _ => { let _ = c.emit(Op.SetElem) },
+        }
+    }
+    let _ = c.emit(Op.Pop)
+}
+
+/// [v] -> [v]
+priv fn Compiler.compile_object_pattern(mut c: Compiler, l: List, init: bool) fails { SyntaxError } {
+    let _ = c.emit(Op.RequireObjectCoercible)
+    let has_rest = false
+    for i in 0..l.len {
+        if c.node(c.item(l, i)) is .Prop { kind: PROP_SPREAD, .. } { has_rest = true }
+    }
+    if has_rest { let _ = c.emit(Op.NewArray(0)) }
+    // stack: [v] or [v keys]
+    for i in 0..l.len {
+        let p = c.item(l, i)
+        let N.Prop { kind, key, computed, value, .. } = c.node(p) else { continue }
+        c.set_pos(p)
+        let (t, dflt) = c.split_default(value)
+        if kind == PROP_SPREAD {
+            let w = c.emit_target_ref(t, init)?
+            // [v keys ref..] -> [v keys ref.. rest]
+            let _ = c.emit(Op.Pick(w + 1))
+            let _ = c.emit(Op.Pick(w + 1))
+            let _ = c.emit(Op.NewObject)
+            let _ = c.emit(Op.CopyRest)
+            let _ = c.emit(Op.Rot3)
+            let _ = c.emit(Op.Pop)
+            let _ = c.emit(Op.Pop)
+            c.emit_target_store(t, init, w)?
+            continue
+        }
+        let on_stack = has_rest || computed
+        if on_stack {
+            if computed {
+                c.compile_expr(key)?
+                let _ = c.emit(Op.ToPropertyKey)
+            } else {
+                let _ = c.emit(Op.Str(c.static_key_atom(key)?))
+            }
+            if has_rest {
+                // record the key: [v keys k] -> [v keys k]
+                let _ = c.emit(Op.Dup)
+                let _ = c.emit(Op.Rot3)
+                let _ = c.emit(Op.ArrayPush)
+                let _ = c.emit(Op.Swap)
+            }
+        }
+        let w = c.emit_target_ref(t, init)?
+        if on_stack {
+            // [v (keys) k ref..]
+            let _ = c.emit(Op.Pick(w + (if has_rest { 2 } else { 1 })))
+            let _ = c.emit(Op.Pick(w + 1))
+            let _ = c.emit(Op.GetElem)
+        } else {
+            let _ = c.emit(Op.Pick(w))
+            let _ = c.emit(Op.GetProp(c.static_key_atom(key)?))
+        }
+        if dflt != NONE { c.emit_default(dflt)? }
+        c.emit_target_store(t, init, w)?
+        if on_stack { let _ = c.emit(Op.Pop) }
+    }
+    if has_rest { let _ = c.emit(Op.Pop) }
+}
+
+/// [v] -> [v]
+priv fn Compiler.compile_array_pattern(mut c: Compiler, l: List, init: bool) fails { SyntaxError } {
+    let fi = c.f()
+    let slot = c.fns[fi].nlocals
+    c.fns[fi].nlocals += 2
+    let _ = c.emit(Op.Dup)
+    let _ = c.emit(Op.GetIter)
+    let _ = c.emit(Op.PutLocal(slot + 1))
+    let _ = c.emit(Op.PutLocal(slot))
+    c.fns[fi].ctl.push(Ctl.IterRegs(slot))
+    let jtry = c.emit(Op.TryStart(0))
+    c.fns[fi].ctl.push(Ctl.Try)
+    for i in 0..l.len {
+        let e = c.item(l, i)
+        if e == NONE {
+            let _ = c.emit(Op.IterRegsNext(slot))
+            let _ = c.emit(Op.Pop)
+            continue
+        }
+        let is_rest = c.node(e) is .Spread(_)
+        let (t, dflt) = c.split_default(match c.node(e) { .Spread(x) => x, _ => e })
+        let w = c.emit_target_ref(t, init)?
+        if is_rest {
+            let _ = c.emit(Op.IterRegsRest(slot))
+        } else {
+            let _ = c.emit(Op.IterRegsNext(slot))
+        }
+        if dflt != NONE { c.emit_default(dflt)? }
+        c.emit_target_store(t, init, w)?
+    }
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    let _ = c.emit(Op.TryEnd)
+    let _ = c.emit(Op.IterRegsClose(slot))
+    let jend = c.emit(Op.Jmp(0))
+    // throw while binding: [v exc] -> close quietly, rethrow
+    c.patch_here(jtry)
+    let _ = c.emit(Op.IterRegsCloseQuiet(slot))
+    let _ = c.emit(Op.Throw)
+    c.patch_here(jend)
+}
+
+// ---------------------------------------------------------------- runtime
+
+/// Steps the iterator held at stack[it], stack[it + 1]; Empty when done. The register is
+/// undefined while stepping, so an exception leaves the record done.
+priv fn Vm.iter_regs_step(mut vm: Vm, it: u64) -> Value needs { Io } fails { Throw } {
+    let iter = vm.stack[it]
+    let next = vm.stack[it + 1]
+    if iter is .Undef { return .Empty }
+    vm.stack[it] = .Undef
+    // keep the iterator reachable while its register is cleared
+    vm.handles.push(iter)
+    let r = try vm.iter_step(iter, next)
+    vm.handles.truncate(vm.handles.len() - 1)
+    let v = r?
+    if !(v is .Empty) { vm.stack[it] = iter }
+    v
+}
+
+pub fn Vm.op_iter_regs_next(mut vm: Vm, it: u64) needs { Io } fails { Throw } {
+    let v = vm.iter_regs_step(it)?
+    vm.stack.push(if v is .Empty { Value.Undef } else { v })
+}
+
+pub fn Vm.op_iter_regs_rest(mut vm: Vm, it: u64) needs { Io } fails { Throw } {
+    let a = vm.new_array([])
+    vm.stack.push(.Obj(a))
+    loop {
+        let v = vm.iter_regs_step(it)?
+        if v is .Empty { break }
+        vm.array_push(a, v)
+    }
+}

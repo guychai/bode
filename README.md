@@ -13,12 +13,11 @@ Node 26 (pinned in `mise.toml`).
 
 ## Status
 
-Pre-alpha. The engine passes **40,599 / 42,070 (96.5%)** of test262 (built-ins, language,
-annexB; 6,999 skipped by feature, e.g. Intl, Temporal, Atomics). Implemented: the ES2025
-language including modules, top-level await, generators and async, except `with`,
-direct-eval scoping and tagged templates; and the standard built-ins, including Proxy,
-Reflect, BigInt, typed arrays, iterator helpers, Promise, a from-scratch RegExp engine and
-Unicode case mapping and normalization. Not yet: the Node.js runtime.
+Pre-alpha. The engine passes **42,064 / 42,070 (99.99%)** of the test262 tests it runs
+(built-ins, language, annexB). Another 6,999 are skipped by feature: Intl, Temporal, Atomics,
+cross-realm tests and a few proposals. Implemented: the ES2025 language, including modules,
+direct eval, `with` and Annex B, and the standard built-ins, including a from-scratch RegExp
+engine and Unicode case mapping and normalization. Not yet: the Node.js runtime.
 
 ## Build
 

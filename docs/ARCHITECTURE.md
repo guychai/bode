@@ -16,7 +16,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `ast.blood` | `enum N` node kinds; flat `Ast { nodes, lists, funcs, classes, pool }` with `List {start,len}` |
 | `parser.blood` | `parse_program(src, is_module, force_strict) -> Ast`, including early errors |
 | `bytecode.blood` | `enum Op`, `FuncProto`, `Script` |
-| `compiler.blood` | AST to bytecode: scopes, captures, destructuring, finally lowering |
+| `compiler.blood` | AST to bytecode: scopes, captures, finally lowering |
+| `compile_destructure.blood` | Destructuring patterns (compiler and runtime halves) |
+| `compile_eval.blood` | Direct/indirect eval, global declaration instantiation, tagged templates |
+| `scope_dynamic.blood` | `with` and sloppy-eval scopes, name references, completion values, Annex B functions, mapped arguments |
+| `parse_early.blood` | Early errors about redeclared names |
 | `value.blood` | `Value`, `PropKey`, `Prop`, `Kind`, `Obj`, the `Io` service bundle |
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
@@ -78,6 +82,19 @@ function that can run JS has the signature `needs { Io } fails { Throw }`. Creat
   registers. Top-level `var`/`function` declarations become properties of the global object.
   Top-level `let`/`const` go in `vm.global_lex`.
 - Arrows capture `this`/`new_target` in the closure when created.
+- **Direct eval:** a function containing a direct eval (its own or nested) keeps every binding in
+  an Env. Each call site records a snapshot of the compile-time scope chain (`EvalSite`); the
+  eval code is compiled against it and runs as an arrow-like closure over the caller's env.
+- **Dynamic scopes** (`Scope.dyn`): `with` objects and the `var`s added by sloppy eval are 2-slot
+  Envs `[object, is_with]`. A name reference that crosses one compiles to `DynProbe` per scope,
+  then `DynGet`/`DynSet`/`DynCallee`/`DynDelete`, then the static access as the fallback.
+- **Completion values** (scripts and eval only) are kept in the register `FnState.cv`.
+- **Global declarations:** `GlobalCheck` runs all conflict checks before `GlobalVars` creates
+  anything.
+- **Mapped arguments** (`Kind.MappedArgs`) alias the parameters' Env slots. `mapped_sync` refreshes
+  a property before it is read; defining or deleting it updates or drops the alias.
+- **Handler height:** an exception handler truncates the operand stack to its height at `TryStart`.
+  Use `TryStartBelow` when the value on top is consumed inside the protected code.
 
 ## Built-ins
 

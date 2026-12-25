@@ -1,0 +1,454 @@
+/// Eval and script-level declaration instantiation, plus tagged-template sites.
+///
+/// Direct eval: every `eval(...)` call site records a snapshot of the compile-time scope chain
+/// (`EvalSite`). A function containing a direct eval keeps all its bindings in environment
+/// objects (see `Compiler.declare`), so eval code compiled later against that snapshot resolves
+/// the caller's names statically to (hops, slot). Eval code runs as an arrow-like closure over
+/// the caller's current environment, which gives it `this`, `new.target` and the home object.
+namespace bode
+
+pub struct EvalSite {
+    scopes: Vec<Scope>
+    /// Kind of the function providing `this`/`super`/`arguments`.
+    this_kind: u8
+    /// No enclosing non-arrow function: `new.target` is an error.
+    at_top: bool
+    strict: bool
+}
+
+/// Names declared by a script or sloppy eval at global level.
+pub struct GlobalDecls {
+    lex: Vec<u32> = []
+    lex_const: Vec<bool> = []
+    vars: Vec<u32> = []
+    funcs: Vec<u32> = []
+    /// Annex B block functions: declared only when that causes no conflict.
+    annexb: Vec<u32> = []
+    is_eval: bool = false
+}
+
+/// cooked == NONE for quasis with invalid escapes.
+pub struct TemplateSite {
+    cooked: Vec<u32>
+    raw: Vec<u32>
+}
+
+/// Side tables addressed by bytecode operands. The compiler fills one with indices relative to
+/// `*_base`; `Vm.lang` accumulates them.
+pub struct LangTables {
+    sites: Vec<EvalSite> = []
+    decls: Vec<GlobalDecls> = []
+    templates: Vec<TemplateSite> = []
+    /// Mapped arguments: environment slot per parameter index (NONE when shadowed).
+    arg_maps: Vec<Vec<u32>> = []
+    site_base: u32 = 0
+    decl_base: u32 = 0
+    template_base: u32 = 0
+    arg_map_base: u32 = 0
+}
+
+/// Empty tables continuing the VM's numbering.
+pub fn Vm.next_lang_tables(vm: Vm) -> LangTables {
+    LangTables {
+        site_base: vm.lang.sites.len().to_u32(), decl_base: vm.lang.decls.len().to_u32(),
+        template_base: vm.lang.templates.len().to_u32(), arg_map_base: vm.lang.arg_maps.len().to_u32(),
+    }
+}
+
+pub fn Vm.add_lang_tables(mut vm: Vm, move t: LangTables) {
+    let LangTables { sites, decls, templates, arg_maps, .. } = move t
+    for x in move sites { vm.lang.sites.push(x) }
+    for x in move decls { vm.lang.decls.push(x) }
+    for x in move templates { vm.lang.templates.push(x) }
+    for x in move arg_maps { vm.lang.arg_maps.push(x) }
+}
+
+// ---------------------------------------------------------------- compiler: eval call sites
+
+/// `eval(...)` with a (possibly parenthesized) identifier callee.
+pub fn Compiler.is_eval_call(c: Compiler, n: u32) -> bool {
+    match c.node(n) {
+        .Call { callee, optional, .. } => {
+            if optional { return false }
+            match c.node(c.unparen(callee)) {
+                .Ident(id) => c.atom(id) == c.atom(KW_EVAL),
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Is there a direct eval in the given nodes, not counting nested functions? (Arrow functions
+/// have their own variable environment too.)
+pub fn Compiler.nodes_have_eval(c: Compiler, move work: Vec<u32>) -> bool {
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        if c.is_eval_call(n) { return true }
+        match c.node(n) {
+            .Func(_) | .FuncDecl(_) => {},
+            .Class(ci) | .ClassDecl(ci) => c.push_class_nodes(ci, mut work),
+            _ => c.children(n, mut work),
+        }
+    }
+    false
+}
+
+pub fn Compiler.params_have_eval(c: Compiler, fi: u32) -> bool {
+    let work: Vec<u32> = []
+    c.push_list(c.ast.funcs[fi.to_u64()].params, mut work)
+    c.nodes_have_eval(move work)
+}
+
+pub fn Compiler.body_has_eval(c: Compiler, fi: u32) -> bool {
+    let work: Vec<u32> = []
+    c.push_list(c.ast.funcs[fi.to_u64()].body, mut work)
+    work.push(c.ast.funcs[fi.to_u64()].expr_body)
+    c.nodes_have_eval(move work)
+}
+
+/// Parameter list with expressions (defaults or computed keys): the body gets its own variable
+/// environment.
+pub fn Compiler.params_have_exprs(c: Compiler, fi: u32) -> bool {
+    let work: Vec<u32> = []
+    c.push_list(c.ast.funcs[fi.to_u64()].params, mut work)
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        match c.node(n) {
+            .Assign { .. } => return true,
+            .Prop { computed, value, .. } => { if computed { return true }; work.push(value) },
+            .Array(l) | .Object(l) => c.push_list(l, mut work),
+            .Spread(t) => work.push(t),
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Records the scope chain at the current point; returns the site id.
+pub fn Compiler.eval_site(mut c: Compiler) -> u32 {
+    let at_top = c.at_script_top()
+    let site = EvalSite { scopes: c.scopes.clone(), this_kind: c.this_fn_kind(), at_top, strict: c.fns[c.f()].strict }
+    c.lang.sites.push(site)
+    c.lang.site_base + (c.lang.sites.len() - 1).to_u32()
+}
+
+/// No enclosing non-arrow function.
+pub fn Compiler.at_script_top(c: Compiler) -> bool {
+    let n = c.fns.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if !c.fns[i].is_arrow { return c.fns[i].is_script_top || (i == 0 && c.ast.is_module) }
+    }
+    true
+}
+
+/// Arguments and call op of a direct eval; the callee and this are already on the stack.
+pub fn Compiler.compile_eval_args(mut c: Compiler, args: List) fails { SyntaxError } {
+    if c.has_spread(args) {
+        c.compile_args_array(args)?
+        let site = c.eval_site()
+        let _ = c.emit(Op.DirectEvalSpread(site))
+    } else {
+        for i in 0..args.len { c.compile_expr(c.item(args, i))? }
+        let site = c.eval_site()
+        let _ = c.emit(Op.DirectEval { argc: args.len, site })
+    }
+}
+
+// ---------------------------------------------------------------- compiler: tagged templates
+
+pub fn Compiler.compile_tagged_template(mut c: Compiler, tag: u32, quasi: u32) fails { SyntaxError } {
+    c.compile_callee(tag)?
+    let N.Template { quasis, exprs } = c.node(quasi) else { fail c.err(quasi, "invalid template") }
+    let cooked: Vec<u32> = []
+    let raw: Vec<u32> = []
+    for i in 0..quasis.len {
+        let N.TemplateElem { cooked: ck, raw: rw } = c.node(c.item(quasis, i)) else { continue }
+        cooked.push(if ck == NONE { NONE } else { c.atom(ck) })
+        raw.push(c.atom(rw))
+    }
+    c.lang.templates.push(TemplateSite { cooked, raw })
+    let _ = c.emit(Op.TemplateObject(c.lang.template_base + (c.lang.templates.len() - 1).to_u32()))
+    for i in 0..exprs.len { c.compile_expr(c.item(exprs, i))? }
+    let _ = c.emit(Op.Call(exprs.len + 1))
+}
+
+/// GetTemplateObject
+pub fn Vm.template_object(mut vm: Vm, id: u32) -> Value needs { Io } fails { Throw } {
+    if vm.templates.lookup(id) is .Some(o) { return .Obj(o) }
+    let cooked: Vec<Value> = []
+    let raw: Vec<Value> = []
+    for a in vm.lang.templates[id.to_u64()].cooked { cooked.push(if a == NONE { Value.Undef } else { Value.Str(a) }) }
+    for a in vm.lang.templates[id.to_u64()].raw { raw.push(.Str(a)) }
+    let t = vm.new_array(move cooked)
+    vm.handles.push(.Obj(t))
+    let r = vm.new_array(move raw)
+    let _ = vm.define_own(t, .Atom(A_RAW), data_desc(.Obj(r), 0))?
+    vm.freeze_array(r)?
+    vm.freeze_array(t)?
+    vm.handles.truncate(vm.handles.len() - 1)
+    vm.templates.insert(id, t)
+    .Obj(t)
+}
+
+priv fn Vm.freeze_array(mut vm: Vm, a: u32) needs { Io } fails { Throw } {
+    for k in vm.own_keys(a) {
+        let d = Desc { configurable: false, has_configurable: true, writable: false, has_writable: true }
+        let _ = vm.define_own(a, k, d)?
+    }
+    vm.objs[a.to_u64()].extensible = false
+}
+
+// ---------------------------------------------------------------- compiler: eval bodies
+
+/// Compiles eval code against the scope chain of `site`. The result is the proto of an
+/// arrow-like function to run over the caller's environment.
+pub fn Compiler.compile_eval_top(mut c: Compiler, move site: EvalSite) -> u32 fails { SyntaxError } {
+    let EvalSite { scopes, this_kind, at_top, .. } = move site
+    let top = c.ast.top
+    let idx = c.protos.len().to_u32()
+    c.protos.push(placeholder_proto())
+    // stand-in for the enclosing function
+    c.new_fn(top, idx)
+    c.fns[0].kind = this_kind
+    c.fns[0].is_script_top = at_top
+    let outer = scopes
+    for i in 0..outer.len() { outer[i].fn_index = 0 }
+    c.scopes = outer
+    c.new_fn(top, idx)
+    let fi = c.f()
+    c.fns[fi].is_arrow = true
+    c.fns[fi].kind = FK_ARROW
+    let strict = c.fns[fi].strict
+    c.cv_enable()
+    c.push_scope(true)
+    let si = c.scopes.len() - 1
+    c.scopes[si].is_var = strict
+    let body = c.ast.funcs[top.to_u64()].body
+    let vars: Vec<u32> = []
+    c.collect_var_names(body, mut vars)
+    let decls = GlobalDecls { is_eval: true }
+    if strict {
+        for v in vars { let _ = c.declare(v, BK_VAR) }
+        let funcs: Vec<u32> = []
+        c.declare_lexical(body, mut funcs)
+        c.enter_scope_runtime()
+        c.hoist_functions(funcs)?
+    } else {
+        // functions: the last declaration of each name wins
+        let funcs: Vec<u32> = []
+        let fnames: Vec<u32> = []
+        for k in 0..body.len {
+            let s = c.labelled_fn(c.item(body, body.len - 1 - k))
+            if s == NONE { continue }
+            let N.FuncDecl(nfi) = c.node(s) else { continue }
+            let nm = c.atom(c.ast.funcs[nfi.to_u64()].name)
+            if fnames.contains(nm) { continue }
+            fnames.push(nm)
+            funcs.push(s)
+        }
+        for nm in fnames { if c.var_target(nm) is .Conflict { fail c.err(NONE, "Identifier has already been declared") } }
+        for nm in vars { if c.var_target(nm) is .Conflict { fail c.err(NONE, "Identifier has already been declared") } }
+        for s in c.annexb_functions(body) {
+            let nm = c.fn_decl_name(s)
+            let t = c.var_target(nm)
+            if t is .Conflict { continue }
+            let _ = c.annexb.insert(s)
+            if t is .Global { decls.annexb.push(nm) } else { vars.push(nm) }
+        }
+        let is_global = false
+        for nm in fnames { if c.var_target(nm) is .Global { is_global = true; decls.funcs.push(nm) } }
+        for nm in vars { if c.var_target(nm) is .Global { is_global = true; decls.vars.push(nm) } }
+        if decls.annexb.len() > 0 { is_global = true }
+        for i in 0..body.len {
+            let s = c.item(body, i)
+            if !(c.node(s) is .FuncDecl(_)) { let none: Vec<u32> = []; c.declare_lexical_stmt(s, mut none) }
+        }
+        c.enter_scope_runtime()
+        let did = c.lang.decl_base + c.lang.decls.len().to_u32()
+        if is_global {
+            c.lang.decls.push(decls)
+            let _ = c.emit(Op.GlobalCheck(did))
+        }
+        for s in funcs {
+            let N.FuncDecl(nfi) = c.node(s) else { continue }
+            let nm = c.fn_decl_name(s)
+            let p = c.compile_function(nfi)?
+            let _ = c.emit(Op.MakeClosure(p))
+            match c.var_target(nm) {
+                .Global => { let _ = c.emit(Op.DeclareEvalFunc(nm)) },
+                _ => c.emit_var_store(nm),
+            }
+        }
+        if is_global { let _ = c.emit(Op.GlobalVars(did)) }
+        for nm in vars {
+            if c.var_target(nm) is .Object { hops } { let _ = c.emit(Op.EvalVarDecl { hops, name: nm }) }
+        }
+    }
+    for i in 0..body.len { c.compile_stmt(c.item(body, i))? }
+    let _ = c.emit(Op.GetLocal(c.fns[fi].cv))
+    let _ = c.emit(Op.Return)
+    c.finish_fn(top, idx, false)
+    idx
+}
+
+// ---------------------------------------------------------------- runtime: declarations
+
+priv fn Vm.global_conflict(mut vm: Vm, a: u32) -> Throw {
+    vm.throw_syntax("Identifier '${vm.str_to_utf8(a)}' has already been declared")
+}
+
+/// CanDeclareGlobalFunction
+priv fn Vm.can_declare_global_fn(mut vm: Vm, a: u32) -> bool needs { Io } fails { Throw } {
+    let g = vm.global
+    let d = vm.get_own_property(g, vm.key_of_atom(a))?
+    match d {
+        .None => vm.objs[g.to_u64()].extensible,
+        .Some(e) => e.configurable || (!e.is_accessor() && e.writable && e.enumerable),
+    }
+}
+
+priv fn Vm.can_declare_global_var(mut vm: Vm, a: u32) -> bool needs { Io } fails { Throw } {
+    let g = vm.global
+    vm.has_own(g, vm.key_of_atom(a))? || vm.objs[g.to_u64()].extensible
+}
+
+/// GlobalCheck: the checks of Global/EvalDeclarationInstantiation, then the lexical bindings.
+pub fn Vm.op_global_check(mut vm: Vm, id: u32) needs { Io } fails { Throw } {
+    let d = vm.lang.decls[id.to_u64()].clone()
+    let g = vm.global
+    for a in d.lex {
+        if vm.global_lex_names.contains(a) { fail vm.global_conflict(a) }
+        if vm.get_own_property(g, vm.key_of_atom(a))? is .Some(e) {
+            if !e.configurable { fail vm.global_conflict(a) }
+        }
+    }
+    for a in d.funcs { if vm.global_lex_names.contains(a) { fail vm.global_conflict(a) } }
+    for a in d.vars { if vm.global_lex_names.contains(a) { fail vm.global_conflict(a) } }
+    for a in d.funcs {
+        if !vm.can_declare_global_fn(a)? { fail vm.throw_type("Cannot redefine global function '${vm.str_to_utf8(a)}'") }
+    }
+    for a in d.vars {
+        if d.funcs.contains(a) { continue }
+        if !vm.can_declare_global_var(a)? { fail vm.throw_type("Cannot define global variable '${vm.str_to_utf8(a)}'") }
+    }
+    for i in 0..d.lex.len() {
+        let slot = vm.global_lex.len().to_u32()
+        vm.global_lex.push(.Empty)
+        vm.global_lex_const.push(d.lex_const[i])
+        vm.global_lex_names.insert(d.lex[i], slot)
+    }
+}
+
+/// GlobalVars: CreateGlobalVarBinding for the var names.
+pub fn Vm.op_global_vars(mut vm: Vm, id: u32) needs { Io } fails { Throw } {
+    let d = vm.lang.decls[id.to_u64()].clone()
+    let flags: u8 = if d.is_eval { F_DEFAULT } else { F_WRITABLE | F_ENUMERABLE }
+    for a in d.annexb {
+        if vm.global_lex_names.contains(a) { continue }
+        vm.create_global_var(a, flags)?
+    }
+    for a in d.vars { vm.create_global_var(a, flags)? }
+}
+
+priv fn Vm.create_global_var(mut vm: Vm, a: u32, flags: u8) needs { Io } fails { Throw } {
+    let g = vm.global
+    let k = vm.key_of_atom(a)
+    if vm.has_own(g, k)? || !vm.objs[g.to_u64()].extensible { return }
+    let _ = vm.define_own(g, k, data_desc(.Undef, flags))?
+}
+
+/// CreateGlobalFunctionBinding: [f] -> []
+pub fn Vm.op_global_func(mut vm: Vm, a: u32, deletable: bool) needs { Io } fails { Throw } {
+    let f = vm.stack[vm.stack.len() - 1]
+    let k = vm.key_of_atom(a)
+    let g = vm.global
+    let full = match vm.get_own_property(g, k)? { .Some(d) => d.configurable, .None => true }
+    let desc = if full {
+        data_desc(f, if deletable { F_DEFAULT } else { F_WRITABLE | F_ENUMERABLE })
+    } else {
+        Desc { value: f, has_value: true }
+    }
+    if !vm.define_own(g, k, desc)? { fail vm.throw_type("Cannot redefine global function '${vm.str_to_utf8(a)}'") }
+    let _ = vm.set(g, k, f)?
+    vm.stack.truncate(vm.stack.len() - 1)
+}
+
+/// AnnexBSetGlobal: [v] -> []; skipped when a global lexical binding prevented hoisting.
+pub fn Vm.op_annexb_set_global(mut vm: Vm, a: u32) needs { Io } fails { Throw } {
+    let v = vm.stack[vm.stack.len() - 1]
+    if !vm.global_lex_names.contains(a) {
+        let g = vm.global
+        let _ = vm.set(g, vm.key_of_atom(a), v)?
+    }
+    vm.stack.truncate(vm.stack.len() - 1)
+}
+
+/// DeleteGlobalName: `delete x` for an identifier resolved to the global environment.
+pub fn Vm.op_delete_global(mut vm: Vm, a: u32) needs { Io } fails { Throw } {
+    let r = false
+    if !vm.global_lex_names.contains(a) {
+        let g = vm.global
+        r = vm.delete_prop(g, vm.key_of_atom(a))?
+    }
+    vm.stack.push(.Bool(r))
+}
+
+// ---------------------------------------------------------------- runtime: eval
+
+/// Compiles eval source for `site`; returns the proto index.
+priv fn Vm.compile_eval_source(mut vm: Vm, s: u32, move site: EvalSite) -> u32 fails { Throw } {
+    let bytes = wtf8_of(vm.strs[s.to_u64()].units.view_of())
+    let strict = site.strict
+    let in_field = site.this_kind == FK_CLASS_FIELD_INIT
+    let ast = try { parse_eval(bytes.clone(), strict, in_field)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: move bytes, name: "eval" })
+    vm.note_script_referrer(script)
+    let c = new_compiler(mut vm, move ast, script)
+    let r = try { c.compile_eval_top(move site)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    vm.finish_compiler(move c, r)
+}
+
+/// Direct eval: [callee this args..] with `argc` arguments. Calls of anything but %eval% are
+/// ordinary calls.
+pub fn Vm.op_direct_eval(mut vm: Vm, fi: u64, argc: u64, site: u32) needs { Io } fails { Throw } {
+    let base = vm.stack.len() - argc - 2
+    let ev = vm.intr[I_EVAL]
+    if ev == NONE || vm.stack[base].obj_id() != ev { return vm.call_op(base, argc, false, .Undef)? }
+    let x = if argc > 0 { vm.stack[base + 2] } else { Value.Undef }
+    let .Str(s) = x else {
+        vm.stack.truncate(base)
+        vm.stack.push(x)
+        return
+    }
+    let st = vm.lang.sites[site.to_u64()].clone()
+    let p = vm.compile_eval_source(s, move st)?
+    let kind = Kind.Closure {
+        proto: p, env: vm.frames[fi].env, this_val: vm.frames[fi].this_val, new_target: vm.frames[fi].new_target,
+        home: vm.frame_home(fi), fields: .Undef, is_class_ctor: false, derived: false,
+    }
+    let fo = vm.alloc(kind, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+    vm.stack.truncate(base)
+    vm.stack.push(.Obj(fo))
+    vm.stack.push(.Undef)
+    vm.call_op(base, 0, false, .Undef)?
+}
+
+/// Indirect eval: sloppy global code with its own lexical environment.
+pub fn Vm.indirect_eval(mut vm: Vm, s: u32) -> Value needs { Io } fails { Throw } {
+    let p = vm.compile_eval_source(s, EvalSite { scopes: [], this_kind: FK_NORMAL, at_top: true, strict: false })?
+    let kind = Kind.Closure {
+        proto: p, env: NONE, this_val: .Obj(vm.global), new_target: .Undef, home: .Undef, fields: .Undef,
+        is_class_ctor: false, derived: false,
+    }
+    let fo = vm.alloc(kind, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+    vm.call(.Obj(fo), .Undef, [])?
+}
