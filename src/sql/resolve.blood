@@ -1,0 +1,1459 @@
+/// Finds out what the names of a query mean, and writes out what is implied: views, CTEs, `*`, NATURAL and
+/// USING, aliases in ORDER BY.
+namespace bode.sql
+
+fn Gen.nc(g: Gen) -> u64 { g.ncs.len() - 1 }
+pub fn Gen.push_nc(mut g: Gen, src: u32, alias: u32, flags: u32, sel: u32) -> u64 {
+    g.nc_serial += 1
+    g.ncs.push(Nc { src, alias, flags, id: g.nc_serial, sel })
+    g.ncs.len() - 1
+}
+pub fn Gen.pop_nc(mut g: Gen) { g.ncs.truncate(g.ncs.len() - 1) }
+
+// ---------------------------------------------------------------- tables of a query
+
+/// Resolves a query and all that is combined with it. The levels of names in g.ncs are those around it.
+pub fn Gen.resolve_select(mut g: Gen, last: u32) needs { Sys } fails { SqlErr } {
+    if g.a.sels[last.to_u64()].resolved { return }
+    g.depth += 1
+    if g.depth > 200 { fail logic_err("Expression tree is too large (maximum depth ${g.c.limits[LIM_DEPTH]})") }
+    let pushed = g.with_push(last)
+    let chain = g.chain(last)
+    let n = chain.len()
+    let compound = n > 1 && !(g.a.sels[last.to_u64()].values)
+    for i in 0..n {
+        let s = chain[i]
+        g.a.sels[s.to_u64()].resolved = true
+        g.resolve_one(s, n > 1)?
+        if i > 0 {
+            let a = g.a.len(g.a.sels[chain[0].to_u64()].cols)
+            let b = g.a.len(g.a.sels[s.to_u64()].cols)
+            if a != b {
+                let q = g.a.sels[s.to_u64()]
+                if q.values { fail logic_err("all VALUES must have the same number of terms") }
+                fail logic_err("SELECTs to the left and right of ${compound_name(q.op)} do not have the same number of result columns")
+            }
+        }
+    }
+    if n > 1 && g.a.sels[last.to_u64()].order != 0 { g.compound_order(chain)? }
+    if pushed > 0 { g.withs.truncate(g.withs.len() - pushed) }
+    g.depth -= 1
+}
+/// The parts of a compound, the leftmost first.
+pub fn Gen.chain(g: Gen, last: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let s = last
+    while s != 0 { out.push(s); s = g.a.sels[s.to_u64()].prior }
+    out.reverse()
+    out
+}
+fn Gen.with_push(mut g: Gen, sel: u32) -> u64 {
+    let w = g.a.sels[sel.to_u64()].with_
+    if w == 0 { return 0 }
+    g.withs.push(w)
+    1
+}
+
+fn Gen.resolve_one(mut g: Gen, s: u32, compound: bool) needs { Sys } fails { SqlErr } {
+    let q = g.a.sels[s.to_u64()]
+    let outer = g.ncs.len()
+    if q.src == 0 { q.src = g.a.add_src(); g.a.sels[s.to_u64()].src = q.src }
+    // 1. the tables
+    let n = g.a.srcs[q.src.to_u64()].items.len()
+    for i in 0..n { g.resolve_source(s, q.src, i)? }
+    if n > 64 { fail logic_err("at most 64 tables in a join") }
+    // 2. NATURAL, USING and ON
+    g.join_terms(s)?
+    // 3. the result columns
+    g.expand_star(s)?
+    // 4. LIMIT cannot refer to anything
+    q = g.a.sels[s.to_u64()]
+    if q.limit != 0 { let _ = g.push_nc(0, 0, 0, 0); let keep = std.mem.replace(mut g.ncs, []); g.ncs = []; let r = try g.resolve_limits(q.limit, q.offset); g.ncs = move keep; g.pop_nc(); r? }
+    let k = g.push_nc(q.src, 0, NF_ALLOW_AGG | NF_ALLOW_WIN, s)
+    g.a.sels[s.to_u64()].nc = g.nc_serial
+    // arguments of table-valued functions
+    for i in 0..n {
+        let it = g.a.srcs[q.src.to_u64()].items[i]
+        if it.is_func && it.args != 0 {
+            let f = g.ncs[k].flags
+            g.ncs[k].flags = 0
+            for j in 0..g.a.len(it.args) { g.resolve(g.a.item(it.args, j).e)? }
+            g.ncs[k].flags = f
+        }
+    }
+    for i in 0..g.a.len(q.cols) { g.resolve(g.a.item(q.cols, i).e)?; g.one_value(g.a.item(q.cols, i).e, false)? }
+    let has_agg = (g.ncs[k].flags & NF_HAS_AGG) != 0
+    g.ncs[k].flags &= ~NF_ALLOW_AGG
+    g.ncs[k].alias = q.cols
+    g.ncs[k].flags |= NF_ALIAS
+    if q.having != 0 {
+        if q.group == 0 && !has_agg {
+            // HAVING without GROUP BY needs an aggregate somewhere
+            g.ncs[k].flags |= NF_ALLOW_AGG
+            g.resolve(q.having)?
+            if (g.ncs[k].flags & NF_HAS_AGG) == 0 { fail logic_err("HAVING clause on a non-aggregate query") }
+            has_agg = true
+            g.ncs[k].flags &= ~NF_ALLOW_AGG
+        } else { g.ncs[k].flags |= NF_ALLOW_AGG; g.resolve(q.having)?; g.ncs[k].flags &= ~NF_ALLOW_AGG }
+        if (g.ncs[k].flags & NF_HAS_AGG) != 0 { has_agg = true }
+    }
+    if q.where_ != 0 { let f = g.ncs[k].flags; g.ncs[k].flags &= ~NF_ALLOW_WIN; g.resolve(q.where_)?; g.ncs[k].flags = f }
+    // named windows are checked even if nothing uses them
+    if q.windows != 0 {
+        for i in 0..g.a.len(q.windows) {
+            let w = g.a.wins[g.a.item(q.windows, i).e.to_u64()]
+            let f = g.ncs[k].flags
+            g.ncs[k].flags &= ~NF_ALLOW_WIN
+            for l in [w.order, w.partition] { for j in 0..g.a.len(l) { g.resolve(g.a.item(l, j).e)? } }
+            g.ncs[k].flags = f
+        }
+    }
+    g.ncs[k].flags |= NF_ALLOW_AGG | NF_ALLOW_WIN
+    if q.order != 0 && !(compound) { g.resolve_order(s, q.order, false)? }
+    if q.group != 0 {
+        g.ncs[k].flags &= ~NF_ALLOW_WIN
+        g.resolve_order(s, q.group, true)?
+        for i in 0..g.a.len(q.group) { if g.has_agg(g.a.item(q.group, i).e, true) { fail logic_err("aggregate functions are not allowed in the GROUP BY clause") } }
+    }
+    if (g.ncs[k].flags & NF_HAS_AGG) != 0 { has_agg = true }
+    g.a.sels[s.to_u64()].aggregate = has_agg || q.group != 0
+    g.pop_nc()
+}
+fn Gen.resolve_limits(mut g: Gen, l: u32, o: u32) needs { Sys } fails { SqlErr } {
+    let _ = g.push_nc(0, 0, 0, 0)
+    g.resolve(l)?
+    if o != 0 { g.resolve(o)? }
+}
+/// An expression where one value is needed: a row of values is an error.
+pub fn Gen.one_value(g: Gen, e: u32, in_ok: bool) fails { SqlErr } {
+    let n = g.width(e)
+    if n != 1 {
+        if g.a.op(e) == .Select { fail logic_err("sub-select returns $n columns - expected 1") }
+        fail logic_err("row value misused")
+    }
+}
+/// How many values an expression has.
+pub fn Gen.width(g: Gen, e: u32) -> u64 {
+    if e == 0 { return 1 }
+    let x = g.a.e(e)
+    match x.op { .Vector => g.a.len(x.list), .Select => g.a.len(g.a.sels[x.sel.to_u64()].cols), _ => 1 }
+}
+
+/// Finds the CTE of this name: the WITH and its place there.
+fn Gen.find_cte(g: Gen, name: str) -> Option<(u32, u64)> {
+    let i = g.withs.len()
+    while i > 0 {
+        i -= 1
+        let w = g.withs[i]
+        for j in 0..g.a.withs[w.to_u64()].ctes.len() { if eq_name(g.a.strs[g.a.withs[w.to_u64()].ctes[j].name.to_u64()], name) { return .Some((i.to_u32(), j)) } }
+    }
+    .None
+}
+
+fn Gen.resolve_source(mut g: Gen, s: u32, src: u32, i: u64) needs { Sys } fails { SqlErr } {
+    let q = src.to_u64()
+    if g.a.srcs[q].items[i].cur < 0 { g.a.srcs[q].items[i].cur = g.cursor() }
+    let it = g.a.srcs[q].items[i]
+    if it.tab.some() && it.sel == 0 { return }
+    if it.sel == 0 && it.db == 0 && it.name != 0 {
+        let name = g.a.text(it.name)
+        if g.find_cte(name) is .Some((level, j)) { g.use_cte(src, i, level, j)?; return }
+    }
+    if it.sel == 0 && it.name != 0 {
+        let name = g.a.text(it.name)
+        let db = g.opt(it.db)
+        // a trigger or view of the schema sees its own database first
+        let r = TabRef {}
+        if it.tab.no > 0 && db is .None { let h = it.tab.no - 1; let t = g.c.dbs[h.to_u64()].table(name); if t >= 0 { r = TabRef { db: h, no: t.to_u32() } } }
+        if !r.some() { r = g.locate(name, db, false)? }
+        let kind = g.table_kind(r)
+        if kind == 'v' {
+            g.a.srcs[q].items[i].tab = r
+            g.use_view(src, i, r)?
+        } else {
+            if it.is_func && kind != 'x' { fail logic_err("'$name' is not a function") }
+            if kind == 'x' { g.connect_table(r)? ; if g.from_schema > 0 && g.c.flag(CF_UNTRUSTED_SCHEMA) && !g.vtab_safe(r) { fail logic_err("unsafe use of virtual table \"$name\"") } }
+            g.a.srcs[q].items[i].tab = r
+            if it.is_func { g.func_args(s, src, i)? }
+        }
+        if it.indexed_by != 0 && kind != 'v' { }
+        return
+    }
+    // a subquery: it sees the names around this query, but not its neighbours
+    let refs = g.outer_refs()
+    let agg_flags: Vec<u32> = [n.flags for n in g.ncs]
+    if g.ncs.len() > 0 { let k = g.nc(); g.ncs[k].flags &= ~(NF_ALLOW_AGG | NF_ALLOW_WIN) }
+    let withs = g.withs.len()
+    let c0 = std.mem.replace(mut g.auth_by, g.auth_by.clone())
+    g.resolve_select(it.sel)?
+    g.auth_by = move c0
+    if g.ncs.len() > 0 { let k = g.nc(); g.ncs[k].flags |= agg_flags[k] & (NF_ALLOW_AGG | NF_ALLOW_WIN) }
+    g.a.srcs[q].items[i].correlated = g.outer_refs() != refs
+    if !it.tab.some() || g.table_kind(it.tab) == 'v' { let t = g.table_of(it.sel, "", [])?; g.a.srcs[q].items[i].tab = g.add_eph(move t) }
+}
+fn Gen.outer_refs(g: Gen) -> u32 { let n: u32 = 0; for k in g.ncs { n += k.refs }; n }
+pub fn Gen.table_kind(g: Gen, r: TabRef) -> u8 { if r.db == DB_EPHEMERAL { 'e' } else { g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].kind } }
+
+/// Parameters of a table-valued function: conditions on its hidden columns.
+fn Gen.func_args(mut g: Gen, s: u32, src: u32, i: u64) needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[src.to_u64()].items[i]
+    let t = g.table(it.tab)
+    let hidden: Vec<i32> = []
+    for k in 0..t.cols.len() { if t.cols[k].hidden { hidden.push(k.to_i32()) } }
+    let n = g.a.len(it.args)
+    if n > hidden.len() { fail logic_err("too many arguments on ${t.name}() - max ${hidden.len()}") }
+}
+/// The conditions `hidden column = argument`, made once the arguments are resolved.
+fn Gen.func_terms(mut g: Gen, it: SrcItem) -> u32 {
+    let out: u32 = 0
+    if !it.is_func || it.args == 0 { return 0 }
+    let hidden: Vec<i32> = []
+    for k in 0..g.n_cols(it.tab) { if g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].cols[k].hidden { hidden.push(k.to_i32()) } }
+    for j in 0..g.a.len(it.args) {
+        let l = g.a.add(Expr { op: .Col, tab: it.cur, col: hidden[j], of: it.tab, s: 0 })
+        let r = g.a.add(Expr { op: .UPlus, l: g.a.item(it.args, j).e })
+        let e = g.a.add(Expr { op: .Eq, l, r, join: it.cur, flags: if (it.jt & (JT_LEFT | JT_RIGHT | JT_LTORJ)) != 0 { EF_OUTER_ON } else { EF_INNER_ON } })
+        out = g.a.both(out, e)
+    }
+    out
+}
+
+fn Gen.use_view(mut g: Gen, src: u32, i: u64, r: TabRef) needs { Sys } fails { SqlErr } {
+    let d = r.db.to_u64()
+    let k = r.no.to_u64()
+    let name = g.c.dbs[d].tabs[k].name.clone()
+    if g.c.dbs[d].tabs[k].busy { fail logic_err("view $name is circularly defined") }
+    let sql = g.c.dbs[d].tabs[k].sql.clone()
+    let p = Parser.on(sql, std.mem.replace(mut g.a, Ast {}))?
+    p.schema = true
+    let st = p.statement()?
+    g.a = move p.a
+    let sel: u32 = 0
+    if st is .CreateView(v) { sel = v.sel }
+    g.fix_db(sel, d.to_u32())
+    let names = g.c.dbs[d].tabs[k].view_cols.clone()
+    g.c.dbs[d].tabs[k].busy = true
+    g.a.srcs[src.to_u64()].items[i].sel = sel
+    // the query of a view knows nothing of what is around it
+    let ncs = std.mem.replace(mut g.ncs, [])
+    let withs = std.mem.replace(mut g.withs, [])
+    let by = std.mem.replace(mut g.auth_by, name.clone())
+    let no_auth = g.no_read_auth
+    g.from_schema += 1
+    let res = try g.resolve_select(sel)
+    g.from_schema -= 1
+    g.auth_by = move by
+    g.ncs = move ncs
+    g.withs = move withs
+    g.c.dbs[d].tabs[k].busy = false
+    res?
+    let t = g.table_of(sel, name, names)?
+    t.kind = 'e'
+    g.a.srcs[src.to_u64()].items[i].tab = g.add_eph(move t)
+}
+/// Tables without a database in a view or trigger are those of its own database, if they are there.
+fn Gen.fix_db(mut g: Gen, sel: u32, db: u32) {
+    if db == 1 { return }
+    let s = sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        g.fix_src(q.src, db)
+        for i in 0..g.a.len(q.cols) { g.fix_expr(g.a.item(q.cols, i).e, db) }
+        for i in 0..g.a.len(q.group) { g.fix_expr(g.a.item(q.group, i).e, db) }
+        for i in 0..g.a.len(q.order) { g.fix_expr(g.a.item(q.order, i).e, db) }
+        for e in [q.where_, q.having, q.limit, q.offset] { g.fix_expr(e, db) }
+        if q.with_ != 0 { for k in 0..g.a.withs[q.with_.to_u64()].ctes.len() { g.fix_db(g.a.withs[q.with_.to_u64()].ctes[k].sel, db) } }
+        s = q.prior
+    }
+}
+pub fn Gen.fix_src(mut g: Gen, src: u32, db: u32) {
+    for i in 0..g.a.srcs[src.to_u64()].items.len() {
+        let it = g.a.srcs[src.to_u64()].items[i]
+        if it.sel != 0 { g.fix_db(it.sel, db) }
+        else if it.db == 0 && it.name != 0 && !it.is_func && g.c.dbs[db.to_u64()].table(g.a.strs[it.name.to_u64()]) >= 0 {
+            // a CTE of the same name comes first, so only note where to look
+            g.a.srcs[src.to_u64()].items[i].tab = TabRef { db: 0xFFFF, no: db + 1 }
+        }
+        g.fix_expr(it.on, db)
+        for k in 0..g.a.len(it.args) { g.fix_expr(g.a.item(it.args, k).e, db) }
+    }
+}
+pub fn Gen.fix_expr(mut g: Gen, e: u32, db: u32) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    g.fix_expr(x.l, db)
+    g.fix_expr(x.r, db)
+    g.fix_expr(x.filter, db)
+    for i in 0..g.a.len(x.list) { g.fix_expr(g.a.item(x.list, i).e, db) }
+    if x.sel != 0 { g.fix_db(x.sel, db) }
+}
+
+fn Gen.use_cte(mut g: Gen, src: u32, i: u64, level: u32, j: u64) needs { Sys } fails { SqlErr } {
+    let w = g.withs[level.to_u64()].to_u64()
+    let c = g.a.withs[w].ctes[j]
+    let name = g.a.text(c.name)
+    let q = src.to_u64()
+    if g.a.srcs[q].items[i].is_func { fail logic_err("'$name' is not a function") }
+    if c.busy == 1 { fail logic_err("circular reference: $name") }
+    if c.busy == 2 { fail logic_err("recursive reference in a subquery: $name") }
+    if c.busy == 3 { fail logic_err("multiple references to recursive table: $name") }
+    if c.busy == 4 { fail logic_err("multiple recursive references: $name") }
+    g.a.withs[w].ctes[j].uses += 1
+    // it sees the CTEs of its own WITH and those outside of it
+    let withs = g.withs.clone()
+    g.withs.truncate(level.to_u64() + 1)
+    let sel = g.a.copy_sel(c.sel)
+    g.a.srcs[q].items[i].sel = sel
+    g.a.srcs[q].items[i].cte = c.name
+    let last = g.a.sels[sel.to_u64()]
+    let names: Vec<str> = []
+    for k in 0..g.a.len(c.cols) { names.push(g.a.text(g.a.item(c.cols, k).name)) }
+    let refs = g.outer_refs()
+    let recursive = false
+    let by = std.mem.replace(mut g.auth_by, name.clone())
+    if last.prior != 0 && (last.op == SO_ALL || last.op == SO_UNION) && !last.values {
+        // the terms from the right that read the table itself
+        let chain = g.chain(sel)
+        let first = chain.len()
+        let cur = g.cursor()
+        let k = chain.len()
+        while k > 1 {
+            k -= 1
+            let t = g.a.sels[chain[k].to_u64()]
+            if t.op != SO_ALL && t.op != SO_UNION { break }
+            let hits: u64 = 0
+            for z in 0..g.a.srcs[t.src.to_u64()].items.len() {
+                let x = g.a.srcs[t.src.to_u64()].items[z]
+                if x.db == 0 && x.sel == 0 && x.name != 0 && eq_name(g.a.strs[x.name.to_u64()], name) && !g.shadowed(chain[k], name) {
+                    hits += 1
+                    if hits > 1 { fail logic_err("multiple references to recursive table: $name") }
+                    g.a.srcs[t.src.to_u64()].items[z].recursive = true
+                    g.a.srcs[t.src.to_u64()].items[z].cur = cur
+                }
+            }
+            if hits == 0 { break }
+            first = k
+        }
+        if first < chain.len() {
+            recursive = true
+            // the table's columns come from the part that is not recursive
+            let base = chain[first - 1]
+            let wp = g.with_push(sel)
+            g.a.withs[w].ctes[j].busy = 1
+            g.a.sels[chain[first].to_u64()].prior = 0
+            // ORDER BY of the whole is resolved at the end
+            g.resolve_select(base)?
+            g.a.sels[chain[first].to_u64()].prior = base
+            let t = g.table_of(base, name, names)?
+            g.fix_affinity(mut t, base)
+            let r = g.add_eph(move t)
+            for f in first..chain.len() {
+                let ts = g.a.sels[chain[f].to_u64()].src.to_u64()
+                for z in 0..g.a.srcs[ts].items.len() { if g.a.srcs[ts].items[z].recursive { g.a.srcs[ts].items[z].tab = r } }
+            }
+            g.a.withs[w].ctes[j].busy = 2
+            g.a.sels[sel.to_u64()].recursive = true
+            g.a.sels[sel.to_u64()].resolved = false
+            for f in first..chain.len() {
+                let s = chain[f]
+                g.a.sels[s.to_u64()].resolved = true
+                g.resolve_one(s, true)?
+                let na = g.a.len(g.a.sels[base.to_u64()].cols)
+                let nb = g.a.len(g.a.sels[s.to_u64()].cols)
+                if na != nb { fail logic_err("SELECTs to the left and right of ${compound_name(g.a.sels[s.to_u64()].op)} do not have the same number of result columns") }
+            }
+            if g.a.sels[sel.to_u64()].order != 0 { g.compound_order(chain)? }
+            if wp > 0 { g.withs.truncate(g.withs.len() - wp) }
+            g.a.withs[w].ctes[j].busy = 0
+            g.a.srcs[q].items[i].tab = r
+            let _ = g.auth(AUTH_RECURSIVE, .None, .None, .None)?
+        }
+    }
+    if !recursive {
+        g.a.withs[w].ctes[j].busy = 1
+        let r = try g.resolve_select(sel)
+        g.a.withs[w].ctes[j].busy = 0
+        r?
+        let t = g.table_of(sel, name, names)?
+        g.a.srcs[q].items[i].tab = g.add_eph(move t)
+    }
+    g.auth_by = move by
+    g.withs = move withs
+    g.a.srcs[q].items[i].correlated = g.outer_refs() != refs
+}
+/// Whether a query has a WITH of its own that defines this name.
+fn Gen.shadowed(g: Gen, s: u32, name: str) -> bool {
+    let w = g.a.sels[s.to_u64()].with_
+    if w == 0 { return false }
+    for c in g.a.withs[w.to_u64()].ctes { if eq_name(g.a.strs[c.name.to_u64()], name) { return true } }
+    false
+}
+fn Gen.fix_affinity(mut g: Gen, mut t: Table, sel: u32) {}
+
+/// Describes the result of a query as a table.
+pub fn Gen.table_of(mut g: Gen, sel: u32, name: str, names: Vec<str>) -> Table fails { SqlErr } {
+    let first = g.chain(sel)[0]
+    let q = g.a.sels[first.to_u64()]
+    let n = g.a.len(q.cols)
+    if names.len() > 0 && names.len() != n {
+        fail logic_err("${if name == "" { "table" } else { "table $name" }} has $n values for ${names.len()} columns")
+    }
+    let t = Table { name: name.clone(), kind: 'e', rows: 200 }
+    let seen: Set<str> = Set.new()
+    for i in 0..n {
+        let it = g.a.item(q.cols, i)
+        let c = Column {}
+        if names.len() > 0 { c.name = names[i].clone() } else { c.name = g.item_name(it, i, true) }
+        // each name only once
+        let base = c.name.clone()
+        let k: u64 = 0
+        while seen.contains_str(lower_name(c.name)) { k += 1; c.name = "$base:$k" }
+        seen.insert(lower_name(c.name))
+        g.column_type(sel, i, mut c, true)
+        t.cols.push(move c)
+    }
+    t.sz = log_est(4 * (n * 4 + 1))
+    t
+}
+/// Affinity, collation and type of result column `i` of a query.
+fn Gen.column_type(mut g: Gen, sel: u32, i: u64, mut c: Column, sub: bool) {
+    let chain = g.chain(sel)
+    let e = g.a.item(g.a.sels[chain[0].to_u64()].cols, i).e
+    let aff = g.aff(e)
+    let kinds: u8 = 0
+    let k: u64 = 0
+    while aff <= AFF_NONE && k + 1 < chain.len() { kinds |= g.data_kind(e); k += 1; e = g.a.item(g.a.sels[chain[k].to_u64()].cols, i).e; aff = g.aff(e) }
+    if aff <= AFF_NONE { aff = AFF_NONE }
+    if aff >= AFF_TEXT && (k + 1 < chain.len() || k > 0) {
+        for j in k + 1..chain.len() { kinds |= g.data_kind(g.a.item(g.a.sels[chain[j].to_u64()].cols, i).e) }
+        if aff == AFF_TEXT && (kinds & 1) != 0 { aff = AFF_BLOB }
+        else if aff >= AFF_NUMERIC && (kinds & 2) != 0 { aff = AFF_BLOB }
+        if aff >= AFF_NUMERIC && g.a.op(e) == .Cast { aff = AFF_FLEXNUM }
+    }
+    c.aff = aff
+    if g.decl_type(sel, i) is .Some(d) { c.typ = d } else {
+        c.typ = if aff == AFF_NUMERIC || aff == AFF_FLEXNUM { "NUM" } else if aff == AFF_INTEGER { "INT" } else if aff == AFF_REAL { "REAL" } else if aff == AFF_TEXT { "TEXT" } else { "" }
+    }
+    let e0 = g.a.item(g.a.sels[chain[0].to_u64()].cols, i).e
+    let k2 = g.coll(e0)
+    if k2 >= 0 { c.coll = k2.to_u8(); c.has_coll = true }
+}
+/// What an expression can give: 1 numbers, 2 text, 4 blobs.
+fn Gen.data_kind(g: Gen, e: u32) -> u8 {
+    if e == 0 { return 0 }
+    let x = g.a.e(e)
+    match x.op {
+        .Collate | .UPlus | .IfNullRow => g.data_kind(x.l),
+        .Null => 0,
+        .Str => 2,
+        .Blob => 4,
+        .Concat => 6,
+        .Var | .AggFn | .Fn | .WinFn => 7,
+        .Col | .AggCol | .Select | .Cast | .Part | .Vector => { let a = g.aff(e); if a >= AFF_NUMERIC { 5 } else if a == AFF_TEXT { 6 } else { 7 } },
+        .Case => {
+            let r: u8 = 0
+            let n = g.a.len(x.list)
+            let i: u64 = 1
+            while i < n { r |= g.data_kind(g.a.item(x.list, i).e); i += 2 }
+            if (n & 1) != 0 { r |= g.data_kind(g.a.item(x.list, n - 1).e) }
+            r
+        },
+        _ => 1,
+    }
+}
+/// The name of a result column, if it is a column of a table or subquery.
+pub fn Gen.item_name(g: Gen, it: Item, i: u64, sub: bool) -> str {
+    if it.name != 0 && !it.span { return g.a.text(it.name) }
+    let e = it.e
+    while g.a.op(e) == .Collate { e = g.a.e(e).l }
+    let x = g.a.e(e)
+    if x.op == .Dot { while x.op == .Dot { x = g.a.e(x.r) } }
+    if x.op == .Col && x.of.some() { return g.col_name(x.of, x.col) }
+    if x.op == .Id { return g.a.text(x.s) }
+    if it.name != 0 { return g.a.text(it.name) }
+    "column${i + 1}"
+}
+
+// ---------------------------------------------------------------- joins and *
+
+fn Gen.mark_join(mut g: Gen, e: u32, cur: i32, outer: bool) {
+    if e == 0 { return }
+    let k = e.to_u64()
+    g.a.ex[k].flags |= if outer { EF_OUTER_ON } else { EF_INNER_ON }
+    g.a.ex[k].join = cur
+    let x = g.a.ex[k]
+    g.mark_join(x.l, cur, outer)
+    g.mark_join(x.r, cur, outer)
+    if x.sel == 0 { for i in 0..g.a.len(x.list) { g.mark_join(g.a.item(x.list, i).e, cur, outer) } }
+}
+fn Gen.col_expr(mut g: Gen, it: SrcItem, col: i32) -> u32 { g.a.add(Expr { op: .Col, tab: it.cur, col, of: it.tab, flags: if (it.jt & (JT_LEFT | JT_LTORJ)) != 0 { EF_CAN_NULL } else { 0 } }) }
+/// Marks a column of a table as used.
+fn Gen.use_col(mut g: Gen, src: u32, i: u64, col: i32) {
+    if col < 0 { return }
+    let t = g.a.srcs[src.to_u64()].items[i].tab
+    let bit = 1u64 << (if col > 63 { 63 } else { col }).to_u64()
+    if t.db != DB_EPHEMERAL { let k = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].cols[col.to_u64()].gen; if k != 0 { g.a.srcs[src.to_u64()].items[i].used = 0xFFFFFFFFFFFFFFFF; return } }
+    g.a.srcs[src.to_u64()].items[i].used |= bit
+}
+fn Gen.find_col(g: Gen, r: TabRef, name: str) -> i32 {
+    let i = r.no.to_u64()
+    if r.db == DB_EPHEMERAL { for k in 0..g.eph[i].cols.len() { if eq_name(g.eph[i].cols[k].name, name) { return k.to_i32() } }; return -1 }
+    for k in 0..g.c.dbs[r.db.to_u64()].tabs[i].cols.len() { if eq_name(g.c.dbs[r.db.to_u64()].tabs[i].cols[k].name, name) { return k.to_i32() } }
+    -1
+}
+fn Gen.col_hidden(g: Gen, r: TabRef, col: u64) -> bool { if r.db == DB_EPHEMERAL { false } else { g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].cols[col].hidden } }
+
+fn Gen.join_terms(mut g: Gen, s: u32) needs { Sys } fails { SqlErr } {
+    let src = g.a.sels[s.to_u64()].src
+    let q = src.to_u64()
+    let n = g.a.srcs[q].items.len()
+    let where_ = g.a.sels[s.to_u64()].where_
+    for i in 0..n {
+        let it = g.a.srcs[q].items[i]
+        if it.is_func { where_ = g.a.both(where_, g.func_terms(it)) }
+        if i == 0 { continue }
+        let outer = (it.jt & JT_OUTER) != 0
+        if (it.jt & JT_NATURAL) != 0 {
+            if it.on != 0 || it.using_ != 0 { fail logic_err("a NATURAL join may not have an ON or USING clause") }
+            let l: Vec<Item> = []
+            for k in 0..g.n_cols(it.tab) {
+                if g.col_hidden(it.tab, k) { continue }
+                let name = g.col_name(it.tab, k.to_i32())
+                let have = false
+                for j in 0..i { let t = g.a.srcs[q].items[j].tab; let c = g.find_col(t, name); if c >= 0 && !g.col_hidden(t, c.to_u64()) { have = true } }
+                if have { let id = g.a.str(name); l.push(Item { name: id }) }
+            }
+            if l.len() > 0 { it.using_ = g.a.list_of(l); g.a.srcs[q].items[i].using_ = it.using_ }
+        }
+        if it.using_ != 0 {
+            for k in 0..g.a.len(it.using_) {
+                let name = g.a.text(g.a.item(it.using_, k).name)
+                let rc = g.find_col(it.tab, name)
+                let found: Vec<(u64, i32)> = []
+                for j in 0..i { let c = g.find_col(g.a.srcs[q].items[j].tab, name); if c >= 0 { found.push((j, c)) } }
+                if rc < 0 || found.len() == 0 { fail logic_err("cannot join using column $name - column not present in both tables") }
+                let (lj, lc) = found[0]
+                let l = g.col_expr(g.a.srcs[q].items[lj], lc)
+                g.use_col(src, lj, lc)
+                if (g.a.srcs[q].items[0].jt & JT_LTORJ) != 0 {
+                    // after a RIGHT or FULL JOIN the value can come from any table to the left
+                    let parts: Vec<u32> = []
+                    for f in 0..found.len() {
+                        let (fj, fc) = found[f]
+                        let fi = g.a.srcs[q].items[fj]
+                        if f > 0 && (fi.using_ == 0 || !g.in_using(fi.using_, name)) { fail logic_err("ambiguous reference to $name in USING()") }
+                        g.use_col(src, fj, fc)
+                        parts.push(g.col_expr(fi, fc))
+                    }
+                    if parts.len() > 1 { l = g.coalesce(parts) }
+                }
+                let r = g.col_expr(it, rc)
+                g.use_col(src, i, rc)
+                let e = g.a.bin(.Eq, l, r)
+                g.mark_join(e, it.cur, outer)
+                where_ = g.a.both(where_, e)
+            }
+        } else if it.on != 0 {
+            g.mark_join(it.on, it.cur, outer)
+            where_ = g.a.both(where_, it.on)
+            g.a.srcs[q].items[i].on = 0
+        }
+    }
+    g.a.sels[s.to_u64()].where_ = where_
+}
+fn Gen.coalesce(mut g: Gen, parts: Vec<u32>) -> u32 {
+    let l: Vec<Item> = [Item { e: x } for x in parts]
+    let list = g.a.list_of(l)
+    let s = g.a.str("coalesce")
+    g.a.add(Expr { op: .Fn, s, list, flags: EF_CAN_NULL })
+}
+fn Gen.in_using(g: Gen, list: u32, name: str) -> bool {
+    for k in 0..g.a.len(list) { if eq_name(g.a.strs[g.a.item(list, k).name.to_u64()], name) { return true } }
+    false
+}
+/// The name by which a term of FROM is known.
+fn Gen.src_name(g: Gen, it: SrcItem) -> str {
+    if it.alias != 0 { return g.a.text(it.alias) }
+    if it.name != 0 { return g.a.text(it.name) }
+    ""
+}
+
+fn Gen.expand_star(mut g: Gen, s: u32) needs { Sys } fails { SqlErr } {
+    let q = g.a.sels[s.to_u64()]
+    let any = false
+    for i in 0..g.a.len(q.cols) { if g.a.op(g.a.item(q.cols, i).e) == .Star { any = true } }
+    if !any { return }
+    let out: Vec<Item> = []
+    let src = q.src.to_u64()
+    for i in 0..g.a.len(q.cols) {
+        let it = g.a.item(q.cols, i)
+        let x = g.a.e(it.e)
+        if x.op != .Star { out.push(it); continue }
+        let of: str = if x.l != 0 { g.a.text(g.a.e(x.l).s) } else { "" }
+        let seen = false
+        let n = g.a.srcs[src].items.len()
+        for j in 0..n {
+            let t = g.a.srcs[src].items[j]
+            let name = g.src_name(t)
+            if t.nested && t.sel != 0 && x.l != 0 {
+                // the columns of one table inside of the parentheses
+                g.nested_star(t, j, q.src, of, mut out, mut seen)
+                continue
+            }
+            if x.l != 0 && !eq_name(of, name) { continue }
+            seen = true
+            for k in 0..g.n_cols(t.tab) {
+                if g.col_hidden(t.tab, k) { continue }
+                let cn = g.col_name(t.tab, k.to_i32())
+                if x.l == 0 && j > 0 && t.using_ != 0 && g.in_using(t.using_, cn) { continue }
+                let e: u32 = 0
+                // with USING and a RIGHT JOIN `*` has the coalesced value
+                if x.l == 0 && (t.jt & JT_LTORJ) != 0 {
+                    let parts: Vec<u32> = [g.col_expr(t, k.to_i32())]
+                    for m in j + 1..n { let o = g.a.srcs[src].items[m]; if o.using_ != 0 && g.in_using(o.using_, cn) { let c = g.find_col(o.tab, cn); if c >= 0 { parts.push(g.col_expr(o, c)); g.use_col(q.src, m, c) } } }
+                    if parts.len() > 1 { e = g.coalesce(parts) } else { e = parts[0] }
+                } else { e = g.col_expr(t, k.to_i32()) }
+                g.use_col(q.src, j, k.to_i32())
+                let id = g.a.str(cn.clone())
+                let item = Item { e, name: id, span: true, from_table: true }
+                if g.a.op(e) != .Col { item.span = false }
+                if g.c.flag(CF_FULL_NAMES) && g.ncs.len() == 0 { let fid = g.a.str(if n > 1 || true { "$name.$cn" } else { cn.clone() }); item.name = fid; item.span = false }
+                out.push(item)
+            }
+        }
+        if !seen { fail logic_err(if x.l != 0 { "no such table: $of" } else { "no tables specified" }) }
+        if out.len().to_i64() > g.c.limits[LIM_COLUMN] { fail logic_err("too many columns in result set") }
+    }
+    if out.len().to_i64() > g.c.limits[LIM_COLUMN] { fail logic_err("too many columns in result set") }
+    g.a.sels[s.to_u64()].cols = g.a.list_of(out)
+}
+/// The table a result column of the join in parentheses comes from: term `i` of its FROM, and the column there.
+fn Gen.origin(g: Gen, t: SrcItem, k: u64) -> str {
+    let e = g.a.item(g.a.sels[t.sel.to_u64()].cols, k).e
+    let x = g.a.e(e)
+    if x.op != .Col { return "" }
+    let src = g.a.sels[t.sel.to_u64()].src.to_u64()
+    for it in g.a.srcs[src].items { if it.cur == x.tab { if it.nested { return g.origin(it, x.col.to_u64()) }; return g.src_name(it) } }
+    ""
+}
+fn Gen.nested_star(mut g: Gen, t: SrcItem, j: u64, src: u32, of: str, mut out: Vec<Item>, mut seen: bool) {
+    for k in 0..g.n_cols(t.tab) {
+        if !eq_name(g.origin(t, k), of) { continue }
+        seen = true
+        let e = g.col_expr(t, k.to_i32())
+        g.use_col(src, j, k.to_i32())
+        let it0 = g.a.item(g.a.sels[t.sel.to_u64()].cols, k)
+        let id = g.a.str(g.item_name(it0, k, true))
+        out.push(Item { e, name: id, span: false })
+    }
+}
+
+// ---------------------------------------------------------------- ORDER BY and GROUP BY
+
+fn ordinal(n: u64) -> str {
+    let t = n % 10
+    let s = if n % 100 / 10 == 1 { "th" } else if t == 1 { "st" } else if t == 2 { "nd" } else if t == 3 { "rd" } else { "th" }
+    "$n$s"
+}
+fn strip_collate(a: Ast, e: u32) -> u32 { let x = e; while a.op(x) == .Collate { x = a.e(x).l }; x }
+/// The value of an integer constant, with its sign.
+pub fn const_int(a: Ast, e: u32) -> Option<i64> {
+    let x = a.e(e)
+    match x.op {
+        .Int => .Some(x.n),
+        .UPlus => const_int(a, x.l),
+        .Neg => if const_int(a, x.l) is .Some(v) && v != std.i64.MIN { .Some(0 - v) } else { .None },
+        _ => .None,
+    }
+}
+fn Gen.resolve_order(mut g: Gen, s: u32, list: u32, group: bool) needs { Sys } fails { SqlErr } {
+    let cols = g.a.sels[s.to_u64()].cols
+    let n = g.a.len(cols)
+    let word = if group { "GROUP" } else { "ORDER" }
+    if g.a.len(list).to_i64() > g.c.limits[LIM_COLUMN] { fail logic_err("too many terms in $word BY clause") }
+    for i in 0..g.a.len(list) {
+        let it = g.a.item(list, i)
+        let e = strip_collate(g.a, it.e)
+        let pos: u64 = 0
+        let x = g.a.e(e)
+        if !group && x.op == .Id && (x.flags & EF_QUOTED) == 0 || (!group && x.op == .Id) || (!group && x.op == .Str) {
+            for k in 0..n { let c = g.a.item(cols, k); if c.name != 0 && !c.span && eq_name(g.a.strs[c.name.to_u64()], g.a.strs[x.s.to_u64()]) { pos = k + 1; break } }
+        }
+        if pos == 0 && const_int(g.a, e) is .Some(v) {
+            if v < 1 || v > n.to_i64() { fail logic_err("${ordinal(i + 1)} $word BY term out of range - should be between 1 and $n") }
+            pos = v.to_u64()
+        }
+        if pos == 0 {
+            g.resolve(it.e)?
+            g.one_value(it.e, false)?
+            for k in 0..n { if g.a.differ(it.e, g.a.item(cols, k).e, -1) == 0 { pos = k + 1; break } }
+        }
+        g.a.lists[list.to_u64()].items[i].pos = pos.to_u32()
+        if pos > 0 {
+            // the same expression as in the result; its collation may be another
+            let c = g.a.item(cols, pos - 1).e
+            let copy = g.copy_resolved(c)
+            if g.a.op(it.e) == .Collate {
+                let y = it.e
+                while g.a.op(g.a.e(y).l) == .Collate { y = g.a.e(y).l }
+                g.a.ex[y.to_u64()].l = copy
+            } else { g.a.lists[list.to_u64()].items[i].e = copy }
+        }
+    }
+}
+/// A copy of an expression whose names are resolved: window functions keep their window.
+pub fn Gen.copy_resolved(mut g: Gen, e: u32) -> u32 { g.a.copy_expr(e) }
+
+fn Gen.compound_order(mut g: Gen, chain: Vec<u32>) needs { Sys } fails { SqlErr } {
+    let last = chain[chain.len() - 1]
+    let list = g.a.sels[last.to_u64()].order
+    for i in 0..g.a.len(list) {
+        let it = g.a.item(list, i)
+        let e = strip_collate(g.a, it.e)
+        let pos: u64 = 0
+        let n = g.a.len(g.a.sels[last.to_u64()].cols)
+        if const_int(g.a, e) is .Some(v) {
+            if v < 1 || v > n.to_i64() { fail logic_err("${ordinal(i + 1)} ORDER BY term out of range - should be between 1 and $n") }
+            pos = v.to_u64()
+        }
+        // each part may know the name, the last one first
+        let k = chain.len()
+        while pos == 0 && k > 0 {
+            k -= 1
+            let s = chain[k]
+            let cols = g.a.sels[s.to_u64()].cols
+            let x = g.a.e(e)
+            if x.op == .Id || x.op == .Str {
+                for c in 0..n { let ci = g.a.item(cols, c); if ci.name != 0 && !ci.span && eq_name(g.a.strs[ci.name.to_u64()], g.a.strs[x.s.to_u64()]) { pos = c + 1; break } }
+            }
+            if pos == 0 {
+                let copy = g.a.copy_expr(e)
+                let _ = g.push_nc(g.a.sels[s.to_u64()].src, cols, NF_ALIAS | NF_ALLOW_AGG, s)
+                let depth = g.ncs.len()
+                let r = try g.resolve(copy)
+                g.ncs.truncate(depth - 1)
+                match move r {
+                    .Ok(_) => for c in 0..n { if g.a.differ(copy, g.a.item(cols, c).e, -1) == 0 { pos = c + 1; break } },
+                    .Err(x) => { if x.code == NEED_AUTH { fail move x } },
+                }
+            }
+        }
+        if pos == 0 { fail logic_err("${ordinal(i + 1)} ORDER BY term does not match any column in the result set") }
+        g.a.lists[list.to_u64()].items[i].pos = pos.to_u32()
+        let num = g.a.int(pos.to_i64())
+        if g.a.op(it.e) == .Collate { let y = it.e; while g.a.op(g.a.e(y).l) == .Collate { y = g.a.e(y).l }; g.a.ex[y.to_u64()].l = num }
+        else { g.a.lists[list.to_u64()].items[i].e = num }
+    }
+}
+
+// ---------------------------------------------------------------- expressions
+
+pub fn Gen.resolve_list(mut g: Gen, list: u32) needs { Sys } fails { SqlErr } { for i in 0..g.a.len(list) { g.resolve(g.a.item(list, i).e)? } }
+
+pub fn Gen.resolve(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    if e == 0 { return }
+    let k = e.to_u64()
+    let x = g.a.ex[k]
+    match x.op {
+        .Id => { g.lookup(e, .None, .None, x.s, x.flags)?; return },
+        .Dot => {
+            let r = g.a.e(x.r)
+            if r.op == .Dot { g.lookup(e, .Some(g.a.text(g.a.e(x.l).s)), .Some(g.a.text(g.a.e(r.l).s)), g.a.e(r.r).s, 0)? }
+            else { g.lookup(e, .None, .Some(g.a.text(g.a.e(x.l).s)), r.s, 0)? }
+            return
+        },
+        .Col | .AggCol | .Reg | .Trig | .AggFn | .WinFn => return,
+        .Fn => { g.resolve_call(e)?; return },
+        .Exists | .Select => { g.sub_select(e)?; return },
+        .In if x.sel != 0 => {
+            g.resolve(x.l)?
+            g.sub_select(e)?
+            let n = g.width(x.l)
+            let m = g.a.len(g.a.sels[x.sel.to_u64()].cols)
+            if n != m { fail logic_err("sub-select returns $m columns - expected $n") }
+            return
+        },
+        .Var => { if (g.flags() & (NF_CHECK | NF_PARTIAL | NF_INDEX | NF_GEN_COL)) != 0 { fail g.invalid("parameters") } },
+        .Raise => { if !g.trig.on || g.trig.returning { fail logic_err("RAISE() may only be used within a trigger-program") }; g.resolve(x.l)?; return },
+        _ => (),
+    }
+    g.resolve(x.l)?
+    g.resolve(x.r)?
+    for i in 0..g.a.len(x.list) { g.resolve(g.a.item(x.list, i).e)? }
+    match x.op {
+        .Is | .IsNot => {
+            // IS TRUE and IS FALSE test the truth value
+            let r = strip_collate(g.a, x.r)
+            let rx = g.a.e(r)
+            if rx.op == .Truth && rx.l == 0 {
+                g.a.ex[k].op = .Truth
+                g.a.ex[k].n = (if x.op == .IsNot { 2 } else { 0 }) | rx.n
+                return
+            }
+            g.vector_compare(e)?
+        },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Between => g.vector_compare(e)?,
+        .In => {
+            let n = g.width(x.l)
+            for i in 0..g.a.len(x.list) {
+                let m = g.width(g.a.item(x.list, i).e)
+                if n != 1 && m == 1 || n != m { if n == 1 { if g.a.op(g.a.item(x.list, i).e) == .Select { fail logic_err("sub-select returns $m columns - expected 1") } }; fail logic_err("row value misused") }
+            }
+            if n != 1 {
+                // (a, b) IN ((1, 2), ..) compares row by row
+                let out: u32 = 0
+                for i in 0..g.a.len(x.list) {
+                    let l = g.a.copy_expr(x.l)
+                    let q = g.a.bin(.Eq, l, g.a.item(x.list, i).e)
+                    g.vector_compare(q)?
+                    out = if out == 0 { q } else { g.a.bin(.Or, out, q) }
+                }
+                if out == 0 { out = g.a.int(0) }
+                let y = g.a.e(out)
+                g.a.ex[k] = Expr { flags: x.flags | y.flags, join: x.join, ..y }
+            }
+        },
+        .Vector | .Select | .Part | .Exists => (),
+        .Collate => { let _ = collation(g.a.text(x.s))?; g.one_value(x.l, false)? },
+        .Case => { if x.l != 0 { g.one_value(x.l, false)? }; for i in 0..g.a.len(x.list) { g.one_value(g.a.item(x.list, i).e, false)? } },
+        _ => { if x.l != 0 { g.one_value(x.l, false)? }; if x.r != 0 { g.one_value(x.r, false)? } },
+    }
+}
+/// Comparisons of rows of values are written out column by column.
+fn Gen.vector_compare(mut g: Gen, e: u32) fails { SqlErr } {
+    let k = e.to_u64()
+    let x = g.a.ex[k]
+    let n = g.width(x.l)
+    if x.op == .Between {
+        let lo = g.a.item(x.list, 0).e
+        let hi = g.a.item(x.list, 1).e
+        if n == 1 && g.width(lo) == 1 && g.width(hi) == 1 { return }
+        if g.width(lo) != n || g.width(hi) != n { fail logic_err("row value misused") }
+        let a = g.a.bin(.Ge, x.l, lo)
+        let l2 = g.a.copy_expr(x.l)
+        let b = g.a.bin(.Le, l2, hi)
+        g.vector_compare(a)?
+        g.vector_compare(b)?
+        g.a.ex[k] = Expr { op: .And, l: a, r: b, flags: x.flags, join: x.join }
+        return
+    }
+    let m = g.width(x.r)
+    if n == 1 && m == 1 { return }
+    if n != m {
+        if g.a.op(x.l) != .Vector && g.a.op(x.l) != .Select && g.a.op(x.r) == .Select { fail logic_err("sub-select returns $m columns - expected $n") }
+        fail logic_err("row value misused")
+    }
+    let out: u32 = 0
+    if x.op == .Eq || x.op == .Is || x.op == .Ne || x.op == .IsNot {
+        for i in 0..n {
+            let l = g.part(x.l, i)
+            let r = g.part(x.r, i)
+            let q = g.a.bin(x.op, l, r)
+            out = if out == 0 { q } else { g.a.bin(if x.op == .Ne || x.op == .IsNot { .Or } else { .And }, out, q) }
+        }
+    } else {
+        let strict: E = if x.op == .Lt || x.op == .Le { .Lt } else { .Gt }
+        let i = n
+        while i > 0 {
+            i -= 1
+            let l = g.part(x.l, i)
+            let r = g.part(x.r, i)
+            if out == 0 { out = g.a.bin(x.op, l, r) }
+            else {
+                let eq = g.a.bin(.Eq, g.part(x.l, i), g.part(x.r, i))
+                let both = g.a.bin(.And, eq, out)
+                out = g.a.bin(.Or, g.a.bin(strict, l, r), both)
+            }
+        }
+    }
+    let y = g.a.e(out)
+    g.a.ex[k] = Expr { flags: x.flags, join: x.join, ..y }
+    if (x.flags & (EF_OUTER_ON | EF_INNER_ON)) != 0 { g.mark_join(e, x.join, (x.flags & EF_OUTER_ON) != 0) }
+}
+/// Value `i` of a row of values.
+pub fn Gen.part(mut g: Gen, e: u32, i: u64) -> u32 {
+    let x = g.a.e(e)
+    if x.op == .Vector { return g.a.copy_expr(g.a.item(x.list, i).e) }
+    if x.op == .Select { return g.a.add(Expr { op: .Part, l: e, n: i.to_i64() }) }
+    e
+}
+fn Gen.flags(g: Gen) -> u32 { if g.ncs.len() == 0 { 0 } else { g.ncs[g.ncs.len() - 1].flags } }
+fn Gen.invalid(g: Gen, what: str) -> SqlErr {
+    let f = g.flags()
+    let place = if (f & NF_INDEX) != 0 { "index expressions" } else if (f & NF_CHECK) != 0 { "CHECK constraints" } else if (f & NF_GEN_COL) != 0 { "generated columns" } else { "partial index WHERE clauses" }
+    logic_err("$what prohibited in $place")
+}
+fn Gen.sub_select(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    if (g.flags() & (NF_CHECK | NF_PARTIAL | NF_INDEX | NF_GEN_COL)) != 0 { fail g.invalid("subqueries") }
+    let sel = g.a.e(e).sel
+    let before: u32 = if g.ncs.len() > 0 { g.ncs[g.nc()].refs } else { 0 }
+    let total = g.outer_refs()
+    // the arguments of an aggregate do not extend into it
+    g.resolve_select(sel)?
+    if g.outer_refs() != total { g.a.ex[e.to_u64()].flags |= EF_CORRELATED; g.a.sels[sel.to_u64()].correlated = true }
+}
+
+/// Which names can a term of FROM be called by: matches `tab` (and `db`)?
+fn Gen.names_match(g: Gen, it: SrcItem, tab: str, db: Option<str>) -> bool {
+    if it.alias != 0 { return db is .None && eq_name(g.a.strs[it.alias.to_u64()], tab) }
+    if it.name == 0 { return false }
+    if it.cte != 0 { return db is .None && eq_name(g.a.strs[it.name.to_u64()], tab) }
+    let name = g.a.strs[it.name.to_u64()].clone()
+    if it.tab.db == DB_EPHEMERAL || it.sel != 0 {
+        // a view
+        if db is .Some(d) { if it.db != 0 && !eq_name(g.a.strs[it.db.to_u64()], d) { return false } }
+        return eq_name(name, tab)
+    }
+    let own = g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].name.clone()
+    if !eq_name(own, tab) {
+        let t = lower_name(tab)
+        if own != "sqlite_master" && own != "sqlite_temp_master" { return false }
+        if !(t == "sqlite_schema" || t == "sqlite_master" || (own == "sqlite_temp_master" && (t == "sqlite_temp_schema" || t == "sqlite_temp_master"))) { return false }
+    }
+    if db is .Some(d) { return g.c.db(d) == it.tab.db.cast_signed() }
+    true
+}
+
+fn Gen.set_col(mut g: Gen, e: u32, cur: i32, col: i32, of: TabRef, can_null: bool) {
+    let x = g.a.ex[e.to_u64()]
+    let c = col
+    if c >= 0 && of.db != DB_EPHEMERAL && g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].ipk == c { c = -1 }
+    let at = x.at
+    if x.op == .Dot { let r = g.a.e(x.r); at = if r.op == .Dot { g.a.e(r.r).at } else { r.at } }
+    g.a.ex[e.to_u64()] = Expr { op: .Col, tab: cur, col: c, of, at, s: x.s, flags: (x.flags & (EF_OUTER_ON | EF_INNER_ON | EF_PAREN)) | (if can_null { EF_CAN_NULL } else { 0 }), join: x.join }
+}
+fn Gen.lookup(mut g: Gen, e: u32, db: Option<str>, tab: Option<str>, col_id: u32, flags: u32) needs { Sys } fails { SqlErr } {
+    let col = g.a.text(col_id)
+    let k = g.ncs.len()
+    let cnt: u64 = 0
+    let id = e.to_u64()
+    // "main" may stand for the first database whatever it is called
+    while k > 0 {
+        k -= 1
+        let nc = g.ncs[k]
+        let n_tab: u64 = 0
+        let last: i64 = -1
+        let parts: Vec<u32> = []
+        let (hit_i, hit_c): (u64, i32) = (0, -1)
+        if nc.src != 0 {
+            let n = g.a.srcs[nc.src.to_u64()].items.len()
+            for i in 0..n {
+                let it = g.a.srcs[nc.src.to_u64()].items[i]
+                if it.nested && it.sel != 0 {
+                    // the terms inside of the parentheses have their names
+                    let any = false
+                    for c in 0..g.n_cols(it.tab) {
+                        if tab is .Some(t) { if db is .Some(_) { continue }; if !eq_name(g.origin(it, c), t) { continue } }
+                        let it0 = g.a.item(g.a.sels[it.sel.to_u64()].cols, c)
+                        if !eq_name(g.item_name(it0, c, true), col) { continue }
+                        if cnt > 0 && any && !(tab is .Some(_)) { continue }
+                        cnt += 1
+                        any = true
+                        hit_i = i
+                        hit_c = c.to_i32()
+                    }
+                    if tab is .None { n_tab += 1; last = i.to_i64() }
+                    continue
+                }
+                if tab is .Some(t) { if !g.names_match(it, t, db) { continue } }
+                n_tab += 1
+                if last < 0 || n_tab == 1 { last = i.to_i64() }
+                let c = g.find_col(it.tab, col)
+                if c < 0 { continue }
+                if cnt > 0 {
+                    // the column of a USING clause is one column
+                    if tab is .None && it.using_ != 0 && g.in_using(it.using_, col) {
+                        if (it.jt & JT_RIGHT) == 0 { continue }
+                        if (it.jt & JT_LEFT) == 0 { cnt = 0; parts.clear() }
+                        else { if parts.len() == 0 { parts.push(g.col_expr(g.a.srcs[nc.src.to_u64()].items[hit_i], hit_c)); g.use_col(nc.src, hit_i, hit_c) }; parts.push(g.col_expr(it, c)); g.use_col(nc.src, i, c); continue }
+                    }
+                }
+                cnt += 1
+                hit_i = i
+                hit_c = c
+            }
+        }
+        if cnt > 0 {
+            if cnt > 1 { break }
+            for j in k..g.ncs.len() { g.ncs[j].refs += 1 }
+            let it = g.a.srcs[nc.src.to_u64()].items[hit_i]
+            if parts.len() > 0 {
+                let c = g.coalesce(parts)
+                let y = g.a.e(c)
+                g.a.ex[id] = Expr { flags: y.flags | (g.a.ex[id].flags & (EF_OUTER_ON | EF_INNER_ON)), join: g.a.ex[id].join, ..y }
+                g.resolve_call(e)?
+                return
+            }
+            g.use_col(nc.src, hit_i, hit_c)
+            g.set_col(e, it.cur, hit_c, it.tab, (it.jt & (JT_LEFT | JT_LTORJ)) != 0)
+            g.read_auth(e, it.tab, it.cur)?
+            return
+        }
+        // NEW and OLD, and "excluded" of an upsert
+        if tab is .Some(t) && db is .None {
+            if nc.trig || (k == 0 && g.trig.on && !g.trig.returning) {
+                let new = eq_name(t, "new") && g.trig.event != 'd'
+                let old = eq_name(t, "old") && g.trig.event != 'i'
+                if new || old {
+                    let r = g.trig.tab
+                    let c = g.find_col(r, col)
+                    let t2 = g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].ipk
+                    let rowid_ok = !g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].without_rowid
+                    if c >= 0 && c == t2 { c = -1 }
+                    else if c < 0 { if is_rowid_name(col) && rowid_ok { c = -1 } else { c = -2 } }
+                    if c >= -1 {
+                        if c >= 0 {
+                            let bit = 1u64 << (if c > 63 { 63 } else { c }).to_u64()
+                            if new { g.trig.new_mask |= bit } else { g.trig.old_mask |= bit }
+                        }
+                        for j in k..g.ncs.len() { g.ncs[j].refs += 1 }
+                        let j = g.a.ex[id].join
+                        let fl = g.a.ex[id].flags & (EF_OUTER_ON | EF_INNER_ON)
+                        g.a.ex[id] = Expr { op: .Trig, tab: if new { 1 } else { 0 }, col: c, of: r, flags: fl, join: j }
+                        return
+                    }
+                    n_tab = 1
+                    last = -1
+                    if cnt == 0 { fail g.no_column(db, tab, col, flags) }
+                }
+            }
+            if (nc.flags & NF_UPSERT) != 0 && eq_name(t, "excluded") {
+                let it = g.a.srcs[nc.upsert_src.to_u64()].items[0]
+                let c = g.find_col(it.tab, col)
+                if c < 0 && is_rowid_name(col) && g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].is_rowid() { c = -1 } else if c < 0 { fail g.no_column(db, tab, col, flags) }
+                g.set_col(e, nc.upsert_cur, c, it.tab, false)
+                for j in k..g.ncs.len() { g.ncs[j].refs += 1 }
+                return
+            }
+        }
+        // the rowid
+        if n_tab >= 1 && last >= 0 && is_rowid_name(col) && (nc.flags & (NF_INDEX | NF_GEN_COL)) == 0 && nc.src != 0 {
+            // of the only table that has one
+            let found: i64 = -1
+            let many: u64 = 0
+            for i in 0..g.a.srcs[nc.src.to_u64()].items.len() {
+                let it = g.a.srcs[nc.src.to_u64()].items[i]
+                if tab is .Some(t) { if !g.names_match(it, t, db) { continue } }
+                if it.nested { continue }
+                if it.tab.db == DB_EPHEMERAL { continue }
+                if g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].without_rowid { continue }
+                many += 1
+                if found < 0 { found = i.to_i64() }
+            }
+            if many == 1 || (many > 1 && tab is .None && false) {
+                for j in k..g.ncs.len() { g.ncs[j].refs += 1 }
+                let it = g.a.srcs[nc.src.to_u64()].items[found.to_u64()]
+                g.set_col(e, it.cur, -1, it.tab, (it.jt & (JT_LEFT | JT_LTORJ)) != 0)
+                g.read_auth(e, it.tab, it.cur)?
+                return
+            }
+            if many > 1 { cnt = many; break }
+        }
+        // an alias of a result column
+        if (nc.flags & NF_ALIAS) != 0 && tab is .None {
+            for i in 0..g.a.len(nc.alias) {
+                let it = g.a.item(nc.alias, i)
+                if it.name == 0 || it.span || !eq_name(g.a.strs[it.name.to_u64()], col) { continue }
+                if (nc.flags & NF_ALLOW_AGG) == 0 && g.has_agg(it.e, true) { fail logic_err("misuse of aliased aggregate $col") }
+                if (nc.flags & NF_ALLOW_WIN) == 0 && g.has_win(it.e) { fail logic_err("misuse of aliased window function $col") }
+                if g.width(it.e) != 1 { fail logic_err("row value misused") }
+                if g.has_agg(it.e, true) { g.ncs[k].flags |= NF_HAS_AGG }
+                let c = g.copy_resolved(it.e)
+                let y = g.a.e(c)
+                let old = g.a.ex[id]
+                g.a.ex[id] = Expr { flags: y.flags | (old.flags & (EF_OUTER_ON | EF_INNER_ON)), join: old.join, ..y }
+                if y.op != .Col && y.op != .AggFn { }
+                if k + 1 < g.ncs.len() { for j in k..g.ncs.len() { g.ncs[j].refs += 1 } }
+                if g.a.wins.len() > 0 && y.win != 0 { g.a.wins[y.win.to_u64()].owner = e }
+                return
+            }
+        }
+    }
+    if cnt == 0 && tab is .None {
+        if (flags & EF_DQUOTED) != 0 && g.dqs_ok() { let x = g.a.ex[id]; g.a.ex[id] = Expr { op: .Str, s: x.s, flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join }; return }
+        if (flags & EF_QUOTED) == 0 {
+            let t = eq_name(col, "true")
+            if t || eq_name(col, "false") { let x = g.a.ex[id]; g.a.ex[id] = Expr { op: .Truth, n: if t { 1 } else { 0 }, flags: x.flags, join: x.join }; return }
+        }
+    }
+    if cnt == 0 { fail g.no_column(db, tab, col, flags) }
+    fail logic_err("ambiguous column name: ${full_col(db, tab, col)}")
+}
+fn Gen.dqs_ok(g: Gen) -> bool { if (g.flags() & NF_DDL) != 0 || (g.flags() & (NF_CHECK | NF_PARTIAL | NF_INDEX | NF_GEN_COL)) != 0 { g.c.flag(CF_DQS_DDL) } else { g.c.flag(CF_DQS_DML) } }
+fn full_col(db: Option<str>, tab: Option<str>, col: str) -> str {
+    let s: str = ""
+    if db is .Some(d) { s.push(d); s.push(".") }
+    if tab is .Some(t) { s.push(t); s.push(".") }
+    s.push(col)
+    s
+}
+fn Gen.no_column(g: Gen, db: Option<str>, tab: Option<str>, col: str, flags: u32) -> SqlErr {
+    if tab is .None && (flags & EF_DQUOTED) != 0 { return logic_err("no such column: \"$col\" - should this be a string literal in single-quotes?") }
+    logic_err("no such column: ${full_col(db, tab, col)}")
+}
+/// Asks whether the column may be read; if it is to be ignored it is NULL.
+fn Gen.read_auth(mut g: Gen, e: u32, of: TabRef, cur: i32) fails { SqlErr } {
+    if !g.c.auth_on || of.db == DB_EPHEMERAL { return }
+    let x = g.a.e(e)
+    if x.op != .Col { return }
+    let t = g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].name.clone()
+    let ipk = g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].ipk
+    let c = if x.col >= 0 { g.col_name(of, x.col) } else if ipk >= 0 { g.col_name(of, ipk) } else { "ROWID" }
+    if g.auth_read(t, c, of.db)? == 2 { g.a.ex[e.to_u64()] = Expr { op: .Null } }
+}
+
+/// Whether there is an aggregate function of the current level in it.
+pub fn Gen.has_agg(g: Gen, e: u32, any: bool) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.op == .AggFn { return true }
+    if g.has_agg(x.l, any) || g.has_agg(x.r, any) { return true }
+    for i in 0..g.a.len(x.list) { if g.has_agg(g.a.item(x.list, i).e, any) { return true } }
+    false
+}
+pub fn Gen.has_win(g: Gen, e: u32) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.op == .WinFn { return true }
+    if g.has_win(x.l) || g.has_win(x.r) { return true }
+    for i in 0..g.a.len(x.list) { if g.has_win(g.a.item(x.list, i).e) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------- functions
+
+/// The function of this name that takes `n` arguments: the host's own first. `wrong`: it exists, but not
+/// with so many.
+pub fn Gen.function(g: Gen, name: str, n: i64) -> (Option<Call>, bool) {
+    let low = lower_name(name)
+    let best: Option<u64> = .None
+    let known = false
+    for i in 0..g.c.funcs.len() {
+        if g.c.funcs[i].name != low { continue }
+        known = true
+        if g.c.funcs[i].narg.to_i64() == n { best = .Some(i); break }
+        if g.c.funcs[i].narg == -1 && best is .None { best = .Some(i) }
+    }
+    if best is .Some(i) { return (.Some(Call { host: i.to_u32() + 1, n: n.to_i32(), name: low, kind: g.c.funcs[i].kind, flags: g.c.funcs[i].flags }), false) }
+    let defs = builtin(low)
+    let any: i64 = -1
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if d.narg.to_i64() == n || (d.narg == -3 && n >= 1) || (d.narg == -4 && n >= 2) || d.narg == -1 {
+            // max(x) is the aggregate, max(x, y) is not
+            if d.narg.to_i64() == n { any = i.to_i64(); break }
+            if any < 0 { any = i.to_i64() }
+        }
+    }
+    if any >= 0 { let d = defs[any.to_u64()]; return (.Some(Call { f: d.f, n: n.to_i32(), name: low, kind: d.kind, flags: d.flags }), false) }
+    (.None, known || defs.len() > 0)
+}
+fn Gen.resolve_call(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    let id = e.to_u64()
+    let x = g.a.ex[id]
+    let name = g.a.text(x.s)
+    let n = g.a.len(x.list)
+    let flags = g.flags()
+    let k = if g.ncs.len() > 0 { g.nc() } else { 0 }
+    let star = (x.flags & EF_STAR) != 0
+    let (found, wrong) = g.function(name, n.to_i64())
+    let is_agg = false
+    let is_win_only = false
+    let unknown = false
+    if found is .Some(c) {
+        is_agg = c.kind != 's'
+        is_win_only = is_agg && window_only(c.f)
+        if c.f == .Likelihood && n == 2 {
+            let p = g.a.e(g.a.item(x.list, 1).e)
+            let v: f64 = -1.0
+            if p.op == .Real { let b: [u8] = g.a.strs[p.s.to_u64()]; if read_number(b).value is .Real(r) { v = r } }
+            if v < 0.0 || v > 1.0 { fail logic_err("second argument to likelihood() must be a constant between 0.0 and 1.0") }
+        }
+        // asked of the authorizer
+        if g.c.auth_on && c.kind != 'x' {
+            let r = g.ask(AUTH_FUNCTION, .None, .Some(name.clone()), .None)?
+            if r != 0 {
+                if r == 1 { fail SqlErr { code: AUTH, msg: "not authorized to use function: $name" } }
+                g.a.ex[id] = Expr { op: .Null }
+                return
+            }
+        }
+        if (c.flags & FN_CONST) == 0 && (flags & (NF_INDEX | NF_PARTIAL | NF_GEN_COL)) != 0 && c.f != .Unknown { fail g.invalid("non-deterministic functions") }
+        if c.host != 0 && (c.flags & FN_CONST) == 0 && (flags & (NF_INDEX | NF_PARTIAL | NF_GEN_COL)) != 0 { fail g.invalid("non-deterministic functions") }
+        if (c.flags & FN_DIRECT_ONLY) != 0 && g.from_schema > 0 && (g.flags() & NF_DDL) == 0 { fail logic_err("unsafe use of $name()") }
+        if (c.flags & FN_INNOCUOUS) == 0 && g.from_schema > 0 && g.c.flag(CF_UNTRUSTED_SCHEMA) { fail logic_err("unsafe use of $name()") }
+        if star && (c.f != .Count) && !(is_agg && c.host != 0) && !(n == 0) { wrong = true }
+    } else if wrong && g.c.loading { } else if !wrong { unknown = true }
+    if star && found is .None && !wrong { unknown = true }
+    // what may not be here
+    let has_over = x.win != 0
+    if (is_agg && (flags & NF_ALLOW_AGG) == 0 && !has_over) || (is_agg && is_win_only && !has_over) || (is_agg && has_over && (flags & NF_ALLOW_WIN) == 0) {
+        let what = if is_win_only || has_over { "window" } else { "aggregate" }
+        fail logic_err("misuse of $what function $name()")
+    }
+    if unknown { fail logic_err("no such function: $name") }
+    if wrong { fail logic_err("wrong number of arguments to function $name()") }
+    if !is_agg && x.filter != 0 { fail logic_err("FILTER may not be used with non-aggregate $name()") }
+    if !is_agg && has_over { fail logic_err("$name() may not be used as a window function") }
+    if is_agg && has_over { if found is .Some(c) { if c.kind != 'w' { fail logic_err("$name() may not be used as a window function") } } }
+    if !is_agg && x.order != 0 { fail logic_err("ORDER BY may not be used with non-aggregate $name()") }
+    if has_over && x.order != 0 { fail logic_err("ORDER BY may not be used with window function $name()") }
+    if (x.flags & EF_WITHIN) != 0 { if found is .Some(c) { if !(c.f == .Percentile || c.f == .PercentileCont || c.f == .PercentileDisc || c.f == .Median) { fail logic_err("$name() may not be used with WITHIN GROUP") } } }
+    // inside of an aggregate there can be no other one, and no window function
+    let keep = flags & (NF_ALLOW_AGG | NF_ALLOW_WIN)
+    if is_agg && g.ncs.len() > 0 { g.ncs[k].flags &= ~(NF_ALLOW_WIN | (if has_over { 0 } else { NF_ALLOW_AGG })) }
+    else if g.ncs.len() > 0 && false { }
+    for i in 0..n { let a = g.a.item(x.list, i).e; g.resolve(a)?; if g.width(a) != 1 { if g.a.op(a) == .Select { g.one_value(a, false)? }; fail logic_err("row value misused") } }
+    for i in 0..g.a.len(x.order) { g.resolve(g.a.item(x.order, i).e)? }
+    if x.filter != 0 { g.resolve(x.filter)? }
+    if !is_agg { if g.ncs.len() > 0 { g.ncs[k].flags |= keep }; g.a.ex[id].flags |= EF_RESOLVED; return }
+    if has_over {
+        g.resolve_window(e)?
+        g.a.ex[id].op = .WinFn
+        g.ncs[k].flags |= NF_HAS_WIN | keep
+        return
+    }
+    // the query whose rows it runs over: the innermost one it refers to
+    let level = k
+    loop {
+        let r = g.refs_level(e, level)
+        if r != 0 || level == 0 { break }
+        level -= 1
+    }
+    if level != k && g.refs_level(e, level) <= 0 { level = k }
+    g.a.ex[id].op = .AggFn
+    g.a.ex[id].tab = g.ncs[level].id
+    g.a.ex[id].n = 0
+    g.ncs[level].flags |= NF_HAS_AGG
+    if found is .Some(c) { if c.f == .Min || c.f == .Max { g.ncs[level].flags |= NF_MINMAX } }
+    g.ncs[k].flags |= keep
+    if level != k { for j in level..g.ncs.len() { g.ncs[j].refs += 1 } }
+}
+pub fn window_only(f: F) -> bool { f == .RowNumber || f == .Rank || f == .DenseRank || f == .PercentRank || f == .CumeDist || f == .Ntile || f == .LastValue || f == .FirstValue || f == .NthValue || f == .Lead || f == .Lag }
+
+/// Whether an expression has columns of the tables of level `k`: 1 yes, 0 only of others, -1 no columns.
+fn Gen.refs_level(g: Gen, e: u32, k: u64) -> i32 {
+    let src = g.ncs[k].src
+    let curs: Vec<i32> = [it.cur for it in g.a.srcs[src.to_u64()].items]
+    let hit = false
+    let other = false
+    let x = g.a.e(e)
+    for i in 0..g.a.len(x.list) { g.find_refs(g.a.item(x.list, i).e, curs, mut hit, mut other) }
+    for i in 0..g.a.len(x.order) { g.find_refs(g.a.item(x.order, i).e, curs, mut hit, mut other) }
+    g.find_refs(x.filter, curs, mut hit, mut other)
+    if hit { 1 } else if other { 0 } else { -1 }
+}
+fn Gen.find_refs(g: Gen, e: u32, curs: Vec<i32>, mut hit: bool, mut other: bool) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    if x.op == .Col { if curs.contains(x.tab) { hit = true } else { other = true }; return }
+    g.find_refs(x.l, curs, mut hit, mut other)
+    g.find_refs(x.r, curs, mut hit, mut other)
+    for i in 0..g.a.len(x.list) { g.find_refs(g.a.item(x.list, i).e, curs, mut hit, mut other) }
+    if x.sel != 0 { let inner = false; g.select_refs(x.sel, curs, mut hit, mut inner) }
+}
+/// Looks for columns of these cursors in a query and what is in it.
+pub fn Gen.select_refs(g: Gen, sel: u32, curs: Vec<i32>, mut hit: bool, mut other: bool) {
+    let s = sel
+    while s != 0 && !hit {
+        let q = g.a.sels[s.to_u64()]
+        for l in [q.cols, q.group, q.order] { for i in 0..g.a.len(l) { g.find_refs(g.a.item(l, i).e, curs, mut hit, mut other) } }
+        for e in [q.where_, q.having, q.limit, q.offset] { g.find_refs(e, curs, mut hit, mut other) }
+        for it in g.a.srcs[q.src.to_u64()].items {
+            if it.sel != 0 { g.select_refs(it.sel, curs, mut hit, mut other) }
+            for i in 0..g.a.len(it.args) { g.find_refs(g.a.item(it.args, i).e, curs, mut hit, mut other) }
+        }
+        s = q.prior
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+/// Puts together the window of a function: named windows, defaults, what its function requires.
+fn Gen.resolve_window(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    let id = g.a.e(e).win.to_u64()
+    let w = g.a.wins[id]
+    let sel = g.ncs[g.nc()].sel
+    if w.base != 0 {
+        let name = g.a.text(w.base)
+        let found: u32 = 0
+        let l = g.a.sels[sel.to_u64()].windows
+        for i in 0..g.a.len(l) { let q = g.a.item(l, i).e; if eq_name(g.a.strs[g.a.wins[q.to_u64()].name.to_u64()], name) { found = q; break } }
+        if found == 0 { fail logic_err("no such window: $name") }
+        g.chain_window(found)?
+        let b = g.a.wins[found.to_u64()]
+        if w.is_name {
+            w.partition = g.a.copy_list(b.partition)
+            w.order = g.a.copy_list(b.order)
+            w.frame = b.frame
+            w.start = b.start
+            w.end = b.end
+            w.start_e = g.a.copy_expr(b.start_e)
+            w.end_e = g.a.copy_expr(b.end_e)
+            w.exclude = b.exclude
+            w.implicit = b.implicit
+        } else {
+            let bad = if w.partition != 0 { "PARTITION clause" } else if b.order != 0 && w.order != 0 { "ORDER BY clause" } else if !b.implicit { "frame specification" } else { "" }
+            if bad != "" { fail logic_err("cannot override $bad of window: $name") }
+            w.partition = g.a.copy_list(b.partition)
+            if w.order == 0 { w.order = g.a.copy_list(b.order) }
+        }
+        w.base = 0
+    }
+    let x = g.a.e(e)
+    let name = g.a.text(x.s)
+    let (found, _) = g.function(name, g.a.len(x.list).to_i64())
+    if found is .Some(c) {
+        if window_only(c.f) && c.f != .FirstValue && c.f != .LastValue && c.f != .NthValue && c.host == 0 {
+            // these ignore the frame that is given
+            if x.filter != 0 { fail logic_err("FILTER clause may only be used with aggregate window functions") }
+            w.start_e = 0
+            w.end_e = 0
+            w.exclude = 0
+            match c.f {
+                .RowNumber | .Ntile => { w.frame = WF_ROWS; w.start = WB_UNBOUNDED_PRECEDING; w.end = if c.f == .Ntile { WB_UNBOUNDED_FOLLOWING } else { WB_CURRENT }; if c.f == .Ntile { w.start = WB_CURRENT } },
+                .Rank | .DenseRank => { w.frame = WF_RANGE; w.start = WB_UNBOUNDED_PRECEDING; w.end = WB_CURRENT },
+                .PercentRank => { w.frame = WF_GROUPS; w.start = WB_CURRENT; w.end = WB_UNBOUNDED_FOLLOWING },
+                .CumeDist => { w.frame = WF_GROUPS; w.start = WB_FOLLOWING; w.end = WB_UNBOUNDED_FOLLOWING; w.start_e = g.a.int(1) },
+                _ => { w.frame = WF_ROWS; w.start = WB_UNBOUNDED_PRECEDING; w.end = WB_UNBOUNDED_FOLLOWING },
+            }
+        } else if window_only(c.f) && x.filter != 0 && c.host == 0 { fail logic_err("FILTER clause may only be used with aggregate window functions") }
+        if (x.flags & EF_DISTINCT) != 0 { fail logic_err("DISTINCT is not supported for window functions") }
+    }
+    if w.frame == WF_RANGE && (w.start == WB_PRECEDING || w.start == WB_FOLLOWING || w.end == WB_PRECEDING || w.end == WB_FOLLOWING) && g.a.len(w.order) != 1 { fail logic_err("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression") }
+    let k = g.nc()
+    let f = g.ncs[k].flags
+    g.ncs[k].flags = (f | NF_ALLOW_AGG) & ~NF_ALLOW_WIN
+    for l in [w.partition, w.order] { for i in 0..g.a.len(l) { g.resolve(g.a.item(l, i).e)? } }
+    if w.start_e != 0 { g.resolve(w.start_e)?; if !g.is_const(w.start_e) { w.start_e = g.a.add(Expr { op: .Null }) } }
+    if w.end_e != 0 { g.resolve(w.end_e)?; if !g.is_const(w.end_e) { w.end_e = g.a.add(Expr { op: .Null }) } }
+    g.ncs[k].flags = f | (g.ncs[k].flags & NF_HAS_AGG)
+    w.owner = e
+    w.func = e
+    g.a.wins[id] = w
+}
+/// A named window that is based on another one.
+fn Gen.chain_window(mut g: Gen, id: u32) fails { SqlErr } {
+    let w = g.a.wins[id.to_u64()]
+    if w.base == 0 { return }
+    let name = g.a.text(w.base)
+    let sel = g.ncs[g.nc()].sel
+    let l = g.a.sels[sel.to_u64()].windows
+    let found: u32 = 0
+    for i in 0..g.a.len(l) { let q = g.a.item(l, i).e; if q == id { break }; if eq_name(g.a.strs[g.a.wins[q.to_u64()].name.to_u64()], name) { found = q; break } }
+    if found == 0 { fail logic_err("no such window: $name") }
+    g.chain_window(found)?
+    let b = g.a.wins[found.to_u64()]
+    let bad = if w.partition != 0 { "PARTITION clause" } else if b.order != 0 && w.order != 0 { "ORDER BY clause" } else if !b.implicit { "frame specification" } else { "" }
+    if bad != "" { fail logic_err("cannot override $bad of window: $name") }
+    w.partition = b.partition
+    if w.order == 0 { w.order = b.order }
+    w.base = 0
+    g.a.wins[id.to_u64()] = w
+}
+
+// ---------------------------------------------------------------- properties of expressions
+
+/// No columns, no subqueries, nothing that may change while the statement runs.
+pub fn Gen.is_const(g: Gen, e: u32) -> bool { g.const_kind(e, -1) }
+/// The same, but columns of cursor `cur` may be in it.
+pub fn Gen.const_kind(g: Gen, e: u32, cur: i32) -> bool {
+    if e == 0 { return true }
+    let x = g.a.e(e)
+    match x.op {
+        .Col => return x.tab == cur && cur >= 0 && (x.flags & EF_CORRELATED) == 0,
+        .AggCol | .AggFn | .WinFn | .Select | .Exists | .Reg | .Trig | .Raise | .Id | .Dot | .Star | .IfNullRow | .Part => return false,
+        .Fn => {
+            let (c, _) = g.function(g.a.strs[x.s.to_u64()].clone(), g.a.len(x.list).to_i64())
+            match c { .Some(d) => { if (d.flags & FN_CONST) == 0 && !(d.f == .CurrentDate || d.f == .CurrentTime || d.f == .CurrentTimestamp) { return false } }, .None => return false }
+        },
+        _ => (),
+    }
+    if x.sel != 0 { return false }
+    if !g.const_kind(x.l, cur) || !g.const_kind(x.r, cur) { return false }
+    for i in 0..g.a.len(x.list) { if !g.const_kind(g.a.item(x.list, i).e, cur) { return false } }
+    true
+}
+
+/// The affinity of an expression, AFF_NONE if it has none.
+pub fn Gen.aff(g: Gen, e: u32) -> u8 {
+    if e == 0 { return AFF_NONE }
+    let x = g.a.e(e)
+    match x.op {
+        .Col | .AggCol | .Trig => if x.of.some() { g.col_aff(x.of, x.col) } else { AFF_NONE },
+        .Reg => if x.aff != 0 { x.aff } else { AFF_NONE },
+        .Select => g.aff(g.a.item(g.a.sels[x.sel.to_u64()].cols, 0).e),
+        .Part => { let y = g.a.e(x.l); if y.op == .Select { g.aff(g.a.item(g.a.sels[y.sel.to_u64()].cols, x.n.to_u64()).e) } else { AFF_NONE } },
+        .Cast => { let a = affinity(g.a.strs[x.s.to_u64()].clone()); a },
+        .Vector => g.aff(g.a.item(x.list, 0).e),
+        .Collate | .IfNullRow => g.aff(x.l),
+        .UPlus => AFF_NONE,
+        _ => AFF_NONE,
+    }
+}
+/// The collation of an expression, or -1. `strong`: only if COLLATE gives it.
+pub fn Gen.coll(g: Gen, e: u32) -> i32 {
+    let p = e
+    while p != 0 {
+        let x = g.a.e(p)
+        match x.op {
+            .Col | .AggCol | .Trig => {
+                if !x.of.some() || x.col < 0 { return if x.of.some() { COLL_BINARY.to_i32() } else { -1 } }
+                let i = x.of.no.to_u64()
+                let c = x.col.to_u64()
+                if x.of.db == DB_EPHEMERAL { return if g.eph[i].cols[c].has_coll { g.eph[i].cols[c].coll.to_i32() } else { -1 } }
+                return g.c.dbs[x.of.db.to_u64()].tabs[i].cols[c].coll.to_i32()
+            },
+            .Cast | .UPlus | .IfNullRow => { p = x.l; continue },
+            .Vector => { p = g.a.item(x.list, 0).e; continue },
+            .Reg => return x.col - 1,
+            .Collate => return (collation(g.a.strs[x.s.to_u64()].clone()) ?? 0).to_i32(),
+            .Select => return -1,
+            _ => (),
+        }
+        // COLLATE anywhere below counts, on the left first
+        if g.has_collate(x.l) { p = x.l; continue }
+        if g.has_collate(x.r) { p = x.r; continue }
+        let next: u32 = 0
+        for i in 0..g.a.len(x.list) { let y = g.a.item(x.list, i).e; if g.has_collate(y) { next = y; break } }
+        if next == 0 { break }
+        p = next
+    }
+    -1
+}
+pub fn Gen.has_collate(g: Gen, e: u32) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.op == .Collate { return true }
+    if x.sel != 0 { return false }
+    if g.has_collate(x.l) || g.has_collate(x.r) { return true }
+    for i in 0..g.a.len(x.list) { if g.has_collate(g.a.item(x.list, i).e) { return true } }
+    false
+}
+/// The collation of a comparison.
+pub fn Gen.compare_coll(g: Gen, l: u32, r: u32) -> u8 {
+    if g.has_collate(l) { let c = g.coll(l); if c >= 0 { return c.to_u8() } }
+    if r != 0 && g.has_collate(r) { let c = g.coll(r); if c >= 0 { return c.to_u8() } }
+    let c = g.coll(l)
+    if c >= 0 { return c.to_u8() }
+    if r != 0 { c = g.coll(r); if c >= 0 { return c.to_u8() } }
+    COLL_BINARY
+}
+/// The type a result column was declared with, if it comes straight from a table.
+pub fn Gen.decl_type(g: Gen, sel: u32, i: u64) -> Option<str> {
+    let first = g.chain(sel)[0]
+    g.expr_decl(g.a.item(g.a.sels[first.to_u64()].cols, i).e)
+}
+fn Gen.expr_decl(g: Gen, e: u32) -> Option<str> {
+    let x = g.a.e(e)
+    if x.op == .Select { return g.decl_type(x.sel, 0) }
+    if (x.op != .Col && x.op != .AggCol) || !x.of.some() { return .None }
+    if x.of.db == DB_EPHEMERAL { let c = x.col; if c < 0 { return .None }; let s = g.eph[x.of.no.to_u64()].cols[c.to_u64()].decl_of(); return s }
+    let i = x.of.no.to_u64()
+    let d = x.of.db.to_u64()
+    let c = if x.col < 0 { g.c.dbs[d].tabs[i].ipk } else { x.col }
+    if c < 0 { return .Some("INTEGER") }
+    let s = g.c.dbs[d].tabs[i].cols[c.to_u64()].typ.clone()
+    if s == "" { .None } else { .Some(s) }
+}
+fn Column.decl_of(c: Column) -> Option<str> { if c.typ == "" { .None } else { .Some(c.typ.clone()) } }

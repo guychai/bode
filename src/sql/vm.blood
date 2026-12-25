@@ -1,0 +1,1073 @@
+/// The virtual machine that runs compiled statements.
+///
+/// A running Vdbe is taken out of Conn.stmts, so that it and the connection can change side by side; the
+/// cursors of all other statements stay reachable there. What the host has to compute (its functions,
+/// aggregates and virtual tables) is asked for by returning ST_HOST: the instruction runs again once
+/// the answer is there.
+namespace bode.sql
+
+pub const CK_NONE: u8 = 0
+pub const CK_TREE: u8 = 1
+pub const CK_ROWS: u8 = 2
+pub const CK_PSEUDO: u8 = 3
+pub const CK_VTAB: u8 = 4
+
+/// A cursor of a statement.
+pub struct VCur {
+    kind: u8 = 0
+    bt: u64 = 0
+    c: Cursor = Cursor {}
+    /// Made for this statement: the tree goes with the cursor.
+    own: bool = false
+    eph: bool = false
+    null_row: bool = false
+    /// The rowid to go to once a column is needed.
+    deferred: bool = false
+    target: i64 = 0
+    /// The record under the cursor and where its columns are, as far as they were looked for.
+    row: Vec<u8> = []
+    fresh: bool = false
+    types: Vec<u64> = []
+    offs: Vec<u64> = []
+    at: u64 = 0
+    head: u64 = 0
+    body: u64 = 0
+    seq: i64 = 0
+    /// Rows of a sorter.
+    rows: Vec<Vec<Val>> = []
+    pos: u64 = 0
+    limit: i32 = 0
+    /// Register with the record of a pseudo table.
+    reg: u64 = 0
+    vt: VtCur = VtCur {}
+}
+struct Frame { pc: u64, base: u64, cbase: u64, obase: u64, arg: u64, sub: i32, last_rowid: i64, n_change: i64, changes: i64, skip: i32 }
+
+pub const ST_ROW: u8 = 1
+pub const ST_DONE: u8 = 2
+pub const ST_HOST: u8 = 3
+
+/// What the host is asked for: 'f' a function, 's' a step of an aggregate, 'i' its inverse, 'v' its value,
+/// 'e' its end; 'o' open a table, 'r' filter (a, b: arguments), 'n' next, 'c' close.
+pub struct HostCall { kind: u8 = 0, id: u32 = 0, handle: i64 = 0, args: Vec<Val> = [], mask: Vec<bool> = [] }
+
+pub struct Vdbe {
+    prog: Prog = Prog {}
+    sql: str = ""
+    live: bool = false
+    pc: u64 = 0
+    base: u64 = 0
+    cbase: u64 = 0
+    obase: u64 = 0
+    r: Vec<Val> = []
+    cur: Vec<VCur> = []
+    once: Vec<bool> = []
+    frames: Vec<Frame> = []
+    aggs: Vec<AggState> = []
+    free_aggs: Vec<u64> = []
+    sets: Vec<RowSet> = []
+    vars: Vec<Val> = []
+    running: bool = false
+    /// The row that was given out: first register and how many.
+    row_at: u64 = 0
+    row_n: u64 = 0
+    n_change: i64 = 0
+    fk: i64 = 0
+    /// Marks of the statement journal: tree and depth.
+    marks: Vec<(u64, u64)> = []
+    counted: bool = false
+    writes: bool = false
+    conf: i32 = 2
+    ask: HostCall = HostCall {}
+    answer: Option<Val> = .None
+    rows: Vec<Val> = []
+    /// Work done, for stat(): full scan steps, sorts, automatic indexes, steps, reprepares, runs.
+    stat: [i64; 8] = [0; 8]
+}
+
+pub struct RowSet { key: u64 = 0, list: Vec<i64> = [], at: u64 = 0, sorted: bool = false, seen: Map<i64, bool> = Map.new() }
+
+// ---------------------------------------------------------------- cursors
+
+fn VCur.stale(mut u: VCur) { u.fresh = false; u.null_row = false; u.deferred = false }
+
+/// Notes the places of all cursors on a tree that is about to change, except cursor `me`.
+fn Conn.save_cursors(mut c: Conn, mut v: Vdbe, bt: u64, root: u32, me: u64) needs { Sys } fails { SqlErr } {
+    for i in 0..v.cur.len() {
+        if i != me && v.cur[i].kind == CK_TREE && v.cur[i].bt == bt && v.cur[i].c.state == CU_VALID && (root == 0 || v.cur[i].c.root == root) { c.bts[bt].save(mut v.cur[i].c)?; v.cur[i].fresh = false }
+    }
+    if c.active > 1 { c.save_others(bt, root)? }
+}
+fn Conn.save_others(mut c: Conn, bt: u64, root: u32) needs { Sys } fails { SqlErr } {
+    for s in 0..c.stmts.len() {
+        if !c.stmts[s].running { continue }
+        let cur = std.mem.replace(mut c.stmts[s].cur, [])
+        for i in 0..cur.len() {
+            if cur[i].kind == CK_TREE && cur[i].bt == bt && cur[i].c.state == CU_VALID && (root == 0 || cur[i].c.root == root) {
+                let r = try c.bts[bt].save(mut cur[i].c)
+                cur[i].fresh = false
+                if move r is .Err(e) { c.stmts[s].cur = move cur; fail e }
+            }
+        }
+        c.stmts[s].cur = move cur
+    }
+}
+fn Conn.close_cursor(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
+    if v.cur[i].kind == CK_NONE { return }
+    if v.cur[i].kind == CK_TREE && v.cur[i].own { c.drop_bt(v.cur[i].bt) }
+    if v.cur[i].kind == CK_VTAB { c.vt_close(mut v, i) }
+    v.cur[i] = VCur {}
+}
+/// Goes to the row a DeferredSeek has put off.
+fn Conn.finish_seek(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
+    v.cur[i].deferred = false
+    let t = v.cur[i].target
+    let b = v.cur[i].bt
+    if c.bts[b].seek_row(mut v.cur[i].c, t)? != 0 { fail corrupt() }
+    v.stat[4] += 0
+}
+/// Reads the record under a cursor, unless that has happened.
+fn Conn.load_row(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } fails { SqlErr } {
+    if v.cur[i].deferred { c.finish_seek(mut v, i)? }
+    let row = std.mem.replace(mut v.cur[i].row, [])
+    row.clear()
+    let b = v.cur[i].bt
+    if v.cur[i].kind == CK_TREE {
+        if v.cur[i].c.state == CU_SAVED {
+            c.bts[b].restore(mut v.cur[i].c)?
+            // the row is gone
+            if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true; v.cur[i].row = move row; return }
+        }
+        c.bts[b].data(mut v.cur[i].c, mut row)?
+    } else if v.cur[i].kind == CK_PSEUDO { if v.r[v.cur[i].reg] is .Blob(x) { row.push_bytes(x.view_of()) } }
+    v.cur[i].types.clear()
+    v.cur[i].offs.clear()
+    if row.len() == 0 { v.cur[i].head = 0; v.cur[i].at = 0; v.cur[i].body = 0 }
+    else {
+        let (h, at) = varint(row.view_of(), 0)
+        if h > row.len() || h > 98307 { v.cur[i].row = move row; fail corrupt() }
+        v.cur[i].head = h
+        v.cur[i].at = at
+        v.cur[i].body = h
+    }
+    v.cur[i].row = move row
+    v.cur[i].fresh = true
+}
+/// Finds out where column `k` of the record is; false if the record is shorter.
+@inline
+fn VCur.find_col(mut u: VCur, k: u64) -> bool {
+    while u.types.len() <= k {
+        if u.at >= u.head { return false }
+        let b = u.row[u.at]
+        let t = b.to_u64()
+        if b < 0x80 { u.at += 1 } else { let (x, next) = varint(u.row.view_of(), u.at); t = x; u.at = next }
+        u.types.push(t)
+        u.offs.push(u.body)
+        u.body += serial_len(t)
+    }
+    true
+}
+fn Conn.column(mut c: Conn, mut v: Vdbe, i: u64, k: u64) -> Option<Val> needs { Sys } fails { SqlErr } {
+    if v.cur[i].kind == CK_ROWS {
+        let p = v.cur[i].pos
+        if p >= v.cur[i].rows.len() || k >= v.cur[i].rows[p].len() { return .Some(.Null) }
+        return .Some(v.cur[i].rows[p][k].clone())
+    }
+    if v.cur[i].null_row { return .Some(.Null) }
+    if !v.cur[i].fresh || v.cur[i].kind == CK_PSEUDO { c.load_row(mut v, i)?; if v.cur[i].null_row { return .Some(.Null) } }
+    if !v.cur[i].find_col(k) { return .None }
+    .Some(decode(v.cur[i].row.view_of(), v.cur[i].types[k], v.cur[i].offs[k], v.cur[i].c.info.enc))
+}
+/// The rowid at the end of an index entry.
+fn Conn.index_rowid(mut c: Conn, mut v: Vdbe, i: u64) -> i64 needs { Sys } fails { SqlErr } {
+    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+    let _ = v.cur[i].find_col(1000000)
+    let n = v.cur[i].types.len()
+    if n == 0 { fail corrupt() }
+    match decode(v.cur[i].row.view_of(), v.cur[i].types[n - 1], v.cur[i].offs[n - 1], UTF8) { .Int(x) => x, _ => fail corrupt() }
+}
+fn Conn.move_next(mut c: Conn, mut v: Vdbe, i: u64, back: bool) -> bool needs { Sys } fails { SqlErr } {
+    if v.cur[i].null_row && !v.cur[i].fresh && v.cur[i].c.state == CU_INVALID { return false }
+    v.cur[i].fresh = false
+    v.cur[i].null_row = false
+    v.cur[i].deferred = false
+    let b = v.cur[i].bt
+    if back { c.bts[b].prev(mut v.cur[i].c)? } else { c.bts[b].next(mut v.cur[i].c)? }
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+fn arith(op: Op, a: Val, b: Val) -> Val {
+    // a op b
+    if a is .Null || b is .Null { return .Null }
+    let x = a.to_number()
+    let y = b.to_number()
+    if op == .Remainder {
+        let ints = x is .Int(_) && y is .Int(_)
+        let q = y.to_int()
+        let p = x.to_int()
+        if q == 0 { return .Null }
+        let m = if q == -1 { 0i64 } else { p % q }
+        return if ints { .Int(m) } else { .Real(m.to_f64()) }
+    }
+    if x is .Int(p) && y is .Int(q) {
+        match op {
+            .Add => { let s = p.wrapping_add(q); if ((p ^ s) & (q ^ s)) >= 0 { return .Int(s) } },
+            .Subtract => { let s = p.wrapping_sub(q); if ((p ^ q) & (p ^ s)) >= 0 { return .Int(s) } },
+            .Multiply => { if mul_ok(p, q) { return .Int(p * q) } },
+            _ => { if q == 0 { return .Null }; if !(p == std.i64.MIN && q == -1) { return .Int(p / q) } },
+        }
+    }
+    let r = x.to_real()
+    let s = y.to_real()
+    let z = match op { .Add => r + s, .Subtract => r - s, .Multiply => r * s, _ => { if s == 0.0 { return .Null }; r / s } }
+    if std.f64.is_nan(z) { .Null } else { .Real(z) }
+}
+pub fn mul_ok(a: i64, b: i64) -> bool {
+    if a == 0 || b == 0 { return true }
+    if a == std.i64.MIN || b == std.i64.MIN { return a == 1 || b == 1 }
+    let x = (if a < 0 { 0 - a } else { a }).cast_unsigned()
+    let y = (if b < 0 { 0 - b } else { b }).cast_unsigned()
+    let max: u64 = if (a < 0) != (b < 0) { 0x8000000000000000 } else { 0x7FFFFFFFFFFFFFFF }
+    x <= max / y
+}
+fn bit_op(op: Op, a: Val, b: Val) -> Val {
+    if a is .Null || b is .Null { return .Null }
+    let x = a.to_int()
+    let n = b.to_int()
+    match op {
+        .BitAnd => return .Int(x & n),
+        .BitOr => return .Int(x | n),
+        _ => (),
+    }
+    let left = op == .ShiftLeft
+    if n < 0 { left = !left; n = if n > -64 { 0 - n } else { 64 } }
+    if n == 0 { return .Int(x) }
+    if n >= 64 { return .Int(if x >= 0 || left { 0 } else { -1 }) }
+    if left { .Int((x.cast_unsigned() << n.to_u64()).cast_signed()) } else { .Int(x >> n) }
+}
+/// 1, 0 or NULL (2)
+fn truth3(v: Val) -> u8 { if v is .Null { 2 } else if v.truth() { 1 } else { 0 } }
+
+// ---------------------------------------------------------------- the machine
+
+fn conflict_err(code: i32, msg: str) -> SqlErr { SqlErr { code, msg: msg.clone() } }
+
+/// Runs until there is a row, the end, or a question to the host.
+fn Conn.run(mut c: Conn, mut v: Vdbe) -> u8 needs { Sys } fails { SqlErr } {
+    let ticks: u32 = 0
+    loop {
+        let pc = v.pc
+        let o = v.prog.ops[pc]
+        let b = v.base
+        v.pc = pc + 1
+        match o.op {
+            .Init | .Goto => {
+                if o.p2 != 0 { v.pc = o.p2.to_u64() }
+                ticks += 1
+                if (ticks & 1023) == 0 && c.interrupted { fail plain_err(INTERRUPT) }
+            },
+            .Noop | .Explain | .TableLock | .Abortable | .Subtype => (),
+            .Gosub => { v.r[b + o.p1.to_u64()] = .Int(pc.to_i64()); v.pc = o.p2.to_u64() },
+            .Return => {
+                if v.r[b + o.p1.to_u64()] is .Int(a) && a != 0 { v.pc = a.to_u64() + 1 }
+                else if o.p3 == 0 { v.pc = pc + 1 }
+            },
+            .InitCoroutine => { v.r[b + o.p1.to_u64()] = .Int(o.p3.to_i64() - 1); if o.p2 != 0 { v.pc = o.p2.to_u64() } },
+            .EndCoroutine => {
+                // to the end that the caller's Yield names
+                let a = v.r[b + o.p1.to_u64()].to_int().to_u64()
+                v.r[b + o.p1.to_u64()] = .Int(pc.to_i64() - 1)
+                v.pc = v.prog.ops[a].p2.to_u64()
+            },
+            .Yield => { let a = v.r[b + o.p1.to_u64()].to_int(); v.r[b + o.p1.to_u64()] = .Int(pc.to_i64()); v.pc = (a + 1).to_u64() },
+            .HaltIfNull => { if v.r[b + o.p3.to_u64()] is .Null { v.conf = o.p2; fail conflict_err(o.p1, v.prog.strs[o.p4.to_u64()]) } },
+            .Halt => {
+                if o.p1 == 0 && v.frames.len() > 0 {
+                    let (back, skip) = c.pop_frame(mut v)
+                    v.pc = if o.p2 == OE_IGNORE.to_i32() { skip } else { back }
+                    continue
+                }
+                if o.p1 == 0 { return ST_DONE }
+                v.conf = o.p2
+                let msg = if o.p3 != 0 { v.r[b + o.p3.to_u64()].to_text() } else { v.prog.strs[o.p4.to_u64()].clone() }
+                fail SqlErr { code: o.p1, msg }
+            },
+            .Integer => v.r[b + o.p2.to_u64()] = .Int(o.p1.to_i64()),
+            .Int64 | .Real | .Blob => v.r[b + o.p2.to_u64()] = v.prog.vals[o.p4.to_u64()].clone(),
+            .String8 => {
+                v.r[b + o.p2.to_u64()] = v.prog.vals[o.p4.to_u64()].clone()
+                if o.p3 != 0 { if v.r[b + o.p3.to_u64()].to_int() == o.p5.to_i64() { let x = v.r[b + o.p2.to_u64()].bytes(); v.r[b + o.p2.to_u64()] = .Blob(move x) } }
+            },
+            .Null => { v.r[b + o.p2.to_u64()] = .Null; if o.p3 > o.p2 { for i in o.p2 + 1..o.p3 + 1 { v.r[b + i.to_u64()] = .Null } } },
+            .SoftNull => v.r[b + o.p1.to_u64()] = .Null,
+            .Variable => { let i = o.p1.to_u64() - 1; v.r[b + o.p2.to_u64()] = if i < v.vars.len() { v.vars[i].clone() } else { .Null } },
+            .Move => { for i in 0..o.p3.to_u64() { let x = std.mem.replace(mut v.r[b + o.p1.to_u64() + i], .Null); v.r[b + o.p2.to_u64() + i] = move x } },
+            .Copy => { for i in 0..o.p3.to_u64() + 1 { v.r[b + o.p2.to_u64() + i] = v.r[b + o.p1.to_u64() + i].clone() } },
+            .SCopy => v.r[b + o.p2.to_u64()] = v.r[b + o.p1.to_u64()].clone(),
+            .ResultRow => { v.row_at = b + o.p1.to_u64(); v.row_n = o.p2.to_u64(); return ST_ROW },
+            .Concat => {
+                let x = b + o.p1.to_u64()
+                let y = b + o.p2.to_u64()
+                let z: Val = .Null
+                if !(v.r[x] is .Null) && !(v.r[y] is .Null) {
+                    let s = v.r[y].bytes()
+                    match v.r[x] { .Text(t) | .Blob(t) | .Json(t) => s.push_bytes(t.view_of()), _ => { let t = v.r[x].bytes(); s.push_bytes(t.view_of()) } }
+                    if s.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
+                    z = .Text(move s)
+                }
+                v.r[b + o.p3.to_u64()] = move z
+            },
+            .Add | .Subtract | .Multiply | .Divide | .Remainder => { let z = arith(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
+            .BitAnd | .BitOr | .ShiftLeft | .ShiftRight => { let z = bit_op(o.op, v.r[b + o.p2.to_u64()], v.r[b + o.p1.to_u64()]); v.r[b + o.p3.to_u64()] = move z },
+            .AddImm => { let z = v.r[b + o.p1.to_u64()].to_int(); if !(v.r[b + o.p1.to_u64()] is .Null) || o.p2 != 0 { v.r[b + o.p1.to_u64()] = .Int(z.wrapping_add(o.p2.to_i64())) } else { v.r[b + o.p1.to_u64()] = .Int(0) } },
+            .MustBeInt => {
+                let i = b + o.p1.to_u64()
+                if !(v.r[i] is .Int(_)) {
+                    apply_affinity(mut v.r[i], AFF_NUMERIC)
+                    if !(v.r[i] is .Int(_)) { if o.p2 == 0 { fail plain_err(MISMATCH) }; v.pc = o.p2.to_u64() }
+                }
+            },
+            .RealAffinity => { if v.r[b + o.p1.to_u64()] is .Int(x) { v.r[b + o.p1.to_u64()] = .Real(x.to_f64()) } },
+            .Cast => cast(mut v.r[b + o.p1.to_u64()], o.p2.to_u8()),
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                let x = b + o.p3.to_u64()
+                let y = b + o.p1.to_u64()
+                let r: i32 = 0
+                if v.r[x] is .Int(p) && v.r[y] is .Int(q) { r = if p < q { -1 } else if p > q { 1 } else { 0 } }
+                else if v.r[x] is .Null || v.r[y] is .Null {
+                    if (o.p5 & CF_NULL_EQ) != 0 { r = if v.r[x] is .Null && v.r[y] is .Null { 0 } else { 1 } }
+                    else { if (o.p5 & CF_JUMP_NULL) != 0 { v.pc = o.p2.to_u64() }; continue }
+                } else {
+                    let aff = (o.p5 & 0xFF).to_u8()
+                    let coll = o.p4.to_u8()
+                    if aff >= AFF_NUMERIC && (v.r[x].is_text() || v.r[y].is_text()) {
+                        let p = v.r[x].clone()
+                        let q = v.r[y].clone()
+                        apply_affinity(mut p, AFF_NUMERIC)
+                        apply_affinity(mut q, AFF_NUMERIC)
+                        r = compare(p, q, coll, v.prog.enc)
+                    } else if aff == AFF_TEXT && (v.r[x].is_number() || v.r[y].is_number()) && !(v.r[x].is_number() && v.r[y].is_number() && false) {
+                        let p = v.r[x].clone()
+                        let q = v.r[y].clone()
+                        apply_affinity(mut p, AFF_TEXT)
+                        apply_affinity(mut q, AFF_TEXT)
+                        r = compare(p, q, coll, v.prog.enc)
+                    } else { r = compare(v.r[x], v.r[y], coll, v.prog.enc) }
+                }
+                let yes = match o.op { .Eq => r == 0, .Ne => r != 0, .Lt => r < 0, .Le => r <= 0, .Gt => r > 0, _ => r >= 0 }
+                if yes { v.pc = o.p2.to_u64() }
+            },
+            .Compare => {
+                // the result is for the Jump that follows
+                let r: i32 = 0
+                let k = o.p4.to_u64()
+                for i in 0..o.p3.to_u64() {
+                    let x = b + o.p1.to_u64() + i
+                    let y = b + o.p2.to_u64() + i
+                    if o.p5 != 0 { let p = o.p5.to_u64(); let at = (v.prog.affs[p][i * 2].to_u64() << 8) + v.prog.affs[p][i * 2 + 1].to_u64() - 1; x = b + o.p1.to_u64() + at; y = b + o.p2.to_u64() + at }
+                    r = compare(v.r[x], v.r[y], v.prog.keys[k].coll[i], v.prog.enc)
+                    if r != 0 {
+                        let f = v.prog.keys[k].order[i]
+                        if f != 0 { let null = v.r[x] is .Null || v.r[y] is .Null; if ((f & 1) != 0) != ((f & 2) != 0 && null) { r = 0 - r } }
+                        break
+                    }
+                }
+                let j = v.prog.ops[pc + 1]
+                v.pc = (if r < 0 { j.p1 } else if r == 0 { j.p2 } else { j.p3 }).to_u64()
+            },
+            .Jump => (),
+            .And => {
+                let x = truth3(v.r[b + o.p1.to_u64()])
+                let y = truth3(v.r[b + o.p2.to_u64()])
+                v.r[b + o.p3.to_u64()] = if x == 0 || y == 0 { .Int(0) } else if x == 2 || y == 2 { .Null } else { .Int(1) }
+            },
+            .Or => {
+                let x = truth3(v.r[b + o.p1.to_u64()])
+                let y = truth3(v.r[b + o.p2.to_u64()])
+                v.r[b + o.p3.to_u64()] = if x == 1 || y == 1 { .Int(1) } else if x == 2 || y == 2 { .Null } else { .Int(0) }
+            },
+            .IsTrue => {
+                let t = truth3(v.r[b + o.p1.to_u64()])
+                let x = if t == 2 { o.p3 } else { t.to_i32() ^ o.p4 }
+                v.r[b + o.p2.to_u64()] = .Int(x.to_i64())
+            },
+            .Not => { let t = truth3(v.r[b + o.p1.to_u64()]); v.r[b + o.p2.to_u64()] = if t == 2 { .Null } else { .Int(if t == 1 { 0 } else { 1 }) } },
+            .BitNot => { let z: Val = if v.r[b + o.p1.to_u64()] is .Null { .Null } else { .Int(~v.r[b + o.p1.to_u64()].to_int()) }; v.r[b + o.p2.to_u64()] = move z },
+            .Once => { let i = v.obase + o.p1.to_u64(); if v.once[i] { v.pc = o.p2.to_u64() } else { v.once[i] = true } },
+            .If => { let t = truth3(v.r[b + o.p1.to_u64()]); if t == 1 || (t == 2 && o.p3 != 0) { v.pc = o.p2.to_u64() } },
+            .IfNot => { let t = truth3(v.r[b + o.p1.to_u64()]); if t == 0 || (t == 2 && o.p3 != 0) { v.pc = o.p2.to_u64() } },
+            .IsNull => { if v.r[b + o.p1.to_u64()] is .Null { v.pc = o.p2.to_u64() } },
+            .NotNull => { if !(v.r[b + o.p1.to_u64()] is .Null) { v.pc = o.p2.to_u64() } },
+            .ZeroOrNull => { v.r[b + o.p2.to_u64()] = if v.r[b + o.p1.to_u64()] is .Null || v.r[b + o.p3.to_u64()] is .Null { .Null } else { .Int(0) } },
+            .IfNullRow => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].null_row || v.cur[i].kind == CK_NONE { v.r[b + o.p3.to_u64()] = .Null; v.pc = o.p2.to_u64() } },
+            .IfNotOpen => { if v.cur[v.cbase + o.p1.to_u64()].kind == CK_NONE { v.pc = o.p2.to_u64() } },
+            .Column => {
+                let i = v.cbase + o.p1.to_u64()
+                let x = c.column(mut v, i, o.p2.to_u64())?
+                v.r[b + o.p3.to_u64()] = match move x { .Some(q) => move q, .None => if o.p4 != 0 { v.prog.vals[o.p4.to_u64()].clone() } else { .Null } }
+            },
+            .TypeCheck => c.type_check(mut v, o)?,
+            .Affinity => { for i in 0..o.p2.to_u64() { let a = v.prog.affs[o.p4.to_u64()][i]; if a > AFF_BLOB { apply_affinity(mut v.r[b + o.p1.to_u64() + i], a) } } },
+            .MakeRecord => {
+                let n = o.p2.to_u64()
+                let f = b + o.p1.to_u64()
+                let a = o.p4.to_u64()
+                if a != 0 { for i in 0..std.num.min(n, v.prog.affs[a].len()) { let x = v.prog.affs[a][i]; if x > AFF_BLOB { apply_affinity(mut v.r[f + i], x) } } }
+                let out: Vec<u8> = []
+                push_record(mut out, v.r[f..f + n], v.prog.affs[a].view_of(), v.prog.enc, true)
+                if out.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
+                v.r[b + o.p3.to_u64()] = .Blob(move out)
+            },
+            .Count => {
+                let i = v.cbase + o.p1.to_u64()
+                let x = c.bts[v.cur[i].bt].count(v.cur[i].c.root)?
+                v.r[b + o.p2.to_u64()] = .Int(x.to_i64())
+            },
+            .Savepoint => c.savepoint(mut v, o.p1, v.prog.strs[o.p4.to_u64()].clone())?,
+            .AutoCommit => { c.auto_commit(mut v, o.p1 != 0, o.p2 != 0)?; return ST_DONE },
+            .Transaction => c.start_db(mut v, o.p1.to_u64(), o.p2, o.p3)?,
+            .ReadCookie => { let i = c.dbs[o.p1.to_u64()].bt; let x = if o.p3 == 15 { c.bts[i].data_version } else { c.bts[i].meta(o.p3.to_u64())? }; v.r[b + o.p2.to_u64()] = .Int(x.cast_signed().to_i64()) },
+            .SetCookie => {
+                let d = o.p1.to_u64()
+                let i = c.dbs[d].bt
+                c.bts[i].set_meta(o.p2.to_u64(), o.p3.cast_unsigned())?
+                if o.p2 == 1 { c.dbs[d].cookie = o.p3.cast_unsigned(); c.dbs[d].changed = true } else if o.p2 == 2 { c.dbs[d].format = o.p3.cast_unsigned() }
+                if d == 1 || o.p2 == 1 { c.gen += 1; v.prog.gen = c.gen }
+            },
+            .OpenRead | .OpenWrite | .ReopenIdx => {
+                let i = v.cbase + o.p1.to_u64()
+                let d = o.p3.to_u64()
+                let root = if (o.p5 & 0x10) != 0 { v.r[b + o.p2.to_u64()].to_int().to_u32() } else { o.p2.cast_unsigned() }
+                if o.op == .ReopenIdx && v.cur[i].kind == CK_TREE && v.cur[i].c.root == root && !v.cur[i].eph { v.cur[i].stale(); continue }
+                c.close_cursor(mut v, i)
+                let u = VCur { kind: CK_TREE, bt: c.dbs[d].bt }
+                u.c.root = root
+                if o.p4 != 0 { u.c.index = true; u.c.info = v.prog.keys[o.p4.to_u64()].clone() }
+                u.c.info.enc = v.prog.enc
+                v.cur[i] = move u
+            },
+            .OpenDup => {
+                let i = v.cbase + o.p1.to_u64()
+                let j = v.cbase + o.p2.to_u64()
+                if i == j { continue }
+                c.close_cursor(mut v, i)
+                let u = VCur { kind: v.cur[j].kind, bt: v.cur[j].bt, eph: true }
+                u.c.root = v.cur[j].c.root
+                u.c.index = v.cur[j].c.index
+                u.c.info = v.cur[j].c.info.clone()
+                v.cur[i] = move u
+            },
+            .OpenEphemeral | .OpenAutoindex => {
+                let i = v.cbase + o.p1.to_u64()
+                if v.cur[i].kind == CK_TREE && v.cur[i].own {
+                    let bt = v.cur[i].bt
+                    let _ = c.bts[bt].clear_tree(v.cur[i].c.root, false)?
+                    v.cur[i].c.reset()
+                    v.cur[i].stale()
+                    v.cur[i].null_row = true
+                    v.cur[i].seq = 0
+                    continue
+                }
+                if o.op == .OpenAutoindex { v.stat[2] += 1 }
+                c.close_cursor(mut v, i)
+                let bt = c.add_bt(Bt.scratch())
+                let u = VCur { kind: CK_TREE, bt, own: true, eph: true }
+                u.c.root = c.bts[bt].scratch_root(o.p4 != 0)?
+                if o.p4 != 0 { u.c.index = true; u.c.info = v.prog.keys[o.p4.to_u64()].clone() }
+                u.c.info.enc = v.prog.enc
+                v.cur[i] = move u
+            },
+            .SorterOpen => {
+                let i = v.cbase + o.p1.to_u64()
+                c.close_cursor(mut v, i)
+                let u = VCur { kind: CK_ROWS, limit: o.p3 }
+                u.c.info = v.prog.keys[o.p4.to_u64()].clone()
+                v.cur[i] = move u
+            },
+            .OpenPseudo => {
+                let i = v.cbase + o.p1.to_u64()
+                c.close_cursor(mut v, i)
+                let u = VCur { kind: CK_PSEUDO, reg: b + o.p2.to_u64() }
+                u.c.info.enc = v.prog.enc
+                v.cur[i] = move u
+            },
+            .Close => c.close_cursor(mut v, v.cbase + o.p1.to_u64()),
+            .SeekLT | .SeekLE | .SeekGE | .SeekGT => {
+                let i = v.cbase + o.p1.to_u64()
+                if v.cur[i].kind == CK_NONE { v.pc = o.p2.to_u64(); continue }
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                if v.cur[i].c.index {
+                    let k = b + o.p3.to_u64()
+                    let tie: i32 = if o.op == .SeekGE || o.op == .SeekLT { 1 } else { -1 }
+                    let bt = v.cur[i].bt
+                    let r = c.bts[bt].seek_key(mut v.cur[i].c, v.r[k..k + o.p4.to_u64()], tie)?
+                    if v.cur[i].c.state == CU_INVALID { v.pc = o.p2.to_u64(); continue }
+                    let ok = true
+                    if o.op == .SeekGE || o.op == .SeekGT { if r < 0 { ok = c.bts[bt].next(mut v.cur[i].c)? } } else if r > 0 { ok = c.bts[bt].prev(mut v.cur[i].c)? }
+                    if !ok { v.pc = o.p2.to_u64() }
+                } else if !c.seek_table(mut v, i, o.op, b + o.p3.to_u64())? { v.pc = o.p2.to_u64() }
+            },
+            .NoConflict | .NotFound | .Found => {
+                let i = v.cbase + o.p1.to_u64()
+                let k = b + o.p3.to_u64()
+                let n = o.p4.to_u64()
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let null = false
+                if o.op == .NoConflict { for j in 0..n { if v.r[k + j] is .Null { null = true } } }
+                let hit = false
+                let bt = v.cur[i].bt
+                if !null {
+                    if n == 0 { let key: Vec<Val> = []; if v.r[k] is .Blob(x) { key = unpack(x.view_of(), v.prog.enc) }; if key.len() > v.cur[i].c.info.n { key.truncate(v.cur[i].c.info.n) }; hit = c.bts[bt].seek_key(mut v.cur[i].c, key.view_of(), 0)? == 0 }
+                    else { hit = c.bts[bt].seek_key(mut v.cur[i].c, v.r[k..k + n], 0)? == 0 }
+                }
+                if v.cur[i].c.state == CU_INVALID { hit = false }
+                if hit == (o.op == .Found) { v.pc = o.p2.to_u64() }
+            },
+            .NotExists | .SeekRowid => {
+                let i = v.cbase + o.p1.to_u64()
+                let k = b + o.p3.to_u64()
+                let row: Option<i64> = .None
+                if v.r[k] is .Int(x) { row = .Some(x) }
+                else if o.op == .SeekRowid {
+                    let q = v.r[k].clone()
+                    apply_affinity(mut q, AFF_NUMERIC)
+                    if q is .Int(x) { row = .Some(x) }
+                } else { row = .Some(v.r[k].to_int()) }
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let hit = false
+                if row is .Some(x) { let bt = v.cur[i].bt; hit = c.bts[bt].seek_row(mut v.cur[i].c, x)? == 0 && v.cur[i].c.state == CU_VALID }
+                if !hit { if o.p2 == 0 { fail corrupt() }; v.pc = o.p2.to_u64() }
+            },
+            .Sequence => { let i = v.cbase + o.p1.to_u64(); v.r[b + o.p2.to_u64()] = .Int(v.cur[i].seq); v.cur[i].seq += 1 },
+            .SequenceTest => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].seq == 0 { v.pc = o.p2.to_u64() }; v.cur[i].seq += 1 },
+            .NewRowid => {
+                let i = v.cbase + o.p1.to_u64()
+                let bt = v.cur[i].bt
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let next: i64 = 1
+                let random = false
+                if c.bts[bt].last(mut v.cur[i].c)? {
+                    let x = c.bts[bt].rowid(mut v.cur[i].c)?
+                    if x == std.i64.MAX { random = true } else { next = x + 1 }
+                }
+                if o.p3 != 0 {
+                    // AUTOINCREMENT: larger than all there ever were
+                    let k = if v.frames.len() > 0 { v.frames[0].base } else { b } + o.p3.to_u64()
+                    let max = v.r[k].to_int()
+                    if max == std.i64.MAX || random { fail plain_err(FULL) }
+                    if next < max + 1 { next = max + 1 }
+                    v.r[k] = .Int(next)
+                }
+                if random {
+                    let tries: u32 = 0
+                    loop {
+                        next = (random_u64() & 0x3FFFFFFFFFFFFFFF).cast_signed() + 1
+                        if c.bts[bt].seek_row(mut v.cur[i].c, next)? != 0 { break }
+                        tries += 1
+                        if tries > 100 { fail plain_err(FULL) }
+                    }
+                }
+                v.r[b + o.p2.to_u64()] = .Int(next)
+            },
+            .Insert => {
+                let i = v.cbase + o.p1.to_u64()
+                let row = v.r[b + o.p3.to_u64()].to_int()
+                let bt = v.cur[i].bt
+                if !v.cur[i].eph { c.save_cursors(mut v, bt, v.cur[i].c.root, i)?; if c.recording && o.p4 != 0 { c.record_insert(mut v, o, i, row)? } }
+                else if v.cur[i].eph && v.cur.len() > 1 { c.save_cursors(mut v, bt, v.cur[i].c.root, i)? }
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let side = c.bts[bt].seek_row(mut v.cur[i].c, row)?
+                match v.r[b + o.p2.to_u64()] {
+                    .Blob(d) | .Text(d) => c.bts[bt].insert(mut v.cur[i].c, side, row, d.view_of())?,
+                    _ => c.bts[bt].insert(mut v.cur[i].c, side, row, [])?,
+                }
+                if (o.p5 & OPF_NCHANGE) != 0 { v.n_change += 1; if (o.p5 & OPF_LASTROWID) != 0 { c.last_rowid = row } }
+            },
+            .Delete => {
+                let i = v.cbase + o.p1.to_u64()
+                let bt = v.cur[i].bt
+                if v.cur[i].deferred { c.finish_seek(mut v, i)? }
+                if !v.cur[i].eph { if c.recording && o.p4 != 0 { c.record_delete(mut v, o, i)? } }
+                c.save_cursors(mut v, bt, v.cur[i].c.root, i)?
+                c.bts[bt].delete(mut v.cur[i].c)?
+                v.cur[i].fresh = false
+                if (o.p5 & OPF_NCHANGE) != 0 { v.n_change += 1 }
+            },
+            .ResetCount => { c.changes = v.n_change; c.total_changes += v.n_change; v.n_change = 0 },
+            .RowData => {
+                let i = v.cbase + o.p1.to_u64()
+                if v.cur[i].kind == CK_ROWS { v.r[b + o.p2.to_u64()] = .Null; continue }
+                if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                v.r[b + o.p2.to_u64()] = .Blob(v.cur[i].row.clone())
+            },
+            .Rowid => {
+                let i = v.cbase + o.p1.to_u64()
+                let x: Val = .Null
+                if v.cur[i].null_row { }
+                else if v.cur[i].deferred { x = .Int(v.cur[i].target) }
+                else if v.cur[i].kind == CK_VTAB { if !c.vt_rowid(mut v, i, mut x)? { v.pc = pc; return ST_HOST } }
+                else {
+                    let bt = v.cur[i].bt
+                    if v.cur[i].c.state == CU_SAVED { c.bts[bt].restore(mut v.cur[i].c)?; if v.cur[i].c.state != CU_VALID || v.cur[i].c.skip != 0 { v.cur[i].null_row = true } }
+                    if !v.cur[i].null_row && v.cur[i].c.state == CU_VALID { x = .Int(c.bts[bt].rowid(mut v.cur[i].c)?) }
+                }
+                v.r[b + o.p2.to_u64()] = move x
+            },
+            .NullRow => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].kind == CK_NONE { v.cur[i].kind = CK_PSEUDO }; v.cur[i].stale(); v.cur[i].null_row = true; if v.cur[i].kind == CK_TREE { v.cur[i].c.reset() } },
+            .SeekEnd => (),
+            .Last | .Rewind | .Sort => {
+                let i = v.cbase + o.p1.to_u64()
+                if v.cur[i].kind != CK_TREE { if v.cur[i].kind != CK_PSEUDO { v.pc = o.p2.to_u64() }; continue }
+                let bt = v.cur[i].bt
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let some = if o.op == .Last { c.bts[bt].last(mut v.cur[i].c)? } else { c.bts[bt].first(mut v.cur[i].c)? }
+                if !some { v.cur[i].null_row = true; if o.p2 != 0 { v.pc = o.p2.to_u64() } }
+            },
+            .Next | .Prev => {
+                if c.move_next(mut v, v.cbase + o.p1.to_u64(), o.op == .Prev)? { v.pc = o.p2.to_u64(); if o.p5 != 0 { v.stat[0] += 1 }; ticks += 1; if (ticks & 1023) == 0 && c.interrupted { fail plain_err(INTERRUPT) } }
+                else { v.cur[v.cbase + o.p1.to_u64()].null_row = true }
+            },
+            .SorterInsert => {
+                let i = v.cbase + o.p1.to_u64()
+                let row: Vec<Val> = Vec.with_capacity(o.p3.to_u64())
+                for k in 0..o.p3.to_u64() { row.push(v.r[b + o.p2.to_u64() + k].clone()) }
+                v.cur[i].rows.push(move row)
+                if v.cur[i].limit > 0 {
+                    // only the first rows will be asked for
+                    let max = v.r[b + v.cur[i].limit.to_u64()].to_int()
+                    if max > 0 && max < 1000000 && v.cur[i].rows.len() >= max.to_u64() * 2 + 64 { v.cur[i].sort(v.prog.enc); v.cur[i].rows.truncate(max.to_u64()) }
+                }
+            },
+            .SorterSort => {
+                let i = v.cbase + o.p1.to_u64()
+                v.stat[1] += 1
+                v.cur[i].sort(v.prog.enc)
+                v.cur[i].pos = 0
+                if v.cur[i].rows.len() == 0 { v.pc = o.p2.to_u64() }
+            },
+            .SorterNext => { let i = v.cbase + o.p1.to_u64(); v.cur[i].pos += 1; if v.cur[i].pos < v.cur[i].rows.len() { v.pc = o.p2.to_u64() } },
+            .IdxInsert => {
+                let i = v.cbase + o.p1.to_u64()
+                let bt = v.cur[i].bt
+                c.save_cursors(mut v, bt, v.cur[i].c.root, i)?
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let n = v.cur[i].c.info.n
+                let side: i32 = 0
+                if o.p3 > 0 { let k = b + o.p3.to_u64(); side = c.bts[bt].seek_key(mut v.cur[i].c, v.r[k..k + n], 0)? }
+                else if v.r[b + o.p2.to_u64()] is .Blob(d) { let key = unpack(d.view_of(), v.prog.enc); if key.len() > n { key.truncate(n) }; side = c.bts[bt].seek_key(mut v.cur[i].c, key.view_of(), 0)? }
+                if side == 0 && v.cur[i].c.state == CU_INVALID { side = -1 }
+                if v.r[b + o.p2.to_u64()] is .Blob(d) {
+                    if side != 0 || !v.cur[i].eph || true { c.bts[bt].insert(mut v.cur[i].c, side, 0, d.view_of())? }
+                }
+                if (o.p5 & OPF_NCHANGE) != 0 { v.n_change += 1 }
+            },
+            .IdxDelete => {
+                let i = v.cbase + o.p1.to_u64()
+                let bt = v.cur[i].bt
+                c.save_cursors(mut v, bt, v.cur[i].c.root, i)?
+                v.cur[i].stale()
+                v.cur[i].c.skip = 0
+                let k = b + o.p2.to_u64()
+                if c.bts[bt].seek_key(mut v.cur[i].c, v.r[k..k + o.p3.to_u64()], 0)? == 0 && v.cur[i].c.state == CU_VALID { c.bts[bt].delete(mut v.cur[i].c)? }
+                else if o.p5 != 0 && !c.flag(CF_WRITABLE_SCHEMA) { fail SqlErr { code: CORRUPT | (3 << 8), msg: code_text(CORRUPT) } }
+            },
+            .DeferredSeek => {
+                let i = v.cbase + o.p1.to_u64()
+                let j = v.cbase + o.p3.to_u64()
+                if v.cur[i].null_row { v.cur[j].stale(); v.cur[j].null_row = true; continue }
+                let x = c.index_rowid(mut v, i)?
+                v.cur[j].stale()
+                v.cur[j].deferred = true
+                v.cur[j].target = x
+            },
+            .FinishSeek => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].deferred { c.finish_seek(mut v, i)? } },
+            .IdxRowid => { let i = v.cbase + o.p1.to_u64(); if v.cur[i].null_row { v.r[b + o.p2.to_u64()] = .Null } else { let x = c.index_rowid(mut v, i)?; v.r[b + o.p2.to_u64()] = .Int(x) } },
+            .IdxLE | .IdxGT | .IdxLT | .IdxGE => {
+                let i = v.cbase + o.p1.to_u64()
+                if !v.cur[i].fresh { c.load_row(mut v, i)? }
+                let k = b + o.p3.to_u64()
+                let r = record_cmp(v.cur[i].row.view_of(), v.r[k..k + o.p4.to_u64()], v.cur[i].c.info, 0)
+                let yes = match o.op { .IdxLE => r <= 0, .IdxGT => r > 0, .IdxLT => r < 0, _ => r >= 0 }
+                if yes { v.pc = o.p2.to_u64() }
+            },
+            .Destroy => {
+                if c.active > 1 { fail SqlErr { code: LOCKED, msg: "database table is locked" } }
+                let i = c.dbs[o.p3.to_u64()].bt
+                let moved = c.bts[i].drop_tree(o.p1.cast_unsigned())?
+                v.r[b + o.p2.to_u64()] = .Int(moved.to_i64())
+                if moved != 0 { c.root_moved(o.p3.to_u64(), moved, o.p1.cast_unsigned()) }
+            },
+            .Clear => {
+                let i = c.dbs[o.p2.to_u64()].bt
+                c.save_cursors(mut v, i, o.p1.cast_unsigned(), 0xFFFFFFFF)?
+                let n = c.bts[i].clear_tree(o.p1.cast_unsigned(), false)?
+                if o.p3 != 0 { v.n_change += n.to_i64(); if o.p3 > 0 { let x = v.r[b + o.p3.to_u64()].to_int(); v.r[b + o.p3.to_u64()] = .Int(x + n.to_i64()) } }
+            },
+            .ResetSorter => {
+                let i = v.cbase + o.p1.to_u64()
+                if v.cur[i].kind == CK_ROWS { v.cur[i].rows.clear(); v.cur[i].pos = 0 }
+                else if v.cur[i].kind == CK_TREE { let bt = v.cur[i].bt; let _ = c.bts[bt].clear_tree(v.cur[i].c.root, false)?; v.cur[i].c.reset(); v.cur[i].stale(); v.cur[i].null_row = true }
+            },
+            .CreateBtree => { let i = c.dbs[o.p1.to_u64()].bt; let root = c.bts[i].create_tree(o.p3 != 1)?; v.r[b + o.p2.to_u64()] = .Int(root.to_i64()) },
+            .RowSetAdd => {
+                let k = b + o.p1.to_u64()
+                let x = v.r[b + o.p2.to_u64()].to_int()
+                let j = v.set_at(k)
+                v.sets[j].list.push(x)
+            },
+            .RowSetRead => {
+                let k = b + o.p1.to_u64()
+                match v.set_read(k) { .Some(x) => v.r[b + o.p3.to_u64()] = .Int(x), .None => { v.r[k] = .Null; v.pc = o.p2.to_u64() } }
+            },
+            .RowSetTest => {
+                let k = b + o.p1.to_u64()
+                if v.set_test(k, v.r[b + o.p3.to_u64()].to_int(), o.p4 >= 0) { v.pc = o.p2.to_u64() }
+            },
+            .Program => c.push_frame(mut v, o, pc)?,
+            .Param => { let f = v.frames[v.frames.len() - 1].arg + o.p1.to_u64(); v.r[b + o.p2.to_u64()] = v.r[f].clone() },
+            .FkCounter => {
+                if c.flag(CF_DEFER_FKS) { c.fk_imm += o.p2.to_i64() } else if o.p1 != 0 { c.fk_deferred += o.p2.to_i64() } else { v.fk += o.p2.to_i64() }
+            },
+            .FkIfZero => { if o.p1 != 0 { if c.fk_deferred == 0 && c.fk_imm == 0 { v.pc = o.p2.to_u64() } } else if v.fk == 0 && c.fk_imm == 0 { v.pc = o.p2.to_u64() } },
+            .MemMax => {
+                let k = (if v.frames.len() > 0 { v.frames[0].base } else { b }) + o.p1.to_u64()
+                let x = v.r[b + o.p2.to_u64()].to_int()
+                if v.r[k].to_int() < x { v.r[k] = .Int(x) }
+            },
+            .IfPos => { let k = b + o.p1.to_u64(); let x = v.r[k].to_int(); if x > 0 { v.r[k] = .Int(x - o.p3.to_i64()); v.pc = o.p2.to_u64() } },
+            .OffsetLimit => {
+                let x = v.r[b + o.p1.to_u64()].to_int()
+                let y = v.r[b + o.p3.to_u64()].to_int()
+                if y < 0 { y = 0 }
+                v.r[b + o.p2.to_u64()] = .Int(if x <= 0 || x > std.i64.MAX - y { -1 } else { x + y })
+            },
+            .IfNotZero => { let k = b + o.p1.to_u64(); let x = v.r[k].to_int(); if x != 0 { if x > 0 { v.r[k] = .Int(x - 1) }; v.pc = o.p2.to_u64() } },
+            .DecrJumpZero => { let k = b + o.p1.to_u64(); let x = v.r[k].to_int(); if x > std.i64.MIN { x -= 1 }; v.r[k] = .Int(x); if x == 0 { v.pc = o.p2.to_u64() } },
+            .AggStep | .AggInverse => { if !c.agg_step(mut v, o)? { v.pc = pc; return ST_HOST } },
+            .AggValue | .AggFinal => { if !c.agg_final(mut v, o)? { v.pc = pc; return ST_HOST } },
+            .Expire => { if o.p2 == 0 { c.gen += 1; v.prog.gen = c.gen } },
+            .Pagecount => { let i = c.dbs[o.p1.to_u64()].bt; v.r[b + o.p2.to_u64()] = .Int(c.bts[i].n_pages.to_i64()) },
+            .MaxPgcnt => {
+                let i = c.dbs[o.p1.to_u64()].bt
+                if o.p3 != 0 { let n = o.p3.cast_unsigned(); c.bts[i].max_pages = if n < c.bts[i].n_pages { c.bts[i].n_pages } else { n } }
+                v.r[b + o.p2.to_u64()] = .Int(c.bts[i].max_pages.to_i64())
+            },
+            .Function | .PureFunc => { if !c.function(mut v, o)? { v.pc = pc; return ST_HOST } },
+            .VColumn => {
+                let i = v.cbase + o.p1.to_u64()
+                let x: Val = .Null
+                if !v.cur[i].null_row { if !c.vt_column(mut v, i, o.p2, mut x)? { v.pc = pc; return ST_HOST } }
+                v.r[b + o.p3.to_u64()] = move x
+            },
+            .VOpen | .VFilter | .VNext | .VUpdate | .VInitIn | .VBegin | .VCreate | .VDestroy | .VRename => { if !c.vt_op(mut v, o, pc)? { v.pc = pc; return ST_HOST } },
+            _ => { if !c.native_op(mut v, o)? { v.pc = pc; return ST_HOST } },
+        }
+    }
+    0
+}
+
+fn VCur.sort(mut u: VCur, enc: u8) {
+    let rows = std.mem.replace(mut u.rows, [])
+    let n = u.c.info.n
+    if n > 0 && rows.len() > 1 { rows.sort_by { a, b => row_order(a, b, u.c.info, n, enc) } }
+    u.rows = move rows
+}
+fn row_order(a: Vec<Val>, b: Vec<Val>, info: KeyInfo, n: u64, enc: u8) -> std.Ordering {
+    for i in 0..n {
+        let r = compare(a[i], b[i], info.coll[i], enc)
+        if r == 0 { continue }
+        let o = info.order[i]
+        if o != 0 { let null = a[i] is .Null || b[i] is .Null; if ((o & 1) != 0) != ((o & 2) != 0 && null) { r = 0 - r } }
+        return if r < 0 { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+/// SeekLT and the like on a table: false if there is no such row.
+fn Conn.seek_table(mut c: Conn, mut v: Vdbe, i: u64, op0: Op, k: u64) -> bool needs { Sys } fails { SqlErr } {
+    let op = op0
+    let q = v.r[k].clone()
+    if q.is_text() { apply_affinity(mut q, AFF_NUMERIC) }
+    let bt = v.cur[i].bt
+    let row: i64 = 0
+    match q {
+        .Int(x) => row = x,
+        .Real(r) => {
+            row = real_to_int(r)
+            let d = int_real_cmp(row, r)
+            if d > 0 { if op == .SeekGT { op = .SeekGE } else if op == .SeekLE { op = .SeekLT } }
+            else if d < 0 { if op == .SeekLT { op = .SeekLE } else if op == .SeekGE { op = .SeekGT } }
+        },
+        .Null => return false,
+        // text and blobs are larger than all numbers
+        _ => { if op == .SeekGE || op == .SeekGT { return false }; return c.bts[bt].last(mut v.cur[i].c)? },
+    }
+    let r = c.bts[bt].seek_row(mut v.cur[i].c, row)?
+    if v.cur[i].c.state == CU_INVALID { return false }
+    if op == .SeekGE || op == .SeekGT {
+        if r < 0 || (r == 0 && op == .SeekGT) { return c.bts[bt].next(mut v.cur[i].c)? }
+    } else if r > 0 || (r == 0 && op == .SeekLT) { return c.bts[bt].prev(mut v.cur[i].c)? }
+    true
+}
+
+/// The set of rowids of a register, which is empty if that has NULL.
+fn Vdbe.set_at(mut v: Vdbe, k: u64) -> u64 {
+    let j: u64 = 0
+    while j < v.sets.len() && v.sets[j].key != k { j += 1 }
+    if j == v.sets.len() { v.sets.push(RowSet { key: k }) }
+    if v.r[k] is .Null { v.sets[j] = RowSet { key: k }; v.r[k] = .Int(1) }
+    j
+}
+fn Vdbe.set_read(mut v: Vdbe, k: u64) -> Option<i64> {
+    let j = v.set_at(k)
+    if !v.sets[j].sorted { v.sets[j].list.sort(); v.sets[j].sorted = true }
+    let i = v.sets[j].at
+    while i > 0 && i < v.sets[j].list.len() && v.sets[j].list[i] == v.sets[j].list[i - 1] { i += 1 }
+    if i >= v.sets[j].list.len() { return .None }
+    v.sets[j].at = i + 1
+    .Some(v.sets[j].list[i])
+}
+fn Vdbe.set_test(mut v: Vdbe, k: u64, x: i64, add: bool) -> bool {
+    let j = v.set_at(k)
+    if v.sets[j].seen.contains(x) { return true }
+    if add { v.sets[j].seen.insert(x, true) }
+    false
+}
+
+// ---------------------------------------------------------------- triggers
+
+fn Conn.push_frame(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) fails { SqlErr } {
+    let s = o.p4.to_u64()
+    if o.p5 != 0 { for f in v.frames { if v.prog.subs[f.sub.to_u64()].name == v.prog.subs[s].name { return } } }
+    if v.frames.len().to_i64() >= c.limits[LIM_TRIGGER_DEPTH] { fail logic_err("too many levels of trigger recursion") }
+    v.frames.push(Frame { pc: v.pc, base: v.base, cbase: v.cbase, obase: v.obase, arg: v.base + o.p1.to_u64(), sub: o.p4, last_rowid: c.last_rowid, n_change: v.n_change, changes: c.changes, skip: o.p2 })
+    v.base = v.r.len()
+    v.cbase = v.cur.len()
+    v.obase = v.once.len()
+    for _ in 0..v.prog.subs[s].n_mem.to_u64() + 1 { v.r.push(.Null) }
+    for _ in 0..v.prog.subs[s].n_cur.to_u64() { v.cur.push(VCur {}) }
+    for _ in 0..v.prog.subs[s].n_once.to_u64() { v.once.push(false) }
+    v.n_change = 0
+    v.pc = v.prog.subs[s].entry.to_u64()
+}
+/// Where to go on, and where after RAISE(IGNORE).
+fn Conn.pop_frame(mut c: Conn, mut v: Vdbe) -> (u64, u64) needs { Sys } {
+    let i = v.cbase
+    while i < v.cur.len() { c.close_cursor(mut v, i); i += 1 }
+    v.cur.truncate(v.cbase)
+    v.r.truncate(v.base)
+    v.once.truncate(v.obase)
+    let f = v.frames.pop() ?? Frame { pc: 0, base: 0, cbase: 0, obase: 0, arg: 0, sub: 0, last_rowid: 0, n_change: 0, changes: 0, skip: 0 }
+    v.base = f.base
+    v.cbase = f.cbase
+    v.obase = f.obase
+    c.last_rowid = f.last_rowid
+    v.n_change = f.n_change
+    c.changes = f.changes
+    (f.pc, f.skip.to_u64())
+}
+
+// ---------------------------------------------------------------- start and end
+
+/// Transaction: begins to read or write a database, and sees that the schema is still what was compiled for.
+fn Conn.start_db(mut c: Conn, mut v: Vdbe, d: u64, write: i32, cookie: i32) needs { Sys } fails { SqlErr } {
+    if write != 0 && c.flag(CF_QUERY_ONLY) { fail plain_err(READONLY) }
+    let i = c.dbs[d].bt
+    if write != 0 && c.dbs[d].read_only { fail plain_err(READONLY) }
+    c.begin(d, write != 0, write > 1)?
+    if write != 0 { v.writes = true }
+    let now = c.bts[i].meta(1)?
+    if now != cookie.cast_unsigned() || v.prog.gen != c.gen {
+        if now != c.dbs[d].cookie { c.dbs[d].loaded = false; c.gen += 1 }
+        fail plain_err(SCHEMA)
+    }
+    // to be able to undo this statement alone
+    if write != 0 && v.prog.journal && (!c.autocommit || c.active > 1) { let depth = c.bts[i].mark(); v.marks.push((i, depth)) }
+}
+
+pub fn Conn.start(mut c: Conn, mut v: Vdbe) {
+    v.pc = 0
+    v.base = 0
+    v.cbase = 0
+    v.obase = 0
+    v.r = Vec.filled(v.prog.n_mem.to_u64() + 1, .Null)
+    v.once = Vec.filled(v.prog.n_once.to_u64(), false)
+    v.cur = []
+    for _ in 0..v.prog.n_cur.to_u64() { v.cur.push(VCur {}) }
+    v.frames = []
+    v.aggs = []
+    v.free_aggs = []
+    v.sets = []
+    v.n_change = 0
+    v.fk = 0
+    v.marks = []
+    v.conf = OE_ABORT.to_i32()
+    v.writes = false
+    v.answer = .None
+    v.running = true
+    c.active += 1
+    if !v.prog.readonly { c.writers += 1 }
+    c.now = 0
+    v.stat[5] += 1
+}
+
+/// Runs statement `s` until its next row. After an error or the end it can be run again.
+pub fn Conn.step(mut c: Conn, s: u64) -> u8 needs { Sys } fails { SqlErr } {
+    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    if !v.running {
+        if c.active == 0 { c.interrupted = false }
+        c.start(mut v)
+    }
+    let r = try c.run(mut v)
+    let out: u8 = 0
+    let bad: Option<SqlErr> = .None
+    match move r {
+        .Ok(x) => { out = x; if x == ST_DONE { let h = try c.halt(mut v, .None); if move h is .Err(e) { bad = .Some(e) } } },
+        .Err(e) => { let h = try c.halt(mut v, .Some(e)); if move h is .Err(e2) { bad = .Some(e2) } },
+    }
+    c.stmts[s] = move v
+    if move bad is .Some(e) { fail e }
+    out
+}
+/// Ends a statement that has not come to its end.
+pub fn Conn.reset(mut c: Conn, s: u64) needs { Sys } {
+    if !c.stmts[s].running { return }
+    let v = std.mem.replace(mut c.stmts[s], Vdbe {})
+    let _ = try c.halt(mut v, .None)
+    c.stmts[s] = move v
+}
+pub fn Conn.finalize(mut c: Conn, s: u64) needs { Sys } { c.reset(s); c.stmts[s] = Vdbe {}; c.free_stmts.push(s) }
+
+/// Closes what a statement has open and commits or takes back what it did.
+fn Conn.halt(mut c: Conn, mut v: Vdbe, move err: Option<SqlErr>) needs { Sys } fails { SqlErr } {
+    while v.frames.len() > 0 { let _ = c.pop_frame(mut v) }
+    for i in 0..v.cur.len() { c.close_cursor(mut v, i) }
+    v.running = false
+    let wrote = !v.prog.readonly
+    let others = c.writers - (if wrote { 1 } else { 0 })
+    let e = move err
+    let special = false
+    let failed = false
+    let code: i32 = 0
+    if e is .Some(x) { failed = true; code = x.code & 0xFF; special = code == IOERR || code == INTERRUPT || code == FULL || code == 7 }
+    // 0 undecided, 1 keep, 2 take back the statement, 3 take back everything
+    let what: u8 = 0
+    if special && (wrote || code != INTERRUPT) { what = if code == FULL && v.marks.len() > 0 { 2 } else { 3 } }
+    if !failed || (v.conf == OE_FAIL.to_i32() && !special) {
+        if v.fk > 0 { e = .Some(SqlErr { code: CONSTRAINT | (3 << 8), msg: "FOREIGN KEY constraint failed" }); failed = true; code = CONSTRAINT; v.conf = OE_ABORT.to_i32() }
+    }
+    if c.autocommit && others == 0 && what != 3 {
+        if !failed || (v.conf == OE_FAIL.to_i32() && !special) {
+            if c.fk_deferred + c.fk_imm > 0 && wrote { e = .Some(SqlErr { code: CONSTRAINT | (3 << 8), msg: "FOREIGN KEY constraint failed" }); what = 3 }
+            else if wrote || c.any_writing() {
+                let r = try c.commit_all()
+                match move r {
+                    .Ok(_) => { c.committed(); what = 1 },
+                    .Err(x) => { let busy = (x.code & 0xFF) == BUSY; e = .Some(x); what = 3; failed = true; let _ = busy },
+                }
+            } else { what = 1 }
+        } else if code == SCHEMA && c.active > 1 { v.n_change = 0; what = 1 }
+        else { what = 3 }
+        if what == 3 { v.marks = [] }
+    } else if what == 0 {
+        if !failed || v.conf == OE_FAIL.to_i32() { what = 1 }
+        else if v.conf == OE_ABORT.to_i32() || code == SCHEMA { what = 2 }
+        else { what = 3 }
+    }
+    if what == 2 {
+        for (bt, depth) in v.marks { let _ = try c.save_others(bt, 0); c.bts[bt].back_to(depth); c.bts[bt].release(depth) }
+        if v.marks.len() > 0 { c.schema_undone(v) }
+        v.n_change = 0
+    } else if what == 1 { for (bt, depth) in v.marks { c.bts[bt].release(depth) } }
+    else if what == 3 { if wrote || special { for d in 0..c.dbs.len() { let _ = try c.save_others(c.dbs[d].bt, 0) }; c.rollback_all() }; v.n_change = 0 }
+    v.marks = []
+    if v.prog.counts { c.changes = v.n_change; c.total_changes += v.n_change }
+    c.active -= 1
+    if wrote { c.writers -= 1 }
+    c.settle()
+    if move e is .Some(x) { fail x }
+}
+fn Conn.any_writing(c: Conn) -> bool { for d in 0..c.dbs.len() { if c.bts[c.dbs[d].bt].writing { return true } }; false }
+/// A statement that changed the schema was taken back.
+fn Conn.schema_undone(mut c: Conn, v: Vdbe) { if !v.prog.ddl { return }; for d in 0..c.dbs.len() { if c.dbs[d].changed { c.dbs[d].loaded = false } }; c.gen += 1 }
+
+/// COMMIT, ROLLBACK and the end of BEGIN.
+fn Conn.auto_commit(mut c: Conn, mut v: Vdbe, on: bool, rollback: bool) needs { Sys } fails { SqlErr } {
+    if on == c.autocommit { fail logic_err(if !on { "cannot start a transaction within a transaction" } else if rollback { "cannot rollback - no transaction is active" } else { "cannot commit - no transaction is active" }) }
+    if !on { c.autocommit = false; return }
+    if rollback { for d in 0..c.dbs.len() { c.save_others(c.dbs[d].bt, 0)? }; c.rollback_all(); return }
+    if c.writers > (if v.prog.readonly { 0u32 } else { 1 }) { fail SqlErr { code: BUSY, msg: "cannot commit transaction - SQL statements in progress" } }
+    if c.fk_deferred + c.fk_imm > 0 { fail SqlErr { code: CONSTRAINT | (3 << 8), msg: "FOREIGN KEY constraint failed" } }
+    // the end of this statement commits; if that fails the transaction stays open when it can be tried again
+    let r = try c.commit_all()
+    match move r {
+        .Ok(_) => (),
+        .Err(e) => { if (e.code & 0xFF) != BUSY { c.rollback_all() }; fail e },
+    }
+    c.committed()
+    c.saves = []
+    c.autocommit = true
+}
+/// SAVEPOINT 0, RELEASE 1, ROLLBACK TO 2
+fn Conn.savepoint(mut c: Conn, mut v: Vdbe, op: i32, name: str) needs { Sys } fails { SqlErr } {
+    if op == 0 {
+        if c.writers > 0 && false { fail SqlErr { code: BUSY, msg: "cannot open savepoint - SQL statements in progress" } }
+        let first = c.autocommit
+        c.saves.push(Save { name: name.clone(), fk: c.fk_deferred, fk_imm: c.fk_imm, transaction: first })
+        c.autocommit = false
+        for d in 0..c.dbs.len() { let i = c.dbs[d].bt; if c.bts[i].writing { let _ = c.bts[i].mark() } }
+        return
+    }
+    let k = c.saves.len()
+    while k > 0 && !eq_name(c.saves[k - 1].name, name) { k -= 1 }
+    if k == 0 { fail logic_err("no such savepoint: $name") }
+    k -= 1
+    if op == 1 && c.writers > 0 { fail SqlErr { code: BUSY, msg: "cannot release savepoint - SQL statements in progress" } }
+    if op == 1 && k == 0 && c.saves[0].transaction {
+        if c.fk_deferred + c.fk_imm > 0 { fail SqlErr { code: CONSTRAINT | (3 << 8), msg: "FOREIGN KEY constraint failed" } }
+        c.commit_all()?
+        c.committed()
+        c.saves = []
+        c.autocommit = true
+        return
+    }
+    let changed = false
+    for d in 0..c.dbs.len() {
+        let i = c.dbs[d].bt
+        if !c.bts[i].writing { continue }
+        let depth = c.base(i) + k
+        if op == 1 { c.bts[i].release(depth) } else { c.save_others(i, 0)?; c.bts[i].back_to(depth); if c.dbs[d].changed { c.dbs[d].loaded = false; changed = true } }
+    }
+    if changed { c.gen += 1 }
+    if op == 1 { c.saves.truncate(k) } else { c.fk_deferred = c.saves[k].fk; c.fk_imm = c.saves[k].fk_imm; c.saves.truncate(k + 1) }
+}
+
+const STRICT_ANY: u8 = 6
+/// Whether the values of a row fit the types of a STRICT table; p4: its column types, see strict_types().
+fn Conn.type_check(mut c: Conn, mut v: Vdbe, o: Ins) fails { SqlErr } {
+    let k = o.p4.to_u64()
+    for i in 0..o.p2.to_u64() {
+        let r = v.base + o.p1.to_u64() + i
+        let t = v.prog.affs[k][i]
+        apply_affinity(mut v.r[r], match t { 'I' => AFF_INTEGER, 'R' => AFF_REAL, 'T' => AFF_TEXT, _ => AFF_BLOB })
+        let ok = match v.r[r] {
+            .Null => true,
+            .Int(_) => t == 'I' || t == 'R' || t == 'A',
+            .Real(_) => t == 'R' || t == 'A',
+            .Text(_) | .Json(_) => t == 'T' || t == 'A',
+            .Blob(_) => t == 'B' || t == 'A',
+        }
+        if ok { continue }
+        let kind = match v.r[r] { .Int(_) => "INT", .Real(_) => "REAL", .Blob(_) => "BLOB", _ => "TEXT" }
+        let info = v.prog.cols[o.p3.to_u64() + i].clone()
+        fail SqlErr { code: CONSTRAINT | (12 << 8), msg: "cannot store $kind value in ${info.decl ?? ""} column ${info.table ?? ""}.${info.name}" }
+    }
+}

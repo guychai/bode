@@ -1,0 +1,1275 @@
+/// The planner: which loops and indexes a WHERE clause needs. Estimates and choices follow SQLite's, so that
+/// rows come in the same order when a query does not ask for one. whereloop.blood makes the code.
+namespace bode.sql
+
+pub const W_MIN: u32 = 1
+pub const W_MAX: u32 = 2
+pub const W_ONEPASS: u32 = 4
+pub const W_ONEPASS_MULTI: u32 = 8
+pub const W_DUPLICATES_OK: u32 = 0x10
+pub const W_OR_SUB: u32 = 0x20
+pub const W_GROUP: u32 = 0x40
+pub const W_WANT_DISTINCT: u32 = 0x100
+pub const W_SORT_ORDER: u32 = 0x200
+pub const W_USE_LIMIT: u32 = 0x4000
+pub const W_AGG_DISTINCT: u32 = 0x400
+
+pub const WD_UNIQUE: u8 = 1
+pub const WD_ORDERED: u8 = 2
+pub const WD_UNORDERED: u8 = 3
+
+// operators of a term
+const WO_IN: u32 = 1
+const WO_EQ: u32 = 2
+const WO_LT: u32 = 4
+const WO_LE: u32 = 8
+const WO_GT: u32 = 16
+const WO_GE: u32 = 32
+const WO_RANGE: u32 = 60
+const WO_AUX: u32 = 0x40
+const WO_IS: u32 = 0x80
+const WO_ISNULL: u32 = 0x100
+const WO_OR: u32 = 0x200
+const WO_EQUIV: u32 = 0x800
+const WO_INDEXABLE: u32 = 0x1BF
+
+const TF_VIRTUAL: u32 = 2
+const TF_CODED: u32 = 4
+const TF_COPIED: u32 = 8
+const TF_OR_OK: u32 = 0x10
+const TF_LIKE: u32 = 0x400
+const TF_LIKE_COND: u32 = 0x200
+const TF_LIKE_OPT: u32 = 0x100
+const TF_HEURISTIC: u32 = 0x2000
+const TF_IS: u32 = 0x800
+pub const W_RIGHT: u32 = 0x1000
+const W_DISTINCT_BY: u32 = 0x2000
+
+@derive(Copy)
+pub struct Term {
+    e: u32 = 0
+    parent: i32 = -1
+    children: u32 = 0
+    /// Column on its left side.
+    cur: i32 = -1
+    col: i32 = 0
+    /// Number of the index expression, if `col` is -2: which index column it is.
+    ix_e: u32 = 0
+    op: u32 = 0
+    flags: u32 = 0
+    prob: i32 = 1
+    right: u64 = 0
+    all: u64 = 0
+    /// Operator of a virtual table: MATCH, LIKE, ..
+    aux: u8 = 0
+    field: i32 = 0
+}
+
+const LF_COLUMN_EQ: u32 = 1
+const LF_COLUMN_RANGE: u32 = 2
+const LF_COLUMN_IN: u32 = 4
+const LF_COLUMN_NULL: u32 = 8
+const LF_CONSTRAINT: u32 = 0xF
+const LF_TOP: u32 = 0x10
+const LF_BTM: u32 = 0x20
+const LF_IDX_ONLY: u32 = 0x40
+const LF_IPK: u32 = 0x100
+const LF_INDEXED: u32 = 0x200
+const LF_VTAB: u32 = 0x400
+const LF_IN_ABLE: u32 = 0x800
+const LF_ONE_ROW: u32 = 0x1000
+const LF_OR: u32 = 0x2000
+const LF_AUTO: u32 = 0x4000
+const LF_SKIP: u32 = 0x8000
+const LF_UNQ_WANTED: u32 = 0x10000
+const LF_PARTIAL: u32 = 0x20000
+const LF_IN_EARLY: u32 = 0x40000
+
+/// One way of going over a table.
+pub struct Loop {
+    prereq: u64 = 0
+    self_: u64 = 0
+    tab: u64 = 0
+    setup: i32 = 0
+    run: i32 = 0
+    out: i32 = 0
+    n_eq: u64 = 0
+    /// Index of the table, or -1.
+    ix: i64 = -1
+    flags: u32 = 0
+    /// Terms in use, -1 for a column that is skipped over.
+    terms: Vec<i32> = []
+    skip: u64 = 0
+    sort_ix: u8 = 0
+    /// Virtual table: the plan of its module.
+    plan: VPlan = VPlan {}
+}
+pub struct VPlan { num: i32 = 0, text: str = "", args: Vec<i32> = [], omit: Vec<bool> = [], ordered: bool = false, unique: bool = false, used: bool = false }
+
+struct Path { mask: u64 = 0, rev: u64 = 0, rows: i32 = 0, cost: i32 = 0, unsorted: i32 = 0, ordered: i64 = 0, loops: Vec<u64> = [] }
+
+pub struct InLoop { cur: i32 = 0, top: i32 = 0, end: Op = .Next, base: i32 = 0, prefix: i32 = 0 }
+pub struct Level {
+    lp: Loop = Loop {}
+    from: u64 = 0
+    tab_cur: i32 = 0
+    ix_cur: i32 = -1
+    brk: i32 = 0
+    next: i32 = 0
+    cont: i32 = 0
+    skip: i32 = 0
+    first: i32 = 0
+    body: i32 = 0
+    /// Register that is set when a row was found for the outer join.
+    left: i32 = 0
+    op: Op = .Noop
+    p1: i32 = 0
+    p2: i32 = 0
+    p3: i32 = 0
+    p5: u16 = 0
+    in_loops: Vec<InLoop> = []
+    not_ready: u64 = 0
+    ix: IxDesc = IxDesc {}
+    auto: bool = false
+    like_addr: i32 = 0
+    like_desc: bool = false
+    rev: bool = false
+    covering: bool = false
+    /// RIGHT JOIN: rows that matched, and the inner loops as a routine.
+    rj: bool = false
+    rj_match: i32 = 0
+    rj_ret: i32 = 0
+    rj_sub: i32 = 0
+    rj_end: i32 = 0
+    like_rep: i32 = 0
+}
+pub struct Where {
+    src: u32 = 0
+    where_: u32 = 0
+    order: u32 = 0
+    result: u32 = 0
+    flags: u32 = 0
+    limit: i32 = 0
+    terms: Vec<Term> = []
+    /// Cursors by bit.
+    curs: Vec<i32> = []
+    loops: Vec<Loop> = []
+    levels: Vec<Level> = []
+    /// How many terms of the order the loops keep to; more than there are if one row is all.
+    ordered: u64 = 0
+    distinct: u8 = 0
+    brk: i32 = 0
+    cont: i32 = 0
+    one_pass: u8 = 0
+    one_cur: i32 = -1
+    one_ix: i32 = -1
+    rows: i32 = 0
+    rev: u64 = 0
+    routines0: u64 = 0
+    top: i32 = 0
+    n_base: u64 = 0
+    or_sub: bool = false
+    sub_term: i32 = -1
+    aux_cur: i32 = -1
+    end_where: i32 = 0
+    untested: bool = false
+}
+
+// ---------------------------------------------------------------- terms
+
+fn Where.mask_of(w: Where, cur: i32) -> u64 { for i in 0..w.curs.len() { if w.curs[i] == cur { return 1u64 << i } }; 0 }
+/// The tables of this query that an expression reads.
+fn Gen.usage(g: Gen, w: Where, e: u32) -> u64 {
+    if e == 0 { return 0 }
+    let x = g.a.e(e)
+    if x.op == .Col { return w.mask_of(x.tab) }
+    let m = if x.op == .IfNullRow { w.mask_of(x.tab) } else { 0u64 }
+    if x.op == .AggCol && x.n >= 0 && x.tab >= 0 { m |= w.mask_of(x.tab) }
+    m |= g.usage(w, x.l) | g.usage(w, x.r)
+    for i in 0..g.a.len(x.list) { m |= g.usage(w, g.a.item(x.list, i).e) }
+    if x.sel != 0 { m |= g.select_usage(w, x.sel) }
+    if x.filter != 0 { m |= g.usage(w, x.filter) }
+    m
+}
+fn Gen.select_usage(g: Gen, w: Where, sel: u32) -> u64 {
+    let m: u64 = 0
+    let s = sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        for l in [q.cols, q.group, q.order] { for i in 0..g.a.len(l) { m |= g.usage(w, g.a.item(l, i).e) } }
+        for e in [q.where_, q.having, q.limit, q.offset] { m |= g.usage(w, e) }
+        for it in g.a.srcs[q.src.to_u64()].items {
+            if it.sel != 0 { m |= g.select_usage(w, it.sel) }
+            for i in 0..g.a.len(it.args) { m |= g.usage(w, g.a.item(it.args, i).e) }
+        }
+        s = q.prior
+    }
+    m
+}
+fn Gen.split_terms(mut g: Gen, mut w: Where, e: u32, op: E) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    let skip = g.a.op(e) == op
+    if skip { g.split_terms(mut w, x.l, op); g.split_terms(mut w, x.r, op) } else { w.terms.push(Term { e }) }
+}
+fn op_mask(op: E) -> u32 {
+    match op { .In => WO_IN, .Eq => WO_EQ, .Lt => WO_LT, .Le => WO_LE, .Gt => WO_GT, .Ge => WO_GE, .Is => WO_IS, .IsNull => WO_ISNULL, _ => 0 }
+}
+fn commuted(op: E) -> E { match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op } }
+
+/// Whether an expression is a column, or something an index of a table here has.
+fn Gen.indexable(mut g: Gen, w: Where, e: u32) -> Option<(i32, i32, u32)> needs { Sys } fails { SqlErr } {
+    let y = strip_collate(g.a, e)
+    let x = g.a.e(y)
+    if x.op == .Col { return if w.mask_of(x.tab) != 0 { .Some((x.tab, x.col, 0)) } else { .None } }
+    let m = g.usage(w, y)
+    if m == 0 || (m & (m - 1)) != 0 { return .None }
+    let i: u64 = 0
+    while (m >> i) != 1 { i += 1 }
+    if i >= w.n_base { return .None }
+    let it = g.a.srcs[w.src.to_u64()].items[i]
+    if it.tab.db == DB_EPHEMERAL || !g.has_ix_expr(it.tab) { return .None }
+    for q in g.ix_list(it)? { if g.a.differ(y, q.e, it.cur) == 0 && !g.is_const(q.e) { return .Some((it.cur, -2, q.e)) } }
+    .None
+}
+fn Gen.has_ix_expr(g: Gen, t: TabRef) -> bool {
+    let d = t.db.to_u64()
+    let q = t.no.to_u64()
+    for i in 0..g.c.dbs[d].tabs[q].indexes.len() { if g.c.dbs[d].tabs[q].indexes[i].has_expr { return true } }
+    false
+}
+/// The expressions in the indexes of a table, about the row under its cursor.
+fn Gen.ix_list(mut g: Gen, it: SrcItem) -> Vec<IxExpr> needs { Sys } fails { SqlErr } {
+    let out: Vec<IxExpr> = []
+    for x in g.ix_exprs { if x.cur == it.cur { out.push(x) } }
+    if out.len() > 0 { return out }
+    let d = it.tab.db.to_u64()
+    let q = it.tab.no.to_u64()
+    for i in 0..g.c.dbs[d].tabs[q].indexes.len() {
+        for k in 0..g.c.dbs[d].tabs[q].indexes[i].cols.len() {
+            if g.c.dbs[d].tabs[q].indexes[i].cols[k].col != -2 { continue }
+            let e = g.index_expr(it.tab, i, k, it.cur)?
+            let n = IxExpr { e, cur: it.cur, ix: i.to_i32(), col: k.to_i32(), aff: g.aff(e) }
+            out.push(n)
+            g.ix_exprs.push(n)
+        }
+    }
+    out
+}
+/// Column `k` of an index as an expression about the row under `cur`.
+pub fn Gen.index_expr(mut g: Gen, t: TabRef, i: u64, k: u64, cur: i32) -> u32 needs { Sys } fails { SqlErr } {
+    let c = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].indexes[i].cols[k].col
+    if c != -2 { return g.a.add(Expr { op: .Col, tab: cur, col: if c == g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].ipk { -1 } else { c }, of: t }) }
+    let text = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].indexes[i].cols[k].expr.clone()
+    let e = g.parse_expr(text)?
+    g.resolve_self(e, t, cur, NF_INDEX)?
+    strip_collate(g.a, e)
+}
+
+fn Gen.analyze_terms(mut g: Gen, mut w: Where) needs { Sys } fails { SqlErr } {
+    let i = w.terms.len()
+    while i > 0 { i -= 1; g.analyze_term(mut w, i)? }
+}
+fn copy_prob(mut w: Where, from: u64, to: u64) { w.terms[to].prob = w.terms[from].prob }
+
+fn Gen.analyze_term(mut g: Gen, mut w: Where, i: u64) needs { Sys } fails { SqlErr } {
+    let e = w.terms[i].e
+    // likely(x) and the like only say how probable it is
+    let y = strip_collate(g.a, e)
+    let x = g.a.e(e)
+    if x.op == .Fn {
+        let nm = lower_name(g.a.text(x.s))
+        if (nm == "likely" || nm == "unlikely" || nm == "likelihood") && g.a.len(x.list) >= 1 {
+            w.terms[i].prob = if nm == "likely" { 0 } else if nm == "unlikely" { -40 } else { let p = g.a.e(g.a.item(x.list, 1).e); let v: f64 = 0.5; if p.op == .Real { let b: [u8] = g.a.strs[p.s.to_u64()]; v = read_number(b).value.to_real() }; if v <= 0.0 { -99 } else { log_est((v * 134217728.0).to_u64()) - 270 } }
+            let inner = g.a.item(x.list, 0).e
+            g.a.ex[inner.to_u64()].flags |= x.flags & (EF_OUTER_ON | EF_INNER_ON)
+            g.a.ex[inner.to_u64()].join = x.join
+            w.terms[i].e = inner
+            e = inner
+            x = g.a.e(e)
+        }
+    }
+    let left = g.usage(w, x.l)
+    let right: u64 = 0
+    if x.op == .In { if x.sel != 0 { right = g.select_usage(w, x.sel) } else { for k in 0..g.a.len(x.list) { right |= g.usage(w, g.a.item(x.list, k).e) } } }
+    else { right = g.usage(w, x.r) }
+    let all = g.usage(w, e)
+    let extra: u64 = 0
+    if (x.flags & EF_OUTER_ON) != 0 {
+        let m = w.mask_of(x.join)
+        all |= m
+        if m > 0 { extra = m - 1; if (all >> 1) >= m { fail logic_err("ON clause references tables to its right") } }
+    } else if (x.flags & EF_INNER_ON) != 0 {
+        let m = w.mask_of(x.join)
+        let jt = g.a.srcs[w.src.to_u64()].items[0].jt
+        if m > 0 && w.n_base > 0 && (jt & JT_LTORJ) != 0 { all |= m; extra = m - 1; if (all >> 1) >= m { fail logic_err("ON clause references tables to its right") } }
+    }
+    w.terms[i].right = right
+    w.terms[i].all = all
+    w.terms[i].cur = -1
+    w.terms[i].op = 0
+    let mask = op_mask(x.op)
+    if mask != 0 && !(x.op == .In && g.width(x.l) != 1) {
+        let op_ok = if (right & left) == 0 { WO_INDEXABLE } else { 0u32 }
+        if g.indexable(w, x.l)? is .Some((c, k, q)) { w.terms[i].cur = c; w.terms[i].col = k; w.terms[i].ix_e = q; w.terms[i].op = mask & op_ok }
+        if x.op == .Is { w.terms[i].flags |= TF_IS }
+        if x.r != 0 && x.op != .IsNull && x.op != .In {
+            if g.indexable(w, x.r)? is .Some((c, k, q)) {
+                // the same term seen from the other side
+                let at = i
+                let dup = e
+                if w.terms[i].cur >= 0 {
+                    dup = g.a.add(x)
+                    let t = w.terms[i]
+                    w.terms.push(Term { e: dup, parent: i.to_i32(), flags: TF_VIRTUAL, prob: t.prob })
+                    at = w.terms.len() - 1
+                    w.terms[i].children += 1
+                    w.terms[i].flags |= TF_COPIED
+                    if (x.op == .Eq || x.op == .Is) && (x.flags & EF_OUTER_ON) == 0 && g.equivalent(x) { w.terms[i].op |= WO_EQUIV; w.terms[at].op = WO_EQUIV }
+                }
+                // turned around, with the collation of the left side
+                let cl = g.compare_coll(x.l, x.r)
+                let nl = x.r
+                let nr = x.l
+                if g.has_collate(x.l) || (!g.has_collate(x.r) && g.coll(x.r) >= 0 && g.coll(x.r) != cl.to_i32()) || (g.coll(x.l) >= 0 && g.coll(x.l) != g.coll(x.r)) { let s = g.a.str(coll_name(cl)); nl = g.a.add(Expr { op: .Collate, l: x.r, s }) }
+                let f = g.a.e(dup)
+                f.op = commuted(x.op)
+                f.l = nl
+                f.r = nr
+                g.a.ex[dup.to_u64()] = f
+                w.terms[at].cur = c
+                w.terms[at].col = k
+                w.terms[at].ix_e = q
+                w.terms[at].right = left | extra
+                w.terms[at].all = all
+                w.terms[at].op |= op_mask(f.op) & (if (g.usage(w, nl) & left) == 0 { WO_INDEXABLE } else { 0 })
+                if x.op == .Is { w.terms[at].flags |= TF_IS }
+            }
+        }
+    } else if x.op == .Between {
+        for k in 0..2u64 {
+            let l2 = g.a.copy_expr(x.l)
+            let r2 = g.a.copy_expr(g.a.item(x.list, k).e)
+            let q = g.a.add(Expr { op: if k == 0 { .Ge } else { .Le }, l: l2, r: r2, flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join })
+            w.terms.push(Term { e: q, parent: i.to_i32(), flags: TF_VIRTUAL, prob: w.terms[i].prob })
+            let at = w.terms.len() - 1
+            g.analyze_term(mut w, at)?
+            w.terms[i].children += 1
+        }
+    } else if x.op == .Or && !w.or_sub { g.analyze_or(mut w, i)? }
+    else if x.op == .NotNull {
+        let c = strip_collate(g.a, x.l)
+        if g.a.op(c) == .Col && (x.flags & EF_OUTER_ON) == 0 && false { }
+    }
+    // LIKE and GLOB with a fixed beginning are ranges
+    if x.op == .Fn && !w.or_sub { g.like_terms(mut w, i)? }
+    // what a virtual table may do itself
+    if x.op == .Fn { g.aux_term(mut w, i)? }
+    else if x.op == .Ne || x.op == .IsNot || x.op == .NotNull { g.aux_other(mut w, i)? }
+    w.terms[i].right |= extra
+}
+/// a = b makes every index on a one on b, if both compare the same way.
+fn Gen.equivalent(g: Gen, x: Expr) -> bool {
+    let a = g.aff(x.l)
+    let b = g.aff(x.r)
+    if a != b && (a < AFF_NUMERIC || b < AFF_NUMERIC) { return false }
+    let c = g.compare_coll(x.l, x.r)
+    if c == COLL_BINARY { return true }
+    g.coll(x.l) == g.coll(x.r)
+}
+
+fn Gen.vtab_of(g: Gen, w: Where, cur: i32) -> bool { for i in 0..w.n_base { let it = g.a.srcs[w.src.to_u64()].items[i]; if it.cur == cur { return it.tab.db != DB_EPHEMERAL && g.table_kind(it.tab) == 'x' } }; false }
+fn Gen.aux_term(mut g: Gen, mut w: Where, i: u64) needs { Sys } fails { SqlErr } {
+    let e = w.terms[i].e
+    let x = g.a.e(e)
+    let n = g.a.len(x.list)
+    if n != 2 && n != 3 { return }
+    let nm = lower_name(g.a.text(x.s))
+    // the second argument is the column: x MATCH y is match(y, x)
+    let aux: u8 = if nm == "match" { 64 } else if nm == "glob" { 66 } else if nm == "like" { 65 } else if nm == "regexp" { 67 } else { 0 }
+    if aux == 0 || n == 3 { return }
+    let c = g.a.e(g.a.item(x.list, 1).e)
+    if c.op != .Col || !g.vtab_of(w, c.tab) { return }
+    let r = g.a.item(x.list, 0).e
+    let pr = g.usage(w, r)
+    let pc = g.usage(w, g.a.item(x.list, 1).e)
+    if (pr & pc) != 0 { return }
+    let q = g.a.add(Expr { op: .Fn, s: x.s, l: g.a.item(x.list, 1).e, r, flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join })
+    w.terms.push(Term { e: q, parent: i.to_i32(), children: 0, flags: TF_VIRTUAL, cur: c.tab, col: c.col, op: WO_AUX, aux, right: pr | (if (x.flags & EF_OUTER_ON) != 0 { w.mask_of(x.join) - 1 } else { 0 }), all: w.terms[i].all, prob: w.terms[i].prob })
+    w.terms[i].children += 1
+    w.terms[i].flags |= TF_COPIED
+}
+fn Gen.aux_other(mut g: Gen, mut w: Where, i: u64) needs { Sys } fails { SqlErr } {
+    let x = g.a.e(w.terms[i].e)
+    let c = g.a.e(x.l)
+    if c.op != .Col || !g.vtab_of(w, c.tab) { return }
+    let aux: u8 = match x.op { .Ne => 68, .IsNot => 69, _ => 70 }
+    let r = if x.r == 0 { g.a.add(Expr { op: .Null }) } else { x.r }
+    if (g.usage(w, r) & g.usage(w, x.l)) != 0 { return }
+    w.terms.push(Term { e: g.a.add(Expr { op: x.op, l: x.l, r, flags: x.flags, join: x.join }), parent: i.to_i32(), flags: TF_VIRTUAL, cur: c.tab, col: c.col, op: WO_AUX, aux, right: g.usage(w, r), all: w.terms[i].all, prob: w.terms[i].prob })
+    w.terms[i].children += 1
+    w.terms[i].flags |= TF_COPIED
+}
+
+/// x LIKE 'abc%' also means x >= 'ABC' and x < 'abd'.
+fn Gen.like_terms(mut g: Gen, mut w: Where, i: u64) needs { Sys } fails { SqlErr } {
+    let x = g.a.e(w.terms[i].e)
+    let nm = lower_name(g.a.text(x.s))
+    let glob = nm == "glob"
+    if !(nm == "like" || glob) { return }
+    let n = g.a.len(x.list)
+    if n != 2 && !(n == 3 && !glob) { return }
+    let (fc, _) = g.function(nm, n.to_i64())
+    if fc is .Some(q) { if q.host != 0 { return } }
+    let nocase = !glob && !g.c.case_like
+    let esc: u8 = 0
+    if n == 3 { let y = g.a.e(g.a.item(x.list, 2).e); if y.op != .Str { return }; let b: [u8] = g.a.strs[y.s.to_u64()]; if b.len() != 1 || b[0] == '%' || b[0] == '_' { return }; esc = b[0] }
+    let p = g.a.e(strip_collate(g.a, g.a.item(x.list, 0).e))
+    let left = g.a.item(x.list, 1).e
+    if p.op != .Str { return }
+    let z: Vec<u8> = []
+    z.push_str(g.a.strs[p.s.to_u64()])
+    let pre: Vec<u8> = []
+    let k: u64 = 0
+    let all: u8 = if glob { '*' } else { '%' }
+    let one: u8 = if glob { '?' } else { '_' }
+    let set: u8 = if glob { '[' } else { 0 }
+    while k < z.len() && z[k] != all && z[k] != one && (set == 0 || z[k] != set) {
+        if esc != 0 && z[k] == esc { if k + 1 >= z.len() { break }; k += 1 }
+        pre.push(z[k])
+        k += 1
+    }
+    // an end of 0xFF, or in the middle of a character, does not work
+    if pre.len() == 0 || pre[pre.len() - 1] == 0xFF { return }
+    let complete = k + 1 == z.len() && z[k] == all
+    while pre.len() > 0 && (pre[pre.len() - 1] >= 0x80) { let _ = pre.pop() ?? 0; complete = false }
+    if pre.len() == 0 { return }
+    let lc = g.a.e(left)
+    let is_text = lc.op == .Col && g.aff(left) == AFF_TEXT && !(lc.of.some() && lc.of.db != DB_EPHEMERAL && g.table_kind(lc.of) == 'x')
+    if !is_text {
+        // text that looks like a number may be stored as one
+        let ok = !(is_digit(pre[0]) || pre[0] == '-' || pre[0] == '+' || pre[0] == '.')
+        if ok { let nv = read_number(pre.view_of()); if nv.prefix && pre.len() > 0 && is_digit(pre[0]) { ok = false } }
+        if !ok || pre.len() == 1 && pre[0] == '-' { return }
+    }
+    if g.indexable(w, left)? is .None { return }
+    let lo: Vec<u8> = pre.clone()
+    let hi: Vec<u8> = pre.clone()
+    if nocase {
+        for q in 0..lo.len() { lo[q] = upper(lo[q]); hi[q] = lower(hi[q]) }
+    }
+    let e = hi.len() - 1
+    if nocase && hi[e] == '@' { complete = false }
+    hi[e] += 1
+    if nocase && complete { w.terms[i].flags |= TF_LIKE }
+    let coll = if nocase { "NOCASE" } else { "BINARY" }
+    for q in 0..2u64 {
+        let s = g.a.str(lossy(if q == 0 { lo.view_of() } else { hi.view_of() }))
+        let lit = g.a.add(Expr { op: .Str, s })
+        let cs = g.a.str(coll.clone())
+        let l2 = g.a.add(Expr { op: .Collate, l: g.a.copy_expr(left), s: cs })
+        let y = g.a.add(Expr { op: if q == 0 { .Ge } else { .Lt }, l: l2, r: lit, flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join })
+        w.terms.push(Term { e: y, flags: TF_VIRTUAL | TF_LIKE_OPT, prob: 1 })
+        let at = w.terms.len() - 1
+        g.analyze_term(mut w, at)?
+        // then the LIKE itself need not be tested, at least not for text
+        if complete { w.terms[at].parent = i.to_i32(); w.terms[i].children += 1 }
+    }
+}
+
+/// OR: all terms on one column become an IN; otherwise each may use an index of its own.
+fn Gen.analyze_or(mut g: Gen, mut w: Where, i: u64) needs { Sys } fails { SqlErr } {
+    let e = w.terms[i].e
+    let x = g.a.e(e)
+    let parts: Vec<u32> = []
+    g.disjuncts(e, mut parts)
+    // the columns every part compares with =
+    let cols: Vec<(i32, i32)> = []
+    let first = true
+    let index_ok: u64 = 0xFFFFFFFFFFFFFFFF
+    for p in parts {
+        let mine: Vec<(i32, i32)> = []
+        let m: u64 = 0
+        let sub: Vec<u32> = []
+        g.conjuncts(p, mut sub)
+        for q in sub {
+            let y = g.a.e(q)
+            let k = op_mask(y.op)
+            if k == 0 { continue }
+            let lu = g.usage(w, y.l)
+            let ru = if y.op == .In { if y.sel != 0 { g.select_usage(w, y.sel) } else { let r: u64 = 0; for z in 0..g.a.len(y.list) { r |= g.usage(w, g.a.item(y.list, z).e) }; r } } else { g.usage(w, y.r) }
+            if (lu & ru) != 0 { continue }
+            if g.width(y.l) != 1 { continue }
+            if g.indexable(w, y.l)? is .Some((c, col, _)) { m |= w.mask_of(c); if sub.len() == 1 && y.op == .Eq && col != -2 { mine.push((c, col)) } }
+            if y.r != 0 { if g.indexable(w, y.r)? is .Some((c, col, _)) { m |= w.mask_of(c); if sub.len() == 1 && y.op == .Eq && col != -2 { mine.push((c, col)) } } }
+        }
+        index_ok &= m
+        if first { cols = mine } else { cols.retain { c => mine.contains(c) } }
+        first = false
+    }
+    if index_ok != 0 { w.terms[i].op = WO_OR; w.terms[i].flags |= TF_OR_OK; w.terms[i].aux = 0; w.terms[i].right = index_ok }
+    if cols.len() == 0 || parts.len() < 2 { return }
+    let (cur, col) = cols[0]
+    // x = a OR x = b: with one affinity and collation on both sides
+    let list: Vec<Item> = []
+    let left: u32 = 0
+    for p in parts {
+        let y = g.a.e(p)
+        let l = g.a.e(strip_collate(g.a, y.l))
+        let (a, b) = if l.op == .Col && l.tab == cur && l.col == col { (y.l, y.r) } else { (y.r, y.l) }
+        if left == 0 { left = a }
+        else if g.compare_coll(a, b) != g.compare_coll(left, 0) { return }
+        if a != y.l && g.compare_coll(y.l, y.r) != g.compare_coll(a, 0) { return }
+        let ra = g.aff(b)
+        let la = g.aff(a)
+        if ra != AFF_NONE && ra != la { return }
+        list.push(Item { e: g.a.copy_expr(b) })
+    }
+    let l2 = g.a.copy_expr(left)
+    let ls = g.a.list_of(list)
+    let q = g.a.add(Expr { op: .In, l: l2, list: ls, flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join })
+    w.terms.push(Term { e: q, parent: i.to_i32(), flags: TF_VIRTUAL, prob: w.terms[i].prob })
+    let at = w.terms.len() - 1
+    g.analyze_term(mut w, at)?
+    w.terms[i].children += 1
+    w.terms[i].op = 0
+    w.terms[i].flags &= ~TF_OR_OK
+}
+pub fn Gen.disjuncts(g: Gen, e: u32, mut out: Vec<u32>) { let x = g.a.e(e); if x.op == .Or { g.disjuncts(x.l, mut out); g.disjuncts(x.r, mut out) } else { out.push(e) } }
+
+// ---------------------------------------------------------------- ways to read a table
+
+fn est_log(n: i32) -> i32 { if n <= 10 { 0 } else { log_est(n.to_u64()) - 33 } }
+
+/// Terms with one of these operators on the column at place `k` of an index (or the rowid if ix < 0).
+fn Gen.scan(mut g: Gen, w: Where, it: SrcItem, ix: i64, k: u64, ops: u32) -> Vec<i32> needs { Sys } fails { SqlErr } {
+    let out: Vec<i32> = []
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    let col: i32 = -1
+    let coll: u8 = 0
+    let aff: u8 = AFF_INTEGER
+    let ixe: u32 = 0
+    if ix >= 0 {
+        let q = ix.to_u64()
+        col = g.c.dbs[d].tabs[t].indexes[q].cols[k].col
+        coll = g.c.dbs[d].tabs[t].indexes[q].cols[k].coll
+        if col == g.c.dbs[d].tabs[t].ipk { col = -1 }
+        if col >= 0 { aff = g.c.dbs[d].tabs[t].cols[col.to_u64()].aff }
+        if col == -2 { for z in g.ix_list(it)? { if z.ix.to_i64() == ix && z.col.to_u64() == k { ixe = z.e; aff = z.aff } } }
+    }
+    // the column itself, and those it is equal to
+    let eqs: Vec<(i32, i32)> = [(it.cur, col)]
+    let n: u64 = 0
+    while n < eqs.len() {
+        let (ec, ek) = eqs[n]
+        for i in 0..w.terms.len() {
+            let x = w.terms[i]
+            if x.cur != ec || x.col != ek || (x.op & (ops | WO_EQUIV)) == 0 { continue }
+            if ek == -2 && g.a.differ(x.ix_e, ixe, -9) != 0 && x.ix_e != ixe { continue }
+            let y = g.a.e(x.e)
+            if n > 0 && (y.flags & EF_OUTER_ON) != 0 { continue }
+            if (x.op & WO_EQUIV) != 0 && eqs.len() < 11 {
+                let r = g.a.e(strip_collate(g.a, y.r))
+                if r.op == .Col { if !eqs.contains((r.tab, r.col)) { eqs.push((r.tab, r.col)) } }
+            }
+            if (x.op & ops) == 0 { continue }
+            if ix >= 0 && (x.op & (WO_ISNULL | WO_AUX)) == 0 {
+                if !g.aff_ok(x.e, aff) { continue }
+                let c = if y.op == .In && y.sel == 0 { g.compare_coll(y.l, 0) } else if y.op == .In { g.compare_coll(y.l, g.a.item(g.a.sels[y.sel.to_u64()].cols, 0).e) } else { g.compare_coll(y.l, y.r) }
+                if c != coll && !(aff >= AFF_NUMERIC && false) { continue }
+            }
+            if (x.op & (WO_EQ | WO_IS)) != 0 && n > 0 { let r = g.a.e(y.r); if r.op == .Col && r.tab == eqs[0].0 && r.col == eqs[0].1 { continue } }
+            out.push(i.to_i32())
+        }
+        n += 1
+    }
+    out
+}
+/// Whether an index on a column with this affinity can be used for the comparison.
+fn Gen.aff_ok(g: Gen, e: u32, aff: u8) -> bool {
+    let a = g.comparison_aff(e)
+    if a < AFF_TEXT { return true }
+    if a == AFF_TEXT { return aff == AFF_TEXT }
+    aff >= AFF_NUMERIC
+}
+
+fn Gen.adjust_out(mut g: Gen, w: Where, mut l: Loop, rows: i32) {
+    let not_allowed = ~(l.prereq | l.self_)
+    let reduce: i32 = 0
+    for i in 0..w.terms.len() {
+        let x = w.terms[i]
+        if (x.all & not_allowed) != 0 || (x.all & l.self_) == 0 || (x.flags & TF_VIRTUAL) != 0 { continue }
+        let used = false
+        for j in l.terms { if j >= 0 && (j.to_u64() == i || w.terms[j.to_u64()].parent == i.to_i32()) { used = true } }
+        if used { continue }
+        if x.prob <= 0 { l.out += x.prob }
+        else {
+            l.out -= 1
+            if (x.op & (WO_EQ | WO_IS)) != 0 {
+                let r = g.a.e(x.e).r
+                let k: i32 = 20
+                if r != 0 { if const_int(g.a, r) is .Some(v) && v >= -1 && v <= 1 { k = 10 } }
+                if reduce < k { w.terms.len(); reduce = k }
+            }
+        }
+    }
+    if l.out > rows - reduce { l.out = rows - reduce }
+}
+/// Keeps a loop unless a better one of the same kind is there, and drops those it makes useless.
+fn Where.keep(mut w: Where, move l: Loop) {
+    for i in 0..w.loops.len() {
+        let same = w.loops[i].tab == l.tab && w.loops[i].sort_ix == l.sort_ix
+        if !same { continue }
+        let p_auto = (w.loops[i].flags & LF_AUTO) != 0
+        if p_auto && l.skip == 0 && (l.flags & LF_INDEXED) != 0 && (l.flags & LF_COLUMN_EQ) != 0 && (w.loops[i].prereq & l.prereq) == l.prereq { let q = move l; w.loops[i] = move q; return }
+        // the one there is at least as good
+        if (w.loops[i].prereq & l.prereq) == w.loops[i].prereq && w.loops[i].setup <= l.setup && w.loops[i].run <= l.run && w.loops[i].out <= l.out { return }
+        if (w.loops[i].prereq & l.prereq) == l.prereq && w.loops[i].run >= l.run && w.loops[i].out >= l.out {
+            let q = move l
+            w.loops[i] = move q
+            // others it beats as well
+            let k = w.loops.len()
+            while k > i + 1 {
+                k -= 1
+                if w.loops[k].tab == w.loops[i].tab && w.loops[k].sort_ix == w.loops[i].sort_ix && (w.loops[k].prereq & w.loops[i].prereq) == w.loops[i].prereq && w.loops[k].run >= w.loops[i].run && w.loops[k].out >= w.loops[i].out { let _ = try w.loops.remove(k) }
+            }
+            return
+        }
+    }
+    w.loops.push(move l)
+}
+
+/// All ways to use the next column of an index, after those in `l`.
+fn Gen.index_loops(mut g: Gen, mut w: Where, it: SrcItem, ix: i64, l0: Loop, in_mul: i32) needs { Sys } fails { SqlErr } {
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    let rows0 = g.c.dbs[d].tabs[t].rows
+    let n_key: u64 = 1
+    let n_all: u64 = 1
+    let est: Vec<i32> = [rows0, 0]
+    let uniq = true
+    let uniq_nn = true
+    let sz: i32 = 0
+    let tsz = if g.c.dbs[d].tabs[t].sz < 1 { 1 } else { g.c.dbs[d].tabs[t].sz }
+    let unordered = false
+    let no_skip = true
+    let has_stat = false
+    if ix >= 0 {
+        let q = ix.to_u64()
+        n_key = g.c.dbs[d].tabs[t].indexes[q].n_key
+        n_all = g.c.dbs[d].tabs[t].indexes[q].cols.len()
+        if g.c.dbs[d].tabs[t].without_rowid && g.c.dbs[d].tabs[t].indexes[q].kind == 'p' { n_all = n_key }
+        est = g.c.dbs[d].tabs[t].indexes[q].est.clone()
+        uniq = g.c.dbs[d].tabs[t].indexes[q].uniq != 0
+        uniq_nn = g.c.dbs[d].tabs[t].indexes[q].uniq_not_null
+        sz = g.c.dbs[d].tabs[t].indexes[q].sz
+        unordered = g.c.dbs[d].tabs[t].indexes[q].unordered
+        no_skip = g.c.dbs[d].tabs[t].indexes[q].no_skip
+        has_stat = g.c.dbs[d].tabs[t].indexes[q].has_stat
+    } else { sz = 3; if g.c.dbs[d].tabs[t].sz < 1 { tsz = 1 } }
+    let n = l0.n_eq
+    if n >= n_all { return }
+    let ops: u32 = WO_EQ | WO_IN | WO_GT | WO_GE | WO_LT | WO_LE | WO_ISNULL | WO_IS
+    if (l0.flags & LF_BTM) != 0 { ops = WO_LT | WO_LE }
+    if unordered { ops &= ~(WO_GT | WO_GE | WO_LT | WO_LE) }
+    let log_size = est_log(est[0])
+    for ti in g.scan(w, it, ix, n, ops)? {
+        let x = w.terms[ti.to_u64()]
+        let y = g.a.e(x.e)
+        if x.op == WO_ISNULL && ix >= 0 && g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols[n].col >= 0 && g.c.dbs[d].tabs[t].cols[g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols[n].col.to_u64()].not_null != 0 && !false { continue }
+        if x.op == WO_ISNULL && ix < 0 { continue }
+        if (x.right & l0.self_) != 0 { continue }
+        if (x.flags & TF_LIKE_OPT) != 0 && (x.op & (WO_LT | WO_LE)) != 0 && (l0.flags & LF_BTM) == 0 { continue }
+        // the condition of an outer join is only for its own table
+        if (it.jt & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0 && !((y.flags & EF_OUTER_ON) != 0 && y.join == it.cur) {
+            if (it.jt & (JT_LEFT | JT_LTORJ)) != 0 && ((y.flags & (EF_OUTER_ON | EF_INNER_ON)) == 0 && (it.jt & JT_LTORJ) != 0) { continue }
+            if (it.jt & JT_LEFT) != 0 && (x.op & (WO_IS | WO_ISNULL)) != 0 { continue }
+            if (it.jt & JT_LTORJ) != 0 || (it.jt & JT_RIGHT) != 0 { continue }
+        }
+        if uniq && n + 1 >= n_key && false { }
+        let l = l0.clone()
+        l.flags = l0.flags
+        l.terms.push(ti)
+        l.prereq = (l0.prereq | x.right) & ~l.self_
+        let n_in: i32 = 0
+        if (x.op & WO_IN) != 0 {
+            l.flags |= LF_COLUMN_IN
+            if y.sel != 0 {
+                // a list from a subquery has 25 values
+                n_in = 46
+                for k in 0..l.terms.len() - 1 { if l.terms[k] >= 0 && w.terms[l.terms[k].to_u64()].e == x.e { n_in = 0 } }
+            } else { n_in = log_est(g.a.len(y.list)) }
+            if has_stat && log_size >= 10 {
+                // worth it only if the list is short compared with going over all entries
+                let m = est[n]
+                let r = log_size
+                let safety: i32 = 10
+                let xx = m + log_size + safety - (n_in + r)
+                if xx < 0 { continue }
+            }
+        } else if (x.op & (WO_EQ | WO_IS)) != 0 {
+            l.flags |= LF_COLUMN_EQ
+            let is_row = ix < 0
+            if is_row || (in_mul == 0 && n + 1 == n_key && uniq && ix >= 0) {
+                if is_row || uniq_nn || (n_key == 1 && uniq && x.op == WO_EQ | (x.op & WO_EQUIV)) { l.flags |= LF_ONE_ROW } else { l.flags |= LF_UNQ_WANTED }
+            }
+        } else if (x.op & WO_ISNULL) != 0 { l.flags |= LF_COLUMN_NULL }
+        else if (x.op & (WO_GT | WO_GE)) != 0 {
+            l.flags |= LF_COLUMN_RANGE | LF_BTM
+            if (x.flags & TF_LIKE_OPT) != 0 {
+                // both limits together
+                l.terms.push(ti + 1)
+                l.flags |= LF_TOP
+            }
+        } else { l.flags |= LF_COLUMN_RANGE | LF_TOP }
+        // how many rows
+        if (l.flags & LF_COLUMN_RANGE) != 0 {
+            let lo = -1
+            let hi = -1
+            if (l.flags & LF_BTM) != 0 { lo = l.terms[l.n_eq] }
+            if (l.flags & LF_TOP) != 0 { hi = l.terms[l.terms.len() - 1] }
+            let m = l.out
+            for b in [lo, hi] { if b >= 0 { let p = w.terms[b.to_u64()].prob; if p <= 0 { m += p } else if (w.terms[b.to_u64()].flags & TF_VIRTUAL) == 0 || true { m -= 20 } } }
+            if lo >= 0 && hi >= 0 && w.terms[lo.to_u64()].prob > 0 && w.terms[hi.to_u64()].prob > 0 { m -= 20 }
+            let o = l.out - (if lo >= 0 { 1 } else { 0 }) - (if hi >= 0 { 1 } else { 0 })
+            if m < 10 { m = 10 }
+            l.out = if m < o { m } else { o }
+        } else {
+            l.n_eq += 1
+            if x.prob <= 0 && ix >= 0 { l.out += x.prob; l.out -= n_in }
+            else {
+                l.out += (if n + 1 < est.len() { est[n + 1] } else { 0 }) - est[n]
+                if (x.op & WO_ISNULL) != 0 { l.out += 10 }
+            }
+        }
+        let cost_ix = l.out + 1 + (15 * sz) / tsz
+        l.run = log_add(log_size, cost_ix)
+        if (l.flags & (LF_IDX_ONLY | LF_IPK)) == 0 { l.run = log_add(l.run, l.out + 16) }
+        let plain_out = l.out
+        l.run += in_mul + n_in
+        l.out += in_mul + n_in
+        g.adjust_out(w, mut l, rows0)
+        let next = l.clone()
+        w.keep(move l)
+        next.out = if (next.flags & LF_COLUMN_RANGE) != 0 { l0.out } else { plain_out }
+        if (next.flags & LF_TOP) == 0 && next.n_eq < n_all && (next.n_eq < n_key || (ix >= 0 && !g.c.dbs[d].tabs[t].without_rowid && true)) && ix >= 0 {
+            if next.n_eq < n_key || (next.n_eq < n_all && !uniq) { g.index_loops(mut w, it, ix, next, in_mul + n_in)? }
+        } else if ix < 0 && (next.flags & LF_COLUMN_RANGE) != 0 && (next.flags & LF_TOP) == 0 { g.index_loops(mut w, it, ix, next, in_mul + n_in)? }
+    }
+    // going over the first columns without a condition on them, if they have few values
+    if l0.n_eq == l0.skip && n + 1 < n_key && l0.terms.len() == l0.n_eq && !no_skip && has_stat && est[n + 1] >= 42 {
+        let l = l0.clone()
+        l.n_eq += 1
+        l.skip += 1
+        l.terms.push(-1)
+        l.flags |= LF_SKIP
+        let m = est[n] - est[n + 1]
+        l.out -= m
+        m += 5
+        g.index_loops(mut w, it, ix, l, m + in_mul)?
+    }
+}
+
+/// Whether an index keeps to a part of the order that is asked for.
+fn Gen.helps_order(mut g: Gen, w: Where, it: SrcItem, ix: u64) -> bool needs { Sys } fails { SqlErr } {
+    if w.order == 0 { return false }
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    if g.c.dbs[d].tabs[t].indexes[ix].unordered { return false }
+    for i in 0..g.a.len(w.order) {
+        let e = strip_collate(g.a, g.a.item(w.order, i).e)
+        let x = g.a.e(e)
+        if x.op == .Col && x.tab == it.cur {
+            if x.col < 0 { return true }
+            for k in 0..g.c.dbs[d].tabs[t].indexes[ix].n_key { if g.c.dbs[d].tabs[t].indexes[ix].cols[k].col == x.col { return true } }
+        } else if g.c.dbs[d].tabs[t].indexes[ix].has_expr {
+            for z in g.ix_list(it)? { if z.ix.to_u64() == ix && g.a.differ(e, z.e, it.cur) == 0 { return true } }
+        }
+    }
+    false
+}
+/// Whether the WHERE clause makes sure that a partial index has all rows that are wanted.
+fn Gen.partial_ok(mut g: Gen, w: Where, it: SrcItem, ix: u64) -> bool needs { Sys } fails { SqlErr } {
+    let text = g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].indexes[ix].where_.clone()
+    if text == "" { return true }
+    if (it.jt & JT_LTORJ) != 0 { return false }
+    let e = g.parse_expr(text)?
+    g.resolve_self(e, it.tab, it.cur, NF_PARTIAL)?
+    let parts: Vec<u32> = []
+    g.conjuncts(e, mut parts)
+    for p in parts {
+        let ok = false
+        for x in w.terms {
+            if (x.flags & TF_VIRTUAL) != 0 && x.parent >= 0 && false { continue }
+            let y = g.a.e(x.e)
+            if (it.jt & (JT_LEFT | JT_RIGHT)) != 0 && !((y.flags & EF_OUTER_ON) != 0 && y.join == it.cur) { continue }
+            if (it.jt & (JT_LEFT)) == 0 && (y.flags & EF_OUTER_ON) != 0 { continue }
+            if g.implies(x.e, p, it.cur) { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    true
+}
+/// Whether p being true makes q true.
+fn Gen.implies(g: Gen, p: u32, q: u32, cur: i32) -> bool {
+    if g.a.differ(p, q, cur) == 0 { return true }
+    let y = g.a.e(q)
+    if y.op == .Or && (g.implies(p, y.l, cur) || g.implies(p, y.r, cur)) { return true }
+    if y.op == .And { return g.implies(p, y.l, cur) && g.implies(p, y.r, cur) }
+    if y.op == .NotNull { return g.not_null_if(p, y.l, cur) }
+    let x = g.a.e(p)
+    // a = b seen from the other side
+    if x.op == .Eq && y.op == .Eq && g.a.differ(x.l, y.r, cur) == 0 && g.a.differ(x.r, y.l, cur) == 0 { return true }
+    false
+}
+/// Whether `v` cannot be NULL if `p` is true.
+fn Gen.not_null_if(g: Gen, p: u32, v: u32, cur: i32) -> bool {
+    if p == 0 { return false }
+    if g.a.differ(p, v, cur) == 0 { return g.a.op(v) != .Null }
+    let x = g.a.e(p)
+    match x.op {
+        .In => return x.sel == 0 && g.not_null_if(x.l, v, cur),
+        .Between => return g.not_null_if(x.l, v, cur),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge | .Plus | .Minus | .BitOr | .Shl | .Shr | .Concat | .Mul | .BitAnd | .Div | .Rem => return g.not_null_if(x.l, v, cur) || g.not_null_if(x.r, v, cur),
+        .UPlus | .Neg | .BitNot | .Collate => return g.not_null_if(x.l, v, cur),
+        .Truth => return x.l != 0 && (x.n & 2) == 0 && g.not_null_if(x.l, v, cur),
+        .NotNull => return g.a.differ(x.l, v, cur) == 0,
+        _ => return false,
+    }
+}
+
+/// Whether an index has all columns of its table that the query uses.
+fn Gen.covers(g: Gen, it: SrcItem, ix: u64) -> bool {
+    if it.used == 0 { return true }
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    let have: u64 = 0
+    for c in 0..g.c.dbs[d].tabs[t].indexes[ix].cols.len() { let k = g.c.dbs[d].tabs[t].indexes[ix].cols[c].col; if k >= 0 && k < 63 && g.c.dbs[d].tabs[t].cols[k.to_u64()].gen == 0 { have |= 1u64 << k.to_u64() } }
+    let need = it.used
+    let p = g.c.dbs[d].tabs[t].ipk
+    if p >= 0 && p < 63 { need &= ~(1u64 << p.to_u64()) }
+    (need & ~have) == 0
+}
+
+fn Gen.table_loops(mut g: Gen, mut w: Where, i: u64, prereq: u64) needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[w.src.to_u64()].items[i]
+    let self_ = 1u64 << i
+    let kind = g.table_kind(it.tab)
+    if kind == 'x' { g.vtab_loops(mut w, i, prereq)?; return }
+    let eph = it.tab.db == DB_EPHEMERAL
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    let rows: i32 = if eph { g.eph[t].rows } else { g.c.dbs[d].tabs[t].rows }
+    let tsz: i32 = if eph { g.eph[t].sz } else { g.c.dbs[d].tabs[t].sz }
+    if tsz < 1 { tsz = 1 }
+    let no_rowid = !eph && g.c.dbs[d].tabs[t].without_rowid
+    // an index made for this query
+    if !w.or_sub && (w.flags & W_RIGHT) == 0 && !g.c.flag(CF_NO_AUTO_INDEX) && it.indexed_by == 0 && !it.not_indexed && !no_rowid && !it.correlated && !it.recursive && !(false) && (it.jt & JT_RIGHT) == 0 {
+        for k in 0..w.terms.len() {
+            let x = w.terms[k]
+            if (x.right & self_) != 0 { continue }
+            if g.can_drive_index(w, x, it, 0) {
+                let l = Loop { self_, tab: i, flags: LF_AUTO, n_eq: 1, terms: [k.to_i32()], sort_ix: 0 }
+                let log = est_log(rows)
+                l.setup = log + rows
+                if !eph { l.setup += 28 } else { l.setup -= 25 }
+                if l.setup < 0 { l.setup = 0 }
+                l.out = 43
+                l.run = log_add(log, 43)
+                l.prereq = prereq | x.right
+                w.keep(move l)
+            }
+        }
+    }
+    // the table by rowid
+    if !no_rowid && it.indexed_by == 0 {
+        let l = Loop { self_, tab: i, flags: LF_IPK, prereq, sort_ix: if w.order != 0 { 1 } else { 0 } }
+        l.out = rows
+        l.run = rows + 16 - (if !eph && g.c.dbs[d].tabs[t].has_stat { 2 } else { 0 })
+        g.adjust_out(w, mut l, rows)
+        w.keep(move l)
+        if !eph {
+            let b = Loop { self_, tab: i, flags: LF_IPK, prereq, out: rows, sort_ix: 1 }
+            g.index_loops(mut w, it, -1, b, 0)?
+        }
+    }
+    if eph || it.not_indexed && !no_rowid { return }
+    let found = it.indexed_by == 0
+    let sort_ix: u8 = 1
+    for k in 0..g.c.dbs[d].tabs[t].indexes.len() {
+        if it.indexed_by != 0 && !eq_name(g.c.dbs[d].tabs[t].indexes[k].name, g.a.strs[it.indexed_by.to_u64()]) { continue }
+        if it.not_indexed && g.c.dbs[d].tabs[t].indexes[k].kind != 'p' { continue }
+        found = true
+        sort_ix += 1
+        let is_pk = no_rowid && g.c.dbs[d].tabs[t].indexes[k].kind == 'p'
+        let partial = g.c.dbs[d].tabs[t].indexes[k].where_ != ""
+        if partial && !g.partial_ok(w, it, k)? { if it.indexed_by != 0 { fail logic_err("no query solution") }; continue }
+        let n0 = g.c.dbs[d].tabs[t].indexes[k].est[0]
+        let l = Loop { self_, tab: i, prereq, ix: k.to_i64(), out: n0 }
+        let order = g.helps_order(w, it, k)?
+        l.sort_ix = if order { sort_ix } else { 0 }
+        let isz = g.c.dbs[d].tabs[t].indexes[k].sz
+        if is_pk { l.flags = LF_INDEXED | LF_IDX_ONLY }
+        else if g.covers(it, k) { l.flags = LF_INDEXED | LF_IDX_ONLY }
+        else { l.flags = LF_INDEXED }
+        if partial { l.flags |= LF_PARTIAL }
+        let only = (l.flags & LF_IDX_ONLY) != 0
+        if order || no_rowid || partial || it.indexed_by != 0 || (only && !g.c.dbs[d].tabs[t].indexes[k].unordered && isz < tsz && (w.flags & W_ONEPASS) == 0) {
+            let s = l.clone()
+            s.run = n0 + 1 + (15 * isz) / tsz
+            if !only {
+                let look = n0 + 16
+                // conditions the index can test without the table
+                for ti in 0..w.terms.len() {
+                    let x = w.terms[ti]
+                    if !g.covered_expr(x.e, it, k) { continue }
+                    if x.prob <= 0 { look += x.prob } else { look -= 1; if (x.op & (WO_EQ | WO_IS)) != 0 { look -= 19 } }
+                    if false { break }
+                }
+                s.run = log_add(s.run, look)
+            }
+            g.adjust_out(w, mut s, n0)
+            if !((it.jt & JT_RIGHT) != 0 && partial) { w.keep(move s) }
+        }
+        l.prereq = prereq
+        g.index_loops(mut w, it, k.to_i64(), l, 0)?
+    }
+    if !found { fail logic_err("no such index: ${g.a.strs[it.indexed_by.to_u64()]}") }
+}
+fn Gen.covered_expr(g: Gen, e: u32, it: SrcItem, ix: u64) -> bool {
+    if e == 0 { return true }
+    let x = g.a.e(e)
+    if x.op == .Col { if x.tab != it.cur { return false }; if x.col < 0 { return true }; return g.c.dbs[it.tab.db.to_u64()].tabs[it.tab.no.to_u64()].indexes[ix].place(x.col) >= 0 }
+    if x.sel != 0 || (x.op == .Fn && !g.is_const_fn(e)) { return false }
+    if !g.covered_expr(x.l, it, ix) || !g.covered_expr(x.r, it, ix) { return false }
+    for i in 0..g.a.len(x.list) { if !g.covered_expr(g.a.item(x.list, i).e, it, ix) { return false } }
+    true
+}
+fn Gen.can_drive_index(g: Gen, w: Where, x: Term, it: SrcItem, not_ready: u64) -> bool {
+    if x.cur != it.cur || (x.op & (WO_EQ | WO_IS)) == 0 || (x.right & not_ready) != 0 || x.col < 0 { return false }
+    let y = g.a.e(x.e)
+    if (it.jt & (JT_LEFT | JT_LTORJ | JT_RIGHT)) != 0 {
+        if !((y.flags & EF_OUTER_ON) != 0 && y.join == it.cur) && !((y.flags & EF_INNER_ON) != 0 && (it.jt & JT_LTORJ) != 0 && false) { return false }
+    }
+    if x.right == 0 && g.is_const(y.r) && false { return false }
+    g.aff_ok(x.e, g.col_aff(it.tab, x.col))
+}
+
+/// The part of an OR: the cheapest loops of each side together.
+fn Gen.or_loops(mut g: Gen, mut w: Where, i: u64, prereq: u64) needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[w.src.to_u64()].items[i]
+    let self_ = 1u64 << i
+    if (it.jt & JT_RIGHT) != 0 || it.tab.db == DB_EPHEMERAL { return }
+    for ti in 0..w.terms.len() {
+        let x = w.terms[ti]
+        if (x.op & WO_OR) == 0 || (x.right & self_) == 0 { continue }
+        if (it.jt & JT_LEFT) != 0 && (g.a.e(x.e).flags & EF_OUTER_ON) == 0 && false { continue }
+        let parts: Vec<u32> = []
+        g.disjuncts(x.e, mut parts)
+        // sums of the ways of each part: (prereq, run, out)
+        let sum: Vec<(u64, i32, i32)> = []
+        let first = true
+        let ok = true
+        for p in parts {
+            let s = Where { src: w.src, curs: w.curs.clone(), n_base: w.n_base, or_sub: true, flags: w.flags }
+            g.split_terms(mut s, p, .And)
+            for z in 0..s.terms.len() { let q = s.terms[z].e; let f = g.a.e(q); if (g.a.e(x.e).flags & (EF_OUTER_ON | EF_INNER_ON)) != 0 { g.a.ex[q.to_u64()].flags |= g.a.e(x.e).flags & (EF_OUTER_ON | EF_INNER_ON); g.a.ex[q.to_u64()].join = g.a.e(x.e).join } }
+            g.analyze_terms(mut s)?
+            if g.table_kind(it.tab) == 'x' { g.vtab_loops(mut s, i, prereq)? } else { g.table_loops(mut s, i, prereq)? }
+            let mine: Vec<(u64, i32, i32)> = []
+            for l in s.loops { or_insert(mut mine, l.prereq, l.run, l.out) }
+            if mine.len() == 0 { ok = false; break }
+            if first { sum = move mine; first = false }
+            else {
+                let prev = move sum
+                sum = []
+                for (a, r, o) in prev { for (b, r2, o2) in mine { or_insert(mut sum, a | b, log_add(r, r2), log_add(o, o2)) } }
+            }
+        }
+        if !ok { continue }
+        for (p, r, o) in sum {
+            // for the table of rows seen
+            let l = Loop { self_, tab: i, flags: LF_OR, terms: [ti.to_i32()], prereq: p | prereq, run: r + 1, out: o }
+            w.keep(move l)
+        }
+    }
+}
+fn or_insert(mut set: Vec<(u64, i32, i32)>, prereq: u64, run: i32, out: i32) {
+    for i in 0..set.len() {
+        let (p, r, o) = set[i]
+        if run <= r && (prereq & p) == prereq { set[i] = (prereq, run, if o < out { o } else { out }); return }
+        if r <= run && (p & prereq) == p { return }
+    }
+    if set.len() < 3 { set.push((prereq, run, out)); return }
+    let worst: u64 = 0
+    for i in 1..set.len() { if set[worst].1 < set[i].1 { worst = i } }
+    if set[worst].1 <= run { return }
+    set[worst] = (prereq, run, out)
+}
+
+fn Gen.all_loops(mut g: Gen, mut w: Where) needs { Sys } fails { SqlErr } {
+    let prior: u64 = 0
+    let prereq: u64 = 0
+    let has_right = false
+    let after_right = false
+    let n = w.n_base
+    for i in 0..n { if (g.a.srcs[w.src.to_u64()].items[i].jt & JT_RIGHT) != 0 { has_right = true } }
+    for i in 0..n {
+        let it = g.a.srcs[w.src.to_u64()].items[i]
+        // outer and cross joins fix the order
+        if after_right || (it.jt & (JT_OUTER | JT_CROSS | JT_LTORJ)) != 0 {
+            if (it.jt & (JT_LTORJ | JT_CROSS)) != 0 { after_right = true }
+            prereq |= prior
+        } else { prereq = 0 }
+        if (it.jt & JT_CROSS) != 0 { }
+        if g.table_kind(it.tab) == 'x' {
+            // later outer joins also keep their place
+            g.vtab_loops(mut w, i, prereq)?
+        } else { g.table_loops(mut w, i, prereq)? }
+        g.or_loops(mut w, i, prereq)?
+        prior |= 1u64 << i
+    }
+}
+
+// ---------------------------------------------------------------- the order of loops
+
+/// How many terms of ORDER BY (or DISTINCT, or GROUP BY) the loops of a path keep to; -1 while it is open.
+fn Gen.satisfies(mut g: Gen, w: Where, path: Path, order: u32, flags: u32, n_loop: u64, last: u64, mut rev_mask: u64) -> i64 needs { Sys } fails { SqlErr } {
+    if order == 0 { return 0 }
+    let n = g.a.len(order)
+    if n > 63 { return 0 }
+    let done: u64 = 0
+    let all = (1u64 << n) - 1
+    let distinct_before: u64 = 0
+    let ready: u64 = 0
+    let is_distinct = true
+    rev_mask = 0
+    let eq_ops: u32 = WO_EQ | WO_IS | WO_ISNULL
+    if (flags & (W_MIN | W_MAX | W_USE_LIMIT)) != 0 { eq_ops |= WO_IN }
+    let i: u64 = 0
+    while is_distinct && done < all && i <= n_loop {
+        if i > 0 { ready |= w.loops[if i - 1 < path.loops.len() { path.loops[i - 1] } else { last }].self_ }
+        let li = if i < n_loop { path.loops[i] } else { last }
+        let fl = w.loops[li].flags
+        let tab = w.loops[li].tab
+        if (fl & LF_VTAB) != 0 { if w.loops[li].plan.ordered && w.order == order { done = all }; break }
+        let it = g.a.srcs[w.src.to_u64()].items[tab]
+        // columns that are fixed by a constant or an earlier loop
+        for k in 0..n {
+            if (done & (1u64 << k)) != 0 { continue }
+            let e = strip_collate(g.a, g.a.item(order, k).e)
+            let x = g.a.e(e)
+            if x.op != .Col || x.tab != it.cur { continue }
+            for ti in 0..w.terms.len() {
+                let t = w.terms[ti]
+                if t.cur != it.cur || t.col != x.col || (t.op & eq_ops) == 0 || (t.right & ~ready) != 0 { continue }
+                if (g.a.e(t.e).flags & EF_OUTER_ON) != 0 && g.a.e(t.e).join != it.cur { continue }
+                if (t.op & WO_IN) != 0 { let used = false; for z in w.loops[li].terms { if z.to_i64() == ti.to_i64() { used = true } }; if !used { continue } }
+                if (t.op & (WO_EQ | WO_IS)) != 0 && x.col >= 0 {
+                    let c1 = g.coll(g.a.item(order, k).e)
+                    let y = g.a.e(t.e)
+                    let c2 = g.compare_coll(y.l, y.r)
+                    if (if c1 < 0 { 0 } else { c1 }) != c2.to_i32() { continue }
+                }
+                done |= 1u64 << k
+                break
+            }
+        }
+        if (fl & LF_ONE_ROW) == 0 {
+            let ix = w.loops[li].ix
+            let d = it.tab.db.to_u64()
+            let t = it.tab.no.to_u64()
+            let n_col: u64 = 1
+            let n_key: u64 = 1
+            if (fl & LF_IPK) != 0 { ix = -1 }
+            else if ix < 0 || it.tab.db == DB_EPHEMERAL || (fl & LF_AUTO) != 0 || g.c.dbs[d].tabs[t].indexes[ix.to_u64()].unordered { return 0 }
+            else {
+                n_key = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].n_key
+                n_col = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols.len()
+                if g.c.dbs[d].tabs[t].without_rowid && g.c.dbs[d].tabs[t].indexes[ix.to_u64()].kind == 'p' { n_col = n_key }
+                is_distinct = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].uniq != 0 && w.loops[li].skip == 0
+            }
+            if (fl & LF_OR) != 0 { return 0 }
+            let rev_set = false
+            let rev = false
+            let dist_col = false
+            let j: u64 = 0
+            while j < n_col {
+                let once = true
+                if j < w.loops[li].n_eq && j >= w.loops[li].skip {
+                    let op = w.terms[w.loops[li].terms[j].to_u64()].op
+                    if (op & eq_ops) != 0 && (op & WO_IN) == 0 {
+                        if (op & WO_ISNULL) != 0 { is_distinct = false }
+                        j += 1
+                        continue
+                    } else if (op & WO_IN) != 0 {
+                        // only one value of the list at a time
+                        let e = w.terms[w.loops[li].terms[j].to_u64()].e
+                        for z in j + 1..w.loops[li].n_eq { if w.loops[li].terms[z] >= 0 && w.terms[w.loops[li].terms[z].to_u64()].e == e { once = false } }
+                    }
+                }
+                let col: i32 = -1
+                let desc = false
+                let ic: u8 = 0
+                if ix >= 0 {
+                    col = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols[j].col
+                    desc = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols[j].desc
+                    ic = g.c.dbs[d].tabs[t].indexes[ix.to_u64()].cols[j].coll
+                    if col == g.c.dbs[d].tabs[t].ipk { col = -1 }
+                }
+                if is_distinct && (col == -2 || (col >= 0 && j >= w.loops[li].n_eq && g.c.dbs[d].tabs[t].cols[col.to_u64()].not_null == 0)) { is_distinct = false }
+                let match_: i64 = -1
+                for k in 0..n {
+                    if !once && match_ >= 0 { break }
+                    if (done & (1u64 << k)) != 0 { continue }
+                    let e = strip_collate(g.a, g.a.item(order, k).e)
+                    if (flags & (W_GROUP | W_WANT_DISTINCT)) == 0 { once = false }
+                    let ok = false
+                    let x = g.a.e(e)
+                    if col >= -1 { ok = x.op == .Col && x.tab == it.cur && x.col == col }
+                    else { for z in g.ix_list(it)? { if z.ix.to_i64() == ix && z.col.to_u64() == j && g.a.differ(e, z.e, it.cur) == 0 { ok = true } } }
+                    if ok && col != -1 { let c = g.coll(g.a.item(order, k).e); if (if c < 0 { 0 } else { c }) != ic.to_i32() { ok = false } }
+                    if ok { match_ = k.to_i64(); break }
+                    if (flags & (W_GROUP | W_WANT_DISTINCT)) == 0 { break }
+                }
+                if match_ >= 0 && (flags & (W_GROUP | W_SORT_ORDER)) != W_GROUP && (flags & W_WANT_DISTINCT) == 0 {
+                    // the direction has to be the same, or the other one throughout
+                    let s = g.a.item(order, match_.to_u64()).sort
+                    let want = (s & 1) != 0
+                    if rev_set { if (rev != desc) != want { match_ = -1 } }
+                    else { rev = desc != want; if rev { rev_mask |= 1u64 << i }; rev_set = true }
+                    if match_ >= 0 && (s & 2) != 0 { match_ = -1 }
+                }
+                if match_ >= 0 {
+                    if col == -1 { dist_col = true }
+                    done |= 1u64 << match_.to_u64()
+                } else {
+                    // a gap
+                    if j == 0 || j < n_key { is_distinct = false }
+                    break
+                }
+                j += 1
+            }
+            if dist_col { is_distinct = true }
+        }
+        // terms that only use tables of these loops are settled
+        if is_distinct {
+            distinct_before |= w.loops[li].self_
+            for k in 0..n {
+                if (done & (1u64 << k)) != 0 { continue }
+                let e = g.a.item(order, k).e
+                let m = g.usage(w, e)
+                if m == 0 && !g.is_const(e) { continue }
+                if (m & ~distinct_before) == 0 { done |= 1u64 << k }
+            }
+        }
+        i += 1
+    }
+    if done == all { return n.to_i64() }
+    if !is_distinct {
+        let k = n - 1
+        while k > 0 { let m = (1u64 << k) - 1; if (done & m) == m { return k.to_i64() }; k -= 1 }
+        return 0
+    }
+    -1
+}
+
+fn Gen.sort_cost(g: Gen, w: Where, rows: i32, n_order: u64, n_done: u64) -> i32 {
+    let cols = if w.result != 0 { g.a.len(w.result) } else { 1 }
+    let nr = rows
+    let c = nr + log_est((cols + 59) / 30)
+    if n_done > 0 { c += log_est((n_order - n_done) * 100 / n_order) - 66 }
+    if (w.flags & W_USE_LIMIT) != 0 {
+        c += 10
+        if n_done != 0 { c += 6 }
+        if w.limit > 0 && w.limit < nr { nr = w.limit }
+    } else if (w.flags & W_WANT_DISTINCT) != 0 { if nr > 10 { nr -= 10 } }
+    c + est_log(nr)
+}
+
+/// Finds the cheapest order of loops; `rows` is the estimate of a first pass, 0 in that one.
+fn Gen.solve(mut g: Gen, mut w: Where, rows_est: i32) -> Option<Path> needs { Sys } fails { SqlErr } {
+    let n_loop = w.n_base
+    let choices: u64 = if n_loop <= 1 { 1 } else if n_loop == 2 { 5 } else { 12 }
+    let order = if rows_est == 0 { 0u32 } else { w.order }
+    let n_order = if order == 0 { 0u64 } else { g.a.len(order) }
+    let from: Vec<Path> = [Path { ordered: if n_order > 0 { if n_loop > 0 { -1 } else { n_order.to_i64() } } else { 0 } }]
+    let sort_costs: Vec<i32> = Vec.filled(n_order + 1, 0)
+    for depth in 0..n_loop {
+        let to: Vec<Path> = []
+        for f in from {
+            for k in 0..w.loops.len() {
+                if (w.loops[k].prereq & ~f.mask) != 0 || (w.loops[k].self_ & f.mask) != 0 { continue }
+                if (w.loops[k].flags & LF_AUTO) != 0 && f.rows < 3 { continue }
+                let run = log_add(w.loops[k].setup, w.loops[k].run + f.rows)
+                run = log_add(run, f.cost)
+                let out = f.rows + w.loops[k].out
+                let mask = f.mask | w.loops[k].self_
+                let ordered = f.ordered
+                let rev = f.rev
+                if ordered < 0 {
+                    let r: u64 = 0
+                    ordered = g.satisfies(w, f, order, w.flags, depth, k, mut r)?
+                    rev = r
+                }
+                let uns = run
+                let cost = run
+                if ordered >= 0 && ordered.to_u64() < n_order {
+                    let q = ordered.to_u64()
+                    if sort_costs[q] == 0 { sort_costs[q] = g.sort_cost(w, rows_est, n_order, q) }
+                    cost = log_add(run, sort_costs[q]) + 3
+                } else { uns -= 2 }
+                // against the ones that are kept
+                let same: i64 = -1
+                for j in 0..to.len() { if to[j].mask == mask && ((to[j].ordered >= 0) == (ordered >= 0)) { same = j.to_i64(); break } }
+                let slot: u64 = 0
+                if same < 0 {
+                    if to.len() < choices { slot = to.len(); to.push(Path {}) }
+                    else {
+                        let wj: u64 = 0
+                        for j in 1..to.len() { if to[j].cost > to[wj].cost || (to[j].cost == to[wj].cost && to[j].unsorted > to[wj].unsorted) { wj = j } }
+                        if cost > to[wj].cost || (cost == to[wj].cost && uns >= to[wj].unsorted) { continue }
+                        slot = wj
+                    }
+                } else {
+                    let j = same.to_u64()
+                    if to[j].cost < cost || (to[j].cost == cost && (to[j].rows < out || (to[j].rows == out && to[j].unsorted <= uns))) { continue }
+                    slot = j
+                }
+                let loops = f.loops.clone()
+                loops.push(k)
+                to[slot] = Path { mask, rev, rows: out, cost, unsorted: uns, ordered, loops: move loops }
+            }
+        }
+        if to.len() == 0 { return .None }
+        from = move to
+    }
+    let best: u64 = 0
+    for j in 1..from.len() { if from[j].cost < from[best].cost { best = j } }
+    let p = from[best].clone()
+    if (w.flags & W_WANT_DISTINCT) != 0 && (w.flags & W_GROUP) == 0 && w.distinct == 0 && rows_est > 0 && n_loop > 0 && w.result != 0 {
+        let r: u64 = 0
+        let last = p.loops[n_loop - 1]
+        let rc = g.satisfies(w, p, w.result, W_WANT_DISTINCT, n_loop - 1, last, mut r)?
+        if rc == g.a.len(w.result).to_i64() { w.distinct = WD_ORDERED }
+    }
+    w.ordered = 0
+    if w.order != 0 && rows_est > 0 {
+        w.ordered = if p.ordered < 0 { 0 } else { p.ordered.to_u64() }
+        w.rev = p.rev
+        if p.ordered <= 0 && n_loop > 0 {
+            w.ordered = 0
+            let fl = w.loops[p.loops[n_loop - 1]].flags
+            if (fl & LF_ONE_ROW) == 0 && (fl & (LF_IPK | LF_COLUMN_IN)) != (LF_IPK | LF_COLUMN_IN) && p.ordered < 0 {
+                let r: u64 = 0
+                let last = p.loops[n_loop - 1]
+                let rc = g.satisfies(w, p, w.order, W_USE_LIMIT, n_loop - 1, last, mut r)?
+                if rc == g.a.len(w.order).to_i64() { w.ordered = rc.to_u64(); w.rev = r }
+            } else if p.ordered < 0 { let all = true; for q in p.loops { if (w.loops[q].flags & LF_ONE_ROW) == 0 { all = false } }; if all { w.ordered = n_order } }
+        }
+        if (w.flags & (W_MIN | W_MAX)) != 0 && n_loop > 1 && w.ordered > 0 { }
+    }
+    w.rows = p.rows
+    .Some(p)
+}

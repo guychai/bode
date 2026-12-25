@@ -1,0 +1,678 @@
+/// Code for queries: results, DISTINCT, ORDER BY, LIMIT, subqueries in FROM, compounds and recursion.
+namespace bode.sql
+
+@derive(Copy, Eq)
+pub enum DK { Output, Exists, Set, Mem, Coroutine, Eph, Table, Queue, DistQueue, Fifo, DistFifo, Discard }
+/// Where the rows of a query go.
+@derive(Copy)
+pub struct Dest {
+    kind: DK
+    cur: i32 = 0
+    /// Of Mem and Exists the registers, of a coroutine the one to yield with.
+    reg: i32 = 0
+    n: i32 = 0
+    /// Affinities of the record of a Set.
+    aff: i32 = 0
+    /// Registers of the last row.
+    first: i32 = 0
+    cur2: i32 = 0
+    order: u32 = 0
+}
+
+@derive(Copy)
+struct Sort { order: u32 = 0, cur: i32 = -1, addr: i32 = -1, done: i32 = 0, n_key: i32 = 0, open: i32 = -1, on: bool = false }
+
+/// ORDER BY as the key of a sorter.
+pub fn Gen.sort_key(mut g: Gen, list: u32, extra: u64) -> KeyInfo {
+    let k = KeyInfo {}
+    for i in 0..g.a.len(list) {
+        let it = g.a.item(list, i)
+        let c = g.coll(it.e)
+        k.coll.push(if c < 0 { 0 } else { c.to_u8() })
+        k.order.push(it.sort)
+    }
+    for i in 0..extra { k.coll.push(0); k.order.push(0) }
+    k.n = g.a.len(list)
+    k
+}
+
+/// Codes a query.
+pub fn Gen.select(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    if g.auth(AUTH_SELECT, .None, .None, .None)? == 2 { fail logic_err("not authorized") }
+    if !g.a.sels[sel.to_u64()].resolved { g.resolve_select(sel)? }
+    g.select_inner(sel, mut dest)?
+}
+fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let is_set = match dest.kind { .Exists | .Set | .Queue | .DistQueue | .Fifo | .DistFifo | .Discard => true, _ => false }
+    if s.recursive { g.recursive_select(sel, mut dest)?; return }
+    if s.prior != 0 { g.compound(sel, mut dest)?; return }
+    if g.a.sels[sel.to_u64()].win == 0 { g.collect_windows(sel) }
+    if g.a.sels[sel.to_u64()].win != 0 { g.rewrite_windows(sel)? ; s = g.a.sels[sel.to_u64()] }
+    // an order nobody sees
+    if s.order != 0 && s.limit == 0 && (dest.kind == .Exists || dest.kind == .Set || dest.kind == .Discard) { g.a.sels[sel.to_u64()].order = 0; s.order = 0 }
+    g.a.sels[sel.to_u64()].src = g.flatten(sel)?
+    s = g.a.sels[sel.to_u64()]
+    g.push_down(sel)?
+    g.from_subqueries(sel)?
+    s = g.a.sels[sel.to_u64()]
+    if s.src != 0 && g.a.srcs[s.src.to_u64()].items.len() == 0 { let _ = g.plan(if s.values && false { "SCAN CONSTANT ROW" } else { "SCAN CONSTANT ROW" }) }
+    let end = g.label()
+    let n = g.a.len(s.cols).to_i32()
+    let distinct = s.distinct && !(dest.kind == .Exists)
+    // DISTINCT over the same columns as ORDER BY is a GROUP BY
+    let order = s.order
+    if g.a.len(order) == 0 { order = 0 }
+    if distinct && s.group == 0 && !s.aggregate && order != 0 && g.same_columns(order, s.cols) {
+        let l: Vec<Item> = []
+        for i in 0..g.a.len(s.cols) { let c = g.a.item(s.cols, i); l.push(Item { e: g.copy_resolved(c.e), pos: i.to_u32() + 1 }) }
+        s.group = g.a.list_of(l)
+        s.distinct = false
+        s.aggregate = true
+        distinct = false
+        g.a.sels[sel.to_u64()] = s
+    }
+    let sort = Sort { order }
+    if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0) }
+    g.limits(sel, end)?
+    s = g.a.sels[sel.to_u64()]
+    if order != 0 {
+        // rows go through a sorter, unless the loops give them in order
+        sort.on = true
+        sort.cur = g.cursor()
+        sort.n_key = g.a.len(order).to_i32()
+        let k = g.sort_key(order, 0)
+        let kk = g.key(move k)
+        sort.open = g.op4(.SorterOpen, sort.cur, sort.n_key + n, 0, kk)
+        sort.done = g.label()
+    }
+    let dist_cur = -1
+    let dist_open = -1
+    if distinct {
+        dist_cur = g.cursor()
+        let info = KeyInfo { n: n.to_u64() }
+        for i in 0..n.to_u64() { let c = g.coll(g.a.item(s.cols, i).e); info.coll.push(if c < 0 { 0 } else { c.to_u8() }); info.order.push(0) }
+        let k = g.key(move info)
+        dist_open = g.op4(.OpenEphemeral, dist_cur, 0, 0, k)
+    }
+    if !s.aggregate && s.group == 0 {
+        let flags = (if distinct { W_WANT_DISTINCT } else { 0u32 }) | (if s.n_rows > 0 { W_USE_LIMIT } else { 0 })
+        let w = g.where_begin(s.src, s.where_, order, s.cols, flags, s.n_rows - 1)?
+        if sort.on && w.ordered >= g.a.len(order) {
+            g.code[sort.open.to_u64()] = Ins { op: .Noop }
+            sort.on = false
+        }
+        let mode = w.distinct
+        if distinct && mode != WD_UNORDERED && mode != 0 { if mode == WD_UNIQUE { g.code[dist_open.to_u64()] = Ins { op: .Noop } } }
+        g.inner_loop(sel, -1, mut sort, distinct, mode, dist_cur, mut dest, w.cont, w.brk)?
+        g.where_end(mut w)?
+    } else {
+        g.aggregate(sel, mut sort, distinct, dist_cur, mut dest, end)?
+    }
+    if distinct { let _ = g.sub_plan_note("USE TEMP B-TREE FOR DISTINCT") }
+    if sort.on {
+        let _ = g.sub_plan_note("USE TEMP B-TREE FOR ORDER BY")
+        g.sort_tail(sel, sort, n, mut dest)?
+    }
+    g.at(end)
+}
+fn Gen.sub_plan_note(mut g: Gen, s: str) -> i32 { g.plan(s) }
+fn Gen.same_columns(g: Gen, order: u32, cols: u32) -> bool {
+    if g.a.len(order) != g.a.len(cols) { return false }
+    for i in 0..g.a.len(order) { let o = g.a.item(order, i); if o.pos.to_u64() != i + 1 || g.a.op(o.e) == .Collate || g.a.differ(o.e, g.a.item(cols, i).e, -1) != 0 { return false } }
+    true
+}
+
+/// Registers with LIMIT and OFFSET.
+fn Gen.limits(mut g: Gen, sel: u32, end: i32) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    if s.limit_reg != 0 || s.limit == 0 { return }
+    let r = g.reg()
+    g.a.sels[sel.to_u64()].limit_reg = r.cast_unsigned()
+    if g.literal(s.limit) is .Some(.Int(n)) && n <= 2147483647 {
+        g.load_int(n, r)
+        if n == 0 { g.goto(end) } else if n >= 0 && s.offset == 0 { g.a.sels[sel.to_u64()].n_rows = log_est(n.to_u64()) + 1 }
+    } else {
+        g.expr(s.limit, r)?
+        g.op(.MustBeInt, r, 0, 0)
+        g.op(.IfNot, r, end, 0)
+    }
+    if s.offset != 0 {
+        let o = g.reg()
+        let both = g.reg()
+        g.a.sels[sel.to_u64()].offset_reg = o.cast_unsigned()
+        g.expr(s.offset, o)?
+        g.op(.MustBeInt, o, 0, 0)
+        g.op(.OffsetLimit, r, both, o)
+    }
+    ()
+}
+
+/// One row of the result: the values are computed, or are the columns of cursor `from`.
+fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: bool, mode: u8, dist_cur: i32, mut dest: Dest, cont: i32, brk: i32) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let n = g.a.len(s.cols).to_i32()
+    if !sort.on && !distinct && s.offset_reg != 0 { g.op(.IfPos, s.offset_reg.cast_signed(), cont, 1) }
+    let regs: i32 = 0
+    if dest.kind == .Mem && !sort.on { regs = dest.reg }
+    else if dest.first == 0 || sort.on || dest.n != n { regs = g.regs(n + (if sort.on { sort.n_key } else { 0 })); if sort.on { regs += sort.n_key } }
+    else { regs = dest.first }
+    if !sort.on { dest.first = regs; dest.n = n }
+    if from >= 0 { for i in 0..n { g.op(.Column, from, i, regs + i) } }
+    else if dest.kind != .Exists { for i in 0..n { g.expr(g.a.item(s.cols, i.to_u64()).e, regs + i)? } }
+    if distinct {
+        if mode == WD_ORDERED {
+            // equal rows follow each other
+            let prev = g.regs(n)
+            let flag = g.reg()
+            // the first row has nothing before it
+            g.consts.push(Const { e: g.a.int(0), reg: flag })
+            let differs = g.label()
+            g.op(.IfNot, flag, differs, 1)
+            for i in 0..n {
+                let c = g.coll(g.a.item(s.cols, i.to_u64()).e)
+                g.op5(.Ne, regs + i, differs, prev + i, if c < 0 { 0 } else { c }, CF_NULL_EQ)
+            }
+            g.goto(cont)
+            g.at(differs)
+            g.op(.Integer, 1, flag, 0)
+            g.op(.Copy, regs, prev, n - 1)
+        } else if mode != WD_UNIQUE {
+            let r = g.temp()
+            g.op4(.Found, dist_cur, cont, regs, n)
+            g.op(.MakeRecord, regs, n, r)
+            g.op(.IdxInsert, dist_cur, r, regs)
+            g.free(r)
+        }
+        if !sort.on && s.offset_reg != 0 { g.op(.IfPos, s.offset_reg.cast_signed(), cont, 1) }
+    }
+    if sort.on {
+        // keys, then the row
+        for i in 0..sort.n_key {
+            let it = g.a.item(sort.order, i.to_u64())
+            let r = regs - sort.n_key + i
+            if it.pos > 0 && g.a.op(it.e) != .Collate && it.pos.to_i32() <= n && dest.kind != .Exists { g.op(.SCopy, regs + it.pos.to_i32() - 1, r, 0) } else { g.expr(it.e, r)? }
+        }
+        if s.limit_reg != 0 { g.code[sort.open.to_u64()].p3 = if s.offset_reg != 0 { s.offset_reg.cast_signed() + 1 } else { s.limit_reg.cast_signed() } }
+        g.op(.SorterInsert, sort.cur, regs - sort.n_key, sort.n_key + n)
+        return
+    }
+    g.emit(mut dest, regs, n, brk)?
+    if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
+    ()
+}
+/// Hands a row over to the destination.
+fn Gen.emit(mut g: Gen, mut dest: Dest, regs: i32, n: i32, brk: i32) needs { Sys } fails { SqlErr } {
+    match dest.kind {
+        .Output => { let _ = g.op(.ResultRow, regs, n, 0) },
+        .Exists => { let _ = g.op(.Integer, 1, dest.reg, 0) },
+        .Mem => (),
+        .Discard => (),
+        .Coroutine => { let _ = g.op(.Yield, dest.reg, 0, 0) },
+        .Set => {
+            let r = g.temp()
+            g.op4(.MakeRecord, regs, n, r, dest.aff)
+            g.op(.IdxInsert, dest.cur, r, regs)
+            g.free(r)
+        },
+        .Eph | .Table | .Fifo | .DistFifo => {
+            let r = g.temp_range(2)
+            if dest.kind == .DistFifo {
+                // rows that were there before are dropped
+                g.op(.MakeRecord, regs, n, r)
+                let over = g.label()
+                g.op4(.Found, dest.cur2, over, regs, n)
+                g.op(.IdxInsert, dest.cur2, r, regs)
+                g.op(.NewRowid, dest.cur, r + 1, 0)
+                g.op(.Insert, dest.cur, r, r + 1)
+                g.p5(OPF_APPEND)
+                g.at(over)
+            } else {
+                g.op(.MakeRecord, regs, n, r)
+                g.op(.NewRowid, dest.cur, r + 1, 0)
+                g.op(.Insert, dest.cur, r, r + 1)
+                g.p5(OPF_APPEND)
+            }
+            g.free_range(r, 2)
+        },
+        .Queue | .DistQueue => {
+            // ordered by the keys, then by arrival: keys, sequence, row
+            let m = g.a.len(dest.order).to_i32()
+            let r = g.regs(m + 2 + n)
+            let over = g.label()
+            if dest.kind == .DistQueue {
+                g.op(.MakeRecord, regs, n, r)
+                g.op4(.Found, dest.cur2, over, regs, n)
+                g.op(.IdxInsert, dest.cur2, r, regs)
+            }
+            for i in 0..m { g.op(.SCopy, regs + g.a.item(dest.order, i.to_u64()).pos.to_i32() - 1, r + i, 0) }
+            g.op(.Sequence, dest.cur, r + m, 0)
+            for i in 0..n { g.op(.SCopy, regs + i, r + m + 1 + i, 0) }
+            g.op(.MakeRecord, r, m + 1 + n, r + m + 1 + n)
+            g.op(.IdxInsert, dest.cur, r + m + 1 + n, r)
+            g.at(over)
+        },
+    }
+    ()
+}
+
+/// Takes the rows out of the sorter.
+fn Gen.sort_tail(mut g: Gen, sel: u32, sort: Sort, n: i32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let brk = sort.done
+    let cont = g.label()
+    let top = g.op(.SorterSort, sort.cur, brk, 0) + 1
+    if s.offset_reg != 0 { g.op(.IfPos, s.offset_reg.cast_signed(), cont, 1) }
+    let regs = if dest.kind == .Mem { dest.reg } else if dest.first != 0 && dest.n == n { dest.first } else { g.regs(n) }
+    dest.first = regs
+    dest.n = n
+    if dest.kind != .Exists { for i in 0..n { g.op(.Column, sort.cur, sort.n_key + i, regs + i) } }
+    g.emit(mut dest, regs, n, brk)?
+    if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
+    g.at(cont)
+    g.op(.SorterNext, sort.cur, top, 0)
+    g.at(brk)
+}
+
+// ---------------------------------------------------------------- subqueries in FROM
+
+/// The rows of subqueries: from a coroutine if it is the outer loop, else from a table made before.
+fn Gen.from_subqueries(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
+    let src = g.a.sels[sel.to_u64()].src.to_u64()
+    let n = g.a.srcs[src].items.len()
+    for i in 0..n {
+        let it = g.a.srcs[src].items[i]
+        if it.sel == 0 { continue }
+        let name = g.src_name(it)
+        if name == "" { let no = g.next_sub(); name = "(subquery-$no)"; g.a.srcs[src].items[i].label_no = no } else if it.alias == 0 && it.cte == 0 && it.name != 0 { }
+        let next_fixed = n > 1 && (g.a.srcs[src].items[1].jt & (JT_CROSS | JT_LEFT)) != 0 && (g.a.srcs[src].items[1].jt & JT_RIGHT) == 0
+        let one = i == 0 && (n == 1 || next_fixed) && (it.jt & JT_LTORJ) == 0 && !g.materialized(it)
+        let est = g.a.sels[it.sel.to_u64()]
+        if one {
+            let y = g.reg()
+            let a = g.op(.InitCoroutine, y, 0, g.here() + 1)
+            let d = Dest { kind: .Coroutine, reg: y }
+            let was = g.plan_push("CO-ROUTINE $name")
+            let hoist = g.hoist
+            g.select(it.sel, mut d)?
+            g.hoist = hoist
+            g.plan_pop(was)
+            g.op(.EndCoroutine, y, 0, 0)
+            g.jump_here(a)
+            g.a.srcs[src].items[i].coroutine = true
+            g.a.srcs[src].items[i].yield_reg = y.cast_unsigned()
+            g.a.srcs[src].items[i].result_reg = d.first.cast_unsigned()
+            g.clear_temps()
+        } else {
+            // a CTE that was made already is read again
+            let shared = false
+            if it.cte != 0 && !it.correlated { for m in g.made { if m.cte == it.cte && m.sub == g.sub_no && g.same_cte(m.sel, it.sel) { g.op(.Gosub, m.ret, m.start, 0); g.op(.OpenDup, it.cur, m.cur, 0); shared = true; break } } }
+            if shared { continue }
+            let ret = g.reg()
+            g.op(.Integer, 0, ret, 0)
+            let start = g.here()
+            let once = -1
+            if !it.correlated { once = g.once() }
+            let was = g.plan_push("MATERIALIZE $name")
+            let d = Dest { kind: .Eph, cur: it.cur }
+            let hoist = g.hoist
+            g.select(it.sel, mut d)?
+            g.hoist = hoist
+            g.plan_pop(was)
+            if once >= 0 { g.jump_here(once) }
+            g.op(.Return, ret, start, 1)
+            g.clear_temps()
+            g.made.push(Made { cte: it.cte, sel: it.sel, start, ret, cur: it.cur, sub: g.sub_no })
+        }
+    }
+}
+pub struct Made { cte: u32, sel: u32, start: i32, ret: i32, cur: i32, sub: i32 }
+fn Gen.materialized(g: Gen, it: SrcItem) -> bool {
+    if it.cte == 0 { return false }
+    for w in g.a.withs { for c in w.ctes { if c.name == it.cte { return c.mat == 1 || (c.uses > 1 && c.mat != 2) } } }
+    false
+}
+fn Gen.same_cte(g: Gen, a: u32, b: u32) -> bool { true }
+
+// ---------------------------------------------------------------- compounds
+
+/// Rows of a compound: UNION ALL one after the other; all else by merging two sorted sides.
+fn Gen.compound(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    if s.values || (g.a.sels[s.prior.to_u64()].values && s.op == SO_ALL && s.values) { g.values(sel, mut dest)?; return }
+    if s.op != SO_ALL || (s.order != 0 && g.a.len(s.order) > 0) { g.merge(sel, mut dest)?; return }
+    let n = g.a.len(s.cols).to_i32()
+    if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0); dest.kind = .Table }
+    let end = g.label()
+    let was = g.eqp
+    if g.a.sels[s.prior.to_u64()].op == SO_ONE || g.a.sels[s.prior.to_u64()].prior == 0 { let _ = g.plan_push("COMPOUND QUERY"); let _ = g.plan_push("LEFT-MOST SUBQUERY") }
+    // LIMIT counts over all parts
+    g.a.sels[s.prior.to_u64()].limit = s.limit
+    g.a.sels[s.prior.to_u64()].offset = s.offset
+    g.a.sels[s.prior.to_u64()].limit_reg = s.limit_reg
+    g.a.sels[s.prior.to_u64()].offset_reg = s.offset_reg
+    let nested = g.eqp
+    g.select(s.prior, mut dest)?
+    let p = g.a.sels[s.prior.to_u64()]
+    s.limit_reg = p.limit_reg
+    s.offset_reg = p.offset_reg
+    if s.limit_reg != 0 {
+        g.op(.IfNot, s.limit_reg.cast_signed(), end, 0)
+        if s.offset_reg != 0 { g.op(.OffsetLimit, s.limit_reg.cast_signed(), s.offset_reg.cast_signed() + 1, s.offset_reg.cast_signed()) }
+    }
+    g.eqp = was
+    let w2 = g.plan_push("UNION ALL")
+    g.a.sels[sel.to_u64()].prior = 0
+    g.a.sels[sel.to_u64()].limit_reg = s.limit_reg
+    g.a.sels[sel.to_u64()].offset_reg = s.offset_reg
+    if dest.kind == .Mem || dest.kind == .Exists || true {
+        if dest.first != 0 { dest.n = n }
+    }
+    g.select(sel, mut dest)?
+    g.a.sels[sel.to_u64()].prior = s.prior
+    g.eqp = w2
+    g.at(end)
+}
+/// VALUES (..), (..): one row after the other.
+fn Gen.values(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let chain = g.chain(sel)
+    let n = g.a.len(s.cols).to_i32()
+    if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0); dest.kind = .Table }
+    let _ = g.plan("SCAN ${chain.len()} CONSTANT ROWS")
+    let end = g.label()
+    g.limits(sel, end)?
+    let q = g.a.sels[sel.to_u64()]
+    // window functions in a row are a query of their own
+    for x in chain {
+        g.a.sels[x.to_u64()].prior = 0
+        g.collect_windows(x)
+        g.a.sels[x.to_u64()].limit_reg = q.limit_reg
+        g.a.sels[x.to_u64()].offset_reg = q.offset_reg
+        if g.a.sels[x.to_u64()].win != 0 || g.a.sels[x.to_u64()].aggregate { g.select_inner(x, mut dest)? }
+        else {
+            let next = g.label()
+            let sort = Sort {}
+            let hoist = g.hoist
+            if chain.len() > 4 { g.hoist = false }
+            g.inner_loop(x, -1, mut sort, false, 0, -1, mut dest, next, end)?
+            g.hoist = hoist
+            g.at(next)
+        }
+    }
+    let prev: u32 = 0
+    for x in chain { g.a.sels[x.to_u64()].prior = prev; prev = x }
+    g.at(end)
+}
+
+/// UNION, EXCEPT, INTERSECT and everything with an ORDER BY: both sides run as coroutines, sorted alike,
+/// and their rows are merged.
+fn Gen.merge(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let op = s.op
+    let n = g.a.len(s.cols)
+    let end = g.label()
+    let cmpr = g.label()
+    if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n.to_i32(), 0); dest.kind = .Table }
+    let chain = g.chain(sel)
+    // the order: as asked for, then by all other columns unless duplicates stay
+    let order = g.a.lists[s.order.to_u64()].items.clone()
+    if op != SO_ALL {
+        for i in 1..n + 1 {
+            let have = false
+            for o in order { if o.pos.to_u64() == i { have = true } }
+            if !have { let e = g.a.int(i.to_i64()); order.push(Item { e, pos: i.to_u32() }) }
+        }
+    }
+    let m = order.len()
+    // collations: COLLATE in the order, or that of the left side
+    let key = KeyInfo { n: m }
+    let perm: Vec<u8> = []
+    for i in 0..m {
+        let o = order[i]
+        let c: i32 = -1
+        if g.a.op(o.e) == .Collate { c = g.coll(o.e) } else { c = g.compound_coll(chain, o.pos.to_u64() - 1) ; if c >= 0 { let name = g.a.str(coll_name(c.to_u8())); order[i].e = g.a.add(Expr { op: .Collate, l: o.e, s: name }) } }
+        key.coll.push(if c < 0 { 0 } else { c.to_u8() })
+        key.order.push(o.sort)
+        perm.push((o.pos >> 8).to_u8())
+        perm.push((o.pos & 255).to_u8())
+    }
+    // for removing duplicates: a register that says whether there is a row before
+    let prev: i32 = 0
+    if op != SO_ALL {
+        prev = g.regs(n.to_i32() + 1)
+        g.op(.Integer, 0, prev, 0)
+    }
+    let dup = KeyInfo { n }
+    for i in 0..n { let c = g.compound_coll(chain, i); dup.coll.push(if c < 0 { 0 } else { c.to_u8() }); dup.order.push(0) }
+    let dup_key = g.key(move dup)
+    let order_key = g.key(move key)
+    let perm_id = g.affs(perm)
+    let left = s.prior
+    // a chain of UNION ALL on the left stays together
+    g.a.sels[sel.to_u64()].prior = 0
+    let lo = g.order_for(left, order)
+    let ro = g.order_for(sel, order)
+    g.a.sels[left.to_u64()].order = lo
+    let saved_order = s.order
+    g.a.sels[sel.to_u64()].order = ro
+    g.limits_keep(sel, end)?
+    let lim = g.a.sels[sel.to_u64()]
+    let lim_a: u32 = 0
+    let lim_b: u32 = 0
+    g.a.sels[sel.to_u64()].limit = 0
+    g.a.sels[sel.to_u64()].offset = 0
+    if lim.limit_reg != 0 && op == SO_ALL {
+        // no side has to give more than that
+        lim_a = g.reg().cast_unsigned()
+        lim_b = g.reg().cast_unsigned()
+        g.op(.Copy, if lim.offset_reg != 0 { lim.offset_reg.cast_signed() + 1 } else { lim.limit_reg.cast_signed() }, lim_a.cast_signed(), 0)
+        g.op(.Copy, lim_a.cast_signed(), lim_b.cast_signed(), 0)
+    }
+    g.a.sels[left.to_u64()].limit_reg = lim_a
+    g.a.sels[left.to_u64()].offset_reg = 0
+    g.a.sels[sel.to_u64()].limit_reg = lim_b
+    g.a.sels[sel.to_u64()].offset_reg = 0
+    let ya = g.reg()
+    let yb = g.reg()
+    let out_a = g.reg()
+    let out_b = g.reg()
+    let da = Dest { kind: .Coroutine, reg: ya }
+    let db = Dest { kind: .Coroutine, reg: yb }
+    let was = g.plan_push("MERGE (${compound_name(op)})")
+    let a1 = g.op(.InitCoroutine, ya, 0, g.here() + 1)
+    let w1 = g.plan_push("LEFT")
+    g.select(left, mut da)?
+    g.op(.EndCoroutine, ya, 0, 0)
+    g.jump_here(a1)
+    g.plan_pop(w1)
+    let b1 = g.op(.InitCoroutine, yb, 0, g.here() + 1)
+    let w2 = g.plan_push("RIGHT")
+    g.select(sel, mut db)?
+    g.op(.EndCoroutine, yb, 0, 0)
+    g.plan_pop(w2)
+    g.plan_pop(was)
+    g.a.sels[sel.to_u64()].limit_reg = lim.limit_reg
+    g.a.sels[sel.to_u64()].offset_reg = lim.offset_reg
+    g.a.sels[sel.to_u64()].order = saved_order
+    g.a.sels[sel.to_u64()].prior = left
+    let limit = lim.limit_reg.cast_signed()
+    let offset = lim.offset_reg.cast_signed()
+    let addr_out_a = g.merge_out(da, mut dest, out_a, prev, dup_key, limit, offset, end)?
+    let addr_out_b: i32 = 0
+    if op == SO_ALL || op == SO_UNION { addr_out_b = g.merge_out(db, mut dest, out_b, prev, dup_key, limit, offset, end)? }
+    // the left side is at its end
+    let eof_a: i32 = 0
+    let eof_a_noB: i32 = 0
+    if op == SO_EXCEPT || op == SO_INTERSECT { eof_a = end; eof_a_noB = end }
+    else {
+        eof_a = g.op(.Gosub, out_b, addr_out_b, 0)
+        eof_a_noB = g.op(.Yield, yb, end, 0)
+        g.goto(eof_a)
+    }
+    let eof_b: i32 = eof_a
+    if op != SO_INTERSECT { eof_b = g.op(.Gosub, out_a, addr_out_a, 0); g.op(.Yield, ya, end, 0); g.goto(eof_b) }
+    // left < right
+    let lt = g.op(.Gosub, out_a, addr_out_a, 0)
+    g.op(.Yield, ya, eof_a, 0)
+    g.goto(cmpr)
+    // equal
+    let eq = lt
+    if op == SO_ALL { } 
+    else if op == SO_INTERSECT { eq = lt; lt = lt + 1 }
+    else { eq = g.op(.Yield, ya, eof_a, 0); g.goto(cmpr) }
+    // left > right
+    let gt = g.here()
+    if op == SO_ALL || op == SO_UNION { g.op(.Gosub, out_b, addr_out_b, 0) }
+    g.op(.Yield, yb, eof_b, 0)
+    g.goto(cmpr)
+    // start
+    g.jump_here(b1)
+    g.op(.Yield, ya, eof_a_noB, 0)
+    g.op(.Yield, yb, eof_b, 0)
+    g.at(cmpr)
+    g.op4(.Compare, da.first, db.first, m.to_i32(), order_key)
+    g.p5(perm_id.to_u16())
+    g.op(.Jump, lt, eq, gt)
+    g.at(end)
+}
+/// The collation of column `i` of a compound: that of the first part that has one.
+fn Gen.compound_coll(g: Gen, chain: Vec<u32>, i: u64) -> i32 {
+    for s in chain { let c = g.coll(g.a.item(g.a.sels[s.to_u64()].cols, i).e); if c >= 0 { return c } }
+    -1
+}
+/// The common order as an ORDER BY of one side.
+fn Gen.order_for(mut g: Gen, sel: u32, order: Vec<Item>) -> u32 {
+    let l: Vec<Item> = []
+    let single = g.a.sels[sel.to_u64()].prior == 0
+    for o in order {
+        let it = o
+        if single {
+            // the expression itself, so that an index can be used
+            let c = g.a.item(g.a.sels[sel.to_u64()].cols, o.pos.to_u64() - 1).e
+            let copy = g.copy_resolved(c)
+            if g.a.op(o.e) == .Collate { let y = g.a.e(o.e); it.e = g.a.add(Expr { l: copy, ..y }) } else { it.e = copy }
+        }
+        l.push(it)
+    }
+    g.a.list_of(l)
+}
+fn Gen.limits_keep(mut g: Gen, sel: u32, end: i32) needs { Sys } fails { SqlErr } { g.limits(sel, end)? }
+/// The routine that puts out one row of a side, unless it equals the one before.
+fn Gen.merge_out(mut g: Gen, src: Dest, mut dest: Dest, ret: i32, prev: i32, key: i32, limit: i32, offset: i32, end: i32) -> i32 needs { Sys } fails { SqlErr } {
+    let start = g.here()
+    let over = g.label()
+    if prev != 0 {
+        let a = g.op(.IfNot, prev, 0, 0)
+        let b = g.op4(.Compare, src.first, prev + 1, src.n, key)
+        g.op(.Jump, b + 2, over, b + 2)
+        g.jump_here(a)
+        g.op(.Copy, src.first, prev + 1, src.n - 1)
+        g.op(.Integer, 1, prev, 0)
+    }
+    if offset != 0 { g.op(.IfPos, offset, over, 1) }
+    match dest.kind {
+        .Mem => { g.op(.Copy, src.first, dest.reg, src.n - 1) },
+        .Coroutine => {
+            if dest.first == 0 { dest.first = g.regs(src.n); dest.n = src.n }
+            g.op(.Copy, src.first, dest.first, src.n - 1)
+            g.op(.Yield, dest.reg, 0, 0)
+        },
+        _ => g.emit(mut dest, src.first, src.n, end)?,
+    }
+    if limit != 0 { g.op(.DecrJumpZero, limit, end, 0) }
+    g.at(over)
+    g.op(.Return, ret, 0, 0)
+    start
+}
+
+/// WITH RECURSIVE: a queue of rows that are still to be used.
+fn Gen.recursive_select(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let chain = g.chain(sel)
+    let n = g.a.len(s.cols).to_i32()
+    if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0); dest.kind = .Table }
+    let brk = g.label()
+    // the first recursive part, and the cursor through which it reads the row at hand
+    let first: u64 = 0
+    let cur: i32 = -1
+    for i in 0..chain.len() { let q = g.a.sels[chain[i].to_u64()].src.to_u64(); for it in g.a.srcs[q].items { if it.recursive { if cur < 0 { first = i }; cur = it.cur } } }
+    let distinct = false
+    for i in first..chain.len() { if g.a.sels[chain[i].to_u64()].op == SO_UNION { distinct = true } }
+    for i in first..chain.len() { if g.a.sels[chain[i].to_u64()].aggregate { fail logic_err("recursive aggregate queries not supported") }; g.collect_windows(chain[i]); if g.a.sels[chain[i].to_u64()].win != 0 { fail logic_err("cannot use window functions in recursive queries") } }
+    g.a.sels[sel.to_u64()].recursive = false
+    g.limits(sel, brk)?
+    let limit = g.a.sels[sel.to_u64()].limit_reg.cast_signed()
+    let offset = g.a.sels[sel.to_u64()].offset_reg.cast_signed()
+    g.a.sels[sel.to_u64()].limit = 0
+    g.a.sels[sel.to_u64()].offset = 0
+    g.a.sels[sel.to_u64()].limit_reg = 0
+    g.a.sels[sel.to_u64()].offset_reg = 0
+    let order = s.order
+    let regs = g.regs(n)
+    let current = g.reg()
+    let pseudo = cur
+    g.op(.OpenPseudo, pseudo, current, n)
+    let queue = g.cursor()
+    let kind: DK = if order != 0 { if distinct { .DistQueue } else { .Queue } } else { if distinct { .DistFifo } else { .Fifo } }
+    if order != 0 {
+        let k = KeyInfo {}
+        for i in 0..g.a.len(order) {
+            let o = g.a.item(order, i)
+            let c = if g.a.op(o.e) == .Collate { g.coll(o.e) } else { g.compound_coll(chain, o.pos.to_u64() - 1) }
+            k.coll.push(if c < 0 { 0 } else { c.to_u8() })
+            k.order.push(o.sort)
+        }
+        k.coll.push(0)
+        k.order.push(0)
+        k.n = k.coll.len()
+        let kk = g.key(move k)
+        g.op4(.OpenEphemeral, queue, g.a.len(order).to_i32() + 1 + n, 0, kk)
+    } else { g.op(.OpenEphemeral, queue, n, 0) }
+    let seen = -1
+    if distinct {
+        seen = g.cursor()
+        let k = KeyInfo { n: n.to_u64() }
+        for i in 0..n.to_u64() { let c = g.compound_coll(chain, i); k.coll.push(if c < 0 { 0 } else { c.to_u8() }); k.order.push(0) }
+        let kk = g.key(move k)
+        g.op4(.OpenEphemeral, seen, 0, 0, kk)
+    }
+    g.a.sels[sel.to_u64()].order = 0
+    // the rows to start with
+    let q = Dest { kind, cur: queue, cur2: seen, order }
+    let base = chain[first - 1]
+    let w1 = g.plan_push("SETUP")
+    let fp = g.a.sels[chain[first].to_u64()].prior
+    g.a.sels[base.to_u64()].order = 0
+    g.select(base, mut q)?
+    g.plan_pop(w1)
+    // one row after the other
+    let top = g.op(.Rewind, queue, brk, 0)
+    g.op(.NullRow, pseudo, 0, 0)
+    if order != 0 { let m = g.a.len(order).to_i32(); for i in 0..n { g.op(.Column, queue, m + 1 + i, regs + i) }; g.op(.MakeRecord, regs, n, current) } else { g.op(.RowData, queue, current, 0) }
+    g.op(.Delete, queue, 0, 0)
+    let cont = g.label()
+    if offset != 0 { g.op(.IfPos, offset, cont, 1) }
+    let outs = if dest.kind == .Mem { dest.reg } else if dest.first != 0 { dest.first } else { g.regs(n) }
+    for i in 0..n { g.op(.Column, pseudo, i, outs + i) }
+    dest.first = outs
+    dest.n = n
+    g.emit(mut dest, outs, n, brk)?
+    if limit != 0 { g.op(.DecrJumpZero, limit, brk, 0) }
+    g.at(cont)
+    let w2 = g.plan_push("RECURSIVE STEP")
+    for i in first..chain.len() {
+        let c = chain[i]
+        let p = g.a.sels[c.to_u64()].prior
+        g.a.sels[c.to_u64()].prior = 0
+        // every row starts its loops anew
+        g.select(c, mut q)?
+        g.a.sels[c.to_u64()].prior = p
+    }
+    g.plan_pop(w2)
+    g.goto(top)
+    g.at(brk)
+    g.a.sels[sel.to_u64()].order = s.order
+    g.a.sels[sel.to_u64()].recursive = true
+    let _ = fp
+}

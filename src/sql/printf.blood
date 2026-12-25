@@ -1,0 +1,213 @@
+/// format() and printf(): the conversions of SQLite's own printf.
+namespace bode.sql
+
+/// "%.<n>f" with up to 26 significant digits, as "%!.<n>f" writes it but without trailing zeros cut off.
+pub fn push_fixed(mut out: Vec<u8>, r0: f64, n: i32) {
+    let r = r0
+    if r < 0.0 { out.push('-'); r = 0.0 - r }
+    let z = decimal_digits(r, 0 - n, 26)
+    for i in 0..(if z.point > 0 { z.point } else { 0 }) { out.push(digit_of(z, i)) }
+    if z.point <= 0 { out.push('0') }
+    if n > 0 { out.push('.'); for i in 0..n { out.push(digit_of(z, z.point + i)) } }
+}
+fn digit_of(z: Digits, i: i32) -> u8 { if i >= 0 && i < z.d.len().to_i32() { z.d[i.to_u64()] } else { '0' } }
+
+struct Spec { left: bool = false, plus: bool = false, space: bool = false, alt: bool = false, alt2: bool = false, zero: bool = false, comma: bool = false, width: i64 = 0, prec: i64 = -1 }
+
+fn pad(mut out: Vec<u8>, s: Vec<u8>, width: i64, left: bool, chars: bool) {
+    let n = if chars { char_len(s.view_of()) } else { s.len().to_i64() }
+    if !left { for _ in n..width { out.push(' ') } }
+    out.push_bytes(s.view_of())
+    if left { for _ in n..width { out.push(' ') } }
+}
+fn char_len(b: [u8]) -> i64 { let n: i64 = 0; for x in b { if (x & 0xC0) != 0x80 { n += 1 } }; n }
+
+/// `a[0]` is the format itself.
+fn format_sql(mut out: Vec<u8>, p: [u8], a: [Val], max: i64) fails { SqlErr } {
+    let next: u64 = 1
+    let i: u64 = 0
+    let e = to_nul(p)
+    while i < e {
+        if p[i] != '%' { out.push(p[i]); i += 1; continue }
+        i += 1
+        if i >= e { out.push('%'); break }
+        let s = Spec {}
+        loop {
+            let c: u8 = if i < e { p[i] } else { 0 }
+            match c { '-' => s.left = true, '+' => s.plus = true, ' ' => s.space = true, '#' => s.alt = true, '!' => s.alt2 = true, '0' => s.zero = true, ',' => s.comma = true, _ => break }
+            i += 1
+        }
+        if i < e && p[i] == '*' { s.width = if next < a.len() { a[next].to_int() } else { 0 }; next += 1; i += 1; if s.width < 0 { s.left = true; s.width = if s.width >= -2147483647 { 0 - s.width } else { 0 } } }
+        else { while i < e && is_digit(p[i]) { s.width = s.width * 10 + (p[i] - '0').to_i64(); if s.width > 0x7FFFFFFF { s.width = s.width & 0x7FFFFFFF }; i += 1 } }
+        if i < e && p[i] == '.' {
+            i += 1
+            if i < e && p[i] == '*' { s.prec = if next < a.len() { a[next].to_int() } else { 0 }; next += 1; i += 1; if s.prec < 0 { s.prec = if s.prec >= -2147483647 { 0 - s.prec } else { -1 } } }
+            else { s.prec = 0; while i < e && is_digit(p[i]) { s.prec = s.prec * 10 + (p[i] - '0').to_i64(); if s.prec > 0x7FFFFFFF { s.prec = s.prec & 0x7FFFFFFF }; i += 1 } }
+        }
+        while i < e && p[i] == 'l' { i += 1 }
+        if i >= e { return }
+        if s.width > max || s.prec > max { fail plain_err(TOOBIG) }
+        let t = p[i]
+        i += 1
+        match t {
+            '%' => { out.push('%'); continue },
+            'n' => continue,
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p' | 'r' => { let v = if next < a.len() { a[next].to_int() } else { 0 }; next += 1; format_int(mut out, s, t, v) },
+            'f' | 'e' | 'E' | 'g' | 'G' => { let v = if next < a.len() { a[next].to_real() } else { 0.0 }; next += 1; format_real(mut out, s, t, v) },
+            'c' => {
+                let v = if next < a.len() { a[next].bytes() } else { [] }
+                next += 1
+                let ch: Vec<u8> = []
+                if v.len() > 0 { let j = skip_char(v.view_of(), 0); ch.push_bytes(v[0..j]) }
+                let w: Vec<u8> = []
+                let times = if s.prec > 1 { s.prec } else { 1 }
+                for _ in 0..times { w.push_bytes(ch.view_of()) }
+                pad(mut out, w, s.width, s.left, true)
+            },
+            's' | 'z' => {
+                let v: Vec<u8> = if next < a.len() { a[next].bytes() } else { [] }
+                next += 1
+                v.truncate(to_nul(v.view_of()))
+                cut(mut v, s)
+                pad(mut out, v, s.width, s.left, s.alt2)
+            },
+            'q' | 'Q' | 'w' => {
+                let null = next >= a.len() || a[next] is .Null
+                let v: Vec<u8> = if null { [] } else { a[next].bytes() }
+                next += 1
+                v.truncate(to_nul(v.view_of()))
+                let w: Vec<u8> = []
+                if null { w.push_str(if t == 'Q' { "NULL" } else { "(NULL)" }) }
+                else {
+                    cut(mut v, s)
+                    let q: u8 = if t == 'w' { '"' } else { '\'' }
+                    let ctl = false
+                    if s.alt && t != 'w' { for x in v { if x < 32 { ctl = true } } }
+                    if ctl && t == 'Q' { w.push_str("unistr(") }
+                    if t == 'Q' { w.push('\'') }
+                    let d: [u8] = "0123456789abcdef"
+                    for x in v {
+                        w.push(if ctl && x < 32 { '\\' } else { x })
+                        if x == q { w.push(q) }
+                        else if ctl && x == '\\' { w.push('\\') }
+                        else if ctl && x < 32 { w.push_str("u00"); w.push(d[(x >> 4).to_u64()]); w.push(d[(x & 15).to_u64()]) }
+                    }
+                    if t == 'Q' { w.push('\'') }
+                    if ctl && t == 'Q' { w.push(')') }
+                }
+                pad(mut out, w, s.width, s.left, s.alt2)
+            },
+            _ => return,
+        }
+        if out.len().to_i64() > max { fail plain_err(TOOBIG) }
+    }
+}
+fn cut(mut v: Vec<u8>, s: Spec) {
+    if s.prec < 0 { return }
+    if !s.alt2 { if v.len().to_i64() > s.prec { v.truncate(s.prec.to_u64()) }; return }
+    let i: u64 = 0
+    let n = s.prec
+    while i < v.len() && n > 0 { i = skip_char(v.view_of(), i); n -= 1 }
+    v.truncate(i)
+}
+fn format_int(mut out: Vec<u8>, s: Spec, t: u8, v: i64) {
+    let sign: u8 = 0
+    let u = v.cast_unsigned()
+    let base: u64 = match t { 'x' | 'X' | 'p' => 16, 'o' => 8, _ => 10 }
+    if t == 'd' || t == 'i' || t == 'r' {
+        if v < 0 { u = 0u64.wrapping_sub(u); sign = '-' } else if s.plus { sign = '+' } else if s.space { sign = ' ' }
+    }
+    let prec = s.prec
+    if s.zero && prec < s.width - (if sign != 0 { 1 } else { 0 }) { prec = s.width - (if sign != 0 { 1 } else { 0 }) }
+    let rev: Vec<u8> = []
+    if t == 'r' {
+        let x = u % 10
+        if x >= 4 || (u / 10) % 10 == 1 { x = 0 }
+        let l: [u8] = "thstndrd"
+        rev.push(l[x * 2 + 1])
+        rev.push(l[x * 2])
+    }
+    let d: [u8] = if t == 'x' || t == 'p' { "0123456789abcdef" } else { "0123456789ABCDEF" }
+    let w = u
+    loop { rev.push(d[w % base]); w = w / base; if w == 0 { break } }
+    let n = rev.len().to_i64()
+    while n < prec { rev.push('0'); n += 1 }
+    if s.comma && base == 10 {
+        // a comma after every three digits
+        let g: Vec<u8> = []
+        for k in 0..rev.len() { if k > 0 && k % 3 == 0 { g.push(',') }; g.push(rev[k]) }
+        rev = move g
+    }
+    if s.alt && u != 0 && base != 10 { if base == 8 { rev.push('0') } else { rev.push(t); rev.push('0') } }
+    if sign != 0 { rev.push(sign) }
+    rev.reverse()
+    pad(mut out, rev, s.width, s.left, false)
+}
+fn format_real(mut out: Vec<u8>, s: Spec, t0: u8, v: f64) {
+    let t = t0
+    let prec = if s.prec < 0 { 6i64 } else { s.prec }
+    if prec > 100000000 { prec = 100000000 }
+    let neg = v < 0.0
+    let r = if neg { 0.0 - v } else { v }
+    let up = t == 'E' || t == 'G'
+    let generic = t == 'g' || t == 'G'
+    let w: Vec<u8> = []
+    let special = false
+    if std.f64.is_nan(v) { special = true; w.push_str(if s.zero { "null" } else { "NaN" }) }
+    else if std.f64.is_infinite(v) {
+        if s.zero { r = 0.0 } else { special = true; w.push_str(if neg { "-Inf" } else if s.plus { "+Inf" } else { "Inf" }) }
+    }
+    if special { pad(mut out, w, s.width, s.left, false); return }
+    let inf = std.f64.is_infinite(v)
+    if generic && prec == 0 { prec = 1 }
+    let round: i32 = if t == 'f' { 0 - prec.to_i32() } else if generic { prec.to_i32() } else { prec.to_i32() + 1 }
+    let z = if inf { Digits { d: ['9'], point: 1000 } } else { decimal_digits(r, if t == 'f' && prec > 2147483 { -2147483 } else { round }, if s.alt2 { 26 } else { 16 }) }
+    let sign: u8 = 0
+    if neg { if !(s.alt && z.d.len() == 1 && z.d[0] == '0' ) { sign = '-' }; if v == 0.0 { sign = 0 } } else if s.plus { sign = '+' } else if s.space { sign = ' ' }
+    let exp = z.point - 1
+    if r == 0.0 { exp = 0 }
+    let cut0 = false
+    let kind = t
+    if generic {
+        prec -= 1
+        cut0 = !s.alt
+        if exp < -4 || exp.to_i64() > prec { kind = 'e' } else { prec -= exp.to_i64(); kind = 'f' }
+    } else { cut0 = s.alt2 }
+    let e2: i32 = if kind == 'e' || kind == 'E' { 0 } else { exp }
+    if sign != 0 { w.push(sign) }
+    let dot = prec > 0 || s.alt || s.alt2
+    // digits before the point
+    let j: i32 = 0
+    if e2 < 0 { w.push('0') }
+    else {
+        let part: Vec<u8> = []
+        for k in 0..e2 + 1 { part.push(digit_of(z, k)); j += 1 }
+        for k in 0..part.len() { w.push(part[k]); let left = part.len() - 1 - k; if s.comma && left > 0 && left % 3 == 0 { w.push(',') } }
+    }
+    if dot { w.push('.') }
+    let p = prec
+    if e2 < 0 { let q = e2 + 1; while q < 0 && p > 0 { w.push('0'); q += 1; p -= 1 } }
+    while p > 0 { w.push(digit_of(z, j)); j += 1; p -= 1 }
+    if cut0 && dot {
+        while w.len() > 0 && w[w.len() - 1] == '0' { w.truncate(w.len() - 1) }
+        if w[w.len() - 1] == '.' { if s.alt2 { w.push('0') } else { w.truncate(w.len() - 1) } }
+    }
+    if kind == 'e' || kind == 'E' {
+        w.push(if up { 'E' } else { 'e' })
+        let x = exp
+        if x < 0 { w.push('-'); x = 0 - x } else { w.push('+') }
+        if x >= 100 { w.push('0' + (x / 100).to_u8()); x = x % 100 }
+        w.push('0' + (x / 10).to_u8())
+        w.push('0' + (x % 10).to_u8())
+    }
+    if s.zero && !s.left && w.len().to_i64() < s.width {
+        let add = s.width - w.len().to_i64()
+        let q: Vec<u8> = []
+        let k: u64 = 0
+        if sign != 0 { q.push(sign); k = 1 }
+        for _ in 0..add { q.push('0') }
+        q.push_bytes(w[k..w.len()])
+        w = move q
+    }
+    pad(mut out, w, s.width, s.left, false)
+}
