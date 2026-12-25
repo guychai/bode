@@ -9,13 +9,6 @@ pub const VH_PROLOGUE: u8 = 0
 pub const VH_EPILOGUE: u8 = 1
 pub const VH_MICROTASKS: u8 = 2
 
-/// An object of cppgc: its memory starts at `at`; `owner` is the object of JavaScript that wraps it, or NONE.
-@derive(Copy)
-pub struct V8Managed { at: u64, info: u32, owner: u32 }
-
-@derive(Copy)
-pub struct V8GcInfo { trace: u64, finalize: u64 }
-
 pub struct V8More {
     hooks: Vec<V8Hook> = []
     /// Collections since the hooks were called.
@@ -30,12 +23,21 @@ pub struct V8More {
     exits: u64 = 0
     /// Vtable of the control blocks of our std::shared_ptr<BackingStore>.
     control: u64 = 0
-    managed: Vec<V8Managed> = []
-    managed_dead: Vec<V8Managed> = []
-    infos: Vec<V8GcInfo> = []
     /// Depth of v8::MicrotasksScope.
     scopes: u32 = 0
+    /// node::SetAbortHandler()
     abort: u64 = 0
+    /// The last module that was registered knows nothing of contexts: it can be used once in a process.
+    plain: bool = false
+    /// A callback of node::RequestInterrupt() runs, which may not call JavaScript.
+    no_js: bool = false
+    /// Whether the type information in our library is complete.
+    typed: bool = false
+    /// Environments that node::CreateEnvironment() made.
+    environments: Vec<u64> = []
+    snapshots: Vec<u64> = []
+    allocator: u64 = 0
+    allocator_table: u64 = 0
     /// The text of V8::GetVersion().
     version: u64 = 0
     /// Isolate::AddMessageListener
@@ -44,14 +46,10 @@ pub struct V8More {
 
 pub fn V8More.mark_roots(m: V8More, mut work: Vec<Value>) { let _ = m.hashes; let _ = work.len() }
 
-/// Objects of cppgc go with the objects that wrap them.
+/// After marking.
 pub fn Vm.v8_clear_more(mut vm: Vm) needs { Io } {
     vm.node.v8.more.collected += 1
-    let kept: Vec<V8Managed> = []
-    for m in vm.node.v8.more.managed {
-        if m.owner != NONE && !vm.objs[m.owner.to_u64()].mark { vm.node.v8.more.managed_dead.push(m) } else { kept.push(m) }
-    }
-    vm.node.v8.more.managed = kept
+    if vm.node.v8.oilpan.notes != 0 { vm.v8_oilpan_sweep() }
     // bytes whose BackingStore is gone
     let pins = std.mem.replace(mut vm.node.v8.pins, [])
     let left: Vec<V8Pin> = []
@@ -91,6 +89,20 @@ pub fn Vm.v8_symbol(vm: Vm, name: str) -> u64 needs { Io } {
     at
 }
 
+/// The type information of classes that addons derive from. Its own vtable belongs to the C++ library that `lib` uses.
+pub fn Vm.v8_fill_types(mut vm: Vm, lib: u64) needs { Io } {
+    if vm.node.v8.more.typed { return }
+    let class = Native.dlsym(lib, c"_ZTVN10__cxxabiv117__class_type_infoE")
+    if class == 0 { return }
+    vm.node.v8.more.typed = true
+    for t in V8_TABLES {
+        if !t.starts_with("_ZTI") { continue }
+        let at = vm.v8_symbol(t)
+        poke64(at, class + 16)
+        poke64(at + 8, c_copy(t.replace("_ZTI", "")))
+    }
+}
+
 /// The vtables that addons use through our library.
 pub fn Vm.v8_fill_tables(mut vm: Vm) needs { Io } {
     let t = Native.calloc(8, 8)
@@ -102,7 +114,11 @@ pub fn Vm.v8_fill_tables(mut vm: Vm) needs { Io } {
     poke64(t + 24, Native.dlsym(0, c"free"))
     poke64(t + 32, nothing)
     vm.node.v8.more.control = t
+    // constants
+    poke32(vm.v8_symbol("_ZN2v88Function19kLineOffsetNotFoundE"), 0xFFFFFFFF)
+    for (name, text) in [("_ZN5cppgc12NameProvider11kHiddenNameE", "InternalNode"), ("_ZN5cppgc12NameProvider16kNoNameDeducibleE", "<No name>")] { let _ = Native.copy_in(vm.v8_symbol(name), std.bytes.of_str(text), text.len()) }
     let resource = vm.v8_symbol("_ZTVN4node13AsyncResourceE")
+    poke64(resource + 8, vm.v8_symbol("_ZTIN4node13AsyncResourceE"))
     poke64(resource + 16, vm.v8_symbol("_ZN4node13AsyncResourceD1Ev"))
     poke64(resource + 24, vm.v8_symbol("_ZN4node13AsyncResourceD0Ev"))
     let e = Native.calloc(1, 256)
@@ -114,19 +130,26 @@ pub fn Vm.v8_fill_tables(mut vm: Vm) needs { Io } {
 
 /// Answers a call of function `id`.
 pub fn Vm.v8_serve(mut vm: Vm, id: u32, frame: u64) -> u64 needs { Io } {
-    vm.maybe_gc()
+    if !vm.node.v8.oilpan.busy && vm.node.v8.oilpan.held == 0 { vm.maybe_gc() }
     let mark = vm.handles.len()
     let env = vm.node.napi.env
     vm.node.napi.env = vm.node.v8.env
     let a = NapiArgs { frame }
     let r = try vm.v8_answer(id, a)
     let out: u64 = 0
+    if r is .Err(_) && vm.node.v8.more.no_js && vm.v8_overflowed() { vm.napi_abort() }
     match r { .Ok(v) => { out = v }, .Err(_) => { if !vm.terminating { vm.v8_caught() } else { vm.v8_stopped() } } }
     vm.node.napi.env = env
     vm.handles.truncate(mark)
     let n = vm.node.v8.levels.len()
     if n > 0 { let realm = vm.node.v8.levels[n - 1].realm; if vm.realm != realm { vm.enter_realm(realm) } }
     out
+}
+
+/// Whether a call of a function failed because the stack counts as full: that is how `v8_interrupts` forbids calls.
+priv fn Vm.v8_overflowed(mut vm: Vm) -> bool {
+    let .Obj(o) = vm.exc else { return false }
+    vm.stack_header(o) is .Str(s) && vm.str_to_utf8(s).ends_with("Maximum call stack size exceeded")
 }
 
 /// The program is being stopped: native code sees an exception that no TryCatch keeps.
@@ -143,6 +166,8 @@ priv fn Vm.v8_answer(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
     if id < V8_END_RUNTIME { return vm.v8_runtime(id, a)? }
     if id < V8_END_BUFFERS { return vm.v8_buffers(id, a)? }
     if id < V8_END_ENV { return vm.v8_env(id, a)? }
+    if id < V8_END_CPPGC { return vm.v8_cppgc(id, a)? }
+    if id < V8_END_EMBED { return vm.v8_embed(id, a)? }
     vm.napi_die("", "bode does not support ${v8_readable(v8_mangled(id))}, which this addon calls")
     0
 }
@@ -155,13 +180,7 @@ pub fn Vm.v8_collected(mut vm: Vm) needs { Io } {
     for what in [VH_PROLOGUE, VH_EPILOGUE] {
         for h in vm.node.v8.more.hooks.clone() { if h.what == what && h.types & 4 != 0 { let _ = try vm.v8_into(h.call, vm.node.v8.isolate, 4, 0, h.data) } }
     }
-    while vm.node.v8.more.managed_dead.try_pop() is .Some(m) { vm.v8_unmanage(m) }
-}
-
-priv fn Vm.v8_unmanage(mut vm: Vm, m: V8Managed) needs { Io } {
-    let f = vm.node.v8.more.infos[m.info.to_u64()].finalize
-    if f != 0 { let _ = try vm.v8_into(f, m.at, 0, 0, 0) }
-    Native.free(m.at - 16)
+    if vm.node.v8.oilpan.dead.len() > 0 { vm.v8_oilpan_finish() }
 }
 
 // ---------------------------------------------------------------- contexts
@@ -517,8 +536,10 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         },
         V_CONTEXT_EXIT => {
             let n = vm.node.v8.levels.len() - 1
-            let before = vm.node.v8.entered_contexts.try_pop() ?? vm.v8_context_slot(0)
-            vm.node.v8.levels[n].realm = vm.v8_realm_of(before)
+            // that of the caller may be left too: then there is none
+            let before: u64 = 0
+            if vm.node.v8.entered_contexts.len() > vm.node.v8.levels[n].entered { before = vm.node.v8.entered_contexts.try_pop() ?? 0 }
+            if before != 0 { vm.node.v8.levels[n].realm = vm.v8_realm_of(before) }
             poke64(vm.node.v8.isolate + ISO_CONTEXT, before)
             0
         },
@@ -545,7 +566,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_CONTEXT_GET_EXTRAS_BINDING_OBJECT => { let o = vm.new_object(); vm.v8_local(.Obj(o)) },
         V_CONTEXT_SET_PROMISE_HOOKS => { for i in 0..4u64 { vm.node.promise_hooks[i] = vm.v8_value(a.at(i + 1)) }; 0 },
         // ---- the isolate
-        V_ISOLATE_IN_CONTEXT => 1,
+        V_ISOLATE_IN_CONTEXT => flag(peek64(vm.node.v8.isolate + ISO_CONTEXT) != 0),
         V_ISOLATE_GET_ENTERED_OR_MICROTASK_CONTEXT | V_ISOLATE_GET_INCUMBENT_CONTEXT => peek64(vm.node.v8.isolate + ISO_CONTEXT),
         V_ISOLATE_IS_CURRENT | V_ISOLATE_IS_IN_USE => 1,
         V_ISOLATE_IS_DEAD | V_ISOLATE_HAS_PENDING_BACKGROUND_TASKS | V_ISOLATE_IS_HEAP_LIMIT_INCREASED_FOR_DEBUGGING => 0,
@@ -634,46 +655,8 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_SET_FLAGS_FROM_STRING => { let f = vm.str_value(text_at(a.at(0))); let _ = vm.v8_host("flags", [f])?; 0 },
         V_SET_FLAGS_FROM_STRING_LENGTH => { let f = vm.new_str(units_at(a.at(0), a.at(1), TEXT_UTF8)); let _ = vm.v8_host("flags", [f])?; 0 },
         V_SET_FLAGS_FROM_COMMAND_LINE => 0,
-        // ---- cppgc
-        V_ISOLATE_GET_CPP_HEAP | V_CPP_HEAP_GET_ALLOCATION_HANDLE | V_CPP_HEAP_GET_HEAP_HANDLE => vm.node.v8.more.environment + 64,
-        // (index, trace[, finalize][, name])
-        V_GC_INFO_INDEX | V_GC_INFO_INDEX_FINALIZE => {
-            if vm.node.v8.more.infos.len() == 0 { vm.node.v8.more.infos.push(V8GcInfo { trace: 0, finalize: 0 }) }
-            let i = vm.node.v8.more.infos.len().to_u32()
-            vm.node.v8.more.infos.push(V8GcInfo { trace: a.at(1), finalize: if id == V_GC_INFO_INDEX_FINALIZE { a.at(2) } else { 0 } })
-            // std::atomic<uint16_t>
-            poke8(a.at(0), (i & 255).to_u8())
-            poke8(a.at(0) + 1, (i >> 8).to_u8())
-            i.to_u64()
-        },
-        // (handle, size, info index); 16 bytes before it are the header that the inline code writes to
-        V_GC_ALLOCATE => {
-            let at = Native.calloc(1, a.at(1) + 16) + 16
-            vm.node.v8.more.managed.push(V8Managed { at, info: a.uint32(2) & 0xFFFF, owner: NONE })
-            at
-        },
-        // (isolate, handle address, tag, wrappable)
-        V_OBJECT_WRAP => { vm.v8_manage(vm.v8_word(a.at(1)), a.at(3)); 0 },
-        V_OBJECT_WRAP_GLOBAL => { vm.v8_manage(vm.v8_value(peek64(a.at(1))), a.at(2)); 0 },
-        V_OBJECT_UNWRAP => if a.at(1) & 1 == 0 { 0 } else { peek64(a.at(1) - 1 + CELL_WRAPPABLE) },
-        V_CPP_HEAP_COLLECT_GARBAGE_FOR_TESTING => { vm.gc(); vm.v8_run_due(); 0 },
-        V_GC_IS_INITIALIZED => 1,
-        V_GC_INITIALIZE_PROCESS | V_GC_SHUTDOWN_PROCESS | V_CPP_HEAP_TERMINATE => 0,
-        V_GC_SUBTLE_HEAP_STATE_IS_MARKING | V_GC_SUBTLE_HEAP_STATE_IS_SWEEPING | V_GC_SUBTLE_HEAP_STATE_IS_IN_ATOMIC_PAUSE => 0,
         _ => 0,
     }
-}
-
-/// Joins an object of cppgc to the object that keeps it alive.
-pub fn Vm.v8_manage(mut vm: Vm, v: Value, at: u64) needs { Io } {
-    let .Obj(o) = v else { return }
-    let c = vm.v8_cell_of(o).to_u64()
-    vm.node.v8.cells[c].flags |= VC_STATE
-    poke64(vm.node.v8.cells[c].at + CELL_WRAPPABLE, at)
-    // the wrappable may be a base within the object
-    let best = NONE.to_u64()
-    for i in 0..vm.node.v8.more.managed.len() { let m = vm.node.v8.more.managed[i].at; if m <= at && (best == NONE.to_u64() || m > vm.node.v8.more.managed[best].at) { best = i } }
-    if best != NONE.to_u64() { vm.node.v8.more.managed[best].owner = o }
 }
 
 priv fn Vm.v8_unhook(mut vm: Vm, what: u8, call: u64, data: u64) {

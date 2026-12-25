@@ -47,8 +47,8 @@ const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions 
 async function buildDir(dir) {
   const cwd = path.join(TEST, dir), gyp = path.join(cwd, 'binding.gyp'), failed = {};
   if (!fs.existsSync(gyp)) return failed;
-  const out = path.join(cwd, 'build/Release');
-  for (const target of readGyp(gyp).targets) {
+  const out = path.join(cwd, 'build/Release'), { targets } = readGyp(gyp);
+  for (const target of targets) {
     const sources = sourcesOf(target);
     if (target.type === 'none' || sources.length === 0) continue;
     const file = path.join(out, `${target.target_name}.${target.type === 'shared_library' ? 'so' : 'node'}`);
@@ -61,6 +61,11 @@ async function buildDir(dir) {
       ...(target.defines ?? []).map((d) => `-D${d}`), ...INCLUDES.map((d) => `-I${d}`), ...sources, '-o', `${file}.new`];
     const error = await command(cpp ? 'g++' : 'gcc', args, cwd);
     if (error) failed[target.target_name] = error; else fs.renameSync(`${file}.new`, file);
+  }
+  const place = (p) => path.resolve(cwd, p.replace('<(PRODUCT_DIR)', out).replace('<(source_dir)', cwd));
+  for (const { files, destination } of targets.flatMap((t) => t.copies ?? [])) {
+    fs.mkdirSync(place(destination), { recursive: true });
+    for (const file of files) if (fs.existsSync(place(file))) fs.copyFileSync(place(file), path.join(place(destination), path.basename(file)));
   }
   return failed;
 }

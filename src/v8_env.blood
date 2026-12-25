@@ -20,13 +20,13 @@ pub fn Vm.v8_host(mut vm: Vm, name: str, move args: Vec<Value>) -> Value needs {
 }
 
 /// A std::string_view in two registers: length, then address.
-priv fn Vm.v8_view(mut vm: Vm, n: u64, at: u64) -> Value needs { Io } { if at == 0 { .Str(A_EMPTY) } else { vm.new_str(units_at(at, n, TEXT_UTF8)) } }
+pub fn Vm.v8_view(mut vm: Vm, n: u64, at: u64) -> Value needs { Io } { if at == 0 { .Str(A_EMPTY) } else { vm.new_str(units_at(at, n, TEXT_UTF8)) } }
 
 /// A C string, undefined for NULL.
 priv fn Vm.v8_c_str(mut vm: Vm, at: u64) -> Value needs { Io } { if at == 0 { .Undef } else { vm.new_str(units_at(at, NAPI_AUTO_LENGTH, TEXT_UTF8)) } }
 
 /// Writes a std::string to `out`: address, length, then 16 bytes for short ones.
-priv fn put_std_string(out: u64, text: str) needs { Io } {
+pub fn put_std_string(out: u64, text: str) needs { Io } {
     let b = std.bytes.of_str(text)
     let at = if b.len() < 16 { out + 16 } else { Native.malloc(b.len() + 1) }
     poke64(out, at)
@@ -58,7 +58,9 @@ pub fn Vm.v8_register(mut vm: Vm, lib: u64, shown: str, newly: u64, exports: Val
     let with_context = if own { by_name } else { peek64(m + NM_REGISTER_CONTEXT) }
     let plain = if own { 0 } else { peek64(m + NM_REGISTER) }
     let private = if own { 0 } else { peek64(m + NM_PRIVATE) }
+    vm.node.v8.more.plain = with_context == 0
     if with_context == 0 && plain == 0 { return .Some(vm.str_value("Module has no declared entry point.")) }
+    vm.v8_fill_types(lib)
     let level = vm.v8_level_open()
     let (e, o) = (vm.v8_local(exports), vm.v8_local(module))
     if with_context != 0 { let _ = vm.v8_talk(with_context, e, o, peek64(vm.node.v8.isolate + ISO_CONTEXT), private) } else { let _ = vm.v8_talk(plain, e, o, private, 0) }
@@ -79,7 +81,7 @@ priv fn double_at(at: u64) -> Value needs { Io } { .Num(std.f64.from_bits(peek64
 priv fn Vm.v8_make_callback(mut vm: Vm, recv: Value, f: Value, argc: i32, argv: u64, context: u64, frame: Value) -> u64 needs { Io } fails { Throw } {
     let call = f
     if f is .Str(_) { let k = vm.to_property_key(f)?; call = vm.get_v(recv, k)?; vm.handles.push(call) }
-    if !vm.is_callable(call) { return 0 }
+    if !vm.is_callable(call) || vm.node.napi.ending { return 0 }
     let args = vm.new_array(vm.v8_args(argv, argc))
     vm.handles.push(.Obj(args))
     let v = vm.v8_host("call", [recv, call, .Obj(args), double_at(context), double_at(context + 8), recv, frame])?
@@ -128,12 +130,11 @@ pub fn Vm.v8_env(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { T
     let env = vm.node.v8.more.environment
     match id {
         // ---- the environment
-        V_NODE_GET_CURRENT_ENVIRONMENT => if vm.v8_is_node(a.at(0)) { env } else { 0 },
-        V_NODE_GET_CURRENT_EVENT_LOOP => if vm.v8_is_node(peek64(vm.node.v8.isolate + ISO_CONTEXT)) { vm.napi_loop() } else { 0 },
+        V_NODE_GET_CURRENT_ENVIRONMENT => if a.at(0) == 0 { 0 } else { vm.v8_environment(vm.v8_realm_of(a.at(0))) },
+        V_NODE_GET_CURRENT_EVENT_LOOP => { let c = peek64(vm.node.v8.isolate + ISO_CONTEXT); if c != 0 && vm.v8_is_node(c) { vm.napi_loop() } else { 0 } },
         V_NODE_GET_ENVIRONMENT_ISOLATE_DATA => env + 128,
         V_NODE_GET_MULTI_ISOLATE_PLATFORM => env + 192,
         V_NODE_GET_MAIN_CONTEXT => vm.v8_context_slot(0),
-        V_NODE_GET_ARRAY_BUFFER_ALLOCATOR => 0,
         // (isolate, function, argument)
         V_NODE_ADD_ENVIRONMENT_CLEANUP_HOOK => { let _ = vm.napi_add_hook(0, a.at(1), a.at(2)); 0 },
         V_NODE_REMOVE_ENVIRONMENT_CLEANUP_HOOK => { vm.v8_drop_hook(0, a.at(1), a.at(2)); 0 },
@@ -154,16 +155,8 @@ pub fn Vm.v8_env(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { T
             }
             0
         },
-        V_NODE_STOP => { let _ = vm.v8_host("stop", [])?; 0 },
-        V_NODE_REGISTER_CONTEXT | V_NODE_UNREGISTER_CONTEXT => 0,
-        V_NODE_NEW_CONTEXT => {
-            let r = vm.new_realm(.Undef)?
-            if a.at(1) != 0 && vm.v8_value(a.at(1)) is .Obj(t) { vm.enter_realm(r); vm.v8_apply_global(vm.realm_global(r), t)? }
-            let w = peek64(vm.v8_context_slot(r))
-            vm.v8_slot(w)
-        },
+        V_NODE_STOP => { if a.at(0) != env { return 0 }; let _ = vm.v8_host("stop", [])?; 0 },
         V_NODE_INITIALIZE_CONTEXT => just_bool(true),
-        V_NODE_SPIN_EVENT_LOOP => { let _ = vm.v8_host("spin", [])?; just_u32(0) },
         V_NODE_SET_ABORT_HANDLER => { vm.node.v8.more.abort = a.at(0); 0 },
         // ---- async contexts
         V_NODE_ASYNC_HOOKS_GET_EXECUTION_ASYNC_ID => { let v = vm.v8_host("executionAsyncId", [])?; a.give_double(if v is .Num(n) { n } else { 0.0 }); 0 },
@@ -268,13 +261,17 @@ pub fn Vm.v8_env(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { T
             b.len()
         },
         // ---- reports: (result, isolate or environment, message view, trigger view, name view, error)
-        V_NODE_TRIGGER_NODE_REPORT => {
-            let v = vm.v8_host("report", [vm.v8_view(a.at(2), a.at(3)), vm.v8_view(a.at(4), a.at(5)), vm.v8_view(a.at(6), a.at(7)), vm.v8_value(a.at(8))])?
+        V_NODE_TRIGGER_NODE_REPORT | V_NODE_TRIGGER_NODE_REPORT_ENVIRONMENT => {
+            let by_env = id == V_NODE_TRIGGER_NODE_REPORT_ENVIRONMENT
+            let context = peek64(vm.node.v8.isolate + ISO_CONTEXT)
+            // without an isolate or a context there is no stack, without an environment no thread
+            let there = a.at(1) != 0 && (by_env || context != 0)
+            let v = vm.v8_host("report", [vm.v8_view(a.at(2), a.at(3)), vm.v8_view(a.at(4), a.at(5)), vm.v8_view(a.at(6), a.at(7)), vm.v8_value(a.at(8)), .Bool(there), .Bool(there && (by_env || vm.v8_is_node(context)))])?
             put_std_string(a.at(0), vm.text_of(v))
             a.at(0)
         },
         // (isolate or environment, object, wrappable)
-        V_NODE_SET_CPPGC_REFERENCE => { vm.v8_manage(vm.v8_value(a.at(1)), a.at(2)); 0 },
+        V_NODE_SET_CPPGC_REFERENCE => { vm.v8_oilpan_open(); vm.v8_manage(vm.v8_value(a.at(1)), a.at(2)); 0 },
         // (signal, handler, reset)
         V_NODE_REGISTER_SIGNAL_HANDLER => { vm.v8_signal(a.int32(0), a.at(1), a.at(2) & 1 != 0); 0 },
         _ => 0,

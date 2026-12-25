@@ -57,6 +57,8 @@ pub const G_STRONG: u8 = 1
 pub const G_WEAK: u8 = 2
 /// Its value is dead and the callback has not run.
 pub const G_DEAD: u8 = 3
+/// A TracedReference: strong when the collector of C++ objects comes to it.
+pub const G_TRACED: u8 = 4
 
 /// The addon's frame of a callback in the frame region: `words` words from `at`, all handles but `skip`.
 @derive(Copy)
@@ -68,7 +70,7 @@ pub struct V8Try { at: u64, level: u64, exc: Value, caught: bool, again: bool, v
 
 /// A run of native code: what to go back to when it returns.
 @derive(Copy)
-pub struct V8Level { next: u64, limit: u64, young: u64, frames: u64, frame_top: u64, tries: u64, context: u64, threw: bool, exc: Value, realm: u32, sealed: u64 }
+pub struct V8Level { next: u64, limit: u64, young: u64, frames: u64, frame_top: u64, tries: u64, context: u64, threw: bool, exc: Value, realm: u32, sealed: u64, entered: u64 }
 
 /// A weak callback that is due, or a string resource to dispose of (`call` 0, `param` the resource).
 @derive(Copy)
@@ -129,6 +131,7 @@ pub struct V8State {
     /// Control blocks of the BackingStore of buffer slots, valid while the finalizer of the slot is theirs.
     stores: Map<u32, u64> = Map.new()
     more: V8More = V8More {}
+    oilpan: V8Oilpan = V8Oilpan {}
 }
 
 /// `value` is a SharedArrayBuffer that lives as long as the store.
@@ -182,7 +185,7 @@ pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
     let room = Libc.mmap_at(0, HANDLE_ROOM + FRAME_ROOM, 3, 0x4022, -1, 0)
     if room == 0xFFFFFFFFFFFFFFFF { return false }
-    let addresses: Vec<u64> = [std.ffi.CFn.raw(Native.at_store_end()), std.ffi.CFn.raw(Native.at_interrupt()), std.ffi.CFn.raw(Native.at_interrupt_node()), std.ffi.CFn.raw(Native.at_terminate()), Native.dlsym(0, c"abort")]
+    let addresses: Vec<u64> = [std.ffi.CFn.raw(Native.at_store_end()), std.ffi.CFn.raw(Native.at_interrupt()), std.ffi.CFn.raw(Native.at_interrupt_node()), std.ffi.CFn.raw(Native.at_terminate()), Native.dlsym(0, c"abort"), Native.dlsym(0, c"calloc"), Native.dlsym(0, c"malloc"), Native.dlsym(0, c"free")]
     let image = v8_library(vm.node.napi.block, iso, addresses)
     let lib = load_image("bode-v8", "/proc/self/./fd/", image)
     if lib == 0 { return false }
@@ -380,7 +383,7 @@ pub fn Vm.v8_level_open(mut vm: Vm) -> u64 needs { Io } {
     let context = vm.v8_context_slot(vm.realm)
     vm.node.v8.levels.push(V8Level {
         next: peek64(iso + ISO_NEXT), limit: peek64(iso + ISO_LIMIT), young: vm.node.v8.young.len(), frames: vm.node.v8.frames.len(), frame_top: vm.node.v8.frame_top,
-        tries: vm.node.v8.tries.len(), context: peek64(iso + ISO_CONTEXT), threw: false, exc: .Undef, realm: vm.realm, sealed: peek64(iso + ISO_LEVEL),
+        tries: vm.node.v8.tries.len(), context: peek64(iso + ISO_CONTEXT), threw: false, exc: .Undef, realm: vm.realm, sealed: peek64(iso + ISO_LEVEL), entered: vm.node.v8.entered_contexts.len(),
     })
     // a scope of the caller may be sealed
     poke64(iso + ISO_LIMIT, vm.node.v8.handles_end)
@@ -402,6 +405,7 @@ pub fn Vm.v8_level_close(mut vm: Vm, level: u64) -> Value needs { Io } {
     vm.node.v8.frames.truncate(l.frames)
     vm.node.v8.frame_top = l.frame_top
     vm.node.v8.tries.truncate(l.tries)
+    vm.node.v8.entered_contexts.truncate(l.entered)
     while vm.node.v8.young.len() > l.young {
         let .Some(i) = vm.node.v8.young.try_pop() else { break }
         if vm.node.v8.cells[i.to_u64()].flags & (VC_KEPT | VC_STATE | VC_FIXED | VC_USED) == VC_USED { vm.v8_free_cell(i) }
@@ -508,6 +512,19 @@ pub fn Vm.v8_global_new(mut vm: Vm, w: u64) -> u64 needs { Io } {
     at
 }
 
+/// A handle for a TracedReference.
+pub fn Vm.v8_global_traced(mut vm: Vm, w: u64) -> u64 needs { Io } {
+    let at = vm.v8_global_new(w)
+    vm.node.v8.globals[v8_global_of(at)].state = G_TRACED
+    at
+}
+
+/// Whether a slot is that of a TracedReference.
+pub fn Vm.v8_global_reached(vm: Vm, at: u64) -> bool needs { Io } {
+    let i = v8_global_of(at)
+    i < vm.node.v8.globals.len() && vm.node.v8.globals[i].at == at && vm.node.v8.globals[i].state == G_TRACED
+}
+
 @inline
 priv fn v8_global_of(at: u64) -> u64 needs { std.Unsafe } { peek32(at + 12).to_u64() }
 
@@ -583,9 +600,11 @@ priv fn Vm.v8_mark_cell(mut vm: Vm, w: u64) needs { Io } {
 pub fn Vm.v8_clear_dead(mut vm: Vm) needs { Io } {
     for i in 0..vm.node.v8.globals.len() {
         let g = vm.node.v8.globals[i]
-        if g.state != G_WEAK { continue }
+        if g.state != G_WEAK && g.state != G_TRACED { continue }
         let w = peek64(g.at)
         if vm.v8_lives(vm.v8_word(w)) { continue }
+        // its owner is dead as well, and gives it up
+        if g.state == G_TRACED { poke64(g.at, 0); continue }
         let (a, b) = (0u64, 0u64)
         let c = v8_cell_in(w)
         if g.fields && c != NONE {
@@ -610,7 +629,7 @@ pub fn Vm.v8_clear_dead(mut vm: Vm) needs { Io } {
         let f = vm.node.v8.frames[k]
         for i in 0..f.words { if i != f.skip { vm.v8_mark_cell(peek64(f.at + i * 8)) } }
     }
-    for i in 0..vm.node.v8.globals.len() { let g = vm.node.v8.globals[i]; if g.state == G_STRONG || g.state == G_WEAK { vm.v8_mark_cell(peek64(g.at)) } }
+    for i in 0..vm.node.v8.globals.len() { let g = vm.node.v8.globals[i]; if g.state == G_STRONG || g.state == G_WEAK || g.state == G_TRACED { vm.v8_mark_cell(peek64(g.at)) } }
     let n = vm.node.v8.cells.len()
     for i in 0..n {
         let c = vm.node.v8.cells[i]
@@ -708,7 +727,12 @@ pub fn Vm.v8_interrupts(mut vm: Vm) needs { Io } {
     poke64(iso + ISO_INTERRUPTS, 0)
     let _ = Native.mutex_unlock(iso + ISO_MUTEX)
     while e != 0 {
+        // node::RequestInterrupt() has no second argument: its callback ends the process when it calls JavaScript
+        let quiet = peek64(e + 24) == 0
+        let depth = vm.depth
+        if quiet { vm.node.v8.more.no_js = true; vm.depth = vm.max_depth + 1 }
         let _ = try vm.v8_into(peek64(e + 8), peek64(e + 16), peek64(e + 24), 0, 0)
+        if quiet { vm.node.v8.more.no_js = false; vm.depth = depth }
         let next = peek64(e)
         Native.free(e)
         e = next

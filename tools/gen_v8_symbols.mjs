@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '..');
-const modules = ['direct', 'values', 'objects', 'templates', 'runtime', 'buffers', 'env'];
+const modules = ['direct', 'values', 'objects', 'templates', 'runtime', 'buffers', 'env', 'cppgc', 'embed'];
 
 const names = new Map(); // ours -> mangled ones
 const tables = [];
@@ -16,6 +16,14 @@ for (const line of fs.readFileSync(path.join(root, 'tools/v8_symbols.txt'), 'utf
   if (name === 'VTABLE') { tables.push(mangled); continue; }
   if (!names.has(name)) names.set(name, []);
   names.get(name).push(mangled);
+}
+// a constructor or destructor of a complete object is also that of a base class
+const known = new Set([...names.values()].flat());
+for (const list of names.values()) {
+  for (const mangled of [...list]) {
+    const base = mangled.replace(/([CD])1E/, '$12E');
+    if (!known.has(base)) { known.add(base); list.push(base); }
+  }
 }
 
 const out = [];
