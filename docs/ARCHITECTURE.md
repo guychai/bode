@@ -31,6 +31,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `defer.blood` | Library functions compiled at their first call |
+| `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
@@ -736,6 +737,24 @@ and after.
   needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless the
   configuration says `withoutCodeCache`.
+
+## ShadowRealm
+
+`src/b_shadow.blood` has the proposal's three functions, in the bare engine always and in Node with
+`--experimental-shadow-realm`. A ShadowRealm is an ordinary realm (`src/realm.blood`) whose object is a `RealmRef`; the
+border is in `wrap_value`: primitives pass, a function is replaced by a native one that keeps the target in its `data`, and
+anything else is a TypeError. Calls switch realms as all calls do, so the interpreter knows nothing of it.
+
+- **Modules** belong to the realm: it has a module map of its own (`Realm.modules`), and its instance owns the records, so
+  that they are collected with it.
+- **The library** is there a second time. `TextEncoder` of the main realm would do in a ShadowRealm, but its `constructor` leads
+  to the main realm's `Function`, and so out. `lib/internal/shadow_realm.js` therefore runs in every new realm, with
+  a `sys` of that realm, and loads the library's modules there when a global is first used. The code is compiled once
+  (`Vm.library_function`). Modules with the state of the process (timers, options, the event loop) are shared; their objects must
+  not be handed out. Errors of the main realm are made anew, and the accessor `stack` and call sites belong to the
+  realm, too.
+- **Resolving** starts from the current directory, not from the calling file, and knows no hooks, built-in modules or
+  CommonJS, as in Node.
 
 ## Machine code
 
