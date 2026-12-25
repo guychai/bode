@@ -115,6 +115,7 @@ pub struct Compiler {
     lang: LangTables
     /// Block function declarations that also assign a `var` binding (Annex B.3.2).
     annexb: Set<u32>
+    marks: CoverageMarks
 }
 
 /// Compiles a parsed script. Returns the index of the top-level proto in `vm.protos`.
@@ -128,9 +129,10 @@ pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 fails { Syn
 /// Moves the compiled protos and side tables into the VM; returns the absolute index of `top`.
 pub fn Vm.finish_compiler(mut vm: Vm, move c: Compiler, top: u32) -> u32 {
     let base = c.proto_base
-    let Compiler { protos, lang, .. } = move c
+    let Compiler { protos, lang, marks, .. } = move c
     for p in move protos { vm.protos.push(p) }
     vm.add_lang_tables(move lang)
+    vm.keep_marks(move marks)
     top + base
 }
 
@@ -163,7 +165,7 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
     let base = vm.protos.len().to_u32()
     Compiler {
         ast, atoms, protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms, big_atoms,
-        lang: vm.next_lang_tables(), annexb: Set.new(),
+        lang: vm.next_lang_tables(), annexb: Set.new(), marks: vm.coverage_marks(script),
     }
 }
 
@@ -609,6 +611,8 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
     c.protos.push(placeholder_proto())
     c.new_fn(top, idx)
     let fi = c.f()
+    c.count_entry(0, c.ast.src.len().to_u32(), COUNT_FUNCTION)
+    c.mute_last(c.ast.funcs[top.to_u64()].body)
     c.fns[fi].is_script_top = true
     c.push_scope(true)
     let body = c.ast.funcs[top.to_u64()].body
@@ -711,6 +715,8 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     c.protos.push(placeholder_proto())
     c.new_fn(fi, idx)
     let f = c.ast.funcs[fi.to_u64()]
+    c.count_function(f.start, f.end)
+    c.mute_last(f.body)
     c.check_params_no_yield_await(f.params)?
     if f.is_async && f.kind == FK_ARROW { c.check_async_arrow_params(f.params)? }
     let sloppy = !f.strict
@@ -943,22 +949,29 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         .Return(e) => {
             if e == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(e)?; c.emit_async_gen_return_await() }
             c.emit_exit(Exit.Return)?
+            c.count_never_after(s)
         },
         .If { cond, cons, alt } => {
             c.compile_expr(cond)?
             c.cv_reset()
+            c.mute_after(cons)
+            c.mute_after(alt)
             let j = c.emit(Op.JmpIfFalse(0))
+            c.count_node(cons)
             c.compile_stmt(cons)?
             if alt != NONE {
                 let j2 = c.emit(Op.Jmp(0))
                 c.patch_here(j)
+                if c.marks.on { c.count_range(c.ast.nodes[cons.to_u64()].end, c.ast.nodes[alt.to_u64()].end) }
                 c.compile_stmt(alt)?
                 c.patch_here(j2)
             } else {
                 c.patch_here(j)
             }
+            c.count_after(s)
         },
         .Block(l) => {
+            c.mute_last(l)
             if labels.len() > 0 {
                 let bi = c.push_breakable(labels, false)
                 c.compile_block_body(l)?
@@ -966,46 +979,56 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
             } else {
                 c.compile_block_body(l)?
             }
+            c.count_after(s)
         },
-        .Throw(e) => { c.compile_expr(e)?; let _ = c.emit(Op.Throw) },
+        .Throw(e) => { c.compile_expr(e)?; let _ = c.emit(Op.Throw); c.count_never_after(s) },
         .While { cond, body } => {
             c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
             c.compile_expr(cond)?
             let j = c.emit(Op.JmpIfFalse(0))
+            c.mute_after(body)
+            c.count_node(body)
             c.compile_stmt(body)?
             c.patch_continues(bi, top)
             let _ = c.emit(Op.Jmp(top))
             c.patch_here(j)
             c.pop_breakable(bi, NONE)
+            c.count_after(s)
         },
         .DoWhile { body, cond } => {
             c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
+            c.mute_after(body)
+            c.count_node(body)
             c.compile_stmt(body)?
             let ct = c.here()
             c.patch_continues(bi, ct)
             c.compile_expr(cond)?
             let _ = c.emit(Op.JmpIfTrue(top))
             c.pop_breakable(bi, NONE)
+            c.count_after(s)
         },
-        .For { init, cond, update, body } => c.compile_for(labels, init, cond, update, body)?,
-        .ForIn { left, right, body } => c.compile_for_in(labels, left, right, body)?,
+        .For { init, cond, update, body } => { c.compile_for(labels, init, cond, update, body)?; c.count_after(s) },
+        .ForIn { left, right, body } => { c.compile_for_in(labels, left, right, body)?; c.count_after(s) },
         .ForOf { left, right, body, is_await } => {
             if is_await { c.compile_for_await_of(labels, left, right, body)? }
             else { c.compile_for_of(labels, left, right, body)? }
+            c.count_after(s)
         },
         .Break(label) => {
             let ci = c.find_breakable(if label == NONE { NONE } else { c.atom(label) }, false)
             if ci == NONE { fail c.err(s, "illegal break") }
             c.emit_exit(Exit.Break(ci))?
+            c.count_never_after(s)
         },
         .Continue(label) => {
             let ci = c.find_breakable(if label == NONE { NONE } else { c.atom(label) }, true)
             if ci == NONE { fail c.err(s, "illegal continue") }
             c.emit_exit(Exit.Continue(ci))?
+            c.count_never_after(s)
         },
         .Labeled { label, body } => {
             let fi = c.f()
@@ -1020,11 +1043,12 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
                     let bi = c.push_breakable(ls, false)
                     c.compile_stmt(body)?
                     c.pop_breakable(bi, NONE)
+                    c.count_after(s)
                 },
             }
         },
-        .Try { block, param, handler, finalizer } => c.compile_try(block, param, handler, finalizer)?,
-        .Switch { disc, cases } => c.compile_switch(labels, disc, cases)?,
+        .Try { block, param, handler, finalizer } => { c.compile_try(block, param, handler, finalizer)?; c.count_after(s) },
+        .Switch { disc, cases } => { c.compile_switch(labels, disc, cases)?; c.count_after(s) },
         .With { obj, body } => c.compile_with(obj, body)?,
         .Import { .. } | .ExportNamed { .. } | .ExportAll { .. } | .ExportDecl(_) | .ExportDefault(_) => {
             c.compile_module_item(s)?
@@ -1276,6 +1300,8 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         c.compile_expr(cond)?
         jexit = c.emit(Op.JmpIfFalse(0))
     }
+    c.mute_after(body)
+    c.count_node(body)
     c.compile_stmt(body)?
     let ct = c.here()
     c.patch_continues(bi, ct)
@@ -1356,6 +1382,8 @@ priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u3
     let jdone = c.emit(Op.ForInNext(0))
     let opened2 = c.open_for_scope(left)
     c.compile_for_binding(left)?
+    c.mute_after(body)
+    c.count_node(body)
     c.compile_stmt(body)?
     if opened2 { c.close_for_scope() }
     c.patch_continues(bi, top)
@@ -1385,6 +1413,8 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
     c.fns[fi].ctl.push(Ctl.Try)
     let opened2 = c.open_for_scope(left)
     c.compile_for_binding(left)?
+    c.mute_after(body)
+    c.count_node(body)
     c.compile_stmt(body)?
     if opened2 { c.close_for_scope() }
     let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
@@ -1408,6 +1438,9 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
 
 priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u32, finalizer: u32) fails { SyntaxError } {
     c.cv_reset()
+    c.mute_after(block)
+    if finalizer == NONE { c.mute_after(handler) }
+    c.mute_after(finalizer)
     let fi = c.f()
     let rec: u32 = NONE
     let jtry_fin: u32 = NONE
@@ -1430,6 +1463,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
         c.cv_reset()
         if param == NONE {
             let _ = c.emit(Op.Pop)
+            c.count_from_token(block, handler)
             c.compile_stmt(handler)?
         } else {
             c.push_scope(false)
@@ -1438,6 +1472,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
             let ck = if c.node(param) is .Ident(_) { BK_CATCH_SIMPLE } else { BK_CATCH }
             for nm in names { let _ = c.declare(nm, ck) }
             c.enter_scope_runtime()
+            c.count_from_token(block, handler)
             c.compile_binding_init(param)?
             c.compile_stmt(handler)?
             c.exit_scope_runtime()
@@ -1448,9 +1483,11 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
         c.compile_stmt(block)?
     }
     if finalizer != NONE {
+        if handler != NONE { c.count_after(handler) }
         c.enter_finalizer(rec, jtry_fin)
         c.fns[fi].ctl.push(Ctl.Stack(2))
         let saved = c.cv_save()
+        c.count_from_token(if handler != NONE { handler } else { block }, finalizer)
         c.compile_stmt(finalizer)?
         c.cv_restore(saved)
         let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
@@ -1541,6 +1578,8 @@ priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u3
         let N.Case { body, .. } = c.node(c.item(cases, i)) else { continue }
         let t = c.here()
         if i.to_u64() == default_idx { default_target = t } else { c.patch(case_jumps[i.to_u64()], t) }
+        c.mute_last(body)
+        c.count_node(c.item(cases, i))
         c.compile_stmts(body)?
     }
     let end = c.here()
@@ -1626,15 +1665,18 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } 
         .Logical { op, l, r } => {
             c.compile_expr(l)?
             let j = if op == P_AND { c.emit(Op.JmpIfFalseKeep(0)) } else if op == P_OR { c.emit(Op.JmpIfTrueKeep(0)) } else { c.emit(Op.JmpIfNotNullishKeep(0)) }
+            c.count_from_token(l, r)
             c.compile_expr(r)?
             c.patch_here(j)
         },
         .Cond { cond, cons, alt } => {
             c.compile_expr(cond)?
             let j = c.emit(Op.JmpIfFalse(0))
+            c.count_from_token(cond, cons)
             c.compile_expr(cons)?
             let j2 = c.emit(Op.Jmp(0))
             c.patch_here(j)
+            c.count_from_token(cons, alt)
             c.compile_expr(alt)?
             c.patch_here(j2)
         },
@@ -1672,8 +1714,8 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } 
             if c.at_script_top() { fail c.err(e, "new.target expression is not allowed here") }
             let _ = c.emit(Op.LoadNewTarget) },
         .Spread(_) => fail c.err(e, "unexpected spread"),
-        .Yield { arg, delegate } => c.compile_yield(arg, delegate)?,
-        .Await(arg) => { c.compile_expr(arg)?; c.emit_await() },
+        .Yield { arg, delegate } => { c.compile_yield(arg, delegate)?; c.count_resumed(e) },
+        .Await(arg) => { c.compile_expr(arg)?; c.emit_await(); c.count_resumed(e) },
         .ImportMeta => { let _ = c.emit(Op.ImportMeta) },
         .ImportCall { spec, options, phase } => {
             c.compile_expr(spec)?
