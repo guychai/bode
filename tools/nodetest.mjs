@@ -4,6 +4,7 @@
 //   node tools/nodetest.mjs [names...] [--jobs N] [--timeout MS] [--bin ./bode] [--verbose]
 //                           [--save] [--compare] [--failures] [--shard I/N] [--out FILE] [--merge FILE...] [--rerun FILE]
 //
+// --internals runs only the tests that reach into Node's internals, to see which of them say something about bode after all.
 // --rerun runs only the tests that failed in FILE (written by --out) and updates it.
 //
 // A name is a suite ("es-module"), a file, or the start of a test name after "test-" ("fs-read").
@@ -41,7 +42,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '--rerun') o.rerun = path.resolve(argv[++i]);
   else if (a === '--out') o.out = path.resolve(argv[++i]);
   else if (a === '--merge') { while (argv[i + 1] && !argv[i + 1].startsWith('--')) o.merge.push(path.resolve(argv[++i])); }
-  else if (['--save', '--compare', '--failures', '--verbose'].includes(a)) o[a.slice(2)] = true;
+  else if (['--save', '--compare', '--failures', '--verbose', '--internals'].includes(a)) o[a.slice(2)] = true;
   else if (a.startsWith('-')) { console.error(`unknown option ${a}`); process.exit(2); }
   else o.names.push(a.replace(/^(third_party\/node\/)?test\//, ''));
 }
@@ -82,10 +83,11 @@ const HINTS = new Set(['PrepareFunctionForOptimization', 'OptimizeFunctionOnNext
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
-  if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
+  if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
+  if (o.internals) return 'not asked for';
   if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
-  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic)['"]/.test(src)) return 'inspector, quic';
+  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?inspector(\/promises)?['"]\)|from ['"](node:)?inspector(\/promises)?['"]/.test(src)) return 'inspector';
   return null;
 }
 
