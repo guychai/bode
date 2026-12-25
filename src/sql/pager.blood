@@ -49,6 +49,17 @@ pub struct Bt {
     fd: i32 = -1
     /// No file: a database in memory, or a temporary one.
     memory: bool = true
+    /// A database without a name that would be in a file if it grew; ours stays in memory.
+    temp_file: bool = false
+    /// Nobody can change the file: it is neither locked nor watched.
+    immutable: bool = false
+    /// Set while the log is given up: the header still names it.
+    no_wal: bool = false
+    /// What PRAGMA page_size and auto_vacuum asked for; VACUUM carries it out. 0 and 255: nothing.
+    want_size: u64 = 0
+    want_vacuum: u8 = 255
+    journal_limit: i64 = -1
+    mem_off: bool = false
     readonly: bool = false
     page_size: u64 = 4096
     /// What a page has without the reserved bytes at its end.
@@ -240,6 +251,7 @@ pub fn busy_wait(limit: i64, tries: u64) -> bool needs { Sys } {
 }
 
 fn Bt.lock_shared(mut b: Bt) -> bool needs { Sys } {
+    if b.immutable { b.lock = LK_SHARED }
     if b.lock >= LK_SHARED { return true }
     if !os_lock(b.fd, LOCK_READ, PENDING_BYTE, 1) { return false }
     let ok = os_lock(b.fd, LOCK_READ, PENDING_BYTE + 2, SHARED_SIZE)
@@ -299,8 +311,8 @@ pub fn Bt.begin_read(mut b: Bt) needs { Sys } fails { SqlErr } {
 fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
     if !b.has_wal {
         if !b.lock_shared() { fail plain_err(BUSY) }
-        if b.lock <= LK_SHARED && os_exists(b.journal_path()) { b.check_journal()? }
-        if os_exists("${b.path}-wal") {
+        if b.lock <= LK_SHARED && !b.immutable && os_exists(b.journal_path()) { b.check_journal()? }
+        if !b.immutable && os_exists("${b.path}-wal") {
             if os_size(b.fd) == 0 { if !b.readonly { let _ = os_unlink("${b.path}-wal") } }
             else { b.open_wal()? }
         }
@@ -322,7 +334,7 @@ fn Bt.try_read(mut b: Bt) -> bool needs { Sys } fails { SqlErr } {
     for i in 0..15u64 { if head[i] != magic[i] { b.end_try(); fail plain_err(NOTADB) } }
     if head[19] > 2 { b.end_try(); fail plain_err(NOTADB) }
     if head[21] != 64 || head[22] != 32 || head[23] != 32 { b.end_try(); fail plain_err(NOTADB) }
-    if head[19] == 2 && !b.has_wal {
+    if head[19] == 2 && !b.has_wal && !b.immutable && !b.no_wal {
         b.open_wal()?
         return false
     }
@@ -470,7 +482,10 @@ pub fn Bt.journaled(b: Bt) -> bool { !b.memory && !b.has_wal && b.changed() && b
 /// undo it. With a log this is all of it.
 pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr } {
     if !b.writing || b.memory || !b.changed() { return }
-    // the change counter, and which version wrote last
+    // the change counter, and which version wrote last. With a log that is only done if the page changes anyway
+    let first: u32 = if 1 < b.slot_of.len() { b.slot_of[1] } else { 0 }
+    let touched = !b.has_wal || b.dirty.len() == 0 || b.n_pages != b.n_before || (first != 0 && b.pages[first.to_u64() - 1].dirty)
+    if touched {
     let i = b.write(1)?
     let count = be32(b.pages[i].data, 24).wrapping_add(1)
     if !b.has_wal {
@@ -482,6 +497,7 @@ pub fn Bt.commit_write(mut b: Bt, super_name: str) needs { Sys } fails { SqlErr 
     }
     b.pages[i].data.put_u32_be(96, SQLITE_VERSION_NUMBER)
     b.pages[i].data.put_u32_be(28, b.n_pages)
+    }
     let slots: Vec<u32> = []
     for s in b.dirty { let no = b.pages[s.to_u64()].no; if no != 0 && no <= b.n_pages { slots.push(s) } }
     let nos: Vec<(u32, u32)> = [(b.pages[s.to_u64()].no, s) for s in slots]
@@ -521,7 +537,13 @@ pub fn Bt.commit_finish(mut b: Bt) needs { Sys } fails { SqlErr } {
     if !b.writing { return }
     let changed = b.changed()
     if !b.memory {
-        if b.has_wal { b.wal.end_write() }
+        if b.has_wal {
+            if changed && b.journal_limit >= 0 {
+                let most = std.num.max(b.journal_limit.to_u64(), wal_offset(b.wal.max_frame() + 1, b.page_size))
+                if os_size(b.wal.fd) > most { let _ = os_truncate(b.wal.fd, most) }
+            }
+            b.wal.end_write()
+        }
         else {
             if changed && b.journal_mode != JM_OFF && b.journal_mode != JM_MEMORY { b.end_journal()? }
             if changed { let i = b.page(1)?; b.seen = b.pages[i].data.slice(24, 40) }
@@ -639,7 +661,11 @@ fn Bt.end_journal(mut b: Bt) needs { Sys } fails { SqlErr } {
         if fd < 0 { ok = false }
         else {
             if b.journal_mode == JM_TRUNCATE { ok = os_truncate(fd, 0) }
-            else { let zero: Vec<u8> = Vec.zeroed_u8(28); ok = os_write(fd, zero.view_of(), 0) }
+            else {
+                let zero: Vec<u8> = Vec.zeroed_u8(28)
+                ok = os_write(fd, zero.view_of(), 0)
+                if ok && b.journal_limit >= 0 && os_size(fd) > b.journal_limit.to_u64() { ok = os_truncate(fd, b.journal_limit.to_u64()) }
+            }
             if ok && b.sync > 0 { ok = os_sync(fd, b.fullfsync) }
             os_close(fd)
         }
@@ -790,5 +816,106 @@ pub fn Bt.leave_wal(mut b: Bt) needs { Sys } fails { SqlErr } {
     b.known = false
     b.journal_mode = JM_DELETE
     b.lock_down(LK_NONE)
+}
+/// Notes in the header that readers have to use a log, or that they need not. Leaves the transaction to the caller
+/// if it fails.
+pub fn Bt.use_wal(mut b: Bt, on: bool) needs { Sys } fails { SqlErr } {
+    b.no_wal = !on
+    let r = try b.begin_write(true)
+    b.no_wal = false
+    r?
+    if b.n_pages == 0 { b.create_header()? }
+    let i = b.write(1)?
+    let v: u8 = if on { 2 } else { 1 }
+    b.pages[i].data[18] = v
+    b.pages[i].data[19] = v
+    b.commit_write("")?
+    b.commit_finish()?
+    b.reading = false
+    b.lock_down(LK_NONE)
+    if on { b.known = false; b.begin_read()? }
+}
+/// A page size for a database that has no pages yet.
+pub fn Bt.resize(mut b: Bt, n: u64) { b.page_size = n; b.usable = n; b.forget() }
+pub fn Bt.drop_journal(mut b: Bt) needs { Sys } { if !b.memory && b.lock_reserved() { let _ = os_unlink(b.journal_path()); b.lock_down(LK_SHARED) } }
+/// 0 passive, 1 full, 2 restart, 3 truncate, 4 only asks how far it is.
+pub fn Bt.checkpoint(mut b: Bt, mode: u8) -> (bool, i32, i32) needs { Sys } fails { SqlErr } {
+    if mode == 4 { return (false, b.wal.max_frame().to_i32(), b.wal.backfilled().to_i32()) }
+    b.wal.checkpoint(mode, b.fd, b.page_size, b.busy_ms, b.sync, b.fullfsync)?
+}
+/// Replaces everything by the pages of `n`, a database in memory, which VACUUM made. The transaction is open and
+/// exclusive; afterwards it is committed.
+pub fn Bt.replace_all(mut b: Bt, mut n: Bt) needs { Sys } fails { SqlErr } {
+    if b.has_wal {
+        for no in 1..n.n_pages + 1 {
+            if no == b.lock_page() { continue }
+            let j = n.page(no)?
+            let i = b.fresh(no)?
+            b.pages[i].data = n.pages[j].data.clone()
+            b.pages[i].init = false
+        }
+        b.cut(n.n_pages)
+        b.version += 1
+        b.commit_write("")?
+        b.commit_finish()?
+        return
+    }
+    if b.memory {
+        b.settle()
+        b.pages = std.mem.replace(mut n.pages, [])
+        b.slot_of = std.mem.replace(mut n.slot_of, [])
+        b.n_pages = n.n_pages
+        for i in 0..b.pages.len() { b.pages[i].dirty = false; b.pages[i].saved = 0 }
+        b.page_size = n.page_size
+        b.usable = n.usable
+        b.dirty = []
+        b.undo = []
+        b.marks = []
+        b.writing = false
+        b.n_before = b.n_pages
+        b.version += 1
+        return
+    }
+    let size = n.page_size
+    let i = n.page(1)?
+    let count = b.header(24)?.wrapping_add(1)
+    n.pages[i].data.put_u32_be(24, count)
+    n.pages[i].data.put_u32_be(92, count)
+    n.pages[i].data.put_u32_be(96, SQLITE_VERSION_NUMBER)
+    n.pages[i].data.put_u32_be(28, n.n_pages)
+    let tries: u64 = 0
+    while !b.lock_exclusive() {
+        if !b.wait(tries) { if b.lock != LK_EXCLUSIVE { let _ = os_lock(b.fd, LOCK_NONE, PENDING_BYTE, 1) }; fail plain_err(BUSY) }
+        tries += 1
+    }
+    // a journal on disk whatever the mode is: too much is at stake
+    let was = b.journal_mode
+    if was == JM_OFF || was == JM_MEMORY { b.journal_mode = JM_DELETE }
+    let all: Vec<(u32, u32)> = []
+    for no in 1..b.n_before + 1 { all.push((no, 0)) }
+    let w = try b.write_journal(all, "")
+    if move w is .Err(e) { b.journal_mode = was; fail e }
+    let ok = true
+    for no in 1..n.n_pages + 1 {
+        if no == n.lock_page() { continue }
+        let j = n.page(no)?
+        if !os_write(b.fd, n.pages[j].data.view_of(), (no.to_u64() - 1) * size) { ok = false; break }
+    }
+    if ok { ok = os_truncate(b.fd, n.n_pages.to_u64() * size) }
+    if ok && b.sync > 0 { ok = os_sync(b.fd, true) }
+    if !ok { let r = try b.play_journal(); if r is .Err(_) { b.broken = true }; b.journal_mode = was; b.known = false; fail plain_err(FULL) }
+    let r = try b.end_journal()
+    b.journal_mode = was
+    b.writing = false
+    b.marks = []
+    b.undo = []
+    b.dirty = []
+    b.reading = false
+    b.forget()
+    b.known = false
+    b.page_size = size
+    b.usable = n.usable
+    b.lock_down(LK_NONE)
+    r?
 }
 pub const SQLITE_VERSION_NUMBER: u32 = 3054001

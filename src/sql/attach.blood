@@ -1,0 +1,151 @@
+/// ATTACH and DETACH, names of files and URIs.
+namespace bode.sql
+
+/// How to open a database: what a name or URI says.
+pub struct OpenName { path: str = "", memory: bool = false, readonly: bool = false, create: bool = true, immutable: bool = false, no_lock: bool = false }
+
+fn hex_value(c: u8) -> i32 { if is_digit(c) { (c - '0').to_i32() } else { let l = lower(c); if l >= 'a' && l <= 'f' { (l - 'a').to_i32() + 10 } else { -1 } } }
+/// One part of a URI up to one of the characters in `stop`, with %XX decoded; and where it ended.
+fn uri_part(b: [u8], from: u64, stop: [u8]) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        let end = false
+        for s in stop { if s == c { end = true } }
+        if end { break }
+        if c == '%' && i + 2 < b.len() && hex_value(b[i + 1]) >= 0 && hex_value(b[i + 2]) >= 0 {
+            let v = (hex_value(b[i + 1]) * 16 + hex_value(b[i + 2])).to_u8()
+            i += 3
+            // %00 ends the part
+            if v == 0 { while i < b.len() { let hit = false; for s in stop { if s == b[i] { hit = true } }; if hit { break }; i += 1 }; break }
+            out.push(v)
+            continue
+        }
+        out.push(c)
+        i += 1
+    }
+    (lossy(out.view_of()), i)
+}
+/// Reads the name of a database, which may be a URI: `file:path?mode=ro`. `readonly`, `create`: how the connection was opened.
+pub fn read_name(name: str, uri: bool, readonly: bool, create: bool) -> OpenName fails { SqlErr } {
+    let o = OpenName { path: name.clone(), readonly, create }
+    let b: [u8] = name
+    if uri && name.starts_with("file:") {
+        let at: u64 = 5
+        if b.len() > 6 && b[5] == '/' && b[6] == '/' {
+            let e: u64 = 7
+            while e < b.len() && b[e] != '/' { e += 1 }
+            let host = lossy(b[7..e])
+            if host != "" && host != "localhost" { fail logic_err("invalid uri authority: $host") }
+            at = e
+        }
+        let (path, next) = uri_part(b, at, ['?', '#'])
+        o.path = path
+        while next < b.len() && b[next] != '#' {
+            let (key, e1) = uri_part(b, next + 1, ['=', '&', '#'])
+            let val: str = ""
+            next = e1
+            if e1 < b.len() && b[e1] == '=' { let (v, e2) = uri_part(b, e1 + 1, ['&', '#']); val = v; next = e2 }
+            if key == "mode" {
+                match val {
+                    "ro" => { o.readonly = true; o.create = false },
+                    "rw" => { if readonly { fail SqlErr { code: 3, msg: "access mode not allowed: $val" } }; o.create = false },
+                    "rwc" => { if readonly || !create { fail SqlErr { code: 3, msg: "access mode not allowed: $val" } } },
+                    "memory" => o.memory = true,
+                    _ => fail logic_err("no such access mode: $val"),
+                }
+            } else if key == "cache" {
+                if val != "shared" && val != "private" { fail logic_err("no such cache mode: $val") }
+                if val == "shared" { o.no_lock = o.no_lock; if o.memory || name.contains("mode=memory") { fail logic_err("shared cache of databases in memory is not supported") } }
+            } else if key == "vfs" {
+                if val != "unix" && val != "" { fail logic_err("no such vfs: $val") }
+            } else if key == "immutable" { o.immutable = val != "" && val != "0" && lower_name(val) != "no" && lower_name(val) != "false" && lower_name(val) != "off" }
+        }
+    }
+    if o.path == ":memory:" { o.memory = true }
+    if o.memory { o.path = "" }
+    o
+}
+/// The full name of a file, without symbolic links.
+pub fn full_path(path: str) -> str needs { Sys } {
+    let s = os_realpath(path)
+    if s != "" { return s }
+    let b: [u8] = path
+    let cut: i64 = -1
+    for i in 0..b.len() { if b[i] == '/' { cut = i.to_i64() } }
+    let dir = os_realpath(if cut < 0 { "." } else if cut == 0 { "/" } else { path[0..cut.to_u64()].clone() })
+    if dir == "" { return path.clone() }
+    let base = path[(cut + 1).to_u64()..b.len()].clone()
+    if dir == "/" { "/$base" } else { "$dir/$base" }
+}
+pub fn open_named(o: OpenName) -> Bt needs { Sys } fails { SqlErr } {
+    if o.memory || o.path == "" { let b = Bt.temporary(); b.temp_file = !o.memory; return b }
+    let b = Bt.open(full_path(o.path), o.readonly, o.create)?
+    b.immutable = o.immutable
+    if o.immutable { b.readonly = true }
+    b
+}
+
+/// Names in ATTACH are text without quotes too.
+fn Gen.attach_expr(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    if g.a.op(e) == .Id { let s = g.a.e(e).s; g.a.ex[e.to_u64()] = Expr { op: .Str, s } } else { g.resolve(e)? }
+}
+fn Gen.attach_auth(g: Gen, e: u32) -> Option<str> { if g.a.op(e) == .Str { .Some(g.a.text(g.a.e(e).s)) } else { .None } }
+fn Gen.attach(mut g: Gen, file: u32, name: u32, key: u32) needs { Sys } fails { SqlErr } {
+    g.load_all()?
+    g.attach_expr(file)?
+    g.attach_expr(name)?
+    if key != 0 { g.attach_expr(key)? }
+    let _ = g.auth(AUTH_ATTACH, g.attach_auth(file), .None, .None)?
+    let r = g.regs(3)
+    g.expr(file, r)?
+    g.expr(name, r + 1)?
+    if key != 0 { g.expr(key, r + 2)? }
+    g.op(.Attach, r, 0, 0)
+    ()
+}
+fn Gen.detach(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
+    g.load_all()?
+    g.attach_expr(e)?
+    let _ = g.auth(AUTH_DETACH, g.attach_auth(e), .None, .None)?
+    let r = g.reg()
+    g.expr(e, r)?
+    g.op(.Detach, r, 0, 0)
+    ()
+}
+pub fn Conn.attach(mut c: Conn, file: str, name: str) needs { Sys } fails { SqlErr } {
+    if c.dbs.len().to_i64() >= c.limits[LIM_ATTACHED] + 2 { fail logic_err("too many attached databases - max ${c.limits[LIM_ATTACHED]}") }
+    for d in 0..c.dbs.len() { if eq_name(c.dbs[d].name, name) || (d == 0 && eq_name(name, "main")) { fail logic_err("database $name is already in use") } }
+    let o = read_name(file, c.uri, c.readonly, true)?
+    let b = open_named(o) catch { e => { if (e.code & 0xFF) == CANTOPEN { fail SqlErr { code: e.code, msg: "unable to open database: ${o.path}" } }; fail e } }
+    b.secure_delete = c.bts[c.dbs[0].bt].secure_delete
+    let i = c.add_bt(move b)
+    let d = c.dbs.len()
+    c.dbs.push(Db.make(name, i))
+    c.gen += 1
+    let r = try c.load(d)
+    if move r is .Err(e) {
+        c.bts[i].end_read()
+        c.drop_bt(i)
+        c.dbs.truncate(d)
+        c.gen += 1
+        if e.msg == "" { fail logic_err("unable to open database: $file") }
+        fail e
+    }
+}
+pub fn Conn.detach(mut c: Conn, name: str) needs { Sys } fails { SqlErr } {
+    let d: i64 = -1
+    for i in 0..c.dbs.len() { if eq_name(c.dbs[i].name, name) && (i != 1 || c.temp_used()) { d = i.to_i64() } }
+    if d < 0 { fail logic_err("no such database: $name") }
+    if d < 2 { fail logic_err("cannot detach database $name") }
+    let i = c.dbs[d.to_u64()].bt
+    if c.bts[i].writing || c.bts[i].reading { fail logic_err("database $name is locked") }
+    c.drop_bt(i)
+    let _ = try c.dbs.remove(d.to_u64())
+    // temporary triggers may have been on its tables
+    if c.dbs[1].trigs.len() > 0 { c.dbs[1].loaded = false }
+    for v in 0..c.vtabs.len() { if c.vtabs[v].db.to_i64() > d { c.vtabs[v].db -= 1 } }
+    c.gen += 1
+}
+pub fn Conn.temp_used(c: Conn) -> bool { c.bts[c.dbs[1].bt].n_pages > 0 || c.bts[c.dbs[1].bt].writing }

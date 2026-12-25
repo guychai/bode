@@ -47,6 +47,8 @@ pub const CF_CELL_CHECK: u64 = 1 << 18
 pub const CF_CACHE_SPILL: u64 = 1 << 19
 pub const CF_EMPTY_RESULT: u64 = 1 << 20
 pub const CF_NO_LOAD_EXTENSION: u64 = 1 << 21
+pub const CF_FULLFSYNC: u64 = 1 << 22
+pub const CF_CKPT_FULLFSYNC: u64 = 1 << 23
 
 pub const LIM_LENGTH: u64 = 0
 pub const LIM_SQL: u64 = 1
@@ -73,6 +75,9 @@ pub struct Conn {
     gen: u32 = 1
     autocommit: bool = true
     saves: Vec<Save> = []
+    /// While ALTER reads the schema it has changed: what cannot be read is left out, the first one noted with the reason.
+    tolerant: bool = false
+    bad: Vec<str> = []
     changes: i64 = 0
     total_changes: i64 = 0
     last_rowid: i64 = 0
@@ -100,6 +105,17 @@ pub struct Conn {
     default_enc: u8 = 1
     analysis_limit: i32 = 0
     readonly: bool = false
+    /// Names of files may be URIs.
+    uri: bool = true
+    /// Sizes that pragmas set and give back.
+    soft_heap: i64 = 0
+    hard_heap: i64 = 0
+    mmap: i64 = 0
+    temp_dir: str = ""
+    wal_auto: i32 = 1000
+    spill: i64 = 1
+    lock_exclusive: bool = false
+    enc_fixed: bool = false
     /// What the session extension records.
     sessions: Vec<Session> = []
     recording: bool = false
@@ -161,6 +177,7 @@ pub fn Conn.begin(mut c: Conn, d: u64, write: bool, exclusive: bool) needs { Sys
     if c.bts[i].readonly { fail plain_err(READONLY) }
     let was = c.bts[i].writing
     c.bts[i].begin_write(exclusive)?
+    if c.bts[i].n_pages == 0 { c.bts[i].create_header()?; c.bts[i].set_meta(2, 4)?; c.bts[i].set_meta(5, c.default_enc.to_u32())?; c.dbs[d].enc = c.default_enc; c.dbs[d].format = 4 }
     if !was { let base = c.base(i); while c.bts[i].marks.len() < base + c.saves.len() { let _ = c.bts[i].mark() } }
 }
 
@@ -172,7 +189,7 @@ pub fn Conn.commit_all(mut c: Conn) needs { Sys } fails { SqlErr } {
         let i = c.dbs[d].bt
         if !c.bts[i].writing { continue }
         writing.push(i)
-        if c.bts[i].auto_vacuum == 1 && c.bts[i].changed() { c.bts[i].vacuum_free(0)? }
+        if c.bts[i].auto_vacuum == 1 && c.bts[i].changed() { let _ = c.bts[i].vacuum_free(0)? }
         if c.bts[i].journaled() { files.push(i) }
     }
     if writing.len() == 0 { return }
@@ -291,7 +308,15 @@ fn Conn.load_rows(mut c: Conn, d: u64) needs { Sys } fails { SqlErr } {
         c.bts[i].data(mut cur, mut rec)?
         let row = unpack(rec.view_of(), enc)
         while row.len() < 5 { row.push(.Null) }
-        c.schema_row(d, row)?
+        c.schema_row(d, row) catch { e => {
+            if !c.tolerant || e.code != CORRUPT { fail e }
+            if c.bad.len() == 0 {
+                let why = ""
+                let k = e.msg.find(" - ") ?? 0
+                if k > 0 { let m: [u8] = e.msg; why = lossy(m[k + 3..m.len()]) }
+                c.bad = [row[1].to_text(), why]
+            }
+        } }
         more = c.bts[i].next(mut cur)?
     }
     c.load_stats(d)?

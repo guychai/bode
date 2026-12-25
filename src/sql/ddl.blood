@@ -1,0 +1,687 @@
+/// CREATE, DROP, REINDEX, transactions and EXPLAIN.
+///
+/// Rows of sqlite_schema are written natively, in the same step that takes the object into the schema in memory; see
+/// Native. Dropping something reads the schema anew.
+namespace bode.sql
+
+pub fn master_name(db: u32) -> str { if db == 1 { "sqlite_temp_master" } else { "sqlite_master" } }
+
+fn Gen.other_statement(mut g: Gen, st: Stmt) needs { Sys } fails { SqlErr } {
+    match st {
+        .CreateTable(s) => g.create_table(s)?,
+        .CreateIndex(s) => g.create_index(s)?,
+        .CreateView(s) => g.create_view(s)?,
+        .CreateTrigger(s) => g.create_trigger(s)?,
+        .CreateVirtual(s) => g.create_virtual(s)?,
+        .Drop { kind, db, name, if_exists } => match kind { 't' => g.drop_table(db, name, if_exists, false)?, 'v' => g.drop_table(db, name, if_exists, true)?, 'i' => g.drop_index(db, name, if_exists)?, _ => g.drop_trigger(db, name, if_exists)? },
+        .Reindex { db, name } => g.reindex(db, name)?,
+        .Analyze { db, name } => g.analyze_(db, name)?,
+        .Alter(s) => g.alter(s)?,
+        .Pragma { db, name, value, how } => g.pragma(db, name, value, how)?,
+        .Vacuum { db, into } => g.vacuum(db, into)?,
+        _ => fail logic_err("statement"),
+    }
+}
+/// Statements that do not need the schemas. True if it was one.
+fn Gen.simple_statement(mut g: Gen, st: Stmt) -> bool needs { Sys } fails { SqlErr } {
+    match st {
+        .Begin(how) => {
+            let _ = g.auth(AUTH_TRANSACTION, .Some("BEGIN"), .None, .None)?
+            if how != 0 { for d in 0..g.c.dbs.len() { let ro = g.c.dbs[d].read_only || g.c.bts[g.c.dbs[d].bt].readonly; g.op(.Transaction, d.to_i32(), if ro { 0 } else { how.to_i32() }, 0) } }
+            g.op(.AutoCommit, 0, 0, 0)
+            ()
+        },
+        .Commit => { let _ = g.auth(AUTH_TRANSACTION, .Some("COMMIT"), .None, .None)?; g.op(.AutoCommit, 1, 0, 0); () },
+        .Rollback => { let _ = g.auth(AUTH_TRANSACTION, .Some("ROLLBACK"), .None, .None)?; g.op(.AutoCommit, 1, 1, 0); () },
+        .Savepoint { op, name } => {
+            let n = g.a.text(name)
+            let _ = g.auth(AUTH_SAVEPOINT, .Some(match op { 0 => "BEGIN", 1 => "RELEASE", _ => "ROLLBACK" }), .Some(n.clone()), .None)?
+            let s = g.string(n)
+            g.op4(.Savepoint, op.to_i32(), 0, 0, s)
+            ()
+        },
+        .Attach { file, name, key } => g.attach(file, name, key)?,
+        .Detach(e) => g.detach(e)?,
+        _ => return false,
+    }
+    true
+}
+fn Gen.native(mut g: Gen, move n: Native, p1: i32, p2: i32, p3: i32) { g.p.natives.push(move n); let k = g.p.natives.len().to_i32() - 1; g.op4(.Alter, p1, p2, p3, k); () }
+
+/// Starts a change of the schema of a database.
+fn Gen.schema_change(mut g: Gen, db: u32) {
+    g.writes(db, true)
+    g.p.ddl = true
+    let v = g.c.dbs[db.to_u64()].cookie.wrapping_add(1).cast_signed()
+    g.op(.SetCookie, db.to_i32(), 1, v)
+    ()
+}
+fn Gen.master_auth(mut g: Gen, code: i32, db: u32) fails { SqlErr } { let _ = g.auth(code, .Some(master_name(db)), .None, .Some(g.db_name(db)))? }
+fn Gen.master_update(mut g: Gen, db: u32) fails { SqlErr } {
+    if !g.c.auth_on { return }
+    let cols: Vec<str> = ["type", "name", "tbl_name", "rootpage", "sql"]
+    for c in cols { let _ = g.auth(AUTH_UPDATE, .Some(master_name(db)), .Some(c.clone()), .Some(g.db_name(db)))? }
+    g.master_read("ROWID", db)?
+}
+fn Gen.master_read(mut g: Gen, col: str, db: u32) fails { SqlErr } { let _ = g.auth(AUTH_READ, .Some(master_name(db)), .Some(col.clone()), .Some(g.db_name(db)))? }
+
+/// The database for a new object.
+fn Gen.new_db(mut g: Gen, temp: bool, db: u32, what: str) -> u32 fails { SqlErr } {
+    if temp {
+        if db != 0 && !eq_name(g.a.text(db), "temp") { fail logic_err(what.clone()) }
+        return 1
+    }
+    if db == 0 { return 0 }
+    let n = g.a.text(db)
+    let k = g.c.db(n)
+    if k < 0 { fail logic_err("unknown database $n") }
+    k.cast_unsigned()
+}
+fn Gen.check_name(g: Gen, name: str) fails { SqlErr } {
+    if lower_name(name).starts_with("sqlite_") && !g.c.flag(CF_WRITABLE_SCHEMA) { fail logic_err("object name reserved for internal use: $name") }
+}
+/// A name as it was written, for messages that quote the statement.
+fn Gen.raw_name(g: Gen, s: u32, at: i32) -> str {
+    let z: [u8] = g.sql
+    if at < 0 || at.to_u64() >= z.len() { return g.a.text(s) }
+    let t = next_token(z, at.to_u64())
+    lossy(z[t.s.to_u64()..t.e.to_u64()])
+}
+
+// ---------------------------------------------------------------- CREATE
+
+/// A name quoted if that is needed, for SQL that is made up.
+pub fn quote_if(s: str) -> str {
+    let b: [u8] = s
+    let plain = b.len() > 0 && !is_digit(b[0]) && keyword(b) == 0
+    for c in b { if !(is_digit(c) || c == '_' || (lower(c) >= 'a' && lower(c) <= 'z') || c >= 0x80) { plain = false } }
+    if plain { s.clone() } else { quote_id(s) }
+}
+fn create_sql(t: Table) -> str {
+    let n: u64 = 0
+    for c in t.cols { let q: [u8] = quote_id(c.name); n += q.len() + 5 }
+    let q: [u8] = quote_id(t.name)
+    n += q.len()
+    let long = n >= 50
+    let s = "CREATE TABLE ${quote_if(t.name)}("
+    for i in 0..t.cols.len() {
+        s.push(if i == 0 { if long { "\n  " } else { "" } } else if long { ",\n  " } else { "," })
+        s.push(quote_if(t.cols[i].name))
+        s.push(match t.cols[i].aff { AFF_TEXT => " TEXT", AFF_NUMERIC => " NUM", AFF_INTEGER => " INT", AFF_REAL => " REAL", AFF_FLEXNUM => " NUM", _ => "" })
+    }
+    s.push(if long { "\n)" } else { ")" })
+    s
+}
+/// Checks the expressions of a table that is not part of the schema yet.
+fn Gen.check_table(mut g: Gen, t: Table, db: u32) needs { Sys } fails { SqlErr } {
+    let d = db.to_u64()
+    let no = g.c.dbs[d].tabs.len().to_u32()
+    g.c.dbs[d].tabs.push(t.clone())
+    let r = try g.check_exprs(TabRef { db, no }, t)
+    g.c.dbs[d].tabs.truncate(no.to_u64())
+    r?
+}
+fn Gen.read_cols(mut g: Gen, e: u32, t: Table, db: u32) fails { SqlErr } {
+    if !g.c.auth_on { return }
+    let l: Vec<i32> = []
+    g.reads_cols(e, SELF_CUR, mut l)
+    for c in l { let _ = g.auth_read(t.name, if c < 0 { if t.ipk >= 0 { t.cols[t.ipk.to_u64()].name.clone() } else { "ROWID" } } else { t.cols[c.to_u64()].name.clone() }, db)? }
+}
+fn Gen.check_exprs(mut g: Gen, r: TabRef, t: Table) needs { Sys } fails { SqlErr } {
+    for k in t.checks { let e = g.parse_expr(k.text)?; g.resolve_self(e, r, SELF_CUR, NF_CHECK)?; g.read_cols(e, t, r.db)? }
+    for i in 0..t.cols.len() { if t.cols[i].gen != 0 { let e = g.parse_expr(t.cols[i].gen_text)?; g.resolve_self(e, r, SELF_CUR, NF_GEN_COL)?; g.read_cols(e, t, r.db)? } }
+}
+/// Tables that hold the content of a virtual table.
+fn Gen.create_table(mut g: Gen, s: CreateTable) needs { Sys } fails { SqlErr } {
+    let db = g.new_db(s.temp, s.db, "temporary table name must be unqualified")?
+    let d = db.to_u64()
+    let name = g.a.text(s.name)
+    g.check_name(name)?
+    g.master_auth(AUTH_INSERT, db)?
+    if g.auth(if db == 1 { AUTH_CREATE_TEMP_TABLE } else { AUTH_CREATE_TABLE }, .Some(name.clone()), .None, .Some(g.db_name(db)))? != 0 { return }
+    if g.c.dbs[d].table(name) >= 0 {
+        if s.if_not_exists { g.reads(db); return }
+        fail logic_err("${if g.c.dbs[d].tabs[g.c.dbs[d].table(name).to_u64()].kind == 'v' { "view" } else { "table" }} ${g.raw_name(s.name, s.at)} already exists")
+    }
+    if g.c.dbs[d].index(name) is .Some(_) { fail logic_err("there is already an index named $name") }
+    if s.cols.len().to_i64() > g.c.limits[LIM_COLUMN] { fail logic_err("too many columns on $name") }
+    let t = Table {}
+    let sel = s.as_
+    if sel != 0 {
+        g.resolve_select(sel)?
+        t = g.table_of(sel, name, [])?
+        t.kind = 't'
+        for i in 0..t.cols.len() { t.cols[i].has_coll = false; t.cols[i].coll = 0 }
+        t.sql = create_sql(t)
+    } else {
+        let p = Parser { z: [], a: std.mem.replace(mut g.a, Ast {}) }
+        let r = try build_table(mut p, s, true)
+        g.a = move p.a
+        t = r?
+        g.check_table(t, db)?
+    }
+    // the indexes of constraints, in their order
+    let ix: Vec<u64> = []
+    let k = t.indexes.len()
+    while k > 0 { k -= 1; if !(t.without_rowid && t.indexes[k].kind == 'p') { ix.push(k) } }
+    ix.sort_by { a, b => auto_no(t.indexes[a].name).cmp(auto_no(t.indexes[b].name)) }
+    for i in 0..t.indexes.len() {
+        let q = if i < ix.len() { ix[i] } else { t.pk_index().to_u64() }
+        g.master_auth(AUTH_INSERT, db)?
+        if g.auth(if db == 1 { AUTH_CREATE_TEMP_INDEX } else { AUTH_CREATE_INDEX }, .Some(t.indexes[q].name.clone()), .Some(name.clone()), .Some(g.db_name(db)))? != 0 { fail logic_err("not authorized") }
+        for j in 0..t.indexes[q].n_key { let c = t.indexes[q].cols[j].col; if c >= 0 { let _ = g.auth_read(name, t.cols[c.to_u64()].name, db)? } }
+    }
+    g.schema_change(db)
+    let root = g.reg()
+    g.op(.CreateBtree, db.to_i32(), root, if t.without_rowid { 2 } else { 1 })
+    let roots: Vec<i32> = []
+    for i in ix { let r = g.reg(); g.op(.CreateBtree, db.to_i32(), r, 2); roots.push(r); g.master_auth(AUTH_INSERT, db)? }
+    if sel != 0 {
+        // the rows go straight into the new tree
+        let y = g.reg()
+        let a = g.op(.InitCoroutine, y, 0, g.here() + 1)
+        let dest = Dest { kind: .Coroutine, reg: y }
+        g.select(sel, mut dest)?
+        g.op(.EndCoroutine, y, 0, 0)
+        g.jump_here(a)
+        let cur = g.cursor()
+        g.op(.OpenWrite, cur, root, db.to_i32())
+        g.p5(0x10)
+        let l = g.op(.Yield, y, 0, 0)
+        let l1: Vec<u8> = []
+        for c in t.cols { l1.push(c.aff) }
+        let af = g.affs(l1)
+        let r = g.regs(2)
+        g.op4(.MakeRecord, dest.first, t.cols.len().to_i32(), r, af)
+        g.op(.NewRowid, cur, r + 1, 0)
+        g.op(.Insert, cur, r, r + 1)
+        g.p5(OPF_APPEND)
+        g.goto(l)
+        g.jump_here(l)
+        g.op(.Close, cur, 0, 0)
+        ()
+    }
+    g.master_update(db)?
+    g.native(Native { kind: '+', db, a: "table", b: name.clone(), c: name.clone(), d: t.sql.clone() }, root, 0, 0)
+    for i in 0..ix.len() { g.native(Native { kind: '+', db, a: "index", b: t.indexes[ix[i]].name.clone(), c: name.clone() }, roots[i], 0, 0) }
+    if t.autoinc && g.c.dbs[d].table("sqlite_sequence") < 0 {
+        g.master_auth(AUTH_INSERT, db)?
+        let _ = g.auth(if db == 1 { AUTH_CREATE_TEMP_TABLE } else { AUTH_CREATE_TABLE }, .Some("sqlite_sequence"), .None, .Some(g.db_name(db)))?
+        g.master_update(db)?
+        let r = g.reg()
+        g.op(.CreateBtree, db.to_i32(), r, 1)
+        g.native(Native { kind: '+', db, a: "table", b: "sqlite_sequence", c: "sqlite_sequence", d: "CREATE TABLE sqlite_sequence(name,seq)" }, r, 0, 0)
+    }
+}
+fn auto_no(s: str) -> i64 { let b: [u8] = s; let i = b.len(); while i > 0 && is_digit(b[i - 1]) { i -= 1 }; read_integer(b[i..b.len()]) }
+
+fn Gen.create_view(mut g: Gen, s: CreateView) needs { Sys } fails { SqlErr } {
+    if g.p.vars.len() > 0 { fail logic_err("parameters are not allowed in views") }
+    let db = g.new_db(s.temp, s.db, "temporary table name must be unqualified")?
+    let d = db.to_u64()
+    let name = g.a.text(s.name)
+    g.check_name(name)?
+    g.master_auth(AUTH_INSERT, db)?
+    if g.auth(if db == 1 { AUTH_CREATE_TEMP_VIEW } else { AUTH_CREATE_VIEW }, .Some(name.clone()), .None, .Some(g.db_name(db)))? != 0 { return }
+    if g.c.dbs[d].table(name) >= 0 {
+        if s.if_not_exists { g.reads(db); return }
+        fail logic_err("${if g.c.dbs[d].tabs[g.c.dbs[d].table(name).to_u64()].kind == 'v' { "view" } else { "table" }} ${g.raw_name(s.name, s.at)} already exists")
+    }
+    if g.c.dbs[d].index(name) is .Some(_) { fail logic_err("there is already an index named $name") }
+    if g.foreign_db(s.sel, db) is .Some(x) { fail logic_err("view ${g.raw_name(s.name, s.at)} cannot reference objects in database $x") }
+    g.master_update(db)?
+    g.schema_change(db)
+    let zero = g.reg()
+    g.op(.Integer, 0, zero, 0)
+    g.native(Native { kind: '+', db, a: "view", b: name.clone(), c: name.clone(), d: "CREATE VIEW ${g.a.text(s.text)}" }, zero, 0, 0)
+}
+/// A database other than `db` that a query names. Objects of temp may do that.
+fn Gen.foreign_db(g: Gen, sel: u32, db: u32) -> Option<str> {
+    if db == 1 { return .None }
+    let s = sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        for i in 0..g.a.srcs[q.src.to_u64()].items.len() {
+            let it = g.a.srcs[q.src.to_u64()].items[i]
+            if it.db != 0 && g.c.db(g.a.strs[it.db.to_u64()]) != db.cast_signed() { return .Some(g.a.text(it.db)) }
+            if it.sel != 0 { if g.foreign_db(it.sel, db) is .Some(x) { return .Some(x) } }
+            if g.foreign_expr(it.on, db) is .Some(x) { return .Some(x) }
+        }
+        for l in [q.cols, q.group, q.order] { for i in 0..g.a.len(l) { if g.foreign_expr(g.a.item(l, i).e, db) is .Some(x) { return .Some(x) } } }
+        for e in [q.where_, q.having, q.limit, q.offset] { if g.foreign_expr(e, db) is .Some(x) { return .Some(x) } }
+        if q.with_ != 0 { for c in g.a.withs[q.with_.to_u64()].ctes { if g.foreign_db(c.sel, db) is .Some(x) { return .Some(x) } } }
+        s = q.prior
+    }
+    .None
+}
+fn Gen.foreign_expr(g: Gen, e: u32, db: u32) -> Option<str> {
+    if e == 0 || db == 1 { return .None }
+    let x = g.a.e(e)
+    if x.sel != 0 { if g.foreign_db(x.sel, db) is .Some(z) { return .Some(z) } }
+    if g.foreign_expr(x.l, db) is .Some(z) { return .Some(z) }
+    if g.foreign_expr(x.r, db) is .Some(z) { return .Some(z) }
+    for i in 0..g.a.len(x.list) { if g.foreign_expr(g.a.item(x.list, i).e, db) is .Some(z) { return .Some(z) } }
+    .None
+}
+
+fn Gen.create_index(mut g: Gen, s: CreateIndex) needs { Sys } fails { SqlErr } {
+    let db: u32 = 0
+    let tname = g.a.text(s.table)
+    if s.db != 0 { db = g.new_db(false, s.db, "")? }
+    else if g.c.dbs[1].table(tname) >= 0 { db = 1 }
+    let d = db.to_u64()
+    let name = g.a.text(s.name)
+    let no = g.c.dbs[d].table(tname)
+    if no < 0 {
+        let alias = lower_name(tname)
+        if alias == "sqlite_schema" || alias == "sqlite_master" { no = 0 } else { fail logic_err("no such table: ${g.c.dbs[d].name}.$tname") }
+    }
+    let t = g.c.dbs[d].tabs[no.to_u64()].clone()
+    let r = TabRef { db, no: no.to_u32() }
+    if lower_name(t.name).starts_with("sqlite_") { fail logic_err("table ${t.name} may not be indexed") }
+    if t.kind == 'v' { fail logic_err("views may not be indexed") }
+    if t.kind == 'x' { fail logic_err("virtual tables may not be indexed") }
+    g.check_name(name)?
+    if g.c.dbs[d].table(name) >= 0 { fail logic_err("there is already a table named $name") }
+    if g.c.dbs[d].index(name) is .Some(_) { if s.if_not_exists { g.reads(db); return }; fail logic_err("index $name already exists") }
+    g.master_auth(AUTH_INSERT, db)?
+    if g.auth(if db == 1 { AUTH_CREATE_TEMP_INDEX } else { AUTH_CREATE_INDEX }, .Some(name.clone()), .Some(t.name.clone()), .Some(g.db_name(db)))? != 0 { return }
+    let p = Parser { z: [], a: std.mem.replace(mut g.a, Ast {}) }
+    let b = try build_index(p, t, s)
+    g.a = move p.a
+    let x = b?
+    if x.cols.len().to_i64() > g.c.limits[LIM_COLUMN] { fail logic_err("too many columns in index") }
+    // its expressions, seen from the table
+    if s.where_ != 0 { let e = g.a.copy_expr(s.where_); g.resolve_self(e, r, SELF_CUR, NF_PARTIAL)?; g.read_cols(e, t, db)? }
+    for k in 0..x.n_key {
+        if x.cols[k].col == -2 { let e = g.parse_expr(x.cols[k].expr)?; g.resolve_self(e, r, SELF_CUR, NF_INDEX)?; g.read_cols(e, t, db)?; }
+        else { let _ = g.auth_read(t.name, t.cols[x.cols[k].col.to_u64()].name, db)? }
+    }
+    g.master_auth(AUTH_INSERT, db)?
+    g.schema_change(db)
+    let root = g.reg()
+    g.op(.CreateBtree, db.to_i32(), root, 2)
+    // the index has to be there for the code that fills it
+    g.c.dbs[d].tabs[no.to_u64()].indexes.insert(0, x.clone()) ?? ()
+    let f = try g.fill_index(r, 0, root)
+    g.c.dbs[d].tabs[no.to_u64()].indexes = t.indexes.clone()
+    f?
+    g.native(Native { kind: '+', db, a: "index", b: name.clone(), c: t.name.clone(), d: x.sql.clone() }, root, 0, 0)
+}
+/// Codes the filling of an index that is empty, in the tree whose root is in a register (or fixed, if that is 0).
+fn Gen.fill_index(mut g: Gen, t: TabRef, i: u64, root: i32) needs { Sys } fails { SqlErr } {
+    let ix = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].indexes[i].clone()
+    if g.auth(AUTH_REINDEX, .Some(ix.name.clone()), .None, .Some(g.db_name(t.db)))? != 0 { return }
+    let cur = g.cursor()
+    let out = g.cursor()
+    let sorter = g.cursor()
+    let n = ix.cols.len().to_i32()
+    g.open_table(cur, t, .OpenRead)
+    let k = g.index_key(t, i)
+    g.op4(.SorterOpen, sorter, n, 0, k)
+    let a = g.op(.Rewind, cur, 0, 0)
+    let l = g.here()
+    let x = Target { tab: t, cur, ix: [], n: 0 }
+    let (r, skip, m) = g.index_entry(x, i, cur)?
+    let af = g.index_affs(t, i)?
+    g.op4(.Affinity, r, n, 0, af)
+    g.op(.SorterInsert, sorter, r, n)
+    g.free_range(r, m)
+    if skip != 0 { g.at(skip) }
+    g.op(.Next, cur, l, 0)
+    g.jump_here(a)
+    if root != 0 { g.op4(.OpenWrite, out, root, t.db.cast_signed(), k); g.p5(0x10) } else { g.op4(.OpenWrite, out, ix.root.cast_signed(), t.db.cast_signed(), k); () }
+    let q = g.regs(n + 1)
+    let b = g.op(.SorterSort, sorter, 0, 0)
+    let l2 = g.here()
+    for j in 0..n { g.op(.Column, sorter, j, q + j) }
+    if ix.uniq != 0 {
+        let ok = g.op4(.NoConflict, out, 0, q, ix.n_key.to_i32())
+        let tb = g.table(t)
+        g.halt(CONSTRAINT | (8 << 8), OE_ABORT, unique_text(tb, ix))
+        g.jump_here(ok)
+    }
+    g.op4(.MakeRecord, q, n, q + n, af)
+    g.op(.IdxInsert, out, q + n, q)
+    g.op(.SorterNext, sorter, l2, 0)
+    g.jump_here(b)
+    g.op(.Close, cur, 0, 0)
+    g.op(.Close, out, 0, 0)
+    g.op(.Close, sorter, 0, 0)
+    ()
+}
+
+fn Gen.create_trigger(mut g: Gen, s: CreateTrigger) needs { Sys } fails { SqlErr } {
+    let name = g.a.text(s.name)
+    let db: u32 = 0
+    if g.p.vars.len() > 0 { fail logic_err("trigger cannot use variables") }
+    if s.temp { if s.db != 0 { fail logic_err("temporary trigger may not have qualified name") }; db = 1 }
+    else if s.db != 0 { db = g.new_db(false, s.db, "")? }
+    let tname = g.a.text(s.table)
+    let tdb = g.opt(s.table_db)
+    if !s.temp && s.db == 0 && tdb is .None && g.c.dbs[1].table(tname) >= 0 { db = 1 }
+    if db != 1 && tdb is .Some(q) && g.c.db(q) != db.cast_signed() { fail logic_err("trigger ${g.raw_name(s.name, s.at)} cannot reference objects in database $q") }
+    let t = TabRef {}
+    if db != 1 { let k = g.c.dbs[db.to_u64()].table(tname); if k < 0 { fail logic_err("no such table: ${g.c.dbs[db.to_u64()].name}.$tname") }; t = TabRef { db, no: k.to_u32() } }
+    else { t = g.locate(tname, tdb, false)? }
+    let tb = g.table(t)
+    if tb.kind == 'x' { fail logic_err("cannot create triggers on virtual tables") }
+    if tb.shadow && g.c.flag(CF_DEFENSIVE) { fail logic_err("cannot create triggers on shadow tables") }
+    g.check_name(name)?
+    if g.c.dbs[db.to_u64()].trigger(name) >= 0 { if s.if_not_exists { g.reads(db); return }; fail logic_err("trigger ${g.raw_name(s.name, s.at)} already exists") }
+    if lower_name(tb.name).starts_with("sqlite_") { fail logic_err("cannot create trigger on system table") }
+    if tb.kind == 'v' && s.time != 3 { fail logic_err("cannot create ${if s.time == 1 { "BEFORE" } else { "AFTER" }} trigger on view: ${quoted_opt(tdb, tname)}") }
+    if tb.kind != 'v' && s.time == 3 { fail logic_err("cannot create INSTEAD OF trigger on table: ${quoted_opt(tdb, tname)}") }
+    let _ = g.auth(if t.db == 1 || db == 1 { AUTH_CREATE_TEMP_TRIGGER } else { AUTH_CREATE_TRIGGER }, .Some(name.clone()), .Some(tb.name.clone()), .Some(g.db_name(db)))?
+    g.master_auth(AUTH_INSERT, t.db)?
+    g.master_auth(AUTH_INSERT, db)?
+    for st in s.steps {
+        let bad: Option<str> = match st {
+            .Insert(i) => g.foreign_db(i.sel, db),
+            .Update(u) => { let r = g.foreign_expr(u.where_, db); for i in 0..g.a.len(u.set) { if g.foreign_expr(g.a.item(u.set, i).e, db) is .Some(x) { r = .Some(x) } }; r },
+            .Delete(q) => g.foreign_expr(q.where_, db),
+            .Select(q) => g.foreign_db(q, db),
+            _ => .None,
+        }
+        if bad is .Some(x) { fail logic_err("trigger $name cannot reference objects in database $x") }
+    }
+    if g.foreign_expr(s.when_, db) is .Some(x) { fail logic_err("trigger $name cannot reference objects in database $x") }
+    g.schema_change(db)
+    let zero = g.reg()
+    g.op(.Integer, 0, zero, 0)
+    g.native(Native { kind: '+', db, a: "trigger", b: name.clone(), c: tb.name.clone(), d: "CREATE TRIGGER ${g.a.text(s.text)}" }, zero, 0, 0)
+}
+
+// ---------------------------------------------------------------- DROP
+
+fn Gen.drop_table(mut g: Gen, db: u32, name: u32, if_exists: bool, view: bool) needs { Sys } fails { SqlErr } {
+    let n = g.a.text(name)
+    let r = TabRef {}
+    if g.find(n, g.opt(db))? is .Some(q) { r = q }
+    else if if_exists { return }
+    else { fail logic_err("no such ${if view { "view" } else { "table" }}: ${quoted_opt(g.opt(db), n)}") }
+    let t = g.table(r)
+    if t.kind == 'x' { g.connect_table(r)? }
+    g.master_auth(AUTH_DELETE, r.db)?
+    let code = if view { if r.db == 1 { AUTH_DROP_TEMP_VIEW } else { AUTH_DROP_VIEW } } else if t.kind == 'x' { AUTH_DROP_VTABLE } else if r.db == 1 { AUTH_DROP_TEMP_TABLE } else { AUTH_DROP_TABLE }
+    if t.kind == 'v' && !view { code = if r.db == 1 { AUTH_DROP_TEMP_VIEW } else { AUTH_DROP_VIEW } }
+    if g.auth(code, .Some(t.name.clone()), if t.kind == 'x' { .Some(t.module.clone()) } else { .None }, .Some(g.db_name(r.db)))? != 0 { return }
+    if g.auth(AUTH_DELETE, .Some(t.name.clone()), .None, .Some(g.db_name(r.db)))? != 0 { return }
+    let low = lower_name(t.name)
+    if (low.starts_with("sqlite_") && !low.starts_with("sqlite_stat") && !low.starts_with("sqlite_parameters")) || (t.shadow && g.c.flag(CF_DEFENSIVE)) { fail logic_err("table ${t.name} may not be dropped") }
+    if view && t.kind != 'v' { fail logic_err("use DROP TABLE to delete table ${t.name}") }
+    if !view && t.kind == 'v' { fail logic_err("use DROP VIEW to delete view ${t.name}") }
+    g.writes(r.db, true)
+    if !view { g.fk_drop(r, t)? }
+    // its triggers, also temporary ones
+    let events: [u8; 3] = ['i', 'u', 'd']
+    for ev in events {
+        for (d, i) in g.triggers(r, ev, .None) {
+            let tr = g.c.dbs[d.to_u64()].trigs[i.to_u64()].name.clone()
+            let _ = g.auth(if d == 1 { AUTH_DROP_TEMP_TRIGGER } else { AUTH_DROP_TRIGGER }, .Some(tr.clone()), .Some(t.name.clone()), .Some(g.db_name(d)))?
+            g.master_auth(AUTH_DELETE, d)?
+            if d != r.db { g.schema_change(d); g.native(Native { kind: '-', db: d, a: "trigger", b: tr.clone() }, 0, 0, 0) }
+        }
+    }
+    g.master_read("tbl_name", r.db)?
+    g.master_read("type", r.db)?
+    g.schema_change(r.db)
+    if t.kind == 'x' { let v = g.vtab_id(r); g.op4(.VDestroy, 0, 0, 0, v.cast_signed()); () }
+    g.native(Native { kind: 'D', db: r.db, a: t.name.clone(), n: r.no.to_i64() }, 0, 0, 0)
+}
+/// The rows of a dropped table are deleted first as far as foreign keys are concerned.
+fn Gen.fk_drop(mut g: Gen, r: TabRef, t: Table) needs { Sys } fails { SqlErr } {
+    if !g.c.flag(CF_FK) || t.kind != 't' { return }
+    let skip = -1
+    if g.fk_refs(r).len() == 0 {
+        let any = false
+        for f in t.fks { if f.deferred || g.c.flag(CF_DEFER_FKS) { any = true } }
+        if !any { return }
+        skip = g.op(.FkIfZero, 1, 0, 0)
+    }
+    g.fk_dropping = true
+    let src = g.a.add_src()
+    let name = g.a.str(t.name.clone())
+    let db = g.a.str(g.db_name(r.db))
+    g.a.srcs[src.to_u64()].items.push(SrcItem { name, db })
+    let auth = g.c.auth_on
+    g.c.auth_on = false
+    let q = try g.delete(Delete { src })
+    g.c.auth_on = auth
+    g.fk_dropping = false
+    g.p.counts = false
+    q?
+    if !g.c.flag(CF_DEFER_FKS) {
+        let a = g.op(.FkIfZero, 0, 0, 0)
+        g.halt(CONSTRAINT | (3 << 8), OE_ABORT, "FOREIGN KEY constraint failed")
+        g.jump_here(a)
+    }
+    if skip >= 0 { g.jump_here(skip) }
+}
+fn Gen.drop_index(mut g: Gen, db: u32, name: u32, if_exists: bool) needs { Sys } fails { SqlErr } {
+    let n = g.a.text(name)
+    let named = g.opt(db)
+    let at: Option<(u64, u32, u32)> = .None
+    for i in 0..g.c.dbs.len() {
+        let k = if i == 0 { 1 } else if i == 1 { 0u64 } else { i }
+        if named is .Some(q) { if g.c.db(q) != k.to_i32() { continue } }
+        if g.c.dbs[k].index(n) is .Some((t, x)) { at = .Some((k, t, x)); break }
+    }
+    let .Some((d, t, x)) = at else { if if_exists { return }; fail logic_err("no such index: ${quoted_opt(named, n)}") }
+    let ix = g.c.dbs[d].tabs[t.to_u64()].indexes[x.to_u64()].clone()
+    if ix.kind != 'c' { fail logic_err("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") }
+    let d32 = d.to_u32()
+    g.master_auth(AUTH_DELETE, d32)?
+    if g.auth(if d == 1 { AUTH_DROP_TEMP_INDEX } else { AUTH_DROP_INDEX }, .Some(ix.name.clone()), .Some(g.c.dbs[d].tabs[t.to_u64()].name.clone()), .Some(g.db_name(d32)))? != 0 { return }
+    g.schema_change(d32)
+    g.native(Native { kind: 'I', db: d32, a: ix.name.clone(), n: ix.root.to_i64() }, 0, 0, 0)
+}
+fn Gen.drop_trigger(mut g: Gen, db: u32, name: u32, if_exists: bool) needs { Sys } fails { SqlErr } {
+    let n = g.a.text(name)
+    let named = g.opt(db)
+    for i in 0..g.c.dbs.len() {
+        let k = if i == 0 { 1 } else if i == 1 { 0u64 } else { i }
+        if named is .Some(q) { if g.c.db(q) != k.to_i32() { continue } }
+        let t = g.c.dbs[k].trigger(n)
+        if t < 0 { continue }
+        let tr = g.c.dbs[k].trigs[t.to_u64()].clone()
+        let _ = g.auth(if k == 1 { AUTH_DROP_TEMP_TRIGGER } else { AUTH_DROP_TRIGGER }, .Some(tr.name.clone()), .Some(tr.table.clone()), .Some(g.db_name(k.to_u32())))?
+        g.master_auth(AUTH_DELETE, k.to_u32())?
+        g.schema_change(k.to_u32())
+        g.native(Native { kind: '-', db: k.to_u32(), a: "trigger", b: tr.name.clone() }, 0, 0, 0)
+        return
+    }
+    if !if_exists { fail logic_err("no such trigger: ${quoted_opt(named, n)}") }
+}
+fn Gen.reindex(mut g: Gen, db: u32, name: u32) needs { Sys } fails { SqlErr } {
+    let list: Vec<(TabRef, u64)> = []
+    let named = g.opt(db)
+    if name == 0 { for d in 0..g.c.dbs.len() { for t in 0..g.c.dbs[d].tabs.len() { for i in 0..g.c.dbs[d].tabs[t].indexes.len() { list.push((TabRef { db: d.to_u32(), no: t.to_u32() }, i)) } } } }
+    else {
+        let n = g.a.text(name)
+        let c = try collation(n)
+        if named is .None && c is .Ok(q) {
+            for d in 0..g.c.dbs.len() { for t in 0..g.c.dbs[d].tabs.len() { for i in 0..g.c.dbs[d].tabs[t].indexes.len() { let hit = false; for k in g.c.dbs[d].tabs[t].indexes[i].cols { if k.col != -1 && k.coll == q { hit = true } }; if hit { list.push((TabRef { db: d.to_u32(), no: t.to_u32() }, i)) } } } }
+        } else if g.find(n, named)? is .Some(r) { if r.db != DB_EPHEMERAL { for i in 0..g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].indexes.len() { list.push((r, i)) } } }
+        else {
+            let hit = false
+            for i in 0..g.c.dbs.len() {
+                let k = if i == 0 { 1 } else if i == 1 { 0u64 } else { i }
+                if named is .Some(q) { if g.c.db(q) != k.to_i32() { continue } }
+                if g.c.dbs[k].index(n) is .Some((t, x)) { list.push((TabRef { db: k.to_u32(), no: t }, x.to_u64())); hit = true; break }
+            }
+            if !hit { fail logic_err("unable to identify the object to be reindexed") }
+        }
+    }
+    for (t, i) in list {
+        let ix = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].indexes[i].clone()
+        if ix.kind == 'p' && g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].without_rowid { continue }
+        g.writes(t.db, true)
+        g.op(.Clear, ix.root.cast_signed(), t.db.cast_signed(), 0)
+        g.fill_index(t, i, 0)?
+    }
+}
+
+// ---------------------------------------------------------------- natively
+
+/// All rows of sqlite_schema with their rowids.
+fn Conn.schema_rows(mut c: Conn, d: u64) -> Vec<(i64, Vec<Val>)> needs { Sys } fails { SqlErr } {
+    let out: Vec<(i64, Vec<Val>)> = []
+    let i = c.dbs[d].bt
+    if c.bts[i].n_pages == 0 { return out }
+    let cur = Cursor { root: 1 }
+    let more = c.bts[i].first(mut cur)?
+    let rec: Vec<u8> = []
+    while more {
+        rec.clear()
+        c.bts[i].data(mut cur, mut rec)?
+        let row = unpack(rec.view_of(), c.dbs[d].enc)
+        while row.len() < 5 { row.push(.Null) }
+        let id = c.bts[i].rowid(mut cur)?
+        out.push((id, move row))
+        more = c.bts[i].next(mut cur)?
+    }
+    out
+}
+pub fn Conn.put_row(mut c: Conn, d: u64, root: u32, rowid: i64, row: Vec<Val>) needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let cur = Cursor { root }
+    let rec: Vec<u8> = []
+    push_record(mut rec, row.view_of(), [], c.dbs[d].enc, true)
+    let side = c.bts[i].seek_row(mut cur, rowid)?
+    c.bts[i].insert(mut cur, side, rowid, rec.view_of())?
+}
+pub fn Conn.del_row(mut c: Conn, d: u64, root: u32, rowid: i64) needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let cur = Cursor { root }
+    if c.bts[i].seek_row(mut cur, rowid)? == 0 && cur.state == CU_VALID { c.bts[i].delete(mut cur)? }
+}
+fn Conn.next_rowid(mut c: Conn, d: u64, root: u32) -> i64 needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let cur = Cursor { root }
+    if c.bts[i].last(mut cur)? { c.bts[i].rowid(mut cur)? + 1 } else { 1 }
+}
+/// Drops a tree. In a database with auto-vacuum the last root takes its place.
+fn Conn.drop_root(mut c: Conn, d: u64, root: u32) needs { Sys } fails { SqlErr } {
+    if c.active > 1 { fail SqlErr { code: LOCKED, msg: "database table is locked" } }
+    let i = c.dbs[d].bt
+    let moved = c.bts[i].drop_tree(root)?
+    if moved == 0 { return }
+    c.root_moved(d, moved, root)
+    for (id, row) in c.schema_rows(d)? {
+        if row[3].to_int() == moved.to_i64() { let r = row.clone(); r[3] = .Int(root.to_i64()); c.put_row(d, 1, id, r)? }
+    }
+}
+fn Conn.schema_step(mut c: Conn, mut v: Vdbe, o: Ins) needs { Sys } fails { SqlErr } {
+    let k = v.prog.natives[o.p4.to_u64()].clone()
+    let d = k.db.to_u64()
+    let bt = c.dbs[d].bt
+    c.save_cursors(mut v, bt, 1, 0xFFFFFFFFFFFFFFFF)?
+    match k.kind {
+        '+' => {
+            let root = v.r[v.base + o.p1.to_u64()].to_int()
+            let row: Vec<Val> = [text_val(k.a), text_val(k.b), text_val(k.c), .Int(root), if k.d == "" { .Null } else { text_val(k.d) }]
+            let id = c.next_rowid(d, 1)?
+            c.put_row(d, 1, id, row)?
+            if k.d != "" { c.define(d, k.b, root.to_u32(), k.d)? }
+            else {
+                match c.dbs[d].index(k.b) { .Some((t, i)) => c.dbs[d].tabs[t.to_u64()].indexes[i.to_u64()].root = root.to_u32(), .None => fail plain_err(CORRUPT) }
+            }
+        },
+        '-' => {
+            for (id, row) in c.schema_rows(d)? { if row[0].to_text() == k.a && row[1].to_text() == k.b { c.del_row(d, 1, id)? } }
+            c.dbs[d].loaded = false
+        },
+        'I' => {
+            for (id, row) in c.schema_rows(d)? { if row[0].to_text() == "index" && row[1].to_text() == k.a { c.del_row(d, 1, id)? } }
+            c.forget_stats(d, k.a, true)?
+            c.drop_root(d, k.n.to_u32())?
+            c.dbs[d].loaded = false
+        },
+        'D' => {
+            let t = c.dbs[d].tabs[k.n.to_u64()].clone()
+            if t.autoinc {
+                let s = c.dbs[d].table("sqlite_sequence")
+                if s >= 0 { let root = c.dbs[d].tabs[s.to_u64()].root; for (id, row) in c.table_rows(d, root)? { if row.len() > 0 && row[0].to_text() == t.name { c.del_row(d, root, id)? } } }
+            }
+            for (id, row) in c.schema_rows(d)? { if row[2].to_text() == t.name { c.del_row(d, 1, id)? } }
+            c.forget_stats(d, t.name, false)?
+            // the largest first, so that none is moved before it is dropped
+            let roots: Vec<u32> = []
+            if t.root != 0 { roots.push(t.root) }
+            for i in t.indexes { if i.root != 0 && !roots.contains(i.root) { roots.push(i.root) } }
+            roots.sort()
+            roots.reverse()
+            for r in roots { c.drop_root(d, r)? }
+            c.dbs[d].loaded = false
+        },
+        'A' => c.analyze_step(k)?,
+        'R' => c.alter_step(k)?,
+        _ => fail logic_err("native ${k.kind}"),
+    }
+    c.gen += 1
+    v.prog.gen = c.gen
+}
+fn Conn.table_rows(mut c: Conn, d: u64, root: u32) -> Vec<(i64, Vec<Val>)> needs { Sys } fails { SqlErr } {
+    let out: Vec<(i64, Vec<Val>)> = []
+    let i = c.dbs[d].bt
+    let cur = Cursor { root }
+    let more = c.bts[i].first(mut cur)?
+    let rec: Vec<u8> = []
+    while more { rec.clear(); c.bts[i].data(mut cur, mut rec)?; let row = unpack(rec.view_of(), c.dbs[d].enc); let id = c.bts[i].rowid(mut cur)?; out.push((id, move row)); more = c.bts[i].next(mut cur)? }
+    out
+}
+/// Deletes what ANALYZE has found out about a table or an index.
+fn Conn.forget_stats(mut c: Conn, d: u64, name: str, index: bool) needs { Sys } fails { SqlErr } {
+    for s in ["sqlite_stat1", "sqlite_stat4"] {
+        let t = c.dbs[d].table(s)
+        if t < 0 { continue }
+        let root = c.dbs[d].tabs[t.to_u64()].root
+        for (id, row) in c.table_rows(d, root)? { let k = if index { 1u64 } else { 0 }; if row.len() > k && row[k].to_text() == name { c.del_row(d, root, id)? } }
+    }
+}
+
+// ---------------------------------------------------------------- EXPLAIN
+
+/// Turns a program into one that shows it.
+fn Gen.explained(mut g: Gen) {
+    let rows: Vec<Vec<Val>> = []
+    let names: Vec<str> = []
+    if g.p.explain == 2 {
+        names = ["id", "parent", "notused", "detail"]
+        for o in g.p.ops { if o.op == .Explain { rows.push([.Int(o.p1.to_i64()), .Int(o.p2.to_i64()), .Int(o.p3.to_i64()), text_val(g.p.strs[o.p4.to_u64()])]) } }
+    } else {
+        names = ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+        for i in 0..g.p.ops.len() {
+            let o = g.p.ops[i]
+            rows.push([.Int(i.to_i64()), text_val(op_name(o.op)), .Int(o.p1.to_i64()), .Int(o.p2.to_i64()), .Int(o.p3.to_i64()), g.p4_text(o), .Int(o.p5.to_i64()), .Null])
+        }
+    }
+    let q = Prog { gen: g.p.gen, enc: g.p.enc, explain: g.p.explain, is_select: true, vars: g.p.vars.clone() }
+    let n = names.len().to_i32()
+    for m in names { q.out.push(ColInfo { name: m.clone() }) }
+    q.ops.push(Ins { op: .Noop })
+    for r in rows { for i in 0..r.len() { q.vals.push(r[i].clone()); q.ops.push(Ins { op: .Blob, p2: i.to_i32() + 1, p4: q.vals.len().to_i32() - 1 }) }; q.ops.push(Ins { op: .ResultRow, p1: 1, p2: n }) }
+    q.ops.push(Ins { op: .Halt })
+    q.n_mem = n
+    g.p = move q
+}
+fn Gen.p4_text(g: Gen, o: Ins) -> Val {
+    let k = o.p4.to_u64()
+    match o.op {
+        .String8 | .Int64 | .Real => g.p.vals[k].clone(),
+        .Function | .PureFunc | .AggStep | .AggInverse | .AggValue | .AggFinal => text_val("${g.p.calls[k].name}(${g.p.calls[k].n})"),
+        .Explain | .Halt | .HaltIfNull | .Savepoint => if k == 0 { .Null } else { text_val(g.p.strs[k]) },
+        .Affinity | .MakeRecord => if k == 0 { .Null } else { text_val(lossy(g.p.affs[k].view_of())) },
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => text_val("${coll_name(o.p4.to_u8())}-8"),
+        .OpenRead | .OpenWrite | .OpenEphemeral | .OpenAutoindex | .SorterOpen | .ReopenIdx => {
+            if k == 0 { return .Null }
+            let s = "k(${g.p.keys[k].coll.len()}"
+            for i in 0..g.p.keys[k].coll.len() { s.push(","); if (g.p.keys[k].order[i] & 1) != 0 { s.push("-") }; if (g.p.keys[k].order[i] & 2) != 0 { s.push("N.") }; s.push(match g.p.keys[k].coll[i] { 1 => "NOCASE", 2 => "RTRIM", _ => if i + 1 == g.p.keys[k].coll.len() || g.p.keys[k].order[i] == 0 { "" } else { "B" } }) }
+            s.push(")")
+            text_val(s)
+        },
+        .Program => text_val("program"),
+        _ => if o.p4 == 0 { .Null } else { text_val("${o.p4}") },
+    }
+}
