@@ -1,0 +1,1 @@
+const sharp=require('sharp');(async()=>{const b=await sharp({create:{width:64,height:48,channels:3,background:{r:200,g:10,b:30}}}).resize(20).blur(1).png().toBuffer();const m=await sharp(b).metadata();console.log(m.width,m.height,m.format,b.length);const {data,info}=await sharp(b).raw().toBuffer({resolveWithObject:true});console.log(info,[...data.subarray(0,6)])})();

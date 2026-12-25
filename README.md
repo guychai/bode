@@ -15,10 +15,12 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,861 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
-  them. Another 668 are skipped by feature (a few proposals).
-- **Runtime:** 5,113 of the 5,215 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+  them. Another 604 are skipped by feature (a few proposals).
+- **Runtime:** 5,463 of the 5,574 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
+- **Packages:** `tools/packagetest.mjs` runs programs that use some 90 packages from npm and compares them with Node:
+  Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, sharp, npm and pnpm among them.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,

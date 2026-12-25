@@ -1,0 +1,1 @@
+const Koa=require('koa');const a=new Koa();a.use(async(c,n)=>{const t=1;await n();c.set('x-t',''+t)});a.use(async c=>{c.body={p:c.path,q:c.query}});const s=a.listen(0,async()=>{const r=await fetch(`http://localhost:${s.address().port}/z?a=b`);console.log(r.status,await r.text(),r.headers.get('x-t'));s.close()});
