@@ -2,7 +2,7 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**4997 / 5138 passed.** 344 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 820 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5000 / 5138 passed.** 344 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 820 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
@@ -13,14 +13,14 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | tls | 237 | 241 | 15 | 11 |
 | stream | 231 | 231 | 0 | 9 |
 | net | 173 | 174 | 0 | 7 |
-| crypto | 156 | 163 | 11 | 10 |
+| crypto | 157 | 163 | 11 | 10 |
 | worker | 133 | 143 | 2 | 10 |
 | vfs | 114 | 114 | 2 | 11 |
 | module-hooks | 111 | 113 | 0 | 0 |
 | child | 111 | 111 | 2 | 9 |
 | vm | 103 | 103 | 0 | 1 |
 | process | 91 | 97 | 3 | 5 |
-| zlib | 95 | 97 | 0 | 3 |
+| zlib | 96 | 97 | 0 | 3 |
 | test-runner | 91 | 91 | 20 | 0 |
 | cluster | 85 | 85 | 1 | 2 |
 | repl | 85 | 85 | 7 | 17 |
@@ -51,7 +51,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | sqlite | 15 | 25 | 0 | 1 |
 | util | 23 | 25 | 1 | 13 |
 | require | 24 | 24 | 1 | 0 |
-| cli | 22 | 23 | 0 | 0 |
+| cli | 23 | 23 | 0 | 0 |
 | compile | 23 | 23 | 1 | 0 |
 | console | 21 | 21 | 0 | 1 |
 | report | 20 | 21 | 0 | 0 |
