@@ -104,6 +104,11 @@ A JS `throw` is the Blood failure `Throw {}`, with the thrown value in `vm.exc`.
 function that can run JS has the signature `needs { Io } fails { Throw }`. Create errors with
 `fail vm.throw_type("msg")`, `throw_range`, `throw_syntax` or `throw_reference`.
 
+`error.stack` costs little until it is read: the constructor only stores the raw frames (`raw_trace`). The first
+read makes the text, its first line included, so a name or message set in between shows, as in V8. The runtime's
+own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
+`withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
+
 ## Interpreter
 
 - Stack VM. Calling convention: `[callee, this, arg0..argN]` on `vm.stack`. Frame locals sit
@@ -215,6 +220,10 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **`node:vfs`** (`lib/vfs.js`, `lib/internal/vfs/`): providers (memory, real directory, composed) under
   one path API. `mount.js` puts a file system at a path by wrapping the `fs` operations and the file
   lookups of the module loaders, so nothing is paid until something is mounted.
+- **Standard streams** (`internal/stdio.js`): the kind of the descriptor decides the class, as in Node: a
+  terminal, a socket for pipes and sockets, a file stream. Writes to files and terminals wait until all is written.
+- **`fs.glob()`** (`internal/glob.js`): one generator walks the tree and asks for directories; the synchronous
+  and the asynchronous form only differ in how they answer it.
 - **`perf_hooks`**: `internal/perf_observe.js` keeps entries and observers. Other modules ask
   `hasObserver(type)` before they measure anything. The event loop fills `metrics` in `internal/loop.js`;
   a worker's figures lie in shared memory, so its parent reads them without asking.
