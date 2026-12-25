@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
 const TEST = path.join(NODE_DIR, 'test');
+// tests change into it; a checkout of the tests alone does not have it
+fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
 const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks'];
 
