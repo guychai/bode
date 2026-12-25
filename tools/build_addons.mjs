@@ -15,14 +15,15 @@ const TEST = path.join(NODE_DIR, 'test');
 export const ADDON_SUITES = ['js-native-api', 'node-api', 'addons'];
 /** The library of a suite that is not made of addons. */
 export const FIXTURES = { ffi: 'ffi/fixture_library' };
-const INCLUDES = ['src', 'deps/uv/include', 'deps/v8/include'].map((d) => path.join(NODE_DIR, d));
+const INCLUDES = ['src', 'deps/uv/include', 'deps/v8/include', 'deps/zlib'].map((d) => path.join(NODE_DIR, d));
 
 const isDir = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
 export const addonDirs = (suite) => (isDir(path.join(TEST, suite)) ? fs.readdirSync(path.join(TEST, suite)).filter((d) => isDir(path.join(TEST, suite, d))).map((d) => `${suite}/${d}`) : []);
 
 /** A .gyp file is a Python literal: with comments, which JavaScript does not have, it is one of ours too. */
 function readGyp(file) {
-  const text = fs.readFileSync(file, 'utf8').replace(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|#.*/g, (all, string) => string ?? '');
+  const text = fs.readFileSync(file, 'utf8').replace(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|#.*/g, (all, string) => string ?? '')
+    .replace(/(['"])\s*\n\s*\1/g, ''); // strings next to each other are one
   return vm.runInNewContext(`(${text})`);
 }
 
@@ -37,7 +38,10 @@ function command(cmd, args, cwd) {
 }
 
 /** `sources` of a target, with those that its conditions add on Linux. */
-const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions ?? []).flatMap(([when, then]) => (when.replaceAll(' ', '') === 'OS=="linux"' ? then.sources ?? [] : []))];
+const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions ?? []).flatMap(([when, then, otherwise]) => {
+  const part = when.replaceAll(' ', '') === 'OS=="linux"' ? then : when.startsWith('OS in "aix') ? otherwise : undefined;
+  return part === undefined ? [] : sourcesOf(part);
+})];
 
 /** Builds the targets of one directory that are not up to date. Returns { target: error } of those that failed. */
 async function buildDir(dir) {

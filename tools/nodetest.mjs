@@ -14,7 +14,7 @@
 //   skipped by us      it tests Node's private internals rather than its behaviour (see `notApplicable`)
 //   skipped by itself  it printed "1..0 # Skipped", for example because the build has no OpenSSL
 // The suites of native addons (js-native-api, node-api, addons) are built first, with the system's compiler
-// (tools/build_addons.mjs). Those for the C++ API of V8 are not counted.
+// (tools/build_addons.mjs). Those that use OpenSSL's C API are not counted.
 // Tests of modules bode does not have yet count as failures.
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -65,13 +65,13 @@ function collect() {
 
 const isAddonTest = (file) => ADDON_SUITES.some((s) => file.startsWith(`${s}/`));
 let notBuilt = new Map(); // directories of addons that could not be built
-/** Why the addons of a test are none of Node-API, or null. */
+/** Why the addons of a test are out of scope, or null: bode has no OpenSSL that they could call. */
 function wrongAddon(file) {
   const dir = path.dirname(file);
   if (notBuilt.has(dir)) return `not built: ${Object.values(notBuilt.get(dir))[0].split('\n').find((l) => /error|not found/.test(l)) ?? ''}`;
   if (!file.startsWith('addons/')) return null;
   const sources = fs.readdirSync(path.join(TEST, dir)).filter((f) => /\.(cc|cpp|c|h)$/.test(f)).map((f) => fs.readFileSync(path.join(TEST, dir, f), 'utf8'));
-  return sources.some((s) => /\bv8::|<v8\.h>|<openssl\//.test(s)) ? 'C++ API of V8, or OpenSSL' : null;
+  return sources.some((s) => /<openssl\//.test(s)) ? 'C API of OpenSSL' : null;
 }
 
 /** Internals of Node that exist here under the same names. */

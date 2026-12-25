@@ -43,39 +43,25 @@ pub fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
     for (n, _) in direct { direct_names.push(n.clone()) }
     let image = napi_library(names, direct_names)
 
-    // MFD_CLOEXEC
-    let title = c_copy("bode-napi")
-    let .Ok(fd) = try Libc.memfd_create(title, 1) else { return false }
-    let all = image.view_of()
-    let done: u64 = 0
-    while done < all.len() {
-        let .Ok(n) = try Libc.write(fd, all[done..]) else { return false }
-        done += n.to_u64()
-    }
-    provide { std.mem.Arena } {
-        let path = std.ffi.CStr.from_bytes(std.bytes.of_str("/proc/self/fd/$fd")) ?? c""
-        // RTLD_NOW | RTLD_GLOBAL: addons find the functions in it
-        let lib = Native.dlopen(path, 0x102)
-        let _ = try Libc.close(fd)
-        if lib == 0 { return false }
-        vm.node.napi.enter = Native.dlsym(lib, c"bode_enter")
-        vm.node.napi.resume = Native.dlsym(lib, c"bode_resume")
-        vm.node.napi.block = Native.dlsym(lib, c"bode_state")
-        vm.node.napi.worker = Native.dlsym(lib, c"bode_worker")
-        vm.node.napi.forward = Native.dlsym(lib, c"bode_forward")
-        vm.node.ffi.call = Native.dlsym(lib, c"bode_ffi_call")
-        vm.node.ffi.resume = Native.dlsym(lib, c"bode_ffi_resume")
-        vm.node.ffi.entry = Native.dlsym(lib, c"bode_ffi_callback")
-        let block = vm.node.napi.block
-        for i in 0..direct.len() { poke64(block + (ST_DIRECT + i) * 8, direct[i].1) }
-        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE; then a page nobody may touch at its end
-        let stack = Libc.mmap_at(0, ADDON_STACK, 3, 0x4022, -1, 0)
-        if stack == 0xFFFFFFFFFFFFFFFF { vm.node.napi.enter = 0; return false }
-        let _ = Libc.mmap_at(stack, 4096, 0, 0x4032, -1, 0)
-        poke64(block + ST_CO_SP * 8, stack + ADDON_STACK - 64)
-        poke64(block + ST_THREAD * 8, Native.call0(Native.dlsym(lib, c"bode_thread")))
-        poke64(block + ST_TID * 8, Libc.getpid().to_u64())
-    }
+    let lib = load_image("bode-napi", image)
+    if lib == 0 { return false }
+    vm.node.napi.enter = Native.dlsym(lib, c"bode_enter")
+    vm.node.napi.resume = Native.dlsym(lib, c"bode_resume")
+    vm.node.napi.block = Native.dlsym(lib, c"bode_state")
+    vm.node.napi.worker = Native.dlsym(lib, c"bode_worker")
+    vm.node.napi.forward = Native.dlsym(lib, c"bode_forward")
+    vm.node.ffi.call = Native.dlsym(lib, c"bode_ffi_call")
+    vm.node.ffi.resume = Native.dlsym(lib, c"bode_ffi_resume")
+    vm.node.ffi.entry = Native.dlsym(lib, c"bode_ffi_callback")
+    let block = vm.node.napi.block
+    for i in 0..direct.len() { poke64(block + (ST_DIRECT + i) * 8, direct[i].1) }
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE; then a page nobody may touch at its end
+    let stack = Libc.mmap_at(0, ADDON_STACK, 3, 0x4022, -1, 0)
+    if stack == 0xFFFFFFFFFFFFFFFF { vm.node.napi.enter = 0; return false }
+    let _ = Libc.mmap_at(stack, 4096, 0, 0x4032, -1, 0)
+    poke64(block + ST_CO_SP * 8, stack + ADDON_STACK - 64)
+    poke64(block + ST_THREAD * 8, Native.call0(Native.dlsym(lib, c"bode_thread")))
+    poke64(block + ST_TID * 8, Libc.getpid().to_u64())
     vm.node.napi.modes = move modes
     vm.node.napi.foreign_ok = foreign_bytes_work()
     vm.napi_init_tables()
@@ -104,6 +90,7 @@ pub fn Vm.napi_run(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d:
     let r = vm.napi_talk(env, target, a, b, c, d)
     vm.node.napi.top = handles
     if env != NONE { vm.napi_rethrow(env)? }
+    if !(vm.node.v8.thrown is .Empty) { fail vm.throw_value(std.mem.replace(mut vm.node.v8.thrown, .Empty)) }
     r
 }
 
@@ -116,10 +103,16 @@ pub fn Vm.napi_talk(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d
     let block = vm.node.napi.block
     let resume = vm.node.napi.resume
     let stack = peek64(block + ST_CO_SP * 8)
+    let level: u64 = 0
+    if vm.node.v8.isolate != 0 { if vm.node.v8.entered { vm.node.v8.entered = false } else { level = vm.v8_level_open() } }
     let r = Native.enter(vm.node.napi.enter, target, a, b, c, d)
     while r != NAPI_RETURNED {
         let frame = peek64(block + ST_FRAME * 8)
-        if r >= FFI_CALLBACK { r = Native.call2(vm.node.ffi.resume, frame, vm.ffi_serve((r - FFI_CALLBACK).to_u32(), frame)); continue }
+        if r >= V8_CALL {
+            r = if r >= FFI_CALLBACK { Native.call2(vm.node.ffi.resume, frame, vm.ffi_serve((r - FFI_CALLBACK).to_u32(), frame)) }
+                else { let answer = vm.v8_serve((r - V8_CALL).to_u32(), frame); Native.call2(vm.node.v8.resume, frame, answer) }
+            continue
+        }
         let answer = vm.napi_serve(r.to_u32(), frame)
         r = Native.call2(resume, frame, answer)
     }
@@ -128,6 +121,7 @@ pub fn Vm.napi_talk(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d
     vm.node.napi.scopes.truncate(scopes)
     if env != NONE { vm.node.napi.envs[env.to_u64()].open_scopes = open }
     vm.node.napi.env = before
+    if level != 0 { let e = vm.v8_level_close(level); if !(e is .Empty) { vm.node.v8.thrown = e } }
     result
 }
 
@@ -141,6 +135,7 @@ pub fn Vm.napi_into(mut vm: Vm, env: u32, cb: u64, a: u64, b: u64, c: u64) -> Va
     if h < 0x1000000000000 && h % 8 == 0 && i > 0 && i <= vm.node.napi.handles.len() { v = vm.node.napi.handles[i - 1] }
     vm.node.napi.top = handles
     vm.napi_rethrow(env)?
+    if !(vm.node.v8.thrown is .Empty) { fail vm.throw_value(std.mem.replace(mut vm.node.v8.thrown, .Empty)) }
     v
 }
 
@@ -198,20 +193,91 @@ priv fn Vm.napi_last_error(mut vm: Vm, ei: u64, a: NapiArgs) -> u64 needs { Io }
 
 // ---------------------------------------------------------------- loading
 
+/// Whether a name is one of the C++ API.
+priv fn is_cpp_name(name: str) -> bool { name.contains("_ZN2v8") || name.contains("_ZNK2v8") || name.contains("_ZN4node") || name.contains("_ZNK4node") || name.contains("_ZTVN4node") || name.contains("_ZTVN2v8") || name.contains("5cppgc") }
+
+/// dlopen(). What is missing is found out at once, not at the first call: an addon for the C++ API of V8 needs a library that is
+/// only made for those, and one that uses something nobody has must not end the program later. Gives 0 and a text when it fails.
+priv fn Vm.napi_dlopen(mut vm: Vm, path: u64, flags: u64) -> (u64, str) needs { Io } fails { Throw } {
+    let dlopen = Native.dlsym(0, c"dlopen")
+    // RTLD_NOW in place of RTLD_LAZY
+    let now = (flags & ~1u64) | 2
+    // constructors of the library may call us
+    let lib = vm.napi_run(NONE, dlopen, path, now, 0, 0)?
+    if lib != 0 { return (lib, "") }
+    let why = text_at(Native.dlerror())
+    let .Some(name) = missing_symbol(why) else { return (0, why) }
+    if is_cpp_name(name) || (vm.node.v8.isolate == 0 && file_mentions(path, "_ZN2v8")) {
+        if !vm.v8_prepare() { return (0, "bode could not prepare the C++ API of V8 for '${text_at(path)}'") }
+        lib = vm.napi_run(NONE, dlopen, path, now, 0, 0)?
+        if lib != 0 { return (lib, "") }
+        why = text_at(Native.dlerror())
+        if missing_symbol(why) is .Some(still) { name = still }
+        if is_cpp_name(name) { return (0, "$why (bode does not have ${v8_readable(name)})") }
+    }
+    // others may never be called
+    lib = vm.napi_run(NONE, dlopen, path, flags, 0, 0)?
+    if lib != 0 { (lib, "") } else { (0, text_at(Native.dlerror())) }
+}
+
+/// The name in an error text of the dynamic loader.
+priv fn missing_symbol(why: str) -> Option<str> {
+    let parts = why.split("undefined symbol: ")
+    let last = ""
+    let n: u64 = 0
+    for p in parts { last = p.clone(); n += 1 }
+    if n < 2 { return .None }
+    for p in last.split(",") { return .Some(p.trim().clone()) }
+    .None
+}
+
+priv fn file_mentions(path: u64, name: str) -> bool needs { Io } {
+    let where = provide { std.mem.Arena } { try Libc.open(std.ffi.CStr.from_bytes(bytes_at(path, Native.strlen(path)).view_of()) ?? c"", 0x80000, 0) }
+    let .Ok(fd) = where else { return false }
+    let want = std.bytes.of_str(name)
+    // blocks overlap, so that a name on a border is found
+    let b: Vec<u8> = Vec.filled(65536, 0u8)
+    let at: i64 = 0
+    let found = false
+    while !found {
+        let n = sys_read(fd, mut b, at)
+        if n < want.len().to_i64() { break }
+        let end = n.to_u64() - want.len()
+        for i in 0..end + 1 {
+            if b[i] != want[0] { continue }
+            let k: u64 = 1
+            while k < want.len() && b[i + k] == want[k] { k += 1 }
+            if k == want.len() { found = true; break }
+        }
+        at += end.to_i64() + 1
+    }
+    let _ = try Libc.close(fd)
+    found
+}
+
 /// Loads a library, as process.dlopen does. Gives what the addon exports in an array, or the text of an error.
-priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: Value) -> Value needs { Io } fails { Throw } {
+priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: Value, module: Value) -> Value needs { Io } fails { Throw } {
     let shown = utf8_of(decode_utf8(file.view_of()))
     if !vm.napi_prepare() { return vm.str_value("bode could not prepare Node-API for '$shown'") }
     vm.node.napi.registered = []
-    vm.node.napi.wants_v8 = false
+    vm.node.v8.more.registered = []
     let path = Native.malloc(file.len() + 1)
     if file.len() > 0 { let _ = Native.copy_in(path, file, file.len()) }
     poke8(path + file.len(), 0)
-    // constructors of the library may call us
-    let lib = vm.napi_run(NONE, Native.dlsym(0, c"dlopen"), path, flags, 0, 0)?
+    let opened = try vm.napi_dlopen(path, flags)
     Native.free(path)
-    if lib == 0 { return vm.str_value(text_at(Native.dlerror())) }
+    let (lib, why) = opened?
+    if lib == 0 { return vm.str_value(why) }
 
+    let newly = vm.node.v8.more.registered.try_pop() ?? 0
+    // an addon with an API of its own for each may only need the library now
+    if newly != 0 || Native.dlsym(lib, c"node_register_module_v147") != 0 { if !vm.v8_prepare() { return vm.str_value("bode could not prepare the C++ API of V8 for '$shown'") } }
+    if vm.node.v8.isolate != 0 {
+        if vm.v8_register(lib, shown, newly, exports, module)? is .Some(text) {
+            if text is .Str(_) { let _ = Native.dlclose(lib); return text }
+            return .Undef
+        }
+    }
     let version: u32 = 8
     let init = Native.dlsym(lib, c"napi_register_module_v1")
     let old = false
@@ -223,9 +289,7 @@ priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: V
         if vm.node.napi.registered.try_pop() is .Some(m) { init = peek64(m + 16); old = true; vm.node.napi.old_style.insert(lib, init) }
         else if vm.node.napi.old_style.get_view(lib) is .Some(m) { init = m.to_owned(); old = true }
         else {
-            let v8 = vm.node.napi.wants_v8
             let _ = Native.dlclose(lib)
-            if v8 { return vm.str_value("The module '$shown' was made for the C++ API of V8, which bode does not have. Only addons that use Node-API can be loaded.") }
             return vm.str_value("Module did not self-register: '$shown'.")
         }
         if init == 0 { return vm.str_value("Module has no declared entry point.") }
@@ -279,6 +343,7 @@ priv fn Vm.napi_forget(mut vm: Vm) needs { Io } { while vm.bufs.dropped.try_pop(
 priv fn Vm.napi_due(mut vm: Vm) -> u64 needs { Io } {
     vm.napi_forget()
     vm.napi_run_now()
+    if vm.node.v8.isolate != 0 { vm.v8_run_due() }
     vm.node.napi.queue.len()
 }
 
@@ -340,11 +405,11 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             }
             .Undef
         },
-        // addonOpen(file, flags, url, exports): [exports], or the text of an error
+        // addonOpen(file, flags, url, exports, module): [exports], the text of an error, or undefined when the addon changed `module` itself
         441 => {
             let file = vm.bytes_arg(vm.arg(base, argc, 0))
             let url = std.bytes.to_str(vm.bytes_arg(vm.arg(base, argc, 2)).view_of()) ?? ""
-            vm.napi_open(file, vm.int_arg(base, argc, 1).cast_unsigned(), url, vm.arg(base, argc, 3))?
+            vm.napi_open(file, vm.int_arg(base, argc, 1).cast_unsigned(), url, vm.arg(base, argc, 3), vm.arg(base, argc, 4))?
         },
         442 => .Num(vm.napi_due().to_f64()),
         // addonFinalize(): runs the finalizer that has waited longest
@@ -359,13 +424,13 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
         447 => { vm.napi_tsfn_call(n0)?; .Undef },
         448 => { vm.napi_tsfn_finalize(n0)?; .Undef },
         449 => { vm.napi_tsfn_again(n0); .Undef },
-        450 => { let who = vm.napi_awake(); .Obj(vm.new_array(move who)) },
+        450 => { if vm.node.v8.isolate != 0 { vm.v8_interrupts() }; let who = vm.napi_awake(); .Obj(vm.new_array(move who)) },
         // addonCleanup(): the newest cleanup hook
         451 => vm.napi_cleanup()?,
-        // addonState(): [eventfd, descriptor of finished work, cleanup hooks that have not finished]
+        // addonState(): [eventfd, descriptor of finished work, cleanup hooks that have not finished, whether the C++ API of V8 is there]
         452 => {
             let s = [vm.node.napi.async.event.to_f64(), vm.node.napi.async.results.to_f64(), vm.node.napi.async.hooks_running.len().to_f64()]
-            .Obj(vm.new_array([.Num(s[0]), .Num(s[1]), .Num(s[2])]))
+            .Obj(vm.new_array([.Num(s[0]), .Num(s[1]), .Num(s[2]), .Bool(vm.node.v8.isolate != 0)]))
         },
         // addonAddress(external): as inspect() shows it; addonAddress(number) makes one
         453 => {

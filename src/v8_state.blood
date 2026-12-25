@@ -1,0 +1,716 @@
+/// State of V8's C++ API: the isolate, handles, cells, persistent handles, and what the collector does with them.
+///
+/// The headers of V8 look into its heap themselves: they compare a word with that of `undefined`, read the type in an
+/// object's map, load internal fields, count handles up and down. So each value that an addon holds has a small block
+/// of C memory, its *cell*, laid out like V8's objects as far as the headers look. A handle is a slot that holds the
+/// address of a cell, or a small integer (docs/ARCHITECTURE.md, "The C++ API of V8"). The cells are made
+/// when a value gets a handle and freed when the last handle to it is gone; `cells` knows the value of each.
+namespace bode
+
+// ---------------------------------------------------------------- layout
+
+// Offsets in the isolate (v8-internal.h, Internals).
+pub const ISO_NEXT: u64 = 560
+pub const ISO_LIMIT: u64 = 568
+pub const ISO_LEVEL: u64 = 576
+pub const ISO_SEALED: u64 = 580
+pub const ISO_ROOTS: u64 = 688
+priv const ISO_MAPS: u64 = 4096
+priv const ISO_SIZE: u64 = 8192
+
+/// Kinds of maps, by their place after ISO_MAPS: the instance type of each.
+priv const MAP_TYPES: [u32; 9] = [131, 1057, 40, 42, 34, 130, 204, 1040, 204]
+priv const MAP_ODDBALL: u64 = 0
+pub const MAP_OBJECT: u64 = 1
+pub const MAP_STRING: u64 = 2
+pub const MAP_EXTERNAL_LATIN1: u64 = 3
+pub const MAP_EXTERNAL_UTF16: u64 = 4
+priv const MAP_NUMBER: u64 = 5
+priv const MAP_DATA: u64 = 6
+
+// Offsets in a cell. The index is where V8 has properties, which its headers leave alone.
+pub const CELL_INDEX: u64 = 8
+pub const CELL_RESOURCE: u64 = 16
+pub const CELL_WRAPPABLE: u64 = 24
+pub const CELL_FIELDS: u64 = 32
+pub const CELL_EMBEDDER: u64 = 48
+priv const CELL_SIZE: u64 = 64
+priv const CELL_ROOM: u64 = 4
+
+pub const VC_USED: u8 = 1
+/// A persistent handle or an internal field holds it.
+pub const VC_KEPT: u8 = 2
+/// It has something of the value itself, such as internal fields: it lives as long as the value.
+pub const VC_STATE: u8 = 4
+pub const VC_FIXED: u8 = 8
+priv const VC_MARK: u8 = 16
+
+@derive(Copy)
+pub struct V8Cell { at: u64, home: u64, value: Value, flags: u8, fields: u32 }
+
+/// A persistent handle: the slot at `at` is known to the addon.
+@derive(Copy)
+pub struct V8Global { at: u64, state: u8, call: u64, param: u64, fields: bool, owner: u64 }
+
+pub const G_FREE: u8 = 0
+pub const G_STRONG: u8 = 1
+pub const G_WEAK: u8 = 2
+/// Its value is dead and the callback has not run.
+pub const G_DEAD: u8 = 3
+
+/// The addon's frame of a callback in the frame region: `words` words from `at`, all handles but `skip`.
+@derive(Copy)
+pub struct V8Frame { at: u64, words: u64, skip: u64 }
+
+/// A v8::TryCatch, by its address.
+@derive(Copy)
+pub struct V8Try { at: u64, level: u64, exc: Value, caught: bool, again: bool, verbose: bool, message: Value }
+
+/// A run of native code: what to go back to when it returns.
+@derive(Copy)
+pub struct V8Level { next: u64, limit: u64, young: u64, frames: u64, frame_top: u64, tries: u64, context: u64, threw: bool, exc: Value, realm: u32, sealed: u64 }
+
+/// A weak callback that is due, or a string resource to dispose of (`call` 0, `param` the resource).
+@derive(Copy)
+pub struct V8Due { global: u32, call: u64, param: u64, a: u64, b: u64 }
+
+pub struct V8Context { realm: u32, slot: u64, object: u32 }
+
+pub struct V8State {
+    /// 0 until an addon needs all this.
+    isolate: u64 = 0
+    resume: u64 = 0
+    share: u64 = 0
+    release: u64 = 0
+    mark: u64 = 0
+    nothing: u64 = 0
+    /// The library, for its vtables.
+    library: u64 = 0
+    /// The napi_env that finalizers of buffers and the like belong to.
+    env: u32 = NONE
+    handles: u64 = 0
+    handles_end: u64 = 0
+    frame_top: u64 = 0
+    frame_end: u64 = 0
+    cells: Vec<V8Cell> = []
+    cells_free: Vec<u32> = []
+    of_obj: Vec<u32> = []
+    of_str: Vec<u32> = []
+    of_sym: Map<u32, u32> = Map.new()
+    /// Cells made since a native function was entered; those that nothing keeps go when it returns.
+    young: Vec<u32> = []
+    levels: Vec<V8Level> = []
+    /// The next run of native code has its level already.
+    entered: bool = false
+    /// The exception a run of native code without a level of its own left.
+    thrown: Value = .Empty
+    frames: Vec<V8Frame> = []
+    tries: Vec<V8Try> = []
+    globals: Vec<V8Global> = []
+    globals_free: Vec<u32> = []
+    due: Vec<V8Due> = []
+    second: Vec<V8Due> = []
+    running_due: bool = false
+    contexts: Vec<V8Context> = []
+    /// What Context::Exit() goes back to.
+    entered_contexts: Vec<u64> = []
+    templates: Vec<V8Template> = []
+    templates_free: Vec<u32> = []
+    /// Private symbols: the function template an object was made from, its values in internal fields, the context of a global object.
+    sym_template: u32 = NONE
+    sym_fields: u32 = NONE
+    sym_context: u32 = NONE
+    sym_hash: u32 = NONE
+    /// Private::ForApi and Symbol::ForApi, by name.
+    api_privates: Map<u32, u32> = Map.new()
+    api_symbols: Map<u32, u32> = Map.new()
+    /// Bytes of buffers whose BackingStore an addon holds, with the word that is 1 when it is gone.
+    pins: Vec<V8Pin> = []
+    /// Control blocks of the BackingStore of buffer slots, valid while the finalizer of the slot is theirs.
+    stores: Map<u32, u64> = Map.new()
+    more: V8More = V8More {}
+}
+
+/// `value` is a SharedArrayBuffer that lives as long as the store.
+pub struct V8Pin { bytes: Vec<u8>, word: u64, value: Value = .Undef }
+
+/// `env` of a Kind.External that is something of the API and no value of JavaScript; `b` says what.
+pub const V8_DATA: u32 = 0xFFFFFFFE
+pub const VD_FUNCTION: u64 = 1
+pub const VD_FUNCTION_TEMPLATE: u64 = 2
+pub const VD_OBJECT_TEMPLATE: u64 = 3
+pub const VD_SIGNATURE: u64 = 4
+pub const VD_ACCESSOR: u64 = 5
+pub const VD_MESSAGE: u64 = 6
+pub const VD_STACK_TRACE: u64 = 7
+pub const VD_STACK_FRAME: u64 = 8
+pub const VD_SCRIPT: u64 = 9
+pub const VD_UNBOUND_SCRIPT: u64 = 10
+pub const VD_ARRAY: u64 = 11
+pub const VD_DICTIONARY_TEMPLATE: u64 = 12
+/// A callback for Isolate::EnqueueMicrotask: `ptr` gets `a`.
+pub const VD_MICROTASK: u64 = 13
+
+pub fn Vm.v8_data_new(mut vm: Vm, what: u64, ptr: u64, a: u64, move elems: Vec<Value>) -> u32 {
+    vm.alloc_with(Kind.External { ptr, a, b: what, env: V8_DATA, tagged: false }, .Null, CLASS_OBJECT, move elems)
+}
+
+/// Which VD_* a value is, 0 for values of JavaScript.
+pub fn Vm.v8_data_kind(vm: Vm, v: Value) -> u64 {
+    let .Obj(o) = v else { return 0 }
+    if vm.objs[o.to_u64()].kind is .External { b, env, .. } { if env == V8_DATA { return b } }
+    0
+}
+
+/// `ptr` of such an object.
+pub fn Vm.v8_data_ptr(vm: Vm, o: u32) -> u64 { if vm.objs[o.to_u64()].kind is .External { ptr, .. } { ptr } else { 0 } }
+pub fn Vm.v8_data_a(vm: Vm, o: u32) -> u64 { if vm.objs[o.to_u64()].kind is .External { a, .. } { a } else { 0 } }
+@inline
+pub fn Vm.v8_elem(vm: Vm, o: u32, i: u64) -> Value { let e = vm.objs[o.to_u64()].elems.view_of(); if i < e.len() { e[i] } else { .Undef } }
+
+// ---------------------------------------------------------------- starting
+
+/// Room for handles and for the frames of callbacks; only what is used takes memory.
+priv const HANDLE_ROOM: u64 = 0x10000000
+priv const FRAME_ROOM: u64 = 0x4000000
+
+/// Makes the isolate and the library. The one with Node-API is there already.
+pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
+    if vm.node.v8.isolate != 0 { return true }
+    let iso = Native.calloc(1, ISO_SIZE)
+    let _ = Native.mutex_init(iso + ISO_MUTEX, 0)
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    let room = Libc.mmap_at(0, HANDLE_ROOM + FRAME_ROOM, 3, 0x4022, -1, 0)
+    if room == 0xFFFFFFFFFFFFFFFF { return false }
+    let addresses: Vec<u64> = [std.ffi.CFn.raw(Native.at_store_end()), std.ffi.CFn.raw(Native.at_interrupt()), std.ffi.CFn.raw(Native.at_interrupt_node()), std.ffi.CFn.raw(Native.at_terminate()), Native.dlsym(0, c"abort")]
+    let image = v8_library(vm.node.napi.block, iso, addresses)
+    let lib = load_image("bode-v8", image)
+    if lib == 0 { return false }
+    vm.node.v8.library = lib
+    vm.node.v8.resume = Native.dlsym(lib, c"bode_v8_resume")
+    vm.node.v8.share = Native.dlsym(lib, c"bode_v8_share")
+    vm.node.v8.release = Native.dlsym(lib, c"bode_v8_release")
+    vm.node.v8.mark = Native.dlsym(lib, c"bode_v8_mark")
+    vm.node.v8.nothing = Native.dlsym(lib, c"bode_v8_nothing")
+    vm.node.v8.isolate = iso
+    vm.node.v8.handles = room
+    vm.node.v8.handles_end = room + HANDLE_ROOM
+    vm.node.v8.frame_top = room + HANDLE_ROOM
+    vm.node.v8.frame_end = room + HANDLE_ROOM + FRAME_ROOM
+    poke64(iso + ISO_NEXT, room)
+    poke64(iso + ISO_LIMIT, room + HANDLE_ROOM)
+    poke64(iso + ISO_WAKE, peek64(vm.napi_loop() + UV_EVENT))
+    for i in 0..MAP_TYPES.len() {
+        let map = iso + ISO_MAPS + i * 64
+        poke32(map + 12, MAP_TYPES[i])
+    }
+    // undefined, the hole, null, true, false, the empty string: also the first cells
+    let fixed: [Value; 6] = [.Undef, .Empty, .Null, .Bool(true), .Bool(false), .Str(A_EMPTY)]
+    for i in 0..6u64 {
+        let c = vm.v8_new_cell(fixed[i], if i == 5 { MAP_STRING } else { MAP_ODDBALL })
+        vm.node.v8.cells[c.to_u64()].flags = VC_USED | VC_FIXED
+        let at = vm.node.v8.cells[c.to_u64()].at
+        // the oddball kind, a small integer
+        if i == 0 { poke64(at + 40, 4 << 32) } else if i == 2 { poke64(at + 40, 3 << 32) }
+        poke64(iso + ISO_ROOTS + i * 8, at + 1)
+    }
+    vm.node.v8.young = []
+    vm.v8_set_of_str(A_EMPTY, 5)
+    for name in ["template", "fields", "context", "hash"] {
+        let d = vm.str_value(name)
+        vm.syms.push(Sym { desc: d, registered: NONE, is_private: true })
+        let s = (vm.syms.len() - 1).to_u32()
+        match name { "template" => vm.node.v8.sym_template = s, "fields" => vm.node.v8.sym_fields = s, "context" => vm.node.v8.sym_context = s, _ => vm.node.v8.sym_hash = s }
+    }
+    vm.node.v8.env = vm.napi_new_env(8, "")
+    // its finalizers run at the end, after the hooks that addons add
+    let _ = vm.napi_add_hook(3, 0, vm.node.v8.env.to_u64())
+    let _ = vm.v8_level_open()
+    vm.v8_fill_tables()
+    // makes the interpreter look for interrupts now and then
+    if vm.deadline <= 0.0 { vm.deadline = 1e300 }
+    true
+}
+
+// ---------------------------------------------------------------- cells
+
+priv fn Vm.v8_new_cell(mut vm: Vm, v: Value, map: u64) -> u32 needs { Io } {
+    vm.allocs += 1
+    if vm.node.v8.cells_free.len() == 0 {
+        let slab = Native.calloc(512, CELL_SIZE)
+        let first = vm.node.v8.cells.len()
+        for i in 0..512u64 {
+            let at = slab + i * CELL_SIZE
+            poke32(at + CELL_INDEX, (first + i).to_u32())
+            vm.node.v8.cells.push(V8Cell { at, home: at, value: .Undef, flags: 0, fields: 0 })
+            vm.node.v8.cells_free.push((first + 511 - i).to_u32())
+        }
+    }
+    let i = vm.node.v8.cells_free.try_pop() ?? 0
+    let c = i.to_u64()
+    vm.node.v8.cells[c].value = v
+    vm.node.v8.cells[c].flags = VC_USED
+    poke64(vm.node.v8.cells[c].at, vm.node.v8.isolate + ISO_MAPS + map * 64 + 1)
+    vm.node.v8.young.push(i)
+    i
+}
+
+/// Frees a cell. Its value may be gone already.
+priv fn Vm.v8_free_cell(mut vm: Vm, i: u32) needs { Io } {
+    let c = i.to_u64()
+    let cell = vm.node.v8.cells[c]
+    match cell.value {
+        .Obj(o) => { if o.to_u64() < vm.node.v8.of_obj.len() && vm.node.v8.of_obj[o.to_u64()] == i { vm.node.v8.of_obj[o.to_u64()] = NONE } },
+        .Str(s) => { if s.to_u64() < vm.node.v8.of_str.len() && vm.node.v8.of_str[s.to_u64()] == i { vm.node.v8.of_str[s.to_u64()] = NONE } },
+        .Sym(s) => { vm.node.v8.of_sym.remove(s) },
+        _ => {},
+    }
+    if cell.at != cell.home { Native.free(cell.at); vm.node.v8.cells[c].at = cell.home }
+    if cell.flags & VC_STATE != 0 { for w in 2..8u64 { poke64(cell.home + w * 8, 0) } }
+    vm.node.v8.cells[c].flags = 0
+    vm.node.v8.cells[c].fields = 0
+    vm.node.v8.cells[c].value = .Undef
+    vm.node.v8.cells_free.push(i)
+}
+
+priv fn Vm.v8_set_of_str(mut vm: Vm, s: u32, i: u32) {
+    while vm.node.v8.of_str.len() <= s.to_u64() { vm.node.v8.of_str.push(NONE) }
+    vm.node.v8.of_str[s.to_u64()] = i
+}
+
+/// The cell of an object.
+pub fn Vm.v8_cell_of(mut vm: Vm, o: u32) -> u32 needs { Io } {
+    let oi = o.to_u64()
+    while vm.node.v8.of_obj.len() <= oi { vm.node.v8.of_obj.push(NONE) }
+    if vm.node.v8.of_obj[oi] != NONE { return vm.node.v8.of_obj[oi] }
+    let i = vm.v8_new_cell(.Obj(o), if vm.objs[oi].kind is .External { env, .. } && env == V8_DATA { MAP_DATA } else { MAP_OBJECT })
+    vm.node.v8.of_obj[oi] = i
+    i
+}
+
+/// The word that stands for a value in V8's heap.
+pub fn Vm.v8_tag(mut vm: Vm, v: Value) -> u64 needs { Io } {
+    let i: u32 = match v {
+        .Undef => 0,
+        .Empty => 1,
+        .Null => 2,
+        .Bool(b) => if b { 3 } else { 4 },
+        .Num(n) => {
+            if n >= -2147483648.0 && n <= 2147483647.0 {
+                let k = n.to_i64()
+                if k.to_f64() == n && (k != 0 || std.f64.to_bits(n) == 0) { return k.cast_unsigned() << 32 }
+            }
+            vm.v8_new_cell(v, MAP_NUMBER)
+        },
+        .Obj(o) => vm.v8_cell_of(o),
+        .Str(s) => {
+            let si = s.to_u64()
+            let had = if si < vm.node.v8.of_str.len() { vm.node.v8.of_str[si] } else { NONE }
+            if had != NONE { had } else { let c = vm.v8_new_cell(v, MAP_STRING); vm.v8_set_of_str(s, c); c }
+        },
+        .Sym(s) => { if vm.node.v8.of_sym.lookup(s) is .Some(c) { c } else { let c = vm.v8_new_cell(v, MAP_DATA); vm.node.v8.of_sym.insert(s, c); c } },
+        .BigInt(_) => vm.v8_new_cell(v, MAP_DATA),
+    }
+    vm.node.v8.cells[i.to_u64()].at + 1
+}
+
+/// The cell a word refers to, or NONE for small integers and addresses.
+@inline
+priv fn v8_cell_in(w: u64) -> u32 needs { std.Unsafe } { if w & 1 == 0 { NONE } else { peek32(w - 1 + CELL_INDEX) } }
+
+pub fn Vm.v8_word(vm: Vm, w: u64) -> Value needs { std.Unsafe } {
+    if w & 1 == 0 { return .Num((w.cast_signed() >> 32).to_f64()) }
+    vm.node.v8.cells[peek32(w - 1 + CELL_INDEX).to_u64()].value
+}
+
+/// The value of a handle; an empty one counts as undefined.
+@inline
+pub fn Vm.v8_value(vm: Vm, slot: u64) -> Value needs { Io } {
+    if slot == 0 { return .Undef }
+    let v = vm.v8_word(peek64(slot))
+    if v is .Empty { .Undef } else { v }
+}
+
+/// The object of a handle; NONE for other values.
+@inline
+pub fn Vm.v8_object(vm: Vm, slot: u64) -> u32 needs { Io } { if vm.v8_value(slot) is .Obj(o) { o } else { NONE } }
+
+/// Room for the internal fields of a new object: four are in the cell itself.
+pub fn Vm.v8_give_fields(mut vm: Vm, o: u32, n: u32) -> u32 needs { Io } {
+    let i = vm.v8_cell_of(o)
+    let c = i.to_u64()
+    vm.node.v8.cells[c].flags |= VC_STATE
+    if vm.node.v8.cells[c].fields > 0 || n == 0 { return i }
+    vm.node.v8.cells[c].fields = n
+    if n.to_u64() > CELL_ROOM {
+        let at = Native.calloc(1, CELL_FIELDS + n.to_u64() * 8)
+        poke64(at, peek64(vm.node.v8.cells[c].at))
+        poke32(at + CELL_INDEX, i)
+        vm.node.v8.cells[c].at = at
+    }
+    let at = vm.node.v8.cells[c].at
+    // they start as undefined
+    let undefined = peek64(vm.node.v8.isolate + ISO_ROOTS)
+    for k in 0..n.to_u64() { poke64(at + CELL_FIELDS + k * 8, undefined) }
+    i
+}
+
+// ---------------------------------------------------------------- handles
+
+/// A new slot with a word.
+pub fn Vm.v8_slot(vm: Vm, w: u64) -> u64 needs { Io } {
+    let iso = vm.node.v8.isolate
+    let next = peek64(iso + ISO_NEXT)
+    poke64(next, w)
+    poke64(iso + ISO_NEXT, next + 8)
+    next
+}
+
+/// A Local for a value.
+pub fn Vm.v8_local(mut vm: Vm, v: Value) -> u64 needs { Io } {
+    let root: u64 = match v { .Undef => 0, .Empty => 1, .Null => 2, .Bool(b) => if b { 3 } else { 4 }, _ => { return vm.v8_slot(vm.v8_tag(v)) } }
+    vm.node.v8.isolate + ISO_ROOTS + root * 8
+}
+
+// ---------------------------------------------------------------- levels
+
+/// Enters native code. Everything until `v8_level_close` goes with it.
+pub fn Vm.v8_level_open(mut vm: Vm) -> u64 needs { Io } {
+    let iso = vm.node.v8.isolate
+    let context = vm.v8_context_slot(vm.realm)
+    vm.node.v8.levels.push(V8Level {
+        next: peek64(iso + ISO_NEXT), limit: peek64(iso + ISO_LIMIT), young: vm.node.v8.young.len(), frames: vm.node.v8.frames.len(), frame_top: vm.node.v8.frame_top,
+        tries: vm.node.v8.tries.len(), context: peek64(iso + ISO_CONTEXT), threw: false, exc: .Undef, realm: vm.realm, sealed: peek64(iso + ISO_LEVEL),
+    })
+    // a scope of the caller may be sealed
+    poke64(iso + ISO_LIMIT, vm.node.v8.handles_end)
+    poke64(iso + ISO_LEVEL, 0)
+    poke32(iso + ISO_SEALED, 0)
+    poke64(iso + ISO_CONTEXT, context)
+    vm.node.v8.levels.len()
+}
+
+/// Leaves native code: its handles go, and the cells only they referred to. Gives the exception it left, or `.Empty`.
+pub fn Vm.v8_level_close(mut vm: Vm, level: u64) -> Value needs { Io } {
+    let iso = vm.node.v8.isolate
+    let l = vm.node.v8.levels[level - 1]
+    vm.node.v8.levels.truncate(level - 1)
+    poke64(iso + ISO_NEXT, l.next)
+    poke64(iso + ISO_LIMIT, l.limit)
+    poke64(iso + ISO_LEVEL, l.sealed)
+    poke64(iso + ISO_CONTEXT, l.context)
+    vm.node.v8.frames.truncate(l.frames)
+    vm.node.v8.frame_top = l.frame_top
+    vm.node.v8.tries.truncate(l.tries)
+    while vm.node.v8.young.len() > l.young {
+        let .Some(i) = vm.node.v8.young.try_pop() else { break }
+        if vm.node.v8.cells[i.to_u64()].flags & (VC_KEPT | VC_STATE | VC_FIXED | VC_USED) == VC_USED { vm.v8_free_cell(i) }
+    }
+    if l.threw { l.exc } else { .Empty }
+}
+
+/// `words` words for the frame of a callback, zeroed, of which word `skip` is no handle.
+pub fn Vm.v8_frame(mut vm: Vm, words: u64, skip: u64) -> u64 needs { Io } {
+    let at = vm.node.v8.frame_top
+    for i in 0..words { poke64(at + i * 8, 0) }
+    vm.node.v8.frames.push(V8Frame { at, words, skip })
+    vm.node.v8.frame_top = at + words * 8
+    at
+}
+
+/// The current exception goes to the innermost TryCatch of the running native code, or waits until that returns.
+pub fn Vm.v8_caught(mut vm: Vm) needs { Io } {
+    let e = std.mem.replace(mut vm.exc, .Undef)
+    vm.v8_thrown(e)
+}
+
+pub fn Vm.v8_thrown(mut vm: Vm, e: Value) needs { Io } {
+    let level = vm.node.v8.levels.len()
+    let n = vm.node.v8.tries.len()
+    if n > 0 && vm.node.v8.tries[n - 1].level == level {
+        vm.node.v8.tries[n - 1].exc = e
+        vm.node.v8.tries[n - 1].caught = true
+        vm.node.v8.tries[n - 1].message = .Undef
+        // node::CallbackScope: the program is told at once
+        if vm.node.v8.tries[n - 1].verbose { let _ = try vm.napi_host(HOST_FATAL, [e]) }
+        return
+    }
+    vm.node.v8.levels[level - 1].exc = e
+    vm.node.v8.levels[level - 1].threw = true
+}
+
+/// Calls a C function that gets handles, and gives what it returns. Callers read results before they close `level`.
+pub fn Vm.v8_talk(mut vm: Vm, target: u64, a: u64, b: u64, c: u64, d: u64) -> u64 needs { Io } {
+    vm.node.v8.entered = true
+    vm.napi_talk(NONE, target, a, b, c, d)
+}
+
+/// Calls a C function whose result does not matter; an exception it leaves is thrown.
+pub fn Vm.v8_into(mut vm: Vm, target: u64, a: u64, b: u64, c: u64, d: u64) needs { Io } fails { Throw } {
+    let level = vm.v8_level_open()
+    let _ = vm.v8_talk(target, a, b, c, d)
+    let e = vm.v8_level_close(level)
+    if !(e is .Empty) { fail vm.throw_value(e) }
+}
+
+// ---------------------------------------------------------------- contexts
+
+/// The handle of a realm's context; it stays the same.
+pub fn Vm.v8_context_slot(mut vm: Vm, realm: u32) -> u64 needs { Io } {
+    for c in vm.node.v8.contexts { if c.realm == realm { return c.slot } }
+    let o = vm.alloc(Kind.RealmRef { id: realm }, .Null, CLASS_OBJECT)
+    // the global object keeps it
+    vm.push_prop(vm.realm_global(realm), Prop { key: .Sym(vm.node.v8.sym_context), value: .Obj(o), setter: NONE, flags: F_HIDDEN })
+    let i = vm.v8_cell_of(o).to_u64()
+    vm.node.v8.cells[i].flags |= VC_STATE
+    let slots = Native.calloc(1, 16 + 64 * 8)
+    poke64(vm.node.v8.cells[i].at + CELL_EMBEDDER, slots + 1)
+    let slot = Native.malloc(8)
+    poke64(slot, vm.node.v8.cells[i].at + 1)
+    vm.node.v8.contexts.push(V8Context { realm, slot, object: o })
+    slot
+}
+
+/// The realm of a Local<Context>.
+pub fn Vm.v8_realm_of(vm: Vm, slot: u64) -> u32 needs { Io } {
+    if vm.v8_value(slot) is .Obj(o) { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
+    vm.realm
+}
+
+/// Goes on in the context an API function was given; the server goes back.
+@inline
+pub fn Vm.v8_in(mut vm: Vm, slot: u64) needs { Io } {
+    if slot == peek64(vm.node.v8.isolate + ISO_CONTEXT) { return }
+    let r = vm.v8_realm_of(slot)
+    if r != vm.realm { vm.enter_realm(r) }
+}
+
+// ---------------------------------------------------------------- persistent handles
+
+/// The slot of a new strong handle to a word.
+pub fn Vm.v8_global_new(mut vm: Vm, w: u64) -> u64 needs { Io } {
+    if vm.node.v8.globals_free.len() == 0 {
+        let slab = Native.calloc(256, 16)
+        let first = vm.node.v8.globals.len()
+        for i in 0..256u64 {
+            poke32(slab + i * 16 + 12, (first + i).to_u32())
+            vm.node.v8.globals.push(V8Global { at: slab + i * 16, state: G_FREE, call: 0, param: 0, fields: false, owner: 0 })
+            vm.node.v8.globals_free.push((first + 255 - i).to_u32())
+        }
+    }
+    let i = (vm.node.v8.globals_free.try_pop() ?? 0).to_u64()
+    let at = vm.node.v8.globals[i].at
+    vm.node.v8.globals[i] = V8Global { at, state: G_STRONG, call: 0, param: 0, fields: false, owner: 0 }
+    poke64(at, w)
+    poke32(at + 8, 0)
+    let c = v8_cell_in(w)
+    if c != NONE { vm.node.v8.cells[c.to_u64()].flags |= VC_KEPT }
+    at
+}
+
+@inline
+priv fn v8_global_of(at: u64) -> u64 needs { std.Unsafe } { peek32(at + 12).to_u64() }
+
+pub fn Vm.v8_global_free(mut vm: Vm, at: u64) needs { Io } {
+    if at == 0 { return }
+    let i = v8_global_of(at)
+    if i >= vm.node.v8.globals.len() || vm.node.v8.globals[i].at != at || vm.node.v8.globals[i].state == G_FREE { return }
+    vm.node.v8.globals[i].state = G_FREE
+    poke64(at, 0)
+    vm.node.v8.globals_free.push(i.to_u32())
+}
+
+pub fn Vm.v8_global_weak(mut vm: Vm, at: u64, param: u64, call: u64, fields: bool, owner: u64) needs { Io } {
+    let i = v8_global_of(at)
+    vm.node.v8.globals[i].state = G_WEAK
+    vm.node.v8.globals[i].param = param
+    vm.node.v8.globals[i].call = call
+    vm.node.v8.globals[i].fields = fields
+    vm.node.v8.globals[i].owner = owner
+    // Internals: node state 2 is weak
+    poke8(at + 11, 2)
+}
+
+/// Makes a handle strong again; gives the parameter of its callback.
+pub fn Vm.v8_global_strong(mut vm: Vm, at: u64) -> u64 needs { Io } {
+    let i = v8_global_of(at)
+    let param = vm.node.v8.globals[i].param
+    if vm.node.v8.globals[i].state == G_WEAK { vm.node.v8.globals[i].state = G_STRONG }
+    vm.node.v8.globals[i].param = 0
+    poke8(at + 11, 1)
+    param
+}
+
+/// A handle was moved to another address: a phantom one is cleared there.
+pub fn Vm.v8_global_moved(mut vm: Vm, at: u64, owner: u64) needs { Io } {
+    let i = v8_global_of(at)
+    if vm.node.v8.globals[i].owner != 0 { vm.node.v8.globals[i].owner = owner }
+}
+
+// ---------------------------------------------------------------- collection
+
+pub fn Vm.v8_mark_roots(vm: Vm, mut work: Vec<Value>) needs { Io } {
+    let at = vm.node.v8.handles
+    let end = peek64(vm.node.v8.isolate + ISO_NEXT)
+    while at < end { let w = peek64(at); if w & 1 != 0 { work.push(vm.v8_word(w)) }; at += 8 }
+    for f in vm.node.v8.frames { for i in 0..f.words { if i != f.skip { let w = peek64(f.at + i * 8); if w & 1 != 0 { work.push(vm.v8_word(w)) } } } }
+    for g in vm.node.v8.globals { if g.state == G_STRONG { let w = peek64(g.at); if w & 1 != 0 { work.push(vm.v8_word(w)) } } }
+    for t in vm.node.v8.tries { work.push(t.exc); work.push(t.message) }
+    for p in vm.node.v8.pins { if peek32(p.word) == 0 { work.push(p.value) } }
+    for l in vm.node.v8.levels { work.push(l.exc) }
+    work.push(vm.node.v8.thrown)
+    for s in [vm.node.v8.sym_template, vm.node.v8.sym_fields, vm.node.v8.sym_context, vm.node.v8.sym_hash] { work.push(.Sym(s)) }
+    for (_, s) in vm.node.v8.api_privates.entries() { work.push(.Sym(s)) }
+    for (_, s) in vm.node.v8.api_symbols.entries() { work.push(.Sym(s)) }
+    vm.node.v8.more.mark_roots(mut work)
+}
+
+priv fn Vm.v8_lives(vm: Vm, v: Value) -> bool {
+    match v {
+        .Obj(o) => vm.objs[o.to_u64()].mark,
+        .Str(s) => vm.strs[s.to_u64()].mark || vm.strs[s.to_u64()].atom,
+        .Sym(s) => vm.syms[s.to_u64()].mark || vm.syms[s.to_u64()].registered != NONE,
+        _ => true,
+    }
+}
+
+priv fn Vm.v8_mark_cell(mut vm: Vm, w: u64) needs { Io } {
+    let c = v8_cell_in(w)
+    if c != NONE { vm.node.v8.cells[c.to_u64()].flags |= VC_MARK }
+}
+
+/// After marking: weak handles to dead values are due, and cells that nothing refers to go.
+pub fn Vm.v8_clear_dead(mut vm: Vm) needs { Io } {
+    for i in 0..vm.node.v8.globals.len() {
+        let g = vm.node.v8.globals[i]
+        if g.state != G_WEAK { continue }
+        let w = peek64(g.at)
+        if vm.v8_lives(vm.v8_word(w)) { continue }
+        let (a, b) = (0u64, 0u64)
+        let c = v8_cell_in(w)
+        if g.fields && c != NONE {
+            let cell = vm.node.v8.cells[c.to_u64()]
+            if cell.fields > 0 { a = peek64(cell.at + CELL_FIELDS) }
+            if cell.fields > 1 { b = peek64(cell.at + CELL_FIELDS + 8) }
+        }
+        poke64(g.at, 0)
+        if g.call == 0 {
+            if g.owner != 0 { poke64(g.owner, 0) }
+            vm.v8_global_free(g.at)
+        } else {
+            vm.node.v8.globals[i].state = G_DEAD
+            vm.node.v8.due.push(V8Due { global: i.to_u32(), call: g.call, param: g.param, a, b })
+        }
+    }
+    // which cells are in use
+    let at = vm.node.v8.handles
+    let end = peek64(vm.node.v8.isolate + ISO_NEXT)
+    while at < end { vm.v8_mark_cell(peek64(at)); at += 8 }
+    for k in 0..vm.node.v8.frames.len() {
+        let f = vm.node.v8.frames[k]
+        for i in 0..f.words { if i != f.skip { vm.v8_mark_cell(peek64(f.at + i * 8)) } }
+    }
+    for i in 0..vm.node.v8.globals.len() { let g = vm.node.v8.globals[i]; if g.state == G_STRONG || g.state == G_WEAK { vm.v8_mark_cell(peek64(g.at)) } }
+    let n = vm.node.v8.cells.len()
+    for i in 0..n {
+        let c = vm.node.v8.cells[i]
+        if c.flags & VC_STATE == 0 || !vm.v8_lives(c.value) { continue }
+        vm.node.v8.cells[i].flags |= VC_MARK
+        for k in 0..c.fields.to_u64() { vm.v8_mark_cell(peek64(c.at + CELL_FIELDS + k * 8)) }
+    }
+    for i in 0..n {
+        let c = vm.node.v8.cells[i]
+        if c.flags & VC_USED == 0 { continue }
+        if c.flags & (VC_MARK | VC_FIXED) != 0 { vm.node.v8.cells[i].flags = c.flags & ~VC_MARK; continue }
+        if c.flags & VC_STATE != 0 { vm.v8_state_dies(c) }
+        vm.v8_free_cell(i.to_u32())
+    }
+    // `young` and what the levels know of it, without the cells that went
+    let kept: u64 = 0
+    let level: u64 = 0
+    let count = vm.node.v8.young.len()
+    for i in 0..count {
+        while level < vm.node.v8.levels.len() && vm.node.v8.levels[level].young <= i { vm.node.v8.levels[level].young = kept; level += 1 }
+        let c = vm.node.v8.young[i]
+        if vm.node.v8.cells[c.to_u64()].flags & VC_USED != 0 { vm.node.v8.young[kept] = c; kept += 1 }
+    }
+    while level < vm.node.v8.levels.len() { vm.node.v8.levels[level].young = kept; level += 1 }
+    vm.node.v8.young.truncate(kept)
+    vm.v8_clear_templates()
+    vm.v8_clear_more()
+}
+
+/// A value with state in its cell is gone: the resource of a string, the embedder data of a context.
+priv fn Vm.v8_state_dies(mut vm: Vm, c: V8Cell) needs { Io } {
+    match c.value {
+        .Str(_) => {
+            let r = peek64(c.at + CELL_RESOURCE)
+            if r != 0 { vm.node.v8.due.push(V8Due { global: NONE, call: 0, param: r, a: 0, b: 0 }) }
+        },
+        .Obj(o) => {
+            for i in 0..vm.node.v8.contexts.len() {
+                if vm.node.v8.contexts[i].object != o { continue }
+                Native.free(peek64(c.at + CELL_EMBEDDER) - 1)
+                Native.free(vm.node.v8.contexts[i].slot)
+                let _ = try vm.node.v8.contexts.remove(i)
+                break
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Runs the weak callbacks that are due.
+pub fn Vm.v8_run_due(mut vm: Vm) needs { Io } {
+    if vm.node.v8.running_due { return }
+    vm.node.v8.running_due = true
+    vm.v8_collected()
+    while vm.node.v8.due.len() > 0 {
+        let now = std.mem.replace(mut vm.node.v8.due, [])
+        for d in now {
+            // a string resource: Dispose() is the seventh of its virtual methods
+            if d.global == NONE { let _ = try vm.v8_into(peek64(peek64(d.param) + 48), d.param, 0, 0, 0); continue }
+            let g = d.global.to_u64()
+            // the handle may have been given up in the meantime
+            if vm.node.v8.globals[g].state != G_DEAD { continue }
+            vm.v8_weak_call(d, true)
+        }
+        let later = std.mem.replace(mut vm.node.v8.second, [])
+        for d in later { vm.v8_weak_call(d, false) }
+    }
+    vm.node.v8.running_due = false
+}
+
+priv fn Vm.v8_weak_call(mut vm: Vm, d: V8Due, first: bool) needs { Io } {
+    // WeakCallbackInfo: isolate, parameter, where to put a second callback, two internal fields
+    let info = Native.calloc(6, 8)
+    poke64(info, vm.node.v8.isolate)
+    poke64(info + 8, d.param)
+    poke64(info + 16, info + 40)
+    poke64(info + 24, d.a)
+    poke64(info + 32, d.b)
+    let r = try vm.v8_into(d.call, info, 0, 0, 0)
+    if r is .Err(_) { vm.exc = .Undef }
+    let next = peek64(info + 40)
+    if first && next != 0 { vm.node.v8.second.push(V8Due { global: d.global, call: next, param: d.param, a: d.a, b: d.b }) }
+    Native.free(info)
+    if first && vm.node.v8.globals[d.global.to_u64()].state == G_DEAD { vm.v8_global_free(vm.node.v8.globals[d.global.to_u64()].at) }
+}
+
+// ---------------------------------------------------------------- interrupts
+
+/// Runs what RequestInterrupt() left, when the program comes to a place where that is safe.
+pub fn Vm.v8_interrupts(mut vm: Vm) needs { Io } {
+    let iso = vm.node.v8.isolate
+    if iso == 0 || peek64(iso + ISO_INTERRUPTS) == 0 { return }
+    let _ = Native.mutex_lock(iso + ISO_MUTEX)
+    let e = peek64(iso + ISO_INTERRUPTS)
+    poke64(iso + ISO_INTERRUPTS, 0)
+    let _ = Native.mutex_unlock(iso + ISO_MUTEX)
+    while e != 0 {
+        let _ = try vm.v8_into(peek64(e + 8), peek64(e + 16), peek64(e + 24), 0, 0)
+        let next = peek64(e)
+        Native.free(e)
+        e = next
+    }
+}

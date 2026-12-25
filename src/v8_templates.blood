@@ -1,0 +1,699 @@
+/// V8's C++ API: function and object templates, calls of C++ callbacks, native properties and interceptors.
+///
+/// A template is a Kind.External whose `elems` hold what it refers to; its numbers are in `vm.node.v8.templates`. The
+/// function it makes in a context is remembered there. An object made from a template knows its function template by a private
+/// property, for signatures and HasInstance. One with interceptors is a proxy whose traps are functions of ours.
+namespace bode
+
+/// The native id of functions that call C++, and of the seven traps of an object with interceptors.
+pub const N_V8_CALL: u32 = 3579
+pub const N_V8_TRAP: u32 = 3570
+
+@derive(Copy)
+pub struct V8Template {
+    object: u32
+    used: bool
+    callback: u64
+    length: i32
+    /// Internal fields of instances.
+    fields: u32
+    flags: u32
+    /// What calling an instance does.
+    call: u64
+    /// Copies of the handler configurations, or 0.
+    named: u64
+    indexed: u64
+}
+
+priv const TF_NO_PROTOTYPE: u32 = 1
+priv const TF_READ_ONLY_PROTOTYPE: u32 = 2
+priv const TF_THROWS: u32 = 4
+priv const TF_IMMUTABLE: u32 = 8
+priv const TF_CODE_LIKE: u32 = 16
+
+// Places in the `elems` of a template; groups of five for its properties follow.
+priv const TE_DATA: u64 = 0
+priv const TE_NAME: u64 = 1
+priv const TE_PROTOTYPE: u64 = 2
+priv const TE_INSTANCE: u64 = 3
+priv const TE_PARENT: u64 = 4
+priv const TE_SIGNATURE: u64 = 5
+priv const TE_PROVIDER: u64 = 6
+/// Of an object template: the function template it belongs to.
+priv const TE_MAKER: u64 = 7
+priv const TE_CALL_DATA: u64 = 8
+priv const TE_NAMED_DATA: u64 = 9
+priv const TE_INDEXED_DATA: u64 = 10
+priv const TE_PROPERTIES: u64 = 11
+
+// Kinds of properties: key, kind, value, second value, attributes.
+priv const TP_DATA: f64 = 0.0
+priv const TP_ACCESSOR: f64 = 1.0
+priv const TP_NATIVE: f64 = 2.0
+priv const TP_PRIVATE: f64 = 3.0
+
+/// The number of a handler configuration's fields, in words: getter, setter, query, deleter, enumerator, definer, descriptor, data, flags.
+priv const HANDLER_WORDS: u64 = 9
+priv const HF_NON_MASKING: u32 = 1
+priv const HF_ONLY_STRINGS: u32 = 2
+
+// Frames of callbacks, in words (v8-function-callback.h).
+priv const FI_NEW_TARGET: u64 = 0
+priv const FI_ARGC: u64 = 1
+priv const FI_KIND: u64 = 3
+priv const FI_ISOLATE: u64 = 6
+priv const FI_RESULT: u64 = 7
+priv const FI_CONTEXT: u64 = 8
+priv const FI_TARGET: u64 = 9
+priv const FI_RECEIVER: u64 = 10
+priv const FI_ARGS: u64 = 11
+
+priv const PI_KEY: u64 = 0
+priv const PI_KIND: u64 = 2
+priv const PI_ISOLATE: u64 = 5
+priv const PI_RESULT: u64 = 6
+priv const PI_INFO: u64 = 7
+priv const PI_HOLDER: u64 = 8
+priv const PI_THROW: u64 = 9
+priv const PI_VALUE: u64 = 10
+/// What the callback info refers to: a map, then the data.
+priv const PI_BLOCK: u64 = 11
+priv const PI_WORDS: u64 = 13
+
+// ---------------------------------------------------------------- making templates
+
+priv fn Vm.v8_template_new(mut vm: Vm, kind: u64) -> u32 {
+    let t: u32 = 0
+    let fresh = V8Template { object: NONE, used: true, callback: 0, length: 0, fields: 0, flags: 0, call: 0, named: 0, indexed: 0 }
+    if vm.node.v8.templates_free.try_pop() is .Some(i) { t = i; vm.node.v8.templates[i.to_u64()] = fresh } else { vm.node.v8.templates.push(fresh); t = (vm.node.v8.templates.len() - 1).to_u32() }
+    let o = vm.v8_data_new(kind, t.to_u64(), 0, Vec.filled(TE_PROPERTIES, Value.Undef))
+    vm.node.v8.templates[t.to_u64()].object = o
+    vm.handles.push(.Obj(o))
+    o
+}
+
+/// The template of a handle, by its object.
+priv fn Vm.v8_template(vm: Vm, slot: u64) -> u32 needs { Io } {
+    let v = vm.v8_value(slot)
+    let k = vm.v8_data_kind(v)
+    if k == VD_FUNCTION_TEMPLATE || k == VD_OBJECT_TEMPLATE { v.obj_id() } else { NONE }
+}
+
+@inline
+priv fn Vm.v8_number_of(vm: Vm, o: u32) -> u64 { vm.v8_data_ptr(o) }
+
+/// After marking: templates that are gone.
+pub fn Vm.v8_clear_templates(mut vm: Vm) needs { Native } {
+    for i in 0..vm.node.v8.templates.len() {
+        let t = vm.node.v8.templates[i]
+        if !t.used || vm.objs[t.object.to_u64()].mark { continue }
+        vm.node.v8.templates[i].used = false
+        Native.free(t.named)
+        Native.free(t.indexed)
+        vm.node.v8.templates_free.push(i.to_u32())
+        for c in vm.node.v8.contexts { if i < vm.objs[c.object.to_u64()].elems.len() { vm.objs[c.object.to_u64()].elems[i] = .Undef } }
+    }
+}
+
+priv fn Vm.v8_template_add(mut vm: Vm, o: u32, key: Value, kind: f64, a: Value, b: Value, attributes: u32) {
+    let oi = o.to_u64()
+    // the last one of a name counts
+    let i = TE_PROPERTIES
+    while i < vm.objs[oi].elems.len() {
+        if vm.strict_equals(vm.objs[oi].elems[i], key) { break }
+        i += 5
+    }
+    let group: [Value; 5] = [key, .Num(kind), a, b, .Num(attributes.to_f64())]
+    if i < vm.objs[oi].elems.len() { for k in 0..5u64 { vm.objs[oi].elems[i + k] = group[k] } } else { for g in group { vm.objs[oi].elems.push(g) } }
+}
+
+/// The object of the current context, which has the functions of templates by their number.
+priv fn Vm.v8_context_object(mut vm: Vm) -> u32 needs { Io } {
+    let slot = vm.v8_context_slot(vm.realm)
+    vm.v8_object(slot)
+}
+
+/// A value in a template: templates in it become functions and objects.
+priv fn Vm.v8_template_value(mut vm: Vm, v: Value, name: Value) -> Value needs { Io } fails { Throw } {
+    match vm.v8_data_kind(v) {
+        VD_FUNCTION_TEMPLATE => .Obj(vm.v8_template_function(v.obj_id(), name)?),
+        VD_OBJECT_TEMPLATE => vm.v8_instance(v.obj_id(), .Undef)?,
+        _ => v,
+    }
+}
+
+/// Gives an object the properties of a template.
+priv fn Vm.v8_template_apply(mut vm: Vm, o: u32, t: u32, natives_only: bool) needs { Io } fails { Throw } {
+    let i = TE_PROPERTIES
+    while i < vm.objs[t.to_u64()].elems.len() {
+        let e = vm.objs[t.to_u64()].elems.view_of()
+        let (name, kind, a, b, attributes) = (e[i], e[i + 1], e[i + 2], e[i + 3], e[i + 4])
+        i += 5
+        let .Num(k) = kind else { continue }
+        let .Num(at) = attributes else { continue }
+        if natives_only && k != TP_NATIVE { continue }
+        let key = vm.to_property_key(name)?
+        let flags = v8_flags(at.to_u32())
+        if k == TP_DATA || k == TP_PRIVATE {
+            let v = vm.v8_template_value(a, name)?
+            vm.put(o, key, v, if k == TP_PRIVATE { F_HIDDEN } else { flags })
+        } else if k == TP_ACCESSOR {
+            let g = vm.v8_template_value(a, .Undef)?
+            vm.handles.push(g)
+            let s = vm.v8_template_value(b, .Undef)?
+            vm.put_accessor(o, key, g, s, flags & ~F_WRITABLE)
+            vm.handles.truncate(vm.handles.len() - 1)
+        } else { vm.v8_put_native(o, key, a, flags) }
+    }
+}
+
+priv fn Vm.v8_put_native(mut vm: Vm, o: u32, key: PropKey, accessor: Value, flags: u8) {
+    let p = Prop { key, value: accessor, setter: NONE, flags: flags | F_ACCESSOR | F_NATIVE }
+    let i = vm.find_prop(o, key)
+    if i == NONE { vm.push_prop(o, p) } else { vm.replace_prop_at(o, i, p) }
+}
+
+/// The function of a function template in the current context. `name` is that of the property it is for.
+pub fn Vm.v8_template_function(mut vm: Vm, o: u32, name: Value) -> u32 needs { Io } fails { Throw } {
+    let t = vm.v8_number_of(o)
+    let c = vm.v8_context_object()
+    if vm.v8_elem(c, t) is .Obj(f) { return f }
+    let mark = vm.handles.len()
+    let tpl = vm.node.v8.templates[t]
+    let parent = vm.v8_elem(o, TE_PARENT)
+    let up = Value.Undef
+    if parent is .Obj(p) {
+        let f = vm.v8_template_function(p, .Undef)?
+        up = vm.own_data_at(f, .Atom(A_PROTOTYPE))
+        vm.handles.push(up)
+    }
+    let own = vm.v8_elem(o, TE_NAME)
+    let shown = if own is .Str(_) { own } else if name is .Str(_) { name } else { Value.Str(A_EMPTY) }
+    let f = vm.v8_new_function(o, tpl.flags & TF_THROWS == 0, tpl.length, shown)
+    vm.handles.push(.Obj(f))
+    while vm.objs[c.to_u64()].elems.len() <= t { vm.objs[c.to_u64()].elems.push(.Undef) }
+    vm.objs[c.to_u64()].elems[t] = .Obj(f)
+    if tpl.flags & (TF_NO_PROTOTYPE | TF_THROWS) == 0 {
+        let p = Value.Undef
+        if vm.v8_elem(o, TE_PROVIDER) is .Obj(provider) {
+            let pf = vm.v8_template_function(provider, .Undef)?
+            p = vm.own_data_at(pf, .Atom(A_PROTOTYPE))
+        }
+        if !(p is .Obj(_)) {
+            p = if vm.v8_elem(o, TE_PROTOTYPE) is .Obj(pt) { vm.v8_instance(pt, .Undef)? } else { Value.Obj(vm.new_object()) }
+            if up is .Obj(_) { let _ = vm.set_proto(p.obj_id(), up)? }
+            vm.put(p.obj_id(), .Atom(A_CONSTRUCTOR), .Obj(f), F_HIDDEN)
+        }
+        vm.push_prop(f, Prop { key: .Atom(A_PROTOTYPE), value: p, setter: NONE, flags: if tpl.flags & TF_READ_ONLY_PROTOTYPE != 0 { 0 } else { F_WRITABLE } })
+    }
+    vm.v8_template_apply(f, o, false)?
+    vm.handles.truncate(mark)
+    f
+}
+
+/// Native properties that instances have from the parents of their class.
+priv fn Vm.v8_apply_parents(mut vm: Vm, o: u32, maker: u32) needs { Io } fails { Throw } {
+    let .Obj(p) = vm.v8_elem(maker, TE_PARENT) else { return }
+    vm.v8_apply_parents(o, p)?
+    if vm.v8_elem(p, TE_INSTANCE) is .Obj(it) { vm.v8_template_apply(o, it, true)? }
+}
+
+/// An object from an object template, with prototype `proto`, or the one of its class when that is undefined.
+pub fn Vm.v8_instance(mut vm: Vm, o: u32, proto: Value) -> Value needs { Io } fails { Throw } {
+    let mark = vm.handles.len()
+    let t = vm.node.v8.templates[vm.v8_number_of(o)]
+    let maker = vm.v8_elem(o, TE_MAKER)
+    let p = proto
+    if p is .Undef {
+        p = vm.proto_of(I_OBJECT_PROTO)
+        if maker is .Obj(m) { let f = vm.v8_template_function(m, .Undef)?; if vm.own_data_at(f, .Atom(A_PROTOTYPE)) is .Obj(x) { p = .Obj(x) } }
+        vm.handles.push(p)
+    }
+    let made = if t.call != 0 { vm.alloc(Kind.Native { id: N_V8_CALL, realm: vm.realm, ctor: true, data: .Obj(o) }, p, CLASS_OBJECT) } else { vm.new_plain(p) }
+    vm.handles.push(.Obj(made))
+    if maker is .Obj(m) { vm.v8_apply_parents(made, m)? }
+    vm.v8_template_apply(made, o, false)?
+    if t.named != 0 || t.indexed != 0 { made = vm.v8_intercepted(made, o, t.call != 0); vm.handles.push(.Obj(made)) }
+    // what it was made from, last: the shape of its other properties stays that of ordinary objects
+    if maker is .Obj(_) { vm.push_prop(made, Prop { key: .Sym(vm.node.v8.sym_template), value: maker, setter: NONE, flags: F_HIDDEN }) }
+    if t.fields > 0 { let _ = vm.v8_give_fields(made, t.fields) }
+    vm.handles.truncate(mark)
+    .Obj(made)
+}
+
+/// Gives the global object of a new context what a template has.
+pub fn Vm.v8_apply_global(mut vm: Vm, g: u32, t: u32) needs { Io } fails { Throw } {
+    vm.v8_template_apply(g, t, false)?
+    let n = vm.node.v8.templates[vm.v8_number_of(t)].fields
+    if n > 0 { let _ = vm.v8_give_fields(g, n) }
+}
+
+/// The template of the instances of a function template, made when it is first asked for.
+priv fn Vm.v8_part(mut vm: Vm, o: u32, place: u64) -> u32 {
+    if vm.v8_elem(o, place) is .Obj(x) { return x }
+    let x = vm.v8_template_new(VD_OBJECT_TEMPLATE)
+    if place == TE_INSTANCE { vm.objs[x.to_u64()].elems[TE_MAKER] = .Obj(o) }
+    vm.objs[o.to_u64()].elems[place] = .Obj(x)
+    x
+}
+
+/// Whether an object was made from function template `t` or one that inherits from it.
+priv fn Vm.v8_made_from(vm: Vm, o: u32, t: u32) -> bool {
+    let cur = vm.own_data_at(o, .Sym(vm.node.v8.sym_template))
+    loop {
+        let .Obj(c) = cur else { return false }
+        if c == t { return true }
+        cur = vm.v8_elem(c, TE_PARENT)
+    }
+}
+
+// ---------------------------------------------------------------- calls
+
+/// What FunctionCallbackInfo::Data() gives: the data of the function in the frame.
+pub fn Vm.v8_callback_data(mut vm: Vm, slot: u64) -> u64 needs { Io } {
+    let o = vm.v8_object(slot)
+    if o == NONE { return vm.v8_local(.Undef) }
+    let v = vm.v8_elem(o, if vm.v8_data_kind(.Obj(o)) == VD_OBJECT_TEMPLATE { TE_CALL_DATA } else { TE_DATA })
+    vm.v8_local(v)
+}
+
+/// JavaScript calls a function of C++.
+pub fn Vm.v8_callback(mut vm: Vm, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let .Obj(d) = vm.native_data(f) else { return .Undef }
+    if vm.v8_data_kind(.Obj(d)) == VD_MICROTASK { vm.v8_into(vm.v8_data_ptr(d), vm.v8_data_a(d), 0, 0, 0)?; return .Undef }
+    if vm.node.v8.due.len() > 0 || vm.node.v8.more.collected > 0 { vm.v8_run_due() }
+    let making = !(nt is .Undef)
+    let kind = vm.v8_data_kind(.Obj(d))
+    let call = vm.v8_data_ptr(d)
+    let recv = this
+    if kind == VD_FUNCTION {
+        if making { let p = vm.get_prototype_from_ctor(nt, I_OBJECT_PROTO)?; recv = .Obj(vm.new_plain(p)) }
+    } else {
+        let t = vm.node.v8.templates[call]
+        call = if kind == VD_OBJECT_TEMPLATE { t.call } else { t.callback }
+        if making {
+            if kind == VD_OBJECT_TEMPLATE { recv = .Obj(f) } else {
+                let p = vm.get_prototype_from_ctor(nt, I_OBJECT_PROTO)?
+                if vm.v8_elem(d, TE_INSTANCE) is .Obj(it) { recv = vm.v8_instance(it, p)? } else {
+                    let o = vm.new_plain(p)
+                    recv = .Obj(o)
+                    vm.v8_apply_parents(o, d)?
+                    vm.push_prop(o, Prop { key: .Sym(vm.node.v8.sym_template), value: .Obj(d), setter: NONE, flags: F_HIDDEN })
+                }
+            }
+        }
+    }
+    if recv.is_nullish() { recv = .Obj(vm.global) } else if !(recv is .Obj(_)) { recv = .Obj(vm.to_object(recv)?) }
+    vm.handles.push(recv)
+    if kind == VD_FUNCTION_TEMPLATE && !making {
+        if vm.v8_elem(d, TE_SIGNATURE) is .Obj(s) { if vm.v8_elem(s, 0) is .Obj(class) { if !vm.v8_made_from(recv.obj_id(), class) { fail vm.throw_type("Illegal invocation") } } }
+    }
+    if call == 0 { return if making { recv } else { .Undef } }
+    let iso = vm.node.v8.isolate
+    let level = vm.v8_level_open()
+    let undefined = peek64(iso + ISO_ROOTS)
+    let at = vm.v8_frame(FI_ARGS + argc, FI_ARGC)
+    poke64(at + FI_NEW_TARGET * 8, if making { vm.v8_tag(nt) } else { undefined })
+    poke64(at + FI_ARGC * 8, argc)
+    poke64(at + FI_KIND * 8, (if making { 19u64 } else { 18u64 }) << 32)
+    poke64(at + FI_ISOLATE * 8, iso)
+    poke64(at + FI_RESULT * 8, undefined)
+    poke64(at + FI_CONTEXT * 8, peek64(peek64(iso + ISO_CONTEXT)))
+    poke64(at + FI_TARGET * 8, vm.v8_tag(.Obj(d)))
+    poke64(at + FI_RECEIVER * 8, vm.v8_tag(recv))
+    for i in 0..argc { poke64(at + (FI_ARGS + i) * 8, vm.v8_tag(vm.stack[base + i])) }
+    let _ = vm.v8_talk(call, at + FI_ARGC * 8, 0, 0, 0)
+    let r = vm.v8_word(peek64(at + FI_RESULT * 8))
+    let e = vm.v8_level_close(level)
+    if !(e is .Empty) { fail vm.throw_value(e) }
+    if making && !(r is .Obj(_)) { recv } else if r is .Empty { .Undef } else { r }
+}
+
+/// Calls a property callback. `value` is what a setter gets; `definition` an address for a definer, or 0. Gives what
+/// it returned in the register, and its return value.
+priv fn Vm.v8_property_call(mut vm: Vm, call: u64, key: Value, holder: u32, data: Value, value: Option<Value>, definition: u64, keyed: bool) -> (bool, Value) needs { Io } fails { Throw } {
+    let iso = vm.node.v8.isolate
+    let mark = vm.handles.len()
+    vm.handles.push(key)
+    let level = vm.v8_level_open()
+    let at = vm.v8_frame(PI_WORDS, PI_INFO)
+    let index = key is .Num(_)
+    poke64(at + PI_KEY * 8, vm.v8_tag(key))
+    poke64(at + PI_KIND * 8, (if index { 21u64 } else { 20u64 }) << 32)
+    poke64(at + PI_ISOLATE * 8, iso)
+    poke64(at + PI_RESULT * 8, peek64(iso + ISO_ROOTS))
+    poke64(at + PI_INFO * 8, at + PI_BLOCK * 8 + 1)
+    poke64(at + PI_HOLDER * 8, vm.v8_tag(.Obj(holder)))
+    poke64(at + PI_THROW * 8, 0)
+    poke64(at + (PI_BLOCK + 1) * 8, vm.v8_tag(data))
+    if value is .Some(v) { poke64(at + PI_VALUE * 8, vm.v8_tag(v)) }
+    // an index comes as a number
+    let name = if key is .Num(n) { n.to_u64() } else { at }
+    let r = if !keyed { vm.v8_talk(call, at, 0, 0, 0) }
+        else if definition != 0 { vm.v8_talk(call, name, definition, at, 0) }
+        else if value is .Some(_) { vm.v8_talk(call, name, at + PI_VALUE * 8, at, 0) }
+        else { vm.v8_talk(call, name, at, 0, 0) }
+    let out = vm.v8_word(peek64(at + PI_RESULT * 8))
+    let e = vm.v8_level_close(level)
+    vm.handles.truncate(mark)
+    if !(e is .Empty) { fail vm.throw_value(e) }
+    // Intercepted::kYes is 0
+    (r & 0xFF == 0, if out is .Empty { .Undef } else { out })
+}
+
+// ---------------------------------------------------------------- native properties
+
+/// SetNativeDataProperty and SetLazyDataProperty of objects.
+pub fn Vm.v8_native_property(mut vm: Vm, o: u32, key: PropKey, getter: u64, setter: u64, data: Value, attributes: u32, lazy: bool) -> bool {
+    let i = vm.find_prop(o, key)
+    if i != NONE && vm.objs[o.to_u64()].props[i.to_u64()].flags & F_CONFIGURABLE == 0 { return false }
+    if i == NONE && !vm.objs[o.to_u64()].extensible { return false }
+    let acc = vm.v8_data_new(VD_ACCESSOR, getter, setter, [data, .Bool(lazy)])
+    vm.v8_put_native(o, key, .Obj(acc), v8_flags(attributes))
+    true
+}
+
+/// Whether the getter of a descriptor is one of C++.
+@inline
+pub fn Vm.v8_is_native(vm: Vm, get: Value) -> bool { vm.v8_data_kind(get) == VD_ACCESSOR }
+
+/// The value of property `p` of `o`, whose getter is C++.
+pub fn Vm.v8_native_get(mut vm: Vm, o: u32, p: Prop) -> Value needs { Io } fails { Throw } {
+    let acc = p.value.obj_id()
+    let name = match p.key { .Atom(a) => Value.Str(a), .Sym(s) => Value.Sym(s), .Idx(i) => vm.key_to_value(.Idx(i)) }
+    let (_, v) = vm.v8_property_call(vm.v8_data_ptr(acc), name, o, vm.v8_elem(acc, 0), .None, 0, true)?
+    if vm.v8_elem(acc, 1) is .Bool(lazy) && lazy {
+        let i = vm.find_prop(o, p.key)
+        if i != NONE { vm.replace_prop_at(o, i, Prop { key: p.key, value: v, setter: NONE, flags: p.flags & F_DEFAULT }) }
+    }
+    v
+}
+
+/// Assigns to it.
+pub fn Vm.v8_native_set(mut vm: Vm, o: u32, key: PropKey, v: Value) -> bool needs { Io } fails { Throw } {
+    let i = vm.find_prop(o, key)
+    if i == NONE { return false }
+    let p = vm.objs[o.to_u64()].props[i.to_u64()]
+    if p.flags & F_WRITABLE == 0 { return false }
+    let acc = p.value.obj_id()
+    let setter = vm.v8_data_a(acc)
+    // without a setter it becomes an ordinary property
+    if setter == 0 { vm.replace_prop_at(o, i, Prop { key, value: v, setter: NONE, flags: p.flags & F_DEFAULT }); return true }
+    let name = match key { .Atom(a) => Value.Str(a), .Sym(s) => Value.Sym(s), .Idx(x) => vm.key_to_value(.Idx(x)) }
+    let _ = vm.v8_property_call(setter, name, o, vm.v8_elem(acc, 0), .Some(v), 0, true)?
+    true
+}
+
+/// It looks like a property with a value: the descriptor with that.
+pub fn Vm.v8_native_desc(mut vm: Vm, o: u32, key: PropKey) -> Option<Desc> needs { Io } fails { Throw } {
+    let i = vm.find_prop(o, key)
+    if i == NONE { return .None }
+    let p = vm.objs[o.to_u64()].props[i.to_u64()]
+    let v = vm.v8_native_get(o, p)?
+    .Some(data_desc(v, p.flags & F_DEFAULT))
+}
+
+// ---------------------------------------------------------------- interceptors
+
+/// Whether a proxy is one of the program, not an object with interceptors.
+pub fn Vm.v8_plain_proxy(vm: Vm, o: u32) -> bool {
+    if vm.node.v8.isolate == 0 { return true }
+    let .Proxy { handler, .. } = vm.objs[o.to_u64()].kind else { return true }
+    let .Obj(h) = handler else { return true }
+    vm.own_data_at(h, .Sym(vm.node.v8.sym_template)) is .Undef
+}
+
+priv const TRAPS: [str; 7] = ["get", "set", "has", "getOwnPropertyDescriptor", "defineProperty", "deleteProperty", "ownKeys"]
+
+/// The object that programs see for `real`, whose properties the interceptors of object template `t` come before.
+priv fn Vm.v8_intercepted(mut vm: Vm, real: u32, t: u32, callable: bool) -> u32 {
+    let h = vm.new_plain(.Null)
+    vm.handles.push(.Obj(h))
+    for i in 0..TRAPS.len() {
+        let f = vm.native_fn(TRAPS[i], 2, N_V8_TRAP + i.to_u32(), false)
+        let k = PropKey.Atom(vm.intern_str(TRAPS[i]))
+        vm.put(h, k, .Obj(f), F_HIDDEN)
+    }
+    vm.push_prop(h, Prop { key: .Sym(vm.node.v8.sym_template), value: .Obj(t), setter: NONE, flags: F_HIDDEN })
+    let o = vm.alloc(Kind.Proxy { target: .Obj(real), handler: .Obj(h), callable, ctor: callable }, .Null, CLASS_OBJECT)
+    // the traps find it by the handler
+    vm.push_prop(h, Prop { key: .Sym(vm.node.v8.sym_context), value: .Obj(o), setter: NONE, flags: F_HIDDEN })
+    vm.handles.truncate(vm.handles.len() - 1)
+    o
+}
+
+priv fn Vm.v8_key_value(mut vm: Vm, k: PropKey) -> Value { if k is .Idx(i) { .Num(i.to_f64()) } else { vm.key_to_value(k) } }
+
+/// Trap `id` of an object with interceptors.
+pub fn Vm.v8_trap(mut vm: Vm, id: u32, this: Value, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let .Obj(h) = this else { return .Undef }
+    let .Obj(t) = vm.own_data_at(h, .Sym(vm.node.v8.sym_template)) else { return .Undef }
+    let .Obj(outer) = vm.own_data_at(h, .Sym(vm.node.v8.sym_context)) else { return .Undef }
+    let .Obj(real) = vm.arg(base, argc, 0) else { return .Undef }
+    let tpl = vm.node.v8.templates[vm.v8_number_of(t)]
+    if id == 6 { return vm.v8_trap_keys(real, outer, t, tpl)? }
+    let key = vm.to_property_key(vm.arg(base, argc, 1))?
+    let index = key is .Idx(_)
+    let config = if index { tpl.indexed } else { tpl.named }
+    let data = vm.v8_elem(t, if index { TE_INDEXED_DATA } else { TE_NAMED_DATA })
+    let flags = if config == 0 { 0 } else { peek32(config + 64) }
+    if key is .Sym(_) && flags & HF_ONLY_STRINGS != 0 { config = 0 }
+    // non-masking interceptors only answer for what is not there
+    if config != 0 && flags & HF_NON_MASKING != 0 { if vm.has_property(real, key)? { config = 0 } }
+    let name = vm.v8_key_value(key)
+    let call = fn_word(config, match id { 0 => 0, 1 => 1, 2 => 2, 3 => 6, 4 => 5, _ => 3 })
+    match id {
+        0 => {
+            if call != 0 { let (yes, v) = vm.v8_property_call(call, name, outer, data, .None, 0, true)?; if yes { return v } }
+            vm.get_with(real, key, vm.arg(base, argc, 2))?
+        },
+        1 => {
+            let v = vm.arg(base, argc, 2)
+            if call != 0 { let (yes, _) = vm.v8_property_call(call, name, outer, data, .Some(v), 0, true)?; if yes { return .Bool(true) } }
+            let to = vm.arg(base, argc, 3)
+            .Bool(vm.set_with(real, key, v, if to is .Obj(x) && x == outer { Value.Obj(real) } else { to })?)
+        },
+        2 => {
+            if vm.v8_intercepts(config, name, outer, data)? is .Some(_) { return .Bool(true) }
+            .Bool(vm.has_property(real, key)?)
+        },
+        3 => {
+            if call != 0 { let (yes, v) = vm.v8_property_call(call, name, outer, data, .None, 0, true)?; if yes { return v } }
+            let d = vm.get_own_property(real, key)?
+            if vm.v8_intercepts(config, name, outer, data)? is .Some((attributes, value)) {
+                let v = value
+                if v is .Empty {
+                    v = .Undef
+                    let get = fn_word(config, 0)
+                    if get != 0 { let (yes, got) = vm.v8_property_call(get, name, outer, data, .None, 0, true)?; if yes { v = got } }
+                }
+                // a proxy may not claim more than its target has
+                d = .Some(data_desc(v, v8_flags(attributes) | (if d is .Some(x) && !x.configurable { 0 } else { F_CONFIGURABLE })))
+            }
+            let .Some(x) = d else { return .Undef }
+            vm.from_property_descriptor(x)?
+        },
+        4 => {
+            let d = vm.to_property_descriptor(vm.arg(base, argc, 2))?
+            if call != 0 {
+                let at = vm.v8_describe(d)
+                let r = try vm.v8_property_call(call, name, outer, data, .None, at, true)
+                Native.free(peek64(at))
+                Native.free(at)
+                let (yes, _) = r?
+                if yes { return .Bool(true) }
+            }
+            .Bool(vm.define_own(real, key, d)?)
+        },
+        _ => {
+            if call != 0 { let (yes, v) = vm.v8_property_call(call, name, outer, data, .None, 0, true)?; if yes { return .Bool(vm.to_boolean(v)) } }
+            .Bool(vm.delete_prop(real, key)?)
+        },
+    }
+}
+
+/// Word `i` of a handler configuration.
+priv fn fn_word(config: u64, i: u64) -> u64 needs { Io } { if config == 0 { 0 } else { peek64(config + i * 8) } }
+
+/// Whether interceptors have a property: its attributes, and its value when that was asked for.
+priv fn Vm.v8_intercepts(mut vm: Vm, config: u64, name: Value, outer: u32, data: Value) -> Option<(u32, Value)> needs { Io } fails { Throw } {
+    let (query, get) = (fn_word(config, 2), fn_word(config, 0))
+    if query != 0 {
+        let (yes, v) = vm.v8_property_call(query, name, outer, data, .None, 0, true)?
+        if !yes { return .None }
+        let n = if v is .Num(x) { to_uint32(x) } else { 0 }
+        // ABSENT
+        return if n & 64 != 0 { .None } else { .Some((n, .Empty)) }
+    }
+    if get != 0 {
+        let (yes, v) = vm.v8_property_call(get, name, outer, data, .None, 0, true)?
+        if yes { return .Some((0, v)) }
+    }
+    .None
+}
+
+/// A v8::PropertyDescriptor for a definer, whose handles last until the callback returns.
+priv fn Vm.v8_describe(mut vm: Vm, d: Desc) -> u64 needs { Io } {
+    let at = Native.calloc(1, 8)
+    let b = Native.calloc(1, 32)
+    poke64(at, b)
+    if d.has_value { poke64(b, vm.v8_local(d.value)) }
+    if d.has_get { poke64(b + 8, vm.v8_local(d.get)) }
+    if d.has_set { poke64(b + 16, vm.v8_local(d.set)) }
+    let f: u32 = 0
+    for (yes, bit) in [(d.enumerable, 1u32), (d.has_enumerable, 2u32), (d.configurable, 4u32), (d.has_configurable, 8u32), (d.writable, 16u32), (d.has_writable, 32u32)] { if yes { f |= bit } }
+    poke32(b + 24, f)
+    at
+}
+
+/// The names of the object, then those its enumerators give.
+priv fn Vm.v8_trap_keys(mut vm: Vm, real: u32, outer: u32, t: u32, tpl: V8Template) -> Value needs { Io } fails { Throw } {
+    let mark = vm.handles.len()
+    let seen: Set<PropKey> = Set.new()
+    let out: Vec<Value> = []
+    for k in vm.own_property_keys(real)? { seen.insert(k); let v = vm.key_to_value(k); vm.handles.push(v); out.push(v) }
+    for (config, place) in [(tpl.indexed, TE_INDEXED_DATA), (tpl.named, TE_NAMED_DATA)] {
+        let call = fn_word(config, 4)
+        if call == 0 { continue }
+        let (_, v) = vm.v8_property_call(call, .Undef, outer, vm.v8_elem(t, place), .None, 0, false)?
+        if !(v is .Obj(_)) { continue }
+        vm.handles.push(v)
+        for x in vm.list_from_array_like(v)? {
+            let k = vm.to_property_key(x)?
+            if seen.contains(k) { continue }
+            seen.insert(k)
+            let s = vm.key_to_value(k)
+            vm.handles.push(s)
+            out.push(s)
+        }
+    }
+    let r = vm.new_array(move out)
+    vm.handles.truncate(mark)
+    .Obj(r)
+}
+
+priv fn handler_copy(at: u64) -> u64 needs { Io } {
+    let b = Native.calloc(HANDLER_WORDS, 8)
+    for i in 0..HANDLER_WORDS { poke64(b + i * 8, peek64(at + i * 8)) }
+    b
+}
+
+// ---------------------------------------------------------------- the functions
+
+pub fn Vm.v8_templates(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        // (isolate, callback, data, signature, length, behavior, …), (isolate, callback, cache, data, signature, length, …)
+        V_FUNCTION_TEMPLATE_NEW | V_FUNCTION_TEMPLATE_NEW_WITH_CACHE | V_FUNCTION_TEMPLATE_NEW_WITH_C_FUNCTION_OVERLOADS => {
+            let o = vm.v8_template_new(VD_FUNCTION_TEMPLATE)
+            let t = vm.v8_number_of(o)
+            let more: u64 = if id == V_FUNCTION_TEMPLATE_NEW_WITH_CACHE { 1 } else { 0 }
+            vm.node.v8.templates[t].callback = a.at(1)
+            vm.node.v8.templates[t].length = a.int32(4 + more)
+            if more == 0 && a.uint32(5) == 0 { vm.node.v8.templates[t].flags = TF_THROWS }
+            vm.objs[o.to_u64()].elems[TE_DATA] = vm.v8_value(a.at(2 + more))
+            vm.objs[o.to_u64()].elems[TE_SIGNATURE] = vm.v8_value(a.at(3 + more))
+            vm.v8_local(.Obj(o))
+        },
+        V_FUNCTION_TEMPLATE_GET_FUNCTION => { vm.v8_in(a.at(1)); let f = vm.v8_template_function(vm.v8_template(a.at(0)), .Undef)?; vm.v8_local(.Obj(f)) },
+        V_FUNCTION_TEMPLATE_SET_CALL_HANDLER => {
+            let o = vm.v8_template(a.at(0))
+            vm.node.v8.templates[vm.v8_number_of(o)].callback = a.at(1)
+            vm.objs[o.to_u64()].elems[TE_DATA] = vm.v8_value(a.at(2))
+            0
+        },
+        V_FUNCTION_TEMPLATE_SET_CLASS_NAME => { let o = vm.v8_template(a.at(0)); vm.objs[o.to_u64()].elems[TE_NAME] = vm.v8_value(a.at(1)); 0 },
+        V_FUNCTION_TEMPLATE_SET_INTERFACE_NAME | V_FUNCTION_TEMPLATE_SET_EXCEPTION_CONTEXT | V_FUNCTION_TEMPLATE_SET_ACCEPT_ANY_RECEIVER | V_FUNCTION_TEMPLATE_SEAL_AND_PREPARE_FOR_PROMOTION_TO_READ_ONLY => 0,
+        V_FUNCTION_TEMPLATE_SET_LENGTH => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].length = a.int32(1); 0 },
+        V_FUNCTION_TEMPLATE_INHERIT => { let o = vm.v8_template(a.at(0)); vm.objs[o.to_u64()].elems[TE_PARENT] = vm.v8_value(a.at(1)); 0 },
+        V_FUNCTION_TEMPLATE_SET_PROTOTYPE_PROVIDER_TEMPLATE => { let o = vm.v8_template(a.at(0)); vm.objs[o.to_u64()].elems[TE_PROVIDER] = vm.v8_value(a.at(1)); 0 },
+        V_FUNCTION_TEMPLATE_INSTANCE_TEMPLATE => { let x = vm.v8_part(vm.v8_template(a.at(0)), TE_INSTANCE); vm.v8_local(.Obj(x)) },
+        V_FUNCTION_TEMPLATE_PROTOTYPE_TEMPLATE => { let x = vm.v8_part(vm.v8_template(a.at(0)), TE_PROTOTYPE); vm.v8_local(.Obj(x)) },
+        V_FUNCTION_TEMPLATE_READ_ONLY_PROTOTYPE => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].flags |= TF_READ_ONLY_PROTOTYPE; 0 },
+        V_FUNCTION_TEMPLATE_REMOVE_PROTOTYPE => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].flags |= TF_NO_PROTOTYPE | TF_THROWS; 0 },
+        V_FUNCTION_TEMPLATE_HAS_INSTANCE => { let o = vm.v8_object(a.at(1)); flag(o != NONE && vm.v8_made_from(o, vm.v8_template(a.at(0)))) },
+        V_FUNCTION_TEMPLATE_IS_LEAF_TEMPLATE_FOR_API_OBJECT => {
+            let o = vm.v8_object(a.at(1))
+            flag(o != NONE && vm.own_data_at(o, .Sym(vm.node.v8.sym_template)) is .Obj(t) && t == vm.v8_template(a.at(0)))
+        },
+        V_OBJECT_FIND_INSTANCE_IN_PROTOTYPE_CHAIN => {
+            let t = vm.v8_template(a.at(1))
+            let cur = vm.v8_value(a.at(0))
+            loop {
+                let .Obj(o) = cur else { return vm.v8_local(.Null) }
+                if vm.v8_made_from(o, t) { return vm.v8_local(cur) }
+                cur = vm.get_proto(o)?
+            }
+        },
+        V_SIGNATURE_NEW => { let o = vm.v8_data_new(VD_SIGNATURE, 0, 0, [vm.v8_value(a.at(1))]); vm.v8_local(.Obj(o)) },
+        V_OBJECT_TEMPLATE_NEW => {
+            let o = vm.v8_template_new(VD_OBJECT_TEMPLATE)
+            if a.at(1) != 0 { vm.objs[o.to_u64()].elems[TE_MAKER] = vm.v8_value(a.at(1)) }
+            vm.v8_local(.Obj(o))
+        },
+        V_OBJECT_TEMPLATE_NEW_INSTANCE => { vm.v8_in(a.at(1)); let v = vm.v8_instance(vm.v8_template(a.at(0)), .Undef)?; vm.v8_local(v) },
+        V_OBJECT_TEMPLATE_INTERNAL_FIELD_COUNT => vm.node.v8.templates[vm.v8_number_of(vm.v8_template(a.at(0)))].fields.to_u64(),
+        V_OBJECT_TEMPLATE_SET_INTERNAL_FIELD_COUNT => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].fields = std.num.max(a.int32(1), 0).to_u32(); 0 },
+        V_OBJECT_TEMPLATE_SET_CALL_AS_FUNCTION_HANDLER => {
+            let o = vm.v8_template(a.at(0))
+            vm.node.v8.templates[vm.v8_number_of(o)].call = a.at(1)
+            vm.objs[o.to_u64()].elems[TE_CALL_DATA] = vm.v8_value(a.at(2))
+            0
+        },
+        V_OBJECT_TEMPLATE_SET_HANDLER_NAMED | V_OBJECT_TEMPLATE_SET_HANDLER_INDEXED => {
+            let o = vm.v8_template(a.at(0))
+            let t = vm.v8_number_of(o)
+            let copy = handler_copy(a.at(1))
+            let named = id == V_OBJECT_TEMPLATE_SET_HANDLER_NAMED
+            if named { Native.free(vm.node.v8.templates[t].named); vm.node.v8.templates[t].named = copy } else { Native.free(vm.node.v8.templates[t].indexed); vm.node.v8.templates[t].indexed = copy }
+            vm.objs[o.to_u64()].elems[if named { TE_NAMED_DATA } else { TE_INDEXED_DATA }] = vm.v8_value(peek64(a.at(1) + 56))
+            0
+        },
+        V_OBJECT_TEMPLATE_IS_IMMUTABLE_PROTO => flag(vm.node.v8.templates[vm.v8_number_of(vm.v8_template(a.at(0)))].flags & TF_IMMUTABLE != 0),
+        V_OBJECT_TEMPLATE_SET_IMMUTABLE_PROTO => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].flags |= TF_IMMUTABLE; 0 },
+        V_OBJECT_TEMPLATE_IS_CODE_LIKE => flag(vm.node.v8.templates[vm.v8_number_of(vm.v8_template(a.at(0)))].flags & TF_CODE_LIKE != 0),
+        V_OBJECT_TEMPLATE_SET_CODE_LIKE => { let t = vm.v8_number_of(vm.v8_template(a.at(0))); vm.node.v8.templates[t].flags |= TF_CODE_LIKE; 0 },
+        V_OBJECT_TEMPLATE_SEAL_AND_PREPARE_FOR_PROMOTION_TO_READ_ONLY => 0,
+        // ---- properties of templates
+        V_TEMPLATE_SET => { vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_DATA, vm.v8_value(a.at(2)), .Undef, a.uint32(3)); 0 },
+        V_TEMPLATE_SET_PRIVATE => { vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_PRIVATE, vm.v8_value(a.at(2)), .Undef, 2); 0 },
+        V_TEMPLATE_SET_ACCESSOR_PROPERTY => { vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_ACCESSOR, vm.v8_value(a.at(2)), vm.v8_value(a.at(3)), a.uint32(4)); 0 },
+        // (name, getter, setter, data, attributes, …), (name, getter, data, attributes, …)
+        V_TEMPLATE_SET_NATIVE_DATA_PROPERTY => {
+            let acc = vm.v8_data_new(VD_ACCESSOR, a.at(2), a.at(3), [vm.v8_value(a.at(4)), .Bool(false)])
+            vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_NATIVE, .Obj(acc), .Undef, a.uint32(5))
+            0
+        },
+        V_TEMPLATE_SET_LAZY_DATA_PROPERTY => {
+            let acc = vm.v8_data_new(VD_ACCESSOR, a.at(2), 0, [vm.v8_value(a.at(3)), .Bool(true)])
+            vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_NATIVE, .Obj(acc), .Undef, a.uint32(4))
+            0
+        },
+        // (name, intrinsic, attributes)
+        V_TEMPLATE_SET_INTRINSIC_DATA_PROPERTY => {
+            let slot = match a.uint32(2) { 0 => I_ARRAY_VALUES, 1 => I_ARRAY_PROTO, 3 => I_ERROR_PROTO, 4 => I_ITERATOR_PROTO, _ => NONE.to_u64() }
+            if slot != NONE.to_u64() { vm.v8_template_add(vm.v8_template(a.at(0)), vm.v8_value(a.at(1)), TP_DATA, vm.proto_of(slot), .Undef, a.uint32(3)) }
+            0
+        },
+        // DictionaryTemplate::New(isolate, span of names), NewInstance(context, span of values)
+        V_DICTIONARY_TEMPLATE_NEW => {
+            let names: Vec<Value> = []
+            for i in 0..a.at(2) { names.push(.Str(vm.intern(units_at(peek64(a.at(1) + i * 16 + 8), peek64(a.at(1) + i * 16), TEXT_UTF8)))) }
+            let o = vm.v8_data_new(VD_DICTIONARY_TEMPLATE, 0, 0, move names)
+            vm.v8_local(.Obj(o))
+        },
+        V_DICTIONARY_TEMPLATE_NEW_INSTANCE => {
+            vm.v8_in(a.at(1))
+            let t = vm.v8_object(a.at(0))
+            let o = vm.new_object()
+            vm.handles.push(.Obj(o))
+            for i in 0..a.at(3) {
+                let slot = peek64(a.at(2) + i * 8)
+                if slot == 0 { continue }
+                let k = vm.to_property_key(vm.v8_elem(t, i))?
+                vm.put(o, k, vm.v8_value(slot), F_DEFAULT)
+            }
+            vm.v8_local(.Obj(o))
+        },
+        _ => 0,
+    }
+}
