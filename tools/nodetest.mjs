@@ -59,7 +59,7 @@ function collect() {
 
 /** Internals of Node that exist here under the same names. */
 const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants']);
-const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding']);
+const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding', 'internal/webidl', 'internal/crypto/keys', 'internal/crypto/util', 'internal/crypto/webidl', 'internal/crypto/x509']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));

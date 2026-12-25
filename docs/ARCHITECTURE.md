@@ -190,8 +190,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
   source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
-  `eventsource.js` and `websocket.js` sit on top. With no hash function in the build, integrity
-  metadata and `Sec-WebSocket-Accept` are not verified.
+  `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
+  verified with the hashes of `node:crypto`.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
@@ -200,8 +200,7 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   policies, `multi.js` broadcast and share, `classic.js` the bridge to classic streams. Library
   iterables are marked `kNormal`, so that they are not checked again. `lib/zlib/iter.js` drives the
   handles of `node:zlib`; `lib/internal/fs/iter.js` adds `pull()`, `pullSync()` and `writer()` to FileHandle.
-- `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
-  ERR_NO_CRYPTO, as in a Node built without OpenSSL.
+- `internal/globals.js` defines the globals, nearly all of them loaded on first use.
 ## Node's module loader
 
 In `lib/internal`, on top of the records above:
@@ -253,9 +252,69 @@ In `lib/internal`, on top of the records above:
   socket gives the handle back.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
-- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL.
+- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL: there is cryptography, but no TLS yet.
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
+
+## Cryptography
+
+**This is a new implementation that nobody has audited. It has been tested, which is not the same. Do not
+protect anything with it that matters.** There is no OpenSSL and no other C library in it: the common hash
+functions, PBKDF2 over them, scrypt, Argon2, X25519 and Ed25519 come from Blood's `std.crypto`, which calls
+itself unaudited too, and the rest is written here.
+`process.versions.openssl` names the version whose behaviour is followed, because that is how programs and
+Node's tests find out whether there is cryptography.
+
+| File | Contents |
+|---|---|
+| `src/crypto_hash.blood` | Hashes and extendable outputs behind one `Digest`, HMAC, PBKDF2, HKDF, KMAC, cSHAKE, KangarooTwelve |
+| `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
+| `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
+| `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
+| `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
+| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
+| `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
+| `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
+| `lib/internal/crypto/keys.js` | KeyObject and CryptoKey, which are handles on such records; key arguments |
+| `lib/internal/crypto/der.js`, `x509.js`, `pkcs12.js` | ASN.1, certificates, PKCS#12 |
+| `lib/internal/crypto/webidl.js`, `webkeys.js`, `webcrypto.js` | WebCrypto: algorithm dictionaries, what is done with each algorithm, the classes |
+
+- **There is no thread pool.** Asynchronous functions compute at once and deliver from the event loop, so
+  generating a large RSA key or a slow password hash holds up everything else.
+- **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
+  register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
+  Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
+  multiplication on all curves (complete or exception-free formulas, the same window method), private RSA
+  operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
+  ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
+  later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
+  all of them, or measured it, so a compiler may have made a branch of one.
+- **Not constant time**:
+  - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
+  - making keys: the search for RSA, DSA and Diffie-Hellman primes, with its sieve, its primality tests and
+    the divisions for the private exponent.
+  - how often ML-DSA starts a signature again, and the challenge polynomial of a discarded try. The
+    reference implementation shows the same.
+  - scrypt, Argon2d and the second half of Argon2id, which read memory at places that depend on the
+    password by design.
+  - everything done to keys in JavaScript: PEM, base64url, hex and DER, dropping leading zeros, checking a
+    JWK's `n` against `p * q` with BigInt, the key derivation of PKCS#12 files.
+  - the check of CBC padding in a decipher. As in Node, wrong padding is an error the caller can see: use an
+    authenticated mode.
+- **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
+  KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
+  overwritten; `--secure-heap` does nothing.
+- **Random numbers** come from `getrandom(2)`, without a generator of our own in between.
+- **Stricter than Node** where a check costs nothing: Ed25519 and Ed448 signatures whose key or R has small
+  order are refused (as WebCrypto asks), so are the point at infinity, a private EC key of 0, RSA keys whose
+  parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
+  finishing a ChaCha20-Poly1305 decipher that was given no tag.
+- **Missing**: curves with a cofactor or over binary fields, SM2, engines, FIPS mode (`setFips(true)` throws),
+  ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
+- To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
+  tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
+  most of the code in `lib/internal/crypto` that looks odd is there for one of those.
 
 ## Node modules: zlib, dgram, readline, repl
 
