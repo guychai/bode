@@ -90,6 +90,9 @@ pub struct FnState {
     is_arrow: bool
     kind: u8
     cur_pos: u32
+    /// Code length and position at the start of a statement whose first operation is reported there.
+    first_at: u32 = 4294967295
+    first_pos: u32 = 0
     /// Local holding the dispose scope of the innermost block with `using` declarations.
     dispose_slot: u32 = 4294967295
     /// Top-level script code: var/function declarations become global object properties.
@@ -914,6 +917,12 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
     if s == NONE { return }
     c.set_pos(s)
     let labels = std.mem.take(mut c.fns[c.f()].pending_labels)
+    let fi = c.f()
+    c.fns[fi].first_pos = c.fns[fi].cur_pos
+    c.fns[fi].first_at = match c.node(s) {
+        .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } => c.here(),
+        _ => NONE,
+    }
     match c.node(s) {
         .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
@@ -1580,6 +1589,12 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
     c.fns[c.fns.len() - 1].cur_pos = saved
 }
 
+/// A name that a statement begins with is reported at the statement, as V8 does.
+pub fn Compiler.at_statement(mut c: Compiler) {
+    let fi = c.fns.len() - 1
+    if c.fns[fi].first_at.to_u64() == c.fns[fi].code.len() { c.fns[fi].cur_pos = c.fns[fi].first_pos }
+}
+
 priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } {
     if c.compile_class_expr(e)? { return }
     match c.node(e) {
@@ -1592,6 +1607,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } 
         .This => { let _ = c.emit(Op.LoadThis) },
         .Ident(id) => {
             let nm = c.atom(id)
+            c.at_statement()
             c.emit_get_name(nm, false)
         },
         .Paren(inner) => c.compile_expr(inner)?,
@@ -1602,6 +1618,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } 
             let _ = c.emit(Op.Str(c.atom(cooked)))
             for i in 0..exprs.len {
                 c.compile_expr(c.item(exprs, i))?
+                c.set_pos(c.item(exprs, i))
                 let _ = c.emit(Op.ToStringOp)
                 let _ = c.emit(Op.Add)
                 let q = c.item(quasis, i + 1)
@@ -1767,6 +1784,7 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { Syntax
         match c.node(arg) {
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
+                c.at_member(obj)
                 let _ = c.emit(Op.DeleteProp(c.atom(name)))
             },
             .Index { obj, prop, .. } => {
@@ -1805,6 +1823,14 @@ priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { Syntax
     if op == OP_VOID { let _ = c.emit(Op.Undef) }
 }
 
+/// Goes to the position of `obj` when it is a property itself.
+priv fn Compiler.at_member(mut c: Compiler, obj: u32) {
+    match c.node(obj) {
+        .Member { .. } | .Index { .. } => c.set_pos(obj),
+        _ => {},
+    }
+}
+
 priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32) fails { SyntaxError } {
     if c.compile_class_update(op, prefix, arg)? { return }
     let step = if op == P_INC { Op.Inc } else { Op.Dec }
@@ -1816,6 +1842,7 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
         .Member { obj, name, .. } => {
             let a = c.atom(name)
             c.compile_expr(obj)?
+            c.at_member(obj)
             let _ = c.emit(Op.Dup)
             let _ = c.emit(Op.GetProp(a))
             let _ = c.emit(Op.ToNumeric)
@@ -1869,7 +1896,6 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
                 c.compile_expr(value)?
-                c.set_pos(t)
                 let _ = c.emit(Op.SetProp(c.atom(name)))
             },
             .Index { obj, prop, .. } => {
@@ -1880,7 +1906,6 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
             },
             .Array(_) | .Object(_) => {
                 c.compile_expr(value)?
-                if c.node(t) is .Array(_) { c.set_pos(value) }
                 c.compile_destructure(t, false)?
             },
             .Call { .. } => {
@@ -1900,8 +1925,11 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
         .Member { obj, name, .. } => {
             let a = c.atom(name)
             c.compile_expr(obj)?
+            let at = c.fns[c.fns.len() - 1].cur_pos
+            c.set_pos(obj)
             let _ = c.emit(Op.Dup)
             let _ = c.emit(Op.GetProp(a))
+            c.fns[c.fns.len() - 1].cur_pos = at
             if logical {
                 // [obj v]
                 let j = c.emit_logical_jump_keep2(op)
@@ -1995,10 +2023,7 @@ pub fn Compiler.compile_args_array(mut c: Compiler, args: List) fails { SyntaxEr
         let a = c.item(args, i)
         if c.node(a) is .Spread(inner) {
             c.compile_expr(inner)?
-            let at = c.fns[c.fns.len() - 1].cur_pos
-            c.set_pos(inner)
             let _ = c.emit(Op.ArraySpread)
-            c.fns[c.fns.len() - 1].cur_pos = at
         } else {
             c.compile_expr(a)?
             let _ = c.emit(Op.ArrayPush)
@@ -2043,10 +2068,12 @@ priv fn Compiler.compile_callee_at(mut c: Compiler, callee: u32) fails { SyntaxE
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
+            c.set_pos(cn)
             let _ = c.emit(Op.GetElemKeep)
             let _ = c.emit(Op.Swap)
         },
         .Ident(id) => {
+            c.at_statement()
             c.emit_name_callee(c.atom(id))
         },
         .OptChain(inner) => {
