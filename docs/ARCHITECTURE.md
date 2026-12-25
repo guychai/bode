@@ -163,7 +163,7 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
 
-## Node modules: zlib, dgram, readline
+## Node modules: zlib, dgram, readline, repl
 
 - **zlib**. `lib/zlib.js` holds the stream classes and one-shot helpers, `lib/internal/zlib_handle.js`
   the handles they drive (`init`, `write`, `writeSync`, `params`, `reset`, `close`), and
@@ -182,6 +182,21 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
   and the REPL extend it. `lib/internal/readline/keys.js` has the escape sequences both ways.
   `lib/internal/repl/history.js` keeps entries newest first; an entry of several lines is stored
   reversed and joined by `\r`, the format of Node's history file.
+- **repl**. `lib/repl.js` is the server; `lib/internal/repl/` has its parts. `cli.js` starts the prompt
+  of `bode` itself (`-i`, or no script and a terminal on standard input).
+  - `evaluate.js` compiles input. Whether more lines could complete it is the parser's answer
+    (`syntax_state` in `parser.blood`): the failing token is the end of the source, or the source ends
+    inside a template, comment or continued string.
+  - Input with `await` outside functions is not rewritten. `parse_with_await` parses it as a script in
+    which `await` is an operator, and the script's top-level function is compiled as an async one. Its
+    `let`, `const` and `class` names are then plain variables that exist from the start
+    (`GlobalDecls.is_repl`), so that a rejected `await` leaves them usable. It returns
+    `[value of the last expression]`, because a bare promise would be unwrapped.
+  - Errors thrown later by code from the prompt find their REPL through an `AsyncLocalStorage`.
+  - Completion works on tokens (`tokens.js`), follows properties one by one, and stops at getters and
+    proxies. There are no previews of results: they need evaluation free of side effects.
+- **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
+  is restored when the process exits.
 
 ## Testing
 
