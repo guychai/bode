@@ -22,7 +22,7 @@ Pre-alpha: do not run anything important on it.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl (Gregorian calendar only), sqlite, Web Storage, crypto and WebCrypto.
-- **Missing:** tls, https and http2, WebAssembly, Temporal, the inspector and profilers, wasi, native addons.
+- **Missing:** tls, https and http2, WebAssembly, Temporal, the inspector and profilers, wasi, native addons for the C++ API of V8.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
