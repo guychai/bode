@@ -20,7 +20,12 @@ pub struct Dest {
 }
 
 @derive(Copy)
-struct Sort { order: u32 = 0, cur: i32 = -1, addr: i32 = -1, done: i32 = 0, n_key: i32 = 0, open: i32 = -1, on: bool = false }
+struct Sort { order: u32 = 0, cur: i32 = -1, addr: i32 = -1, done: i32 = 0, n_key: i32 = 0, open: i32 = -1, on: bool = false, omit: bool = false }
+/// The key of the sorter that has the value of result column `i` already.
+fn Gen.sorted_col(g: Gen, sort: Sort, i: i32) -> i32 {
+    if sort.omit { for k in 0..sort.n_key { if g.a.item(sort.order, k.to_u64()).pos.to_i32() == i + 1 { return k } } }
+    -1
+}
 
 /// ORDER BY as the key of a sorter.
 pub fn Gen.sort_key(mut g: Gen, list: u32, extra: u64) -> KeyInfo {
@@ -95,7 +100,19 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         let k = g.key(move info)
         dist_open = g.op4(.OpenEphemeral, dist_cur, 0, 0, k)
     }
-    if !s.aggregate && s.group == 0 {
+    if s.win != 0 {
+        let ret = g.reg()
+        let row = g.label()
+        let brk = g.label()
+        let cont = g.label()
+        g.window_loop(sel, ret, row)?
+        g.goto(brk)
+        g.at(row)
+        g.inner_loop(sel, -1, mut sort, distinct, 0, dist_cur, mut dest, cont, brk)?
+        g.at(cont)
+        g.op(.Return, ret, 0, 0)
+        g.at(brk)
+    } else if !s.aggregate && s.group == 0 {
         let flags = (if distinct { W_WANT_DISTINCT } else { 0u32 }) | (if s.n_rows > 0 { W_USE_LIMIT } else { 0 })
         let w = g.where_begin(s.src, s.where_, order, s.cols, flags, s.n_rows - 1)?
         if sort.on && w.ordered >= g.a.len(order) {
@@ -159,7 +176,12 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
     else { regs = dest.first }
     if !sort.on { dest.first = regs; dest.n = n }
     if from >= 0 { for i in 0..n { g.op(.Column, from, i, regs + i) } }
-    else if dest.kind != .Exists { for i in 0..n { g.expr(g.a.item(s.cols, i.to_u64()).e, regs + i)? } }
+    else if dest.kind != .Exists {
+        sort.omit = sort.on && !distinct && dest.kind != .Eph && dest.kind != .Table
+        let at = regs
+        for i in 0..n { if g.sorted_col(sort, i) < 0 { g.expr(g.a.item(s.cols, i.to_u64()).e, at)?; at += 1 } }
+        if sort.omit { n = at - regs }
+    }
     if distinct {
         if mode == WD_ORDERED {
             // equal rows follow each other
@@ -191,7 +213,7 @@ fn Gen.inner_loop(mut g: Gen, sel: u32, from: i32, mut sort: Sort, distinct: boo
         for i in 0..sort.n_key {
             let it = g.a.item(sort.order, i.to_u64())
             let r = regs - sort.n_key + i
-            if it.pos > 0 && g.a.op(it.e) != .Collate && it.pos.to_i32() <= n && dest.kind != .Exists { g.op(.SCopy, regs + it.pos.to_i32() - 1, r, 0) } else { g.expr(it.e, r)? }
+            if !sort.omit && it.pos > 0 && g.a.op(it.e) != .Collate && it.pos.to_i32() <= n && dest.kind != .Exists { g.op(.SCopy, regs + it.pos.to_i32() - 1, r, 0) } else { g.expr(it.e, r)? }
         }
         if s.limit_reg != 0 { g.code[sort.open.to_u64()].p3 = if s.offset_reg != 0 { s.offset_reg.cast_signed() + 1 } else { s.limit_reg.cast_signed() } }
         g.op(.SorterInsert, sort.cur, regs - sort.n_key, sort.n_key + n)
@@ -266,7 +288,10 @@ fn Gen.sort_tail(mut g: Gen, sel: u32, sort: Sort, n: i32, mut dest: Dest) needs
     let regs = if dest.kind == .Mem { dest.reg } else if dest.first != 0 && dest.n == n { dest.first } else { g.regs(n) }
     dest.first = regs
     dest.n = n
-    if dest.kind != .Exists { for i in 0..n { g.op(.Column, sort.cur, sort.n_key + i, regs + i) } }
+    if dest.kind != .Exists {
+        let at = sort.n_key
+        for i in 0..n { let k = g.sorted_col(sort, i); if k >= 0 { g.op(.Column, sort.cur, k, regs + i) } else { g.op(.Column, sort.cur, at, regs + i); at += 1 } }
+    }
     g.emit(mut dest, regs, n, brk)?
     if s.limit_reg != 0 { g.op(.DecrJumpZero, s.limit_reg.cast_signed(), brk, 0) }
     g.at(cont)
@@ -284,7 +309,7 @@ fn Gen.from_subqueries(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
         let it = g.a.srcs[src].items[i]
         if it.sel == 0 { continue }
         let name = g.src_name(it)
-        if name == "" { let no = g.next_sub(); name = "(subquery-$no)"; g.a.srcs[src].items[i].label_no = no } else if it.alias == 0 && it.cte == 0 && it.name != 0 { }
+        if name == "" { let no = g.a.sels[it.sel.to_u64()].no; name = "(subquery-$no)"; g.a.srcs[src].items[i].label_no = no } else if it.alias == 0 && it.cte == 0 && it.name != 0 { }
         let next_fixed = n > 1 && (g.a.srcs[src].items[1].jt & (JT_CROSS | JT_LEFT)) != 0 && (g.a.srcs[src].items[1].jt & JT_RIGHT) == 0
         let one = i == 0 && (n == 1 || next_fixed) && (it.jt & JT_LTORJ) == 0 && !g.materialized(it)
         let est = g.a.sels[it.sel.to_u64()]
