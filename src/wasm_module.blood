@@ -1,0 +1,585 @@
+/// Decodes a WebAssembly module: everything but the bodies of its functions, which
+/// wasm_compile.blood checks and translates.
+namespace bode
+
+// Kinds of imports and exports.
+pub const WK_FUNC: u8 = 0
+pub const WK_TABLE: u8 = 1
+pub const WK_MEMORY: u8 = 2
+pub const WK_GLOBAL: u8 = 3
+pub const WK_TAG: u8 = 4
+
+/// Size limits: of tables in elements, of memories in pages.
+@derive(Copy)
+pub struct WasmLimits { min: u64, max: u64, has_max: bool, shared: bool, addr64: bool }
+
+/// An expression evaluated when the module is instantiated. `kind`: 0 the value (bits, high),
+/// 1 the function `bits`, 2 the global `bits`, 3 the code `m.exprs[bits]`, which has to run.
+@derive(Copy)
+pub struct WasmConst { kind: u8, bits: u64, high: u64 }
+
+/// `at` and `len` are places of names in the module's bytes; `index` is the place among its kind.
+@derive(Copy)
+pub struct WasmImport { mod_at: u64, mod_len: u64, name_at: u64, name_len: u64, kind: u8, index: u32 }
+@derive(Copy)
+pub struct WasmExport { name_at: u64, name_len: u64, kind: u8, index: u32 }
+@derive(Copy)
+pub struct WasmTableType { ty: u32, limits: WasmLimits, init: WasmConst, has_init: bool }
+@derive(Copy)
+pub struct WasmGlobalType { ty: u32, mutable: bool, shared: bool, init: WasmConst }
+/// `mode`: 0 active, 1 passive, 2 declarative.
+pub struct WasmElem { mode: u8, table: u32, offset: WasmConst, ty: u32, items: Vec<WasmConst> }
+@derive(Copy)
+pub struct WasmData { active: bool, memory: u32, offset: WasmConst, at: u64, len: u64 }
+@derive(Copy)
+pub struct WasmCustom { name_at: u64, name_len: u64, at: u64, len: u64 }
+/// Where the body of a function is.
+@derive(Copy)
+pub struct WasmBody { at: u64, end: u64 }
+
+pub struct WasmModule {
+    bytes: Vec<u8>
+    /// The module's types, as numbers in `WasmStore.types`.
+    types: Vec<u32>
+    imports: Vec<WasmImport>
+    exports: Vec<WasmExport>
+    /// The type of each function, imported ones first; so for the other kinds.
+    funcs: Vec<u32>
+    tables: Vec<WasmTableType>
+    memories: Vec<WasmLimits>
+    globals: Vec<WasmGlobalType>
+    tags: Vec<u32>
+    imported_funcs: u32
+    imported_tables: u32
+    imported_memories: u32
+    imported_globals: u32
+    imported_tags: u32
+    start: u32
+    elems: Vec<WasmElem>
+    datas: Vec<WasmData>
+    /// The count in the data count section, or NONE.
+    data_count: u32
+    customs: Vec<WasmCustom>
+    bodies: Vec<WasmBody>
+    exprs: Vec<Vec<u64>>
+    /// Functions that `ref.func` in a body may name.
+    declared: Vec<bool>
+    /// The translated functions, the address where each starts (0: not translated yet), and whether
+    /// the bodies were checked.
+    code: Vec<Vec<u64>>
+    entry: Vec<u64>
+    /// JavaScript string functions and constants that need no import (compile options).
+    builtins: WasmBuiltins
+    /// Function names from the name section: index, place, length; read when first wanted.
+    names: Vec<(u32, u64, u64)>
+    named: bool
+    /// The JavaScript object that keeps this module alive.
+    handle: u32
+}
+
+pub struct WasmBuiltins { js_string: bool = false, constants: Vec<u8> = [], has_constants: bool = false }
+
+pub fn wasm_module_new() -> WasmModule {
+    WasmModule {
+        bytes: [], types: [], imports: [], exports: [], funcs: [], tables: [], memories: [], globals: [], tags: [],
+        imported_funcs: 0, imported_tables: 0, imported_memories: 0, imported_globals: 0, imported_tags: 0, start: NONE, elems: [], datas: [],
+        data_count: NONE, customs: [], bodies: [], exprs: [], declared: [], code: [], entry: [], builtins: WasmBuiltins {}, names: [], named: false, handle: NONE,
+    }
+}
+
+priv fn section_name(id: u8) -> str {
+    match id {
+        1 => "Type", 2 => "Import", 3 => "Function", 4 => "Table", 5 => "Memory", 6 => "Global", 7 => "Export", 8 => "Start", 9 => "Element",
+        10 => "Code", 11 => "Data", 12 => "DataCount", 13 => "Tag", _ => "Custom",
+    }
+}
+
+/// The place of a section in the prescribed order.
+priv fn section_rank(id: u8) -> u32 {
+    match id { 13 => 11, 6 => 12, 7 => 14, 8 => 16, 9 => 18, 12 => 19, 10 => 20, 11 => 21, _ => id.to_u32() * 2 }
+}
+
+pub fn kind_name(kind: u8) -> str {
+    match kind { WK_FUNC => "function", WK_TABLE => "table", WK_MEMORY => "memory", WK_GLOBAL => "global", _ => "tag" }
+}
+
+priv fn WasmReader.count(mut r: WasmReader, what: str, max: u32) -> u32 fails { WasmErr } {
+    let at = r.at
+    let n = r.u32("$what count")?
+    if n > max { fail wasm_err(at, "$what count of $n exceeds internal limit of $max") }
+    n
+}
+
+/// A heap type. `types` are those known so far, `ahead` how many of the group being read follow.
+pub fn WasmReader.heap_type(mut r: WasmReader, types: Vec<u32>, ahead: u32) -> u32 fails { WasmErr } {
+    let at = r.at
+    let v = r.i33("heap type")?
+    if v >= 0 {
+        let i = v.to_u64()
+        if i < types.len() { return types[i] }
+        if i < types.len() + ahead.to_u64() { return in_group((i - types.len()).to_u32()) }
+        fail wasm_err(at, "Type index $i is out of bounds")
+    }
+    match v {
+        -16 => HT_FUNC, -17 => HT_EXTERN, -18 => HT_ANY, -19 => HT_EQ, -20 => HT_I31, -21 => HT_STRUCT, -22 => HT_ARRAY, -23 => HT_EXN,
+        -15 => HT_NONE, -14 => HT_NOEXTERN, -13 => HT_NOFUNC, -12 => HT_NOEXN,
+        _ => fail wasm_err(at, "Unknown heap type $v"),
+    }
+}
+
+pub fn WasmReader.val_type(mut r: WasmReader, types: Vec<u32>, ahead: u32) -> u32 fails { WasmErr } {
+    let at = r.at
+    let b = r.u8("value type opcode")?
+    match b {
+        0x7F => WT_I32, 0x7E => WT_I64, 0x7D => WT_F32, 0x7C => WT_F64, 0x7B => WT_V128,
+        0x63 => wt_ref(r.heap_type(types, ahead)?, true),
+        0x64 => wt_ref(r.heap_type(types, ahead)?, false),
+        x if x >= 0x69 && x <= 0x74 => { r.at = at; wt_ref(r.heap_type(types, ahead)?, true) },
+        _ => fail wasm_err(at, "invalid value type 0x${hex_byte(b)}"),
+    }
+}
+
+priv fn WasmReader.ref_type(mut r: WasmReader, types: Vec<u32>) -> u32 fails { WasmErr } {
+    let at = r.at
+    let t = r.val_type(types, 0)?
+    if !wt_is_ref(t) { fail wasm_err(at, "Unexpected type ${wt_name(types, t)}") }
+    t
+}
+
+priv fn WasmReader.flag(mut r: WasmReader, what: str) -> bool fails { WasmErr } {
+    let at = r.at
+    let b = r.u8(what)?
+    if b > 1 { fail wasm_err(at, "invalid $what bit: 0x${hex_byte(b)} (expected 0 or 1)") }
+    b == 1
+}
+
+priv fn WasmReader.limits(mut r: WasmReader, table: bool) -> WasmLimits fails { WasmErr } {
+    let at = r.at
+    let flags = r.u8("flags")?
+    let what = if table { "table" } else { "memory" }
+    if flags > 7 || flags & 2 != 0 && table { fail wasm_err(at, "invalid $what limits flags 0x${hex_byte(flags)}") }
+    let l = WasmLimits { min: 0, max: 0, has_max: flags & 1 != 0, shared: flags & 2 != 0, addr64: flags & 4 != 0 }
+    if l.shared && !l.has_max { fail wasm_err(at, "shared memory must have a maximum defined") }
+    // V8 allows 65536 pages of 64 KiB, and 2^18 pages in 64-bit memories; the format up to 2^48
+    let top: u64 = if table { 10000000 } else if l.addr64 { 0x1000000000000 } else { 65536 }
+    let unit = if table { "elements" } else { "pages" }
+    let p = r.at
+    l.min = if l.addr64 { r.u64("initial size")? } else { r.u32("initial size")?.to_u64() }
+    if l.min > top { fail wasm_err(p, "initial $what size (${l.min} $unit) is larger than implementation limit ($top $unit)") }
+    if l.has_max {
+        let q = r.at
+        l.max = if l.addr64 { r.u64("maximum size")? } else { r.u32("maximum size")?.to_u64() }
+        if !table && l.max > top { fail wasm_err(q, "maximum memory size (${l.max} pages) is larger than implementation limit ($top pages)") }
+        if l.max < l.min { fail wasm_err(q, "maximum $what $unit (${l.max}) is lower than the initial (${l.min} $unit)") }
+    }
+    l
+}
+
+/// One type of a group, `rel` of `n`.
+priv fn WasmReader.sub_type(mut r: WasmReader, types: Vec<WasmType>, known: Vec<u32>, group: Vec<WasmType>, n: u32) -> WasmType fails { WasmErr } {
+    let from = r.at
+    let form = r.u8("type kind")?
+    let t = WasmType { kind: 0, params: [], results: [], mutable: [], parent: NONE, is_final: true, depth: 0, in_slots: 0, out_slots: 0, at: [] }
+    if form == 0x50 || form == 0x4F {
+        t.is_final = form == 0x4F
+        let at = r.at
+        let supers = r.u32("supertype count")?
+        if supers > 1 { fail wasm_err(at, "supertype count of $supers exceeds internal limit of 1") }
+        if supers == 1 {
+            let p = r.at
+            let i = r.u32("supertype")?.to_u64()
+            let mine = known.len() + group.len()
+            if i >= mine { fail wasm_err(p, "type $mine: invalid supertype $i") }
+            t.parent = if i < known.len() { known[i] } else { in_group((i - known.len()).to_u32()) }
+        }
+        form = r.u8("type kind")?
+    }
+    match form {
+        0x60 => {
+            t.kind = CK_FUNC
+            for _ in 0..r.count("param", 1000)? { t.params.push(r.val_type(known, n)?) }
+            for _ in 0..r.count("return", 1000)? { t.results.push(r.val_type(known, n)?) }
+        },
+        0x5F | 0x5E => {
+            t.kind = if form == 0x5F { CK_STRUCT } else { CK_ARRAY }
+            let fields = if form == 0x5F { r.count("field", 10000)? } else { 1u32 }
+            for _ in 0..fields {
+                let b = r.peek()
+                let ty = if b == 0x78 || b == 0x77 { r.at += 1; if b == 0x78 { WT_I8 } else { WT_I16 } } else { r.val_type(known, n)? }
+                t.params.push(ty)
+                t.mutable.push(r.flag("mutability")?)
+            }
+        },
+        _ => fail wasm_err(from, "unknown type form: ${form}, expected 0x60, 0x5f, or 0x5e"),
+    }
+    let _ = types
+    t
+}
+
+priv fn WasmStore.read_types(mut s: WasmStore, mut m: WasmModule, mut r: WasmReader) fails { WasmErr } {
+    let n = r.count("types", 1000000)?
+    let i: u32 = 0
+    while i < n {
+        let from = r.at
+        let size: u32 = 1
+        if r.peek() == 0x4E {
+            r.at += 1
+            size = r.count("recursive group size", 1000000)?
+        }
+        let group: Vec<WasmType> = []
+        for _ in 0..size { let t = r.sub_type(s.types, m.types, group, size)?; group.push(t) }
+        let first = s.intern_group(move group)
+        for k in 0..size { m.types.push(first + k) }
+        for k in 0..size {
+            let me = (first + k).to_u64()
+            let p = s.types[me].parent
+            if p == NONE { continue }
+            let i = m.types.len() - (size - k).to_u64()
+            let sup = m.type_index(p)
+            if s.types[p.to_u64()].is_final { fail wasm_err(from, "type $i extends final type $sup") }
+            if s.types[me].depth > 63 { fail wasm_err(from, "type $i: subtyping depth is greater than allowed") }
+            if !type_matches(s.types, s.types[me], s.types[p.to_u64()]) { fail wasm_err(from, "type $i has invalid explicit supertype $sup") }
+        }
+        i += 1
+    }
+}
+
+/// The module's own number of a type.
+pub fn WasmModule.type_index(m: WasmModule, t: u32) -> u32 {
+    for i in 0..m.types.len() { if m.types[i] == t { return i.to_u32() } }
+    0
+}
+
+priv fn WasmModule.func_type_at(m: WasmModule, types: Vec<WasmType>, mut r: WasmReader, what: str) -> u32 fails { WasmErr } {
+    let at = r.at
+    let i = r.u32(what)?.to_u64()
+    if i >= m.types.len() { fail wasm_err(at, "no signature at index $i (${m.types.len()} types)") }
+    if types[m.types[i].to_u64()].kind != CK_FUNC { fail wasm_err(at, "no signature at index $i (${m.types.len()} types)") }
+    m.types[i]
+}
+
+priv fn WasmModule.tag_type(m: WasmModule, types: Vec<WasmType>, mut r: WasmReader) -> u32 fails { WasmErr } {
+    let at = r.at
+    let attribute = r.u8("exception attribute")?
+    if attribute != 0 { fail wasm_err(at, "exception attribute $attribute not supported") }
+    let p = r.at
+    let t = m.func_type_at(types, mut r, "tag signature index")?
+    if types[t.to_u64()].results.len() != 0 { fail wasm_err(p, "tag signature ${m.type_index(t)} has non-void return") }
+    t
+}
+
+priv fn no_const() -> WasmConst { WasmConst { kind: 0, bits: 0, high: 0 } }
+
+priv fn WasmStore.read_import(mut s: WasmStore, mut m: WasmModule, mut r: WasmReader) fails { WasmErr } {
+    let (mod_at, mod_len) = r.name("module name")?
+    let (name_at, name_len) = r.name("field name")?
+    let at = r.at
+    let kind = r.u8("kind")?
+    let index: u32 = 0
+    match kind {
+        WK_FUNC => {
+            index = m.funcs.len().to_u32()
+            m.funcs.push(m.func_type_at(s.types, mut r, "signature index")?)
+            m.imported_funcs += 1
+        },
+        WK_TABLE => {
+            index = m.tables.len().to_u32()
+            let ty = r.ref_type(m.types)?
+            m.tables.push(WasmTableType { ty, limits: r.limits(true)?, init: no_const(), has_init: false })
+            m.imported_tables += 1
+        },
+        WK_MEMORY => {
+            index = m.memories.len().to_u32()
+            m.memories.push(r.limits(false)?)
+            m.imported_memories += 1
+        },
+        WK_GLOBAL => {
+            index = m.globals.len().to_u32()
+            let ty = r.val_type(m.types, 0)?
+            m.globals.push(WasmGlobalType { ty, mutable: r.flag("mutability")?, shared: false, init: no_const() })
+            m.imported_globals += 1
+        },
+        WK_TAG => {
+            index = m.tags.len().to_u32()
+            m.tags.push(m.tag_type(s.types, mut r)?)
+            m.imported_tags += 1
+        },
+        _ => fail wasm_err(at, "unknown import desc 0x${hex_byte(kind)}"),
+    }
+    m.imports.push(WasmImport { mod_at, mod_len, name_at, name_len, kind, index })
+}
+
+/// A constant expression of type `ty`, up to and with its `end`.
+priv fn WasmStore.const_expr(s: WasmStore, mut m: WasmModule, mut r: WasmReader, ty: u32) -> WasmConst fails { WasmErr } {
+    // the frequent forms, one instruction and `end`
+    let from = r.at
+    let op = r.peek()
+    let c = no_const()
+    let known = false
+    match op {
+        0x41 => { r.at += 1; c.bits = r.i32("immediate")?.to_u32().to_u64(); known = ty == WT_I32 },
+        0x42 => { r.at += 1; c.bits = r.i64("immediate")?.to_u64(); known = ty == WT_I64 },
+        0x43 => { r.at += 1; c.bits = r.fixed(4, "immediate")?; known = ty == WT_F32 },
+        0x44 => { r.at += 1; c.bits = r.fixed(8, "immediate")?; known = ty == WT_F64 },
+        0xD2 => {
+            r.at += 1
+            c.kind = 1
+            c.bits = r.u32("function index")?.to_u64()
+            known = c.bits < m.funcs.len() && wt_sub(s.types, wt_ref(m.funcs[c.bits], false), ty)
+        },
+        _ => {},
+    }
+    if known && r.peek() == 0x0B && r.more() {
+        r.at += 1
+        if c.kind == 1 { m.declare(c.bits) }
+        return c
+    }
+    r.at = from
+    let code = wasm_compile_const(s.types, mut m, mut r, ty)?
+    m.exprs.push(move code)
+    WasmConst { kind: 3, bits: m.exprs.len() - 1, high: 0 }
+}
+
+pub fn WasmModule.declare(mut m: WasmModule, f: u64) {
+    while m.declared.len() <= f { m.declared.push(false) }
+    m.declared[f] = true
+}
+
+pub fn WasmModule.is_declared(m: WasmModule, f: u64) -> bool { f < m.declared.len() && m.declared[f] }
+
+/// The size of what is addressed, as V8 names it in errors, for the type of an offset.
+priv fn addr_type(l: WasmLimits) -> u32 { if l.addr64 { WT_I64 } else { WT_I32 } }
+
+priv fn WasmModule.func_at(m: WasmModule, mut r: WasmReader) -> u64 fails { WasmErr } {
+    let at = r.at
+    let f = r.u32("item index")?.to_u64()
+    if f >= m.funcs.len() { fail wasm_err(at, "item index $f out of bounds (${m.funcs.len()} entries)") }
+    f
+}
+
+priv fn WasmStore.read_elem(mut s: WasmStore, mut m: WasmModule, mut r: WasmReader) fails { WasmErr } {
+    let from = r.at
+    let flags = r.u32("flag")?
+    if flags > 7 { fail wasm_err(from, "illegal flag value $flags") }
+    let e = WasmElem { mode: 0, table: 0, offset: no_const(), ty: WT_REF | HT_FUNC, items: [] }
+    if flags & 1 != 0 { e.mode = if flags & 2 != 0 { 2 } else { 1 } }
+    if e.mode == 0 {
+        let at = r.at
+        if flags & 2 != 0 { e.table = r.u32("table index")? }
+        if e.table.to_u64() >= m.tables.len() { fail wasm_err(at, "out of bounds table index ${e.table}") }
+        e.offset = s.const_expr(mut m, mut r, addr_type(m.tables[e.table.to_u64()].limits))?
+    }
+    let exprs = flags & 4 != 0
+    if flags & 3 != 0 {
+        if exprs { e.ty = r.ref_type(m.types)? } else {
+            let at = r.at
+            let kind = r.u8("element kind")?
+            if kind != 0 { fail wasm_err(at, "illegal element kind 0x${hex_byte(kind)}. Must be 0x00") }
+        }
+    } else if exprs { e.ty = WT_FUNCREF }
+    if e.mode == 0 && !wt_sub(s.types, e.ty, m.tables[e.table.to_u64()].ty) {
+        fail wasm_err(from, "Element segment of type ${wt_name(m.types, e.ty)} is not a subtype of referenced table ${e.table} (type ${wt_name(m.types, m.tables[e.table.to_u64()].ty)})")
+    }
+    let n = r.count("number of elements", 10000000)?
+    for _ in 0..n {
+        if exprs { e.items.push(s.const_expr(mut m, mut r, e.ty)?) } else {
+            let f = m.func_at(mut r)?
+            m.declare(f)
+            e.items.push(WasmConst { kind: 1, bits: f, high: 0 })
+        }
+    }
+    m.elems.push(move e)
+}
+
+priv fn WasmStore.read_section(mut s: WasmStore, mut m: WasmModule, mut r: WasmReader, id: u8) fails { WasmErr } {
+    match id {
+        1 => s.read_types(mut m, mut r)?,
+        2 => { for _ in 0..r.count("imports", 1000000)? { s.read_import(mut m, mut r)? } },
+        3 => { for _ in 0..r.count("functions", 1000000)? { m.funcs.push(m.func_type_at(s.types, mut r, "signature index")?) } },
+        4 => {
+            for _ in 0..r.count("table", 100000)? {
+                let has_init = r.peek() == 0x40
+                if has_init {
+                    r.at += 1
+                    let at = r.at
+                    if r.u8("reserved byte")? != 0 { fail wasm_err(at, "expected reserved byte 0x00") }
+                }
+                let at = r.at
+                let ty = r.ref_type(m.types)?
+                let limits = r.limits(true)?
+                if !has_init && ty & WT_NULL == 0 { fail wasm_err(at, "Table of non-nullable type ${wt_name(m.types, ty)} needs initial value") }
+                let init = if has_init { s.const_expr(mut m, mut r, ty)? } else { no_const() }
+                m.tables.push(WasmTableType { ty, limits, init, has_init })
+            }
+        },
+        5 => { for _ in 0..r.count("memory", 100000)? { m.memories.push(r.limits(false)?) } },
+        6 => {
+            for _ in 0..r.count("globals", 1000000)? {
+                let ty = r.val_type(m.types, 0)?
+                let mutable = r.flag("mutability")?
+                let init = s.const_expr(mut m, mut r, ty)?
+                m.globals.push(WasmGlobalType { ty, mutable, shared: false, init })
+            }
+        },
+        7 => m.read_exports(mut r)?,
+        8 => {
+            let at = r.at
+            m.start = m.func_at(mut r)?.to_u32()
+            let t = m.funcs[m.start.to_u64()].to_u64()
+            if s.types[t].params.len() + s.types[t].results.len() > 0 { fail wasm_err(at, "invalid start function: non-zero parameter or return count") }
+        },
+        9 => { for _ in 0..r.count("segment", 10000000)? { s.read_elem(mut m, mut r)? } },
+        10 => {
+            let at = r.at
+            let n = r.u32("functions count")?
+            let want = m.funcs.len() - m.imported_funcs.to_u64()
+            if n.to_u64() != want { fail wasm_err(at, "function body count $n mismatch ($want expected)") }
+            for _ in 0..n {
+                let p = r.at
+                let size = r.u32("body size")?.to_u64()
+                if size > 7654321 { fail wasm_err(p, "size $size > maximum function size 7654321") }
+                if size == 0 { fail wasm_err(p, "invalid function length 0, must be at least 1") }
+                if size > r.end - r.at { fail wasm_err(r.at, "expected $size bytes, fell off end") }
+                m.bodies.push(WasmBody { at: r.at, end: r.at + size })
+                r.at += size
+            }
+        },
+        11 => {
+            let at = r.at
+            let n = r.count("data segments", 100000)?
+            if m.data_count != NONE && m.data_count != n { fail wasm_err(at, "number of data segments ($n) does not match the number declared in the DataCount section (${m.data_count})") }
+            for _ in 0..n {
+                let p = r.at
+                let flags = r.u32("flag")?
+                if flags > 2 { fail wasm_err(p, "illegal flag value $flags") }
+                let d = WasmData { active: flags != 1, memory: 0, offset: no_const(), at: 0, len: 0 }
+                if d.active {
+                    let q = r.at
+                    if flags == 2 { d.memory = r.u32("memory index")? }
+                    if d.memory.to_u64() >= m.memories.len() { fail wasm_err(q, "invalid memory index: ${d.memory} (having ${m.memories.len()} memories)") }
+                    d.offset = s.const_expr(mut m, mut r, addr_type(m.memories[d.memory.to_u64()]))?
+                }
+                d.len = r.u32("source size")?.to_u64()
+                d.at = r.at
+                if d.len > r.end - r.at { fail wasm_err(r.at, "expected ${d.len} bytes, fell off end") }
+                r.at += d.len
+                m.datas.push(d)
+            }
+        },
+        12 => m.data_count = r.count("data segments", 100000)?,
+        _ => { for _ in 0..r.count("tag", 1000000)? { m.tags.push(m.tag_type(s.types, mut r)?) } },
+    }
+}
+
+priv fn WasmModule.read_exports(mut m: WasmModule, mut r: WasmReader) fails { WasmErr } {
+    let seen: Map<Vec<u8>, u64> = Map.new()
+    for _ in 0..r.count("exports", 1000000)? {
+        let from = r.at
+        let (name_at, name_len) = r.name("field name")?
+        let at = r.at
+        let kind = r.u8("kind")?
+        let p = r.at
+        let index = r.u32("item index")?
+        let have = match kind {
+            WK_FUNC => m.funcs.len(), WK_TABLE => m.tables.len(), WK_MEMORY => m.memories.len(), WK_GLOBAL => m.globals.len(), WK_TAG => m.tags.len(),
+            _ => fail wasm_err(at, "invalid export kind 0x${hex_byte(kind)}"),
+        }
+        if index.to_u64() >= have { fail wasm_err(p, if kind == WK_MEMORY { "invalid exported memory index!" } else { "item index $index out of bounds ($have entries)" }) }
+        if kind == WK_FUNC { m.declare(index.to_u64()) }
+        let name = r.b.slice(name_at, name_at + name_len)
+        if seen.lookup(name) is .Some(i) {
+            let e = m.exports[i]
+            let text = std.bytes.to_str(name) ?? ""
+            fail wasm_err(from, "Duplicate export name '$text' for ${kind_name(kind)} $index and ${kind_name(e.kind)} ${e.index}")
+        }
+        seen.insert(name, m.exports.len())
+        m.exports.push(WasmExport { name_at, name_len, kind, index })
+    }
+}
+
+/// Reads a module. The function bodies are only checked if `bodies` is set.
+pub fn WasmStore.decode(mut s: WasmStore, move bytes: Vec<u8>, move builtins: WasmBuiltins) -> WasmModule fails { WasmErr } {
+    let m = wasm_module_new()
+    m.builtins = builtins
+    let size = bytes.len()
+    let r = WasmReader { b: bytes, at: 0, end: size }
+    let head: [u8] = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+    for part in 0..2u64 {
+        let what = if part == 0 { "magic word 00 61 73 6d" } else { "version 01 00 00 00" }
+        if size < part * 4 + 4 { fail wasm_err(part * 4, "expected 4 bytes, fell off end") }
+        let same = true
+        for i in part * 4..part * 4 + 4 { if r.b[i] != head[i] { same = false } }
+        let p = part * 4
+        if !same { fail wasm_err(p, "expected $what, found ${hex_byte(r.b[p])} ${hex_byte(r.b[p + 1])} ${hex_byte(r.b[p + 2])} ${hex_byte(r.b[p + 3])}") }
+    }
+    r.at = 8
+    let last: u32 = 0
+    let had_code = false
+    while r.at < size {
+        r.end = size
+        let from = r.at
+        let id = r.u8("section kind")?
+        let len_at = r.at
+        let len = r.u32("section length")?.to_u64()
+        if len > size - r.at { fail wasm_err(len_at, "section (code $id, \"${section_name(id)}\") extends past end of the module (length $len, remaining bytes ${size - r.at})") }
+        let at = r.at
+        r.end = at + len
+        if id == 0 {
+            let (name_at, name_len) = r.name("section name")?
+            m.customs.push(WasmCustom { name_at, name_len, at: r.at, len: r.end - r.at })
+            r.at = r.end
+            continue
+        }
+        if id > 13 { fail wasm_err(from, "unknown section code #0x${hex_byte(id)}") }
+        let rank = section_rank(id)
+        if rank <= last { fail wasm_err(from, "unexpected section <${section_name(id)}>") }
+        last = rank
+        if id == 10 { had_code = true }
+        s.read_section(mut m, mut r, id)?
+        if r.at != r.end { fail wasm_err(r.at, "section was shorter than expected size ($len bytes expected, ${r.at - at} decoded)") }
+    }
+    let local = m.funcs.len() - m.imported_funcs.to_u64()
+    if !had_code && local > 0 { fail wasm_err(size, "function count is $local, but code section is absent") }
+    if m.data_count != NONE && m.data_count.to_u64() != m.datas.len() { fail wasm_err(size, "data segments count ${m.datas.len()} mismatch (${m.data_count} expected)") }
+    m.bytes = r.b
+    m
+}
+
+/// Finds the function names of the name section.
+pub fn WasmModule.read_names(mut m: WasmModule) {
+    if m.named { return }
+    m.named = true
+    for i in 0..m.customs.len() {
+        let c = m.customs[i]
+        if (std.bytes.to_str(m.bytes.view_of()[c.name_at..c.name_at + c.name_len]) ?? "") != "name" { continue }
+        let b = std.mem.replace(mut m.bytes, [])
+        let r = WasmReader { b, at: c.at, end: c.at + c.len }
+        let _ = try m.read_name_section(mut r)
+        m.bytes = r.b
+    }
+}
+
+priv fn WasmModule.read_name_section(mut m: WasmModule, mut r: WasmReader) fails { WasmErr } {
+    let end = r.end
+    while r.at < end {
+        let id = r.u8("name type")?
+        let size = r.u32("name payload length")?.to_u64()
+        if size > end - r.at { return }
+        let next = r.at + size
+        if id == 1 {
+            for _ in 0..r.u32("name count")? {
+                let f = r.u32("function index")?
+                let (at, len) = r.name("function name")?
+                m.names.push((f, at, len))
+            }
+        }
+        r.at = next
+    }
+}
+
+/// The name of function `f` in the name section, or "".
+pub fn WasmModule.func_name(mut m: WasmModule, f: u32) -> str {
+    m.read_names()
+    for (i, at, len) in m.names { if i == f { return std.bytes.to_str(m.bytes.view_of()[at..at + len]) ?? "" } }
+    ""
+}
