@@ -104,7 +104,7 @@ pub struct Loop {
     /// Virtual table: the plan of its module.
     plan: VPlan = VPlan {}
 }
-pub struct VPlan { num: i32 = 0, text: str = "", args: Vec<i32> = [], omit: Vec<bool> = [], ordered: bool = false, unique: bool = false, used: bool = false }
+pub struct VPlan { num: i32 = 0, text: str = "", shown: str = "", omit: Vec<bool> = [], ordered: bool = false, unique: bool = false, used: bool = false }
 
 struct Path { mask: u64 = 0, rev: u64 = 0, rows: i32 = 0, cost: i32 = 0, unsorted: i32 = 0, ordered: i64 = 0, loops: Vec<u64> = [] }
 
@@ -617,8 +617,60 @@ fn Gen.adjust_out(mut g: Gen, w: Where, mut l: Loop, rows: i32) {
     }
     if l.out > rows - reduce { l.out = rows - reduce }
 }
+/// Whether `x` uses only some of the conditions of `y` and still does not cost more.
+fn cheaper_subset(x: Loop, y: Loop) -> bool {
+    if x.terms.len() - x.skip >= y.terms.len() - y.skip { return false }
+    if x.run > y.run && x.out > y.out { return false }
+    if y.skip > x.skip { return false }
+    for t in x.terms { if t >= 0 && !y.terms.contains(t) { return false } }
+    (x.flags & LF_IDX_ONLY) == 0 || (y.flags & LF_IDX_ONLY) != 0
+}
+/// The usual lookup of one row by a constant key, found without weighing the choices.
+fn Gen.short_cut(mut g: Gen, mut w: Where) -> bool needs { Sys } fails { SqlErr } {
+    if w.n_base != 1 || w.or_sub { return false }
+    let it = g.a.srcs[w.src.to_u64()].items[0]
+    if it.tab.db == DB_EPHEMERAL || it.indexed_by != 0 || it.not_indexed || g.table_kind(it.tab) == 'x' { return false }
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    if !g.c.dbs[d].tabs[t].without_rowid {
+        for ti in g.scan(w, it, -1, 0, WO_EQ | WO_IS)? {
+            if w.terms[ti.to_u64()].right != 0 { continue }
+            w.loops.push(Loop { self_: 1, flags: LF_COLUMN_EQ | LF_IPK | LF_ONE_ROW, terms: [ti], n_eq: 1, run: 33, out: 1 })
+            return true
+        }
+    }
+    for k in 0..g.c.dbs[d].tabs[t].indexes.len() {
+        let n = g.c.dbs[d].tabs[t].indexes[k].n_key
+        if g.c.dbs[d].tabs[t].indexes[k].uniq == 0 || g.c.dbs[d].tabs[t].indexes[k].where_ != "" || n > 3 { continue }
+        let ops = if g.c.dbs[d].tabs[t].indexes[k].uniq_not_null { WO_EQ | WO_IS } else { WO_EQ }
+        let l = Loop { self_: 1, ix: k.to_i64(), flags: LF_COLUMN_EQ | LF_INDEXED | LF_ONE_ROW, n_eq: n, run: 39, out: 1 }
+        for j in 0..n {
+            for ti in g.scan(w, it, k.to_i64(), j, ops)? { if w.terms[ti.to_u64()].right == 0 { l.terms.push(ti); break } }
+            if l.terms.len() != j + 1 { break }
+        }
+        if l.terms.len() != n { continue }
+        if (g.c.dbs[d].tabs[t].without_rowid && g.c.dbs[d].tabs[t].indexes[k].kind == 'p') || g.covers(it, k) { l.flags |= LF_IDX_ONLY }
+        w.loops.push(move l)
+        return true
+    }
+    false
+}
 /// Keeps a loop unless a better one of the same kind is there, and drops those it makes useless.
-fn Where.keep(mut w: Where, move l: Loop) {
+fn Where.keep(mut w: Where, move l0: Loop) {
+    let l = move l0
+    // a loop that uses more conditions than another never looks worse, one that uses fewer never better
+    if (l.flags & LF_INDEXED) != 0 {
+        for i in 0..w.loops.len() {
+            if w.loops[i].tab != l.tab || (w.loops[i].flags & LF_INDEXED) == 0 { continue }
+            if cheaper_subset(w.loops[i], l) {
+                if w.loops[i].run < l.run { l.run = w.loops[i].run }
+                if w.loops[i].out - 1 < l.out { l.out = w.loops[i].out - 1 }
+            } else if cheaper_subset(l, w.loops[i]) {
+                if w.loops[i].run > l.run { l.run = w.loops[i].run }
+                if w.loops[i].out + 1 > l.out { l.out = w.loops[i].out + 1 }
+            }
+        }
+    }
     for i in 0..w.loops.len() {
         let same = w.loops[i].tab == l.tab && w.loops[i].sort_ix == l.sort_ix
         if !same { continue }
@@ -668,7 +720,7 @@ fn Gen.index_loops(mut g: Gen, mut w: Where, it: SrcItem, ix: i64, l0: Loop, in_
         unordered = g.c.dbs[d].tabs[t].indexes[q].unordered
         no_skip = g.c.dbs[d].tabs[t].indexes[q].no_skip
         has_stat = g.c.dbs[d].tabs[t].indexes[q].has_stat
-    } else { sz = 3; if g.c.dbs[d].tabs[t].sz < 1 { tsz = 1 } }
+    } else { sz = tsz }
     let n = l0.n_eq
     if n >= n_all { return }
     let ops: u32 = WO_EQ | WO_IN | WO_GT | WO_GE | WO_LT | WO_LE | WO_ISNULL | WO_IS
