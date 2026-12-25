@@ -34,7 +34,7 @@ const SKIP_FEATURES = new Set([
   "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",
   "json-parse-with-source", "immutable-arraybuffer", "nonextensible-applies-to-private",
-  "upsert", "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
+  "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
 ]);
 
 // What intl402 is about.
