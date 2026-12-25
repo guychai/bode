@@ -1,0 +1,288 @@
+/// Bytecode: a stack machine. Each function compiles to a `FuncProto` with a flat `Vec<Op>`.
+///
+/// Calling convention on the operand stack: `[callee, this, arg0 .. argN-1]`. A frame's locals
+/// (registers) sit directly above the arguments; temporaries above the locals.
+namespace bode
+
+@derive(Copy)
+pub enum Op {
+    Nop,
+    // ---- constants
+    Undef,
+    Null,
+    True,
+    False,
+    Num(f64),
+    /// Atom string constant (index into Vm.strs).
+    Str(u32),
+    BigInt(u32),
+    Empty,
+    // ---- stack shuffles
+    Pop,
+    Dup,
+    /// a b -> a b a b
+    Dup2,
+    /// a b -> b a
+    Swap,
+    /// a b c -> c a b
+    Rot3,
+    /// a b c d -> d a b c
+    Rot4,
+    /// a b -> a b a
+    Over,
+    /// Push a copy of the value n slots below the top (Pick(0) == Dup).
+    Pick(u32),
+    // ---- registers (frame locals)
+    GetLocal(u32),
+    /// TDZ-checked read: throws ReferenceError(name) when the slot is Empty.
+    GetLocalChecked { slot: u32, name: u32 },
+    /// Store top into the slot, leaving it on the stack.
+    SetLocal(u32),
+    /// Store after a TDZ check.
+    SetLocalChecked { slot: u32, name: u32 },
+    /// Pop into the slot.
+    PutLocal(u32),
+    // ---- environments (captured bindings)
+    GetEnv { hops: u32, slot: u32 },
+    GetEnvChecked { hops: u32, slot: u32, name: u32 },
+    SetEnv { hops: u32, slot: u32 },
+    SetEnvChecked { hops: u32, slot: u32, name: u32 },
+    PutEnv { hops: u32, slot: u32 },
+    /// Push a new environment with `size` slots (initialized Empty) as the current env.
+    PushEnv(u32),
+    PopEnv,
+    /// Replace the current env with a copy of itself (per-iteration `let` bindings).
+    CopyEnv,
+    // ---- globals and dynamic names
+    GetGlobal(u32),
+    /// Like GetGlobal but yields undefined for unresolvable names (typeof).
+    GetGlobalTypeof(u32),
+    SetGlobal(u32),
+    /// Declare a global lexical binding (let/const/class at script top level), Empty-initialized.
+    DeclareGlobalLex { name: u32, is_const: bool },
+    /// Pop value and initialize the global lexical binding.
+    InitGlobalLex(u32),
+    /// CreateGlobalVarBinding: define `name` on the global object if absent (undefined).
+    DeclareGlobalVar(u32),
+    /// Pop closure and define it on the global object (CreateGlobalFunctionBinding).
+    DeclareGlobalFunc(u32),
+    // ---- special values
+    LoadThis,
+    LoadCallee,
+    LoadNewTarget,
+    /// Create the arguments object for the current frame.
+    LoadArguments,
+    LoadHome,
+    /// Argument i of the current frame (undefined when absent).
+    GetArg(u32),
+    /// Array of arguments from index i (rest parameter).
+    RestArgs(u32),
+    LoadGlobalObject,
+    /// [obj] -> [obj]: TypeError unless obj is an object (iterator results, etc.).
+    RequireObject,
+    /// [v] -> [v]: TypeError if v is null/undefined (destructuring, `with`).
+    RequireObjectCoercible,
+    // ---- properties
+    GetProp(u32),
+    /// [obj] -> [obj val]
+    GetPropKeep(u32),
+    /// [obj val] -> [val]
+    SetProp(u32),
+    GetElem,
+    /// [obj key] -> [obj val]
+    GetElemKeep,
+    /// [obj key val] -> [val]
+    SetElem,
+    DeleteProp(u32),
+    DeleteElem,
+    /// [key obj] -> [bool]
+    In,
+    // ---- object/array literals
+    NewObject,
+    NewArray(u32),
+    /// [arr v] -> [arr]
+    ArrayPush,
+    /// [arr] -> [arr] (length + 1)
+    ArrayHole,
+    /// [arr iterable] -> [arr]
+    ArraySpread,
+    /// [obj v] -> [obj]  CreateDataProperty(obj, name, v)
+    DefineProp(u32),
+    /// [obj key v] -> [obj]
+    DefineElem,
+    /// [obj key fn] -> [obj]
+    DefineGetter,
+    DefineSetter,
+    /// [obj src] -> [obj]  object spread
+    CopyDataProps,
+    /// [src keysArray obj] -> [src keysArray obj]: copy own enumerable props of src not in keys
+    CopyRest,
+    /// [obj proto] -> [obj]  `__proto__: v` in literals
+    SetProtoLit,
+    /// Push a closure for vm.protos[i] capturing the current env.
+    MakeClosure(u32),
+    /// [obj fn] -> [obj fn]: set fn's home object (for super) to obj
+    SetHome,
+    /// [fn name] -> [fn]: SetFunctionName with a computed key
+    SetFnName { prefix: u8 },
+    // ---- operators
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Exp,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Sar,
+    Shr,
+    Eq,
+    Ne,
+    StrictEq,
+    StrictNe,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    InstanceOf,
+    Neg,
+    Plus,
+    Not,
+    BitNot,
+    TypeOf,
+    Inc,
+    Dec,
+    ToNumeric,
+    ToPropertyKey,
+    ToObject,
+    ToStringOp,
+    // ---- control flow (targets are absolute pc)
+    Jmp(u32),
+    JmpIfFalse(u32),
+    JmpIfTrue(u32),
+    /// && : if falsy keep and jump, else pop
+    JmpIfFalseKeep(u32),
+    /// || : if truthy keep and jump, else pop
+    JmpIfTrueKeep(u32),
+    /// ?? : if not nullish keep and jump, else pop
+    JmpIfNotNullishKeep(u32),
+    /// optional chain: if nullish, replace with undefined and jump; else continue
+    JmpIfNullishUndef(u32),
+    /// pop; jump when nullish
+    JmpIfNullish(u32),
+    // ---- calls
+    /// [callee this args..argc] -> [result]
+    Call(u32),
+    /// [callee this argsArray] -> [result]
+    CallSpread,
+    /// [callee _ args..argc] -> [result]
+    New(u32),
+    /// [callee _ argsArray] -> [result]
+    NewSpread,
+    /// [args..argc] -> [result]: super(...) call in a derived constructor
+    SuperCall(u32),
+    /// [argsArray] -> [result]
+    SuperCallSpread,
+    /// [key] -> [value]: super[key] with current this
+    GetSuper,
+    /// [key value] -> [value]
+    SetSuper,
+    Return,
+    Throw,
+    /// Throw ReferenceError "<name> is not defined"/TDZ.
+    ThrowRef(u32),
+    /// Throw TypeError "Assignment to constant variable".
+    ThrowConst(u32),
+    /// Throw TypeError with an atom message.
+    ThrowTypeMsg(u32),
+    /// Register an exception handler at `pc` for the current frame.
+    TryStart(u32),
+    TryEnd,
+    // ---- iteration
+    /// [obj] -> [iter]
+    ForInStart,
+    /// [iter] -> [iter key] or pop iter and jump when done
+    ForInNext(u32),
+    /// [obj] -> [iter next]
+    GetIter,
+    /// [obj] -> [iter next] (async iteration)
+    GetAsyncIter,
+    /// [iter next] -> [iter next value], or pop both and jump when done
+    IterStep(u32),
+    /// [iter next] -> [iter next value]; when exhausted (or already done: iter is Undef) yields
+    /// undefined and marks the record done by replacing iter with Undef.
+    IterNextOrUndef,
+    /// [iter next] -> [iter next array]: remaining values; marks done.
+    IterRest,
+    /// [iter next] -> []: call iter.return if present (no-op when iter is Undef)
+    IterClose,
+    /// [iter next] -> []: IteratorClose for throw completions (errors from return are ignored)
+    IterCloseQuiet,
+    // ---- generators / async
+    /// [v] -> [received]: suspend the generator yielding v
+    Yield,
+    /// [iterable] -> [result]: yield* delegation
+    YieldStar,
+    /// [v] -> [awaited]
+    Await,
+    /// Marks the start of a generator body: the initial suspension point.
+    GenStart,
+    // ---- classes
+    /// [super? ] -> [ctor proto]; MakeClass{ctor proto index, has_super}
+    MakeClass { proto: u32, has_super: bool },
+    /// [ctor fieldsInit] -> [ctor]: attach instance field initializer
+    SetFields,
+    /// Run the current constructor's field initializers on `this`.
+    InitFields,
+    /// [obj key fn] -> [obj]: define a non-enumerable method
+    DefineMethod,
+    /// [obj key fn] -> [obj]
+    DefineGetterHidden,
+    DefineSetterHidden,
+    // ---- misc
+    /// Push a RegExp object
+    Regex { body: u32, flags: u32 },
+    /// Push the cached template object for site `id`
+    TemplateObject(u32),
+    /// Direct eval: [callee this args..argc] -> [result]
+    CallEval(u32),
+    Debugger,
+}
+
+pub struct FuncProto {
+    code: Vec<Op>
+    /// Source position for each op (parallel to `code`).
+    pos: Vec<u32>
+    /// Function name atom (empty atom when anonymous).
+    name: u32
+    /// `length` property value.
+    length: u32
+    nparams: u32
+    nlocals: u32
+    strict: bool
+    kind: u8
+    is_async: bool
+    is_generator: bool
+    /// Pushes its own env at entry (some binding is captured).
+    has_env: bool
+    env_size: u32
+    /// Arguments object needed.
+    uses_arguments: bool
+    /// Script index (for Function.prototype.toString and error positions).
+    script: u32
+    src_start: u32
+    src_end: u32
+    /// Template-site objects ids used by this function.
+    is_class_ctor: bool
+    derived: bool
+    /// Simple parameter list (affects arguments mapping).
+    simple_params: bool
+}
+
+pub struct Script {
+    /// Source text (UTF-8) for Function.prototype.toString and error positions.
+    src: Vec<u8>
+    name: str
+}

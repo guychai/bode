@@ -1,0 +1,511 @@
+/// Abstract operations: type conversion, equality, number <-> string.
+namespace bode
+
+pub fn Vm.to_boolean(vm: Vm, v: Value) -> bool {
+    match v {
+        .Undef | .Null | .Empty => false,
+        .Bool(b) => b,
+        .Num(n) => !(n == 0.0 || std.f64.is_nan(n)),
+        .Str(s) => vm.str_len(s) > 0,
+        .Sym(_) | .Obj(_) => true,
+        .BigInt(b) => vm.bigints[b.to_u64()].limbs.len() > 0,
+    }
+}
+
+pub fn Vm.type_name(vm: Vm, v: Value) -> u32 {
+    match v {
+        .Undef | .Empty => A_UNDEFINED,
+        .Null => A_OBJECT,
+        .Bool(_) => A_BOOLEAN,
+        .Num(_) => A_NUMBER,
+        .Str(_) => A_STRING,
+        .Sym(_) => A_SYMBOL,
+        .BigInt(_) => A_BIGINT,
+        .Obj(_) => if vm.is_callable(v) { A_FUNCTION } else { A_OBJECT },
+    }
+}
+
+/// ToPrimitive. hint: 0 default, 1 number, 2 string.
+pub fn Vm.to_primitive(mut vm: Vm, v: Value, hint: u8) -> Value needs { Io } fails { Throw } {
+    let .Obj(o) = v else { return v }
+    let ex = vm.get(o, .Sym(SYM_TO_PRIMITIVE))?
+    if !ex.is_nullish() {
+        if !vm.is_callable(ex) { fail vm.throw_type("Symbol.toPrimitive is not a function") }
+        let h = match hint { 1 => Value.Str(A_NUMBER), 2 => Value.Str(A_STRING), _ => Value.Str(A_DEFAULT) }
+        let r = vm.call(ex, v, [h])?
+        if r is .Obj(_) { fail vm.throw_type("Cannot convert object to primitive value") }
+        return r
+    }
+    let first = if hint == 2 { A_TOSTRING } else { A_VALUEOF }
+    let second = if hint == 2 { A_VALUEOF } else { A_TOSTRING }
+    let f1 = vm.get_atom(o, first)?
+    if vm.is_callable(f1) {
+        let r = vm.call(f1, v, [])?
+        if !(r is .Obj(_)) { return r }
+    }
+    let f2 = vm.get_atom(o, second)?
+    if vm.is_callable(f2) {
+        let r = vm.call(f2, v, [])?
+        if !(r is .Obj(_)) { return r }
+    }
+    fail vm.throw_type("Cannot convert object to primitive value")
+}
+
+pub fn Vm.to_number(mut vm: Vm, v: Value) -> f64 needs { Io } fails { Throw } {
+    match v {
+        .Num(n) => n,
+        .Undef | .Empty => std.f64.NAN,
+        .Null => 0.0,
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Str(s) => string_to_number(vm.strs[s.to_u64()].units.view_of()),
+        .Sym(_) => fail vm.throw_type("Cannot convert a Symbol value to a number"),
+        .BigInt(_) => fail vm.throw_type("Cannot convert a BigInt value to a number"),
+        .Obj(_) => {
+            let p = vm.to_primitive(v, 1)?
+            vm.to_number(p)?
+        },
+    }
+}
+
+/// ToNumeric: Number or BigInt value.
+pub fn Vm.to_numeric(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
+    let p = vm.to_primitive(v, 1)?
+    if p is .BigInt(_) { return p }
+    .Num(vm.to_number(p)?)
+}
+
+pub fn Vm.to_string(mut vm: Vm, v: Value) -> u32 needs { Io } fails { Throw } {
+    match v {
+        .Str(s) => s,
+        .Undef | .Empty => A_UNDEFINED,
+        .Null => A_NULL,
+        .Bool(b) => if b { A_TRUE } else { A_FALSE },
+        .Num(n) => {
+            let s = vm.number_to_str_value(n)
+            let .Str(i) = s else { return A_EMPTY }
+            i
+        },
+        .Sym(_) => fail vm.throw_type("Cannot convert a Symbol value to a string"),
+        .BigInt(b) => {
+            let u = vm.bigint_to_units(b, 10)
+            let .Str(i) = vm.new_str(move u) else { return A_EMPTY }
+            i
+        },
+        .Obj(_) => {
+            let p = vm.to_primitive(v, 2)?
+            vm.to_string(p)?
+        },
+    }
+}
+
+pub fn Vm.to_string_value(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
+    if v is .Str(_) { return v }
+    .Str(vm.to_string(v)?)
+}
+
+pub fn Vm.number_to_str_value(mut vm: Vm, n: f64) -> Value {
+    if n == 0.0 { return .Str(A_ZERO) }
+    if std.f64.is_nan(n) { return .Str(A_NAN) }
+    if n == std.f64.INFINITY { return .Str(A_INFINITY) }
+    if n == std.f64.NEG_INFINITY { return .Str(A_NEG_INFINITY) }
+    // small non-negative integers are interned
+    if n > 0.0 && n < 1000.0 && std.f64.trunc(n) == n {
+        let u: Vec<u16> = []
+        push_u64_units(mut u, n.to_u64())
+        return .Str(vm.intern(move u))
+    }
+    let u = number_to_units(n)
+    vm.new_str(move u)
+}
+
+/// Number::toString(x) for radix 10.
+pub fn number_to_units(x: f64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if std.f64.is_nan(x) { return utf16_of("NaN") }
+    if x == 0.0 { out.push(48); return out }
+    if x < 0.0 {
+        out.push(45)
+        let rest = number_to_units(-x)
+        for c in rest { out.push(c) }
+        return out
+    }
+    if x == std.f64.INFINITY { return utf16_of("Infinity") }
+    let (digits, n) = shortest_digits(x)
+    let k = digits.len().to_i64()
+    if k <= n && n <= 21 {
+        for d in digits { out.push(d.to_u16()) }
+        for _ in 0..(n - k).to_u64() { out.push(48) }
+    } else if 0 < n && n <= 21 {
+        for i in 0..n.to_u64() { out.push(digits[i].to_u16()) }
+        out.push(46)
+        for i in n.to_u64()..k.to_u64() { out.push(digits[i].to_u16()) }
+    } else if -6 < n && n <= 0 {
+        out.push(48)
+        out.push(46)
+        for _ in 0..(-n).to_u64() { out.push(48) }
+        for d in digits { out.push(d.to_u16()) }
+    } else {
+        out.push(digits[0].to_u16())
+        if k > 1 {
+            out.push(46)
+            for i in 1..k.to_u64() { out.push(digits[i].to_u16()) }
+        }
+        out.push(101)
+        let e = n - 1
+        if e >= 0 { out.push(43) } else { out.push(45) }
+        let ae: i64 = if e < 0 { -e } else { e }
+        push_u64_units(mut out, ae.to_u64())
+    }
+    out
+}
+
+/// Shortest round-trip decimal digits (ASCII) and decimal point position n, such that
+/// x = 0.d1d2...dk * 10^n. Requires finite x > 0.
+pub fn shortest_digits(x: f64) -> (Vec<u8>, i64) {
+    let s: str = "$x"
+    let b: [u8] = s
+    let mant = std.bytes.Bytes.new()
+    let exp: i64 = 0
+    let i: u64 = 0
+    let n = b.len()
+    let int_len: i64 = 0
+    let seen_point = false
+    while i < n {
+        let c = b[i]
+        if c == 'e' || c == 'E' {
+            i += 1
+            let neg = false
+            if i < n && (b[i] == '-' || b[i] == '+') { neg = b[i] == '-'; i += 1 }
+            let e: i64 = 0
+            while i < n { e = e * 10 + (b[i] - '0').to_i64(); i += 1 }
+            exp = if neg { -e } else { e }
+            break
+        }
+        if c == '.' { seen_point = true }
+        else if c >= '0' && c <= '9' {
+            mant.push_byte(c)
+            if !seen_point { int_len += 1 }
+        }
+        i += 1
+    }
+    let m = mant.view_of()
+    // strip leading zeros
+    let start: u64 = 0
+    let point = int_len + exp
+    while start < m.len() && m[start] == '0' { start += 1; point -= 1 }
+    let end = m.len()
+    while end > start && m[end - 1] == '0' { end -= 1 }
+    let digits: Vec<u8> = []
+    for j in start..end { digits.push(m[j]) }
+    if digits.len() == 0 { digits.push('0'); point = 1 }
+    (digits, point)
+}
+
+pub fn is_js_whitespace(c: u16) -> bool {
+    let u = c.to_u32()
+    is_whitespace_cp(u) || is_line_terminator(u)
+}
+
+/// StringToNumber.
+pub fn string_to_number(u: [u16]) -> f64 {
+    let n = u.len()
+    let a: u64 = 0
+    while a < n && is_js_whitespace(u[a]) { a += 1 }
+    let b = n
+    while b > a && is_js_whitespace(u[b - 1]) { b -= 1 }
+    if a == b { return 0.0 }
+    let s = u[a..b]
+    let len = s.len()
+    // non-decimal prefixes (no sign)
+    if len > 2 && s[0] == 48 {
+        let p = s[1]
+        let radix: f64 = if p == 120 || p == 88 { 16.0 } else if p == 111 || p == 79 { 8.0 } else if p == 98 || p == 66 { 2.0 } else { 0.0 }
+        if radix > 0.0 {
+            let v: f64 = 0.0
+            for i in 2..len {
+                let d = digit_val(s[i])
+                if d.to_f64() >= radix { return std.f64.NAN }
+                v = v * radix + d.to_f64()
+            }
+            return v
+        }
+    }
+    let i: u64 = 0
+    let neg = false
+    if s[0] == 43 || s[0] == 45 { neg = s[0] == 45; i = 1 }
+    // Infinity
+    let inf = utf16_of("Infinity")
+    if len - i == 8 {
+        let is_inf = true
+        for j in 0..8u64 { if s[i + j] != inf[j] { is_inf = false } }
+        if is_inf { return if neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    }
+    let buf = std.bytes.Bytes.new()
+    if neg { buf.push_byte('-') }
+    let int_digits: u64 = 0
+    while i < len && s[i] >= 48 && s[i] <= 57 { buf.push_byte(s[i].to_u8()); i += 1; int_digits += 1 }
+    let frac_digits: u64 = 0
+    if i < len && s[i] == 46 {
+        i += 1
+        if int_digits == 0 { buf.push_byte('0') }
+        buf.push_byte('.')
+        while i < len && s[i] >= 48 && s[i] <= 57 { buf.push_byte(s[i].to_u8()); i += 1; frac_digits += 1 }
+        if frac_digits == 0 { buf.push_byte('0') }
+    }
+    if int_digits == 0 && frac_digits == 0 { return std.f64.NAN }
+    if i < len && (s[i] == 101 || s[i] == 69) {
+        i += 1
+        buf.push_byte('e')
+        if i < len && (s[i] == 43 || s[i] == 45) { buf.push_byte(s[i].to_u8()); i += 1 }
+        let ed: u64 = 0
+        while i < len && s[i] >= 48 && s[i] <= 57 { buf.push_byte(s[i].to_u8()); i += 1; ed += 1 }
+        if ed == 0 { return std.f64.NAN }
+    }
+    if i != len { return std.f64.NAN }
+    let text = buf.to_str() ?? "NaN"
+    std.num.parse_f64(text) ?? std.f64.NAN
+}
+
+pub fn digit_val(c: u16) -> u32 {
+    if c >= 48 && c <= 57 { (c - 48).to_u32() }
+    else if c >= 97 && c <= 122 { (c - 97).to_u32() + 10 }
+    else if c >= 65 && c <= 90 { (c - 65).to_u32() + 10 }
+    else { 99 }
+}
+
+pub fn to_int32(n: f64) -> i32 {
+    to_uint32(n).to_i32()
+}
+
+pub fn to_uint32(n: f64) -> u32 {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) { return 0 }
+    let t = std.f64.trunc(n)
+    if t >= 0.0 && t < 4294967296.0 { return t.to_u64().to_u32() }
+    let m = t % 4294967296.0
+    if m < 0.0 { m = m + 4294967296.0 }
+    m.to_u64().to_u32()
+}
+
+pub fn to_uint16(n: f64) -> u16 { (to_uint32(n) & 0xFFFF).to_u16() }
+
+pub fn Vm.to_int32_v(mut vm: Vm, v: Value) -> i32 needs { Io } fails { Throw } {
+    if v is .Num(n) { return to_int32(n) }
+    to_int32(vm.to_number(v)?)
+}
+
+pub fn Vm.to_uint32_v(mut vm: Vm, v: Value) -> u32 needs { Io } fails { Throw } {
+    if v is .Num(n) { return to_uint32(n) }
+    to_uint32(vm.to_number(v)?)
+}
+
+/// ToIntegerOrInfinity.
+pub fn Vm.to_integer(mut vm: Vm, v: Value) -> f64 needs { Io } fails { Throw } {
+    let n = vm.to_number(v)?
+    if std.f64.is_nan(n) || n == 0.0 { return 0.0 }
+    if std.f64.is_infinite(n) { return n }
+    std.f64.trunc(n)
+}
+
+/// ToLength.
+pub fn Vm.to_length(mut vm: Vm, v: Value) -> u64 needs { Io } fails { Throw } {
+    let n = vm.to_integer(v)?
+    if n <= 0.0 { return 0 }
+    if n >= 9007199254740991.0 { return 9007199254740991 }
+    n.to_u64()
+}
+
+/// ToIndex.
+pub fn Vm.to_index(mut vm: Vm, v: Value) -> u64 needs { Io } fails { Throw } {
+    if v is .Undef { return 0 }
+    let n = vm.to_integer(v)?
+    if n < 0.0 || n > 9007199254740991.0 { fail vm.throw_range("Invalid index") }
+    n.to_u64()
+}
+
+pub fn Vm.to_object(mut vm: Vm, v: Value) -> u32 needs { Io } fails { Throw } {
+    match v {
+        .Obj(o) => o,
+        .Undef | .Null | .Empty => fail vm.throw_type("Cannot convert undefined or null to object"),
+        .Bool(_) => { let p = vm.proto_of(I_BOOLEAN_PROTO); vm.alloc(Kind.Primitive(v), p, CLASS_BOOLEAN) },
+        .Num(_) => { let p = vm.proto_of(I_NUMBER_PROTO); vm.alloc(Kind.Primitive(v), p, CLASS_NUMBER) },
+        .Str(_) => { let p = vm.proto_of(I_STRING_PROTO); vm.alloc(Kind.Primitive(v), p, CLASS_STRING) },
+        .Sym(_) => { let p = vm.proto_of(I_SYMBOL_PROTO); vm.alloc(Kind.Primitive(v), p, CLASS_SYMBOL) },
+        .BigInt(_) => { let p = vm.proto_of(I_BIGINT_PROTO); vm.alloc(Kind.Primitive(v), p, CLASS_BIGINT) },
+    }
+}
+
+pub fn Vm.to_property_key(mut vm: Vm, v: Value) -> PropKey needs { Io } fails { Throw } {
+    match v {
+        .Str(s) => vm.key_of_str(s),
+        .Sym(s) => .Sym(s),
+        .Num(n) => {
+            if n >= 0.0 && n < 4294967295.0 && std.f64.trunc(n) == n {
+                if !(n == 0.0 && std.f64.to_bits(n) != 0) { return .Idx(n.to_u64().to_u32()) }
+                return .Idx(0)
+            }
+            let s = vm.to_string(v)?
+            vm.key_of_str(s)
+        },
+        .Obj(_) => {
+            let p = vm.to_primitive(v, 2)?
+            vm.to_property_key(p)?
+        },
+        _ => {
+            let s = vm.to_string(v)?
+            vm.key_of_str(s)
+        },
+    }
+}
+
+pub fn Vm.same_value(vm: Vm, a: Value, b: Value) -> bool {
+    match a {
+        .Num(x) => {
+            let .Num(y) = b else { return false }
+            if std.f64.is_nan(x) && std.f64.is_nan(y) { return true }
+            std.f64.to_bits(x) == std.f64.to_bits(y)
+        },
+        _ => vm.strict_equals(a, b),
+    }
+}
+
+pub fn Vm.same_value_zero(vm: Vm, a: Value, b: Value) -> bool {
+    match a {
+        .Num(x) => {
+            let .Num(y) = b else { return false }
+            if std.f64.is_nan(x) && std.f64.is_nan(y) { return true }
+            x == y
+        },
+        _ => vm.strict_equals(a, b),
+    }
+}
+
+pub fn Vm.strict_equals(vm: Vm, a: Value, b: Value) -> bool {
+    match a {
+        .Undef => b is .Undef,
+        .Null => b is .Null,
+        .Empty => b is .Empty,
+        .Bool(x) => { let .Bool(y) = b else { return false }; x == y },
+        .Num(x) => { let .Num(y) = b else { return false }; x == y },
+        .Str(x) => { let .Str(y) = b else { return false }; vm.str_eq(x, y) },
+        .Sym(x) => { let .Sym(y) = b else { return false }; x == y },
+        .Obj(x) => { let .Obj(y) = b else { return false }; x == y },
+        .BigInt(x) => { let .BigInt(y) = b else { return false }; vm.bigint_cmp(x, y) == 0 },
+    }
+}
+
+/// IsLooselyEqual (==).
+pub fn Vm.loose_equals(mut vm: Vm, a: Value, b: Value) -> bool needs { Io } fails { Throw } {
+    match a {
+        .Undef | .Null => return b.is_nullish(),
+        _ => {},
+    }
+    if b.is_nullish() { return false }
+    match a {
+        .Num(_) => match b {
+            .Num(_) => vm.strict_equals(a, b),
+            .Str(_) => { let y = vm.to_number(b)?; vm.strict_equals(a, .Num(y)) },
+            .Bool(_) => { let y = vm.to_number(b)?; vm.strict_equals(a, .Num(y)) },
+            .Obj(_) => { let p = vm.to_primitive(b, 0)?; vm.loose_equals(a, p)? },
+            .BigInt(y) => { let .Num(x) = a else { return false }; vm.bigint_cmp_num(y, x) == 0 },
+            _ => false,
+        },
+        .Str(_) => match b {
+            .Str(_) => vm.strict_equals(a, b),
+            .Num(_) => { let x = vm.to_number(a)?; vm.strict_equals(.Num(x), b) },
+            .Bool(_) => { let x = vm.to_number(a)?; let y = vm.to_number(b)?; x == y },
+            .Obj(_) => { let p = vm.to_primitive(b, 0)?; vm.loose_equals(a, p)? },
+            .BigInt(y) => {
+                let .Str(s) = a else { return false }
+                let bx = vm.string_to_bigint(s)
+                if bx == NONE { return false }
+                vm.bigint_cmp(bx, y) == 0
+            },
+            _ => false,
+        },
+        .Bool(_) => { let x = vm.to_number(a)?; vm.loose_equals(.Num(x), b)? },
+        .Sym(_) => match b {
+            .Sym(_) => vm.strict_equals(a, b),
+            .Obj(_) => { let p = vm.to_primitive(b, 0)?; vm.loose_equals(a, p)? },
+            .Bool(_) => { let y = vm.to_number(b)?; vm.loose_equals(a, .Num(y))? },
+            _ => false,
+        },
+        .Obj(_) => match b {
+            .Obj(_) => vm.strict_equals(a, b),
+            .Bool(_) => { let y = vm.to_number(b)?; vm.loose_equals(a, .Num(y))? },
+            _ => { let p = vm.to_primitive(a, 0)?; vm.loose_equals(p, b)? },
+        },
+        .BigInt(x) => match b {
+            .BigInt(_) => vm.strict_equals(a, b),
+            .Num(y) => vm.bigint_cmp_num(x, y) == 0,
+            .Str(_) => vm.loose_equals(b, a)?,
+            .Bool(_) => { let y = vm.to_number(b)?; vm.loose_equals(a, .Num(y))? },
+            .Obj(_) => { let p = vm.to_primitive(b, 0)?; vm.loose_equals(a, p)? },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Compares two strings by UTF-16 code units: -1, 0, 1.
+pub fn Vm.str_cmp(vm: Vm, a: u32, b: u32) -> i32 {
+    let x = vm.strs[a.to_u64()].units.view_of()
+    let y = vm.strs[b.to_u64()].units.view_of()
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n {
+        if x[i] < y[i] { return -1 }
+        if x[i] > y[i] { return 1 }
+    }
+    if x.len() < y.len() { -1 } else if x.len() > y.len() { 1 } else { 0 }
+}
+
+/// IsLessThan(a, b) with LeftFirst; returns 0 false, 1 true, 2 undefined (NaN).
+pub fn Vm.less_than(mut vm: Vm, a: Value, b: Value, left_first: bool) -> u8 needs { Io } fails { Throw } {
+    let px = Value.Undef
+    let py = Value.Undef
+    if left_first {
+        px = vm.to_primitive(a, 1)?
+        py = vm.to_primitive(b, 1)?
+    } else {
+        py = vm.to_primitive(b, 1)?
+        px = vm.to_primitive(a, 1)?
+    }
+    if px is .Str(sx) {
+        if py is .Str(sy) { return if vm.str_cmp(sx, sy) < 0 { 1 } else { 0 } }
+        if py is .BigInt(by) {
+            let bx = vm.string_to_bigint(sx)
+            if bx == NONE { return 2 }
+            return if vm.bigint_cmp(bx, by) < 0 { 1 } else { 0 }
+        }
+    }
+    if px is .BigInt(bx) {
+        if py is .Str(sy) {
+            let by = vm.string_to_bigint(sy)
+            if by == NONE { return 2 }
+            return if vm.bigint_cmp(bx, by) < 0 { 1 } else { 0 }
+        }
+    }
+    let nx = vm.to_numeric(px)?
+    let ny = vm.to_numeric(py)?
+    match nx {
+        .Num(x) => match ny {
+            .Num(y) => {
+                if std.f64.is_nan(x) || std.f64.is_nan(y) { return 2 }
+                if x < y { 1 } else { 0 }
+            },
+            .BigInt(by) => {
+                if std.f64.is_nan(x) { return 2 }
+                if vm.bigint_cmp_num(by, x) > 0 { 1 } else { 0 }
+            },
+            _ => 2,
+        },
+        .BigInt(bx) => match ny {
+            .BigInt(by) => if vm.bigint_cmp(bx, by) < 0 { 1 } else { 0 },
+            .Num(y) => {
+                if std.f64.is_nan(y) { return 2 }
+                if vm.bigint_cmp_num(bx, y) < 0 { 1 } else { 0 }
+            },
+            _ => 2,
+        },
+        _ => 2,
+    }
+}

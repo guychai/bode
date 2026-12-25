@@ -1,0 +1,557 @@
+/// String constructor, String.prototype, and the string iterator.
+namespace bode
+
+pub fn Vm.install_string(mut vm: Vm) {
+    let op = vm.proto_of(I_OBJECT_PROTO)
+    let sp = vm.alloc(Kind.Primitive(.Str(A_EMPTY)), op, CLASS_STRING)
+    vm.intr[I_STRING_PROTO] = sp
+    let c = vm.def_ctor("String", 1, N_STRING + 0, sp)
+    let _ = vm.def_method(c, "fromCharCode", 1, N_STRING + 1)
+    let _ = vm.def_method(c, "fromCodePoint", 1, N_STRING + 2)
+    let _ = vm.def_method(c, "raw", 1, N_STRING + 3)
+    let names: Vec<str> = [
+        "toString", "valueOf", "charAt", "charCodeAt", "codePointAt", "indexOf", "lastIndexOf",
+        "includes", "startsWith", "endsWith", "slice", "substring", "substr", "toUpperCase",
+        "toLowerCase", "trim", "trimStart", "trimEnd", "padStart", "padEnd", "repeat", "split",
+        "concat", "at", "localeCompare", "normalize", "replace", "replaceAll", "match", "matchAll",
+        "search", "toLocaleUpperCase", "toLocaleLowerCase", "isWellFormed", "toWellFormed",
+    ]
+    let lens: Vec<u32> = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 1, 1, 1, 2, 1, 1, 1, 0, 2, 2, 1, 1, 1, 0, 0, 0, 0]
+    for i in 0..names.len() {
+        let _ = vm.def_method(sp, names[i], lens[i], N_STRING + 10 + i.to_u32())
+    }
+    // Annex B aliases share function objects
+    let ts = vm.own_data(sp, "trimStart")
+    let te = vm.own_data(sp, "trimEnd")
+    vm.def_value(sp, "trimLeft", ts, F_HIDDEN)
+    vm.def_value(sp, "trimRight", te, F_HIDDEN)
+    let _ = vm.def_sym_method(sp, SYM_ITERATOR, "[Symbol.iterator]", 0, N_STRING + 60)
+    let ip = vm.proto_of(I_ITERATOR_PROTO)
+    let sip = vm.alloc(Kind.Ordinary, ip, CLASS_OBJECT)
+    vm.intr[I_STRING_ITER_PROTO] = sip
+    let _ = vm.def_method(sip, "next", 0, N_STRING + 61)
+    vm.put(sip, .Sym(SYM_TO_STRING_TAG), vm.str_value("String Iterator"), F_CONFIGURABLE)
+}
+
+/// thisStringValue
+priv fn Vm.this_string_value(mut vm: Vm, this: Value, name: str) -> u32 needs { Io } fails { Throw } {
+    if this is .Str(s) { return s }
+    if this is .Obj(o) {
+        if vm.objs[o.to_u64()].kind is .Primitive(pv) {
+            if pv is .Str(s) { return s }
+        }
+    }
+    fail vm.throw_type("String.prototype.$name requires that 'this' be a String")
+}
+
+/// RequireObjectCoercible(this) + ToString.
+priv fn Vm.coerce_this_str(mut vm: Vm, this: Value, name: str) -> u32 needs { Io } fails { Throw } {
+    if this.is_nullish() { fail vm.throw_type("String.prototype.$name called on null or undefined") }
+    vm.to_string(this)?
+}
+
+pub fn find_units(h: [u16], n: [u16], from: u64) -> i64 {
+    let hl = h.len()
+    let nl = n.len()
+    if nl > hl { return -1 }
+    let i = from
+    while i + nl <= hl {
+        let ok = true
+        for j in 0..nl { if h[i + j] != n[j] { ok = false; break } }
+        if ok { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+pub fn rfind_units(h: [u16], n: [u16], from: u64) -> i64 {
+    let hl = h.len()
+    let nl = n.len()
+    if nl > hl { return -1 }
+    let i = std.num.min(from, hl - nl).to_i64()
+    while i >= 0 {
+        let iu = i.to_u64()
+        let ok = true
+        for j in 0..nl { if h[iu + j] != n[j] { ok = false; break } }
+        if ok { return i }
+        i -= 1
+    }
+    -1
+}
+
+pub fn is_lead(c: u16) -> bool { c >= 0xD800 && c <= 0xDBFF }
+pub fn is_trail(c: u16) -> bool { c >= 0xDC00 && c <= 0xDFFF }
+
+/// CodePointAt: (code point, unit count).
+pub fn code_point_at(u: [u16], i: u64) -> (u32, u64) {
+    let c = u[i]
+    if is_lead(c) && i + 1 < u.len() && is_trail(u[i + 1]) {
+        let cp = 0x10000 + ((c.to_u32() - 0xD800) << 10) + (u[i + 1].to_u32() - 0xDC00)
+        return (cp, 2)
+    }
+    (c.to_u32(), 1)
+}
+
+pub fn is_js_space_or_lt(c: u16) -> bool {
+    is_js_whitespace(c) || c == 10 || c == 13 || c == 0x2028 || c == 0x2029
+}
+
+/// Simple case mapping covering ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic.
+/// TODO: full Unicode SpecialCasing / UnicodeData tables.
+pub fn upper_unit(c: u16) -> u16 {
+    if c >= 97 && c <= 122 { return c - 32 }
+    if c < 128 { return c }
+    if c == 0xB5 { return 0x39C }
+    if (c >= 0xE0 && c <= 0xFE && c != 0xF7) { return c - 32 }
+    if c == 0xFF { return 0x178 }
+    if c >= 0x100 && c <= 0x17F {
+        if c == 0x131 { return 73 }
+        if c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17E { return if c % 2 == 0 { c - 1 } else { c } }
+        if c == 0x17F { return 83 }
+        return if c % 2 == 1 { c - 1 } else { c }
+    }
+    if c >= 0x3B1 && c <= 0x3C9 && c != 0x3C2 { return c - 32 }
+    if c == 0x3C2 { return 0x3A3 }
+    if c >= 0x430 && c <= 0x44F { return c - 32 }
+    if c >= 0x450 && c <= 0x45F { return c - 80 }
+    c
+}
+
+pub fn lower_unit(c: u16) -> u16 {
+    if c >= 65 && c <= 90 { return c + 32 }
+    if c < 128 { return c }
+    if c >= 0xC0 && c <= 0xDE && c != 0xD7 { return c + 32 }
+    if c == 0x178 { return 0xFF }
+    if c >= 0x100 && c <= 0x17F {
+        if c == 0x130 { return 0x69 }
+        if c >= 0x139 && c <= 0x148 || c >= 0x179 && c <= 0x17E { return if c % 2 == 1 { c + 1 } else { c } }
+        if c == 0x131 || c == 0x138 || c == 0x149 || c == 0x17F { return c }
+        return if c % 2 == 0 { c + 1 } else { c }
+    }
+    if c >= 0x391 && c <= 0x3A9 && c != 0x3A2 { return c + 32 }
+    if c >= 0x410 && c <= 0x42F { return c + 32 }
+    if c >= 0x400 && c <= 0x40F { return c + 80 }
+    c
+}
+
+pub fn Vm.native_string(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let k = id - N_STRING
+    match k {
+        0 => {
+            let s: u32 = if argc == 0 { A_EMPTY } else {
+                if nt is .Undef && a0 is .Sym(sy) { return vm.symbol_descriptive_string(sy) }
+                vm.to_string(a0)?
+            }
+            if nt is .Undef { return .Str(s) }
+            let proto = vm.get_prototype_from_ctor(nt, I_STRING_PROTO)?
+            let _ = f
+            return .Obj(vm.alloc(Kind.Primitive(.Str(s)), proto, CLASS_STRING))
+        },
+        1 => {
+            let u: Vec<u16> = []
+            for i in 0..argc {
+                let n = vm.to_number(vm.arg(base, argc, i))?
+                u.push(to_uint16(n))
+            }
+            return vm.new_str(move u)
+        },
+        2 => {
+            let u: Vec<u16> = []
+            for i in 0..argc {
+                let n = vm.to_number(vm.arg(base, argc, i))?
+                if std.f64.trunc(n) != n || n < 0.0 || n > 1114111.0 || std.f64.is_nan(n) {
+                    fail vm.throw_range("Invalid code point $n")
+                }
+                push_code_point(mut u, n.to_u32())
+            }
+            return vm.new_str(move u)
+        },
+        3 => {
+            let cooked = vm.to_object(a0)?
+            vm.handles.push(.Obj(cooked))
+            let rv = vm.get(cooked, .Atom(A_RAW))?
+            let raw = vm.to_object(rv)?
+            vm.handles.push(.Obj(raw))
+            let len = vm.length_of(raw)?
+            let u: Vec<u16> = []
+            for i in 0..len {
+                let seg = vm.get_index(raw, i)?
+                let s = vm.to_string(seg)?
+                for c in vm.strs[s.to_u64()].units { u.push(c) }
+                if i + 1 < len && i + 1 < argc {
+                    let sub = vm.to_string(vm.arg(base, argc, i + 1))?
+                    for c in vm.strs[sub.to_u64()].units { u.push(c) }
+                }
+            }
+            return vm.new_str(move u)
+        },
+        10 => return .Str(vm.this_string_value(this, "toString")?),
+        11 => return .Str(vm.this_string_value(this, "valueOf")?),
+        61 => return vm.string_iter_next(this)?,
+        _ => {},
+    }
+    // Methods that may dispatch to RegExp via well-known symbols before coercing `this`.
+    if k == 36 || k == 37 || k == 38 || k == 39 || k == 40 || k == 31 {
+        if this.is_nullish() { fail vm.throw_type("String.prototype method called on null or undefined") }
+        let sym = match k { 36 => SYM_REPLACE, 37 => SYM_REPLACE, 38 => SYM_MATCH, 39 => SYM_MATCH_ALL, 40 => SYM_SEARCH, _ => SYM_SPLIT }
+        if !a0.is_nullish() {
+            if k == 37 || k == 39 {
+                if vm.is_regexp(a0)? {
+                    let .Obj(ro) = a0 else { return .Undef }
+                    let fl = vm.get(ro, .Atom(A_FLAGS))?
+                    if fl.is_nullish() { fail vm.throw_type("flags is null or undefined") }
+                    let fs = vm.to_string(fl)?
+                    let has_g = vm.strs[fs.to_u64()].units.contains(103)
+                    if !has_g { fail vm.throw_type("non-global RegExp argument") }
+                }
+            }
+            let m = vm.get_method(a0, .Sym(sym))?
+            if !(m is .Undef) {
+                if k == 38 || k == 39 || k == 40 { return vm.call(m, a0, [this])? }
+                return vm.call(m, a0, [this, a1])?
+            }
+        }
+        let s = vm.to_string(this)?
+        return vm.string_pattern_op(k, s, a0, a1)?
+    }
+    if k == 60 {
+        let s = vm.coerce_this_str(this, "[Symbol.iterator]")?
+        let p = vm.proto_of(I_STRING_ITER_PROTO)
+        return .Obj(vm.alloc(Kind.BuiltinIter { target: .Str(s), pos: 0, kind: 1, src: 1, done: false }, p, CLASS_OBJECT))
+    }
+    let s = vm.coerce_this_str(this, "method")?
+    let u = vm.units(s)
+    let len = u.len()
+    match k {
+        12 | 13 | 14 => {
+            let p = vm.to_integer(a0)?
+            if p < 0.0 || p >= len.to_f64() {
+                return if k == 12 { .Str(A_EMPTY) } else if k == 13 { .Num(std.f64.NAN) } else { .Undef }
+            }
+            let i = p.to_u64()
+            match k {
+                12 => vm.new_str([u[i]]),
+                13 => .Num(u[i].to_f64()),
+                _ => { let (cp, _) = code_point_at(u.view_of(), i); .Num(cp.to_f64()) },
+            }
+        },
+        15 => {
+            let ss = vm.to_string(a0)?
+            let n = vm.units(ss)
+            let pos = vm.to_integer(a1)?
+            let start = std.f64.min(std.f64.max(pos, 0.0), len.to_f64()).to_u64()
+            .Num(find_units(u.view_of(), n.view_of(), start).to_f64())
+        },
+        16 => {
+            let ss = vm.to_string(a0)?
+            let n = vm.units(ss)
+            let num = vm.to_number(a1)?
+            let pos = if std.f64.is_nan(num) { std.f64.INFINITY } else { vm.to_integer(.Num(num))? }
+            let start = std.f64.min(std.f64.max(pos, 0.0), len.to_f64()).to_u64()
+            .Num(rfind_units(u.view_of(), n.view_of(), start).to_f64())
+        },
+        17 | 18 | 19 => {
+            if vm.is_regexp(a0)? { fail vm.throw_type("First argument must not be a regular expression") }
+            let ss = vm.to_string(a0)?
+            let n = vm.units(ss)
+            let nl = n.len()
+            if k == 19 {
+                let end = if a1 is .Undef { len } else { std.f64.min(std.f64.max(vm.to_integer(a1)?, 0.0), len.to_f64()).to_u64() }
+                if nl > end { return .Bool(false) }
+                let st = end - nl
+                for j in 0..nl { if u[st + j] != n[j] { return .Bool(false) } }
+                return .Bool(true)
+            }
+            let pos = vm.to_integer(a1)?
+            let start = std.f64.min(std.f64.max(pos, 0.0), len.to_f64()).to_u64()
+            if k == 17 { return .Bool(find_units(u.view_of(), n.view_of(), start) >= 0) }
+            if start + nl > len { return .Bool(false) }
+            for j in 0..nl { if u[start + j] != n[j] { return .Bool(false) } }
+            .Bool(true)
+        },
+        20 => {
+            let start = vm.relative_index(a0, len, 0)?
+            let end = vm.relative_index(a1, len, len)?
+            if start >= end { return .Str(A_EMPTY) }
+            vm.new_str(u.slice(start, end))
+        },
+        21 => {
+            let lf = len.to_f64()
+            let st = std.f64.min(std.f64.max(vm.to_integer(a0)?, 0.0), lf)
+            let en = if a1 is .Undef { lf } else { std.f64.min(std.f64.max(vm.to_integer(a1)?, 0.0), lf) }
+            let from = std.f64.min(st, en).to_u64()
+            let to = std.f64.max(st, en).to_u64()
+            vm.new_str(u.slice(from, to))
+        },
+        22 => {
+            let start = vm.relative_index(a0, len, 0)?
+            let l = if a1 is .Undef { std.f64.INFINITY } else { vm.to_integer(a1)? }
+            let avail = (len - start).to_f64()
+            let n = std.f64.min(std.f64.max(l, 0.0), avail)
+            if n <= 0.0 { return .Str(A_EMPTY) }
+            vm.new_str(u.slice(start, start + n.to_u64()))
+        },
+        23 | 41 => {
+            let out: Vec<u16> = []
+            for c in u {
+                if c == 0xDF { out.push(83); out.push(83) } else { out.push(upper_unit(c)) }
+            }
+            vm.new_str(move out)
+        },
+        24 | 42 => {
+            let out: Vec<u16> = []
+            for i in 0..len {
+                let c = u[i]
+                if c == 0x3A3 {
+                    // final sigma: preceded by a letter and not followed by one
+                    let before = i > 0 && is_cased_letter(u[i - 1])
+                    let after = i + 1 < len && is_cased_letter(u[i + 1])
+                    out.push(if before && !after { 0x3C2 } else { 0x3C3 })
+                } else if c == 0x130 {
+                    out.push(0x69); out.push(0x307)
+                } else {
+                    out.push(lower_unit(c))
+                }
+            }
+            vm.new_str(move out)
+        },
+        25 | 26 | 27 => {
+            let a: u64 = 0
+            let b = len
+            if k != 27 { while a < b && is_js_space_or_lt(u[a]) { a += 1 } }
+            if k != 26 { while b > a && is_js_space_or_lt(u[b - 1]) { b -= 1 } }
+            if a == 0 && b == len { return .Str(s) }
+            vm.new_str(u.slice(a, b))
+        },
+        28 | 29 => {
+            let ml = vm.to_length(a0)?
+            if ml <= len { return .Str(s) }
+            let fill: Vec<u16> = if a1 is .Undef { [32] } else { let fs = vm.to_string(a1)?; vm.units(fs) }
+            if fill.len() == 0 { return .Str(s) }
+            if ml > 536870888 { fail vm.throw_range("Invalid string length") }
+            let pad: Vec<u16> = []
+            let need = ml - len
+            let j: u64 = 0
+            while pad.len() < need { pad.push(fill[j % fill.len()]); j += 1 }
+            let out: Vec<u16> = []
+            if k == 28 { for c in pad { out.push(c) }; for c in u { out.push(c) } }
+            else { for c in u { out.push(c) }; for c in pad { out.push(c) } }
+            vm.new_str(move out)
+        },
+        30 => {
+            let n = vm.to_integer(a0)?
+            if n < 0.0 || n == std.f64.INFINITY { fail vm.throw_range("Invalid count value: $n") }
+            if n == 0.0 || len == 0 { return .Str(A_EMPTY) }
+            if n * len.to_f64() > 536870888.0 { fail vm.throw_range("Invalid string length") }
+            let out: Vec<u16> = []
+            for _ in 0..n.to_u64() { for c in u { out.push(c) } }
+            vm.new_str(move out)
+        },
+        32 => {
+            let out = u.clone()
+            for i in 0..argc {
+                let t = vm.to_string(vm.arg(base, argc, i))?
+                for c in vm.strs[t.to_u64()].units { out.push(c) }
+            }
+            vm.new_str(move out)
+        },
+        33 => {
+            let r = vm.to_integer(a0)?
+            let kf = if r >= 0.0 { r } else { len.to_f64() + r }
+            if kf < 0.0 || kf >= len.to_f64() { return .Undef }
+            vm.new_str([u[kf.to_u64()]])
+        },
+        34 => {
+            let t = vm.to_string(a0)?
+            .Num(vm.str_cmp(s, t).to_f64())
+        },
+        35 => {
+            if !(a0 is .Undef) {
+                let fs = vm.to_string(a0)?
+                let fu = vm.units(fs)
+                let ok = false
+                for nm in ["NFC", "NFD", "NFKC", "NFKD"] {
+                    let nu = utf16_of(nm)
+                    if nu == fu { ok = true }
+                }
+                if !ok { fail vm.throw_range("The normalization form should be one of NFC, NFD, NFKC, NFKD.") }
+            }
+            // TODO: Unicode normalization tables
+            .Str(s)
+        },
+        43 | 44 => {
+            let out: Vec<u16> = []
+            let i: u64 = 0
+            let well = true
+            while i < len {
+                let c = u[i]
+                if is_lead(c) && i + 1 < len && is_trail(u[i + 1]) {
+                    out.push(c); out.push(u[i + 1]); i += 2; continue
+                }
+                if is_lead(c) || is_trail(c) { well = false; out.push(0xFFFD) } else { out.push(c) }
+                i += 1
+            }
+            if k == 43 { return .Bool(well) }
+            vm.new_str(move out)
+        },
+        _ => fail vm.throw_type("unknown String native"),
+    }
+}
+
+pub fn is_cased_letter(c: u16) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7) || (c >= 0x370 && c <= 0x52F)
+}
+
+/// IsRegExp
+pub fn Vm.is_regexp(mut vm: Vm, v: Value) -> bool needs { Io } fails { Throw } {
+    let .Obj(o) = v else { return false }
+    let m = vm.get(o, .Sym(SYM_MATCH))?
+    if !(m is .Undef) { return vm.to_boolean(m) }
+    vm.objs[o.to_u64()].kind is .RegExp { .. }
+}
+
+/// GetMethod: undefined/null -> Undef; non-callable -> TypeError.
+pub fn Vm.get_method(mut vm: Vm, v: Value, k: PropKey) -> Value needs { Io } fails { Throw } {
+    let f = vm.get_v(v, k)?
+    if f.is_nullish() { return .Undef }
+    if !vm.is_callable(f) { fail vm.throw_type("${vm.key_display(k)} is not a function") }
+    f
+}
+
+/// replace / replaceAll / match / matchAll / search / split with a non-RegExp pattern.
+priv fn Vm.string_pattern_op(mut vm: Vm, k: u32, s: u32, a0: Value, a1: Value) -> Value needs { Io } fails { Throw } {
+    let u = vm.units(s)
+    if k == 36 || k == 37 {
+        let ps = vm.to_string(a0)?
+        let pat = vm.units(ps)
+        let functional = vm.is_callable(a1)
+        let repl_units: Vec<u16> = []
+        if !functional { let rs = vm.to_string(a1)?; repl_units = vm.units(rs) }
+        let positions: Vec<u64> = []
+        let adv = std.num.max(pat.len(), 1)
+        let p = find_units(u.view_of(), pat.view_of(), 0)
+        while p >= 0 {
+            positions.push(p.to_u64())
+            if k == 36 { break }
+            let next = p.to_u64() + adv
+            if next > u.len() { break }
+            p = find_units(u.view_of(), pat.view_of(), next)
+        }
+        let out: Vec<u16> = []
+        let end_last: u64 = 0
+        for pos in positions {
+            for c in u.slice(end_last, pos) { out.push(c) }
+            if functional {
+                let r = vm.call(a1, .Undef, [.Str(ps), .Num(pos.to_f64()), .Str(s)])?
+                let rs = vm.to_string(r)?
+                for c in vm.strs[rs.to_u64()].units { out.push(c) }
+            } else {
+                let rep = get_substitution(pat.view_of(), u.view_of(), pos, [], repl_units.view_of())
+                for c in rep { out.push(c) }
+            }
+            end_last = pos + pat.len()
+        }
+        for c in u.slice(end_last, u.len()) { out.push(c) }
+        return vm.new_str(move out)
+    }
+    if k == 38 || k == 39 || k == 40 {
+        // match/matchAll/search with a non-RegExp: create a RegExp from it
+        let rx = vm.regexp_create(a0, if k == 39 { vm.str_value("g") } else { Value.Undef })?
+        let sym = if k == 38 { SYM_MATCH } else if k == 39 { SYM_MATCH_ALL } else { SYM_SEARCH }
+        let m = vm.get_v(rx, .Sym(sym))?
+        return vm.call(m, rx, [.Str(s)])?
+    }
+    // split
+    let lim: u64 = if a1 is .Undef { 4294967295 } else { vm.to_uint32_v(a1)?.to_u64() }
+    let sep_s = vm.to_string(a0)?
+    let a = vm.new_array([])
+    vm.handles.push(.Obj(a))
+    if lim == 0 { return .Obj(a) }
+    if a0 is .Undef { vm.array_push(a, .Str(s)); return .Obj(a) }
+    let sep = vm.units(sep_s)
+    if sep.len() == 0 {
+        for c in u {
+            if vm.array_len(a).to_u64() >= lim { break }
+            let cs = vm.new_str([c])
+            vm.array_push(a, cs)
+        }
+        return .Obj(a)
+    }
+    if u.len() == 0 { vm.array_push(a, .Str(s)); return .Obj(a) }
+    let start: u64 = 0
+    let p = find_units(u.view_of(), sep.view_of(), 0)
+    while p >= 0 {
+        let pu = p.to_u64()
+        let piece = vm.new_str(u.slice(start, pu))
+        vm.array_push(a, piece)
+        if vm.array_len(a).to_u64() >= lim { return .Obj(a) }
+        start = pu + sep.len()
+        p = find_units(u.view_of(), sep.view_of(), start)
+    }
+    let tail = vm.new_str(u.slice(start, u.len()))
+    vm.array_push(a, tail)
+    .Obj(a)
+}
+
+/// GetSubstitution(matched, str, position, captures, replacement) without named groups.
+pub fn get_substitution(matched: [u16], s: [u16], pos: u64, caps: [Option<Vec<u16>>], repl: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let n = repl.len()
+    let m = caps.len()
+    let i: u64 = 0
+    while i < n {
+        let c = repl[i]
+        if c == 36 && i + 1 < n {
+            let d = repl[i + 1]
+            if d == 36 { out.push(36); i += 2; continue }
+            if d == 38 { for x in matched { out.push(x) }; i += 2; continue }
+            if d == 96 { for x in s[0..pos] { out.push(x) }; i += 2; continue }
+            if d == 39 {
+                let tail = std.num.min(pos + matched.len(), s.len())
+                for x in s[tail..s.len()] { out.push(x) }
+                i += 2
+                continue
+            }
+            if d >= 48 && d <= 57 {
+                let d1 = (d - 48).to_u64()
+                let used: u64 = 0
+                let idx: u64 = 0
+                if i + 2 < n && repl[i + 2] >= 48 && repl[i + 2] <= 57 {
+                    let d2 = d1 * 10 + (repl[i + 2] - 48).to_u64()
+                    if d2 >= 1 && d2 <= m { idx = d2; used = 3 }
+                }
+                if used == 0 && d1 >= 1 && d1 <= m { idx = d1; used = 2 }
+                if used > 0 {
+                    if caps[idx - 1] is .Some(cu) { for x in cu { out.push(x) } }
+                    i += used
+                    continue
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    out
+}
+
+/// %StringIteratorPrototype%.next
+priv fn Vm.string_iter_next(mut vm: Vm, this: Value) -> Value needs { Io } fails { Throw } {
+    let .Obj(it) = this else { fail vm.throw_type("next called on incompatible receiver") }
+    let Kind.BuiltinIter { target, pos, kind, src, done } = vm.objs[it.to_u64()].kind else {
+        fail vm.throw_type("next called on incompatible receiver")
+    }
+    if src != 1 { fail vm.throw_type("next called on incompatible receiver") }
+    let .Str(s) = target else { return vm.iter_result(.Undef, true) }
+    let len = vm.str_len(s)
+    if done || pos >= len {
+        vm.objs[it.to_u64()].kind = Kind.BuiltinIter { target, pos, kind, src, done: true }
+        return vm.iter_result(.Undef, true)
+    }
+    let (_, n) = code_point_at(vm.strs[s.to_u64()].units.view_of(), pos)
+    let piece = vm.strs[s.to_u64()].units.slice(pos, pos + n)
+    vm.objs[it.to_u64()].kind = Kind.BuiltinIter { target, pos: pos + n, kind, src, done }
+    let v = vm.new_str(move piece)
+    vm.iter_result(v, false)
+}

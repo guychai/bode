@@ -1,0 +1,139 @@
+/// Mark-sweep garbage collector over the object and string tables.
+///
+/// Collection only happens at safepoints in the interpreter (calls, backward jumps, closure
+/// creation), when every live value is reachable from VM roots. Natives that hold values across
+/// calls into JS must push them onto `vm.handles`.
+namespace bode
+
+pub fn Vm.maybe_gc(mut vm: Vm) {
+    if vm.allocs >= vm.gc_threshold { vm.gc() }
+}
+
+pub fn Vm.gc(mut vm: Vm) {
+    let work: Vec<Value> = []
+    // roots
+    for v in vm.stack { work.push(v) }
+    for f in vm.frames {
+        work.push(f.func)
+        work.push(f.this_val)
+        work.push(f.new_target)
+        work.push(f.args_obj)
+        work.push(f.gen)
+        if f.env != NONE { work.push(.Obj(f.env)) }
+    }
+    for h in vm.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
+    for v in vm.handles { work.push(v) }
+    work.push(vm.exc)
+    work.push(.Obj(vm.global))
+    for v in vm.global_lex { work.push(v) }
+    for i in vm.intr { if i != NONE { work.push(.Obj(i)) } }
+    for j in vm.jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2) }
+    vm.templates.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
+    for g in vm.gen_frames {
+        if g.live {
+            work.push(g.frame.func)
+            work.push(g.frame.this_val)
+            work.push(g.frame.new_target)
+            work.push(g.frame.args_obj)
+            work.push(g.frame.gen)
+            if g.frame.env != NONE { work.push(.Obj(g.frame.env)) }
+            for v in g.stack { work.push(v) }
+            for h in g.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
+        }
+    }
+    for s in vm.syms { work.push(s.desc) }
+    // mark
+    while work.len() > 0 {
+        let v = work.pop() ?? .Undef
+        match v {
+            .Str(s) => { vm.strs[s.to_u64()].mark = true },
+            .BigInt(b) => { vm.bigints[b.to_u64()].mark = true },
+            .Obj(o) => {
+                let oi = o.to_u64()
+                if vm.objs[oi].mark { continue }
+                vm.objs[oi].mark = true
+                work.push(vm.objs[oi].proto)
+                for p in vm.objs[oi].props {
+                    work.push(p.value)
+                    work.push(p.setter)
+                    if p.key is .Atom(a) { vm.strs[a.to_u64()].mark = true }
+                }
+                vm.mark_kind(o, mut work)
+            },
+            _ => {},
+        }
+    }
+    // sweep objects
+    let n = vm.objs.len()
+    let live: u64 = 0
+    for i in 0..n {
+        if vm.objs[i].mark {
+            vm.objs[i].mark = false
+            live += 1
+        } else if !(vm.objs[i].kind is .Free) {
+            vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], index: Map.new(), extensible: false, mark: false, class: 0 }
+            vm.free_objs.push(i.to_u32())
+        }
+    }
+    // sweep strings (atoms are permanent)
+    let ns = vm.strs.len()
+    for i in 0..ns {
+        if vm.strs[i].mark {
+            vm.strs[i].mark = false
+        } else if !vm.strs[i].atom && !vm.strs[i].free {
+            vm.strs[i] = JsStr { units: [], mark: false, atom: false, free: true }
+            vm.free_strs.push(i.to_u32())
+        }
+    }
+    vm.allocs = 0
+    // grow the threshold with the live heap so collection stays proportional
+    let t = live * 2
+    vm.gc_threshold = if t < 200000 { 200000 } else { t }
+}
+
+priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
+    match vm.objs[o.to_u64()].kind {
+        .Array { elems, .. } => { for v in elems { work.push(v) } },
+        .Closure { env, this_val, new_target, home, fields, .. } => {
+            if env != NONE { work.push(.Obj(env)) }
+            work.push(this_val)
+            work.push(new_target)
+            work.push(home)
+            work.push(fields)
+        },
+        .Native { data, .. } => work.push(data),
+        .Bound { target, this_val, args } => {
+            work.push(.Obj(target))
+            work.push(this_val)
+            for v in args { work.push(v) }
+        },
+        .Env { slots, parent } => {
+            for v in slots { work.push(v) }
+            if parent != NONE { work.push(.Obj(parent)) }
+        },
+        .Primitive(v) => work.push(v),
+        .RegExp { source, flags } => {
+            work.push(.Str(source))
+            work.push(.Str(flags))
+        },
+        .ForInIter { keys, obj, .. } => {
+            if obj != NONE { work.push(.Obj(obj)) }
+            for k in keys { if k is .Atom(a) { work.push(.Str(a)) } }
+        },
+        .MapData { keys, vals, .. } => {
+            for v in keys { work.push(v) }
+            for v in vals { work.push(v) }
+        },
+        .BuiltinIter { target, .. } => work.push(target),
+        .Promise { result, fulfill, reject, .. } => {
+            work.push(result)
+            for v in fulfill { work.push(v) }
+            for v in reject { work.push(v) }
+        },
+        .Proxy { target, handler, .. } => { work.push(target); work.push(handler) },
+        .TypedArray { buffer, .. } => work.push(.Obj(buffer)),
+        .DataView { buffer, .. } => work.push(.Obj(buffer)),
+        .WeakRef(v) => work.push(v),
+        _ => {},
+    }
+}

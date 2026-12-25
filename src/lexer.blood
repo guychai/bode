@@ -1,0 +1,795 @@
+/// Lexer: turns UTF-8 source bytes into tokens on demand. The parser drives it, so
+/// context-sensitive tokens (regex literals, template continuations) are rescanned on request.
+namespace bode
+
+pub const TK_EOF: u8 = 0
+pub const TK_NAME: u8 = 1
+pub const TK_NUM: u8 = 2
+pub const TK_STR: u8 = 3
+pub const TK_TEMPLATE: u8 = 4
+pub const TK_REGEX: u8 = 5
+pub const TK_PUNCT: u8 = 6
+pub const TK_PRIVATE: u8 = 7
+pub const TK_BIGINT: u8 = 8
+
+// Punctuators (Token.op when kind == TK_PUNCT)
+pub const P_LBRACE: u8 = 1
+pub const P_RBRACE: u8 = 2
+pub const P_LPAREN: u8 = 3
+pub const P_RPAREN: u8 = 4
+pub const P_LBRACK: u8 = 5
+pub const P_RBRACK: u8 = 6
+pub const P_DOT: u8 = 7
+pub const P_ELLIPSIS: u8 = 8
+pub const P_SEMI: u8 = 9
+pub const P_COMMA: u8 = 10
+pub const P_LT: u8 = 11
+pub const P_GT: u8 = 12
+pub const P_LE: u8 = 13
+pub const P_GE: u8 = 14
+pub const P_EQ: u8 = 15
+pub const P_NE: u8 = 16
+pub const P_SEQ: u8 = 17
+pub const P_SNE: u8 = 18
+pub const P_PLUS: u8 = 19
+pub const P_MINUS: u8 = 20
+pub const P_STAR: u8 = 21
+pub const P_SLASH: u8 = 22
+pub const P_PERCENT: u8 = 23
+pub const P_STARSTAR: u8 = 24
+pub const P_INC: u8 = 25
+pub const P_DEC: u8 = 26
+pub const P_SHL: u8 = 27
+pub const P_SAR: u8 = 28
+pub const P_SHR: u8 = 29
+pub const P_AMP: u8 = 30
+pub const P_PIPE: u8 = 31
+pub const P_CARET: u8 = 32
+pub const P_BANG: u8 = 33
+pub const P_TILDE: u8 = 34
+pub const P_AND: u8 = 35
+pub const P_OR: u8 = 36
+pub const P_NULLISH: u8 = 37
+pub const P_QUESTION: u8 = 38
+pub const P_OPTCHAIN: u8 = 39
+pub const P_COLON: u8 = 40
+pub const P_ASSIGN: u8 = 41
+pub const P_PLUS_ASSIGN: u8 = 42
+pub const P_MINUS_ASSIGN: u8 = 43
+pub const P_STAR_ASSIGN: u8 = 44
+pub const P_SLASH_ASSIGN: u8 = 45
+pub const P_PERCENT_ASSIGN: u8 = 46
+pub const P_STARSTAR_ASSIGN: u8 = 47
+pub const P_SHL_ASSIGN: u8 = 48
+pub const P_SAR_ASSIGN: u8 = 49
+pub const P_SHR_ASSIGN: u8 = 50
+pub const P_AMP_ASSIGN: u8 = 51
+pub const P_PIPE_ASSIGN: u8 = 52
+pub const P_CARET_ASSIGN: u8 = 53
+pub const P_AND_ASSIGN: u8 = 54
+pub const P_OR_ASSIGN: u8 = 55
+pub const P_NULLISH_ASSIGN: u8 = 56
+pub const P_ARROW: u8 = 57
+pub const P_AT: u8 = 58
+pub const P_HASH: u8 = 59
+
+pub const NONE: u32 = 4294967295
+
+@derive(Copy)
+pub struct Token {
+    kind: u8 = 0
+    op: u8 = 0
+    start: u32 = 0
+    end: u32 = 0
+    /// A line terminator appeared between the previous token and this one.
+    nl_before: bool = false
+    /// Numeric value for TK_NUM.
+    num: f64 = 0.0
+    /// String-pool index: identifier name (TK_NAME/TK_PRIVATE), cooked string (TK_STR/TK_TEMPLATE),
+    /// regex body (TK_REGEX).
+    sval: u32 = 4294967295
+    /// Secondary string-pool index: raw template text, regex flags.
+    sval2: u32 = 4294967295
+    /// Identifier was written with a `\u` escape (cannot act as a keyword).
+    escaped: bool = false
+    /// Template token ends with `${` (true) or a backtick (false).
+    tpl_cont: bool = false
+    /// Template cooked value is invalid (only legal in tagged templates).
+    tpl_bad: bool = false
+    /// String literal contained a legacy octal escape or \8 \9 (illegal in strict mode).
+    legacy_octal: bool = false
+}
+
+@derive(Show)
+pub struct SyntaxError { pos: u32, msg: str }
+
+/// Interned UTF-16 strings shared by the lexer, the parser and the AST.
+pub struct StrPool { items: Vec<Vec<u16>>, index: Map<Vec<u16>, u32> }
+
+pub fn StrPool.new() -> StrPool { StrPool { items: [], index: Map.new() } }
+
+pub fn StrPool.intern(mut p: StrPool, move s: Vec<u16>) -> u32 {
+    if p.index.get_view(s) is .Some(id) { return id.to_owned() }
+    let id = p.items.len().to_u32()
+    p.items.push(s.clone())
+    p.index.insert(move s, id)
+    id
+}
+
+pub fn StrPool.intern_str(mut p: StrPool, s: str) -> u32 {
+    p.intern(utf16_of(s))
+}
+
+/// UTF-16 code units of a UTF-8 Blood string.
+pub fn utf16_of(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    for c in s.chars() { push_code_point(mut out, c) }
+    out
+}
+
+pub fn push_code_point(mut out: Vec<u16>, c: u32) {
+    if c < 0x10000 {
+        out.push(c.to_u16())
+    } else {
+        let v = c - 0x10000
+        out.push((0xD800 + (v >> 10)).to_u16())
+        out.push((0xDC00 + (v & 0x3FF)).to_u16())
+    }
+}
+
+/// UTF-8 text of UTF-16 code units (lone surrogates become U+FFFD).
+pub fn utf8_of(u: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(u.len())
+    let n = u.len()
+    let i: u64 = 0
+    while i < n {
+        let c = u[i].to_u32()
+        i += 1
+        let cp: u32 = c
+        if c >= 0xD800 && c < 0xDC00 && i < n {
+            let d = u[i].to_u32()
+            if d >= 0xDC00 && d < 0xE000 {
+                cp = 0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00)
+                i += 1
+            } else {
+                cp = 0xFFFD
+            }
+        } else if c >= 0xD800 && c < 0xE000 {
+            cp = 0xFFFD
+        }
+        push_utf8(mut b, cp)
+    }
+    b.to_str() ?? ""
+}
+
+pub fn push_utf8(mut b: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub struct Lexer {
+    src: Vec<u8>
+    pos: u64
+    pool: StrPool
+}
+
+pub fn Lexer.new(move src: Vec<u8>) -> Lexer {
+    Lexer { src, pos: 0, pool: StrPool.new() }
+}
+
+priv fn Lexer.peek_at(l: Lexer, off: u64) -> u8 {
+    let i = l.pos + off
+    if i < l.src.len() { l.src[i] } else { 0 }
+}
+
+priv fn Lexer.err(l: Lexer, msg: str) -> SyntaxError {
+    SyntaxError { pos: l.pos.to_u32(), msg: msg.clone() }
+}
+
+/// Decodes the UTF-8 code point at `pos`; returns (code point, byte length).
+pub fn Lexer.cp_at(l: Lexer, pos: u64) -> (u32, u64) {
+    let n = l.src.len()
+    if pos >= n { return (0, 0) }
+    let b0 = l.src[pos].to_u32()
+    if b0 < 0x80 { return (b0, 1) }
+    if b0 < 0xE0 && pos + 1 < n {
+        return (((b0 & 0x1F) << 6) | (l.src[pos + 1].to_u32() & 0x3F), 2)
+    }
+    if b0 < 0xF0 && pos + 2 < n {
+        return (((b0 & 0x0F) << 12) | ((l.src[pos + 1].to_u32() & 0x3F) << 6) | (l.src[pos + 2].to_u32() & 0x3F), 3)
+    }
+    if pos + 3 < n {
+        return (((b0 & 0x07) << 18) | ((l.src[pos + 1].to_u32() & 0x3F) << 12) | ((l.src[pos + 2].to_u32() & 0x3F) << 6) | (l.src[pos + 3].to_u32() & 0x3F), 4)
+    }
+    (0xFFFD, 1)
+}
+
+pub fn is_line_terminator(c: u32) -> bool {
+    c == 0x0A || c == 0x0D || c == 0x2028 || c == 0x2029
+}
+
+pub fn is_whitespace_cp(c: u32) -> bool {
+    c == 0x09 || c == 0x0B || c == 0x0C || c == 0x20 || c == 0xA0 || c == 0xFEFF ||
+        c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+pub fn is_id_start(c: u32) -> bool {
+    if c < 0x80 {
+        (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || c == 0x24 || c == 0x5F
+    } else {
+        is_unicode_id_start(c)
+    }
+}
+
+pub fn is_id_part(c: u32) -> bool {
+    if c < 0x80 {
+        (c >= 0x61 && c <= 0x7A) || (c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39) || c == 0x24 || c == 0x5F
+    } else {
+        c == 0x200C || c == 0x200D || is_unicode_id_continue(c)
+    }
+}
+
+/// Approximation of Unicode ID_Start for non-ASCII code points: letters in the common scripts.
+/// TODO: replace with generated tables from DerivedCoreProperties.txt.
+pub fn is_unicode_id_start(c: u32) -> bool {
+    if is_whitespace_cp(c) || is_line_terminator(c) { return false }
+    if c == 0x2E2F { return false }
+    if c >= 0x2000 && c <= 0x206F { return false }
+    if c >= 0x2190 && c <= 0x2BFF { return false }
+    if c >= 0x3000 && c <= 0x303F { return c == 0x3005 || c == 0x3006 || c == 0x3007 || (c >= 0x3021 && c <= 0x3029) || (c >= 0x3031 && c <= 0x3035) || (c >= 0x3038 && c <= 0x303C) }
+    if c >= 0xD800 && c <= 0xDFFF { return false }
+    if c >= 0xFE00 && c <= 0xFE0F { return false }
+    if c == 0xFEFF { return false }
+    if c >= 0xFF00 && c <= 0xFF20 { return false }
+    if c >= 0x0300 && c <= 0x036F { return false }
+    if c == 0xB7 || c == 0xD7 || c == 0xF7 { return false }
+    if c >= 0xA1 && c <= 0xBF { return c == 0xAA || c == 0xB5 || c == 0xBA }
+    true
+}
+
+pub fn is_unicode_id_continue(c: u32) -> bool {
+    if c >= 0x0300 && c <= 0x036F { return true }
+    if c == 0xB7 { return true }
+    if c >= 0x203F && c <= 0x2040 { return true }
+    is_unicode_id_start(c)
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+    else { 99 }
+}
+
+/// Skips whitespace and comments. Returns whether a line terminator was crossed.
+pub fn Lexer.skip_trivia(mut l: Lexer) -> bool fails { SyntaxError } {
+    let nl = false
+    let n = l.src.len()
+    while l.pos < n {
+        let b = l.src[l.pos]
+        if b == ' ' || b == '\t' || b == 0x0B || b == 0x0C {
+            l.pos += 1
+        } else if b == '\n' || b == '\r' {
+            nl = true
+            l.pos += 1
+        } else if b == '/' && l.peek_at(1) == '/' {
+            l.pos += 2
+            while l.pos < n {
+                let (c, len) = l.cp_at(l.pos)
+                if is_line_terminator(c) { break }
+                l.pos += len
+            }
+        } else if b == '/' && l.peek_at(1) == '*' {
+            l.pos += 2
+            let closed = false
+            while l.pos < n {
+                if l.src[l.pos] == '*' && l.peek_at(1) == '/' {
+                    l.pos += 2
+                    closed = true
+                    break
+                }
+                let (c, len) = l.cp_at(l.pos)
+                if is_line_terminator(c) { nl = true }
+                l.pos += len
+            }
+            if !closed { fail l.err("unterminated comment") }
+        } else if b == '<' && l.peek_at(1) == '!' && l.peek_at(2) == '-' && l.peek_at(3) == '-' {
+            // HTML-like comment (Annex B, scripts only)
+            l.pos += 4
+            while l.pos < n {
+                let (c, len) = l.cp_at(l.pos)
+                if is_line_terminator(c) { break }
+                l.pos += len
+            }
+        } else if b == '-' && l.peek_at(1) == '-' && l.peek_at(2) == '>' && (nl || l.pos == 0) {
+            l.pos += 3
+            while l.pos < n {
+                let (c, len) = l.cp_at(l.pos)
+                if is_line_terminator(c) { break }
+                l.pos += len
+            }
+        } else if b >= 0x80 {
+            let (c, len) = l.cp_at(l.pos)
+            if is_line_terminator(c) { nl = true; l.pos += len }
+            else if is_whitespace_cp(c) { l.pos += len }
+            else { break }
+        } else {
+            break
+        }
+    }
+    nl
+}
+
+/// Scans the next token. `/` is always scanned as a division punctuator; the parser rescans it
+/// with `rescan_regex` where a regular expression may start.
+pub fn Lexer.next(mut l: Lexer) -> Token fails { SyntaxError } {
+    let nl = l.skip_trivia()?
+    let start = l.pos
+    let t = Token { start: start.to_u32(), nl_before: nl }
+    if l.pos >= l.src.len() {
+        return Token { kind: TK_EOF, end: start.to_u32(), ..t }
+    }
+    let b = l.src[l.pos]
+    if b == '"' || b == '\'' {
+        return l.scan_string(t, b)?
+    }
+    if b == '`' {
+        l.pos += 1
+        return l.scan_template(t)?
+    }
+    if (b >= '0' && b <= '9') || (b == '.' && l.peek_at(1) >= '0' && l.peek_at(1) <= '9') {
+        return l.scan_number(t)?
+    }
+    if b == '#' {
+        l.pos += 1
+        let (c, _) = l.cp_at(l.pos)
+        if is_id_start(c) || c == '\\' {
+            let id = l.scan_ident(t)?
+            return Token { kind: TK_PRIVATE, start: start.to_u32(), ..id }
+        }
+        return Token { kind: TK_PUNCT, op: P_HASH, end: l.pos.to_u32(), ..t }
+    }
+    let (c, _) = l.cp_at(l.pos)
+    if is_id_start(c) || b == '\\' {
+        return l.scan_ident(t)?
+    }
+    l.scan_punct(t)?
+}
+
+priv fn Lexer.punct(mut l: Lexer, t: Token, op: u8, len: u64) -> Token {
+    l.pos += len
+    Token { kind: TK_PUNCT, op, end: l.pos.to_u32(), ..t }
+}
+
+priv fn Lexer.scan_punct(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    let b = l.src[l.pos]
+    let b1 = l.peek_at(1)
+    let b2 = l.peek_at(2)
+    let b3 = l.peek_at(3)
+    match b {
+        '{' => l.punct(t, P_LBRACE, 1),
+        '}' => l.punct(t, P_RBRACE, 1),
+        '(' => l.punct(t, P_LPAREN, 1),
+        ')' => l.punct(t, P_RPAREN, 1),
+        '[' => l.punct(t, P_LBRACK, 1),
+        ']' => l.punct(t, P_RBRACK, 1),
+        ';' => l.punct(t, P_SEMI, 1),
+        ',' => l.punct(t, P_COMMA, 1),
+        ':' => l.punct(t, P_COLON, 1),
+        '~' => l.punct(t, P_TILDE, 1),
+        '@' => l.punct(t, P_AT, 1),
+        '.' => if b1 == '.' && b2 == '.' { l.punct(t, P_ELLIPSIS, 3) } else { l.punct(t, P_DOT, 1) },
+        '<' => if b1 == '<' { if b2 == '=' { l.punct(t, P_SHL_ASSIGN, 3) } else { l.punct(t, P_SHL, 2) } }
+            else if b1 == '=' { l.punct(t, P_LE, 2) } else { l.punct(t, P_LT, 1) },
+        '>' => if b1 == '>' {
+                if b2 == '>' { if b3 == '=' { l.punct(t, P_SHR_ASSIGN, 4) } else { l.punct(t, P_SHR, 3) } }
+                else if b2 == '=' { l.punct(t, P_SAR_ASSIGN, 3) } else { l.punct(t, P_SAR, 2) }
+            } else if b1 == '=' { l.punct(t, P_GE, 2) } else { l.punct(t, P_GT, 1) },
+        '=' => if b1 == '=' { if b2 == '=' { l.punct(t, P_SEQ, 3) } else { l.punct(t, P_EQ, 2) } }
+            else if b1 == '>' { l.punct(t, P_ARROW, 2) } else { l.punct(t, P_ASSIGN, 1) },
+        '!' => if b1 == '=' { if b2 == '=' { l.punct(t, P_SNE, 3) } else { l.punct(t, P_NE, 2) } } else { l.punct(t, P_BANG, 1) },
+        '+' => if b1 == '+' { l.punct(t, P_INC, 2) } else if b1 == '=' { l.punct(t, P_PLUS_ASSIGN, 2) } else { l.punct(t, P_PLUS, 1) },
+        '-' => if b1 == '-' { l.punct(t, P_DEC, 2) } else if b1 == '=' { l.punct(t, P_MINUS_ASSIGN, 2) } else { l.punct(t, P_MINUS, 1) },
+        '*' => if b1 == '*' { if b2 == '=' { l.punct(t, P_STARSTAR_ASSIGN, 3) } else { l.punct(t, P_STARSTAR, 2) } }
+            else if b1 == '=' { l.punct(t, P_STAR_ASSIGN, 2) } else { l.punct(t, P_STAR, 1) },
+        '/' => if b1 == '=' { l.punct(t, P_SLASH_ASSIGN, 2) } else { l.punct(t, P_SLASH, 1) },
+        '%' => if b1 == '=' { l.punct(t, P_PERCENT_ASSIGN, 2) } else { l.punct(t, P_PERCENT, 1) },
+        '&' => if b1 == '&' { if b2 == '=' { l.punct(t, P_AND_ASSIGN, 3) } else { l.punct(t, P_AND, 2) } }
+            else if b1 == '=' { l.punct(t, P_AMP_ASSIGN, 2) } else { l.punct(t, P_AMP, 1) },
+        '|' => if b1 == '|' { if b2 == '=' { l.punct(t, P_OR_ASSIGN, 3) } else { l.punct(t, P_OR, 2) } }
+            else if b1 == '=' { l.punct(t, P_PIPE_ASSIGN, 2) } else { l.punct(t, P_PIPE, 1) },
+        '^' => if b1 == '=' { l.punct(t, P_CARET_ASSIGN, 2) } else { l.punct(t, P_CARET, 1) },
+        '?' => if b1 == '?' { if b2 == '=' { l.punct(t, P_NULLISH_ASSIGN, 3) } else { l.punct(t, P_NULLISH, 2) } }
+            else if b1 == '.' && !(b2 >= '0' && b2 <= '9') { l.punct(t, P_OPTCHAIN, 2) } else { l.punct(t, P_QUESTION, 1) },
+        _ => fail l.err("unexpected character"),
+    }
+}
+
+/// Reads `\uXXXX` or `\u{X...}` at l.pos (pointing at the `u`). Returns the code point.
+priv fn Lexer.read_unicode_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
+    l.pos += 1
+    if l.peek_at(0) == '{' {
+        l.pos += 1
+        let v: u32 = 0
+        let digits: u64 = 0
+        while l.pos < l.src.len() && l.src[l.pos] != '}' {
+            let h = hex_val(l.src[l.pos])
+            if h > 15 { fail l.err("invalid unicode escape") }
+            v = v * 16 + h
+            if v > 0x10FFFF { fail l.err("unicode escape out of range") }
+            digits += 1
+            l.pos += 1
+        }
+        if digits == 0 || l.pos >= l.src.len() { fail l.err("invalid unicode escape") }
+        l.pos += 1
+        return v
+    }
+    let v: u32 = 0
+    for _ in 0..4u64 {
+        let h = hex_val(l.peek_at(0))
+        if h > 15 { fail l.err("invalid unicode escape") }
+        v = v * 16 + h
+        l.pos += 1
+    }
+    v
+}
+
+priv fn Lexer.scan_ident(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    let units: Vec<u16> = []
+    let escaped = false
+    let first = true
+    while l.pos < l.src.len() {
+        let b = l.src[l.pos]
+        if b == '\\' {
+            if l.peek_at(1) != 'u' { fail l.err("invalid escape in identifier") }
+            l.pos += 1
+            let cp = l.read_unicode_escape()?
+            if first { if !is_id_start(cp) { fail l.err("invalid identifier start") } }
+            else { if !is_id_part(cp) { fail l.err("invalid identifier part") } }
+            push_code_point(mut units, cp)
+            escaped = true
+        } else {
+            let (c, len) = l.cp_at(l.pos)
+            let ok = if first { is_id_start(c) } else { is_id_part(c) }
+            if !ok { break }
+            push_code_point(mut units, c)
+            l.pos += len
+        }
+        first = false
+    }
+    let id = l.pool.intern(move units)
+    Token { kind: TK_NAME, end: l.pos.to_u32(), sval: id, escaped, ..t }
+}
+
+priv fn Lexer.scan_digits(mut l: Lexer, radix: u32, mut out: std.bytes.Bytes) -> u64 fails { SyntaxError } {
+    let count: u64 = 0
+    let last_sep = false
+    while l.pos < l.src.len() {
+        let b = l.src[l.pos]
+        if b == '_' {
+            if count == 0 || last_sep { fail l.err("invalid numeric separator") }
+            last_sep = true
+            l.pos += 1
+            continue
+        }
+        let h = hex_val(b)
+        if h >= radix { break }
+        out.push_byte(b)
+        count += 1
+        last_sep = false
+        l.pos += 1
+    }
+    if last_sep { fail l.err("invalid numeric separator") }
+    count
+}
+
+priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    let b = l.src[l.pos]
+    let b1 = l.peek_at(1)
+    let digits = std.bytes.Bytes.new()
+    if b == '0' && (b1 == 'x' || b1 == 'X' || b1 == 'o' || b1 == 'O' || b1 == 'b' || b1 == 'B') {
+        let radix: u32 = if b1 == 'x' || b1 == 'X' { 16 } else if b1 == 'o' || b1 == 'O' { 8 } else { 2 }
+        l.pos += 2
+        let n = l.scan_digits(radix, mut digits)?
+        if n == 0 { fail l.err("missing digits") }
+        let is_big = l.peek_at(0) == 'n'
+        if is_big { l.pos += 1 }
+        l.check_after_number()?
+        let v: f64 = 0.0
+        for d in digits.view_of() { v = v * radix.to_f64() + hex_val(d).to_f64() }
+        if is_big {
+            let raw = std.bytes.Bytes.new()
+            raw.push_byte('0')
+            raw.push_byte(b1)
+            raw.push_bytes(digits.view_of())
+            let s = raw.to_str() ?? ""
+            let id = l.pool.intern_str(s)
+            return Token { kind: TK_BIGINT, end: l.pos.to_u32(), sval: id, ..t }
+        }
+        return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, ..t }
+    }
+    // Legacy octal (0777) / non-octal decimal (089).
+    if b == '0' && b1 >= '0' && b1 <= '9' {
+        l.pos += 1
+        let octal = true
+        let v: f64 = 0.0
+        while l.pos < l.src.len() && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+            let d = l.src[l.pos]
+            if d >= '8' { octal = false }
+            digits.push_byte(d)
+            l.pos += 1
+        }
+        if octal {
+            for d in digits.view_of() { v = v * 8.0 + (d - '0').to_f64() }
+            l.check_after_number()?
+            return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, legacy_octal: true, ..t }
+        }
+        // decimal with leading zero: may continue with fraction/exponent
+        if l.peek_at(0) == '.' {
+            digits.push_byte('.')
+            l.pos += 1
+            let _ = l.scan_digits(10, mut digits)?
+        }
+        l.scan_exponent(mut digits)?
+        l.check_after_number()?
+        let s = digits.to_str() ?? "0"
+        let v2 = std.num.parse_f64(s) ?? 0.0
+        return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v2, legacy_octal: true, ..t }
+    }
+    let int_digits = l.scan_digits(10, mut digits)?
+    let is_big = false
+    if l.peek_at(0) == 'n' && int_digits > 0 {
+        if b == '0' && int_digits > 1 { fail l.err("invalid BigInt literal") }
+        l.pos += 1
+        is_big = true
+    } else {
+        if l.peek_at(0) == '.' {
+            digits.push_byte('.')
+            l.pos += 1
+            let _ = l.scan_digits(10, mut digits)?
+        }
+        l.scan_exponent(mut digits)?
+    }
+    l.check_after_number()?
+    let s = digits.to_str() ?? "0"
+    if is_big {
+        let id = l.pool.intern_str(s)
+        return Token { kind: TK_BIGINT, end: l.pos.to_u32(), sval: id, ..t }
+    }
+    let text: str = if s.starts_with(".") { "0$s" } else { s }
+    let v = std.num.parse_f64(text) ?? 0.0
+    Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, ..t }
+}
+
+priv fn Lexer.scan_exponent(mut l: Lexer, mut digits: std.bytes.Bytes) fails { SyntaxError } {
+    let e = l.peek_at(0)
+    if e == 'e' || e == 'E' {
+        digits.push_byte('e')
+        l.pos += 1
+        let sign = l.peek_at(0)
+        if sign == '+' || sign == '-' { digits.push_byte(sign); l.pos += 1 }
+        let n = l.scan_digits(10, mut digits)?
+        if n == 0 { fail l.err("missing exponent") }
+    }
+}
+
+priv fn Lexer.check_after_number(l: Lexer) fails { SyntaxError } {
+    let (c, _) = l.cp_at(l.pos)
+    if l.pos < l.src.len() && (is_id_start(c) || (c >= '0' && c <= '9') || c == '\\') {
+        fail l.err("identifier starts immediately after numeric literal")
+    }
+}
+
+/// Reads one escape sequence after a backslash (l.pos at the char after `\`), appending to `out`.
+/// Returns 0 on success, 1 when it was a legacy octal / \8 \9 escape, 2 when invalid in templates.
+priv fn Lexer.read_escape(mut l: Lexer, mut out: Vec<u16>, in_template: bool) -> u8 fails { SyntaxError } {
+    let b = l.peek_at(0)
+    match b {
+        'n' => { out.push(10); l.pos += 1; 0 },
+        't' => { out.push(9); l.pos += 1; 0 },
+        'r' => { out.push(13); l.pos += 1; 0 },
+        'b' => { out.push(8); l.pos += 1; 0 },
+        'f' => { out.push(12); l.pos += 1; 0 },
+        'v' => { out.push(11); l.pos += 1; 0 },
+        '\r' => { l.pos += 1; if l.peek_at(0) == '\n' { l.pos += 1 }; 0 },
+        '\n' => { l.pos += 1; 0 },
+        'x' => {
+            let h1 = hex_val(l.peek_at(1))
+            let h2 = hex_val(l.peek_at(2))
+            if h1 > 15 || h2 > 15 {
+                if in_template { l.pos += 1; return 2 }
+                fail l.err("invalid hex escape")
+            }
+            out.push((h1 * 16 + h2).to_u16())
+            l.pos += 3
+            0
+        },
+        'u' => {
+            if in_template {
+                let save = l.pos
+                let r = try { l.read_unicode_escape()? } catch { SyntaxError { .. } => 0xFFFFFFFF }
+                if r == 0xFFFFFFFF { l.pos = save + 1; return 2 }
+                push_code_point(mut out, r)
+                return 0
+            }
+            let cp = l.read_unicode_escape()?
+            push_code_point(mut out, cp)
+            0
+        },
+        _ => {
+            if b >= '0' && b <= '7' {
+                if b == '0' && !(l.peek_at(1) >= '0' && l.peek_at(1) <= '9') {
+                    out.push(0)
+                    l.pos += 1
+                    return 0
+                }
+                if in_template { l.pos += 1; return 2 }
+                // legacy octal: up to 3 digits, value <= 255
+                let v: u32 = (b - '0').to_u32()
+                l.pos += 1
+                let c1 = l.peek_at(0)
+                if c1 >= '0' && c1 <= '7' {
+                    v = v * 8 + (c1 - '0').to_u32()
+                    l.pos += 1
+                    let c2 = l.peek_at(0)
+                    if b <= '3' && c2 >= '0' && c2 <= '7' {
+                        v = v * 8 + (c2 - '0').to_u32()
+                        l.pos += 1
+                    }
+                }
+                out.push(v.to_u16())
+                return 1
+            }
+            if b == '8' || b == '9' {
+                if in_template { l.pos += 1; return 2 }
+                out.push(b.to_u16())
+                l.pos += 1
+                return 1
+            }
+            let (c, len) = l.cp_at(l.pos)
+            if c == 0x2028 || c == 0x2029 { l.pos += len; return 0 }
+            push_code_point(mut out, c)
+            l.pos += len
+            0
+        },
+    }
+}
+
+priv fn Lexer.scan_string(mut l: Lexer, t: Token, quote: u8) -> Token fails { SyntaxError } {
+    l.pos += 1
+    let out: Vec<u16> = []
+    let legacy = false
+    loop {
+        if l.pos >= l.src.len() { fail l.err("unterminated string literal") }
+        let b = l.src[l.pos]
+        if b == quote { l.pos += 1; break }
+        if b == '\\' {
+            l.pos += 1
+            let r = l.read_escape(mut out, false)?
+            if r == 1 { legacy = true }
+            continue
+        }
+        if b == '\n' || b == '\r' { fail l.err("unterminated string literal") }
+        let (c, len) = l.cp_at(l.pos)
+        push_code_point(mut out, c)
+        l.pos += len
+    }
+    let id = l.pool.intern(move out)
+    Token { kind: TK_STR, end: l.pos.to_u32(), sval: id, legacy_octal: legacy, ..t }
+}
+
+/// Scans template characters after a backtick or a `}` closing a substitution.
+pub fn Lexer.scan_template(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    let cooked: Vec<u16> = []
+    let raw: Vec<u16> = []
+    let bad = false
+    let cont = false
+    loop {
+        if l.pos >= l.src.len() { fail l.err("unterminated template literal") }
+        let b = l.src[l.pos]
+        if b == '`' { l.pos += 1; break }
+        if b == '$' && l.peek_at(1) == '{' { l.pos += 2; cont = true; break }
+        if b == '\\' {
+            let esc_start = l.pos
+            l.pos += 1
+            let r = l.read_escape(mut cooked, true)?
+            if r == 2 { bad = true }
+            // raw text: copy source bytes, normalizing CRLF/CR to LF
+            let i = esc_start
+            while i < l.pos {
+                let (c, len) = l.cp_at(i)
+                if c == '\r' {
+                    raw.push(10)
+                    if i + 1 < l.pos && l.src[i + 1] == '\n' { i += 1 }
+                    i += 1
+                } else {
+                    push_code_point(mut raw, c)
+                    i += len
+                }
+            }
+            continue
+        }
+        if b == '\r' {
+            l.pos += 1
+            if l.peek_at(0) == '\n' { l.pos += 1 }
+            cooked.push(10)
+            raw.push(10)
+            continue
+        }
+        let (c, len) = l.cp_at(l.pos)
+        push_code_point(mut cooked, c)
+        push_code_point(mut raw, c)
+        l.pos += len
+    }
+    let cid = l.pool.intern(move cooked)
+    let rid = l.pool.intern(move raw)
+    Token { kind: TK_TEMPLATE, end: l.pos.to_u32(), sval: cid, sval2: rid, tpl_cont: cont, tpl_bad: bad, ..t }
+}
+
+/// Rescans from a `/` or `/=` token start as a regular expression literal.
+pub fn Lexer.rescan_regex(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    l.pos = t.start.to_u64() + 1
+    let body: Vec<u16> = []
+    let in_class = false
+    loop {
+        if l.pos >= l.src.len() { fail l.err("unterminated regular expression") }
+        let (c, len) = l.cp_at(l.pos)
+        if is_line_terminator(c) { fail l.err("unterminated regular expression") }
+        if c == '\\' {
+            push_code_point(mut body, c)
+            l.pos += 1
+            let (c2, len2) = l.cp_at(l.pos)
+            if is_line_terminator(c2) || l.pos >= l.src.len() { fail l.err("unterminated regular expression") }
+            push_code_point(mut body, c2)
+            l.pos += len2
+            continue
+        }
+        if c == '[' { in_class = true }
+        else if c == ']' { in_class = false }
+        else if c == '/' && !in_class { l.pos += 1; break }
+        push_code_point(mut body, c)
+        l.pos += len
+    }
+    let flags: Vec<u16> = []
+    while l.pos < l.src.len() {
+        let (c, len) = l.cp_at(l.pos)
+        if c == '\\' { fail l.err("invalid regular expression flags") }
+        if !is_id_part(c) { break }
+        push_code_point(mut flags, c)
+        l.pos += len
+    }
+    let bid = l.pool.intern(move body)
+    let fid = l.pool.intern(move flags)
+    Token { kind: TK_REGEX, end: l.pos.to_u32(), sval: bid, sval2: fid, nl_before: t.nl_before, start: t.start }
+}
+
+/// Rescans from a `}` token as the continuation of a template literal.
+pub fn Lexer.rescan_template(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
+    l.pos = t.start.to_u64() + 1
+    l.scan_template(Token { start: t.start, nl_before: t.nl_before })?
+}
+
+/// 1-based line and column of a byte offset.
+pub fn line_col(src: [u8], pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 1
+    let i: u64 = 0
+    while i < pos && i < src.len() {
+        if src[i] == '\n' { line += 1; col = 1 } else { col += 1 }
+        i += 1
+    }
+    (line, col)
+}

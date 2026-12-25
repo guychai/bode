@@ -1,0 +1,324 @@
+/// Realm setup and native-function dispatch.
+///
+/// Every built-in function is a `Kind.Native { id }` object. Ids are grouped by module in
+/// ranges of 100 (see the N_* bases); `call_native` routes each range to its module, which
+/// matches on the id. Add a module by claiming a new range.
+namespace bode
+
+pub const N_GLOBAL: u32 = 0
+pub const N_OBJECT: u32 = 100
+pub const N_FUNCTION: u32 = 200
+pub const N_ARRAY: u32 = 300
+pub const N_STRING: u32 = 400
+pub const N_NUMBER: u32 = 500
+pub const N_BOOLEAN: u32 = 600
+pub const N_SYMBOL: u32 = 700
+pub const N_ERROR: u32 = 800
+pub const N_MATH: u32 = 900
+pub const N_JSON: u32 = 1000
+pub const N_REFLECT: u32 = 1100
+pub const N_MAP: u32 = 1200
+pub const N_PROMISE: u32 = 1300
+pub const N_ITER: u32 = 1400
+pub const N_REGEXP: u32 = 1500
+pub const N_DATE: u32 = 1600
+pub const N_PROXY: u32 = 1700
+pub const N_BIGINT: u32 = 1800
+pub const N_TYPED: u32 = 1900
+pub const N_GENERATOR: u32 = 2000
+pub const N_NODE: u32 = 3000
+
+pub fn Vm.call_native(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    if id < N_OBJECT { return vm.native_global(id, f, this, base, argc, nt)? }
+    if id < N_FUNCTION { return vm.native_object(id, f, this, base, argc, nt)? }
+    if id < N_ARRAY { return vm.native_function(id, f, this, base, argc, nt)? }
+    if id < N_STRING { return vm.native_array(id, f, this, base, argc, nt)? }
+    if id < N_NUMBER { return vm.native_string(id, f, this, base, argc, nt)? }
+    if id < N_BOOLEAN { return vm.native_number(id, f, this, base, argc, nt)? }
+    if id < N_SYMBOL { return vm.native_boolean(id, f, this, base, argc, nt)? }
+    if id < N_ERROR { return vm.native_symbol(id, f, this, base, argc, nt)? }
+    if id < N_MATH { return vm.native_error(id, f, this, base, argc, nt)? }
+    if id < N_JSON { return vm.native_math(id, f, this, base, argc, nt)? }
+    fail vm.throw_type("native function $id is not implemented")
+}
+
+// ---------------------------------------------------------------- helpers for defining builtins
+
+/// Creates a native function object.
+pub fn Vm.native_fn(mut vm: Vm, name: str, length: u32, id: u32, ctor: bool) -> u32 {
+    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let o = vm.alloc(Kind.Native { id, ctor, data: .Undef }, fp, CLASS_FUNCTION)
+    vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: .Num(length.to_f64()), setter: .Undef, flags: F_CONFIGURABLE })
+    let n = vm.intern_str(name)
+    vm.push_prop(o, Prop { key: .Atom(A_NAME), value: .Str(n), setter: .Undef, flags: F_CONFIGURABLE })
+    o
+}
+
+/// Defines a non-enumerable method on `o`.
+pub fn Vm.def_method(mut vm: Vm, o: u32, name: str, length: u32, id: u32) -> u32 {
+    let f = vm.native_fn(name, length, id, false)
+    let a = vm.intern_str(name)
+    let k = vm.key_of_atom(a)
+    vm.put(o, k, .Obj(f), F_HIDDEN)
+    f
+}
+
+/// Defines a symbol-keyed method; name is e.g. "[Symbol.iterator]".
+pub fn Vm.def_sym_method(mut vm: Vm, o: u32, sym: u32, name: str, length: u32, id: u32) -> u32 {
+    let f = vm.native_fn(name, length, id, false)
+    vm.put(o, .Sym(sym), .Obj(f), F_HIDDEN)
+    f
+}
+
+pub fn Vm.def_value(mut vm: Vm, o: u32, name: str, v: Value, flags: u8) {
+    let a = vm.intern_str(name)
+    let k = vm.key_of_atom(a)
+    vm.put(o, k, v, flags)
+}
+
+/// Defines an accessor with a native getter (and optional setter id, NONE for none).
+pub fn Vm.def_getter(mut vm: Vm, o: u32, name: str, get_id: u32, set_id: u32) {
+    let a = vm.intern_str(name)
+    let g = vm.native_fn("get $name", 0, get_id, false)
+    let s: Value = if set_id == NONE { .Undef } else { .Obj(vm.native_fn("set $name", 1, set_id, false)) }
+    vm.put_accessor(o, .Atom(a), .Obj(g), s, F_CONFIGURABLE)
+}
+
+pub fn Vm.def_sym_getter(mut vm: Vm, o: u32, sym: u32, name: str, get_id: u32) {
+    let g = vm.native_fn("get $name", 0, get_id, false)
+    vm.put_accessor(o, .Sym(sym), .Obj(g), .Undef, F_CONFIGURABLE)
+}
+
+/// Creates a constructor with its prototype object linked both ways; installs it globally.
+pub fn Vm.def_ctor(mut vm: Vm, name: str, length: u32, id: u32, proto: u32) -> u32 {
+    let c = vm.native_fn(name, length, id, true)
+    vm.put(c, .Atom(A_PROTOTYPE), .Obj(proto), 0)
+    vm.put(proto, .Atom(A_CONSTRUCTOR), .Obj(c), F_HIDDEN)
+    let g = vm.global
+    vm.def_value(g, name, .Obj(c), F_HIDDEN)
+    c
+}
+
+pub fn Vm.new_plain_proto(mut vm: Vm) -> u32 {
+    let op = vm.proto_of(I_OBJECT_PROTO)
+    vm.alloc(Kind.Ordinary, op, CLASS_OBJECT)
+}
+
+// ---------------------------------------------------------------- realm
+
+pub fn Vm.init_realm(mut vm: Vm) {
+    let object_proto = vm.alloc(Kind.Ordinary, .Null, CLASS_OBJECT)
+    vm.intr[I_OBJECT_PROTO] = object_proto
+    let function_proto = vm.alloc(Kind.Native { id: N_FUNCTION + 0, ctor: false, data: .Undef }, .Obj(object_proto), CLASS_FUNCTION)
+    vm.intr[I_FUNCTION_PROTO] = function_proto
+    vm.put(function_proto, .Atom(A_LENGTH), .Num(0.0), F_CONFIGURABLE)
+    vm.put(function_proto, .Atom(A_NAME), .Str(A_EMPTY), F_CONFIGURABLE)
+    let g = vm.alloc(Kind.Ordinary, .Obj(object_proto), CLASS_OBJECT)
+    vm.global = g
+    vm.put(g, .Atom(A_GLOBALTHIS), .Obj(g), F_HIDDEN)
+    vm.put(g, .Atom(A_NAN), .Num(std.f64.NAN), 0)
+    vm.put(g, .Atom(A_INFINITY), .Num(std.f64.INFINITY), 0)
+    vm.put(g, .Atom(A_UNDEFINED), .Undef, 0)
+    // %ThrowTypeError%
+    let tte = vm.native_fn("", 0, N_GLOBAL + 99, false)
+    vm.objs[tte.to_u64()].extensible = false
+    vm.put(tte, .Atom(A_LENGTH), .Num(0.0), 0)
+    vm.put(tte, .Atom(A_NAME), .Str(A_EMPTY), 0)
+    vm.intr[I_THROW_TYPE_ERROR] = tte
+    vm.install_object()
+    vm.install_function()
+    vm.install_error()
+    vm.install_array()
+    vm.install_string()
+    vm.install_number()
+    vm.install_boolean()
+    vm.install_symbol()
+    vm.install_math()
+    vm.install_global_functions()
+}
+
+priv fn Vm.install_global_functions(mut vm: Vm) {
+    let g = vm.global
+    let _ = vm.def_method(g, "print", 1, N_GLOBAL + 1)
+    let _ = vm.def_method(g, "parseInt", 2, N_GLOBAL + 2)
+    let _ = vm.def_method(g, "parseFloat", 1, N_GLOBAL + 3)
+    let _ = vm.def_method(g, "isNaN", 1, N_GLOBAL + 4)
+    let _ = vm.def_method(g, "isFinite", 1, N_GLOBAL + 5)
+    let ev = vm.def_method(g, "eval", 1, N_GLOBAL + 6)
+    vm.intr[I_EVAL] = ev
+    // Number.parseInt/parseFloat are the same function objects
+    let num = vm.own_data(g, "Number")
+    if num is .Obj(n) {
+        let pi = vm.own_data(g, "parseInt")
+        let pf = vm.own_data(g, "parseFloat")
+        vm.def_value(n, "parseInt", pi, F_HIDDEN)
+        vm.def_value(n, "parseFloat", pf, F_HIDDEN)
+    }
+    let console = vm.new_object()
+    let _ = vm.def_method(console, "log", 0, N_GLOBAL + 1)
+    let _ = vm.def_method(console, "error", 0, N_GLOBAL + 7)
+    vm.def_value(g, "console", .Obj(console), F_HIDDEN)
+}
+
+pub fn Vm.native_global(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let _ = f
+    let _ = this
+    let _ = nt
+    match id - N_GLOBAL {
+        1 | 7 => {
+            // print / console.log: arguments joined by spaces
+            let line: Vec<u16> = []
+            for i in 0..argc {
+                if i > 0 { line.push(32) }
+                let s = vm.to_string(vm.arg(base, argc, i))?
+                for c in vm.strs[s.to_u64()].units { line.push(c) }
+            }
+            line.push(10)
+            let text = utf8_of(line.view_of())
+            if id - N_GLOBAL == 7 { vm.write_err(text) } else { vm.write_out(text) }
+            .Undef
+        },
+        2 => {
+            let s = vm.to_string(vm.arg(base, argc, 0))?
+            let r = vm.to_int32_v(vm.arg(base, argc, 1))?
+            .Num(parse_int(vm.strs[s.to_u64()].units.view_of(), r))
+        },
+        3 => {
+            let s = vm.to_string(vm.arg(base, argc, 0))?
+            .Num(parse_float(vm.strs[s.to_u64()].units.view_of()))
+        },
+        4 => { let n = vm.to_number(vm.arg(base, argc, 0))?; .Bool(std.f64.is_nan(n)) },
+        5 => { let n = vm.to_number(vm.arg(base, argc, 0))?; .Bool(std.f64.is_finite(n)) },
+        6 => {
+            let x = vm.arg(base, argc, 0)
+            let .Str(s) = x else { return x }
+            vm.eval_global(s)?
+        },
+        99 => fail vm.throw_type("'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them"),
+        _ => fail vm.throw_type("unknown global native"),
+    }
+}
+
+pub fn Vm.write_out(mut vm: Vm, s: str) needs { Io } {
+    vm.out.push_str(s)
+    if vm.out.len() > 4096 { vm.flush_out() }
+}
+
+pub fn Vm.flush_out(mut vm: Vm) needs { Io } {
+    if vm.out.len() == 0 { return }
+    let b = std.mem.replace(mut vm.out, std.bytes.Bytes.new())
+    let s = b.to_str() ?? ""
+    let _ = try write_stdout(s)
+}
+
+pub fn Vm.write_err(mut vm: Vm, s: str) needs { Io } {
+    vm.flush_out()
+    write_stderr(s)
+}
+
+pub fn write_stdout(s: str) needs { Io } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub fn write_stderr(s: str) needs { Io } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(s))
+}
+
+/// Indirect eval: parse and run `s` as a global script.
+pub fn Vm.eval_global(mut vm: Vm, s: u32) -> Value needs { Io } fails { Throw } {
+    let src = vm.str_to_utf8(s)
+    let bytes = std.bytes.of_str(src)
+    let ast = try { parse_program(move bytes, false, false)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: [], name: "eval" })
+    let p = try { compile_script(mut vm, move ast, script)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    vm.run_proto(p)?
+}
+
+/// Runs a top-level proto (script) with this = global object.
+pub fn Vm.run_proto(mut vm: Vm, p: u32) -> Value needs { Io } fails { Throw } {
+    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let fo = vm.alloc(Kind.Closure { proto: p, env: NONE, this_val: .Undef, new_target: .Undef, home: .Undef, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    let base = vm.stack.len()
+    vm.stack.push(.Obj(fo))
+    vm.stack.push(.Obj(vm.global))
+    let entry = vm.frames.len()
+    vm.push_frame(fo, base, 0, false, .Undef, true)?
+    let r = try vm.run(entry)
+    vm.stack.truncate(base)
+    r?
+}
+
+/// parseInt(string, radix)
+pub fn parse_int(u: [u16], radix_in: i32) -> f64 {
+    let n = u.len()
+    let i: u64 = 0
+    while i < n && is_js_whitespace(u[i]) { i += 1 }
+    let neg = false
+    if i < n && (u[i] == 43 || u[i] == 45) { neg = u[i] == 45; i += 1 }
+    let radix = radix_in
+    let strip = true
+    if radix != 0 {
+        if radix < 2 || radix > 36 { return std.f64.NAN }
+        if radix != 16 { strip = false }
+    } else {
+        radix = 10
+    }
+    if strip && i + 1 < n && u[i] == 48 && (u[i + 1] == 120 || u[i + 1] == 88) {
+        i += 2
+        radix = 16
+    }
+    let start = i
+    let v: f64 = 0.0
+    let rf = radix.to_f64()
+    // collect digits; for radix 10 use exact decimal parsing
+    let digits = std.bytes.Bytes.new()
+    while i < n {
+        let d = digit_val(u[i])
+        if d.to_i32() >= radix { break }
+        v = v * rf + d.to_f64()
+        digits.push_byte(u[i].to_u8())
+        i += 1
+    }
+    if i == start { return std.f64.NAN }
+    if radix == 10 {
+        let s = digits.to_str() ?? "0"
+        v = std.num.parse_f64(s) ?? v
+    }
+    if neg { -v } else { v }
+}
+
+/// parseFloat(string)
+pub fn parse_float(u: [u16]) -> f64 {
+    let n = u.len()
+    let i: u64 = 0
+    while i < n && is_js_whitespace(u[i]) { i += 1 }
+    // longest prefix that is a StrDecimalLiteral
+    let best = std.f64.NAN
+    let j = i
+    let buf: Vec<u16> = []
+    // Infinity
+    let inf = utf16_of("Infinity")
+    let k = i
+    let sign: f64 = 1.0
+    if k < n && (u[k] == 43 || u[k] == 45) { if u[k] == 45 { sign = -1.0 }; k += 1 }
+    if n - k >= 8 {
+        let ok = true
+        for t in 0..8u64 { if u[k + t] != inf[t] { ok = false } }
+        if ok { return sign * std.f64.INFINITY }
+    }
+    while j < n {
+        buf.push(u[j])
+        let v = string_to_number(buf.view_of())
+        let c = u[j]
+        let is_e = c == 101 || c == 69
+        if !std.f64.is_nan(v) && !is_e { best = v }
+        j += 1
+        if !((c >= 48 && c <= 57) || c == 46 || c == 43 || c == 45 || is_e) { break }
+    }
+    best
+}
