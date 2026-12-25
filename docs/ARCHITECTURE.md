@@ -476,6 +476,21 @@ only dependency of the project (`package.blood`, `package.lock`). Its handles ar
     want a warning that coverage is not available (`test-runner-coverage`,
     `test-coverage-with-inspector-disabled`) fail, because it is.
 
+## Native addons and machine code: not built, but tried
+
+A small program (Linux, x86-64) showed that both are possible in Blood without a C library:
+
+- **Node-API.** Blood exports functions to C with `@export`, and calls what `dlsym` returns through an
+  `@indirect` operation. Blood's linker does not let a program's own exports be seen by the libraries it loads
+  (`--export-dynamic` is refused), so an addon would not find `napi_*`. What works is a tiny shared library,
+  loaded first with `RTLD_GLOBAL`, that defines each `napi_*` as a jump through a table, which bode fills with
+  the addresses of its functions (`@c_symbol`). The trial made that library with a C compiler; bode can write
+  the same few bytes of ELF itself and load them from a `memfd`. The services with `@indirect` need
+  `provide { std.Unsafe } { provide { Service } { … } }`, in that order.
+- **Addons that use V8's C++ classes** (`nan`, and old `node-gyp` packages) need more: V8's headers inline
+  the layout of its objects, so they need a layer that imitates it.
+- **A JIT.** Memory from `mmap` that may be written and run can be called through `@indirect` as well.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
