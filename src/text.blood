@@ -1,0 +1,325 @@
+/// Unicode text algorithms: full case mapping, normalization, and a small collation order.
+namespace bode
+
+/// Sparse code point -> code point sequence map; `off[i]..off[i + 1]` indexes `pool`.
+priv struct CpMap {
+    from: Vec<u32> = []
+    off: Vec<u32> = [0]
+    pool: Vec<u32> = []
+}
+
+/// Text tables, decoded once on first use (see tools/gen_unicode_text.mjs).
+pub struct TextTables {
+    loaded: bool = false
+    upper: CpMap = CpMap {}
+    lower: CpMap = CpMap {}
+    nfd: CpMap = CpMap {}
+    nfkd: CpMap = CpMap {}
+    /// (first << 32 | second) -> primary composite.
+    compose: Map<u64, u32> = Map.new()
+    /// Non-starter ranges and their combining-class ranks.
+    ccc_lo: Vec<u32> = []
+    ccc_hi: Vec<u32> = []
+    ccc_rank: Vec<u32> = []
+    cased: Vec<u32> = []
+    ignorable: Vec<u32> = []
+}
+
+priv fn decode_cp_map(s: str) -> CpMap {
+    let m = CpMap {}
+    let b: [u8] = s
+    let i: u64 = 0
+    let c: u64 = 0
+    while i < b.len() {
+        c += utab_next(b, mut i)
+        let n = utab_next(b, mut i)
+        m.from.push(c.to_u32())
+        for _ in 0..n {
+            let z = utab_next(b, mut i)
+            let delta: i64 = if z % 2 == 0 { (z / 2).to_i64() } else { -((z + 1) / 2).to_i64() }
+            m.pool.push((c.to_i64() + delta).to_u32())
+        }
+        m.off.push(m.pool.len().to_u32())
+    }
+    m
+}
+
+/// Appends the mapping of `c` to `out`; false (and nothing appended) when `c` is unmapped.
+priv fn CpMap.append(m: CpMap, c: u32, mut out: Vec<u32>) -> bool {
+    let lo: u64 = 0
+    let hi = m.from.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.from[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= m.from.len() || m.from[lo] != c { return false }
+    for k in m.off[lo].to_u64()..m.off[lo + 1].to_u64() { out.push(m.pool[k]) }
+    true
+}
+
+pub fn TextTables.load(mut t: TextTables) {
+    if t.loaded { return }
+    t.loaded = true
+    t.upper = decode_cp_map(UTEXT_UPPER)
+    t.lower = decode_cp_map(UTEXT_LOWER)
+    t.nfd = decode_cp_map(UTEXT_NFD)
+    t.nfkd = decode_cp_map(UTEXT_NFKD)
+    let b: [u8] = UTEXT_COMPOSE
+    let i: u64 = 0
+    let first: u64 = 0
+    while i < b.len() {
+        first += utab_next(b, mut i)
+        let second = utab_next(b, mut i)
+        let c = utab_next(b, mut i)
+        t.compose.insert((first << 32) | second, c.to_u32())
+    }
+    let q: [u8] = UTEXT_CCC
+    i = 0
+    let prev: u64 = 0
+    while i < q.len() {
+        let lo = prev + utab_next(q, mut i)
+        let hi = lo + utab_next(q, mut i)
+        t.ccc_lo.push(lo.to_u32())
+        t.ccc_hi.push(hi.to_u32())
+        t.ccc_rank.push(utab_next(q, mut i).to_u32())
+        prev = hi + 1
+    }
+    t.cased = uprop_ranges("Cased")
+    t.ignorable = uprop_ranges("Case_Ignorable")
+}
+
+/// Rank of the canonical combining class of `c` (0 for starters).
+priv fn TextTables.ccc(t: TextTables, c: u32) -> u32 {
+    if c < 0x300 { return 0 }
+    let lo: u64 = 0
+    let hi = t.ccc_lo.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.ccc_hi[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < t.ccc_lo.len() && t.ccc_lo[lo] <= c { t.ccc_rank[lo] } else { 0 }
+}
+
+pub fn all_ascii(u: [u16]) -> bool {
+    for c in u { if c >= 128 { return false } }
+    true
+}
+
+pub fn code_points_of(u: [u16]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(u.len())
+    let i: u64 = 0
+    while i < u.len() {
+        let (c, n) = code_point_at(u, i)
+        out.push(c)
+        i += n
+    }
+    out
+}
+
+pub fn units_of_code_points(cps: [u32]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(cps.len())
+    for c in cps {
+        if c >= 0x10000 {
+            out.push((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        } else { out.push(c.to_u16()) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- case mapping
+
+/// String.prototype.toUpperCase / toLowerCase, including SpecialCasing's unconditional and
+/// Final_Sigma mappings.
+pub fn TextTables.map_case(mut t: TextTables, u: [u16], to_upper: bool) -> Vec<u16> {
+    if all_ascii(u) {
+        let out: Vec<u16> = Vec.with_capacity(u.len())
+        for c in u {
+            out.push(if to_upper {
+                if c >= 97 && c <= 122 { c - 32 } else { c }
+            } else {
+                if c >= 65 && c <= 90 { c + 32 } else { c }
+            })
+        }
+        return out
+    }
+    t.load()
+    let cps = code_points_of(u)
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    for i in 0..cps.len() {
+        let c = cps[i]
+        if to_upper {
+            if !t.upper.append(c, mut out) { out.push(c) }
+        } else if c == 0x3A3 && t.is_final_sigma(cps.view_of(), i) {
+            out.push(0x3C2)
+        } else if !t.lower.append(c, mut out) { out.push(c) }
+    }
+    units_of_code_points(out.view_of())
+}
+
+/// Final_Sigma: a cased letter before (skipping case-ignorables) and none after.
+priv fn TextTables.is_final_sigma(t: TextTables, cps: [u32], i: u64) -> bool {
+    let j = i
+    let before = false
+    while j > 0 {
+        j -= 1
+        if set_contains(t.ignorable.view_of(), cps[j]) { continue }
+        before = set_contains(t.cased.view_of(), cps[j])
+        break
+    }
+    if !before { return false }
+    j = i + 1
+    while j < cps.len() {
+        if !set_contains(t.ignorable.view_of(), cps[j]) { return !set_contains(t.cased.view_of(), cps[j]) }
+        j += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------- normalization
+
+priv const HANGUL_S: u32 = 0xAC00
+priv const HANGUL_L: u32 = 0x1100
+priv const HANGUL_V: u32 = 0x1161
+priv const HANGUL_T: u32 = 0x11A7
+
+/// Canonical (or compatibility) decomposition in canonical order.
+priv fn TextTables.decompose(t: TextTables, cps: [u32], compat: bool) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    for c in cps {
+        if c < 0xA0 { out.push(c); continue }
+        if c >= HANGUL_S && c < HANGUL_S + 11172 {
+            let s = c - HANGUL_S
+            out.push(HANGUL_L + s / 588)
+            out.push(HANGUL_V + (s % 588) / 28)
+            if s % 28 != 0 { out.push(HANGUL_T + s % 28) }
+            continue
+        }
+        if compat && t.nfkd.append(c, mut out) { continue }
+        if !t.nfd.append(c, mut out) { out.push(c) }
+    }
+    // canonical ordering: stable insertion sort of each run of non-starters
+    let ranks: Vec<u32> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        let c = out[i]
+        let r = t.ccc(c)
+        ranks.push(r)
+        if r == 0 { continue }
+        let j = i
+        while j > 0 && ranks[j - 1] > r {
+            out[j] = out[j - 1]
+            ranks[j] = ranks[j - 1]
+            j -= 1
+        }
+        out[j] = c
+        ranks[j] = r
+    }
+    out
+}
+
+priv fn TextTables.compose_pair(t: TextTables, a: u32, b: u32) -> u32 {
+    if a >= HANGUL_L && a < HANGUL_L + 19 && b >= HANGUL_V && b < HANGUL_V + 21 {
+        return HANGUL_S + ((a - HANGUL_L) * 21 + (b - HANGUL_V)) * 28
+    }
+    if a >= HANGUL_S && a < HANGUL_S + 11172 && (a - HANGUL_S) % 28 == 0 && b > HANGUL_T && b < HANGUL_T + 28 {
+        return a + (b - HANGUL_T)
+    }
+    t.compose.get((a.to_u64() << 32) | b.to_u64()) ?? 0
+}
+
+/// Canonical composition of a decomposed sequence.
+priv fn TextTables.recompose(t: TextTables, cps: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(cps.len())
+    let starter: i64 = -1
+    let last: u32 = 0
+    for c in cps {
+        let r = t.ccc(c)
+        if starter >= 0 {
+            let si = starter.to_u64()
+            // unblocked: adjacent to the starter, or only lower-class marks in between
+            let adjacent = si + 1 == out.len()
+            if adjacent || (last != 0 && last < r) {
+                let k = t.compose_pair(out[si], c)
+                if k != 0 { out[si] = k; continue }
+            }
+        }
+        if r == 0 { starter = out.len().to_i64() }
+        last = r
+        out.push(c)
+    }
+    out
+}
+
+/// Normalizes to NFC, NFD, NFKC or NFKD.
+pub fn TextTables.normalize(mut t: TextTables, u: [u16], compat: bool, compose: bool) -> Vec<u16> {
+    t.load()
+    let cps = code_points_of(u)
+    let d = t.decompose(cps.view_of(), compat)
+    if !compose { return units_of_code_points(d.view_of()) }
+    let c = t.recompose(d.view_of())
+    units_of_code_points(c.view_of())
+}
+
+// ---------------------------------------------------------------- collation
+
+/// ASCII punctuation in the CLDR root order; digits and letters sort after all of it.
+priv const COLL_PUNCT: str = "_-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// Primary weight of a code point that is not a combining mark; 0 = ignorable.
+priv fn collation_primary(c: u32) -> u64 {
+    if c >= 9 && c <= 13 { return c.to_u64() }
+    if c < 32 || (c >= 127 && c < 160) { return 0 }
+    if c == 32 || c == 0xA0 { return 32 }
+    if c < 128 {
+        if c >= 48 && c <= 57 { return 0x400000 + c.to_u64() }
+        if c >= 97 && c <= 122 { return 0x800000 + c.to_u64() }
+        let p: [u8] = COLL_PUNCT
+        for i in 0..p.len() { if p[i].to_u32() == c { return 64 + i } }
+        return 200
+    }
+    let symbol = c < 0xC0 && c != 0xAA && c != 0xB5 && c != 0xBA || c == 0xD7 || c == 0xF7
+        || c >= 0x2000 && c < 0x2C00 || c >= 0x3000 && c < 0x3040
+    if symbol { 0x200000 + c.to_u64() } else { 0x800000 + c.to_u64() }
+}
+
+/// Approximates the CLDR root collation: base letters first, then accents, then case (lowercase
+/// first). Canonically equivalent strings compare equal.
+pub fn TextTables.collate(mut t: TextTables, a: [u16], b: [u16]) -> i64 {
+    t.load()
+    let ka = t.collation_key(a)
+    let kb = t.collation_key(b)
+    let n = std.num.min(ka.len(), kb.len())
+    for i in 0..n {
+        if ka[i] != kb[i] { return if ka[i] < kb[i] { -1 } else { 1 } }
+    }
+    if ka.len() == kb.len() { 0 } else if ka.len() < kb.len() { -1 } else { 1 }
+}
+
+/// Primary, accent and case weights, each level terminated by 0.
+priv fn TextTables.collation_key(t: TextTables, u: [u16]) -> Vec<u64> {
+    let cps = code_points_of(u)
+    let d = t.decompose(cps.view_of(), false)
+    let key: Vec<u64> = []
+    let accents: Vec<u64> = []
+    let cases: Vec<u64> = []
+    for c in d {
+        let r = t.ccc(c)
+        if r > 0 { accents.push(c.to_u64() + 1); continue }
+        let low: Vec<u32> = []
+        let is_upper = t.lower.append(c, mut low)
+        if !is_upper { low.push(c) }
+        for x in low {
+            if t.ccc(x) > 0 { accents.push(x.to_u64() + 1); continue }
+            let w = collation_primary(x)
+            if w == 0 { continue }
+            key.push(w)
+            accents.push(1)
+            cases.push(if is_upper { 2 } else { 1 })
+        }
+    }
+    key.push(0)
+    for x in accents { key.push(x) }
+    key.push(0)
+    for x in cases { key.push(x) }
+    key
+}

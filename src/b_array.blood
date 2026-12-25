@@ -28,8 +28,16 @@ pub fn Vm.install_error(mut vm: Vm) {
         if k == 0 { error_ctor = c } else { vm.objs[c.to_u64()].proto = .Obj(error_ctor) }
         vm.def_value(p, "name", vm.str_value(name), F_HIDDEN)
         vm.def_value(p, "message", .Str(A_EMPTY), F_HIDDEN)
-        if k == 0 { let _ = vm.def_method(p, "toString", 0, N_ERROR + 20) }
+        if k == 0 {
+            let _ = vm.def_method(p, "toString", 0, N_ERROR + 20)
+            // The accessor lives on the prototype, as in the error-stack-accessor proposal (V8
+            // still gives each instance its own accessor).
+            vm.def_getter(p, "stack", N_ERROR + 22, N_ERROR + 23)
+        }
     }
+    let _ = vm.def_method(error_ctor, "isError", 1, N_ERROR + 21)
+    let _ = vm.def_method(error_ctor, "captureStackTrace", 2, N_ERROR + 24)
+    vm.def_value(error_ctor, "stackTraceLimit", .Num(10.0), F_DEFAULT)
 }
 
 pub fn Vm.native_error(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
@@ -37,12 +45,14 @@ pub fn Vm.native_error(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
     if k < 7 {
         let target = if nt is .Undef { Value.Obj(f) } else { nt }
         let proto = vm.get_prototype_from_ctor(target, error_slot(k))?
-        let o = vm.alloc(Kind.Error, proto, CLASS_ERROR)
+        let o = vm.alloc(Kind.Error(.Undef), proto, CLASS_ERROR)
+        vm.handles.push(.Obj(o))
         let msg = vm.arg(base, argc, 0)
         if !(msg is .Undef) {
             let s = vm.to_string(msg)?
             vm.put(o, .Atom(A_MESSAGE), .Str(s), F_HIDDEN)
         }
+        vm.capture_stack(o)
         let opts = vm.arg(base, argc, 1)
         if opts is .Obj(oo) {
             if vm.has_property(oo, .Atom(A_CAUSE))? {
@@ -64,6 +74,34 @@ pub fn Vm.native_error(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         for c in utf16_of(": ") { u.push(c) }
         for c in vm.strs[msg.to_u64()].units { u.push(c) }
         return vm.new_str(move u)
+    }
+    let a0 = vm.arg(base, argc, 0)
+    if k == 21 {
+        let .Obj(o) = a0 else { return .Bool(false) }
+        return .Bool(vm.objs[o.to_u64()].kind is .Error(_))
+    }
+    if k == 22 {
+        let .Obj(o) = this else { fail vm.throw_type("Error.prototype.stack getter called on non-object") }
+        if vm.objs[o.to_u64()].kind is .Error(st) { return st }
+        return .Undef
+    }
+    if k == 23 {
+        let .Obj(o) = this else { fail vm.throw_type("Error.prototype.stack setter called on non-object") }
+        if !(a0 is .Str(_)) { fail vm.throw_type("Error.prototype.stack must be set to a string") }
+        // SetterThatIgnoresPrototypeProperties
+        if vm.same_value(this, vm.proto_of(I_ERROR_PROTO)) { fail vm.throw_type("Cannot assign to 'stack' of Error.prototype") }
+        if vm.get_own_property(o, .Atom(A_STACK))? is .None {
+            vm.create_data_prop_or_throw(o, .Atom(A_STACK), a0)?
+        } else if !vm.set_with(o, .Atom(A_STACK), a0, this)? {
+            fail vm.throw_type("Cannot assign to read only property 'stack'")
+        }
+        return .Undef
+    }
+    if k == 24 {
+        let .Obj(o) = a0 else { fail vm.throw_type("Invalid object passed to captureStackTrace") }
+        let st = vm.stack_header(o)
+        if !vm.define_own(o, .Atom(A_STACK), data_desc(st, F_HIDDEN))? { fail vm.throw_type("Cannot define property stack, object is not extensible") }
+        return .Undef
     }
     fail vm.throw_type("unknown Error native")
 }
@@ -115,6 +153,15 @@ pub fn Vm.install_array(mut vm: Vm) {
     let _ = vm.def_method(ap, "flatMap", 1, N_ARRAY + 41)
     let _ = vm.def_method(ap, "copyWithin", 2, N_ARRAY + 42)
     let _ = vm.def_method(ap, "toLocaleString", 0, N_ARRAY + 43)
+    let _ = vm.def_method(ap, "toReversed", 0, N_ARRAY + 44)
+    let _ = vm.def_method(ap, "toSorted", 1, N_ARRAY + 45)
+    let _ = vm.def_method(ap, "toSpliced", 2, N_ARRAY + 46)
+    let _ = vm.def_method(ap, "with", 2, N_ARRAY + 47)
+    let un = vm.alloc(Kind.Ordinary, .Null, CLASS_OBJECT)
+    for name in ["at", "copyWithin", "entries", "fill", "find", "findIndex", "findLast", "findLastIndex", "flat", "flatMap", "includes", "keys", "toReversed", "toSorted", "toSpliced", "values"] {
+        vm.def_value(un, name, .Bool(true), F_DEFAULT)
+    }
+    vm.put(ap, .Sym(SYM_UNSCOPABLES), .Obj(un), F_CONFIGURABLE)
     // %IteratorPrototype% and %ArrayIteratorPrototype%
     let ip = vm.new_plain_proto()
     vm.intr[I_ITERATOR_PROTO] = ip
@@ -207,6 +254,14 @@ pub fn Vm.array_create(mut vm: Vm, len: u64) -> u32 needs { Io } fails { Throw }
     if len > 4294967295 { fail vm.throw_range("Invalid array length") }
     let a = vm.new_array([])
     vm.set_array_len_raw(a, len.to_u32())
+    a
+}
+
+/// A rooted empty array about to receive `len` elements; RangeError when that is too many.
+priv fn Vm.array_for_copy(mut vm: Vm, len: u64) -> u32 needs { Io } fails { Throw } {
+    if len > 4294967295 { fail vm.throw_range("Invalid array length") }
+    let a = vm.new_array([])
+    vm.handles.push(.Obj(a))
     a
 }
 
@@ -552,17 +607,19 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         35 => {
             if !(a0 is .Undef) && !vm.is_callable(a0) { fail vm.throw_type("The comparison function must be either a function or undefined") }
             let len = vm.length_of(o)?
+            if len < 2 { return .Obj(o) }
             let items: Vec<Value> = []
-            let holes: u64 = 0
             for i in 0..len {
-                if vm.has_index(o, i)? { items.push(vm.get_index(o, i)?) } else { holes += 1 }
+                if vm.has_index(o, i)? {
+                    let v = vm.get_index(o, i)?
+                    vm.handles.push(v)
+                    items.push(v)
+                }
             }
-            for v in items { vm.handles.push(v) }
             let sorted = vm.sort_values(move items, a0)?
             let n = sorted.len()
             for i in 0..n { vm.set_index(o, i, sorted[i])? }
             for i in n..len { vm.delete_index(o, i)? }
-            let _ = holes
             .Obj(o)
         },
         36 => {
@@ -628,6 +685,51 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 }
             }
             vm.new_str(move out)
+        },
+        44 => {
+            let len = vm.length_of(o)?
+            let a = vm.array_for_copy(len)?
+            for i in 0..len { vm.array_push(a, vm.get_index(o, len - 1 - i)?) }
+            .Obj(a)
+        },
+        45 => {
+            if !(a0 is .Undef) && !vm.is_callable(a0) { fail vm.throw_type("The comparison function must be either a function or undefined") }
+            let len = vm.length_of(o)?
+            let _ = vm.array_for_copy(len)?
+            let items: Vec<Value> = []
+            for i in 0..len {
+                let v = vm.get_index(o, i)?
+                vm.handles.push(v)
+                items.push(v)
+            }
+            .Obj(vm.new_array(vm.sort_values(move items, a0)?))
+        },
+        46 => {
+            let len = vm.length_of(o)?
+            let start = vm.relative_index(a0, len, 0)?
+            let skip: u64 = 0
+            if argc == 1 { skip = len - start } else if argc > 1 {
+                let dc = vm.to_integer(a1)?
+                skip = std.f64.min(std.f64.max(dc, 0.0), (len - start).to_f64()).to_u64()
+            }
+            let items = if argc > 2 { argc - 2 } else { 0 }
+            let new_len = len + items - skip
+            if new_len > 9007199254740991 { fail vm.throw_type("array too long") }
+            let a = vm.array_for_copy(new_len)?
+            for i in 0..start { vm.array_push(a, vm.get_index(o, i)?) }
+            for j in 0..items { vm.array_push(a, vm.arg(base, argc, j + 2)) }
+            for i in (start + skip)..len { vm.array_push(a, vm.get_index(o, i)?) }
+            .Obj(a)
+        },
+        47 => {
+            let len = vm.length_of(o)?
+            let r = vm.to_integer(a0)?
+            let kf = if r >= 0.0 { r } else { len.to_f64() + r }
+            if kf < 0.0 || kf >= len.to_f64() { fail vm.throw_range("Invalid index : $r") }
+            let at = kf.to_u64()
+            let a = vm.array_for_copy(len)?
+            for i in 0..len { vm.array_push(a, if i == at { a1 } else { vm.get_index(o, i)? }) }
+            .Obj(a)
         },
         _ => fail vm.throw_type("unknown Array native"),
     }

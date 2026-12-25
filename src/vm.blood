@@ -221,6 +221,8 @@ pub struct Vm {
     rng: u64
     /// RegExp programs, caches and tables (b_regexp.blood).
     rx: RxState
+    /// Unicode case, normalization and collation tables (loaded on first use).
+    text: TextTables
     /// ArrayBuffer bytes (b_buffer.blood).
     bufs: BufHeap
     /// Module records, import cells and script referrers (module.blood).
@@ -235,7 +237,7 @@ pub fn Vm.new() -> Vm {
         handlers: [], handles: [], exc: .Undef, global: 0, global_lex_names: Map.new(),
         global_lex: [], global_lex_const: [], intr: [], allocs: 0, gc_threshold: 200000, jobs: [],
         templates: Map.new(), depth: 0, out: std.bytes.Bytes.new(), exit_code: 0,
-        template_count: 0, bigints: BigHeap.new(), rng: 0x9E3779B97F4A7C15, rx: RxState.new(),
+        template_count: 0, bigints: BigHeap.new(), rng: 0x9E3779B97F4A7C15, rx: RxState.new(), text: TextTables {},
         bufs: BufHeap.new(),
         mods: ModState.new(),
     }
@@ -501,7 +503,7 @@ pub fn Vm.put_elem_fast(mut vm: Vm, o: u32, i: u32, v: Value, flags: u8) -> bool
         vm.set_dense(o, idx, v)
         return true
     }
-    if idx > n + 1024 && idx > n * 2 { return false }
+    if idx > n + 1024 && idx * 2 > n * 3 { return false }
     if idx >= len.to_u64() && !len_writable { return false }
     if vm.objs[oi].props.len() > 0 {
         // keep dense storage contiguous only if no sparse elements lie in the gap
@@ -591,6 +593,10 @@ pub fn Vm.set_array_len_raw(mut vm: Vm, o: u32, n: u32) {
         },
         other => { vm.objs[o.to_u64()].kind = other },
     }
+}
+
+pub fn Vm.array_len_writable(vm: Vm, o: u32) -> bool {
+    match vm.objs[o.to_u64()].kind { .Array { len_writable, .. } => len_writable, _ => true }
 }
 
 pub fn Vm.set_array_len_writable(mut vm: Vm, o: u32, w: bool) {
@@ -855,13 +861,15 @@ pub fn Vm.define_own(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool needs { 
             let new_len = vm.to_array_length(d.value)?
             if d.has_configurable && d.configurable { return false }
             if d.has_enumerable && d.enumerable { return false }
+            // coercing the value may have run user code: read the current state again
             let cur_len = vm.array_len(o)
+            let still_writable = vm.array_len_writable(o)
+            if d.has_writable && d.writable && !still_writable { return false }
             if new_len == cur_len {
-                if d.has_writable && d.writable && !len_writable { return false }
                 if d.has_writable && !d.writable { vm.set_array_len_writable(o, false) }
                 return true
             }
-            if !len_writable { return false }
+            if !still_writable { return false }
             let ok = vm.array_truncate(o, new_len)
             if d.has_writable && !d.writable { vm.set_array_len_writable(o, false) }
             return ok
@@ -1088,6 +1096,7 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
                             return true
                         }
                     } else if key == PropKey.Atom(A_LENGTH) {
+                        if !len_writable { return false }
                         let d = Desc { value: v, has_value: true }
                         return vm.define_own(o, key, d)?
                     }
@@ -1254,26 +1263,46 @@ pub fn Vm.set_atom_throw(mut vm: Vm, o: u32, a: u32, v: Value) needs { Io } fail
 /// Creates an error object with prototype `intr[slot]` and message.
 pub fn Vm.make_error(mut vm: Vm, slot: u64, msg: str) -> Value {
     let p = vm.proto_of(slot)
-    let o = vm.alloc(Kind.Error, p, CLASS_ERROR)
+    let o = vm.alloc(Kind.Error(.Undef), p, CLASS_ERROR)
     let m = vm.str_value(msg)
     vm.put(o, .Atom(A_MESSAGE), m, F_HIDDEN)
-    let st = vm.stack_trace_string(slot, msg)
-    vm.put(o, .Atom(A_STACK), st, F_HIDDEN)
+    vm.capture_stack(o)
     .Obj(o)
 }
 
-pub fn Vm.stack_trace_string(mut vm: Vm, slot: u64, msg: str) -> Value {
-    let name = match slot {
-        I_TYPE_ERROR_PROTO => "TypeError",
-        I_RANGE_ERROR_PROTO => "RangeError",
-        I_SYNTAX_ERROR_PROTO => "SyntaxError",
-        I_REFERENCE_ERROR_PROTO => "ReferenceError",
-        I_EVAL_ERROR_PROTO => "EvalError",
-        I_URI_ERROR_PROTO => "URIError",
-        _ => "Error",
+/// Data property `key` found on `o` or its prototypes, without running user code.
+priv fn Vm.peek_data(vm: Vm, o: u32, key: PropKey) -> Value {
+    let cur = o
+    loop {
+        if vm.objs[cur.to_u64()].kind is .Proxy { .. } { return .Undef }
+        let pi = vm.find_prop(cur, key)
+        if pi != NONE {
+            let p = vm.objs[cur.to_u64()].props[pi.to_u64()]
+            return if p.flags & F_ACCESSOR != 0 { Value.Undef } else { p.value }
+        }
+        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Undef }
+        cur = next
     }
-    let s: str = "$name: $msg"
-    vm.str_value(s)
+}
+
+/// The "Name: message" header of an error's stack, read without running user code.
+/// TODO: append call sites once bytecode carries source positions.
+pub fn Vm.stack_header(mut vm: Vm, o: u32) -> Value {
+    let u: Vec<u16> = []
+    if vm.peek_data(o, .Atom(A_NAME)) is .Str(n) { u = vm.units(n) } else { u = utf16_of("Error") }
+    if vm.peek_data(o, .Atom(A_MESSAGE)) is .Str(m) {
+        if vm.str_len(m) > 0 {
+            if u.len() > 0 { u.push(58); u.push(32) }
+            for c in vm.strs[m.to_u64()].units { u.push(c) }
+        }
+    }
+    vm.new_str(move u)
+}
+
+/// Fills in the stack text of the error object `o`.
+pub fn Vm.capture_stack(mut vm: Vm, o: u32) {
+    let st = vm.stack_header(o)
+    vm.objs[o.to_u64()].kind = Kind.Error(st)
 }
 
 pub fn Vm.throw_value(mut vm: Vm, v: Value) -> Throw {
