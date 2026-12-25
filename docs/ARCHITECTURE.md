@@ -163,6 +163,26 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
 
+## Node modules: zlib, dgram, readline
+
+- **zlib**. `lib/zlib.js` holds the stream classes and one-shot helpers, `lib/internal/zlib_handle.js`
+  the handles they drive (`init`, `write`, `writeSync`, `params`, `reset`, `close`), and
+  `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
+  operation, input and room for output, and answers with what is left of both. Asynchronous writes run
+  at once; only their callback waits for the poll phase.
+  - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
+    are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
+    decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
+    `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+- **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
+  `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
+  wait in `queue` until poll reports room.
+- **readline**. `lib/internal/readline/interface.js` is the one line editor; readline, readline/promises
+  and the REPL extend it. `lib/internal/readline/keys.js` has the escape sequences both ways.
+  `lib/internal/repl/history.js` keeps entries newest first; an entry of several lines is stored
+  reversed and joined by `\r`, the format of Node's history file.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
