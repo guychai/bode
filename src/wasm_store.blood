@@ -1,7 +1,563 @@
-/// What exists of WebAssembly at run time.
+/// What exists of WebAssembly at run time: modules, instances, functions, memories, tables, globals,
+/// tags, exceptions and garbage-collected structs and arrays.
+///
+/// Each of them, but for functions, belongs to a JavaScript object of `Kind.Wasm`, which is also
+/// what programs get (a WebAssembly.Memory, say). So the engine's collector finds what is in
+/// use: an entity that needs another has its object in `elems`, and `wasm_mark` adds the
+/// references that change. Functions belong to their instance.
+///
+/// A value takes a slot of 64 bits (vectors two). References are encoded in it: null is 0, a
+/// number its bits with 2 << 48 added, everything else has a tag in the upper 16 bits that no such
+/// number has. The collector takes every slot of the stack that looks like a reference for one.
 namespace bode
+
+// Kinds of entities; the first are those of imports (WK_*).
+pub const WK_MODULE: u8 = 5
+pub const WK_INSTANCE: u8 = 6
+pub const WK_EXCEPTION: u8 = 7
+pub const WK_STRUCT: u8 = 8
+pub const WK_ARRAY: u8 = 9
+
+pub const REF_OBJ: u64 = 0xFFF4
+pub const REF_STR: u64 = 0xFFF5
+pub const REF_SYM: u64 = 0xFFF6
+pub const REF_BIG: u64 = 0xFFF7
+/// undefined 0, null as something thrown 1, false 2, true 3
+pub const REF_ODD: u64 = 0xFFF8
+/// A function: its number in `WasmStore.funcs`.
+pub const REF_FUNC: u64 = 0xFFF9
+pub const REF_I31: u64 = 0xFFFA
+
+/// Prototypes of each realm, in `Vm.intr` after those of the engine: by kind, then the errors.
+pub const I_WASM: u64 = 100
+pub const I_WASM_COMPILE_ERROR: u64 = 110
+pub const I_WASM_LINK_ERROR: u64 = 111
+pub const I_WASM_RUNTIME_ERROR: u64 = 112
+pub const I_WASM_END: u64 = 113
+
+/// Slots of the stack, 8 MB. Memory is only taken for what is used.
+priv const STACK_SLOTS: u64 = 1 << 20
+
+/// Things with numbers that are used again.
+pub struct WasmSlab<T> { items: Vec<T> = [], free: Vec<u32> = [] }
+
+pub fn WasmSlab.add<T>(mut s: WasmSlab<T>, move x: T) -> u32 {
+    if s.free.len() > 0 {
+        let i = s.free.pop() ?? 0
+        s.items[i.to_u64()] = x
+        return i
+    }
+    s.items.push(x)
+    (s.items.len() - 1).to_u32()
+}
+
+pub struct WasmInstance {
+    module: u32 = NONE
+    handle: u32 = NONE
+    memories: Vec<u32> = []
+    tables: Vec<u32> = []
+    globals: Vec<u32> = []
+    tags: Vec<u32> = []
+    /// Functions of the module as numbers in the store; 
+    funcs: Vec<u32> = []
+    first: u32 = 0
+    /// Functions in the store that are this instance's, from `first` on.
+    count: u32 = 0
+    /// The passive element segments, empty once dropped.
+    elems: Vec<Vec<u64>> = []
+    dropped: Vec<bool> = []
+    /// Where the value of each global is.
+    cells: Vec<u64> = []
+    /// Addresses of `cells` and of the module's `entry`.
+    cells_at: u64 = 0
+    entry_at: u64 = 0
+}
+
+/// `index` counts within the module of `inst`; functions of the host have a `host` to call instead
+/// (then `inst` is where they were imported first). `js`: its JavaScript function, or NONE.
+@derive(Copy)
+pub struct WasmFunc { inst: u32, index: u32, js: u32, host: Value }
+
+pub struct WasmTable { ty: u32 = 0, elems: Vec<u64> = [], max: u64 = 0, has_max: bool = false, addr64: bool = false, handle: u32 = NONE }
+/// The bytes are those of buffer slot `slot`; `buffer` is the ArrayBuffer object, or NONE.
+pub struct WasmMemory { slot: u32 = NONE, buffer: u32 = NONE, max: u64 = 0, has_max: bool = false, shared: bool = false, addr64: bool = false, handle: u32 = NONE }
+/// `cell` is the number of its first slot among the cells.
+pub struct WasmGlobal { ty: u32 = 0, mutable: bool = false, cell: u32 = 0, handle: u32 = NONE }
+pub struct WasmTag { ty: u32 = 0, handle: u32 = NONE }
+pub struct WasmExn { tag: u32 = NONE, vals: Vec<u64> = [] }
+/// A struct or an array: its fields in slots, or the bytes of an array's elements, at address `at`.
+pub struct WasmObject { ty: u32 = 0, len: u32 = 0, words: Vec<u64> = [], at: u64 = 0 }
+
+/// How to go on after a call that changed the instance: at `pc` in `caller`. `pc` 1 ends `wasm_run`.
+@derive(Copy)
+pub struct WasmReturn { pc: u64, caller: u32, callee: u32 }
 
 pub struct WasmStore {
     types: Vec<WasmType> = []
     groups: Map<Vec<u32>, u32> = Map.new()
+    modules: WasmSlab<WasmModule> = WasmSlab {}
+    instances: WasmSlab<WasmInstance> = WasmSlab {}
+    tables: WasmSlab<WasmTable> = WasmSlab {}
+    memories: WasmSlab<WasmMemory> = WasmSlab {}
+    globals: WasmSlab<WasmGlobal> = WasmSlab {}
+    tags: WasmSlab<WasmTag> = WasmSlab {}
+    exns: WasmSlab<WasmExn> = WasmSlab {}
+    heap: WasmSlab<WasmObject> = WasmSlab {}
+    funcs: Vec<WasmFunc> = []
+    /// For each function two words the interpreter reads: type and instance, and its code, or 0
+    /// if there is none (yet).
+    fast: Vec<u64> = []
+    fast_at: u64 = 0
+    /// Ranges of numbers that functions of dead instances had: (first, count).
+    free_funcs: Vec<(u32, u32)> = []
+    /// For each table two words: the address and number of its elements.
+    spans: Vec<u64> = []
+    spans_at: u64 = 0
+    /// Values of globals, two slots each, in blocks that never move.
+    cells: Vec<Vec<u64>> = []
+    cell_blocks: Vec<u64> = []
+    free_cells: Vec<u32> = []
+    /// The stack; from address `sp` on it is unused.
+    stack: Vec<u64> = []
+    base: u64 = 0
+    limit: u64 = 0
+    sp: u64 = 0
+    returns: Vec<WasmReturn> = []
+    /// The private symbol that marks errors which WebAssembly may not catch.
+    trap_sym: u32 = NONE
+    /// The tag that stands for what JavaScript throws (WebAssembly.JSTag).
+    js_tag: u32 = NONE
 }
+
+// ---------------------------------------------------------------- raw memory
+
+@inline(always)
+pub fn rd64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always)
+pub fn wr64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+// ---------------------------------------------------------------- creating
+
+pub fn Vm.wasm_ready(mut vm: Vm) needs { Io } {
+    if vm.node.wasm.base != 0 { return }
+    vm.node.wasm.stack = Vec.filled(STACK_SLOTS, 0u64)
+    vm.node.wasm.base = Libc.address_of_words(mut vm.node.wasm.stack, 0, 0)
+    vm.node.wasm.sp = vm.node.wasm.base
+    // room for the arguments of calls that go wrong, and for vectors
+    vm.node.wasm.limit = vm.node.wasm.base + (STACK_SLOTS - 4096) * 8
+    vm.syms.push(Sym { desc: .Undef, registered: NONE, is_private: true })
+    vm.node.wasm.trap_sym = (vm.syms.len() - 1).to_u32()
+}
+
+pub fn Vm.wasm_proto(vm: Vm, slot: u64) -> Value { if slot < vm.intr.len() { vm.proto_of(slot) } else { .Null } }
+
+/// The object an entity belongs to. `keeps`: what it needs.
+pub fn Vm.wasm_handle(mut vm: Vm, kind: u8, slot: u32, move keeps: Vec<Value>) -> u32 {
+    let p = if kind >= WK_STRUCT { Value.Null } else { vm.wasm_proto(I_WASM + kind.to_u64()) }
+    let o = vm.alloc_with(Kind.Wasm { kind, slot }, p, CLASS_OBJECT, move keeps)
+    if kind >= WK_STRUCT { vm.objs[o.to_u64()].extensible = false }
+    match kind {
+        WK_TABLE => vm.node.wasm.tables.items[slot.to_u64()].handle = o,
+        WK_MEMORY => vm.node.wasm.memories.items[slot.to_u64()].handle = o,
+        WK_GLOBAL => vm.node.wasm.globals.items[slot.to_u64()].handle = o,
+        WK_TAG => vm.node.wasm.tags.items[slot.to_u64()].handle = o,
+        WK_MODULE => vm.node.wasm.modules.items[slot.to_u64()].handle = o,
+        WK_INSTANCE => vm.node.wasm.instances.items[slot.to_u64()].handle = o,
+        _ => {},
+    }
+    o
+}
+
+/// The slot of an object of the given kind, or NONE.
+pub fn Vm.wasm_slot(vm: Vm, v: Value, want: u8) -> u32 {
+    let .Obj(o) = v else { return NONE }
+    match vm.objs[o.to_u64()].kind { .Wasm { kind, slot } => if kind == want { slot } else { NONE }, _ => NONE }
+}
+
+/// Reserves `n` consecutive functions.
+pub fn Vm.wasm_new_funcs(mut vm: Vm, n: u32) -> u32 needs { Io } {
+    for i in 0..vm.node.wasm.free_funcs.len() {
+        let (first, count) = vm.node.wasm.free_funcs[i]
+        if count < n { continue }
+        if count == n { let _ = try vm.node.wasm.free_funcs.swap_remove(i) } else { vm.node.wasm.free_funcs[i] = (first + n, count - n) }
+        return first
+    }
+    let first = vm.node.wasm.funcs.len().to_u32()
+    for _ in 0..n {
+        vm.node.wasm.funcs.push(WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef })
+        vm.node.wasm.fast.push(0)
+        vm.node.wasm.fast.push(0)
+    }
+    vm.node.wasm.fast_at = Libc.address_of_words(mut vm.node.wasm.fast, 0, 0)
+    first
+}
+
+pub fn Vm.wasm_set_func(mut vm: Vm, id: u32, ty: u32, f: WasmFunc) {
+    let i = id.to_u64()
+    vm.node.wasm.funcs[i] = f
+    vm.node.wasm.fast[i * 2] = ty.to_u64() | (f.inst.to_u64() << 32)
+    vm.node.wasm.fast[i * 2 + 1] = 0
+}
+
+/// Tells the interpreter where the elements of a table are.
+pub fn Vm.wasm_table_moved(mut vm: Vm, t: u32) needs { Io } {
+    let i = t.to_u64()
+    while vm.node.wasm.spans.len() < i * 2 + 2 { vm.node.wasm.spans.push(0) }
+    vm.node.wasm.spans[i * 2] = Libc.address_of_words(mut vm.node.wasm.tables.items[i].elems, 0, 0)
+    vm.node.wasm.spans[i * 2 + 1] = vm.node.wasm.tables.items[i].elems.len()
+    vm.node.wasm.spans_at = Libc.address_of_words(mut vm.node.wasm.spans, 0, 0)
+}
+
+pub fn Vm.wasm_new_table(mut vm: Vm, ty: u32, l: WasmLimits, init: u64) -> u32 needs { Io } {
+    let t = vm.node.wasm.tables.add(WasmTable { ty, elems: Vec.filled(l.min, init), max: l.max, has_max: l.has_max, addr64: l.addr64 })
+    vm.wasm_table_moved(t)
+    vm.allocs += l.min / 8
+    vm.wasm_handle(WK_TABLE, t, [])
+}
+
+/// The most elements a table can have.
+pub const TABLE_MAX: u64 = 10000000
+
+/// Grows a table: the old size, or -1.
+pub fn Vm.wasm_table_grow(mut vm: Vm, t: u32, by: u64, init: u64) -> i64 needs { Io } {
+    let i = t.to_u64()
+    let old = vm.node.wasm.tables.items[i].elems.len()
+    let max = if vm.node.wasm.tables.items[i].has_max { std.num.min(vm.node.wasm.tables.items[i].max, TABLE_MAX) } else { TABLE_MAX }
+    if by > max || old + by > max { return -1 }
+    for _ in 0..by { vm.node.wasm.tables.items[i].elems.push(init) }
+    vm.wasm_table_moved(t)
+    old.to_i64()
+}
+
+priv const CELLS: u64 = 512
+
+/// The address of a global's value.
+pub fn Vm.wasm_cell(vm: Vm, cell: u32) -> u64 { vm.node.wasm.cell_blocks[cell.to_u64() / CELLS] + cell.to_u64() % CELLS * 16 }
+
+pub fn Vm.wasm_new_global(mut vm: Vm, ty: u32, mutable: bool, bits: u64, high: u64) -> u32 needs { Io } {
+    if vm.node.wasm.free_cells.len() == 0 {
+        let first = vm.node.wasm.cells.len() * CELLS
+        vm.node.wasm.cells.push(Vec.filled(CELLS * 2, 0u64))
+        let k = vm.node.wasm.cells.len() - 1
+        vm.node.wasm.cell_blocks.push(Libc.address_of_words(mut vm.node.wasm.cells[k], 0, 0))
+        let i = CELLS
+        while i > 0 { i -= 1; vm.node.wasm.free_cells.push((first + i).to_u32()) }
+    }
+    let cell = vm.node.wasm.free_cells.pop() ?? 0
+    let at = vm.wasm_cell(cell)
+    wr64(at, bits)
+    wr64(at + 8, high)
+    let g = vm.node.wasm.globals.add(WasmGlobal { ty, mutable, cell })
+    vm.wasm_handle(WK_GLOBAL, g, [])
+}
+
+pub fn Vm.wasm_new_tag(mut vm: Vm, ty: u32) -> u32 {
+    let t = vm.node.wasm.tags.add(WasmTag { ty })
+    vm.wasm_handle(WK_TAG, t, [])
+}
+
+/// An exception with the values `vals` for tag `t` (a slot).
+pub fn Vm.wasm_new_exn(mut vm: Vm, t: u32, move vals: Vec<u64>) -> u32 {
+    let tag = vm.node.wasm.tags.items[t.to_u64()].handle
+    let e = vm.node.wasm.exns.add(WasmExn { tag: t, vals })
+    vm.wasm_handle(WK_EXCEPTION, e, [.Obj(tag)])
+}
+
+// ---------------------------------------------------------------- memories
+
+pub const WASM_PAGE: u64 = 65536
+
+/// Pages that a memory may have at most: one less than 4 GB, as the last byte of a buffer needs an index.
+pub const WASM_MAX_PAGES: u64 = 65535
+
+/// Whether the process can have `n` more bytes.
+priv fn can_allocate(n: u64) -> bool needs { Io } {
+    if n < 1 << 24 { return true }
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    let at = Libc.mmap_at(0, n, 3, 0x22, -1, 0)
+    if at > ~4096u64 { return false }
+    let _ = Libc.munmap(at, n)
+    true
+}
+
+/// A memory; None if there is not enough room for it.
+pub fn Vm.wasm_new_memory(mut vm: Vm, l: WasmLimits) -> Option<u32> needs { Io } {
+    if l.min > WASM_MAX_PAGES || !can_allocate(l.min * WASM_PAGE) { return .None }
+    let slot = vm.buf_new(Vec.filled(l.min * WASM_PAGE, 0u8))
+    let m = vm.node.wasm.memories.add(WasmMemory { slot, max: l.max, has_max: l.has_max, shared: l.shared, addr64: l.addr64 })
+    .Some(vm.wasm_handle(WK_MEMORY, m, []))
+}
+
+pub fn Vm.wasm_mem_len(vm: Vm, m: u32) -> u64 { vm.bufs.data[vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()].len() }
+
+pub fn Vm.wasm_mem_at(mut vm: Vm, m: u32) -> u64 needs { Io } {
+    let s = vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()
+    if vm.bufs.data[s].len() == 0 { 1 } else { Libc.address_of(mut vm.bufs.data[s], 0, 0) }
+}
+
+/// Grows a memory by `by` pages: the pages it had, or -1. The ArrayBuffer over the old bytes is detached.
+pub fn Vm.wasm_mem_grow(mut vm: Vm, m: u32, by: u64) -> i64 needs { Io } {
+    let i = m.to_u64()
+    let slot = vm.node.wasm.memories.items[i].slot
+    let old = vm.wasm_mem_len(m)
+    let pages = old / WASM_PAGE
+    let max = if vm.node.wasm.memories.items[i].has_max { std.num.min(vm.node.wasm.memories.items[i].max, WASM_MAX_PAGES) } else { WASM_MAX_PAGES }
+    if by > max || pages + by > max { return -1 }
+    if !can_allocate(by * WASM_PAGE) { return -1 }
+    let buffer = vm.node.wasm.memories.items[i].buffer
+    if vm.node.wasm.memories.items[i].shared {
+        // every buffer over it sees the new length once it asks
+        vm.bufs.data[slot.to_u64()].resize_u8(old + by * WASM_PAGE, 0u8)
+        vm.node.wasm.memories.items[i].buffer = NONE
+        return pages.to_i64()
+    }
+    let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
+    if by > 0 { bytes.resize_u8(old + by * WASM_PAGE, 0u8) }
+    if buffer == NONE { vm.bufs.data[slot.to_u64()] = bytes } else {
+        vm.detach_buffer(buffer)
+        vm.buf_release(slot)
+        vm.node.wasm.memories.items[i].slot = vm.buf_new(move bytes)
+        vm.node.wasm.memories.items[i].buffer = NONE
+    }
+    vm.allocs += by * 256
+    pages.to_i64()
+}
+
+/// The ArrayBuffer over a memory, the same one until the memory grows.
+pub fn Vm.wasm_mem_buffer(mut vm: Vm, m: u32) -> Value {
+    let i = m.to_u64()
+    let had = vm.node.wasm.memories.items[i].buffer
+    if had != NONE { return .Obj(had) }
+    let slot = vm.node.wasm.memories.items[i].slot
+    let len = vm.wasm_mem_len(m)
+    let shared = vm.node.wasm.memories.items[i].shared
+    let p = vm.proto_of(if shared { I_SHARED_BUFFER_PROTO } else { I_ARRAY_BUFFER_PROTO })
+    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: len, resizable: false }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_LOCKED_BUFFER })
+    vm.bufs.aliases.push(slot)
+    vm.node.wasm.memories.items[i].buffer = o
+    .Obj(o)
+}
+
+// ---------------------------------------------------------------- garbage collection
+
+pub fn Vm.wasm_mark_ref(vm: Vm, r: u64, mut work: Vec<Value>) {
+    let tag = r >> 48
+    if tag < REF_OBJ || r & 0xFFFF00000000 != 0 { return }
+    let i = r & 0xFFFFFFFF
+    match tag {
+        REF_OBJ => { if i < vm.objs.len() && !(vm.objs[i].kind is .Free) { work.push(.Obj(i.to_u32())) } },
+        REF_STR => { if i < vm.strs.len() { work.push(.Str(i.to_u32())) } },
+        REF_BIG => { if i < vm.bigints.vals.len() { work.push(.BigInt(i.to_u32())) } },
+        REF_FUNC => {
+            if i < vm.node.wasm.funcs.len() {
+                let inst = vm.node.wasm.funcs[i].inst
+                if inst != NONE {
+                    let h = vm.node.wasm.instances.items[inst.to_u64()].handle
+                    if h != NONE && !vm.objs[h.to_u64()].mark { work.push(.Obj(h)) }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The references of an entity that are not in its object's `elems`.
+pub fn Vm.wasm_mark(vm: Vm, kind: u8, slot: u32, mut work: Vec<Value>) {
+    let i = slot.to_u64()
+    match kind {
+        WK_TABLE => { for r in vm.node.wasm.tables.items[i].elems { if r != 0 { vm.wasm_mark_ref(r, mut work) } } },
+        WK_MEMORY => { let b = vm.node.wasm.memories.items[i].buffer; if b != NONE { work.push(.Obj(b)) } },
+        WK_GLOBAL => {
+            if wt_is_ref(vm.node.wasm.globals.items[i].ty) {
+                let c = vm.node.wasm.globals.items[i].cell.to_u64()
+                vm.wasm_mark_ref(vm.node.wasm.cells[c / CELLS][c % CELLS * 2], mut work)
+            }
+        },
+        WK_INSTANCE => { for s in vm.node.wasm.instances.items[i].elems { for r in s { vm.wasm_mark_ref(r, mut work) } } },
+        WK_EXCEPTION => { for r in vm.node.wasm.exns.items[i].vals { vm.wasm_mark_ref(r, mut work) } },
+        WK_STRUCT => { for r in vm.node.wasm.heap.items[i].words { vm.wasm_mark_ref(r, mut work) } },
+        WK_ARRAY => {
+            let t = vm.node.wasm.heap.items[i].ty.to_u64()
+            if wt_is_ref(vm.node.wasm.types[t].params[0]) { for r in vm.node.wasm.heap.items[i].words { vm.wasm_mark_ref(r, mut work) } }
+        },
+        _ => {},
+    }
+}
+
+pub fn Vm.wasm_mark_roots(vm: Vm, mut work: Vec<Value>) {
+    let n = (vm.node.wasm.sp - vm.node.wasm.base) / 8
+    for i in 0..n { let r = vm.node.wasm.stack[i]; if r >> 48 >= REF_OBJ { vm.wasm_mark_ref(r, mut work) } }
+    for r in vm.node.wasm.returns { work.push(.Obj(vm.node.wasm.instances.items[r.callee.to_u64()].handle)) }
+}
+
+/// The object of an entity is gone.
+pub fn Vm.wasm_release(mut vm: Vm, kind: u8, slot: u32) {
+    let i = slot.to_u64()
+    match kind {
+        WK_TABLE => { vm.node.wasm.tables.items[i] = WasmTable {}; vm.node.wasm.tables.free.push(slot) },
+        WK_MEMORY => {
+            vm.buf_release(vm.node.wasm.memories.items[i].slot)
+            vm.node.wasm.memories.items[i] = WasmMemory {}
+            vm.node.wasm.memories.free.push(slot)
+        },
+        WK_GLOBAL => { vm.node.wasm.free_cells.push(vm.node.wasm.globals.items[i].cell); vm.node.wasm.globals.free.push(slot) },
+        WK_TAG => vm.node.wasm.tags.free.push(slot),
+        WK_MODULE => { vm.node.wasm.modules.items[i] = wasm_module_new(); vm.node.wasm.modules.free.push(slot) },
+        WK_INSTANCE => {
+            let first = vm.node.wasm.instances.items[i].first
+            let count = vm.node.wasm.instances.items[i].count
+            for k in first..first + count { vm.node.wasm.funcs[k.to_u64()] = WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef } }
+            if count > 0 { vm.node.wasm.free_funcs.push((first, count)) }
+            vm.node.wasm.instances.items[i] = WasmInstance {}
+            vm.node.wasm.instances.free.push(slot)
+        },
+        WK_EXCEPTION => { vm.node.wasm.exns.items[i].vals = []; vm.node.wasm.exns.free.push(slot) },
+        _ => { vm.node.wasm.heap.items[i].words = []; vm.node.wasm.heap.free.push(slot) },
+    }
+}
+
+// ---------------------------------------------------------------- references
+
+@inline
+pub fn ref_to(tag: u64, i: u32) -> u64 { (tag << 48) | i.to_u64() }
+pub fn ref_i31(v: u32) -> u64 { (REF_I31 << 48) | (v & 0x7FFFFFFF).to_u64() }
+
+/// A JavaScript value as a reference; only `null` depends on what it is for.
+pub fn ref_of(v: Value) -> u64 {
+    match v {
+        .Num(n) => (if std.f64.is_nan(n) { 0x7FF8000000000000u64 } else { n.to_bits() }).wrapping_add(2 << 48),
+        .Obj(o) => ref_to(REF_OBJ, o),
+        .Str(s) => ref_to(REF_STR, s),
+        .Sym(s) => ref_to(REF_SYM, s),
+        .BigInt(b) => ref_to(REF_BIG, b),
+        .Bool(b) => ref_to(REF_ODD, if b { 3 } else { 2 }),
+        .Null => 0,
+        _ => ref_to(REF_ODD, 0),
+    }
+}
+
+/// What JavaScript sees of a reference.
+pub fn Vm.wasm_ref_value(mut vm: Vm, r: u64) -> Value needs { Io } {
+    if r == 0 { return .Null }
+    let i = (r & 0xFFFFFFFF).to_u32()
+    match r >> 48 {
+        REF_OBJ => .Obj(i),
+        REF_STR => .Str(i),
+        REF_SYM => .Sym(i),
+        REF_BIG => .BigInt(i),
+        REF_ODD => match i { 0 => .Undef, 1 => .Null, 2 => .Bool(false), _ => .Bool(true) },
+        REF_FUNC => .Obj(vm.wasm_func_object(i)),
+        REF_I31 => .Num(i31_signed(i).to_f64()),
+        _ => .Num(std.f64.from_bits(r.wrapping_sub(2 << 48))),
+    }
+}
+
+pub fn i31_signed(i: u32) -> i32 { (i << 1).to_i32() >> 1 }
+
+/// The function as JavaScript calls it, one for each function.
+pub fn Vm.wasm_func_object(mut vm: Vm, id: u32) -> u32 {
+    let i = id.to_u64()
+    let f = vm.node.wasm.funcs[i]
+    if f.js != NONE { return f.js }
+    let ty = (vm.node.wasm.fast[i * 2] & 0xFFFFFFFF)
+    let count = vm.node.wasm.types[ty].params.len().to_u32()
+    let o = vm.native_fn("${f.index}", count, N_NODE + 300, false)
+    vm.set_native_data(o, .Num(id.to_f64()))
+    // each keeps the other
+    let h = vm.node.wasm.instances.items[f.inst.to_u64()].handle
+    vm.objs[o.to_u64()].elems = [.Obj(h)]
+    vm.objs[h.to_u64()].elems.push(.Obj(o))
+    vm.node.wasm.funcs[i].js = o
+    o
+}
+
+/// The function of the store that a JavaScript value is, or NONE.
+pub fn Vm.wasm_func_id(vm: Vm, v: Value) -> u32 {
+    let .Obj(o) = v else { return NONE }
+    match vm.objs[o.to_u64()].kind {
+        .Native { id, data, .. } => if id == N_NODE + 300 && data is .Num(n) { n.to_u32() } else { NONE },
+        _ => NONE,
+    }
+}
+
+/// Whether reference `r` is of type `t`.
+pub fn Vm.wasm_ref_is(vm: Vm, r: u64, t: u32) -> bool {
+    if r == 0 { return t & WT_NULL != 0 }
+    let h = t & WT_HEAP
+    let tag = r >> 48
+    let i = r & 0xFFFFFFFF
+    if tag == REF_FUNC {
+        if h == HT_FUNC { return true }
+        return h < HT_ABSTRACT && heap_sub(vm.node.wasm.types, (vm.node.wasm.fast[i * 2] & 0xFFFFFFFF).to_u32(), h)
+    }
+    if h == HT_ANY || h == HT_EXTERN || h == HT_EXN { return true }
+    if tag == REF_I31 { return h == HT_I31 || h == HT_EQ }
+    if tag != REF_OBJ { return false }
+    match vm.objs[i].kind {
+        .Wasm { kind, slot } => kind >= WK_STRUCT && heap_sub(vm.node.wasm.types, vm.node.wasm.heap.items[slot.to_u64()].ty, h),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------- values to and from JavaScript
+
+@cold
+pub fn Vm.wasm_type_error(mut vm: Vm) -> Throw { vm.throw_type("type incompatibility when transforming from/to JS") }
+
+/// ToWebAssemblyValue: the bits of `v` as type `t`.
+pub fn Vm.wasm_from_js(mut vm: Vm, v: Value, t: u32) -> u64 needs { Io } fails { Throw } {
+    match t {
+        WT_I32 => vm.to_uint32_v(v)?.to_u64(),
+        WT_I64 => { let b = vm.to_bigint(v)?; vm.bigints.vals[b.to_u64()].v.to_u64_wrapping() },
+        WT_F32 => vm.to_number(v)?.to_f32().to_bits().to_u64(),
+        WT_F64 => vm.to_number(v)?.to_bits(),
+        _ => {
+            if t & WT_REF == 0 { fail vm.wasm_type_error() }
+            let .Some(r) = vm.wasm_ref_from_js(v, t) else { fail vm.wasm_type_error() }
+            r
+        },
+    }
+}
+
+/// A JavaScript value as a reference of type `t`, if it is one.
+pub fn Vm.wasm_ref_from_js(vm: Vm, v: Value, t: u32) -> Option<u64> {
+    if v is .Null { return if t & WT_NULL != 0 { .Some(0) } else { .None } }
+    let h = t & WT_HEAP
+    let top = heap_top(vm.node.wasm.types, h)
+    if top == HT_EXTERN { return if h == HT_EXTERN { .Some(ref_of(v)) } else { .None } }
+    if top == HT_EXN { return .None }
+    if top == HT_FUNC {
+        let f = vm.wasm_func_id(v)
+        if f == NONE { return .None }
+        let r = ref_to(REF_FUNC, f)
+        return if vm.wasm_ref_is(r, t) { .Some(r) } else { .None }
+    }
+    let r = ref_internal(ref_of(v))
+    if vm.wasm_ref_is(r, t) { .Some(r) } else { .None }
+}
+
+/// any.convert_extern: numbers that fit are small integers now.
+pub fn ref_internal(r: u64) -> u64 {
+    let tag = r >> 48
+    if r == 0 || tag >= REF_OBJ { return r }
+    let n = std.f64.from_bits(r.wrapping_sub(2 << 48))
+    // not -0
+    if n >= -1073741824.0 && n < 1073741824.0 && std.f64.trunc(n) == n && !(n == 0.0 && n.to_bits() != 0) { ref_i31(n.to_i32().to_u32()) } else { r }
+}
+
+/// extern.convert_any
+pub fn ref_external(r: u64) -> u64 { if r >> 48 == REF_I31 { ref_of(.Num(i31_signed((r & 0xFFFFFFFF).to_u32()).to_f64())) } else { r } }
+
+/// ToJSValue; vectors have none.
+pub fn Vm.wasm_to_js(mut vm: Vm, bits: u64, t: u32) -> Value needs { Io } {
+    match t {
+        WT_I32 => .Num(bits.to_u32().to_i32().to_f64()),
+        WT_I64 => vm.bigint_value(std.bigint.BigInt.from_i64(bits.to_i64())),
+        WT_F32 => .Num(std.f32.from_bits(bits.to_u32()).to_f64()),
+        WT_F64 => .Num(std.f64.from_bits(bits)),
+        _ => vm.wasm_ref_value(bits),
+    }
+}
+
+/// Whether JavaScript can take or give a value of the type.
+pub fn wt_for_js(t: u32) -> bool { t != WT_V128 && !(t & WT_REF != 0 && (t & WT_HEAP == HT_EXN || t & WT_HEAP == HT_NOEXN)) }

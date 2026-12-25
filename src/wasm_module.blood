@@ -68,8 +68,14 @@ pub struct WasmModule {
     /// the bodies were checked.
     code: Vec<Vec<u64>>
     entry: Vec<u64>
+    /// For each translated function its handlers; and by address where the code of each is, if `sorted`.
+    handlers: Vec<Vec<WasmHandler>>
+    ranges: Vec<(u64, u64)>
+    sorted: bool
     /// JavaScript string functions and constants that need no import (compile options).
     builtins: WasmBuiltins
+    /// See WasmFn.eh.
+    eh: u8
     /// Function names from the name section: index, place, length; read when first wanted.
     names: Vec<(u32, u64, u64)>
     named: bool
@@ -83,7 +89,7 @@ pub fn wasm_module_new() -> WasmModule {
     WasmModule {
         bytes: [], types: [], imports: [], exports: [], funcs: [], tables: [], memories: [], globals: [], tags: [],
         imported_funcs: 0, imported_tables: 0, imported_memories: 0, imported_globals: 0, imported_tags: 0, start: NONE, elems: [], datas: [],
-        data_count: NONE, customs: [], bodies: [], exprs: [], declared: [], code: [], entry: [], builtins: WasmBuiltins {}, names: [], named: false, handle: NONE,
+        data_count: NONE, customs: [], bodies: [], exprs: [], declared: [], code: [], entry: [], handlers: [], ranges: [], sorted: false, builtins: WasmBuiltins {}, eh: 0, names: [], named: false, handle: NONE,
     }
 }
 
@@ -121,8 +127,8 @@ pub fn WasmReader.heap_type(mut r: WasmReader, types: Vec<u32>, ahead: u32) -> u
         fail wasm_err(at, "Type index $i is out of bounds")
     }
     match v {
-        -16 => HT_FUNC, -17 => HT_EXTERN, -18 => HT_ANY, -19 => HT_EQ, -20 => HT_I31, -21 => HT_STRUCT, -22 => HT_ARRAY, -23 => HT_EXN,
-        -15 => HT_NONE, -14 => HT_NOEXTERN, -13 => HT_NOFUNC, -12 => HT_NOEXN,
+        -16 => HT_FUNC, -17 => HT_EXTERN, -18 => HT_ANY, -19 => HT_EQ, -20 => HT_I31, -21 => HT_STRUCT, -22 => HT_ARRAY, -23 => { r.exn = true; HT_EXN },
+        -15 => HT_NONE, -14 => HT_NOEXTERN, -13 => HT_NOFUNC, -12 => { r.exn = true; HT_NOEXN },
         _ => fail wasm_err(at, "Unknown heap type $v"),
     }
 }
@@ -353,7 +359,7 @@ priv fn addr_type(l: WasmLimits) -> u32 { if l.addr64 { WT_I64 } else { WT_I32 }
 priv fn WasmModule.func_at(m: WasmModule, mut r: WasmReader) -> u64 fails { WasmErr } {
     let at = r.at
     let f = r.u32("item index")?.to_u64()
-    if f >= m.funcs.len() { fail wasm_err(at, "item index $f out of bounds (${m.funcs.len()} entries)") }
+    if f >= m.funcs.len() { fail wasm_err(at, "function index $f out of bounds (${counted(m.funcs.len(), "entry", "entries")})") }
     f
 }
 
@@ -407,7 +413,7 @@ priv fn WasmStore.read_section(mut s: WasmStore, mut m: WasmModule, mut r: WasmR
                 let at = r.at
                 let ty = r.ref_type(m.types)?
                 let limits = r.limits(true)?
-                if !has_init && ty & WT_NULL == 0 { fail wasm_err(at, "Table of non-nullable type ${wt_name(m.types, ty)} needs initial value") }
+                if !has_init && ty & WT_NULL == 0 { fail wasm_err(at, "Table of non-defaultable table ${wt_name(m.types, ty)} needs initial value") }
                 let init = if has_init { s.const_expr(mut m, mut r, ty)? } else { no_const() }
                 m.tables.push(WasmTableType { ty, limits, init, has_init })
             }
@@ -447,7 +453,7 @@ priv fn WasmStore.read_section(mut s: WasmStore, mut m: WasmModule, mut r: WasmR
         11 => {
             let at = r.at
             let n = r.count("data segments", 100000)?
-            if m.data_count != NONE && m.data_count != n { fail wasm_err(at, "number of data segments ($n) does not match the number declared in the DataCount section (${m.data_count})") }
+            if m.data_count != NONE && m.data_count != n { fail wasm_err(at, "data segments count $n mismatch (${m.data_count} expected)") }
             for _ in 0..n {
                 let p = r.at
                 let flags = r.u32("flag")?
@@ -456,7 +462,7 @@ priv fn WasmStore.read_section(mut s: WasmStore, mut m: WasmModule, mut r: WasmR
                 if d.active {
                     let q = r.at
                     if flags == 2 { d.memory = r.u32("memory index")? }
-                    if d.memory.to_u64() >= m.memories.len() { fail wasm_err(q, "invalid memory index: ${d.memory} (having ${m.memories.len()} memories)") }
+                    if d.memory.to_u64() >= m.memories.len() { fail wasm_err(q, "invalid memory index ${d.memory} for data section (having ${counted(m.memories.len(), "memory", "memories")})") }
                     d.offset = s.const_expr(mut m, mut r, addr_type(m.memories[d.memory.to_u64()]))?
                 }
                 d.len = r.u32("source size")?.to_u64()
@@ -484,13 +490,13 @@ priv fn WasmModule.read_exports(mut m: WasmModule, mut r: WasmReader) fails { Wa
             WK_FUNC => m.funcs.len(), WK_TABLE => m.tables.len(), WK_MEMORY => m.memories.len(), WK_GLOBAL => m.globals.len(), WK_TAG => m.tags.len(),
             _ => fail wasm_err(at, "invalid export kind 0x${hex_byte(kind)}"),
         }
-        if index.to_u64() >= have { fail wasm_err(p, if kind == WK_MEMORY { "invalid exported memory index!" } else { "item index $index out of bounds ($have entries)" }) }
+        if index.to_u64() >= have { fail wasm_err(p, if kind == WK_MEMORY { "invalid exported memory index $index (having ${counted(have, "memory", "memories")})" } else { "${kind_name(kind)} index $index out of bounds (${counted(have, "entry", "entries")})" }) }
         if kind == WK_FUNC { m.declare(index.to_u64()) }
         let name = r.b.slice(name_at, name_at + name_len)
         if seen.lookup(name) is .Some(i) {
             let e = m.exports[i]
             let text = std.bytes.to_str(name) ?? ""
-            fail wasm_err(from, "Duplicate export name '$text' for ${kind_name(kind)} $index and ${kind_name(e.kind)} ${e.index}")
+            fail wasm_err(from, "Duplicate export name '$text' for ${kind_name(e.kind)} ${e.index} and ${kind_name(kind)} $index")
         }
         seen.insert(name, m.exports.len())
         m.exports.push(WasmExport { name_at, name_len, kind, index })
@@ -583,3 +589,6 @@ pub fn WasmModule.func_name(mut m: WasmModule, f: u32) -> str {
     for (i, at, len) in m.names { if i == f { return std.bytes.to_str(m.bytes.view_of()[at..at + len]) ?? "" } }
     ""
 }
+
+/// A count with its noun.
+priv fn counted(n: u64, one: str, more: str) -> str { if n == 1 { "1 $one" } else { "$n $more" } }

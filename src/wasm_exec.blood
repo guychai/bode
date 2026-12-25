@@ -1,0 +1,769 @@
+/// Runs WebAssembly: the interpreter loop, calls to and from JavaScript, exceptions.
+///
+/// Frames lie on `WasmStore.stack` and overlap: the arguments a caller has written are the first
+/// slots of the callee's frame, and the callee leaves its results there. After the locals come
+/// two slots with the caller's `pc` and `fp`. All of these are addresses. Whatever the loop does not do itself (calls
+/// of the host or into another instance, traps, exceptions) leaves it with an event.
+namespace bode
+
+// Why the loop stopped. Traps come first, see `trap_message`.
+pub const TRAP_UNREACHABLE: u32 = 1
+pub const TRAP_MEMORY: u32 = 2
+pub const TRAP_DIV_ZERO: u32 = 3
+pub const TRAP_REM_ZERO: u32 = 4
+pub const TRAP_DIV_RANGE: u32 = 5
+pub const TRAP_FLOAT: u32 = 6
+pub const TRAP_TABLE: u32 = 7
+pub const TRAP_SIGNATURE: u32 = 8
+pub const TRAP_NULL: u32 = 9
+pub const TRAP_CAST: u32 = 10
+pub const TRAP_ARRAY: u32 = 11
+pub const TRAP_ARRAY_SIZE: u32 = 12
+pub const TRAP_RETHROW: u32 = 13
+pub const TRAP_DATA: u32 = 14
+pub const TRAP_ELEM: u32 = 15
+pub const TRAP_UNALIGNED: u32 = 16
+pub const TRAP_WAIT: u32 = 17
+const LAST_TRAP: u32 = 31
+/// The exception in `vm.exc` was thrown.
+pub const EV_THROW: u32 = 32
+/// The memory moved or grew.
+pub const EV_MOVED: u32 = 33
+const EV_RETURN: u32 = 34
+const EV_CALL: u32 = 35
+const EV_TAIL: u32 = 36
+const EV_OVERFLOW: u32 = 37
+const EV_TAG: u32 = 38
+
+/// Instead of the `pc` of a caller: look in `WasmStore.returns`.
+const ELSEWHERE: u64 = 2
+const M32: u64 = 0xFFFFFFFF
+
+pub fn trap_message(trap: u32) -> str {
+    match trap {
+        TRAP_UNREACHABLE => "unreachable",
+        TRAP_MEMORY => "memory access out of bounds",
+        TRAP_DIV_ZERO => "divide by zero",
+        TRAP_REM_ZERO => "remainder by zero",
+        TRAP_DIV_RANGE => "divide result unrepresentable",
+        TRAP_FLOAT => "float unrepresentable in integer range",
+        TRAP_TABLE => "table index is out of bounds",
+        TRAP_SIGNATURE => "function signature mismatch",
+        TRAP_NULL => "dereferencing a null pointer",
+        TRAP_CAST => "illegal cast",
+        TRAP_ARRAY => "array element access out of bounds",
+        TRAP_ARRAY_SIZE => "requested new array is too large",
+        TRAP_RETHROW => "rethrowing null value",
+        TRAP_DATA => "data segment out of bounds",
+        TRAP_ELEM => "element segment out of bounds",
+        TRAP_UNALIGNED => "operation does not support unaligned accesses",
+        _ => "Atomics.wait cannot be called in this context",
+    }
+}
+
+// ---------------------------------------------------------------- operands
+
+@inline(always)
+fn rd8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+@inline(always)
+fn rd16(a: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read() }
+@inline(always)
+fn rd32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+@inline(always)
+fn wr8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+@inline(always)
+fn wr16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+@inline(always)
+fn wr32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+
+/// The slots that the operands a, b and c of instruction `w` name.
+@inline(always) @overflow(wrap)
+fn xa(fp: u64, w: u64) -> u64 { fp + ((w >> 13) & 0x7FFF8) }
+@inline(always) @overflow(wrap)
+fn xb(fp: u64, w: u64) -> u64 { fp + ((w >> 29) & 0x7FFF8) }
+@inline(always) @overflow(wrap)
+fn xc(fp: u64, w: u64) -> u64 { fp + ((w >> 45) & 0x7FFF8) }
+
+// ---------------------------------------------------------------- the loop
+
+/// Runs function `id` of the store with the arguments at address `at`, where its results are after it.
+@overflow(wrap)
+pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
+    let depth = vm.node.wasm.returns.len()
+    let limit = vm.node.wasm.limit
+    let inst = vm.node.wasm.funcs[id.to_u64()].inst
+    vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: inst, callee: inst })
+    let (entries, cells, mem, len) = vm.wasm_view(inst)
+    let fp: u64 = at
+    let pc: u64 = ELSEWHERE
+    // what an event is about: a function, where its arguments are
+    let fun = id
+    let base = at
+    let ev: u32 = EV_CALL
+    loop {
+        // the event first: the run starts with a call
+        let failed = false
+        if ev == EV_CALL || ev == EV_TAIL {
+            let tail = ev == EV_TAIL
+            let ret = pc
+            let prev = fp
+            let f = vm.node.wasm.funcs[fun.to_u64()]
+            if vm.deadline > 0.0 && (try vm.check_deadline()) is .Err(_) { failed = true }
+            else if tail {
+                // the caller's frame is given up: where to return to is what it had there
+                let w = rd64(pc - 8)
+                let h = fp + ((w & M32) << 3)
+                ret = rd64(h)
+                prev = rd64(h + 8)
+                if !(f.host is .Undef) {
+                    if (try vm.wasm_host_call(fun, base)) is .Err(_) { failed = true } else {
+                        let ty = vm.node.wasm.fast[fun.to_u64() * 2] & M32
+                        for i in 0..vm.node.wasm.types[ty].out_slots.to_u64() { wr64(fp + i * 8, rd64(base + i * 8)) }
+                        let (_, _, m, n) = vm.wasm_view(inst)
+                        mem = m
+                        len = n
+                        fp = prev
+                        pc = ret
+                        if ret == ELSEWHERE { ev = EV_RETURN; continue }
+                    }
+                } else {
+                    for i in 0..w >> 32 { wr64(fp + i * 8, rd64(base + i * 8)) }
+                    base = fp
+                }
+            } else if !(f.host is .Undef) {
+                failed = (try vm.wasm_host_call(fun, base)) is .Err(_)
+                if !failed { let (_, _, m, n) = vm.wasm_view(inst); mem = m; len = n }
+            }
+            if !failed && f.host is .Undef {
+                let code = vm.wasm_entry(fun)
+                let head = rd64(code)
+                if base + ((head & M32) << 3) > limit {
+                    let _ = vm.throw_range("Maximum call stack size exceeded")
+                    failed = true
+                } else if f.inst != inst {
+                    if ret == ELSEWHERE {
+                        // a tail call: the return already leads to another instance; or the first call
+                        let k = vm.node.wasm.returns.len() - 1
+                        let r = vm.node.wasm.returns[k]
+                        vm.node.wasm.returns[k] = WasmReturn { pc: r.pc, caller: r.caller, callee: f.inst }
+                    } else {
+                        vm.node.wasm.returns.push(WasmReturn { pc: ret, caller: inst, callee: f.inst })
+                        ret = ELSEWHERE
+                    }
+                    inst = f.inst
+                    let (e, c, m, n) = vm.wasm_view(inst)
+                    entries = e
+                    cells = c
+                    mem = m
+                    len = n
+                }
+                if !failed {
+                    let h = base + ((head >> 29) & 0x7FFF8)
+                    let z = base + (head >> 48 << 3)
+                    while z < h { wr64(z, 0); z += 8 }
+                    wr64(h, ret)
+                    wr64(h + 8, prev)
+                    fp = base
+                    pc = code + 16
+                }
+            }
+            if failed && tail {
+                // the caller is gone, and with it its handlers
+                fp = prev
+                pc = ret
+                if ret == ELSEWHERE {
+                    let r = vm.node.wasm.returns.pop() ?? WasmReturn { pc: 1, caller: inst, callee: inst }
+                    if r.pc == 1 { fail Throw {} }
+                    pc = r.pc
+                    inst = r.caller
+                }
+            }
+        } else if ev == EV_RETURN {
+            let r = vm.node.wasm.returns.pop() ?? WasmReturn { pc: 1, caller: inst, callee: inst }
+            if r.pc == 1 { return }
+            pc = r.pc
+            inst = r.caller
+            let (e, c, m, n) = vm.wasm_view(inst)
+            entries = e
+            cells = c
+            mem = m
+            len = n
+        } else if ev == EV_MOVED {
+            let (_, _, m, n) = vm.wasm_view(inst)
+            mem = m
+            len = n
+        } else {
+            if ev <= LAST_TRAP { vm.wasm_trap(ev) }
+            else if ev == EV_OVERFLOW { let _ = vm.throw_range("Maximum call stack size exceeded") }
+            else if ev == EV_TAG { vm.wasm_throw_tag(vm.node.wasm.instances.items[inst.to_u64()].tags[fun.to_u64()], base) }
+            failed = true
+        }
+        if failed {
+            // `pc` is past the first word of the instruction, or past its last one
+            let .Some((p, f, i)) = vm.wasm_unwind(pc - 8, fp, inst, depth) else { fail Throw {} }
+            pc = p
+            fp = f
+            inst = i
+            let (e, c, m, n) = vm.wasm_view(inst)
+            entries = e
+            cells = c
+            mem = m
+            len = n
+        }
+        ev = loop {
+        let w = rd64(pc)
+        pc += 8
+        match (w & 0xFFFF).to_u16() {
+            // calls and returns
+            WO_TRAP => break TRAP_UNREACHABLE,
+            WO_RET1 => {
+                let x = rd64(xa(fp, w))
+                let h = xb(fp, w)
+                pc = rd64(h)
+                let prev = rd64(h + 8)
+                wr64(fp, x)
+                fp = prev
+                if pc == ELSEWHERE { break EV_RETURN }
+            },
+            WO_RET0 => {
+                let h = xa(fp, w)
+                pc = rd64(h)
+                fp = rd64(h + 8)
+                if pc == ELSEWHERE { break EV_RETURN }
+            },
+            WO_RET2 => {
+                let x = rd64(xa(fp, w))
+                let y = rd64(xa(fp, w) + 8)
+                let h = xb(fp, w)
+                pc = rd64(h)
+                let prev = rd64(h + 8)
+                wr64(fp, x)
+                wr64(fp + 8, y)
+                fp = prev
+                if pc == ELSEWHERE { break EV_RETURN }
+            },
+            WO_RETN => {
+                let from = xa(fp, w)
+                let h = xb(fp, w)
+                pc = rd64(h)
+                let prev = rd64(h + 8)
+                for i in 0..w >> 48 { wr64(fp + i * 8, rd64(from + i * 8)) }
+                fp = prev
+                if pc == ELSEWHERE { break EV_RETURN }
+            },
+            WO_CALL => {
+                let code = rd64(entries + (w >> 32 << 3))
+                let to = xa(fp, w)
+                if code == 0 { fun = vm.node.wasm.instances.items[inst.to_u64()].funcs[w >> 32]; base = to; break EV_CALL }
+                let head = rd64(code)
+                if to + ((head & M32) << 3) > limit { break EV_OVERFLOW }
+                let h = to + ((head >> 29) & 0x7FFF8)
+                let z = to + (head >> 48 << 3)
+                while z < h { wr64(z, 0); z += 8 }
+                wr64(h, pc)
+                wr64(h + 8, fp)
+                fp = to
+                pc = code + 16
+            },
+            WO_CALL_IMPORT => { fun = vm.node.wasm.instances.items[inst.to_u64()].funcs[w >> 32]; base = xa(fp, w); break EV_CALL },
+            WO_CALL_INDIRECT | WO_TAIL_INDIRECT | WO_CALL_REF | WO_TAIL_REF => {
+                let op = (w & 0xFFFF).to_u16()
+                let r: u64 = 0
+                let ty = rd64(pc)
+                pc += 8
+                if op == WO_CALL_INDIRECT || op == WO_TAIL_INDIRECT {
+                    let t = vm.node.wasm.instances.items[inst.to_u64()].tables[w >> 32 & 0xFFFF].to_u64()
+                    let span = vm.node.wasm.spans_at + (t << 4)
+                    let i = rd64(xc(fp, w))
+                    if i >= rd64(span + 8) { break TRAP_TABLE }
+                    r = rd64(rd64(span) + (i << 3))
+                    if r == 0 { break TRAP_SIGNATURE }
+                } else {
+                    r = rd64(xb(fp, w))
+                    if r == 0 { break TRAP_NULL }
+                }
+                fun = (r & M32).to_u32()
+                let fast = vm.node.wasm.fast_at + ((r & M32) << 4)
+                let sort = rd64(fast)
+                if sort & M32 != ty { if !heap_sub(vm.node.wasm.types, (sort & M32).to_u32(), ty.to_u32()) { break TRAP_SIGNATURE } }
+                let to = xa(fp, w)
+                let code = rd64(fast + 8)
+                base = to
+                if op == WO_TAIL_INDIRECT || op == WO_TAIL_REF { pc += 8; break EV_TAIL }
+                if code == 0 || sort >> 32 != inst.to_u64() { break EV_CALL }
+                let head = rd64(code)
+                if to + ((head & M32) << 3) > limit { break EV_OVERFLOW }
+                let h = to + ((head >> 29) & 0x7FFF8)
+                let z = to + (head >> 48 << 3)
+                while z < h { wr64(z, 0); z += 8 }
+                wr64(h, pc)
+                wr64(h + 8, fp)
+                fp = to
+                pc = code + 16
+            },
+            WO_TAIL | WO_TAIL_IMPORT => {
+                fun = vm.node.wasm.instances.items[inst.to_u64()].funcs[w >> 32]
+                base = xa(fp, w)
+                pc += 8
+                break EV_TAIL
+            },
+            WO_THROW => { fun = (w >> 32).to_u32(); base = xa(fp, w); break EV_TAG },
+            WO_THROW_REF => {
+                let r = rd64(xa(fp, w))
+                if r == 0 { break TRAP_RETHROW }
+                vm.exc = vm.wasm_ref_value(r)
+                break EV_THROW
+            },
+            // jumps
+            WO_BR => { pc = pc - 8 + ((w.to_i64() >> 29) & ~7).to_u64() },
+            WO_BR_IF => { if rd64(xa(fp, w)) != 0 { pc = pc - 8 + ((w.to_i64() >> 29) & ~7).to_u64() } },
+            WO_BR_IFNOT => { if rd64(xa(fp, w)) == 0 { pc = pc - 8 + ((w.to_i64() >> 29) & ~7).to_u64() } },
+            WO_J_EQ => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x == y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_NE => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x != y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LTU => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x < y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LEU => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x <= y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LTS32 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x.to_u32().to_i32() < y.to_u32().to_i32() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LES32 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x.to_u32().to_i32() <= y.to_u32().to_i32() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LTS64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x.to_i64() < y.to_i64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LES64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if x.to_i64() <= y.to_i64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LTF64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if std.f64.from_bits(x) < std.f64.from_bits(y) { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_J_LEF64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if std.f64.from_bits(x) <= std.f64.from_bits(y) { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JN_LTF64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if !(std.f64.from_bits(x) < std.f64.from_bits(y)) { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JN_LEF64 => { let x = rd64(xa(fp, w)); let y = rd64(xb(fp, w)); if !(std.f64.from_bits(x) <= std.f64.from_bits(y)) { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_EQ32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x == y.to_u64() & M32 { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_NE32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x != y.to_u64() & M32 { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_LTS32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x.to_u32().to_i32() < y.to_i32() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_GES32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x.to_u32().to_i32() >= y.to_i32() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_LTU32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x < y.to_u64() & M32 { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_GEU32 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x >= y.to_u64() & M32 { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_EQ64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x == y.to_u64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_NE64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x != y.to_u64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_LTS64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x.to_i64() < y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_GES64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x.to_i64() >= y { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_LTU64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x < y.to_u64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_JI_GEU64 => { let x = rd64(xa(fp, w)); let y = (w << 16).to_i64() >> 48; if x >= y.to_u64() { pc = pc - 8 + (rd64(pc) << 3) } else { pc += 8 } },
+            WO_BR_TABLE => { let i = std.num.min(rd64(xa(fp, w)), w >> 32); pc = pc - 8 + (rd64(pc + i * 8) << 3) },
+            // values
+            WO_MOV => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x) },
+            WO_MOV2 => { let x = rd64(xb(fp, w)); let y = rd64(xb(fp, w) + 8); wr64(xa(fp, w), x); wr64(xa(fp, w) + 8, y) },
+            WO_CONST32 => { wr64(xa(fp, w), w >> 32) },
+            WO_CONST32S => { wr64(xa(fp, w), (w.to_i64() >> 32).to_u64()) },
+            WO_CONST64 => { wr64(xa(fp, w), rd64(pc)); pc += 8 },
+            WO_CONST128 => { wr64(xa(fp, w), rd64(pc)); wr64(xa(fp, w) + 8, rd64(pc + 8)); pc += 16 },
+            WO_SELECT => { let from = if rd64(fp + (rd64(pc) << 3)) != 0 { xb(fp, w) } else { xc(fp, w) }; wr64(xa(fp, w), rd64(from)); pc += 8 },
+            WO_SELECT2 => { let from = if rd64(fp + (rd64(pc) << 3)) != 0 { xb(fp, w) } else { xc(fp, w) }; let x = rd64(from); let y = rd64(from + 8); wr64(xa(fp, w), x); wr64(xa(fp, w) + 8, y); pc += 8 },
+            WO_GLOBAL_GET => { wr64(xa(fp, w), rd64(rd64(cells + (w >> 32 << 3)))) },
+            WO_GLOBAL_SET => { wr64(rd64(cells + (w >> 32 << 3)), rd64(xa(fp, w))) },
+            WO_GLOBAL_GET2 => { let c = rd64(cells + (w >> 32 << 3)); wr64(xa(fp, w), rd64(c)); wr64(xa(fp, w) + 8, rd64(c + 8)) },
+            WO_GLOBAL_SET2 => { let c = rd64(cells + (w >> 32 << 3)); wr64(c, rd64(xa(fp, w))); wr64(c + 8, rd64(xa(fp, w) + 8)) },
+            WO_REF_FUNC => { wr64(xa(fp, w), ref_to(REF_FUNC, vm.node.wasm.instances.items[inst.to_u64()].funcs[w >> 32])) },
+            WO_NON_NULL => { let x = rd64(xb(fp, w)); if x == 0 { break TRAP_NULL }; wr64(xa(fp, w), x) },
+            // integers
+            WO_ADD32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x + y) & M32) },
+            WO_SUB32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x - y) & M32) },
+            WO_MUL32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x * y) & M32) },
+            WO_DIVS32 => { let x = rd64(xb(fp, w)).to_u32().to_i32(); let y = rd64(xc(fp, w)).to_u32().to_i32(); if y == 0 { break TRAP_DIV_ZERO }; if y == -1 && x == std.i32.MIN { break TRAP_DIV_RANGE }; wr64(xa(fp, w), (x / y).to_u32().to_u64()) },
+            WO_DIVU32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); if y == 0 { break TRAP_DIV_ZERO }; wr64(xa(fp, w), (x.to_u32() / y.to_u32()).to_u64()) },
+            WO_REMS32 => { let x = rd64(xb(fp, w)).to_u32().to_i32(); let y = rd64(xc(fp, w)).to_u32().to_i32(); if y == 0 { break TRAP_REM_ZERO }; wr64(xa(fp, w), if y == -1 { 0 } else { (x % y).to_u32().to_u64() }) },
+            WO_REMU32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); if y == 0 { break TRAP_REM_ZERO }; wr64(xa(fp, w), (x.to_u32() % y.to_u32()).to_u64()) },
+            WO_SHL32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x << (y & 31)) & M32) },
+            WO_SHRS32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x.to_u32().to_i32() >> (y & 31).to_i32()).to_u32().to_u64()) },
+            WO_SHRU32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x >> (y & 31)) },
+            WO_ROTL32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.u32.rotate_left(x.to_u32(), y.to_u32() & 31).to_u64()) },
+            WO_ROTR32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.u32.rotate_right(x.to_u32(), y.to_u32() & 31).to_u64()) },
+            WO_ADD64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x + y) },
+            WO_SUB64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x - y) },
+            WO_MUL64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x * y) },
+            WO_DIVS64 => { let x = rd64(xb(fp, w)).to_i64(); let y = rd64(xc(fp, w)).to_i64(); if y == 0 { break TRAP_DIV_ZERO }; if y == -1 && x == std.i64.MIN { break TRAP_DIV_RANGE }; wr64(xa(fp, w), (x / y).to_u64()) },
+            WO_DIVU64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); if y == 0 { break TRAP_DIV_ZERO }; wr64(xa(fp, w), x / y) },
+            WO_REMS64 => { let x = rd64(xb(fp, w)).to_i64(); let y = rd64(xc(fp, w)).to_i64(); if y == 0 { break TRAP_REM_ZERO }; wr64(xa(fp, w), if y == -1 { 0 } else { (x % y).to_u64() }) },
+            WO_REMU64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); if y == 0 { break TRAP_REM_ZERO }; wr64(xa(fp, w), x % y) },
+            WO_SHL64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x << (y & 63)) },
+            WO_SHRS64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x.to_i64() >> (y & 63).to_i64()).to_u64()) },
+            WO_SHRU64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x >> (y & 63)) },
+            WO_ROTL64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.u64.rotate_left(x, y & 63)) },
+            WO_ROTR64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.u64.rotate_right(x, y & 63)) },
+            WO_AND => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x & y) },
+            WO_OR => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x | y) },
+            WO_XOR => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), x ^ y) },
+            WO_EQ => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x == y { 1 } else { 0 }) },
+            WO_NE => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x != y { 1 } else { 0 }) },
+            WO_LTU => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x < y { 1 } else { 0 }) },
+            WO_LEU => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x <= y { 1 } else { 0 }) },
+            WO_LTS32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x.to_u32().to_i32() < y.to_u32().to_i32() { 1 } else { 0 }) },
+            WO_LES32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x.to_u32().to_i32() <= y.to_u32().to_i32() { 1 } else { 0 }) },
+            WO_LTS64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x.to_i64() < y.to_i64() { 1 } else { 0 }) },
+            WO_LES64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if x.to_i64() <= y.to_i64() { 1 } else { 0 }) },
+            WO_EQZ => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), if x == 0 { 1 } else { 0 }) },
+            WO_ADDI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), (x + y.to_u64()) & M32) },
+            WO_MULI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), (x * y.to_u64()) & M32) },
+            WO_SHLI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), (x << (y.to_u64() & 31)) & M32) },
+            WO_SHRSI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), (x.to_u32().to_i32() >> (y.to_i32() & 31)).to_u32().to_u64()) },
+            WO_SHRUI => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x >> (y.to_u64() & 63)) },
+            WO_ROTLI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), std.u32.rotate_left(x.to_u32(), y.to_u32() & 31).to_u64()) },
+            WO_ADDI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x + y.to_u64()) },
+            WO_MULI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x * y.to_u64()) },
+            WO_SHLI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x << (y.to_u64() & 63)) },
+            WO_SHRSI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), (x.to_i64() >> (y & 63)).to_u64()) },
+            WO_ROTLI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), std.u64.rotate_left(x, y.to_u64() & 63)) },
+            WO_ANDI => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x & y.to_u64()) },
+            WO_ORI => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x | y.to_u64()) },
+            WO_XORI => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), x ^ y.to_u64()) },
+            WO_EQI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x == y.to_u64() & M32 { 1 } else { 0 }) },
+            WO_NEI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x != y.to_u64() & M32 { 1 } else { 0 }) },
+            WO_LTSI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x.to_u32().to_i32() < y.to_i32() { 1 } else { 0 }) },
+            WO_LTUI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x < y.to_u64() & M32 { 1 } else { 0 }) },
+            WO_GESI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x.to_u32().to_i32() >= y.to_i32() { 1 } else { 0 }) },
+            WO_GEUI32 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x >= y.to_u64() & M32 { 1 } else { 0 }) },
+            WO_EQI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x == y.to_u64() { 1 } else { 0 }) },
+            WO_NEI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x != y.to_u64() { 1 } else { 0 }) },
+            WO_LTSI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x.to_i64() < y { 1 } else { 0 }) },
+            WO_LTUI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x < y.to_u64() { 1 } else { 0 }) },
+            WO_GESI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x.to_i64() >= y { 1 } else { 0 }) },
+            WO_GEUI64 => { let x = rd64(xb(fp, w)); let y = w.to_i64() >> 48; wr64(xa(fp, w), if x >= y.to_u64() { 1 } else { 0 }) },
+            WO_CLZ32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u32.leading_zeros(x.to_u32()).to_u64()) },
+            WO_CTZ32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u32.trailing_zeros(x.to_u32()).to_u64()) },
+            WO_POPCNT32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u32.popcount(x.to_u32()).to_u64()) },
+            WO_CLZ64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u64.leading_zeros(x)) },
+            WO_CTZ64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u64.trailing_zeros(x)) },
+            WO_POPCNT64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.u64.popcount(x)) },
+            WO_EXT8S32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i8().to_i32().to_u32().to_u64()) },
+            WO_EXT16S32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i16().to_i32().to_u32().to_u64()) },
+            WO_EXT8S64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i8().to_i64().to_u64()) },
+            WO_EXT16S64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i16().to_i64().to_u64()) },
+            WO_EXT32S64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i32().to_i64().to_u64()) },
+            WO_WRAP => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x & M32) },
+            // memory 0
+            WO_LD8U => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_u64()) },
+            WO_LD16U => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_u64()) },
+            WO_LD32U => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 4 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd32(mem + ea).to_u64()) },
+            WO_LD64 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 8 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd64(mem + ea)) },
+            WO_LD8S32 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_i8().to_i32().to_u32().to_u64()) },
+            WO_LD16S32 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_i16().to_i32().to_u32().to_u64()) },
+            WO_LD8S64 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_i8().to_i64().to_u64()) },
+            WO_LD16S64 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_i16().to_i64().to_u64()) },
+            WO_LD32S64 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 4 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd32(mem + ea).to_i32().to_i64().to_u64()) },
+            WO_LD128 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 16 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd64(mem + ea)); wr64(xa(fp, w) + 8, rd64(mem + ea + 8)) },
+            WO_ST8 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 1 > len { break TRAP_MEMORY }; wr8(mem + ea, rd64(xa(fp, w)).to_u8()) },
+            WO_ST16 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 2 > len { break TRAP_MEMORY }; wr16(mem + ea, rd64(xa(fp, w)).to_u16()) },
+            WO_ST32 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 4 > len { break TRAP_MEMORY }; wr32(mem + ea, rd64(xa(fp, w)).to_u32()) },
+            WO_ST64 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 8 > len { break TRAP_MEMORY }; wr64(mem + ea, rd64(xa(fp, w))) },
+            WO_ST128 => { let ea = rd64(xb(fp, w)) + (w >> 48); if ea + 16 > len { break TRAP_MEMORY }; wr64(mem + ea, rd64(xa(fp, w))); wr64(mem + ea + 8, rd64(xa(fp, w) + 8)) },
+            WO_LD8UF => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_u64()); pc += 8 },
+            WO_LD16UF => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_u64()); pc += 8 },
+            WO_LD32UF => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 4 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd32(mem + ea).to_u64()); pc += 8 },
+            WO_LD64F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 8 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd64(mem + ea)); pc += 8 },
+            WO_LD8S32F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_i8().to_i32().to_u32().to_u64()); pc += 8 },
+            WO_LD16S32F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_i16().to_i32().to_u32().to_u64()); pc += 8 },
+            WO_LD8S64F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 1 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd8(mem + ea).to_i8().to_i64().to_u64()); pc += 8 },
+            WO_LD16S64F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 2 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd16(mem + ea).to_i16().to_i64().to_u64()); pc += 8 },
+            WO_LD32S64F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 4 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd32(mem + ea).to_i32().to_i64().to_u64()); pc += 8 },
+            WO_LD128F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 16 > len { break TRAP_MEMORY }; wr64(xa(fp, w), rd64(mem + ea)); wr64(xa(fp, w) + 8, rd64(mem + ea + 8)); pc += 8 },
+            WO_ST8F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 1 > len { break TRAP_MEMORY }; wr8(mem + ea, rd64(xa(fp, w)).to_u8()); pc += 8 },
+            WO_ST16F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 2 > len { break TRAP_MEMORY }; wr16(mem + ea, rd64(xa(fp, w)).to_u16()); pc += 8 },
+            WO_ST32F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 4 > len { break TRAP_MEMORY }; wr32(mem + ea, rd64(xa(fp, w)).to_u32()); pc += 8 },
+            WO_ST64F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 8 > len { break TRAP_MEMORY }; wr64(mem + ea, rd64(xa(fp, w))); pc += 8 },
+            WO_ST128F => { let ea = rd64(xb(fp, w)) + rd64(pc); if ea + 16 > len { break TRAP_MEMORY }; wr64(mem + ea, rd64(xa(fp, w))); wr64(mem + ea + 8, rd64(xa(fp, w) + 8)); pc += 8 },
+            // floating point
+            WO_ADDF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f32.from_bits(x.to_u32()) + std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_SUBF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f32.from_bits(x.to_u32()) - std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_MULF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f32.from_bits(x.to_u32()) * std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_DIVF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f32.from_bits(x.to_u32()) / std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_MINF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.f32.minimum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_MAXF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.f32.maximum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_COPYSIGNF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x & 0x7FFFFFFF) | (y & 0x80000000)) },
+            WO_EQF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f32.from_bits(x.to_u32()) == std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
+            WO_NEF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f32.from_bits(x.to_u32()) != std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
+            WO_LTF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f32.from_bits(x.to_u32()) < std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
+            WO_LEF32 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f32.from_bits(x.to_u32()) <= std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
+            WO_ABSF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x & 0x7FFFFFFF) },
+            WO_NEGF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x ^ 0x80000000) },
+            WO_CEILF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f32.ceil(std.f32.from_bits(x.to_u32())).to_bits().to_u64()) },
+            WO_FLOORF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f32.floor(std.f32.from_bits(x.to_u32())).to_bits().to_u64()) },
+            WO_TRUNCF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f32.trunc(std.f32.from_bits(x.to_u32())).to_bits().to_u64()) },
+            WO_NEARESTF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), near32(std.f32.from_bits(x.to_u32())).to_bits().to_u64()) },
+            WO_SQRTF32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f32.sqrt(std.f32.from_bits(x.to_u32())).to_bits().to_u64()) },
+            WO_ADDF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f64.from_bits(x) + std.f64.from_bits(y)).to_bits()) },
+            WO_SUBF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f64.from_bits(x) - std.f64.from_bits(y)).to_bits()) },
+            WO_MULF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f64.from_bits(x) * std.f64.from_bits(y)).to_bits()) },
+            WO_DIVF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (std.f64.from_bits(x) / std.f64.from_bits(y)).to_bits()) },
+            WO_MINF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.f64.minimum(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits()) },
+            WO_MAXF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), std.f64.maximum(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits()) },
+            WO_COPYSIGNF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), (x & 0x7FFFFFFFFFFFFFFF) | (y & 0x8000000000000000)) },
+            WO_EQF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f64.from_bits(x) == std.f64.from_bits(y) { 1 } else { 0 }) },
+            WO_NEF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f64.from_bits(x) != std.f64.from_bits(y) { 1 } else { 0 }) },
+            WO_LTF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f64.from_bits(x) < std.f64.from_bits(y) { 1 } else { 0 }) },
+            WO_LEF64 => { let x = rd64(xb(fp, w)); let y = rd64(xc(fp, w)); wr64(xa(fp, w), if std.f64.from_bits(x) <= std.f64.from_bits(y) { 1 } else { 0 }) },
+            WO_ABSF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x & 0x7FFFFFFFFFFFFFFF) },
+            WO_NEGF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x ^ 0x8000000000000000) },
+            WO_CEILF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f64.ceil(std.f64.from_bits(x)).to_bits()) },
+            WO_FLOORF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f64.floor(std.f64.from_bits(x)).to_bits()) },
+            WO_TRUNCF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f64.trunc(std.f64.from_bits(x)).to_bits()) },
+            WO_NEARESTF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), near64(std.f64.from_bits(x)).to_bits()) },
+            WO_SQRTF64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f64.sqrt(std.f64.from_bits(x)).to_bits()) },
+            // conversions
+            WO_TRUNC_S32F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); if !(x >= -2147483648.0 && x < 2147483648.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_i32().to_u32().to_u64()) },
+            WO_SAT_S32F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); wr64(xa(fp, w), if x != x { 0 } else { x.to_i32().to_u32().to_u64() }) },
+            WO_TRUNC_S32F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); if !(x > -2147483649.0 && x < 2147483648.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_i32().to_u32().to_u64()) },
+            WO_SAT_S32F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); wr64(xa(fp, w), if x != x { 0 } else { x.to_i32().to_u32().to_u64() }) },
+            WO_TRUNC_U32F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); if !(x > -1.0 && x < 4294967296.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_u32().to_u64()) },
+            WO_SAT_U32F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); wr64(xa(fp, w), if x != x { 0 } else { x.to_u32().to_u64() }) },
+            WO_TRUNC_U32F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); if !(x > -1.0 && x < 4294967296.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_u32().to_u64()) },
+            WO_SAT_U32F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); wr64(xa(fp, w), if x != x { 0 } else { x.to_u32().to_u64() }) },
+            WO_TRUNC_S64F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_i64().to_u64()) },
+            WO_SAT_S64F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); wr64(xa(fp, w), if x != x { 0 } else { x.to_i64().to_u64() }) },
+            WO_TRUNC_S64F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_i64().to_u64()) },
+            WO_SAT_S64F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); wr64(xa(fp, w), if x != x { 0 } else { x.to_i64().to_u64() }) },
+            WO_TRUNC_U64F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); if !(x > -1.0 && x < 18446744073709551616.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_u64()) },
+            WO_SAT_U64F32 => { let x = std.f32.from_bits(rd64(xb(fp, w)).to_u32()); wr64(xa(fp, w), if x != x { 0 } else { x.to_u64() }) },
+            WO_TRUNC_U64F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); if !(x > -1.0 && x < 18446744073709551616.0) { break TRAP_FLOAT }; wr64(xa(fp, w), x.to_u64()) },
+            WO_SAT_U64F64 => { let x = std.f64.from_bits(rd64(xb(fp, w))); wr64(xa(fp, w), if x != x { 0 } else { x.to_u64() }) },
+            WO_F32_S32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_u32().to_i32().to_f32().to_bits().to_u64()) },
+            WO_F32_U32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_u32().to_f32().to_bits().to_u64()) },
+            WO_F32_S64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i64().to_f32().to_bits().to_u64()) },
+            WO_F32_U64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_f32().to_bits().to_u64()) },
+            WO_F64_S32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_u32().to_i32().to_f64().to_bits()) },
+            WO_F64_U32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_u32().to_f64().to_bits()) },
+            WO_F64_S64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_i64().to_f64().to_bits()) },
+            WO_F64_U64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), x.to_f64().to_bits()) },
+            WO_F32_F64 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f64.from_bits(x).to_f32().to_bits().to_u64()) },
+            WO_F64_F32 => { let x = rd64(xb(fp, w)); wr64(xa(fp, w), std.f32.from_bits(x.to_u32()).to_f64().to_bits()) },
+            // the rest
+            WO_EXT => {
+                let r = vm.wasm_ext(inst, fp, pc - 8)
+                pc += 16
+                if r != 0 { break r }
+            },
+            WO_SIMD => { wasm_simd(fp, w, rd64(pc)); pc += 8 },
+            _ => break TRAP_UNREACHABLE,
+        }
+        }
+    }
+}
+
+/// What the loop keeps at hand of an instance: addresses of its functions and globals, address
+/// and size of its first memory.
+priv fn Vm.wasm_view(mut vm: Vm, inst: u32) -> (u64, u64, u64, u64) needs { Io } {
+    let i = inst.to_u64()
+    let entries = vm.node.wasm.instances.items[i].entry_at
+    let cells = vm.node.wasm.instances.items[i].cells_at
+    if vm.node.wasm.instances.items[i].memories.len() == 0 { return (entries, cells, 1, 0) }
+    let m = vm.node.wasm.instances.items[i].memories[0]
+    (entries, cells, vm.wasm_mem_at(m), vm.wasm_mem_len(m))
+}
+
+/// The code of a function of WebAssembly, translated now if this is its first call.
+pub fn Vm.wasm_entry(mut vm: Vm, id: u32) -> u64 needs { Io } {
+    let i = id.to_u64()
+    let had = vm.node.wasm.fast[i * 2 + 1]
+    if had != 0 { return had }
+    let f = vm.node.wasm.funcs[i]
+    let m = vm.node.wasm.instances.items[f.inst.to_u64()].module.to_u64()
+    let at = vm.node.wasm.modules.items[m].entry[f.index.to_u64()]
+    if at == 0 {
+        let local = f.index.to_u64() - vm.node.wasm.modules.items[m].imported_funcs.to_u64()
+        // it was checked when the module was made
+        let (code, handlers) = (try wasm_compile_func(vm.node.wasm.types, mut vm.node.wasm.modules.items[m], local, true)).ok() ?? (Vec.new<u64>(), Vec.new<WasmHandler>())
+        if code.len() == 0 { code = [4 << 0, 0, WO_TRAP.to_u64()] }
+        vm.node.wasm.modules.items[m].code[local] = code
+        vm.node.wasm.modules.items[m].handlers[local] = handlers
+        vm.node.wasm.modules.items[m].sorted = false
+        at = Libc.address_of_words(mut vm.node.wasm.modules.items[m].code[local], 0, 0)
+        vm.node.wasm.modules.items[m].entry[f.index.to_u64()] = at
+    }
+    vm.node.wasm.fast[i * 2 + 1] = at
+    at
+}
+
+// ---------------------------------------------------------------- calls to and from JavaScript
+
+/// Calls function `id` with the arguments at `at`; its results are there afterwards.
+pub fn Vm.wasm_invoke(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
+    if vm.node.wasm.funcs[id.to_u64()].host is .Undef { vm.wasm_run(id, at)? } else { vm.wasm_host_call(id, at)? }
+}
+
+/// Calls a JavaScript function that was imported.
+priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
+    let i = id.to_u64()
+    let t = vm.node.wasm.fast[i * 2] & 0xFFFFFFFF
+    let host = vm.node.wasm.funcs[i].host
+    let saved = vm.node.wasm.sp
+    let ins = vm.node.wasm.types[t].params.len()
+    let outs = vm.node.wasm.types[t].results.len()
+    vm.node.wasm.sp = at + (std.num.max(vm.node.wasm.types[t].in_slots, vm.node.wasm.types[t].out_slots).to_u64() + 1) * 8
+    let base = vm.stack.len()
+    let hmark = vm.handles.len()
+    vm.stack.push(host)
+    vm.stack.push(.Undef)
+    let r = try {
+        let p = at
+        for k in 0..ins {
+            let ty = vm.node.wasm.types[t].params[k]
+            if !wt_for_js(ty) { fail vm.wasm_type_error() }
+            let v = vm.wasm_to_js(rd64(p), ty)
+            vm.stack.push(v)
+            p += 8
+        }
+        for k in 0..outs { if !wt_for_js(vm.node.wasm.types[t].results[k]) { fail vm.wasm_type_error() } }
+        let v = vm.invoke(base, ins, false, .Undef)?
+        if outs == 1 { let x = vm.wasm_from_js(v, vm.node.wasm.types[t].results[0])?; wr64(at, x) }
+        else if outs > 1 {
+            vm.handles.push(v)
+            if !(v is .Obj(_)) { fail vm.throw_type("multi-return value must be iterable") }
+            let list = vm.wasm_list(v)?
+            if list.len() != outs { fail vm.throw_type("multi-return length mismatch") }
+            for k in 0..outs { let x = vm.wasm_from_js(list[k], vm.node.wasm.types[t].results[k])?; wr64(at + k * 8, x) }
+        }
+    }
+    vm.stack.truncate(base)
+    vm.handles.truncate(hmark)
+    vm.node.wasm.sp = saved
+    r?
+}
+
+/// The values of an iterable. They stay in `vm.handles`.
+pub fn Vm.wasm_list(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } fails { Throw } {
+    let (it, next) = vm.get_iterator(v)?
+    vm.handles.push(it)
+    vm.handles.push(next)
+    let out: Vec<Value> = []
+    loop {
+        let x = vm.iter_step(it, next)?
+        if x is .Empty { return out }
+        vm.handles.push(x)
+        out.push(x)
+    }
+}
+
+/// JavaScript calls an exported function.
+pub fn Vm.wasm_exported(mut vm: Vm, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let .Num(n) = vm.native_data(f) else { return .Undef }
+    let id = n.to_u32()
+    let t = vm.node.wasm.fast[id.to_u64() * 2] & 0xFFFFFFFF
+    let at = vm.node.wasm.sp
+    let ins = vm.node.wasm.types[t].params.len()
+    let outs = vm.node.wasm.types[t].results.len()
+    let room = (vm.node.wasm.types[t].in_slots + vm.node.wasm.types[t].out_slots + 2).to_u64() * 8
+    if at + room > vm.node.wasm.limit { fail vm.throw_range("Maximum call stack size exceeded") }
+    for k in 0..ins { if !wt_for_js(vm.node.wasm.types[t].params[k]) { fail vm.wasm_type_error() } }
+    for k in 0..outs { if !wt_for_js(vm.node.wasm.types[t].results[k]) { fail vm.wasm_type_error() } }
+    let r = try {
+        for k in 0..ins {
+            let v = vm.arg(base, argc, k)
+            let ty = vm.node.wasm.types[t].params[k]
+            // the frequent cases need no JavaScript
+            let bits = if v is .Num(x) && ty == WT_I32 { to_uint32(x).to_u64() } else if v is .Num(x) && ty == WT_F64 { x.to_bits() } else { vm.wasm_from_js(v, ty)? }
+            wr64(vm.node.wasm.sp, bits)
+            // from now on the collector knows it
+            vm.node.wasm.sp += 8
+        }
+        vm.node.wasm.sp = at
+        vm.wasm_invoke(id, at)?
+    }
+    vm.node.wasm.sp = at
+    r?
+    if outs == 0 { return .Undef }
+    if outs == 1 { return vm.wasm_to_js(rd64(at), vm.node.wasm.types[t].results[0]) }
+    let vals: Vec<Value> = []
+    for k in 0..outs { vals.push(vm.wasm_to_js(rd64(at + k * 8), vm.node.wasm.types[t].results[k])) }
+    .Obj(vm.new_array(move vals))
+}
+
+// ---------------------------------------------------------------- traps and exceptions
+
+/// Makes the WebAssembly.RuntimeError for a trap. WebAssembly itself cannot catch it.
+@cold
+pub fn Vm.wasm_trap(mut vm: Vm, trap: u32) {
+    let e = vm.wasm_error(I_WASM_RUNTIME_ERROR, trap_message(trap))
+    if e is .Obj(o) { vm.push_prop(o, Prop { key: .Sym(vm.node.wasm.trap_sym), value: .Bool(true), setter: NONE, flags: F_HIDDEN }) }
+    vm.exc = e
+}
+
+/// An error of one of the classes that WebAssembly adds.
+pub fn Vm.wasm_error(mut vm: Vm, slot: u64, msg: str) -> Value {
+    let at = if slot < vm.intr.len() && vm.intr[slot] != NONE { slot } else { I_ERROR_PROTO }
+    vm.make_error(at, msg)
+}
+
+@cold
+priv fn Vm.wasm_throw_tag(mut vm: Vm, tag: u32, at: u64) needs { Io } {
+    if tag == vm.node.wasm.js_tag { vm.exc = vm.wasm_ref_value(rd64(at)); return }
+    let t = vm.node.wasm.tags.items[tag.to_u64()].ty.to_u64()
+    let vals: Vec<u64> = []
+    for i in 0..vm.node.wasm.types[t].in_slots.to_u64() { vals.push(rd64(at + i * 8)) }
+    vm.exc = .Obj(vm.wasm_new_exn(tag, move vals))
+}
+
+/// The function whose code address `pc` is in, counted without imports, and where its code starts:
+/// 0 if it is in none, but in a constant expression.
+pub fn Vm.wasm_code_at(mut vm: Vm, inst: u32, pc: u64) -> (u64, u64) {
+    let m = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+    if !vm.node.wasm.modules.items[m].sorted {
+        let all: Vec<(u64, u64)> = []
+        let first = vm.node.wasm.modules.items[m].imported_funcs.to_u64()
+        for i in 0..vm.node.wasm.modules.items[m].code.len() {
+            let at = vm.node.wasm.modules.items[m].entry[first + i]
+            if at != 0 { all.push((at, i)) }
+        }
+        all.sort()
+        vm.node.wasm.modules.items[m].ranges = all
+        vm.node.wasm.modules.items[m].sorted = true
+    }
+    let lo: u64 = 0
+    let hi = vm.node.wasm.modules.items[m].ranges.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if vm.node.wasm.modules.items[m].ranges[mid].0 <= pc { lo = mid } else { hi = mid }
+    }
+    if hi == 0 { return (0, 0) }
+    let (at, i) = vm.node.wasm.modules.items[m].ranges[lo]
+    if pc < at || pc >= at + vm.node.wasm.modules.items[m].code[i].len() * 8 { (0, 0) } else { (i, at) }
+}
+
+/// Finds who catches `vm.exc`, thrown at `pc`: where to go on (pc, fp, instance), with the
+/// values written there. None when the exception leaves the functions this run started with.
+@cold
+priv fn Vm.wasm_unwind(mut vm: Vm, pc0: u64, fp0: u64, inst0: u32, depth: u64) -> Option<(u64, u64, u32)> needs { Io } {
+    let pc = pc0
+    let fp = fp0
+    let inst = inst0
+    let exc = vm.exc
+    let catchable = vm.node.stopped == 0
+    if exc is .Obj(o) { if vm.find_prop(o, .Sym(vm.node.wasm.trap_sym)) != NONE { catchable = false } }
+    let thrown = vm.wasm_slot(exc, WK_EXCEPTION)
+    // a first call that failed has no frame yet
+    if !catchable || pc0.wrapping_add(8) < 4096 { vm.node.wasm.returns.truncate(depth); return .None }
+    loop {
+        let (f, start) = vm.wasm_code_at(inst, pc)
+        if start == 0 { vm.node.wasm.returns.truncate(depth); return .None }
+        let m = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+        let at = (pc - start) / 8
+        let level = NONE
+        for i in 0..vm.node.wasm.modules.items[m].handlers[f].len() {
+            let h = vm.node.wasm.modules.items[m].handlers[f][i]
+            if at < h.from || at >= h.to || level != NONE && h.level > level { continue }
+            if h.kind == 2 { level = h.skip; continue }
+            if h.kind == 0 {
+                let t = vm.node.wasm.instances.items[inst.to_u64()].tags[h.tag.to_u64()]
+                if t == vm.node.wasm.js_tag { if thrown != NONE { continue }; wr64(fp + h.dst.to_u64() * 8, ref_of(exc)) } else {
+                    if thrown == NONE { continue }
+                    if vm.node.wasm.exns.items[thrown.to_u64()].tag != t { continue }
+                    for k in 0..vm.node.wasm.exns.items[thrown.to_u64()].vals.len() { wr64(fp + (h.dst.to_u64() + k) * 8, vm.node.wasm.exns.items[thrown.to_u64()].vals[k]) }
+                }
+            }
+            if h.exn != NONE { wr64(fp + h.exn.to_u64() * 8, if exc is .Null { ref_to(REF_ODD, 1) } else { ref_of(exc) }) }
+            vm.exc = .Undef
+            return .Some((start + h.target * 8, fp, inst))
+        }
+        let frame = fp + ((rd64(start) >> 29) & 0x7FFF8)
+        let ret = rd64(frame)
+        pc = ret.wrapping_sub(8)
+        fp = rd64(frame + 8)
+        if ret == ELSEWHERE {
+            let r = vm.node.wasm.returns.pop() ?? WasmReturn { pc: 1, caller: inst, callee: inst }
+            if r.pc == 1 { return .None }
+            inst = r.caller
+            pc = r.pc - 8
+        }
+    }
+}
