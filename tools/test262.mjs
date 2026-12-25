@@ -28,17 +28,17 @@ const OUT_DIR = path.join(ROOT, "tests/test262");
 
 // Features we deliberately skip (host- or proposal-specific, not planned soon).
 const SKIP_FEATURES = new Set([
-  "Temporal", "Intl",
+  "Intl",
   "tail-call-optimization", "IsHTMLDDA", "host-gc-required",
-  "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm",  
+  "Intl.Locale-info", "ShadowRealm",  
   "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",
   "json-parse-with-source", "immutable-arraybuffer", "nonextensible-applies-to-private",
-  "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
+  "joint-iteration", "iterator-sequencing", "await-dictionary",
 ]);
 
 // What intl402 is about.
-const INTL_FEATURES = new Set(["Intl", "Intl.Locale-info", "Intl.DurationFormat", "canonical-tz"]);
+const INTL_FEATURES = new Set(["Intl", "Intl.Locale-info"]);
 const HOST = path.join(ROOT, "tools/test262_host.js");
 
 function parseArgs(argv) {
@@ -177,7 +177,7 @@ async function main() {
       const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
       const meta = parseMeta(src);
       const intl = rel.startsWith("intl402/");
-      const skipped = (rel.startsWith("intl402/Temporal/") ? "Temporal" : undefined) || meta.features.find(f => SKIP_FEATURES.has(f) && !(intl && INTL_FEATURES.has(f))) ||
+      const skipped = meta.features.find(f => SKIP_FEATURES.has(f) && !(intl && INTL_FEATURES.has(f))) ||
         // these start other agents, or need a main thread that may not block
         (src.includes("$262.agent") || meta.flags.includes("CanBlockIsFalse") ? "agents" : undefined);
       if (skipped) { results.set(rel, { status: "skip", why: skipped }); finished++; continue; }
