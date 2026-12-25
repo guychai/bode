@@ -1,0 +1,677 @@
+/// Typed arrays: integer-indexed exotic object semantics (used by the object model in vm.blood),
+/// %TypedArray%, its prototype methods and the twelve concrete constructors.
+///
+/// Every access recomputes the live length from the buffer (`ta_view`), so detached, shrunk and
+/// length-tracking views need no bookkeeping: an out-of-bounds view simply has length 0.
+namespace bode
+
+/// `ta_key_index` result for keys that are not canonical numeric strings.
+pub const TA_NOT_NUMERIC: u64 = 0xFFFFFFFFFFFFFFFF
+/// `ta_key_index` result for numeric keys that are never valid indices ("-0", "1.5", ...).
+pub const TA_BAD_INDEX: u64 = 0xFFFFFFFFFFFFFFFE
+
+/// Live view of a typed array. `len` is in elements (0 when out of bounds).
+@derive(Copy)
+pub struct TaView { buffer: u32, slot: u32, kind: u8, offset: u64, len: u64, tracks: bool, oob: bool }
+
+// ---------------------------------------------------------------- object model
+
+pub fn Vm.is_typed_array(vm: Vm, o: u32) -> bool { vm.objs[o.to_u64()].kind is .TypedArray { .. } }
+
+pub fn Vm.ta_view(vm: Vm, o: u32) -> TaView {
+    let none = TaView { buffer: NONE, slot: 0, kind: 0, offset: 0, len: 0, tracks: false, oob: true }
+    let .TypedArray { buffer, kind, offset, len, tracks } = vm.objs[o.to_u64()].kind else { return none }
+    let .ArrayBuffer { slot, detached, .. } = vm.objs[buffer.to_u64()].kind else { return none }
+    let bl = vm.bufs.data[slot.to_u64()].len()
+    let size = ta_elem_size(kind)
+    let oob = detached || offset > bl || (!tracks && offset + len * size > bl)
+    let n = if oob { 0 } else if tracks { (bl - offset) / size } else { len }
+    TaView { buffer, slot, kind, offset, len: n, tracks, oob }
+}
+
+/// Element index named by a property key (CanonicalNumericIndexString + IsValidIntegerIndex):
+/// an index, TA_BAD_INDEX, or TA_NOT_NUMERIC.
+pub fn Vm.ta_key_index(vm: Vm, key: PropKey) -> u64 {
+    match key {
+        .Idx(i) => i.to_u64(),
+        .Sym(_) => TA_NOT_NUMERIC,
+        .Atom(a) => {
+            let u = vm.strs[a.to_u64()].units.view_of()
+            if u.len() == 0 { return TA_NOT_NUMERIC }
+            // canonical numbers start with a digit, '-', "Infinity" or "NaN"
+            let c = u[0]
+            if !((c >= 48 && c <= 57) || c == 45 || c == 73 || c == 78) { return TA_NOT_NUMERIC }
+            if u.len() == 2 && c == 45 && u[1] == 48 { return TA_BAD_INDEX }
+            let back = number_to_units(string_to_number(u))
+            if back.len() != u.len() { return TA_NOT_NUMERIC }
+            for i in 0..u.len() { if back[i] != u[i] { return TA_NOT_NUMERIC } }
+            TA_BAD_INDEX
+        },
+    }
+}
+
+/// TypedArrayGetElement (undefined when out of range).
+pub fn Vm.ta_get(mut vm: Vm, o: u32, i: u64) -> Value {
+    let t = vm.ta_view(o)
+    if i >= t.len { return .Undef }
+    let size = ta_elem_size(t.kind)
+    vm.raw_to_value(t.kind, vm.raw_load(t.slot, t.offset + i * size, size, true))
+}
+
+/// TypedArraySetElement: converts first, then stores if the index is (still) valid.
+pub fn Vm.ta_set(mut vm: Vm, o: u32, i: u64, v: Value) needs { Io } fails { Throw } {
+    let .TypedArray { kind, .. } = vm.objs[o.to_u64()].kind else { return }
+    let bits = vm.value_to_raw(kind, v)?
+    vm.ta_store(o, i, bits)
+}
+
+/// Stores raw element bits; ignored when the index is out of range.
+priv fn Vm.ta_store(mut vm: Vm, o: u32, i: u64, bits: u64) {
+    let t = vm.ta_view(o)
+    if i >= t.len { return }
+    let size = ta_elem_size(t.kind)
+    vm.raw_store(t.slot, t.offset + i * size, size, bits, true)
+}
+
+/// [[DefineOwnProperty]] for a numeric key.
+pub fn Vm.ta_define(mut vm: Vm, o: u32, i: u64, d: Desc) -> bool needs { Io } fails { Throw } {
+    if i >= vm.ta_view(o).len { return false }
+    if d.has_configurable && !d.configurable { return false }
+    if d.has_enumerable && !d.enumerable { return false }
+    if d.is_accessor() { return false }
+    if d.has_writable && !d.writable { return false }
+    if d.has_value { vm.ta_set(o, i, d.value)? }
+    true
+}
+
+/// IsTypedArrayFixedLength (true for every other object).
+pub fn Vm.ta_is_fixed(vm: Vm, o: u32) -> bool {
+    let .TypedArray { buffer, tracks, .. } = vm.objs[o.to_u64()].kind else { return true }
+    if tracks { return false }
+    let .ArrayBuffer { resizable, .. } = vm.objs[buffer.to_u64()].kind else { return true }
+    !resizable
+}
+
+/// ValidateTypedArray: throws unless `v` is an in-bounds typed array.
+pub fn Vm.ta_validate(mut vm: Vm, v: Value) -> TaView needs { Io } fails { Throw } {
+    let .Obj(o) = v else { fail vm.throw_type("this is not a typed array") }
+    if !vm.is_typed_array(o) { fail vm.throw_type("this is not a typed array") }
+    let t = vm.ta_view(o)
+    if t.oob { fail vm.throw_type("Cannot perform the operation on a detached or out-of-bounds typed array") }
+    t
+}
+
+// ---------------------------------------------------------------- creation
+
+/// A typed array of `len` zeroed elements with the given prototype.
+priv fn Vm.ta_alloc(mut vm: Vm, kind: u8, len: u64, proto: Value) -> u32 needs { Io } fails { Throw } {
+    let size = ta_elem_size(kind)
+    if len > BUFFER_MAX / size { fail vm.throw_range("Invalid typed array length: $len") }
+    let b = vm.new_buffer(len * size)?
+    vm.alloc(Kind.TypedArray { buffer: b, kind, offset: 0, len, tracks: false }, proto, CLASS_OBJECT)
+}
+
+/// TypedArrayCreateSameType with a fresh buffer.
+priv fn Vm.ta_same_type(mut vm: Vm, kind: u8, len: u64) -> u32 needs { Io } fails { Throw } {
+    let p = vm.proto_of(I_TA_PROTOS + kind.to_u64())
+    vm.ta_alloc(kind, len, p)?
+}
+
+/// TypedArrayCreateFromCtor. `need` is the minimum length (0 when args are not a single length).
+priv fn Vm.ta_from_ctor(mut vm: Vm, ctor: Value, move args: Vec<Value>, need: u64) -> u32 needs { Io } fails { Throw } {
+    let r = vm.construct(ctor, args, ctor)?
+    let t = vm.ta_validate(r)?
+    if t.len < need { fail vm.throw_type("Derived typed array constructor created an array which was too small") }
+    r.obj_id()
+}
+
+/// TypedArraySpeciesCreate
+priv fn Vm.ta_species(mut vm: Vm, o: u32, kind: u8, move args: Vec<Value>, need: u64) -> u32 needs { Io } fails { Throw } {
+    let dflt = vm.proto_of(I_TA_CTORS + kind.to_u64())
+    let ctor = vm.species_ctor(o, dflt)?
+    let r = vm.ta_from_ctor(ctor, args, need)?
+    if ta_is_big(vm.ta_view(r).kind) != ta_is_big(kind) {
+        fail vm.throw_type("Content type of species result does not match")
+    }
+    r
+}
+
+/// Collects an iterable given its @@iterator method (IteratorToList).
+priv fn Vm.ta_iter_list(mut vm: Vm, items: Value, method: Value) -> Vec<Value> needs { Io } fails { Throw } {
+    let it = vm.call(method, items, [])?
+    if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.iterator method is not an object") }
+    vm.handles.push(it)
+    let next = vm.get_v(it, .Atom(A_NEXT))?
+    vm.handles.push(next)
+    let out: Vec<Value> = []
+    loop {
+        let v = vm.iter_step(it, next)?
+        if v is .Empty { break }
+        vm.handles.push(v)
+        out.push(v)
+    }
+    out
+}
+
+/// The concrete constructors (Int8Array(...), ...).
+priv fn Vm.ta_construct(mut vm: Vm, kind: u8, a0: Value, a1: Value, a2: Value, nt: Value) -> Value needs { Io } fails { Throw } {
+    let pslot = I_TA_PROTOS + kind.to_u64()
+    if nt is .Undef { fail vm.throw_type("Constructor ${ta_name(kind)} requires 'new'") }
+    let .Obj(src) = a0 else {
+        let len = vm.to_index(a0)?
+        let proto = vm.get_prototype_from_ctor(nt, pslot)?
+        return .Obj(vm.ta_alloc(kind, len, proto)?)
+    }
+    let proto = vm.get_prototype_from_ctor(nt, pslot)?
+    vm.handles.push(proto)
+    let size = ta_elem_size(kind)
+    if vm.is_typed_array(src) {
+        let s = vm.ta_view(src)
+        if s.oob { fail vm.throw_type("Cannot construct from a detached or out-of-bounds typed array") }
+        let r = vm.ta_alloc(kind, s.len, proto)?
+        if ta_is_big(kind) != ta_is_big(s.kind) { fail vm.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+        vm.ta_copy_elems(r, 0, s)
+        return .Obj(r)
+    }
+    if vm.buffer_info(a0).is_some() {
+        let offset = vm.to_index(a1)?
+        if offset % size != 0 { fail vm.throw_range("start offset of ${ta_name(kind)} should be a multiple of $size") }
+        let len = if a2 is .Undef { 0 } else { vm.to_index(a2)? }
+        let .Some(b) = vm.buffer_info(a0) else { return .Undef }
+        if b.detached { fail vm.throw_type("Cannot construct a typed array on a detached ArrayBuffer") }
+        let tracks = false
+        if a2 is .Undef {
+            if b.resizable {
+                if offset > b.len { fail vm.throw_range("Start offset $offset is outside the bounds of the buffer") }
+                tracks = true
+            } else {
+                if b.len % size != 0 { fail vm.throw_range("byte length of ${ta_name(kind)} should be a multiple of $size") }
+                if offset > b.len { fail vm.throw_range("Start offset $offset is outside the bounds of the buffer") }
+                len = (b.len - offset) / size
+            }
+        } else if offset > b.len || len > (b.len - offset) / size {
+            fail vm.throw_range("Invalid typed array length: $len")
+        }
+        return .Obj(vm.alloc(Kind.TypedArray { buffer: src, kind, offset, len, tracks }, proto, CLASS_OBJECT))
+    }
+    let method = vm.get_method(a0, .Sym(SYM_ITERATOR))?
+    if !(method is .Undef) {
+        let vals = vm.ta_iter_list(a0, method)?
+        let r = vm.ta_alloc(kind, vals.len(), proto)?
+        vm.handles.push(.Obj(r))
+        for i in 0..vals.len() { vm.ta_set(r, i, vals[i])? }
+        return .Obj(r)
+    }
+    let len = vm.length_of(src)?
+    let r = vm.ta_alloc(kind, len, proto)?
+    vm.handles.push(.Obj(r))
+    for i in 0..len {
+        let v = vm.get_index(src, i)?
+        vm.ta_set(r, i, v)?
+    }
+    .Obj(r)
+}
+
+/// Copies all of `s` into `dst` starting at element `at` (content types already checked, room
+/// guaranteed). Overlapping views of one buffer behave as if the source were cloned first.
+priv fn Vm.ta_copy_elems(mut vm: Vm, dst: u32, at: u64, s: TaView) {
+    let d = vm.ta_view(dst)
+    let ds = ta_elem_size(d.kind)
+    let ss = ta_elem_size(s.kind)
+    if d.kind == s.kind {
+        vm.buf_copy(d.slot, d.offset + at * ds, s.slot, s.offset, s.len * ss)
+        return
+    }
+    let raw: Vec<u64> = Vec.with_capacity(s.len)
+    for i in 0..s.len { raw.push(vm.raw_load(s.slot, s.offset + i * ss, ss, true)) }
+    let big = ta_is_big(s.kind)
+    for i in 0..s.len {
+        let bits = if big { raw[i] } else { f64_to_raw(d.kind, raw_to_f64(s.kind, raw[i])) }
+        vm.raw_store(d.slot, d.offset + (at + i) * ds, ds, bits, true)
+    }
+}
+
+// ---------------------------------------------------------------- sorting
+
+/// Order-preserving map from element bits to u64: -Infinity .. -0 < +0 .. Infinity < NaN.
+priv fn sort_key(kind: u8, bits: u64) -> u64 {
+    let sign: u64 = 0x8000000000000000
+    if kind == TA_BIGUINT64 { return bits }
+    if kind == TA_BIGINT64 { return bits ^ sign }
+    let n = raw_to_f64(kind, bits)
+    if std.f64.is_nan(n) { return 0xFFFFFFFFFFFFFFFF }
+    let b = std.f64.to_bits(n)
+    if b >= sign { b ^ 0xFFFFFFFFFFFFFFFF } else { b | sign }
+}
+
+priv fn unsort_key(kind: u8, key: u64) -> u64 {
+    let sign: u64 = 0x8000000000000000
+    if kind == TA_BIGUINT64 { return key }
+    if kind == TA_BIGINT64 { return key ^ sign }
+    if key == 0xFFFFFFFFFFFFFFFF { return f64_to_raw(kind, std.f64.NAN) }
+    let b = if key >= sign { key ^ sign } else { key ^ 0xFFFFFFFFFFFFFFFF }
+    f64_to_raw(kind, std.f64.from_bits(b))
+}
+
+/// Sorts the `len` elements of `src` into `dst` (possibly the same array).
+priv fn Vm.ta_sort_into(mut vm: Vm, src: u32, dst: u32, len: u64, cmp: Value) needs { Io } fails { Throw } {
+    if cmp is .Undef {
+        let t = vm.ta_view(src)
+        let size = ta_elem_size(t.kind)
+        let keys: Vec<u64> = Vec.with_capacity(len)
+        for i in 0..len { keys.push(sort_key(t.kind, vm.raw_load(t.slot, t.offset + i * size, size, true))) }
+        keys.sort()
+        for i in 0..len { vm.ta_store(dst, i, unsort_key(t.kind, keys[i])) }
+        return
+    }
+    let vals: Vec<Value> = Vec.with_capacity(len)
+    for i in 0..len {
+        let v = vm.ta_get(src, i)
+        // BigInt elements are fresh heap cells: root them while the comparator runs
+        if v is .BigInt(_) { vm.handles.push(v) }
+        vals.push(v)
+    }
+    let sorted = vm.sort_values(move vals, cmp)?
+    for i in 0..len { vm.ta_set(dst, i, sorted[i])? }
+}
+
+// ---------------------------------------------------------------- setup
+
+pub fn Vm.install_typed(mut vm: Vm) {
+    let p = vm.new_plain_proto()
+    vm.intr[I_TYPED_PROTO] = p
+    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let _ = fp
+    // %TypedArray% is not a global
+    let c = vm.native_fn("TypedArray", 0, N_TYPED + 12, true)
+    vm.intr[I_TYPED] = c
+    vm.put(c, .Atom(A_PROTOTYPE), .Obj(p), 0)
+    vm.put(p, .Atom(A_CONSTRUCTOR), .Obj(c), F_HIDDEN)
+    let _ = vm.def_method(c, "from", 1, N_TYPED + 13)
+    let _ = vm.def_method(c, "of", 0, N_TYPED + 14)
+    vm.def_sym_getter(c, SYM_SPECIES, "[Symbol.species]", N_TYPED + 15)
+    vm.def_getter(p, "buffer", N_TYPED + 20, NONE)
+    vm.def_getter(p, "byteLength", N_TYPED + 21, NONE)
+    vm.def_getter(p, "byteOffset", N_TYPED + 22, NONE)
+    vm.def_getter(p, "length", N_TYPED + 23, NONE)
+    vm.def_sym_getter(p, SYM_TO_STRING_TAG, "[Symbol.toStringTag]", N_TYPED + 24)
+    let names = ["at", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex",
+                 "findLast", "findLastIndex", "forEach", "includes", "indexOf", "join", "keys",
+                 "lastIndexOf", "map", "reduce", "reduceRight", "reverse", "set", "slice", "some",
+                 "sort", "subarray", "toLocaleString", "toReversed", "toSorted", "with"]
+    for i in 0..names.len() {
+        let n = names[i]
+        let len: u32 = match n {
+            "entries" | "keys" | "reverse" | "toLocaleString" | "toReversed" => 0,
+            "copyWithin" | "slice" | "subarray" | "with" => 2,
+            _ => 1,
+        }
+        let _ = vm.def_method(p, n, len, N_TYPED + 30 + i.to_u32())
+    }
+    let values = vm.def_method(p, "values", 0, N_TYPED + 59)
+    vm.put(p, .Sym(SYM_ITERATOR), .Obj(values), F_HIDDEN)
+    // toString is the same function object as Array.prototype.toString
+    let ts = vm.own_data(vm.intr[I_ARRAY_PROTO], "toString")
+    vm.put(p, .Atom(A_TOSTRING), ts, F_HIDDEN)
+    for kind in 0..TA_KINDS {
+        let kp = vm.alloc(Kind.Ordinary, .Obj(p), CLASS_OBJECT)
+        let kc = vm.def_ctor(ta_name(kind), 3, N_TYPED + kind.to_u32(), kp)
+        vm.objs[kc.to_u64()].proto = .Obj(c)
+        vm.intr[I_TA_PROTOS + kind.to_u64()] = kp
+        vm.intr[I_TA_CTORS + kind.to_u64()] = kc
+        let size = Value.Num(ta_elem_size(kind).to_f64())
+        vm.def_value(kc, "BYTES_PER_ELEMENT", size, 0)
+        vm.def_value(kp, "BYTES_PER_ELEMENT", size, 0)
+    }
+}
+
+// ---------------------------------------------------------------- natives
+
+pub fn Vm.native_typed(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let _ = f
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    let k = id - N_TYPED
+    if k < 12 { return vm.ta_construct(k.to_u8(), a0, a1, a2, nt)? }
+    if k == 12 { fail vm.throw_type("Abstract class TypedArray not directly constructable") }
+    if k == 13 { return vm.ta_static_from(this, a0, a1, a2)? }
+    if k == 14 {
+        if !vm.is_constructor(this) { fail vm.throw_type("TypedArray.of: this is not a constructor") }
+        let r = vm.ta_from_ctor(this, [.Num(argc.to_f64())], argc)?
+        vm.handles.push(.Obj(r))
+        for i in 0..argc { vm.ta_set(r, i, vm.arg(base, argc, i))? }
+        return .Obj(r)
+    }
+    if k == 15 { return this }
+    if k < 30 {
+        let view: Option<TaView> = if this is .Obj(o) && vm.is_typed_array(o) { .Some(vm.ta_view(o)) } else { .None }
+        let .Some(t) = view else {
+            if k == 24 { return .Undef }
+            fail vm.throw_type("TypedArray.prototype getter called on incompatible receiver")
+        }
+        return match k {
+            20 => Value.Obj(t.buffer),
+            21 => .Num((t.len * ta_elem_size(t.kind)).to_f64()),
+            22 => .Num(if t.oob { 0.0 } else { t.offset.to_f64() }),
+            23 => .Num(t.len.to_f64()),
+            _ => vm.str_value(ta_name(t.kind)),
+        }
+    }
+    vm.ta_method(k - 30, this, a0, a1, a2, argc)?
+}
+
+/// %TypedArray%.from(source, mapfn, thisArg)
+priv fn Vm.ta_static_from(mut vm: Vm, c: Value, source: Value, mapfn: Value, this_arg: Value) -> Value needs { Io } fails { Throw } {
+    if !vm.is_constructor(c) { fail vm.throw_type("TypedArray.from: this is not a constructor") }
+    let mapping = !(mapfn is .Undef)
+    if mapping && !vm.is_callable(mapfn) { fail vm.throw_type("TypedArray.from: mapper is not a function") }
+    let method = vm.get_method(source, .Sym(SYM_ITERATOR))?
+    let iterable = !(method is .Undef)
+    let vals: Vec<Value> = if iterable { vm.ta_iter_list(source, method)? } else { [] }
+    let src: u32 = NONE
+    let len = vals.len()
+    if !iterable {
+        src = vm.to_object(source)?
+        vm.handles.push(.Obj(src))
+        len = vm.length_of(src)?
+    }
+    let r = vm.ta_from_ctor(c, [.Num(len.to_f64())], len)?
+    vm.handles.push(.Obj(r))
+    for i in 0..len {
+        let v = if iterable { vals[i] } else { vm.get_index(src, i)? }
+        if mapping { v = vm.call(mapfn, this_arg, [v, .Num(i.to_f64())])? }
+        vm.ta_set(r, i, v)?
+    }
+    .Obj(r)
+}
+
+/// %TypedArray%.prototype.set
+priv fn Vm.ta_method_set(mut vm: Vm, o: u32, source: Value, offset_v: Value) needs { Io } fails { Throw } {
+    let offset = vm.to_integer(offset_v)?
+    if offset < 0.0 { fail vm.throw_range("offset is out of bounds") }
+    let t = vm.ta_view(o)
+    if t.oob { fail vm.throw_type("Cannot set on a detached or out-of-bounds typed array") }
+    if source is .Obj(so) && vm.is_typed_array(so) {
+        let s = vm.ta_view(so)
+        if s.oob { fail vm.throw_type("Source typed array is detached or out of bounds") }
+        if ta_is_big(s.kind) != ta_is_big(t.kind) { fail vm.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
+        if s.len.to_f64() + offset > t.len.to_f64() { fail vm.throw_range("offset is out of bounds") }
+        vm.ta_copy_elems(o, offset.to_u64(), s)
+        return
+    }
+    let src = vm.to_object(source)?
+    vm.handles.push(.Obj(src))
+    let n = vm.length_of(src)?
+    if n.to_f64() + offset > t.len.to_f64() { fail vm.throw_range("offset is out of bounds") }
+    let at = offset.to_u64()
+    for i in 0..n {
+        let v = vm.get_index(src, i)?
+        vm.ta_set(o, at + i, v)?
+    }
+}
+
+/// Prototype methods, numbered by position in the `names` list of install_typed.
+priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: Value, argc: u64) -> Value needs { Io } fails { Throw } {
+    let o = this.obj_id()
+    if m == 20 || m == 24 {
+        // set and subarray accept out-of-bounds receivers at first
+        if o == NONE { fail vm.throw_type("this is not a typed array") }
+        if !vm.is_typed_array(o) { fail vm.throw_type("this is not a typed array") }
+        if m == 20 { vm.ta_method_set(o, a0, a1)?; return .Undef }
+        let t = vm.ta_view(o)
+        let .TypedArray { offset, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+        let first = vm.relative_index(a0, t.len, 0)?
+        let args: Vec<Value> = [.Obj(t.buffer), .Num((offset + first * ta_elem_size(t.kind)).to_f64())]
+        if !(t.tracks && a1 is .Undef) {
+            let fin = vm.relative_index(a1, t.len, t.len)?
+            args.push(.Num((if fin > first { fin - first } else { 0 }).to_f64()))
+        }
+        return .Obj(vm.ta_species(o, t.kind, args, 0)?)
+    }
+    if m == 23 || m == 27 {
+        if !(a0 is .Undef) && !vm.is_callable(a0) { fail vm.throw_type("The comparison function must be either a function or undefined") }
+    }
+    let t = vm.ta_validate(this)?
+    let len = t.len
+    let size = ta_elem_size(t.kind)
+    // callback methods
+    let takes_fn = m == 3 || (m >= 5 && m <= 10) || (m >= 16 && m <= 18) || m == 22
+    if takes_fn && !vm.is_callable(a0) { fail vm.throw_type("${vm.describe(a0)} is not a function") }
+    match m {
+        // at
+        0 => {
+            let r = vm.to_integer(a0)?
+            let i = if r >= 0.0 { r } else { len.to_f64() + r }
+            if i < 0.0 || i >= len.to_f64() { return .Undef }
+            vm.ta_get(o, i.to_u64())
+        },
+        // copyWithin
+        1 => {
+            let to = vm.relative_index(a0, len, 0)?
+            let from = vm.relative_index(a1, len, 0)?
+            let fin = vm.relative_index(a2, len, len)?
+            let count = std.num.min(if fin > from { fin - from } else { 0 }, len - to)
+            if count > 0 {
+                let n = vm.ta_validate(this)?
+                let hi = std.num.max(from, to)
+                if hi < n.len {
+                    count = std.num.min(count, n.len - hi)
+                    vm.buf_copy(n.slot, n.offset + to * size, n.slot, n.offset + from * size, count * size)
+                }
+            }
+            this
+        },
+        // entries, keys, values
+        2 | 14 | 29 => {
+            let kind: u8 = if m == 2 { 2 } else if m == 14 { 0 } else { 1 }
+            let p = vm.proto_of(I_ARRAY_ITER_PROTO)
+            .Obj(vm.alloc(Kind.BuiltinIter { target: this, pos: 0, kind, src: 0, done: false }, p, CLASS_OBJECT))
+        },
+        // every, some
+        3 | 22 => {
+            for i in 0..len {
+                let v = vm.ta_get(o, i)
+                let r = vm.call(a0, a1, [v, .Num(i.to_f64()), this])?
+                if vm.to_boolean(r) == (m == 22) { return .Bool(m == 22) }
+            }
+            .Bool(m == 3)
+        },
+        // fill
+        4 => {
+            let bits = vm.value_to_raw(t.kind, a0)?
+            let first = vm.relative_index(a1, len, 0)?
+            let fin = vm.relative_index(a2, len, len)?
+            let n = vm.ta_validate(this)?
+            fin = std.num.min(fin, n.len)
+            for i in first..std.num.max(first, fin) { vm.raw_store(n.slot, n.offset + i * size, size, bits, true) }
+            this
+        },
+        // filter
+        5 => {
+            let kept: Vec<u64> = []
+            for i in 0..len {
+                let v = vm.ta_get(o, i)
+                // remember the value (as bits), not the index: the callback may modify the array
+                let bits = if v is .Undef { TA_NOT_NUMERIC } else { vm.value_to_raw(t.kind, v)? }
+                let r = vm.call(a0, a1, [v, .Num(i.to_f64()), this])?
+                if vm.to_boolean(r) {
+                    if v is .Undef && !ta_is_big(t.kind) { bits = f64_to_raw(t.kind, std.f64.NAN) }
+                    kept.push(bits)
+                }
+            }
+            let n = kept.len()
+            let r = vm.ta_species(o, t.kind, [.Num(n.to_f64())], n)?
+            vm.handles.push(.Obj(r))
+            for i in 0..n {
+                let v = vm.raw_to_value(t.kind, kept[i])
+                vm.ta_set(r, i, v)?
+            }
+            .Obj(r)
+        },
+        // find, findIndex, findLast, findLastIndex
+        6 | 7 | 8 | 9 => {
+            for j in 0..len {
+                let i = if m >= 8 { len - 1 - j } else { j }
+                let v = vm.ta_get(o, i)
+                let h = vm.handles.len()
+                vm.handles.push(v)
+                let r = vm.call(a0, a1, [v, .Num(i.to_f64()), this])?
+                vm.handles.truncate(h)
+                if vm.to_boolean(r) { return if m == 6 || m == 8 { v } else { .Num(i.to_f64()) } }
+            }
+            if m == 6 || m == 8 { .Undef } else { .Num(-1.0) }
+        },
+        // forEach
+        10 => {
+            for i in 0..len {
+                let v = vm.ta_get(o, i)
+                let _ = vm.call(a0, a1, [v, .Num(i.to_f64()), this])?
+            }
+            .Undef
+        },
+        // includes
+        11 => {
+            if len == 0 { return .Bool(false) }
+            let first = vm.relative_index(a1, len, 0)?
+            for i in first..len {
+                let v = vm.ta_get(o, i)
+                if vm.same_value_zero(v, a0) { return .Bool(true) }
+            }
+            .Bool(false)
+        },
+        // indexOf
+        12 => {
+            if len == 0 { return .Num(-1.0) }
+            let first = vm.relative_index(a1, len, 0)?
+            let n = std.num.min(len, vm.ta_view(o).len)
+            for i in first..std.num.max(first, n) {
+                let v = vm.ta_get(o, i)
+                if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
+            }
+            .Num(-1.0)
+        },
+        // join, toLocaleString
+        13 | 25 => {
+            let sep: Vec<u16> = if m == 25 || a0 is .Undef { [44] } else { let s = vm.to_string(a0)?; vm.units(s) }
+            let out: Vec<u16> = []
+            for i in 0..len {
+                if i > 0 { for c in sep { out.push(c) } }
+                let e = vm.ta_get(o, i)
+                if !(e is .Undef) {
+                    if m == 25 {
+                        let tls = vm.intern_str("toLocaleString")
+                        let ts = vm.get_v(e, .Atom(tls))?
+                        e = vm.call(ts, e, [])?
+                    }
+                    let s = vm.to_string(e)?
+                    for c in vm.strs[s.to_u64()].units { out.push(c) }
+                }
+            }
+            vm.new_str(move out)
+        },
+        // lastIndexOf
+        15 => {
+            if len == 0 { return .Num(-1.0) }
+            let n = if argc > 1 { vm.to_integer(a1)? } else { len.to_f64() - 1.0 }
+            let last = if n >= 0.0 { std.num.min(n, len.to_f64() - 1.0) } else { len.to_f64() + n }
+            if last < 0.0 { return .Num(-1.0) }
+            let i = std.num.min(last.to_u64() + 1, vm.ta_view(o).len)
+            while i > 0 {
+                i -= 1
+                let v = vm.ta_get(o, i)
+                if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
+            }
+            .Num(-1.0)
+        },
+        // map
+        16 => {
+            let r = vm.ta_species(o, t.kind, [.Num(len.to_f64())], len)?
+            vm.handles.push(.Obj(r))
+            for i in 0..len {
+                let v = vm.ta_get(o, i)
+                let mv = vm.call(a0, a1, [v, .Num(i.to_f64()), this])?
+                vm.ta_set(r, i, mv)?
+            }
+            .Obj(r)
+        },
+        // reduce, reduceRight
+        17 | 18 => {
+            let acc = a1
+            let j: u64 = 0
+            if argc < 2 {
+                if len == 0 { fail vm.throw_type("Reduce of empty array with no initial value") }
+                acc = vm.ta_get(o, if m == 18 { len - 1 } else { 0 })
+                j = 1
+            }
+            while j < len {
+                let i = if m == 18 { len - 1 - j } else { j }
+                let v = vm.ta_get(o, i)
+                acc = vm.call(a0, .Undef, [acc, v, .Num(i.to_f64()), this])?
+                j += 1
+            }
+            acc
+        },
+        // reverse, toReversed
+        19 | 26 => {
+            let raw: Vec<u64> = Vec.with_capacity(len)
+            for i in 0..len { raw.push(vm.raw_load(t.slot, t.offset + i * size, size, true)) }
+            let dst = if m == 26 { vm.ta_same_type(t.kind, len)? } else { o }
+            for i in 0..len { vm.ta_store(dst, i, raw[len - 1 - i]) }
+            .Obj(dst)
+        },
+        // slice
+        21 => {
+            let first = vm.relative_index(a0, len, 0)?
+            let fin = vm.relative_index(a1, len, len)?
+            let count = if fin > first { fin - first } else { 0 }
+            let r = vm.ta_species(o, t.kind, [.Num(count.to_f64())], count)?
+            if count == 0 { return .Obj(r) }
+            vm.handles.push(.Obj(r))
+            let s = vm.ta_validate(this)?
+            fin = std.num.min(fin, s.len)
+            let d = vm.ta_view(r)
+            if d.kind == s.kind {
+                // byte by byte, ascending: overlapping copies are observable
+                if fin > first {
+                    let n = std.num.min(fin - first, d.len) * size
+                    let from = s.offset + first * size
+                    if d.slot != s.slot { vm.buf_copy(d.slot, d.offset, s.slot, from, n) } else {
+                        let sl = s.slot.to_u64()
+                        for b in 0..n { vm.bufs.data[sl][d.offset + b] = vm.bufs.data[sl][from + b] }
+                    }
+                }
+            } else {
+                for i in first..std.num.max(first, fin) {
+                    let v = vm.ta_get(o, i)
+                    vm.ta_set(r, i - first, v)?
+                }
+            }
+            .Obj(r)
+        },
+        // sort
+        23 => { vm.ta_sort_into(o, o, len, a0)?; this },
+        // toSorted
+        27 => {
+            let r = vm.ta_same_type(t.kind, len)?
+            vm.handles.push(.Obj(r))
+            vm.ta_sort_into(o, r, len, a0)?
+            .Obj(r)
+        },
+        // with
+        28 => {
+            let rel = vm.to_integer(a0)?
+            let i = if rel >= 0.0 { rel } else { len.to_f64() + rel }
+            let bits = vm.value_to_raw(t.kind, a1)?
+            let n = vm.ta_view(o)
+            if i < 0.0 || i >= n.len.to_f64() { fail vm.throw_range("Invalid typed array index") }
+            let r = vm.ta_same_type(t.kind, len)?
+            for j in 0..len {
+                let v = if j == i.to_u64() { vm.raw_to_value(t.kind, bits) } else { vm.ta_get(o, j) }
+                vm.ta_set(r, j, v)?
+            }
+            .Obj(r)
+        },
+        _ => fail vm.throw_type("unknown TypedArray native"),
+    }
+}
