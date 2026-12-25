@@ -59,14 +59,14 @@ function collect() {
 
 /** Internals of Node that exist here under the same names. */
 const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants']);
-const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding']);
+const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding', 'internal/webidl', 'internal/crypto/keys', 'internal/crypto/util', 'internal/crypto/webidl', 'internal/crypto/x509']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
   if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea)['"]/.test(src)) return 'inspector, sqlite, quic, ffi';
+  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]/.test(src)) return 'inspector, quic, ffi';
   return null;
 }
 

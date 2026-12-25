@@ -1,0 +1,436 @@
+/// RSA, finite-field Diffie-Hellman and DSA over src/crypto_bn.blood. Private operations mask their input with a
+/// random factor, take the same steps for every key of a length, and check their result before it leaves.
+namespace bode
+
+/// The parts of a private key, big-endian: modulus, public and private exponents, primes, their exponents, and q^-1 mod p
+pub struct RsaKey { n: Vec<u8>, e: Vec<u8>, d: Vec<u8>, p: Vec<u8>, q: Vec<u8>, dp: Vec<u8>, dq: Vec<u8>, qi: Vec<u8> }
+
+priv fn as_limbs(b: [u8]) -> Vec<u64> { limbs_of(b, std.num.max(vt_words(b), 1)) }
+priv fn is_odd(b: [u8]) -> bool { b.len > 0 && b[b.len - 1] & 1 == 1 && (vt_words(b) > 1 || b[b.len - 1] > 1 || b.len > 1 && vt_bits(as_limbs(b)) > 1) }
+
+/// The length of a modulus in bytes
+pub fn rsa_size(n: [u8]) -> u64 { (vt_bits(as_limbs(n)) + 7) / 8 }
+
+/// x^e mod n, with as many bytes as n; empty when x is not below n, or the key cannot be one
+pub fn rsa_public(n: [u8], e: [u8], x: [u8]) -> Vec<u8> {
+    if !is_odd(n) || !is_odd(e) { return [] }
+    let nn = as_limbs(n)
+    let xx = as_limbs(x)
+    if vt_cmp(xx, nn) >= 0 { return [] }
+    let m = Mont.new(nn)
+    bytes_of(m.leave(m.vt_pow(m.enter(xx), as_limbs(e))), rsa_size(n))
+}
+
+/// x^d mod n. Empty when x is not below n, or when the key's parts do not belong together: a wrong result
+/// made with one good prime would give the key away.
+pub fn rsa_private(k: RsaKey, x: [u8]) -> Vec<u8> needs { Libc } {
+    if !is_odd(k.n) || !is_odd(k.e) { return [] }
+    let nn = as_limbs(k.n)
+    let l = nn.len()
+    let xx = as_limbs(x)
+    if vt_cmp(xx, nn) >= 0 { return [] }
+    let m = Mont.new(nn)
+    let e = as_limbs(k.e)
+    let xm = m.enter(xx)
+    // blinding: work on x * r^e, and divide by r afterwards. r's inverse is taken of r times another random number.
+    let r = m.enter(random_below(nn))
+    let s = m.enter(random_below(nn))
+    let .Some(inv) = vt_inverse(m.leave(m.mul(r, s)), nn) else { return [] }
+    let r_inv = m.mul(m.enter(inv), s)
+    let masked = m.leave(m.mul(xm, m.vt_pow(r, e)))
+    let y: Vec<u64> = []
+    if is_odd(k.p) && is_odd(k.q) && k.qi.len() > 0 {
+        let p = as_limbs(k.p)
+        let q = as_limbs(k.q)
+        if p.len() + q.len() > l + 1 { return [] }
+        let mp = Mont.new(p)
+        let mq = Mont.new(q)
+        let dp = limbs_of(k.dp, p.len())
+        let dq = limbs_of(k.dq, q.len())
+        let a = mp.pow(mp.enter(masked), dp)
+        let b = mq.leave(mq.pow(mq.enter(masked), dq))
+        // Garner: b + q * ((a - b) / q mod p)
+        mp.sub(mut a, mp.enter(b))
+        let h = mp.leave(mp.mul(a, mp.enter(as_limbs(k.qi))))
+        y = mul_full(h, q)
+        let _ = add_to(mut y, b)
+        fit_limbs(mut y, l)
+        wipe_limbs(mut dp)
+        wipe_limbs(mut dq)
+        wipe_limbs(mut p)
+        wipe_limbs(mut q)
+    } else {
+        let d = limbs_of(k.d, l)
+        y = m.leave(m.pow(m.enter(masked), d))
+        wipe_limbs(mut d)
+    }
+    let ym = m.mul(m.enter(y), r_inv)
+    // both sides are below n in Montgomery form, so equal numbers have equal words
+    let back = m.vt_pow(ym, e)
+    let diff: u64 = 0
+    for i in 0..l { diff = diff | (back[i] ^ xm[i]) }
+    if diff != 0 { return [] }
+    let out = bytes_of(m.leave(ym), rsa_size(k.n))
+    wipe_limbs(mut y)
+    wipe_limbs(mut ym)
+    out
+}
+
+/// A new key of so many bits as one string: n and d of (bits + 7) / 8 bytes, then p, q, dp, dq and qi of
+/// (bits / 2 + 8) / 8 bytes each. e is odd, from 3 to 2^32.
+pub fn rsa_generate(bits: u64, e: u64) -> Vec<u8> needs { Libc } requires bits >= 16 && e > 0 && e < 0x100000000 {
+    let pb = (bits + 1) / 2
+    let qb = bits - pb
+    let l = (bits + 63) / 64
+    let far = if pb > 110 { pb - 100 } else { 1 }
+    while true {
+        let p = rsa_prime(pb, e)
+        let q = rsa_prime(qb, e)
+        fit_limbs(mut p, l)
+        fit_limbs(mut q, l)
+        let c = vt_cmp(p, q)
+        if c == 0 { continue }
+        if c < 0 { std.mem.swap(mut p, mut q) }
+        // primes too close to each other can be found from n
+        let gap = p.clone()
+        let _ = sub_from(mut gap, q)
+        if vt_bits(gap) < far { continue }
+        let pw = p[0..(pb + 63) / 64].to_vec()
+        let qw = q[0..(vt_bits(q) + 63) / 64].to_vec()
+        let n = mul_full(pw, qw)
+        fit_limbs(mut n, l)
+        if vt_bits(n) != bits { continue }
+        let p1 = pw.clone()
+        p1[0] = p1[0] - 1
+        let q1 = qw.clone()
+        q1[0] = q1[0] - 1
+        let phi = mul_full(p1, q1)
+        let d = inverse_of_small(phi, e)
+        let dp = inverse_of_small(p1, e)
+        let dq = inverse_of_small(q1, e)
+        // q^(p - 2) = 1 / q modulo the prime p
+        let mp = Mont.new(pw)
+        let e2 = pw.clone()
+        let two: [u64; 1] = [2]
+        let _ = sub_from(mut e2, two)
+        let qi = mp.leave(mp.pow(mp.enter(qw), e2))
+        let nb = (bits + 7) / 8
+        let half = (bits / 2 + 8) / 8
+        let out = bytes_of(n, nb)
+        for x in [bytes_of(d, nb), bytes_of(pw, half), bytes_of(qw, half), bytes_of(dp, half), bytes_of(dq, half), bytes_of(qi, half)] { let y = x.clone(); out.push_bytes(y); wipe(mut y) }
+        return out
+    }
+    []
+}
+/// a prime p with p - 1 prime to e
+priv fn rsa_prime(bits: u64, e: u64) -> Vec<u64> needs { Libc } requires bits >= 2 && e > 0 && e < 0x100000000 {
+    while true {
+        let p = gen_prime(bits, false, true, [], [])
+        if p.len() == 0 { continue }
+        let a = (mod_small(p, e) + e - 1) % e
+        let b = e
+        while b != 0 { let t = a % b; a = b; b = t }
+        if a == 1 { return p }
+    }
+    []
+}
+/// 1 / e modulo m, as (1 + m * k) / e with the k below e that makes it whole
+priv fn inverse_of_small(m: [u64], e: u64) -> Vec<u64> requires e > 0 && e < 0x100000000 {
+    // k = -1 / m mod e, by the extended Euclidean algorithm on numbers below e
+    let r0 = e.to_i64()
+    let r1 = mod_small(m, e).to_i64()
+    let t0: i64 = 0
+    let t1: i64 = 1
+    while r1 != 0 { let q = r0 / r1; let r = r0 - q * r1; r0 = r1; r1 = r; let t = t0 - q * t1; t0 = t1; t1 = t }
+    let k = if t0 > 0 { (e.to_i64() - t0).to_u64() } else { (-t0).to_u64() }
+    let kk: [u64; 1] = [k]
+    let x = mul_full(m, kk)
+    let one: [u64; 1] = [1]
+    let _ = add_to(mut x, one)
+    let _ = div_small(mut x, e)
+    x
+}
+
+// ---------------------------------------------------------------- paddings
+
+priv fn mgf1(id: u8, seed: [u8], mut out: [u8]) {
+    let h = hash_len(id)
+    let at: u64 = 0
+    let c: u32 = 0
+    while at < out.len() {
+        let d = Digest.new(id)
+        d.update(seed)
+        let ctr: Vec<u8> = []
+        ctr.push_u32_be(c)
+        d.update(ctr)
+        let m = d.finish(h)
+        for i in 0..std.num.min(h, out.len() - at) { out[at + i] = out[at + i] ^ m[i] }
+        at = at + h
+        c = c + 1
+    }
+}
+/// 0xff.. masks for bytes, as words
+@inline(always) @overflow(wrap)
+priv fn eq_mask(a: u64, b: u64) -> u64 { std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(a ^ b)) }
+@inline(always) @overflow(wrap)
+priv fn lt_mask(a: u64, b: u64) -> u64 { std.crypto.ct_mask_u64(std.crypto.ct_borrow_u64(a, b, a - b)) }
+
+/// 0 2 (random, never 0) 0 message; empty when the message is too long
+pub fn pkcs1_pad(size: u64, msg: [u8]) -> Vec<u8> needs { Libc } {
+    if size < 11 || msg.len > size - 11 { return [] }
+    let out: Vec<u8> = [0, 2]
+    while out.len() < size - msg.len - 1 {
+        for b in random_bytes(size) { if b != 0 && out.len() < size - msg.len - 1 { out.push(b) } }
+    }
+    out.push(0)
+    out.push_bytes(msg)
+    out
+}
+priv fn prf(key: [u8], label: str, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u16 = 0
+    while out.len() < n {
+        let m: Vec<u8> = []
+        m.push_u16_be(i)
+        m.push_bytes(std.bytes.of_str(label))
+        m.push_u16_be(((n * 8) & 0xffff).to_u16())
+        out.push_bytes(hmac_of(H_SHA256, key, m))
+        i = i + 1
+    }
+    out.truncate(n)
+    out
+}
+/// Takes the padding of PKCS#1 v1.5 off. Where it is wrong the answer is not an error but a message made of the key and
+/// the ciphertext, the same each time (as OpenSSL 3.2 and later do it), so that nobody learns which it was.
+pub fn pkcs1_unpad(em: [u8], d: [u8], cipher: [u8]) -> Vec<u8> {
+    let n = em.len
+    if n < 11 { return [] }
+    let key = hash_of(H_SHA256, fit(d, n))
+    let kdk = hmac_of(H_SHA256, key, fit(cipher, n))
+    let fake = prf(kdk, "message", n)
+    let lens = prf(kdk, "length", 256)
+    let max = n - 10
+    let mask = max
+    for s in [1u64, 2, 4, 8] { mask = mask | (mask >> s) }
+    let fake_len: u64 = 0
+    for i in 0..128 {
+        let c = ((lens[2 * i].to_u64() << 8) | lens[2 * i + 1].to_u64()) & mask
+        fake_len = std.crypto.ct_pick_u64(lt_mask(c, max), c, fake_len)
+    }
+    let good = eq_mask(em[0].to_u64(), 0) & eq_mask(em[1].to_u64(), 2)
+    let zero: u64 = 0
+    let found: u64 = 0
+    for i in 2..n {
+        let z = eq_mask(em[i].to_u64(), 0)
+        zero = std.crypto.ct_pick_u64(~found & z, i, zero)
+        found = found | z
+    }
+    good = good & ~lt_mask(zero, 10)
+    let start = std.crypto.ct_pick_u64(good, zero + 1, n - fake_len)
+    // the length of what comes out is known to the caller either way
+    let out: Vec<u8> = Vec.filled(n - start, 0u8)
+    for i in 0..out.len() { out[i] = std.crypto.ct_pick_u64(good, em[start + i].to_u64(), fake[start + i].to_u64()).to_u8() }
+    out
+}
+/// as n bytes, with zeros in front
+priv fn fit(b: [u8], n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..std.num.min(n, b.len) { out[n - 1 - i] = b[b.len - 1 - i] }
+    out
+}
+
+/// OAEP; empty when the message is too long
+pub fn oaep_pad(id: u8, mgf: u8, size: u64, label: [u8], msg: [u8]) -> Vec<u8> needs { Libc } {
+    let h = hash_len(id)
+    if size < 2 * h + 2 || msg.len > size - 2 * h - 2 { return [] }
+    let db = hash_of(id, label)
+    db.resize_u8(size - h - 2 - msg.len, 0)
+    db.push(1)
+    db.push_bytes(msg)
+    let seed = random_bytes(h)
+    mgf1(mgf, seed, mut db)
+    mgf1(mgf, db, mut seed)
+    let out: Vec<u8> = [0]
+    out.push_bytes(seed)
+    out.push_bytes(db)
+    out
+}
+/// The message, or none. All ways to be wrong take the same time and look alike.
+pub fn oaep_unpad(id: u8, mgf: u8, em: [u8], label: [u8]) -> std.Option<Vec<u8>> {
+    let h = hash_len(id)
+    let n = em.len
+    if n < 2 * h + 2 { return .None }
+    let seed = em[1..1 + h].to_vec()
+    let db = em[1 + h..n].to_vec()
+    mgf1(mgf, db, mut seed)
+    mgf1(mgf, seed, mut db)
+    let want = hash_of(id, label)
+    let bad = em[0].to_u64()
+    for i in 0..h { bad = bad | (db[i] ^ want[i]).to_u64() }
+    let at: u64 = 0
+    let found: u64 = 0
+    for i in h..db.len() {
+        let x = db[i].to_u64()
+        let one = eq_mask(x, 1)
+        at = std.crypto.ct_pick_u64(~found & one, i, at)
+        // only zeros may come before the 1
+        bad = bad | (~found & ~one & x)
+        found = found | one
+    }
+    bad = bad | (~found & 1)
+    if bad != 0 { wipe(mut db); return .None }
+    let out = db[at + 1..db.len()].to_vec()
+    wipe(mut db)
+    .Some(out)
+}
+
+/// The encoded message of PSS for a modulus of so many bits; empty when it does not fit
+pub fn pss_encode(id: u8, mgf: u8, bits: u64, digest: [u8], salt_len: u64) -> Vec<u8> needs { Libc } requires bits > 8 {
+    let h = hash_len(id)
+    let em_bits = bits - 1
+    let n = (em_bits + 7) / 8
+    if digest.len != h || n < h + 2 || salt_len > n - h - 2 { return [] }
+    let salt = random_bytes(salt_len)
+    let m: Vec<u8> = Vec.filled(8, 0u8)
+    m.push_bytes(digest)
+    m.push_bytes(salt)
+    let hash = hash_of(id, m)
+    let db: Vec<u8> = Vec.filled(n - salt_len - h - 2, 0u8)
+    db.push(1)
+    db.push_bytes(salt)
+    mgf1(mgf, hash, mut db)
+    db[0] = db[0] & (255u8 >> ((8 * n - em_bits) & 7).to_u8())
+    db.push_bytes(hash)
+    db.push(0xbc)
+    if em_bits % 8 == 0 { let out: Vec<u8> = [0]; out.push_bytes(db); return out }
+    db
+}
+/// Checks what a signature opened to (as many bytes as the modulus); a negative salt length takes any
+pub fn pss_verify(id: u8, mgf: u8, bits: u64, digest: [u8], em_full: [u8], salt_len: i64) -> bool requires bits > 8 {
+    let h = hash_len(id)
+    let em_bits = bits - 1
+    let n = (em_bits + 7) / 8
+    if digest.len != h || n < h + 2 || em_full.len < n { return false }
+    for i in 0..em_full.len - n { if em_full[i] != 0 { return false } }
+    let em = em_full[em_full.len - n..em_full.len]
+    if em[n - 1] != 0xbc { return false }
+    let keep = 255u8 >> ((8 * n - em_bits) & 7).to_u8()
+    if em[0] & ~keep != 0 { return false }
+    let db = em[0..n - h - 1].to_vec()
+    let hash = em[n - h - 1..n - 1]
+    mgf1(mgf, hash, mut db)
+    db[0] = db[0] & keep
+    let i: u64 = 0
+    while i < db.len() && db[i] == 0 { i = i + 1 }
+    if i == db.len() || db[i] != 1 { return false }
+    let salt = db[i + 1..db.len()]
+    if salt_len >= 0 && salt.len != salt_len.to_u64() { return false }
+    let m: Vec<u8> = Vec.filled(8, 0u8)
+    m.push_bytes(digest)
+    m.push_bytes(salt)
+    std.crypto.ct_eq(hash_of(id, m), hash)
+}
+
+// ---------------------------------------------------------------- Diffie-Hellman and DSA
+
+/// base^e mod n for any modulus above 1, as many bytes as n has
+pub fn any_pow(base: [u8], e: [u8], n: [u8]) -> Vec<u8> {
+    if is_odd(n) { return mod_pow(base, e, n) }
+    // an even modulus is nobody's prime: slow and simple
+    let m = as_limbs(n)
+    if vt_bits(m) < 2 { return Vec.filled(n.len, 0u8) }
+    let b = vt_mod(as_limbs(base), m)
+    let r = vt_mod([1u64], m)
+    let x = as_limbs(e)
+    let i = vt_bits(x)
+    while i > 0 { i = i - 1; r = vt_mod(mul_full(r, r), m); if (x[i / 64] >> (i % 64)) & 1 == 1 { r = vt_mod(mul_full(r, b), m) } }
+    bytes_of(r, n.len)
+}
+/// The leftmost bits of a digest as a number, as many as the order has
+pub fn digest_number(digest: [u8], order: [u64]) -> Vec<u64> {
+    let bits = vt_bits(order)
+    let n = std.num.min(digest.len, (bits + 7) / 8)
+    let z = limbs_of(digest[0..n], order.len)
+    if n * 8 > bits { for _ in 0..n * 8 - bits { shr1(mut z, 0) } }
+    z
+}
+/// r and s, each as long as q; empty for parameters that cannot be used
+pub fn dsa_sign(p: [u8], q: [u8], g: [u8], x: [u8], digest: [u8]) -> Vec<u8> needs { Libc } {
+    if !is_odd(p) || !is_odd(q) { return [] }
+    let qq = as_limbs(q)
+    let mp = Mont.new(as_limbs(p))
+    let mq = Mont.new(qq)
+    let gm = mp.enter(as_limbs(g))
+    let xm = mq.enter(as_limbs(x))
+    let z = mq.enter(digest_number(digest, qq))
+    let e2 = qq.clone()
+    let two: [u64; 1] = [2]
+    let _ = sub_from(mut e2, two)
+    for _ in 0..64 {
+        let k = random_below(qq)
+        let r = mq.enter(mp.leave(mp.pow(gm, k)))
+        let s = mq.mul(xm, r)
+        mq.add(mut s, z)
+        s = mq.mul(s, mq.pow(mq.enter(k), e2))
+        wipe_limbs(mut k)
+        if (zero_mask(r) | zero_mask(s)) != 0 { continue }
+        let n = rsa_size(q)
+        let out = bytes_of(mq.leave(r), n)
+        out.push_bytes(bytes_of(mq.leave(s), n))
+        return out
+    }
+    []
+}
+pub fn dsa_verify(p: [u8], q: [u8], g: [u8], y: [u8], digest: [u8], r: [u8], s: [u8]) -> bool {
+    if !is_odd(p) || !is_odd(q) { return false }
+    let qq = as_limbs(q)
+    let rr = as_limbs(r)
+    let ss = as_limbs(s)
+    if vt_bits(rr) == 0 || vt_bits(ss) == 0 || vt_cmp(rr, qq) >= 0 || vt_cmp(ss, qq) >= 0 { return false }
+    let mp = Mont.new(as_limbs(p))
+    let mq = Mont.new(qq)
+    let .Some(inv) = vt_inverse(ss, qq) else { return false }
+    let w = mq.enter(inv)
+    let u1 = mq.leave(mq.mul(mq.enter(digest_number(digest, qq)), w))
+    let u2 = mq.leave(mq.mul(mq.enter(rr), w))
+    let v = mp.leave(mp.mul(mp.vt_pow(mp.enter(as_limbs(g)), u1), mp.vt_pow(mp.enter(as_limbs(y)), u2)))
+    vt_cmp(vt_mod(v, qq), rr) == 0
+}
+/// p, q and g for DSA, or for Diffie-Hellman with a subgroup; p and g have (bits + 7) / 8 bytes, q has (qbits + 7) / 8
+pub fn dsa_params(bits: u64, qbits: u64) -> Vec<u8> needs { Libc } requires bits >= 2 && qbits >= 2 {
+    while true {
+        let q = gen_prime(qbits, false, false, [], [])
+        if q.len() == 0 { continue }
+        let step = q.clone()
+        step.push(0)
+        let _ = add_to(mut step, q)
+        let one: [u64; 1] = [1]
+        let p = gen_prime(bits, false, false, step[0..(vt_bits(step) + 63) / 64], one)
+        if p.len() == 0 { continue }
+        // (p - 1) / q, by dividing bit by bit
+        let rest = p.clone()
+        rest[0] = rest[0] - 1
+        let c: Vec<u64> = Vec.filled(p.len(), 0u64)
+        let r: Vec<u64> = Vec.filled(q.len() + 1, 0u64)
+        let i = vt_bits(rest)
+        while i > 0 {
+            i = i - 1
+            let b = (rest[i / 64] >> (i % 64)) & 1
+            for j in 0..r.len() { let t = r[j] >> 63; r[j] = (r[j] << 1) | b; b = t }
+            if vt_cmp(r, q) >= 0 { let _ = sub_from(mut r, q); c[i / 64] = c[i / 64] | (1u64 << (i % 64)) }
+        }
+        let m = Mont.new(p)
+        for h in 2..100u64 {
+            let hh: [u64; 1] = [h]
+            let g = m.vt_pow(m.enter(hh), c)
+            if vt_cmp(g, m.one) == 0 { continue }
+            let out = bytes_of(p, (bits + 7) / 8)
+            out.push_bytes(bytes_of(q, (qbits + 7) / 8))
+            out.push_bytes(bytes_of(m.leave(g), (bits + 7) / 8))
+            return out
+        }
+    }
+    []
+}
+/// A private number from 1 to below the bound, with as many bytes as the bound
+pub fn random_private(bound: [u8]) -> Vec<u8> needs { Libc } { bytes_of(random_below(as_limbs(bound)), bound.len) }

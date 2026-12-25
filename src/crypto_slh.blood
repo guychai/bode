@@ -1,0 +1,328 @@
+/// SLH-DSA (FIPS 205): signatures that rest on a hash alone.
+///
+/// Which hashes are made depends on the message and its signature, never on the private key.
+namespace bode
+
+@derive(Copy)
+pub struct Slh {
+    n: u64, h: u64, d: u64, hp: u64, a: u64, k: u64, m: u64
+    sha2: bool
+    /// Hashes that have already taken the public seed
+    s256: std.crypto.Sha256
+    s512: std.crypto.Sha512
+    shake: Sponge
+}
+
+/// `kind` is the parameter set by its object identifier, less 20: SHA2-128s, 128f, 192s, 192f, 256s, 256f, then the same with SHAKE.
+pub fn Slh.new(kind: u64) -> Slh {
+    let s = Slh { n: 16, h: 63, d: 7, hp: 9, a: 12, k: 14, m: 30, sha2: kind < 6, s256: std.crypto.Sha256.new(), s512: std.crypto.Sha512.new(), shake: Sponge.new(136, 0x1f) }
+    match kind % 6 {
+        0 => {},
+        1 => { s.h = 66; s.d = 22; s.hp = 3; s.a = 6; s.k = 33; s.m = 34 },
+        2 => { s.n = 24; s.a = 14; s.k = 17; s.m = 39 },
+        3 => { s.n = 24; s.h = 66; s.d = 22; s.hp = 3; s.a = 8; s.k = 33; s.m = 42 },
+        4 => { s.n = 32; s.h = 64; s.d = 8; s.hp = 8; s.a = 14; s.k = 22; s.m = 47 },
+        _ => { s.n = 32; s.h = 68; s.d = 17; s.hp = 4; s.a = 9; s.k = 35; s.m = 49 },
+    }
+    s
+}
+priv fn Slh.start(mut s: Slh, seed: [u8]) {
+    let zero: [u8; 128] = [0; 128]
+    s.s256.update(seed)
+    s.s256.update(zero[0..64 - s.n])
+    s.s512.update(seed)
+    s.s512.update(zero[0..128 - s.n])
+    s.shake.absorb(seed)
+}
+pub fn Slh.signature_len(s: Slh) -> u64 { s.n * (1 + s.k * (1 + s.a) + s.h + s.d * (2 * s.n + 3)) }
+
+// An address says where in the structure a hash is made: layer, tree, type, then key pair, chain or height, and position.
+const A_WOTS: u8 = 0
+const A_WOTS_PUBLIC: u8 = 1
+const A_TREE: u8 = 2
+const A_FORS: u8 = 3
+const A_FORS_ROOTS: u8 = 4
+const A_WOTS_SECRET: u8 = 5
+const A_FORS_SECRET: u8 = 6
+const AT_PAIR: u64 = 20
+const AT_CHAIN: u64 = 24
+const AT_INDEX: u64 = 28
+
+@inline(always)
+priv fn put32(mut a: [u8; 32], at: u64, x: u64) { for i in 0..4 { a[at + i] = ((x >> (24 - 8 * i).to_u32()) & 255).to_u8() } }
+priv fn address(layer: u64, tree: u64, kind: u8, pair: u64) -> [u8; 32] {
+    let a: [u8; 32] = [0; 32]
+    put32(mut a, 0, layer)
+    put32(mut a, 8, tree >> 32)
+    put32(mut a, 12, tree & 0xffffffff)
+    a[19] = kind
+    put32(mut a, AT_PAIR, pair)
+    a
+}
+
+/// The standard's F and PRF, or with `long` its H and T, which take SHA-512 where that is needed for the strength. The first n bytes count.
+priv fn Slh.hash(s: Slh, at: [u8; 32], long: bool, data: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    if !s.sha2 {
+        let k = s.shake
+        k.absorb(at)
+        k.absorb(data)
+        k.finish32(mut out)
+        return out
+    }
+    let c: [u8; 22] = [0; 22]
+    c[0] = at[3]
+    for i in 0..8 { c[1 + i] = at[8 + i] }
+    c[9] = at[19]
+    for i in 0..12 { c[10 + i] = at[20 + i] }
+    if long && s.n > 16 {
+        let k = s.s512
+        k.update(c)
+        k.update(data)
+        let r = k.finish()
+        for i in 0..32 { out[i] = r[i] }
+        return out
+    }
+    let k = s.s256
+    k.update(c)
+    k.update(data)
+    k.finish_into_wipe(mut out)
+    out
+}
+/// What of a message is signed, after a random string
+priv fn Slh.message(s: Slh, r: [u8], seed: [u8], root: [u8], msg: [Vec<u8>]) -> Vec<u8> {
+    if !s.sha2 {
+        let k = Sponge.new(136, 0x1f)
+        k.absorb(r)
+        k.absorb(seed)
+        k.absorb(root)
+        for m in msg { k.absorb(m) }
+        return k.squeeze(s.m)
+    }
+    let id = if s.n == 16 { H_SHA256 } else { H_SHA512 }
+    let h = Digest.new(id)
+    h.update(r)
+    h.update(seed)
+    h.update(root)
+    for m in msg { h.update(m) }
+    let inner = h.finish(hash_len(id))
+    let out: Vec<u8> = []
+    let i: u8 = 0
+    while out.len() < s.m {
+        let g = Digest.new(id)
+        g.update(r)
+        g.update(seed)
+        g.update(inner)
+        g.update([0, 0, 0, i])
+        out.push_bytes(g.finish(hash_len(id)))
+        i += 1
+    }
+    out.truncate(s.m)
+    out
+}
+
+// ---- one-time signatures
+
+/// The digits of a value of n bytes and of its checksum: how far each chain is walked
+priv fn Slh.digits(s: Slh, msg: [u8]) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(2 * s.n + 3)
+    let sum: u64 = 0
+    for i in 0..s.n { r.push(msg[i] >> 4); r.push(msg[i] & 15); sum += 30 - (msg[i] >> 4).to_u64() - (msg[i] & 15).to_u64() }
+    r.push(((sum >> 8) & 15).to_u8())
+    r.push(((sum >> 4) & 15).to_u8())
+    r.push((sum & 15).to_u8())
+    r
+}
+priv fn Slh.walk(s: Slh, mut at: [u8; 32], x: [u8; 32], from: u64, to: u64) -> [u8; 32] {
+    let r = x
+    for j in from..to { at[31] = (j & 15).to_u8(); r = s.hash(at, false, r[0..s.n]) }
+    r
+}
+/// The secret starts of the chains of a pair, walked as far as `digits` say, or to the end
+priv fn Slh.chains(s: Slh, key: [u8], layer: u64, tree: u64, pair: u64, digits: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.n * (2 * s.n + 3))
+    let secret = address(layer, tree, A_WOTS_SECRET, pair)
+    let at = address(layer, tree, A_WOTS, pair)
+    for i in 0..2 * s.n + 3 {
+        put32(mut secret, AT_CHAIN, i)
+        put32(mut at, AT_CHAIN, i)
+        let r = s.walk(mut at, s.hash(secret, false, key), 0, if digits.len() == 0 { 15 } else { digits[i].to_u64() })
+        out.push_bytes(r[0..s.n])
+    }
+    out
+}
+priv fn Slh.pair_public(s: Slh, layer: u64, tree: u64, pair: u64, ends: [u8]) -> [u8; 32] { s.hash(address(layer, tree, A_WOTS_PUBLIC, pair), true, ends) }
+
+// ---- trees
+
+/// The root over the leaves; the neighbours on the way up from leaf `at` go to `path`. `first` is the number of the first leaf among those of its kind.
+priv fn Slh.root(s: Slh, place: [u8; 32], move leaves: Vec<u8>, first: u64, at: u64, mut path: Vec<u8>) -> [u8; 32] {
+    let a = place
+    let n = s.n
+    let v = leaves
+    let count = v.len() / n
+    let i = at
+    let start = first
+    let height: u64 = 0
+    while count > 1 {
+        path.push_bytes(v[(i ^ 1) * n..(i ^ 1) * n + n])
+        height += 1
+        i = i >> 1
+        start = start >> 1
+        count = count / 2
+        put32(mut a, AT_CHAIN, height)
+        for j in 0..count {
+            put32(mut a, AT_INDEX, start + j)
+            let r = s.hash(a, true, v[2 * j * n..2 * j * n + 2 * n])
+            for b in 0..n { v[j * n + b] = r[b] }
+        }
+    }
+    let out: [u8; 32] = [0; 32]
+    for b in 0..n { out[b] = v[b] }
+    out
+}
+/// The same root from one leaf and its neighbours
+priv fn Slh.climb(s: Slh, place: [u8; 32], leaf: [u8; 32], number: u64, path: [u8]) -> [u8; 32] {
+    let a = place
+    let n = s.n
+    let r = leaf
+    let i = number
+    let two: [u8; 64] = [0; 64]
+    for z in 0..path.len / n {
+        let mine: u64 = if i & 1 == 1 { n } else { 0 }
+        for b in 0..n { two[mine + b] = r[b]; two[n - mine + b] = path[z * n + b] }
+        i = i >> 1
+        put32(mut a, AT_CHAIN, z + 1)
+        put32(mut a, AT_INDEX, i)
+        r = s.hash(a, true, two[0..2 * n])
+    }
+    r
+}
+/// The tree of one-time keys at a place of the big tree
+priv fn Slh.layer(s: Slh, key: [u8], layer: u64, tree: u64, at: u64, mut path: Vec<u8>) -> [u8; 32] {
+    let leaves: Vec<u8> = Vec.with_capacity(s.n << s.hp.to_u32())
+    for i in 0..1u64 << s.hp.to_u32() { let p = s.pair_public(layer, tree, i, s.chains(key, layer, tree, i, [])); leaves.push_bytes(p[0..s.n]) }
+    s.root(address(layer, tree, A_TREE, 0), move leaves, 0, at, mut path)
+}
+
+/// The private key, which ends with the public one, from three random strings of n bytes
+pub fn Slh.key(s0: Slh, random: [u8]) -> Vec<u8> {
+    let s = s0
+    let n = s.n
+    if random.len != 3 * n { return [] }
+    s.start(random[2 * n..3 * n])
+    let none: Vec<u8> = []
+    let root = s.layer(random[0..n], s.d - 1, 0, 0, mut none)
+    let out = random.to_vec()
+    out.push_bytes(root[0..n])
+    out
+}
+
+/// Positions in the big tree and in the small ones, from the hash of the message
+priv fn Slh.split(s: Slh, hash: [u8]) -> (u64, u64, Vec<u64>) {
+    let small: Vec<u64> = []
+    for i in 0..s.k {
+        let x: u64 = 0
+        for j in i * s.a..(i + 1) * s.a { x = (x << 1) | ((hash[j >> 3] >> (7 - (j & 7)).to_u8()) & 1).to_u64() }
+        small.push(x)
+    }
+    let at = (s.k * s.a + 7) / 8
+    let bits = s.h - s.hp
+    let tree: u64 = 0
+    for _ in 0..(bits + 7) / 8 { tree = (tree << 8) | hash[at].to_u64(); at += 1 }
+    if bits < 64 { tree = tree & ((1u64 << bits.to_u32()) - 1) }
+    let leaf: u64 = 0
+    for _ in 0..(s.hp + 7) / 8 { leaf = (leaf << 8) | hash[at].to_u64(); at += 1 }
+    (tree, leaf & ((1u64 << s.hp.to_u32()) - 1), small)
+}
+
+/// `random` is n fresh bytes, or nothing for a signature that is always the same.
+pub fn Slh.sign(s0: Slh, secret: [u8], context: [u8], msg: [u8], random: [u8]) -> Vec<u8> {
+    let s = s0
+    let n = s.n
+    if secret.len != 4 * n || context.len > 255 || (random.len != n && random.len != 0) { return [] }
+    let key = secret[0..n]
+    let seed = secret[2 * n..3 * n]
+    s.start(seed)
+    let head: Vec<u8> = [0, (context.len & 255).to_u8()]
+    head.push_bytes(context)
+    let own = if random.len == 0 { seed } else { random }
+    let out: Vec<u8> = Vec.with_capacity(s.signature_len())
+    if s.sha2 {
+        let m = Hmac.new(if n == 16 { H_SHA256 } else { H_SHA512 }, secret[n..2 * n])
+        m.update(own)
+        m.update(head)
+        m.update(msg)
+        let r = m.finish()
+        out.push_bytes(r[0..n])
+    } else { out.push_bytes(shake(true, [secret[n..2 * n].to_vec(), own.to_vec(), head.clone(), msg.to_vec()], n)) }
+    let hash = s.message(out[0..n].to_vec(), seed, secret[3 * n..4 * n], [head, msg.to_vec()])
+    let (tree, leaf, small) = s.split(hash)
+
+    let roots: Vec<u8> = []
+    let from = address(0, tree, A_FORS_SECRET, leaf)
+    let at = address(0, tree, A_FORS, leaf)
+    for i in 0..s.k {
+        let first = i << s.a.to_u32()
+        let leaves: Vec<u8> = Vec.with_capacity(n << s.a.to_u32())
+        for j in 0..1u64 << s.a.to_u32() {
+            put32(mut from, AT_INDEX, first + j)
+            put32(mut at, AT_INDEX, first + j)
+            let x = s.hash(from, false, key)
+            if j == small[i] { out.push_bytes(x[0..n]) }
+            let y = s.hash(at, false, x[0..n])
+            leaves.push_bytes(y[0..n])
+        }
+        let r = s.root(at, move leaves, first, small[i], mut out)
+        put32(mut at, AT_CHAIN, 0)
+        roots.push_bytes(r[0..n])
+    }
+    let r = s.hash(address(0, tree, A_FORS_ROOTS, leaf), true, roots)
+    for i in 0..s.d {
+        let sig = s.chains(key, i, tree, leaf, s.digits(r[0..n]))
+        out.push_bytes(sig)
+        r = s.layer(key, i, tree, leaf, mut out)
+        leaf = tree & ((1u64 << s.hp.to_u32()) - 1)
+        tree = tree >> s.hp.to_u32()
+    }
+    out
+}
+
+pub fn Slh.verify(s0: Slh, public: [u8], context: [u8], msg: [u8], sig: [u8]) -> bool {
+    let s = s0
+    let n = s.n
+    if public.len != 2 * n || sig.len != s.signature_len() || context.len > 255 { return false }
+    s.start(public[0..n])
+    let head: Vec<u8> = [0, (context.len & 255).to_u8()]
+    head.push_bytes(context)
+    let (tree, leaf, small) = s.split(s.message(sig[0..n], public[0..n], public[n..2 * n], [head, msg.to_vec()]))
+    let p = n
+    let roots: Vec<u8> = []
+    let at = address(0, tree, A_FORS, leaf)
+    for i in 0..s.k {
+        let number = (i << s.a.to_u32()) + small[i]
+        put32(mut at, AT_INDEX, number)
+        let r = s.climb(at, s.hash(at, false, sig[p..p + n]), number, sig[p + n..p + n * (1 + s.a)])
+        roots.push_bytes(r[0..n])
+        p += n * (1 + s.a)
+    }
+    let r = s.hash(address(0, tree, A_FORS_ROOTS, leaf), true, roots)
+    for i in 0..s.d {
+        let digits = s.digits(r[0..n])
+        let ends: Vec<u8> = []
+        let w = address(i, tree, A_WOTS, leaf)
+        for j in 0..2 * n + 3 {
+            put32(mut w, AT_CHAIN, j)
+            let x: [u8; 32] = [0; 32]
+            for b in 0..n { x[b] = sig[p + b] }
+            let e = s.walk(mut w, x, digits[j].to_u64(), 15)
+            ends.push_bytes(e[0..n])
+            p += n
+        }
+        r = s.climb(address(i, tree, A_TREE, 0), s.pair_public(i, tree, leaf, ends), leaf, sig[p..p + n * s.hp])
+        p += n * s.hp
+        leaf = tree & ((1u64 << s.hp.to_u32()) - 1)
+        tree = tree >> s.hp.to_u32()
+    }
+    r[0..n] == public[n..2 * n]
+}

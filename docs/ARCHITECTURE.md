@@ -221,8 +221,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
   source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
-  `eventsource.js` and `websocket.js` sit on top. With no hash function in the build, integrity
-  metadata and `Sec-WebSocket-Accept` are not verified.
+  `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
+  verified with the hashes of `node:crypto`.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
@@ -231,8 +231,7 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   policies, `multi.js` broadcast and share, `classic.js` the bridge to classic streams. Library
   iterables are marked `kNormal`, so that they are not checked again. `lib/zlib/iter.js` drives the
   handles of `node:zlib`; `lib/internal/fs/iter.js` adds `pull()`, `pullSync()` and `writer()` to FileHandle.
-- `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
-  ERR_NO_CRYPTO, as in a Node built without OpenSSL.
+- `internal/globals.js` defines the globals, nearly all of them loaded on first use.
 ## Node's module loader
 
 In `lib/internal`, on top of the records above:
@@ -268,7 +267,7 @@ In `lib/internal`, on top of the records above:
   as in Node. Errors that need more than the grammar, such as `override` without a superclass, are not
   reported, and the wording of syntax errors is the engine's. To compare with Node, run
   `module.stripTypeScriptTypes()` in both over a directory of TypeScript files.
-- WebAssembly modules are recognised, and loading them fails with `ERR_WEBASSEMBLY_NOT_SUPPORTED`.
+- **WebAssembly modules** can be imported like others, and with `import source`; see [WebAssembly](#webassembly).
 
 ## HTTP
 
@@ -284,9 +283,69 @@ In `lib/internal`, on top of the records above:
   socket gives the handle back.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
-- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL.
+- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL: there is cryptography, but no TLS yet.
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
+
+## Cryptography
+
+**This is a new implementation that nobody has audited. It has been tested, which is not the same. Do not
+protect anything with it that matters.** There is no OpenSSL and no other C library in it: the common hash
+functions, PBKDF2 over them, scrypt, Argon2, X25519 and Ed25519 come from Blood's `std.crypto`, which calls
+itself unaudited too, and the rest is written here.
+`process.versions.openssl` names the version whose behaviour is followed, because that is how programs and
+Node's tests find out whether there is cryptography.
+
+| File | Contents |
+|---|---|
+| `src/crypto_hash.blood` | Hashes and extendable outputs behind one `Digest`, HMAC, PBKDF2, HKDF, KMAC, cSHAKE, KangarooTwelve |
+| `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
+| `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
+| `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
+| `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
+| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
+| `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
+| `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
+| `lib/internal/crypto/keys.js` | KeyObject and CryptoKey, which are handles on such records; key arguments |
+| `lib/internal/crypto/der.js`, `x509.js`, `pkcs12.js` | ASN.1, certificates, PKCS#12 |
+| `lib/internal/crypto/webidl.js`, `webkeys.js`, `webcrypto.js` | WebCrypto: algorithm dictionaries, what is done with each algorithm, the classes |
+
+- **There is no thread pool.** Asynchronous functions compute at once and deliver from the event loop, so
+  generating a large RSA key or a slow password hash holds up everything else.
+- **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
+  register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
+  Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
+  multiplication on all curves (complete or exception-free formulas, the same window method), private RSA
+  operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
+  ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
+  later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
+  all of them, or measured it, so a compiler may have made a branch of one.
+- **Not constant time**:
+  - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
+  - making keys: the search for RSA, DSA and Diffie-Hellman primes, with its sieve, its primality tests and
+    the divisions for the private exponent.
+  - how often ML-DSA starts a signature again, and the challenge polynomial of a discarded try. The
+    reference implementation shows the same.
+  - scrypt, Argon2d and the second half of Argon2id, which read memory at places that depend on the
+    password by design.
+  - everything done to keys in JavaScript: PEM, base64url, hex and DER, dropping leading zeros, checking a
+    JWK's `n` against `p * q` with BigInt, the key derivation of PKCS#12 files.
+  - the check of CBC padding in a decipher. As in Node, wrong padding is an error the caller can see: use an
+    authenticated mode.
+- **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
+  KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
+  overwritten; `--secure-heap` does nothing.
+- **Random numbers** come from `getrandom(2)`, without a generator of our own in between.
+- **Stricter than Node** where a check costs nothing: Ed25519 and Ed448 signatures whose key or R has small
+  order are refused (as WebCrypto asks), so are the point at infinity, a private EC key of 0, RSA keys whose
+  parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
+  finishing a ChaCha20-Poly1305 decipher that was given no tag.
+- **Missing**: curves with a cofactor or over binary fields, SM2, engines, FIPS mode (`setFips(true)` throws),
+  ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
+- To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
+  tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
+  most of the code in `lib/internal/crypto` that looks odd is there for one of those.
 
 ## Node modules: zlib, dgram, readline, repl
 
@@ -347,6 +406,95 @@ the classes of the main realm.
   environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
 
 `node tools/test262.mjs intl402` runs the tests in the whole runtime, through `tools/test262_host.js`.
+
+## SQLite and Web Storage
+
+The database engine is `bsqlite`, SQLite written in Blood, which comes with the toolchain and is the
+only dependency of the project (`package.blood`, `package.lock`). Its handles are kept in
+`src/node_sqlite.blood` (`sys` ids 340 to 379); `process.versions.sqlite` is what its
+`sqlite_version()` says.
+
+| File in `lib/internal` | Contents |
+|---|---|
+| `sqlite.js` | Databases, statements, iterators, tag stores, limits |
+| `sqlite_sql.js` | A tokenizer, `expandedSQL`, and SQLite's messages for the engine's error codes |
+| `sqlite_functions.js` | Functions and aggregates in JavaScript |
+| `sqlite_session.js` | Sessions, and changesets in SQLite's format |
+| `sqlite_backup.js` | `backup()` |
+| `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
+
+- **What the engine cannot do** is an error that says "not supported by the SQLite engine of this
+  runtime (bsqlite)" and what it is: `ATTACH`, temporary tables, `WITH RECURSIVE`, `EXPLAIN`, virtual
+  tables other than FTS5, databases in UTF-16. The same goes for `setAuthorizer()` with a function,
+  `createModule()` and `loadExtension()`. An authorizer guessed from the text of a statement would
+  let things through, so there is none.
+- **Functions in JavaScript**: the engine calls none. The statement is run without them to get their
+  arguments, and then again with the results in their place (`Plan`). So they work in SELECT, WHERE
+  and VALUES, and aggregates with and without GROUP BY, but not in windows, indexes and generated
+  columns; in a view or trigger the error comes when it is used.
+- **Pragmas as tables**: `pragma_table_info('t')` and its like are replaced by the rows of the pragma,
+  if the argument is a constant.
+- **Errors**: the engine gives a code and a place, no text. `describe()` finds SQLite's message by
+  looking at the statement and the schema.
+- **An open iterator** keeps the engine from changing tables. When a statement fails for that reason,
+  the rest of the rows of all iterators is read into memory and the statement is run again.
+- **Sessions** copy the tables they watch at the first write, and compare at the end. They cost
+  memory in proportion to these tables.
+- **Files that can be read but not written**: the engine does not write to a database with
+  `auto_vacuum`, with the tables that `ANALYZE` makes, or with things in its schema it cannot parse.
+  Such a database is opened for reading, and a write says why it fails. Opening for writing also
+  checks the whole file, so it takes longer the larger the file is.
+- **`localStorage`**: Node makes its file in UTF-16 and runs `PRAGMA optimize`, so the engine cannot
+  use it as it is. `sqlite_storage.js` reads the pages of such a file itself and writes a new one,
+  which Node also takes; not while another process has it open.
+- `'localtime'` uses the present offset of the time zone for all dates.
+- `stat()` of a statement counts only runs.
+
+## WebAssembly
+
+An interpreter for WebAssembly 3.0 as V8 has it (references, SIMD with its relaxed instructions,
+exceptions old and new, tail calls, threads, several memories, 64-bit addresses, garbage collection,
+string builtins, promise integration). `sys` ids 300 to 339.
+
+| File in `src` | Contents |
+|---|---|
+| `wasm_reader.blood`, `wasm_types.blood`, `wasm_module.blood` | The binary format, types and their order, all sections but the code |
+| `wasm_ops.blood`, `wasm_compile.blood` | The interpreter's instructions; validates function bodies and translates them |
+| `wasm_loop.blood`, `wasm_simd.blood` | The inner loop, and its vector instructions |
+| `wasm_exec.blood`, `wasm_ext.blood` | Calls, traps, exceptions and imports; instructions that need the store or the garbage collector |
+| `wasm_store.blood`, `wasm_link.blood`, `wasm_fiber.blood` | Memories, tables, globals and references; instances; suspended calls |
+| `wasm_string.blood`, `wasm_trace.blood`, `wasm_wasi.blood` | `wasm:js-string`, stack traces, system calls for WASI |
+| `node_wasm.blood` | What `lib/internal/wasm.js` builds the `WebAssembly` object from |
+
+- **Translation**: `new WebAssembly.Module()` validates everything; a function is translated at its
+  first call. An instruction is one or more 64-bit words: the operation and three slots of the
+  frame. `local.get` and constants emit nothing, the instruction that uses the value names the local
+  or holds the constant. Comparisons join the branch after them.
+- **Frames** lie on a stack of their own and overlap: the arguments a caller writes are the first
+  locals of the function called. Calls inside WebAssembly do not nest on the native stack.
+- **The inner loop** (`bode_wasm_exec`) is a C function called with address 1 and a length that covers
+  the whole address space, so code, stack, tables and memories are one slice. The reason is that the
+  compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
+  it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
+  address from a program is always checked against the size of its memory first: nothing else would stop it.
+- **References** are 64-bit words, 0 for null, with a kind in the upper 16 bits. The garbage collector
+  goes over the whole WebAssembly stack and takes every word with such bits for a reference. A number
+  that looks like one only keeps an object longer: nothing is moved.
+- **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
+  the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
+  sent to a worker, and its length lies beside it for all processes to see.
+- **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
+  exports are live, and `wasm:js-string` and imported string constants work as in Node.
+- **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
+  pages; a loop without calls does not notice the `timeout` of `vm`.
+- **Tests**: `node tools/wasmtest.mjs` runs the specification's test suite, which its first lines say where to get.
+
+**`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
+Error numbers and rights are those of uvwasi, with these differences on purpose:
+
+- Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
+  Node a link to a directory can, and so can a last part that is opened without following links.
+- Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
 
