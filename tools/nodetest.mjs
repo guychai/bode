@@ -28,7 +28,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', ...ADDON_SUITES];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', ...ADDON_SUITES];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -86,7 +86,7 @@ function notApplicable(src, flags) {
 }
 
 const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
-const MEM = process.env.BODE_TEST_MEM || 2000000000;
+const MEM = process.env.BODE_TEST_MEM || 3000000000;
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
 function killGroup(child) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
@@ -118,7 +118,7 @@ function run(file, slot) {
     const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     running.add(child);
     let out = '', err = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, o.timeout);
+    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, file.startsWith('wpt/') ? Math.max(o.timeout, 240000) : o.timeout); // those are hundreds of tests each
     child.stdout.on('data', (d) => { if (out.length < 65536) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     child.on('exit', () => setTimeout(() => { killGroup(child); child.stdout.destroy(); child.stderr.destroy(); }, 200).unref());
