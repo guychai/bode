@@ -163,6 +163,24 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
 
+## HTTP
+
+- **Scanner** (`src/node_http.blood`, `sys.httpParse`): HTTP/1.1 with the rules, states and error
+  names of llhttp 9. Its registers are a `Uint32Array` that the caller owns, so it can stop anywhere
+  and go on with the next packet. It returns an event (headers done, a piece of the body, message
+  complete, ...), and leaves header names and values in arrays; it never calls JavaScript.
+- **`lib/internal/http_parser.js`** makes Node's `HTTPParser` and `ConnectionsList` of it. A server's
+  parser *consumes* the socket: it takes over `handle.onread`, so data does not pass through the
+  stream. Ticks and promise jobs then run after a piece of the body or of the headers and after the
+  packet, but not after "headers complete" and "message complete", as in Node: what follows in the
+  same packet may still show that the request was bad. A listener for 'data' or 'readable' on the
+  socket gives the handle back.
+- `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
+  share: dates, proxies from the environment, options.
+- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL.
+- To compare the parser with Node's, feed both the same random input split at random places, and
+  compare the callbacks and errors.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
