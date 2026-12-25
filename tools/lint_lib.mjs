@@ -14,7 +14,7 @@ const missing = new Set(['v8']);
 const problems = [];
 for (const f of files) {
   const src = fs.readFileSync(path.join(lib, f), 'utf8');
-  try { new vm.Script(`(function(exports, require, module${f.endsWith('bootstrap.js') ? '' : ', process'}, sys) {${src}\n})`, { filename: f }); } catch (e) { problems.push(`${f}: ${e.stack.split('\n').slice(0, 5).join('\n')}`); }
+  try { new vm.Script(`(function(exports, require, module${f.endsWith('bootstrap/realm.js') ? '' : ', process'}, sys) {${src}\n})`, { filename: f }); } catch (e) { problems.push(`${f}: ${e.stack.split('\n').slice(0, 5).join('\n')}`); }
   for (const [, list] of src.matchAll(/codes: \{([^}]*)\}/g)) for (const c of list.split(',').map((s) => s.trim()).filter(Boolean)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);
   for (const [, c] of src.matchAll(/codes\.(ERR_\w+)/g)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);
   for (const [, m] of src.matchAll(/require\('([a-z_/-]+)'\)/g)) if (!names.has(m) && !missing.has(m)) problems.push(`${f}: no module ${m}`);

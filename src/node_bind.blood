@@ -35,6 +35,8 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("wasmModuleBytes", 323), ("wasmJsTag", 324), ("wasmInfo", 325), ("wasmSuspending", 326), ("wasmStart", 327), ("wasmResume", 328), ("wasmMemoryOver", 329), ("wasmModuleOptions", 330), ("isLockedBuffer", 331), ("wasmModuleSource", 332), ("wasmModuleURL", 333), ("wasiCall", 334),
         ("instantiateModule", 200), ("evaluateModule", 201), ("isAsyncGraph", 202), ("asyncDependencies", 203), ("stalledAwait", 204), ("mapStacks", 205), ("magicComments", 206), ("nodeErrorMark", 207), ("stripTypes", 208), ("ownModule", 209), ("sqliteOpen", 340), ("sqliteClose", 341), ("sqlitePrepare", 342), ("sqliteFinalize", 343), ("sqliteStep", 344), ("sqliteAll", 345), ("sqliteRun", 346), ("sqliteError", 347),
         ("sqliteStatementInfo", 348), ("sqliteColumns", 349), ("sqliteParameters", 350), ("sqliteReset", 351), ("sqliteTimeout", 352), ("sqliteState", 353), ("sqliteExport", 354), ("sqliteImport", 355), ("sqliteExec", 356), ("sqliteOpaque", 357), ("sqliteClock", 358),
+        ("debugAttach", 480), ("debugStep", 481), ("debugFrames", 482), ("debugScopes", 483), ("debugVar", 484), ("debugEvaluate", 485), ("debugStops", 486), ("debugBreak", 487), ("debugScripts", 488), ("debugStack", 489),
+        ("debugFunction", 490), ("profileStart", 491), ("profileStop", 492), ("debugPure", 493), ("heapSnapshot", 494), ("debugTerminate", 495), ("heapObject", 496), ("debugSource", 497), ("debugPrivates", 498), ("debugPlace", 499),
         ("setCoverage", 280), ("coverage", 281), ("scriptInfo", 282),
         ("cryptoRandom", 240), ("cryptoEqual", 241), ("cryptoHash", 242), ("cryptoDerive", 243), ("cryptoCipher", 244), ("cryptoBn", 245), ("cryptoRsa", 246), ("cryptoEc", 247), ("cryptoEd", 248), ("cryptoPq", 249),
         ("tlsRecord", 400), ("tlsPrf", 401), ("tlsExpand", 402), ("tlsPremaster", 403),
@@ -222,6 +224,7 @@ pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
         vm.handles.truncate(mark)
         return .Obj(r)
     }
+    if k >= 480 && k < 500 { return vm.sys_inspector(k, base, argc)? }
     if k >= 280 && k < 300 { return vm.sys_coverage(k, base, argc) }
     if k >= 340 && k < 380 { return vm.sys_sqlite(k, base, argc)? }
     if k >= 460 && k < 480 { return vm.sys_http2(k, base, argc) }
@@ -514,7 +517,10 @@ priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs 
                 }
             }
             vm.flush_out()
+            let idle = vm.prof.cpu && i1 != 0
+            if idle { vm.sample_idle() }
             let r = try Libc.poll(mut fds, i1.to_i32())
+            if idle { vm.sample_idle() }
             if r is .Err(e) { return vm.num(-(e.code.to_i64())) }
             let out: Vec<f64> = []
             for p in fds { out.push(p.revents.to_f64()) }
@@ -678,8 +684,14 @@ priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         51 => { vm.node.prepare = a0; .Undef },
         // setAlarm(ms, fn)
         56 => {
+            let hook = vm.arg(base, argc, 1)
+            if !vm.is_callable(hook) {
+                vm.node.alarm = 0.0
+                if vm.deadline == 1e300 && !vm.terminating { vm.deadline = 0.0 }
+                return .Undef
+            }
             vm.node.alarm = std.perf.now_ns().to_f64() / 1000000.0 + vm.int_arg(base, argc, 0).to_f64()
-            vm.node.alarm_hook = vm.arg(base, argc, 1)
+            vm.node.alarm_hook = hook
             // makes the interpreter look at the time
             if vm.deadline <= 0.0 { vm.deadline = 1e300 }
             .Undef
@@ -763,7 +775,7 @@ pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32,
 
 priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, lazy: bool) -> u32 needs { Io } fails { Throw } {
     let script = vm.scripts.len().to_u32()
-    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/"), library: std.bytes.starts_with(name, "node:") })
+    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/") || std.bytes.starts_with(name, "node:internal/inspector/"), library: std.bytes.starts_with(name, "node:") })
     let natives = vm.node.natives
     let strict = vm.node.strict && !std.bytes.starts_with(name, "node:")
     let r = try {
@@ -804,6 +816,9 @@ priv fn Vm.wrapper_proto(vm: Vm, script: u32, top: u32) -> u32 {
 /// A SyntaxError whose stack starts with "file:line", the source line and a caret.
 pub fn Vm.throw_syntax_at(mut vm: Vm, script: u32, pos: u32, to: u32, msg: str) -> Throw needs { Io } {
     let t = vm.throw_syntax(msg)
+    vm.dbg.syntax = vm.exc.obj_id()
+    vm.dbg.syntax_script = script
+    vm.dbg.syntax_pos = pos
     let (line, col) = vm.text_position(script, pos)
     let si = script.to_u64()
     let start = vm.scripts[si].lines[(line - 1).to_u64()].to_u64()
@@ -1007,7 +1022,7 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
 }
 
 /// A realm argument: a `RealmRef`, or for anything else the realm this `sys` belongs to, the main one outside a ShadowRealm.
-priv fn Vm.realm_arg(vm: Vm, v: Value) -> u32 {
+pub fn Vm.realm_arg(vm: Vm, v: Value) -> u32 {
     if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
     vm.realm
 }
@@ -1026,8 +1041,8 @@ pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
     let r = try {
         let sys = vm.install_sys()
         vm.handles.push(.Obj(sys))
-        let dev = dev_lib("internal/bootstrap")
-        let f = vm.compile_wrapper(if dev.len() > 0 { dev.view_of() } else { std.bytes.of_str(lib_source("internal/bootstrap")).view_of() }, "node:internal/bootstrap", "sys", "node:internal/bootstrap")?
+        let dev = dev_lib("internal/bootstrap/realm")
+        let f = vm.compile_wrapper(if dev.len() > 0 { dev.view_of() } else { std.bytes.of_str(lib_source("internal/bootstrap/realm")).view_of() }, "node:internal/bootstrap/realm", "sys", "node:internal/bootstrap/realm")?
         vm.call(f, .Undef, [.Obj(sys)])?
     }
     if vm.node.snapshot.len() > 0 { return 0 }

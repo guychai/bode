@@ -24,8 +24,8 @@ Pre-alpha: do not run anything important on it.
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
   the web's Worker, native addons through Node-API and ffi (Linux on x86-64), single executable applications, startup
-  snapshots, ShadowRealm.
-- **Missing:** the inspector and profilers, native addons that use the C++ API of V8.
+  snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
+- **Missing:** native addons that use the C++ API of V8, `--prof`.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything

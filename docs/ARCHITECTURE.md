@@ -675,9 +675,44 @@ Error numbers and rights are those of uvwasi, with these differences on purpose:
     differences: names V8 infers for functions in the arguments of a call; fields without a value have
     no initializer; and code after a `let` loop whose variable a closure may see gets its true count,
     where V8 has the number of iterations.
-  - `process.features.inspector` is false, so Node's tests of coverage skip themselves. The two that
-    want a warning that coverage is not available (`test-runner-coverage`,
-    `test-coverage-with-inspector-disabled`) fail, because it is.
+
+## Inspector
+
+`node:inspector`, `--inspect`, `node inspect` and the profilers. There is no V8 behind it: the protocol's domains
+are JavaScript in `lib/internal/inspector/`, on top of what the engine offers in `src/debug.blood` (debugger),
+`src/profile.blood` (profiles) and `src/node_inspector.blood` (the functions for JavaScript).
+
+- **Without a client nothing is slower.** The interpreter's loop has no check for the debugger. `exec_debug` in
+  `src/debug.blood` is a second loop that looks at each instruction before it runs. What leads there is `Op.Trap`,
+  which is put over an instruction of `vm.code`: at a breakpoint, or, for a step, where the frames on the stack go on.
+  The compiler notes the places to stop at (`Compiler.stop_at`) and the variables of scopes in tables beside the code of
+  programs; it adds no instructions.
+- **Stops are where V8 has them**: statements, calls and returns; which of them a breakpoint slides to is in
+  `debugger.js`. Functions of the library have some only when they are compiled after `--inspect` was seen: then a step
+  into one that the program calls goes on in there, as in Node. A step never leads back out into the library's loader.
+- **Exceptions**: whether one is caught is read off the handlers on the stack. Functions of the library that catch only to
+  report what a program did not are listed as `reporters` by their modules, and do not count.
+- **A pause** is a call of `hook()` in `debugger.js` by the engine. It tells the clients, then reads their sockets with
+  `sys.poll()` (`agent.waitForClients`) until one lets the program go on. Clients of this process itself, a
+  `Session`, have to do that before their `Debugger.paused` listener returns.
+- **While the program runs**, sockets are read by the event loop, and by an alarm every 25 ms while a client from
+  outside is there, so that `while (true);` can be paused.
+- **`remote.js`** says what values look like: descriptions, previews and properties. It must not run code of the program.
+  `throwOnSideEffect` is the engine's `debugPure`: assignments to objects that are older than the evaluation, and
+  built-in functions that `pure.js` does not list, end it.
+- **`server.js`** is the WebSocket endpoint. It listens on 127.0.0.1 unless told otherwise, and refuses a `Host` that is
+  neither an address nor `localhost`, so that web pages cannot get in by rebinding a name. The path has a random id.
+- **Workers** (`bridge.js`) are processes, so each connection to one is a message port, handed over on the control
+  channel. Workers of workers make themselves known to the main thread.
+- **Profiles** are sampled where the collector may run (calls, backward jumps, new closures): its threshold is lowered
+  while a profile is taken, so again there is no new check. The time of a native function is that of its caller.
+- **`node inspect`** is `lib/internal/debugger/`, a client like any other.
+- **Previews in the REPL** (`lib/internal/repl/preview.js`) use the same evaluation without side effects.
+
+To compare with Node, run the same client, or a script with a `Session`, in both and compare the messages.
+Known differences: scripts of the library are bode's own; the engine's numbers in heap snapshots and
+`Runtime.getHeapUsage` are its own as well; code cannot be changed while it runs (`Debugger.setScriptSource`) and frames
+cannot be restarted.
 
 ## Native addons
 

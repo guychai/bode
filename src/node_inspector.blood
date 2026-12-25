@@ -1,0 +1,353 @@
+/// What lib/internal/inspector needs from the engine: ids 480 to 499 of the binding.
+///
+///     debugAttach(hook, exceptions, reporters): the debugger's hook, or undefined to detach; EXC_*
+///     debugStep(kind): what to do next (STEP_*), now or when the hook returns
+///     debugStep(0, on): whether functions of the library that are compiled from now on can be stepped into
+///     debugFrames(): the frames of the paused program, innermost first
+///     debugScopes(frame | function): its scopes
+///     debugVar(scope, i[, value]): [value] of a variable, or undefined before its declaration; or sets it
+///     debugEvaluate(source, scopes, this, frame): evaluates as if inside `with` blocks, the outermost first
+///     debugStops(script): where one can stop: place, line, column, kind, function ...
+///     debugBreak(place, on)
+///     debugScripts(from): describes the scripts from that number on
+///     debugStack(limit, until): the stack for messages
+///     debugFunction(f): script, line and column of its parameters, line and column of its source
+///     profileStart(cpu, interval), profileStop(cpu): see profile.blood
+///     heapSnapshot(head, tail, numbers): bytes
+///     debugPure(...): code without side effects
+///     debugTerminate(): ends the running program at the next safe place
+///     heapObject(id): object of a snapshot
+///     debugSource(script): its text
+///     debugPrivates(o): name, value, getter, setter of its private members ...
+///     debugPlace(v, thrown): script, line, column where v was thrown last; or function, this, state and place of a generator;
+///         or function, this and arguments of a bound function
+namespace bode
+
+/// Lines and the length of the last one, in UTF-16 units.
+priv fn source_end(src: [u8]) -> (u64, u64) {
+    let lines: u64 = 0
+    let col: u64 = 0
+    for c in src {
+        if c == 10 { lines += 1; col = 0; continue }
+        if c & 0xC0 != 0x80 { col += 1 }
+        if c >= 0xF0 { col += 1 }
+    }
+    (lines, col)
+}
+
+/// The part of a script that the program wrote.
+priv fn Vm.own_source(vm: Vm, i: u64) -> (u64, u64) {
+    let from = vm.scripts[i].prefix.to_u64()
+    (from, vm.scripts[i].src.len() - (if from > 0 { 3u64 } else { 0 }))
+}
+
+pub fn Vm.zero_based(mut vm: Vm, script: u32, pos: u32) -> (Value, Value) {
+    let (line, col) = vm.source_position(script, pos)
+    (.Num(line.to_f64() - 1.0), .Num(col.to_f64() - 1.0))
+}
+
+/// Where V8 has a function begin: at its parameters.
+pub fn Vm.params_start(vm: Vm, p: u64) -> u32 {
+    let f = vm.protos[p]
+    let (from, to) = (f.src_start.to_u64(), f.src_end.to_u64())
+    if f.outer == NONE || f.kind == FK_ARROW || f.kind == FK_CLASS_FIELD_INIT || vm.scripts[f.script.to_u64()].wrapper.to_u64() == p { return f.src_start }
+    let src = vm.scripts[f.script.to_u64()].src.view_of()
+    if to > src.len() { return f.src_start }
+    let i = from
+    let depth: u64 = 0
+    // the text of a constructor is that of its class
+    if f.kind == FK_CTOR || f.kind == FK_DERIVED_CTOR {
+        while i + 11 < to && !(std.bytes.starts_with(src[i..to], "constructor") && (src[i + 11] == 40 || src[i + 11] == 32)) { i += 1 }
+        if i + 11 >= to { return f.src_start }
+    }
+    while i < to {
+        if src[i] == 91 { depth += 1 }
+        if src[i] == 93 && depth > 0 { depth -= 1 }
+        if src[i] == 40 && depth == 0 { return i.to_u32() }
+        i += 1
+    }
+    f.src_start
+}
+
+/// [name, script, line, column, function, this, index, is in the library, start of the function (2), is async,
+/// constructs, has `arguments`].
+priv fn Vm.frame_info(mut vm: Vm, i: u64) -> Value {
+    let f = vm.frames[i]
+    let p = f.proto.to_u64()
+    let script = vm.protos[p].script
+    let pc = std.num.max(f.pc, 1).to_u64() - 1
+    let pos = if pc < vm.protos[p].pos.len() { vm.protos[p].pos[pc] } else { 0 }
+    let (_, stop) = vm.stop_kind(f.proto, pc.to_u32())
+    if stop != NONE { pos = stop }
+    if pos == NONE { pos = vm.protos[p].src_start }
+    let (line, col) = vm.zero_based(script, pos)
+    let (from_line, from_col) = vm.zero_based(script, vm.params_start(p))
+    // the wrapper of a CommonJS module, and the top of a script, have no name
+    let name = if vm.scripts[script.to_u64()].wrapper == f.proto { "" } else if vm.protos[p].kind == FK_CLASS_FIELD_INIT { init_label(f.this_val is .Obj(t) && vm.objs[t.to_u64()].class == CLASS_FUNCTION) } else { vm.function_label(f.func, f.proto) }
+    if name == "" && vm.protos[p].kind == FK_METHOD && vm.is_callable(f.this_val) { name = init_label(true) }
+    let has_arguments = vm.protos[p].outer != NONE && vm.protos[p].kind != FK_ARROW && vm.protos[p].kind != FK_CLASS_FIELD_INIT
+    let this = if f.this_val is .Empty { Value.Undef } else { f.this_val }
+    .Obj(vm.new_array([vm.str_value(name), .Num(script.to_f64()), line, col, f.func, this, .Num(i.to_f64()), .Bool(vm.scripts[script.to_u64()].library),
+        from_line, from_col, .Bool(vm.protos[p].is_async), .Bool(f.construct), .Bool(has_arguments)]))
+}
+
+/// [number, name, is of the library, was evaluated, is a module, first line and column, last line and column, length in bytes,
+/// script and place it was evaluated from].
+priv fn Vm.script_info(mut vm: Vm, i: u64) -> Value {
+    let (from, to) = vm.own_source(i)
+    let (lines, col) = source_end(vm.scripts[i].src[from..to])
+    let s = vm.scripts[i]
+    let (name, library, evaluated, line_offset, column_offset, origin) = (s.name.clone(), s.library, s.evaluated, s.line_offset, s.column_offset, s.origin_proto)
+    let is_module = vm.mods.by_script.lookup(i.to_u32()) is .Some(_)
+    let origin_script = if origin == NONE || origin.to_u64() >= vm.protos.len() { Value.Undef } else { Value.Num(vm.protos[origin.to_u64()].script.to_f64()) }
+    .Obj(vm.new_array([.Num(i.to_f64()), vm.str_value(name), .Bool(library), .Bool(evaluated), .Bool(is_module), .Num(line_offset.to_f64()), .Num(column_offset.to_f64()),
+        .Num(lines.to_f64()), .Num(col.to_f64()), .Num((to - from).to_f64()), origin_script]))
+}
+
+/// The stack as [name, script or undefined, url, line, column, is async] for each frame, lines and columns from 0.
+priv fn Vm.debug_stack(mut vm: Vm, limit: u64, until: Value) -> Value {
+    let raw: Vec<Value> = []
+    vm.raw_sites(limit, until, mut raw)
+    let out: Vec<Value> = []
+    let i: u64 = 0
+    while i + RAW <= raw.len() {
+        let flags: u32 = if raw[i + 4] is .Num(n) { n.to_u32() } else { 0 }
+        if flags & (RF_NATIVE | RF_COMBINATOR | RF_WASM) != 0 { i += RAW; continue }
+        let proto: u32 = if raw[i + 2] is .Num(n) { n.to_u32() } else { 0 }
+        let pc: u64 = if raw[i + 3] is .Num(n) { n.to_u64() } else { 0 }
+        let p = proto.to_u64()
+        let script = vm.protos[p].script
+        let pos = if pc < vm.protos[p].pos.len() { vm.protos[p].pos[pc] } else { 0 }
+        let (line, col) = vm.zero_based(script, if pos == NONE { 0 } else { pos })
+        let name = if vm.scripts[script.to_u64()].wrapper == proto { "" } else { vm.function_label(raw[i], proto) }
+        let url = vm.scripts[script.to_u64()].name.clone()
+        out.push(.Obj(vm.new_array([vm.str_value(name), .Num(script.to_f64()), vm.str_value(url), line, col, .Bool(flags & RF_ASYNC != 0)])))
+        i += RAW
+    }
+    .Obj(vm.new_array(out))
+}
+
+/// [places, functions] of a script, with five values for each: where the place is in the code, line, column, STOP_*,
+/// function; and function, first line and column, last line and column.
+priv fn Vm.script_stops(mut vm: Vm, script: u32) -> Value needs { Io } {
+    let out: Vec<Value> = []
+    let functions: Vec<Value> = []
+    let next: u64 = 0
+    while next < vm.protos.len() {
+        let p = next
+        next += 1
+        if vm.protos[p].script != script { continue }
+        if vm.protos[p].code_at == NOT_COMPILED { let _ = try vm.compile_deferred(p.to_u32()) }
+        if vm.protos[p].code_at == NOT_COMPILED || vm.protos[p].stops.len() == 0 { continue }
+        let proto = p.to_u32()
+        functions.push(.Num(p.to_f64()))
+        for at in [vm.protos[p].src_start, vm.protos[p].src_end] {
+            let (line, col) = vm.zero_based(script, at)
+            functions.push(line)
+            functions.push(col)
+        }
+        for pc in 0..vm.protos[p].pos.len() {
+            let (kind, pos) = vm.stop_kind(proto, pc.to_u32())
+            if kind == STOP_NOWHERE { continue }
+            if kind == STOP_CALL { pos = vm.protos[p].pos[pc]; if pos == NONE { continue } }
+            let (line, col) = vm.zero_based(script, pos)
+            out.push(.Num((vm.protos[p].code_at.to_u64() + pc).to_f64()))
+            out.push(line)
+            out.push(col)
+            out.push(.Num(kind.to_f64()))
+            out.push(.Num(p.to_f64()))
+        }
+    }
+    .Obj(vm.new_array([.Obj(vm.new_array(out)), .Obj(vm.new_array(functions))]))
+}
+
+/// Evaluates source text with the properties of `objects` as variables, outermost first.
+priv fn Vm.debug_evaluate(mut vm: Vm, source: u32, objects: Vec<Value>, this: Value, fi: u64) -> Value needs { Io } fails { Throw } {
+    let scopes: Vec<Scope> = []
+    let env = NONE
+    let strict = false
+    let realm = vm.realm
+    let home = NONE
+    let target = NONE
+    if fi < vm.frames.len() {
+        realm = vm.frames[fi].realm
+        strict = vm.protos[vm.frames[fi].proto.to_u64()].strict
+        target = vm.frames[fi].new_target.obj_id()
+    }
+    for o in objects {
+        // only the object of a `with` is the `this` of functions found in it
+        let is_with = !(o is .Obj(i) && vm.objs[i.to_u64()].kind is .Proxy { .. })
+        scopes.push(Scope { bindings: [], has_env: true, env_size: 2, is_func: false, fn_index: 0, dyn: DYN_WITH })
+        env = vm.new_env(2, env)
+        vm.env_set(env, 0, o)
+        vm.env_set(env, 1, .Bool(is_with))
+    }
+    let caller = vm.realm
+    vm.enter_realm(realm)
+    let compiled = try vm.compile_eval_source(source, EvalSite { scopes, this_kind: FK_NORMAL, at_top: false, strict })
+    let r = if compiled is .Ok(p) {
+        let kind = Kind.Closure { proto: p, realm, env, this_val: this, new_target: target, home, fields: NONE, is_class_ctor: false, derived: false }
+        let fo = vm.alloc(kind, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+        try vm.call(.Obj(fo), .Undef, [])
+    } else { Result<Value, Throw>.Err(Throw {}) }
+    vm.enter_realm(caller)
+    r?
+}
+
+pub fn Vm.sys_inspector(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    match k {
+        480 => {
+            vm.dbg.on = vm.is_callable(a0)
+            vm.dbg.hook = a0
+            vm.dbg.exceptions = if vm.dbg.on { vm.int_arg(base, argc, 1).to_u8() } else { EXC_NONE }
+            vm.dbg.library = vm.to_boolean(vm.arg(base, argc, 3))
+            if a2 is .Obj(o) { vm.dbg.reporters = vm.objs[o.to_u64()].elems.clone() }
+            if !vm.dbg.on { vm.dbg.next = STEP_NONE; vm.dbg.step = STEP_NONE; vm.dbg.generator = NONE }
+            .Undef
+        },
+        481 => { if argc > 1 { vm.dbg.enters = vm.to_boolean(a1) } else { vm.request_step(vm.int_arg(base, argc, 0).to_u8()) }; .Undef },
+        482 => {
+            let out: Vec<Value> = []
+            let n = vm.dbg.frames
+            for k in 0..n { out.push(vm.frame_info(n - 1 - k)) }
+            .Obj(vm.new_array(out))
+        },
+        483 => {
+            if a0 is .Obj(o) { return vm.function_scopes(o) }
+            let i = vm.int_arg(base, argc, 0).to_u64()
+            if i < vm.dbg.frames { vm.frame_scopes(i) } else { .Undef }
+        },
+        // debugVar(-1, frame): its arguments
+        484 => {
+            if vm.int_arg(base, argc, 0) < 0 {
+                let f = vm.frames[vm.int_arg(base, argc, 1).to_u64()]
+                let args: Vec<Value> = []
+                for i in 0..f.argc.to_u64() { args.push(vm.stack[f.base.to_u64() + i]) }
+                return .Obj(vm.new_array(args))
+            }
+            let (r, i) = (vm.int_arg(base, argc, 0).to_u64(), vm.int_arg(base, argc, 1).to_u32())
+            if argc > 2 { vm.set_debug_var(r, i, a2); return .Undef }
+            let v = vm.debug_var(r, i)
+            if v is .Empty { .Undef } else { .Obj(vm.new_array([v])) }
+        },
+        485 => {
+            let .Str(s) = a0 else { return .Undef }
+            let objects: Vec<Value> = if a1 is .Obj(o) { vm.objs[o.to_u64()].elems.clone() } else { [] }
+            vm.debug_evaluate(s, objects, a2, if argc > 3 { vm.int_arg(base, argc, 3).to_u64() } else { NOT_FOUND })?
+        },
+        486 => vm.script_stops(vm.int_arg(base, argc, 0).to_u32()),
+        487 => { vm.set_breakpoint(vm.int_arg(base, argc, 0).to_u32(), vm.to_boolean(a1)); .Undef },
+        488 => {
+            let out: Vec<Value> = []
+            for i in vm.int_arg(base, argc, 0).to_u64()..vm.scripts.len() { out.push(vm.script_info(i)) }
+            vm.dbg.announced = vm.scripts.len()
+            .Obj(vm.new_array(out))
+        },
+        489 => vm.debug_stack(vm.int_arg(base, argc, 0).to_u64(), a1),
+        490 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let Kind.Closure { proto, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+            let script = vm.protos[proto.to_u64()].script
+            let (line, col) = vm.zero_based(script, vm.params_start(proto.to_u64()))
+            let (from_line, from_col) = vm.zero_based(script, vm.protos[proto.to_u64()].src_start)
+            .Obj(vm.new_array([.Num(script.to_f64()), line, col, from_line, from_col]))
+        },
+        // profileStart(cpu, every)
+        491 => { vm.start_profile(vm.to_boolean(a0), if a1 is .Num(n) { n } else { 1000000.0 }); .Undef },
+        // profileStop(cpu, keep): the data so far
+        492 => {
+            let cpu = vm.to_boolean(a0)
+            if cpu && vm.prof.cpu { vm.sample_now() }
+            let data = vm.profile_data(cpu)
+            if !vm.to_boolean(a1) { vm.stop_profile(cpu) }
+            data
+        },
+        // debugPure(functions, PURE_*): what these built-in functions change
+        // debugPure(script | f, realm | this, arguments, timeout): runs it, unless it changes something
+        493 => {
+            if a0 is .Obj(list) && !vm.is_callable(a0) {
+                for f in vm.objs[list.to_u64()].elems.clone() { if f is .Obj(o) && vm.objs[o.to_u64()].kind is .Native { id, .. } { let _ = vm.dbg.purity.insert(id, vm.int_arg(base, argc, 1).to_u8()) } }
+                return .Undef
+            }
+            let args: Vec<Value> = if a2 is .Obj(o) { vm.objs[o.to_u64()].elems.clone() } else { [] }
+            vm.run_pure(if a0 is .Num(n) { n.to_u32() } else { NONE }, a0, a1, args, if vm.arg(base, argc, 3) is .Num(n) { n } else { -1.0 })?
+        },
+        494 => {
+            let head = vm.bytes_arg(a0)
+            let tail = vm.bytes_arg(a1)
+            let out = vm.heap_snapshot(head.view_of(), tail.view_of(), vm.to_boolean(a2))
+            vm.buffer_from(move out)
+        },
+        495 => { vm.terminating = vm.to_boolean(a0); if vm.terminating && vm.deadline <= 0.0 { vm.deadline = 1e300 }; .Undef },
+        // heapObject(object): its id
+        496 => {
+            if a0 is .Obj(o) { return .Num(o.to_f64() * 2.0 + 5.0) }
+            let id = vm.int_arg(base, argc, 0)
+            if id < 5 || id % 2 == 0 { return .Undef }
+            let o = ((id - 5) / 2).to_u64()
+            if o < vm.objs.len() && !(vm.objs[o].kind is .Free | .Env { .. }) { .Obj(o.to_u32()) } else { .Undef }
+        },
+        497 => {
+            let i = vm.int_arg(base, argc, 0).to_u64()
+            if i >= vm.scripts.len() { return .Undef }
+            let (from, to) = vm.own_source(i)
+            let units = decode_utf8(vm.scripts[i].src[from..to])
+            vm.new_str(move units)
+        },
+        498 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let out: Vec<Value> = []
+            for i in 0..vm.objs[o.to_u64()].props.len() {
+                let p = vm.objs[o.to_u64()].props[i]
+                let .Sym(y) = p.key else { continue }
+                if !vm.syms[y.to_u64()].is_private { continue }
+                let accessor = p.setter != NONE || p.flags & F_ACCESSOR != 0
+                out.push(vm.syms[y.to_u64()].desc)
+                out.push(if accessor { .Undef } else { p.value })
+                out.push(if accessor { p.value } else { .Undef })
+                out.push(if p.setter != NONE { .Obj(p.setter) } else { .Undef })
+                // a method, not a field
+                out.push(.Bool(!accessor && p.flags & F_WRITABLE == 0))
+            }
+            .Obj(vm.new_array(out))
+        },
+        499 => {
+            if vm.to_boolean(a1) {
+                if vm.dbg.syntax != NONE && a0.obj_id() == vm.dbg.syntax {
+                    let (line, col) = vm.zero_based(vm.dbg.syntax_script, vm.dbg.syntax_pos)
+                    return .Obj(vm.new_array([.Num(vm.dbg.syntax_script.to_f64()), line, col]))
+                }
+                let raw = vm.node.thrown
+                if raw.len() < 1 + RAW || !vm.same_value(raw[0], a0) { return .Undef }
+                let .Num(flags) = raw[5] else { return .Undef }
+                if flags.to_u32() & (RF_NATIVE | RF_COMBINATOR | RF_WASM) != 0 { return .Undef }
+                let .Num(p) = raw[3] else { return .Undef }
+                let .Num(pc) = raw[4] else { return .Undef }
+                if pc.to_u64() >= vm.protos[p.to_u64()].pos.len() { return .Undef }
+                let pos = vm.protos[p.to_u64()].pos[pc.to_u64()]
+                if pos == NONE { return .Undef }
+                let script = vm.protos[p.to_u64()].script
+                let (line, col) = vm.zero_based(script, pos)
+                return .Obj(vm.new_array([.Num(script.to_f64()), line, col]))
+            }
+            let .Obj(o) = a0 else { return .Undef }
+            if vm.objs[o.to_u64()].kind is .Bound { target, this_val } {
+                let args = vm.objs[o.to_u64()].elems.clone()
+                return .Obj(vm.new_array([.Obj(target), this_val, .Obj(vm.new_array(args))]))
+            }
+            let .Generator { slot, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+            let state = vm.gens.data[slot.to_u64()].state
+            let f = vm.gens.data[slot.to_u64()].frame
+            let p = f.proto.to_u64()
+            let script = vm.protos[p].script
+            let pc = std.num.max(f.pc, 1).to_u64() - 1
+            let pos = if state == GS_YIELD && pc < vm.protos[p].pos.len() { vm.protos[p].pos[pc] } else { NONE }
+            let (line, col) = vm.zero_based(script, if pos == NONE { vm.params_start(p) } else { pos })
+            .Obj(vm.new_array([f.func, f.this_val, .Num(state.to_f64()), .Num(script.to_f64()), line, col]))
+        },
+        _ => .Undef,
+    }
+}

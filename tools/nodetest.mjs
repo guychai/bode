@@ -88,8 +88,8 @@ function notApplicable(src, flags) {
   if (bindings.some(absent) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
   if (o.internals) return 'not asked for';
   if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
-  if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?inspector(\/promises)?['"]\)|from ['"](node:)?inspector(\/promises)?['"]/.test(src)) return 'inspector';
+  if (flags.some((f) => /^--(prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?quic['"]\)|from ['"](node:)?quic['"]/.test(src)) return 'quic';
   return null;
 }
 

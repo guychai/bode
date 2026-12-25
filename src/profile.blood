@@ -1,0 +1,482 @@
+/// Profiles: which functions the time goes to, and which allocate.
+///
+/// Samples are taken where the collector may run: at calls, backward jumps and new closures. For that the
+/// collector's threshold, which these places look at anyway, is lowered while a profile is taken; nothing is
+/// checked otherwise. What a native function takes is counted for the function that called it.
+namespace bode
+
+/// A function in the tree of calls. `proto` is NONE for the root, or one of the PN_*.
+@derive(Copy)
+pub struct ProfileNode { parent: u32, proto: u32 }
+
+pub const PN_ROOT: u32 = 4294967295
+pub const PN_IDLE: u32 = 4294967294
+pub const PN_GC: u32 = 4294967293
+pub const PN_PROGRAM: u32 = 4294967292
+
+pub struct Profiler {
+    /// The collector's own threshold, while one of the two is on.
+    threshold: u64 = 0
+    cpu: bool = false
+    /// Nanoseconds between samples; when the last one was due; safepoints since the clock was read.
+    interval: u64 = 1000000
+    last: u64 = 0
+    ticks: u32 = 0
+    nodes: Vec<ProfileNode> = []
+    index: Map<u64, u32> = Map.new()
+    /// The node of each sample, its time in nanoseconds, and the position in the source or NONE.
+    samples: Vec<u32> = []
+    times: Vec<f64> = []
+    places: Vec<u32> = []
+    /// Objects between samples of allocations; the count at the last one; samples: node, objects.
+    heap: bool = false
+    step: u64 = 0
+    seen: u64 = 0
+    allocated: Vec<(u32, u64)> = []
+}
+
+pub fn Vm.profiling(vm: Vm) -> bool { vm.prof.cpu || vm.prof.heap }
+
+/// The collector's threshold was reached, or lowered for a profile.
+@inline(never)
+pub fn Vm.safepoint(mut vm: Vm) {
+    if !vm.profiling() { vm.gc(); return }
+    if vm.prof.cpu { vm.sample_cpu() }
+    if vm.prof.heap && vm.allocs >= vm.prof.seen + vm.prof.step {
+        let node = vm.profile_node()
+        vm.prof.allocated.push((node, vm.allocs - vm.prof.seen))
+        vm.prof.seen = vm.allocs
+    }
+    if vm.allocs >= vm.prof.threshold {
+        vm.gc()
+        vm.prof.threshold = vm.gc_threshold
+        vm.prof.seen = 0
+        if vm.prof.cpu && std.perf.now_ns() - vm.prof.last >= vm.prof.interval { vm.add_sample(vm.child_node(vm.node_at_root(), PN_GC), NONE) }
+    }
+    vm.lower_threshold()
+}
+
+priv fn Vm.lower_threshold(mut vm: Vm) {
+    vm.gc_threshold = if vm.prof.cpu { 0 } else { std.num.min(vm.prof.threshold, vm.prof.seen + vm.prof.step) }
+}
+
+priv fn Vm.node_at_root(mut vm: Vm) -> u32 {
+    if vm.prof.nodes.len() == 0 { vm.prof.nodes.push(ProfileNode { parent: NONE, proto: PN_ROOT }) }
+    0
+}
+
+priv fn Vm.child_node(mut vm: Vm, parent: u32, proto: u32) -> u32 {
+    let key = (parent.to_u64() << 32) | proto.to_u64()
+    if vm.prof.index.lookup(key) is .Some(n) { return n }
+    let n = vm.prof.nodes.len().to_u32()
+    vm.prof.nodes.push(ProfileNode { parent, proto })
+    vm.prof.index.insert(key, n)
+    n
+}
+
+/// The node for what runs now.
+priv fn Vm.profile_node(mut vm: Vm) -> u32 {
+    let at = vm.node_at_root()
+    if vm.frames.len() == 0 { return vm.child_node(at, PN_PROGRAM) }
+    for i in 0..vm.frames.len() {
+        let p = vm.frames[i].proto
+        if !vm.protos[p.to_u64()].hidden && !vm.scripts[vm.protos[p.to_u64()].script.to_u64()].hidden { at = vm.child_node(at, p) }
+    }
+    at
+}
+
+priv fn Vm.add_sample(mut vm: Vm, node: u32, place: u32) {
+    let now = std.perf.now_ns()
+    vm.prof.samples.push(node)
+    vm.prof.times.push(now.to_f64())
+    vm.prof.places.push(place)
+    vm.prof.last = now
+}
+
+pub fn Vm.sample_cpu(mut vm: Vm) {
+    vm.prof.ticks += 1
+    if vm.prof.ticks & 15 != 0 { return }
+    if std.perf.now_ns() - vm.prof.last < vm.prof.interval { return }
+    vm.sample_now()
+}
+
+pub fn Vm.sample_now(mut vm: Vm) {
+    let node = vm.profile_node()
+    let place = NONE
+    if vm.frames.len() > 0 {
+        let f = vm.frames[vm.frames.len() - 1]
+        let pc = std.num.max(f.pc, 1).to_u64() - 1
+        if pc < vm.protos[f.proto.to_u64()].pos.len() { place = vm.protos[f.proto.to_u64()].pos[pc] }
+    }
+    vm.add_sample(node, place)
+}
+
+/// The event loop is about to wait, or has waited.
+pub fn Vm.sample_idle(mut vm: Vm) {
+    let root = vm.node_at_root()
+    vm.add_sample(vm.child_node(root, PN_IDLE), NONE)
+}
+
+pub fn Vm.start_profile(mut vm: Vm, cpu: bool, every: f64) {
+    if !vm.profiling() { vm.prof.threshold = vm.gc_threshold }
+    if cpu {
+        vm.prof.interval = std.f64.max(every, 1000.0).to_u64()
+        if vm.prof.cpu { return }
+        vm.prof.cpu = true
+        vm.sample_now()
+    } else if !vm.prof.heap {
+        vm.prof.heap = true
+        vm.prof.step = std.f64.max(every, 1.0).to_u64()
+        vm.prof.seen = vm.allocs
+        vm.prof.allocated = []
+    }
+    vm.lower_threshold()
+}
+
+pub fn Vm.stop_profile(mut vm: Vm, cpu: bool) {
+    if cpu { if vm.prof.cpu { vm.sample_now() }; vm.prof.cpu = false } else { vm.prof.heap = false }
+    if vm.profiling() { vm.lower_threshold() } else {
+        vm.gc_threshold = vm.prof.threshold
+        vm.prof.nodes = []
+        vm.prof.index = Map.new()
+        vm.prof.samples = []
+        vm.prof.times = []
+        vm.prof.places = []
+        vm.prof.allocated = []
+    }
+}
+
+/// What was recorded: [nodes, samples, times, places] with five values for each node: its parent, kind or name, script, and
+/// the line and column where the function starts. For allocations [nodes, node and number of objects ...].
+pub fn Vm.profile_data(mut vm: Vm, cpu: bool) -> Value {
+    let nodes: Vec<Value> = []
+    for i in 0..vm.prof.nodes.len() {
+        let n = vm.prof.nodes[i]
+        nodes.push(if n.parent == NONE { .Num(-1.0) } else { .Num(n.parent.to_f64()) })
+        if n.proto >= PN_PROGRAM {
+            nodes.push(.Num((NONE - n.proto).to_f64()))
+            for _ in 0..3 { nodes.push(.Num(0.0)) }
+            continue
+        }
+        let p = n.proto.to_u64()
+        let script = vm.protos[p].script
+        let name = vm.function_label(.Undef, n.proto)
+        nodes.push(vm.str_value(name))
+        nodes.push(.Num(script.to_f64()))
+        let (line, col) = vm.source_position(script, vm.params_start(p))
+        nodes.push(.Num(line.to_f64()))
+        nodes.push(.Num(col.to_f64()))
+    }
+    let out: Vec<Value> = [.Obj(vm.new_array(nodes))]
+    if !cpu {
+        let list: Vec<Value> = []
+        for (node, count) in vm.prof.allocated { list.push(.Num(node.to_f64())); list.push(.Num(count.to_f64())) }
+        out.push(.Obj(vm.new_array(list)))
+        return .Obj(vm.new_array(out))
+    }
+    let samples: Vec<Value> = []
+    let times: Vec<Value> = []
+    let places: Vec<Value> = []
+    for i in 0..vm.prof.samples.len() {
+        samples.push(.Num(vm.prof.samples[i].to_f64()))
+        times.push(.Num(vm.prof.times[i]))
+        let proto = vm.prof.nodes[vm.prof.samples[i].to_u64()].proto
+        let line: i64 = 0
+        if vm.prof.places[i] != NONE && proto < PN_PROGRAM { let (l, _) = vm.source_position(vm.protos[proto.to_u64()].script, vm.prof.places[i]); line = l }
+        places.push(.Num(line.to_f64()))
+    }
+    out.push(.Obj(vm.new_array(samples)))
+    out.push(.Obj(vm.new_array(times)))
+    out.push(.Obj(vm.new_array(places)))
+    .Obj(vm.new_array(out))
+}
+
+// ---------------------------------------------------------------- heap snapshots
+
+/// Types of nodes and edges in V8's format.
+const HN_HIDDEN: u32 = 0
+const HN_ARRAY: u32 = 1
+const HN_STRING: u32 = 2
+const HN_OBJECT: u32 = 3
+const HN_CLOSURE: u32 = 5
+const HN_REGEXP: u32 = 6
+const HN_NUMBER: u32 = 7
+const HN_NATIVE: u32 = 8
+const HN_SYNTHETIC: u32 = 9
+const HN_SYMBOL: u32 = 12
+const HN_BIGINT: u32 = 13
+const HE_CONTEXT: u32 = 0
+const HE_ELEMENT: u32 = 1
+const HE_PROPERTY: u32 = 2
+const HE_INTERNAL: u32 = 3
+const HE_WEAK: u32 = 6
+/// Values per node.
+const HEAP_NODE: u32 = 6
+
+struct Snapshot {
+    /// (type, name, id, size, edges)
+    nodes: Vec<(u32, u32, u32, u64, u32)> = []
+    edges: Vec<u32> = []
+    names: Vec<Vec<u8>> = []
+    known: Map<Vec<u8>, u32> = Map.new()
+    /// Nodes of objects by their id, and of other things by kind and id.
+    objects: Vec<u32> = []
+    others: Map<u64, u32> = Map.new()
+    /// What the leaves are, in the order of their nodes after those of the objects.
+    leaves: Vec<Value> = []
+    count: u32 = 0
+    /// Numbers get nodes as well (exposeNumericValues).
+    numbers: bool = false
+}
+
+priv fn Snapshot.name(mut s: Snapshot, move text: Vec<u8>) -> u32 {
+    if s.known.lookup(text) is .Some(i) { return i }
+    let i = s.names.len().to_u32()
+    s.known.insert(text.clone(), i)
+    s.names.push(move text)
+    i
+}
+
+priv fn Snapshot.text(mut s: Snapshot, t: str) -> u32 { s.name(std.bytes.of_str(t)) }
+
+/// Adds an edge of the node being written.
+priv fn Snapshot.edge(mut s: Snapshot, kind: u32, name: u32, to: u32) {
+    if to == NONE { return }
+    s.edges.push(kind)
+    s.edges.push(name)
+    s.edges.push(to * HEAP_NODE)
+    s.count += 1
+}
+
+/// The node of a value, or NONE for one that takes no memory of its own.
+priv fn Snapshot.node_of(mut s: Snapshot, v: Value) -> u32 {
+    let (kind, id) = match v {
+        .Obj(o) => return s.objects[o.to_u64()],
+        .Str(x) => (1u64, x),
+        .Sym(x) => (2u64, x),
+        .BigInt(x) => (3u64, x),
+        .Num(_) => { if !s.numbers { return NONE }; (4u64, s.leaves.len().to_u32()) },
+        _ => return NONE,
+    }
+    let key = (kind << 32) | id.to_u64()
+    if s.others.lookup(key) is .Some(n) { return n }
+    s.leaves.push(v)
+    let n = s.others.len().to_u32()
+    s.others.insert(key, n + s.first_leaf())
+    n + s.first_leaf()
+}
+
+/// Leaves come after the two roots and all objects.
+priv fn Snapshot.first_leaf(s: Snapshot) -> u32 { s.objects[s.objects.len() - 1] }
+
+priv fn Vm.units_name(vm: Vm, id: u32) -> Vec<u8> {
+    let u = vm.chars(id)
+    wtf8_of(u[0..std.num.min(u.len(), 1024)])
+}
+
+/// What Chrome's tools call an object.
+priv fn Vm.heap_name(mut vm: Vm, o: u32) -> (u32, str) {
+    match vm.objs[o.to_u64()].kind {
+        .Closure { proto, .. } => (HN_CLOSURE, vm.function_label(.Obj(o), proto)),
+        .Native { .. } | .Bound { .. } => (HN_CLOSURE, vm.function_label(.Obj(o), NONE)),
+        .Env { .. } => (HN_OBJECT, "system / Context"),
+        .RegExp { source, .. } => (HN_REGEXP, vm.str_to_utf8(source)),
+        .ForInIter { .. } | .RealmRef { .. } | .BuiltinIter { .. } | .IterHelper { .. } => (HN_HIDDEN, "system / Iterator"),
+        _ => {
+            let name = vm.peek_ctor_name(o)
+            (HN_OBJECT, if name == "" { "Object" } else { name })
+        },
+    }
+}
+
+/// The edges of object `o`.
+priv fn Vm.heap_edges(mut vm: Vm, o: u32, variables: Map<u32, (u32, u32, u32)>, mut s: Snapshot) {
+    let oi = o.to_u64()
+    let proto = vm.objs[oi].proto
+    if proto is .Obj(_) { let name = s.text("__proto__"); s.edge(HE_PROPERTY, name, s.node_of(proto)) }
+    for i in 0..vm.objs[oi].props.len() {
+        let p = vm.objs[oi].props[i]
+        let (kind, name) = match p.key {
+            .Idx(n) => (HE_ELEMENT, n),
+            .Atom(a) => (HE_PROPERTY, s.name(vm.units_name(a))),
+            .Sym(y) => {
+                let d = if vm.syms[y.to_u64()].desc is .Str(t) { vm.str_to_utf8(t) } else { "" }
+                (HE_PROPERTY, s.text(if vm.syms[y.to_u64()].is_private { d } else { "<symbol $d>" }))
+            },
+        }
+        s.edge(kind, name, s.node_of(p.value))
+        if p.setter != NONE { s.edge(kind, name, s.node_of(.Obj(p.setter))) }
+    }
+    if vm.objs[oi].kind is .Env { .. } {
+        // variables have the names of the function's scope, if some function made in it is alive
+        for i in 0..vm.objs[oi].elems.len() {
+            let v = vm.objs[oi].elems[i]
+            let to = s.node_of(v)
+            if to == NONE { continue }
+            let name = NONE
+            if variables.lookup(o) is .Some((proto, first, count)) {
+                for k in first..first + count {
+                    let b = vm.protos[proto.to_u64()].scope_vars[k.to_u64()]
+                    if b.is_env && b.slot.to_u64() == i && b.name < priv_binding(0) { name = s.name(vm.units_name(b.name)) }
+                }
+            }
+            if name == NONE { s.edge(HE_ELEMENT, i.to_u32(), to) } else { s.edge(HE_CONTEXT, name, to) }
+        }
+    } else {
+        for i in 0..vm.objs[oi].elems.len() { let v = vm.objs[oi].elems[i]; s.edge(HE_ELEMENT, i.to_u32(), s.node_of(v)) }
+    }
+    let weak = vm.objs[oi].kind is .WeakRef(_) | .MapData { weak: true, .. }
+    let inner: Vec<Value> = []
+    vm.mark_kind(o, mut inner)
+    if vm.objs[oi].kind is .WeakRef(v) { inner.push(v) }
+    let label = match vm.objs[oi].kind {
+        .Closure { .. } => "context", .Env { .. } => "previous", .MapData { .. } => "table", .Proxy { .. } => "target", .Promise { .. } => "result",
+        .TypedArray { .. } | .DataView { .. } => "buffer", .WeakRef(_) => "target", .Bound { .. } => "bound_function", _ => "internal",
+    }
+    let at: u32 = 0
+    for v in inner {
+        let to = s.node_of(v)
+        if to == NONE { continue }
+        let name = s.text(if at == 0 { label.clone() } else { "$label $at" })
+        s.edge(if weak { HE_WEAK } else { HE_INTERNAL }, name, to)
+        at += 1
+    }
+}
+
+/// Which variables the environments of living closures hold: environment -> (function, first variable, number).
+priv fn Vm.scope_names(vm: Vm) -> Map<u32, (u32, u32, u32)> {
+    let out: Map<u32, (u32, u32, u32)> = Map.new()
+    for o in vm.objs {
+        let .Closure { proto, env, .. } = o.kind else { continue }
+        let p = proto
+        let e = env
+        while e != NONE && !out.contains(e) {
+            let (q, pc) = (vm.protos[p.to_u64()].outer, vm.protos[p.to_u64()].outer_pc)
+            if q == NONE { break }
+            for s in vm.open_scopes(q, pc) {
+                if !s.has_env || e == NONE { continue }
+                out.insert(e, (q, s.first, s.count))
+                e = if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE }
+            }
+            p = q
+        }
+    }
+    out
+}
+
+priv fn push_number(mut out: Vec<u8>, n: u64) {
+    if n >= 10 { push_number(mut out, n / 10) }
+    out.push((48 + n % 10).to_u8())
+}
+
+priv fn push_json(mut out: Vec<u8>, text: [u8]) {
+    let hex = "0123456789abcdef"
+    out.push(34)
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        if c == 34 || c == 92 { out.push(92); out.push(c) }
+        else if c < 32 {
+            out.append_copy(std.bytes.of_str("\\u00"))
+            out.push(hex.byte((c >> 4).to_u64()))
+            out.push(hex.byte((c & 15).to_u64()))
+        }
+        else if c == 0xED && i + 2 < text.len() && text[i + 1] >= 0xA0 {
+            // half of a surrogate pair
+            out.append_copy(std.bytes.of_str("\\ufffd"))
+            i += 2
+        }
+        else { out.push(c) }
+        i += 1
+    }
+    out.push(34)
+}
+
+/// The heap as a .heapsnapshot file, on request with the numbers in it. `head` is its first member, with a hole for the counts.
+pub fn Vm.heap_snapshot(mut vm: Vm, head: [u8], tail: [u8], numbers: bool) -> Vec<u8> {
+    vm.gc()
+    if vm.profiling() { vm.prof.threshold = vm.gc_threshold; vm.prof.seen = 0; vm.lower_threshold() }
+    let s = Snapshot { numbers }
+    let live: Vec<u32> = []
+    for i in 0..vm.objs.len() {
+        if vm.objs[i].kind is .Free { s.objects.push(NONE) } else { s.objects.push(live.len().to_u32() + 2); live.push(i.to_u32()) }
+    }
+    // the last entry says where the leaves begin
+    s.objects.push(live.len().to_u32() + 2)
+    let empty = s.text("")
+    s.edge(HE_ELEMENT, 1, 1)
+    let global = s.text("global")
+    s.edge(5, global, s.node_of(.Obj(vm.global)))
+    s.nodes.push((HN_SYNTHETIC, empty, 1, 0, s.count))
+    s.count = 0
+    let roots: Vec<Value> = []
+    vm.collect_roots(mut roots)
+    let given: Set<u32> = Set.new()
+    let n: u32 = 1
+    for v in roots {
+        let to = s.node_of(v)
+        if to == NONE || !given.insert(to) { continue }
+        s.edge(HE_ELEMENT, n, to)
+        n += 1
+    }
+    let gc_name = s.text("(GC roots)")
+    s.nodes.push((HN_SYNTHETIC, gc_name, 3, 0, s.count))
+    let variables = vm.scope_names()
+    for o in live {
+        s.count = 0
+        vm.heap_edges(o, variables, mut s)
+        let (kind, label) = vm.heap_name(o)
+        let name = s.text(label)
+        let ob = vm.objs[o.to_u64()]
+        let size = 160 + ob.props.len() * 40 + ob.elems.len() * 16
+        if vm.objs[o.to_u64()].kind is .ArrayBuffer { slot, detached: false, .. } { size += vm.bufs.data[slot.to_u64()].len() }
+        s.nodes.push((kind, name, o * 2 + 5, size, s.count))
+    }
+    let ids = vm.objs.len().to_u32() * 2 + 5
+    let i: u64 = 0
+    // the text of a number is one more
+    while i < s.leaves.len() {
+        s.count = 0
+        let (kind, name, size) = match s.leaves[i] {
+            .Str(x) => (HN_STRING, s.name(vm.units_name(x)), 48 + vm.str_len(x) * 2),
+            .Sym(x) => { let d = if vm.syms[x.to_u64()].desc is .Str(t) { vm.str_to_utf8(t) } else { "" }; (HN_SYMBOL, s.text(if d == "" { "symbol" } else { d }), 24u64) },
+            .Num(x) => {
+                let (value, text) = (s.text("value"), vm.number_to_str_value(x))
+                s.edge(HE_INTERNAL, value, s.node_of(text))
+                if std.f64.trunc(x) == x && std.f64.abs(x) < 2147483648.0 { (HN_NUMBER, s.text("smi number"), 0u64) } else { (HN_NUMBER, s.text("heap number"), 16u64) }
+            },
+            _ => (HN_BIGINT, s.text("bigint"), 32u64),
+        }
+        s.nodes.push((kind, name, ids + i.to_u32() * 2, size, s.count))
+        i += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(s.nodes.len() * 24 + s.edges.len() * 6)
+    out.append_copy(head.to_vec())
+    out.append_copy(std.bytes.of_str("\"node_count\":"))
+    push_number(mut out, s.nodes.len())
+    out.append_copy(std.bytes.of_str(",\"edge_count\":"))
+    push_number(mut out, s.edges.len() / 3)
+    out.append_copy(std.bytes.of_str(",\"trace_function_count\":0,\"extra_native_bytes\":0},\n\"nodes\":["))
+    for i in 0..s.nodes.len() {
+        let (kind, name, id, size, count) = s.nodes[i]
+        if i > 0 { out.push(44) }
+        for (k, v) in [(0u64, kind.to_u64()), (1, name.to_u64()), (2, id.to_u64()), (3, size), (4, count.to_u64()), (5, 0)] {
+            if k > 0 { out.push(44) }
+            push_number(mut out, v)
+        }
+        out.push(10)
+    }
+    out.append_copy(std.bytes.of_str("],\n\"edges\":["))
+    for i in 0..s.edges.len() {
+        if i > 0 { out.push(44) }
+        push_number(mut out, s.edges[i].to_u64())
+        if i % 3 == 2 { out.push(10) }
+    }
+    out.append_copy(tail.to_vec())
+    for i in 0..s.names.len() {
+        if i > 0 { out.push(44); out.push(10) }
+        push_json(mut out, s.names[i].view_of())
+    }
+    out.append_copy(std.bytes.of_str("]}"))
+    out
+}
