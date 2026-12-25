@@ -94,6 +94,22 @@ global lexicals, jobs, templates, generator saves and `vm.handles`. **A native t
 fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
 handles after the native returns.
 
+## Generators, async functions and promises
+
+`generator.blood` and `b_promise.blood`. A generator, async function or async generator body runs
+in an ordinary frame whose `gen` field names its coroutine object (`Kind.Generator`). Suspending
+(`GenStart`, `Yield`, `YieldRaw`, `Await`) detaches the frame, its operand-stack segment and its
+handler entries into that object (indices relative to the segment) and makes `exec` return
+`Empty`. `gen_resume` pushes them back above the current stack as an entry frame, pushes
+`[received mode]` (0 next/fulfilled, 1 throw/rejected, 2 return) and runs a nested loop;
+`ResumeMode` dispatches on the mode, and the compiled return path runs `finally` blocks via
+`emit_exit` after `TrimStack` drops untracked expression temporaries. Async functions start
+through `start_async_fn` (from `invoke`, never as an inline frame) so a throw out of the body
+rejects the promise; `coroutine_continue` handles each outcome (await → subscribe with native
+closures holding the coroutine in `data`; async generator yields settle the request queue).
+Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drained FIFO by
+`run_jobs` after the script. The GC traces suspended frames through `mark_kind`.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
