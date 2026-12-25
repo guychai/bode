@@ -1,0 +1,952 @@
+/// Classes: class definition evaluation, `super`, private names, and the derived-constructor
+/// `this` binding.
+///
+/// Representation:
+/// - The class scope (inner name + private names) is an ordinary compiler scope in the enclosing
+///   function. Private names are bindings named `priv_binding(pool id)` (never a real atom) that
+///   hold a fresh private `Sym` per class evaluation.
+/// - Derived constructors keep `this` in a hidden TDZ binding named after the `this` keyword atom,
+///   and the active function in a binding named after the `super` keyword atom, so arrows can
+///   read/initialize them through ordinary environment capture.
+/// - Class elements that run later (fields, private methods, static blocks) are recorded on the
+///   constructor closure's `fields` value: an internal array of 4-value records
+///   `[code, key, fn, extra]` (see CE_REC_*).
+namespace bode
+
+// ClassElem kinds
+pub const CE_METHOD: u8 = 0
+pub const CE_GETTER: u8 = 1
+pub const CE_SETTER: u8 = 2
+pub const CE_FIELD: u8 = 3
+pub const CE_STATIC_BLOCK: u8 = 4
+
+// Record codes stored in the fields array (plus CE_REC_STATIC when static).
+pub const CE_REC_FIELD: u32 = 1
+pub const CE_REC_PMETHOD: u32 = 2
+pub const CE_REC_PACCESSOR: u32 = 3
+pub const CE_REC_BLOCK: u32 = 4
+pub const CE_REC_STATIC: u32 = 16
+
+/// Private-name binding pseudo-name (never collides with interned atoms).
+pub fn priv_binding(pool_id: u32) -> u32 { 2147483648 + pool_id }
+
+// ---------------------------------------------------------------- compiler: helpers
+
+/// Kind of the nearest enclosing non-arrow function (the one providing `this`/`super`).
+pub fn Compiler.this_fn_kind(c: Compiler) -> u8 {
+    let n = c.fns.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if !c.fns[i].is_arrow { return c.fns[i].kind }
+    }
+    FK_NORMAL
+}
+
+priv fn Compiler.this_atom(c: Compiler) -> u32 { c.atom(KW_THIS) }
+
+priv fn Compiler.func_atom(c: Compiler) -> u32 { c.atom(KW_SUPER) }
+
+/// Pushes a binding's raw value (no TDZ check).
+priv fn Compiler.emit_load_raw(mut c: Compiler, name: u32) {
+    match c.resolve(name) {
+        .Local { slot, .. } => { let _ = c.emit(Op.GetLocal(slot)) },
+        .Env { hops, slot, .. } => { let _ = c.emit(Op.GetEnv { hops, slot }) },
+        .Global => { let _ = c.emit(Op.Undef) },
+    }
+}
+
+/// `this`
+pub fn Compiler.compile_this(mut c: Compiler) {
+    if c.this_fn_kind() == FK_DERIVED_CTOR {
+        let t = c.this_atom()
+        c.emit_get_name(t, false)
+    } else {
+        let _ = c.emit(Op.LoadThis)
+    }
+}
+
+/// Hidden bindings of derived constructors (called before the function's env is laid out).
+pub fn Compiler.class_fn_declare(mut c: Compiler, kind: u8) {
+    if kind == FK_DERIVED_CTOR {
+        let t = c.this_atom()
+        let _ = c.declare(t, BK_LET)
+        let fa = c.func_atom()
+        let _ = c.declare(fa, BK_VAR)
+    }
+}
+
+/// Constructor prologue (after TDZ initialization, before parameters).
+pub fn Compiler.class_fn_prologue(mut c: Compiler, kind: u8) {
+    if kind == FK_DERIVED_CTOR {
+        let _ = c.emit(Op.LoadCallee)
+        let fa = c.func_atom()
+        c.emit_init_name(fa)
+    } else if kind == FK_CTOR {
+        let _ = c.emit(Op.LoadThis)
+        let _ = c.emit(Op.LoadCallee)
+        let _ = c.emit(Op.RunFields)
+        let _ = c.emit(Op.Pop)
+    }
+}
+
+/// Before a `return` in a derived constructor: [r] -> [result object].
+pub fn Compiler.class_before_return(mut c: Compiler) {
+    let fi = c.f()
+    if c.fns[fi].kind == FK_DERIVED_CTOR {
+        let t = c.this_atom()
+        c.emit_load_raw(t)
+        let _ = c.emit(Op.DerivedRet)
+    }
+}
+
+/// Pushes the private name symbol for `#name`.
+pub fn Compiler.emit_private(mut c: Compiler, pool_id: u32, n: u32) fails { SyntaxError } {
+    let b = priv_binding(pool_id)
+    match c.resolve(b) {
+        .Local { slot, .. } => { let _ = c.emit(Op.GetLocal(slot)) },
+        .Env { hops, slot, .. } => { let _ = c.emit(Op.GetEnv { hops, slot }) },
+        .Global => fail c.err(n, "reference to undeclared private name"),
+    }
+}
+
+priv fn Compiler.check_super_prop(c: Compiler, n: u32) fails { SyntaxError } {
+    let k = c.this_fn_kind()
+    if !(k == FK_METHOD || k == FK_GETTER || k == FK_SETTER || k == FK_CTOR || k == FK_DERIVED_CTOR || k == FK_CLASS_FIELD_INIT) {
+        fail c.err(n, "'super' keyword unexpected here")
+    }
+}
+
+pub fn Compiler.is_super(c: Compiler, n: u32) -> bool { c.node(n) is .Super }
+
+/// For `super.x` / `super[e]` (node `m`): pushes [this key].
+pub fn Compiler.compile_super_ref(mut c: Compiler, m: u32) fails { SyntaxError } {
+    c.check_super_prop(m)?
+    c.compile_this()
+    match c.node(m) {
+        .Member { name, .. } => { let _ = c.emit(Op.Str(c.atom(name))) },
+        .Index { prop, .. } => {
+            c.compile_expr(prop)?
+            let _ = c.emit(Op.ToPropertyKey)
+        },
+        _ => fail c.err(m, "invalid super reference"),
+    }
+}
+
+/// Member/Index with `super` as object: is it one?
+pub fn Compiler.is_super_member(c: Compiler, m: u32) -> bool {
+    match c.node(m) {
+        .Member { obj, .. } | .Index { obj, .. } => c.is_super(obj),
+        _ => false,
+    }
+}
+
+/// `super(...)`: leaves the initialized this value.
+pub fn Compiler.compile_super_call(mut c: Compiler, n: u32, args: List) fails { SyntaxError } {
+    if c.this_fn_kind() != FK_DERIVED_CTOR { fail c.err(n, "'super' keyword unexpected here") }
+    let fa = c.func_atom()
+    let t = c.this_atom()
+    c.emit_load_raw(fa)
+    let _ = c.emit(Op.SuperCtor)
+    let _ = c.emit(Op.LoadNewTarget)
+    let spread = false
+    for i in 0..args.len { if c.node(c.item(args, i)) is .Spread(_) { spread = true } }
+    if spread {
+        let _ = c.emit(Op.NewArray(args.len))
+        for i in 0..args.len {
+            let a = c.item(args, i)
+            if c.node(a) is .Spread(inner) {
+                c.compile_expr(inner)?
+                let _ = c.emit(Op.ArraySpread)
+            } else {
+                c.compile_expr(a)?
+                let _ = c.emit(Op.ArrayPush)
+            }
+        }
+        let _ = c.emit(Op.SuperCallSpread)
+    } else {
+        for i in 0..args.len { c.compile_expr(c.item(args, i))? }
+        let _ = c.emit(Op.SuperCall(args.len))
+    }
+    let _ = c.emit(Op.Dup)
+    c.emit_load_raw(t)
+    let _ = c.emit(Op.ThisInitCheck)
+    c.emit_init_name(t)
+    c.emit_load_raw(fa)
+    let _ = c.emit(Op.RunFields)
+}
+
+/// Calls whose callee is a class-specific reference. Returns false when not handled.
+/// Pushes [callee this] (args are compiled by the caller).
+pub fn Compiler.compile_class_callee(mut c: Compiler, cn: u32) -> bool fails { SyntaxError } {
+    match c.node(cn) {
+        .Member { obj, .. } | .Index { obj, .. } => {
+            if !c.is_super(obj) { return false }
+            c.compile_super_ref(cn)?
+            // [this key] -> [f this]
+            let _ = c.emit(Op.Over)
+            let _ = c.emit(Op.Swap)
+            let _ = c.emit(Op.GetSuper)
+            let _ = c.emit(Op.Swap)
+            true
+        },
+        .PrivateMember { obj, name, .. } => {
+            c.compile_expr(obj)?
+            let _ = c.emit(Op.Dup)
+            c.emit_private(name, cn)?
+            let _ = c.emit(Op.PrivateGet)
+            let _ = c.emit(Op.Swap)
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Assignment to super/private references. Returns false when `t` is neither.
+pub fn Compiler.compile_class_assign(mut c: Compiler, op: u8, t: u32, value: u32) -> bool fails { SyntaxError } {
+    let is_priv = c.node(t) is .PrivateMember { .. }
+    if !is_priv && !c.is_super_member(t) { return false }
+    // push [base key]
+    if is_priv {
+        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
+        c.compile_expr(obj)?
+        c.emit_private(name, t)?
+    } else {
+        c.compile_super_ref(t)?
+    }
+    let get = if is_priv { Op.PrivateGet } else { Op.GetSuper }
+    let set = if is_priv { Op.PrivateSet } else { Op.SetSuper }
+    if op == P_ASSIGN {
+        c.compile_expr(value)?
+        let _ = c.emit(set)
+        return true
+    }
+    let _ = c.emit(Op.Dup2)
+    let _ = c.emit(get)
+    let logical = op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN
+    if logical {
+        // [b k v]
+        let _ = c.emit(Op.Dup)
+        let j = if op == P_AND_ASSIGN { c.emit(Op.JmpIfFalse(0)) }
+            else if op == P_OR_ASSIGN { c.emit(Op.JmpIfTrue(0)) }
+            else { c.emit(Op.JmpIfNotNullishKeep(0)) }
+        let skip_keep = op == P_NULLISH_ASSIGN
+        if skip_keep { let _ = c.emit(Op.Pop) }
+        let _ = c.emit(Op.Pop)
+        c.compile_expr(value)?
+        let _ = c.emit(set)
+        let jend = c.emit(Op.Jmp(0))
+        c.patch_here(j)
+        if skip_keep { let _ = c.emit(Op.Pop) }
+        // [b k v] -> [v]
+        let _ = c.emit(Op.Rot3)
+        let _ = c.emit(Op.Pop)
+        let _ = c.emit(Op.Pop)
+        c.patch_here(jend)
+    } else {
+        c.compile_expr(value)?
+        let _ = c.emit(compound_op(op))
+        let _ = c.emit(set)
+    }
+    true
+}
+
+/// `++`/`--` on super/private references. Returns false when not handled.
+pub fn Compiler.compile_class_update(mut c: Compiler, op: u8, prefix: bool, t: u32) -> bool fails { SyntaxError } {
+    let is_priv = c.node(t) is .PrivateMember { .. }
+    if !is_priv && !c.is_super_member(t) { return false }
+    if is_priv {
+        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
+        c.compile_expr(obj)?
+        c.emit_private(name, t)?
+    } else {
+        c.compile_super_ref(t)?
+    }
+    let get = if is_priv { Op.PrivateGet } else { Op.GetSuper }
+    let set = if is_priv { Op.PrivateSet } else { Op.SetSuper }
+    let step = if op == P_INC { Op.Inc } else { Op.Dec }
+    let _ = c.emit(Op.Dup2)
+    let _ = c.emit(get)
+    let _ = c.emit(Op.ToNumeric)
+    if prefix {
+        let _ = c.emit(step)
+        let _ = c.emit(set)
+    } else {
+        let _ = c.emit(Op.Dup)
+        let _ = c.emit(Op.Rot4)
+        let _ = c.emit(step)
+        let _ = c.emit(set)
+        let _ = c.emit(Op.Pop)
+    }
+    true
+}
+
+/// Destructuring/for-in-of assignment target that is a super/private reference:
+/// [v] -> [v]. Returns false when not handled.
+pub fn Compiler.compile_class_pattern_assign(mut c: Compiler, t: u32) -> bool fails { SyntaxError } {
+    let is_priv = c.node(t) is .PrivateMember { .. }
+    if !is_priv && !c.is_super_member(t) { return false }
+    if is_priv {
+        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
+        c.compile_expr(obj)?
+        c.emit_private(name, t)?
+        let _ = c.emit(Op.Rot3)
+        let _ = c.emit(Op.PrivateSet)
+    } else {
+        c.compile_super_ref(t)?
+        let _ = c.emit(Op.Rot3)
+        let _ = c.emit(Op.SetSuper)
+    }
+    true
+}
+
+/// Expressions owned by classes (`this`, super refs, private refs, `#x in o`).
+/// Returns false when `e` is not one of them.
+pub fn Compiler.compile_class_expr(mut c: Compiler, e: u32) -> bool fails { SyntaxError } {
+    match c.node(e) {
+        .This => { c.compile_this(); true },
+        .Member { obj, .. } | .Index { obj, .. } => {
+            if !c.is_super(obj) { return false }
+            c.compile_super_ref(e)?
+            let _ = c.emit(Op.GetSuper)
+            true
+        },
+        .PrivateMember { obj, name, .. } => {
+            c.compile_expr(obj)?
+            c.emit_private(name, e)?
+            let _ = c.emit(Op.PrivateGet)
+            true
+        },
+        .Binary { op, l, r } => {
+            if op != OP_PRIVATE_IN { return false }
+            let N.PrivateName(id) = c.node(l) else { fail c.err(e, "invalid private name") }
+            c.compile_expr(r)?
+            c.emit_private(id, l)?
+            let _ = c.emit(Op.PrivateIn)
+            true
+        },
+        .Call { callee, args, .. } => {
+            if !c.is_super(c.unparen_c(callee)) { return false }
+            c.compile_super_call(callee, args)?
+            true
+        },
+        .Super => fail c.err(e, "'super' keyword unexpected here"),
+        _ => false,
+    }
+}
+
+priv fn Compiler.unparen_c(c: Compiler, n: u32) -> u32 {
+    let cur = n
+    loop {
+        if c.node(cur) is .Paren(inner) { if inner == NONE { break cur }; cur = inner } else { break cur }
+    }
+}
+
+/// `delete super.x`: evaluates the reference then throws ReferenceError.
+pub fn Compiler.compile_class_delete(mut c: Compiler, arg: u32) -> bool fails { SyntaxError } {
+    if !c.is_super_member(arg) { return false }
+    c.compile_super_ref(arg)?
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.ThrowSuperDelete)
+    true
+}
+
+/// Names referenced by class-specific nodes (for capture analysis).
+pub fn Compiler.class_names(c: Compiler, n: u32, mut out: Set<u32>) {
+    match c.node(n) {
+        .This => { let _ = out.insert(c.this_atom()) },
+        .Super => {
+            let _ = out.insert(c.this_atom())
+            let _ = out.insert(c.func_atom())
+        },
+        .PrivateName(id) => { let _ = out.insert(priv_binding(id)) },
+        .PrivateMember { name, .. } => { let _ = out.insert(priv_binding(name)) },
+        _ => {},
+    }
+}
+
+// ---------------------------------------------------------------- class definition
+
+priv fn Compiler.class_anon_value(c: Compiler, v: u32) -> bool {
+    match c.node(v) {
+        .Func(fi) => c.ast.funcs[fi.to_u64()].name == NONE,
+        .Class(ci) => c.ast.classes[ci.to_u64()].name == NONE,
+        _ => false,
+    }
+}
+
+/// Default constructor proto (absolute index).
+priv fn Compiler.default_ctor(mut c: Compiler, derived: bool, name: u32, start: u32, end: u32) -> u32 {
+    let code: Vec<Op> = []
+    if derived {
+        code.push(Op.LoadCallee)
+        code.push(Op.SuperCtor)
+        code.push(Op.LoadNewTarget)
+        code.push(Op.SuperCallArgs)
+        code.push(Op.LoadCallee)
+        code.push(Op.RunFields)
+        code.push(Op.Return)
+    } else {
+        code.push(Op.LoadThis)
+        code.push(Op.LoadCallee)
+        code.push(Op.RunFields)
+        code.push(Op.Return)
+    }
+    let pos: Vec<u32> = []
+    for _ in 0..code.len() { pos.push(start) }
+    let p = placeholder_proto()
+    p.code = code
+    p.pos = pos
+    p.name = name
+    p.strict = true
+    p.kind = if derived { FK_DERIVED_CTOR } else { FK_CTOR }
+    p.script = c.script
+    p.src_start = start
+    p.src_end = end
+    p.is_class_ctor = true
+    p.derived = derived
+    let idx = c.protos.len().to_u32()
+    c.protos.push(p)
+    idx + c.proto_base
+}
+
+pub fn Compiler.compile_class(mut c: Compiler, ci: u32) fails { SyntaxError } {
+    let k = c.ast.classes[ci.to_u64()]
+    let name_atom = if k.name == NONE { A_EMPTY } else { c.atom(k.name) }
+    c.push_scope(false)
+    let inner = if k.binding == NONE { NONE } else { c.atom(k.binding) }
+    if inner != NONE { let _ = c.declare(inner, BK_CLASS_INNER) }
+    // private names: (pool id, kind bits) with getter/setter pairing
+    let pids: Vec<u32> = []
+    let pkinds: Vec<u8> = []
+    for i in 0..k.members.len {
+        let m = c.item(k.members, i)
+        let N.Prop { kind, key, is_static, .. } = c.node(m) else { continue }
+        if key == NONE { continue }
+        let N.PrivateName(id) = c.node(key) else { continue }
+        // bits: 1 getter, 2 setter, 4 other, 8 static
+        let bits: u8 = (if kind == PROP_GET { 1 } else if kind == PROP_SET { 2 } else { 4 }) | (if is_static { 8 } else { 0 })
+        let found = false
+        for j in 0..pids.len() {
+            if pids[j] == id {
+                found = true
+                let prev = pkinds[j]
+                let ok = (prev & 8) == (bits & 8) && (prev & 7) != 4 && (bits & 7) != 4 && (prev & bits & 3) == 0
+                if !ok { fail c.err(key, "duplicate private name") }
+                pkinds[j] = prev | bits
+            }
+        }
+        if !found {
+            pids.push(id)
+            pkinds.push(bits)
+        }
+    }
+    for id in pids { let _ = c.declare(priv_binding(id), BK_VAR) }
+    c.enter_scope_runtime()
+    for id in pids {
+        let _ = c.emit(Op.NewPrivateName(c.atom(id)))
+        c.emit_init_name(priv_binding(id))
+    }
+    let has_super = k.superclass != NONE
+    if has_super {
+        c.set_pos(k.superclass)
+        c.compile_expr(k.superclass)?
+    }
+    let cp = if k.ctor != NONE {
+        let p = c.compile_function(k.ctor)?
+        let li = (p - c.proto_base).to_u64()
+        c.protos[li].name = name_atom
+        c.protos[li].src_start = k.start
+        c.protos[li].src_end = k.end
+        p
+    } else {
+        c.default_ctor(has_super, name_atom, k.start, k.end)
+    }
+    let _ = c.emit(Op.MakeClass { proto: cp, has_super })
+    // elements: stack [F proto]
+    for i in 0..k.members.len {
+        let m = c.item(k.members, i)
+        let N.Prop { kind, key, computed, value, is_static } = c.node(m) else { continue }
+        c.set_pos(m)
+        if kind == PROP_STATIC_BLOCK {
+            let N.Func(fi) = c.node(value) else { continue }
+            let _ = c.emit(Op.Undef)
+            let p = c.compile_function(fi)?
+            let _ = c.emit(Op.MakeClosure(p))
+            let _ = c.emit(Op.ClassElem { kind: CE_STATIC_BLOCK, is_static: true, flag: false })
+            continue
+        }
+        let is_priv = c.node(key) is .PrivateName(_)
+        if is_priv {
+            let N.PrivateName(id) = c.node(key) else { continue }
+            c.emit_private(id, key)?
+        } else if computed {
+            c.compile_expr(key)?
+            let _ = c.emit(Op.ToPropertyKey)
+        } else {
+            let _ = c.emit(Op.Str(c.static_key_atom(key)?))
+        }
+        if kind == PROP_FIELD {
+            let anon = if value != NONE {
+                let N.Func(ffi) = c.node(value) else { fail c.err(m, "bad field") }
+                let eb = c.ast.funcs[ffi.to_u64()].expr_body
+                (computed || is_priv) && c.class_anon_value(eb)
+            } else { false }
+            if value == NONE {
+                let _ = c.emit(Op.Undef)
+            } else {
+                let N.Func(ffi) = c.node(value) else { continue }
+                let p = c.compile_function(ffi)?
+                let _ = c.emit(Op.MakeClosure(p))
+            }
+            let _ = c.emit(Op.ClassElem { kind: CE_FIELD, is_static, flag: anon })
+            continue
+        }
+        let N.Func(mfi) = c.node(value) else { continue }
+        let p = c.compile_function(mfi)?
+        let _ = c.emit(Op.MakeClosure(p))
+        let ek = if kind == PROP_GET { CE_GETTER } else if kind == PROP_SET { CE_SETTER } else { CE_METHOD }
+        let needs_name = computed || is_priv || kind == PROP_GET || kind == PROP_SET
+        let _ = c.emit(Op.ClassElem { kind: ek, is_static, flag: needs_name })
+    }
+    // [F proto] -> [F]
+    let _ = c.emit(Op.Pop)
+    if inner != NONE {
+        let _ = c.emit(Op.Dup)
+        c.emit_init_name(inner)
+    }
+    let _ = c.emit(Op.FinishClass)
+    c.exit_scope_runtime()
+    c.scopes.truncate(c.scopes.len() - 1)
+}
+
+// ---------------------------------------------------------------- runtime
+
+/// Home object of the function running in frame `fi` (Undef when none).
+pub fn Vm.frame_home(vm: Vm, fi: u64) -> Value {
+    let .Obj(f) = vm.frames[fi].func else { return .Undef }
+    match vm.objs[f.to_u64()].kind {
+        .Closure { home, .. } => home,
+        _ => .Undef,
+    }
+}
+
+pub fn Vm.set_home(mut vm: Vm, f: Value, home: Value) {
+    let .Obj(fo) = f else { return }
+    let k = std.mem.replace(mut vm.objs[fo.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Closure { proto, env, this_val, new_target, fields, is_class_ctor, derived, .. } => {
+            vm.objs[fo.to_u64()].kind = Kind.Closure { proto, env, this_val, new_target, home, fields, is_class_ctor, derived }
+        },
+        other => { vm.objs[fo.to_u64()].kind = other },
+    }
+}
+
+priv fn Vm.closure_fields(vm: Vm, f: u32) -> Value {
+    match vm.objs[f.to_u64()].kind {
+        .Closure { fields, .. } => fields,
+        _ => .Undef,
+    }
+}
+
+priv fn Vm.set_closure_fields(mut vm: Vm, f: u32, v: Value) {
+    let k = std.mem.replace(mut vm.objs[f.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Closure { proto, env, this_val, new_target, home, is_class_ctor, derived, .. } => {
+            vm.objs[f.to_u64()].kind = Kind.Closure { proto, env, this_val, new_target, home, fields: v, is_class_ctor, derived }
+        },
+        other => { vm.objs[f.to_u64()].kind = other },
+    }
+}
+
+pub fn Vm.is_private_key(vm: Vm, k: PropKey) -> bool {
+    match k {
+        .Sym(s) => vm.syms[s.to_u64()].is_private,
+        _ => false,
+    }
+}
+
+/// New private name symbol with description "#name".
+pub fn Vm.new_private_name(mut vm: Vm, a: u32) -> Value {
+    let u: Vec<u16> = [35]
+    for x in vm.strs[a.to_u64()].units { u.push(x) }
+    let d = vm.new_str(move u)
+    vm.syms.push(Sym { desc: d, registered: NONE, is_private: true })
+    .Sym((vm.syms.len() - 1).to_u32())
+}
+
+/// SetFunctionName for class elements (private names use their description without brackets).
+pub fn Vm.class_fn_name(mut vm: Vm, f: Value, k: PropKey, prefix: u8) {
+    let .Obj(fo) = f else { return }
+    if k is .Sym(s) {
+        if vm.syms[s.to_u64()].is_private {
+            let units: Vec<u16> = []
+            if prefix == 1 { for ch in utf16_of("get ") { units.push(ch) } }
+            if prefix == 2 { for ch in utf16_of("set ") { units.push(ch) } }
+            let d = vm.syms[s.to_u64()].desc
+            if d is .Str(ds) { for ch in vm.strs[ds.to_u64()].units { units.push(ch) } }
+            let nv = vm.new_str(move units)
+            vm.put(fo, .Atom(A_NAME), nv, F_CONFIGURABLE)
+            return
+        }
+    }
+    vm.set_function_name(fo, k, prefix)
+}
+
+/// MakeClass: [super?] -> [F proto]
+pub fn Vm.make_class(mut vm: Vm, p: u32, has_super: bool) needs { Io } fails { Throw } {
+    let proto_parent = vm.proto_of(I_OBJECT_PROTO)
+    let ctor_parent = vm.proto_of(I_FUNCTION_PROTO)
+    if has_super {
+        let sc = vm.stack[vm.stack.len() - 1]
+        if sc is .Null {
+            proto_parent = .Null
+        } else {
+            if !vm.is_constructor(sc) { fail vm.throw_type("Class extends value ${vm.describe(sc)} is not a constructor or null") }
+            let .Obj(so) = sc else { fail vm.throw_type("Class extends value is not a constructor") }
+            let pp = vm.get(so, .Atom(A_PROTOTYPE))?
+            if !(pp is .Obj(_) | .Null) { fail vm.throw_type("Class extends value does not have valid prototype property ${vm.describe(pp)}") }
+            proto_parent = pp
+            ctor_parent = sc
+        }
+        vm.stack.truncate(vm.stack.len() - 1)
+    }
+    let proto = vm.alloc(Kind.Ordinary, proto_parent, CLASS_OBJECT)
+    vm.stack.push(.Obj(proto))
+    let f = vm.make_closure(p)
+    let k = std.mem.replace(mut vm.objs[f.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Closure { proto: fp, env, this_val, new_target, fields, .. } => {
+            vm.objs[f.to_u64()].kind = Kind.Closure { proto: fp, env, this_val, new_target, home: .Obj(proto), fields, is_class_ctor: true, derived: has_super }
+        },
+        other => { vm.objs[f.to_u64()].kind = other },
+    }
+    vm.objs[f.to_u64()].proto = ctor_parent
+    vm.push_prop(f, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(proto), setter: .Undef, flags: 0 })
+    vm.push_prop(proto, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(f), setter: .Undef, flags: F_HIDDEN })
+    let n = vm.stack.len()
+    vm.stack[n - 1] = .Obj(f)
+    vm.stack.push(.Obj(proto))
+}
+
+priv fn Vm.rec_set(mut vm: Vm, a: u32, i: u64, v: Value) {
+    let k = std.mem.replace(mut vm.objs[a.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Array { elems, len, len_writable } => {
+            let e = elems
+            e[i] = v
+            vm.objs[a.to_u64()].kind = Kind.Array { elems: e, len, len_writable }
+        },
+        other => { vm.objs[a.to_u64()].kind = other },
+    }
+}
+
+/// Appends a record to F's element list.
+priv fn Vm.add_class_record(mut vm: Vm, f: u32, code: u32, key: Value, fnv: Value, extra: Value) {
+    let fields = vm.closure_fields(f)
+    let arr = match fields {
+        .Obj(a) => a,
+        _ => {
+            let a = vm.alloc(Kind.Array { elems: [], len: 0, len_writable: true }, .Null, CLASS_ARRAY)
+            vm.set_closure_fields(f, .Obj(a))
+            a
+        },
+    }
+    vm.array_push(arr, .Num(code.to_f64()))
+    vm.array_push(arr, key)
+    vm.array_push(arr, fnv)
+    vm.array_push(arr, extra)
+}
+
+/// ClassElem: [F proto key fn] -> [F proto]
+pub fn Vm.class_elem(mut vm: Vm, kind: u8, is_static: bool, flag: bool) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let fnv = vm.stack[n - 1]
+    let keyv = vm.stack[n - 2]
+    let protov = vm.stack[n - 3]
+    let fv = vm.stack[n - 4]
+    let .Obj(f) = fv else { fail vm.throw_type("bad class") }
+    let target = if is_static { fv } else { protov }
+    let .Obj(to) = target else { fail vm.throw_type("bad class") }
+    let stat: u32 = if is_static { CE_REC_STATIC } else { 0 }
+    if kind == CE_STATIC_BLOCK {
+        vm.set_home(fnv, fv)
+        vm.add_class_record(f, CE_REC_BLOCK + CE_REC_STATIC, .Undef, fnv, .Undef)
+        vm.stack.truncate(n - 2)
+        return
+    }
+    let key = vm.to_property_key(keyv)?
+    let is_priv = vm.is_private_key(key)
+    if !(fnv is .Undef) { vm.set_home(fnv, target) }
+    if kind == CE_FIELD {
+        vm.add_class_record(f, CE_REC_FIELD + stat, keyv, fnv, .Bool(flag))
+        vm.stack.truncate(n - 2)
+        return
+    }
+    let prefix: u8 = if kind == CE_GETTER { 1 } else if kind == CE_SETTER { 2 } else { 0 }
+    if flag { vm.class_fn_name(fnv, key, prefix) }
+    if is_priv {
+        if kind == CE_METHOD {
+            vm.add_class_record(f, CE_REC_PMETHOD + stat, keyv, fnv, .Undef)
+        } else {
+            // pair with an existing accessor record for the same name
+            let merged = false
+            if vm.closure_fields(f) is .Obj(arr) {
+                let len = vm.array_len(arr).to_u64()
+                let i: u64 = 0
+                while i + 3 < len {
+                    let code = vm.dense_get(arr, i)
+                    let rk = vm.dense_get(arr, i + 1)
+                    if code is .Num(cv) {
+                        if cv == (CE_REC_PACCESSOR + stat).to_f64() && vm.strict_equals(rk, keyv) {
+                            if kind == CE_GETTER { vm.rec_set(arr, i + 2, fnv) } else { vm.rec_set(arr, i + 3, fnv) }
+                            merged = true
+                        }
+                    }
+                    i += 4
+                }
+            }
+            if !merged {
+                if kind == CE_GETTER {
+                    vm.add_class_record(f, CE_REC_PACCESSOR + stat, keyv, fnv, .Undef)
+                } else {
+                    vm.add_class_record(f, CE_REC_PACCESSOR + stat, keyv, .Undef, fnv)
+                }
+            }
+        }
+        vm.stack.truncate(n - 2)
+        return
+    }
+    let d = if kind == CE_METHOD {
+        data_desc(fnv, F_HIDDEN)
+    } else if kind == CE_GETTER {
+        Desc { get: fnv, has_get: true, enumerable: false, has_enumerable: true, configurable: true, has_configurable: true }
+    } else {
+        Desc { set: fnv, has_set: true, enumerable: false, has_enumerable: true, configurable: true, has_configurable: true }
+    }
+    if !vm.define_own(to, key, d)? {
+        fail vm.throw_type("Cannot redefine property: ${vm.key_display(key)}")
+    }
+    vm.stack.truncate(n - 2)
+}
+
+/// Adds a private method/accessor record's property to `o`.
+priv fn Vm.add_private_method(mut vm: Vm, o: u32, code: u32, keyv: Value, fnv: Value, extra: Value) needs { Io } fails { Throw } {
+    let key = vm.to_property_key(keyv)?
+    if vm.find_prop(o, key) != NONE { fail vm.throw_type("Cannot initialize private methods of class twice on the same object") }
+    if code == CE_REC_PMETHOD {
+        vm.push_prop(o, Prop { key, value: fnv, setter: .Undef, flags: 0 })
+    } else {
+        vm.push_prop(o, Prop { key, value: fnv, setter: extra, flags: F_ACCESSOR })
+    }
+}
+
+/// Runs a field record on `o`.
+priv fn Vm.run_field(mut vm: Vm, o: u32, keyv: Value, fnv: Value, anon: Value) needs { Io } fails { Throw } {
+    let key = vm.to_property_key(keyv)?
+    let v = Value.Undef
+    if !(fnv is .Undef) {
+        v = vm.call(fnv, .Obj(o), [])?
+        if anon is .Bool(true) { vm.class_fn_name(v, key, 0) }
+    }
+    if vm.is_private_key(key) {
+        if vm.find_prop(o, key) != NONE { fail vm.throw_type("Cannot initialize ${vm.private_desc(key)} twice on the same object") }
+        vm.push_prop(o, Prop { key, value: v, setter: .Undef, flags: F_WRITABLE })
+    } else {
+        vm.create_data_prop_or_throw(o, key, v)?
+    }
+}
+
+priv fn Vm.private_desc(mut vm: Vm, key: PropKey) -> str {
+    if key is .Sym(s) {
+        let d = vm.syms[s.to_u64()].desc
+        if d is .Str(ds) { return vm.str_to_utf8(ds) }
+    }
+    "private member"
+}
+
+/// InitializeInstanceElements(o, F).
+pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) needs { Io } fails { Throw } {
+    let .Obj(f) = fv else { return }
+    let .Obj(o) = ov else { return }
+    let .Obj(arr) = vm.closure_fields(f) else { return }
+    let recs: Vec<Value> = []
+    let len = vm.array_len(arr).to_u64()
+    for i in 0..len { recs.push(vm.dense_get(arr, i)) }
+    let i: u64 = 0
+    while i + 3 < recs.len() {
+        if recs[i] is .Num(cv) {
+            let code = cv.to_u32()
+            if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR {
+                vm.add_private_method(o, code, recs[i + 1], recs[i + 2], recs[i + 3])?
+            }
+        }
+        i += 4
+    }
+    i = 0
+    while i + 3 < recs.len() {
+        if recs[i] is .Num(cv) {
+            if cv.to_u32() == CE_REC_FIELD { vm.run_field(o, recs[i + 1], recs[i + 2], recs[i + 3])? }
+        }
+        i += 4
+    }
+}
+
+/// FinishClass: [F] -> [F]. Installs static private methods, keeps instance records on F, then
+/// runs static fields and blocks in order.
+pub fn Vm.finish_class(mut vm: Vm) needs { Io } fails { Throw } {
+    let fv = vm.stack[vm.stack.len() - 1]
+    let .Obj(f) = fv else { return }
+    let .Obj(arr) = vm.closure_fields(f) else { return }
+    let recs: Vec<Value> = []
+    let len = vm.array_len(arr).to_u64()
+    for i in 0..len { recs.push(vm.dense_get(arr, i)) }
+    let inst: Vec<Value> = []
+    let stat: Vec<Value> = []
+    let i: u64 = 0
+    while i + 3 < recs.len() {
+        let code: u32 = if recs[i] is .Num(cv) { cv.to_u32() } else { 0 }
+        if code >= CE_REC_STATIC {
+            for j in 0..4 { stat.push(recs[i + j]) }
+        } else {
+            for j in 0..4 { inst.push(recs[i + j]) }
+        }
+        i += 4
+    }
+    if inst.len() > 0 {
+        let a = vm.alloc(Kind.Array { elems: [], len: 0, len_writable: true }, .Null, CLASS_ARRAY)
+        for v in inst { vm.array_push(a, v) }
+        vm.set_closure_fields(f, .Obj(a))
+    } else {
+        vm.set_closure_fields(f, .Undef)
+    }
+    if stat.len() == 0 { return }
+    // keep the static records alive while running user code
+    let hold = vm.alloc(Kind.Array { elems: [], len: 0, len_writable: true }, .Null, CLASS_ARRAY)
+    for v in stat { vm.array_push(hold, v) }
+    let hmark = vm.handles.len()
+    vm.handles.push(.Obj(hold))
+    i = 0
+    while i + 3 < stat.len() {
+        let code: u32 = if stat[i] is .Num(cv) { cv.to_u32() - CE_REC_STATIC } else { 0 }
+        if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR {
+            vm.add_private_method(f, code, stat[i + 1], stat[i + 2], stat[i + 3])?
+        }
+        i += 4
+    }
+    i = 0
+    while i + 3 < stat.len() {
+        let code: u32 = if stat[i] is .Num(cv) { cv.to_u32() - CE_REC_STATIC } else { 0 }
+        if code == CE_REC_FIELD {
+            vm.run_field(f, stat[i + 1], stat[i + 2], stat[i + 3])?
+        } else if code == CE_REC_BLOCK {
+            let _ = vm.call(stat[i + 2], fv, [])?
+        }
+        i += 4
+    }
+    vm.handles.truncate(hmark)
+}
+
+priv fn Vm.private_find(mut vm: Vm, ov: Value, sv: Value, what: str) -> (u32, u32) needs { Io } fails { Throw } {
+    let .Sym(s) = sv else { fail vm.throw_type("bad private name") }
+    let key = PropKey.Sym(s)
+    let .Obj(o) = ov else {
+        fail vm.throw_type("Cannot $what private member ${vm.private_desc(key)} from an object whose class did not declare it")
+    }
+    let pi = vm.find_prop(o, key)
+    if pi == NONE {
+        fail vm.throw_type("Cannot $what private member ${vm.private_desc(key)} from an object whose class did not declare it")
+    }
+    (o, pi)
+}
+
+/// PrivateGet: [o sym] -> [v]
+pub fn Vm.private_get(mut vm: Vm) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let sv = vm.stack[n - 1]
+    let ov = vm.stack[n - 2]
+    let (o, pi) = vm.private_find(ov, sv, "read")?
+    let p = vm.objs[o.to_u64()].props[pi.to_u64()]
+    let v = if p.flags & F_ACCESSOR != 0 {
+        if p.value is .Undef { fail vm.throw_type("'${vm.private_desc(p.key)}' was defined without a getter") }
+        vm.call(p.value, ov, [])?
+    } else { p.value }
+    vm.stack.truncate(n - 2)
+    vm.stack.push(v)
+}
+
+/// PrivateSet: [o sym v] -> [v]
+pub fn Vm.private_set(mut vm: Vm) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let v = vm.stack[n - 1]
+    let sv = vm.stack[n - 2]
+    let ov = vm.stack[n - 3]
+    let (o, pi) = vm.private_find(ov, sv, "write")?
+    let p = vm.objs[o.to_u64()].props[pi.to_u64()]
+    if p.flags & F_ACCESSOR != 0 {
+        if p.setter is .Undef { fail vm.throw_type("'${vm.private_desc(p.key)}' was defined without a setter") }
+        let _ = vm.call(p.setter, ov, [v])?
+    } else if p.flags & F_WRITABLE == 0 {
+        fail vm.throw_type("Private method '${vm.private_desc(p.key)}' is not writable")
+    } else {
+        vm.objs[o.to_u64()].props[pi.to_u64()].value = v
+    }
+    vm.stack.truncate(n - 3)
+    vm.stack.push(v)
+}
+
+/// PrivateIn: [o sym] -> [bool]
+pub fn Vm.private_in(mut vm: Vm) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let sv = vm.stack[n - 1]
+    let ov = vm.stack[n - 2]
+    let .Obj(o) = ov else { fail vm.throw_type("Cannot use 'in' operator to search for a private field in ${vm.describe(ov)}") }
+    let .Sym(s) = sv else { fail vm.throw_type("bad private name") }
+    let r = vm.find_prop(o, .Sym(s)) != NONE
+    vm.stack.truncate(n - 2)
+    vm.stack.push(.Bool(r))
+}
+
+/// GetSuper: [this key] -> [v]
+pub fn Vm.super_get(mut vm: Vm, fi: u64) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let keyv = vm.stack[n - 1]
+    let this = vm.stack[n - 2]
+    let base = vm.super_base(fi)?
+    let key = vm.to_property_key(keyv)?
+    let .Obj(b) = base else { fail vm.throw_type("Cannot read properties of null (reading '${vm.key_display(key)}')") }
+    let v = vm.get_with(b, key, this)?
+    vm.stack.truncate(n - 2)
+    vm.stack.push(v)
+}
+
+/// SetSuper: [this key v] -> [v]
+pub fn Vm.super_set(mut vm: Vm, fi: u64, strict: bool) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let v = vm.stack[n - 1]
+    let keyv = vm.stack[n - 2]
+    let this = vm.stack[n - 3]
+    let base = vm.super_base(fi)?
+    let key = vm.to_property_key(keyv)?
+    let .Obj(b) = base else { fail vm.throw_type("Cannot set properties of null (setting '${vm.key_display(key)}')") }
+    let ok = vm.set_with(b, key, v, this)?
+    if !ok && strict { fail vm.throw_type("Cannot assign to read only property '${vm.key_display(key)}' of object") }
+    vm.stack.truncate(n - 3)
+    vm.stack.push(v)
+}
+
+/// GetSuperBase: the home object's prototype.
+priv fn Vm.super_base(mut vm: Vm, fi: u64) -> Value needs { Io } fails { Throw } {
+    let home = vm.frame_home(fi)
+    let .Obj(h) = home else { fail vm.throw_syntax("'super' keyword unexpected here") }
+    vm.get_proto_of(h)?
+}
+
+/// [[GetPrototypeOf]] (proxy-aware).
+pub fn Vm.get_proto_of(mut vm: Vm, o: u32) -> Value needs { Io } fails { Throw } {
+    if vm.objs[o.to_u64()].kind is .Proxy { .. } {
+        let r = vm.proxy_get_proto(o)?
+        return r
+    }
+    vm.objs[o.to_u64()].proto
+}
