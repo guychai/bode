@@ -1,0 +1,571 @@
+/// The Iterator global, iterator helpers, %WrapForValidIteratorPrototype% and
+/// %IteratorHelperPrototype%.
+///
+/// Helpers are native state machines (Kind.IterHelper) rather than generators. The helper and
+/// wrapper prototypes live in the `data` slot of the natives that create them.
+namespace bode
+
+pub const IH_WRAP: u8 = 0
+pub const IH_MAP: u8 = 1
+pub const IH_FILTER: u8 = 2
+pub const IH_TAKE: u8 = 3
+pub const IH_DROP: u8 = 4
+pub const IH_FLATMAP: u8 = 5
+pub const IH_CHUNKS: u8 = 6
+pub const IH_WINDOWS: u8 = 7
+
+pub const IHS_START: u8 = 0
+pub const IHS_YIELD: u8 = 1
+pub const IHS_RUNNING: u8 = 2
+pub const IHS_DONE: u8 = 3
+
+pub fn Vm.install_iterator(mut vm: Vm) {
+    let ip = vm.intr[I_ITERATOR_PROTO]
+    let c = vm.native_fn("Iterator", 0, N_ITER + 0, true)
+    vm.put(c, .Atom(A_PROTOTYPE), .Obj(ip), 0)
+    let g = vm.global
+    vm.def_value(g, "Iterator", .Obj(c), F_HIDDEN)
+    // %WrapForValidIteratorPrototype%
+    let wp = vm.alloc(Kind.Ordinary, .Obj(ip), CLASS_OBJECT)
+    let _ = vm.def_method(wp, "next", 0, N_ITER + 40)
+    let _ = vm.def_method(wp, "return", 0, N_ITER + 41)
+    let from = vm.def_method(c, "from", 1, N_ITER + 1)
+    vm.set_native_data(from, .Obj(wp))
+    // %IteratorHelperPrototype%
+    let hp = vm.alloc(Kind.Ordinary, .Obj(ip), CLASS_OBJECT)
+    let _ = vm.def_method(hp, "next", 0, N_ITER + 50)
+    let _ = vm.def_method(hp, "return", 0, N_ITER + 51)
+    vm.put(hp, .Sym(SYM_TO_STRING_TAG), vm.str_value("Iterator Helper"), F_CONFIGURABLE)
+    let lazy: Vec<str> = ["map", "filter", "take", "drop", "flatMap"]
+    for i in 0..lazy.len() {
+        let f = vm.def_method(ip, lazy[i], 1, N_ITER + 10 + i.to_u32())
+        vm.set_native_data(f, .Obj(hp))
+    }
+    let cf = vm.def_method(ip, "chunks", 1, N_ITER + 21)
+    vm.set_native_data(cf, .Obj(hp))
+    let wf = vm.def_method(ip, "windows", 1, N_ITER + 22)
+    vm.set_native_data(wf, .Obj(hp))
+    let _ = vm.def_method(ip, "includes", 1, N_ITER + 23)
+    let _ = vm.def_method(ip, "join", 1, N_ITER + 24)
+    let _ = vm.def_method(ip, "reduce", 1, N_ITER + 15)
+    let _ = vm.def_method(ip, "toArray", 0, N_ITER + 16)
+    let _ = vm.def_method(ip, "forEach", 1, N_ITER + 17)
+    let _ = vm.def_method(ip, "some", 1, N_ITER + 18)
+    let _ = vm.def_method(ip, "every", 1, N_ITER + 19)
+    let _ = vm.def_method(ip, "find", 1, N_ITER + 20)
+    // Symbol.toStringTag and constructor are accessors that ignore the prototype itself.
+    let tg = vm.native_fn("get [Symbol.toStringTag]", 0, N_ITER + 30, false)
+    let ts = vm.native_fn("set [Symbol.toStringTag]", 1, N_ITER + 31, false)
+    vm.put_accessor(ip, .Sym(SYM_TO_STRING_TAG), .Obj(tg), .Obj(ts), F_CONFIGURABLE)
+    let cg = vm.native_fn("get constructor", 0, N_ITER + 32, false)
+    vm.set_native_data(cg, .Obj(c))
+    let cs = vm.native_fn("set constructor", 1, N_ITER + 33, false)
+    vm.put_accessor(ip, .Atom(A_CONSTRUCTOR), .Obj(cg), .Obj(cs), F_CONFIGURABLE)
+}
+
+/// IteratorClose for a throw completion: calls `return` and ignores its errors, keeping the
+/// pending exception. Always fails with Throw.
+pub fn Vm.iter_close_throw(mut vm: Vm, it: Value) -> Throw needs { Io } {
+    let ex = vm.exc
+    let r = try {
+        let ret = vm.get_v(it, .Atom(A_RETURN))?
+        if !ret.is_nullish() { let _ = vm.call(ret, it, [])? }
+    }
+    let _ = r
+    vm.exc = ex
+    Throw {}
+}
+
+/// IteratorStep: the result object, or Empty when done.
+priv fn Vm.iter_step_result(mut vm: Vm, it: Value, next: Value) -> Value needs { Io } fails { Throw } {
+    let r = vm.call(next, it, [])?
+    let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
+    let done = vm.get(ro, .Atom(A_DONE))?
+    if vm.to_boolean(done) { return .Empty }
+    r
+}
+
+/// GetIteratorFlattenable(obj, primitive handling)
+pub fn Vm.get_iterator_flattenable(mut vm: Vm, o: Value, allow_strings: bool) -> (Value, Value) needs { Io } fails { Throw } {
+    if !(o is .Obj(_)) {
+        if !(allow_strings && o is .Str(_)) { fail vm.throw_type("${vm.describe(o)} is not an object") }
+    }
+    let m = vm.get_v(o, .Sym(SYM_ITERATOR))?
+    let it = if m.is_nullish() { o } else {
+        if !vm.is_callable(m) { fail vm.throw_type("Symbol.iterator is not a function") }
+        vm.call(m, o, [])?
+    }
+    if !(it is .Obj(_)) { fail vm.throw_type("${vm.describe(it)} is not an object") }
+    vm.handles.push(it)
+    let next = vm.get_v(it, .Atom(A_NEXT))?
+    (it, next)
+}
+
+priv fn Vm.this_helper(mut vm: Vm, this: Value, wrap: bool) -> u32 needs { Io } fails { Throw } {
+    if this is .Obj(o) {
+        if vm.objs[o.to_u64()].kind is .IterHelper { kind, .. } {
+            if (kind == IH_WRAP) == wrap { return o }
+        }
+    }
+    fail vm.throw_type("Method called on incompatible receiver ${vm.describe(this)}")
+}
+
+priv fn Vm.helper_val(vm: Vm, o: u32, i: u64) -> Value {
+    match vm.objs[o.to_u64()].kind { .IterHelper { vals, .. } => vals[i], _ => .Undef }
+}
+
+priv fn Vm.helper_set(mut vm: Vm, o: u32, i: u64, v: Value) {
+    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .IterHelper { kind, state, count, limit, vals } => {
+            let vs = vals
+            vs[i] = v
+            vm.objs[o.to_u64()].kind = Kind.IterHelper { kind, state, count, limit, vals: vs }
+        },
+        other => { vm.objs[o.to_u64()].kind = other },
+    }
+}
+
+priv fn Vm.helper_state(vm: Vm, o: u32) -> u8 {
+    match vm.objs[o.to_u64()].kind { .IterHelper { state, .. } => state, _ => IHS_DONE }
+}
+
+priv fn Vm.helper_set_state(mut vm: Vm, o: u32, s: u8) {
+    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .IterHelper { kind, count, limit, vals, .. } => {
+            vm.objs[o.to_u64()].kind = Kind.IterHelper { kind, state: s, count, limit, vals }
+        },
+        other => { vm.objs[o.to_u64()].kind = other },
+    }
+}
+
+priv fn Vm.helper_nums(vm: Vm, o: u32) -> (f64, f64) {
+    match vm.objs[o.to_u64()].kind { .IterHelper { count, limit, .. } => (count, limit), _ => (0.0, 0.0) }
+}
+
+priv fn Vm.helper_set_nums(mut vm: Vm, o: u32, c: f64, l: f64) {
+    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .IterHelper { kind, state, vals, .. } => {
+            vm.objs[o.to_u64()].kind = Kind.IterHelper { kind, state, count: c, limit: l, vals }
+        },
+        other => { vm.objs[o.to_u64()].kind = other },
+    }
+}
+
+/// One step of a helper's closure: the next value to yield, or Empty when it completes.
+priv fn Vm.helper_step(mut vm: Vm, o: u32) -> Value needs { Io } fails { Throw } {
+    let Kind.IterHelper { kind, .. } = vm.objs[o.to_u64()].kind else { return .Empty }
+    let it = vm.helper_val(o, 0)
+    let next = vm.helper_val(o, 1)
+    let f = vm.helper_val(o, 2)
+    loop {
+        let (count, limit) = vm.helper_nums(o)
+        match kind {
+            IH_MAP => {
+                let v = vm.iter_step(it, next)?
+                if v is .Empty { return .Empty }
+                let r = try vm.call(f, .Undef, [v, .Num(count)])
+                let .Ok(m) = r else { fail vm.iter_close_throw(it) }
+                vm.helper_set_nums(o, count + 1.0, limit)
+                return m
+            },
+            IH_FILTER => {
+                let v = vm.iter_step(it, next)?
+                if v is .Empty { return .Empty }
+                let r = try vm.call(f, .Undef, [v, .Num(count)])
+                let .Ok(sel) = r else { fail vm.iter_close_throw(it) }
+                vm.helper_set_nums(o, count + 1.0, limit)
+                if vm.to_boolean(sel) { return v }
+            },
+            IH_TAKE => {
+                if limit == 0.0 {
+                    vm.iter_close(it)?
+                    return .Empty
+                }
+                let nl = if limit == std.f64.INFINITY { limit } else { limit - 1.0 }
+                vm.helper_set_nums(o, count, nl)
+                let v = vm.iter_step(it, next)?
+                return v
+            },
+            IH_DROP => {
+                let rem = limit
+                while rem > 0.0 {
+                    if rem != std.f64.INFINITY { rem = rem - 1.0 }
+                    vm.helper_set_nums(o, count, rem)
+                    let r = vm.iter_step_result(it, next)?
+                    if r is .Empty { return .Empty }
+                }
+                let v = vm.iter_step(it, next)?
+                return v
+            },
+            IH_FLATMAP => {
+                let inner = vm.helper_val(o, 3)
+                if !(inner is .Undef) {
+                    let inext = vm.helper_val(o, 4)
+                    let r = try vm.iter_step(inner, inext)
+                    let .Ok(iv) = r else { fail vm.iter_close_throw(it) }
+                    if !(iv is .Empty) { return iv }
+                    vm.helper_set(o, 3, .Undef)
+                    vm.helper_set(o, 4, .Undef)
+                    continue
+                }
+                let v = vm.iter_step(it, next)?
+                if v is .Empty { return .Empty }
+                let r = try vm.call(f, .Undef, [v, .Num(count)])
+                let .Ok(mapped) = r else { fail vm.iter_close_throw(it) }
+                let r2 = try vm.get_iterator_flattenable(mapped, false)
+                let .Ok(pair) = r2 else { fail vm.iter_close_throw(it) }
+                let (ii, inx) = pair
+                vm.helper_set(o, 3, ii)
+                vm.helper_set(o, 4, inx)
+                vm.helper_set_nums(o, count + 1.0, limit)
+            },
+            IH_CHUNKS | IH_WINDOWS => {
+                if vm.helper_val(o, 4) is .Bool(_) { return .Empty }
+                let buf = vm.dense_values(vm.helper_val(o, 3))
+                let v = vm.iter_step(it, next)?
+                if v is .Empty {
+                    vm.helper_set(o, 4, .Bool(true))
+                    let n = buf.len().to_f64()
+                    if kind == IH_CHUNKS && n > 0.0 { return .Obj(vm.new_array(move buf)) }
+                    if kind == IH_WINDOWS && count == 1.0 && n > 0.0 && n < limit { return .Obj(vm.new_array(move buf)) }
+                    return .Empty
+                }
+                let nb: Vec<Value> = []
+                let start: u64 = if kind == IH_WINDOWS && buf.len().to_f64() == limit { 1 } else { 0 }
+                for i in start..buf.len() { nb.push(buf[i]) }
+                nb.push(v)
+                if nb.len().to_f64() == limit {
+                    let out = vm.new_array(nb.clone())
+                    let keep = if kind == IH_WINDOWS { Value.Obj(vm.new_array(move nb)) } else { Value.Undef }
+                    vm.helper_set(o, 3, keep)
+                    return .Obj(out)
+                }
+                let nbo = vm.new_array(move nb)
+                vm.helper_set(o, 3, .Obj(nbo))
+            },
+            _ => return .Empty,
+        }
+    }
+}
+
+/// %IteratorHelperPrototype%.next
+priv fn Vm.helper_next(mut vm: Vm, this: Value) -> Value needs { Io } fails { Throw } {
+    let o = vm.this_helper(this, false)?
+    let st = vm.helper_state(o)
+    if st == IHS_RUNNING { fail vm.throw_type("Generator is already running") }
+    if st == IHS_DONE { return vm.iter_result(.Undef, true) }
+    vm.helper_set_state(o, IHS_RUNNING)
+    let r = try vm.helper_step(o)
+    match r {
+        .Ok(v) => {
+            if v is .Empty {
+                vm.helper_set_state(o, IHS_DONE)
+                return vm.iter_result(.Undef, true)
+            }
+            vm.helper_set_state(o, IHS_YIELD)
+            vm.iter_result(v, false)
+        },
+        .Err(e) => {
+            vm.helper_set_state(o, IHS_DONE)
+            fail e
+        },
+    }
+}
+
+/// %IteratorHelperPrototype%.return
+priv fn Vm.helper_return(mut vm: Vm, this: Value) -> Value needs { Io } fails { Throw } {
+    let o = vm.this_helper(this, false)?
+    let st = vm.helper_state(o)
+    if st == IHS_RUNNING { fail vm.throw_type("Generator is already running") }
+    if st == IHS_DONE { return vm.iter_result(.Undef, true) }
+    let it = vm.helper_val(o, 0)
+    if st == IHS_START {
+        vm.helper_set_state(o, IHS_DONE)
+        vm.iter_close(it)?
+        return vm.iter_result(.Undef, true)
+    }
+    vm.helper_set_state(o, IHS_RUNNING)
+    let inner = vm.helper_val(o, 3)
+    let r = try {
+        if !(inner is .Undef) {
+            let ri = try vm.iter_close(inner)
+            if ri is .Err(_) { fail vm.iter_close_throw(it) }
+        }
+        vm.iter_close(it)?
+    }
+    vm.helper_set_state(o, IHS_DONE)
+    r?
+    vm.iter_result(.Undef, true)
+}
+
+/// Creates a helper object over `this` (already validated) with function `f`.
+priv fn Vm.make_helper(mut vm: Vm, fobj: u32, kind: u8, it: Value, f: Value, limit: f64) -> Value needs { Io } fails { Throw } {
+    let next = vm.get_v(it, .Atom(A_NEXT))?
+    vm.handles.push(next)
+    let proto = vm.native_data(fobj)
+    let o = vm.alloc(Kind.IterHelper { kind, state: IHS_START, count: 0.0, limit, vals: [it, next, f, .Undef, .Undef] }, proto, CLASS_OBJECT)
+    .Obj(o)
+}
+
+priv fn Vm.require_callable_or_close(mut vm: Vm, it: Value, f: Value, what: str) needs { Io } fails { Throw } {
+    if !vm.is_callable(f) {
+        let _ = vm.throw_type("${vm.describe(f)} is not a function ($what)")
+        fail vm.iter_close_throw(it)
+    }
+}
+
+/// Validates a take/drop limit (closing the iterator on failure).
+priv fn Vm.helper_limit(mut vm: Vm, it: Value, v: Value) -> f64 needs { Io } fails { Throw } {
+    let r = try vm.to_number(v)
+    let .Ok(n) = r else { fail vm.iter_close_throw(it) }
+    if std.f64.is_nan(n) {
+        let _ = vm.throw_range("${vm.describe(v)} must be a number")
+        fail vm.iter_close_throw(it)
+    }
+    let i = if std.f64.is_infinite(n) { n } else { std.f64.trunc(n) + 0.0 }
+    if i < 0.0 || (i > 9007199254740991.0 && i != std.f64.INFINITY) {
+        let _ = vm.throw_range("${vm.describe(v)} must be positive")
+        fail vm.iter_close_throw(it)
+    }
+    i
+}
+
+/// chunkSize / windowSize validation: an integral Number in 1..2^32-1 (no coercion).
+priv fn Vm.helper_size(mut vm: Vm, it: Value, v: Value) -> f64 needs { Io } fails { Throw } {
+    let .Num(n) = v else {
+        let _ = vm.throw_type("${vm.describe(v)} is not an integral number")
+        fail vm.iter_close_throw(it)
+    }
+    if !std.f64.is_finite(n) || std.f64.trunc(n) != n {
+        let _ = vm.throw_type("${vm.describe(v)} is not an integral number")
+        fail vm.iter_close_throw(it)
+    }
+    if n < 1.0 || n > 4294967295.0 {
+        let _ = vm.throw_range("${vm.describe(v)} is out of range")
+        fail vm.iter_close_throw(it)
+    }
+    n
+}
+
+priv fn Vm.dense_values(vm: Vm, a: Value) -> Vec<Value> {
+    let .Obj(o) = a else { return [] }
+    match vm.objs[o.to_u64()].kind { .Array { elems, .. } => elems.clone(), _ => [] }
+}
+
+priv fn Vm.require_object_this(mut vm: Vm, this: Value, name: str) needs { Io } fails { Throw } {
+    if !(this is .Obj(_)) { fail vm.throw_type("Iterator.prototype.$name called on non-object") }
+}
+
+pub fn Vm.native_iterator(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    match id - N_ITER {
+        0 => {
+            if nt is .Undef { fail vm.throw_type("Constructor Iterator requires 'new'") }
+            if nt is .Obj(nto) { if nto == f { fail vm.throw_type("Abstract class Iterator not directly constructable") } }
+            let p = vm.get_prototype_from_ctor(nt, I_ITERATOR_PROTO)?
+            .Obj(vm.alloc(Kind.Ordinary, p, CLASS_OBJECT))
+        },
+        1 => {
+            let (it, next) = vm.get_iterator_flattenable(a0, true)?
+            vm.handles.push(next)
+            // OrdinaryHasInstance(%Iterator%, it)
+            let ip = vm.intr[I_ITERATOR_PROTO]
+            let .Obj(io) = it else { return it }
+            let cur = vm.get_proto(io)?
+            loop {
+                let .Obj(c) = cur else { break }
+                if c == ip { return it }
+                cur = vm.get_proto(c)?
+            }
+            let proto = vm.native_data(f)
+            .Obj(vm.alloc(Kind.IterHelper { kind: IH_WRAP, state: IHS_YIELD, count: 0.0, limit: 0.0, vals: [it, next, .Undef, .Undef, .Undef] }, proto, CLASS_OBJECT))
+        },
+        10 | 11 | 14 => {
+            let name = if id - N_ITER == 10 { "map" } else if id - N_ITER == 11 { "filter" } else { "flatMap" }
+            vm.require_object_this(this, name)?
+            vm.require_callable_or_close(this, a0, name)?
+            let kind = if id - N_ITER == 10 { IH_MAP } else if id - N_ITER == 11 { IH_FILTER } else { IH_FLATMAP }
+            vm.make_helper(f, kind, this, a0, 0.0)?
+        },
+        12 | 13 => {
+            vm.require_object_this(this, if id - N_ITER == 12 { "take" } else { "drop" })?
+            let lim = vm.helper_limit(this, a0)?
+            vm.make_helper(f, if id - N_ITER == 12 { IH_TAKE } else { IH_DROP }, this, .Undef, lim)?
+        },
+        21 => {
+            vm.require_object_this(this, "chunks")?
+            let n = vm.helper_size(this, a0)?
+            vm.make_helper(f, IH_CHUNKS, this, .Undef, n)?
+        },
+        22 => {
+            vm.require_object_this(this, "windows")?
+            let n = vm.helper_size(this, a0)?
+            let u = vm.arg(base, argc, 1)
+            let partial = if u is .Undef { false } else {
+                let ok = u is .Str(_)
+                let us = if u is .Str(x) { vm.str_to_utf8(x) } else { "" }
+                if !ok || (us != "only-full" && us != "allow-partial") {
+                    let _ = vm.throw_type("undersized must be \"only-full\" or \"allow-partial\"")
+                    fail vm.iter_close_throw(this)
+                }
+                us == "allow-partial"
+            }
+            let h = vm.make_helper(f, IH_WINDOWS, this, .Undef, n)?
+            if partial { let .Obj(ho) = h else { return h }; vm.helper_set_nums(ho, 1.0, n) }
+            h
+        },
+        23 => {
+            vm.require_object_this(this, "includes")?
+            let sk = vm.arg(base, argc, 1)
+            let skip: f64 = 0.0
+            if !(sk is .Undef) {
+                let .Num(n) = sk else {
+                    let _ = vm.throw_type("skippedElements must be a number")
+                    fail vm.iter_close_throw(this)
+                }
+                if std.f64.is_nan(n) || (std.f64.is_finite(n) && std.f64.trunc(n) != n) {
+                    let _ = vm.throw_type("skippedElements must be an integer")
+                    fail vm.iter_close_throw(this)
+                }
+                if n < 0.0 || (n > 9007199254740991.0 && n != std.f64.INFINITY) {
+                    let _ = vm.throw_range("skippedElements is out of range")
+                    fail vm.iter_close_throw(this)
+                }
+                skip = n + 0.0
+            }
+            let next = vm.get_v(this, .Atom(A_NEXT))?
+            vm.handles.push(next)
+            loop {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty { return .Bool(false) }
+                if skip > 0.0 {
+                    if skip != std.f64.INFINITY { skip = skip - 1.0 }
+                    continue
+                }
+                if vm.same_value_zero(v, a0) { vm.iter_close(this)?; return .Bool(true) }
+            }
+        },
+        24 => {
+            vm.require_object_this(this, "join")?
+            let sep: Vec<u16> = utf16_of(",")
+            if !(a0 is .Undef) {
+                let r = try vm.to_string(a0)
+                let .Ok(ss) = r else { fail vm.iter_close_throw(this) }
+                sep = vm.units(ss)
+            }
+            let next = vm.get_v(this, .Atom(A_NEXT))?
+            vm.handles.push(next)
+            let out: Vec<u16> = []
+            let first = true
+            loop {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty { return vm.new_str(move out) }
+                if !first { for c in sep { out.push(c) } }
+                first = false
+                if !v.is_nullish() {
+                    let r = try vm.to_string(v)
+                    let .Ok(vs) = r else { fail vm.iter_close_throw(this) }
+                    for c in vm.strs[vs.to_u64()].units { out.push(c) }
+                }
+            }
+        },
+        15 => {
+            vm.require_object_this(this, "reduce")?
+            vm.require_callable_or_close(this, a0, "reduce")?
+            let next = vm.get_v(this, .Atom(A_NEXT))?
+            vm.handles.push(next)
+            let slot = vm.handles.len()
+            let acc = Value.Undef
+            let counter: f64 = 0.0
+            if argc < 2 {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty { fail vm.throw_type("Reduce of empty iterator with no initial value") }
+                acc = v
+                counter = 1.0
+            } else {
+                acc = vm.arg(base, argc, 1)
+            }
+            vm.handles.push(acc)
+            loop {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty { return acc }
+                let r = try vm.call(a0, .Undef, [acc, v, .Num(counter)])
+                let .Ok(nv) = r else { fail vm.iter_close_throw(this) }
+                acc = nv
+                vm.handles[slot] = acc
+                counter += 1.0
+            }
+        },
+        16 => {
+            vm.require_object_this(this, "toArray")?
+            let next = vm.get_v(this, .Atom(A_NEXT))?
+            vm.handles.push(next)
+            let a = vm.new_array([])
+            vm.handles.push(.Obj(a))
+            loop {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty { return .Obj(a) }
+                vm.array_push(a, v)
+            }
+        },
+        17 | 18 | 19 | 20 => {
+            let which = id - N_ITER
+            let name = match which { 17 => "forEach", 18 => "some", 19 => "every", _ => "find" }
+            vm.require_object_this(this, name)?
+            vm.require_callable_or_close(this, a0, name)?
+            let next = vm.get_v(this, .Atom(A_NEXT))?
+            vm.handles.push(next)
+            let counter: f64 = 0.0
+            loop {
+                let v = vm.iter_step(this, next)?
+                if v is .Empty {
+                    return match which { 19 => Value.Bool(true), 18 => Value.Bool(false), _ => Value.Undef }
+                }
+                let r = try vm.call(a0, .Undef, [v, .Num(counter)])
+                let .Ok(res) = r else { fail vm.iter_close_throw(this) }
+                let b = vm.to_boolean(res)
+                if which == 18 && b { vm.iter_close(this)?; return .Bool(true) }
+                if which == 19 && !b { vm.iter_close(this)?; return .Bool(false) }
+                if which == 20 && b { vm.iter_close(this)?; return v }
+                counter += 1.0
+            }
+        },
+        30 => vm.str_value("Iterator"),
+        31 | 33 => {
+            // SetterThatIgnoresPrototypeProperties
+            let .Obj(o) = this else { fail vm.throw_type("setter called on non-object") }
+            if o == vm.intr[I_ITERATOR_PROTO] { fail vm.throw_type("Cannot assign to read only property of Iterator.prototype") }
+            let k: PropKey = if id - N_ITER == 31 { .Sym(SYM_TO_STRING_TAG) } else { .Atom(A_CONSTRUCTOR) }
+            let d = vm.get_own_property(o, k)?
+            if d is .None {
+                vm.create_data_prop_or_throw(o, k, a0)?
+            } else {
+                if !vm.set_with(o, k, a0, this)? {
+                    fail vm.throw_type("Cannot assign to read only property '${vm.key_display(k)}'")
+                }
+            }
+            .Undef
+        },
+        32 => vm.native_data(f),
+        40 => {
+            let o = vm.this_helper(this, true)?
+            let it = vm.helper_val(o, 0)
+            let next = vm.helper_val(o, 1)
+            vm.call(next, it, [])?
+        },
+        41 => {
+            let o = vm.this_helper(this, true)?
+            let it = vm.helper_val(o, 0)
+            let ret = vm.get_v(it, .Atom(A_RETURN))?
+            if ret.is_nullish() { return vm.iter_result(.Undef, true) }
+            if !vm.is_callable(ret) { fail vm.throw_type("iterator.return is not a function") }
+            vm.call(ret, it, [])?
+        },
+        50 => vm.helper_next(this)?,
+        51 => vm.helper_return(this)?,
+        _ => fail vm.throw_type("unknown Iterator native"),
+    }
+}
