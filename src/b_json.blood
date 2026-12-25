@@ -52,13 +52,13 @@ priv fn JsonParser.at(p: JsonParser) -> str {
     for i in 0..std.num.min(p.pos, p.u.len()) {
         if p.u[i] == 10 || (p.u[i] == 13 && !(i + 1 < p.u.len() && p.u[i + 1] == 10)) { line += 1; col = 1 } else { col += 1 }
     }
-    "in JSON at position ${p.pos} (line $line column $col)"
+    "JSON at position ${p.pos} (line $line column $col)"
 }
 
 /// A syntax error described by `what`.
 priv fn Vm.json_expected(mut vm: Vm, p: JsonParser, what: str) -> Throw {
     let at = p.at()
-    vm.throw_syntax("$what $at")
+    vm.throw_syntax(if what.ends_with("after") { "$what $at" } else { "$what in $at" })
 }
 
 /// A token that cannot start a value.
@@ -68,8 +68,8 @@ priv fn Vm.json_err(mut vm: Vm, p: JsonParser) -> Throw {
     let c = p.u[p.pos]
     let whole = utf8_of(p.u.view_of())
     if whole == "undefined" || whole == "[object Object]" { return vm.throw_syntax("\"$whole\" is not valid JSON") }
-    if c == 34 { return vm.throw_syntax("Unexpected string ${p.at()}") }
-    if c >= 48 && c <= 57 || c == 45 { return vm.throw_syntax("Unexpected number ${p.at()}") }
+    if c == 34 { return vm.throw_syntax("Unexpected string in ${p.at()}") }
+    if c >= 48 && c <= 57 || c == 45 { return vm.throw_syntax("Unexpected number in ${p.at()}") }
     let end = p.pos + 1
     if c >= 0xD800 && c < 0xDC00 && end < n { end += 1 }
     let tok = utf8_of(p.u[p.pos..end])
@@ -84,7 +84,7 @@ pub fn Vm.json_parse_text(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } f
     p.ws()
     let v = vm.json_value(mut p, 0)?
     p.ws()
-    if p.pos != p.u.len() { fail vm.json_expected(p, "Unexpected non-whitespace character after JSON") }
+    if p.pos != p.u.len() { fail vm.json_expected(p, "Unexpected non-whitespace character after") }
     v
 }
 
@@ -157,6 +157,18 @@ priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser, depth: u32) -> Value needs 
     if c == 110 { if vm.json_lit(mut p, "null") { return .Null } else { fail vm.json_err(p) } }
     if c == 45 || (c >= 48 && c <= 57) {
         let start = p.pos
+        if c != 48 {
+            // whole numbers that are exact in a double at every step
+            let from = if c == 45 { start + 1 } else { start }
+            let end = from
+            let n: f64 = 0.0
+            while end < p.u.len() && p.u[end] >= 48 && p.u[end] <= 57 && end - from < 16 { n = n * 10.0 + (p.u[end] - 48).to_f64(); end += 1 }
+            let next: u16 = if end < p.u.len() { p.u[end] } else { 0 }
+            if end > from && end - from < 16 && p.u[from] != 48 && next != 46 && next != 101 && next != 69 {
+                p.pos = end
+                return .Num(if c == 45 { -n } else { n })
+            }
+        }
         if p.peek() == 45 { p.pos += 1 }
         let d = p.peek()
         if d == 48 {
@@ -195,7 +207,11 @@ priv fn hex16(c: u16) -> i32 {
 /// Reads a JSON string starting at the opening quote.
 priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { Io } fails { Throw } {
     p.pos += 1
-    let out: Vec<u16> = []
+    // most strings have no escapes: take them in one piece
+    let end = p.pos
+    while end < p.u.len() && p.u[end] != 34 && p.u[end] != 92 && p.u[end] >= 32 { end += 1 }
+    let out = p.u[p.pos..end].to_vec()
+    p.pos = end
     while true {
         if p.pos >= p.u.len() { fail vm.json_expected(p, "Unterminated string") }
         let c = p.u[p.pos]
@@ -215,10 +231,9 @@ priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { 
             114 => out.push(13),
             116 => out.push(9),
             117 => {
-                if p.pos + 4 > p.u.len() { fail vm.json_expected(p, "Bad Unicode escape") }
                 let v: i32 = 0
                 for k in 0..4u64 {
-                    let h = hex16(p.u[p.pos + k])
+                    let h = if p.pos + k < p.u.len() { hex16(p.u[p.pos + k]) } else { -1 }
                     if h < 0 { p.pos += k; fail vm.json_expected(p, "Bad Unicode escape") }
                     v = v * 16 + h
                 }
@@ -362,7 +377,7 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
     match value {
         .Null => { push_ascii(mut st.out, "null"); true },
         .Bool(b) => { push_ascii(mut st.out, if b { "true" } else { "false" }); true },
-        .Str(s) => { let u = vm.units(s); json_quote(mut st.out, u.view_of()); true },
+        .Str(s) => { json_quote(mut st.out, vm.chars(s)); true },
         .Num(n) => {
             if std.f64.is_finite(n) {
                 for c in number_to_units(n) { st.out.push(c) }
@@ -383,10 +398,22 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
     }
 }
 
+/// An ordinary object without array index keys, whose names are therefore just listed in order.
+priv fn Vm.has_only_names(vm: Vm, o: u32) -> bool {
+    let at = o.to_u64()
+    if !(vm.objs[at].kind is .Ordinary) || vm.objs[at].elems.len() > 0 { return false }
+    for p in vm.objs[at].props { if p.key is .Idx(_) { return false } }
+    true
+}
+
 priv fn Vm.json_ser_object(mut vm: Vm, mut st: JsonOut, o: u32) -> bool needs { Io } fails { Throw } {
     let stepback = st.indent.clone()
     for c in st.gap { st.indent.push(c) }
-    let keys: Vec<PropKey> = if st.has_list { st.list.clone() } else {
+    let keys: Vec<PropKey> = if st.has_list { st.list.clone() } else if vm.has_only_names(o) {
+        let ks: Vec<PropKey> = []
+        for p in vm.objs[o.to_u64()].props { if p.flags & F_ENUMERABLE != 0 && p.key is .Atom(_) { ks.push(p.key) } }
+        ks
+    } else {
         let ks: Vec<PropKey> = []
         let all = vm.own_property_keys(o)?
         for k in all {
@@ -407,7 +434,7 @@ priv fn Vm.json_ser_object(mut vm: Vm, mut st: JsonOut, o: u32) -> bool needs { 
             for c in st.indent { st.out.push(c) }
         }
         let kv = vm.key_to_value(k)
-        if kv is .Str(ks) { let u = vm.units(ks); json_quote(mut st.out, u.view_of()) }
+        if kv is .Str(ks) { json_quote(mut st.out, vm.chars(ks)) }
         st.out.push(58)
         if st.gap.len() > 0 { st.out.push(32) }
         if vm.json_ser_prop(mut st, o, k)? { any = true } else { st.out.truncate(mark) }
@@ -461,6 +488,14 @@ pub fn json_quote(mut out: Vec<u16>, u: [u16]) {
     let n = u.len()
     let i: u64 = 0
     while i < n {
+        // characters that stand for themselves go in one piece
+        let plain = i
+        while plain < n && u[plain] >= 32 && u[plain] != 34 && u[plain] != 92 && (u[plain] < 0xD800 || u[plain] > 0xDFFF) { plain += 1 }
+        if plain > i {
+            append_units(mut out, u[i..plain])
+            i = plain
+            if i >= n { break }
+        }
         let c = u[i]
         match c {
             8 => push_ascii(mut out, "\\b"),
