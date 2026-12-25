@@ -19,7 +19,6 @@ pub fn Vm.gc(mut vm: Vm) {
         work.push(f.func)
         work.push(f.this_val)
         work.push(f.new_target)
-        work.push(f.args_obj)
         work.push(f.gen)
         if f.env != NONE { work.push(.Obj(f.env)) }
     }
@@ -38,39 +37,40 @@ pub fn Vm.gc(mut vm: Vm) {
     vm.mod_mark_roots(mut work)
     vm.node_mark_roots(mut work)
     // mark
+    vm.weak_holders.clear()
     vm.mark_drain(mut work)
     // weak collections: ephemeron fixpoint, then clear entries whose keys died
-    let weak = vm.collect_weak_holders()
-    vm.mark_ephemerons(weak.view_of(), mut work)
-    vm.clear_dead_weak(weak.view_of())
+    vm.mark_ephemerons(mut work)
+    vm.clear_dead_weak()
     vm.mod_sweep()
     vm.free_dead_realms()
     // sweep objects
     let n = vm.objs.len()
     let live: u64 = 0
+    let extra: u64 = 0
     for i in 0..n {
         if vm.objs[i].mark {
             vm.objs[i].mark = false
             live += 1
+            extra += vm.objs[i].extra_bytes()
         } else if !(vm.objs[i].kind is .Free) {
-            if vm.objs[i].kind is .ArrayBuffer { slot, .. } { vm.buf_release(slot) }
-            vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], index: Map.new(), extensible: false, mark: false, class: 0 }
+            match vm.objs[i].kind {
+                .ArrayBuffer { slot, .. } => vm.buf_release(slot),
+                .MapData { slot, .. } => vm.map_release(slot),
+                .Generator { slot, .. } => vm.gen_release(slot),
+                _ => {},
+            }
+            vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], elems: [], index: [], shape: NO_SHAPE, extensible: false, mark: false, watched: false, class: 0 }
             vm.free_objs.push(i.to_u32())
         }
     }
-    // sweep strings (atoms are permanent)
-    let ns = vm.strs.len()
-    for i in 0..ns {
-        if vm.strs[i].mark {
-            vm.strs[i].mark = false
-        } else if !vm.strs[i].atom && !vm.strs[i].free {
-            vm.strs[i] = JsStr { units: [], mark: false, atom: false, free: true }
-            vm.free_strs.push(i.to_u32())
-        }
-    }
+    vm.sweep_strs()
     vm.bigint_sweep()
-    if vm.heap_limit > 0 && vm.heap_used() > vm.heap_limit { vm.heap_full = true }
+    if vm.heap_limit > 0 && vm.heap_used_with(extra) > vm.heap_limit { vm.heap_full = true }
     vm.allocs = 0
+    // object ids will be used again
+    vm.epoch = vm.epoch.wrapping_add(1)
+    vm.trim_shapes()
     // grow the threshold with the live heap so collection stays proportional
     let t = live * 2
     vm.gc_threshold = if t < 200000 { 200000 } else { t }
@@ -78,11 +78,30 @@ pub fn Vm.gc(mut vm: Vm) {
 
 /// Roughly the bytes that live objects and strings take (buffers are counted apart, as in V8).
 pub fn Vm.heap_used(vm: Vm) -> u64 {
-    let units: u64 = 0
-    for s in vm.strs { units += s.units.len() }
     let extra: u64 = 0
-    for o in vm.objs { extra += o.props.len() * 40; if o.kind is .Array { elems, .. } { extra += elems.len() * 16 } }
+    for o in vm.objs { extra += o.extra_bytes() }
+    vm.heap_used_with(extra)
+}
+
+@inline
+priv fn Obj.extra_bytes(o: Obj) -> u64 { o.props.len() * 40 + (if o.kind is .Array { .. } { o.elems.len() * 16 } else { 0 }) }
+
+priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
+    let units: u64 = 0
+    for s in vm.strs { units += s.own.len() }
+    for b in vm.str_bufs { units += b.units.len() }
     (vm.objs.len() - vm.free_objs.len()) * 160 + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra
+}
+
+/// Marks a string or number at once and queues an object not seen yet.
+@inline
+priv fn Vm.mark_value(mut vm: Vm, v: Value, mut work: Vec<Value>) {
+    match v {
+        .Obj(o) => { if !vm.objs[o.to_u64()].mark { work.push(v) } },
+        .Str(s) => { vm.strs[s.to_u64()].mark = true },
+        .BigInt(b) => vm.bigint_mark(b),
+        _ => {},
+    }
 }
 
 pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
@@ -95,13 +114,19 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
                 let oi = o.to_u64()
                 if vm.objs[oi].mark { continue }
                 vm.objs[oi].mark = true
-                work.push(vm.objs[oi].proto)
-                for p in vm.objs[oi].props {
-                    work.push(p.value)
-                    work.push(p.setter)
+                vm.mark_value(vm.objs[oi].proto, mut work)
+                for i in 0..vm.objs[oi].props.len() {
+                    let p = vm.objs[oi].props[i]
+                    vm.mark_value(p.value, mut work)
+                    if p.setter != NONE { work.push(.Obj(p.setter)) }
                     if p.key is .Atom(a) { vm.strs[a.to_u64()].mark = true }
                 }
-                vm.mark_kind(o, mut work)
+                for i in 0..vm.objs[oi].elems.len() { vm.mark_value(vm.objs[oi].elems[i], mut work) }
+                match vm.objs[oi].kind {
+                    .Ordinary | .Array { .. } => {},
+                    .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(o); vm.mark_kind(o, mut work) },
+                    _ => vm.mark_kind(o, mut work),
+                }
                 if vm.realms.len() > 1 {
                     let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm, .Native { realm, .. } => realm, .RealmRef { id } => id, _ => 0 }
                     if !vm.realms[r.to_u64()].live { vm.mark_realm(r, mut work) }
@@ -114,24 +139,17 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
 
 priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
     match vm.objs[o.to_u64()].kind {
-        .Array { elems, .. } => { for v in elems { work.push(v) } },
         .Closure { env, this_val, new_target, home, fields, .. } => {
             if env != NONE { work.push(.Obj(env)) }
             work.push(this_val)
-            work.push(new_target)
-            work.push(home)
-            work.push(fields)
+            for id in [new_target, home, fields] { if id != NONE { work.push(.Obj(id)) } }
         },
         .Native { data, .. } => work.push(data),
-        .Bound { target, this_val, args } => {
+        .Bound { target, this_val } => {
             work.push(.Obj(target))
             work.push(this_val)
-            for v in args { work.push(v) }
         },
-        .Env { slots, parent } => {
-            for v in slots { work.push(v) }
-            if parent != NONE { work.push(.Obj(parent)) }
-        },
+        .Env { parent } => { if parent != NONE { work.push(.Obj(parent)) } },
         .Primitive(v) => work.push(v),
         .Error(v) => work.push(v),
         .RegExp { source, flags, .. } => {
@@ -142,37 +160,32 @@ priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
             if obj != NONE { work.push(.Obj(obj)) }
             for k in keys { if k is .Atom(a) { work.push(.Str(a)) } }
         },
-        .MapData { keys, vals, weak, .. } => {
+        .MapData { slot, weak, .. } => {
             // weak maps: values are traced by mark_ephemerons once their keys are known live
             if !weak {
-                for v in keys { work.push(v) }
-                for v in vals { work.push(v) }
+                for v in vm.maps.data[slot.to_u64()].keys { work.push(v) }
+                for v in vm.maps.data[slot.to_u64()].vals { work.push(v) }
             }
         },
         .BuiltinIter { target, .. } => work.push(target),
-        .Promise { result, fulfill, reject, .. } => {
-            work.push(result)
-            for v in fulfill { work.push(v) }
-            for v in reject { work.push(v) }
-        },
+        .Promise { result, .. } => work.push(result),
         .Proxy { target, handler, .. } => { work.push(target); work.push(handler) },
-        .Generator { frame, stack, handlers, sent, data, queue, .. } => {
-            work.push(frame.func)
-            work.push(frame.this_val)
-            work.push(frame.new_target)
-            work.push(frame.args_obj)
-            if frame.env != NONE { work.push(.Obj(frame.env)) }
-            for v in stack { work.push(v) }
-            for h in handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
-            work.push(sent)
-            work.push(data)
-            for v in queue { work.push(v) }
+        .Generator { slot, .. } => {
+            let s = vm.gens.data[slot.to_u64()]
+            work.push(s.frame.func)
+            work.push(s.frame.this_val)
+            work.push(s.frame.new_target)
+            if s.frame.env != NONE { work.push(.Obj(s.frame.env)) }
+            for v in s.stack { work.push(v) }
+            for h in s.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
+            work.push(s.sent)
+            work.push(s.data)
+            for v in s.queue { work.push(v) }
         },
         .TypedArray { buffer, .. } => work.push(.Obj(buffer)),
         .DataView { buffer, .. } => work.push(.Obj(buffer)),
         .MappedArgs { env, .. } => work.push(.Obj(env)),
-        .IterHelper { vals, .. } => { for v in vals { work.push(v) } },
-        .ModuleNs { envs, .. } => { for e in envs { work.push(.Obj(e)) } },
+        .ModuleNs { cells, .. } => { for c in cells { work.push(.Obj(c.env)) } },
         .CtxGlobal { sandbox } => work.push(.Obj(sandbox)),
         .WeakRef(v) => { if !(v is .Obj(_)) { work.push(v) } },
         _ => {},

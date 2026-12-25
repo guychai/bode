@@ -25,7 +25,7 @@ pub fn Vm.take_rejection(mut vm: Vm, p: u32) -> Option<Value> {
     let Kind.Promise { state: 2, result, handled, .. } = vm.objs[p.to_u64()].kind else { return .None }
     let reason = result
     if !handled {
-        vm.objs[p.to_u64()].kind = Kind.Promise { state: 2, result: reason, fulfill: [], reject: [], handled: true }
+        vm.objs[p.to_u64()].kind = Kind.Promise { state: 2, result: reason, handled: true }
         if vm.node.on { let c = vm.node.context; vm.node.rejections.push((true, p, c)) }
     }
     .Some(reason)
@@ -33,7 +33,7 @@ pub fn Vm.take_rejection(mut vm: Vm, p: u32) -> Option<Value> {
 
 pub fn Vm.rec_new(mut vm: Vm, move elems: Vec<Value>) -> u32 {
     let len = elems.len().to_u32()
-    vm.alloc(Kind.Array { elems, len, len_writable: true }, .Null, CLASS_ARRAY)
+    vm.alloc_with(Kind.Array { len, len_writable: true }, .Null, CLASS_ARRAY, move elems)
 }
 
 pub fn Vm.rec_get(vm: Vm, r: u32, i: u64) -> Value {
@@ -53,7 +53,7 @@ pub fn Vm.is_promise(vm: Vm, v: Value) -> bool {
 }
 
 pub fn Vm.new_promise_with_proto(mut vm: Vm, proto: Value) -> u32 {
-    vm.alloc(Kind.Promise { state: 0, result: .Undef, fulfill: [], reject: [], handled: false }, proto, CLASS_OBJECT)
+    vm.alloc(Kind.Promise { state: 0, result: .Undef, handled: false }, proto, CLASS_OBJECT)
 }
 
 pub fn Vm.new_promise(mut vm: Vm) -> u32 {
@@ -148,20 +148,13 @@ pub fn Vm.reject_promise(mut vm: Vm, p: u32, r: Value) needs { Io } {
 
 /// FulfillPromise / RejectPromise: settles a pending promise and queues its reactions.
 pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
-    let k = std.mem.replace(mut vm.objs[p.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Promise { state, result, fulfill, reject, handled } => {
-            if state != 0 {
-                vm.objs[p.to_u64()].kind = Kind.Promise { state, result, fulfill, reject, handled }
-                return
-            }
-            vm.objs[p.to_u64()].kind = Kind.Promise { state: st, result: v, fulfill: [], reject: [], handled }
-            if st == 2 && !handled && vm.node.on { { let c = vm.node.context; vm.node.rejections.push((false, p, c)) } }
-            let list = if st == 1 { fulfill } else { reject }
-            for r in list { vm.push_job(Job { func: r, arg: v, arg2: .Undef, kind: JOB_REACTION }) }
-        },
-        other => { vm.objs[p.to_u64()].kind = other },
-    }
+    let .Promise { state, handled, .. } = vm.objs[p.to_u64()].kind else { return }
+    if state != 0 { return }
+    vm.objs[p.to_u64()].kind = Kind.Promise { state: st, result: v, handled }
+    if st == 2 && !handled && vm.node.on { { let c = vm.node.context; vm.node.rejections.push((false, p, c)) } }
+    let list = std.mem.take(mut vm.objs[p.to_u64()].elems)
+    let i: u64 = if st == 1 { 0 } else { 1 }
+    while i < list.len() { vm.push_job(Job { func: list[i], arg: v, arg2: .Undef, kind: JOB_REACTION }); i += 2 }
 }
 
 /// PerformPromiseThen(promise, onFulfilled, onRejected, capability). Returns the capability's
@@ -188,25 +181,25 @@ pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cr
     vm.add_reactions(p, fr, rr, cp)
 }
 
+/// A rejected promise gets its first handler. If its rejection was reported before, the place is kept in an error.
+priv fn Vm.note_handled(mut vm: Vm, p: u32) {
+    let n = vm.node.rejections.len()
+    let known = n > 64
+    if !known { for i in 0..n { if vm.node.rejections[i].1 == p { known = true; break } } }
+    let at = if known { Value.Undef } else { vm.make_error(I_ERROR_PROTO, "") }
+    vm.node.rejections.push((true, p, at))
+}
+
 priv fn Vm.add_reactions(mut vm: Vm, p: u32, fr: u32, rr: u32, cp: Value) -> Value {
-    let k = std.mem.replace(mut vm.objs[p.to_u64()].kind, Kind.Ordinary)
-    match move k {
-        .Promise { state, result, fulfill, reject, handled } => {
-            if state == 2 && !handled && vm.node.on { { let c = vm.node.context; vm.node.rejections.push((true, p, c)) } }
-            let fl = fulfill
-            let rl = reject
-            if state == 0 {
-                fl.push(.Obj(fr))
-                rl.push(.Obj(rr))
-            } else if state == 1 {
-                vm.push_job(Job { func: .Obj(fr), arg: result, arg2: .Undef, kind: JOB_REACTION })
-            } else {
-                vm.push_job(Job { func: .Obj(rr), arg: result, arg2: .Undef, kind: JOB_REACTION })
-            }
-            vm.objs[p.to_u64()].kind = Kind.Promise { state, result, fulfill: fl, reject: rl, handled: true }
-        },
-        other => { vm.objs[p.to_u64()].kind = other },
+    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return cp }
+    if state == 2 && !handled && vm.node.on { vm.note_handled(p) }
+    if state == 0 {
+        vm.objs[p.to_u64()].elems.push(.Obj(fr))
+        vm.objs[p.to_u64()].elems.push(.Obj(rr))
+    } else {
+        vm.push_job(Job { func: .Obj(if state == 1 { fr } else { rr }), arg: result, arg2: .Undef, kind: JOB_REACTION })
     }
+    vm.objs[p.to_u64()].kind = Kind.Promise { state, result, handled: true }
     cp
 }
 
@@ -688,7 +681,7 @@ pub fn Vm.install_promise(mut vm: Vm) {
     let ac = vm.def_ctor("AggregateError", 2, N_PROMISE + 90, ap)
     let g = vm.global
     let ec = vm.own_data(g, "Error")
-    if ec is .Obj(_) { vm.objs[ac.to_u64()].proto = ec }
+    if ec is .Obj(_) { vm.change_proto(ac, ec) }
     vm.def_value(ap, "name", vm.str_value("AggregateError"), F_HIDDEN)
     vm.def_value(ap, "message", .Str(A_EMPTY), F_HIDDEN)
 }

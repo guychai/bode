@@ -26,6 +26,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | Mark-sweep collector |
+| `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
+| `shape.blood` | Object shapes and inline caches |
+| `fuse.blood` | Fused instructions |
+| `names.blood` | Names used by each function, for capture analysis |
+| `defer.blood` | Library functions compiled at their first call |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
@@ -49,19 +54,45 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16 (`JsStr { units: Vec<u16> }`). **Atoms** are interned strings and never
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings and never
   freed, and they are usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
   first, so each constant equals its id. Use `vm.intern_str("x")` for others.
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
-- `Obj { kind, proto, props: Vec<Prop>, index (hash, built past 12 props), extensible, class }`.
+- `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
   `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`. For an accessor,
   `value` is the getter and `setter` is the setter.
-- `Kind` carries per-object state (Array dense `elems`+`len`, Closure, Native{id}, Bound, Env,
+- `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
-  Arrays keep dense elements in `elems`. Sparse elements, or elements with non-default flags,
+  Arrays keep dense elements in `Obj.elems`, environments their slots. Sparse elements, or elements with non-default flags,
   go in `props`.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
+
+## What makes it fast
+
+`node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
+several runs, taking turns). Measure before and after a change to anything below.
+
+- **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
+  `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
+  leaves everything else to `exec_op`. An instruction handled in both places has its full meaning in
+  `exec_op`; `exec` may only take a case where the result is the same. `Op` must stay at 16 bytes.
+- **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
+  of it. The others stay in place, so jump targets and positions keep their meaning.
+- **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
+  of the object's shape. Whoever changes `props`, `proto` or `extensible` has to use `push_prop`,
+  `remove_prop`, `put` or `change_proto`, or call `reshaped`. Storing into `props[i].value` is free.
+- **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
+  functions. Parameters that are plain locals stay where the caller pushed them (`FuncProto.args_in_place`).
+- **Iteration** of built-in iterators takes values without result objects (`iter_step`).
+- **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
+- **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
+  (`defer.blood`). A compile error in a library function therefore only shows when it is called.
+- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers. The
+  library falls back to its JavaScript for arguments that need an error or a conversion.
+- **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
+  needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
+  copies it.
 
 ## Exceptions
 
@@ -350,6 +381,57 @@ Node's tests find out whether there is cryptography.
     proxies. There are no previews of results: they need evaluation free of side effects.
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
+
+## Intl
+
+`Intl` and the locale-dependent methods of `Number`, `BigInt`, `Date`, `String` and arrays are written in JavaScript, in
+`lib/internal/intl/`; the bare engine (`--engine`) has none of it. `index.js` puts them into a global object: the
+`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` get
+the classes of the main realm.
+
+- **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
+  parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and
+  in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
+  variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
+  files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+- **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
+  Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
+- **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
+  `zones.js` reads the system's zoneinfo files, and knows old names of zones where the system has only the new ones; so
+  that `Date` agrees, `TZ` is given to libc under the name that exists. Only the Gregorian calendar is there.
+- **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
+  rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
+  dictionaries that split Chinese, Japanese and Thai into words.
+- `Date.prototype.toString` names the local zone from a table in the engine; for zones that are not in it, and if the
+  environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
+
+`node tools/test262.mjs intl402` runs the tests in the whole runtime, through `tools/test262_host.js`.
+
+## Test runner, watch mode, coverage
+
+- **Tests** (`lib/internal/test_runner/`). `test.js` has the tree of tests, `harness.js` the root test
+  and its ties to the process, `runner.js` `run()` and `--test`: a process for each file, whose events
+  arrive on standard output in V8's serialization format, mixed with what the file prints. The parent
+  reports them in the order of the files. `reporters.js` turns the event stream into text.
+- **Mocks**: `mock.js` for functions, `mock_timers.js` for timers and `Date`, `mock_module.js` for
+  modules. `import` finds a mock through module hooks, which give it a URL of its own because a module
+  cannot leave the cache; `require()` finds it in `Module._load`.
+- **`--watch`** (`lib/internal/watch_mode/`) runs the program in a child, which reports the files it
+  loads, or did not find, over the IPC channel (`report.js`, called by the module loaders).
+- **`--run`** is `lib/internal/run_script.js`.
+- **Coverage**. `sys.setCoverage(true)` makes the compiler put a `Count` instruction where V8 has a
+  counter; code compiled without it has none, so it costs nothing when off. Only programs compiled
+  after that are counted, not the library. `src/coverage.blood` keeps the slots, and
+  `lib/internal/coverage.js` makes V8's reports of them, following the clean-up passes of V8's
+  `coverage.cc`, and writes the files of `NODE_V8_COVERAGE`. `test_runner/coverage.js` merges these
+  files and sums them up for the reporters.
+  - To compare with Node, run a program in both with `NODE_V8_COVERAGE` and compare the ranges. Known
+    differences: names V8 infers for functions in the arguments of a call; fields without a value have
+    no initializer; and code after a `let` loop whose variable a closure may see gets its true count,
+    where V8 has the number of iterations.
+  - `process.features.inspector` is false, so Node's tests of coverage skip themselves. The two that
+    want a warning that coverage is not available (`test-runner-coverage`,
+    `test-coverage-with-inspector-disabled`) fail, because it is.
 
 ## Testing
 

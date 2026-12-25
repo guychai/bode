@@ -1,6 +1,6 @@
 /// Map, Set, WeakMap, WeakSet, their iterators, WeakRef and FinalizationRegistry.
 ///
-/// All four collections use `Kind.MapData`: entries live in insertion order in `keys`/`vals`;
+/// All four collections use `Kind.MapData`, whose state is a `MapStore`: entries live in insertion order in `keys`/`vals`;
 /// a deleted entry becomes an `Empty` key (a tombstone) so iterators, which hold a position,
 /// stay valid. `table` is an open-addressing hash index (linear probing) of entry positions,
 /// with `NONE` for a free slot and `TOMB` for a removed one. Entries are compacted only while no
@@ -11,6 +11,37 @@
 /// FinalizationRegistry is a weak MapData with class CLASS_FINREG whose entry 0 holds the
 /// cleanup callback; cleanup callbacks never run.
 namespace bode
+
+/// The state of a `Kind.MapData` object.
+pub struct MapStore {
+    keys: Vec<Value> = []
+    vals: Vec<Value> = []
+    /// Entries that are not deleted.
+    live: u64 = 0
+    table: Vec<u32> = []
+    /// Occupied slots of `table`, removed ones included.
+    used: u64 = 0
+    iters: u32 = 0
+}
+
+pub struct MapHeap { data: Vec<MapStore> = [], free: Vec<u32> = [] }
+
+pub fn Vm.new_map_store(mut vm: Vm) -> u32 {
+    if vm.maps.free.try_pop() is .Some(slot) { return slot }
+    vm.maps.data.push(MapStore {})
+    (vm.maps.data.len() - 1).to_u32()
+}
+
+pub fn Vm.map_release(mut vm: Vm, slot: u32) {
+    vm.maps.data[slot.to_u64()] = MapStore {}
+    vm.maps.free.push(slot)
+}
+
+/// Index into `vm.maps.data` of collection `o`.
+@inline
+priv fn Vm.map_slot(vm: Vm, o: u32) -> u64 {
+    match vm.objs[o.to_u64()].kind { .MapData { slot, .. } => slot.to_u64(), _ => NOT_FOUND }
+}
 
 pub const TOMB: u32 = 0xFFFFFFFE
 pub const CLASS_FINREG: u8 = 20
@@ -37,7 +68,7 @@ pub fn Vm.hash_value(vm: Vm, v: Value) -> u64 {
         },
         .Str(s) => {
             let h: u64 = 0xcbf29ce484222325
-            for c in vm.strs[s.to_u64()].units { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
+            for c in vm.chars(s) { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) }
             mix64(h)
         },
         .Sym(s) => mix64(s.to_u64() ^ 0x5bd1e9955bd1e995),
@@ -66,162 +97,140 @@ priv fn Vm.build_table(vm: Vm, keys: [Value], min_live: u64) -> Vec<u32> {
 
 /// Position of `key` in collection `o`, or NOT_FOUND.
 pub fn Vm.coll_find(vm: Vm, o: u32, key: Value) -> u64 {
-    let h = vm.hash_value(key)
-    match vm.objs[o.to_u64()].kind {
-        .MapData { keys, table, .. } => {
-            let cap = table.len()
-            if cap == 0 { return NOT_FOUND }
-            let mask = cap - 1
-            let i = h & mask
-            let steps: u64 = 0
-            while steps < cap {
-                let e = table[i]
-                if e == NONE { return NOT_FOUND }
-                if e != TOMB {
-                    if vm.same_value_zero(keys[e.to_u64()], key) { return e.to_u64() }
-                }
-                i = (i + 1) & mask
-                steps += 1
-            }
-            NOT_FOUND
-        },
-        _ => NOT_FOUND,
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return NOT_FOUND }
+    let m = vm.maps.data[si]
+    let cap = m.table.len()
+    if cap == 0 { return NOT_FOUND }
+    let mask = cap - 1
+    let i = vm.hash_value(key) & mask
+    for _ in 0..cap {
+        let e = m.table[i]
+        if e == NONE { return NOT_FOUND }
+        if e != TOMB {
+            if vm.same_value_zero(m.keys[e.to_u64()], key) { return e.to_u64() }
+        }
+        i = (i + 1) & mask
     }
+    NOT_FOUND
 }
 
 /// Number of entry positions (including tombstones).
 pub fn Vm.coll_len(vm: Vm, o: u32) -> u64 {
-    match vm.objs[o.to_u64()].kind { .MapData { keys, .. } => keys.len(), _ => 0 }
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { 0 } else { vm.maps.data[si].keys.len() }
 }
 
 pub fn Vm.coll_live(vm: Vm, o: u32) -> u64 {
-    match vm.objs[o.to_u64()].kind { .MapData { live, .. } => live, _ => 0 }
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { 0 } else { vm.maps.data[si].live }
 }
 
 pub fn Vm.coll_key(vm: Vm, o: u32, e: u64) -> Value {
-    match vm.objs[o.to_u64()].kind {
-        .MapData { keys, .. } => if e < keys.len() { keys[e] } else { Value.Empty },
-        _ => Value.Empty,
-    }
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND || e >= vm.maps.data[si].keys.len() { return .Empty }
+    vm.maps.data[si].keys[e]
 }
 
 pub fn Vm.coll_val(vm: Vm, o: u32, e: u64) -> Value {
-    match vm.objs[o.to_u64()].kind {
-        .MapData { vals, .. } => if e < vals.len() { vals[e] } else { Value.Undef },
-        _ => Value.Undef,
-    }
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND || e >= vm.maps.data[si].vals.len() { return .Undef }
+    vm.maps.data[si].vals[e]
 }
 
 /// Appends an entry (the key must not be present unless `hashed` is false).
 pub fn Vm.coll_append(mut vm: Vm, o: u32, key: Value, val: Value, hashed: bool) {
-    let oi = o.to_u64()
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    match move k {
-        Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-            let e = keys.len().to_u32()
-            keys.push(key)
-            vals.push(val)
-            live += 1
-            if hashed {
-                if (used + 1) * 2 > table.len() {
-                    table = vm.build_table(keys.view_of(), live)
-                    used = live
-                } else {
-                    table_insert(mut table, vm.hash_value(key), e)
-                    used += 1
-                }
-            }
-            vm.objs[oi].kind = Kind.MapData { keys, vals, live, is_set, weak, table, used, iters }
-        },
-        other => { vm.objs[oi].kind = other },
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return }
+    let e = vm.maps.data[si].keys.len().to_u32()
+    vm.maps.data[si].keys.push(key)
+    vm.maps.data[si].vals.push(val)
+    vm.maps.data[si].live += 1
+    if !hashed { return }
+    if (vm.maps.data[si].used + 1) * 2 > vm.maps.data[si].table.len() {
+        vm.rehash(si)
+    } else {
+        let h = vm.hash_value(key)
+        table_insert(mut vm.maps.data[si].table, h, e)
+        vm.maps.data[si].used += 1
     }
 }
 
+priv fn Vm.rehash(mut vm: Vm, si: u64) {
+    let live = vm.maps.data[si].live
+    let table = vm.build_table(vm.maps.data[si].keys.view_of(), live)
+    vm.maps.data[si].table = table
+    vm.maps.data[si].used = live
+}
+
 pub fn Vm.coll_set_val(mut vm: Vm, o: u32, e: u64, val: Value) {
-    let oi = o.to_u64()
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    match move k {
-        Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-            vals[e] = val
-            vm.objs[oi].kind = Kind.MapData { keys, vals, live, is_set, weak, table, used, iters }
-        },
-        other => { vm.objs[oi].kind = other },
+    let si = vm.map_slot(o)
+    if si != NOT_FOUND { vm.maps.data[si].vals[e] = val }
+}
+
+/// Drops the deleted entries after the first `keep`.
+priv fn Vm.compact(mut vm: Vm, si: u64, keep: u64) {
+    let to = keep
+    for j in keep..vm.maps.data[si].keys.len() {
+        let k = vm.maps.data[si].keys[j]
+        if k is .Empty { continue }
+        vm.maps.data[si].keys[to] = k
+        vm.maps.data[si].vals[to] = vm.maps.data[si].vals[j]
+        to += 1
     }
+    vm.maps.data[si].keys.truncate(to)
+    vm.maps.data[si].vals.truncate(to)
+    vm.rehash(si)
 }
 
 /// Removes entry `e` (leaving a tombstone, or compacting when no iterator is active).
 pub fn Vm.coll_remove(mut vm: Vm, o: u32, e: u64) {
-    let oi = o.to_u64()
-    let h = vm.hash_value(vm.coll_key(o, e))
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    match move k {
-        Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-            keys[e] = .Empty
-            vals[e] = .Undef
-            live -= 1
-            let cap = table.len()
-            if cap > 0 {
-                let mask = cap - 1
-                let i = h & mask
-                let steps: u64 = 0
-                while steps < cap && table[i] != NONE {
-                    if table[i].to_u64() == e { table[i] = TOMB; break }
-                    i = (i + 1) & mask
-                    steps += 1
-                }
-            }
-            if iters == 0 && keys.len() >= 16 && live * 2 < keys.len() {
-                let nk: Vec<Value> = Vec.with_capacity(live)
-                let nv: Vec<Value> = Vec.with_capacity(live)
-                for j in 0..keys.len() {
-                    if !(keys[j] is .Empty) { nk.push(keys[j]); nv.push(vals[j]) }
-                }
-                keys = nk
-                vals = nv
-                table = vm.build_table(keys.view_of(), live)
-                used = live
-            }
-            vm.objs[oi].kind = Kind.MapData { keys, vals, live, is_set, weak, table, used, iters }
-        },
-        other => { vm.objs[oi].kind = other },
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return }
+    let h = vm.hash_value(vm.maps.data[si].keys[e])
+    vm.maps.data[si].keys[e] = .Empty
+    vm.maps.data[si].vals[e] = .Undef
+    vm.maps.data[si].live -= 1
+    let cap = vm.maps.data[si].table.len()
+    if cap > 0 {
+        let mask = cap - 1
+        let i = h & mask
+        for _ in 0..cap {
+            let at = vm.maps.data[si].table[i]
+            if at == NONE { break }
+            if at.to_u64() == e { vm.maps.data[si].table[i] = TOMB; break }
+            i = (i + 1) & mask
+        }
     }
+    let n = vm.maps.data[si].keys.len()
+    if vm.maps.data[si].iters == 0 && n >= 16 && vm.maps.data[si].live * 2 < n { vm.compact(si, 0) }
 }
 
 pub fn Vm.coll_clear(mut vm: Vm, o: u32) {
-    let oi = o.to_u64()
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    match move k {
-        Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-            let _ = live
-            let _ = used
-            let _ = table
-            if iters == 0 {
-                keys = []
-                vals = []
-            } else {
-                for j in 0..keys.len() { keys[j] = .Empty; vals[j] = .Undef }
-            }
-            vm.objs[oi].kind = Kind.MapData { keys, vals, live: 0, is_set, weak, table: [], used: 0, iters }
-        },
-        other => { vm.objs[oi].kind = other },
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return }
+    if vm.maps.data[si].iters == 0 {
+        vm.maps.data[si].keys = []
+        vm.maps.data[si].vals = []
+    } else {
+        for j in 0..vm.maps.data[si].keys.len() { vm.maps.data[si].keys[j] = .Empty; vm.maps.data[si].vals[j] = .Undef }
     }
+    vm.maps.data[si].table = []
+    vm.maps.data[si].used = 0
+    vm.maps.data[si].live = 0
 }
 
 /// Adjusts the active-iterator count of collection `o`.
 pub fn Vm.coll_hold(mut vm: Vm, o: u32, delta: i32) {
-    let oi = o.to_u64()
-    let k = std.mem.replace(mut vm.objs[oi].kind, Kind.Ordinary)
-    match move k {
-        Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-            let n = if delta > 0 { iters + 1 } else if iters > 0 { iters - 1 } else { 0 }
-            vm.objs[oi].kind = Kind.MapData { keys, vals, live, is_set, weak, table, used, iters: n }
-        },
-        other => { vm.objs[oi].kind = other },
-    }
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return }
+    let n = vm.maps.data[si].iters
+    vm.maps.data[si].iters = if delta > 0 { n + 1 } else if n > 0 { n - 1 } else { 0 }
 }
 
 pub fn Vm.new_coll(mut vm: Vm, proto: Value, is_set: bool, weak: bool) -> u32 {
-    vm.alloc(Kind.MapData { keys: [], vals: [], live: 0, is_set, weak, table: [], used: 0, iters: 0 }, proto, CLASS_OBJECT)
+    let slot = vm.new_map_store()
+    vm.alloc(Kind.MapData { slot, is_set, weak }, proto, CLASS_OBJECT)
 }
 
 /// Map.set / Set.add semantics.
@@ -241,20 +250,6 @@ pub fn Vm.coll_delete(mut vm: Vm, o: u32, key: Value) -> bool {
 
 // ---------------------------------------------------------------- GC support
 
-/// Marked weak collections and WeakRefs.
-pub fn Vm.collect_weak_holders(vm: Vm) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0..vm.objs.len() {
-        if !vm.objs[i].mark { continue }
-        match vm.objs[i].kind {
-            .MapData { weak, .. } => { if weak { out.push(i.to_u32()) } },
-            .WeakRef(_) => out.push(i.to_u32()),
-            _ => {},
-        }
-    }
-    out
-}
-
 priv fn Vm.weak_key_live(vm: Vm, k: Value) -> bool {
     match k {
         .Obj(o) => vm.objs[o.to_u64()].mark,
@@ -264,14 +259,15 @@ priv fn Vm.weak_key_live(vm: Vm, k: Value) -> bool {
 }
 
 /// Marks values of weak entries whose keys are live, until nothing new is reached.
-pub fn Vm.mark_ephemerons(mut vm: Vm, first: [u32], mut work: Vec<Value>) {
-    let _ = first
+pub fn Vm.mark_ephemerons(mut vm: Vm, mut work: Vec<Value>) {
     let done = false
     while !done {
-        let holders = vm.collect_weak_holders()
-        for h in holders {
+        for hi in 0..vm.weak_holders.len() {
+            let h = vm.weak_holders[hi]
             match vm.objs[h.to_u64()].kind {
-                .MapData { keys, vals, .. } => {
+                .MapData { slot, .. } => {
+                    let keys = vm.maps.data[slot.to_u64()].keys.view_of()
+                    let vals = vm.maps.data[slot.to_u64()].vals.view_of()
                     for e in 0..keys.len() {
                         // what a FinalizationRegistry holds stays, for its callback
                         if vm.weak_key_live(keys[e]) || vm.objs[h.to_u64()].class == CLASS_FINREG {
@@ -297,52 +293,36 @@ pub fn Vm.mark_ephemerons(mut vm: Vm, first: [u32], mut work: Vec<Value>) {
 }
 
 /// Clears weak entries and WeakRef targets that were not marked.
-pub fn Vm.clear_dead_weak(mut vm: Vm, first: [u32]) {
-    let _ = first
-    let holders = vm.collect_weak_holders()
+pub fn Vm.clear_dead_weak(mut vm: Vm) {
+    // callbacks of registries run in the order the registries were made
+    let holders = std.mem.take(mut vm.weak_holders)
+    holders.sort()
     for h in holders {
         let hi = h.to_u64()
-        let k = std.mem.replace(mut vm.objs[hi].kind, Kind.Ordinary)
-        match move k {
-            Kind.MapData { keys, vals, live, is_set, weak, table, used, iters } => {
-                let changed = false
-                for e in 0..keys.len() {
-                    if keys[e] is .Obj(ko) {
-                        if !vm.objs[ko.to_u64()].mark {
-                            if vm.node.on && vm.objs[hi].class == CLASS_FINREG { if vals[e] is .Obj(cell) { let held = vm.dense_get(cell, 0); vm.node.finalized.push(vals[0]); vm.node.finalized.push(held) } }
-                            keys[e] = .Empty
-                            vals[e] = .Undef
-                            live -= 1
-                            changed = true
-                        }
-                    }
-                }
-                if changed {
-                    let nk: Vec<Value> = []
-                    let nv: Vec<Value> = []
-                    let start: u64 = 0
-                    // a FinalizationRegistry keeps its callback slot at entry 0
-                    if keys.len() > 0 && keys[0] is .Undef && is_set == false && vals.len() > 0 && vm.objs[hi].class == CLASS_FINREG {
-                        nk.push(keys[0])
-                        nv.push(vals[0])
-                        start = 1
-                    }
-                    for e in start..keys.len() {
-                        if !(keys[e] is .Empty) { nk.push(keys[e]); nv.push(vals[e]) }
-                    }
-                    keys = nk
-                    vals = nv
-                    table = vm.build_table(keys.view_of(), live)
-                    used = live
-                }
-                vm.objs[hi].kind = Kind.MapData { keys, vals, live, is_set, weak, table, used, iters }
-            },
-            Kind.WeakRef(t) => {
-                let nt = if t is .Obj(to) { if vm.objs[to.to_u64()].mark { t } else { Value.Undef } } else { t }
-                vm.objs[hi].kind = Kind.WeakRef(nt)
-            },
-            other => { vm.objs[hi].kind = other },
+        if vm.objs[hi].kind is .WeakRef(t) {
+            if t is .Obj(to) { if !vm.objs[to.to_u64()].mark { vm.objs[hi].kind = Kind.WeakRef(.Undef) } }
+            continue
         }
+        let .MapData { slot, .. } = vm.objs[hi].kind else { continue }
+        let si = slot.to_u64()
+        let registry = vm.objs[hi].class == CLASS_FINREG
+        let changed = false
+        for e in 0..vm.maps.data[si].keys.len() {
+            let .Obj(ko) = vm.maps.data[si].keys[e] else { continue }
+            if vm.objs[ko.to_u64()].mark { continue }
+            if vm.node.on && registry {
+                if vm.maps.data[si].vals[e] is .Obj(cell) {
+                    vm.node.finalized.push(vm.maps.data[si].vals[0])
+                    vm.node.finalized.push(vm.dense_get(cell, 0))
+                }
+            }
+            vm.maps.data[si].keys[e] = .Empty
+            vm.maps.data[si].vals[e] = .Undef
+            vm.maps.data[si].live -= 1
+            changed = true
+        }
+        // a FinalizationRegistry keeps its callback at entry 0
+        if changed { vm.compact(si, if registry { 1 } else { 0 }) }
     }
 }
 
@@ -359,6 +339,8 @@ pub fn Vm.install_collections(mut vm: Vm) {
     let _ = vm.def_method(mp, "get", 1, N_MAP + 1)
     let _ = vm.def_method(mp, "set", 2, N_MAP + 2)
     let _ = vm.def_method(mp, "has", 1, N_MAP + 3)
+    let _ = vm.def_method(mp, "getOrInsert", 2, N_MAP + 13)
+    let _ = vm.def_method(mp, "getOrInsertComputed", 2, N_MAP + 14)
     let _ = vm.def_method(mp, "delete", 1, N_MAP + 4)
     let _ = vm.def_method(mp, "clear", 0, N_MAP + 5)
     let _ = vm.def_method(mp, "forEach", 1, N_MAP + 6)
@@ -406,6 +388,8 @@ pub fn Vm.install_collections(mut vm: Vm) {
     let _ = vm.def_method(wmp, "get", 1, N_MAP + 41)
     let _ = vm.def_method(wmp, "set", 2, N_MAP + 42)
     let _ = vm.def_method(wmp, "has", 1, N_MAP + 43)
+    let _ = vm.def_method(wmp, "getOrInsert", 2, N_MAP + 45)
+    let _ = vm.def_method(wmp, "getOrInsertComputed", 2, N_MAP + 46)
     let _ = vm.def_method(wmp, "delete", 1, N_MAP + 44)
     vm.put(wmp, .Sym(SYM_TO_STRING_TAG), vm.str_value("WeakMap"), F_CONFIGURABLE)
     // WeakSet
@@ -508,6 +492,12 @@ priv fn Vm.coll_iter(mut vm: Vm, o: u32, kind: u8, is_set: bool) -> Value {
 }
 
 priv fn Vm.coll_iter_next(mut vm: Vm, this: Value, is_set: bool) -> Value needs { Io } fails { Throw } {
+    let v = vm.coll_iter_value(this, is_set)?
+    if v is .Empty { vm.iter_result(.Undef, true) } else { vm.iter_result(v, false) }
+}
+
+/// The next value of such an iterator, Empty at the end.
+pub fn Vm.coll_iter_value(mut vm: Vm, this: Value, is_set: bool) -> Value needs { Io } fails { Throw } {
     let want: u8 = if is_set { 3 } else { 2 }
     let name = if is_set { "Set Iterator" } else { "Map Iterator" }
     let .Obj(it) = this else { fail vm.throw_type("%$name%.next called on incompatible receiver") }
@@ -515,23 +505,23 @@ priv fn Vm.coll_iter_next(mut vm: Vm, this: Value, is_set: bool) -> Value needs 
         fail vm.throw_type("%$name%.next called on incompatible receiver")
     }
     if src != want { fail vm.throw_type("%$name%.next called on incompatible receiver") }
-    if done { return vm.iter_result(.Undef, true) }
-    let .Obj(m) = target else { return vm.iter_result(.Undef, true) }
+    if done { return .Empty }
+    let .Obj(m) = target else { return .Empty }
     let n = vm.coll_len(m)
     let p = pos
     while p < n && vm.coll_key(m, p) is .Empty { p += 1 }
     if p >= n {
         vm.objs[it.to_u64()].kind = Kind.BuiltinIter { target: .Undef, pos: p, kind, src, done: true }
         vm.coll_hold(m, -1)
-        return vm.iter_result(.Undef, true)
+        return .Empty
     }
     vm.objs[it.to_u64()].kind = Kind.BuiltinIter { target, pos: p + 1, kind, src, done }
     let k = vm.coll_key(m, p)
     let v = if is_set { k } else { vm.coll_val(m, p) }
-    if kind == 0 { return vm.iter_result(k, false) }
-    if kind == 1 { return vm.iter_result(v, false) }
+    if kind == 0 { return k }
+    if kind == 1 { return v }
     let e = vm.new_array([k, v])
-    vm.iter_result(.Obj(e), false)
+    .Obj(e)
 }
 
 /// forEach over a Map or Set; entries added during iteration are visited.
@@ -821,6 +811,22 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
         10 => { let o = vm.this_coll(this, 0, "get Map.prototype.size")?; .Num(vm.coll_live(o).to_f64()) },
         11 => .Obj(vm.group_by(a0, a1, false)?),
         12 => this,
+        // getOrInsert, getOrInsertComputed; the same of WeakMap
+        13 | 14 | 45 | 46 => {
+            let weak = k >= 45
+            let computed = k == 14 || k == 46
+            let name = "${if weak { "WeakMap" } else { "Map" }}.prototype.${if computed { "getOrInsertComputed" } else { "getOrInsert" }}"
+            let o = vm.this_coll(this, if weak { 2 } else { 0 }, name)?
+            if weak && !vm.can_be_held_weakly(a0) { fail vm.throw_type("Invalid value used as weak map key") }
+            if computed && !vm.is_callable(a1) { fail vm.throw_not_function(a1) }
+            let key = if a0 is .Num(n) && n == 0.0 { Value.Num(0.0) } else { a0 }
+            let e = vm.coll_find(o, key)
+            if e != NOT_FOUND { return vm.coll_val(o, e) }
+            let v = if computed { vm.call(a1, .Undef, [key])? } else { a1 }
+            vm.handles.push(v)
+            vm.coll_put(o, key, v)
+            v
+        },
         // ---- Set
         21 => {
             let o = vm.this_coll(this, 1, "Set.prototype.add")?
@@ -904,7 +910,9 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
             if nt is .Undef { fail vm.throw_type("Constructor FinalizationRegistry requires 'new'") }
             if !vm.is_callable(a0) { fail vm.throw_type("FinalizationRegistry: cleanup must be callable") }
             let proto = vm.get_prototype_from_ctor(nt, I_FINREG_PROTO)?
-            let o = vm.alloc(Kind.MapData { keys: [.Undef], vals: [a0], live: 1, is_set: false, weak: true, table: [], used: 0, iters: 0 }, proto, CLASS_FINREG)
+            let o = vm.new_coll(proto, false, true)
+            vm.objs[o.to_u64()].class = CLASS_FINREG
+            vm.coll_append(o, .Undef, a0, false)
             .Obj(o)
         },
         81 => {

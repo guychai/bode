@@ -97,7 +97,7 @@ function run(file, slot) {
     const args = [...flags, path.join(TEST, file)];
     const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, o.bin, ...args]] : [o.bin, args];
     const start = Date.now();
-    const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid}-${slot}`, TEST_THREAD_ID: `${slot}` };
+    const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid * 100 + slot}`, TEST_THREAD_ID: `${slot}` };
     delete base.NODE_OPTIONS;
     delete base.NODE_PATH;
     const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
