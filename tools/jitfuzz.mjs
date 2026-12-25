@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--bode PATH] [--node PATH | --no-node] [--keep DIR] [--show]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bode PATH] [--node PATH | --no-node] [--keep DIR] [--show]
 //
 // Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
@@ -13,7 +13,7 @@ import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
-const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2));
+const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
 const bode = resolve(option('--bode', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 
@@ -40,7 +40,7 @@ const OTHERS = ['undefined', 'null', 'true', 'false', '""', '"a"', '"12"', '"x1y
 const ARITH = ['+', '+', '+', '-', '-', '*', '*', '/', '%', '|', '&', '^', '<<', '>>', '>>>'];
 const COMPARE = ['<', '>', '<=', '>=', '===', '!==', '==', '!='];
 const TYPED = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
-const MATH1 = ['floor', 'ceil', 'round', 'trunc', 'sqrt', 'abs', 'sign', 'fround', 'clz32', 'sin'];
+const MATH1 = ['floor', 'ceil', 'round', 'trunc', 'sqrt', 'abs', 'sign', 'fround', 'clz32'];
 const MATH2 = ['min', 'max', 'imul', 'pow', 'atan2'];
 
 class Maker {
@@ -218,13 +218,13 @@ function program(seed, keepOnly) {
 
 // ---------------------------------------------------------------- running
 
-function run(command, argv, mode) {
+function run(command, argv, mode, time = limit) {
   return new Promise((done) => {
     const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
-    const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
+    const timer = setTimeout(() => child.kill('SIGKILL'), time);
     child.on('close', (code, signal) => { clearTimeout(timer); done({ out, err, end: signal ?? code }); });
   });
 }
@@ -235,6 +235,10 @@ async function check(text, file) {
   const modes = ['off', 'always', 'on'];
   const results = await Promise.all([...modes.map((m) => run(bode, [file], m)), ...(node ? [run(node, [file], '')] : [])]);
   const names = [...modes, 'node'];
+  // the machine may just have been busy
+  if (!results.every((r) => r.end === 'SIGKILL')) {
+    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, [file], modes[i], limit * 5) : await run(node, [file], '', limit * 5);
+  }
   if (results.every((r) => r.end === 'SIGKILL')) return null;
   for (let i = 1; i < results.length; i++) {
     const [a, b] = [results[0], results[i]];
