@@ -15,15 +15,18 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 43,556 of the 43,564 [test262](tests/test262/summary.md) tests it runs pass. Another
-  5,505 are skipped by feature (Intl, Temporal and a few proposals).
-- **Runtime:** 3,551 of the 3,952 [Node tests](tests/node/summary.md) that apply pass. Tests that
-  need OpenSSL or Intl skip themselves and are not counted; neither are tests of V8 or Node internals.
+- **Engine:** 44,877 of the 44,930 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+  them. Another 7,575 are skipped by feature (Temporal and a few proposals).
+- **Runtime:** 4,034 of the 4,973 [Node tests](tests/node/summary.md) that apply pass. About 700 of the others
+  need TLS or http2. Tests of V8 or Node internals are not counted.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
-  child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model, web streams.
-- **Missing:** crypto, tls, https and http2, WebAssembly, Intl, the inspector and profilers, sqlite, wasi, native addons.
+  child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
+  web streams, the test runner with coverage, Intl (Gregorian calendar only), sqlite, Web Storage, crypto and WebCrypto.
+- **Missing:** tls, https and http2, WebAssembly, Temporal, the inspector and profilers, wasi, native addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.
+- **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
+  that matters with it.
 
 ## Build
 
@@ -53,8 +56,9 @@ node tools/nodetest.mjs --compare                         # regressions vs tests
 
 They are expected in `third_party/node/test`, a checkout of Node v26.15.1.
 
-## Credits
+## License and credits
 
-bode's library follows that of Node.js; see [NOTICE](NOTICE).
+bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data;
+the terms of these are in [NOTICE](NOTICE).
 
 Created in [T3 Code](https://t3.codes).
