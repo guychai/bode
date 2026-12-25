@@ -21,6 +21,8 @@ pub struct CallSite {
     index: u32 = NONE
     /// "eval at ..." for code made by eval or Function, else "".
     origin: str = ""
+    /// Made by eval or Function.
+    evaluated: bool = false
 }
 
 /// Proto and op of the innermost JavaScript frame, for the origin of evaluated code.
@@ -142,7 +144,7 @@ priv fn Vm.raw_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
         }
         if i < 8 && vm.is_floor(f.func) { break }
         // library code standing in for native functions
-        if vm.scripts[vm.protos[f.proto.to_u64()].script.to_u64()].hidden { continue }
+        if vm.protos[f.proto.to_u64()].hidden || vm.scripts[vm.protos[f.proto.to_u64()].script.to_u64()].hidden { continue }
         n += 1
         out.push(f.func)
         // an arrow function's own receiver, not its lexical `this`
@@ -262,7 +264,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
             file: if origin == "" { vm.scripts[script.to_u64()].name.clone() } else { "" }, line, col, construct,
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
             arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
-            origin: origin.clone(),
+            origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated,
         })
         i += RAW
     }
@@ -320,13 +322,15 @@ pub fn Vm.capture_sites(mut vm: Vm, limit: u64, until: Value) -> Vec<CallSite> {
     vm.resolve_sites(raw, 0)
 }
 
-/// Remembers where `v` is thrown when it has no stack of its own that tells, or when all are wanted.
+/// Remembers where `v` is thrown, unless it is only passed on.
 pub fn Vm.note_throw(mut vm: Vm, v: Value) {
-    if !vm.node.trace_throws && vm.stack_holder(v) != NONE { return }
     // the library passes on what was thrown elsewhere
     let from_library = false
     if vm.frames.len() > 0 {
-        let p = vm.frames[vm.frames.len() - 1].proto.to_u64()
+        let f = vm.frames[vm.frames.len() - 1]
+        let p = f.proto.to_u64()
+        let pc = f.pc.to_u64()
+        if pc > 0 && pc <= vm.protos[p].pos.len() && vm.protos[p].pos[pc - 1] == NONE { return }
         from_library = vm.scripts[vm.protos[p].script.to_u64()].library
     }
     if from_library && vm.node.thrown.len() > 0 && vm.same_value(vm.node.thrown[0], v) { return }
@@ -347,6 +351,72 @@ pub fn Vm.throw_sites(mut vm: Vm, v: Value) -> Vec<CallSite> {
     for x in vm.node.thrown { raw.push(x) }
     if !vm.same_value(raw[0], v) { return [] }
     vm.resolve_sites(raw, 1)
+}
+
+/// [file, line, text of the line, column] of the `throw` of `v`, if it was the last value noted.
+/// The file is undefined for code of eval and Function.
+pub fn Vm.throw_line(mut vm: Vm, v: Value) -> Value {
+    if vm.node.thrown.len() < 1 + RAW || !vm.same_value(vm.node.thrown[0], v) { return .Undef }
+    vm.raw_line(vm.node.thrown[5], vm.node.thrown[3], vm.node.thrown[4])
+}
+
+/// The same for the call of the running function `f` from outside the library.
+pub fn Vm.call_line(mut vm: Vm, f: Value) -> Value {
+    let raw: Vec<Value> = []
+    vm.raw_sites(16, f, mut raw)
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i + 2] is .Num(p) && raw[i + 4] is .Num(fl) && fl.to_u32() & (RF_NATIVE | RF_COMBINATOR) == 0 {
+            if !vm.scripts[vm.protos[p.to_u64()].script.to_u64()].library { return vm.raw_line(raw[i + 4], raw[i + 2], raw[i + 3]) }
+        }
+        i += RAW
+    }
+    .Undef
+}
+
+priv fn Vm.raw_line(mut vm: Vm, flags: Value, index: Value, pc_value: Value) -> Value {
+    let .Num(fl) = flags else { return .Undef }
+    let .Num(proto) = index else { return .Undef }
+    let .Num(at) = pc_value else { return .Undef }
+    if fl.to_u32() & (RF_NATIVE | RF_COMBINATOR) != 0 { return .Undef }
+    let pi = proto.to_u64()
+    let pc = at.to_u64()
+    if pc >= vm.protos[pi].pos.len() || vm.protos[pi].pos[pc] == NONE { return .Undef }
+    let pos = vm.protos[pi].pos[pc]
+    let script = vm.protos[pi].script
+    let si = script.to_u64()
+    let (line, col) = vm.text_position(script, pos)
+    let (shown, shown_col) = vm.source_position(script, pos)
+    let lines = vm.scripts[si].lines.view_of()
+    let from = if line == 1 { vm.scripts[si].prefix.to_u64() } else { lines[line.to_u64() - 1].to_u64() }
+    let to = if line.to_u64() < lines.len() { lines[line.to_u64()].to_u64() - 1 } else { vm.scripts[si].src.len() }
+    let text = decode_utf8(vm.scripts[si].src[from..std.num.max(from, to)])
+    let named = vm.origin_text(script) == ""
+    let name = vm.scripts[si].name.clone()
+    let out: Vec<Value> = [if named { vm.str_value(name) } else { Value.Undef }]
+    vm.handles.push(out[0])
+    out.push(.Num(shown.to_f64()))
+    out.push(vm.new_str(move text))
+    vm.handles.push(out[2])
+    out.push(.Num(col.to_f64()))
+    out.push(.Num(shown_col.to_f64()))
+    .Obj(vm.new_array(out))
+}
+
+/// The name a `//# sourceURL=` comment gives to code of eval and Function, "" without one.
+pub fn name_in_source(src: [u8]) -> str {
+    let mark = std.bytes.of_str("//# sourceURL=")
+    let i = std.bytes.rfind(src, mark) ?? { return "" }
+    let from = i + mark.len()
+    let to = from
+    while to < src.len() && src[to] > 32 && src[to] != '"' && src[to] != '\'' && src[to] != '`' { to += 1 }
+    std.bytes.to_str(src[from..to]) ?? ""
+}
+
+/// Keeps evaluated code named `named` that has a source map, when traces use those.
+pub fn Vm.note_generated(mut vm: Vm, src: [u8], named: str) {
+    if named == "" || !vm.node.map_stacks { return }
+    if std.bytes.rfind(src, std.bytes.of_str("sourceMappingURL=")) is .Some(_) { vm.node.generated.push(src.to_vec()) }
 }
 
 /// Call sites as JavaScript sees them: groups of [function, this, name, file, line, column, flags, text].
@@ -375,7 +445,7 @@ pub fn Vm.site_label(mut vm: Vm, s: CallSite) -> str {
         return if id == N_PROMISE + 83 { "Promise.all" } else if id == N_PROMISE + 86 { "Promise.any" } else { "Promise.allSettled" }
     }
     let name = s.name.clone()
-    if s.origin != "" && (name == "" || name == "anonymous") { name = "eval" }
+    if s.evaluated && (name == "" || name == "anonymous") { name = "eval" }
     if s.construct { return if name == "" { "new <anonymous>" } else { "new $name" } }
     // names that are no identifier stand alone: accessors, computed and assigned names
     if name != "" && !is_plain_name(name) { return name }
