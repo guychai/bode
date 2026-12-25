@@ -656,6 +656,54 @@ What does not work:
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
 
+## node:ffi
+
+`lib/ffi.js` has what is about names: signatures, the caches of a library, permissions, and what is checked before memory
+is touched. `src/node_ffi.blood` does the calls, on the stack and through the library that native addons use (above).
+Linux on x86-64 only.
+
+**Calls.** A function of C is a native function object with its address, its types and the library in an `External`;
+nothing runs in JavaScript between the caller and C. The arguments are converted as they are read, into a block on the
+stack of the addons, and `ffi_call`, one routine for all signatures, loads the registers from it and copies the rest. The
+copies of strings lie below that block. No code is made for a signature, so calls work where memory may not be
+executable.
+
+**Callbacks** need an address each, so there is a region with 65535 stubs of 16 bytes: each loads its number and jumps to
+`ffi_callback`, which leaves to Blood like a call of `napi_*` does (`Vm.ffi_serve`). The region is written, then made
+executable, and never both. A stub that was let go returns zero to C until it is used again, and the one that was let go
+first is used first.
+
+**Threads.** The stubs compare the thread pointer, and end the process when C calls from another thread. Workers are
+processes here, where the address of a callback of the main thread would mean nothing: so all threads put their region at
+the same address, which the main one picks at random, and begin with different numbers. A number that a thread never
+gave out belongs to another one. A worker that dies of a signal such as SIGABRT takes the whole program with it.
+
+**What keeps what alive.** A function holds its library, a library holds its functions weakly. A callback holds its library
+until it is unregistered; `unrefCallback` lets go of the JavaScript function only. A library nobody can reach is closed
+by a FinalizationRegistry.
+
+Different from Node: `getFunction()` never throws ERR_RX_MEMORY_NOT_SUPPORTED, as it needs no executable memory. The hints
+for V8's compilers that its tests give (`%OptimizeFunctionOnNextCall(f)` in `eval`, with `--allow-natives-syntax`) are
+accepted and do nothing.
+
+## Single executable applications
+
+A single executable application is a copy of bode with a program in it, as an ELF note named NODE_SEA_BLOB. Whether there
+is one tells the "fuse", a text in the read-only data (`sea_fuse` in `src/node_ffi.blood`) whose last character is changed
+from 0 to 1. Both are Node's conventions, so postject works on bode as it does on Node. An ordinary start looks at that one
+byte and nothing else.
+
+- `lib/internal/sea.js` reads the program. It takes the note from `/proc/self/exe` rather than from memory, and an asset
+  only when it is asked for, so that start-up does not depend on their size. It also puts the options of the program
+  before those of the command line, runs the main script, which can load built-in modules only
+  (`restrict` in `lib/internal/esm.js` for `import`), and with `useVfs` mounts the assets as a file system.
+- `lib/internal/sea_build.js` has `--experimental-sea-config`, which writes the note's content, and `--build-sea`, which
+  writes an executable. `addNote` puts the note behind everything else, together with a longer copy of the table of
+  segments, both in a segment of their own on pages of their own. Nothing that was in the file moves.
+- The code cache holds no code, like the compile cache: it says that this version of bode compiled this source. A syntax
+  error is found when the program is built, and a cache that does not belong to the source gives Node's warning.
+- Only ELF executables of 64 bits can be written: there is no bode for other systems yet.
+
 ## Machine code
 
 Memory from `mmap` that may be written and run can be called through an `@indirect` operation of a service, so a JIT is

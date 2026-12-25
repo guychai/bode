@@ -1,0 +1,568 @@
+/// node:ffi: calls of C functions and callbacks from C, on x86-64 with the System V convention.
+///
+/// The machine code is in the library that native addons use too (napi_shim.blood), and C runs on the same stack of
+/// its own. A function that JavaScript gets is a native function object: its data is an External with the address,
+/// whose elements are the library's state, the DynamicLibrary (which must live as long as the function) and the types.
+/// The state is an External with the handle, 0 once the library is closed. lib/ffi.js has the rest: names, signatures,
+/// caches, permissions. What Node checks before it touches memory is checked here (its src/ffi/types.cc and data.cc).
+namespace bode
+
+/// Native ids: of functions of C, and of the accessors of memory such as getInt32().
+priv const N_FFI_CALL: u32 = 3500
+priv const N_FFI_ACCESS: u32 = 3506
+
+// Types, by the numbers that lib/ffi.js gives them.
+priv const FT_VOID: u32 = 0
+priv const FT_I8: u32 = 1
+priv const FT_U8: u32 = 2
+priv const FT_I16: u32 = 3
+priv const FT_U16: u32 = 4
+priv const FT_I32: u32 = 5
+priv const FT_U32: u32 = 6
+priv const FT_I64: u32 = 7
+priv const FT_U64: u32 = 8
+priv const FT_F32: u32 = 9
+priv const FT_F64: u32 = 10
+priv const FT_POINTER: u32 = 11
+
+/// Callbacks have a stub each, of 16 bytes: it loads its number and jumps to the start of the region, and from there
+/// to `ffi_callback`.
+priv const FFI_REGION: u64 = 0x100000
+priv const FFI_STUBS: u32 = 65535
+
+priv struct FfiCallback { f: Value, result: u32, args: Vec<u32>, live: bool }
+
+pub struct FfiState {
+    /// Addresses in the library: ffi_call, ffi_resume, ffi_callback.
+    call: u64 = 0
+    resume: u64 = 0
+    entry: u64 = 0
+    /// Where the first region is or will be, and the number that the first callback gets.
+    at: u64 = 0
+    start: u32 = 0
+    regions: Vec<u64> = []
+    /// By the numbers of their stubs, also those that were let go.
+    callbacks: Map<u32, FfiCallback> = Map.new()
+    used: u32 = 0
+    /// How many libraries were loaded from memory.
+    images: u64 = 0
+    /// Numbers to use again, the one that was let go first in front.
+    released: std.VecDeque<u32> = std.VecDeque.new()
+}
+
+priv fn Vm.ffi_fail(mut vm: Vm, slot: u64, code: str, msg: str) -> Throw {
+    let t = vm.throw_error(slot, msg)
+    vm.set_error_code(code)
+    t
+}
+priv fn Vm.ffi_bad_value(mut vm: Vm, msg: str) -> Throw { vm.ffi_fail(I_TYPE_ERROR_PROTO, "ERR_INVALID_ARG_VALUE", msg) }
+priv fn Vm.ffi_closed(mut vm: Vm) -> Throw { vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_LIBRARY_CLOSED", "Library is closed") }
+
+/// Prints why the process cannot go on, and ends it.
+priv fn Vm.ffi_die(mut vm: Vm, msg: str) needs { Io } {
+    vm.write_err("$msg\n")
+    vm.napi_abort()
+}
+
+// ---------------------------------------------------------------- values
+
+/// A Number that is an integer from `low` to `high`.
+priv fn whole(v: Value, low: f64, high: f64) -> Option<i64> {
+    let .Num(n) = v else { return .None }
+    if !(n >= low && n <= high) || std.f64.floor(n) != n { return .None }
+    .Some(n.to_i64())
+}
+
+priv fn Vm.big_unsigned(vm: Vm, b: u32) -> Option<u64> {
+    match try vm.bigints.vals[b.to_u64()].v.to_u64_checked() { .Ok(n) => .Some(n), .Err(_) => .None }
+}
+priv fn Vm.big_signed(vm: Vm, b: u32) -> Option<u64> {
+    match try vm.bigints.vals[b.to_u64()].v.to_i64_checked() { .Ok(n) => .Some(n.cast_unsigned()), .Err(_) => .None }
+}
+
+/// The least and largest values of an integer type of up to 32 bits.
+priv fn bounds(ty: u32) -> (f64, f64) {
+    match ty {
+        FT_I8 => (-128.0, 127.0),
+        FT_U8 => (0.0, 255.0),
+        FT_I16 => (-32768.0, 32767.0),
+        FT_U16 => (0.0, 65535.0),
+        FT_I32 => (-2147483648.0, 2147483647.0),
+        _ => (0.0, 4294967295.0),
+    }
+}
+
+/// "an int8" and so on, as error texts have it.
+priv fn type_name(ty: u32) -> str {
+    match ty {
+        FT_I8 => "an int8", FT_U8 => "a uint8", FT_I16 => "an int16", FT_U16 => "a uint16", FT_I32 => "an int32", FT_U32 => "a uint32",
+        FT_I64 => "an int64", FT_U64 => "a uint64", FT_F32 => "a float", _ => "a double",
+    }
+}
+
+const SAFE: f64 = 9007199254740991.0
+
+/// The bits of a number of type `ty`, None for a value that does not fit. A Number does for 64 bits if `loose`.
+priv fn Vm.ffi_bits(vm: Vm, v: Value, ty: u32, loose: bool) -> Option<u64> {
+    if ty <= FT_U32 {
+        let (low, high) = bounds(ty)
+        return if whole(v, low, high) is .Some(n) { .Some(n.cast_unsigned()) } else { .None }
+    }
+    if ty <= FT_U64 {
+        if v is .BigInt(b) { return if ty == FT_I64 { vm.big_signed(b) } else { vm.big_unsigned(b) } }
+        if !loose { return .None }
+        return if whole(v, if ty == FT_I64 { -SAFE } else { 0.0 }, SAFE) is .Some(n) { .Some(n.cast_unsigned()) } else { .None }
+    }
+    let .Num(n) = v else { return .None }
+    .Some(if ty == FT_F32 { std.f32.to_bits(n.to_f32()).to_u64() } else { std.f64.to_bits(n) })
+}
+
+/// The value of a C value of type `ty` in the low bits of `x`.
+priv fn Vm.ffi_value(mut vm: Vm, x: u64, ty: u32) -> Value {
+    match ty {
+        FT_VOID => .Undef,
+        FT_I8 => .Num((((x & 0xFF) ^ 0x80).to_i64() - 0x80).to_f64()),
+        FT_U8 => .Num((x & 0xFF).to_f64()),
+        FT_I16 => .Num((((x & 0xFFFF) ^ 0x8000).to_i64() - 0x8000).to_f64()),
+        FT_U16 => .Num((x & 0xFFFF).to_f64()),
+        FT_I32 => .Num((((x & 0xFFFFFFFF) ^ 0x80000000).to_i64() - 0x80000000).to_f64()),
+        FT_U32 => .Num((x & 0xFFFFFFFF).to_f64()),
+        FT_I64 => vm.bigint_value(std.bigint.BigInt.from_i64(x.cast_signed())),
+        FT_F32 => .Num(std.f32.from_bits((x & 0xFFFFFFFF).to_u32()).to_f64()),
+        FT_F64 => .Num(std.f64.from_bits(x)),
+        _ => vm.bigint_value(std.bigint.BigInt.from_u64(x)),
+    }
+}
+
+/// What an argument for a pointer may be, except a string: null, an address, or something with bytes.
+priv fn Vm.ffi_pointer(mut vm: Vm, v: Value, i: u64) -> u64 needs { Io } fails { Throw } {
+    if v.is_nullish() { return 0 }
+    if v is .BigInt(b) {
+        if vm.big_unsigned(b) is .Some(at) { return at }
+        fail vm.ffi_bad_value("Argument $i must be a non-negative pointer bigint")
+    }
+    if v is .Obj(o) {
+        let whose = NONE
+        match vm.objs[o.to_u64()].kind {
+            .TypedArray { buffer, .. } => whose = buffer,
+            .DataView { buffer, .. } => whose = buffer,
+            _ => {},
+        }
+        if whose != NONE {
+            let .Some(b) = vm.buffer_info(.Obj(whose)) else { return 0 }
+            if b.detached { fail vm.ffi_bad_value("Argument $i is an ArrayBufferView backed by a detached ArrayBuffer") }
+            let .Some((_, offset, _)) = vm.view_span(v) else { return 0 }
+            return vm.napi_address(b, whose)? + offset
+        }
+        if vm.buffer_info(v) is .Some(b) {
+            if b.detached { fail vm.ffi_bad_value("Argument $i is a detached ArrayBuffer") }
+            if !b.shared { return vm.napi_address(b, o)? }
+        }
+    }
+    fail vm.ffi_bad_value("Argument $i must be a buffer, an ArrayBuffer, a string, or a bigint")
+}
+
+// ---------------------------------------------------------------- calls
+
+/// JavaScript calls a function of C.
+priv fn Vm.ffi_invoke(mut vm: Vm, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let .Obj(eo) = vm.native_data(f) else { return .Undef }
+    let ei = eo.to_u64()
+    let .External { ptr: target, a: result, .. } = vm.objs[ei].kind else { return .Undef }
+    if target == 0 || vm.ffi_handle(vm.objs[ei].elems[0]) == 0 { fail vm.ffi_closed() }
+    let n = vm.objs[ei].elems.len() - 2
+    if argc != n { fail vm.ffi_bad_value("Invalid argument count: expected $n, got $argc") }
+
+    // what `ffi_call` reads goes on the stack of C, where the call will find it, and strings below it
+    let co = vm.node.napi.block + ST_CO_SP * 8
+    let top = peek64(co)
+    let at = (top - (FFI_CALL_STACK + n) * 8) & ~15u64
+    let low = at
+    let large: Vec<u64> = []
+    let ints: u64 = 0
+    let floats: u64 = 0
+    let words: u64 = 0
+    let bad = false
+    for i in 0..n {
+        let v = vm.arg(base, argc, i)
+        let ty = vm.ffi_type_at(ei, 2 + i)
+        let x: u64 = 0
+        if ty == FT_POINTER {
+            if v is .Str(s) {
+                let text = vm.str_to_utf8(s)
+                let b = std.bytes.of_str(text)
+                if b.contains(0) { let _ = vm.ffi_bad_value("Argument $i must not contain null bytes"); bad = true; break }
+                if b.len() < 4096 { low = (low - b.len() - 1) & ~15u64; x = low } else { x = Native.malloc(b.len() + 1); large.push(x) }
+                if x == 0 { let _ = vm.ffi_fail(I_RANGE_ERROR_PROTO, "ERR_MEMORY_ALLOCATION_FAILED", "Failed to allocate memory"); bad = true; break }
+                if b.len() > 0 { let _ = Native.copy_in(x, b, b.len()) }
+                poke8(x + b.len(), 0)
+            } else {
+                match try vm.ffi_pointer(v, i) { .Ok(p) => x = p, .Err(_) => { bad = true; break } }
+            }
+        } else if vm.ffi_bits(v, ty, true) is .Some(bits) { x = bits }
+        else { let _ = vm.ffi_bad_value("Argument $i must be ${type_name(ty)}"); bad = true; break }
+        if ty == FT_F32 || ty == FT_F64 {
+            if floats < 8 { poke64(at + (FFI_CALL_FLOATS + floats) * 8, x); floats += 1; continue }
+        } else if ints < 6 { poke64(at + (FFI_CALL_INTS + ints) * 8, x); ints += 1; continue }
+        poke64(at + (FFI_CALL_STACK + words) * 8, x)
+        words += 1
+    }
+    if bad { for p in large { Native.free(p) } ; fail Throw {} }
+    poke64(at, target)
+    poke64(at + 8, words)
+    poke64(co, low)
+    let handles = vm.node.napi.top
+    let r = vm.napi_talk(NONE, vm.node.ffi.call, at, 0, 0, 0)
+    vm.node.napi.top = handles
+    poke64(co, top)
+    for p in large { Native.free(p) }
+    // a callback was stopped, by the end of a time limit for example
+    if vm.terminating { vm.exc = .Undef; fail Throw {} }
+    let ty = result.to_u32()
+    if ty == FT_F32 || ty == FT_F64 { r = peek64(at + FFI_CALL_RESULT * 8) }
+    vm.ffi_value(r, ty)
+}
+
+@inline
+priv fn Vm.ffi_type_at(vm: Vm, ei: u64, i: u64) -> u32 { if vm.objs[ei].elems[i] is .Num(n) { n.to_u32() } else { 0 } }
+
+/// The handle of a library's state.
+priv fn Vm.ffi_handle(vm: Vm, state: Value) -> u64 {
+    if state is .Obj(o) { if vm.objs[o.to_u64()].kind is .External { ptr, .. } { return ptr } }
+    0
+}
+
+/// The numbers of an array of types.
+priv fn Vm.ffi_types(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } fails { Throw } { vm.list_from_array_like(v)? }
+
+// ---------------------------------------------------------------- callbacks
+
+/// Where the first region goes. Threads are processes here: they use the same addresses as the main thread, so that a
+/// callback of another thread is known for what it is.
+priv fn Vm.ffi_region(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.ffi.at == 0 {
+        let r: Vec<u8> = [0, 0, 0]
+        let _ = try Libc.getrandom(mut r, 0)
+        vm.node.ffi.at = 0x100000000000 + ((r[0].to_u64() | (r[1].to_u64() << 8) | (r[2].to_u64() << 16)) << 20)
+    }
+    vm.node.ffi.at
+}
+
+/// Maps a region and fills it with stubs. 0 when memory cannot be executable, 1 when there is none.
+priv fn Vm.ffi_new_region(mut vm: Vm) -> u64 needs { Io } {
+    let wanted = vm.ffi_region()
+    let first = vm.node.ffi.regions.len() == 0
+    // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS, and MAP_FIXED_NOREPLACE
+    let at = if first { Libc.mmap_at(wanted, FFI_REGION, 3, 0x100022, -1, 0) } else { 0xFFFFFFFFFFFFFFFF }
+    if at != wanted {
+        if at != 0xFFFFFFFFFFFFFFFF { let _ = Libc.munmap_at(at, FFI_REGION) }
+        at = Libc.mmap_at(0, FFI_REGION, 3, 0x22, -1, 0)
+        if at == 0xFFFFFFFFFFFFFFFF { return 1 }
+    }
+    let number = vm.node.ffi.regions.len() * FFI_STUBS.to_u64()
+    poke64(at, 0x00000000000225FF) // jmp [rip+2]
+    poke64(at + 8, vm.node.ffi.entry)
+    for i in 0..FFI_STUBS.to_u64() {
+        let p = at + 16 + i * 16
+        let k = number + i
+        let back = at.wrapping_sub(p + 14) & 0xFFFFFFFF
+        // endbr64; mov eax, k; jmp at
+        poke64(p, 0xB8FA1E0FF3 | ((k & 0xFFFFFF) << 40))
+        poke64(p + 8, (k >> 24) | 0xE900 | (back << 16) | 0x9090000000000000)
+    }
+    // PROT_READ | PROT_EXEC
+    if Native.mprotect(at, FFI_REGION, 5) != 0 { let _ = Libc.munmap_at(at, FFI_REGION); return 0 }
+    vm.node.ffi.regions.push(at)
+    at
+}
+
+/// The address of a new callback.
+priv fn Vm.ffi_register(mut vm: Vm, f: Value, result: u32, move args: Vec<u32>) -> u64 needs { Io } fails { Throw } {
+    vm.ffi_ready()?
+    let k: u32 = 0
+    if vm.node.ffi.used.to_u64() == vm.node.ffi.regions.len() * FFI_STUBS.to_u64() && vm.node.ffi.released.len() < 1024 {
+        let at = vm.ffi_new_region()
+        if at == 0 { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_RX_MEMORY_NOT_SUPPORTED", "Executable memory is not supported in this environment, but is required for FFI callbacks") }
+        if at == 1 { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_CALL_FAILED", "ffi_closure_alloc failed") }
+    }
+    if vm.node.ffi.used.to_u64() < vm.node.ffi.regions.len() * FFI_STUBS.to_u64() {
+        // those of the first region begin at another place in each thread
+        k = vm.node.ffi.used
+        if k < FFI_STUBS { k = (k + vm.node.ffi.start) % FFI_STUBS }
+        vm.node.ffi.used += 1
+    } else { k = vm.node.ffi.released.pop_front() ?? 0 }
+    vm.node.ffi.callbacks.insert(k, FfiCallback { f, result, args, live: true })
+    vm.node.ffi.regions[(k / FFI_STUBS).to_u64()] + 16 + (k % FFI_STUBS).to_u64() * 16
+}
+
+/// Ends the callback at an address. Until its stub is used again, calls of it give zero.
+priv fn Vm.ffi_release(mut vm: Vm, at: u64) {
+    for r in 0..vm.node.ffi.regions.len() {
+        let start = vm.node.ffi.regions[r]
+        if at < start + 16 || at >= start + FFI_REGION { continue }
+        let k = (r * FFI_STUBS.to_u64() + (at - start - 16) / 16).to_u32()
+        vm.node.ffi.callbacks.insert(k, FfiCallback { f: .Undef, result: FT_VOID, args: [], live: false })
+        vm.node.ffi.released.push_back(k)
+        return
+    }
+}
+
+/// C calls callback `k`; what this returns goes into both result registers.
+pub fn Vm.ffi_serve(mut vm: Vm, k: u32, frame: u64) -> u64 needs { Io } {
+    let f = Value.Undef
+    let result = FT_VOID
+    let types: Vec<u32> = []
+    match vm.node.ffi.callbacks.get_view(k) {
+        .Some(c) => {
+            if !c.live { return 0 }
+            f = c.f
+            result = c.result
+            types = c.args.clone()
+        },
+        .None => vm.ffi_die("Callbacks can only be invoked on the system thread they were created on"),
+    }
+    let args: Vec<Value> = Vec.with_capacity(types.len())
+    let ints: u64 = 0
+    let floats: u64 = 0
+    let words: u64 = 0
+    for ty in types {
+        let at: u64 = 0
+        if ty == FT_F32 || ty == FT_F64 {
+            if floats < 8 { at = FFI_FRAME_FLOATS + floats; floats += 1 }
+        } else if ints < 6 { at = ints; ints += 1 }
+        else { at = FFI_FRAME_STACK + words; words += 1 }
+        if (ty == FT_F32 || ty == FT_F64) && at == 0 { at = FFI_FRAME_STACK + words; words += 1 }
+        args.push(vm.ffi_value(peek64(frame + at * 8), ty))
+    }
+    let v = Value.Undef
+    match try vm.call(f, .Undef, args) {
+        .Ok(x) => v = x,
+        .Err(_) => {
+            if vm.terminating { return 0 }
+            vm.ffi_die("Callbacks cannot throw an exception")
+        },
+    }
+    if v is .Obj(o) {
+        if vm.objs[o.to_u64()].kind is .Promise { .. } { vm.ffi_die("Callbacks cannot return promises") }
+        // what lib/ffi.js returns when the function was collected
+        if f is .Obj(own) && own == o { return 0 }
+    }
+    if result == FT_VOID { return 0 }
+    if result == FT_POINTER {
+        if v.is_nullish() { return 0 }
+        if v is .BigInt(b) { if vm.big_unsigned(b) is .Some(p) { return p } }
+    } else if vm.ffi_bits(v, result, false) is .Some(bits) { return bits }
+    vm.ffi_die("Callback returned invalid value for declared FFI type")
+    0
+}
+
+// ---------------------------------------------------------------- memory
+
+/// A BigInt that is an address, called `label` in errors.
+priv fn Vm.ffi_address(mut vm: Vm, v: Value, label: str) -> u64 fails { Throw } {
+    let .BigInt(b) = v else { fail vm.ffi_fail(I_TYPE_ERROR_PROTO, "ERR_INVALID_ARG_TYPE", "The $label must be a bigint") }
+    let .Some(at) = vm.big_unsigned(b) else { fail vm.ffi_bad_value("The $label must be a non-negative bigint") }
+    at
+}
+
+priv fn Vm.ffi_size(mut vm: Vm, v: Value, label: str) -> u64 fails { Throw } {
+    let .Num(n) = v else { fail vm.ffi_fail(I_TYPE_ERROR_PROTO, "ERR_INVALID_ARG_TYPE", "The $label must be a number") }
+    if !(n >= 0.0) || !std.f64.is_finite(n) || std.f64.floor(n) != n { fail vm.ffi_bad_value("The $label must be a non-negative integer") }
+    if n > SAFE { fail vm.ffi_fail(I_RANGE_ERROR_PROTO, "ERR_OUT_OF_RANGE", "The $label is too large") }
+    n.to_u64()
+}
+
+/// getInt8(pointer, offset) to setFloat64(pointer, offset, value): `what` is the type, and 16 more to set.
+priv fn Vm.ffi_access(mut vm: Vm, what: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let ty = what & 15
+    let set = what >= 16
+    let at = vm.ffi_address(vm.arg(base, argc, 0), "pointer")?
+    if at == 0 { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_INVALID_POINTER", "Cannot dereference a null pointer") }
+    let off = vm.arg(base, argc, 1)
+    let offset: u64 = 0
+    if !(off is .Undef) { offset = vm.ffi_size(off, "offset")? }
+    else if set { fail vm.ffi_bad_value("Expected an offset argument") }
+    if offset > ~at { fail vm.ffi_bad_value("The pointer and offset exceed the platform address range") }
+    let v = vm.arg(base, argc, 2)
+    if set && v is .Undef { fail vm.ffi_bad_value("Expected a value argument") }
+    let size: u64 = if ty <= FT_U8 { 1 } else if ty <= FT_U16 { 2 } else if ty <= FT_U32 || ty == FT_F32 { 4 } else { 8 }
+    let p = at + offset
+    if size - 1 > ~p { fail vm.ffi_bad_value("The accessed range exceeds the platform address range") }
+    if set {
+        if (ty == FT_I64 || ty == FT_U64) && !(v is .Num(_) | .BigInt(_)) { fail vm.ffi_bad_value("Value must be a bigint or a number") }
+        let .Some(bits) = vm.ffi_bits(v, ty, true) else { fail vm.ffi_bad_value("Value must be ${type_name(ty)}") }
+        match size { 1 => poke8(p, (bits & 0xFF).to_u8()), 2 => { poke8(p, (bits & 0xFF).to_u8()); poke8(p + 1, ((bits >> 8) & 0xFF).to_u8()) }, 4 => poke32(p, (bits & 0xFFFFFFFF).to_u32()), _ => poke64(p, bits) }
+        return .Undef
+    }
+    let bits = match size { 1 => peek8(p).to_u64(), 2 => peek8(p).to_u64() | (peek8(p + 1).to_u64() << 8), 4 => peek32(p).to_u64(), _ => peek64(p) }
+    vm.ffi_value(bits, ty)
+}
+
+// ---------------------------------------------------------------- sys
+
+/// Loads the machine code that calls and callbacks go through.
+priv fn Vm.ffi_ready(mut vm: Vm) needs { Io } fails { Throw } {
+    if !vm.napi_prepare() { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_CALL_FAILED", "bode could not prepare the calls of C functions") }
+    // a callback of the main thread that C calls from here must find its stub, to be told that this is the wrong thread
+    if vm.node.ffi.start != 0 && vm.node.ffi.regions.len() == 0 { let _ = vm.ffi_new_region() }
+}
+
+/// Loads the library at a path, or from `image`: a file in memory that has no path once it is loaded.
+priv fn Vm.ffi_open(mut vm: Vm, path: Value, image: Value) -> Value needs { Io } fails { Throw } {
+    vm.ffi_ready()?
+    let name = vm.bytes_arg(path)
+    let fd: i32 = -1
+    if !(image is .Undef) {
+        let title = c_copy("node-addon")
+        let made = try Libc.memfd_create(title, 1)
+        Native.free(title)
+        let .Ok(got) = made else { return vm.str_value("cannot create a file in memory") }
+        fd = got
+        let all = vm.bytes_arg(image)
+        let done: u64 = 0
+        while done < all.len() {
+            let .Ok(n) = try Libc.write(fd, all[done..]) else { let _ = try Libc.close(fd); return vm.str_value("cannot write a file in memory") }
+            done += n.to_u64()
+        }
+        // the loader knows libraries by their path, and the next one gets the same descriptor
+        // (the first was the library of machine code)
+        vm.node.ffi.images += 1
+        let turn = vm.node.ffi.images
+        let way = "/proc/self/fd/"
+        while turn > 0 { way = if turn % 2 == 0 { "$way./" } else { "$way.//" }; turn = turn / 2 }
+        name = std.bytes.of_str("$way$fd")
+    }
+    let at: u64 = 0
+    if !(path is .Null) {
+        at = Native.malloc(name.len() + 1)
+        if name.len() > 0 { let _ = Native.copy_in(at, name, name.len()) }
+        poke8(at + name.len(), 0)
+    }
+    // RTLD_LAZY. What the library does when it is loaded may call us.
+    let r = try vm.napi_run(NONE, Native.dlsym(0, c"dlopen"), at, 1, 0, 0)
+    let text = Native.dlerror()
+    if at != 0 { Native.free(at) }
+    if fd >= 0 { let _ = try Libc.close(fd) }
+    let handle = r?
+    if handle == 0 { return vm.str_value(text_at(text)) }
+    .Obj(vm.alloc(Kind.External { ptr: handle, a: 0, b: 0, env: NONE, tagged: false }, .Null, CLASS_OBJECT))
+}
+
+pub fn Vm.sys_ffi(mut vm: Vm, k: u32, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    match k {
+        500 => vm.ffi_invoke(f, base, argc)?,
+        506 => { let what: u32 = if vm.native_data(f) is .Num(n) { n.to_u32() } else { 0 }; vm.ffi_access(what, base, argc)? },
+        // ffiOpen(path or null, bytes): the state of the library, or the text of an error
+        501 => vm.ffi_open(a0, vm.arg(base, argc, 1))?,
+        502 => {
+            let handle = vm.ffi_handle(a0)
+            if handle != 0 {
+                if a0 is .Obj(o) { vm.objs[o.to_u64()].kind = Kind.External { ptr: 0, a: 0, b: 0, env: NONE, tagged: false } }
+                let _ = vm.napi_run(NONE, Native.dlsym(0, c"dlclose"), handle, 0, 0, 0)?
+            }
+            .Undef
+        },
+        // ffiSymbol(state, name): its address, or the text of an error
+        503 => {
+            let name = c_copy(if vm.arg(base, argc, 1) is .Str(s) { vm.str_to_utf8(s) } else { "" })
+            let _ = Native.dlerror()
+            let at = Native.dlsym_at(vm.ffi_handle(a0), name)
+            let text = Native.dlerror()
+            Native.free(name)
+            if text != 0 { vm.str_value(text_at(text)) } else { vm.ffi_value(at, FT_POINTER) }
+        },
+        // ffiFunction(state, library, address, name, length, result type, argument types)
+        504 => {
+            let elems: Vec<Value> = [a0, vm.arg(base, argc, 1)]
+            for t in vm.ffi_types(vm.arg(base, argc, 6))? { elems.push(t) }
+            let address = vm.arg(base, argc, 2)
+            let at = if address is .BigInt(b) { vm.big_unsigned(b) ?? 0 } else { 0u64 }
+            let ext = vm.alloc_with(Kind.External { ptr: at, a: vm.int_arg(base, argc, 5).cast_unsigned(), b: 0, env: NONE, tagged: false }, .Null, CLASS_OBJECT, move elems)
+            let o = vm.alloc(Kind.Native { id: N_FFI_CALL, realm: vm.realm, ctor: false, data: .Obj(ext) }, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+            vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: vm.arg(base, argc, 4), setter: NONE, flags: F_CONFIGURABLE })
+            vm.push_prop(o, Prop { key: .Atom(A_NAME), value: vm.arg(base, argc, 3), setter: NONE, flags: F_CONFIGURABLE })
+            vm.def_value(o, "pointer", address, F_DEFAULT)
+            .Obj(o)
+        },
+        // ffiCallback(function, result type, argument types)
+        505 => {
+            let args: Vec<u32> = []
+            for t in vm.ffi_types(vm.arg(base, argc, 2))? { if t is .Num(n) { args.push(n.to_u32()) } }
+            let at = vm.ffi_register(a0, vm.int_arg(base, argc, 1).to_u32(), move args)?
+            vm.ffi_value(at, FT_POINTER)
+        },
+        // ffiAccessor(name, type, plus 16 to set)
+        507 => {
+            let o = vm.alloc(Kind.Native { id: N_FFI_ACCESS, realm: vm.realm, ctor: false, data: vm.arg(base, argc, 1) }, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+            vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: .Num(0.0), setter: NONE, flags: F_CONFIGURABLE })
+            vm.push_prop(o, Prop { key: .Atom(A_NAME), value: a0, setter: NONE, flags: F_CONFIGURABLE })
+            .Obj(o)
+        },
+        508 => { if a0 is .BigInt(b) { vm.ffi_release(vm.big_unsigned(b) ?? 0) } ; .Undef },
+        // ffiRegion(address, first number): where callbacks go, set by a thread to what the main one has
+        509 => {
+            if argc > 0 { vm.node.ffi.at = vm.int_arg(base, argc, 0).cast_unsigned(); vm.node.ffi.start = vm.int_arg(base, argc, 1).to_u32() % FFI_STUBS }
+            .Num(vm.ffi_region().to_f64())
+        },
+        // ffiText(address): a string that ends with NUL, undefined for one that is too long
+        510 => {
+            let at = vm.ffi_address(a0, "first argument")?
+            if at == 0 { return .Null }
+            let n = Native.strlen(at)
+            if n > MAX_STRING { return .Undef }
+            vm.new_str(units_at(at, n, TEXT_UTF8))
+        },
+        // ffiMemory(address, length, copy): an ArrayBuffer
+        511 => {
+            let at = vm.ffi_address(a0, "first argument")?
+            let n = vm.int_arg(base, argc, 1).cast_unsigned()
+            vm.ffi_ready()?
+            if vm.to_boolean(vm.arg(base, argc, 2)) || n == 0 || !vm.node.napi.foreign_ok {
+                let o = vm.new_buffer(n)?
+                if n > 0 { if vm.buffer_info(.Obj(o)) is .Some(b) { let _ = Native.copy_out(mut vm.bufs.data[b.slot.to_u64()], at, n) } }
+                return .Obj(o)
+            }
+            let slot = vm.buf_new(foreign_bytes(at, n))
+            vm.bufs.foreign.insert(slot, NONE)
+            .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: n, resizable: false }, vm.proto_of(I_ARRAY_BUFFER_PROTO), CLASS_OBJECT))
+        },
+        // ffiWrite(bytes, address)
+        512 => {
+            let .Some((slot, offset, n)) = vm.view_span(a0) else { return .Undef }
+            let at = vm.ffi_address(vm.arg(base, argc, 1), "pointer")?
+            if n > 0 {
+                let b = vm.bufs.data[slot.to_u64()].view_of()
+                let _ = Native.copy_in(at, b[offset..offset + n], n)
+            }
+            .Undef
+        },
+        513 => vm.ffi_value(vm.ffi_bytes_of(a0)?, FT_POINTER),
+        // allowNatives(on): --allow-natives-syntax
+        515 => { vm.node.natives = vm.to_boolean(a0); .Undef },
+        516 => .Bool(sea_fuse()),
+        514 => { if a0 is .Str(s) { vm.ffi_die(vm.str_to_utf8(s)) } ; .Undef },
+        _ => .Undef,
+    }
+}
+
+/// The address of the bytes of a view or buffer that is not detached.
+priv fn Vm.ffi_bytes_of(mut vm: Vm, v: Value) -> u64 needs { Io } fails { Throw } {
+    let .Obj(o) = v else { return 0 }
+    let whose = match vm.objs[o.to_u64()].kind { .TypedArray { buffer, .. } => buffer, .DataView { buffer, .. } => buffer, _ => o }
+    let .Some(b) = vm.buffer_info(.Obj(whose)) else { return 0 }
+    let .Some((_, offset, _)) = vm.view_span(v) else { return 0 }
+    vm.napi_address(b, whose)? + offset
+}
+
+/// Whether there is a program in this executable (lib/internal/sea.js): postject and --build-sea look for this text,
+/// which must be in the file only once, and make a 1 of the 0 at its end.
+priv const SEA_FUSE: str = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2:0"
+
+@inline(never)
+pub fn sea_fuse() -> bool needs { Libc } {
+    let fuse = std.bytes.of_str(SEA_FUSE)
+    // a place that the compiler cannot know, or it would put the answer here
+    let at = fuse.len() - 1 - (Libc.getpid().to_u64() >> 40)
+    fuse[at] == 49
+}
