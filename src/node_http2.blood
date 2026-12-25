@@ -1,0 +1,339 @@
+/// The native half of node:http2: sessions of h2_session.blood by number, as functions for
+/// lib/internal/http2/binding.js. What a call leaves behind (the fields of an event, what the
+/// session wants) goes into `regs`, an Uint32Array that JavaScript gives for each session.
+namespace bode
+
+pub struct H2Handle { session: H2Session = H2Session {}, out: Vec<u8> = [], regs: u32 = 0, regs_at: u64 = 0, live: bool = false }
+
+pub struct H2State {
+    sessions: Vec<H2Handle> = []
+    free: Vec<u64> = []
+    /// Atoms of the well-known header names.
+    names: Vec<u32> = []
+}
+
+priv fn Vm.h2_regs(mut vm: Vm, h: H2Handle, e: H2Event) {
+    let s_flags: u32 = 0
+    if h.session.want_read() { s_flags |= 1 }
+    if h.session.want_write() { s_flags |= 2 }
+    if s_flags == 0 && h.session.abandoned() { s_flags |= 4 }
+    if h.session.own_goaway { s_flags |= 8 }
+    if h.session.queued_in >= h.session.max_memory { s_flags |= 16 }
+    if h.session.too_many_invalid { s_flags |= 32 }
+    let words: [u32; 6] = [e.id, (e.a & 0xffffffff).to_u32(), (e.b & 0xffffffff).to_u32(), (e.c & 0xffffffff).to_u32(), s_flags, h.out.len().to_u32()]
+    let at = h.regs_at
+    for w in words {
+        for j in 0..4 { vm.bufs.data[h.regs.to_u64()][at + j] = ((w >> (j * 8).to_u32()) & 255).to_u8() }
+        at += 4
+    }
+}
+
+priv fn Vm.latin1(mut vm: Vm, b: [u8]) -> Value {
+    let u: Vec<u16> = Vec.with_capacity(b.len())
+    for c in b { u.push(c.to_u16()) }
+    vm.new_str(move u)
+}
+
+/// The names and values of a header block, and the names of those not to be indexed.
+priv fn Vm.h2_fields(mut vm: Vm, e: H2Event) -> (Value, Value) {
+    if vm.node.h2.names.len() == 0 {
+        for t in 0..68 { let id = vm.intern_str(hpack_name(t.to_i32())); vm.node.h2.names.push(id) }
+    }
+    let list: Vec<Value> = Vec.with_capacity(e.fields.len() * 2)
+    let secret: Vec<Value> = []
+    for f in e.fields {
+        let name: Value = if f.token >= 0 { .Str(vm.node.h2.names[f.token.to_u64()]) } else { vm.latin1(e.text.view_of()[f.at..f.at + f.name]) }
+        list.push(name)
+        let v = f.at + f.name
+        let value = vm.latin1(e.text.view_of()[v..v + f.value])
+        list.push(value)
+        if f.never { secret.push(name) }
+    }
+    let a = vm.new_array(move list)
+    let b = vm.new_array(move secret)
+    (.Obj(a), .Obj(b))
+}
+
+/// Splits "name\0value\0flags" for each field; the last character says whether it may be indexed.
+priv fn h2_parse(u: [u16], count: u64, mut fields: Vec<HpackField>) -> Vec<u8> {
+    let text: Vec<u8> = Vec.with_capacity(u.len())
+    let at: u64 = 0
+    while at < u.len() && fields.len() < count {
+        let from = text.len()
+        while at < u.len() && u[at] != 0 { text.push((u[at] & 255).to_u8()); at += 1 }
+        let name = text.len() - from
+        at += 1
+        while at < u.len() && u[at] != 0 { text.push((u[at] & 255).to_u8()); at += 1 }
+        let value = text.len() - from - name
+        at += 1
+        let never = at < u.len() && u[at] & 1 != 0
+        at += 1
+        let token = hpack_token(text.view_of()[from..from + name])
+        fields.push(HpackField { at: from, name, value, token, never })
+    }
+    text
+}
+
+priv fn Vm.h2_numbers(mut vm: Vm, to: Value, list: [f64]) {
+    let .Some((slot, off, len)) = vm.view_span(to) else { return }
+    for i in 0..list.len() {
+        if (i + 1) * 8 > len { return }
+        let bits = list[i].to_bits()
+        for j in 0..8 { vm.bufs.data[slot.to_u64()][off + i * 8 + j] = ((bits >> (j * 8).to_u32()) & 255).to_u8() }
+    }
+}
+
+priv fn h2_settings_list(s: H2Settings, custom: [H2Setting], seen: [bool], all: bool) -> Vec<f64> {
+    let out: Vec<f64> = [s.table.to_f64(), s.push.to_f64(), s.streams.to_f64(), s.window.to_f64(), s.frame.to_f64(), s.headers.to_f64(), s.connect.to_f64()]
+    for i in 0..custom.len() { if all || seen[i] { out.push(custom[i].id.to_f64()); out.push(custom[i].value.to_f64()) } }
+    out
+}
+
+/// 460 h2New(server, regs, options): the number of a new session.
+priv fn Vm.h2_new(mut vm: Vm, base: u64, argc: u64) -> Value {
+    let .Some((regs, regs_at, len)) = vm.view_span(vm.arg(base, argc, 1)) else { return .Undef }
+    let .Obj(list) = vm.arg(base, argc, 2) else { return .Undef }
+    if len < 24 { return .Undef }
+    let o: Vec<u64> = []
+    for i in 0..14 { o.push(if vm.dense_get(list, i) is .Num(n) && n >= 0.0 { n.to_u64() } else { 0 }) }
+    let s = H2Session {}
+    s.server = vm.to_boolean(vm.arg(base, argc, 0))
+    if s.server { s.next_id = 2 } else { s.state = IS_FIRST }
+    s.padding = o[0].to_u32()
+    s.lax_space = o[1] != 0
+    s.max_pairs = o[2]
+    s.max_block = o[3]
+    s.max_settings = o[4]
+    s.max_memory = o[5]
+    s.he = HpackEncoder.new(o[6])
+    s.remote.streams = std.num.min(o[7], 4294967295).to_u32()
+    s.resets.burst = o[8]
+    s.resets.val = o[8]
+    s.resets.rate = o[9]
+    s.max_invalid = o[10]
+    s.max_rejected = o[11]
+    s.max_reserved = std.num.min(o[13], 4294967295).to_u32()
+    if o[12] > 0 { let _ = s.set_window(o[12].to_i64()) }
+    let h = H2Handle { session: s, regs, regs_at, live: true }
+    let n: u64 = if vm.node.h2.free.try_pop() is .Some(k) { k } else { vm.node.h2.sessions.push(H2Handle {}); vm.node.h2.sessions.len() - 1 }
+    vm.h2_regs(h, H2Event {})
+    vm.node.h2.sessions[n] = h
+    .Num(n.to_f64())
+}
+
+/// Tells JavaScript about the next event of the reader or the writer; its kind, or 0.
+priv fn Vm.h2_event(mut vm: Vm, mut h: H2Handle, sends: bool, out: Value) -> u32 {
+    let e = h.session.next_event(sends)
+    if out is .Obj(o) {
+        if e.kind == HE_HEADERS {
+            let (list, secret) = vm.h2_fields(e)
+            vm.dense_set(o, 0, list)
+            vm.dense_set(o, 1, secret)
+        } else if e.text.len() > 0 {
+            let b = vm.buffer_from(std.mem.take(mut e.text))
+            vm.dense_set(o, 0, b)
+        } else if e.kind == HE_GOAWAY { vm.dense_set(o, 0, .Undef) }
+    }
+    vm.h2_regs(h, e)
+    e.kind
+}
+
+pub fn Vm.sys_http2(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value {
+    if k == 460 { return vm.h2_new(base, argc) }
+    if k == 471 { return vm.str_value(h2_error_text(wrap_i32(vm.int_arg(base, argc, 0)))) }
+    let n = vm.int_arg(base, argc, 0)
+    if n < 0 || n.to_u64() >= vm.node.h2.sessions.len() || !vm.node.h2.sessions[n.to_u64()].live { return .Undef }
+    let slot = n.to_u64()
+    if k == 461 {
+        vm.node.h2.sessions[slot] = H2Handle {}
+        vm.node.h2.free.push(slot)
+        return .Undef
+    }
+    let h = std.mem.replace(mut vm.node.h2.sessions[slot], H2Handle {})
+    let r = vm.h2_call(k, mut h, base, argc)
+    vm.node.h2.sessions[slot] = h
+    r
+}
+
+priv fn wrap_i32(n: i64) -> i32 { let m = n & 0xffffffff; (if m > 2147483647 { m - 4294967296 } else { m }).to_i32() }
+priv fn wrap_u32(n: i64) -> u32 { (n & 0xffffffff).to_u32() }
+
+priv fn Vm.h2_call(mut vm: Vm, k: u32, mut h: H2Handle, base: u64, argc: u64) -> Value {
+    match k {
+        // h2Recv(n, bytes, out): the kind of the event it stopped for, 0 at the end of the bytes, or an error
+        462 => {
+            let .Some((bs, off, len)) = vm.view_span(vm.arg(base, argc, 1)) else { return .Undef }
+            h.session.now = std.perf.now_ns() / 1000000000
+            let r = h.session.recv(vm.bufs.data[bs.to_u64()].view_of()[off..off + len])
+            if r == 1 { let e = vm.h2_event(mut h, false, vm.arg(base, argc, 2)); return .Num(e.to_f64()) }
+            vm.h2_regs(h, H2Event {})
+            .Num(r.to_f64())
+        },
+        // h2Send(n, out): the kind of an event, or 0 when the output is complete
+        463 => {
+            let r = h.session.send(mut h.out)
+            if r == 1 { let e = vm.h2_event(mut h, true, vm.arg(base, argc, 1)); return .Num(e.to_f64()) }
+            vm.h2_regs(h, H2Event {})
+            h.session.own_goaway = false
+            .Num(0.0)
+        },
+        // h2Output(n, done): the bytes to write; the numbers of the writes that are finished with them are pushed
+        464 => {
+            if vm.arg(base, argc, 1) is .Obj(list) {
+                for req in h.session.done { vm.array_push(list, .Num(req.to_f64())) }
+            }
+            h.session.done.clear()
+            vm.buffer_from(std.mem.take(mut h.out))
+        },
+        // h2Op(n, op, id, value, value)
+        465 => {
+            let r = h2_op(mut h.session, vm.int_arg(base, argc, 1), wrap_u32(vm.int_arg(base, argc, 2)), vm.int_arg(base, argc, 3), vm.int_arg(base, argc, 4))
+            vm.h2_regs(h, H2Event {})
+            .Num(r.to_f64())
+        },
+        // h2Headers(n, op, id, text, count, options)
+        466 => {
+            let fields: Vec<HpackField> = []
+            let .Str(s) = vm.arg(base, argc, 3) else { return .Undef }
+            let text = h2_parse(vm.chars(s), vm.int_arg(base, argc, 4).to_u64(), mut fields)
+            let r = h2_headers(mut h.session, vm.int_arg(base, argc, 1), wrap_u32(vm.int_arg(base, argc, 2)), move text, move fields, vm.int_arg(base, argc, 5))
+            vm.h2_regs(h, H2Event {})
+            .Num(r.to_f64())
+        },
+        // h2Write(n, id, data, request): the bytes queued, or -1 when the stream takes no more
+        467 => {
+            let id = wrap_u32(vm.int_arg(base, argc, 1))
+            let req = wrap_u32(vm.int_arg(base, argc, 3))
+            let ok = false
+            let size: u64 = 0
+            if vm.arg(base, argc, 2) is .Str(s) {
+                let text = vm.str_to_utf8(s)
+                size = text.len()
+                ok = h.session.write(id, text, req)
+            } else if vm.view_span(vm.arg(base, argc, 2)) is .Some((bs, off, len)) {
+                size = len
+                ok = h.session.write(id, vm.bufs.data[bs.to_u64()].view_of()[off..off + len], req)
+            }
+            vm.h2_regs(h, H2Event {})
+            .Num(if ok { size.to_f64() } else { -1.0 })
+        },
+        // h2Bytes(n, op, id, bytes, value): frames with a payload that is ready
+        468 => {
+            let data = vm.bytes_arg(vm.arg(base, argc, 3))
+            let id = wrap_u32(vm.int_arg(base, argc, 2))
+            let r: i32 = 0
+            match vm.int_arg(base, argc, 1) {
+                0 => { r = h.session.add_ping(false, data.view_of()) },
+                1 => { h.session.submit_goaway(id, wrap_u32(vm.int_arg(base, argc, 4)), data.view_of()) },
+                2 => {
+                    let list: Vec<H2Setting> = []
+                    let at: u64 = 0
+                    while at + 6 <= data.len() {
+                        list.push(H2Setting { id: be16_at(data.view_of(), at).to_u32(), value: be32_at(data.view_of(), at + 2) })
+                        at += 6
+                    }
+                    r = h.session.submit_settings(move list)
+                },
+                3 => { r = h.session.submit_raw(FT_ALTSVC, id, move data) },
+                4 => { r = h.session.submit_raw(FT_ORIGIN, 0, move data) },
+                _ => {},
+            }
+            vm.h2_regs(h, H2Event {})
+            .Num(r.to_f64())
+        },
+        // h2State(n, what, id, numbers): fills in a Float64Array and returns how many there are
+        469 => {
+            let list = h2_state(h.session, vm.int_arg(base, argc, 1), wrap_u32(vm.int_arg(base, argc, 2)))
+            vm.h2_numbers(vm.arg(base, argc, 3), list)
+            .Num(list.len().to_f64())
+        },
+        _ => .Undef,
+    }
+}
+
+priv fn h2_op(mut s: H2Session, op: i64, id: u32, a: i64, b: i64) -> i64 {
+    match op {
+        0 => { let _ = s.add_rst(id, wrap_u32(a), false) },
+        1 => { s.terminate(wrap_u32(a), "") },
+        2 => { s.read_start(id) },
+        3 => { let i = s.app_slot(id); if i != NO_SLOT { s.streams[i].reading = false } },
+        4 => { if a >= 0 { s.consumed_to(id, a.to_u64()) } },
+        5 => { s.shutdown(id) },
+        6 => { let i = s.app_slot(id); if i != NO_SLOT { s.streams[i].dead = true } },
+        7 => { s.remove_app(id) },
+        8 => { return if s.set_next_id(a) { 1 } else { 0 } },
+        9 => { return s.set_window(a).to_i64() },
+        10 => { s.closing = true },
+        11 => { s.max_invalid = a.to_u64(); s.max_rejected = b.to_u64() },
+        // memory of the application's own records
+        12 => { if a >= 0 { s.memory += a.to_u64() } else { s.memory -= std.num.min((-a).to_u64(), s.memory) } },
+        13 => { let i = s.app_slot(id); return if i == NO_SLOT { 0 } else { (s.streams[i].out.len() - s.streams[i].out_from).to_i64() } },
+        14 => { s.custom.push(H2Setting { id, value: 0 }); s.custom_seen.push(false) },
+        16 => { s.aborted = true },
+        15 => { return if s.app_slot(id) == NO_SLOT { 0 } else { 1 } },
+        _ => {},
+    }
+    0
+}
+
+/// `options`: 1 no body, 2 trailers follow the body.
+priv fn h2_headers(mut s: H2Session, op: i64, id: u32, move text: Vec<u8>, move fields: Vec<HpackField>, options: i64) -> i32 {
+    let empty = options & 1 != 0
+    match op {
+        0 => {
+            let r = s.submit_headers(0, move text, move fields, empty, !empty)
+            if r > 0 { s.new_app(r.to_u32(), options) }
+            r
+        },
+        1 => {
+            let i = s.app_slot(id)
+            if i == NO_SLOT { return NG_STREAM_CLOSED }
+            if options & 2 != 0 { s.streams[i].trailers = true }
+            if !s.streams[i].writable { empty = true }
+            s.submit_headers(id, move text, move fields, empty, !empty)
+        },
+        2 => s.submit_headers(id, move text, move fields, false, false),
+        3 => {
+            let r = s.submit_push(id, move text, move fields)
+            if r > 0 { s.new_app(r.to_u32(), options) }
+            r
+        },
+        _ => {
+            // some browsers do not take an empty HEADERS frame: an empty DATA frame ends the stream instead
+            if fields.len() == 0 { return s.attach(id) }
+            s.submit_headers(id, move text, move fields, true, false)
+        },
+    }
+}
+priv fn H2Session.new_app(mut s: H2Session, id: u32, options: i64) {
+    let i = s.add_app(id)
+    if options & 2 != 0 { s.streams[i].trailers = true }
+    if options & 1 != 0 { s.streams[i].writable = false }
+}
+
+priv fn h2_state(s: H2Session, what: i64, id: u32) -> Vec<f64> {
+    match what {
+        0 => [
+            s.window_in.to_f64(), std.num.max(s.recv_size, 0).to_f64(), s.next_id.to_f64(), (s.window_in - s.recv_size).to_f64(), s.last_proc.to_f64(),
+            s.window_out.to_f64(), s.queue_size().to_f64(), s.he.table.size.to_f64(), s.hd.table.size.to_f64(),
+        ],
+        1 => {
+            let i = s.open_slot(id)
+            if i == NO_SLOT { return [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+            let x = s.streams[i].shut
+            [
+                h2_stream_state(s.streams[i]).to_f64(), 16.0, 0.0, if x & SHUT_WR != 0 { 1.0 } else { 0.0 }, if x & SHUT_RD != 0 { 1.0 } else { 0.0 },
+                std.num.max(s.streams[i].local - s.streams[i].recv, 0).to_f64(),
+            ]
+        },
+        2 => h2_settings_list(s.local, s.custom_local.view_of(), [], true),
+        3 => h2_settings_list(s.remote, s.custom.view_of(), s.custom_seen.view_of(), false),
+        4 => [s.streams_total.to_f64(), s.streams_most.to_f64(), s.frames_in.to_f64(), s.frames_out.to_f64(), s.memory.to_f64()],
+        5 => {
+            let i = s.app_slot(id)
+            if i == NO_SLOT { return [0.0, 0.0, 0.0] }
+            [s.streams[i].sent.to_f64(), s.streams[i].received.to_f64(), s.streams[i].first_sent]
+        },
+        _ => [],
+    }
+}
