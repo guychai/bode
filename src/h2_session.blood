@@ -1,0 +1,2270 @@
+/// The HTTP/2 protocol engine (RFC 9113): bytes in, events and bytes out. It knows nothing of
+/// sockets or of JavaScript. The rules, limits and error codes are those of nghttp2, which Node
+/// uses, as programs can see them.
+///
+/// `recv` reads input until something happened that somebody has to hear of; the caller takes the
+/// event with `next_event` and calls again with the same input, so that whatever it does in
+/// between (a reset, a response) has its effect at the right place. `send` works the same way
+/// for what is to be written. Node keeps two things per stream, one in nghttp2 and one of its
+/// own; here they are one `H2Stream` with two flags, `open` and `app`.
+namespace bode
+
+// Frame types and flags.
+const FT_DATA: u8 = 0
+const FT_HEADERS: u8 = 1
+const FT_PRIORITY: u8 = 2
+const FT_RST: u8 = 3
+const FT_SETTINGS: u8 = 4
+const FT_PUSH: u8 = 5
+const FT_PING: u8 = 6
+const FT_GOAWAY: u8 = 7
+const FT_WINDOW: u8 = 8
+const FT_CONT: u8 = 9
+const FT_ALTSVC: u8 = 10
+const FT_ORIGIN: u8 = 12
+const FL_END_STREAM: u8 = 1
+const FL_ACK: u8 = 1
+const FL_END_HEADERS: u8 = 4
+const FL_PADDED: u8 = 8
+const FL_PRIORITY: u8 = 32
+
+// Error codes of the protocol.
+const H2_NO_ERROR: u32 = 0
+const H2_PROTOCOL: u32 = 1
+const H2_INTERNAL: u32 = 2
+const H2_FLOW: u32 = 3
+const H2_CLOSED: u32 = 5
+const H2_FRAME_SIZE: u32 = 6
+const H2_REFUSED: u32 = 7
+const H2_CANCEL: u32 = 8
+const H2_COMPRESSION: u32 = 9
+const H2_CALM: u32 = 11
+
+// Errors of the engine: nghttp2's numbers.
+const NG_INVALID_ARGUMENT: i32 = -501
+const NG_PROTO: i32 = -505
+const NG_STREAM_ID: i32 = -509
+const NG_STREAM_CLOSED: i32 = -510
+const NG_STREAM_CLOSING: i32 = -511
+const NG_SHUT_WR: i32 = -512
+const NG_BAD_ID: i32 = -513
+const NG_BAD_STATE: i32 = -514
+const NG_START: i32 = -516
+const NG_INVALID_STATE: i32 = -519
+const NG_TEMPORAL: i32 = -521
+const NG_FRAME_SIZE: i32 = -522
+const NG_FLOW: i32 = -524
+const NG_PUSH_OFF: i32 = -528
+const NG_EXIST: i32 = -529
+const NG_CLOSING: i32 = -530
+const NG_HTTP_HEADER: i32 = -531
+const NG_HTTP_MESSAGE: i32 = -532
+const NG_REFUSED: i32 = -533
+const NG_PUSH_CANCEL: i32 = -535
+const NG_CALLBACK: i32 = -902
+const NG_MAGIC: i32 = -903
+const NG_FLOODED: i32 = -904
+const NG_CONTINUATIONS: i32 = -905
+/// Inside only: the header block is to be decoded and dropped; the field is to be dropped.
+const NG_IGNORE: i32 = -103
+const NG_IGNORE_FIELD: i32 = -105
+const NG_REMOVE_FIELD: i32 = -106
+
+// Events. lib/internal/http2/binding.js has the same numbers.
+const HE_HEADERS: u32 = 1
+const HE_DATA: u32 = 2
+const HE_END: u32 = 3
+const HE_CLOSE: u32 = 4
+const HE_SETTINGS: u32 = 5
+const HE_SETTINGS_ACK: u32 = 6
+const HE_PING: u32 = 7
+const HE_PING_ACK: u32 = 8
+const HE_GOAWAY: u32 = 9
+const HE_ALTSVC: u32 = 10
+const HE_ORIGIN: u32 = 11
+const HE_ERROR: u32 = 12
+const HE_FLUSH: u32 = 13
+const HE_FRAME_ERROR: u32 = 14
+const HE_TRAILERS: u32 = 15
+
+// States of the reader.
+const IS_MAGIC: u8 = 0
+const IS_FIRST: u8 = 1
+const IS_HEAD: u8 = 2
+const IS_BYTES: u8 = 3
+const IS_BLOCK: u8 = 4
+const IS_IGN_BLOCK: u8 = 5
+const IS_CONT: u8 = 6
+const IS_IGN_CONT: u8 = 7
+const IS_PAD: u8 = 8
+const IS_DATA: u8 = 9
+const IS_IGN_DATA: u8 = 10
+const IS_WHOLE: u8 = 11
+const IS_SKIP: u8 = 12
+const IS_IGN_ALL: u8 = 13
+
+// States of a stream.
+const SS_INITIAL: u8 = 0
+const SS_OPENING: u8 = 1
+const SS_OPENED: u8 = 2
+const SS_CLOSING: u8 = 3
+const SS_RESERVED: u8 = 4
+const SHUT_RD: u8 = 1
+const SHUT_WR: u8 = 2
+
+// What a message had so far.
+const HF_AUTHORITY: u32 = 1
+const HF_PATH: u32 = 2
+const HF_METHOD: u32 = 4
+const HF_SCHEME: u32 = 8
+const HF_HOST: u32 = 16
+const HF_STATUS: u32 = 32
+const HF_PROTOCOL: u32 = 64
+const HF_CONNECT: u32 = 128
+const HF_HEAD: u32 = 256
+const HF_OPTIONS: u32 = 512
+const HF_REGULAR: u32 = 1024
+const HF_ASTERISK: u32 = 2048
+const HF_HTTP: u32 = 4096
+const HF_NO_PSEUDO: u32 = 8192
+const HF_INTERIM: u32 = 16384
+const HF_PRIORITY: u32 = 32768
+const HF_BAD_PRIORITY: u32 = 65536
+
+// Header categories.
+const HC_REQUEST: u8 = 0
+const HC_RESPONSE: u8 = 1
+const HC_PUSHED: u8 = 2
+const HC_HEADERS: u8 = 3
+
+const GO_TERM: u8 = 1
+const GO_TERM_SENT: u8 = 2
+const GO_SENT: u8 = 4
+const GO_RECV: u8 = 8
+const GO_SUBMITTED: u8 = 16
+
+const H2_MAX_WINDOW: i64 = 2147483647
+const H2_MAX_ID: u32 = 2147483647
+const H2_PAYLOAD: u64 = 16384
+/// Memory counted for a stream, and for a chunk of data besides its bytes.
+const H2_STREAM_COST: u64 = 768
+const H2_CHUNK_COST: u64 = 128
+const H2_MAGIC: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+pub struct H2Event {
+    kind: u32 = 0
+    id: u32 = 0
+    a: i64 = 0
+    b: i64 = 0
+    c: i64 = 0
+    text: Vec<u8> = []
+    fields: Vec<HpackField> = []
+}
+
+/// A write request of the application: it is done when the first `end` bytes of the stream's output are sent.
+priv struct H2Write { end: u64, req: u32 }
+
+pub struct H2Stream {
+    id: u32 = 0
+    /// The protocol knows the stream; the application holds it.
+    open: bool = false
+    app: bool = false
+    state: u8 = SS_INITIAL
+    shut: u8 = 0
+    pushed: bool = false
+    http: u32 = 0
+    status: i32 = -1
+    length: i64 = -1
+    got: i64 = 0
+    // flow control: what we may send, what the peer may send, what came and what was used of it
+    remote: i64 = 65535
+    local: i64 = 65535
+    recv: i64 = 0
+    consumed: i64 = 0
+    updating: bool = false
+    // urgency, and 128 for incremental (RFC 9218)
+    pri: u8 = 3
+    http_pri: u8 = 3
+    cycle: u64 = 0
+    seq: u64 = 0
+    last_len: u64 = 0
+    // DATA to send: is there a source, why does it wait (1 nothing to send, 2 flow control), is it in the schedule
+    item: bool = false
+    defer: u8 = 0
+    queued: bool = false
+    // the application's side
+    dead: bool = false
+    closed: bool = false
+    out: Vec<u8> = []
+    out_from: u64 = 0
+    out_base: u64 = 0
+    writes: Vec<H2Write> = []
+    writes_from: u64 = 0
+    writable: bool = true
+    trailers: bool = false
+    peer_reset: bool = false
+    reading: bool = false
+    head_size: u64 = 0
+    kept: u64 = 0
+    inbound: u64 = 0
+    inbound_mem: u64 = 0
+    chunks: Vec<u64> = []
+    chunks_from: u64 = 0
+    paused: u64 = 0
+    sent: u64 = 0
+    received: u64 = 0
+    first_sent: f64 = 0.0
+}
+
+/// A frame that waits to be sent. For a header block `data` holds the text of `fields`, else it is the payload.
+priv struct H2Item {
+    kind: u8 = 0
+    flags: u8 = 0
+    id: u32 = 0
+    cat: u8 = HC_HEADERS
+    code: u32 = 0
+    /// The promised stream of PUSH_PROMISE, the last one of GOAWAY.
+    other: u32 = 0
+    data: Vec<u8> = []
+    fields: Vec<HpackField> = []
+    /// HEADERS: DATA follows. RST_STREAM: send it also when the stream is gone. GOAWAY: ends the session.
+    more: bool = false
+    canceled: bool = false
+}
+priv struct H2Queue { items: Vec<H2Item> = [], from: u64 = 0 }
+
+pub struct H2Settings {
+    table: u32 = 4096
+    push: u32 = 1
+    streams: u32 = 4294967295
+    window: u32 = 65535
+    frame: u32 = 16384
+    headers: u32 = 4294967295
+    connect: u32 = 0
+}
+pub struct H2Setting { id: u32, value: u32 }
+
+/// So many events at once, and so many more each second.
+priv struct H2Rate { val: u64 = 0, burst: u64 = 0, rate: u64 = 0, at: u64 = 0 }
+
+pub struct H2Session {
+    server: bool = false
+    streams: Vec<H2Stream> = []
+    free: Vec<u32> = []
+    index: Map<u32, u32> = Map.new()
+    open_count: u64 = 0
+    app_count: u64 = 0
+    outgoing: u32 = 0
+    incoming: u32 = 0
+    reserved: u32 = 0
+    seq: u64 = 0
+    /// Streams with DATA that may be sent now.
+    sched: Vec<u32> = []
+    next_id: u32 = 1
+    last_sent: u32 = 0
+    last_recv: u32 = 0
+    last_proc: u32 = 0
+    local_last: u32 = H2_MAX_ID
+    remote_last: u32 = H2_MAX_ID
+    goaway: u8 = 0
+    local: H2Settings = H2Settings {}
+    remote: H2Settings = H2Settings { streams: 100 }
+    remote_seen: bool = false
+    /// SETTINGS that are not acknowledged yet.
+    inflight: Vec<Vec<H2Setting>> = []
+    soon_streams: u32 = 4294967295
+    soon_push: bool = true
+    soon_connect: bool = false
+    no_priorities: u32 = 4294967295
+    remote_no_priorities: u32 = 4294967295
+    window_out: i64 = 65535
+    window_in: i64 = 65535
+    recv_size: i64 = 0
+    consumed: i64 = 0
+    reduction: i64 = 0
+    updating: bool = false
+    hd: HpackDecoder = HpackDecoder {}
+    he: HpackEncoder = HpackEncoder {}
+    // queues
+    urgent: H2Queue = H2Queue {}
+    regular: H2Queue = H2Queue {}
+    syn: H2Queue = H2Queue {}
+    acks: u32 = 0
+    // reader
+    state: u8 = IS_MAGIC
+    pos: u64 = 0
+    small: Vec<u8> = []
+    need: u64 = 0
+    left: u64 = 0
+    pad: u64 = 0
+    kind: u8 = 0
+    flags: u8 = 0
+    id: u32 = 0
+    size: u64 = 0
+    cat: u8 = 0
+    promised: u32 = 0
+    conts: u32 = 0
+    whole: Vec<u8> = []
+    block: Vec<u8> = []
+    text: Vec<u8> = []
+    fields: Vec<HpackField> = []
+    /// What is still to be done about the last event: its kind, the stream, and a number.
+    after: u32 = 0
+    after_id: u32 = 0
+    after_n: u64 = 0
+    events: Vec<H2Event> = []
+    events_from: u64 = 0
+    sends: Vec<H2Event> = []
+    sends_from: u64 = 0
+    sending: bool = false
+    preface: bool = false
+    resets: H2Rate = H2Rate { val: 1000, burst: 1000, rate: 33 }
+    glitches: H2Rate = H2Rate { val: 10000, burst: 10000, rate: 330 }
+    now: u64 = 0
+    // options and the application's bookkeeping
+    padding: u32 = 0
+    lax_space: bool = false
+    max_pairs: u64 = 128
+    max_block: u64 = 65536
+    max_settings: u64 = 32
+    max_memory: u64 = 10000000
+    max_invalid: u64 = 1000
+    max_rejected: u64 = 100
+    invalid: u64 = 0
+    rejected: u64 = 0
+    too_many_invalid: bool = false
+    closing: bool = false
+    memory: u64 = 0
+    queued_out: u64 = 0
+    queued_in: u64 = 0
+    goaways: u32 = 0
+    own_goaway: bool = false
+    done: Vec<u32> = []
+    custom: Vec<H2Setting> = []
+    custom_seen: Vec<bool> = []
+    custom_local: Vec<H2Setting> = []
+    streams_total: u32 = 0
+    streams_most: u32 = 0
+    frames_in: u64 = 0
+    frames_out: u64 = 0
+}
+
+// ---------------------------------------------------------------- small things
+
+priv fn H2Queue.len(q: H2Queue) -> u64 { q.items.len() - q.from }
+priv fn H2Queue.push(mut q: H2Queue, move x: H2Item) { q.items.push(x) }
+priv fn H2Queue.pop(mut q: H2Queue) -> H2Item {
+    let x = std.mem.replace(mut q.items[q.from], H2Item {})
+    q.from += 1
+    if q.from == q.items.len() { q.items.clear(); q.from = 0 }
+    else if q.from > 64 && q.from * 2 > q.items.len() { q.items.drop_front(q.from); q.from = 0 }
+    x
+}
+priv fn H2Rate.take(mut r: H2Rate, now: u64) -> bool {
+    if now != r.at {
+        let d = if now > r.at { std.num.min(now - r.at, 1000000) } else { 1 }
+        r.at = now
+        r.val = std.num.min(r.val + std.num.min(r.rate, 1000000000) * d, r.burst)
+    }
+    if r.val < 1 { return false }
+    r.val -= 1
+    true
+}
+
+priv fn be32_at(d: [u8], i: u64) -> u32 {
+    (d[i].to_u32() << 24) | (d[i + 1].to_u32() << 16) | (d[i + 2].to_u32() << 8) | d[i + 3].to_u32()
+}
+priv fn be16_at(d: [u8], i: u64) -> u64 { (d[i].to_u64() << 8) | d[i + 1].to_u64() }
+priv fn put_be32(mut out: Vec<u8>, n: u32) {
+    out.push((n >> 24).to_u8())
+    out.push(((n >> 16) & 255).to_u8())
+    out.push(((n >> 8) & 255).to_u8())
+    out.push((n & 255).to_u8())
+}
+priv fn put_frame(mut out: Vec<u8>, size: u64, kind: u8, flags: u8, id: u32) {
+    out.push(((size >> 16) & 255).to_u8())
+    out.push(((size >> 8) & 255).to_u8())
+    out.push((size & 255).to_u8())
+    out.push(kind)
+    out.push(flags)
+    put_be32(mut out, id)
+}
+
+fn H2Session.emit(mut s: H2Session, move e: H2Event) {
+    if s.sending { s.sends.push(e) } else { s.events.push(e) }
+}
+priv fn H2Session.waiting(s: H2Session) -> bool { s.events.len() > s.events_from }
+/// Takes the next event of the reader, or of the writer.
+pub fn H2Session.next_event(mut s: H2Session, sends: bool) -> H2Event {
+    if sends {
+        if s.sends.len() == s.sends_from { return H2Event {} }
+        let e = std.mem.replace(mut s.sends[s.sends_from], H2Event {})
+        s.sends_from += 1
+        if s.sends_from == s.sends.len() { s.sends.clear(); s.sends_from = 0 }
+        return e
+    }
+    if !s.waiting() { return H2Event {} }
+    let e = std.mem.replace(mut s.events[s.events_from], H2Event {})
+    s.events_from += 1
+    if s.events_from == s.events.len() { s.events.clear(); s.events_from = 0 }
+    e
+}
+
+// ---------------------------------------------------------------- streams
+
+const NO_SLOT: u64 = 0xffffffffffffffff
+
+/// The slot of stream `id`, whoever holds it.
+fn H2Session.slot(s: H2Session, id: u32) -> u64 {
+    match s.index.lookup(id) { .Some(i) => i.to_u64(), .None => NO_SLOT }
+}
+/// The slot of a stream the protocol has open.
+fn H2Session.open_slot(s: H2Session, id: u32) -> u64 {
+    let i = s.slot(id)
+    if i != NO_SLOT && s.streams[i].open { i } else { NO_SLOT }
+}
+fn H2Session.app_slot(s: H2Session, id: u32) -> u64 {
+    let i = s.slot(id)
+    if i != NO_SLOT && s.streams[i].app { i } else { NO_SLOT }
+}
+priv fn H2Session.make_slot(mut s: H2Session, id: u32) -> u64 {
+    let i = s.slot(id)
+    if i != NO_SLOT { return i }
+    let at: u64 = if s.free.try_pop() is .Some(k) { k.to_u64() } else { s.streams.push(H2Stream {}); s.streams.len() - 1 }
+    s.streams[at].id = id
+    s.index.insert(id, at.to_u32())
+    at
+}
+priv fn H2Session.drop_slot(mut s: H2Session, i: u64) {
+    if s.streams[i].open || s.streams[i].app { return }
+    let _ = s.index.remove(s.streams[i].id)
+    s.streams[i] = H2Stream {}
+    s.free.push(i.to_u32())
+}
+
+fn H2Session.is_mine(s: H2Session, id: u32) -> bool { id != 0 && (id & 1 == 0) == s.server }
+priv fn H2Session.is_new(s: H2Session, id: u32) -> bool { id != 0 && !s.is_mine(id) && s.last_recv < id }
+priv fn H2Session.is_idle(s: H2Session, id: u32) -> bool { if s.is_mine(id) { s.last_sent < id } else { s.is_new(id) } }
+
+priv fn H2Session.open_stream(mut s: H2Session, id: u32, state: u8) -> u64 {
+    let i = s.make_slot(id)
+    let mine = s.is_mine(id)
+    s.streams[i].open = true
+    s.streams[i].state = state
+    s.streams[i].remote = s.remote.window.to_i64()
+    s.streams[i].local = s.local.window.to_i64()
+    s.streams[i].seq = s.seq
+    s.seq += 1
+    s.open_count += 1
+    if state == SS_RESERVED {
+        s.streams[i].pushed = true
+        if mine { s.streams[i].shut = SHUT_RD } else { s.streams[i].shut = SHUT_WR; s.reserved += 1 }
+    } else if mine { s.outgoing += 1 } else { s.incoming += 1 }
+    i
+}
+/// The protocol is finished with a stream; the application is told.
+priv fn H2Session.close_stream(mut s: H2Session, id: u32, code: u32) {
+    let i = s.open_slot(id)
+    if i == NO_SLOT { return }
+    if s.streams[i].app && !s.streams[i].dead {
+        s.streams[i].closed = true
+        s.emit(H2Event { kind: HE_CLOSE, id, a: code.to_i64(), b: if s.streams[i].peer_reset { 1 } else { 0 } })
+    }
+    s.unschedule(i)
+    let mine = s.is_mine(id)
+    if s.streams[i].pushed { if !mine { s.reserved -= 1 } }
+    else if mine { s.outgoing -= 1 } else { s.incoming -= 1 }
+    s.streams[i].open = false
+    s.streams[i].item = false
+    s.open_count -= 1
+    s.drop_slot(i)
+}
+priv fn H2Session.close_if_shut(mut s: H2Session, id: u32) {
+    let i = s.open_slot(id)
+    if i != NO_SLOT && s.streams[i].shut == 3 { s.close_stream(id, H2_NO_ERROR) }
+}
+
+/// Counts a new stream of the application.
+fn H2Session.add_app(mut s: H2Session, id: u32) -> u64 {
+    let i = s.make_slot(id)
+    s.streams[i].app = true
+    s.app_count += 1
+    s.streams_total += 1
+    if s.app_count.to_u32() > s.streams_most { s.streams_most = s.app_count.to_u32() }
+    s.memory += H2_STREAM_COST
+    i
+}
+/// The application lets go of a stream.
+pub fn H2Session.remove_app(mut s: H2Session, id: u32) {
+    let i = s.app_slot(id)
+    if i == NO_SLOT { return }
+    let left = s.streams[i].out.len() - s.streams[i].out_from
+    s.queued_out -= left
+    s.memory -= left + s.streams[i].head_size + s.streams[i].kept + s.streams[i].inbound_mem + H2_STREAM_COST
+    s.queued_in -= s.streams[i].inbound_mem
+    s.app_count -= 1
+    s.streams[i].app = false
+    s.streams[i].out = []
+    s.streams[i].writes = []
+    s.streams[i].chunks = []
+    s.streams[i].inbound = 0
+    s.streams[i].inbound_mem = 0
+    s.drop_slot(i)
+}
+
+// ---------------------------------------------------------------- the schedule of DATA
+
+priv fn H2Session.first_cycle(s: H2Session, urgency: u8) -> u64 {
+    let best: u64 = NO_SLOT
+    for k in s.sched {
+        let i = k.to_u64()
+        if s.streams[i].pri & 7 == urgency && s.streams[i].cycle < best { best = s.streams[i].cycle }
+    }
+    if best == NO_SLOT { 0 } else { best }
+}
+priv fn H2Session.schedule(mut s: H2Session, i: u64) {
+    let c = s.first_cycle(s.streams[i].pri & 7)
+    s.streams[i].cycle = c
+    if s.streams[i].pri >= 128 { s.streams[i].cycle += s.streams[i].last_len }
+    s.streams[i].queued = true
+    s.sched.push(i.to_u32())
+}
+priv fn H2Session.unschedule(mut s: H2Session, i: u64) {
+    if !s.streams[i].queued { return }
+    s.streams[i].queued = false
+    for k in 0..s.sched.len() { if s.sched[k].to_u64() == i { let _ = s.sched.try_remove(k); return } }
+}
+priv fn H2Session.next_stream(s: H2Session) -> u64 {
+    let best = NO_SLOT
+    for k in s.sched {
+        let i = k.to_u64()
+        if best == NO_SLOT { best = i; continue }
+        let (a, b) = (s.streams[i].pri & 7, s.streams[best].pri & 7)
+        if a != b { if a < b { best = i }; continue }
+        let (x, y) = (s.streams[i].cycle, s.streams[best].cycle)
+        if x < y || x == y && s.streams[i].seq < s.streams[best].seq { best = i }
+    }
+    best
+}
+priv fn H2Session.detach(mut s: H2Session, i: u64) { s.streams[i].item = false; s.streams[i].defer = 0; s.unschedule(i) }
+priv fn H2Session.resume(mut s: H2Session, i: u64, why: u8) {
+    if !s.streams[i].item || s.streams[i].defer == 0 { return }
+    s.streams[i].defer &= 255 - why
+    if s.streams[i].defer == 0 { s.schedule(i) }
+}
+/// There is DATA to send, or there will be: the end of the stream comes from there too.
+pub fn H2Session.attach(mut s: H2Session, id: u32) -> i32 {
+    let i = s.open_slot(id)
+    if i == NO_SLOT { return NG_STREAM_CLOSED }
+    if s.streams[i].item { return NG_EXIST }
+    s.streams[i].item = true
+    s.streams[i].defer = 0
+    s.schedule(i)
+    0
+}
+
+// ---------------------------------------------------------------- state of the session
+
+pub fn H2Session.want_read(s: H2Session) -> bool {
+    if s.goaway & GO_TERM_SENT != 0 { return false }
+    s.open_count > 0 || s.goaway & (GO_SENT | GO_RECV) == 0
+}
+priv fn H2Session.may_open(s: H2Session) -> bool { s.outgoing < s.remote.streams }
+pub fn H2Session.want_write(s: H2Session) -> bool {
+    if s.goaway & GO_TERM_SENT != 0 { return false }
+    s.urgent.len() > 0 || s.regular.len() > 0 || s.sched.len() > 0 && s.window_out > 0 || s.syn.len() > 0 && s.may_open()
+}
+priv fn H2Session.is_closing(s: H2Session) -> bool { s.goaway & GO_TERM != 0 || !s.want_read() && !s.want_write() }
+/// Streams of the application that nobody will ever finish.
+pub fn H2Session.abandoned(s: H2Session) -> bool {
+    if s.app_count == 0 || s.want_read() || s.want_write() { return false }
+    for i in 0..s.streams.len() { if s.streams[i].app && !s.streams[i].closed && !s.streams[i].dead { return true } }
+    false
+}
+pub fn H2Session.queue_size(s: H2Session) -> u64 { s.urgent.len() + s.regular.len() + s.syn.len() }
+fn H2Session.has_memory(s: H2Session, n: u64, without_out: bool) -> bool {
+    s.memory - (if without_out { s.queued_out } else { 0 }) + n <= s.max_memory
+}
+
+// ---------------------------------------------------------------- frames to send
+
+pub fn H2Session.add_rst(mut s: H2Session, id: u32, code: u32, always: bool) -> i32 {
+    let i = s.open_slot(id)
+    if i != NO_SLOT && s.streams[i].state == SS_CLOSING { return 0 }
+    if s.is_mine(id) { if id >= s.next_id { return 0 } } else if s.last_recv < id { return 0 }
+    if !s.server && s.is_mine(id) {
+        for k in s.syn.from..s.syn.items.len() {
+            if s.syn.items[k].id < id { continue }
+            if s.syn.items[k].id > id || s.syn.items[k].canceled { break }
+            s.syn.items[k].code = code
+            s.syn.items[k].canceled = true
+            return 0
+        }
+    }
+    if !always && i == NO_SLOT { return 0 }
+    if i != NO_SLOT { s.streams[i].state = SS_CLOSING }
+    s.regular.push(H2Item { kind: FT_RST, id, code, more: always })
+    0
+}
+pub fn H2Session.add_goaway(mut s: H2Session, last: u32, code: u32, data: [u8], ends: bool) -> i32 {
+    if s.is_mine(last) || data.len() + 8 > H2_PAYLOAD { return NG_INVALID_ARGUMENT }
+    let text: Vec<u8> = []
+    text.push_bytes(data)
+    s.regular.push(H2Item { kind: FT_GOAWAY, code, other: std.num.min(last, s.local_last), data: text, more: ends })
+    s.goaway |= GO_SUBMITTED
+    0
+}
+/// Ends the session after a GOAWAY frame; nothing more is read.
+pub fn H2Session.terminate(mut s: H2Session, code: u32, reason: str) {
+    if s.goaway & GO_TERM != 0 { return }
+    s.state = IS_IGN_ALL
+    let _ = s.add_goaway(s.last_proc, code, reason, true)
+    s.goaway |= GO_TERM
+}
+pub fn H2Session.submit_goaway(mut s: H2Session, last: u32, code: u32, data: [u8]) {
+    if s.goaway & GO_TERM != 0 { return }
+    if s.add_goaway(if last == 0 { s.last_proc } else { last }, code, data, false) == 0 { s.goaways += 1 }
+}
+priv fn H2Session.add_window(mut s: H2Session, id: u32, n: i64) {
+    if id == 0 { s.updating = true } else {
+        let i = s.open_slot(id)
+        if i != NO_SLOT { s.streams[i].updating = true }
+    }
+    s.regular.push(H2Item { kind: FT_WINDOW, id, code: n.to_u32() })
+}
+pub fn H2Session.add_ping(mut s: H2Session, ack: bool, data: [u8]) -> i32 {
+    if ack && s.acks >= 1000 { return NG_FLOODED }
+    let text: Vec<u8> = []
+    text.push_bytes(data)
+    s.urgent.push(H2Item { kind: FT_PING, flags: if ack { FL_ACK } else { 0 }, data: text })
+    if ack { s.acks += 1 }
+    0
+}
+pub fn h2_settings_ok(list: [H2Setting]) -> bool {
+    for x in list {
+        let ok = match x.id {
+            2 | 8 | 9 => x.value <= 1,
+            4 => x.value <= 2147483647,
+            5 => x.value >= 16384 && x.value <= 16777215,
+            _ => true,
+        }
+        if !ok { return false }
+    }
+    true
+}
+pub fn h2_settings_pack(mut out: Vec<u8>, list: [H2Setting]) {
+    for x in list {
+        out.push(((x.id >> 8) & 255).to_u8())
+        out.push((x.id & 255).to_u8())
+        put_be32(mut out, x.value)
+    }
+}
+pub fn H2Session.submit_settings(mut s: H2Session, move list: Vec<H2Setting>) -> i32 {
+    if !h2_settings_ok(list) { return NG_INVALID_ARGUMENT }
+    let pri = s.no_priorities
+    for x in list {
+        if x.id != 9 { continue }
+        if pri == 4294967295 { pri = x.value } else if x.value != pri { return NG_INVALID_ARGUMENT }
+    }
+    let data: Vec<u8> = []
+    h2_settings_pack(mut data, list)
+    s.urgent.push(H2Item { kind: FT_SETTINGS, data })
+    for x in list {
+        match x.id {
+            2 => { s.soon_push = x.value != 0 },
+            3 => { s.soon_streams = x.value },
+            8 => { s.soon_connect = x.value != 0 },
+            _ => {},
+        }
+        if x.id > 6 { s.note_custom(x) }
+    }
+    s.no_priorities = if pri == 4294967295 { 0 } else { pri }
+    s.inflight.push(list)
+    0
+}
+priv fn H2Session.note_custom(mut s: H2Session, x: H2Setting) {
+    for i in 0..s.custom_local.len() { if s.custom_local[i].id == x.id { s.custom_local[i].value = x.value; return } }
+    if s.custom_local.len() < 10 { s.custom_local.push(H2Setting { id: x.id, value: x.value }) }
+}
+
+/// A request (id 0), response, informational or trailing header block. `more`: DATA follows.
+/// Returns the id of the new stream for a request, else 0; or an error.
+pub fn H2Session.submit_headers(mut s: H2Session, id: u32, move text: Vec<u8>, move fields: Vec<HpackField>, end: bool, more: bool) -> i32 {
+    let flags = FL_END_HEADERS | (if end { FL_END_STREAM } else { 0 })
+    if id == 0 {
+        if s.server { return NG_PROTO }
+        if s.next_id > H2_MAX_ID { return NG_STREAM_ID }
+        let new = s.next_id
+        s.next_id += 2
+        s.syn.push(H2Item { kind: FT_HEADERS, flags, id: new, cat: HC_REQUEST, data: text, fields, more })
+        return new.to_i32()
+    }
+    let i = s.open_slot(id)
+    let item = H2Item { kind: FT_HEADERS, flags, id, data: text, fields, more }
+    if i != NO_SLOT && s.streams[i].state == SS_RESERVED { s.syn.push(item) } else { s.regular.push(item) }
+    0
+}
+pub fn H2Session.submit_push(mut s: H2Session, id: u32, move text: Vec<u8>, move fields: Vec<HpackField>) -> i32 {
+    if id == 0 || s.is_mine(id) { return NG_INVALID_ARGUMENT }
+    if !s.server { return NG_PROTO }
+    if s.next_id > H2_MAX_ID { return NG_STREAM_ID }
+    let new = s.next_id
+    s.next_id += 2
+    if s.open_slot(id) == NO_SLOT { return NG_STREAM_CLOSED }
+    let _ = s.open_stream(new, SS_RESERVED)
+    s.regular.push(H2Item { kind: FT_PUSH, flags: FL_END_HEADERS, id, other: new, data: text, fields })
+    new.to_i32()
+}
+/// ALTSVC and ORIGIN: the payload is ready.
+pub fn H2Session.submit_raw(mut s: H2Session, kind: u8, id: u32, move data: Vec<u8>) -> i32 {
+    if !s.server { return NG_INVALID_STATE }
+    if data.len() > H2_PAYLOAD { return NG_INVALID_ARGUMENT }
+    s.regular.push(H2Item { kind, id, data })
+    0
+}
+pub fn H2Session.set_window(mut s: H2Session, size: i64) -> i32 {
+    if size < 0 { return NG_INVALID_ARGUMENT }
+    let n = size - s.window_in
+    if n == 0 { return 0 }
+    if n < 0 {
+        // the peer keeps what it was given: later data pays the difference back
+        s.window_in += n
+        s.recv_size += n
+        s.reduction -= n
+        return 0
+    }
+    s.window_in = size
+    let back = std.num.min(s.reduction, n)
+    s.reduction -= back
+    s.recv_size += back
+    if n > back { s.add_window(0, n - back) }
+    0
+}
+pub fn H2Session.set_next_id(mut s: H2Session, id: i64) -> bool {
+    if id <= 0 || id > H2_MAX_ID.to_i64() || s.next_id.to_i64() > id || !s.is_mine(id.to_u32()) { return false }
+    s.next_id = id.to_u32()
+    true
+}
+
+// ---------------------------------------------------------------- flow control of what comes in
+
+priv fn window_due(local: i64, n: i64) -> bool { n > 0 && local > 0 && n >= local / 2 }
+
+/// The application used `n` bytes of the connection's window.
+pub fn H2Session.use_connection(mut s: H2Session, n: u64) {
+    if s.consumed > H2_MAX_WINDOW - n.to_i64() { s.terminate(H2_FLOW, ""); return }
+    s.consumed += n.to_i64()
+    if s.updating { return }
+    let k = std.num.min(s.consumed, s.recv_size)
+    if window_due(s.window_in, k) { s.recv_size -= k; s.consumed -= k; s.add_window(0, k) }
+}
+pub fn H2Session.use_stream(mut s: H2Session, id: u32, n: u64) {
+    let i = s.open_slot(id)
+    if i == NO_SLOT { return }
+    if s.streams[i].consumed > H2_MAX_WINDOW - n.to_i64() { s.terminate(H2_FLOW, ""); return }
+    s.streams[i].consumed += n.to_i64()
+    if s.streams[i].updating { return }
+    let k = std.num.min(s.streams[i].consumed, s.streams[i].recv)
+    if window_due(s.streams[i].local, k) { s.streams[i].recv -= k; s.streams[i].consumed -= k; s.add_window(id, k) }
+}
+/// Counts the payload of a DATA frame before it is read.
+priv fn H2Session.count_data(mut s: H2Session) {
+    if s.size == 0 { return }
+    let n = s.size.to_i64()
+    if s.recv_size > s.window_in - n { s.terminate(H2_FLOW, ""); return }
+    s.recv_size += n
+    let i = s.open_slot(s.id)
+    if i == NO_SLOT { return }
+    if s.streams[i].recv > s.streams[i].local - n { s.terminate(H2_FLOW, ""); return }
+    s.streams[i].recv += n
+}
+
+// ---------------------------------------------------------------- complaints
+
+fn h2_code_of(error: i32) -> u32 {
+    match error {
+        NG_STREAM_CLOSED => H2_CLOSED,
+        -523 => H2_COMPRESSION,
+        NG_FRAME_SIZE => H2_FRAME_SIZE,
+        NG_FLOW => H2_FLOW,
+        NG_REFUSED => H2_REFUSED,
+        NG_PROTO | NG_HTTP_HEADER | NG_HTTP_MESSAGE => H2_PROTOCOL,
+        NG_PUSH_CANCEL => H2_CANCEL,
+        _ => H2_INTERNAL,
+    }
+}
+/// A frame that breaks the rules: too many of them are fatal.
+priv fn H2Session.on_invalid(mut s: H2Session, error: i32) -> i32 {
+    s.invalid += 1
+    if s.invalid - 1 > s.max_invalid { s.too_many_invalid = true; return NG_CALLBACK }
+    if error <= -900 || error == NG_STREAM_CLOSED || error == NG_FLOW || error == NG_PROTO {
+        s.emit(H2Event { kind: HE_ERROR, a: error.to_i64() })
+    }
+    0
+}
+priv fn H2Session.bad_connection(mut s: H2Session, error: i32, reason: str) -> i32 {
+    let r = s.on_invalid(error)
+    if r != 0 { return r }
+    s.terminate(h2_code_of(error), reason)
+    0
+}
+priv fn H2Session.bad_block(mut s: H2Session, error: i32, reason: str) -> i32 {
+    let r = s.bad_connection(error, reason)
+    if r != 0 { r } else { NG_IGNORE }
+}
+priv fn H2Session.bad_stream(mut s: H2Session, id: u32, error: i32) -> i32 {
+    let _ = s.add_rst(id, h2_code_of(error), true)
+    s.on_invalid(error)
+}
+priv fn H2Session.glitch(mut s: H2Session) {
+    if s.goaway & GO_TERM != 0 { return }
+    if !s.glitches.take(s.now) { s.terminate(H2_CALM, "") }
+}
+
+// ---------------------------------------------------------------- HTTP messages
+
+priv fn is_name_byte(c: u8) -> bool {
+    c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c >= 94 && c <= 96 || c == 33 || c >= 35 && c <= 39 || c == 42 || c == 43 || c == 46 || c == 124 || c == 126
+}
+priv fn is_authority(s: [u8]) -> bool {
+    for c in s {
+        let ok = c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 59 || c == 33 || c >= 36 && c <= 46 || c == 61 || c == 91 || c == 93 || c == 95 || c == 126
+        if !ok { return false }
+    }
+    true
+}
+priv fn is_plain_value(s: [u8]) -> bool {
+    for c in s { if c < 32 && c != 9 || c == 127 { return false } }
+    true
+}
+/// A field value; RFC 9113 also forbids white space at both ends.
+priv fn is_field_value(s: [u8], lax: bool) -> bool {
+    if s.len() == 0 { return true }
+    let (a, b) = (s[0], s[s.len() - 1])
+    if !lax && (a == 32 || a == 9 || b == 32 || b == 9) { return false }
+    is_plain_value(s)
+}
+priv fn same_text(s: [u8], want: str) -> bool { let w: [u8] = want; same_bytes(s, w) }
+priv fn same_lower(s: [u8], want: str) -> bool {
+    let w: [u8] = want
+    if w.len() != s.len() { return false }
+    for i in 0..s.len() { if (if s[i] >= 65 && s[i] <= 90 { s[i] + 32 } else { s[i] }) != w[i] { return false } }
+    true
+}
+priv fn parse_length(s: [u8]) -> i64 {
+    if s.len() == 0 { return -1 }
+    let n: i64 = 0
+    for c in s {
+        if c < 48 || c > 57 || n > (9223372036854775807 - (c - 48).to_i64()) / 10 { return -1 }
+        n = n * 10 + (c - 48).to_i64()
+    }
+    n
+}
+priv fn is_method(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for c in s { if !is_name_byte(c) && !(c >= 65 && c <= 90) { return false } }
+    true
+}
+priv fn is_scheme(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s[i]
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 { continue }
+        if i == 0 || !(c >= 48 && c <= 57 || c == 43 || c == 45 || c == 46) { return false }
+    }
+    true
+}
+priv fn is_path(s: [u8]) -> bool {
+    for c in s { if c <= 32 || c == 127 { return false } }
+    true
+}
+
+/// The `u` and `i` members of a priority field (a structured dictionary); .None when it is malformed.
+priv fn parse_priority(s: [u8], from: u8) -> Option<u8> {
+    let urgency = from & 7
+    let inc = from & 128
+    let i: u64 = 0
+    let n = s.len()
+    while i < n && s[i] == 32 { i += 1 }
+    if i == n { return .Some(from) }
+    while true {
+        let start = i
+        if !(s[i] >= 97 && s[i] <= 122 || s[i] == 42) { return .None }
+        while i < n && (s[i] >= 97 && s[i] <= 122 || s[i] >= 48 && s[i] <= 57 || s[i] == 95 || s[i] == 45 || s[i] == 46 || s[i] == 42) { i += 1 }
+        let short = i - start == 1
+        let key = s[start]
+        let value: i64 = -1
+        // 1 boolean, 2 integer, 3 something else
+        let kind: u32 = 1
+        let truth = true
+        if i < n && s[i] == 61 {
+            i += 1
+            if i == n { return .None }
+            if s[i] == 63 {
+                if i + 1 >= n || s[i + 1] != 48 && s[i + 1] != 49 { return .None }
+                truth = s[i + 1] == 49
+                i += 2
+            } else if s[i] >= 48 && s[i] <= 57 || s[i] == 45 {
+                kind = 2
+                let minus = s[i] == 45
+                if minus { i += 1 }
+                let digits: u64 = 0
+                value = 0
+                while i < n && s[i] >= 48 && s[i] <= 57 && digits < 16 { value = value * 10 + (s[i] - 48).to_i64(); digits += 1; i += 1 }
+                if digits == 0 || digits > 15 { return .None }
+                if minus { value = -value }
+                if i < n && s[i] == 46 {
+                    kind = 3
+                    i += 1
+                    let some = false
+                    while i < n && s[i] >= 48 && s[i] <= 57 { i += 1; some = true }
+                    if !some { return .None }
+                }
+            } else {
+                kind = 3
+                let quoted = false
+                while i < n && (quoted || s[i] != 44 && s[i] != 59 && s[i] != 32) {
+                    if s[i] == 92 && quoted { i += 1 } else if s[i] == 34 { quoted = !quoted }
+                    i += 1
+                }
+                if quoted || i > n { return .None }
+            }
+        }
+        // parameters
+        while i < n && s[i] == 59 { while i < n && s[i] != 44 && s[i] != 32 { i += 1 } }
+        if short && key == 105 { if kind != 1 { return .None }; inc = if truth { 128 } else { 0 } }
+        if short && key == 117 { if kind != 2 || value < 0 || value > 7 { return .None }; urgency = value.to_u8() }
+        while i < n && (s[i] == 32 || s[i] == 9) { i += 1 }
+        if i == n { return .Some(urgency | inc) }
+        if s[i] != 44 { return .None }
+        i += 1
+        while i < n && (s[i] == 32 || s[i] == 9) { i += 1 }
+        if i == n { return .None }
+    }
+    .None
+}
+
+/// A pseudo header may come once.
+priv fn first_time(mut x: H2Stream, flag: u32, value: [u8]) -> bool {
+    if value.len() == 0 || x.http & flag != 0 { return false }
+    x.http |= flag
+    true
+}
+priv fn forbidden(token: i32, value: [u8]) -> bool {
+    match token {
+        TK_CONNECTION | TK_KEEP_ALIVE | TK_PROXY_CONNECTION | TK_TRANSFER_ENCODING | TK_UPGRADE => true,
+        TK_TE => !same_lower(value, "trailers"),
+        _ => false,
+    }
+}
+
+/// Checks one field of a message: 0 to pass it on, NG_IGNORE_FIELD, NG_REMOVE_FIELD or NG_HTTP_HEADER.
+priv fn on_field(mut x: H2Stream, name: [u8], value: [u8], token: i32, trailer: bool, request: bool, connect: bool, lax: bool) -> i32 {
+    if name.len() == 0 { x.http |= HF_NO_PSEUDO; return NG_IGNORE_FIELD }
+    if name[0] == 58 {
+        if token == TK_NONE || trailer || x.http & HF_NO_PSEUDO != 0 { return NG_HTTP_HEADER }
+    } else {
+        x.http |= HF_NO_PSEUDO
+        if token == TK_NONE {
+            for c in name {
+                if is_name_byte(c) { continue }
+                return if c >= 65 && c <= 90 { NG_HTTP_HEADER } else { NG_IGNORE_FIELD }
+            }
+        }
+    }
+    if forbidden(token, value) { return NG_HTTP_HEADER }
+    if !request {
+        if token == TK_STATUS {
+            if !first_time(mut x, HF_STATUS, value) || value.len() != 3 { return NG_HTTP_HEADER }
+            let n = parse_length(value)
+            if n < 100 || n > 999 || n == 101 { return NG_HTTP_HEADER }
+            x.status = n.to_i32()
+            return 0
+        }
+        if token == TK_CONTENT_LENGTH {
+            if x.status == 204 {
+                if x.length != -1 || !same_text(value, "0") { return NG_HTTP_HEADER }
+                x.length = 0
+                return NG_REMOVE_FIELD
+            }
+            if x.status / 100 == 1 { return NG_HTTP_HEADER }
+            if x.status / 100 == 2 && x.http & HF_CONNECT != 0 { return NG_REMOVE_FIELD }
+            if x.length != -1 { return NG_HTTP_HEADER }
+            x.length = parse_length(value)
+            return if x.length == -1 { NG_HTTP_HEADER } else { 0 }
+        }
+        if name[0] == 58 { return NG_HTTP_HEADER }
+        return if is_field_value(value, lax) { 0 } else { NG_IGNORE_FIELD }
+    }
+    match token {
+        TK_AUTHORITY => { if !is_authority(value) || !first_time(mut x, HF_AUTHORITY, value) { return NG_HTTP_HEADER } },
+        TK_METHOD => {
+            if !is_method(value) || !first_time(mut x, HF_METHOD, value) { return NG_HTTP_HEADER }
+            if same_text(value, "HEAD") { x.http |= HF_HEAD }
+            else if same_text(value, "OPTIONS") { x.http |= HF_OPTIONS }
+            else if same_text(value, "CONNECT") {
+                if x.id & 1 == 0 { return NG_HTTP_HEADER }
+                x.http |= HF_CONNECT
+            }
+        },
+        TK_PATH => {
+            if !is_path(value) || !first_time(mut x, HF_PATH, value) { return NG_HTTP_HEADER }
+            if value[0] == 47 { x.http |= HF_REGULAR } else if value.len() == 1 && value[0] == 42 { x.http |= HF_ASTERISK }
+        },
+        TK_SCHEME => {
+            if !is_scheme(value) || !first_time(mut x, HF_SCHEME, value) { return NG_HTTP_HEADER }
+            if same_lower(value, "http") || same_lower(value, "https") { x.http |= HF_HTTP }
+        },
+        TK_PROTOCOL => {
+            if !connect || !first_time(mut x, HF_PROTOCOL, value) { return NG_HTTP_HEADER }
+            if !is_field_value(value, lax) { return NG_HTTP_HEADER }
+        },
+        TK_HOST => {
+            if !is_authority(value) { return NG_IGNORE_FIELD }
+            if !first_time(mut x, HF_HOST, value) { return NG_HTTP_HEADER }
+        },
+        TK_CONTENT_LENGTH => {
+            if x.length != -1 { return NG_HTTP_HEADER }
+            x.length = parse_length(value)
+            if x.length == -1 { return NG_HTTP_HEADER }
+        },
+        TK_PRIORITY => {
+            if !is_field_value(value, lax) { x.http = x.http & (HF_PRIORITY ^ 0xffffffff) | HF_BAD_PRIORITY; return NG_IGNORE_FIELD }
+            if !trailer && x.id & 1 == 1 && x.http & HF_BAD_PRIORITY == 0 {
+                if parse_priority(value, x.http_pri) is .Some(p) { x.http_pri = p; x.http |= HF_PRIORITY }
+                else { x.http = x.http & (HF_PRIORITY ^ 0xffffffff) | HF_BAD_PRIORITY }
+            }
+        },
+        _ => {
+            if name[0] == 58 { return NG_HTTP_HEADER }
+            if !is_field_value(value, lax) { return NG_IGNORE_FIELD }
+        },
+    }
+    0
+}
+priv fn request_complete(x: H2Stream) -> bool {
+    if x.http & HF_PROTOCOL == 0 && x.http & HF_CONNECT != 0 {
+        return x.http & (HF_SCHEME | HF_PATH) == 0 && x.http & HF_AUTHORITY != 0
+    }
+    let all = HF_METHOD | HF_PATH | HF_SCHEME
+    if x.http & all != all || x.http & (HF_AUTHORITY | HF_HOST) == 0 { return false }
+    if x.http & HF_PROTOCOL != 0 && (x.http & HF_CONNECT == 0 || x.http & HF_AUTHORITY == 0) { return false }
+    x.http & HF_HTTP == 0 || x.http & HF_REGULAR != 0 || x.http & HF_OPTIONS != 0 && x.http & HF_ASTERISK != 0
+}
+priv fn response_complete(mut x: H2Stream) -> bool {
+    if x.http & HF_STATUS == 0 { return false }
+    let method = x.http & (HF_CONNECT | HF_HEAD | HF_OPTIONS)
+    if x.status / 100 == 1 {
+        x.http = method | HF_INTERIM
+        x.length = -1
+        x.status = -1
+        return true
+    }
+    x.http &= HF_INTERIM ^ 0xffffffff
+    if x.http & HF_HEAD != 0 || x.status == 304 || x.status == 204 { x.length = 0 }
+    else if x.http & HF_CONNECT != 0 { x.length = -1 }
+    true
+}
+priv fn body_complete(x: H2Stream) -> bool { x.http & HF_INTERIM == 0 && (x.length == -1 || x.length == x.got) }
+
+// ---------------------------------------------------------------- reading
+
+/// Starts to read the next frame, unless the session was ended.
+priv fn H2Session.next_frame(mut s: H2Session) {
+    if s.state == IS_IGN_ALL { return }
+    s.state = IS_HEAD
+    s.small.clear()
+    s.whole = []
+    s.pad = 0
+    s.left = 0
+    s.conts = 0
+}
+priv fn H2Session.expect(mut s: H2Session, state: u8, n: u64) { s.state = state; s.need = n; s.small.clear() }
+
+/// Collects `need` bytes in `small`.
+priv fn H2Session.fill(mut s: H2Session, d: [u8]) -> bool {
+    let n = std.num.min(s.need - s.small.len(), d.len() - s.pos)
+    s.small.push_bytes(d[s.pos..s.pos + n])
+    s.pos += n
+    s.small.len() == s.need
+}
+
+/// Reads `d`, the same bytes each time until all of them are used. Returns 0 at the end, 1 when
+/// `next_event` has something, or an error that ends the session.
+pub fn H2Session.recv(mut s: H2Session, d: [u8]) -> i32 {
+    while true {
+        if s.waiting() { return 1 }
+        if s.after != 0 { s.finish_event(); continue }
+        if s.state == IS_IGN_ALL || s.pos == 0 && !s.want_read() { break }
+        let from = s.pos
+        let state = s.state
+        let r = s.read_some(d)
+        if r < 0 { s.pos = 0; return r }
+        // no bytes used and the same state: more input is needed
+        if r == 0 { break }
+    }
+    if s.waiting() { return 1 }
+    s.pos = 0
+    if s.queue_size() > 5000 { return NG_FLOODED }
+    0
+}
+
+/// One step: 1 when there may be more to do with this input, 0 when it is used up.
+priv fn H2Session.read_some(mut s: H2Session, d: [u8]) -> i32 {
+    let have = d.len() - s.pos
+    match s.state {
+        IS_MAGIC => {
+            let magic: [u8] = H2_MAGIC
+            let n = std.num.min(24 - s.need, have)
+            if !same_bytes(d[s.pos..s.pos + n], magic[s.need..s.need + n]) { return NG_MAGIC }
+            s.need += n
+            s.pos += n
+            if s.need < 24 { return 0 }
+            s.expect(IS_FIRST, 9)
+            return 1
+        },
+        IS_FIRST => {
+            s.need = 9
+            if !s.fill(d) { return 0 }
+            if s.small[3] != FT_SETTINGS || s.small[4] & FL_ACK != 0 {
+                s.emit(H2Event { kind: HE_ERROR, a: NG_PROTO.to_i64() })
+                s.terminate(H2_PROTOCOL, "SETTINGS expected")
+                return 1
+            }
+            return s.on_head()
+        },
+        IS_HEAD => {
+            s.need = 9
+            if !s.fill(d) { return 0 }
+            return s.on_head()
+        },
+        IS_BYTES => {
+            let had = s.small.len()
+            let full = s.fill(d)
+            s.left -= s.small.len() - had
+            if !full { return 0 }
+            return s.on_bytes()
+        },
+        IS_WHOLE => {
+            let n = std.num.min(s.left, have)
+            s.whole.push_bytes(d[s.pos..s.pos + n])
+            s.pos += n
+            s.left -= n
+            if s.left > 0 { return 0 }
+            let r = s.on_whole()
+            s.next_frame()
+            return if r != 0 { r } else { 1 }
+        },
+        IS_BLOCK | IS_IGN_BLOCK => { return s.read_block(d) },
+        IS_CONT | IS_IGN_CONT => {
+            if !s.fill(d) { return 0 }
+            return s.on_continuation()
+        },
+        IS_PAD => {
+            if have == 0 { return 0 }
+            s.pad = d[s.pos].to_u64() + 1
+            s.pos += 1
+            s.left -= 1
+            s.use_stream(s.id, 1)
+            s.use_connection(1)
+            if s.state == IS_IGN_ALL { return 1 }
+            if s.pad - 1 > s.left { s.terminate(H2_PROTOCOL, "DATA: invalid padding"); return 1 }
+            if s.left == 0 && s.flags & FL_END_STREAM == 0 { s.glitch() }
+            if s.state != IS_IGN_ALL { s.state = IS_DATA }
+            return 1
+        },
+        IS_DATA => { return s.read_data(d) },
+        IS_IGN_DATA | IS_SKIP => {
+            let n = std.num.min(s.left, have)
+            s.pos += n
+            s.left -= n
+            if s.state == IS_IGN_DATA && n > 0 { s.use_connection(n) }
+            if s.left > 0 { return if n > 0 { 1 } else { 0 } }
+            s.next_frame()
+            return 1
+        },
+        _ => { return 0 },
+    }
+    0
+}
+
+priv fn H2Session.too_small(mut s: H2Session) -> i32 { s.terminate(H2_FRAME_SIZE, ""); 1 }
+priv fn H2Session.skip(mut s: H2Session) -> i32 {
+    s.glitch()
+    if s.state != IS_IGN_ALL { s.state = IS_SKIP }
+    1
+}
+priv fn H2Session.refuse(mut s: H2Session, reason: str) -> i32 { s.terminate(H2_PROTOCOL, reason); 1 }
+
+/// The nine bytes at the start of a frame are in `small`.
+priv fn H2Session.on_head(mut s: H2Session) -> i32 {
+    s.size = (s.small[0].to_u64() << 16) | (s.small[1].to_u64() << 8) | s.small[2].to_u64()
+    s.kind = s.small[3]
+    s.flags = s.small[4]
+    s.id = be32_at(s.small.view_of(), 5) & H2_MAX_ID
+    s.left = s.size
+    s.pad = 0
+    s.conts = 0
+    s.block.clear()
+    if s.size > s.local.frame.to_u64() { s.terminate(H2_FRAME_SIZE, "too large frame size"); return 1 }
+    let padded = s.flags & FL_PADDED != 0
+    match s.kind {
+        FT_DATA => {
+            let r = s.check_data()
+            if s.state == IS_IGN_ALL { return 1 }
+            s.count_data()
+            if s.state == IS_IGN_ALL { return 1 }
+            if r != 0 { s.state = IS_IGN_DATA; return 1 }
+            if padded {
+                if s.size < 1 { return s.refuse("DATA: insufficient padding space") }
+                s.state = IS_PAD
+                return 1
+            }
+            if s.size == 0 && s.flags & FL_END_STREAM == 0 { s.glitch() }
+            if s.state != IS_IGN_ALL { s.state = IS_DATA }
+        },
+        FT_HEADERS => {
+            if padded {
+                if s.size < 1 { return s.refuse("HEADERS: insufficient padding space") }
+                s.expect(IS_BYTES, 1)
+                return 1
+            }
+            if s.flags & FL_PRIORITY != 0 {
+                if s.size < 5 { return s.too_small() }
+                s.expect(IS_BYTES, 5)
+                return 1
+            }
+            s.small.clear()
+            return s.begin_block()
+        },
+        FT_PRIORITY => {
+            if s.size != 5 { return s.too_small() }
+            return s.skip()
+        },
+        FT_RST | FT_WINDOW => { if s.size != 4 { return s.too_small() }; s.expect(IS_BYTES, 4) },
+        FT_SETTINGS => {
+            let ack = s.flags & FL_ACK != 0
+            if s.size % 6 != 0 || ack && s.size > 0 { return s.too_small() }
+            if !ack && s.acks >= 1000 { return NG_FLOODED }
+            if s.size / 6 > s.max_settings { s.terminate(H2_CALM, "SETTINGS: too many setting entries"); return 1 }
+            s.state = IS_WHOLE
+        },
+        FT_PUSH => {
+            if padded {
+                if s.size < 1 { return s.refuse("PUSH_PROMISE: insufficient padding space") }
+                s.expect(IS_BYTES, 1)
+                return 1
+            }
+            if s.size < 4 { return s.too_small() }
+            s.expect(IS_BYTES, 4)
+        },
+        FT_PING => { if s.size != 8 { return s.too_small() }; s.expect(IS_BYTES, 8) },
+        FT_GOAWAY => { if s.size < 8 { return s.too_small() }; s.state = IS_WHOLE },
+        FT_CONT => { return s.refuse("CONTINUATION: unexpected") },
+        FT_ALTSVC => {
+            if s.server { return s.skip() }
+            if s.size < 2 { return s.too_small() }
+            s.state = IS_WHOLE
+        },
+        FT_ORIGIN => {
+            if s.server || s.id != 0 || s.flags & 0xF0 != 0 { return s.skip() }
+            s.state = IS_WHOLE
+        },
+        _ => { return s.skip() },
+    }
+    1
+}
+
+/// The fixed part of a frame is in `small`.
+priv fn H2Session.on_bytes(mut s: H2Session) -> i32 {
+    match s.kind {
+        FT_HEADERS | FT_PUSH => {
+            let after_pad: u64 = if s.kind == FT_PUSH { 4 } else if s.flags & FL_PRIORITY != 0 { 5 } else { 0 }
+            if s.pad == 0 && s.flags & FL_PADDED != 0 {
+                s.pad = s.small[0].to_u64() + 1
+                if s.pad + after_pad > 1 + s.left {
+                    return s.refuse(if s.kind == FT_PUSH { "PUSH_PROMISE: invalid padding" } else { "HEADERS: invalid padding" })
+                }
+                if after_pad > 0 { s.expect(IS_BYTES, after_pad); return 1 }
+                s.small.clear()
+            }
+            return s.begin_block()
+        },
+        FT_RST => {
+            let r = s.on_rst(be32_at(s.small.view_of(), 0))
+            s.next_frame()
+            return if r != 0 { r } else { 1 }
+        },
+        FT_WINDOW => {
+            let r = s.on_window((be32_at(s.small.view_of(), 0) & H2_MAX_ID).to_i64())
+            s.next_frame()
+            return if r != 0 { r } else { 1 }
+        },
+        _ => {
+            let r = s.on_ping()
+            s.next_frame()
+            return if r != 0 { r } else { 1 }
+        },
+    }
+    1
+}
+priv fn H2Session.on_whole(mut s: H2Session) -> i32 {
+    match s.kind {
+        FT_SETTINGS => s.on_settings(),
+        FT_GOAWAY => s.on_goaway(),
+        FT_ALTSVC => s.on_altsvc(),
+        _ => { s.on_origin(); 0 },
+    }
+}
+
+/// A HEADERS or PUSH_PROMISE frame begins its header block.
+priv fn H2Session.begin_block(mut s: H2Session) -> i32 {
+    let r = if s.kind == FT_PUSH { s.on_push() } else { s.on_headers() }
+    if r <= -900 { return r }
+    if s.state == IS_IGN_ALL { return 1 }
+    if r == NG_TEMPORAL {
+        let _ = s.add_rst(if s.kind == FT_PUSH { s.promised } else { s.id }, H2_INTERNAL, true)
+        s.state = IS_IGN_BLOCK
+        return 1
+    }
+    if r == NG_IGNORE {
+        if s.kind == FT_HEADERS { s.glitch() }
+        if s.state != IS_IGN_ALL { s.state = IS_IGN_BLOCK }
+        return 1
+    }
+    s.state = IS_BLOCK
+    1
+}
+priv fn H2Session.allow_new(s: H2Session) -> bool { s.goaway & (GO_TERM | GO_SENT) == 0 }
+
+priv fn H2Session.on_headers(mut s: H2Session) -> i32 {
+    let id = s.id
+    let i = s.open_slot(id)
+    if i == NO_SLOT {
+        s.cat = HC_REQUEST
+        if id == 0 { return s.bad_block(NG_PROTO, "request HEADERS: stream_id == 0") }
+        if !s.server {
+            if s.is_idle(id) { return s.bad_block(NG_PROTO, "request HEADERS: client received request") }
+            return NG_IGNORE
+        }
+        if !s.is_new(id) {
+            if s.is_mine(id) { return s.bad_block(NG_PROTO, "request HEADERS: invalid stream_id") }
+            return NG_IGNORE
+        }
+        s.last_recv = id
+        if s.local.streams <= s.incoming { return s.bad_block(NG_PROTO, "request HEADERS: max concurrent streams exceeded") }
+        if !s.allow_new() { return NG_IGNORE }
+        if s.small.len() == 5 && be32_at(s.small.view_of(), 0) & H2_MAX_ID == id { return s.bad_block(NG_PROTO, "request HEADERS: depend on itself") }
+        if s.soon_streams <= s.incoming { return s.refused() }
+        let _ = s.open_stream(id, SS_OPENING)
+        s.last_proc = id
+        return s.begin_headers(id, HC_REQUEST)
+    }
+    let mine = s.is_mine(id)
+    if s.streams[i].state == SS_RESERVED {
+        s.cat = HC_PUSHED
+        if s.server { return s.bad_block(NG_PROTO, "HEADERS: no HEADERS allowed from client in reserved state") }
+        if s.local.streams <= s.incoming { return s.bad_block(NG_PROTO, "push response HEADERS: max concurrent streams exceeded") }
+        if !s.allow_new() { return NG_IGNORE }
+        if s.soon_streams <= s.incoming { return s.refused() }
+        s.streams[i].state = SS_OPENED
+        s.streams[i].pushed = false
+        s.reserved -= 1
+        s.incoming += 1
+        return s.begin_headers(id, HC_PUSHED)
+    }
+    if s.streams[i].shut & SHUT_RD != 0 { return s.bad_block(NG_STREAM_CLOSED, "HEADERS: stream closed") }
+    if s.streams[i].state == SS_OPENING && mine {
+        s.cat = HC_RESPONSE
+        s.streams[i].state = SS_OPENED
+        return s.begin_headers(id, HC_RESPONSE)
+    }
+    s.cat = HC_HEADERS
+    if s.streams[i].http & HF_CONNECT != 0 && (s.server || s.streams[i].status / 100 == 2) {
+        s.glitch()
+        if s.state == IS_IGN_ALL { return 0 }
+        let r = s.bad_stream(id, NG_PROTO)
+        return if r != 0 { r } else { NG_IGNORE }
+    }
+    if mine && s.streams[i].state != SS_OPENED || !mine && s.streams[i].state == SS_CLOSING { return NG_IGNORE }
+    s.begin_headers(id, HC_HEADERS)
+}
+priv fn H2Session.refused(mut s: H2Session) -> i32 {
+    let r = s.bad_stream(s.id, NG_REFUSED)
+    if r != 0 { r } else { NG_IGNORE }
+}
+priv fn H2Session.on_push(mut s: H2Session) -> i32 {
+    s.promised = be32_at(s.small.view_of(), 0) & H2_MAX_ID
+    s.cat = HC_REQUEST
+    let id = s.id
+    if id == 0 { return s.bad_block(NG_PROTO, "PUSH_PROMISE: stream_id == 0") }
+    if s.server || s.local.push == 0 { return s.bad_block(NG_PROTO, "PUSH_PROMISE: push disabled") }
+    if !s.is_mine(id) { return s.bad_block(NG_PROTO, "PUSH_PROMISE: invalid stream_id") }
+    if !s.allow_new() { return NG_IGNORE }
+    if !s.is_new(s.promised) { return s.bad_block(NG_PROTO, "PUSH_PROMISE: invalid promised_stream_id") }
+    if s.is_idle(id) { return s.bad_block(NG_PROTO, "PUSH_PROMISE: stream in idle") }
+    s.last_recv = s.promised
+    let i = s.open_slot(id)
+    if i == NO_SLOT || s.streams[i].state == SS_CLOSING || !s.soon_push || s.reserved >= 200 {
+        let _ = s.add_rst(s.promised, H2_CANCEL, true)
+        return NG_IGNORE
+    }
+    if s.streams[i].shut & SHUT_RD != 0 { return s.bad_block(NG_STREAM_CLOSED, "PUSH_PROMISE: stream closed") }
+    if s.streams[i].http & HF_CONNECT != 0 && s.streams[i].status / 100 == 2 { return s.bad_block(NG_PROTO, "PUSH_PROMISE: not allowed in CONNECT stream") }
+    let _ = s.open_stream(s.promised, SS_RESERVED)
+    s.last_proc = s.promised
+    s.begin_headers(s.promised, HC_REQUEST)
+}
+/// The application gets a stream, if it can hold one more.
+priv fn H2Session.begin_headers(mut s: H2Session, id: u32, cat: u8) -> i32 {
+    s.text.clear()
+    s.fields.clear()
+    let i = s.app_slot(id)
+    if i != NO_SLOT {
+        if !s.streams[i].dead { s.memory -= s.streams[i].head_size; s.streams[i].head_size = 0 }
+        return 0
+    }
+    if s.closing { let _ = s.add_rst(id, H2_REFUSED, false); return NG_TEMPORAL }
+    if s.app_count >= s.local.streams.to_u64() || !s.has_memory(H2_STREAM_COST, false) {
+        s.rejected += 1
+        if s.rejected - 1 > s.max_rejected { return NG_CALLBACK }
+        let _ = s.add_rst(id, H2_CALM, false)
+        return NG_TEMPORAL
+    }
+    let _ = s.add_app(id)
+    s.rejected = 0
+    0
+}
+
+/// Decodes what has come of a header block.
+priv fn H2Session.read_block(mut s: H2Session, d: [u8]) -> i32 {
+    let n = std.num.min(s.left, d.len() - s.pos)
+    let trail = if s.pad > 0 { s.pad - 1 } else { 0 }
+    let body = std.num.min(n, if s.left > trail { s.left - trail } else { 0 })
+    let last = s.flags & FL_END_HEADERS != 0 && s.left - body == trail
+    let from = s.pos
+    s.pos += n
+    s.left -= n
+    let use = s.state == IS_BLOCK
+    if body > 0 || last {
+        let r: i32 = 0
+        if s.block.len() == 0 {
+            let at: u64 = 0
+            r = s.decode(d[from..from + body], mut at, use)
+            if r == 0 && at < body { s.block.push_bytes(d[from + at..from + body]) }
+            if r == NG_TEMPORAL { let left = d[from + at..from + body]; s.block.push_bytes(left) }
+        } else {
+            let block = std.mem.take(mut s.block)
+            block.push_bytes(d[from..from + body])
+            let at: u64 = 0
+            r = s.decode(block.view_of(), mut at, use)
+            if at < block.len() { if at > 0 { block.drop_front(at) }; s.block = block }
+        }
+        if r <= -900 { return r }
+        if s.state == IS_IGN_ALL { return 1 }
+        if r == NG_TEMPORAL {
+            // the stream is refused; the rest of the block still changes the table
+            let id = if s.kind == FT_PUSH { s.promised } else { s.id }
+            let _ = s.add_rst(id, H2_INTERNAL, true)
+            s.state = IS_IGN_BLOCK
+            let block = std.mem.take(mut s.block)
+            let at: u64 = 0
+            r = s.decode(block.view_of(), mut at, false)
+            if r == 0 && at < block.len() { block.drop_front(at); s.block = block }
+        }
+        if r == 0 && last && !s.hd.end(s.block.len()) { r = -523 }
+        if r == -523 {
+            let id = if s.kind == FT_PUSH { s.promised } else { s.id }
+            let i = s.open_slot(id)
+            if s.state == IS_BLOCK && i != NO_SLOT && s.streams[i].state != SS_CLOSING { let _ = s.add_rst(id, H2_COMPRESSION, true) }
+            s.terminate(H2_COMPRESSION, "")
+            return 1
+        }
+    }
+    if s.left > 0 { return if n > 0 { 1 } else { 0 } }
+    if s.flags & FL_END_HEADERS == 0 {
+        s.expect(if s.state == IS_BLOCK { IS_CONT } else { IS_IGN_CONT }, 9)
+        s.pad = 0
+        return 1
+    }
+    let r: i32 = if s.state == IS_BLOCK { s.block_done() } else { 0 }
+    s.next_frame()
+    if r != 0 { r } else { 1 }
+}
+priv fn H2Session.on_continuation(mut s: H2Session) -> i32 {
+    let size = (s.small[0].to_u64() << 16) | (s.small[1].to_u64() << 8) | s.small[2].to_u64()
+    if s.small[3] != FT_CONT || be32_at(s.small.view_of(), 5) & H2_MAX_ID != s.id {
+        return s.refuse("unexpected non-CONTINUATION frame or stream_id is invalid")
+    }
+    s.conts += 1
+    if s.conts > 8 { return NG_CONTINUATIONS }
+    if size > s.local.frame.to_u64() { s.terminate(H2_FRAME_SIZE, "too large frame size"); return 1 }
+    s.flags |= s.small[4] & FL_END_HEADERS
+    s.left = size
+    s.size += size
+    s.state = if s.state == IS_CONT { IS_BLOCK } else { IS_IGN_BLOCK }
+    1
+}
+
+/// Decodes the complete fields of `d` from `at`. NG_TEMPORAL when the stream had to be given up.
+priv fn H2Session.decode(mut s: H2Session, d: [u8], mut at: u64, use: bool) -> i32 {
+    let id = if s.kind == FT_PUSH { s.promised } else { s.id }
+    let i = if use { s.open_slot(id) } else { NO_SLOT }
+    let request = s.server || s.kind == FT_PUSH
+    // on a server every header block after the first is a trailer; on a client, after the final response
+    let trailer = i != NO_SLOT && s.kind == FT_HEADERS && s.cat == HC_HEADERS && (s.server || s.streams[i].http & HF_INTERIM == 0)
+    let text = std.mem.take(mut s.text)
+    let r: i32 = 0
+    while true {
+        let before = text.len()
+        let step = s.hd.step(d, mut at, mut text)
+        if step is .More { break }
+        if step is .Bad { r = -523; break }
+        let .Field(f) = step else { continue }
+        if i == NO_SLOT { text.truncate(before); continue }
+        r = s.take_field(i, f, text.view_of(), request, trailer)
+        if r == NG_IGNORE_FIELD || r == NG_REMOVE_FIELD { text.truncate(before); r = 0; continue }
+        if r != 0 { break }
+        s.fields.push(f)
+    }
+    s.text = text
+    r
+}
+priv fn H2Session.take_field(mut s: H2Session, i: u64, f: HpackField, text: [u8], request: bool, trailer: bool) -> i32 {
+    let name = text[f.at..f.at + f.name]
+    let value = text[f.at + f.name..f.at + f.name + f.value]
+    let r = on_field(mut s.streams[i], name, value, f.token, trailer, request, s.server && s.soon_connect, s.lax_space)
+    if r == NG_HTTP_HEADER {
+        let b = s.bad_stream(s.streams[i].id, NG_HTTP_HEADER)
+        if b != 0 { return b }
+        s.glitch()
+        return NG_TEMPORAL
+    }
+    if r != 0 { return r }
+    if !s.streams[i].app { return NG_TEMPORAL }
+    if s.streams[i].dead { return 0 }
+    let size = f.name + f.value + HPACK_OVERHEAD
+    let most = std.num.min(s.local.headers.to_u64(), 16777215)
+    if !s.has_memory(size, !s.server && s.is_mine(s.streams[i].id)) || s.fields.len() >= s.max_pairs || s.streams[i].head_size + size > most {
+        let _ = s.add_rst(s.streams[i].id, H2_CALM, false)
+        return NG_TEMPORAL
+    }
+    s.streams[i].head_size += size
+    s.memory += size
+    0
+}
+/// A complete header block of a stream was read.
+priv fn H2Session.block_done(mut s: H2Session) -> i32 {
+    let i = s.open_slot(s.id)
+    if i == NO_SLOT || s.streams[i].state == SS_CLOSING { return 0 }
+    let id = if s.kind == FT_PUSH { s.promised } else { s.id }
+    let ends = s.flags & FL_END_STREAM != 0 && s.kind == FT_HEADERS
+    let ok = true
+    if s.kind == FT_PUSH {
+        let k = s.open_slot(id)
+        if k != NO_SLOT {
+            ok = request_complete(s.streams[k])
+            s.streams[k].http &= HF_CONNECT | HF_HEAD | HF_OPTIONS
+            s.streams[k].length = -1
+        }
+    } else {
+        if s.cat == HC_REQUEST {
+            ok = request_complete(s.streams[i])
+            if ok && s.streams[i].http & HF_PROTOCOL == 0 && s.streams[i].http & HF_CONNECT != 0 { s.streams[i].length = -1 }
+        } else if s.cat != HC_HEADERS || s.streams[i].http & HF_INTERIM != 0 { ok = response_complete(mut s.streams[i]) }
+        else { ok = ends }
+        if ok && ends { ok = body_complete(s.streams[i]) }
+    }
+    if !ok {
+        let r = s.bad_stream(id, NG_HTTP_MESSAGE)
+        if r != 0 { return r }
+        s.glitch()
+        if ends && s.state != IS_IGN_ALL { s.streams[i].shut |= SHUT_RD }
+        return 0
+    }
+    s.frames_in += 1
+    let k = s.app_slot(id)
+    if k != NO_SLOT && !s.streams[k].dead {
+        s.streams[k].kept += s.streams[k].head_size
+        s.streams[k].head_size = 0
+        let cat = if s.kind == FT_PUSH { HC_REQUEST } else { s.cat }
+        s.emit(H2Event {
+            kind: HE_HEADERS, id, a: cat.to_i64(), b: s.flags.to_i64(),
+            text: std.mem.take(mut s.text), fields: std.mem.take(mut s.fields),
+        })
+    }
+    if s.kind == FT_HEADERS {
+        s.after = HE_HEADERS
+        s.after_id = id
+        s.after_n = if ends { 1 } else { 0 }
+        if s.server && s.cat == HC_REQUEST && s.streams[i].http & HF_PRIORITY != 0 { s.after_n += 2 }
+    }
+    0
+}
+
+/// What the protocol does when the application has heard of an event.
+priv fn H2Session.finish_event(mut s: H2Session) {
+    let kind = std.mem.replace(mut s.after, 0)
+    let id = s.after_id
+    let i = s.open_slot(id)
+    match kind {
+        HE_HEADERS | HE_END => {
+            if i == NO_SLOT { return }
+            if s.after_n & 2 != 0 && s.streams[i].pri != s.streams[i].http_pri {
+                let was = s.streams[i].queued
+                if was { s.unschedule(i) }
+                s.streams[i].pri = s.streams[i].http_pri
+                if was { s.schedule(i) }
+            }
+            if s.after_n & 1 != 0 { s.streams[i].shut |= SHUT_RD; s.close_if_shut(id) }
+        },
+        HE_DATA => {
+            let k = s.app_slot(id)
+            if k == NO_SLOT || s.streams[k].dead { return }
+            if s.streams[k].reading { s.use_stream(id, s.after_n) } else { s.streams[k].paused += s.after_n }
+            if s.streams[k].app && s.streams[k].out.len() - s.streams[k].out_from > 4096 { s.emit(H2Event { kind: HE_FLUSH }) }
+        },
+        HE_GOAWAY => { s.close_after(s.after_n.to_u32(), false) },
+        _ => {},
+    }
+}
+/// Closes the streams after `last` that a GOAWAY frame leaves behind: ours, or those of the peer.
+priv fn H2Session.close_after(mut s: H2Session, last: u32, incoming: bool) {
+    let gone: Vec<u32> = []
+    for i in 0..s.streams.len() {
+        if s.streams[i].open && s.streams[i].id > last && s.is_mine(s.streams[i].id) != incoming { gone.push(s.streams[i].id) }
+    }
+    for id in gone { s.close_stream(id, H2_REFUSED) }
+}
+
+/// May this DATA frame come? 0 yes, NG_IGNORE to drop it; a session that ends has the state for it.
+priv fn H2Session.check_data(mut s: H2Session) -> i32 {
+    if s.id == 0 { s.terminate(H2_PROTOCOL, "DATA: stream_id == 0"); return NG_IGNORE }
+    if s.is_idle(s.id) { s.terminate(H2_PROTOCOL, "DATA: stream in idle"); return NG_IGNORE }
+    let i = s.open_slot(s.id)
+    if i == NO_SLOT { return NG_IGNORE }
+    if s.streams[i].shut & SHUT_RD != 0 { s.terminate(H2_CLOSED, "DATA: stream in half-closed(remote)"); return NG_IGNORE }
+    if s.streams[i].state == SS_CLOSING { return NG_IGNORE }
+    if s.is_mine(s.id) {
+        if s.streams[i].state != SS_OPENED { s.terminate(H2_PROTOCOL, "DATA: stream not opened"); return NG_IGNORE }
+    } else if s.streams[i].state == SS_RESERVED { s.terminate(H2_PROTOCOL, "DATA: stream in reserved"); return NG_IGNORE }
+    0
+}
+
+priv fn H2Session.read_data(mut s: H2Session, d: [u8]) -> i32 {
+    let i = s.open_slot(s.id)
+    if i == NO_SLOT { s.state = IS_IGN_DATA; return 1 }
+    let n = std.num.min(s.left, d.len() - s.pos)
+    let trail = if s.pad > 0 { s.pad - 1 } else { 0 }
+    let body = std.num.min(n, if s.left > trail { s.left - trail } else { 0 })
+    let from = s.pos
+    if body > 0 {
+        // the padding, if any, is read by the next step
+        s.pos += body
+        s.left -= body
+        s.streams[i].got += body.to_i64()
+        if s.streams[i].http & HF_INTERIM != 0 || s.streams[i].length != -1 && s.streams[i].got > s.streams[i].length {
+            s.use_connection(body)
+            let r = s.bad_stream(s.id, NG_PROTO)
+            if r != 0 { return r }
+            s.glitch()
+            if s.state != IS_IGN_ALL { s.state = IS_IGN_DATA }
+            return 1
+        }
+        s.use_connection(body)
+        let k = s.app_slot(s.id)
+        if k == NO_SLOT || s.streams[k].dead { return 1 }
+        s.streams[k].received += body
+        s.streams[k].inbound += body
+        s.streams[k].chunks.push(body)
+        s.streams[k].inbound_mem += body + H2_CHUNK_COST
+        s.queued_in += body + H2_CHUNK_COST
+        s.memory += body + H2_CHUNK_COST
+        s.emit(H2Event { kind: HE_DATA, id: s.id, a: from.to_i64(), b: (from + body).to_i64() })
+        s.after = HE_DATA
+        s.after_id = s.id
+        s.after_n = body
+        return 1
+    }
+    if n > 0 {
+        s.pos += n
+        s.left -= n
+        s.use_stream(s.id, n)
+        s.use_connection(n)
+        return 1
+    }
+    if s.left > 0 { return 0 }
+    let r = s.data_done(i)
+    s.next_frame()
+    if r != 0 { r } else { 1 }
+}
+priv fn H2Session.data_done(mut s: H2Session, i: u64) -> i32 {
+    if s.streams[i].state == SS_CLOSING { return 0 }
+    let ends = s.flags & FL_END_STREAM != 0
+    if ends && !body_complete(s.streams[i]) {
+        let r = s.bad_stream(s.id, NG_HTTP_MESSAGE)
+        if r != 0 { return r }
+        s.glitch()
+        if s.state != IS_IGN_ALL { s.streams[i].shut |= SHUT_RD }
+        return 0
+    }
+    s.frames_in += 1
+    if ends && s.streams[i].app && !s.streams[i].dead { s.emit(H2Event { kind: HE_END, id: s.id }) }
+    else if s.size == 0 {
+        s.invalid += 1
+        if s.invalid - 1 > s.max_invalid { s.too_many_invalid = true; return NG_CALLBACK }
+    }
+    if ends { s.after = HE_END; s.after_id = s.id; s.after_n = 1 }
+    0
+}
+
+priv fn H2Session.on_rst(mut s: H2Session, code: u32) -> i32 {
+    let id = s.id
+    if id == 0 { return s.bad_connection(NG_PROTO, "RST_STREAM: stream_id == 0") }
+    if s.is_idle(id) { return s.bad_connection(NG_PROTO, "RST_STREAM: stream in idle") }
+    let i = s.slot(id)
+    if i != NO_SLOT { s.streams[i].shut |= SHUT_RD; s.streams[i].peer_reset = true }
+    s.frames_in += 1
+    s.close_stream(id, code)
+    if !s.server || s.goaway & GO_SUBMITTED != 0 || s.resets.take(s.now) { return 0 }
+    s.add_goaway(s.last_recv, H2_INTERNAL, "", false)
+}
+priv fn H2Session.on_ping(mut s: H2Session) -> i32 {
+    if s.id != 0 { return s.bad_connection(NG_PROTO, "PING: stream_id != 0") }
+    let ack = s.flags & FL_ACK != 0
+    let data = std.mem.take(mut s.small)
+    if !ack && !s.is_closing() { let r = s.add_ping(true, data.view_of()); if r != 0 { return r } }
+    s.frames_in += 1
+    s.emit(H2Event { kind: if ack { HE_PING_ACK } else { HE_PING }, text: data })
+    0
+}
+priv fn H2Session.on_window(mut s: H2Session, n: i64) -> i32 {
+    if s.id == 0 {
+        if n == 0 { return s.bad_connection(NG_PROTO, "WINDOW_UPDATE: window_size_increment == 0") }
+        if H2_MAX_WINDOW - n < s.window_out { return s.bad_connection(NG_FLOW, "") }
+        s.window_out += n
+        s.frames_in += 1
+        return 0
+    }
+    if s.is_idle(s.id) { return s.bad_connection(NG_PROTO, "WINDOW_UPDATE to idle stream") }
+    let i = s.open_slot(s.id)
+    if i == NO_SLOT { return 0 }
+    if s.streams[i].state == SS_RESERVED && !s.is_mine(s.id) { return s.bad_connection(NG_PROTO, "WINDOW_UPADATE to reserved stream") }
+    if n == 0 { return s.bad_connection(NG_PROTO, "WINDOW_UPDATE: window_size_increment == 0") }
+    if H2_MAX_WINDOW - n < s.streams[i].remote { return s.bad_connection(NG_FLOW, "WINDOW_UPDATE: window size overflow") }
+    s.streams[i].remote += n
+    if s.streams[i].remote > 0 && s.streams[i].defer & 2 != 0 { s.resume(i, 2) }
+    s.frames_in += 1
+    0
+}
+priv fn H2Session.on_goaway(mut s: H2Session) -> i32 {
+    if s.id != 0 { return s.bad_connection(NG_PROTO, "GOAWAY: stream_id != 0") }
+    let last = be32_at(s.whole.view_of(), 0) & H2_MAX_ID
+    let code = be32_at(s.whole.view_of(), 4)
+    if last > 0 && !s.is_mine(last) || s.remote_last < last { return s.bad_connection(NG_PROTO, "GOAWAY: invalid last_stream_id") }
+    s.goaway |= GO_RECV
+    s.remote_last = last
+    s.frames_in += 1
+    s.emit(H2Event { kind: HE_GOAWAY, a: code.to_i64(), b: last.to_i64(), text: s.whole.slice(8, s.whole.len()) })
+    s.after = HE_GOAWAY
+    s.after_id = 0
+    s.after_n = last.to_u64()
+    0
+}
+priv fn H2Session.on_altsvc(mut s: H2Session) -> i32 {
+    let n = be16_at(s.whole.view_of(), 0)
+    if n > s.whole.len() - 2 { s.terminate(H2_FRAME_SIZE, ""); return 0 }
+    if (s.id == 0) == (n == 0) { return s.on_invalid(NG_PROTO) }
+    if s.id != 0 {
+        let i = s.open_slot(s.id)
+        if i == NO_SLOT || s.streams[i].state == SS_CLOSING { return 0 }
+    }
+    if s.whole.len() == 2 + n { return s.on_invalid(NG_PROTO) }
+    s.frames_in += 1
+    s.emit(H2Event { kind: HE_ALTSVC, id: s.id, a: n.to_i64(), text: s.whole.slice(2, s.whole.len()) })
+    0
+}
+priv fn H2Session.on_origin(mut s: H2Session) {
+    let at: u64 = 0
+    while at < s.whole.len() {
+        if at + 2 > s.whole.len() { return }
+        let n = be16_at(s.whole.view_of(), at)
+        if at + 2 + n > s.whole.len() { return }
+        at += 2 + n
+    }
+    s.frames_in += 1
+    s.emit(H2Event { kind: HE_ORIGIN, text: std.mem.take(mut s.whole) })
+}
+
+priv fn H2Session.on_settings(mut s: H2Session) -> i32 {
+    if s.id != 0 { return s.bad_connection(NG_PROTO, "SETTINGS: stream_id != 0") }
+    if s.flags & FL_ACK != 0 {
+        let .Some(list) = s.inflight.try_remove(0) else { return s.bad_connection(NG_PROTO, "SETTINGS: unexpected ACK") }
+        if !s.apply_local(list) { return s.bad_connection(NG_FLOW, "") }
+        s.frames_in += 1
+        s.emit(H2Event { kind: HE_SETTINGS_ACK })
+        return 0
+    }
+    if !s.remote_seen { s.remote.streams = 4294967295; s.remote_seen = true }
+    // of several values for one setting the last counts, but a smaller table in between is applied too
+    let list: Vec<H2Setting> = []
+    let least: u32 = 4294967295
+    let at: u64 = 0
+    while at < s.whole.len() {
+        let x = H2Setting { id: be16_at(s.whole.view_of(), at).to_u32(), value: be32_at(s.whole.view_of(), at + 2) }
+        at += 6
+        if x.id == 1 && x.value < least { least = x.value }
+        let found = false
+        if x.id >= 1 && x.id <= 6 || x.id == 8 || x.id == 9 {
+            for k in 0..list.len() { if list[k].id == x.id { list[k].value = x.value; found = true; break } }
+        }
+        if !found { list.push(x) }
+    }
+    for x in list {
+        match x.id {
+            1 => {
+                if least < x.value { s.he.resize(least.to_u64()) }
+                s.he.resize(x.value.to_u64())
+                s.remote.table = x.value
+            },
+            2 => {
+                if x.value > 1 { return s.bad_connection(NG_PROTO, "SETTINGS: invalid SETTINGS_ENBLE_PUSH") }
+                if !s.server && x.value != 0 { return s.bad_connection(NG_PROTO, "SETTINGS: server attempted to enable push") }
+                s.remote.push = x.value
+            },
+            3 => { s.remote.streams = x.value },
+            4 => {
+                if x.value > 2147483647 { return s.bad_connection(NG_FLOW, "SETTINGS: too large SETTINGS_INITIAL_WINDOW_SIZE") }
+                if !s.shift_remote(x.value.to_i64() - s.remote.window.to_i64()) { return s.bad_connection(NG_FLOW, "") }
+                s.remote.window = x.value
+            },
+            5 => {
+                if x.value < 16384 || x.value > 16777215 { return s.bad_connection(NG_PROTO, "SETTINGS: invalid SETTINGS_MAX_FRAME_SIZE") }
+                s.remote.frame = x.value
+            },
+            6 => { s.remote.headers = x.value },
+            8 => {
+                if x.value > 1 { return s.bad_connection(NG_PROTO, "SETTINGS: invalid SETTINGS_ENABLE_CONNECT_PROTOCOL") }
+                if !s.server && s.remote.connect != 0 && x.value == 0 { return s.bad_connection(NG_PROTO, "SETTINGS: server attempted to disable SETTINGS_ENABLE_CONNECT_PROTOCOL") }
+                s.remote.connect = x.value
+            },
+            9 => {
+                if x.value > 1 { return s.bad_connection(NG_PROTO, "SETTINGS: invalid SETTINGS_NO_RFC7540_PRIORITIES") }
+                if s.remote_no_priorities != 4294967295 && s.remote_no_priorities != x.value { return s.bad_connection(NG_PROTO, "SETTINGS: SETTINGS_NO_RFC7540_PRIORITIES cannot be changed") }
+                s.remote_no_priorities = x.value
+            },
+            _ => {},
+        }
+        if x.id > 6 {
+            for k in 0..s.custom.len() { if s.custom[k].id == x.id { s.custom[k].value = x.value; s.custom_seen[k] = true } }
+        }
+    }
+    if s.remote_no_priorities == 4294967295 { s.remote_no_priorities = 0 }
+    if !s.is_closing() {
+        if s.acks >= 1000 { return NG_FLOODED }
+        s.urgent.push(H2Item { kind: FT_SETTINGS, flags: FL_ACK })
+        s.acks += 1
+    }
+    s.frames_in += 1
+    s.emit(H2Event { kind: HE_SETTINGS })
+    0
+}
+/// The peer's initial window changed: so do the windows of its streams.
+priv fn H2Session.shift_remote(mut s: H2Session, by: i64) -> bool {
+    for i in 0..s.streams.len() {
+        if !s.streams[i].open { continue }
+        let n = s.streams[i].remote + by
+        if n > H2_MAX_WINDOW || n < -2147483648 { return false }
+        s.streams[i].remote = n
+        if n > 0 && s.streams[i].defer & 2 != 0 { s.resume(i, 2) }
+    }
+    true
+}
+/// Our SETTINGS were acknowledged and count from now on.
+priv fn H2Session.apply_local(mut s: H2Session, list: [H2Setting]) -> bool {
+    let least: u32 = 4294967295
+    let table: Option<u32> = .None
+    for x in list {
+        if x.id == 1 { table = .Some(x.value); least = std.num.min(least, x.value) }
+    }
+    if table is .Some(t) {
+        if least < t { s.hd.resize(least.to_u64()) }
+        s.hd.resize(t.to_u64())
+    }
+    let window: i64 = -1
+    for x in list { if x.id == 4 { window = x.value.to_i64() } }
+    if window >= 0 {
+        let by = window - s.local.window.to_i64()
+        for i in 0..s.streams.len() {
+            if !s.streams[i].open { continue }
+            let n = s.streams[i].local + by
+            if n > H2_MAX_WINDOW || n < -2147483648 || n - s.streams[i].recv > H2_MAX_WINDOW { return false }
+            s.streams[i].local = n
+            if !s.streams[i].updating { let id = s.streams[i].id; s.use_stream(id, 0) }
+        }
+    }
+    for x in list {
+        match x.id {
+            1 => { s.local.table = x.value },
+            2 => { s.local.push = x.value },
+            3 => { s.local.streams = x.value },
+            4 => { s.local.window = x.value },
+            5 => { s.local.frame = x.value },
+            6 => { s.local.headers = x.value },
+            8 => { s.local.connect = x.value },
+            _ => {},
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- the application's side of streams
+
+/// Data of the application for a stream. `req` numbers the write; 0 when nobody waits for it.
+pub fn H2Session.write(mut s: H2Session, id: u32, d: [u8], req: u32) -> bool {
+    let i = s.app_slot(id)
+    if i == NO_SLOT || !s.streams[i].writable || s.streams[i].dead { return false }
+    s.streams[i].out.push_bytes(d)
+    s.wrote(i, d.len(), req)
+    true
+}
+fn H2Session.wrote(mut s: H2Session, i: u64, n: u64, req: u32) {
+    s.memory += n
+    s.queued_out += n
+    if req != 0 { s.streams[i].writes.push(H2Write { end: s.streams[i].out_base + s.streams[i].out.len(), req }) }
+    s.resume(i, 1)
+}
+/// No more data for this stream.
+pub fn H2Session.shutdown(mut s: H2Session, id: u32) {
+    let i = s.app_slot(id)
+    if i == NO_SLOT { return }
+    s.streams[i].writable = false
+    s.resume(i, 1)
+}
+/// The application read all but `left` of the bytes it was given; other data may take the memory.
+pub fn H2Session.consumed_to(mut s: H2Session, id: u32, left: u64) {
+    let i = s.app_slot(id)
+    if i == NO_SLOT || s.streams[i].dead || left >= s.streams[i].inbound { return }
+    let used = s.streams[i].inbound - left
+    let mem = used
+    while used > 0 {
+        let k = s.streams[i].chunks_from
+        let n = s.streams[i].chunks[k]
+        if used < n { s.streams[i].chunks[k] = n - used; break }
+        used -= n
+        mem += H2_CHUNK_COST
+        s.streams[i].chunks_from += 1
+    }
+    if s.streams[i].chunks_from == s.streams[i].chunks.len() { s.streams[i].chunks.clear(); s.streams[i].chunks_from = 0 }
+    else if s.streams[i].chunks_from > 256 { let k = s.streams[i].chunks_from; s.streams[i].chunks.drop_front(k); s.streams[i].chunks_from = 0 }
+    s.streams[i].inbound = left
+    s.streams[i].inbound_mem -= mem
+    s.memory -= mem
+    s.queued_in -= mem
+}
+/// The application wants data of the stream; what came while it did not is counted as used now.
+pub fn H2Session.read_start(mut s: H2Session, id: u32) {
+    let i = s.app_slot(id)
+    if i == NO_SLOT { return }
+    s.streams[i].reading = true
+    let n = std.mem.replace(mut s.streams[i].paused, 0)
+    s.use_stream(id, n)
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Appends what may be sent now to `out`. 1 when `next_event` has something to tell first, 0 when done.
+pub fn H2Session.send(mut s: H2Session, mut out: Vec<u8>) -> i32 {
+    s.sending = true
+    if !s.server && !s.preface { s.preface = true; out.push_str(H2_MAGIC) }
+    while s.sends.len() == s.sends_from {
+        if s.urgent.len() > 0 { let x = s.urgent.pop(); s.send_item(move x, mut out) }
+        else if s.regular.len() > 0 { let x = s.regular.pop(); s.send_item(move x, mut out) }
+        else if s.syn.len() > 0 && s.may_open() { let x = s.syn.pop(); s.send_item(move x, mut out) }
+        else {
+            if s.window_out <= 0 { break }
+            let i = s.next_stream()
+            if i == NO_SLOT { break }
+            s.send_data(i, mut out)
+        }
+    }
+    s.sending = false
+    if s.sends.len() > s.sends_from { 1 } else { 0 }
+}
+
+priv fn H2Session.may_send(s: H2Session, i: u64) -> i32 {
+    if i == NO_SLOT { NG_STREAM_CLOSED } else if s.is_closing() { NG_CLOSING } else if s.streams[i].shut & SHUT_WR != 0 { NG_SHUT_WR } else { 0 }
+}
+/// Can this frame still be sent? For HEADERS it also finds out what kind of block it is.
+priv fn H2Session.check_item(mut s: H2Session, mut x: H2Item) -> i32 {
+    let i = s.open_slot(x.id)
+    match x.kind {
+        FT_HEADERS => {
+            if x.cat == HC_REQUEST {
+                let k = s.open_stream(x.id, SS_INITIAL)
+                if x.canceled { return NG_STREAM_CLOSING }
+                if s.goaway & GO_RECV != 0 || s.is_closing() { return NG_START }
+                for f in x.fields {
+                    if f.token != TK_METHOD { continue }
+                    let v = x.data.view_of()[f.at + f.name..f.at + f.name + f.value]
+                    if same_text(v, "CONNECT") { s.streams[k].http |= HF_CONNECT } else if same_text(v, "HEAD") { s.streams[k].http |= HF_HEAD }
+                    break
+                }
+                return 0
+            }
+            let r = s.may_send(i)
+            let mine = s.is_mine(x.id)
+            if r == 0 && s.streams[i].state == SS_RESERVED {
+                if s.goaway & GO_RECV != 0 { return NG_START }
+                x.cat = HC_PUSHED
+                return 0
+            }
+            if r == 0 && s.server && !mine && s.streams[i].state == SS_OPENING { x.cat = HC_RESPONSE; return 0 }
+            x.cat = HC_HEADERS
+            if r != 0 { return r }
+            if s.streams[i].state == SS_OPENED { 0 } else if s.streams[i].state == SS_CLOSING { NG_STREAM_CLOSING } else if mine { 0 } else { NG_BAD_STATE }
+        },
+        FT_PUSH => {
+            let r = s.may_send(i)
+            if r != 0 { return r }
+            if s.remote.push == 0 { return NG_PUSH_OFF }
+            if s.streams[i].state == SS_CLOSING { return NG_STREAM_CLOSING }
+            if s.goaway & GO_RECV != 0 { NG_START } else { 0 }
+        },
+        FT_RST => { if s.is_closing() { NG_CLOSING } else if !x.more && i == NO_SLOT { NG_STREAM_CLOSED } else { 0 } },
+        FT_SETTINGS => {
+            if x.flags & FL_ACK == 0 { return 0 }
+            s.acks -= 1
+            if s.is_closing() { NG_CLOSING } else { 0 }
+        },
+        FT_PING => {
+            if x.flags & FL_ACK != 0 { s.acks -= 1 }
+            if s.goaway & GO_TERM != 0 { NG_CLOSING } else { 0 }
+        },
+        FT_GOAWAY => { s.local_last = x.other; 0 },
+        FT_WINDOW | FT_ALTSVC => {
+            if s.is_closing() { return NG_CLOSING }
+            if x.id == 0 { return 0 }
+            if i == NO_SLOT { return NG_STREAM_CLOSED }
+            if s.streams[i].state == SS_CLOSING { return NG_STREAM_CLOSING }
+            if x.kind == FT_WINDOW && s.streams[i].state == SS_RESERVED && s.is_mine(x.id) { NG_BAD_STATE } else { 0 }
+        },
+        _ => { if s.is_closing() { NG_CLOSING } else { 0 } },
+    }
+}
+priv fn H2Session.pad_to(s: H2Session, n: u64, most: u64) -> u64 {
+    if s.padding == 0 || n >= most { return n }
+    let limit = std.num.min(n + 256, most)
+    if s.padding == 2 { return limit }
+    let r = (n + 9) % 8
+    if r == 0 { n } else { std.num.min(limit, n + 8 - r) }
+}
+
+priv fn H2Session.send_item(mut s: H2Session, move x: H2Item, mut out: Vec<u8>) {
+    let r = s.check_item(mut x)
+    let block: Vec<u8> = []
+    if r == 0 && (x.kind == FT_HEADERS || x.kind == FT_PUSH) {
+        let size: u64 = 12 + 12 * x.fields.len() + (if x.kind == FT_HEADERS { 5 } else { 0 })
+        for f in x.fields { size += f.name + f.value }
+        if size > s.max_block { r = NG_FRAME_SIZE }
+        else {
+            if x.kind == FT_PUSH { put_be32(mut block, x.other) }
+            s.he.begin(mut block)
+            for f in x.fields {
+                let v = f.at + f.name
+                s.he.put(mut block, x.data.view_of()[f.at..v], x.data.view_of()[v..v + f.value], f.never)
+            }
+        }
+    }
+    if r != 0 { s.not_sent(x, r); return }
+    match x.kind {
+        FT_HEADERS | FT_PUSH => {
+            let n = block.len()
+            let to = s.pad_to(n, std.num.min(H2_PAYLOAD, n + 256))
+            if n > H2_PAYLOAD {
+                put_frame(mut out, H2_PAYLOAD, x.kind, x.flags & (255 - FL_END_HEADERS), x.id)
+                out.push_bytes(block.view_of()[0..H2_PAYLOAD])
+                let at = H2_PAYLOAD
+                while at < n {
+                    let k = std.num.min(n - at, H2_PAYLOAD)
+                    put_frame(mut out, k, FT_CONT, if at + k == n { FL_END_HEADERS } else { 0 }, x.id)
+                    out.push_bytes(block.view_of()[at..at + k])
+                    at += k
+                }
+            } else {
+                put_frame(mut out, to, x.kind, x.flags | (if to > n { FL_PADDED } else { 0 }), x.id)
+                put_padded(mut out, block.view_of(), to)
+            }
+            if x.kind == FT_PUSH || x.cat == HC_REQUEST { s.last_sent = if x.kind == FT_PUSH { x.other } else { x.id } }
+        },
+        FT_RST | FT_WINDOW => { put_frame(mut out, 4, x.kind, 0, x.id); put_be32(mut out, x.code) },
+        FT_GOAWAY => {
+            put_frame(mut out, 8 + x.data.len(), FT_GOAWAY, 0, 0)
+            put_be32(mut out, x.other)
+            put_be32(mut out, x.code)
+            out.push_bytes(x.data.view_of())
+        },
+        _ => { put_frame(mut out, x.data.len(), x.kind, x.flags, x.id); out.push_bytes(x.data.view_of()) },
+    }
+    s.frames_out += 1
+    s.after_sent(x)
+}
+priv fn put_padded(mut out: Vec<u8>, d: [u8], to: u64) {
+    if to > d.len() { out.push((to - d.len() - 1).to_u8()) }
+    out.push_bytes(d)
+    if to > d.len() { for _ in 0..to - d.len() - 1 { out.push(0) } }
+}
+priv fn H2Session.not_sent(mut s: H2Session, x: H2Item, error: i32) {
+    let quiet = error == NG_CLOSING || error == NG_STREAM_CLOSED || error == NG_STREAM_CLOSING
+    if x.kind != FT_WINDOW && (!quiet || x.kind == FT_GOAWAY) {
+        s.emit(H2Event { kind: HE_FRAME_ERROR, id: x.id, a: x.kind.to_i64(), b: h2_code_of(error).to_i64() })
+    }
+    if x.kind == FT_HEADERS && x.cat == HC_REQUEST { s.close_stream(x.id, if x.canceled { x.code } else { H2_REFUSED }) }
+    else if x.kind == FT_PUSH { s.close_stream(x.other, H2_INTERNAL) }
+}
+priv fn H2Session.after_sent(mut s: H2Session, x: H2Item) {
+    let i = s.open_slot(x.id)
+    match x.kind {
+        FT_HEADERS => {
+            if i == NO_SLOT { return }
+            match x.cat {
+                HC_REQUEST => { s.streams[i].state = SS_OPENING },
+                HC_PUSHED => { s.streams[i].pushed = false; s.outgoing += 1; s.streams[i].state = SS_OPENED },
+                HC_RESPONSE => { s.streams[i].state = SS_OPENED },
+                _ => {},
+            }
+            if x.flags & FL_END_STREAM != 0 { s.streams[i].shut |= SHUT_WR }
+            s.close_if_shut(x.id)
+            if x.more { let _ = s.attach(x.id) }
+        },
+        FT_RST => { s.close_stream(x.id, x.code) },
+        FT_GOAWAY => {
+            if s.goaways > 0 { s.goaways -= 1 } else if !s.closing { s.own_goaway = true }
+            if x.more { s.goaway |= GO_TERM_SENT }
+            s.goaway |= GO_SENT
+            s.close_after(x.other, true)
+        },
+        FT_WINDOW => {
+            if x.id == 0 { s.updating = false; s.use_connection(0); return }
+            if i == NO_SLOT { return }
+            s.streams[i].updating = false
+            if s.streams[i].shut & SHUT_RD == 0 { s.use_stream(x.id, 0) }
+        },
+        _ => {},
+    }
+}
+
+/// Sends one DATA frame of stream `i`, or finds out why there is none.
+priv fn H2Session.send_data(mut s: H2Session, i: u64, mut out: Vec<u8>) {
+    let id = s.streams[i].id
+    if s.may_send(i) != 0 || s.streams[i].state == SS_CLOSING || (if s.is_mine(id) { s.streams[i].state == SS_RESERVED } else { s.streams[i].state != SS_OPENED }) {
+        s.detach(i)
+        return
+    }
+    let room = std.num.min(std.num.min(s.streams[i].remote, s.window_out), std.num.min(s.remote.frame.to_i64(), 16384))
+    if room <= 0 { s.streams[i].defer |= 2; s.unschedule(i); return }
+    if !s.streams[i].app { s.detach(i); let _ = s.add_rst(id, H2_INTERNAL, true); return }
+    if s.streams[i].first_sent == 0.0 { s.streams[i].first_sent = std.perf.now_ns().to_f64() / 1000000.0 }
+    let from = s.streams[i].out_from
+    let have = s.streams[i].out.len() - from
+    let n = std.num.min(have, room.to_u64())
+    s.finish_writes(i, from)
+    if n == 0 && s.streams[i].writable { s.streams[i].defer |= 1; s.unschedule(i); return }
+    let eof = n == have && !s.streams[i].writable
+    let ends = eof
+    if eof && s.streams[i].trailers {
+        s.streams[i].trailers = false
+        ends = false
+        if !s.streams[i].dead { s.emit(H2Event { kind: HE_TRAILERS, id }) }
+    }
+    s.streams[i].sent += n
+    let to = s.pad_to(n, std.num.min(room.to_u64(), n + 256))
+    s.streams[i].last_len = to
+    if s.server && s.streams[i].pri >= 128 && s.sched.len() > 1 { s.streams[i].cycle += to }
+    if to == 0 && eof && !ends { s.detach(i); return }
+    put_frame(mut out, to, FT_DATA, (if ends { FL_END_STREAM } else { 0 }) | (if to > n { FL_PADDED } else { 0 }), id)
+    put_padded(mut out, s.streams[i].out.view_of()[from..from + n], to)
+    s.streams[i].out_from = from + n
+    s.memory -= n
+    s.queued_out -= n
+    s.finish_writes(i, from + n)
+    if n == have { s.streams[i].out_base += s.streams[i].out.len(); s.streams[i].out.clear(); s.streams[i].out_from = 0 }
+    else if s.streams[i].out_from > 65536 && s.streams[i].out_from * 2 > s.streams[i].out.len() {
+        let k = s.streams[i].out_from
+        s.streams[i].out.drop_front(k)
+        s.streams[i].out_base += k
+        s.streams[i].out_from = 0
+    }
+    s.window_out -= to.to_i64()
+    s.streams[i].remote -= to.to_i64()
+    s.frames_out += 1
+    if eof { s.detach(i) }
+    if ends { s.streams[i].shut |= SHUT_WR; s.close_if_shut(id) }
+    else if !eof && s.streams[i].state == SS_CLOSING { s.detach(i) }
+}
+/// Write requests that end at or before `upto` are finished with the next output.
+priv fn H2Session.finish_writes(mut s: H2Session, i: u64, upto: u64) {
+    let end = s.streams[i].out_base + upto
+    while s.streams[i].writes_from < s.streams[i].writes.len() {
+        let k = s.streams[i].writes_from
+        if s.streams[i].writes[k].end > end { return }
+        s.done.push(s.streams[i].writes[k].req)
+        s.streams[i].writes_from += 1
+    }
+    if s.streams[i].writes_from > 0 { s.streams[i].writes.clear(); s.streams[i].writes_from = 0 }
+}
+
+/// What `nghttp2_stream_get_state` says of a stream.
+pub fn h2_stream_state(x: H2Stream) -> u32 {
+    if x.pushed { return if x.shut & SHUT_RD != 0 { 3 } else { 4 } }
+    match x.shut { 3 => 7, 1 => 6, 2 => 5, _ => 2 }
+}
+
+/// The text nghttp2 has for an error.
+pub fn h2_error_text(code: i32) -> str {
+    match code {
+        0 => "Success",
+        -501 => "Invalid argument",
+        -502 => "Out of buffer space",
+        -503 => "Unsupported SPDY version",
+        -504 => "Operation would block",
+        -505 => "Protocol error",
+        -506 => "Invalid frame octets",
+        -507 => "EOF",
+        -508 => "Data transfer deferred",
+        -509 => "No more Stream ID available",
+        -510 => "Stream was already closed or invalid",
+        -511 => "Stream is closing",
+        -512 => "The transmission is not allowed for this stream",
+        -513 => "Stream ID is invalid",
+        -514 => "Invalid stream state",
+        -515 => "Another DATA frame has already been deferred",
+        -516 => "request HEADERS is not allowed",
+        -517 => "GOAWAY has already been sent",
+        -518 => "Invalid header block",
+        -519 => "Invalid state",
+        -521 => "The user callback function failed due to the temporal error",
+        -522 => "The length of the frame is invalid",
+        -523 => "Header compression/decompression error",
+        -524 => "Flow control error",
+        -525 => "Insufficient buffer size given to function",
+        -526 => "Callback was paused by the application",
+        -527 => "Too many inflight SETTINGS",
+        -528 => "Server push is disabled by peer",
+        -529 => "DATA or HEADERS frame has already been submitted for the stream",
+        -530 => "The current session is closing",
+        -531 => "Invalid HTTP header field was received",
+        -532 => "Violation in HTTP messaging rule",
+        -533 => "Stream was refused",
+        -534 => "Internal error",
+        -535 => "Cancel",
+        -536 => "When a local endpoint expects to receive SETTINGS frame, it receives an other type of frame",
+        -537 => "SETTINGS frame contained more than the maximum allowed entries",
+        -901 => "Out of memory",
+        -902 => "The user callback function failed",
+        -903 => "Received bad client magic byte string",
+        -904 => "Flooding was detected in this HTTP/2 session, and it must be closed",
+        -905 => "Too many CONTINUATION frames following a HEADER frame",
+        _ => "Unknown error code",
+    }
+}
