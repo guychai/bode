@@ -21,12 +21,14 @@ pub fn Gen.resolve_select(mut g: Gen, last: u32) needs { Sys } fails { SqlErr } 
     let chain = g.chain(last)
     let n = chain.len()
     let compound = n > 1 && !(g.a.sels[last.to_u64()].values)
-    for i in 0..n {
+    // the last part comes first, as in SQLite: the authorizer and the first error tell
+    for i in 0..n { let s = chain[n - 1 - i]; g.a.sels[s.to_u64()].resolved = true; g.resolve_one(s, n > 1)? }
+    let i = n
+    while i > 1 {
+        i -= 1
         let s = chain[i]
-        g.a.sels[s.to_u64()].resolved = true
-        g.resolve_one(s, n > 1)?
-        if i > 0 {
-            let a = g.a.len(g.a.sels[chain[0].to_u64()].cols)
+        {
+            let a = g.a.len(g.a.sels[chain[i - 1].to_u64()].cols)
             let b = g.a.len(g.a.sels[s.to_u64()].cols)
             if a != b {
                 let q = g.a.sels[s.to_u64()]
@@ -235,6 +237,7 @@ fn Gen.use_view(mut g: Gen, src: u32, i: u64, r: TabRef) needs { Sys } fails { S
     let names = g.c.dbs[d].tabs[k].view_cols.clone()
     g.c.dbs[d].tabs[k].busy = true
     g.a.srcs[src.to_u64()].items[i].sel = sel
+    g.a.srcs[src.to_u64()].items[i].view = r
     // the query of a view knows nothing of what is around it
     let ncs = std.mem.replace(mut g.ncs, [])
     let withs = std.mem.replace(mut g.withs, [])
@@ -770,8 +773,8 @@ pub fn Gen.resolve(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
         .Fn => { g.resolve_call(e)?; return },
         .Exists | .Select => { g.sub_select(e)?; return },
         .In if x.sel != 0 => {
-            g.resolve(x.l)?
             g.sub_select(e)?
+            g.resolve(x.l)?
             let n = g.width(x.l)
             let m = g.a.len(g.a.sels[x.sel.to_u64()].cols)
             if n != m { fail logic_err("sub-select returns $m columns - expected $n") }
@@ -1005,7 +1008,7 @@ fn Gen.lookup(mut g: Gen, e: u32, db: Option<str>, tab: Option<str>, col_id: u32
             }
             g.use_col(nc.src, hit_i, hit_c)
             g.set_col(e, it.cur, hit_c, it.tab, (it.jt & (JT_LEFT | JT_LTORJ)) != 0)
-            g.read_auth(e, it.tab, it.cur)?
+            g.read_auth(e, it)?
             return
         }
         // NEW and OLD, and "excluded" of an upsert
@@ -1066,7 +1069,7 @@ fn Gen.lookup(mut g: Gen, e: u32, db: Option<str>, tab: Option<str>, col_id: u32
                 let it = g.a.srcs[nc.src.to_u64()].items[found.to_u64()]
                 if g.ren.on { g.found(it.tab, -1, cat, if it.alias != 0 { -1 } else { tat }) }
                 g.set_col(e, it.cur, -1, it.tab, (it.jt & (JT_LEFT | JT_LTORJ)) != 0)
-                g.read_auth(e, it.tab, it.cur)?
+                g.read_auth(e, it)?
                 return
             }
             if many > 1 { cnt = many; break }
@@ -1114,10 +1117,17 @@ fn Gen.no_column(g: Gen, db: Option<str>, tab: Option<str>, col: str, flags: u32
     logic_err("no such column: ${full_col(db, tab, col)}")
 }
 /// Asks whether the column may be read; if it is to be ignored it is NULL.
-fn Gen.read_auth(mut g: Gen, e: u32, of: TabRef, cur: i32) fails { SqlErr } {
-    if !g.c.auth_on || of.db == DB_EPHEMERAL { return }
+fn Gen.read_auth(mut g: Gen, e: u32, it: SrcItem) fails { SqlErr } {
+    if !g.c.auth_on { return }
     let x = g.a.e(e)
     if x.op != .Col { return }
+    let of = it.tab
+    if it.view.some() {
+        let v = g.c.dbs[it.view.db.to_u64()].tabs[it.view.no.to_u64()].name.clone()
+        if g.auth_read(v, if x.col >= 0 { g.col_name(of, x.col) } else { "ROWID" }, it.view.db)? == 2 { g.a.ex[e.to_u64()] = Expr { op: .Null } }
+        return
+    }
+    if of.db == DB_EPHEMERAL { return }
     let t = g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].name.clone()
     let ipk = g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].ipk
     let c = if x.col >= 0 { g.col_name(of, x.col) } else if ipk >= 0 { g.col_name(of, ipk) } else { "ROWID" }
@@ -1178,6 +1188,7 @@ fn Gen.resolve_call(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
     let flags = g.flags()
     let k = if g.ncs.len() > 0 { g.nc() } else { 0 }
     let star = (x.flags & EF_STAR) != 0
+    if n.to_i64() > g.c.limits[LIM_ARGS] { fail logic_err("too many arguments on function $name") }
     let (found, wrong) = g.function(name, n.to_i64())
     let is_agg = false
     let is_win_only = false
@@ -1203,7 +1214,7 @@ fn Gen.resolve_call(mut g: Gen, e: u32) needs { Sys } fails { SqlErr } {
         if (c.flags & FN_CONST) == 0 && (flags & (NF_INDEX | NF_PARTIAL | NF_GEN_COL)) != 0 && c.f != .Unknown && !is_agg { fail g.invalid("non-deterministic functions") }
         if c.host != 0 && (c.flags & FN_CONST) == 0 && (flags & (NF_INDEX | NF_PARTIAL | NF_GEN_COL)) != 0 { fail g.invalid("non-deterministic functions") }
         g.a.ex[id].flags |= if (flags & NF_CHECK) != 0 { EF_IN_CHECK } else if (flags & NF_GEN_COL) != 0 { EF_IN_GEN } else if (flags & (NF_INDEX | NF_PARTIAL)) != 0 { EF_IN_INDEX } else { 0 }
-        if (c.flags & FN_DIRECT_ONLY) != 0 && g.from_schema > 0 && (g.flags() & NF_DDL) == 0 { fail logic_err("unsafe use of $name()") }
+        if (c.flags & FN_DIRECT_ONLY) != 0 && (g.from_schema > 0 || (g.flags() & NF_DDL) != 0) { fail logic_err("unsafe use of $name()") }
         if (c.flags & FN_INNOCUOUS) == 0 && g.from_schema > 0 && g.c.flag(CF_UNTRUSTED_SCHEMA) { fail logic_err("unsafe use of $name()") }
         if star && (c.f != .Count) && !(is_agg && c.host != 0) && !(n == 0) { wrong = true }
     } else if wrong && g.c.loading { } else if !wrong { unknown = true }

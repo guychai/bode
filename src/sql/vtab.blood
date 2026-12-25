@@ -10,6 +10,7 @@ pub enum Vk {
     Pragma { name: str, hidden: i32, arg: bool },
     Json { tree: bool, blob: bool },
     Dbstat,
+    Rtree(Rt),
 }
 
 pub struct VtCur {
@@ -21,6 +22,7 @@ pub struct VtCur {
     args: Vec<Val> = []
     mask: Vec<bool> = []
     json: JsonCur = JsonCur {}
+    rt: RtCur = RtCur {}
     /// The iterator of the host, and whether it was told to begin.
     host: i64 = 0
     asked: bool = false
@@ -53,12 +55,13 @@ const VC_GE: u8 = 32
 const VC_MATCH: u8 = 64
 const VC_LIKE: u8 = 65
 const VC_GLOB: u8 = 66
+const VC_FUNCTION: u8 = 150
 
 // ---------------------------------------------------------------- tables
 
 /// The native module of a name. Those that only exist as tables of their own name are not for CREATE VIRTUAL TABLE.
 fn native_module(name: str, create: bool) -> bool {
-    if name == "dbstat" { return true }
+    if name == "dbstat" || (create && (name == "rtree" || name == "rtree_i32" || name == "geopoly")) { return true }
     if create { return false }
     if name == "json_each" || name == "json_tree" || name == "jsonb_each" || name == "jsonb_tree" { return true }
     if !name.starts_with("pragma_") { return false }
@@ -94,7 +97,7 @@ fn Gen.connect_table(mut g: Gen, t: TabRef) needs { Sys } fails { SqlErr } {
 pub fn Conn.connect(mut c: Conn, t: TabRef) needs { Sys } fails { SqlErr } {
     let d = t.db.to_u64()
     let i = t.no.to_u64()
-    if c.dbs[d].tabs[i].vtab != 0 { return }
+    if c.dbs[d].tabs[i].vtab != 0 || c.dbs[d].tabs[i].kind != 'x' { return }
     let name = c.dbs[d].tabs[i].name.clone()
     let module = c.dbs[d].tabs[i].module.clone()
     let args = c.dbs[d].tabs[i].args.clone()
@@ -128,6 +131,7 @@ fn Conn.make_vtab(mut c: Conn, mut v: Vtab, epo: bool, create: bool) needs { Sys
         }
         return
     }
+    if low == "rtree" || low == "rtree_i32" || low == "geopoly" { v.decl = c.rt_make(mut v, low == "geopoly", low == "rtree_i32", create)?; return }
     if low.starts_with("json") {
         v.kind = .Json { tree: low == "json_tree" || low == "jsonb_tree", blob: low.starts_with("jsonb") }
         v.decl = "CREATE TABLE x(key,value,type,atom,id,parent,fullkey,path,json HIDDEN,root HIDDEN)"
@@ -186,7 +190,7 @@ fn Gen.vtab_safe(g: Gen, t: TabRef) -> bool {
     match g.c.vtabs[k].kind { .Host => !g.c.modules[g.c.vtabs[k].host.to_u64()].direct, _ => true }
 }
 fn Gen.vtab_read_only(g: Gen, t: TabRef) -> bool { !g.c.vt_writes(g.vtab_id(t).to_u64()) }
-fn Conn.vt_writes(c: Conn, k: u64) -> bool { false }
+fn Conn.vt_writes(c: Conn, k: u64) -> bool { c.vtabs[k].kind is .Rtree(_) }
 
 fn Gen.create_virtual(mut g: Gen, s: CreateVirtual) needs { Sys } fails { SqlErr } {
     let db = g.new_db(false, s.db, "")?
@@ -218,11 +222,34 @@ fn Conn.create_vtab(mut c: Conn, d: u64, name: str) needs { Sys } fails { SqlErr
     c.vtabs.push(move v)
     c.use_decl(TabRef { db: d.to_u32(), no: i.to_u32() }, c.vtabs.len() - 1)?
 }
-fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>>) needs { Sys } fails { SqlErr } {}
+/// Lets the module of a table say what is wrong with it.
+fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>>) needs { Sys } fails { SqlErr } {
+    c.connect(r)?
+    let d = r.db.to_u64()
+    let name = c.dbs[d].tabs[r.no.to_u64()].name.clone()
+    let k = c.dbs[d].tabs[r.no.to_u64()].vtab.to_u64() - 1
+    let db = c.dbs[d].name.clone()
+    let tree = if c.vtabs[k].kind is .Rtree(x) { !x.geo } else { false }
+    let msg: str = ""
+    if tree { let m = c.rt_check(db, name)?; if m != "ok" { msg = "In RTree $db.$name:\n$m" } }
+    if msg != "" && max > 0 { max -= 1; out.push([text_val(msg)]) }
+}
 fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr } {
     c.connect(t)?
     let k = c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].vtab.to_u64() - 1
-    c.vtabs[k].name = to.clone()
+    let old = std.mem.replace(mut c.vtabs[k].name, to.clone())
+    let db = c.dbs[t.db.to_u64()].name.clone()
+    for (_, part) in c.shadow_parts(k) {
+        let had = "${old}_$part"
+        if c.dbs[t.db.to_u64()].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
+    }
+    let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+    let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, x => x }
+    c.vtabs[k].kind = move next
+}
+/// The tables beside the one of a module: whether it always has them, and the end of their names.
+fn Conn.shadow_parts(c: Conn, k: u64) -> Vec<(bool, str)> {
+    match c.vtabs[k].kind { .Rtree(_) => [(true, "node"), (true, "parent"), (true, "rowid")], _ => [] }
 }
 
 // ---------------------------------------------------------------- planning
@@ -395,6 +422,7 @@ fn Conn.vt_best(mut c: Conn, k: u64, mut q: VPick) needs { Sys } fails { SqlErr 
         .Pragma { name, hidden, arg } => best_pragma(pragma_cols(name), hidden, mut q),
         .Json { tree, blob } => best_json(mut q),
         .Dbstat => best_dbstat(mut q),
+        .Rtree(r) => if r.geo { best_geopoly(r, mut q) } else { best_rtree(r, mut q) },
     }
     c.vtabs[k].kind = move kind
 }
@@ -501,9 +529,33 @@ fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } f
             if !done? { return false }
             if !eof { v.pc = o.p2.to_u64() }
         },
-        .VUpdate => fail logic_err("not done"),
+        .VUpdate => {
+            let k = o.p4.to_u64()
+            let r = v.base + o.p3.to_u64()
+            let args = v.r[r..r + o.p2.to_u64()].to_vec()
+            // it writes to tables that this statement may be reading
+            for d in 0..c.dbs.len() { let bt = c.dbs[d].bt; c.save_cursors(mut v, bt, 0, 0xFFFFFFFF)? }
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let x: Result<Option<i64>, SqlErr> = match kind { .Rtree(t) => try c.rt_update(t, args, o.p5.to_u8(), (o.p1 & 2) != 0), _ => .Err(logic_err("table ${c.vtabs[k].name} may not be modified")) }
+            c.vtabs[k].kind = move kind
+            match move x {
+                .Ok(id) => { v.n_change += 1; if args.len() > 1 { if id is .Some(n) { c.last_rowid = n } } },
+                .Err(e) => {
+                    if (e.code & 0xFF) != CONSTRAINT { fail move e }
+                    if o.p5.to_i32() == OE_IGNORE.to_i32() { return true }
+                    v.conf = if o.p5.to_i32() == OE_REPLACE.to_i32() { OE_ABORT.to_i32() } else { o.p5.to_i32() }
+                    fail move e
+                },
+            }
+        },
         .VDestroy => {
             let k = o.p4.to_u64()
+            // the module drops its tables; the row of the schema goes with the statement
+            let db = c.dbs[c.vtabs[k].db.to_u64()].name.clone()
+            let name = c.vtabs[k].name.clone()
+            for (always, part) in c.shadow_parts(k) {
+                if always || c.dbs[c.vtabs[k].db.to_u64()].table("${name}_$part") >= 0 { let _ = c.sql("DROP TABLE ${full_name(db, "${name}_$part")}", [])? }
+            }
             c.vtabs[k].live = false
         },
         _ => (),
@@ -542,6 +594,7 @@ fn Conn.vt_filter(mut c: Conn, mut v: Vdbe, mut t: VtCur, num: i32, text: str, a
             t.rowid = 1
         },
         .Json { tree, blob } => { t.json = JsonCur { tree, blob }; r = try t.json.start(num, args); t.eof = t.json.i >= t.json.end; t.rowid = 0 },
+        .Rtree(q) => r = try c.rt_filter(q, mut t, num, text, args),
         .Dbstat => { match try c.dbstat(c.vtabs[k].args.clone(), num, args) { .Ok(l) => t.rows = move l, .Err(e) => r = .Err(e) }; t.eof = t.rows.len() == 0 },
         _ => (),
     }
@@ -559,6 +612,12 @@ fn Conn.vt_next(mut c: Conn, mut v: Vdbe, mut t: VtCur) -> bool needs { Sys } fa
             return false
         },
         .Json { tree, blob } => { t.json.next()?; t.eof = t.json.i >= t.json.end; t.rowid += 1 },
+        .Rtree(_) => {
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let x: Result<(), SqlErr> = if kind is .Rtree(r) { try c.rt_next(r, mut t) } else { .Ok(()) }
+            c.vtabs[k].kind = move kind
+            x?
+        },
         _ => { t.at += 1; t.rowid += 1; t.eof = t.at >= t.rows.len() },
     }
     true
@@ -585,6 +644,12 @@ fn Conn.vt_column(mut c: Conn, mut v: Vdbe, i: u64, col: i32, mut x: Val) -> boo
             let q = pragma_cols(name)
             if col < q { if col.to_u64() < n { x = v.cur[i].vt.rows[at][col.to_u64()].clone() } }
             else { x = v.cur[i].vt.args[(col - q).to_u64() + (if arg { 0 } else { 1u64 })].clone() }
+        },
+        .Rtree(_) => {
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let y: Result<Val, SqlErr> = if kind is .Rtree(r) { try c.rt_column(r, mut v.cur[i].vt, col) } else { .Ok(.Null) }
+            c.vtabs[k].kind = move kind
+            x = y?
         },
         .Json { tree, blob } => x = v.cur[i].vt.json.column(col, v.cur[i].vt.rowid)?,
         _ => { let at = v.cur[i].vt.at; x = v.cur[i].vt.rows[at][col.to_u64()].clone() },
