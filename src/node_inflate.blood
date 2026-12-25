@@ -1,0 +1,456 @@
+/// Streaming DEFLATE decompression (RFC 1950, 1951 and 1952) for node:zlib.
+///
+/// Unread input stays in `src` and is addressed by bit position. Every step either completes
+/// or leaves the position alone until more input arrives, so there is no half-done state.
+namespace bode
+
+priv const ROOT_BITS: u64 = 9
+priv const HISTORY: u64 = 32768
+/// Bytes past the end of `src` that wide loads may touch.
+pub const SRC_PAD: u64 = 16
+
+/// A prefix code: a table on the first 9 bits (symbol << 4 | length), with canonical
+/// decoding for longer codes.
+pub struct Prefix { root: Vec<u16> = [], count: [u16; 16] = [0; 16], syms: Vec<u16> = [] }
+
+/// How the code lengths fill the code space: 0 exactly, 1 incomplete, 2 over-subscribed.
+pub fn Prefix.build(mut p: Prefix, lens: [u8]) -> u8 {
+    let count: [u16; 16] = [0; 16]
+    for l in lens { count[l.to_u64()] += 1 }
+    count[0] = 0
+    let left: i64 = 1
+    for b in 1..16u64 {
+        left = left * 2 - count[b].to_i64()
+        if left < 0 { return 2 }
+    }
+    let offs: [u64; 17] = [0; 17]
+    let next: [u64; 17] = [0; 17]
+    let code: u64 = 0
+    for b in 1..16u64 {
+        offs[b + 1] = offs[b] + count[b].to_u64()
+        code = (code + (if b > 1 { count[b - 1].to_u64() } else { 0 })) << 1
+        next[b] = code
+    }
+    p.syms = Vec.filled(offs[16], 0u16)
+    p.root = Vec.filled(1u64 << ROOT_BITS, 0u16)
+    for s in 0..lens.len() {
+        let l = lens[s].to_u64()
+        if l == 0 { continue }
+        p.syms[offs[l]] = s.to_u16()
+        offs[l] += 1
+        if l <= ROOT_BITS {
+            let at = reverse_code(next[l], l)
+            let e = ((s << 4) | l).to_u16()
+            while at < 1u64 << ROOT_BITS { p.root[at] = e; at += 1u64 << l }
+        }
+        next[l] += 1
+    }
+    p.count = count
+    if left > 0 { 1 } else { 0 }
+}
+
+/// The code at the low end of `w`: symbol << 4 | length, or 0 when no code matches.
+@inline
+@overflow(wrap)
+pub fn Prefix.find(p: Prefix, w: u64) -> u64 {
+    let e = p.root[w & 511]
+    if e != 0 { return e.to_u64() }
+    let code: i64 = 0
+    let first: i64 = 0
+    let index: i64 = 0
+    for l in 1..16u64 {
+        code |= ((w >> (l - 1)) & 1).to_i64()
+        let n = p.count[l].to_i64()
+        if code - first < n { return (p.syms[(index + code - first).to_u64()].to_u64() << 4) | l }
+        index += n
+        first = (first + n) << 1
+        code <<= 1
+    }
+    0
+}
+
+/// Unread input, addressed by bit.
+pub struct BitSource { bytes: Vec<u8> = [], at: u64 = 0, end: u64 = 0 }
+
+/// Drops what was read and appends a chunk.
+pub fn BitSource.feed(mut s: BitSource, chunk: [u8]) {
+    let from = s.at >> 3
+    let have = (s.end >> 3) - from
+    let next: Vec<u8> = Vec.with_capacity(have + chunk.len() + SRC_PAD)
+    next.push_bytes(s.bytes.view_of()[from..from + have])
+    next.push_bytes(chunk)
+    s.at &= 7
+    s.end = next.len() * 8
+    for _ in 0..SRC_PAD { next.push(0) }
+    s.bytes = next
+}
+
+@inline
+pub fn BitSource.left(s: BitSource) -> u64 { s.end - s.at }
+
+/// The next 57 or more bits, zero-extended past the end.
+@inline
+@overflow(wrap)
+pub fn BitSource.peek(s: BitSource) -> u64 { std.bytes.load_u64_le(s.bytes, s.at >> 3) >> (s.at & 7) }
+
+pub fn BitSource.byte(s: BitSource, i: u64) -> u8 { s.bytes[(s.at >> 3) + i] }
+
+/// Takes back up to `n` unread bytes from the end: how many.
+pub fn BitSource.unread(mut s: BitSource, n: u64) -> u64 {
+    let k = std.num.min(n, s.left() >> 3)
+    s.end -= k * 8
+    k
+}
+
+pub enum InflateState { Header, DictId, Block, Stored, Codes, Trailer, Done }
+
+@derive(Eq, Copy)
+pub enum ZStatus { More, Full, End, NeedDict, Bad }
+
+pub struct Inflater {
+    /// 0 raw, 1 zlib, 2 gzip
+    wrap: u8 = 0
+    wbits: u64 = 15
+    state: InflateState = .Header
+    src: BitSource = BitSource {}
+    /// history and output; `taken` bytes of it were collected by the caller
+    win: Vec<u8> = []
+    taken: u64 = 0
+    /// where this stream starts in `win`: matches reach no further back
+    floor: u64 = 0
+    /// up to here `win` is covered by the checksum
+    checked: u64 = 0
+    check: u32 = 1
+    total: u64 = 0
+    last: bool = false
+    left: u64 = 0
+    lit: Prefix = Prefix {}
+    dist: Prefix = Prefix {}
+    /// Adler-32 of the dictionary the stream asks for
+    dict_id: u32 = 0
+    error: str = ""
+}
+
+pub fn Inflater.new(wrap: u8, wbits: u64) -> Inflater { Inflater { wrap, wbits, state: if wrap == 0 { .Block } else { .Header } } }
+
+/// Starts another stream; unread input is kept.
+pub fn Inflater.restart(mut z: Inflater) {
+    z.state = if z.wrap == 0 { .Block } else { .Header }
+    z.floor = z.win.len()
+    z.check = 1
+    z.total = 0
+    z.last = false
+}
+
+pub fn Inflater.pending(z: Inflater) -> u64 { z.win.len() - z.taken }
+
+priv fn Inflater.drop_history(mut z: Inflater, keep: u64) {
+    let from = if z.taken > keep { z.taken - keep } else { 0 }
+    if from == 0 { return }
+    z.win.drop_front(from)
+    z.taken -= from
+    z.floor = if z.floor > from { z.floor - from } else { 0 }
+    z.checked -= from
+}
+
+/// Makes `dict` the history. Its bytes are not output.
+pub fn Inflater.dictionary(mut z: Inflater, dict: [u8]) {
+    let n = std.num.min(dict.len(), HISTORY)
+    let v: Vec<u8> = dict[dict.len() - n..dict.len()].to_vec()
+    v.push_bytes(z.win.view_of()[z.taken..z.win.len()])
+    z.win = v
+    z.floor = 0
+    z.taken = n
+    z.checked = n
+    if z.state is .DictId { z.state = .Block }
+}
+
+priv fn Inflater.bad(mut z: Inflater, msg: str) -> ZStatus {
+    z.error = msg.clone()
+    .Bad
+}
+
+/// Brings the running checksum up to date with the output.
+priv fn Inflater.sum(mut z: Inflater) {
+    let new = z.win.view_of()[z.checked..z.win.len()]
+    if z.wrap == 1 { z.check = std.compress.deflate.adler32_from(z.check, new) }
+    else if z.wrap == 2 { z.check = crc32_of(z.check, new) }
+    z.total += new.len()
+    z.checked = z.win.len()
+}
+
+/// Decodes until about `want` bytes of output wait or the input is used up.
+pub fn Inflater.run(mut z: Inflater, want: u64) -> ZStatus {
+    if z.taken > 4 * HISTORY { z.drop_history(HISTORY) }
+    let r = z.steps(want)
+    z.sum()
+    if !(z.state is .Trailer) || r != .More { return r }
+    z.trailer()
+}
+
+priv fn Inflater.steps(mut z: Inflater, want: u64) -> ZStatus {
+    loop {
+        match z.state {
+            .Header => { let r = z.header(); if r != .Full { return r } },
+            .DictId => return .NeedDict,
+            .Block => {
+                if z.last { z.src.at = (z.src.at + 7) & ~7u64; z.state = if z.wrap == 0 { .Done } else { .Trailer }; continue }
+                if z.pending() >= want { return .Full }
+                let r = z.block_header()
+                if r != .Full { return r }
+            },
+            .Stored => {
+                let n = std.num.min(z.left, z.src.left() >> 3)
+                let at = z.src.at >> 3
+                z.win.push_bytes(z.src.bytes.view_of()[at..at + n])
+                z.src.at += n * 8
+                z.left -= n
+                if z.left > 0 { return .More }
+                z.state = .Block
+            },
+            .Codes => { let r = z.codes(want); if r != .End { return r }; z.state = .Block },
+            .Trailer => return .More,
+            .Done => return .End,
+        }
+    }
+}
+
+/// .Full means "go on".
+priv fn Inflater.header(mut z: Inflater) -> ZStatus {
+    let have = z.src.left() >> 3
+    if have < 2 { return .More }
+    let b0 = z.src.byte(0).to_u64()
+    let b1 = z.src.byte(1).to_u64()
+    if z.wrap == 1 {
+        if ((b0 << 8) + b1) % 31 != 0 { return z.bad("incorrect header check") }
+        if (b0 & 15) != 8 { return z.bad("unknown compression method") }
+        let bits = (b0 >> 4) + 8
+        if z.wbits == 0 { z.wbits = bits }
+        if bits > 15 || bits > z.wbits { return z.bad("invalid window size") }
+        if (b1 & 32) != 0 {
+            if have < 6 { return .More }
+            z.dict_id = 0
+            for i in 2..6u64 { z.dict_id = (z.dict_id << 8) | z.src.byte(i).to_u32() }
+            z.src.at += 48
+            z.state = .DictId
+            return .Full
+        }
+        z.src.at += 16
+        z.state = .Block
+        return .Full
+    }
+    if b0 != 31 || b1 != 139 { return z.bad("incorrect header check") }
+    if have < 4 { return .More }
+    if z.src.byte(2) != 8 { return z.bad("unknown compression method") }
+    let flags = z.src.byte(3)
+    if (flags & 0xE0) != 0 { return z.bad("unknown header flags set") }
+    let at: u64 = 10
+    if (flags & 4) != 0 {
+        if have < 12 { return .More }
+        at = 12 + (z.src.byte(10).to_u64() | (z.src.byte(11).to_u64() << 8))
+    }
+    for bit in [8u8, 16u8] {
+        if (flags & bit) == 0 { continue }
+        while at < have && z.src.byte(at) != 0 { at += 1 }
+        at += 1
+    }
+    let crc_at = at
+    if (flags & 2) != 0 { at += 2 }
+    if at > have { return .More }
+    if (flags & 2) != 0 {
+        let from = z.src.at >> 3
+        let c = crc32_of(0, z.src.bytes.view_of()[from..from + crc_at])
+        if (c & 0xFFFF) != (z.src.byte(crc_at).to_u32() | (z.src.byte(crc_at + 1).to_u32() << 8)) { return z.bad("header crc mismatch") }
+    }
+    z.src.at += at * 8
+    z.check = 0
+    z.state = .Block
+    .Full
+}
+
+priv fn Inflater.trailer(mut z: Inflater) -> ZStatus {
+    let need: u64 = if z.wrap == 2 { 8 } else { 4 }
+    if z.src.left() < 32 { return .More }
+    let w: u32 = 0
+    for i in 0..4u64 { w |= z.src.byte(i).to_u32() << (if z.wrap == 2 { 8 * i } else { 24 - 8 * i }).to_u32() }
+    if w != z.check { return z.bad("incorrect data check") }
+    if z.src.left() < need * 8 { return .More }
+    if z.wrap == 2 {
+        let n: u64 = 0
+        for i in 0..4u64 { n |= z.src.byte(4 + i).to_u64() << (8 * i) }
+        if n != (z.total & 0xFFFFFFFF) { return z.bad("incorrect length check") }
+    }
+    z.src.at += need * 8
+    z.state = .Done
+    .End
+}
+
+priv fn Inflater.block_header(mut z: Inflater) -> ZStatus {
+    let left = z.src.left()
+    if left < 3 { return .More }
+    let w = z.src.peek()
+    let last = (w & 1) != 0
+    match (w >> 1) & 3 {
+        0 => {
+            let at = (z.src.at + 3 + 7) & ~7u64
+            if at + 32 > z.src.end { return .More }
+            let v = std.bytes.load_u32_le(z.src.bytes, at >> 3).to_u64()
+            if (v & 0xFFFF) != ((v >> 16) ^ 0xFFFF) { return z.bad("invalid stored block lengths") }
+            z.src.at = at + 32
+            z.left = v & 0xFFFF
+            z.state = .Stored
+        },
+        1 => {
+            let _ = z.lit.build(fixed_lit_lengths().view_of())
+            let d: Vec<u8> = Vec.filled(32, 5u8)
+            let _ = z.dist.build(d.view_of())
+            z.src.at += 3
+            z.state = .Codes
+        },
+        2 => {
+            let start = z.src.at
+            z.src.at += 3
+            let r = z.code_tables()
+            if r != .Full { z.src.at = start; return r }
+            z.state = .Codes
+        },
+        _ => return z.bad("invalid block type"),
+    }
+    z.last = last
+    .Full
+}
+
+priv fn Inflater.code_tables(mut z: Inflater) -> ZStatus {
+    if z.src.left() < 14 { return .More }
+    let w = z.src.peek()
+    let nl = (w & 31) + 257
+    let nd = ((w >> 5) & 31) + 1
+    let nc = ((w >> 10) & 15) + 4
+    if nl > 286 || nd > 30 { return z.bad("too many length or distance symbols") }
+    z.src.at += 14
+    if z.src.left() < nc * 3 { return .More }
+    let cl: Vec<u8> = Vec.filled(19, 0u8)
+    for i in 0..nc { cl[ZC_ORDER[i].to_u64()] = (z.src.peek() & 7).to_u8(); z.src.at += 3 }
+    let codes = Prefix {}
+    if codes.build(cl.view_of()) != 0 { return z.bad("invalid code lengths set") }
+    let lens: Vec<u8> = []
+    while lens.len() < nl + nd {
+        let v = z.src.peek()
+        let e = codes.find(v)
+        let n = e & 15
+        let sym = e >> 4
+        let extra: u64 = if sym == 16 { 2 } else if sym == 17 { 3 } else if sym == 18 { 7 } else { 0 }
+        if z.src.left() < n + extra { return .More }
+        z.src.at += n + extra
+        if sym < 16 { lens.push(sym.to_u8()); continue }
+        if sym == 16 && lens.len() == 0 { return z.bad("invalid bit length repeat") }
+        let l = if sym == 16 { lens[lens.len() - 1] } else { 0u8 }
+        let k = ((v >> n) & ((1u64 << extra) - 1)) + (if sym == 18 { 11 } else { 3 })
+        if lens.len() + k > nl + nd { return z.bad("invalid bit length repeat") }
+        for _ in 0..k { lens.push(l) }
+    }
+    if lens[256] == 0 { return z.bad("invalid code -- missing end-of-block") }
+    let r = z.lit.build(lens.view_of()[0..nl])
+    if r == 2 || r == 1 && !lone_code(z.lit) { return z.bad("invalid literal/lengths set") }
+    let q = z.dist.build(lens.view_of()[nl..nl + nd])
+    if q == 2 || q == 1 && !lone_code(z.dist) { return z.bad("invalid distances set") }
+    .Full
+}
+
+/// An incomplete code is allowed only when it has no code longer than one bit.
+priv fn lone_code(p: Prefix) -> bool {
+    for i in 2..16u64 { if p.count[i] != 0 { return false } }
+    true
+}
+
+/// Decodes symbols of the current block; .End at the end of the block.
+@overflow(wrap)
+priv fn Inflater.codes(mut z: Inflater, want: u64) -> ZStatus {
+    let stop = z.taken + want
+    let reach = 1u64 << (if z.wbits == 0 { 15 } else { z.wbits })
+    while z.win.len() < stop {
+        // a length and distance pair takes at most 48 bits
+        let w = z.src.peek()
+        let left = z.src.left()
+        let e = z.lit.find(w)
+        let n = e & 15
+        if e == 0 { return if left >= 15 { z.bad("invalid literal/length code") } else { .More } }
+        if n > left { return .More }
+        let sym = e >> 4
+        if sym < 256 { z.win.push(sym.to_u8()); z.src.at += n; continue }
+        if sym == 256 { z.src.at += n; return .End }
+        if sym > 285 { return z.bad("invalid literal/length code") }
+        let k = sym - 257
+        w >>= n
+        let x = ZL_EXTRA[k].to_u64()
+        let len = ZL_BASE[k].to_u64() + (w & ((1u64 << x) - 1))
+        n += x
+        w >>= x
+        let f = z.dist.find(w)
+        if f == 0 { return if left >= n + 15 { z.bad("invalid distance code") } else { .More } }
+        let m = f & 15
+        let j = f >> 4
+        if n + m > left { return .More }
+        if j > 29 { return z.bad("invalid distance code") }
+        w >>= m
+        let y = ZD_EXTRA[j].to_u64()
+        n += m + y
+        if n > left { return .More }
+        let dist = ZD_BASE[j].to_u64() + (w & ((1u64 << y) - 1))
+        if dist > z.win.len() - z.floor || dist > reach { return z.bad("invalid distance too far back") }
+        z.src.at += n
+        copy_match(mut z.win, dist, len)
+    }
+    .Full
+}
+
+/// Appends `len` bytes from `dist` back; the ranges may overlap.
+@overflow(wrap)
+pub fn copy_match(mut win: Vec<u8>, dist: u64, len: u64) {
+    let from = win.len() - dist
+    let left = len
+    win.reserve(len)
+    while left > 0 {
+        let at = win.len()
+        let n = std.num.min(left, at - from)
+        win.items.copy_within(at, from, n)
+        left -= n
+    }
+}
+
+priv const CRC32_TABLE: [u32; 2048] = crc_table(0xEDB88320u32)
+priv const CRC32C_TABLE: [u32; 2048] = crc_table(0x82F63B78u32)
+
+/// Eight tables for taking eight bytes at a time.
+@overflow(wrap)
+priv fn crc_table(poly: u32) -> [u32; 2048] {
+    let t: [u32; 2048] = [0; 2048]
+    let i: u64 = 0
+    while i < 256 {
+        let c = i.to_u32()
+        let k: u64 = 0
+        while k < 8 { c = if (c & 1) != 0 { (c >> 1) ^ poly } else { c >> 1 }; k += 1 }
+        t[i] = c
+        i += 1
+    }
+    while i < 2048 { let p = t[i - 256]; t[i] = (p >> 8) ^ t[(p & 255).to_u64()]; i += 1 }
+    t
+}
+
+@overflow(wrap)
+priv fn crc_run(t: [u32], start: u32, bytes: [u8]) -> u32 {
+    let c = ~start
+    let i: u64 = 0
+    let n = bytes.len()
+    while i + 8 <= n {
+        let w = std.bytes.load_u64_le(bytes, i) ^ c.to_u64()
+        c = t[1792 + (w & 255)] ^ t[1536 + ((w >> 8) & 255)] ^ t[1280 + ((w >> 16) & 255)] ^ t[1024 + ((w >> 24) & 255)]
+            ^ t[768 + ((w >> 32) & 255)] ^ t[512 + ((w >> 40) & 255)] ^ t[256 + ((w >> 48) & 255)] ^ t[w >> 56]
+        i += 8
+    }
+    while i < n { c = (c >> 8) ^ t[((c ^ bytes[i].to_u32()) & 255).to_u64()]; i += 1 }
+    ~c
+}
+
+pub fn crc32_of(start: u32, bytes: [u8]) -> u32 { crc_run(CRC32_TABLE, start, bytes) }
+pub fn crc32c_of(start: u32, bytes: [u8]) -> u32 { crc_run(CRC32C_TABLE, start, bytes) }

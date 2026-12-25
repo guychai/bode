@@ -80,6 +80,7 @@ pub shareable extern service Libc {
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 fails { std.os.Errno } = "setenv"
     fn unsetenv(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv"
     fn exit(code: i32) = "exit"
+    fn ioctl(fd: i32, request: u64, mut buf: TermBuf) -> i32 fails { std.os.Errno } = "ioctl"
     fn poll(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn socketpair(domain: i32, kind: i32, protocol: i32, mut fds: FdPair) -> i32 fails { std.os.Errno } = "socketpair"
@@ -117,6 +118,10 @@ pub shareable extern service Libc {
     fn attrs_sigdefault(mut a: SpawnAttrs, set: SigSet) -> i32 = "posix_spawnattr_setsigdefault"
     /// memset, used for the address it returns.
     fn address_of(@ptr mut buf: [u8], c: i32, n: u64) -> u64 = "memset"
+    fn address_of_int(mut v: IntBox, c: i32, n: u64) -> u64 = "memset"
+    fn fill_at(at: u64, c: i32, n: u64) -> u64 = "memset"
+    fn getrlimit(what: i32, @ptr mut limit: [u8]) -> i32 = "getrlimit"
+    fn setrlimit(what: i32, @ptr mut limit: [u8]) -> i32 = "setrlimit"
     fn mallopt(key: i32, value: i32) -> i32 = "mallopt"
     fn memfd_create(name: u64, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
     fn write_at(fd: i32, addr: u64, len: u64) -> i64 fails { std.os.Errno } = "write"
@@ -133,10 +138,31 @@ pub shareable extern service Libc {
     fn sendmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
     fn recvmsg(fd: i32, @ptr mut msg: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
     /// The result is an errno, not -1.
+    fn execve(path: std.ffi.CStr, @ptr argv: [u64], @ptr envp: [u64]) -> i32 fails { std.os.Errno } = "execve"
     fn posix_spawn(mut pid: IntBox, path: std.ffi.CStr, actions: SpawnActions, attrs: SpawnAttrs, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawn"
 }
 
 priv fn neg(e: std.os.Errno) -> i64 { -(e.code.to_i64()) }
+
+/// Extends the stack to `size` bytes at once, whatever the soft limit says, so that JavaScript can
+/// nest deeply through natives. The kernel only looks at the limit when the stack grows, so
+/// touching the far end is enough and the limit goes back to what children should inherit.
+/// Returns false when it could not be done.
+pub fn sys_grow_stack(size: u64) -> bool needs { Libc } {
+    let here = IntBox { v: 0 }
+    let at = Libc.address_of_int(mut here, 0, 0)
+    if at < 0x7f0000000000 { return false }
+    let old: Vec<u8> = Vec.filled(16, 0u8)
+    if Libc.getrlimit(3, mut old) != 0 { return false }
+    let limit: Vec<u8> = []
+    let want = size + 0x400000
+    for _ in 0..8 { limit.push((want & 255).to_u8()); want = want >> 8 }
+    for i in 8..16 { limit.push(old[i]) }
+    if Libc.setrlimit(3, mut limit) != 0 { return false }
+    let _ = Libc.fill_at(at - size, 0, 1)
+    let _ = Libc.setrlimit(3, mut old)
+    here.v == 0
+}
 
 priv const AT_FDCWD: i32 = -100
 priv const AT_SYMLINK_NOFOLLOW: i32 = 256
@@ -283,6 +309,28 @@ priv fn signal_set(sig: i32) -> SigSet {
 /// the child (closed when negative).
 pub struct SpawnRequest { file: Vec<u8>, argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>, cwd: Vec<u8>, fds: Vec<i32>, detached: bool }
 
+/// Replaces this process with another program. Only returns, a negated errno, when that failed.
+pub fn sys_execve(file: Vec<u8>, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>) -> i64 needs { Libc } {
+    provide { std.mem.Arena } {
+        let .Ok(path) = try std.ffi.CStr.from_bytes(file.view_of()) else { return -22 }
+        let argv: Vec<u64> = []
+        for a in args {
+            let .Ok(c) = try std.ffi.CStr.from_bytes(a.view_of()) else { return -22 }
+            argv.push(c.as_ptr())
+        }
+        argv.push(0)
+        let envp: Vec<u64> = []
+        for e in env {
+            let .Ok(c) = try std.ffi.CStr.from_bytes(e.view_of()) else { return -22 }
+            envp.push(c.as_ptr())
+        }
+        envp.push(0)
+        // The standard streams stay open; everything else closes by itself.
+        for fd in 0..3i32 { let _ = try Libc.fcntl(fd, 2, 0) }
+        errno_of(try Libc.execve(path, argv.view_of(), envp.view_of()))
+    }
+}
+
 /// Starts a process: its pid, or a negated errno.
 pub fn sys_spawn(r: SpawnRequest) -> i64 needs { Libc } {
     provide { std.mem.Arena } {
@@ -360,6 +408,8 @@ pub fn sys_socketpair() -> (i64, i64) needs { Libc } {
 }
 
 pub fn sys_shutdown(fd: i32, how: i32) -> i64 needs { Libc } { errno_of(try Libc.shutdown(fd, how)) }
+
+pub fn sys_ioctl(fd: i32, request: u64, mut buf: TermBuf) -> i64 needs { Libc } { errno_of(try Libc.ioctl(fd, request, mut buf)) }
 
 /// Sets or clears O_NONBLOCK.
 pub fn sys_nonblock(fd: i32, on: bool) -> i64 needs { Libc } {
