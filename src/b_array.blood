@@ -213,18 +213,18 @@ pub fn Vm.has_index(mut vm: Vm, o: u32, i: u64) -> bool needs { Io } fails { Thr
 pub fn Vm.set_index(mut vm: Vm, o: u32, i: u64, v: Value) needs { Io } fails { Throw } {
     let k = vm.index_key(i)
     if !vm.set_with(o, k, v, .Obj(o))? {
-        fail vm.throw_type("Cannot assign to read only property '$i'")
+        fail vm.throw_set_failed(.Obj(o), k)
     }
 }
 
 pub fn Vm.delete_index(mut vm: Vm, o: u32, i: u64) needs { Io } fails { Throw } {
     let k = vm.index_key(i)
-    if !vm.delete_prop(o, k)? { fail vm.throw_type("Cannot delete property '$i'") }
+    if !vm.delete_prop(o, k)? { fail vm.throw_type("Cannot delete property '$i' of ${vm.describe(.Obj(o))}") }
 }
 
 pub fn Vm.set_length(mut vm: Vm, o: u32, n: u64) needs { Io } fails { Throw } {
     if !vm.set_with(o, .Atom(A_LENGTH), .Num(n.to_f64()), .Obj(o))? {
-        fail vm.throw_type("Cannot assign to read only property 'length'")
+        fail vm.throw_set_failed(.Obj(o), .Atom(A_LENGTH))
     }
 }
 
@@ -239,6 +239,7 @@ pub fn Vm.relative_index(mut vm: Vm, v: Value, len: u64, dflt: u64) -> u64 needs
 
 /// ArraySpeciesCreate (species support: constructor[Symbol.species]).
 pub fn Vm.array_species_create(mut vm: Vm, orig: u32, len: u64) -> u32 needs { Io } fails { Throw } {
+    if vm.has_plain_species(orig) { return vm.array_create(len)? }
     if !vm.is_array_value(.Obj(orig))? { return vm.array_create(len)? }
     let c = vm.get(orig, .Atom(A_CONSTRUCTOR))?
     let ctor = c
@@ -258,6 +259,33 @@ pub fn Vm.array_species_create(mut vm: Vm, orig: u32, len: u64) -> u32 needs { I
     ro
 }
 
+/// True for an array that gives plain arrays as results: `constructor` and its @@species are the
+/// original ones.
+priv fn Vm.has_plain_species(vm: Vm, o: u32) -> bool {
+    let ap = vm.intr[I_ARRAY_PROTO]
+    let ctor = vm.intr[I_ARRAY]
+    if ap == NONE || ctor == NONE || !vm.is_array(o) { return false }
+    if vm.objs[o.to_u64()].props.len() > 0 || vm.objs[o.to_u64()].proto.obj_id() != ap { return false }
+    if vm.peek_data(ap, .Atom(A_CONSTRUCTOR)).obj_id() != ctor { return false }
+    let pi = vm.find_prop(ctor, .Sym(SYM_SPECIES))
+    if pi == NONE { return false }
+    let p = vm.objs[ctor.to_u64()].props[pi.to_u64()]
+    p.flags & F_ACCESSOR != 0 && vm.builtin_id(p.value) == N_ARRAY + 4
+}
+
+/// True when all elements of array `o` are in its dense storage and more can be added.
+pub fn Vm.is_simple_array(vm: Vm, o: u32) -> bool {
+    let oi = o.to_u64()
+    let .Array { len, len_writable } = vm.objs[oi].kind else { return false }
+    len_writable && vm.objs[oi].elems.len() == len.to_u64() && vm.objs[oi].props.len() == 0 && vm.objs[oi].extensible && len < 4000000000
+}
+
+/// True for a new array of length `n` without any elements yet.
+priv fn Vm.is_simple_array_of(vm: Vm, a: u32, n: u64) -> bool {
+    vm.is_array(a) && vm.array_len(a).to_u64() == n && vm.objs[a.to_u64()].elems.len() == 0 && vm.objs[a.to_u64()].props.len() == 0
+        && vm.objs[a.to_u64()].extensible && vm.array_len_writable(a)
+}
+
 pub fn Vm.array_create(mut vm: Vm, len: u64) -> u32 needs { Io } fails { Throw } {
     if len > 4294967295 { fail vm.throw_range("Invalid array length") }
     let a = vm.new_array([])
@@ -275,7 +303,15 @@ priv fn Vm.array_for_copy(mut vm: Vm, len: u64) -> u32 needs { Io } fails { Thro
 
 /// Calls a callback(value, index, obj) with thisArg.
 priv fn Vm.cb3(mut vm: Vm, f: Value, this_arg: Value, v: Value, i: u64, o: u32) -> Value needs { Io } fails { Throw } {
-    vm.call(f, this_arg, [v, .Num(i.to_f64()), .Obj(o)])?
+    let base = vm.stack.len()
+    vm.stack.push(f)
+    vm.stack.push(this_arg)
+    vm.stack.push(v)
+    vm.stack.push(.Num(i.to_f64()))
+    vm.stack.push(.Obj(o))
+    let r = try vm.invoke(base, 3, false, .Undef)
+    vm.stack.truncate(base)
+    r?
 }
 
 pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
@@ -324,6 +360,10 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
     vm.handles.push(.Obj(o))
     match k {
         10 => {
+            if vm.is_simple_array(o) && vm.protos_index_free(o) {
+                for i in 0..argc { vm.array_push(o, vm.arg(base, argc, i)) }
+                return .Num(vm.array_len(o).to_f64())
+            }
             let len = vm.length_of(o)?
             if len + argc > 9007199254740991 { fail vm.throw_type("Pushing elements past 2^53-1 length") }
             for i in 0..argc { vm.set_index(o, len + i, vm.arg(base, argc, i))? }
@@ -331,6 +371,14 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             .Num((len + argc).to_f64())
         },
         11 => {
+            if vm.is_simple_array(o) {
+                let n = vm.dense_len(o)
+                if n > 0 && !(vm.dense_get(o, n - 1) is .Empty) {
+                    let last = vm.dense_get(o, n - 1)
+                    vm.set_array_len_raw(o, (n - 1).to_u32())
+                    return last
+                }
+            }
             let len = vm.length_of(o)?
             if len == 0 { vm.set_length(o, 0)?; return .Undef }
             let v = vm.get_index(o, len - 1)?
@@ -364,6 +412,13 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let count = if end > start { end - start } else { 0 }
             let a = vm.array_species_create(o, count)?
             vm.handles.push(.Obj(a))
+            if vm.is_array(o) && end <= vm.dense_len(o) && vm.is_simple_array_of(a, count) {
+                let part: Vec<Value> = if end > start { vm.objs[o.to_u64()].elems.slice(start, end) } else { [] }
+                if !part.view_of().any({ x => x is .Empty }) {
+                    vm.objs[a.to_u64()].elems = part
+                    return .Obj(a)
+                }
+            }
             let n: u64 = 0
             for i in start..end {
                 if vm.has_index(o, i)? {
