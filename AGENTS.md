@@ -55,6 +55,8 @@ node tools/nodetest.mjs http stream --jobs 2 --failures   # areas, suites, or pr
 node tools/nodetest.mjs --compare                         # against tests/node/passing.txt
 node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
+node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
+                                                          # WebAssembly/testsuite in third_party/wasm-testsuite
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.

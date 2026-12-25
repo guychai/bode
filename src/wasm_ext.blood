@@ -1,0 +1,407 @@
+/// The instructions of WebAssembly that need more than the stack: tables, bulk operations,
+/// memories other than the first, garbage-collected objects, atomic operations.
+namespace bode
+
+/// The address of `size` bytes at `at + off` in memory `m`, or 0.
+@overflow(wrap)
+priv fn Vm.wasm_ea(mut vm: Vm, m: u32, at: u64, off: u64, size: u64) -> u64 needs { Io } {
+    let len = vm.wasm_mem_len(m)
+    if off > len || at > len - off || len - off - at < size { return 0 }
+    vm.wasm_mem_at(m) + at + off
+}
+
+/// Whether `n` from `at` on are within `len`.
+fn within(at: u64, n: u64, len: u64) -> bool { at <= len && n <= len - at }
+
+/// `size` bytes at address `a`, zero-extended.
+fn raw_get(a: u64, size: u64) -> u64 needs { std.Unsafe } { match size { 1 => rd8(a).to_u64(), 2 => rd16(a).to_u64(), 4 => rd32(a).to_u64(), _ => rd64(a) } }
+fn raw_put(a: u64, size: u64, v: u64) needs { std.Unsafe } { match size { 1 => wr8(a, v.to_u8()), 2 => wr16(a, v.to_u16()), 4 => wr32(a, v.to_u32()), _ => wr64(a, v) } }
+
+/// Runs the three-word instruction at `pc`: 0, a trap, or another event of `wasm_run`.
+@overflow(wrap)
+pub fn Vm.wasm_ext(mut vm: Vm, inst: u32, fp: u64, pc: u64) -> u32 needs { Io } {
+    let w = rd64(pc)
+    let x = rd64(pc + 8)
+    let imm = rd64(pc + 16)
+    let sub = (x & 0xFFFF).to_u32()
+    let a = fp + ((w >> 13) & 0x7FFF8)
+    let b = fp + ((w >> 29) & 0x7FFF8)
+    let c = fp + ((w >> 45) & 0x7FFF8)
+    let d = fp + ((x >> 13) & 0x7FFF8)
+    let y = (x >> 32).to_u32()
+    let i = inst.to_u64()
+    if sub >= 0xFE00 { return vm.wasm_atomic(inst, sub & 0xFF, a, b, c, d, y, imm) }
+    if sub >= 0xFD00 { return vm.wasm_vector_mem(inst, sub & 0xFF, a, b, c, x >> 16 & 0xFFFF, y, imm) }
+    if sub >= 0xFC00 { return vm.wasm_bulk(inst, sub & 0xFF, a, b, c, y, imm) }
+    if sub >= 0xFB00 { return vm.wasm_gc_op(inst, sub & 0xFF, a, b, c, d, y, imm, fp, pc) }
+    match sub {
+        0x25 | 0x26 => {
+            let t = vm.node.wasm.instances.items[i].tables[y.to_u64()].to_u64()
+            let k = rd64(b)
+            if k >= vm.node.wasm.tables.items[t].elems.len() { return TRAP_TABLE }
+            if sub == 0x25 { wr64(a, vm.node.wasm.tables.items[t].elems[k]) } else { vm.node.wasm.tables.items[t].elems[k] = rd64(c) }
+        },
+        0x3F => wr64(a, vm.wasm_mem_len(vm.node.wasm.instances.items[i].memories[y.to_u64()]) / WASM_PAGE),
+        0x40 => {
+            let m = vm.node.wasm.instances.items[i].memories[y.to_u64()]
+            let r = vm.wasm_mem_grow(m, rd64(b))
+            wr64(a, if vm.node.wasm.memories.items[m.to_u64()].addr64 { r.to_u64() } else { r.to_u64() & 0xFFFFFFFF })
+            return EV_MOVED
+        },
+        _ => {
+            // loads and stores
+            let m = vm.node.wasm.instances.items[i].memories[y.to_u64()]
+            let size: u64 = match sub { 0x28 | 0x2A | 0x34 | 0x35 | 0x36 | 0x38 | 0x3E => 4, 0x29 | 0x2B | 0x37 | 0x39 => 8, 0x2C | 0x2D | 0x30 | 0x31 | 0x3A | 0x3C => 1, _ => 2 }
+            let at = vm.wasm_ea(m, rd64(b), imm, size)
+            if at == 0 { return TRAP_MEMORY }
+            if sub >= 0x36 { raw_put(at, size, rd64(a)); return 0 }
+            let v = raw_get(at, size)
+            wr64(a, match sub {
+                0x2C => sx(v, 8).to_u64() & 0xFFFFFFFF, 0x2E => sx(v, 16).to_u64() & 0xFFFFFFFF,
+                0x30 => sx(v, 8).to_u64(), 0x32 => sx(v, 16).to_u64(), 0x34 => sx(v, 32).to_u64(), _ => v,
+            })
+        },
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn Vm.wasm_vector_mem(mut vm: Vm, inst: u32, n: u32, a: u64, b: u64, c: u64, lane_no: u64, y: u32, imm: u64) -> u32 needs { Io } {
+    let m = vm.node.wasm.instances.items[inst.to_u64()].memories[y.to_u64()]
+    let size: u64 = match n { 0 | 11 => 16, 9 | 86 | 90 | 92 => 4, 8 | 85 | 89 => 2, 7 | 84 | 88 => 1, _ => 8 }
+    let at = vm.wasm_ea(m, rd64(b), imm, size)
+    if at == 0 { return TRAP_MEMORY }
+    match n {
+        0 => { let v = rd64(at); wr64(a + 8, rd64(at + 8)); wr64(a, v) },
+        11 => { wr64(at, rd64(a)); wr64(at + 8, rd64(a + 8)) },
+        1 | 2 | 3 | 4 | 5 | 6 => {
+            // widen eight bytes
+            let v = rd64(at)
+            let bits: u64 = if n < 3 { 8 } else if n < 5 { 16 } else { 32 }
+            let signed = n % 2 == 1
+            let r: [u64; 2] = [0, 0]
+            for k in 0..64 / bits {
+                let l = (v >> (k * bits)) & ((1u64 << bits) - 1)
+                let e = (if signed { sx(l, bits).to_u64() } else { l }) & (if bits == 32 { ~0u64 } else { (1u64 << (bits * 2)) - 1 })
+                let p = k * bits * 2
+                r[p / 64] = r[p / 64] | (e << (p % 64))
+            }
+            wr64(a, r[0])
+            wr64(a + 8, r[1])
+        },
+        7 | 8 | 9 | 10 => {
+            let v = raw_get(at, size)
+            let e = match n { 7 => v * 0x0101010101010101, 8 => v * 0x0001000100010001, 9 => v * 0x0000000100000001, _ => v }
+            wr64(a, e)
+            wr64(a + 8, e)
+        },
+        92 | 93 => { wr64(a, raw_get(at, size)); wr64(a + 8, 0) },
+        84 | 85 | 86 | 87 => {
+            let v = raw_get(at, size)
+            let l = rd64(c)
+            let h = rd64(c + 8)
+            wr64(a, l)
+            wr64(a + 8, h)
+            // the lane's bits in one of the two slots
+            let bits = size * 8
+            let slot = a + lane_no * bits / 64 * 8
+            let mask = if bits == 64 { ~0u64 } else { (1u64 << bits) - 1 }
+            let shift = lane_no * bits % 64
+            wr64(slot, (rd64(slot) & ~(mask << shift)) | ((v & mask) << shift))
+        },
+        _ => raw_put(at, size, rd64(c + lane_no * size / 8 * 8) >> (lane_no * size % 8 * 8)),
+    }
+    0
+}
+
+// ---------------------------------------------------------------- bulk operations
+
+/// The bytes of a data segment: where they are in the module, and how many (none once dropped).
+priv fn Vm.wasm_data(vm: Vm, inst: u32, k: u64) -> (u64, u64) {
+    let m = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+    let s = vm.node.wasm.modules.items[m].datas[k]
+    (s.at, if vm.node.wasm.instances.items[inst.to_u64()].dropped[k] { 0 } else { s.len })
+}
+
+@overflow(wrap)
+pub fn Vm.wasm_mem_init(mut vm: Vm, inst: u32, seg: u64, m: u32, to: u64, from: u64, n: u64) -> u32 needs { Io } {
+    let (at, len) = vm.wasm_data(inst, seg)
+    if !within(to, n, vm.wasm_mem_len(m)) || !within(from, n, len) { return TRAP_MEMORY }
+    if n == 0 { return 0 }
+    let mi = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+    let src = Libc.address_of(mut vm.node.wasm.modules.items[mi].bytes, 0, 0)
+    let _ = Libc.copy_at(vm.wasm_mem_at(m) + to, src + at + from, n)
+    0
+}
+
+@overflow(wrap)
+pub fn Vm.wasm_table_init(mut vm: Vm, inst: u32, seg: u64, t: u32, to: u64, from: u64, n: u64) -> u32 {
+    if !within(to, n, vm.node.wasm.tables.items[t.to_u64()].elems.len()) { return TRAP_TABLE }
+    if !within(from, n, vm.node.wasm.instances.items[inst.to_u64()].elems[seg].len()) { return TRAP_ELEM }
+    for k in 0..n { vm.node.wasm.tables.items[t.to_u64()].elems[to + k] = vm.node.wasm.instances.items[inst.to_u64()].elems[seg][from + k] }
+    0
+}
+
+@overflow(wrap)
+priv fn Vm.wasm_bulk(mut vm: Vm, inst: u32, n: u32, a: u64, b: u64, c: u64, y: u32, imm: u64) -> u32 needs { Io } {
+    let i = inst.to_u64()
+    match n {
+        8 => { let m = vm.node.wasm.instances.items[i].memories[imm]; return vm.wasm_mem_init(inst, y.to_u64(), m, rd64(a), rd64(b), rd64(c)) },
+        9 => vm.node.wasm.instances.items[i].dropped[y.to_u64()] = true,
+        10 => {
+            let to = vm.node.wasm.instances.items[i].memories[y.to_u64()]
+            let from = vm.node.wasm.instances.items[i].memories[imm]
+            let count = rd64(c)
+            if !within(rd64(a), count, vm.wasm_mem_len(to)) || !within(rd64(b), count, vm.wasm_mem_len(from)) { return TRAP_MEMORY }
+            if count > 0 { let _ = Libc.copy_at(vm.wasm_mem_at(to) + rd64(a), vm.wasm_mem_at(from) + rd64(b), count) }
+        },
+        11 => {
+            let m = vm.node.wasm.instances.items[i].memories[y.to_u64()]
+            if !within(rd64(a), rd64(c), vm.wasm_mem_len(m)) { return TRAP_MEMORY }
+            if rd64(c) > 0 { let _ = Libc.fill_at(vm.wasm_mem_at(m) + rd64(a), (rd64(b) & 0xFF).to_i32(), rd64(c)) }
+        },
+        12 => { let t = vm.node.wasm.instances.items[i].tables[imm]; return vm.wasm_table_init(inst, y.to_u64(), t, rd64(a), rd64(b), rd64(c)) },
+        13 => vm.node.wasm.instances.items[i].elems[y.to_u64()] = [],
+        14 => {
+            let to = vm.node.wasm.instances.items[i].tables[y.to_u64()].to_u64()
+            let from = vm.node.wasm.instances.items[i].tables[imm].to_u64()
+            let (p, q, count) = (rd64(a), rd64(b), rd64(c))
+            if !within(p, count, vm.node.wasm.tables.items[to].elems.len()) || !within(q, count, vm.node.wasm.tables.items[from].elems.len()) { return TRAP_TABLE }
+            if to == from && p > q {
+                let k = count
+                while k > 0 { k -= 1; vm.node.wasm.tables.items[to].elems[p + k] = vm.node.wasm.tables.items[from].elems[q + k] }
+            } else { for k in 0..count { vm.node.wasm.tables.items[to].elems[p + k] = vm.node.wasm.tables.items[from].elems[q + k] } }
+        },
+        15 => {
+            let t = vm.node.wasm.instances.items[i].tables[y.to_u64()]
+            let r = vm.wasm_table_grow(t, rd64(c), rd64(b)).to_u64()
+            wr64(a, if vm.node.wasm.tables.items[t.to_u64()].addr64 { r } else { r & 0xFFFFFFFF })
+        },
+        16 => wr64(a, vm.node.wasm.tables.items[vm.node.wasm.instances.items[i].tables[y.to_u64()].to_u64()].elems.len()),
+        _ => {
+            let t = vm.node.wasm.instances.items[i].tables[y.to_u64()].to_u64()
+            if !within(rd64(a), rd64(c), vm.node.wasm.tables.items[t].elems.len()) { return TRAP_TABLE }
+            for k in 0..rd64(c) { vm.node.wasm.tables.items[t].elems[rd64(a) + k] = rd64(b) }
+        },
+    }
+    0
+}
+
+// ---------------------------------------------------------------- structs and arrays
+
+/// Collects garbage if it is time to. All references of the running function are on its stack.
+pub fn Vm.wasm_pause(mut vm: Vm, inst: u32, fp: u64, pc: u64) needs { Io } {
+    if vm.allocs < vm.gc_threshold { return }
+    let (_, start) = vm.wasm_code_at(inst, pc)
+    if start == 0 { return }
+    let sp = vm.node.wasm.sp
+    vm.node.wasm.sp = fp + (rd64(start) & 0xFFFFFFFF) * 8
+    vm.gc()
+    vm.node.wasm.sp = sp
+}
+
+/// A new object of type `ty`; `words` hold its fields.
+priv fn Vm.wasm_object(mut vm: Vm, ty: u32, len: u32, move words: Vec<u64>) -> u64 needs { Io } {
+    vm.allocs += words.len() / 8
+    let at = if words.len() == 0 { 0u64 } else { Libc.address_of_words(mut words, 0, 0) }
+    let o = vm.node.wasm.heap.add(WasmObject { ty, len, words, at })
+    ref_to(REF_OBJ, vm.wasm_handle(if vm.node.wasm.types[ty.to_u64()].kind == CK_STRUCT { WK_STRUCT } else { WK_ARRAY }, o, []))
+}
+
+/// The heap slot a reference to a struct or an array stands for.
+@inline
+pub fn Vm.wasm_deref(vm: Vm, r: u64) -> u64 { match vm.objs[r & 0xFFFFFFFF].kind { .Wasm { slot, .. } => slot.to_u64(), _ => 0 } }
+
+/// Writes the value in slot `v` to element `k` of `size` bytes.
+@inline @overflow(wrap)
+priv fn put_elem(at: u64, k: u64, size: u64, v: u64) needs { std.Unsafe } {
+    if size == 16 { wr64(at + k * 16, rd64(v)); wr64(at + k * 16 + 8, rd64(v + 8)) } else { raw_put(at + k * size, size, rd64(v)) }
+}
+
+priv const ARRAY_BYTES: u64 = 1 << 30
+
+/// Room for an array: its words, or None if it is too large.
+priv fn array_words(n: u64, size: u64) -> Option<Vec<u64>> {
+    if n * size > ARRAY_BYTES { return .None }
+    .Some(Vec.filled((n * size + 7) / 8, 0u64))
+}
+
+/// The type of an array's elements, and their size.
+priv fn Vm.wasm_elem_type(vm: Vm, ty: u32) -> (u32, u64) { let t = vm.node.wasm.types[ty.to_u64()].params[0]; (t, wt_bytes(t)) }
+
+/// Extends a packed value read as signed or unsigned.
+priv fn field_value(v: u64, t: u32, signed: bool) -> u64 {
+    if t == WT_I8 { if signed { sx(v & 0xFF, 8).to_u64() & 0xFFFFFFFF } else { v & 0xFF } }
+    else if t == WT_I16 { if signed { sx(v & 0xFFFF, 16).to_u64() & 0xFFFFFFFF } else { v & 0xFFFF } }
+    else { v }
+}
+
+/// An array of `n` elements that all have the value in slot `v`, or zeros if that is 0.
+pub fn Vm.wasm_make_array(mut vm: Vm, ty: u32, n: u64, v: u64) -> u64 needs { Io } {
+    let (_, size) = vm.wasm_elem_type(ty)
+    let .Some(words) = array_words(n, size) else { return 0 }
+    if v != 0 && n > 0 {
+        let at = Libc.address_of_words(mut words, 0, 0)
+        for k in 0..n { put_elem(at, k, size, v) }
+    }
+    vm.wasm_object(ty, n.to_u32(), move words)
+}
+
+/// Copies `n` elements from a data or element segment to an array.
+@overflow(wrap)
+priv fn Vm.wasm_array_init(mut vm: Vm, inst: u32, data: bool, seg: u64, o: u64, to: u64, from: u64, n: u64) -> u32 needs { Io } {
+    let (_, size) = vm.wasm_elem_type(vm.node.wasm.heap.items[o].ty)
+    let at = vm.node.wasm.heap.items[o].at
+    if data {
+        let (start, len) = vm.wasm_data(inst, seg)
+        if !within(from, n * size, len) { return TRAP_DATA }
+        if n == 0 { return 0 }
+        let m = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+        let src = Libc.address_of(mut vm.node.wasm.modules.items[m].bytes, 0, 0)
+        let _ = Libc.copy_at(at + to * size, src + start + from, n * size)
+        return 0
+    }
+    if !within(from, n, vm.node.wasm.instances.items[inst.to_u64()].elems[seg].len()) { return TRAP_ELEM }
+    for k in 0..n { wr64(at + (to + k) * 8, vm.node.wasm.instances.items[inst.to_u64()].elems[seg][from + k]) }
+    0
+}
+
+@overflow(wrap)
+priv fn Vm.wasm_gc_op(mut vm: Vm, inst: u32, n: u32, a: u64, b: u64, c: u64, d: u64, y: u32, imm: u64, fp: u64, pc: u64) -> u32 needs { Io } {
+    match n {
+        0 | 1 => {
+            vm.wasm_pause(inst, fp, pc)
+            let words: Vec<u64> = Vec.filled(vm.node.wasm.types[y.to_u64()].in_slots.to_u64(), 0u64)
+            if n == 0 { for k in 0..words.len() { words[k] = rd64(b + k * 8) } }
+            wr64(a, vm.wasm_object(y, 0, move words))
+        },
+        2 | 3 | 4 => {
+            let r = rd64(b)
+            if r == 0 { return TRAP_NULL }
+            let at = vm.node.wasm.heap.items[vm.wasm_deref(r)].at + vm.node.wasm.types[y.to_u64()].at[imm].to_u64() * 8
+            let t = vm.node.wasm.types[y.to_u64()].params[imm]
+            let v = rd64(at)
+            if t == WT_V128 { wr64(a + 8, rd64(at + 8)) }
+            wr64(a, field_value(v, t, n == 3))
+        },
+        5 => {
+            let r = rd64(b)
+            if r == 0 { return TRAP_NULL }
+            let at = vm.node.wasm.heap.items[vm.wasm_deref(r)].at + vm.node.wasm.types[y.to_u64()].at[imm].to_u64() * 8
+            wr64(at, rd64(c))
+            if vm.node.wasm.types[y.to_u64()].params[imm] == WT_V128 { wr64(at + 8, rd64(c + 8)) }
+        },
+        6 | 7 => {
+            vm.wasm_pause(inst, fp, pc)
+            let r = vm.wasm_make_array(y, rd64(c), if n == 6 { b } else { 0 })
+            if r == 0 { return TRAP_ARRAY_SIZE }
+            wr64(a, r)
+        },
+        8 => {
+            vm.wasm_pause(inst, fp, pc)
+            let (_, size) = vm.wasm_elem_type(y)
+            let .Some(words) = array_words(imm, size) else { return TRAP_ARRAY_SIZE }
+            if imm > 0 {
+                let at = Libc.address_of_words(mut words, 0, 0)
+                for k in 0..imm { put_elem(at, k, size, b + k * (if size == 16 { 16 } else { 8 })) }
+            }
+            wr64(a, vm.wasm_object(y, imm.to_u32(), move words))
+        },
+        9 | 10 => {
+            vm.wasm_pause(inst, fp, pc)
+            let (_, size) = vm.wasm_elem_type(y)
+            let (from, count) = (rd64(b), rd64(c))
+            // out of the segment comes before too large
+            if n == 9 { let (_, len) = vm.wasm_data(inst, imm); if !within(from, count * size, len) { return TRAP_DATA } }
+            else if !within(from, count, vm.node.wasm.instances.items[inst.to_u64()].elems[imm].len()) { return TRAP_ELEM }
+            let r = vm.wasm_make_array(y, count, 0)
+            if r == 0 { return TRAP_ARRAY_SIZE }
+            let _ = vm.wasm_array_init(inst, n == 9, imm, vm.wasm_deref(r), 0, from, count)
+            wr64(a, r)
+        },
+        11 | 12 | 13 | 14 => {
+            let r = rd64(b)
+            if r == 0 { return TRAP_NULL }
+            let o = vm.wasm_deref(r)
+            let k = rd64(c)
+            if k >= vm.node.wasm.heap.items[o].len.to_u64() { return TRAP_ARRAY }
+            let (t, size) = vm.wasm_elem_type(y)
+            let at = vm.node.wasm.heap.items[o].at
+            if n == 14 { put_elem(at, k, size, d); return 0 }
+            if size == 16 { let v = rd64(at + k * 16); wr64(a + 8, rd64(at + k * 16 + 8)); wr64(a, v); return 0 }
+            wr64(a, field_value(raw_get(at + k * size, size), t, n == 12))
+        },
+        15 => { let r = rd64(b); if r == 0 { return TRAP_NULL }; wr64(a, vm.node.wasm.heap.items[vm.wasm_deref(r)].len.to_u64()) },
+        16 | 18 | 19 => {
+            let r = rd64(a)
+            if r == 0 { return TRAP_NULL }
+            let o = vm.wasm_deref(r)
+            let count = rd64(d)
+            if !within(rd64(b), count, vm.node.wasm.heap.items[o].len.to_u64()) { return TRAP_ARRAY }
+            if n != 16 { return vm.wasm_array_init(inst, n == 18, imm, o, rd64(b), rd64(c), count) }
+            let (_, size) = vm.wasm_elem_type(y)
+            for k in 0..count { put_elem(vm.node.wasm.heap.items[o].at, rd64(b) + k, size, c) }
+        },
+        17 => {
+            let (to, p, from, q, count) = (rd64(b), rd64(b + 8), rd64(b + 16), rd64(b + 24), rd64(b + 32))
+            if to == 0 || from == 0 { return TRAP_NULL }
+            let (t, f) = (vm.wasm_deref(to), vm.wasm_deref(from))
+            if !within(p, count, vm.node.wasm.heap.items[t].len.to_u64()) || !within(q, count, vm.node.wasm.heap.items[f].len.to_u64()) { return TRAP_ARRAY }
+            let (_, size) = vm.wasm_elem_type(y)
+            if count > 0 { let _ = Libc.copy_at(vm.node.wasm.heap.items[t].at + p * size, vm.node.wasm.heap.items[f].at + q * size, count * size) }
+        },
+        20 => wr64(a, if vm.wasm_ref_is(rd64(b), y) { 1 } else { 0 }),
+        22 => { let r = rd64(b); if !vm.wasm_ref_is(r, y) { return TRAP_CAST }; wr64(a, r) },
+        26 => wr64(a, ref_internal(rd64(b))),
+        27 => wr64(a, ref_external(rd64(b))),
+        28 => wr64(a, ref_i31(rd64(b).to_u32())),
+        _ => {
+            let r = rd64(b)
+            if r == 0 { return TRAP_NULL }
+            let v = (r & 0x7FFFFFFF).to_u32()
+            wr64(a, if n == 29 { i31_signed(v).to_u32().to_u64() } else { v.to_u64() })
+        },
+    }
+    0
+}
+
+// ---------------------------------------------------------------- atomic operations
+
+@overflow(wrap)
+priv fn Vm.wasm_atomic(mut vm: Vm, inst: u32, n: u32, a: u64, b: u64, c: u64, d: u64, y: u32, imm: u64) -> u32 needs { Io } {
+    let m = vm.node.wasm.instances.items[inst.to_u64()].memories[y.to_u64()]
+    let size: u64 = if n < 2 { 4 } else if n == 2 { 8 } else { match (n - 0x10) % 7 { 0 | 6 => 4, 1 => 8, 2 | 4 => 1, _ => 2 } }
+    let at = vm.wasm_ea(m, rd64(b), imm, size)
+    if at == 0 { return TRAP_MEMORY }
+    let place = rd64(b) + imm
+    if place % size != 0 { return TRAP_UNALIGNED }
+    let slot = vm.node.wasm.memories.items[m.to_u64()].slot
+    let shared = vm.node.wasm.memories.items[m.to_u64()].shared
+    if n == 0 {
+        let count = rd64(c).to_f64()
+        wr64(a, if shared { vm.notify_waiters(slot, place, count).to_u64() } else { 0 })
+        return 0
+    }
+    if n < 3 {
+        if !shared { return TRAP_WAIT }
+        let ns = rd64(d).to_i64()
+        let ms = if ns < 0 { std.f64.INFINITY } else { ns.to_f64() / 1000000.0 }
+        if raw_get(at, size) != rd64(c) { wr64(a, 1); return 0 }
+        wr64(a, vm.block_on(slot, place, rd64(c), ms).to_u64())
+        return 0
+    }
+    let v = rd64(c)
+    let lock = vm.lock_slot(slot)
+    let old = raw_get(at, size)
+    if n < 0x17 { wr64(a, old) } else if n < 0x1E { raw_put(at, size, v) } else if n >= 0x48 {
+        let mask = if size == 8 { ~0u64 } else { (1u64 << (size * 8)) - 1 }
+        // an expected value too large for the size never matches
+        if old == v && v & mask == v { raw_put(at, size, rd64(d)) }
+        wr64(a, old)
+    } else {
+        raw_put(at, size, match (n - 0x1E) / 7 { 0 => old + v, 1 => old - v, 2 => old & v, 3 => old | v, 4 => old ^ v, _ => v })
+        wr64(a, old)
+    }
+    unlock_slot(lock)
+    0
+}

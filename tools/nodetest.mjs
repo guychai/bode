@@ -28,7 +28,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', ...ADDON_SUITES];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', ...ADDON_SUITES];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -81,7 +81,7 @@ function notApplicable(src, flags) {
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
   if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea|wasi)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea|wasi)['"]/.test(src)) return 'inspector, quic, ffi, wasi';
+  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]/.test(src)) return 'inspector, quic, ffi';
   return null;
 }
 

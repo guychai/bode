@@ -115,20 +115,7 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             let (t, i) = vm.atomic_target(a0, a1, true)?
             let count = if a2 is .Undef { std.f64.INFINITY } else { std.f64.max(vm.to_integer(a2)?, 0.0) }
             if !vm.is_shared_buffer(t.buffer) { return .Num(0.0) }
-            let at = t.offset + i * ta_elem_size(t.kind)
-            let n: f64 = 0.0
-            let j: u64 = 0
-            while j < vm.waiters.len() && n < count {
-                if vm.waiters[j].slot == t.slot && vm.waiters[j].at == at {
-                    let p = vm.waiters[j].promise
-                    let _ = try vm.waiters.remove(j)
-                    let r = vm.str_value("ok")
-                    vm.settle_waiter(p, r)
-                    n += 1.0
-                } else { j += 1 }
-            }
-            if n < count && vm.shared_slot(t.slot) is .Some(s) { n += std.num.max(futex_wake(s.base + at, count - n), 0).to_f64() }
-            .Num(n)
+            .Num(vm.notify_waiters(t.slot, t.offset + i * ta_elem_size(t.kind), count))
         },
         13 => {
             if !(a0 is .Undef) {
@@ -139,6 +126,49 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
         },
         _ => fail vm.throw_type("unknown Atomics native"),
     }
+}
+
+/// Wakes up to `count` of those who wait at byte `at` of a shared buffer: how many.
+pub fn Vm.notify_waiters(mut vm: Vm, slot: u32, at: u64, count: f64) -> f64 needs { Io } {
+    let n: f64 = 0.0
+    let j: u64 = 0
+    while j < vm.waiters.len() && n < count {
+        if vm.waiters[j].slot == slot && vm.waiters[j].at == at {
+            let p = vm.waiters[j].promise
+            let _ = try vm.waiters.remove(j)
+            let r = vm.str_value("ok")
+            vm.settle_waiter(p, r)
+            n += 1.0
+        } else { j += 1 }
+    }
+    if n < count && vm.shared_slot(slot) is .Some(s) { n += std.num.max(futex_wake(s.base + at, count - n), 0).to_f64() }
+    n
+}
+
+/// Stops this thread until it is woken at byte `at` of a shared buffer, which holds `v`, or `ms` are over:
+/// 0 woken, 1 it holds something else by now, 2 timed out.
+pub fn Vm.block_on(mut vm: Vm, slot: u32, at: u64, v: u64, ms: f64) -> u32 needs { Io } {
+    vm.flush_out()
+    let left = ms
+    if vm.shared_slot(slot) is .Some(s) {
+        let started = std.perf.now_ns()
+        let low = (v & 0xFFFFFFFF).to_u32()
+        loop {
+            let r = futex_wait(s.base + at, low, left)
+            if r == 0 { return 0 }
+            if r == -11 { return 1 }
+            left = std.f64.max(ms - (std.perf.now_ns() - started).to_f64() / 1000000.0, 0.0)
+            if r == -110 || left == 0.0 { return 2 }
+        }
+    }
+    // no other thread can wake this one
+    while left > 0.0 {
+        let step = std.f64.min(left, 1000000000.0)
+        let none: Vec<PollFd> = []
+        let _ = try Libc.poll(mut none, std.f64.ceil(step).to_i32())
+        left -= step
+    }
+    2
 }
 
 priv fn Vm.settle_waiter(mut vm: Vm, p: u32, v: Value) needs { Io } {
@@ -189,28 +219,7 @@ priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeo
     let differs = vm.raw_load(t.slot, at, size, true) != v
     if !is_async {
         if differs { return vm.str_value("not-equal") }
-        vm.flush_out()
-        if vm.shared_slot(t.slot) is .Some(s) {
-            let started = std.perf.now_ns()
-            let left = ms
-            let low = (v & 0xFFFFFFFF).to_u32()
-            loop {
-                let r = futex_wait(s.base + at, low, left)
-                if r == 0 { return vm.str_value("ok") }
-                if r == -11 { return vm.str_value("not-equal") }
-                left = std.f64.max(ms - (std.perf.now_ns() - started).to_f64() / 1000000.0, 0.0)
-                if r == -110 || left == 0.0 { return vm.str_value("timed-out") }
-            }
-        }
-        // no other thread can wake this one
-        let left = ms
-        while left > 0.0 {
-            let step = std.f64.min(left, 1000000000.0)
-            let none: Vec<PollFd> = []
-            let _ = try Libc.poll(mut none, std.f64.ceil(step).to_i32())
-            left -= step
-        }
-        return vm.str_value("timed-out")
+        return vm.str_value(match vm.block_on(t.slot, at, v, ms) { 0 => "ok", 1 => "not-equal", _ => "timed-out" })
     }
     let r = vm.new_object()
     vm.handles.push(.Obj(r))
@@ -292,6 +301,10 @@ priv fn Vm.shared_buffer_op(mut vm: Vm, k: u32, this: Value, a0: Value, a1: Valu
             if !b.resizable { fail vm.throw_receiver(name, this) }
             let n = vm.to_index_or(a0, "SharedArrayBuffer.prototype.grow: Invalid length parameter")?
             if n > b.max_len || n < b.len { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
+            if this is .Obj(o) && vm.wasm_buffer_resize(o, n) is .Some(done) {
+                if !done { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
+                return .Undef
+            }
             vm.bufs.data[b.slot.to_u64()].resize_u8(n, 0u8)
             .Undef
         },
