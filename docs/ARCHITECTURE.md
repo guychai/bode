@@ -739,52 +739,52 @@ byte and nothing else.
 
 ## Startup snapshots
 
-`--build-snapshot script` runs a script and writes the heap it leaves behind to a file; `--snapshot-blob file` goes on with
-that heap in another process. `src/node_snapshot.blood` has the format, `lib/internal/snapshot.js` what happens before
-and after.
+`--build-snapshot script` runs a script and writes the heap it leaves behind to a file; `--snapshot-blob file` goes on
+with that heap in another process. `src/node_snapshot.blood` has the format, `lib/internal/snapshot.js` what happens
+before and after.
 
-- **What is written.** Everything the engine knows lives in tables of `Vm`, and one object names another by its index, not
-  by an address. So a snapshot is those tables, one after the other (`bind.Pack`, derived), and reading it needs no
-  relocation, no list of native functions and no replay of the script: closures, private fields, promises, symbols,
+- **What is written.** Everything the engine knows lives in tables of `Vm`, and one object names another by its index,
+  not by an address. So a snapshot is those tables, one after the other (`bind.Pack`, derived), and reading it needs
+  no relocation, no list of native functions and no replay of the script: closures, private fields, promises, symbols,
   modules and realms come back as they were. Data without a table of its own, such as the source of the library, is in
-  the executable already and left out. A new field of `Vm` or `NodeState` that a running program can change has to be added to
-  `pack_state` and `load_snapshot`.
-- **What cannot be written** has state outside those tables: WebAssembly instances, native addons, callbacks of `node:ffi`,
-  open databases, shared memory, unfinished hashes and compression streams. `snapshot_obstacle` finds them and the build
-  ends with an error that names them, since a heap without them would fail later and in stranger ways. Workers are refused
-  when they are created, as in Node.
-- **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a number
-  made from the machine code (`build_number`). It, the length and a checksum are compared before anything is read. The
-  flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the program that is
-  started with it: the checksum finds damage, not malice.
-- **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn ahead,
-  signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget, renew }` under
-  `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in `lib/internal/options.js`). `forget` runs before
-  writing, so that neither the arguments nor the values of the environment of the building process end in the file; `renew` runs in
-  the new process.
+  the executable already and left out. A new field of `Vm` or `NodeState` that a running program can change has to be
+  added to `pack_state` and `load_snapshot`.
+- **What cannot be written** has state outside those tables: WebAssembly instances, native addons, callbacks of
+  `node:ffi`, open databases, shared memory, unfinished hashes and compression streams. `snapshot_obstacle` finds them
+  and the build ends with an error that names them, since a heap without them would fail later and in stranger ways.
+  Workers are refused when they are created, as in Node.
+- **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a
+  number made from the machine code (`build_number`). It, the length and a checksum are compared before anything is
+  read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
+  program that is started with it: the checksum finds damage, not malice.
+- **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
+  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget,
+  renew }` under `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in
+  `lib/internal/options.js`). `forget` runs before writing, so that neither the arguments nor the values of the
+  environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
-- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a snapshot. Then
-  the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary start more than
-  needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
-- **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless the
-  configuration says `withoutCodeCache`.
+- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a
+  snapshot. Then the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary
+  start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
+- **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
+  the configuration says `withoutCodeCache`.
 
 ## ShadowRealm
 
 `src/b_shadow.blood` has the proposal's three functions, in the bare engine always and in Node with
-`--experimental-shadow-realm`. A ShadowRealm is an ordinary realm (`src/realm.blood`) whose object is a `RealmRef`; the
-border is in `wrap_value`: primitives pass, a function is replaced by a native one that keeps the target in its `data`, and
-anything else is a TypeError. Calls switch realms as all calls do, so the interpreter knows nothing of it.
+`--experimental-shadow-realm`. A ShadowRealm is an ordinary realm (`src/realm.blood`) whose object is a `RealmRef`;
+the border is in `wrap_value`: primitives pass, a function is replaced by a native one that keeps the target in its
+`data`, and anything else is a TypeError. Calls switch realms as all calls do, so the interpreter knows nothing of it.
 
-- **Modules** belong to the realm: it has a module map of its own (`Realm.modules`), and its instance owns the records, so
-  that they are collected with it.
-- **The library** is there a second time. `TextEncoder` of the main realm would do in a ShadowRealm, but its `constructor` leads
-  to the main realm's `Function`, and so out. `lib/internal/shadow_realm.js` therefore runs in every new realm, with
-  a `sys` of that realm, and loads the library's modules there when a global is first used. The code is compiled once
-  (`Vm.library_function`). Modules with the state of the process (timers, options, the event loop) are shared; their objects must
-  not be handed out. Errors of the main realm are made anew, and the accessor `stack` and call sites belong to the
-  realm, too.
+- **Modules** belong to the realm: it has a module map of its own (`Realm.modules`), and its instance owns the
+  records, so that they are collected with it.
+- **The library** is there a second time. `TextEncoder` of the main realm would do in a ShadowRealm, but its
+  `constructor` leads to the main realm's `Function`, and so out. `lib/internal/shadow_realm.js` therefore runs in
+  every new realm, with a `sys` of that realm, and loads the library's modules there when a global is first used. The
+  code is compiled once (`Vm.library_function`). Modules with the state of the process (timers, options, the event
+  loop) are shared; their objects must not be handed out. Errors of the main realm are made anew, and the accessor
+  `stack` and call sites belong to the realm, too.
 - **Resolving** starts from the current directory, not from the calling file, and knows no hooks, built-in modules or
   CommonJS, as in Node.
 
