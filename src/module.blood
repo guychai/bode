@@ -46,6 +46,9 @@ pub struct ModuleRec {
     /// Namespace object (NONE until created) and the one-slot environment holding it.
     ns: u32
     ns_env: u32
+    /// The same for the deferred namespace (`import defer`).
+    defer_ns: u32
+    defer_env: u32
     meta: u32
 }
 
@@ -60,8 +63,8 @@ pub struct ModState {
     /// Referrer of code started without a running script (the entry script's path).
     base: str
     order: u64
-    /// Modules whose ns_env still has to be filled with their namespace object.
-    ns_pending: Vec<u32>
+    /// Modules whose ns_env (or defer_env: true) still has to be filled with their namespace object.
+    ns_pending: Vec<(u32, bool)>
 }
 
 pub fn ModState.new() -> ModState {
@@ -76,6 +79,8 @@ pub fn Vm.mod_mark_roots(vm: Vm, mut work: Vec<Value>) {
         if m.top_promise != NONE { work.push(.Obj(m.top_promise)) }
         if m.ns != NONE { work.push(.Obj(m.ns)) }
         if m.ns_env != NONE { work.push(.Obj(m.ns_env)) }
+        if m.defer_ns != NONE { work.push(.Obj(m.defer_ns)) }
+        if m.defer_env != NONE { work.push(.Obj(m.defer_env)) }
         if m.meta != NONE { work.push(.Obj(m.meta)) }
     }
 }
@@ -107,7 +112,7 @@ priv fn Vm.add_module(mut vm: Vm, key: str, move code: ModuleCode, env: u32, syn
     vm.mods.recs.push(ModuleRec {
         key: key.clone(), code, loaded, env, realm: vm.realm, synth_eval, status: MS_UNLINKED, has_error: false, error: .Undef,
         dfs_index: 0, dfs_anc: 0, cycle_root: NONE, async_order: 0, pending: 0, async_parents: [],
-        top_promise: NONE, ns: NONE, ns_env: NONE, meta: NONE,
+        top_promise: NONE, ns: NONE, ns_env: NONE, defer_ns: NONE, defer_env: NONE, meta: NONE,
     })
     (vm.mods.recs.len() - 1).to_u32()
 }
@@ -201,6 +206,7 @@ priv fn Vm.load_graph(mut vm: Vm, m: u32, mut visited: Set<u32>) needs { Io } fa
             id = vm.load_module(spec, attrs, key, false)?
             vm.mods.recs[mi].loaded[i] = id
         }
+        if vm.mods.recs[mi].code.requests[i].phase == PH_SOURCE { continue }
         vm.load_graph(id, mut visited)?
     }
 }
@@ -270,7 +276,7 @@ priv fn Vm.resolve_export(mut vm: Vm, m: u32, name: u32, mut seen: Vec<(u32, u32
         let target = vm.mods.recs[mi].loaded[e.req.to_u64()]
         if e.kind == EX_INDIRECT { return vm.resolve_export(target, e.name, mut seen) }
         if target == NONE { return .NotFound }
-        return .Found(ImportCell { env: vm.namespace_env(target), slot: 0 })
+        return .Found(ImportCell { env: vm.namespace_env(target, e.phase == PH_DEFER), slot: 0 })
     }
     if name == A_DEFAULT { return .NotFound }
     let star = Resolved.NotFound
@@ -306,34 +312,42 @@ priv fn Vm.exported_names(vm: Vm, m: u32, mut visited: Vec<u32>, mut out: Vec<u3
 // ---------------------------------------------------------------- namespaces
 
 /// One-slot environment that holds m's namespace object once `fill_namespaces` has run.
-priv fn Vm.namespace_env(mut vm: Vm, m: u32) -> u32 {
+priv fn Vm.namespace_env(mut vm: Vm, m: u32, deferred: bool) -> u32 {
     let mi = m.to_u64()
+    if deferred {
+        if vm.mods.recs[mi].defer_env == NONE {
+            vm.mods.recs[mi].defer_env = vm.new_env(1, NONE)
+            vm.mods.ns_pending.push((m, true))
+        }
+        return vm.mods.recs[mi].defer_env
+    }
     if vm.mods.recs[mi].ns_env == NONE {
         vm.mods.recs[mi].ns_env = vm.new_env(1, NONE)
-        vm.mods.ns_pending.push(m)
+        vm.mods.ns_pending.push((m, false))
     }
     vm.mods.recs[mi].ns_env
 }
 
 priv fn Vm.fill_namespaces(mut vm: Vm) {
     while vm.mods.ns_pending.len() > 0 {
-        let m = vm.mods.ns_pending.pop() ?? NONE
-        let ns = vm.create_namespace(m)
-        let env = vm.mods.recs[m.to_u64()].ns_env
+        let (m, deferred) = vm.mods.ns_pending.pop() ?? (NONE, false)
+        let ns = vm.create_namespace(m, deferred)
+        let env = if deferred { vm.mods.recs[m.to_u64()].defer_env } else { vm.mods.recs[m.to_u64()].ns_env }
         vm.env_set(env, 0, .Obj(ns))
     }
 }
 
-/// GetModuleNamespace(m)
-pub fn Vm.module_namespace(mut vm: Vm, m: u32) -> u32 {
-    let ns = vm.create_namespace(m)
+/// GetModuleNamespace(m, phase)
+pub fn Vm.module_namespace(mut vm: Vm, m: u32, deferred: bool) -> u32 {
+    let ns = vm.create_namespace(m, deferred)
     vm.fill_namespaces()
     ns
 }
 
-priv fn Vm.create_namespace(mut vm: Vm, m: u32) -> u32 {
+priv fn Vm.create_namespace(mut vm: Vm, m: u32, deferred: bool) -> u32 {
     let mi = m.to_u64()
-    if vm.mods.recs[mi].ns != NONE { return vm.mods.recs[mi].ns }
+    if deferred && vm.mods.recs[mi].defer_ns != NONE { return vm.mods.recs[mi].defer_ns }
+    if !deferred && vm.mods.recs[mi].ns != NONE { return vm.mods.recs[mi].ns }
     let names: Vec<u32> = []
     let visited: Vec<u32> = []
     let have: Set<u32> = Set.new()
@@ -342,7 +356,10 @@ priv fn Vm.create_namespace(mut vm: Vm, m: u32) -> u32 {
     let envs: Vec<u32> = []
     let slots: Vec<u32> = []
     let keys: Vec<PropKey> = []
+    let then_atom = vm.intern_str("then")
     for n in names {
+        // a deferred namespace must not look like a thenable
+        if deferred && n == then_atom { continue }
         let seen: Vec<(u32, u32)> = []
         if vm.resolve_export(m, n, mut seen) is .Found(c) {
             envs.push(c.env)
@@ -350,12 +367,12 @@ priv fn Vm.create_namespace(mut vm: Vm, m: u32) -> u32 {
             keys.push(vm.key_of_atom(n))
         }
     }
-    let o = vm.alloc(Kind.ModuleNs { envs, slots }, .Null, CLASS_OBJECT)
+    let o = vm.alloc(Kind.ModuleNs { envs, slots, deferred: if deferred { m } else { NONE } }, .Null, CLASS_OBJECT)
     for k in keys { vm.push_prop(o, Prop { key: k, value: .Undef, setter: .Undef, flags: F_WRITABLE | F_ENUMERABLE }) }
-    let tag = vm.intern_str("Module")
+    let tag = vm.intern_str(if deferred { "Deferred Module" } else { "Module" })
     vm.push_prop(o, Prop { key: .Sym(SYM_TO_STRING_TAG), value: .Str(tag), setter: .Undef, flags: 0 })
     vm.objs[o.to_u64()].extensible = false
-    vm.mods.recs[mi].ns = o
+    if deferred { vm.mods.recs[mi].defer_ns = o } else { vm.mods.recs[mi].ns = o }
     o
 }
 
@@ -370,10 +387,57 @@ pub fn units_cmp(a: [u16], b: [u16]) -> Ordering {
 /// or has no such export.
 priv fn Vm.ns_value(vm: Vm, o: u32, key: PropKey) -> Option<Value> {
     if key is .Sym(_) { return .None }
-    let Kind.ModuleNs { envs, slots } = vm.objs[o.to_u64()].kind else { return .None }
+    let Kind.ModuleNs { envs, slots, .. } = vm.objs[o.to_u64()].kind else { return .None }
     let pi = vm.find_prop(o, key)
     if pi == NONE { return .None }
     .Some(vm.env_get(envs[pi.to_u64()], slots[pi.to_u64()]))
+}
+
+/// Reading a deferred namespace evaluates its module first (EnsureDeferredNamespaceEvaluation).
+pub fn Vm.ns_touch(mut vm: Vm, o: u32, key: Option<PropKey>) needs { Io } fails { Throw } {
+    let Kind.ModuleNs { deferred: m, .. } = vm.objs[o.to_u64()].kind else { return }
+    if m == NONE { return }
+    if key is .Some(k) {
+        if k is .Sym(_) { return }
+        if k == PropKey.Atom(vm.intern_str("then")) { return }
+    }
+    let seen: Set<u32> = Set.new()
+    if !vm.ready_for_sync(m, mut seen) { fail vm.throw_type("Cannot evaluate a deferred module that is being evaluated or has top-level await") }
+    let p = vm.evaluate_module(m)
+    if vm.take_rejection(p) is .Some(reason) { fail vm.throw_value(reason) }
+    if vm.objs[o.to_u64()].kind is .ModuleNs { envs, slots, .. } {
+        let (e, s) = (envs.clone(), slots.clone())
+        vm.objs[o.to_u64()].kind = Kind.ModuleNs { envs: e, slots: s, deferred: NONE }
+    }
+}
+
+/// IsModuleSCCEvaluated(m)
+priv fn Vm.scc_evaluated(vm: Vm, m: u32) -> bool {
+    let r = vm.mods.recs[m.to_u64()]
+    if r.cycle_root != NONE { return vm.mods.recs[r.cycle_root.to_u64()].status == MS_EVALUATED }
+    r.status == MS_EVALUATED
+}
+
+/// ReadyForSyncExecution(m)
+priv fn Vm.ready_for_sync(vm: Vm, m: u32, mut seen: Set<u32>) -> bool {
+    if !seen.insert(m) { return true }
+    let r = vm.mods.recs[m.to_u64()]
+    if vm.scc_evaluated(m) { return true }
+    if r.status == MS_EVALUATING || r.status == MS_EVALUATING_ASYNC || r.code.has_tla { return false }
+    for i in 0..r.loaded.len() {
+        if r.code.requests[i].phase == PH_SOURCE { continue }
+        if !vm.ready_for_sync(r.loaded[i], mut seen) { return false }
+    }
+    true
+}
+
+/// GatherAsynchronousTransitiveDependencies(m)
+pub fn Vm.gather_async_deps(vm: Vm, m: u32, mut seen: Set<u32>, mut out: Vec<u32>) {
+    if !seen.insert(m) { return }
+    let r = vm.mods.recs[m.to_u64()]
+    if r.status == MS_EVALUATING || vm.scc_evaluated(m) { return }
+    if r.code.has_tla { if !out.contains(m) { out.push(m) }; return }
+    for i in 0..r.loaded.len() { if r.code.requests[i].phase != PH_SOURCE { vm.gather_async_deps(r.loaded[i], mut seen, mut out) } }
 }
 
 /// [[GetOwnProperty]] of an uninitialized namespace export throws a ReferenceError.
@@ -429,6 +493,7 @@ priv fn Vm.inner_link(mut vm: Vm, m: u32, mut stack: Vec<u32>, mut index: u32) n
     stack.push(m)
     for i in 0..vm.mods.recs[mi].loaded.len() {
         let q = vm.mods.recs[mi].loaded[i]
+        if vm.mods.recs[mi].code.requests[i].phase == PH_SOURCE { continue }
         vm.inner_link(q, mut stack, mut index)?
         if vm.mods.recs[q.to_u64()].status == MS_LINKING { vm.lower_ancestor(m, q) }
     }
@@ -447,11 +512,14 @@ priv fn Vm.lower_ancestor(mut vm: Vm, m: u32, q: u32) {
     if a < vm.mods.recs[m.to_u64()].dfs_anc { vm.mods.recs[m.to_u64()].dfs_anc = a }
 }
 
-priv fn Vm.export_error(mut vm: Vm, r: Resolved, req: u32, name: u32, m: u32) -> Throw {
+priv fn Vm.export_error(mut vm: Vm, r: Resolved, req: u32, name: u32, m: u32, pos: u32) -> Throw needs { Io } {
     let spec = vm.str_to_utf8(vm.mods.recs[m.to_u64()].code.requests[req.to_u64()].spec)
     let n = vm.str_to_utf8(name)
-    if r is .Ambiguous { return vm.throw_syntax("The requested module '$spec' contains conflicting star exports for name '$n'") }
-    vm.throw_syntax("The requested module '$spec' does not provide an export named '$n'")
+    let msg = if r is .Ambiguous { "The requested module '$spec' contains conflicting star exports for name '$n'" }
+        else { "The requested module '$spec' does not provide an export named '$n'" }
+    let body = vm.mods.recs[m.to_u64()].code.body
+    if vm.node.on && body != NONE { return vm.throw_syntax_at(vm.protos[body.to_u64()].script, pos, msg) }
+    vm.throw_syntax(msg)
 }
 
 /// InitializeEnvironment: checks indirect exports, binds imports, instantiates functions.
@@ -462,20 +530,27 @@ priv fn Vm.init_environment(mut vm: Vm, m: u32) needs { Io } fails { Throw } {
         if e.kind != EX_INDIRECT { continue }
         let seen: Vec<(u32, u32)> = []
         let r = vm.resolve_export(m, e.exported, mut seen)
-        if !(r is .Found(_)) { fail vm.export_error(r, e.req, e.name, m) }
+        if !(r is .Found(_)) { fail vm.export_error(r, e.req, e.name, m, e.pos) }
     }
     let env = vm.mods.recs[mi].env
     for i in 0..vm.mods.recs[mi].code.imports.len() {
         let im = vm.mods.recs[mi].code.imports[i]
         let target = vm.mods.recs[mi].loaded[im.req.to_u64()]
         if im.name == NONE {
-            let ns = vm.create_namespace(target)
+            let phase = vm.mods.recs[mi].code.requests[im.req.to_u64()].phase
+            if phase == PH_SOURCE {
+                let key = vm.mods.recs[target.to_u64()].key.clone()
+                let t = vm.throw_syntax("Source phase import object is not defined for module '$key'")
+                vm.set_error_code("ERR_SOURCE_PHASE_NOT_DEFINED")
+                fail t
+            }
+            let ns = vm.create_namespace(target, phase == PH_DEFER)
             vm.env_set(env, im.target, .Obj(ns))
             continue
         }
         let seen: Vec<(u32, u32)> = []
         let r = vm.resolve_export(target, im.name, mut seen)
-        let .Found(c) = r else { fail vm.export_error(r, im.req, im.name, m) }
+        let .Found(c) = r else { fail vm.export_error(r, im.req, im.name, m, im.pos) }
         vm.mods.cells[im.target.to_u64()] = c
     }
     let init = vm.mods.recs[mi].code.init
@@ -539,8 +614,17 @@ priv fn Vm.inner_evaluate(mut vm: Vm, m: u32, mut stack: Vec<u32>, mut index: u3
     vm.mods.recs[mi].pending = 0
     index += 1
     stack.push(m)
+    let list: Vec<u32> = []
     for i in 0..vm.mods.recs[mi].loaded.len() {
         let q = vm.mods.recs[mi].loaded[i]
+        match vm.mods.recs[mi].code.requests[i].phase {
+            PH_DEFER => { let seen: Set<u32> = Set.new(); vm.gather_async_deps(q, mut seen, mut list) },
+            PH_SOURCE => {},
+            _ => { if !list.contains(q) { list.push(q) } },
+        }
+    }
+    for q0 in list {
+        let q = q0
         vm.inner_evaluate(q, mut stack, mut index)?
         if vm.mods.recs[q.to_u64()].status == MS_EVALUATING {
             vm.lower_ancestor(m, q)
@@ -683,13 +767,13 @@ pub fn Vm.import_meta(mut vm: Vm, script: u32) -> Value needs { Io } fails { Thr
 }
 
 /// `import(spec, options)` evaluated in `script`: returns the promise.
-pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> Value needs { Io } {
+pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value, phase: u8) -> Value needs { Io } {
     let hmark = vm.handles.len()
     let p = vm.new_promise()
     vm.handles.push(.Obj(p))
     let referrer = vm.referrer_of(script)
-    if std.bytes.starts_with(referrer, "vm:") && vm.node.dynamic is .Obj(_) {
-        let r = try vm.import_call_hook(referrer, spec, options)
+    if vm.node.dynamic is .Obj(_) {
+        let r = try vm.import_call_hook(referrer, spec, options, phase)
         if r is .Ok(v) { vm.resolve_promise(p, v) } else { let ex = vm.exc; vm.reject_promise(p, ex) }
         vm.handles.truncate(hmark)
         return .Obj(p)
@@ -698,8 +782,15 @@ pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> V
     match r {
         .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
         .Ok(m) => {
+            if phase == PH_SOURCE {
+                let _ = vm.throw_syntax("Source phase import object is not defined")
+                let ex = vm.exc
+                vm.reject_promise(p, ex)
+                vm.handles.truncate(hmark)
+                return .Obj(p)
+            }
             // linking and evaluation happen in a job once the graph is loaded
-            let rec = vm.rec_new([.Obj(p), .Num(m.to_f64())])
+            let rec = vm.rec_new([.Obj(p), .Num(m.to_f64()), .Bool(phase == PH_DEFER), .Num(0.0)])
             vm.handles.push(.Obj(rec))
             let lp = vm.new_promise()
             vm.settle_promise(lp, 1, .Undef)
@@ -710,8 +801,8 @@ pub fn Vm.import_call(mut vm: Vm, script: u32, spec: Value, options: Value) -> V
     .Obj(p)
 }
 
-/// import() from vm module code: the JavaScript side decides what it yields.
-priv fn Vm.import_call_hook(mut vm: Vm, referrer: str, spec: Value, options: Value) -> Value needs { Io } fails { Throw } {
+/// import() under Node: the JavaScript loader answers it.
+priv fn Vm.import_call_hook(mut vm: Vm, referrer: str, spec: Value, options: Value, phase: u8) -> Value needs { Io } fails { Throw } {
     let s = vm.to_string(spec)?
     let sa = vm.atom_of(s)
     let list: Vec<Value> = []
@@ -720,7 +811,7 @@ priv fn Vm.import_call_hook(mut vm: Vm, referrer: str, spec: Value, options: Val
     vm.handles.push(.Obj(attrs))
     let from = vm.str_value(referrer)
     let hook = vm.node.dynamic
-    vm.call(hook, .Undef, [from, .Str(sa), .Obj(attrs)])?
+    vm.call(hook, .Undef, [from, .Str(sa), .Obj(attrs), .Num(phase.to_f64())])?
 }
 
 priv fn Vm.import_call_load(mut vm: Vm, referrer: str, spec: Value, options: Value) -> u32 needs { Io } fails { Throw } {
@@ -782,18 +873,42 @@ pub fn Vm.native_module(mut vm: Vm, id: u32, f: u32, base: u64, argc: u64) -> Va
     let p = vm.rec_get(rec, 0).obj_id()
     let .Num(mn) = vm.rec_get(rec, 1) else { return .Undef }
     let m = mn.to_u32()
+    let deferred = vm.rec_get(rec, 2) is .Bool(true)
     match k {
         2 => {
             let r = try vm.link_module(m)
             if r is .Err(_) {
                 let ex = vm.exc
                 vm.reject_promise(p, ex)
+            } else if deferred {
+                // only what has top-level await is evaluated now
+                let seen: Set<u32> = Set.new()
+                let deps: Vec<u32> = []
+                vm.gather_async_deps(m, mut seen, mut deps)
+                if deps.len() == 0 {
+                    let ns = vm.module_namespace(m, true)
+                    vm.resolve_promise(p, .Obj(ns))
+                } else {
+                    vm.rec_set(rec, 3, .Num(deps.len().to_f64()))
+                    for d in deps {
+                        let ep = vm.evaluate_module(d)
+                        vm.then_native(ep, N_MODULE + 3, N_MODULE + 4, data)
+                    }
+                }
             } else {
                 let ep = vm.evaluate_module(m)
                 vm.then_native(ep, N_MODULE + 3, N_MODULE + 4, data)
             }
         },
-        3 => { let ns = vm.module_namespace(m); vm.resolve_promise(p, .Obj(ns)) },
+        3 => {
+            if deferred {
+                let left = if vm.rec_get(rec, 3) is .Num(n) { n - 1.0 } else { 0.0 }
+                vm.rec_set(rec, 3, .Num(left))
+                if left > 0.0 { return .Undef }
+            }
+            let ns = vm.module_namespace(m, deferred)
+            vm.resolve_promise(p, .Obj(ns))
+        },
         _ => vm.reject_promise(p, a0),
     }
     .Undef
