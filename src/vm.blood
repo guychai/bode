@@ -210,6 +210,9 @@ pub struct Vm {
     free_objs: Vec<u32>
     strs: Vec<JsStr>
     free_strs: Vec<u32>
+    /// Buffers shared by strings that were made by appending (strings.blood).
+    str_bufs: Vec<StrBuf>
+    free_str_bufs: Vec<u32>
     atoms: Map<Vec<u16>, u32>
     syms: Vec<Sym>
     sym_registry: Map<u32, u32>
@@ -293,7 +296,7 @@ pub struct Vm {
 
 pub fn Vm.new() -> Vm {
     let vm = Vm {
-        objs: [], free_objs: [], strs: [], free_strs: [], atoms: Map.new(), syms: [],
+        objs: [], free_objs: [], strs: [], free_strs: [], str_bufs: [], free_str_bufs: [], atoms: Map.new(), syms: [],
         sym_registry: Map.new(), protos: [], code: [], fused: [], shapes: Shapes {}, ics: [], epoch: 0, result: .Undef, scripts: [], stack: Vec.with_capacity(1024), frames: [],
         handlers: [], handles: [], exc: .Undef, realm: 0, realms: [Realm {}], deadline: 0.0, ticks: 0, terminating: false, sigint: -1, global: 0, global_lex_names: Map.new(),
         global_lex: [], global_lex_const: [], intr: [], allocs: 0, gc_threshold: 200000, heap_limit: 0, heap_full: false, jobs: [], job_floor: 0, natives: [],
@@ -313,61 +316,6 @@ pub fn Vm.new() -> Vm {
 
 // ---------------------------------------------------------------- strings & atoms
 
-pub fn Vm.intern(mut vm: Vm, move units: Vec<u16>) -> u32 {
-    if vm.atoms.get_view(units) is .Some(id) { return id.to_owned() }
-    let id = vm.strs.len().to_u32()
-    vm.strs.push(JsStr { units: units.clone(), mark: false, atom: true, free: false })
-    vm.atoms.insert(move units, id)
-    id
-}
-
-pub fn Vm.intern_str(mut vm: Vm, s: str) -> u32 { vm.intern(utf16_of(s)) }
-
-/// Allocates a (non-atom) string value.
-pub fn Vm.new_str(mut vm: Vm, move units: Vec<u16>) -> Value {
-    if units.len() == 0 { return .Str(A_EMPTY) }
-    if units.len() == 1 && units[0] < 128 {
-        // single ASCII characters are interned (cheap and common)
-        return .Str(vm.intern(move units))
-    }
-    // long strings count for more, so that building them triggers collection by size
-    vm.allocs += 1 + units.len() / 128
-    if vm.free_strs.len() > 0 {
-        let i = vm.free_strs.pop() ?? 0
-        vm.strs[i.to_u64()] = JsStr { units, mark: false, atom: false, free: false }
-        return .Str(i)
-    }
-    vm.strs.push(JsStr { units, mark: false, atom: false, free: false })
-    .Str((vm.strs.len() - 1).to_u32())
-}
-
-pub fn Vm.str_value(mut vm: Vm, s: str) -> Value { vm.new_str(utf16_of(s)) }
-
-pub fn Vm.str_len(vm: Vm, s: u32) -> u64 { vm.strs[s.to_u64()].units.len() }
-
-/// Copy of a string's code units.
-pub fn Vm.units(vm: Vm, s: u32) -> Vec<u16> { vm.strs[s.to_u64()].units.clone() }
-
-pub fn Vm.str_to_utf8(vm: Vm, s: u32) -> str { utf8_of(vm.strs[s.to_u64()].units.view_of()) }
-
-pub fn Vm.str_eq(vm: Vm, a: u32, b: u32) -> bool {
-    if a == b { return true }
-    let x = vm.strs[a.to_u64()].units.view_of()
-    let y = vm.strs[b.to_u64()].units.view_of()
-    if x.len() != y.len() { return false }
-    for i in 0..x.len() { if x[i] != y[i] { return false } }
-    true
-}
-
-pub fn Vm.str_eq_atom(vm: Vm, a: u32, atom: u32) -> bool { vm.str_eq(a, atom) }
-
-/// Atom id for string value `s` (interning it if needed).
-pub fn Vm.atom_of(mut vm: Vm, s: u32) -> u32 {
-    if vm.strs[s.to_u64()].atom { return s }
-    let u = vm.units(s)
-    vm.intern(move u)
-}
-
 /// Canonical array index of a string (`"0"`..`"4294967294"`), or NONE.
 pub fn units_array_index(u: [u16]) -> u32 {
     let n = u.len()
@@ -384,13 +332,13 @@ pub fn units_array_index(u: [u16]) -> u32 {
 
 /// Property key for a string value.
 pub fn Vm.key_of_str(mut vm: Vm, s: u32) -> PropKey {
-    let idx = units_array_index(vm.strs[s.to_u64()].units.view_of())
+    let idx = units_array_index(vm.chars(s))
     if idx != NONE { return .Idx(idx) }
     .Atom(vm.atom_of(s))
 }
 
 pub fn Vm.key_of_atom(vm: Vm, a: u32) -> PropKey {
-    let idx = units_array_index(vm.strs[a.to_u64()].units.view_of())
+    let idx = units_array_index(vm.chars(a))
     if idx != NONE { return .Idx(idx) }
     .Atom(a)
 }
@@ -447,8 +395,15 @@ pub fn Vm.proto_of(vm: Vm, slot: u64) -> Value {
 }
 
 pub fn Vm.new_object(mut vm: Vm) -> u32 {
-    let p = vm.proto_of(I_OBJECT_PROTO)
-    vm.alloc(Kind.Ordinary, p, CLASS_OBJECT)
+    vm.new_plain(vm.proto_of(I_OBJECT_PROTO))
+}
+
+/// An ordinary object that is about to get properties: its shape is known from the start.
+pub fn Vm.new_plain(mut vm: Vm, proto: Value) -> u32 {
+    let shape = vm.root_shape(proto, 0)
+    let o = vm.alloc(Kind.Ordinary, proto, CLASS_OBJECT)
+    vm.objs[o.to_u64()].shape = shape
+    o
 }
 
 pub fn Vm.new_array(mut vm: Vm, move elems: Vec<Value>) -> u32 {
@@ -782,7 +737,7 @@ pub fn Vm.get_own_desc(mut vm: Vm, o: u32, key: PropKey) -> Option<Desc> {
             if pv is .Str(s) {
                 if key is .Idx(i) {
                     if i.to_u64() < vm.str_len(s) {
-                        let u: Vec<u16> = [vm.strs[s.to_u64()].units[i.to_u64()]]
+                        let u: Vec<u16> = [vm.chars(s)[i.to_u64()]]
                         let c = vm.new_str(move u)
                         return .Some(data_desc(c, F_ENUMERABLE))
                     }
@@ -1150,7 +1105,7 @@ pub fn Vm.get_v(mut vm: Vm, v: Value, key: PropKey) -> Value needs { Io } fails 
         .Str(s) => {
             if key is .Idx(i) {
                 if i.to_u64() < vm.str_len(s) {
-                    let u: Vec<u16> = [vm.strs[s.to_u64()].units[i.to_u64()]]
+                    let u: Vec<u16> = [vm.chars(s)[i.to_u64()]]
                     return vm.new_str(move u)
                 }
             }
@@ -1402,7 +1357,7 @@ pub fn Vm.stack_header(mut vm: Vm, o: u32) -> Value {
     if vm.peek_data(o, .Atom(A_MESSAGE)) is .Str(m) {
         if vm.str_len(m) > 0 {
             if u.len() > 0 { u.push(58); u.push(32) }
-            for c in vm.strs[m.to_u64()].units { u.push(c) }
+            vm.append_str(mut u, m)
         }
     }
     vm.new_str(move u)
