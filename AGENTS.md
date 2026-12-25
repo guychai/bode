@@ -1,0 +1,83 @@
+# Working on bode
+
+bode is Node.js written from scratch in [Blood](https://blood-lang.org): its own JavaScript engine and
+its own runtime. The goal is full parity with **Node.js 26 (LTS)**, native addons included. Read
+`docs/ARCHITECTURE.md` before changing anything; this file is about how to work.
+
+## Rules
+
+- Everything is Blood, or JavaScript in `lib/`. No V8, QuickJS, OpenSSL or other C library: libc only.
+  Blood's own standard library and packages are fine.
+- Never edit, skip or special-case a test to make it pass. If something cannot work yet, say so.
+- Node's library source is the reference for behaviour, order of validation and error texts. Write our own,
+  smaller code; do not paste whole files. Credit what is followed closely in `NOTICE`.
+- Correct first, then fast. The section "What makes it fast" in `docs/ARCHITECTURE.md` holds rules that engine
+  changes must keep.
+- Cryptography and TLS fail closed, compare secrets in constant time, and are described as unaudited.
+- No personal data, machine details or secrets in code, commits or requests to outside services.
+
+## Set up
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+git submodule update --init --depth 1    # test262
+tools/fetch_node_tests.sh                # Node's tests, into third_party/node (not committed)
+blood check                              # type check only
+blood build                              # ./bode
+```
+
+`lib/` is embedded in the binary. After any change to it:
+
+```sh
+node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
+```
+
+## Where things are
+
+| Path | Contents |
+|---|---|
+| `src/` | The engine; `b_*.blood` are the built-ins, `node_*.blood` the native half of the runtime |
+| `src/node_bind.blood` | Table of the `sys.*` functions that `lib/` calls. Each module has its own range of ids |
+| `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols` |
+| `lib/` | Node's modules in JavaScript, wrapped as `(exports, require, module, process, sys)` |
+| `lib/internal/loop.js` | The event loop |
+| `tools/` | Test runners and generators |
+| `tests/` | Baselines of both test suites, and smoke tests |
+
+Generated, never edited by hand: `src/node_lib.blood`, `src/unicode_tables.blood`, `lib/internal/intl/locales/`.
+Leave these out when searching: their lines are enormous. On a merge conflict in `src/node_lib.blood`, take
+either side and run `node tools/gen_lib.mjs`.
+
+## Testing
+
+```sh
+node tools/nodetest.mjs http stream --jobs 2 --failures   # areas, suites, or prefixes of test names
+node tools/nodetest.mjs --compare                         # against tests/node/passing.txt
+node tools/test262.mjs built-ins/Array --failures
+node tools/test262.mjs --compare                          # against tests/test262/passing.txt
+```
+
+- To run one test by hand, pass the flags of its `// Flags:` line.
+- A change in the engine (`src/`, except `node_*.blood`) needs all of test262 and Node's tests before it is
+  pushed. A change in one module needs its own tests and those of what depends on it.
+- Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
+- Refresh a baseline (`--save`) only from a full run without regressions.
+- A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
+  `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
+- Split long runs with `--shard I/N` and `--out`, then `--merge`.
+
+## Traps
+
+"Blood details that are easy to get wrong" in `docs/ARCHITECTURE.md` lists those of the language. The two
+that cost the most:
+
+- A native that holds objects while it calls JavaScript must push them on `vm.handles`, or the collector may
+  free them.
+- A function that runs user code needs `needs { Io } fails { Throw }`, and its calls need `?`.
+
+## Git
+
+- Small commits that say what changed for the user of bode. `main` always builds and has no regressions.
+- Larger work goes on a branch `feat/<name>` and comes in with a merge commit. No force pushes to `main`.
+- Describe a new module in a short section of `docs/ARCHITECTURE.md`, and update the status in `README.md`
+  when an area starts or stops working.
