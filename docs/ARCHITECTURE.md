@@ -198,6 +198,59 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - `internal/globals.js` defines the globals, nearly all of them loaded on first use. `crypto` throws
   ERR_NO_CRYPTO, as in a Node built without OpenSSL.
 
+## HTTP
+
+- **Scanner** (`src/node_http.blood`, `sys.httpParse`): HTTP/1.1 with the rules, states and error
+  names of llhttp 9. Its registers are a `Uint32Array` that the caller owns, so it can stop anywhere
+  and go on with the next packet. It returns an event (headers done, a piece of the body, message
+  complete, ...), and leaves header names and values in arrays; it never calls JavaScript.
+- **`lib/internal/http_parser.js`** makes Node's `HTTPParser` and `ConnectionsList` of it. A server's
+  parser *consumes* the socket: it takes over `handle.onread`, so data does not pass through the
+  stream. Ticks and promise jobs then run after a piece of the body or of the headers and after the
+  packet, but not after "headers complete" and "message complete", as in Node: what follows in the
+  same packet may still show that the request was bad. A listener for 'data' or 'readable' on the
+  socket gives the handle back.
+- `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
+  share: dates, proxies from the environment, options.
+- `https` and `tls` throw `ERR_NO_CRYPTO`, like a Node built without OpenSSL.
+- To compare the parser with Node's, feed both the same random input split at random places, and
+  compare the callbacks and errors.
+
+## Node modules: zlib, dgram, readline, repl
+
+- **zlib**. `lib/zlib.js` holds the stream classes and one-shot helpers, `lib/internal/zlib_handle.js`
+  the handles they drive (`init`, `write`, `writeSync`, `params`, `reset`, `close`), and
+  `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
+  operation, input and room for output, and answers with what is left of both. Asynchronous writes run
+  at once; only their callback waits for the poll phase.
+  - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
+    are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
+    decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
+  - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
+    `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+- **dgram**. `lib/internal/udp_handle.js` does everything through `sys.sock()`: options are
+  `setsockopt` calls with bytes laid out in JS. Datagrams that do not fit into the socket's buffer
+  wait in `queue` until poll reports room.
+- **readline**. `lib/internal/readline/interface.js` is the one line editor; readline, readline/promises
+  and the REPL extend it. `lib/internal/readline/keys.js` has the escape sequences both ways.
+  `lib/internal/repl/history.js` keeps entries newest first; an entry of several lines is stored
+  reversed and joined by `\r`, the format of Node's history file.
+- **repl**. `lib/repl.js` is the server; `lib/internal/repl/` has its parts. `cli.js` starts the prompt
+  of `bode` itself (`-i`, or no script and a terminal on standard input).
+  - `evaluate.js` compiles input. Whether more lines could complete it is the parser's answer
+    (`syntax_state` in `parser.blood`): the failing token is the end of the source, or the source ends
+    inside a template, comment or continued string.
+  - Input with `await` outside functions is not rewritten. `parse_with_await` parses it as a script in
+    which `await` is an operator, and the script's top-level function is compiled as an async one. Its
+    `let`, `const` and `class` names are then plain variables that exist from the start
+    (`GlobalDecls.is_repl`), so that a rejected `await` leaves them usable. It returns
+    `[value of the last expression]`, because a bare promise would be unwrapped.
+  - Errors thrown later by code from the prompt find their REPL through an `AsyncLocalStorage`.
+  - Completion works on tokens (`tokens.js`), follows properties one by one, and stops at getters and
+    proxies. There are no previews of results: they need evaluation free of side effects.
+- **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
+  is restored when the process exits.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner

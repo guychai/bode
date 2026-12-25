@@ -1,0 +1,1111 @@
+/// The HTTP/1.x parser: llhttp's state machine (same errors, same positions, same leniency
+/// switches), written as a resumable scanner.
+///
+/// `http_run` is a pure function over the parser's registers (`w`, an array of words that
+/// JavaScript keeps in a Uint32Array) and the current input. It returns whenever something has
+/// to happen outside: a piece of text ended, a message began or ended, body bytes are ready, an
+/// error. `Vm.sys_http` handles text itself and hands everything else to
+/// lib/internal/http_parser.js.
+namespace bode
+
+// Registers. lib/internal/http_parser.js uses the same numbers.
+const W_STATE: u64 = 0
+const W_POS: u64 = 1
+const W_FLAGS: u64 = 2
+const W_TYPE: u64 = 3
+const W_METHOD: u64 = 4
+const W_MAJOR: u64 = 5
+const W_MINOR: u64 = 6
+const W_STATUS: u64 = 7
+const W_UPGRADE: u64 = 8
+const W_HEADER: u64 = 9
+const W_LENIENT: u64 = 10
+/// Content-Length or chunk size: low word, then high word.
+const W_LEFT: u64 = 11
+const W_FINISH: u64 = 13
+/// Progress of a keyword match: characters matched, and a word that starts with them.
+const W_IDX: u64 = 14
+const W_WORD: u64 = 15
+/// The open text span (0 none) and where it starts in the current input.
+const W_SPAN: u64 = 16
+const W_FROM: u64 = 17
+const W_UNTIL: u64 = 18
+const W_FIELDS: u64 = 19
+const W_VALUES: u64 = 20
+/// Header bytes so far, and the limit.
+const W_NREAD: u64 = 21
+const W_MAX: u64 = 22
+const W_EXT: u64 = 23
+const W_PAIRS: u64 = 24
+const W_MAXPAIRS: u64 = 25
+/// Index of the error in `http_error`.
+const W_ERROR: u64 = 26
+/// The header value ends in white space that has to go.
+const W_TRIM: u64 = 27
+/// The kind of text EV_TEXT is about, and whether that text is still to be stored.
+const W_KIND: u64 = 28
+const W_AGAIN: u64 = 29
+const HTTP_WORDS: u64 = 30
+
+// What http_run stops for.
+const EV_END: u32 = 0
+const EV_BEGIN: u32 = 1
+const EV_HEADERS: u32 = 2
+const EV_BODY: u32 = 3
+const EV_COMPLETE: u32 = 4
+const EV_ERROR: u32 = 5
+const EV_FLUSH: u32 = 6
+/// The number of headers allowed has to be looked up first (W_MAXPAIRS is UNKNOWN).
+const EV_LIMIT: u32 = 10
+const UNKNOWN: u32 = 0xffffffff
+const EV_UPGRADE: u32 = 7
+/// There is text of kind W_KIND from W_FROM to W_UNTIL.
+const EV_TEXT: u32 = 8
+const EV_TRIM: u32 = 9
+
+const F_KEEP_ALIVE: u32 = 1
+const F_CLOSE: u32 = 2
+const F_CONN_UPGRADE: u32 = 4
+const F_CHUNKED: u32 = 8
+const F_UPGRADE: u32 = 16
+const F_LENGTH: u32 = 32
+const F_SKIP_BODY: u32 = 64
+const F_TRAILING: u32 = 128
+const F_TRANSFER: u32 = 512
+
+const L_HEADERS: u32 = 1
+const L_CHUNKED_LENGTH: u32 = 2
+const L_KEEP_ALIVE: u32 = 4
+const L_TRANSFER: u32 = 8
+const L_VERSION: u32 = 16
+const L_AFTER_CLOSE: u32 = 32
+const L_NO_LF: u32 = 64
+const L_NO_CRLF: u32 = 128
+const L_NO_CR: u32 = 256
+const L_CHUNK_SPACES: u32 = 512
+const L_RELAXED: u32 = 1024
+
+const SP_URL: u32 = 1
+const SP_STATUS: u32 = 2
+const SP_FIELD: u32 = 3
+const SP_VALUE: u32 = 4
+const SP_EXT: u32 = 5
+
+// The header being read (W_HEADER).
+const H_GENERAL: u32 = 0
+const H_CONNECTION: u32 = 1
+const H_LENGTH: u32 = 2
+const H_TRANSFER: u32 = 3
+const H_UPGRADE: u32 = 4
+const H_KEEP_ALIVE: u32 = 5
+const H_CLOSE: u32 = 6
+const H_CONN_UPGRADE: u32 = 7
+const H_CHUNKED: u32 = 8
+
+// States that need a byte.
+const S_START: u32 = 1
+const S_METHOD: u32 = 2
+const S_METHOD_SPACE: u32 = 3
+const S_URL_SPACE: u32 = 4
+const S_URL: u32 = 5
+const S_URL_SERVER: u32 = 6
+const S_URL_SCHEMA: u32 = 7
+const S_URL_SLASH1: u32 = 8
+const S_URL_SLASH2: u32 = 9
+const S_URL_PATH: u32 = 10
+const S_URL_QUERY: u32 = 11
+const S_URL_SERVER_AT: u32 = 12
+const S_URL_FRAGMENT: u32 = 13
+const S_PROTOCOL_START: u32 = 14
+const S_URL_CR: u32 = 15
+const S_URL_LF: u32 = 16
+const S_PROTOCOL: u32 = 17
+const S_PROTOCOL_SLASH: u32 = 18
+const S_MAJOR: u32 = 19
+const S_DOT: u32 = 21
+const S_MINOR: u32 = 22
+const S_VERSION_CR: u32 = 23
+const S_VERSION_LF: u32 = 24
+const S_PRI: u32 = 25
+const S_AFTER_VERSION: u32 = 35
+const S_STATUS1: u32 = 36
+const S_STATUS2: u32 = 37
+const S_STATUS3: u32 = 38
+const S_STATUS_END: u32 = 39
+const S_REASON_START: u32 = 40
+const S_REASON: u32 = 41
+const S_STATUS_LF: u32 = 42
+/// The byte after the URL's end: white space other than a space is still an error of the URL.
+const S_URL_DONE: u32 = 43
+const S_URL_DONE_09: u32 = 44
+const S_URL_DONE_LF: u32 = 45
+const S_HEADERS: u32 = 20
+const S_FIELD_START: u32 = 50
+const S_HEADERS_LF: u32 = 51
+const S_FIELD: u32 = 52
+const S_FIELD_GENERAL: u32 = 53
+const S_FIELD_COLON: u32 = 54
+const S_FIELD_SPACE: u32 = 55
+const S_VALUE_SPACE: u32 = 60
+const S_VALUE_SPACE_LF: u32 = 61
+const S_VALUE_FOLD: u32 = 62
+const S_VALUE: u32 = 64
+const S_VALUE_END: u32 = 65
+const S_VALUE_LF: u32 = 66
+const S_VALUE_LENIENT: u32 = 67
+const S_VALUE_RELAXED: u32 = 68
+const S_VALUE_LWS: u32 = 69
+const S_TE_CHUNKED: u32 = 70
+const S_TE_LAST: u32 = 71
+const S_TE_TOKEN: u32 = 72
+const S_TE_SPACE: u32 = 73
+const S_LENGTH: u32 = 75
+const S_LENGTH_SPACE: u32 = 76
+const S_CONN: u32 = 80
+const S_CONN_CLOSE: u32 = 81
+const S_CONN_CLOSE_SPACE: u32 = 82
+const S_CONN_SPACE: u32 = 83
+const S_CONN_TOKEN: u32 = 84
+const S_DATA_CR: u32 = 85
+const S_DATA_LF: u32 = 86
+const S_CLOSED: u32 = 88
+const S_EXT_QUOTED_END: u32 = 89
+const S_CHUNK_DIGIT: u32 = 90
+const S_CHUNK_SIZE: u32 = 91
+const S_CHUNK_SIZE_END: u32 = 92
+const S_CHUNK_LF: u32 = 93
+const S_EXT: u32 = 94
+const S_EXT_NAME: u32 = 95
+const S_EXT_VALUE: u32 = 96
+const S_EXT_QUOTED: u32 = 97
+const S_EXT_PAIR: u32 = 98
+const S_BODY_EOF: u32 = 99
+// States that act without one.
+const S_HEADERS_DONE: u32 = 100
+const S_UPGRADE_PAUSE: u32 = 101
+const S_CLEANUP: u32 = 102
+const S_BODY: u32 = 103
+const S_MESSAGE_DONE: u32 = 104
+const S_CHUNK_DATA: u32 = 105
+const S_FAIL: u32 = 106
+const S_FIELD_DONE: u32 = 107
+const S_VALUE_START: u32 = 108
+
+const TYPE_REQUEST: u32 = 1
+const M_CONNECT: u32 = 5
+const M_OPTIONS: u32 = 6
+const M_SOURCE: u32 = 33
+const M_PRI: u32 = 34
+
+/// Method names by llhttp's numbers.
+priv fn http_methods() -> str {
+    "DELETE GET HEAD POST PUT CONNECT OPTIONS TRACE COPY LOCK MKCOL MOVE PROPFIND PROPPATCH SEARCH UNLOCK BIND REBIND UNBIND ACL REPORT MKACTIVITY CHECKOUT MERGE M-SEARCH NOTIFY SUBSCRIBE UNSUBSCRIBE PATCH PURGE MKCALENDAR LINK UNLINK SOURCE PRI DESCRIBE ANNOUNCE SETUP PLAY PAUSE TEARDOWN GET_PARAMETER SET_PARAMETER REDIRECT RECORD FLUSH QUERY"
+}
+
+const E_OVERFLOW: u32 = 60
+const E_EXT_OVERFLOW: u32 = 61
+
+/// "code:reason" of an error number.
+pub fn http_error(e: u32) -> str {
+    match e {
+        1 => "INVALID_METHOD:Invalid method encountered",
+        2 => "INVALID_METHOD:Expected space after method",
+        3 => "INVALID_URL:Invalid characters in url",
+        4 => "INVALID_URL:Unexpected start char in url",
+        5 => "INVALID_URL:Unexpected char in url schema",
+        6 => "INVALID_URL:Unexpected char in url server",
+        7 => "INVALID_URL:Double @ in url",
+        8 => "INVALID_URL:Invalid char in url path",
+        9 => "INVALID_URL:Invalid char in url query",
+        10 => "INVALID_URL:Invalid char in url fragment start",
+        11 => "INVALID_URL:Expected CRLF",
+        12 => "CR_EXPECTED:Missing expected CR after request line",
+        13 => "INVALID_CONSTANT:Expected HTTP/, RTSP/ or ICE/",
+        14 => "INVALID_CONSTANT:Invalid method for HTTP/x.x request",
+        15 => "INVALID_CONSTANT:Invalid method for RTSP/x.x request",
+        16 => "INVALID_CONSTANT:Expected SOURCE method for ICE/x.x request",
+        17 => "INVALID_VERSION:Invalid major version",
+        18 => "INVALID_VERSION:Expected dot",
+        19 => "INVALID_VERSION:Invalid minor version",
+        20 => "INVALID_VERSION:Invalid HTTP version",
+        21 => "INVALID_VERSION:Expected CRLF after version",
+        22 => "STRICT:Expected CRLF after version",
+        23 => "PAUSED_H2_UPGRADE:Pause on PRI/Upgrade",
+        24 => "INVALID_VERSION:Expected HTTP/2 Connection Preface",
+        25 => "INVALID_VERSION:Expected space after version",
+        26 => "INVALID_STATUS:Invalid status code",
+        27 => "INVALID_STATUS:Invalid response status",
+        28 => "CR_EXPECTED:Missing expected CR after response line",
+        29 => "STRICT:Expected LF after CR",
+        30 => "UNEXPECTED_SPACE:Unexpected space after start line",
+        31 => "INVALID_HEADER_TOKEN:Invalid header field char",
+        32 => "INVALID_HEADER_TOKEN:Invalid header token",
+        33 => "STRICT:Expected LF after headers",
+        34 => "INVALID_TRANSFER_ENCODING:Transfer-Encoding can't be present with Content-Length",
+        35 => "INVALID_CONTENT_LENGTH:Content-Length can't be present with Transfer-Encoding",
+        36 => "INVALID_HEADER_TOKEN:Invalid header value char",
+        37 => "INVALID_CONTENT_LENGTH:Empty Content-Length",
+        38 => "INVALID_TRANSFER_ENCODING:Empty Transfer-Encoding",
+        39 => "INVALID_TRANSFER_ENCODING:Invalid `Transfer-Encoding` header value",
+        40 => "UNEXPECTED_CONTENT_LENGTH:Duplicate Content-Length",
+        41 => "CR_EXPECTED:Missing expected CR after header value",
+        42 => "LF_EXPECTED:Missing expected LF after header value",
+        43 => "INVALID_HEADER_TOKEN:Unexpected whitespace after header value",
+        44 => "INVALID_CONTENT_LENGTH:Content-Length overflow",
+        45 => "INVALID_CONTENT_LENGTH:Invalid character in Content-Length",
+        46 => "INVALID_TRANSFER_ENCODING:Request has invalid `Transfer-Encoding`",
+        47 => "INVALID_CHUNK_SIZE:Chunk size overflow",
+        48 => "INVALID_CHUNK_SIZE:Invalid character in chunk size",
+        49 => "CR_EXPECTED:Missing expected CR after chunk size",
+        50 => "STRICT:Expected LF after chunk size",
+        51 => "STRICT:Invalid character in chunk extensions",
+        52 => "STRICT:Invalid character in chunk extensions name",
+        53 => "CR_EXPECTED:Missing expected CR after chunk extension name",
+        54 => "STRICT:Invalid character in chunk extensions value",
+        55 => "CR_EXPECTED:Missing expected CR after chunk extension value",
+        56 => "STRICT:Invalid character in chunk extensions quoted value",
+        57 => "STRICT:Invalid quoted-pair in chunk extensions quoted value",
+        58 => "STRICT:Invalid character in chunk extensions quote value",
+        59 => "STRICT:Expected LF after chunk data",
+        E_OVERFLOW => "HEADER_OVERFLOW:Header overflow",
+        E_EXT_OVERFLOW => "CHUNK_EXTENSIONS_OVERFLOW:Chunk extensions overflow",
+        62 => "CR_EXPECTED:Missing expected CR after chunk data",
+        _ => "CLOSED_CONNECTION:Data after `Connection: close`",
+    }
+}
+
+priv fn is_alpha(c: u8) -> bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 }
+priv fn is_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn is_ws(c: u8) -> bool { c == 32 || c == 9 }
+/// RFC 7230 token characters.
+priv fn is_token(c: u8) -> bool {
+    if is_alpha(c) || is_digit(c) || c == 45 { return true }
+    c == 33 || c >= 35 && c <= 39 || c == 42 || c == 43 || c == 46 || c >= 94 && c <= 96 || c == 124 || c == 126
+}
+/// Printable ASCII but '#' and '?'.
+priv fn is_url(c: u8) -> bool { c > 32 && c < 127 && c != 35 && c != 63 }
+/// Letters, digits and -_.!~*'()%;:&=+$,[]
+priv fn is_userinfo(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 33 || c >= 36 && c <= 46 || c == 58 || c == 59 || c == 61 || c == 91 || c == 93 || c == 95 || c == 126
+}
+priv fn is_value(c: u8) -> bool { c >= 32 && c != 127 || c == 9 }
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+priv fn hex_of(c: u8) -> u32 {
+    if is_digit(c) { return (c - 48).to_u32() }
+    let l = lower(c)
+    if l >= 97 && l <= 102 { (l - 87).to_u32() } else { 16 }
+}
+
+/// Matches `c` against keywords (separated by spaces): Some(true) when it extends a match,
+/// Some(false) when the text before it was a whole word, None when it fits nothing.
+priv fn word_step(mut w: Vec<u32>, words: [u8], c: u8) -> Option<bool> {
+    let n = w[W_IDX].to_u64()
+    let same = http_word(words, w[W_WORD])
+    let whole: Option<u32> = .None
+    let i: u32 = 0
+    let at: u64 = 0
+    while at < words.len() {
+        let end = at
+        while end < words.len() && words[end] != 32 { end += 1 }
+        if end - at >= n && (end - at == n || words[at + n] == c) {
+            let ok = true
+            for j in 0..n { if words[at + j] != words[same + j] { ok = false; break } }
+            if ok {
+                if end - at > n { w[W_WORD] = i; w[W_IDX] = (n + 1).to_u32(); return .Some(true) }
+                whole = .Some(i)
+            }
+        }
+        at = end + 1
+        i += 1
+    }
+    if whole is .Some(k) { w[W_WORD] = k; return .Some(false) }
+    .None
+}
+/// Where word `i` starts.
+priv fn http_word(words: [u8], i: u32) -> u64 {
+    let at: u64 = 0
+    let left = i
+    while left > 0 { if words[at] == 32 { left -= 1 }; at += 1 }
+    at
+}
+/// Whether the word that matched so far is complete.
+priv fn word_done(w: [u32], words: [u8]) -> bool {
+    let end = http_word(words, w[W_WORD]) + w[W_IDX].to_u64()
+    end == words.len() || words[end] == 32
+}
+priv fn word_start(mut w: Vec<u32>) { w[W_IDX] = 0; w[W_WORD] = 0 }
+
+priv fn http_left(w: [u32]) -> u64 { w[W_LEFT].to_u64() | (w[W_LEFT + 1].to_u64() << 32) }
+priv fn set_left(mut w: Vec<u32>, v: u64) { w[W_LEFT] = (v & 0xFFFFFFFF).to_u32(); w[W_LEFT + 1] = (v >> 32).to_u32() }
+/// left = left * base + digit; false on overflow.
+priv fn add_digit(mut w: Vec<u32>, base: u64, digit: u64) -> bool {
+    let v = http_left(w.view_of())
+    let max: u64 = 18446744073709551615
+    if v > max / base { return false }
+    let m = v * base
+    if m > max - digit { return false }
+    set_left(mut w, m + digit)
+    true
+}
+
+priv fn stop(mut w: Vec<u32>, state: u32, pos: u64, event: u32) -> u32 {
+    w[W_STATE] = state
+    w[W_POS] = pos.to_u32()
+    event
+}
+priv fn fail_at(mut w: Vec<u32>, pos: u64, error: u32) -> u32 {
+    w[W_ERROR] = error
+    w[W_POS] = pos.to_u32()
+    EV_ERROR
+}
+/// Ends the open span at `until`; parsing goes on in `state` at `pos`.
+priv fn text_end(mut w: Vec<u32>, until: u64, state: u32, pos: u64) -> u32 {
+    w[W_UNTIL] = until.to_u32()
+    w[W_KIND] = w[W_SPAN]
+    w[W_SPAN] = 0
+    stop(mut w, state, pos, EV_TEXT)
+}
+/// Ends the open span and then fails at `pos`.
+priv fn text_fail(mut w: Vec<u32>, until: u64, pos: u64, error: u32) -> u32 {
+    w[W_ERROR] = error
+    text_end(mut w, until, S_FAIL, pos)
+}
+priv fn open_span(mut w: Vec<u32>, kind: u32, at: u64) { w[W_SPAN] = kind; w[W_FROM] = at.to_u32() }
+
+/// Records what a finished `Connection` token or `Transfer-Encoding: chunked` means.
+priv fn header_flags(mut w: Vec<u32>) {
+    let f: u32 = match w[W_HEADER] {
+        H_KEEP_ALIVE => F_KEEP_ALIVE,
+        H_CLOSE => F_CLOSE,
+        H_CONN_UPGRADE => F_CONN_UPGRADE,
+        H_CHUNKED => { w[W_FLAGS] = w[W_FLAGS] | F_CHUNKED; return },
+        _ => return,
+    }
+    w[W_FLAGS] = w[W_FLAGS] | f
+    w[W_HEADER] = H_CONNECTION
+}
+
+priv fn needs_eof(w: [u32]) -> bool {
+    if w[W_TYPE] == TYPE_REQUEST { return false }
+    let s = w[W_STATUS]
+    let f = w[W_FLAGS]
+    if s / 100 == 1 || s == 204 || s == 304 || f & F_SKIP_BODY != 0 { return false }
+    if f & F_TRANSFER != 0 && f & F_CHUNKED == 0 { return true }
+    f & (F_CHUNKED | F_LENGTH) == 0
+}
+pub fn http_keep_alive(w: [u32]) -> bool {
+    let f = w[W_FLAGS]
+    if w[W_MAJOR] > 0 && w[W_MINOR] > 0 {
+        if f & F_CLOSE != 0 { return false }
+    } else if f & F_KEEP_ALIVE == 0 { return false }
+    !needs_eof(w)
+}
+
+/// The end of the header block or of the trailers.
+priv fn headers_end(mut w: Vec<u32>, pos: u64) -> u32 {
+    let f = w[W_FLAGS]
+    if f & F_TRAILING != 0 {
+        w[W_NREAD] = 0
+        return stop(mut w, S_MESSAGE_DONE, pos, EV_END)
+    }
+    let up = if f & F_UPGRADE != 0 && f & F_CONN_UPGRADE != 0 { w[W_TYPE] == TYPE_REQUEST || w[W_STATUS] == 101 } else { w[W_METHOD] == M_CONNECT }
+    w[W_UPGRADE] = if up { 1 } else { 0 }
+    stop(mut w, S_HEADERS_DONE, pos, EV_HEADERS)
+}
+
+/// What follows the headers.
+priv fn after_headers(mut w: Vec<u32>, p: u64) -> u32 {
+    let f = w[W_FLAGS]
+    let s = w[W_STATUS]
+    let request = w[W_TYPE] == TYPE_REQUEST
+    let has_body = f & F_CHUNKED != 0 || http_left(w.view_of()) > 0
+    if w[W_UPGRADE] == 1 && (w[W_METHOD] == M_CONNECT || f & F_SKIP_BODY != 0 || !has_body) || !request && s == 101 {
+        return stop(mut w, S_UPGRADE_PAUSE, p, EV_COMPLETE)
+    }
+    if !request && s == 100 || f & F_SKIP_BODY != 0 || !request && (s == 102 || s == 103 || s == 204 || s == 304) {
+        return stop(mut w, S_CLEANUP, p, EV_COMPLETE)
+    }
+    if f & F_CHUNKED != 0 { set_left(mut w, 0); return stop(mut w, S_CHUNK_DIGIT, p, EV_END) }
+    let to_eof = if f & F_TRANSFER != 0 {
+        if request && w[W_LENIENT] & (L_CHUNKED_LENGTH | L_TRANSFER) == 0 { return fail_at(mut w, p, 46) }
+        true
+    } else { f & F_LENGTH == 0 && needs_eof(w.view_of()) }
+    if to_eof { w[W_FINISH] = 1; return stop(mut w, S_BODY_EOF, p, EV_END) }
+    if f & F_LENGTH == 0 || !has_body { return stop(mut w, S_CLEANUP, p, EV_COMPLETE) }
+    stop(mut w, S_BODY, p, EV_END)
+}
+
+/// Runs the machine over `d` from W_POS until something has to be reported.
+priv fn http_run(mut w: Vec<u32>, d: [u8]) -> u32 {
+    let n = d.len()
+    let p = w[W_POS].to_u64()
+    let st = w[W_STATE]
+    let lenient = w[W_LENIENT]
+    loop {
+        if st >= S_HEADERS_DONE {
+            match st {
+                S_HEADERS_DONE => {
+                    let ev = after_headers(mut w, p)
+                    if ev != EV_END { return ev }
+                    st = w[W_STATE]
+                },
+                S_UPGRADE_PAUSE => return stop(mut w, S_CLEANUP, p, EV_UPGRADE),
+                S_CLEANUP => {
+                    let again = http_keep_alive(w.view_of())
+                    w[W_FINISH] = 0
+                    w[W_FLAGS] = 0
+                    if again { set_left(mut w, 0) }
+                    st = if again || lenient & L_KEEP_ALIVE != 0 { S_START } else { S_CLOSED }
+                },
+                S_MESSAGE_DONE => return stop(mut w, if w[W_UPGRADE] == 1 { S_UPGRADE_PAUSE } else { S_CLEANUP }, p, EV_COMPLETE),
+                S_BODY | S_CHUNK_DATA => {
+                    let left = http_left(w.view_of())
+                    if left == 0 { st = if st == S_BODY { S_MESSAGE_DONE } else { S_DATA_CR }; continue }
+                    if p >= n { return stop(mut w, st, p, EV_END) }
+                    let take = std.num.min(left, n - p)
+                    set_left(mut w, left - take)
+                    w[W_FROM] = p.to_u32()
+                    w[W_UNTIL] = (p + take).to_u32()
+                    return stop(mut w, st, p + take, EV_BODY)
+                },
+                S_FAIL => { w[W_POS] = p.to_u32(); return EV_ERROR },
+                S_FIELD_DONE => {
+                    let h = w[W_HEADER]
+                    if lenient & L_CHUNKED_LENGTH == 0 {
+                        if h == H_TRANSFER && w[W_FLAGS] & F_LENGTH != 0 { return fail_at(mut w, p, 34) }
+                        if h == H_LENGTH && w[W_FLAGS] & F_TRANSFER != 0 { return fail_at(mut w, p, 35) }
+                    }
+                    st = S_VALUE_SPACE
+                },
+                _ => { // S_VALUE_START
+                    match w[W_HEADER] {
+                        H_UPGRADE => { w[W_FLAGS] = w[W_FLAGS] | F_UPGRADE; w[W_HEADER] = H_GENERAL; st = S_VALUE },
+                        H_TRANSFER => {
+                            if w[W_FLAGS] & F_CHUNKED != 0 && w[W_TYPE] == TYPE_REQUEST && lenient & L_TRANSFER == 0 { return text_fail(mut w, p, p + 1, 39) }
+                            w[W_FLAGS] = (w[W_FLAGS] | F_TRANSFER) & (0xFFFFFFFF - F_CHUNKED)
+                            word_start(mut w)
+                            st = S_TE_CHUNKED
+                        },
+                        H_LENGTH => {
+                            if w[W_FLAGS] & F_LENGTH != 0 { return fail_at(mut w, p, 40) }
+                            st = S_LENGTH
+                        },
+                        H_CONNECTION => { word_start(mut w); st = S_CONN },
+                        _ => st = S_VALUE,
+                    }
+                },
+            }
+            continue
+        }
+        if p >= n {
+            // hand over the part of an open span that this input holds
+            if w[W_SPAN] != 0 && w[W_FROM].to_u64() < n {
+                let kind = w[W_SPAN]
+                let ev = text_end(mut w, n, st, n)
+                w[W_SPAN] = kind
+                return ev
+            }
+            return stop(mut w, st, n, EV_END)
+        }
+        let c = d[p]
+        match st {
+            S_START => {
+                if c == 13 || c == 10 { p += 1; continue }
+                w[W_FINISH] = 2
+                word_start(mut w)
+                return stop(mut w, if w[W_TYPE] == TYPE_REQUEST { S_METHOD } else { S_PROTOCOL }, p, EV_BEGIN)
+            },
+            // ---- request line
+            S_METHOD => {
+                if w[W_IDX] == 0 && p + 5 <= n {
+                    // the two everyone uses
+                    if c == 71 && d[p + 1] == 69 && d[p + 2] == 84 && d[p + 3] == 32 { w[W_METHOD] = 1; p += 4; st = S_URL_SPACE; continue }
+                    if c == 80 && d[p + 1] == 79 && d[p + 2] == 83 && d[p + 3] == 84 && d[p + 4] == 32 { w[W_METHOD] = 3; p += 5; st = S_URL_SPACE; continue }
+                }
+                let names: [u8] = http_methods()
+                match word_step(mut w, names, c) {
+                    .Some(more) => if more { p += 1 } else { w[W_METHOD] = w[W_WORD]; st = S_METHOD_SPACE },
+                    .None => return fail_at(mut w, p, 1),
+                }
+            },
+            S_METHOD_SPACE => {
+                if c != 32 { return fail_at(mut w, p, 2) }
+                p += 1
+                st = S_URL_SPACE
+            },
+            S_URL_SPACE => {
+                if c == 32 { p += 1; continue }
+                if c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                open_span(mut w, SP_URL, p)
+                st = if w[W_METHOD] == M_CONNECT { S_URL_SERVER } else { S_URL }
+            },
+            S_URL => {
+                if c == 47 || c == 42 { p += 1; st = S_URL_PATH; continue }
+                if is_alpha(c) { st = S_URL_SCHEMA; continue }
+                if c == 32 || c == 13 || c == 10 || c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                return fail_at(mut w, p, 4)
+            },
+            S_URL_SCHEMA => {
+                if is_alpha(c) { p += 1; continue }
+                if c == 58 { p += 1; st = S_URL_SLASH1; continue }
+                if c == 32 || c == 13 || c == 10 || c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                return fail_at(mut w, p, 5)
+            },
+            S_URL_SLASH1 => {
+                if c == 47 { p += 1; st = S_URL_SLASH2; continue }
+                if c == 32 || c == 13 || c == 10 || c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                return fail_at(mut w, p, 5)
+            },
+            S_URL_SLASH2 => {
+                if c != 47 { return fail_at(mut w, p, 5) }
+                p += 1
+                st = S_URL_SERVER
+            },
+            S_URL_SERVER | S_URL_SERVER_AT | S_URL_PATH | S_URL_QUERY | S_URL_FRAGMENT => {
+                if st == S_URL_PATH || st == S_URL_QUERY || st == S_URL_FRAGMENT {
+                    while p < n && is_url(d[p]) { p += 1 }
+                    if p >= n { continue }
+                    c = d[p]
+                }
+                if c == 32 { return text_end(mut w, p, S_URL_DONE, p + 1) }
+                if c == 13 { return text_end(mut w, p, S_URL_CR, p) }
+                if c == 10 { return text_end(mut w, p, S_URL_DONE_LF, p + 1) }
+                if c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                p += 1
+                if st == S_URL_SERVER || st == S_URL_SERVER_AT {
+                    if c == 47 { st = S_URL_PATH }
+                    else if c == 63 { st = S_URL_QUERY }
+                    else if c == 64 {
+                        if st == S_URL_SERVER_AT { return fail_at(mut w, p, 7) }
+                        st = S_URL_SERVER_AT
+                    } else if is_userinfo(c) { st = S_URL_SERVER }
+                    else { return fail_at(mut w, p - 1, 6) }
+                } else if st == S_URL_PATH {
+                    if c == 63 { st = S_URL_QUERY } else if c == 35 { st = S_URL_FRAGMENT } else { return fail_at(mut w, p - 1, 8) }
+                } else if st == S_URL_QUERY {
+                    if c == 35 { st = S_URL_FRAGMENT } else if c != 63 { return fail_at(mut w, p - 1, 9) }
+                } else if c != 63 && c != 35 { return fail_at(mut w, p - 1, 10) }
+            },
+            S_URL_CR => { p += 1; st = S_URL_LF },
+            S_URL_LF => {
+                if c != 10 { return fail_at(mut w, p, 11) }
+                p += 1
+                st = S_URL_DONE_09
+            },
+            S_URL_DONE | S_URL_DONE_09 | S_URL_DONE_LF => {
+                if c == 9 || c == 12 { return fail_at(mut w, p + 1, 3) }
+                if st == S_URL_DONE { st = S_PROTOCOL_START; continue }
+                if st == S_URL_DONE_LF && lenient & L_NO_CR == 0 { return fail_at(mut w, p, 12) }
+                w[W_MAJOR] = 0
+                w[W_MINOR] = 9
+                st = S_HEADERS
+            },
+            S_PROTOCOL_START => {
+                if c == 32 { p += 1; continue }
+                word_start(mut w)
+                st = S_PROTOCOL
+            },
+            S_PROTOCOL => {
+                let names: [u8] = "HTTP RTSP ICE"
+                if word_step(mut w, names, c) is .None { return fail_at(mut w, p, 13) }
+                p += 1
+                if !word_done(w.view_of(), names) { continue }
+                st = S_PROTOCOL_SLASH
+                if w[W_TYPE] == TYPE_REQUEST {
+                    let m = w[W_METHOD]
+                    let rtsp = m >= 35 && m <= 45
+                    match w[W_WORD] {
+                        0 => if rtsp { return fail_at(mut w, p, 14) },
+                        1 => if !rtsp && m != M_OPTIONS && m != 1 && m != 3 { return fail_at(mut w, p, 15) },
+                        _ => if m != M_SOURCE { return fail_at(mut w, p, 16) },
+                    }
+                }
+            },
+            S_PROTOCOL_SLASH => {
+                if c != 47 { return fail_at(mut w, p, 13) }
+                p += 1
+                st = S_MAJOR
+            },
+            S_MAJOR => {
+                if !is_digit(c) { return fail_at(mut w, p, 17) }
+                w[W_MAJOR] = (c - 48).to_u32()
+                p += 1
+                st = S_DOT
+            },
+            S_DOT => {
+                if c != 46 { return fail_at(mut w, p, 18) }
+                p += 1
+                st = S_MINOR
+            },
+            S_MINOR => {
+                if !is_digit(c) { return fail_at(mut w, p, 19) }
+                let minor = (c - 48).to_u32()
+                let major = w[W_MAJOR]
+                w[W_MINOR] = minor
+                p += 1
+                let known = major == 1 && minor <= 1 || major == 0 && minor == 9 || major == 2 && minor == 0
+                if !known && lenient & L_VERSION == 0 { return fail_at(mut w, p, 20) }
+                word_start(mut w)
+                st = if w[W_TYPE] != TYPE_REQUEST { S_AFTER_VERSION } else if w[W_METHOD] == M_PRI { S_PRI } else { S_VERSION_CR }
+            },
+            S_VERSION_CR => {
+                if c == 13 { p += 1; st = S_VERSION_LF; continue }
+                if c == 10 {
+                    if lenient & L_NO_CR == 0 { return fail_at(mut w, p + 1, 21) }
+                    p += 1
+                    st = S_VERSION_LF
+                    continue
+                }
+                return fail_at(mut w, p, 21)
+            },
+            S_VERSION_LF => {
+                if c == 10 { p += 1 } else if lenient & L_NO_LF == 0 { return fail_at(mut w, p, 22) }
+                st = S_HEADERS
+            },
+            S_PRI => {
+                let preface: [u8] = "\r\n\r\nSM\r\n\r\n"
+                if word_step(mut w, preface, c) is .None { return fail_at(mut w, p, 24) }
+                p += 1
+                if word_done(w.view_of(), preface) { return fail_at(mut w, p, 23) }
+            },
+            // ---- status line
+            S_AFTER_VERSION => {
+                if c != 32 { return fail_at(mut w, p, 25) }
+                p += 1
+                w[W_STATUS] = 0
+                st = S_STATUS1
+            },
+            S_STATUS1 | S_STATUS2 | S_STATUS3 => {
+                if !is_digit(c) { return fail_at(mut w, p, 26) }
+                w[W_STATUS] = w[W_STATUS] * 10 + (c - 48).to_u32()
+                p += 1
+                st += 1
+            },
+            S_STATUS_END => {
+                if c == 32 { p += 1; st = S_REASON_START; continue }
+                if c == 13 { p += 1; st = S_STATUS_LF; continue }
+                if c != 10 { return fail_at(mut w, p, 27) }
+                p += 1
+                if lenient & L_NO_CR == 0 { return fail_at(mut w, p, 27) }
+                st = S_HEADERS
+            },
+            S_REASON_START => { open_span(mut w, SP_STATUS, p); st = S_REASON },
+            S_REASON => {
+                while p < n && d[p] != 13 && d[p] != 10 { p += 1 }
+                if p >= n { continue }
+                if d[p] == 13 { return text_end(mut w, p, S_STATUS_LF, p + 1) }
+                if lenient & L_NO_CR == 0 { return text_fail(mut w, p, p + 1, 28) }
+                return text_end(mut w, p, S_HEADERS, p + 1)
+            },
+            S_STATUS_LF => {
+                if c == 10 { p += 1 } else if lenient & L_NO_LF == 0 { return fail_at(mut w, p, 29) }
+                st = S_HEADERS
+            },
+            // ---- header names
+            S_HEADERS => {
+                if c == 32 {
+                    p += 1
+                    if lenient & L_HEADERS == 0 { return fail_at(mut w, p, 30) }
+                }
+                st = S_FIELD_START
+            },
+            S_FIELD_START => {
+                if c == 13 { p += 1; st = S_HEADERS_LF; continue }
+                if c == 10 {
+                    p += 1
+                    if lenient & L_NO_CR == 0 { return fail_at(mut w, p, 31) }
+                    let ev = headers_end(mut w, p)
+                    if ev != EV_END { return ev }
+                    st = w[W_STATE]
+                    continue
+                }
+                if c == 58 { return fail_at(mut w, p, 32) }
+                open_span(mut w, SP_FIELD, p)
+                word_start(mut w)
+                st = S_FIELD
+            },
+            S_HEADERS_LF => {
+                if c == 10 { p += 1 } else if lenient & L_NO_LF == 0 { return fail_at(mut w, p, 33) }
+                let ev = headers_end(mut w, p)
+                if ev != EV_END { return ev }
+                st = w[W_STATE]
+            },
+            S_FIELD => {
+                let names: [u8] = "connection content-length proxy-connection transfer-encoding upgrade"
+                if word_step(mut w, names, lower(c)) is .None { w[W_HEADER] = H_GENERAL; st = S_FIELD_GENERAL; continue }
+                p += 1
+                if word_done(w.view_of(), names) {
+                    w[W_HEADER] = match w[W_WORD] { 1 => H_LENGTH, 3 => H_TRANSFER, 4 => H_UPGRADE, _ => H_CONNECTION }
+                    st = S_FIELD_COLON
+                }
+            },
+            S_FIELD_GENERAL => {
+                while p < n && is_token(d[p]) { p += 1 }
+                if p >= n { continue }
+                if d[p] != 58 { return fail_at(mut w, p, 32) }
+                return text_end(mut w, p, S_VALUE_SPACE, p + 1)
+            },
+            S_FIELD_COLON => {
+                if c == 58 { return text_end(mut w, p, S_FIELD_DONE, p + 1) }
+                if c == 32 {
+                    if lenient & L_HEADERS == 0 { return text_fail(mut w, p, p + 1, 31) }
+                    st = S_FIELD_SPACE
+                    continue
+                }
+                w[W_HEADER] = H_GENERAL
+                st = S_FIELD_GENERAL
+            },
+            S_FIELD_SPACE => if c == 32 { p += 1 } else { st = S_FIELD_COLON },
+            // ---- header values
+            S_VALUE_SPACE => {
+                if is_ws(c) { p += 1; continue }
+                if c == 13 { p += 1; st = S_VALUE_SPACE_LF; continue }
+                if c == 10 {
+                    p += 1
+                    if lenient & L_NO_CR == 0 { return fail_at(mut w, p, 36) }
+                    st = S_VALUE_FOLD
+                    continue
+                }
+                open_span(mut w, SP_VALUE, p)
+                st = S_VALUE_START
+            },
+            S_VALUE_SPACE_LF => {
+                if c == 10 { p += 1 } else if lenient & L_HEADERS == 0 { return fail_at(mut w, p, 29) }
+                st = S_VALUE_FOLD
+            },
+            S_VALUE_FOLD => {
+                if is_ws(c) {
+                    p += 1
+                    if lenient & L_HEADERS == 0 { return fail_at(mut w, p, 36) }
+                    st = S_VALUE_SPACE
+                    continue
+                }
+                if w[W_HEADER] == H_LENGTH { return fail_at(mut w, p, 37) }
+                if w[W_HEADER] == H_TRANSFER { return fail_at(mut w, p, 38) }
+                header_flags(mut w)
+                open_span(mut w, SP_VALUE, p)
+                return text_end(mut w, p, S_FIELD_START, p)
+            },
+            S_VALUE => {
+                while p < n && is_value(d[p]) { p += 1 }
+                if p < n { st = S_VALUE_END }
+            },
+            S_VALUE_END => {
+                if c == 13 { return text_end(mut w, p, S_VALUE_LF, p + 1) }
+                if c == 10 {
+                    if lenient & L_NO_CR == 0 { return text_fail(mut w, p, p, 41) }
+                    return text_end(mut w, p, S_VALUE_LF, p)
+                }
+                if lenient & L_HEADERS != 0 { st = S_VALUE_LENIENT; continue }
+                if lenient & L_RELAXED != 0 { st = S_VALUE_RELAXED; continue }
+                return text_fail(mut w, p, p, 36)
+            },
+            S_VALUE_LENIENT => {
+                if c == 13 { return text_end(mut w, p, S_VALUE_LF, p + 1) }
+                if c == 10 { return text_end(mut w, p, S_VALUE_LF, p) }
+                p += 1
+            },
+            S_VALUE_RELAXED => {
+                if c == 0 || c == 10 || c == 13 { return text_fail(mut w, p, p, 36) }
+                p += 1
+                st = S_VALUE
+            },
+            S_VALUE_LF => {
+                if c != 10 { return fail_at(mut w, p, 42) }
+                p += 1
+                st = S_VALUE_LWS
+            },
+            S_VALUE_LWS => {
+                if is_ws(c) {
+                    if lenient & L_HEADERS == 0 { return fail_at(mut w, p, 43) }
+                    if w[W_HEADER] == H_CHUNKED { w[W_HEADER] = H_GENERAL }
+                    open_span(mut w, SP_VALUE, p)
+                    st = S_VALUE_START
+                    continue
+                }
+                header_flags(mut w)
+                st = S_FIELD_START
+                if w[W_TRIM] != 0 { return stop(mut w, st, p, EV_TRIM) }
+            },
+            S_TE_CHUNKED => {
+                let names: [u8] = "chunked"
+                if word_step(mut w, names, lower(c)) is .None { st = S_TE_TOKEN; continue }
+                p += 1
+                if word_done(w.view_of(), names) { st = S_TE_LAST }
+            },
+            S_TE_LAST => {
+                if is_ws(c) { p += 1; continue }
+                if c == 13 || c == 10 { w[W_HEADER] = H_CHUNKED; st = S_VALUE_END; continue }
+                if c == 44 {
+                    if w[W_TYPE] == TYPE_REQUEST && lenient & L_TRANSFER == 0 { return text_fail(mut w, p, p + 1, 39) }
+                }
+                st = S_TE_TOKEN
+            },
+            S_TE_TOKEN => {
+                if c == 44 { p += 1; st = S_TE_SPACE; continue }
+                if is_value(c) { p += 1; continue }
+                w[W_HEADER] = H_GENERAL
+                st = S_VALUE
+            },
+            S_TE_SPACE => {
+                if is_ws(c) { p += 1; continue }
+                word_start(mut w)
+                st = S_TE_CHUNKED
+            },
+            S_LENGTH => {
+                if !is_digit(c) { st = S_LENGTH_SPACE; continue }
+                p += 1
+                if !add_digit(mut w, 10, (c - 48).to_u64()) { return text_fail(mut w, p, p, 44) }
+            },
+            S_LENGTH_SPACE => {
+                if is_ws(c) { p += 1; continue }
+                if c != 13 && c != 10 { return text_fail(mut w, p, p, 45) }
+                w[W_FLAGS] = w[W_FLAGS] | F_LENGTH
+                st = S_VALUE_END
+            },
+            S_CONN => {
+                let names: [u8] = "close upgrade keep-alive"
+                if w[W_IDX] == 0 && is_ws(c) { p += 1; continue }
+                if word_step(mut w, names, lower(c)) is .None { st = S_CONN_TOKEN; continue }
+                p += 1
+                if !word_done(w.view_of(), names) { continue }
+                match w[W_WORD] {
+                    0 => { w[W_HEADER] = H_CLOSE; st = S_CONN_CLOSE },
+                    1 => { w[W_HEADER] = H_CONN_UPGRADE; st = S_CONN_SPACE },
+                    _ => { w[W_HEADER] = H_KEEP_ALIVE; st = S_CONN_SPACE },
+                }
+            },
+            S_CONN_CLOSE | S_CONN_CLOSE_SPACE | S_CONN_SPACE => {
+                if c == 44 { header_flags(mut w); word_start(mut w); p += 1; st = S_CONN; continue }
+                if is_ws(c) { p += 1; if st == S_CONN_CLOSE { st = S_CONN_CLOSE_SPACE }; continue }
+                if c == 13 || c == 10 { st = S_VALUE_END; continue }
+                // "close" keeps its meaning when other text follows the white space
+                if st == S_CONN_CLOSE_SPACE { header_flags(mut w) } else { w[W_HEADER] = H_GENERAL }
+                st = S_CONN_TOKEN
+            },
+            S_CONN_TOKEN => {
+                if c == 44 { p += 1; word_start(mut w); st = S_CONN; continue }
+                if is_value(c) { p += 1 } else { st = S_VALUE_END }
+            },
+            S_HEADERS_DONE => return EV_END,
+            // ---- bodies
+            S_BODY_EOF => {
+                w[W_FROM] = p.to_u32()
+                w[W_UNTIL] = n.to_u32()
+                return stop(mut w, st, n, EV_BODY)
+            },
+            S_CHUNK_DIGIT | S_CHUNK_SIZE => {
+                let h = hex_of(c)
+                if h == 16 {
+                    if st == S_CHUNK_DIGIT { return fail_at(mut w, p, 48) }
+                    st = S_CHUNK_SIZE_END
+                    continue
+                }
+                p += 1
+                if !add_digit(mut w, 16, h.to_u64()) { return fail_at(mut w, p, 47) }
+                st = S_CHUNK_SIZE
+            },
+            S_CHUNK_SIZE_END => {
+                if c == 13 { p += 1; st = S_CHUNK_LF; continue }
+                if c == 59 { p += 1; st = S_EXT; continue }
+                if is_ws(c) {
+                    p += 1
+                    if lenient & L_CHUNK_SPACES == 0 { return fail_at(mut w, p, 48) }
+                    continue
+                }
+                if c != 10 { return fail_at(mut w, p, 48) }
+                p += 1
+                if lenient & L_NO_CR == 0 { return fail_at(mut w, p, 49) }
+                st = S_CHUNK_LF
+            },
+            S_CHUNK_LF => {
+                if c == 10 { p += 1 } else if lenient & L_NO_LF == 0 { return fail_at(mut w, p, 50) }
+                w[W_NREAD] = 0
+                w[W_EXT] = 0
+                if http_left(w.view_of()) == 0 { w[W_FLAGS] = w[W_FLAGS] | F_TRAILING; st = S_FIELD_START } else { st = S_CHUNK_DATA }
+            },
+            S_EXT => {
+                if c == 32 || c == 13 { return fail_at(mut w, p + 1, 51) }
+                open_span(mut w, SP_EXT, p)
+                st = S_EXT_NAME
+            },
+            S_EXT_NAME | S_EXT_VALUE => {
+                if is_token(c) { p += 1; continue }
+                let name = st == S_EXT_NAME
+                if c == 34 && !name { p += 1; st = S_EXT_QUOTED; continue }
+                if c == 61 && name { st = S_EXT_VALUE; let ev = text_end(mut w, p, st, p + 1); w[W_SPAN] = SP_EXT; return ev }
+                if c == 59 { return text_end(mut w, p, S_EXT, p + 1) }
+                if c == 13 { return text_end(mut w, p, S_CHUNK_LF, p + 1) }
+                if c == 10 {
+                    if lenient & L_NO_CR == 0 { return text_fail(mut w, p, p, if name { 53 } else { 55 }) }
+                    return text_end(mut w, p, S_CHUNK_LF, p)
+                }
+                return text_fail(mut w, p, p + 1, if name { 52 } else { 54 })
+            },
+            S_EXT_QUOTED => {
+                p += 1
+                if c == 34 { return text_end(mut w, p, S_EXT_QUOTED_END, p) }
+                if c == 92 { st = S_EXT_PAIR; continue }
+                if !is_value(c) { return text_fail(mut w, p - 1, p, 56) }
+            },
+            S_EXT_PAIR => {
+                p += 1
+                if !is_value(c) { return text_fail(mut w, p - 1, p, 57) }
+                st = S_EXT_QUOTED
+            },
+            S_EXT_QUOTED_END => {
+                if c == 59 { p += 1; st = S_EXT; continue }
+                if c == 13 { p += 1; st = S_CHUNK_LF; continue }
+                if c != 10 { return fail_at(mut w, p, 58) }
+                if lenient & L_NO_CR == 0 { return fail_at(mut w, p, 55) }
+                st = S_CHUNK_LF
+            },
+            S_DATA_CR | S_DATA_LF => {
+                if c == 13 && st == S_DATA_CR { p += 1; st = S_DATA_LF; continue }
+                if c == 10 {
+                    p += 1
+                    if st == S_DATA_CR && lenient & L_NO_CR == 0 { return fail_at(mut w, p, 62) }
+                } else if lenient & L_NO_CRLF == 0 { return fail_at(mut w, p, 59) }
+                w[W_NREAD] = 0
+                set_left(mut w, 0)
+                st = S_CHUNK_DIGIT
+            },
+            _ => { // S_CLOSED
+                p += 1
+                if c != 13 && c != 10 && lenient & L_AFTER_CLOSE == 0 { return fail_at(mut w, p, 63) }
+            },
+        }
+    }
+}
+
+/// Sets element `i` of a dense array.
+priv fn Vm.http_set(mut vm: Vm, o: u32, i: u64, v: Value) {
+    let k = std.mem.replace(mut vm.objs[o.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Array { elems, len, len_writable } => {
+            let e = elems
+            if i < e.len() { e[i] = v }
+            vm.objs[o.to_u64()].kind = Kind.Array { elems: e, len, len_writable }
+        },
+        other => { vm.objs[o.to_u64()].kind = other },
+    }
+}
+
+/// Appends a piece of text to element `i` of an array of strings (or adds that element).
+priv fn Vm.append_text(mut vm: Vm, arr: u32, i: u64, move units: Vec<u16>) {
+    if i >= vm.array_len(arr).to_u64() { let v = vm.new_str(move units); vm.array_push(arr, v); return }
+    let whole: Vec<u16> = if vm.dense_get(arr, i) is .Str(s) { vm.units(s) } else { [] }
+    whole.append_copy(units)
+    let v = vm.new_str(move whole)
+    vm.http_set(arr, i, v)
+}
+
+/// Counts and stores the text EV_TEXT announced; EV_END when parsing can go on.
+priv fn Vm.http_text(mut vm: Vm, mut w: Vec<u32>, input: u32, off: u64, headers: u32, text: u32) -> u32 {
+    let kind = w[W_KIND]
+    let from = w[W_FROM].to_u64()
+    let until = w[W_UNTIL].to_u64()
+    let len = (until - from).to_u32()
+    w[W_AGAIN] = 0
+    // an unfinished span goes on at the start of the next input; an extension's value follows its name
+    w[W_FROM] = if w[W_SPAN] == SP_EXT { w[W_POS] } else { w[W_UNTIL] }
+    if kind == SP_EXT {
+        w[W_EXT] = w[W_EXT] + len
+        if w[W_EXT] > 16384 { w[W_ERROR] = E_EXT_OVERFLOW; return EV_ERROR }
+        return EV_END
+    }
+    let request = w[W_TYPE] == TYPE_REQUEST
+    let new_field = kind == SP_FIELD && w[W_FIELDS] == w[W_VALUES]
+    if new_field && w[W_FIELDS] == 31 && w[W_NREAD] + len < w[W_MAX] {
+        // Node hands long lists of headers over in groups of 31: JavaScript empties the array and comes back
+        w[W_AGAIN] = 1
+        w[W_FROM] = from.to_u32()
+        return EV_FLUSH
+    }
+    if new_field && request && w[W_MAXPAIRS] == UNKNOWN {
+        w[W_AGAIN] = 1
+        w[W_FROM] = from.to_u32()
+        return EV_LIMIT
+    }
+    w[W_NREAD] = w[W_NREAD] + len
+    if w[W_NREAD] >= w[W_MAX] { w[W_ERROR] = E_OVERFLOW; return EV_ERROR }
+    if new_field && request {
+        w[W_PAIRS] = w[W_PAIRS] + 2
+        if w[W_MAXPAIRS] > 0 && w[W_PAIRS] > w[W_MAXPAIRS] { w[W_ERROR] = E_OVERFLOW; return EV_ERROR }
+    }
+    let units: Vec<u16> = Vec.with_capacity(len.to_u64())
+    {
+        let b = vm.bufs.data[input.to_u64()].view_of()
+        for i in from..until { units.push(b[off + i].to_u16()) }
+    }
+    if kind == SP_FIELD {
+        if new_field { w[W_FIELDS] = w[W_FIELDS] + 1 }
+        vm.append_text(headers, w[W_FIELDS].to_u64() * 2 - 2, move units)
+    } else if kind == SP_VALUE {
+        if len > 0 { w[W_TRIM] = if units[units.len() - 1] == 32 || units[units.len() - 1] == 9 { 1 } else { 0 } }
+        w[W_VALUES] = w[W_FIELDS]
+        vm.append_text(headers, w[W_FIELDS].to_u64() * 2 - 1, move units)
+    } else { vm.append_text(text, 0, move units) }
+    EV_END
+}
+
+/// Drops trailing white space from the last header value.
+priv fn Vm.http_trim(mut vm: Vm, headers: u32) {
+    let last = vm.array_len(headers).to_u64() - 1
+    let .Str(s) = vm.dense_get(headers, last) else { return }
+    let u = vm.units(s)
+    while u.len() > 0 && (u[u.len() - 1] == 32 || u[u.len() - 1] == 9) { u.truncate(u.len() - 1) }
+    let v = vm.new_str(move u)
+    vm.http_set(headers, last, v)
+}
+
+/// Writes `length` bytes of a view, each XORed with the 4-byte key in turn, into another view.
+priv fn Vm.http_mask(mut vm: Vm, base: u64, argc: u64) -> Value {
+    let .Some((fs, fo, fl)) = vm.view_span(vm.arg(base, argc, 0)) else { return .Undef }
+    let .Some((ts, to, tl)) = vm.view_span(vm.arg(base, argc, 1)) else { return .Undef }
+    let .Some((ks, ko, kl)) = vm.view_span(vm.arg(base, argc, 4)) else { return .Undef }
+    let at = vm.int_arg(base, argc, 2).to_u64()
+    let len = vm.int_arg(base, argc, 3).to_u64()
+    if kl < 4 || len > fl || at > tl || len > tl - at { return .Undef }
+    // both views may be of the same bytes
+    let bytes = vm.bufs.data[fs.to_u64()].view_of()[fo..fo + len].to_vec()
+    let key = vm.bufs.data[ks.to_u64()].view_of()[ko..ko + 4].to_vec()
+    for i in 0..len { bytes[i] = bytes[i] ^ key[i & 3] }
+    vm.bufs.data[ts.to_u64()].copy_from_slice(to + at, bytes.view_of(), 0, len)
+    .Undef
+}
+
+/// 100: httpParse(registers, input, headers, text) runs the parser and returns the event it
+/// stopped for. Names and values are pushed on `headers`; the URL or reason phrase is element 0 of
+/// `text`. 101: httpError(number) is "code:reason". 102: httpKeepAlive(registers).
+/// 103: httpMask(from, to, offset, length, key) masks a WebSocket frame.
+pub fn Vm.sys_http(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value {
+    if k == 101 { return vm.str_value(http_error(vm.int_arg(base, argc, 0).to_u32())) }
+    if k == 103 { return vm.http_mask(base, argc) }
+    let .Some((rs, ro, rl)) = vm.view_span(vm.arg(base, argc, 0)) else { return .Undef }
+    if rl < HTTP_WORDS * 4 { return .Undef }
+    let w: Vec<u32> = Vec.with_capacity(HTTP_WORDS)
+    {
+        let b = vm.bufs.data[rs.to_u64()].view_of()
+        for i in 0..HTTP_WORDS {
+            let at = ro + i * 4
+            w.push(b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24))
+        }
+    }
+    if k == 102 { return .Bool(http_keep_alive(w.view_of())) }
+    let .Some((ds, off, len)) = vm.view_span(vm.arg(base, argc, 1)) else { return .Undef }
+    let .Obj(headers) = vm.arg(base, argc, 2) else { return .Undef }
+    let .Obj(text) = vm.arg(base, argc, 3) else { return .Undef }
+    let ev = if w[W_AGAIN] != 0 { vm.http_text(mut w, ds, off, headers, text) } else { EV_END }
+    while ev == EV_END {
+        ev = http_run(mut w, vm.bufs.data[ds.to_u64()].view_of()[off..off + len])
+        if ev == EV_TEXT { ev = vm.http_text(mut w, ds, off, headers, text) }
+        else if ev == EV_TRIM { w[W_TRIM] = 0; vm.http_trim(headers); ev = EV_END }
+        else { break }
+    }
+    for i in 0..HTTP_WORDS {
+        let at = ro + i * 4
+        for j in 0..4 { vm.bufs.data[rs.to_u64()][at + j] = ((w[i] >> (j * 8).to_u32()) & 255).to_u8() }
+    }
+    .Num(ev.to_f64())
+}
