@@ -18,6 +18,11 @@ pub struct Realm {
     free: bool = false
     /// eval and Function may not compile strings here.
     no_codegen: bool = false
+    /// Promise jobs of its functions wait in `jobs` until a script or module of it has run.
+    own_jobs: bool = false
+    jobs: Vec<Job> = []
+    /// Referrer of import() in code compiled without a calling script.
+    referrer: str = ""
 }
 
 /// Makes realm `r` current.
@@ -84,32 +89,43 @@ pub fn Vm.check_codegen(mut vm: Vm) fails { Throw } {
     if vm.realms[vm.realm.to_u64()].no_codegen { fail vm.throw_error(I_EVAL_ERROR_PROTO, "Code generation from strings disallowed for this context") }
 }
 
-/// Runs script (or module, when `is_module`) `p` in realm `r` for at most `timeout` milliseconds (negative: no limit). With
-/// `own_jobs`, promise jobs it creates run before this returns, within the limit. A run that
-/// takes too long fails with the exception `null` and sets `vm.node.timed_out`.
-pub fn Vm.run_timed(mut vm: Vm, p: u32, is_module: bool, r: u32, timeout: f64, own_jobs: bool) -> Value needs { Io } fails { Throw } {
+/// Runs script (or module, when `is_module`) `p` in realm `r` for at most `timeout` milliseconds
+/// (negative: no limit), and until SIGINT with `on_sigint`. Jobs of a realm with its own queue run
+/// before this returns, within the limit. A run that is stopped fails with the exception `null`
+/// and leaves the reason in `vm.node.stopped`.
+pub fn Vm.run_timed(mut vm: Vm, p: u32, is_module: bool, r: u32, timeout: f64, on_sigint: bool) -> Value needs { Io } fails { Throw } {
     let caller = vm.realm
     let outer = vm.deadline
-    if timeout >= 0.0 {
-        let mine = std.perf.now_ns().to_f64() / 1000000.0 + timeout
+    let outer_sigint = vm.sigint
+    if timeout >= 0.0 || on_sigint {
+        let mine = if timeout >= 0.0 { std.perf.now_ns().to_f64() / 1000000.0 + timeout } else { 1e300 }
         vm.deadline = if outer > 0.0 { std.f64.min(outer, mine) } else { mine }
     }
-    let waiting: Vec<Job> = if own_jobs { std.mem.take(mut vm.jobs) } else { [] }
-    vm.enter_realm(r)
+    if on_sigint { vm.sigint = sys_watch_signal(2) }
+    let hmark = vm.handles.len()
     let res = try {
-        let v = if is_module { Value.Obj(vm.run_module(p)?) } else { vm.run_proto(p)? }
-        if own_jobs {
+        let v = if is_module {
+            Value.Obj(vm.run_module(p)?)
+        } else {
+            vm.enter_realm(r)
+            vm.run_proto(p)?
+        }
+        let q = r.to_u64()
+        if vm.realms[q].own_jobs {
             vm.handles.push(v)
-            vm.run_jobs()?
+            vm.drain_jobs(q)?
         }
         v
     }
+    vm.handles.truncate(hmark)
     vm.enter_realm(caller)
-    if own_jobs { vm.jobs = waiting }
+    if on_sigint {
+        sys_unwatch_signal(2, vm.sigint.to_i32())
+        vm.sigint = outer_sigint
+    }
     vm.deadline = outer
     if vm.terminating && !(outer > 0.0 && vm.past_deadline()) {
         vm.terminating = false
-        vm.node.timed_out = true
         fail vm.throw_value(.Null)
     }
     res?
@@ -151,6 +167,7 @@ pub fn Vm.mark_realm(mut vm: Vm, r: u32, mut work: Vec<Value>) {
     if vm.realms[ri].global != NONE { work.push(.Obj(vm.realms[ri].global)) }
     for v in vm.realms[ri].lex { work.push(v) }
     for i in vm.realms[ri].intr { if i != NONE { work.push(.Obj(i)) } }
+    for j in vm.realms[ri].jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2); work.push(j.ctx) }
 }
 
 pub fn Vm.free_dead_realms(mut vm: Vm) {
@@ -165,13 +182,18 @@ pub fn Vm.free_dead_realms(mut vm: Vm) {
 
 // ---------------------------------------------------------------- time limits
 
-/// Fails with an uncatchable exception once the running script's time is up.
-pub fn Vm.check_deadline(mut vm: Vm) fails { Throw } {
+pub const STOP_TIMEOUT: u8 = 1
+pub const STOP_SIGINT: u8 = 2
+
+/// Fails with an uncatchable exception once the running script's time is up or SIGINT came.
+pub fn Vm.check_deadline(mut vm: Vm) needs { Io } fails { Throw } {
     vm.ticks += 1
     if vm.terminating { fail Throw {} }
     if vm.ticks < 512 { return }
     vm.ticks = 0
-    if vm.past_deadline() {
+    let interrupted = vm.sigint >= 0 && sys_drain(vm.sigint)
+    if interrupted || vm.past_deadline() {
+        vm.node.stopped = if interrupted { STOP_SIGINT } else { STOP_TIMEOUT }
         vm.terminating = true
         vm.exc = .Undef
         fail Throw {}
@@ -240,6 +262,7 @@ pub fn Vm.ctx_define(mut vm: Vm, g: u32, sandbox: u32, key: PropKey, d: Desc) ->
         if own.is_data() && !own.writable && !own.configurable { return vm.define_own_ordinary(g, key, d) }
     }
     if vm.define_own(sandbox, key, d)? { return true }
+    if vm.has_own(sandbox, key)? { return false }
     vm.define_own_ordinary(g, key, d)
 }
 
