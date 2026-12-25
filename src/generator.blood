@@ -1,0 +1,989 @@
+/// Generators, async functions and async generators: compilation of yield/await/yield*/for-await,
+/// the coroutine driver, and the %GeneratorPrototype% / %AsyncGeneratorPrototype% /
+/// %AsyncFromSyncIteratorPrototype% built-ins.
+///
+/// A coroutine body runs in an ordinary frame. Suspending (Yield/Await/GenStart) detaches the
+/// frame, its operand-stack segment (callee, this, args, locals, temporaries) and its handler
+/// entries into the generator object's `Kind.Generator`, with stack indices made relative to the
+/// segment start. Resuming pushes them back above the current stack as an entry frame and runs a
+/// nested interpreter loop. On resumption the frame finds `[received mode]` on its stack (mode 0
+/// next/fulfilled, 1 throw/rejected, 2 return); `ResumeMode` dispatches on it. A suspended frame
+/// makes `exec` return `Empty`; any other result is the body's return value.
+namespace bode
+
+pub const SUSP_YIELD: u8 = 1
+pub const SUSP_AWAIT: u8 = 2
+pub const SUSP_YIELD_RAW: u8 = 3
+
+pub const GK_GEN: u8 = 0
+pub const GK_ASYNC: u8 = 1
+pub const GK_ASYNC_GEN: u8 = 2
+pub const GK_ASYNC_FROM_SYNC: u8 = 3
+
+pub const GS_START: u8 = 0
+pub const GS_YIELD: u8 = 1
+pub const GS_EXEC: u8 = 2
+pub const GS_AWAIT_RETURN: u8 = 3
+pub const GS_DONE: u8 = 4
+
+/// Extra intrinsic slot (past I_COUNT) for %AsyncFromSyncIteratorPrototype%.
+pub const I_ASYNC_FROM_SYNC_ITER_PROTO: u64 = I_COUNT
+
+// ---------------------------------------------------------------- compiler
+
+priv fn Compiler.cur_func(c: Compiler) -> u32 { c.fns[c.f()].fnode }
+
+pub fn Compiler.cur_is_async_gen(c: Compiler) -> bool {
+    let f = c.ast.funcs[c.cur_func().to_u64()]
+    f.is_async && f.is_generator
+}
+
+/// Patches the target of one of the single-target generator ops.
+priv fn Compiler.gpatch(mut c: Compiler, at: u32, target: u32) {
+    let fi = c.fns.len() - 1
+    let i = at.to_u64()
+    let op = c.fns[fi].code[i]
+    let np = match op {
+        .ResumeMode(_) => Op.ResumeMode(target),
+        .AsyncIterCloseCall(_) => Op.AsyncIterCloseCall(target),
+        .AsyncIterCloseQuietCall(_) => Op.AsyncIterCloseQuietCall(target),
+        .AsyncIterStep(_) => Op.AsyncIterStep(target),
+        .TryStart(_) => Op.TryStart(target),
+        .Jmp(_) => Op.Jmp(target),
+        other => other,
+    }
+    c.fns[fi].code[i] = np
+}
+
+/// Operand-stack values tracked by the control stack at statement level.
+priv fn Compiler.tracked_depth(c: Compiler) -> u32 {
+    let d: u32 = 0
+    for x in c.fns[c.f()].ctl {
+        match x {
+            .Stack(n) => d += n,
+            .Iter | .AsyncIter => d += 2,
+            _ => {},
+        }
+    }
+    d
+}
+
+/// Initial suspension of a generator body (after parameter/declaration instantiation).
+pub fn Compiler.emit_gen_start(mut c: Compiler) {
+    let _ = c.emit(Op.GenStart)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
+}
+
+/// [v] -> [awaited]
+pub fn Compiler.emit_await(mut c: Compiler) {
+    let _ = c.emit(Op.Await)
+    let h = c.here()
+    let _ = c.emit(Op.ResumeMode(h + 1))
+}
+
+/// `return expr` in an async generator awaits the operand.
+pub fn Compiler.emit_async_gen_return_await(mut c: Compiler) {
+    if c.cur_is_async_gen() { c.emit_await() }
+}
+
+/// [v] -> return v from the generator (running finally blocks), as if `return v` here.
+priv fn Compiler.emit_gen_return_path(mut c: Compiler) fails { SyntaxError } {
+    let d = c.tracked_depth()
+    let _ = c.emit(Op.TrimStack(d))
+    c.emit_exit(Exit.Return)?
+}
+
+pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) fails { SyntaxError } {
+    if delegate { return c.compile_yield_star(arg)? }
+    if arg == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(arg)? }
+    let is_ag = c.cur_is_async_gen()
+    if is_ag { c.emit_await() }
+    let _ = c.emit(Op.Yield)
+    let j = c.emit(Op.ResumeMode(0))
+    if is_ag { c.emit_await() }
+    c.emit_gen_return_path()?
+    let h = c.here()
+    c.gpatch(j, h)
+}
+
+priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) fails { SyntaxError } {
+    c.compile_expr(arg)?
+    let is_ag = c.cur_is_async_gen()
+    let _ = c.emit(if is_ag { Op.GetAsyncIter } else { Op.GetIter })
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.Num(0.0))
+    let top = c.here()
+    let jcall = c.emit(Op.YieldStarCall { ret: 0, nothrow: 0 })
+    if is_ag { c.emit_await() }
+    let jcheck = c.emit(Op.YieldStarCheck { done: 0, ret: 0, is_async: is_ag })
+    let _ = c.emit(if is_ag { Op.Yield } else { Op.YieldRaw })
+    let _ = c.emit(Op.Jmp(top))
+    // no throw method: [iter next] -> close the inner iterator, TypeError
+    let l_nothrow = c.here()
+    if is_ag { c.emit_async_iter_close() } else { let _ = c.emit(Op.IterClose) }
+    let _ = c.emit(Op.ThrowIterNoThrow)
+    // return completion: [iter next value]
+    let l_ret = c.here()
+    if is_ag { c.emit_await() }
+    let _ = c.emit(Op.Rot3)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
+    c.emit_gen_return_path()?
+    // done: [iter next value] -> [value]
+    let l_done = c.here()
+    let _ = c.emit(Op.Rot3)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
+    let fi = c.fns.len() - 1
+    c.fns[fi].code[jcall.to_u64()] = Op.YieldStarCall { ret: l_ret, nothrow: l_nothrow }
+    c.fns[fi].code[jcheck.to_u64()] = Op.YieldStarCheck { done: l_done, ret: l_ret, is_async: is_ag }
+}
+
+/// [iter next] -> []: AsyncIteratorClose for a normal completion.
+pub fn Compiler.emit_async_iter_close(mut c: Compiler) {
+    let j = c.emit(Op.AsyncIterCloseCall(0))
+    c.emit_await()
+    let _ = c.emit(Op.RequireObject)
+    let _ = c.emit(Op.Pop)
+    let h = c.here()
+    c.gpatch(j, h)
+}
+
+pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
+    let opened = c.open_for_scope(left)
+    c.compile_expr(right)?
+    if opened { c.close_for_scope() }
+    let _ = c.emit(Op.GetAsyncIter)
+    let fi = c.f()
+    c.fns[fi].ctl.push(Ctl.AsyncIter)
+    let bi = c.push_breakable(labels, true)
+    let top = c.here()
+    let _ = c.emit(Op.AsyncIterNext)
+    c.emit_await()
+    let jdone = c.emit(Op.AsyncIterStep(0))
+    let jtry = c.emit(Op.TryStart(0))
+    c.fns[fi].ctl.push(Ctl.Try)
+    let opened2 = c.open_for_scope(left)
+    c.compile_for_binding(left)?
+    c.compile_stmt(body)?
+    if opened2 { c.close_for_scope() }
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    let _ = c.emit(Op.TryEnd)
+    c.patch_continues(bi, c.here())
+    let _ = c.emit(Op.Jmp(top))
+    // throw: [iter next exc] -> close (errors ignored), rethrow
+    let h = c.here()
+    c.gpatch(jtry, h)
+    let _ = c.emit(Op.Rot3)
+    let jq = c.emit(Op.AsyncIterCloseQuietCall(0))
+    let jt2 = c.emit(Op.TryStart(0))
+    c.emit_await()
+    let _ = c.emit(Op.TryEnd)
+    let _ = c.emit(Op.Pop)
+    let jskip = c.emit(Op.Jmp(0))
+    let h2 = c.here()
+    c.gpatch(jt2, h2)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
+    let h3 = c.here()
+    c.gpatch(jq, h3)
+    c.gpatch(jskip, h3)
+    let _ = c.emit(Op.Throw)
+    // break: [iter next]
+    let brk = c.here()
+    c.emit_async_iter_close()
+    let jend = c.emit(Op.Jmp(0))
+    c.pop_breakable(bi, brk)
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    let h4 = c.here()
+    c.gpatch(jdone, h4)
+    c.gpatch(jend, h4)
+}
+
+// ---------------------------------------------------------------- closures
+
+pub fn Vm.is_async_fn_closure(vm: Vm, fo: u32) -> bool {
+    let Kind.Closure { proto, .. } = vm.objs[fo.to_u64()].kind else { return false }
+    let p = proto.to_u64()
+    vm.protos[p].is_async && !vm.protos[p].is_generator
+}
+
+/// [[Prototype]] of a new closure for proto `p`.
+pub fn Vm.closure_proto_for(vm: Vm, p: u32) -> Value {
+    let pi = p.to_u64()
+    let a = vm.protos[pi].is_async
+    let g = vm.protos[pi].is_generator
+    let slot = if a && g { I_ASYNC_GENERATOR_FUNCTION_PROTO } else if g { I_GENERATOR_FUNCTION_PROTO } else if a { I_ASYNC_FUNCTION_PROTO } else { I_FUNCTION_PROTO }
+    let v = vm.proto_of(slot)
+    if v is .Null { vm.proto_of(I_FUNCTION_PROTO) } else { v }
+}
+
+/// Generator functions get a fresh `prototype` inheriting from %GeneratorPrototype%.
+pub fn Vm.add_generator_prototype(mut vm: Vm, o: u32, p: u32) {
+    let slot = if vm.protos[p.to_u64()].is_async { I_ASYNC_GENERATOR_PROTO } else { I_GENERATOR_PROTO }
+    let pv = vm.proto_of(slot)
+    let po = vm.alloc(Kind.Ordinary, pv, CLASS_OBJECT)
+    vm.push_prop(o, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(po), setter: .Undef, flags: F_WRITABLE })
+}
+
+// ---------------------------------------------------------------- coroutine state
+
+pub fn empty_frame() -> Frame {
+    Frame { func: .Undef, proto: 0, pc: 0, env: NONE, this_val: .Undef, new_target: .Undef,
+        base: 0, argc: 0, locals: 0, construct: false, entry: false, args_obj: .Undef, gen: .Undef }
+}
+
+pub fn Vm.new_gen_obj(mut vm: Vm, kind: u8, proto: Value, data: Value) -> u32 {
+    vm.alloc(Kind.Generator { state: GS_START, kind, susp: 0, frame: empty_frame(), stack: [], handlers: [], sent: .Undef, data, queue: [] }, proto, CLASS_OBJECT)
+}
+
+/// The generator kind of `v` (NONE-ish 255 when not a coroutine object).
+pub fn Vm.gen_kind(vm: Vm, v: Value) -> u8 {
+    let .Obj(o) = v else { return 255 }
+    match vm.objs[o.to_u64()].kind {
+        .Generator { kind, .. } => kind,
+        _ => 255,
+    }
+}
+
+pub fn Vm.gen_state(vm: Vm, g: u32) -> u8 {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { state, .. } => state,
+        _ => GS_DONE,
+    }
+}
+
+pub fn Vm.gen_susp(vm: Vm, g: u32) -> u8 {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { susp, .. } => susp,
+        _ => 0,
+    }
+}
+
+pub fn Vm.gen_sent(vm: Vm, g: u32) -> Value {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { sent, .. } => sent,
+        _ => .Undef,
+    }
+}
+
+pub fn Vm.gen_data(vm: Vm, g: u32) -> Value {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { data, .. } => data,
+        _ => .Undef,
+    }
+}
+
+pub fn Vm.set_gen_state(mut vm: Vm, g: u32, s: u8) {
+    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
+            let _ = state
+            vm.objs[g.to_u64()].kind = Kind.Generator { state: s, kind, susp, frame, stack, handlers, sent, data, queue }
+        },
+        other => { vm.objs[g.to_u64()].kind = other },
+    }
+}
+
+pub fn Vm.gen_queue_push(mut vm: Vm, g: u32, t: u8, v: Value, p: Value) {
+    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
+            let q = queue
+            q.push(.Num(t.to_f64()))
+            q.push(v)
+            q.push(p)
+            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue: q }
+        },
+        other => { vm.objs[g.to_u64()].kind = other },
+    }
+}
+
+pub fn Vm.gen_queue_len(vm: Vm, g: u32) -> u64 {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { queue, .. } => queue.len() / 3,
+        _ => 0,
+    }
+}
+
+/// First queued request: (type, value, promise).
+pub fn Vm.gen_queue_front(vm: Vm, g: u32) -> (u8, Value, Value) {
+    match vm.objs[g.to_u64()].kind {
+        .Generator { queue, .. } => {
+            if queue.len() < 3 { return (0, .Undef, .Undef) }
+            let t = match queue[0] { .Num(x) => x.to_u64().to_u8(), _ => 0 }
+            (t, queue[1], queue[2])
+        },
+        _ => (0, .Undef, .Undef),
+    }
+}
+
+pub fn Vm.gen_queue_shift(mut vm: Vm, g: u32) {
+    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } => {
+            let q = if queue.len() >= 3 { queue.slice(3, queue.len()) } else { queue }
+            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue: q }
+        },
+        other => { vm.objs[g.to_u64()].kind = other },
+    }
+}
+
+/// GenStart: creates the generator object for the current frame and suspends it (start state).
+pub fn Vm.gen_start(mut vm: Vm, fi: u64) -> Value needs { Io } fails { Throw } {
+    let func = vm.frames[fi].func
+    let pi = vm.frames[fi].proto.to_u64()
+    let is_async = vm.protos[pi].is_async
+    let fallback = if is_async { I_ASYNC_GENERATOR_PROTO } else { I_GENERATOR_PROTO }
+    let proto = vm.get_prototype_from_ctor(func, fallback)?
+    let g = vm.new_gen_obj(if is_async { GK_ASYNC_GEN } else { GK_GEN }, proto, .Undef)
+    vm.frames[fi].gen = .Obj(g)
+    vm.gen_suspend(fi, .Undef, 0)
+    vm.set_gen_state(g, GS_START)
+    .Obj(g)
+}
+
+/// Detaches frame `fi` (the top frame) into its generator object, handing out `v`.
+pub fn Vm.gen_suspend(mut vm: Vm, fi: u64, v: Value, susp: u8) {
+    let g = vm.frames[fi].gen.obj_id()
+    let start = vm.frames[fi].base.to_u64() - 2
+    let s32 = start.to_u32()
+    let seg = vm.stack.slice(start, vm.stack.len())
+    let k = vm.handlers.len()
+    while k > 0 && vm.handlers[k - 1].frame.to_u64() >= fi { k -= 1 }
+    let hs: Vec<Handler> = []
+    for j in k..vm.handlers.len() {
+        let h = vm.handlers[j]
+        hs.push(Handler { frame: 0, pc: h.pc, sp: h.sp - s32, env: h.env })
+    }
+    vm.handlers.truncate(k)
+    let fr = Frame {
+        func: vm.frames[fi].func, proto: vm.frames[fi].proto, pc: vm.frames[fi].pc, env: vm.frames[fi].env,
+        this_val: vm.frames[fi].this_val, new_target: vm.frames[fi].new_target,
+        base: vm.frames[fi].base - s32, argc: vm.frames[fi].argc, locals: vm.frames[fi].locals - s32,
+        construct: false, entry: true, args_obj: vm.frames[fi].args_obj, gen: vm.frames[fi].gen,
+    }
+    vm.frames.truncate(fi)
+    vm.stack.truncate(start)
+    let old = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
+    match move old {
+        .Generator { state, kind, data, queue, .. } => {
+            vm.objs[g.to_u64()].kind = Kind.Generator { state, kind, susp, frame: fr, stack: seg, handlers: hs, sent: v, data, queue }
+        },
+        other => { vm.objs[g.to_u64()].kind = other },
+    }
+}
+
+/// Reattaches generator `g`'s frame and runs it with completion (mode, v) until it suspends
+/// (returns Empty), returns (its value) or throws.
+pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io } fails { Throw } {
+    if vm.depth > 400 { fail vm.throw_range("Maximum call stack size exceeded") }
+    let k = std.mem.replace(mut vm.objs[g.to_u64()].kind, Kind.Ordinary)
+    let Kind.Generator { state, kind, susp, frame, stack, handlers, sent, data, queue } = move k else {
+        fail vm.throw_type("not a generator")
+    }
+    let _ = state
+    let _ = susp
+    let _ = sent
+    let start = vm.stack.len()
+    let s32 = start.to_u32()
+    for x in stack { vm.stack.push(x) }
+    let fi = vm.frames.len()
+    for h in handlers { vm.handlers.push(Handler { frame: fi.to_u32(), pc: h.pc, sp: h.sp + s32, env: h.env }) }
+    vm.frames.push(Frame {
+        func: frame.func, proto: frame.proto, pc: frame.pc, env: frame.env, this_val: frame.this_val,
+        new_target: frame.new_target, base: frame.base + s32, argc: frame.argc, locals: frame.locals + s32,
+        construct: false, entry: true, args_obj: frame.args_obj, gen: frame.gen,
+    })
+    vm.objs[g.to_u64()].kind = Kind.Generator { state: GS_EXEC, kind, susp: 0, frame: empty_frame(), stack: [], handlers: [], sent: .Undef, data, queue }
+    vm.stack.push(v)
+    vm.stack.push(.Num(mode.to_f64()))
+    vm.depth += 1
+    let r = try vm.run(fi)
+    vm.depth -= 1
+    vm.stack.truncate(start)
+    match r {
+        .Ok(x) => {
+            if !(x is .Empty) { vm.set_gen_state(g, GS_DONE) }
+            x
+        },
+        .Err(_) => {
+            vm.set_gen_state(g, GS_DONE)
+            fail Throw {}
+        },
+    }
+}
+
+// ---------------------------------------------------------------- yield* / for-await helpers
+
+pub fn Vm.op_yield_star_call(mut vm: Vm, fi: u64, ret: u32, nothrow: u32) needs { Io } fails { Throw } {
+    let mode_v = vm.stack.pop() ?? .Undef
+    let recv = vm.stack.pop() ?? .Undef
+    let n = vm.stack.len()
+    let it = vm.stack[n - 2]
+    let next = vm.stack[n - 1]
+    let mode = match mode_v { .Num(x) => x, _ => 0.0 }
+    if mode == 0.0 {
+        let r = vm.call(next, it, [recv])?
+        vm.stack.push(mode_v)
+        vm.stack.push(r)
+        return
+    }
+    if mode == 1.0 {
+        let m = vm.get_method(it, .Atom(A_THROW))?
+        if m is .Undef { vm.frames[fi].pc = nothrow; return }
+        let r = vm.call(m, it, [recv])?
+        vm.stack.push(mode_v)
+        vm.stack.push(r)
+        return
+    }
+    let m = vm.get_method(it, .Atom(A_RETURN))?
+    if m is .Undef {
+        vm.stack.push(recv)
+        vm.frames[fi].pc = ret
+        return
+    }
+    let r = vm.call(m, it, [recv])?
+    vm.stack.push(mode_v)
+    vm.stack.push(r)
+}
+
+pub fn Vm.op_yield_star_check(mut vm: Vm, fi: u64, done: u32, ret: u32, is_async: bool) needs { Io } fails { Throw } {
+    let r = vm.stack.pop() ?? .Undef
+    let mode_v = vm.stack.pop() ?? .Undef
+    let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
+    let d = vm.get(ro, .Atom(A_DONE))?
+    if vm.to_boolean(d) {
+        let v = vm.get(ro, .Atom(A_VALUE))?
+        vm.stack.push(v)
+        let is_ret = if mode_v is .Num(x) { x == 2.0 } else { false }
+        vm.frames[fi].pc = if is_ret { ret } else { done }
+        return
+    }
+    if is_async {
+        let v = vm.get(ro, .Atom(A_VALUE))?
+        vm.stack.push(v)
+    } else {
+        vm.stack.push(r)
+    }
+}
+
+pub fn Vm.op_async_iter_close_call(mut vm: Vm, fi: u64, t: u32, quiet: bool) needs { Io } fails { Throw } {
+    let _ = vm.stack.pop() ?? .Undef
+    let it = vm.stack.pop() ?? .Undef
+    if quiet {
+        let saved = vm.exc
+        let res = try {
+            let m = vm.get_method(it, .Atom(A_RETURN))?
+            if m is .Undef { Value.Empty } else { vm.call(m, it, [])? }
+        }
+        match res {
+            .Ok(v) => { if v is .Empty { vm.frames[fi].pc = t } else { vm.stack.push(v) } },
+            .Err(_) => { vm.exc = saved; vm.frames[fi].pc = t },
+        }
+        return
+    }
+    let m = vm.get_method(it, .Atom(A_RETURN))?
+    if m is .Undef { vm.frames[fi].pc = t; return }
+    let r = vm.call(m, it, [])?
+    vm.stack.push(r)
+}
+
+pub fn Vm.op_async_iter_step(mut vm: Vm, fi: u64, t: u32) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let r = vm.stack[n - 1]
+    let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
+    let d = vm.get(ro, .Atom(A_DONE))?
+    if vm.to_boolean(d) {
+        vm.stack.truncate(n - 3)
+        vm.frames[fi].pc = t
+        return
+    }
+    let v = vm.get(ro, .Atom(A_VALUE))?
+    vm.stack[n - 1] = v
+}
+
+/// GetIterator(obj, async)
+pub fn Vm.get_async_iterator(mut vm: Vm, o: Value) -> (Value, Value) needs { Io } fails { Throw } {
+    let m = vm.get_method(o, .Sym(SYM_ASYNC_ITERATOR))?
+    if m is .Undef {
+        let sm = vm.get_method(o, .Sym(SYM_ITERATOR))?
+        if sm is .Undef { fail vm.throw_type("${vm.describe(o)} is not async iterable") }
+        let it = vm.call(sm, o, [])?
+        if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.iterator method is not an object") }
+        vm.handles.push(it)
+        let next = vm.get_v(it, .Atom(A_NEXT))?
+        let a = vm.create_async_from_sync(it, next)
+        vm.handles.push(.Obj(a))
+        let anext = vm.get(a, .Atom(A_NEXT))?
+        return (.Obj(a), anext)
+    }
+    let it = vm.call(m, o, [])?
+    if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.asyncIterator method is not an object") }
+    let next = vm.get_v(it, .Atom(A_NEXT))?
+    (it, next)
+}
+
+pub fn Vm.create_async_from_sync(mut vm: Vm, it: Value, next: Value) -> u32 {
+    let p = vm.proto_of(I_ASYNC_FROM_SYNC_ITER_PROTO)
+    let a = vm.new_gen_obj(GK_ASYNC_FROM_SYNC, p, it)
+    let k = std.mem.replace(mut vm.objs[a.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Generator { state, kind, susp, frame, stack, handlers, data, queue, .. } => {
+            vm.objs[a.to_u64()].kind = Kind.Generator { state, kind, susp, frame, stack, handlers, sent: next, data, queue }
+        },
+        other => { vm.objs[a.to_u64()].kind = other },
+    }
+    a
+}
+
+// ---------------------------------------------------------------- async functions
+
+/// [[Call]] of an async function: runs the body until its first await and returns its promise.
+pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let p = vm.new_promise()
+    vm.handles.push(.Obj(p))
+    let g = vm.new_gen_obj(GK_ASYNC, .Null, .Obj(p))
+    vm.handles.push(.Obj(g))
+    let entry = vm.frames.len()
+    vm.push_frame(fo, base, argc, false, .Undef, true)?
+    vm.frames[entry].gen = .Obj(g)
+    vm.set_gen_state(g, GS_EXEC)
+    vm.depth += 1
+    let r = try vm.run(entry)
+    vm.depth -= 1
+    vm.coroutine_continue(g, r)
+    .Obj(p)
+}
+
+/// Handles the outcome of running coroutine `g` (async function or async generator).
+pub fn Vm.coroutine_continue(mut vm: Vm, g: u32, first: Result<Value, Throw>) needs { Io } {
+    let gk = vm.gen_kind(.Obj(g))
+    let r = first
+    loop {
+        match r {
+            .Ok(v) => {
+                if v is .Empty {
+                    let susp = vm.gen_susp(g)
+                    let sent = vm.gen_sent(g)
+                    if susp == SUSP_AWAIT {
+                        let sub = try vm.await_subscribe(g, sent)
+                        if sub is .Ok(_) { return }
+                        let ex = vm.exc
+                        r = try vm.gen_resume(g, 1, ex)
+                        continue
+                    }
+                    // async generator yield
+                    vm.ag_complete_step(g, false, sent, false)
+                    if vm.gen_queue_len(g) > 0 {
+                        let (t, qv, _) = vm.gen_queue_front(g)
+                        r = try vm.gen_resume(g, t, qv)
+                        continue
+                    }
+                    vm.set_gen_state(g, GS_YIELD)
+                    return
+                }
+                if gk == GK_ASYNC {
+                    let p = vm.gen_data(g).obj_id()
+                    vm.resolve_promise(p, v)
+                } else {
+                    vm.set_gen_state(g, GS_DONE)
+                    vm.ag_complete_step(g, false, v, true)
+                    vm.ag_drain_queue(g)
+                }
+                return
+            },
+            .Err(_) => {
+                let ex = vm.exc
+                if gk == GK_ASYNC {
+                    let p = vm.gen_data(g).obj_id()
+                    vm.reject_promise(p, ex)
+                } else {
+                    vm.set_gen_state(g, GS_DONE)
+                    vm.ag_complete_step(g, true, ex, true)
+                    vm.ag_drain_queue(g)
+                }
+                return
+            },
+        }
+    }
+}
+
+/// Await(v) for coroutine `g`: subscribes its resumption to PromiseResolve(%Promise%, v).
+pub fn Vm.await_subscribe(mut vm: Vm, g: u32, v: Value) needs { Io } fails { Throw } {
+    let pc = vm.proto_of(I_PROMISE)
+    let p = vm.promise_resolve(pc, v)?
+    vm.handles.push(p)
+    let onf = vm.native_closure(N_GENERATOR + 50, 1, .Obj(g))
+    vm.handles.push(.Obj(onf))
+    let onr = vm.native_closure(N_GENERATOR + 51, 1, .Obj(g))
+    vm.handles.push(.Obj(onr))
+    let _ = vm.perform_then(p.obj_id(), .Obj(onf), .Obj(onr), .Undef, .Undef, .Undef)
+    vm.handles.truncate(vm.handles.len() - 3)
+}
+
+// ---------------------------------------------------------------- async generators
+
+/// AsyncGeneratorCompleteStep: settles the first queued request.
+pub fn Vm.ag_complete_step(mut vm: Vm, g: u32, is_throw: bool, v: Value, done: bool) needs { Io } {
+    if vm.gen_queue_len(g) == 0 { return }
+    let (_, _, p) = vm.gen_queue_front(g)
+    vm.gen_queue_shift(g)
+    let .Obj(po) = p else { return }
+    if is_throw {
+        vm.reject_promise(po, v)
+    } else {
+        vm.handles.push(p)
+        let ir = vm.iter_result(v, done)
+        vm.resolve_promise(po, ir)
+        vm.handles.truncate(vm.handles.len() - 1)
+    }
+}
+
+pub fn Vm.ag_drain_queue(mut vm: Vm, g: u32) needs { Io } {
+    loop {
+        if vm.gen_queue_len(g) == 0 { return }
+        let (t, v, _) = vm.gen_queue_front(g)
+        if t == 2 {
+            vm.set_gen_state(g, GS_AWAIT_RETURN)
+            vm.ag_await_return(g)
+            return
+        }
+        let is_throw = t == 1
+        vm.ag_complete_step(g, is_throw, if is_throw { v } else { Value.Undef }, true)
+    }
+}
+
+pub fn Vm.ag_await_return(mut vm: Vm, g: u32) needs { Io } {
+    let (_, v, _) = vm.gen_queue_front(g)
+    let pc = vm.proto_of(I_PROMISE)
+    let r = try vm.promise_resolve(pc, v)
+    let .Ok(p) = r else {
+        let ex = vm.exc
+        vm.set_gen_state(g, GS_DONE)
+        vm.ag_complete_step(g, true, ex, true)
+        vm.ag_drain_queue(g)
+        return
+    }
+    vm.handles.push(p)
+    let onf = vm.native_closure(N_GENERATOR + 52, 1, .Obj(g))
+    vm.handles.push(.Obj(onf))
+    let onr = vm.native_closure(N_GENERATOR + 53, 1, .Obj(g))
+    vm.handles.push(.Obj(onr))
+    let _ = vm.perform_then(p.obj_id(), .Obj(onf), .Obj(onr), .Undef, .Undef, .Undef)
+    vm.handles.truncate(vm.handles.len() - 3)
+}
+
+pub fn Vm.ag_resume(mut vm: Vm, g: u32, mode: u8, v: Value) needs { Io } {
+    let r = try vm.gen_resume(g, mode, v)
+    vm.coroutine_continue(g, r)
+}
+
+/// AsyncGenerator.prototype.next/return/throw (mode 0/2/1).
+pub fn Vm.async_generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) -> Value needs { Io } {
+    let p = vm.new_promise()
+    vm.handles.push(.Obj(p))
+    if vm.gen_kind(this) != GK_ASYNC_GEN {
+        let e = vm.make_error(I_TYPE_ERROR_PROTO, "AsyncGenerator method called on incompatible receiver")
+        vm.reject_promise(p, e)
+        return .Obj(p)
+    }
+    let g = this.obj_id()
+    let state = vm.gen_state(g)
+    if mode == 0 {
+        if state == GS_DONE {
+            let ir = vm.iter_result(.Undef, true)
+            vm.resolve_promise(p, ir)
+            return .Obj(p)
+        }
+        vm.gen_queue_push(g, 0, v, .Obj(p))
+        if state == GS_START || state == GS_YIELD { vm.ag_resume(g, 0, v) }
+        return .Obj(p)
+    }
+    if mode == 2 {
+        vm.gen_queue_push(g, 2, v, .Obj(p))
+        if state == GS_START || state == GS_DONE {
+            vm.set_gen_state(g, GS_AWAIT_RETURN)
+            vm.ag_await_return(g)
+        } else if state == GS_YIELD {
+            vm.ag_resume(g, 2, v)
+        }
+        return .Obj(p)
+    }
+    let st = state
+    if st == GS_START { vm.set_gen_state(g, GS_DONE); st = GS_DONE }
+    if st == GS_DONE {
+        vm.reject_promise(p, v)
+        return .Obj(p)
+    }
+    vm.gen_queue_push(g, 1, v, .Obj(p))
+    if st == GS_YIELD { vm.ag_resume(g, 1, v) }
+    .Obj(p)
+}
+
+// ---------------------------------------------------------------- sync generators
+
+/// %GeneratorPrototype%.next/return/throw (mode 0/2/1).
+pub fn Vm.generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) -> Value needs { Io } fails { Throw } {
+    if vm.gen_kind(this) != GK_GEN { fail vm.throw_type("Generator method called on incompatible receiver ${vm.describe(this)}") }
+    let g = this.obj_id()
+    let state = vm.gen_state(g)
+    if state == GS_EXEC { fail vm.throw_type("Generator is already running") }
+    if state == GS_START && mode != 0 {
+        vm.set_gen_state(g, GS_DONE)
+        state = GS_DONE
+    }
+    if state == GS_DONE {
+        if mode == 1 { fail vm.throw_value(v) }
+        return vm.iter_result(if mode == 2 { v } else { Value.Undef }, true)
+    }
+    let r = vm.gen_resume(g, mode, v)?
+    if r is .Empty {
+        let susp = vm.gen_susp(g)
+        let sent = vm.gen_sent(g)
+        vm.set_gen_state(g, GS_YIELD)
+        if susp == SUSP_YIELD_RAW { return sent }
+        return vm.iter_result(sent, false)
+    }
+    vm.iter_result(r, true)
+}
+
+// ---------------------------------------------------------------- async-from-sync iterator
+
+priv fn Vm.afs_continuation(mut vm: Vm, result: Value, p: u32, it: Value, close_on_rej: bool) needs { Io } {
+    let r = try {
+        let .Obj(ro) = result else { fail vm.throw_type("Iterator result ${vm.describe(result)} is not an object") }
+        let dv = vm.get(ro, .Atom(A_DONE))?
+        let done = vm.to_boolean(dv)
+        let value = vm.get(ro, .Atom(A_VALUE))?
+        (done, value)
+    }
+    let .Ok((done, value)) = r else { let ex = vm.exc; vm.reject_promise(p, ex); return }
+    let pc = vm.proto_of(I_PROMISE)
+    let w = try vm.promise_resolve(pc, value)
+    let .Ok(wrapper) = w else {
+        let ex = vm.exc
+        if !done && close_on_rej {
+            let _ = try vm.iter_close(it)
+        }
+        vm.reject_promise(p, ex)
+        return
+    }
+    vm.handles.push(wrapper)
+    let onf = vm.native_closure(N_GENERATOR + 54, 1, .Bool(done))
+    vm.handles.push(.Obj(onf))
+    let onr: Value = if done || !close_on_rej { .Undef } else { .Obj(vm.native_closure(N_GENERATOR + 55, 1, it)) }
+    vm.handles.push(onr)
+    let _ = vm.perform_then(wrapper.obj_id(), .Obj(onf), onr, .Obj(p), .Undef, .Undef)
+    vm.handles.truncate(vm.handles.len() - 3)
+}
+
+/// %AsyncFromSyncIteratorPrototype%.next/return/throw (mode 0/2/1).
+pub fn Vm.afs_method(mut vm: Vm, this: Value, mode: u8, v: Value, has_v: bool) -> Value needs { Io } {
+    let p = vm.new_promise()
+    vm.handles.push(.Obj(p))
+    if vm.gen_kind(this) != GK_ASYNC_FROM_SYNC {
+        let e = vm.make_error(I_TYPE_ERROR_PROTO, "not an async-from-sync iterator")
+        vm.reject_promise(p, e)
+        return .Obj(p)
+    }
+    let o = this.obj_id()
+    let it = vm.gen_data(o)
+    let next = vm.gen_sent(o)
+    if mode == 0 {
+        let r = try {
+            let res = if has_v { vm.call(next, it, [v])? } else { vm.call(next, it, [])? }
+            if !(res is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(res)} is not an object") }
+            res
+        }
+        match r {
+            .Ok(res) => vm.afs_continuation(res, p, it, true),
+            .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
+        }
+        return .Obj(p)
+    }
+    let key = if mode == 2 { A_RETURN } else { A_THROW }
+    let mr = try vm.get_method(it, .Atom(key))
+    let .Ok(m) = mr else { let ex = vm.exc; vm.reject_promise(p, ex); return .Obj(p) }
+    if m is .Undef {
+        if mode == 2 {
+            let ir = vm.iter_result(v, true)
+            vm.resolve_promise(p, ir)
+            return .Obj(p)
+        }
+        let cr = try vm.iter_close(it)
+        if cr is .Err(_) { let ex = vm.exc; vm.reject_promise(p, ex); return .Obj(p) }
+        let e = vm.make_error(I_TYPE_ERROR_PROTO, "The iterator does not provide a 'throw' method")
+        vm.reject_promise(p, e)
+        return .Obj(p)
+    }
+    let r = try {
+        let res = if has_v { vm.call(m, it, [v])? } else { vm.call(m, it, [])? }
+        if !(res is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(res)} is not an object") }
+        res
+    }
+    match r {
+        .Ok(res) => vm.afs_continuation(res, p, it, mode == 1),
+        .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
+    }
+    .Obj(p)
+}
+
+// ---------------------------------------------------------------- natives
+
+pub fn Vm.native_closure(mut vm: Vm, id: u32, length: u32, data: Value) -> u32 {
+    let f = vm.native_fn("", length, id, false)
+    vm.objs[f.to_u64()].kind = Kind.Native { id, ctor: false, data }
+    f
+}
+
+pub fn Vm.native_data(vm: Vm, f: u32) -> Value {
+    match vm.objs[f.to_u64()].kind {
+        .Native { data, .. } => data,
+        _ => .Undef,
+    }
+}
+
+pub fn Vm.native_generator(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    match id - N_GENERATOR {
+        0 => vm.generator_method(this, 0, a0)?,
+        1 => vm.generator_method(this, 2, a0)?,
+        2 => vm.generator_method(this, 1, a0)?,
+        10 => vm.async_generator_method(this, 0, a0),
+        11 => vm.async_generator_method(this, 2, a0),
+        12 => vm.async_generator_method(this, 1, a0),
+        20 => vm.afs_method(this, 0, a0, argc > 0),
+        21 => vm.afs_method(this, 2, a0, argc > 0),
+        22 => vm.afs_method(this, 1, a0, argc > 0),
+        30 => vm.dynamic_coroutine_fn("function*", base, argc, nt, f, I_GENERATOR_FUNCTION_PROTO)?,
+        31 => vm.dynamic_coroutine_fn("async function*", base, argc, nt, f, I_ASYNC_GENERATOR_FUNCTION_PROTO)?,
+        32 => vm.dynamic_coroutine_fn("async function", base, argc, nt, f, I_ASYNC_FUNCTION_PROTO)?,
+        40 => this,
+        50 | 51 => {
+            let g = vm.native_data(f).obj_id()
+            let mode: u8 = if id - N_GENERATOR == 50 { 0 } else { 1 }
+            let r = try vm.gen_resume(g, mode, a0)
+            vm.coroutine_continue(g, r)
+            .Undef
+        },
+        52 | 53 => {
+            let g = vm.native_data(f).obj_id()
+            vm.set_gen_state(g, GS_DONE)
+            vm.ag_complete_step(g, id - N_GENERATOR == 53, a0, true)
+            vm.ag_drain_queue(g)
+            .Undef
+        },
+        54 => {
+            let d = vm.native_data(f)
+            vm.iter_result(a0, d is .Bool(true))
+        },
+        55 => {
+            let it = vm.native_data(f)
+            let _ = try vm.iter_close(it)
+            fail vm.throw_value(a0)
+        },
+        _ => fail vm.throw_type("unknown generator native"),
+    }
+}
+
+/// GeneratorFunction / AsyncGeneratorFunction / AsyncFunction constructors.
+priv fn Vm.dynamic_coroutine_fn(mut vm: Vm, prefix: str, base: u64, argc: u64, nt: Value, f: u32, slot: u64) -> Value needs { Io } fails { Throw } {
+    let params: Vec<u16> = []
+    let body: Vec<u16> = []
+    for i in 0..argc {
+        let s = vm.to_string(vm.arg(base, argc, i))?
+        if i + 1 == argc {
+            body = vm.units(s)
+        } else {
+            if i > 0 { params.push(44) }
+            for c in vm.strs[s.to_u64()].units { params.push(c) }
+        }
+    }
+    let src: Vec<u16> = utf16_of("($prefix anonymous(")
+    for c in params { src.push(c) }
+    for c in utf16_of("\n) {\n") { src.push(c) }
+    for c in body { src.push(c) }
+    for c in utf16_of("\n})") { src.push(c) }
+    let text = utf8_of(src.view_of())
+    let bytes = std.bytes.of_str(text)
+    let ast = try { parse_program(move bytes, false, false)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: std.bytes.of_str(text), name: "anonymous" })
+    let p = try { compile_script(mut vm, move ast, script)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let r = vm.run_proto_value(p)?
+    if nt is .Obj(nto) {
+        if nto != f {
+            if r is .Obj(ro) {
+                vm.handles.push(r)
+                let pr = vm.get_prototype_from_ctor(nt, slot)?
+                vm.objs[ro.to_u64()].proto = pr
+            }
+        }
+    }
+    r
+}
+
+// ---------------------------------------------------------------- realm setup
+
+priv fn Vm.make_fn_ctor(mut vm: Vm, name: str, id: u32, fn_proto: u32) -> u32 {
+    let c = vm.native_fn(name, 1, id, true)
+    let fctor = vm.intr[I_FUNCTION]
+    if fctor != NONE { vm.objs[c.to_u64()].proto = .Obj(fctor) }
+    vm.put(c, .Atom(A_PROTOTYPE), .Obj(fn_proto), 0)
+    vm.put(fn_proto, .Atom(A_CONSTRUCTOR), .Obj(c), F_CONFIGURABLE)
+    c
+}
+
+pub fn Vm.install_generator(mut vm: Vm) {
+    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let ip = vm.proto_of(I_ITERATOR_PROTO)
+    // %GeneratorPrototype% and %GeneratorFunction.prototype%
+    let gp = vm.alloc(Kind.Ordinary, ip, CLASS_OBJECT)
+    vm.intr[I_GENERATOR_PROTO] = gp
+    let _ = vm.def_method(gp, "next", 1, N_GENERATOR + 0)
+    let _ = vm.def_method(gp, "return", 1, N_GENERATOR + 1)
+    let _ = vm.def_method(gp, "throw", 1, N_GENERATOR + 2)
+    vm.put(gp, .Sym(SYM_TO_STRING_TAG), vm.str_value("Generator"), F_CONFIGURABLE)
+    let gfp = vm.alloc(Kind.Ordinary, fp, CLASS_OBJECT)
+    vm.intr[I_GENERATOR_FUNCTION_PROTO] = gfp
+    vm.put(gfp, .Atom(A_PROTOTYPE), .Obj(gp), F_CONFIGURABLE)
+    vm.put(gp, .Atom(A_CONSTRUCTOR), .Obj(gfp), F_CONFIGURABLE)
+    vm.put(gfp, .Sym(SYM_TO_STRING_TAG), vm.str_value("GeneratorFunction"), F_CONFIGURABLE)
+    let _ = vm.make_fn_ctor("GeneratorFunction", N_GENERATOR + 30, gfp)
+    // %AsyncIteratorPrototype%
+    let op = vm.proto_of(I_OBJECT_PROTO)
+    let aip = vm.alloc(Kind.Ordinary, op, CLASS_OBJECT)
+    vm.intr[I_ASYNC_ITERATOR_PROTO] = aip
+    let _ = vm.def_sym_method(aip, SYM_ASYNC_ITERATOR, "[Symbol.asyncIterator]", 0, N_GENERATOR + 40)
+    // %AsyncGeneratorPrototype% and %AsyncGeneratorFunction.prototype%
+    let agp = vm.alloc(Kind.Ordinary, .Obj(aip), CLASS_OBJECT)
+    vm.intr[I_ASYNC_GENERATOR_PROTO] = agp
+    let _ = vm.def_method(agp, "next", 1, N_GENERATOR + 10)
+    let _ = vm.def_method(agp, "return", 1, N_GENERATOR + 11)
+    let _ = vm.def_method(agp, "throw", 1, N_GENERATOR + 12)
+    vm.put(agp, .Sym(SYM_TO_STRING_TAG), vm.str_value("AsyncGenerator"), F_CONFIGURABLE)
+    let agfp = vm.alloc(Kind.Ordinary, fp, CLASS_OBJECT)
+    vm.intr[I_ASYNC_GENERATOR_FUNCTION_PROTO] = agfp
+    vm.put(agfp, .Atom(A_PROTOTYPE), .Obj(agp), F_CONFIGURABLE)
+    vm.put(agp, .Atom(A_CONSTRUCTOR), .Obj(agfp), F_CONFIGURABLE)
+    vm.put(agfp, .Sym(SYM_TO_STRING_TAG), vm.str_value("AsyncGeneratorFunction"), F_CONFIGURABLE)
+    let _ = vm.make_fn_ctor("AsyncGeneratorFunction", N_GENERATOR + 31, agfp)
+    // %AsyncFunction.prototype%
+    let afp = vm.alloc(Kind.Ordinary, fp, CLASS_OBJECT)
+    vm.intr[I_ASYNC_FUNCTION_PROTO] = afp
+    vm.put(afp, .Sym(SYM_TO_STRING_TAG), vm.str_value("AsyncFunction"), F_CONFIGURABLE)
+    let _ = vm.make_fn_ctor("AsyncFunction", N_GENERATOR + 32, afp)
+    // %AsyncFromSyncIteratorPrototype%
+    let afs = vm.alloc(Kind.Ordinary, .Obj(aip), CLASS_OBJECT)
+    while vm.intr.len() <= I_ASYNC_FROM_SYNC_ITER_PROTO { vm.intr.push(NONE) }
+    vm.intr[I_ASYNC_FROM_SYNC_ITER_PROTO] = afs
+    let _ = vm.def_method(afs, "next", 1, N_GENERATOR + 20)
+    let _ = vm.def_method(afs, "return", 1, N_GENERATOR + 21)
+    let _ = vm.def_method(afs, "throw", 1, N_GENERATOR + 22)
+}

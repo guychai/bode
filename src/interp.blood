@@ -38,6 +38,7 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
     if vm.depth > 400 { fail vm.throw_range("Maximum call stack size exceeded") }
     match vm.objs[fo.to_u64()].kind {
         .Closure { .. } => {
+            if vm.is_async_fn_closure(fo) { return vm.start_async_fn(fo, base, argc)? }
             let entry = vm.frames.len()
             vm.push_frame(fo, base, argc, construct, new_target, true)?
             vm.depth += 1
@@ -271,7 +272,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     let is_arrow = kind == FK_ARROW
     let this_val = if is_arrow { vm.frames[fi].this_val } else { Value.Undef }
     let nt = if is_arrow { vm.frames[fi].new_target } else { Value.Undef }
-    let fp = vm.proto_of(I_FUNCTION_PROTO)
+    let fp = vm.closure_proto_for(p)
     let env = vm.frames[fi].env
     let o = vm.alloc(Kind.Closure { proto: p, env, this_val, new_target: nt, home: .Undef, fields: .Undef, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
     let len = vm.protos[pi].length
@@ -283,6 +284,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
         vm.push_prop(proto_obj, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(o), setter: .Undef, flags: F_HIDDEN })
         vm.push_prop(o, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(proto_obj), setter: .Undef, flags: F_WRITABLE })
     }
+    if vm.protos[pi].is_generator { vm.add_generator_prototype(o, p) }
     o
 }
 
@@ -922,6 +924,46 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 vm.stack.push(r)
             },
             .Debugger => {},
+            // --- generators/async ---
+            .GenStart => {
+                let was_entry = vm.frames[fi].entry
+                let g = vm.gen_start(fi)?
+                if was_entry { return g }
+                vm.stack.push(g)
+            },
+            .Yield => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_YIELD); return .Empty },
+            .YieldRaw => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_YIELD_RAW); return .Empty },
+            .Await => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_AWAIT); return .Empty },
+            .ResumeMode(t) => {
+                let m = vm.pop()
+                if m is .Num(x) {
+                    if x == 0.0 { vm.frames[fi].pc = t }
+                    else if x == 1.0 { let v = vm.pop(); fail vm.throw_value(v) }
+                }
+            },
+            .TrimStack(n) => {
+                let v = vm.pop()
+                let target = vm.frames[fi].locals.to_u64() + vm.protos[pi].nlocals.to_u64() + n.to_u64()
+                if vm.stack.len() > target { vm.stack.truncate(target) }
+                vm.stack.push(v)
+            },
+            .YieldStarCall { ret, nothrow } => vm.op_yield_star_call(fi, ret, nothrow)?,
+            .YieldStarCheck { done, ret, is_async } => vm.op_yield_star_check(fi, done, ret, is_async)?,
+            .AsyncIterCloseCall(t) => vm.op_async_iter_close_call(fi, t, false)?,
+            .AsyncIterCloseQuietCall(t) => vm.op_async_iter_close_call(fi, t, true)?,
+            .AsyncIterNext => {
+                let n = vm.stack.len()
+                let r = vm.call(vm.stack[n - 1], vm.stack[n - 2], [])?
+                vm.stack.push(r)
+            },
+            .AsyncIterStep(t) => vm.op_async_iter_step(fi, t)?,
+            .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method"),
+            .GetAsyncIter => {
+                let o = vm.pop()
+                let (it, next) = vm.get_async_iterator(o)?
+                vm.stack.push(it)
+                vm.stack.push(next)
+            },
             _ => fail vm.throw_syntax("unsupported operation"),
         }
     }
@@ -932,7 +974,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
 priv fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) needs { Io } fails { Throw } {
     let f = vm.stack[base]
     if f is .Obj(fo) {
-        if vm.objs[fo.to_u64()].kind is .Closure { .. } {
+        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !vm.is_async_fn_closure(fo) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, construct, new_target, false)?
             return

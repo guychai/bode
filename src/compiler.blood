@@ -45,6 +45,8 @@ pub enum Ctl {
     Finally(u32),
     Stack(u32),
     Iter,
+    /// for-await iterator record [iter next] (closed with an awaited return()).
+    AsyncIter,
     Breakable { labels_start: u32, labels_len: u32, is_loop: bool, brk: u32, cont: u32 },
 }
 
@@ -654,10 +656,6 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     c.protos.push(placeholder_proto())
     c.new_fn(fi, idx)
     let f = c.ast.funcs[fi.to_u64()]
-    if f.is_generator || f.is_async {
-        // TODO: generators and async functions (suspendable frames).
-        let _ = c.emit(Op.ThrowTypeMsg(c.atom(KW_EMPTY)))
-    }
     c.push_scope(true)
     let fsi = c.scopes.len() - 1
     // Declarations: params, callee name, arguments, vars, top-level functions/lexicals.
@@ -747,6 +745,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
         }
     }
     c.hoist_functions(body_funcs)?
+    if f.is_generator { c.emit_gen_start() }
     if f.expr_body != NONE {
         c.compile_expr(f.expr_body)?
         let _ = c.emit(Op.Return)
@@ -824,7 +823,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
             c.emit_init_name(nm)
         },
         .Return(e) => {
-            if e == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(e)? }
+            if e == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(e)?; c.emit_async_gen_return_await() }
             c.emit_exit(Exit.Return)?
         },
         .If { cond, cons, alt } => {
@@ -874,8 +873,8 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         .For { init, cond, update, body } => c.compile_for(labels, init, cond, update, body)?,
         .ForIn { left, right, body } => c.compile_for_in(labels, left, right, body)?,
         .ForOf { left, right, body, is_await } => {
-            if is_await { fail c.err(s, "for await is not supported yet") }
-            c.compile_for_of(labels, left, right, body)?
+            if is_await { c.compile_for_await_of(labels, left, right, body)? }
+            else { c.compile_for_of(labels, left, right, body)? }
         },
         .Break(label) => {
             let ci = c.find_breakable(if label == NONE { NONE } else { c.atom(label) }, false)
@@ -1182,6 +1181,10 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
                 if is_return { let _ = c.emit(Op.Rot3) }
                 let _ = c.emit(Op.IterClose)
             },
+            .AsyncIter => {
+                if is_return { let _ = c.emit(Op.Rot3) }
+                c.emit_async_iter_close()
+            },
             .Finally(r) => {
                 let ri = r.to_u64()
                 let kind: u32 = 2 + c.fns[fi].finallies[ri].exits.len().to_u32()
@@ -1261,7 +1264,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
 }
 
 /// Binds the value on top of stack (consumed) to a for-in/of left-hand side.
-priv fn Compiler.compile_for_binding(mut c: Compiler, left: u32) fails { SyntaxError } {
+pub fn Compiler.compile_for_binding(mut c: Compiler, left: u32) fails { SyntaxError } {
     if c.node(left) is .VarDecl { kind, decls } {
         let d = c.item(decls, 0)
         let N.Declarator { target, .. } = c.node(d) else { return }
@@ -1278,7 +1281,7 @@ priv fn Compiler.compile_for_binding(mut c: Compiler, left: u32) fails { SyntaxE
 }
 
 /// For a lexical for-in/of declaration, opens the per-iteration scope. Returns whether opened.
-priv fn Compiler.open_for_scope(mut c: Compiler, left: u32) -> bool {
+pub fn Compiler.open_for_scope(mut c: Compiler, left: u32) -> bool {
     let N.VarDecl { kind, decls } = c.node(left) else { return false }
     if kind == DECL_VAR { return false }
     let names: Vec<u32> = []
@@ -1292,7 +1295,7 @@ priv fn Compiler.open_for_scope(mut c: Compiler, left: u32) -> bool {
     true
 }
 
-priv fn Compiler.close_for_scope(mut c: Compiler) {
+pub fn Compiler.close_for_scope(mut c: Compiler) {
     c.exit_scope_runtime()
     c.scopes.truncate(c.scopes.len() - 1)
 }
@@ -1608,8 +1611,8 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
         .TaggedTemplate { .. } => fail c.err(e, "tagged templates are not supported yet"),
         .NewTarget => { let _ = c.emit(Op.LoadNewTarget) },
         .Spread(_) => fail c.err(e, "unexpected spread"),
-        .Yield { .. } => fail c.err(e, "generators are not supported yet"),
-        .Await(_) => fail c.err(e, "async functions are not supported yet"),
+        .Yield { arg, delegate } => c.compile_yield(arg, delegate)?,
+        .Await(arg) => { c.compile_expr(arg)?; c.emit_await() },
         .PrivateMember { .. } => fail c.err(e, "private names are not supported yet"),
         .ImportCall { .. } | .ImportMeta => fail c.err(e, "modules are not supported yet"),
         .Super => fail c.err(e, "super is not supported yet"),

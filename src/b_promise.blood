@@ -1,0 +1,558 @@
+/// Promise, the job queue, and AggregateError.
+///
+/// A reaction is an internal record (null-prototype array)
+/// `[capPromise, capResolve, capReject, handler, type]`; type 1 fulfill, 2 reject. A capability
+/// whose promise is an object but whose resolve function is undefined is an internal one: the
+/// promise is settled directly (used for await, async functions and async generators). Records
+/// for closures created by combinators keep their state in the same way.
+namespace bode
+
+pub const JOB_REACTION: u8 = 1
+pub const JOB_THENABLE: u8 = 2
+
+// ---------------------------------------------------------------- records
+
+pub fn Vm.rec_new(mut vm: Vm, move elems: Vec<Value>) -> u32 {
+    let len = elems.len().to_u32()
+    vm.alloc(Kind.Array { elems, len, len_writable: true }, .Null, CLASS_ARRAY)
+}
+
+pub fn Vm.rec_get(vm: Vm, r: u32, i: u64) -> Value {
+    let v = vm.dense_get(r, i)
+    if v is .Empty { .Undef } else { v }
+}
+
+pub fn Vm.rec_set(mut vm: Vm, r: u32, i: u64, v: Value) {
+    vm.put(r, .Idx(i.to_u32()), v, F_DEFAULT)
+}
+
+// ---------------------------------------------------------------- core
+
+pub fn Vm.is_promise(vm: Vm, v: Value) -> bool {
+    let .Obj(o) = v else { return false }
+    vm.objs[o.to_u64()].kind is .Promise { .. }
+}
+
+pub fn Vm.new_promise_with_proto(mut vm: Vm, proto: Value) -> u32 {
+    vm.alloc(Kind.Promise { state: 0, result: .Undef, fulfill: [], reject: [], handled: false }, proto, CLASS_OBJECT)
+}
+
+pub fn Vm.new_promise(mut vm: Vm) -> u32 {
+    let p = vm.proto_of(I_PROMISE_PROTO)
+    vm.new_promise_with_proto(p)
+}
+
+/// CreateResolvingFunctions(promise)
+pub fn Vm.create_resolving_functions(mut vm: Vm, p: u32) -> (Value, Value) {
+    let r = vm.rec_new([.Obj(p), .Bool(false)])
+    vm.handles.push(.Obj(r))
+    let res = vm.native_closure(N_PROMISE + 80, 1, .Obj(r))
+    vm.handles.push(.Obj(res))
+    let rej = vm.native_closure(N_PROMISE + 81, 1, .Obj(r))
+    vm.handles.truncate(vm.handles.len() - 2)
+    (.Obj(res), .Obj(rej))
+}
+
+/// The body of a promise resolve function (without the alreadyResolved check).
+pub fn Vm.resolve_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
+    if x is .Obj(xo) {
+        if xo == p {
+            let e = vm.make_error(I_TYPE_ERROR_PROTO, "Chaining cycle detected for promise #<Promise>")
+            vm.reject_promise(p, e)
+            return
+        }
+        vm.handles.push(x)
+        vm.handles.push(.Obj(p))
+        let t = try vm.get(xo, .Atom(A_THEN))
+        vm.handles.truncate(vm.handles.len() - 2)
+        match t {
+            .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
+            .Ok(then) => {
+                if vm.is_callable(then) {
+                    vm.jobs.push(Job { func: then, arg: x, arg2: .Obj(p), kind: JOB_THENABLE })
+                } else {
+                    vm.settle_promise(p, 1, x)
+                }
+            },
+        }
+        return
+    }
+    vm.settle_promise(p, 1, x)
+}
+
+pub fn Vm.reject_promise(mut vm: Vm, p: u32, r: Value) { vm.settle_promise(p, 2, r) }
+
+/// FulfillPromise / RejectPromise: settles a pending promise and queues its reactions.
+pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
+    let k = std.mem.replace(mut vm.objs[p.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Promise { state, result, fulfill, reject, handled } => {
+            if state != 0 {
+                vm.objs[p.to_u64()].kind = Kind.Promise { state, result, fulfill, reject, handled }
+                return
+            }
+            vm.objs[p.to_u64()].kind = Kind.Promise { state: st, result: v, fulfill: [], reject: [], handled }
+            let list = if st == 1 { fulfill } else { reject }
+            for r in list { vm.jobs.push(Job { func: r, arg: v, arg2: .Undef, kind: JOB_REACTION }) }
+        },
+        other => { vm.objs[p.to_u64()].kind = other },
+    }
+}
+
+/// PerformPromiseThen(promise, onFulfilled, onRejected, capability). Returns the capability's
+/// promise (or undefined).
+pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cres: Value, crej: Value) -> Value {
+    let f = if vm.is_callable(onf) { onf } else { Value.Undef }
+    let r = if vm.is_callable(onr) { onr } else { Value.Undef }
+    let fr = vm.rec_new([cp, cres, crej, f, .Num(1.0)])
+    vm.handles.push(.Obj(fr))
+    let rr = vm.rec_new([cp, cres, crej, r, .Num(2.0)])
+    vm.handles.truncate(vm.handles.len() - 1)
+    let k = std.mem.replace(mut vm.objs[p.to_u64()].kind, Kind.Ordinary)
+    match move k {
+        .Promise { state, result, fulfill, reject, handled } => {
+            let _ = handled
+            let fl = fulfill
+            let rl = reject
+            if state == 0 {
+                fl.push(.Obj(fr))
+                rl.push(.Obj(rr))
+            } else if state == 1 {
+                vm.jobs.push(Job { func: .Obj(fr), arg: result, arg2: .Undef, kind: JOB_REACTION })
+            } else {
+                vm.jobs.push(Job { func: .Obj(rr), arg: result, arg2: .Undef, kind: JOB_REACTION })
+            }
+            vm.objs[p.to_u64()].kind = Kind.Promise { state, result, fulfill: fl, reject: rl, handled: true }
+        },
+        other => { vm.objs[p.to_u64()].kind = other },
+    }
+    cp
+}
+
+/// Runs one job from the queue.
+pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) needs { Io } fails { Throw } {
+    if kind == JOB_THENABLE {
+        let p = arg2.obj_id()
+        let (res, rej) = vm.create_resolving_functions(p)
+        vm.handles.push(res)
+        vm.handles.push(rej)
+        let r = try vm.call(func, arg, [res, rej])
+        if r is .Err(_) {
+            let ex = vm.exc
+            let _ = vm.call(rej, .Undef, [ex])?
+        }
+        vm.handles.truncate(vm.handles.len() - 2)
+        return
+    }
+    let rec = func.obj_id()
+    let cp = vm.rec_get(rec, 0)
+    let cres = vm.rec_get(rec, 1)
+    let crej = vm.rec_get(rec, 2)
+    let handler = vm.rec_get(rec, 3)
+    let ty = vm.rec_get(rec, 4)
+    let ok = true
+    let val = arg
+    if handler is .Undef {
+        ok = match ty { .Num(x) => x == 1.0, _ => false }
+    } else {
+        let r = try vm.call(handler, .Undef, [arg])
+        match r {
+            .Ok(v) => val = v,
+            .Err(_) => { ok = false; val = vm.exc },
+        }
+    }
+    let .Obj(po) = cp else {
+        if !ok { fail vm.throw_value(val) }
+        return
+    }
+    if cres is .Undef {
+        if ok { vm.resolve_promise(po, val) } else { vm.reject_promise(po, val) }
+        return
+    }
+    if ok { let _ = vm.call(cres, .Undef, [val])? } else { let _ = vm.call(crej, .Undef, [val])? }
+}
+
+/// Drains the job queue (FIFO). Exceptions escaping a job propagate (reported as uncaught).
+pub fn Vm.run_jobs(mut vm: Vm) needs { Io } fails { Throw } {
+    while vm.jobs.len() > 0 {
+        let batch = std.mem.take(mut vm.jobs)
+        let hmark = vm.handles.len()
+        for j in batch {
+            vm.handles.push(j.func)
+            vm.handles.push(j.arg)
+            vm.handles.push(j.arg2)
+        }
+        for j in batch {
+            vm.run_job(j.func, j.arg, j.arg2, j.kind)?
+        }
+        vm.handles.truncate(hmark)
+    }
+}
+
+/// NewPromiseCapability(C): (promise, resolve, reject)
+pub fn Vm.new_promise_capability(mut vm: Vm, c: Value) -> (Value, Value, Value) needs { Io } fails { Throw } {
+    let pc = vm.proto_of(I_PROMISE)
+    if c is .Obj(co) {
+        if pc is .Obj(pco) {
+            if co == pco {
+                let p = vm.new_promise()
+                vm.handles.push(.Obj(p))
+                let (res, rej) = vm.create_resolving_functions(p)
+                vm.handles.truncate(vm.handles.len() - 1)
+                return (.Obj(p), res, rej)
+            }
+        }
+    }
+    if !vm.is_constructor(c) { fail vm.throw_type("Promise resolve or reject function is not callable") }
+    let rec = vm.rec_new([.Undef, .Undef])
+    vm.handles.push(.Obj(rec))
+    let ex = vm.native_closure(N_PROMISE + 82, 2, .Obj(rec))
+    vm.handles.push(.Obj(ex))
+    let p = vm.construct(c, [.Obj(ex)], c)?
+    let res = vm.rec_get(rec, 0)
+    let rej = vm.rec_get(rec, 1)
+    vm.handles.truncate(vm.handles.len() - 2)
+    if !vm.is_callable(res) { fail vm.throw_type("Promise resolve function is not callable") }
+    if !vm.is_callable(rej) { fail vm.throw_type("Promise reject function is not callable") }
+    (p, res, rej)
+}
+
+/// PromiseResolve(C, x)
+pub fn Vm.promise_resolve(mut vm: Vm, c: Value, x: Value) -> Value needs { Io } fails { Throw } {
+    if vm.is_promise(x) {
+        let xc = vm.get(x.obj_id(), .Atom(A_CONSTRUCTOR))?
+        if vm.same_value(xc, c) { return x }
+    }
+    let (p, res, _) = vm.new_promise_capability(c)?
+    vm.handles.push(p)
+    let _ = vm.call(res, .Undef, [x])?
+    vm.handles.truncate(vm.handles.len() - 1)
+    p
+}
+
+/// SpeciesConstructor(o, %Promise%)
+pub fn Vm.promise_species_ctor(mut vm: Vm, o: u32) -> Value needs { Io } fails { Throw } {
+    let dflt = vm.proto_of(I_PROMISE)
+    let c = vm.get(o, .Atom(A_CONSTRUCTOR))?
+    if c is .Undef { return dflt }
+    let .Obj(co) = c else { fail vm.throw_type("object.constructor is not an object") }
+    let s = vm.get(co, .Sym(SYM_SPECIES))?
+    if s.is_nullish() { return dflt }
+    if vm.is_constructor(s) { return s }
+    fail vm.throw_type("object.constructor[Symbol.species] is not a constructor")
+}
+
+priv fn Vm.invoke_then(mut vm: Vm, p: Value, args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let then = vm.get_v(p, .Atom(A_THEN))?
+    vm.call(then, p, args)?
+}
+
+// ---------------------------------------------------------------- combinators
+
+/// Promise.all (0) / allSettled (1) / any (2) / race (3)
+priv fn Vm.promise_combinator(mut vm: Vm, c: Value, iterable: Value, which: u8) -> Value needs { Io } fails { Throw } {
+    let (cp, cres, crej) = vm.new_promise_capability(c)?
+    vm.handles.push(cp)
+    vm.handles.push(cres)
+    vm.handles.push(crej)
+    let r = try {
+        let pr = vm.get_v(c, .Atom(A_RESOLVE))?
+        if !vm.is_callable(pr) { fail vm.throw_type("Promise resolve is not a function") }
+        vm.handles.push(pr)
+        let (it, next) = vm.get_iterator(iterable)?
+        vm.handles.push(it)
+        vm.handles.push(next)
+        vm.perform_combinator(which, c, it, next, cp, cres, crej, pr)?
+    }
+    if r is .Err(_) {
+        let ex = vm.exc
+        let _ = vm.call(crej, .Undef, [ex])?
+    }
+    cp
+}
+
+priv fn Vm.perform_combinator(mut vm: Vm, which: u8, c: Value, it: Value, next: Value, cp: Value, cres: Value, crej: Value, pr: Value) needs { Io } fails { Throw } {
+    let values = vm.rec_new([])
+    vm.handles.push(.Obj(values))
+    let remaining = vm.rec_new([.Num(1.0)])
+    vm.handles.push(.Obj(remaining))
+    let index: u64 = 0
+    loop {
+        let nv = vm.iter_step(it, next)?
+        if nv is .Empty {
+            if which != 3 {
+                let n = vm.rec_count(remaining) - 1.0
+                vm.rec_set(remaining, 0, .Num(n))
+                if n == 0.0 { vm.combinator_finish(which, values, cres, crej)? }
+            }
+            return
+        }
+        let r = try vm.combinator_step(which, c, pr, nv, index, values, remaining, cres, crej)
+        if r is .Err(_) {
+            let ex = vm.exc
+            let _ = try vm.iter_close(it)
+            vm.exc = ex
+            fail Throw {}
+        }
+        index += 1
+    }
+}
+
+priv fn Vm.rec_count(vm: Vm, r: u32) -> f64 {
+    match vm.rec_get(r, 0) { .Num(x) => x, _ => 0.0 }
+}
+
+priv fn Vm.combinator_finish(mut vm: Vm, which: u8, values: u32, cres: Value, crej: Value) needs { Io } fails { Throw } {
+    let n = vm.dense_len(values)
+    let elems: Vec<Value> = []
+    for i in 0..n { elems.push(vm.rec_get(values, i)) }
+    let arr = vm.new_array(move elems)
+    vm.handles.push(.Obj(arr))
+    if which == 2 {
+        let e = vm.make_aggregate_error(.Obj(arr))
+        let _ = vm.call(crej, .Undef, [e])?
+    } else {
+        let _ = vm.call(cres, .Undef, [.Obj(arr)])?
+    }
+    vm.handles.truncate(vm.handles.len() - 1)
+}
+
+pub fn Vm.make_aggregate_error(mut vm: Vm, errors: Value) -> Value {
+    let p = vm.proto_of(I_AGGREGATE_ERROR_PROTO)
+    let o = vm.alloc(Kind.Error, p, CLASS_ERROR)
+    vm.put(o, .Atom(A_ERRORS), errors, F_HIDDEN)
+    .Obj(o)
+}
+
+priv fn Vm.combinator_step(mut vm: Vm, which: u8, c: Value, pr: Value, nv: Value, index: u64, values: u32, remaining: u32, cres: Value, crej: Value) needs { Io } fails { Throw } {
+    if which != 3 { vm.array_push(values, .Undef) }
+    let np = vm.call(pr, c, [nv])?
+    vm.handles.push(np)
+    if which == 3 {
+        let _ = vm.invoke_then(np, [cres, crej])?
+        return
+    }
+    let target = if which == 2 { crej } else { cres }
+    let rec = vm.rec_new([.Bool(false), .Num(index.to_f64()), .Obj(values), target, .Obj(remaining)])
+    vm.handles.push(.Obj(rec))
+    let n = vm.rec_count(remaining) + 1.0
+    if which == 0 {
+        let onf = vm.native_closure(N_PROMISE + 83, 1, .Obj(rec))
+        vm.rec_set(remaining, 0, .Num(n))
+        let _ = vm.invoke_then(np, [.Obj(onf), crej])?
+    } else if which == 1 {
+        let onf = vm.native_closure(N_PROMISE + 84, 1, .Obj(rec))
+        vm.handles.push(.Obj(onf))
+        let onr = vm.native_closure(N_PROMISE + 85, 1, .Obj(rec))
+        vm.handles.push(.Obj(onr))
+        vm.rec_set(remaining, 0, .Num(n))
+        let _ = vm.invoke_then(np, [.Obj(onf), .Obj(onr)])?
+    } else {
+        let onr = vm.native_closure(N_PROMISE + 86, 1, .Obj(rec))
+        vm.rec_set(remaining, 0, .Num(n))
+        let _ = vm.invoke_then(np, [cres, .Obj(onr)])?
+    }
+}
+
+/// Element functions of all/allSettled/any: k 83 all, 84 allSettled fulfilled, 85 allSettled
+/// rejected, 86 any rejected.
+priv fn Vm.combinator_element(mut vm: Vm, k: u32, f: u32, x: Value) -> Value needs { Io } fails { Throw } {
+    let rec = vm.native_data(f).obj_id()
+    if vm.rec_get(rec, 0) is .Bool(true) { return .Undef }
+    vm.rec_set(rec, 0, .Bool(true))
+    let index = match vm.rec_get(rec, 1) { .Num(n) => n.to_u64(), _ => 0 }
+    let values = vm.rec_get(rec, 2).obj_id()
+    let target = vm.rec_get(rec, 3)
+    let remaining = vm.rec_get(rec, 4).obj_id()
+    let v = x
+    if k == 84 || k == 85 {
+        let o = vm.new_object()
+        vm.handles.push(.Obj(o))
+        let st = if k == 84 { A_FULFILLED } else { A_REJECTED }
+        vm.create_data_prop_or_throw(o, .Atom(A_STATUS), .Str(st))?
+        vm.create_data_prop_or_throw(o, .Atom(if k == 84 { A_VALUE } else { A_REASON }), x)?
+        v = .Obj(o)
+    }
+    vm.rec_set(values, index, v)
+    let n = vm.rec_count(remaining) - 1.0
+    vm.rec_set(remaining, 0, .Num(n))
+    if n == 0.0 {
+        let which: u8 = if k == 86 { 2 } else { 0 }
+        vm.combinator_finish(which, values, target, target)?
+    }
+    .Undef
+}
+
+// ---------------------------------------------------------------- natives
+
+pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let k = id - N_PROMISE
+    match k {
+        0 => {
+            if nt is .Undef { fail vm.throw_type("Promise constructor cannot be invoked without 'new'") }
+            if !vm.is_callable(a0) { fail vm.throw_type("Promise resolver ${vm.describe(a0)} is not a function") }
+            let proto = vm.get_prototype_from_ctor(nt, I_PROMISE_PROTO)?
+            let p = vm.new_promise_with_proto(proto)
+            vm.handles.push(.Obj(p))
+            let (res, rej) = vm.create_resolving_functions(p)
+            vm.handles.push(res)
+            vm.handles.push(rej)
+            let r = try vm.call(a0, .Undef, [res, rej])
+            if r is .Err(_) {
+                let ex = vm.exc
+                let _ = vm.call(rej, .Undef, [ex])?
+            }
+            .Obj(p)
+        },
+        1 => {
+            if !(this is .Obj(_)) { fail vm.throw_type("Promise.resolve called on non-object") }
+            vm.promise_resolve(this, a0)?
+        },
+        2 => {
+            let (p, _, rej) = vm.new_promise_capability(this)?
+            vm.handles.push(p)
+            let _ = vm.call(rej, .Undef, [a0])?
+            p
+        },
+        3 => vm.promise_combinator(this, a0, 0)?,
+        4 => vm.promise_combinator(this, a0, 1)?,
+        5 => vm.promise_combinator(this, a0, 2)?,
+        6 => vm.promise_combinator(this, a0, 3)?,
+        7 => {
+            let (p, res, rej) = vm.new_promise_capability(this)?
+            vm.handles.push(p)
+            vm.handles.push(res)
+            vm.handles.push(rej)
+            let o = vm.new_object()
+            vm.handles.push(.Obj(o))
+            let pa = vm.intern_str("promise")
+            let ra = vm.intern_str("reject")
+            vm.create_data_prop_or_throw(o, .Atom(pa), p)?
+            vm.create_data_prop_or_throw(o, .Atom(A_RESOLVE), res)?
+            vm.create_data_prop_or_throw(o, .Atom(ra), rej)?
+            .Obj(o)
+        },
+        8 => {
+            if !(this is .Obj(_)) { fail vm.throw_type("Promise.try called on non-object") }
+            let (p, res, rej) = vm.new_promise_capability(this)?
+            vm.handles.push(p)
+            vm.handles.push(res)
+            vm.handles.push(rej)
+            let args: Vec<Value> = []
+            for i in 1..argc { args.push(vm.arg(base, argc, i)) }
+            let r = try vm.call(a0, .Undef, args)
+            match r {
+                .Ok(v) => { let _ = vm.call(res, .Undef, [v])? },
+                .Err(_) => { let ex = vm.exc; let _ = vm.call(rej, .Undef, [ex])? },
+            }
+            p
+        },
+        9 => this,
+        20 => {
+            if !vm.is_promise(this) { fail vm.throw_type("Promise.prototype.then called on incompatible receiver ${vm.describe(this)}") }
+            let p = this.obj_id()
+            let c = vm.promise_species_ctor(p)?
+            let (cp, cres, crej) = vm.new_promise_capability(c)?
+            vm.perform_then(p, a0, a1, cp, cres, crej)
+        },
+        21 => vm.invoke_then(this, [.Undef, a0])?,
+        22 => {
+            let .Obj(po) = this else { fail vm.throw_type("Promise.prototype.finally called on non-object") }
+            let c = vm.promise_species_ctor(po)?
+            vm.handles.push(c)
+            if !vm.is_callable(a0) { return vm.invoke_then(this, [a0, a0])? }
+            let rec = vm.rec_new([a0, c])
+            vm.handles.push(.Obj(rec))
+            let tf = vm.native_closure(N_PROMISE + 87, 1, .Obj(rec))
+            vm.handles.push(.Obj(tf))
+            let cf = vm.native_closure(N_PROMISE + 88, 1, .Obj(rec))
+            vm.handles.push(.Obj(cf))
+            vm.invoke_then(this, [.Obj(tf), .Obj(cf)])?
+        },
+        80 | 81 => {
+            let rec = vm.native_data(f).obj_id()
+            if vm.rec_get(rec, 1) is .Bool(true) { return .Undef }
+            vm.rec_set(rec, 1, .Bool(true))
+            let p = vm.rec_get(rec, 0).obj_id()
+            if k == 80 { vm.resolve_promise(p, a0) } else { vm.reject_promise(p, a0) }
+            .Undef
+        },
+        82 => {
+            let rec = vm.native_data(f).obj_id()
+            if !(vm.rec_get(rec, 0) is .Undef) { fail vm.throw_type("Promise executor has already been invoked with non-undefined arguments") }
+            if !(vm.rec_get(rec, 1) is .Undef) { fail vm.throw_type("Promise executor has already been invoked with non-undefined arguments") }
+            vm.rec_set(rec, 0, a0)
+            vm.rec_set(rec, 1, a1)
+            .Undef
+        },
+        83 | 84 | 85 | 86 => vm.combinator_element(k, f, a0)?,
+        87 | 88 => {
+            let rec = vm.native_data(f).obj_id()
+            let on_finally = vm.rec_get(rec, 0)
+            let c = vm.rec_get(rec, 1)
+            let result = vm.call(on_finally, .Undef, [])?
+            let p = vm.promise_resolve(c, result)?
+            vm.handles.push(p)
+            let thunk = vm.native_closure(if k == 87 { N_PROMISE + 89 } else { N_PROMISE + 91 }, 0, a0)
+            vm.handles.push(.Obj(thunk))
+            vm.invoke_then(p, [.Obj(thunk)])?
+        },
+        89 => vm.native_data(f),
+        91 => { let r = vm.native_data(f); fail vm.throw_value(r) },
+        90 => {
+            let target = if nt is .Undef { Value.Obj(f) } else { nt }
+            let proto = vm.get_prototype_from_ctor(target, I_AGGREGATE_ERROR_PROTO)?
+            let o = vm.alloc(Kind.Error, proto, CLASS_ERROR)
+            vm.handles.push(.Obj(o))
+            if !(a1 is .Undef) {
+                let s = vm.to_string(a1)?
+                vm.put(o, .Atom(A_MESSAGE), .Str(s), F_HIDDEN)
+            }
+            let opts = vm.arg(base, argc, 2)
+            if opts is .Obj(oo) {
+                if vm.has_property(oo, .Atom(A_CAUSE))? {
+                    let cv = vm.get(oo, .Atom(A_CAUSE))?
+                    vm.put(o, .Atom(A_CAUSE), cv, F_HIDDEN)
+                }
+            }
+            let arr = vm.new_array([])
+            vm.handles.push(.Obj(arr))
+            vm.spread_into(arr, a0)?
+            let _ = vm.define_own(o, .Atom(A_ERRORS), data_desc(.Obj(arr), F_HIDDEN))?
+            .Obj(o)
+        },
+        _ => fail vm.throw_type("unknown Promise native"),
+    }
+}
+
+pub fn Vm.install_promise(mut vm: Vm) {
+    let pp = vm.new_plain_proto()
+    vm.intr[I_PROMISE_PROTO] = pp
+    let c = vm.def_ctor("Promise", 1, N_PROMISE + 0, pp)
+    vm.intr[I_PROMISE] = c
+    let _ = vm.def_method(c, "resolve", 1, N_PROMISE + 1)
+    let _ = vm.def_method(c, "reject", 1, N_PROMISE + 2)
+    let _ = vm.def_method(c, "all", 1, N_PROMISE + 3)
+    let _ = vm.def_method(c, "allSettled", 1, N_PROMISE + 4)
+    let _ = vm.def_method(c, "any", 1, N_PROMISE + 5)
+    let _ = vm.def_method(c, "race", 1, N_PROMISE + 6)
+    let _ = vm.def_method(c, "withResolvers", 0, N_PROMISE + 7)
+    let _ = vm.def_method(c, "try", 1, N_PROMISE + 8)
+    vm.def_sym_getter(c, SYM_SPECIES, "[Symbol.species]", N_PROMISE + 9)
+    let _ = vm.def_method(pp, "then", 2, N_PROMISE + 20)
+    let _ = vm.def_method(pp, "catch", 1, N_PROMISE + 21)
+    let _ = vm.def_method(pp, "finally", 1, N_PROMISE + 22)
+    vm.put(pp, .Sym(SYM_TO_STRING_TAG), vm.str_value("Promise"), F_CONFIGURABLE)
+    // AggregateError
+    let ep = vm.proto_of(I_ERROR_PROTO)
+    let ap = vm.alloc(Kind.Ordinary, ep, CLASS_OBJECT)
+    vm.intr[I_AGGREGATE_ERROR_PROTO] = ap
+    let ac = vm.def_ctor("AggregateError", 2, N_PROMISE + 90, ap)
+    let g = vm.global
+    let ec = vm.own_data(g, "Error")
+    if ec is .Obj(_) { vm.objs[ac.to_u64()].proto = ec }
+    vm.def_value(ap, "name", vm.str_value("AggregateError"), F_HIDDEN)
+    vm.def_value(ap, "message", .Str(A_EMPTY), F_HIDDEN)
+}
