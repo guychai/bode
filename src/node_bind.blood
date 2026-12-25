@@ -19,7 +19,7 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("compileFunction", 60), ("runScript", 61), ("setHooks", 62), ("newSourceModule", 63), ("newSyntheticModule", 64),
         ("setSyntheticExport", 65), ("runModule", 66), ("moduleNamespace", 67), ("compileBuiltin", 68), ("builtinNames", 69),
         ("moduleStatus", 70), ("parseModule", 71), ("moduleGraph", 72),
-        ("newRealm", 73), ("compileScript", 74), ("runScriptIn", 75), ("timedOut", 76), ("setModuleLinks", 77), ("moduleRequests", 78), ("linkModule", 79),
+        ("newRealm", 73), ("compileScript", 74), ("runScriptIn", 75), ("stopReason", 76), ("setModuleLinks", 77), ("moduleRequests", 78), ("linkModule", 79),
         ("decode", 80), ("encodeInto", 81), ("byteLength", 82), ("encode", 83), ("compare", 84), ("indexOf", 85), ("isUtf8", 86),
         ("detach", 87),
         ("zlibNew", 120), ("zlibNewBrotli", 121), ("zlibNewZstd", 122), ("zlibWrite", 123), ("zlibParams", 124), ("zlibReset", 125),
@@ -475,7 +475,7 @@ priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             .Obj(vm.new_array(move vals))
         },
         41 => { vm.run_jobs()?; .Undef },
-        42 => { vm.jobs.push(Job { func: a0, arg: .Undef, arg2: .Undef, kind: JOB_CALL }); .Undef },
+        42 => { vm.push_job(Job { func: a0, arg: .Undef, arg2: .Undef, kind: JOB_CALL }); .Undef },
         // promiseDetails(p): [state, result]
         43 => {
             let .Obj(o) = a0 else { return .Undef }
@@ -584,7 +584,13 @@ priv fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, r
         .Ok(p) => {
             vm.mods.referrers.insert(script, referrer.clone())
             // the wrapper is the function compiled right inside the script
-            if prefix > 0 { vm.scripts[script.to_u64()].wrapper = vm.wrapper_proto(script, p) }
+            if prefix > 0 {
+                let w = vm.wrapper_proto(script, p)
+                vm.scripts[script.to_u64()].wrapper = w
+                // a body like `}); (function () {` would end the wrapper early
+                let end = vm.protos[w.to_u64()].src_end
+                if end.to_u64() + 1 < vm.scripts[script.to_u64()].src.len() { fail vm.throw_syntax_at(script, end - 1, "Unexpected token '}'") }
+            }
             p
         },
         .Err(e) => fail vm.throw_syntax_at(script, e.pos, e.msg),
@@ -720,8 +726,8 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             if a1 is .Str(s) { let n = vm.atom_of(s); vm.set_synthetic_export(m, n, a2) }
             .Undef
         },
-        // runModule(id, timeout, ownJobs): evaluation promise
-        66 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), true, vm.realm, if a1 is .Num(n) { n } else { -1.0 }, vm.to_boolean(a2))?,
+        // runModule(id, timeout, breakOnSigint): evaluation promise
+        66 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), true, vm.mods.recs[vm.int_arg(base, argc, 0).to_u64()].realm, if a1 is .Num(n) { n } else { -1.0 }, vm.to_boolean(a2))?,
         67 => .Obj(vm.module_namespace(vm.int_arg(base, argc, 0).to_u32())),
         // compileBuiltin(name, "params"): the wrapped function, or undefined
         68 => {
@@ -753,12 +759,14 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             if !as_is { vm.link_module(m)? }
             g
         },
-        // newRealm(sandbox or undefined, allowCodegen): [realm, global]; without arguments the
+        // newRealm(sandbox or undefined, allowCodegen, ownJobs, referrer): [realm, global]; without arguments the
         // second one applies to the main realm
         73 => {
             if argc == 0 { vm.realms[0].no_codegen = true; return .Undef }
             let r = vm.new_realm(a0)?
             vm.realms[r.to_u64()].no_codegen = !vm.to_boolean(a1)
+            vm.realms[r.to_u64()].own_jobs = vm.to_boolean(a2)
+            vm.realms[r.to_u64()].referrer = vm.text_of(vm.arg(base, argc, 3))
             let ref_v = vm.alloc(Kind.RealmRef { id: r }, .Null, CLASS_OBJECT)
             .Obj(vm.new_array([.Obj(ref_v), .Obj(vm.realm_global(r))]))
         },
@@ -768,10 +776,10 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             if src.len() > 1 && src[0] == 35 && src[1] == 33 { src[0] = 47; src[1] = 47 }
             .Num(vm.compile_at(move src, vm.text_of(a1), 0, vm.text_of(a2), vm.int_arg(base, argc, 3), vm.int_arg(base, argc, 4))?.to_f64())
         },
-        // runScriptIn(script, realm, timeout, ownJobs)
+        // runScriptIn(script, realm, timeout, breakOnSigint)
         75 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), false, vm.realm_arg(a1), if a2 is .Num(n) { n } else { -1.0 }, vm.to_boolean(vm.arg(base, argc, 3)))?,
-        // timedOut(): whether the last failed run hit its limit
-        76 => { let t = vm.node.timed_out; vm.node.timed_out = false; .Bool(t) },
+        // stopReason(): why the last run was stopped (STOP_*), 0 for not at all
+        76 => { let t = vm.node.stopped; vm.node.stopped = 0; .Num(t.to_f64()) },
         // setModuleLinks(id, ids)
         77 => {
             let m = vm.int_arg(base, argc, 0).to_u64()
