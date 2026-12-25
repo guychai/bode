@@ -1,0 +1,431 @@
+/// Big integers for the public-key algorithms: words of 64 bits, the lowest first, in vectors whose length
+/// is public. What is done with secret values (Montgomery multiplication, exponentiation, additions with a
+/// final correction, selection) takes the same steps and touches the same memory whatever the values are.
+/// Functions named vt_* do not, and are for public numbers or for ones that were masked with a random factor.
+namespace bode
+
+/// a * b + c + d as (low, high); it cannot overflow
+@inline(always) @overflow(wrap)
+pub fn mul_acc(a: u64, b: u64, c: u64, d: u64) -> (u64, u64) {
+    let w = std.u64.mul_wide(a, b)
+    let (x, k) = std.crypto.ct_add_carry_u64(w.lo, c, 0)
+    let (y, l) = std.crypto.ct_add_carry_u64(x, d, 0)
+    (y, w.hi + k + l)
+}
+@inline(always) @overflow(wrap)
+pub fn sub_bor(a: u64, b: u64, c: u64) -> (u64, u64) {
+    let x = a - b
+    let y = x - c
+    (y, std.crypto.ct_borrow_u64(a, b, x) | std.crypto.ct_borrow_u64(x, c, y))
+}
+
+/// n words from big-endian bytes; bytes that do not fit are left out
+pub fn limbs_of(b: [u8], n: u64) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..std.num.min(b.len, n * 8) { r[i / 8] = r[i / 8] | (b[b.len - 1 - i].to_u64() << ((i % 8) * 8)) }
+    r
+}
+/// the number of words big-endian bytes need, without leading zeros
+pub fn vt_words(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len && b[i] == 0 { i = i + 1 }
+    (b.len - i + 7) / 8
+}
+/// exactly n big-endian bytes
+pub fn bytes_of(a: [u64], n: u64) -> Vec<u8> {
+    let r: Vec<u8> = Vec.filled(n, 0u8)
+    for i in 0..std.num.min(n, a.len * 8) { r[n - 1 - i] = ((a[i / 8] >> ((i % 8) * 8)) & 255).to_u8() }
+    r
+}
+pub fn vt_bits(a: [u64]) -> u64 {
+    let i = a.len
+    while i > 0 && a[i - 1] == 0 { i = i - 1 }
+    if i == 0 { 0 } else { i * 64 - a[i - 1].leading_zeros() }
+}
+/// negative, zero or positive
+pub fn vt_cmp(a: [u64], b: [u64]) -> i64 {
+    let i = std.num.max(a.len, b.len)
+    while i > 0 {
+        i = i - 1
+        let (x, y): (u64, u64) = (if i < a.len { a[i] } else { 0 }, if i < b.len { b[i] } else { 0 })
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    0
+}
+/// all ones when a < b (of the same length), else zero
+pub fn less_mask(a: [u64], b: [u64]) -> u64 {
+    let c: u64 = 0
+    for i in 0..a.len { let (_, d) = sub_bor(a[i], b[i], c); c = d }
+    std.crypto.ct_mask_u64(c)
+}
+/// all ones when a is zero
+pub fn zero_mask(a: [u64]) -> u64 {
+    let x: u64 = 0
+    for w in a { x = x | w }
+    std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(x))
+}
+/// a += b, giving the carry; b may be shorter
+pub fn add_to(mut a: [u64], b: [u64]) -> u64 {
+    let c: u64 = 0
+    for i in 0..a.len { let (x, d) = std.crypto.ct_add_carry_u64(a[i], if i < b.len { b[i] } else { 0 }, c); a[i] = x; c = d }
+    c
+}
+/// a -= b, giving the borrow; b may be shorter
+pub fn sub_from(mut a: [u64], b: [u64]) -> u64 {
+    let c: u64 = 0
+    for i in 0..a.len { let (x, d) = sub_bor(a[i], if i < b.len { b[i] } else { 0 }, c); a[i] = x; c = d }
+    c
+}
+/// a = b where the mask is all ones
+pub fn take_if(mut a: [u64], mask: u64, b: [u64]) requires b.len >= a.len { for i in 0..a.len { a[i] = std.crypto.ct_pick_u64(mask, b[i], a[i]) } }
+/// the whole product
+pub fn mul_full(a: [u64], b: [u64]) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(a.len + b.len, 0u64)
+    for i in 0..a.len {
+        let c: u64 = 0
+        for j in 0..b.len { let (lo, hi) = mul_acc(a[i], b[j], r[i + j], c); r[i + j] = lo; c = hi }
+        r[i + b.len] = c
+    }
+    r
+}
+/// a >>= 1, with a bit to come in at the top
+pub fn shr1(mut a: [u64], top: u64) {
+    for i in 0..a.len { a[i] = (a[i] >> 1) | ((if i + 1 < a.len { a[i + 1] } else { top }) << 63) }
+}
+pub fn wipe_limbs(mut a: Vec<u64>) { let n = a.len(); std.mem.volatile_zero_slice(mut a[0..n]) }
+
+/// the quotient's remainder a mod m for public numbers, by shifting and subtracting; m is not zero
+pub fn vt_mod(a: [u64], m: [u64]) -> Vec<u64> {
+    let r: Vec<u64> = Vec.filled(m.len + 1, 0u64)
+    let i = vt_bits(a)
+    while i > 0 {
+        i = i - 1
+        let c = (a[i / 64] >> (i % 64)) & 1
+        for j in 0..r.len() { let d = r[j] >> 63; r[j] = (r[j] << 1) | c; c = d }
+        if vt_cmp(r, m) >= 0 { let _ = sub_from(mut r, m) }
+    }
+    r.truncate(m.len)
+    r
+}
+/// a mod d for a small d; the steps do not depend on a
+pub fn mod_small(a: [u64], d: u64) -> u64 requires d > 0 && d < 0x100000000 {
+    let r: u64 = 0
+    let i = a.len
+    while i > 0 { i = i - 1; r = ((r << 32) | (a[i] >> 32)) % d; r = ((r << 32) | (a[i] & 0xffffffff)) % d }
+    r
+}
+/// a /= d, giving the remainder
+pub fn div_small(mut a: [u64], d: u64) -> u64 requires d > 0 && d < 0x100000000 {
+    let r: u64 = 0
+    let i = a.len
+    while i > 0 {
+        i = i - 1
+        let hi = (r << 32) | (a[i] >> 32)
+        let lo = ((hi % d) << 32) | (a[i] & 0xffffffff)
+        a[i] = ((hi / d) << 32) | (lo / d)
+        r = lo % d
+    }
+    r
+}
+/// the inverse of a modulo the odd m (binary extended Euclid), or none
+pub fn vt_inverse(a: [u64], m: [u64]) -> std.Option<Vec<u64>> {
+    let n = m.len
+    let u = vt_mod(a, m)
+    let v = m.to_vec()
+    let x: Vec<u64> = Vec.filled(n, 0u64)
+    let y: Vec<u64> = Vec.filled(n, 0u64)
+    x[0] = 1
+    if zero_mask(u) != 0 { return .None }
+    // invariant: x * a = u and y * a = v modulo m
+    while true {
+        while u[0] & 1 == 0 { shr1(mut u, 0); let c: u64 = 0; if x[0] & 1 == 1 { c = add_to(mut x, m) }; shr1(mut x, c) }
+        while v[0] & 1 == 0 { shr1(mut v, 0); let c: u64 = 0; if y[0] & 1 == 1 { c = add_to(mut y, m) }; shr1(mut y, c) }
+        let o = vt_cmp(u, v)
+        if o == 0 { break }
+        if o > 0 { let _ = sub_from(mut u, v); if sub_from(mut x, y) == 1 { let _ = add_to(mut x, m) } }
+        else { let _ = sub_from(mut v, u); if sub_from(mut y, x) == 1 { let _ = add_to(mut y, m) } }
+    }
+    let one: [u64; 1] = [1]
+    if vt_cmp(u, one) == 0 { .Some(x) } else { .None }
+}
+
+// ---------------------------------------------------------------- Montgomery arithmetic
+
+/// the inverse of -n modulo 2^64
+@overflow(wrap)
+pub fn mont_n0(n: u64) -> u64 {
+    let x: u64 = 1
+    for _ in 0..6 { x = x * (2 - n * x) }
+    0 - x
+}
+/// out = a * b / 2^(64 len) mod n. a is below 2^(64 len) and b below n; t is room for len + 2 words.
+@overflow(wrap)
+pub fn mont_mul(n: [u64], n0: u64, a: [u64], b: [u64], mut t: [u64], mut out: [u64]) requires a.len == n.len && b.len == n.len && t.len == n.len + 2 && out.len == n.len {
+    let l = n.len
+    for i in 0..t.len { t[i] = 0 }
+    for i in 0..l {
+        let y = b[i]
+        let c: u64 = 0
+        for j in 0..l { let (lo, hi) = mul_acc(a[j], y, t[j], c); t[j] = lo; c = hi }
+        let (s, k) = std.crypto.ct_add_carry_u64(t[l], c, 0)
+        t[l] = s
+        t[l + 1] = k
+        let m = t[0] * n0
+        let (_, h) = mul_acc(m, n[0], t[0], 0)
+        c = h
+        for j in 1..l { let (lo, hi) = mul_acc(m, n[j], t[j], c); t[j - 1] = lo; c = hi }
+        let (u, q) = std.crypto.ct_add_carry_u64(t[l], c, 0)
+        t[l - 1] = u
+        t[l] = t[l + 1] + q
+    }
+    let c: u64 = 0
+    for i in 0..l { let (x, d) = sub_bor(t[i], n[i], c); out[i] = x; c = d }
+    // keep the difference unless it went below zero
+    let mask = std.crypto.ct_mask_u64(c & std.crypto.ct_is_zero_u64(t[l]))
+    for i in 0..l { out[i] = std.crypto.ct_pick_u64(mask, t[i], out[i]) }
+}
+/// a = 2a mod n
+pub fn mod_double(mut a: [u64], n: [u64]) {
+    let top: u64 = 0
+    for i in 0..a.len { let d = a[i] >> 63; a[i] = (a[i] << 1) | top; top = d }
+    let t = a.to_vec()
+    let b = sub_from(mut t, n)
+    take_if(mut a, std.crypto.ct_mask_u64(top | (b ^ 1)), t)
+}
+
+/// An odd modulus with what multiplication needs
+pub struct Mont { n: Vec<u64>, n0: u64, rr: Vec<u64>, one: Vec<u64> }
+/// n is odd, above 1, and its highest word is not zero
+pub fn Mont.new(n: [u64]) -> Mont {
+    let l = n.len
+    let bits = vt_bits(n)
+    let x: Vec<u64> = Vec.filled(l, 0u64)
+    x[(bits - 1) / 64] = 1u64 << ((bits - 1) % 64)
+    for _ in 0..l * 64 - bits + 1 { mod_double(mut x, n) }
+    let m = Mont { n: n.to_vec(), n0: mont_n0(n[0]), rr: x.clone(), one: x }
+    // the square of R = 2^(64 l) is 2^(64 l) in Montgomery form, by squaring and doubling from 1
+    let e = l * 64
+    let i: u64 = 64 - e.leading_zeros()
+    let v = m.one.clone()
+    while i > 0 {
+        i = i - 1
+        v = m.mul(v, v)
+        if (e >> i) & 1 == 1 { mod_double(mut v, m.n) }
+    }
+    m.rr = v
+    m
+}
+pub fn Mont.mul(m: Mont, a: [u64], b: [u64]) -> Vec<u64> {
+    let l = m.n.len()
+    let t: Vec<u64> = Vec.filled(l + 2, 0u64)
+    let r: Vec<u64> = Vec.filled(l, 0u64)
+    mont_mul(m.n, m.n0, a, b, mut t, mut r)
+    r
+}
+/// a mod n in Montgomery form, for an a of any length
+pub fn Mont.enter(m: Mont, a: [u64]) -> Vec<u64> {
+    let l = m.n.len()
+    let r: Vec<u64> = Vec.filled(l, 0u64)
+    let at = (a.len + l - 1) / l * l
+    while at > 0 {
+        at = at - l
+        let part: Vec<u64> = Vec.filled(l, 0u64)
+        for i in 0..l { if at + i < a.len { part[i] = a[at + i] } }
+        r = m.mul(r, m.rr)
+        m.add(mut r, m.mul(part, m.rr))
+    }
+    r
+}
+pub fn Mont.leave(m: Mont, a: [u64]) -> Vec<u64> {
+    let one: Vec<u64> = Vec.filled(m.n.len(), 0u64)
+    one[0] = 1
+    m.mul(a, one)
+}
+/// a += b mod n
+pub fn Mont.add(m: Mont, mut a: [u64], b: [u64]) {
+    let c = add_to(mut a, b)
+    let t = a.to_vec()
+    let d = sub_from(mut t, m.n)
+    take_if(mut a, std.crypto.ct_mask_u64(c | (d ^ 1)), t)
+}
+/// a -= b mod n
+pub fn Mont.sub(m: Mont, mut a: [u64], b: [u64]) {
+    let c = sub_from(mut a, b)
+    let t = a.to_vec()
+    let _ = add_to(mut t, m.n)
+    take_if(mut a, std.crypto.ct_mask_u64(c), t)
+}
+/// base^e, both sides in Montgomery form. The time depends on the number of words of e only: windows of five
+/// bits, each with a look at the whole table.
+pub fn Mont.pow(m: Mont, base: [u64], e: [u64]) -> Vec<u64> {
+    let l = m.n.len()
+    let w: u64 = if e.len <= 1 { 2 } else if e.len <= 4 { 4 } else { 5 }
+    let size = 1u64 << w
+    let table: Vec<u64> = Vec.filled(size * l, 0u64)
+    let t: Vec<u64> = Vec.filled(l + 2, 0u64)
+    let r = m.one.clone()
+    let x = m.one.clone()
+    for i in 0..size {
+        for j in 0..l { table[i * l + j] = x[j] }
+        mont_mul(m.n, m.n0, x, base, mut t, mut r)
+        std.mem.swap(mut x, mut r)
+    }
+    r = m.one.clone()
+    let i = (e.len * 64 + w - 1) / w
+    while i > 0 {
+        i = i - 1
+        for _ in 0..w { mont_mul(m.n, m.n0, r, r, mut t, mut x); std.mem.swap(mut x, mut r) }
+        let at = i * w
+        let d = e[at / 64] >> (at % 64)
+        if at % 64 + w > 64 && at / 64 + 1 < e.len { d = d | (e[at / 64 + 1] << (64 - at % 64)) }
+        d = d & (size - 1)
+        for j in 0..l { x[j] = 0 }
+        for k in 0..size {
+            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(k ^ d))
+            for j in 0..l { x[j] = x[j] | (table[k * l + j] & mask) }
+        }
+        let y: Vec<u64> = Vec.filled(l, 0u64)
+        mont_mul(m.n, m.n0, r, x, mut t, mut y)
+        r = y
+    }
+    wipe_limbs(mut table)
+    r
+}
+/// base^e for a public exponent
+pub fn Mont.vt_pow(m: Mont, base: [u64], e: [u64]) -> Vec<u64> {
+    let r = m.one.clone()
+    let i = vt_bits(e)
+    while i > 0 {
+        i = i - 1
+        r = m.mul(r, r)
+        if (e[i / 64] >> (i % 64)) & 1 == 1 { r = m.mul(r, base) }
+    }
+    r
+}
+/// base^e mod n in plain numbers of any length; n is odd and above 1
+pub fn mod_pow(base: [u8], e: [u8], n: [u8]) -> Vec<u8> {
+    let m = Mont.new(limbs_of(n, vt_words(n)))
+    let r = m.leave(m.pow(m.enter(limbs_of(base, (base.len + 7) / 8)), limbs_of(e, std.num.max((e.len + 7) / 8, 1))))
+    bytes_of(r, n.len)
+}
+
+// ---------------------------------------------------------------- primes
+
+/// The odd primes below 2^14 or so, for sieving
+priv fn small_primes(limit: u64) -> Vec<u64> {
+    let sieve: Vec<u8> = Vec.filled(limit, 0u8)
+    let r: Vec<u64> = []
+    let i: u64 = 3
+    while i < limit {
+        if sieve[i] == 0 { r.push(i); let j = i * i; while j < limit { sieve[j] = 1; j = j + 2 * i } }
+        i = i + 2
+    }
+    r
+}
+/// A random number below the bound (not zero), without bias
+pub fn random_below(bound: [u64]) -> Vec<u64> needs { Libc } {
+    let bits = vt_bits(bound)
+    let words = (bits + 63) / 64
+    while true {
+        let b = random_bytes(words * 8)
+        let r = limbs_of(b, bound.len)
+        wipe(mut b)
+        if bits % 64 != 0 { r[words - 1] = r[words - 1] & ((1u64 << (bits % 64)) - 1) }
+        if (less_mask(r, bound) & ~zero_mask(r)) != 0 { return r }
+    }
+    []
+}
+/// Miller-Rabin with random bases for an odd n above 3
+pub fn miller_rabin(n: [u64], rounds: u64) -> bool needs { Libc } {
+    let m = Mont.new(n)
+    let d = n.to_vec()
+    d[0] = d[0] - 1
+    let minus = d.clone()
+    let s: u64 = 0
+    while d[0] & 1 == 0 { shr1(mut d, 0); s = s + 1 }
+    let minus_one = m.enter(minus)
+    let e = d
+    for _ in 0..rounds {
+        // a base from 1 to n - 2; the base 1 tells nothing, and is as rare as can be
+        let x = m.pow(m.enter(random_below(minus)), e)
+        if vt_cmp(x, m.one) == 0 || vt_cmp(x, minus_one) == 0 { continue }
+        let ok = false
+        for _ in 1..s {
+            x = m.mul(x, x)
+            if vt_cmp(x, minus_one) == 0 { ok = true; break }
+        }
+        if !ok { return false }
+    }
+    true
+}
+/// Whether a public number is prime, but for a chance of at most 4^-rounds
+pub fn is_prime(n: [u64], rounds: u64) -> bool needs { Libc } {
+    let bits = vt_bits(n)
+    if bits <= 1 { return false }
+    if n[0] & 1 == 0 { return bits == 2 && n[0] == 2 }
+    for p in small_primes(2048) {
+        if mod_small(n, p) == 0 { return bits <= 64 && n[0] == p }
+    }
+    if bits <= 22 { return true }
+    miller_rabin(n[0..(bits + 63) / 64], rounds)
+}
+/// A random prime of exactly so many bits with the two highest set (when there are more than two), or one bit when
+/// `top` is false. With `safe`, (p - 1) / 2 is prime as well. With `add` not empty, p mod add = rem.
+/// Empty when no such prime was found, which can only be for few bits or an unfortunate `add`.
+pub fn gen_prime(bits: u64, safe: bool, top: bool, add: [u64], rem: [u64]) -> Vec<u64> needs { Libc } requires bits >= 2 {
+    let words = (bits + 63) / 64
+    let primes = small_primes(if bits < 24 { 64 } else if bits < 512 { 2048 } else { 16384 })
+    let rounds: u64 = if bits >= 1024 { 8 } else if bits >= 512 { 12 } else { 40 }
+    for _ in 0..100000u64 {
+        let b = random_bytes(words * 8)
+        let p = limbs_of(b, words)
+        wipe(mut b)
+        if bits % 64 != 0 { p[words - 1] = p[words - 1] & ((1u64 << (bits % 64)) - 1) }
+        p[(bits - 1) / 64] = p[(bits - 1) / 64] | (1u64 << ((bits - 1) % 64))
+        if top && bits > 2 { p[(bits - 2) / 64] = p[(bits - 2) / 64] | (1u64 << ((bits - 2) % 64)) }
+        let step: Vec<u64> = Vec.filled(words, 0u64)
+        if add.len > 0 {
+            // down to a multiple of add, and up by rem
+            if vt_bits(add) > bits { return [] }
+            for i in 0..words { step[i] = if i < add.len { add[i] } else { 0 } }
+            if vt_cmp(add, p) > 0 { for i in 0..words { p[i] = 0 } } else {
+                let over = vt_mod(p, step[0..(vt_bits(step) + 63) / 64])
+                let _ = sub_from(mut p, over)
+            }
+            if add_to(mut p, rem) == 1 { continue }
+            if step[0] & 1 == 1 { mod_free_double(mut step); if p[0] & 1 == 0 { let _ = add_to(mut p, add) } }
+        } else {
+            step[0] = if safe && bits > 5 { 4 } else { 2 }
+            p[0] = p[0] | (if safe && bits > 5 { 3 } else { 1 })
+        }
+        // walk from here in steps, throwing out multiples of small primes by their remainders
+        let left: Vec<u64> = []
+        let by: Vec<u64> = []
+        for q in primes { left.push(mod_small(p, q)); by.push(mod_small(step, q)) }
+        for _ in 0..(if bits < 64 { 64u64 } else { 4 * bits }) {
+            if vt_bits(p) != bits { break }
+            let good = true
+            for i in 0..primes.len() {
+                let q = primes[i]
+                if (left[i] == 0 || (safe && left[i] == 1)) && good {
+                    // a small prime itself is fine
+                    if bits > 32 || (left[i] == 0 && p[0] != q) || (left[i] == 1 && p[0] != 2 * q + 1 && p[0] > 3) { good = false }
+                }
+                left[i] = (left[i] + by[i]) % q
+            }
+            if good && (p[0] & 1 == 1) {
+                let half: Vec<u64> = p.clone()
+                if safe { shr1(mut half, 0) }
+                // one round on each first: nearly everything falls there
+                if passes(p, 1) && (!safe || passes(half, 1)) && passes(p, rounds) && (!safe || passes(half, rounds)) { return p }
+            }
+            if add_to(mut p, step) == 1 { break }
+        }
+    }
+    []
+}
+priv fn passes(n: [u64], rounds: u64) -> bool needs { Libc } { if vt_bits(n) <= 22 { is_prime(n, 1) } else { miller_rabin(n[0..(vt_bits(n) + 63) / 64], rounds) } }
+/// twice a step; when that does not fit there is no next step, and adding all ones always overflows
+priv fn mod_free_double(mut a: [u64]) { let c: u64 = 0; for i in 0..a.len { let d = a[i] >> 63; a[i] = (a[i] << 1) | c; c = d }; if c == 1 { for i in 0..a.len { a[i] = 0xFFFFFFFFFFFFFFFF } } }
+/// cuts or fills up to n words
+pub fn fit_limbs(mut a: Vec<u64>, n: u64) { a.truncate(n); while a.len() < n { a.push(0) } }

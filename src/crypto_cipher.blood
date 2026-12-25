@@ -1,0 +1,1481 @@
+/// Symmetric ciphers: AES, triple DES and ChaCha20, their modes of operation, and the MACs made from them.
+///
+/// AES is the "vector permute" construction (Hamburg, CHES 2009): the inversion in GF(2^8) is done in the tower
+/// field GF((2^4)^2), where every lookup has sixteen entries and is one byte shuffle in a register. Neither the
+/// key nor the data is ever used as a memory address or decides a branch. DES looks its S-boxes
+/// up in the same way. GHASH multiplies with carry-less products and Poly1305 with integer ones.
+namespace bode
+
+// ---------------------------------------------------------------- AES
+
+// Nibble tables (each twice, once per 128-bit lane), derived by a script from the definition of the S-box:
+// F_* and I_* map a byte into the tower field, for the S-box and for its inverse; INV and INVA are the
+// inversion there; S1/S2 are the S-box times 1 and 2, I9..I14 the inverse S-box times 9, 11, 13 and 14.
+priv const T_S1_U: [u8; 32] = [
+    0x00, 0xc7, 0xbd, 0x6f, 0x17, 0x6d, 0xd2, 0xd0, 0x78, 0xa8, 0x02, 0xc5, 0x7a, 0xbf, 0xaa, 0x15,
+    0x00, 0xc7, 0xbd, 0x6f, 0x17, 0x6d, 0xd2, 0xd0, 0x78, 0xa8, 0x02, 0xc5, 0x7a, 0xbf, 0xaa, 0x15,
+]
+priv const T_S1_T: [u8; 32] = [
+    0x00, 0x6a, 0xbb, 0x5f, 0xa5, 0x74, 0xe4, 0xcf, 0xfa, 0x35, 0x2b, 0x41, 0xd1, 0x90, 0x1e, 0x8e,
+    0x00, 0x6a, 0xbb, 0x5f, 0xa5, 0x74, 0xe4, 0xcf, 0xfa, 0x35, 0x2b, 0x41, 0xd1, 0x90, 0x1e, 0x8e,
+]
+priv const T_S2_U: [u8; 32] = [
+    0x00, 0x95, 0x61, 0xde, 0x2e, 0xda, 0xbf, 0xbb, 0xf0, 0x4b, 0x04, 0x91, 0xf4, 0x65, 0x4f, 0x2a,
+    0x00, 0x95, 0x61, 0xde, 0x2e, 0xda, 0xbf, 0xbb, 0xf0, 0x4b, 0x04, 0x91, 0xf4, 0x65, 0x4f, 0x2a,
+]
+priv const T_S2_T: [u8; 32] = [
+    0x00, 0xd4, 0x6d, 0xbe, 0x51, 0xe8, 0xd3, 0x85, 0xef, 0x6a, 0x56, 0x82, 0xb9, 0x3b, 0x3c, 0x07,
+    0x00, 0xd4, 0x6d, 0xbe, 0x51, 0xe8, 0xd3, 0x85, 0xef, 0x6a, 0x56, 0x82, 0xb9, 0x3b, 0x3c, 0x07,
+]
+priv const T_F_LO: [u8; 32] = [
+    0x00, 0x70, 0x2a, 0x5a, 0x98, 0xe8, 0xb2, 0xc2, 0x08, 0x78, 0x22, 0x52, 0x90, 0xe0, 0xba, 0xca,
+    0x00, 0x70, 0x2a, 0x5a, 0x98, 0xe8, 0xb2, 0xc2, 0x08, 0x78, 0x22, 0x52, 0x90, 0xe0, 0xba, 0xca,
+]
+priv const T_F_HI: [u8; 32] = [
+    0x00, 0x4d, 0x7c, 0x31, 0x7d, 0x30, 0x01, 0x4c, 0x81, 0xcc, 0xfd, 0xb0, 0xfc, 0xb1, 0x80, 0xcd,
+    0x00, 0x4d, 0x7c, 0x31, 0x7d, 0x30, 0x01, 0x4c, 0x81, 0xcc, 0xfd, 0xb0, 0xfc, 0xb1, 0x80, 0xcd,
+]
+priv const T_I1_U: [u8; 32] = [
+    0x00, 0x40, 0xf9, 0x7e, 0x53, 0xea, 0x87, 0x13, 0x2d, 0x3e, 0x94, 0xd4, 0xb9, 0x6d, 0xaa, 0xc7,
+    0x00, 0x40, 0xf9, 0x7e, 0x53, 0xea, 0x87, 0x13, 0x2d, 0x3e, 0x94, 0xd4, 0xb9, 0x6d, 0xaa, 0xc7,
+]
+priv const T_I1_T: [u8; 32] = [
+    0x00, 0x1d, 0x44, 0x93, 0x0f, 0x56, 0xd7, 0x12, 0x9c, 0x8e, 0xc5, 0xd8, 0x59, 0x81, 0x4b, 0xca,
+    0x00, 0x1d, 0x44, 0x93, 0x0f, 0x56, 0xd7, 0x12, 0x9c, 0x8e, 0xc5, 0xd8, 0x59, 0x81, 0x4b, 0xca,
+]
+priv const T_I9_U: [u8; 32] = [
+    0x00, 0x76, 0x70, 0xa3, 0xfd, 0xfb, 0xd3, 0x8b, 0x5e, 0xd5, 0x58, 0x2e, 0x06, 0x28, 0x8d, 0xa5,
+    0x00, 0x76, 0x70, 0xa3, 0xfd, 0xfb, 0xd3, 0x8b, 0x5e, 0xd5, 0x58, 0x2e, 0x06, 0x28, 0x8d, 0xa5,
+]
+priv const T_I9_T: [u8; 32] = [
+    0x00, 0xf5, 0x52, 0x67, 0x77, 0xd0, 0x35, 0x82, 0x10, 0x92, 0xb7, 0x42, 0xa7, 0xe5, 0x25, 0xc0,
+    0x00, 0xf5, 0x52, 0x67, 0x77, 0xd0, 0x35, 0x82, 0x10, 0x92, 0xb7, 0x42, 0xa7, 0xe5, 0x25, 0xc0,
+]
+priv const T_I11_U: [u8; 32] = [
+    0x00, 0xf6, 0x99, 0x5f, 0x5b, 0x34, 0xc6, 0xad, 0x04, 0xa9, 0x6b, 0x9d, 0x6f, 0xf2, 0xc2, 0x30,
+    0x00, 0xf6, 0x99, 0x5f, 0x5b, 0x34, 0xc6, 0xad, 0x04, 0xa9, 0x6b, 0x9d, 0x6f, 0xf2, 0xc2, 0x30,
+]
+priv const T_I11_T: [u8; 32] = [
+    0x00, 0xcf, 0xda, 0x5a, 0x69, 0x7c, 0x80, 0xa6, 0x33, 0x95, 0x26, 0xe9, 0x15, 0xfc, 0xb3, 0x4f,
+    0x00, 0xcf, 0xda, 0x5a, 0x69, 0x7c, 0x80, 0xa6, 0x33, 0x95, 0x26, 0xe9, 0x15, 0xfc, 0xb3, 0x4f,
+]
+priv const T_I13_U: [u8; 32] = [
+    0x00, 0x6d, 0xb9, 0x40, 0xaa, 0x7e, 0xf9, 0xc7, 0xea, 0x2d, 0x3e, 0x53, 0xd4, 0x87, 0x13, 0x94,
+    0x00, 0x6d, 0xb9, 0x40, 0xaa, 0x7e, 0xf9, 0xc7, 0xea, 0x2d, 0x3e, 0x53, 0xd4, 0x87, 0x13, 0x94,
+]
+priv const T_I13_T: [u8; 32] = [
+    0x00, 0x81, 0x59, 0x1d, 0x4b, 0x93, 0x44, 0xca, 0x56, 0x9c, 0x8e, 0x0f, 0xd8, 0xd7, 0x12, 0xc5,
+    0x00, 0x81, 0x59, 0x1d, 0x4b, 0x93, 0x44, 0xca, 0x56, 0x9c, 0x8e, 0x0f, 0xd8, 0xd7, 0x12, 0xc5,
+]
+priv const T_I14_U: [u8; 32] = [
+    0x00, 0xad, 0xa9, 0xc2, 0x5f, 0x5b, 0x6b, 0xf2, 0x9d, 0x6f, 0x99, 0x34, 0x04, 0x30, 0xf6, 0xc6,
+    0x00, 0xad, 0xa9, 0xc2, 0x5f, 0x5b, 0x6b, 0xf2, 0x9d, 0x6f, 0x99, 0x34, 0x04, 0x30, 0xf6, 0xc6,
+]
+priv const T_I14_T: [u8; 32] = [
+    0x00, 0xa6, 0x95, 0xb3, 0x5a, 0x69, 0x26, 0xfc, 0xe9, 0x15, 0xda, 0x7c, 0x33, 0x4f, 0xcf, 0x80,
+    0x00, 0xa6, 0x95, 0xb3, 0x5a, 0x69, 0x26, 0xfc, 0xe9, 0x15, 0xda, 0x7c, 0x33, 0x4f, 0xcf, 0x80,
+]
+priv const T_I_LO: [u8; 32] = [
+    0x00, 0x5f, 0x54, 0x0b, 0x04, 0x5b, 0x50, 0x0f, 0x1a, 0x45, 0x4e, 0x11, 0x1e, 0x41, 0x4a, 0x15,
+    0x00, 0x5f, 0x54, 0x0b, 0x04, 0x5b, 0x50, 0x0f, 0x1a, 0x45, 0x4e, 0x11, 0x1e, 0x41, 0x4a, 0x15,
+]
+priv const T_I_HI: [u8; 32] = [
+    0x00, 0x65, 0x05, 0x60, 0xe6, 0x83, 0xe3, 0x86, 0x94, 0xf1, 0x91, 0xf4, 0x72, 0x17, 0x77, 0x12,
+    0x00, 0x65, 0x05, 0x60, 0xe6, 0x83, 0xe3, 0x86, 0x94, 0xf1, 0x91, 0xf4, 0x72, 0x17, 0x77, 0x12,
+]
+priv const T_INV: [u8; 32] = [
+    0x80, 0x01, 0x08, 0x0d, 0x0f, 0x06, 0x05, 0x0e, 0x02, 0x0c, 0x0b, 0x0a, 0x09, 0x03, 0x07, 0x04,
+    0x80, 0x01, 0x08, 0x0d, 0x0f, 0x06, 0x05, 0x0e, 0x02, 0x0c, 0x0b, 0x0a, 0x09, 0x03, 0x07, 0x04,
+]
+priv const T_INVA: [u8; 32] = [
+    0x80, 0x07, 0x0b, 0x0f, 0x06, 0x0a, 0x04, 0x01, 0x09, 0x08, 0x05, 0x02, 0x0c, 0x0e, 0x0d, 0x03,
+    0x80, 0x07, 0x0b, 0x0f, 0x06, 0x0a, 0x04, 0x01, 0x09, 0x08, 0x05, 0x02, 0x0c, 0x0e, 0x0d, 0x03,
+]
+priv const T_SR0: [u8; 32] = [
+    0x00, 0x05, 0x0a, 0x0f, 0x04, 0x09, 0x0e, 0x03, 0x08, 0x0d, 0x02, 0x07, 0x0c, 0x01, 0x06, 0x0b,
+    0x00, 0x05, 0x0a, 0x0f, 0x04, 0x09, 0x0e, 0x03, 0x08, 0x0d, 0x02, 0x07, 0x0c, 0x01, 0x06, 0x0b,
+]
+priv const T_IR0: [u8; 32] = [
+    0x00, 0x0d, 0x0a, 0x07, 0x04, 0x01, 0x0e, 0x0b, 0x08, 0x05, 0x02, 0x0f, 0x0c, 0x09, 0x06, 0x03,
+    0x00, 0x0d, 0x0a, 0x07, 0x04, 0x01, 0x0e, 0x0b, 0x08, 0x05, 0x02, 0x0f, 0x0c, 0x09, 0x06, 0x03,
+]
+priv const T_SR1: [u8; 32] = [
+    0x05, 0x0a, 0x0f, 0x00, 0x09, 0x0e, 0x03, 0x04, 0x0d, 0x02, 0x07, 0x08, 0x01, 0x06, 0x0b, 0x0c,
+    0x05, 0x0a, 0x0f, 0x00, 0x09, 0x0e, 0x03, 0x04, 0x0d, 0x02, 0x07, 0x08, 0x01, 0x06, 0x0b, 0x0c,
+]
+priv const T_IR1: [u8; 32] = [
+    0x0d, 0x0a, 0x07, 0x00, 0x01, 0x0e, 0x0b, 0x04, 0x05, 0x02, 0x0f, 0x08, 0x09, 0x06, 0x03, 0x0c,
+    0x0d, 0x0a, 0x07, 0x00, 0x01, 0x0e, 0x0b, 0x04, 0x05, 0x02, 0x0f, 0x08, 0x09, 0x06, 0x03, 0x0c,
+]
+priv const T_ROT1: [u8; 32] = [
+    0x01, 0x02, 0x03, 0x00, 0x05, 0x06, 0x07, 0x04, 0x09, 0x0a, 0x0b, 0x08, 0x0d, 0x0e, 0x0f, 0x0c,
+    0x01, 0x02, 0x03, 0x00, 0x05, 0x06, 0x07, 0x04, 0x09, 0x0a, 0x0b, 0x08, 0x0d, 0x0e, 0x0f, 0x0c,
+]
+priv const T_SR2: [u8; 32] = [
+    0x0a, 0x0f, 0x00, 0x05, 0x0e, 0x03, 0x04, 0x09, 0x02, 0x07, 0x08, 0x0d, 0x06, 0x0b, 0x0c, 0x01,
+    0x0a, 0x0f, 0x00, 0x05, 0x0e, 0x03, 0x04, 0x09, 0x02, 0x07, 0x08, 0x0d, 0x06, 0x0b, 0x0c, 0x01,
+]
+priv const T_IR2: [u8; 32] = [
+    0x0a, 0x07, 0x00, 0x0d, 0x0e, 0x0b, 0x04, 0x01, 0x02, 0x0f, 0x08, 0x05, 0x06, 0x03, 0x0c, 0x09,
+    0x0a, 0x07, 0x00, 0x0d, 0x0e, 0x0b, 0x04, 0x01, 0x02, 0x0f, 0x08, 0x05, 0x06, 0x03, 0x0c, 0x09,
+]
+priv const T_ROT2: [u8; 32] = [
+    0x02, 0x03, 0x00, 0x01, 0x06, 0x07, 0x04, 0x05, 0x0a, 0x0b, 0x08, 0x09, 0x0e, 0x0f, 0x0c, 0x0d,
+    0x02, 0x03, 0x00, 0x01, 0x06, 0x07, 0x04, 0x05, 0x0a, 0x0b, 0x08, 0x09, 0x0e, 0x0f, 0x0c, 0x0d,
+]
+priv const T_SR3: [u8; 32] = [
+    0x0f, 0x00, 0x05, 0x0a, 0x03, 0x04, 0x09, 0x0e, 0x07, 0x08, 0x0d, 0x02, 0x0b, 0x0c, 0x01, 0x06,
+    0x0f, 0x00, 0x05, 0x0a, 0x03, 0x04, 0x09, 0x0e, 0x07, 0x08, 0x0d, 0x02, 0x0b, 0x0c, 0x01, 0x06,
+]
+priv const T_IR3: [u8; 32] = [
+    0x07, 0x00, 0x0d, 0x0a, 0x0b, 0x04, 0x01, 0x0e, 0x0f, 0x08, 0x05, 0x02, 0x03, 0x0c, 0x09, 0x06,
+    0x07, 0x00, 0x0d, 0x0a, 0x0b, 0x04, 0x01, 0x0e, 0x0f, 0x08, 0x05, 0x02, 0x03, 0x0c, 0x09, 0x06,
+]
+priv const T_ROT3: [u8; 32] = [
+    0x03, 0x00, 0x01, 0x02, 0x07, 0x04, 0x05, 0x06, 0x0b, 0x08, 0x09, 0x0a, 0x0f, 0x0c, 0x0d, 0x0e,
+    0x03, 0x00, 0x01, 0x02, 0x07, 0x04, 0x05, 0x06, 0x0b, 0x08, 0x09, 0x0a, 0x0f, 0x0c, 0x0d, 0x0e,
+]
+
+pub struct Aes { ek: [u8; 480], dk: [u8; 480], rounds: u64 }
+
+@inline(always) priv fn t32(t: [u8; 32], i: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.swizzle(std.simd.u8x32.from_array(t), i) }
+@inline(always) priv fn t16(t: [u8; 32], i: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), i) }
+/// the bytes of x in the order t gives
+@inline(always) priv fn p32(t: [u8; 32], x: simd<u8, 32>) -> simd<u8, 32> { std.simd.u8x32.swizzle(x, std.simd.u8x32.from_array(t)) }
+@inline(always) priv fn p16(t: [u8; 32], x: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(x, std.simd.u8x16.load(t, 0)) }
+/// the two table indices of the inverse of x in the tower field
+@inline(always) priv fn nib32(lo: [u8; 32], hi: [u8; 32], x: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let m = std.simd.u8x32.splat(15)
+    let y = t32(lo, x & m) ^ t32(hi, x >> 4)
+    let (i, k) = (y >> 4, y & m)
+    let ak = t32(T_INVA, k)
+    let j = i ^ k
+    (t32(T_INV, t32(T_INV, i) ^ ak) ^ j, t32(T_INV, t32(T_INV, j) ^ ak) ^ i)
+}
+@inline(always) priv fn nib16(lo: [u8; 32], hi: [u8; 32], x: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let m = std.simd.u8x16.splat(15)
+    let y = t16(lo, x & m) ^ t16(hi, x >> 4)
+    let (i, k) = (y >> 4, y & m)
+    let ak = t16(T_INVA, k)
+    let j = i ^ k
+    (t16(T_INV, t16(T_INV, i) ^ ak) ^ j, t16(T_INV, t16(T_INV, j) ^ ak) ^ i)
+}
+// The constant 0x63 of the S-box is folded into the round keys.
+@inline(always) priv fn enc_round32(x: simd<u8, 32>, k: simd<u8, 32>) -> simd<u8, 32> {
+    let (i, j) = nib32(T_F_LO, T_F_HI, x)
+    let a = t32(T_S1_U, i) ^ t32(T_S1_T, j)
+    let b = t32(T_S2_U, i) ^ t32(T_S2_T, j)
+    k ^ p32(T_SR0, b) ^ p32(T_SR1, a ^ b) ^ p32(T_SR2, a) ^ p32(T_SR3, a)
+}
+@inline(always) priv fn enc_round16(x: simd<u8, 16>, k: simd<u8, 16>) -> simd<u8, 16> {
+    let (i, j) = nib16(T_F_LO, T_F_HI, x)
+    let a = t16(T_S1_U, i) ^ t16(T_S1_T, j)
+    let b = t16(T_S2_U, i) ^ t16(T_S2_T, j)
+    k ^ p16(T_SR0, b) ^ p16(T_SR1, a ^ b) ^ p16(T_SR2, a) ^ p16(T_SR3, a)
+}
+@inline(always) priv fn enc_last32(x: simd<u8, 32>, k: simd<u8, 32>) -> simd<u8, 32> {
+    let (i, j) = nib32(T_F_LO, T_F_HI, x)
+    k ^ p32(T_SR0, t32(T_S1_U, i) ^ t32(T_S1_T, j))
+}
+@inline(always) priv fn dec_round32(x: simd<u8, 32>, k: simd<u8, 32>) -> simd<u8, 32> {
+    let (i, j) = nib32(T_I_LO, T_I_HI, x)
+    k ^ p32(T_IR0, t32(T_I14_U, i) ^ t32(T_I14_T, j)) ^ p32(T_IR1, t32(T_I11_U, i) ^ t32(T_I11_T, j))
+        ^ p32(T_IR2, t32(T_I13_U, i) ^ t32(T_I13_T, j)) ^ p32(T_IR3, t32(T_I9_U, i) ^ t32(T_I9_T, j))
+}
+@inline(always) priv fn dec_last32(x: simd<u8, 32>, k: simd<u8, 32>) -> simd<u8, 32> {
+    let (i, j) = nib32(T_I_LO, T_I_HI, x)
+    k ^ p32(T_IR0, t32(T_I1_U, i) ^ t32(T_I1_T, j))
+}
+@inline(always) priv fn key32(k: [u8; 480], r: u64) -> simd<u8, 32> { std.simd.u8x32.load(k, r * 32) }
+
+/// the S-box on each byte
+priv fn aes_sub(x: simd<u8, 32>) -> simd<u8, 32> {
+    let (i, j) = nib32(T_F_LO, T_F_HI, x)
+    t32(T_S1_U, i) ^ t32(T_S1_T, j) ^ std.simd.u8x32.splat(0x63)
+}
+priv fn sub_word(w: u32) -> u32 {
+    let b: [u8; 32] = [0; 32]
+    std.bytes.store_u32_be_slice(mut b, 0, w)
+    let r = std.simd.u8x32.to_array(aes_sub(std.simd.u8x32.from_array(b)))
+    std.bytes.load_u32_be(r, 0)
+}
+@overflow(wrap) priv fn xtime32(x: simd<u8, 32>) -> simd<u8, 32> { (x << 1) ^ ((std.simd.u8x32.splat(0) - (x >> 7)) & std.simd.u8x32.splat(0x1b)) }
+
+/// The key schedule. The key has 16, 24 or 32 bytes.
+pub fn Aes.new(key: [u8]) -> Aes requires key.len == 16 || key.len == 24 || key.len == 32 {
+    let nk = key.len / 4
+    let a = Aes { ek: [0; 480], dk: [0; 480], rounds: nk + 6 }
+    let w: [u32; 60] = [0; 60]
+    defer std.mem.volatile_zero_slice(mut w)
+    for i in 0..nk { w[i] = std.bytes.load_u32_be(key, i * 4) }
+    let n = (a.rounds + 1) * 4
+    let rcon: u32 = 1
+    for i in nk..n {
+        let t = w[i - 1]
+        if i % nk == 0 {
+            t = sub_word(t.rotate_left(8)) ^ (rcon << 24)
+            rcon = if rcon == 0x80 { 0x1b } else { rcon << 1 }
+        } else if nk == 8 && i % 8 == 4 { t = sub_word(t) }
+        w[i] = w[i - nk] ^ t
+    }
+    let c = std.simd.u8x32.splat(0x63)
+    for r in 0..a.rounds + 1 {
+        for i in 0..4 { std.bytes.store_u32_be_slice(mut a.ek, r * 32 + i * 4, w[r * 4 + i]); std.bytes.store_u32_be_slice(mut a.ek, r * 32 + 16 + i * 4, w[r * 4 + i]) }
+        let k = std.simd.u8x32.load(a.ek, r * 32)
+        // decryption (the equivalent inverse cipher) runs over the keys backwards, InvMixColumns applied to
+        // the inner ones; its S-box takes x ^ 0x63, which is folded in as well
+        let d = if r == 0 { k } else if r == a.rounds { k ^ c } else {
+            let x2 = xtime32(k)
+            let x4 = xtime32(x2)
+            let x8 = xtime32(x4)
+            let x9 = x8 ^ k
+            c ^ x8 ^ x4 ^ x2 ^ p32(T_ROT1, x9 ^ x2) ^ p32(T_ROT2, x9 ^ x4) ^ p32(T_ROT3, x9)
+        }
+        std.simd.u8x32.store(d, mut a.dk, (a.rounds - r) * 32)
+        if r > 0 { std.simd.u8x32.store(k ^ c, mut a.ek, r * 32) }
+    }
+    a
+}
+pub fn Aes.wipe(mut c: Aes) { std.mem.volatile_zero_slice(mut c.ek); std.mem.volatile_zero_slice(mut c.dk) }
+
+/// one block
+@inline(always) priv fn Aes.enc16(c: Aes, x0: simd<u8, 16>) -> simd<u8, 16> {
+    let x = x0 ^ std.simd.u8x16.load(c.ek, 0)
+    let r: u64 = 1
+    while r < c.rounds { x = enc_round16(x, std.simd.u8x16.load(c.ek, r * 32)); r = r + 1 }
+    let (i, j) = nib16(T_F_LO, T_F_HI, x)
+    std.simd.u8x16.load(c.ek, r * 32) ^ p16(T_SR0, t16(T_S1_U, i) ^ t16(T_S1_T, j))
+}
+/// four blocks
+@inline(always) priv fn Aes.enc64(c: Aes, x0: simd<u8, 32>, y0: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let k = key32(c.ek, 0)
+    let (x, y) = (x0 ^ k, y0 ^ k)
+    let r: u64 = 1
+    while r < c.rounds { k = key32(c.ek, r); x = enc_round32(x, k); y = enc_round32(y, k); r = r + 1 }
+    k = key32(c.ek, r)
+    (enc_last32(x, k), enc_last32(y, k))
+}
+@inline(always) priv fn Aes.dec64(c: Aes, x0: simd<u8, 32>, y0: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let k = key32(c.dk, 0)
+    let (x, y) = (x0 ^ k, y0 ^ k)
+    let r: u64 = 1
+    while r < c.rounds { k = key32(c.dk, r); x = dec_round32(x, k); y = dec_round32(y, k); r = r + 1 }
+    k = key32(c.dk, r)
+    (dec_last32(x, k), dec_last32(y, k))
+}
+/// Encrypts or decrypts whole blocks in place, each on its own (ECB).
+pub fn Aes.blocks(c: Aes, enc: bool, mut b: [u8]) requires b.len % 16 == 0 {
+    let at: u64 = 0
+    while at + 64 <= b.len {
+        let x = std.simd.u8x32.load_slice(b, at)
+        let y = std.simd.u8x32.load_slice(b, at + 32)
+        let (p, q) = if enc { c.enc64(x, y) } else { c.dec64(x, y) }
+        std.simd.u8x32.store_slice(p, mut b, at)
+        std.simd.u8x32.store_slice(q, mut b, at + 32)
+        at = at + 64
+    }
+    if at == b.len { return }
+    if enc { while at < b.len { std.simd.u8x16.store_slice(c.enc16(std.simd.u8x16.load_slice(b, at)), mut b, at); at = at + 16 } }
+    else {
+        let t: [u8; 64] = [0; 64]
+        let n = b.len - at
+        let _ = std.slice.copy_from(mut t[0..n], b[at..b.len])
+        let (p, q) = c.dec64(std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32))
+        std.simd.u8x32.store(p, mut t, 0)
+        std.simd.u8x32.store(q, mut t, 32)
+        for i in 0..n { b[at + i] = t[i] }
+    }
+}
+
+// ---------------------------------------------------------------- DES
+
+priv const DES_IP: [u8; 64] = [
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4, 62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+]
+priv const DES_FP: [u8; 64] = [
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31, 38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27, 34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+]
+priv const DES_P: [u8; 32] = [16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10, 2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25]
+priv const DES_PC1: [u8; 56] = [
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+]
+priv const DES_PC2: [u8; 48] = [
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+]
+priv const DES_S: [u8; 512] = [
+    14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+    4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13,
+    15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+    0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9,
+    10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+    13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12,
+    7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+    10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14,
+    2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+    4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3,
+    12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+    9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13,
+    4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+    1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12,
+    13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+    7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11,
+]
+
+/// bits of x (from bits wide, numbered from 1 at the top) in the order of t
+priv fn permute(x: u64, from: u64, t: [u8]) -> u64 {
+    let r: u64 = 0
+    for p in t { r = (r << 1) | ((x >> (from - p.to_u64())) & 1) }
+    r
+}
+
+/// Triple DES, encrypt-decrypt-encrypt: the 48 round keys, each as eight groups of six bits (and room to load the last as a vector).
+pub struct Des { k: [u8; 392] }
+/// The key has 16 (two keys) or 24 bytes; its parity bits are not looked at.
+pub fn Des.new(key: [u8]) -> Des requires key.len == 16 || key.len == 24 {
+    let d = Des { k: [0; 392] }
+    for n in 0..3u64 {
+        let cd = permute(std.bytes.load_u64_be(key, if n == 2 && key.len == 16 { 0 } else { n * 8 }), 64, DES_PC1)
+        let (c, e) = (cd >> 28, cd & 0xfffffff)
+        for r in 0..16u64 {
+            let s: u64 = if r < 2 || r == 8 || r == 15 { 1 } else { 2 }
+            c = ((c << s) | (c >> (28 - s))) & 0xfffffff
+            e = ((e << s) | (e >> (28 - s))) & 0xfffffff
+            let k = permute((c << 28) | e, 56, DES_PC2)
+            // the middle key runs backwards
+            let at = (n * 16 + if n == 1 { 15 - r } else { r }) * 8
+            for i in 0..8u64 { d.k[at + i] = ((k >> (42 - 6 * i)) & 63).to_u8() }
+        }
+    }
+    d
+}
+pub fn Des.wipe(mut d: Des) { std.mem.volatile_zero_slice(mut d.k) }
+
+/// the round function
+@inline(always) @overflow(wrap)
+priv fn des_f(r: u32, k: simd<u8, 16>) -> u32 {
+    let b: [u8; 16] = [0; 16]
+    for i in 0..8u64 { b[i] = (r.rotate_left(((4 * i + 5) & 31).to_u32()) & 63).to_u8() }
+    let x = std.simd.u8x16.from_array(b) ^ k
+    let col = (x >> 1) & std.simd.u8x16.splat(15)
+    let row = ((x >> 4) & std.simd.u8x16.splat(2)) | (x & std.simd.u8x16.splat(1))
+    // every row of every S-box is looked up in all eight lanes, and the right one is kept
+    let zero = std.simd.u8x16.splat(0)
+    let lane = std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    let acc = zero
+    for y in 0..4u64 {
+        let mine = row == std.simd.u8x16.splat(y.to_u8())
+        let got = zero
+        for i in 0..8u64 {
+            let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(DES_S, i * 64 + y * 16), col)
+            got = got | std.simd.u8x16.select(lane == std.simd.u8x16.splat(i.to_u8()), v, zero)
+        }
+        acc = acc | std.simd.u8x16.select(mine, got, zero)
+    }
+    let s = std.simd.u8x16.to_array(acc)
+    let w: u32 = 0
+    for i in 0..8u64 { w = (w << 4) | s[i].to_u32() }
+    let out: u32 = 0
+    for i in 0..32u64 { out = (out << 1) | ((w >> (32 - DES_P[i].to_u32())) & 1) }
+    out
+}
+/// one block in place
+pub fn Des.block(d: Des, enc: bool, mut b: [u8]) requires b.len == 8 {
+    let v = permute(std.bytes.load_u64_be(b, 0), 64, DES_IP)
+    let (l, r) = ((v >> 32).to_u32(), (v & 0xffffffff).to_u32())
+    for n in 0..48u64 {
+        let t = l ^ des_f(r, std.simd.u8x16.load(d.k, 8 * if enc { n } else { 47 - n }))
+        l = r
+        r = t
+        if n & 15 == 15 { let u = l; l = r; r = u }
+    }
+    std.bytes.store_u64_be_slice(mut b, 0, permute((l.to_u64() << 32) | r.to_u64(), 64, DES_FP))
+}
+
+// ---------------------------------------------------------------- a block cipher of either kind
+
+pub struct Blk { bs: u64, a: Aes, d: Des }
+pub fn Blk.none() -> Blk { Blk { bs: 0, a: Aes { ek: [0; 480], dk: [0; 480], rounds: 0 }, d: Des { k: [0; 392] } } }
+pub fn Blk.aes(key: [u8]) -> Blk requires key.len == 16 || key.len == 24 || key.len == 32 { Blk { bs: 16, a: Aes.new(key), d: Des { k: [0; 392] } } }
+pub fn Blk.des(key: [u8]) -> Blk requires key.len == 16 || key.len == 24 { Blk { bs: 8, a: Aes { ek: [0; 480], dk: [0; 480], rounds: 0 }, d: Des.new(key) } }
+/// whole blocks in place, each on its own
+pub fn Blk.many(k: Blk, enc: bool, mut b: [u8]) {
+    if k.bs == 16 { k.a.blocks(enc, mut b); return }
+    let at: u64 = 0
+    while at + 8 <= b.len { k.d.block(enc, mut b[at..at + 8]); at = at + 8 }
+}
+/// encrypts one block, of 16 bytes with room for a DES block in the first eight
+priv fn Blk.one(k: Blk, mut b: [u8; 16]) {
+    if k.bs == 16 { std.simd.u8x16.store(k.a.enc16(std.simd.u8x16.load(b, 0)), mut b, 0) } else { k.d.block(true, mut b[0..8]) }
+}
+pub fn Blk.wipe(mut k: Blk) { k.a.wipe(); k.d.wipe() }
+
+/// dst ^= src
+@inline priv fn xor_into(mut dst: [u8], src: [u8]) requires src.len >= dst.len {
+    let i: u64 = 0
+    let n = dst.len
+    while i + 32 <= n { std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(dst, i) ^ std.simd.u8x32.load_slice(src, i), mut dst, i); i = i + 32 }
+    while i < n { dst[i] = dst[i] ^ src[i]; i = i + 1 }
+}
+@inline priv fn xor16(mut a: [u8; 16], b: [u8]) requires b.len >= 16 {
+    std.simd.u8x16.store(std.simd.u8x16.load(a, 0) ^ std.simd.u8x16.load_slice(b, 0), mut a, 0)
+}
+/// times x in GF(2^128) (GF(2^64) for eight bytes), most significant byte first
+@overflow(wrap) priv fn gf_double(mut b: [u8; 16], bs: u64) {
+    let hi = std.bytes.load_u64_be(b, 0)
+    if bs == 8 { std.bytes.store_u64_be_slice(mut b, 0, (hi << 1) ^ ((0 - (hi >> 63)) & 0x1b)); return }
+    let lo = std.bytes.load_u64_be(b, 8)
+    std.bytes.store_u64_be_slice(mut b, 0, (hi << 1) | (lo >> 63))
+    std.bytes.store_u64_be_slice(mut b, 8, (lo << 1) ^ ((0 - (hi >> 63)) & 0x87))
+}
+
+// ---------------------------------------------------------------- GHASH and POLYVAL
+
+/// Carry-less product, low half. The bits are spread so that carries fall into gaps and are masked away
+/// (as in BearSSL's ctmul64): only multiplications, so no table and no branch.
+@inline(always) @overflow(wrap)
+priv fn clmul_lo(x: u64, y: u64) -> u64 {
+    let (m0, m1, m2, m3): (u64, u64, u64, u64) = (0x1111111111111111, 0x2222222222222222, 0x4444444444444444, 0x8888888888888888)
+    let (x0, x1, x2, x3) = (x & m0, x & m1, x & m2, x & m3)
+    let (y0, y1, y2, y3) = (y & m0, y & m1, y & m2, y & m3)
+    (((x0 * y0) ^ (x1 * y3) ^ (x2 * y2) ^ (x3 * y1)) & m0) | (((x0 * y1) ^ (x1 * y0) ^ (x2 * y3) ^ (x3 * y2)) & m1)
+        | (((x0 * y2) ^ (x1 * y1) ^ (x2 * y0) ^ (x3 * y3)) & m2) | (((x0 * y3) ^ (x1 * y2) ^ (x2 * y1) ^ (x3 * y0)) & m3)
+}
+pub struct Ghash { h0: u64, h1: u64, r0: u64, r1: u64, y0: u64, y1: u64 }
+pub fn Ghash.new(h: [u8]) -> Ghash requires h.len >= 16 {
+    let (h1, h0) = (std.bytes.load_u64_be(h, 0), std.bytes.load_u64_be(h, 8))
+    Ghash { h0: h0, h1: h1, r0: h0.reverse_bits(), r1: h1.reverse_bits(), y0: 0, y1: 0 }
+}
+@overflow(wrap)
+pub fn Ghash.block(mut g: Ghash, a1: u64, a0: u64) {
+    let (y1, y0) = (g.y1 ^ a1, g.y0 ^ a0)
+    let (s0, s1) = (y0.reverse_bits(), y1.reverse_bits())
+    let z0 = clmul_lo(y0, g.h0)
+    let z1 = clmul_lo(y1, g.h1)
+    let z2 = clmul_lo(y0 ^ y1, g.h0 ^ g.h1) ^ z0 ^ z1
+    let w0 = clmul_lo(s0, g.r0)
+    let w1 = clmul_lo(s1, g.r1)
+    let w2 = (clmul_lo(s0 ^ s1, g.r0 ^ g.r1) ^ w0 ^ w1).reverse_bits() >> 1
+    let v0 = z0
+    let v1 = (w0.reverse_bits() >> 1) ^ z2
+    let v2 = z1 ^ w2
+    let v3 = w1.reverse_bits() >> 1
+    v3 = (v3 << 1) | (v2 >> 63)
+    v2 = (v2 << 1) | (v1 >> 63)
+    v1 = (v1 << 1) | (v0 >> 63)
+    v0 = v0 << 1
+    v2 = v2 ^ v0 ^ (v0 >> 1) ^ (v0 >> 2) ^ (v0 >> 7)
+    v1 = v1 ^ (v0 << 63) ^ (v0 << 62) ^ (v0 << 57)
+    v3 = v3 ^ v1 ^ (v1 >> 1) ^ (v1 >> 2) ^ (v1 >> 7)
+    v2 = v2 ^ (v1 << 63) ^ (v1 << 62) ^ (v1 << 57)
+    g.y0 = v2
+    g.y1 = v3
+}
+/// data, filled up with zeros to a whole block
+pub fn Ghash.update(mut g: Ghash, d: [u8]) {
+    let at: u64 = 0
+    while at + 16 <= d.len { g.block(std.bytes.load_u64_be(d, at), std.bytes.load_u64_be(d, at + 8)); at = at + 16 }
+    if at < d.len {
+        let b: [u8; 16] = [0; 16]
+        for i in at..d.len { b[i - at] = d[i] }
+        g.block(std.bytes.load_u64_be(b, 0), std.bytes.load_u64_be(b, 8))
+    }
+}
+/// POLYVAL is GHASH with the bytes of every block reversed
+priv fn Ghash.update_rev(mut g: Ghash, d: [u8]) {
+    let at: u64 = 0
+    while at < d.len {
+        let b: [u8; 16] = [0; 16]
+        for i in at..std.num.min(at + 16, d.len) { b[i - at] = d[i] }
+        g.block(std.bytes.load_u64_le(b, 8), std.bytes.load_u64_le(b, 0))
+        at = at + 16
+    }
+}
+pub fn Ghash.finish(g: Ghash) -> [u8; 16] {
+    let r: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut r, 0, g.y1)
+    std.bytes.store_u64_be_slice(mut r, 8, g.y0)
+    r
+}
+
+// ---------------------------------------------------------------- Poly1305
+
+/// RFC 8439, with five limbs of 26 bits
+pub struct Poly1305 { r: [u64; 5], h: [u64; 5], s: [u8; 16], buf: [u8; 16], n: u64 }
+pub fn Poly1305.new(key: [u8]) -> Poly1305 requires key.len == 32 {
+    let (a, b) = (std.bytes.load_u64_le(key, 0) & 0x0ffffffc0fffffff, std.bytes.load_u64_le(key, 8) & 0x0ffffffc0ffffffc)
+    let p = Poly1305 { r: limbs26(a, b, 0), h: [0; 5], s: [0; 16], buf: [0; 16], n: 0 }
+    let _ = std.slice.copy_from(mut p.s, key[16..32])
+    p
+}
+@inline(always) priv fn limbs26(a: u64, b: u64, top: u64) -> [u64; 5] {
+    let m: u64 = 0x3ffffff
+    [a & m, (a >> 26) & m, ((a >> 52) | (b << 12)) & m, (b >> 14) & m, (b >> 40) | (top << 24)]
+}
+@overflow(wrap)
+priv fn Poly1305.block(mut p: Poly1305, d: [u8], top: u64) requires d.len >= 16 {
+    let m = limbs26(std.bytes.load_u64_le(d, 0), std.bytes.load_u64_le(d, 8), top)
+    let (a0, a1, a2, a3, a4) = (p.h[0] + m[0], p.h[1] + m[1], p.h[2] + m[2], p.h[3] + m[3], p.h[4] + m[4])
+    let (r0, r1, r2, r3, r4) = (p.r[0], p.r[1], p.r[2], p.r[3], p.r[4])
+    let (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5)
+    let d0 = a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1
+    let d1 = a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2 + (d0 >> 26)
+    let d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3 + (d1 >> 26)
+    let d3 = a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * s4 + (d2 >> 26)
+    let d4 = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0 + (d3 >> 26)
+    let k: u64 = 0x3ffffff
+    let c = (d0 & k) + (d4 >> 26) * 5
+    p.h = [c & k, (d1 & k) + (c >> 26), d2 & k, d3 & k, d4 & k]
+}
+pub fn Poly1305.update(mut p: Poly1305, d: [u8]) {
+    let at: u64 = 0
+    while p.n > 0 && at < d.len {
+        p.buf[p.n] = d[at]
+        p.n = p.n + 1
+        at = at + 1
+        if p.n == 16 { let b = p.buf; p.block(b, 1); p.n = 0 }
+    }
+    while at + 16 <= d.len { p.block(d[at..at + 16], 1); at = at + 16 }
+    while at < d.len { p.buf[p.n] = d[at]; p.n = p.n + 1; at = at + 1 }
+}
+/// zeros up to a whole block, as the AEAD wants between its parts
+priv fn Poly1305.pad(mut p: Poly1305) { let z: [u8; 16] = [0; 16]; if p.n > 0 { p.update(z[0..16 - p.n]) } }
+@overflow(wrap)
+pub fn Poly1305.finish(mut p: Poly1305) -> [u8; 16] {
+    if p.n > 0 {
+        let b: [u8; 16] = [0; 16]
+        for i in 0..p.n { b[i] = p.buf[i] }
+        b[p.n] = 1
+        p.block(b, 0)
+    }
+    let k: u64 = 0x3ffffff
+    let h = p.h
+    // two passes of carries, then h or h - p, whichever is in range, without a branch
+    for _ in 0..2 {
+        for i in 0..4 { h[i + 1] = h[i + 1] + (h[i] >> 26); h[i] = h[i] & k }
+        h[0] = h[0] + (h[4] >> 26) * 5
+        h[4] = h[4] & k
+    }
+    h[1] = h[1] + (h[0] >> 26)
+    h[0] = h[0] & k
+    let g: [u64; 5] = [0; 5]
+    let c: u64 = 5
+    for i in 0..5 { let t = h[i] + c; g[i] = t & k; c = t >> 26 }
+    let mask = 0 - c
+    for i in 0..5 { h[i] = (h[i] & ~mask) | (g[i] & mask) }
+    let lo = h[0] | (h[1] << 26) | (h[2] << 52)
+    let hi = (h[2] >> 12) | (h[3] << 14) | (h[4] << 40)
+    let (s0, s1) = (std.bytes.load_u64_le(p.s, 0), std.bytes.load_u64_le(p.s, 8))
+    let a = lo + s0
+    let carry = ((lo & s0) | ((lo | s0) & ~a)) >> 63
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut out, 0, a)
+    std.bytes.store_u64_le_slice(mut out, 8, hi + s1 + carry)
+    out
+}
+
+// ---------------------------------------------------------------- CMAC
+
+/// NIST SP 800-38B over AES or triple DES
+pub struct Cmac { k: Blk, x: [u8; 16], buf: [u8; 16], n: u64 }
+pub fn Cmac.new(move k: Blk) -> Cmac { Cmac { k: k, x: [0; 16], buf: [0; 16], n: 0 } }
+pub fn Cmac.update(mut c: Cmac, d: [u8]) {
+    let bs = c.k.bs
+    let at: u64 = 0
+    // the last block is treated differently, so a full buffer waits until more comes
+    while at < d.len {
+        if c.n == bs {
+            for i in 0..bs { c.x[i] = c.x[i] ^ c.buf[i] }
+            c.k.one(mut c.x)
+            c.n = 0
+            if bs == 16 && d.len - at > 16 {
+                let v = std.simd.u8x16.load(c.x, 0)
+                while d.len - at > 16 { v = c.k.a.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
+                std.simd.u8x16.store(v, mut c.x, 0)
+            }
+        }
+        c.buf[c.n] = d[at]
+        c.n = c.n + 1
+        at = at + 1
+    }
+}
+/// the full MAC in the first bs bytes; the state is ready for another message afterwards
+pub fn Cmac.finish(mut c: Cmac) -> [u8; 16] {
+    let bs = c.k.bs
+    let l: [u8; 16] = [0; 16]
+    c.k.one(mut l)
+    gf_double(mut l, bs)
+    if c.n < bs {
+        gf_double(mut l, bs)
+        c.buf[c.n] = 0x80
+        for i in c.n + 1..bs { c.buf[i] = 0 }
+    }
+    let r = c.x
+    for i in 0..bs { r[i] = r[i] ^ c.buf[i] ^ l[i] }
+    c.k.one(mut r)
+    c.x = [0; 16]
+    c.n = 0
+    r
+}
+priv fn Cmac.of(mut c: Cmac, d: [u8]) -> [u8; 16] { c.update(d); c.finish() }
+
+// ---------------------------------------------------------------- the streaming cipher
+
+pub const M_ECB: u8 = 1
+pub const M_CBC: u8 = 2
+pub const M_CTS: u8 = 3
+pub const M_CTR: u8 = 4
+pub const M_CFB: u8 = 5
+pub const M_CFB8: u8 = 6
+pub const M_CFB1: u8 = 7
+pub const M_OFB: u8 = 8
+pub const M_GCM: u8 = 9
+pub const M_CCM: u8 = 10
+pub const M_OCB: u8 = 11
+pub const M_XTS: u8 = 12
+/// RFC 3394, RFC 5649, and both with the two directions of AES exchanged
+pub const M_KW: u8 = 13
+pub const M_KWP: u8 = 14
+pub const M_KW_INV: u8 = 15
+pub const M_KWP_INV: u8 = 16
+pub const M_SIV: u8 = 17
+pub const M_GCM_SIV: u8 = 18
+pub const M_CHACHA20: u8 = 19
+pub const M_CHACHA_POLY: u8 = 20
+/// RFC 3217 (triple DES)
+pub const M_DES_WRAP: u8 = 21
+
+/// what update and finish answer: done; not possible in this state; input that is not whole blocks; wrong padding
+/// or a wrong check value of a wrapped key; a tag that does not match
+pub const C_OK: u8 = 0
+pub const C_STATE: u8 = 1
+pub const C_LENGTH: u8 = 2
+pub const C_DECRYPT: u8 = 3
+pub const C_AUTH: u8 = 4
+
+pub struct Cipher {
+    mode: u8, enc: bool, k: Blk, k2: Blk
+    // the chaining block, counter, offset or tweak; and the current block of key stream, used up to pos
+    reg: [u8; 16], ks: [u8; 64], pos: u64
+    // input that is not a whole block yet
+    pend: Vec<u8>
+    pad: bool, cts: u8
+    // authenticated modes: the nonce, the additional data (with the length of each piece, for SIV), the tag
+    iv: Vec<u8>, aad: Vec<u8>, pieces: Vec<u64>, tag: [u8; 16], tag_len: u64, tag_set: bool
+    begun: bool, done: bool, total: u64
+    // the block that masks the tag (GCM), and OCB's checksum
+    j0: [u8; 16], sum: [u8; 16]
+    gh: Ghash, poly: Poly1305, key: [u8; 32], ctr: u32
+}
+
+/// Whether the mode takes its whole input in one call of update
+priv fn one_shot(m: u8) -> bool { m == M_CTS || m == M_CCM || (m >= M_XTS && m <= M_GCM_SIV) || m == M_DES_WRAP }
+
+/// A cipher ready for use, or none if the key or iv has a length the mode cannot take. `des` picks triple DES
+/// over AES for the modes both have. `tag_len` matters for the authenticated modes; `cts` is 1 to 3.
+pub fn Cipher.new(mode: u8, des: bool, enc: bool, key: [u8], iv: [u8], tag_len: u64, cts: u8) -> std.Option<Cipher> {
+    let zero = Ghash { h0: 0, h1: 0, r0: 0, r1: 0, y0: 0, y1: 0 }
+    let c = Cipher {
+        mode: mode, enc: enc, k: Blk.none(), k2: Blk.none(), reg: [0; 16], ks: [0; 64], pos: 64, pend: [], pad: true, cts: cts,
+        iv: iv.to_vec(), aad: [], pieces: [], tag: [0; 16], tag_len: tag_len, tag_set: false, begun: false, done: false, total: 0,
+        j0: [0; 16], sum: [0; 16], gh: zero, poly: Poly1305 { r: [0; 5], h: [0; 5], s: [0; 16], buf: [0; 16], n: 0 }, key: [0; 32], ctr: 0,
+    }
+    if tag_len > 16 { return .None }
+    if mode == M_CHACHA20 || mode == M_CHACHA_POLY {
+        if key.len != 32 { return .None }
+        let _ = std.slice.copy_from(mut c.key, key)
+        if mode == M_CHACHA20 {
+            if iv.len != 16 { return .None }
+            c.ctr = std.bytes.load_u32_le(iv, 0)
+            let _ = std.slice.copy_from(mut c.reg[0..12], iv[4..16])
+        } else {
+            if iv.len == 0 || iv.len > 12 { return .None }
+            // a short nonce is filled up in front
+            let _ = std.slice.copy_from(mut c.reg[12 - iv.len..12], iv)
+            let one: [u8; 64] = [0; 64]
+            c.chacha(mut one)
+            c.poly = Poly1305.new(one[0..32])
+            std.mem.volatile_zero_slice(mut one)
+            c.pos = 64
+        }
+        return .Some(c)
+    }
+    let double = mode == M_XTS || mode == M_SIV
+    let kl = if double { key.len / 2 } else { key.len }
+    if double && key.len % 2 != 0 { return .None }
+    if des { if kl != 16 && kl != 24 { return .None } } else if kl != 16 && kl != 24 && kl != 32 { return .None }
+    let bs: u64 = if des { 8 } else { 16 }
+    if des && mode != M_ECB && mode != M_CBC && !(mode >= M_CFB && mode <= M_OFB) && mode != M_DES_WRAP { return .None }
+    // SIV authenticates with the first half of its key
+    c.k = if des { Blk.des(key) } else if mode == M_SIV { Blk.aes(key[kl..key.len]) } else { Blk.aes(key[0..kl]) }
+    if mode == M_XTS { c.k2 = Blk.aes(key[kl..key.len]) } else if mode == M_SIV { c.k2 = Blk.aes(key[0..kl]) }
+    if mode == M_GCM {
+        if iv.len == 0 { return .None }
+        let h: [u8; 16] = [0; 16]
+        c.k.one(mut h)
+        c.gh = Ghash.new(h)
+        if iv.len == 12 { let _ = std.slice.copy_from(mut c.reg[0..12], iv); c.reg[15] = 1 } else {
+            let g = c.gh.clone()
+            g.update(iv)
+            g.block(0, iv.len * 8)
+            c.reg = g.finish()
+        }
+        c.j0 = c.reg
+        c.k.one(mut c.j0)
+        inc32(mut c.reg)
+    } else if mode == M_CCM { if iv.len < 7 || iv.len > 13 || tag_len < 4 || tag_len % 2 != 0 { return .None } }
+    else if mode == M_OCB { if iv.len == 0 || iv.len > 15 || tag_len == 0 { return .None } }
+    else if mode == M_GCM_SIV { if iv.len != 12 { return .None } }
+    else if mode == M_KW || mode == M_KW_INV || mode == M_DES_WRAP { if iv.len != 8 { return .None } }
+    else if mode == M_KWP || mode == M_KWP_INV { if iv.len != 4 { return .None } }
+    else if mode != M_ECB && mode != M_SIV {
+        if iv.len != bs { return .None }
+        let _ = std.slice.copy_from(mut c.reg[0..bs], iv)
+    }
+    .Some(c)
+}
+pub fn Cipher.wipe(mut c: Cipher) {
+    c.k.wipe()
+    c.k2.wipe()
+    std.mem.volatile_zero_slice(mut c.key)
+    std.mem.volatile_zero_slice(mut c.ks)
+    std.mem.volatile_zero_slice(mut c.reg)
+    std.mem.volatile_zero_slice(mut c.j0)
+    std.mem.volatile_zero(mut c.pend)
+    c.poly = Poly1305 { r: [0; 5], h: [0; 5], s: [0; 16], buf: [0; 16], n: 0 }
+}
+
+// ---- key streams
+
+@overflow(wrap) priv fn inc32(mut b: [u8; 16]) { let v = std.bytes.load_u32_be(b, 12) + 1; std.bytes.store_u32_be_slice(mut b, 12, v) }
+@overflow(wrap) priv fn inc128(mut b: [u8; 16]) {
+    let lo = std.bytes.load_u64_be(b, 8) + 1
+    std.bytes.store_u64_be_slice(mut b, 8, lo)
+    if lo == 0 { let v = std.bytes.load_u64_be(b, 0) + 1; std.bytes.store_u64_be_slice(mut b, 0, v) }
+}
+/// counter mode from the counter block in c.reg, which counts in 128 bits or (GCM) in 32
+priv fn Cipher.ctr_xor(mut c: Cipher, mut b: [u8], wide: bool) {
+    let at: u64 = 0
+    while c.pos < 16 && at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+    let t: [u8; 512] = [0; 512]
+    while b.len - at >= 16 {
+        let n = std.num.min((b.len - at) / 16, 32) * 16
+        let i: u64 = 0
+        while i < n {
+            std.simd.u8x16.store(std.simd.u8x16.load(c.reg, 0), mut t, i)
+            if wide { inc128(mut c.reg) } else { inc32(mut c.reg) }
+            i = i + 16
+        }
+        c.k.many(true, mut t[0..n])
+        xor_into(mut b[at..at + n], t[0..n])
+        at = at + n
+    }
+    if at < b.len {
+        let k = c.reg
+        c.k.one(mut k)
+        let _ = std.slice.copy_from(mut c.ks[0..16], k)
+        if wide { inc128(mut c.reg) } else { inc32(mut c.reg) }
+        c.pos = 0
+        while at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+    }
+}
+/// ChaCha20 from block c.ctr. The counter carries into the nonce, as OpenSSL's does.
+@overflow(wrap)
+priv fn Cipher.chacha(mut c: Cipher, mut b: [u8]) {
+    let at: u64 = 0
+    while c.pos < 64 && at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+    let t: [u8; 4096] = [0; 4096]
+    let nonce: [u8; 12] = [0; 12]
+    while at < b.len {
+        let _ = std.slice.copy_from(mut nonce, c.reg[0..12])
+        let left = b.len - at
+        if left < 64 {
+            std.crypto.chacha20_block(c.key, c.ctr, nonce, mut c.ks)
+            c.chacha_step(1)
+            c.pos = 0
+            while at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+            return
+        }
+        // the last block before the counter wraps goes alone
+        let blocks = std.num.min(std.num.min(left / 64, 64), std.num.max(0xffffffff - c.ctr.to_u64(), 1))
+        let n = blocks * 64
+        if c.ctr == 0xffffffff {
+            std.crypto.chacha20_block(c.key, c.ctr, nonce, mut c.ks)
+            xor_into(mut b[at..at + 64], c.ks)
+        } else {
+            let _ = std.slice.copy_from(mut t[0..n], b[at..at + n])
+            let _ = try std.crypto.chacha20_xor_into(c.key, c.ctr, nonce, t[0..n], mut b[at..at + n])
+        }
+        c.chacha_step(blocks.to_u32())
+        at = at + n
+    }
+}
+@overflow(wrap)
+priv fn Cipher.chacha_step(mut c: Cipher, n: u32) {
+    let old = c.ctr
+    c.ctr = old + n
+    if c.ctr < old { let v = std.bytes.load_u32_le(c.reg, 0) + 1; std.bytes.store_u32_le_slice(mut c.reg, 0, v) }
+}
+
+// ---- feedback modes: one block after the other
+
+priv fn Cipher.cbc(mut c: Cipher, mut b: [u8]) {
+    let bs = c.k.bs
+    let at: u64 = 0
+    if c.enc && bs == 16 {
+        let x = std.simd.u8x16.load(c.reg, 0)
+        while at < b.len {
+            x = c.k.a.enc16(x ^ std.simd.u8x16.load_slice(b, at))
+            std.simd.u8x16.store_slice(x, mut b, at)
+            at = at + 16
+        }
+        std.simd.u8x16.store(x, mut c.reg, 0)
+        return
+    }
+    if c.enc {
+        while at < b.len {
+            for i in 0..bs { c.reg[i] = c.reg[i] ^ b[at + i] }
+            c.k.one(mut c.reg)
+            for i in 0..bs { b[at + i] = c.reg[i] }
+            at = at + bs
+        }
+        return
+    }
+    // decryption of many blocks at once; t is the ciphertext, moved on by one block
+    let t: [u8; 528] = [0; 528]
+    while at < b.len {
+        let n = std.num.min(b.len - at, 512)
+        for i in 0..bs { t[i] = c.reg[i] }
+        let _ = std.slice.copy_from(mut t[bs..bs + n], b[at..at + n])
+        for i in 0..bs { c.reg[i] = t[n + i] }
+        c.k.many(false, mut b[at..at + n])
+        xor_into(mut b[at..at + n], t[0..n])
+        at = at + n
+    }
+}
+priv fn Cipher.cfb(mut c: Cipher, mut b: [u8]) {
+    let bs = c.k.bs
+    // c.reg gathers the ciphertext, c.ks is the encryption of the block before
+    let from: u64 = 0
+    if bs == 16 && c.pos >= 16 && b.len >= 16 {
+        let x = std.simd.u8x16.load(c.reg, 0)
+        while from + 16 <= b.len {
+            let p = std.simd.u8x16.load_slice(b, from)
+            let y = c.k.a.enc16(x) ^ p
+            std.simd.u8x16.store_slice(y, mut b, from)
+            x = if c.enc { y } else { p }
+            from = from + 16
+        }
+        std.simd.u8x16.store(x, mut c.reg, 0)
+    }
+    for i in from..b.len {
+        if c.pos >= bs {
+            let k = c.reg
+            c.k.one(mut k)
+            for j in 0..bs { c.ks[j] = k[j] }
+            c.pos = 0
+        }
+        let x = b[i]
+        let y = x ^ c.ks[c.pos]
+        c.reg[c.pos] = if c.enc { y } else { x }
+        b[i] = y
+        c.pos = c.pos + 1
+    }
+}
+priv fn Cipher.ofb(mut c: Cipher, mut b: [u8]) {
+    let bs = c.k.bs
+    for i in 0..b.len {
+        if c.pos >= bs { c.k.one(mut c.reg); c.pos = 0 }
+        b[i] = b[i] ^ c.reg[c.pos]
+        c.pos = c.pos + 1
+    }
+}
+priv fn Cipher.cfb8(mut c: Cipher, mut b: [u8]) {
+    let bs = c.k.bs
+    for i in 0..b.len {
+        let k = c.reg
+        c.k.one(mut k)
+        let x = b[i]
+        b[i] = x ^ k[0]
+        for j in 1..bs { c.reg[j - 1] = c.reg[j] }
+        c.reg[bs - 1] = if c.enc { b[i] } else { x }
+    }
+}
+@overflow(wrap)
+priv fn Cipher.cfb1(mut c: Cipher, mut b: [u8]) {
+    let bs = c.k.bs
+    for i in 0..b.len {
+        let out: u8 = 0
+        for n in 0..8u8 {
+            let k = c.reg
+            c.k.one(mut k)
+            let x = (b[i] >> (7 - n)) & 1
+            let y = x ^ (k[0] >> 7)
+            out = (out << 1) | y
+            let fed = if c.enc { y } else { x }
+            for j in 0..bs { c.reg[j] = (c.reg[j] << 1) | (if j + 1 < bs { c.reg[j + 1] >> 7 } else { fed }) }
+        }
+        b[i] = out
+    }
+}
+
+// ---- OCB (RFC 7253)
+
+priv fn Cipher.ocb_l0(c: Cipher) -> [u8; 16] {
+    // L_* = E(0), L_$ = 2 L_*, L_0 = 2 L_$
+    let l: [u8; 16] = [0; 16]
+    c.k.one(mut l)
+    gf_double(mut l, 16)
+    gf_double(mut l, 16)
+    l
+}
+priv fn ocb_l(l0: [u8; 16], block: u64) -> [u8; 16] {
+    let l = l0
+    for _ in 0..block.trailing_zeros() { gf_double(mut l, 16) }
+    l
+}
+priv fn Cipher.ocb_start(mut c: Cipher) {
+    let n: [u8; 16] = [0; 16]
+    let at = 16 - c.iv.len()
+    for i in 0..c.iv.len() { n[at + i] = c.iv[i] }
+    n[at - 1] = n[at - 1] | 1
+    n[0] = n[0] | ((c.tag_len * 8 % 128) << 1).to_u8()
+    let bottom = (n[15] & 63).to_u64()
+    n[15] = n[15] & 0xc0
+    c.k.one(mut n)
+    let s: [u8; 25] = [0; 25]
+    for i in 0..16 { s[i] = n[i] }
+    for i in 0..8u64 { s[16 + i] = n[i] ^ n[i + 1] }
+    let (by, bit) = (bottom / 8, bottom % 8)
+    for i in 0..16u64 { c.reg[i] = (((s[by + i].to_u64() << 8 | s[by + i + 1].to_u64()) >> (8 - bit)) & 255).to_u8() }
+}
+/// whole blocks
+priv fn Cipher.ocb(mut c: Cipher, mut b: [u8]) {
+    let l0 = c.ocb_l0()
+    let t: [u8; 512] = [0; 512]
+    let at: u64 = 0
+    while at < b.len {
+        let n = std.num.min(b.len - at, 512)
+        let i: u64 = 0
+        while i < n {
+            c.total = c.total + 1
+            xor16(mut c.reg, ocb_l(l0, c.total))
+            std.simd.u8x16.store(std.simd.u8x16.load(c.reg, 0), mut t, i)
+            if c.enc { xor16(mut c.sum, b[at + i..at + i + 16]) }
+            i = i + 16
+        }
+        xor_into(mut b[at..at + n], t[0..n])
+        c.k.many(c.enc, mut b[at..at + n])
+        xor_into(mut b[at..at + n], t[0..n])
+        if !c.enc { i = 0; while i < n { xor16(mut c.sum, b[at + i..at + i + 16]); i = i + 16 } }
+        at = at + n
+    }
+}
+/// the last, partial block, and the tag
+priv fn Cipher.ocb_end(mut c: Cipher, mut b: [u8]) -> [u8; 16] {
+    let star: [u8; 16] = [0; 16]
+    c.k.one(mut star)
+    if b.len > 0 {
+        xor16(mut c.reg, star)
+        let p = c.reg
+        c.k.one(mut p)
+        if c.enc { for i in 0..b.len { c.sum[i] = c.sum[i] ^ b[i] } }
+        for i in 0..b.len { b[i] = b[i] ^ p[i] }
+        if !c.enc { for i in 0..b.len { c.sum[i] = c.sum[i] ^ b[i] } }
+        c.sum[b.len] = c.sum[b.len] ^ 0x80
+    }
+    let t = c.sum
+    xor16(mut t, c.reg)
+    let l = star
+    gf_double(mut l, 16)
+    xor16(mut t, l)
+    c.k.one(mut t)
+    // HASH(K, A)
+    let l0 = c.ocb_l0()
+    let off: [u8; 16] = [0; 16]
+    let (at, i): (u64, u64) = (0, 0)
+    while at < c.aad.len() {
+        let x: [u8; 16] = [0; 16]
+        let n = std.num.min(c.aad.len() - at, 16)
+        for j in 0..n { x[j] = c.aad[at + j] }
+        i = i + 1
+        if n == 16 { xor16(mut off, ocb_l(l0, i)) } else { xor16(mut off, star); x[n] = 0x80 }
+        xor16(mut x, off)
+        c.k.one(mut x)
+        xor16(mut t, x)
+        at = at + n
+    }
+    t
+}
+
+// ---- modes that take everything at once
+
+/// CBC-MAC of CCM (SP 800-38C) over the additional data and the plaintext, masked with the first key stream block
+priv fn Cipher.ccm_tag(c: Cipher, p: [u8]) -> [u8; 16] {
+    let l = 15 - c.iv.len()
+    let x: [u8; 16] = [0; 16]
+    x[0] = ((if c.aad.len() > 0 { 64u64 } else { 0 }) + (c.tag_len - 2) / 2 * 8 + l - 1).to_u8()
+    for i in 0..c.iv.len() { x[1 + i] = c.iv[i] }
+    let n = p.len
+    for i in 0..std.num.min(l, 8) { x[15 - i] = ((n >> (8 * i)) & 255).to_u8() }
+    c.k.one(mut x)
+    if c.aad.len() > 0 {
+        let a: Vec<u8> = []
+        if c.aad.len() < 0xff00 { a.push_u16_be(c.aad.len().to_u16()) } else { a.push(0xff); a.push(0xfe); a.push_u32_be(c.aad.len().to_u32()) }
+        a.push_bytes(c.aad)
+        cbc_mac(c.k, mut x, a)
+    }
+    cbc_mac(c.k, mut x, p)
+    let s: [u8; 16] = [0; 16]
+    s[0] = (l - 1).to_u8()
+    for i in 0..c.iv.len() { s[1 + i] = c.iv[i] }
+    c.k.one(mut s)
+    xor16(mut x, s)
+    x
+}
+priv fn cbc_mac(k: Blk, mut x: [u8; 16], d: [u8]) {
+    let at: u64 = 0
+    let v = std.simd.u8x16.load(x, 0)
+    while at + 16 <= d.len { v = k.a.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
+    std.simd.u8x16.store(v, mut x, 0)
+    if at < d.len { for i in at..d.len { x[i - at] = x[i - at] ^ d[i] }; k.one(mut x) }
+}
+/// S2V of RFC 5297 over the pieces of additional data and the plaintext
+priv fn Cipher.s2v(c: Cipher, p: [u8]) -> [u8; 16] {
+    let m = Cmac.new(move c.k2.clone())
+    let zero: [u8; 16] = [0; 16]
+    let d = m.of(zero)
+    let at: u64 = 0
+    for n in c.pieces { gf_double(mut d, 16); xor16(mut d, m.of(c.aad[at..at + n])); at = at + n }
+    if p.len >= 16 {
+        m.update(p[0..p.len - 16])
+        xor16(mut d, p[p.len - 16..p.len])
+    } else {
+        gf_double(mut d, 16)
+        for i in 0..p.len { d[i] = d[i] ^ p[i] }
+        d[p.len] = d[p.len] ^ 0x80
+    }
+    let r = m.of(d)
+    m.k.wipe()
+    r
+}
+/// AES-GCM-SIV (RFC 8452): the keys made for this nonce, and the tag of the plaintext p
+priv fn Cipher.gcm_siv_keys(c: Cipher) -> (Ghash, Blk) {
+    let kl = (c.k.a.rounds - 6) * 4
+    let ks: [u8; 48] = [0; 48]
+    for i in 0..2 + kl / 8 {
+        let b: [u8; 16] = [0; 16]
+        b[0] = i.to_u8()
+        for j in 0..12u64 { b[4 + j] = c.iv[j] }
+        c.k.one(mut b)
+        for j in 0..8u64 { ks[i * 8 + j] = b[j] }
+    }
+    // POLYVAL's key is x times its value in GHASH's field, whose bytes run the other way
+    let h: [u8; 16] = [0; 16]
+    for i in 0..16u64 { h[i] = ks[15 - i] }
+    let (hi, lo) = (std.bytes.load_u64_be(h, 0), std.bytes.load_u64_be(h, 8))
+    let carry = lo & 1
+    std.bytes.store_u64_be_slice(mut h, 8, (lo >> 1) | (hi << 63))
+    std.bytes.store_u64_be_slice(mut h, 0, (hi >> 1) ^ (carry * 0xe100000000000000))
+    let r = (Ghash.new(h), Blk.aes(ks[16..16 + kl]))
+    std.mem.volatile_zero_slice(mut ks)
+    r
+}
+priv fn Cipher.gcm_siv_tag(c: Cipher, g0: Ghash, k: Blk, p: [u8]) -> [u8; 16] {
+    let g = g0.clone()
+    g.update_rev(c.aad)
+    g.update_rev(p)
+    g.block(p.len * 8, c.aad.len() * 8)
+    let y = g.finish()
+    let t: [u8; 16] = [0; 16]
+    for i in 0..16u64 { t[i] = y[15 - i] }
+    for i in 0..12u64 { t[i] = t[i] ^ c.iv[i] }
+    t[15] = t[15] & 0x7f
+    k.one(mut t)
+    t
+}
+@overflow(wrap)
+priv fn gcm_siv_ctr(k: Blk, tag: [u8; 16], mut b: [u8]) {
+    let n = tag
+    n[15] = n[15] | 0x80
+    let t: [u8; 512] = [0; 512]
+    let at: u64 = 0
+    while at < b.len {
+        let m = std.num.min(b.len - at, 512)
+        let i: u64 = 0
+        while i < m {
+            std.simd.u8x16.store(std.simd.u8x16.load(n, 0), mut t, i)
+            let v = std.bytes.load_u32_le(n, 0) + 1; std.bytes.store_u32_le_slice(mut n, 0, v)
+            i = i + 16
+        }
+        k.many(true, mut t[0..i])
+        xor_into(mut b[at..at + m], t[0..m])
+        at = at + m
+    }
+}
+/// XTS (IEEE 1619) with ciphertext stealing; b has at least 16 bytes
+priv fn Cipher.xts(mut c: Cipher, mut b: [u8]) {
+    c.k2.one(mut c.reg)
+    let whole = b.len / 16 * 16
+    let rest = b.len - whole
+    let t: [u8; 512] = [0; 512]
+    // decrypting, the last whole block uses the tweak after the one its place has
+    let end = if rest > 0 && !c.enc { whole - 16 } else { whole }
+    let at: u64 = 0
+    while at < end {
+        let n = std.num.min(end - at, 512)
+        let i: u64 = 0
+        while i < n { std.simd.u8x16.store(std.simd.u8x16.load(c.reg, 0), mut t, i); xts_next(mut c.reg); i = i + 16 }
+        xor_into(mut b[at..at + n], t[0..n])
+        c.k.many(c.enc, mut b[at..at + n])
+        xor_into(mut b[at..at + n], t[0..n])
+        at = at + n
+    }
+    if rest == 0 { return }
+    let one = c.reg
+    if !c.enc { xts_next(mut one); xts_one(c.k, false, one, mut b[whole - 16..whole]) }
+    for i in 0..rest { let u = b[whole - 16 + i]; b[whole - 16 + i] = b[whole + i]; b[whole + i] = u }
+    xts_one(c.k, c.enc, c.reg, mut b[whole - 16..whole])
+}
+priv fn xts_one(k: Blk, enc: bool, t: [u8; 16], mut b: [u8]) { xor_into(mut b, t); k.many(enc, mut b); xor_into(mut b, t) }
+@overflow(wrap)
+priv fn xts_next(mut t: [u8; 16]) {
+    let (lo, hi) = (std.bytes.load_u64_le(t, 0), std.bytes.load_u64_le(t, 8))
+    std.bytes.store_u64_le_slice(mut t, 0, (lo << 1) ^ ((0 - (hi >> 63)) & 0x87))
+    std.bytes.store_u64_le_slice(mut t, 8, (hi << 1) | (lo >> 63))
+}
+/// CBC with ciphertext stealing (SP 800-38A, addendum): b has at least 16 bytes
+priv fn Cipher.cbc_cts(mut c: Cipher, mut b: [u8]) {
+    let n = b.len
+    let r = (n - 1) % 16 + 1
+    // a whole last block is not swapped in CS1 and CS2; CS2 and CS3 put the full block before the short one
+    if n == 16 || (r == 16 && c.cts != 3) { c.cbc(mut b); return }
+    let full = n - r
+    let head = full - 16
+    if c.enc {
+        c.cbc(mut b[0..full])
+        let e: [u8; 16] = c.reg
+        for i in 0..r { c.reg[i] = c.reg[i] ^ b[full + i] }
+        c.k.one(mut c.reg)
+        if c.cts == 1 { for i in 0..16u64 { b[head + r + i] = c.reg[i] } } else {
+            for i in 0..16u64 { b[head + i] = c.reg[i] }
+            for i in 0..r { b[full + i] = e[i] }
+        }
+        return
+    }
+    c.cbc(mut b[0..head])
+    let (short, last): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    if c.cts == 1 {
+        for i in 0..r { short[i] = b[head + i] }
+        for i in 0..16u64 { last[i] = b[head + r + i] }
+    } else {
+        for i in 0..16u64 { last[i] = b[head + i] }
+        for i in 0..r { short[i] = b[full + i] }
+    }
+    c.k.many(false, mut last)
+    for i in 0..r { b[full + i] = last[i] ^ short[i] }
+    for i in r..16 { short[i] = last[i] }
+    c.k.many(false, mut short)
+    for i in 0..16u64 { b[head + i] = short[i] ^ c.reg[i] }
+}
+
+// ---- key wrapping
+
+/// the wrapping function W of SP 800-38F on eight bytes of check value and the key data; `fwd` is the direction of AES
+priv fn kw_wrap(k: Blk, fwd: bool, mut b: [u8]) {
+    let n = b.len / 8 - 1
+    let x: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_from(mut x[0..8], b[0..8])
+    for t in 1..6 * n + 1 {
+        let at = ((t - 1) % n + 1) * 8
+        let _ = std.slice.copy_from(mut x[8..16], b[at..at + 8])
+        k.many(fwd, mut x)
+        let _ = std.slice.copy_from(mut b[at..at + 8], x[8..16])
+        let v = std.bytes.load_u64_be(x, 0) ^ t; std.bytes.store_u64_be_slice(mut x, 0, v)
+    }
+    let _ = std.slice.copy_from(mut b[0..8], x[0..8])
+}
+priv fn kw_unwrap(k: Blk, fwd: bool, mut b: [u8]) {
+    let n = b.len / 8 - 1
+    let x: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_from(mut x[0..8], b[0..8])
+    let t = 6 * n
+    while t > 0 {
+        let at = ((t - 1) % n + 1) * 8
+        let v = std.bytes.load_u64_be(x, 0) ^ t; std.bytes.store_u64_be_slice(mut x, 0, v)
+        let _ = std.slice.copy_from(mut x[8..16], b[at..at + 8])
+        k.many(!fwd, mut x)
+        let _ = std.slice.copy_from(mut b[at..at + 8], x[8..16])
+        t = t - 1
+    }
+    let _ = std.slice.copy_from(mut b[0..8], x[0..8])
+}
+priv fn Cipher.key_wrap(c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
+    let fwd = c.mode == M_KW || c.mode == M_KWP
+    let padded = c.mode == M_KWP || c.mode == M_KWP_INV
+    let b: Vec<u8> = []
+    if c.enc {
+        if d.len >= 0x80000000 { return C_DECRYPT }
+        b.push_bytes(c.iv)
+        if padded {
+            if d.len == 0 { return C_DECRYPT }
+            b.push_u32_be(d.len.to_u32())
+            b.push_bytes(d)
+            while b.len() % 8 != 0 { b.push(0) }
+        } else { if d.len % 8 != 0 || d.len < 16 { return C_DECRYPT }; b.push_bytes(d) }
+        if b.len() == 16 { c.k.many(fwd, mut b[0..16]) } else { let n = b.len(); kw_wrap(c.k, fwd, mut b[0..n]) }
+        out.push_bytes(b)
+        return C_OK
+    }
+    if d.len % 8 != 0 || d.len < (if padded { 16 } else { 24 }) || d.len >= 0x80000000 { return C_DECRYPT }
+    b.push_bytes(d)
+    let n = b.len()
+    if n == 16 { c.k.many(!fwd, mut b[0..16]) } else { kw_unwrap(c.k, fwd, mut b[0..n]) }
+    defer wipe(mut b)
+    if !padded {
+        if !std.crypto.ct_eq(b[0..8], c.iv) { return C_DECRYPT }
+        out.push_bytes(b[8..n])
+        return C_OK
+    }
+    // the length must leave less than eight bytes of padding, all of them zero
+    let len = std.bytes.load_u32_be(b, 4).to_u64()
+    let ok = std.crypto.ct_eq(b[0..4], c.iv) && len <= n - 8 && len + 8 > n - 8
+    let bad: u8 = 0
+    for i in 0..8u64 { let at = n - 8 + i; bad = bad | (if at - 8 >= len { b[at] } else { 0 }) }
+    if !ok || bad != 0 { return C_DECRYPT }
+    out.push_bytes(b[8..8 + len])
+    C_OK
+}
+/// RFC 3217; the iv is the random one for wrapping, and not used for unwrapping
+priv fn Cipher.des_wrap(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
+    let fixed: [u8; 8] = [0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05]
+    let b: Vec<u8> = []
+    if d.len % 8 != 0 || d.len >= 0x80000000 { return C_DECRYPT }
+    if c.enc {
+        b.push_bytes(c.iv)
+        b.push_bytes(d)
+        let sum = hash_of(H_SHA1, d)
+        b.push_bytes(sum[0..8])
+        let n = b.len()
+        for i in 0..8u64 { c.reg[i] = c.iv[i] }
+        c.cbc(mut b[8..n])
+        b.reverse()
+        for i in 0..8u64 { c.reg[i] = fixed[i] }
+        c.cbc(mut b[0..n])
+        out.push_bytes(b)
+        return C_OK
+    }
+    if d.len < 24 { return C_DECRYPT }
+    b.push_bytes(d)
+    let n = b.len()
+    for i in 0..8u64 { c.reg[i] = fixed[i] }
+    c.cbc(mut b[0..n])
+    b.reverse()
+    for i in 0..8u64 { c.reg[i] = b[i] }
+    c.cbc(mut b[8..n])
+    let sum = hash_of(H_SHA1, b[8..n - 8])
+    let ok = std.crypto.ct_eq(sum[0..8], b[n - 8..n])
+    if ok { out.push_bytes(b[8..n - 8]) }
+    wipe(mut b)
+    if ok { C_OK } else { C_DECRYPT }
+}
+
+// ---- the calls from outside
+
+/// Additional data. Only before the first data, except that OCB takes it at any time.
+pub fn Cipher.add_aad(mut c: Cipher, d: [u8]) -> bool {
+    if (c.begun && c.mode != M_OCB) || c.done { return false }
+    // S2V has a limit of 127 strings, the plaintext being one
+    if c.mode == M_SIV && c.pieces.len() >= 126 { return false }
+    c.aad.push_bytes(d)
+    c.pieces.push(d.len)
+    true
+}
+/// The tag to check, for decryption
+pub fn Cipher.set_tag(mut c: Cipher, t: [u8]) -> bool {
+    if t.len > 16 { return false }
+    let _ = std.slice.copy_from(mut c.tag[0..t.len], t)
+    c.tag_len = t.len
+    c.tag_set = true
+    true
+}
+/// what comes before the first byte of data
+priv fn Cipher.begin(mut c: Cipher) {
+    if c.begun { return }
+    c.begun = true
+    if c.mode == M_GCM { c.gh.update(c.aad) }
+    if c.mode == M_CHACHA_POLY { c.poly.update(c.aad); c.poly.pad() }
+    if c.mode == M_OCB { c.ocb_start() }
+}
+/// GHASH over the ciphertext in pieces of any length: c.pend holds what is not a whole block yet
+pub fn Cipher.gcm_auth(mut c: Cipher, d: [u8]) {
+    let at: u64 = 0
+    if c.pend.len() > 0 {
+        while c.pend.len() < 16 && at < d.len { c.pend.push(d[at]); at = at + 1 }
+        if c.pend.len() < 16 { return }
+        c.gh.update(c.pend)
+        c.pend.clear()
+    }
+    let e = at + (d.len - at) / 16 * 16
+    c.gh.update(d[at..e])
+    c.pend.push_bytes(d[e..d.len])
+}
+
+/// Takes data and appends to out what it makes. After an answer other than C_OK out holds nothing new.
+pub fn Cipher.update(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
+    if c.done || (c.begun && one_shot(c.mode)) { return C_STATE }
+    let m = c.mode
+    let at = out.len()
+    if one_shot(m) {
+        let r = c.whole(d, mut out)
+        if r != C_OK { let e = out.len(); if e > at { std.mem.volatile_zero_slice(mut out[at..e]) }; out.truncate(at) }
+        return r
+    }
+    c.begin()
+    if m == M_ECB || m == M_CBC || m == M_OCB {
+        let bs = c.k.bs
+        let have = c.pend.len() + d.len
+        let n = have / bs * bs
+        // a decryption keeps the last block back: it may hold the padding
+        if m != M_OCB && !c.enc && c.pad && n == have && n > 0 { n = n - bs }
+        if n == 0 { c.pend.push_bytes(d); return C_OK }
+        let used = n - c.pend.len()
+        out.push_bytes(c.pend)
+        out.push_bytes(d[0..used])
+        c.pend.clear()
+        c.pend.push_bytes(d[used..d.len])
+        let e = out.len()
+        if m == M_ECB { c.k.many(c.enc, mut out[at..e]) } else if m == M_CBC { c.cbc(mut out[at..e]) } else { c.ocb(mut out[at..e]) }
+        return C_OK
+    }
+    if d.len == 0 { return C_OK }
+    // past these lengths the counter would come round and the key stream repeat
+    if m == M_GCM || m == M_CHACHA_POLY {
+        c.total = c.total + d.len
+        if c.total > (if m == M_GCM { 0xfffffffe0 } else { 0x3fffffffc0 }) { c.done = true; return C_STATE }
+        if !c.enc { if m == M_GCM { c.gcm_auth(d) } else { c.poly.update(d) } }
+    }
+    out.push_bytes(d)
+    let e = out.len()
+    if m == M_CTR { c.ctr_xor(mut out[at..e], true) }
+    else if m == M_GCM { c.ctr_xor(mut out[at..e], false) }
+    else if m == M_CHACHA20 || m == M_CHACHA_POLY { c.chacha(mut out[at..e]) }
+    else if m == M_CFB { c.cfb(mut out[at..e]) }
+    else if m == M_OFB { c.ofb(mut out[at..e]) }
+    else if m == M_CFB8 { c.cfb8(mut out[at..e]) }
+    else { c.cfb1(mut out[at..e]) }
+    if c.enc { if m == M_GCM { c.gcm_auth(out[at..e]) } else if m == M_CHACHA_POLY { c.poly.update(out[at..e]) } }
+    C_OK
+}
+/// the modes that take everything at once
+priv fn Cipher.whole(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
+    let m = c.mode
+    let at = out.len()
+    if (m == M_XTS || m == M_CTS) && d.len < 16 { return C_STATE }
+    if !c.enc && (m == M_CCM || m == M_SIV || m == M_GCM_SIV) && !c.tag_set { return C_STATE }
+    c.begun = true
+    if m >= M_KW && m != M_SIV && m != M_GCM_SIV {
+        let r = if m == M_DES_WRAP { c.des_wrap(d, mut out) } else { c.key_wrap(d, mut out) }
+        c.begun = r == C_OK
+        return r
+    }
+    out.push_bytes(d)
+    let e = out.len()
+    if m == M_XTS { c.xts(mut out[at..e]); return C_OK }
+    if m == M_CTS { c.cbc_cts(mut out[at..e]); return C_OK }
+    let tag: [u8; 16] = [0; 16]
+    if m == M_CCM {
+        c.reg = [0; 16]
+        c.reg[0] = (14 - c.iv.len()).to_u8()
+        for i in 0..c.iv.len() { c.reg[1 + i] = c.iv[i] }
+        c.reg[15] = 1
+        if c.enc { tag = c.ccm_tag(d) }
+        c.ctr_xor(mut out[at..e], true)
+        if !c.enc { tag = c.ccm_tag(out[at..e]) }
+    } else if m == M_SIV {
+        tag = if c.enc { c.s2v(d) } else { c.tag }
+        c.reg = tag
+        c.reg[8] = c.reg[8] & 0x7f
+        c.reg[12] = c.reg[12] & 0x7f
+        c.ctr_xor(mut out[at..e], true)
+        if !c.enc { tag = c.s2v(out[at..e]) }
+    } else {
+        let (g, k) = c.gcm_siv_keys()
+        tag = if c.enc { c.gcm_siv_tag(g, k, d) } else { c.tag }
+        gcm_siv_ctr(k, tag, mut out[at..e])
+        if !c.enc { tag = c.gcm_siv_tag(g, k, out[at..e]) }
+        k.wipe()
+    }
+    if c.enc { c.tag = tag; c.tag_set = true; return C_OK }
+    if std.crypto.ct_eq(tag[0..c.tag_len], c.tag[0..c.tag_len]) { C_OK } else { C_AUTH }
+}
+
+/// The end: the last block with its padding, or the tag, which is made or checked.
+pub fn Cipher.finish(mut c: Cipher, mut out: Vec<u8>) -> u8 {
+    if c.done { return C_STATE }
+    let m = c.mode
+    if one_shot(m) {
+        if !c.begun {
+            // an authenticated mode may have nothing to encrypt; the others need their data
+            if m != M_CCM && m != M_SIV && m != M_GCM_SIV { return C_STATE }
+            let r = c.whole([], mut out)
+            c.done = true
+            return r
+        }
+        c.done = true
+        return C_OK
+    }
+    c.begin()
+    c.done = true
+    let at = out.len()
+    let bs = c.k.bs
+    if m == M_ECB || m == M_CBC {
+        let have = c.pend.len()
+        if !c.pad { return if have == 0 { C_OK } else { C_LENGTH } }
+        if c.enc {
+            let fill = bs - have
+            out.push_bytes(c.pend)
+            for _ in 0..fill { out.push(fill.to_u8()) }
+            let e = out.len()
+            if m == M_ECB { c.k.many(true, mut out[at..e]) } else { c.cbc(mut out[at..e]) }
+            return C_OK
+        }
+        if have != bs { return C_LENGTH }
+        let b = c.pend.clone()
+        if m == M_ECB { c.k.many(false, mut b[0..bs]) } else { c.cbc(mut b[0..bs]) }
+        // every byte is looked at, whatever the padding says
+        let n = b[bs - 1].to_u64()
+        let bad: u64 = if n == 0 || n > bs { 1 } else { 0 }
+        for i in 0..bs { bad = bad | (if i + n >= bs { b[i].to_u64() ^ n } else { 0 }) }
+        if bad != 0 { wipe(mut b); return C_DECRYPT }
+        out.push_bytes(b[0..bs - n])
+        wipe(mut b)
+        return C_OK
+    }
+    if m != M_GCM && m != M_OCB && m != M_CHACHA_POLY { return C_OK }
+    let tag: [u8; 16] = [0; 16]
+    if m == M_GCM {
+        c.gh.update(c.pend)
+        c.gh.block(c.aad.len() * 8, c.total * 8)
+        tag = c.gh.finish()
+        xor16(mut tag, c.j0)
+    } else if m == M_CHACHA_POLY {
+        c.poly.pad()
+        let n: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut n, 0, c.aad.len())
+        std.bytes.store_u64_le_slice(mut n, 8, c.total)
+        c.poly.update(n)
+        tag = c.poly.finish()
+    } else {
+        out.push_bytes(c.pend)
+        let e = out.len()
+        tag = c.ocb_end(mut out[at..e])
+    }
+    if c.enc { c.tag = tag; c.tag_set = true; return C_OK }
+    if c.tag_set && std.crypto.ct_eq(tag[0..c.tag_len], c.tag[0..c.tag_len]) { return C_OK }
+    out.truncate(at)
+    C_AUTH
+}

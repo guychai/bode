@@ -1,0 +1,657 @@
+/// Lattice cryptography: ML-KEM (FIPS 203) and ML-DSA (FIPS 204).
+///
+/// Numbers modulo q are kept from 0 to below q and reduced by multiplication, never with a division, whose time can depend on
+/// its operands. No branch or index depends on a secret, but for what the standards make public anyway: how often signing
+/// had to begin anew, and the hint in a signature.
+namespace bode
+
+/// A polynomial of degree 255, or its transform
+@derive(Copy)
+pub struct Poly { c: [u32; 256] }
+const ZERO_POLY: Poly = Poly { c: [0; 256] }
+
+/// x if it is below q, else x - q, for x < 2 q
+@inline(always)
+@overflow(wrap)
+priv fn once(x: u32, q: u32) -> u32 { let d = x - q; d + (q & (0u32 - (d >> 31))) }
+
+priv fn shake(wide: bool, parts: [Vec<u8>], n: u64) -> Vec<u8> {
+    let k = Sponge.new(if wide { 136 } else { 168 }, 0x1f)
+    for p in parts { k.absorb(p) }
+    k.squeeze(n)
+}
+priv fn sha3(rate: u64, parts: [Vec<u8>], n: u64) -> Vec<u8> {
+    let k = Sponge.new(rate, 0x06)
+    for p in parts { k.absorb(p) }
+    k.squeeze(n)
+}
+priv fn wipe_poly(mut p: Poly) { std.mem.volatile_zero_slice(mut p.c[0..256]) }
+priv fn wipe_polys(mut v: Vec<Poly>) { for i in 0..v.len() { std.mem.volatile_zero_slice(mut v[i].c[0..256]) } }
+
+/// The lowest `bits` of every coefficient, one after the other
+@overflow(wrap)
+priv fn pack(p: Poly, bits: u64, mut out: Vec<u8>) {
+    let acc: u64 = 0
+    let n: u64 = 0
+    for i in 0..256 {
+        acc = acc | (p.c[i].to_u64() << n.to_u32())
+        n += bits
+        while n >= 8 { out.push((acc & 255).to_u8()); acc = acc >> 8; n -= 8 }
+    }
+}
+@overflow(wrap)
+priv fn unpack(b: [u8], bits: u64) -> Poly {
+    let r = ZERO_POLY
+    let acc: u64 = 0
+    let n: u64 = 0
+    let at: u64 = 0
+    let mask = (1u64 << bits.to_u32()) - 1
+    for i in 0..256 {
+        while n < bits { acc = acc | (b[at].to_u64() << n.to_u32()); at += 1; n += 8 }
+        r.c[i] = (acc & mask).to_u32()
+        acc = acc >> bits.to_u32()
+        n -= bits
+    }
+    r
+}
+/// The lowest `bits` of i in the other order
+priv fn mirror(i: u64, bits: u64) -> u64 { let r: u64 = 0; for k in 0..bits { r = (r << 1) | ((i >> k.to_u32()) & 1) }; r }
+priv fn vt_power(base: u64, e: u64, q: u64) -> u32 { let r: u64 = 1; for _ in 0..e { r = r * base % q }; r.to_u32() }
+
+// ---------------------------------------------------------------- ML-KEM
+
+const KQ: u32 = 3329
+/// x mod 3329 for x < 2^24
+@inline(always)
+@overflow(wrap)
+priv fn kred(x: u32) -> u32 { once(x - ((x.to_u64() * 5039) >> 24).to_u32() * KQ, KQ) }
+
+pub struct Kem { k: u64, eta1: u64, du: u64, dv: u64, z: [u32; 128], g: [u32; 128] }
+/// k is 2, 3 or 4 for ML-KEM-512, 768 and 1024
+pub fn Kem.new(k: u64) -> Kem {
+    let m = Kem { k, eta1: if k == 2 { 3 } else { 2 }, du: if k == 4 { 11 } else { 10 }, dv: if k == 4 { 5 } else { 4 }, z: [0; 128], g: [0; 128] }
+    for i in 0..128 { m.z[i] = vt_power(17, mirror(i, 7), 3329); m.g[i] = vt_power(17, 2 * mirror(i, 7) + 1, 3329) }
+    m
+}
+priv fn Kem.ntt(m: Kem, mut f: Poly) {
+    let i: u64 = 1
+    let len: u64 = 128
+    while len >= 2 {
+        let s: u64 = 0
+        while s < 256 {
+            let z = m.z[i]
+            i += 1
+            for j in s..s + len { let t = kred(z * f.c[j + len]); f.c[j + len] = once(f.c[j] + KQ - t, KQ); f.c[j] = once(f.c[j] + t, KQ) }
+            s += 2 * len
+        }
+        len = len / 2
+    }
+}
+priv fn Kem.back(m: Kem, mut f: Poly) {
+    let i: u64 = 127
+    let len: u64 = 2
+    while len <= 128 {
+        let s: u64 = 0
+        while s < 256 {
+            let z = m.z[i]
+            i = i - 1
+            for j in s..s + len { let t = f.c[j]; f.c[j] = once(t + f.c[j + len], KQ); f.c[j + len] = kred(z * once(f.c[j + len] + KQ - t, KQ)) }
+            s += 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 { f.c[j] = kred(f.c[j] * 3303) }
+}
+/// r + a b, of transforms
+priv fn Kem.mul_add(m: Kem, mut r: Poly, a: Poly, b: Poly) {
+    for i in 0..128 {
+        let a0 = a.c[2 * i]
+        let a1 = a.c[2 * i + 1]
+        let b0 = b.c[2 * i]
+        let b1 = b.c[2 * i + 1]
+        r.c[2 * i] = once(r.c[2 * i] + kred(a0 * b0), KQ)
+        r.c[2 * i] = once(r.c[2 * i] + kred(kred(a1 * b1) * m.g[i]), KQ)
+        r.c[2 * i + 1] = once(r.c[2 * i + 1] + kred(a0 * b1), KQ)
+        r.c[2 * i + 1] = once(r.c[2 * i + 1] + kred(a1 * b0), KQ)
+    }
+}
+priv fn kadd(mut r: Poly, a: Poly) { for i in 0..256 { r.c[i] = once(r.c[i] + a.c[i], KQ) } }
+/// A uniform polynomial from public bytes
+priv fn vt_ksample(rho: [u8], j: u64, i: u64) -> Poly {
+    let k = Sponge.new(168, 0x1f)
+    k.absorb(rho)
+    k.absorb([j.to_u8(), i.to_u8()])
+    let r = ZERO_POLY
+    let n: u64 = 0
+    while n < 256 {
+        let b = k.squeeze(168)
+        let at: u64 = 0
+        while at < 168 && n < 256 {
+            let d1 = b[at].to_u32() | ((b[at + 1].to_u32() & 15) << 8)
+            let d2 = (b[at + 1].to_u32() >> 4) | (b[at + 2].to_u32() << 4)
+            if d1 < KQ { r.c[n] = d1; n += 1 }
+            if d2 < KQ && n < 256 { r.c[n] = d2; n += 1 }
+            at += 3
+        }
+    }
+    r
+}
+@inline(always)
+priv fn bit_of(b: [u8], i: u64) -> u32 { ((b[i >> 3] >> (i & 7).to_u8()) & 1).to_u32() }
+/// Small noise: the difference of two sums of eta bits
+priv fn knoise(seed: [u8], n: u64, eta: u64) -> Poly {
+    let b = shake(true, [seed.to_vec(), [n.to_u8()]], 64 * eta)
+    let r = ZERO_POLY
+    for i in 0..256 {
+        let x: u32 = 0
+        let y: u32 = 0
+        for j in 0..eta { x += bit_of(b, 2 * i * eta + j); y += bit_of(b, 2 * i * eta + eta + j) }
+        r.c[i] = once(x + KQ - y, KQ)
+    }
+    wipe(mut b)
+    r
+}
+/// The nearest of 2^d steps. The product with 2^40 / q, rounded up, is exact over the whole range.
+@overflow(wrap)
+priv fn kcompress(p: Poly, d: u64) -> Poly {
+    let r = ZERO_POLY
+    for i in 0..256 { r.c[i] = ((((p.c[i].to_u64() << d.to_u32()) + 1664) * 330282857) >> 40).to_u32() & ((1u32 << d.to_u32()) - 1) }
+    r
+}
+priv fn kexpand(p: Poly, d: u64) -> Poly {
+    let r = ZERO_POLY
+    for i in 0..256 { r.c[i] = (p.c[i] * KQ + (1u32 << (d - 1).to_u32())) >> d.to_u32() }
+    r
+}
+priv fn Kem.public_len(m: Kem) -> u64 { 384 * m.k + 32 }
+priv fn Kem.secret_len(m: Kem) -> u64 { 768 * m.k + 96 }
+pub fn Kem.cipher_len(m: Kem) -> u64 { 32 * (m.du * m.k + m.dv) }
+
+/// The decapsulation key for a seed of 64 bytes; the encapsulation key is part of it.
+pub fn Kem.key(m: Kem, seed: [u8]) -> Vec<u8> {
+    if seed.len != 64 { return [] }
+    let g = sha3(72, [seed[0..32].to_vec(), [m.k.to_u8()]], 64)
+    let s: Vec<Poly> = []
+    for i in 0..m.k { let p = knoise(g[32..64], i, m.eta1); m.ntt(mut p); s.push(p) }
+    let public: Vec<u8> = []
+    for i in 0..m.k {
+        let t = knoise(g[32..64], m.k + i, m.eta1)
+        m.ntt(mut t)
+        for j in 0..m.k { m.mul_add(mut t, vt_ksample(g[0..32], j, i), s[j]) }
+        pack(t, 12, mut public)
+    }
+    public.push_bytes(g[0..32])
+    let out: Vec<u8> = Vec.with_capacity(m.secret_len())
+    for i in 0..m.k { pack(s[i], 12, mut out) }
+    out.push_bytes(public)
+    out.push_bytes(sha3(136, [public.clone()], 32))
+    out.push_bytes(seed[32..64])
+    wipe_polys(mut s)
+    wipe(mut g)
+    out
+}
+/// Whether an encapsulation key has the right length and every number in it is below q
+pub fn Kem.valid(m: Kem, public: [u8]) -> bool {
+    if public.len != m.public_len() { return false }
+    for i in 0..m.k { let p = unpack(public[384 * i..384 * i + 384], 12); for j in 0..256 { if p.c[j] >= KQ { return false } } }
+    true
+}
+priv fn Kem.encrypt(m: Kem, public: [u8], msg: [u8], coins: [u8]) -> Vec<u8> {
+    let rho = public[384 * m.k..384 * m.k + 32]
+    let y: Vec<Poly> = []
+    for i in 0..m.k { let p = knoise(coins, i, m.eta1); m.ntt(mut p); y.push(p) }
+    let out: Vec<u8> = Vec.with_capacity(m.cipher_len())
+    for i in 0..m.k {
+        let u = ZERO_POLY
+        for j in 0..m.k { m.mul_add(mut u, vt_ksample(rho, i, j), y[j]) }
+        m.back(mut u)
+        kadd(mut u, knoise(coins, m.k + i, 2))
+        pack(kcompress(u, m.du), m.du, mut out)
+    }
+    let v = ZERO_POLY
+    for i in 0..m.k { m.mul_add(mut v, unpack(public[384 * i..384 * i + 384], 12), y[i]) }
+    m.back(mut v)
+    kadd(mut v, knoise(coins, 2 * m.k, 2))
+    let text = kexpand(unpack(msg, 1), 1)
+    kadd(mut v, text)
+    pack(kcompress(v, m.dv), m.dv, mut out)
+    wipe_polys(mut y)
+    wipe_poly(mut v)
+    wipe_poly(mut text)
+    out
+}
+/// The shared secret of 32 bytes, then the ciphertext, from 32 random bytes
+pub fn Kem.encapsulate(m: Kem, public: [u8], msg: [u8]) -> Vec<u8> {
+    if msg.len != 32 || !m.valid(public) { return [] }
+    let g = sha3(72, [msg.to_vec(), sha3(136, [public.to_vec()], 32)], 64)
+    let out = g[0..32].to_vec()
+    out.push_bytes(m.encrypt(public, msg, g[32..64]))
+    wipe(mut g)
+    out
+}
+/// The shared secret; for a ciphertext nobody made with the public key, one that looks like any other.
+pub fn Kem.decapsulate(m: Kem, secret: [u8], cipher: [u8]) -> Vec<u8> {
+    if secret.len != m.secret_len() || cipher.len != m.cipher_len() { return [] }
+    let n = 384 * m.k
+    let w = ZERO_POLY
+    for i in 0..m.k {
+        let u = kexpand(unpack(cipher[32 * m.du * i..32 * m.du * (i + 1)], m.du), m.du)
+        m.ntt(mut u)
+        m.mul_add(mut w, unpack(secret[384 * i..384 * i + 384], 12), u)
+    }
+    m.back(mut w)
+    let v = kexpand(unpack(cipher[32 * m.du * m.k..cipher.len], m.dv), m.dv)
+    for i in 0..256 { w.c[i] = once(v.c[i] + KQ - w.c[i], KQ) }
+    let msg: Vec<u8> = []
+    pack(kcompress(w, 1), 1, mut msg)
+    let public = secret[n..2 * n + 32]
+    let g = sha3(72, [msg.clone(), secret[2 * n + 32..2 * n + 64].to_vec()], 64)
+    let other = shake(true, [secret[2 * n + 64..2 * n + 96].to_vec(), cipher.to_vec()], 32)
+    let again = m.encrypt(public, msg, g[32..64])
+    let diff: u8 = 0
+    for i in 0..cipher.len { diff = diff | (again[i] ^ cipher[i]) }
+    let same = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(diff.to_u64()))
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push((std.crypto.ct_pick_u64(same, g[i].to_u64(), other[i].to_u64()) & 255).to_u8()) }
+    wipe(mut g)
+    wipe(mut msg)
+    wipe(mut other)
+    wipe_poly(mut w)
+    out
+}
+/// Whether an expanded key is one: its hash is right, and it opens what its public half closes.
+pub fn Kem.check(m: Kem, secret: [u8], msg: [u8]) -> bool {
+    if secret.len != m.secret_len() { return false }
+    let n = 384 * m.k
+    let public = secret[n..2 * n + 32]
+    if !m.valid(public) || sha3(136, [public.to_vec()], 32).view_of() != secret[2 * n + 32..2 * n + 64] { return false }
+    let both = m.encapsulate(public, msg)
+    let mine = m.decapsulate(secret, both[32..both.len()])
+    std.crypto.ct_eq(mine, both[0..32].to_vec())
+}
+
+// ---------------------------------------------------------------- ML-DSA
+
+const DQ: u32 = 8380417
+/// x mod q for x < 2^46
+@inline(always)
+@overflow(wrap)
+priv fn dred(x: u64) -> u32 { let t = ((x >> 22) * 8396807) >> 24; once(once((x - t * 8380417).to_u32(), DQ), DQ) }
+@inline(always)
+priv fn dmul(a: u32, b: u32) -> u32 { dred(a.to_u64() * b.to_u64()) }
+
+pub struct Dsa { k: u64, l: u64, eta: u32, tau: u64, beta: u32, gamma1: u32, bits1: u64, gamma2: u32, omega: u64, strength: u64, z: [u32; 256] }
+/// 44, 65 or 87
+pub fn Dsa.new(level: u64) -> Dsa {
+    let d = if level == 44 { Dsa { k: 4, l: 4, eta: 2, tau: 39, beta: 78, gamma1: 131072, bits1: 18, gamma2: 95232, omega: 80, strength: 32, z: [0; 256] } }
+        else if level == 65 { Dsa { k: 6, l: 5, eta: 4, tau: 49, beta: 196, gamma1: 524288, bits1: 20, gamma2: 261888, omega: 55, strength: 48, z: [0; 256] } }
+        else { Dsa { k: 8, l: 7, eta: 2, tau: 60, beta: 120, gamma1: 524288, bits1: 20, gamma2: 261888, omega: 75, strength: 64, z: [0; 256] } }
+    for i in 0..256 { d.z[i] = 1 }
+    // 1753^mirror(i), by squaring what has been found
+    let p: u64 = 1753
+    let step: u64 = 128
+    while step >= 1 {
+        for i in 0..256 { if i & step != 0 { d.z[i] = (d.z[i].to_u64() * p % 8380417).to_u32() } }
+        p = p * p % 8380417
+        step = step / 2
+    }
+    d
+}
+priv fn Dsa.ntt(d: Dsa, mut w: Poly) {
+    let m: u64 = 0
+    let len: u64 = 128
+    while len >= 1 {
+        let s: u64 = 0
+        while s < 256 {
+            m += 1
+            let z = d.z[m]
+            for j in s..s + len { let t = dmul(z, w.c[j + len]); w.c[j + len] = once(w.c[j] + DQ - t, DQ); w.c[j] = once(w.c[j] + t, DQ) }
+            s += 2 * len
+        }
+        len = len / 2
+    }
+}
+priv fn Dsa.back(d: Dsa, mut w: Poly) {
+    let m: u64 = 256
+    let len: u64 = 1
+    while len < 256 {
+        let s: u64 = 0
+        while s < 256 {
+            m = m - 1
+            let z = DQ - d.z[m]
+            for j in s..s + len { let t = w.c[j]; w.c[j] = once(t + w.c[j + len], DQ); w.c[j + len] = dmul(z, once(t + DQ - w.c[j + len], DQ)) }
+            s += 2 * len
+        }
+        len = len * 2
+    }
+    for j in 0..256 { w.c[j] = dmul(w.c[j], 8347681) }
+}
+priv fn dadd(mut r: Poly, a: Poly) { for i in 0..256 { r.c[i] = once(r.c[i] + a.c[i], DQ) } }
+priv fn dsub(mut r: Poly, a: Poly) { for i in 0..256 { r.c[i] = once(r.c[i] + DQ - a.c[i], DQ) } }
+priv fn dtimes(a: Poly, b: Poly) -> Poly { let r = ZERO_POLY; for i in 0..256 { r.c[i] = dmul(a.c[i], b.c[i]) }; r }
+/// b - x for all coefficients: what the packed form of small signed numbers holds, and back
+priv fn from_top(p: Poly, b: u32) -> Poly { let r = ZERO_POLY; for i in 0..256 { r.c[i] = once(once(b + DQ - p.c[i], DQ), DQ) }; r }
+
+/// The matrix, row by row, from its public seed
+priv fn Dsa.vt_matrix(d: Dsa, rho: [u8]) -> Vec<Poly> {
+    let a: Vec<Poly> = []
+    for r in 0..d.k {
+        for s in 0..d.l {
+            let k = Sponge.new(168, 0x1f)
+            k.absorb(rho)
+            k.absorb([s.to_u8(), r.to_u8()])
+            let p = ZERO_POLY
+            let n: u64 = 0
+            while n < 256 {
+                let b = k.squeeze(168)
+                let at: u64 = 0
+                while at < 168 && n < 256 {
+                    let x = b[at].to_u32() | (b[at + 1].to_u32() << 8) | ((b[at + 2].to_u32() & 127) << 16)
+                    if x < DQ { p.c[n] = x; n += 1 }
+                    at += 3
+                }
+            }
+            a.push(p)
+        }
+    }
+    a
+}
+/// A secret polynomial with coefficients from -eta to eta. Which half-bytes of the stream are left out is visible, their values are not.
+priv fn Dsa.small(d: Dsa, seed: [u8], r: u64) -> Poly {
+    let k = Sponge.new(136, 0x1f)
+    k.absorb(seed)
+    k.absorb([r.to_u8(), 0])
+    let p = ZERO_POLY
+    let n: u64 = 0
+    while n < 256 {
+        let b = k.squeeze(136)
+        for i in 0..272 {
+            if n == 256 { break }
+            let x = ((b[i >> 1] >> ((i & 1) << 2).to_u8()) & 15).to_u32()
+            if d.eta == 2 { if x < 15 { let y = x - ((x * 205) >> 10) * 5; p.c[n] = once(2 + DQ - y, DQ); n += 1 } }
+            else if x < 9 { p.c[n] = once(4 + DQ - x, DQ); n += 1 }
+        }
+        wipe(mut b)
+    }
+    p
+}
+/// The challenge: tau coefficients of 1 or -1. It becomes public with the signature.
+priv fn Dsa.vt_ball(d: Dsa, seed: [u8]) -> Poly {
+    let k = Sponge.new(136, 0x1f)
+    k.absorb(seed)
+    let signs = std.bytes.load_u64_le(k.squeeze(8), 0)
+    let c = ZERO_POLY
+    for i in 256 - d.tau..256 {
+        let j: u64 = 256
+        while j > i { j = k.squeeze(1)[0].to_u64() }
+        c.c[i] = c.c[j]
+        c.c[j] = if signs & 1 == 1 { DQ - 1 } else { 1 }
+        signs = signs >> 1
+    }
+    c
+}
+/// The high part r1 of r = r1 2 gamma2 + r0, without a division
+@overflow(wrap)
+priv fn Dsa.high(d: Dsa, r: u32) -> u32 {
+    let t = (r + 127) >> 7
+    if d.gamma2 == 261888 { return ((t * 1025 + 2097152) >> 22) & 15 }
+    let h = (t * 11275 + 8388608) >> 24
+    // 44 is 0 again
+    h & (0u32 - ((h - 44) >> 31))
+}
+/// |r0| for the low part
+@overflow(wrap)
+priv fn Dsa.low_size(d: Dsa, r: u32) -> u32 { dsize(once(r + DQ - d.high(r) * 2 * d.gamma2, DQ)) }
+/// |x| of x mod+- q
+@overflow(wrap)
+priv fn dsize(x: u32) -> u32 { let over = 0u32 - (((DQ - 1) / 2 - x) >> 31); (x & ~over) | ((DQ - x) & over) }
+/// Whether some coefficient has a size of at least `bound`; which one stays unknown
+@overflow(wrap)
+priv fn too_big(p: Poly, bound: u32) -> bool { let bad: u32 = 0; for i in 0..256 { bad = bad | ((bound - 1 - dsize(p.c[i])) >> 31) }; bad != 0 }
+
+/// s1, s2 and t1, t0 with t = A s1 + s2
+priv fn Dsa.halves(d: Dsa, rho: [u8], s1: Vec<Poly>, s2: Vec<Poly>, mut t1: Vec<Poly>, mut t0: Vec<Poly>) {
+    let a = d.vt_matrix(rho)
+    let s: Vec<Poly> = []
+    for j in 0..d.l { let p = s1[j]; d.ntt(mut p); s.push(p) }
+    for i in 0..d.k {
+        let t = ZERO_POLY
+        for j in 0..d.l { dadd(mut t, dtimes(a[i * d.l + j], s[j])) }
+        d.back(mut t)
+        dadd(mut t, s2[i])
+        let hi = ZERO_POLY
+        let lo = ZERO_POLY
+        for j in 0..256 { hi.c[j] = (t.c[j] + 4095) >> 13; lo.c[j] = once(t.c[j] + DQ - (hi.c[j] << 13), DQ) }
+        t1.push(hi)
+        t0.push(lo)
+    }
+    wipe_polys(mut s)
+}
+/// The public key and, behind it, the expanded private key for a seed of 32 bytes
+pub fn Dsa.key(d: Dsa, seed: [u8]) -> Vec<u8> {
+    if seed.len != 32 { return [] }
+    let h = shake(true, [seed.to_vec(), [d.k.to_u8(), d.l.to_u8()]], 128)
+    let s1: Vec<Poly> = []
+    let s2: Vec<Poly> = []
+    for i in 0..d.l { s1.push(d.small(h[32..96], i)) }
+    for i in 0..d.k { s2.push(d.small(h[32..96], d.l + i)) }
+    let out = d.assemble(h[0..32], h[96..128], s1, s2)
+    wipe(mut h)
+    wipe_polys(mut s1)
+    wipe_polys(mut s2)
+    out
+}
+priv fn Dsa.assemble(d: Dsa, rho: [u8], key: [u8], s1: Vec<Poly>, s2: Vec<Poly>) -> Vec<u8> {
+    let t1: Vec<Poly> = []
+    let t0: Vec<Poly> = []
+    d.halves(rho, s1, s2, mut t1, mut t0)
+    let public = rho.to_vec()
+    for i in 0..d.k { pack(t1[i], 10, mut public) }
+    let out = public.clone()
+    out.push_bytes(rho)
+    out.push_bytes(key)
+    out.push_bytes(shake(true, [public.clone()], 64))
+    let bits: u64 = if d.eta == 2 { 3 } else { 4 }
+    for i in 0..d.l { pack(from_top(s1[i], d.eta), bits, mut out) }
+    for i in 0..d.k { pack(from_top(s2[i], d.eta), bits, mut out) }
+    for i in 0..d.k { pack(from_top(t0[i], 4096), 13, mut out) }
+    out
+}
+pub fn Dsa.public_len(d: Dsa) -> u64 { 32 + 320 * d.k }
+priv fn Dsa.small_len(d: Dsa) -> u64 { if d.eta == 2 { 96 } else { 128 } }
+pub fn Dsa.secret_len(d: Dsa) -> u64 { 128 + d.small_len() * (d.k + d.l) + 416 * d.k }
+pub fn Dsa.signature_len(d: Dsa) -> u64 { d.strength + 32 * d.bits1 * d.l + d.omega + d.k }
+/// The public key of an expanded private key; nothing if its parts do not belong together
+pub fn Dsa.public_of(d: Dsa, secret: [u8]) -> Vec<u8> {
+    if secret.len != d.secret_len() { return [] }
+    let n = d.small_len()
+    let s1: Vec<Poly> = []
+    let s2: Vec<Poly> = []
+    let good = true
+    for i in 0..d.l + d.k {
+        let p = unpack(secret[128 + n * i..128 + n * (i + 1)], n / 32)
+        for j in 0..256 { if p.c[j] > 2 * d.eta { good = false } }
+        let q = from_top(p, d.eta)
+        if i < d.l { s1.push(q) } else { s2.push(q) }
+    }
+    if !good { return [] }
+    let all = d.assemble(secret[0..32], secret[32..64], s1, s2)
+    let same = std.crypto.ct_eq(all[d.public_len()..all.len()].to_vec(), secret.to_vec())
+    let out = if same { all[0..d.public_len()].to_vec() } else { [] }
+    wipe(mut all)
+    wipe_polys(mut s1)
+    wipe_polys(mut s2)
+    out
+}
+/// What is signed for a message: 0, the length of the context, the context and the message, under a hash of the public key
+priv fn digest_of(tr: [u8], context: [u8], msg: [u8]) -> Vec<u8> { shake(true, [tr.to_vec(), [0, (context.len & 255).to_u8()], context.to_vec(), msg.to_vec()], 64) }
+
+/// `random` are 32 fresh bytes, or zeros for signatures that are always the same.
+pub fn Dsa.sign(d: Dsa, secret: [u8], context: [u8], msg: [u8], random: [u8]) -> Vec<u8> {
+    if secret.len != d.secret_len() || context.len > 255 || random.len != 32 { return [] }
+    let n = d.small_len()
+    let s1: Vec<Poly> = []
+    let s2: Vec<Poly> = []
+    let t0: Vec<Poly> = []
+    for i in 0..d.l + d.k {
+        let p = from_top(unpack(secret[128 + n * i..128 + n * (i + 1)], n / 32), d.eta)
+        d.ntt(mut p)
+        if i < d.l { s1.push(p) } else { s2.push(p) }
+    }
+    let at = 128 + n * (d.k + d.l)
+    for i in 0..d.k { let p = from_top(unpack(secret[at + 416 * i..at + 416 * (i + 1)], 13), 4096); d.ntt(mut p); t0.push(p) }
+    let a = d.vt_matrix(secret[0..32])
+    let mu = digest_of(secret[64..128], context, msg)
+    let nonce = shake(true, [secret[32..64].to_vec(), random.to_vec(), mu.clone()], 64)
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    while out.len() == 0 {
+        let y: Vec<Poly> = []
+        let yt: Vec<Poly> = []
+        for i in 0..d.l {
+            let t = count + i
+            let b = shake(true, [nonce.clone(), [(t & 255).to_u8(), (t >> 8).to_u8()]], 32 * d.bits1)
+            let p = from_top(unpack(b, d.bits1), d.gamma1)
+            wipe(mut b)
+            y.push(p)
+            d.ntt(mut p)
+            yt.push(p)
+        }
+        count += d.l
+        let w: Vec<Poly> = []
+        let packed: Vec<u8> = []
+        for i in 0..d.k {
+            let p = ZERO_POLY
+            for j in 0..d.l { dadd(mut p, dtimes(a[i * d.l + j], yt[j])) }
+            d.back(mut p)
+            let h = ZERO_POLY
+            for j in 0..256 { h.c[j] = d.high(p.c[j]) }
+            pack(h, if d.gamma2 == 261888 { 4 } else { 6 }, mut packed)
+            w.push(p)
+        }
+        let seed = shake(true, [mu.clone(), packed], d.strength)
+        let c = d.vt_ball(seed)
+        d.ntt(mut c)
+        let ok = true
+        let body = seed.clone()
+        for i in 0..d.l {
+            let z = dtimes(c, s1[i])
+            d.back(mut z)
+            dadd(mut z, y[i])
+            if too_big(z, d.gamma1 - d.beta) { ok = false; break }
+            pack(from_top(z, d.gamma1), d.bits1, mut body)
+        }
+        let hint: Vec<u8> = []
+        let ends: Vec<u8> = []
+        for i in 0..d.k {
+            if !ok { break }
+            let r = dtimes(c, s2[i])
+            d.back(mut r)
+            let v = w[i]
+            dsub(mut v, r)
+            let bad: u32 = 0
+            for j in 0..256 { bad = bad | above(d.low_size(v.c[j]), d.gamma2 - d.beta) }
+            let e = dtimes(c, t0[i])
+            d.back(mut e)
+            if bad != 0 || too_big(e, d.gamma2) { ok = false; break }
+            // the hint is part of the signature
+            for j in 0..256 { if d.high(v.c[j]) != d.high(once(v.c[j] + e.c[j], DQ)) { hint.push(j.to_u8()) } }
+            ends.push((hint.len() & 255).to_u8())
+            if hint.len() > d.omega { ok = false }
+        }
+        if ok {
+            while hint.len() < d.omega { hint.push(0) }
+            body.push_bytes(hint)
+            body.push_bytes(ends)
+            out = body
+        }
+        wipe_polys(mut y)
+        wipe_polys(mut yt)
+        wipe_polys(mut w)
+    }
+    wipe(mut nonce)
+    wipe_polys(mut s1)
+    wipe_polys(mut s2)
+    wipe_polys(mut t0)
+    out
+}
+/// 1 for x >= bound, else 0
+@overflow(wrap)
+priv fn above(x: u32, bound: u32) -> u32 { (bound - 1 - x) >> 31 }
+
+pub fn Dsa.verify(d: Dsa, public: [u8], context: [u8], msg: [u8], sig: [u8]) -> bool {
+    if public.len != d.public_len() || sig.len != d.signature_len() || context.len > 255 { return false }
+    let step = 32 * d.bits1
+    let z: Vec<Poly> = []
+    for i in 0..d.l {
+        let p = from_top(unpack(sig[d.strength + step * i..d.strength + step * (i + 1)], d.bits1), d.gamma1)
+        if too_big(p, d.gamma1 - d.beta) { return false }
+        d.ntt(mut p)
+        z.push(p)
+    }
+    let hint = sig[d.strength + step * d.l..sig.len]
+    let a = d.vt_matrix(public[0..32])
+    let c = d.vt_ball(sig[0..d.strength])
+    d.ntt(mut c)
+    let packed: Vec<u8> = []
+    let from: u64 = 0
+    let m: u32 = if d.gamma2 == 261888 { 16 } else { 44 }
+    for i in 0..d.k {
+        // positions rise within a polynomial, and what is left over is zero: one signature, one form
+        let to = hint[d.omega + i].to_u64()
+        if to < from || to > d.omega { return false }
+        let marks: [bool; 256] = [false; 256]
+        for j in from..to { if j > from && hint[j] <= hint[j - 1] { return false }; marks[hint[j].to_u64()] = true }
+        from = to
+        let w = ZERO_POLY
+        for j in 0..d.l { dadd(mut w, dtimes(a[i * d.l + j], z[j])) }
+        let t = unpack(public[32 + 320 * i..352 + 320 * i], 10)
+        for j in 0..256 { t.c[j] = t.c[j] << 13 }
+        d.ntt(mut t)
+        dsub(mut w, dtimes(c, t))
+        d.back(mut w)
+        let h = ZERO_POLY
+        for j in 0..256 {
+            let r = d.high(w.c[j])
+            if marks[j] {
+                let low = once(w.c[j] + DQ - r * 2 * d.gamma2, DQ)
+                r = if low > 0 && low <= (DQ - 1) / 2 { (r + 1) % m } else { (r + m - 1) % m }
+            }
+            h.c[j] = r
+        }
+        pack(h, if m == 16 { 4 } else { 6 }, mut packed)
+    }
+    for j in from..d.omega { if hint[j] != 0 { return false } }
+    shake(true, [digest_of(shake(true, [public.to_vec()], 64), context, msg), packed], d.strength).view_of() == sig[0..d.strength]
+}
+
+/// Everything above behind one number: 0 to 4 for ML-KEM, where `size` is k, 5 to 8 for ML-DSA, where it is the level,
+/// 9 to 11 for SLH-DSA, where it is the kind.
+/// Nothing comes back for input of the wrong length; a check gives one byte.
+pub fn pq_run(op: u64, size: u64, a: [u8], b: [u8], c: [u8], e: [u8]) -> Vec<u8> {
+    if op < 5 {
+        let m = Kem.new(size)
+        return match op {
+            0 => m.key(a),
+            1 => m.encapsulate(a, b),
+            2 => m.decapsulate(a, b),
+            3 => [if m.check(a, b) { 1 } else { 0 }],
+            _ => [if m.valid(a) { 1 } else { 0 }],
+        }
+    }
+    if op > 8 {
+        let s = Slh.new(size)
+        return match op {
+            9 => s.key(a),
+            10 => s.sign(a, b, c, e),
+            _ => [if s.verify(a, b, c, e) { 1 } else { 0 }],
+        }
+    }
+    let d = Dsa.new(size)
+    match op {
+        5 => d.key(a),
+        6 => d.public_of(a),
+        7 => d.sign(a, b, c, e),
+        _ => [if d.verify(a, b, c, e) { 1 } else { 0 }],
+    }
+}
