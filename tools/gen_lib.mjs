@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Embeds lib/**/*.js in src/node_lib.blood. Run it after editing anything in lib/.
+// Embeds lib/**/*.js in src/node_lib.blood and src/node_lib_data.blood. Run it after editing anything in lib/.
 //
 // Usage: node tools/gen_lib.mjs [--check]
 import fs from 'node:fs';

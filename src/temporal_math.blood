@@ -1,0 +1,377 @@
+/// Exact arithmetic for Temporal: 128-bit integers, rounding, days and times of the ISO calendar, durations.
+///
+/// Counts of nanoseconds need up to 90 bits. A point in time or a date with a time is kept as a day number
+/// (since 1970-01-01) and the nanoseconds of that day, which fit into words; `Wide` is for differences,
+/// rounding and fractions. Nothing in this file runs JavaScript or can fail.
+namespace bode
+
+/// A signed 128-bit integer in two's complement. Results are taken to fit.
+@derive(Copy, Eq)
+pub struct Wide { hi: i64, lo: u64 }
+
+pub const NS_PER_DAY: i64 = 86_400_000_000_000
+pub const WIDE_ZERO: Wide = Wide { hi: 0, lo: 0 }
+
+pub fn wide(x: i64) -> Wide { Wide { hi: if x < 0 { -1 } else { 0 }, lo: x.cast_unsigned() } }
+
+pub fn Wide.add(a: Wide, b: Wide) -> Wide {
+    let lo = a.lo.wrapping_add(b.lo)
+    let carry: i64 = if lo < a.lo { 1 } else { 0 }
+    Wide { hi: a.hi.wrapping_add(b.hi).wrapping_add(carry), lo }
+}
+
+pub fn Wide.neg(a: Wide) -> Wide {
+    let lo = 0u64.wrapping_sub(a.lo)
+    let borrow: i64 = if a.lo != 0 { 1 } else { 0 }
+    Wide { hi: 0i64.wrapping_sub(a.hi).wrapping_sub(borrow), lo }
+}
+
+pub fn Wide.sub(a: Wide, b: Wide) -> Wide { a.add(b.neg()) }
+pub fn Wide.sign(a: Wide) -> i64 { if a.hi < 0 { -1 } else if a.hi == 0 && a.lo == 0 { 0 } else { 1 } }
+pub fn Wide.is_zero(a: Wide) -> bool { a.hi == 0 && a.lo == 0 }
+pub fn Wide.abs(a: Wide) -> Wide { if a.hi < 0 { a.neg() } else { a } }
+
+/// -1, 0 or 1.
+pub fn Wide.cmp(a: Wide, b: Wide) -> i64 {
+    if a.hi != b.hi { return if a.hi < b.hi { -1 } else { 1 } }
+    if a.lo == b.lo { 0 } else if a.lo < b.lo { -1 } else { 1 }
+}
+
+/// The product with a word.
+pub fn Wide.mul(a: Wide, m: i64) -> Wide {
+    let neg = (a.hi < 0) != (m < 0)
+    let x = a.abs()
+    let y = m.unsigned_abs()
+    let w = std.u64.mul_wide(x.lo, y)
+    let hi = w.hi.wrapping_add(x.hi.cast_unsigned().wrapping_mul(y))
+    let r = Wide { hi: hi.cast_signed(), lo: w.lo }
+    if neg { r.neg() } else { r }
+}
+
+pub fn Wide.shl1(a: Wide) -> Wide { a.add(a) }
+
+/// Quotient, rounded toward zero, and remainder, which has the sign of `n`. `d` is positive.
+pub fn Wide.div_rem(n: Wide, d: Wide) -> (Wide, Wide) {
+    let neg = n.hi < 0
+    let x = n.abs()
+    let q = WIDE_ZERO
+    let r = WIDE_ZERO
+    if d.hi == 0 {
+        if x.hi == 0 {
+            q = Wide { hi: 0, lo: x.lo / d.lo }
+            r = Wide { hi: 0, lo: x.lo % d.lo }
+        } else {
+            let top = x.hi.cast_unsigned()
+            let (l, m) = std.u64.div_rem_wide(std.u64.Wide { hi: top % d.lo, lo: x.lo }, d.lo) ?? (0u64, 0u64)
+            q = Wide { hi: (top / d.lo).cast_signed(), lo: l }
+            r = Wide { hi: 0, lo: m }
+        }
+    } else {
+        for i in 0..128u64 {
+            let at = 127 - i
+            let bit = if at >= 64 { (x.hi.cast_unsigned() >> (at - 64)) & 1 } else { (x.lo >> at) & 1 }
+            r = r.shl1()
+            r.lo = r.lo | bit
+            q = q.shl1()
+            if r.cmp(d) >= 0 { r = r.sub(d); q.lo = q.lo | 1 }
+        }
+    }
+    if neg { (q.neg(), r.neg()) } else { (q, r) }
+}
+
+/// The value as a word; only for those known to fit.
+pub fn Wide.to_i64(a: Wide) -> i64 { a.lo.cast_signed() }
+
+/// (floor(a / day), what is left) for nanoseconds.
+pub fn Wide.split_day(a: Wide) -> (i64, i64) {
+    let (q, r) = a.div_rem(wide(NS_PER_DAY))
+    let (d, n) = (q.to_i64(), r.to_i64())
+    if n < 0 { (d - 1, n + NS_PER_DAY) } else { (d, n) }
+}
+
+pub fn day_ns(day: i64, ns: i64) -> Wide { wide(day).mul(NS_PER_DAY).add(wide(ns)) }
+
+/// The nearest double; `more` says that there is a fraction besides.
+priv fn wide_to_f64_sticky(a: Wide, more: bool) -> f64 {
+    let x = a.abs()
+    let shift: u64 = 0
+    let top = x.lo
+    if x.hi != 0 {
+        let h = x.hi.cast_unsigned()
+        shift = 64 - h.leading_zeros()
+        let lost = if shift == 64 { x.lo } else { x.lo & ((1u64 << shift) - 1) }
+        top = if shift == 64 { h } else { (h << (64 - shift)) | (x.lo >> shift) }
+        if lost != 0 { top = top | 1 }
+    }
+    if more { top = top | 1 }
+    let r = top.to_f64() * pow2(shift.to_i64())
+    if a.hi < 0 { -r } else { r }
+}
+
+/// 2^e for small e of either sign.
+priv fn pow2(e: i64) -> f64 { std.f64.from_bits((e + 1023).to_u64() << 52) }
+
+pub fn Wide.to_f64(a: Wide) -> f64 { wide_to_f64_sticky(a, false) }
+
+/// n / d as the nearest double, with `d` positive.
+pub fn ratio_to_f64(n: Wide, d: Wide) -> f64 {
+    let (q, r) = n.abs().div_rem(d)
+    let bits: i64 = 0
+    // enough bits for one rounding
+    while !r.is_zero() && q.hi == 0 && q.lo < 0x4000_0000_0000_0000 {
+        r = r.shl1()
+        q = q.shl1()
+        if r.cmp(d) >= 0 { r = r.sub(d); q.lo = q.lo | 1 }
+        bits += 1
+    }
+    let v = wide_to_f64_sticky(q, !r.is_zero()) * pow2(-bits)
+    if n.hi < 0 { -v } else { v }
+}
+
+/// An integral double below 2^126.
+pub fn wide_of_f64(x: f64) -> Wide {
+    let a = std.f64.abs(x)
+    if a < 9.0e18f64 { return wide(x.to_i64()) }
+    let b = std.f64.to_bits(a)
+    let e = (b >> 52).to_i64() - 1075
+    let m = Wide { hi: 0, lo: (b & 0xF_FFFF_FFFF_FFFF) | 0x10_0000_0000_0000 }
+    for _ in 0..e { m = m.shl1() }
+    if x < 0.0 { m.neg() } else { m }
+}
+
+pub fn Wide.to_big(a: Wide) -> std.bigint.BigInt {
+    let x = a.abs()
+    let v = std.bigint.BigInt.from_u64(x.hi.cast_unsigned()).shl(64).add(std.bigint.BigInt.from_u64(x.lo))
+    if a.hi < 0 { v.neg() } else { v }
+}
+
+// ---------------------------------------------------------------- rounding
+
+pub const RM_CEIL: u8 = 0
+pub const RM_FLOOR: u8 = 1
+pub const RM_EXPAND: u8 = 2
+pub const RM_TRUNC: u8 = 3
+pub const RM_HALF_CEIL: u8 = 4
+pub const RM_HALF_FLOOR: u8 = 5
+pub const RM_HALF_EXPAND: u8 = 6
+pub const RM_HALF_TRUNC: u8 = 7
+pub const RM_HALF_EVEN: u8 = 8
+
+/// Whether a number between two steps goes to the one farther from zero. `half` compares its distance from the
+/// nearer one with half a step; `odd` tells whether that step has an odd number.
+pub fn rounds_away(mode: u8, neg: bool, half: i64, odd: bool) -> bool {
+    match mode {
+        RM_CEIL => !neg,
+        RM_FLOOR => neg,
+        RM_EXPAND => true,
+        RM_TRUNC => false,
+        _ => {
+            if half != 0 { return half > 0 }
+            match mode {
+                RM_HALF_CEIL => !neg,
+                RM_HALF_FLOOR => neg,
+                RM_HALF_EXPAND => true,
+                RM_HALF_TRUNC => false,
+                _ => odd,
+            }
+        },
+    }
+}
+
+/// `x` rounded to a multiple of `inc`.
+pub fn round_wide(x: Wide, inc: Wide, mode: u8) -> Wide {
+    let (q, r) = x.div_rem(inc)
+    if r.is_zero() { return x }
+    let base = x.sub(r)
+    let neg = x.hi < 0
+    if !rounds_away(mode, neg, r.abs().shl1().cmp(inc), q.lo & 1 != 0) { return base }
+    if neg { base.sub(inc) } else { base.add(inc) }
+}
+
+/// The same as if the number were counted from the distant past: "toward zero" means "earlier".
+pub fn round_as_if_positive(x: Wide, inc: Wide, mode: u8) -> Wide {
+    let (q, r) = x.div_rem(inc)
+    if r.is_zero() { return x }
+    let odd = q.lo & 1 != 0
+    if x.hi < 0 { r = r.add(inc); odd = !odd }
+    let base = x.sub(r)
+    if rounds_away(mode, false, r.shl1().cmp(inc), odd) { base.add(inc) } else { base }
+}
+
+/// The mode that does to -x what `mode` does to x.
+pub fn negated_mode(mode: u8) -> u8 {
+    match mode { RM_CEIL => RM_FLOOR, RM_FLOOR => RM_CEIL, RM_HALF_CEIL => RM_HALF_FLOOR, RM_HALF_FLOOR => RM_HALF_CEIL, _ => mode }
+}
+
+// ---------------------------------------------------------------- dates and times
+
+/// Time of day.
+@derive(Copy, Eq)
+pub struct Clock { h: i64 = 0, mi: i64 = 0, s: i64 = 0, ms: i64 = 0, us: i64 = 0, ns: i64 = 0 }
+
+pub fn Clock.total(c: Clock) -> i64 {
+    ((((c.h * 60 + c.mi) * 60 + c.s) * 1000 + c.ms) * 1000 + c.us) * 1000 + c.ns
+}
+
+pub fn clock_of(n: i64) -> Clock {
+    Clock {
+        h: n / 3_600_000_000_000, mi: n / 60_000_000_000 % 60, s: n / 1_000_000_000 % 60,
+        ms: n / 1_000_000 % 1000, us: n / 1000 % 1000, ns: n % 1000,
+    }
+}
+
+/// A date with a time, or a point in time: a day number and nanoseconds since its start.
+@derive(Copy, Eq)
+pub struct Stamp { day: i64, ns: i64 }
+
+pub fn Stamp.wide(s: Stamp) -> Wide { day_ns(s.day, s.ns) }
+pub fn stamp_of(w: Wide) -> Stamp { let (day, ns) = w.split_day(); Stamp { day, ns } }
+pub fn Stamp.cmp(a: Stamp, b: Stamp) -> i64 { if a.day != b.day { sign_of(a.day - b.day) } else { sign_of(a.ns - b.ns) } }
+pub fn sign_of(x: i64) -> i64 { if x < 0 { -1 } else if x > 0 { 1 } else { 0 } }
+
+pub const MAX_DAY: i64 = 100_000_000
+
+pub fn day_in_limits(day: i64) -> bool { day >= -MAX_DAY - 1 && day <= MAX_DAY }
+pub fn Stamp.in_limits(s: Stamp) -> bool { day_in_limits(s.day) && !(s.day == -MAX_DAY - 1 && s.ns == 0) }
+/// Whether this is a valid point in time.
+pub fn Stamp.is_instant(s: Stamp) -> bool { s.day >= -MAX_DAY && (s.day < MAX_DAY || (s.day == MAX_DAY && s.ns == 0)) }
+
+pub fn valid_iso(y: i64, m: i64, d: i64) -> bool { m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m) }
+
+/// Monday is 1.
+pub fn day_of_week(day: i64) -> i64 { std.i64.rem_floor(day + 3, 7) + 1 }
+
+/// ISO week number and the year it belongs to.
+pub fn iso_week(day: i64) -> (i64, i64) {
+    // the week belongs to the year of its Thursday
+    let thursday = day - day_of_week(day) + 4
+    let y = civil_from_days(thursday).y
+    ((thursday - days_from_civil(y, 1, 1)) / 7 + 1, y)
+}
+
+// ---------------------------------------------------------------- units and durations
+
+pub const U_YEAR: u8 = 0
+pub const U_MONTH: u8 = 1
+pub const U_WEEK: u8 = 2
+pub const U_DAY: u8 = 3
+pub const U_HOUR: u8 = 4
+pub const U_MINUTE: u8 = 5
+pub const U_SECOND: u8 = 6
+pub const U_MS: u8 = 7
+pub const U_US: u8 = 8
+pub const U_NS: u8 = 9
+pub const U_AUTO: u8 = 10
+pub const U_NONE: u8 = 255
+
+/// Nanoseconds in a unit of time, or in a day of 24 hours.
+pub fn unit_ns(u: u8) -> i64 {
+    match u {
+        U_DAY => NS_PER_DAY, U_HOUR => 3_600_000_000_000, U_MINUTE => 60_000_000_000, U_SECOND => 1_000_000_000,
+        U_MS => 1_000_000, U_US => 1000, _ => 1,
+    }
+}
+
+/// The largest number of a unit that rounding may go in steps of is less than this; 0 for no limit.
+pub fn unit_limit(u: u8) -> i64 {
+    match u { U_HOUR => 24, U_MINUTE | U_SECOND => 60, U_MS | U_US | U_NS => 1000, _ => 0 }
+}
+
+/// A duration as JavaScript sees it: ten integral doubles, years to nanoseconds, none of a sign opposite to another's.
+@derive(Copy)
+pub struct Dur { f: [f64; 10] = [0.0; 10] }
+
+/// A duration as it is calculated with. `t` is the part in units of time.
+@derive(Copy)
+pub struct Span { y: i64 = 0, mo: i64 = 0, w: i64 = 0, d: i64 = 0, t: Wide = WIDE_ZERO }
+
+pub fn Dur.sign(d: Dur) -> i64 {
+    for x in d.f { if x < 0.0 { return -1 }; if x > 0.0 { return 1 } }
+    0
+}
+
+pub fn Dur.negated(d: Dur) -> Dur {
+    let r = d
+    for i in 0..10u64 { r.f[i] = 0.0 - d.f[i] }
+    r
+}
+
+/// The largest unit that isn't zero; nanoseconds if all are.
+pub fn Dur.largest(d: Dur) -> u8 {
+    for i in 0..9u64 { if d.f[i] != 0.0 { return i.to_u8() } }
+    U_NS
+}
+
+/// The parts from hours on in nanoseconds. The duration is valid.
+pub fn Dur.time(d: Dur) -> Wide {
+    let r = WIDE_ZERO
+    for i in 4..10u64 { r = r.add(wide_of_f64(d.f[i]).mul(unit_ns(i.to_u8()))) }
+    r
+}
+
+pub fn Dur.valid(d: Dur) -> bool {
+    let sign = d.sign()
+    for i in 0..10u64 {
+        let x = d.f[i]
+        if !std.f64.is_finite(x) || (x < 0.0 && sign > 0) || (x > 0.0 && sign < 0) { return false }
+        // this also keeps the sum below from growing too large
+        if std.f64.abs(x) >= (if i < 3 { 4294967296.0 } else { 1.0e16f64 * (1.0e9f64 / unit_ns(i.to_u8()).to_f64()) }) { return false }
+    }
+    let sum = d.time().add(wide(d.f[3].to_i64()).mul(NS_PER_DAY)).abs()
+    sum.cmp(wide(9007199254740992).mul(1_000_000_000)) < 0
+}
+
+pub fn Dur.span(d: Dur) -> Span {
+    Span { y: d.f[0].to_i64(), mo: d.f[1].to_i64(), w: d.f[2].to_i64(), d: d.f[3].to_i64(), t: d.time() }
+}
+
+/// The same with the days counted as 24 hours of the time.
+pub fn Span.days_as_time(s: Span) -> Span { let r = s; r.t = s.t.add(wide(s.d).mul(NS_PER_DAY)); r.d = 0; r }
+
+pub fn Span.sign(s: Span) -> i64 {
+    for x in [s.y, s.mo, s.w, s.d] { if x != 0 { return sign_of(x) } }
+    s.t.sign()
+}
+
+/// Splits the time into units, `largest` being the largest; days found are added to those there are.
+pub fn Span.dur(s: Span, largest: u8) -> Dur {
+    let r = Dur {}
+    r.f[0] = s.y.to_f64()
+    r.f[1] = s.mo.to_f64()
+    r.f[2] = s.w.to_f64()
+    let left = s.t
+    let days = s.d
+    if largest <= U_DAY {
+        let (q, m) = left.div_rem(wide(NS_PER_DAY))
+        days += q.to_i64()
+        left = m
+    }
+    r.f[3] = days.to_f64()
+    let u = std.num.max(largest, U_HOUR)
+    while u <= U_NS {
+        let (q, m) = left.div_rem(wide(unit_ns(u)))
+        r.f[u.to_u64()] = q.to_f64()
+        left = m
+        u += 1
+    }
+    r
+}
+
+// ---------------------------------------------------------------- objects
+
+pub const T_DATE: u8 = 0
+pub const T_TIME: u8 = 1
+pub const T_DATETIME: u8 = 2
+pub const T_ZONED: u8 = 3
+pub const T_DURATION: u8 = 4
+pub const T_INSTANT: u8 = 5
+pub const T_YEAR_MONTH: u8 = 6
+pub const T_MONTH_DAY: u8 = 7
+pub const T_NOW: u8 = 8
+
+/// What an object of Temporal holds: a date and a time of day in the ISO calendar or, for T_ZONED and T_INSTANT, a point in
+/// time. The ten numbers of a Duration are in `Obj.elems`.
+@derive(Copy)
+pub struct Moment { kind: u8, cal: u8 = 0, zone: u32 = 0xFFFF_FFFF, day: i64 = 0, ns: i64 = 0 }
+
+pub fn Moment.stamp(m: Moment) -> Stamp { Stamp { day: m.day, ns: m.ns } }
