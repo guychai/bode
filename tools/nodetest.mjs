@@ -80,8 +80,8 @@ function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
-  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]/.test(src)) return 'inspector, quic, ffi';
+  if (flags.some((f) => /^--(allow-natives-syntax|prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?(quic|ffi|sea)['"]\)|from ['"](node:)?(quic|ffi|sea)['"]/.test(src)) return 'quic, ffi, sea';
   return null;
 }
 

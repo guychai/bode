@@ -40,6 +40,8 @@ pub struct Scope {
     is_var: bool = false
     /// DYN_*: bindings are looked up in an object at runtime (scope_dynamic.blood).
     dyn: u8 = 0
+    /// Where in the code it begins, with its environment.
+    start: u32 = 0
 }
 
 @derive(Copy)
@@ -102,6 +104,13 @@ pub struct FnState {
     args_direct: bool = false
     /// Register holding the completion value (scripts and eval code), else NONE.
     cv: u32
+    /// What FuncProto has for debuggers, and where the last `return` statement ends.
+    stops: Vec<u32> = []
+    debug_scopes: Vec<DebugScope> = []
+    debug_vars: Vec<Binding> = []
+    return_end: u32 = 0
+    outer: u32 = 4294967295
+    outer_pc: u32 = 0
 }
 
 pub struct Compiler {
@@ -127,6 +136,8 @@ pub struct Compiler {
     is_library: bool
     deferred: DeferredFns
     marks: CoverageMarks
+    /// Keep what a debugger needs: not for the library.
+    debug: bool = false
 }
 
 /// Compiles a parsed script. Returns the index of the top-level proto in `vm.protos`.
@@ -191,7 +202,7 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
         ast, atoms, protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms, big_atoms,
         lang: vm.next_lang_tables(), annexb: Set.new(), names: NameTable {}, any_dyn: false,
         is_library: false, deferred: DeferredFns {},
-        marks: vm.coverage_marks(script),
+        marks: vm.coverage_marks(script), debug: !vm.scripts[script.to_u64()].library,
     }
 }
 
@@ -370,7 +381,7 @@ pub fn Compiler.pattern_names(c: Compiler, n: u32, mut out: Vec<u32>) {
 
 pub fn Compiler.push_scope(mut c: Compiler, is_func: bool) {
     let fi = (c.fns.len() - 1).to_u32()
-    c.scopes.push(Scope { bindings: [], has_env: false, env_size: 0, is_func, fn_index: fi })
+    c.scopes.push(Scope { bindings: [], has_env: false, env_size: 0, is_func, fn_index: fi, start: c.here() })
 }
 
 /// Declares a binding in the innermost scope (no-op if it already exists there).
@@ -508,6 +519,7 @@ pub fn Compiler.enter_scope_runtime(mut c: Compiler) {
     if c.scopes[si].has_env {
         let n = c.scopes[si].env_size
         let _ = c.emit(Op.PushEnv(n))
+        c.scopes[si].start = c.here()
         c.fns[c.f()].ctl.push(Ctl.Env)
     }
     let bs = c.scopes[si].bindings.clone()
@@ -664,6 +676,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
     } else {
         let _ = c.emit(Op.GetLocal(c.fns[fi].cv))
     }
+    c.stop_at(c.ast.src.len().to_u32(), true)
     let _ = c.emit(Op.Return)
     c.finish_fn(top, idx, false)
     idx
@@ -678,16 +691,23 @@ pub fn placeholder_proto() -> FuncProto {
 
 /// Pops the current FnState and its scopes, storing the finished proto.
 pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) {
+    let base = c.fns[c.f()].scope_base
+    let env_size = if base < c.scopes.len() { c.scopes[base].env_size } else { 0 }
+    if c.debug { while c.scopes.len() > base { c.close_scope() } }
     let st = c.fns.pop() ?? FnState { code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [], pending_labels: [], fnode: 0, proto_idx: 0, strict: false, is_arrow: false, kind: 0, cur_pos: 0, is_script_top: false, has_eval: false, cv: NONE }
-    let env_size = if st.scope_base < c.scopes.len() { c.scopes[st.scope_base].env_size } else { 0 }
     c.scopes.truncate(st.scope_base)
-    let FnState { code, pos, nlocals, strict, kind, .. } = move st
+    let FnState { code, pos, nlocals, strict, kind, stops, debug_scopes, debug_vars, outer, outer_pc, .. } = move st
     let p = c.described_proto(fnode, kind)
     p.code = code
     p.pos = pos
     p.nlocals = nlocals
     p.strict = strict
     p.has_env = has_env
+    p.stops = stops
+    p.scopes = debug_scopes
+    p.scope_vars = debug_vars
+    p.outer = outer
+    p.outer_pc = outer_pc
     p.env_size = env_size
     c.protos[idx.to_u64()] = p
 }
@@ -719,7 +739,11 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     if later != NONE { return later }
     let idx = c.protos.len().to_u32()
     c.protos.push(placeholder_proto())
+    let (outer, outer_pc) = if c.fns.len() > 0 { (c.fns[c.f()].proto_idx + c.proto_base, c.here()) } else { (NONE, 0u32) }
     c.new_fn(fi, idx)
+    let own = c.f()
+    c.fns[own].outer = outer
+    c.fns[own].outer_pc = outer_pc
     let f = c.ast.funcs[fi.to_u64()]
     c.count_function(f.start, f.end)
     c.mute_last(f.body)
@@ -735,6 +759,8 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
         c.push_scope(false)
         let _ = c.declare(callee_name, BK_CALLEE)
         let _ = c.emit(Op.PushEnv(c.scopes[c.scopes.len() - 1].env_size))
+        let outermost = c.scopes.len() - 1
+        c.scopes[outermost].start = c.here()
         let _ = c.emit(Op.LoadCallee)
         c.emit_init_name(callee_name)
         callee_name = NONE
@@ -795,6 +821,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     let has_env = c.scopes[fsi].has_env
     if has_env {
         let _ = c.emit(Op.PushEnv(c.scopes[fsi].env_size))
+        c.scopes[fsi].start = c.here()
     }
     // TDZ for top-level lexicals
     let bs = c.scopes[fsi].bindings.clone()
@@ -881,14 +908,17 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     c.hoist_functions(body_funcs)?
     if f.is_generator { c.emit_gen_start() }
     if f.expr_body != NONE {
+        c.stop_at_expr(f.expr_body)
         c.compile_expr(f.expr_body)?
+        c.stop_at(c.ast.nodes[f.expr_body.to_u64()].end, true)
         let _ = c.emit(Op.Return)
     } else {
         c.compile_stmts(f.body)?
         if pexpr {
             c.exit_scope_runtime()
-            c.scopes.truncate(c.scopes.len() - 1)
+            c.close_scope()
         }
+        c.stop_at(std.num.max(f.end, 1) - 1, true)
         let _ = c.emit(Op.Undef)
         c.class_before_return()
         let _ = c.emit(Op.Return)
@@ -919,7 +949,7 @@ pub fn Compiler.compile_block_body(mut c: Compiler, l: List) fails { SyntaxError
     c.hoist_functions(funcs)?
     c.compile_stmts(l)?
     c.exit_scope_runtime()
-    c.scopes.truncate(c.scopes.len() - 1)
+    c.close_scope()
 }
 
 pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
@@ -932,10 +962,12 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } => c.here(),
         _ => NONE,
     }
+    if c.debug { c.stop_at_stmt(s) }
     match c.node(s) {
         .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
-        .Empty | .Debugger => {},
+        .Empty => {},
+        .Debugger => { let _ = c.emit(Op.Debugger) },
         .VarDecl { kind, decls } => c.compile_var_decl(kind, decls)?,
         .FuncDecl(_) => c.compile_fn_decl_stmt(s),
         .ClassDecl(ci) => {
@@ -945,6 +977,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
         },
         .Return(e) => {
             if e == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(e)?; c.emit_async_gen_return_await() }
+            c.fns[fi].return_end = c.ast.nodes[s.to_u64()].end
             c.emit_exit(Exit.Return)?
             c.count_never_after(s)
         },
@@ -983,6 +1016,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
             c.cv_reset()
             let bi = c.push_breakable(labels, true)
             let top = c.here()
+            c.stop_at_expr(cond)
             c.compile_expr(cond)?
             let j = c.emit(Op.JmpIfFalse(0))
             c.mute_after(body)
@@ -1003,6 +1037,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) fails { SyntaxError } {
             c.compile_stmt(body)?
             let ct = c.here()
             c.patch_continues(bi, ct)
+            c.stop_at_expr(cond)
             c.compile_expr(cond)?
             let _ = c.emit(Op.JmpIfTrue(top))
             c.pop_breakable(bi, NONE)
@@ -1061,11 +1096,13 @@ pub fn Compiler.compile_var_decl(mut c: Compiler, kind: u8, decls: List) fails {
         c.set_pos(d)
         if init == NONE {
             if kind == DECL_VAR { continue }
+            c.stop_at_expr(target)
             // let x;  => initialize to undefined
             let _ = c.emit(Op.Undef)
             c.compile_binding_init(target)?
             continue
         }
+        c.stop_at_init(init)
         if kind == DECL_VAR && c.node(target) is .Ident(_) {
             let N.Ident(id) = c.node(target) else { continue }
             c.compile_name_assign(c.atom(id), init)?
@@ -1247,7 +1284,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
         }
     }
     match exit {
-        .Return => { c.class_before_return(); let _ = c.emit(Op.Return) },
+        .Return => { c.class_before_return(); c.stop_at(c.fns[fi].return_end, true); let _ = c.emit(Op.Return) },
         .Break(ci) => {
             let Ctl.Breakable { brk, .. } = c.fns[fi].ctl[ci.to_u64()] else { return }
             let j = c.emit(Op.Jmp(0))
@@ -1286,7 +1323,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         c.compile_var_decl(kind, decls)?
     } else if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } { c.compile_var_decl(kind, decls)? }
-        else { c.compile_expr(init)?; let _ = c.emit(Op.Pop) }
+        else { c.stop_at_expr(init); c.compile_expr(init)?; let _ = c.emit(Op.Pop) }
     }
     let per_iter = lexical && c.scopes[c.scopes.len() - 1].has_env
     if per_iter { let _ = c.emit(Op.CopyEnv) }
@@ -1294,6 +1331,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     let top = c.here()
     let jexit: u32 = NONE
     if cond != NONE {
+        c.stop_at_expr(cond)
         c.compile_expr(cond)?
         jexit = c.emit(Op.JmpIfFalse(0))
     }
@@ -1304,6 +1342,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     c.patch_continues(bi, ct)
     if per_iter { let _ = c.emit(Op.CopyEnv) }
     if update != NONE {
+        c.stop_at_expr(update)
         c.compile_expr(update)?
         let _ = c.emit(Op.Pop)
     }
@@ -1313,7 +1352,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     if disposing is .Some((d, is_async)) { c.end_dispose(d, is_async)? }
     if lexical {
         c.exit_scope_runtime()
-        c.scopes.truncate(c.scopes.len() - 1)
+        c.close_scope()
     }
 }
 
@@ -1351,7 +1390,7 @@ pub fn Compiler.open_for_scope(mut c: Compiler, left: u32) -> bool {
 
 pub fn Compiler.close_for_scope(mut c: Compiler) {
     c.exit_scope_runtime()
-    c.scopes.truncate(c.scopes.len() - 1)
+    c.close_scope()
 }
 
 priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
@@ -1369,6 +1408,7 @@ priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u3
     }
     // The right side is evaluated in a scope where the lexical names are in TDZ.
     let opened = c.open_for_scope(left)
+    c.stop_at_expr(right)
     c.compile_expr(right)?
     if opened { c.close_for_scope() }
     let _ = c.emit(Op.ForInStart)
@@ -1378,6 +1418,7 @@ priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u3
     let top = c.here()
     let jdone = c.emit(Op.ForInNext(0))
     let opened2 = c.open_for_scope(left)
+    c.stop_at_binding(left)
     c.compile_for_binding(left)?
     c.mute_after(body)
     c.count_node(body)
@@ -1396,6 +1437,7 @@ priv fn Compiler.compile_for_in(mut c: Compiler, move labels: Vec<u32>, left: u3
 priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
     c.cv_reset()
     let opened = c.open_for_scope(left)
+    c.stop_at_expr(right)
     c.compile_expr(right)?
     if opened { c.close_for_scope() }
     c.set_pos(right)
@@ -1409,6 +1451,7 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
     let jtry = c.emit(Op.TryStartBelow(0))
     c.fns[fi].ctl.push(Ctl.Try)
     let opened2 = c.open_for_scope(left)
+    c.stop_at_binding(left)
     c.compile_for_binding(left)?
     c.mute_after(body)
     c.count_node(body)
@@ -1473,7 +1516,7 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
             c.compile_binding_init(param)?
             c.compile_stmt(handler)?
             c.exit_scope_runtime()
-            c.scopes.truncate(c.scopes.len() - 1)
+            c.close_scope()
         }
         c.patch_here(jend)
     } else {
@@ -1583,7 +1626,7 @@ priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u3
     c.patch(jdefault, if default_target == NONE { end } else { default_target })
     c.pop_breakable(bi, end)
     c.exit_scope_runtime()
-    c.scopes.truncate(c.scopes.len() - 1)
+    c.close_scope()
     let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
     let _ = c.emit(Op.Pop)
 }
