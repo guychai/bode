@@ -1,0 +1,302 @@
+/// Protection of TLS records (RFC 8446 and RFC 5246), and the key derivation of both. What is in the records,
+/// and when keys change, is decided in lib/internal/tls/.
+///
+/// A `RecordKeys` belongs to one direction of one connection. It counts its records itself, so no
+/// sequence number can be used twice or be left out.
+namespace bode
+
+pub const R_GCM13: u8 = 1
+pub const R_CHACHA13: u8 = 2
+pub const R_GCM12: u8 = 3
+pub const R_CHACHA12: u8 = 4
+/// CBC with the MAC inside, or (`etm`) over the ciphertext
+pub const R_CBC: u8 = 5
+
+pub struct RecordKeys { kind: u8, key: Vec<u8>, iv: Vec<u8>, mac: Vec<u8>, hash: u8, etm: bool, version: u64, seq: u64 }
+
+/// None when a length does not fit the kind: there are no defaults for keys.
+pub fn RecordKeys.new(kind: u8, key: [u8], iv: [u8], mac: [u8], hash: u8, etm: bool, version: u64) -> Option<RecordKeys> {
+    let aes = key.len == 16 || key.len == 32
+    let ok = if kind == R_GCM13 { aes && iv.len == 12 && version == 0x304 }
+        else if kind == R_CHACHA13 { key.len == 32 && iv.len == 12 && version == 0x304 }
+        else if kind == R_GCM12 { aes && iv.len == 4 && version == 0x303 }
+        else if kind == R_CHACHA12 { key.len == 32 && iv.len == 12 && version == 0x303 }
+        else if kind == R_CBC { aes && (iv.len == 16 || (iv.len == 0 && version != 0x301)) && version >= 0x301 && version <= 0x303 && (hash == H_SHA1 || hash == H_SHA256 || hash == H_SHA384) && mac.len == hash_len(hash) }
+        else { false }
+    if !ok { return .None }
+    .Some(RecordKeys { kind, key: key.to_vec(), iv: iv.to_vec(), mac: mac.to_vec(), hash, etm, version, seq: 0 })
+}
+pub fn RecordKeys.none() -> RecordKeys { RecordKeys { kind: 0, key: [], iv: [], mac: [], hash: 0, etm: false, version: 0, seq: 0 } }
+pub fn RecordKeys.wipe(mut r: RecordKeys) { wipe(mut r.key); wipe(mut r.iv); wipe(mut r.mac); r.kind = 0 }
+
+priv fn put16(mut v: Vec<u8>, n: u64) { v.push(((n >> 8) & 255).to_u8()); v.push((n & 255).to_u8()) }
+priv fn put64(mut v: Vec<u8>, n: u64) { for i in 0..8 { v.push(((n >> (56 - 8 * i)) & 255).to_u8()) } }
+
+priv fn RecordKeys.nonce(r: RecordKeys) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    if r.kind == R_GCM12 {
+        for i in 0..4 { n[i] = r.iv[i] }
+        for i in 0..8 { n[4 + i] = ((r.seq >> (56 - 8 * i)) & 255).to_u8() }
+        return n
+    }
+    for i in 0..12 { n[i] = r.iv[i] }
+    for i in 0..8 { n[4 + i] = n[4 + i] ^ ((r.seq >> (56 - 8 * i)) & 255).to_u8() }
+    n
+}
+/// What is authenticated besides the contents, for a record with that many bytes in it
+priv fn RecordKeys.extra(r: RecordKeys, kind: u8, version: u64, len: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(16)
+    if r.version != 0x304 { put64(mut v, r.seq) }
+    v.push(kind)
+    put16(mut v, version)
+    put16(mut v, len)
+    v
+}
+/// A sequence number is used once. After the last one the keys are of no use.
+priv fn RecordKeys.next(mut r: RecordKeys) { if r.seq >= 0xfffffffffffffffe { r.wipe() } else { r.seq = r.seq + 1 } }
+
+/// Appends one record with the contents d to out; false when that cannot be done.
+pub fn RecordKeys.seal(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc } {
+    if r.kind == 0 || d.len > 16384 { return false }
+    if r.kind == R_CBC { return r.seal_cbc(kind, d, mut out) }
+    let is13 = r.version == 0x304
+    let explicit: u64 = if r.kind == R_GCM12 { 8 } else { 0 }
+    let inner = d.len + (if is13 { 1 } else { 0 })
+    let n = r.nonce()
+    let gcm = r.kind == R_GCM13 || r.kind == R_GCM12
+    let .Some(x) = Cipher.new(if gcm { M_GCM } else { M_CHACHA_POLY }, false, true, r.key, n, 16, 0) else { return false }
+    let c = x
+    let aad = r.extra(if is13 { 23 } else { kind }, 0x303, if is13 { inner + 16 } else { d.len })
+    let ok = c.add_aad(aad)
+    out.push(if is13 { 23 } else { kind })
+    put16(mut out, 0x303)
+    put16(mut out, explicit + inner + 16)
+    if explicit > 0 { put64(mut out, r.seq) }
+    ok = ok && c.update(d, mut out) == C_OK
+    if is13 { let t: [u8; 1] = [kind]; ok = ok && c.update(t, mut out) == C_OK }
+    ok = ok && c.finish(mut out) == C_OK
+    out.push_bytes(c.tag)
+    c.wipe()
+    r.next()
+    ok
+}
+priv fn RecordKeys.seal_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc } {
+    let head = r.extra(kind, r.version, d.len)
+    let body: Vec<u8> = Vec.with_capacity(d.len + 80)
+    body.push_bytes(d)
+    if !r.etm {
+        let m = Hmac.new(r.hash, r.mac)
+        m.update(head)
+        m.update(d)
+        body.push_bytes(m.finish())
+    }
+    let fill = 15 - body.len() % 16
+    for _ in 0..fill + 1 { body.push(fill.to_u8()) }
+    let own = r.version != 0x301
+    let iv = if own { random_bytes(16) } else { r.iv.clone() }
+    let .Some(x) = Cipher.new(M_CBC, false, true, r.key, iv, 0, 0) else { return false }
+    let c = x
+    c.pad = false
+    let made: Vec<u8> = []
+    let ok = c.update(body, mut made) == C_OK && made.len() == body.len()
+    c.wipe()
+    wipe(mut body)
+    if !ok { return false }
+    let sealed: Vec<u8> = if own { iv } else { [] }
+    sealed.push_bytes(made)
+    if !own { r.iv = made.slice(made.len() - 16, made.len()) }
+    if r.etm {
+        let m = Hmac.new(r.hash, r.mac)
+        m.update(r.extra(kind, r.version, sealed.len()))
+        m.update(sealed)
+        let t = m.finish()
+        sealed.push_bytes(t)
+    }
+    out.push(kind)
+    put16(mut out, r.version)
+    put16(mut out, sealed.len())
+    out.push_bytes(sealed)
+    r.next()
+    true
+}
+
+pub const RE_MAC: u8 = 1
+pub const RE_LENGTH: u8 = 2
+pub const RE_TYPE: u8 = 3
+
+/// Opens a whole record, its header included, into out. In TLS 1.3 the last byte is the type found inside.
+/// After any error the keys are gone: nothing can follow a record that was refused.
+pub fn RecordKeys.open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 {
+    let e = r.try_open(d, mut out)
+    if e != 0 { wipe(mut out); out.clear(); r.wipe() } else { r.next() }
+    e
+}
+priv fn RecordKeys.try_open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 {
+    if r.kind == 0 || d.len < 5 { return RE_MAC }
+    let n = d.len - 5
+    if (d[3].to_u64() << 8 | d[4].to_u64()) != n { return RE_LENGTH }
+    if r.kind == R_CBC { return r.open_cbc(d[0], d[5..d.len], mut out) }
+    let is13 = r.version == 0x304
+    let explicit: u64 = if r.kind == R_GCM12 { 8 } else { 0 }
+    if n < explicit + 16 + (if is13 { 1 } else { 0 }) { return RE_MAC }
+    let len = n - explicit - 16
+    if len > 16384 + (if is13 { 1 } else { 0 }) { return RE_LENGTH }
+    let nonce = r.nonce()
+    for i in 0..explicit { nonce[4 + i] = d[5 + i] }
+    let gcm = r.kind == R_GCM13 || r.kind == R_GCM12
+    let .Some(x) = Cipher.new(if gcm { M_GCM } else { M_CHACHA_POLY }, false, false, r.key, nonce, 16, 0) else { return RE_MAC }
+    let c = x
+    let at = 5 + explicit
+    let ok = c.add_aad(r.extra(d[0], d[1].to_u64() << 8 | d[2].to_u64(), if is13 { n } else { len })) && c.set_tag(d[at + len..at + len + 16])
+    ok = ok && c.update(d[at..at + len], mut out) == C_OK && c.finish(mut out) == C_OK
+    c.wipe()
+    if !ok { return RE_MAC }
+    if !is13 { return 0 }
+    // zeros at the end are padding; the byte before them is the type
+    let e = out.len()
+    while e > 0 && out[e - 1] == 0 { e = e - 1 }
+    if e == 0 { return RE_TYPE }
+    out.truncate(e)
+    0
+}
+
+/// all ones when a == b, a < b (of numbers below 2^63)
+priv fn ct_eq_u(a: u64, b: u64) -> u64 { let x = a ^ b; ~ct_fill(x | ct_neg(x)) }
+priv fn ct_lt_u(a: u64, b: u64) -> u64 { ct_fill(ct_sub(a, b)) }
+@overflow(wrap) priv fn ct_neg(x: u64) -> u64 { 0 - x }
+@overflow(wrap) priv fn ct_sub(a: u64, b: u64) -> u64 { a - b }
+/// the top bit, everywhere
+@overflow(wrap) priv fn ct_fill(x: u64) -> u64 { 0 - (x >> 63) }
+
+/// CBC. With the MAC inside, how long the padding is must not show, not even when it is wrong: every byte that
+/// could be padding or MAC is looked at, and the hash runs over as many blocks as with the shortest padding.
+priv fn RecordKeys.open_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> u8 {
+    let h = hash_len(r.hash)
+    let own: u64 = if r.version != 0x301 { 16 } else { 0 }
+    let n = d.len
+    if r.etm {
+        if n < own + 16 + h { return RE_MAC }
+        n = n - h
+        let m = Hmac.new(r.hash, r.mac)
+        m.update(r.extra(kind, r.version, n))
+        m.update(d[0..n])
+        if !std.crypto.ct_eq(m.finish(), d[n..n + h]) { return RE_MAC }
+    }
+    if n < own + 16 || (n - own) % 16 != 0 || (!r.etm && n - own < h + 1) { return RE_MAC }
+    let iv = if own > 0 { d[0..16].to_vec() } else { r.iv.clone() }
+    let .Some(x) = Cipher.new(M_CBC, false, false, r.key, iv, 0, 0) else { return RE_MAC }
+    let c = x
+    c.pad = false
+    let ok = c.update(d[own..n], mut out) == C_OK && out.len() == n - own
+    c.wipe()
+    if !ok { return RE_MAC }
+    if own == 0 { r.iv = d[n - 16..n].to_vec() }
+    let len = out.len()
+    let pad = out[len - 1].to_u64()
+    let overhead = if r.etm { 1 } else { h + 1 }
+    let good = ~ct_lt_u(len, overhead + pad)
+    let look = std.num.min(len, 256)
+    let wrong: u64 = 0
+    for i in 0..look { wrong = wrong | (~ct_lt_u(pad, i) & (out[len - 1 - i].to_u64() ^ pad)) }
+    good = good & ct_eq_u(wrong, 0)
+    if r.etm {
+        if good == 0 { return RE_MAC }
+        if len - 1 - pad > 16384 { return RE_LENGTH }
+        out.truncate(len - 1 - pad)
+        return 0
+    }
+    let took = good & (pad + 1)
+    let end = len - h - took
+    // the MAC, taken from a place that is a secret
+    let from = if len > h + 256 { len - h - 256 } else { 0 }
+    let turned: [u8; 64] = [0; 64]
+    let turn: u64 = 0
+    let slot: u64 = 0
+    for i in from..len {
+        let inside = ~ct_lt_u(i, end) & ct_lt_u(i, end + h)
+        turn = turn | (ct_eq_u(i, end) & slot)
+        turned[slot] = turned[slot] | (out[i].to_u64() & inside).to_u8()
+        slot = slot + 1
+        if slot == h { slot = 0 }
+    }
+    let got: [u8; 64] = [0; 64]
+    for i in 0..h {
+        for j in 0..h {
+            let at = turn + i
+            let wrapped = at - (~ct_lt_u(at, h) & h)
+            got[i] = got[i] | (turned[j].to_u64() & ct_eq_u(j, wrapped)).to_u8()
+        }
+    }
+    let m = Hmac.new(r.hash, r.mac)
+    m.update(r.extra(kind, r.version, end))
+    m.update(out[0..end])
+    let want = m.finish()
+    // the blocks not hashed because of the padding are hashed for nothing
+    let block = hash_block(r.hash)
+    let tail = block / 8 + 1
+    let spare = (13 + len - h - 1 + tail + block - 1) / block - (13 + end + tail + block - 1) / block
+    let idle = Digest.new(r.hash)
+    let zeros: [u8; 512] = [0; 512]
+    idle.update(zeros[0..std.num.min(spare * block, 512)])
+    let same: u64 = if std.crypto.ct_eq(got[0..h], want) { 0xffffffffffffffff } else { 0 }
+    if (good & same) == 0 { return RE_MAC }
+    if end > 16384 { return RE_LENGTH }
+    out.truncate(end)
+    0
+}
+
+// ---- key derivation
+
+priv fn p_hash(id: u8, secret: [u8], seed: [u8], n: u64) -> Vec<u8> {
+    let keyed = Hmac.new(id, secret)
+    let out: Vec<u8> = Vec.with_capacity(n + 64)
+    let first = keyed.clone()
+    first.update(seed)
+    let a = first.finish()
+    while out.len() < n {
+        let m = keyed.clone()
+        m.update(a)
+        m.update(seed)
+        out.push_bytes(m.finish())
+        let next = keyed.clone()
+        next.update(a)
+        a = next.finish()
+    }
+    out.truncate(n)
+    out
+}
+/// The PRF of TLS 1.2, or with MD5 and SHA-1 together that of the versions before. The seed starts with the label.
+pub fn tls_prf(id: u8, secret: [u8], seed: [u8], n: u64) -> Vec<u8> {
+    if id != H_MD5_SHA1 { return p_hash(id, secret, seed, n) }
+    let half = (secret.len + 1) / 2
+    let out = p_hash(H_MD5, secret[0..half], seed, n)
+    let b = p_hash(H_SHA1, secret[secret.len - half..secret.len], seed, n)
+    for i in 0..n { out[i] = out[i] ^ b[i] }
+    wipe(mut b)
+    out
+}
+/// HKDF-Expand-Label of TLS 1.3
+pub fn tls_expand_label(id: u8, secret: [u8], label: [u8], context: [u8], n: u64) -> Vec<u8> {
+    if label.len > 249 || context.len > 255 || n > 255 * hash_len(id) { return [] }
+    let info: Vec<u8> = Vec.with_capacity(520)
+    put16(mut info, n)
+    info.push((label.len + 6).to_u8())
+    let prefix: [u8; 6] = [0x74, 0x6c, 0x73, 0x31, 0x33, 0x20]
+    info.push_bytes(prefix)
+    info.push_bytes(label)
+    info.push(context.len.to_u8())
+    info.push_bytes(context)
+    hkdf_expand(id, secret, info, n)
+}
+/// The premaster secret in a decrypted RSA block, or `other` when anything about the block is wrong. Which of the
+/// two came out does not show, neither in the result nor in the time (RFC 5246, section 7.4.7.1).
+pub fn tls_premaster(em: [u8], version: u64, other: [u8]) -> Vec<u8> {
+    if em.len < 59 || other.len != 48 { return [] }
+    let at = em.len - 48
+    let good = ct_eq_u(em[0].to_u64(), 0) & ct_eq_u(em[1].to_u64(), 2) & ct_eq_u(em[at - 1].to_u64(), 0)
+    for i in 2..at - 1 { good = good & ~ct_eq_u(em[i].to_u64(), 0) }
+    good = good & ct_eq_u(em[at].to_u64(), version >> 8) & ct_eq_u(em[at + 1].to_u64(), version & 255)
+    let out: Vec<u8> = Vec.filled(48, 0u8)
+    for i in 0..48 { out[i] = std.crypto.ct_pick_u64(good, em[at + i].to_u64(), other[i].to_u64()).to_u8() }
+    out
+}
