@@ -549,7 +549,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
-`lib/` is embedded by two generated files, `node_lib.blood` and `node_lib_data.blood`: the compiler takes no file over 8 MiB.
+`lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`: the compiler takes no file over 8 MiB.
 
 ## SQLite and Web Storage
 
