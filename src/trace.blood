@@ -23,6 +23,8 @@ pub struct CallSite {
     origin: str = ""
     /// Made by eval or Function.
     evaluated: bool = false
+    /// The text for a function of WebAssembly, else "".
+    wasm: str = ""
 }
 
 /// Proto and op of the innermost JavaScript frame, for the origin of evaluated code.
@@ -92,6 +94,8 @@ priv const RF_ASYNC: u32 = 2
 priv const RF_NATIVE: u32 = 4
 /// An element of a promise combinator: `func` is its name, pc the index.
 priv const RF_COMBINATOR: u32 = 8
+/// A function of WebAssembly: `func` is its module, proto its number there, pc a word of its code.
+priv const RF_WASM: u32 = 16
 
 /// Whether a call of native `id` appears in stack traces.
 priv fn native_shown(id: u32, construct: bool) -> bool {
@@ -106,7 +110,7 @@ priv fn native_shown(id: u32, construct: bool) -> bool {
 
 /// The innermost `limit` JavaScript frames in raw form, skipping everything above and including
 /// the call to `until` (Undef: skip nothing).
-priv fn Vm.raw_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
+priv fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
     let i = vm.frames.len()
     let k = vm.natives.len()
     let skipping = until is .Obj(_)
@@ -117,7 +121,21 @@ priv fn Vm.raw_sites(vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) {
         if !found { return }
     }
     let n: u64 = 0
-    while (i > 0 || k > 0) && n < limit {
+    let a = vm.node.wasm.active.len()
+    while (i > 0 || k > 0 || a > 0) && n < limit {
+        if a > 0 && vm.node.wasm.active[a - 1].frames.to_u64() >= i && vm.node.wasm.active[a - 1].natives.to_u64() >= k {
+            a -= 1
+            if skipping { continue }
+            for (module, f, word) in vm.wasm_sites(vm.node.wasm.active[a], limit - n) {
+                n += 1
+                out.push(.Obj(module))
+                out.push(.Undef)
+                out.push(.Num(f.to_f64()))
+                out.push(.Num(word.to_f64()))
+                out.push(.Num(RF_WASM.to_f64()))
+            }
+            continue
+        }
         if k > 0 && vm.natives[k - 1].at.to_u64() >= i {
             k -= 1
             let c = vm.natives[k]
@@ -245,6 +263,15 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
         let pc: u64 = if raw[i + 3] is .Num(n) { n.to_u64() } else { 0 }
         let fl: u32 = if raw[i + 4] is .Num(n) { n.to_u32() } else { 0 }
         let construct = fl & RF_CONSTRUCT != 0
+        if fl & RF_WASM != 0 {
+            let p = vm.wasm_place(raw[i], proto.to_u64(), pc)
+            out.push(CallSite {
+                func: .Num(p.index.to_f64()), this_val: .Undef, name: p.func.clone(), file: p.url.clone(), line: 1, col: p.offset.to_i64() + 1, construct: false,
+                top_level: false, arrow: false, strict: false, wasm: p.text(),
+            })
+            i += RAW
+            continue
+        }
         if fl & (RF_NATIVE | RF_COMBINATOR) != 0 {
             out.push(CallSite {
                 func: raw[i], this_val: raw[i + 1], name: vm.function_label(raw[i], NONE), file: "", line: 0, col: 0, construct,
@@ -357,7 +384,7 @@ pub fn Vm.throw_sites(mut vm: Vm, v: Value) -> Vec<CallSite> {
 /// The file is undefined for code of eval and Function.
 pub fn Vm.throw_line(mut vm: Vm, v: Value) -> Value {
     if vm.node.thrown.len() < 1 + RAW || !vm.same_value(vm.node.thrown[0], v) { return .Undef }
-    vm.raw_line(vm.node.thrown[5], vm.node.thrown[3], vm.node.thrown[4])
+    vm.raw_line(vm.node.thrown[1], vm.node.thrown[5], vm.node.thrown[3], vm.node.thrown[4])
 }
 
 /// The same for the call of the running function `f` from outside the library.
@@ -366,19 +393,23 @@ pub fn Vm.call_line(mut vm: Vm, f: Value) -> Value {
     vm.raw_sites(16, f, mut raw)
     let i: u64 = 0
     while i < raw.len() {
-        if raw[i + 2] is .Num(p) && raw[i + 4] is .Num(fl) && fl.to_u32() & (RF_NATIVE | RF_COMBINATOR) == 0 {
-            if !vm.scripts[vm.protos[p.to_u64()].script.to_u64()].library { return vm.raw_line(raw[i + 4], raw[i + 2], raw[i + 3]) }
+        if raw[i + 2] is .Num(p) && raw[i + 4] is .Num(fl) && fl.to_u32() & (RF_NATIVE | RF_COMBINATOR | RF_WASM) == 0 {
+            if !vm.scripts[vm.protos[p.to_u64()].script.to_u64()].library { return vm.raw_line(raw[i], raw[i + 4], raw[i + 2], raw[i + 3]) }
         }
         i += RAW
     }
     .Undef
 }
 
-priv fn Vm.raw_line(mut vm: Vm, flags: Value, index: Value, pc_value: Value) -> Value {
+priv fn Vm.raw_line(mut vm: Vm, module: Value, flags: Value, index: Value, pc_value: Value) -> Value {
     let .Num(fl) = flags else { return .Undef }
     let .Num(proto) = index else { return .Undef }
     let .Num(at) = pc_value else { return .Undef }
     if fl.to_u32() & (RF_NATIVE | RF_COMBINATOR) != 0 { return .Undef }
+    if fl.to_u32() & RF_WASM != 0 {
+        let p = vm.wasm_place(module, proto.to_u64(), at.to_u64())
+        return .Obj(vm.new_array([vm.str_value(p.url), .Num(1.0), vm.str_value(""), .Num(1.0), .Num(p.offset.to_f64() + 1.0)]))
+    }
     let pi = proto.to_u64()
     let pc = at.to_u64()
     if pc >= vm.protos[pi].pos.len() || vm.protos[pi].pos[pc] == NONE { return .Undef }
@@ -521,6 +552,7 @@ pub fn Vm.peek_ctor_name(vm: Vm, o: u32) -> str {
 }
 
 pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str {
+    if s.wasm != "" { return s.wasm.clone() }
     let label = vm.site_label(s)
     let lead = if s.is_async { "async " } else { "" }
     if s.index != NONE { return "$lead$label (index ${s.index})" }
