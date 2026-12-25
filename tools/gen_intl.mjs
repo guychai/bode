@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // Writes lib/internal/intl/locales/*.js: names and patterns of the locales bode's Intl knows, read
 // from the CLDR data in the Node.js that runs this script (see NOTICE for its license).
-// Usage: node tools/gen_intl.mjs [language... | shared]
+// Usage: node tools/gen_intl.mjs [language... | shared | calendars [language...]]
 import { deflateRawSync } from "node:zlib";
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const out = new URL("../lib/internal/intl/locales/", import.meta.url).pathname;
 mkdirSync(out, { recursive: true });
@@ -84,6 +87,17 @@ function lettersOf(parts, name, h24, options, loose, n) {
   }).join("");
 }
 
+/** The patterns for times of the day. */
+function clocks(L, n, calendar = "gregory") {
+  const cycles = [{ hour12: true }, { hourCycle: "h23" }], smaller = [{}, { minute: "2-digit" }, { minute: "2-digit", second: "2-digit" }], of = (o) => pattern(L, n, { calendar, ...o });
+  return {
+    times: [...[...cycles, { hour12: true, dayPeriod: "short" }].flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle }))), of({ minute: "numeric", second: "numeric" })],
+    timeStyles: cycles.map((cycle) => ["full", "long", "medium", "short"].map((timeStyle) => of({ timeStyle, ...cycle }))),
+    zoned: cycles.flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle, timeZoneName: "short" }))),
+    // minutes asked for as "numeric" may come with hours of two digits
+    numericTimes: cycles.flatMap((cycle) => [{ minute: "numeric" }, { minute: "numeric", second: "numeric" }].map((o) => of({ hour: "numeric", ...o, ...cycle }))),
+  };
+}
 function dates(L, n) {
   const components = [];
   for (const E of [0, 1]) for (const Y of ["", "y", "Gy"]) for (const M of ["", "n", "s", "l"]) for (const d of [0, 1]) {
@@ -96,22 +110,14 @@ function dates(L, n) {
     if (d) o.day = "numeric";
     components.push(pattern(L, n, o));
   }
-  const times = [];
-  for (const cycle of [{ hour12: true }, { hourCycle: "h23" }, { hour12: true, dayPeriod: "short" }]) for (const o of [{}, { minute: "2-digit" }, { minute: "2-digit", second: "2-digit" }]) times.push(pattern(L, n, { hour: "numeric", ...o, ...cycle }));
-  times.push(pattern(L, n, { minute: "numeric", second: "numeric" }));
   const styles = ["full", "long", "medium", "short"], dateStyles = styles.map((dateStyle) => pattern(L, n, { dateStyle })), h12 = new Intl.DateTimeFormat(L, { hour: "numeric" }).resolvedOptions().hour12 ? 1 : 0;
-  const timeStyles = [true, false].map((twelve) => styles.map((timeStyle) => pattern(L, n, { timeStyle, ...(twelve ? { hour12: true } : { hourCycle: "h23" }) })));
-  const zoned = [];
-  for (const cycle of [{ hour12: true }, { hourCycle: "h23" }]) for (const o of [{}, { minute: "2-digit" }, { minute: "2-digit", second: "2-digit" }]) zoned.push(pattern(L, n, { hour: "numeric", ...o, ...cycle, timeZoneName: "short" }));
+  const { times, timeStyles, zoned, numericTimes } = clocks(L, n);
   const glue = (whole, d, t) => { const g = whole.replace(/HH/g, "H").replace(d, "{1}").replace(t.replace(/HH/g, "H"), "{0}"); return g.includes("{1}") && g.includes("{0}") ? g : "{1} {0}"; }; // or a pattern made for just these fields
   const time = times[h12 ? 1 : 4], hm = { hour: "numeric", minute: "2-digit", hour12: !!h12 };
   if (h12 === 0) { delete hm.hour12; hm.hourCycle = "h23"; }
   const styleGlue = styles.map((dateStyle, i) => glue(pattern(L, n, { dateStyle, timeStyle: "short" }), dateStyles[i], timeStyles[h12 ? 0 : 1][3]));
   const partGlue = [{ weekday: "long", month: "long", day: "numeric", year: "numeric" }, { month: "long", day: "numeric", year: "numeric" }, { month: "short", day: "numeric", year: "numeric" }, { month: "numeric", day: "numeric", year: "numeric" }, { weekday: "long" }]
     .map((o) => { const same = (p) => (o.month ? p : p.replace(/c+|e+/g, (c) => "E".repeat(c.length))); return glue(same(pattern(L, n, { ...o, ...hm })), same(pattern(L, n, o)), time); });
-  // minutes asked for as "numeric" may come with hours of two digits
-  const numericTimes = [];
-  for (const cycle of [{ hour12: true }, { hourCycle: "h23" }]) for (const o of [{ minute: "numeric" }, { minute: "numeric", second: "numeric" }]) numericTimes.push(pattern(L, n, { hour: "numeric", ...o, ...cycle }));
   const between = (f, from, to) => { const whole = f.formatRange(from, to), a = f.format(from), b = f.format(to); return whole.slice(a.length, whole.length - b.length); };
   const range = between(new Intl.DateTimeFormat(L, { ...base, hour: "numeric", minute: "numeric", second: "numeric", hourCycle: "h23" }), date, late);
   const dayAndTime = { month: "short", day: "numeric", hour: "numeric", minute: "numeric", hourCycle: "h23" }, rangeGlue = (() => {
@@ -299,17 +305,6 @@ function zoneGroups() {
   return Object.fromEntries(Object.entries(groups).map(([g, z]) => [g, z.join(" ")]));
 }
 
-/** Other names of time zones: "name:zone name:zone". */
-function zoneLinks() {
-  const root = "/usr/share/zoneinfo/", all = [];
-  const files = readdirSync(root, { recursive: true }).filter((file) => /^[A-Z][\w+-]*(\/[\w+-]+)*$/.test(file) && !statSync(root + file).isDirectory());
-  const older = readFileSync(`${root}tzdata.zi`, "utf8").split("\n").filter((l) => l.startsWith("L ")).map((l) => l.split(" ")[2]);
-  for (const file of new Set([...files, ...older])) {
-    try { const zone = new Intl.DateTimeFormat("en", { timeZone: file }).resolvedOptions().timeZone; if (zone !== file) all.push(`${file}:${zone}`); else if (!Intl.supportedValuesOf("timeZone").includes(file)) all.push(`${file}:`); } catch {}
-  }
-  return all.sort().join(" ");
-}
-
 // Sorting. The root order is a list of characters; a line break begins a new letter, a tab one that differs by its accent, and others differ by case or width.
 const isolated = /^[\p{L}\p{N}\p{P}\p{S}\p{Zs}]$/u, ideograph = /^[\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff]$/;
 const collator = (L, sensitivity) => new Intl.Collator(L, { sensitivity });
@@ -415,6 +410,184 @@ function likely() {
   return pack([Object.entries(groups).map(([k, v]) => `${k}:${v.join(" ")}`).join(";"), more]);
 }
 
+// ---- calendars other than the Gregorian one: lib/internal/intl/calendars/*.js holds, for each, what differs from it
+
+/** Calendars whose data is looked at; others are like one of them (see lib/internal/intl/calendar.js). */
+const CALENDARS = ["buddhist", "roc", "japanese", "hebrew", "indian", "persian", "islamic-umalqura", "coptic", "ethiopic", "ethioaa", "chinese", "dangi"];
+/** A year with leap months or days, and one whose number tells the ways to write it apart. */
+const YEARS = { buddhist: 2567, roc: 115, japanese: 2024, hebrew: 5784, indian: 1945, persian: 1402, "islamic-umalqura": 1445, coptic: 1740, ethiopic: 2016, ethioaa: 7516, chinese: 1985, dangi: 1985 };
+/** Dates in each era, for calendars with several. */
+const ERAS = { roc: ["1900-05-05", "2020-05-05"], japanese: ["1880-05-05", "1920-05-05", "1950-05-05", "2000-05-05", "2024-05-05"], ethiopic: ["0001-05-05", "2020-05-05"], coptic: ["0100-05-05", "2020-05-05"] };
+const timeOf = (calendar, year, month, day) => Temporal.PlainDate.from({ calendar, year, month, day }).withCalendar("iso8601").toZonedDateTime("UTC").epochMilliseconds;
+const isoTime = (text) => Temporal.PlainDate.from(text).toZonedDateTime("UTC").epochMilliseconds;
+const value = (f, t, type) => f.formatToParts(t).find((p) => p.type === type)?.value;
+function calendarData(L, cal, n) {
+  const memo = (make) => { const known = new Map(); return (o) => { const key = JSON.stringify(o); let v = known.get(key); if (v === undefined) known.set(key, v = make(o)); return v; }; };
+  const format = memo((o) => new Intl.DateTimeFormat(L, { ...base, calendar: cal, ...o })), widths = { long: 4, short: 3, narrow: 5 };
+  const { days } = n, cyclic = cal === "chinese" || cal === "dangi", year = YEARS[cal], next = timeOf(cal, year, 2, 1), start = cal === "hebrew" ? timeOf(cal, year, 3, 1) : next;
+  // the months in the order of ICU; Hebrew has Adar I, Adar and, at the end, Adar II
+  const count = cal === "hebrew" || ["coptic", "ethiopic", "ethioaa"].includes(cal) ? 13 : 12, times = [];
+  if (cal === "hebrew") { for (let m = 1; m <= 6; m++) times.push(timeOf(cal, 5784, m, 3)); for (let m = 6; m <= 12; m++) times.push(timeOf(cal, 5783, m, 3)); times.push(timeOf(cal, 5784, 7, 3)); }
+  else for (let m = 1; m <= count; m++) times.push(timeOf(cal, year, m, 3));
+  const months = {}, leap = {}, eras = {};
+  // Some patterns have the year of the ISO calendar (letter u), which formatToParts() crashes on: their parts are found in the text.
+  const extended = memo((o) => !cyclic && (["buddhist", "roc", "japanese"].includes(cal) ? [cal] : ["buddhist", "roc"]).some((calendar) => /(?:^|\D)2024(?:\D|$)/.test(new Intl.DateTimeFormat(L, { ...base, ...o, calendar, year: o.year && "numeric" }).format(isoTime("2024-05-05")))));
+  const safe = (list) => { const l = list.filter((o) => !extended(o)); if (l.length === 0) throw new Error(`${L} ${cal} ${JSON.stringify(list)}`); return l; };
+  const partsAt = (o, t) => {
+    const f = format(o);
+    if (!extended(o)) return f.formatToParts(t);
+    const d = seen(t), out = [], known = [["extended", `${d.related}`], ["day", `${d.day}`], ["day", String(d.day).padStart(2, "0")], ["month", `${d.month}`], ["month", String(d.month).padStart(2, "0")], ...Object.values(eras).map((l) => ["era", l[d.era]]), ...Object.values(months).flatMap((forms) => forms.map((l) => ["month", l[d.month - 1]])), ...Object.values(days).flatMap((forms) => forms.map((l) => ["weekday", l[d.weekday]]))].filter(([, v]) => v).sort(([, a], [, b]) => b.length - a.length);
+    for (let text = f.format(t); text !== "";) {
+      const hit = known.find(([type, v]) => text.startsWith(v) && !out.some((p) => p.type === type) && !(/^\d/.test(v) && /^\d/.test(text.slice(v.length))));
+      if (hit) { out.push({ type: hit[0], value: hit[1] }); text = text.slice(hit[1].length); }
+      else { if (out.at(-1)?.type === "literal") out.at(-1).value += text[0]; else out.push({ type: "literal", value: text[0] }); text = text.slice(1); }
+    }
+    return out;
+  };
+  for (const w of ["long", "short", "narrow"]) {
+    const list = (o) => { const f = format(o); return times.map((t) => value(f, t, "month") ?? "?"); };
+    months[w] = uniq(safe([{ month: w, day: "numeric" }, { month: w }, { month: w, year: "numeric" }]).map((o) => list(o).join("|"))).map((l) => l.split("|"));
+    eras[w] = (ERAS[cal] ?? ["2020-05-05"]).map((d) => value(format(safe([{ era: w, year: "numeric" }, { era: w }, { era: w, year: "numeric", month: "long" }, { era: w, year: "numeric", month: "short", day: "numeric" }])[0]), isoTime(d), "era") ?? "");
+  }
+  const out = { months, eras };
+  if (cyclic) {
+    // 2023 has the month M02L
+    const second = timeOf(cal, 2023, 2, 5), again = timeOf(cal, 2023, 3, 5);
+    for (const [w, month] of [["numeric", "numeric"], ["long", "long"], ["short", "short"], ["narrow", "narrow"]]) { const f = format({ month }), a = value(f, second, "month"), b = value(f, again, "month"); leap[w] = b.replace(a, "{0}"); }
+    out.leap = leap;
+    const f = format({ dateStyle: "long" }), names = Array.from({ length: 60 }, (_, i) => value(f, timeOf(cal, 1984 + i, 3, 5), "yearName") ?? value(format({ year: "numeric" }), timeOf(cal, 1984 + i, 3, 5), "yearName") ?? "");
+    out.years = names.join("|");
+  }
+  // what the parts of a date can look like
+  const seen = (t) => { const d = Temporal.Instant.fromEpochMilliseconds(t).toZonedDateTimeISO("UTC").withCalendar(cal); return { year: cyclic ? ((d.year - 4) % 60) + 1 : d.eraYear ?? d.year, related: d.year, month: d.month, day: d.day, era: Math.max(0, eras.long.length - 1), weekday: d.dayOfWeek % 7 }; };
+  const letters = (parts, at, h24, options) => parts.map(({ type, value: v }) => {
+    const d = at(type), two = (n) => String(n % 100).padStart(2, "0");
+    const name = (table, i, set, want) => { for (const w of [want, "long", "short", "narrow"]) { const form = table[w]?.findIndex((l) => l[i] === v) ?? -1; if (form !== -1) return set[form].repeat(widths[w]); } return set[0].repeat(widths[want] ?? 4); };
+    switch (type) {
+      case "literal": return quote(v);
+      case "relatedYear": return "r";
+      case "yearName": return "U";
+      case "extended": return "u";
+      case "year": return v === `${d.year}` ? "y" : v === two(d.year) ? "yy" : "Y";
+      case "month": {
+        const want = options.dateStyle ? (options.dateStyle === "medium" ? "short" : "long") : format(options).resolvedOptions().month;
+        if (!months[want]?.some((l) => l[d.month - 1] === v)) { if (v === `${d.month}`) return "M"; if (v === two(d.month)) return "MM"; }
+        return name(months, d.month - 1, "MLN", want);
+      }
+      case "day": return v === `${d.day}` ? "d" : v === two(d.day) ? "dd" : "D";
+      case "weekday": return name(days, d.weekday, "Ece", options.weekday ?? "long");
+      case "era": { const w = !options.era && !options.dateStyle && format(options).resolvedOptions().era === "narrow" ? "narrow" : ["short", "narrow", "long"].find((k) => k !== options.era && eras[k][d.era] === v) ?? "short"; return "G".repeat(options.era ? 3 : widths[w]); }
+      case "hour": return (h24 ? "H" : "h").repeat(v.length);
+      case "minute": return "m".repeat(v.length);
+      case "dayPeriod": return "a";
+      default: throw new Error(`${L} ${cal} ${type}`);
+    }
+  }).join("");
+  // Japan writes the first year of an era with a word in some patterns
+  const first = (f) => cal === "japanese" && !f.format(isoTime("2019-06-01")).includes("2019") && value(f, isoTime("2019-06-01"), "year") === "\u5143", numbered = (f, text) => (first(f) ? text.replace(/y/g, "Y") : text);
+  const pattern = (o) => { const f = format(o), d = seen(start); return numbered(f, letters(partsAt(o, start), () => d, true, o)); };
+  const optionsFor = (E, Y, M, d) => ({ ...(E && { weekday: M === "l" ? "long" : "short" }), ...(Y && { year: "numeric" }), ...(Y === "Gy" && { era: "short" }), ...(M && { month: { n: "numeric", s: "short", l: "long" }[M] }), ...(d && { day: "numeric" }) });
+  const components = [], ranges = [];
+  for (const E of [0, 1]) for (const Y of ["", "y", "Gy"]) for (const M of ["", "n", "s", "l"]) for (const d of [0, 1]) components.push(E || Y || M || d ? pattern(optionsFor(E, Y, M, d)) : "");
+  const from = seen(start), ends = [timeOf(cal, year + 2, from.month + 1, from.day + 2), timeOf(cal, year, from.month + 1, from.day + 2), timeOf(cal, year, from.month, from.day + 2)];
+  for (const E of [0, 1]) for (const Y of ["", "y"]) for (const M of ["", "n", "s", "l"]) for (const d of [0, 1]) {
+    if (!E && !Y && !M && !d) { ranges.push(0); continue; }
+    const o = optionsFor(E, Y, M, d), f = format(o), step = `${L} ${cal} ${E}${Y}${M}${d}`;
+    // years that are those of the ISO calendar come from patterns that crash V8 when asked for their parts
+    const wrong = (end) => { const known = [start, end].map((t) => `${seen(t).related}`); return (f.formatRange(start, end).match(/\d{4}/g) ?? []).some((n) => !known.includes(n)) || (cal === "japanese" && f.formatRange(start, end).includes("202")); };
+    // (which shows in the first calendar only; most calendars have the same patterns)
+    const general = `${L} ${E}${Y}${M}${d}`;
+    if (crashes.has(step) || (!cyclic && broken.has(general)) || ends.some(wrong)) { if (cal === "buddhist") broken.add(general); ranges.push(null); continue; }
+    writeSync(progress ??= openSync(`${tmpdir()}/bode-intl-${process.ppid}`, "w"), step.padEnd(64), 0); // in place: truncating it each time waits for the disk
+    ranges.push(ends.map((end) => {
+      const parts = f.formatRangeToParts(start, end), to = seen(end);
+      if (parts.every((p) => p.source === "shared")) return 0;
+      let text = "", source = "shared";
+      for (const p of parts) {
+        if (p.source !== source) { if (source !== "shared") text += "}"; if (p.source !== "shared") text += "{"; source = p.source; }
+        text += letters([p], () => (p.source === "endRange" ? to : from), true, o);
+      }
+      return numbered(f, source === "shared" ? text : `${text}}`);
+    }));
+  }
+  const dateStyles = ["full", "long", "medium", "short"].map((dateStyle) => pattern({ dateStyle })), clock = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  const glue = (o, more) => { const d = format(o).format(start); if (extended(o)) { const whole = format({ ...o, ...more }).format(start), i = whole.search(/\d\d?\D\d\d\D*$/); return i > d.length && whole.startsWith(d) ? `{1}${quote(whole.slice(d.length, i))}{0}` : "{1} {0}"; } const whole = format({ ...o, ...more }).formatToParts(start), at = whole.findIndex((p) => p.type === "hour"), end = whole.findLastIndex((p) => p.type === "minute"); const text = (l) => l.map((p) => p.value).join(""), before = text(whole.slice(0, at)), after = text(whole.slice(end + 1)); return before.startsWith(d) ? `{1}${quote(before.slice(d.length))}{0}${quote(after)}` : "{1} {0}"; };
+  const styleGlue = ["full", "long", "medium", "short"].map((dateStyle) => glue({ dateStyle }, { timeStyle: "short", hourCycle: "h23" }));
+  const partGlue = [{ weekday: "long", month: "long", day: "numeric", year: "numeric" }, { month: "long", day: "numeric", year: "numeric" }, { month: "short", day: "numeric", year: "numeric" }, { month: "numeric", day: "numeric", year: "numeric" }, { weekday: "short" }].map((o) => glue(o, clock));
+  Object.assign(out, { components, ranges, dateStyles, styleGlue, partGlue });
+  // the times of day, where they are not as in the Gregorian calendar
+  const clock1 = clocks(L, n, cal), clock0 = (n.clocks ??= clocks(L, n));
+  for (const k of Object.keys(clock1)) if (clock1[k].join() !== clock0[k].join()) out[k] = clock1[k];
+  // numbers in the digits of a script of their own
+  const eleventh = partsAt({ dateStyle: "long" }, timeOf(cal, year, 2, 11)).find((p) => p.type === "day")?.value;
+  const between = format({ dateStyle: "short" }).formatRange(start, ends[0]), [a, b] = [start, ends[0]].map((t) => format({ dateStyle: "short" }).format(t));
+  if (cyclic && between.startsWith(a) && between.endsWith(b)) out.range = between.slice(a.length, between.length - b.length);
+  if (dateStyles.some((d) => /[DY]/.test(d))) out.numerals = eleventh.startsWith("\u5341") ? "hanidays" : eleventh.startsWith("\u4e00") ? "hanidec" : /[\u05d0-\u05ea]/.test(eleventh) ? "hebr" : cal === "japanese" ? "jpanyear" : eleventh;
+  return out;
+}
+/** The names of the eras of Japan before Meiji, oldest first. */
+const olderEras = (L) => { const f = [{ year: "numeric" }, {}].map((o) => new Intl.DateTimeFormat(L, { ...base, calendar: "japanese", era: "long", ...o })).find((f) => !f.format(isoTime("2024-05-05")).includes("2024")); return ERA_STARTS.map((t) => value(f, t + 864e5, "era")); };
+const ERA_STARTS = [];
+function findEras() {
+  const f = new Intl.DateTimeFormat("en", { ...base, calendar: "japanese", era: "long", year: "numeric" }), era = (t) => value(f, t, "era"), end = isoTime("1868-09-01");
+  let t = isoTime("0640-01-01"), name = era(t);
+  ERA_STARTS.push(t);
+  for (; t < end; t += 20 * 864e5) if (era(t + 20 * 864e5) !== name) { let lo = t, hi = t + 20 * 864e5; while (hi - lo > 864e5) { const mid = lo + Math.floor((hi - lo) / 1728e5) * 864e5; if (era(mid) === name) lo = mid; else hi = mid; } name = era(hi); ERA_STARTS.push(hi); }
+  while (ERA_STARTS.at(-1) >= end) ERA_STARTS.pop();
+}
+/** Whether two locales write dates in these calendars alike. */
+const calendarPrint = (L) => JSON.stringify(["buddhist", "japanese", "hebrew", "persian", "islamic-umalqura", "chinese"].map((calendar) => [{ dateStyle: "full" }, { dateStyle: "long" }, { dateStyle: "medium" }, { dateStyle: "short" }, {}, { month: "short", day: "numeric" }, { year: "numeric", month: "long" }, { weekday: "short", month: "numeric", day: "numeric" }, { era: "long" }, { dateStyle: "long", timeStyle: "short" }]
+  .map((o) => new Intl.DateTimeFormat(L, { ...base, calendar, ...o }).format(date))));
+/** Some patterns for ranges crash V8. So each language has a process of its own, which is told what to leave out when it runs again. */
+const broken = new Set(), crashes = new Set((process.env.BODE_GEN_CRASHES ?? "").split("|"));
+let progress;
+function calendarsOfAll(languages) {
+  const shared = { exports: {} };
+  new Function("module", readFileSync(`${out}../shared.js`, "utf8"))(shared); // the locales of the last whole run
+  for (const line of shared.exports.locales.split("|")) {
+    const language = line.split(" ")[0], bad = [], file = `${tmpdir()}/bode-intl-${process.pid}`;
+    if (languages.length > 0 && !languages.includes(language)) continue;
+    for (;;) {
+      const run = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "calendars-of", language], { env: { ...process.env, BODE_GEN_CRASHES: bad.join("|") }, encoding: "utf8" });
+      if (run.status === 0) break;
+      const at = existsSync(file) ? readFileSync(file, "utf8").trimEnd() : "";
+      if (!run.signal || at === "" || bad.includes(at)) { console.error(language, run.stderr); process.exitCode = 1; break; }
+      bad.push(at);
+    }
+    rmSync(file, { force: true });
+    console.log(language, bad.join("; "));
+  }
+}
+function writeCalendars(languages) {
+  const dir = `${out}../calendars/`;
+  mkdirSync(dir, { recursive: true });
+  findEras();
+  const root = olderEras("en");
+  // the locales of the last whole run
+  const shared = { exports: {} };
+  new Function("module", readFileSync(`${out}../shared.js`, "utf8"))(shared);
+  for (const line of shared.exports.locales.split("|")) {
+    const [language, ...rest] = line.split(" "), tags = rest.map((t) => `${language}-${t}`);
+    if (languages.length > 0 && !languages.includes(language)) continue;
+    const of = (L) => { const n = names(L), o = Object.fromEntries(CALENDARS.map((c) => [c, calendarData(L, c, n)])); const older = olderEras(L); if (language !== "en" && older.join() !== root.join()) o.japanese.older = older.join("|"); return o; };
+    const first = of(language), variants = {}, looks = new Map([[calendarPrint(language), 0]]);
+    if (language === "en") Object.assign(first.japanese, { older: root.join("|"), starts: ERA_STARTS.map((t) => t / 864e5) });
+    for (const tag of tags) {
+      const look = calendarPrint(tag);
+      if (!looks.has(look)) {
+        const data = of(tag);
+        if (language === "en") Object.assign(data.japanese, { older: first.japanese.older, starts: first.japanese.starts }); const changes = difference(first, data);
+        variants[tag] = changes === undefined ? 0 : pack(changes);
+        looks.set(look, changes === undefined ? 0 : `=${tag}`);
+      } else variants[tag] = looks.get(look);
+    }
+    const text = JSON.stringify([pack(first), variants]);
+    writeFileSync(`${dir}${language}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${text};\n`);
+  }
+}
+
+if (process.argv[2] === "calendars") { calendarsOfAll(process.argv.slice(3)); process.exit(); }
+if (process.argv[2] === "calendars-of") { writeCalendars(process.argv.slice(3)); process.exit(); }
 const wanted = process.argv.slice(2), all = locales(), groups = zoneGroups();
 for (const [language, tags] of Object.entries(all)) {
   if (wanted.length > 0 && !wanted.includes(language)) continue;
@@ -439,5 +612,5 @@ if (wanted.length === 0 || wanted.includes("shared")) {
   // Japanese: the characters of JIS X 0208 in its order; the others follow by code point
   for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
   const digits = Object.fromEntries(Intl.supportedValuesOf("currency").map((currency) => [currency, new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits]).filter(([, d]) => d !== 2));
-  module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits, zoneGroups: groups, timeZones: Intl.supportedValuesOf("timeZone").join(" "), zoneLinks: zoneLinks() });
+  module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits, zoneGroups: groups });
 }
