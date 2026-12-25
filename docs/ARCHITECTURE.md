@@ -373,6 +373,8 @@ only dependency of the project (`package.blood`, `package.lock`). Its handles ar
   arguments, and then again with the results in their place (`Plan`). So they work in SELECT, WHERE
   and VALUES, and aggregates with and without GROUP BY, but not in windows, indexes and generated
   columns; in a view or trigger the error comes when it is used.
+- **Pragmas as tables**: `pragma_table_info('t')` and its like are replaced by the rows of the pragma,
+  if the argument is a constant.
 - **Errors**: the engine gives a code and a place, no text. `describe()` finds SQLite's message by
   looking at the statement and the schema.
 - **An open iterator** keeps the engine from changing tables. When a statement fails for that reason,
