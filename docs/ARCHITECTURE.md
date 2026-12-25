@@ -93,6 +93,9 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
+- **Searches in text.** `indexOf` and its like read their strings in place, and look for the first unit 16 at a time
+  (`scan_unit`). A regular expression knows which ASCII units a match can start with (`RxProg.first`, `RxProg.starts`) and
+  is only tried there. A native that runs no code of the program takes `vm.chars`, not a copy.
 
 ## Exceptions
 
