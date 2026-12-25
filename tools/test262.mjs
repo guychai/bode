@@ -187,6 +187,7 @@ async function main() {
       else if (meta.flags.includes("noStrict")) variants.push(false);
       else variants.push(false, true);
       let verdict = { ok: true };
+      const t0 = performance.now();
       for (const strict of variants) {
         const file = path.join(tmp, `w${wid}.js`);
         const orig = path.join(TEST_DIR, rel);
@@ -204,7 +205,7 @@ async function main() {
         const v = judge(meta, r);
         if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }
       }
-      results.set(rel, { status: verdict.ok ? "pass" : "fail", why: verdict.why });
+      results.set(rel, { status: verdict.ok ? "pass" : "fail", why: verdict.why, ms: Math.round(performance.now() - t0) });
       finished++;
       if (o.verbose) console.log(`${verdict.ok ? "PASS" : "FAIL"} ${rel}${verdict.ok ? "" : "  " + verdict.why}`);
       else if (process.stderr.isTTY && finished % 200 === 0) process.stderr.write(`\r${finished}/${files.length}`);
