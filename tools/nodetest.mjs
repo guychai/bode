@@ -13,7 +13,7 @@
 //   skipped by us      it tests Node's private internals rather than its behaviour (see `notApplicable`)
 //   skipped by itself  it printed "1..0 # Skipped", for example because the build has no OpenSSL
 // Tests of modules bode does not have yet count as failures.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -55,10 +55,14 @@ function collect() {
   return [...picked].sort();
 }
 
+/** Internals of Node that exist here under the same names. */
+const BINDINGS = new Set(['uv', 'cares_wrap', 'constants']);
+const INTERNALS = new Set(['internal/test/binding']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
-  if (flags.some((f) => /^--expose[-_]internals$/.test(f)) || /require\(['"]internal\/(?!test\/binding)/.test(src) && /expose[-_]internals/.test(src)) return 'uses Node internals';
-  if (/\binternalBinding\(/.test(src)) return 'uses Node internals';
+  const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
+  const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
+  if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
   if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|trace-event|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
   if (/require\(['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]/.test(src)) return 'inspector, sqlite, quic, ffi, wasi';
   return null;
@@ -77,6 +81,13 @@ function parse(file) {
   return { flags, env, na: notApplicable(src, flags) };
 }
 
+/** A test that was killed may leave files behind that the next one in its slot cannot remove. */
+function cleanUp(slot) {
+  const dir = path.join(TEST, `.tmp.${process.pid}-${slot}`);
+  if (!fs.existsSync(dir)) return;
+  spawnSync('chmod', ['-R', 'u+rwX', dir], { stdio: 'ignore' });
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+}
 function run(file, slot) {
   const { flags, env, na } = parse(file);
   if (na) return Promise.resolve({ file, status: 'na', why: na });
@@ -125,8 +136,13 @@ if (o.merge.length > 0) {
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
   let next = 0;
+  // those in sequential/ use fixed ports and the like: one at a time
+  const alone = tests.filter((t) => t.startsWith('sequential/'));
+  tests = tests.filter((t) => !t.startsWith('sequential/'));
   await Promise.all(Array.from({ length: o.jobs }, async (_, slot) => {
-    while (next < tests.length) results.push(await run(tests[next++], slot + 1));
+    const work = async (test) => { results.push(await run(test, slot + 1)); cleanUp(slot + 1); };
+    if (slot === 0) for (const test of alone) await work(test);
+    while (next < tests.length) await work(tests[next++]);
   }));
   if (earlier) {
     const gained = results.filter((r) => r.status === 'pass').length;
