@@ -82,6 +82,10 @@ pub fn Vm.sys_crypto(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         242 => vm.crypto_hash(base, argc),
         243 => vm.crypto_derive(base, argc),
         244 => vm.crypto_cipher(base, argc),
+        245 => vm.crypto_bn(base, argc),
+        246 => vm.crypto_rsa(base, argc),
+        247 => vm.crypto_ec(base, argc),
+        248 => vm.crypto_ed(base, argc),
         _ => .Undef,
     }
 }
@@ -231,3 +235,114 @@ priv fn Vm.crypto_cipher(mut vm: Vm, base: u64, argc: u64) -> Value {
         },
     }
 }
+
+/// Every argument from the second on that holds bytes; the others are empty
+priv fn Vm.byte_args(mut vm: Vm, base: u64, argc: u64) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for i in 1..12 { v.push(vm.bytes_arg(vm.arg(base, argc, i))) }
+    v
+}
+/// Copies of keys do not stay behind in freed memory
+priv fn wipe_all(mut v: Vec<Vec<u8>>) { for i in 0..v.len() { wipe(mut v[i]) } }
+
+/// 0: base^exponent mod n. 1: is it prime (number, rounds). 2: a prime (bits, safe, add, rem). 3: a random number below a bound.
+priv fn Vm.crypto_bn(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc } {
+    let b = vm.byte_args(base, argc)
+    let n1 = vm.int_arg(base, argc, 1)
+    let n2 = vm.int_arg(base, argc, 2)
+    let r: Value = match vm.int_arg(base, argc, 0) {
+        0 => vm.buffer_from(any_pow(b[0], b[1], b[2])),
+        1 => .Bool(is_prime(limbs_of(b[0], vt_words(b[0])), n2.to_u64())),
+        2 => {
+            let bits = n1.to_u64()
+            if bits < 2 { return vm.num(-1) }
+            let p = gen_prime(bits, n2 != 0, b[2].len() == 0, limbs_of(b[2], vt_words(b[2])), limbs_of(b[3], vt_words(b[3])))
+            if p.len() == 0 { return vm.num(-1) }
+            vm.buffer_from(bytes_of(p, (bits + 7) / 8))
+        },
+        _ => vm.buffer_from(random_private(b[0])),
+    }
+    wipe_all(mut b)
+    r
+}
+
+/// Errors of RSA are a number below zero: the caller knows from its arguments what can have gone wrong
+priv fn Vm.crypto_rsa(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc } {
+    let b = vm.byte_args(base, argc)
+    let n: Vec<i64> = [0]
+    for i in 1..8 { n.push(vm.int_arg(base, argc, i)) }
+    let h1 = (n[1] & 255).to_u8()
+    let h2 = (n[2] & 255).to_u8()
+    let u3 = std.num.max(n[3], 0).to_u64()
+    let op = vm.int_arg(base, argc, 0)
+    let truth = false
+    let out: Vec<u8> = []
+    match op {
+        0 => { out = rsa_public(b[0], b[1], b[2]) },
+        1 => { out = rsa_private(RsaKey { n: b[0].clone(), e: b[1].clone(), d: b[2].clone(), p: b[3].clone(), q: b[4].clone(), dp: b[5].clone(), dq: b[6].clone(), qi: b[7].clone() }, b[8]) },
+        2 => { if n[1] >= 16 && n[2] > 0 && n[2] < 0x100000000 { out = rsa_generate(n[1].to_u64(), n[2].to_u64()) } },
+        3 => { out = pkcs1_pad(n[1].to_u64(), b[1]) },
+        // the empty message is a message
+        4 => { let r = pkcs1_unpad(b[0], b[1], b[2]); return vm.buffer_from(move r) },
+        5 => { out = oaep_pad(h1, h2, u3, b[3], b[4]) },
+        6 => { let r = oaep_unpad(h1, h2, b[2], b[3]); let .Some(m) = move r else { return vm.num(-1) }; return vm.buffer_from(move m) },
+        7 => { if u3 > 8 { out = pss_encode(h1, h2, u3, b[3], n[5].to_u64()) } },
+        8 => { truth = u3 > 8 && pss_verify(h1, h2, u3, b[3], b[4], n[6]) },
+        9 => { out = dsa_sign(b[0], b[1], b[2], b[3], b[4]) },
+        10 => { truth = dsa_verify(b[0], b[1], b[2], b[3], b[4], b[5], b[6]) },
+        _ => { if n[1] >= 2 && n[2] >= 2 { out = dsa_params(n[1].to_u64(), n[2].to_u64()) } },
+    }
+    wipe_all(mut b)
+    if op == 8 || op == 10 { return .Bool(truth) }
+    if out.len() == 0 { return vm.num(-1) }
+    vm.buffer_from(move out)
+}
+
+/// The operation, then p, a, b, g and n of the curve, then what the operation takes
+priv fn Vm.crypto_ec(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc } {
+    let b = vm.byte_args(base, argc)
+    let .Some(c) = Curve.new(b[0], b[1], b[2], b[3], b[4]) else { return vm.num(-2) }
+    let out: Vec<u8> = []
+    let truth = false
+    let op = vm.int_arg(base, argc, 0)
+    match op {
+        0 => { out = c.generate() },
+        1 => { out = c.public(b[5]) },
+        2 => { out = c.shared(b[5], b[6]) },
+        3 => { out = c.sign(b[5], b[6]) },
+        4 => { truth = c.verify(b[5], b[6], b[7], b[8]) },
+        5 => { out = c.decompress(b[5], vm.int_arg(base, argc, 7) != 0) },
+        6 => { truth = c.point(b[5]) is .Some(_) },
+        _ => { truth = c.scalar(b[5]) is .Some(_) },
+    }
+    wipe_all(mut b)
+    if op == 4 || op >= 6 { return .Bool(truth) }
+    if out.len() == 0 { return vm.num(-1) }
+    vm.buffer_from(move out)
+}
+
+/// 0, 1: X25519 and X448 of a private and a public key, both empty the public one for the base point. 2, 3: public keys of
+/// Ed25519 and Ed448. 4, 5: signatures (seed, message, context). 6, 7: checks (public key, message, context, signature).
+priv fn Vm.crypto_ed(mut vm: Vm, base: u64, argc: u64) -> Value {
+    let b = vm.byte_args(base, argc)
+    let op = vm.int_arg(base, argc, 0)
+    let out: Vec<u8> = []
+    match op {
+        0 => { if b[0].len() == 32 { if b[1].len() == 32 { let r = std.crypto.x25519(arr32(b[0]), arr32(b[1])); out = r[0..32].to_vec() } else if b[1].len() == 0 { let r = std.crypto.x25519_public(arr32(b[0])); out = r[0..32].to_vec() } } },
+        1 => { if b[1].len() == 0 { b[1].push(5); b[1].resize_u8(56, 0) }; out = x448(b[0], b[1]) },
+        2 => { if b[0].len() == 32 { let r = std.crypto.ed25519_public_slice(b[0]); out = r[0..32].to_vec() } },
+        3 => { out = ed_public(true, b[0]) },
+        4 => { if b[2].len() > 0 { out = ed_sign(false, b[0], b[2], b[1]) } else if b[0].len() == 32 { let r = std.crypto.ed25519_sign_slice(b[0], b[1]); out = r[0..64].to_vec() } },
+        5 => { out = ed_sign(true, b[0], b[2], b[1]) },
+        6 => {
+            if b[2].len() > 0 { return .Bool(ed_verify(false, b[0], b[2], b[1], b[3])) }
+            if b[0].len() != 32 || b[3].len() != 64 { return .Bool(false) }
+            return .Bool(std.crypto.ed25519_verify_bytes(arr32(b[0]), b[1], b[3]) == .Valid)
+        },
+        _ => { return .Bool(ed_verify(true, b[0], b[2], b[1], b[3])) },
+    }
+    wipe_all(mut b)
+    if out.len() == 0 { return vm.num(-1) }
+    vm.buffer_from(move out)
+}
+priv fn arr32(b: [u8]) -> [u8; 32] { let r: [u8; 32] = [0; 32]; for i in 0..std.num.min(b.len, 32) { r[i] = b[i] }; r }
