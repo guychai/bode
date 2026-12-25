@@ -1,0 +1,323 @@
+/// Tokenizers of full-text search, which have to cut and fold text exactly as SQLite's do: rows are found again by
+/// the tokens that are made of them. The tables of characters are in fts_unicode.blood.
+namespace bode.sql
+
+/// 1 unicode61, 2 ascii, 3 trigram; of FTS3 and FTS4: 4 simple, 5 porter, 6 unicode61
+pub struct Tokenizer {
+    kind: u8 = 1
+    /// How many times the stemmer is around it.
+    porter: u32 = 0
+    /// Diacritics are removed: 0 not, 1 from simple letters, 2 from all.
+    marks: u8 = 1
+    fold: bool = true
+    /// Which ASCII characters belong to tokens.
+    ascii: Vec<bool> = []
+    /// Which categories of characters do, by their number, and what is contrary to its category.
+    cats: Vec<bool> = []
+    extra: Vec<u32> = []
+}
+/// Tokens of a text: where they are in it, and what they are, one after the other in `text`.
+pub struct Tokens { text: Vec<u8> = [], end: Vec<u32> = [], from: Vec<u32> = [], to: Vec<u32> = [] }
+pub fn Tokens.len(t: Tokens) -> u64 { t.end.len() }
+pub fn Tokens.get(t: Tokens, i: u64) -> [u8] { t.text[(if i == 0 { 0 } else { t.end[i - 1].to_u64() })..t.end[i].to_u64()] }
+fn Tokens.close(mut t: Tokens, from: u64, to: u64) { t.end.push(t.text.len().to_u32()); t.from.push(from.to_u32()); t.to.push(to.to_u32()) }
+
+/// A character as SQLite's READ_UTF8 reads it, which takes what is no UTF-8 too; and where the next one is.
+fn read_utf8(z: [u8], at: u64) -> (u32, u64) {
+    let c = z[at].to_u32()
+    let i = at + 1
+    if c < 0xC0 { return (c, i) }
+    let v: u32 = if c < 0xE0 { c & 31 } else if c < 0xF0 { c & 15 } else if c < 0xF8 { c & 7 } else if c < 0xFC { c & 3 } else if c < 0xFE { c & 1 } else { 0 }
+    while i < z.len() && (z[i] & 0xC0) == 0x80 { v = (v << 6).wrapping_add((z[i] & 0x3F).to_u32()); i += 1 }
+    if v < 0x80 || (v & 0xFFFFF800) == 0xD800 || (v & 0xFFFFFFFE) == 0xFFFE { v = 0xFFFD }
+    (v, i)
+}
+fn put_utf8(mut o: Vec<u8>, c: u32) {
+    if c < 0x80 { o.push(c.to_u8()) }
+    else if c < 0x800 { o.push((0xC0 + ((c >> 6) & 31)).to_u8()); o.push((0x80 + (c & 63)).to_u8()) }
+    else if c < 0x10000 { o.push((0xE0 + ((c >> 12) & 15)).to_u8()); o.push((0x80 + ((c >> 6) & 63)).to_u8()); o.push((0x80 + (c & 63)).to_u8()) }
+    else { o.push((0xF0 + ((c >> 18) & 7)).to_u8()); o.push((0x80 + ((c >> 12) & 63)).to_u8()); o.push((0x80 + ((c >> 6) & 63)).to_u8()); o.push((0x80 + (c & 63)).to_u8()) }
+}
+
+/// The place of the last range that begins at or before `c`, in a table sorted by the first of each `step` numbers.
+fn range_of(t: [u32], step: u64, c: u32) -> i64 {
+    let lo: u64 = 0
+    let hi = t.len() / step
+    while lo < hi { let m = (lo + hi) / 2; if t[m * step] <= c { lo = m + 1 } else { hi = m } }
+    lo.to_i64() - 1
+}
+/// The category of a character by its number in FTS_CATS; 0 belongs to all of them.
+fn char_category(c: u32) -> u64 { let i = range_of(FTS_CATEGORY, 2, c); if i < 0 { 0 } else { FTS_CATEGORY[i.to_u64() * 2 + 1].to_u64() } }
+fn is_mark(c: u32) -> bool { let i = range_of(FTS_MARKS, 2, c); i >= 0 && c <= FTS_MARKS[i.to_u64() * 2 + 1] }
+/// What a table of letters makes of a character, or NO_FOLD.
+fn fold_in(t: [u32], c: u32) -> u32 {
+    let i = range_of(t, 4, c)
+    if i < 0 { return NO_FOLD }
+    let k = i.to_u64() * 4
+    let d = c - t[k]
+    if d > t[k + 1] || (t[k + 2] > 1 && d % t[k + 2] != 0) { return NO_FOLD }
+    // the letter that all of them are, or how far it is away
+    if t[k + 3] < 0x200000 { t[k + 3] } else { c.wrapping_add(t[k + 3].wrapping_sub(0x80000000)) }
+}
+const NO_FOLD: u32 = 0xFFFFFFFF
+/// Lower case, and without its diacritics; 0 if nothing is left.
+fn fold_char(c: u32, marks: u8) -> u32 {
+    if c < 128 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    let x = if marks == 0 { NO_FOLD } else if marks == 1 { fold_in(FTS_FOLD_SIMPLE, c) } else { fold_in(FTS_FOLD_MARKS, c) }
+    if x == NO_FOLD { x = fold_in(FTS_FOLD, c) }
+    if x == NO_FOLD { c } else { x }
+}
+
+// ---------------------------------------------------------------- making one
+
+fn Tokenizer.class(mut t: Tokenizer, w: [u8]) -> bool {
+    if w.len() < 2 { return false }
+    let hit = false
+    for i in 0..FTS_CATS.len() / 2 {
+        let a = FTS_CATS[i * 2]
+        let b = FTS_CATS[i * 2 + 1]
+        if a != w[0] || (b != w[1] && w[1] != '*' && !(w[0] == 'L' && w[1] == 'C' && (b == 'l' || b == 't' || b == 'u'))) { continue }
+        hit = true
+        t.cats[i + 1] = true
+    }
+    hit
+}
+fn Tokenizer.belongs(t: Tokenizer, c: u32) -> bool {
+    if c < 128 { return t.ascii[c.to_u64()] }
+    let yes = t.cats[char_category(c)]
+    if t.extra.len() > 0 { let v: [u32] = t.extra; let i = range_of(v, 1, c); if i >= 0 && v[i.to_u64()] == c { return !yes } }
+    yes
+}
+fn Tokenizer.except(mut t: Tokenizer, z: [u8], on: bool) {
+    let i: u64 = 0
+    while i < z.len() {
+        let (c, next) = read_utf8(z, i)
+        i = next
+        if c < 128 { t.ascii[c.to_u64()] = on; continue }
+        if t.cats[char_category(c)] == on || is_mark(c) { continue }
+        let v: [u32] = t.extra
+        let k = range_of(v, 1, c)
+        if k >= 0 && v[k.to_u64()] == c { continue }
+        t.extra.insert((k + 1).to_u64(), c) ?? ()
+    }
+}
+/// The tokenizer that the words of `tokenize = ...` describe; none if they are wrong. `known` says whether the first word is one.
+pub fn fts5_tokenizer(args: Vec<str>, mut known: bool) -> Option<Tokenizer> {
+    let t = Tokenizer {}
+    let i: u64 = 0
+    let name = if args.len() > 0 { lower_name(args[0]) } else { "unicode61" }
+    known = name == "unicode61" || name == "ascii" || name == "trigram" || name == "porter"
+    if !known { return .None }
+    while name == "porter" {
+        t.porter += 1
+        i += 1
+        if i >= args.len() { name = "unicode61"; break }
+        name = lower_name(args[i])
+        if name != "unicode61" && name != "ascii" && name != "trigram" && name != "porter" { return .None }
+    }
+    let rest: Vec<str> = if i + 1 < args.len() { args[i + 1..args.len()].to_vec() } else { [] }
+    if (rest.len() & 1) != 0 { return .None }
+    t.ascii = Vec.filled(128, false)
+    t.cats = Vec.filled(FTS_CATS.len() / 2 + 1, false)
+    let n = rest.len() / 2
+    if name == "ascii" {
+        t.kind = 2
+        for c in 0..128u64 { t.ascii[c] = is_alnum(c.to_u8()) }
+        for k in 0..n {
+            let on = eq_name(rest[k * 2], "tokenchars")
+            if !on && !eq_name(rest[k * 2], "separators") { return .None }
+            for b in std.bytes.of_str(rest[k * 2 + 1]) { if b < 128 { t.ascii[b.to_u64()] = on } }
+        }
+        return .Some(move t)
+    }
+    if name == "trigram" {
+        t.kind = 3
+        t.marks = 0
+        for k in 0..n {
+            let v = rest[k * 2 + 1].clone()
+            if v != "0" && v != "1" { return .None }
+            if eq_name(rest[k * 2], "case_sensitive") { t.fold = v == "0" }
+            else if eq_name(rest[k * 2], "remove_diacritics") { t.marks = if v == "1" { 2 } else { 0 } }
+            else { return .None }
+        }
+        if t.marks != 0 && !t.fold { return .None }
+        return .Some(move t)
+    }
+    let cats: str = "L* N* Co"
+    for k in 0..n { if eq_name(rest[k * 2], "categories") { cats = rest[k * 2 + 1].clone() } }
+    t.cats[0] = true
+    for w in cats.replace("\t", " ").split(" ") { if w != "" { let b: [u8] = w; if !t.class(b) { return .None } } }
+    for c in 0..128u64 { t.ascii[c] = t.cats[char_category(c.to_u32())] }
+    for k in 0..n {
+        let v = rest[k * 2 + 1].clone()
+        if eq_name(rest[k * 2], "remove_diacritics") { if v == "0" { t.marks = 0 } else if v == "1" { t.marks = 1 } else if v == "2" { t.marks = 2 } else { return .None } }
+        else if eq_name(rest[k * 2], "tokenchars") { let b: [u8] = v; t.except(b, true) }
+        else if eq_name(rest[k * 2], "separators") { let b: [u8] = v; t.except(b, false) }
+        else if !eq_name(rest[k * 2], "categories") { return .None }
+    }
+    .Some(move t)
+}
+
+// ---------------------------------------------------------------- cutting text
+
+pub fn Tokenizer.run(t: Tokenizer, z: [u8]) -> Tokens {
+    let o = Tokens {}
+    match t.kind { 2 => t.run_ascii(z, mut o), 3 => t.run_trigram(z, mut o), _ => t.run_unicode(z, mut o) }
+    if t.porter > 0 { for _ in 0..t.porter { o = porter_all(o) } }
+    o
+}
+fn Tokenizer.run_ascii(t: Tokenizer, z: [u8], mut o: Tokens) {
+    let i: u64 = 0
+    let n = z.len()
+    loop {
+        while i < n && z[i] < 128 && !t.ascii[z[i].to_u64()] { i += 1 }
+        if i >= n { return }
+        let s = i
+        while i < n && (z[i] >= 128 || t.ascii[z[i].to_u64()]) { o.text.push(if z[i] >= 'A' && z[i] <= 'Z' { z[i] + 32 } else { z[i] }); i += 1 }
+        o.close(s, i)
+    }
+}
+fn Tokenizer.run_unicode(t: Tokenizer, z: [u8], mut o: Tokens) {
+    let i: u64 = 0
+    let n = z.len()
+    while i < n {
+        let b = z[i]
+        if b < 128 { if !t.ascii[b.to_u64()] { i += 1; continue } }
+        else { let (c, next) = read_utf8(z, i); if !t.belongs(c) { i = next; continue } }
+        let s = i
+        while i < n {
+            let x = z[i]
+            if x < 128 {
+                if !t.ascii[x.to_u64()] { break }
+                o.text.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x })
+                i += 1
+            } else {
+                let (c, next) = read_utf8(z, i)
+                if !t.belongs(c) && !is_mark(c) { break }
+                let f = if c < 128 { c } else { fold_char(c, t.marks) }
+                if f != 0 { put_utf8(mut o.text, f) }
+                i = next
+            }
+        }
+        o.close(s, i)
+    }
+}
+fn Tokenizer.run_trigram(t: Tokenizer, z: [u8], mut o: Tokens) {
+    // the characters that count and where each begins; the last place is the end
+    let cs: Vec<u32> = []
+    let at: Vec<u64> = []
+    let i: u64 = 0
+    while i < z.len() {
+        let (c, next) = read_utf8(z, i)
+        let f = if t.fold { fold_char(c, t.marks) } else { c }
+        if f != 0 { cs.push(f); at.push(i) }
+        i = next
+    }
+    at.push(z.len())
+    if cs.len() < 3 { return }
+    for k in 0..cs.len() - 2 {
+        for j in k..k + 3 { put_utf8(mut o.text, cs[j]) }
+        o.close(at[k], at[k + 3])
+    }
+}
+
+// ---------------------------------------------------------------- the stemmer
+
+fn porter_all(t: Tokens) -> Tokens {
+    let o = Tokens { from: t.from.clone(), to: t.to.clone() }
+    for i in 0..t.len() {
+        let w = t.get(i)
+        if w.len() < 3 || w.len() > 64 { o.text.push_bytes(w) } else { let b = porter(w.to_vec()); o.text.push_bytes(b.view_of()) }
+        o.end.push(o.text.len().to_u32())
+    }
+    o
+}
+fn is_vowel(c: u8, y: bool) -> bool { c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || (y && c == 'y') }
+/// How many times a consonant follows a vowel, up to 2; as fts5PorterGobbleVC sees it.
+fn vc_from(z: [u8], from: u64, was: bool) -> u64 {
+    let i = from
+    let cons = was
+    // find a vowel
+    while i < z.len() { cons = !is_vowel(z[i], cons); if !cons { break }; i += 1 }
+    i += 1
+    // and then a consonant
+    while i < z.len() { cons = !is_vowel(z[i], cons); if cons { return i + 1 }; i += 1 }
+    0
+}
+fn more0(z: [u8]) -> bool { vc_from(z, 0, false) > 0 }
+fn more1(z: [u8]) -> bool { let n = vc_from(z, 0, false); n > 0 && vc_from(z, n, true) > 0 }
+fn one_vc(z: [u8]) -> bool { let n = vc_from(z, 0, false); n > 0 && vc_from(z, n, true) == 0 }
+fn has_vowel(z: [u8]) -> bool { for i in 0..z.len() { if is_vowel(z[i], i > 0) { return true } }; false }
+/// Consonant, vowel, consonant at the end, the last one not w, x or y.
+fn ends_cvc(z: [u8]) -> bool {
+    let n = z.len()
+    if n > 0 { let c = z[n - 1]; if c == 'w' || c == 'x' || c == 'y' { return false } }
+    let kind: u32 = 0
+    let cons = false
+    for i in 0..n { cons = !is_vowel(z[i], cons); kind = (kind << 1) + (if cons { 1 } else { 0 }) }
+    n > 0 && (kind & 7) == 5
+}
+fn ends(z: Vec<u8>, w: str) -> bool { let b: [u8] = w; z.len() > b.len() && z[z.len() - b.len()..z.len()] == b }
+struct Stem { b: Vec<u8> }
+fn Stem.cut(s: Stem, n: u64) -> [u8] { s.b[0..s.b.len() - n] }
+/// Replaces an end by another one.
+fn Stem.put(mut s: Stem, n: u64, w: str) { s.b.truncate(s.b.len() - n); s.b.push_str(w) }
+
+const PORTER_2: str = "ational:ate,tional:tion,enci:ence,anci:ance,izer:ize,logi:log,bli:ble,alli:al,entli:ent,eli:e,ousli:ous,ization:ize,ation:ate,ator:ate,alism:al,iveness:ive,fulness:ful,ousness:ous,aliti:al,iviti:ive,biliti:ble"
+const PORTER_3: str = "icate:ic,ative:,alize:al,iciti:ic,ical:ic,ful:,ness:"
+const PORTER_4: str = "al,ance,ence,er,ic,able,ible,ant,ement,ment,ent,ion,ou,ism,ate,iti,ous,ive,ize"
+
+fn Stem.step(mut s: Stem, list: str) {
+    for e in list.split(",") {
+        let k = e.find(":") ?? 0
+        let z: [u8] = e
+        let from = lossy(z[0..k])
+        if ends(s.b, from) {
+            if more0(s.cut(k)) { s.put(k, lossy(z[k + 1..z.len()])) }
+            return
+        }
+    }
+}
+fn porter(w: Vec<u8>) -> Vec<u8> {
+    let s = Stem { b: w.clone() }
+    // 1a
+    if s.b[s.b.len() - 1] == 's' {
+        if ends(s.b, "sses") || ends(s.b, "ies") { s.b.truncate(s.b.len() - 2) }
+        else if s.b.len() > 1 && s.b[s.b.len() - 2] != 's' { s.b.truncate(s.b.len() - 1) }
+    }
+    // 1b
+    let more = false
+    if ends(s.b, "eed") { if more0(s.cut(3)) { s.put(3, "ee") } }
+    else if ends(s.b, "ed") { if has_vowel(s.cut(2)) { s.put(2, ""); more = true } }
+    else if ends(s.b, "ing") { if has_vowel(s.cut(3)) { s.put(3, ""); more = true } }
+    if more {
+        if ends(s.b, "at") { s.put(2, "ate") } else if ends(s.b, "bl") { s.put(2, "ble") } else if ends(s.b, "iz") { s.put(2, "ize") }
+        else {
+            let n = s.b.len()
+            let c = if n > 0 { s.b[n - 1] } else { 0 }
+            if n >= 2 && !is_vowel(c, false) && c != 'l' && c != 's' && c != 'z' && c == s.b[n - 2] { s.b.truncate(n - 1) }
+            else if one_vc(s.cut(0)) && ends_cvc(s.cut(0)) { s.b.push('e') }
+        }
+    }
+    // 1c
+    if s.b.len() > 0 && s.b[s.b.len() - 1] == 'y' && has_vowel(s.cut(1)) { let n = s.b.len(); s.b[n - 1] = 'i' }
+    s.step(PORTER_2)
+    s.step(PORTER_3)
+    for e in PORTER_4.split(",") {
+        if !ends(s.b, e) { continue }
+        let n = e.len()
+        let stem = s.cut(n)
+        let ok = more1(stem) && (e != "ion" || stem[stem.len() - 1] == 's' || stem[stem.len() - 1] == 't')
+        if ok { s.put(n, "") }
+        break
+    }
+    // 5a and 5b
+    let n = s.b.len()
+    if n > 0 && s.b[n - 1] == 'e' {
+        let yes = more1(s.cut(1)) || (one_vc(s.cut(1)) && !ends_cvc(s.cut(1)))
+        if yes { s.b.truncate(n - 1) }
+    }
+    n = s.b.len()
+    if n > 1 && s.b[n - 1] == 'l' && s.b[n - 2] == 'l' && more1(s.cut(1)) { s.b.truncate(n - 1) }
+    s.b
+}

@@ -15,7 +15,7 @@ fn Conn.function(mut c: Conn, mut v: Vdbe, o: Ins) -> bool needs { Sys } fails {
         v.ask = HostCall { kind: 'f', id: c.funcs[v.prog.calls[k].host.to_u64() - 1].id, args: move args }
         return false
     }
-    if o.p5 == 1 { let z = c.vt_function(mut v, k, v.cbase + v.r[at].to_int().to_u64(), at, n)?; v.r[out] = move z; return true }
+    if o.p5 != 0 { let z = c.vt_function(mut v, k, o.p5.to_i32() - 2, v.cbase + v.r[at].to_int().to_u64(), at, n)?; v.r[out] = move z; return true }
     let z = c.scalar(v.prog.calls[k], v.r[at..at + n])?
     match z { .Text(b) | .Blob(b) | .Json(b) => { if b.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) } }, _ => () }
     v.r[out] = move z
@@ -90,13 +90,13 @@ fn Conn.scalar(mut c: Conn, k: Call, a: [Val]) -> Val needs { Sys } fails { SqlE
             let x = num_arg(a[0]) ?? -1.0
             if !(x > 0.0) { return .Null }
             if n == 2 {
-                let b = std.f64.ln(x)
+                let b = exact_ln(x)
                 if b <= 0.0 { return .Null }
                 let y = num_arg(a[1]) ?? -1.0
                 if !(y > 0.0) { return .Null }
-                return real_val(std.f64.ln(y) / b)
+                return real_val(exact_ln(y) / b)
             }
-            real_val(match k.f { .Ln => std.f64.ln(x), .Log2 => std.f64.log2(x), _ => std.f64.log10(x) })
+            real_val(match k.f { .Ln => exact_ln(x), .Log2 => exact_log2(x), _ => exact_log10(x) })
         },
         .Pi => .Real(std.f64.PI),
         .Sign => match num_arg(a[0]) { .Some(x) => .Int(if x < 0.0 { -1 } else if x > 0.0 { 1 } else { 0 }), .None => .Null },
@@ -444,11 +444,75 @@ fn match_pattern(p: [u8], pi: u64, s: [u8], si: u64, glob: bool, nocase: bool, o
 fn fold(c: u32, nocase: bool) -> u32 { if nocase && c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 pub const SQL_VERSION: str = "3.54.1"
-pub const SQL_SOURCE_ID: str = "bode"
+pub const SQL_SOURCE_ID: str = "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76"
 /// What Node's SQLite says of itself, as far as it is true here. The preupdate hook and RBU are interfaces for C
 /// programs, which cannot be reached from JavaScript in Node either: there is nothing behind these two names.
 pub fn compile_options() -> Vec<str> {
     let l: Vec<str> = []
     for o in "DEFAULT_AUTOVACUUM,DEFAULT_CACHE_SIZE=-2000,DEFAULT_FILE_FORMAT=4,DEFAULT_JOURNAL_SIZE_LIMIT=-1,DEFAULT_MMAP_SIZE=0,DEFAULT_PAGE_SIZE=4096,DEFAULT_RECURSIVE_TRIGGERS,DEFAULT_SECTOR_SIZE=4096,DEFAULT_SYNCHRONOUS=2,DEFAULT_WAL_AUTOCHECKPOINT=1000,DEFAULT_WAL_SYNCHRONOUS=2,DEFAULT_WORKER_THREADS=0,ENABLE_COLUMN_METADATA,ENABLE_DBSTAT_VTAB,ENABLE_FTS3,ENABLE_FTS3_PARENTHESIS,ENABLE_FTS5,ENABLE_GEOPOLY,ENABLE_MATH_FUNCTIONS,ENABLE_PERCENTILE,ENABLE_PREUPDATE_HOOK,ENABLE_RBU,ENABLE_RTREE,ENABLE_SESSION,MAX_ATTACHED=10,MAX_COLUMN=2000,MAX_COMPOUND_SELECT=500,MAX_DEFAULT_PAGE_SIZE=8192,MAX_EXPR_DEPTH=1000,MAX_FUNCTION_ARG=1000,MAX_LENGTH=1000000000,MAX_LIKE_PATTERN_LENGTH=50000,MAX_MMAP_SIZE=0x7fff0000,MAX_PAGE_COUNT=0xfffffffe,MAX_PAGE_SIZE=65536,MAX_SQL_LENGTH=1000000000,MAX_TRIGGER_DEPTH=1000,MAX_VARIABLE_NUMBER=32766,MAX_VDBE_OP=250000000,MAX_WORKER_THREADS=8,TEMP_STORE=1,THREADSAFE=1".split(",") { l.push(o.clone()) }
     l
+}
+
+// ---------------------------------------------------------------- logarithm
+
+/// A number as the sum of two, for steps that need more digits.
+@derive(Copy)
+struct Wide { h: f64, l: f64 = 0.0 }
+fn wide_sum(a: f64, b: f64) -> Wide { let s = a + b; let t = s - a; Wide { h: s, l: (a - (s - t)) + (b - t) } }
+fn wide_product(a: f64, b: f64) -> Wide {
+    let p = a * b
+    let u = a * 134217729.0
+    let a1 = u - (u - a)
+    let a2 = a - a1
+    let v = b * 134217729.0
+    let b1 = v - (v - b)
+    let b2 = b - b1
+    Wide { h: p, l: ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2 }
+}
+fn Wide.plus(a: Wide, b: Wide) -> Wide { let s = wide_sum(a.h, b.h); wide_sum(s.h, s.l + a.l + b.l) }
+fn Wide.times(a: Wide, b: Wide) -> Wide { let p = wide_product(a.h, b.h); wide_sum(p.h, p.l + a.h * b.l + a.l * b.h) }
+fn Wide.over(a: Wide, b: Wide) -> Wide {
+    let q = a.h / b.h
+    let p = wide_product(q, b.h)
+    wide_sum(q, ((a.h - p.h) - p.l + a.l - q * b.l) / b.h)
+}
+/// The natural logarithm, rounded as well as the C library does it: scores of bm25() show its last digit.
+pub fn exact_ln(x: f64) -> f64 {
+    if !(x > 0.0) || x == std.f64.INFINITY || x < 2.3e-308 { return std.f64.ln(x) }
+    let (k, r) = wide_ln(x)
+    if k == 0.0 { return r.h + r.l }
+    let e = Wide { h: 0.6931471805599453, l: 2.319046813846299558e-17 }.times(Wide { h: k })
+    let o = e.plus(r)
+    o.h + o.l
+}
+fn exact_log2(x: f64) -> f64 {
+    if !(x > 0.0) || x == std.f64.INFINITY || x < 2.3e-308 { return std.f64.log2(x) }
+    let (k, r) = wide_ln(x)
+    let o = Wide { h: k }.plus(r.over(Wide { h: 0.6931471805599453, l: 2.319046813846299558e-17 }))
+    o.h + o.l
+}
+fn exact_log10(x: f64) -> f64 {
+    if !(x > 0.0) || x == std.f64.INFINITY || x < 2.3e-308 { return std.f64.log10(x) }
+    let bits = x.to_bits()
+    let k = (bits >> 52).to_i64() - 1023
+    let up: i64 = if k < 0 { 1 } else { 0 }
+    let m = std.f64.from_bits((bits & 0xFFFFFFFFFFFFF) | ((1023 - up).to_u64() << 52))
+    let y = (k + up).to_f64()
+    (y * 3.69423907715893078616e-13 + 0.43429448190325181667 * exact_ln(m)) + y * 0.301029995663611771306
+}
+/// ln x = k ln 2 + r
+fn wide_ln(x: f64) -> (f64, Wide) {
+    let bits = x.to_bits()
+    let k = (bits >> 52).to_i64() - 1023
+    let m = std.f64.from_bits((bits & 0xFFFFFFFFFFFFF) | 0x3FF0000000000000)
+    if m > 1.4142135623730951 { m *= 0.5; k += 1 }
+    if m == 1.0 { return (k.to_f64(), Wide { h: 0.0 }) }
+    // ln m = 2 (s + s^3 / 3 + s^5 / 5 + ...) with s = (m - 1) / (m + 1)
+    let s = Wide { h: m - 1.0 }.over(wide_sum(m, 1.0))
+    let q = s.times(s)
+    let sum = Wide { h: 0.0 }
+    let i: i64 = 20
+    while i >= 0 { sum = sum.times(q).plus(Wide { h: 1.0 }.over(Wide { h: (2 * i + 1).to_f64() })); i -= 1 }
+    let r = sum.times(s)
+    (k.to_f64(), Wide { h: r.h * 2.0, l: r.l * 2.0 })
 }
