@@ -468,8 +468,13 @@ the classes of the main realm.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
   Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
 - **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.
-  `zones.js` reads the system's zoneinfo files, and knows old names of zones where the system has only the new ones; so
-  that `Date` agrees, `TZ` is given to libc under the name that exists. Only the Gregorian calendar is there.
+  `zones.js` has the names of zones in the languages; zones themselves are those of Temporal. So that `Date` agrees,
+  `TZ` is given to libc under a name that exists in the system.
+- **Calendars** other than the Gregorian: `calendar.js` turns a day into the fields of a calendar (`sys.temporal(6)` for
+  most) and joins the language's data for it, `calendars/<language>.js`, written by `node tools/gen_intl.mjs calendars`,
+  with the data of the language. Each language is asked of in a process of its own, as V8 crashes on some patterns; the
+  generator then starts again without them.
+- The `calendar` options `islamic` and `islamic-rgsa` work as they do in V8, though test262 wants them to be ignored.
 - **Collation:** the root order as a list of characters (`order_root.js`) from which weights are counted, changed by the
   rules of a language; Chinese and Japanese have lists of their own. **Segmenter:** the rules of UAX 29, without the
   dictionaries that split Chinese, Japanese and Thai into words.
@@ -477,6 +482,34 @@ the classes of the main realm.
   environment's language isn't English, it asks a function the library sets (`sys.setZoneName`).
 
 `node tools/test262.mjs intl402` runs the tests in the whole runtime, through `tools/test262_host.js`.
+
+## Temporal
+
+The calculations are in Blood, in `src/temporal_*.blood`, and know nothing of the engine; `b_temporal.blood` has the
+classes and `temporal_read.blood` reads their arguments, with the order of property reads that the standard gives.
+
+- **Installed when first used.** The global `Temporal` and `Date.prototype.toTemporalInstant` are the only things made at
+  the start. The classes and their prototypes are made when one of them is looked at.
+- **Objects** are `Kind.Temporal`: a day number, the time of the day in nanoseconds, a calendar and a zone; durations are
+  ten numbers. `temporal_math.blood` has the 128-bit integers for what doesn't fit 64 bits. Nothing exact is ever a double:
+  `total()` divides integers and rounds once.
+- **Time zones** (`temporal_zone.blood`): a zone is a number, an offset or an index into `vm`'s list of zones, whose TZif
+  file is read once, when an offset is asked for; the rule at the end of the file serves the years after its table.
+  `temporal_zone_names.blood` has the names and links, written by `tools/gen_zone_names.mjs` from tzdata. The identifier
+  that a program gave is kept, and equality follows the links.
+- **Calendars** (`temporal_calendar.blood`): a day number to a date and back, by rule. Three need tables
+  (`tools/gen_calendar_tables.mjs`): the Chinese and Korean ones for 1900 to 2102, Umm al-Qura for 1300 to 1600 AH, and
+  the years in which the Persian calendar leaves its rule. Outside of the tables Chinese and Korean years come from mean
+  new moons and solar terms, as in ICU4X, which V8 uses, and not from the moon's true place.
+- **Agreement with Node.js 26:** 8,000 random days in each of the 16 calendars over the whole range of Temporal (about
+  years -271821 to 275760) give the same dates, and random sums, differences, roundings and changes of daylight saving time
+  the same results. `Intl.DateTimeFormat` in Node.js uses ICU's own astronomy for Chinese and Korean dates, which gives
+  other days than its Temporal for some dates, mostly far away; here both use Temporal's, as test262 wants.
+- **Strings:** V8 takes text after the brackets of a month and day or a year and month (`0127[UTC]x`), and refuses times
+  with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
+- `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
+
+`lib/` is embedded by two generated files, `node_lib.blood` and `node_lib_data.blood`: the compiler takes no file over 8 MiB.
 
 ## SQLite and Web Storage
 
