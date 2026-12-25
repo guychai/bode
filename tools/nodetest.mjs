@@ -25,7 +25,7 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks'];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events'];
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -58,15 +58,15 @@ function collect() {
 }
 
 /** Internals of Node that exist here under the same names. */
-const BINDINGS = new Set(['uv', 'cares_wrap', 'constants']);
-const INTERNALS = new Set(['internal/test/binding']);
+const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants']);
+const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
   if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
-  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|trace-event|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|trace_events|wasi)['"]/.test(src)) return 'inspector, sqlite, quic, ffi, wasi';
+  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|wasi)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|sqlite|ffi|sea|wasi)['"]/.test(src)) return 'inspector, sqlite, quic, ffi, wasi';
   return null;
 }
 
