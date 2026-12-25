@@ -20,6 +20,7 @@ pub const HOST_TSFN_NEW: u64 = 10
 pub const HOST_TSFN_REF: u64 = 11
 pub const HOST_DEPRECATED: u64 = 12
 pub const HOST_UV: u64 = 13
+pub const HOST_REPORT: u64 = 14
 
 pub const WORK_IDLE: u8 = 0
 pub const WORK_QUEUED: u8 = 1
@@ -318,6 +319,7 @@ pub fn Vm.napi_tsfn_finalize(mut vm: Vm, i: u64) needs { Io } fails { Throw } {
 
 /// Who woke the loop: numbers of thread-safe functions, then undefined, then addresses of uv_async_t handles.
 pub fn Vm.napi_awake(mut vm: Vm) -> Vec<Value> needs { Io } {
+    vm.napi_look_for_fatal()
     let word = Native.malloc(8)
     let _ = Native.read_word(vm.node.napi.async.event, word, 8)
     Native.free(word)
@@ -357,7 +359,16 @@ pub fn Vm.napi_cleanup(mut vm: Vm) -> Value needs { Io } fails { Throw } {
     match h.kind {
         0 => { let _ = vm.napi_run(NONE, h.call, h.arg, 0, 0, 0)?; .Bool(true) },
         1 => { vm.node.napi.async.hooks_running.push(h.id); let _ = vm.napi_run(NONE, h.call, h.id, h.arg, 0, 0)?; .Bool(true) },
-        3 => { vm.napi_end_env(h.arg.to_u32()); .Bool(true) },
+        3 => {
+            // hooks that have not finished may need it: it is the last thing to go
+            if vm.node.napi.async.hooks_running.len() > 0 {
+                let _ = try vm.node.napi.async.hooks.insert(0, h)
+                for other in vm.node.napi.async.hooks { if other.kind != 3 { return .Bool(true) } }
+                return .Bool(false)
+            }
+            vm.napi_end_env(h.arg.to_u32())
+            .Bool(true)
+        },
         _ => {
             let f = vm.node.napi.async.tsfns[h.arg].at
             let _ = Native.mutex_lock(f)
@@ -390,9 +401,30 @@ priv fn Vm.napi_keep(mut vm: Vm, at: u64, v: Value) needs { Io } {
 /// Text given by address and length, for napi_fatal_error.
 priv fn text_of_length(at: u64, n: u64) -> str needs { Io } { if at == 0 { "" } else { utf8_of(units_at(at, n, TEXT_UTF8)) } }
 
+/// Writes a diagnostic report if the program was started with --report-on-fatalerror.
+priv fn Vm.napi_report(mut vm: Vm, message: str) needs { Io } {
+    if !vm.node.napi.reports { return }
+    vm.node.napi.reports = false
+    let m = vm.str_value(message)
+    let _ = try vm.napi_host(HOST_REPORT, [m])
+}
+
+/// Whether a thread met a fatal error and waits for the report.
+pub fn Vm.napi_look_for_fatal(mut vm: Vm) needs { Io } {
+    if !vm.node.napi.reports { return }
+    if peek64(vm.node.napi.block + ST_FATAL * 8) != 2 { return }
+    vm.napi_report("napi_fatal_error")
+    vm.napi_abort()
+}
+
 /// Ends the process as node::OnFatalError does.
 pub fn Vm.napi_die(mut vm: Vm, location: str, message: str) needs { Io } {
     vm.write_err(if location == "" { "FATAL ERROR: $message\n" } else { "FATAL ERROR: $location $message\n" })
+    vm.napi_report(message)
+    vm.napi_abort()
+}
+
+priv fn Vm.napi_abort(mut vm: Vm) needs { Io } {
     vm.tty_restore()
     let _ = Libc.signal(6, 0)
     let none = SigSet { w: [0; 16] }
