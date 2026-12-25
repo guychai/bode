@@ -1,0 +1,511 @@
+/// The calculations of Temporal: adding to dates, differences and their rounding, wall-clock times in time zones, and
+/// dates from fields. The names of the operations in the standard are given where they are not obvious.
+///
+/// A function that fails gives the message for a RangeError, or a TypeError.
+namespace bode
+
+pub struct Refused { msg: str, is_type: bool = false }
+
+pub const NOT_IN_RANGE: str = "Temporal error: Date is not within ISO date time limits."
+
+/// Largest and smallest unit, the step of the smallest, and the rounding mode.
+@derive(Copy)
+pub struct Steps { largest: u8, smallest: u8, inc: i64 = 1, mode: u8 = RM_TRUNC }
+
+pub fn Steps.exact(s: Steps) -> bool { s.smallest == U_NS && s.inc == 1 }
+
+// ---------------------------------------------------------------- dates
+
+/// CalendarDateAdd. Years and months come first, then the day is made to fit the month, then weeks and days are added.
+pub fn date_add(cal: u8, day: i64, s: Span, reject: bool) -> i64 fails { Refused } {
+    // no date is that far from another
+    if std.i64.abs(s.y) > 600_000 || std.i64.abs(s.mo) > 8_000_000 || std.i64.abs(s.w) > 40_000_000 || std.i64.abs(s.d) > 300_000_000 { fail Refused { msg: NOT_IN_RANGE } }
+    let r = day
+    if s.y != 0 || s.mo != 0 {
+        let c = cal_date(cal, day)
+        let y = c.y + s.y
+        let code = month_code(cal, c.y, c.m)
+        let m = month_of_code(cal, y, code)
+        if m == 0 {
+            if reject { fail Refused { msg: "Temporal error: MonthCode was not valid for the current calendar." } }
+            m = month_of_code(cal, y, plain_code(cal, code))
+        }
+        let (by, bm) = balance_month(cal, y, m, s.mo)
+        let n = cal_days_in_month(cal, by, bm)
+        if c.d > n && reject { fail Refused { msg: "Temporal error: Day out of range." } }
+        r = cal_day(cal, by, bm, std.num.min(c.d, n))
+    }
+    r += s.w * 7 + s.d
+    if !day_in_limits(r) { fail Refused { msg: NOT_IN_RANGE } }
+    r
+}
+
+/// Whether a date in the direction of `sign` lies beyond another.
+priv fn surpasses(sign: i64, y: i64, m: i64, d: i64, y2: i64, m2: i64, d2: i64) -> bool {
+    if y != y2 { return sign_of(y - y2) == sign }
+    if m != m2 { return sign_of(m - m2) == sign }
+    sign_of(d - d2) == sign
+}
+
+/// CalendarDateUntil: years, months, weeks and days from one day to another.
+pub fn date_until(cal: u8, from: i64, to: i64, largest: u8) -> Span {
+    let r = Span {}
+    if largest >= U_WEEK || from == to {
+        r.d = to - from
+        if largest == U_WEEK { r.w = r.d / 7; r.d = r.d % 7 }
+        return r
+    }
+    let sign: i64 = if to > from { 1 } else { -1 }
+    let (a, b) = (cal_date(cal, from), cal_date(cal, to))
+    let (code, code2) = (month_code(cal, a.y, a.m), month_code(cal, b.y, b.m))
+    let (y, m) = (a.y, a.m)
+    if largest == U_YEAR {
+        r.y = b.y - a.y
+        if r.y != 0 && surpasses(sign, b.y, code, a.d, b.y, code2, b.d) { r.y -= sign }
+        y = a.y + r.y
+        m = month_of_code(cal, y, code)
+        if m == 0 { m = month_of_code(cal, y, plain_code(cal, code)) }
+    }
+    let n = months_between(cal, y, m, b.y, b.m)
+    let (y2, m2) = (b.y, b.m)
+    if n != 0 {
+        if surpasses(sign, b.y, b.m, a.d, b.y, b.m, b.d) {
+            n -= sign
+            let moved = balance_month(cal, y, m, n)
+            y2 = moved.0
+            m2 = moved.1
+        }
+        // the leap month taken for another may already be too far
+        if n * sign < 0 { n = 0; y2 = y; m2 = m }
+    }
+    r.mo = n
+    r.d = to - cal_day(cal, y2, m2, std.num.min(a.d, cal_days_in_month(cal, y2, m2)))
+    r
+}
+
+// ---------------------------------------------------------------- times in a zone
+
+/// The offset of a zone at a point in time, in nanoseconds.
+pub fn Zones.offset_ns(z: Zones, zone: u32, t: Stamp) -> i64 { z.offset_at(zone, t.secs()) * 1_000_000_000 }
+
+/// Whole seconds since 1970.
+pub fn Stamp.secs(s: Stamp) -> i64 { s.day * 86400 + s.ns / 1_000_000_000 }
+priv fn stamp_at(secs: i64, sub: i64) -> Stamp {
+    Stamp { day: std.i64.div_floor(secs, 86400), ns: std.i64.rem_floor(secs, 86400) * 1_000_000_000 + sub }
+}
+
+/// Moves by a number of nanoseconds of less than some days.
+pub fn Stamp.plus(s: Stamp, ns: i64) -> Stamp {
+    let n = s.ns + ns
+    Stamp { day: s.day + std.i64.div_floor(n, NS_PER_DAY), ns: std.i64.rem_floor(n, NS_PER_DAY) }
+}
+
+/// What clocks in the zone show.
+pub fn Zones.local(z: Zones, zone: u32, t: Stamp) -> Stamp { t.plus(z.offset_ns(zone, t)) }
+
+/// GetPossibleEpochNanoseconds.
+pub fn Zones.possible(z: Zones, zone: u32, local: Stamp) -> Vec<Stamp> fails { Refused } {
+    let out: Vec<Stamp> = []
+    for t in z.times_of(zone, local.secs()) {
+        let s = stamp_at(t, local.ns % 1_000_000_000)
+        if !s.is_instant() { fail Refused { msg: OUTSIDE_EPOCH } }
+        out.push(s)
+    }
+    out
+}
+
+const OUTSIDE_EPOCH: str = "Temporal error: Instant nanoseconds are not within a valid epoch range."
+
+pub const DIS_COMPATIBLE: u8 = 0
+pub const DIS_EARLIER: u8 = 1
+pub const DIS_LATER: u8 = 2
+pub const DIS_REJECT: u8 = 3
+
+/// GetEpochNanosecondsFor: when clocks in the zone show `local`; `how` decides if they do so twice or never.
+pub fn Zones.instant_of(z: Zones, zone: u32, local: Stamp, how: u8) -> Stamp fails { Refused } {
+    let all = z.possible(zone, local)?
+    if all.len() == 1 { return all[0] }
+    if how == DIS_REJECT { fail Refused { msg: "Temporal error: Rejecting ambiguous time zones." } }
+    if all.len() > 1 { return if how == DIS_LATER { all[all.len() - 1] } else { all[0] } }
+    // in a gap: with the offset before or after it
+    let secs = local.secs()
+    let after = if how == DIS_EARLIER { z.offset_at(zone, secs + 86400) } else { z.offset_at(zone, secs - 86400) }
+    let r = stamp_at(secs - after, local.ns % 1_000_000_000)
+    if !r.is_instant() { fail Refused { msg: OUTSIDE_EPOCH } }
+    r
+}
+
+pub fn Zones.start_of_day(z: Zones, zone: u32, day: i64) -> Stamp fails { Refused } {
+    let all = z.possible(zone, Stamp { day, ns: 0 })?
+    if all.len() > 0 { return all[0] }
+    // the first moment after the gap
+    let r = stamp_at(z.change_near(zone, day * 86400 - z.offset_at(zone, day * 86400 - 86400) - 1 - 86400, true) ?? (day * 86400), 0)
+    if !r.is_instant() { fail Refused { msg: OUTSIDE_EPOCH } }
+    r
+}
+
+/// A date and time either in a zone or, without one, as if in UTC.
+@derive(Copy)
+pub struct Place { cal: u8, zone: u32 = NO_ZONE }
+pub const NO_ZONE: u32 = 0xFFFF_FFFF
+priv fn Place.is_zoned(p: Place) -> bool { p.zone != NO_ZONE }
+priv fn Zones.at(z: Zones, p: Place, local: Stamp) -> Stamp fails { Refused } {
+    if p.is_zoned() { return z.instant_of(p.zone, local, DIS_COMPATIBLE)? }
+    if !local.in_limits() { fail Refused { msg: NOT_IN_RANGE } }
+    local
+}
+
+pub fn add_instant(t: Stamp, ns: Wide) -> Stamp fails { Refused } {
+    let r = stamp_of(t.wide().add(ns))
+    if !r.is_instant() { fail Refused { msg: OUTSIDE_EPOCH } }
+    r
+}
+
+/// AddZonedDateTime.
+pub fn Zones.add_zoned(z: Zones, zone: u32, cal: u8, t: Stamp, s: Span, reject: bool) -> Stamp fails { Refused } {
+    if s.y == 0 && s.mo == 0 && s.w == 0 && s.d == 0 { return add_instant(t, s.t)? }
+    let local = z.local(zone, t)
+    let day = date_add(cal, local.day, s, reject)?
+    let moved = Stamp { day, ns: local.ns }
+    if !moved.in_limits() { fail Refused { msg: NOT_IN_RANGE } }
+    add_instant(z.instant_of(zone, moved, DIS_COMPATIBLE)?, s.t)?
+}
+
+pub const OFF_NONE: u8 = 0
+pub const OFF_EXACT: u8 = 1
+pub const OFF_GIVEN: u8 = 2
+
+pub const OFFSET_USE: u8 = 0
+pub const OFFSET_IGNORE: u8 = 1
+pub const OFFSET_PREFER: u8 = 2
+pub const OFFSET_REJECT: u8 = 3
+
+/// InterpretISODateTimeOffset. `kind` says whether there is an offset (OFF_GIVEN), or a Z (OFF_EXACT); `minutes`, that it may be a rounded one.
+pub fn Zones.interpret(z: Zones, zone: u32, local: Stamp, kind: u8, offset: i64, how: u8, option: u8, minutes: bool) -> Stamp fails { Refused } {
+    if kind == OFF_NONE || (kind == OFF_GIVEN && option == OFFSET_IGNORE) { return z.instant_of(zone, local, how)? }
+    if kind == OFF_EXACT || option == OFFSET_USE {
+        let r = local.plus(-offset)
+        if !r.is_instant() { fail Refused { msg: OUTSIDE_EPOCH } }
+        return r
+    }
+    if std.i64.abs(local.day) > MAX_DAY { fail Refused { msg: NOT_IN_RANGE } }
+    for t in z.possible(zone, local)? {
+        let own = z.offset_ns(zone, t)
+        if own == offset { return t }
+        if minutes && round_wide(wide(own), wide(60_000_000_000), RM_HALF_EXPAND).to_i64() == offset { return t }
+    }
+    if option == OFFSET_REJECT { fail Refused { msg: "Temporal error: Offsets could not be determined without disambiguation" } }
+    z.instant_of(zone, local, how)?
+}
+
+// ---------------------------------------------------------------- differences
+
+/// DifferenceISODateTime.
+pub fn datetime_until(cal: u8, a: Stamp, b: Stamp, largest: u8) -> Span {
+    let time = b.ns - a.ns
+    let day = b.day
+    // the time must not point the other way
+    let sign = sign_of(time)
+    if sign != 0 && sign == sign_of(a.day - b.day) { day += sign; time -= sign * NS_PER_DAY }
+    let r = date_until(cal, a.day, day, std.num.min(largest, U_DAY))
+    r.t = wide(time)
+    if largest > U_DAY { r = r.days_as_time() }
+    r
+}
+
+/// DifferenceZonedDateTime, for a largest unit of days or more.
+priv fn Zones.zoned_until(z: Zones, p: Place, a: Stamp, b: Stamp, largest: u8) -> Span fails { Refused } {
+    let elapsed = b.wide().sub(a.wide())
+    if a == b { return Span {} }
+    let (start, end) = (z.local(p.zone, a), z.local(p.zone, b))
+    if start.day == end.day { return Span { t: elapsed } }
+    let sign: i64 = if b.cmp(a) < 0 { -1 } else { 1 }
+    let back: i64 = if sign_of(end.ns - start.ns) == -sign { 1 } else { 0 }
+    loop {
+        let day = end.day - back * sign
+        let left = b.wide().sub(z.instant_of(p.zone, Stamp { day, ns: start.ns }, DIS_COMPATIBLE)?.wide())
+        if left.sign() != -sign || back >= 2 {
+            let r = date_until(p.cal, start.day, day, std.num.min(largest, U_DAY))
+            r.t = left
+            return r
+        }
+        back += 1
+    }
+}
+
+@derive(Copy)
+struct Nudged { span: Span, at: Wide, expanded: bool, num: Wide = WIDE_ZERO, den: Wide = Wide { hi: 0, lo: 1 } }
+
+@derive(Copy)
+struct Window { r1: i64, r2: i64, start: Wide, end: Wide, from: Span, to: Span }
+
+/// What a difference is taken from: a point in time, the date and time it has, and where.
+@derive(Copy)
+struct Origin { at: Stamp, local: Stamp, place: Place }
+
+priv fn Zones.day_at(z: Zones, o: Origin, s: Span) -> Wide fails { Refused } {
+    let day = date_add(o.place.cal, o.local.day, s, false)?
+    z.at(o.place, Stamp { day, ns: o.local.ns })?.wide()
+}
+
+priv fn toward_zero(x: i64, inc: i64) -> i64 { x - x % inc }
+
+/// ComputeNudgeWindow.
+priv fn Zones.window(z: Zones, sign: i64, s: Span, o: Origin, inc: i64, unit: u8, shift: bool) -> Window fails { Refused } {
+    let from = Span { y: s.y, mo: s.mo, w: s.w }
+    let n: i64 = 0
+    match unit {
+        U_YEAR => { n = s.y; from = Span {} },
+        U_MONTH => { n = s.mo; from.mo = 0; from.w = 0 },
+        U_WEEK => {
+            from.w = 0
+            n = s.w + s.d / 7
+        },
+        _ => n = s.d,
+    }
+    let r1 = toward_zero(n, inc) + (if shift { inc * sign } else { 0 })
+    let r2 = r1 + inc * sign
+    let to = from
+    match unit {
+        U_YEAR => { from.y = r1; to.y = r2 },
+        U_MONTH => { from.mo = r1; to.mo = r2 },
+        U_WEEK => { from.w = r1; to.w = r2 },
+        _ => { from.d = r1; to.d = r2 },
+    }
+    let start = if from.y == 0 && from.mo == 0 && from.w == 0 && from.d == 0 { o.at.wide() } else { z.day_at(o, from)? }
+    Window { r1, r2, start, end: z.day_at(o, to)?, from, to }
+}
+
+/// NudgeToCalendarUnit. The total is r1 + num / den.
+priv fn Zones.nudge_calendar(z: Zones, sign: i64, s: Span, dest: Wide, o: Origin, inc: i64, unit: u8, mode: u8) -> Nudged fails { Refused } {
+    let expanded = false
+    let w = z.window(sign, s, o, inc, unit, false)?
+    if w.start.cmp(dest) * sign > 0 || dest.cmp(w.end) * sign > 0 {
+        w = z.window(sign, s, o, inc, unit, true)?
+        expanded = true
+    }
+    let (num, den) = (dest.sub(w.start), w.end.sub(w.start))
+    if sign < 0 { num = num.neg(); den = den.neg() }
+    if den.sign() <= 0 || num.sign() < 0 || num.cmp(den) > 0 { fail Refused { msg: NOT_IN_RANGE } }
+    let up = if num.is_zero() { false } else if num == den { true } else { rounds_away(mode, sign < 0, num.shl1().cmp(den), (w.r1 / inc) % 2 != 0) }
+    // the whole as a fraction
+    let whole = den.mul(std.i64.abs(w.r1)).add(num.mul(inc))
+    Nudged { span: if up { w.to } else { w.from }, at: if up { w.end } else { w.start }, expanded: expanded || up, num: if sign < 0 { whole.neg() } else { whole }, den }
+}
+
+/// NudgeToZonedTime.
+priv fn Zones.nudge_zoned(z: Zones, sign: i64, s: Span, o: Origin, inc: Wide, mode: u8) -> Nudged fails { Refused } {
+    let day = date_add(o.place.cal, o.local.day, s, false)?
+    let start = z.at(o.place, Stamp { day, ns: o.local.ns })?.wide()
+    let end = z.at(o.place, Stamp { day: day + sign, ns: o.local.ns })?.wide()
+    let rounded = round_wide(s.t, inc, mode)
+    let beyond = rounded.sub(end.sub(start))
+    let r = s
+    if beyond.sign() != -sign {
+        r.d += sign
+        r.t = round_wide(beyond, inc, mode)
+        return Nudged { span: r, at: end.add(r.t), expanded: true }
+    }
+    r.t = rounded
+    Nudged { span: r, at: start.add(rounded), expanded: false }
+}
+
+/// NudgeToDayOrTime.
+priv fn nudge_time(s: Span, dest: Wide, inc: Wide, mode: u8, largest: u8) -> Nudged {
+    let time = s.days_as_time().t
+    let rounded = round_wide(time, inc, mode)
+    let day = wide(NS_PER_DAY)
+    let (before, _) = time.div_rem(day)
+    let (after, left) = rounded.div_rem(day)
+    let r = s
+    r.d = 0
+    r.t = rounded
+    if largest <= U_DAY { r.d = after.to_i64(); r.t = left }
+    Nudged { span: r, at: dest.add(rounded.sub(time)), expanded: after != before && after.sub(before).sign() == time.sign() }
+}
+
+/// RoundRelativeDuration.
+priv fn Zones.round_relative(z: Zones, s: Span, dest: Stamp, o: Origin, steps: Steps) -> Span fails { Refused } {
+    let sign: i64 = if s.sign() < 0 { -1 } else { 1 }
+    let unit = steps.smallest
+    let inc = wide(unit_ns(unit)).mul(steps.inc)
+    let n = if unit < U_DAY || (unit == U_DAY && o.place.is_zoned()) {
+        z.nudge_calendar(sign, s, dest.wide(), o, steps.inc, unit, steps.mode)?
+    } else if o.place.is_zoned() {
+        z.nudge_zoned(sign, s, o, inc, steps.mode)?
+    } else {
+        nudge_time(s, dest.wide(), inc, steps.mode, steps.largest)
+    }
+    let r = n.span
+    if !n.expanded || unit == U_WEEK { return r }
+    // BubbleRelativeDuration: what was rounded up may fill the next unit
+    let k = std.num.min(unit, U_DAY)
+    while k > steps.largest {
+        k -= 1
+        if k == U_WEEK && steps.largest != U_WEEK { continue }
+        let full = Span { y: r.y }
+        match k {
+            U_YEAR => full.y += sign,
+            U_MONTH => full.mo = r.mo + sign,
+            _ => { full.mo = r.mo; full.w = r.w + sign },
+        }
+        if n.at.sub(z.day_at(o, full)?).sign() == -sign { break }
+        r = full
+    }
+    r
+}
+
+/// DifferencePlainDateTimeWithRounding and DifferenceZonedDateTimeWithRounding, for largest units that are not of time if in a zone.
+pub fn Zones.until(z: Zones, p: Place, a: Stamp, b: Stamp, steps: Steps) -> Span fails { Refused } {
+    if a == b { return Span {} }
+    if p.is_zoned() {
+        if steps.largest > U_DAY { return Span { t: round_wide(b.wide().sub(a.wide()), wide(unit_ns(steps.smallest)).mul(steps.inc), steps.mode) } }
+        let s = z.zoned_until(p, a, b, steps.largest)?
+        if steps.exact() { return s }
+        return z.round_relative(s, b, Origin { at: a, local: z.local(p.zone, a), place: p }, steps)?
+    }
+    if !a.in_limits() || !b.in_limits() { fail Refused { msg: NOT_IN_RANGE } }
+    let s = datetime_until(p.cal, a, b, steps.largest)
+    if steps.exact() { return s }
+    z.round_relative(s, b, Origin { at: a, local: a, place: p }, steps)?
+}
+
+/// The same difference as a number of one unit, with its fraction.
+pub fn Zones.total(z: Zones, p: Place, a: Stamp, b: Stamp, unit: u8) -> f64 fails { Refused } {
+    if a == b { return 0.0 }
+    if !p.is_zoned() && (!a.in_limits() || !b.in_limits()) { fail Refused { msg: NOT_IN_RANGE } }
+    if unit > U_DAY || (unit == U_DAY && !p.is_zoned()) { return ratio_to_f64(b.wide().sub(a.wide()), wide(unit_ns(unit))) }
+    let s = if p.is_zoned() { z.zoned_until(p, a, b, unit)? } else { datetime_until(p.cal, a, b, unit) }
+    let o = Origin { at: a, local: if p.is_zoned() { z.local(p.zone, a) } else { a }, place: p }
+    let n = z.nudge_calendar(if s.sign() < 0 { -1 } else { 1 }, s, b.wide(), o, 1, unit, RM_TRUNC)?
+    ratio_to_f64(n.num, n.den)
+}
+
+/// Rounds the time of day; whole days may be added.
+pub fn round_stamp(s: Stamp, unit: u8, inc: i64, mode: u8) -> Stamp {
+    s.plus(round_as_if_positive(wide(s.ns), wide(unit_ns(unit)).mul(inc), mode).to_i64() - s.ns)
+}
+
+/// RoundISODateTime for a zoned time, where a day has the length it has.
+pub fn Zones.round_zoned(z: Zones, zone: u32, t: Stamp, unit: u8, inc: i64, mode: u8) -> Stamp fails { Refused } {
+    let local = z.local(zone, t)
+    if unit == U_DAY {
+        let (start, end) = (z.start_of_day(zone, local.day)?, z.start_of_day(zone, local.day + 1)?)
+        let long = end.wide().sub(start.wide())
+        return add_instant(start, round_as_if_positive(t.wide().sub(start.wide()), long, mode))?
+    }
+    let r = round_stamp(local, unit, inc, mode)
+    z.interpret(zone, r, OFF_GIVEN, z.offset_ns(zone, t), DIS_COMPATIBLE, OFFSET_PREFER, false)?
+}
+
+// ---------------------------------------------------------------- fields
+
+pub const FD_ERA: u32 = 1
+pub const FD_ERA_YEAR: u32 = 2
+pub const FD_YEAR: u32 = 4
+pub const FD_MONTH: u32 = 8
+pub const FD_CODE: u32 = 16
+pub const FD_DAY: u32 = 32
+
+/// The parts of a date that an object gave; `has` tells which.
+pub struct Fields {
+    has: u32 = 0
+    era: str = ""
+    era_year: i64 = 0
+    year: i64 = 0
+    month: i64 = 0
+    code: i64 = 0
+    day: i64 = 0
+}
+
+pub fn Fields.given(f: Fields, bits: u32) -> bool { f.has & bits != 0 }
+
+const MISSING: str = "Temporal error: Required fields missing."
+
+/// CalendarResolveFields: checks what is there and works out the year. `need` are the kinds of field required.
+priv fn Fields.resolve(mut f: Fields, cal: u8, need_year: bool, need_day: bool) fails { Refused } {
+    if !has_eras(cal) { f.has = f.has & ~(FD_ERA | FD_ERA_YEAR) }
+    if f.given(FD_ERA) != f.given(FD_ERA_YEAR) { fail Refused { msg: "Temporal error: era and eraYear must be given together.", is_type: true } }
+    let year = f.given(FD_YEAR | FD_ERA)
+    if (need_year && !year) || (need_day && !f.given(FD_DAY)) || !f.given(FD_MONTH | FD_CODE) { fail Refused { msg: MISSING, is_type: true } }
+    // a month by its number needs a year to know which it is
+    if !need_year && !year && f.given(FD_MONTH) && cal != CAL_ISO { fail Refused { msg: MISSING, is_type: true } }
+    if f.given(FD_ERA) {
+        let .Some(y) = year_of_era(cal, f.era, f.era_year) else { fail Refused { msg: "Temporal error: Unknown era for the calendar." } }
+        if f.given(FD_YEAR) && f.year != y { fail Refused { msg: "Temporal error: Conflicting year/eraYear." } }
+        f.year = y
+        f.has = f.has | FD_YEAR
+    }
+    if f.given(FD_CODE) && !code_exists(cal, f.code) { fail Refused { msg: "Temporal error: MonthCode was not valid for the current calendar." } }
+}
+
+/// The year, month and day, made to fit unless `reject`. The month must be known.
+priv fn Fields.fit(f: Fields, cal: u8, reject: bool) -> CalDate fails { Refused } {
+    let y = f.year
+    // beyond these no calendar has a day that Temporal can express
+    if cal != CAL_ISO && std.i64.abs(y) > 300_000 { fail Refused { msg: NOT_IN_RANGE } }
+    let m = f.month
+    if f.given(FD_CODE) {
+        m = month_of_code(cal, y, f.code)
+        if m == 0 {
+            if reject { fail Refused { msg: "Temporal error: MonthCode was not valid for the current calendar." } }
+            m = month_of_code(cal, y, plain_code(cal, f.code))
+            if f.given(FD_MONTH) && f.month != m { fail Refused { msg: "Temporal error: Month and monthCode disagree." } }
+        } else if f.given(FD_MONTH) && f.month != m { fail Refused { msg: "Temporal error: Month and monthCode disagree." } }
+    }
+    let last = months_in_year(cal, y)
+    if m > last || m < 1 { if reject { fail Refused { msg: "Temporal error: Month out of range." } }; m = std.num.max(std.num.min(m, last), 1) }
+    let d = f.day
+    let n = cal_days_in_month(cal, y, m)
+    if d > n || d < 1 { if reject { fail Refused { msg: "Temporal error: Day out of range." } }; d = std.num.max(std.num.min(d, n), 1) }
+    CalDate { y, m, d }
+}
+
+/// CalendarDateFromFields.
+pub fn date_of_fields(cal: u8, f_in: Fields, reject: bool) -> i64 fails { Refused } {
+    let f = f_in.clone()
+    f.resolve(cal, true, true)?
+    let c = f.fit(cal, reject)?
+    if std.i64.abs(c.y) > 300_000 { fail Refused { msg: NOT_IN_RANGE } }
+    let day = cal_day(cal, c.y, c.m, c.d)
+    if !day_in_limits(day) { fail Refused { msg: NOT_IN_RANGE } }
+    day
+}
+
+/// Days between which the first day of a month, in the standard's calendar, can be part of a PlainYearMonth.
+pub fn month_in_limits(day: i64) -> bool { day >= -100_000_019 && day <= 100_000_017 }
+
+/// CalendarYearMonthFromFields: the first day of the month.
+pub fn month_of_fields(cal: u8, f_in: Fields, reject: bool) -> i64 fails { Refused } {
+    let f = f_in.clone()
+    f.resolve(cal, true, false)?
+    f.day = 1
+    let c = f.fit(cal, reject)?
+    if std.i64.abs(c.y) > 300_000 { fail Refused { msg: NOT_IN_RANGE } }
+    let day = cal_day(cal, c.y, c.m, 1)
+    if !month_in_limits(day) { fail Refused { msg: NOT_IN_RANGE } }
+    day
+}
+
+/// CalendarMonthDayFromFields: the day in the reference year.
+pub fn month_day_of_fields(cal: u8, f_in: Fields, reject: bool) -> i64 fails { Refused } {
+    let f = f_in.clone()
+    f.resolve(cal, false, true)?
+    if cal == CAL_ISO {
+        if !f.given(FD_YEAR) { f.year = 1972 }
+        let c = f.fit(cal, reject)?
+        return days_from_civil(1972, c.m, c.d)
+    }
+    let strict = reject
+    if f.given(FD_YEAR) {
+        let c = f.fit(cal, reject)?
+        let day = cal_day(cal, c.y, c.m, c.d)
+        if !day_in_limits(day) { fail Refused { msg: NOT_IN_RANGE } }
+        f.code = month_code(cal, c.y, c.m)
+        f.day = c.d
+        // it exists in that year, so it need not in others
+        strict = false
+    }
+    let .Some(day) = reference_day(cal, f.code, f.day, strict) else { fail Refused { msg: "Temporal error: Day out of range." } }
+    day
+}

@@ -1,0 +1,395 @@
+/// The strings of Temporal: RFC 9557 dates and times, time zones, calendars, month codes and durations.
+///
+/// Reading a date or time gives an `IsoText`, whatever it contains; which parts are needed or allowed depends on the
+/// goal. All functions answer `None` or `false` for text that is not valid.
+namespace bode
+
+/// What a string is read as. TEXT_ANY is for strings that only a calendar or time zone is wanted of.
+pub const TEXT_DATETIME: u8 = 0
+pub const TEXT_ZONED: u8 = 1
+pub const TEXT_INSTANT: u8 = 2
+pub const TEXT_TIME: u8 = 3
+pub const TEXT_YEAR_MONTH: u8 = 4
+pub const TEXT_MONTH_DAY: u8 = 5
+pub const TEXT_ANY: u8 = 6
+
+pub struct IsoText {
+    has_year: bool = false
+    has_day: bool = false
+    has_time: bool = false
+    y: i64 = 1972
+    m: i64 = 1
+    d: i64 = 1
+    clock: Clock = Clock {}
+    /// "Z" instead of an offset.
+    z: bool = false
+    has_offset: bool = false
+    offset: i64 = 0
+    /// The offset has seconds.
+    exact: bool = false
+    /// The time zone in brackets, and the calendar; empty when absent.
+    zone: str = ""
+    calendar: str = ""
+}
+
+@derive(Copy)
+struct Scan { u: [u16], i: u64 }
+
+priv fn Scan.at(p: Scan, k: u64) -> u16 { if p.i + k < p.u.len() { p.u[p.i + k] } else { 0 } }
+priv fn Scan.peek(p: Scan) -> u16 { p.at(0) }
+priv fn Scan.done(p: Scan) -> bool { p.i >= p.u.len() }
+priv fn Scan.take(mut p: Scan, c: u16) -> bool { if p.peek() == c { p.i += 1; true } else { false } }
+priv fn is_dec(c: u16) -> bool { c >= '0' && c <= '9' }
+priv fn is_letter(c: u16) -> bool { let l = c | 32; l >= 'a' && l <= 'z' }
+
+/// Exactly `n` digits, or -1.
+priv fn Scan.digits(mut p: Scan, n: u64) -> i64 {
+    let v: i64 = 0
+    for k in 0..n { if !is_dec(p.at(k)) { return -1 }; v = v * 10 + (p.at(k) - '0').to_i64() }
+    p.i += n
+    v
+}
+/// Two digits between two bounds, or -1; then nothing is read.
+priv fn Scan.two(mut p: Scan, low: i64, high: i64) -> i64 {
+    let q = p
+    let v = q.digits(2)
+    if v < low || v > high { return -1 }
+    p.i = q.i
+    v
+}
+
+priv fn Scan.year(mut p: Scan) -> Option<i64> {
+    let c = p.peek()
+    if c == '+' || c == '-' {
+        p.i += 1
+        let v = p.digits(6)
+        if v < 0 || (v == 0 && c == '-') { return .None }
+        return .Some(if c == '-' { -v } else { v })
+    }
+    let v = p.digits(4)
+    if v < 0 { .None } else { .Some(v) }
+}
+
+priv fn Scan.date(mut p: Scan, mut r: IsoText) -> bool {
+    let .Some(y) = p.year() else { return false }
+    let dash = p.take('-')
+    let m = p.two(1, 12)
+    if m < 0 || (dash && !p.take('-')) { return false }
+    let d = p.two(1, 31)
+    if d < 0 || d > days_in_month(y, m) { return false }
+    r.y = y
+    r.m = m
+    r.d = d
+    r.has_year = true
+    r.has_day = true
+    true
+}
+priv fn Scan.year_month(mut p: Scan, mut r: IsoText) -> bool {
+    let .Some(y) = p.year() else { return false }
+    let _ = p.take('-')
+    let m = p.two(1, 12)
+    if m < 0 { return false }
+    r.y = y
+    r.m = m
+    r.has_year = true
+    true
+}
+priv fn Scan.month_day(mut p: Scan, mut r: IsoText) -> bool {
+    if p.peek() == '-' { if p.at(1) != '-' { return false }; p.i += 2 }
+    let m = p.two(1, 12)
+    let _ = p.take('-')
+    let d = p.two(1, 31)
+    if m < 0 || d < 0 || d > days_in_month(1972, m) { return false }
+    r.m = m
+    r.d = d
+    r.has_day = true
+    true
+}
+
+/// A fraction of up to nine digits after a point or comma, in billionths; -1 if it is not valid, 0 if there is none.
+priv fn Scan.fraction(mut p: Scan) -> i64 {
+    if p.peek() != '.' && p.peek() != ',' { return 0 }
+    p.i += 1
+    let v: i64 = 0
+    let n: u64 = 0
+    while is_dec(p.peek()) { v = v * 10 + (p.peek() - '0').to_i64(); n += 1; p.i += 1; if n > 9 { return -1 } }
+    if n == 0 { return -1 }
+    while n < 9 { v = v * 10; n += 1 }
+    v
+}
+
+priv fn Scan.time(mut p: Scan, mut r: IsoText) -> bool {
+    let h = p.two(0, 23)
+    if h < 0 { return false }
+    r.has_time = true
+    r.clock = Clock { h }
+    let colon = p.take(':')
+    if !colon && !is_dec(p.peek()) { return true }
+    r.clock.mi = p.two(0, 59)
+    if r.clock.mi < 0 { return false }
+    if colon { if !p.take(':') { return true } } else if !is_dec(p.peek()) { return true }
+    let s = p.two(0, 60)
+    let f = p.fraction()
+    if s < 0 || f < 0 { return false }
+    r.clock.s = std.num.min(s, 59)
+    r.clock.ms = f / 1_000_000
+    r.clock.us = f / 1000 % 1000
+    r.clock.ns = f % 1000
+    true
+}
+
+/// An offset such as +05:30, in nanoseconds; `exact` is set if it has seconds.
+priv fn Scan.offset(mut p: Scan, mut exact: bool) -> Option<i64> {
+    let neg = p.peek() == '-'
+    if !neg && p.peek() != '+' { return .None }
+    p.i += 1
+    let h = p.two(0, 23)
+    if h < 0 { return .None }
+    let v = h * 3600
+    let f: i64 = 0
+    let colon = p.take(':')
+    if colon || is_dec(p.peek()) {
+        let m = p.two(0, 59)
+        if m < 0 { return .None }
+        v += m * 60
+        if if colon { p.take(':') } else { is_dec(p.peek()) } {
+            let s = p.two(0, 59)
+            f = p.fraction()
+            if s < 0 || f < 0 { return .None }
+            v += s
+            exact = true
+        }
+    }
+    let ns = v * 1_000_000_000 + f
+    .Some(if neg { -ns } else { ns })
+}
+
+priv fn text_of(u: [u16]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in u { b.push_byte(c.to_u8()) }
+    b.to_str() ?? ""
+}
+
+/// The name of a zone as in the IANA database.
+priv fn is_zone_name(u: [u16]) -> bool {
+    let first = true
+    for c in u {
+        if c == '/' { if first { return false }; first = true; continue }
+        if !(is_letter(c) || c == '.' || c == '_' || (!first && (is_dec(c) || c == '-' || c == '+'))) { return false }
+        first = false
+    }
+    !first
+}
+
+/// An offset without seconds that makes up all of `u`, in minutes.
+priv fn whole_offset(u: [u16]) -> Option<i64> {
+    let p = Scan { u, i: 0 }
+    let exact = false
+    let .Some(ns) = p.offset(mut exact) else { return .None }
+    if exact || !p.done() { .None } else { .Some(ns / 60_000_000_000) }
+}
+
+/// What stands in brackets at the end.
+priv fn Scan.annotations(mut p: Scan, mut r: IsoText) -> bool {
+    let first = true
+    let calendars: u64 = 0
+    let critical_calendar = false
+    while p.take('[') {
+        let critical = p.take('!')
+        let from = p.i
+        let eq: u64 = 0
+        while p.peek() != ']' {
+            if p.done() || p.peek() == '[' { return false }
+            if p.peek() == '=' && eq == 0 { eq = p.i }
+            p.i += 1
+        }
+        let inner = p.u[from..p.i]
+        p.i += 1
+        if eq == 0 {
+            if !first || !(is_zone_name(inner) || whole_offset(inner) is .Some(_)) { return false }
+            r.zone = text_of(inner)
+        } else {
+            let (key, value) = (p.u[from..eq], p.u[eq + 1..p.i - 1])
+            if key.len() == 0 || !is_calendar_like(value) { return false }
+            for i in 0..key.len() {
+                let c = key[i]
+                if !((c >= 'a' && c <= 'z') || c == '_' || (i > 0 && (is_dec(c) || c == '-'))) { return false }
+            }
+            if text_of(key) == "u-ca" {
+                calendars += 1
+                if calendars == 1 { r.calendar = text_of(value) }
+                if critical { critical_calendar = true }
+                if calendars > 1 && critical_calendar { return false }
+            } else if critical { return false }
+        }
+        first = false
+    }
+    p.done()
+}
+
+/// Letters and digits in parts joined by hyphens.
+priv fn is_calendar_like(u: [u16]) -> bool {
+    let part: u64 = 0
+    for c in u {
+        if c == '-' { if part == 0 { return false }; part = 0; continue }
+        if !is_letter(c) && !is_dec(c) { return false }
+        part += 1
+    }
+    part > 0
+}
+
+/// The offset, or Z, after a time.
+priv fn Scan.zulu_or_offset(mut p: Scan, mut r: IsoText) -> bool {
+    if p.take('Z') || p.take('z') { r.z = true; return true }
+    if p.peek() != '+' && p.peek() != '-' { return true }
+    let .Some(ns) = p.offset(mut r.exact) else { return false }
+    r.has_offset = true
+    r.offset = ns
+    true
+}
+
+priv fn read_datetime(u: [u16]) -> Option<IsoText> {
+    let r = IsoText {}
+    let p = Scan { u, i: 0 }
+    if !p.date(mut r) { return .None }
+    let c = p.peek()
+    if c == 'T' || c == 't' || c == ' ' {
+        p.i += 1
+        if !p.time(mut r) || !p.zulu_or_offset(mut r) { return .None }
+    }
+    if !p.annotations(mut r) { return .None }
+    .Some(move r)
+}
+
+/// Whether `u`, up to the brackets, could be a month with a year or a day.
+priv fn looks_like_date(u: [u16]) -> bool {
+    let n: u64 = 0
+    while n < u.len() && u[n] != '[' { n += 1 }
+    let r = IsoText {}
+    let p = Scan { u: u[0..n], i: 0 }
+    let q = p
+    (p.year_month(mut r) && p.done()) || (q.month_day(mut r) && q.done())
+}
+
+priv fn read_time(u: [u16]) -> Option<IsoText> {
+    let r = IsoText {}
+    let p = Scan { u, i: 0 }
+    let marked = p.take('T') || p.take('t')
+    if !marked && looks_like_date(u) { return .None }
+    if !p.time(mut r) || !p.zulu_or_offset(mut r) || !p.annotations(mut r) { return .None }
+    .Some(move r)
+}
+
+/// Whether a calendar, if any is named, is the one of the standard.
+priv fn IsoText.is_iso(r: IsoText) -> bool { r.calendar.len() == 0 || std.text.ascii_lower_str(r.calendar) == "iso8601" }
+
+/// Reads a string as what `goal` says.
+pub fn read_iso(u: [u16], goal: u8) -> Option<IsoText> {
+    if read_datetime(u) is .Some(r) {
+        match goal {
+            TEXT_ZONED => if r.zone.len() == 0 { return .None },
+            TEXT_INSTANT => if !r.has_time || !(r.z || r.has_offset) { return .None },
+            TEXT_ANY => {},
+            _ => if r.z || (goal == TEXT_TIME && !r.has_time) { return .None },
+        }
+        return .Some(move r)
+    }
+    if goal == TEXT_TIME || goal == TEXT_ANY { if read_time(u) is .Some(r) { return if r.z && goal == TEXT_TIME { .None } else { .Some(move r) } } }
+    if goal == TEXT_YEAR_MONTH || goal == TEXT_ANY {
+        let r = IsoText {}
+        let p = Scan { u, i: 0 }
+        if p.year_month(mut r) && p.annotations(mut r) { return if goal != TEXT_ANY && !r.is_iso() { .None } else { .Some(move r) } }
+    }
+    if goal == TEXT_MONTH_DAY || goal == TEXT_ANY {
+        let r = IsoText {}
+        let p = Scan { u, i: 0 }
+        if p.month_day(mut r) && p.annotations(mut r) { return if goal != TEXT_ANY && !r.is_iso() { .None } else { .Some(move r) } }
+    }
+    .None
+}
+
+/// The time zone that a string names, as an identifier: itself, or one of the parts of a date. Empty for invalid strings.
+pub fn zone_in_text(u: [u16]) -> str {
+    if is_zone_name(u) || whole_offset(u) is .Some(_) { return text_of(u) }
+    let .Some(r) = read_iso(u, TEXT_ANY) else { return "" }
+    if r.zone.len() > 0 { return r.zone.clone() }
+    if r.z { return "UTC" }
+    if r.has_offset && !r.exact { return offset_text(r.offset / 60_000_000_000) }
+    ""
+}
+
+/// The calendar that a string names, or that is in it.
+pub fn calendar_in_text(u: [u16]) -> str {
+    if read_iso(u, TEXT_ANY) is .Some(r) { return if r.calendar.len() == 0 { "iso8601" } else { r.calendar.clone() } }
+    if is_calendar_like(u) { text_of(u) } else { "" }
+}
+
+/// The zone for an identifier.
+pub fn Zones.of_text(mut z: Zones, name: str) -> Option<u32> needs { std.sys.Fs } {
+    if name.len() == 0 { return .None }
+    if whole_offset(utf16_of(name)) is .Some(m) { return .Some(offset_zone(m)) }
+    z.find(name)
+}
+
+/// A string that is an offset and nothing else, in nanoseconds.
+pub fn read_offset(u: [u16]) -> Option<i64> {
+    let p = Scan { u, i: 0 }
+    let exact = false
+    let r = p.offset(mut exact)
+    if p.done() { r } else { .None }
+}
+
+/// The code of a month (temporal_calendar.blood), such as "M05L", or 0.
+pub fn read_month_code(u: [u16]) -> i64 {
+    let p = Scan { u, i: 0 }
+    if !p.take('M') { return 0 }
+    let n = p.digits(2)
+    let leap = p.take('L')
+    if n < 0 || (n == 0 && !leap) || !p.done() { return 0 }
+    // M00L is well formed, though no calendar has it
+    if n == 0 { 1 } else { n * 2 + (if leap { 1 } else { 0 }) }
+}
+
+/// Reads a duration such as "P1Y2M3DT4H5.6M".
+pub fn read_duration(u: [u16]) -> Option<Dur> {
+    let p = Scan { u, i: 0 }
+    let r = Dur {}
+    let neg = p.peek() == '-'
+    if neg || p.peek() == '+' { p.i += 1 }
+    if !p.take('P') && !p.take('p') { return .None }
+    let next: u8 = 0
+    let any = false
+    let in_time = false
+    loop {
+        if !in_time && (p.take('T') || p.take('t')) { in_time = true; any = false; next = U_HOUR; continue }
+        if p.done() { break }
+        let from = p.i
+        while is_dec(p.peek()) { p.i += 1 }
+        if p.i == from { return .None }
+        let v = std.num.parse_f64(text_of(u[from..p.i])) ?? 0.0
+        let has_fraction = p.peek() == '.' || p.peek() == ','
+        let f = p.fraction()
+        if f < 0 { return .None }
+        let unit = match p.peek() | 32 {
+            'y' => if in_time { U_NONE } else { U_YEAR },
+            'm' => if in_time { U_MINUTE } else { U_MONTH },
+            'w' => if in_time { U_NONE } else { U_WEEK },
+            'd' => if in_time { U_NONE } else { U_DAY },
+            'h' => if in_time { U_HOUR } else { U_NONE },
+            's' => if in_time { U_SECOND } else { U_NONE },
+            _ => U_NONE,
+        }
+        p.i += 1
+        if unit == U_NONE || unit < next || (has_fraction && !in_time) { return .None }
+        r.f[unit.to_u64()] = v
+        next = unit + 1
+        any = true
+        if has_fraction {
+            let left = f * (unit_ns(unit) / 1_000_000_000)
+            for k in (unit + 1)..10 { r.f[k.to_u64()] = (left / unit_ns(k)).to_f64(); left = left % unit_ns(k) }
+            if !p.done() { return .None }
+        }
+    }
+    if !any { return .None }
+    .Some(if neg { r.negated() } else { r })
+}
