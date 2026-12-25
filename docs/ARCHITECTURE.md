@@ -864,7 +864,7 @@ xmm1 within an instruction; the others hold values. Numbers are kept as integers
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. The interpreter honours
 it as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
-operands down and become the plain call, so that there is only one state to go back to. Getters and `super()` are calls as well.
+operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
 
 **Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
 survive `jit_outdate`; the interpreter goes on then.
