@@ -15,9 +15,9 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,797 of the 51,837 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+- **Engine:** 51,861 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 668 are skipped by feature (a few proposals).
-- **Runtime:** 5,000 of the 5,138 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Runtime:** 5,113 of the 5,215 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,

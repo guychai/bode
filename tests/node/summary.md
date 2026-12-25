@@ -1,25 +1,25 @@
 # Node's own tests
 
-Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
+Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5000 / 5138 passed.** 344 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 820 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5113 / 5215 passed.** 345 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 810 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
-| http | 423 | 424 | 1 | 14 |
+| http | 423 | 424 | 2 | 13 |
 | fs | 360 | 360 | 12 | 29 |
 | http2 | 302 | 302 | 1 | 26 |
-| es-module | 237 | 242 | 0 | 9 |
-| tls | 237 | 241 | 15 | 11 |
+| es-module | 239 | 244 | 0 | 7 |
+| tls | 237 | 243 | 15 | 9 |
 | stream | 231 | 231 | 0 | 9 |
 | net | 173 | 174 | 0 | 7 |
-| crypto | 157 | 163 | 11 | 10 |
+| crypto | 158 | 163 | 11 | 10 |
 | worker | 133 | 143 | 2 | 10 |
 | vfs | 114 | 114 | 2 | 11 |
-| module-hooks | 111 | 113 | 0 | 0 |
+| module-hooks | 113 | 113 | 0 | 0 |
 | child | 111 | 111 | 2 | 9 |
 | vm | 103 | 103 | 0 | 1 |
-| process | 91 | 97 | 3 | 5 |
+| process | 92 | 97 | 3 | 5 |
 | zlib | 96 | 97 | 0 | 3 |
 | test-runner | 91 | 91 | 20 | 0 |
 | cluster | 85 | 85 | 1 | 2 |
@@ -32,22 +32,24 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | https | 75 | 75 | 1 | 0 |
 | permission | 70 | 72 | 5 | 7 |
 | diagnostics | 71 | 71 | 1 | 0 |
-| buffer | 63 | 65 | 2 | 11 |
+| buffer | 65 | 67 | 2 | 9 |
 | whatwg | 65 | 65 | 0 | 17 |
 | js-native-api | 56 | 56 | 0 | 0 |
 | async | 50 | 51 | 0 | 6 |
+| node-api | 47 | 49 | 0 | 0 |
 | domain | 49 | 49 | 0 | 1 |
-| node-api | 46 | 48 | 1 | 0 |
 | timers | 47 | 47 | 0 | 14 |
-| module | 33 | 33 | 2 | 3 |
+| sea | 43 | 43 | 1 | 0 |
+| module | 34 | 34 | 2 | 2 |
 | dns | 31 | 31 | 0 | 1 |
 | perf | 27 | 29 | 0 | 5 |
 | stream2 | 29 | 29 | 0 | 0 |
 | bench | 28 | 28 | 0 | 0 |
 | event | 28 | 28 | 0 | 0 |
-| snapshot | 1 | 27 | 2 | 0 |
+| snapshot | 26 | 27 | 2 | 0 |
 | wasi | 27 | 27 | 0 | 0 |
 | wpt | 25 | 26 | 0 | 0 |
+| ffi | 23 | 25 | 0 | 2 |
 | sqlite | 15 | 25 | 0 | 1 |
 | util | 23 | 25 | 1 | 13 |
 | require | 24 | 24 | 1 | 0 |
@@ -56,7 +58,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | console | 21 | 21 | 0 | 1 |
 | report | 20 | 21 | 0 | 0 |
 | promise | 19 | 20 | 0 | 0 |
-| v8 | 15 | 19 | 4 | 1 |
+| v8 | 16 | 19 | 4 | 1 |
 | fastutf8stream | 17 | 17 | 0 | 0 |
 | trace_events | 14 | 17 | 0 | 0 |
 | path | 16 | 16 | 1 | 0 |
@@ -66,11 +68,11 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | webstreams | 14 | 14 | 0 | 2 |
 | assert | 13 | 13 | 0 | 1 |
 | performance | 12 | 13 | 0 | 2 |
-| common | 11 | 12 | 1 | 0 |
+| common | 12 | 12 | 1 | 0 |
 | pipe | 11 | 11 | 0 | 0 |
 | stdin | 11 | 11 | 0 | 0 |
 | next | 10 | 10 | 0 | 0 |
-| shadow | 0 | 10 | 0 | 0 |
+| shadow | 10 | 10 | 0 | 0 |
 | file | 8 | 8 | 0 | 0 |
 | watch | 8 | 8 | 1 | 3 |
 | webworker | 8 | 8 | 0 | 0 |
