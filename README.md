@@ -21,8 +21,9 @@ Pre-alpha: do not run anything important on it.
   need TLS or http2. Tests of V8 or Node internals are not counted.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
-  web streams, the test runner with coverage, Intl (Gregorian calendar only), sqlite, Web Storage, crypto and WebCrypto.
-- **Missing:** tls, https and http2, WebAssembly, Temporal, the inspector and profilers, wasi, native addons.
+  web streams, the test runner with coverage, Intl (Gregorian calendar only), sqlite, Web Storage, crypto and WebCrypto,
+  WebAssembly with its GC, SIMD, threads and exceptions, wasi.
+- **Missing:** tls, https and http2, Temporal, the inspector and profilers, native addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   There is no JIT, so heavy computation is many times slower than in V8.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything

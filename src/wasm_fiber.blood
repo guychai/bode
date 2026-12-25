@@ -1,0 +1,106 @@
+/// Promise integration: a call made through WebAssembly.promising can wait for the promise of a
+/// WebAssembly.Suspending import. Its part of the stack is put aside and later put back, possibly
+/// at another address: the only addresses it holds are the links between frames.
+namespace bode
+
+/// A run that waits: its slots, once from address `base` on, and where it goes on. `args` is where
+/// the results of the import `fun` go. `returns` are those of the run, the end of it first.
+pub struct WasmFiber { words: Vec<u64> = [], base: u64 = 0, pc: u64 = 0, fp: u64 = 0, inst: u32 = 0, fun: u32 = 0, args: u64 = 0, returns: Vec<WasmReturn> = [] }
+
+/// How `wasm_run` starts: an ordinary call, one that may wait, or from this on a waiting run by number.
+pub const RUN_CALL: u32 = 0
+pub const RUN_PROMISING: u32 = 1
+pub const RUN_RESUME: u32 = 2
+
+/// Puts the run with slots from `at` aside. `args`: see WasmFiber; the value of the import is in `waiting`.
+pub fn Vm.wasm_suspend(mut vm: Vm, at: u64, pc: u64, fp: u64, inst: u32, fun: u32, args: u64, depth: u64) needs { Io } {
+    let ty = vm.node.wasm.fast[fun.to_u64() * 2] & 0xFFFFFFFF
+    let end = args + (std.num.max(vm.node.wasm.types[ty].in_slots, vm.node.wasm.types[ty].out_slots).to_u64() + 1) * 8
+    if pc != ELSEWHERE {
+        let (_, start) = vm.wasm_code_at(inst, pc - 8)
+        end = std.num.max(end, fp + (rd64(start) & 0xFFFFFFFF) * 8)
+    }
+    let words: Vec<u64> = Vec.with_capacity((end - at) / 8)
+    let p = at
+    while p < end { words.push(rd64(p)); p += 8 }
+    let returns = vm.node.wasm.returns.slice(depth, vm.node.wasm.returns.len())
+    vm.node.wasm.returns.truncate(depth)
+    let f = vm.node.wasm.fibers.add(WasmFiber { words, base: at, pc, fp, inst, fun, args, returns })
+    vm.node.wasm.fiber = vm.wasm_handle(WK_FIBER, f, [])
+}
+
+/// Puts waiting run `f` back at address `at`.
+pub fn Vm.wasm_wake(mut vm: Vm, f: u64, at: u64) -> WasmFiber needs { Io } {
+    let w = std.mem.replace(mut vm.node.wasm.fibers.items[f], WasmFiber {})
+    let p = at
+    for x in w.words { wr64(p, x); p += 8 }
+    let old = w.base
+    let k = w.returns.len()
+    let pc = w.pc
+    let inst = w.inst
+    let fp = at + (w.fp - old)
+    loop {
+        if pc == ELSEWHERE {
+            k -= 1
+            if w.returns[k].pc == 1 { break }
+            pc = w.returns[k].pc
+            inst = w.returns[k].caller
+            continue
+        }
+        let (_, start) = vm.wasm_code_at(inst, pc - 8)
+        let h = fp + ((rd64(start) >> 29) & 0x7FFF8)
+        fp = at + (rd64(h + 8) - old)
+        wr64(h + 8, fp)
+        pc = rd64(h)
+    }
+    for r in w.returns { vm.node.wasm.returns.push(r) }
+    WasmFiber { words: [], base: at, pc: w.pc, fp: at + (w.fp - old), inst: w.inst, fun: w.fun, args: at + (w.args - old), returns: [] }
+}
+
+/// What a promising run came to: [its result], or [the value to wait for, the run].
+priv fn Vm.wasm_outcome(mut vm: Vm, id: u32, at: u64) -> Value needs { Io } {
+    let v = vm.node.wasm.waiting
+    vm.node.wasm.waiting = .Empty
+    if !(v is .Empty) {
+        // the import itself was made promising: there is no run
+        let f: Vec<Value> = if vm.node.wasm.fiber == NONE { [v] } else { [v, .Obj(vm.node.wasm.fiber)] }
+        vm.node.wasm.fiber = NONE
+        return .Obj(vm.new_array(move f))
+    }
+    let r = vm.wasm_results(id, at)
+    .Obj(vm.new_array([r]))
+}
+
+/// Starts a function whose object is `f`, with the arguments in the array `list`.
+pub fn Vm.wasm_promise(mut vm: Vm, f: Value, list: Value) -> Value needs { Io } fails { Throw } {
+    let id = vm.wasm_func_id(f)
+    if id == NONE { return .Undef }
+    let args: Vec<Value> = []
+    if list is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { args.push(vm.dense_get(l, i)) } }
+    let base = vm.stack.len()
+    for a in args { vm.stack.push(a) }
+    vm.node.wasm.promising += 1
+    let r = try vm.wasm_enter(id, base, args.len(), RUN_PROMISING)
+    vm.node.wasm.promising -= 1
+    vm.stack.truncate(base)
+    let at = r?
+    vm.wasm_outcome(id, at)
+}
+
+/// Goes on with a waiting run: the value of the import, or what it threw.
+pub fn Vm.wasm_resume(mut vm: Vm, f: Value, ok: bool, v: Value) -> Value needs { Io } fails { Throw } {
+    let s = vm.wasm_slot(f, WK_FIBER)
+    if s == NONE { return .Undef }
+    let at = vm.node.wasm.sp
+    let k = s.to_u64()
+    if vm.node.wasm.fibers.items[k].returns.len() == 0 { return .Undef }
+    let id = vm.node.wasm.fibers.items[k].returns[0].caller
+    if at + vm.node.wasm.fibers.items[k].words.len() * 8 > vm.node.wasm.limit { fail vm.throw_range("Maximum call stack size exceeded") }
+    vm.node.wasm.waiting = v
+    vm.node.wasm.failed = !ok
+    vm.node.wasm.promising += 1
+    let r = try vm.wasm_run(id, at, RUN_RESUME + s)
+    vm.node.wasm.promising -= 1
+    r?
+    vm.wasm_outcome(id, at)
+}

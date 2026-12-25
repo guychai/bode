@@ -267,7 +267,7 @@ In `lib/internal`, on top of the records above:
   as in Node. Errors that need more than the grammar, such as `override` without a superclass, are not
   reported, and the wording of syntax errors is the engine's. To compare with Node, run
   `module.stripTypeScriptTypes()` in both over a directory of TypeScript files.
-- WebAssembly modules are recognised, and loading them fails with `ERR_WEBASSEMBLY_NOT_SUPPORTED`.
+- **WebAssembly modules** can be imported like others, and with `import source`; see [WebAssembly](#webassembly).
 
 ## HTTP
 
@@ -449,6 +449,52 @@ only dependency of the project (`package.blood`, `package.lock`). Its handles ar
   which Node also takes; not while another process has it open.
 - `'localtime'` uses the present offset of the time zone for all dates.
 - `stat()` of a statement counts only runs.
+
+## WebAssembly
+
+An interpreter for WebAssembly 3.0 as V8 has it (references, SIMD with its relaxed instructions,
+exceptions old and new, tail calls, threads, several memories, 64-bit addresses, garbage collection,
+string builtins, promise integration). `sys` ids 300 to 339.
+
+| File in `src` | Contents |
+|---|---|
+| `wasm_reader.blood`, `wasm_types.blood`, `wasm_module.blood` | The binary format, types and their order, all sections but the code |
+| `wasm_ops.blood`, `wasm_compile.blood` | The interpreter's instructions; validates function bodies and translates them |
+| `wasm_loop.blood`, `wasm_simd.blood` | The inner loop, and its vector instructions |
+| `wasm_exec.blood`, `wasm_ext.blood` | Calls, traps, exceptions and imports; instructions that need the store or the garbage collector |
+| `wasm_store.blood`, `wasm_link.blood`, `wasm_fiber.blood` | Memories, tables, globals and references; instances; suspended calls |
+| `wasm_string.blood`, `wasm_trace.blood`, `wasm_wasi.blood` | `wasm:js-string`, stack traces, system calls for WASI |
+| `node_wasm.blood` | What `lib/internal/wasm.js` builds the `WebAssembly` object from |
+
+- **Translation**: `new WebAssembly.Module()` validates everything; a function is translated at its
+  first call. An instruction is one or more 64-bit words: the operation and three slots of the
+  frame. `local.get` and constants emit nothing, the instruction that uses the value names the local
+  or holds the constant. Comparisons join the branch after them.
+- **Frames** lie on a stack of their own and overlap: the arguments a caller writes are the first
+  locals of the function called. Calls inside WebAssembly do not nest on the native stack.
+- **The inner loop** (`bode_wasm_exec`) is a C function called with address 1 and a length that covers
+  the whole address space, so code, stack, tables and memories are one slice. The reason is that the
+  compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
+  it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
+  address from a program is always checked against the size of its memory first: nothing else would stop it.
+- **References** are 64-bit words, 0 for null, with a kind in the upper 16 bits. The garbage collector
+  goes over the whole WebAssembly stack and takes every word with such bits for a reference. A number
+  that looks like one only keeps an object longer: nothing is moved.
+- **Memories** are ordinary buffers, without the guard pages V8 reserves; `memory.grow` moves them and detaches
+  the old ArrayBuffer. A shared memory gets room for its maximum, or as much as there is, when it is first
+  sent to a worker, and its length lies beside it for all processes to see.
+- **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
+  exports are live, and `wasm:js-string` and imported string constants work as in Node.
+- **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
+  pages; a loop without calls does not notice the `timeout` of `vm`.
+- **Tests**: `node tools/wasmtest.mjs` runs the specification's test suite, which its first lines say where to get.
+
+**`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
+Error numbers and rights are those of uvwasi, with these differences on purpose:
+
+- Every part of a path is looked at, so a symbolic link cannot lead out of a preopened directory. In
+  Node a link to a directory can, and so can a last part that is opened without following links.
+- Times of files are exact, and `poll_oneoff` answers for ordinary files, absolute times and files that are not open.
 
 ## Test runner, watch mode, coverage
 

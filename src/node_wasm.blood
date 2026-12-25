@@ -1,0 +1,262 @@
+/// What lib/internal/wasm.js builds the WebAssembly object from. The JavaScript side checks
+/// arguments and reads descriptors; types come as numbers (WT_*).
+namespace bode
+
+/// The text of an error in a module, with its place.
+priv fn wasm_err_text(e: WasmErr) -> str { "${e.msg} @+${e.at}" }
+
+/// The entity that argument 0 must be: the library checked its kind.
+priv fn Vm.wasm_at(vm: Vm, v: Value, kind: u8) -> u64 { let s = vm.wasm_slot(v, kind); if s == NONE { 0 } else { s.to_u64() } }
+
+/// A size or an address given as a Number (up to 2^53).
+priv fn Vm.wasm_size(vm: Vm, base: u64, argc: u64, i: u64) -> u64 { if vm.arg(base, argc, i) is .Num(n) { if n >= 0.0 { n.to_u64() } else { 0 } } else { 0 } }
+
+priv fn Vm.wasm_builtins(vm: Vm, js_string: Value, constants: Value) -> WasmBuiltins {
+    WasmBuiltins { js_string: js_string is .Bool(true), constants: if constants is .Str(_) { vm.bytes_arg(constants) } else { [] }, has_constants: constants is .Str(_) }
+}
+
+pub fn Vm.sys_wasm(mut vm: Vm, k: u32, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    if k == 300 { return vm.wasm_exported(f, base, argc)? }
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    let a3 = vm.arg(base, argc, 3)
+    vm.wasm_ready()
+    match k {
+        // wasmInit(Object of the realm, prototypes by kind, prototypes of the errors)
+        301 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let r = match vm.objs[o.to_u64()].kind { .Native { realm, .. } => realm, _ => 0 }
+            let caller = vm.realm
+            vm.enter_realm(r)
+            while vm.intr.len() < I_WASM_END { vm.intr.push(NONE) }
+            for i in 1..argc { if vm.arg(base, argc, i) is .Obj(p) { vm.intr[I_WASM + i - 1] = p } }
+            vm.enter_realm(caller)
+            .Undef
+        },
+        // wasmValidate(bytes, jsString, constants)
+        302 => {
+            let r = try vm.wasm_compile(vm.bytes_arg(a0), vm.wasm_builtins(a1, a2))
+            .Bool(r is .Ok(_))
+        },
+        // wasmCompile(bytes, jsString, constants, who)
+        303 => {
+            let r = try vm.wasm_compile(vm.bytes_arg(a0), vm.wasm_builtins(a1, a2))
+            match r {
+                .Ok(o) => .Obj(o),
+                .Err(e) => {
+                    let who = if a3 is .Str(s) { vm.str_to_utf8(s) } else { "" }
+                    fail vm.throw_error(I_WASM_COMPILE_ERROR, "$who: ${wasm_err_text(e)}")
+                },
+            }
+        },
+        304 => vm.wasm_module_info(a0, vm.int_arg(base, argc, 1), a2),
+        // wasmInstantiate(module, imported values, who)
+        305 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let values: Vec<Value> = []
+            if a1 is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { values.push(vm.dense_get(l, i)) } }
+            .Obj(vm.wasm_instantiate(o, values, if a2 is .Str(s) { vm.str_to_utf8(s) } else { "" })?)
+        },
+        306 => vm.wasm_exports(a0),
+        // wasmMemory(initial, maximum, shared, 64-bit addresses): undefined when there is no room
+        307 => {
+            let l = WasmLimits { min: vm.wasm_size(base, argc, 0), max: vm.wasm_size(base, argc, 1), has_max: a1 is .Num(_), shared: a2 is .Bool(true), addr64: a3 is .Bool(true) }
+            if vm.wasm_new_memory(l) is .Some(o) { .Obj(o) } else { .Undef }
+        },
+        308 => .Num(vm.wasm_mem_grow(vm.wasm_at(a0, WK_MEMORY).to_u32(), vm.wasm_size(base, argc, 1)).to_f64()),
+        // wasmMemoryBuffer(memory, 1 of fixed length from now on or 2 resizable)
+        309 => {
+            let m = vm.wasm_at(a0, WK_MEMORY).to_u32()
+            if a1 is .Num(n) { vm.wasm_mem_switch(m, n == 2.0) }
+            vm.wasm_mem_buffer(m)
+        },
+        // wasmTable(type, initial, maximum, 64-bit addresses)
+        310 => {
+            let l = WasmLimits { min: vm.wasm_size(base, argc, 1), max: vm.wasm_size(base, argc, 2), has_max: a2 is .Num(_), shared: false, addr64: a3 is .Bool(true) }
+            .Obj(vm.wasm_new_table(vm.wasm_size(base, argc, 0).to_u32(), l, 0))
+        },
+        // wasmTableGet(table, index): the empty string stands for a bad index
+        311 => {
+            let t = vm.wasm_at(a0, WK_TABLE)
+            let i = vm.wasm_size(base, argc, 1)
+            if i >= vm.node.wasm.tables.items[t].elems.len() { return .Str(A_EMPTY) }
+            vm.wasm_ref_value(vm.node.wasm.tables.items[t].elems[i])
+        },
+        // wasmTableSet(table, index, value, count): 0, or 1 bad index, 2 bad value
+        312 => {
+            let t = vm.wasm_at(a0, WK_TABLE)
+            let i = vm.wasm_size(base, argc, 1)
+            let n = vm.wasm_size(base, argc, 3)
+            if i + n > vm.node.wasm.tables.items[t].elems.len() { return .Num(1.0) }
+            let .Some(r) = vm.wasm_ref_from_js(a2, vm.node.wasm.tables.items[t].ty) else { return .Num(2.0) }
+            for j in i..i + n { vm.node.wasm.tables.items[t].elems[j] = r }
+            .Num(0.0)
+        },
+        313 => .Num(vm.wasm_table_grow(vm.wasm_at(a0, WK_TABLE).to_u32(), vm.wasm_size(base, argc, 1), 0).to_f64()),
+        314 => .Num(vm.node.wasm.tables.items[vm.wasm_at(a0, WK_TABLE)].elems.len().to_f64()),
+        // wasmGlobal(type, mutable, value)
+        315 => {
+            let t = vm.wasm_size(base, argc, 0).to_u32()
+            let bits = if t == WT_V128 || argc < 3 { 0u64 } else { vm.wasm_from_js(a2, t)? }
+            .Obj(vm.wasm_new_global(t, a1 is .Bool(true), bits, 0))
+        },
+        316 => {
+            let g = vm.wasm_at(a0, WK_GLOBAL)
+            let t = vm.node.wasm.globals.items[g].ty
+            if !wt_for_js(t) { fail vm.wasm_type_error() }
+            vm.wasm_to_js(rd64(vm.wasm_cell(vm.node.wasm.globals.items[g].cell)), t)
+        },
+        317 => {
+            let g = vm.wasm_at(a0, WK_GLOBAL)
+            let t = vm.node.wasm.globals.items[g].ty
+            if !wt_for_js(t) { fail vm.wasm_type_error() }
+            let bits = vm.wasm_from_js(a1, t)?
+            wr64(vm.wasm_cell(vm.node.wasm.globals.items[g].cell), bits)
+            .Undef
+        },
+        // wasmTag(types)
+        318 => {
+            let ts: Vec<u32> = []
+            if a0 is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { if vm.dense_get(l, i) is .Num(n) { ts.push(n.to_u32()) } } }
+            let ty = vm.node.wasm.func_type(move ts, [])
+            .Obj(vm.wasm_new_tag(ty))
+        },
+        // wasmException(tag, values)
+        319 => {
+            let t = vm.wasm_at(a0, WK_TAG)
+            let ty = vm.node.wasm.tags.items[t].ty.to_u64()
+            let vals: Vec<u64> = []
+            for i in 0..vm.node.wasm.types[ty].params.len() {
+                let p = vm.node.wasm.types[ty].params[i]
+                if !wt_for_js(p) { fail vm.wasm_type_error() }
+                let v = if a1 is .Obj(l) { vm.dense_get(l, i) } else { Value.Undef }
+                vals.push(vm.wasm_from_js(v, p)?)
+            }
+            .Obj(vm.wasm_new_exn(t.to_u32(), move vals))
+        },
+        // wasmExceptionIs(exception, tag)
+        320 => .Bool(vm.node.wasm.exns.items[vm.wasm_at(a0, WK_EXCEPTION)].tag.to_u64() == vm.wasm_at(a1, WK_TAG)),
+        // wasmExceptionArg(exception, tag, index): the empty string stands for a bad index
+        321 => {
+            let e = vm.wasm_at(a0, WK_EXCEPTION)
+            let ty = vm.node.wasm.tags.items[vm.node.wasm.exns.items[e].tag.to_u64()].ty.to_u64()
+            let i = vm.wasm_size(base, argc, 2)
+            if i >= vm.node.wasm.types[ty].params.len() { return .Str(A_EMPTY) }
+            let p = vm.node.wasm.types[ty].params[i]
+            if !wt_for_js(p) { fail vm.wasm_type_error() }
+            vm.wasm_to_js(vm.node.wasm.exns.items[e].vals[vm.node.wasm.types[ty].at[i].to_u64()], p)
+        },
+        // wasmKind(value): the kind of entity (WK_*), 0 for an exported function, -1 for anything else
+        322 => {
+            if vm.wasm_func_id(a0) != NONE { return .Num(0.0) }
+            let .Obj(o) = a0 else { return .Num(-1.0) }
+            match vm.objs[o.to_u64()].kind { .Wasm { kind, .. } => .Num(kind.to_f64()), _ => .Num(-1.0) }
+        },
+        323 => vm.buffer_from(vm.node.wasm.modules.items[vm.wasm_at(a0, WK_MODULE)].bytes.clone()),
+        // the tag of what JavaScript throws
+        324 => {
+            if vm.node.wasm.js_tag == NONE {
+                let ty = vm.node.wasm.func_type([WT_EXTERNREF], [])
+                let o = vm.wasm_new_tag(ty)
+                vm.node.wasm.js_tag = vm.wasm_slot(.Obj(o), WK_TAG)
+            }
+            .Obj(vm.node.wasm.tags.items[vm.node.wasm.js_tag.to_u64()].handle)
+        },
+        // wasmInfo(entity): type, mutable or 64-bit addresses, maximum
+        325 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let Kind.Wasm { kind, slot } = vm.objs[o.to_u64()].kind else { return .Undef }
+            let i = slot.to_u64()
+            match kind {
+                WK_TABLE => vm.num_array([vm.node.wasm.tables.items[i].ty.to_f64(), if vm.node.wasm.tables.items[i].addr64 { 1.0 } else { 0.0 }]),
+                WK_MEMORY => vm.num_array([if vm.node.wasm.memories.items[i].shared { 1.0 } else { 0.0 }, if vm.node.wasm.memories.items[i].addr64 { 1.0 } else { 0.0 }, if vm.node.wasm.memories.items[i].has_max { vm.node.wasm.memories.items[i].max.to_f64() } else { -1.0 }]),
+                WK_GLOBAL => vm.num_array([vm.node.wasm.globals.items[i].ty.to_f64(), if vm.node.wasm.globals.items[i].mutable { 1.0 } else { 0.0 }]),
+                WK_TAG => .Num(vm.node.wasm.types[vm.node.wasm.tags.items[i].ty.to_u64()].params.len().to_f64()),
+                _ => .Undef,
+            }
+        },
+        // wasmSuspending(function)
+        326 => .Obj(vm.wasm_handle(WK_SUSPENDING, 0, [a0])),
+        // wasmStart(function, arguments) and wasmResume(run, whether it went well, value): see wasm_outcome
+        327 => vm.wasm_promise(a0, a1)?,
+        328 => vm.wasm_resume(a0, a1 is .Bool(true), a2)?,
+        // wasmMemoryOver(SharedArrayBuffer, maximum, 64-bit addresses)
+        329 => vm.wasm_memory_over(a0, vm.wasm_size(base, argc, 1), a2 is .Bool(true)),
+        // wasmModuleOptions(module): as given to wasmCompile
+        330 => {
+            let m = vm.wasm_at(a0, WK_MODULE)
+            let names = vm.node.wasm.modules.items[m].builtins.constants.clone()
+            let constants = if vm.node.wasm.modules.items[m].builtins.has_constants { vm.str_value(std.bytes.to_str(names.view_of()) ?? "") } else { Value.Undef }
+            .Obj(vm.new_array([.Bool(vm.node.wasm.modules.items[m].builtins.js_string), constants]))
+        },
+        // isLockedBuffer(buffer): whether nothing may detach it
+        331 => .Bool(if a0 is .Obj(o) { vm.objs[o.to_u64()].class == CLASS_LOCKED_BUFFER } else { false }),
+        // wasmModuleSource(record, module): what `import source` of the record gives
+        332 => { vm.mods.recs[vm.wasm_size(base, argc, 0)].source = a1; .Undef },
+        // wasmModuleURL(module, url): where a module was loaded from, for stack traces
+        333 => {
+            let m = vm.wasm_at(a0, WK_MODULE)
+            if a1 is .Str(s) { let t = vm.str_to_utf8(s); vm.node.wasm.modules.items[m].url = t }
+            a0
+        },
+        334 => vm.wasi_call(base, argc),
+        _ => .Undef,
+    }
+}
+
+priv fn Vm.wasm_name_value(mut vm: Vm, m: u64, at: u64, len: u64) -> Value { let s = vm.node.wasm.modules.items[m].text(at, len); vm.str_value(s) }
+
+/// what: 0 imports (module, name, kind, ...), 1 exports (name, kind, ...), 2 the custom sections called `name`.
+priv fn Vm.wasm_module_info(mut vm: Vm, v: Value, what: i64, name: Value) -> Value {
+    let m = vm.wasm_at(v, WK_MODULE)
+    let out = vm.new_array([])
+    vm.handles.push(.Obj(out))
+    match what {
+        0 => {
+            for i in 0..vm.node.wasm.modules.items[m].imports.len() {
+                let x = vm.node.wasm.modules.items[m].imports[i]
+                if x.builtin != 0 { continue }
+                vm.array_push(out, vm.wasm_name_value(m, x.mod_at, x.mod_len))
+                vm.array_push(out, vm.wasm_name_value(m, x.name_at, x.name_len))
+                vm.array_push(out, vm.str_value(kind_name(x.kind)))
+            }
+        },
+        1 => {
+            for i in 0..vm.node.wasm.modules.items[m].exports.len() {
+                let x = vm.node.wasm.modules.items[m].exports[i]
+                vm.array_push(out, vm.wasm_name_value(m, x.name_at, x.name_len))
+                vm.array_push(out, vm.str_value(kind_name(x.kind)))
+            }
+        },
+        _ => {
+            let want = vm.bytes_arg(name)
+            for i in 0..vm.node.wasm.modules.items[m].customs.len() {
+                let x = vm.node.wasm.modules.items[m].customs[i]
+                if vm.node.wasm.modules.items[m].bytes.slice(x.name_at, x.name_at + x.name_len) != want { continue }
+                vm.array_push(out, vm.buffer_from(vm.node.wasm.modules.items[m].bytes.slice(x.at, x.at + x.len)))
+            }
+        },
+    }
+    .Obj(out)
+}
+
+/// The exported values of an instance, in the order of its module.
+priv fn Vm.wasm_exports(mut vm: Vm, v: Value) -> Value needs { Io } {
+    let i = vm.wasm_at(v, WK_INSTANCE)
+    let m = vm.node.wasm.instances.items[i].module.to_u64()
+    let out: Vec<Value> = []
+    for k in 0..vm.node.wasm.modules.items[m].exports.len() {
+        let x = vm.node.wasm.modules.items[m].exports[k]
+        let n = x.index.to_u64()
+        // the instance keeps every one of them
+        out.push(.Obj(match x.kind {
+            WK_FUNC => vm.wasm_func_object(vm.node.wasm.instances.items[i].funcs[n]),
+            WK_TABLE => vm.node.wasm.tables.items[vm.node.wasm.instances.items[i].tables[n].to_u64()].handle,
+            WK_MEMORY => vm.node.wasm.memories.items[vm.node.wasm.instances.items[i].memories[n].to_u64()].handle,
+            WK_GLOBAL => vm.node.wasm.globals.items[vm.node.wasm.instances.items[i].globals[n].to_u64()].handle,
+            _ => vm.node.wasm.tags.items[vm.node.wasm.instances.items[i].tags[n].to_u64()].handle,
+        }))
+    }
+    .Obj(vm.new_array(move out))
+}
