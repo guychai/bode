@@ -86,6 +86,9 @@ function parseMeta(src) {
   };
 }
 
+const MEM_LIMIT = process.env.BODE_TEST_MEM || 2000000000;
+const PRLIMIT = ["/usr/bin/prlimit", "/bin/prlimit"].find(p => fs.existsSync(p));
+
 const harnessCache = new Map();
 function harness(name) {
   if (!harnessCache.has(name)) harnessCache.set(name, fs.readFileSync(path.join(HARNESS, name), "utf8"));
@@ -94,7 +97,10 @@ function harness(name) {
 
 function runOne(bin, file, args, timeout) {
   return new Promise(resolve => {
-    const child = spawn(bin, [...args, file], { stdio: ["ignore", "pipe", "pipe"] });
+    // Cap each test's address space so a runaway test can't exhaust the machine's memory.
+    const cmd = PRLIMIT ? PRLIMIT : bin;
+    const argv = PRLIMIT ? [`--as=${MEM_LIMIT}`, bin, ...args, file] : [...args, file];
+    const child = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"] });
     let out = "", err = "", done = false;
     const timer = setTimeout(() => { if (!done) child.kill("SIGKILL"); }, timeout);
     child.stdout.on("data", d => { if (out.length < 65536) out += d; });
