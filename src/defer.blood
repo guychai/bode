@@ -1,0 +1,133 @@
+/// Library functions are compiled when they are first called.
+///
+/// Most functions of the embedded library never run in a given program. For a library module the
+/// compiler therefore only compiles the wrapper function; a function directly inside it gets a
+/// proto with its description but no code (`code_at` is NOT_COMPILED), and a note of the scopes it
+/// sees. `compile_deferred` does the rest at the first call. Programs are compiled in full at once,
+/// because they must hear of all their syntax errors before anything runs.
+namespace bode
+
+/// `FuncProto.code_at` of a function still to be compiled.
+pub const NOT_COMPILED: u32 = 4294967295
+
+@derive(Copy)
+priv struct Deferred { proto: u32, fnode: u32, scopes: u32 }
+
+pub struct DeferredFns {
+    fns: Vec<Deferred> = []
+    /// Scopes around the deferred functions; functions in the same place share an entry.
+    scopes: Vec<Vec<Scope>> = []
+    /// Kind of the wrapper function.
+    outer_kind: u8 = 0
+}
+
+/// A library module with functions still to be compiled.
+pub struct LibraryUnit { script: u32, compiler: Compiler }
+
+priv fn same_scopes(a: Vec<Scope>, b: Vec<Scope>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].bindings.len() != b[i].bindings.len() || a[i].has_env != b[i].has_env || a[i].dyn != b[i].dyn { return false }
+        for j in 0..a[i].bindings.len() {
+            if a[i].bindings[j].name != b[i].bindings[j].name || a[i].bindings[j].slot != b[i].bindings[j].slot { return false }
+        }
+    }
+    true
+}
+
+priv fn copy_scopes(from: Vec<Scope>) -> Vec<Scope> {
+    let out: Vec<Scope> = []
+    for s in from {
+        out.push(Scope {
+            bindings: s.bindings.clone(), has_env: s.has_env, env_size: s.env_size, is_func: s.is_func, fn_index: s.fn_index,
+            is_var: s.is_var, dyn: s.dyn,
+        })
+    }
+    out
+}
+
+/// Notes function `fi` for later if it is one directly inside a library module's wrapper.
+/// Returns the absolute index of its proto, or NONE when it must be compiled now.
+pub fn Compiler.defer_function(mut c: Compiler, fi: u32) -> u32 {
+    if !c.is_library || c.fns.len() != 2 { return NONE }
+    let idx = c.protos.len().to_u32()
+    let p = c.described_proto(fi, c.ast.funcs[fi.to_u64()].kind)
+    p.code_at = NOT_COMPILED
+    c.protos.push(move p)
+    let n = c.deferred.scopes.len()
+    if n == 0 || !same_scopes(c.deferred.scopes[n - 1], c.scopes) {
+        let scopes = copy_scopes(c.scopes)
+        c.deferred.scopes.push(move scopes)
+    }
+    c.deferred.outer_kind = c.fns[1].kind
+    c.deferred.fns.push(Deferred { proto: idx + c.proto_base, fnode: fi, scopes: (c.deferred.scopes.len() - 1).to_u32() })
+    idx + c.proto_base
+}
+
+/// Keeps a compiler whose functions are not all compiled.
+pub fn Vm.keep_compiler(mut vm: Vm, move c: Compiler) {
+    let script = c.script
+    vm.library.push(LibraryUnit { script, compiler: move c })
+}
+
+/// Compiles the library function `proto`, which was deferred.
+@inline(never)
+pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } {
+    let script = vm.protos[proto.to_u64()].script
+    let (unit, at) = vm.find_deferred(script, proto)
+    let c = std.mem.replace(mut vm.library[unit].compiler, empty_compiler())
+    let d = c.deferred.fns[at]
+    let scopes = copy_scopes(c.deferred.scopes[d.scopes.to_u64()])
+    c.scopes = move scopes
+    c.protos = []
+    c.proto_base = vm.protos.len().to_u32()
+    c.lang = vm.next_lang_tables()
+    c.is_library = false
+    c.fns = [outer_fn(FK_NORMAL, true), outer_fn(c.deferred.outer_kind, false)]
+    let r = try c.compile_function(d.fnode)
+    if r is .Err(e) { fail vm.throw_syntax("in the library: ${e.msg}") }
+    let first = vm.protos.len()
+    vm.add_compiled(mut c)
+    // the function itself takes the place kept for it; its own new place stays unused
+    let name = vm.protos[proto.to_u64()].name
+    let (start, end) = (vm.protos[proto.to_u64()].src_start, vm.protos[proto.to_u64()].src_end)
+    let p = std.mem.replace(mut vm.protos[first], placeholder_proto())
+    p.name = name
+    p.src_start = start
+    p.src_end = end
+    vm.protos[first].script = script
+    vm.protos[first].src_start = start
+    vm.protos[proto.to_u64()] = move p
+    vm.library[unit].compiler = move c
+}
+
+/// Place of a deferred function: module and position in its list, which is in order of protos.
+priv fn Vm.find_deferred(vm: Vm, script: u32, proto: u32) -> (u64, u64) {
+    let u: u64 = 0
+    while vm.library[u].script != script { u += 1 }
+    let lo: u64 = 0
+    let hi = vm.library[u].compiler.deferred.fns.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if vm.library[u].compiler.deferred.fns[mid].proto < proto { lo = mid + 1 } else { hi = mid }
+    }
+    (u, lo)
+}
+
+/// Holds the place of a compiler that is in use.
+priv fn empty_compiler() -> Compiler {
+    Compiler {
+        ast: Ast { nodes: [], lists: [], funcs: [], classes: [], pool: StrPool.new(), body: List {}, top: 0, is_module: false, src: [] },
+        atoms: [], protos: [], proto_base: 0, scopes: [], fns: [], script: 0, num_atoms: Map.new(), big_atoms: Map.new(),
+        lang: LangTables {}, annexb: Set.new(), names: NameTable {}, any_dyn: false, is_library: false, deferred: DeferredFns {},
+    }
+}
+
+/// Stands for a function around the one being compiled.
+priv fn outer_fn(kind: u8, is_script_top: bool) -> FnState {
+    FnState {
+        code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [],
+        pending_labels: [], fnode: 0, proto_idx: 0, strict: true, is_arrow: kind == FK_ARROW, kind, cur_pos: 0, is_script_top,
+        has_eval: false, cv: NONE,
+    }
+}

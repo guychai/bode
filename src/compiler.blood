@@ -115,11 +115,18 @@ pub struct Compiler {
     lang: LangTables
     /// Block function declarations that also assign a `var` binding (Annex B.3.2).
     annexb: Set<u32>
+    names: NameTable
+    /// Some scope so far had `dyn` set.
+    any_dyn: bool
+    /// Compiling a module of the embedded library, whose functions can wait (defer.blood).
+    is_library: bool
+    deferred: DeferredFns
 }
 
 /// Compiles a parsed script. Returns the index of the top-level proto in `vm.protos`.
 pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 fails { SyntaxError } {
     let c = new_compiler(mut vm, move ast, script)
+    c.is_library = vm.scripts[script.to_u64()].library
     vm.note_script_referrer(script)
     let top = c.compile_top()?
     vm.finish_compiler(move c, top)
@@ -128,15 +135,23 @@ pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 fails { Syn
 /// Moves the compiled protos and side tables into the VM; returns the absolute index of `top`.
 pub fn Vm.finish_compiler(mut vm: Vm, move c: Compiler, top: u32) -> u32 {
     let base = c.proto_base
-    let Compiler { protos, lang, .. } = move c
+    vm.add_compiled(mut c)
+    if c.is_library { vm.keep_compiler(move c) }
+    top + base
+}
+
+/// Moves what was compiled since `proto_base` was set into the VM.
+pub fn Vm.add_compiled(mut vm: Vm, mut c: Compiler) {
+    let protos = std.mem.take(mut c.protos)
     for p in move protos {
-        let code = std.mem.take(mut p.code)
-        p.args_in_place = args_in_place(code)
-        p.code_at = vm.add_code(code)
+        if p.code_at != NOT_COMPILED {
+            let code = std.mem.take(mut p.code)
+            p.args_in_place = args_in_place(code)
+            p.code_at = vm.add_code(code)
+        }
         vm.protos.push(p)
     }
-    vm.add_lang_tables(move lang)
-    top + base
+    vm.add_lang_tables(std.mem.replace(mut c.lang, LangTables {}))
 }
 
 /// Compiler state for `ast`, with its string pool interned into `vm`.
@@ -144,8 +159,7 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
     let atoms: Vec<u32> = []
     let n = ast.pool.items.len()
     for i in 0..n {
-        let u = ast.pool.items[i].clone()
-        atoms.push(vm.intern(move u))
+        atoms.push(vm.intern(ast.pool.items[i]))
     }
     let num_atoms: Map<u64, u32> = Map.new()
     let big_atoms: Map<u32, u32> = Map.new()
@@ -168,7 +182,8 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
     let base = vm.protos.len().to_u32()
     Compiler {
         ast, atoms, protos: [], proto_base: base, scopes: [], fns: [], script, num_atoms, big_atoms,
-        lang: vm.next_lang_tables(), annexb: Set.new(),
+        lang: vm.next_lang_tables(), annexb: Set.new(), names: NameTable {}, any_dyn: false,
+        is_library: false, deferred: DeferredFns {},
     }
 }
 
@@ -277,29 +292,6 @@ pub fn Compiler.push_list(c: Compiler, l: List, mut out: Vec<u32>) {
     for i in 0..l.len { out.push(c.item(l, i)) }
 }
 
-/// Collects identifier names (atoms) referenced anywhere inside the subtree, including nested
-/// function bodies. Marks `eval` use.
-pub fn Compiler.collect_all_names(c: Compiler, root: u32, mut out: Set<u32>) {
-    let work: Vec<u32> = [root]
-    while work.len() > 0 {
-        let n = work.pop() ?? NONE
-        if n == NONE { continue }
-        match c.node(n) {
-            .Ident(id) => { let _ = out.insert(c.atom(id)) },
-            .Func(fi) | .FuncDecl(fi) => c.push_func_nodes(fi, mut work),
-            .Class(ci) | .ClassDecl(ci) => c.push_class_nodes(ci, mut work),
-            .This => { let _ = out.insert(A_EMPTY); c.class_names(n, mut out) },
-            .Super | .PrivateName(_) | .PrivateMember { .. } => { c.class_names(n, mut out); c.children(n, mut work) },
-            .Call { .. } => {
-                // a direct eval may reference anything (NONE)
-                if c.is_eval_call(n) { let _ = out.insert(NONE) }
-                c.children(n, mut work)
-            },
-            _ => c.children(n, mut work),
-        }
-    }
-}
-
 pub fn Compiler.push_func_nodes(c: Compiler, fi: u32, mut work: Vec<u32>) {
     let f = c.ast.funcs[fi.to_u64()]
     c.push_list(f.params, mut work)
@@ -312,27 +304,6 @@ pub fn Compiler.push_class_nodes(c: Compiler, ci: u32, mut work: Vec<u32>) {
     work.push(k.superclass)
     c.push_list(k.members, mut work)
     if k.ctor != NONE { c.push_func_nodes(k.ctor, mut work) }
-}
-
-/// Names referenced inside functions nested in the given function (its captured candidates).
-pub fn Compiler.captured_names(c: Compiler, fi: u32) -> Set<u32> {
-    let out: Set<u32> = Set.new()
-    let work: Vec<u32> = []
-    c.push_func_nodes(fi, mut work)
-    while work.len() > 0 {
-        let n = work.pop() ?? NONE
-        if n == NONE { continue }
-        match c.node(n) {
-            .Func(nfi) | .FuncDecl(nfi) => c.collect_all_names(n, mut out),
-            .Class(_) | .ClassDecl(_) => c.collect_all_names(n, mut out),
-            .Call { .. } => {
-                if c.is_eval_call(n) { let _ = out.insert(NONE) }
-                c.children(n, mut work)
-            },
-            _ => c.children(n, mut work),
-        }
-    }
-    out
 }
 
 /// VarDeclaredNames of a statement list (hoisted `var` and, at function level, function
@@ -440,8 +411,8 @@ pub fn needs_tdz(kind: u8) -> bool { kind == BK_LET || kind == BK_CONST || kind 
 
 /// Like emit_get_name, ignoring dynamic scopes in between.
 pub fn Compiler.emit_get_name_static(mut c: Compiler, name: u32, for_typeof: bool) {
-    if c.emit_get_import(name) { return }
     match c.resolve(name) {
+        .Env { slot, kind: BK_IMPORT, .. } => { let _ = c.emit(Op.GetImport { cell: slot, name }) },
         .Local { slot, kind } => {
             if needs_tdz(kind) { let _ = c.emit(Op.GetLocalChecked { slot, name }) } else { let _ = c.emit(Op.GetLocal(slot)) }
         },
@@ -458,9 +429,9 @@ pub fn Compiler.emit_get_name_static(mut c: Compiler, name: u32, for_typeof: boo
 
 /// Like emit_set_name, ignoring dynamic scopes in between.
 pub fn Compiler.emit_set_name_static(mut c: Compiler, name: u32) {
-    if c.import_cell(name) != NONE { let _ = c.emit(Op.ThrowConst(name)); return }
     let strict = c.fns[c.f()].strict
     match c.resolve(name) {
+        .Env { kind: BK_IMPORT, .. } => { let _ = c.emit(Op.ThrowConst(name)) },
         .Local { slot, kind } => {
             if kind == BK_CONST || kind == BK_CLASS_INNER {
                 let _ = c.emit(Op.GetLocalChecked { slot, name })
@@ -692,6 +663,19 @@ pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) 
     let st = c.fns.pop() ?? FnState { code: [], pos: [], nlocals: 0, scope_base: 0, captured: Set.new(), ctl: [], finallies: [], patches: [], labels: [], pending_labels: [], fnode: 0, proto_idx: 0, strict: false, is_arrow: false, kind: 0, cur_pos: 0, is_script_top: false, has_eval: false, cv: NONE }
     let env_size = if st.scope_base < c.scopes.len() { c.scopes[st.scope_base].env_size } else { 0 }
     c.scopes.truncate(st.scope_base)
+    let FnState { code, pos, nlocals, strict, kind, .. } = move st
+    let p = c.described_proto(fnode, kind)
+    p.code = code
+    p.pos = pos
+    p.nlocals = nlocals
+    p.strict = strict
+    p.has_env = has_env
+    p.env_size = env_size
+    c.protos[idx.to_u64()] = p
+}
+
+/// What can be said of a function without compiling it.
+pub fn Compiler.described_proto(c: Compiler, fnode: u32, kind: u8) -> FuncProto {
     let f = c.ast.funcs[fnode.to_u64()]
     let length: u32 = 0
     for i in 0..f.params.len {
@@ -702,10 +686,9 @@ pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) 
         }
     }
     let name = if f.name == NONE { A_EMPTY } else { c.atom(f.name) }
-    let FnState { code, pos, nlocals, strict, kind, .. } = move st
-    c.protos[idx.to_u64()] = FuncProto {
-        code, code_at: 0, pos, name, length, nparams: f.params.len, nlocals, args_in_place: 0, strict, kind,
-        is_async: f.is_async, is_generator: f.is_generator, has_env, env_size,
+    FuncProto {
+        code: [], code_at: 0, pos: [], name, length, nparams: f.params.len, nlocals: 0, args_in_place: 0, strict: f.strict, kind,
+        is_async: f.is_async, is_generator: f.is_generator, has_env: false, env_size: 0,
         uses_arguments: f.uses_arguments, script: c.script, src_start: f.start, src_end: f.end,
         is_class_ctor: kind == FK_CTOR || kind == FK_DERIVED_CTOR, derived: kind == FK_DERIVED_CTOR,
         simple_params: f.simple_params,
@@ -714,6 +697,8 @@ pub fn Compiler.finish_fn(mut c: Compiler, fnode: u32, idx: u32, has_env: bool) 
 
 /// Compiles function `fi`; returns its absolute proto index (vm.protos index).
 pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { SyntaxError } {
+    let later = c.defer_function(fi)
+    if later != NONE { return later }
     let idx = c.protos.len().to_u32()
     c.protos.push(placeholder_proto())
     c.new_fn(fi, idx)
@@ -742,7 +727,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     let param_names: Vec<u32> = []
     for i in 0..f.params.len { c.pattern_names(c.item(f.params, i), mut param_names) }
     let args_atom = c.atom(KW_ARGUMENTS)
-    let has_args_binding = f.kind != FK_ARROW && f.kind != FK_CLASS_FIELD_INIT && !param_names.contains(args_atom) && c.func_references(fi, args_atom)
+    let has_args_binding = f.kind != FK_ARROW && f.kind != FK_CLASS_FIELD_INIT && !param_names.contains(args_atom) && c.uses_arguments(fi)
     if has_args_binding && !pexpr {
         // a function or lexical declaration named arguments also shadows
         let own: Vec<u32> = []
@@ -885,27 +870,6 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
     c.ast.funcs[fi.to_u64()].uses_arguments = has_args_binding
     c.finish_fn(fi, idx, has_env)
     idx + c.proto_base
-}
-
-/// The function's own code (params/body, and nested arrow functions) references `name`.
-priv fn Compiler.func_references(c: Compiler, fi: u32, name: u32) -> bool {
-    let work: Vec<u32> = []
-    c.push_func_nodes(fi, mut work)
-    while work.len() > 0 {
-        let n = work.pop() ?? NONE
-        if n == NONE { continue }
-        match c.node(n) {
-            .Ident(id) => { if c.atom(id) == name { return true } },
-            .Call { .. } => { if c.is_eval_call(n) { return true }; c.children(n, mut work) },
-            .Func(nfi) => {
-                // arrows see the enclosing arguments; other functions have their own
-                if c.ast.funcs[nfi.to_u64()].kind == FK_ARROW { c.push_func_nodes(nfi, mut work) }
-            },
-            .FuncDecl(_) | .Class(_) | .ClassDecl(_) => {},
-            _ => c.children(n, mut work),
-        }
-    }
-    false
 }
 
 // ---------------------------------------------------------------- statements
