@@ -1,0 +1,328 @@
+/// Sharing between threads. A worker thread is a process of its own (docs/ARCHITECTURE.md,
+/// "Workers"), so what threads share goes through the kernel: descriptors travel over sockets
+/// (SCM_RIGHTS), and a SharedArrayBuffer's bytes live in memory that both processes map.
+namespace bode
+
+/// A buffer slot whose memory other processes map. `cap` is the capacity its Vec was made with,
+/// `lock` the address of the mutex that serializes Atomics operations on it.
+@derive(Copy)
+pub struct SharedSlot { slot: u32, fd: i32, cap: u64, base: u64, lock: u64 }
+
+priv const PAGE: u64 = 4096
+/// Bytes kept past a shared buffer's contents: alignment and a pthread_mutex_t.
+priv const LOCK_ROOM: u64 = 128
+
+pub fn Vm.shared_slot(vm: Vm, slot: u32) -> Option<SharedSlot> {
+    for s in vm.bufs.shared { if s.slot == slot { return .Some(s) } }
+    .None
+}
+
+/// A buffer that is a mapping of its own, and the mapping's size. glibc gives a large block whole
+/// pages, with 16 bytes of header in front, so other memory can be mapped over the block (header
+/// included) without touching anything else; `free` then unmaps it as usual. It prefers free
+/// space it already has, though, so blocks from there are held until none is left.
+priv fn own_pages(cap: u64) -> (Vec<u8>, u64, u64) needs { Libc } {
+    let probe = new_memory()
+    let head: Vec<u8> = Vec.filled(16, 0u8)
+    let held: Vec<Vec<u8>> = []
+    let _ = Libc.mallopt(-3, 4096)
+    let out: Vec<u8> = []
+    let base: u64 = 0
+    let total: u64 = 0
+    while held.len() < 200000 && probe >= 0 {
+        let v: Vec<u8> = Vec.with_capacity(cap)
+        v.push(0u8)
+        let at = Libc.address_of(mut v, 0, 0)
+        v.truncate(0)
+        if at % PAGE == 16 {
+            let _ = try Libc.pwrite_at(probe, at - 16, 16, 0)
+            let _ = sys_read(probe, mut head, 0)
+            let size = word_at(head.view_of(), 8)
+            // IS_MMAPPED
+            if size & 2 != 0 && size & ~7 >= cap + 16 { out = v; base = at - 16; total = size & ~7; break }
+        }
+        held.push(v)
+    }
+    let _ = Libc.mallopt(-3, 131072)
+    let _ = try Libc.close(probe)
+    (out, base, total)
+}
+
+/// A descriptor of new, empty shared memory.
+priv fn new_memory() -> i32 needs { Libc } {
+    let name: Vec<u8> = [98, 111, 100, 101, 0]
+    let fd = errno_of(try Libc.memfd_create(Libc.address_of(mut name, 0, 0), 1)).to_i32()
+    keep(name)
+    fd
+}
+
+/// Blood frees a value after its last use; calling this after a system call that was given the
+/// address of `v` keeps it alive until then.
+@inline(never)
+priv fn keep(v: Vec<u8>) { let _ = v.len() }
+
+priv fn word_at(b: [u8], at: u64) -> u64 {
+    let r: u64 = 0
+    for i in 0..8 { r = r | (b[at + i].to_u64() << (i * 8).to_u32()) }
+    r
+}
+
+priv fn put_word(mut b: Vec<u8>, w: u64) {
+    let x = w
+    for _ in 0..8 { b.push((x & 0xFF).to_u8()); x = x >> 8 }
+}
+
+/// Makes a SharedArrayBuffer's memory available to other processes: [fd, capacity].
+priv fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
+    let .Some(b) = vm.buffer_info(v) else { return .Undef }
+    if vm.shared_slot(b.slot) is .Some(s) { return .Obj(vm.new_array([.Num(s.fd.to_f64()), .Num(s.cap.to_f64())])) }
+    let cap = std.num.max(b.max_len, 8192) + LOCK_ROOM
+    let (bytes, base, total) = own_pages(cap)
+    if base == 0 { fail vm.throw_range("Array buffer allocation failed") }
+    let old = std.mem.replace(mut vm.bufs.data[b.slot.to_u64()], [])
+    bytes.append_copy(old)
+    let fd = new_memory()
+    let ok = fd >= 0 && (try Libc.pwrite_at(fd, base, total, 0)) is .Ok(_)
+    let lock = (base + 16 + std.num.max(b.max_len, 8192) + 63) & ~63
+    if ok { ok = Libc.mmap_at(base, total, 3, 0x11, fd, 0) == base }
+    vm.bufs.data[b.slot.to_u64()] = bytes
+    if !ok { fail vm.throw_range("Array buffer allocation failed") }
+    // a mutex that works across processes and survives the death of its holder
+    let attr: Vec<u8> = Vec.filled(16, 0u8)
+    let _ = Libc.mutexattr_init(mut attr)
+    let _ = Libc.mutexattr_setpshared(mut attr, 1)
+    let _ = Libc.mutexattr_setrobust(mut attr, 1)
+    let _ = Libc.mutex_init(lock, mut attr)
+    vm.bufs.shared.push(SharedSlot { slot: b.slot, fd, cap, base: base + 16, lock })
+    .Obj(vm.new_array([.Num(fd.to_f64()), .Num(cap.to_f64())]))
+}
+
+/// The other end of share_buffer: a SharedArrayBuffer over memory received as a descriptor.
+priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, growable: bool) -> Value needs { Io } fails { Throw } {
+    let (bytes, base, size) = own_pages(cap)
+    let head: Vec<u8> = Vec.filled(16, 0u8)
+    let _ = sys_read(fd, mut head, 0)
+    let total = word_at(head.view_of(), 8) & ~7
+    if base == 0 || len > max_len || max_len + LOCK_ROOM > cap { fail vm.throw_range("Array buffer allocation failed") }
+    // sets the length only: the memory mapped below brings the contents
+    bytes.resize_u8(len, 0u8)
+    // the new block must have the same shape as the one the memory came from
+    if size != total || Libc.mmap_at(base, total, 3, 0x11, fd, 0) != base { fail vm.throw_range("Array buffer allocation failed") }
+    let slot = vm.buf_new(move bytes)
+    let lock = (base + 16 + std.num.max(max_len, 8192) + 63) & ~63
+    vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock })
+    let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
+    .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable: growable }, p, CLASS_SHARED_BUFFER))
+}
+
+/// Another SharedArrayBuffer object over the same bytes, for messages that stay in this process.
+priv fn Vm.alias_shared(mut vm: Vm, v: Value) -> Value {
+    let .Some(b) = vm.buffer_info(v) else { return .Undef }
+    vm.bufs.aliases.push(b.slot)
+    let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
+    .Obj(vm.alloc(Kind.ArrayBuffer { slot: b.slot, detached: false, max_len: b.max_len, resizable: b.resizable }, p, CLASS_SHARED_BUFFER))
+}
+
+/// Drops one user of a slot; true when it was the last.
+pub fn Vm.slot_unused(mut vm: Vm, slot: u32) -> bool {
+    for i in 0..vm.bufs.aliases.len() {
+        if vm.bufs.aliases[i] == slot { let _ = try vm.bufs.aliases.swap_remove(i); return false }
+    }
+    for i in 0..vm.bufs.shared.len() {
+        if vm.bufs.shared[i].slot == slot {
+            vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next sys_share
+            let _ = try vm.bufs.shared.swap_remove(i)
+            return true
+        }
+    }
+    true
+}
+
+/// Enters the critical section of a buffer shared with other processes; 0 when there is none.
+pub fn Vm.lock_slot(vm: Vm, slot: u32) -> u64 needs { Libc } {
+    if vm.bufs.shared.len() == 0 { return 0 }
+    let .Some(s) = vm.shared_slot(slot) else { return 0 }
+    // 130 is EOWNERDEAD: a thread was terminated while it held the lock
+    if Libc.mutex_lock(s.lock) == 130 { let _ = Libc.mutex_consistent(s.lock) }
+    s.lock
+}
+
+pub fn unlock_slot(lock: u64) needs { Libc } { if lock != 0 { let _ = Libc.mutex_unlock(lock) } }
+
+/// Sleeps until the word at `at` is woken, no longer holds `low`, or `ms` run out: 0, or a negated errno.
+pub fn futex_wait(addr: u64, low: u32, ms: f64) -> i64 needs { Libc } {
+    if ms == std.f64.INFINITY { return errno_of64(try Libc.futex(202, addr, 0, low.to_u64(), 0, 0, 0)) }
+    let spec: Vec<u8> = []
+    put_word(mut spec, std.f64.trunc(ms / 1000.0).to_u64())
+    put_word(mut spec, ((ms - std.f64.trunc(ms / 1000.0) * 1000.0) * 1000000.0).to_u64())
+    let r = errno_of64(try Libc.futex(202, addr, 0, low.to_u64(), Libc.address_of(mut spec, 0, 0), 0, 0))
+    keep(spec)
+    r
+}
+
+pub fn futex_wake(addr: u64, count: f64) -> i64 needs { Libc } {
+    errno_of64(try Libc.futex(202, addr, 1, std.f64.min(count, 2147483647.0).to_u64(), 0, 0, 0))
+}
+
+/// Writes bytes and descriptors to a socket: the count written, or a negated errno.
+priv fn send_fds(fd: i32, addr: u64, len: u64, fds: [i32]) -> i64 needs { Libc } {
+    let iov: Vec<u8> = []
+    put_word(mut iov, addr)
+    put_word(mut iov, len)
+    let control: Vec<u8> = []
+    if fds.len() > 0 {
+        put_word(mut control, 16 + fds.len() * 4)
+        put_word(mut control, 1 | (1u64 << 32))
+        for f in fds { let x = f.to_u32(); for _ in 0..4 { control.push((x & 0xFF).to_u8()); x = x >> 8 } }
+        while control.len() % 8 != 0 { control.push(0) }
+    }
+    let msg = message_header(mut iov, mut control, fds.len() > 0)
+    let r = errno_of64(try Libc.sendmsg(fd, mut msg, 0x4040))
+    keep(iov)
+    keep(control)
+    r
+}
+
+priv fn message_header(mut iov: Vec<u8>, mut control: Vec<u8>, has_control: bool) -> Vec<u8> needs { Libc } {
+    let msg: Vec<u8> = []
+    put_word(mut msg, 0)
+    put_word(mut msg, 0)
+    put_word(mut msg, Libc.address_of(mut iov, 0, 0))
+    put_word(mut msg, 1)
+    put_word(mut msg, if has_control { Libc.address_of(mut control, 0, 0) } else { 0 })
+    put_word(mut msg, if has_control { control.len() } else { 0 })
+    put_word(mut msg, 0)
+    msg
+}
+
+priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Value needs { Io } {
+    let s = slot.to_u64()
+    let bytes = std.mem.replace(mut vm.bufs.data[s], [])
+    let iov: Vec<u8> = []
+    put_word(mut iov, Libc.address_of(mut bytes, 0, 0) + off)
+    put_word(mut iov, len)
+    let control: Vec<u8> = Vec.filled(1040, 0u8)
+    let msg = message_header(mut iov, mut control, true)
+    // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
+    let r = errno_of64(try Libc.recvmsg(fd, mut msg, 0x40000040))
+    keep(iov)
+    vm.bufs.data[s] = bytes
+    let out: Vec<Value> = [.Num(r.to_f64())]
+    if r >= 0 {
+        let used = word_at(msg.view_of(), 40)
+        let at: u64 = 0
+        while at + 16 <= used {
+            let size = word_at(control.view_of(), at)
+            if size < 16 { break }
+            let p = at + 16
+            while p + 4 <= at + size { out.push(.Num((word_at(control.view_of(), p) & 0xFFFFFFFF).to_f64())); p += 4 }
+            at = (at + size + 7) & ~7
+        }
+    }
+    .Obj(vm.new_array(move out))
+}
+
+/// Objects with `proto` on their prototype chain.
+priv fn Vm.objects_under(mut vm: Vm, proto: u32) -> Value {
+    vm.gc()
+    let out: Vec<Value> = []
+    for i in 0..vm.objs.len() {
+        if vm.objs[i].kind is .Free { continue }
+        let p = vm.objs[i].proto
+        let left: u32 = 10000
+        while p is .Obj(x) && left > 0 {
+            if x == proto { out.push(.Obj(i.to_u32())); break }
+            p = vm.objs[x.to_u64()].proto
+            left -= 1
+        }
+    }
+    .Obj(vm.new_array(move out))
+}
+
+pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    while vm.bufs.stale.len() > 0 { let _ = try Libc.close(vm.bufs.stale.pop() ?? -1) }
+    match k {
+        // isOneByte(string)
+        180 => {
+            let .Str(s) = a0 else { return .Bool(false) }
+            for u in vm.units(s) { if u > 255 { return .Bool(false) } }
+            .Bool(true)
+        },
+        // tracksLength(view)
+        181 => {
+            let .Obj(o) = a0 else { return .Bool(false) }
+            match vm.objs[o.to_u64()].kind { .TypedArray { tracks, .. } => .Bool(tracks), .DataView { tracks, .. } => .Bool(tracks), _ => .Bool(false) }
+        },
+        // heapStats(): [bytes used, buffer bytes, realms, allocations since the last collection]
+        182 => {
+            let bytes: u64 = 0
+            for b in vm.bufs.data { bytes += b.len() }
+            let live: f64 = 0.0
+            for r in vm.realms { let _ = r; live += 1.0 }
+            let used = vm.heap_used().to_f64()
+            vm.num_array([used, bytes.to_f64(), live, vm.allocs.to_f64()])
+        },
+        183 => vm.share_buffer(a0)?,
+        // attachShared(fd, capacity, length, maxLength, growable)
+        184 => vm.attach_shared(vm.int_arg(base, argc, 0).to_i32(), vm.int_arg(base, argc, 1).to_u64(), vm.int_arg(base, argc, 2).to_u64(),
+                               vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4) != 0)?,
+        185 => vm.alias_shared(a0),
+        // sendmsg(fd, view, offset, fds...)
+        186 => {
+            let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
+            let from = std.num.min(vm.int_arg(base, argc, 2).to_u64(), len)
+            let fds: Vec<i32> = []
+            for i in 3..std.num.max(argc, 3) { fds.push(vm.int_arg(base, argc, i).to_i32()) }
+            let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
+            let r = send_fds(vm.int_arg(base, argc, 0).to_i32(), Libc.address_of(mut bytes, 0, 0) + off + from, len - from, fds.view_of())
+            vm.bufs.data[slot.to_u64()] = bytes
+            vm.num(r)
+        },
+        // recvmsg(fd, view): [length, fds...]
+        187 => {
+            let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
+            vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
+        },
+        // sealBytes(view): a descriptor of new memory that holds the bytes
+        189 => {
+            let bytes = vm.bytes_arg(a0)
+            let fd = new_memory().to_i64()
+            if fd < 0 { return vm.num(fd) }
+            let at: u64 = 0
+            while at < bytes.len() {
+                let n = sys_write(fd.to_i32(), bytes.view_of()[at..], at.to_i64())
+                if n <= 0 { let _ = try Libc.close(fd.to_i32()); return vm.num(n) }
+                at += n.to_u64()
+            }
+            vm.num(fd)
+        },
+        // dieWithParent(): prctl(PR_SET_PDEATHSIG, SIGKILL)
+        190 => { let _ = try Libc.futex(157, 1, 9, 0, 0, 0, 0); .Undef },
+        191 => { let _ = Libc.signal(vm.int_arg(base, argc, 0).to_i32(), 1); .Undef },
+        // setHeapLimit(bytes, isThread)
+        192 => { vm.heap_limit = vm.int_arg(base, argc, 0).to_u64(); vm.node.thread = vm.to_boolean(a1); .Undef },
+        // ownNonIndex(array or typed array, hidden too): its keys other than indexes; undefined for other objects
+        193 => {
+            let .Obj(o) = a0 else { return .Undef }
+            let oi = o.to_u64()
+            let hidden = vm.to_boolean(a1)
+            let out: Vec<Value> = []
+            match vm.objs[oi].kind {
+                .Array { .. } => { if hidden { out.push(vm.str_value("length")) } },
+                .TypedArray { .. } => {},
+                _ => return .Undef,
+            }
+            let syms: Vec<Value> = []
+            for p in vm.objs[oi].props {
+                if !hidden && p.flags & F_ENUMERABLE == 0 { continue }
+                match p.key { .Atom(a) => out.push(.Str(a)), .Sym(s) => syms.push(.Sym(s)), _ => {} }
+            }
+            for s in syms { out.push(s) }
+            .Obj(vm.new_array(move out))
+        },
+        188 => { let .Obj(o) = a0 else { return .Undef }; vm.objects_under(o) },
+        _ => fail vm.throw_type("unknown Node binding $k"),
+    }
+}
