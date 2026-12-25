@@ -89,13 +89,20 @@ pub fn Compiler.class_fn_prologue(mut c: Compiler, kind: u8) {
     }
 }
 
-/// Before a `return` in a derived constructor: [r] -> [result object].
+/// Before the final `Return` of a derived constructor (all block envs already popped):
+/// [r] -> [result object].
 pub fn Compiler.class_before_return(mut c: Compiler) {
     let fi = c.f()
-    if c.fns[fi].kind == FK_DERIVED_CTOR {
-        let t = c.this_atom()
-        c.emit_load_raw(t)
-        let _ = c.emit(Op.DerivedRet)
+    if c.fns[fi].kind != FK_DERIVED_CTOR { return }
+    let t = c.this_atom()
+    let si = c.fns[fi].scope_base
+    if si >= c.scopes.len() { return }
+    for b in c.scopes[si].bindings {
+        if b.name == t {
+            if b.is_env { let _ = c.emit(Op.GetEnv { hops: 0, slot: b.slot }) } else { let _ = c.emit(Op.GetLocal(b.slot)) }
+            let _ = c.emit(Op.DerivedRet)
+            return
+        }
     }
 }
 
@@ -118,18 +125,50 @@ priv fn Compiler.check_super_prop(c: Compiler, n: u32) fails { SyntaxError } {
 
 pub fn Compiler.is_super(c: Compiler, n: u32) -> bool { c.node(n) is .Super }
 
-/// For `super.x` / `super[e]` (node `m`): pushes [this key].
-pub fn Compiler.compile_super_ref(mut c: Compiler, m: u32) fails { SyntaxError } {
+/// For `super.x` / `super[e]` (node `m`): pushes [this base key] (`dup_this`: [this this base key]).
+/// The key of `super[e]` is not yet converted (GetSuperBase precedes ToPropertyKey).
+pub fn Compiler.compile_super_ref(mut c: Compiler, m: u32, dup_this: bool) fails { SyntaxError } {
     c.check_super_prop(m)?
     c.compile_this()
+    if dup_this { let _ = c.emit(Op.Dup) }
     match c.node(m) {
-        .Member { name, .. } => { let _ = c.emit(Op.Str(c.atom(name))) },
+        .Member { name, .. } => {
+            let _ = c.emit(Op.LoadSuperBase)
+            let _ = c.emit(Op.Str(c.atom(name)))
+        },
         .Index { prop, .. } => {
             c.compile_expr(prop)?
-            let _ = c.emit(Op.ToPropertyKey)
+            let _ = c.emit(Op.LoadSuperBase)
+            let _ = c.emit(Op.Swap)
         },
         _ => fail c.err(m, "invalid super reference"),
     }
+}
+
+/// Pushes a super/private reference: [this base key] (width 3, key converted) or [o sym] (width 2).
+priv fn Compiler.compile_ref(mut c: Compiler, t: u32) -> u32 fails { SyntaxError } {
+    if c.node(t) is .PrivateMember { obj, name, .. } {
+        c.compile_expr(obj)?
+        c.emit_private(name, t)?
+        return 2
+    }
+    c.compile_super_ref(t, false)?
+    let _ = c.emit(Op.ToPropertyKey)
+    3
+}
+
+priv fn Compiler.emit_dup_ref(mut c: Compiler, w: u32) {
+    if w == 2 { let _ = c.emit(Op.Dup2) } else {
+        let _ = c.emit(Op.Pick(2))
+        let _ = c.emit(Op.Pick(2))
+        let _ = c.emit(Op.Pick(2))
+    }
+}
+
+/// [ref v] -> [v]
+priv fn Compiler.emit_drop_ref_under(mut c: Compiler, w: u32) {
+    if w == 2 { let _ = c.emit(Op.Rot3) } else { let _ = c.emit(Op.Rot4) }
+    for _ in 0..w { let _ = c.emit(Op.Pop) }
 }
 
 /// Member/Index with `super` as object: is it one?
@@ -181,10 +220,8 @@ pub fn Compiler.compile_class_callee(mut c: Compiler, cn: u32) -> bool fails { S
     match c.node(cn) {
         .Member { obj, .. } | .Index { obj, .. } => {
             if !c.is_super(obj) { return false }
-            c.compile_super_ref(cn)?
-            // [this key] -> [f this]
-            let _ = c.emit(Op.Over)
-            let _ = c.emit(Op.Swap)
+            c.compile_super_ref(cn, true)?
+            // [this this base key] -> [f this]
             let _ = c.emit(Op.GetSuper)
             let _ = c.emit(Op.Swap)
             true
@@ -205,42 +242,33 @@ pub fn Compiler.compile_class_callee(mut c: Compiler, cn: u32) -> bool fails { S
 pub fn Compiler.compile_class_assign(mut c: Compiler, op: u8, t: u32, value: u32) -> bool fails { SyntaxError } {
     let is_priv = c.node(t) is .PrivateMember { .. }
     if !is_priv && !c.is_super_member(t) { return false }
-    // push [base key]
-    if is_priv {
-        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
-        c.compile_expr(obj)?
-        c.emit_private(name, t)?
-    } else {
-        c.compile_super_ref(t)?
-    }
     let get = if is_priv { Op.PrivateGet } else { Op.GetSuper }
     let set = if is_priv { Op.PrivateSet } else { Op.SetSuper }
     if op == P_ASSIGN {
+        if is_priv {
+            let _ = c.compile_ref(t)?
+        } else {
+            c.compile_super_ref(t, false)?
+        }
         c.compile_expr(value)?
         let _ = c.emit(set)
         return true
     }
-    let _ = c.emit(Op.Dup2)
+    let w = c.compile_ref(t)?
+    c.emit_dup_ref(w)
     let _ = c.emit(get)
     let logical = op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN
     if logical {
-        // [b k v]
-        let _ = c.emit(Op.Dup)
-        let j = if op == P_AND_ASSIGN { c.emit(Op.JmpIfFalse(0)) }
-            else if op == P_OR_ASSIGN { c.emit(Op.JmpIfTrue(0)) }
+        // [ref v]
+        let j = if op == P_AND_ASSIGN { c.emit(Op.JmpIfFalseKeep(0)) }
+            else if op == P_OR_ASSIGN { c.emit(Op.JmpIfTrueKeep(0)) }
             else { c.emit(Op.JmpIfNotNullishKeep(0)) }
-        let skip_keep = op == P_NULLISH_ASSIGN
-        if skip_keep { let _ = c.emit(Op.Pop) }
-        let _ = c.emit(Op.Pop)
+        // fallthrough: v popped -> [ref]
         c.compile_expr(value)?
         let _ = c.emit(set)
         let jend = c.emit(Op.Jmp(0))
         c.patch_here(j)
-        if skip_keep { let _ = c.emit(Op.Pop) }
-        // [b k v] -> [v]
-        let _ = c.emit(Op.Rot3)
-        let _ = c.emit(Op.Pop)
-        let _ = c.emit(Op.Pop)
+        c.emit_drop_ref_under(w)
         c.patch_here(jend)
     } else {
         c.compile_expr(value)?
@@ -254,17 +282,11 @@ pub fn Compiler.compile_class_assign(mut c: Compiler, op: u8, t: u32, value: u32
 pub fn Compiler.compile_class_update(mut c: Compiler, op: u8, prefix: bool, t: u32) -> bool fails { SyntaxError } {
     let is_priv = c.node(t) is .PrivateMember { .. }
     if !is_priv && !c.is_super_member(t) { return false }
-    if is_priv {
-        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
-        c.compile_expr(obj)?
-        c.emit_private(name, t)?
-    } else {
-        c.compile_super_ref(t)?
-    }
     let get = if is_priv { Op.PrivateGet } else { Op.GetSuper }
     let set = if is_priv { Op.PrivateSet } else { Op.SetSuper }
     let step = if op == P_INC { Op.Inc } else { Op.Dec }
-    let _ = c.emit(Op.Dup2)
+    let w = c.compile_ref(t)?
+    c.emit_dup_ref(w)
     let _ = c.emit(get)
     let _ = c.emit(Op.ToNumeric)
     if prefix {
@@ -272,7 +294,7 @@ pub fn Compiler.compile_class_update(mut c: Compiler, op: u8, prefix: bool, t: u
         let _ = c.emit(set)
     } else {
         let _ = c.emit(Op.Dup)
-        let _ = c.emit(Op.Rot4)
+        if w == 2 { let _ = c.emit(Op.Rot4) } else { let _ = c.emit(Op.Rot5) }
         let _ = c.emit(step)
         let _ = c.emit(set)
         let _ = c.emit(Op.Pop)
@@ -286,14 +308,17 @@ pub fn Compiler.compile_class_pattern_assign(mut c: Compiler, t: u32) -> bool fa
     let is_priv = c.node(t) is .PrivateMember { .. }
     if !is_priv && !c.is_super_member(t) { return false }
     if is_priv {
-        let N.PrivateMember { obj, name, .. } = c.node(t) else { return false }
-        c.compile_expr(obj)?
-        c.emit_private(name, t)?
+        let _ = c.compile_ref(t)?
+        // [v o s] -> [o s v]
+        let _ = c.emit(Op.Rot3)
         let _ = c.emit(Op.Rot3)
         let _ = c.emit(Op.PrivateSet)
     } else {
-        c.compile_super_ref(t)?
-        let _ = c.emit(Op.Rot3)
+        c.compile_super_ref(t, false)?
+        // [v t b k] -> [t b k v]
+        let _ = c.emit(Op.Rot4)
+        let _ = c.emit(Op.Rot4)
+        let _ = c.emit(Op.Rot4)
         let _ = c.emit(Op.SetSuper)
     }
     true
@@ -306,7 +331,7 @@ pub fn Compiler.compile_class_expr(mut c: Compiler, e: u32) -> bool fails { Synt
         .This => { c.compile_this(); true },
         .Member { obj, .. } | .Index { obj, .. } => {
             if !c.is_super(obj) { return false }
-            c.compile_super_ref(e)?
+            c.compile_super_ref(e, false)?
             let _ = c.emit(Op.GetSuper)
             true
         },
@@ -344,7 +369,8 @@ priv fn Compiler.unparen_c(c: Compiler, n: u32) -> u32 {
 /// `delete super.x`: evaluates the reference then throws ReferenceError.
 pub fn Compiler.compile_class_delete(mut c: Compiler, arg: u32) -> bool fails { SyntaxError } {
     if !c.is_super_member(arg) { return false }
-    c.compile_super_ref(arg)?
+    c.compile_super_ref(arg, false)?
+    let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.ThrowSuperDelete)
@@ -449,8 +475,19 @@ pub fn Compiler.compile_class(mut c: Compiler, ci: u32) fails { SyntaxError } {
     }
     let has_super = k.superclass != NONE
     if has_super {
+        // the heritage sees the outer private environment only
+        let si = c.scopes.len() - 1
+        let nb = c.scopes[si].bindings.len()
+        for j in 0..nb {
+            let bn = c.scopes[si].bindings[j].name
+            if bn >= 2147483648 && bn < 4026531840 { c.scopes[si].bindings[j].name = bn + 1879048192 }
+        }
         c.set_pos(k.superclass)
         c.compile_expr(k.superclass)?
+        for j in 0..nb {
+            let bn = c.scopes[si].bindings[j].name
+            if bn >= 4026531840 && bn != NONE { c.scopes[si].bindings[j].name = bn - 1879048192 }
+        }
     }
     let cp = if k.ctor != NONE {
         let p = c.compile_function(k.ctor)?
@@ -907,36 +944,36 @@ pub fn Vm.private_in(mut vm: Vm) needs { Io } fails { Throw } {
     vm.stack.push(.Bool(r))
 }
 
-/// GetSuper: [this key] -> [v]
-pub fn Vm.super_get(mut vm: Vm, fi: u64) needs { Io } fails { Throw } {
+/// GetSuper: [this base key] -> [v]
+pub fn Vm.super_get(mut vm: Vm) needs { Io } fails { Throw } {
     let n = vm.stack.len()
     let keyv = vm.stack[n - 1]
-    let this = vm.stack[n - 2]
-    let base = vm.super_base(fi)?
+    let base = vm.stack[n - 2]
+    let this = vm.stack[n - 3]
     let key = vm.to_property_key(keyv)?
     let .Obj(b) = base else { fail vm.throw_type("Cannot read properties of null (reading '${vm.key_display(key)}')") }
     let v = vm.get_with(b, key, this)?
-    vm.stack.truncate(n - 2)
-    vm.stack.push(v)
-}
-
-/// SetSuper: [this key v] -> [v]
-pub fn Vm.super_set(mut vm: Vm, fi: u64, strict: bool) needs { Io } fails { Throw } {
-    let n = vm.stack.len()
-    let v = vm.stack[n - 1]
-    let keyv = vm.stack[n - 2]
-    let this = vm.stack[n - 3]
-    let base = vm.super_base(fi)?
-    let key = vm.to_property_key(keyv)?
-    let .Obj(b) = base else { fail vm.throw_type("Cannot set properties of null (setting '${vm.key_display(key)}')") }
-    let ok = vm.set_with(b, key, v, this)?
-    if !ok && strict { fail vm.throw_type("Cannot assign to read only property '${vm.key_display(key)}' of object") }
     vm.stack.truncate(n - 3)
     vm.stack.push(v)
 }
 
+/// SetSuper: [this base key v] -> [v]
+pub fn Vm.super_set(mut vm: Vm, strict: bool) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let v = vm.stack[n - 1]
+    let keyv = vm.stack[n - 2]
+    let base = vm.stack[n - 3]
+    let this = vm.stack[n - 4]
+    let key = vm.to_property_key(keyv)?
+    let .Obj(b) = base else { fail vm.throw_type("Cannot set properties of null (setting '${vm.key_display(key)}')") }
+    let ok = vm.set_with(b, key, v, this)?
+    if !ok && strict { fail vm.throw_type("Cannot assign to read only property '${vm.key_display(key)}' of object") }
+    vm.stack.truncate(n - 4)
+    vm.stack.push(v)
+}
+
 /// GetSuperBase: the home object's prototype.
-priv fn Vm.super_base(mut vm: Vm, fi: u64) -> Value needs { Io } fails { Throw } {
+pub fn Vm.super_base(mut vm: Vm, fi: u64) -> Value needs { Io } fails { Throw } {
     let home = vm.frame_home(fi)
     let .Obj(h) = home else { fail vm.throw_syntax("'super' keyword unexpected here") }
     vm.get_proto_of(h)?
