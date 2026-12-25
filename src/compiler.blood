@@ -90,6 +90,8 @@ pub struct FnState {
     is_arrow: bool
     kind: u8
     cur_pos: u32
+    /// Local holding the dispose scope of the innermost block with `using` declarations.
+    dispose_slot: u32 = 4294967295
     /// Top-level script code: var/function declarations become global object properties.
     is_script_top: bool
     has_eval: bool
@@ -549,7 +551,7 @@ pub fn Compiler.declare_lexical_stmt(mut c: Compiler, s: u32, mut funcs: Vec<u32
                 for j in 0..decls.len {
                     if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut names) }
                 }
-                let bk = if kind == DECL_CONST { BK_CONST } else { BK_LET }
+                let bk = if is_const_decl(kind) { BK_CONST } else { BK_LET }
                 for nm in names { let _ = c.declare(nm, bk) }
             }
         },
@@ -627,7 +629,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 fails { SyntaxError } {
                     for j in 0..decls.len {
                         if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut names) }
                     }
-                    for nm in names { gd.lex.push(nm); gd.lex_const.push(kind == DECL_CONST) }
+                    for nm in names { gd.lex.push(nm); gd.lex_const.push(is_const_decl(kind)) }
                 }
             },
             .ClassDecl(ci) => {
@@ -852,9 +854,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 fails { Syntax
         c.compile_expr(f.expr_body)?
         let _ = c.emit(Op.Return)
     } else {
-        for i in 0..f.body.len {
-            c.compile_stmt(c.item(f.body, i))?
-        }
+        c.compile_stmts(f.body)?
         if pexpr {
             c.exit_scope_runtime()
             c.scopes.truncate(c.scopes.len() - 1)
@@ -890,10 +890,6 @@ priv fn Compiler.func_references(c: Compiler, fi: u32, name: u32) -> bool {
 }
 
 // ---------------------------------------------------------------- statements
-
-pub fn Compiler.compile_stmts(mut c: Compiler, l: List) fails { SyntaxError } {
-    for i in 0..l.len { c.compile_stmt(c.item(l, i))? }
-}
 
 pub fn Compiler.compile_block_body(mut c: Compiler, l: List) fails { SyntaxError } {
     // Fast path: no lexical declarations -> no scope.
@@ -1044,6 +1040,8 @@ pub fn Compiler.compile_var_decl(mut c: Compiler, kind: u8, decls: List) fails {
             continue
         }
         c.compile_expr(init)?
+        if kind == DECL_USING || kind == DECL_AWAIT_USING { c.emit_dispose_add(kind) }
+        if c.node(target) is .Array(_) { c.set_pos(init) }
         if kind == DECL_VAR {
             c.compile_pattern_assign(target)?
             let _ = c.emit(Op.Pop)
@@ -1233,6 +1231,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
 priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, cond: u32, update: u32, body: u32) fails { SyntaxError } {
     c.cv_reset()
     let lexical = false
+    let disposing: Option<(DisposeBlock, bool)> = .None
     let names: Vec<u32> = []
     if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } {
@@ -1247,9 +1246,10 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     if lexical {
         c.push_scope(false)
         let N.VarDecl { kind, decls } = c.node(init) else { return }
-        let bk = if kind == DECL_CONST { BK_CONST } else { BK_LET }
+        let bk = if is_const_decl(kind) { BK_CONST } else { BK_LET }
         for nm in names { let _ = c.declare(nm, bk) }
         c.enter_scope_runtime()
+        if kind >= DECL_USING { disposing = .Some((c.begin_dispose(), kind == DECL_AWAIT_USING)) }
         c.compile_var_decl(kind, decls)?
     } else if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } { c.compile_var_decl(kind, decls)? }
@@ -1275,6 +1275,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     let _ = c.emit(Op.Jmp(top))
     if jexit != NONE { c.patch_here(jexit) }
     c.pop_breakable(bi, NONE)
+    if disposing is .Some((d, is_async)) { c.end_dispose(d, is_async)? }
     if lexical {
         c.exit_scope_runtime()
         c.scopes.truncate(c.scopes.len() - 1)
@@ -1307,7 +1308,7 @@ pub fn Compiler.open_for_scope(mut c: Compiler, left: u32) -> bool {
         if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_names(target, mut names) }
     }
     c.push_scope(false)
-    let bk = if kind == DECL_CONST { BK_CONST } else { BK_LET }
+    let bk = if is_const_decl(kind) { BK_CONST } else { BK_LET }
     for nm in names { let _ = c.declare(nm, bk) }
     c.enter_scope_runtime()
     true
@@ -1360,6 +1361,7 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
     let opened = c.open_for_scope(left)
     c.compile_expr(right)?
     if opened { c.close_for_scope() }
+    c.set_pos(right)
     let _ = c.emit(Op.GetIter)
     let fi = c.f()
     c.fns[fi].ctl.push(Ctl.Iter)
@@ -1434,52 +1436,65 @@ priv fn Compiler.compile_try(mut c: Compiler, block: u32, param: u32, handler: u
         c.compile_stmt(block)?
     }
     if finalizer != NONE {
-        let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
-        let _ = c.emit(Op.TryEnd)
-        let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
-        // normal completion
-        let _ = c.emit(Op.Undef)
-        let _ = c.emit(Op.Num(0.0))
-        let jfin = c.emit(Op.Jmp(0))
-        // throw completion: [exc] -> [exc 1]
-        c.patch_here(jtry_fin)
-        let _ = c.emit(Op.Num(1.0))
-        let fin = c.here()
-        c.patch(jfin, fin)
-        let entries = c.fns[fi].finallies[rec.to_u64()].entries.clone()
-        for e in entries { c.patch(e, fin) }
+        c.enter_finalizer(rec, jtry_fin)
         c.fns[fi].ctl.push(Ctl.Stack(2))
         let saved = c.cv_save()
         c.compile_stmt(finalizer)?
         c.cv_restore(saved)
         let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
-        // dispatch on kind: [value kind]
-        let _ = c.emit(Op.Dup)
-        let _ = c.emit(Op.Num(0.0))
-        let _ = c.emit(Op.StrictEq)
-        let jnormal = c.emit(Op.JmpIfTrue(0))
-        let exits = c.fns[fi].finallies[rec.to_u64()].exits.clone()
-        let jumps: Vec<u32> = []
-        for k in 0..exits.len() {
-            let _ = c.emit(Op.Dup)
-            let _ = c.emit(Op.Num((k + 2).to_f64()))
-            let _ = c.emit(Op.StrictEq)
-            jumps.push(c.emit(Op.JmpIfTrue(0)))
-        }
-        // kind 1: rethrow
-        let _ = c.emit(Op.Pop)
-        let _ = c.emit(Op.Throw)
-        for k in 0..exits.len() {
-            c.patch_here(jumps[k])
-            let _ = c.emit(Op.Pop)
-            let ex = exits[k]
-            if !(ex is .Return) { let _ = c.emit(Op.Pop) }
-            c.emit_exit(ex)?
-        }
-        c.patch_here(jnormal)
-        let _ = c.emit(Op.Pop)
-        let _ = c.emit(Op.Pop)
+        c.leave_finalizer(rec)?
     }
+}
+
+/// Ends the protected part of a try-finally: every way out arrives with [value kind], where kind
+/// is 0 for normal completion, 1 for a throw, and 2 + n for the nth recorded exit.
+pub fn Compiler.enter_finalizer(mut c: Compiler, rec: u32, jtry: u32) {
+    let fi = c.f()
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    let _ = c.emit(Op.TryEnd)
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    // normal completion
+    let _ = c.emit(Op.Undef)
+    let _ = c.emit(Op.Num(0.0))
+    let jfin = c.emit(Op.Jmp(0))
+    // throw completion: [exc] -> [exc 1]
+    c.patch_here(jtry)
+    let _ = c.emit(Op.Num(1.0))
+    let fin = c.here()
+    c.patch(jfin, fin)
+    let entries = c.fns[fi].finallies[rec.to_u64()].entries.clone()
+    for e in entries { c.patch(e, fin) }
+}
+
+/// After the finalizer: [value kind] -> continues the completion that entered it.
+pub fn Compiler.leave_finalizer(mut c: Compiler, rec: u32) fails { SyntaxError } {
+    let fi = c.f()
+    // dispatch on kind: [value kind]
+    let _ = c.emit(Op.Dup)
+    let _ = c.emit(Op.Num(0.0))
+    let _ = c.emit(Op.StrictEq)
+    let jnormal = c.emit(Op.JmpIfTrue(0))
+    let exits = c.fns[fi].finallies[rec.to_u64()].exits.clone()
+    let jumps: Vec<u32> = []
+    for k in 0..exits.len() {
+        let _ = c.emit(Op.Dup)
+        let _ = c.emit(Op.Num((k + 2).to_f64()))
+        let _ = c.emit(Op.StrictEq)
+        jumps.push(c.emit(Op.JmpIfTrue(0)))
+    }
+    // kind 1: rethrow
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Throw)
+    for k in 0..exits.len() {
+        c.patch_here(jumps[k])
+        let _ = c.emit(Op.Pop)
+        let ex = exits[k]
+        if !(ex is .Return) { let _ = c.emit(Op.Pop) }
+        c.emit_exit(ex)?
+    }
+    c.patch_here(jnormal)
+    let _ = c.emit(Op.Pop)
+    let _ = c.emit(Op.Pop)
 }
 
 priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u32, cases: List) fails { SyntaxError } {
@@ -1528,7 +1543,14 @@ priv fn Compiler.compile_switch(mut c: Compiler, move labels: Vec<u32>, disc: u3
 // ---------------------------------------------------------------- expressions
 
 pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
+    // An operation is reported at its own position, not at that of its last operand.
+    let saved = c.fns[c.fns.len() - 1].cur_pos
     c.set_pos(e)
+    c.compile_expr_at(e)?
+    c.fns[c.fns.len() - 1].cur_pos = saved
+}
+
+priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) fails { SyntaxError } {
     if c.compile_class_expr(e)? { return }
     match c.node(e) {
         .Num(v) => { let _ = c.emit(Op.Num(v)) },
@@ -1567,7 +1589,9 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) fails { SyntaxError } {
                 if el == NONE { let _ = c.emit(Op.ArrayHole); continue }
                 if c.node(el) is .Spread(inner) {
                     c.compile_expr(inner)?
+                    c.set_pos(inner)
                     let _ = c.emit(Op.ArraySpread)
+                    c.set_pos(e)
                     continue
                 }
                 c.compile_expr(el)?
@@ -1812,6 +1836,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
             .Member { obj, name, .. } => {
                 c.compile_expr(obj)?
                 c.compile_expr(value)?
+                c.set_pos(t)
                 let _ = c.emit(Op.SetProp(c.atom(name)))
             },
             .Index { obj, prop, .. } => {
@@ -1822,6 +1847,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
             },
             .Array(_) | .Object(_) => {
                 c.compile_expr(value)?
+                if c.node(t) is .Array(_) { c.set_pos(value) }
                 c.compile_destructure(t, false)?
             },
             .Call { .. } => {
@@ -1936,7 +1962,10 @@ pub fn Compiler.compile_args_array(mut c: Compiler, args: List) fails { SyntaxEr
         let a = c.item(args, i)
         if c.node(a) is .Spread(inner) {
             c.compile_expr(inner)?
+            let at = c.fns[c.fns.len() - 1].cur_pos
+            c.set_pos(inner)
             let _ = c.emit(Op.ArraySpread)
+            c.fns[c.fns.len() - 1].cur_pos = at
         } else {
             c.compile_expr(a)?
             let _ = c.emit(Op.ArrayPush)
@@ -1963,11 +1992,18 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
 
 /// Pushes [callee this] for a call or tagged template.
 pub fn Compiler.compile_callee(mut c: Compiler, callee: u32) fails { SyntaxError } {
+    let at = c.fns[c.fns.len() - 1].cur_pos
+    c.compile_callee_at(callee)?
+    c.fns[c.fns.len() - 1].cur_pos = at
+}
+
+priv fn Compiler.compile_callee_at(mut c: Compiler, callee: u32) fails { SyntaxError } {
     let cn = c.unparen(callee)
     if c.compile_class_callee(cn)? { return }
     match c.node(cn) {
         .Member { obj, name, .. } => {
             c.compile_expr(obj)?
+            c.set_pos(cn)
             let _ = c.emit(Op.GetPropKeep(c.atom(name)))
             let _ = c.emit(Op.Swap)
         },
@@ -2031,6 +2067,7 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
         .Member { obj, name, optional } => {
             c.compile_chain_part(obj, mut exits, mut exits2)?
             if optional { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            c.set_pos(e)
             let _ = c.emit(Op.GetProp(c.atom(name)))
         },
         .Index { obj, prop, optional } => {
@@ -2047,6 +2084,7 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
         },
         .Call { callee, args, optional } => {
             c.compile_chain_callee(callee, mut exits, mut exits2)?
+            c.set_pos(e)
             if optional {
                 // [f this]: exit if f is nullish
                 let _ = c.emit(Op.Over)

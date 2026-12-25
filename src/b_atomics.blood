@@ -1,0 +1,274 @@
+/// SharedArrayBuffer and Atomics. A SharedArrayBuffer is a buffer object of class
+/// CLASS_SHARED_BUFFER: its bytes live in `vm.bufs` like any other, but it cannot be detached or
+/// shrunk. One JavaScript thread runs per process, so plain loads and stores are atomic.
+namespace bode
+
+pub const CLASS_SHARED_BUFFER: u8 = 21
+pub const I_SHARED_BUFFER_PROTO: u64 = 90
+pub const I_SHARED_BUFFER: u64 = 89
+
+/// An Atomics.waitAsync call waiting for a notification.
+pub struct Waiter { slot: u32, at: u64, promise: u32 }
+
+pub fn Vm.is_shared_buffer(vm: Vm, o: u32) -> bool { vm.objs[o.to_u64()].class == CLASS_SHARED_BUFFER }
+
+pub fn Vm.install_atomics(mut vm: Vm) {
+    let p = vm.new_plain_proto()
+    vm.intr[I_SHARED_BUFFER_PROTO] = p
+    let c = vm.def_ctor("SharedArrayBuffer", 1, N_ATOMICS + 0, p)
+    vm.intr[I_SHARED_BUFFER] = c
+    vm.def_sym_getter(c, SYM_SPECIES, "[Symbol.species]", N_BUFFER + 2)
+    vm.def_getter(p, "byteLength", N_ATOMICS + 1, NONE)
+    let _ = vm.def_method(p, "slice", 2, N_ATOMICS + 2)
+    vm.def_getter(p, "maxByteLength", N_ATOMICS + 3, NONE)
+    vm.def_getter(p, "growable", N_ATOMICS + 4, NONE)
+    let _ = vm.def_method(p, "grow", 1, N_ATOMICS + 5)
+    vm.put(p, .Sym(SYM_TO_STRING_TAG), vm.str_value("SharedArrayBuffer"), F_CONFIGURABLE)
+
+    let a = vm.new_object()
+    let g = vm.global
+    vm.def_value(g, "Atomics", .Obj(a), F_HIDDEN)
+    let names: Vec<str> = ["load", "store", "add", "sub", "and", "or", "xor", "exchange", "isLockFree",
+                           "compareExchange", "wait", "waitAsync", "notify", "pause"]
+    let lens: Vec<u32> = [2, 3, 3, 3, 3, 3, 3, 3, 1, 4, 4, 4, 3, 0]
+    for i in 0..names.len() { let _ = vm.def_method(a, names[i], lens[i], N_ATOMICS + 10 + i.to_u32()) }
+    vm.put(a, .Sym(SYM_TO_STRING_TAG), vm.str_value("Atomics"), F_CONFIGURABLE)
+}
+
+pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    let a3 = vm.arg(base, argc, 3)
+    let k = id - N_ATOMICS
+    if k == 0 { return vm.shared_buffer_ctor(a0, a1, nt)? }
+    if k == 9 { if vm.native_data(f) is .Obj(p) { vm.waiter_timeout(p) }; return .Undef }
+    if k < 10 { return vm.shared_buffer_op(k, this, a0, a1)? }
+    match k - 10 {
+        0 => {
+            let (t, i) = vm.atomic_target(a0, a1, false)?
+            vm.atomic_check(a0, i)?
+            let size = ta_elem_size(t.kind)
+            vm.raw_to_value(t.kind, vm.raw_load(t.slot, t.offset + i * size, size, true))
+        },
+        1 => {
+            let (t, i) = vm.atomic_target(a0, a1, false)?
+            let v = if ta_is_big(t.kind) { Value.BigInt(vm.to_bigint(a2)?) } else {
+                let n = vm.to_integer(a2)?
+                Value.Num(if n == 0.0 { 0.0 } else { n })
+            }
+            let bits = vm.value_to_raw(t.kind, v)?
+            vm.atomic_check(a0, i)?
+            let size = ta_elem_size(t.kind)
+            vm.raw_store(t.slot, t.offset + i * size, size, bits, true)
+            v
+        },
+        2 | 3 | 4 | 5 | 6 | 7 => {
+            let (t, i) = vm.atomic_target(a0, a1, false)?
+            let v = vm.atomic_operand(t.kind, a2)?
+            vm.atomic_check(a0, i)?
+            let size = ta_elem_size(t.kind)
+            let at = t.offset + i * size
+            let old = vm.raw_load(t.slot, at, size, true)
+            let r = match k - 10 {
+                2 => std.u64.wrapping_add(old, v),
+                3 => std.u64.wrapping_sub(old, v),
+                4 => old & v,
+                5 => old | v,
+                6 => old ^ v,
+                _ => v,
+            }
+            vm.raw_store(t.slot, at, size, r, true)
+            vm.raw_to_value(t.kind, old)
+        },
+        8 => {
+            let n = vm.to_integer(a0)?
+            .Bool(n == 1.0 || n == 2.0 || n == 4.0 || n == 8.0)
+        },
+        9 => {
+            let (t, i) = vm.atomic_target(a0, a1, false)?
+            let want = vm.atomic_operand(t.kind, a2)?
+            let v = vm.atomic_operand(t.kind, a3)?
+            vm.atomic_check(a0, i)?
+            let size = ta_elem_size(t.kind)
+            let at = t.offset + i * size
+            let old = vm.raw_load(t.slot, at, size, true)
+            let mask: u64 = if size == 8 { 0xFFFFFFFFFFFFFFFF } else { (1u64 << (size * 8).to_u32()) - 1 }
+            if old == (want & mask) { vm.raw_store(t.slot, at, size, v, true) }
+            vm.raw_to_value(t.kind, old)
+        },
+        10 => vm.atomics_wait(a0, a1, a2, a3, false)?,
+        11 => vm.atomics_wait(a0, a1, a2, a3, true)?,
+        12 => {
+            let (t, i) = vm.atomic_target(a0, a1, true)?
+            let count = if a2 is .Undef { std.f64.INFINITY } else { std.f64.max(vm.to_integer(a2)?, 0.0) }
+            if !vm.is_shared_buffer(t.buffer) { return .Num(0.0) }
+            let at = t.offset + i * ta_elem_size(t.kind)
+            let n: f64 = 0.0
+            let j: u64 = 0
+            while j < vm.waiters.len() && n < count {
+                if vm.waiters[j].slot == t.slot && vm.waiters[j].at == at {
+                    let p = vm.waiters[j].promise
+                    let _ = try vm.waiters.remove(j)
+                    let r = vm.str_value("ok")
+                    vm.settle_waiter(p, r)
+                    n += 1.0
+                } else { j += 1 }
+            }
+            .Num(n)
+        },
+        13 => {
+            if !(a0 is .Undef) {
+                let whole = if a0 is .Num(n) { std.f64.trunc(n) == n && std.f64.abs(n) < std.f64.INFINITY } else { false }
+                if !whole { fail vm.throw_type("${vm.describe(a0)} is not an integral number") }
+            }
+            .Undef
+        },
+        _ => fail vm.throw_type("unknown Atomics native"),
+    }
+}
+
+priv fn Vm.settle_waiter(mut vm: Vm, p: u32, v: Value) needs { Io } {
+    vm.handles.push(.Obj(p))
+    vm.resolve_promise(p, v)
+    vm.handles.truncate(vm.handles.len() - 1)
+}
+
+/// ValidateIntegerTypedArray and ValidateAtomicAccess.
+priv fn Vm.atomic_target(mut vm: Vm, ta: Value, index: Value, waitable: bool) -> (TaView, u64) needs { Io } fails { Throw } {
+    let t = vm.atomic_view(ta, waitable)?
+    let i = vm.to_index_or(index, "Invalid atomic access index")?
+    if i >= t.len { fail vm.throw_range("Invalid atomic access index") }
+    (t, i)
+}
+
+priv fn Vm.atomic_view(mut vm: Vm, ta: Value, waitable: bool) -> TaView needs { Io } fails { Throw } {
+    let bad = if ta is .Obj(o) { !vm.is_typed_array(o) } else { true }
+    if bad { fail vm.throw_type("[object ${if ta is .Obj(x) { if vm.is_array(x) { "Array" } else { "Object" } } else { "Object" }}] is not an integer typed array.") }
+    let t = vm.ta_validate(ta)?
+    let fits = if waitable { t.kind == TA_INT32 || t.kind == TA_BIGINT64 } else {
+        !(t.kind == TA_UINT8C || t.kind == TA_FLOAT16 || t.kind == TA_FLOAT32 || t.kind == TA_FLOAT64)
+    }
+    if !fits { fail vm.throw_type("[object Array] is not an ${if waitable { "int32 or BigInt64" } else { "integer" }} typed array.") }
+    t
+}
+
+/// Converting the operands may have detached or shrunk the buffer.
+priv fn Vm.atomic_check(mut vm: Vm, ta: Value, i: u64) needs { Io } fails { Throw } {
+    let t = vm.ta_validate(ta)?
+    if i >= t.len { fail vm.throw_range("Invalid atomic access index") }
+}
+
+priv fn Vm.atomic_operand(mut vm: Vm, kind: u8, v: Value) -> u64 needs { Io } fails { Throw } {
+    if ta_is_big(kind) { return vm.value_to_raw(kind, v)? }
+    f64_to_raw(kind, vm.to_integer(v)?)
+}
+
+priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeout: Value, is_async: bool) -> Value needs { Io } fails { Throw } {
+    let w = vm.atomic_view(ta, true)?
+    if !vm.is_shared_buffer(w.buffer) { fail vm.throw_type("[object Int32Array] is not a shared typed array.") }
+    let (t, i) = vm.atomic_target(ta, index, true)?
+    let v = vm.value_to_raw(t.kind, value)?
+    let q = vm.to_number(timeout)?
+    let ms = if q != q { std.f64.INFINITY } else { std.f64.max(q, 0.0) }
+    let size = ta_elem_size(t.kind)
+    let at = t.offset + i * size
+    let differs = vm.raw_load(t.slot, at, size, true) != v
+    if !is_async {
+        if differs { return vm.str_value("not-equal") }
+        // no other thread can wake this one
+        vm.flush_out()
+        let left = ms
+        while left > 0.0 {
+            let step = std.f64.min(left, 1000000000.0)
+            let none: Vec<PollFd> = []
+            let _ = try Libc.poll(mut none, std.f64.ceil(step).to_i32())
+            left -= step
+        }
+        return vm.str_value("timed-out")
+    }
+    let r = vm.new_object()
+    vm.handles.push(.Obj(r))
+    let now = differs || ms == 0.0
+    vm.def_value(r, "async", .Bool(!now), F_DEFAULT)
+    if now {
+        let s = vm.str_value(if differs { "not-equal" } else { "timed-out" })
+        vm.def_value(r, "value", s, F_DEFAULT)
+        return .Obj(r)
+    }
+    let p = vm.new_promise()
+    vm.def_value(r, "value", .Obj(p), F_DEFAULT)
+    vm.waiters.push(Waiter { slot: t.slot, at, promise: p })
+    let g = vm.global
+    let timer = vm.own_data(g, "setTimeout")
+    if ms < std.f64.INFINITY && vm.is_callable(timer) {
+        let cb = vm.native_closure(N_ATOMICS + 9, 0, .Obj(p))
+        let _ = vm.call(timer, .Undef, [.Obj(cb), .Num(ms)])?
+    }
+    .Obj(r)
+}
+
+/// The timer of a waitAsync ran out.
+pub fn Vm.waiter_timeout(mut vm: Vm, p: u32) needs { Io } {
+    for j in 0..vm.waiters.len() {
+        if vm.waiters[j].promise == p {
+            let _ = try vm.waiters.remove(j)
+            let r = vm.str_value("timed-out")
+            vm.settle_waiter(p, r)
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------- SharedArrayBuffer
+
+priv fn Vm.shared_buffer_ctor(mut vm: Vm, a0: Value, a1: Value, nt: Value) -> Value needs { Io } fails { Throw } {
+    if nt is .Undef { fail vm.throw_type("Constructor SharedArrayBuffer requires 'new'") }
+    let len = vm.to_index_or(a0, "Invalid array buffer length")?
+    let max_len = len
+    let resizable = false
+    if a1 is .Obj(oo) {
+        let mk = vm.intern_str("maxByteLength")
+        let m = vm.get(oo, .Atom(mk))?
+        if !(m is .Undef) { max_len = vm.to_index_or(m, "Invalid array buffer max length")?; resizable = true }
+    }
+    if len > max_len { fail vm.throw_range("Invalid array buffer max length") }
+    let proto = vm.get_prototype_from_ctor(nt, I_SHARED_BUFFER_PROTO)?
+    if max_len > BUFFER_MAX { fail vm.throw_range("Array buffer allocation failed") }
+    let bytes = vm.create_byte_block(len)?
+    let slot = vm.buf_new(move bytes)
+    .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable }, proto, CLASS_SHARED_BUFFER))
+}
+
+priv fn Vm.shared_buffer_op(mut vm: Vm, k: u32, this: Value, a0: Value, a1: Value) -> Value needs { Io } fails { Throw } {
+    let name = match k { 1 => "get SharedArrayBuffer.prototype.byteLength", 2 => "SharedArrayBuffer.prototype.slice",
+        3 => "get SharedArrayBuffer.prototype.maxByteLength", 4 => "get SharedArrayBuffer.prototype.growable", _ => "SharedArrayBuffer.prototype.grow" }
+    let .Some(b) = vm.buffer_info(this) else { fail vm.throw_receiver(name, this) }
+    if !b.shared { fail vm.throw_receiver(name, this) }
+    let o = this.obj_id()
+    match k {
+        1 => .Num(b.len.to_f64()),
+        2 => {
+            let first = vm.relative_index(a0, b.len, 0)?
+            let fin = vm.relative_index(a1, b.len, b.len)?
+            let n = if fin > first { fin - first } else { 0 }
+            let ctor = vm.species_ctor(o, vm.proto_of(I_SHARED_BUFFER))?
+            let r = vm.construct(ctor, [.Num(n.to_f64())], ctor)?
+            let .Some(nb) = vm.buffer_info(r) else { fail vm.throw_receiver(name, r) }
+            if !nb.shared { fail vm.throw_receiver(name, r) }
+            if nb.slot == b.slot { fail vm.throw_type("ArrayBuffer subclass returned this from species constructor") }
+            if nb.len < n { fail vm.throw_type("Species constructor returned a too small ArrayBuffer") }
+            vm.buf_copy(nb.slot, 0, b.slot, first, n)
+            r
+        },
+        3 => .Num(if b.resizable { b.max_len.to_f64() } else { b.len.to_f64() }),
+        4 => .Bool(b.resizable),
+        _ => {
+            if !b.resizable { fail vm.throw_receiver(name, this) }
+            let n = vm.to_index_or(a0, "SharedArrayBuffer.prototype.grow: Invalid length parameter")?
+            if n > b.max_len || n < b.len { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
+            vm.bufs.data[b.slot.to_u64()].resize_u8(n, 0u8)
+            .Undef
+        },
+    }
+}

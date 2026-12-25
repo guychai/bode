@@ -1,0 +1,427 @@
+/// Explicit resource management: `using` and `await using` declarations, SuppressedError, and
+/// the DisposableStack classes (written in JavaScript, see js_builtins).
+namespace bode
+
+// A dispose scope is an internal array: [pending error or Empty, needs await, has awaited,
+// then value, method, hint for each resource].
+const DS_HEAD: u64 = 3
+const HINT_SYNC: f64 = 0.0
+const HINT_ASYNC: f64 = 1.0
+/// `await using` of an object that only has a Symbol.dispose method.
+const HINT_ASYNC_FROM_SYNC: f64 = 2.0
+
+pub fn is_const_decl(kind: u8) -> bool { kind == DECL_CONST || kind == DECL_USING || kind == DECL_AWAIT_USING }
+
+// ---------------------------------------------------------------- compiler
+
+/// 0 when the statement list declares no resources, 1 for `using`, 2 with `await using`.
+priv fn Compiler.dispose_kind(c: Compiler, l: List) -> u8 {
+    let r: u8 = 0
+    for i in 0..l.len {
+        let s = c.item(l, i)
+        if s == NONE { continue }
+        if c.node(s) is .VarDecl { kind, .. } {
+            if kind == DECL_AWAIT_USING { return 2 }
+            if kind == DECL_USING { r = 1 }
+        }
+    }
+    r
+}
+
+/// Compiles a statement list, disposing of its `using` declarations however it is left.
+pub fn Compiler.compile_stmts(mut c: Compiler, l: List) fails { SyntaxError } {
+    let k = c.dispose_kind(l)
+    if k == 0 {
+        for i in 0..l.len { c.compile_stmt(c.item(l, i))? }
+        return
+    }
+    let d = c.begin_dispose()
+    for i in 0..l.len { c.compile_stmt(c.item(l, i))? }
+    c.end_dispose(d, k == 2)?
+}
+
+@derive(Copy)
+pub struct DisposeBlock { rec: u32, jtry: u32, slot: u32, outer: u32 }
+
+pub fn Compiler.begin_dispose(mut c: Compiler) -> DisposeBlock {
+    let fi = c.f()
+    let slot = c.fns[fi].nlocals
+    c.fns[fi].nlocals += 1
+    let _ = c.emit(Op.DisposeNew)
+    let _ = c.emit(Op.PutLocal(slot))
+    let rec = c.fns[fi].finallies.len().to_u32()
+    c.fns[fi].finallies.push(FinallyRec { entries: [], exits: [] })
+    c.fns[fi].ctl.push(Ctl.Finally(rec))
+    let jtry = c.emit(Op.TryStart(0))
+    c.fns[fi].ctl.push(Ctl.Try)
+    let outer = c.fns[fi].dispose_slot
+    c.fns[fi].dispose_slot = slot
+    DisposeBlock { rec, jtry, slot, outer }
+}
+
+/// The finalizer: [value kind] stays below while the resources are disposed of.
+pub fn Compiler.end_dispose(mut c: Compiler, d: DisposeBlock, is_async: bool) fails { SyntaxError } {
+    let fi = c.f()
+    c.fns[fi].dispose_slot = d.outer
+    c.enter_finalizer(d.rec, d.jtry)
+    c.fns[fi].ctl.push(Ctl.Stack(2))
+    let _ = c.emit(Op.GetLocal(d.slot))
+    let _ = c.emit(Op.DisposeStart)
+    if is_async {
+        // each step leaves [value again]: await the value while there is one
+        let top = c.here()
+        let jtry = c.emit(Op.TryStart(0))
+        c.fns[fi].ctl.push(Ctl.Try)
+        let _ = c.emit(Op.GetLocal(d.slot))
+        let _ = c.emit(Op.DisposeStep)
+        let jdone = c.emit(Op.JmpIfFalse(0))
+        c.emit_await()
+        let _ = c.emit(Op.Pop)
+        let _ = c.emit(Op.TryEnd)
+        let _ = c.emit(Op.Jmp(top))
+        c.patch_here(jtry)
+        let _ = c.emit(Op.GetLocal(d.slot))
+        let _ = c.emit(Op.DisposeFail)
+        let _ = c.emit(Op.Jmp(top))
+        c.patch_here(jdone)
+        let _ = c.emit(Op.Pop)
+        let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+        let _ = c.emit(Op.TryEnd)
+    } else {
+        let _ = c.emit(Op.GetLocal(d.slot))
+        let _ = c.emit(Op.DisposeStep)
+        let _ = c.emit(Op.Pop)
+        let _ = c.emit(Op.Pop)
+    }
+    let _ = c.emit(Op.GetLocal(d.slot))
+    let _ = c.emit(Op.DisposeEnd)
+    let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
+    c.leave_finalizer(d.rec)?
+}
+
+/// [value] -> [value]: registers the value of a `using` declaration.
+pub fn Compiler.emit_dispose_add(mut c: Compiler, kind: u8) {
+    let _ = c.emit(Op.GetLocal(c.fns[c.f()].dispose_slot))
+    let _ = c.emit(Op.DisposeAdd(kind == DECL_AWAIT_USING))
+}
+
+// ---------------------------------------------------------------- run time
+
+pub fn Vm.op_dispose_new(mut vm: Vm) {
+    let a = vm.rec_new([.Empty, .Bool(false), .Bool(false)])
+    vm.stack.push(.Obj(a))
+}
+
+/// AddDisposableResource: [value scope] -> [value]
+pub fn Vm.op_dispose_add(mut vm: Vm, is_async: bool) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let .Obj(scope) = vm.stack[n - 1] else { return }
+    let v = vm.stack[n - 2]
+    if v.is_nullish() {
+        if is_async { for x in [Value.Undef, Value.Undef, Value.Num(HINT_ASYNC)] { vm.array_push(scope, x) } }
+        vm.stack.truncate(n - 1)
+        return
+    }
+    if !(v is .Obj(_)) { fail vm.throw_type("An object is expected with `using` declarations") }
+    let m = Value.Undef
+    let hint = if is_async { HINT_ASYNC } else { HINT_SYNC }
+    if is_async { m = vm.get_method(v, .Sym(SYM_ASYNC_DISPOSE))? }
+    if m is .Undef {
+        m = vm.get_method(v, .Sym(SYM_DISPOSE))?
+        if is_async { hint = HINT_ASYNC_FROM_SYNC }
+    }
+    if m is .Undef { fail vm.throw_type("Symbol(Symbol.${if is_async { "asyncDispose" } else { "dispose" }}) is not a function") }
+    for x in [v, m, Value.Num(hint)] { vm.array_push(scope, x) }
+    vm.stack.truncate(n - 1)
+}
+
+/// [value kind scope] -> [value kind]: a throw completion becomes the pending error.
+pub fn Vm.op_dispose_start(mut vm: Vm) {
+    let n = vm.stack.len()
+    if vm.stack[n - 1] is .Obj(scope) {
+        if vm.stack[n - 2] is .Num(k) { if k == 1.0 { vm.rec_set(scope, 0, vm.stack[n - 3]) } }
+    }
+    vm.stack.truncate(n - 1)
+}
+
+/// DisposeResources up to the next await: [scope] -> [value again].
+pub fn Vm.op_dispose_step(mut vm: Vm) needs { Io } {
+    let n = vm.stack.len()
+    let .Obj(scope) = vm.stack[n - 1] else { return }
+    let wait = Value.Empty
+    while wait is .Empty && vm.array_len(scope).to_u64() > DS_HEAD {
+        let len = vm.array_len(scope).to_u64()
+        let v = vm.rec_get(scope, len - 3)
+        let m = vm.rec_get(scope, len - 2)
+        let hint: f64 = if vm.rec_get(scope, len - 1) is .Num(h) { h } else { 0.0 }
+        if hint == HINT_SYNC && vm.rec_get(scope, 1) is .Bool(true) && !(vm.rec_get(scope, 2) is .Bool(true)) {
+            vm.rec_set(scope, 1, .Bool(false))
+            wait = .Undef
+            break
+        }
+        vm.set_array_len_raw(scope, (len - 3).to_u32())
+        if m is .Undef { vm.rec_set(scope, 1, .Bool(true)); continue }
+        let mark = vm.handles.len()
+        vm.handles.push(v)
+        vm.handles.push(m)
+        let r = try vm.call(m, v, [])
+        vm.handles.truncate(mark)
+        match r {
+            .Ok(x) => {
+                if hint != HINT_SYNC { vm.rec_set(scope, 2, .Bool(true)); wait = if hint == HINT_ASYNC { x } else { .Undef } }
+            },
+            .Err(_) => {
+                let e = vm.exc
+                vm.dispose_error(scope, e)
+                if hint == HINT_ASYNC_FROM_SYNC { vm.rec_set(scope, 2, .Bool(true)); wait = .Undef }
+            },
+        }
+    }
+    if wait is .Empty && vm.rec_get(scope, 1) is .Bool(true) && !(vm.rec_get(scope, 2) is .Bool(true)) {
+        vm.rec_set(scope, 1, .Bool(false))
+        wait = .Undef
+    }
+    vm.stack.truncate(n - 1)
+    let again = !(wait is .Empty)
+    vm.stack.push(if again { wait } else { .Undef })
+    vm.stack.push(.Bool(again))
+}
+
+/// [error scope] -> []
+pub fn Vm.op_dispose_fail(mut vm: Vm) {
+    let n = vm.stack.len()
+    if vm.stack[n - 1] is .Obj(scope) { let e = vm.stack[n - 2]; vm.dispose_error(scope, e) }
+    vm.stack.truncate(n - 2)
+}
+
+/// [scope] -> []: throws the pending error.
+pub fn Vm.op_dispose_end(mut vm: Vm) fails { Throw } {
+    let top = vm.stack.pop() ?? .Undef
+    let .Obj(scope) = top else { return }
+    let e = vm.dense_get(scope, 0)
+    if !(e is .Empty) { fail vm.throw_value(e) }
+}
+
+/// Records an error; one that was already pending is wrapped in a SuppressedError.
+priv fn Vm.dispose_error(mut vm: Vm, scope: u32, e: Value) {
+    let old = vm.dense_get(scope, 0)
+    if old is .Empty { vm.rec_set(scope, 0, e); return }
+    let mark = vm.handles.len()
+    vm.handles.push(e)
+    let p = vm.proto_of(I_SUPPRESSED_ERROR_PROTO)
+    let o = vm.alloc(Kind.Error(.Undef), p, CLASS_ERROR)
+    vm.handles.push(.Obj(o))
+    vm.def_value(o, "error", e, F_HIDDEN)
+    vm.def_value(o, "suppressed", old, F_HIDDEN)
+    vm.capture_stack(o)
+    vm.rec_set(scope, 0, .Obj(o))
+    vm.handles.truncate(mark)
+}
+
+// ---------------------------------------------------------------- builtins
+
+pub fn Vm.install_dispose(mut vm: Vm) {
+    let sp = vm.new_object()
+    let ep = vm.intr[I_ERROR_PROTO]
+    vm.objs[sp.to_u64()].proto = .Obj(ep)
+    vm.intr[I_SUPPRESSED_ERROR_PROTO] = sp
+    let sc = vm.def_ctor("SuppressedError", 3, N_LANG + 0, sp)
+    let g = vm.global
+    let ec = vm.own_data(g, "Error")
+    if ec is .Obj(_) { vm.objs[sc.to_u64()].proto = ec }
+    vm.def_value(sp, "name", vm.str_value("SuppressedError"), F_HIDDEN)
+    vm.def_value(sp, "message", .Str(A_EMPTY), F_HIDDEN)
+}
+
+/// Runs a builtin written in JavaScript: a function expression called with `args`.
+pub fn Vm.run_js_builtin(mut vm: Vm, name: str, src: str, args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let ast = try { parse_program(std.bytes.of_str(src), false, false)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let script = vm.scripts.len().to_u32()
+    vm.scripts.push(Script { src: [], name: name.clone() })
+    let p = try { compile_script(mut vm, move ast, script)? } catch {
+        SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
+    }
+    let factory = vm.run_proto_value(p)?
+    vm.call(factory, .Undef, args)?
+}
+
+/// Defines the builtins written in JavaScript; the realm must be set up.
+pub fn Vm.install_js_builtins(mut vm: Vm) needs { Io } fails { Throw } {
+    let g = vm.global
+    let args: Vec<Value> = [.Obj(g), .Obj(vm.native_closure(N_PROMISE + 52, 0, .Undef)), .Obj(vm.intr[I_ITERATOR_PROTO]), .Obj(vm.intr[I_ASYNC_ITERATOR_PROTO])]
+    vm.handles.push(args[1])
+    let _ = vm.run_js_builtin("dispose", dispose_source(), args)?
+}
+
+fn dispose_source() -> str {
+    "(function (global, call, iteratorProto, asyncIteratorProto) {
+  'use strict';
+  const { SuppressedError, TypeError, ReferenceError, String, Object: { defineProperty, getPrototypeOf, setPrototypeOf, prototype: ObjectPrototype }, Symbol: { dispose, asyncDispose, toStringTag } } = global;
+  const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
+  const method = (v, k) => {
+    const m = v[k];
+    if (m === undefined || m === null) return undefined;
+    if (typeof m !== 'function') throw new TypeError(call(Symbol.prototype.toString, k) + ' is not a function');
+    return m;
+  };
+  const check = (done, cls, name) => { if (done) throw new ReferenceError(`Cannot call $${cls}.prototype.$${name} on an already-disposed $${cls}`); };
+  const callable = (f) => { if (typeof f !== 'function') throw new TypeError(`$${String(f)} is not a function`); };
+  // Resources form a linked list, newest first; hint 0 sync, 1 async, 2 async from a sync method.
+  const add = (next, value, method, hint) => ({ __proto__: null, value, method, hint, next });
+  // A newTarget without a usable prototype falls back to the class's own.
+  const fixProto = (o, C, target) => { if (getPrototypeOf(o) === ObjectPrototype && target.prototype !== ObjectPrototype) setPrototypeOf(o, C.prototype); };
+  class DisposableStack {
+    #list = null;
+    #disposed = false;
+    constructor() { fixProto(this, DisposableStack, new.target); }
+    use(value) {
+      check(this.#disposed, 'DisposableStack', 'use');
+      if (value === null || value === undefined) return value;
+      if (!isObject(value)) throw new TypeError('An object is expected with `using` declarations');
+      const m = method(value, dispose);
+      if (m === undefined) throw new TypeError('Symbol(Symbol.dispose) is not a function');
+      this.#list = add(this.#list, value, m, 0);
+      return value;
+    }
+    dispose() {
+      if (this.#disposed) return;
+      this.#disposed = true;
+      let failed = false, error;
+      const list = this.#list;
+      this.#list = null;
+      for (let r = list; r !== null; r = r.next) {
+        try { call(r.method, r.value); } catch (e) {
+          error = failed ? new SuppressedError(e, error) : e;
+          failed = true;
+        }
+      }
+      if (failed) throw error;
+    }
+    adopt(value, onDispose) {
+      check(this.#disposed, 'DisposableStack', 'adopt');
+      callable(onDispose);
+      this.#list = add(this.#list, undefined, () => call(onDispose, undefined, value), 0);
+      return value;
+    }
+    defer(onDispose) {
+      check(this.#disposed, 'DisposableStack', 'defer');
+      callable(onDispose);
+      this.#list = add(this.#list, undefined, onDispose, 0);
+    }
+    move() {
+      check(this.#disposed, 'DisposableStack', 'move');
+      const to = new DisposableStack();
+      to.#list = this.#list;
+      this.#list = null;
+      this.#disposed = true;
+      return to;
+    }
+    get disposed() { return this.#disposed; }
+  }
+  class AsyncDisposableStack {
+    #list = null;
+    #disposed = false;
+    constructor() { fixProto(this, AsyncDisposableStack, new.target); }
+    use(value) {
+      check(this.#disposed, 'AsyncDisposableStack', 'use');
+      if (value === null || value === undefined) { this.#list = add(this.#list, undefined, undefined, 1); return value; }
+      if (!isObject(value)) throw new TypeError('An object is expected with `using` declarations');
+      let hint = 1, m = method(value, asyncDispose);
+      if (m === undefined) { m = method(value, dispose); hint = 2; }
+      if (m === undefined) throw new TypeError('Symbol(Symbol.asyncDispose) is not a function');
+      this.#list = add(this.#list, value, m, hint);
+      return value;
+    }
+    async disposeAsync() {
+      if (this.#disposed) return;
+      this.#disposed = true;
+      let failed = false, error, needsAwait = false, awaited = false;
+      const list = this.#list;
+      this.#list = null;
+      for (let r = list; r !== null; r = r.next) {
+        if (r.method === undefined) { needsAwait = true; continue; }
+        try {
+          awaited = true;
+          if (r.hint === 1) await call(r.method, r.value);
+          else {
+            let f = false, e;
+            try { call(r.method, r.value); } catch (x) { f = true; e = x; }
+            await undefined;
+            if (f) throw e;
+          }
+        } catch (e) {
+          error = failed ? new SuppressedError(e, error) : e;
+          failed = true;
+        }
+      }
+      if (needsAwait && !awaited) await undefined;
+      if (failed) throw error;
+    }
+    adopt(value, onDisposeAsync) {
+      check(this.#disposed, 'AsyncDisposableStack', 'adopt');
+      callable(onDisposeAsync);
+      this.#list = add(this.#list, undefined, () => call(onDisposeAsync, undefined, value), 1);
+      return value;
+    }
+    defer(onDisposeAsync) {
+      check(this.#disposed, 'AsyncDisposableStack', 'defer');
+      callable(onDisposeAsync);
+      this.#list = add(this.#list, undefined, onDisposeAsync, 1);
+    }
+    move() {
+      check(this.#disposed, 'AsyncDisposableStack', 'move');
+      const to = new AsyncDisposableStack();
+      to.#list = this.#list;
+      this.#list = null;
+      this.#disposed = true;
+      return to;
+    }
+    get disposed() { return this.#disposed; }
+  }
+  const define = (o, k, value, writable) => defineProperty(o, k, { __proto__: null, value, writable, enumerable: false, configurable: true });
+  define(DisposableStack.prototype, dispose, DisposableStack.prototype.dispose, true);
+  define(DisposableStack.prototype, toStringTag, 'DisposableStack', false);
+  define(AsyncDisposableStack.prototype, asyncDispose, AsyncDisposableStack.prototype.disposeAsync, true);
+  define(AsyncDisposableStack.prototype, toStringTag, 'AsyncDisposableStack', false);
+  define(global, 'DisposableStack', DisposableStack, true);
+  define(global, 'AsyncDisposableStack', AsyncDisposableStack, true);
+  const methods = {
+    [dispose]() {
+      const f = method(this, 'return');
+      if (f !== undefined) call(f, this);
+    },
+    async [asyncDispose]() {
+      const f = method(this, 'return');
+      if (f !== undefined) await call(f, this);
+    },
+  };
+  define(iteratorProto, dispose, methods[dispose], true);
+  define(asyncIteratorProto, asyncDispose, methods[asyncDispose], true);
+})"
+}
+
+pub fn Vm.native_lang(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let _ = this
+    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    match id - N_LANG {
+        0 => {
+            let target = if nt is .Undef { Value.Obj(f) } else { nt }
+            let proto = vm.get_prototype_from_ctor(target, I_SUPPRESSED_ERROR_PROTO)?
+            let o = vm.alloc(Kind.Error(.Undef), proto, CLASS_ERROR)
+            vm.handles.push(.Obj(o))
+            if !(a2 is .Undef) {
+                let s = vm.to_string(a2)?
+                vm.put(o, .Atom(A_MESSAGE), .Str(s), F_HIDDEN)
+            }
+            vm.def_value(o, "error", a0, F_HIDDEN)
+            vm.def_value(o, "suppressed", a1, F_HIDDEN)
+            vm.capture_stack(o)
+            .Obj(o)
+        },
+        _ => fail vm.throw_type("unknown native"),
+    }
+}

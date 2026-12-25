@@ -1,0 +1,328 @@
+/// The text V8 puts in error messages: values as they read in a message, the source text of a
+/// callee, and descriptions of unexpected tokens.
+namespace bode
+
+/// A value inside a message, without running user code ("#<Foo>", "[object Array]", "Error: x").
+pub fn Vm.describe(mut vm: Vm, v: Value) -> str {
+    match v {
+        .Undef | .Empty => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Num(n) => {
+            let u = number_to_units(n)
+            utf8_of(u.view_of())
+        },
+        .Str(s) => vm.str_to_utf8(s),
+        .Sym(s) => vm.key_display(.Sym(s)),
+        .BigInt(b) => { let u = vm.bigint_to_units(b, 10); utf8_of(u.view_of()) },
+        .Obj(o) => vm.describe_object(o),
+    }
+}
+
+priv fn Vm.describe_object(mut vm: Vm, o: u32) -> str {
+    if vm.is_callable(.Obj(o)) {
+        let src = vm.function_text(o)
+        return utf8_of(src.view_of())
+    }
+    if vm.objs[o.to_u64()].kind is .Error(_) {
+        let name = if vm.peek_data(o, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "Error" }
+        let msg = if vm.peek_data(o, .Atom(A_MESSAGE)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
+        return if msg == "" { name } else if name == "" { msg } else { "$name: $msg" }
+    }
+    let ctor = vm.peek_ctor_name(o)
+    let tag = if vm.is_array(o) { "Array" } else {
+        match vm.objs[o.to_u64()].kind {
+            .Date(_) => "Date",
+            .RegExp { .. } => "RegExp",
+            _ => "Object",
+        }
+    }
+    if tag != "Object" || ctor == "" { "[object $tag]" } else { "#<$ctor>" }
+}
+
+/// A value named by its type, used where V8 has no source text for it ("number 5", "object null").
+pub fn Vm.describe_typed(mut vm: Vm, v: Value) -> str {
+    match v {
+        .Undef | .Empty => "undefined",
+        .Null => "object null",
+        .Bool(_) => "boolean ${vm.describe(v)}",
+        .Num(_) => "number ${vm.describe(v)}",
+        .Str(_) => "string \"${vm.describe(v)}\"",
+        .Sym(_) => "symbol",
+        .BigInt(_) => "bigint",
+        .Obj(_) => if vm.is_callable(v) { "function" } else { "object" },
+    }
+}
+
+pub fn Vm.throw_not_function(mut vm: Vm, v: Value) -> Throw {
+    let d = vm.describe_typed(v)
+    vm.throw_type("$d is not a function")
+}
+
+pub fn Vm.throw_not_iterable(mut vm: Vm, v: Value) -> Throw {
+    let d = vm.describe_typed(v)
+    vm.throw_type("$d is not iterable (cannot read property Symbol(Symbol.iterator))")
+}
+
+/// Reading a let, const or class binding, or `this` of a derived constructor, too early.
+pub fn Vm.throw_tdz(mut vm: Vm, name: u32) -> Throw {
+    let n = vm.str_to_utf8(name)
+    if n == "this" { return vm.throw_reference("Must call super constructor in derived class before accessing 'this' or returning from derived constructor") }
+    vm.throw_reference("Cannot access '$n' before initialization")
+}
+
+/// "Method X called on incompatible receiver Y"
+pub fn Vm.throw_receiver(mut vm: Vm, method: str, this: Value) -> Throw {
+    let d = vm.describe(this)
+    vm.throw_type("Method $method called on incompatible receiver $d")
+}
+
+/// "[object Array]" for arrays, "object '#<Foo>'" and "string 'abc'" for a failed assignment.
+pub fn Vm.describe_target(mut vm: Vm, v: Value) -> str {
+    let d = vm.describe(v)
+    match v {
+        .Obj(_) => "object '$d'",
+        .Str(_) => "string '$d'",
+        .Num(_) => "number '$d'",
+        .Bool(_) => "boolean '$d'",
+        .Sym(_) => "symbol '$d'",
+        _ => "bigint '$d'",
+    }
+}
+
+/// Why assigning `key` on `base` failed in strict mode.
+pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw {
+    let kd = vm.key_display(key)
+    let d = vm.describe(base)
+    let at = base
+    loop {
+        let .Obj(o) = at else { break }
+        if vm.objs[o.to_u64()].kind is .Proxy { .. } {
+            return vm.throw_type("'set' on proxy: trap returned falsish for property '$kd'")
+        }
+        if vm.get_own_desc(o, key) is .Some(own) {
+            if own.has_get || own.has_set { return vm.throw_type("Cannot set property $kd of $d which has only a getter") }
+            let t = vm.describe_target(base)
+            return vm.throw_type("Cannot assign to read only property '$kd' of $t")
+        }
+        let p = vm.objs[o.to_u64()].proto
+        at = p
+    }
+    if base is .Obj(_) { return vm.throw_type("Cannot add property $kd, object is not extensible") }
+    let t = vm.describe_target(base)
+    if base is .Str(_) && kd == "length" { return vm.throw_type("Cannot assign to read only property '$kd' of $t") }
+    vm.throw_type("Cannot create property '$kd' on $t")
+}
+
+pub fn Vm.throw_proto_failed(mut vm: Vm, o: u32, p: Value) -> Throw {
+    if o == vm.intr[I_OBJECT_PROTO] { return vm.throw_type("Immutable prototype object 'Object.prototype' cannot have their prototype set") }
+    if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.throw_type("'setPrototypeOf' on proxy: trap returned falsish for property 'undefined'") }
+    let _ = p
+    if vm.objs[o.to_u64()].extensible { return vm.throw_type("Cyclic __proto__ value") }
+    let d = vm.describe(.Obj(o))
+    vm.throw_type("$d is not extensible")
+}
+
+// ---------------------------------------------------------------- source text of expressions
+
+const PART: str = "(intermediate value)"
+
+/// Prints an expression the way V8 names a callee: calls as "f(...)", what it has no text for as
+/// "(intermediate value)".
+fn expr_text(a: Ast, e: u32) -> str {
+    match a.node(e) {
+        .Ident(id) => pool_text(a, id),
+        .This => "this",
+        .Null => "null",
+        .True => "true",
+        .False => "false",
+        .Num(n) => { let u = number_to_units(n); utf8_of(u.view_of()) },
+        .Str(id) => "\"${pool_text(a, id)}\"",
+        .Regex { body, flags } => "/${pool_text(a, body)}/${pool_text(a, flags)}",
+        .Paren(x) | .OptChain(x) | .Await(x) => expr_text(a, x),
+        .Spread(x) => "(...${expr_text(a, x)})",
+        .Member { obj, name, optional } => "${expr_text(a, obj)}${if optional { "?" } else { "" }}.${pool_text(a, name)}",
+        .PrivateMember { obj, name, optional } => "${expr_text(a, obj)}${if optional { "?." } else { "" }}[#${pool_text(a, name)}]",
+        .Index { obj, prop, optional } => {
+            let base = expr_text(a, obj)
+            if a.node(prop) is .Str(id) { return "$base${if optional { "?" } else { "" }}.${pool_text(a, id)}" }
+            "$base${if optional { "?." } else { "" }}[${expr_text(a, prop)}]"
+        },
+        .Call { callee, .. } => "${expr_text(a, callee)}(...)",
+        .Array(l) => {
+            let out = "["
+            for i in 0..l.len {
+                if i > 0 { out = "$out," }
+                let x = a.item(l, i)
+                if x != NONE { out = "$out${expr_text(a, x)}" }
+            }
+            "$out]"
+        },
+        .Object(l) => {
+            let out = "{"
+            for i in 0..l.len { out = "$out$PART" }
+            "$out}"
+        },
+        .Binary { op, l, r } | .Logical { op, l, r } => "(${expr_text(a, l)} ${op_text(op)} ${expr_text(a, r)})",
+        .Unary { op, arg } => "(${op_text(op)}${if op >= OP_TYPEOF { " " } else { "" }}${expr_text(a, arg)})",
+        .Update { op, prefix, arg } => if prefix { "(${op_text(op)}${expr_text(a, arg)})" } else { "(${expr_text(a, arg)}${op_text(op)})" },
+        .Seq(l) => {
+            let out = "("
+            for i in 0..l.len { out = "$out${if i > 0 { " , " } else { "" }}${expr_text(a, a.item(l, i))}" }
+            "$out)"
+        },
+        _ => PART,
+    }
+}
+
+fn pool_text(a: Ast, id: u32) -> str { utf8_of(a.pool.items[id.to_u64()].view_of()) }
+
+fn op_text(op: u8) -> str {
+    match op {
+        OP_TYPEOF => "typeof",
+        OP_VOID => "void",
+        OP_DELETE => "delete",
+        OP_IN => "in",
+        OP_INSTANCEOF => "instanceof",
+        P_LT => "<",
+        P_GT => ">",
+        P_LE => "<=",
+        P_GE => ">=",
+        P_EQ => "==",
+        P_NE => "!=",
+        P_SEQ => "===",
+        P_SNE => "!==",
+        P_PLUS => "+",
+        P_MINUS => "-",
+        P_STAR => "*",
+        P_SLASH => "/",
+        P_PERCENT => "%",
+        P_STARSTAR => "**",
+        P_INC => "++",
+        P_DEC => "--",
+        P_SHL => "<<",
+        P_SAR => ">>",
+        P_SHR => ">>>",
+        P_AMP => "&",
+        P_PIPE => "|",
+        P_CARET => "^",
+        P_BANG => "!",
+        P_TILDE => "~",
+        P_AND => "&&",
+        P_OR => "||",
+        P_NULLISH => "??",
+        _ => "?",
+    }
+}
+
+/// The syntax tree of the running function's script, parsed again: messages are rare, and
+/// keeping every tree in memory for them is not worth it.
+priv fn Vm.running_ast(vm: Vm) -> Option<(Ast, u32)> {
+    let n = vm.frames.len()
+    if n == 0 { return .None }
+    let f = vm.frames[n - 1]
+    let pi = f.proto.to_u64()
+    let si = vm.protos[pi].script.to_u64()
+    let pc = if f.pc > 0 { f.pc - 1 } else { 0 }
+    let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { return .None }
+    let src = vm.scripts[si].src.clone()
+    let script = try parse_program(src.clone(), false, false)
+    if script is .Ok(a) { return .Some((move a, pos)) }
+    let module = try parse_program(move src, true, false)
+    if module is .Ok(b) { return .Some((move b, pos)) }
+    .None
+}
+
+/// "f.g is not a function" for the call the interpreter is executing, with `what` after the callee.
+pub fn Vm.throw_callee(mut vm: Vm, f: Value, construct: bool) -> Throw {
+    let what = if construct { "is not a constructor" } else { "is not a function" }
+    if vm.running_ast() is .Some((a, pos)) {
+        for i in 0..a.nodes.len() {
+            if a.nodes[i].pos != pos { continue }
+            let callee = match a.nodes[i].n {
+                .Call { callee, .. } => if construct { NONE } else { callee },
+                .TaggedTemplate { tag, .. } => if construct { NONE } else { tag },
+                .New { callee, .. } => if construct { callee } else { NONE },
+                _ => NONE,
+            }
+            if callee != NONE { return vm.throw_type("${expr_text(a, callee)} $what") }
+        }
+    }
+    let d = vm.describe_typed(f)
+    vm.throw_type("$d $what")
+}
+
+/// "xs is not iterable" for the expression being iterated.
+pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw {
+    if vm.running_ast() is .Some((a, pos)) {
+        for i in 0..a.nodes.len() {
+            let e = match a.nodes[i].n {
+                .ForOf { right, .. } => right,
+                .Spread(x) => x,
+                .Assign { target, value, .. } => if a.node(target) is .Array(_) { value } else { NONE },
+                .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
+                _ => NONE,
+            }
+            if e == NONE || a.pos(e) != pos { continue }
+            return vm.throw_type("${expr_text(a, e)} is not iterable")
+        }
+    }
+    vm.throw_not_iterable(v)
+}
+
+/// "Cannot destructure property 'x' of 'v' as it is undefined."
+pub fn Vm.throw_destructure(mut vm: Vm, v: Value) -> Throw {
+    let d = vm.describe(v)
+    if vm.running_ast() is .Some((a, pos)) {
+        let prop = ""
+        let pat: u32 = NONE
+        for i in 0..a.nodes.len() {
+            if a.nodes[i].n is .Object(l) {
+                if l.len > 0 && a.pos(a.item(l, 0)) == pos {
+                    pat = i.to_u32()
+                    if a.node(a.item(l, 0)) is .Prop { key, computed: false, kind, .. } {
+                        if kind != PROP_SPREAD {
+                            prop = match a.node(key) { .Ident(id) | .Str(id) => pool_text(a, id), .Num(_) => expr_text(a, key), _ => "" }
+                        }
+                    }
+                    break
+                }
+            }
+        }
+        if prop != "" {
+            let from = if v is .Null { "object null" } else { "undefined" }
+            for i in 0..a.nodes.len() {
+                match a.nodes[i].n {
+                    .Declarator { target, init } => if target == pat && init != NONE { from = expr_text(a, init) },
+                    .Assign { target, value, .. } => if target == pat { from = expr_text(a, value) },
+                    _ => {},
+                }
+            }
+            return vm.throw_type("Cannot destructure property '$prop' of '$from' as it is $d.")
+        }
+    }
+    vm.throw_type("Cannot destructure '$d' as it is $d.")
+}
+
+// ---------------------------------------------------------------- unexpected tokens
+
+/// The message for a token the grammar does not allow here.
+pub fn Parser.unexpected(p: Parser) -> str {
+    let text = std.text.from_utf8_slice(p.l.src[p.tok.start.to_u64()..p.tok.end.to_u64()]) ?? ""
+    match p.tok.kind {
+        TK_PRIVATE => "Private field '$text' must be declared in an enclosing class",
+        TK_EOF => "Unexpected end of input",
+        TK_NUM | TK_BIGINT => "Unexpected number",
+        TK_STR => "Unexpected string",
+        TK_TEMPLATE => "Unexpected template string",
+        TK_NAME => {
+            let id = p.tok.sval
+            if id == KW_IMPORT && !p.is_module { "Cannot use import statement outside a module" }
+            else if id == KW_ENUM { "Unexpected reserved word" }
+            else if is_reserved_word(id, false) { "Unexpected token '$text'" }
+            else if p.strict && is_reserved_word(id, true) { "Unexpected strict mode reserved word" }
+            else { "Unexpected identifier '$text'" }
+        },
+        _ => if p.tok.op == P_AT || p.tok.op == P_HASH { "Invalid or unexpected token" } else { "Unexpected token '$text'" },
+    }
+}

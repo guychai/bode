@@ -27,10 +27,10 @@ const OUT_DIR = path.join(ROOT, "tests/test262");
 
 // Features we deliberately skip (host- or proposal-specific, not planned soon).
 const SKIP_FEATURES = new Set([
-  "Atomics", "SharedArrayBuffer", "Atomics.waitAsync", "Atomics.pause", "Temporal", "Intl",
+  "Temporal", "Intl",
   "tail-call-optimization", "IsHTMLDDA", "cross-realm", "host-gc-required",
   "Intl.Locale-info", "Intl.DurationFormat", "ShadowRealm", "import-defer", "source-phase-imports",
-  "source-phase-imports-module-source", "explicit-resource-management", "decorators",
+  "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "uint8array-base64", "Math.sumPrecise",
   "json-parse-with-source", "immutable-arraybuffer", "nonextensible-applies-to-private",
   "upsert", "joint-iteration", "iterator-sequencing", "await-dictionary", "canonical-tz",
@@ -170,7 +170,9 @@ async function main() {
       const rel = files[next++];
       const src = fs.readFileSync(path.join(TEST_DIR, rel), "utf8");
       const meta = parseMeta(src);
-      const skipped = meta.features.find(f => SKIP_FEATURES.has(f));
+      const skipped = meta.features.find(f => SKIP_FEATURES.has(f)) ||
+        // these start other agents, or need a main thread that may not block
+        (src.includes("$262.agent") || meta.flags.includes("CanBlockIsFalse") ? "agents" : undefined);
       if (skipped) { results.set(rel, { status: "skip", why: skipped }); finished++; continue; }
       const raw = meta.flags.includes("raw");
       const isModule = meta.flags.includes("module");
