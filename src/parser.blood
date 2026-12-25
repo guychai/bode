@@ -96,6 +96,8 @@ pub struct Parser {
     in_class_field: bool
     /// Inside a class static block (not crossing non-arrow functions): await/arguments are errors.
     in_static_block: bool
+    /// Inside a class field initializer or static block, arrows included: no `arguments`.
+    no_arguments: bool
     is_module: bool
     /// Index into `funcs` of the function whose body is being parsed.
     cur_func: u32
@@ -111,7 +113,7 @@ pub fn Parser.new(move src: Vec<u8>, is_module: bool) -> Parser {
     Parser {
         l, tok: Token {}, prev_end: 0, nodes: [], lists: [], funcs: [], classes: [], scratch: [], rest_comma: [],
         strict: is_module, in_function: false, in_async: is_module, in_generator: false,
-        in_class_field: false, in_static_block: false, is_module, cur_func: 0, loop_depth: 0, switch_depth: 0, labels: [],
+        in_class_field: false, in_static_block: false, no_arguments: false, is_module, cur_func: 0, loop_depth: 0, switch_depth: 0, labels: [],
     }
 }
 
@@ -139,7 +141,7 @@ priv fn Parser.finish_program(move p: Parser) -> Ast fails { SyntaxError } {
 pub fn parse_eval(move src: Vec<u8>, strict: bool, in_field: bool) -> Ast fails { SyntaxError } {
     let p = Parser.new(move src, false)
     p.strict = strict
-    p.in_class_field = in_field
+    p.no_arguments = in_field
     p.finish_program()?
 }
 
@@ -219,7 +221,7 @@ pub fn is_reserved_word(id: u32, strict: bool) -> bool {
             id == KW_FINALLY || id == KW_SWITCH || id == KW_CASE || id == KW_DEFAULT || id == KW_NEW ||
             id == KW_DELETE || id == KW_TYPEOF || id == KW_VOID || id == KW_IN || id == KW_INSTANCEOF ||
             id == KW_THIS || id == KW_SUPER || id == KW_NULL || id == KW_TRUE || id == KW_FALSE ||
-            id == KW_DEBUGGER || id == KW_WITH || id == KW_IMPORT || id == KW_EXPORT || id == KW_ENUM {
+            id == KW_EXTENDS || id == KW_DEBUGGER || id == KW_WITH || id == KW_IMPORT || id == KW_EXPORT || id == KW_ENUM {
             return true
         }
         if strict && (id == KW_LET || id == KW_STATIC || id == KW_YIELD || id == KW_IMPLEMENTS ||
@@ -264,6 +266,7 @@ pub fn Parser.check_binding_name(p: Parser, id: u32, pos: u32) fails { SyntaxErr
 pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List fails { SyntaxError } {
     let mark = p.scratch.len()
     let in_prologue = directives
+    let octal_directive = false
     while true {
         if end == P_EOF_SENTINEL { if p.tok.kind == TK_EOF { break } }
         else if p.is_punct(end) { break }
@@ -282,7 +285,8 @@ pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List fails
                         p.strict = true
                         p.funcs[p.cur_func.to_u64()].strict = true
                     }
-                    if t.legacy_octal && p.strict { fail p.err("octal escape in strict mode") }
+                    if t.legacy_octal { octal_directive = true }
+                    if octal_directive && p.strict { fail p.err("octal escape in strict mode") }
                     p.advance()?
                     p.consume_semi()?
                     let s = p.add(N.Str(t.sval), t.start)
@@ -406,7 +410,8 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
             p.expect(P_LPAREN)?
             let obj = p.parse_expression(false)?
             p.expect(P_RPAREN)?
-            let body = p.parse_sub_statement()?
+            let body = p.parse_statement()?
+            p.check_not_labelled_fn(body)?
             return p.add(N.With { obj, body }, start)
         }
         if id == KW_FUNCTION { fail p.err("function declaration not allowed in statement position") }
@@ -415,6 +420,14 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
             let nt = p.peek()?
             if nt.kind == TK_PUNCT && nt.op == P_LBRACK { fail p.err("lexical declaration not allowed in statement position") }
         }
+        if id == KW_ASYNC {
+            let nt = p.peek()?
+            if nt.kind == TK_NAME && nt.sval == KW_FUNCTION && !nt.nl_before && !nt.escaped {
+                fail p.err("async function declaration not allowed in statement position")
+            }
+        }
+    }
+    if p.tok.kind == TK_NAME {
         // Labeled statement
         if p.is_ident_tok() {
             let nt = p.peek()?
@@ -429,6 +442,7 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
                 if p.is_kw(KW_FUNCTION) {
                     if p.strict { fail p.err("labelled function in strict mode") }
                     body = p.parse_function_decl(false, p.tok.start)?
+                    p.check_plain_function(body)?
                 } else {
                     body = p.parse_statement()?
                 }
@@ -442,9 +456,11 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.ExprStmt(e), start)
 }
 
-/// Body of if/with/labels: a Statement, plus Annex B function declarations in sloppy `if`.
-priv fn Parser.parse_sub_statement(mut p: Parser) -> u32 fails { SyntaxError } {
-    p.parse_statement()?
+/// Generators are not allowed where Annex B permits plain function declarations.
+priv fn Parser.check_plain_function(p: Parser, n: u32) fails { SyntaxError } {
+    if p.node(n) is .FuncDecl(fi) {
+        if p.funcs[fi.to_u64()].is_generator { fail p.err("generator declaration not allowed in statement position") }
+    }
 }
 
 priv fn Parser.parse_loop_body(mut p: Parser) -> u32 fails { SyntaxError } {
@@ -491,16 +507,20 @@ priv fn Parser.parse_if_branch(mut p: Parser) -> u32 fails { SyntaxError } {
     if !p.strict && p.is_kw(KW_FUNCTION) {
         let start = p.tok.start
         let f = p.parse_function_decl(false, start)?
+        p.check_plain_function(f)?
         let mark = p.scratch.len()
         p.scratch.push(f)
         let l = p.finish_list(mark)
         return p.add(N.Block(l), start)
     }
-    p.parse_statement()?
+    let s = p.parse_statement()?
+    p.check_not_labelled_fn(s)?
+    s
 }
 
 pub fn Parser.parse_var_statement(mut p: Parser, kind: u8) -> u32 fails { SyntaxError } {
     let d = p.parse_var_decl(kind, false)?
+    if p.node(d) is .VarDecl { decls, .. } { p.check_decls_initialized(kind, decls)? }
     p.consume_semi()?
     d
 }
@@ -695,7 +715,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 fails { SyntaxError } {
             }
             if p.is_kw(KW_OF) || p.is_kw(KW_IN) {
                 if p.node(init) is .Assign { .. } { fail SyntaxError { pos: es, msg: "invalid for-in/of left-hand side" } }
-                p.to_assign_target(init, true)?
+                if p.strict || !(p.node(p.unparen(init)) is .Call { .. }) { p.to_assign_target(init, true)? }
             }
         }
     }
@@ -704,6 +724,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 fails { SyntaxError } {
         let right = p.parse_assign(false)?
         p.expect(P_RPAREN)?
         let body = p.parse_loop_body()?
+        p.check_for_head(init, body)?
         return p.add(N.ForOf { left: init, right, body, is_await }, start)
     }
     if is_await { fail p.err("for await requires of") }
@@ -712,6 +733,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 fails { SyntaxError } {
         let right = p.parse_expression(false)?
         p.expect(P_RPAREN)?
         let body = p.parse_loop_body()?
+        p.check_for_head(init, body)?
         return p.add(N.ForIn { left: init, right, body }, start)
     }
     if init != NONE {
@@ -729,6 +751,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 fails { SyntaxError } {
     if !p.is_punct(P_RPAREN) { update = p.parse_expression(false)? }
     p.expect(P_RPAREN)?
     let body = p.parse_loop_body()?
+    p.check_for_head(init, body)?
     p.add(N.For { init, cond, update, body }, start)
 }
 
@@ -767,6 +790,7 @@ priv fn Parser.parse_try(mut p: Parser) -> u32 fails { SyntaxError } {
             p.expect(P_RPAREN)?
         }
         handler = p.parse_block()?
+        p.check_catch_param(param, handler)?
     }
     if p.eat_kw(KW_FINALLY)? {
         finalizer = p.parse_block()?
@@ -846,6 +870,8 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     p.in_generator = is_gen
     p.in_class_field = false
     p.in_static_block = false
+    let saved_no_args = p.no_arguments
+    p.no_arguments = false
     p.loop_depth = 0
     p.switch_depth = 0
     let labels_backup = std.mem.take(mut p.labels)
@@ -873,6 +899,7 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     p.switch_depth = saved_switch
     p.in_class_field = saved_field
     p.in_static_block = saved_static_block
+    p.no_arguments = saved_no_args
     fi
 }
 
@@ -1067,11 +1094,14 @@ priv fn Parser.parse_static_block(mut p: Parser, start: u32) -> u32 fails { Synt
     p.switch_depth = 0
     let saved_static_block = p.in_static_block
     p.in_static_block = true
+    let saved_no_args = p.no_arguments
+    p.no_arguments = true
     p.expect(P_LBRACE)?
     let body = p.parse_body(false, P_RBRACE)?
     p.check_list_redeclarations(body, true)?
     p.expect(P_RBRACE)?
     p.in_static_block = saved_static_block
+    p.no_arguments = saved_no_args
     p.funcs[fi.to_u64()].body = body
     p.funcs[fi.to_u64()].end = p.prev_end
     p.cur_func = saved_func
@@ -1136,7 +1166,8 @@ priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool,
     if p.is_punct(P_STAR) { p.advance()?; is_gen = true }
     if !is_async && !is_gen && (p.is_kw(KW_GET) || p.is_kw(KW_SET)) {
         let nt = p.peek()?
-        if !(nt.kind == TK_PUNCT && (nt.op == P_LPAREN || nt.op == P_COMMA || nt.op == P_COLON || nt.op == P_RBRACE || nt.op == P_ASSIGN || nt.op == P_SEMI)) {
+        // `get` followed by `*` is a field named get (class bodies, by semicolon insertion)
+        if !(nt.kind == TK_PUNCT && (nt.op == P_LPAREN || nt.op == P_COMMA || nt.op == P_COLON || nt.op == P_RBRACE || nt.op == P_ASSIGN || nt.op == P_SEMI || nt.op == P_STAR)) {
             accessor = if p.is_kw(KW_GET) { PROP_GET } else { PROP_SET }
             p.advance()?
         }
@@ -1184,6 +1215,8 @@ priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool,
             p.in_async = false
             p.in_generator = false
             p.in_class_field = true
+            let saved_no_args = p.no_arguments
+            p.no_arguments = true
             p.in_function = false
             let e = p.parse_assign(false)?
             if !computed {
@@ -1196,6 +1229,7 @@ priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool,
             p.in_async = saved_async
             p.in_generator = saved_gen
             p.in_class_field = saved_field
+            p.no_arguments = saved_no_args
             p.in_function = saved_in_function
             value = p.add(N.Func(fi), ms)
         }
@@ -1299,6 +1333,7 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
                             let a = p.list_item(args, i)
                             if p.node(a) is .Spread(st) {
                                 if p.node(st) is .Assign { .. } { fail p.err("rest parameter may not have a default initializer") }
+                                if p.rest_comma.contains(a) { fail p.err("rest parameter may not have a trailing comma") }
                             }
                             p.to_param(a)?
                             p.scratch.push(a)
@@ -1332,15 +1367,19 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
     }
     if p.tok.kind == TK_PUNCT && is_assign_op(p.tok.op) {
         let op = p.tok.op
+        let was_paren = p.node(left) is .Paren(_)
+        let is_call = p.node(p.unparen(left)) is .Call { .. }
         if op == P_ASSIGN {
-            p.to_assign_target(left, true)?
+            // Annex B: f() = 1 is a runtime ReferenceError in sloppy mode
+            if p.strict || !is_call { p.to_assign_target(left, true)? }
         } else {
+            if is_call && (op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN) { fail p.err("invalid assignment target") }
             p.check_simple_target(left)?
         }
         p.advance()?
         let value = p.parse_assign(no_in)?
         if op == P_ASSIGN || op == P_AND_ASSIGN || op == P_OR_ASSIGN || op == P_NULLISH_ASSIGN {
-            if p.node(left) is .Ident(name) { p.set_anon_name(value, name) }
+            if !was_paren { if p.node(left) is .Ident(name) { p.set_anon_name(value, name) } }
         }
         return p.add(N.Assign { op, target: left, value }, start)
     }
@@ -1386,6 +1425,8 @@ priv fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, sta
     p.in_function = true
     p.in_async = is_async
     p.in_generator = false
+    let saved_static_block = p.in_static_block
+    p.in_static_block = false
     p.loop_depth = 0
     p.switch_depth = 0
     let labels_backup = std.mem.take(mut p.labels)
@@ -1406,6 +1447,7 @@ priv fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, sta
         p.validate_params(fi)?
     }
     p.strict = saved_strict
+    p.in_static_block = saved_static_block
     p.labels = labels_backup
     p.cur_func = saved_func
     p.in_function = saved_in_function
@@ -1579,7 +1621,7 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 fai
         if !p.is_kw(KW_IN) || no_in { fail p.err("unexpected private name") }
         let pn = p.add(N.PrivateName(id), start)
         p.advance()?
-        let r = p.parse_binary(9, no_in)?
+        let r = p.parse_binary(8, no_in)?
         left = p.add(N.Binary { op: OP_PRIVATE_IN, l: pn, r }, start)
     } else {
         left = p.parse_unary()?
@@ -1787,6 +1829,7 @@ priv fn Parser.parse_arguments(mut p: Parser) -> List fails { SyntaxError } {
             let a = p.parse_assign(false)?
             let sp = p.add(N.Spread(a), s)
             p.scratch.push(sp)
+            if p.is_punct(P_COMMA) { p.rest_comma.push(sp) }
         } else {
             let a = p.parse_assign(false)?
             p.scratch.push(a)
@@ -1931,7 +1974,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { SyntaxError } {
         if id == KW_AWAIT && p.in_class_field { fail p.err("await in class field") }
         fail p.err("unexpected reserved word")
     }
-    if id == KW_ARGUMENTS && (p.in_class_field || p.in_static_block) { fail p.err("arguments in class field") }
+    if id == KW_ARGUMENTS && p.no_arguments { fail p.err("arguments in class field") }
     p.advance()?
     p.add(N.Ident(id), start)
 }
@@ -1944,11 +1987,14 @@ priv fn Parser.parse_function_expr(mut p: Parser, is_async: bool, is_gen: bool, 
         let saved_gen = p.in_generator
         p.in_async = is_async
         p.in_generator = is_gen
+        let saved_block = p.in_static_block
+        p.in_static_block = false
         let npos = p.tok.start
         name = p.parse_ident_name_checked()?
         p.in_async = saved_async
         p.in_generator = saved_gen
         p.check_binding_name(name, npos)?
+        p.in_static_block = saved_block
     }
     let fi = p.parse_function_rest(name, FK_NORMAL, is_async, is_gen, start)?
     if name != NONE { p.funcs[fi.to_u64()].is_named_expr = true }
@@ -2042,7 +2088,7 @@ priv fn Parser.parse_object_literal(mut p: Parser) -> u32 fails { SyntaxError } 
                 if !p.ident_ok(t.sval) { fail p.err("unexpected reserved word") }
                 if t.escaped && is_reserved_word(t.sval, p.strict) { fail p.err("keyword must not contain escapes") }
                 if t.sval == KW_AWAIT && p.in_static_block { fail p.err("await in class static block") }
-                if t.sval == KW_ARGUMENTS && (p.in_class_field || p.in_static_block) { fail p.err("arguments in class field") }
+                if t.sval == KW_ARGUMENTS && p.no_arguments { fail p.err("arguments in class field") }
                 p.advance()?
                 let key = p.add(N.Ident(t.sval), ps)
                 let value = p.add(N.Ident(t.sval), ps)

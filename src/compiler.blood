@@ -51,6 +51,8 @@ pub enum Ctl {
     Iter,
     /// for-await iterator record [iter next] (closed with an awaited return()).
     AsyncIter,
+    /// Iterator record in registers n, n + 1 (array destructuring).
+    IterRegs(u32),
     Breakable { labels_start: u32, labels_len: u32, is_loop: bool, brk: u32, cont: u32 },
 }
 
@@ -1030,6 +1032,12 @@ pub fn Compiler.compile_var_decl(mut c: Compiler, kind: u8, decls: List) fails {
             c.compile_binding_init(target)?
             continue
         }
+        if kind == DECL_VAR && c.node(target) is .Ident(_) {
+            let N.Ident(id) = c.node(target) else { continue }
+            c.compile_name_assign(c.atom(id), init)?
+            let _ = c.emit(Op.Pop)
+            continue
+        }
         c.compile_expr(init)?
         if kind == DECL_VAR {
             c.compile_pattern_assign(target)?
@@ -1078,121 +1086,11 @@ pub fn Compiler.compile_pattern_assign(mut c: Compiler, target: u32) fails { Syn
             let _ = c.emit(Op.Rot3)
             let _ = c.emit(Op.SetElem)
         },
+        .Call { .. } => {
+            c.compile_expr(target)?
+            let _ = c.emit(Op.ThrowRef(A_EMPTY))
+        },
         _ => c.compile_destructure(target, false)?,
-    }
-}
-
-/// Destructures the value on top of stack into the pattern. Leaves the value on the stack.
-/// `init`: bindings are initialized (declarations) rather than assigned.
-pub fn Compiler.compile_destructure(mut c: Compiler, pat: u32, init: bool) fails { SyntaxError } {
-    match c.node(pat) {
-        .Assign { target, value, .. } => {
-            // default value: [v] -> v === undefined ? default : v
-            let _ = c.emit(Op.Dup)
-            let _ = c.emit(Op.Undef)
-            let _ = c.emit(Op.StrictEq)
-            let j = c.emit(Op.JmpIfFalse(0))
-            let _ = c.emit(Op.Pop)
-            c.compile_expr(value)?
-            c.patch_here(j)
-            c.compile_destructure(target, init)?
-        },
-        .Ident(id) => {
-            let _ = c.emit(Op.Dup)
-            if init { c.compile_binding_init(pat)? } else {
-                c.emit_set_name(c.atom(id))
-                let _ = c.emit(Op.Pop)
-            }
-        },
-        .Paren(inner) => c.compile_destructure(inner, init)?,
-        .Member { .. } | .Index { .. } | .PrivateMember { .. } => {
-            let _ = c.emit(Op.Dup)
-            c.compile_pattern_assign(pat)?
-            let _ = c.emit(Op.Pop)
-        },
-        .Object(l) => {
-            let _ = c.emit(Op.RequireObjectCoercible)
-            let has_rest = false
-            for i in 0..l.len {
-                if c.node(c.item(l, i)) is .Prop { kind: PROP_SPREAD, .. } { has_rest = true }
-            }
-            if has_rest { let _ = c.emit(Op.NewArray(0)) }
-            // stack: [v] or [v keys]
-            for i in 0..l.len {
-                let p = c.item(l, i)
-                let N.Prop { kind, key, computed, value, .. } = c.node(p) else { continue }
-                c.set_pos(p)
-                if kind == PROP_SPREAD {
-                    let _ = c.emit(Op.NewObject)
-                    let _ = c.emit(Op.CopyRest)
-                    c.compile_destructure(value, init)?
-                    let _ = c.emit(Op.Pop)
-                    continue
-                }
-                if has_rest {
-                    if computed {
-                        c.compile_expr(key)?
-                        let _ = c.emit(Op.ToPropertyKey)
-                    } else {
-                        let _ = c.emit(Op.Str(c.static_key_atom(key)?))
-                    }
-                    // [v keys k] -> record k in keys, then fetch v[k]
-                    let _ = c.emit(Op.Dup)
-                    let _ = c.emit(Op.Rot3)
-                    let _ = c.emit(Op.ArrayPush)
-                    let _ = c.emit(Op.Swap)
-                    let _ = c.emit(Op.Pick(2))
-                    let _ = c.emit(Op.Swap)
-                    let _ = c.emit(Op.GetElem)
-                } else if computed {
-                    let _ = c.emit(Op.Dup)
-                    c.compile_expr(key)?
-                    let _ = c.emit(Op.GetElem)
-                } else {
-                    let _ = c.emit(Op.Dup)
-                    let _ = c.emit(Op.GetProp(c.static_key_atom(key)?))
-                }
-                c.compile_destructure(value, init)?
-                let _ = c.emit(Op.Pop)
-            }
-            if has_rest { let _ = c.emit(Op.Pop) }
-        },
-        .Array(l) => {
-            // [v] -> [v iter next]
-            let _ = c.emit(Op.Dup)
-            let _ = c.emit(Op.GetIter)
-            let fi = c.f()
-            let jtry = c.emit(Op.TryStart(0))
-            c.fns[fi].ctl.push(Ctl.Try)
-            for i in 0..l.len {
-                let e = c.item(l, i)
-                if e == NONE {
-                    let _ = c.emit(Op.IterNextOrUndef)
-                    let _ = c.emit(Op.Pop)
-                    continue
-                }
-                if c.node(e) is .Spread(t) {
-                    let _ = c.emit(Op.IterRest)
-                    c.compile_destructure(t, init)?
-                    let _ = c.emit(Op.Pop)
-                    continue
-                }
-                let _ = c.emit(Op.IterNextOrUndef)
-                c.compile_destructure(e, init)?
-                let _ = c.emit(Op.Pop)
-            }
-            let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
-            let _ = c.emit(Op.TryEnd)
-            let _ = c.emit(Op.IterClose)
-            let jend = c.emit(Op.Jmp(0))
-            // throw while binding: [v iter next exc] -> close quietly, rethrow
-            c.patch_here(jtry)
-            let _ = c.emit(Op.Rot3)
-            let _ = c.emit(Op.IterCloseQuiet)
-            let _ = c.emit(Op.Throw)
-            c.patch_here(jend)
-        },
-        _ => fail c.err(pat, "invalid destructuring target"),
     }
 }
 
@@ -1298,6 +1196,7 @@ pub fn Compiler.emit_exit(mut c: Compiler, exit: Exit) fails { SyntaxError } {
                 if is_return { let _ = c.emit(Op.Rot3) }
                 c.emit_async_iter_close()
             },
+            .IterRegs(slot) => { let _ = c.emit(Op.IterRegsClose(slot)) },
             .Finally(r) => {
                 let ri = r.to_u64()
                 let kind: u32 = 2 + c.fns[fi].finallies[ri].exits.len().to_u32()
@@ -1788,7 +1687,7 @@ pub fn compound_op(op: u8) -> Op {
 
 priv fn Compiler.compile_unary(mut c: Compiler, op: u8, arg: u32) fails { SyntaxError } {
     if op == OP_TYPEOF {
-        if c.node(arg) is .Ident(id) {
+        if c.node(c.unparen(arg)) is .Ident(id) {
             c.emit_get_name(c.atom(id), true)
         } else {
             c.compile_expr(arg)?
@@ -1867,7 +1766,7 @@ priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32)
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
-            let _ = c.emit(Op.ToPropertyKey)
+            let _ = c.emit(Op.ToElemKey)
             let _ = c.emit(Op.Dup2)
             let _ = c.emit(Op.GetElem)
             let _ = c.emit(Op.ToNumeric)
@@ -1955,7 +1854,7 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
         .Index { obj, prop, .. } => {
             c.compile_expr(obj)?
             c.compile_expr(prop)?
-            let _ = c.emit(Op.ToPropertyKey)
+            let _ = c.emit(Op.ToElemKey)
             let _ = c.emit(Op.Dup2)
             let _ = c.emit(Op.GetElem)
             if logical {
@@ -1976,6 +1875,11 @@ priv fn Compiler.compile_assign(mut c: Compiler, op: u8, target: u32, value: u32
                 let _ = c.emit(compound_op(op))
                 let _ = c.emit(Op.SetElem)
             }
+        },
+        .Call { .. } => {
+            // Annex B: runtime ReferenceError
+            c.compile_expr(t)?
+            let _ = c.emit(Op.ThrowRef(A_EMPTY))
         },
         _ => fail c.err(target, "invalid assignment target"),
     }
@@ -2066,6 +1970,23 @@ pub fn Compiler.compile_callee(mut c: Compiler, callee: u32) fails { SyntaxError
         .Ident(id) => {
             c.emit_name_callee(c.atom(id))
         },
+        .OptChain(inner) => {
+            // (a?.b)(): the chain's this value is kept
+            let exits: Vec<u32> = []
+            let exits2: Vec<u32> = []
+            c.compile_chain_callee(inner, mut exits, mut exits2)?
+            let jend = c.emit(Op.Jmp(0))
+            let l1 = c.here()
+            for j in exits { c.patch(j, l1) }
+            let _ = c.emit(Op.Undef)
+            let l2 = c.here()
+            for j in exits2 { c.patch(j, l2) }
+            let _ = c.emit(Op.Pop)
+            let _ = c.emit(Op.Pop)
+            let _ = c.emit(Op.Undef)
+            let _ = c.emit(Op.Undef)
+            c.patch_here(jend)
+        },
         _ => {
             c.compile_expr(callee)?
             let _ = c.emit(Op.Undef)
@@ -2115,37 +2036,7 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
             let _ = c.emit(Op.PrivateGet)
         },
         .Call { callee, args, optional } => {
-            // callee with this
-            let sc = c.is_super_member(callee)
-            if sc { let _ = c.compile_class_callee(callee)? }
-            if !sc { match c.node(callee) {
-                .PrivateMember { obj, name, optional: popt } => {
-                    c.compile_chain_part(obj, mut exits, mut exits2)?
-                    if popt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
-                    let _ = c.emit(Op.Dup)
-                    c.emit_private(name, callee)?
-                    let _ = c.emit(Op.PrivateGet)
-                    let _ = c.emit(Op.Swap)
-                },
-                .Member { obj, name, optional: mopt } => {
-                    c.compile_chain_part(obj, mut exits, mut exits2)?
-                    if mopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
-                    let _ = c.emit(Op.GetPropKeep(c.atom(name)))
-                    let _ = c.emit(Op.Swap)
-                },
-                .Index { obj, prop, optional: iopt } => {
-                    c.compile_chain_part(obj, mut exits, mut exits2)?
-                    if iopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
-                    c.compile_expr(prop)?
-                    let _ = c.emit(Op.GetElemKeep)
-                    let _ = c.emit(Op.Swap)
-                },
-                .Ident(id) => c.emit_name_callee(c.atom(id)),
-                _ => {
-                    c.compile_chain_part(callee, mut exits, mut exits2)?
-                    let _ = c.emit(Op.Undef)
-                },
-            } }
+            c.compile_chain_callee(callee, mut exits, mut exits2)?
             if optional {
                 // [f this]: exit if f is nullish
                 let _ = c.emit(Op.Over)
@@ -2164,8 +2055,42 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
     }
 }
 
+/// Pushes [callee this] for a call inside an optional chain.
+priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: Vec<u32>, mut exits2: Vec<u32>) fails { SyntaxError } {
+    if c.is_super_member(c.unparen(callee)) || c.node(c.unparen(callee)) is .OptChain(_) { return c.compile_callee(callee)? }
+    match c.node(c.unparen(callee)) {
+        .PrivateMember { obj, name, optional: popt } => {
+            c.compile_chain_part(obj, mut exits, mut exits2)?
+            if popt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            let _ = c.emit(Op.Dup)
+            c.emit_private(name, callee)?
+            let _ = c.emit(Op.PrivateGet)
+            let _ = c.emit(Op.Swap)
+        },
+        .Member { obj, name, optional: mopt } => {
+            c.compile_chain_part(obj, mut exits, mut exits2)?
+            if mopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            let _ = c.emit(Op.GetPropKeep(c.atom(name)))
+            let _ = c.emit(Op.Swap)
+        },
+        .Index { obj, prop, optional: iopt } => {
+            c.compile_chain_part(obj, mut exits, mut exits2)?
+            if iopt { exits.push(c.emit(Op.JmpIfNullishUndef(0))) }
+            c.compile_expr(prop)?
+            let _ = c.emit(Op.GetElemKeep)
+            let _ = c.emit(Op.Swap)
+        },
+        .Ident(id) => c.emit_name_callee(c.atom(id)),
+        _ => {
+            c.compile_chain_part(callee, mut exits, mut exits2)?
+            let _ = c.emit(Op.Undef)
+        },
+    }
+}
+
 priv fn Compiler.compile_object(mut c: Compiler, l: List) fails { SyntaxError } {
     let _ = c.emit(Op.NewObject)
+    let has_proto = false
     for i in 0..l.len {
         let p = c.item(l, i)
         let N.Prop { kind, key, computed, value, .. } = c.node(p) else { continue }
@@ -2184,6 +2109,8 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) fails { SyntaxError } 
         if kind == PROP_INIT && !computed {
             let k = c.static_key_atom(key)?
             if k == A_PROTO && !(c.node(key) is .Num(_)) {
+                if has_proto { fail c.err(p, "duplicate __proto__ fields are not allowed in object literals") }
+                has_proto = true
                 c.compile_expr(value)?
                 let _ = c.emit(Op.SetProtoLit)
                 continue
@@ -2204,11 +2131,11 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) fails { SyntaxError } 
         let anon_name = computed && c.is_anonymous_fn(value)
         match kind {
             PROP_GET => {
-                if computed { let _ = c.emit(Op.SetFnName { prefix: 1 }) }
+                let _ = c.emit(Op.SetFnName { prefix: 1 })
                 let _ = c.emit(Op.DefineGetter)
             },
             PROP_SET => {
-                if computed { let _ = c.emit(Op.SetFnName { prefix: 2 }) }
+                let _ = c.emit(Op.SetFnName { prefix: 2 })
                 let _ = c.emit(Op.DefineSetter)
             },
             _ => {
@@ -2223,7 +2150,7 @@ priv fn Compiler.is_anonymous_fn(c: Compiler, v: u32) -> bool {
     match c.node(v) {
         .Func(fi) => c.ast.funcs[fi.to_u64()].name == NONE,
         .Class(ci) => c.ast.classes[ci.to_u64()].name == NONE,
-        .Paren(inner) => false,
+        .Paren(inner) => c.is_anonymous_fn(inner),
         _ => false,
     }
 }
