@@ -13,10 +13,13 @@ Node 26 (pinned in `mise.toml`).
 
 ## Status
 
-Pre-alpha. Scripts with functions, closures, destructuring, iterators, try/finally,
-getters/setters and the core built-ins (Object, Function, Array, String, Number,
-Boolean, Symbol, Math, Error) run. Classes, generators, async, Proxy, BigInt, RegExp,
-JSON, Map/Set, Promise and modules are not implemented yet.
+Pre-alpha. The engine passes **36,565 / 42,070 (86.9%)** of test262 (built-ins, language,
+annexB; 6,999 skipped by feature, e.g. Intl, Temporal, Atomics). Implemented: the full
+ES2025 language except modules, `with`, direct-eval scoping and tagged templates; built-ins
+including Object, Function, Array, String, Number, Boolean, Symbol, Math, Error,
+Iterator helpers, Proxy, Reflect, BigInt, JSON, Map/Set/WeakMap/WeakSet, WeakRef,
+FinalizationRegistry, Date, Promise, generators/async, and a from-scratch RegExp engine.
+Not yet: ArrayBuffer/typed arrays/DataView, modules, and the Node.js runtime.
 
 ## Build
 
