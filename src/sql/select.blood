@@ -81,6 +81,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
     if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0) }
     g.limits(sel, end)?
     s = g.a.sels[sel.to_u64()]
+    let est: i32 = if s.n_rows > 0 { s.n_rows - 1 } else { 320 }
     if order != 0 {
         // rows go through a sorter, unless the loops give them in order
         sort.on = true
@@ -106,6 +107,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         let brk = g.label()
         let cont = g.label()
         g.window_loop(sel, ret, row)?
+        est = std.num.min(est, g.est_rows)
         g.goto(brk)
         g.at(row)
         g.inner_loop(sel, -1, mut sort, distinct, 0, dist_cur, mut dest, cont, brk)?
@@ -115,6 +117,7 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
     } else if !s.aggregate && s.group == 0 {
         let flags = (if distinct { W_WANT_DISTINCT } else { 0u32 }) | (if s.n_rows > 0 { W_USE_LIMIT } else { 0 })
         let w = g.where_begin(s.src, s.where_, order, s.cols, flags, s.n_rows - 1)?
+        est = std.num.min(est, w.rows)
         if sort.on && w.ordered >= g.a.len(order) {
             g.code[sort.open.to_u64()] = Ins { op: .Noop }
             sort.on = false
@@ -124,8 +127,10 @@ fn Gen.select_inner(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { 
         g.inner_loop(sel, -1, mut sort, distinct, mode, dist_cur, mut dest, w.cont, w.brk)?
         g.where_end(mut w)?
     } else {
+        est = if s.group != 0 { std.num.min(est, 66) } else { 0 }
         g.aggregate(sel, mut sort, distinct, dist_cur, mut dest, end)?
     }
+    g.a.sels[sel.to_u64()].est = est
     if distinct { let _ = g.sub_plan_note("USE TEMP B-TREE FOR DISTINCT") }
     if sort.on {
         let _ = g.sub_plan_note("USE TEMP B-TREE FOR ORDER BY")
@@ -312,23 +317,25 @@ fn Gen.from_subqueries(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
         if it.sel == 0 { continue }
         let by = std.mem.replace(mut g.auth_by, g.auth_by.clone())
         if it.name != 0 { g.auth_by = g.a.text(it.name) } else { g.auth_by = "" }
-        let name = g.src_name(it)
+        let name = if it.name != 0 { g.a.text(it.name) } else { g.src_name(it) }
         if name == "" { let no = g.a.sels[it.sel.to_u64()].no; name = "(subquery-$no)"; g.a.srcs[src].items[i].label_no = no } else if it.alias == 0 && it.cte == 0 && it.name != 0 { }
-        let next_fixed = n > 1 && (g.a.srcs[src].items[1].jt & (JT_CROSS | JT_LEFT)) != 0 && (g.a.srcs[src].items[1].jt & JT_RIGHT) == 0
-        let one = i == 0 && (n == 1 || next_fixed) && (it.jt & JT_LTORJ) == 0 && !g.materialized(it)
-        let est = g.a.sels[it.sel.to_u64()]
+        g.drop_unused(it)
+        let one = g.as_coroutine(src, i)
         if one {
             let y = g.reg()
             let a = g.op(.InitCoroutine, y, 0, g.here() + 1)
             let d = Dest { kind: .Coroutine, reg: y }
-            let was = g.plan_push("CO-ROUTINE $name")
             let hoist = g.hoist
+            // rows of constants are not worth a mention
+            let consts = g.const_rows(it.sel)
+            let was = if consts { g.eqp_off += 1; 0 } else { g.plan_push("CO-ROUTINE $name") }
             g.select(it.sel, mut d)?
             g.hoist = hoist
-            g.plan_pop(was)
+            if consts { g.eqp_off -= 1; g.a.sels[it.sel.to_u64()].est = 200 } else { g.plan_pop(was) }
             g.op(.EndCoroutine, y, 0, 0)
             g.jump_here(a)
             g.a.srcs[src].items[i].coroutine = true
+            g.a.srcs[src].items[i].fill = a + 1
             g.a.srcs[src].items[i].yield_reg = y.cast_unsigned()
             g.a.srcs[src].items[i].result_reg = d.first.cast_unsigned()
             g.clear_temps()
@@ -337,6 +344,14 @@ fn Gen.from_subqueries(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
             let shared = false
             if it.cte != 0 && !it.correlated { for m in g.made { if m.cte == it.cte && m.sub == g.sub_no && g.same_cte(m.sel, it.sel) { g.op(.Gosub, m.ret, m.start, 0); g.op(.OpenDup, it.cur, m.cur, 0); shared = true; break } } }
             if shared { g.auth_by = move by; continue }
+            // and so is a view that was read before in this FROM
+            if !it.correlated {
+                if g.same_view(src, i, 0, i) is .Some(j) {
+                    let from = g.a.srcs[src].items[j].sel
+                    for m in g.made { if m.sel == from && m.sub == g.sub_no { g.op(.Gosub, m.ret, m.start, 0); g.op(.OpenDup, it.cur, m.cur, 0); shared = true; g.a.sels[it.sel.to_u64()].est = g.a.sels[from.to_u64()].est; break } }
+                }
+            }
+            if shared { g.note_rows(it); g.auth_by = move by; continue }
             let ret = g.reg()
             g.op(.Integer, 0, ret, 0)
             let start = g.here()
@@ -353,7 +368,60 @@ fn Gen.from_subqueries(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
             g.clear_temps()
             g.made.push(Made { cte: it.cte, sel: it.sel, start, ret, cur: it.cur, sub: g.sub_no })
         }
+        g.note_rows(it)
         g.auth_by = move by
+    }
+}
+/// Tells the planner how many rows a subquery may have.
+fn Gen.note_rows(mut g: Gen, it: SrcItem) {
+    let k = it.tab.no.to_u64()
+    if it.tab.db == DB_EPHEMERAL && k < g.eph.len() { let n = g.a.sels[it.sel.to_u64()].est; g.eph[k].rows = n }
+}
+/// Another use of the view of item `i` among the items `from..to`, unless either of them was changed for its place.
+fn Gen.same_view(g: Gen, src: u64, i: u64, from: u64, to: u64) -> Option<u64> {
+    let it = g.a.srcs[src].items[i]
+    if !it.view.some() || g.a.sels[it.sel.to_u64()].pushed { return .None }
+    for j in from..to {
+        let o = g.a.srcs[src].items[j]
+        if o.sel == 0 || o.coroutine || !o.view.some() || o.view.db != it.view.db || o.view.no != it.view.no || g.a.sels[o.sel.to_u64()].pushed { continue }
+        return .Some(j)
+    }
+    .None
+}
+/// Whether a subquery runs along with the loops instead of filling a table first, by the rules of SQLite.
+fn Gen.as_coroutine(g: Gen, src: u64, i: u64) -> bool {
+    let n = g.a.srcs[src].items.len()
+    if g.materialized(g.a.srcs[src].items[i]) || (g.a.srcs[src].items[0].jt & JT_LTORJ) != 0 { return false }
+    if g.same_view(src, i, i + 1, n) is .Some(_) { return false }
+    if i == 0 { return true }
+    let k = i
+    loop {
+        if (g.a.srcs[src].items[k].jt & (JT_OUTER | JT_LEFT | JT_RIGHT | JT_CROSS)) != 0 { return false }
+        if k == 0 { return true }
+        k -= 1
+        if g.a.srcs[src].items[k].sel != 0 { return false }
+    }
+    false
+}
+/// Columns of a subquery that nobody reads are not computed.
+fn Gen.drop_unused(mut g: Gen, it: SrcItem) {
+    if it.correlated || it.cte != 0 || it.recursive { return }
+    let chain = g.chain(it.sel)
+    for c in chain {
+        let q = g.a.sels[c.to_u64()]
+        if q.distinct || q.aggregate || q.group != 0 || q.recursive || q.values || (q.op != SO_ALL && q.op != SO_ONE) || g.has_window(c) { return }
+    }
+    let q = g.a.sels[it.sel.to_u64()]
+    let used = it.used
+    for i in 0..g.a.len(q.order) { let p = g.a.item(q.order, i).pos.to_u64(); if p > 0 { used |= 1u64 << std.num.min(p - 1, 63) } }
+    for c in chain {
+        let l = g.a.sels[c.to_u64()].cols
+        for j in 0..g.a.len(l) {
+            if (used & (1u64 << std.num.min(j, 63))) != 0 || g.a.op(g.a.item(l, j).e) == .Null { continue }
+            let e = g.a.add(Expr { op: .Null })
+            g.a.lists[l.to_u64()].items[j].e = e
+            g.a.sels[c.to_u64()].pushed = true
+        }
     }
 }
 pub struct Made { cte: u32, sel: u32, start: i32, ret: i32, cur: i32, sub: i32 }
@@ -404,8 +472,17 @@ fn Gen.compound(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlE
     if dest.first != 0 { dest.n = n }
     g.select(sel, mut dest)?
     g.a.sels[sel.to_u64()].prior = s.prior
+    let est = log_add(g.a.sels[sel.to_u64()].est, g.a.sels[s.prior.to_u64()].est)
+    if g.literal(s.limit) is .Some(.Int(m)) { if m > 0 { est = std.num.min(est, log_est(m.to_u64())) } }
+    g.a.sels[sel.to_u64()].est = est
     g.eqp = w2
     g.at(end)
+}
+/// VALUES with two rows or more, all of constants.
+fn Gen.const_rows(g: Gen, sel: u32) -> bool {
+    if !g.a.sels[sel.to_u64()].values || g.a.sels[sel.to_u64()].prior == 0 { return false }
+    for c in g.chain(sel) { let l = g.a.sels[c.to_u64()].cols; for k in 0..g.a.len(l) { if !g.is_const(g.a.item(l, k).e) { return false } } }
+    true
 }
 /// VALUES (..), (..): one row after the other.
 fn Gen.values(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr } {
@@ -413,9 +490,11 @@ fn Gen.values(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr
     let chain = g.chain(sel)
     let n = g.a.len(s.cols).to_i32()
     if dest.kind == .Eph { g.op(.OpenEphemeral, dest.cur, n, 0); dest.kind = .Table }
-    let _ = g.plan("SCAN ${chain.len()} CONSTANT ROWS")
+    if g.const_rows(sel) { let at = g.plan("SCAN ${chain.len()}-ROW VALUES CLAUSE"); if g.p.explain == 2 && g.eqp_off == 0 { g.code[at.to_u64()].p3 = 216 } }
+    else { let _ = g.plan("SCAN ${chain.len()} CONSTANT ROWS") }
     let _ = g.auth(AUTH_SELECT, .None, .None, .None)?
     let end = g.label()
+    g.a.sels[sel.to_u64()].est = chain.len().to_i32()
     g.limits(sel, end)?
     let q = g.a.sels[sel.to_u64()]
     // window functions in a row are a query of their own
@@ -497,6 +576,7 @@ fn Gen.merge(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr 
     let lim_b: u32 = 0
     g.a.sels[sel.to_u64()].limit = 0
     g.a.sels[sel.to_u64()].offset = 0
+    g.a.sels[sel.to_u64()].n_rows = 0
     if lim.limit_reg != 0 && op == SO_ALL {
         // no side has to give more than that
         lim_a = g.reg().cast_unsigned()
@@ -530,6 +610,8 @@ fn Gen.merge(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fails { SqlErr 
     g.a.sels[sel.to_u64()].limit_reg = lim.limit_reg
     g.a.sels[sel.to_u64()].offset_reg = lim.offset_reg
     g.a.sels[sel.to_u64()].order = saved_order
+    let (ea, eb) = (g.a.sels[left.to_u64()].est, g.a.sels[sel.to_u64()].est)
+    g.a.sels[sel.to_u64()].est = if op == SO_INTERSECT { std.num.min(ea, eb) } else if op == SO_EXCEPT { eb } else { log_add(ea, eb) }
     g.a.sels[sel.to_u64()].prior = left
     let limit = lim.limit_reg.cast_signed()
     let offset = lim.offset_reg.cast_signed()
@@ -637,6 +719,7 @@ fn Gen.recursive_select(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fail
     for i in first..chain.len() { if g.a.sels[chain[i].to_u64()].aggregate { fail logic_err("recursive aggregate queries not supported") }; g.collect_windows(chain[i]); if g.a.sels[chain[i].to_u64()].win != 0 { fail logic_err("cannot use window functions in recursive queries") } }
     g.a.sels[sel.to_u64()].recursive = false
     g.limits(sel, brk)?
+    let est: i32 = if g.a.sels[sel.to_u64()].n_rows > 0 { g.a.sels[sel.to_u64()].n_rows - 1 } else { 200 }
     let limit = g.a.sels[sel.to_u64()].limit_reg.cast_signed()
     let offset = g.a.sels[sel.to_u64()].offset_reg.cast_signed()
     g.a.sels[sel.to_u64()].limit = 0
@@ -710,4 +793,5 @@ fn Gen.recursive_select(mut g: Gen, sel: u32, mut dest: Dest) needs { Sys } fail
     g.a.sels[sel.to_u64()].order = s.order
     g.a.sels[sel.to_u64()].recursive = true
     let _ = fp
+    g.a.sels[sel.to_u64()].est = est
 }
