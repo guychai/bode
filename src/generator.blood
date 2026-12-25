@@ -442,7 +442,7 @@ pub fn Vm.gen_suspend(mut vm: Vm, fi: u64, v: Value, susp: u8) {
     }
     vm.handlers.truncate(k)
     let f = vm.frames[fi]
-    vm.gens.data[slot].frame = Frame { base: f.base - s32, locals: f.locals - s32, construct: false, entry: true, ..f }
+    vm.gens.data[slot].frame = Frame { base: f.base - s32, locals: f.locals - s32, construct: false, entry: true, ret: 0, ..f }
     vm.gens.data[slot].stack = seg
     vm.gens.data[slot].handlers = hs
     vm.gens.data[slot].sent = v
@@ -632,9 +632,19 @@ pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value nee
     .Obj(p)
 }
 
-priv fn Vm.gen_realm(vm: Vm, g: u32) -> u32 {
+pub fn Vm.gen_realm(vm: Vm, g: u32) -> u32 {
     let s = vm.gen_slot(g)
     if s == NONE.to_u64() { vm.realm } else { vm.gens.data[s].frame.realm }
+}
+
+/// Goes on with coroutine `g` after an await, whose promise has got value `v`.
+pub fn Vm.coroutine_wake(mut vm: Vm, g: u32, rejected: bool, v: Value) needs { Io } {
+    let caller = vm.realm
+    let hmark = vm.handles.len()
+    let r = try vm.gen_resume(g, if rejected { 1 } else { 0 }, v)
+    vm.coroutine_continue(g, r)
+    vm.handles.truncate(hmark)
+    vm.enter_realm(caller)
 }
 
 /// Handles the outcome of running coroutine `g` (async function or async generator).
@@ -699,6 +709,11 @@ pub fn Vm.await_subscribe(mut vm: Vm, g: u32, v: Value) needs { Io } fails { Thr
     }
     let p = vm.promise_resolve(pc, v)?
     vm.handles.push(p)
+    if !vm.node.promise_hooked {
+        vm.wait_for(p.obj_id(), g)
+        vm.handles.truncate(vm.handles.len() - 1)
+        return
+    }
     let onf = vm.native_closure(N_GENERATOR + 50, 1, .Obj(g))
     vm.handles.push(.Obj(onf))
     let onr = vm.native_closure(N_GENERATOR + 51, 1, .Obj(g))
@@ -831,6 +846,37 @@ pub fn Vm.generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) -> Value
         return vm.iter_result(sent, false)
     }
     vm.iter_result(r, true)
+}
+
+/// What `next` would give for a loop that only wants the value: that, or Empty at the end.
+pub fn Vm.generator_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io } fails { Throw } {
+    let g = it.obj_id()
+    let state = vm.gen_state(g)
+    if state == GS_DONE { return .Empty }
+    // a call of a native function, for stack traces
+    let base = vm.stack.len()
+    vm.stack.push(next)
+    vm.stack.push(it)
+    vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id: N_GENERATOR, construct: false })
+    vm.depth += 1
+    let r = try {
+        if state == GS_EXEC { fail vm.throw_type("Generator is already running") }
+        vm.gen_resume(g, 0, .Undef)?
+    }
+    vm.depth -= 1
+    vm.natives.truncate(vm.natives.len() - 1)
+    vm.stack.truncate(base)
+    if !(r? is .Empty) { return .Empty }
+    let sent = vm.gen_sent(g)
+    vm.set_gen_state(g, GS_YIELD)
+    // `yield*` hands on the result of the other iterator
+    if vm.gen_susp(g) == SUSP_YIELD_RAW { vm.step_value(sent)? } else { sent }
+}
+
+/// Where machine code goes on when `gen`, just suspended, is resumed.
+pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, at: u64) {
+    let slot = vm.gen_slot(gen.obj_id())
+    if slot != NONE.to_u64() { vm.gens.data[slot].frame.ret = at }
 }
 
 // ---------------------------------------------------------------- async-from-sync iterator

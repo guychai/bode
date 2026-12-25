@@ -1,0 +1,727 @@
+/// The JIT's translator: from the instructions of a function to machine code, one path at a time.
+///
+/// It goes along the code from a place where a frame really is, with the types that the values have there (jit_state.blood).
+/// Where paths meet, `goto` looks for a version of the code made for a state like the present one, brings the registers
+/// into the order that version expects and jumps; if none fits well enough, another version is made. A loop is so compiled
+/// again for what is known at the end of its first round, which moves the checks of things that stay as they are out of it.
+/// A path ends where nothing is known about a value that matters: machine code is left there, and when that has happened
+/// several times, `jit_side` goes on compiling with the values of that moment.
+namespace bode
+
+const LOOP_VERSIONS: u32 = 5
+const MEET_VERSIONS: u32 = 3
+/// Most machine code for one piece, and most later pieces for one function.
+const CODE_LIMIT: u64 = 0x40000
+const SIDE_LIMIT: u32 = 60
+/// The type of a value of which nothing is known.
+pub const TY_UNKNOWN: u8 = 255
+
+/// Where an instruction may go on besides the next one.
+pub fn jump_targets(op: Op) -> (u32, u32) {
+    match op {
+        .Jmp(t) | .JmpIfFalse(t) | .JmpIfTrue(t) | .JmpIfFalseKeep(t) | .JmpIfTrueKeep(t) | .JmpIfNotNullishKeep(t) | .JmpIfNullishUndef(t) | .JmpIfNullish(t)
+        | .ForInNext(t) | .IterStep(t) | .TryStart(t) | .TryStartBelow(t) | .ResumeMode(t) | .AsyncIterCloseCall(t) | .AsyncIterCloseQuietCall(t) | .AsyncIterStep(t) => (t, NONE),
+        .DynGet { target, .. } | .DynCallee { target, .. } | .DynSet { target, .. } | .DynDelete { target, .. } => (target, NONE),
+        .YieldStarCall { ret, nothrow } => (ret, nothrow),
+        .YieldStarCheck { done, ret, .. } => (done, ret),
+        _ => (NONE, NONE),
+    }
+}
+
+/// Whether the instruction after this one is not reached from it.
+pub fn ends_path(op: Op) -> bool { op is .Jmp(_) | .Return | .Throw | .ThrowRef(_) | .ThrowConst(_) | .ThrowTypeMsg(_) | .ThrowSuperDelete | .ThrowIterNoThrow }
+
+/// Whether `vm.code` may hold another form of it by now.
+pub fn has_cache(op: Op) -> bool {
+    op is .GetProp(_) | .GetPropSeen(_) | .GetPropKeep(_) | .GetPropKeepSeen(_) | .SetProp(_) | .SetPropSeen(_) | .DefineProp(_) | .DefinePropSeen(_) | .GetGlobal(_) | .GetGlobalSeen(_)
+}
+
+/// For the log.
+pub fn op_name(op: Op) -> str {
+    match op {
+        .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } => "GetProp", .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. } => "GetPropKeep",
+        .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } => "SetProp", .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } => "DefineProp",
+        .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } => "GetGlobal", .SetGlobal(_) => "SetGlobal", .GetElem => "GetElem", .GetElemKeep => "GetElemKeep", .SetElem => "SetElem",
+        .Call(_) => "Call", .New(_) => "New", .Return => "Return", .Add => "Add", .Sub => "Sub", .Mul => "Mul", .Div => "Div", .Mod => "Mod", .Exp => "Exp",
+        .Lt | .Gt | .Le | .Ge => "compare", .StrictEq | .StrictNe => "StrictEq", .Eq | .Ne => "Eq", .MakeClosure(_) => "MakeClosure", .NewObject => "NewObject", .NewArray(_) => "NewArray",
+        .ArrayPush => "ArrayPush", .PushEnv(_) => "PushEnv", .PopEnv => "PopEnv", .CopyEnv => "CopyEnv", .GetEnv { .. } | .GetEnvChecked { .. } => "GetEnv", .SetEnv { .. } | .SetEnvChecked { .. } | .PutEnv { .. } => "SetEnv",
+        .GetLocal(_) | .GetLocalChecked { .. } => "GetLocal", .SetLocal(_) | .SetLocalChecked { .. } | .PutLocal(_) => "SetLocal", .Jmp(_) => "Jmp",
+        .JmpIfFalse(_) | .JmpIfTrue(_) | .JmpIfFalseKeep(_) | .JmpIfTrueKeep(_) | .JmpIfNullish(_) | .JmpIfNullishUndef(_) | .JmpIfNotNullishKeep(_) => "branch",
+        .TypeOf => "TypeOf", .InstanceOf => "InstanceOf", .IterStep(_) => "IterStep", .GetIter => "GetIter", .IterClose => "IterClose", .ForInNext(_) => "ForInNext", .TryStart(_) => "TryStart", .TryEnd => "TryEnd",
+        .Yield => "Yield", .Await => "Await", .GetArg(_) => "GetArg", .LoadThis => "LoadThis", .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => "bits", .Inc | .Dec => "Inc", .Not => "Not", .Neg => "Neg",
+        .Plus => "Plus", .ToNumeric => "ToNumeric", .Regex { .. } => "Regex", .Throw => "Throw", .In => "In", .RestArgs(_) => "RestArgs", .LoadArguments => "LoadArguments", .RunFields => "RunFields", .SuperCall(_) => "SuperCall",
+        .IterRegsNext(_) => "IterRegsNext", .GetImport { .. } => "GetImport", .GetSuper => "GetSuper", .GetGlobalTypeof(_) => "GetGlobalTypeof",
+        .ResumeMode(_) => "ResumeMode", .GenStart => "GenStart", .InitGlobalLex(_) => "InitGlobalLex", .DeleteElem | .DeleteProp(_) => "Delete", .MakeClass { .. } => "MakeClass", .ClassElem { .. } => "ClassElem",
+        .SetFnName { .. } => "SetFnName", .DefineElem => "DefineElem", .DefineMethod => "DefineMethod", .ForInStart => "ForInStart", .ToStringOp => "ToStringOp", .ToPropertyKey => "ToPropertyKey", .ArraySpread => "ArraySpread",
+        .CallWithArgs => "CallWithArgs", .CallSpread => "CallSpread", .PrivateGet => "PrivateGet", .PrivateSet => "PrivateSet", .LoadCallee => "LoadCallee", .LoadNewTarget => "LoadNewTarget", .LoadHome => "LoadHome",
+        .ArgCount => "ArgCount", .ArgAt => "ArgAt", .IterRegsClose(_) | .IterRegsCloseQuiet(_) => "IterRegsClose", .IterRegsRest(_) => "IterRegsRest", .ThisInitCheck => "ThisInitCheck",
+        _ => "other",
+    }
+}
+
+/// How many values an instruction takes from the stack and puts on it when it does not jump. None for those that machine
+/// code does not go on after.
+pub fn stack_effect(op: Op) -> Option<(u64, u64)> {
+    match op {
+        .Nop | .Debugger | .Count(_) | .PushEnv(_) | .PopEnv | .CopyEnv | .SetGlobal(_) | .RequireObject | .RequireObjectCoercible | .ArrayHole | .CopyRest | .SetHome | .SetFnName { .. }
+        | .TryStart(_) | .TryEnd | .TryStartBelow(_) | .IterRegsClose(_) | .IterRegsCloseQuiet(_) | .SetLocal(_) | .SetLocalChecked { .. } | .SetEnv { .. } | .SetEnvChecked { .. } => .Some((0, 0)),
+        .Undef | .Null | .True | .False | .Num(_) | .Str(_) | .BigInt(_) | .Empty | .GetLocal(_) | .GetLocalChecked { .. } | .GetEnv { .. } | .GetEnvChecked { .. }
+        | .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } | .GetGlobalTypeof(_) | .LoadThis | .LoadCallee | .LoadNewTarget | .ArgCount | .LoadArguments | .LoadHome | .GetArg(_) | .RestArgs(_)
+        | .LoadGlobalObject | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. } | .NewObject | .NewArray(_) | .MakeClosure(_) | .Regex { .. } | .TemplateObject(_)
+        | .LoadSuperBase | .IterRegsNext(_) | .IterRegsRest(_) | .GetImport { .. } | .ImportMeta | .GlobalProbe(_) | .NewPrivateName(_, _) | .ForInNext(_) | .IterStep(_) => .Some((0, 1)),
+        .Pop | .PutLocal(_) | .PutEnv { .. } | .InitGlobalLex(_) | .DeclareGlobalFunc(_) | .ArrayPush | .ArraySpread | .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } | .CopyDataProps | .SetProtoLit
+        | .RunFields | .ThisInitCheck | .ResumeMode(_) => .Some((1, 0)),
+        .ArgAt | .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetElemKeep | .DeleteProp(_) | .Neg | .Plus | .Not | .BitNot | .TypeOf | .Inc | .Dec | .ToNumeric
+        | .ToPropertyKey | .ToObject | .ToStringOp | .ForInStart | .SuperCtor => .Some((1, 1)),
+        .GetIter | .Yield | .YieldRaw | .Await => .Some((1, 2)),
+        // on the stack of the function that is resumed first
+        .GenStart => .Some((0, 2)),
+        .DefineElem | .DefineGetter | .DefineSetter | .DefineGetterHidden | .DefineSetterHidden | .DefineMethod | .IterClose | .IterCloseQuiet => .Some((2, 0)),
+        .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .GetElem | .DeleteElem | .In | .Add | .Sub | .Mul | .Div | .Mod | .Exp | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr
+        | .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Gt | .Le | .Ge | .InstanceOf | .PrivateGet | .PrivateIn | .SuperCallArgs | .DerivedRet | .ImportCall(_) => .Some((2, 1)),
+        .SetElem | .CallWithArgs | .CallSpread | .NewSpread | .SuperCallSpread | .PrivateSet => .Some((3, 1)),
+        .Call(n) | .New(n) | .SuperCall(n) => .Some((n.to_u64() + 2, 1)),
+        _ => .None,
+    }
+}
+
+/// The type of what an instruction leaves on the stack, if the interpreter does it.
+priv fn result_type(op: Op) -> u8 {
+    match op {
+        .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Gt | .Le | .Ge | .InstanceOf | .In | .Not | .DeleteProp(_) | .DeleteElem | .PrivateIn | .GlobalProbe(_) => TY_BOOL,
+        .NewObject | .NewArray(_) | .MakeClosure(_) | .RestArgs(_) | .LoadArguments | .ToObject | .Regex { .. } | .New(_) | .NewSpread | .ForInStart => TY_OBJ,
+        .ToStringOp | .TypeOf | .ForInNext(_) => TY_STR,
+        .Plus | .ArgCount => TY_NUM,
+        .GetEnv { .. } | .GetLocal(_) | .Empty | .LoadThis => TY_ANY,
+        _ => TY_SOME,
+    }
+}
+
+// ---------------------------------------------------------------- looking a function over
+
+/// The instruction at `at` in `vm.code` as the compiler made it.
+pub fn Vm.jit_op_at(vm: Vm, at: u64) -> Op {
+    let op = vm.code[at]
+    match op {
+        .ArgToLocal { .. } | .EmptyLocal(_) | .ReturnUndef | .IncLocal { .. } | .GetLocals { .. } | .StoreLocal(_) | .LocalsCmpJump { .. } | .LocalNumCmpJump { .. } | .CmpJump { .. }
+        | .NullishJump { .. } | .NotJump(_) | .AddNum(_) => {
+            let lo: u64 = 0
+            let hi = vm.fused.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if vm.fused[mid].at.to_u64() < at { lo = mid + 1 } else { hi = mid }
+            }
+            vm.fused[lo].op
+        },
+        .LocalPropIc { .. } | .ThisPropIc(_) => {
+            // what it replaced may have been a fused one itself
+            let was = vm.joined.lookup(at.to_u32()) ?? op
+            if was is .GetLocal(_) | .GetLocalChecked { .. } | .LoadThis { return was }
+            if op is .ThisPropIc(_) { .LoadThis } else if op is .LocalPropIc { slot, .. } { .GetLocal(slot) } else { op }
+        },
+        _ => op,
+    }
+}
+
+@inline
+priv fn local_bit(s: u32) -> u64 { 1u64 << std.num.min(s.to_u64(), 63) }
+
+/// Finds the loops, where paths meet and which locals are needed where. None for a function that is not to be compiled.
+priv fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
+    let pi = proto.to_u64()
+    let n = vm.protos[pi].pos.len()
+    let start = vm.protos[pi].code_at.to_u64()
+    if n == 0 || n > 60000 || vm.protos[pi].nlocals > 2000 { return .None }
+    let ops: Vec<Op> = Vec.with_capacity(n)
+    let ways: Vec<u8> = Vec.filled(n + 1, 0u8)
+    let loops: Vec<JitLoop> = []
+    let catches = false
+    for i in 0..n {
+        let op = vm.jit_op_at(start + i)
+        if op is .Count(_) { return .None }
+        if op is .TryStart(_) | .TryStartBelow(_) { catches = true }
+        ops.push(op)
+        let (t, u) = jump_targets(op)
+        for to in [t, u] {
+            if to == NONE { continue }
+            let at = to.to_u64()
+            if at >= n { return .None }
+            if ways[at] < 2 { ways[at] += 1 }
+            if at <= i {
+                let known = false
+                for k in 0..loops.len() { if loops[k].head == to { known = true; loops[k].end = i.to_u32() } }
+                if !known { loops.push(JitLoop { head: to, end: i.to_u32(), sets: 0 }) }
+            }
+        }
+        if i + 1 < n && !ends_path(op) && ways[i + 1] < 2 { ways[i + 1] += 1 }
+    }
+    for k in 0..loops.len() {
+        let sets: u64 = 0
+        for i in loops[k].head..loops[k].end + 1 {
+            match ops[i.to_u64()] {
+                .SetLocal(s) | .PutLocal(s) | .SetLocalChecked { slot: s, .. } => sets = sets | local_bit(s),
+                .IterRegsNext(s) | .IterRegsRest(s) | .IterRegsClose(s) | .IterRegsCloseQuiet(s) => sets = sets | local_bit(s) | local_bit(s + 1),
+                _ => {},
+            }
+        }
+        loops[k].sets = sets
+        ways[loops[k].head.to_u64()] = WAYS_LOOP
+    }
+    // locals that are read later; all of them where an exception may lead elsewhere
+    let live: Vec<u64> = Vec.filled(n + 1, if catches { 0xFFFFFFFFFFFFFFFFu64 } else { 0 })
+    let rounds: u32 = 0
+    let moved = !catches
+    while moved {
+        moved = false
+        rounds += 1
+        if rounds > 12 { live = Vec.filled(n + 1, 0xFFFFFFFFFFFFFFFFu64); break }
+        let i = n
+        while i > 0 {
+            i -= 1
+            let op = ops[i]
+            let after: u64 = if ends_path(op) { 0 } else { live[i + 1] }
+            let (t, u) = jump_targets(op)
+            if t != NONE { after = after | live[t.to_u64()] }
+            if u != NONE { after = after | live[u.to_u64()] }
+            match op {
+                .GetLocal(s) | .GetLocalChecked { slot: s, .. } | .SetLocalChecked { slot: s, .. } => after = after | local_bit(s),
+                .SetLocal(s) | .PutLocal(s) => { if s < 63 { after = after & ~local_bit(s) } },
+                .IterRegsNext(s) | .IterRegsRest(s) | .IterRegsClose(s) | .IterRegsCloseQuiet(s) => after = after | local_bit(s) | local_bit(s + 1),
+                _ => {},
+            }
+            if after != live[i] { live[i] = after; moved = true }
+        }
+    }
+    let p = vm.protos[pi].args_in_place
+    .Some(JitFun {
+        proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived,
+        ways, loops, live, heads: Vec.filled(n, NONE), versions: [], entries: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
+    })
+}
+
+priv fn empty_fun() -> JitFun {
+    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, ways: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
+}
+
+// ---------------------------------------------------------------- one piece of code
+
+/// A translator for function `fun`, with the state that frame `fi` is in.
+priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc {
+    let f = std.mem.replace(mut vm.jit.funs[fun.to_u64()], empty_fun())
+    let locals = vm.frames[fi].locals.to_u64()
+    let slots: Vec<Slot> = Vec.with_capacity(vm.stack.len() - locals + 16)
+    slots.push(Slot { hint: vm.frames[fi].this_val })
+    for i in locals..vm.stack.len() { slots.push(Slot { hint: vm.stack[i] }) }
+    Jc {
+        a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, fun, start: vm.frames[fi].code.to_u64(), slots,
+        rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
+        leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, same: vm.jit.same, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, env: vm.frames[fi].env, argc: vm.frames[fi].argc, last_exit: (NONE, 0, 0, 0),
+    }
+}
+
+/// Writes the finished code to its place. Gives the address of label `begin`, 0 if it is not to be used.
+priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
+    c.write_stubs()
+    let good = !c.failed && c.a.finish()
+    let at = if good { c.a.address_of(begin) } else { 0 }
+    if good {
+        for i in 0..c.f.versions.len() {
+            if c.f.versions[i].address == 0 { c.f.versions[i].address = c.a.address_of(c.f.versions[i].label) }
+        }
+        for i in 0..c.exits.len() {
+            let e = c.exits[i]
+            let (r, o) = c.resumes[i]
+            if r != NONE { e.resume = c.a.address_of(r) }
+            if o != NONE { e.alt = c.a.address_of(o) }
+            vm.jit.exits.push(e)
+            vm.jit.links.push(0)
+        }
+    }
+    let f = c.f
+    let code = c.a.code
+    if !good {
+        // versions of this piece never came to be
+        f.versions.clear()
+        f.heads = Vec.filled(f.heads.len(), NONE)
+    }
+    vm.jit.funs[c.fun.to_u64()] = f
+    if !good || !vm.jit_install(code) { return 0 }
+    at
+}
+
+/// Machine code for frame `fi`, which stands before `pc`. 0 if there is none.
+pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
+    let proto = vm.frames[fi].proto
+    let t = proto.to_u64() * JT_WORDS
+    let fun = vm.jit.fun_of.lookup(proto) ?? NONE
+    if fun == NONE {
+        let .Some(f) = vm.jit_scan(proto) else { vm.jit.table[t + JT_HEAT] = JIT_NEVER; return 0 }
+        fun = vm.jit.funs.len().to_u32()
+        vm.jit.funs.push(f)
+        vm.jit.fun_of.insert(proto, fun)
+    }
+    if vm.jit.funs[fun.to_u64()].realm != vm.realm { return 0 }
+    let known = vm.jit.funs[fun.to_u64()].entry_at(pc)
+    if known != 0 { return known }
+    if vm.jit.funs[fun.to_u64()].entries.len() > 24 { vm.jit.table[t + JT_HEAT] = JIT_NEVER; return 0 }
+    let start = vm.protos[proto.to_u64()].args_in_place * 2
+    if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto at $pc of ${vm.protos[proto.to_u64()].pos.len()}\n") }
+    let c = vm.jit_begin(fun, fi)
+    let at_start = pc == start && c.slots.len() == c.f.fixed
+    if at_start {
+        c.entry = true
+        if !c.f.derived { c.slots[0].ty = TY_SOME }
+        for i in c.f.placed.to_u64() + 1..c.f.fixed { c.slots[i] = Slot { ty: TY_UNDEF, at: AT_CONST, k: .Undef, hint: .Undef } }
+    }
+    let begin = c.a.label()
+    c.a.bind(begin)
+    vm.jit_translate(mut c, pc)
+    let at = vm.jit_end(move c, begin)
+    if at == 0 {
+        vm.jit.table[t + JT_HEAT] = JIT_NEVER
+        if vm.jit.log { vm.write_err("jit: could not\n") }
+        return 0
+    }
+    vm.jit.funs[fun.to_u64()].entries.push((pc, at))
+    if at_start {
+        let p = vm.protos[proto.to_u64()]
+        let flags = (if p.strict { JF_STRICT } else { 0 }) | (if p.kind == FK_ARROW { JF_ARROW } else { 0 })
+        vm.jit.table[t + JT_LOCALS] = p.nlocals.to_u64() | (p.args_in_place.to_u64() << 32)
+        vm.jit.table[t + JT_REALM] = vm.realm.to_u64() | (flags << 32)
+        vm.jit.table[t + JT_CODE] = p.code_at.to_u64()
+        // generators are entered by the interpreter, classes not without `new`
+        if !p.is_async && !p.is_generator { vm.jit.table[t + JT_ENTRY] = at }
+    }
+    at
+}
+
+/// Machine code that goes on where frame `fi` just left by side exit `id`. 0 if there is none.
+pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
+    let e = vm.jit.exits[id]
+    let fun = e.fun.to_u64()
+    if (vm.jit.fun_of.lookup(vm.frames[fi].proto) ?? NONE) != e.fun || vm.jit.funs[fun].proto != vm.frames[fi].proto { return 0 }
+    if vm.jit.funs[fun].epoch != vm.epoch && e.why == JR_SHAPE {
+        // what was found out about prototypes is outdated: the function starts over
+        vm.jit_forget(e.fun)
+        return 0
+    }
+    if vm.jit.funs[fun].sides >= SIDE_LIMIT { return 0 }
+    vm.jit.funs[fun].sides += 1
+    let shift = e.why.to_u32() * 3
+    let seen = (vm.jit.funs[fun].notes[e.pc.to_u64()].to_u32() >> shift) & 7
+    if seen < 7 { vm.jit.funs[fun].notes[e.pc.to_u64()] = (vm.jit.funs[fun].notes[e.pc.to_u64()].to_u32() + (1u32 << shift)).to_u16() }
+    let c = vm.jit_begin(e.fun, fi)
+    let begin = c.a.label()
+    c.a.bind(begin)
+    // not by way of a version for this place: that may be the one that was just left, for ever
+    c.fresh = true
+    vm.jit_translate(mut c, e.pc)
+    vm.jit_end(move c, begin)
+}
+
+/// Makes a function start over, with counting. Frames may still be in its code, which stays.
+pub fn Vm.jit_forget(mut vm: Vm, fun: u32) {
+    let proto = vm.jit.funs[fun.to_u64()].proto
+    if (vm.jit.fun_of.lookup(proto) ?? NONE) != fun { return }
+    vm.jit.fun_of.remove(proto)
+    let t = proto.to_u64() * JT_WORDS
+    vm.jit.table[t + JT_ENTRY] = 0
+    // each time later
+    let again = vm.jit.table[t + JT_AGAIN]
+    vm.jit.table[t + JT_AGAIN] = again + 1
+    vm.jit.table[t + JT_HEAT] = if again >= 12 { JIT_NEVER } else { 0 }
+}
+
+/// Translates from `pc` on, and all that is reached from there.
+priv fn Vm.jit_translate(mut vm: Vm, mut c: Jc, pc: u32) {
+    vm.jit_path(mut c, pc)
+    while !c.failed {
+        let .Some(w) = c.ways.try_pop() else { break }
+        c.a.bind(w.label)
+        c.env = w.env
+        c.scopes = w.scopes
+        c.slots = w.slots
+        c.facts = w.facts
+        c.recount()
+        c.pins = 0
+        c.pc = w.pc
+        for _ in 0..w.pops { c.pop() }
+        if w.undef { c.push_k(.Undef) }
+        if w.step {
+            c.op = vm.jit_op_at(c.start + w.pc.to_u64())
+            let next = c.step()
+            if next != NONE { vm.jit_path(mut c, next) }
+        } else { vm.jit_path(mut c, w.to) }
+    }
+}
+
+priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) {
+    let pc = from
+    loop {
+        // the room that is only checked for once
+        if c.slots.len() > c.f.fixed + JIT_SPARE - 16 { c.failed = true }
+        if c.failed { return }
+        c.pins = 0
+        let back = c.pc >= pc
+        c.pc = pc
+        c.op = vm.jit_op_at(c.start + pc.to_u64())
+        if c.counted && (c.entry || (back && c.f.ways[pc.to_u64()] == WAYS_LOOP)) {
+            let label = c.a.label()
+            let id = c.new_exit(JX_PAUSE, 0)
+            c.stub(label, id)
+            c.a.add64_mi(mem(R15, 16), -1)
+            c.a.jcc(CC_S, label)
+        }
+        c.entry = false
+        if c.a.code.len() > CODE_LIMIT { c.cold(); return }
+        if c.f.ways[pc.to_u64()] >= 2 && !c.fresh {
+            if !c.goto(pc) { return }
+            c.pins = 0
+        }
+        c.fresh = false
+        pc = vm.jit_op(mut c)
+        if pc == NONE { return }
+    }
+}
+
+// ---------------------------------------------------------------- exits
+
+/// Ends the path: not enough is known.
+pub fn Jc.cold(mut c: Jc) { let l = c.side(JR_COLD); c.a.jmp(l) }
+
+/// How often the present instruction was left for a reason, when that was compiled again.
+pub fn Jc.noted(c: Jc, why: u8) -> u32 { (c.f.notes[c.pc.to_u64()].to_u32() >> (why.to_u32() * 3)) & 7 }
+
+/// Lets the interpreter do the present instruction, and goes on after it. The next `pc`, or NONE.
+pub fn Jc.step(mut c: Jc) -> u32 {
+    let op = c.op
+    c.flush(c.pc)
+    let depth = c.slots.len() - 1
+    let id = c.new_exit(JX_STEP, 0)
+    c.a.imm(RAX, id.to_i64())
+    c.a.imm(RDX, depth.to_i64())
+    c.a.jmp_to(c.leave)
+    let .Some((pops, pushes)) = stack_effect(op) else { return NONE }
+    if ends_path(op) || c.slots.len() < c.f.fixed + pops { return NONE }
+    let k = c.exits.len() - 1
+    c.exits[k].depth = (depth + pushes - pops).to_u32()
+    // where a loop over an iterator ends
+    let gone: u64 = match op { .ForInNext(_) => 1, .IterStep(_) => 2, _ => 0 }
+    if gone > 0 {
+        let (t, _) = jump_targets(op)
+        let l = c.a.label()
+        c.way(l, t, gone)
+        c.exits[k].alt_pc = t
+        c.exits[k].alt_depth = (depth - gone).to_u32()
+        c.resumes[k].1 = l
+    }
+    let l = c.a.label()
+    c.a.bind(l)
+    c.resumes[k].0 = l
+    c.after_step(op, pops, pushes)
+    c.pc + 1
+}
+
+/// The state after the interpreter did an instruction.
+priv fn Jc.after_step(mut c: Jc, op: Op, pops: u64, pushes: u64) {
+    for _ in 0..pops { c.pop() }
+    for _ in 0..pushes { c.push(Slot { ty: result_type(op) }) }
+    match op {
+        .IterRegsNext(s) | .IterRegsRest(s) | .IterRegsClose(s) | .IterRegsCloseQuiet(s) => {
+            for i in [s.to_u64() + 1, s.to_u64() + 2] { if i < c.f.fixed { c.unlink(i); c.slots[i] = Slot {} } }
+        },
+        .PushEnv(n) => c.scopes.push(n),
+        _ => {},
+    }
+}
+
+/// Notes a way that begins at `label` with the present state, less `pops` values.
+pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
+    c.ways.push(Way { label, pc: c.pc, to, step: false, pops, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
+}
+
+/// A label for the unusual case of an instruction, in which the interpreter does it and the path goes on.
+pub fn Jc.other_way(mut c: Jc) -> u32 {
+    let label = c.a.label()
+    c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, pops: 0, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
+    label
+}
+
+/// Counts the users of each register again.
+priv fn Jc.recount(mut c: Jc) {
+    for i in 0..32 { c.rc[i] = 0 }
+    for i in 0..c.slots.len() { let r = c.register(i); if r != NO_REG { c.hold(r) } }
+    for i in 0..c.facts.len() {
+        let f = c.facts[i]
+        if f.r1 != NO_REG { c.hold(f.r1) }
+        if f.r2 != NO_REG { c.hold(f.r2) }
+    }
+    c.moves += 1
+}
+
+// ---------------------------------------------------------------- where paths meet
+
+priv fn same_const(a: Value, b: Value) -> bool {
+    match a {
+        .Num(x) => if b is .Num(y) { std.f64.to_bits(x) == std.f64.to_bits(y) } else { false },
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .Str(x) => if b is .Str(y) { x == y } else { false },
+        .Obj(x) => if b is .Obj(y) { x == y } else { false },
+        .Undef => b is .Undef,
+        .Null => b is .Null,
+        .Empty => b is .Empty,
+        _ => false,
+    }
+}
+
+const UNFIT: u32 = 1000
+
+/// How much is lost by going on with version `v`, UNFIT if that is not possible.
+priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
+    let k: u32 = 0
+    let n = c.slots.len()
+    if c.f.versions[v].slots.len() != n { return UNFIT }
+    let better: u32 = if is_loop { 2 } else { 1 }
+    for i in 0..n {
+        if !c.is_live(c.pc, i) { continue }
+        let s = c.slots[i]
+        let t = c.f.versions[v].slots[i]
+        let guess = if s.ty > TY_SOME { s.ty } else if s.hint is .Empty { TY_UNKNOWN } else { type_of_value(s.hint) }
+        match t.ty {
+            TY_ANY => { if s.ty > TY_SOME { k += better } },
+            TY_SOME => { if s.ty == TY_ANY || s.ty == TY_EMPTY { return UNFIT }; if s.ty > TY_SOME { k += better } },
+            TY_NUM => { if s.ty == TY_INT { k += 1 } else if s.ty != TY_NUM { if guess != TY_NUM && guess != TY_INT { return UNFIT }; k += 1 } },
+            TY_INT => { if s.ty == TY_NUM || guess != TY_INT { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
+            _ => { if guess != t.ty { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
+        }
+        if t.at == AT_CONST { if s.at != AT_CONST || !same_const(s.k, t.k) { return UNFIT } }
+        else if t.at == AT_HOME && s.at != AT_HOME && s.at != AT_CONST && i < c.f.fixed && is_loop { k += 1 }
+        if s.dirty && (t.at == AT_HOME || !t.dirty) && i < c.f.fixed && is_loop { k += 1 }
+    }
+    for i in 0..c.f.versions[v].facts.len() {
+        let f = c.f.versions[v].facts[i]
+        if c.fact_like(f) == NONE.to_u64() { return UNFIT }
+    }
+    if is_loop {
+        for f in c.facts {
+            let there = false
+            for g in c.f.versions[v].facts { if g.kind == f.kind && g.slot == f.slot && g.v == f.v { there = true } }
+            if !there { k += 2 }
+        }
+    }
+    k
+}
+
+/// Index of the fact that says the same, whatever the registers, or NONE.
+priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
+    for i in 0..c.facts.len() { let g = c.facts[i]; if g.kind == f.kind && g.slot == f.slot && g.v == f.v { return i } }
+    NONE.to_u64()
+}
+
+/// Goes on at `pc`, where paths meet. True if the code for that is to be made here, false if there was a jump to some.
+priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
+    let is_loop = c.f.ways[pc.to_u64()] == WAYS_LOOP
+    c.settle()
+    c.drop_unnamed()
+    for i in 1..c.f.fixed {
+        if c.is_live(pc, i) { continue }
+        c.unlink(i)
+        c.release(i)
+        c.forget(i.to_u32())
+        c.slots[i] = Slot { hint: c.slots[i].hint }
+    }
+    let best = NONE
+    let cost = UNFIT
+    let n: u32 = 0
+    let v = c.f.heads[pc.to_u64()]
+    while v != NONE {
+        let k = c.fit(v.to_u64(), is_loop)
+        n += 1
+        if k < cost { cost = k; best = v }
+        v = c.f.versions[v.to_u64()].next
+    }
+    let most: u32 = if is_loop { LOOP_VERSIONS } else { MEET_VERSIONS }
+    if best != NONE && (cost < (if is_loop { 2u32 } else { 4 }) || n >= most) { c.conform(best.to_u64()); return false }
+    if n >= most { c.failed = true; return false }
+    c.pins = 0
+    c.normalise(pc, is_loop, n, n + 1 == most)
+    let label = c.a.label()
+    c.a.bind(label)
+    c.f.versions.push(Version { pc, next: c.f.heads[pc.to_u64()], address: 0, label, slots: c.slots.clone(), facts: c.facts.clone() })
+    c.f.heads[pc.to_u64()] = (c.f.versions.len() - 1).to_u32()
+    c.moves += 1
+    true
+}
+
+/// Brings the state into a form that other paths can take on too.
+priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
+    let sets: u64 = 0
+    if is_loop { for l in c.f.loops { if l.head == pc { sets = l.sets } } }
+    if generic || (!is_loop && n > 0) { c.drop_facts() }
+    for i in 0..c.slots.len() {
+        c.pins = 0
+        let is_temp = i >= c.f.fixed
+        if generic {
+            c.send_home(i)
+            c.slots[i] = Slot { hint: c.slots[i].hint }
+            continue
+        }
+        if c.slots[i].at == AT_SLOT || c.slots[i].at == AT_BOX {
+            if c.has_register(i) { c.load(i) } else { c.send_home(i) }
+        }
+        let assigned = is_loop && !is_temp && i > 0 && sets & local_bit(i.to_u32() - 1) != 0
+        if c.slots[i].at == AT_CONST && (assigned || (is_temp && (is_loop || (n > 0 && c.slots[i].ty != TY_BOOL)))) {
+            if c.has_register(i) { c.load(i) } else { c.send_home(i) }
+        }
+        if c.slots[i].ty == TY_INT && c.slots[i].at != AT_CONST && (assigned || is_temp || !is_loop) {
+            if c.slots[i].bits > 31 && is_loop {
+                let r = c.reg(i)
+                c.within32(r)
+            }
+            if is_loop || c.slots[i].bits < 31 { c.slots[i].bits = 31 }
+        }
+        // each value in a register of its own
+        let r = c.register(i)
+        if r != NO_REG && c.rc[r.to_u64()] > 1 {
+            c.pin(r)
+            if r >= 16 {
+                let d = c.take_x()
+                if c.slots[i].at == AT_XMM {
+                    c.a.fmov(d, r - 16)
+                    c.release(i); c.hold(d + 16)
+                    c.slots[i].reg = d
+                }
+            } else if c.free_count() == 0 { c.send_home(i) } else {
+                let d = c.take()
+                if c.slots[i].at == AT_REG {
+                    c.a.mov(d, r)
+                    c.release(i); c.hold(d)
+                    c.slots[i].reg = d
+                }
+            }
+        }
+    }
+    for i in 0..c.slots.len() { c.slots[i].from = NONE }
+}
+
+/// Whether values of the type of slot `i` have a form in one register.
+pub fn Jc.has_register(c: Jc, i: u64) -> bool { let t = c.slots[i].ty; t == TY_NUM || t == TY_INT || t == TY_OBJ || t == TY_STR || t == TY_BOOL }
+
+/// Leaves when an integer in `r` does not fit 32 bits.
+pub fn Jc.within32(mut c: Jc, r: u8) {
+    let out = c.side(JR_RANGE)
+    c.a.extend32(RAX, r)
+    c.a.cmp(RAX, r)
+    c.a.jcc(CC_NE, out)
+}
+
+/// A value to get into a register: from another one, or if `src` is NO_REG from slot `i`.
+@derive(Copy)
+priv struct Shift { dst: u8, src: u8, i: u32 }
+
+/// Brings everything where version `v` expects it, and jumps there.
+priv fn Jc.conform(mut c: Jc, v: u64) {
+    let n = c.slots.len()
+    // what has to be checked, while it is still possible to leave
+    for i in 0..n {
+        if !c.is_live(c.pc, i) { continue }
+        c.pins = 0
+        let t = c.f.versions[v].slots[i]
+        if t.ty <= TY_SOME { continue }
+        if t.ty == TY_INT {
+            if c.slots[i].ty != TY_INT { if !c.need_int(i) { c.failed = true; return } }
+            if c.slots[i].bits > t.bits && c.slots[i].at != AT_CONST {
+                let r = c.reg(i)
+                c.within32(r)
+                c.slots[i].bits = 31
+            }
+        } else if !c.need(i, t.ty) { c.failed = true; return }
+        if c.slots[i].at == AT_BOX { c.load(i) }
+    }
+    // homes
+    for i in 0..n {
+        if !c.is_live(c.pc, i) { continue }
+        let t = c.f.versions[v].slots[i]
+        let s = c.slots[i]
+        if s.dirty && (t.at == AT_HOME || !t.dirty) { c.save(i, s) }
+    }
+    // registers
+    let xs: Vec<Shift> = []
+    let turns: Vec<Shift> = []
+    let rs: Vec<Shift> = []
+    let loads: Vec<Shift> = []
+    for i in 0..n {
+        if !c.is_live(c.pc, i) { continue }
+        let t = c.f.versions[v].slots[i]
+        let s = c.slots[i]
+        if t.at == AT_REG {
+            if s.at == AT_REG { rs.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) } else { loads.push(Shift { dst: t.reg, src: NO_REG, i: i.to_u32() }) }
+        } else if t.at == AT_XMM {
+            if s.at == AT_XMM { xs.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
+            else if s.at == AT_REG { turns.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
+            else { loads.push(Shift { dst: t.reg, src: NO_REG, i: i.to_u32() }) }
+        } else if t.at != AT_HOME && t.at != AT_CONST { c.failed = true; return }
+    }
+    for i in 0..c.f.versions[v].facts.len() {
+        let g = c.f.versions[v].facts[i]
+        let at = c.fact_like(g)
+        if at == NONE.to_u64() { c.failed = true; return }
+        let f = c.facts[at]
+        if g.r1 != NO_REG { rs.push(Shift { dst: g.r1, src: f.r1, i: 0 }) }
+        if g.r2 != NO_REG { rs.push(Shift { dst: g.r2, src: f.r2, i: 0 }) }
+    }
+    c.shuffle(xs, true)
+    for m in turns { c.a.from_int(m.dst, m.src) }
+    c.shuffle(rs, false)
+    for m in loads { c.fetch(m.dst, m.i.to_u64(), c.f.versions[v].slots[m.i.to_u64()].ty) }
+    let to = c.f.versions[v].address
+    if to != 0 { c.a.jmp_to(to) } else { c.a.jmp(c.f.versions[v].label) }
+}
+
+/// Loads slot `i`, a constant or in a home, as type `ty` into register `d`, without regard to who uses that.
+priv fn Jc.fetch(mut c: Jc, d: u8, i: u64, ty: u8) {
+    let s = c.slots[i]
+    if s.at == AT_CONST {
+        match s.k {
+            .Num(x) => {
+                if ty == TY_INT { c.a.imm(d, x.to_i64()) }
+                else { let bits = std.f64.to_bits(x); if bits == 0 { c.a.fzero(d) } else { c.a.imm(RAX, bits.cast_signed()); c.a.from_bits(d, RAX) } }
+            },
+            .Bool(b) => c.a.imm(d, if b { 1 } else { 0 }),
+            .Str(x) | .Obj(x) => c.a.imm(d, x.to_i64()),
+            _ => { c.failed = true },
+        }
+        return
+    }
+    let from = c.place(i)
+    match ty {
+        TY_NUM => c.a.fload(d, from.plus(8)),
+        TY_INT => c.a.to_int_m(d, from.plus(8)),
+        TY_BOOL => c.a.load8(d, from.plus(8)),
+        _ => c.a.load32(d, from.plus(8)),
+    }
+}
+
+/// Moves between registers as if all happened at once.
+priv fn Jc.shuffle(mut c: Jc, all: Vec<Shift>, doubles: bool) {
+    let left: Vec<Shift> = []
+    for m in all { if m.dst != m.src { left.push(m) } }
+    while left.len() > 0 {
+        let k = left.len()
+        for j in 0..left.len() {
+            let free = true
+            for m in left { if m.src == left[j].dst { free = false } }
+            if free { k = j; break }
+        }
+        if k < left.len() {
+            if doubles { c.a.fmov(left[k].dst, left[k].src) } else { c.a.mov(left[k].dst, left[k].src) }
+            let _ = try left.swap_remove(k)
+            continue
+        }
+        // a circle: one of them waits in a register between
+        let s = left[0].src
+        let spare: u8 = if doubles { 0 } else { RAX }
+        if doubles { c.a.fmov(spare, s) } else { c.a.mov(spare, s) }
+        for j in 0..left.len() { if left[j].src == s { left[j].src = spare } }
+    }
+}

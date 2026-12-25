@@ -4,6 +4,9 @@
 /// (their bindings then live in an environment) and whether it uses `arguments`. The answers for a
 /// function come from those for the functions inside it, so each part of the tree is walked once.
 ///
+/// Names that a function binds itself are not passed on to the functions around it. A name may be passed on although
+/// it need not be, which only costs time, but never the other way round.
+///
 /// A name is a small code: one of the NM_ constants, or for a string of the pool twice its id plus
 /// NM_FIRST, plus one more for a private name.
 namespace bode
@@ -21,8 +24,8 @@ pub struct FnNames {
     known: bool = false
     /// Names in nested functions and classes, each once.
     inner: Vec<u32> = []
-    /// Names anywhere in the function, each once.
-    all: Vec<u32> = []
+    /// Names anywhere in the function that it may not bind itself, each once.
+    free: Vec<u32> = []
     /// `arguments` or a direct eval occurs in the function's own code or that of its arrow functions.
     uses_arguments: bool = false
 }
@@ -32,6 +35,70 @@ pub struct NameTable {
     /// Name code -> number of the last list it was put in.
     stamps: Vec<u32> = []
     stamp: u32 = 0
+    /// Id in the pool -> the walk (of one function) in which a block around the current place binds the name.
+    bound: Vec<u32> = []
+    walk: u32 = 0
+    /// What `bound` held before, to be put back at the end of a block.
+    undo: Vec<(u32, u32)> = []
+    /// Lengths of `undo` at the start of the open blocks.
+    blocks: Vec<u64> = []
+}
+
+/// In a list of nodes to visit: the end of a block.
+priv const BLOCK_END: u32 = 0xFFFFFFFE
+
+/// Opens a block that binds `ids`. The caller sees to it that BLOCK_END is met after its nodes.
+priv fn NameTable.open_block(mut t: NameTable, ids: Vec<u32>, walk: u32) {
+    t.blocks.push(t.undo.len())
+    for id in ids {
+        t.undo.push((id, t.bound[id.to_u64()]))
+        t.bound[id.to_u64()] = walk
+    }
+}
+
+priv fn NameTable.close_block(mut t: NameTable) {
+    let mark = t.blocks.pop() ?? 0
+    while t.undo.len() > mark {
+        let (id, before) = t.undo.pop() ?? (0, 0)
+        t.bound[id.to_u64()] = before
+    }
+}
+
+/// Ids of the names bound by a pattern.
+priv fn Compiler.pattern_ids(c: Compiler, n: u32, mut out: Vec<u32>) {
+    if n == NONE { return }
+    match c.node(n) {
+        .Ident(id) => out.push(id),
+        .Assign { target, .. } => c.pattern_ids(target, mut out),
+        .Spread(t) => c.pattern_ids(t, mut out),
+        .Array(l) | .Object(l) => { for i in 0..l.len { c.pattern_ids(c.item(l, i), mut out) } },
+        .Prop { value, .. } => c.pattern_ids(value, mut out),
+        _ => {},
+    }
+}
+
+/// Ids of the names declared by a VarDecl, if it is `var` or if it is not.
+priv fn Compiler.declared_ids(c: Compiler, n: u32, is_var: bool, mut out: Vec<u32>) {
+    if n == NONE { return }
+    let N.VarDecl { kind, decls } = c.node(n) else { return }
+    if (kind == DECL_VAR) != is_var { return }
+    for j in 0..decls.len { if c.node(c.item(decls, j)) is .Declarator { target, .. } { c.pattern_ids(target, mut out) } }
+}
+
+/// Ids of the names that the statements of a block bind in it.
+priv fn Compiler.block_ids(c: Compiler, l: List, mut out: Vec<u32>) {
+    for i in 0..l.len {
+        let s = c.item(l, i)
+        match c.node(s) {
+            .VarDecl { .. } => c.declared_ids(s, false, mut out),
+            .ClassDecl(ci) => { let nm = c.ast.classes[ci.to_u64()].name; if nm != NONE { out.push(nm) } },
+            .FuncDecl(_) | .Labeled { .. } => {
+                let d = c.labelled_fn(s)
+                if d != NONE { if c.node(d) is .FuncDecl(fi) { out.push(c.ast.funcs[fi.to_u64()].name) } }
+            },
+            _ => {},
+        }
+    }
 }
 
 /// Adds the names not yet stamped to `out`.
@@ -62,12 +129,12 @@ priv fn Compiler.class_inner_names(mut c: Compiler, ci: u32, mut out: Vec<u32>) 
     let ctor = k.ctor
     let work: Vec<u32> = [k.superclass]
     c.push_list(k.members, mut work)
-    if ctor != NONE { c.find_names(ctor); out.append_copy(c.names.fns[ctor.to_u64()].all) }
+    if ctor != NONE { c.find_names(ctor); out.append_copy(c.names.fns[ctor.to_u64()].free) }
     while work.len() > 0 {
         let n = work.pop() ?? NONE
         if n == NONE { continue }
         match c.node(n) {
-            .Func(fi) | .FuncDecl(fi) => { c.find_names(fi); out.append_copy(c.names.fns[fi.to_u64()].all) },
+            .Func(fi) | .FuncDecl(fi) => { c.find_names(fi); out.append_copy(c.names.fns[fi.to_u64()].free) },
             .Class(inner) | .ClassDecl(inner) => c.class_inner_names(inner, mut out),
             _ => { c.own_names(n, mut out); c.children(n, mut work) },
         }
@@ -79,23 +146,48 @@ pub fn Compiler.find_names(mut c: Compiler, fi: u32) {
     let at = fi.to_u64()
     while c.names.fns.len() < c.ast.funcs.len() { c.names.fns.push(FnNames {}) }
     if c.names.fns[at].known { return }
+    let ids = c.ast.pool.items.len()
+    while c.names.bound.len() < ids { c.names.bound.push(0) }
+    c.names.walk += 1
+    let walk = c.names.walk
+    // names in this function that no block of it binds, names in functions and classes in it, names its own scope binds
     let own: Vec<u32> = []
     let nested: Vec<u32> = []
+    let binds: Vec<u32> = []
     let uses_arguments = false
     let work: Vec<u32> = []
-    c.push_func_nodes(fi, mut work)
-    while work.len() > 0 {
+    let f = c.ast.funcs[at]
+    for i in 0..f.params.len { c.pattern_ids(c.item(f.params, i), mut binds) }
+    if f.kind != FK_ARROW && f.kind != FK_CLASS_FIELD_INIT { binds.push(KW_ARGUMENTS) }
+    // Expressions in the parameters do not see what the body declares.
+    let one_scope = f.simple_params || !c.params_have_exprs(fi)
+    let top: Vec<u32> = []
+    c.block_ids(f.body, mut top)
+    if one_scope { binds.append_copy(top) }
+    c.push_list(f.params, mut work)
+    let started = false
+    loop {
+        if work.len() == 0 {
+            if started { break }
+            started = true
+            if !one_scope { c.names.open_block(top, walk); work.push(BLOCK_END) }
+            c.push_list(f.body, mut work)
+            work.push(f.expr_body)
+            continue
+        }
         let n = work.pop() ?? NONE
         if n == NONE { continue }
+        if n == BLOCK_END { c.names.close_block(); continue }
+        let from = nested.len()
         match c.node(n) {
             .Ident(id) => {
                 if id == KW_ARGUMENTS { uses_arguments = true }
-                own.push(NM_FIRST + id * 2)
+                if c.names.bound[id.to_u64()] != walk { own.push(NM_FIRST + id * 2) }
             },
             .Func(nfi) | .FuncDecl(nfi) => {
                 c.find_names(nfi)
                 let i = nfi.to_u64()
-                nested.append_copy(c.names.fns[i].all)
+                nested.append_copy(c.names.fns[i].free)
                 // arrows see the enclosing arguments; other functions have their own
                 if c.ast.funcs[i].kind == FK_ARROW && c.names.fns[i].uses_arguments { uses_arguments = true }
             },
@@ -104,17 +196,67 @@ pub fn Compiler.find_names(mut c: Compiler, fi: u32) {
                 if c.is_eval_call(n) { nested.push(NM_ANY); uses_arguments = true }
                 c.children(n, mut work)
             },
+            .VarDecl { .. } => {
+                if one_scope { c.declared_ids(n, true, mut binds) }
+                c.children(n, mut work)
+            },
+            .Block(l) => {
+                let ids: Vec<u32> = []
+                c.block_ids(l, mut ids)
+                if ids.len() > 0 { c.names.open_block(ids, walk); work.push(BLOCK_END) }
+                c.push_list(l, mut work)
+            },
+            .For { init, .. } => {
+                let ids: Vec<u32> = []
+                c.declared_ids(init, false, mut ids)
+                if ids.len() > 0 { c.names.open_block(ids, walk); work.push(BLOCK_END) }
+                c.children(n, mut work)
+            },
+            .ForIn { left, right, body } | .ForOf { left, right, body, .. } => {
+                let ids: Vec<u32> = []
+                c.declared_ids(left, false, mut ids)
+                if ids.len() > 0 {
+                    // the right side as if it were outside
+                    work.push(right)
+                    c.names.open_block(ids, walk)
+                    work.push(BLOCK_END)
+                    work.push(left)
+                    work.push(body)
+                } else { c.children(n, mut work) }
+            },
+            .Switch { disc, cases } => {
+                work.push(disc)
+                let ids: Vec<u32> = []
+                for i in 0..cases.len { if c.node(c.item(cases, i)) is .Case { body, .. } { c.block_ids(body, mut ids) } }
+                if ids.len() > 0 { c.names.open_block(ids, walk); work.push(BLOCK_END) }
+                c.push_list(cases, mut work)
+            },
+            .Try { block, param, handler, finalizer } => {
+                work.push(block)
+                work.push(finalizer)
+                let ids: Vec<u32> = []
+                c.pattern_ids(param, mut ids)
+                if ids.len() > 0 { c.names.open_block(ids, walk); work.push(BLOCK_END) }
+                work.push(param)
+                work.push(handler)
+            },
             _ => { c.own_names(n, mut own); c.children(n, mut work) },
         }
+        for i in from..nested.len() {
+            let nm = nested[i]
+            if nm < NM_FIRST || nm % 2 == 1 || c.names.bound[((nm - NM_FIRST) / 2).to_u64()] != walk { own.push(nm) }
+        }
     }
-    let codes = (NM_FIRST + c.ast.pool.items.len().to_u32() * 2).to_u64()
+    let codes = NM_FIRST.to_u64() + ids * 2
     while c.names.stamps.len() < codes { c.names.stamps.push(0) }
     c.names.stamp += 1
     let inner: Vec<u32> = []
     c.names.add_new(nested, mut inner)
-    let all = inner.clone()
-    c.names.add_new(own, mut all)
-    c.names.fns[at] = FnNames { known: true, inner, all, uses_arguments }
+    c.names.stamp += 1
+    for id in binds { c.names.stamps[(NM_FIRST + id * 2).to_u64()] = c.names.stamp }
+    let free: Vec<u32> = []
+    c.names.add_new(own, mut free)
+    c.names.fns[at] = FnNames { known: true, inner, free, uses_arguments }
 }
 
 /// Atoms referenced inside functions nested in the given function (its captured candidates);

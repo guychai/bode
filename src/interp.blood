@@ -41,6 +41,18 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
             if vm.is_async_fn_closure(fo) { return vm.start_async_fn(fo, base, argc)? }
             let entry = vm.frames.len()
             let caller = vm.realm
+            if vm.jit.call_in != 0 && !construct && entry > 0 {
+                // straight into machine code, if there is some
+                let id = vm.jit_call_in(base, argc)
+                if id == JIT_DONE { return vm.stack[base] }
+                if id != JIT_NOT {
+                    vm.depth += 1
+                    let r = try vm.run_on(entry, id)
+                    vm.depth -= 1
+                    vm.enter_realm(caller)
+                    return r?
+                }
+            }
             let pushed = try vm.push_frame(fo, base, argc, construct, new_target, true)
             if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
             vm.depth += 1
@@ -205,8 +217,9 @@ pub fn Vm.get_prototype_from_ctor(mut vm: Vm, nt: Value, fallback: u64) -> Value
 /// Runs the interpreter until frame `entry` returns, handling exceptions.
 pub fn Vm.run(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     let slow = vm.dbg.step != STEP_NONE || vm.dbg.pure
+    if vm.dbg.switching { vm.dbg.switching = false; slow = vm.dbg.slow }
     loop {
-        let r = if slow { try vm.exec_debug(entry) } else { try vm.exec(entry) }
+        let r = if slow { try vm.exec_debug(entry) } else { try vm.go_on(entry) }
         match move r {
             .Ok(v) => {
                 if !vm.dbg.switching { return v }
@@ -221,6 +234,30 @@ pub fn Vm.run(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             },
         }
     }
+}
+
+/// `run` for a frame that machine code left by exit `id`.
+priv fn Vm.run_on(mut vm: Vm, entry: u64, id: u64) -> Value needs { Io } fails { Throw } {
+    let r = try { if vm.jit_handle(id)? { vm.result } else { vm.exec(entry)? } }
+    match move r {
+        // the native function that was just called may have attached a debugger
+        .Ok(v) => if vm.dbg.switching { vm.run(entry)? } else { v },
+        .Err(_) => {
+            if vm.dbg.exceptions != EXC_NONE { vm.debug_exception()? }
+            if !vm.unwind(entry) { fail Throw {} }
+            vm.dbg.is_thrown = false
+            vm.run(entry)?
+        },
+    }
+}
+
+/// In machine code if there is some (jit_run.blood), and in the interpreter when that is left.
+priv fn Vm.go_on(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
+    if vm.jit.on {
+        let to = vm.jit_resume(vm.frames.len() - 1)
+        if to != 0 { if vm.jit_run(to)? { return vm.result } }
+    }
+    vm.exec(entry)?
 }
 
 /// Transfers control to the innermost handler at or above frame `entry`. Returns false (after
@@ -411,6 +448,9 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     let code = vm.frames[fi].code.to_u64()
     let locals = vm.frames[fi].locals.to_u64()
     let ip = code + vm.frames[fi].pc.to_u64()
+    // machine code takes over at the start of functions and at backward jumps (jit_run.blood)
+    let pace = vm.jit_pace()
+    let ticks = pace
     loop {
         let op = vm.code[ip]
         ip += 1
@@ -600,8 +640,24 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
             },
             .ToNumeric => { if vm.top() is .Num(_) { continue } },
             .Jmp(t) => {
-                let to = code + t.to_u64()
-                if to >= ip || !vm.needs_pause() { ip = to; continue }
+                let next = code + t.to_u64()
+                if next >= ip { ip = next; continue }
+                if !vm.needs_pause() || vm.jit_goes_on(fi, t) {
+                    ip = next
+                    ticks -= 1
+                    if ticks > 0 { continue }
+                    ticks = pace
+                    vm.frames[fi].pc = t
+                    let to = vm.jit_loop(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
+                    continue
+                }
             },
             .JmpIfFalse(t) => {
                 let b = match vm.stack[vm.stack.len() - 1] { .Bool(x) => x, _ => vm.to_boolean(vm.top()) }
@@ -610,11 +666,26 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 continue
             },
             .JmpIfTrue(t) => {
-                let to = code + t.to_u64()
-                if to >= ip || !vm.needs_pause() {
+                let next = code + t.to_u64()
+                if next >= ip || !vm.needs_pause() || vm.jit_goes_on(fi, t) {
                     let b = match vm.stack[vm.stack.len() - 1] { .Bool(x) => x, _ => vm.to_boolean(vm.top()) }
                     vm.drop_top(1)
-                    if b { ip = to }
+                    if !b { continue }
+                    let back = next < ip
+                    ip = next
+                    if !back { continue }
+                    ticks -= 1
+                    if ticks > 0 { continue }
+                    ticks = pace
+                    vm.frames[fi].pc = t
+                    let to = vm.jit_loop(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
             },
@@ -635,6 +706,15 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     code = vm.frames[fi].code.to_u64()
                     locals = vm.frames[fi].locals.to_u64()
                     ip = code + vm.frames[fi].pc.to_u64()
+                    if vm.deadline > 0.0 && vm.look_at_clock(fi)? { return vm.result }
+                    let to = vm.jit_start(fi)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
             },
@@ -647,11 +727,21 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if !(r is .Empty) && vm.can_leave(fi) {
                     vm.stack.truncate(vm.frames[fi].base.to_u64() - 2)
                     vm.stack.push(r)
+                    let ret = vm.frames[fi].ret
                     vm.frames.truncate(fi)
                     fi -= 1
                     code = vm.frames[fi].code.to_u64()
                     locals = vm.frames[fi].locals.to_u64()
                     ip = code + vm.frames[fi].pc.to_u64()
+                    if ret == 0 { continue }
+                    let to = vm.jit_back(ret)
+                    if to != 0 {
+                        if vm.jit_run(to)? { return vm.result }
+                        fi = vm.frames.len() - 1
+                        code = vm.frames[fi].code.to_u64()
+                        locals = vm.frames[fi].locals.to_u64()
+                        ip = code + vm.frames[fi].pc.to_u64()
+                    }
                     continue
                 }
                 if op is .ReturnUndef { vm.stack.push(.Undef); op = .Return; ip += 1 }
@@ -866,15 +956,33 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
         vm.frames[fi].pc = at
         // What an operation protects from the collector is reachable otherwise once it is done.
         let hmark = vm.handles.len()
+        let ret = vm.frames[fi].ret
+        let turn = vm.jit.turn
         let leaves = try vm.exec_op(op, fi, at - 1)
         vm.handles.truncate(hmark)
         if leaves? { return vm.result }
         // the instruction may have jumped, called or returned
+        let n = vm.frames.len() - 1
+        if n != fi {
+            if n > fi && vm.deadline > 0.0 && vm.look_at_clock(n)? { return vm.result }
+            let to = if n > fi { vm.jit_start(n) } else if ret != 0 && turn == vm.jit.turn { vm.jit_back(ret) } else { 0 }
+            if to != 0 { if vm.jit_run(to)? { return vm.result } }
+        }
         fi = vm.frames.len() - 1
         code = vm.frames[fi].code.to_u64()
         locals = vm.frames[fi].locals.to_u64()
         ip = code + vm.frames[fi].pc.to_u64()
     }
+}
+
+/// Under a time limit: looks at the clock at the start of the function that frame `fi` was made for, since functions can call each other
+/// forever without a loop. True when the debugger's loop has to take over.
+priv fn Vm.look_at_clock(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
+    vm.check_deadline()?
+    if vm.dbg.step == STEP_NONE { return false }
+    let pc = vm.frames[fi].pc
+    vm.enter_debug_loop(fi, pc)
+    true
 }
 
 /// Whether a backward jump should let the collector run or check the time limit.
@@ -2245,8 +2353,14 @@ pub fn Vm.iter_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io } fa
                 _ => {},
             }
         }
+        if vm.gen_kind(it) == GK_GEN && vm.builtin_id(next) == N_GENERATOR { return vm.generator_step(it, next)? }
     }
     let r = vm.call(next, it, [])?
+    vm.step_value(r)?
+}
+
+/// The value in the result object of an iterator, Empty when it is done.
+pub fn Vm.step_value(mut vm: Vm, r: Value) -> Value needs { Io } fails { Throw } {
     let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
     let done = vm.get(ro, .Atom(A_DONE))?
     if vm.to_boolean(done) { return .Empty }
@@ -2263,12 +2377,31 @@ pub fn Vm.iter_close(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
     if !(r is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
 }
 
+/// Whether for-in finds nothing in the prototypes of `o`: they are ordinary objects or arrays without enumerable properties.
+priv fn Vm.shows_nothing_above(vm: Vm, o: u32) -> bool {
+    if vm.objs[o.to_u64()].kind is .Proxy { .. } { return false }
+    let v = vm.objs[o.to_u64()].proto
+    loop {
+        let .Obj(p) = v else { return v is .Null }
+        let i = p.to_u64()
+        if !(vm.objs[i].kind is .Ordinary | .Array { .. }) || vm.objs[i].elems.len() > 0 || vm.objs[i].props.len() > 200 { return false }
+        for j in 0..vm.objs[i].props.len() { if vm.objs[i].props[j].flags & F_ENUMERABLE != 0 { return false } }
+        v = vm.objs[i].proto
+    }
+}
+
 priv fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw } {
     let keys: Vec<PropKey> = []
     let obj: u32 = NONE
     if !o.is_nullish() {
         let oo = vm.to_object(o)?
         obj = oo
+        if vm.shows_nothing_above(oo) {
+            for k in vm.own_property_keys(oo)? {
+                if !(k is .Sym(_)) && vm.is_own_enumerable(oo, k)? { keys.push(k) }
+            }
+            return vm.alloc(Kind.ForInIter { keys, obj, pos: 0 }, .Null, CLASS_OBJECT)
+        }
         let seen: Set<PropKey> = Set.new()
         let cur = oo
         loop {

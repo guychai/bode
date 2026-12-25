@@ -29,7 +29,8 @@ Pre-alpha: do not run anything important on it.
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
 - **Missing:** native addons that use the C++ API of V8, `--prof`.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
-  There is no JIT, so heavy computation is many times slower than in V8.
+  The JIT is young: loops over numbers, arrays and properties run about as fast as in Node, but programs that
+  mostly allocate, call and handle strings are still several times slower.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 
