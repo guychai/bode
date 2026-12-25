@@ -292,6 +292,32 @@ In `lib/internal`, on top of the records above:
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
 
+## Test runner, watch mode, coverage
+
+- **Tests** (`lib/internal/test_runner/`). `test.js` has the tree of tests, `harness.js` the root test
+  and its ties to the process, `runner.js` `run()` and `--test`: a process for each file, whose events
+  arrive on standard output in V8's serialization format, mixed with what the file prints. The parent
+  reports them in the order of the files. `reporters.js` turns the event stream into text.
+- **Mocks**: `mock.js` for functions, `mock_timers.js` for timers and `Date`, `mock_module.js` for
+  modules. `import` finds a mock through module hooks, which give it a URL of its own because a module
+  cannot leave the cache; `require()` finds it in `Module._load`.
+- **`--watch`** (`lib/internal/watch_mode/`) runs the program in a child, which reports the files it
+  loads, or did not find, over the IPC channel (`report.js`, called by the module loaders).
+- **`--run`** is `lib/internal/run_script.js`.
+- **Coverage**. `sys.setCoverage(true)` makes the compiler put a `Count` instruction where V8 has a
+  counter; code compiled without it has none, so it costs nothing when off. Only programs compiled
+  after that are counted, not the library. `src/coverage.blood` keeps the slots, and
+  `lib/internal/coverage.js` makes V8's reports of them, following the clean-up passes of V8's
+  `coverage.cc`, and writes the files of `NODE_V8_COVERAGE`. `test_runner/coverage.js` merges these
+  files and sums them up for the reporters.
+  - To compare with Node, run a program in both with `NODE_V8_COVERAGE` and compare the ranges. Known
+    differences: names V8 infers for functions in the arguments of a call; fields without a value have
+    no initializer; and code after a `let` loop whose variable a closure may see gets its true count,
+    where V8 has the number of iterations.
+  - `process.features.inspector` is false, so Node's tests of coverage skip themselves. The two that
+    want a warning that coverage is not available (`test-runner-coverage`,
+    `test-coverage-with-inspector-disabled`) fail, because it is.
+
 ## Testing
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
