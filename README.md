@@ -53,8 +53,9 @@ node tools/nodetest.mjs --compare                         # regressions vs tests
 
 They are expected in `third_party/node/test`, a checkout of Node v26.15.1.
 
-## Credits
+## License and credits
 
-bode's library follows that of Node.js; see [NOTICE](NOTICE).
+bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data;
+the terms of these are in [NOTICE](NOTICE).
 
 Created in [T3 Code](https://t3.codes).
