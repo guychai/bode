@@ -82,8 +82,10 @@ const HINTS = new Set(['PrepareFunctionForOptimization', 'OptimizeFunctionOnNext
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
+  // the binding 'debug' is only there, and only used, in debug builds
+  const absent = (b) => !BINDINGS.has(b) && !(b === 'debug' && /\bisDebug\b/.test(src));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
-  if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
+  if (bindings.some(absent) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
   if (o.internals) return 'not asked for';
   if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
   if (flags.some((f) => /^--(inspect|prof|cpu-prof|heap-prof|perf|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
