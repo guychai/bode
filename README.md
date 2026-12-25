@@ -13,13 +13,12 @@ Node 26 (pinned in `mise.toml`).
 
 ## Status
 
-Pre-alpha. The engine passes **36,565 / 42,070 (86.9%)** of test262 (built-ins, language,
-annexB; 6,999 skipped by feature, e.g. Intl, Temporal, Atomics). Implemented: the full
-ES2025 language except modules, `with`, direct-eval scoping and tagged templates; built-ins
-including Object, Function, Array, String, Number, Boolean, Symbol, Math, Error,
-Iterator helpers, Proxy, Reflect, BigInt, JSON, Map/Set/WeakMap/WeakSet, WeakRef,
-FinalizationRegistry, Date, Promise, generators/async, and a from-scratch RegExp engine.
-Not yet: ArrayBuffer/typed arrays/DataView, modules, and the Node.js runtime.
+Pre-alpha. The engine passes **40,599 / 42,070 (96.5%)** of test262 (built-ins, language,
+annexB; 6,999 skipped by feature, e.g. Intl, Temporal, Atomics). Implemented: the ES2025
+language including modules, top-level await, generators and async, except `with`,
+direct-eval scoping and tagged templates; and the standard built-ins, including Proxy,
+Reflect, BigInt, typed arrays, iterator helpers, Promise, a from-scratch RegExp engine and
+Unicode case mapping and normalization. Not yet: the Node.js runtime.
 
 ## Build
 
