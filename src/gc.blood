@@ -19,7 +19,6 @@ pub fn Vm.gc(mut vm: Vm) {
         work.push(f.func)
         work.push(f.this_val)
         work.push(f.new_target)
-        work.push(f.args_obj)
         work.push(f.gen)
         if f.env != NONE { work.push(.Obj(f.env)) }
     }
@@ -53,8 +52,13 @@ pub fn Vm.gc(mut vm: Vm) {
             vm.objs[i].mark = false
             live += 1
         } else if !(vm.objs[i].kind is .Free) {
-            if vm.objs[i].kind is .ArrayBuffer { slot, .. } { vm.buf_release(slot) }
-            vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], index: Map.new(), extensible: false, mark: false, class: 0 }
+            match vm.objs[i].kind {
+                .ArrayBuffer { slot, .. } => vm.buf_release(slot),
+                .MapData { slot, .. } => vm.map_release(slot),
+                .Generator { slot, .. } => vm.gen_release(slot),
+                _ => {},
+            }
+            vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], elems: [], index: [], extensible: false, mark: false, class: 0 }
             vm.free_objs.push(i.to_u32())
         }
     }
@@ -81,7 +85,7 @@ pub fn Vm.heap_used(vm: Vm) -> u64 {
     let units: u64 = 0
     for s in vm.strs { units += s.units.len() }
     let extra: u64 = 0
-    for o in vm.objs { extra += o.props.len() * 40; if o.kind is .Array { elems, .. } { extra += elems.len() * 16 } }
+    for o in vm.objs { extra += o.props.len() * 40; if o.kind is .Array { .. } { extra += o.elems.len() * 16 } }
     (vm.objs.len() - vm.free_objs.len()) * 160 + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra
 }
 
@@ -98,9 +102,10 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
                 work.push(vm.objs[oi].proto)
                 for p in vm.objs[oi].props {
                     work.push(p.value)
-                    work.push(p.setter)
+                    if p.setter != NONE { work.push(.Obj(p.setter)) }
                     if p.key is .Atom(a) { vm.strs[a.to_u64()].mark = true }
                 }
+                for v in vm.objs[oi].elems { work.push(v) }
                 vm.mark_kind(o, mut work)
                 if vm.realms.len() > 1 {
                     let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm, .Native { realm, .. } => realm, .RealmRef { id } => id, _ => 0 }
@@ -114,24 +119,17 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
 
 priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
     match vm.objs[o.to_u64()].kind {
-        .Array { elems, .. } => { for v in elems { work.push(v) } },
         .Closure { env, this_val, new_target, home, fields, .. } => {
             if env != NONE { work.push(.Obj(env)) }
             work.push(this_val)
-            work.push(new_target)
-            work.push(home)
-            work.push(fields)
+            for id in [new_target, home, fields] { if id != NONE { work.push(.Obj(id)) } }
         },
         .Native { data, .. } => work.push(data),
-        .Bound { target, this_val, args } => {
+        .Bound { target, this_val } => {
             work.push(.Obj(target))
             work.push(this_val)
-            for v in args { work.push(v) }
         },
-        .Env { slots, parent } => {
-            for v in slots { work.push(v) }
-            if parent != NONE { work.push(.Obj(parent)) }
-        },
+        .Env { parent } => { if parent != NONE { work.push(.Obj(parent)) } },
         .Primitive(v) => work.push(v),
         .Error(v) => work.push(v),
         .RegExp { source, flags, .. } => {
@@ -142,37 +140,32 @@ priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
             if obj != NONE { work.push(.Obj(obj)) }
             for k in keys { if k is .Atom(a) { work.push(.Str(a)) } }
         },
-        .MapData { keys, vals, weak, .. } => {
+        .MapData { slot, weak, .. } => {
             // weak maps: values are traced by mark_ephemerons once their keys are known live
             if !weak {
-                for v in keys { work.push(v) }
-                for v in vals { work.push(v) }
+                for v in vm.maps.data[slot.to_u64()].keys { work.push(v) }
+                for v in vm.maps.data[slot.to_u64()].vals { work.push(v) }
             }
         },
         .BuiltinIter { target, .. } => work.push(target),
-        .Promise { result, fulfill, reject, .. } => {
-            work.push(result)
-            for v in fulfill { work.push(v) }
-            for v in reject { work.push(v) }
-        },
+        .Promise { result, .. } => work.push(result),
         .Proxy { target, handler, .. } => { work.push(target); work.push(handler) },
-        .Generator { frame, stack, handlers, sent, data, queue, .. } => {
-            work.push(frame.func)
-            work.push(frame.this_val)
-            work.push(frame.new_target)
-            work.push(frame.args_obj)
-            if frame.env != NONE { work.push(.Obj(frame.env)) }
-            for v in stack { work.push(v) }
-            for h in handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
-            work.push(sent)
-            work.push(data)
-            for v in queue { work.push(v) }
+        .Generator { slot, .. } => {
+            let s = vm.gens.data[slot.to_u64()]
+            work.push(s.frame.func)
+            work.push(s.frame.this_val)
+            work.push(s.frame.new_target)
+            if s.frame.env != NONE { work.push(.Obj(s.frame.env)) }
+            for v in s.stack { work.push(v) }
+            for h in s.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
+            work.push(s.sent)
+            work.push(s.data)
+            for v in s.queue { work.push(v) }
         },
         .TypedArray { buffer, .. } => work.push(.Obj(buffer)),
         .DataView { buffer, .. } => work.push(.Obj(buffer)),
         .MappedArgs { env, .. } => work.push(.Obj(env)),
-        .IterHelper { vals, .. } => { for v in vals { work.push(v) } },
-        .ModuleNs { envs, .. } => { for e in envs { work.push(.Obj(e)) } },
+        .ModuleNs { cells } => { for c in cells { work.push(.Obj(c.env)) } },
         .CtxGlobal { sandbox } => work.push(.Obj(sandbox)),
         .WeakRef(v) => { if !(v is .Obj(_)) { work.push(v) } },
         _ => {},
