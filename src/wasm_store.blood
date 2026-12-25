@@ -17,6 +17,8 @@ pub const WK_INSTANCE: u8 = 6
 pub const WK_EXCEPTION: u8 = 7
 pub const WK_STRUCT: u8 = 8
 pub const WK_ARRAY: u8 = 9
+pub const WK_SUSPENDING: u8 = 10
+pub const WK_FIBER: u8 = 11
 
 pub const REF_OBJ: u64 = 0xFFF4
 pub const REF_STR: u64 = 0xFFF5
@@ -33,7 +35,8 @@ pub const I_WASM: u64 = 100
 pub const I_WASM_COMPILE_ERROR: u64 = 110
 pub const I_WASM_LINK_ERROR: u64 = 111
 pub const I_WASM_RUNTIME_ERROR: u64 = 112
-pub const I_WASM_END: u64 = 113
+pub const I_WASM_SUSPEND_ERROR: u64 = 113
+pub const I_WASM_END: u64 = 114
 
 /// Slots of the stack, 8 MB. Memory is only taken for what is used.
 priv const STACK_SLOTS: u64 = 1 << 20
@@ -74,13 +77,14 @@ pub struct WasmInstance {
 }
 
 /// `index` counts within the module of `inst`; functions of the host have a `host` to call instead
-/// (then `inst` is where they were imported first). `js`: its JavaScript function, or NONE.
+/// (then `inst` is where they were imported first), or are built in (BUILTIN_*). `js`: its JavaScript function, or NONE.
 @derive(Copy)
-pub struct WasmFunc { inst: u32, index: u32, js: u32, host: Value }
+pub struct WasmFunc { inst: u32, index: u32, js: u32, host: Value, builtin: u8 }
 
 pub struct WasmTable { ty: u32 = 0, elems: Vec<u64> = [], max: u64 = 0, has_max: bool = false, addr64: bool = false, handle: u32 = NONE }
-/// The bytes are those of buffer slot `slot`; `buffer` is the ArrayBuffer object, or NONE.
-pub struct WasmMemory { slot: u32 = NONE, buffer: u32 = NONE, max: u64 = 0, has_max: bool = false, shared: bool = false, addr64: bool = false, handle: u32 = NONE }
+/// The bytes are those of buffer slot `slot`; `buffer` is the ArrayBuffer object, or NONE. When
+/// other threads use it too, the slot has room for the maximum, and the length is at address `len_at`.
+pub struct WasmMemory { slot: u32 = NONE, buffer: u32 = NONE, max: u64 = 0, has_max: bool = false, shared: bool = false, addr64: bool = false, resizable: bool = false, len_at: u64 = 0, handle: u32 = NONE }
 /// `cell` is the number of its first slot among the cells.
 pub struct WasmGlobal { ty: u32 = 0, mutable: bool = false, cell: u32 = 0, handle: u32 = NONE }
 pub struct WasmTag { ty: u32 = 0, handle: u32 = NONE }
@@ -127,6 +131,14 @@ pub struct WasmStore {
     trap_sym: u32 = NONE
     /// The tag that stands for what JavaScript throws (WebAssembly.JSTag).
     js_tag: u32 = NONE
+    /// Runs that wait for a promise, and how many promising runs there are now. While a run is
+    /// left or gone on with: the value waited for or received (else Empty), whether it was thrown,
+    /// and the object of the run.
+    fibers: WasmSlab<WasmFiber> = WasmSlab {}
+    promising: u32 = 0
+    waiting: Value = .Empty
+    failed: bool = false
+    fiber: u32 = NONE
 }
 
 // ---------------------------------------------------------------- raw memory
@@ -153,9 +165,9 @@ pub fn Vm.wasm_proto(vm: Vm, slot: u64) -> Value { if slot < vm.intr.len() { vm.
 
 /// The object an entity belongs to. `keeps`: what it needs.
 pub fn Vm.wasm_handle(mut vm: Vm, kind: u8, slot: u32, move keeps: Vec<Value>) -> u32 {
-    let p = if kind >= WK_STRUCT { Value.Null } else { vm.wasm_proto(I_WASM + kind.to_u64()) }
+    let p = if kind == WK_SUSPENDING { vm.proto_of(I_OBJECT_PROTO) } else if kind >= WK_STRUCT { Value.Null } else { vm.wasm_proto(I_WASM + kind.to_u64()) }
     let o = vm.alloc_with(Kind.Wasm { kind, slot }, p, CLASS_OBJECT, move keeps)
-    if kind >= WK_STRUCT { vm.objs[o.to_u64()].extensible = false }
+    if kind == WK_STRUCT || kind == WK_ARRAY { vm.objs[o.to_u64()].extensible = false }
     match kind {
         WK_TABLE => vm.node.wasm.tables.items[slot.to_u64()].handle = o,
         WK_MEMORY => vm.node.wasm.memories.items[slot.to_u64()].handle = o,
@@ -184,7 +196,7 @@ pub fn Vm.wasm_new_funcs(mut vm: Vm, n: u32) -> u32 needs { Io } {
     }
     let first = vm.node.wasm.funcs.len().to_u32()
     for _ in 0..n {
-        vm.node.wasm.funcs.push(WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef })
+        vm.node.wasm.funcs.push(WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef, builtin: 0 })
         vm.node.wasm.fast.push(0)
         vm.node.wasm.fast.push(0)
     }
@@ -271,7 +283,7 @@ pub const WASM_PAGE: u64 = 65536
 pub const WASM_MAX_PAGES: u64 = 65535
 
 /// Whether the process can have `n` more bytes.
-priv fn can_allocate(n: u64) -> bool needs { Io } {
+pub fn can_allocate(n: u64) -> bool needs { Io } {
     if n < 1 << 24 { return true }
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
     let at = Libc.mmap_at(0, n, 3, 0x22, -1, 0)
@@ -288,7 +300,40 @@ pub fn Vm.wasm_new_memory(mut vm: Vm, l: WasmLimits) -> Option<u32> needs { Io }
     .Some(vm.wasm_handle(WK_MEMORY, m, []))
 }
 
-pub fn Vm.wasm_mem_len(vm: Vm, m: u32) -> u64 { vm.bufs.data[vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()].len() }
+pub fn Vm.wasm_mem_len(vm: Vm, m: u32) -> u64 needs { std.Unsafe } {
+    let at = vm.node.wasm.memories.items[m.to_u64()].len_at
+    if at != 0 { return rd64(at) }
+    vm.bufs.data[vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()].len()
+}
+
+/// Whether the first memory of an instance is larger than `len` because another thread grew it.
+@cold
+pub fn Vm.wasm_grown_elsewhere(vm: Vm, inst: u32, len: u64) -> bool needs { std.Unsafe } {
+    let i = inst.to_u64()
+    if vm.node.wasm.instances.items[i].memories.len() == 0 { return false }
+    let m = vm.node.wasm.instances.items[i].memories[0]
+    vm.node.wasm.memories.items[m.to_u64()].len_at != 0 && vm.wasm_mem_len(m) > len
+}
+
+/// The room that buffer slot `slot` needs to be used by several threads, if it is a memory's.
+pub fn Vm.wasm_slot_room(vm: Vm, slot: u32) -> Option<u64> {
+    for m in vm.node.wasm.memories.items { if m.slot == slot && m.handle != NONE { return .Some(std.num.min(m.max, WASM_MAX_PAGES) * WASM_PAGE) } }
+    .None
+}
+
+/// From now on the length of the memories over `slot` is at address `at`.
+pub fn Vm.wasm_slot_shared(mut vm: Vm, slot: u32, at: u64) {
+    for i in 0..vm.node.wasm.memories.items.len() { if vm.node.wasm.memories.items[i].slot == slot && vm.node.wasm.memories.items[i].handle != NONE { vm.node.wasm.memories.items[i].len_at = at } }
+}
+
+/// A memory over the bytes of SharedArrayBuffer `b`, which came from another thread or is a copy.
+pub fn Vm.wasm_memory_over(mut vm: Vm, b: Value, max: u64, addr64: bool) -> Value needs { Io } {
+    let .Some(info) = vm.buffer_info(b) else { return .Undef }
+    vm.bufs.aliases.push(info.slot)
+    let len_at = if vm.shared_slot(info.slot) is .Some(s) { s.lock + 48 } else { 0 }
+    let m = vm.node.wasm.memories.add(WasmMemory { slot: info.slot, max, has_max: true, shared: true, addr64, len_at })
+    .Obj(vm.wasm_handle(WK_MEMORY, m, []))
+}
 
 pub fn Vm.wasm_mem_at(mut vm: Vm, m: u32) -> u64 needs { Io } {
     let s = vm.node.wasm.memories.items[m.to_u64()].slot.to_u64()
@@ -302,38 +347,75 @@ pub fn Vm.wasm_mem_grow(mut vm: Vm, m: u32, by: u64) -> i64 needs { Io } {
     let old = vm.wasm_mem_len(m)
     let pages = old / WASM_PAGE
     let max = if vm.node.wasm.memories.items[i].has_max { std.num.min(vm.node.wasm.memories.items[i].max, WASM_MAX_PAGES) } else { WASM_MAX_PAGES }
+    if vm.node.wasm.memories.items[i].len_at != 0 {
+        let lock = vm.lock_slot(slot)
+        old = vm.wasm_mem_len(m)
+        let ok = by <= max && old / WASM_PAGE + by <= max
+        if ok { wr64(vm.node.wasm.memories.items[i].len_at, old + by * WASM_PAGE) }
+        unlock_slot(lock)
+        if by > 0 { vm.node.wasm.memories.items[i].buffer = NONE }
+        return if ok { (old / WASM_PAGE).to_i64() } else { -1 }
+    }
     if by > max || pages + by > max { return -1 }
     if !can_allocate(by * WASM_PAGE) { return -1 }
-    let buffer = vm.node.wasm.memories.items[i].buffer
-    if vm.node.wasm.memories.items[i].shared {
-        // every buffer over it sees the new length once it asks
+    vm.allocs += by * 256
+    if vm.node.wasm.memories.items[i].shared || vm.node.wasm.memories.items[i].resizable {
+        // a resizable buffer grows with it, a shared one stays as long as it was
         vm.bufs.data[slot.to_u64()].resize_u8(old + by * WASM_PAGE, 0u8)
-        vm.node.wasm.memories.items[i].buffer = NONE
+        if !vm.node.wasm.memories.items[i].resizable { vm.node.wasm.memories.items[i].buffer = NONE }
         return pages.to_i64()
     }
+    vm.wasm_mem_replace(i, by * WASM_PAGE)
+    pages.to_i64()
+}
+
+/// Moves the bytes to a new buffer slot, `more` bytes longer; the ArrayBuffer over them is detached.
+priv fn Vm.wasm_mem_replace(mut vm: Vm, i: u64, more: u64) {
+    let slot = vm.node.wasm.memories.items[i].slot
+    let buffer = vm.node.wasm.memories.items[i].buffer
     let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
-    if by > 0 { bytes.resize_u8(old + by * WASM_PAGE, 0u8) }
+    if more > 0 { bytes.resize_u8(bytes.len() + more, 0u8) }
     if buffer == NONE { vm.bufs.data[slot.to_u64()] = bytes } else {
         vm.detach_buffer(buffer)
         vm.buf_release(slot)
         vm.node.wasm.memories.items[i].slot = vm.buf_new(move bytes)
         vm.node.wasm.memories.items[i].buffer = NONE
     }
-    vm.allocs += by * 256
-    pages.to_i64()
+}
+
+/// Makes the buffer of a memory resizable, or of fixed length again.
+pub fn Vm.wasm_mem_switch(mut vm: Vm, m: u32, resizable: bool) {
+    let i = m.to_u64()
+    if vm.node.wasm.memories.items[i].resizable == resizable { return }
+    if vm.node.wasm.memories.items[i].buffer != NONE && !vm.node.wasm.memories.items[i].shared { vm.wasm_mem_replace(i, 0) }
+    vm.node.wasm.memories.items[i].buffer = NONE
+    vm.node.wasm.memories.items[i].resizable = resizable
+}
+
+/// Buffer `o` of a memory is to have `n` bytes: whether it could grow so.
+pub fn Vm.wasm_buffer_resize(mut vm: Vm, o: u32, n: u64) -> Option<bool> needs { Io } {
+    for i in 0..vm.node.wasm.memories.items.len() {
+        if vm.node.wasm.memories.items[i].buffer != o { continue }
+        let len = vm.wasm_mem_len(i.to_u32())
+        return .Some(n >= len && (n - len) % WASM_PAGE == 0 && vm.wasm_mem_grow(i.to_u32(), (n - len) / WASM_PAGE) >= 0)
+    }
+    .None
 }
 
 /// The ArrayBuffer over a memory, the same one until the memory grows.
-pub fn Vm.wasm_mem_buffer(mut vm: Vm, m: u32) -> Value {
+pub fn Vm.wasm_mem_buffer(mut vm: Vm, m: u32) -> Value needs { Io } {
     let i = m.to_u64()
     let had = vm.node.wasm.memories.items[i].buffer
     if had != NONE { return .Obj(had) }
     let slot = vm.node.wasm.memories.items[i].slot
     let len = vm.wasm_mem_len(m)
     let shared = vm.node.wasm.memories.items[i].shared
+    let resizable = vm.node.wasm.memories.items[i].resizable
     let p = vm.proto_of(if shared { I_SHARED_BUFFER_PROTO } else { I_ARRAY_BUFFER_PROTO })
-    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: len, resizable: false }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_LOCKED_BUFFER })
+    let o = vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: if resizable { vm.node.wasm.memories.items[i].max * WASM_PAGE } else { len }, resizable }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_LOCKED_BUFFER })
     vm.bufs.aliases.push(slot)
+    // as in V8, nothing can be added to the buffer of a shared memory
+    if shared { vm.objs[o.to_u64()].extensible = false }
     vm.node.wasm.memories.items[i].buffer = o
     .Obj(o)
 }
@@ -374,6 +456,10 @@ pub fn Vm.wasm_mark(vm: Vm, kind: u8, slot: u32, mut work: Vec<Value>) {
             }
         },
         WK_INSTANCE => { for s in vm.node.wasm.instances.items[i].elems { for r in s { vm.wasm_mark_ref(r, mut work) } } },
+        WK_FIBER => {
+            for r in vm.node.wasm.fibers.items[i].words { vm.wasm_mark_ref(r, mut work) }
+            for r in vm.node.wasm.fibers.items[i].returns { work.push(.Obj(vm.node.wasm.instances.items[r.callee.to_u64()].handle)) }
+        },
         WK_EXCEPTION => { for r in vm.node.wasm.exns.items[i].vals { vm.wasm_mark_ref(r, mut work) } },
         WK_STRUCT => { for r in vm.node.wasm.heap.items[i].words { vm.wasm_mark_ref(r, mut work) } },
         WK_ARRAY => {
@@ -406,12 +492,14 @@ pub fn Vm.wasm_release(mut vm: Vm, kind: u8, slot: u32) {
         WK_INSTANCE => {
             let first = vm.node.wasm.instances.items[i].first
             let count = vm.node.wasm.instances.items[i].count
-            for k in first..first + count { vm.node.wasm.funcs[k.to_u64()] = WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef } }
+            for k in first..first + count { vm.node.wasm.funcs[k.to_u64()] = WasmFunc { inst: NONE, index: NONE, js: NONE, host: .Undef, builtin: 0 } }
             if count > 0 { vm.node.wasm.free_funcs.push((first, count)) }
             vm.node.wasm.instances.items[i] = WasmInstance {}
             vm.node.wasm.instances.free.push(slot)
         },
         WK_EXCEPTION => { vm.node.wasm.exns.items[i].vals = []; vm.node.wasm.exns.free.push(slot) },
+        WK_SUSPENDING => {},
+        WK_FIBER => { vm.node.wasm.fibers.items[i] = WasmFiber {}; vm.node.wasm.fibers.free.push(slot) },
         _ => { vm.node.wasm.heap.items[i].words = []; vm.node.wasm.heap.free.push(slot) },
     }
 }

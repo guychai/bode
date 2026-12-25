@@ -1,0 +1,145 @@
+/// The string functions of `wasm:js-string` and imported string constants, which modules can use
+/// without importing them from JavaScript (compile options `builtins` and `importedStringConstants`).
+namespace bode
+
+/// `WasmImport.builtin` and `WasmFunc.builtin`: 0 none, from 1 on a place in STRING_FUNCS plus one.
+pub const BUILTIN_CONSTANT: u8 = 100
+/// A WebAssembly.Suspending.
+pub const BUILTIN_SUSPENDING: u8 = 101
+
+priv const STRING_FUNCS: str = "cast test fromCharCodeArray intoCharCodeArray fromCharCode fromCodePoint charCodeAt codePointAt length concat substring equals compare"
+
+/// The type a string function must be imported with.
+priv fn WasmStore.string_func_type(mut s: WasmStore, f: u8) -> u32 {
+    let some = wt_ref(HT_EXTERN, false)
+    let chars = if f == 3 || f == 4 {
+        let a = s.intern_group([WasmType { kind: CK_ARRAY, params: [WT_I16], results: [], mutable: [true], parent: NONE, is_final: true, depth: 0, in_slots: 0, out_slots: 0, at: [] }])
+        wt_ref(a, true)
+    } else { WT_EXTERNREF }
+    let (params, results): (Vec<u32>, Vec<u32>) = match f {
+        1 => ([WT_EXTERNREF], [some]),
+        2 | 9 => ([WT_EXTERNREF], [WT_I32]),
+        3 => ([chars, WT_I32, WT_I32], [some]),
+        4 => ([WT_EXTERNREF, chars, WT_I32], [WT_I32]),
+        5 | 6 => ([WT_I32], [some]),
+        7 | 8 => ([WT_EXTERNREF, WT_I32], [WT_I32]),
+        10 => ([WT_EXTERNREF, WT_EXTERNREF], [some]),
+        11 => ([WT_EXTERNREF, WT_I32, WT_I32], [some]),
+        _ => ([WT_EXTERNREF, WT_EXTERNREF], [WT_I32]),
+    }
+    s.func_type(move params, move results)
+}
+
+/// Finds which of the module's imports are built in, and checks their types.
+pub fn WasmStore.find_builtins(mut s: WasmStore, mut m: WasmModule) fails { WasmErr } {
+    if !m.builtins.js_string && !m.builtins.has_constants { return }
+    for i in 0..m.imports.len() {
+        let x = m.imports[i]
+        if m.builtins.has_constants && m.bytes.slice(x.mod_at, x.mod_at + x.mod_len) == m.builtins.constants {
+            let ok = x.kind == WK_GLOBAL && !m.globals[x.index.to_u64()].mutable && wt_sub(s.types, m.globals[x.index.to_u64()].ty, WT_EXTERNREF)
+            if !ok { fail wasm_err(x.mod_at - 1, "String constant import #$i \"${m.text(x.name_at, x.name_len)}\" must be an immutable global subtyping externref") }
+            m.imports[i] = WasmImport { builtin: BUILTIN_CONSTANT, ..x }
+            continue
+        }
+        if !m.builtins.js_string || x.kind != WK_FUNC || m.text(x.mod_at, x.mod_len) != "wasm:js-string" { continue }
+        let name = m.text(x.name_at, x.name_len)
+        let f: u8 = 0
+        for w in STRING_FUNCS.split(" ") {
+            f += 1
+            if w != name { continue }
+            if m.funcs[x.index.to_u64()] != s.string_func_type(f) { fail wasm_err(x.mod_at - 1, "Imported builtin function \"wasm:js-string\" \"$name\" has incorrect signature") }
+            m.imports[i] = WasmImport { builtin: f, ..x }
+        }
+    }
+}
+
+/// An error that WebAssembly cannot catch.
+@cold
+pub fn Vm.wasm_trap_text(mut vm: Vm, msg: str) -> Throw {
+    let e = vm.wasm_error(I_WASM_RUNTIME_ERROR, msg)
+    if e is .Obj(o) { vm.push_prop(o, Prop { key: .Sym(vm.node.wasm.trap_sym), value: .Bool(true), setter: NONE, flags: F_HIDDEN }) }
+    vm.exc = e
+    Throw {}
+}
+
+priv fn Vm.wasm_string_at(mut vm: Vm, a: u64) -> u32 needs { Io } fails { Throw } {
+    let r = rd64(a)
+    if r >> 48 != REF_STR { fail vm.wasm_trap_text(trap_message(TRAP_CAST)) }
+    (r & 0xFFFFFFFF).to_u32()
+}
+
+/// Runs string function `f` with its arguments at address `p`, where its result goes.
+pub fn Vm.wasm_string_op(mut vm: Vm, f: u8, p: u64) needs { Io } fails { Throw } {
+    let out: u64 = 0
+    match f {
+        1 => { let _ = vm.wasm_string_at(p)?; return },
+        2 => out = if rd64(p) >> 48 == REF_STR { 1 } else { 0 },
+        3 | 4 => {
+            let s = if f == 4 { vm.wasm_string_at(p)? } else { 0 }
+            let r = rd64(if f == 4 { p + 8 } else { p })
+            if r == 0 { fail vm.wasm_trap_text(trap_message(TRAP_NULL)) }
+            let o = vm.wasm_deref(r)
+            let len = vm.node.wasm.heap.items[o].len.to_u64()
+            let at = vm.node.wasm.heap.items[o].at
+            if f == 3 {
+                let from = rd64(p + 8) & 0xFFFFFFFF
+                let to = rd64(p + 16) & 0xFFFFFFFF
+                if from > to || to > len { fail vm.wasm_trap_text(trap_message(TRAP_ARRAY)) }
+                let u: Vec<u16> = Vec.with_capacity(to - from)
+                for i in from..to { u.push(rd16(at + i * 2)) }
+                out = ref_of(vm.new_str(move u))
+            } else {
+                let from = rd64(p + 16) & 0xFFFFFFFF
+                let n = vm.str_len(s)
+                if from + n > len { fail vm.wasm_trap_text(trap_message(TRAP_ARRAY)) }
+                let u = vm.chars(s)
+                for i in 0..n { wr16(at + (from + i) * 2, u[i]) }
+                out = n
+            }
+        },
+        5 => out = ref_of(vm.new_str([(rd64(p) & 0xFFFF).to_u16()])),
+        6 => {
+            let c = (rd64(p) & 0xFFFFFFFF).to_u32()
+            if c > 0x10FFFF { fail vm.wasm_trap_text("Invalid code point $c") }
+            let u: Vec<u16> = if c < 0x10000 { [c.to_u16()] } else { [(0xD800 + ((c - 0x10000) >> 10)).to_u16(), (0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16()] }
+            out = ref_of(vm.new_str(move u))
+        },
+        7 | 8 => {
+            let s = vm.wasm_string_at(p)?
+            let i = rd64(p + 8) & 0xFFFFFFFF
+            let u = vm.chars(s)
+            if i >= u.len() { fail vm.wasm_trap_text("string offset out of bounds") }
+            let c = u[i].to_u64()
+            out = if f == 8 && c & 0xFC00 == 0xD800 && i + 1 < u.len() && u[i + 1].to_u64() & 0xFC00 == 0xDC00 { 0x10000 + ((c & 0x3FF) << 10) + (u[i + 1].to_u64() & 0x3FF) } else { c }
+        },
+        9 => out = vm.str_len(vm.wasm_string_at(p)?),
+        10 => {
+            let a = vm.wasm_string_at(p)?
+            let b = vm.wasm_string_at(p + 8)?
+            out = ref_of(vm.concat(a, b)?)
+        },
+        11 => {
+            let s = vm.wasm_string_at(p)?
+            let n = vm.str_len(s)
+            let from = rd64(p + 8) & 0xFFFFFFFF
+            let to = std.num.min(rd64(p + 16) & 0xFFFFFFFF, n)
+            if from == 0 && to == n { return }
+            let u: Vec<u16> = if from < to { vm.chars(s)[from..to].to_vec() } else { [] }
+            out = ref_of(vm.new_str(move u))
+        },
+        12 => {
+            // null is allowed here
+            if rd64(p) != 0 { let _ = vm.wasm_string_at(p)? }
+            if rd64(p + 8) != 0 { let _ = vm.wasm_string_at(p + 8)? }
+            let (a, b) = (rd64(p), rd64(p + 8))
+            out = if a == b || a != 0 && b != 0 && vm.str_eq((a & 0xFFFFFFFF).to_u32(), (b & 0xFFFFFFFF).to_u32()) { 1 } else { 0 }
+        },
+        _ => {
+            let a = vm.wasm_string_at(p)?
+            let b = vm.wasm_string_at(p + 8)?
+            let c = vm.str_cmp(a, b)
+            out = if c < 0 { 0xFFFFFFFF } else if c > 0 { 1 } else { 0 }
+        },
+    }
+    wr64(p, out)
+}

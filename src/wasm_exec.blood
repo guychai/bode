@@ -34,9 +34,10 @@ const EV_CALL: u32 = 35
 const EV_TAIL: u32 = 36
 const EV_OVERFLOW: u32 = 37
 const EV_TAG: u32 = 38
+const EV_RESUME: u32 = 39
 
 /// Instead of the `pc` of a caller: look in `WasmStore.returns`.
-const ELSEWHERE: u64 = 2
+pub const ELSEWHERE: u64 = 2
 const M32: u64 = 0xFFFFFFFF
 
 pub fn trap_message(trap: u32) -> str {
@@ -86,20 +87,21 @@ fn xc(fp: u64, w: u64) -> u64 { fp + ((w >> 45) & 0x7FFF8) }
 
 // ---------------------------------------------------------------- the loop
 
-/// Runs function `id` of the store with the arguments at address `at`, where its results are after it.
+/// Runs function `id` of the store with the arguments at address `at`, where its results are after it;
+/// `how`: see RUN_CALL. A run that waits ends too: then `vm.node.wasm.waiting` is not Empty.
 @overflow(wrap)
-pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
+pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
     let depth = vm.node.wasm.returns.len()
     let limit = vm.node.wasm.limit
-    let inst = vm.node.wasm.funcs[id.to_u64()].inst
-    vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: inst, callee: inst })
+    let inst = if how >= RUN_RESUME { vm.node.wasm.fibers.items[(how - RUN_RESUME).to_u64()].inst } else { vm.node.wasm.funcs[id.to_u64()].inst }
+    if how < RUN_RESUME { vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: id, callee: inst }) }
     let (entries, cells, mem, len) = vm.wasm_view(inst)
     let fp: u64 = at
     let pc: u64 = ELSEWHERE
     // what an event is about: a function, where its arguments are
     let fun = id
     let base = at
-    let ev: u32 = EV_CALL
+    let ev: u32 = if how >= RUN_RESUME { EV_RESUME } else { EV_CALL }
     loop {
         // the event first: the run starts with a call
         let failed = false
@@ -119,12 +121,17 @@ pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
                     if (try vm.wasm_host_call(fun, base)) is .Err(_) { failed = true } else {
                         let ty = vm.node.wasm.fast[fun.to_u64() * 2] & M32
                         for i in 0..vm.node.wasm.types[ty].out_slots.to_u64() { wr64(fp + i * 8, rd64(base + i * 8)) }
+                        base = fp
                         let (_, _, m, n) = vm.wasm_view(inst)
                         mem = m
                         len = n
                         fp = prev
                         pc = ret
-                        if ret == ELSEWHERE { ev = EV_RETURN; continue }
+                        if f.builtin == BUILTIN_SUSPENDING {
+                            if how != RUN_CALL { vm.wasm_suspend(at, pc, fp, inst, fun, base, depth); return }
+                            vm.wasm_cannot_wait()
+                            failed = true
+                        } else if ret == ELSEWHERE { ev = EV_RETURN; continue }
                     }
                 } else {
                     for i in 0..w >> 32 { wr64(fp + i * 8, rd64(base + i * 8)) }
@@ -132,6 +139,11 @@ pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
                 }
             } else if !(f.host is .Undef) {
                 failed = (try vm.wasm_host_call(fun, base)) is .Err(_)
+                if f.builtin == BUILTIN_SUSPENDING && !failed {
+                    if how != RUN_CALL { vm.wasm_suspend(at, pc, fp, inst, fun, base, depth); return }
+                    vm.wasm_cannot_wait()
+                    failed = true
+                } else if f.builtin != 0 && !failed { vm.wasm_pause(inst, fp, pc) }
                 if !failed { let (_, _, m, n) = vm.wasm_view(inst); mem = m; len = n }
             }
             if !failed && f.host is .Undef {
@@ -178,6 +190,31 @@ pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
                     inst = r.caller
                 }
             }
+        } else if ev == EV_RESUME {
+            // the slots are in use while the value is converted
+            vm.node.wasm.sp = at + vm.node.wasm.fibers.items[(how - RUN_RESUME).to_u64()].words.len() * 8
+            let w = vm.wasm_wake((how - RUN_RESUME).to_u64(), at)
+            pc = w.pc
+            fp = w.fp
+            base = w.args
+            fun = w.fun
+            let v = vm.node.wasm.waiting
+            vm.node.wasm.waiting = .Empty
+            if vm.node.wasm.failed { vm.exc = v; failed = true }
+            else { failed = (try vm.wasm_host_result(vm.node.wasm.fast[fun.to_u64() * 2] & M32, v, base)) is .Err(_) }
+            vm.node.wasm.sp = at
+            if !failed && pc == ELSEWHERE { ev = EV_RETURN; continue }
+            if failed && pc == ELSEWHERE {
+                let r = vm.node.wasm.returns.pop() ?? WasmReturn { pc: 1, caller: inst, callee: inst }
+                if r.pc == 1 { fail Throw {} }
+                pc = r.pc
+                inst = r.caller
+            }
+            let (e, c, m, n) = vm.wasm_view(inst)
+            entries = e
+            cells = c
+            mem = m
+            len = n
         } else if ev == EV_RETURN {
             let r = vm.node.wasm.returns.pop() ?? WasmReturn { pc: 1, caller: inst, callee: inst }
             if r.pc == 1 { return }
@@ -188,7 +225,9 @@ pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
             cells = c
             mem = m
             len = n
-        } else if ev == EV_MOVED {
+        } else if ev == EV_MOVED || ev == TRAP_MEMORY && vm.wasm_grown_elsewhere(inst, len) {
+            // another thread made the memory larger: the instruction, one word so far, runs again
+            if ev == TRAP_MEMORY { pc -= 8 }
             let (_, _, m, n) = vm.wasm_view(inst)
             mem = m
             len = n
@@ -578,13 +617,40 @@ pub fn Vm.wasm_entry(mut vm: Vm, id: u32) -> u64 needs { Io } {
 // ---------------------------------------------------------------- calls to and from JavaScript
 
 /// Calls function `id` with the arguments at `at`; its results are there afterwards.
-pub fn Vm.wasm_invoke(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
-    if vm.node.wasm.funcs[id.to_u64()].host is .Undef { vm.wasm_run(id, at)? } else { vm.wasm_host_call(id, at)? }
+pub fn Vm.wasm_invoke(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
+    if vm.node.wasm.funcs[id.to_u64()].host is .Undef { vm.wasm_run(id, at, how)? } else { vm.wasm_host_call(id, at)? }
 }
 
-/// Calls a JavaScript function that was imported.
+@cold
+priv fn Vm.wasm_cannot_wait(mut vm: Vm) {
+    vm.node.wasm.waiting = .Empty
+    vm.exc = vm.wasm_error(I_WASM_SUSPEND_ERROR, if vm.node.wasm.promising > 0 { "trying to suspend JS frames" } else { "trying to suspend without WebAssembly.promising" })
+}
+
+/// Stores what an imported function returned as its results at address `at`.
+priv fn Vm.wasm_host_result(mut vm: Vm, t: u64, v: Value, at: u64) needs { Io } fails { Throw } {
+    let outs = vm.node.wasm.types[t].results.len()
+    if outs == 1 { let x = vm.wasm_from_js(v, vm.node.wasm.types[t].results[0])?; wr64(at, x) }
+    else if outs > 1 {
+        let hmark = vm.handles.len()
+        vm.handles.push(v)
+        let r = try {
+            if !(v is .Obj(_)) { fail vm.throw_type("multi-return value must be iterable") }
+            let list = vm.wasm_list(v)?
+            if list.len() != outs { fail vm.throw_type("multi-return length mismatch") }
+            for k in 0..outs { let x = vm.wasm_from_js(list[k], vm.node.wasm.types[t].results[k])?; wr64(at + k * 8, x) }
+        }
+        vm.handles.truncate(hmark)
+        r?
+    }
+}
+
+/// Calls a JavaScript function that was imported, or one that is built in. What a suspending one
+/// returns is left in `waiting`.
 priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Throw } {
     let i = id.to_u64()
+    let builtin = vm.node.wasm.funcs[i].builtin
+    if builtin != 0 && builtin < BUILTIN_CONSTANT { vm.wasm_string_op(builtin, at)?; return }
     let t = vm.node.wasm.fast[i * 2] & 0xFFFFFFFF
     let host = vm.node.wasm.funcs[i].host
     let saved = vm.node.wasm.sp
@@ -606,14 +672,7 @@ priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Thr
         }
         for k in 0..outs { if !wt_for_js(vm.node.wasm.types[t].results[k]) { fail vm.wasm_type_error() } }
         let v = vm.invoke(base, ins, false, .Undef)?
-        if outs == 1 { let x = vm.wasm_from_js(v, vm.node.wasm.types[t].results[0])?; wr64(at, x) }
-        else if outs > 1 {
-            vm.handles.push(v)
-            if !(v is .Obj(_)) { fail vm.throw_type("multi-return value must be iterable") }
-            let list = vm.wasm_list(v)?
-            if list.len() != outs { fail vm.throw_type("multi-return length mismatch") }
-            for k in 0..outs { let x = vm.wasm_from_js(list[k], vm.node.wasm.types[t].results[k])?; wr64(at + k * 8, x) }
-        }
+        if builtin == BUILTIN_SUSPENDING { vm.node.wasm.waiting = v } else { vm.wasm_host_result(t, v, at)? }
     }
     vm.stack.truncate(base)
     vm.handles.truncate(hmark)
@@ -639,6 +698,12 @@ pub fn Vm.wasm_list(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } fails { Thr
 pub fn Vm.wasm_exported(mut vm: Vm, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let .Num(n) = vm.native_data(f) else { return .Undef }
     let id = n.to_u32()
+    let at = vm.wasm_enter(id, base, argc, RUN_CALL)?
+    vm.wasm_results(id, at)
+}
+
+/// Calls function `id` with JavaScript values; where its results are.
+pub fn Vm.wasm_enter(mut vm: Vm, id: u32, base: u64, argc: u64, how: u32) -> u64 needs { Io } fails { Throw } {
     let t = vm.node.wasm.fast[id.to_u64() * 2] & 0xFFFFFFFF
     let at = vm.node.wasm.sp
     let ins = vm.node.wasm.types[t].params.len()
@@ -658,10 +723,18 @@ pub fn Vm.wasm_exported(mut vm: Vm, f: u32, base: u64, argc: u64) -> Value needs
             vm.node.wasm.sp += 8
         }
         vm.node.wasm.sp = at
-        vm.wasm_invoke(id, at)?
+        vm.wasm_invoke(id, at, how)?
+        if how == RUN_CALL && !(vm.node.wasm.waiting is .Empty) { vm.wasm_cannot_wait(); fail Throw {} }
     }
     vm.node.wasm.sp = at
     r?
+    at
+}
+
+/// The results of function `id` at address `at`, as JavaScript sees them.
+pub fn Vm.wasm_results(mut vm: Vm, id: u32, at: u64) -> Value needs { Io } {
+    let t = vm.node.wasm.fast[id.to_u64() * 2] & 0xFFFFFFFF
+    let outs = vm.node.wasm.types[t].results.len()
     if outs == 0 { return .Undef }
     if outs == 1 { return vm.wasm_to_js(rd64(at), vm.node.wasm.types[t].results[0]) }
     let vals: Vec<Value> = []

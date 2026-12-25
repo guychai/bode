@@ -7,6 +7,7 @@ pub fn WasmModule.text(m: WasmModule, at: u64, len: u64) -> str { std.bytes.to_s
 /// Reads and checks a module; its object.
 pub fn Vm.wasm_compile(mut vm: Vm, move bytes: Vec<u8>, move builtins: WasmBuiltins) -> u32 needs { Io } fails { WasmErr } {
     let m = vm.node.wasm.decode(move bytes, move builtins)?
+    vm.node.wasm.find_builtins(mut m)?
     for i in 0..m.bodies.len() {
         let r = try wasm_compile_func(vm.node.wasm.types, mut m, i, false)
         if r is .Err(e) {
@@ -50,7 +51,7 @@ pub fn Vm.wasm_instantiate(mut vm: Vm, mh: u32, values: Vec<Value>, who: str) ->
     let start = vm.node.wasm.modules.items[ms.to_u64()].start
     if start != NONE {
         let f = vm.node.wasm.instances.items[inst.to_u64()].funcs[start.to_u64()]
-        let s = try vm.wasm_invoke(f, vm.node.wasm.sp)
+        let s = try vm.wasm_invoke(f, vm.node.wasm.sp, RUN_CALL)
         if s is .Err(_) { vm.handles.truncate(hmark); fail Throw {} }
     }
     vm.handles.truncate(hmark)
@@ -65,7 +66,14 @@ priv fn Vm.wasm_link(mut vm: Vm, m: u64, inst: u32, h: u32, values: Vec<Value>) 
     // functions first: how many of the imports are JavaScript's own
     let hosts: u32 = 0
     let n = vm.node.wasm.modules.items[m].imports.len()
-    for k in 0..n { if vm.node.wasm.modules.items[m].imports[k].kind == WK_FUNC && vm.wasm_func_id(values[k]) == NONE { hosts += 1 } }
+    let given: Vec<Value> = []
+    let j: u64 = 0
+    for k in 0..n {
+        let imp = vm.node.wasm.modules.items[m].imports[k]
+        // what is built in has no value from outside
+        if imp.builtin == 0 { given.push(values[j]); j += 1 } else { given.push(.Undef) }
+        if imp.kind == WK_FUNC && vm.wasm_func_id(given[k]) == NONE { hosts += 1 }
+    }
     let own = vm.node.wasm.modules.items[m].bodies.len().to_u32()
     let first = vm.wasm_new_funcs(hosts + own)
     vm.node.wasm.instances.items[i].first = first
@@ -76,7 +84,7 @@ priv fn Vm.wasm_link(mut vm: Vm, m: u64, inst: u32, h: u32, values: Vec<Value>) 
     vm.node.wasm.instances.items[i].entry_at = if vm.node.wasm.modules.items[m].entry.len() == 0 { 0 } else { Libc.address_of_words(mut vm.node.wasm.modules.items[m].entry, 0, 0) }
     for k in 0..n {
         let imp = vm.node.wasm.modules.items[m].imports[k]
-        let r = try vm.wasm_import(m, i, h, imp, values[k], mut next)
+        let r = try vm.wasm_import(m, i, h, imp, given[k], mut next)
         if r is .Err(e) {
             if e.msg == "" { fail e }
             let a = vm.node.wasm.modules.items[m].text(imp.mod_at, imp.mod_len)
@@ -87,7 +95,7 @@ priv fn Vm.wasm_link(mut vm: Vm, m: u64, inst: u32, h: u32, values: Vec<Value>) 
     let imported = vm.node.wasm.modules.items[m].imported_funcs
     for k in 0..own {
         let index = imported + k
-        vm.wasm_set_func(next, vm.node.wasm.modules.items[m].funcs[index.to_u64()], WasmFunc { inst, index, js: NONE, host: .Undef })
+        vm.wasm_set_func(next, vm.node.wasm.modules.items[m].funcs[index.to_u64()], WasmFunc { inst, index, js: NONE, host: .Undef, builtin: 0 })
         vm.node.wasm.instances.items[i].funcs.push(next)
         next += 1
     }
@@ -95,19 +103,23 @@ priv fn Vm.wasm_link(mut vm: Vm, m: u64, inst: u32, h: u32, values: Vec<Value>) 
     vm.wasm_fill(m, inst)?
 }
 
-priv fn Vm.wasm_import(mut vm: Vm, m: u64, i: u64, h: u32, imp: WasmImport, v: Value, mut next: u32) needs { Io } fails { WasmLink } {
+priv fn Vm.wasm_import(mut vm: Vm, m: u64, i: u64, h: u32, imp: WasmImport, given: Value, mut next: u32) needs { Io } fails { WasmLink } {
     let k = imp.index.to_u64()
+    let v = given
     match imp.kind {
         WK_FUNC => {
-            if !vm.is_callable(v) { fail no_link("function import requires a callable") }
             let ty = vm.node.wasm.modules.items[m].funcs[k]
+            let builtin = imp.builtin
+            if builtin != 0 { v = .Bool(true) }
+            else if vm.wasm_slot(v, WK_SUSPENDING) != NONE { builtin = BUILTIN_SUSPENDING; if v is .Obj(o) { v = vm.objs[o.to_u64()].elems[0] } }
+            else if !vm.is_callable(v) { fail no_link("function import requires a callable") }
             let id = vm.wasm_func_id(v)
             if id != NONE {
                 if !heap_sub(vm.node.wasm.types, (vm.node.wasm.fast[id.to_u64() * 2] & 0xFFFFFFFF).to_u32(), ty) { fail no_link("imported function does not match the expected type") }
             } else {
                 id = next
                 next += 1
-                vm.wasm_set_func(id, ty, WasmFunc { inst: i.to_u32(), index: k.to_u32(), js: NONE, host: v })
+                vm.wasm_set_func(id, ty, WasmFunc { inst: i.to_u32(), index: k.to_u32(), js: NONE, host: v, builtin })
             }
             vm.objs[h.to_u64()].elems.push(v)
             vm.node.wasm.instances.items[i].funcs.push(id)
@@ -137,6 +149,7 @@ priv fn Vm.wasm_import(mut vm: Vm, m: u64, i: u64, h: u32, imp: WasmImport, v: V
         },
         WK_GLOBAL => {
             let want = vm.node.wasm.modules.items[m].globals[k]
+            if imp.builtin != 0 { v = vm.str_value(vm.node.wasm.modules.items[m].text(imp.name_at, imp.name_len)) }
             let g = vm.wasm_slot(v, WK_GLOBAL)
             if g != NONE {
                 let have = vm.node.wasm.globals.items[g.to_u64()].ty
@@ -183,9 +196,9 @@ priv fn Vm.wasm_const(mut vm: Vm, m: u64, inst: u32, c: WasmConst) -> (u64, u64)
             let at = vm.node.wasm.sp
             let code = Libc.address_of_words(mut vm.node.wasm.modules.items[m].exprs[c.bits], 0, 0)
             let f = vm.wasm_new_funcs(1)
-            vm.wasm_set_func(f, 0, WasmFunc { inst, index: 0, js: NONE, host: .Undef })
+            vm.wasm_set_func(f, 0, WasmFunc { inst, index: 0, js: NONE, host: .Undef, builtin: 0 })
             vm.node.wasm.fast[f.to_u64() * 2 + 1] = code
-            let r = try vm.wasm_run(f, at)
+            let r = try vm.wasm_run(f, at, RUN_CALL)
             vm.node.wasm.free_funcs.push((f, 1))
             if r is .Err(_) { fail WasmLink { slot: 0, msg: "" } }
             (rd64(at), rd64(at + 8))

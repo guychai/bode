@@ -21,7 +21,8 @@ pub fn Vm.shared_slot(vm: Vm, slot: u32) -> Option<SharedSlot> {
 /// pages, with 16 bytes of header in front, so other memory can be mapped over the block (header
 /// included) without touching anything else; `free` then unmaps it as usual. It prefers free
 /// space it already has, though, so blocks from there are held until none is left.
-priv fn own_pages(cap: u64) -> (Vec<u8>, u64, u64) needs { Libc } {
+/// With `len`, the block starts with that many zeros, which take no memory yet.
+priv fn own_pages(cap: u64, len: u64) -> (Vec<u8>, u64, u64) needs { Libc } {
     let probe = new_memory()
     let head: Vec<u8> = Vec.filled(16, 0u8)
     let held: Vec<Vec<u8>> = []
@@ -30,10 +31,10 @@ priv fn own_pages(cap: u64) -> (Vec<u8>, u64, u64) needs { Libc } {
     let base: u64 = 0
     let total: u64 = 0
     while held.len() < 200000 && probe >= 0 {
-        let v: Vec<u8> = Vec.with_capacity(cap)
-        v.push(0u8)
+        let v: Vec<u8> = if len > 0 { Vec.filled(cap, 0u8) } else { Vec.with_capacity(cap) }
+        if len == 0 { v.push(0u8) }
         let at = Libc.address_of(mut v, 0, 0)
-        v.truncate(0)
+        v.truncate(len)
         if at % PAGE == 16 {
             let _ = try Libc.pwrite_at(probe, at - 16, 16, 0)
             let _ = sys_read(probe, mut head, 0)
@@ -72,18 +73,26 @@ priv fn put_word(mut b: Vec<u8>, w: u64) {
     for _ in 0..8 { b.push((x & 0xFF).to_u8()); x = x >> 8 }
 }
 
-/// Makes a SharedArrayBuffer's memory available to other processes: [fd, capacity].
+/// Where the mutex of a shared block is; 48 bytes after it is the length, if it is a WebAssembly memory.
+priv fn lock_place(base: u64, cap: u64) -> u64 { (base + 16 + (cap - LOCK_ROOM) + 63) & ~63 }
+
+/// Makes a SharedArrayBuffer's memory available to other processes: [fd, capacity, room].
 priv fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
     let .Some(b) = vm.buffer_info(v) else { return .Undef }
-    if vm.shared_slot(b.slot) is .Some(s) { return .Obj(vm.new_array([.Num(s.fd.to_f64()), .Num(s.cap.to_f64())])) }
-    let cap = std.num.max(b.max_len, 8192) + LOCK_ROOM
-    let (bytes, base, total) = own_pages(cap)
+    if vm.shared_slot(b.slot) is .Some(s) { return .Obj(vm.new_array([.Num(s.fd.to_f64()), .Num(s.cap.to_f64()), .Num((vm.wasm_slot_room(b.slot) ?? 0).to_f64())])) }
+    // a WebAssembly memory gets room for its maximum at once
+    let room = vm.wasm_slot_room(b.slot) ?? 0
+    let cap = std.num.max(std.num.max(b.max_len, room), 8192) + LOCK_ROOM
+    if !can_allocate(cap) { fail vm.throw_range("Array buffer allocation failed") }
+    let (bytes, base, total) = own_pages(cap, room)
     if base == 0 { fail vm.throw_range("Array buffer allocation failed") }
     let old = std.mem.replace(mut vm.bufs.data[b.slot.to_u64()], [])
-    bytes.append_copy(old)
+    let used = old.len()
+    if room > 0 { if used > 0 { let _ = Libc.copy_at(base + 16, Libc.address_of(mut old, 0, 0), used) } } else { bytes.append_copy(old) }
+    keep(old)
     let fd = new_memory()
-    let ok = fd >= 0 && (try Libc.pwrite_at(fd, base, total, 0)) is .Ok(_)
-    let lock = (base + 16 + std.num.max(b.max_len, 8192) + 63) & ~63
+    let ok = fd >= 0 && (try Libc.pwrite_at(fd, base, std.num.min(used + 16, total), 0)) is .Ok(_) && (try Libc.ftruncate(fd, total.to_i64())) is .Ok(_)
+    let lock = lock_place(base, cap)
     if ok { ok = Libc.mmap_at(base, total, 3, 0x11, fd, 0) == base }
     vm.bufs.data[b.slot.to_u64()] = bytes
     if !ok { fail vm.throw_range("Array buffer allocation failed") }
@@ -94,22 +103,24 @@ priv fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Thro
     let _ = Libc.mutexattr_setrobust(mut attr, 1)
     let _ = Libc.mutex_init(lock, mut attr)
     vm.bufs.shared.push(SharedSlot { slot: b.slot, fd, cap, base: base + 16, lock })
-    .Obj(vm.new_array([.Num(fd.to_f64()), .Num(cap.to_f64())]))
+    if room > 0 { wr64(lock + 48, used); vm.wasm_slot_shared(b.slot, lock + 48) }
+    .Obj(vm.new_array([.Num(fd.to_f64()), .Num(cap.to_f64()), .Num(room.to_f64())]))
 }
 
 /// The other end of share_buffer: a SharedArrayBuffer over memory received as a descriptor.
-priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, growable: bool) -> Value needs { Io } fails { Throw } {
-    let (bytes, base, size) = own_pages(cap)
+priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, growable: bool, room: u64) -> Value needs { Io } fails { Throw } {
+    if !can_allocate(cap) { fail vm.throw_range("Array buffer allocation failed") }
+    let (bytes, base, size) = own_pages(cap, room)
     let head: Vec<u8> = Vec.filled(16, 0u8)
     let _ = sys_read(fd, mut head, 0)
     let total = word_at(head.view_of(), 8) & ~7
     if base == 0 || len > max_len || max_len + LOCK_ROOM > cap { fail vm.throw_range("Array buffer allocation failed") }
     // sets the length only: the memory mapped below brings the contents
-    bytes.resize_u8(len, 0u8)
+    if room == 0 { bytes.resize_u8(len, 0u8) }
     // the new block must have the same shape as the one the memory came from
     if size != total || Libc.mmap_at(base, total, 3, 0x11, fd, 0) != base { fail vm.throw_range("Array buffer allocation failed") }
     let slot = vm.buf_new(move bytes)
-    let lock = (base + 16 + std.num.max(max_len, 8192) + 63) & ~63
+    let lock = lock_place(base, cap)
     vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock })
     let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
     .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable: growable }, p, CLASS_SHARED_BUFFER))
@@ -270,9 +281,9 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             vm.num_array([used, bytes.to_f64(), live, vm.allocs.to_f64()])
         },
         183 => vm.share_buffer(a0)?,
-        // attachShared(fd, capacity, length, maxLength, growable)
+        // attachShared(fd, capacity, length, maxLength, growable, room): `room` is set for WebAssembly memories
         184 => vm.attach_shared(vm.int_arg(base, argc, 0).to_i32(), vm.int_arg(base, argc, 1).to_u64(), vm.int_arg(base, argc, 2).to_u64(),
-                               vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4) != 0)?,
+                               vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4) != 0, vm.int_arg(base, argc, 5).to_u64())?,
         185 => vm.alias_shared(a0),
         // sendmsg(fd, view, offset, fds...)
         186 => {
