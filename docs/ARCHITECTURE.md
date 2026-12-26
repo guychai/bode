@@ -716,6 +716,9 @@ string builtins, promise integration). `sys` ids 300 to 339.
   compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
   it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
   address from a program is always checked against the size of its memory first: nothing else would stop it.
+- **Loops that never end.** Calls look at the deadline, loops do so only in a module that was read while something could stop the program
+  (`WasmModule.stoppable`: a thread, the timeout of node:vm, a watchdog): each loop then starts with `WO_LOOP`, which counts turns.
+  A module read earlier has loops that a later timeout does not end, and those of other modules cost nothing.
 - **References** are 64-bit words, 0 for null, with a kind in the upper 16 bits. The garbage collector
   goes over the whole WebAssembly stack and takes every word with such bits for a reference. A number
   that looks like one only keeps an object longer: nothing is moved.
@@ -1073,7 +1076,8 @@ Properties, elements and units in blocks of less than 64 bytes come from Blood's
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
-a new kind of object needs nothing here, but a new reference in one of these four does.
+a new kind of object needs nothing here, but a new reference in one of these four does. Objects with more than 65536 properties and elements
+are followed in Blood too (`jit_mark_large`): the lists would need room for all of their elements at once.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
