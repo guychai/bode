@@ -69,10 +69,12 @@ pub fn room_for(bytes: u64) -> u64 {
 /// Bytes behind each block that belong to Blood.
 pub const GUARD_BYTES: u64 = 8
 
-/// Takes an object and `bytes` of memory, which is 0 or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; all other registers
-/// are lost. Where that fails, the interpreter does the instruction.
+/// Takes an object and `bytes` of memory, which is 0 or a result of `room_for`. After it rsi is the object's number, rbx its address and rbp that of the memory; rdi is
+/// lost too, all other registers for values stay. Where that fails, the interpreter does the instruction.
 pub fn Jc.allocate(mut c: Jc, bytes: u64) {
-    c.vacate()
+    for r in [RSI, RBX, RBP, RDI] { if c.rc[r.to_u64()] > 0 { c.evict(r) } }
+    c.pins = 0
+    c.moves += 1
     let slow = c.other_way()
     c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
     if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
@@ -108,13 +110,13 @@ pub fn Jc.set_proto(mut c: Jc, p: u32) {
 }
 
 /// Pushes the object just made, of a shape known to be `shape` unless that is NO_SHAPE.
-pub fn Jc.push_made(mut c: Jc, shape: u32) {
+pub fn Jc.push_made(mut c: Jc, shape: u32, room: u32) {
     c.push_reg(TY_OBJ, RSI)
     if shape == NO_SHAPE { return }
     let id = c.name_it(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.add_fact(Fact { kind: CA_SHAPE, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
-    c.add_fact(Fact { kind: CA_OPEN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_OPEN, slot: id, v: room, r1: NO_REG, r2: NO_REG })
 }
 
 // ---------------------------------------------------------------- objects
@@ -149,7 +151,7 @@ pub fn Vm.jit_new_object(mut vm: Vm, mut c: Jc) -> u32 {
     c.set_proto(p)
     c.give_room(c.l.o_props, 0, bytes, c.l.prop_size.to_u64())
     c.stamp(shape, CLASS_OBJECT)
-    c.push_made(shape)
+    c.push_made(shape, (bytes / c.l.prop_size.to_u64()).to_u32())
     c.know_root(shape, p)
     c.pc + 1
 }
@@ -240,15 +242,21 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
         c.add_fact(Fact { kind: CA_OPEN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
     }
     let p = c.take()
-    let slow = c.other_way()
-    let room = c.a.label()
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 16), at.to_i32())
-    c.a.jcc(CC_A, room)
-    c.a.mov(RAX, d)
-    c.a.call_to(c.grow)
-    c.a.test(RAX, RAX)
-    c.a.jcc(CC_E, slow)
-    c.a.bind(room)
+    let have = if c.fact(CA_OPEN, id) is .Some(f) { f.v } else { 0 }
+    if at >= have {
+        let slow = c.other_way()
+        let room = c.a.label()
+        if have == 0 {
+            c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 16), at.to_i32())
+            c.a.jcc(CC_A, room)
+        }
+        c.a.mov(RAX, d)
+        c.a.call_to(c.grow)
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+        c.a.bind(room)
+        for k in 0..c.facts.len() { if c.facts[k].kind == CA_OPEN && c.facts[k].slot == id { c.facts[k].v = 0 } }
+    }
     c.a.load64(p, mem(d, l.o_props.to_i32()))
     let place = (at * l.prop_size).to_i32()
     c.store_slot(mem(p, place + l.p_value.to_i32()), v)
@@ -377,7 +385,7 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
         c.a.store64(mem(RAX, v + 8), RSI)
     }
     c.stamp(shape, CLASS_FUNCTION)
-    c.push_made(shape)
+    c.push_made(shape, 0)
     c.pc + 1
 }
 
@@ -662,44 +670,77 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let l = c.l
     let Kind.Closure { proto, realm, derived, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
     if c.alloc == 0 || l.packed == 0 || realm != vm.realm || !vm.is_constructor(.Obj(f)) || vm.protos[proto.to_u64()].code_at == NOT_COMPILED || c.noted(JR_SHAPE) >= 3 { return c.step() }
-    if !c.need(base, TY_OBJ) || !c.need(whose, TY_OBJ) { return c.step() }
-    let d = c.object_at(base)
-    let out = c.side(JR_SHAPE)
-    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
-    c.a.jcc(CC_NE, out)
-    let _ = vm.jit.known.insert(proto)
-    c.a.cmp32_mi(mem(d, l.closure_proto.to_i32()), proto.to_i32())
-    c.a.jcc(CC_NE, out)
+    // an arrow function in a constructor may call `super` for it
+    let borrowed = whose != base && c.at.base != 0 && !c.at.news
+    let fun = if borrowed { NONE } else { vm.jit_callee(c, f, true) }
+    if fun == NONE && c.at.base != 0 { return c.step() }
+    let q = NONE
+    let fresh = NO_SHAPE
+    let p = NONE
     if !derived {
         // the prototype for what is made
-        let shape = vm.shape_of(t)
-        let at = vm.find_prop(t, .Atom(A_PROTOTYPE))
-        if shape <= DICT_SHAPE || at == NONE { return c.step() }
-        let q = vm.objs[t.to_u64()].props[at.to_u64()]
-        let .Obj(p) = q.value else { return c.step() }
-        let fresh = vm.root_shape(.Obj(p), 0)
-        if q.flags & F_ACCESSOR != 0 || fresh <= DICT_SHAPE { return c.step() }
-        let dt = c.object_at(whose)
-        c.need_shape(whose, dt, shape)
-        c.a.load64(RAX, mem(dt, l.o_props.to_i32()))
-        let value = (at * l.prop_size + l.p_value).to_i32()
-        c.a.cmp8_mi(mem(RAX, value), l.obj.to_u8())
+        q = vm.find_prop(t, .Atom(A_PROTOTYPE))
+        if q == NONE || vm.objs[t.to_u64()].props[q.to_u64()].flags & F_ACCESSOR != 0 { return c.step() }
+        p = vm.objs[t.to_u64()].props[q.to_u64()].value.obj_id()
+        if p == NONE { return c.step() }
+        fresh = vm.root_shape(.Obj(p), 0)
+        if fresh <= DICT_SHAPE { return c.step() }
+    }
+    if !c.need(base, TY_OBJ) || !c.need(whose, TY_OBJ) { return c.step() }
+    let _ = vm.jit.known.insert(proto)
+    vm.objs[t.to_u64()].watched = true
+    if c.noted(JR_SHAPE) == 0 && (derived || vm.jit_pin(t, q)) {
+        // the same class each time
+        vm.jit_need_same(mut c, base, f)
+        if whose != base { vm.jit_need_same(mut c, whose, t) }
+    } else {
+        let d = c.object_at(base)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
         c.a.jcc(CC_NE, out)
-        c.a.cmp32_mi(mem(RAX, value + 8), p.to_i32())
+        c.a.cmp32_mi(mem(d, l.closure_proto.to_i32()), proto.to_i32())
         c.a.jcc(CC_NE, out)
-        // the object
-        c.flush(c.pc)
+        c.a.cmp32_mi(mem(d, l.closure_realm.to_i32()), vm.realm.to_i32())
+        c.a.jcc(CC_NE, out)
+        if !derived {
+            let shape = vm.shape_of(t)
+            if shape <= DICT_SHAPE { return c.step() }
+            let dt = c.object_at(whose)
+            c.need_shape(whose, dt, shape)
+            c.a.load64(RAX, mem(dt, l.o_props.to_i32()))
+            let value = (q * l.prop_size + l.p_value).to_i32()
+            c.a.cmp8_mi(mem(RAX, value), l.obj.to_u8())
+            c.a.jcc(CC_NE, out)
+            c.a.cmp32_mi(mem(RAX, value + 8), p.to_i32())
+            c.a.jcc(CC_NE, out)
+        }
+    }
+    if fun != NONE {
+        c.need_room()
         let bytes = room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64())
-        c.allocate(bytes)
-        c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
-        c.set_proto(p)
-        c.give_room(l.o_props, 0, bytes, l.prop_size.to_u64())
-        c.stamp(fresh, CLASS_OBJECT)
+        if !derived { c.make_this(fresh, p, bytes) }
+        if c.failed { return NONE }
+        let i = base + 1
+        c.unlink(i)
+        c.release(i)
+        c.forget(i.to_u32())
+        if derived { c.slots[i] = const_slot(.Empty) } else {
+            c.hold(RSI)
+            c.slots[i] = Slot { ty: TY_OBJ, at: AT_REG, reg: RSI, dirty: true }
+            c.add_fact(Fact { kind: CA_ADDR, slot: i.to_u32(), v: 0, r1: RBX, r2: NO_REG })
+            c.add_fact(Fact { kind: CA_SHAPE, slot: i.to_u32(), v: fresh, r1: NO_REG, r2: NO_REG })
+            c.add_fact(Fact { kind: CA_OPEN, slot: i.to_u32(), v: (bytes / l.prop_size.to_u64()).to_u32(), r1: NO_REG, r2: NO_REG })
+            c.know_root(fresh, p)
+        }
+        return vm.jit_go_in(mut c, fun, f, argc, true, if whose != base { c.at.target } else { base })
+    }
+    c.flush(c.pc)
+    if !derived {
+        c.make_this(fresh, p, room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64()))
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
         c.a.store64(mem(R15, WORDS_THIS * 8 + 8), RSI)
     } else {
         // `super` will make it
-        c.flush(c.pc)
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.empty.to_i32())
     }
     let target = c.home(whose)
@@ -709,6 +750,16 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     c.drop_facts()
     c.pins = 0
     c.call_out(argc, c.construct)
+}
+
+/// Makes the object that a constructor gets: rsi is its number and rbx its address.
+priv fn Jc.make_this(mut c: Jc, shape: u32, p: u32, bytes: u64) {
+    let l = c.l
+    c.allocate(bytes)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
+    c.set_proto(p)
+    c.give_room(l.o_props, 0, bytes, l.prop_size.to_u64())
+    c.stamp(shape, CLASS_OBJECT)
 }
 
 /// The function that `super` calls: the prototype of the one on top.
