@@ -19,9 +19,12 @@ function parent(runs, first) {
   const { spawnSync } = require('node:child_process');
   const sizes = ['1', '2', '4', '16'], collections = [undefined, 'always,3000', 'mixed,1000', undefined];
   const failed = [];
+  // removed here, because jobs may go on writing while a process ends
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-pool-'));
+  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   for (let seed = first; seed < first + runs; seed++) {
     const mode = seed % 3 === 2 ? 'exit' : 'end';
-    const env = { ...process.env, UV_THREADPOOL_SIZE: sizes[seed % 4] };
+    const env = { ...process.env, UV_THREADPOOL_SIZE: sizes[seed % 4], TMPDIR: dir };
     if (collections[(seed >> 2) % 4] !== undefined) env.BODE_GC = collections[(seed >> 2) % 4];
     const r = spawnSync(process.execPath, ['--expose-gc', __filename, 'child', String(seed), mode], { env, encoding: 'utf8', timeout: 120000 });
     if (r.status === (mode === 'exit' ? 7 : 0) && r.stderr === '') continue;
@@ -46,10 +49,10 @@ async function busy() {
     const took = performance.now() - begun;
     assert(took < 60 || pause < took / 2, `${what}: held up for ${pause.toFixed()} of ${took.toFixed()} ms`);
   };
-  const data = crypto.randomBytes(4 << 20), name = path.join(os.tmpdir(), `bode-pool-${process.pid}`);
+  const data = crypto.randomBytes(4 << 20), large = Buffer.concat(Array(10).fill(data)), name = path.join(os.tmpdir(), `bode-pool-${process.pid}`);
   await longest('pbkdf2', () => promisify(crypto.pbkdf2)('a', 'b', 300000, 64, 'sha512'));
   await longest('generateKeyPair', () => promisify(crypto.generateKeyPair)('rsa', { modulusLength: 2048 }));
-  await longest('digest', () => crypto.subtle.digest('SHA-512', Buffer.concat(Array(10).fill(data))));
+  await longest('digest', () => crypto.subtle.digest('SHA-512', large));
   await longest('gzip', () => promisify(zlib.gzip)(data));
   try {
     fs.writeFileSync(name, '');
@@ -70,7 +73,6 @@ function child(seed, mode) {
   const size = () => pick([0, 1, 100, 5000, 70000, 262144, 700000]);
   const same = (a, b, what) => assert(Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0, what);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-pool-'));
-  process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
   let names = 0;
   const file = () => path.join(dir, `f${names++}`);
   // Node reads and writes the memory of a buffer in such a call to the end, even if it was freed meanwhile
@@ -132,7 +134,8 @@ function child(seed, mode) {
       const [pack, unpack] = pick([['gzip', 'gunzip'], ['deflateRaw', 'inflateRaw'], ['brotliCompress', 'brotliDecompress'], ['zstdCompress', 'zstdDecompress']]);
       const data = bytes(size()), options = pack === 'brotliCompress' ? { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 3 } } : {};
       const packed = await promisify(zlib[pack])(data, options);
-      same(packed, zlib[`${pack}Sync`](data, options), pack);
+      // in Node too, zstd ends some streams differently in the two forms
+      if (pack !== 'zstdCompress') same(packed, zlib[`${pack}Sync`](data, options), pack);
       same(await promisify(zlib[unpack])(packed), data, unpack);
     },
     /** A stream that is closed, or whose input goes away, while a thread works on it. */
@@ -185,7 +188,7 @@ function child(seed, mode) {
   };
   const kinds = Object.keys(jobs);
   let left = 60;
-  const worker = async () => { while (left-- > 0) { const kind = pick(kinds); try { await jobs[kind](); } catch (err) { err.message = `${kind}: ${err.message}`; throw err; } } };
+  const worker = async () => { while (left-- > 0) { const kind = pick(kinds); try { await jobs[kind](); } catch (err) { console.error(kind); throw err; } } };
   Promise.all(Array.from({ length: 1 + below(12) }, worker)).then(() => { if (mode === 'exit') process.exitCode = 7; }, (err) => { console.error(err); process.exit(1); });
   if (mode === 'exit') setTimeout(() => process.exit(7), below(150));
 }
