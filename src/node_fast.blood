@@ -21,6 +21,35 @@ priv fn number_size(kind: i64) -> u64 {
     if kind >= RN_SIGNED { (kind - RN_SIGNED).to_u64() } else if kind >= RN_UNSIGNED { (kind - RN_UNSIGNED).to_u64() } else { ta_elem_size(kind.to_u8()) }
 }
 
+/// Puts text at `at`, where there is room, unless there is more than ASCII in it.
+priv fn put_ascii(mut to: Vec<u8>, at: u64, text: [u16]) -> bool {
+    let seen: u16 = 0
+    for c in text { seen |= c }
+    if seen >= 128 { return false }
+    for i in 0..text.len() { to[at + i] = text[i].to_u8() }
+    true
+}
+
+/// A Uint8Array over bytes that `buffer` has.
+priv fn Vm.view_of_bytes(mut vm: Vm, proto: Value, buffer: u32, offset: u64, len: u64) -> u32 {
+    vm.alloc(Kind.TypedArray { buffer, kind: TA_UINT8, offset, len, tracks: false }, proto, CLASS_OBJECT)
+}
+
+/// An argument that is a whole number from 0 on; `missing` for undefined.
+priv fn whole_number(v: Value, missing: u64) -> Option<u64> {
+    match v {
+        .Undef => .Some(missing),
+        .Num(x) => { if x >= 0.0 && x <= 9007199254740991.0 && x.to_u64().to_f64() == x { .Some(x.to_u64()) } else { .None } },
+        _ => .None,
+    }
+}
+
+/// The same for the ends of a slice, which may count from the end.
+priv fn slice_end(v: Value, len: u64, missing: u64) -> Option<u64> {
+    if v is .Num(x) { if x < 0.0 && x >= -9007199254740991.0 && x.to_i64().to_f64() == x { let back = (-x).to_u64(); return .Some(if back >= len { 0 } else { len - back }) } }
+    match whole_number(v, missing) { .Some(n) => .Some(std.num.min(n, len)), .None => .None }
+}
+
 pub fn Vm.sys_fast(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let a0 = vm.arg(base, argc, 0)
     let a1 = vm.arg(base, argc, 1)
@@ -36,44 +65,80 @@ pub fn Vm.sys_fast(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             let limit = (1u64 << (size * 8)).to_f64()
             .Num(if kind >= RN_SIGNED && n * 2.0 >= limit { n - limit } else { n })
         },
-        // writeNumber(view, offset, kind, little, value): whether it was done; the value is in range
+        // encodeAt(proto, string, encoding, buffer, at, limit): a Uint8Array with this prototype over `buffer` from `at` on, where the text was
+        // put; undefined if that would be nothing, or `limit` bytes or more, or there is no room
         221 => {
-            let kind = vm.int_arg(base, argc, 2)
-            let size = number_size(kind)
-            let .Some((slot, at)) = vm.bytes_at(a0, a1, size) else { return .Bool(false) }
-            let v = vm.arg(base, argc, 4)
-            let bits: u64 = 0
-            if kind < RN_UNSIGNED {
-                bits = vm.value_to_raw(kind.to_u8(), v)?
-            } else {
-                let .Num(x) = v else { return .Bool(false) }
-                let t = std.f64.trunc(x)
-                bits = (if t < 0.0 { t + (1u64 << (size * 8)).to_f64() } else { t }).to_u64()
-            }
-            vm.raw_store(slot, at, size, bits, vm.arg(base, argc, 3) is .Bool(true))
-            .Bool(true)
-        },
-        // encodeAt(string, encoding, buffer, offset, limit): the number of bytes written there,
-        // or -1 if that would be `limit` or more, or there is no room
-        222 => {
-            let .Str(s) = a0 else { return .Num(-1.0) }
-            let .Some((slot, off, len)) = vm.view_span(vm.arg(base, argc, 2)) else { return .Num(-1.0) }
-            let at = vm.int_arg(base, argc, 3).to_u64()
-            let limit = vm.int_arg(base, argc, 4).to_u64()
-            let enc = vm.int_arg(base, argc, 1)
+            let .Str(s) = a1 else { return .Undef }
+            let whole = vm.arg(base, argc, 3)
+            let .Some((slot, _, len)) = vm.view_span(whole) else { return .Undef }
+            let at = vm.int_arg(base, argc, 4).to_u64()
+            let limit = vm.int_arg(base, argc, 5).to_u64()
+            let enc = vm.int_arg(base, argc, 2)
             let n = vm.str_len(s)
-            if at > len { return .Num(-1.0) }
-            let ascii = enc == ENC_UTF8 && n < limit && n <= len - at
-            if ascii { for c in vm.chars(s) { if c >= 128 { ascii = false; break } } }
-            let to = slot.to_u64()
-            if ascii {
-                for i in 0..n { vm.bufs.data[to][off + at + i] = vm.chars(s)[i].to_u8() }
-                return .Num(n.to_f64())
+            if at > len || n >= limit { return .Undef }
+            let room = std.num.min(len - at, limit - 1)
+            let to = std.mem.take(mut vm.bufs.data[slot.to_u64()])
+            let made: Option<u64> = .None
+            if enc == ENC_UTF8 && n <= room && put_ascii(mut to, at, vm.chars(s)) { made = .Some(n) } else {
+                let bytes = encode_bytes(vm.chars(s), enc)
+                if bytes.len() <= room { to.copy_from_slice(at, bytes.view_of(), 0, bytes.len()); made = .Some(bytes.len()) }
             }
-            let bytes = encode_bytes(vm.chars(s), enc)
-            if bytes.len() >= limit || bytes.len() > len - at { return .Num(-1.0) }
-            for i in 0..bytes.len() { vm.bufs.data[to][off + at + i] = bytes[i] }
-            .Num(bytes.len().to_f64())
+            vm.bufs.data[slot.to_u64()] = to
+            let .Some(size) = made else { return .Undef }
+            if size == 0 { return .Undef }
+            .Obj(vm.view_of_bytes(a0, whole.obj_id(), at, size))
+        },
+        // newBytes(proto, size): a Uint8Array of zeros with this prototype; undefined for sizes that need a closer look
+        222 => {
+            let .Num(x) = a1 else { return .Undef }
+            if !(x >= 0.0 && x <= 1048576.0) { return .Undef }
+            let n = x.to_u64()
+            if n.to_f64() != x { return .Undef }
+            let b = vm.new_buffer(n)?
+            .Obj(vm.view_of_bytes(a0, b, 0, n))
+        },
+        // viewBytes(proto, buffer, at, size): the same over a part of an ArrayBuffer, which has it
+        223 => {
+            let .Some(b) = vm.buffer_info(a1) else { return .Undef }
+            let (at, n) = (vm.int_arg(base, argc, 2).to_u64(), vm.int_arg(base, argc, 3).to_u64())
+            if b.detached || at + n > b.len { return .Undef }
+            .Obj(vm.view_of_bytes(a0, a1.obj_id(), at, n))
+        },
+        // sliceBytes(proto, view, start, end): the part of a view with this prototype as `subarray` takes it; undefined for anything unusual
+        224 => {
+            let .Obj(o) = a1 else { return .Undef }
+            let i = o.to_u64()
+            if !vm.is_typed_array(o) || vm.objs[i].props.len() != 0 || !vm.same_value(vm.objs[i].proto, a0) { return .Undef }
+            let t = vm.ta_view(o)
+            if t.oob || t.kind != TA_UINT8 { return .Undef }
+            let .Some(from) = slice_end(vm.arg(base, argc, 2), t.len, 0) else { return .Undef }
+            let .Some(to) = slice_end(vm.arg(base, argc, 3), t.len, t.len) else { return .Undef }
+            .Obj(vm.view_of_bytes(a0, t.buffer, t.offset + from, if to > from { to - from } else { 0 }))
+        },
+        // copyBytes(source, target, targetStart, sourceStart, sourceEnd): how many bytes were copied; undefined for anything unusual
+        225 => {
+            let .Obj(so) = a0 else { return .Undef }
+            let .Obj(to) = a1 else { return .Undef }
+            if !vm.is_typed_array(so) || !vm.is_typed_array(to) { return .Undef }
+            let (s, t) = (vm.ta_view(so), vm.ta_view(to))
+            if s.oob || t.oob || s.kind != TA_UINT8 || t.kind != TA_UINT8 { return .Undef }
+            let .Some(at) = whole_number(vm.arg(base, argc, 2), 0) else { return .Undef }
+            let .Some(from) = whole_number(vm.arg(base, argc, 3), 0) else { return .Undef }
+            let .Some(end) = whole_number(vm.arg(base, argc, 4), s.len) else { return .Undef }
+            if from > s.len { return .Undef }
+            if at >= t.len || from >= end { return .Num(0.0) }
+            let n = std.num.min(std.num.min(end, s.len) - from, t.len - at)
+            vm.buf_copy(t.slot, t.offset + at, s.slot, s.offset + from, n)
+            .Num(n.to_f64())
+        },
+        // readChunk(proto, fd): the next bytes of a descriptor, 65,536 at most, or 0 at its end, or a negated errno
+        226 => {
+            if vm.node.chunk.len() == 0 { vm.node.chunk = Vec.filled(65536, 0u8) }
+            let n = sys_read(vm.int_arg(base, argc, 1).to_i32(), mut vm.node.chunk, -1)
+            if n <= 0 { return .Num(n.to_f64()) }
+            let bytes = vm.node.chunk[0..n.to_u64()].to_vec()
+            let b = vm.buffer_from(move bytes)
+            .Obj(vm.view_of_bytes(a0, b.obj_id(), 0, n.to_u64()))
         },
         _ => .Undef,
     }
