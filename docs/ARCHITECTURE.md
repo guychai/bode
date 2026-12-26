@@ -31,6 +31,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `shape.blood` | Object shapes and inline caches |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
+| `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Library functions compiled at their first call |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
@@ -182,6 +183,20 @@ Mark-sweep runs only at safepoints (calls, backward jumps, closure creation) onc
 global lexicals, jobs, templates, generator saves and `vm.handles`. **A native that holds a
 fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
 handles after the native returns.
+
+### The limit of the heap
+
+`--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
+group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
+and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
+`ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+
+- **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of more
+  than `BIG_LIST` elements, tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
+  kind of storage that a program can make large without making objects must do the same, or the machine runs out of memory first.
+- There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
+- `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
+  notes into performance entries, `v8.GCProfiler` and trace events.
 
 ### Code and names
 
@@ -396,7 +411,10 @@ standard streams, errors, requests, the exit code. It dies with its parent.
   one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
 - **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and a thread costs a
-  process start. `terminate()` is SIGKILL.
+  process start.
+- **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
+  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
+  its addons and exits. What it does outside of JavaScript, such as a call of an addon, is done first, as in Node.
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
@@ -1060,7 +1078,24 @@ what is compiled and at the end which exits were taken most. `node tools/jitfuzz
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made.
 
+## Programs that hang
+
+- **`vm.deadline`** is the time at which the program has to look up (`timeout` of `node:vm`, alarms of the library, samples of a profile). Calls and
+  backward jumps look at it, and so do long matches of regular expressions and the queue of microtasks.
+- **`--process-timeout`** first asks the program itself (`lib/internal/process/timeout.js`), which can say where it is and what keeps it alive. When it does
+  not answer, because it is blocked in the system or in an addon, a native thread ends the process (`src/node_watchdog.blood`). That thread
+  must not touch the Vm; it knows one block of C memory.
+
+## Finding out where time and memory go
+
+- **`--prof`** (`lib/internal/profile_log.js`) writes the samples of the profiler as a log in V8's format while the program runs, and
+  `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
+- **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
+
 ## Testing
+
+- `tools/node_internals.mjs` lists the internal modules and bindings of Node that exist in bode as well. Tests that need others are not
+  counted; `tools/nodetest.mjs --internals` runs just those. Look through them now and then: some are about behaviour all the same.
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
   prepends `assert.js`, `sta.js` and the includes, and runs sloppy and strict variants. Module
