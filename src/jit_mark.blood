@@ -7,7 +7,7 @@
 ///
 /// `vm.jit.marking`: address and room of the list of objects still to look at (numbers of 32 bits); address, room and
 /// length of the list of what is left to `Vm.jit_mark` (a tag of Value in the upper half); address of the shapes whose names are
-/// marked already.
+/// marked already; the object there was no room for.
 namespace bode
 
 /// How many objects wait in each ring; a power of two.
@@ -16,27 +16,25 @@ const MARK_RING: i32 = 8
 const MARK_SPARE: i32 = 32
 /// Shapes remembered.
 const MARK_SHAPES: u64 = 1024
+/// Objects with more properties and elements than this are followed here, as the lists would need room for all of them.
+const MARK_LARGE: u64 = 0x10000
 
 /// Marks what can be reached from `work`, like the loop of `Vm.mark_drain`.
 @inline(never)
 pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
-    if vm.jit.grey.len() == 0 {
-        vm.jit.grey = Vec.filled(16384, 0u64)
-        vm.jit.odd = Vec.filled(4096, 0u64)
-        vm.jit.named = Vec.filled(MARK_SHAPES / 2, 0u64)
-    }
+    if vm.jit.grey.len() == 0 { vm.jit.grey = Vec.filled(16384, 0u64) }
+    if vm.jit.odd.len() == 0 { vm.jit.odd = Vec.filled(4096, 0u64) }
+    if vm.jit.named.len() == 0 { vm.jit.named = Vec.filled(MARK_SHAPES / 2, 0u64) }
     let l = vm.jit.layout
     for i in 0..vm.jit.named.len() { vm.jit.named[i] = 0 }
-    let state: Vec<u64> = Vec.filled(6, 0u64)
+    let state: Vec<u64> = Vec.filled(7, 0u64)
     let n: u64 = 0
     while true {
         while work.try_pop() is .Some(v) {
             if !(v is .Obj(_)) { vm.mark_value(v, mut work); continue }
             let .Obj(o) = v else { continue }
             if vm.objs[o.to_u64()].mark { continue }
-            if n >= vm.jit.grey.len() * 2 { twice(mut vm.jit.grey) }
-            let old = vm.jit.grey[n / 2]
-            vm.jit.grey[n / 2] = if n % 2 == 0 { (old & 0xFFFFFFFF00000000) | o.to_u64() } else { (old & 0xFFFFFFFF) | (o.to_u64() << 32) }
+            vm.jit_list(n, o)
             n += 1
         }
         if n == 0 { break }
@@ -59,14 +57,48 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
                 vm.mark_kind(id, mut work)
             }
         }
+        if n == 0 { continue }
         // no room for the next object
-        if n > 0 && odd < state[3] / 2 {
-            twice(mut vm.jit.grey)
-            twice(mut vm.jit.odd)
-        }
+        let o = state[6]
+        if vm.objs[o].elems.len() + vm.objs[o].props.len() > MARK_LARGE { n = vm.jit_mark_large(o, n, mut work) }
+        else if n + MARK_LARGE * 2 > state[1] { twice(mut vm.jit.grey) }
+        else if odd < state[3] / 2 { twice(mut vm.jit.odd) }
     }
     if vm.jit.checked { vm.jit_check_marks() }
-    if vm.jit.grey.len() > 0x80000 { vm.jit.grey = []; vm.jit.odd = [] }
+    if vm.jit.grey.len() > 0x80000 { vm.jit.grey = [] }
+    if vm.jit.odd.len() > 0x80000 { vm.jit.odd = [] }
+}
+
+/// Puts object `o` on the list, as number `n`.
+@inline
+priv fn Vm.jit_list(mut vm: Vm, n: u64, o: u32) {
+    if n >= vm.jit.grey.len() * 2 { twice(mut vm.jit.grey) }
+    let old = vm.jit.grey[n / 2]
+    vm.jit.grey[n / 2] = if n % 2 == 0 { (old & 0xFFFFFFFF00000000) | o.to_u64() } else { (old & 0xFFFFFFFF) | (o.to_u64() << 32) }
+}
+
+/// Marks object `i` and follows it. The list has `n` objects; how many it has then. Object `i` stays on it, where nothing more is done about it.
+@inline(never)
+priv fn Vm.jit_mark_large(mut vm: Vm, i: u64, n: u64, mut work: Vec<Value>) -> u64 needs { Io } {
+    vm.objs[i].mark = true
+    vm.mark_value(vm.objs[i].proto, mut work)
+    for k in 0..vm.objs[i].props.len() {
+        let p = vm.objs[i].props[k]
+        vm.mark_value(p.value, mut work)
+        if p.setter != NONE { work.push(.Obj(p.setter)) }
+        match p.key { .Atom(a) => { vm.strs[a.to_u64()].mark = true }, .Sym(s) => { vm.syms[s.to_u64()].mark = true }, _ => {} }
+    }
+    let count = n
+    for k in 0..vm.objs[i].elems.len() {
+        let v = vm.objs[i].elems[k]
+        if v is .Obj(o) { vm.jit_list(count, o); count += 1 } else { vm.mark_value(v, mut work) }
+    }
+    match vm.objs[i].kind {
+        .Ordinary | .Array { .. } => {},
+        .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(i.to_u32()); vm.mark_kind(i.to_u32(), mut work) },
+        _ => vm.mark_kind(i.to_u32(), mut work),
+    }
+    count
 }
 
 /// For tests: ends the process if something was not marked that a marked object refers to.
@@ -256,6 +288,7 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
 
     // no room: what was marked and not followed goes back to the list
     a.bind(full)
+    a.store64(mem(R8, 48), RBP)
     a.store8_i(mem(RBX, l.o_mark.to_i32()), 0)
     a.store32(mem_x(RDI, RSI, 2, 0), RBP)
     a.add_i(RSI, 1)
