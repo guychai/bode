@@ -135,7 +135,7 @@ priv fn Compiler.emit_gen_return_path(mut c: Compiler) fails { SyntaxError } {
     c.emit_exit(Exit.Return)?
 }
 
-pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) fails { SyntaxError } {
+pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) needs { Stack } fails { SyntaxError } {
     if delegate { return c.compile_yield_star(arg)? }
     if arg == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(arg)? }
     let is_ag = c.cur_is_async_gen()
@@ -148,7 +148,7 @@ pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) fails {
     c.gpatch(j, h)
 }
 
-priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) fails { SyntaxError } {
+priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } fails { SyntaxError } {
     c.compile_expr(arg)?
     let is_ag = c.cur_is_async_gen()
     let _ = c.emit(if is_ag { Op.GetAsyncIter } else { Op.GetIter })
@@ -211,7 +211,7 @@ pub fn Compiler.emit_async_iter_close(mut c: Compiler) {
     c.gpatch(j, h)
 }
 
-pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) fails { SyntaxError } {
+pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, left: u32, right: u32, body: u32) needs { Stack } fails { SyntaxError } {
     let opened = c.open_for_scope(left)
     c.compile_expr(right)?
     if opened { c.close_for_scope() }
@@ -454,7 +454,7 @@ pub fn Vm.gen_suspend(mut vm: Vm, fi: u64, v: Value, susp: u8) {
 /// Reattaches generator `g`'s frame and runs it with completion (mode, v) until it suspends
 /// (returns Empty), returns (its value) or throws.
 pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io } fails { Throw } {
-    if vm.depth > vm.max_depth { fail vm.throw_range("Maximum call stack size exceeded") }
+    vm.stack_check()?
     let slot = vm.gen_slot(g)
     if slot == NONE.to_u64() { fail vm.throw_type("not a generator") }
     let start = vm.stack.len()
@@ -474,9 +474,7 @@ pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io
     vm.stack.push(v)
     vm.stack.push(.Num(mode.to_f64()))
     if vm.dbg.generator == g { vm.resume_step() }
-    vm.depth += 1
     let r = try vm.run(fi)
-    vm.depth -= 1
     vm.enter_realm(caller)
     vm.stack.truncate(start)
     match r {
@@ -624,9 +622,7 @@ pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value nee
     if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
     vm.frames[entry].gen = .Obj(g)
     vm.set_gen_state(g, GS_EXEC)
-    vm.depth += 1
     let r = try vm.run(entry)
-    vm.depth -= 1
     vm.coroutine_continue(g, r)
     vm.enter_realm(caller)
     .Obj(p)
@@ -746,15 +742,16 @@ pub fn Vm.ag_drain_queue(mut vm: Vm, g: u32) needs { Io } {
         let (t, v, _) = vm.gen_queue_front(g)
         if t == 2 {
             vm.set_gen_state(g, GS_AWAIT_RETURN)
-            vm.ag_await_return(g)
-            return
+            if vm.ag_await_return(g) { return }
+            continue
         }
         let is_throw = t == 1
         vm.ag_complete_step(g, is_throw, if is_throw { v } else { Value.Undef }, true)
     }
 }
 
-pub fn Vm.ag_await_return(mut vm: Vm, g: u32) needs { Io } {
+/// Waits for the value of the return() that is first in the queue. False when that failed at once, with the next one to go on with.
+priv fn Vm.ag_await_return(mut vm: Vm, g: u32) -> bool needs { Io } {
     let (_, v, _) = vm.gen_queue_front(g)
     let pc = vm.proto_of(I_PROMISE)
     let r = try vm.promise_resolve(pc, v)
@@ -762,8 +759,7 @@ pub fn Vm.ag_await_return(mut vm: Vm, g: u32) needs { Io } {
         let ex = vm.exc
         vm.set_gen_state(g, GS_DONE)
         vm.ag_complete_step(g, true, ex, true)
-        vm.ag_drain_queue(g)
-        return
+        return false
     }
     vm.handles.push(p)
     let onf = vm.native_closure(N_GENERATOR + 52, 1, .Obj(g))
@@ -772,6 +768,7 @@ pub fn Vm.ag_await_return(mut vm: Vm, g: u32) needs { Io } {
     vm.handles.push(.Obj(onr))
     let _ = vm.perform_then(p.obj_id(), .Obj(onf), .Obj(onr), .Undef, .Undef, .Undef)
     vm.handles.truncate(vm.handles.len() - 3)
+    true
 }
 
 pub fn Vm.ag_resume(mut vm: Vm, g: u32, mode: u8, v: Value) needs { Io } {
@@ -804,7 +801,7 @@ pub fn Vm.async_generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) ->
         vm.gen_queue_push(g, 2, v, .Obj(p))
         if state == GS_START || state == GS_DONE {
             vm.set_gen_state(g, GS_AWAIT_RETURN)
-            vm.ag_await_return(g)
+            if !vm.ag_await_return(g) { vm.ag_drain_queue(g) }
         } else if state == GS_YIELD {
             vm.ag_resume(g, 2, v)
         }
@@ -858,12 +855,10 @@ pub fn Vm.generator_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io
     vm.stack.push(next)
     vm.stack.push(it)
     vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id: N_GENERATOR, construct: false })
-    vm.depth += 1
     let r = try {
         if state == GS_EXEC { fail vm.throw_type("Generator is already running") }
         vm.gen_resume(g, 0, .Undef)?
     }
-    vm.depth -= 1
     vm.natives.truncate(vm.natives.len() - 1)
     vm.stack.truncate(base)
     if !(r? is .Empty) { return .Empty }
@@ -1031,7 +1026,7 @@ priv fn Vm.dynamic_coroutine_fn(mut vm: Vm, prefix: str, base: u64, argc: u64, n
     for c in utf16_of("\n})") { src.push(c) }
     let text = utf8_of(src.view_of())
     let bytes = std.bytes.of_str(text)
-    let ast = try { parse_program(move bytes, false, vm.node.strict)? } catch {
+    let ast = try { parse_program(move bytes, false, vm.node.strict, vm.stack_floor)? } catch {
         SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
     }
     let script = vm.scripts.len().to_u32()

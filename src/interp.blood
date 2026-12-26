@@ -35,7 +35,7 @@ pub fn Vm.construct(mut vm: Vm, f: Value, args: Vec<Value>, new_target: Value) -
 pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) -> Value needs { Io } fails { Throw } {
     let f = vm.stack[base]
     let .Obj(fo) = f else { fail vm.throw_not_function(f) }
-    if vm.depth > vm.max_depth { fail vm.throw_range("Maximum call stack size exceeded") }
+    vm.stack_check()?
     match vm.objs[fo.to_u64()].kind {
         .Closure { .. } => {
             if vm.is_async_fn_closure(fo) { return vm.start_async_fn(fo, base, argc)? }
@@ -46,18 +46,14 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
                 let id = vm.jit_call_in(base, argc)
                 if id == JIT_DONE { return vm.stack[base] }
                 if id != JIT_NOT {
-                    vm.depth += 1
                     let r = try vm.run_on(entry, id)
-                    vm.depth -= 1
                     vm.enter_realm(caller)
                     return r?
                 }
             }
             let pushed = try vm.push_frame(fo, base, argc, construct, new_target, true)
             if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
-            vm.depth += 1
             let r = try vm.run(entry)
-            vm.depth -= 1
             vm.enter_realm(caller)
             r?
         },
@@ -65,41 +61,83 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
             if construct && !ctor { fail vm.throw_type("${vm.describe(f)} is not a constructor") }
             let this = vm.stack[base + 1]
             let hmark = vm.handles.len()
-            vm.depth += 1
             let nt = if construct { new_target } else { Value.Undef }
             vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct })
             let caller = vm.realm
             vm.enter_realm(realm)
             let r = try vm.call_native(id, fo, this, base + 2, argc, nt)
             vm.enter_realm(caller)
-            vm.depth -= 1
             vm.natives.truncate(vm.natives.len() - 1)
             vm.handles.truncate(hmark)
             r?
         },
-        .Bound { target, this_val } => {
-            // rebuild [target this boundArgs.. args..] above the stack and invoke
+        .Bound { .. } | .Proxy { .. } => vm.invoke_through(fo, base, argc, construct, new_target)?,
+        _ => fail vm.throw_not_function(f),
+    }
+}
+
+/// Calls what is behind a bound function or a proxy, of which there may be many in a row.
+@inline(never)
+priv fn Vm.invoke_through(mut vm: Vm, first: u32, base: u64, argc: u64, construct: bool, new_target: Value) -> Value needs { Io } fails { Throw } {
+    let hmark = vm.handles.len()
+    let r = try {
+        let f = first
+        let this = vm.stack[base + 1]
+        let nt = new_target
+        // bound functions met: their arguments go in front, those of the last one first
+        let bound: Vec<u32> = []
+        let trap = Value.Undef
+        let handler: u32 = NONE
+        loop {
+            match vm.objs[f.to_u64()].kind {
+                .Bound { target, this_val } => {
+                    if nt is .Obj(n) && n == f { nt = .Obj(target) }
+                    if vm.objs[f.to_u64()].elems.len() > 0 { bound.push(f); vm.handles.push(.Obj(f)) }
+                    this = this_val
+                    f = target
+                },
+                .Proxy { callable, ctor, .. } => {
+                    if construct && !ctor { fail vm.throw_type("${vm.describe(.Obj(f))} is not a constructor") }
+                    if !construct && !callable { fail vm.throw_not_function(.Obj(f)) }
+                    let (t, h) = vm.proxy_parts(f, if construct { "construct" } else { "apply" })?
+                    // the trap may revoke the proxy
+                    vm.handles.push(this)
+                    vm.handles.push(.Obj(t))
+                    vm.handles.push(.Obj(h))
+                    trap = vm.proxy_trap(h, if construct { "construct" } else { "apply" })?
+                    f = t
+                    if !(trap is .Undef) { handler = h; break }
+                },
+                _ => break,
+            }
+        }
+        if handler != NONE {
+            let args: Vec<Value> = []
+            for i in 0..bound.len() { args.append_copy(vm.objs[bound[bound.len() - 1 - i].to_u64()].elems) }
+            for i in 0..argc { args.push(vm.stack[base + 2 + i]) }
+            let list = Value.Obj(vm.new_array(move args))
+            if construct {
+                let made = vm.call(trap, .Obj(handler), [.Obj(f), list, nt])?
+                if !(made is .Obj(_)) { fail vm.throw_type("'construct' on proxy: trap returned non-object") }
+                made
+            } else { vm.call(trap, .Obj(handler), [.Obj(f), this, list])? }
+        } else {
             let nb = vm.stack.len()
-            vm.stack.push(.Obj(target))
-            vm.stack.push(this_val)
-            for i in 0..vm.objs[fo.to_u64()].elems.len() { vm.stack.push(vm.objs[fo.to_u64()].elems[i]) }
+            vm.stack.push(.Obj(f))
+            vm.stack.push(this)
+            for i in 0..bound.len() {
+                let b = bound[bound.len() - 1 - i].to_u64()
+                for k in 0..vm.objs[b].elems.len() { vm.stack.push(vm.objs[b].elems[k]) }
+            }
             for i in 0..argc { vm.stack.push(vm.stack[base + 2 + i]) }
-            let nt = if construct && new_target is .Obj(ntid) { if ntid == fo { Value.Obj(target) } else { new_target } } else { new_target }
             let total = vm.stack.len() - nb - 2
             let r = try vm.invoke(nb, total, construct, nt)
             vm.stack.truncate(nb)
             r?
-        },
-        .Proxy { callable, ctor, .. } => {
-            if construct && !ctor { fail vm.throw_type("${vm.describe(f)} is not a constructor") }
-            if !construct && !callable { fail vm.throw_not_function(f) }
-            let this = vm.stack[base + 1]
-            let args: Vec<Value> = []
-            for i in 0..argc { args.push(vm.stack[base + 2 + i]) }
-            if construct { vm.proxy_construct(fo, args, new_target)? } else { vm.proxy_call(fo, this, args)? }
-        },
-        _ => fail vm.throw_not_function(f),
+        }
     }
+    vm.handles.truncate(hmark)
+    r?
 }
 
 /// Pushes a frame for closure `fo` whose callee sits at stack[base].
@@ -154,10 +192,10 @@ pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool,
         base: (base + 2).to_u32(), argc: argc.to_u32(), locals: locals.to_u32(),
         construct, entry, gen: .Undef, realm, code,
     })
-    if vm.frames.len() > 10000 {
+    if vm.frames.len() > vm.max_frames {
         vm.frames.truncate(vm.frames.len() - 1)
         vm.stack.truncate(locals)
-        fail vm.throw_range("Maximum call stack size exceeded")
+        fail vm.throw_too_deep()
     }
 }
 
@@ -171,7 +209,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
     let Kind.Closure { proto, realm, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, .. } = vm.objs[fo.to_u64()].kind else { return false }
     let pi = proto.to_u64()
     let code = vm.protos[pi].code_at
-    if code == NOT_COMPILED || realm != vm.realm || is_class_ctor || vm.protos[pi].is_async || vm.allocs >= vm.gc_threshold || vm.frames.len() >= 10000 { return false }
+    if code == NOT_COMPILED || realm != vm.realm || is_class_ctor || vm.protos[pi].is_async || vm.allocs >= vm.gc_threshold || vm.frames.len() >= vm.max_frames { return false }
     let this_val = vm.stack[base + 1]
     let new_target = Value.Undef
     if vm.protos[pi].kind == FK_ARROW {
@@ -2598,6 +2636,8 @@ pub fn Vm.ordinary_has_instance(mut vm: Vm, c: Value, v: Value) -> bool needs { 
     if !vm.is_callable(c) { return false }
     let .Obj(co) = c else { return false }
     if vm.objs[co.to_u64()].kind is .Bound { target, .. } {
+        // (Node ends at some depth here, too: each target is asked for its Symbol.hasInstance)
+        vm.stack_check()?
         return vm.instance_of(v, .Obj(target))?
     }
     let .Obj(o) = v else { return false }

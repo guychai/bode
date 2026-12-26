@@ -429,15 +429,18 @@ pub fn Vm.object_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fails 
 
 /// IsArray (sees through proxies).
 pub fn Vm.is_array_value(mut vm: Vm, v: Value) -> bool needs { Io } fails { Throw } {
-    let .Obj(o) = v else { return false }
-    match vm.objs[o.to_u64()].kind {
-        .Array { .. } => true,
-        .Proxy { target, .. } => {
-            if target is .Null { fail vm.throw_type("Cannot perform 'IsArray' on a proxy that has been revoked") }
-            vm.is_array_value(target)?
-        },
-        _ => false,
+    let at = v
+    while at is .Obj(o) {
+        match vm.objs[o.to_u64()].kind {
+            .Array { .. } => return true,
+            .Proxy { target, .. } => {
+                if target is .Null { fail vm.throw_type("Cannot perform 'IsArray' on a proxy that has been revoked") }
+                at = target
+            },
+            _ => break,
+        }
     }
+    false
 }
 
 // ---------------------------------------------------------------- Function
@@ -522,6 +525,12 @@ pub fn Vm.native_function(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, a
                 }
             }
             vm.put(b, .Atom(A_LENGTH), .Num(len), F_CONFIGURABLE)
+            if vm.has_long_bound_name(target) {
+                // the names of many bound functions in a row would take far more memory than the functions
+                let get = vm.native_closure(N_FUNCTION + 7, 0, .Obj(b))
+                vm.put_accessor(b, .Atom(A_NAME), .Obj(get), .Undef, F_CONFIGURABLE | F_LAZY)
+                return .Obj(b)
+            }
             let nv = vm.get(target, .Atom(A_NAME))?
             let name_units: Vec<u16> = utf16_of("bound ")
             if nv is .Str(ns) { vm.append_str(mut name_units, ns) }
@@ -531,8 +540,42 @@ pub fn Vm.native_function(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, a
         },
         5 => vm.function_to_string(this)?,
         6 => { let r = vm.ordinary_has_instance(this, vm.arg(base, argc, 0))?; .Bool(r) },
+        7 => {
+            let .Obj(b) = vm.native_data(f) else { return .Undef }
+            let name = vm.bound_name(b)?
+            let at = vm.find_prop(b, .Atom(A_NAME))
+            if at != NONE { vm.replace_prop_at(b, at, Prop { key: .Atom(A_NAME), value: name, setter: NONE, flags: F_CONFIGURABLE }) }
+            name
+        },
         _ => fail vm.throw_type("unknown Function native"),
     }
+}
+
+/// Whether `o` is a bound function whose name is long, or still to be made.
+priv fn Vm.has_long_bound_name(vm: Vm, o: u32) -> bool {
+    if !(vm.objs[o.to_u64()].kind is .Bound { .. }) { return false }
+    let at = vm.find_prop(o, .Atom(A_NAME))
+    if at == NONE { return false }
+    let p = vm.objs[o.to_u64()].props[at.to_u64()]
+    p.flags & F_LAZY != 0 || p.value is .Str(s) && vm.str_len(s) > 1000
+}
+
+/// "bound bound ... f"
+priv fn Vm.bound_name(mut vm: Vm, b: u32) -> Value needs { Io } fails { Throw } {
+    let count: u64 = 0
+    let at = b
+    while vm.objs[at.to_u64()].kind is .Bound { target, .. } {
+        count += 1
+        at = target
+        let pi = vm.find_prop(at, .Atom(A_NAME))
+        if pi == NONE || vm.objs[at.to_u64()].props[pi.to_u64()].flags & F_LAZY == 0 { break }
+    }
+    let of = vm.get(at, .Atom(A_NAME))?
+    if count * 6 + (if of is .Str(s) { vm.str_len(s) } else { 0 }) > MAX_STRING { fail vm.throw_range("Invalid string length") }
+    let u: Vec<u16> = []
+    for _ in 0..count { push_ascii(mut u, "bound ") }
+    if of is .Str(s) { vm.append_str(mut u, s) }
+    vm.new_str(move u)
 }
 
 /// Source text of a function, or its "[native code]" form, without running user code.
@@ -609,7 +652,7 @@ pub fn Vm.function_ctor(mut vm: Vm, base: u64, argc: u64, nt: Value) -> Value ne
     for c in utf16_of("\n})") { src.push(c) }
     let bytes = wtf8_of(src.view_of())
     let src_copy = bytes.clone()
-    let ast = try { parse_program(move bytes, false, vm.node.strict)? } catch {
+    let ast = try { parse_program(move bytes, false, vm.node.strict, vm.stack_floor)? } catch {
         SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
     }
     let script = vm.scripts.len().to_u32()

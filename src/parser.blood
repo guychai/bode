@@ -132,9 +132,11 @@ pub struct Parser {
     ts_end: u32
     /// --allow-natives-syntax: `%Name(…)` is a function of V8.
     natives: bool
+    /// Where the stack ends for recursion (stack.blood).
+    floor: u64
 }
 
-pub fn Parser.new(move src: Vec<u8>, is_module: bool) -> Parser {
+pub fn Parser.new(move src: Vec<u8>, is_module: bool, floor: u64) -> Parser {
     let l = Lexer.new(move src)
     l.is_module = is_module
     for k in keyword_names() { let _ = l.pool.intern_str(k) }
@@ -142,26 +144,26 @@ pub fn Parser.new(move src: Vec<u8>, is_module: bool) -> Parser {
         l, tok: Token {}, prev_end: 0, nodes: [], lists: [], funcs: [], classes: [], scratch: [], rest_comma: [],
         strict: is_module, in_function: false, in_async: is_module, in_generator: false,
         in_class_field: false, in_static_block: false, no_arguments: false, is_module, cur_func: 0, loop_depth: 0, switch_depth: 0, labels: [],
-        ts: false, ts_blank: [], ts_put: [], ts_first: 0, ts_is_abstract: false, ts_bodyless: false, ts_no_cond: false, ts_cond: false, ts_end: 0, natives: false,
+        ts: false, ts_blank: [], ts_put: [], ts_first: 0, ts_is_abstract: false, ts_bodyless: false, ts_no_cond: false, ts_cond: false, ts_end: 0, natives: false, floor,
     }
 }
 
-/// Parses a whole script or module.
-pub fn parse_program(move src: Vec<u8>, is_module: bool, force_strict: bool) -> Ast fails { SyntaxError } {
-    let p = Parser.new(move src, is_module)
+/// Parses a whole script or module. `floor`, here and below, is `Vm.stack_floor`.
+pub fn parse_program(move src: Vec<u8>, is_module: bool, force_strict: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, is_module, floor)
     if force_strict { p.strict = true }
     p.finish_program()?
 }
 
 /// Parses a script; `natives` allows `%Name(…)`.
-pub fn parse_script(move src: Vec<u8>, natives: bool, strict: bool) -> Ast fails { SyntaxError } {
-    let p = Parser.new(move src, false)
+pub fn parse_script(move src: Vec<u8>, natives: bool, strict: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, false, floor)
     p.natives = natives
     p.strict = strict
     p.finish_program()?
 }
 
-priv fn Parser.finish_program(move p: Parser) -> Ast fails { SyntaxError } {
+priv fn Parser.finish_program(move p: Parser) -> Ast needs { Stack } fails { SyntaxError } {
     let is_module = p.is_module
     p.funcs.push(FuncNode { strict: p.strict })
     p.cur_func = 0
@@ -176,16 +178,16 @@ priv fn Parser.finish_program(move p: Parser) -> Ast fails { SyntaxError } {
 }
 
 /// Parses a script that may use `await` outside functions, as typed at the REPL prompt.
-pub fn parse_with_await(move src: Vec<u8>, strict: bool) -> Ast fails { SyntaxError } {
-    let p = Parser.new(move src, false)
+pub fn parse_with_await(move src: Vec<u8>, strict: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, false, floor)
     p.strict = strict
     p.in_async = true
     p.finish_program()?
 }
 
 /// Whether `src` is a script (SYNTAX_*).
-pub fn syntax_state(move src: Vec<u8>, allow_await: bool) -> u8 {
-    let p = Parser.new(move src, false)
+pub fn syntax_state(move src: Vec<u8>, allow_await: bool, floor: u64) -> u8 needs { Stack } {
+    let p = Parser.new(move src, false, floor)
     p.in_async = allow_await
     p.funcs.push(FuncNode {})
     let r = try {
@@ -203,8 +205,8 @@ pub const SYNTAX_BAD: u8 = 1
 pub const SYNTAX_UNFINISHED: u8 = 2
 
 /// Parses eval code. `in_field`: called from a class field initializer (no `arguments`).
-pub fn parse_eval(move src: Vec<u8>, strict: bool, in_field: bool, natives: bool) -> Ast fails { SyntaxError } {
-    let p = Parser.new(move src, false)
+pub fn parse_eval(move src: Vec<u8>, strict: bool, in_field: bool, natives: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, false, floor)
     p.natives = natives
     p.strict = strict
     p.no_arguments = in_field
@@ -212,8 +214,8 @@ pub fn parse_eval(move src: Vec<u8>, strict: bool, in_field: bool, natives: bool
 }
 
 /// Where the last comments `//# sourceMappingURL=` and `//# sourceURL=` of a source are, each NONE without one.
-pub fn magic_comments(move src: Vec<u8>, is_module: bool) -> (u32, u32) fails { SyntaxError } {
-    let p = Parser.new(move src, is_module)
+pub fn magic_comments(move src: Vec<u8>, is_module: bool, floor: u64) -> (u32, u32) needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, is_module, floor)
     p.funcs.push(FuncNode { strict: p.strict })
     p.in_function = !is_module
     p.advance()?
@@ -227,6 +229,12 @@ priv const P_EOF_SENTINEL: u8 = 255
 
 pub fn Parser.err(p: Parser, msg: str) -> SyntaxError {
     SyntaxError { pos: p.tok.start, msg: msg.clone() }
+}
+
+/// Ends the recursion when the stack is used up: each construct that contains itself gets here before it goes on.
+@inline
+pub fn Parser.stack_check(p: Parser) needs { Stack } fails { SyntaxError } {
+    if stack_here() < p.floor { fail p.err(TOO_DEEP) }
 }
 
 /// A number that starts with a zero, in strict code.
@@ -378,7 +386,7 @@ priv fn continues_expr(t: Token) -> bool {
 
 /// Parses statements until `}` (end == P_RBRACE) or EOF. Handles the directive prologue when
 /// `directives` is true.
-pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List fails { SyntaxError } {
+pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List needs { Stack } fails { SyntaxError } {
     let mark = p.scratch.len()
     let in_prologue = directives
     let octal_directive = false
@@ -427,7 +435,8 @@ pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List fails
     p.finish_list(mark)
 }
 
-pub fn Parser.parse_statement_list_item(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_statement_list_item(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     if p.ts { let s = p.ts_statement()?; if s != NONE { return s } }
     if p.tok.kind == TK_NAME && !p.tok.escaped {
         let id = p.tok.sval
@@ -475,7 +484,8 @@ priv fn Parser.let_starts_decl(mut p: Parser) -> bool fails { SyntaxError } {
     nt.kind == TK_PUNCT && (nt.op == P_LBRACK || nt.op == P_LBRACE)
 }
 
-pub fn Parser.parse_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_statement(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     if p.ts {
         let from = p.tok.start
         let s = p.ts_statement()?
@@ -605,7 +615,7 @@ priv fn Parser.check_plain_function(p: Parser, n: u32) fails { SyntaxError } {
     }
 }
 
-priv fn Parser.parse_loop_body(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_loop_body(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     p.loop_depth += 1
     let saved = p.labels.len()
     let b = p.parse_statement()?
@@ -623,7 +633,7 @@ priv fn Parser.parse_loop_body(mut p: Parser) -> u32 fails { SyntaxError } {
     b
 }
 
-pub fn Parser.parse_block(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_block(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.expect(P_LBRACE)?
     let body = p.parse_body(false, P_RBRACE)?
@@ -632,7 +642,7 @@ pub fn Parser.parse_block(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Block(body), start)
 }
 
-priv fn Parser.parse_if(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_if(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     p.expect(P_LPAREN)?
@@ -645,7 +655,7 @@ priv fn Parser.parse_if(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 /// Annex B: in sloppy mode `if (x) function f(){}` is allowed (as if wrapped in a block).
-priv fn Parser.parse_if_branch(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_if_branch(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     if !p.strict && p.is_kw(KW_FUNCTION) {
         let start = p.tok.start
         let f = p.parse_function_decl(false, start)?
@@ -660,7 +670,7 @@ priv fn Parser.parse_if_branch(mut p: Parser) -> u32 fails { SyntaxError } {
     s
 }
 
-pub fn Parser.parse_var_statement(mut p: Parser, kind: u8) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_var_statement(mut p: Parser, kind: u8) -> u32 needs { Stack } fails { SyntaxError } {
     let d = p.parse_var_decl(kind, false)?
     if p.node(d) is .VarDecl { decls, .. } { p.check_decls_initialized(kind, decls)? }
     p.consume_semi()?
@@ -668,7 +678,7 @@ pub fn Parser.parse_var_statement(mut p: Parser, kind: u8) -> u32 fails { Syntax
 }
 
 /// Parses `var|let|const` declarators. `no_in` disallows the `in` operator (for-init).
-pub fn Parser.parse_var_decl(mut p: Parser, kind: u8, no_in: bool) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_var_decl(mut p: Parser, kind: u8, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     if kind == DECL_AWAIT_USING { p.advance()? }
     p.advance()?
@@ -699,20 +709,22 @@ pub fn Parser.maybe_name_function(mut p: Parser, value: u32, target: u32) {
 }
 
 pub fn Parser.set_anon_name(mut p: Parser, value: u32, name: u32) {
-    match p.node(value) {
+    let inner = p.unparen(value)
+    if inner == NONE { return }
+    match p.node(inner) {
         .Func(fi) => {
             if p.funcs[fi.to_u64()].name == NONE { p.funcs[fi.to_u64()].name = name }
         },
         .Class(ci) => {
             if p.classes[ci.to_u64()].name == NONE { p.classes[ci.to_u64()].name = name }
         },
-        .Paren(inner) => { if inner != NONE { p.set_anon_name(inner, name) } },
         _ => {},
     }
 }
 
 /// BindingIdentifier or BindingPattern.
-pub fn Parser.parse_binding_target(mut p: Parser, lexical: bool) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_binding_target(mut p: Parser, lexical: bool) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let start = p.tok.start
     if p.is_punct(P_LBRACK) { return p.parse_array_binding(lexical)? }
     if p.is_punct(P_LBRACE) { return p.parse_object_binding(lexical)? }
@@ -723,7 +735,7 @@ pub fn Parser.parse_binding_target(mut p: Parser, lexical: bool) -> u32 fails { 
 }
 
 /// Element of a binding pattern: target with optional default.
-priv fn Parser.parse_binding_element(mut p: Parser, lexical: bool, is_param: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_binding_element(mut p: Parser, lexical: bool, is_param: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let target = p.parse_binding_target(lexical)?
     if is_param { p.ts_annotation(false)? }
@@ -735,7 +747,7 @@ priv fn Parser.parse_binding_element(mut p: Parser, lexical: bool, is_param: boo
     target
 }
 
-priv fn Parser.parse_array_binding(mut p: Parser, lexical: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_array_binding(mut p: Parser, lexical: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.expect(P_LBRACK)?
     let mark = p.scratch.len()
@@ -763,7 +775,7 @@ priv fn Parser.parse_array_binding(mut p: Parser, lexical: bool) -> u32 fails { 
     p.add(N.Array(l), start)
 }
 
-priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.expect(P_LBRACE)?
     let mark = p.scratch.len()
@@ -817,7 +829,7 @@ priv fn Parser.ident_ok(p: Parser, id: u32) -> bool {
     true
 }
 
-priv fn Parser.parse_for(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_for(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     let is_await = false
@@ -959,7 +971,7 @@ priv fn Parser.check_decls_initialized(p: Parser, kind: u8, decls: List) fails {
     }
 }
 
-priv fn Parser.parse_try(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_try(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     let block = p.parse_block()?
@@ -982,7 +994,7 @@ priv fn Parser.parse_try(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Try { block, param, handler, finalizer }, start)
 }
 
-priv fn Parser.parse_switch(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_switch(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     p.expect(P_LPAREN)?
@@ -1023,7 +1035,7 @@ priv fn Parser.parse_switch(mut p: Parser) -> u32 fails { SyntaxError } {
 
 // ---------------------------------------------------------------- functions
 
-pub fn Parser.parse_function_decl(mut p: Parser, is_async: bool, start: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_function_decl(mut p: Parser, is_async: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     p.expect_kw(KW_FUNCTION)?
     let is_gen = p.eat(P_STAR)?
     let npos = p.tok.start
@@ -1037,7 +1049,8 @@ pub fn Parser.parse_function_decl(mut p: Parser, is_async: bool, start: u32) -> 
 }
 
 /// Parses parameters and body; returns the index into `funcs`.
-pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: bool, is_gen: bool, start: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: bool, is_gen: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let fi = p.funcs.len().to_u32()
     p.funcs.push(FuncNode { name, kind, is_async, is_generator: is_gen, strict: p.strict, start })
     let saved_func = p.cur_func
@@ -1096,7 +1109,7 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     fi
 }
 
-pub fn Parser.parse_formal_params(mut p: Parser) -> List fails { SyntaxError } {
+pub fn Parser.parse_formal_params(mut p: Parser) -> List needs { Stack } fails { SyntaxError } {
     let mark = p.scratch.len()
     let fi = p.cur_func.to_u64()
     while !p.is_punct(P_RPAREN) {
@@ -1196,7 +1209,7 @@ priv fn Parser.check_lexical_duplicates(p: Parser, body: List, mut names: Vec<u3
 
 // ---------------------------------------------------------------- classes
 
-priv fn Parser.parse_class_decl(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_class_decl(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     let npos = p.tok.start
@@ -1209,7 +1222,8 @@ priv fn Parser.parse_class_decl(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.ClassDecl(ci), start)
 }
 
-pub fn Parser.parse_class_rest(mut p: Parser, name: u32, start: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_class_rest(mut p: Parser, name: u32, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let saved_strict = p.strict
     p.strict = true
     let is_abstract = p.ts_is_abstract
@@ -1283,7 +1297,7 @@ pub fn Parser.parse_class_rest(mut p: Parser, name: u32, start: u32) -> u32 fail
     ci
 }
 
-priv fn Parser.parse_static_block(mut p: Parser, start: u32) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_static_block(mut p: Parser, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     let fi = p.funcs.len().to_u32()
     p.funcs.push(FuncNode { kind: FK_METHOD, strict: true, start })
     let saved_func = p.cur_func
@@ -1329,7 +1343,7 @@ priv fn Parser.key_is_name(p: Parser, key: u32, kw: u32) -> bool {
 }
 
 /// PropertyName: identifier name, string, number, computed `[expr]`, or #private (classes).
-pub fn Parser.parse_property_key(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_property_key(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     match p.tok.kind {
         TK_NAME => { let id = p.tok.sval; p.advance()?; p.add(N.Ident(id), start) },
@@ -1356,7 +1370,7 @@ pub fn Parser.parse_property_key(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 /// Object literal member or class element (method, getter, setter, field, generator, async).
-priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool, derived: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool, derived: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let ms = p.tok.start
     let is_async = false
     let is_gen = false
@@ -1463,7 +1477,7 @@ pub fn Parser.key_name_id(p: Parser, key: u32) -> u32 {
 
 // ---------------------------------------------------------------- expressions
 
-pub fn Parser.parse_expression(mut p: Parser, no_in: bool) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_expression(mut p: Parser, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let first = p.parse_assign(no_in)?
     if !p.is_punct(P_COMMA) { return first }
@@ -1477,17 +1491,39 @@ pub fn Parser.parse_expression(mut p: Parser, no_in: bool) -> u32 fails { Syntax
     p.add(N.Seq(l), start)
 }
 
-priv fn Parser.parse_expression_no_in(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_expression_no_in(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     p.parse_expression(true)?
 }
 
 pub fn is_assign_op(op: u8) -> bool { op >= P_ASSIGN && op <= P_NULLISH_ASSIGN }
 
 /// AssignmentExpression, including arrow functions, yield and async arrows.
-pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let start = p.tok.start
     let in_cond = p.ts_cond
     p.ts_cond = false
+    let special = p.parse_special_assign(no_in, in_cond)?
+    if special != NONE { return special }
+    let head = p.assign_head()?
+    let left = p.parse_conditional(no_in)?
+    p.finish_assign(left, start, head, no_in, in_cond)?
+}
+
+/// What an AssignmentExpression begins with, as far as that matters for the arrow function it may turn out to be.
+@derive(Copy)
+priv struct AssignHead { paren: bool, name: bool, async_arrow_ok: bool }
+
+priv fn Parser.assign_head(mut p: Parser) -> AssignHead fails { SyntaxError } {
+    // `async (...) =>` needs an unescaped `async` with no line break before `(`
+    let async_arrow_ok = false
+    if p.is_kw(KW_ASYNC) { let nt = p.peek()?; async_arrow_ok = !nt.nl_before }
+    AssignHead { paren: p.is_punct(P_LPAREN), name: p.is_ident_tok() || p.is_kw(KW_ASYNC), async_arrow_ok }
+}
+
+/// `yield`, and arrow functions that show at the first tokens; NONE for anything else.
+priv fn Parser.parse_special_assign(mut p: Parser, no_in: bool, in_cond: bool) -> u32 needs { Stack } fails { SyntaxError } {
+    let start = p.tok.start
     if p.ts {
         let f = p.ts_arrow(in_cond)?
         if f != NONE { return f }
@@ -1526,16 +1562,15 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
             p.prev_end = save_end
         }
     }
-    let is_paren_start = p.is_punct(P_LPAREN)
-    let is_ident_start = p.is_ident_tok() || p.is_kw(KW_ASYNC)
-    // `async (...) =>` needs an unescaped `async` with no line break before `(`
-    let async_arrow_ok = false
-    if p.is_kw(KW_ASYNC) { let nt = p.peek()?; async_arrow_ok = !nt.nl_before }
-    let left = p.parse_conditional(no_in)?
+    NONE
+}
+
+/// `=>` and the body or an assignment operator and its value after `left`, if one of them follows.
+priv fn Parser.finish_assign(mut p: Parser, left: u32, start: u32, head: AssignHead, no_in: bool, in_cond: bool) -> u32 needs { Stack } fails { SyntaxError } {
     if p.is_punct(P_ARROW) {
         if p.tok.nl_before { fail p.err_token() }
         // Convert the cover expression into parameters.
-        if is_ident_start {
+        if head.name {
             if p.node(left) is .Ident(id) {
                 p.check_binding_name(id, start)?
                 let mark = p.scratch.len()
@@ -1548,7 +1583,7 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
                 // async (a, b) => ...
                 if p.node(callee) is .Ident(cid) {
                     if cid == KW_ASYNC {
-                        if !async_arrow_ok { fail p.err("invalid async arrow function") }
+                        if !head.async_arrow_ok { fail p.err("invalid async arrow function") }
                         let mark = p.scratch.len()
                         for i in 0..args.len {
                             let a = p.list_item(args, i)
@@ -1565,7 +1600,7 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
                 }
             }
         }
-        if is_paren_start {
+        if head.paren {
             if p.node(left) is .Paren(inner) {
                 let mark = p.scratch.len()
                 if inner != NONE {
@@ -1608,7 +1643,7 @@ pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
     left
 }
 
-priv fn Parser.parse_yield(mut p: Parser, no_in: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_yield(mut p: Parser, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     if p.in_class_field { fail p.err("yield in class field") }
     p.advance()?
@@ -1629,7 +1664,7 @@ priv fn Parser.parse_yield(mut p: Parser, no_in: bool) -> u32 fails { SyntaxErro
     p.add(N.Yield { arg, delegate }, start)
 }
 
-pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, start: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     p.expect(P_ARROW)?
     let fi = p.funcs.len().to_u32()
     p.funcs.push(FuncNode { kind: FK_ARROW, is_async, params, strict: p.strict, start })
@@ -1683,7 +1718,7 @@ pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, star
 }
 
 /// Converts a cover expression into a parameter pattern (in place), validating it.
-priv fn Parser.to_param(mut p: Parser, n: u32) fails { SyntaxError } {
+priv fn Parser.to_param(mut p: Parser, n: u32) needs { Stack } fails { SyntaxError } {
     match p.node(n) {
         .Spread(t) => p.to_assign_target(t, false)?,
         .Await(_) => fail SyntaxError { pos: p.nodes[n.to_u64()].pos, msg: "Illegal await-expression in formal parameters of async function" },
@@ -1694,7 +1729,8 @@ priv fn Parser.to_param(mut p: Parser, n: u32) fails { SyntaxError } {
 }
 
 /// Parameters must be bindings (no member expressions).
-priv fn Parser.check_no_member_in_param(p: Parser, n: u32) fails { SyntaxError } {
+priv fn Parser.check_no_member_in_param(p: Parser, n: u32) needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     if n == NONE { return }
     let pos = p.nodes[n.to_u64()].pos
     match p.node(n) {
@@ -1710,7 +1746,8 @@ priv fn Parser.check_no_member_in_param(p: Parser, n: u32) fails { SyntaxError }
 
 /// Validates (and normalizes) an expression used as an assignment target. Object/array
 /// literals become patterns; `allow_member` permits `a.b`/`a[b]` targets.
-pub fn Parser.to_assign_target(mut p: Parser, n: u32, allow_member: bool) fails { SyntaxError } {
+pub fn Parser.to_assign_target(mut p: Parser, n: u32, allow_member: bool) needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let pos = p.nodes[n.to_u64()].pos
     match p.node(n) {
         .Ident(id) => {
@@ -1778,7 +1815,9 @@ priv fn Parser.trailing_comma_after_rest(p: Parser, n: u32) -> bool {
 }
 
 /// Target of compound assignment / update: identifier or member only.
-priv fn Parser.check_simple_target(p: Parser, n: u32, msg: str) fails { SyntaxError } {
+priv fn Parser.check_simple_target(p: Parser, around: u32, msg: str) fails { SyntaxError } {
+    let n = around
+    while p.node(n) is .Paren(inner) { if inner == NONE { break }; n = inner }
     let pos = p.nodes[n.to_u64()].pos
     match p.node(n) {
         .Ident(id) => {
@@ -1786,10 +1825,6 @@ priv fn Parser.check_simple_target(p: Parser, n: u32, msg: str) fails { SyntaxEr
         },
         .Member { optional, .. } | .Index { optional, .. } | .PrivateMember { optional, .. } => {
             if optional { fail SyntaxError { pos, msg: msg.clone() } }
-        },
-        .Paren(inner) => {
-            if inner == NONE { fail SyntaxError { pos, msg: msg.clone() } }
-            p.check_simple_target(inner, msg)?
         },
         .Call { .. } => {
             // Annex B: f() = 1 is a runtime ReferenceError in sloppy mode
@@ -1799,16 +1834,30 @@ priv fn Parser.check_simple_target(p: Parser, n: u32, msg: str) fails { SyntaxEr
     }
 }
 
-priv fn Parser.parse_conditional(mut p: Parser, no_in: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_conditional(mut p: Parser, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
-    let cond = p.parse_binary(0, no_in)?
-    if !p.is_punct(P_QUESTION) { return cond }
-    p.advance()?
-    p.ts_cond = p.ts
-    let cons = p.parse_assign(false)?
-    p.expect(P_COLON)?
-    let alt = p.parse_assign(no_in)?
-    p.add(N.Cond { cond, cons, alt }, start)
+    let last = p.parse_binary(0, no_in)?
+    if !p.is_punct(P_QUESTION) { return last }
+    // `a ? b : c ? d : ...` can be long: what follows a colon is read here, too, instead of by a call for each
+    let open: Vec<(u32, u32, u32)> = []
+    while p.eat(P_QUESTION)? {
+        p.ts_cond = p.ts
+        let cons = p.parse_assign(false)?
+        p.expect(P_COLON)?
+        open.push((start, last, cons))
+        start = p.tok.start
+        p.ts_cond = false
+        last = p.parse_special_assign(no_in, false)?
+        if last != NONE { break }
+        let head = p.assign_head()?
+        last = p.parse_binary(0, no_in)?
+        if !p.is_punct(P_QUESTION) { last = p.finish_assign(last, start, head, no_in, false)?; break }
+    }
+    while open.len() > 0 {
+        let (at, cond, cons) = open.pop() ?? (0, NONE, NONE)
+        last = p.add(N.Cond { cond, cons, alt: last }, at)
+    }
+    last
 }
 
 /// Binary operator precedence (0 = not a binary operator).
@@ -1836,7 +1885,8 @@ priv fn Parser.binary_prec(p: Parser, no_in: bool) -> u8 {
     }
 }
 
-priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let start = p.tok.start
     let left: u32 = NONE
     // `#x in obj`
@@ -1890,7 +1940,8 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 fai
     left
 }
 
-pub fn Parser.parse_unary(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_unary(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let start = p.tok.start
     if p.tok.kind == TK_PUNCT {
         let op = p.tok.op
@@ -1942,7 +1993,7 @@ priv fn Parser.unparen(p: Parser, n: u32) -> u32 {
     cur
 }
 
-priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_postfix(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let e = p.parse_lhs_expression()?
     if p.tok.kind == TK_PUNCT && (p.tok.op == P_INC || p.tok.op == P_DEC) && !p.tok.nl_before {
@@ -1955,7 +2006,7 @@ priv fn Parser.parse_postfix(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 /// LeftHandSideExpression: member access, calls, `new`, optional chains, tagged templates.
-pub fn Parser.parse_lhs_expression(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_lhs_expression(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let e: u32 = NONE
     if p.is_kw(KW_NEW) {
@@ -2003,7 +2054,7 @@ priv fn Parser.call_pos(p: Parser, callee: u32) -> u32 {
     }
 }
 
-priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let e = base
     let in_chain = false
     loop {
@@ -2074,7 +2125,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
 
 /// `%Name(…)` for the functions that only tell V8's compilers what to do. There are none here: the arguments are
 /// evaluated and the result is undefined. `%IsSmi(x)` works for a number or a variable, as `(x | 0) === x`.
-priv fn Parser.parse_native(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_native(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     if p.tok.kind != TK_NAME { fail p.err_token() }
@@ -2100,7 +2151,7 @@ priv fn Parser.parse_native(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Unary { op: OP_VOID, arg: list }, start)
 }
 
-priv fn Parser.parse_arguments(mut p: Parser) -> List fails { SyntaxError } {
+priv fn Parser.parse_arguments(mut p: Parser) -> List needs { Stack } fails { SyntaxError } {
     p.expect(P_LPAREN)?
     let mark = p.scratch.len()
     while !p.is_punct(P_RPAREN) {
@@ -2123,7 +2174,8 @@ priv fn Parser.parse_arguments(mut p: Parser) -> List fails { SyntaxError } {
     p.finish_list(mark)
 }
 
-priv fn Parser.parse_new(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_new(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
+    p.stack_check()?
     let start = p.tok.start
     p.advance()?
     if p.is_punct(P_DOT) {
@@ -2156,7 +2208,7 @@ priv fn Parser.parse_new(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.New { callee, args }, start)
 }
 
-pub fn Parser.parse_template(mut p: Parser, tagged: bool) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_template(mut p: Parser, tagged: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let qmark = p.scratch.len()
     let exprs: Vec<u32> = []
@@ -2184,7 +2236,7 @@ pub fn Parser.parse_template(mut p: Parser, tagged: bool) -> u32 fails { SyntaxE
     p.add(N.Template { quasis, exprs: el }, start)
 }
 
-priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_primary(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     let t = p.tok
     match t.kind {
@@ -2210,7 +2262,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { SyntaxError } {
         if t.op == P_LBRACE { return p.parse_object_literal()? }
         if t.op == P_SLASH || t.op == P_SLASH_ASSIGN {
             let r = p.l.rescan_regex(t)?
-            let rx_msg = rx_validate(p.l.pool.items[r.sval.to_u64()].view_of(), p.l.pool.items[r.sval2.to_u64()].view_of())
+            let rx_msg = rx_validate(p.l.pool.items[r.sval.to_u64()].view_of(), p.l.pool.items[r.sval2.to_u64()].view_of(), p.floor)
             if rx_msg.len() > 0 { fail p.err(rx_msg) }
             p.tok = r
             p.advance()?
@@ -2269,7 +2321,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Ident(id), start)
 }
 
-priv fn Parser.parse_function_expr(mut p: Parser, is_async: bool, is_gen: bool, start: u32) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_function_expr(mut p: Parser, is_async: bool, is_gen: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     let name: u32 = NONE
     if p.tok.kind == TK_NAME {
         // The name of a function expression follows the function's own yield/await rules.
@@ -2293,7 +2345,7 @@ priv fn Parser.parse_function_expr(mut p: Parser, is_async: bool, is_gen: bool, 
 }
 
 /// `( ... )`: parenthesized expression or arrow parameter list (cover grammar).
-priv fn Parser.parse_paren(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_paren(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     if p.is_punct(P_RPAREN) {
@@ -2333,7 +2385,7 @@ priv fn Parser.parse_paren(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Paren(seq), start)
 }
 
-priv fn Parser.parse_array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_array_literal(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     let mark = p.scratch.len()
@@ -2360,7 +2412,7 @@ priv fn Parser.parse_array_literal(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(N.Array(l), start)
 }
 
-priv fn Parser.parse_object_literal(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_object_literal(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     let mark = p.scratch.len()
@@ -2449,7 +2501,7 @@ priv fn Parser.is_proto_name(p: Parser, id: u32) -> bool {
 // ---------------------------------------------------------------- modules
 
 /// ModuleItem: import and export declarations are only allowed at the top level.
-pub fn Parser.parse_module_item(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_module_item(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     if p.is_kw(KW_IMPORT) {
         let nt = p.peek()?
         if !(nt.kind == TK_PUNCT && (nt.op == P_LPAREN || nt.op == P_DOT)) { return p.parse_import()? }
@@ -2506,7 +2558,7 @@ priv fn Parser.module_export_name(mut p: Parser) -> u32 fails { SyntaxError } {
     fail p.err_token()
 }
 
-priv fn Parser.parse_import(mut p: Parser) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_import(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     if p.ts_type_import()? {
@@ -2518,7 +2570,7 @@ priv fn Parser.parse_import(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 /// After `import`, or `import type` in TypeScript.
-priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> u32 fails { SyntaxError } {
+priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let mark = p.scratch.len()
     if p.tok.kind == TK_STR {
         let source = p.module_source(start)?
@@ -2618,14 +2670,14 @@ priv fn Parser.import_phase(mut p: Parser) -> u8 fails { SyntaxError } {
     if after.kind == TK_NAME && after.sval == KW_FROM { PH_SOURCE } else { PH_EVALUATION }
 }
 
-pub fn Parser.parse_export(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_export(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     p.advance()?
     if p.ts { let s = p.ts_export(start)?; if s != NONE { return s } }
     p.parse_export_rest(start)?
 }
 
-pub fn Parser.parse_export_rest(mut p: Parser, start: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.parse_export_rest(mut p: Parser, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     if p.is_punct(P_STAR) {
         p.advance()?
         let exported: u32 = NONE

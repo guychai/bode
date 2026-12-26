@@ -112,11 +112,28 @@ read makes the text, its first line included, so a name or message set in betwee
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
 
+### The end of the stack
+
+No input may crash the process, however deeply it nests: it ends in a `RangeError` that can be caught
+(`src/stack.blood`). The limit is an address, not a count, since a level of the parser and one of `JSON.stringify`
+take very different amounts:
+
+- At the start, `Vm.limit_stack` raises the soft limit of the process and sets `vm.stack_floor`. Whatever recurses on
+  the native stack asks for `needs { Stack }` (part of `Io`) and calls `vm.stack_check()?` first. The parser, the
+  compiler and patterns of regular expressions have no `vm`: they get the floor as a number and fail with `TOO_DEEP`,
+  which `throw_syntax` turns into a `RangeError`.
+- Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
+  limits, and each worker has its own.
+- Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
+  `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
+- `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
+  after adding one that recurses; `tests/smoke/deep.js` tries the depths.
+
 ## Interpreter
 
 - Stack VM. Calling convention: `[callee, this, arg0..argN]` on `vm.stack`. Frame locals sit
   above the args. JS-to-JS calls push a `Frame` and do not recurse natively. Natives and
-  `vm.call()` re-enter `run()` (the depth limit is 400 nested native levels).
+  `vm.call()` re-enter `run()`. How deep both may go: see "The end of the stack".
 - Try/catch uses a handler stack (`TryStart`/`TryEnd`). `run()` catches `Throw` from `exec`,
   unwinds to the nearest handler and resumes.
 - `finally` compiles to completion records `[value, kind]` with per-site dispatch.
