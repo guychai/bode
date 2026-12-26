@@ -1,0 +1,365 @@
+/// WebAssembly in machine code at run time: when functions are compiled, memory for the code, and going in and out of it.
+///
+/// Machine code uses the frames of the interpreter. It can be left before any instruction, and whatever leaves it first brings all
+/// slots home; what is on the machine's stack then is forgotten. Coming back, `Vm.wasm_go` looks at the word before the place where it is,
+/// which may be an address of machine code (docs/ARCHITECTURE.md, "WebAssembly").
+namespace bode
+
+/// So many bytes of code a function may have.
+pub const WJ_MOST: u64 = 1 << 22
+priv const WJ_REGION: u64 = 0x4000000
+priv const WJ_PAGE: u64 = 4096
+
+/// Calls and turns of a loop until a function is compiled. A call from outside of WebAssembly counts for several.
+priv const HEAT_CALLS: u64 = 60
+priv const HEAT_TURNS: u64 = 600
+priv const HEAT_OUTSIDE: u64 = 4
+
+// What machine code returns with if it is not the number of an exit.
+priv const N_INTERP: u64 = 0x7FFFFF01
+priv const N_RETURN: u64 = 0x7FFFFF02
+priv const N_OVERFLOW: u64 = 0x7FFFFF03
+
+pub struct WasmJit {
+    tried: bool = false
+    /// Where the code is: it has `size` bytes, `used` of them taken, `shared` by what all functions use. No address if there is none.
+    room: u64 = 0
+    size: u64 = 0
+    used: u64 = 0
+    shared: u64 = 0
+    enter: u64 = 0
+    leave: u64 = 0
+    leave_all: u64 = 0
+    slow: u64 = 0
+    overflow: u64 = 0
+    /// Address of `wasm_vector`.
+    helper: u64 = 0
+    exits: Vec<WjExit> = []
+    homes: Vec<u64> = []
+    /// For tests: machine code leaves after a few instructions, how many by turns.
+    stress: bool = false
+    seed: u64 = 1
+}
+
+/// See `WasmModule.heat_call`.
+pub fn Vm.wasm_heats(vm: Vm) -> (u64, u64) { if !vm.jit.on { (0, 0) } else if vm.jit.always { (1, 1) } else { (HEAT_CALLS, HEAT_TURNS) } }
+
+// ---------------------------------------------------------------- memory for code
+
+/// Makes room for code and finds out whether the processor has what it takes.
+@cold
+priv fn Vm.wasm_jit_setup(mut vm: Vm) needs { Io } {
+    vm.node.wasm.jit.tried = true
+    vm.node.wasm.jit.stress = vm.jit.always && vm.jit.counted
+    // no access; private, anonymous, and no memory set aside. Less of it where address space is short.
+    let size = WJ_REGION
+    let at = Libc.mmap_at(0, size, 0, 0x4022, -1, 0)
+    while at == 0xFFFFFFFFFFFFFFFF && size > 0x200000 { size = size / 4; at = Libc.mmap_at(0, size, 0, 0x4022, -1, 0) }
+    if at == 0xFFFFFFFFFFFFFFFF { return }
+    vm.node.wasm.jit.room = at
+    vm.node.wasm.jit.size = size
+    // features(leaf): ebx and ecx. The caller wants rbx back.
+    let q = Asm.at(at)
+    q.push(RBX)
+    q.mov32(RAX, RDI)
+    q.imm(RCX, 0)
+    q.data(0x0F)
+    q.data(0xA2)
+    q.shl_i(RBX, 32)
+    q.mov32(RAX, RCX)
+    q.or64(RAX, RBX)
+    q.pop(RBX)
+    q.ret()
+    if !vm.wasm_put_code(q.code) { return }
+    // SSSE3, SSE4.1, SSE4.2 and popcnt; tzcnt and the shifts of bmi1 and bmi2; lzcnt
+    let one: u64 = 1 << 9 | 1 << 19 | 1 << 20 | 1 << 23
+    let seven: u64 = 1 << 35 | 1 << 40
+    let more: u64 = 1 << 5
+    let good = Native.call1(at, 1) & one == one && Native.call1(at, 7) & seven == seven && Native.call1(at, 0x80000001) & more == more
+    vm.node.wasm.jit.used = 0
+    if !good || !vm.wasm_shared_code() { vm.node.wasm.jit.room = 0; let _ = Libc.munmap_at(at, size) }
+}
+
+/// Writes code to the end of what is used. Memory is never writable and executable at the same time. False if there is no room, or that is refused.
+priv fn Vm.wasm_put_code(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
+    let j = vm.node.wasm.jit.used
+    if j + code.len() + 64 > vm.node.wasm.jit.size { return false }
+    let at = vm.node.wasm.jit.room + j
+    let from = at & ~(WJ_PAGE - 1)
+    let len = ((at + code.len() + WJ_PAGE - 1) & ~(WJ_PAGE - 1)) - from
+    if Native.mprotect(from, len, 3) != 0 { return false }
+    let _ = Native.copy_in(at, code.view_of(), code.len())
+    if Native.mprotect(from, len, 5) != 0 { return false }
+    vm.node.wasm.jit.used = (j + code.len() + 15) & ~15
+    true
+}
+
+/// The code that all functions use.
+priv fn Vm.wasm_shared_code(mut vm: Vm) -> bool needs { Io } {
+    let a = Asm.at(vm.node.wasm.jit.room)
+    let saved: [u8; 6] = [RBP, RBX, R12, R13, R14, R15]
+    let again = a.label()
+    // enter(state, address): goes to machine code with the registers it expects (`Wj.run`, LK_ENTER, LK_AFTER)
+    vm.node.wasm.jit.enter = a.here()
+    for r in saved { a.push(r) }
+    a.mov(R15, RDI)
+    a.store64(ws(WS_NATIVE), RSP)
+    a.load64(R14, ws(WS_MEM))
+    a.load64(R13, ws(WS_LEN))
+    a.load64(RBX, ws(WS_FP))
+    a.load64(RDI, ws(WS_BASE))
+    a.load64(RAX, ws(WS_PC))
+    // A call, and all that leaves comes back behind it: the processor foretells returns by counting calls. If one is missing, it is wrong
+    // about every return of the program up to here.
+    a.bind(again)
+    a.call_reg(RSI)
+    // this is the return to a caller that is not on the machine's stack, rdx: see `Wj.give_back`; or, with 0 there, the end
+    let done = a.label()
+    let out = a.label()
+    let interp = a.label()
+    let end = a.label()
+    a.test(RDX, RDX)
+    a.jcc(CC_E, end)
+    a.load64(RCX, mem(RDX, 0))
+    a.load64(RBX, mem(RDX, 8))
+    a.store64(ws(WS_PC), RCX)
+    a.cmp_i(RCX, ELSEWHERE.to_i32())
+    a.jcc(CC_E, out)
+    a.load64(RSI, mem(RCX, -8))
+    a.cmp_i(RSI, HEAT_TOP.to_i32())
+    a.jcc(CC_A, again)
+    a.imm(RAX, N_INTERP.to_i64())
+    a.jmp(done)
+    a.bind(out)
+    a.imm(RAX, N_RETURN.to_i64())
+    a.bind(done)
+    a.store64(ws(WS_FP), RBX)
+    a.bind(end)
+    for k in 0..6u64 { a.pop(saved[5 - k]) }
+    a.ret()
+    // leave: rax is the exit, rbx the frame; leave_all: values are in registers yet
+    vm.node.wasm.jit.leave_all = a.here()
+    for r in 1u8..16 { if r != RSP { a.store64(ws(WS_REGS + r.to_u64()), r) } }
+    for r in 1u8..16 { a.store128(ws(WS_VECS + r.to_u64() * 2), r) }
+    vm.node.wasm.jit.leave = a.here()
+    let leave = a.label()
+    a.bind(leave)
+    a.store64(ws(WS_FP), RBX)
+    a.load64(RSP, ws(WS_NATIVE))
+    a.sub_i(RSP, 8)
+    a.imm(RDX, 0)
+    a.ret()
+    // a call of a function without machine code: the interpreter does it, two words long, again
+    vm.node.wasm.jit.slow = a.here()
+    a.sub_i(RAX, 16)
+    a.store64(ws(WS_PC), RAX)
+    a.imm(RAX, N_INTERP.to_i64())
+    a.jmp(leave)
+    // the stack is full
+    vm.node.wasm.jit.overflow = a.here()
+    a.store64(ws(WS_PC), RAX)
+    a.imm(RAX, N_OVERFLOW.to_i64())
+    a.jmp(leave)
+    if !a.finish() || !vm.wasm_put_code(a.code) { return false }
+    vm.node.wasm.jit.shared = vm.node.wasm.jit.used
+    true
+}
+
+/// Forgets the machine code of all functions, and uses its memory again.
+@cold
+priv fn Vm.wasm_drop_code(mut vm: Vm) needs { Io } {
+    if vm.jit.log { vm.write_err("jit: drops ${vm.node.wasm.jit.used} bytes of code of WebAssembly\n") }
+    let slow = vm.node.wasm.jit.slow
+    for m in 0..vm.node.wasm.modules.items.len() {
+        let made = std.mem.replace(mut vm.node.wasm.modules.items[m].made, [])
+        let turns = vm.node.wasm.modules.items[m].heat_loop
+        for (f, words) in made {
+            let k = f.to_u64() - vm.node.wasm.modules.items[m].imported_funcs.to_u64()
+            vm.node.wasm.modules.items[m].natives[f.to_u64()] = slow
+            let at = vm.node.wasm.modules.items[m].entry[f.to_u64()]
+            wr64(at + 16, vm.node.wasm.modules.items[m].heat_call)
+            for w in words { wr64(at + (w & ~LOOP_WORD).to_u64() * 8, if w & LOOP_WORD != 0 { turns } else { 0 }) }
+            for h in 0..vm.node.wasm.modules.items[m].handlers[k].len() { vm.node.wasm.modules.items[m].handlers[k][h].native = 0 }
+        }
+    }
+    vm.node.wasm.jit.exits.clear()
+    vm.node.wasm.jit.homes.clear()
+    vm.node.wasm.jit.used = vm.node.wasm.jit.shared
+}
+
+// ---------------------------------------------------------------- compiling
+
+/// Function `id` is called from outside of the interpreter's loop; `code` is what that has for it. Its machine code, or 0.
+pub fn Vm.wasm_called(mut vm: Vm, id: u32, code: u64) -> u64 needs { Io } {
+    let heat = rd64(code + 16)
+    if heat > HEAT_TOP || heat == 0 { return if heat == 0 { 0 } else { heat } }
+    if heat > HEAT_OUTSIDE { wr64(code + 16, heat - HEAT_OUTSIDE); return 0 }
+    vm.wasm_make(id)
+}
+
+/// Compiles function `id` of the store; its machine code, or 0.
+pub fn Vm.wasm_make(mut vm: Vm, id: u32) -> u64 needs { Io } {
+    let f = vm.node.wasm.funcs[id.to_u64()]
+    let at = vm.wasm_entry(id)
+    let m = vm.node.wasm.instances.items[f.inst.to_u64()].module.to_u64()
+    vm.wasm_make_in(m, f.index.to_u64(), at)
+    let w = rd64(at + 16)
+    if w > HEAT_TOP { w } else { 0 }
+}
+
+/// A loop turned often, and `pc` is right after its start: compiles the function, and says where its machine code goes on, or 0.
+pub fn Vm.wasm_turned(mut vm: Vm, inst: u32, pc: u64) -> u64 needs { Io } {
+    let (k, at) = vm.wasm_code_at(inst, pc)
+    if at == 0 { return 0 }
+    // it was tried before
+    if rd64(at + 16) == 0 { return 0 }
+    let m = vm.node.wasm.instances.items[inst.to_u64()].module.to_u64()
+    vm.wasm_make_in(m, k + vm.node.wasm.modules.items[m].imported_funcs.to_u64(), at)
+    let w = rd64(pc - 8)
+    if w > HEAT_TOP { w } else { 0 }
+}
+
+/// Compiles function `f` of module `m`, whose code for the interpreter is at `at`. If that does not work it is not tried again.
+priv fn Vm.wasm_make_in(mut vm: Vm, m: u64, f: u64, at: u64) needs { Io } {
+    if rd64(at + 16) > HEAT_TOP { return }
+    wr64(at + 16, 0)
+    if !vm.node.wasm.jit.tried { vm.wasm_jit_setup() }
+    if vm.node.wasm.jit.room == 0 || vm.jit.pieces == 0 { return }
+    vm.jit.pieces -= 1
+    if vm.node.wasm.modules.items[m].natives.len() == 0 { vm.node.wasm.modules.items[m].natives = Vec.filled(vm.node.wasm.modules.items[m].funcs.len(), vm.node.wasm.jit.slow) }
+    if !vm.wasm_translate(m, f, at) && vm.node.wasm.jit.used > vm.node.wasm.jit.size / 2 {
+        // perhaps there was no room
+        vm.wasm_drop_code()
+        wr64(at + 16, 0)
+        let _ = vm.wasm_translate(m, f, at)
+    }
+    if vm.jit.log { vm.write_err(if rd64(at + 16) == 0 { "jit: no machine code for function $f of WebAssembly\n" } else { "jit: function $f of WebAssembly at ${rd64(at + 16)}, up to ${vm.node.wasm.jit.room + vm.node.wasm.jit.used}\n" }) }
+}
+
+priv fn Vm.wasm_translate(mut vm: Vm, m: u64, f: u64, at: u64) -> bool needs { Io } {
+    let k = f - vm.node.wasm.modules.items[m].imported_funcs.to_u64()
+    let ty = vm.node.wasm.modules.items[m].funcs[f].to_u64()
+    let floats = vm.wasm_float_locals(m, k, ty)
+    let code = vm.node.wasm.modules.items[m].code[k].clone()
+    let .Some(flow) = wj_flow(code, vm.node.wasm.modules.items[m].handlers[k], vm.node.wasm.types, vm.node.wasm.modules.items[m], move floats) else { return false }
+    let j = vm.node.wasm.jit
+    let known = WjKnown {
+        leave: j.leave, leave_all: j.leave_all, overflow: j.overflow, slow: j.slow, helper: j.helper, exits: j.exits.len(), stress: j.stress,
+        natives: Libc.address_of_words(mut vm.node.wasm.modules.items[m].natives, 0, 0),
+        index: f.to_u32(), res: wj_result(vm.node.wasm.types[ty].results), counted: vm.node.wasm.modules.items[m].stoppable,
+    }
+    for i in flow.ins {
+        if i.op != WO_CALL { continue }
+        let g = (code[i.at.to_u64()] >> 32).to_u32()
+        let to = vm.node.wasm.modules.items[m].natives[g.to_u64()]
+        if to != j.slow { known.direct.insert(g, to) }
+    }
+    if vm.node.wasm.modules.items[m].memories.len() > 0 {
+        let l = vm.node.wasm.modules.items[m].memories[0]
+        known.alone = !l.shared
+        known.least = l.min * WASM_PAGE
+    }
+    let c = Wj { a: Asm.at(j.room + j.used), f: move flow, code: move code, base: at, k: move known }
+    if !c.run() || !vm.wasm_put_code(c.a.code) { return false }
+    // from here on it is used
+    let start = c.a.address_of(c.start)
+    let list = vm.node.wasm.jit.homes.len().to_u32()
+    for e in c.exits { vm.node.wasm.jit.exits.push(WjExit { list: e.list + list, ..e }) }
+    for h in c.homes { vm.node.wasm.jit.homes.push(h) }
+    let words: Vec<u32> = []
+    for (w, l) in c.words { words.push(w); wr64(at + (w & ~LOOP_WORD).to_u64() * 8, c.a.address_of(l)) }
+    for (b, l) in c.catches {
+        let word = c.f.ins[c.f.blocks[b.to_u64()].from.to_u64()].at.to_u64()
+        for h in 0..vm.node.wasm.modules.items[m].handlers[k].len() {
+            if vm.node.wasm.modules.items[m].handlers[k][h].kind != 2 && vm.node.wasm.modules.items[m].handlers[k][h].target == word { vm.node.wasm.modules.items[m].handlers[k][h].native = c.a.address_of(l) }
+        }
+    }
+    vm.node.wasm.modules.items[m].made.push((f.to_u32(), words))
+    vm.node.wasm.modules.items[m].natives[f] = start
+    wr64(at + 16, start)
+    true
+}
+
+/// The slots of the locals of function `k`, counted without imports, that hold floating-point numbers or vectors.
+priv fn Vm.wasm_float_locals(mut vm: Vm, m: u64, k: u64, ty: u64) -> Vec<u64> {
+    let frame = (vm.node.wasm.modules.items[m].code[k][0] >> 32 & 0xFFFF).to_u32()
+    let out: Vec<u64> = Vec.filled(frame.to_u64() / 64 + 1, 0u64)
+    let s: u32 = 0
+    for p in vm.node.wasm.types[ty].params {
+        if s < frame && (p == WT_F32 || p == WT_F64 || p == WT_V128) { slot_put(mut out, 0, s) }
+        s += wt_slots(p)
+    }
+    // it was checked: nothing here can fail
+    let b = vm.node.wasm.modules.items[m].bodies[k]
+    let bytes = std.mem.replace(mut vm.node.wasm.modules.items[m].bytes, [])
+    let r = WasmReader { b: bytes, at: b.at, end: b.end }
+    let _ = try {
+        for _ in 0..r.u32("")? {
+            let n = r.u32("")?
+            let p = r.val_type(vm.node.wasm.modules.items[m].types, 0)?
+            let float = p == WT_F32 || p == WT_F64 || p == WT_V128
+            for _ in 0..n { if float && s < frame { slot_put(mut out, 0, s) }; s += wt_slots(p) }
+        }
+    }
+    vm.node.wasm.modules.items[m].bytes = std.mem.replace(mut r.b, [])
+    out
+}
+
+// ---------------------------------------------------------------- running
+
+/// Runs machine code from address `to0` on until it is left: 0 if the interpreter goes on, at WS_PC, or an event for `wasm_loop`.
+@overflow(wrap)
+pub fn Vm.wasm_machine(mut vm: Vm, inst: u32, to0: u64, mut mem: u64, mut len: u64) -> u32 needs { Io } {
+    let to = to0
+    loop {
+        if vm.node.wasm.jit.stress {
+            let x = vm.node.wasm.jit.seed
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            vm.node.wasm.jit.seed = x
+            vm.node.wasm.state[WS_FUEL] = if x & 3 == 0 { x >> 8 & 1023 } else { x >> 8 & 15 }
+        }
+        let id = Native.call2(vm.node.wasm.jit.enter, vm.node.wasm.state_at, to)
+        if id >= N_INTERP { return if id == N_INTERP { 0 } else if id == N_RETURN { EV_RETURN } else { EV_OVERFLOW } }
+        let e = vm.node.wasm.jit.exits[id]
+        let fp = vm.node.wasm.state[WS_FP]
+        // values that are not at home yet
+        let k = e.list.to_u64()
+        let end = k + e.count.to_u64()
+        while k < end {
+            let h = vm.node.wasm.jit.homes[k]
+            let at = fp + (h & M32) * 8
+            k += 1
+            if h & HOME_CONST != 0 { wr64(at, vm.node.wasm.jit.homes[k]); k += 1; continue }
+            let r = h >> 32 & 31
+            if r < 16 { wr64(at, vm.node.wasm.state[WS_REGS + r]); continue }
+            wr64(at, vm.node.wasm.state[WS_VECS + (r - 16) * 2])
+            if h & HOME_WIDE != 0 { wr64(at + 8, vm.node.wasm.state[WS_VECS + (r - 16) * 2 + 1]) }
+        }
+        vm.node.wasm.state[WS_PC] = e.pc
+        match e.kind {
+            XK_SIDE => return 0,
+            XK_LOOP => return EV_LOOP,
+            XK_CALL => {
+                vm.node.wasm.state[WS_FUN] = vm.node.wasm.instances.items[inst.to_u64()].funcs[e.x.to_u64()].to_u64()
+                vm.node.wasm.state[WS_BASE] = fp + e.y.to_u64() * 8
+                return EV_CALL
+            },
+            _ => {
+                let r = vm.wasm_ext(inst, fp, e.pc)
+                if r == EV_MOVED {
+                    let (_, _, m, n) = vm.wasm_view(inst)
+                    mem = m
+                    len = n
+                    vm.node.wasm.state[WS_MEM] = m
+                    vm.node.wasm.state[WS_LEN] = n
+                } else if r != 0 {
+                    vm.node.wasm.state[WS_PC] = e.pc + 24
+                    return if r == TRAP_MEMORY { TRAP_MEMORY_SURE } else { r }
+                }
+                to = e.to
+            },
+        }
+    }
+}

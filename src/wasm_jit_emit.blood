@@ -1,0 +1,1212 @@
+/// WebAssembly in machine code: the instructions, one after the other.
+///
+/// An instruction first gets its operands and a register for its result, then makes the checks that can leave (`side`), and only then
+/// writes. So the interpreter can do it again from the start, which is also how all traps are raised.
+namespace bode
+
+/// What the compiler has to know of the module and of the shared code (wasm_jit_run.blood).
+pub struct WjKnown {
+    leave: u64 = 0
+    leave_all: u64 = 0
+    overflow: u64 = 0
+    slow: u64 = 0
+    /// Address of the table with the machine code of the module's functions, and those that have some already.
+    natives: u64 = 0
+    direct: Map<u32, u64> = Map.new()
+    /// The function's own number, and the kind of its result (see `WjIns.res`).
+    index: u32 = 0
+    res: u8 = 0
+    /// The first memory has at least so many bytes. It is not shared.
+    least: u64 = 0
+    alone: bool = false
+    /// Loops and tail calls count turns; for tests, all instructions do.
+    counted: bool = false
+    stress: bool = false
+    /// The first exit gets this number.
+    exits: u64 = 0
+    /// Address of `wasm_vector`.
+    helper: u64 = 0
+}
+
+// Why machine code was left (with an exit).
+pub const XK_SIDE: u8 = 0
+/// `Vm.wasm_ext` does the instruction, and it goes on at `to`.
+pub const XK_STEP: u8 = 1
+/// A call of imported function `x`, with its arguments from slot `y` on.
+pub const XK_CALL: u8 = 2
+pub const XK_LOOP: u8 = 3
+
+/// A way out: what is to be written home are the `count` entries of `WasmJit.homes` from `list` on.
+@derive(Copy)
+pub struct WjExit { kind: u8, pc: u64, list: u32, count: u32, to: u64, x: u32 = 0, y: u32 = 0 }
+
+/// An entry of such a list: slot, register << 32, and flags. The word after one with HOME_CONST is the value.
+pub const HOME_WIDE: u64 = 1 << 40
+pub const HOME_CONST: u64 = 1 << 41
+
+/// In `Wj.words`: the word belongs to a loop.
+pub const LOOP_WORD: u32 = 1 << 31
+
+/// A word of `WasmStore.state`.
+@inline
+pub fn ws(k: u64) -> Mem { mem(R15, (k * 8).to_i32()) }
+
+// ---------------------------------------------------------------- leaving
+
+/// The list of what is not at home now: its start and length.
+priv fn Wj.list(mut c: Wj) -> (u32, u32) {
+    if c.list_version == c.version { return (c.list_from, c.list_count) }
+    c.tidy_consts()
+    let from = c.homes.len()
+    for r in 0u8..32 {
+        if c.s.dirty >> r.to_u32() & 1 == 0 { continue }
+        c.homes.push(c.s.reg[r.to_u64()].to_u64() | (r.to_u64() << 32) | (if c.s.wide >> r.to_u32() & 1 != 0 { HOME_WIDE } else { 0 }))
+    }
+    for (s, v, dirty) in c.s.consts { if dirty { c.homes.push(s.to_u64() | HOME_CONST); c.homes.push(v) } }
+    c.list_version = c.version
+    c.list_from = from.to_u32()
+    c.list_count = (c.homes.len() - from).to_u32()
+    (c.list_from, c.list_count)
+}
+/// A new exit at word `at` of the code; its number.
+priv fn Wj.exit(mut c: Wj, kind: u8, at: u32, to: u32, x: u32, y: u32) -> u64 {
+    let (list, count) = c.list()
+    c.exits.push(WjExit { kind, pc: c.base + at.to_u64() * 8, list, count, to: to.to_u64(), x, y })
+    c.k.exits + c.exits.len() - 1
+}
+/// Where to jump if the interpreter has to do this instruction.
+pub fn Wj.side(mut c: Wj) -> u32 {
+    let at = c.f.ins[c.now].at
+    if c.exit_version == c.version && c.exit_word == at { return c.exit_label }
+    let id = c.exit(XK_SIDE, at, NONE, 0, 0)
+    let l = c.a.label()
+    c.late.push(WjLate { kind: LK_EXIT, label: l, x: id.to_u32(), y: 0, z: 0 })
+    c.exit_label = l
+    c.exit_version = c.version
+    c.exit_word = at
+    l
+}
+/// Leaves here, with everything at home.
+priv fn Wj.go_out(mut c: Wj, id: u64) { c.a.imm(RAX, id.to_i64()); c.a.jmp_to(c.k.leave) }
+
+// ---------------------------------------------------------------- jumps
+
+priv fn Wj.jump(mut c: Wj, cc: u8, b: u64, t: u32) {
+    let k = t.to_u64()
+    let s = c.note()
+    if k > b {
+        let l = c.a.label()
+        c.edges[k].push(WjEdge { label: l, state: s })
+        c.a.jcc(cc, l)
+        return
+    }
+    let h = c.heads[k]
+    if h == NONE { c.failed = true; return }
+    if !c.adapt(s, h, k, false) { c.a.jcc(cc, c.labels[k]); return }
+    let over = c.a.label()
+    c.a.jcc(cc ^ 1, over)
+    let _ = c.adapt(s, h, k, true)
+    c.a.jmp(c.labels[k])
+    c.a.bind(over)
+}
+/// Goes to block `t`; true if that is what comes next anyway.
+priv fn Wj.goto(mut c: Wj, b: u64, t: u32) -> bool {
+    let k = t.to_u64()
+    if k == b + 1 { return true }
+    let s = c.note()
+    if k > b {
+        let l = c.a.label()
+        c.edges[k].push(WjEdge { label: l, state: s })
+        c.a.jmp(l)
+        return false
+    }
+    let h = c.heads[k]
+    if h == NONE { c.failed = true; return false }
+    let _ = c.adapt(s, h, k, true)
+    c.a.jmp(c.labels[k])
+    false
+}
+
+/// The instruction gives whether condition `cc` holds. True if the next one, which uses that, is done as well.
+pub fn Wj.truth(mut c: Wj, i: WjIns, b: u64, cc: u8) -> bool {
+    let k = c.now + 1
+    if k < c.f.blocks[b].to.to_u64() && i.d != NONE {
+        let j = c.f.ins[k]
+        if (j.op == WO_BR_IF || j.op == WO_BR_IFNOT) && j.u[0] == i.d && dies(j, 0) {
+            c.done(WjIns { dead: i.dead | 0x80, ..i }, WJ_HOME)
+            c.now = k
+            let t = c.f.block_of(wj_target(c.code, j, 0))
+            c.jump(if j.op == WO_BR_IF { cc } else { cc ^ 1 }, b, t)
+            return true
+        }
+        if j.op == WO_SELECT && j.u[2] == i.d && dies(j, 2) && j.u[0] != i.d && j.u[1] != i.d {
+            c.done(WjIns { dead: i.dead | 0x80, ..i }, WJ_HOME)
+            c.now = k
+            c.select(WjIns { n: 2, ..j }, cc)
+            return true
+        }
+    }
+    let d = c.take_int()
+    c.a.setcc(cc, d)
+    c.done(i, d)
+    false
+}
+
+/// `d` = operand 0 if `cc`, else operand 1. What is done here leaves the flags alone.
+priv fn Wj.select(mut c: Wj, i: WjIns, cc: u8) {
+    let wide = i.op == WO_SELECT2
+    if !wide && !i.float {
+        let x = c.int(i.u[0])
+        let y = c.int(i.u[1])
+        if dies(i, 1) && y != x { c.a.cmov(cc, y, x); c.done(i, y); return }
+        if dies(i, 0) { c.a.cmov(cc ^ 1, x, y); c.done(i, x); return }
+        let d = c.take_int()
+        c.a.mov(d, y)
+        c.a.cmov(cc, d, x)
+        c.done(i, d)
+        return
+    }
+    let x = c.float(i.u[0], wide)
+    let y = c.float(i.u[1], wide)
+    let over = c.a.label()
+    if dies(i, 1) && y != x {
+        c.a.jcc(cc ^ 1, over)
+        c.carry(y, x)
+        c.a.bind(over)
+        c.done(i, y)
+        return
+    }
+    let d = c.result_like(i, 0, x)
+    c.a.jcc(cc, over)
+    c.carry(d, y)
+    c.a.bind(over)
+    c.done(i, d)
+}
+
+// ---------------------------------------------------------------- integers
+
+/// A constant that instructions take as their own, for 32 bits or with its sign.
+priv fn small_imm(v: u64, narrow: bool) -> Option<i32> {
+    let x = if narrow { v.to_u32().to_i32().to_i64() } else { v.to_i64() }
+    if x >= -2147483648 && x <= 2147483647 { .Some(x.to_i32()) } else { .None }
+}
+
+/// add 0, or 1, and 4, sub 5, xor 6 on two slots; `op` is the form with a place in memory.
+priv fn Wj.arith(mut c: Wj, i0: WjIns, narrow: bool, which: u8, op: u32) {
+    let i = i0
+    if which != 5 && (dies(i, 1) && !dies(i, 0) && c.loc[i.u[1].to_u64()] < 16 || c.known(i.u[0]) is .Some(_)) {
+        i.u = [i0.u[1], i0.u[0], 0, 0]
+        i.dead = (i0.dead & 0x80) | ((i0.dead & 1) << 1) | ((i0.dead >> 1) & 1)
+    }
+    let x = c.int(i.u[0])
+    if c.known(i.u[1]) is .Some(v) {
+        // what is cut off to 32 bits needs no more
+        let half = narrow || which == 4 && v <= M32
+        if small_imm(v, half) is .Some(k) { c.arith_i(i, x, half, which, k); return }
+    }
+    if c.loc[i.u[1].to_u64()] == WJ_HOME && dies(i, 1) {
+        let d = c.result_like(i, 0, x)
+        c.a.rm(0, !narrow, op, d, home(i.u[1]))
+        c.done(i, d)
+        return
+    }
+    let y = c.int(i.u[1])
+    if which == 0 && !dies(i, 0) {
+        let d = c.take_int()
+        if narrow { c.a.rm(0, false, 0x8D, d, mem_x(x, y, 0, 0)) } else { c.a.lea(d, mem_x(x, y, 0, 0)) }
+        c.done(i, d)
+        return
+    }
+    let d = c.result_like(i, 0, x)
+    c.a.rr(0, !narrow, op, d, y)
+    c.done(i, d)
+}
+/// The same with a number.
+priv fn Wj.arith_i(mut c: Wj, i: WjIns, x: u8, narrow: bool, which: u8, k: i32) {
+    if (which == 0 || which == 5 && k != -2147483648) && !dies(i, 0) {
+        let d = c.take_int()
+        c.a.rm(0, !narrow, 0x8D, d, mem(x, if which == 0 { k } else { -k }))
+        c.done(i, d)
+        return
+    }
+    let d = c.result_like(i, 0, x)
+    c.a.grp(!narrow, which, d, k)
+    c.done(i, d)
+}
+
+priv fn Wj.times(mut c: Wj, i0: WjIns, narrow: bool) {
+    let i = i0
+    if dies(i, 1) && !dies(i, 0) || c.known(i.u[0]) is .Some(_) {
+        i.u = [i0.u[1], i0.u[0], 0, 0]
+        i.dead = (i0.dead & 0x80) | ((i0.dead & 1) << 1) | ((i0.dead >> 1) & 1)
+    }
+    let x = c.int(i.u[0])
+    if c.known(i.u[1]) is .Some(v) { if small_imm(v, narrow) is .Some(k) { c.times_i(i, x, narrow, k); return } }
+    let y = c.int(i.u[1])
+    let d = c.result_like(i, 0, x)
+    c.a.rr(0, !narrow, 0x0FAF, d, y)
+    c.done(i, d)
+}
+priv fn Wj.times_i(mut c: Wj, i: WjIns, x: u8, narrow: bool, k: i32) {
+    let d = if dies(i, 0) { x } else { c.take_int() }
+    if k == 3 || k == 5 || k == 9 { c.a.rm(0, !narrow, 0x8D, d, mem_x(x, x, if k == 3 { 1 } else if k == 5 { 2 } else { 3 }, 0)) }
+    else if narrow { c.a.imul32_i(d, x, k) } else { c.a.imul_i(d, x, k) }
+    c.done(i, d)
+}
+
+/// Shifts by a slot. `pp`: 1 left, 2 right with the sign, 3 right.
+priv fn Wj.shift(mut c: Wj, i: WjIns, narrow: bool, pp: u8) {
+    let x = c.int(i.u[0])
+    let n = c.int(i.u[1])
+    let d = if dies(i, 0) { x } else { c.take_int() }
+    c.a.shift_x(pp, !narrow, d, x, n)
+    c.done(i, d)
+}
+/// By a number; `which`: 4 left, 5 right, 7 right with the sign.
+priv fn Wj.shift_i(mut c: Wj, i: WjIns, narrow: bool, which: u8, n: u8) {
+    let x = c.int(i.u[0])
+    let d = c.result_like(i, 0, x)
+    if n != 0 { c.a.rr(0, !narrow, 0xC1, which, d); c.a.data(n) }
+    c.done(i, d)
+}
+priv fn Wj.rotate(mut c: Wj, i: WjIns, narrow: bool, right: bool) {
+    c.claim(RCX)
+    let x = c.int(i.u[0])
+    let n = c.int(i.u[1])
+    let d = c.result_like(i, 0, x)
+    c.a.mov32(RCX, n)
+    c.a.rr(0, !narrow, 0xD3, if right { 1 } else { 0 }, d)
+    c.done(i, d)
+}
+
+/// `rem`: the remainder is wanted.
+priv fn Wj.divide(mut c: Wj, i: WjIns, narrow: bool, signed: bool, rem: bool) {
+    c.claim(RDX)
+    let by = c.known(i.u[1])
+    let x = c.int(i.u[0])
+    let y = c.int(i.u[1])
+    let d = if rem { RDX } else if dies(i, 0) { x } else { c.take_int() }
+    let zero = true
+    let minus = signed
+    if by is .Some(v) { zero = v == 0; minus = signed && (if narrow { v & M32 == M32 } else { v == ~0u64 }) }
+    if zero { c.a.rr(0, !narrow, 0x85, y, y); let l = c.side(); c.a.jcc(CC_E, l) }
+    let out = c.a.label()
+    if minus {
+        let usual = c.a.label()
+        c.a.grp(!narrow, 7, y, -1)
+        c.a.jcc(CC_NE, usual)
+        if rem { c.a.xor32(RDX, RDX) } else {
+            // the least number has no opposite
+            c.a.imm(RAX, 1)
+            c.a.rr(0, !narrow, 0x39, RAX, x)
+            let l = c.side()
+            c.a.jcc(CC_O, l)
+            c.a.rr(0, !narrow, 0x89, x, RAX)
+            c.a.rr(0, !narrow, 0xF7, 3, RAX)
+        }
+        c.a.jmp(out)
+        c.a.bind(usual)
+    }
+    c.a.rr(0, !narrow, 0x89, x, RAX)
+    if signed { if narrow { c.a.divide32(y) } else { c.a.divide(y) } }
+    else { c.a.xor32(RDX, RDX); if narrow { c.a.divide32u(y) } else { c.a.divide64u(y) } }
+    c.a.bind(out)
+    if !rem { c.a.mov(d, RAX) }
+    c.done(i, d)
+}
+
+/// Compares slots; true if the next instruction is done too.
+priv fn Wj.compare(mut c: Wj, i: WjIns, b: u64, narrow: bool, cc: u8) -> bool {
+    c.compared(i, narrow)
+    c.truth(i, b, cc)
+}
+/// Sets the flags for operands 0 and 1.
+priv fn Wj.compared(mut c: Wj, i: WjIns, narrow: bool) {
+    let x = c.int(i.u[0])
+    if c.known(i.u[1]) is .Some(v) { if small_imm(v, narrow) is .Some(k) { c.against(x, narrow, k); return } }
+    if c.loc[i.u[1].to_u64()] == WJ_HOME && dies(i, 1) { c.a.rm(0, !narrow, 0x3B, x, home(i.u[1])); return }
+    let y = c.int(i.u[1])
+    c.a.rr(0, !narrow, 0x3B, x, y)
+}
+priv fn Wj.against(mut c: Wj, x: u8, narrow: bool, k: i32) { if k == 0 { c.a.rr(0, !narrow, 0x85, x, x) } else { c.a.grp(!narrow, 7, x, k) } }
+
+/// Counts bits: popcnt, tzcnt, lzcnt.
+priv fn Wj.count(mut c: Wj, i: WjIns, narrow: bool, op: u32) {
+    let x = c.int(i.u[0])
+    let d = if dies(i, 0) { x } else { c.take_int() }
+    c.a.rr(0xF3, !narrow, op, d, x)
+    c.done(i, d)
+}
+priv fn Wj.extend(mut c: Wj, i: WjIns, op: u16) {
+    let x = c.int(i.u[0])
+    let d = if dies(i, 0) { x } else { c.take_int() }
+    match op {
+        WO_EXT8S32 => { c.a.extend8(d, x); c.a.mov32(d, d) },
+        WO_EXT16S32 => c.a.rr(0, false, 0x0FBF, d, x),
+        WO_EXT8S64 => c.a.extend8(d, x),
+        WO_EXT16S64 => c.a.extend16(d, x),
+        WO_EXT32S64 => c.a.extend32(d, x),
+        _ => c.a.mov32(d, x),
+    }
+    c.done(i, d)
+}
+
+// ---------------------------------------------------------------- memory
+
+/// Where `size` bytes at the address in slot `s`, in register `r`, plus `off` are, after making sure that they are in the memory.
+/// This is what keeps a module within its memory: r13 is the length, the slot a number of 32 bits, so nothing here overflows.
+pub fn Wj.place(mut c: Wj, s: u32, r: u8, off: u64, size: u64) -> Mem {
+    let end = off + size
+    let known = false
+    for (t, e) in c.s.checks { if t == s && e >= end { known = true } }
+    if !known {
+        if end < 0x7FFFFFFF { c.a.lea(RAX, mem(r, end.to_i32())) } else { c.a.imm(RAX, end.to_i64()); c.a.add(RAX, r) }
+        c.a.cmp(RAX, R13)
+        let l = c.side()
+        c.a.jcc(CC_A, l)
+        c.unchecked(s)
+        if c.s.checks.len() < 12 { c.s.checks.push((s, end)) }
+    }
+    if off < 0x7FFFFFFF { return mem_x(R14, r, 0, off.to_i32()) }
+    c.a.imm(RAX, off.to_i64())
+    c.a.add(RAX, r)
+    mem_x(R14, RAX, 0, 0)
+}
+/// The same for a constant address.
+pub fn Wj.fixed_place(mut c: Wj, v: u64, off: u64, size: u64) -> Mem {
+    let at = (v & M32) + off
+    if at + size > c.k.least {
+        c.a.imm(RAX, (at + size).to_i64())
+        c.a.cmp(RAX, R13)
+        let l = c.side()
+        c.a.jcc(CC_A, l)
+    }
+    if at < 0x7FFFFFFF { return mem(R14, at.to_i32()) }
+    c.a.imm(RAX, at.to_i64())
+    mem_x(R14, RAX, 0, 0)
+}
+
+/// Loads; `op` without the long offset.
+priv fn Wj.load(mut c: Wj, i: WjIns, op: u16, off: u64) {
+    let size: u64 = match op { WO_LD8U | WO_LD8S32 | WO_LD8S64 => 1, WO_LD16U | WO_LD16S32 | WO_LD16S64 => 2, WO_LD32U | WO_LD32S64 => 4, WO_LD64 => 8, _ => 16 }
+    let s = i.u[0]
+    let v = c.known(s)
+    let r: u8 = if v is .Some(_) { RAX } else { c.int(s) }
+    let float = op == WO_LD128 || i.float && (op == WO_LD32U || op == WO_LD64)
+    let d = if float { c.take_float() } else if dies(i, 0) && r != RAX { r } else { c.take_int() }
+    let m = if v is .Some(x) { c.fixed_place(x, off, size) } else { c.place(s, r, off, size) }
+    if float {
+        if size == 16 { c.a.load128(d - 16, m) } else { c.a.rm(if size == 4 { 0xF3 } else { 0xF2 }, false, 0x0F10, d - 16, m) }
+    } else {
+        match op {
+            WO_LD8U => c.a.load8(d, m),
+            WO_LD16U => c.a.load16(d, m),
+            WO_LD32U => c.a.load32(d, m),
+            WO_LD64 => c.a.load64(d, m),
+            WO_LD8S32 => c.a.rm(0, false, 0x0FBE, d, m),
+            WO_LD16S32 => c.a.rm(0, false, 0x0FBF, d, m),
+            WO_LD8S64 => c.a.load8_s(d, m),
+            WO_LD16S64 => c.a.load16_s(d, m),
+            _ => c.a.load32_s(d, m),
+        }
+    }
+    c.done(i, d)
+}
+priv fn Wj.store(mut c: Wj, i: WjIns, op: u16, off: u64) {
+    let size: u64 = match op { WO_ST8 => 1, WO_ST16 => 2, WO_ST32 => 4, WO_ST64 => 8, _ => 16 }
+    let s = i.u[1]
+    let num: Option<i32> = .None
+    let r: u8 = 0
+    if size == 16 { r = c.float(i.u[0], true) } else {
+        if c.known(i.u[0]) is .Some(v) { num = small_imm(v, size < 8) }
+        if num is .None { r = if size < 4 { c.int(i.u[0]) } else { c.any(i.u[0], i.u[0] < c.f.frame && slot_in(c.f.local_floats, 0, i.u[0])) } }
+    }
+    let v = c.known(s)
+    let q: u8 = if v is .Some(_) { RAX } else { c.int(s) }
+    let m = if v is .Some(x) { c.fixed_place(x, off, size) } else { c.place(s, q, off, size) }
+    if num is .Some(k) {
+        match size {
+            1 => c.a.store8_i(m, (k.cast_unsigned() & 255).to_u8()),
+            2 => { c.a.rm(0x66, false, 0xC7, 0, m); c.a.data((k.cast_unsigned() & 255).to_u8()); c.a.data((k.cast_unsigned() >> 8 & 255).to_u8()) },
+            4 => c.a.store32_i(m, k),
+            _ => c.a.store64_i(m, k),
+        }
+    } else if r >= 16 {
+        if size == 16 { c.a.store128(m, r - 16) } else { c.a.rm(if size == 4 { 0xF3 } else { 0xF2 }, false, 0x0F11, r - 16, m) }
+    } else {
+        match size { 1 => c.a.store8(m, r), 2 => c.a.store16(m, r), 4 => c.a.store32(m, r), _ => c.a.store64(m, r) }
+    }
+    c.done(i, WJ_HOME)
+}
+
+// ---------------------------------------------------------------- floating point
+
+/// `p`: 0xF2 for doubles, 0xF3 for single precision.
+priv fn Wj.farith(mut c: Wj, i: WjIns, p: u8, op: u32) {
+    let x = c.float(i.u[0], false)
+    let v = c.known(i.u[1])
+    if v is .Some(k) {
+        let d = c.result_like(i, 0, x)
+        let l = c.pooled(k, 0)
+        c.a.rl(p, false, op, d - 16, l)
+        c.done(i, d)
+        return
+    }
+    if c.loc[i.u[1].to_u64()] == WJ_HOME && dies(i, 1) {
+        let d = c.result_like(i, 0, x)
+        c.a.rm(p, false, op, d - 16, home(i.u[1]))
+        c.done(i, d)
+        return
+    }
+    let y = c.float(i.u[1], false)
+    let d = c.result_like(i, 0, x)
+    c.a.rr(p, false, op, d - 16, y - 16)
+    c.done(i, d)
+}
+/// The smaller or larger one, with IEEE's rules for NaN and -0.
+priv fn Wj.fextreme(mut c: Wj, i: WjIns, p: u8, max: bool) {
+    let x = c.float(i.u[0], false)
+    let y = c.float(i.u[1], false)
+    let d = c.result_like(i, 0, x)
+    let nan = c.a.label()
+    let same = c.a.label()
+    let out = c.a.label()
+    c.a.fcompare(p == 0xF3, x - 16, y - 16)
+    c.a.jcc(CC_P, nan)
+    c.a.jcc(CC_E, same)
+    c.a.rr(p, false, if max { 0x0F5F } else { 0x0F5D }, d - 16, y - 16)
+    c.a.jmp(out)
+    c.a.bind(nan)
+    c.a.rr(p, false, 0x0F58, d - 16, y - 16)
+    c.a.jmp(out)
+    c.a.bind(same)
+    if max { c.a.fand(d - 16, y - 16) } else { c.a.for_bits(d - 16, y - 16) }
+    c.a.bind(out)
+    c.done(i, d)
+}
+/// Less, or less or equal: `y` is compared with `x`, so that NaN gives false. True if the next instruction is done too.
+priv fn Wj.fless(mut c: Wj, i: WjIns, b: u64, p: u8, cc: u8) -> bool {
+    let x = c.float(i.u[0], false)
+    let y = c.float(i.u[1], false)
+    c.a.fcompare(p == 0xF3, y - 16, x - 16)
+    c.truth(i, b, cc)
+}
+priv fn Wj.fequal(mut c: Wj, i: WjIns, b: u64, p: u8, not: bool) -> bool {
+    let x = c.float(i.u[0], false)
+    let y = c.float(i.u[1], false)
+    c.a.fmov(0, x - 16)
+    c.a.rr(p, false, 0x0FC2, 0, y - 16)
+    c.a.data(if not { 4 } else { 0 })
+    let d = c.take_int()
+    c.a.rr(0x66, false, 0x0F7E, 0, d)
+    c.a.and32_i(d, 1)
+    let k = c.now + 1
+    if k < c.f.blocks[b].to.to_u64() { let j = c.f.ins[k]; if j.op == WO_BR_IF || j.op == WO_BR_IFNOT || j.op == WO_SELECT { return c.truth_or(i, b, d) } }
+    c.done(i, d)
+    false
+}
+/// As `truth` with "not zero", when register `d` already has the answer.
+priv fn Wj.truth_or(mut c: Wj, i: WjIns, b: u64, d: u8) -> bool {
+    let j = c.f.ins[c.now + 1]
+    let k: u8 = if j.op == WO_SELECT { 2 } else { 0 }
+    if j.u[k.to_u64()] == i.d && dies(j, k) && !(j.op == WO_SELECT && (j.u[0] == i.d || j.u[1] == i.d)) { return c.truth(i, b, CC_NE) }
+    c.done(i, d)
+    false
+}
+priv fn Wj.fsign(mut c: Wj, i: WjIns, op: u32, mask: u64) {
+    let x = c.float(i.u[0], false)
+    let d = c.result_like(i, 0, x)
+    let l = c.pooled(mask, 0)
+    c.a.rl(0, false, op, d - 16, l)
+    c.done(i, d)
+}
+priv fn Wj.fcopysign(mut c: Wj, i: WjIns, sign: u64, rest: u64) {
+    let x = c.float(i.u[0], false)
+    let y = c.float(i.u[1], false)
+    let d = c.result_like(i, 0, x)
+    // (both may be the same register)
+    c.a.fmov(0, y - 16)
+    let l = c.pooled(sign, 0)
+    c.a.rl(0, false, 0x0F54, 0, l)
+    let m = c.pooled(rest, 0)
+    c.a.rl(0, false, 0x0F54, d - 16, m)
+    c.a.for_bits(d - 16, 0)
+    c.done(i, d)
+}
+/// One operand in, one out, where the machine leaves the upper part of the register as it was: it has to be zero.
+priv fn Wj.funary(mut c: Wj, i: WjIns, p: u8, op: u32, how: i32) {
+    let x = c.float(i.u[0], false)
+    let d = if dies(i, 0) { x } else { let r = c.take_float(); c.a.fzero(r - 16); r }
+    c.a.rr(p, false, op, d - 16, x - 16)
+    if how >= 0 { c.a.data(8 | (how.cast_unsigned() & 3).to_u8()) }
+    c.done(i, d)
+}
+
+priv const TWO31_1: u64 = 0x41DFFFFFFFC00000
+priv const TWO32_1: u64 = 0x41EFFFFFFFE00000
+priv const TWO63: u64 = 0x43E0000000000000
+priv const TWO64: u64 = 0x43F0000000000000
+
+/// To an integer; `single`: from single precision.
+priv fn Wj.to_whole(mut c: Wj, i: WjIns, single: bool, signed: bool, narrow: bool, sat: bool) {
+    let x = c.float(i.u[0], false)
+    let d = c.take_int()
+    let s: u8 = x - 16
+    if single { c.a.rr(0xF3, false, 0x0F5A, 0, s); s = 0 }
+    if !sat {
+        c.a.to_int(d, s)
+        if narrow {
+            if signed { c.a.extend32(RAX, d) } else { c.a.mov32(RAX, d) }
+            c.a.cmp(RAX, d)
+            let l = c.side()
+            c.a.jcc(CC_NE, l)
+            if signed { c.a.mov32(d, d) }
+        } else if signed {
+            // what does not fit gives the least number
+            c.a.grp(true, 7, d, 1)
+            let l = c.side()
+            c.a.jcc(CC_O, l)
+        } else {
+            let ok = c.a.label()
+            c.a.test(d, d)
+            c.a.jcc(CC_NS, ok)
+            c.a.fmov(0, s)
+            let p = c.pooled(TWO63, 0)
+            c.a.rl(0xF2, false, 0x0F5C, 0, p)
+            c.a.to_int(d, 0)
+            c.a.test(d, d)
+            let l = c.side()
+            c.a.jcc(CC_S, l)
+            c.a.imm(RAX, std.i64.MIN)
+            c.a.xor64(d, RAX)
+            c.a.bind(ok)
+        }
+        c.done(i, d)
+        return
+    }
+    let t = c.take_float() - 16
+    c.a.fmov(0, s)
+    if signed {
+        // NaN becomes 0
+        c.a.fmov(t, 0)
+        c.a.rr(0xF2, false, 0x0FC2, t, t)
+        c.a.data(7)
+        c.a.fand(0, t)
+    } else {
+        // NaN and what is negative become 0
+        c.a.fzero(t)
+        c.a.rr(0xF2, false, 0x0F5F, 0, t)
+    }
+    if narrow {
+        let l = c.pooled(if signed { TWO31_1 } else { TWO32_1 }, 0)
+        c.a.rl(0xF2, false, 0x0F5D, 0, l)
+        c.a.rr(0xF2, !signed, 0x0F2C, d, 0)
+    } else {
+        let out = c.a.label()
+        let big = c.pooled(TWO63, 0)
+        c.a.to_int(d, 0)
+        c.a.rl(0x66, false, 0x0F2E, 0, big)
+        c.a.jcc(CC_B, out)
+        if signed { c.a.imm(d, std.i64.MAX) } else {
+            c.a.imm(d, -1)
+            let most = c.pooled(TWO64, 0)
+            c.a.rl(0x66, false, 0x0F2E, 0, most)
+            c.a.jcc(CC_AE, out)
+            c.a.rl(0xF2, false, 0x0F5C, 0, big)
+            c.a.to_int(d, 0)
+            c.a.imm(RAX, std.i64.MIN)
+            c.a.xor64(d, RAX)
+        }
+        c.a.bind(out)
+    }
+    c.done(i, d)
+}
+
+/// From an integer.
+priv fn Wj.from_whole(mut c: Wj, i: WjIns, p: u8, signed: bool, narrow: bool) {
+    let x = c.int(i.u[0])
+    let d = c.take_float()
+    c.a.fzero(d - 16)
+    if signed || narrow { c.a.rr(p, !(signed && narrow), 0x0F2A, d - 16, x); c.done(i, d); return }
+    let t = c.take_int()
+    let big = c.a.label()
+    let out = c.a.label()
+    c.a.test(x, x)
+    c.a.jcc(CC_S, big)
+    c.a.rr(p, true, 0x0F2A, d - 16, x)
+    c.a.jmp(out)
+    c.a.bind(big)
+    // half of it, where the last bit remembers what is lost, and twice that
+    c.a.mov(RAX, x)
+    c.a.shr_i(RAX, 1)
+    c.a.mov32(t, x)
+    c.a.and32_i(t, 1)
+    c.a.or64(RAX, t)
+    c.a.rr(p, true, 0x0F2A, d - 16, RAX)
+    c.a.rr(p, false, 0x0F58, d - 16, d - 16)
+    c.a.bind(out)
+    c.done(i, d)
+}
+
+// ---------------------------------------------------------------- calls
+
+/// After a call that began at word `at`: rbx is the frame of the function called unless `back`.
+priv fn Wj.returned(mut c: Wj, i: WjIns, back: bool) {
+    if back { c.a.lea(RBX, mem(RBX, -(i.ub * 8).to_i32())) }
+    let here = c.a.label()
+    c.a.bind(here)
+    let l = c.a.label()
+    c.late.push(WjLate { kind: LK_AFTER, label: l, x: i.ub, y: 0, z: here, float: i.res })
+    c.words.push((i.at + i.len - 1, l))
+    c.empty()
+    for s in i.db..i.db + i.dn { c.forget(s); c.unchecked(s) }
+    for s in i.ub..i.ub + i.un { c.forget(s); c.unchecked(s) }
+    c.pins = 0
+    let next = c.now + 1
+    if i.res == 0 || next >= c.f.ins.len() { return }
+    if i.res == 2 { let d = c.take_float(); c.a.fmov(d - 16, 0); c.hold(d, i.db, false, false) }
+    else { let d = c.take_int(); c.a.mov(d, RAX); c.hold(d, i.db, false, false) }
+    c.pins = 0
+}
+
+priv fn Wj.call(mut c: Wj, i: WjIns) {
+    let w = c.code[i.at.to_u64()]
+    let after = c.base + (i.at + i.len).to_u64() * 8
+    let to = (i.ub * 8).to_i32()
+    if i.op == WO_CALL_IMPORT {
+        c.settle_all()
+        let id = c.exit(XK_CALL, i.at + i.len, NONE, (w >> 32).to_u32(), i.ub)
+        c.go_out(id)
+        c.returned(i, false)
+        return
+    }
+    if i.op == WO_CALL {
+        c.settle_all()
+        let f = (w >> 32).to_u32()
+        c.a.lea(RDI, mem(RBX, to))
+        c.a.imm(RAX, after.to_i64())
+        if f == c.k.index { c.a.call(c.start) }
+        else if c.k.direct.lookup(f) is .Some(at) { c.a.call_to(at) }
+        else {
+            c.a.imm(RDX, (c.k.natives + f.to_u64() * 8).to_i64())
+            c.a.rm(0, false, 0xFF, 2, mem(RDX, 0))
+        }
+        c.returned(i, true)
+        return
+    }
+    let ty = c.code[i.at.to_u64() + 1].to_u32()
+    let r = c.int(i.u[0])
+    c.settle_all()
+    // all registers but r are free now, and nothing is lost when they change
+    if r != RSI { c.a.mov(RSI, r) }
+    let l = c.side()
+    if i.op == WO_CALL_INDIRECT {
+        c.table_at(w >> 32 & 0xFFFF)
+        c.a.cmp_m(RSI, mem(RAX, 8))
+        c.a.jcc(CC_AE, l)
+        c.a.load64(RAX, mem(RAX, 0))
+        c.a.load64(RSI, mem_x(RAX, RSI, 3, 0))
+    }
+    c.a.test(RSI, RSI)
+    c.a.jcc(CC_E, l)
+    // the function: its type has to be exactly the one expected, and it has to be of this instance and in machine code
+    c.a.mov32(RAX, RSI)
+    c.a.shl_i(RAX, 4)
+    c.a.add_m(RAX, ws(WS_FASTS))
+    c.a.cmp32_mi(mem(RAX, 0), ty.cast_signed())
+    c.a.jcc(CC_NE, l)
+    c.a.load32(RCX, mem(RAX, 4))
+    c.a.cmp32_m(RCX, ws(WS_INST))
+    c.a.jcc(CC_NE, l)
+    c.a.load64(RCX, mem(RAX, 8))
+    c.a.test(RCX, RCX)
+    c.a.jcc(CC_E, l)
+    c.a.load64(RCX, mem(RCX, 16))
+    c.a.cmp_i(RCX, HEAT_TOP.to_i32())
+    c.a.jcc(CC_BE, l)
+    c.a.lea(RDI, mem(RBX, to))
+    c.a.imm(RAX, after.to_i64())
+    c.a.call_reg(RCX)
+    c.returned(i, true)
+}
+
+/// A call instead of a return: the frame is given up for that of the other function.
+priv fn Wj.tail(mut c: Wj, i: WjIns) {
+    c.settle_all()
+    if i.un > 40 { let id = c.exit(XK_SIDE, i.at, NONE, 0, 0); c.go_out(id); return }
+    let f = c.code[i.at.to_u64()] >> 32
+    let l = c.side()
+    if c.k.counted { c.a.add64_mi(ws(WS_TURNS), -1); c.a.jcc(CC_S, l) }
+    c.a.imm(RDX, (c.k.natives + f * 8).to_i64())
+    c.a.load64(RDX, mem(RDX, 0))
+    c.a.imm(RAX, c.k.slow.to_i64())
+    c.a.cmp(RDX, RAX)
+    c.a.jcc(CC_E, l)
+    c.a.load64(RAX, home(c.f.frame))
+    c.a.load64(RSI, home(c.f.frame + 1))
+    for s in 0..i.un { c.a.load64(RDI, home(i.ub + s)); c.a.store64(home(s), RDI) }
+    c.a.mov(RDI, RBX)
+    c.a.mov(RBX, RSI)
+    c.a.jmp_reg(RDX)
+}
+
+priv fn Wj.give_back(mut c: Wj, i: WjIns) {
+    let results: u32 = match i.op { WO_RET0 => 0, WO_RET1 => 1, WO_RET2 => 2, _ => i.un }
+    let covered = results > c.f.frame
+    if covered { for k in 0..2u32 { c.a.load64(RAX, home(c.f.frame + k)); c.a.store64(ws(WS_BACK + k.to_u64()), RAX) } }
+    if i.op == WO_RET1 {
+        let s = i.u[0]
+        if c.k.res == 2 {
+            let r = c.float(s, false)
+            if s != 0 || c.s.dirty >> r.to_u32() & 1 != 0 { c.put_home(0, r, false) }
+            c.a.fmov(0, r - 16)
+        } else {
+            let r = c.int(s)
+            if s != 0 || c.s.dirty >> r.to_u32() & 1 != 0 { c.put_home(0, r, false) }
+            c.a.mov(RAX, r)
+        }
+    } else if i.op == WO_RET2 { let r = c.float(i.u[0], true); c.put_home(0, r, true) }
+    else if i.op == WO_RETN {
+        c.settle_all()
+        // downwards, so that nothing is overwritten that is still to be read
+        for s in 0..i.un { c.a.load64(RAX, home(i.ub + s)); c.a.store64(home(s), RAX) }
+    }
+    // for a caller that is not on the machine's stack (`far` in wasm_jit_run.blood)
+    c.a.lea(RDX, if covered { ws(WS_BACK) } else { home(c.f.frame) })
+    c.a.ret()
+}
+
+// ---------------------------------------------------------------- one instruction
+
+/// Translates the instruction `now`. True if control goes on behind it.
+@overflow(wrap)
+priv fn Wj.emit(mut c: Wj, b: u64) -> bool {
+    let i = c.f.ins[c.now]
+    let at = i.at.to_u64()
+    let w = c.code[at]
+    // the number in place of the second operand of a jump, and of others
+    let jn = ((w << 16).to_i64() >> 48).to_i32()
+    let n = (w.to_i64() >> 48).to_i32()
+    if c.k.stress && i.kind != IK_LOOP {
+        c.a.add64_mi(ws(WS_FUEL), -1)
+        let l = c.side()
+        c.a.jcc(CC_S, l)
+    }
+    match i.op {
+        WO_LOOP => {
+            let l = c.a.label()
+            c.late.push(WjLate { kind: LK_ENTER, label: l, x: c.heads[b], y: 0, z: c.labels[b] })
+            c.words.push(((i.at + 1) | LOOP_WORD, l))
+            if c.k.counted {
+                c.a.add64_mi(ws(WS_TURNS), -1)
+                let id = c.exit(XK_LOOP, i.at + 2, NONE, 0, 0)
+                let e = c.a.label()
+                c.late.push(WjLate { kind: LK_EXIT, label: e, x: id.to_u32(), y: 0, z: 0 })
+                c.a.jcc(CC_S, e)
+            }
+        },
+        // jumps
+        WO_BR => { let t = c.f.block_of(wj_target(c.code, i, 0)); return c.goto(b, t) },
+        WO_BR_IF | WO_BR_IFNOT => {
+            let x = c.int(i.u[0])
+            c.a.test(x, x)
+            c.jump_after(i, b, if i.op == WO_BR_IF { CC_NE } else { CC_E })
+        },
+        WO_J_EQ => { c.compared(i, false); c.jump_after(i, b, CC_E) },
+        WO_J_NE => { c.compared(i, false); c.jump_after(i, b, CC_NE) },
+        WO_J_LTU => { c.compared(i, false); c.jump_after(i, b, CC_B) },
+        WO_J_LEU => { c.compared(i, false); c.jump_after(i, b, CC_BE) },
+        WO_J_LTS32 => { c.compared(i, true); c.jump_after(i, b, CC_L) },
+        WO_J_LES32 => { c.compared(i, true); c.jump_after(i, b, CC_LE) },
+        WO_J_LTS64 => { c.compared(i, false); c.jump_after(i, b, CC_L) },
+        WO_J_LES64 => { c.compared(i, false); c.jump_after(i, b, CC_LE) },
+        x if x >= WO_JI_EQ32 && x <= WO_JI_GEU64 => {
+            let r = c.int(i.u[0])
+            c.against(r, x < WO_JI_EQ64, jn)
+            c.jump_after(i, b, [CC_E, CC_NE, CC_L, CC_B, CC_GE, CC_AE][((x - WO_JI_EQ32) % 6).to_u64()])
+        },
+        WO_J_LTF64 | WO_J_LEF64 | WO_JN_LTF64 | WO_JN_LEF64 => {
+            let x = c.float(i.u[0], false)
+            let y = c.float(i.u[1], false)
+            c.a.fcmp(y - 16, x - 16)
+            c.jump_after(i, b, match i.op { WO_J_LTF64 => CC_A, WO_J_LEF64 => CC_AE, WO_JN_LTF64 => CC_BE, _ => CC_B })
+        },
+        WO_BR_TABLE => { c.table_jump(i, b); return false },
+        WO_RET0 | WO_RET1 | WO_RET2 | WO_RETN => { c.give_back(i); return false },
+        WO_CALL | WO_CALL_IMPORT | WO_CALL_INDIRECT | WO_CALL_REF => c.call(i),
+        WO_TAIL => { c.tail(i); return false },
+        WO_TRAP | WO_TAIL_IMPORT | WO_TAIL_INDIRECT | WO_TAIL_REF | WO_THROW | WO_THROW_REF => {
+            c.settle_all()
+            let id = c.exit(XK_SIDE, i.at, NONE, 0, 0)
+            c.go_out(id)
+            return false
+        },
+        // values
+        WO_MOV => c.move_slot(i),
+        WO_MOV2 => { let x = c.float(i.u[0], true); let d = c.result_like(i, 0, x); c.done(i, d) },
+        WO_CONST32 => c.konst(i, w >> 32),
+        WO_CONST32S => c.konst(i, (w.to_i64() >> 32).to_u64()),
+        WO_CONST64 => c.konst(i, c.code[at + 1]),
+        WO_CONST128 => {
+            let k = c.now + 1
+            if k < c.f.blocks[b].to.to_u64() {
+                // the lanes of a shuffle
+                let j = c.f.ins[k]
+                if j.op == WO_SIMD && j.sub == 13 && j.u[2] == i.d && dies(j, 2) && j.u[0] != i.d && j.u[1] != i.d {
+                    c.done(WjIns { dead: i.dead | 0x80, ..i }, WJ_HOME)
+                    c.now = k
+                    c.shuffle(j, c.code[at + 1], c.code[at + 2])
+                    return true
+                }
+            }
+            let d = c.take_float()
+            if c.code[at + 1] | c.code[at + 2] == 0 { c.a.fzero(d - 16) } else { let l = c.pooled(c.code[at + 1], c.code[at + 2]); c.a.load128_l(d - 16, l) }
+            c.done(i, d)
+        },
+        WO_SELECT | WO_SELECT2 => {
+            let x = c.int(i.u[2])
+            c.a.test(x, x)
+            c.select(i, CC_NE)
+        },
+        WO_GLOBAL_GET | WO_GLOBAL_GET2 => {
+            let d = if i.float { c.take_float() } else { c.take_int() }
+            c.a.load64(RAX, ws(WS_CELLS))
+            c.a.load64(RAX, mem(RAX, ((w >> 32) * 8).to_i32()))
+            if d < 16 { c.a.load64(d, mem(RAX, 0)) } else if i.op == WO_GLOBAL_GET2 { c.a.load128(d - 16, mem(RAX, 0)) } else { c.a.fload(d - 16, mem(RAX, 0)) }
+            c.done(i, d)
+        },
+        WO_GLOBAL_SET | WO_GLOBAL_SET2 => {
+            let wide = i.op == WO_GLOBAL_SET2
+            let r = if wide { c.float(i.u[0], true) } else { c.any(i.u[0], false) }
+            c.a.load64(RAX, ws(WS_CELLS))
+            c.a.load64(RAX, mem(RAX, ((w >> 32) * 8).to_i32()))
+            if r < 16 { c.a.store64(mem(RAX, 0), r) } else if wide { c.a.store128(mem(RAX, 0), r - 16) } else { c.a.fstore(mem(RAX, 0), r - 16) }
+            c.done(i, WJ_HOME)
+        },
+        WO_REF_FUNC => {
+            let d = c.take_int()
+            c.a.load64(RAX, ws(WS_FUNCS))
+            c.a.load32(RAX, mem(RAX, ((w >> 32) * 4).to_i32()))
+            c.a.imm(d, ref_to(REF_FUNC, 0).to_i64())
+            c.a.or64(d, RAX)
+            c.done(i, d)
+        },
+        WO_NON_NULL => {
+            let x = c.int(i.u[0])
+            let d = if dies(i, 0) { x } else { c.take_int() }
+            c.a.test(x, x)
+            let l = c.side()
+            c.a.jcc(CC_E, l)
+            c.a.mov(d, x)
+            c.done(i, d)
+        },
+        // integers
+        WO_ADD32 | WO_ADD64 => c.arith(i, i.op == WO_ADD32, 0, 0x03),
+        WO_SUB32 | WO_SUB64 => c.arith(i, i.op == WO_SUB32, 5, 0x2B),
+        WO_AND => c.arith(i, false, 4, 0x23),
+        WO_OR => c.arith(i, false, 1, 0x0B),
+        WO_XOR => c.arith(i, false, 6, 0x33),
+        WO_MUL32 | WO_MUL64 => c.times(i, i.op == WO_MUL32),
+        WO_DIVS32 | WO_DIVS64 => c.divide(i, i.op == WO_DIVS32, true, false),
+        WO_DIVU32 | WO_DIVU64 => c.divide(i, i.op == WO_DIVU32, false, false),
+        WO_REMS32 | WO_REMS64 => c.divide(i, i.op == WO_REMS32, true, true),
+        WO_REMU32 | WO_REMU64 => c.divide(i, i.op == WO_REMU32, false, true),
+        WO_SHL32 | WO_SHL64 => c.shift(i, i.op == WO_SHL32, 1),
+        WO_SHRS32 | WO_SHRS64 => c.shift(i, i.op == WO_SHRS32, 2),
+        WO_SHRU32 | WO_SHRU64 => c.shift(i, i.op == WO_SHRU32, 3),
+        WO_ROTL32 | WO_ROTL64 => c.rotate(i, i.op == WO_ROTL32, false),
+        WO_ROTR32 | WO_ROTR64 => c.rotate(i, i.op == WO_ROTR32, true),
+        WO_EQ => { let _ = c.compare(i, b, false, CC_E) },
+        WO_NE => { let _ = c.compare(i, b, false, CC_NE) },
+        WO_LTU => { let _ = c.compare(i, b, false, CC_B) },
+        WO_LEU => { let _ = c.compare(i, b, false, CC_BE) },
+        WO_LTS32 => { let _ = c.compare(i, b, true, CC_L) },
+        WO_LES32 => { let _ = c.compare(i, b, true, CC_LE) },
+        WO_LTS64 => { let _ = c.compare(i, b, false, CC_L) },
+        WO_LES64 => { let _ = c.compare(i, b, false, CC_LE) },
+        WO_EQZ => { let x = c.int(i.u[0]); c.a.test(x, x); let _ = c.truth(i, b, CC_E) },
+        WO_ADDI32 | WO_ADDI64 => { let x = c.int(i.u[0]); c.arith_i(i, x, i.op == WO_ADDI32, 0, n) },
+        WO_MULI32 | WO_MULI64 => { let x = c.int(i.u[0]); c.times_i(i, x, i.op == WO_MULI32, n) },
+        WO_SHLI32 | WO_SHLI64 => c.shift_i(i, i.op == WO_SHLI32, 4, (n.cast_unsigned() & (if i.op == WO_SHLI32 { 31 } else { 63 })).to_u8()),
+        WO_SHRSI32 | WO_SHRSI64 => c.shift_i(i, i.op == WO_SHRSI32, 7, (n.cast_unsigned() & (if i.op == WO_SHRSI32 { 31 } else { 63 })).to_u8()),
+        WO_SHRUI => c.shift_i(i, false, 5, (n.cast_unsigned() & 63).to_u8()),
+        WO_ROTLI32 | WO_ROTLI64 => {
+            let narrow = i.op == WO_ROTLI32
+            let x = c.int(i.u[0])
+            let d = if dies(i, 0) { x } else { c.take_int() }
+            let bits: u32 = if narrow { 31 } else { 63 }
+            c.a.rotate_x(!narrow, d, x, ((bits + 1 - (n.cast_unsigned() & bits)) & bits).to_u8())
+            c.done(i, d)
+        },
+        WO_ANDI => { let x = c.int(i.u[0]); c.arith_i(i, x, n >= 0, 4, n) },
+        WO_ORI => { let x = c.int(i.u[0]); c.arith_i(i, x, false, 1, n) },
+        WO_XORI => { let x = c.int(i.u[0]); c.arith_i(i, x, false, 6, n) },
+        x if x >= WO_EQI32 && x <= WO_GEUI64 => {
+            let r = c.int(i.u[0])
+            c.against(r, x < WO_EQI64, n)
+            let _ = c.truth(i, b, [CC_E, CC_NE, CC_L, CC_B, CC_GE, CC_AE][((x - WO_EQI32) % 6).to_u64()])
+        },
+        WO_CLZ32 | WO_CLZ64 => c.count(i, i.op == WO_CLZ32, 0x0FBD),
+        WO_CTZ32 | WO_CTZ64 => c.count(i, i.op == WO_CTZ32, 0x0FBC),
+        WO_POPCNT32 | WO_POPCNT64 => c.count(i, i.op == WO_POPCNT32, 0x0FB8),
+        x if x >= WO_EXT8S32 && x <= WO_WRAP => c.extend(i, x),
+        // memory
+        x if x >= WO_LD8U && x <= WO_LD128 => c.load(i, x, w >> 48),
+        x if x >= WO_LD8UF && x <= WO_LD128F => c.load(i, x - 15, c.code[at + 1]),
+        x if x >= WO_ST8 && x <= WO_ST128 => c.store(i, x, w >> 48),
+        x if x >= WO_ST8F && x <= WO_ST128F => c.store(i, x - 15, c.code[at + 1]),
+        // floating point
+        x if x >= WO_ADDF32 && x <= WO_SQRTF32 => { let _ = c.floating(i, b, x - WO_ADDF32, 0xF3) },
+        x if x >= WO_ADDF64 && x <= WO_SQRTF64 => { let _ = c.floating(i, b, x - WO_ADDF64, 0xF2) },
+        x if x >= WO_TRUNC_S32F32 && x <= WO_SAT_U64F64 => {
+            let k = (x - WO_TRUNC_S32F32) % 8
+            c.to_whole(i, k & 2 == 0, k & 1 == 0, k < 4, x >= WO_SAT_S32F32)
+        },
+        WO_F32_S32 | WO_F64_S32 => c.from_whole(i, if i.op == WO_F32_S32 { 0xF3 } else { 0xF2 }, true, true),
+        WO_F32_U32 | WO_F64_U32 => c.from_whole(i, if i.op == WO_F32_U32 { 0xF3 } else { 0xF2 }, false, true),
+        WO_F32_S64 | WO_F64_S64 => c.from_whole(i, if i.op == WO_F32_S64 { 0xF3 } else { 0xF2 }, true, false),
+        WO_F32_U64 | WO_F64_U64 => c.from_whole(i, if i.op == WO_F32_U64 { 0xF3 } else { 0xF2 }, false, false),
+        WO_F32_F64 | WO_F64_F32 => {
+            let x = c.float(i.u[0], false)
+            let d = c.take_float()
+            c.a.fzero(d - 16)
+            c.a.rr(if i.op == WO_F32_F64 { 0xF2 } else { 0xF3 }, false, 0x0F5A, d - 16, x - 16)
+            c.done(i, d)
+        },
+        // the rest
+        WO_EXT => { if i.kind == IK_PLAIN { c.direct(i) } else { c.step(i) } },
+        WO_SIMD => {
+            if c.vector(i, b) { return true }
+            c.pins = 0
+            c.settle_all()
+            c.a.imm(RDI, 1)
+            c.a.imm(RSI, WASM_SPAN.to_i64())
+            c.a.mov(RDX, RBX)
+            c.a.imm(RCX, w.to_i64())
+            c.a.imm(R8, c.code[at + 1].to_i64())
+            c.call_c(c.k.helper)
+            c.empty()
+            c.done(i, WJ_HOME)
+        },
+        _ => c.failed = true,
+    }
+    true
+}
+
+/// Calls a function of C; everything is at home, the arguments are in place.
+pub fn Wj.call_c(mut c: Wj, f: u64) {
+    c.a.mov(RBP, RSP)
+    c.a.and_i(RSP, -16)
+    c.a.imm(RAX, f.to_i64())
+    c.a.call_reg(RAX)
+    c.a.mov(RSP, RBP)
+}
+
+/// The entry of table `t` that has its address and length, in rax.
+priv fn Wj.table_at(mut c: Wj, t: u64) {
+    c.a.load64(RAX, ws(WS_TABLES))
+    c.a.load32(RAX, mem(RAX, (t * 4).to_i32()))
+    c.a.shl_i(RAX, 4)
+    c.a.add_m(RAX, ws(WS_SPANS))
+}
+
+/// See `wj_direct`.
+priv fn Wj.direct(mut c: Wj, i: WjIns) {
+    let at = i.at.to_u64()
+    let x = c.code[at + 1]
+    match i.sub {
+        0x25 | 0x26 => {
+            let k = c.int(i.u[0])
+            let v = if i.sub == 0x26 { c.int(i.u[1]) } else { c.take_int() }
+            c.table_at(x >> 32)
+            c.a.cmp_m(k, mem(RAX, 8))
+            let l = c.side()
+            c.a.jcc(CC_AE, l)
+            c.a.load64(RAX, mem(RAX, 0))
+            if i.sub == 0x26 { c.a.store64(mem_x(RAX, k, 3, 0), v) } else { c.a.load64(v, mem_x(RAX, k, 3, 0)) }
+            c.done(i, v)
+        },
+        0x3F => { let d = c.take_int(); c.a.mov(d, R13); c.a.shr_i(d, 16); c.done(i, d) },
+        _ => c.vector_place(i, (i.sub & 0xFF).to_u32(), c.code[at + 2], (x >> 16 & 0xFF).to_u8()),
+    }
+}
+
+/// `Vm.wasm_ext` does it.
+priv fn Wj.step(mut c: Wj, i: WjIns) {
+    c.settle_all()
+    let l = c.a.label()
+    let id = c.exit(XK_STEP, i.at, l, 0, 0)
+    c.go_out(id)
+    c.a.bind(l)
+    c.empty()
+    c.done(i, WJ_HOME)
+}
+
+priv fn Wj.jump_after(mut c: Wj, i: WjIns, b: u64, cc: u8) {
+    c.done(i, WJ_HOME)
+    let t = c.f.block_of(wj_target(c.code, i, 0))
+    c.jump(cc, b, t)
+}
+
+priv fn Wj.konst(mut c: Wj, i: WjIns, v: u64) { c.done(i, WJ_HOME); if i.dead & 0x80 == 0 { c.make_const(i.d, v) } }
+
+priv fn Wj.move_slot(mut c: Wj, i: WjIns) {
+    let s = i.u[0]
+    if c.known(s) is .Some(v) { c.konst(i, v); return }
+    let l = c.loc[s.to_u64()]
+    if l < 32 && c.s.wide >> l.to_u32() & 1 == 0 {
+        c.pins = c.pins | (1u32 << l.to_u32())
+        if dies(i, 0) { c.done(i, l); return }
+        let d = if i.float { c.take_float() } else { c.take_int() }
+        c.carry(d, l)
+        c.done(i, d)
+        return
+    }
+    c.settle(s)
+    let d = if i.float { c.take_float() } else { c.take_int() }
+    c.fetch(d, s, false)
+    c.done(i, d)
+}
+
+/// `k` counts from the addition on, see wasm_ops.blood.
+priv fn Wj.floating(mut c: Wj, i: WjIns, b: u64, k: u16, p: u8) -> bool {
+    let single = p == 0xF3
+    let sign: u64 = if single { 0x80000000 } else { 0x8000000000000000 }
+    match k {
+        0 => c.farith(i, p, 0x0F58),
+        1 => c.farith(i, p, 0x0F5C),
+        2 => c.farith(i, p, 0x0F59),
+        3 => c.farith(i, p, 0x0F5E),
+        4 => c.fextreme(i, p, false),
+        5 => c.fextreme(i, p, true),
+        6 => c.fcopysign(i, sign, sign - 1),
+        7 => return c.fequal(i, b, p, false),
+        8 => return c.fequal(i, b, p, true),
+        9 => return c.fless(i, b, p, CC_A),
+        10 => return c.fless(i, b, p, CC_AE),
+        11 => c.fsign(i, 0x0F54, sign - 1),
+        12 => c.fsign(i, 0x0F57, sign),
+        13 => c.funary(i, 0x66, if single { 0x0F3A0A } else { 0x0F3A0B }, 2),
+        14 => c.funary(i, 0x66, if single { 0x0F3A0A } else { 0x0F3A0B }, 1),
+        15 => c.funary(i, 0x66, if single { 0x0F3A0A } else { 0x0F3A0B }, 3),
+        16 => c.funary(i, 0x66, if single { 0x0F3A0A } else { 0x0F3A0B }, 0),
+        _ => c.funary(i, p, 0x0F51, -1),
+    }
+    false
+}
+
+priv fn Wj.table_jump(mut c: Wj, i: WjIns, b: u64) {
+    let x = c.int(i.u[0])
+    let t = c.take_int()
+    let n = i.len.to_u64() - 2
+    // the last entry is for everything beyond the table
+    c.a.imm(RAX, n.to_i64())
+    c.a.cmp(x, RAX)
+    c.a.cmov(CC_B, RAX, x)
+    c.done(i, WJ_HOME)
+    let table = c.a.label()
+    c.a.address(t, table)
+    c.a.load32_s(RAX, mem_x(t, RAX, 2, 0))
+    c.a.add(RAX, t)
+    c.a.jmp_reg(RAX)
+    let s = c.note()
+    let seen: Map<u32, u32> = Map.new()
+    while c.a.code.len() % 4 != 0 { c.a.data(0xCC) }
+    c.a.bind(table)
+    let start = c.a.code.len()
+    for k in 0..n + 1 {
+        let to = c.f.block_of(wj_target(c.code, i, k))
+        let l = seen.lookup(to) ?? NONE
+        if l == NONE {
+            l = c.a.label()
+            seen.insert(to, l)
+            if to.to_u64() > b { c.edges[to.to_u64()].push(WjEdge { label: l, state: s }) }
+            else if c.heads[to.to_u64()] == NONE { c.failed = true }
+            else { c.late.push(WjLate { kind: LK_EDGE, label: l, x: s, y: c.heads[to.to_u64()], z: c.labels[to.to_u64()], to }) }
+        }
+        c.tables.push((start + k * 4, l))
+        for _ in 0..4 { c.a.data(0) }
+    }
+    c.table_starts.push((start, n + 1))
+}
+
+// ---------------------------------------------------------------- a function
+
+/// Translates the whole function. False if that is not possible.
+@overflow(wrap)
+pub fn Wj.run(mut c: Wj) -> bool {
+    let n = c.f.blocks.len()
+    c.loc = Vec.filled(c.f.slots.to_u64() + 2, WJ_HOME)
+    c.val = Vec.filled(c.f.slots.to_u64() + 2, 0u64)
+    for _ in 0..n { c.edges.push([]); c.labels.push(0); c.heads.push(NONE) }
+    // rdi: the frame, rax: where the interpreter goes on after the call, rbx: the frame of the caller
+    c.start = c.a.label()
+    c.a.bind(c.start)
+    c.a.lea(RDX, mem(RDI, ((c.code[0] & M32) * 8).to_i32()))
+    c.a.cmp_m(RDX, ws(WS_LIMIT))
+    c.a.jcc_to(CC_A, c.k.overflow)
+    c.a.store64(mem(RDI, (c.f.frame * 8).to_i32()), RAX)
+    c.a.store64(mem(RDI, (c.f.frame * 8 + 8).to_i32()), RBX)
+    c.a.mov(RBX, RDI)
+    for s in c.f.ins_slots..c.f.frame { if slot_in(c.f.live, 0, s) { c.make_const(s, 0) } }
+    let falls = true
+    for b in 0..n {
+        if !c.arrive(b, falls) { falls = false; continue }
+        c.now = c.f.blocks[b].from.to_u64()
+        let end = c.f.blocks[b].to.to_u64()
+        falls = true
+        while falls && c.now < end {
+            c.pins = 0
+            falls = c.emit(b)
+            c.now += 1
+        }
+        if c.failed || c.a.code.len() > WJ_MOST { return false }
+    }
+    if falls { return false }
+    c.behind()
+    for (w, l) in c.words { if !c.a.is_bound(l) { return false } }
+    if !c.a.finish() { return false }
+    // distances from the start of each table
+    let k: u64 = 0
+    for (start, count) in c.table_starts {
+        for _ in 0..count {
+            let (at, l) = c.tables[k]
+            let d = c.a.labels[l.to_u64()] - start.to_u32()
+            for j in 0..4u32 { c.a.code[at + j.to_u64()] = (d >> (j * 8) & 255).to_u8() }
+            k += 1
+        }
+    }
+    for e in 0..c.exits.len() { if c.exits[e].to != NONE.to_u64() { c.exits[e].to = c.a.address_of(c.exits[e].to.to_u32()) } else { c.exits[e].to = 0 } }
+    true
+}
+
+/// What is needed less often, and the constants.
+priv fn Wj.behind(mut c: Wj) {
+    let k: u64 = 0
+    while k < c.late.len() {
+        let l = c.late[k]
+        c.a.bind(l.label)
+        match l.kind {
+            LK_EXIT => { c.a.imm(RAX, l.x.to_i64()); c.a.jmp_to(c.k.leave_all) },
+            LK_EDGE => { let _ = c.adapt(l.x, l.y, l.to.to_u64(), true); c.a.jmp(l.z) },
+            LK_ENTER => {
+                for r in 0u8..32 {
+                    let s = c.states[l.x.to_u64()].reg[r.to_u64()]
+                    if s != NONE { let wide = c.states[l.x.to_u64()].wide >> r.to_u32() & 1 != 0; c.fetch(r, s, wide) }
+                }
+                c.a.jmp(l.z)
+            },
+            _ => {
+                if l.float == 2 { c.a.fload(0, home(l.x)) } else if l.float == 1 { c.a.load64(RAX, home(l.x)) }
+                c.a.jmp(l.z)
+            },
+        }
+        k += 1
+    }
+    while c.a.code.len() % 16 != 0 { c.a.data(0xCC) }
+    for (lo, hi, l) in c.pool {
+        c.a.bind(l)
+        for j in 0..8u64 { c.a.data((lo >> (j * 8) & 255).to_u8()) }
+        for j in 0..8u64 { c.a.data((hi >> (j * 8) & 255).to_u8()) }
+    }
+}

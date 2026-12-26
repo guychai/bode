@@ -1,0 +1,648 @@
+/// WebAssembly in machine code: which values are in registers while a function is translated, and how paths that meet agree on it.
+///
+/// Every slot of the interpreter's frame has its place in memory, its home. The value may also be in a register, or be a constant
+/// that the compiler knows; then the home is `dirty`, that is out of date, until it is written there. Machine code can be left before
+/// every instruction: the exit has a list of what is still to be written home, and the interpreter goes on.
+namespace bode
+
+/// Where a slot is, if not in register 0 to 15 or floating-point register 16 to 31.
+pub const WJ_HOME: u8 = 32
+/// A constant that is not at home, and one that is.
+pub const WJ_CONST: u8 = 33
+pub const WJ_BOTH: u8 = 34
+/// The second slot of a vector whose first is in a register.
+pub const WJ_HALF: u8 = 35
+
+/// Floating-point register 0 is number 16 here. It and rax are for use within an instruction.
+pub const X0: u8 = 16
+
+// Fixed: r15 is the address of `WasmStore.state`, rbx that of the frame, r14 and r13 are address and length of the first memory.
+priv const INT_REGS: [u8; 10] = [RSI, RDI, R8, R9, R10, R11, RBP, R12, RCX, RDX]
+priv const INT_SET: u32 = 0x1FE6
+priv const FLOAT_SET: u32 = 0xFFFE0000
+
+/// What is where at one place in the code.
+pub struct WjState {
+    /// By register the slot, or NONE.
+    reg: [u32; 32] = [NONE; 32]
+    /// Registers whose slot is out of date at home, and those that hold two slots.
+    dirty: u32 = 0
+    wide: u32 = 0
+    /// Constants: slot, value, whether the home is out of date.
+    consts: Vec<(u32, u64, bool)> = []
+    /// Slots that were compared with the length of the memory: up to so many bytes after the address in the slot are inside.
+    checks: Vec<(u32, u64)> = []
+}
+
+/// A jump to block `to` that is still to be bound, from a place where things are as in state `state`.
+@derive(Copy)
+pub struct WjEdge { label: u32, state: u32 }
+
+pub const LK_EXIT: u8 = 0
+pub const LK_EDGE: u8 = 1
+/// Where the interpreter comes in: a loop, and after a call.
+pub const LK_ENTER: u8 = 2
+pub const LK_AFTER: u8 = 3
+
+/// Code that goes behind the rest. EXIT: `x` is the exit. EDGE: from state `x` to `y` of block `to`, whose code is `z`. ENTER: state `x`, code `z`, word `y`.
+/// AFTER: slot `x` holds the result, `z` as before, `y` the word; `float`: the kind of the result, 0 for none.
+@derive(Copy)
+pub struct WjLate { kind: u8, label: u32, x: u32, y: u32, z: u32, to: u32 = 0, float: u8 = 0 }
+
+/// The compiler at work on a function.
+pub struct Wj {
+    a: Asm
+    f: WjFlow
+    code: Vec<u64>
+    /// Address of the code of the interpreter.
+    base: u64 = 0
+    k: WjKnown
+    /// By slot WJ_*, or the register; the value if it is a constant.
+    loc: Vec<u8> = []
+    val: Vec<u64> = []
+    s: WjState = WjState {}
+    /// Registers that the instruction uses.
+    pins: u32 = 0
+    /// Changes whenever something is written to a register or home.
+    version: u32 = 0
+    states: Vec<WjState> = []
+    edges: Vec<Vec<WjEdge>> = []
+    /// Of loops that were begun: label and state.
+    labels: Vec<u32> = []
+    heads: Vec<u32> = []
+    late: Vec<WjLate> = []
+    exits: Vec<WjExit> = []
+    homes: Vec<u64> = []
+    /// The last list of homes, and at which version it was made.
+    list_from: u32 = 0
+    list_count: u32 = 0
+    list_version: u32 = NONE
+    /// The last exit, and its version.
+    exit_label: u32 = 0
+    exit_version: u32 = NONE
+    exit_word: u32 = NONE
+    /// Constants that lie behind the code: two words each, and the label.
+    pool: Vec<(u64, u64, u32)> = []
+    /// Distances in tables for jumps: position, label.
+    tables: Vec<(u64, u32)> = []
+    /// Where each table starts, and its length.
+    table_starts: Vec<(u64, u64)> = []
+    /// Words of the interpreter's code that get an address: (word, label).
+    words: Vec<(u32, u32)> = []
+    /// Labels of handlers for exceptions: (block, label).
+    catches: Vec<(u32, u32)> = []
+    start: u32 = 0
+    now: u64 = 0
+    failed: bool = false
+}
+
+@inline
+pub fn home(s: u32) -> Mem { mem(RBX, (s * 8).to_i32()) }
+@inline(always)
+pub fn is_int(r: u8) -> bool { r < 16 }
+
+// ---------------------------------------------------------------- moving values
+
+/// `d = s`, in any of the registers. Leaves the flags alone.
+pub fn Wj.carry(mut c: Wj, d: u8, s: u8) {
+    if d == s { return }
+    if d < 16 { if s < 16 { c.a.mov(d, s) } else { c.a.fbits(d, s - 16) } }
+    else if s < 16 { c.a.from_bits(d - 16, s) }
+    else { c.a.fmov(d - 16, s - 16) }
+}
+pub fn Wj.fetch(mut c: Wj, r: u8, s: u32, wide: bool) {
+    if r < 16 { c.a.load64(r, home(s)) } else if wide { c.a.load128(r - 16, home(s)) } else { c.a.fload(r - 16, home(s)) }
+}
+pub fn Wj.put_home(mut c: Wj, s: u32, r: u8, wide: bool) {
+    if r < 16 { c.a.store64(home(s), r) } else if wide { c.a.store128(home(s), r - 16) } else { c.a.fstore(home(s), r - 16) }
+}
+/// Writes a constant home. Uses rax.
+pub fn Wj.put_const(mut c: Wj, s: u32, v: u64) {
+    let x = v.to_i64()
+    if x >= -2147483648 && x <= 2147483647 { c.a.store64_i(home(s), x.to_i32()) } else { c.a.imm(RAX, x); c.a.store64(home(s), RAX) }
+}
+/// A constant into any register.
+pub fn Wj.set_const(mut c: Wj, r: u8, v: u64) {
+    if r < 16 { c.a.imm(r, v.to_i64()) } else if v == 0 { c.a.fzero(r - 16) } else { let l = c.pooled(v, 0); c.a.fload_l(r - 16, l) }
+}
+
+/// The label of 16 bytes behind the code.
+pub fn Wj.pooled(mut c: Wj, lo: u64, hi: u64) -> u32 {
+    for (x, y, l) in c.pool { if x == lo && y == hi { return l } }
+    let l = c.a.label()
+    c.pool.push((lo, hi, l))
+    l
+}
+
+// ---------------------------------------------------------------- registers
+
+/// The slot of register `r` is not there any more.
+@inline
+pub fn Wj.free(mut c: Wj, r: u8) {
+    let s = c.s.reg[r.to_u64()]
+    if s == NONE { return }
+    c.loc[s.to_u64()] = WJ_HOME
+    let bit = 1u32 << r.to_u32()
+    if c.s.wide & bit != 0 { c.loc[s.to_u64() + 1] = WJ_HOME }
+    c.s.reg[r.to_u64()] = NONE
+    c.s.dirty = c.s.dirty & ~bit
+    c.s.wide = c.s.wide & ~bit
+    c.version += 1
+}
+
+/// Writes a register home if that is out of date.
+pub fn Wj.save(mut c: Wj, r: u8) {
+    let bit = 1u32 << r.to_u32()
+    if c.s.dirty & bit == 0 { return }
+    let s = c.s.reg[r.to_u64()]
+    c.put_home(s, r, c.s.wide & bit != 0)
+    c.s.dirty = c.s.dirty & ~bit
+    c.version += 1
+}
+
+/// The register, not pinned, whose value is needed last.
+priv fn Wj.victim(mut c: Wj, set: u32) -> u8 {
+    let left = set & ~c.pins
+    let seen: u32 = 0
+    let k = c.now + 1
+    let end = std.num.min(c.now + 40, c.f.ins.len())
+    while k < end && left & (left - 1) != 0 {
+        let i = c.f.ins[k]
+        for j in 0..i.n {
+            let l = c.loc[i.u[j.to_u64()].to_u64()]
+            if l < 32 { let bit = 1u32 << l.to_u32(); if left & bit != 0 && left != bit { left = left & ~bit } }
+        }
+        if i.kind != IK_PLAIN && i.kind != IK_JUMP && i.kind != IK_LOOP { break }
+        k += 1
+    }
+    // rather one that need not be written
+    if left & ~c.s.dirty != 0 { left = left & ~c.s.dirty }
+    let r: u8 = 0
+    while left >> r.to_u32() & 1 == 0 { r += 1 }
+    r
+}
+
+/// An integer register for use within the instruction, or for its result.
+pub fn Wj.take_int(mut c: Wj) -> u8 {
+    for r in INT_REGS {
+        if c.s.reg[r.to_u64()] == NONE && c.pins >> r.to_u32() & 1 == 0 { c.pins = c.pins | (1u32 << r.to_u32()); return r }
+    }
+    let r = c.victim(INT_SET)
+    c.save(r)
+    c.free(r)
+    c.pins = c.pins | (1u32 << r.to_u32())
+    r
+}
+pub fn Wj.take_float(mut c: Wj) -> u8 {
+    for r in 17u8..32 {
+        if c.s.reg[r.to_u64()] == NONE && c.pins >> r.to_u32() & 1 == 0 { c.pins = c.pins | (1u32 << r.to_u32()); return r }
+    }
+    let r = c.victim(FLOAT_SET)
+    c.save(r)
+    c.free(r)
+    c.pins = c.pins | (1u32 << r.to_u32())
+    r
+}
+/// Empties a certain register, and pins it.
+pub fn Wj.claim(mut c: Wj, r: u8) {
+    let bit = 1u32 << r.to_u32()
+    let s = c.s.reg[r.to_u64()]
+    c.pins = c.pins | bit
+    if s == NONE { return }
+    // to another one if there is a free one
+    for q in INT_REGS {
+        if c.s.reg[q.to_u64()] != NONE || c.pins >> q.to_u32() & 1 != 0 { continue }
+        let dirty = c.s.dirty & bit != 0
+        c.a.mov(q, r)
+        c.free(r)
+        c.hold(q, s, dirty, false)
+        return
+    }
+    c.save(r)
+    c.free(r)
+}
+
+/// From now on register `r` holds slot `s`.
+pub fn Wj.hold(mut c: Wj, r: u8, s: u32, dirty: bool, wide: bool) {
+    let bit = 1u32 << r.to_u32()
+    c.s.reg[r.to_u64()] = s
+    c.loc[s.to_u64()] = r
+    if dirty { c.s.dirty = c.s.dirty | bit } else { c.s.dirty = c.s.dirty & ~bit }
+    if wide { c.s.wide = c.s.wide | bit; c.loc[s.to_u64() + 1] = WJ_HALF } else { c.s.wide = c.s.wide & ~bit }
+    c.version += 1
+}
+
+/// Slot `s` gets a new value, or is not needed: what was known of it is over.
+pub fn Wj.forget(mut c: Wj, s: u32) {
+    let l = c.loc[s.to_u64()]
+    if l < 32 { c.free(l) }
+    else if l == WJ_CONST || l == WJ_BOTH { c.loc[s.to_u64()] = WJ_HOME; c.version += 1 }
+    else if l == WJ_HALF && s > 0 { let q = c.loc[s.to_u64() - 1]; if q < 32 { c.free(q) } else { c.loc[s.to_u64()] = WJ_HOME } }
+}
+/// Its value changes: what was compared does not hold any more.
+pub fn Wj.unchecked(mut c: Wj, s: u32) {
+    let k: u64 = 0
+    while k < c.s.checks.len() { if c.s.checks[k].0 == s { let _ = try c.s.checks.swap_remove(k) } else { k += 1 } }
+}
+
+/// The slot in an integer register, pinned.
+pub fn Wj.int(mut c: Wj, s: u32) -> u8 {
+    let l = c.loc[s.to_u64()]
+    if l < 16 { c.pins = c.pins | (1u32 << l.to_u32()); return l }
+    // while it moves, the register it comes from must stay
+    if l < 32 { c.pins = c.pins | (1u32 << l.to_u32()) }
+    let r = c.take_int()
+    if l < 32 {
+        let dirty = c.s.dirty >> l.to_u32() & 1 != 0
+        c.carry(r, l)
+        c.free(l)
+        c.pins = c.pins & ~(1u32 << l.to_u32())
+        c.hold(r, s, dirty, false)
+    } else if l == WJ_CONST || l == WJ_BOTH { c.set_const(r, c.val[s.to_u64()]); c.hold(r, s, l == WJ_CONST, false) }
+    else { c.a.load64(r, home(s)); c.hold(r, s, false, false) }
+    r
+}
+/// The slot in a floating-point register, pinned; `wide` for a vector.
+pub fn Wj.float(mut c: Wj, s: u32, wide: bool) -> u8 {
+    let l = c.loc[s.to_u64()]
+    if l >= 16 && l < 32 && (c.s.wide >> l.to_u32() & 1 != 0) == wide { c.pins = c.pins | (1u32 << l.to_u32()); return l }
+    if wide {
+        // halves that were written one by one are joined at home
+        c.settle(s)
+        c.settle(s + 1)
+        c.forget(s)
+        c.forget(s + 1)
+        let r = c.take_float()
+        c.fetch(r, s, true)
+        c.hold(r, s, false, true)
+        return r
+    }
+    if l < 32 { c.pins = c.pins | (1u32 << l.to_u32()) }
+    let r = c.take_float()
+    if l < 32 {
+        let dirty = c.s.dirty >> l.to_u32() & 1 != 0
+        c.carry(r, l)
+        c.free(l)
+        c.pins = c.pins & ~(1u32 << l.to_u32())
+        c.hold(r, s, dirty, false)
+    } else if l == WJ_CONST || l == WJ_BOTH { c.set_const(r, c.val[s.to_u64()]); c.hold(r, s, l == WJ_CONST, false) }
+    else { c.fetch(r, s, false); c.hold(r, s, false, false) }
+    r
+}
+/// The slot in whatever register it is or suits it.
+pub fn Wj.any(mut c: Wj, s: u32, float: bool) -> u8 {
+    let l = c.loc[s.to_u64()]
+    if l < 32 && c.s.wide >> l.to_u32() & 1 == 0 { c.pins = c.pins | (1u32 << l.to_u32()); return l }
+    if float { c.float(s, false) } else { c.int(s) }
+}
+/// The constant that the slot is known to be.
+@inline
+pub fn Wj.known(c: Wj, s: u32) -> Option<u64> { let l = c.loc[s.to_u64()]; if l == WJ_CONST || l == WJ_BOTH { .Some(c.val[s.to_u64()]) } else { .None } }
+
+/// Brings the home of a slot up to date.
+pub fn Wj.settle(mut c: Wj, s: u32) {
+    let l = c.loc[s.to_u64()]
+    if l < 32 { c.save(l) }
+    else if l == WJ_CONST { c.put_const(s, c.val[s.to_u64()]); c.loc[s.to_u64()] = WJ_BOTH; c.version += 1 }
+    else if l == WJ_HALF && s > 0 { let q = c.loc[s.to_u64() - 1]; if q < 32 { c.save(q) } }
+}
+/// Brings all homes up to date.
+pub fn Wj.settle_all(mut c: Wj) {
+    let d = c.s.dirty
+    let r: u8 = 0
+    while d != 0 { if d & 1 != 0 { c.save(r) }; d = d >> 1; r += 1 }
+    c.tidy_consts()
+    for k in 0..c.s.consts.len() { let s = c.s.consts[k].0; if c.loc[s.to_u64()] == WJ_CONST { c.settle(s) } }
+}
+/// Nothing is in a register from here on.
+pub fn Wj.empty(mut c: Wj) { for r in 0u8..32 { c.free(r) } }
+
+/// `s.consts` only lists slots that may be constants; this leaves those that are.
+pub fn Wj.tidy_consts(mut c: Wj) {
+    let k: u64 = 0
+    let n: u64 = 0
+    while k < c.s.consts.len() {
+        let s = c.s.consts[k].0
+        let l = c.loc[s.to_u64()]
+        if l == WJ_CONST || l == WJ_BOTH {
+            let twice = false
+            for j in 0..n { if c.s.consts[j].0 == s { twice = true } }
+            if !twice { c.s.consts[n] = (s, c.val[s.to_u64()], l == WJ_CONST); n += 1 }
+        }
+        k += 1
+    }
+    c.s.consts.truncate(n)
+}
+
+/// Slot `d` is the constant `v` now.
+pub fn Wj.make_const(mut c: Wj, d: u32, v: u64) {
+    c.forget(d)
+    c.unchecked(d)
+    c.loc[d.to_u64()] = WJ_CONST
+    c.val[d.to_u64()] = v
+    c.s.consts.push((d, v, true))
+    if c.s.consts.len() > 64 { c.tidy_consts() }
+    c.version += 1
+}
+
+/// Ends an instruction: operands that are not needed any more are dropped, and register `r` holds its result.
+pub fn Wj.done(mut c: Wj, i: WjIns, r: u8) {
+    for j in 0..i.n { if i.dead >> j & 1 != 0 { c.drop_slot(i.u[j.to_u64()], i.wide >> j & 1 != 0) } }
+    c.pins = 0
+    if i.d == NONE { return }
+    let wide = i.wide & 0x80 != 0
+    c.forget(i.d)
+    c.unchecked(i.d)
+    if wide { c.forget(i.d + 1); c.unchecked(i.d + 1) }
+    if i.dead & 0x80 != 0 { return }
+    if r < 32 { c.hold(r, i.d, true, wide) }
+}
+priv fn Wj.drop_slot(mut c: Wj, s: u32, wide: bool) { c.forget(s); if wide { c.forget(s + 1) } }
+
+/// Whether operand `k` is not needed after the instruction, so that its register may get the result.
+@inline
+pub fn dies(i: WjIns, k: u8) -> bool { i.dead >> k & 1 != 0 }
+
+/// A register for the result: that of operand `k`, in `r`, if it is not needed any more, or another one with a copy of it.
+pub fn Wj.result_like(mut c: Wj, i: WjIns, k: u8, r: u8) -> u8 {
+    if dies(i, k) { return r }
+    let d = if r < 16 { c.take_int() } else { c.take_float() }
+    c.carry(d, r)
+    d
+}
+
+// ---------------------------------------------------------------- where paths meet
+
+/// Notes the present state; its number.
+pub fn Wj.note(mut c: Wj) -> u32 {
+    c.tidy_consts()
+    c.states.push(WjState { reg: c.s.reg, dirty: c.s.dirty, wide: c.s.wide, consts: c.s.consts.clone(), checks: c.s.checks.clone() })
+    (c.states.len() - 1).to_u32()
+}
+
+/// Goes on as in state `x`, at the start of block `b`: only what is needed there.
+priv fn Wj.resume(mut c: Wj, x: WjState, b: u64) {
+    c.empty()
+    for (s, _, _) in c.s.consts { let l = c.loc[s.to_u64()]; if l == WJ_CONST || l == WJ_BOTH { c.loc[s.to_u64()] = WJ_HOME } }
+    c.s.consts.clear()
+    for r in 0u8..32 {
+        let s = x.reg[r.to_u64()]
+        if s != NONE && c.needed(b, s, x.wide >> r.to_u32() & 1 != 0) { c.hold(r, s, x.dirty >> r.to_u32() & 1 != 0, x.wide >> r.to_u32() & 1 != 0) }
+    }
+    for (s, v, dirty) in x.consts {
+        if !c.needed(b, s, false) { continue }
+        c.loc[s.to_u64()] = if dirty { WJ_CONST } else { WJ_BOTH }
+        c.val[s.to_u64()] = v
+        c.s.consts.push((s, v, dirty))
+    }
+    c.s.checks = x.checks.clone()
+    c.version += 1
+}
+@inline
+priv fn Wj.needed(c: Wj, b: u64, s: u32, wide: bool) -> bool { slot_in(c.f.live, b * c.f.words, s) || wide && slot_in(c.f.live, b * c.f.words, s + 1) }
+
+priv fn WjState.reg_of(x: WjState, s: u32) -> u8 { for r in 0u8..32 { if x.reg[r.to_u64()] == s { return r } }; WJ_HOME }
+/// Not one that holds it as a part of something else, or with something else.
+priv fn WjState.reg_like(x: WjState, s: u32, wide: bool) -> u8 { let r = x.reg_of(s); if r < 32 && (x.wide >> r.to_u32() & 1 != 0) != wide { WJ_HOME } else { r } }
+/// 0 no constant, 1 not at home, 2 also at home.
+priv fn WjState.const_of(x: WjState, s: u32) -> (u8, u64) { for (t, v, dirty) in x.consts { if t == s { return (if dirty { 1 } else { 2 }, v) } }; (0, 0) }
+
+/// Makes state `x` into state `y` at the start of block `b`; without `emit` it only says whether there is something to do.
+/// The compiler's own state does not change. Uses rax and floating-point register 0.
+pub fn Wj.adapt(mut c: Wj, x: u32, y: u32, b: u64, emit: bool) -> bool {
+    let from = std.mem.replace(mut c.states[x.to_u64()], WjState {})
+    let to = if x == y { WjState {} } else { std.mem.replace(mut c.states[y.to_u64()], WjState {}) }
+    let r = if x == y { false } else { c.adapt_to(from, to, b, emit) }
+    if x != y { c.states[y.to_u64()] = to }
+    c.states[x.to_u64()] = from
+    r
+}
+priv fn Wj.adapt_to(mut c: Wj, x: WjState, y: WjState, b: u64, emit: bool) -> bool {
+    let some = false
+    // homes first, while all registers have their values
+    for r in 0u8..32 {
+        let s = x.reg[r.to_u64()]
+        if s == NONE || x.dirty >> r.to_u32() & 1 == 0 { continue }
+        let wide = x.wide >> r.to_u32() & 1 != 0
+        if !c.needed(b, s, wide) { continue }
+        let q = y.reg_of(s)
+        if q < 32 && y.dirty >> q.to_u32() & 1 != 0 && (y.wide >> q.to_u32() & 1 != 0) == wide || y.const_of(s).0 == 1 { continue }
+        if !emit { return true }
+        some = true
+        c.put_home(s, r, wide)
+    }
+    for (s, v, dirty) in x.consts {
+        if !dirty || !c.needed(b, s, false) { continue }
+        let q = y.reg_of(s)
+        if q < 32 && y.dirty >> q.to_u32() & 1 != 0 || y.const_of(s).0 == 1 { continue }
+        if !emit { return true }
+        some = true
+        c.put_const(s, v)
+    }
+    // registers to registers, all at once
+    let moves: Vec<(u8, u8)> = []
+    for r in 0u8..32 {
+        let s = y.reg[r.to_u64()]
+        if s == NONE { continue }
+        let q = x.reg_like(s, y.wide >> r.to_u32() & 1 != 0)
+        if q == r { continue }
+        if !emit { return true }
+        some = true
+        if q < 32 { moves.push((r, q)) }
+    }
+    while moves.len() > 0 {
+        let did = false
+        let k: u64 = 0
+        while k < moves.len() {
+            let (d, s) = moves[k]
+            let busy = false
+            for (_, t) in moves { if t == d { busy = true } }
+            if busy { k += 1; continue }
+            c.carry(d, s)
+            let _ = try moves.swap_remove(k)
+            did = true
+        }
+        if !did {
+            let s = moves[0].1
+            let t: u8 = if s < 16 { RAX } else { X0 }
+            c.carry(t, s)
+            for j in 0..moves.len() { if moves[j].1 == s { moves[j] = (moves[j].0, t) } }
+        }
+    }
+    for r in 0u8..32 {
+        let s = y.reg[r.to_u64()]
+        if s == NONE || x.reg_like(s, y.wide >> r.to_u32() & 1 != 0) < 32 { continue }
+        let (k, v) = x.const_of(s)
+        if k != 0 { c.set_const(r, v) } else { c.fetch(r, s, y.wide >> r.to_u32() & 1 != 0) }
+    }
+    some
+}
+
+/// What is read soon from instruction `k` on, in the order in which it is read, before anything that leaves no registers. Slots, and whether as
+/// floating-point numbers, or vectors.
+priv fn Wj.wants(c: Wj, from: u64, end: u64) -> Vec<(u32, bool, bool)> {
+    let out: Vec<(u32, bool, bool)> = []
+    let over: u32 = 0
+    let k = from
+    while k < end && k < from + 300 && out.len() < 28 {
+        let i = c.f.ins[k]
+        for j in 0..i.n {
+            let s = i.u[j.to_u64()]
+            let had = false
+            for (t, _, _) in out { if t == s { had = true } }
+            if had { continue }
+            let cl = wj_class(i, j)
+            let float = if s < c.f.frame { slot_in(c.f.local_floats, 0, s) } else if cl == 0 { i.float && i.d != NONE } else { cl == 2 }
+            out.push((s, float, i.wide >> j & 1 != 0))
+        }
+        if i.kind == IK_JUMP { over = std.num.max(over, wj_target(c.code, i, 0)) }
+        else if i.kind == IK_CALL || i.kind == IK_STEP || i.kind == IK_HELP || i.kind == IK_OUT || i.kind == IK_RET || i.kind == IK_TAIL {
+            // one that a jump before it goes round does not count
+            if over <= i.at { break }
+        }
+        k += 1
+    }
+    out
+}
+
+/// Begins block `b`: decides what is where, and lets the paths that lead to it make it so. False if none does.
+pub fn Wj.arrive(mut c: Wj, b: u64, falls: bool) -> bool {
+    let edges = std.mem.replace(mut c.edges[b], [])
+    if c.f.blocks[b].caught {
+        // the interpreter found the handler; everything is at home
+        let l = c.a.label()
+        c.states.push(WjState {})
+        edges.push(WjEdge { label: l, state: (c.states.len() - 1).to_u32() })
+        c.catches.push((b.to_u32(), l))
+    }
+    let looped = c.f.blocks[b].looped
+    // a loop that nothing jumps back to still is where the interpreter may come in
+    let head = c.f.ins[c.f.blocks[b].from.to_u64()].kind == IK_LOOP
+    if edges.len() == 0 && !falls { return false }
+    if !head && edges.len() + (if falls { 1 } else { 0 }) == 1 {
+        if edges.len() == 1 {
+            let e = edges[0]
+            c.a.bind(e.label)
+            // (a table for jumps shares one state among all its targets)
+            let x = c.states[e.state.to_u64()]
+            c.resume(x, b)
+        } else {
+            let e = c.note()
+            let x = std.mem.replace(mut c.states[e.to_u64()], WjState {})
+            c.resume(x, b)
+        }
+        return true
+    }
+    let mine = if falls { c.note() } else { NONE }
+    let all: Vec<u32> = []
+    for e in edges { if !all.contains(e.state) { all.push(e.state) } }
+    if falls { all.push(mine) }
+    let y = if head { c.choose_loop(b, all, looped) } else { c.choose(b, all) }
+    c.states.push(y)
+    let n = (c.states.len() - 1).to_u32()
+    if falls { let _ = c.adapt(mine, n, b, true) }
+    let start = c.a.label()
+    c.a.bind(start)
+    for e in edges {
+        if c.adapt(e.state, n, b, false) { c.late.push(WjLate { kind: LK_EDGE, label: e.label, x: e.state, y: n, z: start, to: b.to_u32() }) } else { c.a.bind(e.label) }
+    }
+    c.labels[b] = start
+    c.heads[b] = n
+    let x = std.mem.replace(mut c.states[n.to_u64()], WjState {})
+    c.resume(x, b)
+    c.states[n.to_u64()] = x
+    c.s.checks.clear()
+    true
+}
+
+/// The state for a block that several paths lead to, all known.
+priv fn Wj.choose(mut c: Wj, b: u64, all: Vec<u32>) -> WjState {
+    let y = WjState {}
+    let from = c.f.blocks[b].from.to_u64()
+    let wants = c.wants(from, c.f.ins.len())
+    let first = all[0].to_u64()
+    for r in 0u8..32 {
+        let s = c.states[first].reg[r.to_u64()]
+        let bit = 1u32 << r.to_u32()
+        let wide = c.states[first].wide & bit != 0
+        if s == NONE || !c.needed(b, s, wide) { continue }
+        let have: u64 = 0
+        let dirty = false
+        let fits = true
+        for x in all {
+            let q = c.states[x.to_u64()].reg_of(s)
+            if q < 32 {
+                have += 1
+                if c.states[x.to_u64()].dirty >> q.to_u32() & 1 != 0 { dirty = true }
+                if (c.states[x.to_u64()].wide >> q.to_u32() & 1 != 0) != wide { fits = false }
+            } else if c.states[x.to_u64()].const_of(s).0 == 1 { dirty = true; have += 1 }
+        }
+        let soon = false
+        for (t, _, _) in wants { if t == s { soon = true } }
+        if !fits || have < all.len() && !soon { continue }
+        y.reg[r.to_u64()] = s
+        if dirty { y.dirty = y.dirty | bit }
+        if wide { y.wide = y.wide | bit }
+    }
+    c.common_consts(b, all, mut y)
+    y
+}
+
+/// Constants that are the same on all paths.
+priv fn Wj.common_consts(c: Wj, b: u64, all: Vec<u32>, mut y: WjState) {
+    for (s, v, d) in c.states[all[0].to_u64()].consts {
+        if !c.needed(b, s, false) || y.reg_of(s) < 32 { continue }
+        let same = true
+        let dirty = d
+        for x in all {
+            let (k, w) = c.states[x.to_u64()].const_of(s)
+            if k == 0 || w != v { same = false } else if k == 1 { dirty = true }
+        }
+        if same { y.consts.push((s, v, dirty)) }
+    }
+}
+
+/// The state at the head of a loop, before its body is known: what it reads first is in registers.
+priv fn Wj.choose_loop(mut c: Wj, b: u64, all: Vec<u32>, looped: bool) -> WjState {
+    let y = WjState {}
+    let from = c.f.blocks[b].from.to_u64()
+    let end = if looped { c.f.blocks[c.f.blocks[b].last.to_u64()].to.to_u64() } else { c.f.blocks[b].to.to_u64() }
+    let written: Vec<u64> = Vec.filled(c.f.words, 0u64)
+    for k in from..end {
+        let i = c.f.ins[k]
+        if i.d != NONE { slot_put(mut written, 0, i.d); if i.wide & 0x80 != 0 { slot_put(mut written, 0, i.d + 1) } }
+        for s in i.db..i.db + i.dn { slot_put(mut written, 0, s) }
+    }
+    c.common_consts(b, all, mut y)
+    let keep: Vec<(u32, u64, bool)> = []
+    for (s, v, d) in y.consts { if !slot_in(written, 0, s) { keep.push((s, v, d)) } }
+    y.consts = keep
+    let ints: u32 = 0
+    let floats: u32 = 0
+    for (s, float, wide) in c.wants(from, end) {
+        if !c.needed(b, s, wide) || y.const_of(s).0 != 0 { continue }
+        // slots of a vector under another name
+        let clash = y.reg_of(s) < 32
+        if wide && y.reg_of(s + 1) < 32 { clash = true }
+        if s > 0 { let q = y.reg_of(s - 1); if q < 32 && y.wide >> q.to_u32() & 1 != 0 { clash = true } }
+        if clash { continue }
+        if float { if floats >= 12 { continue } } else if ints >= 8 { continue }
+        let r = WJ_HOME
+        for x in all {
+            let q = c.states[x.to_u64()].reg_of(s)
+            if q < 32 && (q >= 16) == float && y.reg[q.to_u64()] == NONE { r = q; break }
+        }
+        if r == WJ_HOME {
+            if float { for q in 17u8..32 { if y.reg[q.to_u64()] == NONE { r = q; break } } }
+            else { for q in INT_REGS { if y.reg[q.to_u64()] == NONE { r = q; break } } }
+        }
+        if r == WJ_HOME { continue }
+        if float { floats += 1 } else { ints += 1 }
+        let bit = 1u32 << r.to_u32()
+        y.reg[r.to_u64()] = s
+        if wide { y.wide = y.wide | bit }
+        // what the loop writes is out of date at home when it comes round
+        if slot_in(written, 0, s) || wide && slot_in(written, 0, s + 1) { y.dirty = y.dirty | bit }
+    }
+    y
+}
