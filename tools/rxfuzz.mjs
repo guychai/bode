@@ -114,6 +114,7 @@ if (process.argv[2] === '--run') {
   const [seed, only] = process.argv[3].split(':').map(Number);
   const cases = batch(seed);
   run(only === undefined || Number.isNaN(only) ? cases : [cases[only]]);
+  await new Promise((written) => process.stdout.write('', written)); // or Node loses the end of a long line
   process.exit(0);
 }
 
