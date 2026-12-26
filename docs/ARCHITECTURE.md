@@ -26,6 +26,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | Mark-sweep collector |
+| `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `shape.blood` | Object shapes and inline caches |
 | `fuse.blood` | Fused instructions |
@@ -55,9 +56,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings and never
-  freed, and they are usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
-  first, so each constant equals its id. Use `vm.intern_str("x")` for others.
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings,
+  usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
+  first, so each constant equals its id. Use `vm.intern_str("x")` for other names that Blood code knows: those are never freed. Atoms made with
+  `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
 - `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
@@ -180,6 +182,25 @@ Mark-sweep runs only at safepoints (calls, backward jumps, closure creation) onc
 global lexicals, jobs, templates, generator saves and `vm.handles`. **A native that holds a
 fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
 handles after the native returns.
+
+### Code and names
+
+Most collections free objects and strings only. When much has been compiled (8 MB, or half of what there is) or many names and symbols are new (20,000,
+or half), the next one is *tidy* (`tidy.blood`): it also frees compiled code with all that belongs to it (functions, inline caches, side tables,
+positions, source), atoms, symbols, programs of RegExps and records of modules.
+
+- Code goes by whole scripts. A script lives while there is a closure, frame, suspended generator, unread stack trace, `vm.Script` or module of it, or a
+  living script that it compiled. While a debugger, profile or coverage is on, code stays, because they know it by number.
+- Nothing moves. Free places are used again (`tidy.spare`), so **numbers of scripts, functions, atoms, symbols, inline caches and programs come back with
+  another meaning.** A table that has such numbers must keep what they stand for alive, or forget the dead ones in the sweep.
+  Machine code that contains the number of another function notes it in `vm.jit.known`; when one of those dies, all machine code is dropped.
+- Add scripts and symbols with `add_script` and `add_sym`, never with `push`, or places are not used again.
+- Blood code may keep an atom, symbol or function in a local variable while it runs JavaScript: a tidy collection takes everything on the native stack
+  for such numbers. **What is in a `Vec` is not seen.** Lists from `own_property_keys` are put on `vm.handles` for that reason; other lists that live
+  across a call into JavaScript have to go there too.
+
+`BODE_GC=always` makes every collection tidy, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+then shows soon: run the test suites with it after changes here.
 
 ## Generators, async functions and promises
 

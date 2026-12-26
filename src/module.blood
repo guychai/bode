@@ -69,6 +69,8 @@ pub struct ModState {
     cells: Vec<ImportCell>
     /// Referrer key per script, for import() in scripts, eval code and dynamic functions.
     referrers: Map<u32, str>
+    /// By referrer key: an object with what the program gave for import() there (lib/internal/vm.js). It lives as long as code with that key.
+    callbacks: Map<str, u32>
     /// Referrer of code started without a running script (the entry script's path).
     base: str
     order: u64
@@ -77,13 +79,14 @@ pub struct ModState {
 }
 
 pub fn ModState.new() -> ModState {
-    ModState { recs: [], map: Map.new(), by_script: Map.new(), cells: [], referrers: Map.new(), base: "", order: 0, ns_pending: [] }
+    ModState { recs: [], map: Map.new(), by_script: Map.new(), cells: [], referrers: Map.new(), callbacks: Map.new(), base: "", order: 0, ns_pending: [] }
 }
 
 /// Marks what a module refers to, with its owner and those of the modules it imports.
 priv fn Vm.mod_trace(mut vm: Vm, i: u64, mut work: Vec<Value>) {
     vm.mods.recs[i].traced = true
     let m = vm.mods.recs[i]
+    if vm.tidy.on && m.code.body != NONE { vm.keep_proto(m.code.body); vm.keep_proto(m.code.init) }
     work.push(m.error)
     work.push(m.source)
     work.push(m.synth_eval)
@@ -111,10 +114,16 @@ pub fn Vm.mod_mark_owned(mut vm: Vm, mut work: Vec<Value>) {
         if found { vm.mod_trace(i, mut work) }
     }
 }
-/// Empties the records of modules that were not reached. Their ids are not used again.
+/// Empties the records of modules that were not reached.
 pub fn Vm.mod_sweep(mut vm: Vm) {
     for i in 0..vm.mods.recs.len() {
         if vm.mods.recs[i].traced || vm.mods.recs[i].dead { continue }
+        vm.tidy.lost_module = true
+        let body = vm.mods.recs[i].code.body
+        if body != NONE { let _ = vm.mods.by_script.remove(vm.protos[body.to_u64()].script) }
+        let (first, cells) = (NONE, 0u32)
+        for m in vm.mods.recs[i].code.imports { if m.name != NONE { if cells == 0 { first = m.target }; cells += 1 } }
+        if cells > 0 { vm.free_cells(first, cells) }
         vm.mods.recs[i] = ModuleRec {
             key: "", code: ModuleCode { requests: [], imports: [], exports: [], stars: [], env_size: 0, tdz: [], body: NONE, init: NONE, has_tla: false, awaits: [] },
             loaded: [], env: NONE, realm: 0, synth_eval: .Undef, status: MS_UNLINKED, has_error: false, error: .Undef,
@@ -150,11 +159,14 @@ priv fn Vm.referrer_of(vm: Vm, script: u32) -> str {
 priv fn Vm.add_module(mut vm: Vm, key: str, move code: ModuleCode, env: u32, synth_eval: Value) -> u32 {
     let loaded: Vec<u32> = []
     for _ in 0..code.requests.len() { loaded.push(NONE) }
-    vm.mods.recs.push(ModuleRec {
+    let rec = ModuleRec {
         key: key.clone(), code, loaded, env, realm: vm.realm, synth_eval, status: MS_UNLINKED, has_error: false, error: .Undef,
         dfs_index: 0, dfs_anc: 0, cycle_root: NONE, async_order: 0, pending: 0, async_parents: [],
         top_promise: NONE, ns: NONE, ns_env: NONE, defer_ns: NONE, source: .Undef, defer_env: NONE, meta: NONE, owner: NONE, traced: false, dead: false,
-    })
+    }
+    vm.allocs += 8
+    if vm.tidy.spare.modules.try_pop() is .Some(i) { vm.mods.recs[i.to_u64()] = rec; return i }
+    vm.mods.recs.push(rec)
     (vm.mods.recs.len() - 1).to_u32()
 }
 
@@ -168,8 +180,7 @@ pub fn Vm.new_source_module(mut vm: Vm, key: str, move src: Vec<u8>) -> u32 need
             fail SyntaxError { pos: e.pos, msg: if vm.node.on { e.msg.clone() } else { "${e.msg} ($key:$line:$col)" } }
         },
     }
-    let script = vm.scripts.len().to_u32()
-    vm.scripts.push(Script { src: move src, name: key.clone() })
+    let script = vm.add_script(Script { src: move src, name: key.clone() })
     let code = compile_module(mut vm, move ast, script)?
     let env = vm.new_env(code.env_size, NONE)
     for s in code.tdz { vm.env_set(env, s, .Empty) }
@@ -927,7 +938,9 @@ priv fn Vm.import_attributes(mut vm: Vm, options: Value) -> Vec<u32> needs { Io 
             }
             for v in vals {
                 let .Str(vs) = v else { fail vm.throw_type("Import attribute values must be strings") }
-                attrs.push(vm.atom_of(vs))
+                let a = vm.atom_of(vs)
+                vm.handles.push(.Str(a))
+                attrs.push(a)
             }
         }
     }
