@@ -1,0 +1,310 @@
+/// Node's C++ API (node.h): modules, the environment, async contexts, errors and encodings.
+///
+/// What belongs to the runtime's JavaScript is in lib/internal/addons_v8.js; `v8_host` calls it.
+namespace bode
+
+// struct node_module
+priv const NM_VERSION: u64 = 0
+priv const NM_REGISTER: u64 = 24
+priv const NM_REGISTER_CONTEXT: u64 = 32
+priv const NM_PRIVATE: u64 = 48
+
+/// NODE_MODULE_VERSION of Node 26.
+priv const MODULE_VERSION: u32 = 147
+
+/// Calls a function of lib/internal/addons_v8.js.
+pub fn Vm.v8_host(mut vm: Vm, name: str, move args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let all: Vec<Value> = [vm.str_value(name)]
+    for v in args { all.push(v) }
+    vm.napi_host(HOST_V8, all)?
+}
+
+/// A std::string_view in two registers: length, then address.
+pub fn Vm.v8_view(mut vm: Vm, n: u64, at: u64) -> Value needs { Io } { if at == 0 { .Str(A_EMPTY) } else { vm.new_str(units_at(at, n, TEXT_UTF8)) } }
+
+/// A C string, undefined for NULL.
+priv fn Vm.v8_c_str(mut vm: Vm, at: u64) -> Value needs { Io } { if at == 0 { .Undef } else { vm.new_str(units_at(at, NAPI_AUTO_LENGTH, TEXT_UTF8)) } }
+
+/// Writes a std::string to `out`: address, length, then 16 bytes for short ones.
+pub fn put_std_string(out: u64, text: str) needs { Io } {
+    let b = std.bytes.of_str(text)
+    let at = if b.len() < 16 { out + 16 } else { Native.malloc(b.len() + 1) }
+    poke64(out, at)
+    poke64(out + 8, b.len())
+    if b.len() >= 16 { poke64(out + 16, b.len()) }
+    if b.len() > 0 { let _ = Native.copy_in(at, b, b.len()) }
+    poke8(at + b.len(), 0)
+}
+
+/// Runs the entry point of a library that uses the C++ API, if it has one. Gives None when it has none, and a text
+/// when it cannot be used. `newly` is the module that it registered while it was loaded, or 0.
+pub fn Vm.v8_register(mut vm: Vm, lib: u64, shown: str, newly: u64, exports: Value, module: Value) -> Option<Value> needs { Io } fails { Throw } {
+    let by_name = Native.dlsym(lib, c"node_register_module_v147")
+    let m = newly
+    if m == 0 && by_name == 0 {
+        // it was loaded before: only modules that know about contexts can be used again
+        if vm.node.v8.more.known.lookup(lib) is .Some(k) { if peek64(k + NM_REGISTER_CONTEXT) != 0 { m = k } }
+        if m == 0 { return .None }
+    }
+    let version = if m == 0 { MODULE_VERSION } else { peek32(m + NM_VERSION) }
+    if m != 0 && peek64(m + NM_REGISTER_CONTEXT) == 0 && vm.v8_host("contextAwareOnly", [])? is .Bool(b) && b {
+        return .Some(vm.str_value("Loading non context-aware native addons has been disabled"))
+    }
+    if m != 0 { vm.node.v8.more.known.insert(lib, m) }
+    if m != 0 && version != MODULE_VERSION && version != 0xFFFFFFFF && by_name == 0 {
+        return .Some(vm.str_value("The module '$shown'\nwas compiled against a different Node.js version using\nNODE_MODULE_VERSION $version. This version of Node.js requires\nNODE_MODULE_VERSION $MODULE_VERSION. Please try re-compiling or re-installing\nthe module (for instance, using `npm rebuild` or `npm install`)."))
+    }
+    let own = m == 0 || (version != MODULE_VERSION && version != 0xFFFFFFFF)
+    let with_context = if own { by_name } else { peek64(m + NM_REGISTER_CONTEXT) }
+    let plain = if own { 0 } else { peek64(m + NM_REGISTER) }
+    let private = if own { 0 } else { peek64(m + NM_PRIVATE) }
+    vm.node.v8.more.plain = with_context == 0
+    if with_context == 0 && plain == 0 { return .Some(vm.str_value("Module has no declared entry point.")) }
+    vm.v8_fill_types(lib)
+    let level = vm.v8_level_open()
+    let (e, o) = (vm.v8_local(exports), vm.v8_local(module))
+    if with_context != 0 { let _ = vm.v8_talk(with_context, e, o, peek64(vm.node.v8.isolate + ISO_CONTEXT), private) } else { let _ = vm.v8_talk(plain, e, o, private, 0) }
+    let x = vm.v8_level_close(level)
+    if !(x is .Empty) { fail vm.throw_value(x) }
+    .Some(.Undef)
+}
+
+/// Two doubles as node::async_context, in xmm0 and xmm1.
+priv fn NapiArgs.give_context(a: NapiArgs, v: Value, vm: Vm) needs { Io } {
+    let .Obj(o) = v else { return }
+    for i in 0..2u64 { poke64(a.frame + 48 + i * 8, std.f64.to_bits(if vm.v8_elem(o, i) is .Num(n) { n } else { 0.0 })) }
+}
+
+priv fn double_at(at: u64) -> Value needs { Io } { .Num(std.f64.from_bits(peek64(at))) }
+
+/// Calls a function, or the method of that name, in an async context; empty when it threw or there is no such method.
+priv fn Vm.v8_make_callback(mut vm: Vm, recv: Value, f: Value, argc: i32, argv: u64, context: u64, frame: Value) -> u64 needs { Io } fails { Throw } {
+    let call = f
+    // the method of an AsyncResource is looked up in its context
+    if f is .Str(_) && !(frame is .Undef) {
+        if vm.node.napi.ending { return 0 }
+        let args = vm.new_array(vm.v8_args(argv, argc))
+        vm.handles.push(.Obj(args))
+        let r = vm.v8_host("call", [recv, f, .Obj(args), double_at(context), double_at(context + 8), recv, frame])?
+        return if r is .Obj(o) { vm.v8_local(vm.get_index(o, 0)?) } else { 0 }
+    }
+    if f is .Str(_) { let k = vm.to_property_key(f)?; call = vm.get_v(recv, k)?; vm.handles.push(call) }
+    if !vm.is_callable(call) || vm.node.napi.ending { return 0 }
+    let args = vm.new_array(vm.v8_args(argv, argc))
+    vm.handles.push(.Obj(args))
+    let v = vm.v8_host("call", [recv, call, .Obj(args), double_at(context), double_at(context + 8), recv, frame])?
+    vm.v8_local(v)
+}
+
+/// The words of an AsyncResource: vtable, environment, handles of the resource and of the async context, two ids.
+priv const AR_RESOURCE: u64 = 16
+priv const AR_FRAME: u64 = 24
+priv const AR_IDS: u64 = 32
+
+priv fn Vm.v8_async_resource(mut vm: Vm, at: u64, resource: Value, name: Value, trigger: f64) -> u64 needs { Io } fails { Throw } {
+    poke64(at, vm.v8_symbol("_ZTVN4node13AsyncResourceE") + 16)
+    poke64(at + 8, vm.node.v8.more.environment)
+    let r = if resource is .Obj(_) { resource } else { Value.Obj(vm.new_object()) }
+    vm.handles.push(r)
+    let w = vm.v8_tag(r)
+    poke64(at + AR_RESOURCE, vm.v8_global_new(w))
+    let frame = vm.v8_host("frame", [])?
+    let f = vm.v8_tag(frame)
+    poke64(at + AR_FRAME, vm.v8_global_new(f))
+    let ids = vm.v8_host("init", [r, name, .Num(trigger)])?
+    if ids is .Obj(o) { for i in 0..2u64 { poke64(at + AR_IDS + i * 8, std.f64.to_bits(if vm.v8_elem(o, i) is .Num(n) { n } else { 0.0 })) } }
+    0
+}
+
+/// node::CallbackScope: a handle of what `open` gave, then a TryCatch.
+priv fn Vm.v8_scope_open(mut vm: Vm, at: u64, resource: Value, id: Value, trigger: Value) needs { Io } fails { Throw } {
+    poke64(at + 8, vm.node.v8.isolate)
+    vm.node.v8.tries.push(V8Try { at: at + 8, level: vm.node.v8.levels.len(), exc: .Undef, caught: false, again: false, verbose: true, silent: false, message: .Undef, script: NONE, pos: 0 })
+    let s = vm.v8_host("open", [resource, id, trigger])?
+    let w = vm.v8_tag(s)
+    poke64(at, vm.v8_global_new(w))
+}
+
+priv fn Vm.v8_drop_hook(mut vm: Vm, kind: u8, call: u64, arg: u64) {
+    let i = vm.node.napi.async.hooks.len()
+    while i > 0 {
+        i -= 1
+        let h = vm.node.napi.async.hooks[i]
+        if h.kind == kind && h.call == call && h.arg == arg { let _ = try vm.node.napi.async.hooks.remove(i); return }
+    }
+}
+
+pub fn Vm.v8_env(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    let env = vm.node.v8.more.environment
+    match id {
+        // ---- the environment
+        V_NODE_GET_CURRENT_ENVIRONMENT => if a.at(0) == 0 { 0 } else { vm.v8_environment(vm.v8_realm_of(a.at(0))) },
+        V_NODE_GET_CURRENT_EVENT_LOOP => { let c = peek64(vm.node.v8.isolate + ISO_CONTEXT); if c != 0 && vm.v8_is_node(c) { vm.napi_loop() } else { 0 } },
+        V_NODE_GET_ENVIRONMENT_ISOLATE_DATA => env + 128,
+        V_NODE_GET_MULTI_ISOLATE_PLATFORM => env + 192,
+        V_NODE_GET_MAIN_CONTEXT => vm.v8_context_slot(0),
+        // (isolate, function, argument)
+        V_NODE_ADD_ENVIRONMENT_CLEANUP_HOOK => { let _ = vm.napi_add_hook(0, a.at(1), a.at(2)); 0 },
+        V_NODE_REMOVE_ENVIRONMENT_CLEANUP_HOOK => { vm.v8_drop_hook(0, a.at(1), a.at(2)); 0 },
+        // (result, isolate, function, argument): a std::unique_ptr, whose word is the number of the hook
+        V_NODE_ADD_ENVIRONMENT_CLEANUP_HOOK_INTERNAL => vm.napi_add_hook(4, a.at(1), a.at(2)),
+        V_NODE_REMOVE_ENVIRONMENT_CLEANUP_HOOK_INTERNAL => {
+            for i in 0..vm.node.napi.async.hooks.len() { if vm.node.napi.async.hooks[i].id == a.at(0) { let _ = try vm.node.napi.async.hooks.remove(i); return 0 } }
+            0
+        },
+        V_NODE_DELETE_ACH_HANDLE_OP => 0,
+        // (environment, function, argument): after all hooks, the newest first
+        V_NODE_AT_EXIT => {
+            let id = vm.napi_add_hook(0, a.at(1), a.at(2))
+            let _ = id
+            if vm.node.napi.async.hooks.try_pop() is .Some(h) {
+                let _ = try vm.node.napi.async.hooks.insert(vm.node.v8.more.exits, h)
+                vm.node.v8.more.exits += 1
+            }
+            0
+        },
+        V_NODE_STOP => { if a.at(0) != env { return 0 }; let _ = vm.v8_host("stop", [])?; 0 },
+        V_NODE_INITIALIZE_CONTEXT => just_bool(true),
+        V_NODE_SET_ABORT_HANDLER => { vm.node.v8.more.abort = a.at(0); 0 },
+        // ---- async contexts
+        V_NODE_ASYNC_HOOKS_GET_EXECUTION_ASYNC_ID => { let v = vm.v8_host("executionAsyncId", [])?; a.give_double(if v is .Num(n) { n } else { 0.0 }); 0 },
+        V_NODE_ASYNC_HOOKS_GET_TRIGGER_ASYNC_ID => { let v = vm.v8_host("triggerAsyncId", [])?; a.give_double(if v is .Num(n) { n } else { 0.0 }); 0 },
+        // (isolate, resource, name, trigger)
+        V_NODE_EMIT_ASYNC_INIT_TEXT | V_NODE_EMIT_ASYNC_INIT_STRING | V_NODE_EMIT_ASYNC_INIT_VIEW => {
+            let trigger = Value.Num(a.double())
+            let name = match id { V_NODE_EMIT_ASYNC_INIT_TEXT => vm.v8_c_str(a.at(2)), V_NODE_EMIT_ASYNC_INIT_STRING => vm.v8_value(a.at(2)), _ => vm.v8_view(a.at(2), a.at(3)) }
+            let ids = vm.v8_host("init", [vm.v8_value(a.at(1)), name, trigger])?
+            a.give_context(ids, vm)
+            0
+        },
+        V_NODE_EMIT_ASYNC_DESTROY => { let _ = vm.v8_host("destroy", [.Num(a.double())])?; 0 },
+        // (isolate, receiver, function, argc, argv, context)
+        V_NODE_MAKE_CALLBACK_FUNCTION | V_NODE_MAKE_CALLBACK_STRING | V_NODE_MAKE_CALLBACK_TEXT => {
+            let f = if id == V_NODE_MAKE_CALLBACK_TEXT { vm.v8_c_str(a.at(2)) } else { vm.v8_value(a.at(2)) }
+            vm.handles.push(f)
+            vm.v8_make_callback(vm.v8_value(a.at(1)), f, a.int32(3), a.at(4), a.frame + 48, .Undef)?
+        },
+        // (this, isolate, resource, name, trigger)
+        V_NODE_ASYNC_RESOURCE_MAKE_TEXT => vm.v8_async_resource(a.at(0), vm.v8_value(a.at(2)), vm.v8_c_str(a.at(3)), a.double())?,
+        V_NODE_ASYNC_RESOURCE_MAKE_VIEW => vm.v8_async_resource(a.at(0), vm.v8_value(a.at(2)), vm.v8_view(a.at(3), a.at(4)), a.double())?,
+        V_NODE_ASYNC_RESOURCE_END | V_NODE_ASYNC_RESOURCE_END_FREE => {
+            let at = a.at(0)
+            let _ = vm.v8_host("destroy", [double_at(at + AR_IDS)])?
+            vm.v8_global_free(peek64(at + AR_RESOURCE))
+            vm.v8_global_free(peek64(at + AR_FRAME))
+            poke64(at + AR_RESOURCE, 0)
+            poke64(at + AR_FRAME, 0)
+            if id == V_NODE_ASYNC_RESOURCE_END_FREE { Native.free(at) }
+            0
+        },
+        V_NODE_ASYNC_RESOURCE_GET_ASYNC_ID => { a.give_double(std.f64.from_bits(peek64(a.at(0) + AR_IDS))); 0 },
+        V_NODE_ASYNC_RESOURCE_GET_TRIGGER_ASYNC_ID => { a.give_double(std.f64.from_bits(peek64(a.at(0) + AR_IDS + 8))); 0 },
+        V_NODE_ASYNC_RESOURCE_GET_RESOURCE => vm.v8_local(vm.v8_value(peek64(a.at(0) + AR_RESOURCE))),
+        // (this, function, argc, argv)
+        V_NODE_ASYNC_RESOURCE_MAKE_CALLBACK_FUNCTION | V_NODE_ASYNC_RESOURCE_MAKE_CALLBACK_STRING | V_NODE_ASYNC_RESOURCE_MAKE_CALLBACK_TEXT => {
+            let f = if id == V_NODE_ASYNC_RESOURCE_MAKE_CALLBACK_TEXT { vm.v8_c_str(a.at(1)) } else { vm.v8_value(a.at(1)) }
+            vm.handles.push(f)
+            let r = vm.v8_value(peek64(a.at(0) + AR_RESOURCE))
+            vm.v8_make_callback(r, f, a.int32(2), a.at(3), a.at(0) + AR_IDS, vm.v8_value(peek64(a.at(0) + AR_FRAME)))?
+        },
+        // (this, isolate or environment, resource, context)
+        V_NODE_CALLBACK_SCOPE_MAKE => { vm.v8_scope_open(a.at(0), vm.v8_value(a.at(2)), double_at(a.frame + 48), double_at(a.frame + 56))?; 0 },
+        V_NODE_CALLBACK_SCOPE_MAKE_GLOBAL => { vm.v8_scope_open(a.at(0), vm.v8_value(peek64(a.at(2))), double_at(a.frame + 48), double_at(a.frame + 56))?; 0 },
+        // it derives from node::CallbackScope: (this, AsyncResource*)
+        V_NODE_ASYNC_RESOURCE_CALLBACK_SCOPE_MAKE => { let r = a.at(1); vm.v8_scope_open(a.at(0), vm.v8_value(peek64(r + AR_RESOURCE)), double_at(r + AR_IDS), double_at(r + AR_IDS + 8))?; 0 },
+        V_NODE_CALLBACK_SCOPE_END => {
+            let i = vm.node.v8.tries.len()
+            let failed = false
+            while i > 0 { i -= 1; if vm.node.v8.tries[i].at == a.at(0) + 8 { failed = vm.node.v8.tries[i].caught; vm.node.v8.tries.truncate(i); break } }
+            let slot = peek64(a.at(0))
+            if slot == 0 { return 0 }
+            let s = vm.v8_value(slot)
+            vm.handles.push(s)
+            vm.v8_global_free(slot)
+            let _ = vm.v8_host("close", [s, .Bool(failed)])?
+            0
+        },
+        // ---- errors
+        // (isolate, error, syscall, message, path)
+        V_NODE_ERRNO_EXCEPTION => { let v = vm.v8_host("errno", [.Num(a.int32(1).to_f64()), vm.v8_c_str(a.at(2)), vm.v8_c_str(a.at(3)), vm.v8_c_str(a.at(4)), vm.str_value(text_at(Native.strerror(a.int32(1))))])?; vm.v8_local(v) },
+        // (isolate, error, syscall, message, path, destination)
+        V_NODE_UV_EXCEPTION => {
+            let v = vm.v8_host("uv", [.Num(a.int32(1).to_f64()), vm.v8_c_str(a.at(2)), vm.v8_c_str(a.at(3)), vm.v8_c_str(a.at(4)), vm.v8_c_str(a.at(5))])?
+            vm.v8_local(v)
+        },
+        // (isolate, TryCatch)
+        V_NODE_FATAL_EXCEPTION => {
+            for t in vm.node.v8.tries.clone() { if t.at == a.at(1) && t.caught { let _ = vm.napi_host(HOST_FATAL, [t.exc])? } }
+            0
+        },
+        V_NODE_ON_FATAL_ERROR => { vm.napi_die(text_at(a.at(0)), text_at(a.at(1))); 0 },
+        V_NODE_SIGNO_STRING => { let v = vm.v8_host("signal", [.Num(a.int32(0).to_f64())])?; c_copy(vm.text_of(v)) },
+        // ---- encodings: ASCII, UTF8, BASE64, UCS2, BINARY, HEX, BUFFER, BASE64URL
+        V_NODE_PARSE_ENCODING => { let v = vm.v8_host("parseEncoding", [vm.v8_value(a.at(1)), .Num(a.uint32(2).to_f64())])?; if v is .Num(n) { n.to_u64() } else { a.at(2) } },
+        // (isolate, data, length, encoding)
+        V_NODE_ENCODE | V_NODE_TRY_ENCODE => {
+            // what does not fit into a string is not copied first
+            let v = vm.v8_host("tooLong", [.Num(a.at(2).to_f64()), .Num(a.uint32(3).to_f64())])?
+            let _ = v
+            let slot = vm.buf_new(bytes_at(a.at(1), a.at(2)))
+            let o = vm.v8_buffer_object(slot, a.at(2), a.at(2), false, false)
+            vm.handles.push(.Obj(o))
+            let s = vm.v8_host("encode", [.Obj(o), .Num(a.uint32(3).to_f64())])?
+            vm.v8_local(s)
+        },
+        V_NODE_ENCODE_UNITS | V_NODE_TRY_ENCODE_UNITS => {
+            let _ = vm.v8_host("tooLong", [.Num(a.at(2).to_f64()), .Num(3.0)])?
+            let v = vm.new_str(units_at(a.at(1), a.at(2), TEXT_UTF16))
+            vm.v8_local(v)
+        },
+        // (isolate, value, encoding): how many bytes
+        V_NODE_DECODE_BYTES => { let v = vm.v8_host("decodedSize", [vm.v8_value(a.at(1)), .Num(a.uint32(2).to_f64())])?; if v is .Num(n) { n.to_u64() } else { 0 } },
+        // (isolate, to, length, value, encoding)
+        V_NODE_DECODE_WRITE => {
+            let v = vm.v8_host("decode", [vm.v8_value(a.at(3)), .Num(a.uint32(4).to_f64())])?
+            vm.handles.push(v)
+            let (at, n) = vm.v8_bytes_of(v)?
+            let b = bytes_at(at, std.num.min(n, a.at(2)))
+            if b.len() > 0 { let _ = Native.copy_in(a.at(1), b, b.len()) }
+            b.len()
+        },
+        // ---- reports: (result, isolate or environment, message view, trigger view, name view, error)
+        V_NODE_TRIGGER_NODE_REPORT | V_NODE_TRIGGER_NODE_REPORT_ENVIRONMENT => {
+            let by_env = id == V_NODE_TRIGGER_NODE_REPORT_ENVIRONMENT
+            let context = peek64(vm.node.v8.isolate + ISO_CONTEXT)
+            // without an isolate or a context there is no stack, without an environment no thread
+            let there = a.at(1) != 0 && (by_env || context != 0)
+            let v = vm.v8_host("report", [vm.v8_view(a.at(2), a.at(3)), vm.v8_view(a.at(4), a.at(5)), vm.v8_view(a.at(6), a.at(7)), vm.v8_value(a.at(8)), .Bool(there), .Bool(there && (by_env || vm.v8_is_node(context)))])?
+            put_std_string(a.at(0), vm.text_of(v))
+            a.at(0)
+        },
+        // (isolate or environment, message, trigger, error, std::ostream)
+        V_NODE_GET_NODE_REPORT => {
+            if vm.node.v8.more.stream_write == 0 { return 0 }
+            let v = vm.v8_host("reportText", [vm.v8_view(a.at(1), a.at(2)), vm.v8_view(a.at(3), a.at(4)), vm.v8_value(a.at(5)), .Bool(a.at(0) != 0)])?
+            let text = std.bytes.of_str(vm.text_of(v))
+            let at = Native.malloc(text.len() + 1)
+            let _ = Native.copy_in(at, text, text.len())
+            let _ = vm.v8_talk(vm.node.v8.more.stream_write, a.at(6), at, text.len(), 0)
+            Native.free(at)
+            0
+        },
+        // (isolate or environment, object, wrappable)
+        V_NODE_SET_CPPGC_REFERENCE => { vm.v8_oilpan_open(); vm.v8_manage(vm.v8_value(a.at(1)), a.at(2)); 0 },
+        // (signal, handler, reset)
+        V_NODE_REGISTER_SIGNAL_HANDLER => { vm.v8_signal(a.int32(0), a.at(1), a.at(2) & 1 != 0); 0 },
+        _ => 0,
+    }
+}
+
+/// sigaction with a handler that gets the details: SA_SIGINFO, SA_RESETHAND
+priv fn Vm.v8_signal(mut vm: Vm, sig: i32, call: u64, reset: bool) needs { Io } {
+    let at = Native.calloc(1, 152)
+    poke64(at, call)
+    // every signal is blocked while it runs
+    for w in 1..17u64 { poke64(at + w * 8, 0xFFFFFFFFFFFFFFFF) }
+    poke32(at + 136, if reset { 0x80000004 } else { 4 })
+    let _ = vm.node.v8.isolate
+    let _ = Native.sigaction(sig, at, 0)
+    Native.free(at)
+}

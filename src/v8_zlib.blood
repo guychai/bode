@@ -1,0 +1,263 @@
+/// The C functions of zlib. node exports the whole library, and addons compiled against its `zlib.h` import them.
+///
+/// `state` of a z_stream is a number of `vm.node.v8.more.zstreams` plus one. As everything here they may only be
+/// called on the thread of the program. The functions about gzip files and about parts of a stream are missing.
+namespace bode
+
+// z_stream
+priv const ZS_IN: u64 = 0
+priv const ZS_IN_LEFT: u64 = 8
+priv const ZS_IN_ALL: u64 = 16
+priv const ZS_OUT: u64 = 24
+priv const ZS_OUT_LEFT: u64 = 32
+priv const ZS_OUT_ALL: u64 = 40
+priv const ZS_MESSAGE: u64 = 48
+priv const ZS_STATE: u64 = 56
+priv const ZS_KIND: u64 = 88
+priv const ZS_CHECK: u64 = 96
+priv const ZS_SIZE: u64 = 112
+
+// what the functions give
+priv const Z_END: i32 = 1
+priv const Z_STREAM: i32 = -2
+priv const Z_DATA: i32 = -3
+priv const Z_BUF: i32 = -5
+priv const Z_VERSION: i32 = -6
+
+priv fn z_result(v: i32) -> u64 { v.cast_unsigned().to_u64() }
+
+/// Bytes of an addon's memory.
+priv fn z_bytes(at: u64, n: u64) -> Vec<u8> needs { Io } {
+    let v: Vec<u8> = Vec.filled(n, 0u8)
+    if n > 0 && at != 0 { let _ = Native.copy_out(mut v, at, n) }
+    v
+}
+
+priv fn Vm.z_open(mut vm: Vm, at: u64, move s: ZStream) needs { Io } {
+    let slot = vm.node.v8.more.zstreams.len()
+    for i in 0..slot { if vm.node.v8.more.zstreams[i].mode == 0 { slot = i; break } }
+    if slot == vm.node.v8.more.zstreams.len() { vm.node.v8.more.zstreams.push(s) } else { vm.node.v8.more.zstreams[slot] = s }
+    poke64(at + ZS_STATE, slot + 1)
+    vm.z_begin(at)
+}
+
+priv fn Vm.z_begin(mut vm: Vm, at: u64) needs { Io } {
+    let _ = vm.node.v8.isolate
+    for w in [ZS_IN_ALL, ZS_OUT_ALL, ZS_MESSAGE] { poke64(at + w, 0) }
+    poke32(at + ZS_KIND, 2)
+    poke64(at + ZS_CHECK, 1)
+}
+
+/// The stream of a z_stream that is in use.
+priv fn Vm.z_slot(vm: Vm, at: u64) -> Option<u64> needs { Io } {
+    if at == 0 { return .None }
+    let n = peek64(at + ZS_STATE)
+    if n == 0 || n > vm.node.v8.more.zstreams.len() || vm.node.v8.more.zstreams[n - 1].mode == 0 { return .None }
+    .Some(n - 1)
+}
+
+/// (stream, level, bits of the window, memory level, strategy, version, size of the struct)
+priv fn Vm.z_deflate_init(mut vm: Vm, at: u64, level: i32, bits: i32, mem: i32, strategy: i32, version: u64, size: u64) -> i32 needs { Io } {
+    if version == 0 || peek8(version) != 49 || size != ZS_SIZE { return Z_VERSION }
+    let (mode, b): (i64, i32) = if bits < 0 { (5, -bits) } else if bits > 15 { (3, bits - 16) } else { (1, bits) }
+    if at == 0 || level < -1 || level > 9 || mem < 1 || mem > 9 || strategy < 0 || strategy > 4 || b < 8 || b > 15 || b == 8 && mode != 1 { return Z_STREAM }
+    let s = ZStream { mode, now: mode }
+    s.set_up(b.to_u64(), level.to_i64(), mem.to_u64(), strategy.to_i64())
+    vm.z_open(at, s)
+    0
+}
+
+/// (stream, bits of the window: more than 15 for gzip, more than 31 for either)
+priv fn Vm.z_inflate_mode(bits: i32) -> Option<(i64, u64)> {
+    let (mode, b): (i64, i32) = if bits < 0 { (6, -bits) } else if bits > 47 { return .None } else if bits > 31 { (7, bits - 32) } else if bits > 15 { (4, bits - 16) } else { (2, bits) }
+    if b != 0 && (b < 8 || b > 15) { return .None }
+    .Some((mode, if b == 0 { 15 } else { b.to_u64() }))
+}
+
+/// One call of deflate() or inflate().
+priv fn Vm.z_step(mut vm: Vm, at: u64, slot: u64, flush: i64) -> i32 needs { Io } {
+    let (had, room) = (peek32(at + ZS_IN_LEFT).to_u64(), peek32(at + ZS_OUT_LEFT).to_u64())
+    let input = z_bytes(peek64(at + ZS_IN), had)
+    let s = std.mem.replace(mut vm.node.v8.more.zstreams[slot], ZStream {})
+    let (out, left, fault) = s.write(input.view_of(), flush, room)
+    if out.len() > 0 { let _ = Native.copy_in(peek64(at + ZS_OUT), out.view_of(), out.len()) }
+    let fault = fault
+    if out.len() == room && fault is .None {
+        let (more, error) = s.end_of(input.view_of()[had - left..had])
+        left -= more
+        if error != "" { fault = .Some(ZFault { msg: error, code: "Z_DATA_ERROR", errno: -3 }) }
+    }
+    let taken = had - left
+    poke64(at + ZS_IN, peek64(at + ZS_IN) + taken)
+    poke32(at + ZS_IN_LEFT, left.to_u32())
+    poke64(at + ZS_IN_ALL, peek64(at + ZS_IN_ALL) + taken)
+    poke64(at + ZS_OUT, peek64(at + ZS_OUT) + out.len())
+    poke32(at + ZS_OUT_LEFT, (room - out.len()).to_u32())
+    poke64(at + ZS_OUT_ALL, peek64(at + ZS_OUT_ALL) + out.len())
+    let ended = false
+    match s.engine {
+        .Pack(z) => { ended = z.done && z.d.out.len() == 0; poke64(at + ZS_CHECK, z.check.to_u64()) },
+        .Inflate(z) => {
+            ended = z.state is .Done && z.pending() == 0
+            poke64(at + ZS_CHECK, if z.state is .DictId { z.dict_id.to_u64() } else { z.check.to_u64() })
+        },
+        _ => {},
+    }
+    vm.node.v8.more.zstreams[slot] = s
+    if fault is .Some(f) && f.errno != -5 {
+        if f.errno == -3 { poke64(at + ZS_MESSAGE, vm.z_text(f.msg)) }
+        return f.errno.to_i32()
+    }
+    if ended { return Z_END }
+    if taken == 0 && out.len() == 0 || fault is .Some(_) { Z_BUF } else { 0 }
+}
+
+/// A text that stays.
+priv fn Vm.z_text(mut vm: Vm, s: str) -> u64 needs { Io } {
+    if vm.node.v8.more.texts.lookup(s) is .Some(at) { return at }
+    let at = c_copy(s)
+    vm.node.v8.more.texts.insert(s.clone(), at)
+    at
+}
+
+/// The most that compressing `n` bytes may give, however the stream was opened.
+priv fn z_bound(n: u64) -> u64 { n + (n + 7 >> 3) + (n + 63 >> 6) + 5 + 18 }
+
+/// (to, address of its length, from, length): all of it at once.
+priv fn Vm.z_whole(mut vm: Vm, a: NapiArgs, move s: ZStream) -> i32 needs { Io } {
+    let _ = vm.node.v8.isolate
+    let input = z_bytes(a.at(2), a.at(3))
+    let room = peek64(a.at(1))
+    let packing = s.engine is .Pack(_)
+    let (out, left, fault) = s.write(input.view_of(), ZF_FINISH, room)
+    if out.len() == room && fault is .None { let (_, error) = s.end_of(input.view_of()[input.len() - left..input.len()]); if error != "" { return Z_DATA } }
+    if out.len() > 0 { let _ = Native.copy_in(a.at(0), out.view_of(), out.len()) }
+    poke64(a.at(1), out.len())
+    let ended = match s.engine { .Pack(z) => z.done && z.d.out.len() == 0, .Inflate(z) => z.state is .Done && z.pending() == 0, _ => false }
+    if ended { return 0 }
+    if fault is .Some(_) { return Z_DATA }
+    if packing || out.len() == room { Z_BUF } else { Z_DATA }
+}
+
+pub fn Vm.v8_zlib(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        V_ZLIB_VERSION => vm.z_text("1.4"),
+        V_ZLIB_ERROR => {
+            let e = a.int32(0)
+            vm.z_text(match e { 2 => "need dictionary", 1 => "stream end", -1 => "file error", -2 => "stream error", -3 => "data error", -4 => "insufficient memory", -5 => "buffer error", -6 => "incompatible version", _ => "" })
+        },
+        // (stream, level, version, size)
+        V_ZLIB_DEFLATE_INIT => z_result(vm.z_deflate_init(a.at(0), a.int32(1), 15, 8, 0, a.at(2), a.uint32(3).to_u64())),
+        // (stream, level, method, bits, memory level, strategy, version, size)
+        V_ZLIB_DEFLATE_INIT2 => {
+            if a.int32(2) != 8 { return z_result(Z_STREAM) }
+            z_result(vm.z_deflate_init(a.at(0), a.int32(1), a.int32(3), a.int32(4), a.int32(5), a.at(6), a.uint32(7).to_u64()))
+        },
+        // (stream, version, size), (stream, bits, version, size)
+        V_ZLIB_INFLATE_INIT | V_ZLIB_INFLATE_INIT2 => {
+            let two = id == V_ZLIB_INFLATE_INIT2
+            let (version, size) = if two { (a.at(2), a.uint32(3)) } else { (a.at(1), a.uint32(2)) }
+            if version == 0 || peek8(version) != 49 || size.to_u64() != ZS_SIZE { return z_result(Z_VERSION) }
+            let .Some((mode, bits)) = Vm.z_inflate_mode(if two { a.int32(1) } else { 15 }) else { return z_result(Z_STREAM) }
+            if a.at(0) == 0 { return z_result(Z_STREAM) }
+            let s = ZStream { mode, now: mode, reject: true }
+            s.set_up(bits, 0, 8, 0)
+            vm.z_open(a.at(0), s)
+            0
+        },
+        // (stream, flush)
+        V_ZLIB_DEFLATE | V_ZLIB_INFLATE => {
+            let .Some(slot) = vm.z_slot(a.at(0)) else { return z_result(Z_STREAM) }
+            let packs = vm.node.v8.more.zstreams[slot].engine is .Pack(_)
+            if packs != (id == V_ZLIB_DEFLATE) || peek64(a.at(0) + ZS_OUT) == 0 || peek64(a.at(0)) == 0 && peek32(a.at(0) + ZS_IN_LEFT) != 0 { return z_result(Z_STREAM) }
+            z_result(vm.z_step(a.at(0), slot, a.int32(1).to_i64()))
+        },
+        V_ZLIB_END => {
+            let .Some(slot) = vm.z_slot(a.at(0)) else { return z_result(Z_STREAM) }
+            vm.node.v8.more.zstreams[slot] = ZStream {}
+            poke64(a.at(0) + ZS_STATE, 0)
+            0
+        },
+        // (stream), (stream, bits)
+        V_ZLIB_RESET | V_ZLIB_INFLATE_RESET2 => {
+            let .Some(slot) = vm.z_slot(a.at(0)) else { return z_result(Z_STREAM) }
+            let old = std.mem.replace(mut vm.node.v8.more.zstreams[slot], ZStream {})
+            let (mode, bits) = (old.mode, old.wbits)
+            if id == V_ZLIB_INFLATE_RESET2 {
+                let next = Vm.z_inflate_mode(a.int32(1))
+                if next is .None { vm.node.v8.more.zstreams[slot] = old; return z_result(Z_STREAM) }
+                if next is .Some((m, b)) { mode = m; bits = b }
+            }
+            let packs = false
+            let (level, strategy, mem): (i64, i64, u64) = (0, 0, 8)
+            if old.engine is .Pack(z) { packs = true; level = z.d.level; strategy = z.d.strategy; mem = z.d.hash_bits - 7 }
+            let s = ZStream { mode, now: mode, reject: !packs }
+            s.set_up(bits, level, mem, strategy)
+            vm.node.v8.more.zstreams[slot] = s
+            vm.z_begin(a.at(0))
+            0
+        },
+        // (stream, bytes, length)
+        V_ZLIB_DEFLATE_SET_DICTIONARY | V_ZLIB_INFLATE_SET_DICTIONARY => {
+            let .Some(slot) = vm.z_slot(a.at(0)) else { return z_result(Z_STREAM) }
+            let dict = z_bytes(a.at(1), a.uint32(2).to_u64())
+            let s = std.mem.replace(mut vm.node.v8.more.zstreams[slot], ZStream {})
+            let r: i32 = 0
+            s.engine = match move std.mem.replace(mut s.engine, .Closed) {
+                .Pack(p) => {
+                    let z = p
+                    if z.header && z.wrap != 0 || z.wrap == 2 { r = Z_STREAM } else { z.use_dictionary(dict.view_of()); poke64(a.at(0) + ZS_CHECK, z.check.to_u64()) }
+                    .Pack(z)
+                },
+                .Inflate(p) => {
+                    let z = p
+                    if z.wrap != 0 && !(z.state is .DictId) { r = Z_STREAM }
+                    else if z.wrap != 0 && std.compress.deflate.adler32(dict.view_of()) != z.dict_id { r = Z_DATA }
+                    else { z.dictionary(dict.view_of()) }
+                    .Inflate(z)
+                },
+                other => other,
+            }
+            vm.node.v8.more.zstreams[slot] = s
+            z_result(r)
+        },
+        // (stream, level, strategy)
+        V_ZLIB_DEFLATE_PARAMS => {
+            let .Some(slot) = vm.z_slot(a.at(0)) else { return z_result(Z_STREAM) }
+            let (level, strategy) = (a.int32(1), a.int32(2))
+            if level < -1 || level > 9 || strategy < 0 || strategy > 4 { return z_result(Z_STREAM) }
+            // what came before is finished with the old ones: Z_BLOCK
+            if peek64(a.at(0) + ZS_IN_ALL) > 0 {
+                let r = vm.z_step(a.at(0), slot, 5)
+                if r == Z_STREAM { return z_result(r) }
+                if peek32(a.at(0) + ZS_IN_LEFT) > 0 || peek32(a.at(0) + ZS_OUT_LEFT) == 0 { return z_result(Z_BUF) }
+            }
+            let s = std.mem.replace(mut vm.node.v8.more.zstreams[slot], ZStream {})
+            s.engine = match move std.mem.replace(mut s.engine, .Closed) {
+                .Pack(p) => { let z = p; z.d.params(level.to_i64(), strategy.to_i64()); .Pack(z) },
+                other => other,
+            }
+            vm.node.v8.more.zstreams[slot] = s
+            0
+        },
+        V_ZLIB_DEFLATE_BOUND => z_bound(a.at(1)),
+        V_ZLIB_COMPRESS_BOUND => a.at(0) + (a.at(0) >> 12) + (a.at(0) >> 14) + (a.at(0) >> 25) + 13,
+        // (to, address of its length, from, length, level)
+        V_ZLIB_COMPRESS | V_ZLIB_COMPRESS2 => {
+            let level = if id == V_ZLIB_COMPRESS2 { a.int32(4) } else { -1 }
+            if level < -1 || level > 9 { return z_result(Z_STREAM) }
+            let s = ZStream { mode: 1, now: 1 }
+            s.set_up(15, level.to_i64(), 8, 0)
+            z_result(vm.z_whole(a, s))
+        },
+        V_ZLIB_UNCOMPRESS => {
+            let s = ZStream { mode: 2, now: 2, reject: true }
+            s.set_up(15, 0, 8, 0)
+            z_result(vm.z_whole(a, s))
+        },
+        // (sum so far, bytes, length)
+        V_ZLIB_CRC32 => if a.at(1) == 0 { 0 } else { crc32_of(a.uint32(0), z_bytes(a.at(1), if a.at(2) >> 32 == 0 { a.at(2) } else { a.uint32(2).to_u64() }).view_of()).to_u64() },
+        V_ZLIB_ADLER32 => if a.at(1) == 0 { 1 } else { std.compress.deflate.adler32_from(a.uint32(0), z_bytes(a.at(1), a.uint32(2).to_u64()).view_of()).to_u64() },
+        _ => 0,
+    }
+}

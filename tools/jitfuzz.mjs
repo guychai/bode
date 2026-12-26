@@ -102,6 +102,20 @@ class Maker {
     if (r.chance(0.15)) return r.of(['o', 'arr', 's', 'z', 'q', 'inst', 'inc', `s + ${this.num(2)}`, `"" + ${this.num(3)}`, `[${this.num(3)}, x]`, `{ p: ${this.num(3)}, q: y }`]);
     return this.num(1);
   }
+  /** A value that may be of any type, over the atoms given, from operators that pass on what they get. */
+  value(atoms, d = 0) {
+    const r = this.r, v = () => this.value(atoms, d + 1);
+    if (d > 3 || r.chance(0.3)) return r.chance(0.12) ? `(${r.of(OTHERS)})` : r.of(atoms);
+    switch (r.int(9)) {
+      case 0: case 1: return `(${v()} && ${v()})`;
+      case 2: case 3: return `(${v()} || ${v()})`;
+      case 4: return `(${v()} ?? ${v()})`;
+      case 5: return `(${v()} ${r.of(['===', '!==', '==', '!='])} ${r.of(['undefined', 'null', 'undefined', '"a"', 'true', '0', v()])})`;
+      case 6: return `(${v()} ? ${v()} : ${v()})`;
+      case 7: return `(!${v()})`;
+      default: return `(typeof ${v()})`;
+    }
+  }
   block(d) {
     this.level = d;
     const n = 1 + this.r.int(d === 0 ? 5 : 3);
@@ -111,7 +125,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 48);
+    const pick = r.int(d > 2 ? 15 : 51);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -156,6 +170,9 @@ class Maker {
       case 45: return `${pad}${r.of(['o', 'bare', 'many', 'inst'])}[${r.of(['key', '["p", "q"][c & 1]', '["p", "v", "k3", "z"][c & 3]', '"k" + (c & 7)', 's'])}] = ${this.any()};\n`;
       case 46: return `${pad}${r.of(['x = many.k7', 'y = many.p', 'many.k7 = x', 'z = many.half', 'x = many.count(y)', 'z = bare[["p", "q", "none"][c & 3]]', 'z = bare[key]', 'delete many.k3', 'x = getter', 'z = getter + y', 'getter = c'])};\n`;
       case 47: return `${pad}for (const k in ${r.of(['o', 'inst', 'arr', 'bare', 'q', 's', 'null', 'new Deep(1)'])}) { ${r.of(['log(k);', 'x += k.length;', 'if (k === "q") continue; c++;', 'if (k === "q") delete o.r; z = o[k];'])} }\n`;
+      case 48: return `${pad}for (let j = 0; j < ${r.of([4, 10, 30])}; j++) log(h${this.k}(SHAPES[j % ${r.of([1, 2, 3, 8])}], SHAPES[(j * ${r.of([0, 1, 3])} + ${r.int(8)}) % 8]));\n`;
+      case 49: return `${pad}z = ${this.value(['x', 'z', 'o.none', 'o.p', 'o[key]', 'q.w', 'arr[1]', 'keep.p', 'bare.none', 's', 'this_'])};\n${pad}log(z);\n`;
+      case 50: return `${pad}${r.of(['x', 'y'])} = +(${this.value(['x', 'c', 'o.q', 'o.none', 'arr[0]', 'inst.v', 's.length', 'a'])} ${r.of(['> 1', '=== undefined', '| 0', '=== null'])});\n`;
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -180,7 +197,9 @@ class Maker {
     const strict = r.chance(0.5) ? '  "use strict";\n' : '';
     const array = r.of(['[1, 2, 3, 4, 5, 6, 7, 8]', '[1.5, 2.5, -0, 4]', '[1, , 3, "x", 5]', '[]', 'Array.from({ length: 20 }, (_, i) => i * 3)', '[[1], [2], null]']);
     this.depth = 0;
-    return `function f${k}(a, b, c) {
+    const small = this.value(['s.a', 's.b', 'r.a', 'r.b', 's[r.name]', 'r[s.name]', 's.none', 'r.f && r.f(s)', 's.list', 'r.list && r.list[0]', 's', 'r.name']);
+    return `function h${k}(s, r) { return ${small}; }
+function f${k}(a, b, c) {
 ${strict}  if (++calls > 400) return calls;
   let x = ${r.of(['0', '1', 'a', 'b', '0.5', '-0'])}, y = ${r.of(['0', '1', 'a', 'c', '1e9'])}, z = ${r.of(OTHERS)}, up = ${r.of(SMALL)}, key = ${r.of(['"p"', '"r"'])};
   let arr = ${array}, ta = new ${r.of(TYPED)}(${r.of(['8', '[1, 2, 3, 200, -5, 1.5]', 'new ArrayBuffer(16)', 'new ArrayBuffer(16, { maxByteLength: 32 })'])}), s = ${r.of(['"hello"', '"12\\u00e9x"', '""', '"ab" + a'])};
@@ -200,6 +219,8 @@ Old.prototype.a = 7;
 function Odd(a) { this.a = a; this.b = new.target === Odd; this.c = new Point(a, this); this.c.b = 0; }
 class Fields { a = 1; #hidden = 2; b = this.a + this.#hidden; constructor(x) { this.x = x; } }
 const K = 5;
+const SHAPES = [{ name: 'a', a: 1, b: undefined }, { name: 'b', a: undefined, b: 'x', f: undefined }, { name: 'none', b: null, f: (o) => o.a }, { a: false, b: true, name: 'a', list: [undefined, 1] }, { name: 'list', a: {}, list: [] },
+  { name: 'b', a: undefined, b: undefined, f: (o) => undefined, list: undefined }, Object.assign(Object.create(null), { name: 'a', a: 0.5 }), { name: 'f', a: '', b: NaN, list: [null] }];
 var g = 3;
 class Base { constructor(v) { this.v = v; } add(n) { return this.v + n; } mix(n) { this.v = n; return this.v | 0; } over(n) { return n - 1; } get dbl() { return this.v * 2; } }
 class Sub extends Base { constructor(v) { super(v); this.extra = 1; } over(n) { return super.over(n) + this.extra; } }

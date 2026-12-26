@@ -63,11 +63,14 @@ node tools/test262.mjs --compare                          # against tests/test26
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
+node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.
 - A change in the engine (`src/`, except `node_*.blood`) needs all of test262 and Node's tests before it is
   pushed. A change in one module needs its own tests and those of what depends on it.
+- A change of the JIT also needs `jitfuzz` and `packagetest`: they find what the suites do not. `tools/jitbisect.mjs`
+  finds the piece of machine code that is wrong.
 - Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
 - Refresh a baseline (`--save`) only from a full run without regressions.
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:

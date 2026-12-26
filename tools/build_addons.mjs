@@ -15,14 +15,15 @@ const TEST = path.join(NODE_DIR, 'test');
 export const ADDON_SUITES = ['js-native-api', 'node-api', 'addons'];
 /** The library of a suite that is not made of addons. */
 export const FIXTURES = { ffi: 'ffi/fixture_library' };
-const INCLUDES = ['src', 'deps/uv/include', 'deps/v8/include'].map((d) => path.join(NODE_DIR, d));
+const INCLUDES = ['src', 'deps/uv/include', 'deps/v8/include', 'deps/zlib'].map((d) => path.join(NODE_DIR, d));
 
 const isDir = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
 export const addonDirs = (suite) => (isDir(path.join(TEST, suite)) ? fs.readdirSync(path.join(TEST, suite)).filter((d) => isDir(path.join(TEST, suite, d))).map((d) => `${suite}/${d}`) : []);
 
 /** A .gyp file is a Python literal: with comments, which JavaScript does not have, it is one of ours too. */
 function readGyp(file) {
-  const text = fs.readFileSync(file, 'utf8').replace(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|#.*/g, (all, string) => string ?? '');
+  const text = fs.readFileSync(file, 'utf8').replace(/('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|#.*/g, (all, string) => string ?? '')
+    .replace(/(['"])\s*\n\s*\1/g, ''); // strings next to each other are one
   return vm.runInNewContext(`(${text})`);
 }
 
@@ -37,14 +38,17 @@ function command(cmd, args, cwd) {
 }
 
 /** `sources` of a target, with those that its conditions add on Linux. */
-const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions ?? []).flatMap(([when, then]) => (when.replaceAll(' ', '') === 'OS=="linux"' ? then.sources ?? [] : []))];
+const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions ?? []).flatMap(([when, then, otherwise]) => {
+  const part = when.replaceAll(' ', '') === 'OS=="linux"' ? then : when.startsWith('OS in "aix') ? otherwise : undefined;
+  return part === undefined ? [] : sourcesOf(part);
+})];
 
 /** Builds the targets of one directory that are not up to date. Returns { target: error } of those that failed. */
 async function buildDir(dir) {
   const cwd = path.join(TEST, dir), gyp = path.join(cwd, 'binding.gyp'), failed = {};
   if (!fs.existsSync(gyp)) return failed;
-  const out = path.join(cwd, 'build/Release');
-  for (const target of readGyp(gyp).targets) {
+  const out = path.join(cwd, 'build/Release'), { targets } = readGyp(gyp);
+  for (const target of targets) {
     const sources = sourcesOf(target);
     if (target.type === 'none' || sources.length === 0) continue;
     const file = path.join(out, `${target.target_name}.${target.type === 'shared_library' ? 'so' : 'node'}`);
@@ -57,6 +61,11 @@ async function buildDir(dir) {
       ...(target.defines ?? []).map((d) => `-D${d}`), ...INCLUDES.map((d) => `-I${d}`), ...sources, '-o', `${file}.new`];
     const error = await command(cpp ? 'g++' : 'gcc', args, cwd);
     if (error) failed[target.target_name] = error; else fs.renameSync(`${file}.new`, file);
+  }
+  const place = (p) => path.resolve(cwd, p.replace('<(PRODUCT_DIR)', out).replace('<(source_dir)', cwd));
+  for (const { files, destination } of targets.flatMap((t) => t.copies ?? [])) {
+    fs.mkdirSync(place(destination), { recursive: true });
+    for (const file of files) if (fs.existsSync(place(file))) fs.copyFileSync(place(file), path.join(place(destination), path.basename(file)));
   }
   return failed;
 }

@@ -1,0 +1,160 @@
+/// The library that addons written for the C++ API of V8 and Node find it in, made at run time.
+///
+/// It is made like the one with Node-API (napi_shim.blood) and shares its state block, stacks and way back to Blood.
+/// It holds a stub for every mangled name of v8_table.blood. A call leaves two registers of floating point and
+/// may return two words, as C++ needs; the few functions that are called most, or by other threads, are machine code
+/// that never leaves the addon's stack (v8_direct.blood).
+namespace bode
+
+/// Marks the number of a function of this library among what `enter` and `resume` return.
+pub const V8_CALL: u64 = 0x20000000
+
+/// Room for the vtables that addons refer to by name, after the dynamic section.
+pub const V8_TABLE_SIZE: u64 = 512
+
+pub fn le64(v: u64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = ((v >> (i * 8)) & 255).to_u8() }
+    b
+}
+
+/// The library. `block` is the state block of the other one.
+pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes {
+    let s = new_shim()
+    // enter from an addon: eax is the number. The frame has the layout that NapiArgs reads, with xmm1 after xmm0.
+    let wrong = s.code.len()
+    s.put([0x31, 0xc0, 0xc3])                                                 // xor eax, eax; ret
+    s.align()
+    let common = s.code.len()
+    s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0, 0x49, 0xba])             // mov r11, fs:0; mov r10, block
+    s.put(le64(block))
+    s.put([0x4d, 0x3b, 0x5a, (ST_THREAD * 8).to_u8()])                        // cmp r11, [r10+thread]
+    s.back_to([0x0f, 0x85], wrong)                                            // jne wrong
+    s.put([0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])       // push rbp, rbx, r12 to r15
+    s.put([0x48, 0x83, 0xec, 0x10, 0xf2, 0x0f, 0x11, 0x04, 0x24])             // sub rsp, 16; movsd [rsp], xmm0
+    s.put([0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x08])                               // movsd [rsp+8], xmm1
+    s.put([0x41, 0x51, 0x41, 0x50, 0x51, 0x52, 0x56, 0x57])                   // push r9, r8, rcx, rdx, rsi, rdi
+    s.put([0x49, 0x89, 0x62, (ST_FRAME * 8).to_u8()])                         // mov [r10+frame], rsp
+    s.put([0x48, 0x8d, 0x4c, 0x24, 0xc0, 0x48, 0x83, 0xe1, 0xf0])             // lea rcx, [rsp-64]; and rcx, -16
+    s.put([0x49, 0x89, 0x4a, (ST_CO_SP * 8).to_u8()])                         // mov [r10+co_sp], rcx
+    s.put([0x0d, 0, 0, 0, 0x20])                                              // or eax, V8_CALL
+    s.put([0x49, 0x8b, 0x62, (ST_MAIN_SP * 8).to_u8()])                       // mov rsp, [r10+main_sp]
+    s.put(x64_restore())
+    s.align()
+    // resume(frame, rax): rdx, xmm0 and xmm1 come from the frame
+    s.define("bode_v8_resume")
+    s.put([0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0xba])
+    s.put(le64(block))
+    s.put([0x49, 0x89, 0x62, (ST_MAIN_SP * 8).to_u8()])                       // mov [r10+main_sp], rsp
+    s.put([0x48, 0x89, 0xfc, 0x48, 0x89, 0xf0])                               // mov rsp, rdi; mov rax, rsi
+    s.put([0x48, 0x8b, 0x54, 0x24, 0x10])                                     // mov rdx, [rsp+16]
+    s.put([0xf2, 0x0f, 0x10, 0x44, 0x24, 0x30, 0xf2, 0x0f, 0x10, 0x4c, 0x24, 0x38]) // movsd xmm0, [rsp+48]; movsd xmm1, [rsp+56]
+    s.put([0x48, 0x83, 0xc4, 0x40])                                           // add rsp, 64
+    s.put(x64_restore())
+    s.align()
+    // share(control): one more owner of a std::shared_ptr
+    s.define("bode_v8_share")
+    s.put([0xf0, 0xff, 0x47, 0x08, 0xc3])                                     // lock inc dword [rdi+8]; ret
+    s.align()
+    // release(control): one less; the last disposes of the object, then of the control block
+    s.define("bode_v8_release")
+    s.put([0x53, 0x48, 0x89, 0xfb, 0xf0, 0xff, 0x4b, 0x08, 0x75, 0x18])       // push rbx; mov rbx, rdi; lock dec [rbx+8]; jnz out
+    s.put([0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x50, 0x10])             // mov rax, [rbx]; mov rdi, rbx; call [rax+16]
+    s.put([0xf0, 0xff, 0x4b, 0x0c, 0x75, 0x09])                               // lock dec [rbx+12]; jnz out
+    s.put([0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x50, 0x18])             // mov rax, [rbx]; mov rdi, rbx; call [rax+24]
+    s.put([0x5b, 0xc3])                                                       // out: pop rbx; ret
+    s.align()
+    // mark(data, length, word): the deleter of memory that Blood owns
+    s.define("bode_v8_mark")
+    s.put([0xc7, 0x02, 1, 0, 0, 0, 0xc3])                                     // mov dword [rdx], 1; ret
+    s.align()
+    s.define("bode_v8_nothing")
+    s.put([0x31, 0xc0, 0xc3])
+    s.align()
+    // methods of an ArrayBuffer::Allocator: (this, length) or (this, address, length)
+    s.define("bode_v8_allocate")
+    s.put([0xbf, 1, 0, 0, 0])                                                 // mov edi, 1; calloc(1, length)
+    s.put(code_jump(addresses[DIRECT_CALLOC]))
+    s.align()
+    s.define("bode_v8_allocate_any")
+    s.put([0x48, 0x89, 0xf7])                                                 // mov rdi, rsi
+    s.put(code_jump(addresses[DIRECT_MALLOC]))
+    s.align()
+    s.define("bode_v8_free")
+    s.put([0x48, 0x89, 0xf7])
+    s.put(code_jump(addresses[DIRECT_FREE]))
+    s.align()
+    s.define("bode_v8_most")
+    s.put([0x48, 0xb8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0, 0xc3])    // mov rax, 2^53 - 1; ret
+    s.align()
+    s.define("bode_v8_free_this")
+    s.put(code_jump(addresses[DIRECT_FREE]))
+    s.align()
+    // v8::AllocationProfile of ours: the address of the root, then the vector of samples
+    s.define("bode_v8_profile_root")
+    s.put([0x48, 0x8b, 0x47, 0x08, 0xc3])                                      // mov rax, [rdi + 8]; ret
+    s.align()
+    s.define("bode_v8_profile_samples")
+    s.put([0x48, 0x8d, 0x47, 0x10, 0xc3])                                      // lea rax, [rdi + 16]; ret
+    s.align()
+    for k in 0..VISIT_KINDS { s.define("bode_v8_visit$k"); s.put(v8_visitor_code(k)); s.align() }
+    let id: u32 = 0
+    for chunk in V8_NAMES {
+        for row in chunk.split(" ") {
+            for name in row.split("|") { s.define(name) }
+            if id < V8_END_DIRECT { s.put(v8_direct_code(id, block, isolate, addresses)) }
+            else {
+                s.put([0xf3, 0x0f, 0x1e, 0xfa, 0xb8])                         // endbr64; mov eax, id
+                s.word32(id.to_u64())
+                s.back_to([0xe9], common)
+            }
+            s.align()
+            id += 1
+        }
+    }
+    let at = SHIM_STATE_AT
+    for t in V8_TABLES { s.define_data(t, at, V8_TABLE_SIZE); at += V8_TABLE_SIZE }
+    let code = (s.symbols.len() * 160 + 0x10000) & ~0xFFFFu64
+    s.library("libbode-v8.so", code, (code + s.code.len() + 0x1FFFF) & ~0xFFFFu64, at)
+}
+
+/// Functions start at even addresses: C++ tells virtual methods from others by the lowest bit.
+priv fn Shim.align(mut s: Shim) { while s.code.len() % 16 != 0 { s.code.push_byte(0xcc) } }
+
+/// The mangled name of function `id`.
+pub fn v8_mangled(id: u32) -> str {
+    let n: u32 = 0
+    for chunk in V8_NAMES { for row in chunk.split(" ") { if n == id { for name in row.split("|") { return name.clone() } }; n += 1 } }
+    "?"
+}
+
+/// `_ZN2v86String3NewE…` as `v8::String::New`: the names only, which is what a message needs.
+pub fn v8_readable(mangled: str) -> str {
+    let b: [u8] = mangled
+    let i: u64 = 2
+    let out = ""
+    if b.len() < 4 { return mangled.clone() }
+    if b[2] == 84 { i = 4 } // _ZTV, _ZTI
+    let nested = b[i] == 78
+    if nested { i += 1 }
+    while i < b.len() && (b[i] == 75 || b[i] == 82) { i += 1 } // const, &
+    loop {
+        if i >= b.len() { break }
+        if b[i] >= 48 && b[i] <= 57 {
+            let n: u64 = 0
+            while i < b.len() && b[i] >= 48 && b[i] <= 57 { n = n * 10 + (b[i] - 48).to_u64(); i += 1 }
+            if i + n > b.len() { return mangled.clone() }
+            if out != "" { out = "$out::" }
+            out = "$out${std.bytes.to_str(b[i..i + n]) ?? ""}"
+            i += n
+        } else if i + 1 < b.len() && (b[i] == 67 || b[i] == 68) && b[i + 1] >= 48 && b[i + 1] <= 57 {
+            let last = out.split("::")
+            let name = ""
+            for part in last { name = part.clone() }
+            out = if b[i] == 67 { "$out::$name" } else { "$out::~$name" }
+            i += 2
+        } else { break }
+        if !nested { break }
+    }
+    if out == "" { mangled.clone() } else { out }
+}

@@ -1,0 +1,560 @@
+/// V8's C++ API: primitive values, strings, symbols, numbers, conversions and the questions of v8::Value.
+///
+/// A method gets the slot of its object as `this`, a function that may fail gives an empty handle (0) or `Nothing`.
+namespace bode
+
+/// Maybe<bool>, Maybe<int32_t> and Maybe<uint32_t>: in one register, the first byte says whether there is something.
+@inline
+pub fn just_bool(b: bool) -> u64 { if b { 257 } else { 1 } }
+@inline
+pub fn just_u32(n: u32) -> u64 { 1 | (n.to_u64() << 32) }
+
+@inline
+pub fn flag(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// What a function that returns a double leaves for the way back.
+@inline
+pub fn NapiArgs.give_double(a: NapiArgs, n: f64) needs { Io } { poke64(a.frame + 48, std.f64.to_bits(n)) }
+/// The second word of a result.
+@inline
+pub fn NapiArgs.give_second(a: NapiArgs, w: u64) needs { Io } { poke64(a.frame + 16, w) }
+
+/// Calls method `name` of the prototype at `slot` of the intrinsics.
+pub fn Vm.v8_method(mut vm: Vm, slot: u64, name: str, this: Value, args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let .Obj(p) = vm.proto_of(slot) else { return .Undef }
+    let k = PropKey.Atom(vm.intern_str(name))
+    let f = vm.get(p, k)?
+    vm.call(f, this, args)?
+}
+
+/// Calls `object.name(...)` of the global object, such as JSON.parse.
+pub fn Vm.v8_static(mut vm: Vm, object: str, name: str, args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let k = PropKey.Atom(vm.intern_str(object))
+    let o = vm.get(vm.global, k)?
+    let m = PropKey.Atom(vm.intern_str(name))
+    let f = vm.get_v(o, m)?
+    vm.call(f, o, args)?
+}
+
+/// The string of a handle, NONE for anything else.
+pub fn Vm.v8_str(vm: Vm, slot: u64) -> u32 needs { Io } { if vm.v8_value(slot) is .Str(s) { s } else { NONE } }
+
+/// A string from C memory: `len` < 0 for one that ends with NUL. 0 when it is too long.
+priv fn Vm.v8_string(mut vm: Vm, at: u64, len: i32, kind: u8, internalized: bool) -> u64 needs { Io } {
+    if len == 0 || at == 0 { return vm.node.v8.isolate + ISO_ROOTS + 40 }
+    let u = units_at(at, if len < 0 { NAPI_AUTO_LENGTH } else { len.to_u64() }, kind)
+    if u.len() > MAX_STRING { return 0 }
+    if u.len() == 0 { return vm.node.v8.isolate + ISO_ROOTS + 40 }
+    let v = if internalized { Value.Str(vm.intern(u)) } else { vm.new_str(move u) }
+    vm.v8_local(v)
+}
+
+/// The cell of an external string and its resource; 0 for others.
+priv fn Vm.v8_resource(vm: Vm, s: u32) -> u64 needs { Io } {
+    if s.to_u64() >= vm.node.v8.of_str.len() { return 0 }
+    let c = vm.node.v8.of_str[s.to_u64()]
+    if c == NONE || vm.node.v8.cells[c.to_u64()].flags & VC_STATE == 0 { return 0 }
+    vm.node.v8.cells[c.to_u64()].at
+}
+
+priv fn Vm.v8_is_latin1(vm: Vm, s: u32) -> bool {
+    for c in vm.chars(s) { if c > 255 { return false } }
+    true
+}
+
+/// Gives a string the resource whose text it has.
+priv fn Vm.v8_attach(mut vm: Vm, v: Value, resource: u64, latin1: bool) needs { Io } {
+    let at = vm.v8_tag(v) - 1
+    let c = peek32(at + CELL_INDEX).to_u64()
+    vm.node.v8.cells[c].flags |= VC_STATE
+    poke64(at, vm.node.v8.isolate + 4096 + (if latin1 { MAP_EXTERNAL_LATIN1 } else { MAP_EXTERNAL_UTF16 }) * 64 + 1)
+    poke64(at + CELL_RESOURCE, resource)
+}
+
+priv fn Vm.v8_external_string(mut vm: Vm, resource: u64, latin1: bool) -> u64 needs { Io } {
+    let table = peek64(resource)
+    let at = vm.v8_plain_call(peek64(table + 72), resource, 0)
+    let n = vm.v8_plain_call(peek64(table + 80), resource, 0)
+    if n > MAX_STRING { return 0 }
+    if n == 0 { let _ = vm.v8_plain_call(peek64(table + 48), resource, 0); return vm.node.v8.isolate + ISO_ROOTS + 40 }
+    let v = vm.new_str(units_at(at, n, if latin1 { TEXT_LATIN1 } else { TEXT_UTF16 }))
+    vm.handles.push(v)
+    vm.v8_attach(v, resource, latin1)
+    vm.v8_local(v)
+}
+
+/// Calls a C function that may call us; its exceptions go nowhere.
+pub fn Vm.v8_plain_call(mut vm: Vm, target: u64, a: u64, b: u64) -> u64 needs { Io } {
+    let level = vm.v8_level_open()
+    let r = vm.v8_talk(target, a, b, 0, 0)
+    let _ = vm.v8_level_close(level)
+    r
+}
+
+/// UTF-8 of a string; without `replace`, halves of surrogate pairs stay as they are.
+priv fn Vm.v8_utf8(vm: Vm, s: u32, replace: bool) -> Vec<u8> { if replace { std.bytes.of_str(vm.str_to_utf8(s)).view_of().to_vec() } else { wtf8_of(vm.chars(s)) } }
+
+/// WriteUtf8V2(isolate, buffer, capacity, flags, processed)
+priv fn Vm.v8_write_utf8(mut vm: Vm, a: NapiArgs) -> u64 needs { Io } {
+    let s = vm.v8_str(a.at(0))
+    if s == NONE { return 0 }
+    let flags = a.uint32(4)
+    let room = a.at(3)
+    let end = flags & 1 != 0
+    if end { if room == 0 { return 0 }; room -= 1 }
+    let b = vm.v8_utf8(s, flags & 2 != 0)
+    let n = std.num.min(b.len(), room)
+    while n > 0 && n < b.len() && b[n] & 0xC0 == 0x80 { n -= 1 }
+    if n > 0 { let _ = Native.copy_in(a.at(2), b, n) }
+    if a.at(5) != 0 {
+        let units: u64 = 0
+        for i in 0..n { if b[i] & 0xC0 != 0x80 { units += if b[i] >= 0xF0 { 2 } else { 1 } } }
+        poke64(a.at(5), units)
+    }
+    if end { poke8(a.at(2) + n, 0); return n + 1 }
+    n
+}
+
+/// Fills a String::Utf8Value (UTF-8) or String::Value (UTF-16) with a copy of the text of a value.
+priv fn Vm.v8_text_value(mut vm: Vm, a: NapiArgs, wide: bool) needs { Io } {
+    let at = a.at(0)
+    poke64(at, 0)
+    if wide { poke32(at + 8, 0) } else { poke64(at + 8, 0) }
+    if a.at(2) == 0 { return }
+    let v = vm.v8_value(a.at(2))
+    let .Ok(t) = try vm.to_string_value(v) else { vm.exc = .Undef; return }
+    let .Str(s) = t else { return }
+    if wide {
+        let u = vm.units(s)
+        let to = Native.malloc(u.len() * 2 + 2)
+        if u.len() > 0 { let _ = Native.copy_units_in(to, u, u.len() * 2) }
+        std.ffi.MutPtr.from_raw<u16>(to + u.len() * 2).write(0u16)
+        poke64(at, to)
+        poke32(at + 8, u.len().to_u32())
+        return
+    }
+    let b = vm.v8_utf8(s, true)
+    let to = Native.malloc(b.len() + 1)
+    if b.len() > 0 { let _ = Native.copy_in(to, b, b.len()) }
+    poke8(to + b.len(), 0)
+    poke64(at, to)
+    poke64(at + 8, b.len())
+}
+
+/// A private symbol for the API.
+pub fn Vm.v8_private(mut vm: Vm, name: Value) -> Value {
+    vm.syms.push(Sym { desc: name, registered: NONE, is_private: true })
+    .Sym((vm.syms.len() - 1).to_u32())
+}
+
+/// Symbol::ForApi and Private::ForApi: one per name.
+priv fn Vm.v8_for_api(mut vm: Vm, slot: u64, private: bool) -> u64 needs { Io } {
+    let s = vm.v8_str(slot)
+    if s == NONE { return 0 }
+    let atom = vm.atom_of(s)
+    let had = if private { vm.node.v8.api_privates.lookup(atom) } else { vm.node.v8.api_symbols.lookup(atom) }
+    if had is .Some(sy) { return vm.v8_local(.Sym(sy)) }
+    let v = if private { vm.v8_private(.Str(atom)) } else { vm.new_symbol(.Str(atom)) }
+    if v is .Sym(sy) { if private { vm.node.v8.api_privates.insert(atom, sy) } else { vm.node.v8.api_symbols.insert(atom, sy) } }
+    vm.v8_local(v)
+}
+
+/// The class name that the Is… functions of typed arrays ask for.
+priv fn Vm.v8_ta_is(vm: Vm, slot: u64, kind: u8) -> bool needs { Io } {
+    if vm.v8_value(slot) is .Obj(o) { if vm.objs[o.to_u64()].kind is .TypedArray { kind: k, .. } { return k == kind } }
+    false
+}
+
+priv fn Vm.v8_fn_is(vm: Vm, o: u32, asynchronous: bool) -> bool {
+    if vm.objs[o.to_u64()].kind is .Closure { proto, .. } { let p = vm.protos[proto.to_u64()]; return if asynchronous { p.is_async } else { p.is_generator } }
+    false
+}
+
+/// The questions Value::Is…().
+priv fn Vm.v8_is(vm: Vm, id: u32, slot: u64) -> bool needs { Io } {
+    let v = vm.v8_value(slot)
+    if slot != 0 && vm.v8_data_kind(v) != 0 { return false }
+    match id {
+        V_VALUE_FULL_IS_UNDEFINED => return v is .Undef,
+        V_VALUE_FULL_IS_NULL => return v is .Null,
+        V_VALUE_FULL_IS_TRUE => return v is .Bool(b) && b,
+        V_VALUE_FULL_IS_FALSE => return v is .Bool(b) && !b,
+        V_VALUE_FULL_IS_STRING => return v is .Str(_),
+        V_VALUE_IS_BOOLEAN => return v is .Bool(_),
+        V_VALUE_IS_NUMBER => return v is .Num(_),
+        V_VALUE_IS_INT32 => return v is .Num(n) && to_int32(n).to_f64() == n && !(n == 0.0 && std.f64.to_bits(n) != 0),
+        V_VALUE_IS_UINT32 => return v is .Num(n) && to_uint32(n).to_f64() == n && !(n == 0.0 && std.f64.to_bits(n) != 0),
+        V_VALUE_IS_NAME => return v is .Str(_) | .Sym(_),
+        V_VALUE_IS_SYMBOL => return v is .Sym(_),
+        V_VALUE_IS_BIG_INT => return v is .BigInt(_),
+        V_VALUE_IS_PRIMITIVE => return !(v is .Obj(_)),
+        V_VALUE_IS_OBJECT => return v is .Obj(o) && !(vm.objs[o.to_u64()].kind is .External { .. }),
+        V_VALUE_IS_FUNCTION => return vm.is_callable(v),
+        V_VALUE_IS_WASM_NULL | V_VALUE_IS_WASM_MEMORY_MAP_DESCRIPTOR => return false,
+        _ => {},
+    }
+    let .Obj(o) = v else { return false }
+    let class = vm.objs[o.to_u64()].class
+    let k = vm.objs[o.to_u64()].kind
+    match id {
+        V_VALUE_IS_ARRAY => k is .Array { .. },
+        V_VALUE_IS_EXTERNAL => k is .External { .. },
+        V_VALUE_IS_DATE => k is .Date(_),
+        V_VALUE_IS_REG_EXP => k is .RegExp { .. },
+        V_VALUE_IS_PROMISE => k is .Promise { .. },
+        V_VALUE_IS_PROXY => k is .Proxy { .. } && vm.v8_plain_proxy(o),
+        V_VALUE_IS_MAP => k is .MapData { is_set, weak, .. } && !is_set && !weak,
+        V_VALUE_IS_SET => k is .MapData { is_set, weak, .. } && is_set && !weak,
+        V_VALUE_IS_WEAK_MAP => k is .MapData { is_set, weak, .. } && !is_set && weak && class != CLASS_FINREG,
+        V_VALUE_IS_WEAK_SET => k is .MapData { is_set, weak, .. } && is_set && weak,
+        V_VALUE_IS_WEAK_REF => k is .WeakRef(_),
+        V_VALUE_IS_MAP_ITERATOR | V_VALUE_IS_SET_ITERATOR => {
+            let p = vm.objs[o.to_u64()].proto
+            k is .BuiltinIter { .. } && p is .Obj(x) && x == vm.intr[if id == V_VALUE_IS_MAP_ITERATOR { I_MAP_ITER_PROTO } else { I_SET_ITER_PROTO }]
+        },
+        V_VALUE_IS_NATIVE_ERROR => k is .Error(_),
+        V_VALUE_IS_ARGUMENTS_OBJECT => k is .Arguments | .MappedArgs { .. },
+        V_VALUE_IS_ASYNC_FUNCTION => vm.v8_fn_is(o, true),
+        V_VALUE_IS_GENERATOR_FUNCTION => vm.v8_fn_is(o, false),
+        V_VALUE_IS_GENERATOR_OBJECT => k is .Generator { kind, .. } && (kind == 0 || kind == 2),
+        V_VALUE_IS_BOOLEAN_OBJECT => k is .Primitive(p) && p is .Bool(_),
+        V_VALUE_IS_NUMBER_OBJECT => k is .Primitive(p) && p is .Num(_),
+        V_VALUE_IS_STRING_OBJECT => k is .Primitive(p) && p is .Str(_),
+        V_VALUE_IS_SYMBOL_OBJECT => k is .Primitive(p) && p is .Sym(_),
+        V_VALUE_IS_BIG_INT_OBJECT => k is .Primitive(p) && p is .BigInt(_),
+        V_VALUE_IS_ARRAY_BUFFER => vm.buffer_info(v) is .Some(b) && !b.shared,
+        V_VALUE_IS_SHARED_ARRAY_BUFFER => vm.buffer_info(v) is .Some(b) && b.shared,
+        V_VALUE_IS_ARRAY_BUFFER_VIEW => k is .TypedArray { .. } | .DataView { .. },
+        V_VALUE_IS_TYPED_ARRAY => k is .TypedArray { .. },
+        V_VALUE_IS_DATA_VIEW => k is .DataView { .. },
+        V_VALUE_IS_MODULE_NAMESPACE_OBJECT => k is .ModuleNs { .. },
+        V_VALUE_IS_WASM_MEMORY_OBJECT => k is .Wasm { kind, .. } && kind == WK_MEMORY,
+        V_VALUE_IS_WASM_MODULE_OBJECT => k is .Wasm { kind, .. } && kind == WK_MODULE,
+        _ => false,
+    }
+}
+
+/// Integer::Value and Value::IntegerValue.
+priv fn v8_to_i64(n: f64) -> i64 {
+    if std.f64.is_nan(n) { return 0 }
+    if n >= 9223372036854775807.0 { return std.i64.MAX }
+    if n <= -9223372036854775808.0 { return std.i64.MIN }
+    std.f64.trunc(n).to_i64()
+}
+
+priv fn Vm.v8_number(vm: Vm, slot: u64) -> f64 needs { Io } { if vm.v8_value(slot) is .Num(n) { n } else { 0.0 } }
+
+priv fn Vm.v8_bigint(vm: Vm, slot: u64) -> std.bigint.BigInt needs { Io } {
+    if vm.v8_value(slot) is .BigInt(b) { vm.big(b) } else { std.bigint.BigInt.from_u64(0) }
+}
+
+/// The primitive in a wrapper object.
+priv fn Vm.v8_unwrapped(vm: Vm, slot: u64) -> Value needs { Io } {
+    if vm.v8_value(slot) is .Obj(o) { if vm.objs[o.to_u64()].kind is .Primitive(p) { return p } }
+    .Undef
+}
+
+/// The text ToDetailString gives, made without running code of the program.
+priv fn Vm.v8_detail(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
+    match v {
+        .Sym(s) => vm.symbol_descriptive_string(s),
+        .Obj(o) => {
+            if vm.objs[o.to_u64()].kind is .Error(_) { return vm.stack_header(o) }
+            if vm.objs[o.to_u64()].kind is .Proxy { target, .. } { if target is .Obj(_) { return vm.v8_detail(target)? } }
+            if vm.is_callable(v) { return vm.v8_method(I_FUNCTION_PROTO, "toString", v, [])? }
+            let name = ""
+            if vm.peek_data(o, .Atom(A_CONSTRUCTOR)) is .Obj(c) { if vm.own_data_at(c, .Atom(A_NAME)) is .Str(s) { name = vm.str_to_utf8(s) } }
+            // objects with a toString of their own are told by their tag
+            let key = vm.intern_str("toString")
+            let usual = vm.own_data_at(vm.proto_of(I_OBJECT_PROTO).obj_id(), .Atom(key))
+            if name != "" && usual is .Obj(u) && vm.peek_data(o, .Atom(key)) is .Obj(t) && t == u { return vm.str_value("#<$name>") }
+            if vm.peek_data(o, .Sym(SYM_TO_STRING_TAG)) is .Str(s) { let tag = vm.str_to_utf8(s); return vm.str_value("[object $tag]") }
+            if vm.objs[o.to_u64()].kind is .TypedArray { kind, .. } { name = ta_name(kind) }
+            if name == "" { name = "Object" }
+            vm.str_value("[object $name]")
+        },
+        _ => vm.to_string_value(v)?,
+    }
+}
+
+/// Handles, primitives, conversions.
+pub fn Vm.v8_values(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        // ---- handles
+        V_HANDLE_SCOPE_EXTEND => {
+            let iso = a.at(0)
+            if peek32(iso + ISO_LEVEL) == peek32(iso + ISO_SEALED) && peek32(iso + ISO_LEVEL) > 0 { vm.napi_die("v8::HandleScope::CreateHandle()", "Cannot create a handle without a HandleScope") }
+            poke64(iso + ISO_LIMIT, vm.node.v8.handles_end)
+            peek64(iso + ISO_NEXT)
+        },
+        V_HANDLE_SCOPE_DELETE_EXTENSIONS => 0,
+        V_HANDLE_SCOPE_NUMBER_OF_HANDLES => (peek64(vm.node.v8.isolate + ISO_NEXT) - vm.node.v8.handles) / 8,
+        // EscapableHandleScopeBase(isolate): the slot for what escapes is outside, then it is a HandleScope
+        V_ESCAPABLE_SCOPE_MAKE => {
+            let (at, iso) = (a.at(0), a.at(1))
+            poke64(at + 24, vm.v8_slot(peek64(iso + ISO_ROOTS + 8)))
+            poke64(at, iso)
+            poke64(at + 8, peek64(iso + ISO_NEXT))
+            poke64(at + 16, peek64(iso + ISO_LIMIT))
+            poke32(iso + ISO_LEVEL, peek32(iso + ISO_LEVEL) + 1)
+            0
+        },
+        V_ESCAPABLE_SCOPE_ESCAPE_SLOT => {
+            let slot = peek64(a.at(0) + 24)
+            if peek64(slot) != peek64(vm.node.v8.isolate + ISO_ROOTS + 8) { vm.napi_die("EscapableHandleScope::Escape", "Escape value set twice") }
+            if a.at(1) == 0 { poke64(slot, peek64(vm.node.v8.isolate + ISO_ROOTS)); return 0 }
+            poke64(slot, peek64(a.at(1)))
+            slot
+        },
+        V_SEAL_HANDLE_SCOPE_MAKE => {
+            let (at, iso) = (a.at(0), a.at(1))
+            poke64(at, iso)
+            poke64(at + 8, peek64(iso + ISO_LIMIT))
+            poke32(at + 16, peek32(iso + ISO_SEALED))
+            poke64(iso + ISO_LIMIT, peek64(iso + ISO_NEXT))
+            poke32(iso + ISO_SEALED, peek32(iso + ISO_LEVEL))
+            0
+        },
+        V_SEAL_HANDLE_SCOPE_END => { let iso = peek64(a.at(0)); poke64(iso + ISO_LIMIT, peek64(a.at(0) + 8)); poke32(iso + ISO_SEALED, peek32(a.at(0) + 16)); 0 },
+        V_GLOBAL_GLOBALIZE_REFERENCE => vm.v8_global_new(a.at(1)),
+        V_GLOBAL_COPY_GLOBAL_REFERENCE => vm.v8_global_new(peek64(a.at(0))),
+        V_GLOBAL_DISPOSE_GLOBAL => { vm.v8_global_free(a.at(0)); 0 },
+        V_GLOBAL_CLEAR_WEAK => vm.v8_global_strong(a.at(0)),
+        V_GLOBAL_MAKE_WEAK => { vm.v8_global_weak(a.at(0), a.at(1), a.at(2), a.uint32(3) == 1, 0); 0 },
+        V_GLOBAL_MAKE_WEAK_PHANTOM => { vm.v8_global_weak(peek64(a.at(0)), 0, 0, false, a.at(0)); 0 },
+        V_GLOBAL_MOVE_GLOBAL_REFERENCE => { vm.v8_global_moved(peek64(a.at(0)), a.at(1)); 0 },
+        // Eternalize(isolate, value) gives a slot that stays
+        V_GLOBAL_ETERNALIZE => vm.v8_global_new(peek64(a.at(1))),
+        V_GLOBAL_TO_LOCAL_EMPTY => { vm.napi_die("v8::ToLocalChecked", "Empty MaybeLocal"); 0 },
+        V_GLOBAL_FROM_JUST_IS_NOTHING => { vm.napi_die("v8::FromJust", "Maybe value is Nothing"); 0 },
+        V_GLOBAL_INTERNAL_FIELD_OUT_OF_BOUNDS => { vm.napi_die("v8::ToCppValue", "Internal field out of bounds"); 0 },
+        V_GLOBAL_GET_FUNCTION_TEMPLATE_DATA => vm.v8_callback_data(a.at(1)),
+        V_INTERNAL_VERIFY_HANDLE_IS_NON_EMPTY => { if a.at(0) & 0xFF != 0 { vm.napi_die("v8::ReturnValue", "SetNonEmpty() called with empty handle.") }; 0 },
+        V_INTERNAL_SHOULD_THROW_ON_ERROR => 0,
+        // ---- strings
+        V_STRING_NEW_FROM_UTF8 | V_STRING_NEW_FROM_UTF8_LITERAL => vm.v8_string(a.at(1), a.int32(3), TEXT_UTF8, a.uint32(2) == 1),
+        V_STRING_NEW_FROM_ONE_BYTE => vm.v8_string(a.at(1), a.int32(3), TEXT_LATIN1, a.uint32(2) == 1),
+        V_STRING_NEW_FROM_TWO_BYTE => vm.v8_string(a.at(1), a.int32(3), TEXT_UTF16, a.uint32(2) == 1),
+        V_STRING_NEW_EXTERNAL_ONE_BYTE => vm.v8_external_string(a.at(1), true),
+        V_STRING_NEW_EXTERNAL_TWO_BYTE => vm.v8_external_string(a.at(1), false),
+        V_STRING_CONCAT => { let r = vm.concat(vm.v8_str(a.at(1)), vm.v8_str(a.at(2)))?; vm.v8_local(r) },
+        V_STRING_LENGTH => { let s = vm.v8_str(a.at(0)); if s == NONE { 0 } else { vm.str_len(s) } },
+        V_STRING_UTF8_LENGTH_V2 => { let s = vm.v8_str(a.at(0)); if s == NONE { 0 } else { vm.v8_utf8(s, false).len() } },
+        V_STRING_WRITE_UTF8_V2 => vm.v8_write_utf8(a),
+        // WriteV2(isolate, offset, length, buffer, flags)
+        V_STRING_WRITE_V2 | V_STRING_WRITE_ONE_BYTE_V2 => {
+            let s = vm.v8_str(a.at(0))
+            if s == NONE { return 0 }
+            let from = a.uint32(2).to_u64()
+            let n = std.num.min(a.uint32(3).to_u64(), std.num.max(vm.str_len(s), from) - from)
+            let u = vm.chars(s)[from..from + n].to_vec()
+            let to = a.at(4)
+            if id == V_STRING_WRITE_V2 {
+                if n > 0 { let _ = Native.copy_units_in(to, u, n * 2) }
+                if a.uint32(5) & 1 != 0 { std.ffi.MutPtr.from_raw<u16>(to + n * 2).write(0u16) }
+            } else {
+                let b: Vec<u8> = Vec.with_capacity(n)
+                for c in u { b.push((c & 255).to_u8()) }
+                if n > 0 { let _ = Native.copy_in(to, b, n) }
+                if a.uint32(5) & 1 != 0 { poke8(to + n, 0) }
+            }
+            0
+        },
+        V_STRING_IS_ONE_BYTE | V_STRING_CONTAINS_ONLY_ONE_BYTE => flag(vm.v8_is_latin1(vm.v8_str(a.at(0)))),
+        V_STRING_STRING_EQUALS => flag(vm.strict_equals(vm.v8_value(a.at(0)), vm.v8_value(a.at(1)))),
+        V_STRING_INTERNALIZE_STRING => { let s = vm.atom_of(vm.v8_str(a.at(0))); vm.v8_local(.Str(s)) },
+        V_STRING_UTF8_VALUE_MAKE => { vm.v8_text_value(a, false); 0 },
+        V_STRING_VALUE_MAKE => { vm.v8_text_value(a, true); 0 },
+        V_STRING_UTF8_VALUE_END | V_STRING_VALUE_END => { Native.free(peek64(a.at(0))); poke64(a.at(0), 0); 0 },
+        // ValueView(isolate, string): the string, its characters, how many, whether they are bytes
+        V_STRING_VALUE_VIEW_MAKE => {
+            let (at, s) = (a.at(0), vm.v8_str(a.at(2)))
+            poke64(at, a.at(2))
+            let u = if s == NONE { [] } else { vm.units(s) }
+            let latin1 = s == NONE || vm.v8_is_latin1(s)
+            let to = Native.malloc(u.len() * 2 + 2)
+            if latin1 { let b: Vec<u8> = []; for c in u { b.push((c & 255).to_u8()) }; if b.len() > 0 { let _ = Native.copy_in(to, b, b.len()) } }
+            else { let _ = Native.copy_units_in(to, u, u.len() * 2) }
+            poke64(at + 8, to)
+            poke32(at + 16, u.len().to_u32())
+            poke8(at + 20, if latin1 { 1 } else { 0 })
+            0
+        },
+        V_STRING_VALUE_VIEW_END => { Native.free(peek64(a.at(0) + 8)); 0 },
+        V_STRING_VALUE_VIEW_CHECK_ONE_BYTE => 0,
+        V_STRING_IS_EXTERNAL => flag(vm.v8_resource(vm.v8_str(a.at(0))) != 0),
+        V_STRING_IS_EXTERNAL_ONE_BYTE | V_STRING_IS_EXTERNAL_TWO_BYTE => {
+            let c = vm.v8_resource(vm.v8_str(a.at(0)))
+            let latin1 = c != 0 && (peek64(c) - vm.node.v8.isolate - 4097) / 64 == MAP_EXTERNAL_LATIN1
+            flag(c != 0 && latin1 == (id == V_STRING_IS_EXTERNAL_ONE_BYTE))
+        },
+        V_STRING_GET_EXTERNAL_ONE_BYTE_STRING_RESOURCE | V_STRING_GET_EXTERNAL_STRING_RESOURCE_SLOW => {
+            let c = vm.v8_resource(vm.v8_str(a.at(0)))
+            if c == 0 { return 0 }
+            let latin1 = (peek64(c) - vm.node.v8.isolate - 4097) / 64 == MAP_EXTERNAL_LATIN1
+            if latin1 == (id == V_STRING_GET_EXTERNAL_ONE_BYTE_STRING_RESOURCE) { peek64(c + CELL_RESOURCE) } else { 0 }
+        },
+        // (String::Encoding*): 1 two bytes, 8 one byte
+        V_STRING_GET_EXTERNAL_STRING_RESOURCE_BASE_SLOW => {
+            let s = vm.v8_str(a.at(0))
+            let c = vm.v8_resource(s)
+            let latin1 = if c == 0 { vm.v8_is_latin1(s) } else { (peek64(c) - vm.node.v8.isolate - 4097) / 64 == MAP_EXTERNAL_LATIN1 }
+            poke32(a.at(1), if latin1 { 8 } else { 0 })
+            if c == 0 { 0 } else { peek64(c + CELL_RESOURCE) }
+        },
+        V_STRING_CAN_MAKE_EXTERNAL => { let s = vm.v8_str(a.at(0)); flag(s != NONE && vm.str_len(s) >= 16 && vm.v8_resource(s) == 0) },
+        V_STRING_MAKE_EXTERNAL_ONE_BYTE | V_STRING_MAKE_EXTERNAL_TWO_BYTE | V_STRING_MAKE_EXTERNAL_ONE_BYTE_ISOLATE | V_STRING_MAKE_EXTERNAL_TWO_BYTE_ISOLATE => {
+            let v = vm.v8_value(a.at(0))
+            let .Str(s) = v else { return 0 }
+            if vm.str_len(s) < 16 || vm.v8_resource(s) != 0 { return 0 }
+            let with = id == V_STRING_MAKE_EXTERNAL_ONE_BYTE_ISOLATE || id == V_STRING_MAKE_EXTERNAL_TWO_BYTE_ISOLATE
+            vm.v8_attach(v, a.at(if with { 2 } else { 1 }), id == V_STRING_MAKE_EXTERNAL_ONE_BYTE || id == V_STRING_MAKE_EXTERNAL_ONE_BYTE_ISOLATE)
+            1
+        },
+        V_STRING_EXTERNAL_ONE_BYTE_STRING_RESOURCE_UPDATE_DATA_CACHE | V_STRING_EXTERNAL_STRING_RESOURCE_UPDATE_DATA_CACHE => {
+            let at = a.at(0)
+            poke64(at + 8, vm.v8_plain_call(peek64(peek64(at) + 72), at, 0))
+            0
+        },
+        // ---- symbols
+        V_SYMBOL_NEW => { let d = if a.at(1) == 0 { Value.Undef } else { vm.v8_value(a.at(1)) }; let v = vm.new_symbol(d); vm.v8_local(v) },
+        V_SYMBOL_FOR => { let v = vm.v8_value(a.at(1)); let r = vm.v8_static("Symbol", "for", [v])?; vm.v8_local(r) },
+        V_SYMBOL_FOR_API => vm.v8_for_api(a.at(1), false),
+        V_PRIVATE_FOR_API => vm.v8_for_api(a.at(1), true),
+        V_PRIVATE_NEW => { let v = vm.v8_private(vm.v8_value(a.at(1))); vm.v8_local(v) },
+        V_SYMBOL_DESCRIPTION | V_PRIVATE_NAME => { let .Sym(s) = vm.v8_value(a.at(0)) else { return 0 }; vm.v8_local(vm.syms[s.to_u64()].desc) },
+        V_SYMBOL_GET_ITERATOR => vm.v8_local(.Sym(SYM_ITERATOR)),
+        V_SYMBOL_GET_ASYNC_ITERATOR => vm.v8_local(.Sym(SYM_ASYNC_ITERATOR)),
+        V_SYMBOL_GET_HAS_INSTANCE => vm.v8_local(.Sym(SYM_HAS_INSTANCE)),
+        V_SYMBOL_GET_TO_PRIMITIVE => vm.v8_local(.Sym(SYM_TO_PRIMITIVE)),
+        V_SYMBOL_GET_TO_STRING_TAG => vm.v8_local(.Sym(SYM_TO_STRING_TAG)),
+        V_SYMBOL_GET_IS_CONCAT_SPREADABLE => vm.v8_local(.Sym(SYM_IS_CONCAT_SPREADABLE)),
+        V_SYMBOL_GET_UNSCOPABLES => vm.v8_local(.Sym(SYM_UNSCOPABLES)),
+        V_SYMBOL_GET_MATCH => vm.v8_local(.Sym(SYM_MATCH)),
+        V_SYMBOL_GET_REPLACE => vm.v8_local(.Sym(SYM_REPLACE)),
+        V_SYMBOL_GET_SEARCH => vm.v8_local(.Sym(SYM_SEARCH)),
+        V_SYMBOL_GET_SPLIT => vm.v8_local(.Sym(SYM_SPLIT)),
+        V_SYMBOL_GET_DISPOSE => vm.v8_local(.Sym(SYM_DISPOSE)),
+        V_SYMBOL_GET_ASYNC_DISPOSE => vm.v8_local(.Sym(SYM_ASYNC_DISPOSE)),
+        V_NAME_GET_IDENTITY_HASH => (vm.hash_value(vm.v8_value(a.at(0))) & 0x3FFFFFFF) | 1,
+        // ---- numbers
+        V_NUMBER_NEW => { let n = a.double(); vm.v8_local(.Num(if std.f64.is_nan(n) { std.f64.NAN } else { n })) },
+        V_INTEGER_NEW | V_NUMBER_NEW_FROM_INT32 => vm.v8_slot(a.uint32(1).to_u64() << 32),
+        V_INTEGER_NEW_FROM_UNSIGNED | V_NUMBER_NEW_FROM_UINT32 => vm.v8_local(.Num(a.uint32(1).to_f64())),
+        V_NUMBER_VALUE => { a.give_double(vm.v8_number(a.at(0))); 0 },
+        V_INTEGER_VALUE => v8_to_i64(vm.v8_number(a.at(0))).cast_unsigned(),
+        V_INT32_VALUE => to_int32(vm.v8_number(a.at(0))).cast_unsigned().to_u64(),
+        V_UINT32_VALUE => to_uint32(vm.v8_number(a.at(0))).to_u64(),
+        V_BOOLEAN_VALUE => flag(vm.v8_value(a.at(0)) is .Bool(b) && b),
+        V_BIG_INT_NEW | V_BIG_INT_OBJECT_NEW => {
+            let v = vm.bigint_value(std.bigint.BigInt.from_i64(a.at(1).cast_signed()))
+            if id == V_BIG_INT_NEW { return vm.v8_local(v) }
+            let o = vm.to_object(v)?
+            vm.v8_local(.Obj(o))
+        },
+        V_BIG_INT_NEW_FROM_UNSIGNED => { let v = vm.bigint_value(std.bigint.BigInt.from_u64(a.at(1))); vm.v8_local(v) },
+        // (context, sign, count, words)
+        V_BIG_INT_NEW_FROM_WORDS => {
+            let n = a.int32(2)
+            if n < 0 || n > 1 << 24 { fail vm.throw_range("Maximum BigInt size exceeded") }
+            let b = std.bigint.BigInt.from_u64(0)
+            let i = n.to_u64()
+            while i > 0 { i -= 1; b = b.shl(64).bit_or(std.bigint.BigInt.from_u64(peek64(a.at(3) + i * 8))) }
+            if a.int32(1) != 0 { b = b.neg() }
+            let v = vm.bigint_value(move b)
+            vm.v8_local(v)
+        },
+        V_BIG_INT_INT64_VALUE | V_BIG_INT_UINT64_VALUE => {
+            let b = vm.v8_bigint(a.at(0))
+            let exact = if id == V_BIG_INT_INT64_VALUE { (try b.to_i64_checked()) is .Ok(_) } else { (try b.to_u64_checked()) is .Ok(_) }
+            if a.at(1) != 0 { poke8(a.at(1), if exact { 1 } else { 0 }) }
+            b.to_u64_wrapping()
+        },
+        V_BIG_INT_WORD_COUNT => big_words(vm.v8_bigint(a.at(0))).len(),
+        // (sign, count, words)
+        V_BIG_INT_TO_WORDS_ARRAY => {
+            let b = vm.v8_bigint(a.at(0))
+            let words = big_words(b)
+            if a.at(1) != 0 { poke32(a.at(1), if b.is_neg() { 1 } else { 0 }) }
+            let room = peek32(a.at(2)).to_u64()
+            for i in 0..std.num.min(words.len(), room) { poke64(a.at(3) + i * 8, words[i]) }
+            poke32(a.at(2), words.len().to_u32())
+            0
+        },
+        V_BOOLEAN_OBJECT_NEW => { let o = vm.to_object(.Bool(a.at(1) & 0xFF != 0))?; vm.v8_local(.Obj(o)) },
+        V_NUMBER_OBJECT_NEW => { let o = vm.to_object(.Num(a.double()))?; vm.v8_local(.Obj(o)) },
+        V_STRING_OBJECT_NEW | V_SYMBOL_OBJECT_NEW => { let o = vm.to_object(vm.v8_value(a.at(1)))?; vm.v8_local(.Obj(o)) },
+        V_BOOLEAN_OBJECT_VALUE_OF => flag(vm.v8_unwrapped(a.at(0)) is .Bool(b) && b),
+        V_NUMBER_OBJECT_VALUE_OF => { let n = if vm.v8_unwrapped(a.at(0)) is .Num(x) { x } else { 0.0 }; a.give_double(n); 0 },
+        V_STRING_OBJECT_VALUE_OF | V_SYMBOL_OBJECT_VALUE_OF | V_BIG_INT_OBJECT_VALUE_OF => { let v = vm.v8_unwrapped(a.at(0)); vm.v8_local(v) },
+        V_EXTERNAL_NEW => {
+            let o = vm.alloc(Kind.External { ptr: a.at(1), a: 0, b: 0, env: NONE, tagged: false }, .Null, CLASS_OBJECT)
+            vm.objs[o.to_u64()].extensible = false
+            vm.v8_local(.Obj(o))
+        },
+        V_EXTERNAL_VALUE => { let o = vm.v8_object(a.at(0)); if o == NONE { 0 } else { vm.v8_data_ptr(o) } },
+        V_TO_EXTERNAL_POINTER_TAG => a.at(0) & 0xFFFF,
+        // ---- conversions
+        V_VALUE_TO_STRING => { let v = vm.v8_value(a.at(0)); if v is .Str(_) { return a.at(0) }; vm.v8_in(a.at(1)); let r = vm.to_string_value(v)?; vm.v8_local(r) },
+        V_VALUE_TO_DETAIL_STRING => { let v = vm.v8_value(a.at(0)); let r = vm.v8_detail(v)?; vm.v8_local(r) },
+        V_VALUE_TO_NUMBER => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; vm.v8_local(.Num(n)) },
+        V_VALUE_TO_NUMERIC => { vm.v8_in(a.at(1)); let n = vm.to_numeric(vm.v8_value(a.at(0)))?; vm.v8_local(n) },
+        V_VALUE_TO_BIG_INT => { vm.v8_in(a.at(1)); let n = vm.to_bigint(vm.v8_value(a.at(0)))?; vm.v8_local(.BigInt(n)) },
+        V_VALUE_TO_PRIMITIVE => { vm.v8_in(a.at(1)); let n = vm.to_primitive(vm.v8_value(a.at(0)), 0)?; vm.v8_local(n) },
+        V_VALUE_TO_INTEGER => { vm.v8_in(a.at(1)); let n = vm.to_integer(vm.v8_value(a.at(0)))?; vm.v8_local(.Num(n)) },
+        V_VALUE_TO_INT32 => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; vm.v8_local(.Num(to_int32(n).to_f64())) },
+        V_VALUE_TO_UINT32 => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; vm.v8_local(.Num(to_uint32(n).to_f64())) },
+        V_VALUE_TO_BOOLEAN => { let b = vm.to_boolean(vm.v8_value(a.at(0))); vm.v8_local(.Bool(b)) },
+        V_VALUE_TO_OBJECT => { let v = vm.v8_value(a.at(0)); if v is .Obj(_) { return a.at(0) }; vm.v8_in(a.at(1)); let o = vm.to_object(v)?; vm.v8_local(.Obj(o)) },
+        V_VALUE_TO_ARRAY_INDEX => {
+            let v = vm.v8_value(a.at(0))
+            let .Str(s) = vm.to_string_value(v)? else { return 0 }
+            if vm.key_of_str(s) is .Idx(i) { vm.v8_local(.Num(i.to_f64())) } else { 0 }
+        },
+        V_VALUE_BOOLEAN_VALUE => flag(vm.to_boolean(vm.v8_value(a.at(0)))),
+        V_VALUE_NUMBER_VALUE => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; a.give_double(n); 1 },
+        V_VALUE_INTEGER_VALUE => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; a.give_second(v8_to_i64(n).cast_unsigned()); 1 },
+        V_VALUE_INT32_VALUE => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; just_u32(to_int32(n).cast_unsigned()) },
+        V_VALUE_UINT32_VALUE => { vm.v8_in(a.at(1)); let n = vm.to_number(vm.v8_value(a.at(0)))?; just_u32(to_uint32(n)) },
+        V_VALUE_EQUALS => { vm.v8_in(a.at(1)); just_bool(vm.loose_equals(vm.v8_value(a.at(0)), vm.v8_value(a.at(2)))?) },
+        V_VALUE_STRICT_EQUALS => flag(vm.strict_equals(vm.v8_value(a.at(0)), vm.v8_value(a.at(1)))),
+        V_VALUE_SAME_VALUE => flag(vm.same_value(vm.v8_value(a.at(0)), vm.v8_value(a.at(1)))),
+        V_VALUE_INSTANCE_OF => { vm.v8_in(a.at(1)); just_bool(vm.instance_of(vm.v8_value(a.at(0)), vm.v8_value(a.at(2)))?) },
+        V_VALUE_TYPE_OF => { let t = vm.type_name(vm.v8_value(a.at(0))); vm.v8_local(.Str(t)) },
+        V_VALUE_GET_HASH => vm.hash_value(vm.v8_value(a.at(0))) & 0xFFFFFFFF,
+        // ---- questions
+        V_VALUE_FULL_IS_UNDEFINED | V_VALUE_FULL_IS_NULL | V_VALUE_FULL_IS_TRUE | V_VALUE_FULL_IS_FALSE | V_VALUE_FULL_IS_STRING => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_BOOLEAN | V_VALUE_IS_NUMBER | V_VALUE_IS_INT32 | V_VALUE_IS_UINT32 | V_VALUE_IS_NAME | V_VALUE_IS_SYMBOL | V_VALUE_IS_BIG_INT => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_PRIMITIVE | V_VALUE_IS_OBJECT | V_VALUE_IS_FUNCTION | V_VALUE_IS_WASM_NULL | V_VALUE_IS_WASM_MEMORY_MAP_DESCRIPTOR => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_ARRAY | V_VALUE_IS_EXTERNAL | V_VALUE_IS_DATE | V_VALUE_IS_REG_EXP | V_VALUE_IS_PROMISE | V_VALUE_IS_PROXY | V_VALUE_IS_MAP => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_SET | V_VALUE_IS_WEAK_MAP | V_VALUE_IS_WEAK_SET | V_VALUE_IS_WEAK_REF | V_VALUE_IS_MAP_ITERATOR | V_VALUE_IS_SET_ITERATOR => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_NATIVE_ERROR | V_VALUE_IS_ARGUMENTS_OBJECT | V_VALUE_IS_ASYNC_FUNCTION | V_VALUE_IS_GENERATOR_FUNCTION | V_VALUE_IS_GENERATOR_OBJECT => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_BOOLEAN_OBJECT | V_VALUE_IS_NUMBER_OBJECT | V_VALUE_IS_STRING_OBJECT | V_VALUE_IS_SYMBOL_OBJECT | V_VALUE_IS_BIG_INT_OBJECT => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_ARRAY_BUFFER | V_VALUE_IS_SHARED_ARRAY_BUFFER | V_VALUE_IS_ARRAY_BUFFER_VIEW | V_VALUE_IS_TYPED_ARRAY | V_VALUE_IS_DATA_VIEW => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_MODULE_NAMESPACE_OBJECT | V_VALUE_IS_WASM_MEMORY_OBJECT | V_VALUE_IS_WASM_MODULE_OBJECT => flag(vm.v8_is(id, a.at(0))),
+        V_VALUE_IS_INT8_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_INT8)),
+        V_VALUE_IS_UINT8_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_UINT8)),
+        V_VALUE_IS_UINT8_CLAMPED_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_UINT8C)),
+        V_VALUE_IS_INT16_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_INT16)),
+        V_VALUE_IS_UINT16_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_UINT16)),
+        V_VALUE_IS_INT32_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_INT32)),
+        V_VALUE_IS_UINT32_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_UINT32)),
+        V_VALUE_IS_FLOAT16_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_FLOAT16)),
+        V_VALUE_IS_FLOAT32_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_FLOAT32)),
+        V_VALUE_IS_FLOAT64_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_FLOAT64)),
+        V_VALUE_IS_BIG_INT64_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_BIGINT64)),
+        V_VALUE_IS_BIG_UINT64_ARRAY => flag(vm.v8_ta_is(a.at(0), TA_BIGUINT64)),
+        V_DATA_IS_VALUE => { let v = vm.v8_value(a.at(0)); flag(vm.v8_data_kind(v) == 0 && !(v is .Obj(o) && vm.objs[o.to_u64()].kind is .RealmRef { .. }) && !(v is .Sym(s) && vm.syms[s.to_u64()].is_private)) },
+        V_DATA_IS_PRIVATE => flag(vm.v8_value(a.at(0)) is .Sym(s) && vm.syms[s.to_u64()].is_private),
+        V_DATA_IS_CONTEXT => flag(vm.v8_value(a.at(0)) is .Obj(o) && vm.objs[o.to_u64()].kind is .RealmRef { .. }),
+        V_DATA_IS_FUNCTION_TEMPLATE => flag(vm.v8_data_kind(vm.v8_value(a.at(0))) == VD_FUNCTION_TEMPLATE),
+        V_DATA_IS_OBJECT_TEMPLATE => flag(vm.v8_data_kind(vm.v8_value(a.at(0))) == VD_OBJECT_TEMPLATE),
+        V_DATA_IS_DICTIONARY_TEMPLATE => flag(vm.v8_data_kind(vm.v8_value(a.at(0))) == VD_DICTIONARY_TEMPLATE),
+        V_DATA_IS_FIXED_ARRAY => flag(vm.v8_data_kind(vm.v8_value(a.at(0))) == VD_ARRAY),
+        V_DATA_IS_MODULE | V_DATA_IS_MODULE_REQUEST | V_DATA_IS_CPP_HEAP_EXTERNAL => 0,
+        _ => 0,
+    }
+}
+
+/// A Local for a text.
+pub fn Vm.v8_str_local(mut vm: Vm, s: str) -> u64 needs { Io } { let v = vm.str_value(s); vm.v8_local(v) }

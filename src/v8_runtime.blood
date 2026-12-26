@@ -1,0 +1,693 @@
+/// V8's C++ API: exceptions, messages and stack traces, scripts, contexts, and the isolate.
+namespace bode
+
+/// Something the collector or the end of the microtasks calls: callback(isolate[, type, flags][, data]).
+@derive(Copy)
+pub struct V8Hook { what: u8, call: u64, data: u64, types: u32, with_data: bool }
+
+pub const VH_PROLOGUE: u8 = 0
+pub const VH_EPILOGUE: u8 = 1
+pub const VH_MICROTASKS: u8 = 2
+
+pub struct V8More {
+    hooks: Vec<V8Hook> = []
+    /// Whether messages have a stack trace.
+    message_traces: bool = false
+    /// Contexts that say they allow no code from strings. Node allows it to all that addons make.
+    no_codegen: Vec<u32> = []
+    /// Collections since the hooks were called.
+    collected: u32 = 0
+    hashes: u32 = 0
+    /// Modules that called node_module_register while they were loaded, and those of each library.
+    registered: Vec<u64> = []
+    known: Map<u64, u64> = Map.new()
+    /// node::Environment, whose first word is the isolate.
+    environment: u64 = 0
+    /// Functions of node::AtExit.
+    exits: u64 = 0
+    /// Vtable of the control blocks of our std::shared_ptr<BackingStore>.
+    control: u64 = 0
+    /// Depth of v8::MicrotasksScope.
+    scopes: u32 = 0
+    /// node::SetAbortHandler()
+    abort: u64 = 0
+    /// The last module that was registered knows nothing of contexts: it can be used once in a process.
+    plain: bool = false
+    /// A callback of node::RequestInterrupt() runs, which may not call JavaScript.
+    no_js: bool = false
+    /// std::ostream::write of an addon's libstdc++.
+    stream_write: u64 = 0
+    /// Whether the type information in our library is complete.
+    typed: bool = false
+    /// Environments that node::CreateEnvironment() made.
+    environments: Vec<u64> = []
+    snapshots: Vec<u64> = []
+    allocator: u64 = 0
+    allocator_table: u64 = 0
+    /// Vtable of our v8::AllocationProfile.
+    profile_table: u64 = 0
+    /// The text of V8::GetVersion().
+    version: u64 = 0
+    /// Isolate::AddMessageListener
+    listeners: Vec<u64> = []
+    /// Streams of zlib's C functions, and texts that they gave.
+    zstreams: Vec<ZStream> = []
+    texts: Map<str, u64> = Map.new()
+}
+
+pub fn V8More.mark_roots(m: V8More, mut work: Vec<Value>) { let _ = m.hashes; let _ = work.len() }
+
+/// After marking.
+pub fn Vm.v8_clear_more(mut vm: Vm) needs { Io } {
+    vm.node.v8.more.collected += 1
+    if vm.node.v8.oilpan.notes != 0 { vm.v8_oilpan_sweep() }
+    // bytes whose BackingStore is gone
+    let pins = std.mem.replace(mut vm.node.v8.pins, [])
+    let left: Vec<V8Pin> = []
+    while pins.try_pop() is .Some(p) { if peek32(p.word) == 0 { left.push(move p) } else { Native.free(p.word) } }
+    vm.node.v8.pins = left
+}
+
+/// Loads a library that is in memory. RTLD_NOW | RTLD_GLOBAL: addons find the functions in it.
+/// `dir` is a spelling of /proc/self/fd/ of its own: the loader takes a path it has seen for the same library, and
+/// descriptors get the same number again.
+pub fn load_image(name: str, dir: str, image: std.bytes.Bytes) -> u64 needs { Io } {
+    // MFD_CLOEXEC
+    let title = c_copy(name)
+    let made = try Libc.memfd_create(title, 1)
+    Native.free(title)
+    let .Ok(fd) = made else { return 0 }
+    let all = image.view_of()
+    let done: u64 = 0
+    while done < all.len() {
+        let .Ok(n) = try Libc.write(fd, all[done..]) else { return 0 }
+        done += n.to_u64()
+    }
+    let lib: u64 = 0
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_bytes(std.bytes.of_str("$dir$fd")) ?? c""
+        lib = Native.dlopen(path, 0x102)
+    }
+    let _ = try Libc.close(fd)
+    lib
+}
+
+/// The address of a symbol of the library.
+pub fn Vm.v8_symbol(vm: Vm, name: str) -> u64 needs { Io } {
+    let t = c_copy(name)
+    let at = Native.dlsym_at(vm.node.v8.library, t)
+    Native.free(t)
+    at
+}
+
+/// The type information of classes that addons derive from. Its own vtable belongs to the C++ library that `lib` uses.
+pub fn Vm.v8_fill_types(mut vm: Vm, lib: u64) needs { Io } {
+    if vm.node.v8.more.stream_write == 0 { vm.node.v8.more.stream_write = Native.dlsym(lib, c"_ZNSo5writeEPKcl") }
+    if vm.node.v8.more.typed { return }
+    let class = Native.dlsym(lib, c"_ZTVN10__cxxabiv117__class_type_infoE")
+    if class == 0 { return }
+    vm.node.v8.more.typed = true
+    for t in V8_TABLES {
+        if !t.starts_with("_ZTI") { continue }
+        let at = vm.v8_symbol(t)
+        poke64(at, class + 16)
+        poke64(at + 8, c_copy(t.replace("_ZTI", "")))
+    }
+}
+
+/// The vtables that addons use through our library.
+pub fn Vm.v8_fill_tables(mut vm: Vm) needs { Io } {
+    let t = Native.calloc(8, 8)
+    let nothing = vm.node.v8.nothing
+    // of std::_Sp_counted_base: two destructors, _M_dispose, _M_destroy, _M_get_deleter
+    poke64(t, nothing)
+    poke64(t + 8, nothing)
+    poke64(t + 16, std.ffi.CFn.raw(Native.at_store_dispose()))
+    poke64(t + 24, Native.dlsym(0, c"free"))
+    poke64(t + 32, nothing)
+    vm.node.v8.more.control = t
+    // constants
+    poke32(vm.v8_symbol("_ZN2v88Function19kLineOffsetNotFoundE"), 0xFFFFFFFF)
+    for (name, text) in [("_ZN5cppgc12NameProvider11kHiddenNameE", "InternalNode"), ("_ZN5cppgc12NameProvider16kNoNameDeducibleE", "<No name>")] { let _ = Native.copy_in(vm.v8_symbol(name), std.bytes.of_str(text), text.len()) }
+    let resource = vm.v8_symbol("_ZTVN4node13AsyncResourceE")
+    poke64(resource + 8, vm.v8_symbol("_ZTIN4node13AsyncResourceE"))
+    poke64(resource + 16, vm.v8_symbol("_ZN4node13AsyncResourceD1Ev"))
+    poke64(resource + 24, vm.v8_symbol("_ZN4node13AsyncResourceD0Ev"))
+    let e = Native.calloc(1, 256)
+    poke64(e, vm.node.v8.isolate)
+    vm.node.v8.more.environment = e
+}
+
+// ---------------------------------------------------------------- serving
+
+/// Answers a call of function `id`.
+pub fn Vm.v8_serve(mut vm: Vm, id: u32, frame: u64) -> u64 needs { Io } {
+    if !vm.node.v8.oilpan.busy && vm.node.v8.oilpan.held == 0 { vm.maybe_gc() }
+    let mark = vm.handles.len()
+    let env = vm.node.napi.env
+    vm.node.napi.env = vm.node.v8.env
+    let a = NapiArgs { frame }
+    let r = try vm.v8_answer(id, a)
+    let out: u64 = 0
+    if r is .Err(_) && vm.node.v8.more.no_js && vm.v8_overflowed() { vm.napi_abort() }
+    match r { .Ok(v) => { out = v }, .Err(_) => { if !vm.terminating { vm.v8_caught() } else { vm.v8_stopped() } } }
+    vm.node.napi.env = env
+    vm.handles.truncate(mark)
+    let n = vm.node.v8.levels.len()
+    if n > 0 { let realm = vm.node.v8.levels[n - 1].realm; if vm.realm != realm { vm.enter_realm(realm) } }
+    out
+}
+
+/// Whether a call of a function failed because the stack counts as full: that is how `v8_interrupts` forbids calls.
+priv fn Vm.v8_overflowed(mut vm: Vm) -> bool {
+    let .Obj(o) = vm.exc else { return false }
+    vm.stack_header(o) is .Str(s) && vm.str_to_utf8(s).ends_with("Maximum call stack size exceeded")
+}
+
+/// The program is being stopped: native code sees an exception that no TryCatch keeps.
+priv fn Vm.v8_stopped(mut vm: Vm) needs { Io } {
+    let n = vm.node.v8.levels.len()
+    vm.node.v8.levels[n - 1].exc = .Null
+    vm.node.v8.levels[n - 1].threw = true
+}
+
+priv fn Vm.v8_answer(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    if id < V8_END_VALUES { return vm.v8_values(id, a)? }
+    if id < V8_END_OBJECTS { return vm.v8_objects(id, a)? }
+    if id < V8_END_TEMPLATES { return vm.v8_templates(id, a)? }
+    if id < V8_END_RUNTIME { return vm.v8_runtime(id, a)? }
+    if id < V8_END_BUFFERS { return vm.v8_buffers(id, a)? }
+    if id < V8_END_ENV { return vm.v8_env(id, a)? }
+    if id < V8_END_CPPGC { return vm.v8_cppgc(id, a)? }
+    if id < V8_END_EMBED { return vm.v8_embed(id, a)? }
+    if id < V8_END_ZLIB { return vm.v8_zlib(id, a)? }
+    if id < V8_END_PROFILE { return vm.v8_profile(id, a)? }
+    vm.napi_die("", "bode does not support ${v8_readable(v8_mangled(id))}, which this addon calls")
+    0
+}
+
+/// Calls the hooks for collections that have happened.
+pub fn Vm.v8_collected(mut vm: Vm) needs { Io } {
+    if vm.node.v8.more.collected == 0 { return }
+    vm.node.v8.more.collected = 0
+    // kGCTypeMarkSweepCompact, no flags
+    for what in [VH_PROLOGUE, VH_EPILOGUE] {
+        for h in vm.node.v8.more.hooks.clone() { if h.what == what && h.types & 4 != 0 { let _ = try vm.v8_into(h.call, vm.node.v8.isolate, 4, 0, h.data) } }
+    }
+    if vm.node.v8.oilpan.dead.len() > 0 { vm.v8_oilpan_finish() }
+}
+
+// ---------------------------------------------------------------- contexts
+
+priv fn Vm.v8_embedder_slots(vm: Vm, slot: u64) -> u64 needs { Io } {
+    let o = vm.v8_object(slot)
+    if o == NONE { return 0 }
+    let at = peek64(peek64(slot) - 1 + CELL_EMBEDDER)
+    at - 1 + 16
+}
+
+/// Embedder data of a context.
+pub fn Vm.v8_embedder_get(vm: Vm, slot: u64, index: i32) -> u64 needs { Io } {
+    if index < 0 || index >= 64 { return 0 }
+    peek64(vm.v8_embedder_slots(slot) + index.to_i64().to_u64() * 8)
+}
+
+priv fn Vm.v8_embedder_set(mut vm: Vm, slot: u64, index: i32, w: u64) needs { Io } {
+    if index < 0 || index >= 64 { return }
+    poke64(vm.v8_embedder_slots(slot) + index.to_i64().to_u64() * 8, w)
+}
+
+/// Whether the context is that of Node: Buffers and the like need it.
+pub fn Vm.v8_is_node(vm: Vm, slot: u64) -> bool needs { Io } { vm.v8_realm_of(slot) == 0 }
+
+// ---------------------------------------------------------------- messages and stack traces
+
+/// What a Message tells about `e`, which was thrown at `pos` of `script`.
+priv fn Vm.v8_new_message(mut vm: Vm, e: Value, script: u32, pos: u32) -> u32 needs { Io } {
+    let mark = vm.handles.len()
+    vm.handles.push(e)
+    let text = "Uncaught "
+    if e is .Obj(o) {
+        let syntax = vm.objs[o.to_u64()].kind is .Error(_)
+        if syntax { if vm.stack_header(o) is .Str(s) { text = "Uncaught ${vm.str_to_utf8(s)}" } }
+        else { let r = try vm.to_string_value(e); if r is .Ok(v) { if v is .Str(s) { text = "Uncaught ${vm.str_to_utf8(s)}" } } else { vm.exc = .Undef } }
+    } else { let r = try vm.to_string_value(e); if r is .Ok(v) { if v is .Str(s) { text = "Uncaught ${vm.str_to_utf8(s)}" } } else { vm.exc = .Undef } }
+    let place: Vec<Value> = [.Undef, .Num(0.0), .Str(A_EMPTY), .Num(1.0)]
+    if script != NONE { if vm.line_at(script, pos) is .Obj(l) { vm.handles.push(.Obj(l)); place = [vm.v8_elem(l, 0), vm.v8_elem(l, 1), vm.v8_elem(l, 2), vm.v8_elem(l, 4)] } }
+    if place[0] is .Str(s) { if vm.str_len(s) == 0 { place[0] = .Undef } }
+    let sites = if vm.node.v8.more.message_traces { vm.throw_sites(e) } else { [] }
+    let trace = vm.v8_trace_of(sites)
+    vm.handles.push(.Obj(trace))
+    let t = vm.str_value(text)
+    let m = vm.v8_data_new(VD_MESSAGE, 0, 0, [t, place[0], place[1], place[2], place[3], .Obj(trace), e])
+    vm.handles.truncate(mark)
+    m
+}
+
+priv fn Vm.v8_trace_of(mut vm: Vm, sites: Vec<CallSite>) -> u32 {
+    let mark = vm.handles.len()
+    let list: Vec<Value> = []
+    for s in sites {
+        if s.native { continue }
+        let name = vm.str_value(s.name)
+        vm.handles.push(name)
+        let file = vm.str_value(s.file)
+        vm.handles.push(file)
+        let f = vm.v8_data_new(VD_STACK_FRAME, 0, 0, [name, file, .Num(s.line.to_f64()), .Num(s.col.to_f64()), .Bool(s.construct), .Bool(s.evaluated)])
+        vm.handles.push(.Obj(f))
+        list.push(.Obj(f))
+    }
+    let t = vm.v8_data_new(VD_STACK_TRACE, 0, 0, move list)
+    vm.handles.truncate(mark)
+    t
+}
+
+priv fn number_of(v: Value) -> f64 { if v is .Num(n) { n } else { 0.0 } }
+
+/// A small integer in rax.
+priv fn as_int(n: f64) -> u64 { n.to_i64().cast_unsigned() & 0xFFFFFFFF }
+
+// ---------------------------------------------------------------- scripts
+
+/// Where a ScriptOrigin at `at` says a script is from: name, line, column.
+priv fn Vm.v8_origin(vm: Vm, at: u64) -> (str, i64, i64) needs { Io } {
+    if at == 0 { return ("", 0, 0) }
+    (vm.text_of(vm.v8_value(peek64(at))), peek32(at + 8).cast_signed().to_i64(), peek32(at + 12).cast_signed().to_i64())
+}
+
+priv fn Vm.v8_compile(mut vm: Vm, source: Value, name: str, line: i64, column: i64) -> u32 needs { Io } fails { Throw } {
+    if !(source is .Str(_)) { fail vm.throw_type("source is not a string") }
+    let text = vm.source_arg(source)
+    let shown = if name == "" { "" } else { name }
+    vm.compile_at(move text, shown, 0, shown, line, column, false)?
+}
+
+priv fn Vm.v8_script(mut vm: Vm, kind: u64, proto: u32) -> u64 needs { Io } {
+    let o = vm.v8_data_new(kind, proto.to_u64(), vm.realm.to_u64(), [])
+    vm.v8_local(.Obj(o))
+}
+
+/// Script::Run()
+priv fn Vm.v8_run(mut vm: Vm, o: u32) -> Value needs { Io } fails { Throw } {
+    let r = vm.v8_data_a(o).to_u32()
+    vm.enter_realm(r)
+    vm.run_proto(vm.v8_data_ptr(o).to_u32())?
+}
+
+/// The script object that a Local<Script>, Local<UnboundScript> refers to.
+priv fn Vm.v8_script_of(vm: Vm, slot: u64) -> u32 needs { Io } { vm.protos[vm.v8_data_ptr(vm.v8_object(slot))].script }
+
+/// Text of a comment like `//# sourceMappingURL=…`, or undefined.
+priv fn Vm.v8_magic_comment(mut vm: Vm, script: u32, what: str) -> Value {
+    let src = std.bytes.to_str(vm.scripts[script.to_u64()].src.view_of()) ?? ""
+    let found = Value.Undef
+    for line in src.split("\n") {
+        if !line.starts_with("//# $what=") { continue }
+        found = vm.str_value(std.bytes.to_str(std.bytes.of_str(line)[5 + what.len()..]) ?? "")
+    }
+    found
+}
+
+// ---------------------------------------------------------------- the functions
+
+priv fn error_slot_of(id: u32) -> u64 {
+    match id {
+        V_EXCEPTION_RANGE_ERROR => I_RANGE_ERROR_PROTO,
+        V_EXCEPTION_REFERENCE_ERROR => I_REFERENCE_ERROR_PROTO,
+        V_EXCEPTION_SYNTAX_ERROR => I_SYNTAX_ERROR_PROTO,
+        V_EXCEPTION_TYPE_ERROR => I_TYPE_ERROR_PROTO,
+        _ => I_ERROR_PROTO,
+    }
+}
+
+/// The number of a TryCatch in the list; the end when it is unknown.
+priv fn Vm.v8_try(vm: Vm, at: u64) -> u64 {
+    let i = vm.node.v8.tries.len()
+    while i > 0 { i -= 1; if vm.node.v8.tries[i].at == at { return i } }
+    vm.node.v8.tries.len()
+}
+
+pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        // ---- exceptions
+        V_EXCEPTION_ERROR | V_EXCEPTION_RANGE_ERROR | V_EXCEPTION_REFERENCE_ERROR | V_EXCEPTION_SYNTAX_ERROR | V_EXCEPTION_TYPE_ERROR => {
+            let e = vm.napi_error(error_slot_of(id), vm.v8_value(a.at(0)))
+            vm.handles.push(e)
+            if vm.v8_value(a.at(1)) is .Obj(options) {
+                let k = PropKey.Atom(vm.intern_str("cause"))
+                if vm.has_property(options, k)? { let c = vm.get(options, k)?; vm.put(e.obj_id(), k, c, F_HIDDEN) }
+            }
+            vm.v8_local(e)
+        },
+        V_EXCEPTION_CREATE_MESSAGE => { let e = vm.v8_value(a.at(1)); let (script, pos) = vm.thrown_place(e); let m = vm.v8_new_message(e, script, pos); vm.v8_local(.Obj(m)) },
+        V_EXCEPTION_GET_STACK_TRACE => {
+            let e = vm.v8_value(a.at(0))
+            let sites = vm.throw_sites(e)
+            if sites.len() == 0 { return 0 }
+            let t = vm.v8_trace_of(sites)
+            vm.v8_local(.Obj(t))
+        },
+        // (context, object)
+        V_EXCEPTION_CAPTURE_STACK_TRACE => {
+            vm.v8_in(a.at(0))
+            let o = vm.v8_object(a.at(1))
+            let sites = vm.capture_sites(vm.stack_limit(), .Undef)
+            let u = "Error"
+            if vm.stack_header(o) is .Str(s) { u = vm.str_to_utf8(s) }
+            for s in sites { u = "$u\n    at ${if s.name == "" { "${s.file}:${s.line}:${s.col}" } else { "${s.name} (${s.file}:${s.line}:${s.col})" }}" }
+            let t = vm.str_value(u)
+            vm.put(o, .Atom(A_STACK), t, F_HIDDEN)
+            just_bool(true)
+        },
+        V_ISOLATE_THROW_EXCEPTION => { vm.v8_thrown(vm.v8_value(a.at(1))); vm.v8_local(.Undef) },
+        V_ISOLATE_THROW_ERROR => { let e = vm.napi_error(I_ERROR_PROTO, vm.v8_value(a.at(1))); vm.v8_thrown(e); vm.v8_local(.Undef) },
+        V_ISOLATE_HAS_PENDING_EXCEPTION => { let n = vm.node.v8.levels.len(); flag(vm.node.v8.levels[n - 1].threw) },
+        // ---- TryCatch
+        V_TRY_CATCH_MAKE => {
+            for w in 0..6u64 { poke64(a.at(0) + w * 8, 0) }
+            poke64(a.at(0), a.at(1))
+            vm.node.v8.tries.push(V8Try { at: a.at(0), level: vm.node.v8.levels.len(), exc: .Undef, caught: false, again: false, verbose: false, silent: false, message: .Undef, script: NONE, pos: 0 })
+            0
+        },
+        V_TRY_CATCH_END => {
+            let i = vm.v8_try(a.at(0))
+            if i == vm.node.v8.tries.len() { return 0 }
+            let t = vm.node.v8.tries[i]
+            vm.node.v8.tries.truncate(i)
+            if t.caught && t.again { vm.v8_thrown(t.exc) }
+            0
+        },
+        V_TRY_CATCH_HAS_CAUGHT | V_TRY_CATCH_CAN_CONTINUE | V_TRY_CATCH_HAS_TERMINATED | V_TRY_CATCH_IS_VERBOSE | V_TRY_CATCH_EXCEPTION | V_TRY_CATCH_MESSAGE | V_TRY_CATCH_RE_THROW | V_TRY_CATCH_RESET
+        | V_TRY_CATCH_RESET_INTERNAL | V_TRY_CATCH_SET_VERBOSE | V_TRY_CATCH_SET_CAPTURE_MESSAGE | V_TRY_CATCH_STACK_TRACE | V_TRY_CATCH_RETHROW | V_TRY_CATCH_SET_RETHROW => {
+            let i = vm.v8_try(a.at(0))
+            if i == vm.node.v8.tries.len() { return 0 }
+            let t = vm.node.v8.tries[i]
+            match id {
+                V_TRY_CATCH_HAS_CAUGHT => flag(t.caught),
+                V_TRY_CATCH_CAN_CONTINUE => 1,
+                V_TRY_CATCH_HAS_TERMINATED => flag(vm.terminating),
+                V_TRY_CATCH_IS_VERBOSE => flag(t.verbose),
+                V_TRY_CATCH_RETHROW => flag(t.again),
+                V_TRY_CATCH_EXCEPTION => if t.caught { vm.v8_local(t.exc) } else { 0 },
+                V_TRY_CATCH_MESSAGE => {
+                    if !t.caught || t.silent { return 0 }
+                    if t.message is .Undef { let m = vm.v8_new_message(t.exc, t.script, t.pos); vm.node.v8.tries[i].message = .Obj(m) }
+                    vm.v8_local(vm.node.v8.tries[i].message)
+                },
+                V_TRY_CATCH_RE_THROW => { if !t.caught { return 0 }; vm.node.v8.tries[i].again = true; vm.v8_local(.Undef) },
+                V_TRY_CATCH_SET_RETHROW => { vm.node.v8.tries[i].again = a.at(1) & 1 != 0; 0 },
+                V_TRY_CATCH_RESET | V_TRY_CATCH_RESET_INTERNAL => { vm.node.v8.tries[i].caught = false; vm.node.v8.tries[i].again = false; vm.node.v8.tries[i].exc = .Undef; vm.node.v8.tries[i].message = .Undef; 0 },
+                V_TRY_CATCH_SET_VERBOSE => { vm.node.v8.tries[i].verbose = a.at(1) & 1 != 0; 0 },
+                V_TRY_CATCH_SET_CAPTURE_MESSAGE => { vm.node.v8.tries[i].silent = a.at(1) & 1 == 0; 0 },
+                // (this, context)
+                V_TRY_CATCH_STACK_TRACE => { if !t.caught { return 0 }; vm.v8_in(a.at(1)); vm.v8_stack_of(t.exc)? },
+                _ => 0,
+            }
+        },
+        V_TRY_CATCH_STACK_TRACE_OF => { vm.v8_in(a.at(0)); vm.v8_stack_of(vm.v8_value(a.at(1)))? },
+        V_TRY_CATCH_SET_CAN_CONTINUE | V_TRY_CATCH_CAPTURE_MESSAGE => 0,
+        // ---- Message: text, script, line, source line, column, trace, exception
+        V_MESSAGE_GET => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), 0)),
+        V_MESSAGE_GET_SCRIPT_RESOURCE_NAME => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), 1)),
+        V_MESSAGE_GET_LINE_NUMBER => just_u32(as_int(number_of(vm.v8_elem(vm.v8_object(a.at(0)), 2))).to_u32()),
+        V_MESSAGE_GET_SOURCE_LINE | V_MESSAGE_GET_SOURCE => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), 3)),
+        V_MESSAGE_GET_STACK_TRACE => { let t = vm.v8_elem(vm.v8_object(a.at(0)), 5); if t is .Obj(o) && vm.objs[o.to_u64()].elems.len() > 0 { vm.v8_local(t) } else { 0 } },
+        // the plain forms give an int, those with a context a Maybe<int>
+        V_MESSAGE_GET_START_COLUMN => as_int(std.f64.max(number_of(vm.v8_elem(vm.v8_object(a.at(0)), 4)) - 1.0, 0.0)),
+        V_MESSAGE_GET_END_COLUMN => as_int(number_of(vm.v8_elem(vm.v8_object(a.at(0)), 4))),
+        V_MESSAGE_GET_START_COLUMN_IN => just_u32(as_int(std.f64.max(number_of(vm.v8_elem(vm.v8_object(a.at(0)), 4)) - 1.0, 0.0)).to_u32()),
+        V_MESSAGE_GET_END_COLUMN_IN => just_u32(as_int(number_of(vm.v8_elem(vm.v8_object(a.at(0)), 4))).to_u32()),
+        V_MESSAGE_GET_START_POSITION | V_MESSAGE_GET_END_POSITION | V_MESSAGE_GET_WASM_FUNCTION_INDEX => 0xFFFFFFFF,
+        // kMessageError
+        V_MESSAGE_ERROR_LEVEL => 8,
+        V_MESSAGE_IS_OPAQUE | V_MESSAGE_IS_SHARED_CROSS_ORIGIN => 0,
+        // the result is a ScriptOrigin at the address in the first argument
+        V_MESSAGE_GET_SCRIPT_ORIGIN => {
+            for w in 0..5u64 { poke64(a.at(0) + w * 8, 0) }
+            poke64(a.at(0), vm.v8_local(vm.v8_elem(vm.v8_object(a.at(1)), 1)))
+            a.at(0)
+        },
+        // ---- StackTrace and StackFrame: name, file, line, column, constructor, eval
+        V_STACK_TRACE_CURRENT_STACK_TRACE => { let s = vm.capture_sites(a.uint32(1).to_u64(), .Undef); let t = vm.v8_trace_of(s); vm.v8_local(.Obj(t)) },
+        V_STACK_TRACE_CURRENT_SCRIPT_NAME_OR_SOURCE_URL => {
+            for s in vm.capture_sites(8, .Undef) { if !s.native && s.file != "" { return vm.v8_str_local(s.file) } }
+            0
+        },
+        V_STACK_TRACE_GET_FRAME_COUNT => vm.objs[vm.v8_object(a.at(0)).to_u64()].elems.len(),
+        V_STACK_TRACE_GET_FRAME => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), a.uint32(2).to_u64())),
+        V_STACK_TRACE_GET_ID | V_STACK_TRACE_CURRENT_SCRIPT_ID => 0,
+        V_STACK_FRAME_GET_FUNCTION_NAME => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), 0)),
+        V_STACK_FRAME_GET_SCRIPT_NAME | V_STACK_FRAME_GET_SCRIPT_NAME_OR_SOURCE_URL => vm.v8_local(vm.v8_elem(vm.v8_object(a.at(0)), 1)),
+        // Location { line, column }
+        V_STACK_FRAME_GET_LOCATION => {
+            let o = vm.v8_object(a.at(0))
+            as_int(number_of(vm.v8_elem(o, 2)) - 1.0) | (as_int(number_of(vm.v8_elem(o, 3)) - 1.0) << 32)
+        },
+        V_STACK_FRAME_IS_CONSTRUCTOR => flag(vm.v8_elem(vm.v8_object(a.at(0)), 4) is .Bool(b) && b),
+        V_STACK_FRAME_IS_EVAL => flag(vm.v8_elem(vm.v8_object(a.at(0)), 5) is .Bool(b) && b),
+        V_STACK_FRAME_IS_USER_JAVA_SCRIPT => 1,
+        V_STACK_FRAME_IS_WASM | V_STACK_FRAME_GET_SCRIPT_ID | V_STACK_FRAME_GET_SOURCE_POSITION => 0,
+        V_STACK_FRAME_GET_SCRIPT_SOURCE | V_STACK_FRAME_GET_SCRIPT_SOURCE_MAPPING_URL => vm.v8_local(.Undef),
+        // ---- scripts: (context, source, origin)
+        V_SCRIPT_COMPILE => {
+            vm.v8_in(a.at(0))
+            let (name, line, column) = vm.v8_origin(a.at(2))
+            let p = vm.v8_compile(vm.v8_value(a.at(1)), name, line, column)?
+            vm.v8_script(VD_SCRIPT, p)
+        },
+        V_SCRIPT_RUN | V_SCRIPT_RUN_WITH => { let v = vm.v8_run(vm.v8_object(a.at(0)))?; vm.v8_local(v) },
+        V_SCRIPT_GET_UNBOUND_SCRIPT => vm.v8_script(VD_UNBOUND_SCRIPT, vm.v8_data_ptr(vm.v8_object(a.at(0))).to_u32()),
+        V_SCRIPT_GET_RESOURCE_NAME | V_UNBOUND_SCRIPT_GET_SCRIPT_NAME => vm.v8_str_local(vm.scripts[vm.v8_script_of(a.at(0)).to_u64()].name),
+        V_UNBOUND_SCRIPT_BIND_TO_CURRENT_CONTEXT => vm.v8_script(VD_SCRIPT, vm.v8_data_ptr(vm.v8_object(a.at(0))).to_u32()),
+        V_UNBOUND_SCRIPT_GET_ID | V_UNBOUND_SCRIPT_SCRIPT_ID | V_SCRIPT_SCRIPT_ID => vm.v8_script_of(a.at(0)).to_u64(),
+        V_UNBOUND_SCRIPT_GET_LINE_NUMBER => { let (line, _) = vm.source_position(vm.v8_script_of(a.at(0)), a.uint32(1)); (line - 1).cast_unsigned() & 0xFFFFFFFF },
+        V_UNBOUND_SCRIPT_GET_COLUMN_NUMBER => { let (_, col) = vm.source_position(vm.v8_script_of(a.at(0)), a.uint32(1)); (col - 1).cast_unsigned() & 0xFFFFFFFF },
+        V_UNBOUND_SCRIPT_GET_SOURCE_MAPPING_URL => { let v = vm.v8_magic_comment(vm.v8_script_of(a.at(0)), "sourceMappingURL"); vm.v8_local(v) },
+        V_UNBOUND_SCRIPT_GET_SOURCE_URL => { let v = vm.v8_magic_comment(vm.v8_script_of(a.at(0)), "sourceURL"); vm.v8_local(v) },
+        // (context or isolate, source, options, reason); a cache is not used, and never refused
+        V_SCRIPT_COMPILER_COMPILE | V_SCRIPT_COMPILER_COMPILE_UNBOUND_SCRIPT | V_SCRIPT_COMPILER_COMPILE_UNBOUND_INTERNAL => {
+            let s = a.at(1)
+            if id == V_SCRIPT_COMPILER_COMPILE { vm.v8_in(a.at(0)) }
+            let name = vm.text_of(vm.v8_value(peek64(s + 8)))
+            let p = vm.v8_compile(vm.v8_value(peek64(s)), name, peek32(s + 16).cast_signed().to_i64(), peek32(s + 20).cast_signed().to_i64())?
+            // CachedData::rejected
+            if peek64(s + 48) != 0 { poke8(peek64(s + 48) + 12, 1) }
+            vm.v8_script(if id == V_SCRIPT_COMPILER_COMPILE { VD_SCRIPT } else { VD_UNBOUND_SCRIPT }, p)
+        },
+        // (context, source, count, names, count of scopes, scopes, options, reason)
+        V_SCRIPT_COMPILER_COMPILE_FUNCTION => {
+            vm.v8_in(a.at(0))
+            let s = a.at(1)
+            let text = vm.v8_value(peek64(s))
+            let params = ""
+            for i in 0..a.at(2) { params = "$params${if i > 0 { "," } else { "" }}${vm.text_of(vm.v8_value(peek64(a.at(3) + i * 8)))}" }
+            let name = vm.text_of(vm.v8_value(peek64(s + 8)))
+            let (outer, withs) = ("", "")
+            let n = a.at(4)
+            for i in 0..n { outer = "${outer}__scope$i,"; withs = "${withs}with(__scope$i)" }
+            let (head, tail) = if n > 0 { ("(function (${outer}) {${withs}return function ($params) {", "\n}})") } else { ("(function ($params) {", "\n})") }
+            let f = vm.compile_wrapped(vm.source_arg(text).view_of(), name, head, tail, name, peek32(s + 16).cast_signed().to_i64(), peek32(s + 20).cast_signed().to_i64(), false)?
+            if n > 0 {
+                vm.handles.push(f)
+                let scopes: Vec<Value> = []
+                for i in 0..n { scopes.push(vm.v8_value(peek64(a.at(5) + i * 8))) }
+                f = vm.call(f, .Undef, scopes)?
+            }
+            vm.v8_local(f)
+        },
+        V_SCRIPT_COMPILER_CACHED_DATA_MAKE => {
+            poke64(a.at(0), a.at(1))
+            poke32(a.at(0) + 8, a.uint32(2))
+            poke8(a.at(0) + 12, 0)
+            poke32(a.at(0) + 16, a.uint32(3))
+            0
+        },
+        // BufferOwned; made with new[]
+        V_SCRIPT_COMPILER_CACHED_DATA_END => { if peek32(a.at(0) + 16) == 1 { Native.free(peek64(a.at(0))) }; 0 },
+        // kSuccess would promise what we do not do: kVersionMismatch
+        V_SCRIPT_COMPILER_CACHED_DATA_COMPATIBILITY_CHECK => 2,
+        V_SCRIPT_COMPILER_CACHED_DATA_VERSION_TAG => 0x626f6465,
+        // an empty cache, which is as good as none
+        V_SCRIPT_COMPILER_CREATE_CODE_CACHE | V_SCRIPT_COMPILER_CREATE_CODE_CACHE_FOR_FUNCTION => {
+            let d = Native.calloc(1, 24)
+            let bytes = Native.malloc(4)
+            poke32(bytes, 0x626f6465)
+            poke64(d, bytes)
+            poke32(d + 8, 4)
+            poke32(d + 16, 1)
+            d
+        },
+        // ---- contexts: (isolate, extensions, global template, global object, …)
+        V_CONTEXT_NEW => {
+            let r = vm.new_realm(.Undef)?
+            let g = vm.realm_global(r)
+            vm.handles.push(.Obj(g))
+            if a.at(2) != 0 && vm.v8_value(a.at(2)) is .Obj(t) {
+                vm.enter_realm(r)
+                vm.v8_apply_global(g, t)?
+            }
+            let w = peek64(vm.v8_context_slot(r))
+            vm.v8_slot(w)
+        },
+        V_CONTEXT_GLOBAL => vm.v8_local(.Obj(vm.realm_global(vm.v8_realm_of(a.at(0))))),
+        V_CONTEXT_ENTER => {
+            let r = vm.v8_realm_of(a.at(0))
+            let n = vm.node.v8.levels.len() - 1
+            vm.node.v8.entered_contexts.push(peek64(vm.node.v8.isolate + ISO_CONTEXT))
+            vm.node.v8.levels[n].realm = r
+            poke64(vm.node.v8.isolate + ISO_CONTEXT, vm.v8_context_slot(r))
+            0
+        },
+        V_CONTEXT_EXIT => {
+            let n = vm.node.v8.levels.len() - 1
+            // that of the caller may be left too: then there is none
+            let before: u64 = 0
+            if vm.node.v8.entered_contexts.len() > vm.node.v8.levels[n].entered { before = vm.node.v8.entered_contexts.try_pop() ?? 0 }
+            if before != 0 { vm.node.v8.levels[n].realm = vm.v8_realm_of(before) }
+            poke64(vm.node.v8.isolate + ISO_CONTEXT, before)
+            0
+        },
+        V_CONTEXT_SET_ALIGNED_POINTER_IN_EMBEDDER_DATA => { vm.v8_embedder_set(a.at(0), a.int32(1), a.at(2)); 0 },
+        V_CONTEXT_SET_EMBEDDER_DATA | V_CONTEXT_SET_EMBEDDER_DATA_V2 => {
+            let w = peek64(a.at(2))
+            // it stays: a persistent handle that nobody lets go
+            let _ = vm.v8_global_new(w)
+            vm.v8_embedder_set(a.at(0), a.int32(1), w)
+            0
+        },
+        V_CONTEXT_SLOW_GET_ALIGNED_POINTER_FROM_EMBEDDER_DATA => vm.v8_embedder_get(a.at(0), a.int32(1)),
+        V_CONTEXT_SLOW_GET_EMBEDDER_DATA | V_CONTEXT_SLOW_GET_EMBEDDER_DATA_V2 => {
+            let w = vm.v8_embedder_get(a.at(0), a.int32(1))
+            if w == 0 { vm.v8_local(.Undef) } else { vm.v8_slot(w) }
+        },
+        V_CONTEXT_GET_NUMBER_OF_EMBEDDER_DATA_FIELDS => 64,
+        V_CONTEXT_ALLOW_CODE_GENERATION_FROM_STRINGS => { let r = vm.v8_realm_of(a.at(0)); if a.at(1) & 1 == 0 { vm.node.v8.more.no_codegen.push(r) } else { let keep: Vec<u32> = []; for x in vm.node.v8.more.no_codegen { if x != r { keep.push(x) } }; vm.node.v8.more.no_codegen = move keep }; 0 },
+        V_CONTEXT_IS_CODE_GENERATION_FROM_STRINGS_ALLOWED => { let r = vm.v8_realm_of(a.at(0)); flag(!vm.realms[r.to_u64()].no_codegen && !vm.node.v8.more.no_codegen.contains(r)) },
+        V_CONTEXT_SET_SECURITY_TOKEN | V_CONTEXT_USE_DEFAULT_SECURITY_TOKEN | V_CONTEXT_SET_ERROR_MESSAGE_FOR_CODE_GENERATION_FROM_STRINGS | V_CONTEXT_SET_ERROR_MESSAGE_FOR_WASM_CODE_GENERATION
+        | V_CONTEXT_DETACH_GLOBAL | V_CONTEXT_GET_MICROTASK_QUEUE | V_CONTEXT_SET_MICROTASK_QUEUE | V_CONTEXT_SET_ABORT_SCRIPT_EXECUTION => 0,
+        V_CONTEXT_GET_SECURITY_TOKEN => vm.v8_local(.Obj(vm.realm_global(vm.v8_realm_of(a.at(0))))),
+        V_CONTEXT_BACKUP_INCUMBENT_SCOPE_MAKE | V_CONTEXT_BACKUP_INCUMBENT_SCOPE_END => 0,
+        V_CONTEXT_GET_EXTRAS_BINDING_OBJECT => { let o = vm.new_object(); vm.v8_local(.Obj(o)) },
+        V_CONTEXT_SET_PROMISE_HOOKS => { for i in 0..4u64 { vm.node.promise_hooks[i] = vm.v8_value(a.at(i + 1)) }; 0 },
+        // ---- the isolate
+        V_ISOLATE_IN_CONTEXT => flag(peek64(vm.node.v8.isolate + ISO_CONTEXT) != 0),
+        V_ISOLATE_GET_ENTERED_OR_MICROTASK_CONTEXT | V_ISOLATE_GET_INCUMBENT_CONTEXT => peek64(vm.node.v8.isolate + ISO_CONTEXT),
+        V_ISOLATE_IS_CURRENT | V_ISOLATE_IS_IN_USE => 1,
+        V_ISOLATE_IS_DEAD | V_ISOLATE_HAS_PENDING_BACKGROUND_TASKS | V_ISOLATE_IS_HEAP_LIMIT_INCREASED_FOR_DEBUGGING => 0,
+        V_ISOLATE_IS_EXECUTION_TERMINATING => flag(vm.terminating || peek64(vm.node.v8.isolate + ISO_TERMINATE) != 0),
+        V_ISOLATE_CANCEL_TERMINATE_EXECUTION => { vm.terminating = false; poke64(vm.node.v8.isolate + ISO_TERMINATE, 0); 0 },
+        V_ISOLATE_REQUEST_GARBAGE_COLLECTION_FOR_TESTING | V_ISOLATE_LOW_MEMORY_NOTIFICATION | V_ISOLATE_MEMORY_PRESSURE_NOTIFICATION => { vm.gc(); vm.v8_run_due(); 0 },
+        // (isolate, callback[, data], types)
+        V_ISOLATE_ADD_GC_PROLOGUE_CALLBACK | V_ISOLATE_ADD_GC_EPILOGUE_CALLBACK => {
+            vm.node.v8.more.hooks.push(V8Hook { what: if id == V_ISOLATE_ADD_GC_PROLOGUE_CALLBACK { VH_PROLOGUE } else { VH_EPILOGUE }, call: a.at(1), data: 0, types: a.uint32(2), with_data: false })
+            0
+        },
+        V_ISOLATE_ADD_GC_PROLOGUE_CALLBACK_DATA | V_ISOLATE_ADD_GC_EPILOGUE_CALLBACK_DATA => {
+            vm.node.v8.more.hooks.push(V8Hook { what: if id == V_ISOLATE_ADD_GC_PROLOGUE_CALLBACK_DATA { VH_PROLOGUE } else { VH_EPILOGUE }, call: a.at(1), data: a.at(2), types: a.uint32(3), with_data: true })
+            0
+        },
+        V_ISOLATE_REMOVE_GC_PROLOGUE_CALLBACK => { vm.v8_unhook(VH_PROLOGUE, a.at(1), 0); 0 },
+        V_ISOLATE_REMOVE_GC_EPILOGUE_CALLBACK => { vm.v8_unhook(VH_EPILOGUE, a.at(1), 0); 0 },
+        V_ISOLATE_REMOVE_GC_PROLOGUE_CALLBACK_DATA => { vm.v8_unhook(VH_PROLOGUE, a.at(1), a.at(2)); 0 },
+        V_ISOLATE_REMOVE_GC_EPILOGUE_CALLBACK_DATA => { vm.v8_unhook(VH_EPILOGUE, a.at(1), a.at(2)); 0 },
+        V_ISOLATE_ADJUST_AMOUNT_OF_EXTERNAL_ALLOCATED_MEMORY | V_ISOLATE_ADJUST_AMOUNT_OF_EXTERNAL_ALLOCATED_MEMORY_IMPL => {
+            let by = a.at(1).cast_signed()
+            vm.node.napi.external_memory += by
+            // much of it brings the next collection closer
+            if by > 0 { vm.allocs += by.to_u64() / 1024 }
+            vm.node.napi.external_memory.cast_unsigned()
+        },
+        // HeapStatistics: total, for code, physical, available, used, limit, malloced, external, peak, contexts, detached, globals, used globals, zap
+        V_HEAP_STATISTICS_MAKE => { for w in 0..15u64 { poke64(a.at(0) + w * 8, 0) }; 0 },
+        V_ISOLATE_GET_HEAP_STATISTICS => {
+            let used = vm.heap_used()
+            let s = a.at(1)
+            let limit: u64 = if vm.heap_limit > 0 { vm.heap_limit } else { 4345298944 }
+            for (i, v) in [(0u64, used), (2, used), (3, limit - std.num.min(used, limit)), (4, used), (5, limit), (7, std.num.max(vm.node.napi.external_memory, 0).to_u64()), (9, vm.realms.len()), (11, vm.node.v8.globals.len() * 16)] { poke64(s + i * 8, v) }
+            0
+        },
+        V_ISOLATE_NUMBER_OF_HEAP_SPACES | V_ISOLATE_NUMBER_OF_TRACKED_HEAP_OBJECT_TYPES | V_ISOLATE_GET_HEAP_SPACE_STATISTICS | V_ISOLATE_GET_HEAP_OBJECT_STATISTICS_AT_LAST_GC | V_ISOLATE_GET_HEAP_CODE_AND_METADATA_STATISTICS => 0,
+        V_HEAP_SPACE_STATISTICS_MAKE | V_HEAP_CODE_STATISTICS_MAKE | V_HEAP_OBJECT_STATISTICS_MAKE => 0,
+        // ---- microtasks
+        V_ISOLATE_ENQUEUE_MICROTASK_FUNCTION => { vm.v8_enqueue(vm.v8_value(a.at(1))); 0 },
+        V_ISOLATE_ENQUEUE_MICROTASK_CALLBACK => {
+            let d = vm.v8_data_new(VD_MICROTASK, a.at(1), a.at(2), [])
+            vm.handles.push(.Obj(d))
+            let f = vm.v8_new_function(d, false, 0, .Str(A_EMPTY))
+            vm.v8_enqueue(.Obj(f))
+            0
+        },
+        V_ISOLATE_PERFORM_MICROTASK_CHECKPOINT | V_MICROTASKS_SCOPE_PERFORM_CHECKPOINT => { if vm.node.v8.more.scopes == 0 || id == V_ISOLATE_PERFORM_MICROTASK_CHECKPOINT { vm.v8_microtasks()? }; 0 },
+        // (this, context or isolate, …, type): kRunMicrotasks 0
+        V_MICROTASKS_SCOPE_MAKE_CONTEXT | V_MICROTASKS_SCOPE_MAKE_ISOLATE => {
+            let run = a.uint32(if id == V_MICROTASKS_SCOPE_MAKE_CONTEXT { 2 } else { 3 }) == 0
+            for w in 0..3u64 { poke64(a.at(0) + w * 8, 0) }
+            poke8(a.at(0) + 16, if run { 1 } else { 0 })
+            if run { vm.node.v8.more.scopes += 1 }
+            0
+        },
+        V_MICROTASKS_SCOPE_END => {
+            if peek8(a.at(0) + 16) == 0 { return 0 }
+            vm.node.v8.more.scopes -= 1
+            if vm.node.v8.more.scopes == 0 && vm.frames.len() == 0 { vm.v8_microtasks()? }
+            0
+        },
+        V_MICROTASKS_SCOPE_GET_CURRENT_DEPTH => vm.node.v8.more.scopes.to_u64(),
+        V_MICROTASKS_SCOPE_IS_RUNNING_MICROTASKS => 0,
+        // kExplicit
+        V_ISOLATE_GET_MICROTASKS_POLICY | V_ISOLATE_SET_MICROTASKS_POLICY => 0,
+        V_ISOLATE_ADD_MICROTASKS_COMPLETED_CALLBACK => { vm.node.v8.more.hooks.push(V8Hook { what: VH_MICROTASKS, call: a.at(1), data: a.at(2), types: 0, with_data: true }); 0 },
+        V_ISOLATE_REMOVE_MICROTASKS_COMPLETED_CALLBACK => { vm.v8_unhook(VH_MICROTASKS, a.at(1), a.at(2)); 0 },
+        V_ISOLATE_SUPPRESS_MICROTASK_EXECUTION_SCOPE_MAKE | V_ISOLATE_SUPPRESS_MICROTASK_EXECUTION_SCOPE_END => 0,
+        V_ISOLATE_ALLOW_JAVASCRIPT_EXECUTION_SCOPE_MAKE | V_ISOLATE_ALLOW_JAVASCRIPT_EXECUTION_SCOPE_END | V_ISOLATE_DISALLOW_JAVASCRIPT_EXECUTION_SCOPE_MAKE | V_ISOLATE_DISALLOW_JAVASCRIPT_EXECUTION_SCOPE_END => 0,
+        // ---- what embedders set, and Node has set already
+        V_ISOLATE_ADD_MESSAGE_LISTENER | V_ISOLATE_ADD_MESSAGE_LISTENER_WITH_ERROR_LEVEL => { vm.node.v8.more.listeners.push(a.at(1)); 1 },
+        V_ISOLATE_SET_CAPTURE_STACK_TRACE_FOR_UNCAUGHT_EXCEPTIONS => { vm.node.v8.more.message_traces = a.at(1) & 1 != 0; 0 },
+        V_ISOLATE_REMOVE_MESSAGE_LISTENERS | V_ISOLATE_SET_FATAL_ERROR_HANDLER | V_ISOLATE_SET_OOM_ERROR_HANDLER | V_ISOLATE_SET_ABORT_ON_UNCAUGHT_EXCEPTION_CALLBACK
+        | V_ISOLATE_ADD_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_REMOVE_NEAR_HEAP_LIMIT_CALLBACK | V_ISOLATE_AUTOMATICALLY_RESTORE_INITIAL_HEAP_LIMIT | V_ISOLATE_SET_ALLOW_ATOMICS_WAIT
+        | V_ISOLATE_CONTEXT_DISPOSED_NOTIFICATION | V_ISOLATE_DATE_TIME_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_LOCALE_CONFIGURATION_CHANGE_NOTIFICATION | V_ISOLATE_CLEAR_KEPT_OBJECTS
+        | V_ISOLATE_ADD_CALL_COMPLETED_CALLBACK | V_ISOLATE_REMOVE_CALL_COMPLETED_CALLBACK | V_ISOLATE_ADD_BEFORE_CALL_ENTERED_CALLBACK | V_ISOLATE_REMOVE_BEFORE_CALL_ENTERED_CALLBACK
+        | V_ISOLATE_SET_WASM_STREAMING_CALLBACK | V_ISOLATE_SET_ALLOW_WASM_CODE_GENERATION_CALLBACK | V_ISOLATE_SET_JIT_CODE_EVENT_HANDLER | V_ISOLATE_SET_EMBEDDER_ROOTS_HANDLER
+        | V_ISOLATE_INCREASE_HEAP_LIMIT_FOR_DEBUGGING | V_ISOLATE_RESTORE_ORIGINAL_HEAP_LIMIT => 0,
+        V_ISOLATE_GET_STACK_TRACE_LIMIT => vm.stack_limit(),
+        V_ISOLATE_GET_HASH_SEED => 0x626f6465,
+        V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => vm.v8_local(vm.node.context),
+        V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => { vm.node.context = vm.v8_value(a.at(1)); 0 },
+        V_V8_GET_VERSION => { if vm.node.v8.more.version == 0 { vm.node.v8.more.version = c_copy(vm.text_of(vm.v8_process_version("v8")?)) }; vm.node.v8.more.version },
+        V_V8_DISPOSE | V_V8_DISPOSE_PLATFORM => 1,
+        V_V8_SET_FATAL_ERROR_HANDLER | V_V8_SET_DCHECK_ERROR_HANDLER | V_V8_SET_FATAL_MEMORY_ERROR_CALLBACK | V_V8_SET_SNAPSHOT_DATA_BLOB => 0,
+        // V8::SetFlagsFromString(text) and (text, length)
+        V_SET_FLAGS_FROM_STRING => { let f = vm.str_value(text_at(a.at(0))); let _ = vm.v8_host("flags", [f])?; 0 },
+        V_SET_FLAGS_FROM_STRING_LENGTH => { let f = vm.new_str(units_at(a.at(0), a.at(1), TEXT_UTF8)); let _ = vm.v8_host("flags", [f])?; 0 },
+        V_SET_FLAGS_FROM_COMMAND_LINE => 0,
+        _ => 0,
+    }
+}
+
+priv fn Vm.v8_unhook(mut vm: Vm, what: u8, call: u64, data: u64) {
+    for i in 0..vm.node.v8.more.hooks.len() {
+        let h = vm.node.v8.more.hooks[i]
+        if h.what == what && h.call == call && h.data == data { let _ = try vm.node.v8.more.hooks.remove(i); return }
+    }
+}
+
+priv fn Vm.v8_enqueue(mut vm: Vm, f: Value) {
+    vm.push_job(Job { kind: JOB_CALL, func: f, arg: .Undef, arg2: .Undef, ctx: vm.node.context })
+}
+
+/// Runs the microtasks, then who wants to know.
+priv fn Vm.v8_microtasks(mut vm: Vm) needs { Io } fails { Throw } {
+    let r = try vm.run_jobs()
+    for h in vm.node.v8.more.hooks.clone() { if h.what == VH_MICROTASKS { let _ = try vm.v8_into(h.call, vm.node.v8.isolate, h.data, 0, 0) } }
+    r?
+}
+
+/// The `stack` of an exception.
+priv fn Vm.v8_stack_of(mut vm: Vm, e: Value) -> u64 needs { Io } fails { Throw } {
+    let .Obj(o) = e else { return 0 }
+    let s = vm.get(o, .Atom(A_STACK))?
+    if s is .Undef { 0 } else { vm.v8_local(s) }
+}
+
+/// process.versions[name]
+priv fn Vm.v8_process_version(mut vm: Vm, name: str) -> Value needs { Io } fails { Throw } { let n = vm.str_value(name); vm.v8_host("version", [n])? }

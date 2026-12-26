@@ -767,7 +767,6 @@ Rules:
 
 What does not work:
 
-- Addons for the C++ API of V8 (`nan`, `node.h`): V8's headers inline the layout of its objects. They get a clear error.
 - libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
   like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
@@ -776,6 +775,65 @@ What does not work:
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
+
+### The C++ API of V8
+
+Addons written for `v8.h`, `node.h`, `node_buffer.h`, `node_object_wrap.h` or NAN load too, compiled against the headers of
+Node 26 as they are. The first addon that imports a mangled name (`_ZN2v8…`, `_ZN4node…`) causes a second library to be made
+in the same way as the one for Node-API, with a stub for each function that V8's and Node's public headers declare. The names
+are in `tools/v8_symbols.txt`, of which `tools/gen_v8_symbols.mjs` makes `src/v8_table.blood`. A function that no module
+has a match arm for (`V_NAME =>`) is there as well: it ends the process with its name. A symbol that no library has makes
+loading fail, also with its name.
+
+**The headers look into V8's heap themselves.** They compare a word with that of `undefined`, read an object's type in its
+map, load internal fields and count handles up. So the layout that they expect is made, but only where they look:
+
+- A **cell** is a block of C memory for a value that an addon holds: a word for the map, the embedder's words, internal
+  fields, at the offsets of `v8-internal.h`. `Local<T>` is the address of a slot that holds the cell's address, or a small
+  integer. A cell is made when a value gets a handle; the internal fields stay with the object while it lives. The table of
+  cells knows the value of each, and only the table is believed.
+- The **isolate** is a block whose words are the data of handle scopes, the embedder's slots and the roots (`undefined`,
+  `null`, `true`, `false`, the empty string).
+- **Handle scopes** are counted by the headers' own inline code; what is above the end of the innermost scope is dead.
+- **Persistent handles** are slots of their own. A weak one gets its first callback right after a collection, its second
+  one when the program is back in the event loop. `node::ObjectWrap` is inline code in the headers and needs nothing else.
+
+**C++ conventions.** A `Local` comes back in a register, `Maybe<bool>` as two bytes in one; `std::shared_ptr`, `unique_ptr` and
+`std::string` go by hidden reference, in the layout of libstdc++. Vtables are made for the objects that addons get from us, and
+those that they pass (`ExternalStringResource`, `ArrayBuffer::Allocator`, `cppgc::Visitor`) are called by number of the entry.
+Exceptions of C++ do not cross into Blood.
+
+| File | Contents |
+|---|---|
+| `v8_shim.blood`, `v8_direct.blood` | The library, and the functions that are machine code in it: type checks, scopes, internal fields |
+| `v8_state.blood` | The isolate, cells, handles, and what the collector does with them |
+| `v8_values`, `v8_objects`, `v8_templates`, `v8_buffers` | Values, objects, templates with their callbacks, memory |
+| `v8_runtime.blood` | Exceptions, stack traces, scripts, contexts |
+| `v8_env.blood`, `v8_embed.blood` | `node::` functions; the part that is JavaScript is `lib/internal/addons_v8.js` |
+| `v8_cppgc.blood` | V8's collector for objects of C++ |
+| `v8_zlib.blood` | The C functions of zlib, which node exports |
+| `v8_profile.blood` | `v8::CpuProfiler` and the sampling heap profiler, on top of `profile.blood` |
+
+Rules:
+
+- A native of these files gets its arguments as words. What it takes for a handle goes through `v8_value`, which checks it
+  against the table.
+- An exception of JavaScript waits in the innermost `TryCatch`, and is thrown when the callback returns to JavaScript.
+- An interceptor (`SetHandler`) makes the object a proxy whose traps call the addon.
+- A store of bytes that an addon holds (`BackingStore`) is a pin: the bytes stay where they are until both sides let go.
+- A context knows the functions of templates by a weak map. Many addons make a template for each call, and those must go.
+
+`tools/addon_packages.mjs --bin ./bode` installs packages from npm that use this API or NAN, builds them with node-gyp run by
+bode, and uses each one. It needs the network and a C++ compiler.
+
+Not the same as in Node:
+
+- There is one isolate. A context or an environment that an addon makes is another realm in the same heap. An addon that
+  makes isolates of its own (`isolated-vm`) does not work.
+- Missing: `v8::Module`, `ValueSerializer`, `SnapshotCreator`, streamed compilation, the nodes of a heap snapshot, and what
+  V8's own inspector needs. `gen_v8_symbols.mjs --missing` lists them.
+- V8's functions work only on the thread of the program, with the exceptions that V8's documentation makes.
+- zlib without its functions for files (`gz…`) and for parts of streams.
 
 ## node:ffi
 
@@ -942,6 +1000,8 @@ Rules for changes elsewhere:
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
+When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
+`BODE_JIT` is how many may be made.
 
 ## Testing
 
