@@ -125,7 +125,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 51);
+    const pick = r.int(d > 2 ? 15 : 67);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -173,6 +173,34 @@ class Maker {
       case 48: return `${pad}for (let j = 0; j < ${r.of([4, 10, 30])}; j++) log(h${this.k}(SHAPES[j % ${r.of([1, 2, 3, 8])}], SHAPES[(j * ${r.of([0, 1, 3])} + ${r.int(8)}) % 8]));\n`;
       case 49: return `${pad}z = ${this.value(['x', 'z', 'o.none', 'o.p', 'o[key]', 'q.w', 'arr[1]', 'keep.p', 'bare.none', 's', 'this_'])};\n${pad}log(z);\n`;
       case 50: return `${pad}${r.of(['x', 'y'])} = +(${this.value(['x', 'c', 'o.q', 'o.none', 'arr[0]', 'inst.v', 's.length', 'a'])} ${r.of(['> 1', '=== undefined', '| 0', '=== null'])});\n`;
+      case 51: case 52: { // collections
+        const m = r.of(['mp', 'mp', 'st', 'wm', 'ws']), weak = m[0] === 'w', set = m === 'st' || m === 'ws', k = () => weak ? r.of(['o', 'q', 'inst', 'keep', 'inc', 'arr']) : r.chance(0.5) ? r.of(['x', 'y', 's', '"k" + (c & 7)', '-0', 'i & 3', 'o', 'z', '"p"', 'key']).replace('i &', this.loops.length ? `${r.of(this.loops)} &` : 'c &') : this.any();
+        return `${pad}${r.of([`log(${m}.has(${k()}))`, set ? `${m}.add(${k()})` : `${m}.set(${k()}, ${this.any()})`, set ? `if (${m}.has(${k()})) c++` : `${r.of(['x', 'z'])} = ${m}.get(${k()})`, set ? `log(${m}.add(${k()}) === ${m})` : `log(${m}.set(${k()}, x).get(${k()}))`,
+          `log(${m}.delete(${k()}))`, weak ? 'c++' : `{ let n = 0; for (const e of ${m}) if (n++ < 5) log(e); log(${m}.size); }`, weak ? 'x = 1' : `if (${m}.size > 40) ${m}.clear()`])};\n`;
+      }
+      case 53: { // properties of many shapes
+        const v = `MANY[(${this.loops.length ? r.of(this.loops) : 'c'} ${r.of(['&', '%', '* 3 &'])} ${r.of(['7', '3', '15', '1'])}) & 15]`, p = () => r.of(['p', 'q', 'r', 'k', 'none', 'own', 'length', 'said', 'twice', 'late' + r.int(20)]);
+        return `${pad}try { ${r.of([`z = ${v}.${p()}`, `log(${v}.${p()})`, `${v}.${p()} = ${this.any()}`, `x = ${v}.add(${this.num(2)})`, `z = ${v}.${p()} ?? y`, `${v}.${p()} += 1`, `const m = ${v}; m.${p()} = x; m.${p()} = y; log(m)`, `delete ${v}.${p()}`, `MANY[c & 15] = { p: x, ${p()}: y }`,
+          `Shared.${p()} = ${this.num(2)}`])}; } catch (e) { log(e); }\n`;
+      }
+      case 54: return `${pad}for (let j = 0; j < ${r.of([3, 12])}; j++) MANY[j & 15].late${r.int(20)} = MANY[(j * 5) & 15].${r.of(['p', 'none', 'late1', 'late7', 'own'])};\n`;
+      case 55: { const e = () => r.chance(0.5) ? this.any() : r.of(['z', 'x', 's', 'o.none', 'arr[1]', 's.slice(0, 1)', '"" + c', 'MANY[c & 15].p', 'BigInt(c | 0)', '1n']); return `${pad}${r.of(['z = #', 'log(#)', 'if (#) c++', 'x = # ? x : y', 'log(!#)']).replace('#', () => `(${e()} ${r.of(['===', '!==', '==', '!='])} ${e()})`)};\n`; }
+      case 56: return `${pad}${r.of(['x', 'z'])} = ${r.of(['s', '"a\\u{1f600}b"', '(s + "\\u{1f600}")', '("" + x)'])}.codePointAt(${this.index(1)});\n`;
+      case 57: { const v = `v${this.names++}`; return `${pad}{ function ${v}(a, b) { ${r.of(['this.a = a; this.b = b;', 'if (new.target) this.t = 1; return a;', 'this.a = a; return { b };', '"use strict"; if (this) this.x = x;'])} } ${r.of(['', `${v}.prototype.a = 7;`, `${v}.prototype = Base.prototype;`, `${v}.p = 1;`])} log(${r.of([`new ${v}(${this.num(2)})`, `${v}.call(o, 1, 2)`, `new ${v}(x, y, c) instanceof ${v}`, `Object.getOwnPropertyNames(${v}).length`, `${v}.prototype.constructor === ${v}`, `Object.keys(${v})`, `${v}.length + ${v}.name`])}); }\n`; }
+      case 58: { const a = Array.from({ length: r.int(6) }, () => this.any()).join(', '); return `${pad}log(${r.of(['who', 'few', 'more', 'inst.over', 'MANY[c & 15].add', '((a, b, ...c) => [a, b, c.length])', '(() => 1)'])}(${a}));\n`; }
+      case 63: case 64: case 65: case 66: { // parts, sums, templates and order of strings
+        const i = this.loops.length ? r.of(this.loops) : 'c', t = () => r.of(['s', 's', '("" + x)', `(s + ${i})`, '"\\u4e00bc"', '"0123456789".repeat(c & 31)', 's.slice(-3)', '""', '"k"']), w = () => r.of([i, `${i} - 2`, '1', '-1', '0', '-3', '2.5', '1e9', 'x', 'undefined', 's.length']);
+        const e = r.of([() => `${t()}.slice(${w()}, ${w()})`, () => `${t()}.substring(${w()}, ${w()})`, () => `${t()}.slice(${w()})`, () => `${t()}.substring(${w()})`, () => `${t()} + ${t()}`, () => `${t()} + ${r.of([i, `-${i}`, 'x', `${i} * 1e9`, 'null'])}`, () => `${r.of([i, 'x', `${i} * 7 - 40`])} + ${t()}`, () => `\`\${${r.of([i, 'x', 's', 'y'])}}:\${${t()}}\``]);
+        return `${pad}${r.of([() => `z = ${e()}`, () => `log(${e()})`, () => `c += (${e()}).length`, () => `if (${e()} ${r.of(['<', '>', '<=', '>='])} ${e()}) c++`, () => `log(${t()} ${r.of(['<', '>', '<=', '>='])} ${t()})`, () => `KEPT.push(${e()}); if (KEPT.length > 60) { log(KEPT.join()); KEPT.length = 0; }`])()};\n`;
+      }
+      case 59: return r.chance(0.5) ? `${pad}if ((c & 7) === ${r.int(8)}) gc();\n`
+        : `${pad}if (hoards < 6 && ${r.of(['true', `(c & 3) === ${r.int(4)}`])}) { hoards++; const all = hoard(${r.of([0, 9, 900, 5000, 17000, 40000])}, ${r.of(['x', 's', 'inst', 'MANY', 'null'])}), held = () => all; gc(); log(tally(held())); }\n`;
+      case 60: case 61: case 62: { // keys that are worked out, on objects of all kinds
+        const v = `DICTS[(${this.loops.length ? r.of(this.loops) : 'c'} * ${r.of(['1', '3', '0'])} + ${r.int(10)} & 15) % 10]`, i = this.loops.length ? r.of(this.loops) : 'c';
+        const k = () => r.of(['"a"', '"length"', '"4"', '"" + (# & 7)', '"k" + (# & 15)', '# & 7', '#', '-0', '1.5', 'key', 'KEYS[# & 7]', 'KEYS[(# * 3) & 7]', 'z', '"constructor"', '"up"', 'x']).replace('#', i);
+        return `${pad}try { ${r.of([`z = ${v}[${k()}]`, `log(${v}[${k()}])`, `log((${k()}) in ${v})`, `if ((${k()}) in ${v}) c++`, `${v}[${k()}] = ${this.num(2)}`, `${v}[${k()}] = ${this.any()}`, `${v}[${k()}] |= 1`, `delete ${v}[${k()}]`,
+          `{ const d = ${v}, k = ${k()}; if (!(k in d)) d[k] = x; log(d[k]); }`, `DICTS[${r.int(10)}] = ${r.of(['Object.create(null)', '{}', '[1, 2, , 4]', 'Object.create(DICTS[1])', 'Object.freeze([1, 2])', '{ 4: x, a: y }'])}`])}; } catch (e) { log(e); }\n`;
+      }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -197,7 +225,7 @@ class Maker {
     const strict = r.chance(0.5) ? '  "use strict";\n' : '';
     const array = r.of(['[1, 2, 3, 4, 5, 6, 7, 8]', '[1.5, 2.5, -0, 4]', '[1, , 3, "x", 5]', '[]', 'Array.from({ length: 20 }, (_, i) => i * 3)', '[[1], [2], null]']);
     this.depth = 0;
-    const small = this.value(['s.a', 's.b', 'r.a', 'r.b', 's[r.name]', 'r[s.name]', 's.none', 'r.f && r.f(s)', 's.list', 'r.list && r.list[0]', 's', 'r.name']);
+    const small = this.value(['s.a', 's.b', 'r.a', 'r.b', 's[r.name]', 'r[s.name]', 's.none', '(r.f && r.f(s))', 's.list', '(r.list && r.list[0])', 's', 'r.name']);
     return `function h${k}(s, r) { return ${small}; }
 function f${k}(a, b, c) {
 ${strict}  if (++calls > 400) return calls;
@@ -236,6 +264,19 @@ let hidden = 1; Object.defineProperty(globalThis, "getter", { get() { if (hidden
 class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
 function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }
 function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }
+function few() { return arguments.length + (arguments[1] === undefined ? 0 : 10); }
+function more(a, b, c, d, e) { return [a, b, c, d, e, arguments.length]; }
+const mp = new Map([[1, "one"], ["p", 2]]), st = new Set(["k1", 0]), wm = new WeakMap(), ws = new WeakSet();
+const KEYS = ["a", "4", 4, "k3", "none", 1, "length", "k11"], DICTS = [Object.create(null), {}, [1, 2, , 4], Object.create({ up: 1, 4: "four" }), many, Object.freeze([1, 2]), new Float32Array(5), Object.freeze({ a: 1, 4: 2 }), who, Object.assign(Object.create(null), { a: 1, 2: 3 })];
+const Shared = { said: 1, none: undefined, add(n) { return (this.p | 0) + n; } };
+const KEPT = []; let hoards = 0;
+function hoard(n, x) { const all = [x], few = [{ s: "few" + n }, [x, "a" + n]]; for (let i = 0; i < n; i++) all.push(i % 5 === 0 ? { i, s: "o" + i, up: few[i % 2] } : i % 5 === 1 ? ["e" + i, few] : i % 5 === 2 ? few[i % 2] : "t" + i); all.push(few, few, all, few, few, all); return all; }
+function tally(all) { let n = 0; for (let i = 1; i < all.length - 6; i++) { const v = all[i]; n += typeof v === "string" ? v.length : v.up ? v.s.length + (v.up.s ?? v.up[1]).length : v.s ? v.s.length : v[0] === all[0] ? v[1].length : v[0].length + v[1][0].s.length; } return n; }
+const MANY = Array.from({ length: 16 }, (_, i) => {
+  if (i === 5) return [1, 2, 3]; if (i === 9) return Object.assign(Object.create(null), { p: 1, add: Shared.add }); if (i === 11) return Object.freeze({ p: 5, q: 1, add: Shared.add }); if (i === 13) return new Sub(3);
+  const o = Object.create(i & 1 ? Shared : Object.create(Shared, { twice: { get() { return (this.p | 0) * 2; }, configurable: true }, own: { value: i, writable: i > 4, configurable: true } }));
+  if (i & 2) o.q = i; if (i & 4) o.r = "r" + i; if (i & 8) o.k = null; o.p = i; if (i === 14) for (let j = 0; j < 30; j++) o["late" + j] = j; return o;
+});
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
 function text(v, d) {
@@ -289,12 +330,12 @@ function run(command, argv, mode, time = limit) {
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file) {
   writeFileSync(file, text);
-  const modes = ['off', 'always', 'on'];
-  const results = await Promise.all([...modes.map((m) => run(bode, [file], m)), ...(node ? [run(node, [file], '')] : [])]);
+  const modes = ['off', 'always,check', 'check'];
+  const results = await Promise.all([...modes.map((m) => run(bode, ['--expose-gc', file], m)), ...(node ? [run(node, ['--expose-gc', file], '')] : [])]);
   const names = [...modes, 'node'];
   // the machine may just have been busy
   if (!results.every((r) => r.end === 'SIGKILL')) {
-    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, [file], modes[i], limit * 5) : await run(node, [file], '', limit * 5);
+    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, ['--expose-gc', file], modes[i], limit * 5) : await run(node, ['--expose-gc', file], '', limit * 5);
   }
   if (results.every((r) => r.end === 'SIGKILL')) return null;
   for (let i = 1; i < results.length; i++) {

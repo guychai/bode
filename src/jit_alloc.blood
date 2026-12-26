@@ -75,6 +75,7 @@ pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     c.vacate()
     let slow = c.other_way()
     c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
+    if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
     c.a.call_to(c.alloc)
     c.a.cmp32_i(RAX, -1)
     c.a.jcc(CC_E, slow)
@@ -239,10 +240,15 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
         c.add_fact(Fact { kind: CA_OPEN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
     }
     let p = c.take()
-    // no room: the interpreter makes some
     let slow = c.other_way()
+    let room = c.a.label()
     c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 16), at.to_i32())
-    c.a.jcc(CC_BE, slow)
+    c.a.jcc(CC_A, room)
+    c.a.mov(RAX, d)
+    c.a.call_to(c.grow)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.bind(room)
     c.a.load64(p, mem(d, l.o_props.to_i32()))
     let place = (at * l.prop_size).to_i32()
     c.store_slot(mem(p, place + l.p_value.to_i32()), v)
@@ -286,15 +292,35 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     let pi = p.to_u64()
     let kind = vm.protos[pi].kind
     let fp = vm.closure_proto_for(p).obj_id()
-    // functions that can be constructors have another object with them
-    if c.alloc == 0 || fp == NONE || vm.protos[pi].is_generator || (kind == FK_NORMAL && !vm.protos[pi].is_async) { return c.step() }
+    if c.alloc == 0 || fp == NONE || vm.protos[pi].is_generator { return c.step() }
+    // functions that can be constructors have another object with them, their `prototype`
+    let twice = kind == FK_NORMAL && !vm.protos[pi].is_async
     let (name, length) = (vm.protos[pi].name, vm.protos[pi].length)
     let root = vm.root_shape(.Obj(fp), 0)
     let s1 = vm.next_shape(root, .Atom(A_LENGTH), F_CONFIGURABLE)
     let shape = vm.next_shape(s1, .Atom(A_NAME), F_CONFIGURABLE)
-    if shape <= DICT_SHAPE || c.l.packed == 0 { return c.step() }
+    if twice { shape = vm.next_shape(shape, .Atom(A_PROTOTYPE), F_WRITABLE) }
+    let op = vm.intr[I_OBJECT_PROTO]
+    if shape <= DICT_SHAPE || c.l.packed == 0 || op == NONE { return c.step() }
     let l = c.l
-    let bytes = room_for(2 * l.prop_size.to_u64())
+    let count: u64 = if twice { 3 } else { 2 }
+    let bytes = room_for(count * l.prop_size.to_u64())
+    let v = l.p_value.to_i32()
+    if twice {
+        let own = vm.root_shape(.Obj(op), 0)
+        own = vm.next_shape(own, .Atom(A_CONSTRUCTOR), F_HIDDEN)
+        if own <= DICT_SHAPE { return c.step() }
+        // this one first: if there is no room for the other, nobody knows of it
+        let room = room_for(2 * l.prop_size.to_u64())
+        c.allocate(room)
+        c.a.store64_i(made(l.o_kind), l.k_ordinary.to_i32())
+        c.set_proto(op)
+        c.give_room(l.o_props, 1, room, l.prop_size.to_u64())
+        c.a.store64_i(mem(RBP, v), l.undef.to_i32())
+        c.name_made(0, A_CONSTRUCTOR, F_HIDDEN)
+        c.stamp(own, CLASS_OBJECT)
+        c.a.store64(mem(R15, WORDS_SPARE * 8), RSI)
+    }
     c.allocate(bytes)
     c.a.store64_i(made(l.o_kind), l.k_closure.to_i32())
     c.a.store32_i(made(l.closure_proto), p.to_i32())
@@ -330,21 +356,38 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
         c.a.store32_i(made(l.closure_home), -1)
     }
     c.set_proto(fp)
-    c.give_room(l.o_props, 2, bytes, l.prop_size.to_u64())
+    c.give_room(l.o_props, count, bytes, l.prop_size.to_u64())
     let size = l.prop_size.to_i32()
     let n = const_slot(.Num(length.to_f64()))
     c.store(mem(RBP, l.p_value.to_i32()), n)
     let t = const_slot(.Str(name))
     c.store(mem(RBP, size + l.p_value.to_i32()), t)
-    for j in 0..2i32 {
-        c.a.store64_i(mem(RBP, j * size + l.p_key.to_i32()), l.key_atom.to_i32())
-        c.a.store32_i(mem(RBP, j * size + l.p_key.to_i32() + 4), (if j == 0 { A_LENGTH } else { A_NAME }).to_i32())
-        c.a.store32_i(mem(RBP, j * size + l.p_setter.to_i32()), -1)
-        c.a.store8_i(mem(RBP, j * size + l.p_flags.to_i32()), F_CONFIGURABLE)
+    c.name_made(0, A_LENGTH, F_CONFIGURABLE)
+    c.name_made(1, A_NAME, F_CONFIGURABLE)
+    if twice {
+        c.name_made(2, A_PROTOTYPE, F_WRITABLE)
+        c.a.load64(RAX, mem(R15, WORDS_SPARE * 8))
+        c.a.store64_i(mem(RBP, size * 2 + v), l.obj.to_i32())
+        c.a.store64(mem(RBP, size * 2 + v + 8), RAX)
+        // its `constructor`
+        c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
+        c.a.load64(RAX, mem_x(R13, RAX, 0, l.o_props.to_i32()))
+        c.a.store64_i(mem(RAX, v), l.obj.to_i32())
+        c.a.store64(mem(RAX, v + 8), RSI)
     }
     c.stamp(shape, CLASS_FUNCTION)
     c.push_made(shape)
     c.pc + 1
+}
+
+/// Key and flags of property `j`, a plain one, in the memory just taken.
+priv fn Jc.name_made(mut c: Jc, j: i32, name: u32, flags: u8) {
+    let l = c.l
+    let at = j * l.prop_size.to_i32()
+    c.a.store64_i(mem(RBP, at + l.p_key.to_i32()), l.key_atom.to_i32())
+    c.a.store32_i(mem(RBP, at + l.p_key.to_i32() + 4), name.to_i32())
+    c.a.store32_i(mem(RBP, at + l.p_setter.to_i32()), -1)
+    c.a.store8_i(mem(RBP, at + l.p_flags.to_i32()), flags)
 }
 
 // ---------------------------------------------------------------- scopes

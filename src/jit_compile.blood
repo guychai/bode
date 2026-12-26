@@ -10,8 +10,10 @@ namespace bode
 
 const LOOP_VERSIONS: u32 = 5
 const MEET_VERSIONS: u32 = 3
-/// Most machine code for one piece, and most later pieces for one function.
+/// Most machine code for one piece, and most later pieces for one function besides one for 16 instructions.
 const CODE_LIMIT: u64 = 0x40000
+/// Up to this length of a piece, a path that began with a step of the interpreter has the rest of the function for itself: in small loops it knows more.
+const OWN_REST: u64 = 0x2000
 const SIDE_LIMIT: u32 = 60
 /// The type of a value of which nothing is known.
 pub const TY_UNKNOWN: u8 = 255
@@ -195,12 +197,12 @@ priv fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
     let p = vm.protos[pi].args_in_place
     .Some(JitFun {
         proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived,
-        ways, loops, live, heads: Vec.filled(n, NONE), versions: [], entries: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
+        ways, seams: Vec.filled(n + 1, false), loops, live, heads: Vec.filled(n, NONE), versions: [], entries: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
     })
 }
 
 priv fn empty_fun() -> JitFun {
-    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, ways: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
+    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, ways: [], seams: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
 }
 
 // ---------------------------------------------------------------- one piece of code
@@ -215,7 +217,7 @@ priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc {
     Jc {
         a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, fun, start: vm.frames[fi].code.to_u64(), slots,
         rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
-        leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, same: vm.jit.same, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, env: vm.frames[fi].env, argc: vm.frames[fi].argc, last_exit: (NONE, 0, 0, 0),
+        leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, same: vm.jit.same, get_any: vm.jit.get_any, set_any: vm.jit.set_any, get_key: vm.jit.get_key, set_key: vm.jit.set_key, grow: vm.jit.grow, maps: vm.jit.maps, equal: vm.jit.equal, int32: vm.jit.int32, alike: vm.jit.alike, concat: vm.jit.concat, slice: vm.jit.slice, substring: vm.jit.substring, digits: vm.jit.digits, order: vm.jit.order, far: vm.jit.far, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, env: vm.frames[fi].env, argc: vm.frames[fi].argc, last_exit: (NONE, 0, 0, 0),
     }
 }
 
@@ -245,6 +247,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
         f.heads = Vec.filled(f.heads.len(), NONE)
     }
     vm.jit.funs[c.fun.to_u64()] = f
+    if (vm.jit.log || vm.jit.map) && good { vm.write_err("jit: code ${vm.jit.room + vm.jit.used} ${code.len()} #${vm.jit.funs[c.fun.to_u64()].proto}\n") }
     if !good || !vm.jit_install(code) { return 0 }
     at
 }
@@ -266,7 +269,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
     if vm.jit.pieces == 0 { return 0 }
     if vm.jit.funs[fun.to_u64()].entries.len() > 24 { vm.jit.table[t + JT_HEAT] = JIT_NEVER; return 0 }
     let start = vm.protos[proto.to_u64()].args_in_place * 2
-    if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto at $pc of ${vm.protos[proto.to_u64()].pos.len()}\n") }
+    if vm.jit.log || vm.jit.map { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto at $pc of ${vm.protos[proto.to_u64()].pos.len()}\n") }
     vm.jit.pieces -= 1
     let c = vm.jit_begin(fun, fi)
     let at_start = pc == start && c.slots.len() == c.f.fixed
@@ -275,6 +278,8 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
         if !c.f.derived { c.slots[0].ty = TY_SOME }
         for i in c.f.placed.to_u64() + 1..c.f.fixed { c.slots[i] = Slot { ty: TY_UNDEF, at: AT_CONST, k: .Undef, hint: .Undef } }
     }
+    let called = vm.protos[proto.to_u64()]
+    let arrive = if at_start && !called.is_async && !called.is_generator { vm.jit_arrive(mut c.a, proto); vm.jit.room + vm.jit.used } else { 0 }
     let begin = c.a.label()
     c.a.bind(begin)
     vm.jit_translate(mut c, pc)
@@ -292,7 +297,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
         vm.jit.table[t + JT_REALM] = vm.realm.to_u64() | (flags << 32)
         vm.jit.table[t + JT_CODE] = p.code_at.to_u64()
         // generators are entered by the interpreter, classes not without `new`
-        if !p.is_async && !p.is_generator { vm.jit.table[t + JT_ENTRY] = at }
+        if arrive != 0 { vm.jit.table[t + JT_ENTRY] = at; vm.jit.table[t + JT_ARRIVE] = arrive }
     }
     at
 }
@@ -307,7 +312,7 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
         vm.jit_forget(e.fun)
         return 0
     }
-    if vm.jit.funs[fun].sides >= SIDE_LIMIT || vm.jit.pieces == 0 { return 0 }
+    if vm.jit.funs[fun].sides >= SIDE_LIMIT + (vm.jit.funs[fun].heads.len() / 16).to_u32() || vm.jit.pieces == 0 { return 0 }
     vm.jit.pieces -= 1
     if vm.jit.log && vm.jit.pieces == 0 { vm.jit_describe(e) }
     vm.jit.funs[fun].sides += 1
@@ -330,6 +335,7 @@ pub fn Vm.jit_forget(mut vm: Vm, fun: u32) {
     vm.jit.fun_of.remove(proto)
     let t = proto.to_u64() * JT_WORDS
     vm.jit.table[t + JT_ENTRY] = 0
+    vm.jit.table[t + JT_ARRIVE] = 0
     // each time later
     let again = vm.jit.table[t + JT_AGAIN]
     vm.jit.table[t + JT_AGAIN] = again + 1
@@ -348,13 +354,15 @@ priv fn Vm.jit_translate(mut vm: Vm, mut c: Jc, pc: u32) {
         c.facts = w.facts
         c.recount()
         c.pins = 0
+        c.rare = w.rare
         c.pc = w.pc
         for _ in 0..w.pops { c.pop() }
         if w.undef { c.push_k(.Undef) }
         if w.step {
             c.op = vm.jit_op_at(c.start + w.pc.to_u64())
             let next = c.step()
-            if next != NONE { vm.jit_path(mut c, next) }
+            if w.fills { c.exits[c.exits.len() - 1].fills = true }
+            if next != NONE { c.f.seams[next.to_u64()] = true; vm.jit_path(mut c, next) }
         } else { vm.jit_path(mut c, w.to) }
     }
 }
@@ -378,7 +386,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) {
         }
         c.entry = false
         if c.a.code.len() > CODE_LIMIT { c.cold(); return }
-        if c.f.ways[pc.to_u64()] >= 2 && !c.fresh {
+        if (c.f.ways[pc.to_u64()] >= 2 || (c.rare && c.f.seams[pc.to_u64()] && c.a.code.len() > OWN_REST)) && !c.fresh {
             if !c.goto(pc) { return }
             c.pins = 0
         }
@@ -441,15 +449,18 @@ priv fn Jc.after_step(mut c: Jc, op: Op, pops: u64, pushes: u64) {
 
 /// Notes a way that begins at `label` with the present state, less `pops` values.
 pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
-    c.ways.push(Way { label, pc: c.pc, to, step: false, pops, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
+    c.ways.push(Way { label, pc: c.pc, to, step: false, fills: false, rare: c.rare, pops, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
 }
 
 /// A label for the unusual case of an instruction, in which the interpreter does it and the path goes on.
 pub fn Jc.other_way(mut c: Jc) -> u32 {
     let label = c.a.label()
-    c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, pops: 0, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
+    c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, fills: false, rare: true, pops: 0, undef: false, env: c.env, scopes: c.scopes.clone(), slots: c.slots.clone(), facts: c.facts.clone() })
     label
 }
+
+/// The interpreter's answer in the last such case is to be entered in the table of properties.
+pub fn Jc.fills(mut c: Jc) { let k = c.ways.len() - 1; c.ways[k].fills = true }
 
 /// Counts the users of each register again.
 priv fn Jc.recount(mut c: Jc) {

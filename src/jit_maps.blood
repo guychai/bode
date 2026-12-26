@@ -1,0 +1,464 @@
+/// The JIT: Map, Set and their weak forms, and `===` of values whose types are not known.
+///
+/// The shared code here does what `Vm.coll_find`, `Vm.coll_append` and `Vm.strict_equals` do, on the same tables; bigints, NaN as a key and
+/// tables that have to grow are left to the interpreter.
+namespace bode
+
+/// Two values handed to shared code, in `vm.jit.words`.
+pub const WORDS_KEY: i32 = 76
+const WORDS_VALUE: i32 = 78
+
+/// What the shared code in `vm.jit.maps` does: it gives the address of the value, whether there is one, or puts one there.
+const MAP_GET: u64 = 0
+const MAP_HAS: u64 = 1
+const MAP_PUT: u64 = 2
+/// The key is its own value, and what is there stays.
+const MAP_ADD: u64 = 3
+
+pub fn Vm.jit_shared_maps(mut vm: Vm, mut a: Asm) {
+    for how in [MAP_GET, MAP_HAS, MAP_PUT, MAP_ADD] {
+        vm.jit.maps[how] = a.here()
+        vm.jit_shared_map(mut a, how)
+    }
+    vm.jit.int32 = a.here()
+    vm.jit_shared_int32(mut a)
+    vm.jit.equal = a.here()
+    let strict = a.label()
+    a.bind(strict)
+    vm.jit_shared_equal(mut a)
+    // for `==`: also undefined and null, which equal nothing else
+    vm.jit.alike = a.here()
+    let l = vm.jit.layout
+    let mixed = a.label()
+    a.load8(RAX, mem(RDX, 0))
+    a.cmp_byte(RAX, mem(RCX, 0))
+    a.jcc(CC_E, strict)
+    a.load8(RCX, mem(RCX, 0))
+    for r in [RAX, RCX] {
+        for tag in [l.undef, l.null] {
+            let next = a.label()
+            a.cmp32_i(r, tag.to_i32())
+            a.jcc(CC_NE, next)
+            a.mov32(RDX, if r == RAX { RCX } else { RAX })
+            a.jmp(mixed)
+            a.bind(next)
+        }
+    }
+    a.imm(RAX, 2)
+    a.ret()
+    a.bind(mixed)
+    let yes = a.label()
+    for tag in [l.undef, l.null] { a.cmp32_i(RDX, tag.to_i32()); a.jcc(CC_E, yes) }
+    a.imm(RAX, 0)
+    a.ret()
+    a.bind(yes)
+    a.imm(RAX, 1)
+    a.ret()
+}
+
+/// eax is the number of an object, rcx the address of a key and edx which collection it must be: 1 for a set, and 2 for a weak one.
+/// MAP_GET gives the address of the value in rax and MAP_HAS 1 or 2, the others store the value of WORDS_VALUE, or the key, and give 1; all
+/// give 0 if the interpreter has to do it. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
+    let l = vm.jit.layout
+    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    let slow = a.label()
+    let out = a.label()
+    let absent = a.label()
+    let found = a.label()
+    a.imul_i(RAX, RAX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_map.to_u8())
+    a.jcc(CC_NE, slow)
+    a.load8(RSI, mem(RAX, l.map_weak.to_i32()))
+    a.add(RSI, RSI)
+    a.load8(RDI, mem(RAX, l.map_is_set.to_i32()))
+    a.or32(RSI, RDI)
+    a.cmp32(RSI, RDX)
+    a.jcc(CC_NE, slow)
+    // the class of a FinalizationRegistry
+    a.cmp8_mi(mem(RAX, l.o_class.to_i32()), CLASS_FINREG)
+    a.jcc(CC_E, slow)
+    a.load32(RBP, mem(RAX, l.map_slot.to_i32()))
+    a.imul_i(RBP, RBP, l.store_size.to_i32())
+    a.add_m(RBP, mem(R15, l.v_maps))
+    // the key: tag in rbx, value in r8, the bits of it that count in r9, the address of a string in r10; its hash in rax
+    a.load8(RBX, mem(RCX, 0))
+    a.imm(R9, 0xFFFFFFFF)
+    let text = a.label()
+    let mix = a.label()
+    let ready = a.label()
+    let next = a.label()
+    a.bind(next)
+    for (tag, salt) in [(l.obj, 0x27d4eb2f165667c5i64), (l.sym, 0x5bd1e9955bd1e995i64)] {
+        let not = a.label()
+        a.cmp32_i(RBX, tag.to_i32())
+        a.jcc(CC_NE, not)
+        a.load32(R8, mem(RCX, 8))
+        a.imm(RAX, salt)
+        a.xor64(RAX, R8)
+        a.jmp(mix)
+        a.bind(not)
+    }
+    a.cmp32_i(RBX, l.text.to_i32())
+    a.jcc(CC_E, text)
+    let other = a.label()
+    a.cmp32_i(RBX, l.num.to_i32())
+    a.jcc(CC_NE, other)
+    a.fload(0, mem(RCX, 8))
+    a.fcmp(0, 0)
+    a.jcc(CC_P, slow)
+    // -0 becomes 0
+    a.fzero(1)
+    a.fadd(0, 1)
+    a.fbits(R8, 0)
+    a.imm(R9, -1)
+    a.mov(RAX, R8)
+    a.jmp(mix)
+    a.bind(other)
+    a.cmp32_i(RBX, l.big.to_i32())
+    a.jcc(CC_E, slow)
+    let boolean = a.label()
+    a.cmp32_i(RBX, l.boolean.to_i32())
+    a.jcc(CC_E, boolean)
+    a.imm(R9, 0)
+    a.imm(R8, 0)
+    a.imm(RAX, 1)
+    a.cmp32_i(RBX, l.null.to_i32())
+    a.jcc(CC_NE, ready)
+    a.imm(RAX, 2)
+    a.jmp(ready)
+    a.bind(boolean)
+    a.imm(R9, 255)
+    a.load8(R8, mem(RCX, 8))
+    a.imm(RAX, 4)
+    a.sub(RAX, R8)
+    a.jmp(ready)
+    a.bind(text)
+    a.load32(R8, mem(RCX, 8))
+    a.mov(R10, R8)
+    a.imul_i(R10, R10, l.str_size.to_i32())
+    a.add_m(R10, mem(R15, l.v_strs))
+    let own = a.label()
+    let units = a.label()
+    a.load32(RSI, mem(R10, l.s_buf.to_i32()))
+    a.cmp32_i(RSI, -1)
+    a.jcc(CC_E, own)
+    a.imul_i(RSI, RSI, l.strbuf_size.to_i32())
+    a.add_m(RSI, mem(R15, l.v_str_bufs))
+    a.load64(RSI, mem(RSI, l.sb_units.to_i32()))
+    a.jmp(units)
+    a.bind(own)
+    a.load64(RSI, mem(R10, l.s_own.to_i32()))
+    a.bind(units)
+    a.load32(RDI, mem(R10, l.s_len.to_i32()))
+    a.lea(RDI, mem_x(RSI, RDI, 1, 0))
+    a.imm(RAX, 0xcbf29ce484222325u64.cast_signed())
+    a.imm(R11, 0x100000001b3)
+    let unit = a.label()
+    a.bind(unit)
+    a.cmp(RSI, RDI)
+    a.jcc(CC_E, mix)
+    a.load16(RDX, mem(RSI, 0))
+    a.xor64(RAX, RDX)
+    a.imul(RAX, R11)
+    a.add_i(RSI, 2)
+    a.jmp(unit)
+    a.bind(mix)
+    for by in [0xff51afd7ed558ccdu64, 0xc4ceb9fe1a85ec53u64] {
+        a.mov(RDX, RAX)
+        a.shr_i(RDX, 33)
+        a.xor64(RAX, RDX)
+        a.imm(RDX, by.cast_signed())
+        a.imul(RAX, RDX)
+    }
+    a.mov(RDX, RAX)
+    a.shr_i(RDX, 33)
+    a.xor64(RAX, RDX)
+    a.bind(ready)
+    // the table: place in r11, its mask in rdi
+    a.load64(RDI, mem(RBP, l.m_table.to_i32() + 8))
+    a.load64(RSI, mem(RBP, l.m_table.to_i32()))
+    a.test(RDI, RDI)
+    a.jcc(CC_E, if how >= MAP_PUT { slow } else { absent })
+    a.sub_i(RDI, 1)
+    a.mov(R11, RAX)
+    a.push(RAX)
+    let look = a.label()
+    let on = a.label()
+    let gone = a.label()
+    let here = a.label()
+    a.bind(look)
+    a.and64(R11, RDI)
+    a.load32(RAX, mem_x(RSI, R11, 2, 0))
+    a.cmp32_i(RAX, TOMB.cast_signed())
+    a.jcc(CC_AE, gone)
+    a.shl_i(RAX, 4)
+    a.mov(RDX, RAX)
+    a.add_m(RDX, mem(RBP, l.m_keys.to_i32()))
+    a.cmp_byte(RBX, mem(RDX, 0))
+    a.jcc(CC_NE, on)
+    a.load64(RCX, mem(RDX, 8))
+    a.xor64(RCX, R8)
+    a.test(RCX, R9)
+    a.jcc(CC_E, here)
+    a.cmp32_i(RBX, l.text.to_i32())
+    a.jcc(CC_NE, on)
+    // another string: the same if not both are atoms, and all is alike
+    a.load32(RDX, mem(RDX, 8))
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    a.cmp32_m(RCX, mem(R10, l.s_len.to_i32()))
+    a.jcc(CC_NE, on)
+    let read = a.label()
+    a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_E, read)
+    a.cmp8_mi(mem(R10, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, on)
+    a.bind(read)
+    a.push(RAX)
+    a.mov(RAX, R10)
+    a.call_to(vm.jit.same)
+    a.pop(RAX)
+    a.jcc(CC_E, here)
+    a.bind(on)
+    a.add_i(R11, 1)
+    a.jmp(look)
+    a.bind(gone)
+    a.jcc(CC_E, on)
+    a.pop(RAX)
+    a.jmp(absent)
+    a.bind(here)
+    a.pop(RCX)
+    a.jmp(found)
+
+    a.bind(found)
+    if how == MAP_HAS || how == MAP_ADD { a.imm(RAX, 1) } else {
+        a.add_m(RAX, mem(RBP, l.m_vals.to_i32()))
+        if how == MAP_PUT {
+            a.load128(0, mem(R15, WORDS_VALUE * 8))
+            a.store128(mem(RAX, 0), 0)
+            a.imm(RAX, 1)
+        }
+    }
+    a.jmp(out)
+    a.bind(absent)
+    if how == MAP_GET { a.lea(RAX, mem(R15, WORDS_UNDEF * 8)) } else if how == MAP_HAS { a.imm(RAX, 2) } else {
+        // the hash is in rax; there must be room everywhere
+        a.load64(RCX, mem(RBP, l.m_used.to_i32()))
+        a.lea(RDX, mem_x(RCX, RCX, 0, 1))
+        a.cmp(RDX, RDI)
+        a.jcc(CC_A, slow)
+        a.load64(RDX, mem(RBP, l.m_keys.to_i32() + 8))
+        for at in [l.m_keys, l.m_vals] {
+            a.cmp_m(RDX, mem(RBP, at.to_i32() + 16))
+            a.jcc(CC_AE, slow)
+        }
+        a.add64_mi(mem(RBP, l.m_used.to_i32()), 1)
+        a.add64_mi(mem(RBP, l.m_live.to_i32()), 1)
+        a.add64_mi(mem(RBP, l.m_keys.to_i32() + 8), 1)
+        a.add64_mi(mem(RBP, l.m_vals.to_i32() + 8), 1)
+        let free = a.label()
+        a.bind(free)
+        a.and64(RAX, RDI)
+        a.load32(RCX, mem_x(RSI, RAX, 2, 0))
+        a.add_i(RAX, 1)
+        a.cmp32_i(RCX, TOMB.cast_signed())
+        a.jcc(CC_B, free)
+        a.store32(mem_x(RSI, RAX, 2, -4), RDX)
+        a.shl_i(RDX, 4)
+        a.load64(RAX, mem(RBP, l.m_keys.to_i32()))
+        a.store64(mem_x(RAX, RDX, 0, 0), RBX)
+        a.store64(mem_x(RAX, RDX, 0, 8), R8)
+        a.load64(RAX, mem(RBP, l.m_vals.to_i32()))
+        if how == MAP_ADD {
+            a.store64(mem_x(RAX, RDX, 0, 0), RBX)
+            a.store64(mem_x(RAX, RDX, 0, 8), R8)
+        } else {
+            a.load128(0, mem(R15, WORDS_VALUE * 8))
+            a.store128(mem_x(RAX, RDX, 0, 0), 0)
+        }
+        a.imm(RAX, 1)
+    }
+    a.jmp(out)
+    a.bind(slow)
+    a.imm(RAX, 0)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// Whether the values at rdx and rcx are the same for `===`: eax is 1 or 0, or 2 if the interpreter has to tell. Changes nothing but
+/// rax, rcx, rdx and xmm0.
+priv fn Vm.jit_shared_equal(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let no = a.label()
+    let yes = a.label()
+    let not_num = a.label()
+    let text = a.label()
+    a.load8(RAX, mem(RDX, 0))
+    a.cmp_byte(RAX, mem(RCX, 0))
+    a.jcc(CC_NE, no)
+    a.cmp32_i(RAX, l.num.to_i32())
+    a.jcc(CC_NE, not_num)
+    a.fload(0, mem(RDX, 8))
+    a.fcmp_m(0, mem(RCX, 8))
+    a.jcc(CC_P, no)
+    a.jcc(CC_NE, no)
+    a.bind(yes)
+    a.imm(RAX, 1)
+    a.ret()
+    a.bind(no)
+    a.imm(RAX, 0)
+    a.ret()
+    a.bind(not_num)
+    for tag in [l.undef, l.null, l.empty] { a.cmp32_i(RAX, tag.to_i32()); a.jcc(CC_E, yes) }
+    let not_bool = a.label()
+    a.cmp32_i(RAX, l.boolean.to_i32())
+    a.jcc(CC_NE, not_bool)
+    a.load8(RAX, mem(RDX, 8))
+    a.cmp_byte(RAX, mem(RCX, 8))
+    a.jcc(CC_E, yes)
+    a.jmp(no)
+    a.bind(not_bool)
+    let big = a.label()
+    a.cmp32_i(RAX, l.big.to_i32())
+    a.jcc(CC_E, big)
+    a.cmp32_i(RAX, l.text.to_i32())
+    a.load32(RAX, mem(RDX, 8))
+    a.load32(RDX, mem(RCX, 8))
+    a.jcc(CC_E, text)
+    a.cmp32(RAX, RDX)
+    a.jcc(CC_E, yes)
+    a.jmp(no)
+    a.bind(text)
+    a.cmp32(RAX, RDX)
+    a.jcc(CC_E, yes)
+    for r in [RAX, RDX] { a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
+    a.load32(RCX, mem(RAX, l.s_len.to_i32()))
+    a.cmp32_m(RCX, mem(RDX, l.s_len.to_i32()))
+    a.jcc(CC_NE, no)
+    let read = a.label()
+    a.cmp8_mi(mem(RAX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_E, read)
+    a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, no)
+    a.bind(read)
+    a.call_to(vm.jit.same)
+    a.jcc(CC_E, yes)
+    a.jmp(no)
+    a.bind(big)
+    a.imm(RAX, 2)
+    a.ret()
+}
+
+/// ToInt32 of the value at rdx, as the lower half of rax with nothing above it; -1 in all of rax if the interpreter has to do it.
+/// Changes only rax.
+priv fn Vm.jit_shared_int32(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let slow = a.label()
+    let other = a.label()
+    a.load8(RAX, mem(RDX, 0))
+    a.cmp32_i(RAX, l.num.to_i32())
+    a.jcc(CC_NE, other)
+    a.to_int_m(RAX, mem(RDX, 8))
+    // the least integer stands for NaN and what does not fit
+    a.cmp_i(RAX, 1)
+    a.jcc(CC_O, slow)
+    a.mov32(RAX, RAX)
+    a.ret()
+    a.bind(other)
+    let none = a.label()
+    for tag in [l.undef, l.null] { a.cmp32_i(RAX, tag.to_i32()); a.jcc(CC_E, none) }
+    a.cmp32_i(RAX, l.boolean.to_i32())
+    a.jcc(CC_NE, slow)
+    a.load8(RAX, mem(RDX, 8))
+    a.ret()
+    a.bind(none)
+    a.imm(RAX, 0)
+    a.ret()
+    a.bind(slow)
+    a.imm(RAX, -1)
+    a.ret()
+}
+
+/// ToInt32 of slot `i`, whatever it is: a register whose lower half is the result. Not to be changed.
+pub fn Jc.any_int32(mut c: Jc, i: u64) -> u8 {
+    let d = c.take()
+    let slow = c.other_way()
+    c.address_of(RDX, i, WORDS_KEY)
+    c.a.call_to(c.int32)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_S, slow)
+    c.a.mov32(d, RAX)
+    d
+}
+
+/// Sets `r` to where the value of slot `i` is in memory; if it is nowhere, it is written to `spare` in `vm.jit.words`. May change rax.
+pub fn Jc.address_of(mut c: Jc, r: u8, i: u64, spare: i32) {
+    let s = c.slots[i]
+    if s.at == AT_MEM || s.at == AT_SLOT || s.at == AT_HOME { let m = c.place(i); c.a.lea(r, m); return }
+    let m = mem(R15, spare * 8)
+    c.store_slot(m, i)
+    c.a.lea(r, m)
+}
+
+/// Whether slots `a` and `b` are equal by `===`, or `==` if `loose`, whatever they are: the flags then say so. The interpreter tells what
+/// this does not know.
+pub fn Jc.same_values(mut c: Jc, a: u64, b: u64, loose: bool) {
+    let slow = c.other_way()
+    c.address_of(RCX, b, WORDS_VALUE)
+    c.address_of(RDX, a, WORDS_KEY)
+    c.a.call_to(if loose { c.alike } else { c.equal })
+    c.a.cmp32_i(RAX, 1)
+    c.a.jcc(CC_A, slow)
+}
+
+/// Methods of Map, Set, WeakMap and WeakSet that look for a key or put one in; NONE for others.
+pub fn Vm.jit_map_method(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let k = id - N_MAP
+    // which collection, what to do, and how many arguments
+    let (which, how, n): (i64, u64, u64) = match k {
+        1 => (0, MAP_GET, 1), 2 => (0, MAP_PUT, 2), 3 => (0, MAP_HAS, 1), 21 => (1, MAP_ADD, 1), 22 => (1, MAP_HAS, 1),
+        41 => (2, MAP_GET, 1), 42 => (2, MAP_PUT, 2), 43 => (2, MAP_HAS, 1), 51 => (3, MAP_PUT, 1), 52 => (3, MAP_HAS, 1),
+        _ => return NONE,
+    }
+    if argc != n || c.guess(base + 1) != TY_OBJ { return NONE }
+    let x = base + 2
+    // only objects are sure to be good for a weak one
+    if k > 40 && c.guess(x) != TY_OBJ { return NONE }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || (k > 40 && !c.need(x, TY_OBJ)) { return NONE }
+    let sample = Value.Empty
+    let o = c.object(base + 1)
+    if how == MAP_GET && o != NONE {
+        let key = if c.slots[x].at == AT_CONST { c.slots[x].k } else { c.slots[x].hint }
+        if !(key is .Empty) { let e = vm.coll_find(o, key); sample = if e == NOT_FOUND { Value.Undef } else { vm.coll_val(o, e) } }
+    }
+    if how >= MAP_PUT { c.settle() }
+    let r = c.reg(base + 1)
+    let d = c.take()
+    let slow = c.other_way()
+    if how == MAP_PUT {
+        if k == 51 { c.a.store64_i(mem(R15, WORDS_VALUE * 8), c.l.undef.to_i32()) } else { c.store_slot(mem(R15, WORDS_VALUE * 8), x + 1) }
+    }
+    c.address_of(RCX, x, WORDS_KEY)
+    c.a.mov32(RAX, r)
+    c.a.imm(RDX, which)
+    c.a.call_to(c.maps[how])
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    if how >= MAP_PUT {
+        c.pops(argc)
+        c.drop_under(1)
+        return c.pc + 1
+    }
+    c.a.mov(d, RAX)
+    c.pops(argc + 2)
+    if how == MAP_GET { c.push_mem(TY_SOME, d, 0, sample) } else {
+        c.a.and32_i(d, 1)
+        c.push_reg(TY_BOOL, d)
+    }
+    c.pc + 1
+}
