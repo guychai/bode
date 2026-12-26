@@ -459,14 +459,15 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a in o) o[a] = +process.argv[++i];
   else { console.error(`unknown option ${process.argv[i]}`); process.exit(2); }
 }
-const engines = [['node', o.node, {}], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['warm', o.bin, {}], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with exits', o.bin, { BODE_JIT: 'always,count', WASMFUZZ_TIMED: '1' }], ['no room', o.bin, { BODE_JIT: 'always,small' }]];
+// V8's optimizing compiler joins equal calls and then names the place of one of them for all in stack traces: its first compiler is the measure.
+const engines = [['node', o.node, {}, '--liftoff-only'], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['warm', o.bin, {}], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with exits', o.bin, { BODE_JIT: 'always,count', WASMFUZZ_TIMED: '1' }], ['no room', o.bin, { BODE_JIT: 'always,small' }]];
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wasmfuzz-'));
 process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
 let files = 0;
 
-async function ask([, bin, env], file) {
+async function ask([, bin, env, ...flags], file) {
   return new Promise((resolve) => {
-    const p = spawn(bin, [self, '--run', file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn(bin, [...flags, self, '--run', file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '', late = false;
     const timer = setTimeout(() => { late = true; p.kill('SIGKILL'); }, 40000);
     p.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
@@ -493,7 +494,7 @@ if (o.case !== null) {
   if (who.length) {
     // leaves out calls and statements as long as the first of them still differs
     const used = engines.filter(([name]) => name === who[0] || name === 'interpreter');
-    const shows = async (x) => { const [a, b] = await every([pack(x)], used); return a.lines[0] !== b.lines[0] && !/CompileError/.test(`${a.lines[0]}${b.lines[0]}`); };
+    const shows = async (x) => { const [a, b] = await every([pack(x)], used); return a.lines[0] !== b.lines[0] && !/CompileError|Maximum call stack/.test(`${a.lines[0]}${b.lines[0]}`); };
     const shrink = async (list, least) => {
       for (let size = list.length >> 1 || 1; size > 0; size >>= 1) {
         for (let i = 0; i + size <= list.length && list.length - size >= least;) { const gone = list.splice(i, size); if (!await shows(m)) { list.splice(i, 0, ...gone); i += size; } }
