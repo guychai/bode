@@ -371,7 +371,9 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
-| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
+| `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
 | `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
 | `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
 | `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
@@ -384,7 +386,8 @@ Node's tests find out whether there is cryptography.
 - **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
   register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
   Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
-  multiplication on all curves (complete or exception-free formulas, the same window method), private RSA
+  multiplication on all curves (complete or exception-free formulas; the same window method, or a ladder of fixed
+  length over binary fields, whose word products are `std.u64.clmul`'s), private RSA
   operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
   ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
@@ -404,12 +407,18 @@ Node's tests find out whether there is cryptography.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
   overwritten; `--secure-heap` does nothing.
+- **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
+  before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
+  and a private key must not meet a point of small order.
+- **SM2**: as in Node, a key that is made on this curve signs with ECDSA, and one that is read from DER or PEM with
+  SM2 (`kind` is `'sm2'`), has no `asymmetricKeyType`, and takes SM3 only.
 - **Random numbers** come from `getrandom(2)`, without a generator of our own in between.
 - **Stricter than Node** where a check costs nothing: Ed25519 and Ed448 signatures whose key or R has small
-  order are refused (as WebCrypto asks), so are the point at infinity, a private EC key of 0, RSA keys whose
+  order are refused (as WebCrypto asks), so are ECDSA keys outside of the group of the base point, curves given by
+  explicit parameters that are none of those in the table, the point at infinity, a private EC key of 0, RSA keys whose
   parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
   finishing a ChaCha20-Poly1305 decipher that was given no tag.
-- **Missing**: curves with a cofactor or over binary fields, SM2, engines, FIPS mode (`setFips(true)` throws),
+- **Missing**: encryption and key exchange of SM2, engines, FIPS mode (`setFips(true)` throws),
   ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
 - To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
   tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
