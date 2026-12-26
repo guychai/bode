@@ -128,8 +128,24 @@ pub struct JitState {
     get_any: u64 = 0
     set_any: u64 = 0
     places: Vec<u64> = []
+    /// The collector's marking and its lists (jit_mark.blood); 0 if there is no machine code for it.
+    mark: u64 = 0
+    grey: Vec<u64> = []
+    odd: Vec<u64> = []
+    named: Vec<u64> = []
+    /// The same for sweeping, and the blocks it has for new objects.
+    sweep: u64 = 0
+    blocks: Vec<u64> = []
+    classes: Vec<u64> = []
     truth: u64 = 0
+    /// Collections by what is done with them, and comparisons (jit_maps.blood).
+    maps: [u64; 4] = [0; 4]
+    equal: u64 = 0
+    int32: u64 = 0
+    alike: u64 = 0
     construct: u64 = 0
+    /// Makes room for more properties.
+    grow: u64 = 0
     /// Makes an object; 0 if that is for the interpreter.
     alloc: u64 = 0
     /// Advanced when all code is given up.
@@ -314,8 +330,16 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_alloc(mut a)
     vm.jit_shared_truth(mut a)
     vm.jit_shared_same(mut a)
+    vm.jit_shared_grow(mut a)
     vm.jit_shared_places(mut a)
-    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
+    vm.jit_shared_mark(mut a)
+    vm.jit_shared_sweep(mut a)
+    vm.jit_shared_maps(mut a)
+    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false; return }
+    if !vm.jit.map { return }
+    let j = vm.jit
+    for (name, at) in [("in, out", j.call_in), ("call", j.call), ("new", j.construct), ("alloc", j.alloc), ("truth", j.truth), ("same", j.same), ("grow", j.grow), ("get", j.get_any), ("set", j.set_any),
+        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal)] { vm.write_err("jit: shared $at $name\n") }
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
@@ -653,6 +677,7 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit.alloc = 0
     let malloc = Native.dlsym(0, c"malloc")
     if malloc == 0 || l.packed == 0 { return }
+    vm.jit_make_blocks()
     vm.jit.alloc = a.here()
     let fail = a.label()
     let fresh = a.label()
@@ -676,6 +701,21 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.bind(have)
     a.test(RDX, RDX)
     a.jcc(CC_E, ready)
+    // a block of an object that died, if there is one of this size
+    let other = a.label()
+    a.test(RSI, RSI)
+    a.jcc(CC_E, other)
+    a.imm(RDI, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
+    a.add(RSI, RDI)
+    a.add64_mi(mem(RSI, BLOCK_TAKEN * 8), 1)
+    a.load64(RBP, mem(RSI, 0))
+    a.test(RBP, RBP)
+    a.jcc(CC_E, other)
+    a.load64(RAX, mem(RBP, 0))
+    a.store64(mem(RSI, 0), RAX)
+    a.add64_mi(mem(RSI, BLOCK_COUNT * 8), -1)
+    a.jmp(ready)
+    a.bind(other)
     a.mov(RDI, RDX)
     a.imm(RAX, malloc.cast_signed())
     // C wants the stack aligned
@@ -707,6 +747,69 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.ret()
     a.bind(fail)
     a.imm(RAX, -1)
+    a.ret()
+}
+
+/// Gives the object at address rax room for more properties: rax is then 1, or 0 if it has too many for this. Changes nothing else.
+priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.grow = a.here()
+    let fail = a.label()
+    let realloc = Native.dlsym(0, c"realloc")
+    if realloc == 0 || l.packed == 0 { a.imm(RAX, 0); a.ret(); return }
+    let saved = [RBX, RBP, RCX, RDX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    a.mov(RBX, RAX)
+    a.load64(RAX, mem(RBX, l.o_props.to_i32() + 16))
+    let sized = a.label()
+    let size = l.prop_size.to_u64()
+    let cap: u64 = 0
+    while cap <= SHAPE_PROPS {
+        // blocks of less than 64 bytes are not from malloc
+        if cap == 0 || cap * size >= 64 {
+            let next = a.label()
+            let bytes = room_for(if cap == 0 { 4 * size } else { cap * 2 * size })
+            a.cmp_i(RAX, cap.to_i32())
+            a.jcc(CC_NE, next)
+            a.imm(RSI, (bytes + GUARD_BYTES).to_i64())
+            a.imm(RCX, (bytes / size).to_i64())
+            a.jmp(sized)
+            a.bind(next)
+        }
+        // the numbers that blocks have room for
+        let more = room_for(cap * size + 1)
+        while more / size == cap { more = room_for(more + 1) }
+        cap = more / size
+    }
+    a.jmp(fail)
+    a.bind(sized)
+    a.mov(RBP, RSP)
+    a.sub_i(RSP, 16 * 16 + 16)
+    a.and_i(RSP, -16)
+    for x in 0..16u8 { a.store128(mem(RSP, x.to_i32() * 16), x) }
+    a.store64(mem(RSP, 256), RCX)
+    let first = a.label()
+    a.imm(RDI, 0)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, first)
+    a.load64(RDI, mem(RBX, l.o_props.to_i32()))
+    a.bind(first)
+    a.imm(RAX, realloc.cast_signed())
+    a.call_reg(RAX)
+    for x in 0..16u8 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
+    a.load64(RCX, mem(RSP, 256))
+    a.mov(RSP, RBP)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, fail)
+    a.store64(mem(RBX, l.o_props.to_i32()), RAX)
+    a.store64(mem(RBX, l.o_props.to_i32() + 16), RCX)
+    a.imm(RAX, 1)
+    let out = a.label()
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, 0)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
 }
 

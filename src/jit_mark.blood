@@ -1,0 +1,522 @@
+/// The JIT: the collector's marking in machine code.
+///
+/// Most of the time of marking goes by waiting for memory, because the next object may be anywhere. This loop asks for an
+/// object's memory some turns before it needs it: an object off the list first waits in one ring, then, marked and with its lists of
+/// properties and elements asked for, in a second one. Plain objects, arrays, closures and environments are followed here; what
+/// the others hold is found by `Vm.mark_kind`, and symbols and bigints are marked there too.
+///
+/// `vm.jit.marking`: address and room of the list of objects still to look at (numbers of 32 bits); address, room and
+/// length of the list of what is left to `Vm.jit_mark` (a tag of Value in the upper half); address of the shapes whose names are
+/// marked already.
+namespace bode
+
+/// How many objects wait in each ring; a power of two.
+const MARK_RING: i32 = 8
+/// Entries the lists need besides those of one object: both rings and a closure's own.
+const MARK_SPARE: i32 = 32
+/// Shapes remembered.
+const MARK_SHAPES: u64 = 1024
+
+/// Marks what can be reached from `work`, like the loop of `Vm.mark_drain`.
+@inline(never)
+pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
+    if vm.jit.grey.len() == 0 {
+        vm.jit.grey = Vec.filled(16384, 0u64)
+        vm.jit.odd = Vec.filled(4096, 0u64)
+        vm.jit.named = Vec.filled(MARK_SHAPES / 2, 0u64)
+    }
+    let l = vm.jit.layout
+    for i in 0..vm.jit.named.len() { vm.jit.named[i] = 0 }
+    let state: Vec<u64> = Vec.filled(6, 0u64)
+    let n: u64 = 0
+    while true {
+        while work.try_pop() is .Some(v) {
+            if !(v is .Obj(_)) { vm.mark_value(v, mut work); continue }
+            let .Obj(o) = v else { continue }
+            if vm.objs[o.to_u64()].mark { continue }
+            if n >= vm.jit.grey.len() * 2 { twice(mut vm.jit.grey) }
+            let old = vm.jit.grey[n / 2]
+            vm.jit.grey[n / 2] = if n % 2 == 0 { (old & 0xFFFFFFFF00000000) | o.to_u64() } else { (old & 0xFFFFFFFF) | (o.to_u64() << 32) }
+            n += 1
+        }
+        if n == 0 { break }
+        state[0] = Native.words_at(mut vm.jit.grey, 0, 0)
+        state[1] = vm.jit.grey.len() * 2
+        state[2] = Native.words_at(mut vm.jit.odd, 0, 0)
+        state[3] = vm.jit.odd.len()
+        state[4] = 0
+        state[5] = Native.words_at(mut vm.jit.named, 0, 0)
+        n = vm.jit_mark_some(mut state, n)
+        let odd = state[4]
+        for i in 0..odd {
+            let w = vm.jit.odd[i]
+            let id = (w & 0xFFFFFFFF).to_u32()
+            let tag = (w >> 32).to_u32()
+            if tag == l.sym { vm.syms[id.to_u64()].mark = true }
+            else if tag == l.big { vm.bigint_mark(id) }
+            else {
+                match vm.objs[id.to_u64()].kind { .MapData { weak: true, .. } | .WeakRef(_) => vm.weak_holders.push(id), _ => {} }
+                vm.mark_kind(id, mut work)
+            }
+        }
+        // no room for the next object
+        if n > 0 && odd < state[3] / 2 {
+            twice(mut vm.jit.grey)
+            twice(mut vm.jit.odd)
+        }
+    }
+    if vm.jit.grey.len() > 0x80000 { vm.jit.grey = []; vm.jit.odd = [] }
+}
+
+priv fn twice(mut v: Vec<u64>) { for i in 0..v.len() { v.push(0) } }
+
+@inline(never)
+priv fn Vm.jit_mark_some(mut vm: Vm, mut state: Vec<u64>, n: u64) -> u64 needs { Io } {
+    // asked for each time: this also tells the compiler that the call may change all of the Vm
+    let at = Native.words_at(mut vm.jit.words, 0, 0)
+    Native.call3(vm.jit.mark, at, Native.words_at(mut state, 0, 0), n)
+}
+
+/// mark(words, state, objects on the list): goes on until the list is empty or has no room; how many are on it then.
+pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let ring2 = MARK_RING * 4
+    let size = l.obj_size.to_i32()
+    vm.jit.mark = a.here()
+    for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
+    a.sub_i(RSP, MARK_RING * 8 + 8)
+    a.load64(R13, mem(RDI, l.v_objs))
+    a.load64(R12, mem(RDI, l.v_strs))
+    a.mov(R8, RSI)
+    a.mov(RSI, RDX)
+    a.load64(RDI, mem(R8, 0))
+    a.load64(R9, mem(R8, 16))
+    a.load64(R11, mem(R8, 40))
+    a.imm(R10, 0)
+    a.imm(R15, 0)
+    for i in 0..MARK_RING * 2 { a.store32_i(mem(RSP, i * 4), -1) }
+    let next = a.label()
+    let empty = a.label()
+    let first = a.label()
+    let second = a.label()
+    let turn = a.label()
+    let done = a.label()
+    let full = a.label()
+    // rbp: the object that moves; the first ring
+    a.bind(next)
+    a.test(RSI, RSI)
+    a.jcc(CC_E, empty)
+    a.sub_i(RSI, 1)
+    a.load32(RBP, mem_x(RDI, RSI, 2, 0))
+    a.imm(R15, 0)
+    a.mov(RAX, RBP)
+    a.imul_i(RAX, RAX, size)
+    let k = 0
+    while k < size { a.prefetch(mem_x(R13, RAX, 0, k)); k += 64 }
+    a.bind(first)
+    a.load32(RAX, mem_x(RSP, R10, 2, 0))
+    a.store32(mem_x(RSP, R10, 2, 0), RBP)
+    a.mov32(RBP, RAX)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, second)
+    // the second ring
+    a.imul_i(RAX, RAX, size)
+    a.lea(RBX, mem_x(R13, RAX, 0, 0))
+    a.cmp8_mi(mem(RBX, l.o_mark.to_i32()), 0)
+    a.jcc(CC_NE, next)
+    a.store8_i(mem(RBX, l.o_mark.to_i32()), 1)
+    a.load64(RAX, mem(RBX, l.o_props.to_i32()))
+    a.prefetch(mem(RAX, 0))
+    a.prefetch(mem(RAX, 64))
+    a.load64(RAX, mem(RBX, l.o_elems.to_i32()))
+    a.prefetch(mem(RAX, 0))
+    a.bind(second)
+    a.load32(RAX, mem_x(RSP, R10, 2, ring2))
+    a.store32(mem_x(RSP, R10, 2, ring2), RBP)
+    a.mov32(RBP, RAX)
+    a.add_i(R10, 1)
+    a.and32_i(R10, MARK_RING - 1)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, next)
+    a.jmp(turn)
+    // nothing on the list: the rings are emptied
+    a.bind(empty)
+    a.add_i(R15, 1)
+    a.imm(RBP, 0xFFFFFFFF)
+    a.cmp_i(R15, MARK_RING * 2 + 2)
+    a.jcc(CC_BE, first)
+    a.jmp(done)
+
+    // follows object rbp
+    a.bind(turn)
+    a.imul_i(RAX, RAX, size)
+    a.lea(RBX, mem_x(R13, RAX, 0, 0))
+    a.load64(R14, mem(RBX, l.o_props.to_i32() + 8))
+    a.lea(RAX, mem_x(RSI, R14, 1, MARK_SPARE))
+    a.add_m(RAX, mem(RBX, l.o_elems.to_i32() + 8))
+    a.cmp_m(RAX, mem(R8, 8))
+    a.jcc(CC_A, full)
+    a.sub(RAX, RSI)
+    a.add(RAX, R14)
+    a.add_m(RAX, mem(R8, 32))
+    a.cmp_m(RAX, mem(R8, 24))
+    a.jcc(CC_A, full)
+    mark_visit(mut a, l, mem(RBX, l.o_proto.to_i32()))
+    a.test(R14, R14)
+    let elems = a.label()
+    a.jcc(CC_E, elems)
+    a.load64(RCX, mem(RBX, l.o_props.to_i32()))
+    let named = a.label()
+    let nameless = a.label()
+    a.load32(RAX, mem(RBX, l.o_shape.to_i32()))
+    a.cmp32_i(RAX, DICT_SHAPE.to_i32())
+    a.jcc(CC_BE, named)
+    a.mov32(RDX, RAX)
+    a.and32_i(RDX, (MARK_SHAPES - 1).to_i32())
+    a.cmp32_m(RAX, mem_x(R11, RDX, 2, 0))
+    a.jcc(CC_E, nameless)
+    a.store32(mem_x(R11, RDX, 2, 0), RAX)
+    for names in [true, false] {
+        a.bind(if names { named } else { nameless })
+        if names { mark_key(mut a, l, mem(RCX, l.p_key.to_i32())) }
+        mark_visit(mut a, l, mem(RCX, l.p_value.to_i32()))
+        mark_number(mut a, mem(RCX, l.p_setter.to_i32()))
+        a.add_i(RCX, l.prop_size.to_i32())
+        a.sub_i(R14, 1)
+        a.jcc(CC_NE, if names { named } else { nameless })
+        if names { a.jmp(elems) }
+    }
+    a.bind(elems)
+    a.load64(R14, mem(RBX, l.o_elems.to_i32() + 8))
+    a.test(R14, R14)
+    let kind = a.label()
+    a.jcc(CC_E, kind)
+    a.load64(RCX, mem(RBX, l.o_elems.to_i32()))
+    let elem = a.label()
+    a.bind(elem)
+    mark_visit(mut a, l, mem(RCX, 0))
+    a.add_i(RCX, 16)
+    a.sub_i(R14, 1)
+    a.jcc(CC_NE, elem)
+    a.bind(kind)
+    a.load8(RAX, mem(RBX, l.o_kind.to_i32()))
+    a.cmp32_i(RAX, l.k_ordinary.to_i32())
+    a.jcc(CC_E, next)
+    a.cmp32_i(RAX, l.k_array.to_i32())
+    a.jcc(CC_E, next)
+    let env = a.label()
+    let other = a.label()
+    a.cmp32_i(RAX, l.k_env.to_i32())
+    a.jcc(CC_E, env)
+    a.cmp32_i(RAX, l.k_closure.to_i32())
+    a.jcc(CC_NE, other)
+    for at in [l.closure_env, l.closure_nt, l.closure_home, l.closure_fields] { mark_number(mut a, mem(RBX, at.to_i32())) }
+    mark_visit(mut a, l, mem(RBX, l.closure_this.to_i32()))
+    a.jmp(next)
+    a.bind(env)
+    mark_number(mut a, mem(RBX, l.env_parent.to_i32()))
+    a.jmp(next)
+    a.bind(other)
+    a.imm(RAX, l.obj.to_i64())
+    a.mov32(RDX, RBP)
+    mark_odd(mut a)
+    a.jmp(next)
+
+    // no room: what was marked and not followed goes back to the list
+    a.bind(full)
+    a.store8_i(mem(RBX, l.o_mark.to_i32()), 0)
+    a.store32(mem_x(RDI, RSI, 2, 0), RBP)
+    a.add_i(RSI, 1)
+    for i in 0..MARK_RING * 2 {
+        let none = a.label()
+        a.load32(RAX, mem(RSP, i * 4))
+        a.cmp32_i(RAX, -1)
+        a.jcc(CC_E, none)
+        a.store32(mem_x(RDI, RSI, 2, 0), RAX)
+        a.add_i(RSI, 1)
+        if i >= MARK_RING {
+            a.imul_i(RAX, RAX, size)
+            a.store8_i(mem_x(R13, RAX, 0, l.o_mark.to_i32()), 0)
+        }
+        a.bind(none)
+    }
+    a.bind(done)
+    a.mov(RAX, RSI)
+    a.add_i(RSP, MARK_RING * 8 + 8)
+    for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
+    a.ret()
+}
+
+/// Puts an object on the list, or marks a string. Changes rax and rdx.
+priv fn mark_visit(mut a: Asm, l: JitLayout, m: Mem) {
+    let end = a.label()
+    let text = a.label()
+    let odd = a.label()
+    let object = a.label()
+    a.load8(RAX, m)
+    a.cmp32_i(RAX, l.obj.to_i32())
+    a.jcc(CC_E, object)
+    a.cmp32_i(RAX, l.text.to_i32())
+    a.jcc(CC_E, text)
+    a.cmp32_i(RAX, l.sym.to_i32())
+    a.jcc(CC_E, odd)
+    a.cmp32_i(RAX, l.big.to_i32())
+    a.jcc(CC_NE, end)
+    a.bind(odd)
+    a.load32(RDX, m.plus(8))
+    mark_odd(mut a)
+    a.jmp(end)
+    a.bind(text)
+    a.load32(RAX, m.plus(8))
+    a.imul_i(RAX, RAX, l.str_size.to_i32())
+    a.store8_i(mem_x(R12, RAX, 0, l.s_mark.to_i32()), 1)
+    a.jmp(end)
+    a.bind(object)
+    a.load32(RAX, m.plus(8))
+    a.store32(mem_x(RDI, RSI, 2, 0), RAX)
+    a.add_i(RSI, 1)
+    a.bind(end)
+}
+
+/// The same for the number of an object, or NONE.
+priv fn mark_number(mut a: Asm, m: Mem) {
+    let end = a.label()
+    a.load32(RAX, m)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, end)
+    a.store32(mem_x(RDI, RSI, 2, 0), RAX)
+    a.add_i(RSI, 1)
+    a.bind(end)
+}
+
+/// Marks the name of a property.
+priv fn mark_key(mut a: Asm, l: JitLayout, m: Mem) {
+    let end = a.label()
+    let other = a.label()
+    a.load8(RAX, m)
+    a.load32(RDX, m.plus(4))
+    a.cmp32_i(RAX, l.key_atom.to_i32())
+    a.jcc(CC_NE, other)
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.store8_i(mem_x(R12, RDX, 0, l.s_mark.to_i32()), 1)
+    a.jmp(end)
+    a.bind(other)
+    a.cmp32_i(RAX, l.key_sym.to_i32())
+    a.jcc(CC_NE, end)
+    a.imm(RAX, l.sym.to_i64())
+    mark_odd(mut a)
+    a.bind(end)
+}
+
+/// Leaves number edx with tag eax to `Vm.jit_mark`.
+priv fn mark_odd(mut a: Asm) {
+    a.shl_i(RAX, 32)
+    a.or64(RAX, RDX)
+    a.load64(RDX, mem(R8, 32))
+    a.store64(mem_x(R9, RDX, 3, 0), RAX)
+    a.add64_mi(mem(R8, 32), 1)
+}
+
+// ---------------------------------------------------------------- sweeping
+
+// The memory of dead objects goes to lists by size, from which machine code takes that of new ones (`jit_shared_alloc`). A list
+// gets as many blocks as were taken since the last collection; what is too much goes back to the C library.
+
+/// Sizes that have a list: 64, 96, 128, 192 and so on. Number 0 is for no memory.
+const BLOCK_CLASSES: u64 = 11
+/// For each list: the first block, whose first word is the next one; blocks in it; blocks taken since the last collection; how many it may
+/// still get.
+pub const BLOCK_WORDS: u64 = 4
+pub const BLOCK_COUNT: i32 = 1
+pub const BLOCK_TAKEN: i32 = 2
+const BLOCK_ROOM: i32 = 3
+/// Vectors of at most this many things are looked up.
+const BLOCK_CAPS: u64 = 64
+const BLOCK_ODD: u64 = 255
+
+/// The list for blocks of `bytes`, a result of `room_for`; 0 if there is none.
+pub fn block_class(bytes: u64) -> u64 {
+    let size: u64 = 64
+    for i in 1..BLOCK_CLASSES { if size == bytes { return i }; size = room_for(size + 1) }
+    0
+}
+
+pub fn Vm.jit_make_blocks(mut vm: Vm) {
+    if vm.jit.blocks.len() > 0 { return }
+    vm.jit.blocks = Vec.filled(BLOCK_CLASSES * BLOCK_WORDS, 0u64)
+    vm.jit.classes = Vec.filled(3 * (BLOCK_CAPS + 8) / 8, 0u64)
+    // by what is in the vector, and its capacity: a byte that tells the list
+    for which in 0..3u64 {
+        let size = match which { 0 => vm.jit.layout.prop_size.to_u64(), 1 => 16, _ => 4 }
+        for cap in 1..BLOCK_CAPS + 1 {
+            let bytes = room_for(cap * size)
+            let class = if cap * size >= 64 && bytes / size == cap { block_class(bytes) } else { 0 }
+            let at = which * (BLOCK_CAPS + 8) + cap
+            vm.jit.classes[at / 8] |= (if class == 0 { BLOCK_ODD } else { class }) << (at % 8 * 8)
+        }
+    }
+}
+
+/// Frees dead objects and takes the marks off the others: how far it came, how many live, their bytes, and whether one of those that caches depend on
+/// has died.
+@inline(never)
+pub fn Vm.jit_sweep(mut vm: Vm) -> (u64, u64, u64, bool) needs { Io } {
+    if vm.jit.sweep == 0 || vm.jit.odd.len() == 0 { return (0, 0, 0, false) }
+    let free = Native.dlsym(0, c"free")
+    for k in 1..BLOCK_CLASSES {
+        let at = k * BLOCK_WORDS
+        let (count, taken) = (vm.jit.blocks[at + BLOCK_COUNT.to_u64()], vm.jit.blocks[at + BLOCK_TAKEN.to_u64()])
+        while count > taken + 64 {
+            let p = vm.jit.blocks[at]
+            vm.jit.blocks[at] = peek64(p)
+            let _ = Native.call1(free, p)
+            count -= 1
+        }
+        vm.jit.blocks[at + BLOCK_COUNT.to_u64()] = count
+        vm.jit.blocks[at + BLOCK_TAKEN.to_u64()] = 0
+        vm.jit.blocks[at + BLOCK_ROOM.to_u64()] = taken + 64 - count
+    }
+    let n = vm.objs.len()
+    let state: Vec<u64> = Vec.filled(8, 0u64)
+    while state[0] < n {
+        vm.free_objs.reserve(n - vm.free_objs.len())
+        state[1] = n
+        state[2] = 0
+        state[3] = Native.words_at(mut vm.jit.odd, 0, 0)
+        state[4] = vm.jit.odd.len()
+        vm.jit_sweep_some(mut state)
+        for i in 0..state[2] { let o = vm.jit.odd[i]; vm.free_obj(o) }
+    }
+    (n, state[5], state[6], state[7] != 0)
+}
+
+@inline(never)
+priv fn Vm.jit_sweep_some(mut vm: Vm, mut state: Vec<u64>) needs { Io } {
+    let at = Native.words_at(mut vm.jit.words, 0, 0)
+    let _ = Native.call2(vm.jit.sweep, at, Native.words_at(mut state, 0, 0))
+}
+
+/// sweep(words, state). The state: the next object, how many there are; objects left to `Vm.jit_sweep`, address and room of their list;
+/// how many objects live, their bytes, and whether one of those that caches depend on has died.
+pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.sweep = 0
+    if l.packed == 0 { return }
+    vm.jit_make_blocks()
+    vm.jit.sweep = a.here()
+    let saved = [RBP, RBX, R12, R13, R14, R15]
+    for r in saved { a.push(r) }
+    let next = a.label()
+    let on = a.label()
+    let dead = a.label()
+    let done = a.label()
+    let odd = a.label()
+    let common = a.label()
+    a.mov(R15, RDI)
+    a.mov(R8, RSI)
+    a.load64(RBP, mem(R8, 0))
+    a.load64(R9, mem(R8, 8))
+    a.mov(RBX, RBP)
+    a.imul_i(RBX, RBX, l.obj_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_objs))
+    a.load64(R10, mem(R15, l.v_free))
+    a.load64(R11, mem(R15, l.v_free + 8))
+    a.imm(R12, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
+    a.imm(R14, Native.words_at(mut vm.jit.classes, 0, 0).cast_signed())
+    a.load64(RSI, mem(R8, 40))
+    a.load64(RDI, mem(R8, 48))
+    a.bind(on)
+    a.cmp(RBP, R9)
+    a.jcc(CC_AE, done)
+    a.cmp8_mi(mem(RBX, l.o_mark.to_i32()), 0)
+    a.jcc(CC_E, dead)
+    a.store8_i(mem(RBX, l.o_mark.to_i32()), 0)
+    a.add_i(RSI, 1)
+    a.load64(RAX, mem(RBX, l.o_props.to_i32() + 8))
+    a.imul_i(RAX, RAX, 40)
+    a.add(RDI, RAX)
+    a.cmp8_mi(mem(RBX, l.o_kind.to_i32()), l.k_array.to_u8())
+    a.jcc(CC_NE, next)
+    a.load64(RAX, mem(RBX, l.o_elems.to_i32() + 8))
+    a.shl_i(RAX, 4)
+    a.add(RDI, RAX)
+    a.bind(next)
+    a.add_i(RBP, 1)
+    a.add_i(RBX, l.obj_size.to_i32())
+    a.jmp(on)
+
+    a.bind(dead)
+    a.load8(RAX, mem(RBX, l.o_kind.to_i32()))
+    a.cmp32_i(RAX, l.k_free.to_i32())
+    a.jcc(CC_E, next)
+    let alone = a.label()
+    a.cmp8_mi(mem(RBX, l.o_watched.to_i32()), 0)
+    a.jcc(CC_E, alone)
+    a.store64_i(mem(R8, 56), 1)
+    a.bind(alone)
+    // kinds that have nothing else to give back
+    for k in [l.k_ordinary, l.k_array, l.k_env, l.k_closure, l.k_native] { a.cmp32_i(RAX, k.to_i32()); a.jcc(CC_E, common) }
+    a.bind(odd)
+    a.load64(RAX, mem(R8, 16))
+    a.load64(RCX, mem(R8, 24))
+    a.store64(mem_x(RCX, RAX, 3, 0), RBP)
+    a.add_i(RAX, 1)
+    a.store64(mem(R8, 16), RAX)
+    a.cmp_m(RAX, mem(R8, 32))
+    a.jcc(CC_B, next)
+    a.add_i(RBP, 1)
+    a.jmp(done)
+    a.bind(common)
+    // the list for each vector, in rax, rcx and rdx; all are looked up before anything changes
+    let vectors = [(RAX, l.o_props), (RCX, l.o_elems), (RDX, l.o_index)]
+    for i in 0..3u64 {
+        let (r, at) = vectors[i]
+        let none = a.label()
+        a.load64(r, mem(RBX, at.to_i32() + 16))
+        a.test(r, r)
+        a.jcc(CC_E, none)
+        a.cmp_i(r, BLOCK_CAPS.to_i32())
+        a.jcc(CC_A, odd)
+        a.load8(r, mem_x(R14, r, 0, (i * (BLOCK_CAPS + 8)).to_i32()))
+        a.cmp32_i(r, BLOCK_ODD.to_i32())
+        a.jcc(CC_E, odd)
+        a.shl_i(r, 5)
+        a.add(r, R12)
+        a.cmp64_mi(mem(r, BLOCK_ROOM * 8), 0)
+        a.jcc(CC_LE, odd)
+        a.bind(none)
+    }
+    for i in 0..3u64 {
+        let (r, at) = vectors[i]
+        let none = a.label()
+        a.test(r, r)
+        a.jcc(CC_E, none)
+        a.load64(R13, mem(RBX, at.to_i32()))
+        a.push(RSI)
+        a.load64(RSI, mem(r, 0))
+        a.store64(mem(R13, 0), RSI)
+        a.pop(RSI)
+        a.store64(mem(r, 0), R13)
+        a.add64_mi(mem(r, BLOCK_COUNT * 8), 1)
+        a.add64_mi(mem(r, BLOCK_ROOM * 8), -1)
+        a.store64_i(mem(RBX, at.to_i32()), l.none.to_i32())
+        a.store64_i(mem(RBX, at.to_i32() + 8), 0)
+        a.store64_i(mem(RBX, at.to_i32() + 16), 0)
+        a.bind(none)
+    }
+    a.store8_i(mem(RBX, l.o_kind.to_i32()), l.k_free.to_u8())
+    a.store64_i(mem(RBX, l.o_proto.to_i32()), l.null.to_i32())
+    // shape, flags and class, which are together
+    a.store64_i(mem(RBX, l.o_shape.to_i32()), NO_SHAPE.to_i32())
+    a.store32(mem_x(R10, R11, 2, 0), RBP)
+    a.add_i(R11, 1)
+    a.jmp(next)
+
+    a.bind(done)
+    a.store64(mem(R8, 0), RBP)
+    a.store64(mem(R15, l.v_free + 8), R11)
+    a.store64(mem(R8, 40), RSI)
+    a.store64(mem(R8, 48), RDI)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
