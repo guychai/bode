@@ -4,51 +4,21 @@
 /// and everything else are its business. The iterator is a real object, since whoever leaves needs one.
 namespace bode
 
-/// What going through an array depends on besides the array: the places of Array.prototype[Symbol.iterator] and of the
-/// iterators' `next`. None if a program has changed them.
-priv fn Vm.jit_iteration(mut vm: Vm) -> Option<(u32, u32, u32, u32)> {
-    let (ap, ip) = (vm.intr[I_ARRAY_PROTO], vm.intr[I_ARRAY_ITER_PROTO])
-    if ap == NONE || ip == NONE { return .None }
-    let (v, n) = (vm.find_prop(ap, .Sym(SYM_ITERATOR)), vm.find_prop(ip, .Atom(A_NEXT)))
-    if v == NONE || n == NONE { return .None }
-    if vm.builtin_id(vm.objs[ap.to_u64()].props[v.to_u64()].value) != N_ARRAY_VALUES || vm.builtin_id(vm.objs[ip.to_u64()].props[n.to_u64()].value) != N_ARRAY_ITER_NEXT { return .None }
-    vm.objs[ap.to_u64()].watched = true
-    vm.objs[ip.to_u64()].watched = true
-    .Some((ap, v, ip, n))
-}
-
-/// Leaves unless property `at` of object `o` is object `f`. Uses rax.
-priv fn Jc.need_value(mut c: Jc, o: u32, at: u32, f: Value, out: u32) {
-    let l = c.l
-    c.a.imm(RAX, o.to_i64())
-    c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
-    c.a.load64(RAX, mem_x(R13, RAX, 0, l.o_props.to_i32()))
-    let place = (at * l.prop_size + l.p_value).to_i32()
-    c.a.cmp8_mi(mem(RAX, place), l.obj.to_u8())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp32_mi(mem(RAX, place + 8), f.obj_id().to_i32())
-    c.a.jcc(CC_NE, out)
-}
-
-/// Leaves unless arrays are gone through as they always are. `need_epoch` has been called.
-priv fn Vm.jit_need_iteration(mut vm: Vm, mut c: Jc, out: u32) {
-    let .Some((ap, v, ip, n)) = vm.jit_iteration() else { return }
-    if !vm.jit_pin(ap, v) { c.need_value(ap, v, vm.objs[ap.to_u64()].props[v.to_u64()].value, out) }
-    if !vm.jit_pin(ip, n) { c.need_value(ip, n, vm.objs[ip.to_u64()].props[n.to_u64()].value, out) }
-}
-
-/// Leaves unless the array in slot `i`, at address `d`, is gone through as arrays always are.
+/// Leaves unless the array in slot `i`, at address `d`, is gone through as arrays always are. `vm.raw_kinds` has said that there are such.
 priv fn Vm.jit_need_plain(mut vm: Vm, mut c: Jc, i: u64, d: u8) {
     let l = c.l
-    c.need_kind(i, d, l.k_array, CA_ARRAY)
     c.need_epoch()
+    if c.fact(CA_LIST, c.identity(i)) is .Some(_) { return }
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
     let out = c.side(JR_SHAPE)
     c.a.cmp32_mi(mem(d, l.o_proto.to_i32() + 8), vm.intr[I_ARRAY_PROTO].to_i32())
     c.a.jcc(CC_NE, out)
     c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
     c.a.jcc(CC_NE, out)
-    vm.jit_need_iteration(mut c, out)
 }
+
+/// Whether arrays are gone through as they always are, as long as `vm.epoch` stays.
+priv fn Vm.jit_iteration(mut vm: Vm) -> bool { vm.raw_kinds().kinds & RAW_ARRAY != 0 }
 
 /// `f(...x)` with nothing else, from `NewArray` on: when `x` is an array and only has to be read, its elements are the arguments, and there is no
 /// array in between. NONE with nothing done if that is not what comes, or not to be had.
@@ -76,7 +46,7 @@ pub fn Vm.jit_call_spread(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     c.extra = 1
     let o = c.object(i)
-    let fine = c.guess(i) == TY_OBJ && (c.fact(CA_LIST, c.identity(i)) is .Some(_) || (o != NONE && vm.is_simple_array(o) && vm.array_iteration_is_pristine(o))) && vm.jit_iteration() is .Some(_) && c.need(i, TY_OBJ)
+    let fine = c.guess(i) == TY_OBJ && (c.fact(CA_LIST, c.identity(i)) is .Some(_) || (o != NONE && vm.is_simple_array(o) && vm.array_iteration_is_pristine(o))) && vm.jit_iteration() && c.need(i, TY_OBJ)
     let r = NONE
     if fine && !c.failed {
         let d = c.object_at(i)
@@ -88,35 +58,27 @@ pub fn Vm.jit_call_spread(mut vm: Vm, mut c: Jc) -> u32 {
     r
 }
 
+/// `for...of` and patterns over arrays and strings: the position 0 and the value itself (raw_iter.blood).
 pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
-    if c.guess(i) == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
-    let array = c.fact(CA_ARRAY, c.identity(i)) is .Some(_) || (o != NONE && vm.is_array(o) && vm.objs[o.to_u64()].props.len() == 0)
-    if !array || c.guess(i) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 || c.noted(JR_SHAPE) >= 2 { return c.step() }
-    let .Some((ap, v, ip, n)) = vm.jit_iteration() else { return c.step() }
-    let l = c.l
-    let shape = vm.root_shape(.Obj(ip), 0)
-    if shape <= DICT_SHAPE || !c.need(i, TY_OBJ) { return c.step() }
-    let d = c.object_at(i)
-    let _ = ap
-    let _ = v
-    vm.jit_need_plain(mut c, i, d)
-    let next = vm.objs[ip.to_u64()].props[n.to_u64()].value
-    c.send_home(i)
-    c.allocate(0)
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_iter.to_i32())
-    c.transfer(mem(RBX, l.iter_target.to_i32()), c.home(i))
-    c.a.store64_i(mem(RBX, l.iter_pos.to_i32()), 0)
-    c.a.store8_i(mem(RBX, l.iter_kind.to_i32()), 1)
-    c.a.store8_i(mem(RBX, l.iter_src.to_i32()), 0)
-    c.a.store8_i(mem(RBX, l.iter_done.to_i32()), 0)
-    c.set_proto(ip)
-    c.stamp(shape, CLASS_OBJECT)
-    c.pop()
-    c.push_made(shape, 0)
-    c.add_fact(Fact { kind: CA_ITER, slot: c.identity(c.top()), v: 0, r1: NO_REG, r2: NO_REG })
-    c.push_k(next)
+    let t = c.guess(i)
+    let list = c.fact(CA_LIST, c.identity(i)) is .Some(_)
+    if t == TY_UNKNOWN || (t == TY_OBJ && o == NONE && !list && c.noted(JR_COLD) < 2) { return c.unknown() }
+    let kind = if list { RAW_ARRAY } else if t == TY_STR { RAW_STRING } else if t == TY_OBJ && o != NONE { vm.raw_kind(.Obj(o)) } else { 0 }
+    if kind & vm.raw_kinds().kinds & (RAW_ARRAY | RAW_STRING) == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return c.step() }
+    if kind == RAW_STRING { c.need_epoch() } else {
+        let d = c.object_at(i)
+        // what a regular expression finds has other properties too
+        let shape = if list || vm.objs[o.to_u64()].props.len() == 0 { NO_SHAPE } else { vm.shape_of(o) }
+        if shape > DICT_SHAPE {
+            c.need_shape(i, d, shape)
+            c.need_kind(i, d, c.l.k_array, CA_ARRAY)
+            c.need_epoch()
+        } else { vm.jit_need_plain(mut c, i, d) }
+    }
+    c.push_k(.Num(0.0))
+    c.rotate(2)
     c.pc + 1
 }
 
@@ -129,7 +91,7 @@ pub fn Vm.jit_spread(mut vm: Vm, mut c: Jc) -> u32 {
     if o == NONE || c.guess(i) != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
     if !(vm.objs[o.to_u64()].kind is .Array { .. }) || !vm.array_iteration_is_pristine(o) { return c.step() }
     let count = vm.objs[o.to_u64()].elems.len()
-    if vm.jit_iteration() is .None { return c.step() }
+    if !vm.jit_iteration() { return c.step() }
     if count > 8 || !c.need(i, TY_OBJ) || !c.need(i - 1, TY_OBJ) { return c.step() }
     let l = c.l
     c.settle()
@@ -201,7 +163,7 @@ priv fn Vm.jit_spread_list(mut vm: Vm, mut c: Jc, i: u64, v: u32) -> u32 {
     let room = c.lists[f.v.to_u64()].room
     let more = c.lists[v.to_u64()].like.clone()
     let have = like.len()
-    if have + more.len() > std.num.min(room, LIST_MOST.to_u64()) || c.noted(JR_SHAPE) >= 3 || vm.jit_iteration() is .None { return c.step() }
+    if have + more.len() > std.num.min(room, LIST_MOST.to_u64()) || c.noted(JR_SHAPE) >= 3 || !vm.jit_iteration() { return c.step() }
     let d = c.object_at(i)
     vm.jit_need_plain(mut c, i, d)
     let to = c.object_at(i - 1)
@@ -214,117 +176,157 @@ priv fn Vm.jit_spread_list(mut vm: Vm, mut c: Jc, i: u64, v: u32) -> u32 {
     c.pc + 1
 }
 
-/// Whether slots `it` and `next` can be stepped in machine code: 0 no, 1 not known, 2 yes. The checks are made.
-priv fn Vm.jit_iterates(mut vm: Vm, mut c: Jc, it: u64, next: u64) -> u8 {
-    let l = c.l
-    if l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return 0 }
-    let made = c.fact(CA_ITER, c.identity(it)) is .Some(_)
-    let f = c.object(next)
-    if f == NONE { return 1 }
-    if vm.builtin_id(.Obj(f)) != N_ARRAY_ITER_NEXT { return 0 }
-    if !made {
-        let o = c.object(it)
-        if o == NONE { return 1 }
-        let Kind.BuiltinIter { target, kind, src, .. } = vm.objs[o.to_u64()].kind else { return 0 }
-        if !(target is .Obj(t) && vm.is_array(t)) || kind != 1 || src != 0 { return 0 }
+/// The position in slot `at` is one further on: `r` + 1, or if that is NO_REG constant `k`.
+priv fn Jc.move_on(mut c: Jc, at: u64, r: u8, k: f64) {
+    c.unlink(at)
+    let hint = c.slots[at].hint
+    if hint is .Num(x) { hint = .Num(x + 1.0) }
+    let s = Slot { hint, ..const_slot(.Num(k)) }
+    if r != NO_REG {
+        // the exits that need the old position are written with what is in the register now
+        let q = if c.rc[r.to_u64()] == 1 && c.slots[at].at == AT_REG && c.slots[at].reg == r { r } else { c.take() }
+        if q == r { c.a.add_i(r, 1) } else { c.a.lea(q, mem(r, 1)) }
+        c.hold(q)
+        s = Slot { ty: TY_INT, bits: 31, at: AT_REG, reg: q, dirty: true, hint }
     }
-    if !c.need(it, TY_OBJ) || !c.need(next, TY_OBJ) { return 0 }
-    if c.slots[next].at != AT_CONST { if !c.need_native(next, N_ARRAY_ITER_NEXT) { return 0 } }
-    if made { return 2 }
-    let d = c.object_at(it)
-    let out = c.side(JR_SHAPE)
-    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_iter.to_u8())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.iter_kind.to_i32()), 1)
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.iter_src.to_i32()), 0)
-    c.a.jcc(CC_NE, out)
-    c.add_fact(Fact { kind: CA_ITER, slot: c.identity(it), v: 0, r1: NO_REG, r2: NO_REG })
-    2
+    c.release(at)
+    c.slots[at] = s
+    c.moves += 1
 }
 
-/// Steps the iterator in slot `it`, which `jit_iterates` has checked, and pushes the element. The interpreter does the instruction when
-/// there is none, or at the end of the array the path goes on at instruction `to`, if that is not NONE, without iterator and `next`.
-priv fn Vm.jit_element(mut vm: Vm, mut c: Jc, it: u64, to: u32) {
+/// The end: a loop goes on at `to`, and a pattern has nothing for its variables from here on.
+priv fn Jc.iterated(mut c: Jc, at: u64, to: u32) -> u32 {
+    if to != NONE { c.pops(2); return to }
+    c.unlink(at)
+    c.release(at)
+    c.slots[at] = const_slot(.Undef)
+    c.push_k(.Undef)
+    c.pc + 1
+}
+
+/// The next value for the pair in slots `at` and `at` + 1. At the end the path goes on at instruction `to`, if that is not NONE.
+priv fn Vm.jit_pair_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     let l = c.l
-    let sample = Value.Empty
-    let o = c.object(it)
-    if o != NONE {
-        if vm.objs[o.to_u64()].kind is .BuiltinIter { target: .Obj(t), pos, .. } {
-            let n = vm.objs[t.to_u64()].elems.len()
-            if n > 0 { sample = vm.objs[t.to_u64()].elems[std.num.min(pos, n - 1)] }
+    let i = at + 1
+    if c.slots[at].ty == TY_UNDEF && to == NONE { c.push_k(.Undef); return c.pc + 1 }
+    let t = c.guess(at)
+    if t == TY_UNKNOWN { return c.unknown() }
+    if t != TY_INT || c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 4 || c.noted(JR_RANGE) >= 2 { return c.step() }
+    let id = c.identity(i)
+    if c.slots[at].at == AT_CONST && c.slots[at].k is .Num(x) {
+        // an array made here
+        if c.fact(CA_LIST, id) is .Some(f) {
+            let k = x.to_u64()
+            if k >= c.lists[f.v.to_u64()].like.len() { return c.iterated(at, to) }
+            let hint = c.lists[f.v.to_u64()].like[k]
+            let d = c.object_at(i)
+            let p = c.take()
+            c.a.load64(p, mem(d, l.o_elems.to_i32()))
+            c.move_on(at, NO_REG, x + 1.0)
+            c.push_mem(TY_SOME, p, (k * 16).to_i32(), hint)
+            return c.pc + 1
         }
     }
-    let d = c.object_at(it)
-    let t = c.take()
-    let p = c.take()
-    let x = c.take_x()
-    let slow = c.other_way()
-    c.a.cmp8_mi(mem(d, l.iter_done.to_i32()), 0)
-    c.a.jcc(CC_NE, slow)
-    c.a.cmp8_mi(mem(d, l.iter_target.to_i32()), l.obj.to_u8())
-    c.a.jcc(CC_NE, slow)
-    c.a.load32(t, mem(d, l.iter_target.to_i32() + 8))
-    c.a.imul_i(t, t, l.obj_size.to_i32())
-    c.a.add(t, R13)
-    c.a.cmp8_mi(mem(t, l.o_kind.to_i32()), l.k_array.to_u8())
-    c.a.jcc(CC_NE, slow)
-    c.a.load64(p, mem(d, l.iter_pos.to_i32()))
-    c.a.cmp_m(p, mem(t, l.o_elems.to_i32() + 8))
-    if to == NONE { c.a.jcc(CC_AE, slow) } else {
-        let more = c.a.label()
-        let end = c.a.label()
-        c.a.jcc(CC_B, more)
-        // holes may follow
-        c.a.load64(p, mem(t, l.o_elems.to_i32() + 8))
-        c.a.cmp32_m(p, mem(t, l.array_len.to_i32()))
-        c.a.jcc(CC_NE, slow)
-        c.a.store8_i(mem(d, l.iter_done.to_i32()), 1)
-        c.way(end, to, 2)
-        c.a.jmp(end)
-        c.a.bind(more)
+    let g = c.guess(i)
+    let o = c.object(i)
+    if g == TY_UNKNOWN || (g == TY_OBJ && o == NONE && c.noted(JR_COLD) < 2) { return c.unknown() }
+    let x = match if c.slots[at].at == AT_CONST { c.slots[at].k } else { c.slots[at].hint } { .Num(x) => x.to_u64(), _ => 0 }
+    if g == TY_STR {
+        if !c.need(i, TY_STR) || !c.need_int(at) { return c.step() }
+        let (p, n) = c.units(i)
+        let r = c.reg(at)
+        let v = if c.slots[i].at == AT_CONST { c.slots[i].k } else { c.slots[i].hint }
+        let ends = if v is .Str(s) { x >= vm.str_len(s) } else { false }
+        let out = c.side(JR_HOLE)
+        c.a.cmp(r, n)
+        if to != NONE { let end = c.a.label(); c.way(end, to, 2); c.a.jcc(CC_AE, end) }
+        else if ends { c.a.jcc(CC_B, out); return c.iterated(at, to) }
+        else { c.a.jcc(CC_AE, out) }
+        // ASCII characters have strings of their own
+        let d = c.take()
+        c.a.load16(d, mem_x(p, r, 1, 0))
+        c.a.cmp32_i(d, 128)
+        c.a.jcc(CC_AE, out)
+        c.a.load32(d, mem_x(R15, d, 2, (WORDS_CHARS * 8).to_i32()))
+        c.move_on(at, r, 0.0)
+        c.push_reg(TY_STR, d)
+        return c.pc + 1
     }
-    c.a.shl_i(p, 4)
-    c.a.add_m(p, mem(t, l.o_elems.to_i32()))
-    c.a.cmp8_mi(mem(p, 0), l.empty.to_u8())
-    c.a.jcc(CC_E, slow)
-    c.a.load128(x, mem(p, 0))
-    c.a.add64_mi(mem(d, l.iter_pos.to_i32()), 1)
-    c.hold(x + 16)
-    c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: x, dirty: true, hint: sample })
+    if g != TY_OBJ || o == NONE || !vm.is_array(o) || !c.need(i, TY_OBJ) || !c.need_int(at) { return c.step() }
+    let (p, n) = c.elements(i)
+    let have = vm.objs[o.to_u64()].elems.len()
+    // no holes at the end
+    if c.fact(CA_WHOLE, c.identity(i)) is .None {
+        if to != NONE || x >= have {
+            let out = c.side(JR_HOLE)
+            let d = c.object_at(i)
+            c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+            c.a.jcc(CC_NE, out)
+            c.add_fact(Fact { kind: CA_WHOLE, slot: c.identity(i), v: 0, r1: NO_REG, r2: NO_REG })
+        }
+    }
+    if to == NONE && c.slots[at].at == AT_CONST {
+        let out = c.side(JR_HOLE)
+        c.a.cmp_i(n, x.to_i32())
+        c.a.jcc(if x >= have { CC_A } else { CC_BE }, out)
+        if x >= have { return c.iterated(at, to) }
+        let next = vm.jit_take_elem(mut c, p, NO_REG, x, vm.objs[o.to_u64()].elems[x], 0)
+        c.move_on(at, NO_REG, x.to_f64() + 1.0)
+        return next
+    }
+    let r = c.reg(at)
+    if to == NONE {
+        let out = c.side(JR_HOLE)
+        c.a.cmp(r, n)
+        c.a.jcc(if x >= have { CC_B } else { CC_AE }, out)
+        if x >= have { return c.iterated(at, to) }
+    }
+    if have == 0 {
+        // the rest is not known yet
+        let out = c.side(JR_HOLE)
+        c.a.cmp(r, n)
+        c.a.jcc(CC_B, out)
+        return c.iterated(at, to)
+    }
+    if to != NONE {
+        let end = c.a.label()
+        c.way(end, to, 2)
+        c.a.cmp(r, n)
+        c.a.jcc(CC_AE, end)
+    }
+    let sample = vm.objs[o.to_u64()].elems[std.num.min(x, have - 1)]
+    let next = vm.jit_take_elem(mut c, p, r, 0, sample, 0)
+    // the element does not depend on the slot
+    c.move_on(at, r, 0.0)
+    next
 }
 
 pub fn Vm.jit_iter_step(mut vm: Vm, mut c: Jc) -> u32 {
-    let n = c.slots.len()
-    match vm.jit_iterates(mut c, n - 2, n - 1) { 0 => return c.step(), 1 => return c.unknown(), _ => {} }
     let to = if c.op is .IterStep(t) { t } else { NONE }
-    vm.jit_element(mut c, n - 2, to)
-    c.pc + 1
+    vm.jit_pair_step(mut c, c.slots.len() - 2, to)
 }
 
 /// The next value of the iterator in local `s`, for a pattern.
 pub fn Vm.jit_regs_next(mut vm: Vm, mut c: Jc, s: u32) -> u32 {
     let it = c.local(s)
     if it + 1 >= c.fixed() { return c.step() }
-    match vm.jit_iterates(mut c, it, it + 1) { 0 => return c.step(), 1 => return c.unknown(), _ => {} }
-    vm.jit_element(mut c, it, NONE)
-    c.pc + 1
+    vm.jit_pair_step(mut c, it, NONE)
 }
 
-/// The end of a pattern. The library's iterators have no `return`.
-pub fn Vm.jit_regs_close(mut vm: Vm, mut c: Jc, s: u32) -> u32 {
-    let it = c.local(s)
-    if it >= c.fixed() { return c.step() }
-    if c.slots[it].ty == TY_UNDEF { return c.pc + 1 }
-    let ip = vm.intr[I_ARRAY_ITER_PROTO]
-    if ip == NONE || c.fact(CA_ITER, it.to_u32()) is .None || c.noted(JR_SHAPE) >= 2 { return c.step() }
-    vm.objs[ip.to_u64()].watched = true
-    if !(vm.locate(ip, A_RETURN) is .Some((_, idx)) && idx == IC_ABSENT) { return c.step() }
-    let shape = vm.root_shape(.Obj(ip), 0)
-    if shape <= DICT_SHAPE { return c.step() }
-    let d = c.object_at(it)
-    c.need_shape(it, d, shape)
+/// The pair in slot `at` and the next is not needed any more. The library's iterators have no `return`.
+pub fn Vm.jit_iter_close(mut vm: Vm, mut c: Jc, at: u64, pops: u64) -> u32 {
+    let t = c.guess(at)
+    if t == TY_UNKNOWN { return c.unknown() }
+    if t == TY_UNDEF && c.need(at, TY_UNDEF) { c.pops(pops); return c.pc + 1 }
+    let g = c.guess(at + 1)
+    let kind = if g == TY_STR { RAW_STRING } else if g == TY_OBJ { RAW_ARRAY } else { 0 }
+    if t != TY_INT || vm.raw_kinds().free & kind == 0 || c.noted(JR_SHAPE) >= 2 || c.noted(JR_TYPE) >= 2 || !c.need(at, TY_NUM) || !c.need(at + 1, g) { return c.step() }
     c.need_epoch()
+    if g == TY_OBJ && c.fact(CA_LIST, c.identity(at + 1)) is .None {
+        let d = c.object_at(at + 1)
+        c.need_kind(at + 1, d, c.l.k_array, CA_ARRAY)
+    }
+    c.pops(pops)
     c.pc + 1
 }
 

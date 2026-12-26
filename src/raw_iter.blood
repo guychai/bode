@@ -1,0 +1,144 @@
+/// Going through arrays, sets, maps and strings without an iterator object.
+///
+/// `for...of` and patterns keep two values: the iterator and its `next`. When going through a value can only mean what the library does, they are the
+/// position, a number, and the value itself; nobody can tell the difference, since a program does not get to see the iterator. Only a `return`
+/// that a program added to the library's iterators would: one is made for it then (raw_close).
+namespace bode
+
+/// What is known of a realm's iterators as long as `vm.epoch` is `epoch`: a bit in `kinds` for each RAW_* whose way of going through it is the
+/// library's, and in `free` for each whose iterators have no `return`.
+@derive(Copy)
+pub struct RawKinds { epoch: u32 = 0, realm: u32 = NONE, kinds: u8 = 0, free: u8 = 0 }
+
+pub const RAW_ARRAY: u8 = 1
+pub const RAW_SET: u8 = 2
+pub const RAW_MAP: u8 = 4
+pub const RAW_STRING: u8 = 8
+
+pub fn Vm.raw_kinds(mut vm: Vm) -> RawKinds {
+    let at = (vm.realm & 3).to_u64()
+    let k = vm.raw[at]
+    if k.epoch == vm.epoch && k.realm == vm.realm { return k }
+    k = RawKinds { realm: vm.realm }
+    let sources: [(u8, u64, u64, u32, u32); 4] = [
+        (RAW_ARRAY, I_ARRAY_PROTO, I_ARRAY_ITER_PROTO, N_ARRAY_VALUES, N_ARRAY_ITER_NEXT),
+        (RAW_SET, I_SET_PROTO, I_SET_ITER_PROTO, N_SET_VALUES, N_SET_ITER_NEXT),
+        (RAW_MAP, I_MAP_PROTO, I_MAP_ITER_PROTO, N_MAP_ENTRIES, N_MAP_ITER_NEXT),
+        (RAW_STRING, I_STRING_PROTO, I_STRING_ITER_PROTO, N_STRING_ITERATOR, N_STRING_ITER_NEXT),
+    ]
+    for (bit, p, ip, get, next) in sources {
+        let (p, ip) = (vm.intr[p], vm.intr[ip])
+        if p == NONE || ip == NONE || !vm.stays_native(p, .Sym(SYM_ITERATOR), get) || !vm.stays_native(ip, .Atom(A_NEXT), next) { continue }
+        k.kinds = k.kinds | bit
+        if vm.locate(ip, A_RETURN) is .Some((_, at)) && at == IC_ABSENT { k.free = k.free | bit }
+    }
+    k.epoch = vm.epoch
+    vm.raw[at] = k
+    k
+}
+
+/// Whether property `key` of `o` is function `id` of the library, and stays that as long as `vm.epoch` does.
+priv fn Vm.stays_native(mut vm: Vm, o: u32, key: PropKey, id: u32) -> bool {
+    let at = vm.find_prop(o, key)
+    if at == NONE { return false }
+    let p = vm.objs[o.to_u64()].props[at.to_u64()]
+    if p.flags & F_ACCESSOR != 0 || vm.builtin_id(p.value) != id { return false }
+    vm.objs[o.to_u64()].watched = true
+    vm.jit_pin(o, at)
+}
+
+/// What `v` would be gone through as, or 0; and the slot of the prototype it would have to have.
+@inline
+pub fn Vm.raw_kind(vm: Vm, v: Value) -> u8 {
+    match v {
+        .Obj(o) => {
+            let i = o.to_u64()
+            let (kind, slot) = match vm.objs[i].kind {
+                .Array { .. } => (RAW_ARRAY, I_ARRAY_PROTO),
+                .MapData { is_set, weak, .. } => if weak { return 0 } else if is_set { (RAW_SET, I_SET_PROTO) } else { (RAW_MAP, I_MAP_PROTO) },
+                _ => return 0,
+            }
+            let .Obj(p) = vm.objs[i].proto else { return 0 }
+            if p != vm.intr[slot] || (vm.objs[i].props.len() > 0 && vm.find_prop(o, .Sym(SYM_ITERATOR)) != NONE) { return 0 }
+            kind
+        },
+        .Str(_) => RAW_STRING,
+        _ => 0,
+    }
+}
+
+/// Whether `v` is gone through by position. Then the pair for it is `Num(0)` and `v`, and a set or map knows that it is being gone through.
+pub fn Vm.raw_start(mut vm: Vm, v: Value) -> bool {
+    let kind = vm.raw_kind(v)
+    if kind == 0 || (vm.raw_kinds().kinds & kind == 0 && !vm.library_iterates(v)) { return false }
+    if kind & (RAW_SET | RAW_MAP) != 0 { vm.coll_hold(v.obj_id(), 1) }
+    true
+}
+
+/// The next value for the pair at `vm.stack[at]`, or Empty at the end; a set or map is let go then.
+pub fn Vm.raw_step(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } {
+    let .Num(x) = vm.stack[at] else { return .Empty }
+    let pos = x.to_u64()
+    match vm.stack[at + 1] {
+        .Obj(o) => {
+            let i = o.to_u64()
+            if vm.objs[i].kind is .Array { .. } {
+                vm.stack[at] = .Num(x + 1.0)
+                if pos < vm.objs[i].elems.len() {
+                    let v = vm.objs[i].elems[pos]
+                    if !(v is .Empty) { return v }
+                }
+                if pos >= vm.array_len(o).to_u64() { return .Empty }
+                return vm.get_index(o, pos)?
+            }
+            let n = vm.coll_len(o)
+            while pos < n && vm.coll_key(o, pos) is .Empty { pos += 1 }
+            if pos >= n { vm.coll_hold(o, -1); return .Empty }
+            vm.stack[at] = .Num(pos.to_f64() + 1.0)
+            let k = vm.coll_key(o, pos)
+            if vm.objs[i].kind is .MapData { is_set, .. } && is_set { return k }
+            let e = vm.new_array([k, vm.coll_val(o, pos)])
+            .Obj(e)
+        },
+        .Str(s) => {
+            if pos >= vm.str_len(s) { return .Empty }
+            let (_, n) = code_point_at(vm.chars(s), pos)
+            vm.stack[at] = .Num((pos + n).to_f64())
+            let piece = vm.chars(s)[pos..pos + n].to_vec()
+            vm.new_str(move piece)
+        },
+        _ => .Empty,
+    }
+}
+
+/// The end of going through `v` before its last value, with the position at `x`.
+pub fn Vm.raw_close(mut vm: Vm, x: f64, v: Value) needs { Io } fails { Throw } {
+    let kind = vm.raw_kind_only(v)
+    if vm.raw_kinds().free & kind != 0 {
+        if kind & (RAW_SET | RAW_MAP) != 0 { vm.coll_hold(v.obj_id(), -1) }
+        return
+    }
+    let (slot, src, shows): (u64, u8, u8) = match kind {
+        RAW_ARRAY => (I_ARRAY_ITER_PROTO, 0, 1),
+        RAW_STRING => (I_STRING_ITER_PROTO, 1, 1),
+        RAW_SET => (I_SET_ITER_PROTO, 3, 1),
+        _ => (I_MAP_ITER_PROTO, 2, 2),
+    }
+    let p = vm.proto_of(slot)
+    let it = Value.Obj(vm.alloc(Kind.BuiltinIter { target: v, pos: x.to_u64(), kind: shows, src, done: false }, p, CLASS_OBJECT))
+    vm.handles.push(it)
+    let r = try vm.iter_close(it)
+    vm.handles.truncate(vm.handles.len() - 1)
+    r?
+}
+
+priv fn Vm.raw_kind_only(vm: Vm, v: Value) -> u8 {
+    let .Obj(o) = v else { return RAW_STRING }
+    match vm.objs[o.to_u64()].kind { .MapData { is_set, .. } => if is_set { RAW_SET } else { RAW_MAP }, _ => RAW_ARRAY }
+}
+
+/// Closes the pair of `it` and `next`.
+pub fn Vm.pair_close(mut vm: Vm, it: Value, next: Value) needs { Io } fails { Throw } {
+    if it is .Num(x) { return vm.raw_close(x, next)? }
+    vm.iter_close(it)?
+}

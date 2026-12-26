@@ -182,7 +182,8 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .GetIter => vm.jit_get_iter(mut c),
         .IterStep(_) => vm.jit_iter_step(mut c),
         .IterRegsNext(s) => vm.jit_regs_next(mut c, s),
-        .IterRegsClose(s) => vm.jit_regs_close(mut c, s),
+        .IterRegsClose(s) => vm.jit_iter_close(mut c, c.local(s), 0),
+        .IterClose => vm.jit_iter_close(mut c, n - 2, 2),
         .TryStart(t) => c.try_start(t, 0),
         .TryStartBelow(t) => c.try_start(t, 1),
         .TryEnd => c.try_end(),
@@ -250,7 +251,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
 priv fn Jc.stuck(mut c: Jc, i: u64) -> u32 { if c.guess(i) == TY_UNKNOWN { c.unknown() } else { c.step() } }
 
 /// The top value goes under the `n` - 1 below it.
-priv fn Jc.rotate(mut c: Jc, n: u64) {
+pub fn Jc.rotate(mut c: Jc, n: u64) {
     c.uproot(n)
     let len = c.slots.len()
     let s = c.slots[len - 1]
@@ -1349,7 +1350,7 @@ priv fn Vm.jit_setter(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32, a: u32)
 // ---------------------------------------------------------------- elements
 
 /// Address and number of the elements of the array in slot `i`.
-priv fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
+pub fn Jc.elements(mut c: Jc, i: u64) -> (u8, u8) {
     let id = c.identity(i)
     if c.fact(CA_ELEMS, id) is .Some(f) { c.pin(f.r1); c.pin(f.r2); return (f.r1, f.r2) }
     let l = c.l
@@ -1420,6 +1421,33 @@ priv fn Jc.index(mut c: Jc, i: u64, n: u8) -> u8 {
 /// Whether slot `i` can be an index.
 priv fn Jc.has_index(c: Jc, i: u64) -> bool { c.guess(i) == TY_INT || (c.slots[i].ty == TY_NUM && c.noted(JR_RANGE) < 2) }
 
+/// Element `r`, or `k` if that is NO_REG, of those at `p`, which is there, for the top `pops` values. `sample` is what it was.
+pub fn Vm.jit_take_elem(vm: Vm, mut c: Jc, p: u8, r: u8, k: u64, sample: Value, pops: u64) -> u32 {
+    let t = type_of_value(sample)
+    let plain = c.noted(JR_TYPE) < 2 && (t == TY_NUM || t == TY_INT || t == TY_OBJ || t == TY_STR || t == TY_BOOL)
+    let out = c.side(if plain { JR_TYPE } else { JR_HOLE })
+    let d = if !plain || is_num(t) { c.take_x() } else { c.take() }
+    if r != NO_REG { c.a.lea(RAX, mem_x(r, r, 0, 0)) }
+    let at = if r == NO_REG { mem(p, (k * 16).to_i32()) } else { mem_x(p, RAX, 3, 0) }
+    if !plain {
+        c.a.cmp8_mi(at, c.tag(TY_EMPTY))
+        c.a.jcc(CC_E, out)
+        c.a.load128(d, at)
+        c.pops(pops)
+        c.hold(d + 16)
+        c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: d, dirty: true, hint: sample })
+        return c.pc + 1
+    }
+    c.a.cmp8_mi(at, c.tag(t))
+    c.a.jcc(CC_NE, out)
+    if is_num(t) { c.a.fload(d, at.plus(8)) } else if t == TY_BOOL { c.a.load8(d, at.plus(8)) } else { c.a.load32(d, at.plus(8)) }
+    c.pops(pops)
+    if is_num(t) { c.push_x(d) } else { c.push_reg(t, d) }
+    let top = c.top()
+    c.slots[top].hint = sample
+    c.pc + 1
+}
+
 priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 {
     let k = c.top()
     let i = k - 1
@@ -1443,29 +1471,7 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 {
             if sample is .Empty { return vm.jit_get_key(mut c, keep) }
             let (p, n) = c.elements(i)
             let r = c.index(k, n)
-            let t = type_of_value(sample)
-            let plain = c.noted(JR_TYPE) < 2 && (t == TY_NUM || t == TY_INT || t == TY_OBJ || t == TY_STR || t == TY_BOOL)
-            let out = c.side(if plain { JR_TYPE } else { JR_HOLE })
-            let d = if !plain || is_num(t) { c.take_x() } else { c.take() }
-            c.a.lea(RAX, mem_x(r, r, 0, 0))
-            let at = mem_x(p, RAX, 3, 0)
-            if !plain {
-                c.a.cmp8_mi(at, c.tag(TY_EMPTY))
-                c.a.jcc(CC_E, out)
-                c.a.load128(d, at)
-                c.pops(if keep { 1 } else { 2 })
-                c.hold(d + 16)
-                c.push(Slot { ty: TY_SOME, at: AT_BOX, reg: d, dirty: true, hint: sample })
-                return c.pc + 1
-            }
-            c.a.cmp8_mi(at, c.tag(t))
-            c.a.jcc(CC_NE, out)
-            if is_num(t) { c.a.fload(d, at.plus(8)) } else if t == TY_BOOL { c.a.load8(d, at.plus(8)) } else { c.a.load32(d, at.plus(8)) }
-            c.pops(if keep { 1 } else { 2 })
-            if is_num(t) { c.push_x(d) } else { c.push_reg(t, d) }
-            let top = c.top()
-            c.slots[top].hint = sample
-            c.pc + 1
+            vm.jit_take_elem(mut c, p, r, 0, sample, if keep { 1 } else { 2 })
         },
         .TypedArray { .. } => {
             if !vm.jit_can_view(o) { return c.step() }
@@ -1571,7 +1577,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
 }
 
 /// Address of the units of the string in slot `i`, and their number.
-priv fn Jc.units(mut c: Jc, i: u64) -> (u8, u8) {
+pub fn Jc.units(mut c: Jc, i: u64) -> (u8, u8) {
     let id = c.identity(i)
     if c.fact(CA_UNITS, id) is .Some(f) { c.pin(f.r1); c.pin(f.r2); return (f.r1, f.r2) }
     let l = c.l
@@ -1599,7 +1605,7 @@ priv fn Jc.units(mut c: Jc, i: u64) -> (u8, u8) {
 }
 
 /// `s[k]` for a string: ASCII characters have strings of their own.
-priv fn Jc.unit_at(mut c: Jc, i: u64, k: u64, keep: bool) -> u32 {
+pub fn Jc.unit_at(mut c: Jc, i: u64, k: u64, keep: bool) -> u32 {
     if !c.need(i, TY_STR) || !c.need_int(k) { return c.step() }
     let (p, n) = c.units(i)
     let r = c.index(k, n)
