@@ -1,0 +1,490 @@
+/// WebAssembly in machine code: takes the interpreter's code of a function apart, and finds out what is needed where.
+///
+/// The compiler (wasm_jit_emit.blood) goes over the instructions of wasm_ops.blood once. Before that this file finds the blocks,
+/// which slots are read again after each instruction (`live`), and which are better kept in a floating-point register.
+namespace bode
+
+// What the compiler does about an instruction.
+pub const IK_PLAIN: u8 = 0
+/// Jumps if something is so; always; through a table.
+pub const IK_JUMP: u8 = 1
+pub const IK_GOTO: u8 = 2
+pub const IK_TABLE: u8 = 3
+pub const IK_RET: u8 = 4
+pub const IK_CALL: u8 = 5
+/// The instruction is for `Vm.wasm_ext`, and machine code goes on after it.
+pub const IK_STEP: u8 = 6
+/// The interpreter does this one and what follows.
+pub const IK_OUT: u8 = 7
+pub const IK_LOOP: u8 = 8
+/// A vector instruction for `wasm_simd`.
+pub const IK_HELP: u8 = 9
+pub const IK_TAIL: u8 = 10
+
+/// An instruction: at word `at`, `len` words. It reads the slots `u[0..n]` and the `un` slots from `ub` on, and writes slot `d` and the
+/// `dn` slots from `db` on. `wide`: bit i says that `u[i]` has two slots, bit 7 that `d` has. `dead`: likewise, that the value is not needed any more.
+@derive(Copy)
+pub struct WjIns {
+    at: u32 = 0
+    len: u32 = 1
+    op: u16 = 0
+    sub: u16 = 0
+    kind: u8 = 0
+    n: u8 = 0
+    wide: u8 = 0
+    dead: u8 = 0
+    /// `d` is wanted in a floating-point register, by whoever uses it: its own type may be another.
+    float: bool = false
+    u: [u32; 4] = [0; 4]
+    d: u32 = NONE
+    ub: u32 = 0
+    un: u32 = 0
+    db: u32 = 0
+    dn: u32 = 0
+    /// For an instruction on objects: the place of a field and how it is stored (`wj_part`), or the type wanted and its depth.
+    info: u32 = 0
+    /// Of a call: 0 no result or several, 1 an integer or a reference, 2 a floating-point number.
+    res: u8 = 0
+}
+
+/// Instructions `from..to`. `next`: they go on with the next block. `last` is the block of the last jump back to this one if it is a loop.
+pub struct WjBlock {
+    from: u32 = 0
+    to: u32 = 0
+    next: bool = false
+    succ: Vec<u32> = []
+    looped: bool = false
+    last: u32 = 0
+    /// An exception can lead here.
+    caught: bool = false
+    /// The blocks of handlers for exceptions thrown here.
+    guards: Vec<u32> = []
+}
+
+/// What a function looks like.
+pub struct WjFlow {
+    ins: Vec<WjIns> = []
+    blocks: Vec<WjBlock> = []
+    /// By word of the code: the block that starts there.
+    block_at: Map<u32, u32> = Map.new()
+    /// Words of bits for each block, and by block the slots that are read before they are written from its start on, and those of them that
+    /// are read as floating-point numbers first.
+    words: u64 = 1
+    live: Vec<u64> = []
+    floats: Vec<u64> = []
+    /// Locals of a floating-point type.
+    local_floats: Vec<u64> = []
+    /// Slots of the locals, of the parameters, of the whole frame.
+    frame: u32 = 0
+    ins_slots: u32 = 0
+    slots: u32 = 0
+}
+
+@inline(always)
+pub fn slot_in(v: Vec<u64>, base: u64, s: u32) -> bool { v[base + (s >> 6).to_u64()] >> (s & 63).to_u64() & 1 != 0 }
+@inline(always)
+pub fn slot_put(mut v: Vec<u64>, base: u64, s: u32) { let k = base + (s >> 6).to_u64(); v[k] = v[k] | (1u64 << (s & 63).to_u64()) }
+@inline(always)
+pub fn slot_out(mut v: Vec<u64>, base: u64, s: u32) { let k = base + (s >> 6).to_u64(); v[k] = v[k] & ~(1u64 << (s & 63).to_u64()) }
+
+// ---------------------------------------------------------------- instructions
+
+/// Instructions for `Vm.wasm_ext` that machine code does itself (wasm_jit_emit.blood); `y` is the memory or table.
+priv fn wj_direct(sub: u16, types: Vec<WasmType>, m: WasmModule, y: u32, imm: u64) -> bool {
+    match sub {
+        x if x >= 0x28 && x <= 0x3E => y == 0 && imm < WJ_FAR,
+        0xFD00 | 0xFD0B => y == 0 && imm < WJ_FAR,
+        x if x >= 0xFE10 && x <= 0xFE16 => y == 0 && imm < WJ_FAR,
+        x if x >= 0xFE17 && x <= 0xFE1D => y == 0 && imm < WJ_FAR && !m.memories[0].shared,
+        0xFB02 | 0xFB03 | 0xFB04 | 0xFB05 => wt_slots(types[y.to_u64()].params[imm]) == 1 && types[y.to_u64()].at[imm] < 1 << 20,
+        0xFB0B | 0xFB0C | 0xFB0D | 0xFB0E => wt_slots(types[y.to_u64()].params[0]) == 1,
+        0xFB0F | 0xFB1C | 0xFB1D | 0xFB1E => true,
+        0xFB14 | 0xFB16 => { let h = y & WT_HEAP; h < HT_ABSTRACT && h < 1 << 24 && types[h.to_u64()].kind != CK_FUNC && types[h.to_u64()].depth.to_u64() < ROW },
+        0x25 | 0x26 => true,
+        0x3F => y == 0 && !m.memories[0].shared,
+        x if x >= 0xFD01 && x <= 0xFD0A || x >= 0xFD54 && x <= 0xFD5D => y == 0 && imm < WJ_FAR,
+        _ => false,
+    }
+}
+
+/// Offsets of memories and constant addresses up to here can be added to a length without an overflow.
+pub const WJ_FAR: u64 = 1 << 40
+
+/// How a field at byte `at` or an element of type `t` is stored: 0 a byte, 1 two, 2 four, 3 eight, from bit 28 on; bit 30: its sign counts.
+priv fn wj_part(t: u32, at: u32, slot: bool, signed: bool) -> u32 {
+    let size: u32 = match wt_bytes(t) { 1 => 0, 2 => 1, 4 => if slot { 3 } else { 2 }, _ => 3 }
+    at | size << 28 | (if signed { 1u32 << 30 } else { 0 })
+}
+
+priv fn wj_ext(mut i: WjIns, types: Vec<WasmType>, m: WasmModule, a: u32, b: u32, c: u32, d: u32, y: u32, imm: u64) {
+    i.kind = if wj_direct(i.sub, types, m, y, imm) { IK_PLAIN } else { IK_STEP }
+    let n = i.sub & 0xFF
+    match i.sub {
+        0x25 | 0x40 => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0] },
+        0x26 => { i.n = 2; i.u = [b, c, 0, 0] },
+        0x3F => i.d = a,
+        x if x >= 0x28 && x <= 0x35 => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0] },
+        x if x >= 0x36 && x <= 0x3E => { i.n = 2; i.u = [a, b, 0, 0] },
+        0xFC09 | 0xFC0D => {},
+        0xFC0F => { i.d = a; i.n = 2; i.u = [b, c, 0, 0] },
+        0xFC10 => i.d = a,
+        x if x >= 0xFC00 && x < 0xFD00 => { i.n = 3; i.u = [a, b, c, 0] },
+        x if x >= 0xFD00 && x < 0xFE00 => {
+            if n == 11 { i.n = 2; i.u = [a, b, 0, 0]; i.wide = 1 }
+            else if n >= 84 && n <= 87 { i.d = a; i.n = 2; i.u = [b, c, 0, 0]; i.wide = 0x82 }
+            else if n >= 88 && n <= 91 { i.n = 2; i.u = [b, c, 0, 0]; i.wide = 2 }
+            else { i.d = a; i.n = 1; i.u = [b, 0, 0, 0]; i.wide = 0x80 }
+        },
+        x if x >= 0xFE00 => {
+            if n >= 0x17 && n < 0x1E { i.n = 2; i.u = [b, c, 0, 0] } else {
+                i.d = a
+                i.n = if n >= 0x48 || n == 1 || n == 2 { 3 } else if n == 0 || n >= 0x1E { 2 } else { 1 }
+                i.u = [b, c, d, 0]
+            }
+        },
+        _ => {
+            // structs and arrays (`Vm.wasm_gc_op`); a field or an element may be a vector
+            let t = y.to_u64()
+            if i.kind == IK_PLAIN {
+                let part = match n { 2 | 3 | 4 | 5 => types[t].params[imm], 11 | 12 | 13 | 14 => types[t].params[0], _ => 0u32 }
+                i.info = match n {
+                    2 | 3 | 4 | 5 => wj_part(part, types[t].at[imm] * 8, true, n == 3),
+                    11 | 12 | 13 | 14 => wj_part(part, 0, false, n == 12),
+                    20 | 22 => (y & WT_HEAP) | types[(y & WT_HEAP).to_u64()].depth << 24 | (if y & WT_NULL != 0 { 1u32 << 31 } else { 0 }),
+                    _ => 0,
+                }
+            }
+            let wide = match n { 2 | 5 => types[t].params[imm] == WT_V128, 6 | 11 | 14 | 16 => types[t].params[0] == WT_V128, _ => false }
+            match n {
+                0 => { i.d = a; i.ub = b; i.un = types[t].in_slots },
+                1 => i.d = a,
+                5 => { i.n = 2; i.u = [b, c, 0, 0]; if wide { i.wide = 2 } },
+                6 => { i.d = a; i.n = 2; i.u = [b, c, 0, 0]; if wide { i.wide = 1 } },
+                7 => { i.d = a; i.n = 1; i.u = [c, 0, 0, 0] },
+                8 => { i.d = a; i.ub = b; i.un = imm.to_u32() * wt_slots(types[t].params[0]) },
+                9 | 10 | 11 | 12 | 13 => { i.d = a; i.n = 2; i.u = [b, c, 0, 0]; if wide { i.wide = 0x80 } },
+                14 => { i.n = 3; i.u = [b, c, d, 0]; if wide { i.wide = 4 } },
+                16 | 18 | 19 => { i.n = 4; i.u = [a, b, c, d]; if wide { i.wide = 4 } },
+                17 => { i.ub = b; i.un = 5 },
+                _ => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0]; if wide { i.wide = 0x80 } },
+            }
+        },
+    }
+}
+
+/// Vector instructions that are always left to `wasm_simd`.
+priv fn simd_far(n: u32) -> bool { match n { 98 | 192 | 204 | 232 | 233 | 244 | 245 | 249 | 251 | 253 | 0x102 | 0x104 | 0x105 | 0x106 | 0x107 | 0x108 | 0x10D | 0x10E | 0x10F | 0x110 | 0x112 | 0x113 => true, _ => false } }
+
+priv fn wj_simd(mut i: WjIns, a: u32, b: u32, c: u32, d: u32) {
+    i.d = a
+    i.u = [b, c, d, 0]
+    let n = i.sub.to_u32()
+    if simd_far(n) { i.kind = IK_HELP }
+    if n == 13 { i.n = 3; i.wide = 0x87 }
+    else if n >= 15 && n <= 20 { i.n = 1; i.wide = 0x80 }
+    else if n >= 21 && n <= 34 {
+        if n == 23 || n == 26 || n == 28 || n == 30 || n == 32 || n == 34 { i.n = 2; i.wide = 0x81 } else { i.n = 1; i.wide = 1 }
+    } else {
+        match simd_shape(n) {
+            1 => { i.n = 1; i.wide = 0x81 },
+            2 => { i.n = 2; i.wide = 0x83 },
+            3 => { i.n = 3; i.wide = 0x87 },
+            4 => { i.n = 2; i.wide = 0x81 },
+            _ => { i.n = 1; i.wide = 1 },
+        }
+    }
+}
+
+/// See `WjIns.res`.
+pub fn wj_result(ts: Vec<u32>) -> u8 { if ts.len() != 1 || ts[0] == WT_V128 { 0 } else if ts[0] == WT_F32 || ts[0] == WT_F64 { 2 } else { 1 } }
+
+/// The instruction at word `at`. None for one that does not exist.
+pub fn wj_decode(code: Vec<u64>, at: u64, types: Vec<WasmType>, m: WasmModule) -> Option<WjIns> {
+    let w = code[at]
+    let a = (w >> 16 & 0xFFFF).to_u32()
+    let b = (w >> 32 & 0xFFFF).to_u32()
+    let c = (w >> 48).to_u32()
+    let i = WjIns { at: at.to_u32(), op: (w & 0xFFFF).to_u16() }
+    match i.op {
+        WO_TRAP => i.kind = IK_OUT,
+        WO_BR => i.kind = IK_GOTO,
+        WO_BR_IF | WO_BR_IFNOT => { i.kind = IK_JUMP; i.n = 1; i.u = [a, 0, 0, 0] },
+        x if x >= WO_J_EQ && x <= WO_J_LES64 || x >= WO_J_LTF64 && x <= WO_JN_LEF64 => { i.kind = IK_JUMP; i.len = 2; i.n = 2; i.u = [a, b, 0, 0] },
+        x if x >= WO_JI_EQ32 && x <= WO_JI_GEU64 => { i.kind = IK_JUMP; i.len = 2; i.n = 1; i.u = [a, 0, 0, 0] },
+        WO_BR_TABLE => { i.kind = IK_TABLE; i.len = (w >> 32).to_u32() + 2; i.n = 1; i.u = [a, 0, 0, 0] },
+        WO_RET0 => i.kind = IK_RET,
+        WO_RET1 => { i.kind = IK_RET; i.n = 1; i.u = [a, 0, 0, 0] },
+        WO_RET2 => { i.kind = IK_RET; i.n = 1; i.u = [a, 0, 0, 0]; i.wide = 1 },
+        WO_RETN => { i.kind = IK_RET; i.ub = a; i.un = c },
+        WO_CALL | WO_CALL_IMPORT => {
+            i.kind = IK_CALL
+            i.len = 2
+            let t = m.funcs[w >> 32].to_u64()
+            i.ub = a
+            i.db = a
+            i.un = types[t].in_slots
+            i.dn = types[t].out_slots
+            i.res = wj_result(types[t].results)
+        },
+        WO_CALL_INDIRECT | WO_CALL_REF => {
+            i.kind = IK_CALL
+            i.len = 3
+            i.n = 1
+            i.u = [if i.op == WO_CALL_INDIRECT { c } else { b }, 0, 0, 0]
+            let t = code[at + 1]
+            i.ub = a
+            i.db = a
+            i.un = types[t].in_slots
+            i.dn = types[t].out_slots
+            i.res = wj_result(types[t].results)
+        },
+        WO_TAIL | WO_TAIL_IMPORT => { i.kind = if i.op == WO_TAIL { IK_TAIL } else { IK_OUT }; i.len = 2; i.ub = a; i.un = (code[at + 1] >> 32).to_u32() },
+        WO_TAIL_INDIRECT | WO_TAIL_REF => {
+            i.kind = IK_OUT
+            i.len = 3
+            i.n = 1
+            i.u = [if i.op == WO_TAIL_INDIRECT { c } else { b }, 0, 0, 0]
+            i.ub = a
+            i.un = (code[at + 2] >> 32).to_u32()
+        },
+        WO_THROW => { i.kind = IK_OUT; i.ub = a; i.un = types[m.tags[w >> 32].to_u64()].in_slots },
+        WO_THROW_REF => { i.kind = IK_OUT; i.n = 1; i.u = [a, 0, 0, 0] },
+        WO_MOV => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0] },
+        WO_MOV2 => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0]; i.wide = 0x81 },
+        WO_CONST32 | WO_CONST32S | WO_GLOBAL_GET | WO_REF_FUNC => i.d = a,
+        WO_CONST64 => { i.d = a; i.len = 2 },
+        WO_CONST128 => { i.d = a; i.len = 3; i.wide = 0x80 },
+        WO_SELECT | WO_SELECT2 => {
+            i.d = a
+            i.len = 2
+            i.n = 3
+            i.u = [b, c, (code[at + 1] & 0xFFFF).to_u32(), 0]
+            if i.op == WO_SELECT2 { i.wide = 0x83 }
+        },
+        WO_GLOBAL_SET => { i.n = 1; i.u = [a, 0, 0, 0] },
+        WO_GLOBAL_GET2 => { i.d = a; i.wide = 0x80 },
+        WO_GLOBAL_SET2 => { i.n = 1; i.u = [a, 0, 0, 0]; i.wide = 1 },
+        x if x >= WO_ADD32 && x <= WO_LES64 => { i.d = a; i.n = 2; i.u = [b, c, 0, 0] },
+        x if x >= WO_EQZ && x <= WO_WRAP || x == WO_NON_NULL => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0] },
+        x if x >= WO_LD8U && x <= WO_ST128F => {
+            let k = if x >= WO_LD8UF { i.len = 2; x - 15 } else { x }
+            if k >= WO_ST8 { i.n = 2; i.u = [a, b, 0, 0]; if k == WO_ST128 { i.wide = 1 } }
+            else { i.d = a; i.n = 1; i.u = [b, 0, 0, 0]; if k == WO_LD128 { i.wide = 0x80 } }
+        },
+        x if x >= WO_ADDF32 && x <= WO_LEF32 || x >= WO_ADDF64 && x <= WO_LEF64 => { i.d = a; i.n = 2; i.u = [b, c, 0, 0] },
+        x if x >= WO_ABSF32 && x <= WO_F64_F32 => { i.d = a; i.n = 1; i.u = [b, 0, 0, 0] },
+        WO_EXT => {
+            i.len = 3
+            let x = code[at + 1]
+            i.sub = (x & 0xFFFF).to_u16()
+            wj_ext(mut i, types, m, a, b, c, (x >> 16 & 0xFFFF).to_u32(), (x >> 32).to_u32(), code[at + 2])
+        },
+        WO_SIMD => {
+            i.len = 2
+            let x = code[at + 1]
+            i.sub = (x & 0xFFFF).to_u16()
+            wj_simd(mut i, a, b, c, (x >> 16 & 0xFFFF).to_u32())
+        },
+        WO_LOOP => { i.kind = IK_LOOP; i.len = 2 },
+        _ => return .None,
+    }
+    .Some(i)
+}
+
+/// How operand `k` is read: 1 as an integer, 2 as a floating-point number or a vector, 0 as bits that may be anywhere.
+pub fn wj_class(i: WjIns, k: u8) -> u8 {
+    if i.wide >> k & 1 != 0 { return 2 }
+    match i.op {
+        WO_MOV | WO_GLOBAL_SET | WO_RET1 | WO_ST32 | WO_ST64 | WO_ST32F | WO_ST64F => if k == 0 { 0 } else { 1 },
+        WO_SELECT => if k < 2 { 0 } else { 1 },
+        x if x >= WO_J_LTF64 && x <= WO_JN_LEF64 || x >= WO_ADDF32 && x <= WO_SAT_U64F64 => 2,
+        WO_F32_F64 | WO_F64_F32 => 2,
+        _ => 1,
+    }
+}
+
+// ---------------------------------------------------------------- blocks
+
+/// Words from the start of the code to where the jump `i` leads; `k` counts through a table.
+@overflow(wrap)
+pub fn wj_target(code: Vec<u64>, i: WjIns, k: u64) -> u32 {
+    let at = i.at.to_u64()
+    if i.kind == IK_TABLE { return (at + code[at + 1 + k]).to_u32() }
+    if i.len == 2 { return (at + code[at + 1]).to_u32() }
+    (at + (code[at].to_i64() >> 32).to_u64()).to_u32()
+}
+
+pub fn WjFlow.block_of(f: WjFlow, word: u32) -> u32 { f.block_at.lookup(word) ?? NONE }
+
+/// Takes a function apart. None if the compiler cannot have it.
+pub fn wj_flow(code: Vec<u64>, handlers: Vec<WasmHandler>, types: Vec<WasmType>, m: WasmModule, move local_floats: Vec<u64>) -> Option<WjFlow> {
+    let f = WjFlow { local_floats, frame: (code[0] >> 32 & 0xFFFF).to_u32(), ins_slots: (code[0] >> 48).to_u32(), slots: (code[0] & 0xFFFFFFFF).to_u32() + 4 }
+    let starts: Vec<bool> = Vec.filled(code.len() + 1, false)
+    let at = WASM_HEAD
+    starts[at] = true
+    while at < code.len() {
+        let .Some(i) = wj_decode(code, at, types, m) else { return .None }
+        at += i.len.to_u64()
+        if i.kind == IK_JUMP || i.kind == IK_GOTO { starts[wj_target(code, i, 0).to_u64()] = true }
+        else if i.kind == IK_TABLE { for k in 0..i.len.to_u64() - 1 { starts[wj_target(code, i, k).to_u64()] = true } }
+        else if i.kind == IK_LOOP { starts[i.at.to_u64()] = true }
+        if i.kind != IK_PLAIN && i.kind != IK_CALL && i.kind != IK_STEP && i.kind != IK_HELP && i.kind != IK_LOOP { starts[at] = true }
+        f.ins.push(i)
+    }
+    for h in handlers { if h.kind != 2 { starts[h.target] = true } }
+    let k: u64 = 0
+    while k < f.ins.len() {
+        let b = WjBlock { from: k.to_u32() }
+        f.block_at.insert(f.ins[k].at, f.blocks.len().to_u32())
+        k += 1
+        while k < f.ins.len() && !starts[f.ins[k].at.to_u64()] { k += 1 }
+        b.to = k.to_u32()
+        f.blocks.push(b)
+    }
+    let n = f.blocks.len()
+    f.words = (f.slots.to_u64() + 63) / 64
+    if n * f.words > 1 << 21 { return .None }
+    for b in 0..n {
+        let i = f.ins[(f.blocks[b].to - 1).to_u64()]
+        let last = i.kind == IK_GOTO || i.kind == IK_TABLE || i.kind == IK_RET || i.kind == IK_OUT || i.kind == IK_TAIL
+        f.blocks[b].next = !last
+        let succ: Vec<u32> = []
+        if !last { if b + 1 >= n { return .None }; succ.push((b + 1).to_u32()) }
+        if i.kind == IK_JUMP || i.kind == IK_GOTO { succ.push(f.block_of(wj_target(code, i, 0))) }
+        else if i.kind == IK_TABLE {
+            let seen: Set<u32> = Set.new()
+            for k in 0..i.len.to_u64() - 1 {
+                let t = f.block_of(wj_target(code, i, k))
+                if seen.insert(t) { succ.push(t) }
+            }
+        }
+        for t in succ {
+            if t == NONE { return .None }
+            if t.to_u64() <= b {
+                if f.ins[f.blocks[t.to_u64()].from.to_u64()].kind != IK_LOOP { return .None }
+                f.blocks[t.to_u64()].looped = true
+                f.blocks[t.to_u64()].last = std.num.max(f.blocks[t.to_u64()].last, b.to_u32())
+            }
+        }
+        f.blocks[b].succ = succ
+    }
+    for h in handlers {
+        if h.kind == 2 { continue }
+        let t = f.block_of(h.target.to_u32())
+        if t == NONE { return .None }
+        f.blocks[t.to_u64()].caught = true
+        for b in 0..n {
+            let from = f.ins[f.blocks[b].from.to_u64()].at.to_u64()
+            let e = f.ins[(f.blocks[b].to - 1).to_u64()]
+            if from < h.to && (e.at + e.len).to_u64() > h.from && !f.blocks[b].guards.contains(t) { f.blocks[b].guards.push(t) }
+        }
+    }
+    f.find_live()
+    .Some(f)
+}
+
+// ---------------------------------------------------------------- what is needed later
+
+/// Whether an exception can come out of the instruction.
+@inline
+priv fn wj_throws(i: WjIns) -> bool { i.kind == IK_CALL || i.kind == IK_STEP || i.kind == IK_OUT || i.kind == IK_LOOP || i.kind == IK_TAIL }
+
+/// Whether slot `d`, written now, is read next as a floating-point number, by `later` if it is no local.
+priv fn WjFlow.is_float(f: WjFlow, d: u32, later: Vec<u64>, base: u64) -> bool { if d < f.frame { slot_in(f.local_floats, 0, d) } else { slot_in(later, base, d) } }
+
+/// Works out `live` and `floats`, then `dead` and `float` of each instruction.
+fn WjFlow.find_live(mut f: WjFlow) {
+    let n = f.blocks.len()
+    let w = f.words
+    let uses: Vec<u64> = Vec.filled(n * w, 0u64)
+    let defs: Vec<u64> = Vec.filled(n * w, 0u64)
+    let reads: Vec<u64> = Vec.filled(n * w, 0u64)
+    let seen: Vec<u64> = Vec.filled(n * w, 0u64)
+    for b in 0..n {
+        let base = b * w
+        let k = f.blocks[b].to.to_u64()
+        while k > f.blocks[b].from.to_u64() {
+            k -= 1
+            let i = f.ins[k]
+            if i.d != NONE {
+                slot_out(mut uses, base, i.d); slot_put(mut defs, base, i.d); slot_out(mut reads, base, i.d); slot_put(mut seen, base, i.d)
+                if i.wide & 0x80 != 0 { slot_out(mut uses, base, i.d + 1); slot_put(mut defs, base, i.d + 1) }
+            }
+            for s in i.db..i.db + i.dn { slot_out(mut uses, base, s); slot_put(mut defs, base, s); slot_out(mut reads, base, s); slot_put(mut seen, base, s) }
+            for s in i.ub..i.ub + i.un { slot_put(mut uses, base, s) }
+            for j in 0..i.n {
+                let s = i.u[j.to_u64()]
+                slot_put(mut uses, base, s)
+                if i.wide >> j & 1 != 0 { slot_put(mut uses, base, s + 1) }
+                let c = wj_class(i, j)
+                if c == 0 { continue }
+                slot_put(mut seen, base, s)
+                if c == 2 { slot_put(mut reads, base, s) } else { slot_out(mut reads, base, s) }
+            }
+        }
+    }
+    f.live = uses.clone()
+    f.floats = reads.clone()
+    let again = true
+    while again {
+        again = false
+        let b = n
+        while b > 0 {
+            b -= 1
+            for q in 0..w {
+                let live: u64 = 0
+                let reading: u64 = 0
+                for t in f.blocks[b].succ { live = live | f.live[t.to_u64() * w + q]; reading = reading | f.floats[t.to_u64() * w + q] }
+                let x = uses[b * w + q] | (live & ~defs[b * w + q])
+                for t in f.blocks[b].guards { x = x | f.live[t.to_u64() * w + q] }
+                let y = reads[b * w + q] | (reading & ~seen[b * w + q])
+                if x != f.live[b * w + q] || y != f.floats[b * w + q] { f.live[b * w + q] = x; f.floats[b * w + q] = y; again = true }
+            }
+        }
+    }
+    // now the instructions, each block backwards from what is live at its end
+    let live: Vec<u64> = Vec.filled(w, 0u64)
+    let later: Vec<u64> = Vec.filled(w, 0u64)
+    for b in 0..n {
+        for q in 0..w {
+            let x: u64 = 0
+            let y: u64 = 0
+            for t in f.blocks[b].succ { x = x | f.live[t.to_u64() * w + q]; y = y | f.floats[t.to_u64() * w + q] }
+            live[q] = x
+            later[q] = y
+        }
+        let k = f.blocks[b].to.to_u64()
+        while k > f.blocks[b].from.to_u64() {
+            k -= 1
+            let i = f.ins[k]
+            let dead: u8 = 0
+            let float = false
+            if i.d != NONE {
+                let d2 = i.wide & 0x80 != 0
+                if !slot_in(live, 0, i.d) && !(d2 && slot_in(live, 0, i.d + 1)) { dead = 0x80 }
+                float = d2 || f.is_float(i.d, later, 0)
+                slot_out(mut live, 0, i.d)
+                if d2 { slot_out(mut live, 0, i.d + 1) }
+            }
+            for s in i.db..i.db + i.dn { slot_out(mut live, 0, s) }
+            if wj_throws(i) { for t in f.blocks[b].guards { for q in 0..w { live[q] = live[q] | f.live[t.to_u64() * w + q] } } }
+            for j in 0..i.n {
+                let s = i.u[j.to_u64()]
+                if !slot_in(live, 0, s) && !(i.wide >> j & 1 != 0 && slot_in(live, 0, s + 1)) { dead = dead | (1u8 << j) }
+            }
+            for s in i.ub..i.ub + i.un { slot_put(mut live, 0, s) }
+            for j in 0..i.n {
+                let s = i.u[j.to_u64()]
+                slot_put(mut live, 0, s)
+                if i.wide >> j & 1 != 0 { slot_put(mut live, 0, s + 1) }
+                match wj_class(i, j) {
+                    2 => slot_put(mut later, 0, s),
+                    1 => slot_out(mut later, 0, s),
+                    _ => { if i.op == WO_MOV || i.op == WO_SELECT { if float { slot_put(mut later, 0, s) } else { slot_out(mut later, 0, s) } } },
+                }
+            }
+            f.ins[k].dead = dead
+            f.ins[k].float = float
+        }
+    }
+}

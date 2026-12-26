@@ -29,7 +29,7 @@ Pre-alpha: do not run anything important on it.
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
 - **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
-  Loops over numbers, arrays and properties run about as fast as in Node. Large programs such as TypeScript's checker, webpack
+  Loops over numbers, arrays and properties run about as fast as in Node, and so does most WebAssembly (x86-64). Large programs such as TypeScript's checker, webpack
   and Babel take about one and a half to two times Node's CPU time; small ones that mostly allocate
   are still several times slower, and servers take two to three times Node's CPU time for a request.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
