@@ -946,6 +946,9 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
+| `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
+| `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
+| `jit_mark` | The collector's marking and sweeping |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -954,7 +957,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 
 - `JX_STEP`: the interpreter does this one instruction (`exec_op`), then machine code goes on. This is how an instruction is supported that
   has no translation, and how everything is done that allocates much, throws or runs other code. Machine code itself never calls
-  Blood; of C it calls `malloc`.
+  Blood; of C it calls `malloc`, `realloc` and `free`.
 - `JX_SIDE`: something is not as when this was compiled (`JR_*` says what). The interpreter goes on. When that has happened several times,
   the code from there on is compiled for the state the frame is in, and the exit is linked to it.
 - `JX_PAUSE`: see below.
@@ -962,15 +965,22 @@ instruction: it writes the values it has in registers to their places (their *ho
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
-limit; the last one expects nothing. So the first round of a loop ends in a second version, for which the checks made in the first one still
+limit; the last one expects nothing. Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
+instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs.
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
 2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
 
-**Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. The interpreter honours
-it as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
+**Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
+property, a prototype's, none, or the shape that adding it leads to. The interpreter does what is not there and enters it. It is a cache of 4,096 places without
+chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Objects without a shape have their properties looked through.
+
+**Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
+foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
+frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
+as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
 
@@ -979,6 +989,13 @@ survive `jit_outdate`; the interpreter goes on then.
 
 **Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.
+
+**New objects and strings** get blocks that the sweep in machine code took from dead objects (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty.
+Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those.
+
+**The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
+the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
+a new kind of object needs nothing here, but a new reference in one of these four does.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
@@ -1001,7 +1018,7 @@ Rules for changes elsewhere:
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made.
+`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
 ## Testing
 
