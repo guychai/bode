@@ -27,7 +27,7 @@ Pre-alpha: do not run anything important on it.
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
   the web's Worker, native addons through Node-API, V8's C++ API, NAN and ffi (Linux on x86-64), single executable applications, startup
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
-- **Missing:** the rarer parts of V8's C++ API for addons, `--prof`.
+- **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   Loops over numbers, arrays and properties run about as fast as in Node. Large programs such as TypeScript's checker, webpack
   and Babel take about one and a half to two times Node's CPU time; small ones that mostly allocate, or run promises, are still several times slower.

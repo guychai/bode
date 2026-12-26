@@ -189,8 +189,7 @@ fn Conn.scalar(mut c: Conn, k: Call, a: [Val]) -> Val needs { Sys } fails { SqlE
             if a[0] is .Null || a[1] is .Null { return .Null }
             let s = a[1].bytes()
             let glob = k.f == .Glob
-            let r = match_pattern(p.view_of(), 0, s.view_of(), 0, glob, !glob && !c.case_like, if glob { '[' } else { esc }, n == 3)
-            .Int(if r == 0 { 1 } else { 0 })
+            .Int(if matches_pattern(p.view_of(), s.view_of(), glob, !glob && !c.case_like, if glob { '[' } else { esc }, n == 3) { 1 } else { 0 })
         },
         .Printf => {
             if n == 0 || a[0] is .Null { return .Null }
@@ -364,56 +363,72 @@ fn unistr(v: Val) -> Val fails { SqlErr } {
     .Text(move s)
 }
 
-/// LIKE and GLOB: 0 a match, 1 none, 2 none and longer beginnings of the text would not help either.
-fn match_pattern(p: [u8], pi: u64, s: [u8], si: u64, glob: bool, nocase: bool, other: u32, has_esc: bool) -> u8 {
-    let i = pi
-    let j = si
-    let pe = to_nul(p)
-    let se = to_nul(s)
+const LIKE_YES: u8 = 0
+const LIKE_NONE: u8 = 1
+/// The pattern has come to a `%`.
+const LIKE_ALL: u8 = 2
+
+/// LIKE and GLOB. When the text does not go on as the pattern does, only the last `%` can have taken too little.
+fn matches_pattern(p0: [u8], s0: [u8], glob: bool, nocase: bool, other: u32, has_esc: bool) -> bool {
+    let p = p0[0..to_nul(p0)]
+    let s = s0[0..to_nul(s0)]
     let all: u32 = if glob { '*' } else { '%' }
     let one: u32 = if glob { '?' } else { '_' }
     if has_esc { if other == all { all = 0 } else if other == one { one = 0 } }
+    let (r, i, j) = match_part(p, 0, s, 0, glob, nocase, other, all, one)
+    if r != LIKE_ALL { return r == LIKE_YES }
+    loop {
+        // skips several of them, and what stands for one character
+        let c: u32 = 0
+        loop {
+            if i >= p.len() { return true }
+            let (d, nx) = utf8_at(p, i)
+            if d == all { i = nx }
+            else if d == one && one != 0 { if j >= s.len() { return false }; let (_, sj) = utf8_at(s, j); j = sj; i = nx }
+            else { c = d; break }
+        }
+        let any = false
+        if c == other && other != 0 {
+            if glob { any = true }
+            else { let (_, nx) = utf8_at(p, i); if nx >= p.len() { return false }; let (d, _) = utf8_at(p, nx); c = d }
+        }
+        // looks for the character that comes next
+        let f = fold(c, nocase)
+        let at = i
+        let found = false
+        while j < s.len() {
+            let (x, sj) = utf8_at(s, j)
+            if any || fold(x, nocase) == f {
+                let (q, i2, j2) = match_part(p, at, s, j, glob, nocase, other, all, one)
+                if q == LIKE_YES { return true }
+                if q == LIKE_ALL { i = i2; j = j2; found = true; break }
+            }
+            j = sj
+        }
+        if !found { return false }
+    }
+}
+/// Compares up to the next `%` or to the end; where that is in the pattern, behind it, and in the text.
+fn match_part(p: [u8], pi: u64, s: [u8], si: u64, glob: bool, nocase: bool, other: u32, all: u32, one: u32) -> (u8, u64, u64) {
+    let i = pi
+    let j = si
+    let pe = p.len()
+    let se = s.len()
     let escaped = false
     while i < pe {
         let (c, next) = utf8_at(p, i)
         i = next
-        if c == all && c != 0 {
-            // skips several of them, and what stands for one character
-            loop {
-                if i >= pe { return 0 }
-                let (d, nx) = utf8_at(p, i)
-                if d == all { i = nx }
-                else if d == one && one != 0 { if j >= se { return 2 }; let (_, sj) = utf8_at(s, j); j = sj; i = nx }
-                else { c = d; break }
-            }
-            let at = i
-            let (d0, nx0) = utf8_at(p, i)
-            if d0 == other && other != 0 {
-                if !glob { if nx0 >= pe { return 2 }; let (d1, _) = utf8_at(p, nx0); c = d1; at = i }
-                else {
-                    while j < se { let r = match_pattern(p, i, s, j, glob, nocase, other, has_esc); if r != 1 { return r }; let (_, sj) = utf8_at(s, j); j = sj }
-                    return 2
-                }
-            }
-            // looks for the character that comes next
-            let f = fold(c, nocase)
-            while j < se {
-                let (x, sj) = utf8_at(s, j)
-                if fold(x, nocase) == f { let r = match_pattern(p, at, s, j, glob, nocase, other, has_esc); if r != 1 { return r } }
-                j = sj
-            }
-            return 2
-        }
+        if c == all && c != 0 { return (LIKE_ALL, i, j) }
         if c == other && other != 0 {
             if !glob {
-                if i >= pe { return 1 }
+                if i >= pe { return (LIKE_NONE, i, j) }
                 let (d, nx) = utf8_at(p, i)
                 c = d
                 i = nx
                 escaped = true
             } else {
                 // a set of characters
-                if j >= se { return 1 }
+                if j >= se { return (LIKE_NONE, i, j) }
                 let (x, sj) = utf8_at(s, j)
                 j = sj
                 let seen = false
@@ -432,18 +447,18 @@ fn match_pattern(p: [u8], pi: u64, s: [u8], si: u64, glob: bool, nocase: bool, o
                     } else { if x == q { seen = true }; prior = q }
                     if i < pe { let (w, n2) = utf8_at(p, i); q = w; i = n2 } else { q = 0 }
                 }
-                if q == 0 || seen == invert { return 1 }
+                if q == 0 || seen == invert { return (LIKE_NONE, i, j) }
                 continue
             }
         }
-        if j >= se { return 1 }
+        if j >= se { return (LIKE_NONE, i, j) }
         let (x, sj) = utf8_at(s, j)
         j = sj
         if c == x || (nocase && fold(c, true) == fold(x, true) && c < 128 && x < 128) { escaped = false; continue }
         if c == one && one != 0 && !escaped { continue }
-        return 1
+        return (LIKE_NONE, i, j)
     }
-    if j >= se { 0 } else { 1 }
+    (if j >= se { LIKE_YES } else { LIKE_NONE }, i, j)
 }
 fn fold(c: u32, nocase: bool) -> u32 { if nocase && c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 

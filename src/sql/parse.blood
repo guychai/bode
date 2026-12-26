@@ -169,6 +169,9 @@ pub struct Parser {
     /// A temporary trigger may name databases.
     temp_trigger: bool = false
     max_depth: u32 = 1000
+    /// How deeply expressions, queries and joins are in each other, whatever they add to a tree, and how far that may go.
+    nest: u32 = 0
+    max_nest: u32 = NEST_MOST
     max_vars: i64 = 32766
     max_columns: u64 = 2000
     max_compound: u64 = 500
@@ -178,8 +181,14 @@ pub struct Parser {
     schema: bool = false
 }
 
-pub fn Parser.on(sql: [u8], move a: Ast) -> Parser fails { SqlErr } {
-    let p = Parser { z: sql.to_vec(), a: move a }
+/// About as many parentheses as SQLite's own parser takes.
+pub const NEST_MOST: u32 = 2500
+/// The most queries in each other that are resolved.
+pub const QUERIES_MOST: u32 = 500
+
+/// `room` is `Conn.room`.
+pub fn Parser.on(sql: [u8], move a: Ast, room: u32) -> Parser fails { SqlErr } {
+    let p = Parser { z: sql.to_vec(), a: move a, max_depth: std.num.min(1000, room), max_nest: std.num.min(NEST_MOST, room), max_compound: std.num.min(500, room.to_u64()) }
     p.t = next_token(p.z.view_of(), 0)
     if p.t.k == T_BAD { p.bad_token()? }
     p
@@ -237,7 +246,12 @@ fn Parser.full_name(mut p: Parser) -> (u32, u32, i32) fails { SqlErr } {
     if p.take(T_DOT)? { at = p.t.s.cast_signed(); let b = p.name()?; return (a, b, at) }
     (0, a, at)
 }
+fn Parser.nested(mut p: Parser) fails { SqlErr } {
+    p.nest += 1
+    if p.nest > p.max_nest { fail logic_err("Recursion limit") }
+}
 fn Parser.deeper(mut p: Parser) fails { SqlErr } {
+    p.nested()?
     p.depth += 1
     if p.depth > p.max_depth { fail logic_err("Expression tree is too large (maximum depth ${p.max_depth})") }
 }
@@ -393,6 +407,7 @@ fn Parser.expr_at(mut p: Parser, min: u8) -> u32 fails { SqlErr } {
         if neg { left = p.a.add(Expr { op: .Not, l: left }) }
     }
     p.depth -= 1
+    p.nest -= 1
     left
 }
 /// IS NULL and IS NOT NULL. Of a literal the outcome is a number at once, which ORDER BY and GROUP BY can tell.
@@ -453,7 +468,10 @@ fn Parser.prefix(mut p: Parser) -> u32 fails { SqlErr } {
                 p.want(T_RP)?
                 return p.a.add(Expr { op: .Select, sel: s })
             }
+            // parentheses add nothing to the tree
+            p.depth -= 1
             let first = p.expr()?
+            p.depth += 1
             if p.t.k == T_COMMA {
                 let l: Vec<Item> = [Item { e: first }]
                 while p.take(T_COMMA)? { let e = p.expr()?; l.push(Item { e }) }
@@ -750,7 +768,7 @@ fn Parser.with_clause(mut p: Parser) -> u32 fails { SqlErr } {
         else if p.is_kw(K_NOT) { p.next()?; p.want_kw(K_MATERIALIZED)?; c.mat = 2 }
         p.want(T_LP)?
         if !p.at_select() { fail p.syntax() }
-        c.sel = p.select()?
+        c.sel = p.apart()?
         p.want(T_RP)?
         for o in w.ctes { if eq_name(p.a.strs[o.name.to_u64()], p.a.strs[c.name.to_u64()]) { fail logic_err("duplicate WITH table name: ${p.a.text(c.name)}") } }
         w.ctes.push(c)
@@ -773,6 +791,14 @@ fn Parser.plain_columns(mut p: Parser) -> u32 fails { SqlErr } {
         if !p.take(T_COMMA)? { break }
     }
     p.a.list_of(l)
+}
+/// A query in FROM or WITH: its expressions are not part of one around it.
+fn Parser.apart(mut p: Parser) -> u32 fails { SqlErr } {
+    let was = p.depth
+    p.depth = 0
+    let s = p.select()?
+    p.depth = was
+    s
 }
 /// A whole query, with WITH, compounds, ORDER BY and LIMIT.
 pub fn Parser.select(mut p: Parser) -> u32 fails { SqlErr } {
@@ -814,6 +840,7 @@ pub fn Parser.select(mut p: Parser) -> u32 fails { SqlErr } {
     }
     p.a.sels[left.to_u64()].with_ = w
     p.depth -= 1
+    p.nest -= 1
     left
 }
 pub fn compound_name(op: u8) -> str { if op == SO_ALL { "UNION ALL" } else if op == SO_INTERSECT { "INTERSECT" } else if op == SO_EXCEPT { "EXCEPT" } else { "UNION" } }
@@ -911,10 +938,12 @@ fn Parser.from(mut p: Parser) -> u32 fails { SqlErr } {
     loop {
         let it = SrcItem { jt }
         if p.take(T_LP)? {
-            if p.at_select() { it.sel = p.select()?; p.want(T_RP)? }
+            if p.at_select() { it.sel = p.apart()?; p.want(T_RP)? }
             else {
                 // (a JOIN b): several terms are a query of their own
+                p.nested()?
                 let inner = p.from()?
+                p.nest -= 1
                 p.want(T_RP)?
                 if p.a.srcs[inner.to_u64()].items.len() == 1 {
                     let one = p.a.srcs[inner.to_u64()].items[0]

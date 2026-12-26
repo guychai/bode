@@ -26,10 +26,12 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | Mark-sweep collector |
+| `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `shape.blood` | Object shapes and inline caches |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
+| `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Library functions compiled at their first call |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
@@ -55,9 +57,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings and never
-  freed, and they are usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
-  first, so each constant equals its id. Use `vm.intern_str("x")` for others.
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings,
+  usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
+  first, so each constant equals its id. Use `vm.intern_str("x")` for other names that Blood code knows: those are never freed. Atoms made with
+  `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
 - `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
@@ -112,11 +115,30 @@ read makes the text, its first line included, so a name or message set in betwee
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
 
+### The end of the stack
+
+No input may crash the process, however deeply it nests: it ends in a `RangeError` that can be caught
+(`src/stack.blood`). The limit is an address, not a count, since a level of the parser and one of `JSON.stringify`
+take very different amounts:
+
+- At the start, `Vm.limit_stack` raises the soft limit of the process and sets `vm.stack_floor`. Whatever recurses on
+  the native stack asks for `needs { Stack }` (part of `Io`) and calls `vm.stack_check()?` first. The parser, the
+  compiler and patterns of regular expressions have no `vm`: they get the floor as a number and fail with `TOO_DEEP`,
+  which `throw_syntax` turns into a `RangeError`.
+- Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
+  limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
+  `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
+- The SQL engine has errors of its own for this. `Conn.room` says for how many levels of nesting there is stack, at most 8 KB each; the parser counts
+  against it (`Parser.nested`), and so does what makes one expression of views over views (`Gen.shallow`). A statement is not compiled with little stack left.
+- `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
+  after adding one that recurses; `tests/smoke/deep.js` and `deep_sql.js` try the depths.
+
 ## Interpreter
 
 - Stack VM. Calling convention: `[callee, this, arg0..argN]` on `vm.stack`. Frame locals sit
   above the args. JS-to-JS calls push a `Frame` and do not recurse natively. Natives and
-  `vm.call()` re-enter `run()` (the depth limit is 400 nested native levels).
+  `vm.call()` re-enter `run()`. How deep both may go: see "The end of the stack".
 - Try/catch uses a handler stack (`TryStart`/`TryEnd`). `run()` catches `Throw` from `exec`,
   unwinds to the nearest handler and resumes.
 - `finally` compiles to completion records `[value, kind]` with per-site dispatch.
@@ -164,6 +186,42 @@ global lexicals, jobs, templates, generator saves and `vm.handles`. **A native t
 fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
 handles after the native returns.
 
+### The limit of the heap
+
+`--max-old-space-size`, `resourceLimits` of a worker, or half of the memory that is available (at most 4144 MiB; what the control
+group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
+and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
+`ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+
+- **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of more
+  than `BIG_LIST` elements, tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
+  kind of storage that a program can make large without making objects must do the same, or the machine runs out of memory first.
+- There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
+- `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
+  notes into performance entries, `v8.GCProfiler` and trace events.
+
+### Code and names
+
+Most collections free objects and strings only. When much has been compiled (8 MB, or half of what there is) or many names and symbols are new (20,000,
+or half), the next one is *tidy* (`tidy.blood`): it also frees compiled code with all that belongs to it (functions, inline caches, side tables,
+positions, source), atoms, symbols, programs of RegExps and records of modules.
+
+- Code goes by whole scripts. A script lives while there is a closure, frame, suspended generator, unread stack trace, `vm.Script` or module of it, or a
+  living script that it compiled. While a debugger, profile or coverage is on, code stays, because they know it by number.
+- Nothing moves. Free places are used again (`tidy.spare`), so **numbers of scripts, functions, atoms, symbols, inline caches and programs come back with
+  another meaning.** A table that has such numbers must keep what they stand for alive, or forget the dead ones in the sweep.
+  Machine code that contains the number of another function notes it in `vm.jit.known`; when one of those dies, all machine code is dropped.
+- Add scripts and symbols with `add_script` and `add_sym`, never with `push`, or places are not used again.
+- Blood code may keep an atom, symbol or function in a local variable while it runs JavaScript: a tidy collection takes everything on the native stack
+  for such numbers. **What is in a `Vec` is not seen.** Lists from `own_property_keys` are put on `vm.handles` for that reason; other lists that live
+  across a call into JavaScript have to go there too.
+
+What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
+an addon refers to one, even weakly: it could see that.
+
+`BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+then shows soon: run the test suites with it after changes here.
+
 ## Generators, async functions and promises
 
 `generator.blood` and `b_promise.blood`. A generator, async function or async generator body runs
@@ -187,7 +245,8 @@ Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drain
 call `vm.ta_view(o)` / `vm.dv_view(v)` / `vm.buffer_info(v)` again after anything that can run JS:
 they recompute length and out-of-bounds state from the live buffer. The object model functions in
 vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled by `ta_get`,
-`ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain.
+`ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain. Buffers may be larger than 4 GB; indices from
+4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
 ## Modules
 
@@ -355,7 +414,10 @@ standard streams, errors, requests, the exit code. It dies with its parent.
   one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
 - **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and a thread costs a
-  process start. `terminate()` is SIGKILL.
+  process start.
+- **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
+  word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
+  its addons and exits. What it does outside of JavaScript, such as a call of an addon, is done first, as in Node.
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
@@ -654,6 +716,9 @@ string builtins, promise integration). `sys` ids 300 to 339.
   compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
   it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
   address from a program is always checked against the size of its memory first: nothing else would stop it.
+- **Loops that never end.** Calls look at the deadline, loops do so only in a module that was read while something could stop the program
+  (`WasmModule.stoppable`: a thread, the timeout of node:vm, a watchdog): each loop then starts with `WO_LOOP`, which counts turns.
+  A module read earlier has loops that a later timeout does not end, and those of other modules cost nothing.
 - **References** are 64-bit words, 0 for null, with a kind in the upper 16 bits. The garbage collector
   goes over the whole WebAssembly stack and takes every word with such bits for a reference. A number
   that looks like one only keeps an object longer: nothing is moved.
@@ -1011,7 +1076,8 @@ Properties, elements and units in blocks of less than 64 bytes come from Blood's
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
-a new kind of object needs nothing here, but a new reference in one of these four does.
+a new kind of object needs nothing here, but a new reference in one of these four does. Objects with more than 65536 properties and elements
+are followed in Blood too (`jit_mark_large`): the lists would need room for all of their elements at once.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
@@ -1036,7 +1102,24 @@ what is compiled and at the end which exits were taken most. `node tools/jitfuzz
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
+## Programs that hang
+
+- **`vm.deadline`** is the time at which the program has to look up (`timeout` of `node:vm`, alarms of the library, samples of a profile). Calls and
+  backward jumps look at it, and so do long matches of regular expressions and the queue of microtasks.
+- **`--process-timeout`** first asks the program itself (`lib/internal/process/timeout.js`), which can say where it is and what keeps it alive. When it does
+  not answer, because it is blocked in the system or in an addon, a native thread ends the process (`src/node_watchdog.blood`). That thread
+  must not touch the Vm; it knows one block of C memory.
+
+## Finding out where time and memory go
+
+- **`--prof`** (`lib/internal/profile_log.js`) writes the samples of the profiler as a log in V8's format while the program runs, and
+  `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
+- **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
+
 ## Testing
+
+- `tools/node_internals.mjs` lists the internal modules and bindings of Node that exist in bode as well. Tests that need others are not
+  counted; `tools/nodetest.mjs --internals` runs just those. Look through them now and then: some are about behaviour all the same.
 
 - `node tools/test262.mjs [dirs] [-v] [--failures] [--compare] [--save]` (Node 26). The runner
   prepends `assert.js`, `sta.js` and the includes, and runs sloppy and strict variants. Module

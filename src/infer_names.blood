@@ -1,0 +1,144 @@
+/// Names that stack traces, profiles and coverage show for functions without a `name`: "exports.run" for
+/// `exports.run = function() {}`, "assert.throws.message" for the callback in `assert.throws(() => {}, { message: x })`.
+///
+/// This follows V8's FuncNameInferrer step by step, odd results included, as programs and tests compare traces. While
+/// parsing, names that are read are put on a stack that goes back to its old height at the end of each expression.
+/// Functions wait until an assignment, an initializer or a property is complete, and are then called what lies on the
+/// stack; a function that is the last argument of a call, or is called itself, is not. V8 parses most functions only when
+/// they are first called, so each starts with an empty stack. Only one that is likely to be called at once,
+/// `(function() {})()`, is parsed along with what is around it.
+namespace bode
+
+/// The name of a property.
+priv const NK_LITERAL: u64 = 0
+priv const NK_VARIABLE: u64 = 1
+/// The function around, if it looks like a constructor.
+priv const NK_ENCLOSING: u64 = 2
+/// Without its `#`.
+priv const NK_PRIVATE: u64 = 3
+priv const NK_COMPUTED: u64 = 4
+/// Added to the number of a class among the functions that wait.
+priv const WAITING_CLASS: u32 = 0x80000000
+
+pub struct NameStack {
+    /// Id of the text, and kind.
+    names: Vec<u64> = []
+    waiting: Vec<u32> = []
+    /// Expressions around that keep names; outside of them there is nothing to name.
+    depth: u32 = 0
+    /// The function at this position is likely to be called at once.
+    eager_at: u32 = 4294967295
+    /// The function or class at this position gets this name.
+    named_at: u32 = 4294967295
+    named: u32 = 4294967295
+}
+
+@inline
+pub fn Parser.names_open(mut p: Parser) -> u64 { p.fni.depth += 1; p.fni.names.len() }
+@inline
+pub fn Parser.names_close(mut p: Parser, mark: u64) { p.fni.depth -= 1; p.fni.names.truncate(mark) }
+
+@inline
+priv fn Parser.see(mut p: Parser, id: u32, kind: u64) {
+    if p.fni.depth > 0 && id != KW_PROTOTYPE { p.fni.names.push(id.to_u64() | (kind << 32)) }
+}
+@inline
+pub fn Parser.see_property(mut p: Parser, id: u32) { p.see(id, NK_LITERAL) }
+@inline
+pub fn Parser.see_variable(mut p: Parser, id: u32) { p.see(id, NK_VARIABLE) }
+@inline
+pub fn Parser.see_private(mut p: Parser, id: u32) { p.see(id, NK_PRIVATE) }
+
+/// What is between brackets in a member expression.
+pub fn Parser.see_index(mut p: Parser, n: u32) {
+    if p.node(n) is .Str(id) { if !is_index_text(p.l.pool.items[id.to_u64()].view_of()) { p.see_property(id); return } }
+    p.see(KW_EMPTY, NK_COMPUTED)
+}
+/// The key of a property.
+pub fn Parser.see_key(mut p: Parser, key: u32) {
+    match p.node(key) {
+        .Ident(id) => p.see_property(id),
+        .Str(id) => p.see_property(id),
+        .BigInt(id) => p.see_property(id),
+        .PrivateName(id) => p.see_private(id),
+        .Num(x) => { let id = p.l.pool.intern(number_to_units(x)); p.see_property(id) },
+        _ => {},
+    }
+}
+priv fn is_index_text(t: [u16]) -> bool {
+    if t.len() == 0 || t.len() > 10 || t.len() > 1 && t[0] == 48 { return false }
+    let n: u64 = 0
+    for c in t { if c < 48 || c > 57 { return false }; n = n * 10 + (c - 48).to_u64() }
+    n < 4294967295
+}
+
+pub fn Parser.name_later(mut p: Parser, fi: u32) { if p.fni.depth > 0 { p.fni.waiting.push(fi) } }
+pub fn Parser.name_class_later(mut p: Parser, ci: u32) { if p.fni.depth > 0 { p.fni.waiting.push(ci | WAITING_CLASS) } }
+/// The last function is an argument, or was called where it stands.
+@inline
+pub fn Parser.name_not(mut p: Parser) { if p.fni.waiting.len() > 0 { p.fni.waiting.truncate(p.fni.waiting.len() - 1) } }
+
+/// The end of `... = value`, for an operator that names functions.
+pub fn Parser.names_assigned(mut p: Parser, value: u32) {
+    if p.fni.waiting.len() == 0 { return }
+    let v = p.unparen(value)
+    if v != NONE && (p.node(v) is .Call { .. } || p.node(v) is .New { .. }) { p.name_not() } else { p.names_done() }
+}
+
+/// Names what waits.
+@inline
+pub fn Parser.names_done(mut p: Parser) { if p.fni.waiting.len() > 0 { p.name_waiting() } }
+
+@inline(never)
+priv fn Parser.name_waiting(mut p: Parser) {
+    let name: u32 = NONE
+    for x in p.fni.waiting.clone() {
+        let i = (x & ~WAITING_CLASS).to_u64()
+        let is_class = x & WAITING_CLASS != 0
+        // one that got a name from the language does not need another
+        if (if is_class { p.classes[i].name } else { p.funcs[i].name }) != NONE { continue }
+        if name == NONE { name = p.stacked_name() }
+        if is_class { p.classes[i].inferred = name } else { p.funcs[i].inferred = name }
+    }
+    p.fni.waiting.clear()
+}
+priv fn Parser.stacked_name(mut p: Parser) -> u32 {
+    let out: Vec<u16> = []
+    let n = p.fni.names.len()
+    for i in 0..n {
+        let kind = p.fni.names[i] >> 32
+        // of variables in a row only the last
+        if kind == NK_VARIABLE && i + 1 < n && p.fni.names[i + 1] >> 32 == NK_VARIABLE { continue }
+        if out.len() > 0 { out.push(46) }
+        if kind == NK_COMPUTED { out.append_copy(utf16_of("<computed>")); continue }
+        if kind == NK_PRIVATE { out.push(35) }
+        out.append_copy(p.l.pool.items[p.fni.names[i] & 0xFFFFFFFF])
+    }
+    p.l.pool.intern(move out)
+}
+
+/// Says that the function or class starting at the next token, if there is one, is called `id`.
+@inline
+pub fn Parser.expect_name(mut p: Parser, id: u32) { p.fni.named_at = p.tok.start; p.fni.named = id }
+@inline
+pub fn Parser.expect_name_of(mut p: Parser, target: u32) { if p.node(target) is .Ident(id) { p.expect_name(id) } }
+/// The name a function or class from `start` on is known to get.
+pub fn Parser.expected_name(p: Parser, start: u32) -> u32 { if p.fni.named_at == start { p.fni.named } else { NONE } }
+
+/// To be called where a function starts, whose name is `name` if there is one; what this gives has to go to `names_leave`.
+pub fn Parser.names_enter(mut p: Parser, name: u32, start: u32) -> NameStack {
+    if p.fni.eager_at == start { return NameStack { depth: NONE } }
+    let id = if name != NONE { name } else { p.expected_name(start) }
+    let outer = std.mem.replace(mut p.fni, NameStack {})
+    if id != NONE {
+        let t = p.l.pool.items[id.to_u64()].view_of()
+        if t.len() > 0 && is_capital(t[0]) { p.fni.names.push(id.to_u64() | (NK_ENCLOSING << 32)) }
+    }
+    outer
+}
+pub fn Parser.names_leave(mut p: Parser, move outer: NameStack) { if outer.depth != NONE { p.fni = outer } }
+
+/// Capital letters of the alphabets that have them, as far as names of constructors are likely to start with one.
+priv fn is_capital(c: u16) -> bool {
+    c >= 65 && c <= 90 || c >= 0xC0 && c <= 0xDE && c != 0xD7 || c >= 0x100 && c < 0x137 && c & 1 == 0 || c >= 0x391 && c <= 0x3A9 || c >= 0x400 && c <= 0x42F
+}

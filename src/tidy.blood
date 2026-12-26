@@ -1,0 +1,595 @@
+/// Collecting compiled code, names and symbols.
+///
+/// Most collections (gc.blood) only free objects and strings. When much was compiled or many names were made since the
+/// last time, a collection is also `tidy`: it finds out which scripts something can still run, and which atoms and
+/// symbols something still refers to, and frees the rest.
+///
+/// Code goes by whole scripts. One is alive while there is a closure of one of its functions, a frame (also of a
+/// suspended generator), a stack trace not yet put into words, a module, or a script that it compiled. What a script
+/// had in the tables of the Vm (functions, instructions, inline caches, sites) becomes free places there. Nothing moves:
+/// frames, closures and instructions refer to these tables by number.
+///
+/// Whoever keeps a table by number of a script, function, atom, symbol, inline cache or program of a RegExp must forget
+/// the dead ones here, because the numbers are used again. Shapes may keep them: two atoms that have the same number one
+/// after the other are never both in use, and a shape only says at which places an object has its keys.
+///
+/// Blood code can hold an atom or a symbol while it calls JavaScript, as it always could: what lies on the native stack
+/// is taken for numbers of things in use (`pin_stack`). A list of keys on the heap has to be on `vm.handles`, where
+/// `own_property_keys` puts it.
+namespace bode
+
+/// Free places in a row.
+@derive(Copy, bind.Pack)
+pub struct Gap { at: u32, len: u32 }
+
+/// Free places in the tables.
+@derive(bind.Pack)
+pub struct Spare {
+    /// How many scripts there were in all.
+    serial: u64 = 0
+    scripts: Vec<u32> = []
+    protos: Vec<Gap> = []
+    code: Vec<Gap> = []
+    ics: Vec<u32> = []
+    syms: Vec<u32> = []
+    progs: Vec<u32> = []
+    sites: Vec<u32> = []
+    decls: Vec<u32> = []
+    templates: Vec<u32> = []
+    arg_maps: Vec<u32> = []
+    modules: Vec<u32> = []
+    cells: Vec<Gap> = []
+    /// What fused instructions in code put into gaps replaced: `vm.fused` is in the order of places.
+    fused: Map<u32, Op> = Map.new()
+}
+
+pub struct Tidy {
+    /// The running collection looks for code and names, too.
+    on: bool = false
+    /// The next one has to.
+    wanted: bool = false
+    /// Bytes of code (about) and number of names and symbols: made since the last time, and there then.
+    code_new: u64 = 0
+    code_live: u64 = 0
+    names_new: u64 = 0
+    names_live: u64 = 0
+    /// While `on`: the scripts found alive, and the programs of RegExps.
+    scripts: Vec<bool> = []
+    progs: Vec<bool> = []
+    /// A module was freed since the last time.
+    lost_module: bool = false
+    /// The running collection is for a snapshot: what lies on the native stack does not count, as it has addresses among it that differ from
+    /// run to run. Only code that goes on living has called it, and its names stay anyway.
+    settles: bool = false
+    /// For tests, BODE_GC: every collection is tidy; and how many allocations there are between two, or 0.
+    always: bool = false
+    mixed: bool = false
+    pace: u64 = 0
+    spare: Spare = Spare {}
+}
+
+/// So much has to be new before it is worth looking.
+priv const CODE_LEAST: u64 = 0x800000
+priv const NAMES_LEAST: u64 = 20000
+
+/// The script of a function that was freed.
+pub const NO_SCRIPT: u32 = 4294967295
+
+/// BODE_GC=always: looks for dead code and names in every collection, `mixed`: in every second one. A number is how many allocations there are between
+/// two. For tests: they make what is freed too early show soon.
+pub fn Vm.tidy_options(mut vm: Vm) needs { Io } {
+    let .Some(v) = std.sys.Env.var("BODE_GC") else { return }
+    for w in v.split(",") {
+        if w == "always" { vm.tidy.always = true } else if w == "mixed" { vm.tidy.mixed = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.gc_threshold = vm.tidy.pace }
+    }
+}
+
+/// Debuggers, profiles and coverage know functions and scripts by number for as long as they like.
+priv fn Vm.numbers_are_known(vm: Vm) -> bool {
+    vm.dbg.on || vm.dbg.enters || vm.prof.cpu || vm.prof.nodes.len() > 0 || vm.node.coverage.on || vm.node.coverage.slots.len() > 0
+}
+
+/// Whether this collection is to be a tidy one.
+pub fn Vm.tidy_due(vm: Vm) -> bool {
+    if vm.numbers_are_known() { return false }
+    vm.tidy.wanted || vm.tidy.always || vm.tidy.code_new > std.num.max(CODE_LEAST, vm.tidy.code_live / 2)
+        || vm.tidy.names_new > std.num.max(NAMES_LEAST, vm.tidy.names_live / 2)
+}
+
+/// Whether a tidy collection could free something that others cannot.
+pub fn Vm.tidy_helps(vm: Vm) -> bool { !vm.numbers_are_known() && (vm.tidy.code_new > 0 || vm.tidy.names_new > 0) }
+
+/// Counts compiled code, so that it brings the next collection nearer.
+priv fn Vm.count_code(mut vm: Vm, bytes: u64) {
+    vm.tidy.code_new += bytes
+    vm.allocs += bytes / 64
+}
+
+// ---------------------------------------------------------------- free places
+
+/// Takes `n` places in a row, or gives NONE.
+priv fn take_gap(mut gaps: Vec<Gap>, n: u32) -> u32 {
+    let tries: u64 = 0
+    let i = gaps.len()
+    while i > 0 && tries < 64 {
+        i -= 1
+        tries += 1
+        let g = gaps[i]
+        if g.len < n { continue }
+        if g.len == n { gaps.swap(i, gaps.len() - 1); gaps.truncate(gaps.len() - 1) } else { gaps[i] = Gap { at: g.at + n, len: g.len - n } }
+        return g.at
+    }
+    NONE
+}
+
+/// Puts gaps in order and joins neighbours. One that reaches to the end `len` of the table is left out: its place is the new end.
+priv fn join_gaps(mut gaps: Vec<Gap>, len: u64) -> u64 {
+    gaps.sort_unstable_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<Gap> = []
+    for g in gaps {
+        if g.len == 0 { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].at + out[n - 1].len == g.at { out[n - 1] = Gap { at: out[n - 1].at, len: out[n - 1].len + g.len } } else { out.push(g) }
+    }
+    let end = len
+    let n = out.len()
+    if n > 0 && (out[n - 1].at + out[n - 1].len).to_u64() == len {
+        end = out[n - 1].at.to_u64()
+        out.truncate(n - 1)
+    }
+    gaps = move out
+    end
+}
+
+/// Keeps a script and returns its number.
+pub fn Vm.add_script(mut vm: Vm, move s: Script) -> u32 {
+    if !s.library { vm.count_code(s.src.len() + 500) }
+    vm.tidy.spare.serial += 1
+    s.serial = vm.tidy.spare.serial
+    // a debugger is told of scripts in the order of their numbers
+    if !vm.dbg.on && !vm.dbg.enters {
+        if vm.tidy.spare.scripts.try_pop() is .Some(i) { vm.scripts[i.to_u64()] = s; return i }
+    }
+    vm.scripts.push(s)
+    (vm.scripts.len() - 1).to_u32()
+}
+
+/// Takes back a script that nothing was compiled from.
+pub fn Vm.drop_script(mut vm: Vm, i: u32) {
+    vm.scripts[i.to_u64()] = dead_script()
+    let _ = vm.mods.referrers.remove(i)
+    vm.tidy.spare.scripts.push(i)
+}
+
+priv fn dead_script() -> Script { Script { src: [], name: "", dead: true } }
+
+pub fn Vm.add_sym(mut vm: Vm, move s: Sym) -> u32 {
+    vm.tidy.names_new += 1
+    vm.allocs += 1
+    if vm.tidy.spare.syms.try_pop() is .Some(i) { vm.syms[i.to_u64()] = s; return i }
+    vm.syms.push(s)
+    (vm.syms.len() - 1).to_u32()
+}
+
+/// Places for the import cells of a module, all in a row.
+pub fn Vm.add_cells(mut vm: Vm, n: u32) -> u32 {
+    if n > 0 {
+        let at = take_gap(mut vm.tidy.spare.cells, n)
+        if at != NONE { return at }
+    }
+    let at = vm.mods.cells.len().to_u32()
+    for _ in 0..n { vm.mods.cells.push(ImportCell { env: NONE, slot: 0 }) }
+    at
+}
+
+pub fn Vm.free_cells(mut vm: Vm, at: u32, n: u32) {
+    for i in at..at + n { vm.mods.cells[i.to_u64()] = ImportCell { env: NONE, slot: 0 } }
+    if n > 0 { vm.tidy.spare.cells.push(Gap { at, len: n }) }
+}
+
+/// Where the tables of a compiled script (LangTables) were put.
+priv struct LangPlaces { any: bool, from: LangTables, sites: Vec<u32>, decls: Vec<u32>, templates: Vec<u32>, arg_maps: Vec<u32> }
+
+priv fn Vm.place_lang_tables(mut vm: Vm, move t: LangTables) -> LangPlaces {
+    let from = LangTables { site_base: t.site_base, decl_base: t.decl_base, template_base: t.template_base, arg_map_base: t.arg_map_base }
+    let LangTables { sites, decls, templates, arg_maps, .. } = move t
+    let p = LangPlaces { any: false, from, sites: [], decls: [], templates: [], arg_maps: [] }
+    for x in move sites {
+        if vm.tidy.spare.sites.try_pop() is .Some(i) { vm.lang.sites[i.to_u64()] = x; p.sites.push(i) } else { p.sites.push(vm.lang.sites.len().to_u32()); vm.lang.sites.push(x) }
+    }
+    for x in move decls {
+        if vm.tidy.spare.decls.try_pop() is .Some(i) { vm.lang.decls[i.to_u64()] = x; p.decls.push(i) } else { p.decls.push(vm.lang.decls.len().to_u32()); vm.lang.decls.push(x) }
+    }
+    for x in move templates {
+        if vm.tidy.spare.templates.try_pop() is .Some(i) { vm.lang.templates[i.to_u64()] = x; p.templates.push(i) } else { p.templates.push(vm.lang.templates.len().to_u32()); vm.lang.templates.push(x) }
+    }
+    for x in move arg_maps {
+        if vm.tidy.spare.arg_maps.try_pop() is .Some(i) { vm.lang.arg_maps[i.to_u64()] = x; p.arg_maps.push(i) } else { p.arg_maps.push(vm.lang.arg_maps.len().to_u32()); vm.lang.arg_maps.push(x) }
+    }
+    p.any = p.sites.len() + p.decls.len() + p.templates.len() + p.arg_maps.len() > 0
+    p
+}
+
+/// `op` for functions that are `by` places further on than the compiler thought, and side tables at `l`.
+priv fn moved_op(op: Op, by: u32, l: LangPlaces) -> Op {
+    match op {
+        .MakeClosure(p) => .MakeClosure(p.wrapping_add(by)),
+        .MakeClass { proto, has_super } => .MakeClass { proto: proto.wrapping_add(by), has_super },
+        .DirectEval { argc, site } => .DirectEval { argc, site: l.sites[(site - l.from.site_base).to_u64()] },
+        .DirectEvalSpread(site) => .DirectEvalSpread(l.sites[(site - l.from.site_base).to_u64()]),
+        .GlobalCheck(i) => .GlobalCheck(l.decls[(i - l.from.decl_base).to_u64()]),
+        .GlobalVars(i) => .GlobalVars(l.decls[(i - l.from.decl_base).to_u64()]),
+        .TemplateObject(i) => .TemplateObject(l.templates[(i - l.from.template_base).to_u64()]),
+        .LoadMappedArguments(i) => .LoadMappedArguments(l.arg_maps[(i - l.from.arg_map_base).to_u64()]),
+        other => other,
+    }
+}
+
+/// Moves what was compiled since `proto_base` was set into the VM, and `proto_base` to where it is there.
+pub fn Vm.add_compiled(mut vm: Vm, mut c: Compiler) {
+    let protos = std.mem.take(mut c.protos)
+    let count = protos.len().to_u32()
+    let from = c.proto_base
+    // (coverage has noted functions by number)
+    let to = if c.marks.on || count == 0 { NONE } else { take_gap(mut vm.tidy.spare.protos, count) }
+    let at_end = to == NONE
+    if at_end { to = vm.protos.len().to_u32() }
+    let by = to.wrapping_sub(from)
+    let places = vm.place_lang_tables(std.mem.replace(mut c.lang, LangTables {}))
+    let bytes: u64 = count.to_u64() * 400
+    let i = to.to_u64()
+    for p in move protos {
+        if p.outer != NONE && p.outer >= from && p.outer - from < count { p.outer = p.outer.wrapping_add(by) }
+        if p.code_at != NOT_COMPILED {
+            let code = std.mem.take(mut p.code)
+            if by != 0 || places.any { for k in 0..code.len() { code[k] = moved_op(code[k], by, places) } }
+            bytes += code.len() * 20
+            p.args_in_place = args_in_place(code)
+            p.code_at = vm.add_code(code)
+        }
+        if at_end { vm.protos.push(p) } else { vm.protos[i] = p }
+        i += 1
+    }
+    c.shift_deferred(from, count, by)
+    c.proto_base = to
+    if !vm.scripts[c.script.to_u64()].library { vm.count_code(bytes) }
+    vm.keep_marks(std.mem.replace(mut c.marks, CoverageMarks {}))
+}
+
+/// A place in `vm.code` for a function of `n` instructions, or NONE.
+pub fn Vm.code_gap(mut vm: Vm, n: u64) -> u32 { if n == 0 { NONE } else { take_gap(mut vm.tidy.spare.code, n.to_u32()) } }
+
+// ---------------------------------------------------------------- marking
+
+/// Prepares a tidy collection: scripts that live whether something refers to them or not.
+pub fn Vm.tidy_begin(mut vm: Vm) needs { Io } {
+    vm.tidy.scripts = Vec.filled(vm.scripts.len(), false)
+    vm.tidy.progs = Vec.filled(vm.rx.progs.len(), false)
+    for i in 0..vm.scripts.len() { if vm.scripts[i].lazy { vm.tidy.scripts[i] = true } }
+    for i in 0..vm.frames.len() { vm.keep_proto(vm.frames[i].proto) }
+    for p in vm.node.wrappers.values() { vm.keep_proto(p) }
+    if vm.dbg.syntax != NONE { vm.keep_script(vm.dbg.syntax_script) }
+    let thrown = vm.node.thrown.clone()
+    vm.keep_sites(thrown.view_of())
+    for i in 0..vm.syms.len() { vm.syms[i].mark = false }
+    if !vm.tidy.settles { vm.pin_stack() }
+}
+
+/// The script, and the one whose code compiled it, live on.
+priv fn Vm.keep_script(mut vm: Vm, s: u32) {
+    let at = s
+    while at.to_u64() < vm.tidy.scripts.len() && !vm.tidy.scripts[at.to_u64()] {
+        vm.tidy.scripts[at.to_u64()] = true
+        let from = vm.scripts[at.to_u64()].origin_proto
+        if from.to_u64() >= vm.protos.len() { return }
+        at = vm.protos[from.to_u64()].script
+    }
+}
+
+pub fn Vm.keep_proto(mut vm: Vm, p: u32) {
+    if p.to_u64() < vm.protos.len() { vm.keep_script(vm.protos[p.to_u64()].script) }
+}
+
+/// The functions named in a raw stack trace (`raw_sites`), which starts after one other value.
+priv fn Vm.keep_sites(mut vm: Vm, raw: [Value]) {
+    let i: u64 = 1
+    while i + RAW <= raw.len() {
+        if raw[i + 2] is .Num(p) && raw[i + 4] is .Num(flags) { if flags.to_u32() & (RF_NATIVE | RF_COMBINATOR | RF_WASM) == 0 { vm.keep_proto(p.to_u32()) } }
+        i += RAW
+    }
+}
+
+/// What object `o`, just marked, says about code.
+@inline(never)
+pub fn Vm.tidy_look(mut vm: Vm, o: u64) {
+    match vm.objs[o].kind {
+        .Closure { proto, .. } => vm.keep_proto(proto),
+        .Generator { slot, .. } => vm.keep_proto(vm.gens.data[slot.to_u64()].frame.proto),
+        .RegExp { prog, .. } => { if prog.to_u64() < vm.tidy.progs.len() { vm.tidy.progs[prog.to_u64()] = true } },
+        .External { ptr, b, env: V8_DATA, .. } => { if b == VD_SCRIPT || b == VD_UNBOUND_SCRIPT { vm.keep_proto(ptr.to_u32()) } },
+        .Array { .. } => { if vm.objs[o].proto is .Undef { let raw = vm.objs[o].elems.clone(); vm.keep_sites(raw.view_of()) } },
+        _ => {},
+    }
+}
+
+/// What lives because of the scripts found so far; true if something is new.
+pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
+    let before = work.len()
+    vm.templates.for_each { key, o => {
+        if !vm.objs[o.to_u64()].mark {
+            let s = vm.lang.templates[key & 0xFFFFFFFF].script
+            if s.to_u64() < vm.tidy.scripts.len() && vm.tidy.scripts[s.to_u64()] && vm.realms[key >> 32].live { work.push(.Obj(o)) }
+        }
+    } }
+    if vm.mods.callbacks.len() > 0 {
+        vm.mods.referrers.for_each { s, key => {
+            if vm.tidy.scripts[s.to_u64()] { if vm.mods.callbacks.lookup(key) is .Some(o) { if !vm.objs[o.to_u64()].mark { work.push(.Obj(o)) } } }
+        } }
+        for r in vm.realms {
+            if r.live && !r.free { if vm.mods.callbacks.lookup(r.referrer) is .Some(o) { if !vm.objs[o.to_u64()].mark { work.push(.Obj(o)) } } }
+        }
+    }
+    work.len() > before
+}
+
+/// Takes the native stack and the registers for numbers of atoms, strings, symbols and functions: Blood code that is
+/// running may hold them. A number that only looks like one keeps something a while longer.
+@inline(never)
+priv fn Vm.pin_stack(mut vm: Vm) needs { Io } {
+    // (a ucontext_t; registers that callers rely on are in it or below on the stack)
+    let context: Vec<u64> = Vec.filled(1024, 0u64)
+    let at = Native.words_at(mut context, 0, 0)
+    let _ = Native.getcontext(at)
+    for i in 0..1024u64 { vm.pin((context[i] & 0xFFFFFFFF).to_u32()); vm.pin((context[i] >> 32).to_u32()) }
+    let p = stack_here() & 0xFFFFFFFFFFFFFFF8
+    while p < vm.stack_top {
+        let w = peek64(p)
+        if w != 0 { vm.pin((w & 0xFFFFFFFF).to_u32()); vm.pin((w >> 32).to_u32()) }
+        p += 8
+    }
+}
+
+@inline
+priv fn Vm.pin(mut vm: Vm, v: u32) {
+    let i = v.to_u64()
+    if i < vm.strs.len() { if !vm.strs[i].free { vm.strs[i].mark = true } }
+    if i < vm.syms.len() { vm.syms[i].mark = true }
+    if i < vm.protos.len() { vm.keep_script(vm.protos[i].script) }
+    if i < vm.tidy.progs.len() { vm.tidy.progs[i] = true }
+}
+
+/// Atoms of private names are marked by the highest bit (`priv_binding`).
+@inline
+priv fn Vm.mark_name(mut vm: Vm, a: u32) {
+    if a == NONE { return }
+    let i = (a & 0x7FFFFFFF).to_u64()
+    if i < vm.strs.len() { vm.strs[i].mark = true }
+}
+
+priv fn Vm.mark_names(mut vm: Vm, list: Vec<u32>) { for a in list { vm.mark_name(a) } }
+
+/// The names in an instruction.
+priv fn Vm.mark_op(mut vm: Vm, op: Op) {
+    match op {
+        .Str(a) | .BigInt(a) | .GetGlobal(a) | .GetGlobalTypeof(a) | .SetGlobal(a) | .InitGlobalLex(a) | .DeclareGlobalFunc(a) | .GetProp(a) | .GetPropKeep(a) | .SetProp(a)
+            | .DeleteProp(a) | .DefineProp(a) | .ThrowRef(a) | .ThrowConst(a) | .ThrowTypeMsg(a) | .DeclareEvalFunc(a) | .AnnexBSetGlobal(a) | .DeleteGlobalName(a) | .GlobalProbe(a)
+            | .SetGlobalProbed(a) | .GetPropSeen(a) | .GetPropKeepSeen(a) | .SetPropSeen(a) | .DefinePropSeen(a) | .GetGlobalSeen(a) => vm.mark_name(a),
+        .GetLocalChecked { name, .. } | .SetLocalChecked { name, .. } => vm.mark_name(name),
+        .GetEnvChecked { name, .. } | .SetEnvChecked { name, .. } => vm.mark_name(name),
+        .DynProbe { name, .. } | .EvalVarDecl { name, .. } | .EvalVarPut { name, .. } => vm.mark_name(name),
+        .DynGet { name, .. } | .DynCallee { name, .. } | .DynSet { name, .. } | .DynDelete { name, .. } => vm.mark_name(name),
+        .GetImport { name, .. } => vm.mark_name(name),
+        .GetPropIc { atom, .. } | .GetLengthIc { atom, .. } | .GetPropKeepIc { atom, .. } | .GetMethodIc { atom, .. } | .SetPropIc { atom, .. } | .DefinePropIc { atom, .. }
+            | .GetGlobalIc { atom, .. } => vm.mark_name(atom),
+        .Regex { body, flags } => { vm.mark_name(body); vm.mark_name(flags) },
+        .NewPrivateName(name, class) => { vm.mark_name(name); if class != NONE { vm.mark_name(class / 2) } },
+        _ => {},
+    }
+}
+
+priv fn Vm.mark_bindings(mut vm: Vm, list: Vec<Binding>) { for b in list { vm.mark_name(b.name) } }
+
+/// Marks the names that living code and tables of the engine refer to. Objects are marked by now.
+pub fn Vm.tidy_names(mut vm: Vm) {
+    for p in 0..vm.protos.len() {
+        let s = vm.protos[p].script
+        if s == NO_SCRIPT || !vm.tidy.scripts[s.to_u64()] { continue }
+        vm.mark_name(vm.protos[p].name)
+        vm.mark_name(vm.protos[p].inferred)
+        for i in 0..vm.protos[p].scope_vars.len() { vm.mark_name(vm.protos[p].scope_vars[i].name) }
+        if vm.protos[p].code_at == NOT_COMPILED { continue }
+        let at = vm.protos[p].code_at.to_u64()
+        for i in at..at + vm.protos[p].pos.len() { vm.mark_op(vm.code[i]) }
+    }
+    // the originals of fused instructions, and side tables; names that only dead ones have go the next time
+    for i in 0..vm.fused.len() { vm.mark_op(vm.fused[i].op) }
+    for (_, op) in vm.joined.entries() { vm.mark_op(op) }
+    for (_, op) in vm.tidy.spare.fused.entries() { vm.mark_op(op) }
+    let lang = std.mem.replace(mut vm.lang, LangTables {})
+    for s in lang.sites { for c in s.scopes { vm.mark_bindings(c.bindings) } }
+    for d in lang.decls { vm.mark_names(d.lex); vm.mark_names(d.vars); vm.mark_names(d.funcs); vm.mark_names(d.annexb) }
+    for t in lang.templates { vm.mark_names(t.cooked); vm.mark_names(t.raw) }
+    vm.lang = move lang
+    vm.mark_names(vm.global_lex_names.keys())
+    for i in 0..vm.realms.len() { vm.mark_names(vm.realms[i].lex_names.keys()) }
+    for i in 0..vm.mods.recs.len() {
+        if !vm.mods.recs[i].traced { continue }
+        let code = vm.mods.recs[i].code
+        let names: Vec<u32> = []
+        for q in code.requests { names.push(q.spec); names.append_copy(q.attrs) }
+        for m in code.imports { names.push(m.name) }
+        for e in code.exports { names.push(e.exported); names.push(e.name) }
+        vm.mark_names(names)
+    }
+    vm.sq_mark_names()
+    for (key, prog) in vm.rx.cache.entries() { if vm.tidy.progs[prog.to_u64()] { vm.mark_name((key >> 8).to_u32()) } }
+    for i in 0..vm.syms.len() {
+        if !vm.syms[i].mark && !vm.syms[i].keep { continue }
+        if vm.syms[i].desc is .Str(s) { vm.strs[s.to_u64()].mark = true }
+        if vm.syms[i].owner != NONE { vm.mark_name(vm.syms[i].owner / 2) }
+    }
+}
+
+/// Whether a string or symbol is in use, for those who refer to one without keeping it. After marking.
+pub fn Vm.str_lives(vm: Vm, s: u32) -> bool { vm.strs[s.to_u64()].mark || (vm.strs[s.to_u64()].atom && (!vm.tidy.on || vm.strs[s.to_u64()].keep)) }
+pub fn Vm.sym_lives(vm: Vm, s: u32) -> bool { vm.syms[s.to_u64()].mark || vm.syms[s.to_u64()].keep || (vm.syms[s.to_u64()].registered != NONE && !vm.tidy.on) }
+
+/// Whether `v` comes from `Symbol.for`: such a symbol can be asked for again, so nobody may see it go, and even weak references keep it.
+pub fn Vm.is_registered(vm: Vm, v: Value) -> bool { if v is .Sym(s) { vm.syms[s.to_u64()].registered != NONE } else { false } }
+
+// ---------------------------------------------------------------- freeing
+
+/// Frees dead scripts with all that was compiled from them, symbols and programs of RegExps. Atoms go with the strings.
+pub fn Vm.tidy_sweep(mut vm: Vm) {
+    let freed: Vec<Gap> = []
+    let dead: Vec<u32> = []
+    let gone: Spare = Spare {}
+    for p in 0..vm.protos.len() {
+        let s = vm.protos[p].script
+        if s == NO_SCRIPT || vm.tidy.scripts[s.to_u64()] { continue }
+        if vm.protos[p].code_at != NOT_COMPILED {
+            let at = vm.protos[p].code_at
+            let n = vm.protos[p].pos.len().to_u32()
+            for i in at..at + n { vm.release_op(i, mut gone) }
+            if n > 0 { freed.push(Gap { at, len: n }) }
+        }
+        vm.protos[p] = placeholder_proto()
+        vm.protos[p].script = NO_SCRIPT
+        dead.push(p.to_u32())
+    }
+    for s in 0..vm.scripts.len() {
+        if vm.tidy.scripts[s] || vm.scripts[s].dead { continue }
+        vm.drop_script(s.to_u32())
+        let _ = vm.mods.by_script.remove(s.to_u32())
+    }
+    if dead.len() > 0 {
+        vm.jit_forget_protos(dead)
+        vm.free_code(move freed)
+        vm.free_tables(move gone)
+        let gaps: Vec<Gap> = []
+        for p in 0..vm.protos.len() { if vm.protos[p].script == NO_SCRIPT { gaps.push(Gap { at: p.to_u32(), len: 1 }) } }
+        let end = join_gaps(mut gaps, vm.protos.len())
+        vm.protos.truncate(end)
+        vm.tidy.spare.protos = move gaps
+    }
+    vm.mods.callbacks.retain { _, o => vm.objs[o.to_u64()].mark }
+    vm.sweep_progs()
+    vm.sweep_syms()
+    vm.sweep_modules()
+}
+
+/// Notes what the instruction at `at` of a dead function has in other tables.
+priv fn Vm.release_op(mut vm: Vm, at: u32, mut gone: Spare) {
+    match vm.code[at.to_u64()] {
+        .GetPropIc { ic, .. } | .GetLengthIc { ic, .. } | .GetPropKeepIc { ic, .. } | .GetMethodIc { ic, .. } | .SetPropIc { ic, .. } | .DefinePropIc { ic, .. } | .GetGlobalIc { ic, .. } => gone.ics.push(ic),
+        .LocalPropIc { .. } | .ThisPropIc(_) => { let _ = vm.joined.remove(at) },
+        .DirectEval { site, .. } | .DirectEvalSpread(site) => gone.sites.push(site),
+        .GlobalCheck(i) => gone.decls.push(i),
+        .TemplateObject(i) => gone.templates.push(i),
+        .LoadMappedArguments(i) => gone.arg_maps.push(i),
+        _ => {},
+    }
+    if vm.tidy.spare.fused.len() > 0 { let _ = vm.tidy.spare.fused.remove(at) }
+}
+
+priv fn sort_once(mut list: Vec<u32>) { list.sort_unstable(); list.dedup() }
+
+priv fn Vm.free_tables(mut vm: Vm, move gone: Spare) {
+    let Spare { ics, sites, decls, templates, arg_maps, .. } = move gone
+    sort_once(mut ics)
+    sort_once(mut sites)
+    sort_once(mut decls)
+    sort_once(mut templates)
+    sort_once(mut arg_maps)
+    for i in ics { vm.ics[i.to_u64()] = EMPTY_IC; vm.tidy.spare.ics.push(i) }
+    for i in sites { vm.lang.sites[i.to_u64()] = EvalSite { scopes: [], this_kind: 0, at_top: true, strict: false }; vm.tidy.spare.sites.push(i) }
+    for i in decls { vm.lang.decls[i.to_u64()] = GlobalDecls {}; vm.tidy.spare.decls.push(i) }
+    for i in arg_maps { vm.lang.arg_maps[i.to_u64()] = []; vm.tidy.spare.arg_maps.push(i) }
+    if templates.len() > 0 {
+        for i in templates { vm.lang.templates[i.to_u64()].script = NO_SCRIPT }
+        vm.templates.retain { key, _ => vm.lang.templates[key & 0xFFFFFFFF].script != NO_SCRIPT }
+        for i in templates { vm.lang.templates[i.to_u64()] = TemplateSite { cooked: [], raw: [] }; vm.tidy.spare.templates.push(i) }
+    }
+}
+
+/// Gives up places of `vm.code`.
+priv fn Vm.free_code(mut vm: Vm, move freed: Vec<Gap>) {
+    let _ = join_gaps(mut freed, 0)
+    if vm.fused.len() > 0 {
+        // both lists are in order
+        let kept: Vec<Fused> = Vec.with_capacity(vm.fused.len())
+        let g: u64 = 0
+        for f in vm.fused {
+            while g < freed.len() && freed[g].at + freed[g].len <= f.at { g += 1 }
+            if g == freed.len() || f.at < freed[g].at { kept.push(f) }
+        }
+        vm.fused = move kept
+    }
+    for g in vm.tidy.spare.code { freed.push(g) }
+    let end = join_gaps(mut freed, vm.code.len())
+    vm.code.truncate(end)
+    vm.tidy.spare.code = move freed
+}
+
+priv fn Vm.sweep_progs(mut vm: Vm) {
+    let kept: Map<u64, u32> = Map.new()
+    for (key, prog) in vm.rx.cache.entries() { if vm.tidy.progs[prog.to_u64()] { kept.insert(key, prog) } }
+    vm.rx.cache = move kept
+    vm.tidy.spare.progs.clear()
+    for i in 0..vm.rx.progs.len() {
+        if i < vm.tidy.progs.len() && vm.tidy.progs[i] { continue }
+        vm.rx.progs[i] = RxProg {}
+        vm.tidy.spare.progs.push(i.to_u32())
+    }
+}
+
+priv fn Vm.sweep_syms(mut vm: Vm) {
+    vm.tidy.spare.syms.clear()
+    for i in 0..vm.syms.len() {
+        if vm.syms[i].mark || vm.syms[i].keep { continue }
+        let name = vm.syms[i].registered
+        if name != NONE { let _ = vm.sym_registry.remove(name) }
+        vm.syms[i] = Sym { desc: .Undef, registered: NONE }
+        vm.tidy.spare.syms.push(i.to_u32())
+    }
+}
+
+/// Records of modules that were freed can be used again when no other one refers to them.
+priv fn Vm.sweep_modules(mut vm: Vm) {
+    if !vm.tidy.lost_module { return }
+    vm.tidy.lost_module = false
+    let known: Set<u32> = Set.new()
+    for m in vm.mods.recs {
+        if m.dead { continue }
+        if m.cycle_root != NONE { let _ = known.insert(m.cycle_root) }
+        for i in m.async_parents { let _ = known.insert(i) }
+        for i in m.loaded { let _ = known.insert(i) }
+    }
+    vm.mods.map.retain { _, i => !vm.mods.recs[i.to_u64()].dead }
+    vm.tidy.spare.modules.clear()
+    for i in 0..vm.mods.recs.len() {
+        if !vm.mods.recs[i].dead { continue }
+        if known.contains(i.to_u32()) { vm.tidy.lost_module = true } else { vm.tidy.spare.modules.push(i.to_u32()) }
+    }
+    let cells = std.mem.take(mut vm.tidy.spare.cells)
+    let end = join_gaps(mut cells, vm.mods.cells.len())
+    vm.mods.cells.truncate(end)
+    vm.tidy.spare.cells = move cells
+}
+
+/// Counts what is left, and ends the tidy part of the collection.
+pub fn Vm.tidy_end(mut vm: Vm) {
+    let bytes: u64 = 0
+    for p in vm.protos { if p.script != NO_SCRIPT { if !vm.scripts[p.script.to_u64()].library { bytes += 400 + p.pos.len() * 20 } } }
+    for s in vm.scripts { if !s.library && !s.dead { bytes += 500 + s.src.len() } }
+    vm.tidy.code_live = bytes
+    vm.tidy.code_new = 0
+    vm.tidy.names_live = vm.atoms.len() + vm.syms.len() - vm.tidy.spare.syms.len()
+    vm.tidy.names_new = 0
+    // a name that was an array index may be another one now
+    if vm.jit.places.len() > 0 { vm.jit_clear_places() }
+    vm.tidy.scripts = []
+    vm.tidy.progs = []
+    vm.tidy.wanted = false
+    vm.tidy.on = false
+}

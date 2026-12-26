@@ -138,8 +138,8 @@ pub fn RxTables.canon_set(t: RxTables, s: [u32], unicode: bool) -> Vec<u32> {
 // ---------------------------------------------------------------- front end
 
 /// Parses and compiles a pattern. `t` must be loaded.
-pub fn rx_compile(src: [u16], flags: u32, t: RxTables) -> RxProg fails { RxError } {
-    let p = RxParser.new(src, flags)
+pub fn rx_compile(src: [u16], flags: u32, t: RxTables, floor: u64) -> RxProg needs { Stack } fails { RxError } {
+    let p = RxParser.new(src, flags, floor)
     if (flags & RXF_V) != 0 && (flags & RXF_I) != 0 {
         p.fold_from = t.fold_from.clone()
         p.fold_to = t.fold_to.clone()
@@ -168,17 +168,17 @@ pub fn rx_compile(src: [u16], flags: u32, t: RxTables) -> RxProg fails { RxError
 }
 
 /// Early-error check for regex literals: returns an error message or "".
-pub fn rx_validate(src: [u16], flags: [u16]) -> str {
-    let r = try rx_validate_inner(src, flags)
+pub fn rx_validate(src: [u16], flags: [u16], floor: u64) -> str needs { Stack } {
+    let r = try rx_validate_inner(src, flags, floor)
     match r {
         .Ok(_) => "",
         .Err(e) => rx_message(e.msg, src, flags),
     }
 }
 
-priv fn rx_validate_inner(src: [u16], flags: [u16]) fails { RxError } {
+priv fn rx_validate_inner(src: [u16], flags: [u16], floor: u64) needs { Stack } fails { RxError } {
     let f = rx_parse_flags(flags)?
-    let p = RxParser.new(src, f)
+    let p = RxParser.new(src, f, floor)
     let _ = p.parse()?
 }
 
@@ -430,6 +430,22 @@ pub struct RxMatcher {
     caps: Vec<i64> = []
     regs: Vec<i64> = []
     stack: Vec<Bt> = []
+    /// Failed paths until the search pauses; 0 for never. A paused search goes on with the next call of `rx_search`:
+    /// `at` is the start being tried, and `pc` and `pos` are where in it, or `pc` is NONE for a start not tried yet.
+    fuel: u64 = 0
+    paused: bool = false
+    at: u64 = 0
+    pc: u64 = 0
+    pos: u64 = 0
+}
+
+/// Uses up fuel; whether none is left.
+@inline
+priv fn RxMatcher.burn(mut m: RxMatcher, n: u64) -> bool {
+    if m.fuel == 0 { return false }
+    if m.fuel > n { m.fuel -= n; return false }
+    m.fuel = 1
+    true
 }
 
 priv fn rx_is_word(c: u32, ext: bool) -> bool {
@@ -489,14 +505,23 @@ priv fn RxMatcher.set_reg(mut m: RxMatcher, r: u64, v: i64) {
 }
 
 /// Searches for a match starting at or after `start` (only at `start` when sticky).
-/// On success returns true and leaves the capture slots in `m.caps`.
+/// On success returns true and leaves the capture slots in `m.caps`. With `m.paused` the answer is still open.
 pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bool, mut m: RxMatcher) -> bool {
     let n = input.len()
-    // rx_run clears them
     let ncaps = (prog.ngroups.to_u64() + 1) * 2
     if m.caps.len() != ncaps { m.caps = Vec.filled(ncaps, -1i64) }
     if m.regs.len() != prog.nregs.to_u64() { m.regs = Vec.filled(prog.nregs.to_u64(), 0i64) }
     let s = start
+    if m.paused {
+        m.paused = false
+        s = m.at
+        if m.pc != NONE.to_u64() {
+            let (pc, pos) = (m.pc, m.pos)
+            if rx_run(prog, t, input, s, pc, pos, mut m) { return true }
+            if m.paused || sticky { return false }
+            s += if prog.unicode && s + 1 < n && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { 2 } else { 1 }
+        }
+    }
     while s <= n {
         if !sticky && prog.first != NONE {
             s = scan_unit(input, prog.first.to_u16(), s)
@@ -505,20 +530,22 @@ pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bo
             while s < n && !prog.starts[std.num.min(input[s], 128).to_u64()] { if sticky { return false }; s += 1 }
             if s >= n { return false }
         }
-        if rx_run(prog, t, input, s, mut m) { return true }
-        if sticky { return false }
+        for i in 0..m.caps.len() { m.caps[i] = -1 }
+        for i in 0..m.regs.len() { m.regs[i] = 0 }
+        m.stack.clear()
+        if rx_run(prog, t, input, s, 0, s, mut m) { return true }
+        if m.paused || sticky { return false }
         if prog.unicode && s + 1 < n && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { s += 2 } else { s += 1 }
+        if m.burn(1) { m.paused = true; m.at = s; m.pc = NONE.to_u64(); return false }
     }
     false
 }
 
-priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, mut m: RxMatcher) -> bool {
-    for i in 0..m.caps.len() { m.caps[i] = -1 }
-    for i in 0..m.regs.len() { m.regs[i] = 0 }
-    m.stack.clear()
+/// Tries the match at `start`, from instruction `from` at `here` on.
+priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, from: u64, here: u64, mut m: RxMatcher) -> bool {
     let n = input.len()
-    let pc: u64 = 0
-    let pos = start
+    let pc = from
+    let pos = here
     loop {
         let ins = prog.code[pc]
         let ok = true
@@ -633,6 +660,7 @@ priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, mut m: RxMat
                 if p2 != minpos {
                     m.stack.push(Bt { kind: BT_STAR, pc: pc.to_u32(), a: p2.to_i64(), b: minpos.to_i64() })
                 }
+                if cnt > 64 { let _ = m.burn(cnt >> 6) }
                 pos = p2
                 pc += 1
             } else {
@@ -690,6 +718,7 @@ priv fn rx_run(prog: RxProg, t: RxTables, input: [u16], start: u64, mut m: RxMat
             }
         }
         if !resumed { return false }
+        if m.burn(1) { m.paused = true; m.at = start; m.pc = pc; m.pos = pos; return false }
     }
 }
 

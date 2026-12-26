@@ -1,0 +1,104 @@
+/// --process-timeout when the program does not answer: a thread that ends the process.
+///
+/// The main thread handles the timeout itself if it can (lib/internal/process/timeout.js). This thread waits beside it, and
+/// acts when the main one is blocked in a system call or by an addon, or does not get done with exiting. It knows
+/// nothing of the Vm: it shares a block of C memory with the main thread, and an eventfd tells it that something changed there.
+namespace bode
+
+// The block, in words: the phase, the eventfd, the deadline in ns, then address and length of the three messages.
+priv const WD_PHASE: u64 = 0
+priv const WD_EVENT: u64 = 8
+priv const WD_DEADLINE: u64 = 16
+priv const WD_TEXTS: u64 = 24
+
+// Phases, as in lib/internal/process/timeout.js.
+priv const WD_ARMED: u64 = 0
+priv const WD_FIRED: u64 = 1
+priv const WD_HANDLING: u64 = 2
+priv const WD_STOPPING: u64 = 3
+
+/// How long the main thread has to answer, and then to print what it was doing and exit.
+priv const ANSWER_NS: u64 = 2000000000
+priv const EXIT_NS: u64 = 5000000000
+
+/// uv_hrtime()
+priv fn monotonic(scratch: u64) -> u64 needs { Native, std.Unsafe } {
+    let _ = Native.clock_gettime(1, scratch)
+    peek64(scratch) * 1000000000 + peek64(scratch + 8)
+}
+
+/// Waits while the phase is `phase`, until `until` at most; whether it still is.
+priv fn stays(b: u64, scratch: u64, phase: u64, until: u64) -> bool needs { Native, std.Unsafe } {
+    loop {
+        if peek64(b + WD_PHASE) != phase { return false }
+        let now = monotonic(scratch)
+        if now >= until { return true }
+        // struct pollfd { fd, POLLIN }
+        poke64(scratch, peek64(b + WD_EVENT) | 0x100000000)
+        let ms = std.num.min((until - now + 999999) / 1000000, 1000000000)
+        if Native.poll_at(scratch, 1, ms.to_i32()) > 0 { let _ = Native.read_word(peek64(b + WD_EVENT).to_i32(), scratch, 8) }
+    }
+}
+
+priv fn give_up(b: u64, text: u64) needs { Native, std.Unsafe } {
+    let at = b + WD_TEXTS + text * 16
+    let _ = Native.write_word(2, peek64(at), peek64(at + 8))
+    Native.exit_now(124)
+}
+
+@export("bode_napi_watchdog")
+pub fn watchdog_thread(b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native } {
+        let scratch = Native.calloc(4, 8)
+        let deadline = peek64(b + WD_DEADLINE)
+        if stays(b, scratch, WD_ARMED, deadline) {
+            poke64(b + WD_PHASE, WD_FIRED)
+            if stays(b, scratch, WD_FIRED, monotonic(scratch) + ANSWER_NS) { give_up(b, 0) }
+        }
+        if peek64(b + WD_PHASE) == WD_HANDLING && stays(b, scratch, WD_HANDLING, monotonic(scratch) + EXIT_NS) { give_up(b, 1) }
+        if peek64(b + WD_PHASE) == WD_STOPPING {
+            let now = monotonic(scratch)
+            if stays(b, scratch, WD_STOPPING, if now < deadline { deadline } else { now + ANSWER_NS }) { give_up(b, 2) }
+        }
+        0
+    } }
+}
+
+pub fn Vm.sys_watchdog(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    match k {
+        // watchdogStart(ms, no answer, still handling it, still exiting): the last three are what it says then
+        561 => {
+            let b = Native.calloc(16, 8)
+            poke64(b + WD_EVENT, std.num.max(Native.eventfd(0, 0x80800), 0).to_u64())
+            poke64(b + WD_DEADLINE, std.perf.now_ns() + std.num.max(vm.int_arg(base, argc, 0), 0).to_u64() * 1000000)
+            for i in 0..3u64 {
+                let text = vm.bytes_arg(vm.arg(base, argc, i + 1))
+                let at = Native.malloc(text.len() + 1)
+                let _ = Native.copy_in(at, text, text.len())
+                poke64(b + WD_TEXTS + i * 16, at)
+                poke64(b + WD_TEXTS + i * 16 + 8, text.len())
+            }
+            if start_quiet_thread(std.ffi.CFn.raw(Native.at_watchdog()), b) { vm.node.watchdog = b }
+            .Undef
+        },
+        // watchdogPhase(phase): once the main thread handles the timeout, that is all it does
+        562 => {
+            let b = vm.node.watchdog
+            if b == 0 || peek64(b + WD_PHASE) == WD_HANDLING { return .Undef }
+            poke64(b + WD_PHASE, vm.int_arg(base, argc, 0).to_u64())
+            wake_loop(peek64(b + WD_EVENT) + 1)
+            .Undef
+        },
+        // stopWhen(view, index, function): calls the function from whatever runs once that number, in shared memory, is not 0
+        563 => {
+            let .Some((slot, off, len)) = vm.view_span(vm.arg(base, argc, 0)) else { vm.node.stop_word = 0; return .Undef }
+            let i = vm.int_arg(base, argc, 1).to_u64() * 8
+            if i + 8 > len { return .Undef }
+            vm.node.stop_word = Libc.address_of(mut vm.bufs.data[slot.to_u64()], 0, 0) + off + i
+            vm.node.stop_hook = vm.arg(base, argc, 2)
+            if vm.deadline <= 0.0 { vm.deadline = 1e300 }
+            .Undef
+        },
+        _ => .Undef,
+    }
+}

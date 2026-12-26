@@ -33,19 +33,24 @@ pub fn Vm.top_pc(vm: Vm) -> u32 { if vm.frames.len() == 0 { 0 } else { std.num.m
 
 /// "eval at f (file:1:2)" for a script made by eval or Function.
 priv fn Vm.origin_text(mut vm: Vm, script: u32) -> str {
-    let si = script.to_u64()
-    let from = vm.scripts[si].origin_proto
-    if from == NONE { return "" }
-    let pi = from.to_u64()
-    let pc = vm.scripts[si].origin_pc.to_u64()
-    let up = vm.protos[pi].script
-    let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { 0 }
-    let (line, col) = vm.source_position(up, pos)
-    let name = vm.str_to_utf8(vm.protos[pi].name)
-    if name == "" { name = "<anonymous>" }
-    let outer = vm.origin_text(up)
-    let at = if outer == "" { vm.scripts[up.to_u64()].name.clone() } else { "$outer, <anonymous>" }
-    "eval at $name ($at:$line:$col)"
+    let out = ""
+    // from the outermost script inwards
+    let chain: Vec<u32> = []
+    let at = script
+    while vm.scripts[at.to_u64()].origin_proto != NONE { chain.push(at); at = vm.protos[vm.scripts[at.to_u64()].origin_proto.to_u64()].script }
+    while chain.len() > 0 {
+        let si = (chain.pop() ?? script).to_u64()
+        let pi = vm.scripts[si].origin_proto.to_u64()
+        let pc = vm.scripts[si].origin_pc.to_u64()
+        let up = vm.protos[pi].script
+        let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { 0 }
+        let (line, col) = vm.source_position(up, pos)
+        let name = vm.str_to_utf8(vm.protos[pi].name)
+        if name == "" { name = "<anonymous>" }
+        let place = if out == "" { vm.scripts[up.to_u64()].name.clone() } else { "$out, <anonymous>" }
+        out = "eval at $name ($place:$line:$col)"
+    }
+    out
 }
 
 /// Line and column of byte `pos` as reported to the program (with the script's offsets).
@@ -308,7 +313,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
 }
 
 /// The name a trace shows for a function: its `name` property, else the one it was compiled with,
-/// else the target it was assigned to.
+/// else one made up from what it was assigned to (infer_names.blood).
 pub fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str {
     if f is .Obj(fo) {
         if vm.peek_data(fo, .Atom(A_NAME)) is .Str(own) {
@@ -316,44 +321,15 @@ pub fn Vm.function_label(vm: Vm, f: Value, proto: u32) -> str {
             if t != "" { return t }
         }
     }
-    if proto == NONE { return "" }
-    let pi = proto.to_u64()
-    let t = vm.str_to_utf8(vm.protos[pi].name)
-    if t != "" { t } else { vm.assigned_name(proto) }
+    if proto == NONE { "" } else { vm.str_to_utf8(vm.compiled_name(proto)) }
+}
+/// The name in the source, else the one made up.
+pub fn Vm.compiled_name(vm: Vm, proto: u32) -> u32 {
+    let p = proto.to_u64()
+    if vm.protos[p].name != A_EMPTY { vm.protos[p].name } else { vm.protos[p].inferred }
 }
 
 pub fn init_label(on_class: bool) -> str { if on_class { "<static_initializer>" } else { "<instance_members_initializer>" } }
-
-/// "exports.run" for `exports.run = function() {}`, read from the source before the function.
-priv fn Vm.assigned_name(vm: Vm, proto: u32) -> str {
-    let pi = proto.to_u64()
-    let src = vm.scripts[vm.protos[pi].script.to_u64()].src.view_of()
-    let i = std.num.min(vm.protos[pi].src_start.to_u64(), src.len())
-    // a function that is called where it stands has no name: x = (() => {})()
-    let after = vm.protos[pi].src_end.to_u64()
-    while after < src.len() && (src[after] == 32 || src[after] == 41) { after += 1 }
-    if after < src.len() && src[after] == 40 { return "" }
-    while i > 0 && (src[i - 1] == 32 || src[i - 1] == 40) { i -= 1 }
-    if i == 0 || src[i - 1] != 61 { return "" }
-    i -= 1
-    while i > 0 && src[i - 1] == 32 { i -= 1 }
-    let end = i
-    while i > 0 {
-        let c = src[i - 1]
-        let word = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 36 || c == 46
-        if !word { break }
-        i -= 1
-    }
-    let name = std.bytes.to_str(src[i..end]) ?? ""
-    if std.bytes.starts_with(name, "this.") { return std.bytes.to_str(src[i + 5..end]) ?? "" }
-    let at = std.bytes.rfind(std.bytes.of_str(name), std.bytes.of_str(".prototype."))
-    if at is .Some(k) {
-        let head = std.bytes.to_str(src[i..i + k]) ?? ""
-        let tail = std.bytes.to_str(src[i + k + 10..end]) ?? ""
-        return "$head$tail"
-    }
-    name.clone()
-}
 
 /// The innermost `limit` JavaScript frames.
 pub fn Vm.capture_sites(mut vm: Vm, limit: u64, until: Value) -> Vec<CallSite> {
@@ -528,13 +504,21 @@ pub fn Vm.site_label(mut vm: Vm, s: CallSite) -> str {
     let name = s.name.clone()
     if s.evaluated && (name == "" || name == "anonymous") { name = "eval" }
     if s.construct { return if name == "" { "new <anonymous>" } else { "new $name" } }
-    // names that are no identifier stand alone: accessors, computed and assigned names
-    if name != "" && !is_plain_name(name) { return name }
     let ty = vm.receiver_type(s)
     if ty == "" { return name }
     let held = if s.this_val is .Obj(t) { vm.method_name(t, s.func, name) } else { "" }
+    // names that are no identifier stand alone: accessors, computed and inferred names
+    if name != "" && (name == ty || !is_plain_name(name)) {
+        return if held == "" || held == name || ends_with_name(name, held) { name } else { "$name [as $held]" }
+    }
     if name == "" { return if held == "" { "$ty.<anonymous>" } else { "$ty.$held" } }
     if held == "" || held == name { "$ty.$name" } else { "$ty.$name [as $held]" }
+}
+
+/// Whether `name` is `held` after a dot or a space.
+priv fn ends_with_name(name: str, held: str) -> bool {
+    let (n, h) = (std.bytes.of_str(name), std.bytes.of_str(held))
+    n.len() > h.len() && std.bytes.ends_with(n, h) && (n[n.len() - h.len() - 1] == 46 || n[n.len() - h.len() - 1] == 32)
 }
 
 priv fn is_plain_name(name: str) -> bool {
@@ -597,9 +581,22 @@ priv fn Vm.method_name(vm: Vm, o: u32, f: Value, name: str) -> str {
 pub fn Vm.peek_ctor_name(vm: Vm, o: u32) -> str {
     if vm.objs[o.to_u64()].class == CLASS_FUNCTION { return "Function" }
     let from = if vm.objs[o.to_u64()].proto is .Null { vm.former.get(o) ?? o } else { o }
-    let .Obj(c) = vm.peek_data(from, .Atom(A_CONSTRUCTOR)) else { return "" }
+    let .Obj(c) = vm.peek_data(from, .Atom(A_CONSTRUCTOR)) else { return vm.maker_name(from) }
     let .Str(n) = vm.peek_data(c, .Atom(A_NAME)) else { return "" }
     vm.str_to_utf8(n)
+}
+
+/// For an object that has no `constructor`: the function that has its prototype, which is slow to find.
+priv fn Vm.maker_name(vm: Vm, o: u32) -> str {
+    if vm.objs[o.to_u64()].kind is .Array { .. } { return "Array" }
+    let .Obj(proto) = vm.objs[o.to_u64()].proto else { return "" }
+    for i in 0..vm.objs.len() {
+        if vm.objs[i].class != CLASS_FUNCTION { continue }
+        if vm.own_data_at(i.to_u32(), .Atom(A_PROTOTYPE)) is .Obj(p) {
+            if p == proto { return if vm.peek_data(i.to_u32(), .Atom(A_NAME)) is .Str(n) { vm.str_to_utf8(n) } else { "" } }
+        }
+    }
+    ""
 }
 
 pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str {
@@ -670,10 +667,8 @@ pub fn Vm.raw_trace(mut vm: Vm, o: u32, until: Value) -> Value {
 pub fn Vm.init_stack_accessor(mut vm: Vm) {
     vm.node.stack_get = .Obj(vm.native_fn("", 0, N_ERROR + 22, false))
     vm.node.stack_set = .Obj(vm.native_fn("", 1, N_ERROR + 23, false))
-    vm.syms.push(Sym { desc: .Undef, registered: NONE, is_private: true })
-    vm.node.stack_slot = (vm.syms.len() - 1).to_u32()
-    vm.syms.push(Sym { desc: vm.str_value("kIsNodeError"), registered: NONE, is_private: false })
-    vm.node.node_error = (vm.syms.len() - 1).to_u32()
+    vm.node.stack_slot = vm.add_sym(Sym { desc: .Undef, registered: NONE, is_private: true, keep: true })
+    vm.node.node_error = vm.add_sym(Sym { desc: vm.str_value("kIsNodeError"), registered: NONE, is_private: false, keep: true })
 }
 
 pub fn Vm.init_shadow_stacks(mut vm: Vm) {
@@ -712,12 +707,14 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     let sites = vm.resolve_sites(raw, 1)
     let custom = if vm.own_data(vm.global, "Error") is .Obj(e) { let k = vm.intern_str("prepareStackTrace"); vm.peek_data(e, .Atom(k)) } else { Value.Undef }
     let own = if custom is .Obj(c) { vm.node.default_prepare is .Obj(d) && c == d } else { false }
-    let theirs = !own && vm.is_callable(custom)
+    // (none in the midst of another one, or without room to call it)
+    let can = !vm.node.preparing && !vm.too_deep() && vm.frames.len() + 10 < vm.max_frames
+    let theirs = !own && can && vm.is_callable(custom)
     // V8 makes the first line only now, so it shows a name and a message that were set later
     let head = if theirs { vm.stack_header(o) } else { vm.live_header(o)? }
     vm.handles.push(head)
     let result = head
-    if (theirs || vm.node.map_stacks) && vm.is_callable(vm.node.prepare) {
+    if (theirs || can && vm.node.map_stacks) && vm.is_callable(vm.node.prepare) {
         // a nested read sees the header only
         vm.put(o, .Sym(vm.node.stack_slot), head, F_HIDDEN)
         let list = vm.sites_array(sites)
@@ -727,7 +724,9 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
             hook = .Obj(h)
             given = [vm.str_value("prepare"), given[0], given[1], given[2], given[3]]
         }
+        vm.node.preparing = true
         let r = try vm.call(hook, .Undef, given)
+        vm.node.preparing = false
         match r {
             .Ok(x) => { result = x },
             // asked again, it fails again
