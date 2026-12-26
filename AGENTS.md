@@ -65,6 +65,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
+node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.

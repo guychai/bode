@@ -710,7 +710,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 
 ## WebAssembly
 
-An interpreter for WebAssembly 3.0 as V8 has it (references, SIMD with its relaxed instructions,
+WebAssembly 3.0 as V8 has it: an interpreter, and machine code for what runs often (references, SIMD with its relaxed instructions,
 exceptions old and new, tail calls, threads, several memories, 64-bit addresses, garbage collection,
 string builtins, promise integration). `sys` ids 300 to 339.
 
@@ -721,6 +721,7 @@ string builtins, promise integration). `sys` ids 300 to 339.
 | `wasm_loop.blood`, `wasm_simd.blood` | The inner loop, and its vector instructions |
 | `wasm_exec.blood`, `wasm_ext.blood` | Calls, traps, exceptions and imports; instructions that need the store or the garbage collector |
 | `wasm_store.blood`, `wasm_link.blood`, `wasm_fiber.blood` | Memories, tables, globals and references; instances; suspended calls |
+| `wasm_jit.blood`, `wasm_jit_state.blood`, `wasm_jit_emit.blood`, `wasm_jit_simd.blood`, `wasm_jit_run.blood` | Machine code: reading the interpreter's instructions, registers, instructions, vectors; when to compile, memory for code, going in and out |
 | `wasm_string.blood`, `wasm_trace.blood`, `wasm_wasi.blood` | `wasm:js-string`, stack traces, system calls for WASI |
 | `node_wasm.blood` | What `lib/internal/wasm.js` builds the `WebAssembly` object from |
 
@@ -735,9 +736,9 @@ string builtins, promise integration). `sys` ids 300 to 339.
   compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
   it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
   address from a program is always checked against the size of its memory first: nothing else would stop it.
-- **Loops that never end.** Calls look at the deadline, loops do so only in a module that was read while something could stop the program
-  (`WasmModule.stoppable`: a thread, the timeout of node:vm, a watchdog): each loop then starts with `WO_LOOP`, which counts turns.
-  A module read earlier has loops that a later timeout does not end, and those of other modules cost nothing.
+- **Loops that never end.** A loop starts with `WO_LOOP`, which counts turns and looks at the deadline now and then. Machine code does so only
+  if something could stop the program when it was made (a thread, the timeout of node:vm, a watchdog). When that comes to be later
+  (`WasmStore.stoppable`), all of it is dropped and made again.
 - **References** are 64-bit words, 0 for null, with a kind in the upper 16 bits. The garbage collector
   goes over the whole WebAssembly stack and takes every word with such bits for a reference. A number
   that looks like one only keeps an object longer: nothing is moved.
@@ -747,8 +748,35 @@ string builtins, promise integration). `sys` ids 300 to 339.
 - **ES modules** (`lib/internal/wasm_esm.js`): imports are resolved like those of a JavaScript module,
   exports are live, and `wasm:js-string` and imported string constants work as in Node.
 - **Not the same as in Node**: the hash in `wasm://wasm/<hash>` of a stack trace; a memory has at most 65,535
-  pages; a loop without calls does not notice the `timeout` of `vm`.
-- **Tests**: `node tools/wasmtest.mjs` runs the specification's test suite, which its first lines say where to get.
+  pages.
+- **Tests**: `node tools/wasmtest.mjs` runs the specification's test suite, which its first lines say where to get. After a change of machine
+  code run it with `BODE_JIT=always` and `BODE_JIT=always,count` too, and `node tools/wasmfuzz.mjs`.
+
+### WebAssembly in machine code
+
+On x86-64 with BMI2, LZCNT, POPCNT and SSE4.2, and unless `--jitless` is given, functions that are called often and loops that turn often are
+compiled. One pass over the interpreter's instructions, whole functions at a time: a module is typed, so there is nothing to guess, and no versions as in the JIT for JavaScript.
+
+- **Frames are the interpreter's**, and each slot has its place there (its *home*). Within a function values live in registers, constants and halves of
+  comparisons are not materialised until needed, and `Wj` (`wasm_jit_state.blood`) knows which homes are up to date. So machine code can be left before any
+  instruction: the exit (`WjExit`) lists which registers go to which homes.
+- **Exits** (`XK_*`): the interpreter goes on (traps are never raised by machine code itself, the interpreter does the instruction again and finds the trap);
+  one instruction is done by `wasm_ext` and machine code goes on; a function outside of machine code is called; a loop looks at the deadline.
+- **Heat.** Three kinds of words in the interpreter's code count down, and hold an address once there is machine code: one in the header of a function, one after `WO_LOOP`,
+  one before the place where a call returns to. So a loop that runs gets into machine code in the middle, and a return finds its way whoever is the caller.
+- **Registers.** r15 `WasmStore.state` (`WS_*`), rbx the frame, r14 and r13 the address and length of the first memory; rax and xmm0 within an instruction; the others hold values. Nothing
+  survives a call in a register. In loops the values used most stay in the same registers from round to round.
+- **Memory accesses.** Every address is compared with the current length. A 32-bit address plus the offset is worked out in 64 bits, so it cannot wrap; 64-bit addresses are checked for that.
+  A check is left out only if the same slot was already checked in this stretch of code for as many bytes, or a constant address lies within the memory's minimum. No guard pages:
+  they would take address space. Whatever may change a memory (calls, `memory.grow`) reloads r14 and r13.
+- **Calls** of functions of the same module are machine calls through a table (`WasmModule.natives`), in which functions without machine code have `slow`. `call_indirect` compares
+  the table's length, null, the type and the instance, and leaves for all that is not plain. Every function checks the end of the stack; `wasm_limit` ties that to the machine's stack too.
+- **Entry and exit are a call and its return** as the processor sees them (`wasm_shared_code`). Otherwise it foretells all returns of the program wrongly up to there, which costs more than the call.
+- **`wasm_quick`** is the short way from JavaScript to a compiled function whose parameters are plain numbers.
+- **Memory for code** is a region of its own, up to 64 MB, writable or executable, never both. When it is full, all code is dropped (`wasm_drop_code`).
+- **What stays with `wasm_ext`**: garbage-collected objects, atomics, exceptions, bulk operations, several memories and 64-bit ones, a few vector instructions.
+- **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `BODE_JIT=log` tells what is compiled.
+  `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
 Error numbers and rights are those of uvwasi, with these differences on purpose:
