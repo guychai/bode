@@ -6,42 +6,24 @@
 namespace bode
 
 pub fn Vm.maybe_gc(mut vm: Vm) {
-    if vm.allocs >= vm.gc_threshold { vm.gc() }
+    if vm.allocs >= vm.gc_threshold { vm.safepoint() }
 }
 
 pub fn Vm.gc(mut vm: Vm) {
     let work: Vec<Value> = []
-    // roots; those of realms other than the current one are added when something of theirs is found
-    for i in 0..vm.realms.len() { vm.realms[i].live = i.to_u32() == vm.realm }
-    vm.mark_realm(0, mut work)
-    for v in vm.stack { work.push(v) }
-    for f in vm.frames {
-        work.push(f.func)
-        work.push(f.this_val)
-        work.push(f.new_target)
-        work.push(f.gen)
-        if f.env != NONE { work.push(.Obj(f.env)) }
-    }
-    for h in vm.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
-    for v in vm.handles { work.push(v) }
-    work.push(vm.exc)
-    work.push(.Obj(vm.global))
-    for v in vm.global_lex { work.push(v) }
-    for i in vm.intr { if i != NONE { work.push(.Obj(i)) } }
-    for j in vm.jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2); work.push(j.ctx) }
-    vm.templates.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
-    for f in vm.frames { if !vm.realms[f.realm.to_u64()].live { vm.mark_realm(f.realm, mut work) } }
-    for i in 0..vm.syms.len() { vm.syms[i].mark = false; work.push(vm.syms[i].desc) }
-    for w in vm.waiters { work.push(.Obj(w.promise)) }
-    vm.rx_mark_roots(mut work)
-    vm.mod_mark_roots(mut work)
-    vm.node_mark_roots(mut work)
+    vm.collect_roots(mut work)
     // mark
     vm.weak_holders.clear()
+    let kept: Vec<u32> = []
+    vm.former.for_each { _, was => kept.push(was) }
+    for was in kept { work.push(.Obj(was)) }
     vm.mark_drain(mut work)
     // weak collections: ephemeron fixpoint, then clear entries whose keys died
     vm.mark_ephemerons(mut work)
     vm.clear_dead_weak()
+    let gone: Vec<u32> = []
+    vm.former.for_each { o, _ => { if !vm.objs[o.to_u64()].mark { gone.push(o) } } }
+    for o in gone { vm.former.remove(o) }
     if vm.node.napi.enter != 0 { vm.napi_clear_dead() }
     vm.mod_sweep()
     vm.free_dead_realms()
@@ -68,7 +50,6 @@ pub fn Vm.gc(mut vm: Vm) {
     }
     vm.sweep_strs()
     vm.bigint_sweep()
-    if vm.heap_limit > 0 && vm.heap_used_with(extra) > vm.heap_limit { vm.heap_full = true }
     vm.allocs = 0
     // object ids will be used again
     vm.epoch = vm.epoch.wrapping_add(1)
@@ -76,6 +57,43 @@ pub fn Vm.gc(mut vm: Vm) {
     // grow the threshold with the live heap so collection stays proportional
     let t = live * 2
     vm.gc_threshold = if t < 200000 { 200000 } else { t }
+    if vm.heap_limit > 0 { vm.pace_to_limit(vm.heap_used_with(extra), live) }
+}
+
+/// Collects more often as the heap nears its limit, and calls it full when not even a small step would fit.
+pub fn Vm.pace_to_limit(mut vm: Vm, used: u64, live: u64) {
+    let step = if live / 16 > 5000 { live / 16 } else { 5000 }
+    if used + step * 160 > vm.heap_limit { vm.heap_full = true; return }
+    let room = (vm.heap_limit - used) / 160
+    if vm.gc_threshold > room { vm.gc_threshold = if room < step { step } else { room } }
+}
+
+/// The roots; those of realms other than the current one are added when something of theirs is found.
+pub fn Vm.collect_roots(mut vm: Vm, mut work: Vec<Value>) {
+    for i in 0..vm.realms.len() { vm.realms[i].live = i.to_u32() == vm.realm }
+    vm.mark_realm(0, mut work)
+    for v in vm.stack { work.push(v) }
+    for f in vm.frames {
+        work.push(f.func)
+        work.push(f.this_val)
+        work.push(f.new_target)
+        work.push(f.gen)
+        if f.env != NONE { work.push(.Obj(f.env)) }
+    }
+    for h in vm.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
+    for v in vm.handles { work.push(v) }
+    work.push(vm.exc)
+    work.push(.Obj(vm.global))
+    for v in vm.global_lex { work.push(v) }
+    for i in vm.intr { if i != NONE { work.push(.Obj(i)) } }
+    for j in vm.jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2); work.push(j.ctx) }
+    vm.templates.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
+    for f in vm.frames { if !vm.realms[f.realm.to_u64()].live { vm.mark_realm(f.realm, mut work) } }
+    for i in 0..vm.syms.len() { vm.syms[i].mark = false; work.push(vm.syms[i].desc) }
+    for w in vm.waiters { work.push(.Obj(w.promise)) }
+    vm.rx_mark_roots(mut work)
+    vm.mod_mark_roots(mut work)
+    vm.node_mark_roots(mut work)
 }
 
 /// Roughly the bytes that live objects and strings take (buffers are counted apart, as in V8).
@@ -141,7 +159,7 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
     }
 }
 
-priv fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
+pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
     match vm.objs[o.to_u64()].kind {
         .Closure { env, this_val, new_target, home, fields, .. } => {
             if env != NONE { work.push(.Obj(env)) }

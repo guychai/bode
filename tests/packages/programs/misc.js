@@ -1,0 +1,14 @@
+const _=require('lodash');console.log(_.groupBy([1.2,1.8,2.1],Math.floor),_.merge({a:{b:1}},{a:{c:[2]}}),_.debounce(()=>1,1)());
+const {z}=require('zod');const r=z.object({a:z.string().email(),b:z.number().int().optional()}).safeParse({a:'x',b:1.5});console.log(JSON.stringify(r.error.issues));
+const m=require('moment');console.log(m.utc('2024-02-29').add(1,'year').format('dddd, MMMM Do YYYY'),require('dayjs')('2024-01-31').add(1,'month').format('YYYY-MM-DD'),require('date-fns').format(new Date(2020,1,2),"do MMMM yyyy 'at' HH:mm"));
+const {from,map,filter,reduce,mergeMap,of,delay}=require('rxjs');from([1,2,3,4]).pipe(filter(x=>x%2),mergeMap(x=>of(x).pipe(delay(x))),reduce((a,b)=>a+b)).subscribe(v=>console.log('rx',v));
+const I=require('immutable');console.log(I.Map({a:1}).set('b',I.List([1,2])).toString(),I.fromJS({x:{y:1}}).getIn(['x','y']));
+console.log(require('handlebars').compile('{{#each a}}{{@index}}:{{this}} {{/each}}{{{b}}}')({a:[1,2],b:'<b>'}),require('ejs').render('<% for(const x of l){ %><%= x %>,<% } %>',{l:['<',2]}),require('marked').parse('# hi\n- a\n- **b**\n\n`c`'));
+const Ajv=require('ajv');const v=new Ajv({allErrors:true}).compile({type:'object',required:['a'],properties:{b:{type:'integer',minimum:2}}});console.log(v({b:1}),v.errors);
+const j=require('jsonwebtoken');const t=j.sign({u:1},'k',{noTimestamp:true});console.log(t,j.verify(t,'k'));const rsa=require('crypto').generateKeyPairSync('rsa',{modulusLength:2048});const t2=j.sign({u:2},rsa.privateKey,{algorithm:'RS256'});console.log(j.verify(t2,rsa.publicKey).u);
+const bc=require('bcryptjs');console.log(bc.compareSync('pw',bc.hashSync('pw',4)));console.log(require('uuid').v5('a',require('uuid').v5.URL),require('semver').satisfies('1.2.3','^1.1'),require('js-yaml').load('a: [1, 2]\nb: {c: d}\ne: 2001-12-14'),require('ini').parse('a=1\n[s]\nb=2'));
+console.log(require('chalk').default?.bold?.('x')??'',require('ramda').pipe(require('ramda').map(x=>x+1),require('ramda').sum)([1,2]));
+const {graphql,buildSchema}=require('graphql');graphql({schema:buildSchema('type Q{h(n:Int!):[String]} schema{query:Q}'),source:'{h(n:2) z:h(n:1)}',rootValue:{h:({n})=>Array(n).fill('q')}}).then(r=>console.log(JSON.stringify(r)));
+require('async').parallelLimit([c=>setTimeout(c,3,null,1),c=>c(null,2)],2,(e,r)=>console.log('async',r));const B=require('bluebird');B.map([1,2,3],x=>B.delay(1).then(()=>x*x),{concurrency:2}).then(x=>console.log('bb',x));
+const knex=require('knex')({client:'pg'});console.log(knex('t').where({a:1}).whereIn('b',[1,2]).orderBy('c','desc').limit(3).toString());
+const pino=require('pino')({base:null,timestamp:false},{write:s=>console.log('pino',s.trim())});pino.info({a:1},'hey %s','you');pino.child({c:1}).error(new TypeError('x').message);

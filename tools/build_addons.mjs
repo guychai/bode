@@ -1,4 +1,5 @@
-// Builds the native addons of Node's test suites (test/js-native-api, test/node-api, test/addons) with the system's compiler
+// Builds the native addons of Node's test suites (test/js-native-api, test/node-api, test/addons), and the library that
+// test/ffi calls, with the system's compiler
 // and Node's own headers, as `make build-addons` does in Node. bode itself needs neither: this is for the tests only.
 //
 //   node tools/build_addons.mjs [test/<suite>/<directory>...]
@@ -12,6 +13,8 @@ import vm from 'node:vm';
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'third_party/node');
 const TEST = path.join(NODE_DIR, 'test');
 export const ADDON_SUITES = ['js-native-api', 'node-api', 'addons'];
+/** The library of a suite that is not made of addons. */
+export const FIXTURES = { ffi: 'ffi/fixture_library' };
 const INCLUDES = ['src', 'deps/uv/include', 'deps/v8/include'].map((d) => path.join(NODE_DIR, d));
 
 const isDir = (p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() === true;
@@ -33,15 +36,18 @@ function command(cmd, args, cwd) {
   });
 }
 
+/** `sources` of a target, with those that its conditions add on Linux. */
+const sourcesOf = (target) => [...(target.sources ?? []), ...(target.conditions ?? []).flatMap(([when, then]) => (when.replaceAll(' ', '') === 'OS=="linux"' ? then.sources ?? [] : []))];
+
 /** Builds the targets of one directory that are not up to date. Returns { target: error } of those that failed. */
 async function buildDir(dir) {
   const cwd = path.join(TEST, dir), gyp = path.join(cwd, 'binding.gyp'), failed = {};
   if (!fs.existsSync(gyp)) return failed;
   const out = path.join(cwd, 'build/Release');
   for (const target of readGyp(gyp).targets) {
-    const sources = target.sources ?? [];
+    const sources = sourcesOf(target);
     if (target.type === 'none' || sources.length === 0) continue;
-    const file = path.join(out, `${target.target_name}.node`);
+    const file = path.join(out, `${target.target_name}.${target.type === 'shared_library' ? 'so' : 'node'}`);
     const built = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
     const newest = Math.max(...[gyp, ...sources.map((s) => path.join(cwd, s))].map((f) => fs.statSync(f, { throwIfNoEntry: false })?.mtimeMs ?? 0));
     if (built > newest) continue;
@@ -69,7 +75,7 @@ export async function buildAddons(dirs, jobs = 2) {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const named = process.argv.slice(2).map((d) => d.replace(/^(third_party\/node\/)?test\//, '').replace(/\/$/, ''));
-  const dirs = named.length > 0 ? named.flatMap((d) => (d.includes('/') ? [d] : addonDirs(d))) : ADDON_SUITES.flatMap(addonDirs);
+  const dirs = named.length > 0 ? named.flatMap((d) => (d.includes('/') ? [d] : addonDirs(d))) : [...ADDON_SUITES.flatMap(addonDirs), ...Object.values(FIXTURES)];
   const failed = await buildAddons(dirs, Math.min(os.cpus().length, 2));
   for (const [dir, errors] of failed) for (const [target, error] of Object.entries(errors)) console.log(`${dir}: ${target}: ${error.split('\n').find((l) => /error/.test(l)) ?? error}`);
   console.log(`${dirs.length - failed.size} of ${dirs.length} directories built`);

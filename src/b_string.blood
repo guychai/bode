@@ -50,18 +50,34 @@ priv fn Vm.coerce_this_str(mut vm: Vm, this: Value, name: str) -> u32 needs { Io
     vm.to_string(this)?
 }
 
+/// Where `c` is in `h` at or after `from`, or the length of `h`.
+pub fn scan_unit(h: [u16], c: u16, from: u64) -> u64 {
+    let n = h.len()
+    let i = from
+    let wanted = std.simd.u16x16.splat(c)
+    while i + 16 <= n {
+        let hits = (std.simd.u16x16.load_slice(h, i) == wanted).bitmask()
+        if hits != 0 { return i + hits.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n && h[i] != c { i += 1 }
+    i
+}
+
 pub fn find_units(h: [u16], n: [u16], from: u64) -> i64 {
     let hl = h.len()
     let nl = n.len()
-    if nl > hl { return -1 }
+    if nl > hl || from > hl - nl { return -1 }
+    if nl == 0 { return from.to_i64() }
     let i = from
-    while i + nl <= hl {
+    loop {
+        i = scan_unit(h, n[0], i)
+        if i + nl > hl { return -1 }
         let ok = true
-        for j in 0..nl { if h[i + j] != n[j] { ok = false; break } }
+        for j in 1..nl { if h[i + j] != n[j] { ok = false; break } }
         if ok { return i.to_i64() }
         i += 1
     }
-    -1
 }
 
 pub fn rfind_units(h: [u16], n: [u16], from: u64) -> i64 {
@@ -269,6 +285,17 @@ pub fn Vm.native_string(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         }
         return sum
     }
+    if k >= 15 && k <= 19 {
+        // nothing here runs a program's code, so that the strings need no copies
+        if a0 is .Str(part) { if !(a1 is .Obj(_)) { return vm.string_search(k, s, part, a1)? } }
+    }
+    if k >= 25 && k <= 27 {
+        let len = vm.str_len(s)
+        let (a, b) = trimmed(vm.chars(s), k != 27, k != 26)
+        if a == 0 && b == len { return .Str(s) }
+        let piece = vm.chars(s)[a..b].to_vec()
+        return vm.new_str(move piece)
+    }
     let u = vm.units(s)
     let len = u.len()
     match k {
@@ -342,14 +369,6 @@ pub fn Vm.native_string(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         },
         23 | 41 => vm.new_str(vm.text.map_case(u.view_of(), true)),
         24 | 42 => vm.new_str(vm.text.map_case(u.view_of(), false)),
-        25 | 26 | 27 => {
-            let a: u64 = 0
-            let b = len
-            if k != 27 { while a < b && is_js_space_or_lt(u[a]) { a += 1 } }
-            if k != 26 { while b > a && is_js_space_or_lt(u[b - 1]) { b -= 1 } }
-            if a == 0 && b == len { return .Str(s) }
-            vm.new_str(u.slice(a, b))
-        },
         28 | 29 => {
             let ml = vm.to_length(a0)?
             if ml <= len { return .Str(s) }
@@ -416,6 +435,43 @@ pub fn Vm.native_string(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
     }
 }
 
+/// What is left of `h` without white space at its ends.
+priv fn trimmed(h: [u16], start: bool, end: bool) -> (u64, u64) {
+    let a: u64 = 0
+    let b = h.len()
+    if start { while a < b && is_js_space_or_lt(h[a]) { a += 1 } }
+    if end { while b > a && is_js_space_or_lt(h[b - 1]) { b -= 1 } }
+    (a, b)
+}
+
+/// indexOf (15), lastIndexOf (16), includes (17), startsWith (18) and endsWith (19) of string `part`; `at` is no object.
+priv fn Vm.string_search(mut vm: Vm, k: u32, s: u32, part: u32, at: Value) -> Value needs { Io } fails { Throw } {
+    let len = vm.str_len(s)
+    let nl = vm.str_len(part)
+    let start = if k == 16 {
+        let num = vm.to_number(at)?
+        if std.f64.is_nan(num) { len } else { vm.clamped(.Num(num), len)? }
+    } else if k == 19 && at is .Undef { len } else { vm.clamped(at, len)? }
+    let h = vm.chars(s)
+    let n = vm.chars(part)
+    match k {
+        15 => .Num(find_units(h, n, start).to_f64()),
+        16 => .Num(rfind_units(h, n, start).to_f64()),
+        17 => .Bool(find_units(h, n, start) >= 0),
+        18 => .Bool(start + nl <= len && part_at(h, n, start)),
+        _ => .Bool(nl <= start && part_at(h, n, start - nl)),
+    }
+}
+priv fn Vm.clamped(mut vm: Vm, v: Value, len: u64) -> u64 needs { Io } fails { Throw } {
+    let i = vm.to_integer(v)?
+    std.f64.min(std.f64.max(i, 0.0), len.to_f64()).to_u64()
+}
+/// Whether `n` is in `h` at `from`, where there is room for it.
+priv fn part_at(h: [u16], n: [u16], from: u64) -> bool {
+    for j in 0..n.len() { if h[from + j] != n[j] { return false } }
+    true
+}
+
 /// IsRegExp
 pub fn Vm.is_regexp(mut vm: Vm, v: Value) -> bool needs { Io } fails { Throw } {
     let .Obj(o) = v else { return false }
@@ -434,6 +490,10 @@ pub fn Vm.get_method(mut vm: Vm, v: Value, k: PropKey) -> Value needs { Io } fai
 
 /// replace / replaceAll / match / matchAll / search / split with a non-RegExp pattern.
 priv fn Vm.string_pattern_op(mut vm: Vm, k: u32, s: u32, a0: Value, a1: Value) -> Value needs { Io } fails { Throw } {
+    if k == 36 || k == 37 {
+        // most often there is nothing to replace
+        if a0 is .Str(part) { if a1 is .Str(_) || vm.is_callable(a1) { if find_units(vm.chars(s), vm.chars(part), 0) < 0 { return .Str(s) } } }
+    }
     let u = vm.units(s)
     if k == 36 || k == 37 {
         let ps = vm.to_string(a0)?
@@ -454,18 +514,18 @@ priv fn Vm.string_pattern_op(mut vm: Vm, k: u32, s: u32, a0: Value, a1: Value) -
         let out: Vec<u16> = []
         let end_last: u64 = 0
         for pos in positions {
-            for c in u.slice(end_last, pos) { out.push(c) }
+            append_units(mut out, u[end_last..pos])
             if functional {
                 let r = vm.call(a1, .Undef, [.Str(ps), .Num(pos.to_f64()), .Str(s)])?
                 let rs = vm.to_string(r)?
                 vm.append_str(mut out, rs)
             } else {
                 let rep = get_substitution(pat.view_of(), u.view_of(), pos, [], repl_units.view_of())
-                for c in rep { out.push(c) }
+                append_units(mut out, rep)
             }
             end_last = pos + pat.len()
         }
-        for c in u.slice(end_last, u.len()) { out.push(c) }
+        append_units(mut out, u[end_last..u.len()])
         return vm.new_str(move out)
     }
     if k == 38 || k == 39 || k == 40 {

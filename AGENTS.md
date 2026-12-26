@@ -32,6 +32,10 @@ blood build                              # ./bode
 node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
 ```
 
+To try a change in `lib/` without a build, run with `BODE_DEV_LIB=$PWD/lib`: library modules then come from that
+folder. New modules still need a build, and so does the final test. Do not run `blood check` during a build in the
+same checkout: it makes the build give up.
+
 ## Where things are
 
 | Path | Contents |
@@ -58,6 +62,7 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
+node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.

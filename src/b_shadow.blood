@@ -1,0 +1,199 @@
+/// ShadowRealm: code in a realm of its own that shares nothing but primitives with its creator. A function that
+/// crosses the border is wrapped: a call of the wrapper wraps the arguments and the result, and what is thrown
+/// becomes a TypeError of the caller's realm.
+///
+/// An instance is a `RealmRef` of class CLASS_SHADOW. The realm knows its instance (`Realm.shadow`), which owns the
+/// modules it imports, so that they can go with it.
+namespace bode
+
+pub const CLASS_SHADOW: u8 = 21
+
+pub fn Vm.install_shadow(mut vm: Vm) {
+    let proto = vm.new_plain_proto()
+    vm.intr[I_SHADOW_PROTO] = proto
+    let _ = vm.def_ctor("ShadowRealm", 0, N_SHADOW + 0, proto)
+    let _ = vm.def_method(proto, "evaluate", 1, N_SHADOW + 1)
+    let _ = vm.def_method(proto, "importValue", 2, N_SHADOW + 2)
+    let tag = vm.str_value("ShadowRealm")
+    vm.put(proto, .Sym(SYM_TO_STRING_TAG), tag, F_CONFIGURABLE)
+}
+
+pub fn Vm.native_shadow(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    match id - N_SHADOW {
+        0 => {
+            if nt is .Undef { fail vm.throw_type("Constructor ShadowRealm requires 'new'") }
+            let proto = vm.get_prototype_from_ctor(nt, I_SHADOW_PROTO)?
+            .Obj(vm.new_shadow_realm(proto)?)
+        },
+        1 => {
+            let r = vm.shadow_realm_of(this, "evaluate")?
+            let .Str(s) = a0 else { fail vm.throw_type("Invalid value used as source text") }
+            vm.shadow_evaluate(s, r)?
+        },
+        2 => {
+            let r = vm.shadow_realm_of(this, "importValue")?
+            let spec = vm.to_string(a0)?
+            vm.handles.push(.Str(spec))
+            let .Str(name) = vm.arg(base, argc, 1) else { fail vm.throw_type("The name of the export to import must be a string") }
+            vm.shadow_import(r, spec, name)
+        },
+        3 => {
+            let args: Vec<Value> = []
+            for i in 0..argc { args.push(vm.arg(base, argc, i)) }
+            vm.call_wrapped(vm.native_data(f), this, args)?
+        },
+        // importValue(), when the module is there or could not be loaded: data is [promise, specifier, name]
+        4 => {
+            let rec = vm.native_data(f).obj_id()
+            let p = vm.rec_get(rec, 0).obj_id()
+            let r = try vm.exported_value(a0, vm.rec_get(rec, 1), vm.rec_get(rec, 2))
+            if r is .Ok(v) { vm.resolve_promise(p, v) } else { let ex = vm.exc; vm.reject_promise(p, ex) }
+            .Undef
+        },
+        5 => {
+            let _ = vm.throw_crossing("Cannot import in ShadowRealm", a0)
+            let ex = vm.exc
+            vm.reject_promise(vm.rec_get(vm.native_data(f).obj_id(), 0).obj_id(), ex)
+            .Undef
+        },
+        _ => fail vm.throw_type("unknown ShadowRealm native"),
+    }
+}
+
+/// The realm of a ShadowRealm instance.
+priv fn Vm.shadow_realm_of(mut vm: Vm, this: Value, method: str) -> u32 fails { Throw } {
+    if this is .Obj(o) {
+        if vm.objs[o.to_u64()].class == CLASS_SHADOW { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
+    }
+    fail vm.throw_type("Method ShadowRealm.prototype.$method called on incompatible receiver ${vm.describe(this)}")
+}
+
+priv fn Vm.new_shadow_realm(mut vm: Vm, proto: Value) -> u32 needs { Io } fails { Throw } {
+    let r = vm.new_realm(.Undef)?
+    let ri = r.to_u64()
+    vm.handles.push(.Obj(vm.realm_global(r)))
+    let o = vm.alloc(Kind.RealmRef { id: r }, proto, CLASS_SHADOW)
+    vm.handles.push(.Obj(o))
+    vm.realms[ri].shadow = o
+    vm.realms[ri].no_codegen = vm.realms[vm.realm.to_u64()].no_codegen
+    if !vm.node.on { vm.realms[ri].referrer = vm.mods.base.clone() }
+    if vm.node.shadow is .Obj(hook) {
+        // Node's part: its own copy of the library, made in the new realm
+        let caller = vm.realm
+        vm.enter_realm(r)
+        vm.init_shadow_stacks()
+        let made = try {
+            let sys = vm.install_sys()
+            vm.handles.push(.Obj(sys))
+            let start = vm.library_function("internal/shadow_realm", "sys, main, process")?
+            vm.handles.push(start)
+            vm.call(.Obj(hook), .Undef, [start, .Obj(sys)])?
+        }
+        vm.enter_realm(caller)
+        vm.realms[ri].host = made?
+    }
+    o
+}
+
+/// Runs `source` in realm `r`. The caller's realm parses it, so that a SyntaxError is one of its own.
+priv fn Vm.shadow_evaluate(mut vm: Vm, source: u32, r: u32) -> Value needs { Io } fails { Throw } {
+    let p = vm.compile_indirect_eval(source)?
+    // import() does not start from the file of the caller
+    let from = vm.realms[r.to_u64()].referrer.clone()
+    vm.mods.referrers.insert(vm.protos[p.to_u64()].script, from)
+    let caller = vm.realm
+    vm.enter_realm(r)
+    let res = try vm.run_indirect_eval(p)
+    vm.enter_realm(caller)
+    match res {
+        .Ok(v) => vm.wrap_value(v, caller)?,
+        .Err(_) => { let ex = vm.exc; fail vm.throw_crossing("ShadowRealm evaluate threw", ex) },
+    }
+}
+
+priv fn Vm.shadow_import(mut vm: Vm, r: u32, spec: u32, name: u32) -> Value needs { Io } {
+    let caller = vm.realm
+    let na = vm.atom_of(name)
+    let out = vm.new_promise()
+    vm.handles.push(.Obj(out))
+    let rec = vm.rec_new([.Obj(out), .Str(spec), .Str(na)])
+    vm.handles.push(.Obj(rec))
+    let from = vm.realms[r.to_u64()].referrer.clone()
+    vm.enter_realm(r)
+    let inner = vm.import_from(from, .Str(spec), .Undef, PH_EVALUATION)
+    vm.enter_realm(caller)
+    vm.handles.push(inner)
+    vm.then_native(inner.obj_id(), N_SHADOW + 4, N_SHADOW + 5, .Obj(rec))
+    .Obj(out)
+}
+
+priv fn Vm.exported_value(mut vm: Vm, ns: Value, spec: Value, name: Value) -> Value needs { Io } fails { Throw } {
+    let (.Obj(n), .Str(na)) = (ns, name) else { return .Undef }
+    let key = vm.key_of_atom(na)
+    let r = try {
+        if vm.has_own(n, key)? { vm.get(n, key)? } else { Value.Empty }
+    }
+    let .Ok(v) = r else { let ex = vm.exc; fail vm.throw_crossing("Cannot import in ShadowRealm", ex) }
+    if v is .Empty { fail vm.throw_type("The requested module '${vm.describe(spec)}' does not provide an export named '${vm.describe(name)}'") }
+    vm.wrap_value(v, vm.realm)?
+}
+
+/// A TypeError of the current realm that tells of `ex`, which stays where it is.
+priv fn Vm.throw_crossing(mut vm: Vm, what: str, ex: Value) -> Throw {
+    if vm.terminating { return Throw {} }
+    vm.handles.push(ex)
+    let text = vm.describe(ex)
+    vm.throw_type("$what ($text)")
+}
+
+/// GetWrappedValue: `v` as realm `into` may see it. Fails with a TypeError of the current realm.
+priv fn Vm.wrap_value(mut vm: Vm, v: Value, into: u32) -> Value needs { Io } fails { Throw } {
+    let .Obj(target) = v else { return v }
+    if !vm.is_callable(v) { fail vm.throw_type("${vm.describe(v)} is not a function") }
+    vm.handles.push(v)
+    let caller = vm.realm
+    vm.enter_realm(into)
+    let r = try vm.wrap_callable(target)
+    vm.enter_realm(caller)
+    match r {
+        .Ok(f) => .Obj(f),
+        .Err(_) => { let ex = vm.exc; fail vm.throw_crossing("Cannot wrap target callable", ex) },
+    }
+}
+
+/// WrappedFunctionCreate, in the current realm.
+priv fn Vm.wrap_callable(mut vm: Vm, target: u32) -> u32 needs { Io } fails { Throw } {
+    let f = vm.native_closure(N_SHADOW + 3, 0, .Obj(target))
+    vm.handles.push(.Obj(f))
+    let len: f64 = 0.0
+    if vm.has_own(target, .Atom(A_LENGTH))? {
+        if vm.get(target, .Atom(A_LENGTH))? is .Num(n) {
+            if !std.f64.is_nan(n) { len = std.f64.max(0.0, std.f64.trunc(n)) }
+        }
+    }
+    vm.put(f, .Atom(A_LENGTH), .Num(len), F_CONFIGURABLE)
+    let name = vm.get(target, .Atom(A_NAME))?
+    vm.put(f, .Atom(A_NAME), if name is .Str(_) { name } else { Value.Str(A_EMPTY) }, F_CONFIGURABLE)
+    f
+}
+
+/// [[Call]] of a wrapped function; the current realm is the one it was made for.
+priv fn Vm.call_wrapped(mut vm: Vm, target: Value, this: Value, args: Vec<Value>) -> Value needs { Io } fails { Throw } {
+    let caller = vm.realm
+    let r = vm.realm_of_callable(target.obj_id())?
+    let that = vm.wrap_value(this, r)?
+    vm.handles.push(that)
+    let given: Vec<Value> = []
+    for a in args {
+        let v = vm.wrap_value(a, r)?
+        vm.handles.push(v)
+        given.push(v)
+    }
+    let res = try vm.call(target, that, given)
+    vm.enter_realm(caller)
+    match res {
+        .Ok(v) => vm.wrap_value(v, caller)?,
+        .Err(_) => { let ex = vm.exc; fail vm.throw_crossing("WrappedFunction threw", ex) },
+    }
+}

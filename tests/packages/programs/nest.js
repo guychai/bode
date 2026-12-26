@@ -1,0 +1,4 @@
+require('reflect-metadata');const {Module,Controller,Get,Param,Injectable,ParseIntPipe}=require('@nestjs/common');const {NestFactory}=require('@nestjs/core');
+const d=(ds,t,k,pd)=>{const x=k?Object.getOwnPropertyDescriptor(t,k):undefined;for(const f of ds.reverse())k?f(t,k,x):f(t);if(k)Object.defineProperty(t,k,x)};
+class S{hi(n){return{n:n*2}}} d([Injectable()],S);class C{constructor(s){this.s=s} get(i){return this.s.hi(i)}} Param('id',ParseIntPipe)(C.prototype,'get',0);d([Get('/x/:id')],C.prototype,'get');Reflect.defineMetadata('design:paramtypes',[S],C);d([Controller()],C);class M{} d([Module({controllers:[C],providers:[S]})],M);
+(async()=>{const a=await NestFactory.create(M,{logger:false});await a.listen(0);const u=await a.getUrl();for(const p of ['/x/4','/x/a','/n']){const r=await fetch(u.replace('[::1]','localhost')+p);console.log(r.status,await r.text())}await a.close()})();

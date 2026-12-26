@@ -4,6 +4,7 @@
 //   node tools/nodetest.mjs [names...] [--jobs N] [--timeout MS] [--bin ./bode] [--verbose]
 //                           [--save] [--compare] [--failures] [--shard I/N] [--out FILE] [--merge FILE...] [--rerun FILE]
 //
+// --internals runs only the tests that reach into Node's internals, to see which of them say something about bode after all.
 // --rerun runs only the tests that failed in FILE (written by --out) and updates it.
 //
 // A name is a suite ("es-module"), a file, or the start of a test name after "test-" ("fs-read").
@@ -20,7 +21,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ADDON_SUITES, addonDirs, buildAddons } from './build_addons.mjs';
+import { ADDON_SUITES, FIXTURES, addonDirs, buildAddons } from './build_addons.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
@@ -28,7 +29,13 @@ const TEST = path.join(NODE_DIR, 'test');
 // tests change into it; a checkout of the tests alone does not have it
 fs.mkdirSync(path.join(NODE_DIR, 'lib'), { recursive: true });
 const OUT_DIR = path.join(ROOT, 'tests/node');
-const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', ...ADDON_SUITES];
+const SUITES = ['parallel', 'sequential', 'es-module', 'test-runner', 'async-hooks', 'trace_events', 'module-hooks', 'client-proxy', 'report', 'wasi', 'wasm-allocation', 'wpt', 'ffi', 'sea',
+  'abort', 'message', 'pseudo-tty', 'pummel', 'test426', ...ADDON_SUITES];
+/** Suites whose tests pass when they print what the .out file beside them says; `*` stands for anything. */
+const OUTPUT_SUITES = ['message', 'pseudo-tty'];
+const outputOf = (file) => (OUTPUT_SUITES.includes(file.split('/')[0]) ? path.join(TEST, file.replace(/\.m?js$/, '.out')) : null);
+/** Tests of these suites are made to take long. */
+const PATIENCE = { wpt: 240000, pummel: 120000, test426: 60000 };
 
 const o = { names: [], jobs: os.cpus().length, timeout: 15000, bin: path.join(ROOT, 'bode'), merge: [] };
 const argv = process.argv.slice(2);
@@ -41,7 +48,7 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === '--rerun') o.rerun = path.resolve(argv[++i]);
   else if (a === '--out') o.out = path.resolve(argv[++i]);
   else if (a === '--merge') { while (argv[i + 1] && !argv[i + 1].startsWith('--')) o.merge.push(path.resolve(argv[++i])); }
-  else if (['--save', '--compare', '--failures', '--verbose'].includes(a)) o[a.slice(2)] = true;
+  else if (['--save', '--compare', '--failures', '--verbose', '--internals'].includes(a)) o[a.slice(2)] = true;
   else if (a.startsWith('-')) { console.error(`unknown option ${a}`); process.exit(2); }
   else o.names.push(a.replace(/^(third_party\/node\/)?test\//, ''));
 }
@@ -49,15 +56,16 @@ for (let i = 0; i < argv.length; i++) {
 function collect() {
   const all = [];
   for (const dir of ADDON_SUITES.flatMap(addonDirs)) for (const f of fs.readdirSync(path.join(TEST, dir))) if (f.endsWith('.js')) all.push(`${dir}/${f}`);
-  for (const s of SUITES) if (!ADDON_SUITES.includes(s)) for (const f of fs.readdirSync(path.join(TEST, s))) if (/^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
+  for (const s of SUITES) if (!ADDON_SUITES.includes(s)) for (const f of fs.readdirSync(path.join(TEST, s))) if (OUTPUT_SUITES.includes(s) ? /\.m?js$/.test(f) && fs.existsSync(outputOf(`${s}/${f}`)) : /^test-.*\.(js|mjs|cjs)$/.test(f)) all.push(`${s}/${f}`);
   if (o.names.length === 0) return all.sort();
   const picked = new Set();
   for (const n of o.names) {
     if (fs.existsSync(path.join(TEST, n)) && fs.statSync(path.join(TEST, n)).isFile()) { picked.add(n); continue; }
     let hit = false;
     for (const t of all) if (t.startsWith(`${n}/`) || t.split('/')[1].startsWith(`test-${n}`)) { picked.add(t); hit = true; }
-    if (!hit) { console.error(`no test matches ${n}`); process.exit(2); }
+    if (!hit) console.error(`no test matches ${n}`);
   }
+  if (picked.size === 0) process.exit(2);
   return [...picked].sort();
 }
 
@@ -73,20 +81,27 @@ function wrongAddon(file) {
 }
 
 /** Internals of Node that exist here under the same names. */
-const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants']);
+const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants', 'ffi']);
 const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding', 'internal/webidl', 'internal/crypto/keys', 'internal/crypto/util', 'internal/crypto/webidl', 'internal/crypto/x509']);
+/** Functions of V8 that only tell its compilers what to do. */
+const HINTS = new Set(['PrepareFunctionForOptimization', 'OptimizeFunctionOnNextCall', 'WaitForBackgroundOptimization']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
   const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
+  // the binding 'debug' is only there, and only used, in debug builds
+  const absent = (b) => !BINDINGS.has(b) && !(b === 'debug' && /\bisDebug\b/.test(src));
   const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
-  if (bindings.some((b) => !BINDINGS.has(b)) || internals.some((m) => !INTERNALS.has(m))) return 'uses Node internals';
-  if (flags.some((f) => /^--(allow-natives-syntax|inspect|prof|cpu-prof|heap-prof|perf|build-snapshot|experimental-quic|build-sea|max-semi|interpreted-frames|jitless|no-opt)/.test(f))) return 'V8 or build flag';
-  if (/require\(['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]\)|from ['"](node:)?(inspector(\/promises)?|quic|ffi|sea)['"]/.test(src)) return 'inspector, quic, ffi';
+  if (bindings.some(absent) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
+  if (o.internals) return 'not asked for';
+  if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
+  if (flags.some((f) => /^--(prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (/require\(['"](node:)?quic['"]\)|from ['"](node:)?quic['"]/.test(src)) return 'quic';
   return null;
 }
 
 const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
 const MEM = process.env.BODE_TEST_MEM || 3000000000;
+const PTY = ['python3', path.join(NODE_DIR, 'tools/pseudo-tty.py')]; // runs a program on a terminal
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
 function killGroup(child) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
@@ -109,16 +124,18 @@ function run(file, slot) {
   const { flags, env, na } = parse(file);
   if (na) return Promise.resolve({ file, status: 'na', why: na });
   return new Promise((resolve) => {
-    const args = [...flags, path.join(TEST, file)];
-    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, o.bin, ...args]] : [o.bin, args];
+    const args = [...flags, path.join(TEST, file)], expected = outputOf(file), terminal = file.startsWith('pseudo-tty/');
+    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, ...(terminal ? PTY : []), o.bin, ...args]] : terminal ? [PTY[0], [PTY[1], o.bin, ...args]] : [o.bin, args];
+    const input = path.join(TEST, file.replace(/\.js$/, '.in')), stdin = terminal && fs.existsSync(input) ? fs.openSync(input) : 'ignore';
     const start = Date.now();
     const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid * 100 + slot}`, TEST_THREAD_ID: `${slot}` };
     delete base.NODE_OPTIONS;
     delete base.NODE_PATH;
-    const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const child = spawn(cmd, argv, { cwd: NODE_DIR, env: base, stdio: [stdin, 'pipe', 'pipe'], detached: true });
+    if (stdin !== 'ignore') fs.closeSync(stdin);
     running.add(child);
     let out = '', err = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, file.startsWith('wpt/') ? Math.max(o.timeout, 240000) : o.timeout); // those are hundreds of tests each
+    const timer = setTimeout(() => { timedOut = true; killGroup(child); }, Math.max(o.timeout, PATIENCE[file.split('/')[0]] ?? 0));
     child.stdout.on('data', (d) => { if (out.length < 65536) out += d; });
     child.stderr.on('data', (d) => { if (err.length < 65536) err += d; });
     child.on('exit', () => setTimeout(() => { killGroup(child); child.stdout.destroy(); child.stderr.destroy(); }, 200).unref());
@@ -129,10 +146,23 @@ function run(file, slot) {
       const ms = Date.now() - start;
       if (timedOut) return resolve({ file, status: 'fail', why: 'timeout', ms });
       if (signal) return resolve({ file, status: 'fail', why: `killed by ${signal}`, ms });
+      if (expected) {
+        const why = difference(fs.readFileSync(expected, 'utf8'), out + err, path.basename(file));
+        return resolve({ file, status: why ? 'fail' : 'pass', why, ms, output: why && o.verbose ? out + err : undefined });
+      }
       if (code === 0) return resolve({ file, status: /^1\.\.0 # Skipped/m.test(out) ? 'selfskip' : 'pass', ms });
       resolve({ file, status: 'fail', why: reason(out, err) || `exit ${code}`, ms, output: o.verbose ? out + err : undefined });
     });
   });
+}
+
+/** Where the output of a test is not what its .out file says, or undefined. Blank lines do not count. */
+function difference(expected, actual, basename) {
+  const got = actual.split('\n').map((l) => l.trimEnd()).filter((l) => l && !/^(==|\*\*)/.test(l));
+  const want = expected.split('\n').map((l) => l.trimEnd()).filter(Boolean).map((l) => l.replaceAll('%(basename)s', basename).replaceAll('%%', '%'));
+  const i = want.findIndex((l, k) => got[k] === undefined || !new RegExp(`^${l.split('*').map((x) => RegExp.escape(x)).join('.*')}$`).test(got[k]));
+  if (i >= 0) return `line ${i + 1}: expected ${JSON.stringify(want[i])}, got ${JSON.stringify(got[i])}`;
+  return got.length > want.length ? `unexpected line: ${JSON.stringify(got[want.length])}` : undefined;
 }
 
 /** The most telling line of a failing test's output. */
@@ -153,7 +183,9 @@ if (o.merge.length > 0) {
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
   // a library of V8's API is only built for tests that load it without calling it
-  notBuilt = await buildAddons(new Set(tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`))));
+  notBuilt = await buildAddons(new Set([...tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`)),
+    ...Object.entries(FIXTURES).filter(([suite]) => tests.some((t) => t.startsWith(`${suite}/`))).map(([, dir]) => dir)]));
+  for (const [dir, errors] of notBuilt) if (Object.values(FIXTURES).includes(dir)) { console.error(`${dir}: ${Object.values(errors)[0]}`); process.exit(2); }
   let next = 0;
   // those in sequential/ use fixed ports and the like: one at a time
   const alone = tests.filter((t) => t.startsWith('sequential/'));

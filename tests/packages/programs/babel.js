@@ -1,0 +1,1 @@
+const b=require('@babel/core');console.log(b.transformSync('const A=({x,...r})=><div {...r}>{x?.y ?? 1}</div>; class Q{#p=1;static async *g(){yield* [1]}}; export default A;',{presets:[['@babel/preset-env',{targets:'ie 11'}],'@babel/preset-react'],configFile:false,babelrc:false}).code);

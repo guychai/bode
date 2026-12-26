@@ -1,0 +1,2 @@
+const f=require('fastify')({logger:false});f.get('/h/:n',{schema:{params:{type:'object',properties:{n:{type:'integer'}}},response:{200:{type:'object',properties:{n:{type:'integer'},s:{type:'string'}}}}}},async(q)=>({n:q.params.n,s:'ok',drop:1}));
+(async()=>{let r=await f.inject('/h/3');console.log(r.statusCode,r.body);r=await f.inject('/h/zz');console.log(r.statusCode,r.body);await f.listen({port:0});r=await fetch(`http://localhost:${f.server.address().port}/h/9`);console.log(await r.text());await f.close()})();

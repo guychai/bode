@@ -1,0 +1,10 @@
+const express=require('express'),http=require('http');const app=express();app.use(require('helmet')());app.use(require('compression')({threshold:0}));app.use(require('cors')());app.use(require('cookie-parser')('s'));app.use(express.json());
+const upload=require('multer')();
+app.get('/u/:id',(q,r)=>r.json({id:q.params.id,q:q.query,c:q.cookies}));app.post('/j',(q,r)=>r.status(201).send(q.body));app.post('/f',upload.any(),(q,r)=>r.json({b:q.body,f:q.files.map(f=>[f.originalname,f.size])}));app.use(express.static(__dirname));app.use((e,q,r,n)=>r.status(500).send(e.message));
+app.get('/t',()=>{throw new Error('boom')});
+const s=app.listen(0,async()=>{const u=`http://localhost:${s.address().port}`;
+ let r=await fetch(u+'/u/7?a=1&b[]=2',{headers:{cookie:'x=y'}});console.log(r.status,await r.text(),[...r.headers.keys()].sort().join());
+ r=await fetch(u+'/j',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({a:[1,{b:2}]})});console.log(r.status,await r.json());
+ const f=new FormData();f.append('k','v');f.append('file',new Blob(['hello']),'a.txt');r=await fetch(u+'/f',{method:'POST',body:f});console.log(r.status,await r.json());
+ r=await fetch(u+'/t');console.log(r.status,(await r.text()).split('\n')[0]);r=await fetch(u+'/none');console.log(r.status);
+ const ax=await require('axios').get(u+'/u/ax');console.log(ax.status,ax.data);s.close();});
