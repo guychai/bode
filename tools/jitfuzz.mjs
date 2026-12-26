@@ -126,7 +126,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 98);
+    const pick = r.int(d > 2 ? 15 : 99);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -293,6 +293,10 @@ class Maker {
         const names = ['p', 'q', 'a', '0: n0', "'k1': n1", 'p: { length }', 'q = x', 'a: inst.over', "[key]: n2", 'z: z'].filter(() => r.chance(0.3)).join(', ');
         const target = r.of(['rest', 'rest', 'o.left', 'arr[0]']);
         return `${pad}try { for (let j = 0; j < ${r.of([2, 30])}; j++) { let p, q, a, n0, n1, n2, length, rest; ({ ${names}${names && ', '}...${target} } = ${w}); if (j % 9 === 1) log(${target}, p, q, a, n0, Object.keys(${target})); } delete o.left; } catch (e) { log(e.name, x); }\n`;
+      }
+      case 98: { // classes without a constructor of their own hand on the arguments; many objects, so that one of them needs a collection
+        const own = r.of(['', '', 'tag = 7;', '#n = 1; n() { return this.#n; }']), args = r.of(['j', 'j, null', '...[j, y]', 'j, { a: j }, s', '']);
+        return `${pad}try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
