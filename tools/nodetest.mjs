@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ADDON_SUITES, FIXTURES, addonDirs, buildAddons } from './build_addons.mjs';
+import { missingInternals } from './node_internals.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_DIR = process.env.BODE_NODE_TESTS || path.join(ROOT, 'third_party/node');
@@ -80,21 +81,14 @@ function wrongAddon(file) {
   return sources.some((s) => /<openssl\//.test(s)) ? 'C API of OpenSSL' : null;
 }
 
-/** Internals of Node that exist here under the same names. */
-const BINDINGS = new Set(['trace_events', 'uv', 'cares_wrap', 'constants', 'ffi']);
-const INTERNALS = new Set(['internal/trace_events', 'internal/test/binding', 'internal/webidl', 'internal/crypto/keys', 'internal/crypto/util', 'internal/crypto/webidl', 'internal/crypto/x509']);
 /** Functions of V8 that only tell its compilers what to do. */
 const HINTS = new Set(['PrepareFunctionForOptimization', 'OptimizeFunctionOnNextCall', 'WaitForBackgroundOptimization']);
 /** Why a test says nothing about Node's public behaviour, or null. */
 function notApplicable(src, flags) {
-  const bindings = [...src.matchAll(/\binternalBinding\(\s*([^)]*)\)/g)].map((m) => m[1].replace(/['"]/g, ''));
-  // the binding 'debug' is only there, and only used, in debug builds
-  const absent = (b) => !BINDINGS.has(b) && !(b === 'debug' && /\bisDebug\b/.test(src));
-  const internals = [...src.matchAll(/(?:require\(|from\s+)['"](internal\/[^'"]+)['"]/g)].map((m) => m[1]);
-  if (bindings.some(absent) || internals.some((m) => !INTERNALS.has(m))) return o.internals ? null : 'uses Node internals';
+  if (missingInternals(src).length > 0) return o.internals ? null : 'uses Node internals';
   if (o.internals) return 'not asked for';
   if (flags.includes('--allow-natives-syntax') && [...src.matchAll(/%([A-Z]\w+)\(/g)].some((m) => !HINTS.has(m[1]))) return 'V8 or build flag';
-  if (flags.some((f) => /^--(prof|perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
+  if (flags.some((f) => /^--(perf|experimental-quic|max-semi|interpreted-frames|no-opt)/.test(f))) return 'V8 or build flag';
   if (/require\(['"](node:)?quic['"]\)|from ['"](node:)?quic['"]/.test(src)) return 'quic';
   return null;
 }
