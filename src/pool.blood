@@ -62,6 +62,8 @@ pub enum Got {
     Names(Vec<(Vec<u8>, u8)>),
     /// Bytes for the view the call was given, or the number of an error.
     Filled(i64, Vec<u8>),
+    /// An operation on a file that goes on with another call: it waits in `Pool.paused`.
+    Paused,
     /// An error and the path it is about.
     Failed(i64, Vec<u8>),
     /// A step of a compression stream: output, input left, failure.
@@ -95,6 +97,7 @@ pub struct Pool {
     slots: Vec<PoolSlot> = []
     free: Vec<u32> = []
     pins: Vec<PoolPin> = []
+    paused: Vec<Option<FileCall>> = []
     /// Whether there can be a Vec over memory that is not its own.
     lends: bool = false
 }
@@ -230,7 +233,9 @@ priv fn PoolJob.run(mut j: PoolJob, stop: bool) -> bool needs { Native, Libc, st
         .File(x) => {
             let f = x
             over = f.run(j.input.view_of(), stop)
-            if over { j.got = std.mem.replace(mut f.got, .Nothing) } else { j.work = .File(move f) }
+            j.got = std.mem.replace(mut f.got, .Nothing)
+            // it goes on, in the pool or when the main thread says so
+            if !over || j.got is .Paused { j.work = .File(move f) }
         },
     }
     if over {
@@ -386,6 +391,13 @@ priv fn Vm.pool_finish(mut vm: Vm, i: u32, move done: Option<PoolJob>) -> Value 
     match move std.mem.replace(mut job.work, .Nothing) {
         .Feed(c) => { vm.node.crypts[s.stream] = move c },
         .Zlib(z, _, _) => { vm.node.zstreams[s.stream] = move z },
+        .File(f) => if job.got is .Paused {
+            let at = vm.node.pool.paused.len()
+            for i in 0..at { if vm.node.pool.paused[i] is .None { at = i } }
+            if at == vm.node.pool.paused.len() { vm.node.pool.paused.push(.None) }
+            vm.node.pool.paused[at] = .Some(move f)
+            return .Obj(vm.new_array([.Num(4.0), .Num(at.to_f64())]))
+        },
         _ => {},
     }
     // `target` may be all that refers to the view
@@ -415,6 +427,7 @@ priv fn Vm.pour(mut vm: Vm, target: Value, offset: u64, from: [u8]) {
 pub fn Vm.got_value(mut vm: Vm, move got: Got, target: Value, offset: u64, raw: bool) -> Value needs { Io } {
     match move got {
         .Nothing => .Undef,
+        .Paused => .Undef,
         .Num(n) => vm.num(n),
         .Truth(b) => .Bool(b),
         // where a string was asked for, but for what may be longer than one can be
@@ -540,13 +553,19 @@ priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, 
         let z = std.mem.replace(mut vm.node.zstreams[s.stream], ZStream { mode: -1 })
         return .Some((PoolJob { work: .Zlib(move z, i1, room), input: move input, lent: pin != 0 }, move s))
     }
+    if k == 602 {
+        if i0.to_u64() >= vm.node.pool.paused.len() { return .None }
+        let .Some(f) = std.mem.replace(mut vm.node.pool.paused[i0.to_u64()], .None) else { return .None }
+        s.raw = f.text
+        return .Some((PoolJob { work: .File(move f) }, move s))
+    }
     if k <= 11 || k == 16 || k >= 595 && k < 605 {
         let f = vm.file_args(k, base, argc)
+        if k == 595 { s.raw = f.text }
         let job = PoolJob { work: .File(move f) }
         // read(fd, view, offset, …), readv(fd, views, …)
         if k == 2 { s.target = vm.arg(base, argc, 1); s.offset = std.num.max(vm.int_arg(base, argc, 2), 0).to_u64() }
         if k == 600 { s.target = vm.arg(base, argc, 1) }
-        if k == 595 { s.raw = vm.to_boolean(vm.arg(base, argc, 2)) }
         if k == 9 { s.raw = vm.to_boolean(vm.arg(base, argc, 1)) }
         if k == 3 || k == 596 {
             if k == 3 { vm.flush_out() }

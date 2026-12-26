@@ -2,7 +2,8 @@
 /// those made of several calls, which a thread does in one go. `node:fs` uses the latter for its synchronous functions as well.
 ///
 ///     readFile(path or descriptor, flags, as text): the bytes, or as text a string if it is not too long; [step, errno] with step 0 open, 1 stat, 2 read; [3, size] when it is too
-///         large; -1000 for what may have to wait for another process, which is then not opened
+///         large; -1000 for what may have to wait for another process, which is then not opened. With a fourth argument that is true, a
+///         file of more than one piece is read in steps: [4, number], and readOn(number) does the next one
 ///     writeFile(path or descriptor, data, flags, mode, sync): 0, or [step, errno] with step 0 open, 1 write, 2 fsync; -1000 for a FIFO
 ///     copyFile(from, to, mode): 0 or errno
 ///     removeTree(path, whether it is a directory): 0, or [errno, path]
@@ -27,6 +28,10 @@ pub struct FileCall {
     fd: i32 = -1
     own: bool = false
     begun: bool = false
+    /// Whether the main thread is told after each piece, and whether all is read.
+    steps: bool = false
+    text: bool = false
+    full: bool = false
     buf: Vec<u8> = []
     at: u64 = 0
     size: u64 = 0
@@ -42,6 +47,7 @@ pub fn Vm.file_args(vm: Vm, k: u32, base: u64, argc: u64) -> FileCall {
     // path operations have a number first; the data of write, writeFile and writev goes another way
     if k == 4 || k == 5 || k == 6 { c.a = vm.bytes_arg(vm.arg(base, argc, 1)); if k == 6 { c.b = vm.bytes_arg(vm.arg(base, argc, 2)) } }
     else if !(a0 is .Num(_)) { c.a = vm.bytes_arg(a0) }
+    if k == 595 { c.text = vm.to_boolean(vm.arg(base, argc, 2)); c.steps = vm.to_boolean(vm.arg(base, argc, 3)) }
     if k == 597 { c.b = vm.bytes_arg(vm.arg(base, argc, 1)) }
     if a0 is .Num(n0) { if k == 10 || k == 595 || k == 596 { c.fd = n0.to_i32() } } else { c.own = true }
     if k == 600 { for b in vm.bytes_list(vm.arg(base, argc, 1)) { c.size += b.len() } }
@@ -156,7 +162,7 @@ pub fn FileCall.run(mut c: FileCall, input: [u8], stop: bool) -> bool needs { Na
             for i in 0..7u64 { out.push(w.w[i].to_f64()) }
             c.got = if r < 0 { .Num(r) } else { .Nums(move out) }
         },
-        595 => return c.read_file(stop),
+        595 | 602 => return c.read_file(stop),
         596 => return c.write_file(input, stop),
         597 => { c.got = .Num(copy_file(c.a.view_of(), c.b.view_of(), n2)) },
         598 => return c.remove_tree(),
@@ -184,6 +190,7 @@ priv fn FileCall.end(mut c: FileCall, move got: Got) -> bool needs { Libc } {
 
 priv fn FileCall.read_file(mut c: FileCall, stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
     if stop { return c.end(.Nothing) }
+    if c.full { return c.read_over() }
     if !c.begun {
         c.begun = true
         let st = StatxBuf { w: [0; 32] }
@@ -200,21 +207,28 @@ priv fn FileCall.read_file(mut c: FileCall, stop: bool) -> bool needs { Native, 
         c.size = if file_kind(st) == KIND_FILE { st.w[5] } else { 0 }
         if c.size > FILE_MAX { return c.end(.Nums([3.0, c.size.to_f64()])) }
         c.buf = Vec.filled(if c.size > 0 { c.size } else { 65536 }, 0u8)
+        if c.size <= FILE_PIECE { c.steps = false }
+        if c.steps { c.got = .Paused; return true }
     }
     let piece = c.at + FILE_PIECE
     loop {
         if c.at == c.buf.len() {
-            if c.size > 0 && c.at == c.size { break }
+            if c.size > 0 && c.at == c.size { c.full = true; break }
             if c.at > FILE_MAX { return c.end(.Nums([3.0, c.at.to_f64()])) }
             c.buf.resize_u8(c.at * 2, 0u8)
         }
-        if c.at >= piece { return false }
+        if c.at >= piece { c.got = .Paused; return c.steps }
         let n = sys_read(c.fd, mut c.buf[c.at..std.num.min(c.buf.len(), piece)], -1)
         if n == -11 { wait_for(c.fd, 1); continue }
         if n < 0 { return c.end(failed_at(2.0, n)) }
-        if n == 0 { break }
+        if n == 0 { c.full = true; break }
         c.at += n.to_u64()
     }
+    if c.steps { c.got = .Paused; return true }
+    c.read_over()
+}
+
+priv fn FileCall.read_over(mut c: FileCall) -> bool needs { Libc } {
     let b = std.mem.replace(mut c.buf, [])
     // most of the room was for nothing
     if c.at < b.len() / 2 { b = b.slice(0, c.at) } else { b.truncate(c.at) }
