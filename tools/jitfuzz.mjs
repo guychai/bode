@@ -126,7 +126,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 94);
+    const pick = r.int(d > 2 ? 15 : 97);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -216,7 +216,7 @@ class Maker {
       }
       case 70: case 71: case 72: { // for...of over what changes, and is left in every way
         const v = `v${this.names++}`, from = r.of(['arr', 'arr', 'NUMS', 'st', 'mp', 's', '"a\\u{1f600}b"', 'ta', 'mp.keys()', 'st.values()', 'arr.entries()', 'mp.values()', 'gen(5)', 'closes()', 'null', 'x', '[[1, 2], [3], "ab"]', 'mp.entries()']);
-        const body = () => r.of([`if (n > ${r.int(5)}) break;`, `if (n === ${r.int(4)}) continue;`, `if (n === ${r.int(6)}) throw new RangeError("of");`, `if (n === 2) return [x, n];`, `if (n < 3) arr.push?.(n);`, `if (n === 1) arr.length = 1;`, `if (n < 4) st.add(n + 100);`, `if (n === 1) mp.delete("p");`, `if (n === 2) st.clear();`, `log(${v});`, `z = ${v};`, `c = (c + (${v} | 0)) | 0;`, `keep = () => ${v};`, `try { if (n === 2) continue; if (n === 4) break; } finally { c++; }`, `x = ${v};`]);
+        const body = () => r.of([`if (n > ${r.int(5)}) break;`, `if (n === ${r.int(4)}) continue;`, `if (n === ${r.int(6)}) throw new RangeError("of");`, `if (n === 2) return [x, n];`, `if (n < 3 && arr.length < 50) arr.push?.(n);`, `if (n === 1) arr.length = 1;`, `if (n < 4) st.add(n + 100);`, `if (n === 1) mp.delete("p");`, `if (n === 2) st.clear();`, `log(${v});`, `z = ${v};`, `c = (c + (${v} | 0)) | 0;`, `keep = () => ${v};`, `try { if (n === 2) continue; if (n === 4) break; } finally { c++; }`, `x = ${v};`]);
         const head = r.of([`const ${v}`, `const ${v}`, `let ${v}`, `var ${v}`, 'z', 'o.p']), pattern = r.chance(0.2) ? `const [${v}, w = ${r.of(SMALL)}]` : head;
         return `${pad}try { let n = 0; for (${pattern} of ${from}) { ${pattern === 'z' || pattern === 'o.p' ? `const ${v} = z; ` : ''}${body()} ${body()} if (++n > 30) break; } log(n); } catch (e) { log(e); }\n`;
       }
@@ -274,6 +274,19 @@ class Maker {
       case 93: { // methods that give iterators
         const it = r.of(['arr.entries()', 'arr.keys()', 'arr.values()', '[1, , s].entries()', 'new Map([[1, x], ["a", y]]).keys()', 'new Map([[1, x], ["a", y]]).values()', 'new Map([[x, 1]]).entries()', 'new Set([x, y, s]).values()', 'new Set([x, 1]).entries()', 'ta.entries()', 'ta.values()', 'ta']);
         return `${pad}try { for (const ${r.of(['v', '[v]', '[v, w = c]'])} of ${it}) { log(v); if (c++ % 5 === 4) ${r.of(['break', 'continue', 'throw c'])}; } } catch (e) { log(e.name || e); }\n`;
+      }
+      case 94: { // questions about own properties, with keys and objects of every kind
+        const w = r.of(['o', 'q', 'inst', 'arr', 'ta', 's', 'many', 'z', 'x', 'st']), k = r.of(["'p'", "'q'", 'key', "'length'", '1', 'j', 'x', "'k' + j", "'over'", "'v'"]);
+        return `${pad}try { for (let j = 0; j < ${r.of([3, 20])}; j++) if (${r.of([`${w}.hasOwnProperty(${k})`, `Object.hasOwn(${w}, ${k})`, `Object.prototype.hasOwnProperty.call(${w}, ${k})`])}) c++; else y = Array.isArray(${w}) ? j : ${this.num(2)}; log(c, y); } catch (e) { log(e.name); }\n`;
+      }
+      case 95: { // Array.from with a function, and going through sets and maps with one
+        const f = r.of(['(v, i) => v', '(v, i) => i * 2 + x', 'function (v, i) { x++; return [this === undefined, v, arguments.length]; }', '(v) => { if (v === 2) throw new RangeError("from"); return v; }', 'helper', '(v, k, w) => { c++; y = w === undefined ? v : k; }']);
+        return `${pad}try { ${r.of([`log(Array.from(${r.of(['arr', '[1, 2, 3]', '[1, , x]', '{ length: 4 }', '{ length: 2, 1: x }', 's', 'st', 'mp', 'ta', 'new Set([x, y])'])}, ${f}))`, `new Map([[1, x], ["a", y], [2, s]]).forEach(${f})`, `new Set([x, y, 2]).forEach(${f})`, `mp.forEach(${f})`, `st.forEach(${f}, o)`])}; log(x, y, c); } catch (e) { log(e.name, x); }\n`;
+      }
+      case 96: { // classes with fields
+        const v = () => r.of(['x', 'y', 'this.a', '[this.a, y]', '{ x, a: this.a }', '() => this.a', 'x > 2 ? 1 : "no"', 'this.b?.c ?? 5', 'inc()', '`t${x}`', this.num(2)]);
+        const body = () => `${r.of(['', `a = ${v()}; `, 'a; '])}${r.of(['', `b = ${v()}; `, `#p = ${v()}; peek() { return this.#p; } `])}${r.of(['', `[key] = ${v()}; `, `s = ${v()}; `, '#m() { return this.a; } get m() { return this.#m(); } '])}`;
+        return `${pad}try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }

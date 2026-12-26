@@ -253,16 +253,39 @@ pub fn Vm.array_species_create(mut vm: Vm, orig: u32, len: u64) -> u32 needs { I
 
 /// True for an array that gives plain arrays as results: `constructor` and its @@species are the
 /// original ones.
-priv fn Vm.has_plain_species(vm: Vm, o: u32) -> bool {
-    let ap = vm.intr[I_ARRAY_PROTO]
-    let ctor = vm.intr[I_ARRAY]
-    if ap == NONE || ctor == NONE || !vm.is_array(o) { return false }
-    if vm.objs[o.to_u64()].props.len() > 0 || vm.objs[o.to_u64()].proto.obj_id() != ap { return false }
-    if vm.peek_data(ap, .Atom(A_CONSTRUCTOR)).obj_id() != ctor { return false }
-    let pi = vm.find_prop(ctor, .Sym(SYM_SPECIES))
-    if pi == NONE { return false }
-    let p = vm.objs[ctor.to_u64()].props[pi.to_u64()]
-    p.flags & F_ACCESSOR != 0 && vm.builtin_id(p.value) == N_ARRAY + 4
+priv fn Vm.has_plain_species(mut vm: Vm, o: u32) -> bool {
+    if !vm.is_array(o) || vm.objs[o.to_u64()].props.len() > 0 { return false }
+    let .Obj(p) = vm.objs[o.to_u64()].proto else { return false }
+    p == vm.intr[I_ARRAY_PROTO] && vm.raw_kinds().kinds & RAW_SPECIES != 0
+}
+
+/// Looks for `v` in what array `o` has in its dense storage from `from` on, as indexOf does or, with `nan`, includes. Gives the place and true, or false and
+/// where a search has to go on that looks at the prototypes too.
+priv fn Vm.dense_find(vm: Vm, o: u32, from: u64, v: Value, nan: bool) -> (u64, bool) {
+    let oi = o.to_u64()
+    let n = vm.dense_len(o)
+    match v {
+        .Num(x) => {
+            if std.f64.is_nan(x) {
+                for i in from..n {
+                    match vm.objs[oi].elems[i] { .Num(y) => if nan && std.f64.is_nan(y) { return (i, true) }, .Empty => return (i, false), _ => {} }
+                }
+                return (std.num.max(n, from), false)
+            }
+            for i in from..n {
+                match vm.objs[oi].elems[i] { .Num(y) => if x == y { return (i, true) }, .Empty => return (i, false), _ => {} }
+            }
+        },
+        .Obj(x) => for i in from..n {
+            match vm.objs[oi].elems[i] { .Obj(y) => if x == y { return (i, true) }, .Empty => return (i, false), _ => {} }
+        },
+        _ => for i in from..n {
+            let w = vm.objs[oi].elems[i]
+            if w is .Empty { return (i, false) }
+            if vm.strict_equals(w, v) { return (i, true) }
+        },
+    }
+    (std.num.max(n, from), false)
 }
 
 /// True when all elements of array `o` are in its dense storage and more can be added.
@@ -428,7 +451,9 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if len == 0 { return .Num(-1.0) }
             let start = vm.relative_index(a1, len, 0)?
-            for i in start..len {
+            let (at, found) = vm.dense_find(o, start, a0, false)
+            if found { return if at < len { .Num(at.to_f64()) } else { .Num(-1.0) } }
+            for i in at..len {
                 if vm.has_index(o, i)? {
                     let v = vm.get_index(o, i)?
                     if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
@@ -460,7 +485,9 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if len == 0 { return .Bool(false) }
             let start = vm.relative_index(a1, len, 0)?
-            for i in start..len {
+            let (at, found) = vm.dense_find(o, start, a0, true)
+            if found { return .Bool(at < len) }
+            for i in at..len {
                 let v = vm.get_index(o, i)?
                 if vm.same_value_zero(v, a0) { return .Bool(true) }
             }
@@ -549,6 +576,14 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     let .Obj(eo) = e else { continue }
                     let len = vm.length_of(eo)?
                     if n + len > 9007199254740991 { fail vm.throw_type("array too long") }
+                    if len == vm.dense_len(eo) && n == vm.dense_len(a) && n + len < 4000000000 && vm.is_simple_array(a) && vm.protos_index_free(a) {
+                        let part = vm.objs[eo.to_u64()].elems.clone()
+                        if !part.view_of().any({ x => x is .Empty }) {
+                            vm.array_append(a, move part)
+                            n += len
+                            continue
+                        }
+                    }
                     for i in 0..len {
                         if vm.has_index(eo, i)? {
                             let v = vm.get_index(eo, i)?
@@ -850,10 +885,31 @@ pub fn Vm.iter_result(mut vm: Vm, v: Value, done: bool) -> Value {
     .Obj(o)
 }
 
+/// A copy of an array or set that is gone through as the library does it, or NONE for anything else.
+priv fn Vm.array_from_plain(mut vm: Vm, items: Value) -> u32 {
+    let kind = vm.raw_kind(items)
+    if kind & (RAW_ARRAY | RAW_SET) == 0 || vm.raw_kinds().kinds & kind == 0 { return NONE }
+    let .Obj(o) = items else { return NONE }
+    let r: Vec<Value> = []
+    if kind == RAW_ARRAY {
+        if vm.dense_len(o) != vm.array_len(o).to_u64() { return NONE }
+        r = vm.objs[o.to_u64()].elems.clone()
+        if r.view_of().any({ x => x is .Empty }) { return NONE }
+    } else {
+        for i in 0..vm.coll_len(o) { let k = vm.coll_key(o, i); if !(k is .Empty) { r.push(k) } }
+    }
+    vm.new_array(move r)
+}
+
 /// Array.from(items, mapfn, thisArg)
 pub fn Vm.array_from(mut vm: Vm, c: Value, items: Value, mapfn: Value, this_arg: Value) -> Value needs { Io } fails { Throw } {
     let mapping = !(mapfn is .Undef)
-    if mapping && !vm.is_callable(mapfn) { fail vm.throw_type("Array.from: mapper is not a function") }
+    if !mapping && c is .Obj(co) && co == vm.intr[I_ARRAY] {
+        let r = vm.array_from_plain(items)
+        if r != NONE { return .Obj(r) }
+    }
+    if mapping && !vm.is_callable(mapfn) { fail vm.throw_not_function(mapfn) }
+    if items.is_nullish() { fail vm.throw_type("${vm.describe_typed(items)} is not iterable (cannot read property Symbol(Symbol.iterator))") }
     let using = vm.get_v(items, .Sym(SYM_ITERATOR))?
     if !using.is_nullish() {
         if !vm.is_callable(using) { fail vm.throw_type("Symbol.iterator is not a function") }

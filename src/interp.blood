@@ -1227,7 +1227,14 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .LoadArguments => { let a = vm.make_arguments(); vm.stack.push(a) },
         .ArgCount => vm.stack.push(.Num(vm.frames[fi].argc.to_f64())),
         .ArgAt => {
-            // an element that is there has been dealt with in `exec`
+            if vm.top() is .Num(x) {
+                let i = x.to_u64()
+                if i.to_f64() == x && i < vm.frames[fi].argc.to_u64() {
+                    vm.drop_top(1)
+                    vm.stack.push(vm.stack[vm.frames[fi].base.to_u64() + i])
+                    return false
+                }
+            }
             let a = vm.make_arguments()
             let key = vm.pop()
             vm.stack.push(a)
@@ -1773,7 +1780,9 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             vm.call_op(base, argc.to_u64(), true, vm.stack[base + 1])?
         },
         .SuperCallArgs => {
-            let base = vm.stack.len() - 2
+            // (machine code may have put the arguments there already)
+            let base = vm.frames[fi].locals.to_u64()
+            vm.stack.truncate(base + 2)
             let sc = vm.stack[base]
             if !vm.is_constructor(sc) { fail vm.throw_type("Super constructor ${vm.describe(sc)} of anonymous class is not a constructor") }
             let ab = vm.frames[fi].base.to_u64()
@@ -1794,10 +1803,20 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             if !vm.is_constructor(sc) { fail vm.throw_type("Super constructor ${vm.describe(sc)} of anonymous class is not a constructor") }
             vm.call_op(base, n, true, vm.stack[base + 1])?
         },
-        .RunFields => {
+        .RunFields(t) => {
             let f = vm.pop()
             let o = vm.top()
-            vm.run_fields(o, f)?
+            let init = vm.run_fields(o, f)?
+            if init is .Undef { vm.frames[fi].pc = t } else {
+                vm.stack.push(init)
+                vm.stack.push(o)
+            }
+        },
+        .DefineField { name, anon } => {
+            let n = vm.stack.len()
+            let .Obj(o) = vm.stack[n - 2] else { return false }
+            vm.define_field(o, name_key(name), vm.stack[n - 1], anon)?
+            vm.stack.truncate(n - 1)
         },
         .ThisInitCheck => {
             let t = vm.pop()
@@ -2249,14 +2268,50 @@ priv fn Vm.delete_value(mut vm: Vm, o: Value, k: PropKey, strict: bool) -> bool 
 
 /// Copies the enumerable properties of an ordinary object that only has values under names (no array
 /// indices, accessors or symbols), if `target` is an ordinary object too.
-priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32) -> bool {
+/// Object.assign from `src` to `target`, as long as none of the program's code can run for it. Gives how many of the properties of `src` are done,
+/// or NONE for all of them.
+pub fn Vm.assign_plain_props(mut vm: Vm, target: u32, src: u32) -> u32 {
+    let (ti, si) = (target.to_u64(), src.to_u64())
+    if !(vm.objs[si].kind is .Ordinary) || vm.objs[si].elems.len() > 0 || target == src { return 0 }
+    if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible || vm.objs[ti].elems.len() > 0 { return 0 }
+    for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return 0 } }
+    // what is new to the target must not be found above it
+    let above = vm.objs[ti].proto
+    let root = vm.intr[I_OBJECT_PROTO]
+    if !(above is .Null) && above.obj_id() != root { return 0 }
+    let clear = true
+    for i in 0..vm.objs[si].props.len() {
+        let p = vm.objs[si].props[i]
+        if p.flags & F_ENUMERABLE == 0 { continue }
+        if above is .Null { break }
+        if vm.find_prop(root, p.key) != NONE { clear = false; break }
+    }
+    if clear && vm.objs[ti].props.len() == 0 && vm.copy_plain_props(target, src, []) { return NONE }
+    for i in 0..vm.objs[si].props.len() {
+        let p = vm.objs[si].props[i]
+        if p.flags & F_ENUMERABLE == 0 { continue }
+        let at = vm.find_prop(target, p.key)
+        if at == NONE {
+            if !clear { return i.to_u32() }
+            vm.push_prop(target, Prop { key: p.key, value: p.value, setter: NONE, flags: F_DEFAULT })
+        } else {
+            let f = vm.objs[ti].props[at.to_u64()].flags
+            if f & F_ACCESSOR != 0 || f & F_WRITABLE == 0 { return i.to_u32() }
+            vm.objs[ti].props[at.to_u64()].value = p.value
+        }
+    }
+    NONE
+}
+
+/// Copies the properties of an object that has only plain ones, except for the keys in `skip`. False, with nothing done, for others.
+priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32, skip: Vec<PropKey>) -> bool {
     let (ti, si) = (target.to_u64(), src.to_u64())
     if !(vm.objs[si].kind is .Ordinary) || vm.objs[si].elems.len() > 0 || target == src { return false }
     if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible { return false }
     let usual = true
     for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return false }; if p.flags != F_DEFAULT { usual = false } }
     let is_new = vm.objs[ti].props.len() == 0
-    if is_new && usual && vm.objs[si].props.len() <= PROPS_LINEAR {
+    if is_new && usual && skip.len() == 0 && vm.objs[si].props.len() <= PROPS_LINEAR {
         let same = vm.objs[ti].proto.obj_id() == vm.objs[si].proto.obj_id() && vm.objs[si].shape > DICT_SHAPE && vm.objs[ti].shape > DICT_SHAPE
         let shape = vm.objs[si].shape
         vm.objs[ti].props = vm.objs[si].props.clone()
@@ -2267,7 +2322,7 @@ priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32) -> bool {
     if !is_new { for p in vm.objs[ti].props { if p.flags != F_DEFAULT { return false } } }
     for i in 0..vm.objs[si].props.len() {
         let p = vm.objs[si].props[i]
-        if p.flags & F_ENUMERABLE == 0 { continue }
+        if p.flags & F_ENUMERABLE == 0 || (skip.len() > 0 && skip.contains(p.key)) { continue }
         let at = if is_new { NONE } else { vm.find_prop(target, p.key) }
         if at == NONE { vm.push_prop(target, Prop { key: p.key, value: p.value, setter: NONE, flags: F_DEFAULT }) }
         else { vm.objs[ti].props[at.to_u64()].value = p.value }
@@ -2281,22 +2336,15 @@ pub fn Vm.copy_data_props(mut vm: Vm, target: u32, src: Value, excluded: u32) ne
     let s = vm.to_object(src)?
     let hmark = vm.handles.len()
     vm.handles.push(.Obj(s))
-    if excluded == NONE && vm.copy_plain_props(target, s) {
+    let skip: Vec<PropKey> = []
+    if excluded != NONE { for i in 0..vm.array_len(excluded).to_u64() { skip.push(vm.to_property_key(vm.dense_get(excluded, i))?) } }
+    if vm.copy_plain_props(target, s, skip) {
         vm.handles.truncate(vm.handles.len() - 1)
         return
     }
     let keys = vm.own_property_keys(s)?
     for k in keys {
-        if excluded != NONE {
-            let skip = false
-            let n = vm.array_len(excluded).to_u64()
-            for i in 0..n {
-                let ev = vm.dense_get(excluded, i)
-                let ek = vm.to_property_key(ev)?
-                if ek == k { skip = true }
-            }
-            if skip { continue }
-        }
+        if skip.contains(k) { continue }
         if vm.is_own_enumerable(s, k)? {
             let v = vm.get_with(s, k, .Obj(s))?
             let _ = vm.create_data_prop(target, k, v)?
@@ -2459,7 +2507,7 @@ pub fn Vm.iter_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io } fa
     if it is .Obj(io) {
         if vm.objs[io.to_u64()].kind is .BuiltinIter { target, src, .. } {
             match vm.builtin_id(next) {
-                N_ARRAY_ITER_NEXT => { if src == 0 && target is .Obj(t) { if vm.is_array(t) { return vm.array_iter_value(it)? } } },
+                N_ARRAY_ITER_NEXT => { if src == 0 && target is .Obj(t) { if vm.is_array(t) || vm.is_typed_array(t) { return vm.array_iter_value(it)? } } },
                 N_STRING_ITER_NEXT => { if src == 1 { return vm.string_iter_value(it)? } },
                 N_MAP_ITER_NEXT => { if src == 2 { return vm.coll_iter_value(it, false)? } },
                 N_SET_ITER_NEXT => { if src == 3 { return vm.coll_iter_value(it, true)? } },

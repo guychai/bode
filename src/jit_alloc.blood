@@ -252,12 +252,12 @@ priv fn Vm.jit_can_add(mut vm: Vm, c: Jc, k: u32, name: u32) -> bool {
 
 /// Adds property `name` with the value in the top slot to the object in slot `i`, which has shape `k`. Everything about the operands must
 /// have been checked, except for the shape. False if it cannot be done, with no code made.
-pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define: bool) -> bool {
+pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define: bool, flags: u8) -> bool {
     let e = c.known[k.to_u64()]
     let at = e.count
     if at.to_u64() >= PROPS_LINEAR || c.noted(JR_SHAPE) >= 3 || c.l.packed == 0 { return false }
     if !define && !vm.jit_can_add(c, k, name) { return false }
-    let after = vm.next_shape(e.shape, name_key(name), F_DEFAULT)
+    let after = vm.next_shape(e.shape, name_key(name), flags)
     if after <= DICT_SHAPE { return false }
     let l = c.l
     let v = c.top()
@@ -296,7 +296,7 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
     c.a.store64_i(mem(p, place + l.p_key.to_i32()), (if name & SYM_NAME != 0 { l.key_sym } else { l.key_atom }).to_i32())
     c.a.store32_i(mem(p, place + l.p_key.to_i32() + 4), (name & ~SYM_NAME).to_i32())
     c.a.store32_i(mem(p, place + l.p_setter.to_i32()), -1)
-    c.a.store8_i(mem(p, place + l.p_flags.to_i32()), F_DEFAULT)
+    c.a.store8_i(mem(p, place + l.p_flags.to_i32()), flags)
     c.a.store64_i(mem(d, l.o_props.to_i32() + 8), at.to_i32() + 1)
     c.a.store32_i(mem(d, l.o_shape.to_i32()), after.cast_signed())
     c.new_shape_of(id, after)
@@ -305,9 +305,73 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
     if !there {
         let s = c.slots[v]
         let sample = if s.at == AT_CONST { s.k } else { s.hint }
-        c.known.push(Known { shape: after, before: k, name, flags: F_DEFAULT, count: at + 1, sample, proto: e.proto })
+        c.known.push(Known { shape: after, before: k, name, flags: flags, count: at + 1, sample, proto: e.proto })
     }
     true
+}
+
+/// RunFields: [object class] -> [object init object], or [object] at `t` for a class without fields.
+pub fn Vm.jit_run_fields(mut vm: Vm, mut c: Jc, t: u32) -> u32 {
+    let i = c.top()
+    let f = c.object(i)
+    if f == NONE || c.noted(JR_SHAPE) > 1 { return c.step() }
+    let Kind.Closure { fields, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
+    let l = c.l
+    if fields == NONE {
+        if !c.need(i, TY_OBJ) { return c.step() }
+        if c.slots[i].at == AT_CONST { c.pop(); return t }
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp32_mi(mem(d, l.closure_fields.to_i32()), -1)
+        c.a.jcc(CC_NE, out)
+        c.pop()
+        return t
+    }
+    // the function that does it all comes after the records (Vm.run_fields)
+    let len = vm.array_len(fields).to_u64()
+    let init = if len % 4 == 1 { vm.dense_get(fields, len - 1) } else { Value.Undef }
+    if !(init is .Obj(_)) { if init is .Num(_) && c.noted(JR_COLD) < 2 { return c.unknown() }; return c.step() }
+    for j in 0..len / 4 { if vm.dense_get(fields, j * 4) is .Num(cv) && cv.to_u32() != CE_REC_FIELD { return c.step() } }
+    if !c.need(i, TY_OBJ) { return c.step() }
+    let d = c.object_at(i)
+    let p = c.take()
+    let out = c.side(JR_SHAPE)
+    c.a.load32(p, mem(d, l.closure_fields.to_i32()))
+    c.a.cmp32_i(p, -1)
+    c.a.jcc(CC_E, out)
+    c.a.imul_i(p, p, l.obj_size.to_i32())
+    c.a.cmp64_mi(mem_x(R13, p, 0, l.o_elems.to_i32() + 8), len.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.load64(p, mem_x(R13, p, 0, l.o_elems.to_i32()))
+    let at = ((len - 1) * 16).to_i32()
+    c.a.cmp8_mi(mem(p, at), l.obj.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.pop()
+    c.push_mem(TY_OBJ, p, at, init)
+    c.push_copy_of(i - 1)
+    c.pc + 1
+}
+
+/// DefineField: [object value] -> [object], for a name or a symbol with SYM_NAME.
+pub fn Vm.jit_define_field(mut vm: Vm, mut c: Jc, name: u32) -> u32 {
+    let i = c.top() - 1
+    if c.guess(i) != TY_OBJ { return c.step() }
+    let k = vm.jit_known(mut c, i)
+    if k == NONE || c.find_known(k, name) != NONE || !c.need(i, TY_OBJ) { return c.step() }
+    let o = c.object(i)
+    if o != NONE && !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
+    let id = c.identity(i)
+    if c.fact(CA_PLAIN, id) is .None {
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_ordinary.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.add_fact(Fact { kind: CA_PLAIN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+    }
+    let private = name & SYM_NAME != 0 && vm.is_private_key(name_key(name))
+    if !vm.jit_add_prop(mut c, i, k, name, true, if private { F_WRITABLE } else { F_DEFAULT }) { return c.step() }
+    c.pop()
+    c.pc + 1
 }
 
 /// Whether names `a` and `b` are for different objects: both were made here, and are not known by any other name.
@@ -333,7 +397,7 @@ pub fn Vm.jit_define_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
         let p = c.take()
         c.a.load64(p, mem(d, c.l.o_props.to_i32()))
         c.store_slot(mem(p, ((e.count - 1) * c.l.prop_size + c.l.p_value).to_i32()), v)
-    } else if !vm.jit_add_prop(mut c, i, k, a, true) { return c.step() }
+    } else if !vm.jit_add_prop(mut c, i, k, a, true, F_DEFAULT) { return c.step() }
     c.pop()
     c.pc + 1
 }
@@ -1046,14 +1110,53 @@ pub fn Vm.jit_take_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
 
 // ---------------------------------------------------------------- new
 
-/// Properties that constructor `p` sets on what it makes, roughly.
-priv fn Vm.jit_fields_of(vm: Vm, p: u32) -> u64 {
+/// Properties that constructor `f` and those of the classes made from it, down to `t`, set on what they make, roughly.
+priv fn Vm.jit_fields_of(vm: Vm, f: u32, t: u32) -> u64 {
     let n: u64 = 0
-    let start = vm.protos[p.to_u64()].code_at.to_u64()
-    for i in 0..std.num.min(vm.protos[p.to_u64()].pos.len(), 400) {
-        if vm.jit_op_at(start + i) is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } { n += 1 }
+    let at = t
+    for _ in 0..8 {
+        let Kind.Closure { proto, fields, .. } = vm.objs[at.to_u64()].kind else { break }
+        if vm.protos[proto.to_u64()].code_at != NOT_COMPILED {
+            let start = vm.protos[proto.to_u64()].code_at.to_u64()
+            for i in 0..std.num.min(vm.protos[proto.to_u64()].pos.len(), 400) {
+                if vm.jit_op_at(start + i) is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } { n += 1 }
+            }
+        }
+        if fields != NONE { n += vm.array_len(fields).to_u64() / 4 }
+        if at == f { break }
+        let .Obj(up) = vm.objs[at.to_u64()].proto else { break }
+        at = up
     }
-    std.num.max(std.num.min(n, 12), 2)
+    std.num.max(std.num.min(n, 16), 2)
+}
+
+/// The call of `super` in a constructor that was not written, with the arguments of the frame.
+pub fn Vm.jit_super_args(mut vm: Vm, mut c: Jc) -> u32 {
+    let i = c.top()
+    if c.object(i) == NONE || c.object(i - 1) == NONE { return if c.guess(i) == TY_UNKNOWN || c.guess(i - 1) == TY_UNKNOWN { c.unknown() } else { c.step() } }
+    let fi = vm.frames.len() - 1
+    let n = if c.at.base != 0 { c.at.argc } else { vm.frames[fi].argc }
+    if n > 8 || c.noted(JR_TYPE) >= 3 { return c.step() }
+    if c.at.base != 0 {
+        for j in 0..n { let k = c.at.base + 2 + j.to_u64(); c.push_copy_of(k) }
+    } else {
+        let d = c.take()
+        let out = c.side(JR_TYPE)
+        c.a.cmp32_mi(mem(R12, c.l.f_argc.to_i32()), n.to_i32())
+        c.a.jcc(CC_NE, out)
+        if n > 0 {
+            c.a.load32(d, mem(R12, c.l.f_base.to_i32()))
+            c.a.shl_i(d, 4)
+            c.a.add_m(d, mem(R15, c.l.v_stack))
+        }
+        for j in 0..n { c.push_mem(TY_ANY, d, (j * 16).to_i32(), vm.stack[(vm.frames[fi].base + j).to_u64()]) }
+    }
+    // who leaves before the call finds them gone
+    c.extra = n.to_u64()
+    c.op = .SuperCall(n)
+    let r = vm.jit_new(mut c, n)
+    c.extra = 0
+    r
 }
 
 pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
@@ -1114,7 +1217,8 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     }
     if fun != NONE {
         c.need_room()
-        let bytes = room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64())
+        c.extra = 0
+        let bytes = room_for(vm.jit_fields_of(f, t) * l.prop_size.to_u64())
         if !derived { c.make_this(fresh, p, bytes) }
         if c.failed { return NONE }
         let i = base + 1
@@ -1131,9 +1235,10 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
         }
         return vm.jit_go_in(mut c, fun, f, argc, true, if whose != base { c.at.target } else { base })
     }
+    c.extra = 0
     c.flush(c.pc)
     if !derived {
-        c.make_this(fresh, p, room_for(vm.jit_fields_of(proto) * l.prop_size.to_u64()))
+        c.make_this(fresh, p, room_for(vm.jit_fields_of(f, t) * l.prop_size.to_u64()))
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
         c.a.store64(mem(R15, WORDS_THIS * 8 + 8), RSI)
     } else {

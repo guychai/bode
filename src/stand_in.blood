@@ -217,6 +217,19 @@ const STAND_SRC: str = """
       for (let i = 0; i < n; i++) all[i] = a[i];
       return all;
     },
+    // Array.from of an array, and of `{ length }`
+    fromList(x, f, t) {
+      const r = [];
+      for (let i = 0; i < x.length; i++) __push(r, __call(f, t, x[i], i));
+      return r;
+    },
+    fromLike(x, f, t) {
+      const n = x.length, r = [];
+      for (let i = 0; i < n; i++) __push(r, __call(f, t, x[i], i));
+      return r;
+    },
+    eachOfMap(f, t) { for (const e of this) __call(f, t, e[1], e[0], this); },
+    eachOfSet(f, t) { for (const x of this) __call(f, t, x, x, this); },
   };
 })()
 """
@@ -224,7 +237,12 @@ const STAND_SRC: str = """
 const STAND_FIRST: u32 = 18
 /// Whether each of the 18 from there on has one, and its place in the source.
 const STAND_AT: [u8; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255, 255, 255, 255, 255, 255, 11]
-const STAND_COUNT: u64 = 12
+const STAND_COUNT: u64 = 16
+/// Places of those that are not methods of arrays.
+const STAND_FROM: u8 = 12
+const STAND_FROM_LIKE: u8 = 13
+const STAND_MAP: u8 = 14
+const STAND_SET: u8 = 15
 /// Calls before there are any, those with the same callback before that gets its own, and how many get one.
 const STAND_AFTER: u32 = 100
 const STAND_OWN_AFTER: u32 = 3
@@ -242,6 +260,11 @@ pub struct StandIns {
     funs: Vec<u32> = []
     natives: Vec<u32> = []
     calls: u32 = 0
+    /// How many classes have a function for all their fields (join_fields).
+    joined: u32 = 0
+    /// The name of the function bound last, and what the bound one is called.
+    bound_of: Value = .Undef
+    bound_name: Value = .Undef
     /// By callback and function: the copies there are, and those used last.
     own: Map<u64, u32> = Map.new()
     recent: [StandEntry; 64] = [StandEntry {}; 64]
@@ -249,13 +272,27 @@ pub struct StandIns {
 
 /// The place of native `id` in `funs`, or 255.
 @inline
-pub fn stand_place(id: u32) -> u8 { let k = id.wrapping_sub(N_ARRAY + STAND_FIRST); if k < 18 { STAND_AT[k.to_u64()] } else { 255 } }
+pub fn stand_place(id: u32) -> u8 {
+    let k = id.wrapping_sub(N_ARRAY + STAND_FIRST)
+    if k < 18 { STAND_AT[k.to_u64()] } else if id == N_ARRAY + 3 { STAND_FROM } else if id == N_MAP + 6 { STAND_MAP } else if id == N_MAP + 25 { STAND_SET } else { 255 }
+}
 
 /// The function that can do the call of `f`, native number `id`, at `vm.stack[base]`, or NONE.
 pub fn Vm.stand_in(mut vm: Vm, f: u32, id: u32, base: u64, argc: u64) -> u32 needs { Io } {
     let place = stand_place(id)
     if place == 255 || argc == 0 || !vm.jit.on || vm.realm != 0 || vm.dbg.on || vm.dbg.enters || vm.node.coverage.on { return NONE }
-    let fits = vm.stand_fits(place, vm.stack[base + 1], vm.stack[base + 2], argc)
+    let fits = NONE
+    if place == STAND_FROM {
+        if argc < 2 || vm.stack[base + 1].obj_id() != vm.intr[I_ARRAY] { return NONE }
+        place = vm.stand_source(vm.stack[base + 2])
+        if place == 255 { return NONE }
+        fits = vm.stand_called(vm.stack[base + 3])
+    } else if place >= STAND_MAP {
+        let bit = if place == STAND_MAP { RAW_MAP } else { RAW_SET }
+        let k = vm.raw_kinds()
+        if vm.raw_kind(vm.stack[base + 1]) != bit || k.kinds & k.free & bit == 0 { return NONE }
+        fits = vm.stand_called(vm.stack[base + 2])
+    } else { fits = vm.stand_fits(place, vm.stack[base + 1], vm.stack[base + 2], argc) }
     if fits == NONE { return NONE }
     if place == 11 {
         // holes and undefined values go last there
@@ -269,12 +306,35 @@ pub fn Vm.stand_in(mut vm: Vm, f: u32, id: u32, base: u64, argc: u64) -> u32 nee
     vm.stand_for(place, fits)
 }
 
+/// The function of callback `cb`, or NONE.
+priv fn Vm.stand_called(vm: Vm, cb: Value) -> u32 {
+    let .Obj(co) = cb else { return NONE }
+    let Kind.Closure { proto, is_class_ctor, .. } = vm.objs[co.to_u64()].kind else { return NONE }
+    if is_class_ctor { NONE } else { proto }
+}
+
+/// The place of what stands in for `Array.from(v, f)`, or 255.
+priv fn Vm.stand_source(mut vm: Vm, v: Value) -> u8 {
+    let .Obj(o) = v else { return 255 }
+    if vm.raw_kind(v) == RAW_ARRAY {
+        let k = vm.raw_kinds()
+        return if k.kinds & k.free & RAW_ARRAY != 0 { STAND_FROM } else { 255 }
+    }
+    if !(vm.objs[o.to_u64()].kind is .Ordinary) { return 255 }
+    let at = vm.find_prop(o, .Atom(A_LENGTH))
+    if at == NONE { return 255 }
+    let p = vm.objs[o.to_u64()].props[at.to_u64()]
+    if p.flags & F_ACCESSOR != 0 { return 255 }
+    let .Num(n) = p.value else { return 255 }
+    if !(n >= 0.0 && n < 4294967295.0) || std.f64.trunc(n) != n { return 255 }
+    if vm.locate_key(o, .Sym(SYM_ITERATOR)) is .Some((_, at)) && at == IC_ABSENT { STAND_FROM_LIKE } else { 255 }
+}
+
 /// The function of the callback `cb` if native `place` can be stood in for with array `a`, else NONE. What depends on prototypes holds as long as `vm.epoch` does.
 pub fn Vm.stand_fits(mut vm: Vm, place: u8, a: Value, cb: Value, argc: u64) -> u32 {
     let .Obj(o) = a else { return NONE }
-    let .Obj(co) = cb else { return NONE }
-    let Kind.Closure { proto, is_class_ctor, .. } = vm.objs[co.to_u64()].kind else { return NONE }
-    if is_class_ctor || !vm.is_simple_array(o) || vm.objs[o.to_u64()].proto.obj_id() != vm.intr[I_ARRAY_PROTO] || !vm.protos_index_free(o) { return NONE }
+    let proto = vm.stand_called(cb)
+    if proto == NONE || !vm.is_simple_array(o) || vm.objs[o.to_u64()].proto.obj_id() != vm.intr[I_ARRAY_PROTO] || !vm.protos_index_free(o) { return NONE }
     if (place == 1 || place == 2) && vm.raw_kinds().kinds & RAW_SPECIES == 0 { return NONE }
     if (place == 5 || place == 6) && argc < 2 {
         let n = vm.objs[o.to_u64()].elems.len()
@@ -352,6 +412,8 @@ pub fn Vm.stood_for(vm: Vm, proto: u32) -> Value {
 }
 
 pub fn Vm.stand_roots(vm: Vm, mut work: Vec<Value>) {
+    work.push(vm.stand.bound_of)
+    work.push(vm.stand.bound_name)
     for f in vm.stand.funs { work.push(.Obj(f)) }
     for f in vm.stand.natives { if f != NONE { work.push(.Obj(f)) } }
     vm.stand.own.for_each { k, f => { let _ = k; work.push(.Obj(f)) } }

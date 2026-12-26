@@ -35,7 +35,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
 | `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
-| `raw_iter.blood` | Going through arrays, sets, maps and strings without an iterator object |
+| `raw_iter.blood` | Going through arrays, typed arrays, sets, maps and strings without an iterator object |
 | `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
 | `stand_in.blood` | JavaScript that stands in for `forEach`, `map`, `sort` and others that call back |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
@@ -97,7 +97,7 @@ several runs, taking turns). Measure before and after a change to anything below
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
   environments everywhere, and a new one in each round of a loop.
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
-  either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, set, map or string itself. Sets and maps
+  either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
@@ -1045,6 +1045,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
+| `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any

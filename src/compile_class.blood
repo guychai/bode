@@ -84,7 +84,7 @@ pub fn Compiler.class_fn_prologue(mut c: Compiler, kind: u8) {
     } else if kind == FK_CTOR {
         let _ = c.emit(Op.LoadThis)
         let _ = c.emit(Op.LoadCallee)
-        let _ = c.emit(Op.RunFields)
+        c.emit_run_fields()
         let _ = c.emit(Op.Pop)
     }
 }
@@ -228,7 +228,15 @@ pub fn Compiler.compile_super_call(mut c: Compiler, n: u32, args: List) needs { 
     let _ = c.emit(Op.ThisInitCheck)
     c.emit_init_name(t)
     c.emit_load_raw(fa)
-    let _ = c.emit(Op.RunFields)
+    c.emit_run_fields()
+}
+
+/// [object class] -> [object]
+priv fn Compiler.emit_run_fields(mut c: Compiler) {
+    let at = c.emit(Op.RunFields(0))
+    let _ = c.emit(Op.Call(0))
+    let _ = c.emit(Op.Pop)
+    c.patch_here(at)
 }
 
 /// Calls whose callee is a class-specific reference. Returns false when not handled.
@@ -413,12 +421,16 @@ priv fn Compiler.default_ctor(mut c: Compiler, derived: bool, name: u32, start: 
         code.push(Op.LoadNewTarget)
         code.push(Op.SuperCallArgs)
         code.push(Op.LoadCallee)
-        code.push(Op.RunFields)
+        code.push(Op.RunFields(code.len().to_u32() + 3))
+        code.push(Op.Call(0))
+        code.push(Op.Pop)
         code.push(Op.Return)
     } else {
         code.push(Op.LoadThis)
         code.push(Op.LoadCallee)
-        code.push(Op.RunFields)
+        code.push(Op.RunFields(code.len().to_u32() + 3))
+        code.push(Op.Call(0))
+        code.push(Op.Pop)
         code.push(Op.Return)
     }
     let pos: Vec<u32> = []
@@ -766,11 +778,13 @@ priv fn Vm.add_private_method(mut vm: Vm, o: u32, code: u32, keyv: Value, fnv: V
 /// Runs a field record on `o`.
 priv fn Vm.run_field(mut vm: Vm, o: u32, keyv: Value, fnv: Value, anon: Value) needs { Io } fails { Throw } {
     let key = vm.to_property_key(keyv)?
-    let v = Value.Undef
-    if !(fnv is .Undef) {
-        v = vm.call(fnv, .Obj(o), [])?
-        if anon is .Bool(true) { vm.class_fn_name(v, key, 0) }
-    }
+    let v = if fnv is .Undef { fnv } else { vm.call(fnv, .Obj(o), [])? }
+    vm.define_field(o, key, v, anon is .Bool(true))?
+}
+
+/// Gives `o` a field.
+pub fn Vm.define_field(mut vm: Vm, o: u32, key: PropKey, v: Value, anon: bool) needs { Io } fails { Throw } {
+    if anon { vm.class_fn_name(v, key, 0) }
     if vm.is_private_key(key) {
         if vm.find_prop(o, key) != NONE { fail vm.throw_type("Cannot initialize ${vm.private_desc(key)} twice on the same object") }
         vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_WRITABLE })
@@ -787,13 +801,34 @@ priv fn Vm.private_desc(mut vm: Vm, key: PropKey) -> str {
     "private member"
 }
 
-/// InitializeInstanceElements(o, F).
-pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) needs { Io } fails { Throw } {
-    let .Obj(f) = fv else { return }
-    let .Obj(o) = ov else { return }
-    let .Obj(arr) = vm.closure_fields(f) else { return }
-    let recs: Vec<Value> = []
+/// After as many instances the initialisers of a class become one function.
+const JOIN_AFTER: f64 = 8.0
+/// How many classes may have one.
+const JOIN_MOST: u32 = 4000
+
+/// InitializeInstanceElements(o, F), except for the call of the function given if that is not undefined.
+pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fails { Throw } {
+    let .Obj(f) = fv else { return .Undef }
+    let .Obj(o) = ov else { return .Undef }
+    let .Obj(arr) = vm.closure_fields(f) else { return .Undef }
     let len = vm.array_len(arr).to_u64()
+    if vm.objs[f.to_u64()].kind is .Closure { is_class_ctor: true, .. } && len % 4 == 1 && !vm.dbg.on && !vm.dbg.enters && !vm.node.coverage.on {
+        // (what comes after the records)
+        let init = vm.dense_get(arr, len - 1)
+        if init is .Num(n) {
+            init = if n < JOIN_AFTER && !vm.jit.always { Value.Num(n + 1.0) } else { vm.join_fields(f, arr)? }
+            vm.dense_set(arr, len - 1, init)
+        }
+        if init is .Obj(_) {
+            for i in 0..len / 4 {
+                let .Num(cv) = vm.dense_get(arr, i * 4) else { continue }
+                let code = cv.to_u32()
+                if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR { vm.add_private_method(o, code, vm.dense_get(arr, i * 4 + 1), vm.dense_get(arr, i * 4 + 2), vm.dense_get(arr, i * 4 + 3))? }
+            }
+            return init
+        }
+    }
+    let recs: Vec<Value> = []
     for i in 0..len { recs.push(vm.dense_get(arr, i)) }
     let i: u64 = 0
     while i + 3 < recs.len() {
@@ -811,6 +846,102 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) needs { Io } fails { Thro
             if cv.to_u32() == CE_REC_FIELD { vm.run_field(o, recs[i + 1], recs[i + 2], recs[i + 3])? }
         }
         i += 4
+    }
+    .Undef
+}
+
+/// One function that does what the initialisers of class `f` do one after the other, as V8 has it: their code in a row. Undefined if there is something
+/// in them that depends on where it stands.
+@inline(never)
+priv fn Vm.join_fields(mut vm: Vm, f: u32, arr: u32) -> Value needs { Io } fails { Throw } {
+    let n = vm.array_len(arr).to_u64() / 4
+    if vm.stand.joined >= JOIN_MOST { return .Undef }
+    let .Closure { env: class_env, .. } = vm.objs[f.to_u64()].kind else { return .Undef }
+    let code: Vec<Op> = [Op.LoadThis]
+    let pos: Vec<u32> = [vm.protos[vm.closure_proto(f).to_u64()].src_start]
+    // the first of them, of whose kind the new one is
+    let first = NONE
+    let any = false
+    for i in 0..n {
+        let .Num(cv) = vm.dense_get(arr, i * 4) else { continue }
+        if cv.to_u32() != CE_REC_FIELD { continue }
+        any = true
+        let name = match vm.to_property_key(vm.dense_get(arr, i * 4 + 1))? { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => return .Undef }
+        let init = vm.dense_get(arr, i * 4 + 2)
+        if init is .Undef { code.push(.Undef); pos.push(pos[pos.len() - 1]) } else {
+            let .Closure { proto, env, .. } = vm.objs[init.obj_id().to_u64()].kind else { return .Undef }
+            if first == NONE { first = init.obj_id() }
+            if env != class_env { return .Undef }
+            let pi = proto.to_u64()
+            let len = vm.protos[pi].pos.len()
+            if vm.protos[pi].nlocals > 0 || vm.protos[pi].has_env || vm.protos[pi].code_at == NOT_COMPILED { return .Undef }
+            let shift = code.len().to_u32()
+            // where the furthest jump goes, and the return that ends it
+            let far: u32 = 0
+            let done = false
+            for j in 0..len {
+                let op = vm.jit_op_at(vm.protos[pi].code_at.to_u64() + j)
+                if op is .Return {
+                    if far > j.to_u32() { return .Undef }
+                    done = true
+                    break
+                }
+                let (t, _) = jump_targets(op)
+                if t != NONE { far = std.num.max(far, t) }
+                let moved = movable(op, shift)
+                if moved is .Nop { return .Undef }
+                code.push(moved)
+                pos.push(vm.protos[pi].pos[j])
+            }
+            if !done { return .Undef }
+        }
+        code.push(.DefineField { name, anon: vm.dense_get(arr, i * 4 + 3) is .Bool(true) })
+        pos.push(pos[pos.len() - 1])
+    }
+    if !any { return .Undef }
+    code.push(.Undef)
+    code.push(.Return)
+    for _ in 0..2 { pos.push(pos[pos.len() - 1]) }
+    vm.stand.joined += 1
+    let like = vm.protos[vm.closure_proto(if first == NONE { f } else { first }).to_u64()].clone()
+    let p = placeholder_proto()
+    p.code_at = vm.add_code(code)
+    p.pos = pos
+    p.strict = true
+    p.kind = FK_CLASS_FIELD_INIT
+    p.script = like.script
+    p.src_start = like.src_start
+    p.src_end = like.src_end
+    p.outer = like.outer
+    p.outer_pc = like.outer_pc
+    vm.protos.push(p)
+    let to = (vm.protos.len() - 1).to_u32()
+    let from = if first == NONE { f } else { first }
+    let .Closure { realm, env, home, this_val, .. } = vm.objs[from.to_u64()].kind else { return .Undef }
+    .Obj(vm.alloc(Kind.Closure { proto: to, realm, env, home, this_val: if first == NONE { .Undef } else { this_val }, new_target: NONE, is_class_ctor: false, derived: false, fields: NONE }, vm.objs[from.to_u64()].proto, CLASS_FUNCTION))
+}
+
+priv fn Vm.closure_proto(vm: Vm, f: u32) -> u32 { if vm.objs[f.to_u64()].kind is .Closure { proto, .. } { proto } else { 0 } }
+
+/// Instruction `op` for code that begins `shift` further on. Nop for those that belong to a function of their own.
+priv fn movable(op: Op, shift: u32) -> Op {
+    match op {
+        .Jmp(t) => .Jmp(t + shift), .JmpIfFalse(t) => .JmpIfFalse(t + shift), .JmpIfTrue(t) => .JmpIfTrue(t + shift), .JmpIfFalseKeep(t) => .JmpIfFalseKeep(t + shift),
+        .JmpIfTrueKeep(t) => .JmpIfTrueKeep(t + shift), .JmpIfNotNullishKeep(t) => .JmpIfNotNullishKeep(t + shift), .JmpIfNullishUndef(t) => .JmpIfNullishUndef(t + shift),
+        .JmpIfNullish(t) => .JmpIfNullish(t + shift),
+        .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } => .GetProp(a),
+        .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } => .GetPropKeep(a),
+        .SetPropSeen(a) | .SetPropIc { atom: a, .. } => .SetProp(a),
+        .DefinePropSeen(a) | .DefinePropIc { atom: a, .. } => .DefineProp(a),
+        .GetGlobalSeen(a) | .GetGlobalIc { atom: a, .. } => .GetGlobal(a),
+        .Undef | .Null | .True | .False | .Num(_) | .Str(_) | .BigInt(_) | .Empty | .Pop | .Dup | .Dup2 | .Swap | .Rot3 | .Rot4 | .Rot5 | .Over | .Pick(_)
+        | .GetEnv { .. } | .GetEnvChecked { .. } | .SetEnv { .. } | .SetEnvChecked { .. } | .PutEnv { .. } | .GetGlobal(_) | .GetGlobalTypeof(_) | .SetGlobal(_) | .LoadThis | .LoadHome
+        | .GetProp(_) | .GetPropKeep(_) | .SetProp(_) | .GetElem | .GetElemKeep | .SetElem | .DeleteProp(_) | .DeleteElem | .In | .NewObject | .NewArray(_) | .ArrayPush | .ArrayHole | .ArraySpread
+        | .DefineProp(_) | .DefineElem | .DefineGetter | .DefineSetter | .CopyDataProps | .SetProtoLit | .MakeClosure(_) | .SetHome | .SetFnName { .. }
+        | .Add | .Sub | .Mul | .Div | .Mod | .Exp | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Gt | .Le | .Ge | .InstanceOf
+        | .Neg | .Plus | .Not | .BitNot | .TypeOf | .Inc | .Dec | .ToNumeric | .ToPropertyKey | .ToObject | .ToStringOp | .ToElemKey | .Call(_) | .CallSpread | .New(_) | .NewSpread
+        | .GetSuper | .SetSuper | .LoadSuperBase | .PrivateGet | .PrivateSet | .PrivateIn | .Regex { .. } | .TemplateObject(_) | .GetImport { .. } => op,
+        _ => .Nop,
     }
 }
 
@@ -838,6 +969,7 @@ pub fn Vm.finish_class(mut vm: Vm) needs { Io } fails { Throw } {
     if inst.len() > 0 {
         let a = vm.alloc(Kind.Array { len: 0, len_writable: true }, .Null, CLASS_ARRAY)
         for v in inst { vm.array_push(a, v) }
+        vm.array_push(a, .Num(0.0))
         vm.set_closure_fields(f, .Obj(a))
     } else {
         vm.set_closure_fields(f, .Undef)

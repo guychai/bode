@@ -66,6 +66,7 @@ pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 {
     let list = c.fact(CA_LIST, c.identity(i)) is .Some(_)
     if t == TY_UNKNOWN || (t == TY_OBJ && o == NONE && !list && c.noted(JR_COLD) < 2) { return c.unknown() }
     let kind = if list { RAW_ARRAY } else if t == TY_STR { RAW_STRING } else if t == TY_OBJ && o != NONE { vm.raw_kind(.Obj(o)) } else { 0 }
+    if kind == 0 && o != NONE && c.noted(JR_SHAPE) < 3 { let r = vm.jit_view_iter(mut c, o); if r != NONE || c.failed { return r } }
     if kind & vm.raw_kinds().kinds == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return c.step() }
     if kind == RAW_STRING { c.need_epoch() } else if kind & (RAW_SET | RAW_MAP) != 0 {
         if vm.objs[o.to_u64()].props.len() > 0 { return c.step() }
@@ -79,6 +80,12 @@ pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 {
         c.a.jcc(CC_NE, out)
         c.store_at(RCX, d)
         c.a.add32_mi(mem(RCX, c.l.m_iters.to_i32()), 1)
+    } else if kind == RAW_TYPED {
+        if !vm.jit_can_view(o) || vm.objs[o.to_u64()].props.len() > 0 { return c.step() }
+        c.need_epoch()
+        let _ = vm.jit_bytes(mut c, i, o)
+        let d = c.object_at(i)
+        vm.jit_need_bare(mut c, d, vm.objs[o.to_u64()].proto.obj_id())
     } else {
         let d = c.object_at(i)
         // what a regular expression finds has other properties too
@@ -207,7 +214,7 @@ priv fn Jc.move_on(mut c: Jc, at: u64, r: u8, k: f64) {
 }
 
 /// The end: a loop goes on at `to`, and a pattern has nothing for its variables from here on.
-priv fn Jc.iterated(mut c: Jc, at: u64, to: u32) -> u32 {
+pub fn Jc.iterated(mut c: Jc, at: u64, to: u32) -> u32 {
     if to != NONE { c.pops(2); return to }
     c.unlink(at)
     c.release(at)
@@ -217,7 +224,7 @@ priv fn Jc.iterated(mut c: Jc, at: u64, to: u32) -> u32 {
 }
 
 /// Leaves unless the object in slot `i`, at address `d`, is a set, or a map if not `is_set`.
-priv fn Jc.need_coll(mut c: Jc, i: u64, d: u8, is_set: bool) {
+pub fn Jc.need_coll(mut c: Jc, i: u64, d: u8, is_set: bool) {
     let id = c.identity(i)
     let v: u32 = if is_set { 1 } else { 0 }
     if c.fact(CA_COLL, id) is .Some(f) && f.v == v { return }
@@ -233,7 +240,7 @@ priv fn Jc.need_coll(mut c: Jc, i: u64, d: u8, is_set: bool) {
 }
 
 /// The address of the entries of the set or map at address `d`, to `r`.
-priv fn Jc.store_at(mut c: Jc, r: u8, d: u8) {
+pub fn Jc.store_at(mut c: Jc, r: u8, d: u8) {
     c.a.load32(r, mem(d, c.l.map_slot.to_i32()))
     c.a.imul_i(r, r, c.l.store_size.to_i32())
     c.a.add_m(r, mem(R15, c.l.v_maps))
@@ -382,6 +389,26 @@ priv fn Vm.jit_pair_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
         return c.pc + 1
     }
     if g == TY_OBJ && o != NONE && vm.objs[o.to_u64()].kind is .MapData { .. } { return vm.jit_coll_step(mut c, at, to, o, x) }
+    if g == TY_OBJ && o != NONE && vm.is_typed_array(o) {
+        if !vm.jit_can_view(o) || !c.need(i, TY_OBJ) || !c.need_int(at) { return c.step() }
+        c.settle()
+        let kind = vm.ta_view(o).kind
+        let (p, n) = vm.jit_bytes(mut c, i, o)
+        let r = c.reg(at)
+        let q = c.take()
+        c.a.mov(q, r)
+        c.a.cmp(q, n)
+        if to != NONE { let end = c.a.label(); c.way(end, to, 2); c.a.jcc(CC_AE, end) }
+        else {
+            let out = c.side(JR_HOLE)
+            if x >= vm.ta_view(o).len { c.a.jcc(CC_B, out); return c.iterated(at, to) }
+            c.a.jcc(CC_AE, out)
+        }
+        let r = c.load_typed(kind, p, q, 0)
+        c.a.add_i(q, 1)
+        c.stand_at(at, q)
+        return r
+    }
     if g != TY_OBJ || o == NONE || !vm.is_array(o) || !c.need(i, TY_OBJ) || !c.need_int(at) { return c.step() }
     let (p, n) = c.elements(i)
     let have = vm.objs[o.to_u64()].elems.len()
@@ -434,6 +461,8 @@ priv fn Vm.jit_pair_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
 pub fn Vm.jit_iter_step(mut vm: Vm, mut c: Jc) -> u32 {
     let to = if c.op is .IterStep(t) { t } else { NONE }
     if to != NONE { let r = vm.jit_gen_step(mut c, c.slots.len() - 2, to); if r != NONE || c.failed { return r } }
+    let r = vm.jit_view_step(mut c, c.slots.len() - 2, to)
+    if r != NONE || c.failed { return r }
     vm.jit_pair_step(mut c, c.slots.len() - 2, to)
 }
 
@@ -441,6 +470,8 @@ pub fn Vm.jit_iter_step(mut vm: Vm, mut c: Jc) -> u32 {
 pub fn Vm.jit_regs_next(mut vm: Vm, mut c: Jc, s: u32) -> u32 {
     let it = c.local(s)
     if it + 1 >= c.fixed() { return c.step() }
+    let r = vm.jit_view_step(mut c, it, NONE)
+    if r != NONE || c.failed { return r }
     vm.jit_pair_step(mut c, it, NONE)
 }
 
@@ -449,6 +480,7 @@ pub fn Vm.jit_iter_close(mut vm: Vm, mut c: Jc, at: u64, pops: u64) -> u32 {
     let t = c.guess(at)
     if t == TY_UNKNOWN { return c.unknown() }
     if t == TY_UNDEF && c.need(at, TY_UNDEF) { c.pops(pops); return c.pc + 1 }
+    if t == TY_OBJ { let r = vm.jit_view_close(mut c, at, pops); if r != NONE || c.failed { return r } }
     let g = c.guess(at + 1)
     let o = c.object(at + 1)
     let kind = if g == TY_STR { RAW_STRING } else if g == TY_OBJ { if o == NONE { RAW_ARRAY } else { vm.raw_kind_only(.Obj(o)) } } else { 0 }
@@ -459,6 +491,11 @@ pub fn Vm.jit_iter_close(mut vm: Vm, mut c: Jc, at: u64, pops: u64) -> u32 {
         c.need_coll(at + 1, d, kind == RAW_SET)
         c.store_at(RCX, d)
         c.a.add32_mi(mem(RCX, c.l.m_iters.to_i32()), -1)
+    } else if kind == RAW_TYPED {
+        let d = c.object_at(at + 1)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_typed.to_u8())
+        c.a.jcc(CC_NE, out)
     } else if g == TY_OBJ && c.fact(CA_LIST, c.identity(at + 1)) is .None {
         let d = c.object_at(at + 1)
         c.need_kind(at + 1, d, c.l.k_array, CA_ARRAY)
