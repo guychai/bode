@@ -22,6 +22,7 @@ const fine = new Map(Object.entries({
   'Compiler.class_inner_names': 'walks a tree that the parser made with more stack for each level', 'Parser.ts_statement': 'nothing but a declaration follows `export`',
   'Vm.v8_talk': 'an addon has a stack of its own, with a page at its end', 'Vm.napi_abort': 'an addon has a stack of its own, with a page at its end', 'Vm.ffi_serve': 'the same', 'Vm.ffi_die': 'ends the process',
   'Vm.v8_instance': 'a template of an addon in another',
+  'Vm.gc': 'once, this time with names and code, which it then does not repeat',
 }));
 
 const receivers = { vm: ['Vm'], p: ['Parser', 'RxParser'], c: ['Compiler', 'RxComp'] };
