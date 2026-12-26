@@ -218,7 +218,7 @@ and the next look at `check_deadline` ends the program with V8's message and SIG
 
 A program with a large heap spends much of its time on pages: the system makes each of 4 KB when it is first used, and the processor looks them up. `pages.blood` asks Linux
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
-so every 50,000 allocations there is a short stop (`stop_only`), and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
+so every 20,000 allocations there is a short stop (`stop_only`), and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
 
 ### Code and names

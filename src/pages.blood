@@ -2,18 +2,21 @@
 ///
 /// The system hands out memory in pages of 4 KB, and finds each of them again for every access that the processor has not made lately. A
 /// program of some hundred megabytes spends a sixth of its time on both. Linux has pages of 2 MB for those who ask. Asking has to come
-/// before the memory is used, and malloc takes it in small steps; so between two collections there are short stops, at which a program
-/// whose heap has become large takes the next stretch at once, says that it wants large pages there, and gives it back to malloc.
+/// before the memory is used. So malloc takes it in large steps once the heap is large, and between two collections there are short stops that
+/// look whether it did.
 /// Where the system has no such pages nothing happens. (The memory for machine code does the same, see `jit_install`.)
 namespace bode
 
 /// Allocations between two stops.
-const STOP_EVERY: u64 = 50000
+const STOP_EVERY: u64 = 20000
 /// The heap is large from this size on: large pages that are only used in part cost memory, and a small program has nothing to gain.
 const LARGE_HEAP: u64 = 0x2000000
-/// What is taken at a stop, and how many times that at most for a source text. It must stay below what malloc gets from the system by itself.
+/// What malloc takes at once.
 const AHEAD: u64 = 0x1000000
-const AHEAD_MOST: u64 = 6
+/// Blocks from this size on have mappings of their own, which can grow without being copied and leave nothing behind.
+const OWN_MAPPING: u64 = 0x400000
+/// Most blocks of nearly that size that are taken for source texts.
+const BLOCKS_MOST: u64 = 24
 /// Bytes of memory for one of source text, about.
 const TEXT_COST: u64 = 10
 pub const LARGE_PAGE: u64 = 0x200000
@@ -27,6 +30,9 @@ pub struct Pages {
     top: u64 = 0
     /// What source texts took since the last time.
     owed: u64 = 0
+    /// Sizes of the lists of objects and strings when they were last looked at.
+    objs: u64 = 0
+    strs: u64 = 0
 }
 
 /// At the start of the program.
@@ -65,25 +71,29 @@ pub fn Vm.pages_for_text(mut vm: Vm, n: u64) needs { Io } {
 priv fn Vm.pages_ahead(mut vm: Vm, bytes: u64) needs { Io } {
     if Native.sbrk(0) + bytes / 2 < vm.pages.start + LARGE_HEAP { return }
     if vm.pages.top == vm.pages.start {
-        // what malloc would come to by itself, after a few large blocks: those of up to 32 MB are from the heap. It keeps twice of what is taken here
-        let _ = Libc.mallopt(-3, 0x2000000)
-        let _ = Libc.mallopt(-1, (AHEAD * AHEAD_MOST * 2).to_i32())
+        // malloc takes much at once, so that most of it is still unused at the next stop, and only gives back what is more than all of this
+        let _ = Libc.mallopt(-3, OWN_MAPPING.to_i32())
+        let _ = Libc.mallopt(-1, (OWN_MAPPING * BLOCKS_MOST + AHEAD * 2).to_i32())
+        let _ = Libc.mallopt(-2, AHEAD.to_i32())
     }
-    let blocks: Vec<u64> = []
-    let n = std.num.max(std.num.min((bytes + AHEAD - 1) / AHEAD, AHEAD_MOST), 1)
-    for _ in 0..n { blocks.push(Native.malloc(AHEAD)) }
-    for b in blocks { if b != 0 { Native.free(b) } }
+    if bytes > 0 {
+        // (this makes malloc put all of its small free blocks together, which is too much for every stop)
+        let blocks: Vec<u64> = []
+        for _ in 0..std.num.min(bytes / OWN_MAPPING + 1, BLOCKS_MOST) { blocks.push(Native.malloc(OWN_MAPPING - 4096)) }
+        for b in blocks { if b != 0 { Native.free(b) } }
+    }
     let now = Native.sbrk(0)
-    // (a part of a page that is asked for twice does no harm)
     if now > vm.pages.top { want_large(vm.pages.top, now - vm.pages.top) }
     vm.pages.top = now
     // the two largest lists have mappings of their own at some size, and grow by doubling: that happens here if it is near
     if vm.objs.cap() * std.mem.size_of<Obj>() < LARGE_HEAP / 2 { return }
-    if vm.free_objs.len() < STOP_EVERY && vm.objs.cap() - vm.objs.len() < STOP_EVERY * 2 { vm.objs.reserve(vm.objs.len()) }
-    if vm.jit.layout.v_objs == 0 { return }
+    if vm.free_objs.len() < STOP_EVERY && vm.objs.cap() - vm.objs.len() < STOP_EVERY * 4 { vm.objs.reserve(vm.objs.len()) }
+    if vm.jit.layout.v_objs == 0 || (vm.pages.objs == vm.objs.cap() && vm.pages.strs == vm.strs.cap()) { return }
+    vm.pages.objs = vm.objs.cap()
+    vm.pages.strs = vm.strs.cap()
     let words = Native.words_at(mut vm.jit.words, 0, 0).cast_signed()
-    want_large(peek64((words + vm.jit.layout.v_objs.to_i64()).cast_unsigned()), vm.objs.cap() * std.mem.size_of<Obj>())
-    want_large(peek64((words + vm.jit.layout.v_strs.to_i64()).cast_unsigned()), vm.strs.cap() * std.mem.size_of<JsStr>())
+    want_large(peek64((words + vm.jit.layout.v_objs.to_i64()).cast_unsigned()), vm.pages.objs * std.mem.size_of<Obj>())
+    want_large(peek64((words + vm.jit.layout.v_strs.to_i64()).cast_unsigned()), vm.pages.strs * std.mem.size_of<JsStr>())
 }
 
 /// Asks for large pages for the `size` bytes at `at`, and for what else is in the same small pages: a block of its own has to stay one mapping, or
