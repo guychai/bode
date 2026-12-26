@@ -1,0 +1,582 @@
+/// Values as messages: V8's serialization format (version 15) written and read natively.
+///
+/// `lib/internal/serdes.js` is the definition; this does the usual cases with the same bytes. A value that needs more
+/// (accessors, proxies, errors, wrapped primitives, holes, host objects, shared memory, deep nesting) is refused as a whole,
+/// before anything about it could be noticed, and the library writes it, or says why that cannot be done. Reading works alike:
+/// whatever is not expected is left to the library.
+namespace bode
+
+const MESSAGE_DEPTH: u64 = 100
+/// Buffers of this size or more leave the message when the caller can send them on their own.
+const MESSAGE_LOOSE: u64 = 65536
+/// So many at most: each is a descriptor on its way.
+const MESSAGE_LOOSE_MOST: u64 = 32
+
+/// V8's tags of the element types TA_*.
+const VIEW_TAGS: [u8; 12] = [0x62, 0x42, 0x43, 0x77, 0x57, 0x64, 0x44, 0x71, 0x51, 0x68, 0x66, 0x46]
+const DATA_VIEW_TAG: u8 = 0x3F
+/// The numbers that v8.serialize() gives them, for views as host objects; Buffer has 10.
+const VIEW_NUMBERS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 7, 8]
+const BUFFER_NUMBER: u8 = 10
+
+struct MessageWriter {
+    out: Vec<u8>
+    /// Where the format begins, after the room for a frame's head: it aligns text of two bytes to its own start.
+    start: u64
+    ids: Map<u32, u32>
+    from: Vec<u32> = []
+    /// Views are written as v8.serialize() does it, and `buffer_proto` is that of Buffers.
+    hosts: bool
+    buffer_proto: Value
+    /// Large buffers go into `loose`, after those that are transferred.
+    loosen: bool
+    loose: Vec<u32>
+    moved: u64
+    /// Library function that tells whether an object with an unusual prototype is one of the library's.
+    is_host: Value
+}
+
+fn MessageWriter.byte(mut w: MessageWriter, b: u8) { w.out.push(b) }
+
+fn MessageWriter.varint(mut w: MessageWriter, n: u64) {
+    let x = n
+    while x > 0x7F { w.out.push((x & 0x7F).to_u8() | 0x80); x = x >> 7 }
+    w.out.push(x.to_u8())
+}
+
+fn MessageWriter.word(mut w: MessageWriter, n: u64) {
+    let x = n
+    for _ in 0..8 { w.out.push((x & 0xFF).to_u8()); x = x >> 8 }
+}
+
+fn MessageWriter.number(mut w: MessageWriter, n: f64) {
+    if n >= -2147483648.0 && n <= 2147483647.0 {
+        let i = n.to_i64()
+        if i.to_f64() == n && !(i == 0 && std.f64.to_bits(n) != 0) {
+            w.byte(0x49)
+            w.varint(if i >= 0 { (i * 2).to_u64() } else { (-i * 2 - 1).to_u64() })
+            return
+        }
+    }
+    w.byte(0x4E)
+    w.word(std.f64.to_bits(n))
+}
+
+/// The number of an object that was written before, or NONE.
+fn MessageWriter.seen(w: MessageWriter, o: u32) -> u32 {
+    let n = w.from.len()
+    if n > 16 { return w.ids.lookup(o) ?? NONE }
+    for i in 0..n { if w.from[i] == o { return i.to_u32() } }
+    NONE
+}
+
+/// Gives the next number to an object.
+fn MessageWriter.note(mut w: MessageWriter, o: u32) {
+    let n = w.from.len()
+    if n == 16 { for i in 0..16 { w.ids.insert(w.from[i], i.to_u32()) } }
+    if n >= 16 { w.ids.insert(o, n.to_u32()) }
+    w.from.push(o)
+}
+
+fn Vm.write_text(vm: Vm, mut w: MessageWriter, s: u32) {
+    let u = vm.chars(s)
+    let all: u16 = 0
+    for c in u { all |= c }
+    let n = u.len()
+    if all < 256 {
+        w.byte(0x22)
+        w.varint(n)
+        for c in u { w.out.push((c & 0xFF).to_u8()) }
+        return
+    }
+    let width: u64 = 1
+    let x = n * 2
+    while x > 0x7F { x = x >> 7; width += 1 }
+    if (w.out.len() - w.start + 1 + width) & 1 != 0 { w.byte(0) }
+    w.byte(0x63)
+    w.varint(n * 2)
+    for c in u { w.out.push((c & 0xFF).to_u8()); w.out.push((c >> 8).to_u8()) }
+}
+
+/// An integer of up to 64 bits.
+fn Vm.write_bigint(vm: Vm, mut w: MessageWriter, b: u32) -> bool {
+    let digits = vm.bigints.vals[b.to_u64()].v.to_str_radix(16)
+    let neg = digits.len() > 0 && digits.byte(0) == 45
+    let from: u64 = if neg { 1 } else { 0 }
+    if digits.len() - from > 16 { return false }
+    let n: u64 = 0
+    for i in from..digits.len() {
+        let c = digits.byte(i)
+        n = (n << 4) | (if c <= 57 { c - 48 } else { (c | 32) - 87 }).to_u64()
+    }
+    w.byte(0x5A)
+    if n == 0 { w.varint(0); return true }
+    w.varint(if neg { 17 } else { 16 })
+    w.word(n)
+    true
+}
+
+fn Vm.write_bytes(vm: Vm, mut w: MessageWriter, slot: u32, at: u64, n: u64) {
+    if n == 0 { return }
+    let len = w.out.len()
+    w.out.resize_u8(len + n, 0u8)
+    w.out.copy_from_slice(len, vm.bufs.data[slot.to_u64()].view_of(), at, n)
+}
+
+/// Whether the library has to be asked about an object with this prototype: only then can it be one of its own.
+fn Vm.write_asks(vm: Vm, proto: Value) -> bool { !vm.same_value(proto, vm.proto_of(I_OBJECT_PROTO)) && !(proto is .Null) }
+
+/// Writes a value; false when it is not for here.
+fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> bool needs { Io } fails { Throw } {
+    let o = match v {
+        .Num(n) => { w.number(n); return true },
+        .Str(s) => { vm.write_text(mut w, s); return true },
+        .Bool(b) => { w.byte(if b { 0x54 } else { 0x46 }); return true },
+        .Undef => { w.byte(0x5F); return true },
+        .Null => { w.byte(0x30); return true },
+        .BigInt(b) => return vm.write_bigint(mut w, b),
+        .Obj(o) => o,
+        _ => return false,
+    }
+    if depth > MESSAGE_DEPTH { return false }
+    let i = o.to_u64()
+    let known = w.seen(o)
+    if known != NONE { w.byte(0x5E); w.varint(known.to_u64()); return true }
+    // a view brings its buffer along, before itself
+    if !w.hosts {
+        let of: u32 = match vm.objs[i].kind { .TypedArray { buffer, .. } => buffer, .DataView { buffer, .. } => buffer, _ => NONE }
+        if of != NONE && !vm.write_value(mut w, .Obj(of), depth + 1)? { return false }
+    }
+    w.note(o)
+    let proto = vm.objs[i].proto
+    match vm.objs[i].kind {
+        .Ordinary => {
+            if vm.objs[i].class != CLASS_OBJECT { return false }
+            if vm.write_asks(proto) {
+                if w.is_host is .Undef { return false }
+                if vm.to_boolean(vm.call(w.is_host, .Undef, [v])?) { return false }
+            }
+            let indexed: Vec<u32> = []
+            for p in vm.objs[i].props {
+                if p.flags & F_ACCESSOR != 0 { return false }
+                if p.key is .Idx(x) && p.flags & F_ENUMERABLE != 0 { indexed.push(x) }
+            }
+            w.byte(0x6F)
+            let count: u64 = 0
+            if indexed.len() > 0 {
+                // numbers come first, in their order
+                indexed.sort()
+                for x in indexed {
+                    let at = vm.find_prop(o, .Idx(x))
+                    if at == NONE { return false }
+                    w.number(x.to_f64())
+                    if !vm.write_value(mut w, vm.objs[i].props[at.to_u64()].value, depth + 1)? { return false }
+                    count += 1
+                }
+            }
+            for k in 0..vm.objs[i].props.len() {
+                let p = vm.objs[i].props[k]
+                let .Atom(a) = p.key else { continue }
+                if p.flags & F_ENUMERABLE == 0 { continue }
+                vm.write_text(mut w, a)
+                if !vm.write_value(mut w, p.value, depth + 1)? { return false }
+                count += 1
+            }
+            w.byte(0x7B)
+            w.varint(count)
+        },
+        .Array { len, .. } => {
+            let n = len.to_u64()
+            if vm.objs[i].props.len() != 0 || n != vm.objs[i].elems.len() { return false }
+            // (an array of a class of the program is still an array)
+            if !vm.same_value(proto, vm.proto_of(I_ARRAY_PROTO)) {
+                if w.is_host is .Undef { return false }
+                if vm.to_boolean(vm.call(w.is_host, .Undef, [v])?) { return false }
+            }
+            w.byte(0x41)
+            w.varint(n)
+            for k in 0..n {
+                let x = vm.objs[i].elems[k]
+                if x is .Empty || !vm.write_value(mut w, x, depth + 1)? { return false }
+            }
+            w.byte(0x24)
+            w.varint(0)
+            w.varint(n)
+        },
+        .Date(t) => {
+            if !vm.same_value(proto, vm.proto_of(I_DATE_PROTO)) { return false }
+            w.byte(0x44)
+            w.word(std.f64.to_bits(t))
+        },
+        .MapData { is_set, weak, .. } => {
+            if weak || !vm.same_value(proto, vm.proto_of(if is_set { I_SET_PROTO } else { I_MAP_PROTO })) { return false }
+            w.byte(if is_set { 0x27 } else { 0x3B })
+            let count: u64 = 0
+            for e in 0..vm.coll_len(o) {
+                let k = vm.coll_key(o, e)
+                if k is .Empty { continue }
+                if !vm.write_value(mut w, k, depth + 1)? { return false }
+                count += 1
+                if is_set { continue }
+                if !vm.write_value(mut w, vm.coll_val(o, e), depth + 1)? { return false }
+                count += 1
+            }
+            w.byte(if is_set { 0x2C } else { 0x3A })
+            w.varint(count)
+        },
+        .ArrayBuffer { .. } => {
+            let .Some(b) = vm.buffer_info(v) else { return false }
+            if b.detached || b.resizable || b.shared { return false }
+            for k in 0..w.moved { if w.loose[k] == o { w.byte(0x74); w.varint(k); return true } }
+            if w.loosen && b.len >= MESSAGE_LOOSE && w.loose.len() < w.moved + MESSAGE_LOOSE_MOST {
+                w.byte(0x74)
+                w.varint(w.loose.len())
+                w.loose.push(o)
+                return true
+            }
+            w.byte(0x42)
+            w.varint(b.len)
+            vm.write_bytes(mut w, b.slot, 0, b.len)
+        },
+        .TypedArray { buffer, .. } => {
+            let t = vm.ta_view(o)
+            let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return false }
+            if t.oob || t.tracks || b.resizable || b.detached { return false }
+            let size = t.len * ta_elem_size(t.kind)
+            if w.hosts {
+                let is_buffer = vm.same_value(proto, w.buffer_proto)
+                if vm.objs[i].props.len() != 0 || !is_buffer && !vm.same_value(proto, vm.proto_of(I_TA_PROTOS + t.kind.to_u64())) { return false }
+                w.byte(0x5C)
+                w.byte(if is_buffer { BUFFER_NUMBER } else { VIEW_NUMBERS[t.kind.to_u64()] })
+                w.varint(size)
+                vm.write_bytes(mut w, t.slot, t.offset, size)
+                return true
+            }
+            w.byte(0x56)
+            w.byte(VIEW_TAGS[t.kind.to_u64()])
+            w.varint(t.offset)
+            w.varint(size)
+            w.varint(0)
+        },
+        .DataView { buffer, offset, len, tracks } => {
+            let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return false }
+            if w.hosts || tracks || b.resizable || b.detached || offset + len > b.len { return false }
+            w.byte(0x56)
+            w.byte(DATA_VIEW_TAG)
+            w.varint(offset)
+            w.varint(len)
+            w.varint(0)
+        },
+        _ => return false,
+    }
+    true
+}
+
+struct MessageReader {
+    at: u64
+    end: u64
+    slot: u32
+    /// The buffer that is read from; with `hosts`, views of it are what v8.deserialize() gives.
+    source: u32
+    hosts: bool
+    buffer_proto: Value
+    objects: Vec<Value> = []
+    /// Buffers that came on their own.
+    loose: Vec<Value>
+    ok: bool = true
+}
+
+/// The next byte; 0xFF, which stands for nothing, when there is none or reading has failed.
+fn Vm.next_byte(vm: Vm, mut r: MessageReader) -> u8 {
+    if r.at >= r.end { r.ok = false; return 0xFF }
+    r.at += 1
+    vm.bufs.data[r.slot.to_u64()][r.at - 1]
+}
+
+fn Vm.next_varint(vm: Vm, mut r: MessageReader) -> u64 {
+    let n: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = vm.next_byte(mut r)
+        if !r.ok { return 0 }
+        n = n | ((b & 0x7F).to_u64() << shift)
+        if b < 0x80 { return n }
+        shift += 7
+        if shift > 42 { r.ok = false; return 0 }
+    }
+}
+
+fn Vm.next_word(vm: Vm, mut r: MessageReader) -> u64 {
+    if r.at + 8 > r.end { r.ok = false; return 0 }
+    r.at += 8
+    vm.raw_load(r.slot, r.at - 8, 8, true)
+}
+
+/// The units of text whose tag was read.
+fn Vm.next_text(vm: Vm, mut r: MessageReader, tag: u8) -> Vec<u16> {
+    let n = vm.next_varint(mut r)
+    if !r.ok || r.at + n > r.end || tag != 0x22 && (tag != 0x63 || n & 1 != 0) { r.ok = false; return [] }
+    let from = r.at
+    r.at += n
+    let b = vm.bufs.data[r.slot.to_u64()][from..from + n]
+    let wide = tag == 0x63
+    let count = if wide { n / 2 } else { n }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    if wide { for i in 0..count { out.push(b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8)) } }
+    else { for c in b { out.push(c.to_u16()) } }
+    out
+}
+
+fn Vm.next_tag(vm: Vm, mut r: MessageReader) -> u8 {
+    loop { let t = vm.next_byte(mut r); if t != 0 || !r.ok { return t } }
+}
+
+/// The tag that comes next, which stays where it is.
+fn Vm.peek_tag(vm: Vm, r: MessageReader) -> u8 {
+    for i in r.at..r.end { let b = vm.bufs.data[r.slot.to_u64()][i]; if b != 0 { return b } }
+    0
+}
+
+/// A view of element type tag `tag` on `buffer`, whose length is `room`.
+fn Vm.made_view(mut vm: Vm, mut r: MessageReader, tag: u8, buffer: u32, offset: u64, size: u64, room: u64) -> Value {
+    if offset + size > room { r.ok = false; return .Undef }
+    if tag == DATA_VIEW_TAG {
+        return .Obj(vm.alloc(Kind.DataView { buffer, offset, len: size, tracks: false }, vm.proto_of(I_DATAVIEW_PROTO), CLASS_OBJECT))
+    }
+    for k in 0..12u8 {
+        if VIEW_TAGS[k.to_u64()] != tag { continue }
+        let each = ta_elem_size(k)
+        if offset % each != 0 || size % each != 0 { r.ok = false; return .Undef }
+        return .Obj(vm.alloc(Kind.TypedArray { buffer, kind: k, offset, len: size / each, tracks: false }, vm.proto_of(I_TA_PROTOS + k.to_u64()), CLASS_OBJECT))
+    }
+    r.ok = false
+    .Undef
+}
+
+fn Vm.read_value(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value {
+    let v = vm.read_tagged(mut r, depth)
+    if !r.ok || r.at >= r.end { return v }
+    // a view follows the buffer it looks at
+    let .Obj(o) = v else { return v }
+    if !(vm.objs[o.to_u64()].kind is .ArrayBuffer { .. }) || vm.peek_tag(r) != 0x56 { return v }
+    let .Some(b) = vm.buffer_info(v) else { return v }
+    let _ = vm.next_tag(mut r)
+    let kind = vm.next_byte(mut r)
+    let offset = vm.next_varint(mut r)
+    let size = vm.next_varint(mut r)
+    if vm.next_varint(mut r) != 0 || !r.ok { r.ok = false; return .Undef }
+    let view = vm.made_view(mut r, kind, o, offset, size, b.len)
+    r.objects.push(view)
+    view
+}
+
+fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value {
+    if depth > MESSAGE_DEPTH { r.ok = false; return .Undef }
+    let tag = vm.next_tag(mut r)
+    match tag {
+        0x5F => .Undef,
+        0x30 => .Null,
+        0x54 => .Bool(true),
+        0x46 => .Bool(false),
+        0x49 => {
+            let n = vm.next_varint(mut r) & 0xFFFFFFFF
+            .Num(if n & 1 == 0 { (n >> 1).to_f64() } else { -((n >> 1).to_f64()) - 1.0 })
+        },
+        0x4E => .Num(std.f64.from_bits(vm.next_word(mut r))),
+        0x22 | 0x63 => { let u = vm.next_text(mut r, tag); vm.new_str(move u) },
+        0x5A => {
+            let bits = vm.next_varint(mut r)
+            if bits > 17 || bits & 14 != 0 { r.ok = false; return .Undef }
+            if bits < 2 { return vm.bigint_value(std.bigint.BigInt.zero()) }
+            let n = std.bigint.BigInt.from_u64(vm.next_word(mut r))
+            let made = vm.new_bigint(n)
+            .BigInt(if bits & 1 != 0 { vm.bigint_neg(made) } else { made })
+        },
+        0x5E => {
+            let i = vm.next_varint(mut r)
+            if i >= r.objects.len() { r.ok = false; return .Undef }
+            r.objects[i]
+        },
+        0x6F => {
+            let o = vm.new_object()
+            r.objects.push(.Obj(o))
+            let count: u64 = 0
+            while r.ok && vm.peek_tag(r) != 0x7B {
+                let kt = vm.next_tag(mut r)
+                let key: PropKey = .Idx(0)
+                if kt == 0x49 {
+                    let n = vm.next_varint(mut r)
+                    if n & 1 != 0 || n > 0xFFFFFFFF { r.ok = false; break }
+                    key = .Idx((n >> 1).to_u32())
+                } else {
+                    let u = vm.next_text(mut r, kt)
+                    if !r.ok { break }
+                    // what looks like a number is written as one
+                    if u.len() > 0 && u[0] >= 48 && u[0] <= 57 {
+                        let .Str(s) = vm.new_str(move u) else { r.ok = false; break }
+                        key = vm.key_of_str(s)
+                    } else { key = .Atom(vm.intern(u)) }
+                }
+                let v = vm.read_value(mut r, depth + 1)
+                if !r.ok || vm.find_prop(o, key) != NONE { r.ok = false; break }
+                vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_DEFAULT })
+                count += 1
+            }
+            if !r.ok { return .Undef }
+            let _ = vm.next_tag(mut r)
+            if vm.next_varint(mut r) != count { r.ok = false }
+            .Obj(o)
+        },
+        0x41 => {
+            let n = vm.next_varint(mut r)
+            if n > r.end - r.at { r.ok = false; return .Undef }
+            let a = vm.new_array([])
+            r.objects.push(.Obj(a))
+            let elems: Vec<Value> = Vec.with_capacity(n)
+            for _ in 0..n {
+                if vm.peek_tag(r) == 0x2D { r.ok = false }
+                if !r.ok { return .Undef }
+                elems.push(vm.read_value(mut r, depth + 1))
+            }
+            vm.allocs += n / 16
+            vm.objs[a.to_u64()].elems = elems
+            vm.objs[a.to_u64()].kind = Kind.Array { len: n.to_u32(), len_writable: true }
+            if vm.next_tag(mut r) != 0x24 || vm.next_varint(mut r) != 0 || vm.next_varint(mut r) != n { r.ok = false }
+            .Obj(a)
+        },
+        0x44 => {
+            let t = std.f64.from_bits(vm.next_word(mut r))
+            // (a time out of range is for the constructor)
+            if !(t >= -8.64e15 && t <= 8.64e15) || t != std.f64.trunc(t) { r.ok = false; return .Undef }
+            let d = Value.Obj(vm.alloc(Kind.Date(t + 0.0), vm.proto_of(I_DATE_PROTO), CLASS_DATE))
+            r.objects.push(d)
+            d
+        },
+        0x3B | 0x27 => {
+            let is_set = tag == 0x27
+            let end: u8 = if is_set { 0x2C } else { 0x3A }
+            let c = vm.new_coll(vm.proto_of(if is_set { I_SET_PROTO } else { I_MAP_PROTO }), is_set, false)
+            r.objects.push(.Obj(c))
+            let count: u64 = 0
+            while r.ok && vm.peek_tag(r) != end {
+                let k = vm.read_value(mut r, depth + 1)
+                count += 1
+                if !is_set {
+                    let v = vm.read_value(mut r, depth + 1)
+                    count += 1
+                    if r.ok { vm.coll_put(c, k, v) }
+                } else if r.ok { vm.coll_put(c, k, k) }
+            }
+            let _ = vm.next_tag(mut r)
+            if vm.next_varint(mut r) != count { r.ok = false }
+            .Obj(c)
+        },
+        0x42 => {
+            let n = vm.next_varint(mut r)
+            if !r.ok || r.at + n > r.end { r.ok = false; return .Undef }
+            let bytes = vm.bufs.data[r.slot.to_u64()].slice(r.at, r.at + n)
+            r.at += n
+            let b = vm.buffer_from(move bytes)
+            r.objects.push(b)
+            b
+        },
+        0x74 => {
+            let i = vm.next_varint(mut r)
+            if i >= r.loose.len() { r.ok = false; return .Undef }
+            r.objects.push(r.loose[i])
+            r.loose[i]
+        },
+        0x5C => {
+            if !r.hosts { r.ok = false; return .Undef }
+            let number = vm.next_byte(mut r)
+            let size = vm.next_varint(mut r)
+            if !r.ok || r.at + size > r.end { r.ok = false; return .Undef }
+            let at = r.at
+            r.at += size
+            let kind: u8 = TA_UINT8
+            let proto = r.buffer_proto
+            if number != BUFFER_NUMBER {
+                let found = false
+                for k in 0..12u8 { if VIEW_NUMBERS[k.to_u64()] == number { kind = k; found = true } }
+                if !found { r.ok = false; return .Undef }
+                proto = vm.proto_of(I_TA_PROTOS + kind.to_u64())
+            }
+            let each = ta_elem_size(kind)
+            // one that is not aligned needs a copy
+            if at % each != 0 || size % each != 0 { r.ok = false; return .Undef }
+            let v = Value.Obj(vm.alloc(Kind.TypedArray { buffer: r.source, kind, offset: at, len: size / each, tracks: false }, proto, CLASS_OBJECT))
+            r.objects.push(v)
+            v
+        },
+        _ => { r.ok = false; .Undef },
+    }
+}
+
+priv fn put_word32(mut b: Vec<u8>, at: u64, n: u64) {
+    for i in 0..4 { b[at + i] = ((n >> (i * 8).to_u32()) & 0xFF).to_u8() }
+}
+
+pub fn Vm.sys_message(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    vm.close_stale()
+    let a0 = vm.arg(base, argc, 0)
+    match k {
+        // serialize(value, room, bufferProto, isHost, moved, loose): the bytes as an ArrayBuffer, or undefined when the library has to do it.
+        // With `room` they begin after the head of a frame: length, number of large buffers, 0, 1. `bufferProto` stands for views as
+        // v8.serialize() writes them. `moved` lists buffers that travel on their own. With `loose` large ones do as well and are added there.
+        230 => {
+            let room = vm.int_arg(base, argc, 1).to_u64()
+            let proto = vm.arg(base, argc, 2)
+            let list = vm.arg(base, argc, 4)
+            let loose: Vec<u32> = []
+            if list is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { if vm.dense_get(l, i) is .Obj(b) { loose.push(b) } else { return .Undef } } }
+            let moved = loose.len()
+            let w = MessageWriter {
+                out: Vec.with_capacity(256), start: room, ids: Map.new(), hosts: !(proto is .Undef), buffer_proto: proto, loosen: vm.to_boolean(vm.arg(base, argc, 5)),
+                loose, moved, is_host: vm.arg(base, argc, 3),
+            }
+            for _ in 0..room { w.out.push(0) }
+            w.byte(0xFF)
+            w.byte(15)
+            if !vm.write_value(mut w, a0, 0)? { return .Undef }
+            if room >= 16 {
+                let n = w.out.len() - room
+                if n > 0xFFFFFFFF { return .Undef }
+                put_word32(mut w.out, 0, n)
+                put_word32(mut w.out, 4, w.loose.len())
+                put_word32(mut w.out, 12, 1)
+            }
+            if list is .Obj(l) { for i in moved..w.loose.len() { vm.array_push(l, .Obj(w.loose[i])) } }
+            let out = std.mem.take(mut w.out)
+            vm.buffer_from(move out)
+        },
+        // deserialize(view, from, bufferProto, loose): the value, or the view itself when the library has to read it
+        231 => {
+            let .Some((slot, off, len)) = vm.view_span(a0) else { return a0 }
+            let from = vm.int_arg(base, argc, 1).to_u64()
+            if from + 2 > len || vm.bufs.data[slot.to_u64()][off + from] != 0xFF || vm.bufs.data[slot.to_u64()][off + from + 1] != 15 { return a0 }
+            let source: u32 = if a0 is .Obj(o) { match vm.objs[o.to_u64()].kind { .TypedArray { buffer, .. } | .DataView { buffer, .. } => buffer, _ => o } } else { NONE }
+            let proto = vm.arg(base, argc, 2)
+            let loose: Vec<Value> = []
+            if vm.arg(base, argc, 3) is .Obj(l) { for i in 0..vm.array_len(l).to_u64() { loose.push(vm.dense_get(l, i)) } }
+            let r = MessageReader { at: off + from + 2, end: off + len, slot, source, hosts: !(proto is .Undef), buffer_proto: proto, loose }
+            let v = vm.read_value(mut r, 0)
+            if r.ok { v } else { a0 }
+        },
+        // unsealBytes(fd): an ArrayBuffer of what sealBytes() put there; closes the descriptor
+        232 => {
+            let fd = vm.int_arg(base, argc, 0).to_i32()
+            let size = sys_seek(fd, 0, 2)
+            if size < 0 { return vm.num(size) }
+            let bytes = vm.create_byte_block(size.to_u64())?
+            let at: u64 = 0
+            while at < bytes.len() {
+                let n = sys_read(fd, mut bytes[at..], at.to_i64())
+                if n <= 0 { break }
+                at += n.to_u64()
+            }
+            let _ = try Libc.close(fd)
+            vm.buffer_from(move bytes)
+        },
+        _ => .Undef,
+    }
+}

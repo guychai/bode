@@ -154,7 +154,7 @@ pub fn Vm.slot_unused(mut vm: Vm, slot: u32) -> bool {
     }
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == slot {
-            vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next sys_share
+            vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next call of a function for messages
             let _ = try vm.bufs.shared.swap_remove(i)
             return true
         }
@@ -263,10 +263,39 @@ priv fn Vm.objects_under(mut vm: Vm, proto: u32) -> Value needs { Io } {
     .Obj(vm.new_array(move out))
 }
 
+/// A copy of this process that is not its child but that of its parent; 0 in the copy, or a negated errno. For a process with one thread.
+/// What fork() of the C library does beside the call has to be done here: the thread's number, which mutexes hold, and the list
+/// of mutexes that the kernel releases when a thread dies.
+priv fn fork_sibling() -> i64 needs { Io } {
+    let me = Native.thread_self()
+    let tid = errno_of64(try Libc.futex(186, 0, 0, 0, 0, 0, 0)).to_u32()
+    // its place in glibc's `struct pthread`, first where it is on x86-64
+    let at: u64 = me + 720
+    if peek32(at) != tid {
+        at = 0
+        for i in 0..512 { if peek32(me + i * 4) == tid { at = me + i * 4; break } }
+        if at == 0 { return -38 }
+    }
+    let list: Vec<u8> = Vec.filled(16, 0u8)
+    let place = Libc.address_of(mut list, 0, 0)
+    if errno_of64(try Libc.futex(274, 0, place, place + 8, 0, 0, 0)) != 0 { return -38 }
+    let (head, size) = (word_at(list.view_of(), 0), word_at(list.view_of(), 8))
+    // CLONE_PARENT | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD
+    let pid = errno_of64(try Libc.futex(56, 0x1208011, 0, 0, at, 0, 0))
+    if pid == 0 { let _ = try Libc.futex(273, head, size, 0, 0, 0, 0) }
+    pid
+}
+
+/// Closes the descriptors of shared memory that the collector found to be no longer in use.
+@inline
+pub fn Vm.close_stale(mut vm: Vm) needs { Libc } {
+    while vm.bufs.stale.len() > 0 { let _ = try Libc.close(vm.bufs.stale.pop() ?? -1) }
+}
+
 pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let a0 = vm.arg(base, argc, 0)
     let a1 = vm.arg(base, argc, 1)
-    while vm.bufs.stale.len() > 0 { let _ = try Libc.close(vm.bufs.stale.pop() ?? -1) }
+    vm.close_stale()
     match k {
         // lockBuffer(buffer): transfer() refuses it from now on
         160 => {
@@ -319,12 +348,12 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
         },
         // sealBytes(view): a descriptor of new memory that holds the bytes
         189 => {
-            let bytes = vm.bytes_arg(a0)
+            let .Some((slot, off, len)) = vm.view_span(a0) else { return vm.num(-22) }
             let fd = new_memory().to_i64()
             if fd < 0 { return vm.num(fd) }
             let at: u64 = 0
-            while at < bytes.len() {
-                let n = sys_write(fd.to_i32(), bytes.view_of()[at..], at.to_i64())
+            while at < len {
+                let n = sys_write(fd.to_i32(), vm.bufs.data[slot.to_u64()].view_of()[off + at..off + len], at.to_i64())
                 if n <= 0 { let _ = try Libc.close(fd.to_i32()); return vm.num(n) }
                 at += n.to_u64()
             }
@@ -333,6 +362,17 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
         // dieWithParent(): prctl(PR_SET_PDEATHSIG, SIGKILL)
         190 => { let _ = try Libc.futex(157, 1, 9, 0, 0, 0, 0); .Undef },
         191 => { let _ = Libc.signal(vm.int_arg(base, argc, 0).to_i32(), 1); .Undef },
+        // fork(from, to): fork_sibling(); in the copy descriptor `from` becomes `to`, unless it is negative
+        161 => {
+            vm.flush_out()
+            let pid = fork_sibling()
+            if pid == 0 {
+                vm.rng = random_seed(Libc.getpid().to_u64())
+                let (from, to) = (vm.int_arg(base, argc, 0).to_i32(), vm.int_arg(base, argc, 1).to_i32())
+                if from >= 0 && from != to { let _ = try Libc.futex(33, from.to_u64(), to.to_u64(), 0, 0, 0, 0); let _ = try Libc.close(from) }
+            }
+            vm.num(pid)
+        },
         // setHeapLimit(bytes, thread); a thread may be over it already, a program gets its first collection before it is told so
         192 => {
             vm.heap_limit = vm.int_arg(base, argc, 0).to_u64()
