@@ -146,8 +146,8 @@ function child(seed, mode) {
       z.on('error', () => {});
       z.on('data', () => {});
       z.write(data);
-      if (daring && below(2) === 0) disturb(data);
-      if (below(2) === 0) await new Promise(setImmediate);
+      // the next step of a stream needs its input: one that has lost it is closed right away
+      if (daring && below(2) === 0) disturb(data); else if (below(2) === 0) await new Promise(setImmediate);
       z.destroy();
       await closed;
     },
