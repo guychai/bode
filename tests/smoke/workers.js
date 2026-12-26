@@ -127,9 +127,17 @@ async function round(r) {
     return gone;
   }));
   assert.deepStrictEqual(codes, [40 + r, 1, 1, 1, 0, 1, 1, 1]);
+  // of different kinds, so that what one start has prepared is of no use for the next, which comes before the first is done
+  await Promise.all(Array.from({ length: 10 }, async (_, i) => {
+    const w = new Worker(__filename, { workerData: { shared }, execArgv: pick([[], ['--no-warnings'], ['--no-deprecation']]), env: { ...process.env, TZ: pick(['UTC', 'Asia/Tokyo']) } });
+    const gone = event(w, 'exit');
+    await talk(w, 3, total, sum);
+    w.postMessage({ kind: 'exit', code: i });
+    assert.strictEqual(await gone, i);
+  }));
   // ended before they are up, or on their way
   await Promise.all(Array.from({ length: 12 }, async () => {
-    const w = new Worker(__filename, { workerData: { shared } });
+    const w = new Worker(__filename, { workerData: { shared }, execArgv: pick([[], [], ['--no-warnings']]) });
     w.postMessage({ n: 1, value: value() });
     if (random(3) > 0) await nap(random(40));
     await w.terminate(); // (0 or 1, or undefined, as in Node)

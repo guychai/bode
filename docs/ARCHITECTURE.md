@@ -424,7 +424,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 - **The nursery** (`lib/internal/worker/nursery.js`). Only the first thread of a program is started like a program (`bode --bode-nursery`). Before it
   hears what it is to do, it forks a process that loads what every thread needs and then waits: each further thread is a fork of that one, which costs a few
   milliseconds and shares most of its memory. The program keeps no descriptor of the nursery open but connects to it for each thread, over a socket whose
-  name the system made up; both sides look at the process id of the other. The answer is the id of the new process. The forks are made with
+  name the system made up; both sides look at the process id of the other. The answer is the id of the new process, which the fork itself gives before it reads anything: so an end
+  without an answer means that there is no such process, whenever the nursery was killed. The forks are made with
   `CLONE_PARENT` (`fork_sibling` in `src/node_share.blood`) and so are children of the program, which waits for them and kills them as before; for the
   same reason the nursery may end at any time, and does after ten seconds without work. A request that gets no answer is done the long way (`--bode-worker`).
   - A nursery serves threads with the same options, the same variables that count while bode starts, and the same limits, ids, directory, umask and standard
@@ -441,8 +442,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
   A frame has 16 bytes in front: length of the body, number of descriptors, length of a body in shared memory, kind. Plain data is written by
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
-  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`
-  that is written once and read once. Frames that wait because the socket is full are joined.
+  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
+  and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
 - **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and the first thread costs a
   process start.
