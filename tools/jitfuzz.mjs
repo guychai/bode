@@ -125,7 +125,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 63);
+    const pick = r.int(d > 2 ? 15 : 67);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -188,6 +188,11 @@ class Maker {
       case 56: return `${pad}${r.of(['x', 'z'])} = ${r.of(['s', '"a\\u{1f600}b"', '(s + "\\u{1f600}")', '("" + x)'])}.codePointAt(${this.index(1)});\n`;
       case 57: { const v = `v${this.names++}`; return `${pad}{ function ${v}(a, b) { ${r.of(['this.a = a; this.b = b;', 'if (new.target) this.t = 1; return a;', 'this.a = a; return { b };', '"use strict"; if (this) this.x = x;'])} } ${r.of(['', `${v}.prototype.a = 7;`, `${v}.prototype = Base.prototype;`, `${v}.p = 1;`])} log(${r.of([`new ${v}(${this.num(2)})`, `${v}.call(o, 1, 2)`, `new ${v}(x, y, c) instanceof ${v}`, `Object.getOwnPropertyNames(${v}).length`, `${v}.prototype.constructor === ${v}`, `Object.keys(${v})`, `${v}.length + ${v}.name`])}); }\n`; }
       case 58: { const a = Array.from({ length: r.int(6) }, () => this.any()).join(', '); return `${pad}log(${r.of(['who', 'few', 'more', 'inst.over', 'MANY[c & 15].add', '((a, b, ...c) => [a, b, c.length])', '(() => 1)'])}(${a}));\n`; }
+      case 63: case 64: case 65: case 66: { // parts, sums, templates and order of strings
+        const i = this.loops.length ? r.of(this.loops) : 'c', t = () => r.of(['s', 's', '("" + x)', `(s + ${i})`, '"\\u4e00bc"', '"0123456789".repeat(c & 31)', 's.slice(-3)', '""', '"k"']), w = () => r.of([i, `${i} - 2`, '1', '-1', '0', '-3', '2.5', '1e9', 'x', 'undefined', 's.length']);
+        const e = r.of([() => `${t()}.slice(${w()}, ${w()})`, () => `${t()}.substring(${w()}, ${w()})`, () => `${t()}.slice(${w()})`, () => `${t()}.substring(${w()})`, () => `${t()} + ${t()}`, () => `${t()} + ${r.of([i, `-${i}`, 'x', `${i} * 1e9`, 'null'])}`, () => `${r.of([i, 'x', `${i} * 7 - 40`])} + ${t()}`, () => `\`\${${r.of([i, 'x', 's', 'y'])}}:\${${t()}}\``]);
+        return `${pad}${r.of([() => `z = ${e()}`, () => `log(${e()})`, () => `c += (${e()}).length`, () => `if (${e()} ${r.of(['<', '>', '<=', '>='])} ${e()}) c++`, () => `log(${t()} ${r.of(['<', '>', '<=', '>='])} ${t()})`, () => `KEPT.push(${e()}); if (KEPT.length > 60) { log(KEPT.join()); KEPT.length = 0; }`])()};\n`;
+      }
       case 59: return `${pad}if ((c & 7) === ${r.int(8)}) gc();\n`;
       case 60: case 61: case 62: { // keys that are worked out, on objects of all kinds
         const v = `DICTS[(${this.loops.length ? r.of(this.loops) : 'c'} * ${r.of(['1', '3', '0'])} + ${r.int(10)} & 15) % 10]`, i = this.loops.length ? r.of(this.loops) : 'c';
@@ -263,6 +268,7 @@ function more(a, b, c, d, e) { return [a, b, c, d, e, arguments.length]; }
 const mp = new Map([[1, "one"], ["p", 2]]), st = new Set(["k1", 0]), wm = new WeakMap(), ws = new WeakSet();
 const KEYS = ["a", "4", 4, "k3", "none", 1, "length", "k11"], DICTS = [Object.create(null), {}, [1, 2, , 4], Object.create({ up: 1, 4: "four" }), many, Object.freeze([1, 2]), new Float32Array(5), Object.freeze({ a: 1, 4: 2 }), who, Object.assign(Object.create(null), { a: 1, 2: 3 })];
 const Shared = { said: 1, none: undefined, add(n) { return (this.p | 0) + n; } };
+const KEPT = [];
 const MANY = Array.from({ length: 16 }, (_, i) => {
   if (i === 5) return [1, 2, 3]; if (i === 9) return Object.assign(Object.create(null), { p: 1, add: Shared.add }); if (i === 11) return Object.freeze({ p: 5, q: 1, add: Shared.add }); if (i === 13) return new Sub(3);
   const o = Object.create(i & 1 ? Shared : Object.create(Shared, { twice: { get() { return (this.p | 0) * 2; }, configurable: true }, own: { value: i, writable: i > 4, configurable: true } }));
