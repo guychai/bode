@@ -37,6 +37,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
 | `raw_iter.blood` | Going through arrays, typed arrays, sets, maps and strings without an iterator object |
 | `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
+| `pages.blood` | Large pages for programs with a large heap |
 | `stand_in.blood` | JavaScript that stands in for `forEach`, `map`, `sort` and others that call back |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
@@ -212,6 +213,13 @@ and the next look at `check_deadline` ends the program with V8's message and SIG
 - There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
 - `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
   notes into performance entries, `v8.GCProfiler` and trace events.
+
+### Large pages
+
+A program with a large heap spends much of its time on pages: the system makes each of 4 KB when it is first used, and the processor looks them up. `pages.blood` asks Linux
+for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
+so every 50,000 allocations there is a short stop (`stop_only`), and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
+the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
 
 ### Code and names
 
@@ -1091,7 +1099,12 @@ every store go through `replace_prop_at`, which reshapes the prototype and so ad
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
-a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function.
+a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
+
+**Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
+none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
+
+**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
