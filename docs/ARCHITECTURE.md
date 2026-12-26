@@ -432,7 +432,8 @@ Node's tests find out whether there is cryptography.
 
 **Like the cryptography below it, this is a new implementation that nobody has audited. Do not protect anything
 with it that matters.** It speaks TLS 1.3 and 1.2 as client and server, and 1.0 and 1.1 only where a program asks
-for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
+for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved. The old curves of RFC 8422 and Brainpool's are there for
+programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 | File | Contents |
 |---|---|
