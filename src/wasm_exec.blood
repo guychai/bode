@@ -99,10 +99,57 @@ fn wr32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).w
 /// `how`: see RUN_CALL. A run that waits ends too: then `vm.node.wasm.waiting` is not Empty.
 @overflow(wrap)
 pub fn Vm.wasm_run(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
+    if vm.deadline > 0.0 && !vm.node.wasm.stoppable { vm.wasm_stoppable() }
     vm.node.wasm.active.push(WasmActive { frames: vm.frames.len().to_u32(), natives: vm.natives.len().to_u32() })
-    let r = try vm.wasm_loop(id, at, how)
+    let r = try vm.wasm_loop(id, at, how, .None)
     let _ = try vm.node.wasm.active.pop()
     r?
+}
+
+/// How far a run that begins at `at` may go. Machine code has a return address on the machine's stack for each frame, of 16 bytes or more.
+@overflow(wrap)
+priv fn Vm.wasm_limit(vm: Vm, at: u64) -> u64 needs { Io } {
+    let here = stack_here()
+    std.num.min(vm.node.wasm.limit, at + (here - std.num.min(vm.stack_floor, here)) * 2)
+}
+
+/// An event that came after a run was begun without `wasm_loop`.
+@derive(Copy)
+priv struct WasmBegun { ev: u32, pc: u64, fp: u64, mem: u64, len: u64 }
+
+/// Calls function `id` of the exported ones straight in machine code, if it has some and all values are plain numbers; None if not.
+@overflow(wrap)
+priv fn Vm.wasm_quick(mut vm: Vm, id: u32, base: u64, argc: u64) -> Option<Value> needs { Io } fails { Throw } {
+    let i = id.to_u64()
+    let sort = vm.node.wasm.fast[i * 2]
+    let code = vm.node.wasm.fast[i * 2 + 1]
+    let t = sort & M32
+    if code == 0 || vm.deadline > 0.0 || !vm.node.wasm.types[t].plain { return .None }
+    let to = rd64(code + 16)
+    if to <= HEAT_TOP { return .None }
+    let at = vm.node.wasm.sp
+    let ins = vm.node.wasm.types[t].params.len()
+    if argc < ins || at + ins * 8 + 16 > vm.node.wasm.limit { return .None }
+    for k in 0..ins {
+        let .Num(x) = vm.stack[base + k] else { return .None }
+        let p = vm.node.wasm.types[t].params[k]
+        wr64(at + k * 8, if p == WT_I32 { to_uint32(x).to_u64() } else if p == WT_F64 { x.to_bits() } else { x.to_f32().to_bits().to_u64() })
+    }
+    let inst = vm.node.wasm.funcs[i].inst
+    vm.node.wasm.active.push(WasmActive { frames: vm.frames.len().to_u32(), natives: vm.natives.len().to_u32() })
+    vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: id, callee: inst })
+    let (entries, cells, mem, len) = vm.wasm_view(inst)
+    let pc: u64 = ELSEWHERE
+    let fp = at
+    vm.node.wasm.state[WS_LIMIT] = vm.wasm_limit(at)
+    let ev = vm.wasm_go(inst, mut pc, mut fp, entries, cells, mut mem, mut len, to, at)
+    let failed = false
+    if ev == EV_RETURN { let _ = try vm.node.wasm.returns.pop() } else { failed = (try vm.wasm_loop(id, at, RUN_CALL, .Some(WasmBegun { ev, pc, fp, mem, len }))) is .Err(_) }
+    let _ = try vm.node.wasm.active.pop()
+    vm.node.wasm.sp = at
+    if failed { fail Throw {} }
+    if vm.node.wasm.types[t].results.len() == 0 { return .Some(.Undef) }
+    .Some(vm.wasm_to_js(rd64(at), vm.node.wasm.types[t].results[0]))
 }
 
 /// Notes where the run is, before something that may ask for a stack trace.
@@ -113,12 +160,11 @@ priv fn Vm.wasm_note(mut vm: Vm, pc: u64, fp: u64, inst: u32) {
 }
 
 @overflow(wrap)
-priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails { Throw } {
+priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32, begun: Option<WasmBegun>) needs { Io } fails { Throw } {
     let depth = vm.node.wasm.returns.len()
-    // machine code has a return address on the machine's stack for each frame, of 16 bytes or more
-    let limit = std.num.min(vm.node.wasm.limit, at + (stack_here() - std.num.min(vm.stack_floor, stack_here())) * 2)
+    let limit = vm.wasm_limit(at)
     let inst = if how >= RUN_RESUME { vm.node.wasm.fibers.items[(how - RUN_RESUME).to_u64()].inst } else { vm.node.wasm.funcs[id.to_u64()].inst }
-    if how < RUN_RESUME { vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: id, callee: inst }) }
+    if begun is .Some(_) { depth -= 1 } else if how < RUN_RESUME { vm.node.wasm.returns.push(WasmReturn { pc: 1, caller: id, callee: inst }) }
     let (entries, cells, mem, len) = vm.wasm_view(inst)
     let fp: u64 = at
     let pc: u64 = ELSEWHERE
@@ -126,6 +172,17 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails 
     let fun = id
     let base = at
     let ev: u32 = if how >= RUN_RESUME { EV_RESUME } else { EV_CALL }
+    if begun is .Some(b) {
+        ev = b.ev
+        pc = b.pc
+        fp = b.fp
+        mem = b.mem
+        len = b.len
+        if ev >= EV_CALL {
+            fun = vm.node.wasm.state[WS_FUN].to_u32()
+            base = vm.node.wasm.state[WS_BASE]
+        }
+    }
     loop {
         // the event first: the run starts with a call
         let failed = false
@@ -268,7 +325,7 @@ priv fn Vm.wasm_loop(mut vm: Vm, id: u32, at: u64, how: u32) needs { Io } fails 
         } else if ev == EV_LOOP {
             vm.node.wasm.state[WS_TURNS] = LOOP_TURNS
             vm.wasm_note(pc, fp, inst)
-            failed = (try vm.wasm_look(inst, fp, pc)) is .Err(_)
+            if vm.deadline > 0.0 { failed = (try vm.wasm_look(inst, fp, pc)) is .Err(_) }
             let (_, _, m, n) = vm.wasm_view(inst)
             mem = m
             len = n
@@ -475,6 +532,7 @@ priv fn Vm.wasm_host_call(mut vm: Vm, id: u32, at: u64) needs { Io } fails { Thr
     vm.stack.truncate(base)
     vm.handles.truncate(hmark)
     vm.node.wasm.sp = saved
+    if vm.deadline > 0.0 && !vm.node.wasm.stoppable { vm.wasm_stoppable() }
     r?
 }
 
@@ -496,6 +554,7 @@ pub fn Vm.wasm_list(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } fails { Thr
 pub fn Vm.wasm_exported(mut vm: Vm, f: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
     let .Num(n) = vm.native_data(f) else { return .Undef }
     let id = n.to_u32()
+    if vm.wasm_quick(id, base, argc)? is .Some(v) { return v }
     let at = vm.wasm_enter(id, base, argc, RUN_CALL)?
     vm.wasm_results(id, at)
 }
