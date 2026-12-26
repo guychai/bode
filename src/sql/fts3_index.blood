@@ -1,0 +1,517 @@
+/// The index of full-text search, versions 3 and 4: b-trees of terms in the tables _segments and _segdir, each with
+/// the rows and places of its terms, after SQLite's fts3_write.c. Files of SQLite and ours can be used by either.
+namespace bode.sql
+
+/// The levels of one index; a language and a prefix have indexes of their own.
+const F3_LEVELS: i64 = 1024
+const F3_FULL: i64 = 16
+const F3_PENDING: i64 = -1
+const F3_EVERY: i64 = -2
+
+fn f3_corrupt() -> SqlErr { plain_err(CORRUPT_VTAB) }
+
+/// The numbers of FTS3 have their low bits first. A number that the bytes end in lies behind them.
+@inline
+fn low_varint(b: [u8], at: u64) -> (u64, u64) {
+    let v: u64 = 0
+    let i = at
+    let s: u64 = 0
+    while i < b.len() && s < 70 {
+        let c = b[i].to_u64()
+        i += 1
+        if s < 64 { v |= (c & 0x7F) << s }
+        if c < 0x80 { return (v, i) }
+        s += 7
+    }
+    if i >= b.len() { (v, b.len() + 1) } else { (v, i) }
+}
+fn push_low(mut o: Vec<u8>, v: u64) { let x = v; while x >= 0x80 { o.push((x & 0x7F).to_u8() | 0x80); x >>= 7 }; o.push(x.to_u8()) }
+fn low_len(v: u64) -> u64 { let n: u64 = 1; let x = v >> 7; while x != 0 { n += 1; x >>= 7 }; n }
+/// Where a list of places ends: at its 0, which is not part of a number.
+fn list_end(b: [u8], at: u64) -> u64 { let i = at; let c: u8 = 0; while i < b.len() && (b[i] | c) != 0 { c = b[i] & 0x80; i += 1 }; i }
+
+/// The rows of a term, each with its list of places without the 0 behind it.
+struct L3 { ids: Vec<i64> = [], from: Vec<u32> = [], len: Vec<u32> = [], buf: Vec<u8> = [] }
+fn L3.at(l: L3, i: u64) -> [u8] { l.buf[l.from[i].to_u64()..(l.from[i] + l.len[i]).to_u64()] }
+fn L3.push(mut l: L3, id: i64, z: [u8]) { l.ids.push(id); l.from.push(l.buf.len().to_u32()); l.len.push(z.len().to_u32()); l.buf.push_bytes(z) }
+fn l3_read(b: [u8], desc: bool) -> L3 fails { SqlErr } {
+    let l = L3 { buf: b.to_vec() }
+    let i: u64 = 0
+    let id: i64 = 0
+    while i < b.len() {
+        let (d, j) = low_varint(b, i)
+        id = if desc && l.ids.len() > 0 { id.wrapping_sub(d.cast_signed()) } else { id.wrapping_add(d.cast_signed()) }
+        if l.ids.len() > 0 { let was = l.ids[l.ids.len() - 1]; if (if desc { id >= was } else { id <= was }) { fail f3_corrupt() } }
+        if j >= b.len() { fail f3_corrupt() }
+        let e = list_end(b, j)
+        if e >= b.len() { fail f3_corrupt() }
+        l.ids.push(id)
+        l.from.push(j.to_u32())
+        l.len.push((e - j).to_u32())
+        i = e + 1
+    }
+    l
+}
+fn L3.bytes(l: L3, desc: bool) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let was: i64 = 0
+    for i in 0..l.ids.len() {
+        push_low(mut o, (if desc && i > 0 { was.wrapping_sub(l.ids[i]) } else { l.ids[i].wrapping_sub(was) }).cast_unsigned())
+        was = l.ids[i]
+        o.push_bytes(l.at(i))
+        o.push(0)
+    }
+    o
+}
+fn L3.turned(l: L3) -> L3 { let o = L3 {}; let i = l.ids.len(); while i > 0 { i -= 1; o.push(l.ids[i], l.at(i)) }; o }
+
+/// A segment as _segdir describes it.
+struct S3 { level: i64 = 0, idx: i64 = 0, start: i64 = 0, last: i64 = 0, end: i64 = 0, size: i64 = 0, root: Vec<u8> = [] }
+fn s3_of(r: Vec<Val>) -> S3 {
+    // the last block, and behind it how many bytes the leaves have
+    let z = r[4].to_text()
+    let w = z.split(" ")
+    let n: Vec<i64> = []
+    for x in w { let b: [u8] = x; n.push(read_integer(b)) }
+    S3 { level: r[0].to_int(), idx: r[1].to_int(), start: r[2].to_int(), last: r[3].to_int(), end: if n.len() > 0 { n[0] } else { 0 }, size: if n.len() > 1 { n[1] } else { 0 }, root: r[5].bytes() }
+}
+/// Goes over the terms of a segment, or of what has not been written yet.
+struct I3 { data: Vec<u8> = [], at: u64 = 0, block: i64 = 0, stop: i64 = 0, term: Vec<u8> = [], from: u64 = 0, to: u64 = 0, eof: bool = false, pend: Vec<(Vec<u8>, Vec<u8>)> = [], own: bool = false }
+
+fn Conn.f3_block(mut c: Conn, f: F3, id: i64) -> Vec<u8> needs { Sys } fails { SqlErr } {
+    let r = c.sql("SELECT block FROM ${f.t_segments} WHERE blockid=?1", [.Int(id)]) catch { e => fail plain_err(e.code) }
+    if r.len() == 0 || r[0][0] is .Null { fail f3_corrupt() }
+    r[0][0].bytes()
+}
+/// The child of an inner node where a term is.
+fn f3_child(b: Vec<u8>, key: Vec<u8>) -> i64 fails { SqlErr } {
+    let z: [u8] = b.view_of()
+    let (_, i0) = low_varint(z, 0)
+    let (id, i) = low_varint(z, i0)
+    let child = id.cast_signed()
+    let term: Vec<u8> = []
+    let first = true
+    while i < z.len() {
+        let pre: u64 = 0
+        if !first { let (p, j) = low_varint(z, i); pre = p; i = j }
+        first = false
+        let (n, j) = low_varint(z, i)
+        if n == 0 || j > z.len() || n > z.len() - j || pre > term.len() { fail f3_corrupt() }
+        term.truncate(pre)
+        term.push_bytes(z[j..j + n])
+        i = j + n
+        if key.view_of().cmp(term.view_of()) == .Less { return child }
+        child += 1
+    }
+    if i > z.len() { fail f3_corrupt() }
+    child
+}
+/// A segment at the first term that is not before `key`.
+fn Conn.f3_open(mut c: Conn, f: F3, s: S3, key: Vec<u8>) -> I3 needs { Sys } fails { SqlErr } {
+    let t = I3 { block: 0, stop: 0 }
+    if s.start == 0 { t.data = s.root.clone() }
+    else {
+        let at = s.start
+        if s.root.len() == 0 { fail f3_corrupt() }
+        if key.len() > 0 {
+            let (h, _) = low_varint(s.root.view_of(), 0)
+            if h == 0 || h > 100 { fail f3_corrupt() }
+            at = f3_child(s.root, key)?
+            while h > 1 { h -= 1; let b = c.f3_block(f, at)?; at = f3_child(b, key)? }
+        }
+        t.block = at - 1
+        t.stop = s.last
+    }
+    loop {
+        c.f3_term(f, mut t)?
+        if t.eof || key.len() == 0 || t.term.view_of().cmp(key.view_of()) != .Less { return t }
+    }
+}
+fn Conn.f3_term(mut c: Conn, f: F3, mut t: I3) needs { Sys } fails { SqlErr } {
+    if t.own {
+        if t.at >= t.pend.len() { t.eof = true; return }
+        t.term = t.pend[t.at].0.clone()
+        t.data = t.pend[t.at].1.clone()
+        t.from = 0
+        t.to = t.data.len()
+        t.at += 1
+        return
+    }
+    if t.at >= t.data.len() {
+        if t.block >= t.stop { t.eof = true; return }
+        t.block += 1
+        t.data = c.f3_block(f, t.block)?
+        t.at = 0
+        t.term.clear()
+        if t.data.len() == 0 { fail f3_corrupt() }
+    }
+    let z: [u8] = t.data.view_of()
+    let (pre, i) = low_varint(z, t.at)
+    let (n, j) = low_varint(z, i)
+    if n == 0 || pre > t.term.len() || j > z.len() || n > z.len() - j { fail f3_corrupt() }
+    t.term.truncate(pre)
+    t.term.push_bytes(z[j..j + n])
+    let (d, k) = low_varint(z, j + n)
+    if d == 0 || k > z.len() || d > z.len() - k || z[k + d - 1] != 0 { fail f3_corrupt() }
+    t.from = k
+    t.to = k + d
+    t.at = k + d
+}
+
+/// The terms of several segments together, the oldest segment first.
+struct M3 { its: Vec<I3> = [], used: Vec<u64> = [], term: Vec<u8> = [], docs: L3 = L3 {} }
+const F3_NO_EMPTY: u8 = 1
+const F3_SCAN: u8 = 2
+const F3_BEGINS: u8 = 4
+
+fn F3.base(f: F3, lang: i64, i: u64) -> i64 { (lang * f.prefix.len().to_i64() + i.to_i64()) * F3_LEVELS }
+fn Conn.f3_segs(mut c: Conn, f: F3, base: i64, level: i64) -> Vec<S3> needs { Sys } fails { SqlErr } {
+    let what = "SELECT level, idx, start_block, leaves_end_block, end_block, root FROM ${f.t_segdir} WHERE level"
+    let args: Vec<Val> = if level >= 0 { [.Int(base + level)] } else { [.Int(base), .Int(base + F3_LEVELS - 1)] }
+    let r = c.sql(if level >= 0 { "$what = ?1 ORDER BY idx ASC" } else { "$what BETWEEN ?1 AND ?2 ORDER BY level DESC, idx ASC" }, args.view_of()) catch { e => fail plain_err(e.code) }
+    let o: Vec<S3> = []
+    for x in r { o.push(s3_of(x)) }
+    o
+}
+/// Opens segments and what is not written yet of an index, at `key`.
+fn Conn.f3_merged(mut c: Conn, f: F3, lang: i64, i: u64, segs: Vec<S3>, pending: bool, key: Vec<u8>, how: u8) -> M3 needs { Sys } fails { SqlErr } {
+    let m = M3 {}
+    for s in segs { let t = c.f3_open(f, s, key)?; if !t.eof { m.its.push(move t) } }
+    if pending && f.prev_lang == lang && i < f.pend.len() && f.pend[i].l.len() > 0 {
+        let t = I3 { own: true, pend: f.pend[i].sorted(key, how) }
+        if t.pend.len() > 0 { c.f3_term(f, mut t)?; m.its.push(move t) }
+    }
+    m
+}
+/// The next term that fits `key`, with its rows in the order of the index.
+fn Conn.f3_step(mut c: Conn, f: F3, mut m: M3, key: Vec<u8>, how: u8, col: i64, first: bool) -> bool needs { Sys } fails { SqlErr } {
+    loop {
+        for k in m.used { c.f3_term(f, mut m.its[k])? }
+        m.used = []
+        let at: i64 = -1
+        for k in 0..m.its.len() { if !m.its[k].eof && (at < 0 || m.its[k].term.view_of().cmp(m.its[at.to_u64()].term.view_of()) == .Less) { at = k.to_i64() } }
+        if at < 0 { return false }
+        m.term = m.its[at.to_u64()].term.clone()
+        if key.len() > 0 && (how & F3_SCAN) == 0 {
+            if m.term.len() < key.len() || m.term[0..key.len()] != key.view_of() || ((how & F3_BEGINS) == 0 && m.term.len() != key.len()) { return false }
+        }
+        for k in 0..m.its.len() { if !m.its[k].eof && m.its[k].term == m.term { m.used.push(k) } }
+        let l: Vec<L3> = []
+        for k in m.used {
+            let own = m.its[k].own
+            let x = l3_read(m.its[k].data[m.its[k].from..m.its[k].to], f.desc && !own)?
+            l.push(if own && f.desc { x.turned() } else { move x })
+        }
+        m.docs = l3_over(l, f.desc, (how & F3_NO_EMPTY) != 0, col, first)
+        if m.docs.ids.len() > 0 || ((how & F3_NO_EMPTY) == 0 && l.len() == 1) { return true }
+    }
+}
+/// Only the places of one column.
+fn of_column(z: [u8], col: i64) -> [u8] {
+    let i: u64 = 0
+    let at: i64 = 0
+    loop {
+        let e = i
+        let c: u8 = 0
+        while e < z.len() && ((z[e] | c) & 0xFE) != 0 { c = z[e] & 0x80; e += 1 }
+        if at == col { return z[(if col == 0 { 0 } else { i - 1 - low_len(col.to_u64()) })..e] }
+        if e >= z.len() || at > col { return z[0..0] }
+        let (n, j) = low_varint(z, e + 1)
+        if j > z.len() { return z[0..0] }
+        at = n.cast_signed()
+        i = j
+    }
+}
+/// Only places at the beginning of a column.
+fn at_begin(z: [u8]) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < z.len() {
+        if z[i] == 1 {
+            let (n, j) = low_varint(z, i + 1)
+            if j < z.len() && z[j] == 2 { o.push(1); push_low(mut o, n); o.push(2) }
+            i = j
+        } else if i == 0 && z[0] == 2 { o.push(2) }
+        let c: u8 = 0
+        while i < z.len() && ((z[i] | c) & 0xFE) != 0 { c = z[i] & 0x80; i += 1 }
+    }
+    o
+}
+/// Newer lists hide the rows of older ones; the newest is the last.
+fn l3_over(l: Vec<L3>, desc: bool, no_empty: bool, col: i64, first: bool) -> L3 {
+    if l.len() == 1 && !no_empty && col < 0 && !first { return l[0].clone() }
+    let o = L3 {}
+    let at: Vec<u64> = Vec.filled(l.len(), 0)
+    loop {
+        let best: i64 = -1
+        let k = l.len()
+        while k > 0 {
+            k -= 1
+            if at[k] >= l[k].ids.len() { continue }
+            if best < 0 { best = k.to_i64(); continue }
+            let (a, b) = (l[k].ids[at[k]], l[best.to_u64()].ids[at[best.to_u64()]])
+            if if desc { a > b } else { a < b } { best = k.to_i64() }
+        }
+        if best < 0 { return o }
+        let b = best.to_u64()
+        let id = l[b].ids[at[b]]
+        let z = l[b].at(at[b])
+        if col >= 0 { z = of_column(z, col) }
+        if z.len() > 0 || !no_empty {
+            if first { let y = at_begin(z); if y.len() > 0 { o.push(id, y.view_of()) } } else { o.push(id, z) }
+        }
+        for k in 0..l.len() { if at[k] < l[k].ids.len() && l[k].ids[at[k]] == id { at[k] += 1 } }
+    }
+}
+
+// ---------------------------------------------------------------- what is not written yet
+
+struct P3 { key: Vec<u8>, b: Vec<u8> = [], row: i64 = 0, col: i64 = -1, at: i64 = 0 }
+struct Pend3 { l: Vec<P3> = [], where_: Map<Vec<u8>, u32> = Map.new() }
+fn Pend3.sorted(p: Pend3, key: Vec<u8>, how: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let o: Vec<(Vec<u8>, Vec<u8>)> = []
+    if key.len() > 0 && how & (F3_BEGINS | F3_SCAN) == 0 {
+        if p.where_.lookup(key) is .Some(i) { let b = p.l[i.to_u64()].b.clone(); b.push(0); o.push((key.clone(), move b)) }
+        return o
+    }
+    for x in p.l {
+        if key.len() > 0 { if (how & F3_SCAN) != 0 { if x.key.view_of().cmp(key.view_of()) == .Less { continue } } else if x.key.len() < key.len() || x.key[0..key.len()] != key.view_of() { continue } }
+        let b = x.b.clone()
+        b.push(0)
+        o.push((x.key.clone(), move b))
+    }
+    o.sort_by { a, b => a.0.view_of().cmp(b.0.view_of()) }
+    o
+}
+/// Notes a token of the row being written; a column below 0 is for a row that is deleted.
+fn F3.note(mut f: F3, i: u64, z: [u8], col: i64, at: i64) {
+    let key = z.to_vec()
+    let row = f.prev_row
+    let k: u64 = 0
+    if f.pend[i].where_.lookup(key) is .Some(x) { k = x.to_u64(); f.pend_size -= (f.pend[i].l[k].b.len() + z.len()).to_i64() + 40 }
+    else {
+        k = f.pend[i].l.len()
+        f.pend[i].where_.insert(key.clone(), k.to_u32())
+        f.pend[i].l.push(P3 { key: move key })
+    }
+    let fresh = f.pend[i].l[k].b.len() == 0
+    if fresh || f.pend[i].l[k].row != row {
+        if !fresh { f.pend[i].l[k].b.push(0) }
+        let was = if fresh { 0 } else { f.pend[i].l[k].row }
+        push_low(mut f.pend[i].l[k].b, row.wrapping_sub(was).cast_unsigned())
+        f.pend[i].l[k].row = row
+        f.pend[i].l[k].col = -1
+        f.pend[i].l[k].at = 0
+    }
+    if col > 0 && f.pend[i].l[k].col != col { f.pend[i].l[k].b.push(1); push_low(mut f.pend[i].l[k].b, col.to_u64()); f.pend[i].l[k].col = col; f.pend[i].l[k].at = 0 }
+    if col >= 0 { let was = f.pend[i].l[k].at; push_low(mut f.pend[i].l[k].b, (at - was + 2).cast_unsigned()); f.pend[i].l[k].at = at }
+    f.pend_size += (f.pend[i].l[k].b.len() + z.len()).to_i64() + 40
+}
+fn F3.forget(mut f: F3) {
+    f.pend = []
+    for _ in f.prefix { f.pend.push(Pend3 {}) }
+    f.pend_size = 0
+}
+
+// ---------------------------------------------------------------- writing a segment
+
+struct N3 { data: Vec<u8> = [], term: Vec<u8> = [], n: i64 = 0 }
+struct W3 { data: Vec<u8> = [], term: Vec<u8> = [], tree: Vec<Vec<N3>> = [], first: i64 = 0, free: i64 = 0, size: i64 = 0, leaves: i64 = 0 }
+
+fn same_start(a: [u8], b: [u8]) -> u64 { let n: u64 = 0; while n < a.len() && n < b.len() && a[n] == b[n] { n += 1 }; n }
+fn Conn.f3_put_block(mut c: Conn, f: F3, id: i64, b: Vec<u8>) needs { Sys } fails { SqlErr } {
+    let _ = c.sql("REPLACE INTO ${f.t_segments}(blockid, block) VALUES(?1, ?2)", [.Int(id), .Blob(b.clone())]) catch { e => fail plain_err(e.code) }
+}
+/// Adds a term between two nodes to the tree above them.
+fn W3.divide(mut w: W3, node: i64, level: u64, z: [u8]) {
+    if level >= w.tree.len() { w.tree.push([N3 {}]) }
+    else {
+        let k = w.tree[level].len() - 1
+        let pre = same_start(w.tree[level][k].term.view_of(), z)
+        let size = 11 + w.tree[level][k].data.len() + low_len(pre) + low_len(z.len() - pre) + z.len() - pre
+        if size.to_i64() > node && w.tree[level][k].n > 0 {
+            w.divide(node, level + 1, z)
+            w.tree[level].push(N3 {})
+            return
+        }
+    }
+    let k = w.tree[level].len() - 1
+    let pre = same_start(w.tree[level][k].term.view_of(), z)
+    if w.tree[level][k].n > 0 { push_low(mut w.tree[level][k].data, pre) }
+    push_low(mut w.tree[level][k].data, z.len() - pre)
+    w.tree[level][k].data.push_bytes(z[pre..z.len()])
+    w.tree[level][k].term = z.to_vec()
+    w.tree[level][k].n += 1
+}
+fn Conn.f3_write(mut c: Conn, f: F3, mut w: W3, term: Vec<u8>, docs: Vec<u8>) needs { Sys } fails { SqlErr } {
+    if w.first == 0 {
+        let r = c.sql("SELECT coalesce((SELECT max(blockid) FROM ${f.t_segments}) + 1, 1)", []) catch { e => fail plain_err(e.code) }
+        w.first = r[0][0].to_int()
+        w.free = w.first
+    }
+    let pre = same_start(w.term.view_of(), term.view_of())
+    let rest = term.len() - pre
+    if rest == 0 { fail f3_corrupt() }
+    let need = low_len(pre) + low_len(rest) + rest + low_len(docs.len()) + docs.len()
+    if w.data.len() > 0 && (w.data.len() + need).to_i64() > f.node {
+        c.f3_put_block(f, w.free, w.data)?
+        w.free += 1
+        w.leaves += 1
+        w.divide(f.node, 0, term[0..pre + 1])
+        w.data = []
+        pre = 0
+        rest = term.len()
+        need = 1 + low_len(rest) + rest + low_len(docs.len()) + docs.len()
+    }
+    w.size += need.to_i64()
+    push_low(mut w.data, pre)
+    push_low(mut w.data, rest)
+    w.data.push_bytes(term[pre..term.len()])
+    push_low(mut w.data, docs.len())
+    w.data.push_bytes(docs.view_of())
+    w.term = term.clone()
+}
+fn Conn.f3_finish(mut c: Conn, f: F3, mut w: W3, level: i64, idx: i64) needs { Sys } fails { SqlErr } {
+    let (first, last, end) = (0i64, 0i64, 0i64)
+    let root: Vec<u8> = []
+    if w.tree.len() == 0 { root = w.data.clone() }
+    else {
+        first = w.first
+        last = w.free
+        c.f3_put_block(f, w.free, w.data)?
+        w.free += 1
+        let child = w.first
+        for h in 0..w.tree.len() {
+            let next = w.free
+            for k in 0..w.tree[h].len() {
+                let b: Vec<u8> = [(h + 1).to_u8()]
+                push_low(mut b, child.cast_unsigned())
+                b.push_bytes(w.tree[h][k].data.view_of())
+                child += w.tree[h][k].n + 1
+                if h + 1 == w.tree.len() { root = move b } else { c.f3_put_block(f, w.free, b)?; w.free += 1 }
+            }
+            end = w.free - 1
+            child = next
+        }
+    }
+    w.leaves += 1
+    let _ = c.sql("INSERT INTO ${f.t_segdir} VALUES(?1,?2,?3,?4,?5,?6)", [.Int(level), .Int(idx), .Int(first), .Int(last), text_val("$end ${w.size}"), .Blob(move root)]) catch { e => fail plain_err(e.code) }
+}
+
+// ---------------------------------------------------------------- merging
+
+fn Conn.f3_free_idx(mut c: Conn, mut f: F3, lang: i64, i: u64, level: i64) -> i64 needs { Sys } fails { SqlErr } {
+    let r = c.sql("SELECT (SELECT max(idx) FROM ${f.t_segdir} WHERE level = ?1) + 1", [.Int(f.base(lang, i) + level)]) catch { e => fail plain_err(e.code) }
+    let n = r[0][0].to_int()
+    if n >= F3_FULL { let _ = c.f3_merge(mut f, lang, i, level)?; return 0 }
+    n
+}
+/// Merges a level into the next one, what is not written yet into level 0, or everything into one segment. False if
+/// there was nothing to do.
+fn Conn.f3_merge(mut c: Conn, mut f: F3, lang: i64, i: u64, level: i64) -> bool needs { Sys } fails { SqlErr } {
+    let base = f.base(lang, i)
+    let none: Vec<u8> = []
+    let segs: Vec<S3> = []
+    if level != F3_PENDING { segs = c.f3_segs(f, base, level)? }
+    let m = c.f3_merged(f, lang, i, segs, level < 0, none, 0)?
+    let own = m.its.len() > segs.len()
+    if m.its.len() == 0 { return true }
+    let max: i64 = 0
+    if level != F3_PENDING {
+        let r = c.sql("SELECT max(level) FROM ${f.t_segdir} WHERE level BETWEEN ?1 AND ?2", [.Int(base), .Int(base + F3_LEVELS - 1)]) catch { e => fail plain_err(e.code) }
+        max = r[0][0].to_int()
+    }
+    let to = max
+    let idx: i64 = 0
+    let no_empty = true
+    if level == F3_EVERY {
+        if segs.len() == 1 && !own { return false }
+        // nothing has been written for this index: its first level, where SQLite would take that of another index
+        if segs.len() == 0 { to = base }
+    } else {
+        to = base + level + 1
+        idx = c.f3_free_idx(mut f, lang, i, level + 1)?
+        no_empty = level != F3_PENDING && to > max
+    }
+    let w = W3 {}
+    while c.f3_step(f, mut m, none, F3_SCAN | (if no_empty { F3_NO_EMPTY } else { 0u8 }), -1, false)? { let b = m.docs.bytes(f.desc); c.f3_write(f, mut w, m.term, b)? }
+    if level != F3_PENDING { c.f3_drop(f, segs)? }
+    if w.data.len() > 0 {
+        c.f3_finish(f, mut w, to, idx)?
+        f.leaves += w.leaves
+        if level == F3_PENDING || to < max { c.f3_promote(f, to, w.size)? }
+    }
+    true
+}
+fn Conn.f3_drop(mut c: Conn, f: F3, segs: Vec<S3>) needs { Sys } fails { SqlErr } {
+    for s in segs {
+        if s.start != 0 { let _ = c.sql("DELETE FROM ${f.t_segments} WHERE blockid BETWEEN ?1 AND ?2", [.Int(s.start), .Int(s.end)]) catch { e => fail plain_err(e.code) } }
+        let _ = c.sql("DELETE FROM ${f.t_segdir} WHERE level = ?1 AND idx = ?2", [.Int(s.level), .Int(s.idx)]) catch { e => fail plain_err(e.code) }
+    }
+}
+/// Small segments of higher levels come down to the level of a new one, so that levels stay sorted by size.
+fn Conn.f3_promote(mut c: Conn, f: F3, level: i64, size: i64) needs { Sys } fails { SqlErr } {
+    let base = level - level % F3_LEVELS
+    let segs = c.f3_segs(f, base, F3_EVERY)?
+    let any = false
+    for s in segs { if s.level > level { if s.size <= 0 || s.size > size * 3 / 2 { return }; any = true } }
+    if !any { return }
+    let n: i64 = 0
+    for s in segs {
+        if s.level < level { continue }
+        let _ = c.sql("UPDATE ${f.t_segdir} SET level = -1, idx = ?1 WHERE level = ?2 AND idx = ?3", [.Int(n), .Int(s.level), .Int(s.idx)]) catch { e => fail plain_err(e.code) }
+        n += 1
+    }
+    let _ = c.sql("UPDATE ${f.t_segdir} SET level = ?1 WHERE level = -1", [.Int(level)]) catch { e => fail plain_err(e.code) }
+}
+/// Writes what is not written yet.
+fn Conn.f3_flush(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
+    let lang = f.prev_lang
+    for i in 0..f.prefix.len() { let _ = c.f3_merge(mut f, lang, i, F3_PENDING)? }
+    if f.stat && f.auto < 0 && f.leaves > 0 {
+        let r = c.sql("SELECT value FROM ${f.t_stat} WHERE id = 2", []) catch { e => fail plain_err(e.code) }
+        f.auto = if r.len() == 0 { 0 } else if r[0][0].to_int() == 1 { 8 } else { r[0][0].to_int() }
+    }
+    f.forget()
+}
+/// At the end of a transaction: flushes, and merges if the table asks for it.
+fn Conn.f3_sync(mut c: Conn, mut f: F3) needs { Sys } fails { SqlErr } {
+    c.f3_flush(mut f)?
+    if f.leaves > 4 && f.auto > 0 {
+        let r = c.sql("SELECT max(level % 1024) FROM ${f.t_segdir}", []) catch { e => fail plain_err(e.code) }
+        let n = f.leaves * r[0][0].to_int()
+        n += n / 2
+        if n > 64 { c.f3_work(mut f, n, f.auto)? }
+    }
+    f.leaves = 0
+}
+/// Merges levels that have at least `least` segments, until about `n` pages are written. SQLite can leave such a merge
+/// half done and note where it was (id 1 of _stat); here levels are merged as a whole, and that note is void.
+fn Conn.f3_work(mut c: Conn, mut f: F3, n: i64, least: i64) needs { Sys } fails { SqlErr } {
+    let left = n
+    while left > 0 {
+        let r = c.sql("SELECT level, count(*) AS cnt FROM ${f.t_segdir} GROUP BY level HAVING cnt>=?1 ORDER BY (level % 1024) ASC, 2 DESC, 1 LIMIT 1", [.Int(std.num.max(least, 2))]) catch { e => fail plain_err(e.code) }
+        if r.len() == 0 { break }
+        let level = r[0][0].to_int()
+        let k = level / F3_LEVELS
+        let m = f.prefix.len().to_i64()
+        let was = f.leaves
+        let _ = c.f3_merge(mut f, k / m, (k % m).to_u64(), level % F3_LEVELS)?
+        let _ = c.sql("DELETE FROM ${f.t_stat} WHERE id = 1", []) catch { e => fail plain_err(e.code) }
+        left -= 1 + f.leaves - was
+    }
+}
+fn Conn.f3_langs(mut c: Conn, f: F3) -> Vec<i64> needs { Sys } fails { SqlErr } {
+    let r = c.sql("SELECT ?1 UNION SELECT level / (1024 * ?2) FROM ${f.t_segdir}", [.Int(f.prev_lang), .Int(f.prefix.len().to_i64())]) catch { e => fail plain_err(e.code) }
+    let o: Vec<i64> = []
+    for x in r { o.push(x[0].to_int()) }
+    o
+}
+/// Makes one segment of each index; false if some already were one.
+fn Conn.f3_optimize(mut c: Conn, mut f: F3) -> bool needs { Sys } fails { SqlErr } {
+    c.f3_flush(mut f)?
+    let all = true
+    for lang in c.f3_langs(f)? { for i in 0..f.prefix.len() { if !c.f3_merge(mut f, lang, i, F3_EVERY)? { all = false } } }
+    f.forget()
+    all
+}

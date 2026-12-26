@@ -1,0 +1,412 @@
+/// Triggers and foreign keys. A trigger becomes a part of the same program that runs with registers and cursors
+/// of its own; the actions of foreign keys are triggers made up for them.
+namespace bode.sql
+
+/// What belongs to the code around a trigger while its body is made.
+struct Outer {
+    n_mem: i32, n_cur: i32, n_once: i32, temps: Vec<i32>, range_reg: i32, range_n: i32, consts: Vec<Const>, hoist: bool, reg_tabs: Vec<RegTab>,
+    ncs: Vec<Nc>, withs: Vec<u32>, trig: TrigCtx, sub_no: i32, subst: Vec<Subst>, ix_exprs: Vec<IxExpr>, returning: u32, by: str, null_rows: Vec<i32>, gen_busy: Vec<(TabRef, i32)>
+}
+/// Registers of the main program, also while a trigger is compiled.
+fn Gen.main_regs(mut g: Gen, n: i32) -> i32 {
+    if g.outer.len() == 0 { return g.regs(n) }
+    let r = g.outer[0].n_mem + 1
+    g.outer[0].n_mem += n
+    r
+}
+
+/// Triggers of a table for an event: database and number, in the order in which they fire. `cols`: what an UPDATE sets.
+fn Gen.triggers(g: Gen, t: TabRef, event: u8, cols: Option<Vec<str>>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if t.db == DB_EPHEMERAL { return out }
+    let name = g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].name.clone()
+    let dbs: Vec<u32> = if t.db == 1 { [1] } else { [1, t.db] }
+    for d in dbs {
+        let l = g.c.dbs[d.to_u64()].trigs.len()
+        for k in 0..l {
+            // temporary ones oldest first, the others newest first
+            let i = if d == 1 && t.db != 1 { k } else { l - 1 - k }
+            let hit = g.c.dbs[d.to_u64()].trigs[i].event == event && g.c.dbs[d.to_u64()].trigs[i].db == t.db && !g.c.dbs[d.to_u64()].trigs[i].dropped && eq_name(g.c.dbs[d.to_u64()].trigs[i].table, name)
+            if !hit { continue }
+            if cols is .Some(set) && g.c.dbs[d.to_u64()].trigs[i].cols.len() > 0 {
+                let any = false
+                for a in g.c.dbs[d.to_u64()].trigs[i].cols { for b in set { if eq_name(a, b) { any = true } } }
+                if !any { continue }
+            }
+            out.push((d, i.to_u32()))
+        }
+    }
+    out
+}
+fn Gen.has_time(g: Gen, l: Vec<(u32, u32)>, time: u8) -> bool { for (d, i) in l { if g.c.dbs[d.to_u64()].trigs[i.to_u64()].time == time { return true } }; false }
+
+/// Runs the triggers of one time. `base`: registers of the old rowid and row, then of the new ones.
+fn Gen.row_triggers(mut g: Gen, l: Vec<(u32, u32)>, time: u8, base: i32, conf: u8, ignore: i32) needs { Sys } fails { SqlErr } {
+    for (d, i) in l {
+        if g.c.dbs[d.to_u64()].trigs[i.to_u64()].time != time { continue }
+        let tr = g.c.dbs[d.to_u64()].trigs[i.to_u64()].clone()
+        let no = g.c.dbs[tr.db.to_u64()].table(tr.table)
+        if no < 0 { continue }
+        let t = TabRef { db: tr.db, no: no.to_u32() }
+        let s = g.trigger_prog("$d.${tr.name}", tr.name, tr.sql, d, t, tr.event, conf)?
+        g.op4(.Program, base, ignore, 0, s)
+        g.p5(if g.c.flag(CF_RECURSIVE_TRIGGERS) { 0 } else { 1 })
+    }
+}
+/// The body of a trigger: its number in the program.
+fn Gen.trigger_prog(mut g: Gen, key: str, name: str, sql: str, db: u32, t: TabRef, event: u8, conf: u8) -> i32 needs { Sys } fails { SqlErr } {
+    for p in g.trig_progs { if p.conf == conf && p.key == key { return p.sub } }
+    let p = Parser.on(sql, std.mem.replace(mut g.a, Ast {}))?
+    p.schema = true
+    let st = p.statement()?
+    g.a = move p.a
+    let .CreateTrigger(tr) = st else { fail SqlErr { code: CORRUPT, msg: "malformed trigger $name" } }
+    let sub = g.p.subs.len()
+    g.p.subs.push(SubProg { name: if name == "" { "" } else { key.clone() } })
+    g.trig_progs.push(TrigProg { key: key.clone(), conf, sub: sub.to_i32() })
+    let over = g.goto(0)
+    let o = Outer {
+        n_mem: g.n_mem, n_cur: g.n_cur, n_once: g.n_once, temps: std.mem.replace(mut g.temps, []), range_reg: g.range_reg, range_n: g.range_n, consts: std.mem.replace(mut g.consts, []), hoist: g.hoist,
+        reg_tabs: std.mem.replace(mut g.reg_tabs, []), ncs: std.mem.replace(mut g.ncs, []), withs: std.mem.replace(mut g.withs, []), trig: g.trig, sub_no: g.sub_no, subst: std.mem.replace(mut g.subst, []),
+        ix_exprs: std.mem.replace(mut g.ix_exprs, []), returning: g.returning, by: g.auth_by.clone(), null_rows: std.mem.replace(mut g.null_rows, []), gen_busy: std.mem.replace(mut g.gen_busy, [])
+    }
+    g.outer.push(move o)
+    g.n_mem = 0
+    g.n_cur = 0
+    g.n_once = 0
+    g.range_n = 0
+    g.hoist = true
+    g.sub_no = sub.to_i32()
+    g.returning = 0
+    if name != "" { g.auth_by = name.clone() }
+    g.trig = TrigCtx { on: true, tab: t, event, conf, db, set_null: if name == "" { g.fk_set_null } else { 0 } }
+    g.from_schema += 1
+    g.multi_write = true
+    let body = g.here()
+    let r = try g.trigger_body(tr, conf, db)
+    g.from_schema -= 1
+    r?
+    let entry = body
+    if g.consts.len() > 0 {
+        entry = g.here()
+        g.hoist = false
+        let i: u64 = 0
+        while i < g.consts.len() { let e = g.consts[i].e; let q = g.consts[i].reg; g.expr(e, q)?; i += 1 }
+        g.goto(body)
+        ()
+    }
+    g.p.subs[sub].entry = entry
+    g.p.subs[sub].n_mem = g.n_mem
+    g.p.subs[sub].n_cur = g.n_cur
+    g.p.subs[sub].n_once = g.n_once
+    let q = g.outer.pop() catch { _ => fail logic_err("trigger") }
+    g.n_mem = q.n_mem
+    g.n_cur = q.n_cur
+    g.n_once = q.n_once
+    g.range_reg = q.range_reg
+    g.range_n = q.range_n
+    g.hoist = q.hoist
+    g.trig = q.trig
+    g.sub_no = q.sub_no
+    g.returning = q.returning
+    g.temps = q.temps.clone()
+    g.consts = []
+    for c in q.consts { g.consts.push(Const { e: c.e, reg: c.reg }) }
+    g.reg_tabs = q.reg_tabs.clone()
+    g.ncs = q.ncs.clone()
+    g.withs = q.withs.clone()
+    g.subst = q.subst.clone()
+    g.ix_exprs = q.ix_exprs.clone()
+    g.null_rows = q.null_rows.clone()
+    g.gen_busy = q.gen_busy.clone()
+    g.auth_by = q.by.clone()
+    g.jump_here(over)
+    sub.to_i32()
+}
+fn Gen.trigger_body(mut g: Gen, tr: CreateTrigger, conf: u8, db: u32) needs { Sys } fails { SqlErr } {
+    let end = g.label()
+    if tr.when_ != 0 {
+        g.fix_expr(tr.when_, db)
+        let nc = g.push_nc(0, 0, 0, 0)
+        g.ncs[nc].trig = true
+        g.resolve(tr.when_)?
+        g.one_value(tr.when_, false)?
+        g.pop_nc()
+        g.if_false(tr.when_, end, true)?
+    }
+    for s in tr.steps {
+        let nc = g.push_nc(0, 0, 0, 0)
+        g.ncs[nc].trig = true
+        g.routines = []
+        match s {
+            .Insert(i) => { if i.sel != 0 { g.fix_db(i.sel, db) }; g.insert(Insert { with_: i.with_, conf: if conf != 0 { conf } else { i.conf }, name: i.name, alias: i.alias, cols: i.cols, sel: i.sel, upserts: i.upserts.clone() })?; g.op(.ResetCount, 0, 0, 0); () },
+            .Update(u) => {
+                g.fix_step(u.src, u.set, u.where_, db)
+                if u.from != 0 { g.fix_src(u.from, db) }
+                g.update(Update { with_: u.with_, conf: if conf != 0 { conf } else { u.conf }, src: u.src, set: u.set, from: u.from, where_: u.where_ }, .None)?
+                g.op(.ResetCount, 0, 0, 0)
+                ()
+            },
+            .Delete(q) => { g.fix_step(q.src, 0, q.where_, db); g.delete(Delete { with_: q.with_, src: q.src, where_: q.where_ })?; g.op(.ResetCount, 0, 0, 0); () },
+            .Select(q) => { g.fix_db(q, db); let d = Dest { kind: .Discard }; g.select(q, mut d)? },
+            _ => (),
+        }
+        g.pop_nc()
+        g.clear_temps()
+    }
+    g.at(end)
+    g.op(.Halt, 0, 0, 0)
+    ()
+}
+fn Gen.fix_step(mut g: Gen, src: u32, set: u32, cond: u32, db: u32) {
+    for i in 0..g.a.len(set) { g.fix_expr(g.a.item(set, i).e, db) }
+    g.fix_expr(cond, db)
+    let _ = src
+}
+
+// ---------------------------------------------------------------- foreign keys
+
+/// The parent key of a foreign key: its index in the parent table (-1: the rowid) and the child's columns in its order.
+struct Parent { ix: i64 = -1, cols: Vec<u32> = [], to: Vec<i32> = [] }
+
+fn Gen.fk_child_changed(g: Gen, f: Fk, chg: Vec<i32>, ipk: i32, rowid: bool) -> bool {
+    for c in f.cols { if chg[c.to_u64()] >= 0 || (c.to_i32() == ipk && rowid) { return true } }
+    false
+}
+fn Gen.fk_parent_changed(g: Gen, f: Fk, tb: Table, chg: Vec<i32>, rowid: bool) -> bool {
+    for i in 0..f.cols.len() {
+        for k in 0..tb.cols.len() {
+            if chg[k] >= 0 || (k.to_i32() == tb.ipk && rowid) {
+                if f.to_cols.len() > i { if eq_name(tb.cols[k].name, f.to_cols[i]) { return true } } else if tb.cols[k].pk > 0 { return true }
+            }
+        }
+    }
+    false
+}
+/// Foreign keys that refer to a table: table and number of each.
+fn Gen.fk_refs(g: Gen, t: TabRef) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let d = t.db.to_u64()
+    let name = g.c.dbs[d].tabs[t.no.to_u64()].name.clone()
+    let k = g.c.dbs[d].tabs.len()
+    while k > 0 { k -= 1; if g.c.dbs[d].tabs[k].dropped { continue }; let n = g.c.dbs[d].tabs[k].fks.len(); for i in 0..n { let j = n - 1 - i; if eq_name(g.c.dbs[d].tabs[k].fks[j].to, name) { out.push((k.to_u32(), j.to_u32())) } } }
+    out
+}
+/// Whether a change of a table (deletion if `chg` is empty) concerns foreign keys: 0 no, 1 yes, 2 also actions.
+fn Gen.fk_required(g: Gen, t: TabRef, chg: Vec<i32>, rowid: bool) -> u8 needs { Sys } fails { SqlErr } {
+    if !g.c.flag(CF_FK) || t.db == DB_EPHEMERAL || g.table_kind(t) != 't' { return 0 }
+    let tb = g.table(t)
+    let refs = g.fk_refs(t)
+    if chg.len() == 0 { return if refs.len() > 0 || tb.fks.len() > 0 { 1 } else { 0 } }
+    let have = false
+    let two = false
+    for f in tb.fks { if g.fk_child_changed(f, chg, tb.ipk, rowid) { have = true; if eq_name(f.to, tb.name) { two = true } } }
+    for (k, i) in refs { let f = g.c.dbs[t.db.to_u64()].tabs[k.to_u64()].fks[i.to_u64()].clone(); if g.fk_parent_changed(f, tb, chg, rowid) { if f.on_update != FK_NONE { return 2 }; have = true } }
+    if !have { 0 } else if two { 2 } else { 1 }
+}
+fn fk_locate(parent: Table, child: str, f: Fk) -> Parent fails { SqlErr } {
+    let n = f.cols.len()
+    let named = f.to_cols.len() > 0
+    if n == 1 && parent.ipk >= 0 && (!named || eq_name(parent.cols[parent.ipk.to_u64()].name, f.to_cols[0])) { return Parent { cols: f.cols.clone(), to: [parent.ipk] } }
+    for i in 0..parent.indexes.len() {
+        let x = parent.indexes[i].clone()
+        if x.n_key != n || x.uniq == 0 || x.where_ != "" { continue }
+        if !named {
+            if x.kind != 'p' { continue }
+            let to: Vec<i32> = []
+            for k in 0..n { to.push(x.cols[k].col) }
+            return Parent { ix: i.to_i64(), cols: f.cols.clone(), to: move to }
+        }
+        let p = Parent { ix: i.to_i64() }
+        for k in 0..n {
+            let c = x.cols[k].col
+            if c < 0 || x.cols[k].coll != parent.cols[c.to_u64()].coll { break }
+            for j in 0..n { if eq_name(f.to_cols[j], parent.cols[c.to_u64()].name) { p.cols.push(f.cols[j]); p.to.push(c); break } }
+            if p.cols.len() != k + 1 { break }
+        }
+        if p.cols.len() == n { return p }
+    }
+    fail logic_err("foreign key mismatch - \"$child\" referencing \"${parent.name}\"")
+}
+/// Counts the violations that a change makes or mends. `old`, `row`: registers of the rows, or 0.
+fn Gen.fk_check(mut g: Gen, t: TabRef, old: i32, row: i32, chg: Vec<i32>, rowid: bool) needs { Sys } fails { SqlErr } {
+    if !g.c.flag(CF_FK) || g.table_kind(t) != 't' { return }
+    let d = t.db.to_u64()
+    let tb = g.table(t)
+    let n = tb.fks.len()
+    for i in 0..n {
+        let f = tb.fks[n - 1 - i].clone()
+        if chg.len() > 0 && !eq_name(tb.name, f.to) && !g.fk_child_changed(f, chg, tb.ipk, rowid) { continue }
+        let k = g.c.dbs[d].table(f.to)
+        if k < 0 {
+            if g.fk_dropping {
+                // the parent is gone: rows of the child had been counted
+                if old == 0 { continue }
+                let ok = g.label()
+                for c in f.cols { g.op(.IsNull, if c.to_i32() == tb.ipk { old } else { old + 1 + c.to_i32() }, ok, 0) }
+                g.op(.FkCounter, if f.deferred { 1 } else { 0 }, -1, 0)
+                g.at(ok)
+                continue
+            }
+            fail logic_err("no such table: ${g.c.dbs[d].name}.${f.to}")
+        }
+        let pt = TabRef { db: t.db, no: k.to_u32() }
+        let parent = g.table(pt)
+        let r = try fk_locate(parent, tb.name, f)
+        let p = Parent {}
+        match move r { .Ok(q) => p = move q, .Err(e) => { if g.fk_dropping { continue }; fail e } }
+        let ignore = false
+        if g.c.auth_on { for c in p.to { if g.auth_read(parent.name, parent.cols[c.to_u64()].name, t.db)? == 2 { ignore = true } } }
+        if old != 0 { g.fk_lookup(pt, parent, p, f, old, -1, ignore, t)? }
+        if row != 0 && !(g.trig.on && g.trig.set_null == f.to_id(t, n - 1 - i)) { g.fk_lookup(pt, parent, p, f, row, 1, ignore, t)? }
+    }
+    for (k, i) in g.fk_refs(t) {
+        let child = g.table(TabRef { db: t.db, no: k })
+        let f = child.fks[i.to_u64()].clone()
+        if chg.len() > 0 && !g.fk_parent_changed(f, tb, chg, rowid) { continue }
+        if !f.deferred && !g.c.flag(CF_DEFER_FKS) && !g.trig.on && !g.multi_write && old == 0 { continue }
+        let r = try fk_locate(tb, child.name, f)
+        let p = Parent {}
+        match move r { .Ok(q) => p = move q, .Err(e) => { if g.fk_dropping { continue }; fail e } }
+        if row != 0 { g.fk_scan(t, tb, TabRef { db: t.db, no: k }, p, f, row, -1)? }
+        if old != 0 {
+            let action = if chg.len() > 0 { f.on_update } else { f.on_delete }
+            g.fk_scan(t, tb, TabRef { db: t.db, no: k }, p, f, old, 1)?
+            if !f.deferred && action != FK_CASCADE && action != FK_SET_NULL { g.may_abort = true; g.multi_write = true }
+        }
+    }
+}
+/// Identity of a foreign key.
+fn Fk.to_id(f: Fk, t: TabRef, i: u64) -> i64 { (t.db.to_i64() << 48) | (t.no.to_i64() << 16) | i.to_i64() | (1 << 60) }
+fn reg_of(row: i32, ipk: i32, c: u32) -> i32 { if c.to_i32() == ipk { row } else { row + 1 + c.to_i32() } }
+/// Looks up the parent of a child row; if there is none, the counter changes by `by`.
+fn Gen.fk_lookup(mut g: Gen, pt: TabRef, parent: Table, p: Parent, f: Fk, row: i32, by: i32, ignore: bool, child: TabRef) needs { Sys } fails { SqlErr } {
+    let ok = g.label()
+    let def = if f.deferred { 1i32 } else { 0 }
+    let ipk = g.c.dbs[child.db.to_u64()].tabs[child.no.to_u64()].ipk
+    let same = pt == child
+    if by < 0 { g.op(.FkIfZero, def, ok, 0); () }
+    for c in p.cols { g.op(.IsNull, reg_of(row, ipk, c), ok, 0) }
+    if !ignore {
+        let cur = g.cursor()
+        if p.ix < 0 {
+            let r = g.temp()
+            g.op(.SCopy, reg_of(row, ipk, p.cols[0]), r, 0)
+            let bad = g.label()
+            g.op(.MustBeInt, r, bad, 0)
+            if same && by == 1 { g.op(.Eq, row, ok, r); () }
+            g.open_table(cur, pt, .OpenRead)
+            g.op(.NotExists, cur, bad, r)
+            g.goto(ok)
+            g.at(bad)
+            g.free(r)
+        } else {
+            let n = p.cols.len().to_i32()
+            let r = g.temp_range(n)
+            let ix = parent.indexes[p.ix.to_u64()].clone()
+            let key = g.index_key(pt, p.ix.to_u64())
+            let root = ix.root.cast_signed()
+            g.op4(.OpenRead, cur, root, pt.db.cast_signed(), key)
+            for i in 0..n { g.op(.Copy, reg_of(row, ipk, p.cols[i.to_u64()]), r + i, 0) }
+            if same && by == 1 {
+                // the row can be its own parent
+                let no = g.label()
+                for i in 0..n { let c = p.to[i.to_u64()]; g.op4(.Ne, reg_of(row, ipk, p.cols[i.to_u64()]), no, if c == parent.ipk { row } else { row + 1 + c }, 0); g.p5(CF_JUMP_NULL) }
+                g.goto(ok)
+                g.at(no)
+            }
+            let l: Vec<u8> = []
+            for i in 0..n.to_u64() { l.push(parent.cols[p.to[i].to_u64()].aff) }
+            let k = g.affs(l)
+            g.op4(.Affinity, r, n, 0, k)
+            g.op4(.Found, cur, ok, r, n)
+            g.free_range(r, n)
+        }
+    }
+    if !f.deferred && !g.c.flag(CF_DEFER_FKS) && !g.trig.on && !g.multi_write { g.halt(CONSTRAINT | (3 << 8), OE_ABORT, "FOREIGN KEY constraint failed") }
+    else {
+        if by > 0 && !f.deferred { g.may_abort = true; g.multi_write = true }
+        g.op(.FkCounter, def, by, 0)
+        ()
+    }
+    g.at(ok)
+}
+fn Ast.child_col(mut a: Ast, cur: i32, of: TabRef, ct: Table, c: i32) -> u32 { a.add(Expr { op: .Col, tab: cur, col: if c == ct.ipk { -1 } else { c }, of }) }
+/// A column of a row in registers, with the affinity and collation of the table.
+fn Ast.row_reg(mut a: Ast, tb: Table, row: i32, c: i32) -> u32 { a.add(Expr { op: .Reg, n: (if c == tb.ipk || c < 0 { row } else { row + 1 + c }).to_i64(), aff: if c < 0 { AFF_INTEGER } else { tb.cols[c.to_u64()].aff }, col: if c < 0 { 1 } else { tb.cols[c.to_u64()].coll.to_i32() + 1 } }) }
+/// Counts the rows of the child table that refer to a parent row.
+fn Gen.fk_scan(mut g: Gen, t: TabRef, tb: Table, child: TabRef, p: Parent, f: Fk, row: i32, by: i32) needs { Sys } fails { SqlErr } {
+    let def = if f.deferred { 1i32 } else { 0 }
+    let zero = -1
+    if by < 0 { zero = g.op(.FkIfZero, def, 0, 0) }
+    let cur = g.cursor()
+    let src = g.a.add_src()
+    let name = g.a.str(g.c.dbs[child.db.to_u64()].tabs[child.no.to_u64()].name.clone())
+    g.a.srcs[src.to_u64()].items.push(SrcItem { name, cur, tab: child })
+    let cond: u32 = 0
+    let ct = g.table(child)
+    for i in 0..p.cols.len() {
+        let l = g.a.row_reg(tb, row, p.to[i])
+        let r = g.a.child_col(cur, child, ct, p.cols[i].to_i32())
+        let e = g.a.bin(.Eq, l, r)
+        cond = g.a.both(cond, e)
+    }
+    if t == child && by > 0 {
+        // not the row itself
+        if !tb.without_rowid { let l = g.a.row_reg(tb, row, -1); let r = g.a.child_col(cur, child, ct, tb.ipk); let e = g.a.bin(.Ne, l, r); cond = g.a.both(cond, e) }
+        else {
+            let q = tb.pk_index().to_u64()
+            let all: u32 = 0
+            for i in 0..tb.indexes[q].n_key { let c = tb.indexes[q].cols[i].col; let l = g.a.row_reg(tb, row, c); let r = g.a.child_col(cur, child, ct, c); let e = g.a.bin(.Is, l, r); all = g.a.both(all, e) }
+            let e = g.a.add(Expr { op: .Not, l: all })
+            cond = g.a.both(cond, e)
+        }
+    }
+    for c in p.cols { if c < 63 { g.a.srcs[src.to_u64()].items[0].used |= 1u64 << c.to_u64() } else { g.a.srcs[src.to_u64()].items[0].used |= 1u64 << 63 } }
+    if t == child && tb.without_rowid { g.a.srcs[src.to_u64()].items[0].used = 0xFFFFFFFFFFFFFFFF }
+    let hoist = g.hoist
+    let w = g.where_begin(src, cond, 0, 0, 0, 0)?
+    g.op(.FkCounter, def, by, 0)
+    g.where_end(mut w)?
+    g.hoist = hoist
+    if by > 0 && !f.deferred { g.multi_write = true }
+    if zero >= 0 { g.jump_here(zero) }
+}
+fn quote_id(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+/// CASCADE, SET NULL and the like for the rows that refer to the row that was changed.
+fn Gen.fk_actions(mut g: Gen, t: TabRef, chg: Vec<i32>, old: i32, rowid: bool) needs { Sys } fails { SqlErr } {
+    if !g.c.flag(CF_FK) || g.table_kind(t) != 't' { return }
+    let tb = g.table(t)
+    for (k, i) in g.fk_refs(t) {
+        let ct = TabRef { db: t.db, no: k }
+        let child = g.table(ct)
+        let f = child.fks[i.to_u64()].clone()
+        if chg.len() > 0 && !g.fk_parent_changed(f, tb, chg, rowid) { continue }
+        let act = if chg.len() > 0 { f.on_update } else { f.on_delete }
+        if act == FK_NONE || (act == FK_RESTRICT && g.c.flag(CF_DEFER_FKS)) { continue }
+        let p = fk_locate(tb, child.name, f)?
+        let cond = ""
+        let when = ""
+        let set = ""
+        for j in 0..p.cols.len() {
+            let to = quote_id(tb.cols[p.to[j].to_u64()].name)
+            let from = child.cols[p.cols[j].to_u64()].clone()
+            let and = if j > 0 { " AND " } else { "" }
+            cond.push("${and}OLD.$to = ${quote_id(from.name)}")
+            when.push("${and}OLD.$to IS NEW.$to")
+            if act != FK_RESTRICT && (act != FK_CASCADE || chg.len() > 0) {
+                let v = if act == FK_CASCADE { "NEW.$to" } else if act == FK_SET_DEFAULT && from.has_dflt { "(${from.dflt})" } else { "NULL" }
+                set.push("${if j > 0 { ", " } else { "" }}${quote_id(from.name)} = $v")
+            }
+        }
+        let table = quote_id(child.name)
+        let step = if act == FK_RESTRICT { "SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed') FROM $table WHERE $cond" }
+            else if set == "" { "DELETE FROM $table WHERE $cond" } else { "UPDATE $table SET $set WHERE $cond" }
+        let sql = "CREATE TRIGGER fk AFTER ${if chg.len() > 0 { "UPDATE" } else { "DELETE" }} ON ${quote_id(tb.name)} ${if chg.len() > 0 { "WHEN NOT($when)" } else { "" }} BEGIN $step; END"
+        let ev: u8 = if chg.len() > 0 { 'u' } else { 'd' }
+        g.fk_set_null = if act == FK_SET_NULL { f.to_id(ct, i.to_u64()) } else { 0 }
+        let s = g.trigger_prog("fk ${t.db} $k $i $ev", "", sql, t.db, t, ev, OE_ABORT)?
+        g.op4(.Program, old, 0, 0, s)
+        g.p5(0)
+    }
+}

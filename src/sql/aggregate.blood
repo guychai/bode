@@ -1,0 +1,482 @@
+/// Code for aggregate queries, with and without GROUP BY.
+namespace bode.sql
+
+/// Turns the columns an aggregate query reads into registers: E.Col becomes E.AggCol, and its aggregate
+/// functions are collected. `inside`: in the arguments of an aggregate.
+fn Gen.analyze(mut g: Gen, e: u32, ag: u64, curs: Vec<i32>, nc: i32, inside: bool) {
+    if e == 0 { return }
+    let id = e.to_u64()
+    let x = g.a.ex[id]
+    if x.op == .AggCol { return }
+    // a term of GROUP BY as a whole
+    if !inside && x.op != .Col && x.op != .AggCol && g.aggs[ag].group != 0 && x.sel == 0 {
+        for i in 0..g.a.len(g.aggs[ag].group) {
+            let t = g.a.item(g.aggs[ag].group, i).e
+            if t == e || (g.a.op(t) != .Int && g.a.op(t) != .Str && !(g.a.op(t) == .AggCol) && g.agg_same(ag, t, e)) {
+                for k in 0..g.aggs[ag].cols.len() {
+                    if g.aggs[ag].cols[k].tab == -2 && g.aggs[ag].cols[k].col == i.to_i32() {
+                        g.a.ex[id] = Expr { op: .AggCol, n: (ag.to_i64() << 32) | k.to_i64(), tab: -2, col: i.to_i32(), flags: x.flags & (EF_OUTER_ON | EF_INNER_ON), join: x.join, l: g.aggs[ag].cols[k].e }
+                        return
+                    }
+                }
+            }
+        }
+    }
+    match x.op {
+        .Col => {
+            if !curs.contains(x.tab) { return }
+            let k: i64 = -1
+            for i in 0..g.aggs[ag].cols.len() { if g.aggs[ag].cols[i].tab == x.tab && g.aggs[ag].cols[i].col == x.col { k = i.to_i64() } }
+            if k < 0 {
+                let own = g.a.add(x)
+                g.aggs[ag].cols.push(AggCol { tab: x.tab, col: x.col, of: x.of, e: own })
+                k = g.aggs[ag].cols.len().to_i64() - 1
+            }
+            g.a.ex[id].op = .AggCol
+            g.a.ex[id].n = (ag.to_i64() << 32) | k
+            return
+        },
+        .AggFn => {
+            if x.tab != nc { if x.tab != nc { for i in 0..g.a.len(x.list) { g.analyze(g.a.item(x.list, i).e, ag, curs, nc, inside) }; g.analyze(x.filter, ag, curs, nc, inside); return } }
+            for f in g.aggs[ag].fns { if f.e == e { return } }
+            let name = g.a.text(x.s)
+            let (c, _) = g.function(name, g.a.len(x.list).to_i64())
+            let call = c ?? Call {}
+            // the same call twice is computed once
+            for f in 0..g.aggs[ag].fns.len() {
+                let o = g.aggs[ag].fns[f].e
+                if g.a.differ(o, e, -1) == 0 {
+                    g.a.ex[id].flags |= EF_IN_REG
+                    g.a.ex[id].n = f.to_i64()
+                    g.a.ex[id].r = 0
+                    g.a.ex[id].tab = nc
+                    g.agg_alias.push((e, o))
+                    return
+                }
+            }
+            g.aggs[ag].fns.push(AggFunc { e, call: move call, n_args: g.a.len(x.list).to_i32() })
+            // its arguments are read row by row
+            for i in 0..g.a.len(x.list) { g.analyze(g.a.item(x.list, i).e, ag, curs, nc, true) }
+            for i in 0..g.a.len(x.order) { g.analyze(g.a.item(x.order, i).e, ag, curs, nc, true) }
+            g.analyze(x.filter, ag, curs, nc, true)
+            return
+        },
+        _ => (),
+    }
+    g.analyze(x.l, ag, curs, nc, inside)
+    g.analyze(x.r, ag, curs, nc, inside)
+    for i in 0..g.a.len(x.list) { g.analyze(g.a.item(x.list, i).e, ag, curs, nc, inside) }
+    if x.win != 0 {
+        let w = g.a.wins[x.win.to_u64()]
+        for l in [w.partition, w.order] { for i in 0..g.a.len(l) { g.analyze(g.a.item(l, i).e, ag, curs, nc, inside) } }
+        g.analyze(x.filter, ag, curs, nc, inside)
+    }
+    if x.sel != 0 { g.analyze_select(x.sel, ag, curs, nc, inside) }
+}
+/// Compares with a term of GROUP BY that was analyzed already.
+fn Gen.agg_same(g: Gen, ag: u64, t: u32, e: u32) -> bool { for (k, o) in g.group_copy { if k == t { return g.a.differ(o, e, -1) == 0 } }; false }
+
+pub fn Gen.analyze_select(mut g: Gen, sel: u32, ag: u64, curs: Vec<i32>, nc: i32, inside: bool) {
+    let s = sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        for l in [q.cols, q.group, q.order] { for i in 0..g.a.len(l) { g.analyze(g.a.item(l, i).e, ag, curs, nc, inside) } }
+        for e in [q.where_, q.having, q.limit, q.offset] { g.analyze(e, ag, curs, nc, inside) }
+        for i in 0..g.a.srcs[q.src.to_u64()].items.len() {
+            let it = g.a.srcs[q.src.to_u64()].items[i]
+            if it.sel != 0 { g.analyze_select(it.sel, ag, curs, nc, inside) }
+            for k in 0..g.a.len(it.args) { g.analyze(g.a.item(it.args, k).e, ag, curs, nc, inside) }
+        }
+        s = q.prior
+    }
+}
+
+fn Gen.aggregate(mut g: Gen, sel: u32, mut sort: Sort, distinct: bool, dist_cur: i32, mut dest: Dest, end: i32) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let curs: Vec<i32> = [it.cur for it in g.a.srcs[s.src.to_u64()].items]
+    let group = s.group
+    if group != 0 && g.a.len(group) == 0 { group = 0 }
+    g.aggs.push(Agg { group })
+    let ag = g.aggs.len() - 1
+    // constants in GROUP BY do not make groups, except that there is none without rows
+    if group != 0 {
+        for i in 0..g.a.len(group) {
+            let e = g.a.item(group, i).e
+            let copy = g.a.copy_expr(e)
+            g.group_copy.push((e, copy))
+            let core = strip_collate(g.a, e)
+            if g.a.op(core) != .Col { g.aggs[ag].cols.push(AggCol { tab: -2, col: i.to_i32(), of: TabRef {}, e: copy }) }
+        }
+    }
+    for i in 0..g.a.len(s.cols) { g.analyze(g.a.item(s.cols, i).e, ag, curs, s.nc, false) }
+    for i in 0..g.a.len(sort.order) { g.analyze(g.a.item(sort.order, i).e, ag, curs, s.nc, false) }
+    if s.having != 0 {
+        if group != 0 {
+            // what does not depend on aggregates is checked before grouping
+            g.move_having(sel, group)
+            s = g.a.sels[sel.to_u64()]
+        }
+        g.analyze(s.having, ag, curs, s.nc, false)
+    }
+    // min(x) or max(x) alone: the first row in the right order has it
+    let minmax: u32 = 0
+    let mm_flag: u32 = 0
+    if group == 0 && s.having == 0 && g.aggs[ag].fns.len() == 1 {
+        let f = g.aggs[ag].fns[0]
+        if (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1 && g.a.e(f.e).filter == 0 && g.a.e(f.e).win == 0 {
+            let a = g.a.item(g.a.e(f.e).list, 0).e
+            let copy = g.agg_plain(g.a.copy_expr(a))
+            minmax = g.a.list_of([Item { e: copy, sort: if f.call.f == .Max { 1 } else { 2 } }])
+            // max: NULLs last anyway; min: skip them
+            if f.call.f == .Min { g.a.lists[minmax.to_u64()].items[0].sort = 0 }
+            mm_flag = if f.call.f == .Min { W_MIN } else { W_MAX }
+        }
+    }
+    // registers of the accumulators
+    let n_acc = (g.aggs[ag].cols.len() + g.aggs[ag].fns.len()).to_i32()
+    let first = g.regs(n_acc)
+    g.aggs[ag].first = first
+    g.aggs[ag].n = n_acc
+    for i in 0..g.aggs[ag].cols.len() { g.aggs[ag].cols[i].reg = first + i.to_i32() }
+    for i in 0..g.aggs[ag].fns.len() { g.aggs[ag].fns[i].reg = first + (g.aggs[ag].cols.len() + i).to_i32() }
+    for i in 0..g.agg_alias.len() {
+        let (e, o) = g.agg_alias[i]
+        for k in 0..g.aggs[ag].fns.len() { if g.aggs[ag].fns[k].e == o { g.a.ex[e.to_u64()].n = g.aggs[ag].fns[k].reg.to_i64() } }
+    }
+    for i in 0..g.aggs[ag].fns.len() {
+        let e = g.a.e(g.aggs[ag].fns[i].e)
+        if (e.flags & EF_DISTINCT) != 0 {
+            if g.a.len(e.list) != 1 { fail logic_err("DISTINCT aggregates must have exactly one argument") }
+            g.aggs[ag].fns[i].distinct = g.cursor()
+            let c = g.coll(g.a.item(e.list, 0).e)
+            let k = g.key(KeyInfo { coll: [if c < 0 { 0 } else { c.to_u8() }], order: [0], n: 1 })
+            g.op4(.OpenEphemeral, g.aggs[ag].fns[i].distinct, 0, 0, k)
+            let _ = g.plan("USE TEMP B-TREE FOR ${g.a.text(e.s)}(DISTINCT)")
+        }
+        if e.order != 0 {
+            g.aggs[ag].fns[i].order_cur = g.cursor()
+            let k0 = g.sort_key(e.order, 0)
+            let k = g.key(move k0)
+            g.op4(.SorterOpen, g.aggs[ag].fns[i].order_cur, g.a.len(e.order).to_i32() + g.a.len(e.list).to_i32(), 0, k)
+            let _ = g.plan("USE TEMP B-TREE FOR ${g.a.text(e.s)}(ORDER BY)")
+        }
+    }
+    if group == 0 {
+        // count(*) of a table alone needs no loop
+        if g.simple_count(sel, ag) is .Some((r, root, db, ix)) {
+            let cur = g.cursor()
+            g.reads(r.db)
+            g.op4(.OpenRead, cur, root, db.cast_signed(), ix)
+            g.op(.Count, cur, g.aggs[ag].fns[0].reg, 0)
+            g.op(.Close, cur, 0, 0)
+            let nm = g.c.dbs[r.db.to_u64()].tabs[r.no.to_u64()].name.clone()
+            let _ = g.plan("SCAN $nm")
+        } else {
+            // a register says that a row was seen, for the columns outside of aggregates
+            let seen: i32 = 0
+            for f in g.aggs[ag].fns { if (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1 { seen = -1 } }
+            if g.aggs[ag].cols.len() > 0 && seen == 0 { let used = false; for f in g.aggs[ag].fns { used = true }; seen = g.reg(); g.op(.Integer, 0, seen, 0) } else { seen = 0 }
+            g.reset_acc(ag)
+            let w = g.where_begin(s.src, s.where_, minmax, 0, mm_flag, 0)?
+            g.accumulate(ag, seen)?
+            if minmax != 0 && w.ordered > 0 {
+                // the first row has the largest value; the smallest one comes after those that are NULL
+                g.goto(w.brk)
+            }
+            g.where_end(mut w)?
+            g.finish_acc(ag)?
+        }
+        sort.on = false
+        if sort.open >= 0 { g.code[sort.open.to_u64()] = Ins { op: .Noop } }
+        if s.having != 0 { g.if_false(s.having, end, true)? }
+        let brk = g.label()
+        g.aggs[ag].direct = false
+        let plain = Sort {}
+        g.inner_loop(sel, -1, mut plain, false, 0, -1, mut dest, brk, brk)?
+        g.at(brk)
+        return
+    }
+
+    // GROUP BY
+    let n = g.a.len(group).to_i32()
+    let fin = g.label()
+    let out_ret = g.reg()
+    let reset_ret = g.reg()
+    let out = g.label()
+    let reset = g.label()
+    let in_group = g.reg()
+    let abort = g.reg()
+    let have = g.reg()
+    let amem = g.regs(n)
+    let bmem = g.regs(n)
+    // if ORDER BY asks for the groups, they are sorted that way
+    let by_group = false
+    if sort.on && g.a.len(sort.order) == g.a.len(group) {
+        by_group = true
+        for i in 0..g.a.len(group) { if g.a.lists_same_item(sort.order, group, i) == false { by_group = false } }
+        if by_group { for i in 0..g.a.len(group) { g.a.lists[group.to_u64()].items[i].sort = g.a.item(sort.order, i).sort } }
+    }
+    let key = g.sort_key(group, 0)
+    let sorter = g.cursor()
+    let kid = g.key(key.clone())
+    let sorter_open = g.op4(.SorterOpen, sorter, 0, 0, kid)
+    g.op(.Integer, 0, abort, 0)
+    g.op(.Integer, 0, have, 0)
+    g.op(.Null, 0, amem, amem + n - 1)
+    g.op(.Gosub, reset_ret, reset, 0)
+    let w = g.where_begin(s.src, s.where_, group, 0, W_GROUP | (if by_group { W_SORT_ORDER } else { 0 }), 0)?
+    let sorted = w.ordered >= g.a.len(group)
+    let top: i32 = 0
+    let done = g.label()
+    let sort_open_p: i32 = -1
+    if sorted { g.code[sorter_open.to_u64()] = Ins { op: .Noop } }
+    else {
+        let m = n + g.aggs[ag].cols.len().to_i32()
+        g.code[sorter_open.to_u64()].p2 = m
+        let r = g.regs(m)
+        for i in 0..n { let (e, copy) = g.group_expr(g.a.item(group, i.to_u64()).e); g.expr(copy, r + i)? }
+        for i in 0..g.aggs[ag].cols.len() {
+            let c = g.aggs[ag].cols[i].e
+            g.aggs[ag].cols[i].sort_col = n + i.to_i32()
+            if g.aggs[ag].cols[i].tab == -2 { g.op(.SCopy, r + g.aggs[ag].cols[i].col, r + n + i.to_i32(), 0) } else { g.expr(c, r + n + i.to_i32())? }
+        }
+        g.op(.SorterInsert, sorter, r, m)
+        g.where_end(mut w)?
+        let _ = g.plan("USE TEMP B-TREE FOR GROUP BY")
+        g.op(.SorterSort, sorter, done, 0)
+        g.aggs[ag].use_sorter = true
+        g.aggs[ag].pseudo = sorter
+    }
+    top = g.here()
+    g.aggs[ag].direct = true
+    for i in 0..n {
+        if g.aggs[ag].use_sorter { g.op(.Column, sorter, i, bmem + i) }
+        else { let (e, copy) = g.group_expr(g.a.item(group, i.to_u64()).e); g.expr(copy, bmem + i)? }
+    }
+    g.op4(.Compare, amem, bmem, n, kid)
+    let a1 = g.here()
+    let same = g.label()
+    g.op(.Jump, a1 + 1, same, a1 + 1)
+    // a new group
+    g.op(.Move, bmem, amem, n)
+    g.op(.Gosub, out_ret, out, 0)
+    g.op(.IfPos, abort, fin, 0)
+    g.op(.Gosub, reset_ret, reset, 0)
+    g.at(same)
+    g.accumulate(ag, in_group)?
+    g.op(.Integer, 1, have, 0)
+    if g.aggs[ag].use_sorter { g.op(.SorterNext, sorter, top, 0) } else { g.where_end(mut w)? }
+    g.at(done)
+    g.op(.Gosub, out_ret, out, 0)
+    g.goto(fin)
+    // puts out a group
+    let set_abort = g.here()
+    g.op(.Integer, 1, abort, 0)
+    g.op(.Return, out_ret, 0, 0)
+    g.at(out)
+    let o1 = g.here()
+    g.op(.IfPos, have, o1 + 2, 0)
+    g.op(.Return, out_ret, 0, 0)
+    g.finish_acc(ag)?
+    g.aggs[ag].direct = false
+    if s.having != 0 { g.if_false(s.having, o1 + 1, true)? }
+    if by_group && sort.on { sort.on = false; g.code[sort.open.to_u64()] = Ins { op: .Noop } }
+    g.inner_loop(sel, -1, mut sort, distinct, if distinct { WD_UNORDERED } else { 0 }, dist_cur, mut dest, o1 + 1, set_abort)?
+    g.op(.Return, out_ret, 0, 0)
+    // forgets a group
+    g.at(reset)
+    g.reset_acc(ag)
+    g.op(.Integer, 0, in_group, 0)
+    g.op(.Integer, 0, have, 0)
+    g.op(.Return, reset_ret, 0, 0)
+    g.at(fin)
+}
+/// A term of GROUP BY before it was analyzed.
+fn Gen.group_expr(g: Gen, e: u32) -> (u32, u32) { let i = g.group_copy.len(); while i > 0 { i -= 1; let (k, o) = g.group_copy[i]; if k == e { return (k, o) } }; (e, e) }
+fn Ast.lists_same_item(a: Ast, x: u32, y: u32, i: u64) -> bool { a.differ(a.item(x, i).e, a.item(y, i).e, -1) == 0 }
+
+/// The expression with columns read from their tables again.
+fn Gen.agg_plain(mut g: Gen, e: u32) -> u32 {
+    if e == 0 { return 0 }
+    let x = g.a.e(e)
+    if x.op == .AggCol {
+        let c = g.aggs[(x.n >> 32).to_u64()].cols[(x.n & 0xFFFFFFFF).to_u64()].e
+        let y = g.a.e(c)
+        g.a.ex[e.to_u64()] = y
+        return e
+    }
+    let _ = g.agg_plain(x.l)
+    let _ = g.agg_plain(x.r)
+    for i in 0..g.a.len(x.list) { let _ = g.agg_plain(g.a.item(x.list, i).e) }
+    e
+}
+/// Terms of HAVING that only depend on the groups go into WHERE.
+fn Gen.move_having(mut g: Gen, sel: u32, group: u32) {
+    let keep: u32 = 0
+    let moved: u32 = 0
+    let parts: Vec<u32> = []
+    g.conjuncts(g.a.sels[sel.to_u64()].having, mut parts)
+    for p in parts {
+        if g.only_group(p, group) && !g.has_agg(p, true) && !g.is_const(p) { moved = g.a.both(moved, p) } else { keep = g.a.both(keep, p) }
+    }
+    g.a.sels[sel.to_u64()].having = keep
+    if moved != 0 { g.a.sels[sel.to_u64()].where_ = g.a.both(g.a.sels[sel.to_u64()].where_, moved) }
+}
+pub fn Gen.conjuncts(g: Gen, e: u32, mut out: Vec<u32>) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    if x.op == .And { g.conjuncts(x.l, mut out); g.conjuncts(x.r, mut out) } else { out.push(e) }
+}
+fn Gen.only_group(g: Gen, e: u32, group: u32) -> bool {
+    if e == 0 { return true }
+    for i in 0..g.a.len(group) { let (_, o) = g.group_expr(g.a.item(group, i).e); if g.a.differ(o, e, -1) == 0 { let c = g.coll(o); return c <= 0 } }
+    let x = g.a.e(e)
+    if x.sel != 0 || x.op == .Col || x.op == .AggFn || x.op == .AggCol { return false }
+    if x.op == .Fn && !g.is_const_fn(e) { return false }
+    if !g.only_group(x.l, group) || !g.only_group(x.r, group) { return false }
+    for i in 0..g.a.len(x.list) { if !g.only_group(g.a.item(x.list, i).e, group) { return false } }
+    true
+}
+fn Gen.is_const_fn(g: Gen, e: u32) -> bool {
+    let x = g.a.e(e)
+    let (c, _) = g.function(g.a.text(x.s), g.a.len(x.list).to_i64())
+    match c { .Some(d) => (d.flags & FN_CONST) != 0, .None => false }
+}
+
+/// SELECT count(*) FROM t: the smallest tree that has a row for each row.
+fn Gen.simple_count(mut g: Gen, sel: u32, ag: u64) -> Option<(TabRef, i32, u32, i32)> {
+    let s = g.a.sels[sel.to_u64()]
+    if s.where_ != 0 || g.a.len(s.cols) != 1 || g.aggs[ag].fns.len() != 1 || g.aggs[ag].cols.len() != 0 || s.having != 0 { return .None }
+    let src = s.src.to_u64()
+    if g.a.srcs[src].items.len() != 1 { return .None }
+    let it = g.a.srcs[src].items[0]
+    if it.sel != 0 || it.tab.db == DB_EPHEMERAL || g.table_kind(it.tab) != 't' { return .None }
+    let f = g.aggs[ag].fns[0]
+    if f.call.f != .Count || f.n_args != 0 || f.call.host != 0 { return .None }
+    let x = g.a.e(f.e)
+    if x.filter != 0 || x.win != 0 || (x.flags & EF_DISTINCT) != 0 { return .None }
+    if g.a.e(g.a.item(s.cols, 0).e).op != .AggFn { return .None }
+    let d = it.tab.db.to_u64()
+    let t = it.tab.no.to_u64()
+    let best: i64 = -1
+    let sz = g.c.dbs[d].tabs[t].sz
+    let no_rowid = g.c.dbs[d].tabs[t].without_rowid
+    if no_rowid { best = g.c.dbs[d].tabs[t].pk_index().to_i64() }
+    if !it.not_indexed {
+        for i in 0..g.c.dbs[d].tabs[t].indexes.len() {
+            if g.c.dbs[d].tabs[t].indexes[i].where_ != "" || g.c.dbs[d].tabs[t].indexes[i].kind == 'p' && no_rowid { continue }
+            if !g.c.dbs[d].tabs[t].indexes[i].unordered && g.c.dbs[d].tabs[t].indexes[i].sz < sz { best = i.to_i64(); sz = g.c.dbs[d].tabs[t].indexes[i].sz }
+        }
+    }
+    let root = if best < 0 { g.c.dbs[d].tabs[t].root } else { g.c.dbs[d].tabs[t].indexes[best.to_u64()].root }
+    let key: i32 = 0
+    if best >= 0 { key = g.index_key(it.tab, best.to_u64()) }
+    .Some((it.tab, root.cast_signed(), it.tab.db, key))
+}
+/// How the entries of an index compare.
+pub fn Gen.index_key(mut g: Gen, t: TabRef, i: u64) -> i32 {
+    let k = KeyInfo {}
+    let d = t.db.to_u64()
+    let q = t.no.to_u64()
+    let n = g.c.dbs[d].tabs[q].indexes[i].cols.len()
+    for j in 0..n {
+        k.coll.push(g.c.dbs[d].tabs[q].indexes[i].cols[j].coll)
+        k.order.push(if g.c.dbs[d].tabs[q].indexes[i].cols[j].desc { 1 } else { 0 })
+    }
+    k.n = if g.c.dbs[d].tabs[q].indexes[i].kind == 'p' && g.c.dbs[d].tabs[q].without_rowid { g.c.dbs[d].tabs[q].indexes[i].n_key } else { n }
+    g.key(move k)
+}
+
+fn Gen.reset_acc(mut g: Gen, ag: u64) {
+    if g.aggs[ag].n > 0 { g.op(.Null, 0, g.aggs[ag].first, g.aggs[ag].first + g.aggs[ag].n - 1) }
+    for f in g.aggs[ag].fns.clone() {
+        if f.distinct >= 0 { g.op(.ResetSorter, f.distinct, 0, 0) }
+        if f.order_cur >= 0 { g.op(.ResetSorter, f.order_cur, 0, 0) }
+    }
+}
+fn AggFunc.clone_(f: AggFunc) -> AggFunc { f.clone() }
+
+/// One row for all aggregates. `seen`: register that is set once the columns outside of them were taken.
+fn Gen.accumulate(mut g: Gen, ag: u64, seen: i32) needs { Sys } fails { SqlErr } {
+    g.aggs[ag].direct = true
+    let hit: i32 = 0
+    let hit_label: i32 = 0
+    for i in 0..g.aggs[ag].fns.len() {
+        let f = g.aggs[ag].fns[i].clone()
+        let e = g.a.e(f.e)
+        let next: i32 = 0
+        let mm = (f.call.f == .Min || f.call.f == .Max) && f.call.host == 0 && f.n_args == 1
+        if e.filter != 0 { if mm && hit == 0 && g.aggs[ag].cols.len() > 0 { hit = g.reg(); if seen > 0 { g.op(.Not, seen, hit, 0) } else { g.op(.Integer, 1, hit, 0) } }; next = g.label(); g.if_false(e.filter, next, true)? }
+        let n = g.a.len(e.list).to_i32()
+        let r: i32 = 0
+        let order_n: i32 = 0
+        if f.order_cur >= 0 {
+            // gathered first, then given to the function in order
+            order_n = g.a.len(e.order).to_i32()
+            r = g.temp_range(order_n + n)
+            g.exprs(e.order, r, false)?
+            g.exprs(e.list, r + order_n, false)?
+        } else if n > 0 { r = g.temp_range(n); g.exprs(e.list, r, false)? }
+        if f.distinct >= 0 {
+            if next == 0 { next = g.label() }
+            let t = g.temp()
+            g.op4(.Found, f.distinct, next, r + order_n, 1)
+            g.op(.MakeRecord, r + order_n, 1, t)
+            g.op(.IdxInsert, f.distinct, t, r + order_n)
+            g.free(t)
+        }
+        if f.order_cur >= 0 { g.op(.SorterInsert, f.order_cur, r, order_n + n); g.free_range(r, order_n + n) }
+        else {
+            let c = f.call.clone()
+            let coll: i32 = -1
+            for k in 0..n.to_u64() { if coll < 0 { coll = g.coll(g.a.item(e.list, k).e) } }
+            c.coll = if coll < 0 { 0 } else { coll.to_u8() }
+            c.enc = g.enc()
+            g.p.calls.push(move c)
+            if mm && g.aggs[ag].cols.len() > 0 {
+                if hit == 0 { hit = g.reg() }
+                // set to 1 if this row is the smallest or largest so far
+                g.op5(.AggStep, hit, r, f.reg, (g.p.calls.len() - 1).to_i32(), n.to_u16())
+            } else { g.op5(.AggStep, 0, r, f.reg, (g.p.calls.len() - 1).to_i32(), n.to_u16()) }
+            if n > 0 { g.free_range(r, n) }
+        }
+        if next != 0 { g.at(next) }
+    }
+    // columns outside of aggregates: of the row with the minimum, or else of the first row
+    let flag = if hit != 0 { hit } else { seen }
+    let skip: i32 = 0
+    if flag > 0 { if hit != 0 { skip = g.op(.IfNot, hit, 0, 0) } else { skip = g.op(.If, seen, 0, 0) } }
+    for i in 0..g.aggs[ag].cols.len() {
+        let r = g.aggs[ag].cols[i].reg
+        if g.aggs[ag].use_sorter { g.op(.Column, g.aggs[ag].pseudo, g.aggs[ag].cols[i].sort_col, r); let o = g.aggs[ag].cols[i].of; if o.some() && g.aggs[ag].cols[i].col >= 0 && g.col_aff(o, g.aggs[ag].cols[i].col) == AFF_REAL { g.op(.RealAffinity, r, 0, 0) } }
+        else { g.expr(g.aggs[ag].cols[i].e, r)? }
+    }
+    g.aggs[ag].direct = false
+    if flag > 0 { if seen > 0 { g.op(.Integer, 1, seen, 0) }; g.jump_here(skip) }
+}
+fn Gen.finish_acc(mut g: Gen, ag: u64) needs { Sys } fails { SqlErr } {
+    for i in 0..g.aggs[ag].fns.len() {
+        let f = g.aggs[ag].fns[i].clone()
+        let e = g.a.e(f.e)
+        let n = f.n_args
+        let c = f.call.clone()
+        let coll: i32 = -1
+        for k in 0..n.to_u64() { if coll < 0 { coll = g.coll(g.a.item(e.list, k).e) } }
+        c.coll = if coll < 0 { 0 } else { coll.to_u8() }
+        c.enc = g.enc()
+        g.p.calls.push(move c)
+        let call = (g.p.calls.len() - 1).to_i32()
+        if f.order_cur >= 0 {
+            let m = g.a.len(e.order).to_i32()
+            let over = g.label()
+            let top = g.op(.SorterSort, f.order_cur, over, 0) + 1
+            let r = g.temp_range(if n == 0 { 1 } else { n })
+            for k in 0..n { g.op(.Column, f.order_cur, m + k, r + k) }
+            g.op5(.AggStep, 0, r, f.reg, call, n.to_u16())
+            g.op(.SorterNext, f.order_cur, top, 0)
+            g.at(over)
+            g.free_range(r, if n == 0 { 1 } else { n })
+        }
+        g.op4(.AggFinal, f.reg, n, 0, call)
+    }
+}

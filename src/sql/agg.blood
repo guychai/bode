@@ -1,0 +1,321 @@
+/// Aggregates and window functions: a state for each group, in a table of the statement; the accumulator's
+/// register has its number.
+namespace bode.sql
+
+/// A sum with the error of rounding kept beside it (Kahan, Babuska).
+@derive(Copy)
+pub struct SumState { sum: f64 = 0.0, err: f64 = 0.0, int: i64 = 0, n: i64 = 0, approx: bool = false, over: bool = false }
+/// The best value so far; in a moving frame all that may become the best one later, best first.
+pub struct BestState { vals: Vec<Val> = [], nos: Vec<i64> = [], at: u64 = 0, next: i64 = 0, first: i64 = 0 }
+/// Pieces of text: group_concat() and the like.
+pub struct JoinState { text: Vec<u8> = [], seps: Vec<u32> = [], lens: Vec<u32> = [], at: u64 = 0, from: u64 = 0 }
+pub struct ListState { vals: Vec<f64> = [], at: u64 = 0, pct: f64 = -1.0, sorted: bool = false }
+@derive(Copy)
+pub struct RankState { value: i64 = 0, step: i64 = 0, total: i64 = 0, param: i64 = 0 }
+pub enum AggState { None, Count(i64), Sum(SumState), Best(BestState), Join(JoinState), List(ListState), Rank(RankState), Last { v: Val, n: i64 }, Host(i64), Box(Vec<f64>) }
+
+fn SumState.add(mut s: SumState, r: f64) {
+    let t = s.sum + r
+    if std.f64.abs(s.sum) > std.f64.abs(r) { s.err += (s.sum - t) + r } else { s.err += (r - t) + s.sum }
+    s.sum = t
+}
+fn SumState.add_int(mut s: SumState, i: i64) {
+    if i <= -4503599627370496 || i >= 4503599627370496 { let small = i % 16384; s.add((i - small).to_f64()); s.add(small.to_f64()) } else { s.add(i.to_f64()) }
+}
+fn SumState.to_approx(mut s: SumState) {
+    s.approx = true
+    if s.int <= -4503599627370496 || s.int >= 4503599627370496 { let small = s.int % 16384; s.sum = (s.int - small).to_f64(); s.err = small.to_f64() } else { s.sum = s.int.to_f64(); s.err = 0.0 }
+}
+/// What a value counts as in arithmetic of aggregates: text that is a number is one.
+fn numeric_arg(v: Val) -> Val {
+    match v {
+        .Text(b) | .Json(b) => { let r = read_number(b.view_of()); if r.whole && r.prefix { r.value } else { .Real(v.to_real()) } },
+        .Blob(_) => .Real(v.to_real()),
+        _ => v.clone(),
+    }
+}
+fn SumState.step(mut s: SumState, v: Val) {
+    if v is .Null { return }
+    s.n += 1
+    match numeric_arg(v) {
+        .Int(i) => {
+            if !s.approx {
+                let t = s.int.wrapping_add(i)
+                if ((s.int ^ t) & (i ^ t)) >= 0 { s.int = t; return }
+                s.over = true
+                s.to_approx()
+            }
+            s.add_int(i)
+        },
+        .Real(r) => { if !s.approx { s.to_approx() } else { s.over = false }; s.add(r) },
+        _ => (),
+    }
+}
+fn SumState.undo(mut s: SumState, v: Val) {
+    if v is .Null { return }
+    s.n -= 1
+    match numeric_arg(v) {
+        .Int(i) => {
+            if !s.approx {
+                let t = s.int.wrapping_sub(i)
+                if ((s.int ^ i) & (s.int ^ t)) >= 0 { s.int = t } else { s.over = true; s.approx = true }
+                return
+            }
+            if i != std.i64.MIN { s.add_int(0 - i) } else { s.add_int(std.i64.MAX); s.add_int(1) }
+        },
+        .Real(r) => s.add(0.0 - r),
+        _ => (),
+    }
+}
+fn SumState.real(s: SumState) -> f64 { if !s.approx { s.int.to_f64() } else if std.f64.is_finite(s.err) { s.sum + s.err } else { s.sum } }
+
+fn JoinState.push(mut j: JoinState, sep: [u8], text: [u8]) {
+    j.text.push_bytes(sep)
+    j.text.push_bytes(text)
+    j.seps.push(sep.len().to_u32())
+    j.lens.push(text.len().to_u32())
+}
+fn JoinState.pop(mut j: JoinState) { if j.at < j.lens.len() { j.from += (j.seps[j.at] + j.lens[j.at]).to_u64(); j.at += 1 } }
+fn JoinState.all(j: JoinState) -> Vec<u8> { if j.at >= j.lens.len() { return [] }; j.text[j.from + j.seps[j.at].to_u64()..j.text.len()].to_vec() }
+
+/// The state of an accumulator, which is made if there is none.
+fn Vdbe.state(mut v: Vdbe, reg: u64, f: F, host: bool) -> u64 {
+    if v.r[reg] is .Int(i) { return i.to_u64() }
+    let s: AggState = if host { .Host(0) } else {
+        match f {
+            .Count => .Count(0),
+            .Sum | .Avg | .Total => .Sum(SumState {}),
+            .Min | .Max => .Best(BestState {}),
+            .GroupConcat | .JsonGroupArray | .JsonbGroupArray | .JsonGroupObject | .JsonbGroupObject => .Join(JoinState {}),
+            .GeopolyGroupBbox => .Box([]),
+            .Median | .Percentile | .PercentileCont | .PercentileDisc => .List(ListState {}),
+            .LastValue | .FirstValue | .NthValue => .Last { v: .Null, n: 0 },
+            _ => .Rank(RankState {}),
+        }
+    }
+    let i = v.free_aggs.pop() ?? v.aggs.len()
+    if i == v.aggs.len() { v.aggs.push(move s) } else { v.aggs[i] = move s }
+    v.r[reg] = .Int(i.to_i64())
+    i
+}
+
+/// AggStep and AggInverse; false if the host has to do it.
+fn Conn.agg_step(mut c: Conn, mut v: Vdbe, o: Ins) -> bool needs { Sys } fails { SqlErr } {
+    let k = o.p4.to_u64()
+    let at = v.base + o.p2.to_u64()
+    let acc = v.base + o.p3.to_u64()
+    let n = o.p5.to_u64()
+    let undo = o.op == .AggInverse
+    let f = v.prog.calls[k].f
+    if v.prog.calls[k].host != 0 {
+        let a = std.mem.replace(mut v.answer, .None)
+        let i = v.state(acc, f, true)
+        if move a is .Some(x) { v.aggs[i] = .Host(x.to_int()); return true }
+        let args: Vec<Val> = []
+        for j in 0..n { args.push(v.r[at + j].clone()) }
+        let h: i64 = if v.aggs[i] is .Host(q) { q } else { 0 }
+        v.ask = HostCall { kind: if undo { 'i' } else { 's' }, id: c.funcs[v.prog.calls[k].host.to_u64() - 1].id, handle: h, args: move args }
+        return false
+    }
+    if (f == .Min || f == .Max) && v.r[at] is .Null && !undo {
+        // NULLs do not count, except for the position in a frame; before there is any value they give the other columns
+        let first = true
+        if !(v.r[acc] is .Null) { let i = v.state(acc, f, false); let s = std.mem.replace(mut v.aggs[i], .None); match move s { .Best(b) => { b.next += 1; first = b.vals.len() == 0; v.aggs[i] = .Best(b) }, .None | _ => () } }
+        else if o.p1 < 0 { let i = v.state(acc, f, false); v.aggs[i] = .Best(BestState { next: 1 }) }
+        if o.p1 > 0 { v.r[v.base + o.p1.to_u64()] = .Int(if first { 1 } else { 0 }) }
+        return true
+    }
+    let i = v.state(acc, f, false)
+    let s = std.mem.replace(mut v.aggs[i], .None)
+    let coll = v.prog.calls[k].coll
+    let enc = v.prog.enc
+    let out: AggState = match move s {
+        .Count(q) => .Count(if n == 0 || !(v.r[at] is .Null) { if undo { q - 1 } else { q + 1 } } else { q }),
+        .Sum(q) => { if undo { q.undo(v.r[at]) } else { q.step(v.r[at]) }; .Sum(q) },
+        .Best(q) => {
+            if undo {
+                q.first += 1
+                while q.at < q.vals.len() && q.nos[q.at] < q.first { q.at += 1 }
+            } else if o.p1 >= 0 {
+                // a group: only the best is kept
+                let better = q.vals.len() == 0
+                if !better { let r = compare(v.r[at], q.vals[0], coll, enc); better = if f == .Max { r > 0 } else { r < 0 } }
+                if better { if q.vals.len() == 0 { q.vals.push(v.r[at].clone()) } else { q.vals[0] = v.r[at].clone() } }
+                if o.p1 > 0 { v.r[v.base + o.p1.to_u64()] = .Int(if better { 1 } else { 0 }) }
+                if q.nos.len() == 0 { q.nos.push(0) }
+            } else {
+                while q.vals.len() > q.at { let r = compare(v.r[at], q.vals[q.vals.len() - 1], coll, enc); if (f == .Max && r > 0) || (f == .Min && r < 0) { q.vals.truncate(q.vals.len() - 1); q.nos.truncate(q.nos.len() - 1) } else { break } }
+                q.vals.push(v.r[at].clone())
+                q.nos.push(q.next)
+                q.next += 1
+            }
+            .Best(q)
+        },
+        .Join(q) => {
+            match f {
+                .GroupConcat => {
+                    if !(v.r[at] is .Null) {
+                        if undo { q.pop() }
+                        else {
+                            let b = v.r[at].bytes()
+                            let sep: Vec<u8> = if n == 2 { v.r[at + 1].bytes() } else { [','] }
+                            q.push(sep.view_of(), b.view_of())
+                            if q.text.len().to_i64() > c.limits[LIM_LENGTH] { fail plain_err(TOOBIG) }
+                        }
+                    }
+                },
+                .JsonGroupArray | .JsonbGroupArray => { if undo { q.pop() } else { let b: Vec<u8> = []; json_push_value(mut b, v.r[at])?; q.push([','], b.view_of()) } },
+                _ => {
+                    if !(v.r[at] is .Null) {
+                        if undo { q.pop() }
+                        else { let b: Vec<u8> = []; let name = v.r[at].bytes(); json_push_string(mut b, name.view_of()); b.push(':'); json_push_value(mut b, v.r[at + 1])?; q.push([','], b.view_of()) }
+                    }
+                },
+            }
+            .Join(q)
+        },
+        .List(q) => { percentile_step(f, mut q, v.r[at..at + n], undo, v.prog.calls[k].name)?; .List(q) },
+        .Rank(q) => {
+            match f {
+                .RowNumber => q.value += 1,
+                .Rank => { q.step += 1; if q.value == 0 { q.value = q.step } },
+                .DenseRank => q.step = 1,
+                .PercentRank | .CumeDist => { if undo { q.step += 1 } else { q.total += 1 } },
+                .Ntile => {
+                    if undo { q.step += 1 }
+                    else {
+                        if q.total == 0 { q.param = v.r[at].to_int(); if q.param <= 0 { fail logic_err("argument of ntile must be a positive integer") } }
+                        q.total += 1
+                    }
+                },
+                _ => (),
+            }
+            .Rank(q)
+        },
+        .Last { v: w, n: m } => if f != .LastValue {
+            // of a frame with EXCLUDE, which is gone through as a whole
+            let want: i64 = 1
+            if f == .NthValue {
+                want = match v.r[at + 1] { .Int(x) => x, .Real(x) => if std.f64.trunc(x) == x { v.r[at + 1].to_int() } else { 0 }, _ => 0 }
+                if want <= 0 { fail logic_err("second argument to nth_value must be a positive integer") }
+            }
+            if m + 1 == want { .Last { v: v.r[at].clone(), n: m + 1 } } else { .Last { v: w, n: m + 1 } }
+        } else if undo { if m <= 1 { .Last { v: .Null, n: 0 } } else { .Last { v: w, n: m - 1 } } } else { .Last { v: v.r[at].clone(), n: m + 1 } },
+        .Host(h) => .Host(h),
+        .Box(b) => { geo_group(mut b, v.r[at]); .Box(b) },
+        .None => .None,
+    }
+    v.aggs[i] = move out
+    true
+}
+
+/// AggFinal: the result takes the place of the accumulator. AggValue: into register p3, and the state goes on.
+fn Conn.agg_final(mut c: Conn, mut v: Vdbe, o: Ins) -> bool needs { Sys } fails { SqlErr } {
+    let k = o.p4.to_u64()
+    let acc = v.base + o.p1.to_u64()
+    let end = o.op == .AggFinal
+    let out = if end { acc } else { v.base + o.p3.to_u64() }
+    // p5: only ends the state, if there is one
+    if o.p5 != 0 && v.r[acc] is .Null { return true }
+    let f = v.prog.calls[k].f
+    if v.prog.calls[k].host != 0 {
+        let a = std.mem.replace(mut v.answer, .None)
+        if move a is .Some(x) { if end && v.r[acc] is .Int(i) { v.aggs[i.to_u64()] = .None; v.free_aggs.push(i.to_u64()) }; v.r[out] = if o.p5 != 0 { .Null } else { x }; return true }
+        let h: i64 = 0
+        if v.r[acc] is .Int(i) { if v.aggs[i.to_u64()] is .Host(q) { h = q } }
+        v.ask = HostCall { kind: if end { 'e' } else { 'v' }, id: c.funcs[v.prog.calls[k].host.to_u64() - 1].id, handle: h }
+        return false
+    }
+    let z: Val = .Null
+    if v.r[acc] is .Int(i0) {
+        let i = i0.to_u64()
+        z = agg_value(f, mut v.aggs[i], v.prog.calls[k].name)?
+        if end { v.aggs[i] = .None; v.free_aggs.push(i) }
+    } else {
+        // no row at all
+        z = match f { .Count | .RowNumber => .Int(0), .Total => .Real(0.0), .JsonGroupArray => json_text("[]"), .JsonGroupObject => json_text("{}"), .JsonbGroupArray => jsonb_of("[]")?, .JsonbGroupObject => jsonb_of("{}")?, _ => .Null }
+    }
+    v.r[out] = if o.p5 != 0 { .Null } else { z }
+    true
+}
+fn agg_value(f: F, mut s: AggState, name: str) -> Val fails { SqlErr } {
+    if f == .Rank && s is .Rank(q) { let r = q.value; s = .Rank(RankState { value: 0, ..q }); return .Int(r) }
+    if f == .DenseRank && s is .Rank(q) { let r = q.value + q.step; s = .Rank(RankState { value: r, step: 0, ..q }); return .Int(r) }
+    if s is .List(_) {
+        let own = std.mem.replace(mut s, .None)
+        if move own is .List(q) { let r = percentile_value(f, mut q); s = .List(q); return move r }
+        return .Null
+    }
+    match s {
+        .Box(b) => if b.len() == 0 { .Null } else { box_blob(b) },
+        .Count(n) => .Int(n),
+        .Sum(q) => match f {
+            .Total => .Real(q.real()),
+            .Avg => if q.n > 0 { real_val(q.real() / q.n.to_f64()) } else { .Null },
+            _ => { if q.n <= 0 { return .Null }; if q.approx { if q.over { fail logic_err("integer overflow") }; real_val(q.real()) } else { .Int(q.int) } },
+        },
+        .Best(q) => if q.at < q.vals.len() { q.vals[q.at].clone() } else { .Null },
+        .Join(q) => {
+            let b = q.all()
+            match f {
+                .GroupConcat => if q.at < q.lens.len() { .Text(b) } else { .Null },
+                .JsonGroupArray | .JsonbGroupArray => { let t: Vec<u8> = ['[']; t.push_bytes(b.view_of()); t.push(']'); if f == .JsonGroupArray { .Json(move t) } else { jsonb_from(t.view_of())? } },
+                _ => { let t: Vec<u8> = ['{']; t.push_bytes(b.view_of()); t.push('}'); if f == .JsonGroupObject { .Json(move t) } else { jsonb_from(t.view_of())? } },
+            }
+        },
+        .Rank(q) => match f {
+            .RowNumber => .Int(q.value),
+            .PercentRank => .Real(if q.total > 1 { q.step.to_f64() / (q.total - 1).to_f64() } else { 0.0 }),
+            .CumeDist => .Real(q.step.to_f64() / q.total.to_f64()),
+            .Ntile => {
+                if q.param <= 0 { return .Null }
+                let size = q.total / q.param
+                if size == 0 { return .Int(q.step + 1) }
+                let large = q.total - q.param * size
+                let small = large * (size + 1)
+                .Int(if q.step < small { 1 + q.step / (size + 1) } else { 1 + large + (q.step - small) / size })
+            },
+            _ => .Null,
+        },
+        .Last { v, n } => v.clone(),
+        _ => .Null,
+    }
+}
+
+// ---------------------------------------------------------------- percentiles
+
+fn percentile_step(f: F, mut q: ListState, a: [Val], undo: bool, name: str) fails { SqlErr } {
+    if undo {
+        if a[0] is .Null { return }
+        let x = a[0].to_real()
+        // the rows of a frame leave in some order: take out one that is equal
+        for i in 0..q.vals.len() { if q.vals[i] == x { let _ = try q.vals.remove_copy(i); break } }
+        return
+    }
+    let p: f64 = 0.5
+    if f != .Median {
+        let max: f64 = if f == .Percentile { 100.0 } else { 1.0 }
+        let x = num_arg(a[1])
+        let ok = false
+        if x is .Some(r) { if r >= 0.0 && r <= max { ok = true; p = r / max } }
+        if !ok { fail logic_err("the fraction argument to $name() is not between 0.0 and ${if f == .Percentile { "100.0" } else { "1.0" }}") }
+    }
+    if q.pct < 0.0 { q.pct = p }
+    else if std.f64.abs(q.pct - p) > 0.001 { fail logic_err("the fraction argument to $name() is not the same for all input rows") }
+    if a[0] is .Null { return }
+    let y = num_arg(a[0])
+    let .Some(v) = y else { fail logic_err("input to $name() is not numeric") }
+    if std.f64.is_infinite(v) { fail logic_err("Inf input to $name()") }
+    q.vals.push(v)
+    q.sorted = false
+}
+fn percentile_value(f: F, mut q: ListState) -> Val {
+    let n = q.vals.len()
+    if n == 0 { return .Null }
+    if !q.sorted { q.vals.sort_by { x, y => if x < y { std.Ordering.Less } else if x > y { .Greater } else { .Equal } }; q.sorted = true }
+    let ix = q.pct * (n - 1).to_f64()
+    let i1 = ix.to_u64()
+    if f == .PercentileDisc { return .Real(q.vals[i1]) }
+    let i2 = if ix == i1.to_f64() || i1 == n - 1 { i1 } else { i1 + 1 }
+    .Real(q.vals[i1] + (q.vals[i2] - q.vals[i1]) * (ix - i1.to_f64()))
+}

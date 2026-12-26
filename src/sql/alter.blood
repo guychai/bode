@@ -1,0 +1,476 @@
+/// ALTER TABLE: changes the text of the schema and, for DROP COLUMN, the rows.
+///
+/// To rename something, each object of the schema is parsed and its names are looked up; the places that mean
+/// the table or column are noted (`Ren`) and replaced. Before and after, all of the schema has to make sense.
+namespace bode.sql
+
+const ALTER_WORDS: [str; 9] = ["", "", "rename columns of", "", "drop column from", "edit constraints of", "edit constraints of", "edit constraints of", "edit constraints of"]
+
+fn Gen.alter(mut g: Gen, s: Alter) needs { Sys } fails { SqlErr } {
+    let name = g.a.text(s.table)
+    let r = g.locate(name, g.opt(s.db), false)?
+    let t = g.table(r)
+    let d = r.db.to_u64()
+    let low = lower_name(t.name)
+    let to = g.a.text(s.to)
+    let sys = low.starts_with("sqlite_") || r.no == 0 || (t.kind == 'x' && t.sql == "") || (t.shadow && g.c.flag(CF_DEFENSIVE))
+    if s.op == 1 {
+        if g.c.dbs[d].table(to) >= 0 || g.c.dbs[d].index(to) is .Some(_) { fail logic_err("there is already another table or index with this name: $to") }
+        if sys { fail logic_err("table ${t.name} may not be altered") }
+        g.check_name(to)?
+        if t.kind == 'v' { fail logic_err("view ${t.name} may not be altered") }
+    } else if s.op == 3 {
+        if t.kind == 'x' { fail logic_err("virtual tables may not be altered") }
+        if t.kind == 'v' { fail logic_err("Cannot add a column to a view") }
+        if sys { fail logic_err("table ${t.name} may not be altered") }
+    } else {
+        if sys { fail logic_err("table ${t.name} may not be altered") }
+        if t.kind != 't' { fail logic_err("cannot ${ALTER_WORDS[s.op.to_u64()]} ${if t.kind == 'v' { "view" } else { "virtual table" }} \"${t.name}\"") }
+    }
+    if s.op != 3 { if g.auth(AUTH_ALTER, .Some(g.db_name(r.db)), .Some(t.name.clone()), .None)? != 0 { return } }
+    let n = Native { kind: 'R', db: r.db, a: t.name.clone(), n: s.op.to_i64(), m: r.no.to_i64() }
+    match s.op {
+        1 => n.c = to,
+        2 => {
+            if t.find(g.a.text(s.col)) < 0 { fail logic_err("no such column: \"${g.a.text(s.col)}\"") }
+            n.b = g.a.text(s.col)
+            n.c = to
+            n.d = if s.quoted { "q" } else { "" }
+        },
+        3 => {
+            let def = s.def.cols[0]
+            if t.find(g.a.text(def.name)) >= 0 { fail logic_err("duplicate column name: ${g.a.text(def.name)}") }
+            if def.pk != 0 { fail logic_err("Cannot add a PRIMARY KEY column") }
+            for k in s.def.cons { if k.kind == 'p' { fail logic_err("Cannot add a PRIMARY KEY column") }; if k.kind == 'u' { fail logic_err("Cannot add a UNIQUE column") } }
+            let null = def.dflt == 0 || g.a.op(def.dflt) == .Null
+            // some are only wrong if there are rows
+            let refs = false
+            for k in s.def.cons { if k.kind == 'f' { refs = true } }
+            if def.gen == 0 {
+                if g.c.flag(CF_FK) && refs && !null { n.list.push("Cannot add a REFERENCES column with non-NULL default value") }
+                if def.not_null && null { n.list.push("Cannot add a NOT NULL column with default value NULL") }
+                if !null {
+                    let x = g.a.e(def.dflt)
+                    let y = if x.op == .Neg || x.op == .UPlus { g.a.e(x.l) } else { x }
+                    if !(y.op == .Int || y.op == .Real || y.op == .Str || y.op == .Blob || y.op == .Null || y.op == .Truth || y.op == .Id) { n.list.push("Cannot add a column with non-constant default") }
+                }
+            } else if def.gen == 2 { n.list.push("cannot add a STORED column") }
+            if t.cols.len().to_i64() >= g.c.limits[LIM_COLUMN] { fail logic_err("too many columns on ${t.name}") }
+            n.b = g.a.text(def.name)
+            n.d = g.a.text(s.text).trim()
+            n.m = if (def.not_null && def.gen != 0) || s.def.cons.len() > 0 || t.strict { 1 } else { 0 }
+            if g.auth(AUTH_ALTER, .Some(g.db_name(r.db)), .Some(t.name.clone()), .None)? != 0 { return }
+        },
+        4 => {
+            let nm = g.a.text(s.col)
+            let c = t.find(nm)
+            if c < 0 { fail logic_err("no such column: \"$nm\"") }
+            let q = c.to_u64()
+            if t.ipk == c || t.cols[q].pk > 0 { fail logic_err("cannot drop PRIMARY KEY column: \"$nm\"") }
+            if t.cols[q].uniq { for x in t.indexes { if x.uniq != 0 && x.n_key == 1 && x.cols[0].col == c && x.kind == 'u' { fail logic_err("cannot drop UNIQUE column: \"$nm\"") } } }
+            if t.cols.len() <= 1 { fail logic_err("cannot drop column \"$nm\": no other columns exist") }
+            if g.auth(AUTH_ALTER, .Some(g.db_name(r.db)), .Some(t.name.clone()), .Some(t.cols[q].name.clone()))? != 0 { return }
+            n.b = nm
+        },
+        5 => n.b = g.a.text(s.col),
+        6 | 7 => {
+            n.b = g.a.text(s.col)
+            if t.find(n.b) < 0 { fail logic_err("no such column: ${n.b}") }
+            n.d = g.a.text(s.text).trim()
+        },
+        _ => { n.b = g.a.text(s.col); n.d = g.a.text(s.text).trim() },
+    }
+    if t.kind == 'x' { g.connect_table(r)? }
+    g.schema_change(r.db)
+    // temporary triggers and views may name the table
+    if r.db != 1 && g.c.dbs[1].tabs.len() + g.c.dbs[1].trigs.len() > 1 { g.schema_change(1) }
+    g.native(n, 0, 0, 0)
+}
+
+/// Puts `new` in place of the names at some offsets.
+fn replace_names(sql: str, at: Vec<i32>, new: str, quoted: bool) -> str {
+    let z: [u8] = sql
+    let l = at.clone()
+    l.sort()
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    let q: [u8] = quote_id(new)
+    let plain: [u8] = new
+    for a in l {
+        let t = next_token(z, a.to_u64())
+        out.push_bytes(z[from..t.s.to_u64()])
+        let c = z[t.s.to_u64()]
+        let word = !(c == '"' || c == '\'' || c == '`' || c == '[')
+        if quoted || !word { out.push_bytes(q); if t.e.to_u64() < z.len() && z[t.e.to_u64()] == '"' { out.push(' ') } } else { out.push_bytes(plain) }
+        from = t.e.to_u64()
+    }
+    out.push_bytes(z[from..z.len()])
+    lossy(out.view_of())
+}
+
+/// Finds the places in the text of one object of the schema that name what `ren` says.
+fn Conn.find_names(mut c: Conn, d: u64, kind: str, sql: str, move ren: Ren) -> Vec<i32> needs { Sys } fails { SqlErr } {
+    let g = Gen { c: std.mem.replace(mut c, Conn {}), sql: sql.clone(), ren: move ren }
+    g.ren.names = true
+    let was = g.c.auth_on
+    g.c.auth_on = false
+    let out = try g.names_in(d.to_u32(), sql)
+    c = move g.c
+    c.auth_on = was
+    out?
+    std.mem.replace(mut g.ren.hits, [])
+}
+fn Gen.hit(mut g: Gen, t: TabRef, at: i32) { g.found(t, -3, -1, at) }
+/// Notes columns that a list names.
+fn Gen.hit_list(mut g: Gen, t: TabRef, list: u32) {
+    for i in 0..g.a.len(list) {
+        let it = g.a.item(list, i)
+        let name = it.name
+        let at = it.at
+        if it.e != 0 { let e = it.e; while g.a.op(e) == .Collate { e = g.a.e(e).l }; let x = g.a.e(e); if x.op == .Id || x.op == .Str { name = x.s; at = x.at } else { continue } }
+        if name != 0 { let c = g.find_col(t, g.a.text(name)); if c >= 0 { g.found(t, c, at, -1) } }
+    }
+}
+fn Gen.names_in(mut g: Gen, db: u32, sql: str) needs { Sys } fails { SqlErr } {
+    g.load_all()?
+    let p = Parser.on(sql, std.mem.replace(mut g.a, Ast {}))?
+    p.schema = true
+    let st = p.statement()?
+    g.a = move p.a
+    let d = db.to_u64()
+    match st {
+        .CreateTable(s) => {
+            let no = g.c.dbs[d].table(g.a.text(s.name))
+            if no < 0 { return }
+            let t = TabRef { db, no: no.to_u32() }
+            let tb = g.table(t)
+            g.hit(t, s.at)
+            for i in 0..s.cols.len() { g.found(t, i.to_i32(), s.cols[i].at, -1) }
+            for i in 0..s.cols.len() { if s.cols[i].gen_e != 0 { g.self_names(s.cols[i].gen_e, t, NF_GEN_COL)? } }
+            for k in s.cons {
+                g.hit_list(t, k.list)
+                if k.kind == 'c' { g.self_names(k.e, t, NF_CHECK)? }
+                if k.kind == 'f' {
+                    let to = g.c.dbs[d].table(g.a.text(k.to))
+                    if to >= 0 { let q = TabRef { db, no: to.to_u32() }; g.hit(q, k.to_at); g.hit_list(q, k.to_cols) }
+                }
+            }
+        },
+        .CreateIndex(s) => {
+            let no = g.c.dbs[d].table(g.a.text(s.table))
+            if no < 0 { fail logic_err("no such table: ${g.db_name(db)}.${g.a.text(s.table)}") }
+            let t = TabRef { db, no: no.to_u32() }
+            g.hit(t, s.table_at)
+            for i in 0..g.a.len(s.cols) { g.self_names(g.a.item(s.cols, i).e, t, NF_INDEX)? }
+            g.self_names(s.where_, t, NF_PARTIAL)?
+        },
+        .CreateView(s) => { g.fix_db(s.sel, db); g.resolve_select(s.sel)? },
+        .CreateTrigger(s) => g.trigger_names(s, db)?,
+        _ => (),
+    }
+}
+/// The names in an expression about a table: as text of the schema, but what is found counts.
+fn Gen.self_names(mut g: Gen, e: u32, t: TabRef, flags: u32) needs { Sys } fails { SqlErr } {
+    if e == 0 { return }
+    let src = g.a.add_src()
+    let name = g.a.str(g.table(t).name.clone())
+    g.a.srcs[src.to_u64()].items.push(SrcItem { name, cur: SELF_CUR, tab: t })
+    let _ = g.push_nc(src, 0, flags | NF_DDL, 0)
+    g.resolve(e)?
+    g.pop_nc()
+}
+fn Gen.trigger_names(mut g: Gen, s: CreateTrigger, db: u32) needs { Sys } fails { SqlErr } {
+    let tname = g.a.text(s.table)
+    let r = TabRef {}
+    if db != 1 { let k = g.c.dbs[db.to_u64()].table(tname); if k < 0 { fail logic_err("no such table: ${g.db_name(db)}.$tname") }; r = TabRef { db, no: k.to_u32() } }
+    else { r = g.locate(tname, g.opt(s.table_db), false)? }
+    g.hit(r, s.table_at)
+    g.hit_list(r, s.cols)
+    let of = r
+    if g.table_kind(r) == 'v' { let v = g.columns_of(r)?; v.kind = 'v'; of = g.add_eph(move v) }
+    g.trig = TrigCtx { on: true, tab: of, event: s.event, db }
+    g.fix_expr(s.when_, db)
+    let _ = g.push_nc(0, 0, 0, 0)
+    g.resolve(s.when_)?
+    g.pop_nc()
+    for st in s.steps {
+        match st {
+            .Select(q) => { g.fix_db(q, db); g.resolve_select(q)? },
+            .Insert(q) => {
+                let w = g.with_scope(q.with_)
+                let t = g.step_table(g.a.text(q.name), g.opt(q.db))?
+                g.hit(t, q.at)
+                g.hit_list(t, q.cols)
+                if q.sel != 0 { g.fix_db(q.sel, db); g.resolve_select(q.sel)? }
+                for u in q.upserts {
+                    let src = g.a.add_src()
+                    g.a.srcs[src.to_u64()].items.push(SrcItem { name: q.name, tab: t, cur: 0 })
+                    let k = g.push_nc(src, 0, NF_UPSERT, 0)
+                    g.ncs[k].upsert_src = src
+                    for i in 0..g.a.len(u.target) { g.resolve(g.a.item(u.target, i).e)? }
+                    g.resolve(u.target_where)?
+                    g.set_names(t, u.set)?
+                    g.resolve(u.where_)?
+                    g.pop_nc()
+                }
+                g.withs.truncate(w)
+            },
+            .Update(q) => {
+                let w = g.with_scope(q.with_)
+                let t = g.step_source(q.src)?
+                if q.from != 0 {
+                    g.fix_src(q.from, db)
+                    for it in g.a.srcs[q.from.to_u64()].items.clone() { g.a.srcs[q.src.to_u64()].items.push(it) }
+                    for i in 1..g.a.srcs[q.src.to_u64()].items.len() { g.resolve_source(0, q.src, i)? }
+                }
+                let _ = g.push_nc(q.src, 0, 0, 0)
+                for i in 0..g.a.srcs[q.src.to_u64()].items.len() { g.resolve(g.a.srcs[q.src.to_u64()].items[i].on)? }
+                g.set_names(t, q.set)?
+                g.fix_expr(q.where_, db)
+                g.resolve(q.where_)?
+                g.pop_nc()
+                g.withs.truncate(w)
+            },
+            .Delete(q) => {
+                let w = g.with_scope(q.with_)
+                let _ = g.step_source(q.src)?
+                let _ = g.push_nc(q.src, 0, 0, 0)
+                g.fix_expr(q.where_, db)
+                g.resolve(q.where_)?
+                g.pop_nc()
+                g.withs.truncate(w)
+            },
+            _ => (),
+        }
+    }
+}
+fn Gen.with_scope(mut g: Gen, w: u32) -> u64 { let n = g.withs.len(); if w != 0 { g.withs.push(w) }; n }
+fn Gen.step_source(mut g: Gen, src: u32) -> TabRef needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[src.to_u64()].items[0]
+    let t = g.step_table(g.a.text(it.name), g.opt(it.db))?
+    g.hit(t, it.at)
+    if g.table_kind(t) == 'v' { g.use_view(src, 0, t)? } else { g.a.srcs[src.to_u64()].items[0].tab = t }
+    g.a.srcs[src.to_u64()].items[0].cur = g.cursor()
+    g.a.srcs[src.to_u64()].items[0].tab
+}
+fn Gen.set_names(mut g: Gen, t: TabRef, set: u32) needs { Sys } fails { SqlErr } {
+    for i in 0..g.a.len(set) {
+        let it = g.a.item(set, i)
+        let c = g.find_col(t, g.a.text(it.name))
+        if c < 0 { if !is_rowid_name(g.a.text(it.name)) { fail logic_err("no such column: ${g.a.text(it.name)}") } }
+        else { g.found(t, c, it.at, -1) }
+        g.fix_expr(it.e, g.trig.db)
+        g.resolve(it.e)?
+    }
+}
+
+/// Everything in the schema has to be understood. `when`: " after rename" and the like.
+fn Conn.test_schema(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr } {
+    if c.flag(CF_LEGACY_ALTER) { return }
+    for i in [d, 1u64] {
+        if i == 1 && d == 1 && i != d { continue }
+        c.load(i)?
+        for (_, row) in c.schema_rows(i)? {
+            if row[4] is .Null { continue }
+            let sql = row[4].to_text()
+            let kind = row[0].to_text()
+            if lower_name(sql).starts_with("create virtual") { continue }
+            let r = try c.find_names(i, kind, sql, move Ren {})
+            if c.bad.len() == 2 && c.bad[0] == row[1].to_text() { r = .Err(logic_err(c.bad[1].clone())) }
+            if move r is .Err(e) { if e.code != ERROR { fail e }; fail logic_err("error in $kind ${row[1].to_text()}$when: ${e.msg}") }
+        }
+        if d == 1 { break }
+    }
+}
+fn Conn.alter_step(mut c: Conn, k: Native) needs { Sys } fails { SqlErr } {
+    let d = k.db.to_u64()
+    let bt = c.dbs[d].bt
+    let no = c.dbs[d].table(k.a)
+    if no < 0 { fail plain_err(CORRUPT) }
+    let t = c.dbs[d].tabs[no.to_u64()].clone()
+    if k.n == 1 || k.n == 2 { c.rename(d, k, t, no.to_u32())?; return }
+    if k.n == 4 { c.test_schema(d, "")? }
+    let some = c.bts[bt].count(t.root)? > 0
+    if some { for m in k.list { fail logic_err(m.clone()) } }
+    let z: [u8] = t.sql
+    let p = Parser.on(t.sql, Ast {})?
+    p.schema = true
+    let .CreateTable(s) = p.statement()? else { fail plain_err(CORRUPT) }
+    let sql: str = ""
+    let col = t.find(k.b)
+    match k.n {
+        3 => sql = "${lossy(z[0..s.end_cols.to_u64()])}, ${k.d}${lossy(z[s.end_cols.to_u64()..z.len()])}",
+        4 => {
+            let q = col.to_u64()
+            let from = s.cols[q].at.to_u64()
+            let to: u64 = 0
+            if q + 1 < s.cols.len() { to = s.cols[q + 1].at.to_u64() }
+            else { while from > 0 && z[from] != ',' { from -= 1 }; to = s.end_cols.to_u64() }
+            sql = "${lossy(z[0..from])}${lossy(z[to..z.len()])}"
+        },
+        5 => {
+            let from: i64 = -1
+            let to: u64 = 0
+            let table = false
+            for x in s.cons {
+                if x.name == 0 || !eq_name(p.a.text(x.name), k.b) || from >= 0 { continue }
+                if x.kind != 'c' { fail logic_err("constraint may not be dropped: ${k.b}") }
+                from = x.from.to_i64()
+                to = x.end.to_u64()
+                table = x.col < 0
+            }
+            for x in s.cols { if from < 0 && x.nn_name != 0 && eq_name(p.a.text(x.nn_name), k.b) { from = x.nn_at.to_i64(); to = x.nn_end.to_u64() } }
+            if from < 0 { fail logic_err("no such constraint: ${k.b}") }
+            sql = cut_text(t.sql, from.to_u64(), to, table)
+        },
+        6 | 7 => {
+            let x = s.cols[col.to_u64()]
+            sql = t.sql.clone()
+            let end = x.end.to_u64()
+            if x.nn_at >= 0 {
+                let was = sql.len()
+                sql = cut_text(t.sql, x.nn_at.to_u64(), x.nn_end.to_u64(), false)
+                end -= std.num.min(end, was - sql.len())
+            } else if k.n == 7 { return }
+            if k.n == 6 {
+                let w: [u8] = sql
+                while end > 0 && is_space(w[end - 1]) { end -= 1 }
+                sql = "${lossy(w[0..end])} ${k.d}${lossy(w[end..w.len()])}"
+                // a violation of what is asked for now
+                if some && c.query("SELECT 1 FROM ${quote_id(c.dbs[d].name)}.${quote_id(t.name)} WHERE ${quote_id(k.b)} IS NULL LIMIT 1")?.len() > 0 { fail SqlErr { code: CONSTRAINT, msg: "constraint failed" } }
+            }
+        },
+        _ => {
+            for x in s.cons { if k.b != "" && x.name != 0 && eq_name(p.a.text(x.name), k.b) { fail logic_err("constraint ${k.b} already exists") } }
+            for x in s.cols { if k.b != "" && x.nn_name != 0 && eq_name(p.a.text(x.nn_name), k.b) { fail logic_err("constraint ${k.b} already exists") } }
+            // before the parenthesis that closes the list
+            let end = s.end_cols.to_u64()
+            for x in s.cons { if x.col < 0 && x.end.to_u64() > end { end = x.end.to_u64() } }
+            sql = "${lossy(z[0..end])}, ${k.d}${lossy(z[end..z.len()])}"
+        },
+    }
+    if k.n == 4 && t.cols[col.to_u64()].gen != 1 { c.drop_values(d, t, col)? }
+    for (id, row) in c.schema_rows(d)? {
+        if row[0].to_text() != "table" || !eq_name(row[1].to_text(), t.name) { continue }
+        let r = row.clone()
+        r[4] = text_val(sql)
+        c.put_row(d, 1, id, r)?
+    }
+    c.dbs[d].loaded = false
+    if k.n == 4 { c.retest(d, " after drop column")?; return }
+    c.load(d)?
+    if k.n == 3 || k.n == 8 {
+        let n = c.dbs[d].table(t.name).to_u32()
+        let rf = TabRef { db: d.to_u32(), no: n }
+        let r = try c.find_names(d, "table", sql, Ren { strict: k.n == 8 })
+        if move r is .Err(e) { if k.n == 8 || e.code != ERROR { fail e }; fail logic_err("error in table ${t.name} after add column: ${e.msg}") }
+        if (some || k.n == 3) && (k.m != 0 || k.n == 8) {
+            let max: i64 = 1000000
+            let out: Vec<Vec<Val>> = []
+            c.check_rows(rf, true, mut max, mut out)?
+            for m in out {
+                let w = m[0].to_text()
+                if w.starts_with("CHECK") { if k.n == 8 { fail SqlErr { code: CONSTRAINT, msg: "constraint failed" } }; fail logic_err("CHECK constraint failed") }
+                if k.n == 3 && w.starts_with("non-") && w.contains(" value in ") { fail logic_err("type mismatch on DEFAULT") }
+                if k.n == 3 && w.starts_with("NULL") { fail logic_err("NOT NULL constraint failed") }
+            }
+        }
+    }
+}
+/// Takes a constraint out, with the comma before it if it is one of the table.
+fn cut_text(sql: str, from: u64, to: u64, table: bool) -> str {
+    let z: [u8] = sql
+    let a = from
+    let b = to
+    if table { while a > 0 && is_space(z[a - 1]) { a -= 1 }; if a > 0 && z[a - 1] == ',' { a -= 1 } else { a = from } }
+    else {
+        while b < z.len() && is_space(z[b]) { b += 1 }
+        if b < z.len() && (z[b] == ',' || z[b] == ')') { while a > 0 && is_space(z[a - 1]) { a -= 1 }; b = to }
+    }
+    "${lossy(z[0..a])}${lossy(z[b..z.len()])}"
+}
+/// Rewrites the rows without the values of a column.
+fn Conn.drop_values(mut c: Conn, d: u64, t: Table, col: i32) needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let at = t.stored(col).to_u64()
+    let cur = Cursor { root: t.root }
+    if t.without_rowid { let x = t.indexes[t.pk_index().to_u64()].clone(); at = x.place(col).to_u64(); cur.index = true; cur.info = c.key_info(x); cur.info.n = x.n_key }
+    let more = c.bts[i].first(mut cur)?
+    let rec: Vec<u8> = []
+    while more {
+        rec.clear()
+        c.bts[i].data(mut cur, mut rec)?
+        let row = unpack(rec.view_of(), c.dbs[d].enc)
+        let id: i64 = 0
+        if !t.without_rowid { id = c.bts[i].rowid(mut cur)? }
+        let key: Vec<Val> = if t.without_rowid { row[0..cur.info.n].to_vec() } else { [] }
+        if at < row.len() {
+            let kept: Vec<Val> = []
+            for j in 0..row.len() { if j != at { kept.push(row[j].clone()) } }
+            let out: Vec<u8> = []
+            push_record(mut out, kept.view_of(), [], c.dbs[d].enc, true)
+            c.bts[i].insert(mut cur, 0, id, out.view_of())?
+            let _ = if t.without_rowid { c.bts[i].seek_key(mut cur, key.view_of(), 0)? } else { c.bts[i].seek_row(mut cur, id)? }
+        }
+        more = c.bts[i].next(mut cur)?
+    }
+}
+fn Conn.rename(mut c: Conn, d: u64, k: Native, t: Table, no: u32) needs { Sys } fails { SqlErr } {
+    c.test_schema(d, "")?
+    let legacy = c.flag(CF_LEGACY_ALTER)
+    let me = TabRef { db: d.to_u32(), no }
+    let col: i32 = if k.n == 1 { -2 } else { t.find(k.b) }
+    let quoted = k.n == 1 || k.d == "q"
+    for i in [d, 1u64] {
+        if c.bts[c.dbs[i].bt].n_pages == 0 { continue }
+        for (id, row) in c.schema_rows(i)? {
+            let r = row.clone()
+            let kind = row[0].to_text()
+            if row[4] is .Null { }
+            else if lower_name(row[4].to_text()).starts_with("create virtual") {
+                if i == d && k.n == 1 && eq_name(row[1].to_text(), t.name) {
+                    let sql = row[4].to_text()
+                    let p = Parser.on(sql, Ast {})?
+                    p.schema = true
+                    if p.statement()? is .CreateVirtual(v) { r[4] = text_val(replace_names(sql, [v.at], k.c, true)) }
+                }
+            } else {
+                let sql = row[4].to_text()
+                let f = try c.find_names(i, kind, sql, move Ren { on: true, tab: me, col })
+                let hits: Vec<i32> = []
+                match move f { .Ok(l) => hits = move l, .Err(e) => { if !legacy { fail logic_err("error in $kind ${row[1].to_text()}: ${e.msg}") } } }
+                if hits.len() > 0 { r[4] = text_val(replace_names(sql, hits, k.c, quoted)) }
+            }
+            if k.n == 1 && i == d && eq_name(row[2].to_text(), t.name) {
+                r[2] = text_val(k.c)
+                if kind == "table" && eq_name(row[1].to_text(), t.name) { r[1] = text_val(k.c) }
+                else if kind == "index" && row[4] is .Null { r[1] = text_val("sqlite_autoindex_${k.c}_${auto_no(row[1].to_text())}") }
+            } else if k.n == 1 && kind == "trigger" && i == 1 && d != 1 && eq_name(row[2].to_text(), t.name) {
+                for x in c.dbs[1].trigs { if eq_name(x.name, row[1].to_text()) && x.db.to_u64() == d { r[2] = text_val(k.c) } }
+            }
+            c.put_row(i, 1, id, r)?
+        }
+        if d == 1 { break }
+    }
+    if k.n == 1 {
+        let s = c.dbs[d].table("sqlite_sequence")
+        if s >= 0 { let root = c.dbs[d].tabs[s.to_u64()].root; for (id, row) in c.table_rows(d, root)? { if row.len() > 0 && row[0].to_text() == t.name { let r = row.clone(); r[0] = text_val(k.c); c.put_row(d, root, id, r)? } } }
+        if t.kind == 'x' { c.vt_rename(me, k.c)? }
+    }
+    c.dbs[d].loaded = false
+    c.dbs[1].loaded = false
+    c.retest(d, " after rename")?
+}
+/// Reads the changed schema again. What is wrong in it is told by `test_schema`, in the order of the objects.
+fn Conn.retest(mut c: Conn, d: u64, when: str) needs { Sys } fails { SqlErr } {
+    c.tolerant = true
+    c.bad = []
+    let r = try c.load(d)
+    if r is .Ok(_) { r = try c.load(1) }
+    if r is .Ok(_) { r = try c.test_schema(d, when) }
+    c.tolerant = false
+    let bad = c.bad.len() == 2
+    c.bad = []
+    if bad && r is .Ok(_) { fail plain_err(CORRUPT) }
+    r?
+}

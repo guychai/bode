@@ -67,6 +67,8 @@ node tools/jitfuzz.mjs --count 300                        # random programs with
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.
+- 16 tests of TLS and signatures skip themselves unless a program `openssl-cli` lies beside the binary, in Node too.
+  After changes there, run them with a copy of bode in a folder with a link of that name to the system's `openssl`.
 - A change in the engine (`src/`, except `node_*.blood`) needs all of test262 and Node's tests before it is
   pushed. A change in one module needs its own tests and those of what depends on it.
 - A change of the JIT also needs `jitfuzz` and `packagetest`: they find what the suites do not. `tools/jitbisect.mjs`

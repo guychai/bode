@@ -1,528 +1,579 @@
-/// Natives of node:sqlite and Web Storage: a thin layer over bsqlite, Blood's own SQLite.
+/// Natives of node:sqlite and Web Storage: between JavaScript and the SQL engine in sql/.
 ///
-/// The library goes through bsqlite's handle interface (`c_bs_*`), not through `Database`: only the
-/// former reports extended result codes, names of parameters and the rest of a script. JavaScript
-/// never sees the handles, only places in the lists below.
-///
-/// Natives that can fail in the engine return a negative number; sqliteError() tells more.
+/// JavaScript names connections and statements by their numbers. What fails in the engine gives a
+/// negative number, and sqliteError() tells more. Functions, aggregates, modules and the authorizer of the
+/// program are called through one function, `host`, which comes with every call that may need it:
+/// host(kind, id, handle, values). The engine never runs JavaScript itself: it stops with a question
+/// (ST_HOST), and goes on when the answer is there. So a callback may use the same connection.
 namespace bode
 
-/// The column names of a statement as they were when it last ran, and the keys made of them.
+/// The keys of the rows of a statement.
 priv struct SqNames {
-    text: Vec<u8> = []
-    ends: Vec<u64> = []
     keys: Vec<PropKey> = []
     /// All keys differ and none is an index: properties can be added without looking.
     plain: bool = false
+    ready: bool = false
 }
+priv struct SqConn { live: bool = false, c: bode.sql.Conn = bode.sql.Conn {}, names: Vec<SqNames> = [] }
 
 pub struct SqliteState {
-    /// Engine handles of connections and statements; 0 marks a free place.
-    dbs: Vec<u64> = []
-    stmts: Vec<u64> = []
-    names: Vec<SqNames> = []
-    /// The binding buffer and the row buffers, kept for the next call.
-    binds: Vec<u8> = []
-    tags: Vec<u8> = []
-    vals: Vec<u64> = []
-    bytes: Vec<u8> = []
+    dbs: Vec<SqConn> = []
+    /// The last error of the engine.
+    code: i32 = 0
+    text: str = ""
     /// Proxies that say not to be any: storage objects. They live as long as the program.
     opaque: Vec<u32> = []
 }
-
-/// Rows asked for at once, and room for their text and blobs.
-const SQ_ROWS: u32 = 32
-const SQ_BYTES: u64 = 16384
 
 /// How rows are returned.
 const SQ_BIGINTS: i64 = 1
 const SQ_ARRAYS: i64 = 2
 
-const SQ_NO_HANDLE: i32 = -21
-const SQ_KIND_INT: u8 = 1
-const SQ_KIND_REAL: u8 = 2
-const SQ_KIND_TEXT: u8 = 3
-const SQ_KIND_BLOB: u8 = 4
-
-priv fn sq_keep(mut list: Vec<u64>, h: u64) -> i64 {
-    for i in 0..list.len() { if list[i] == 0 { list[i] = h; return i.to_i64() } }
-    list.push(h)
-    (list.len() - 1).to_i64()
+priv fn Vm.sq_failed(mut vm: Vm, e: bode.sql.SqlErr) -> Value {
+    vm.node.sqlite.code = e.code
+    vm.node.sqlite.text = e.msg.clone()
+    .Num(-1.0)
 }
 
-priv fn sq_handle(list: Vec<u64>, i: i64) -> u64 {
-    if i < 0 || i.to_u64() >= list.len() { return 0 }
-    list[i.to_u64()]
-}
-
-priv fn sq_header(mut out: Vec<u8>, index: u64, kind: u8, len: u64) {
-    out.push((index & 0xFF).to_u8())
-    out.push(((index >> 8) & 0xFF).to_u8())
-    out.push(kind)
-    out.push(0)
-    for i in 0..4u64 { out.push(((len >> (i * 8)) & 0xFF).to_u8()) }
-}
-
-priv fn sq_word(mut out: Vec<u8>, w: u64) {
-    for i in 0..8u64 { out.push(((w >> (i * 8)) & 0xFF).to_u8()) }
-}
-
-/// [read-only, number of columns] of a statement.
-priv fn sq_info(st: u64) -> (bool, u32) {
-    let ro: u32 = 0
-    let busy: u32 = 0
-    let cols: u32 = 0
-    let params: u32 = 0
-    let _ = bsqlite.c_bs_stmt_info(st, mut ro, mut busy, mut cols, mut params)
-    (ro != 0, cols)
-}
-
-/// Packs the values of an array for the engine: element i is parameter i + 1. Numbers are REAL, as
-/// in Node; `undefined` leaves a parameter as it was.
-priv fn Vm.sq_pack(mut vm: Vm, params: Value) {
-    let out = std.mem.replace(mut vm.node.sqlite.binds, [])
-    out.clear()
-    if params is .Obj(o) {
-        for i in 0..vm.array_len(o).to_u64() {
-            let v = vm.dense_get(o, i)
-            match v {
-                .Null => sq_header(mut out, i + 1, 5, 0),
-                .Num(n) => {
-                    if std.f64.is_nan(n) { sq_header(mut out, i + 1, 5, 0) }
-                    else { sq_header(mut out, i + 1, SQ_KIND_REAL, 8); sq_word(mut out, n.to_bits()) }
-                },
-                .BigInt(b) => { sq_header(mut out, i + 1, SQ_KIND_INT, 8); sq_word(mut out, vm.bigints.vals[b.to_u64()].v.to_i64_wrapping().to_u64()) },
-                .Str(s) => {
-                    let ascii = true
-                    for c in vm.chars(s) { if c >= 128 { ascii = false; break } }
-                    if ascii {
-                        sq_header(mut out, i + 1, SQ_KIND_TEXT, vm.str_len(s))
-                        for c in vm.chars(s) { out.push(c.to_u8()) }
-                    } else {
-                        let t: [u8] = vm.str_to_utf8(s)
-                        sq_header(mut out, i + 1, SQ_KIND_TEXT, t.len())
-                        for c in t { out.push(c) }
-                    }
-                },
-                .Obj(_) => {
-                    if vm.view_span(v) is .Some((slot, off, len)) {
-                        sq_header(mut out, i + 1, SQ_KIND_BLOB, len)
-                        for i in off..off + len { out.push(vm.bufs.data[slot.to_u64()][i]) }
-                    }
-                },
-                _ => (),
-            }
-        }
-    }
-    vm.node.sqlite.binds = move out
-}
+// ---------------------------------------------------------------- values
 
 /// A text of the database as a string.
-priv fn Vm.sq_text(mut vm: Vm, b: [u8]) -> Value {
+priv fn Vm.sq_text(mut vm: Vm, b: [u8]) -> Value { vm.new_str(sq_units(b)) }
+priv fn sq_units(b: [u8]) -> Vec<u16> {
     let units: Vec<u16> = Vec.with_capacity(b.len())
     for c in b {
-        if c >= 128 { return vm.new_str(decode_utf8(b)) }
+        if c >= 128 { return decode_utf8(b) }
         units.push(c.to_u16())
     }
-    vm.new_str(move units)
+    units
 }
-
-priv fn Vm.sq_cell(mut vm: Vm, tag: u8, val: u64, bytes: [u8], bigints: bool) -> Value {
-    if tag == SQ_KIND_INT {
-        let i = val.cast_signed()
-        // too big for a number: a BigInt although none was asked for, and the caller makes the error
-        if bigints || i > 9007199254740991 || i < -9007199254740991 { return vm.bigint_value(std.bigint.BigInt.from_i64(i)) }
-        return .Num(i.to_f64())
-    }
-    if tag == SQ_KIND_REAL { return .Num(std.f64.from_bits(val)) }
-    if tag != SQ_KIND_TEXT && tag != SQ_KIND_BLOB { return .Null }
-    let at = val >> 32
-    let part = bytes[at..at + (val & 0xFFFFFFFF)]
-    if tag == SQ_KIND_TEXT { return vm.sq_text(part) }
-    let own: Vec<u8> = part.to_vec()
+/// JavaScript has no strings of this many bytes, so the text is not made at all.
+priv fn Vm.sq_fits(mut vm: Vm, len: u64) fails { Throw } {
+    if len > MAX_STRING { fail vm.throw_module_error("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters") }
+}
+priv fn sq_length(v: bode.sql.Val) -> u64 { match v { .Text(b) | .Json(b) => b.len(), _ => 0 } }
+priv fn Vm.sq_bytes(mut vm: Vm, move own: Vec<u8>) -> Value {
+    let len = own.len()
     let ab = vm.buffer_from(move own)
     vm.handles.push(ab)
-    let len = part.len()
     let .Obj(b) = ab else { return .Null }
     let p = vm.proto_of(I_TA_PROTOS + TA_UINT8.to_u64())
     let v = Value.Obj(vm.alloc(Kind.TypedArray { buffer: b, kind: TA_UINT8, offset: 0, len, tracks: false }, p, CLASS_OBJECT))
-    let _ = vm.handles.pop() ?? .Undef
+    vm.sq_drop()
     v
 }
-
-/// Makes the keys of a statement's rows, if its columns are not those of the last time (another
-/// connection may have changed the schema). Names that repeat are kept; the last one wins in objects.
-priv fn Vm.sq_names(mut vm: Vm, i: u64, st: u64, cols: u32) {
-    while vm.node.sqlite.names.len() <= i { vm.node.sqlite.names.push(SqNames {}) }
-    let buf = std.mem.replace(mut vm.node.sqlite.bytes, [])
-    if buf.len() < SQ_BYTES { buf = Vec.filled(SQ_BYTES, 0) }
-    let same = vm.node.sqlite.names[i].ends.len() == cols.to_u64()
-    let text: Vec<u8> = []
-    let ends: Vec<u64> = []
-    let from: u64 = 0
-    for c in 0..cols {
-        let need: u64 = 0
-        let _ = bsqlite.c_bs_column_name(st, c, mut buf, mut need)
-        if need > buf.len() {
-            buf = Vec.filled(need, 0)
-            let _ = bsqlite.c_bs_column_name(st, c, mut buf, mut need)
-        }
-        if same {
-            let end = vm.node.sqlite.names[i].ends[c.to_u64()]
-            if end - from == need {
-                let equal = true
-                for j in 0..need { if vm.node.sqlite.names[i].text[from + j] != buf[j] { equal = false; break } }
-                if equal { from = end; continue }
-            }
-            // start again with what was the same so far
-            same = false
-            for j in 0..from { text.push(vm.node.sqlite.names[i].text[j]) }
-            for j in 0..c.to_u64() { ends.push(vm.node.sqlite.names[i].ends[j]) }
-        }
-        for j in 0..need { text.push(buf[j]) }
-        ends.push(text.len())
-    }
-    vm.node.sqlite.bytes = move buf
-    if same { return }
-    let keys: Vec<PropKey> = []
-    let plain = true
-    let at: u64 = 0
-    for e in ends {
-        let a = vm.intern(decode_utf8(text.view_of()[at..e]))
-        let k = vm.key_of_atom(a)
-        if !(k is .Atom) || keys.contains(k) { plain = false }
-        keys.push(k)
-        at = e
-    }
-    vm.node.sqlite.names[i] = SqNames { text, ends, keys, plain }
-}
-
-/// Makes a row of the cells from `at` on; `i` is the place of the statement.
-priv fn Vm.sq_row(mut vm: Vm, i: u64, cols: u64, at: u64, tags: Vec<u8>, vals: Vec<u64>, bytes: Vec<u8>, how: i64) -> Value {
-    let big = (how & SQ_BIGINTS) != 0
-    let as_array = (how & SQ_ARRAYS) != 0
-    let o = if as_array { vm.new_array([]) } else { vm.new_plain(.Null) }
-    vm.handles.push(.Obj(o))
-    let plain = !as_array && vm.node.sqlite.names[i].plain
-    for j in 0..cols {
-        let v = vm.sq_cell(tags[at + j], vals[at + j], bytes.view_of(), big)
-        if !big && v is .BigInt { vm.node_drop_handle(); return v }
-        if as_array { vm.array_push(o, v); continue }
-        let key = vm.node.sqlite.names[i].keys[j]
-        if plain { vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_DEFAULT }) } else { vm.put(o, key, v, F_DEFAULT) }
-    }
-    vm.node_drop_handle()
-    .Obj(o)
-}
-
-priv fn Vm.node_drop_handle(mut vm: Vm) { vm.handles.truncate(vm.handles.len() - 1) }
-
-/// Runs a statement up to the next row, or to its end if `all`, and adds what it yields to the array
-/// `rows`. `flags` 1 resets it first and binds what was packed. Returns the engine's status;
-/// `misfit` is the integer that did not fit into a number.
-priv fn Vm.sq_step(mut vm: Vm, i: u64, st: u64, flags: u32, how: i64, all: bool, rows: u32, mut misfit: Value) -> i32 needs { Io } {
-    let (_, cols) = sq_info(st)
-    let w = cols.to_u64()
-    let tags = std.mem.replace(mut vm.node.sqlite.tags, [])
-    let vals = std.mem.replace(mut vm.node.sqlite.vals, [])
-    let bytes = std.mem.replace(mut vm.node.sqlite.bytes, [])
-    let binds = std.mem.replace(mut vm.node.sqlite.binds, [])
-    let batch = if all { SQ_ROWS } else { 1u32 }
-    let room = w * batch.to_u64()
-    if tags.len() < room { tags = Vec.filled(room, 0); vals = Vec.filled(room, 0) }
-    if bytes.len() < SQ_BYTES { bytes = Vec.filled(SQ_BYTES, 0) }
-    let first = flags
-    let status: i32 = 0
-    let nothing: [u8; 0] = []
-    let named = false
-    while true {
-        let applied: u32 = 0
-        let out: u64 = 0
-        let shape = if w == 0 || w > 0xFFFF { 0u32 } else { cols | (batch << 16) }
-        // step (2), after a reset (1) the first time
-        status = if first != 0 { bsqlite.c_bs_bind_and_step_batch(st, first | 2, binds.view_of(), shape, mut tags, mut vals, mut bytes, mut applied, mut out) }
-            else { bsqlite.c_bs_bind_and_step_batch(st, 2, nothing, shape, mut tags, mut vals, mut bytes, mut applied, mut out) }
-        first = 0
-        if status != bsqlite.ABI_ROW { break }
-        let n = out & 0xFFFF
-        if !named {
-            // the step may have compiled the statement again, for a schema that has changed
-            let (_, now) = sq_info(st)
-            if now != cols {
-                cols = now
-                w = cols.to_u64()
-                n = 0
-                if tags.len() < w * batch.to_u64() { tags = Vec.filled(w * batch.to_u64(), 0); vals = Vec.filled(w * batch.to_u64(), 0) }
-            }
-            if (how & SQ_ARRAYS) == 0 {
-                vm.node.sqlite.bytes = []
-                vm.sq_names(i, st, cols)
-            }
-            named = true
-        }
-        if n == 0 {
-            // not packed: more bytes than there was room for, or a kind of row without batches
-            let need: u64 = 0
-            let at: u64 = 0
-            for c in 0..cols {
-                let j = c.to_u64()
-                let kind: u32 = 0
-                let _ = bsqlite.c_bs_column_fetch(st, c, 0, mut kind, mut bytes[at..bytes.len()], mut need)
-                if at + need > bytes.len() {
-                    let more: Vec<u8> = Vec.filled((at + need) * 2, 0)
-                    for i in 0..at { more[i] = bytes[i] }
-                    bytes = move more
-                    let _ = bsqlite.c_bs_column_fetch(st, c, 0, mut kind, mut bytes[at..bytes.len()], mut need)
-                }
-                tags[j] = kind.to_u8()
-                if kind == 1 { let i: i64 = 0; let _ = bsqlite.c_bs_column_int64(st, c, mut i); vals[j] = i.cast_unsigned() }
-                else if kind == 2 { let f: f64 = 0.0; let _ = bsqlite.c_bs_column_double(st, c, mut f); vals[j] = f.to_bits() }
-                else if kind == 3 || kind == 4 { vals[j] = (at << 32) | need; at += need }
-            }
-            n = 1
-        }
-        let bad = false
-        for r in 0..n {
-            let v = vm.sq_row(i, w, r * w, tags, vals, bytes, how)
-            if !(v is .Obj) { misfit = v; bad = true; break }
-            vm.array_push(rows, v)
-        }
-        if bad || !all { break }
-    }
-    vm.node.sqlite.tags = move tags
-    vm.node.sqlite.vals = move vals
-    vm.node.sqlite.bytes = move bytes
-    vm.node.sqlite.binds = move binds
-    status
-}
-
-priv fn Vm.sq_run(mut vm: Vm, i: u64, st: u64, how: i64, all: bool, flags: u32) -> Value needs { Io } {
-    let rows = vm.new_array([])
-    vm.handles.push(.Obj(rows))
-    let misfit = Value.Undef
-    let status = vm.sq_step(i, st, flags, how, all, rows, mut misfit)
-    vm.node_drop_handle()
-    if misfit is .BigInt { return misfit }
-    if status < 0 { return .Num(status.to_f64()) }
-    if status == 0 { return .Num(-2.0) }
-    if all { return .Obj(rows) }
-    if status == bsqlite.ABI_DONE { return .Undef }
-    vm.dense_get(rows, 0)
-}
-
-/// An integer as a number if it fits, or as a BigInt.
+priv fn Vm.sq_drop(mut vm: Vm) { vm.handles.truncate(vm.handles.len() - 1) }
+/// An integer as a number if it fits, or as a BigInt: although none was asked for, and the caller makes the error.
 priv fn Vm.sq_int(mut vm: Vm, i: i64, big: bool) -> Value {
     if big || i > 9007199254740991 || i < -9007199254740991 { return vm.bigint_value(std.bigint.BigInt.from_i64(i)) }
     .Num(i.to_f64())
 }
+priv fn Vm.sq_value(mut vm: Vm, v: bode.sql.Val, big: bool) -> Value {
+    match v {
+        .Null => .Null,
+        .Int(i) => vm.sq_int(i, big),
+        .Real(f) => .Num(f),
+        .Text(b) | .Json(b) => vm.sq_text(b.view_of()),
+        .Blob(b) => vm.sq_bytes(b.clone()),
+    }
+}
+/// A value of JavaScript for the engine: numbers are REAL, as in Node.
+priv fn Vm.sq_from(vm: Vm, v: Value) -> bode.sql.Val {
+    match v {
+        .Num(n) => if std.f64.is_nan(n) { .Null } else { .Real(n) },
+        .Bool(b) => .Int(if b { 1 } else { 0 }),
+        .BigInt(b) => .Int(vm.bigints.vals[b.to_u64()].v.to_i64_wrapping()),
+        .Str(s) => {
+            let out: Vec<u8> = Vec.with_capacity(vm.str_len(s))
+            for c in vm.chars(s) { if c >= 128 { out = std.bytes.of_str(vm.str_to_utf8(s)); break }; out.push(c.to_u8()) }
+            .Text(move out)
+        },
+        .Obj(_) => if vm.view_span(v) is .Some((slot, off, len)) { .Blob(vm.bufs.data[slot.to_u64()].slice(off, off + len)) } else { .Null },
+        _ => .Null,
+    }
+}
+
+// ---------------------------------------------------------------- questions of the engine
+
+/// Calls the program's side: host(kind, id, handle, values). The lowest bit of `id` says that integers are BigInts.
+priv fn Vm.sq_call(mut vm: Vm, host: Value, kind: u8, id: u32, handle: i64, args: Vec<bode.sql.Val>) -> Value needs { Io } fails { Throw } {
+    for a in args { vm.sq_fits(sq_length(a))? }
+    let mark = vm.handles.len()
+    let list = vm.new_array([])
+    vm.handles.push(.Obj(list))
+    for a in args { let v = vm.sq_value(a, (id & 1) != 0); vm.array_push(list, v) }
+    let r = try vm.call(host, .Undef, [.Num(kind.to_f64()), .Num((id >> 1).to_f64()), .Num(handle.to_f64()), .Obj(list)])
+    vm.handles.truncate(mark)
+    r?
+}
+/// Lets the program answer what statement `s` asks. If it throws, the statement fails and the exception goes on.
+priv fn Vm.sq_answer(mut vm: Vm, d: u64, s: u64, host: Value) needs { Io } fails { Throw } {
+    let kind = vm.node.sqlite.dbs[d].c.stmts[s].ask.kind
+    let id = vm.node.sqlite.dbs[d].c.stmts[s].ask.id
+    let handle = vm.node.sqlite.dbs[d].c.stmts[s].ask.handle
+    let args = vm.node.sqlite.dbs[d].c.stmts[s].ask.args.clone()
+    let r = try vm.sq_call(host, kind, id, handle, args)
+    match r {
+        .Ok(v) => {
+            let a: bode.sql.Val = match kind {
+                's' | 'i' | 'q' | 'p' => .Int(sq_whole(v)),
+                'n' => .Int(if v is .Bool(true) { 1 } else { 0 }),
+                'r' => { let n = sq_whole(v); vm.node.sqlite.dbs[d].c.stmts[s].ask.handle = n >> 1; .Int(n & 1) },
+                _ => vm.sq_from(v),
+            }
+            vm.node.sqlite.dbs[d].c.stmts[s].answer = .Some(move a)
+        },
+        .Err(t) => {
+            let thrown = vm.exc
+            vm.handles.push(thrown)
+            vm.node.sqlite.dbs[d].c.refuse(s, bode.sql.SqlErr { code: 1, msg: "" })
+            let _ = try vm.node.sqlite.dbs[d].c.step(s)
+            let _ = try vm.sq_ended(d, host)
+            vm.sq_drop()
+            vm.exc = thrown
+            fail t
+        },
+    }
+}
+priv fn sq_whole(v: Value) -> i64 { if v is .Num(n) { n.to_i64() } else { 0 } }
+/// Iterators of modules that no statement needs any more come to their end.
+priv fn Vm.sq_ended(mut vm: Vm, d: u64, host: Value) needs { Io } fails { Throw } {
+    if vm.node.sqlite.dbs[d].c.vt_closed.len() == 0 { return }
+    let list = std.mem.replace(mut vm.node.sqlite.dbs[d].c.vt_closed, [])
+    let bad = false
+    for h in list { let r = try vm.sq_call(host, 'c', 0, h, []); if r is .Err(_) && !bad { bad = true; vm.handles.push(vm.exc) } }
+    if bad { vm.exc = vm.handles.pop() ?? .Undef; fail Throw {} }
+}
+/// One question to the authorizer.
+priv fn Vm.sq_allow(mut vm: Vm, d: u64, host: Value) -> i32 needs { Io } fails { Throw } {
+    let q = std.mem.replace(mut vm.node.sqlite.dbs[d].c.ask, .None)
+    let .Some(a) = move q else { return 0 }
+    let args: Vec<bode.sql.Val> = [.Int(a.code.to_i64())]
+    for x in [a.a.clone(), a.b.clone(), a.db.clone(), a.by.clone()] { args.push(if x is .Some(t) { bode.sql.text_val(t) } else { .Null }) }
+    sq_whole(vm.sq_call(host, 'a', 0, 0, args)?).to_i32()
+}
+/// Compiles the first statement of a text. The outcome is in `p`; false after an error of the engine.
+priv fn Vm.sq_prepare(mut vm: Vm, d: u64, sql: str, host: Value, mut p: bode.sql.Prepared) -> bool needs { Io } fails { Throw } {
+    let answers: Vec<i32> = []
+    loop {
+        let r = try vm.node.sqlite.dbs[d].c.prepare(sql, answers)
+        match move r {
+            .Ok(x) => {
+                p = move x
+                if p.stmt >= 0 { let i = p.stmt.to_u64(); while vm.node.sqlite.dbs[d].names.len() <= i { vm.node.sqlite.dbs[d].names.push(SqNames {}) }; vm.node.sqlite.dbs[d].names[i].ready = false }
+                return true
+            },
+            .Err(e) => { if e.code != bode.sql.NEED_AUTH { let _ = vm.sq_failed(e); return false } },
+        }
+        answers.push(vm.sq_allow(d, host)?)
+    }
+}
+/// Runs a statement up to its next row: 1 a row, 2 the end, -1 an error of the engine.
+priv fn Vm.sq_advance(mut vm: Vm, d: u64, s: u64, host: Value) -> i32 needs { Io } fails { Throw } {
+    let tries: u32 = 0
+    loop {
+        let r = try vm.node.sqlite.dbs[d].c.step(s)
+        match move r {
+            .Ok(k) => {
+                if k != bode.sql.ST_ROW { vm.sq_ended(d, host)? }
+                if k != bode.sql.ST_HOST { return k.to_i32() }
+                vm.sq_answer(d, s, host)?
+            },
+            .Err(e) => {
+                let _ = try vm.sq_ended(d, host)
+                if (e.code & 0xFF) != bode.sql.SCHEMA || tries > 50 { let _ = vm.sq_failed(e); return -1 }
+                // the schema is not what the statement was compiled for
+                tries += 1
+                vm.node.sqlite.dbs[d].names[s].ready = false
+                let answers: Vec<i32> = []
+                loop {
+                    let c = try vm.node.sqlite.dbs[d].c.recompile(s, answers)
+                    match move c {
+                        .Ok(_) => break,
+                        .Err(x) => if x.code != bode.sql.NEED_AUTH { let _ = vm.sq_failed(x); return -1 },
+                    }
+                    answers.push(vm.sq_allow(d, host)?)
+                }
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rows
+
+priv fn Vm.sq_names(mut vm: Vm, d: u64, s: u64) {
+    let keys: Vec<PropKey> = []
+    let plain = true
+    for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.out.len() {
+        let name: Vec<u8> = std.bytes.of_str(vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].name)
+        let a = vm.intern(sq_units(name.view_of()))
+        let k = vm.key_of_atom(a)
+        if !(k is .Atom) || keys.contains(k) { plain = false }
+        keys.push(k)
+    }
+    vm.node.sqlite.dbs[d].names[s] = SqNames { keys, plain, ready: true }
+}
+/// The row a statement is at, or the integer that did not fit into a number.
+priv fn Vm.sq_row(mut vm: Vm, d: u64, s: u64, how: i64) -> Value fails { Throw } {
+    let big = (how & SQ_BIGINTS) != 0
+    let as_array = (how & SQ_ARRAYS) != 0
+    if !as_array && !vm.node.sqlite.dbs[d].names[s].ready { vm.sq_names(d, s) }
+    let at = vm.node.sqlite.dbs[d].c.stmts[s].row_at
+    let n = vm.node.sqlite.dbs[d].c.stmts[s].row_n
+    let plain = !as_array && vm.node.sqlite.dbs[d].names[s].plain
+    for j in 0..n { vm.sq_fits(sq_length(vm.node.sqlite.dbs[d].c.stmts[s].r[at + j]))? }
+    let o = if as_array { vm.new_array([]) } else { vm.new_plain(.Null) }
+    vm.handles.push(.Obj(o))
+    for j in 0..n {
+        let units: Vec<u16> = []
+        let own: Vec<u8> = []
+        let v: Value = .Null
+        let kind: u8 = 0
+        match vm.node.sqlite.dbs[d].c.stmts[s].r[at + j] {
+            .Null => (),
+            .Int(i) => { if big || i > 9007199254740991 || i < -9007199254740991 { kind = 3; v = .Num(i.to_f64()) } else { v = .Num(i.to_f64()) } },
+            .Real(f) => v = .Num(f),
+            .Text(b) | .Json(b) => { units = sq_units(b.view_of()); kind = 1 },
+            .Blob(b) => { own = b.clone(); kind = 2 },
+        }
+        if kind == 1 { v = vm.new_str(move units) }
+        else if kind == 2 { v = vm.sq_bytes(move own) }
+        else if kind == 3 {
+            let i = vm.node.sqlite.dbs[d].c.stmts[s].r[at + j].to_int()
+            v = vm.sq_int(i, true)
+            if !big { vm.sq_drop(); return v }
+        }
+        if as_array { vm.array_push(o, v); continue }
+        let key = vm.node.sqlite.dbs[d].names[s].keys[j]
+        if plain { vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_DEFAULT }) } else { vm.put(o, key, v, F_DEFAULT) }
+    }
+    vm.sq_drop()
+    .Obj(o)
+}
 
 /// Closes what a program left open, at its end: the last connection puts the log into the database.
 pub fn Vm.sq_close_all(mut vm: Vm) needs { Io } {
-    for h in vm.node.sqlite.stmts { if h != 0 { let _ = bsqlite.c_bs_finalize(h) } }
-    for h in vm.node.sqlite.dbs { if h != 0 { let _ = bsqlite.c_bs_close(h) } }
-    vm.node.sqlite.stmts = []
+    for i in 0..vm.node.sqlite.dbs.len() { if vm.node.sqlite.dbs[i].live { vm.node.sqlite.dbs[i].c.close() } }
     vm.node.sqlite.dbs = []
 }
 
-priv fn code_or_zero(rc: i32) -> Value { .Num(if rc == bsqlite.ABI_OK { 0.0 } else if rc == 0 { -2.0 } else { rc.to_f64() }) }
+/// The text of statements, copied once: it may be long.
+priv fn Vm.sq_sql(vm: Vm, v: Value) -> str { if v is .Str(s) { vm.str_to_utf8(s) } else { "" } }
+/// The place in a string (UTF-16) of a place in its UTF-8 form.
+priv fn sq_place(b: [u8], to: u64) -> f64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(to, b.len()) { if (b[i] & 0xC0) != 0x80 { n += if b[i] >= 0xF0 { 2 } else { 1 } } }
+    n.to_f64()
+}
 
 pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
-    let a0 = vm.arg(base, argc, 0)
+    let a1 = vm.arg(base, argc, 1)
+    let a2 = vm.arg(base, argc, 2)
+    // sqliteOpen(name, read-only): a connection, or a negative number
+    if k == 340 {
+        let name = bode.sql.lossy(vm.bytes_arg(vm.arg(base, argc, 0)).view_of())
+        let r = try bode.sql.Conn.open_name(name, a1 is .Bool(true))
+        return match move r {
+            .Err(e) => vm.sq_failed(e),
+            .Ok(c) => {
+                let n = SqConn { live: true, c: move c }
+                for i in 0..vm.node.sqlite.dbs.len() { if !vm.node.sqlite.dbs[i].live { vm.node.sqlite.dbs[i] = move n; return vm.num(i.to_i64()) } }
+                vm.node.sqlite.dbs.push(move n)
+                vm.num((vm.node.sqlite.dbs.len() - 1).to_i64())
+            },
+        }
+    }
+    // sqliteError(): [code, text, what the code means]
+    if k == 347 {
+        let code = vm.node.sqlite.code
+        vm.sq_fits(vm.node.sqlite.text.len())?
+        let l = vm.new_array([.Num(code.to_f64())])
+        vm.handles.push(.Obj(l))
+        let t = vm.str_value(vm.node.sqlite.text.clone())
+        vm.array_push(l, t)
+        let m = vm.str_value(bode.sql.code_text(code))
+        vm.array_push(l, m)
+        return .Obj(l)
+    }
+    // sqliteErrstr(code)
+    if k == 370 { return vm.str_value(bode.sql.code_text(vm.int_arg(base, argc, 0).to_i32())) }
+    // sqliteOpaque(proxy): the library makes this proxy pass for an ordinary object
+    if k == 357 { if vm.arg(base, argc, 0) is .Obj(o) { vm.node.sqlite.opaque.push(o) }; return .Undef }
     let i0 = vm.int_arg(base, argc, 0)
+    if i0 < 0 || i0.to_u64() >= vm.node.sqlite.dbs.len() || !vm.node.sqlite.dbs[i0.to_u64()].live { return vm.sq_failed(bode.sql.plain_err(bode.sql.MISUSE)) }
+    let d = i0.to_u64()
     match k {
-        // sqliteOpen(path, flags): a connection, or [code, message]
-        340 => {
-            let path = vm.bytes_arg(a0)
-            let h: u64 = 0
-            let msg: Vec<u8> = Vec.filled(256, 0)
-            let n: u64 = 0
-            let rc = bsqlite.c_bs_open_v2(path.view_of(), vm.int_arg(base, argc, 1).to_u32(), mut h, mut msg, mut n)
-            if rc == bsqlite.ABI_OK { return vm.num(sq_keep(mut vm.node.sqlite.dbs, h)) }
-            let text = vm.sq_text(msg.view_of()[0..std.num.min(n, 256)])
-            vm.handles.push(text)
-            .Obj(vm.new_array([.Num(rc.to_f64()), text]))
-        },
-        // sqliteClose(db): its statements have to be finalized first
-        341 => {
-            let rc = bsqlite.c_bs_close(sq_handle(vm.node.sqlite.dbs, i0))
-            if rc == bsqlite.ABI_OK { vm.node.sqlite.dbs[i0.to_u64()] = 0 }
-            code_or_zero(rc)
-        },
-        // sqlitePrepare(db, sql): [statement or null if there is only space and comments, place of the
-        // rest in the UTF-8 bytes], or a code
-        342 => {
-            let sql = vm.bytes_arg(vm.arg(base, argc, 1))
-            let h: u64 = 0
-            let tail: u64 = 0
-            let empty: u32 = 0
-            let rc = bsqlite.c_bs_prepare_next(sq_handle(vm.node.sqlite.dbs, i0), sql.view_of(), mut h, mut tail, mut empty)
-            if rc != bsqlite.ABI_OK { return .Num(if rc == 0 { -2.0 } else { rc.to_f64() }) }
-            let st = if empty != 0 { Value.Null } else { vm.num(sq_keep(mut vm.node.sqlite.stmts, h)) }
-            .Obj(vm.new_array([st, .Num(tail.to_f64())]))
-        },
-        // sqliteFinalize(stmt)
-        343 => {
-            let rc = bsqlite.c_bs_finalize(sq_handle(vm.node.sqlite.stmts, i0))
-            if i0 >= 0 && i0.to_u64() < vm.node.sqlite.stmts.len() { vm.node.sqlite.stmts[i0.to_u64()] = 0 }
-            code_or_zero(rc)
-        },
-        // sqliteStep(stmt, how[, params]): resets and binds if `params` is given; a row, undefined at the
-        // end, a code, or the integer that is no number
-        // sqliteAll(stmt, how, params): an array of rows, a code, or such an integer
-        344 | 345 => {
-            let st = sq_handle(vm.node.sqlite.stmts, i0)
-            if st == 0 { return .Num(SQ_NO_HANDLE.to_f64()) }
-            let params = vm.arg(base, argc, 2)
-            if params is .Obj { vm.sq_pack(params) }
-            vm.sq_run(i0.to_u64(), st, vm.int_arg(base, argc, 1), k == 345, if params is .Obj { 1u32 } else { 0u32 })
-        },
-        // sqliteRun(stmt, params, db, big): runs it to its end; [changes, last row id] or a code
-        346 => {
-            let st = sq_handle(vm.node.sqlite.stmts, i0)
-            if st == 0 { return .Num(SQ_NO_HANDLE.to_f64()) }
-            vm.sq_pack(vm.arg(base, argc, 1))
-            let binds = std.mem.replace(mut vm.node.sqlite.binds, [])
-            let nothing: [u8; 0] = []
-            let applied: u32 = 0
-            let rc = bsqlite.c_bs_bind_and_step(st, 3, binds.view_of(), mut applied)
-            while rc == bsqlite.ABI_ROW { rc = bsqlite.c_bs_bind_and_step(st, 2, nothing, mut applied) }
-            vm.node.sqlite.binds = move binds
-            if rc != bsqlite.ABI_DONE { return .Num(if rc == 0 { -2.0 } else { rc.to_f64() }) }
-            let changes: i64 = 0
-            let total: i64 = 0
-            let rowid: i64 = 0
-            let txn: u32 = 0
-            let _ = bsqlite.c_bs_db_state(sq_handle(vm.node.sqlite.dbs, vm.int_arg(base, argc, 2)), mut changes, mut total, mut rowid, mut txn)
-            let big = vm.arg(base, argc, 3) is .Bool(true)
-            let c = vm.sq_int(changes, big)
-            vm.handles.push(c)
-            let r = vm.sq_int(rowid, big)
-            vm.handles.push(r)
-            .Obj(vm.new_array([c, r]))
-        },
-        // sqliteError(handle, isStatement): [code, extended code, offset in the SQL or -1, text]
-        347 => {
-            let h = if vm.arg(base, argc, 1) is .Bool(true) { sq_handle(vm.node.sqlite.stmts, i0) } else { sq_handle(vm.node.sqlite.dbs, i0) }
-            let msg: Vec<u8> = Vec.filled(256, 0)
-            let primary: i32 = 0
-            let extended: i32 = 0
-            let at: i32 = -1
-            let n: u64 = 0
-            let _ = bsqlite.c_bs_errinfo(h, mut primary, mut extended, mut at, mut msg, mut n)
-            let text = vm.sq_text(msg.view_of()[0..std.num.min(n, 256)])
-            vm.handles.push(text)
-            .Obj(vm.new_array([.Num(primary.to_f64()), .Num(extended.to_f64()), .Num(at.to_f64()), text]))
-        },
-        // sqliteStatementInfo(stmt): [read-only, busy, number of columns, number of parameters]
-        348 => {
-            let ro: u32 = 0
-            let busy: u32 = 0
-            let cols: u32 = 0
-            let params: u32 = 0
-            let _ = bsqlite.c_bs_stmt_info(sq_handle(vm.node.sqlite.stmts, i0), mut ro, mut busy, mut cols, mut params)
-            vm.num_array([ro.to_f64(), busy.to_f64(), cols.to_f64(), params.to_f64()])
-        },
-        // sqliteColumns(stmt): name and declared type (or null) of each column; sqliteParameters(stmt): names or null
-        349 | 350 => {
-            let st = sq_handle(vm.node.sqlite.stmts, i0)
-            let ro: u32 = 0
-            let busy: u32 = 0
-            let cols: u32 = 0
-            let params: u32 = 0
-            let _ = bsqlite.c_bs_stmt_info(st, mut ro, mut busy, mut cols, mut params)
-            let list = vm.new_array([])
-            vm.handles.push(.Obj(list))
-            let buf: Vec<u8> = Vec.filled(4096, 0)
-            let kinds: u32 = if k == 349 { 2 } else { 1 }
-            for c in 0..(if k == 349 { cols } else { params }) {
-                for what in 0..kinds {
-                    let n: u64 = 0
-                    while true {
-                        if k == 350 { let _ = bsqlite.c_bs_bind_parameter_name(st, c + 1, mut buf, mut n) }
-                        else if what == 0 { let _ = bsqlite.c_bs_column_name(st, c, mut buf, mut n) }
-                        else { let _ = bsqlite.c_bs_column_decltype(st, c, mut buf, mut n) }
-                        if n <= buf.len() { break }
-                        buf = Vec.filled(n, 0)
-                    }
-                    let v = if n == 0 && (k == 350 || what == 1) { Value.Null } else { vm.sq_text(buf.view_of()[0..n]) }
-                    vm.array_push(list, v)
-                }
+        // sqliteClose(db, host), sqliteFinalizeAll(db, host): iterators of modules end when nobody needs them any more
+        341 | 368 => {
+            let r: Result<(), Throw> = .Ok(())
+            vm.node.sqlite.dbs[d].c.made = Map.new()
+            // which may make new statements
+            loop {
+                for i in 0..vm.node.sqlite.dbs[d].c.stmts.len() { if vm.node.sqlite.dbs[d].c.stmts[i].live { vm.node.sqlite.dbs[d].c.finalize(i) } }
+                if vm.node.sqlite.dbs[d].c.vt_closed.len() == 0 || !(a1 is .Obj(_)) { break }
+                let x = try vm.sq_ended(d, a1)
+                if x is .Err(_) { r = x }
             }
-            .Obj(list)
+            if k == 341 { vm.node.sqlite.dbs[d].c.close(); vm.node.sqlite.dbs[d] = SqConn {} }
+            r?
+            return .Undef
         },
-        // sqliteReset(stmt)
-        351 => code_or_zero(bsqlite.c_bs_reset(sq_handle(vm.node.sqlite.stmts, i0))),
-        // sqliteTimeout(db, ms)
-        352 => code_or_zero(bsqlite.c_bs_busy_timeout(sq_handle(vm.node.sqlite.dbs, i0), vm.int_arg(base, argc, 1))),
-        // sqliteState(db): [changes, all changes, in a transaction, kind of transaction]
-        353 => {
-            let db = sq_handle(vm.node.sqlite.dbs, i0)
-            let changes: i64 = 0
-            let total: i64 = 0
-            let rowid: i64 = 0
-            let txn: u32 = 0
-            let auto: u32 = 0
-            let _ = bsqlite.c_bs_db_state(db, mut changes, mut total, mut rowid, mut txn)
-            let _ = bsqlite.c_bs_get_autocommit(db, mut auto)
-            vm.num_array([changes.to_f64(), total.to_f64(), if auto == 0 { 1.0 } else { 0.0 }, txn.to_f64()])
+        // sqlitePrepare(db, sql, host): [statement, or -1 if there is only space and comments, where the rest of the text begins]
+        342 => {
+            let text = vm.sq_sql(a1)
+            let p = bode.sql.Prepared {}
+            if !vm.sq_prepare(d, text, a2, mut p)? { return .Num(-1.0) }
+            let b: [u8] = text
+            return vm.num_array([p.stmt.to_f64(), sq_place(b, p.tail)])
         },
-        // sqliteExport(db): the file as an ArrayBuffer, or a code
-        354 => {
-            let db = sq_handle(vm.node.sqlite.dbs, i0)
-            let n: u64 = 0
-            let none: [u8; 0] = []
-            let rc = bsqlite.c_bs_export_db(db, mut none, mut n)
-            if rc != bsqlite.ABI_OK { return code_or_zero(rc) }
-            let out: Vec<u8> = Vec.filled(n, 0)
-            if n > 0 { rc = bsqlite.c_bs_export_db(db, mut out, mut n) }
-            if rc != bsqlite.ABI_OK { return code_or_zero(rc) }
-            vm.buffer_from(move out)
-        },
-        // sqliteImport(bytes): a connection in memory holding the file, or a code
-        355 => {
-            let image = vm.bytes_arg(a0)
-            let h: u64 = 0
-            let rc = bsqlite.c_bs_open_image(image.view_of(), bsqlite.ABI_WRITER, mut h)
-            if rc != bsqlite.ABI_OK { return code_or_zero(rc) }
-            let _ = bsqlite.c_bs_set_real_clock(h, 1)
-            vm.num(sq_keep(mut vm.node.sqlite.dbs, h))
-        },
-        // sqliteExec(db, sql): runs a script; undefined, or [code, place of the failed statement in the UTF-8 bytes]
+        // sqliteExec(db, sql, host): runs a script; undefined or a negative number
         356 => {
-            let db = sq_handle(vm.node.sqlite.dbs, i0)
-            let sql = vm.bytes_arg(vm.arg(base, argc, 1))
+            let text = vm.sq_sql(a1)
+            let b: [u8] = text
             let at: u64 = 0
-            let nothing: [u8; 0] = []
-            while at < sql.len() {
-                let h: u64 = 0
-                let tail: u64 = 0
-                let empty: u32 = 0
-                let rc = bsqlite.c_bs_prepare_next(db, sql.view_of()[at..sql.len()], mut h, mut tail, mut empty)
-                if rc != bsqlite.ABI_OK { return vm.num_array([rc.to_f64(), at.to_f64(), 0.0]) }
-                if empty == 0 {
-                    let applied: u32 = 0
-                    let r = bsqlite.ABI_ROW
-                    while r == bsqlite.ABI_ROW { r = bsqlite.c_bs_bind_and_step(h, 2, nothing, mut applied) }
-                    if r != bsqlite.ABI_DONE {
-                        let id = sq_keep(mut vm.node.sqlite.stmts, h)
-                        return vm.num_array([r.to_f64(), at.to_f64(), 1.0, id.to_f64()])
+            while at < b.len() {
+                let p = bode.sql.Prepared {}
+                // the engine keeps copies of what it gets: only the next statement
+                if !vm.sq_prepare(d, bode.sql.lossy(b[at..bode.sql.statement_end(b, at)]), a2, mut p)? { return .Num(-1.0) }
+                if p.stmt >= 0 {
+                    let s = p.stmt.to_u64()
+                    loop {
+                        let r = try vm.sq_advance(d, s, a2)
+                        match r {
+                            .Err(t) => { vm.node.sqlite.dbs[d].c.finalize(s); fail t },
+                            .Ok(x) => { if x == 1 { continue }; vm.node.sqlite.dbs[d].c.finalize(s); if x < 0 { return .Num(-1.0) }; break },
+                        }
                     }
-                    let f = bsqlite.c_bs_finalize(h)
-                    if f != bsqlite.ABI_OK { return vm.num_array([f.to_f64(), at.to_f64(), 0.0]) }
                 }
-                if tail == 0 { break }
-                at += tail
+                if p.tail == 0 { break }
+                at += p.tail
+            }
+            return .Undef
+        },
+        // sqliteState(db, what): 0 in a transaction, 1 violations of deferred foreign keys, 2 the main database is being written
+        353 => return .Bool(match vm.int_arg(base, argc, 1) {
+            0 => !vm.node.sqlite.dbs[d].c.autocommit,
+            1 => vm.node.sqlite.dbs[d].c.fk_deferred != 0 || vm.node.sqlite.dbs[d].c.fk_imm != 0,
+            _ => { let i = vm.node.sqlite.dbs[d].c.dbs[0].bt; vm.node.sqlite.dbs[d].c.bts[i].writing },
+        }),
+        // sqliteSet(db, what, value): 0 the time to wait for locks, 1 whether there is an authorizer, 2 a flag (as what value is it on),
+        // 3 a flag off, 4 stop what is running, from 100 on the limits
+        358 => {
+            let what = vm.int_arg(base, argc, 1)
+            let v = vm.int_arg(base, argc, 2)
+            match what {
+                0 => vm.node.sqlite.dbs[d].c.busy_ms = v,
+                1 => vm.node.sqlite.dbs[d].c.set_authorizer(v != 0),
+                2 => { vm.node.sqlite.dbs[d].c.set_flag(1u64 << v.to_u64(), true); vm.node.sqlite.dbs[d].c.expired += 1 },
+                3 => { vm.node.sqlite.dbs[d].c.set_flag(1u64 << v.to_u64(), false); vm.node.sqlite.dbs[d].c.expired += 1 },
+                4 => vm.node.sqlite.dbs[d].c.interrupted = true,
+                _ => vm.node.sqlite.dbs[d].c.set_limit((what - 100).to_u64(), v),
+            }
+            return .Undef
+        },
+        // sqliteFunction(db, name, number of arguments, kind, flags, id)
+        359 => {
+            let r = try vm.node.sqlite.dbs[d].c.add_function(bode.sql.lossy(vm.bytes_arg(a1).view_of()), vm.int_arg(base, argc, 2).to_i32(), vm.int_arg(base, argc, 3).to_u8(), vm.int_arg(base, argc, 4).to_u32(), vm.int_arg(base, argc, 5).to_u32())
+            return if move r is .Err(e) { vm.sq_failed(e) } else { .Undef }
+        },
+        // sqliteModule(db, name, declaration, hidden columns, only used directly, id)
+        360 => {
+            let m = bode.sql.HostModule { name: bode.sql.lossy(vm.bytes_arg(a1).view_of()), decl: bode.sql.lossy(vm.bytes_arg(a2).view_of()), id: vm.int_arg(base, argc, 5).to_u32(), direct: vm.arg(base, argc, 4) is .Bool(true) }
+            if vm.arg(base, argc, 3) is .Obj(o) { for i in 0..vm.array_len(o).to_u64() { m.hidden.push(sq_whole(vm.dense_get(o, i)).to_i32()) } }
+            vm.node.sqlite.dbs[d].c.add_module(m)
+            return .Undef
+        },
+        // sqliteLocation(db, name): the file of a database, null if it has none or there is no such database
+        363 => {
+            let n = vm.node.sqlite.dbs[d].c.db(bode.sql.lossy(vm.bytes_arg(a1).view_of()))
+            if n < 0 { return .Null }
+            let f = vm.node.sqlite.dbs[d].c.file_of(n.to_u64())
+            return if f == "" { .Null } else { vm.str_value(f) }
+        },
+        // sqliteExport(db, name): the pages of a database as an ArrayBuffer
+        // sqliteImport(db, name, bytes): puts a database in memory in its place; with a fourth argument over its content
+        354 | 355 => {
+            let n = vm.node.sqlite.dbs[d].c.db(bode.sql.lossy(vm.bytes_arg(a1).view_of()))
+            if n < 0 { return vm.sq_failed(bode.sql.SqlErr { code: 0, msg: "not an error" }) }
+            if k == 354 {
+                let r = try vm.node.sqlite.dbs[d].c.image(n.to_u64())
+                return match move r { .Ok(b) => vm.buffer_from(move b), .Err(e) => vm.sq_failed(e) }
+            }
+            let b = vm.bytes_arg(a2)
+            let r = if argc > 3 { try vm.node.sqlite.dbs[d].c.overwrite(n.to_u64(), b.view_of()) } else { try vm.node.sqlite.dbs[d].c.put_image(n.to_u64(), b.view_of()) }
+            return if move r is .Err(e) { vm.sq_failed(e) } else { .Undef }
+        },
+        // sqliteSessionNew(db, name of the database, table or null)
+        365 => {
+            let t: Option<str> = if a2 is .Str(_) { .Some(bode.sql.lossy(vm.bytes_arg(a2).view_of())) } else { .None }
+            return vm.num(vm.node.sqlite.dbs[d].c.session_new(bode.sql.lossy(vm.bytes_arg(a1).view_of()), t).to_i64())
+        },
+        366 => { vm.node.sqlite.dbs[d].c.session_end(vm.int_arg(base, argc, 1).to_u64()); return .Undef },
+        // sqliteSession(db, session, what, table, ...): see internal/sqlite_session.js
+        367 => return vm.sq_session(d, base, argc),
+        _ => (),
+    }
+    let i1 = vm.int_arg(base, argc, 1)
+    if i1 < 0 || i1.to_u64() >= vm.node.sqlite.dbs[d].c.stmts.len() || !vm.node.sqlite.dbs[d].c.stmts[i1.to_u64()].live { return vm.sq_failed(bode.sql.plain_err(bode.sql.MISUSE)) }
+    let s = i1.to_u64()
+    match k {
+        // sqliteFinalize(db, statement), sqliteReset(db, statement, host)
+        343 => { vm.node.sqlite.dbs[d].c.finalize(s); .Undef },
+        351 => {
+            let r = try vm.node.sqlite.dbs[d].c.reset(s)
+            if a2 is .Obj(_) { vm.sq_ended(d, a2)? }
+            if move r is .Err(e) { vm.sq_failed(e) } else { .Undef }
+        },
+        // sqliteBind(db, statement, values): parameters that are left out are NULL
+        352 => {
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].vars.len() {
+                let v: bode.sql.Val = if a2 is .Obj(o) && i < vm.array_len(o).to_u64() { vm.sq_from(vm.dense_get(o, i)) } else { .Null }
+                vm.node.sqlite.dbs[d].c.stmts[s].vars[i] = move v
             }
             .Undef
         },
-        // sqliteOpaque(proxy): the library makes this proxy pass for an ordinary object
-        357 => { if a0 is .Obj(o) { vm.node.sqlite.opaque.push(o) }; .Undef },
-        // sqliteClock(db, offset): sets the clock to now with this offset of the time zone in seconds;
-        // without an offset it goes by itself again, in UTC
-        358 => {
-            let db = sq_handle(vm.node.sqlite.dbs, i0)
-            if argc < 2 { return code_or_zero(bsqlite.c_bs_set_real_clock(db, 1)) }
-            code_or_zero(bsqlite.c_bs_set_clock_ns(db, std.time.wall_ns(), vm.int_arg(base, argc, 1).to_i32()))
+        // sqliteStep(db, statement, how, host): a row, undefined at the end, a negative number, or the integer that is no number
+        // sqliteAll(db, statement, how, host): an array of rows, a negative number, or such an integer
+        // sqliteRun(db, statement, how, host): runs it to its end: [changes, last row id]
+        344 | 345 | 346 => {
+            let how = vm.int_arg(base, argc, 2)
+            let host = vm.arg(base, argc, 3)
+            let rows = vm.new_array([])
+            vm.handles.push(.Obj(rows))
+            loop {
+                let r = try vm.sq_advance(d, s, host)
+                let x: i32 = match r { .Ok(x) => x, .Err(t) => { vm.sq_drop(); fail t } }
+                if x < 0 { vm.sq_drop(); return .Num(-1.0) }
+                if x == 2 { break }
+                if k == 346 { continue }
+                let made = try vm.sq_row(d, s, how)
+                let v = match made { .Ok(v) => v, .Err(t) => { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); fail t } }
+                if !(v is .Obj) { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); return v }
+                if k == 344 { vm.sq_drop(); return v }
+                vm.array_push(rows, v)
+            }
+            if k == 344 { vm.sq_drop(); return .Undef }
+            if k == 346 {
+                let big = (how & SQ_BIGINTS) != 0
+                let c = vm.sq_int(vm.node.sqlite.dbs[d].c.changes, big)
+                vm.array_push(rows, c)
+                let r = vm.sq_int(vm.node.sqlite.dbs[d].c.last_rowid, big)
+                vm.array_push(rows, r)
+            }
+            vm.sq_drop()
+            .Obj(rows)
+        },
+        // sqliteStatementInfo(db, statement): whether it only reads
+        348 => .Bool(vm.node.sqlite.dbs[d].c.stmts[s].prog.readonly),
+        // sqliteColumns(db, statement): for each column its name, declared type, database, table and column
+        349 => {
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.out.len() {
+                vm.sq_fits(vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].name.len())?
+                if vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].decl is .Some(t) { let n = t.len(); vm.sq_fits(n)? }
+            }
+            let l = vm.new_array([])
+            vm.handles.push(.Obj(l))
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.out.len() {
+                let c = vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].clone()
+                let parts: Vec<Option<str>> = [.Some(c.name.clone()), c.decl.clone(), c.db.clone(), c.table.clone(), c.origin.clone()]
+                for x in parts { let v: Value = if x is .Some(t) { vm.str_value(t) } else { .Null }; vm.array_push(l, v) }
+            }
+            vm.sq_drop()
+            .Obj(l)
+        },
+        // sqliteParameters(db, statement): the names of the parameters, null for those without
+        350 => {
+            let l = vm.new_array([])
+            vm.handles.push(.Obj(l))
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.vars.len() {
+                let n = vm.node.sqlite.dbs[d].c.stmts[s].prog.vars[i].clone()
+                let v = if n == "" { Value.Null } else { vm.str_value(n) }
+                vm.array_push(l, v)
+            }
+            vm.sq_drop()
+            .Obj(l)
+        },
+        // sqliteStat(db, statement, number of the counter or -1 to reset all)
+        361 => {
+            let w = vm.int_arg(base, argc, 2)
+            if w < 0 { vm.node.sqlite.dbs[d].c.stmts[s].stat = [0; 8]; return .Undef }
+            if w == 8 { return vm.num(vm.node.sqlite.dbs[d].c.stmts[s].weight()) }
+            vm.num(vm.node.sqlite.dbs[d].c.stmts[s].stat[w.to_u64()])
+        },
+        // sqliteExpanded(db, statement): its text with the values of the parameters; null if it is too long
+        362 => { let t = vm.node.sqlite.dbs[d].c.expanded(s); if t is .Some(x) { vm.str_value(x) } else { .Null } },
+        // sqliteText(db, statement)
+        364 => vm.str_value(vm.node.sqlite.dbs[d].c.stmts[s].sql.clone()),
+        _ => .Undef,
+    }
+}
+
+/// [name, place in the primary key, ...]
+priv fn Vm.sq_key(mut vm: Vm, cols: Vec<str>, pk: Vec<u8>) -> Value {
+    let l = vm.new_array([])
+    vm.handles.push(.Obj(l))
+    for i in 0..cols.len() {
+        let v = vm.str_value(cols[i].clone())
+        vm.array_push(l, v)
+        vm.array_push(l, .Num(pk[i].to_f64()))
+    }
+    vm.sq_drop()
+    .Obj(l)
+}
+/// What of sessions is native: which rows have changed, and the bytes for each of them.
+priv fn Vm.sq_session(mut vm: Vm, d: u64, base: u64, argc: u64) -> Value needs { Io } {
+    let id = vm.int_arg(base, argc, 1).to_u64()
+    // the columns of a table of the main database, as with 2: no columns if there is no such table
+    if vm.int_arg(base, argc, 2) == 7 {
+        let r = try vm.node.sqlite.dbs[d].c.main_columns(bode.sql.lossy(vm.bytes_arg(vm.arg(base, argc, 3)).view_of()))
+        return match move r { .Err(e) => vm.sq_failed(e), .Ok(i) => vm.sq_key(i.cols, i.pk) }
+    }
+    let t = vm.int_arg(base, argc, 3).to_u64()
+    match vm.int_arg(base, argc, 2) {
+        // the error that ended the recording
+        0 => { let rc = vm.node.sqlite.dbs[d].c.sessions[id].rc; if rc == 0 { .Undef } else { vm.sq_failed(bode.sql.plain_err(rc)) } },
+        // names of the tables, and how many rows of each
+        1 => {
+            let l = vm.new_array([])
+            vm.handles.push(.Obj(l))
+            for i in 0..vm.node.sqlite.dbs[d].c.sessions[id].tabs.len() {
+                let v = vm.str_value(vm.node.sqlite.dbs[d].c.sessions[id].tabs[i].name.clone())
+                vm.array_push(l, v)
+                vm.array_push(l, .Num(vm.node.sqlite.dbs[d].c.sessions[id].tabs[i].list.len().to_f64()))
+            }
+            vm.sq_drop()
+            .Obj(l)
+        },
+        // reads the columns again: [name, place in the primary key, ...]
+        2 => {
+            let r = try vm.node.sqlite.dbs[d].c.session_refresh(id, t)
+            if move r is .Err(e) { return vm.sq_failed(e) }
+            let (cols, pk) = (vm.node.sqlite.dbs[d].c.sessions[id].tabs[t].cols.clone(), vm.node.sqlite.dbs[d].c.sessions[id].tabs[t].pk.clone())
+            vm.sq_key(cols, pk)
+        },
+        // the numbers of the rows in their order
+        3 => { let l: Vec<f64> = []; for e in vm.node.sqlite.dbs[d].c.session_order(id, t) { l.push(e.to_f64()) }; vm.num_array(l) },
+        // binds the key of a row to a statement, column number i to parameter i + 1
+        4 => {
+            let e = vm.int_arg(base, argc, 4).to_u64()
+            let s = vm.int_arg(base, argc, 5).to_u64()
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].vars.len() {
+                let v: bode.sql.Val = if i < vm.node.sqlite.dbs[d].c.sessions[id].tabs[t].pk.len() && vm.node.sqlite.dbs[d].c.sessions[id].tabs[t].pk[i] != 0 { vm.node.sqlite.dbs[d].c.sessions[id].tabs[t].list[e].old[i].clone() } else { .Null }
+                vm.node.sqlite.dbs[d].c.stmts[s].vars[i] = move v
+            }
+            .Undef
+        },
+        // the head of a table in a changeset, or in a patchset
+        5 => { let out: Vec<u8> = []; vm.node.sqlite.dbs[d].c.session_head(id, t, vm.arg(base, argc, 4) is .Bool(true), mut out); vm.sq_bytes(move out) },
+        // what has become of a row, given the statement that found it or a negative number
+        6 => {
+            let e = vm.int_arg(base, argc, 4).to_u64()
+            let s = vm.int_arg(base, argc, 5)
+            let now: Option<Vec<bode.sql.Val>> = .None
+            if s >= 0 { let i = s.to_u64(); let at = vm.node.sqlite.dbs[d].c.stmts[i].row_at; let n = vm.node.sqlite.dbs[d].c.stmts[i].row_n; now = .Some(vm.node.sqlite.dbs[d].c.stmts[i].r[at..at + n].to_vec()) }
+            let out: Vec<u8> = []
+            vm.node.sqlite.dbs[d].c.session_change(id, t, e, now, vm.arg(base, argc, 6) is .Bool(true), mut out)
+            vm.sq_bytes(move out)
         },
         _ => .Undef,
     }

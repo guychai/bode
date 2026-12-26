@@ -1,0 +1,612 @@
+/// Reading FTS5 tables: plans, cursors, rank, and the functions bm25(), highlight(), snippet() and
+/// fts5_get_locale(), after SQLite's fts5_main.c and fts5_aux.c; and fts5vocab, which shows the terms of an index.
+namespace bode.sql
+
+const P_MATCH: u8 = 1
+const P_SORTED: u8 = 2
+const P_SCAN: u8 = 3
+const P_ROWID: u8 = 4
+const P_SPECIAL: u8 = 5
+struct FtCur {
+    plan: u8 = 0
+    /// The number that the hidden column of the table's name has.
+    id: i64 = 0
+    desc: bool = false
+    e: FExpr = FExpr {}
+    ids: Vec<i64> = []
+    at: u64 = 0
+    ranks: Vec<Val> = []
+    /// Rows sorted by rank are looked at a second time, without knowing which phrases they were found by.
+    again: bool = false
+    rank: str = ""
+    rank_args: Vec<Val> = []
+    /// Rows of a scan that have been read, and where it ends.
+    rows: Vec<Vec<Val>> = []
+    lo: i64 = 0
+    hi: i64 = 0
+    /// The values of the row, its places as phrase, column, token, and its sizes, once they are asked for.
+    vals: Option<Vec<Val>> = .None
+    insts: Option<Vec<[i64; 3]>> = .None
+    sizes: Option<Vec<i64>> = .None
+    idf: Option<Vec<f64>> = .None
+    avg: f64 = 0.0
+}
+
+// ---------------------------------------------------------------- plans
+
+fn best_fts5(f: F5, mut q: VPick) {
+    let n = f.cols.len().to_i32()
+    let l: Vec<str> = []
+    let args: i32 = 0
+    let matches: u32 = 0
+    let (eq, lt, gt, rank) = (false, false, false, false)
+    for i in 0..q.cons.len() {
+        let x = q.cons[i]
+        if x.op == VC_MATCH || (x.op == VC_EQ && x.col >= n) {
+            if !x.usable || x.col < 0 { q.refused = true; return }
+            if x.col == n + 1 { if rank { continue }; rank = true; l.push("r") } else { matches += 1; l.push("M${x.col}") }
+            args += 1
+            q.cons[i].arg = args
+            q.cons[i].omit = true
+        } else if x.usable {
+            let pattern = f.tok.kind == 3 && f.tok.porter == 0 && f.tok.marks == 0 && ((x.op == VC_GLOB) || (x.op == VC_LIKE && f.tok.fold))
+            if x.col >= 0 && x.col < n && pattern { matches += 1; args += 1; q.cons[i].arg = args; l.push("${if x.op == VC_LIKE { "L" } else { "G" }}${x.col}") }
+            else if !eq && x.op == VC_EQ && x.col < 0 { eq = true; args += 1; q.cons[i].arg = args; q.cons[i].omit = true; l.push("=") }
+        }
+    }
+    if !eq {
+        for i in 0..q.cons.len() {
+            let x = q.cons[i]
+            if x.col >= 0 || !x.usable { continue }
+            if x.op == VC_LT || x.op == VC_LE { if lt { continue }; lt = true; l.push("<") }
+            else if x.op == VC_GT || x.op == VC_GE { if gt { continue }; gt = true; l.push(">") }
+            else { continue }
+            args += 1
+            q.cons[i].arg = args
+        }
+    }
+    q.text = join_strs(l, "")
+    if q.order.len() == 1 {
+        let (col, desc) = q.order[0]
+        if col == n + 1 && matches > 0 { q.num = 32 } else if col < 0 && (!desc || !f.tokendata) { q.num = 64 }
+        if q.num != 0 { q.sorted = true; if desc { q.num |= 128 } }
+    }
+    if eq { q.cost = if matches > 0 { 25000.0 } else { 25.0 }; q.unique = true; q.rows = 1 }
+    else if matches > 0 { q.cost = if lt != gt { 37500.0 } else { 50000.0 } }
+    else { q.cost = if lt && gt { 750000.0 } else if lt || gt { 2250000.0 } else { 3000000.0 } }
+    if !eq { for _ in 1..std.num.max(matches, 1) { q.cost *= 2.5 } }
+}
+
+// ---------------------------------------------------------------- cursors
+
+fn row_limit(v: Option<Val>, or: i64) -> i64 { if v is .Some(x) { let y = x.clone(); apply_affinity(mut y, AFF_NUMERIC); if y is .Int(n) { return n } }; or }
+fn Conn.f5_filter(mut c: Conn, mut f: F5, mut t: VtCur, num: i32, text: str, args: Vec<Val>) needs { Sys } fails { SqlErr } {
+    if t.ft.id == 0 { c.cursor_ids += 1; t.ft.id = c.cursor_ids }
+    t.ft = FtCur { id: t.ft.id }
+    let e: Option<FExpr> = .None
+    let rank: Option<Val> = .None
+    let (eq, le, ge): (Option<Val>, Option<Val>, Option<Val>) = (.None, .None, .None)
+    let b: [u8] = text
+    let i: u64 = 0
+    let s = c.f5_fresh(mut f)?
+    for x in args {
+        let k = b[i]
+        i += 1
+        let col: u64 = 0
+        while i < b.len() && is_digit(b[i]) { col = col * 10 + (b[i] - '0').to_u64(); i += 1 }
+        match k {
+            'r' => rank = .Some(x.clone()),
+            'M' => {
+                let z = c.f5_text(x)
+                if z.len() > 0 && z[0] == '*' { c.f5_special(mut t, z)?; return }
+                let y = fts5_parse(f, z, col, false)?
+                if e is .Some(had) { let m = had.clone(); m.and(move y); e = .Some(move m) } else { e = .Some(move y) }
+            },
+            'L' | 'G' => {
+                if x is .Null { continue }
+                let y = fts5_pattern(f, x.bytes(), col, k == 'G')?
+                if move y is .Some(z) { if e is .Some(had) { let m = had.clone(); m.and(move z); e = .Some(move m) } else { e = .Some(move z) } }
+            },
+            '=' => eq = .Some(x.clone()),
+            '<' => le = .Some(x.clone()),
+            _ => ge = .Some(x.clone()),
+        }
+    }
+    if eq is .Some(x) { le = eq.clone(); ge = eq.clone(); let y = x.clone(); apply_affinity(mut y, AFF_NUMERIC); if !(e is .None) && !(y is .Int(_)) { t.eof = true; return } }
+    let lo = row_limit(ge, std.i64.MIN)
+    let hi = row_limit(le, std.i64.MAX)
+    t.ft.desc = (num & 128) != 0
+    t.ft.lo = lo
+    t.ft.hi = hi
+    if move e is .Some(x) {
+        let q = move x
+        t.ft.rank = f.rank.clone()
+        let words = f.rank_args.clone()
+        if rank is .Some(r) {
+            let z = r.to_text()
+            let .Some((name, a)) = parse_rank(z) else { fail logic_err("parse error in rank function: $z") }
+            t.ft.rank = name
+            words = a
+        }
+        if words != "" { let l = c.sql("SELECT $words", [])?; if l.len() > 0 { t.ft.rank_args = l[0].clone() } }
+        c.f5_flush(mut f)?
+        if q.root is .Some(k) {
+            let s2 = c.f5_read_structure(f)?
+            c.f5_eval(f, s2, mut q, k, lo, hi, t.ft.desc && (num & 32) == 0)?
+            t.ft.ids = q.nodes[k].ids.clone()
+        }
+        t.ft.e = move q
+        t.ft.plan = P_MATCH
+        if (num & 32) != 0 {
+            t.ft.plan = P_SORTED
+            if !is_aux(t.ft.rank) { fail logic_err("no such function: ${t.ft.rank}") }
+            let l: Vec<(Val, i64)> = []
+            for k in 0..t.ft.ids.len() { t.ft.at = k; t.ft.forget_row(); t.rowid = t.ft.ids[k]; let v = c.f5_aux(f, mut t, t.ft.rank.clone(), t.ft.rank_args.clone()) catch { x => fail SqlErr { code: x.code & 0xFF, msg: x.msg } }; l.push((v, t.rowid)) }
+            let desc = t.ft.desc
+            l.sort_by { x, y => if desc { compare(y.0, x.0, COLL_BINARY, UTF8).cmp(0) } else { compare(x.0, y.0, COLL_BINARY, UTF8).cmp(0) } }
+            t.ft.ids = []
+            for (v, id) in l { t.ft.ids.push(id); if f.detail == F5_FULL { t.ft.ranks.push(v.clone()) } }
+            t.ft.again = f.detail != F5_FULL
+        } else if t.ft.desc { t.ft.ids.reverse() }
+        t.ft.at = 0
+        t.ft.forget_row()
+        t.eof = t.ft.ids.len() == 0
+        if !t.eof { t.rowid = t.ft.ids[0] }
+        return
+    }
+    let _ = s
+    if f.rows_in() is .None { fail logic_err("${f.name}: table does not support scanning") }
+    if eq is .Some(x) {
+        t.ft.plan = P_ROWID
+        t.ft.rows = c.sql("SELECT ${f.id_name()}, ${f.select_list()} FROM ${f.rows_in() ?? ""} T WHERE ${f.id_name()}=?1", [x.clone()])?
+    } else {
+        t.ft.plan = P_SCAN
+        t.ft.rows = c.f5_scan(f, t.ft, .None)?
+    }
+    t.eof = t.ft.rows.len() == 0
+    if !t.eof { t.rowid = t.ft.rows[0][0].to_int() }
+}
+/// The rows of a scan after `last`: first a few, then more of them. What is no table of its own is read at once.
+fn Conn.f5_scan(mut c: Conn, f: F5, t: FtCur, last: Option<i64>) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let id = f.id_name()
+    let n: i64 = if last is .None { 16 } else { 256 }
+    if f.content == C_USER {
+        let d = c.db(f.db).to_u64()
+        let k = c.dbs[d].table(f.c_name)
+        if k < 0 { n = -1 } else if c.dbs[d].tabs[k.to_u64()].kind != 't' || c.dbs[d].tabs[k.to_u64()].without_rowid { n = -1 }
+    }
+    if last is .Some(_) && t.rows.len() > 256 { return [] }
+    let (lo, hi) = (t.lo, t.hi)
+    if last is .Some(x) { if t.desc { if x == std.i64.MIN { return [] }; hi = x - 1 } else { if x == std.i64.MAX { return [] }; lo = x + 1 } }
+    c.sql("SELECT $id, ${f.select_list()} FROM ${f.rows_in() ?? ""} T WHERE $id>=?1 AND $id<=?2 ORDER BY $id ${if t.desc { "DESC" } else { "ASC" }} LIMIT ?3", [.Int(lo), .Int(hi), .Int(n)])?
+}
+fn FtCur.forget_row(mut t: FtCur) { t.vals = .None; t.insts = .None; t.sizes = .None }
+fn Conn.f5_special(mut c: Conn, mut t: VtCur, z: Vec<u8>) needs { Sys } fails { SqlErr } {
+    let s = lossy(z[1..z.len()])
+    let word: str = ""
+    for w in s.split(" ") { if word == "" { word = w.clone() } }
+    if !eq_name(word, "reads") && !eq_name(word, "id") { fail logic_err("unknown special query: $word") }
+    t.ft.plan = P_SPECIAL
+    t.ft.lo = if eq_name(word, "id") { t.ft.id } else { 0 }
+    t.rowid = 0
+    t.eof = false
+}
+fn Conn.f5_next(mut c: Conn, f: F5, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    t.ft.forget_row()
+    t.ft.at += 1
+    match t.ft.plan {
+        P_MATCH | P_SORTED => { t.eof = t.ft.at >= t.ft.ids.len(); if !t.eof { t.rowid = t.ft.ids[t.ft.at] } },
+        P_SCAN | P_ROWID => {
+            if t.ft.at >= t.ft.rows.len() {
+                let l = if t.ft.plan == P_SCAN { c.f5_scan(f, t.ft, .Some(t.rowid))? } else { [] }
+                t.ft.rows = move l
+                t.ft.at = 0
+            }
+            t.eof = t.ft.rows.len() == 0
+            if !t.eof { t.rowid = t.ft.rows[t.ft.at][0].to_int() }
+        },
+        _ => t.eof = true,
+    }
+}
+/// The values of the row, and behind them the locales.
+fn Conn.f5_row_values(mut c: Conn, f: F5, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    if t.ft.vals is .Some(_) { return }
+    if t.ft.plan == P_SCAN || t.ft.plan == P_ROWID { let r = t.ft.rows[t.ft.at]; t.ft.vals = .Some(r[1..r.len()].to_vec()); return }
+    if f.content == C_NOT { t.ft.vals = .Some(Vec.filled(f.cols.len() * 2, .Null)); return }
+    let r = c.f5_content(f, t.rowid)?
+    if r is .None { fail SqlErr { code: CORRUPT_VTAB, msg: "fts5: missing row ${t.rowid} from content table ${if f.content == C_USER { "${narrow_quote(f.db)}.${narrow_quote(f.c_name)}" } else { "${narrow_quote(f.db)}.${narrow_quote("${f.name}_content")}" }}" } }
+    t.ft.vals = move r
+}
+fn Conn.f5_column(mut c: Conn, f: F5, mut t: VtCur, col: i32) -> Val needs { Sys } fails { SqlErr } {
+    let n = f.cols.len()
+    if t.ft.plan == P_SPECIAL { return if col.to_u64() == n { .Int(t.ft.lo) } else { .Null } }
+    if col < 0 { return .Int(t.rowid) }
+    let k = col.to_u64()
+    if k == n { return .Int(t.ft.id) }
+    if k == n + 1 {
+        if t.ft.plan == P_SORTED && t.ft.at < t.ft.ranks.len() { return t.ft.ranks[t.ft.at].clone() }
+        if t.ft.plan != P_MATCH && t.ft.plan != P_SORTED { return .Null }
+        if !is_aux(t.ft.rank) { fail logic_err("no such function: ${t.ft.rank}") }
+        return c.f5_aux(f, mut t, t.ft.rank.clone(), t.ft.rank_args.clone())?
+    }
+    c.f5_row_values(f, mut t)?
+    let .Some(l) = t.ft.vals else { return .Null }
+    if c.locale_of(l[k]) is .Some((_, z)) { return .Text(z.clone()) }
+    l[k].clone()
+}
+
+// ---------------------------------------------------------------- what the functions ask for
+
+fn is_aux(name: str) -> bool { eq_name(name, "bm25") || eq_name(name, "highlight") || eq_name(name, "snippet") || eq_name(name, "fts5_get_locale") }
+/// The text of a column, or none.
+fn Conn.f5_col_text(mut c: Conn, f: F5, mut t: VtCur, col: i64) -> Option<Vec<u8>> needs { Sys } fails { SqlErr } {
+    if f.content == C_NOT { return .None }
+    c.f5_row_values(f, mut t) catch { e => fail if e.code == CORRUPT_VTAB { f5_corrupt() } else { e } }
+    let .Some(l) = t.ft.vals else { return .None }
+    let v = l[col.to_u64()].clone()
+    if v is .Null { .None } else { .Some(c.f5_text(v)) }
+}
+fn Conn.f5_sizes(mut c: Conn, f: F5, mut t: VtCur) -> Vec<i64> needs { Sys } fails { SqlErr } {
+    if t.ft.sizes is .Some(l) { return l.clone() }
+    let o: Vec<i64> = Vec.filled(f.cols.len(), 0)
+    if f.columnsize {
+        let r = c.sql("SELECT sz FROM ${f.t_docsize} WHERE id=?1", [.Int(t.rowid)])?
+        if r.len() == 0 { fail f5_corrupt() }
+        let b = r[0][0].bytes()
+        let i: u64 = 0
+        for k in 0..o.len() { if i >= b.len() { fail f5_corrupt() }; let (v, j) = varint(b.view_of(), i); o[k] = v.cast_signed(); i = j }
+    } else if f.content == C_NOT || f.content == C_REST { for k in 0..o.len() { if !f.unindexed[k] { o[k] = -1 } } }
+    else { for k in 0..o.len() { if !f.unindexed[k] { if c.f5_col_text(f, mut t, k.to_i64())? is .Some(z) { o[k] = f.tok.run(z.view_of()).len().to_i64() } } } }
+    t.ft.sizes = .Some(o.clone())
+    o
+}
+/// The places of all phrases in the row, in the order of the text: phrase, column, token.
+fn Conn.f5_insts(mut c: Conn, f: F5, mut t: VtCur) -> Vec<[i64; 3]> needs { Sys } fails { SqlErr } {
+    if t.ft.insts is .Some(l) { return l.clone() }
+    let l: Vec<(i64, i64)> = []
+    let n = t.ft.e.order.len()
+    if (t.ft.plan == P_MATCH || t.ft.plan == P_SORTED) && n > 0 {
+        let on: Vec<bool> = Vec.filled(t.ft.e.phrases.len(), false)
+        if t.ft.e.root is .Some(r) { t.ft.e.taken(r, t.rowid, mut on) }
+        if f.detail == F5_FULL {
+            for i in 0..n {
+                let p = t.ft.e.order[i]
+                if !on[p] { continue }
+                let k = find_id(t.ft.e.phrases[p].docs.ids, t.rowid)
+                if k >= 0 { for q in t.ft.e.phrases[p].docs.at(k.to_u64()) { l.push((q, i.to_i64())) } }
+            }
+        } else {
+            // the index does not know the places: they are found in the text again, also in what is not indexed
+            for col in 0..(if f.content == C_REST { 0 } else { f.cols.len() }) {
+                let z = c.f5_col_text(f, mut t, col.to_i64())?
+                let .Some(text) = z else { continue }
+                let w = f.tok.run(text.view_of())
+                for i in 0..n {
+                    let p = t.ft.e.order[i]
+                    if (!on[p] && !t.ft.again) || t.ft.e.phrases[p].terms.len() == 0 { continue }
+                    if t.ft.e.nodes[t.ft.e.phrases[p].node].cols is .Some(cs) { if !cs.contains(col.to_i64()) { continue } }
+                    let term = t.ft.e.phrases[p].terms[0].clone()
+                    for j in 0..w.len() {
+                        let x = w.get(j)
+                        if x == term.z.view_of() || (term.prefix && x.len() > term.z.len() && x[0..term.z.len()] == term.z.view_of()) { l.push(((col.to_i64() << 32) + j.to_i64(), i.to_i64())) }
+                    }
+                }
+            }
+        }
+        if t.ft.again {
+            let there: Vec<bool> = Vec.filled(on.len(), false)
+            for (_, i) in l { there[t.ft.e.order[i.to_u64()]] = true }
+            if t.ft.e.root is .Some(r) { let _ = t.ft.e.holds(r, mut there); () }
+            let kept: Vec<(i64, i64)> = []
+            for (q, i) in l { if there[t.ft.e.order[i.to_u64()]] { kept.push((q, i)) } }
+            l = move kept
+        }
+        l.sort()
+    }
+    let o: Vec<[i64; 3]> = []
+    for (q, i) in l { o.push([i, q >> 32, q & 0xFFFFFFFF]) }
+    t.ft.insts = .Some(o.clone())
+    o
+}
+fn FtCur.phrase_size(t: FtCur, i: i64) -> i64 { t.e.phrases[t.e.order[i.to_u64()]].terms.len().to_i64() }
+
+fn Conn.f5_aux(mut c: Conn, f: F5, mut t: VtCur, name: str, args: Vec<Val>) -> Val needs { Sys } fails { SqlErr } {
+    if eq_name(name, "bm25") { return real_val(c.f5_bm25(f, mut t, args)?) }
+    let n = f.cols.len().to_i64()
+    if eq_name(name, "highlight") {
+        if args.len() != 3 { fail logic_err("wrong number of arguments to function highlight()") }
+        let col = args[0].to_int()
+        if col < 0 || col >= n { return text_val("") }
+        let .Some(z) = c.f5_col_text(f, mut t, col)? else { return .Null }
+        let h = Marker { z: move z, open: args[1].bytes(), close: args[2].bytes(), col, insts: c.f5_insts(f, mut t)?, sizes: phrase_sizes(t.ft) }
+        h.step()
+        h.run(f)
+        if h.on { h.put_close() }
+        h.upto(h.z.len())
+        return .Text(move h.out)
+    }
+    if eq_name(name, "snippet") { return c.f5_snippet(f, mut t, args)? }
+    if args.len() != 1 { fail logic_err("wrong number of arguments to function fts5_get_locale()") }
+    let .Int(col) = args[0].to_number() else { fail logic_err("non-integer argument passed to function fts5_get_locale()") }
+    if col < 0 || col >= n { fail plain_err(25) }
+    if !f.locale { return .Null }
+    c.f5_row_values(f, mut t)?
+    let .Some(l) = t.ft.vals else { return .Null }
+    if c.locale_of(l[col.to_u64()]) is .Some((loc, _)) { return .Text(loc.clone()) }
+    if f.content == C_OWN { l[(n + col).to_u64()].clone() } else { .Null }
+}
+fn Conn.f5_bm25(mut c: Conn, f: F5, mut t: VtCur, weights: Vec<Val>) -> f64 needs { Sys } fails { SqlErr } {
+    let n = t.ft.e.order.len()
+    if t.ft.idf is .None {
+        let (rows, sums) = c.f5_totals(f)?
+        if rows <= 0 { fail f5_corrupt() }
+        let all: i64 = 0
+        for x in sums { all += x }
+        t.ft.avg = all.to_f64() / rows.to_f64()
+        let l: Vec<f64> = []
+        let s = c.f5_read_structure(f)?
+        for i in 0..n {
+            // SQLite has a cursor for this, which takes a number
+            c.cursor_ids += 1
+            let p = t.ft.e.phrases[t.ft.e.order[i]].clone()
+            let node = t.ft.e.nodes[p.node].clone()
+            // the rows of the phrase alone, wherever they are
+            let hits = if node.near.len() == 1 && t.ft.lo == std.i64.MIN && t.ft.hi == std.i64.MAX && node.ids.len() > 0 { node.ids.len() } else { c.f5_phrase(f, s, p, node.cols.clone(), std.i64.MIN, std.i64.MAX)?.ids.len() }
+            let x = exact_ln((rows.to_f64() - hits.to_f64() + 0.5) / (hits.to_f64() + 0.5))
+            l.push(if x <= 0.0 { 0.000001 } else { x })
+        }
+        t.ft.idf = .Some(move l)
+    }
+    let freq: Vec<f64> = Vec.filled(n, 0.0)
+    for x in c.f5_insts(f, mut t)? { freq[x[0].to_u64()] += if x[1] < weights.len().to_i64() { weights[x[1].to_u64()].to_real() } else { 1.0 } }
+    let d: i64 = 0
+    for x in c.f5_sizes(f, mut t)? { d += x }
+    let score: f64 = 0.0
+    if t.ft.idf is .Some(idf) { for i in 0..n { score += idf[i] * ((freq[i] * (1.2 + 1.0)) / (freq[i] + 1.2 * (1.0 - 0.75 + 0.75 * d.to_f64() / t.ft.avg))) } }
+    -1.0 * score
+}
+fn phrase_sizes(t: FtCur) -> Vec<i64> { let o: Vec<i64> = []; for i in 0..t.e.order.len() { o.push(t.phrase_size(i.to_i64())) }; o }
+
+/// Puts marks around phrases, as fts5HighlightCb does. Phrases that overlap are one.
+struct Marker {
+    z: Vec<u8>
+    open: Vec<u8>
+    close: Vec<u8>
+    col: i64
+    insts: Vec<[i64; 3]>
+    sizes: Vec<i64>
+    at: u64 = 0
+    /// The phrase that is next: its first and last token, or -1.
+    from: i64 = -1
+    to: i64 = -1
+    /// The tokens of a snippet, if it is one.
+    first: i64 = 0
+    last: i64 = -1
+    pos: i64 = 0
+    done: u64 = 0
+    on: bool = false
+    out: Vec<u8> = []
+}
+fn Marker.step(mut m: Marker) {
+    m.from = -1
+    m.to = -1
+    while m.at < m.insts.len() {
+        let x = m.insts[m.at]
+        if x[1] == m.col {
+            let e = x[2] - 1 + m.sizes[x[0].to_u64()]
+            if m.from < 0 { m.from = x[2]; m.to = e } else if x[2] <= m.to { if e > m.to { m.to = e } } else { return }
+        }
+        m.at += 1
+    }
+}
+fn Marker.upto(mut m: Marker, to: u64) { if to > m.done { m.out.push_bytes(m.z[m.done..to]) }; m.done = to }
+fn Marker.put_open(mut m: Marker) { m.out.push_bytes(m.open.view_of()); m.on = true }
+fn Marker.put_close(mut m: Marker) { m.out.push_bytes(m.close.view_of()); m.on = false }
+fn Marker.run(mut m: Marker, f: F5) {
+    let w = f.tok.run(m.z.view_of())
+    for i in 0..w.len() { m.token(w.from[i].to_u64(), w.to[i].to_u64()) }
+}
+fn Marker.token(mut m: Marker, a: u64, b: u64) {
+    let p = m.pos
+    m.pos += 1
+    if m.last >= 0 {
+        if p < m.first || p > m.last { return }
+        if m.first != 0 && p == m.first { m.done = a }
+    }
+    if m.on && (p <= m.from || m.from < 0) && a >= m.done { m.put_close() }
+    if p == m.from && !m.on { m.upto(a); m.put_open(); m.done = a }
+    if p == m.to {
+        if !m.on { m.put_open() }
+        m.upto(b)
+        m.step()
+    }
+    if p == m.last {
+        if m.on {
+            if m.from >= 0 && p >= m.from { m.upto(b) }
+            m.put_close()
+        }
+        m.upto(b)
+    }
+}
+/// How good a piece of a column is, and where it best begins.
+fn piece_score(insts: Vec<[i64; 3]>, sizes: Vec<i64>, whole: i64, col: i64, pos: i64, n: i64) -> (i64, i64) {
+    let seen: Vec<bool> = Vec.filled(sizes.len(), false)
+    let score: i64 = 0
+    let first: i64 = -1
+    let last: i64 = 0
+    for x in insts {
+        if x[1] != col || x[2] < pos || x[2] >= pos + n { continue }
+        let p = x[0].to_u64()
+        score += if seen[p] { 1 } else { 1000 }
+        seen[p] = true
+        if first < 0 { first = x[2] }
+        last = x[2] + sizes[p]
+    }
+    let at = first - (n - (last - first)) / 2
+    if at + n > whole { at = whole - n }
+    (score, if at < 0 { 0 } else { at })
+}
+fn Conn.f5_snippet(mut c: Conn, f: F5, mut t: VtCur, args: Vec<Val>) -> Val needs { Sys } fails { SqlErr } {
+    if args.len() != 5 { fail logic_err("wrong number of arguments to function snippet()") }
+    let want = args[0].to_int()
+    let n = args[4].to_int()
+    let insts = c.f5_insts(f, mut t)?
+    let sizes = phrase_sizes(t.ft)
+    let best: i64 = 0
+    let col = if want >= 0 { want } else { 0 }
+    let start: i64 = 0
+    let size: i64 = 0
+    for i in 0..f.cols.len().to_i64() {
+        if want >= 0 && want != i { continue }
+        let z = c.f5_col_text(f, mut t, i)? ?? []
+        let whole = c.f5_sizes(f, mut t)?[i.to_u64()]
+        // where sentences begin
+        let begin: Vec<i64> = []
+        let w = f.tok.run(z.view_of())
+        for k in 0..w.len() {
+            if k == 0 { begin.push(0); continue }
+            let j = w.from[k].to_i64() - 1
+            let ch: u8 = 0
+            while j >= 0 { ch = z[j.to_u64()]; if ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r' { break }; j -= 1 }
+            if j != w.from[k].to_i64() - 1 && (ch == '.' || ch == ':') { begin.push(k.to_i64()) }
+        }
+        for x in insts {
+            if x[1] != i { continue }
+            if x[2] > whole { fail f5_corrupt() }
+            let (s, at) = piece_score(insts, sizes, whole, i, x[2], n)
+            if s > best { best = s; col = i; start = at; size = whole }
+            if begin.len() > 0 && whole > n {
+                let j: u64 = 0
+                while j + 1 < begin.len() { if begin[j + 1] > x[2] { break }; j += 1 }
+                if begin[j] < x[2] {
+                    let (s2, _) = piece_score(insts, sizes, whole, i, begin[j], n)
+                    let s3 = s2 + (if begin[j] == 0 { 120 } else { 100 })
+                    if s3 > best { best = s3; col = i; start = begin[j]; size = whole }
+                }
+            }
+        }
+    }
+    if col >= f.cols.len().to_i64() { fail plain_err(25) }
+    let .Some(z) = c.f5_col_text(f, mut t, col)? else { return .Null }
+    if size == 0 { size = c.f5_sizes(f, mut t)?[col.to_u64()] }
+    let m = Marker { z: move z, open: args[1].bytes(), close: args[2].bytes(), col, insts, sizes, first: start, last: start + n - 1 }
+    m.step()
+    if start > 0 { m.out.push_bytes(args[3].bytes().view_of()) }
+    while m.from >= 0 && m.from < start { m.step() }
+    m.run(f)
+    if m.on { m.put_close() }
+    if m.last >= size - 1 { m.upto(m.z.len()) } else { m.out.push_bytes(args[3].bytes().view_of()) }
+    .Text(move m.out)
+}
+
+// ---------------------------------------------------------------- fts5vocab
+
+/// Which table, and what is shown of it: 0 terms, 1 terms in columns, 2 all places.
+pub struct Vocab { db: str, table: str, kind: u8 }
+fn Conn.vocab_make(mut c: Conn, mut v: Vtab) -> str fails { SqlErr } {
+    let temp = c.dbs[v.db.to_u64()].name == "temp"
+    if v.args.len() != 2 && !(temp && v.args.len() == 3) { fail logic_err("wrong number of vtable arguments") }
+    let n = v.args.len()
+    let kind = lower_name(dequote(v.args[n - 1]))
+    let k: u8 = match kind { "row" => 0, "col" => 1, "instance" => 2, _ => fail logic_err("fts5vocab: unknown table type: ${quote_text(dequote(v.args[n - 1]))}") }
+    v.kind = .Vocab(Vocab { db: if n == 3 { dequote(v.args[0]) } else { c.dbs[v.db.to_u64()].name.clone() }, table: dequote(v.args[n - 2]), kind: k })
+    if k == 0 { "CREATE TABlE vocab(term, doc, cnt)" } else if k == 1 { "CREATE TABlE vocab(term, col, doc, cnt)" } else { "CREATE TABlE vocab(term, doc, col, offset)" }
+}
+fn best_vocab(mut q: VPick) {
+    let at: [i64; 3] = [-1; 3]
+    for i in 0..q.cons.len() {
+        let x = q.cons[i]
+        if !x.usable || x.col != 0 { continue }
+        if x.op == VC_EQ { at[0] = i.to_i64() } else if x.op == VC_GT || x.op == VC_GE { at[1] = i.to_i64() } else if x.op == VC_LT || x.op == VC_LE { at[2] = i.to_i64() }
+    }
+    q.num = (q.cols & 255).to_i32()
+    q.cost = 1000000.0
+    if at[0] >= 0 { q.num |= 256; q.cons[at[0].to_u64()].arg = 1; q.cost = 100.0 }
+    else {
+        let n: i32 = 0
+        if at[1] >= 0 { q.num |= 512; n += 1; q.cons[at[1].to_u64()].arg = n; q.cost /= 2.0 }
+        if at[2] >= 0 { q.num |= 1024; n += 1; q.cons[at[2].to_u64()].arg = n; q.cost /= 2.0 }
+    }
+    if q.order.len() == 1 { if q.order[0] == (0, false) { q.sorted = true } }
+}
+fn Conn.vocab_filter(mut c: Conn, w: Vocab, mut t: VtCur, num: i32, args: Vec<Val>) needs { Sys } fails { SqlErr } {
+    t.args = []
+    let low: Vec<u8> = ['0']
+    let high: Option<Vec<u8>> = .None
+    if (num & 256) != 0 { low.push_bytes(args[0].bytes().view_of()); high = .Some(low.clone()) }
+    else {
+        let i: u64 = 0
+        if (num & 512) != 0 { low.push_bytes(args[0].bytes().view_of()); i = 1 }
+        if (num & 1024) != 0 { let h: Vec<u8> = ['0']; h.push_bytes(args[i].bytes().view_of()); high = .Some(move h) }
+    }
+    t.args = [.Blob(low), if high is .Some(h) { .Blob(h.clone()) } else { .Null }]
+    t.rowid = 0
+    c.vocab_more(w, mut t)?
+    t.eof = t.rows.len() == 0
+    t.rowid = 1
+}
+/// Reads the next terms, from the one in `args`.
+fn Conn.vocab_more(mut c: Conn, w: Vocab, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    t.rows = []
+    t.at = 0
+    if t.args.len() == 0 { return }
+    let key = t.args[0].bytes()
+    let d = c.db(w.db)
+    let k: i64 = -1
+    if d >= 0 {
+        c.load(d.to_u64())?
+        let i = c.dbs[d.to_u64()].table(w.table)
+        if i >= 0 { let r = TabRef { db: d.to_u32(), no: i.to_u32() }; if c.dbs[d.to_u64()].tabs[i.to_u64()].kind == 'x' { c.connect(r)?; k = c.dbs[d.to_u64()].tabs[i.to_u64()].vtab.to_i64() - 1 } }
+    }
+    if k >= 0 { if !(c.vtabs[k.to_u64()].kind is .Fts5(_)) { k = -1 } }
+    if k < 0 { fail logic_err("no such fts5 table: ${w.db}.${w.table}") }
+    let kind = std.mem.replace(mut c.vtabs[k.to_u64()].kind, .None)
+    let r: Result<(), SqlErr> = .Ok(())
+    let next: Vk = match move kind { .Fts5(f) => { let g = move f; r = try c.vocab_read(w, mut g, mut t, key); .Fts5(g) }, x => x }
+    c.vtabs[k.to_u64()].kind = move next
+    r?
+}
+fn Conn.vocab_read(mut c: Conn, w: Vocab, mut f: F5, mut t: VtCur, key: Vec<u8>) needs { Sys } fails { SqlErr } {
+    let _ = c.f5_fresh(mut f)?
+    c.f5_flush(mut f)?
+    let s = c.f5_read_structure(f)?
+    let m = c.f5_merged(f, s, key)?
+    while c.f5_next_docs(f, mut m, ['0'], F5_PREFIX, std.i64.MIN, std.i64.MAX)? {
+        if !(t.args[1] is .Null) { if m.term.view_of().cmp(t.args[1].bytes().view_of()) == .Greater { t.args = []; return } }
+        let term: Val = .Text(m.term[1..m.term.len()].to_vec())
+        let d = docs_places(f, m.docs, .None)?
+        if d.ids.len() == 0 { continue }
+        if w.kind == 0 {
+            t.rows.push([term, .Int(d.ids.len().to_i64()), if f.detail == F5_FULL { .Int(d.pos.len().to_i64()) } else { .Null }])
+        } else if w.kind == 1 {
+            if f.detail == F5_NONE { t.rows.push([term, .Null, .Int(d.ids.len().to_i64()), .Null]) }
+            else {
+                let docs: Vec<i64> = Vec.filled(f.cols.len(), 0)
+                let cnt: Vec<i64> = Vec.filled(f.cols.len(), 0)
+                for i in 0..d.ids.len() {
+                    let was: i64 = -1
+                    for q in d.at(i) { let col = if f.detail == F5_FULL { q >> 32 } else { q }; if col < 0 || col >= f.cols.len().to_i64() { fail f5_corrupt() }; cnt[col.to_u64()] += 1; if col != was { docs[col.to_u64()] += 1; was = col } }
+                }
+                for i in 0..docs.len() { if docs[i] > 0 { t.rows.push([term.clone(), text_val(f.cols[i]), .Int(docs[i]), if f.detail == F5_FULL { .Int(cnt[i]) } else { .Null }]) } }
+            }
+        } else {
+            for i in 0..d.ids.len() {
+                if f.detail == F5_NONE { t.rows.push([term.clone(), .Int(d.ids[i]), .Null, .Null]) }
+                for q in d.at(i) {
+                    let col = if f.detail == F5_FULL { q >> 32 } else { q }
+                    if col < 0 || col >= f.cols.len().to_i64() { fail f5_corrupt() }
+                    t.rows.push([term.clone(), .Int(d.ids[i]), text_val(f.cols[col.to_u64()]), if f.detail == F5_FULL { .Int(q & 0xFFFFFFFF) } else { .Null }])
+                }
+            }
+        }
+        // the index may change before the next rows are wanted: they begin behind this term
+        if t.rows.len() >= 1000 { let k = m.term.clone(); k.push(0); t.args[0] = .Blob(move k); return }
+    }
+    t.args = []
+}
+fn Conn.vocab_next(mut c: Conn, w: Vocab, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    t.at += 1
+    t.rowid += 1
+    if t.at >= t.rows.len() { c.vocab_more(w, mut t)? }
+    t.eof = t.at >= t.rows.len()
+}

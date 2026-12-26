@@ -1,0 +1,236 @@
+/// The quick match finders of the zstd encoder: one hash table (levels up to 2) and two (3 and 4).
+///
+/// All finders work on places in one buffer that holds a dictionary, the history and the block. They look at
+/// the same places in the same order as the reference encoder and so find the same sequences.
+namespace bode.zstd
+
+/// The part of the buffer that is to be compressed, and how far back matches may lie.
+@derive(Copy) struct Span {
+    start: u64
+    end: u64
+    /// The first place that may be used; nothing older is known.
+    low: u64
+    /// The size of the window.
+    window: u64
+    /// A dictionary is still in reach: then everything from `low` on is.
+    dict: bool = false
+}
+@inline @overflow(wrap) fn Span.lowest(k: Span, at: u64) -> u64 { if !k.dict && at - k.low > k.window { at - k.window } else { k.low } }
+
+@inline fn load32(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+@inline fn load64(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+
+/// How to hash the next `len` bytes: they are moved to the top of a word and multiplied.
+@derive(Copy) struct Hash { shift: u64, prime: u64, down: u64 }
+@overflow(wrap) fn Hash.of(len: u64, log: u64) -> Hash {
+    let prime: u64 = match len { 3 => 506832829, 4 => 2654435761, 5 => 889523592379, 6 => 227718039650203, 7 => 58295818150454627, _ => 0xCF1BBCDCB7A56463 }
+    Hash { shift: 64 - 8 * std.num.min(len, 8), prime, down: 64 - log }
+}
+@inline @overflow(wrap) fn Hash.at(h: Hash, b: [u8], i: u64) -> u64 { ((load64(b, i) << (h.shift & 63)) * h.prime) >> (h.down & 63) }
+
+/// How many bytes at `i` are as those at `m`, up to `end`.
+@inline @overflow(wrap) fn same(b: [u8], i: u64, m: u64, end: u64) -> u64 {
+    let n = i
+    let back = i - m
+    while n + 8 <= end {
+        let d = load64(b, n) ^ load64(b, n - back)
+        if d != 0 { return n + (std.u64.trailing_zeros(d) >> 3) - i }
+        n += 8
+    }
+    while n < end && b[n] == b[n - back] { n += 1 }
+    n - i
+}
+
+/// Offsets that reach too far back at the start of a block are kept for later ones.
+struct Kept { a: u64 = 0, b: u64 = 0 }
+@inline fn Kept.take(mut s: Kept, mut a: u64, mut b: u64, most: u64) {
+    if b > most { s.b = b; b = 0 }
+    if a > most { s.a = a; a = 0 }
+}
+@inline fn Kept.give(s: Kept, a: u64, b: u64, mut r: Reps) {
+    let second = if s.a != 0 && a != 0 { s.a } else { s.b }
+    r.a = if a != 0 { a } else { s.a }
+    r.b = if b != 0 { b } else { second }
+}
+
+/// One hash table. Gives where the last literals begin.
+@overflow(wrap) fn fast(b: [u8], mut t: [u32], mut q: Seqs, mut r: Reps, k: Span, p: Params) -> u64 {
+    let h = Hash.of(std.num.max(p.min_match, 4), p.hash)
+    let least = p.target + (if p.target == 0 { 1u64 } else { 0u64 }) + 1
+    let end = k.end
+    let low = k.lowest(end)
+    let limit = end - 8
+    let anchor = k.start
+    let i0 = k.start + (if k.start == low { 1u64 } else { 0u64 })
+    let (o1, o2) = (r.a, r.b)
+    let kept = Kept {}
+    kept.take(mut o1, mut o2, i0 - k.lowest(i0))
+    loop {
+        let step = least
+        let further = i0 + 128
+        let i1 = i0 + 1
+        let i2 = i0 + step
+        let i3 = i2 + 1
+        if i3 >= limit { break }
+        let h0 = h.at(b, i0)
+        let h1 = h.at(b, i1)
+        let m = t[h0].to_u64()
+        let now: u64 = 0
+        let (len, off): (u64, u64) = (0, 0)
+        loop {
+            let last = load32(b, i2 - o1)
+            now = i0
+            t[h0] = now.to_u32()
+            if load32(b, i2) == last && o1 > 0 {
+                i0 = i2
+                let d: u64 = if b[i0 - 1] == b[i0 - 1 - o1] { 1 } else { 0 }
+                i0 -= d
+                len = d + 4
+                off = 1
+                t[h1] = i1.to_u32()
+                break
+            }
+            if m >= low && load32(b, m) == load32(b, i0) { t[h1] = i1.to_u32(); break }
+            m = t[h1].to_u64()
+            h0 = h1
+            h1 = h.at(b, i2)
+            i0 = i1
+            i1 = i2
+            i2 = i3
+            now = i0
+            t[h0] = now.to_u32()
+            if m >= low && load32(b, m) == load32(b, i0) { if step <= 4 { t[h1] = i1.to_u32() }; break }
+            m = t[h1].to_u64()
+            h0 = h1
+            h1 = h.at(b, i2)
+            i0 = i1
+            i1 = i2
+            i2 = i0 + step
+            i3 = i1 + step
+            if i2 >= further { step += 1; further += 128 }
+            if i3 >= limit { off = 2; break }
+        }
+        if off == 2 { break }
+        if off == 0 {
+            o2 = o1
+            o1 = i0 - m
+            off = o1 + 3
+            len = 4
+            while i0 > anchor && m > low && b[i0 - 1] == b[m - 1] { i0 -= 1; m -= 1; len += 1 }
+        }
+        let d = if off == 1 { o1 } else { off - 3 }
+        len += same(b, i0 + len, i0 + len - d, end)
+        q.push(b[anchor..i0], off, len)
+        i0 += len
+        anchor = i0
+        if i0 > limit { continue }
+        t[h.at(b, now + 2)] = (now + 2).to_u32()
+        t[h.at(b, i0 - 2)] = (i0 - 2).to_u32()
+        while o2 > 0 && i0 <= limit && load32(b, i0) == load32(b, i0 - o2) {
+            let n = same(b, i0 + 4, i0 + 4 - o2, end) + 4
+            let x = o2
+            o2 = o1
+            o1 = x
+            t[h.at(b, i0)] = i0.to_u32()
+            i0 += n
+            q.push(b[anchor..anchor], 1, n)
+            anchor = i0
+        }
+    }
+    kept.give(o1, o2, mut r)
+    anchor
+}
+
+/// Two hash tables, one for matches of at least 8 bytes.
+@overflow(wrap) fn double_fast(b: [u8], mut tl: [u32], mut ts: [u32], mut q: Seqs, mut r: Reps, k: Span, p: Params) -> u64 {
+    let hl = Hash.of(8, p.hash)
+    let hs = Hash.of(std.num.max(p.min_match, 4), p.chain)
+    let end = k.end
+    let low = k.lowest(end)
+    let limit = end - 8
+    let anchor = k.start
+    let i = k.start + (if k.start == low { 1u64 } else { 0u64 })
+    let (o1, o2) = (r.a, r.b)
+    let kept = Kept {}
+    kept.take(mut o1, mut o2, i - k.lowest(i))
+    loop {
+        let step: u64 = 1
+        let further = i + 256
+        let i1 = i + step
+        if i1 > limit { break }
+        let hl0 = hl.at(b, i)
+        let ml = tl[hl0].to_u64()
+        let now: u64 = 0
+        let hl1: u64 = 0
+        // 0 nothing, 1 the last offset, 2 a match
+        let found: u8 = 0
+        let (len, off): (u64, u64) = (0, 0)
+        loop {
+            let hs0 = hs.at(b, i)
+            let ms = ts[hs0].to_u64()
+            now = i
+            tl[hl0] = now.to_u32()
+            ts[hs0] = now.to_u32()
+            if o1 > 0 && load32(b, i + 1 - o1) == load32(b, i + 1) {
+                len = same(b, i + 5, i + 5 - o1, end) + 4
+                i += 1
+                found = 1
+                break
+            }
+            hl1 = hl.at(b, i1)
+            if ml >= low && load64(b, ml) == load64(b, i) {
+                len = same(b, i + 8, ml + 8, end) + 8
+                off = i - ml
+                while i > anchor && ml > low && b[i - 1] == b[ml - 1] { i -= 1; ml -= 1; len += 1 }
+                found = 2
+                break
+            }
+            let next = tl[hl1].to_u64()
+            if ms >= low && load32(b, ms) == load32(b, i) {
+                len = same(b, i + 4, ms + 4, end) + 4
+                off = i - ms
+                if next >= low && load64(b, next) == load64(b, i1) {
+                    let n = same(b, i1 + 8, next + 8, end) + 8
+                    if n > len { i = i1; len = n; off = i - next; ms = next }
+                }
+                while i > anchor && ms > low && b[i - 1] == b[ms - 1] { i -= 1; ms -= 1; len += 1 }
+                found = 2
+                break
+            }
+            if i1 >= further { step += 1; further += 256 }
+            i = i1
+            i1 += step
+            hl0 = hl1
+            ml = next
+            if i1 > limit { break }
+        }
+        if found == 0 { break }
+        if found == 2 {
+            o2 = o1
+            o1 = off
+            if step < 4 { tl[hl1] = i1.to_u32() }
+            q.push(b[anchor..i], off + 3, len)
+        } else { q.push(b[anchor..i], 1, len) }
+        i += len
+        anchor = i
+        if i > limit { continue }
+        let x = now + 2
+        tl[hl.at(b, x)] = x.to_u32()
+        tl[hl.at(b, i - 2)] = (i - 2).to_u32()
+        ts[hs.at(b, x)] = x.to_u32()
+        ts[hs.at(b, i - 1)] = (i - 1).to_u32()
+        while i <= limit && o2 > 0 && load32(b, i) == load32(b, i - o2) {
+            let n = same(b, i + 4, i + 4 - o2, end) + 4
+            let y = o2
+            o2 = o1
+            o1 = y
+            ts[hs.at(b, i)] = i.to_u32()
+            tl[hl.at(b, i)] = i.to_u32()
+            i += n
+            q.push(b[anchor..anchor], 1, n)
+            anchor = i
+        }
+    }
+    kept.give(o1, o2, mut r)
+    anchor
+}
