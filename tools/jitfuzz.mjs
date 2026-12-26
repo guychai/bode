@@ -125,7 +125,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 60);
+    const pick = r.int(d > 2 ? 15 : 63);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -189,6 +189,12 @@ class Maker {
       case 57: { const v = `v${this.names++}`; return `${pad}{ function ${v}(a, b) { ${r.of(['this.a = a; this.b = b;', 'if (new.target) this.t = 1; return a;', 'this.a = a; return { b };', '"use strict"; if (this) this.x = x;'])} } ${r.of(['', `${v}.prototype.a = 7;`, `${v}.prototype = Base.prototype;`, `${v}.p = 1;`])} log(${r.of([`new ${v}(${this.num(2)})`, `${v}.call(o, 1, 2)`, `new ${v}(x, y, c) instanceof ${v}`, `Object.getOwnPropertyNames(${v}).length`, `${v}.prototype.constructor === ${v}`, `Object.keys(${v})`, `${v}.length + ${v}.name`])}); }\n`; }
       case 58: { const a = Array.from({ length: r.int(6) }, () => this.any()).join(', '); return `${pad}log(${r.of(['who', 'few', 'more', 'inst.over', 'MANY[c & 15].add', '((a, b, ...c) => [a, b, c.length])', '(() => 1)'])}(${a}));\n`; }
       case 59: return `${pad}if ((c & 7) === ${r.int(8)}) gc();\n`;
+      case 60: case 61: case 62: { // keys that are worked out, on objects of all kinds
+        const v = `DICTS[(${this.loops.length ? r.of(this.loops) : 'c'} * ${r.of(['1', '3', '0'])} + ${r.int(10)} & 15) % 10]`, i = this.loops.length ? r.of(this.loops) : 'c';
+        const k = () => r.of(['"a"', '"length"', '"4"', '"" + (# & 7)', '"k" + (# & 15)', '# & 7', '#', '-0', '1.5', 'key', 'KEYS[# & 7]', 'KEYS[(# * 3) & 7]', 'z', '"constructor"', '"up"', 'x']).replace('#', i);
+        return `${pad}try { ${r.of([`z = ${v}[${k()}]`, `log(${v}[${k()}])`, `log((${k()}) in ${v})`, `if ((${k()}) in ${v}) c++`, `${v}[${k()}] = ${this.num(2)}`, `${v}[${k()}] = ${this.any()}`, `${v}[${k()}] |= 1`, `delete ${v}[${k()}]`,
+          `{ const d = ${v}, k = ${k()}; if (!(k in d)) d[k] = x; log(d[k]); }`, `DICTS[${r.int(10)}] = ${r.of(['Object.create(null)', '{}', '[1, 2, , 4]', 'Object.create(DICTS[1])', 'Object.freeze([1, 2])', '{ 4: x, a: y }'])}`])}; } catch (e) { log(e); }\n`;
+      }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -255,6 +261,7 @@ function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }
 function few() { return arguments.length + (arguments[1] === undefined ? 0 : 10); }
 function more(a, b, c, d, e) { return [a, b, c, d, e, arguments.length]; }
 const mp = new Map([[1, "one"], ["p", 2]]), st = new Set(["k1", 0]), wm = new WeakMap(), ws = new WeakSet();
+const KEYS = ["a", "4", 4, "k3", "none", 1, "length", "k11"], DICTS = [Object.create(null), {}, [1, 2, , 4], Object.create({ up: 1, 4: "four" }), many, Object.freeze([1, 2]), new Float32Array(5), Object.freeze({ a: 1, 4: 2 }), who, Object.assign(Object.create(null), { a: 1, 2: 3 })];
 const Shared = { said: 1, none: undefined, add(n) { return (this.p | 0) + n; } };
 const MANY = Array.from({ length: 16 }, (_, i) => {
   if (i === 5) return [1, 2, 3]; if (i === 9) return Object.assign(Object.create(null), { p: 1, add: Shared.add }); if (i === 11) return Object.freeze({ p: 5, q: 1, add: Shared.add }); if (i === 13) return new Sub(3);
