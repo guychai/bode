@@ -32,7 +32,12 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
-| `defer.blood` | Library functions compiled at their first call |
+| `defer.blood` | Functions compiled at their first call |
+| `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
+| `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
+| `raw_iter.blood` | Going through arrays, sets, maps and strings without an iterator object |
+| `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
+| `stand_in.blood` | JavaScript that stands in for `forEach`, `map`, `sort` and others that call back |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
@@ -91,10 +96,18 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
   environments everywhere, and a new one in each round of a loop.
-- **Iteration** of built-in iterators takes values without result objects (`iter_step`).
+- **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
+  either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, set, map or string itself. Sets and maps
+  count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does.
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
+- **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
+  (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
-- **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
-  (`defer.blood`). A compile error in a library function therefore only shows when it is called.
+- **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
+  hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
+  such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
+  those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
+  wait, `never` none; the suites have to pass with both.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers. The
   library falls back to its JavaScript for arguments that need an error or a conversion.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
@@ -1030,6 +1043,8 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_mark` | The collector's marking and sweeping |
+| `jit_inline` | Small functions as a part of the code that calls them |
+| `jit_gen` | Loops over generators |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -1065,8 +1080,27 @@ as well when it does the `Return`. `jit_step` has a short way to native function
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
 
+**Calls without a call** (`jit_inline.blood`). When the function that a call will find is known, its instructions are translated in place of the call, constructors
+included. Its values get the slots they would have after a real call, and no frame is made. Only who looks from outside could miss one, so the frames are made on
+the way out (`write_builds`), before an exit gives its number: traces, `arguments`, the debugger and the interpreter find what they always do. A function that
+turns out to need its frame each time is made again without this.
+
+**Methods that stay.** Code that calls a method of a prototype would have to compare its value each time. Instead it *pins* the property (`jit_pin`): the flag `F_PINNED` makes
+every store go through `replace_prop_at`, which reshapes the prototype and so advances `vm.epoch`, and the code only looks at the epoch. A property that was changed once is `F_LOOSE` and never pinned
+again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
+
+**Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
+a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function.
+
+**What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
+another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
+
+**Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
+
 **Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
 survive `jit_outdate`; the interpreter goes on then.
+A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
+its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 
 **Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.

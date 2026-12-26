@@ -82,6 +82,10 @@ pub const CA_ROOM: u8 = 12
 pub const CA_LIST: u8 = 13
 /// It is object `v`.
 pub const CA_SAME: u8 = 14
+/// The object is a set (v = 1) or a map (v = 0), and not a weak one.
+pub const CA_COLL: u8 = 15
+/// The object had shape `v` before something that can have changed it.
+pub const CA_WAS: u8 = 16
 
 @derive(Copy, Eq)
 pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8 }
@@ -120,6 +124,7 @@ pub struct JitFun {
     /// It has handlers of exceptions.
     catches: bool
     derived: bool
+    is_generator: bool
     /// How many ways lead to an instruction, up to 2, or WAYS_LOOP.
     ways: Vec<u8>
     /// By instruction: whether paths that began with a step of the interpreter meet there. Without that each of them would have the rest of the function for
@@ -291,6 +296,8 @@ pub struct Jc {
     rare: bool = false
     /// The function could not be translated.
     failed: bool = false
+    /// Which check said so.
+    fault: u32 = 0
 }
 
 // ---------------------------------------------------------------- registers
@@ -310,17 +317,38 @@ pub fn Jc.pin(mut c: Jc, r: u8) {
     c.used[r.to_u64()] = c.clock
 }
 
+/// What it costs to take register `r` away. A number that goes home and comes back is slow, more so if each round of a loop waits for the last one's;
+/// an address is found again without anybody waiting for it.
+priv fn Jc.price(c: Jc, r: u8) -> u32 {
+    let known = false
+    for f in c.facts { if f.r1 == r || f.r2 == r { known = true; break } }
+    let most: u32 = 0
+    for i in 0..c.slots.len() {
+        if c.register(i) != r || !c.is_live(c.pc, i) { continue }
+        most = std.num.max(most, if c.slots[i].ty == TY_INT && c.slots[i].dirty { 3 } else { 2 })
+    }
+    if most > 0 { return most }
+    // what was used just now will be needed again
+    if known && c.used[r.to_u64()] + 3 > c.clock { 2 } else if known { 1 } else { 0 }
+}
+
+/// Notes that this cannot be translated, and which check said so for the log.
+@inline(never)
+pub fn Jc.give_up(mut c: Jc, why: u32) { if !c.failed { c.failed = true; c.fault = why } }
+
 /// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
 pub fn Jc.take(mut c: Jc) -> u8 {
     for r in POOL {
         if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); return r }
     }
     let best = NO_REG
+    let least: u32 = 0
     for r in POOL {
         if c.pins & reg_bit(r) != 0 { continue }
-        if best == NO_REG || c.used[r.to_u64()] < c.used[best.to_u64()] { best = r }
+        let price = c.price(r)
+        if best == NO_REG || price < least || (price == least && c.used[r.to_u64()] < c.used[best.to_u64()]) { best = r; least = price }
     }
-    if best == NO_REG { c.failed = true; return RBX }
+    if best == NO_REG { c.give_up(8); return RBX }
     c.evict(best)
     c.pin(best)
     best
@@ -335,7 +363,7 @@ pub fn Jc.take_x(mut c: Jc) -> u8 {
         if c.pins & reg_bit(r) != 0 { continue }
         if best == NO_REG || c.used[r.to_u64()] < c.used[best.to_u64()] { best = r }
     }
-    if best == NO_REG { c.failed = true; return 2 }
+    if best == NO_REG { c.give_up(9); return 2 }
     c.evict(best)
     c.pin(best)
     best - 16
@@ -355,7 +383,10 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         let f = c.facts[i]
         if f.r1 == r || f.r2 == r { c.drop_fact(i) } else { i += 1 }
     }
-    for i in 0..c.slots.len() { if c.register(i) == r { c.send_home(i) } }
+    for i in 0..c.slots.len() {
+        if c.register(i) != r { continue }
+        c.send_home(i)
+    }
 }
 
 /// The register that slot `i` uses, or NO_REG.
@@ -665,7 +696,7 @@ pub fn Jc.load(mut c: Jc, i: u64) {
             },
             .Bool(b) => c.a.imm(into, if b { 1 } else { 0 }),
             .Str(x) | .Obj(x) => c.a.imm(into, x.to_i64()),
-            _ => { c.failed = true },
+            _ => { c.give_up(10) },
         }
     } else {
         let from = c.place(i)
@@ -924,6 +955,13 @@ pub fn Jc.flush(mut c: Jc, pc: u32) {
         }
         c.send_home(i)
     }
+    // the shape that a temporary had is a good guess later, for a literal that goes on after a call
+    let had: Vec<Fact> = []
+    for f in c.facts {
+        if (f.kind != CA_SHAPE && f.kind != CA_WAS) || !is_unnamed(f.slot) { continue }
+        for i in c.fixed()..c.slots.len() { if c.slots[i].from == f.slot { had.push(Fact { kind: CA_WAS, slot: f.slot, v: f.v, r1: NO_REG, r2: NO_REG }); break } }
+    }
     c.drop_facts()
+    for f in had { c.add_fact(f) }
     c.moves += 1
 }

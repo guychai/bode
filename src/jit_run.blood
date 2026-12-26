@@ -170,6 +170,12 @@ pub struct JitState {
     alloc: u64 = 0
     /// Advanced when all code is given up.
     turn: u32 = 0
+    /// The generator that a loop steps is done: the loop goes on at `ended` (generator.blood).
+    ends: bool = false
+    /// Shared code: a generator goes on, and it waits again (jit_gen.blood).
+    step_in: u64 = 0
+    step_out: u64 = 0
+    ended: u64 = 0
     outdated: bool = false
     /// Taken exits by instruction, for the log.
     tally: Map<str, u64> = Map.new()
@@ -285,7 +291,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.outdated = true
     vm.jit.turn += 1
     for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
-    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0 }
+    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = 0 }
     let i = JT_ENTRY
     while i < vm.jit.table.len() {
         vm.jit.table[i] = 0
@@ -371,11 +377,12 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_sweep(mut a)
     vm.jit_shared_maps(mut a)
     vm.jit_shared_texts(mut a)
+    vm.jit_shared_generators(mut a)
     if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false; return }
     if !vm.jit.map { return }
     let j = vm.jit
     for (name, at) in [("in, out", j.call_in), ("call", j.call), ("new", j.construct), ("alloc", j.alloc), ("truth", j.truth), ("same", j.same), ("grow", j.grow), ("get", j.get_any), ("set", j.set_any), ("get key", j.get_key), ("set key", j.set_key),
-        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
+        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("generator in", j.step_in), ("generator out", j.step_out), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
@@ -1129,10 +1136,11 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
             if leaves? {
-                if e.resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await { vm.gen_goes_on(gen, e.resume) }
+                if e.resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await { vm.gen_goes_on(gen, e.pc, e.resume) }
                 return true
             }
             vm.maybe_gc()
+            if vm.jit.ends { back = vm.jit.ended; vm.jit.ends = false }
             if vm.heap_full || turn != vm.jit.turn { return false }
             let n = vm.frames.len()
             if n == fi + 1 {
@@ -1143,10 +1151,16 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
                 // a frame of another realm is left by the interpreter
                 if vm.frames[fi + 1].realm != vm.frames[fi].realm { return false }
                 vm.frames[fi + 1].ret = e.resume
-                at = vm.jit_start(fi + 1)
+                if vm.frames[fi + 1].gen is .Obj(g) {
+                    vm.gen_ends_at(g, id + 1)
+                    at = vm.gen_code(fi + 1)
+                } else { at = vm.jit_start(fi + 1) }
                 // the code may just have been dropped
                 if turn != vm.jit.turn && vm.frames[fi + 1].ret == e.resume { vm.frames[fi + 1].ret = 0 }
-            } else if n == fi { at = back } else { at = 0 }
+            } else if n == fi {
+                if op is .Yield | .YieldRaw && e.resume != 0 { vm.gen_goes_on(gen, e.pc, e.resume) }
+                at = back
+            } else { at = 0 }
             if at == 0 { return false }
             continue
         }
@@ -1193,7 +1207,7 @@ priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } f
         if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT {
             let r = vm.invoke(base, argc.to_u64(), false, .Undef)?
             vm.stack.truncate(base)
-            vm.stack.push(r)
+            vm.stack.push(r.in_parts())
             return false
         }
     }
@@ -1204,7 +1218,7 @@ priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } f
 priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
     let at = vm.jit_side(id, fi)
-    if at == 0 { vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
+    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
     at
 }
 

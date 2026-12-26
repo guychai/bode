@@ -33,8 +33,7 @@ pub fn Vm.construct(mut vm: Vm, f: Value, args: Vec<Value>, new_target: Value) -
 /// Invokes the callable at stack[base] with this at stack[base+1] and argc arguments above.
 /// Runs to completion (nested interpreter loop for bytecode functions). Leaves the stack as is.
 pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) -> Value needs { Io } fails { Throw } {
-    let f = vm.stack[base]
-    let .Obj(fo) = f else { fail vm.throw_not_function(f) }
+    let .Obj(fo) = vm.stack[base] else { fail vm.throw_not_function(vm.stack[base]) }
     vm.stack_check()?
     match vm.objs[fo.to_u64()].kind {
         .Closure { .. } => {
@@ -58,8 +57,8 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
             r?
         },
         .Native { id, realm, ctor, .. } => {
-            if construct && !ctor { fail vm.throw_type("${vm.describe(f)} is not a constructor") }
-            let this = vm.stack[base + 1]
+            if construct && !ctor { fail vm.throw_type("${vm.describe(.Obj(fo))} is not a constructor") }
+            let this = vm.stack[base + 1].in_parts()
             let hmark = vm.handles.len()
             let nt = if construct { new_target } else { Value.Undef }
             vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct })
@@ -69,10 +68,10 @@ pub fn Vm.invoke(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: 
             vm.enter_realm(caller)
             vm.natives.truncate(vm.natives.len() - 1)
             vm.handles.truncate(hmark)
-            r?
+            match r { .Ok(v) => v.in_parts(), .Err(e) => fail e }
         },
         .Bound { .. } | .Proxy { .. } => vm.invoke_through(fo, base, argc, construct, new_target)?,
-        _ => fail vm.throw_not_function(f),
+        _ => fail vm.throw_not_function(.Obj(fo)),
     }
 }
 
@@ -236,7 +235,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
 /// True when returning from frame `fi` only means dropping it.
 @inline
 priv fn Vm.can_leave(vm: Vm, fi: u64) -> bool {
-    if vm.frames[fi].entry || vm.frames[fi - 1].realm != vm.realm { return false }
+    if vm.frames[fi].entry || vm.frames[fi].gen is .Obj(_) || vm.frames[fi - 1].realm != vm.realm { return false }
     let n = vm.handlers.len()
     n == 0 || vm.handlers[n - 1].frame.to_u64() < fi
 }
@@ -298,6 +297,15 @@ priv fn Vm.go_on(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     vm.exec(entry)?
 }
 
+/// Takes the last frame away, which an exception went through.
+priv fn Vm.drop_frame(mut vm: Vm) {
+    let fi = vm.frames.len() - 1
+    let g = vm.frames[fi].gen
+    let stepped = vm.is_stepped(fi)
+    vm.frames.truncate(fi)
+    if stepped { vm.gen_left(g) }
+}
+
 /// Transfers control to the innermost handler at or above frame `entry`. Returns false (after
 /// popping frames down past `entry`) when there is none.
 pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
@@ -308,7 +316,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
         let h = vm.handlers[vm.handlers.len() - 1]
         if h.frame.to_u64() >= entry {
             vm.handlers.truncate(vm.handlers.len() - 1)
-            while vm.frames.len() > h.frame.to_u64() + 1 { vm.frames.truncate(vm.frames.len() - 1) }
+            while vm.frames.len() > h.frame.to_u64() + 1 { vm.drop_frame() }
             let fi = h.frame.to_u64()
             vm.frames[fi].pc = h.pc
             vm.frames[fi].env = h.env
@@ -319,7 +327,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
         }
     }
     let base = vm.frames[entry].base.to_u64() - 2
-    while vm.frames.len() > entry { vm.frames.truncate(vm.frames.len() - 1) }
+    while vm.frames.len() > entry { vm.drop_frame() }
     vm.stack.truncate(base + 2)
     false
 }
@@ -413,7 +421,9 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     let home = if is_arrow { vm.frame_home(fi).obj_id() } else { NONE }
     let fp = vm.closure_proto_for(p)
     let env = vm.frames[fi].env
+    vm.keep_env(env)
     let o = vm.alloc(Kind.Closure { proto: p, realm: vm.realm, env, this_val, new_target: nt, home, fields: NONE, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    vm.protos[pi].made = o
     let len = vm.protos[pi].length
     vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: .Num(len.to_f64()), setter: NONE, flags: F_CONFIGURABLE })
     let name = vm.protos[pi].name
@@ -425,6 +435,13 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     }
     if vm.protos[pi].is_generator { vm.add_generator_prototype(o, p) }
     o
+}
+
+/// Some living closure of function `p`, or NONE: what the next one will look like.
+pub fn Vm.sample_closure(vm: Vm, p: u32) -> u32 {
+    let o = vm.protos[p.to_u64()].made
+    if o.to_u64() >= vm.objs.len() { return NONE }
+    match vm.objs[o.to_u64()].kind { .Closure { proto, .. } => if proto == p { o } else { NONE }, _ => NONE }
 }
 
 /// The unmapped arguments object for the current frame.
@@ -1003,7 +1020,8 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
         let n = vm.frames.len() - 1
         if n != fi {
             if n > fi && vm.deadline > 0.0 && vm.look_at_clock(n)? { return vm.result }
-            let to = if n > fi { vm.jit_start(n) } else if ret != 0 && turn == vm.jit.turn { vm.jit_back(ret) } else { 0 }
+            if vm.jit.ends { ret = vm.jit.ended; vm.jit.ends = false }
+            let to = if n > fi { if vm.frames[n].gen is .Obj(_) { vm.gen_code(n) } else { vm.jit_start(n) } } else if ret != 0 && turn == vm.jit.turn { vm.jit_back(ret) } else { 0 }
             if to != 0 { if vm.jit_run(to)? { return vm.result } }
         }
         fi = vm.frames.len() - 1
@@ -1163,6 +1181,8 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .CopyEnv => {
             let e = vm.frames[fi].env
+            // nobody else has it
+            if vm.objs[e.to_u64()].extensible { return false }
             let Kind.Env { parent } = vm.objs[e.to_u64()].kind else { return false }
             let slots = vm.objs[e.to_u64()].elems.clone()
             let ne = vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, move slots)
@@ -1625,8 +1645,10 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .Return => {
             let r = vm.pop()
             let is_entry = vm.frames[fi].entry
+            let g = vm.frames[fi].gen
             let result = vm.do_return(r)?
             if is_entry { vm.result = result; return true }
+            if g is .Obj(_) { vm.gen_left(g); vm.steps_end(g); return false }
             vm.stack.push(result)
         },
         .Throw => {
@@ -1683,6 +1705,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let n = vm.stack.len()
             let it = vm.stack[n - 2]
             let next = vm.stack[n - 1]
+            if vm.gen_enter(it, next) { return false }
             let r = if it is .Num(_) { vm.raw_step(n - 2)? } else { vm.iter_step(it, next)? }
             if r is .Empty {
                 let _ = vm.pop()
@@ -1801,8 +1824,8 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             if was_entry { vm.result = g; return true }
             vm.stack.push(g)
         },
-        .Yield => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
-        .YieldRaw => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
+        .Yield => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
+        .YieldRaw => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD_RAW)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
         .Await => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
         .ResumeMode(t) => {
             let m = vm.pop()
@@ -2230,8 +2253,17 @@ priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32) -> bool {
     let (ti, si) = (target.to_u64(), src.to_u64())
     if !(vm.objs[si].kind is .Ordinary) || vm.objs[si].elems.len() > 0 || target == src { return false }
     if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible { return false }
-    for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return false } }
+    let usual = true
+    for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return false }; if p.flags != F_DEFAULT { usual = false } }
     let is_new = vm.objs[ti].props.len() == 0
+    if is_new && usual && vm.objs[si].props.len() <= PROPS_LINEAR {
+        let same = vm.objs[ti].proto.obj_id() == vm.objs[si].proto.obj_id() && vm.objs[si].shape > DICT_SHAPE && vm.objs[ti].shape > DICT_SHAPE
+        let shape = vm.objs[si].shape
+        vm.objs[ti].props = vm.objs[si].props.clone()
+        vm.reshaped(target)
+        if same { vm.objs[ti].shape = shape }
+        return true
+    }
     if !is_new { for p in vm.objs[ti].props { if p.flags != F_DEFAULT { return false } } }
     for i in 0..vm.objs[si].props.len() {
         let p = vm.objs[si].props[i]
@@ -2456,65 +2488,6 @@ pub fn Vm.iter_close(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
     if !vm.is_callable(ret) { fail vm.throw_type("iterator.return is not a function") }
     let r = vm.call(ret, it, [])?
     if !(r is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
-}
-
-/// Whether for-in finds nothing in the prototypes of `o`: they are ordinary objects or arrays without enumerable properties.
-priv fn Vm.shows_nothing_above(vm: Vm, o: u32) -> bool {
-    if vm.objs[o.to_u64()].kind is .Proxy { .. } { return false }
-    let v = vm.objs[o.to_u64()].proto
-    loop {
-        let .Obj(p) = v else { return v is .Null }
-        let i = p.to_u64()
-        if !(vm.objs[i].kind is .Ordinary | .Array { .. }) || vm.objs[i].elems.len() > 0 || vm.objs[i].props.len() > 200 { return false }
-        for j in 0..vm.objs[i].props.len() { if vm.objs[i].props[j].flags & F_ENUMERABLE != 0 { return false } }
-        v = vm.objs[i].proto
-    }
-}
-
-priv fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw } {
-    let keys: Vec<PropKey> = []
-    let obj: u32 = NONE
-    if !o.is_nullish() {
-        let oo = vm.to_object(o)?
-        obj = oo
-        if vm.shows_nothing_above(oo) {
-            for k in vm.own_property_keys(oo)? {
-                if !(k is .Sym(_)) && vm.is_own_enumerable(oo, k)? { keys.push(k) }
-            }
-            return vm.alloc(Kind.ForInIter { keys, obj, pos: 0 }, .Null, CLASS_OBJECT)
-        }
-        let seen: Set<PropKey> = Set.new()
-        let cur = oo
-        loop {
-            let ks = vm.own_property_keys(cur)?
-            for k in ks {
-                if k is .Sym(_) { continue }
-                if seen.contains(k) { continue }
-                let _ = seen.insert(k)
-                if vm.is_own_enumerable(cur, k)? { keys.push(k) }
-            }
-            let p = vm.get_proto(cur)?
-            let .Obj(next) = p else { break }
-            cur = next
-        }
-    }
-    let it = vm.alloc(Kind.ForInIter { keys, obj, pos: 0 }, .Null, CLASS_OBJECT)
-    it
-}
-
-/// Next for-in key (string value), or Empty when done. Skips keys deleted meanwhile.
-priv fn Vm.for_in_next(mut vm: Vm, it: u32) -> Value needs { Io } fails { Throw } {
-    loop {
-        let Kind.ForInIter { keys, obj, pos } = vm.objs[it.to_u64()].kind else { return .Empty }
-        if pos >= keys.len() { return .Empty }
-        let k = keys[pos]
-        let k2 = std.mem.replace(mut vm.objs[it.to_u64()].kind, Kind.Ordinary)
-        match move k2 {
-            .ForInIter { keys: ks, obj: ob, pos: ps } => { vm.objs[it.to_u64()].kind = Kind.ForInIter { keys: ks, obj: ob, pos: ps + 1 } },
-            other => { vm.objs[it.to_u64()].kind = other },
-        }
-        if vm.has_property(obj, k)? { return vm.key_to_value(k) }
-    }
 }
 
 priv fn Vm.get_global(mut vm: Vm, a: u32, for_typeof: bool) -> Value needs { Io } fails { Throw } {

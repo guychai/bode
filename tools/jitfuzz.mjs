@@ -126,7 +126,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 67);
+    const pick = r.int(d > 2 ? 15 : 94);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -201,6 +201,79 @@ class Maker {
         const k = () => r.of(['"a"', '"length"', '"4"', '"" + (# & 7)', '"k" + (# & 15)', '# & 7', '#', '-0', '1.5', 'key', 'KEYS[# & 7]', 'KEYS[(# * 3) & 7]', 'z', '"constructor"', '"up"', 'x']).replace('#', i);
         return `${pad}try { ${r.of([`z = ${v}[${k()}]`, `log(${v}[${k()}])`, `log((${k()}) in ${v})`, `if ((${k()}) in ${v}) c++`, `${v}[${k()}] = ${this.num(2)}`, `${v}[${k()}] = ${this.any()}`, `${v}[${k()}] |= 1`, `delete ${v}[${k()}]`,
           `{ const d = ${v}, k = ${k()}; if (!(k in d)) d[k] = x; log(d[k]); }`, `DICTS[${r.int(10)}] = ${r.of(['Object.create(null)', '{}', '[1, 2, , 4]', 'Object.create(DICTS[1])', 'Object.freeze([1, 2])', '{ 4: x, a: y }'])}`])}; } catch (e) { log(e); }\n`;
+      }
+      case 67: case 68: case 69: { // built-ins that call back
+        const v = `v${this.names++}`, from = r.of(['arr', 'arr', 'arr.slice(0, 9)', '[1, , 3, "x"]', '[x, y, 2.5]', 'ta', '[]', 'NUMS']);
+        const act = () => r.of(['', '', '', `c += v | 0;`, `if (i === ${r.of(SMALL)}) ${from === 'NUMS' ? 'x++' : `${from.startsWith('arr') ? 'arr' : 'a'}.${r.of(['length = 2', 'push?.(1)', 'pop?.()', '[1] = "n"'])}`};`, `if (v === ${r.of(SMALL)}) throw new RangeError("cb");`, `x = v;`, `log(i);`]);
+        const say = () => r.of(['v', 'v * 2', 'v > 2', 'i', 'a.length', 'v === x', this.num(2), 'small(v, i)', 'typeof v', '[v]', 'undefined', 'this === undefined']);
+        const back = () => r.of([() => `(v) => ${say().replace(/\bi\b/, 'x').replace('a.length', 'y')}`, () => `(v, i, a) => { ${act()} return ${say()}; }`, () => `function (v, i, a) { ${act()} return ${say()}; }`, () => r.of(['who', 'few', 'small', 'Boolean', 'String', 'inc', 'helper', 'inst.add', 'Number', 'z'])])();
+        const fold = () => r.of(['(t, v) => t + v', '(t, v, i) => i & 1 ? t : v', `(t, v) => { ${act().replace(/\bi\b/g, 'c')} return small(t, v); }`, 'Math.max', '(t, v, i, a) => a.length + i']);
+        const order = () => r.of(['(l, r) => l - r', '(l, r) => r - l', '(l, r) => small(l, r)', '() => 0', `(l, r) => { if (l === ${r.of(SMALL)}) throw l; return l < r ? -1 : 1; }`, '(l, r) => l > r', '(l, r) => String(l).length - String(r).length', '', 'undefined']);
+        const e = r.of([() => `log(${from}.${r.of(['forEach', 'map', 'filter', 'some', 'every', 'find', 'findIndex', 'findLast', 'findLastIndex', 'map', 'forEach'])}(${back()}${r.chance(0.2) ? `, ${r.of(['o', '5', 'null'])}` : ''}))`,
+          () => `log(${from}.${r.of(['reduce', 'reduce', 'reduceRight'])}(${fold()}${r.chance(0.6) ? `, ${r.of(['0', '""', 'x', 'undefined'])}` : ''}))`, () => `log(${from}.slice(0, 12).sort(${order()}))`, () => `log(NUMS.map((v) => v * ${r.of(['2', 'x', 'y'])}).filter((v) => v > ${r.of(['3', 'y'])}).length)`,
+          () => `log(Array.from(${r.of(['arr', '{ length: 3 }', 'st', 's'])}, ${back()}))`, () => `log(${r.of(['s', '"a1b22"'])}.replace(${r.of(['/[a-z]/g', '"a"', '/(\\d)/'])}, ${r.of(['(m) => m + x', '(m, p, i) => i', 'who', '() => "$1"'])}))`, () => `NUMS.forEach((${v}) => { ${r.of([`if (${v} === 3) return;`, ''])} arr.slice(0, 3).forEach((w) => { c = (c + ${v} * w) | 0; }); })`]);
+        return `${pad}try { ${e()}; } catch (e) { log(e); }\n`;
+      }
+      case 70: case 71: case 72: { // for...of over what changes, and is left in every way
+        const v = `v${this.names++}`, from = r.of(['arr', 'arr', 'NUMS', 'st', 'mp', 's', '"a\\u{1f600}b"', 'ta', 'mp.keys()', 'st.values()', 'arr.entries()', 'mp.values()', 'gen(5)', 'closes()', 'null', 'x', '[[1, 2], [3], "ab"]', 'mp.entries()']);
+        const body = () => r.of([`if (n > ${r.int(5)}) break;`, `if (n === ${r.int(4)}) continue;`, `if (n === ${r.int(6)}) throw new RangeError("of");`, `if (n === 2) return [x, n];`, `if (n < 3) arr.push?.(n);`, `if (n === 1) arr.length = 1;`, `if (n < 4) st.add(n + 100);`, `if (n === 1) mp.delete("p");`, `if (n === 2) st.clear();`, `log(${v});`, `z = ${v};`, `c = (c + (${v} | 0)) | 0;`, `keep = () => ${v};`, `try { if (n === 2) continue; if (n === 4) break; } finally { c++; }`, `x = ${v};`]);
+        const head = r.of([`const ${v}`, `const ${v}`, `let ${v}`, `var ${v}`, 'z', 'o.p']), pattern = r.chance(0.2) ? `const [${v}, w = ${r.of(SMALL)}]` : head;
+        return `${pad}try { let n = 0; for (${pattern} of ${from}) { ${pattern === 'z' || pattern === 'o.p' ? `const ${v} = z; ` : ''}${body()} ${body()} if (++n > 30) break; } log(n); } catch (e) { log(e); }\n`;
+      }
+      case 73: case 74: { // patterns
+        const v = `v${this.names++}`, list = () => r.of(['arr', 'arr', '[x, y]', 's', 'st', 'mp', 'gen(3)', 'closes()', 'null', '[, 1]', '[[1, 2], 3]', 'NUMS', '{}']), a = r.of([`[${v}]`, `[${v}, u]`, `[${v}, u = x]`, `[, ${v}]`, `[${v}, ...u]`, `[[${v}] = [7], u]`, `[${v} = small(x, y), , u]`]), b = r.of([`{ p: ${v} }`, `{ p: ${v} = 3, q: u }`, `{ ${v} = x, ...u }`, `{ [key]: ${v}, p, ...u }`, `{ length: ${v} }`, `{ q: { w: ${v} } = q }`]);
+        return `${pad}try { ${r.of([() => `const ${a} = ${list()}; log([${v}${a.includes('u') ? ', u' : ''}])`, () => `const ${b} = ${r.of(['o', 'arr', 'inst', 'keep', 'many', 's', 'null', 'q', 'MANY[c & 15]'])}; log([${v}${/\bu\b/.test(b) ? ', u === undefined ? 0 : typeof u === "object" ? Object.keys(u).length : u' : ''}])`, () => `[x, y] = [y, x]`, () => `[x, y = 2] = ${list()}`, () => `[o.p, arr[1]] = [arr[1], o.p]`,
+          () => `log(((${a}) => ${v})(${list()}))`, () => `log(((${b}, w = 1) => [${v}, w])(${r.of(['o', 'q', 'inst', 'undefined'])}))`, () => `({ p: x, q: y = 1 } = o)`, () => `for (const [k, e] of ${r.of(['mp', 'Object.entries(o)', 'arr.entries()'])}) { log(k); if (e === x) break; }`])()}; } catch (e) { log(e); }\n`;
+      }
+      case 75: case 76: { // small functions called where the caller's code can hold them
+        const e = () => r.of(['x', 'y', 'c', this.num(2), 'z', 'arr[1]', '1.5', '"t"', ...this.loops]);
+        return `${pad}try { ${r.of([() => `x = small(${e()}, ${e()})`, () => `y = small(${e()})`, () => `z = small(${e()}, ${e()}, ${e()}, 4)`, () => `z = chain(${e()}, ${r.of(['1', 'x', '"n"'])})`, () => `c = (box.n + small(c, 1)) | 0`, () => `box.n = ${e()}`, () => `log(trail(${r.int(4)}))`, () => `log(box.trail)`, () => `x = pickOne(${e()}, small, chain)(${e()}, 1)`,
+          () => `c = (c + cell.bump(${r.of(SMALL)}) + cell.n) | 0`, () => `cell.n = ${e()}`, () => `x = Cell.sum(cell, ${e()})`, () => `log(NUMS.map((v) => v === 3 ? trail(1) : 0)[2])`, () => `z = ((...a) => a.length + small(...a))(${e()}, ${e()})`, () => `z = few.apply(null, [${e()}, ${e()}])`, () => `z = bound(${e()})`, () => `log(thrower(${r.of(['x', '1', '0', 'z'])}))`])()}; } catch (e) { log(e instanceof Error ? names(e) : e); }\n`;
+      }
+      case 77: { // methods and iterators that machine code relies on are replaced, and put back
+        const [at, make] = r.of([['Array.prototype[Symbol.iterator]', 'function* () { yield 7; yield this.length; }'], ['ArrayStep.next', 'function () { return { done: ++fakes % 3 === 0, value: fakes }; }'], ['Set.prototype[Symbol.iterator]', 'function* () { yield "set"; }'], ['Array.prototype.map', 'function (f) { return [f(1, 2, 3)]; }'], ['Array.prototype.forEach', 'function (f) { f(9); }'],
+          ['Base.prototype.over', 'function (n) { return n * 3; }'], ['Shared.add', '(n) => n'], ['Cell.prototype.bump', 'function (k) { return k; }'], ['String.prototype[Symbol.iterator]', 'function* () { yield "s"; }'], ['Map.prototype[Symbol.iterator]', 'function* () { yield ["m", 1]; }'], ['ArrayStep.return', 'function () { fakes++; return {}; }']]);
+        return `${pad}{ const own = Object.getOwnPropertyDescriptor(${at.replace(/\.(\w+)$|\[(Symbol\.\w+)\]$/, (m, a, b) => `, ${b ?? `"${a}"`}`)}); try { ${at} = ${make}; ${this.statement(3).trim()} ${r.of(['for (const v of arr) { c++; if (c > 1e6) break; }', 'log([...NUMS].length)', 'NUMS.forEach((v) => { c += v; })', 'const [u, w] = NUMS; log([u, w])', 'x = inst.over(2)', 'z = cell.bump(2)', 'log(NUMS.map((v) => v + 1))', 'for (const v of st) z = v', 'for (const v of mp) z = v'])}; } catch (e) { log(e); } finally { ${at.replace(/\.(\w+)$/, '["$1"]').replace(/^(.*)\[([^\[]*)\]$/, 'own ? Object.defineProperty($1, $2, own) : delete $1[$2]')}; } }\n`;
+      }
+      case 78: case 79: { // spread
+        const l = () => r.of(['arr', '[x, y]', 'st', 's', 'NUMS', 'gen(3)', '[]', 'mp.keys()', '[1, , 2]', 'closes()', 'ta', 'null']), p = () => r.of(['o', 'q', 'inst', 'arr', 's', 'null', 'MANY[c & 15]', '{ p: 9 }', 'bare', 'x', 'Object.freeze({ z: 1 })']);
+        return `${pad}try { ${r.of([() => `log([...${l()}, x, ...${l()}])`, () => `log({ ...${p()}, p: x, ...${p()} })`, () => `o = { ...${p()}, p: 1 }`, () => `log(more(...${l()}))`, () => `log(new Point(...${l()}))`, () => `log(Math.max(...NUMS, x))`, () => `z = { ...o, r: y }; log(z)`, () => `log(rest(x, ...${l()}, y))`, () => `keep = { ...o, m: { ...q } }`])()}; } catch (e) { log(e); }\n`;
+      }
+      case 80: case 81: { // the names in an object
+        const p = () => r.of(['o', 'q', 'inst', 'arr', 's', 'MANY[c & 15]', 'bare', 'keep', 'ta', '{ b: 1, 2: 2, a: 3 }', 'DICTS[c % 10]', 'cell', 'null']);
+        return `${pad}try { ${r.of([() => `log(Object.${r.of(['keys', 'values', 'entries'])}(${p()}))`, () => `for (const k of Object.keys(${p()})) c += k.length`, () => `for (const [k, e] of Object.entries(o)) z = k + (e | 0)`, () => `log(Object.assign({ p: 0 }, ${p()}))`, () => `for (const k in ${p()}) { if (k === "q") { delete o.r; o.later = 1; } z = k; c++; }`, () => `log(Object.fromEntries([["a", x], ["b", y]]))`, () => `x = Object.keys(o).length`, () => `log(Object.getOwnPropertyNames(${p()}).length)`])()}; } catch (e) { log(e); }\n`;
+      }
+      case 82: { // a queue, and an array used from both ends
+        const n = r.of([3, 20, 90]); return `${pad}{ const line = [${r.of(['', 'x', '1, , 2', '"a", 2.5'])}]; for (let j = 0; j < ${n}; j++) { line.push(${r.of(['j', 'x', '{ j }', 'j * 0.5'])}); ${r.of(['if (j & 1)', 'if (j > 5)', ''])} z = line.${r.of(['shift()', 'shift()', 'pop()', 'splice(0, 1)[0]', 'length'])}; ${r.of(['', 'if (j === 9) line.unshift(z);', 'if (j === 7) line.length = 2;', 'c += line.indexOf(j);', 'if (j === 4) line[12] = 1;'])} } log(line); log(z); }\n`;
+      }
+      case 83: { // closures made in some rounds only
+        const v = `v${this.names++}`; return `${pad}{ const ${v} = []; for (let j = 0, m = x; j < ${r.of([4, 9, 30])}; j${r.of(['++', ' += 2'])}) { ${r.of(['let w = j * 2;', 'const w = { j };', 'let w; if (j & 1) w = y;'])} ${r.of(['if (j === 2)', 'if (j % 3 === 0)', '', 'if (x > 1e5)'])} ${v}.push(() => [j, w${r.of(['', ', m++', ', j++'])}]); ${r.of(['', 'if (j === 3) continue;', 'if (j === 6) break;', 'm += j;', 'w = 0;'].filter((t) => t !== 'w = 0;'))} } for (const h of ${v}) log(h()); log(${v}.length ? ${v}[0]() : 0); }\n`;
+      }
+      case 84: case 85: { // generators
+        const e = r.of(['gen(5)', 'steps(c & 7)', 'steps(4)', 'both(3)', 'closes()']); return `${pad}try { ${r.of([() => `for (const v of ${e}) { log(v); if (v === ${r.of(SMALL)}) break; }`, () => `const it = ${e}; log(it.next().value); log(it.next(x).value); log(it.return?.(5)?.value); log(it.next().done)`, () => `log([...${e}])`, () => `const [a1, b1] = ${e}; log([a1, b1])`, () => `const it = ${e}; it.next(); log(it.throw(${r.of(['1', 'new TypeError("g")'])}))`, () => `let n = 0; for (const v of both(${r.of([2, 30])})) n += v | 0; log(n)`])()}; } catch (e) { log(e); }\n`;
+      }
+      case 86: case 87: { // ways out of nested loops through finally
+        const v = `L${this.names++}`, way = () => r.of([`break ${v};`, `continue ${v};`, 'break;', 'continue;', 'throw j;', 'return [x, j, k];', 'x++;', 'x++;', 'x++;']), when = () => r.of(['j === 2', 'k === 1', 'j + k === 3', 'j * k === 4', `x === ${r.of(SMALL)}`]);
+        return `${pad}try { ${v}: for (let j = 0; j < ${r.of([4, 11])}; j++) for (${r.of(['let k = 0; k < 3; k++', 'const k of [0, 1, 2]', 'const k of st'])}) { try { if (${when()}) ${way()} c = (c + j) | 0; ${r.of(['', `try { if (${when()}) ${way()} } catch (e) { y++; if (e === 2) ${way()} }`])} } ${r.of([`finally { c++; }`, `finally { if (${when()}) ${way()} }`, `catch (e) { z = e; }`, `catch { ${way()} } finally { y++; }`])} } log(c); } catch (e) { log(e); }\n`;
+      }
+      case 88: { // characters that are not ASCII in the middle of a loop, with everything around it in use
+        const t = r.of(["'a\\u200e-b'", "'\\u200e-0'", "'--\\u00e9-'", "'0%\\ud83d\\ude00-'", "'\\ud83d-0'"]);
+        return `${pad}for (let j = 0; j < ${r.of([3, 40])}; j++) for (const ch of (j ${r.of(['< 30', '& 7'])} ? '0-%' : ${t})) { if (ch === '-') { ${this.num(1).length > 60 ? 'x++;' : `x = ${this.num(1)};`} log(...${r.of(['who(ch, y)', '[c, ch]', 'more(arr, inst, ch)'])}); } else c = (c + ch.length + x) | 0; }\n`;
+      }
+      case 89: case 90: { // literals with calls in the middle
+        const v = () => r.of(['small(x, y)', 'helper(x, 2)', 'inc()', 'twice(x, y)', '[x, helper(y, 1)]', '{ q: inc(), r: { x } }', 'JSON.stringify(q)', 'c++', this.num(2)]);
+        return `${pad}{ let t; for (let j = 0; j < ${r.of([2, 9])}; j++) t = { ${r.of(['', 'z, ', '...o, '])}l: ${v()}, r: ${v()}, ${r.of(['', 'p: 1, ', "['k' + (j & 1)]: x, ", '...q, ', 'm() { return super.toString === undefined; }, '])}n: ${v()} }; log(t); z = t.r; }\n`;
+      }
+      case 91: { // what programs ask arrays and objects
+        const w = r.of(['arr', '[x, y, 3]', "['a', s, 'b']", '[1, , 3]', '[NaN, 0, -0]', '[]', 'keep', 'twice(x, o)']), k = r.of(['x', 'y', "'a'", 's', 'NaN', '-0', 'o', 'undefined', '3', 'arr[1]']);
+        return `${pad}{ const w = ${w}; log(Array.isArray(${r.of(['w', 'o', 's', 'ta', 'x', 'null'])}), w.${r.of(['indexOf', 'includes', 'lastIndexOf'])}(${k}${r.of(['', '', ', 1', ', -1'])}), w.slice(${r.of(['', '', '1', '0, 2', '-1', '1, -1', 'x', '0, 100'])}), ${r.of(['o', 'q', 'inst', 'arr', 's', 'w'])}.hasOwnProperty(${r.of(["'p'", "'q'", 'key', "'length'", '1', 'x'])}), Object.hasOwn(${r.of(['o', 'q', 'inst', 'w'])}, ${r.of(["'p'", 'key', '0'])})); }\n`;
+      }
+      case 92: { // functions bound to something
+        return `${pad}{ const b = ${r.of(['who', 'rest', 'helper', 'inst.add', 'twice', 'Math.max'])}.bind(${r.of(['inst', 'null', 'o', '5'])}${r.of(['', ', x', ', x, 2'])}); for (let j = 0; j < 3; j++) log(b(${r.of(['', 'j', 'j, y', 'j, y, s, o'])})); log(b.name, b.length); }\n`;
+      }
+      case 93: { // methods that give iterators
+        const it = r.of(['arr.entries()', 'arr.keys()', 'arr.values()', '[1, , s].entries()', 'new Map([[1, x], ["a", y]]).keys()', 'new Map([[1, x], ["a", y]]).values()', 'new Map([[x, 1]]).entries()', 'new Set([x, y, s]).values()', 'new Set([x, 1]).entries()', 'ta.entries()', 'ta.values()', 'ta']);
+        return `${pad}try { for (const ${r.of(['v', '[v]', '[v, w = c]'])} of ${it}) { log(v); if (c++ % 5 === 4) ${r.of(['break', 'continue', 'throw c'])}; } } catch (e) { log(e.name || e); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
@@ -278,6 +351,22 @@ const MANY = Array.from({ length: 16 }, (_, i) => {
   const o = Object.create(i & 1 ? Shared : Object.create(Shared, { twice: { get() { return (this.p | 0) * 2; }, configurable: true }, own: { value: i, writable: i > 4, configurable: true } }));
   if (i & 2) o.q = i; if (i & 4) o.r = "r" + i; if (i & 8) o.k = null; o.p = i; if (i === 14) for (let j = 0; j < 30; j++) o["late" + j] = j; return o;
 });
+const NUMS = [5, 3, 1, 4, 2], ArrayStep = Object.getPrototypeOf([][Symbol.iterator]()); let fakes = 0, closed = 0;
+function small(a, b) { return a > b ? a - b : a + b; }
+function middle(a, b) { return small(a, 1) + small(b, a); }
+function chain(a, b) { if (a === "n") throw new TypeError("chain"); return middle(small(a, b), b); }
+function pickOne(n, ...fs) { return fs[n & 1]; }
+function names(e) { return e.name + ":" + e.stack.split("\\n").filter((l) => l.startsWith("    at ")).slice(0, 5).map((l) => { const m = /^    at (.*) \\(/.exec(l); return m ? m[1] : "-"; }).join(">") + ":" + /:(\\d+):\\d+\\)?$/m.exec(e.stack)?.[1]; }
+function trail(n) { return n > 0 ? inner(n) : names(new Error("t")); }
+function inner(n) { return trail(n - 1); }
+function thrower(n) { return small(n, { valueOf() { if (n === 1) throw new RangeError("v"); return 2; } }); }
+const box = { held: 1, get n() { return this.held; }, set n(v) { this.held = v; }, get trail() { return names(new Error("t")); } };
+const bound = small.bind(null, 3);
+class Cell { static #made = 0; #held = 1; #twice() { return this.#held * 2; } get n() { return this.#held; } set n(v) { this.#held = v; } bump(k) { this.#held = small(this.#held, k); Cell.#made++; return this.#twice() | 0; } static sum(c, n) { return c.#held + n + (Cell.#made & 3); } }
+const cell = new Cell();
+function* steps(n) { try { for (let i = 0; i < n; i++) { const got = yield i; if (got) log(got); } } finally { closed++; } return 9; }
+function* both(n) { yield* gen(n); const r = yield* steps(2); yield r; for (const v of NUMS) yield v; }
+function closes() { let i = 0; return { [Symbol.iterator]() { return this; }, next() { return { value: i++, done: i > 6 }; }, return(v) { closed++; log(closed & 1); return { value: v, done: true }; } }; }
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
 function text(v, d) {
@@ -293,7 +382,7 @@ function text(v, d) {
 }
 function log(v) { if (logs++ < 400) out.push(text(v, 0)); }
 function run(name, f, ...a) {
-  out = []; logs = 0; calls = 0;
+  out = []; logs = 0; calls = 0; closed = 0; fakes = 0;
   let r;
   try { r = text(f(...a), 0); } catch (e) { r = 'throws ' + text(e, 0); }
   console.log(name, out.join(' '), '=>', r);

@@ -43,6 +43,8 @@ pub struct Scope {
     dyn: u8 = 0
     /// Where in the code it begins, with its environment.
     start: u32 = 0
+    /// Its entry in the notes for functions that wait (defer.blood).
+    noted: u32 = 4294967295
 }
 
 @derive(Copy)
@@ -148,12 +150,20 @@ pub struct Compiler {
     push_name: u32 = NONE
     /// Where the stack ends for recursion (stack.blood).
     floor: u64 = 0
+    /// Compiling a program whose functions can wait, if they are not shorter than this in bytes.
+    defers: bool = false
+    shortest: u32 = 0
+    /// A function that is compiled at once when it is met, or NONE.
+    now: u32 = 4294967295
+    /// How many functions had been deferred before the current one.
+    noted_before: u64 = 0
 }
 
 /// Compiles a parsed script. Returns the index of the top-level proto in `vm.protos`.
 pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 needs { Stack } fails { SyntaxError } {
     let c = new_compiler(mut vm, move ast, script)
     c.is_library = vm.scripts[script.to_u64()].lazy
+    vm.let_defer(mut c)
     if script == vm.stand.script {
         c.call_name = vm.intern_str("__call")
         c.push_name = vm.intern_str("__push")
@@ -167,18 +177,20 @@ pub fn compile_script(mut vm: Vm, move ast: Ast, script: u32) -> u32 needs { Sta
 pub fn Vm.finish_compiler(mut vm: Vm, move c: Compiler, top: u32) -> u32 {
     vm.add_compiled(mut c)
     let base = c.proto_base
-    if c.is_library { vm.keep_compiler(move c) }
+    if c.is_library || c.defers { vm.keep_compiler(move c) }
     top + base
 }
 
 /// Compiler state for `ast`, with its string pool interned into `vm`.
 pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
     let atoms: Vec<u32> = []
-    let n = ast.pool.items.len()
+    let n = ast.pool.count()
     // a compiler of the library is kept with its atoms
     let keep = vm.scripts[script.to_u64()].lazy
     for i in 0..n {
-        atoms.push(if keep { vm.intern_kept(ast.pool.items[i]) } else { vm.intern(ast.pool.items[i]) })
+        let a = vm.intern_text(ast.pool.get(i.to_u32()), ast.pool.hashes[i])
+        if keep { vm.keep_atom(a) }
+        atoms.push(a)
     }
     let num_atoms: Map<u64, u32> = Map.new()
     let big_atoms: Map<u32, u32> = Map.new()
@@ -190,7 +202,7 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
                     num_atoms.insert(std.f64.to_bits(v), a)
                 }
                 if ast.nodes[key.to_u64()].n is .BigInt(id) {
-                    let txt = utf8_of(ast.pool.items[id.to_u64()].view_of())
+                    let txt = utf8_of(ast.pool.get(id))
                     let r = try std.bigint.BigInt.parse(txt)
                     let dec = match r { .Ok(b) => b.to_str(), .Err(_) => txt }
                     big_atoms.insert(id, if keep { vm.intern_str(dec) } else { vm.intern(utf16_of(dec)) })
@@ -1077,7 +1089,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
         },
         .Continue(label) => {
             let ci = c.find_breakable(if label == NONE { NONE } else { c.atom(label) }, true)
-            if ci == NONE { fail c.err(s, "illegal continue") }
+            if ci == NONE { fail c.err(s, "Illegal continue statement: '${utf8_of(c.ast.pool.get(label))}' does not denote an iteration statement") }
             c.emit_exit(Exit.Continue(ci))?
             c.count_never_after(s)
         },
@@ -1376,6 +1388,12 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     }
 }
 
+/// What the values of a loop go to: the place that errors of the iterator's `next` have.
+priv fn Compiler.for_target(c: Compiler, left: u32) -> u32 {
+    if c.node(left) is .VarDecl { decls, .. } { if c.node(c.item(decls, 0)) is .Declarator { target, .. } { return target } }
+    left
+}
+
 /// Binds the value on top of stack (consumed) to a for-in/of left-hand side.
 pub fn Compiler.compile_for_binding(mut c: Compiler, left: u32) needs { Stack } fails { SyntaxError } {
     if c.node(left) is .VarDecl { kind, decls } {
@@ -1466,6 +1484,10 @@ priv fn Compiler.compile_for_of(mut c: Compiler, move labels: Vec<u32>, left: u3
     c.fns[fi].ctl.push(Ctl.Iter)
     let bi = c.push_breakable(labels, true)
     let top = c.here()
+    let target = c.for_target(left)
+    c.set_pos(target)
+    // (of a pattern in a declaration, V8 has the end)
+    if target != left && c.node(target) is .Object(_) | .Array(_) { c.fns[fi].cur_pos = c.ast.nodes[target.to_u64()].end - 1 }
     let jdone = c.emit(Op.IterStep(0))
     // Body runs under a handler that closes the iterator on throw.
     let jtry = c.emit(Op.TryStartBelow(0))
@@ -2170,6 +2192,7 @@ priv fn Compiler.compile_callee_at(mut c: Compiler, callee: u32) needs { Stack }
     c.stack_check()?
     let cn = c.unparen(callee)
     if c.compile_class_callee(cn)? { return }
+    c.run_now(cn)
     match c.node(cn) {
         .Member { obj, name, .. } => {
             c.compile_expr(obj)?
@@ -2367,7 +2390,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
         if kind == PROP_INIT && !computed && !(numeric && c.is_anonymous_fn(value)) {
             let k = c.static_key_atom(key)?
             if k == A_PROTO && !(c.node(key) is .Num(_)) {
-                if has_proto { fail c.err(p, "duplicate __proto__ fields are not allowed in object literals") }
+                if has_proto { fail c.err(p, "Duplicate __proto__ fields are not allowed in object literals") }
                 has_proto = true
                 c.compile_expr(value)?
                 let _ = c.emit(Op.SetProtoLit)

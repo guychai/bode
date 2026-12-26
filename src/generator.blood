@@ -81,7 +81,7 @@ pub fn Compiler.check_params_no_yield_await(c: Compiler, params: List) fails { S
         if n == NONE { continue }
         match c.node(n) {
             .Yield { .. } => fail c.err(n, "Yield expression not allowed in formal parameter"),
-            .Await(_) => fail c.err(n, "Await expression not allowed in formal parameter"),
+            .Await(_) => fail c.err(n, "Illegal await-expression in formal parameters of async function"),
             .Func(_) | .FuncDecl(_) | .Class(_) | .ClassDecl(_) => {},
             _ => c.children(n, mut work),
         }
@@ -306,6 +306,8 @@ pub struct GenState {
     data: Value = Value.Undef
     /// Requests to an async generator as (type, value, promise) triples.
     queue: Vec<Value> = []
+    /// The exit whose `alt` is where the machine code of a loop that steps this generator goes on after the last value, counted from 1; 0 for none.
+    ended: u64 = 0
 }
 
 @derive(bind.Pack)
@@ -458,21 +460,9 @@ pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io
     let slot = vm.gen_slot(g)
     if slot == NONE.to_u64() { fail vm.throw_type("not a generator") }
     let start = vm.stack.len()
-    let s32 = start.to_u32()
-    vm.stack.append_copy(vm.gens.data[slot].stack)
     let fi = vm.frames.len()
-    for h in vm.gens.data[slot].handlers { vm.handlers.push(Handler { frame: fi.to_u32(), pc: h.pc, sp: h.sp + s32, env: h.env }) }
-    let frame = vm.gens.data[slot].frame
-    vm.frames.push(Frame { base: frame.base + s32, locals: frame.locals + s32, ..frame })
     let caller = vm.realm
-    vm.enter_realm(frame.realm)
-    vm.gens.data[slot].state = GS_EXEC
-    vm.gens.data[slot].susp = 0
-    vm.gens.data[slot].stack.clear()
-    vm.gens.data[slot].handlers.clear()
-    vm.gens.data[slot].sent = .Undef
-    vm.stack.push(v)
-    vm.stack.push(.Num(mode.to_f64()))
+    vm.gen_attach(slot, mode, v)
     if vm.dbg.generator == g { vm.resume_step() }
     let r = try vm.run(fi)
     vm.enter_realm(caller)
@@ -487,6 +477,82 @@ pub fn Vm.gen_resume(mut vm: Vm, g: u32, mode: u8, v: Value) -> Value needs { Io
             fail Throw {}
         },
     }
+}
+
+/// Puts the frame of the generator in `slot` on top, with completion (mode, v) for it to go on with.
+priv fn Vm.gen_attach(mut vm: Vm, slot: u64, mode: u8, v: Value) {
+    let start = vm.stack.len()
+    let s32 = start.to_u32()
+    vm.stack.append_copy(vm.gens.data[slot].stack)
+    let fi = vm.frames.len()
+    for h in vm.gens.data[slot].handlers { vm.handlers.push(Handler { frame: fi.to_u32(), pc: h.pc, sp: h.sp + s32, env: h.env }) }
+    let frame = vm.gens.data[slot].frame
+    vm.frames.push(Frame { base: frame.base + s32, locals: frame.locals + s32, ..frame })
+    vm.enter_realm(frame.realm)
+    vm.gens.data[slot].state = GS_EXEC
+    vm.gens.data[slot].susp = 0
+    vm.gens.data[slot].stack.clear()
+    vm.gens.data[slot].handlers.clear()
+    vm.gens.data[slot].sent = .Undef
+    vm.stack.push(v)
+    vm.stack.push(.Num(mode.to_f64()))
+}
+
+// A loop over a generator does not start the interpreter for each value: the frame of the generator, which is no `entry` then, lies on that of the loop, and `yield`
+// is like a return. Such a frame is *stepped*.
+
+/// Goes on with generator `it` that way for a loop which has `next`. False with nothing done if it has to be a call.
+pub fn Vm.gen_enter(mut vm: Vm, it: Value, next: Value) -> bool {
+    if vm.gen_kind(it) != GK_GEN || vm.builtin_id(next) != N_GENERATOR || vm.dbg.on || vm.prof.cpu || vm.frames.len() >= vm.max_frames { return false }
+    let slot = vm.gen_slot(it.obj_id())
+    let state = vm.gens.data[slot].state
+    if (state != GS_START && state != GS_YIELD) || vm.gens.data[slot].frame.realm != vm.realm { return false }
+    vm.gen_attach(slot, 0, .Undef)
+    let fi = vm.frames.len() - 1
+    vm.frames[fi].entry = false
+    vm.frames[fi].ret = 0
+    vm.gens.data[slot].ended = 0
+    true
+}
+
+/// Whether frame `fi` is a stepped one.
+@inline
+pub fn Vm.is_stepped(vm: Vm, fi: u64) -> bool { vm.frames[fi].gen is .Obj(_) && !vm.frames[fi].entry }
+
+/// `yield` in the stepped frame `fi`: the loop gets `v`.
+pub fn Vm.gen_give(mut vm: Vm, fi: u64, v: Value, susp: u8) needs { Io } fails { Throw } {
+    let g = vm.frames[fi].gen.obj_id()
+    vm.gen_suspend(fi, v, susp)
+    vm.set_gen_state(g, GS_YIELD)
+    // `yield*` hands on the result of the other iterator
+    let x = if susp == SUSP_YIELD_RAW { vm.step_value(v)? } else { v }
+    if x is .Empty { vm.steps_end(.Obj(g)) } else { vm.stack.push(x) }
+}
+
+/// Machine code for stepped frame `fi`, 0 if there is none.
+pub fn Vm.gen_code(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    let slot = vm.gen_slot(vm.frames[fi].gen.obj_id())
+    let at = vm.gens.data[slot].frame.ret
+    if at != 0 { vm.jit_back(at) } else { vm.jit_loop(fi) }
+}
+
+/// A stepped frame, which was just left for good, was that of generator `g`.
+pub fn Vm.gen_left(mut vm: Vm, g: Value) {
+    let slot = vm.gen_slot(g.obj_id())
+    if slot != NONE.to_u64() { vm.gen_finish(slot) }
+}
+
+/// The loop of the current frame, which stands after the instruction that wanted a value of `g`, gets none.
+pub fn Vm.steps_end(mut vm: Vm, g: Value) {
+    let slot = vm.gen_slot(g.obj_id())
+    let e = if slot == NONE.to_u64() { 0 } else { vm.gens.data[slot].ended }
+    vm.jit.ended = if e == 0 || e > vm.jit.exits.len() { 0 } else { vm.jit.exits[e - 1].alt }
+    vm.jit.ends = true
+    let fi = vm.frames.len() - 1
+    let at = vm.frames[fi].code + vm.frames[fi].pc - 1
+    if vm.plain_op(at) is .IterStep(t) { vm.frames[fi].pc = t }
+    let n = vm.stack.len()
+    vm.stack.truncate(n - 2)
 }
 
 // ---------------------------------------------------------------- yield* / for-await helpers
@@ -868,10 +934,17 @@ pub fn Vm.generator_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io
     if vm.gen_susp(g) == SUSP_YIELD_RAW { vm.step_value(sent)? } else { sent }
 }
 
-/// Where machine code goes on when `gen`, just suspended, is resumed.
-pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, at: u64) {
+/// Where machine code goes on when `gen`, just suspended by the instruction at `pc`, is resumed.
+pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, pc: u32, at: u64) {
     let slot = vm.gen_slot(gen.obj_id())
-    if slot != NONE.to_u64() { vm.gens.data[slot].frame.ret = at }
+    // (code that ran since then may have resumed it)
+    if slot != NONE.to_u64() && vm.gens.data[slot].frame.pc == pc + 1 { vm.gens.data[slot].frame.ret = at }
+}
+
+/// Notes which exit tells where the loop that steps `g` goes on after the last value.
+pub fn Vm.gen_ends_at(mut vm: Vm, g: u32, at: u64) {
+    let slot = vm.gen_slot(g)
+    vm.gens.data[slot].ended = at
 }
 
 // ---------------------------------------------------------------- async-from-sync iterator

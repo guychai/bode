@@ -205,14 +205,14 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
     }
     let p = vm.protos[pi].args_in_place
     .Some(JitFun {
-        proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived,
+        proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived, is_generator: vm.protos[pi].is_generator,
         returns, reads_this, fits: if whole { 0 } else { 1 },
         ways, seams: Vec.filled(n + 1, false), loops, live, heads: Vec.filled(n, NONE), versions: [], entries: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
     })
 }
 
 pub fn empty_fun() -> JitFun {
-    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, ways: [], seams: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
+    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, is_generator: false, ways: [], seams: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
 }
 
 // ---------------------------------------------------------------- one piece of code
@@ -239,6 +239,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
     c.write_stubs()
     c.turn_to(0)
     let good = !c.failed && c.a.finish()
+    if !good && vm.jit.log && c.solid == NONE { vm.write_err("jit: could not, ${c.fault} at ${c.pc}\n") }
     let at = if good { c.a.address_of(begin) } else { 0 }
     if good {
         for i in 0..c.f.versions.len() {
@@ -307,7 +308,6 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
     }
     if at == 0 {
         vm.jit.table[t + JT_HEAT] = JIT_NEVER
-        if vm.jit.log { vm.write_err("jit: could not\n") }
         return 0
     }
     vm.jit.funs[fun.to_u64()].entries.push((pc, at))
@@ -401,7 +401,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) {
     let pc = from
     loop {
         // the room that is only checked for once
-        if c.slots.len() > c.own + TEMPS_MOST { c.failed = true }
+        if c.slots.len() > c.own + TEMPS_MOST { c.give_up(1) }
         if c.failed { return }
         c.pins = 0
         let back = c.pc >= pc
@@ -595,7 +595,7 @@ priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
     }
     let most: u32 = if is_loop { LOOP_VERSIONS } else { MEET_VERSIONS }
     if best != NONE && (cost < (if is_loop { 2u32 } else { 4 }) || n >= most) { c.conform(best.to_u64()); return false }
-    if n >= most { c.failed = true; return false }
+    if n >= most { c.give_up(2); return false }
     c.pins = 0
     c.normalise(pc, is_loop, n, n + 1 == most)
     let label = c.a.label()
@@ -612,7 +612,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
     if is_loop { for l in c.f.loops { if l.head == pc { sets = l.sets } } }
     if generic || (!is_loop && n > 0) {
         c.drop_facts()
-        if generic && c.facts.len() > 0 { c.drop_fact(0) }
+        while generic && c.facts.len() > 0 { c.drop_fact(0) }
         if generic { c.enter_tries(0) }
     }
     for i in 0..c.slots.len() {
@@ -680,20 +680,27 @@ priv struct Shift { dst: u8, src: u8, i: u32 }
 /// Brings everything where version `v` expects it, and jumps there.
 priv fn Jc.conform(mut c: Jc, v: u64) {
     let n = c.slots.len()
+    // what is known there and needs a register stays in its own
+    let keep: u32 = 0
+    for g in c.f.versions[v].facts {
+        let at = c.fact_like(g)
+        if at == NONE.to_u64() { continue }
+        for r in [c.facts[at].r1, c.facts[at].r2] { if r != NO_REG { keep = keep | reg_bit(r) } }
+    }
     // what has to be checked, while it is still possible to leave
     for i in 0..n {
         if !c.is_live(c.pc, i) { continue }
-        c.pins = 0
+        c.pins = keep
         let t = c.f.versions[v].slots[i]
         if t.ty <= TY_SOME { continue }
         if t.ty == TY_INT {
-            if c.slots[i].ty != TY_INT { if !c.need_int(i) { c.failed = true; return } }
+            if c.slots[i].ty != TY_INT { if !c.need_int(i) { c.give_up(3); return } }
             if c.slots[i].bits > t.bits && c.slots[i].at != AT_CONST {
                 let r = c.reg(i)
                 c.within32(r)
                 c.slots[i].bits = 31
             }
-        } else if !c.need(i, t.ty) { c.failed = true; return }
+        } else if !c.need(i, t.ty) { c.give_up(4); return }
         if c.slots[i].at == AT_BOX && c.has_register(i) { c.load(i) }
     }
     c.enter_tries(c.f.versions[v].tries.len())
@@ -719,12 +726,12 @@ priv fn Jc.conform(mut c: Jc, v: u64) {
             if s.at == AT_XMM { xs.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
             else if s.at == AT_REG { turns.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
             else { loads.push(Shift { dst: t.reg, src: NO_REG, i: i.to_u32() }) }
-        } else if t.at != AT_HOME && t.at != AT_CONST { c.failed = true; return }
+        } else if t.at != AT_HOME && t.at != AT_CONST { c.give_up(5); return }
     }
     for i in 0..c.f.versions[v].facts.len() {
         let g = c.f.versions[v].facts[i]
         let at = c.fact_like(g)
-        if at == NONE.to_u64() { c.failed = true; return }
+        if at == NONE.to_u64() { c.give_up(6); return }
         let f = c.facts[at]
         if g.r1 != NO_REG { rs.push(Shift { dst: g.r1, src: f.r1, i: 0 }) }
         if g.r2 != NO_REG { rs.push(Shift { dst: g.r2, src: f.r2, i: 0 }) }
@@ -748,7 +755,7 @@ priv fn Jc.fetch(mut c: Jc, d: u8, i: u64, ty: u8) {
             },
             .Bool(b) => c.a.imm(d, if b { 1 } else { 0 }),
             .Str(x) | .Obj(x) => c.a.imm(d, x.to_i64()),
-            _ => { c.failed = true },
+            _ => { c.give_up(7) },
         }
         return
     }
