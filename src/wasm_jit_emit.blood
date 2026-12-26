@@ -19,6 +19,8 @@ pub struct WjKnown {
     /// The first memory has at least so many bytes. It is not shared.
     least: u64 = 0
     alone: bool = false
+    /// Its addresses have 64 bits.
+    wide: bool = false
     /// Loops and tail calls count turns; for tests, all instructions do.
     counted: bool = false
     stress: bool = false
@@ -363,15 +365,17 @@ priv fn Wj.extend(mut c: Wj, i: WjIns, op: u16) {
 // ---------------------------------------------------------------- memory
 
 /// Where `size` bytes at the address in slot `s`, in register `r`, plus `off` are, after making sure that they are in the memory.
-/// This is what keeps a module within its memory: r13 is the length, and `r` comes from `Wj.address`, so nothing here overflows.
+/// This is what keeps a module within its memory: r13 is the length, and `r` comes from `Wj.address`, so nothing here overflows unseen. `off` is less than WJ_FAR.
 pub fn Wj.place(mut c: Wj, s: u32, r: u8, off: u64, size: u64) -> Mem {
     let end = off + size
     let known = false
     for (t, e) in c.s.checks { if t == s && e >= end { known = true } }
     if !known {
-        if end < 0x7FFFFFFF { c.a.lea(RAX, mem(r, end.to_i32())) } else { c.a.imm(RAX, end.to_i64()); c.a.add(RAX, r) }
-        c.a.cmp(RAX, R13)
+        if end < 0x7FFFFFFF && !c.k.wide { c.a.lea(RAX, mem(r, end.to_i32())) } else { c.a.imm(RAX, end.to_i64()); c.a.add(RAX, r) }
         let l = c.side()
+        // an address of 64 bits plus `end` may go over the top; the lea above is only for the others
+        if c.k.wide { c.a.jcc(CC_B, l) }
+        c.a.cmp(RAX, R13)
         c.a.jcc(CC_A, l)
         c.unchecked(s)
         if c.s.checks.len() < 12 { c.s.checks.push((s, end)) }
@@ -381,9 +385,9 @@ pub fn Wj.place(mut c: Wj, s: u32, r: u8, off: u64, size: u64) -> Mem {
     c.a.add(RAX, r)
     mem_x(R14, RAX, 0, 0)
 }
-/// The same for a constant address.
+/// The same for a constant address, from `Wj.known_address`.
 pub fn Wj.fixed_place(mut c: Wj, v: u64, off: u64, size: u64) -> Mem {
-    let at = (v & M32) + off
+    let at = v + off
     if at + size > c.k.least {
         c.a.imm(RAX, (at + size).to_i64())
         c.a.cmp(RAX, R13)
@@ -399,7 +403,7 @@ pub fn Wj.fixed_place(mut c: Wj, v: u64, off: u64, size: u64) -> Mem {
 priv fn Wj.load(mut c: Wj, i: WjIns, op: u16, off: u64) {
     let size: u64 = match op { WO_LD8U | WO_LD8S32 | WO_LD8S64 => 1, WO_LD16U | WO_LD16S32 | WO_LD16S64 => 2, WO_LD32U | WO_LD32S64 => 4, WO_LD64 => 8, _ => 16 }
     let s = i.u[0]
-    let v = c.known(s)
+    let v = c.known_address(s)
     let r: u8 = if v is .Some(_) { RAX } else { c.address(s) }
     let float = op == WO_LD128 || i.float && (op == WO_LD32U || op == WO_LD64)
     let d = if float { c.take_float() } else if dies(i, 0) && r != RAX { r } else { c.take_int() }
@@ -431,7 +435,7 @@ priv fn Wj.store(mut c: Wj, i: WjIns, op: u16, off: u64) {
         if c.known(i.u[0]) is .Some(v) { num = small_imm(v, size < 8) }
         if num is .None { r = if size < 4 { c.int(i.u[0]) } else { c.any(i.u[0], i.u[0] < c.f.frame && slot_in(c.f.local_floats, 0, i.u[0])) } }
     }
-    let v = c.known(s)
+    let v = c.known_address(s)
     let q: u8 = if v is .Some(_) { RAX } else { c.address(s) }
     let m = if v is .Some(x) { c.fixed_place(x, off, size) } else { c.place(s, q, off, size) }
     if num is .Some(k) {
@@ -1021,6 +1025,145 @@ priv fn Wj.table_at(mut c: Wj, t: u64) {
     c.a.add_m(RAX, ws(WS_SPANS))
 }
 
+/// The interpreter's instruction that does the same as the WebAssembly's load or store `sub` in a memory with addresses of 32 bits.
+priv fn memory_op(sub: u16) -> u16 {
+    match sub {
+        0x28 | 0x2A | 0x35 => WO_LD32U, 0x29 | 0x2B => WO_LD64, 0x2C => WO_LD8S32, 0x2D | 0x31 => WO_LD8U, 0x2E => WO_LD16S32, 0x2F | 0x33 => WO_LD16U,
+        0x30 => WO_LD8S64, 0x32 => WO_LD16S64, 0x34 => WO_LD32S64, 0x36 | 0x38 | 0x3E => WO_ST32, 0x37 | 0x39 => WO_ST64, 0x3A | 0x3C => WO_ST8, _ => WO_ST16,
+    }
+}
+
+/// Atomic loads, and stores to a memory that no other thread has. The processor does them in one piece if they are aligned.
+priv fn Wj.atomic(mut c: Wj, i0: WjIns, sub: u16, off: u64) {
+    let i = i0
+    let k = (sub - 0xFE10) % 7
+    let size: u64 = match k { 0 | 6 => 4, 1 => 8, 2 | 4 => 1, _ => 2 }
+    if size > 1 {
+        if c.known_address(i.u[0]) is .Some(v) { if (v + off) % size != 0 { let l = c.side(); c.a.jmp(l) } }
+        else {
+            let r = c.address(i.u[0])
+            c.a.mov(RAX, r)
+            if off % size != 0 { c.a.add_i(RAX, (off % size).to_i32()) }
+            c.a.and32_i(RAX, (size - 1).to_i32())
+            let l = c.side()
+            c.a.jcc(CC_NE, l)
+        }
+    }
+    if sub < 0xFE17 { c.load(i, match size { 1 => WO_LD8U, 2 => WO_LD16U, 4 => WO_LD32U, _ => WO_LD64 }, off); return }
+    // stores have the value first
+    i.u = [i0.u[1], i0.u[0], 0, 0]
+    i.dead = (i0.dead & 0x80) | ((i0.dead & 1) << 1) | ((i0.dead >> 1) & 1)
+    c.store(i, match size { 1 => WO_ST8, 2 => WO_ST16, 4 => WO_ST32, _ => WO_ST64 }, off)
+}
+
+/// Structs, arrays, casts and i31: `n` as in `Vm.wasm_gc_op`. What traps is left to that.
+priv fn Wj.object(mut c: Wj, i: WjIns, n: u16) {
+    let size = (i.info >> 28 & 3).to_u8()
+    let signed = i.info >> 30 & 1 != 0
+    if n == 28 {
+        let x = c.int(i.u[0])
+        let d = c.take_int()
+        c.a.imm(RAX, (REF_I31 << 48).cast_signed())
+        c.a.mov32(d, x)
+        c.a.and32_i(d, 0x7FFFFFFF)
+        c.a.or64(d, RAX)
+        c.done(i, d)
+        return
+    }
+    let r = c.int(i.u[0])
+    if n == 20 || n == 22 { c.cast(i, r, n == 22); return }
+    if n >= 29 {
+        let d = c.take_int()
+        let l = c.side()
+        c.a.test(r, r)
+        c.a.jcc(CC_E, l)
+        c.a.mov32(d, r)
+        if n == 29 { c.a.rr(0, false, 0xC1, 4, d); c.a.data(1); c.a.rr(0, false, 0xC1, 7, d); c.a.data(1) } else { c.a.and32_i(d, 0x7FFFFFFF) }
+        c.done(i, d)
+        c.halved(d)
+        return
+    }
+    // the validator made sure that this is an object of the type, or null: so it has an entry among the places
+    let put = n == 5 || n == 14
+    let value = i.u[if n == 5 { 1 } else { 2 }]
+    let k: u8 = if n >= 11 && n <= 14 { c.index(i.u[1]) } else { 0 }
+    // (`float` is a wish of whoever uses the result, whatever its type)
+    let v: u8 = if put { if size < 2 { c.int(value) } else { c.any(value, false) } } else if i.float && n != 15 && size >= 2 { c.take_float() } else { c.take_int() }
+    let l = c.side()
+    c.a.test(r, r)
+    c.a.jcc(CC_E, l)
+    c.a.mov32(RAX, r)
+    c.a.shl_i(RAX, 4)
+    c.a.add_m(RAX, ws(WS_PLACES))
+    if n == 15 { c.a.load32(v, mem(RAX, 12)); c.done(i, v); c.halved(v); return }
+    let m = mem(RAX, (i.info & 0xFFFFFFF).to_i32())
+    if n >= 11 {
+        c.a.rm(0, false, 0x3B, k, mem(RAX, 12))
+        c.a.jcc(CC_AE, l)
+        m = mem_x(RAX, k, size, 0)
+    }
+    c.a.load64(RAX, mem(RAX, 0))
+    if put {
+        if v >= 16 { c.a.rm(if size == 2 { 0xF3 } else { 0xF2 }, false, 0x0F11, v - 16, m) }
+        else { match size { 0 => c.a.store8(m, v), 1 => c.a.store16(m, v), 2 => c.a.store32(m, v), _ => c.a.store64(m, v) } }
+        c.done(i, WJ_HOME)
+        return
+    }
+    if v >= 16 { c.a.rm(if size == 2 { 0xF3 } else { 0xF2 }, false, 0x0F10, v - 16, m); c.done(i, v); return }
+    match size {
+        0 => if signed { c.a.rm(0, false, 0x0FBE, v, m) } else { c.a.load8(v, m) },
+        1 => if signed { c.a.rm(0, false, 0x0FBF, v, m) } else { c.a.load16(v, m) },
+        2 => c.a.load32(v, m),
+        _ => c.a.load64(v, m),
+    }
+    c.done(i, v)
+}
+
+/// Whether the reference in `r` is of a struct or array type, or leaves if `must`.
+priv fn Wj.cast(mut c: Wj, i: WjIns, r: u8, must: bool) {
+    let h = (i.info & 0xFFFFFF).to_i32()
+    let depth = (i.info >> 24 & 15).to_i32()
+    let nullable = i.info >> 31 != 0
+    let d = if must && dies(i, 0) { r } else { c.take_int() }
+    let good = c.a.label()
+    let bad = if must { c.side() } else { c.a.label() }
+    c.a.test(r, r)
+    c.a.jcc(CC_E, if nullable { good } else { bad })
+    c.a.mov(RAX, r)
+    c.a.shr_i(RAX, 48)
+    c.a.cmp32_i(RAX, REF_OBJ.to_i32())
+    c.a.jcc(CC_NE, bad)
+    // any object of JavaScript may be here, also one made after the last struct
+    c.a.mov32(RAX, r)
+    c.a.cmp_m(RAX, ws(WS_PLACED))
+    c.a.jcc(CC_AE, bad)
+    c.a.shl_i(RAX, 4)
+    c.a.add_m(RAX, ws(WS_PLACES))
+    c.a.load32(RAX, mem(RAX, 8))
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, bad)
+    c.a.shl_i(RAX, 6)
+    c.a.add_m(RAX, ws(WS_ROWS))
+    c.a.cmp32_mi(mem(RAX, depth * 8 - 64), h)
+    if must {
+        c.a.jcc(CC_NE, bad)
+        c.a.bind(good)
+        if d != r { c.a.mov(d, r) }
+        c.done(i, d)
+        return
+    }
+    let out = c.a.label()
+    c.a.jcc(CC_NE, bad)
+    c.a.bind(good)
+    c.a.imm(d, 1)
+    c.a.jmp(out)
+    c.a.bind(bad)
+    c.a.imm(d, 0)
+    c.a.bind(out)
+    c.done(i, d)
+    c.halved(d)
+}
+
 /// See `wj_direct`.
 priv fn Wj.direct(mut c: Wj, i: WjIns) {
     let at = i.at.to_u64()
@@ -1037,6 +1180,11 @@ priv fn Wj.direct(mut c: Wj, i: WjIns) {
             if i.sub == 0x26 { c.a.store64(mem_x(RAX, k, 3, 0), v) } else { c.a.load64(v, mem_x(RAX, k, 3, 0)) }
             c.done(i, v)
         },
+        x2 if x2 >= 0x28 && x2 <= 0x3E => { let op = memory_op(x2); if x2 < 0x36 { c.load(i, op, c.code[at + 2]) } else { c.store(i, op, c.code[at + 2]) } },
+        0xFD00 => c.load(i, WO_LD128, c.code[at + 2]),
+        0xFD0B => c.store(i, WO_ST128, c.code[at + 2]),
+        x2 if x2 >= 0xFE10 && x2 <= 0xFE1D => c.atomic(i, x2, c.code[at + 2]),
+        x2 if x2 >= 0xFB00 && x2 < 0xFC00 => c.object(i, x2 & 0xFF),
         0x3F => { let d = c.take_int(); c.a.mov(d, R13); c.a.shr_i(d, 16); c.done(i, d) },
         _ => c.vector_place(i, (i.sub & 0xFF).to_u32(), c.code[at + 2], (x >> 16 & 0xFF).to_u8()),
     }
