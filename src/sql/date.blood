@@ -1,0 +1,566 @@
+/// Dates and times: the functions of SQLite's date.c, which this follows step by step, as the results of odd
+/// input depend on the order of the steps. A moment is counted in milliseconds since noon in Greenwich on
+/// November 24, 4714 BC (Julian day 0).
+namespace bode.sql
+
+struct DateTime {
+    jd: i64 = 0
+    year: i32 = 0
+    month: i32 = 0
+    day: i32 = 0
+    hour: i32 = 0
+    min: i32 = 0
+    /// Offset from UTC in minutes.
+    tz: i32 = 0
+    sec: f64 = 0.0
+    /// Which of the fields hold something.
+    has_jd: bool = false
+    has_ymd: bool = false
+    has_hms: bool = false
+    /// `sec` is a number that was given, and not yet known to be a Julian day or seconds since 1970.
+    raw: bool = false
+    bad: bool = false
+    subsec: bool = false
+    utc: bool = false
+    local: bool = false
+    /// Days that a month was too short by.
+    floor: i32 = 0
+}
+const DAY_MS: i64 = 86400000
+/// 1970-01-01
+const EPOCH_MS: i64 = 210866760000000
+const LAST_JD: i64 = 464269060799999
+
+fn byte(z: [u8], i: u64) -> u8 { if i < z.len() { z[i] } else { 0 } }
+fn is_text(z: [u8], from: u64, w: str) -> bool {
+    let b: [u8] = w
+    if z.len() < from || to_nul(z) - from != b.len() { return false }
+    begins(z, from, w)
+}
+fn begins(z: [u8], from: u64, w: str) -> bool { let b: [u8] = w; for i in 0..b.len() { if lower(byte(z, from + i)) != b[i] { return false } }; true }
+
+/// `n` digits with a value from `lo` to `hi`, or -1.
+fn digits_at(z: [u8], at: u64, n: u64, lo: i32, hi: i32) -> i32 {
+    let v: i32 = 0
+    for i in 0..n { let c = byte(z, at + i); if !is_digit(c) { return -1 }; v = v * 10 + (c - '0').to_i32() }
+    if v < lo || v > hi { -1 } else { v }
+}
+/// Hours and minutes as "HH:MM".
+fn hh_mm(z: [u8], at: u64, max: i32) -> Option<(i32, i32)> {
+    let h = digits_at(z, at, 2, 0, max)
+    if h < 0 || byte(z, at + 2) != ':' { return .None }
+    let m = digits_at(z, at + 3, 2, 0, 59)
+    if m < 0 { .None } else { .Some((h, m)) }
+}
+
+fn DateTime.zone(mut p: DateTime, z: [u8], from: u64) -> bool {
+    let i = from
+    while is_space(byte(z, i)) { i += 1 }
+    p.tz = 0
+    let c = byte(z, i)
+    let sign: i32 = 1
+    if c == 'Z' || c == 'z' { i += 1; p.local = false; p.utc = true }
+    else if c == '+' || c == '-' {
+        if c == '-' { sign = -1 }
+        let .Some((h, m)) = hh_mm(z, i + 1, 14) else { return false }
+        i += 6
+        p.tz = sign * (m + h * 60)
+        if p.tz == 0 { p.local = false; p.utc = true }
+    } else { return c == 0 }
+    while is_space(byte(z, i)) { i += 1 }
+    byte(z, i) == 0
+}
+/// HH:MM[:SS[.FFF]] with an offset behind it.
+fn DateTime.time(mut p: DateTime, z: [u8], from: u64) -> bool {
+    let i = from
+    let .Some((h, m)) = hh_mm(z, i, 24) else { return false }
+    i += 5
+    let s: i32 = 0
+    let part: f64 = 0.0
+    if byte(z, i) == ':' {
+        s = digits_at(z, i + 1, 2, 0, 59)
+        if s < 0 { return false }
+        i += 3
+        if byte(z, i) == '.' && is_digit(byte(z, i + 1)) {
+            let scale: f64 = 1.0
+            i += 1
+            while is_digit(byte(z, i)) { part = part * 10.0 + (z[i] - '0').to_f64(); scale *= 10.0; i += 1 }
+            part /= scale
+            if part > 0.999 { part = 0.999 }
+        }
+    }
+    // midnight at the end of the day
+    if h == 24 && (m != 0 || s != 0 || part != 0.0) { return false }
+    p.has_jd = false
+    p.raw = false
+    p.has_hms = true
+    p.hour = h
+    p.min = m
+    p.sec = s.to_f64() + part
+    p.zone(z, i)
+}
+fn DateTime.next_day(mut p: DateTime) { if p.has_hms && p.hour == 24 { p.to_jd(); p.forget() } }
+fn DateTime.fail_(mut p: DateTime) { p = DateTime { bad: true } }
+fn DateTime.forget(mut p: DateTime) { p.has_ymd = false; p.has_hms = false; p.tz = 0 }
+
+fn DateTime.to_jd(mut p: DateTime) {
+    if p.has_jd { return }
+    let y: i32 = 2000
+    let m: i32 = 1
+    let d: i32 = 1
+    if p.has_ymd { y = p.year; m = p.month; d = p.day }
+    if y < -4713 || y > 9999 || p.raw { p.fail_(); return }
+    if m <= 2 { y -= 1; m += 12 }
+    let a = (y + 4800) / 100
+    let b = 38 - a + a / 4
+    let x1 = 36525 * (y + 4716) / 100
+    let x2 = 306001 * (m + 1) / 10000
+    p.jd = (((x1 + x2 + d + b).to_f64() - 1524.5) * 86400000.0).to_i64()
+    p.has_jd = true
+    if p.has_hms {
+        p.jd += p.hour.to_i64() * 3600000 + p.min.to_i64() * 60000 + (p.sec * 1000.0 + 0.5).to_i64()
+        if p.tz != 0 { p.jd -= p.tz.to_i64() * 60000; p.forget(); p.utc = true; p.local = false }
+    }
+}
+fn DateTime.set_floor(mut p: DateTime) {
+    let long = p.month == 1 || p.month == 3 || p.month == 5 || p.month == 7 || p.month == 8 || p.month == 10 || p.month == 12
+    p.floor = if p.day <= 28 || long { 0 } else if p.month != 2 { if p.day == 31 { 1 } else { 0 } }
+        else if p.year % 4 != 0 || (p.year % 100 == 0 && p.year % 400 != 0) { p.day - 28 } else { p.day - 29 }
+}
+/// [-]YYYY-MM-DD, with a time behind it or not.
+fn DateTime.date(mut p: DateTime, z: [u8]) -> bool {
+    let i: u64 = 0
+    let neg = byte(z, 0) == '-'
+    if neg { i = 1 }
+    let y = digits_at(z, i, 4, 0, 14712)
+    if y < 0 || byte(z, i + 4) != '-' { return false }
+    let m = digits_at(z, i + 5, 2, 1, 12)
+    if m < 0 || byte(z, i + 7) != '-' { return false }
+    let d = digits_at(z, i + 8, 2, 1, 31)
+    if d < 0 { return false }
+    i += 10
+    while is_space(byte(z, i)) || byte(z, i) == 'T' { i += 1 }
+    if !p.time(z, i) { if byte(z, i) != 0 { return false }; p.has_hms = false }
+    p.has_jd = false
+    p.has_ymd = true
+    p.year = if neg { 0 - y } else { y }
+    p.month = m
+    p.day = d
+    p.set_floor()
+    if p.tz != 0 { p.to_jd() }
+    p.next_day()
+    true
+}
+fn DateTime.to_ymd(mut p: DateTime) {
+    if p.has_ymd { return }
+    if !p.has_jd { p.year = 2000; p.month = 1; p.day = 1 }
+    else if p.jd < 0 || p.jd > LAST_JD { p.fail_(); return }
+    else {
+        let z = ((p.jd + 43200000) / DAY_MS).to_i32()
+        let alpha = ((z.to_f64() + 32044.75) / 36524.25).to_i32() - 52
+        let a = z + 1 + alpha - (alpha + 100) / 4 + 25
+        let b = a + 1524
+        let c = ((b.to_f64() - 122.1) / 365.25).to_i32()
+        let d = 36525 * (c & 32767) / 100
+        let e = ((b - d).to_f64() / 30.6001).to_i32()
+        p.day = b - d - (30.6001 * e.to_f64()).to_i32()
+        p.month = if e < 14 { e - 1 } else { e - 13 }
+        p.year = if p.month > 2 { c - 4716 } else { c - 4715 }
+    }
+    p.has_ymd = true
+}
+fn DateTime.to_all(mut p: DateTime) {
+    p.to_ymd()
+    if p.has_hms { return }
+    p.to_jd()
+    let ms = (p.jd + 43200000) % DAY_MS
+    p.sec = (ms % 60000).to_f64() / 1000.0
+    let m = (ms / 60000).to_i32()
+    p.min = m % 60
+    p.hour = m / 60
+    p.raw = false
+    p.has_hms = true
+}
+fn DateTime.set_raw(mut p: DateTime, r: f64) {
+    p.sec = r
+    p.raw = true
+    if r >= 0.0 && r < 5373484.5 { p.jd = (r * 86400000.0 + 0.5).to_i64(); p.has_jd = true }
+}
+fn DateTime.set_jd(mut p: DateTime, jd: i64) { p.jd = jd; p.has_jd = true; p.forget(); p.raw = false }
+fn DateTime.to_local(mut p: DateTime) needs { Sys } fails { SqlErr } {
+    p.to_jd()
+    let t: i64 = 0
+    let shift: i32 = 0
+    if p.jd < 210866760000000 || p.jd > 213014145600000 {
+        // a year with the same calendar for which localtime() knows the rules
+        let x = p.clone()
+        x.to_all()
+        shift = 2000 + x.year % 4 - x.year
+        x.year += shift
+        x.has_jd = false
+        x.to_jd()
+        t = x.jd / 1000 - 210866760000
+    } else { t = p.jd / 1000 - 210866760000 }
+    let at: Vec<u8> = Vec.zeroed_u8(8)
+    at.put_u64_le(0, t.cast_unsigned())
+    let tm: Vec<u8> = Vec.zeroed_u8(64)
+    if Os.localtime(mut at, mut tm) == 0 { fail logic_err("local time unavailable") }
+    p.sec = word32(tm, 0).to_f64() + (p.jd % 1000).to_f64() * 0.001
+    p.min = word32(tm, 4)
+    p.hour = word32(tm, 8)
+    p.day = word32(tm, 12)
+    p.month = word32(tm, 16) + 1
+    p.year = word32(tm, 20) + 1900 - shift
+    p.has_ymd = true
+    p.has_hms = true
+    p.has_jd = false
+    p.raw = false
+    p.tz = 0
+    p.bad = false
+}
+fn word32(b: Vec<u8>, at: u64) -> i32 { (b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)).cast_signed() }
+
+/// The moment the statement began to run. An error where the result has to stay the same forever.
+fn Conn.set_now(mut c: Conn, k: Call, mut p: DateTime) needs { Sys } fails { SqlErr } {
+    c.not_pure(k)?
+    if c.now == 0 { c.now = now_ms(false) + EPOCH_MS }
+    p.jd = c.now
+    p.has_jd = true
+    p.utc = true
+    p.local = false
+    p.forget()
+}
+fn Conn.not_pure(c: Conn, k: Call) fails { SqlErr } {
+    if (k.flags & (FN_IN_CHECK | FN_IN_GEN | FN_IN_INDEX)) == 0 { return }
+    fail logic_err("non-deterministic use of ${k.name}() in ${if (k.flags & FN_IN_CHECK) != 0 { "a CHECK constraint" } else if (k.flags & FN_IN_GEN) != 0 { "a generated column" } else { "an index" }}")
+}
+fn Conn.read_date(mut c: Conn, k: Call, z: [u8], mut p: DateTime) -> bool needs { Sys } fails { SqlErr } {
+    if p.date(z) { return true }
+    if p.time(z, 0) { p.next_day(); return true }
+    if is_text(z, 0, "now") { c.set_now(k, mut p)?; return true }
+    let r = read_number(z)
+    if r.whole && r.prefix { p.set_raw(r.value.to_real()); return true }
+    if is_text(z, 0, "subsec") || is_text(z, 0, "subsecond") { p.subsec = true; c.set_now(k, mut p)?; return true }
+    false
+}
+struct Unit { name: str, max: f64, secs: f64 }
+const UNITS: [Unit; 6] = [
+    Unit { name: "second", max: 464270000000000.0, secs: 1.0 },
+    Unit { name: "minute", max: 7737900000000.0, secs: 60.0 },
+    Unit { name: "hour", max: 128970000000.0, secs: 3600.0 },
+    Unit { name: "day", max: 5373485.0, secs: 86400.0 },
+    Unit { name: "month", max: 176546.0, secs: 2592000.0 },
+    Unit { name: "year", max: 14713.0, secs: 31536000.0 },
+]
+/// Months outside of 1 to 12 go into the year.
+fn DateTime.carry(mut p: DateTime) {
+    let x = if p.month > 0 { (p.month - 1) / 12 } else { (p.month - 12) / 12 }
+    p.year += x
+    p.month -= x * 12
+}
+/// One modifier; `n` is its place among the arguments. False if it means nothing.
+fn Conn.modify(mut c: Conn, k: Call, z: [u8], n: u64, mut p: DateTime) -> bool needs { Sys } fails { SqlErr } {
+    let first = lower(byte(z, 0))
+    match first {
+        'a' => {
+            if !is_text(z, 0, "auto") || n > 1 { return false }
+            if !p.raw || p.has_jd { p.raw = false }
+            else if p.sec >= -210866760000.0 && p.sec <= 253402300799.0 { p.set_jd((p.sec * 1000.0 + 210866760000000.0 + 0.5).to_i64()) }
+            return true
+        },
+        'c' => { if !is_text(z, 0, "ceiling") { return false }; p.to_jd(); p.forget(); p.floor = 0; return true },
+        'f' => { if !is_text(z, 0, "floor") { return false }; p.to_jd(); p.jd -= p.floor.to_i64() * DAY_MS; p.forget(); return true },
+        'j' => { if !is_text(z, 0, "julianday") || n > 1 || !p.has_jd || !p.raw { return false }; p.raw = false; return true },
+        'l' => {
+            if !is_text(z, 0, "localtime") { return false }
+            c.not_pure(k)?
+            if !p.local { p.to_local()? }
+            p.utc = false
+            p.local = true
+            return true
+        },
+        'u' => {
+            if is_text(z, 0, "unixepoch") && p.raw {
+                if n > 1 { return false }
+                let r = p.sec * 1000.0 + 210866760000000.0
+                if !(r >= 0.0 && r < 464269060800000.0) { return false }
+                p.set_jd((r + 0.5).to_i64())
+                return true
+            }
+            if !is_text(z, 0, "utc") { return false }
+            c.not_pure(k)?
+            if !p.utc {
+                // looks for the moment whose local time this is
+                p.to_jd()
+                let was = p.jd
+                let guess = was
+                let off: i64 = 0
+                for i in 0..5 {
+                    guess -= off
+                    let q = DateTime { jd: guess, has_jd: true }
+                    q.to_local()?
+                    q.to_jd()
+                    off = q.jd - was
+                    if off == 0 || i == 3 { break }
+                }
+                p = DateTime { jd: guess, has_jd: true, utc: true }
+            }
+            return true
+        },
+        'w' => {
+            if !begins(z, 0, "weekday ") { return false }
+            let r = read_number(z[8..z.len()])
+            let v = r.value.to_real()
+            if !(r.whole && r.prefix) || !(v >= 0.0 && v < 7.0) || v != std.f64.floor(v) { return false }
+            p.to_all()
+            p.tz = 0
+            p.has_jd = false
+            p.to_jd()
+            let d = ((p.jd + 129600000) / DAY_MS) % 7
+            let want = v.to_i64()
+            if d > want { d -= 7 }
+            p.jd += (want - d) * DAY_MS
+            p.forget()
+            return true
+        },
+        's' => {
+            if !begins(z, 0, "start of ") { if is_text(z, 0, "subsec") || is_text(z, 0, "subsecond") { p.subsec = true; return true }; return false }
+            if !p.has_jd && !p.has_ymd && !p.has_hms { return false }
+            p.to_ymd()
+            p.has_hms = true
+            p.hour = 0
+            p.min = 0
+            p.sec = 0.0
+            p.raw = false
+            p.tz = 0
+            p.has_jd = false
+            if is_text(z, 9, "month") { p.day = 1; return true }
+            if is_text(z, 9, "year") { p.month = 1; p.day = 1; return true }
+            return is_text(z, 9, "day")
+        },
+        _ => (),
+    }
+    if first == '+' || first == '-' || is_digit(first) { c.add_time(z, mut p) } else { false }
+}
+/// "NNN days" and the like, "+HH:MM:SS", "+YYYY-MM-DD HH:MM".
+fn Conn.add_time(c: Conn, z: [u8], mut p: DateTime) -> bool {
+    let first = z[0]
+    let n: u64 = 1
+    while byte(z, n) != 0 && z[n] != ':' && !is_space(z[n]) {
+        if z[n] == '-' && (n == 5 && digits_at(z, 1, 4, 0, 14712) >= 0 || n == 6 && digits_at(z, 1, 5, 0, 14712) >= 0) { break }
+        n += 1
+    }
+    let r0 = read_number(z[0..std.num.min(n, z.len())])
+    if !(r0.whole && r0.prefix) { return false }
+    let r = r0.value.to_real()
+    let at: u64 = 0
+    if byte(z, n) == '-' {
+        if first != '+' && first != '-' { return false }
+        let y = digits_at(z, 1, n - 1, 0, 14712)
+        let m = digits_at(z, n + 1, 2, 0, 12)
+        let d = digits_at(z, n + 4, 2, 0, 31)
+        if y < 0 || m < 0 || d < 0 || byte(z, n + 3) != '-' || m >= 12 || d >= 31 { return false }
+        p.to_all()
+        p.has_jd = false
+        if first == '-' { p.year -= y; p.month -= m; d = 0 - d } else { p.year += y; p.month += m }
+        p.carry()
+        p.set_floor()
+        p.to_jd()
+        p.has_hms = false
+        p.has_ymd = false
+        p.jd += d.to_i64() * DAY_MS
+        let e = n + 6
+        if byte(z, e) == 0 { return true }
+        if !is_space(z[e]) || hh_mm(z, e + 1, 24) is .None { return false }
+        at = e + 1
+        n = 2
+    }
+    if byte(z, at + n) == ':' {
+        if !is_digit(byte(z, at)) { at += 1 }
+        let t = DateTime {}
+        if !t.time(z, at) { return false }
+        t.to_jd()
+        let d = (t.jd - 43200000) % DAY_MS
+        p.to_jd()
+        p.forget()
+        p.jd += if first == '-' { 0 - d } else { d }
+        return true
+    }
+    while is_space(byte(z, n)) { n += 1 }
+    let e = to_nul(z)
+    if e < n + 3 || e > n + 10 { return false }
+    if lower(z[e - 1]) == 's' { e -= 1 }
+    p.to_jd()
+    p.floor = 0
+    let ok = false
+    for u in UNITS {
+        let w: [u8] = u.name
+        if w.len() != e - n || !begins(z, n, u.name) || !(r > 0.0 - u.max && r < u.max) { continue }
+        let part = r
+        if u.name == "month" || u.name == "year" {
+            let whole = r.to_i32()
+            p.to_all()
+            if u.name == "month" { p.month += whole; p.carry() } else { p.year += whole }
+            p.set_floor()
+            p.has_jd = false
+            part = r - whole.to_f64()
+        }
+        p.to_jd()
+        p.jd += (part * 1000.0 * u.secs + (if r < 0.0 { -0.5 } else { 0.5 })).to_i64()
+        ok = true
+        break
+    }
+    p.forget()
+    ok
+}
+/// The moment that arguments mean: a time and its modifiers.
+fn Conn.moment(mut c: Conn, k: Call, a: [Val]) -> Option<DateTime> needs { Sys } fails { SqlErr } {
+    let p = DateTime {}
+    if a.len() == 0 { c.set_now(k, mut p)?; return .Some(p) }
+    match a[0] {
+        .Null => return .None,
+        .Int(_) | .Real(_) => p.set_raw(a[0].to_real()),
+        _ => { let z = a[0].bytes(); let e = to_nul(z.view_of()); if !c.read_date(k, z[0..e], mut p)? { return .None } },
+    }
+    for i in 1..a.len() {
+        if a[i] is .Null { return .None }
+        let z = a[i].bytes()
+        let e = to_nul(z.view_of())
+        if !c.modify(k, z[0..e], i, mut p)? { return .None }
+    }
+    p.to_jd()
+    if p.bad || p.jd < 0 || p.jd > LAST_JD { return .None }
+    // February 30 and the like become a day that exists
+    if a.len() == 1 && p.has_ymd && p.day > 28 { p.has_ymd = false }
+    .Some(p)
+}
+fn push_num(mut s: Vec<u8>, v: i32, width: u64, fill: u8) {
+    let t: Vec<u8> = []
+    t.push_i64((if v < 0 { 0 - v } else { v }).to_i64())
+    let n = t.len() + (if v < 0 { 1 } else { 0 })
+    if v < 0 && fill == '0' { s.push('-') }
+    for _ in n..std.num.max(width, n) { s.push(fill) }
+    if v < 0 && fill != '0' { s.push('-') }
+    s.push_bytes(t.view_of())
+}
+fn DateTime.put_date(p: DateTime, mut s: Vec<u8>) { push_num(mut s, p.year, 4, '0'); s.push('-'); push_num(mut s, p.month, 2, '0'); s.push('-'); push_num(mut s, p.day, 2, '0') }
+fn DateTime.put_time(p: DateTime, mut s: Vec<u8>) {
+    push_num(mut s, p.hour, 2, '0')
+    s.push(':')
+    push_num(mut s, p.min, 2, '0')
+    s.push(':')
+    if p.subsec { let ms = (1000.0 * p.sec + 0.5).to_i32(); push_num(mut s, ms / 1000, 2, '0'); s.push('.'); push_num(mut s, ms % 1000, 3, '0') }
+    else { push_num(mut s, p.sec.to_i32(), 2, '0') }
+}
+fn DateTime.year_day(p: DateTime) -> i32 {
+    let q = p.clone()
+    q.has_jd = false
+    q.month = 1
+    q.day = 1
+    q.to_jd()
+    ((p.jd - q.jd + 43200000) / DAY_MS).to_i32()
+}
+fn DateTime.after_monday(p: DateTime) -> i32 { (((p.jd + 43200000) / DAY_MS) % 7).to_i32() }
+fn DateTime.after_sunday(p: DateTime) -> i32 { (((p.jd + 129600000) / DAY_MS) % 7).to_i32() }
+/// The Thursday of the same week, whose year the week counts to.
+fn DateTime.thursday(p: DateTime) -> DateTime { let y = p.clone(); y.jd += (3 - p.after_monday()).to_i64() * DAY_MS; y.has_ymd = false; y.to_ymd(); y }
+
+fn strf(f: [u8], x: DateTime) -> Val {
+    let s: Vec<u8> = []
+    let i: u64 = 0
+    while byte(f, i) != 0 {
+        if f[i] != '%' { s.push(f[i]); i += 1; continue }
+        let c = byte(f, i + 1)
+        i += 2
+        match c {
+            'd' => push_num(mut s, x.day, 2, '0'),
+            'e' => push_num(mut s, x.day, 2, ' '),
+            'f' => { let t: Vec<u8> = []; push_fixed(mut t, if x.sec > 59.999 { 59.999 } else { x.sec }, 3); if t.len() < 6 { s.push('0') }; s.push_bytes(t.view_of()) },
+            'F' => x.put_date(mut s),
+            'G' => push_num(mut s, x.thursday().year, 4, '0'),
+            'g' => push_num(mut s, x.thursday().year % 100, 2, '0'),
+            'H' => push_num(mut s, x.hour, 2, '0'),
+            'k' => push_num(mut s, x.hour, 2, ' '),
+            'I' | 'l' => { let h = if x.hour > 12 { x.hour - 12 } else { x.hour }; if h == 0 { h = 12 }; push_num(mut s, h, 2, if c == 'I' { '0' } else { ' ' }) },
+            'j' => push_num(mut s, x.year_day() + 1, 3, '0'),
+            'J' => { let p: [u8] = "%.16g"; let r = try format_sql(mut s, p, [.Null, .Real(x.jd.to_f64() / 86400000.0)], 1000); let _ = r },
+            'm' => push_num(mut s, x.month, 2, '0'),
+            'M' => push_num(mut s, x.min, 2, '0'),
+            'p' => s.push_str(if x.hour >= 12 { "PM" } else { "AM" }),
+            'P' => s.push_str(if x.hour >= 12 { "pm" } else { "am" }),
+            'R' => { push_num(mut s, x.hour, 2, '0'); s.push(':'); push_num(mut s, x.min, 2, '0') },
+            's' => { if x.subsec { push_fixed(mut s, (x.jd - EPOCH_MS).to_f64() / 1000.0, 3) } else { s.push_i64(x.jd / 1000 - 210866760000) } },
+            'S' => push_num(mut s, x.sec.to_i32(), 2, '0'),
+            'T' => { let y = x.clone(); y.subsec = false; y.put_time(mut s) },
+            'u' => s.push_i64((if x.after_sunday() == 0 { 7 } else { x.after_sunday() }).to_i64()),
+            'w' => s.push_i64(x.after_sunday().to_i64()),
+            'U' => push_num(mut s, (x.year_day() - x.after_sunday() + 7) / 7, 2, '0'),
+            'V' => push_num(mut s, x.thursday().year_day() / 7 + 1, 2, '0'),
+            'W' => push_num(mut s, (x.year_day() - x.after_monday() + 7) / 7, 2, '0'),
+            'Y' => push_num(mut s, x.year, 4, '0'),
+            '%' => s.push('%'),
+            _ => return .Null,
+        }
+    }
+    .Text(move s)
+}
+
+fn Conn.date_fn(mut c: Conn, k: Call, a: [Val]) -> Val needs { Sys } fails { SqlErr } {
+    let s: Vec<u8> = []
+    if k.f == .Strftime {
+        if a.len() == 0 || a[0] is .Null { return .Null }
+        let .Some(p) = c.moment(k, a[1..a.len()])? else { return .Null }
+        p.to_jd()
+        p.to_all()
+        let f = a[0].bytes()
+        return strf(f.view_of(), p)
+    }
+    if k.f == .Timediff {
+        let .Some(x) = c.moment(k, a[0..1])? else { return .Null }
+        let .Some(y) = c.moment(k, a[1..2])? else { return .Null }
+        return time_between(x, y)
+    }
+    let .Some(p) = c.moment(k, a)? else { return .Null }
+    match k.f {
+        .Julianday => { p.to_jd(); return .Real(p.jd.to_f64() / 86400000.0) },
+        .Unixepoch => { p.to_jd(); return if p.subsec { .Real((p.jd - EPOCH_MS).to_f64() / 1000.0) } else { .Int(p.jd / 1000 - 210866760000) } },
+        .Date | .CurrentDate => { p.to_ymd(); put_year(mut s, p) },
+        .Time | .CurrentTime => { p.to_all(); p.put_time(mut s) },
+        _ => { p.to_all(); put_year(mut s, p); s.push(' '); p.put_time(mut s) },
+    }
+    .Text(move s)
+}
+/// Unlike strftime(), four digits behind the minus sign.
+fn put_year(mut s: Vec<u8>, p: DateTime) { let q = p.clone(); if q.year < 0 { s.push('-'); q.year = 0 - q.year }; q.put_date(mut s) }
+
+fn time_between(move x: DateTime, move y: DateTime) -> Val {
+    x.to_all()
+    y.to_all()
+    let later = x.jd >= y.jd
+    // moves the second one to the first by whole years and months
+    let years = if later { x.year - y.year } else { y.year - x.year }
+    if years != 0 { y.year = x.year; y.has_jd = false; y.to_jd() }
+    let months = if later { x.month - y.month } else { y.month - x.month }
+    if months < 0 { years -= 1; months += 12 }
+    if months != 0 { y.month = x.month; y.has_jd = false; y.to_jd() }
+    while if later { x.jd < y.jd } else { x.jd > y.jd } {
+        months -= 1
+        if months < 0 { months = 11; years -= 1 }
+        if later { y.month -= 1; if y.month < 1 { y.month = 12; y.year -= 1 } } else { y.month += 1; if y.month > 12 { y.month = 1; y.year += 1 } }
+        y.has_jd = false
+        y.to_jd()
+    }
+    x.jd = (if later { x.jd - y.jd } else { y.jd - x.jd }) + 148699540800000
+    x.forget()
+    x.to_all()
+    let s: Vec<u8> = [if later { '+' } else { '-' }]
+    push_num(mut s, years, 4, '0')
+    s.push('-')
+    push_num(mut s, months, 2, '0')
+    s.push('-')
+    push_num(mut s, x.day - 1, 2, '0')
+    s.push(' ')
+    x.subsec = true
+    x.put_time(mut s)
+    .Text(move s)
+}

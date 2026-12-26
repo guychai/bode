@@ -1,0 +1,720 @@
+/// The index of FTS5 in its tables _data and _idx, in the format of SQLite's fts5_index.c: segments of sorted terms
+/// with their rows, in levels that are merged as they fill. Newer segments come before older ones, and an entry
+/// of a newer one hides those of the same term and row in older ones.
+namespace bode.sql
+
+const F5_AVERAGES: i64 = 1
+const F5_STRUCTURE: i64 = 10
+
+@derive(Copy)
+pub struct FSeg { id: i64, first: i64, last: i64, o1: u64 = 0, o2: u64 = 0, tomb_pages: i64 = 0, tombs: i64 = 0, entries: i64 = 0 }
+pub struct FLevel { merge: i64 = 0, segs: Vec<FSeg> = [] }
+pub struct FStruct { cookie: u32 = 0, writes: u64 = 0, origin: u64 = 0, levels: Vec<FLevel> = [] }
+
+/// Entries of one term that are not in the tables yet.
+struct FPend { b: Vec<u8> = [], last: i64 = 0, row: i64 = 0, open: bool = false, del: bool = false, full: bool = false, pos: Vec<u8> = [], col: i64 = 0, at: i64 = 0 }
+
+/// Rows of a term with their positions, in the order of the rowids.
+pub struct FDocs { ids: Vec<i64> = [], from: Vec<u32> = [], len: Vec<u32> = [], buf: Vec<u8> = [] }
+
+fn f5_corrupt() -> SqlErr { plain_err(CORRUPT_VTAB) }
+fn seg_row(seg: i64, page: i64) -> i64 { (seg << 37) + page }
+
+// ---------------------------------------------------------------- the structure
+
+fn f5_structure(b: [u8]) -> FStruct fails { SqlErr } {
+    if b.len() < 7 { fail f5_corrupt() }
+    let s = FStruct { cookie: (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32() }
+    let i: u64 = 4
+    let v2 = b.len() > 8 && b[4] == 0xFF && b[5] == 0 && b[6] == 0 && b[7] == 1
+    if v2 { i = 8 }
+    let (n, i1) = varint(b, i)
+    let (total, i2) = varint(b, i1)
+    let (w, i3) = varint(b, i2)
+    i = i3
+    s.writes = w
+    if n > 2000 || total > 2000 { fail f5_corrupt() }
+    let top: u64 = 0
+    for _ in 0..n {
+        let (m, a1) = varint(b, i)
+        let (k, a2) = varint(b, a1)
+        i = a2
+        if k > 2000 || m > k { fail f5_corrupt() }
+        let l = FLevel { merge: m.to_i64() }
+        for _ in 0..k {
+            if i >= b.len() { fail f5_corrupt() }
+            let x: [u64; 8] = [0; 8]
+            for j in 0..(if v2 { 8 } else { 3u64 }) { let (y, a3) = varint(b, i); x[j] = y; i = a3 }
+            if x[2] < x[1] || x[0] == 0 || x[0] > 0xFFFF { fail f5_corrupt() }
+            l.segs.push(FSeg { id: x[0].to_i64(), first: x[1].to_i64(), last: x[2].to_i64(), o1: x[3], o2: x[4], tomb_pages: x[5].to_i64(), tombs: x[6].to_i64(), entries: x[7].to_i64() })
+            if x[4] > top { top = x[4] }
+        }
+        s.levels.push(move l)
+    }
+    if v2 { s.origin = top + 1 }
+    s
+}
+fn FStruct.bytes(s: FStruct) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for k in 0..4u32 { o.push(((s.cookie >> (24 - k * 8)) & 255).to_u8()) }
+    if s.origin > 0 { o.push(0xFF); o.push(0); o.push(0); o.push(1) }
+    let n: u64 = 0
+    for l in s.levels { n += l.segs.len() }
+    push_varint(mut o, s.levels.len())
+    push_varint(mut o, n)
+    push_varint(mut o, s.writes)
+    for l in s.levels {
+        push_varint(mut o, l.merge.to_u64())
+        push_varint(mut o, l.segs.len())
+        for g in l.segs {
+            push_varint(mut o, g.id.to_u64())
+            push_varint(mut o, g.first.to_u64())
+            push_varint(mut o, g.last.to_u64())
+            if s.origin > 0 { push_varint(mut o, g.o1); push_varint(mut o, g.o2); push_varint(mut o, g.tomb_pages.to_u64()); push_varint(mut o, g.tombs.to_u64()); push_varint(mut o, g.entries.to_u64()) }
+        }
+    }
+    o
+}
+fn FStruct.free_id(s: FStruct) -> i64 fails { SqlErr } {
+    let used: Vec<bool> = Vec.filled(2001, false)
+    for l in s.levels { for g in l.segs { if g.id <= 2000 { used[g.id.to_u64()] = true } } }
+    for i in 1..2001u64 { if !used[i] { return i.to_i64() } }
+    fail plain_err(FULL)
+}
+
+fn Conn.f5_block(mut c: Conn, f: F5, id: i64) -> Vec<u8> needs { Sys } fails { SqlErr } {
+    let l = c.sql("SELECT block FROM ${f.t_data} WHERE id = ?1", [.Int(id)])?
+    if l.len() == 0 { fail f5_corrupt() }
+    match std.mem.replace(mut l[0][0], .Null) { .Blob(b) => b, _ => [] }
+}
+fn Conn.f5_put(mut c: Conn, f: F5, id: i64, move b: Vec<u8>) needs { Sys } fails { SqlErr } { let _ = c.sql("REPLACE INTO ${f.t_data}(id, block) VALUES(?1,?2)", [.Int(id), .Blob(move b)])? }
+fn Conn.f5_read_structure(mut c: Conn, f: F5) -> FStruct needs { Sys } fails { SqlErr } { let b = c.f5_block(f, F5_STRUCTURE)?; f5_structure(b.view_of())? }
+fn Conn.f5_put_structure(mut c: Conn, f: F5, s: FStruct) needs { Sys } fails { SqlErr } { c.f5_put(f, F5_STRUCTURE, s.bytes())? }
+/// Empties the index.
+fn Conn.f5_reset(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
+    f.forget()
+    c.f5_put(f, F5_AVERAGES, [])?
+    c.f5_put_structure(f, FStruct { cookie: f.cookie, origin: if f.contentless_delete { 1 } else { 0 } })?
+}
+fn Conn.f5_drop_segment(mut c: Conn, f: F5, g: FSeg) needs { Sys } fails { SqlErr } {
+    let _ = c.sql("DELETE FROM ${f.t_data} WHERE id>=?1 AND id<=?2", [.Int(seg_row(g.id, 0)), .Int(seg_row(g.id + 1, 0) - 1)])?
+    if g.tomb_pages > 0 { let _ = c.sql("DELETE FROM ${f.t_data} WHERE id>=?1 AND id<=?2", [.Int(seg_row(g.id + 65536, 0)), .Int(seg_row(g.id + 65536, g.tomb_pages) - 1)])? }
+    let _ = c.sql("DELETE FROM ${f.t_idx} WHERE segid=?1", [.Int(g.id)])?
+}
+
+// ---------------------------------------------------------------- reading a segment
+
+/// A place in a segment: a term, and one of its rows.
+struct FIter {
+    seg: FSeg
+    page: i64 = 0
+    leaf: Vec<u8> = []
+    /// Where the terms and rows of the page end, and the place in the list of its terms, which is behind them.
+    size: u64 = 0
+    idx: u64 = 0
+    /// Place of the next term on the page, or 0; whether that is the first one there.
+    next: u64 = 0
+    lead: bool = false
+    off: u64 = 0
+    term: Vec<u8> = []
+    eof: bool = false
+    row: i64 = 0
+    first: bool = true
+    /// The entry of the row: its positions, whether it takes back older entries, whether the term is in the row now.
+    pos: Vec<u8> = []
+    del: bool = false
+    live: bool = false
+    tombs: Map<i64, bool> = Map.new()
+}
+/// The page after this one; false at the end of the segment.
+fn Conn.f5_page(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { SqlErr } {
+    t.next = 0
+    t.off = 4
+    t.lead = true
+    if t.page >= t.seg.last { t.eof = true; t.leaf = []; t.size = 0; return false }
+    t.page += 1
+    t.leaf = c.f5_block(f, seg_row(t.seg.id, t.page))?
+    if t.leaf.len() < 4 { fail f5_corrupt() }
+    t.size = be16(t.leaf, 2).to_u64()
+    if t.size > t.leaf.len() || t.size < 4 { fail f5_corrupt() }
+    t.idx = t.size
+    t.step_idx()?
+    true
+}
+fn FIter.step_idx(mut t: FIter) fails { SqlErr } {
+    if t.idx >= t.leaf.len() { t.next = 0; return }
+    let (d, i) = varint(t.leaf.view_of(), t.idx)
+    t.idx = i
+    if d == 0 || d > t.size { fail f5_corrupt() }
+    t.next += d
+    if t.next >= t.size || t.next < 4 { fail f5_corrupt() }
+}
+fn FIter.num(mut t: FIter) -> u64 fails { SqlErr } {
+    let (v, i) = varint(t.leaf.view_of(), t.off)
+    if i > t.size { fail f5_corrupt() }
+    t.off = i
+    v
+}
+/// Goes to the next term of the segment, or to its end.
+fn Conn.f5_term(mut c: Conn, f: F5, mut t: FIter) needs { Sys } fails { SqlErr } {
+    while t.next == 0 { if !c.f5_page(f, mut t)? { return } }
+    t.off = t.next
+    let keep = if t.lead { 0 } else { t.num()? }
+    let n = t.num()?
+    if keep > t.term.len() || n > t.size || t.off + n > t.size { fail f5_corrupt() }
+    t.term.truncate(keep)
+    t.term.push_bytes(t.leaf[t.off..t.off + n])
+    t.off += n
+    t.lead = false
+    t.step_idx()?
+    t.first = true
+    t.row = 0
+}
+/// Goes to the next row of the term; false after the last one.
+fn Conn.f5_row(mut c: Conn, f: F5, mut t: FIter) -> bool needs { Sys } fails { SqlErr } {
+    loop {
+        while t.off >= (if t.next != 0 { t.next } else { t.size }) {
+            if t.next != 0 && (t.off != 4 || t.next == 4) { return false }
+            if !c.f5_page(f, mut t)? { return false }
+        }
+        let whole = t.first || t.off == be16(t.leaf, 0).to_u64()
+        let v = t.num()?.cast_signed()
+        t.row = if whole { v } else { t.row.wrapping_add(v) }
+        t.first = false
+        t.pos.clear()
+        if f.detail == F5_NONE {
+            let end = if t.next != 0 { t.next } else { t.size }
+            t.del = false
+            t.live = true
+            if t.off < end && t.leaf[t.off] == 0 {
+                t.del = true
+                t.off += 1
+                if t.off < end && t.leaf[t.off] == 0 { t.off += 1 } else { t.live = false }
+            }
+        } else {
+            let n = t.num()?
+            t.del = (n & 1) != 0
+            n = n >> 1
+            t.live = n > 0
+            while n > 0 {
+                if t.off >= t.size { if !c.f5_page(f, mut t)? { fail f5_corrupt() }; continue }
+                let k = std.num.min(n, t.size - t.off)
+                t.pos.push_bytes(t.leaf[t.off..t.off + k])
+                t.off += k
+                n -= k
+            }
+        }
+        // a row that was deleted by its number hides older entries, but leaves nothing when segments are merged
+        if t.tombs.len() > 0 { if t.tombs.contains(t.row) { t.pos.clear(); t.del = false; t.live = false } }
+        return true
+    }
+}
+/// Opens a segment before its first term, or at the first term that is not less than `key`.
+fn Conn.f5_open(mut c: Conn, f: F5, seg: FSeg, key: Vec<u8>) -> FIter needs { Sys } fails { SqlErr } {
+    let t = FIter { seg, page: seg.first - 1 }
+    for p in 0..seg.tomb_pages {
+        let x = f5_tomb(c.f5_block(f, seg_row(seg.id + 65536, p))?)?
+        if x.zero { t.tombs.insert(0, true) }
+        for v in x.slot { if v != 0 { t.tombs.insert(v, true) } }
+    }
+    if key.len() > 0 {
+        let l = c.sql("SELECT pgno FROM ${f.t_idx} WHERE segid=?1 AND term<=?2 ORDER BY term DESC LIMIT 1", [.Int(seg.id), .Blob(key.clone())])?
+        if l.len() > 0 { t.page = std.num.max(l[0][0].to_int() >> 1, seg.first) - 1 }
+        loop {
+            c.f5_term(f, mut t)?
+            if t.eof || t.term.view_of().cmp(key.view_of()) != .Less { break }
+        }
+    } else { c.f5_term(f, mut t)? }
+    t
+}
+
+fn FDocs.push(mut d: FDocs, id: i64, pos: [u8], live: bool) {
+    d.ids.push(id)
+    d.from.push(d.buf.len().to_u32())
+    d.len.push(if live && pos.len() == 0 { 1 } else { pos.len().to_u32() })
+    if live && pos.len() == 0 { d.buf.push(2) } else { d.buf.push_bytes(pos) }
+}
+fn FDocs.at(d: FDocs, i: u64) -> [u8] { d.buf[d.from[i].to_u64()..(d.from[i] + d.len[i]).to_u64()] }
+/// Entries of `a` come before those of `b` for the same row.
+fn docs_over(a: FDocs, b: FDocs) -> FDocs {
+    let o = FDocs {}
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.ids.len() || j < b.ids.len() {
+        if j >= b.ids.len() || (i < a.ids.len() && a.ids[i] <= b.ids[j]) {
+            if j < b.ids.len() && a.ids[i] == b.ids[j] { j += 1 }
+            o.push(a.ids[i], a.at(i), false)
+            i += 1
+        } else { o.push(b.ids[j], b.at(j), false); j += 1 }
+    }
+    o
+}
+/// How a term is looked for: as it is, as the beginning of terms, or up to a NUL (tokendata=1); or all of them.
+const F5_WHOLE: u8 = 0
+const F5_PREFIX: u8 = 1
+const F5_DATA: u8 = 2
+const F5_ALL: u8 = 3
+fn term_fits(t: Vec<u8>, key: Vec<u8>, how: u8) -> bool {
+    if t.len() < key.len() || t[0..key.len()] != key.view_of() { return false }
+    t.len() == key.len() || how == F5_PREFIX || (how == F5_DATA && t[key.len()] == 0)
+}
+/// Goes over the terms of all segments in their order, with the rows that each has in the end.
+struct FMerge { its: Vec<FIter> = [], term: Vec<u8> = [], docs: FDocs = FDocs {} }
+fn Conn.f5_merged(mut c: Conn, f: F5, s: FStruct, key: Vec<u8>) -> FMerge needs { Sys } fails { SqlErr } {
+    let m = FMerge {}
+    for l in s.levels {
+        let i = l.segs.len()
+        while i > 0 { i -= 1; let t = c.f5_open(f, l.segs[i], key)?; if !t.eof { m.its.push(move t) } }
+    }
+    m
+}
+fn FMerge.least(m: FMerge) -> Vec<u8> {
+    let least: Vec<u8> = m.its[0].term.clone()
+    for t in m.its { if t.term.view_of().cmp(least.view_of()) == .Less { least = t.term.clone() } }
+    least
+}
+/// The next term with its rows from `lo` to `hi`; false if there is none, or none that fits `key`.
+fn Conn.f5_next_docs(mut c: Conn, f: F5, mut m: FMerge, key: Vec<u8>, how: u8, lo: i64, hi: i64) -> bool needs { Sys } fails { SqlErr } {
+    if m.its.len() == 0 { return false }
+    m.term = m.least()
+    if how != F5_ALL && !term_fits(m.term, key, how) { return false }
+    let all = FDocs {}
+    let some = false
+    let i: u64 = 0
+    while i < m.its.len() {
+        if m.its[i].term != m.term { i += 1; continue }
+        let d = FDocs {}
+        while c.f5_row(f, mut m.its[i])? { let r = m.its[i].row; if r > hi { break }; if r >= lo { d.push(r, m.its[i].pos.view_of(), m.its[i].live) } }
+        if some { all = docs_over(all, d) } else { all = move d; some = true }
+        if how != F5_WHOLE { c.f5_term(f, mut m.its[i])? }
+        if how == F5_WHOLE || m.its[i].eof { let _ = m.its.remove(i) ?? no_iter() } else { i += 1 }
+    }
+    if how == F5_WHOLE { m.its = [] }
+    m.docs = move all
+    true
+}
+fn no_iter() -> FIter { FIter { seg: FSeg { id: 0, first: 0, last: 0 } } }
+
+// ---------------------------------------------------------------- writing a segment
+
+struct FWriter {
+    seg: i64
+    page: i64 = 1
+    buf: Vec<u8> = [0, 0, 0, 0]
+    idx: Vec<u8> = []
+    was: u64 = 0
+    /// No term and no row are on the page yet; the next row is the first one of its term.
+    no_term: bool = true
+    no_row: bool = true
+    fresh: bool = true
+    term: Vec<u8> = []
+    row: i64 = 0
+    /// The page that the index names next, and the term for it.
+    at: i64 = 1
+    key: Vec<u8> = []
+    any: bool = false
+}
+fn Conn.f5_flush_key(mut c: Conn, f: F5, mut w: FWriter) needs { Sys } fails { SqlErr } {
+    if w.at == 0 { return }
+    let _ = c.sql("INSERT INTO ${f.t_idx}(segid,term,pgno) VALUES(?1,?2,?3)", [.Int(w.seg), .Blob(w.key.clone()), .Int(w.at << 1)])?
+    w.at = 0
+}
+fn Conn.f5_flush_leaf(mut c: Conn, f: F5, mut w: FWriter) needs { Sys } fails { SqlErr } {
+    let n = w.buf.len()
+    w.buf[2] = (n >> 8).to_u8()
+    w.buf[3] = (n & 255).to_u8()
+    w.buf.push_bytes(w.idx.view_of())
+    let b = std.mem.replace(mut w.buf, [0, 0, 0, 0])
+    c.f5_put(f, seg_row(w.seg, w.page), move b)?
+    w.page += 1
+    w.idx.clear()
+    w.was = 0
+    w.no_term = true
+    w.no_row = true
+}
+fn FWriter.space(w: FWriter, f: F5) -> i64 { f.pgsz - (w.buf.len() + w.idx.len()).to_i64() }
+fn Conn.f5_write_term(mut c: Conn, f: F5, mut w: FWriter, term: Vec<u8>) needs { Sys } fails { SqlErr } {
+    w.any = true
+    if w.space(f) < term.len().to_i64() + 2 && w.buf.len() > 4 { c.f5_flush_leaf(f, mut w)? }
+    push_varint(mut w.idx, w.buf.len() - w.was)
+    w.was = w.buf.len()
+    let same: u64 = 0
+    while same < term.len() && same < w.term.len() && term[same] == w.term[same] { same += 1 }
+    if w.no_term {
+        if w.page != 1 {
+            c.f5_flush_key(f, mut w)?
+            w.key = term[0..(if w.term.len() > 0 { std.num.min(same + 1, term.len()) } else { term.len() })].to_vec()
+            w.at = w.page
+        }
+        same = 0
+    } else { push_varint(mut w.buf, same) }
+    push_varint(mut w.buf, term.len() - same)
+    w.buf.push_bytes(term[same..term.len()])
+    w.term = term.clone()
+    w.no_term = false
+    w.no_row = false
+    w.fresh = true
+}
+fn Conn.f5_write_row(mut c: Conn, f: F5, mut w: FWriter, row: i64, pos: [u8], del: bool, live: bool) needs { Sys } fails { SqlErr } {
+    if w.space(f) <= 0 { c.f5_flush_leaf(f, mut w)? }
+    if w.no_row { let n = w.buf.len(); w.buf[0] = (n >> 8).to_u8(); w.buf[1] = (n & 255).to_u8() }
+    push_varint(mut w.buf, if w.fresh || w.no_row { row.cast_unsigned() } else { row.wrapping_sub(w.row).cast_unsigned() })
+    w.row = row
+    w.fresh = false
+    w.no_row = false
+    if f.detail == F5_NONE { if del { w.buf.push(0); if live { w.buf.push(0) } }; return }
+    push_varint(mut w.buf, pos.len() * 2 + (if del { 1 } else { 0 }))
+    let i: u64 = 0
+    while i < pos.len() {
+        let room = w.space(f)
+        if room <= 0 { c.f5_flush_leaf(f, mut w)?; continue }
+        let n: u64 = pos.len() - i
+        if n.to_i64() > room {
+            // numbers stay whole
+            n = 0
+            loop { let (_, e) = varint(pos, i + n); if n > 0 && (e - i).to_i64() > room { break }; n = e - i; if i + n >= pos.len() { break } }
+        }
+        w.buf.push_bytes(pos[i..i + n])
+        i += n
+    }
+}
+/// Ends the segment: none if nothing was written.
+fn Conn.f5_finish(mut c: Conn, f: F5, mut w: FWriter) -> Option<FSeg> needs { Sys } fails { SqlErr } {
+    if !w.any { return .None }
+    if w.buf.len() > 4 { c.f5_flush_leaf(f, mut w)? }
+    c.f5_flush_key(f, mut w)?
+    .Some(FSeg { id: w.seg, first: 1, last: w.page - 1 })
+}
+
+/// Makes one segment of several, which come newest first. `last` says that there is nothing older.
+fn Conn.f5_merge(mut c: Conn, f: F5, id: i64, segs: Vec<FSeg>, last: bool) -> Option<FSeg> needs { Sys } fails { SqlErr } {
+    let its: Vec<FIter> = []
+    for g in segs { let t = c.f5_open(f, g, [])?; if !t.eof { its.push(move t) } }
+    let w = FWriter { seg: id }
+    while its.len() > 0 {
+        let least: Vec<u8> = its[0].term.clone()
+        for t in its { if t.term.view_of().cmp(least.view_of()) == .Less { least = t.term.clone() } }
+        let who: Vec<u64> = []
+        for i in 0..its.len() { if its[i].term == least { who.push(i) } }
+        let on: Vec<bool> = []
+        for i in who { on.push(c.f5_row(f, mut its[i])?) }
+        let named = false
+        loop {
+            let best: i64 = -1
+            for k in 0..who.len() { if on[k] && (best < 0 || its[who[k]].row < its[who[best.to_u64()]].row) { best = k.to_i64() } }
+            if best < 0 { break }
+            let b = who[best.to_u64()]
+            let row = its[b].row
+            let (del, live) = (its[b].del, its[b].live)
+            // only what older ones have needs to be deleted
+            if live || (del && !last) {
+                if !named { c.f5_write_term(f, mut w, least)?; named = true }
+                c.f5_write_row(f, mut w, row, its[b].pos.view_of(), del, live)?
+            }
+            for k in 0..who.len() { if on[k] && its[who[k]].row == row { on[k] = c.f5_row(f, mut its[who[k]])? } }
+        }
+        let i = who.len()
+        while i > 0 { i -= 1; c.f5_term(f, mut its[who[i]])?; if its[who[i]].eof { let _ = its.remove(who[i]) ?? no_iter() } }
+    }
+    let r = c.f5_finish(f, mut w)?
+    let .Some(g) = r else { return .None }
+    if f.contentless_delete {
+        g.o1 = 0xFFFFFFFFFFFFFFFF
+        for x in segs { g.o1 = std.num.min(g.o1, x.o1); g.o2 = std.num.max(g.o2, x.o2); g.entries += std.num.max(x.entries - x.tombs, 0) }
+    }
+    .Some(g)
+}
+/// Merges all segments of a level into one of the next level.
+fn Conn.f5_merge_level(mut c: Conn, f: F5, mut s: FStruct, l: u64) needs { Sys } fails { SqlErr } {
+    if s.levels.len() == l + 1 { s.levels.push(FLevel {}) }
+    let segs = s.levels[l].segs.clone()
+    segs.reverse()
+    let last = true
+    for k in l + 1..s.levels.len() { if s.levels[k].segs.len() > 0 { last = false } }
+    let id = s.free_id()?
+    let r = c.f5_merge(f, id, segs, last)?
+    s.levels[l] = FLevel {}
+    if r is .Some(g) { s.levels[l + 1].segs.push(g) }
+    for g in segs { c.f5_drop_segment(f, g)? }
+}
+/// Merges everything into one segment.
+fn Conn.f5_optimize(mut c: Conn, f: F5) needs { Sys } fails { SqlErr } {
+    let s = c.f5_read_structure(f)?
+    let segs: Vec<FSeg> = []
+    let used: u64 = 0
+    let top: u64 = 0
+    for l in 0..s.levels.len() { if s.levels[l].segs.len() > 0 { used += 1; top = l } }
+    for l in 0..s.levels.len() { let k = s.levels.len() - 1 - l; for g in s.levels[k].segs { segs.push(g) } }
+    if used == 0 || (segs.len() == 1 && segs[0].tomb_pages == 0) { return }
+    if used > 1 {
+        for l in 0..s.levels.len() { s.levels[l] = FLevel {} }
+        top = s.levels.len()
+        s.levels.push(FLevel { segs: move segs })
+    }
+    c.f5_merge_level(f, mut s, top)?
+    c.f5_put_structure(f, s)?
+}
+/// The level with the most deleted rows, if they are worth a merge.
+fn FStruct.most_deleted(s: FStruct, f: F5) -> i64 {
+    let best: i64 = 0
+    let at: i64 = -1
+    if !f.contentless_delete || f.deletemerge <= 0 { return -1 }
+    for l in 0..s.levels.len() {
+        let n: i64 = 0
+        let t: i64 = 0
+        for g in s.levels[l].segs { n += g.entries; t += g.tombs }
+        if n > 0 { let p = t * 100 / n; if p >= f.deletemerge && p > best { best = p; at = l.to_i64() } }
+    }
+    at
+}
+/// Merges the level that has the most segments, until none has as many as `least`.
+fn Conn.f5_merge_some(mut c: Conn, f: F5, mut s: FStruct, least: u64) -> bool needs { Sys } fails { SqlErr } {
+    let did = false
+    loop {
+        let at: i64 = -1
+        let n: u64 = 0
+        for l in 0..s.levels.len() { if s.levels[l].segs.len() > n { n = s.levels[l].segs.len(); at = l.to_i64() } }
+        if n < least { at = s.most_deleted(f); if at < 0 { return did } }
+        c.f5_merge_level(f, mut s, at.to_u64())?
+        did = true
+    }
+}
+fn FSeg.pages(g: FSeg) -> i64 { g.last - g.first + 1 }
+/// Moves small segments of higher levels to one with a larger segment, so that sizes grow with the levels.
+fn FStruct.promote(mut s: FStruct, l: u64) {
+    let n = s.levels[l].segs.len()
+    if n == 0 { return }
+    let size = s.levels[l].segs[n - 1].pages()
+    let to: i64 = -1
+    let most: i64 = 0
+    let i = l.to_i64() - 1
+    while i >= 0 && s.levels[i.to_u64()].segs.len() == 0 { i -= 1 }
+    if i >= 0 { for g in s.levels[i.to_u64()].segs { if g.pages() > most { most = g.pages() } }; if most >= size { to = i } }
+    if to < 0 { to = l.to_i64(); most = size }
+    let o = to.to_u64()
+    for k in o + 1..s.levels.len() {
+        while s.levels[k].segs.len() > 0 {
+            let g = s.levels[k].segs[s.levels[k].segs.len() - 1]
+            if g.pages() > most { return }
+            s.levels[o].segs.insert(0, g) ?? ()
+            s.levels[k].segs.truncate(s.levels[k].segs.len() - 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- what is not written yet
+
+fn FPend.close(mut p: FPend, detail: u8) {
+    if !p.open { return }
+    p.open = false
+    push_varint(mut p.b, p.row.wrapping_sub(p.last).cast_unsigned())
+    p.last = p.row
+    if detail == F5_NONE { p.b.push(if p.del { 1 } else { 0 } + (if p.full { 2 } else { 0 })) }
+    else { push_varint(mut p.b, p.pos.len() * 2 + (if p.del { 1 } else { 0 })); p.b.push_bytes(p.pos.view_of()) }
+}
+/// Notes a token of the row that is being written: at a place of a column, or as deleted if the column is negative.
+fn F5.note(mut f: F5, kind: u8, token: [u8], col: i64, at: i64) {
+    f.key.clear()
+    f.key.push(kind)
+    f.key.push_bytes(token)
+    let i = f.pend_at.get(f.key) ?? 0xFFFFFFFF
+    if i == 0xFFFFFFFF {
+        i = f.pend.len().to_u32()
+        f.pend.push(FPend {})
+        f.pend_at.insert(f.key.clone(), i)
+        f.pend_size += token.len().to_i64() + 32
+    }
+    let k = i.to_u64()
+    let row = f.write_row
+    let detail = f.detail
+    if !f.pend[k].open || f.pend[k].row != row {
+        f.pend[k].close(detail)
+        f.pend[k].open = true
+        f.pend[k].row = row
+        f.pend[k].del = false
+        f.pend[k].full = false
+        f.pend[k].pos.clear()
+        f.pend[k].col = if detail == F5_FULL { 0 } else { -1 }
+        f.pend[k].at = 0
+        f.pend_size += 4
+    }
+    if col < 0 { f.pend[k].del = true; return }
+    f.pend[k].full = true
+    if detail == F5_NONE { return }
+    if detail == F5_COLUMN {
+        if f.pend[k].col == col { return }
+        let was = f.pend[k].at
+        push_varint(mut f.pend[k].pos, (col - was + 2).to_u64())
+        f.pend[k].col = col
+        f.pend[k].at = col
+        f.pend_size += 1
+        return
+    }
+    if f.pend[k].col != col { f.pend[k].pos.push(1); push_varint(mut f.pend[k].pos, col.to_u64()); f.pend[k].col = col; f.pend[k].at = 0 }
+    let was = f.pend[k].at
+    push_varint(mut f.pend[k].pos, (at - was + 2).to_u64())
+    f.pend[k].at = at
+    f.pend_size += 2
+}
+fn F5.forget(mut f: F5) {
+    f.pend = []
+    f.pend_at = Map.new()
+    f.pend_size = 0
+    f.pend_rows = 0
+    f.pend_del = false
+    f.write_row = std.i64.MIN
+    f.totals = .None
+    f.dirty = false
+    f.buried = 0
+}
+/// Writes the noted tokens as a new segment and the sums of sizes, and merges segments where there are many.
+fn Conn.f5_flush(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
+    if f.dirty {
+        if f.totals is .Some((rows, cols)) {
+            let b: Vec<u8> = []
+            push_varint(mut b, rows.cast_unsigned())
+            for x in cols { push_varint(mut b, x.cast_unsigned()) }
+            c.f5_put(f, F5_AVERAGES, move b)?
+        }
+        f.dirty = false
+    }
+    f.write_row = std.i64.MIN
+    let buried = f.buried
+    f.buried = 0
+    if f.pend.len() == 0 {
+        if buried > 0 { let s = c.f5_read_structure(f)?; if s.levels.len() > 0 { c.f5_work(f, mut s, buried)?; c.f5_put_structure(f, s)? } }
+        return
+    }
+    let s = c.f5_read_structure(f)?
+    let pend = std.mem.replace(mut f.pend, [])
+    let keys: Vec<(Vec<u8>, u32)> = []
+    for (k, i) in f.pend_at.entries() { keys.push((k.clone(), i)) }
+    let (rows, dels) = (f.pend_rows, f.pend_del)
+    f.pend_at = Map.new()
+    f.pend_size = 0
+    f.pend_rows = 0
+    f.pend_del = false
+    keys.sort_by { a, b => a.0.view_of().cmp(b.0.view_of()) }
+    let id = s.free_id()?
+    let w = FWriter { seg: id }
+    let detail = f.detail
+    for (key, i) in keys {
+        let k = i.to_u64()
+        pend[k].close(detail)
+        c.f5_write_term(f, mut w, key)?
+        let b: [u8] = pend[k].b
+        let at: u64 = 0
+        let row: i64 = 0
+        while at < b.len() {
+            let (d, a1) = varint(b, at)
+            row = row.wrapping_add(d.cast_signed())
+            if detail == F5_NONE { c.f5_write_row(f, mut w, row, [], (b[a1] & 1) != 0, (b[a1] & 2) != 0)?; at = a1 + 1; continue }
+            let (n, a2) = varint(b, a1)
+            c.f5_write_row(f, mut w, row, b[a2..a2 + (n >> 1)], (n & 1) != 0, n > 1)?
+            at = a2 + (n >> 1)
+        }
+    }
+    let r = c.f5_finish(f, mut w)?
+    if r is .Some(g0) {
+        let g = g0
+        if f.contentless_delete { g.o1 = s.origin; g.o2 = s.origin; s.origin += 1; g.entries = rows }
+        if s.levels.len() == 0 { s.levels.push(FLevel {}) }
+        s.levels[0].segs.push(g)
+        s.promote(0)
+        c.f5_work(f, mut s, g.last + buried)?
+        let l: u64 = 0
+        while l < s.levels.len() && s.levels[l].segs.len() >= f.crisis.to_u64() { c.f5_merge_level(f, mut s, l)?; s.promote(l + 1); l += 1 }
+    }
+    c.f5_put_structure(f, s)?
+    // deleted text must not stay in the file: everything is written again without it
+    if f.secure && dels { c.f5_optimize(f)? }
+}
+/// Counts what has been written: now and then, after 64 pages, some segments are merged.
+fn Conn.f5_work(mut c: Conn, f: F5, mut s: FStruct, n: i64) needs { Sys } fails { SqlErr } {
+    let was = s.writes
+    s.writes += n.to_u64()
+    if f.automerge > 0 && s.writes / 64 > was / 64 { let _ = c.f5_merge_some(f, mut s, f.automerge.to_u64())? }
+}
+/// A page of deleted rows: a table with open addressing of keys of 4 or 8 bytes.
+struct FTomb { w: u64 = 4, n: u32 = 0, zero: bool = false, slot: Vec<i64> = [] }
+fn f5_tomb(b: Vec<u8>) -> FTomb fails { SqlErr } {
+    if b.len() < 8 || (b[0] != 4 && b[0] != 8) { fail f5_corrupt() }
+    let t = FTomb { w: b[0].to_u64(), n: be32(b, 4), zero: b[1] != 0 }
+    let i: u64 = 8
+    while i + t.w <= b.len() { t.slot.push(if t.w == 4 { be32(b, i).to_i64() } else { ((be32(b, i).to_u64() << 32) | be32(b, i + 4).to_u64()).cast_signed() }); i += t.w }
+    if t.slot.len() == 0 { fail f5_corrupt() }
+    t
+}
+fn FTomb.bytes(t: FTomb) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(8 + t.slot.len() * t.w)
+    push_be(mut b, (t.w << 56) | (if t.zero { 1u64 << 48 } else { 0 }) | t.n.to_u64())
+    for x in t.slot { let v = x.cast_unsigned(); if t.w == 8 { push_be(mut b, v) } else { b.push(((v >> 24) & 255).to_u8()); b.push(((v >> 16) & 255).to_u8()); b.push(((v >> 8) & 255).to_u8()); b.push((v & 255).to_u8()) } }
+    b
+}
+/// Notes a row; false if the page has no room for it. `force`: half of the slots need not be free.
+fn FTomb.add(mut t: FTomb, row: i64, pages: u64, force: bool) -> bool {
+    if row == 0 { t.zero = true; return true }
+    let k = row.cast_unsigned()
+    if k > 0xFFFFFFFF && t.w == 4 { return false }
+    if !force && t.n.to_u64() >= t.slot.len() / 2 { return false }
+    let q = (k / pages) % t.slot.len()
+    let tries: u64 = 0
+    while t.slot[q] != 0 { if t.slot[q] == row { return true }; q = (q + 1) % t.slot.len(); tries += 1; if tries > t.slot.len() { return false } }
+    t.slot[q] = row
+    t.n += 1
+    true
+}
+fn Conn.f5_bury_in(mut c: Conn, f: F5, mut g: FSeg, row: i64) needs { Sys } fails { SqlErr } {
+    let id = g.id + 65536
+    if g.tomb_pages > 0 {
+        let p = (row.cast_unsigned() % g.tomb_pages.to_u64()).to_i64()
+        let t = f5_tomb(c.f5_block(f, seg_row(id, p))?)?
+        if t.add(row, g.tomb_pages.to_u64(), false) { c.f5_put(f, seg_row(id, p), t.bytes())?; return }
+    }
+    // all of them again, in larger or more pages
+    let old: Vec<FTomb> = []
+    for p in 0..g.tomb_pages { old.push(f5_tomb(c.f5_block(f, seg_row(id, p))?)?) }
+    let w: u64 = if row < 0 || row > 0xFFFFFFFF { 8 } else { 4 }
+    for t in old { w = std.num.max(w, t.w) }
+    let most = std.num.max((f.pgsz - 8).to_u64() / w, 32)
+    let slots: u64 = 32
+    let pages: u64 = 1
+    let several = false
+    if old.len() == 1 { slots = std.num.max(old[0].n.to_u64() * 4, 32); several = slots > most } else if old.len() > 1 { several = true }
+    if several { pages = old.len() * 2 + 1; slots = most }
+    loop {
+        let l: Vec<FTomb> = []
+        for _ in 0..pages { l.push(FTomb { w, slot: Vec.filled(slots, 0) }) }
+        let ok = true
+        for t in old {
+            if t.zero { l[0].zero = true }
+            for x in t.slot { if x != 0 { let p = x.cast_unsigned() % pages; if ok && !l[p].add(x, pages, false) { ok = false } } }
+        }
+        if ok { let p = row.cast_unsigned() % pages; ok = l[p].add(row, pages, false) }
+        if ok {
+            for p in 0..pages { c.f5_put(f, seg_row(id, p.to_i64()), l[p].bytes())? }
+            g.tomb_pages = pages.to_i64()
+            return
+        }
+        pages = pages * 2 + 1
+        slots = most
+    }
+}
+/// Rows of a table with contentless_delete=1 are deleted by their rowid, in the segments that can have them.
+fn Conn.f5_bury(mut c: Conn, mut f: F5, row: i64, origin: u64) needs { Sys } fails { SqlErr } {
+    let s = c.f5_read_structure(f)?
+    let counted = false
+    f.buried += 1
+    for li in 0..s.levels.len() {
+        let l = s.levels.len() - 1 - li
+        for i in 0..s.levels[l].segs.len() {
+            let k = s.levels[l].segs.len() - 1 - i
+            let g = s.levels[l].segs[k]
+            if g.o1 > origin || g.o2 < origin { continue }
+            if !counted { g.tombs += 1; counted = true }
+            c.f5_bury_in(f, mut g, row)?
+            s.levels[l].segs[k] = g
+        }
+    }
+    c.f5_put_structure(f, s)?
+}

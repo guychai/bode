@@ -20,6 +20,8 @@ pub const JIT_NEVER: u64 = 0xFFFFFFFF
 pub const JT_CODE: u64 = 4
 /// How often it was compiled anew.
 pub const JT_AGAIN: u64 = 5
+/// Address of the code that makes the frame for a call and goes on into it, 0 if there is none (`jit_arrive`).
+pub const JT_ARRIVE: u64 = 6
 
 /// Takes `this` as it is.
 pub const JF_STRICT: u64 = 1
@@ -72,6 +74,8 @@ pub struct JitExit {
     alt_depth: u32
     /// It will not be compiled further.
     done: bool
+    /// For a step: its property was not in the table that all share (jit_table.blood).
+    fills: bool
 }
 
 /// Executable memory. It is reserved at once and used from the start to the end; when it is full, all code is dropped.
@@ -88,7 +92,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 72] = [0; 72]
+    words: [u64; 84] = [0; 84]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -98,6 +102,10 @@ pub struct JitState {
     /// Compile everything at its first use.
     always: bool = false
     log: bool = false
+    /// Tell where the machine code of each function is.
+    map: bool = false
+    /// Look after the collector's marking.
+    checked: bool = false
     /// How many more pieces of code may be made.
     pieces: u64 = 0xFFFFFFFFFFFF
     ready: bool = false
@@ -116,11 +124,42 @@ pub struct JitState {
     enter: u64 = 0
     leave: u64 = 0
     call: u64 = 0
+    /// Where a call goes that the interpreter has to do, and a return whose address is not on the machine's stack.
+    missed: u64 = 0
+    far: u64 = 0
     /// For calls from native functions.
     call_in: u64 = 0
     same: u64 = 0
+    /// Looks at the table of properties that all share, and that table (jit_table.blood).
+    get_any: u64 = 0
+    set_any: u64 = 0
+    get_key: u64 = 0
+    set_key: u64 = 0
+    places: Vec<u64> = []
+    /// The collector's marking and its lists (jit_mark.blood); 0 if there is no machine code for it.
+    mark: u64 = 0
+    grey: Vec<u64> = []
+    odd: Vec<u64> = []
+    named: Vec<u64> = []
+    /// The same for sweeping, and the blocks it has for new objects.
+    sweep: u64 = 0
+    blocks: Vec<u64> = []
+    classes: Vec<u64> = []
     truth: u64 = 0
+    /// Collections by what is done with them, and comparisons (jit_maps.blood).
+    maps: [u64; 4] = [0; 4]
+    equal: u64 = 0
+    int32: u64 = 0
+    alike: u64 = 0
+    /// Strings (jit_text.blood).
+    concat: u64 = 0
+    slice: u64 = 0
+    substring: u64 = 0
+    digits: u64 = 0
+    order: u64 = 0
     construct: u64 = 0
+    /// Makes room for more properties.
+    grow: u64 = 0
     /// Makes an object; 0 if that is for the interpreter.
     alloc: u64 = 0
     /// Advanced when all code is given up.
@@ -134,13 +173,16 @@ pub struct JitState {
 
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
-/// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described.
+/// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
+/// address and length of each piece, for those who take samples. `check` makes sure after each marking that nothing was missed.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     let .Some(v) = std.sys.Env.var("BODE_JIT") else { return }
     for w in v.split(",") {
         if w == "off" { vm.jit.on = false }
         else if w == "always" { vm.jit.always = true }
         else if w == "log" { vm.jit.log = true }
+        else if w == "map" { vm.jit.map = true }
+        else if w == "check" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if (try std.num.parse_f64(w)) is .Ok(n) { vm.jit.pieces = n.to_u64() }
     }
@@ -159,6 +201,7 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) {
         if vm.jit.funs[i].realm != id || (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
         vm.jit.fun_of.remove(proto)
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ENTRY] = 0
+        vm.jit.table[proto.to_u64() * JT_WORDS + JT_ARRIVE] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_HEAT] = 0
     }
 }
@@ -209,6 +252,8 @@ priv fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     vm.jit.room = at
     vm.jit.words[2] = JIT_ROUNDS
     for i in 0..128u64 { vm.jit.words[WORDS_CHARS + i / 2] |= vm.intern_kept([i.to_u16()]).to_u64() << (32 * (i % 2)) }
+    vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
+    vm.jit.words[WORDS_LENGTH.to_u64()] = l.num.to_u64()
     vm.jit_shared_code()
 }
 
@@ -238,6 +283,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     let i = JT_ENTRY
     while i < vm.jit.table.len() {
         vm.jit.table[i] = 0
+        vm.jit.table[i + JT_ARRIVE] = 0
         if vm.jit.table[i + JT_HEAT] != JIT_NEVER { vm.jit.table[i + JT_HEAT] = 0 }
         i += JT_WORDS
     }
@@ -268,17 +314,17 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     let a = Asm.at(vm.jit.room + vm.jit.used)
     // call_in(words, place on the stack, number of arguments)
     vm.jit.call_in = a.here()
-    let done = a.label()
+    let body = a.label()
     jit_prologue(mut a, l)
     a.mov(RCX, RDX)
     a.mov(RDX, RSI)
     a.shl_i(RDX, 4)
     a.add_m(RDX, mem(R15, l.v_stack))
-    a.address(RSI, done)
-    vm.jit_shared_call(mut a, JC_IN)
-    a.bind(done)
+    a.call(body)
     a.imm(RAX, JIT_DONE.to_i64())
     jit_epilogue(mut a)
+    a.bind(body)
+    vm.jit_shared_call(mut a, JC_IN)
     // enter(words, address)
     vm.jit.enter = a.here()
     jit_prologue(mut a, l)
@@ -299,6 +345,13 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.add(RCX, RDX)
     a.store64(mem(R15, l.v_stack + 8), RCX)
     jit_epilogue(mut a)
+    vm.jit.missed = a.here()
+    a.mov32(RAX, RBX)
+    a.shr_i(RBX, 32)
+    a.mov(RDX, RBX)
+    a.jmp_to(vm.jit.leave)
+    vm.jit.far = a.here()
+    a.jmp_reg(RDX)
     vm.jit.call = a.here()
     vm.jit_shared_call(mut a, JC_CALL)
     vm.jit.construct = a.here()
@@ -306,14 +359,26 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_alloc(mut a)
     vm.jit_shared_truth(mut a)
     vm.jit_shared_same(mut a)
-    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false }
+    vm.jit_shared_grow(mut a)
+    vm.jit_shared_places(mut a)
+    vm.jit_shared_mark(mut a)
+    vm.jit_shared_sweep(mut a)
+    vm.jit_shared_maps(mut a)
+    vm.jit_shared_texts(mut a)
+    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false; return }
+    if !vm.jit.map { return }
+    let j = vm.jit
+    for (name, at) in [("in, out", j.call_in), ("call", j.call), ("new", j.construct), ("alloc", j.alloc), ("truth", j.truth), ("same", j.same), ("grow", j.grow), ("get", j.get_any), ("set", j.set_any), ("get key", j.get_key), ("set key", j.set_key),
+        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
 priv fn jit_prologue(mut a: Asm, l: JitLayout) {
     for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
-    a.sub_i(RSP, 8)
     a.mov(R15, RDI)
+    a.load64(RAX, mem(R15, WORDS_SP * 8))
+    a.push(RAX)
+    a.store64(mem(R15, WORDS_SP * 8), RSP)
     a.load64(RAX, mem(R15, l.v_stack + 16))
     a.shl_i(RAX, 4)
     a.add_m(RAX, mem(R15, l.v_stack))
@@ -331,8 +396,11 @@ priv fn jit_prologue(mut a: Asm, l: JitLayout) {
     a.add_m(R12, mem(R15, l.v_frames))
 }
 
+/// Whatever calls are still on the machine's stack are forgotten; `Frame.ret` has their addresses too.
 priv fn jit_epilogue(mut a: Asm) {
-    a.add_i(RSP, 8)
+    a.load64(RSP, mem(R15, WORDS_SP * 8))
+    a.pop(RCX)
+    a.store64(mem(R15, WORDS_SP * 8), RCX)
     for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
     a.ret()
 }
@@ -350,8 +418,8 @@ priv const JC_IN: u8 = 2
 /// Room on the stack that the temporaries of a function may take, which is not checked for each.
 pub const JIT_SPARE: u64 = 256
 
-/// A call of the function at address rdx with ecx arguments above it and `this`. rsi is where the caller goes on,
-/// eax and ebx what `leave` gets when this is not a call of a closure with machine code.
+/// A call of the function at address rdx with ecx arguments above it and `this`. The caller goes on where the call instruction left the
+/// address on the machine's stack; rbx has what `leave` gets when this is not a call of a closure with machine code.
 /// For `new`, `this` and new.target are in `words` and the function is known to be a constructor.
 priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     let l = vm.jit.layout
@@ -370,6 +438,22 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     }
     a.load32(R8, mem(RDI, l.closure_proto.to_i32()))
     a.shl_i(R8, 6)
+    if kind == JC_CALL {
+        // the function has code of its own for the rest
+        a.mov(R9, R8)
+        a.shr_i(R9, 3)
+        a.cmp_m(R9, mem(R15, l.v_table + 8))
+        a.jcc(CC_AE, slow)
+        a.add_m(R8, mem(R15, l.v_table))
+        a.load64(RAX, mem(R8, (JT_ARRIVE * 8).to_i32()))
+        a.test(RAX, RAX)
+        a.jcc(CC_E, slow)
+        a.jmp_reg(RAX)
+        a.bind(slow)
+        a.jmp_to(vm.jit.missed)
+        return
+    }
+    a.load64(RSI, mem(RSP, 0))
     // a proto newer than the table has no entry
     a.mov(R9, R8)
     a.shr_i(R9, 3)
@@ -501,16 +585,118 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
         a.imm(RAX, JIT_NOT.to_i64())
         jit_epilogue(mut a)
     } else {
-        a.mov32(RAX, RBX)
-        a.shr_i(RBX, 32)
-        a.mov(RDX, RBX)
-        a.jmp_to(vm.jit.leave)
+        a.jmp_to(vm.jit.missed)
     }
     a.bind(global)
     a.load32(RAX, mem(R15, l.v_global))
     a.store64_i(mem(R9, 0), l.obj.to_i32())
     a.store64(mem(R9, 8), RAX)
     a.jmp(this_done)
+}
+
+/// Writes what a call of function `proto` begins with: the frame is made, with all that is known of the function in the code. rdx is the address of
+/// the function on the stack, rdi that of the object, ecx the number of arguments, rbx as in `jit_shared_call`. The code of the function has to follow.
+pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
+    let l = vm.jit.layout
+    let p = proto.to_u64()
+    let slow = vm.jit.missed
+    let (placed, locals) = (vm.protos[p].args_in_place, vm.protos[p].nlocals)
+    let arrow = vm.protos[p].kind == FK_ARROW
+    a.cmp32_mi(mem(RDI, l.closure_realm.to_i32()), vm.realm.to_i32())
+    a.jcc_to(CC_NE, slow)
+    a.cmp32_mi(mem(R15, l.v_realm), vm.realm.to_i32())
+    a.jcc_to(CC_NE, slow)
+    a.load64(RSI, mem(R15, l.v_frames + 8))
+    a.cmp_m(RSI, mem(R15, 8))
+    a.jcc_to(CC_AE, slow)
+    // r10: the first local, after the arguments or beginning with them
+    if placed > 0 { a.lea(R10, mem(RDX, 32)) } else { a.mov32(R10, RCX); a.shl_i(R10, 4); a.lea(R10, mem_x(RDX, R10, 0, 32)) }
+    a.lea(RAX, mem(R10, (locals * 16).to_i32()))
+    a.cmp_m(RAX, mem(R15, 0))
+    a.jcc_to(CC_A, slow)
+    if !arrow && !vm.protos[p].strict {
+        // a sloppy function gets the global object for null and undefined; other primitive values are for the interpreter
+        let fine = a.label()
+        a.load8(RAX, mem(RDX, 16))
+        a.cmp32_i(RAX, l.obj.to_i32())
+        a.jcc(CC_E, fine)
+        let global = a.label()
+        a.cmp32_i(RAX, l.undef.to_i32())
+        a.jcc(CC_E, global)
+        a.cmp32_i(RAX, l.null.to_i32())
+        a.jcc_to(CC_NE, slow)
+        a.bind(global)
+        a.load32(RAX, mem(R15, l.v_global))
+        a.store64_i(mem(RDX, 16), l.obj.to_i32())
+        a.store64(mem(RDX, 24), RAX)
+        a.bind(fine)
+    }
+    // the new frame
+    let this = if arrow { mem(RDI, l.closure_this.to_i32()) } else { mem(RDX, 16) }
+    a.add_i(RSI, 1)
+    a.store64(mem(R15, l.v_frames + 8), RSI)
+    a.add_i(R12, l.frame_size.to_i32())
+    a.load64(RAX, this)
+    a.store64(mem(R12, l.f_this.to_i32()), RAX)
+    a.load64(RAX, this.plus(8))
+    a.store64(mem(R12, l.f_this.to_i32() + 8), RAX)
+    a.store64_i(mem(R12, l.f_func.to_i32()), l.obj.to_i32())
+    a.load64(RAX, mem(RDX, 8))
+    a.store64(mem(R12, l.f_func.to_i32() + 8), RAX)
+    a.load64(RSI, mem(RSP, 0))
+    a.store64(mem(R12, l.f_ret.to_i32()), RSI)
+    a.store32_i(mem(R12, l.f_proto.to_i32()), proto.to_i32())
+    a.load32(RAX, mem(RDI, l.closure_env.to_i32()))
+    a.store32(mem(R12, l.f_env.to_i32()), RAX)
+    a.store32_i(mem(R12, l.f_gen.to_i32()), l.undef.to_i32())
+    a.store8_i(mem(R12, l.f_construct.to_i32()), 0)
+    a.store8_i(mem(R12, l.f_entry.to_i32()), 0)
+    a.store32(mem(R12, l.f_argc.to_i32()), RCX)
+    a.store32_i(mem(R12, l.f_code.to_i32()), vm.protos[p].code_at.to_i32())
+    a.store32_i(mem(R12, l.f_realm.to_i32()), vm.realm.to_i32())
+    a.load64(RSI, mem(R15, l.v_stack))
+    a.lea(RAX, mem(RDX, 32))
+    a.sub(RAX, RSI)
+    a.shr_i(RAX, 4)
+    a.store32(mem(R12, l.f_base.to_i32()), RAX)
+    if placed == 0 { a.mov(RAX, R10); a.sub(RAX, RSI); a.shr_i(RAX, 4) }
+    a.store32(mem(R12, l.f_locals.to_i32()), RAX)
+    a.mov(R14, R10)
+    a.store64_i(mem(R12, l.f_nt.to_i32()), l.undef.to_i32())
+    if arrow {
+        // new.target is that of the function around it
+        let none = a.label()
+        a.load32(RAX, mem(RDI, l.closure_nt.to_i32()))
+        a.cmp32_i(RAX, -1)
+        a.jcc(CC_E, none)
+        a.store64_i(mem(R12, l.f_nt.to_i32()), l.obj.to_i32())
+        a.store64(mem(R12, l.f_nt.to_i32() + 8), RAX)
+        a.bind(none)
+    }
+    // arguments that are missing, and the other locals
+    if placed > 0 {
+        let all = a.label()
+        let more = a.label()
+        a.cmp32_i(RCX, placed.to_i32())
+        a.jcc(CC_AE, all)
+        a.shl_i(RCX, 4)
+        a.bind(more)
+        a.store64_i(mem_x(R14, RCX, 0, 0), l.undef.to_i32())
+        a.add_i(RCX, 16)
+        a.cmp32_i(RCX, (placed * 16).to_i32())
+        a.jcc(CC_B, more)
+        a.bind(all)
+    }
+    if locals - placed <= 12 { for i in placed..locals { a.store64_i(mem(R14, (i * 16).to_i32()), l.undef.to_i32()) } } else {
+        let more = a.label()
+        a.lea(RCX, mem(R14, (placed * 16).to_i32()))
+        a.lea(RAX, mem(R14, (locals * 16).to_i32()))
+        a.bind(more)
+        a.store64_i(mem(RCX, 0), l.undef.to_i32())
+        a.add_i(RCX, 16)
+        a.cmp(RCX, RAX)
+        a.jcc(CC_B, more)
+    }
 }
 
 /// Takes an object from the free ones, or the next new one if there is room, and rdx bytes of memory. eax is then its number, rbx its address
@@ -521,6 +707,7 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit.alloc = 0
     let malloc = Native.dlsym(0, c"malloc")
     if malloc == 0 || l.packed == 0 { return }
+    vm.jit_make_blocks()
     vm.jit.alloc = a.here()
     let fail = a.label()
     let fresh = a.label()
@@ -528,8 +715,6 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     let ready = a.label()
     let grow = a.label()
     let taken = a.label()
-    // keeps the stack aligned for the call
-    a.sub_i(RSP, 8)
     a.load64(RAX, mem(R15, l.v_allocs))
     a.cmp_m(RAX, mem(R15, l.v_threshold))
     a.jcc(CC_AE, fail)
@@ -546,9 +731,28 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.bind(have)
     a.test(RDX, RDX)
     a.jcc(CC_E, ready)
+    // a block of an object that died, if there is one of this size
+    let other = a.label()
+    a.test(RSI, RSI)
+    a.jcc(CC_E, other)
+    a.imm(RDI, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
+    a.add(RSI, RDI)
+    a.add64_mi(mem(RSI, BLOCK_TAKEN * 8), 1)
+    a.load64(RBP, mem(RSI, 0))
+    a.test(RBP, RBP)
+    a.jcc(CC_E, other)
+    a.load64(RAX, mem(RBP, 0))
+    a.store64(mem(RSI, 0), RAX)
+    a.add64_mi(mem(RSI, BLOCK_COUNT * 8), -1)
+    a.jmp(ready)
+    a.bind(other)
     a.mov(RDI, RDX)
     a.imm(RAX, malloc.cast_signed())
+    // C wants the stack aligned
+    a.mov(RBP, RSP)
+    a.and_i(RSP, -16)
     a.call_reg(RAX)
+    a.mov(RSP, RBP)
     a.test(RAX, RAX)
     a.jcc(CC_E, fail)
     a.mov(RBP, RAX)
@@ -570,11 +774,72 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
         a.store64_i(mem(RBX, at.to_i32() + 8), 0)
         a.store64_i(mem(RBX, at.to_i32() + 16), 0)
     }
-    a.add_i(RSP, 8)
     a.ret()
     a.bind(fail)
     a.imm(RAX, -1)
-    a.add_i(RSP, 8)
+    a.ret()
+}
+
+/// Gives the object at address rax room for more properties: rax is then 1, or 0 if it has too many for this. Changes nothing else.
+priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.grow = a.here()
+    let fail = a.label()
+    let realloc = Native.dlsym(0, c"realloc")
+    if realloc == 0 || l.packed == 0 { a.imm(RAX, 0); a.ret(); return }
+    let saved = [RBX, RBP, RCX, RDX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    a.mov(RBX, RAX)
+    a.load64(RAX, mem(RBX, l.o_props.to_i32() + 16))
+    let sized = a.label()
+    let size = l.prop_size.to_u64()
+    let cap: u64 = 0
+    while cap <= SHAPE_PROPS {
+        // blocks of less than 64 bytes are not from malloc
+        if cap == 0 || cap * size >= 64 {
+            let next = a.label()
+            let bytes = room_for(if cap == 0 { 4 * size } else { cap * 2 * size })
+            a.cmp_i(RAX, cap.to_i32())
+            a.jcc(CC_NE, next)
+            a.imm(RSI, (bytes + GUARD_BYTES).to_i64())
+            a.imm(RCX, (bytes / size).to_i64())
+            a.jmp(sized)
+            a.bind(next)
+        }
+        // the numbers that blocks have room for
+        let more = room_for(cap * size + 1)
+        while more / size == cap { more = room_for(more + 1) }
+        cap = more / size
+    }
+    a.jmp(fail)
+    a.bind(sized)
+    a.mov(RBP, RSP)
+    a.sub_i(RSP, 16 * 16 + 16)
+    a.and_i(RSP, -16)
+    for x in 0..16u8 { a.store128(mem(RSP, x.to_i32() * 16), x) }
+    a.store64(mem(RSP, 256), RCX)
+    let first = a.label()
+    a.imm(RDI, 0)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, first)
+    a.load64(RDI, mem(RBX, l.o_props.to_i32()))
+    a.bind(first)
+    a.imm(RAX, realloc.cast_signed())
+    a.call_reg(RAX)
+    for x in 0..16u8 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
+    a.load64(RCX, mem(RSP, 256))
+    a.mov(RSP, RBP)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, fail)
+    a.store64(mem(RBX, l.o_props.to_i32()), RAX)
+    a.store64(mem(RBX, l.o_props.to_i32() + 16), RCX)
+    a.imm(RAX, 1)
+    let out = a.label()
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, 0)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
 }
 
@@ -834,6 +1099,7 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
             let gen = vm.frames[fi].gen
             let back = vm.frames[fi].ret
             let turn = vm.jit.turn
+            if e.fills { vm.jit_note_place(id, op) }
             let hmark = vm.handles.len()
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
@@ -873,6 +1139,25 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
         at = vm.jit_extend(id, fi)
         if at == 0 { return false }
     }
+}
+
+/// Enters the property that the instruction is about to read or assign in the table, as long as that is good for something.
+@inline(never)
+priv fn Vm.jit_note_place(mut vm: Vm, id: u64, op: Op) {
+    let n = vm.stack.len()
+    let done = match op {
+        .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } | .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } =>
+            vm.jit_enter_place(vm.stack[n - 1], a, false),
+        .SetProp(a) | .SetPropSeen(a) | .SetPropIc { atom: a, .. } => vm.jit_enter_place(vm.stack[n - 2], a, true),
+        .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 3], k, true) },
+        .In => { let k = vm.jit_place_name(vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 1], k, false) },
+        _ => false,
+    }
+    // each success makes up for two failures
+    if done { vm.jit.exits[id].count -= std.num.min(vm.jit.exits[id].count, 2); return }
+    vm.jit.exits[id].count += 1
+    if vm.jit.exits[id].count > 100 { vm.jit.exits[id].fills = false }
 }
 
 /// Does one instruction. Calls of most native functions take the shortest way.
@@ -917,6 +1202,10 @@ pub fn Vm.jit_describe(mut vm: Vm, e: JitExit) needs { Io } {
 priv fn Vm.jit_note(mut vm: Vm, e: JitExit) {
     let proto = vm.jit.funs[e.fun.to_u64()].proto.to_u64()
     let op = op_name(e.op)
+    if e.kind == JX_STEP && e.op is .Call(argc) {
+        // which function of the library
+        if vm.stack[vm.stack.len() - argc.to_u64() - 2] is .Obj(f) { if vm.objs[f.to_u64()].kind is .Native { id, .. } { op = "Call of $id" } }
+    }
     let key = "${exit_text(e)} $op in ${vm.str_to_utf8(vm.protos[proto].name)}#$proto at ${e.pc}"
     let n = vm.jit.tally.lookup(key) ?? 0
     vm.jit.tally.insert(key, n + 1)
@@ -932,4 +1221,12 @@ pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
     for x in all { total += x.0 }
     vm.write_err("jit: ${vm.jit.funs.len()} functions, ${vm.jit.used} bytes, $total exits\n")
     for i in 0..std.num.min(all.len(), 40) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
+    // the same by instruction
+    let sums: Map<str, u64> = Map.new()
+    for x in all { let what = x.1.split(" in ")[0].clone(); let n = sums.lookup(what) ?? 0; sums.insert(what, n + x.0) }
+    let most: Vec<(u64, str)> = []
+    sums.for_each { k, n => most.push((n, k.clone())) }
+    most.sort_by { x, y => y.0.cmp(x.0) }
+    vm.write_err("jit: by instruction\n")
+    for i in 0..std.num.min(most.len(), 50) { vm.write_err("  ${most[i].0} ${most[i].1}\n") }
 }

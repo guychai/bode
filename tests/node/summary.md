@@ -2,33 +2,33 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5539 / 5646 passed.** 175 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 685 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5559 / 5651 passed.** 170 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 685 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
 | http | 425 | 426 | 2 | 11 |
-| fs | 359 | 360 | 12 | 29 |
+| fs | 358 | 359 | 13 | 29 |
 | http2 | 302 | 302 | 1 | 26 |
 | es-module | 239 | 244 | 0 | 7 |
 | tls | 237 | 243 | 15 | 9 |
 | stream | 231 | 231 | 0 | 9 |
 | net | 173 | 174 | 0 | 7 |
-| crypto | 159 | 164 | 11 | 9 |
+| crypto | 159 | 163 | 12 | 9 |
 | worker | 142 | 146 | 0 | 9 |
-| vfs | 114 | 116 | 0 | 11 |
+| vfs | 116 | 116 | 0 | 11 |
 | module-hooks | 113 | 113 | 0 | 0 |
 | child | 111 | 111 | 2 | 9 |
 | test-runner | 106 | 107 | 4 | 0 |
 | vm | 103 | 103 | 0 | 1 |
 | process | 100 | 102 | 2 | 1 |
-| zlib | 98 | 99 | 0 | 1 |
+| zlib | 99 | 99 | 0 | 1 |
 | repl | 91 | 91 | 2 | 16 |
 | cluster | 86 | 86 | 0 | 2 |
 | runner | 82 | 82 | 0 | 7 |
 | webcrypto | 81 | 82 | 1 | 3 |
 | async-hooks | 77 | 80 | 1 | 13 |
 | debugger | 77 | 78 | 0 | 5 |
-| permission | 75 | 77 | 3 | 4 |
+| permission | 76 | 77 | 3 | 4 |
 | client-proxy | 75 | 75 | 0 | 0 |
 | dgram | 75 | 75 | 0 | 9 |
 | https | 75 | 75 | 1 | 0 |
@@ -36,8 +36,8 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | addons | 69 | 71 | 1 | 11 |
 | diagnostics | 71 | 71 | 1 | 0 |
 | buffer | 68 | 69 | 4 | 5 |
+| pummel | 48 | 68 | 4 | 1 |
 | whatwg | 66 | 66 | 0 | 16 |
-| pummel | 42 | 61 | 11 | 1 |
 | js-native-api | 56 | 56 | 0 | 0 |
 | async | 50 | 51 | 0 | 6 |
 | domain | 50 | 50 | 0 | 0 |
@@ -55,7 +55,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | wasi | 27 | 27 | 0 | 0 |
 | wpt | 26 | 26 | 0 | 0 |
 | ffi | 23 | 25 | 0 | 2 |
-| sqlite | 15 | 25 | 0 | 1 |
+| sqlite | 25 | 25 | 0 | 1 |
 | util | 24 | 25 | 1 | 13 |
 | compile | 24 | 24 | 0 | 0 |
 | require | 24 | 24 | 1 | 0 |

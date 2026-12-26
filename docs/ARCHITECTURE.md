@@ -128,8 +128,10 @@ take very different amounts:
   limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
   `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
+- The SQL engine has errors of its own for this. `Conn.room` says for how many levels of nesting there is stack, at most 8 KB each; the parser counts
+  against it (`Parser.nested`), and so does what makes one expression of views over views (`Gen.shallow`). A statement is not compiled with little stack left.
 - `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
-  after adding one that recurses; `tests/smoke/deep.js` tries the depths.
+  after adding one that recurses; `tests/smoke/deep.js` and `deep_sql.js` try the depths.
 
 ## Interpreter
 
@@ -202,7 +204,7 @@ positions, source), atoms, symbols, programs of RegExps and records of modules.
 What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
 an addon refers to one, even weakly: it could see that.
 
-`BODE_GC=always` makes every collection tidy, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+`BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here.
 
 ## Generators, async functions and promises
@@ -416,7 +418,9 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
-| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
+| `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
 | `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
 | `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
 | `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
@@ -429,7 +433,8 @@ Node's tests find out whether there is cryptography.
 - **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
   register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
   Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
-  multiplication on all curves (complete or exception-free formulas, the same window method), private RSA
+  multiplication on all curves (complete or exception-free formulas; the same window method, or a ladder of fixed
+  length over binary fields, whose word products are `std.u64.clmul`'s), private RSA
   operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
   ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
@@ -449,12 +454,18 @@ Node's tests find out whether there is cryptography.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
   overwritten; `--secure-heap` does nothing.
+- **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
+  before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
+  and a private key must not meet a point of small order.
+- **SM2**: as in Node, a key that is made on this curve signs with ECDSA, and one that is read from DER or PEM with
+  SM2 (`kind` is `'sm2'`), has no `asymmetricKeyType`, and takes SM3 only.
 - **Random numbers** come from `getrandom(2)`, without a generator of our own in between.
 - **Stricter than Node** where a check costs nothing: Ed25519 and Ed448 signatures whose key or R has small
-  order are refused (as WebCrypto asks), so are the point at infinity, a private EC key of 0, RSA keys whose
+  order are refused (as WebCrypto asks), so are ECDSA keys outside of the group of the base point, curves given by
+  explicit parameters that are none of those in the table, the point at infinity, a private EC key of 0, RSA keys whose
   parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
   finishing a ChaCha20-Poly1305 decipher that was given no tag.
-- **Missing**: curves with a cofactor or over binary fields, SM2, engines, FIPS mode (`setFips(true)` throws),
+- **Missing**: encryption and key exchange of SM2, engines, FIPS mode (`setFips(true)` throws),
   ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
 - To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
   tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
@@ -464,7 +475,8 @@ Node's tests find out whether there is cryptography.
 
 **Like the cryptography below it, this is a new implementation that nobody has audited. Do not protect anything
 with it that matters.** It speaks TLS 1.3 and 1.2 as client and server, and 1.0 and 1.1 only where a program asks
-for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
+for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved. The old curves of RFC 8422 and Brainpool's are there for
+programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 | File | Contents |
 |---|---|
@@ -521,8 +533,15 @@ for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
   - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
     are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
-  - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
-    `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+  - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
+    (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
+    same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
+    searches the part before the seam in another way; here `Encoder.slide` moves one buffer), with dictionaries (here they
+    are simply put before the input), and with long distance matching (`far.blood` has random numbers of its own).
+    `params.blood` says what a level means for a size; `match.blood`, `lazy.blood` and `optimal.blood` find the sequences;
+    `sequences.blood` and `entropy.blood` write them; `split.blood` and `Encoder.divide` decide where blocks end. When a
+    change makes the bytes differ from Node's with input inside the window, the change is wrong. The decoder is
+    `std.compress.zstd`; `ZstdUnpack` walks the frame format itself to hand it exactly one frame at a time.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
@@ -611,46 +630,45 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
 
 ## SQLite and Web Storage
 
-The database engine is `bsqlite`, SQLite written in Blood, which comes with the toolchain and is the
-only dependency of the project (`package.blood`, `package.lock`). Its handles are kept in
-`src/node_sqlite.blood` (`sys` ids 340 to 379); `process.versions.sqlite` is what its
-`sqlite_version()` says.
+The database engine is our own: SQLite in Blood, in `src/sql/` (`namespace bode.sql`). It keeps SQLite's file format,
+SQL, messages, authorizer calls and opcode names, so that files, tests and `EXPLAIN` fit. The version it says it is
+(`sqlite_version()`, `sqlite_source_id()`) is that of the SQLite in Node 26, whose behaviour it follows.
+It replaced `bsqlite`, the package that comes with the toolchain; no code of that is left.
+
+| File in `src/sql` | Contents |
+|---|---|
+| `os`, `pager`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, the write-ahead log, trees |
+| `lex`, `parse`, `ast` | Text to a tree of numbered nodes |
+| `schema`, `conn`, `attach`, `ddl`, `alter`, `maint`, `check`, `pragma` | The schema, connections, everything that changes or examines it |
+| `resolve`, `gen`, `expr`, `select`, `flatten`, `where`, `whereloop`, `aggregate`, `window`, `dml`, `trigger` | The compiler: names, the planner, code |
+| `ops`, `vm`, `value`, `number`, `agg`, `func`, `func_table`, `printf`, `date`, `json` | The machine, values and functions |
+| `vtab`, `fts*`, `rtree`, `geopoly` | Virtual tables: those of the program, `pragma_*`, `json_each`, `dbstat`, FTS3, 4 and 5, R-trees |
+| `session` | Changesets |
+| `api` | What `src/node_sqlite.blood` (`sys` ids 340 to 379) uses |
 
 | File in `lib/internal` | Contents |
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
-| `sqlite_sql.js` | A tokenizer, `expandedSQL`, and SQLite's messages for the engine's error codes |
-| `sqlite_functions.js` | Functions and aggregates in JavaScript |
-| `sqlite_session.js` | Sessions, and changesets in SQLite's format |
-| `sqlite_backup.js` | `backup()` |
+| `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
-- **What the engine cannot do** is an error that says "not supported by the SQLite engine of this
-  runtime (bsqlite)" and what it is: `ATTACH`, temporary tables, `WITH RECURSIVE`, `EXPLAIN`, virtual
-  tables other than FTS5, databases in UTF-16. The same goes for `setAuthorizer()` with a function,
-  `createModule()` and `loadExtension()`. An authorizer guessed from the text of a statement would
-  let things through, so there is none.
-- **Functions in JavaScript**: the engine calls none. The statement is run without them to get their
-  arguments, and then again with the results in their place (`Plan`). So they work in SELECT, WHERE
-  and VALUES, and aggregates with and without GROUP BY, but not in windows, indexes and generated
-  columns; in a view or trigger the error comes when it is used.
-- **Pragmas as tables**: `pragma_table_info('t')` and its like are replaced by the rows of the pragma,
-  if the argument is a constant.
-- **Errors**: the engine gives a code and a place, no text. `describe()` finds SQLite's message by
-  looking at the statement and the schema.
-- **An open iterator** keeps the engine from changing tables. When a statement fails for that reason,
-  the rest of the rows of all iterators is read into memory and the statement is run again.
-- **Sessions** copy the tables they watch at the first write, and compare at the end. They cost
-  memory in proportion to these tables.
-- **Files that can be read but not written**: the engine does not write to a database with
-  `auto_vacuum`, with the tables that `ANALYZE` makes, or with things in its schema it cannot parse.
-  Such a database is opened for reading, and a write says why it fails. Opening for writing also
-  checks the whole file, so it takes longer the larger the file is.
-- **`localStorage`**: Node makes its file in UTF-16 and runs `PRAGMA optimize`, so the engine cannot
-  use it as it is. `sqlite_storage.js` reads the pages of such a file itself and writes a new one,
-  which Node also takes; not while another process has it open.
-- `'localtime'` uses the present offset of the time zone for all dates.
-- `stat()` of a statement counts only runs.
+- **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
+  the authorizer of the program; the host answers and steps again. `Conn.prepare` fails with `NEED_AUTH` for each question
+  to the authorizer and is repeated with the answers so far. Only where the engine runs SQL for itself (the content
+  table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
+- **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
+  `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
+  Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
+- **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
+  securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
+- **Not there**: extensions in C (`loadExtension()` fails), shared cache of databases in memory, the `memdb` VFS, and
+  RBU, although `PRAGMA compile_options` lists it as Node's does.
+- **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
+  `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
+  files that either program made, changed or was killed over, read and checked by the other.
 
 ## WebAssembly
 
@@ -987,6 +1005,9 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
+| `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
+| `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
+| `jit_mark` | The collector's marking and sweeping |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -995,7 +1016,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 
 - `JX_STEP`: the interpreter does this one instruction (`exec_op`), then machine code goes on. This is how an instruction is supported that
   has no translation, and how everything is done that allocates much, throws or runs other code. Machine code itself never calls
-  Blood; of C it calls `malloc`.
+  Blood; of C it calls `malloc`, `realloc` and `free`.
 - `JX_SIDE`: something is not as when this was compiled (`JR_*` says what). The interpreter goes on. When that has happened several times,
   the code from there on is compiled for the state the frame is in, and the exit is linked to it.
 - `JX_PAUSE`: see below.
@@ -1003,15 +1024,22 @@ instruction: it writes the values it has in registers to their places (their *ho
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
-limit; the last one expects nothing. So the first round of a loop ends in a second version, for which the checks made in the first one still
+limit; the last one expects nothing. Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
+instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs.
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
 2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
 
-**Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. The interpreter honours
-it as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
+**Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
+property, a prototype's, none, or the shape that adding it leads to. The interpreter does what is not there and enters it. It is a cache of 4,096 places without
+chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Objects without a shape have their properties looked through.
+
+**Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
+foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
+frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
+as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
 
@@ -1020,6 +1048,13 @@ survive `jit_outdate`; the interpreter goes on then.
 
 **Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.
+
+**New objects and strings** get blocks that the sweep in machine code took from dead objects (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty.
+Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those.
+
+**The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
+the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
+a new kind of object needs nothing here, but a new reference in one of these four does.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
@@ -1042,7 +1077,7 @@ Rules for changes elsewhere:
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
-`BODE_JIT` is how many may be made.
+`BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
 ## Testing
 

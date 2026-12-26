@@ -1,0 +1,84 @@
+/// Long distance matching (RFC 8878 knows nothing of it: it is only a way to find matches). Places whose rolling
+/// hash has certain bits clear are kept in a large, sparse table, so repeats of 64 bytes and more are
+/// found anywhere in a window of 128 MB and more.
+namespace bode.zstd
+
+/// A match found this way: at `at`, `len` bytes as `dist` before.
+@derive(Copy) struct FarMatch { at: u64 = 0, len: u64 = 0, dist: u64 = 0 }
+struct FarTable {
+    /// Place and check value of each entry, in buckets that are written in turn.
+    at: Vec<u32> = []
+    check: Vec<u32> = []
+    turn: Vec<u8> = []
+    log: u64 = 0
+    bucket: u64 = 0
+    min: u64 = 0
+    mask: u64 = 0
+    gear: Vec<u64> = []
+}
+fn FarTable.new(p: Params, hash_log: u64, min_match: u64, bucket_log: u64, rate_log: u64) -> FarTable {
+    let rate = rate_log
+    if rate == 0 { rate = if hash_log > 0 { if p.window > hash_log { p.window - hash_log } else { 0 } } else { 7 - p.strategy / 3 } }
+    let log = if hash_log > 0 { hash_log } else { std.num.min(std.num.max(if p.window > rate { p.window - rate } else { 0 }, 6), 30) }
+    let min = if min_match > 0 { min_match } else if p.strategy >= 8 { 32u64 } else { 64u64 }
+    let bucket = std.num.min(if bucket_log > 0 { bucket_log } else { std.num.min(std.num.max(p.strategy, 4), 8) }, log)
+    let bits = std.num.min(min, 64)
+    let t = FarTable { log, bucket, min, mask: if rate > 0 && rate <= bits { ((1u64 << rate) - 1) << (bits - rate) } else { (1u64 << rate) - 1 } }
+    t.at = Vec.filled(1u64 << log, 0)
+    t.check = Vec.filled(1u64 << log, 0)
+    t.turn = Vec.filled(1u64 << (log - bucket), 0)
+    let x: u64 = 0
+    for _ in 0..256 { x = x.wrapping_add(0x9E3779B97F4A7C15); t.gear.push(mix(x)) }
+    t
+}
+@overflow(wrap) priv fn mix(x: u64) -> u64 { let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9; let y = (z ^ (z >> 27)) * 0x94D049BB133111EB; y ^ (y >> 31) }
+
+@overflow(wrap) fn FarTable.find(mut t: FarTable, b: [u8], k: Span, mut out: Vec<FarMatch>) {
+    let end = k.end
+    if end - k.start < t.min { return }
+    let gear = t.gear.view_of()
+    let bits = t.log - t.bucket
+    let size = 1u64 << t.bucket
+    let anchor = k.start
+    let h: u64 = 0
+    let i = k.start
+    // the hash of the bytes before the first place
+    while i < k.start + t.min { h = (h << 1) + gear[b[i].to_u64()]; i += 1 }
+    while i + 8 < end {
+        h = (h << 1) + gear[b[i].to_u64()]
+        i += 1
+        if (h & t.mask) != 0 { continue }
+        let at = i - t.min
+        let x = std.hash.xxh64(b[at..i], 0)
+        let slot = x & ((1u64 << bits) - 1)
+        let check = (x >> 32).to_u32()
+        if at >= anchor {
+            let (best, ahead, from): (u64, u64, u64) = (0, 0, 0)
+            let low = k.lowest(at)
+            for e in slot * size..(slot + 1) * size {
+                if t.check[e] != check { continue }
+                let m = t.at[e].to_u64()
+                if m <= low { continue }
+                let n = same(b, at, m, end)
+                if n < t.min { continue }
+                let back: u64 = 0
+                while at - back > anchor && m - back > low && b[at - back - 1] == b[m - back - 1] { back += 1 }
+                if n + back > best { best = n + back; ahead = n; from = m }
+            }
+            if best > 0 {
+                out.push(FarMatch { at: at + ahead - best, len: best, dist: at - from })
+                anchor = at + ahead
+            }
+        }
+        let e = slot * size + t.turn[slot].to_u64()
+        t.at[e] = at.to_u32()
+        t.check[e] = check
+        t.turn[slot] = ((t.turn[slot].to_u64() + 1) & (size - 1)).to_u8()
+        if anchor > i {
+            // inside of a long match there is nothing to learn
+            i = anchor - t.min
+            h = 0
+            while i < anchor { h = (h << 1) + gear[b[i].to_u64()]; i += 1 }
+        }
+    }
+}

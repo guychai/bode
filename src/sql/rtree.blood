@@ -1,0 +1,737 @@
+/// R-trees: the modules rtree, rtree_i32 and geopoly, after SQLite's rtree.c. A tree is in three tables beside the
+/// virtual one: _node with the nodes as blobs, _rowid with the leaf of each row (and columns that are only
+/// stored), _parent with the parent of each node.
+namespace bode.sql
+
+pub struct Rt {
+    /// Coordinates of a box: two for each dimension.
+    n: u64 = 2
+    ints: bool = false
+    aux: u64 = 0
+    /// Bytes of a node.
+    size: u64 = 0
+    /// Rows it probably has, for the planner.
+    est: i64 = 1048576
+    geo: bool = false
+    /// Names of the tables, quoted, with that of the database.
+    node: str = ""
+    rowid: str = ""
+    parent: str = ""
+    name: str = ""
+    cols: Vec<str> = []
+}
+pub struct RCell { id: i64 = 0, c: Vec<f64> = [] }
+struct RNode { no: i64, parent: i64 = -1, cells: Vec<RCell> = [], dirty: bool = false, gone: bool = false }
+/// The nodes that an operation has in hand; the first one is the root.
+struct RtOp { nodes: Vec<RNode> = [], depth: u32 = 0, removed: Vec<(u64, u32)> = [] }
+@derive(Copy)
+struct RCon { op: u8, col: u64 = 0, v: f64 = 0.0 }
+/// A place in a tree: from the root down, each node with the cell that comes next.
+pub struct RtCur { path: Vec<RtLevel> = [], cons: Vec<RCon> = [], cell: RCell = RCell {}, aux: Vec<Val> = [], aux_of: i64 = 0, aux_ok: bool = false, one: bool = false, whole: bool = false }
+struct RtLevel { cells: Vec<RCell>, at: u64 = 0, height: u32 }
+
+const NO_POLYGON: str = "_shape does not contain a valid polygon"
+const CORRUPT_VTAB: i32 = 267
+
+// ---------------------------------------------------------------- statements of modules
+
+/// Runs a statement for a module, with parameters. It stays compiled. The authorizer, changes() and
+/// last_insert_rowid() do not see it; total_changes() does.
+pub fn Conn.sql(mut c: Conn, text: str, args: [Val]) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let auth = c.auth_on
+    let changes = c.changes
+    let row = c.last_rowid
+    let guard = c.flag(CF_DEFENSIVE)
+    c.auth_on = false
+    c.set_flag(CF_DEFENSIVE, false)
+    c.nested += 1
+    let r = try c.sql_(text, args)
+    c.nested -= 1
+    c.set_flag(CF_DEFENSIVE, guard)
+    c.auth_on = auth
+    c.changes = changes
+    c.nested_rowid = c.last_rowid
+    c.last_rowid = row
+    r?
+}
+fn Conn.sql_(mut c: Conn, text: str, args: [Val]) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let out: Vec<Vec<Val>> = []
+    let s: u64 = 0
+    let keep = true
+    let have = c.made.get(text) ?? -1
+    if have >= 0 && !c.stmts[have.to_u64()].running { s = have.to_u64() }
+    else {
+        let p = c.prepare(text, [])?
+        if p.stmt < 0 { return out }
+        s = p.stmt.to_u64()
+        keep = have < 0 && c.stmts[s].prog.vars.len() > 0
+        if keep { c.made.insert(text.clone(), s.to_i64()) }
+    }
+    for i in 0..std.num.min(args.len(), c.stmts[s].vars.len()) { c.stmts[s].vars[i] = args[i].clone() }
+    let tries: i32 = 0
+    loop {
+        let x = try c.step(s)
+        match move x {
+            .Err(e) => {
+                if (e.code & 0xFF) == SCHEMA && tries < 5 {
+                    tries += 1
+                    let z = try c.recompile(s, [])
+                    if move z is .Err(e2) { if !keep { c.finalize(s) }; fail move e2 }
+                    continue
+                }
+                if !keep { c.finalize(s) }
+                fail move e
+            },
+            .Ok(k) => {
+                if k == ST_DONE { break }
+                if k == ST_HOST { if keep { let _ = try c.reset(s) } else { c.finalize(s) }; fail logic_err("a function of the program cannot be called here") }
+                let at = c.stmts[s].row_at
+                let n = c.stmts[s].row_n
+                out.push(c.stmts[s].r[at..at + n].to_vec())
+            },
+        }
+    }
+    if !keep { c.finalize(s) }
+    out
+}
+/// Forgets the statements that sql() has kept.
+pub fn Conn.drop_made(mut c: Conn) needs { Sys } {
+    let l = std.mem.replace(mut c.made, Map.new())
+    for (_, s) in l.entries() { c.finalize(s.to_u64()) }
+}
+/// "db"."table"
+fn full_name(db: str, name: str) -> str { "${wide_quote(db)}.${wide_quote(name)}" }
+fn wide_quote(s: str) -> str {
+    let o: Vec<u8> = ['"']
+    for b in std.bytes.of_str(s) { if b == '"' { o.push(b) }; o.push(b) }
+    o.push('"')
+    lossy(o.view_of())
+}
+
+// ---------------------------------------------------------------- tables
+
+/// Creates an R-tree or finds the one that is there: the declaration of its columns.
+fn Conn.rt_make(mut c: Conn, mut v: Vtab, geo: bool, ints: bool, create: bool) -> str needs { Sys } fails { SqlErr } {
+    let db = c.dbs[v.db.to_u64()].name.clone()
+    let r = Rt { ints, geo, name: v.name.clone() }
+    let args = v.args.clone()
+    let decl: str = ""
+    if geo {
+        r.n = 4
+        r.aux = 1
+        decl = "CREATE TABLE x(_shape"
+        r.cols.push("_shape")
+        for a in args { decl.push(","); decl.push(a); r.aux += 1; r.cols.push(first_word(a)) }
+        decl.push(");")
+    } else {
+        if args.len() < 3 { fail logic_err("Too few columns for an rtree table") }
+        if args.len() > 103 { fail logic_err("Too many columns for an rtree table") }
+        decl = "CREATE TABLE x(${first_word(args[0])} INT"
+        r.cols.push(first_word(args[0]))
+        let n: u64 = 0
+        for i in 1..args.len() {
+            let b: [u8] = args[i]
+            if b.len() > 0 && b[0] == '+' { r.aux += 1; decl.push(","); decl.push(lossy(b[1..b.len()])); r.cols.push(first_word(lossy(b[1..b.len()]))) }
+            else if r.aux > 0 { fail logic_err("Auxiliary rtree columns must be last") }
+            else { n += 1; decl.push(","); decl.push(first_word(args[i])); decl.push(if ints { " INT" } else { " REAL" }); r.cols.push(first_word(args[i])) }
+        }
+        decl.push(");")
+        if n < 2 { fail logic_err("Too few columns for an rtree table") }
+        if n > 10 { fail logic_err("Too many columns for an rtree table") }
+        if (n & 1) != 0 { fail logic_err("Wrong number of columns for an rtree table") }
+        r.n = n
+    }
+    r.node = full_name(db, "${v.name}_node")
+    r.rowid = full_name(db, "${v.name}_rowid")
+    r.parent = full_name(db, "${v.name}_parent")
+    let cell = 8 + r.n * 4
+    if create {
+        r.size = std.num.min(c.bts[c.dbs[v.db.to_u64()].bt].page_size - 64, 4 + cell * 51)
+        let extra: str = ""
+        for i in 0..r.aux { extra.push(",a$i") }
+        let _ = c.sql("CREATE TABLE ${r.rowid}(rowid INTEGER PRIMARY KEY,nodeno$extra)", [])?
+        let _ = c.sql("CREATE TABLE ${r.node}(nodeno INTEGER PRIMARY KEY,data)", [])?
+        let _ = c.sql("CREATE TABLE ${r.parent}(nodeno INTEGER PRIMARY KEY,parentnode)", [])?
+        let _ = c.sql("INSERT INTO ${r.node} VALUES(1,zeroblob(${r.size}))", [])?
+    } else {
+        let l = c.sql("SELECT length(data) FROM ${r.node} WHERE nodeno = 1", [])?
+        r.size = if l.len() > 0 { l[0][0].to_int().to_u64() } else { 0 }
+        if r.size < 512 - 64 { fail SqlErr { code: CORRUPT_VTAB, msg: "undersize RTree blobs in \"${v.name}_node\"" } }
+        r.est = 1048576
+        let st = try c.sql("SELECT stat FROM ${full_name(db, "sqlite_stat1")} WHERE tbl = ${quote_text("${v.name}_rowid")}", [])
+        if move st is .Ok(q) { if q.len() > 0 { r.est = std.num.max(q[0][0].to_int(), 100) } }
+    }
+    v.kind = .Rtree(move r)
+    decl
+}
+/// The name in the definition of a column.
+fn first_word(s: str) -> str {
+    let b: [u8] = s
+    let t = next_token(b, 0)
+    lossy(b[t.s.to_u64()..t.e.to_u64()])
+}
+
+// ---------------------------------------------------------------- nodes
+
+fn rt_corrupt() -> SqlErr { plain_err(CORRUPT_VTAB) }
+fn Rt.decode(r: Rt, b: Vec<u8>) -> Vec<RCell> fails { SqlErr } {
+    if b.len() != r.size { fail rt_corrupt() }
+    let n = be16(b, 2).to_u64()
+    let w = 8 + r.n * 4
+    if n * w + 4 > b.len() { fail rt_corrupt() }
+    let out: Vec<RCell> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = 4 + i * w
+        let id = ((be32(b, at).to_u64() << 32) | be32(b, at + 4).to_u64()).cast_signed()
+        let k = RCell { id }
+        for j in 0..r.n { let x = be32(b, at + 8 + j * 4); k.c.push(if r.ints { x.cast_signed().to_f64() } else { std.f32.from_bits(x).to_f64() }) }
+        out.push(move k)
+    }
+    out
+}
+fn Rt.encode(r: Rt, cells: Vec<RCell>, depth: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(r.size)
+    b.push((depth >> 8).to_u8()); b.push((depth & 255).to_u8())
+    b.push((cells.len() >> 8).to_u8()); b.push((cells.len() & 255).to_u8())
+    for k in cells {
+        push_be(mut b, k.id.cast_unsigned())
+        for x in k.c {
+            let w: u32 = if r.ints { x.to_i32().cast_unsigned() } else { x.to_f32().to_bits() }
+            b.push((w >> 24).to_u8()); b.push(((w >> 16) & 255).to_u8()); b.push(((w >> 8) & 255).to_u8()); b.push((w & 255).to_u8())
+        }
+    }
+    while b.len() < r.size { b.push(0) }
+    b
+}
+fn Rt.most(r: Rt) -> u64 { (r.size - 4) / (8 + r.n * 4) }
+fn Rt.least(r: Rt) -> u64 { r.most() / 3 }
+fn Conn.rt_blob(mut c: Conn, r: Rt, no: i64) -> Vec<u8> needs { Sys } fails { SqlErr } {
+    let l = c.sql("SELECT data FROM ${r.node} WHERE nodeno = ?1", [.Int(no)])?
+    if l.len() == 0 { fail rt_corrupt() }
+    if l[0][0] is .Blob(b) { if b.len() == r.size { return b.clone() } }
+    fail rt_corrupt()
+}
+/// The number of a node in the operation; it is read if it is not there.
+fn Conn.rt_node(mut c: Conn, r: Rt, mut op: RtOp, no: i64, parent: i64) -> u64 needs { Sys } fails { SqlErr } {
+    for i in 0..op.nodes.len() {
+        if op.nodes[i].no == no && !op.nodes[i].gone { if parent >= 0 && op.nodes[i].parent < 0 && i != 0 { op.nodes[i].parent = parent }; return i }
+    }
+    let b = c.rt_blob(r, no)?
+    if no == 1 { op.depth = be16(b, 0); if op.depth > 40 { fail rt_corrupt() } }
+    op.nodes.push(RNode { no, parent, cells: r.decode(b)? })
+    op.nodes.len() - 1
+}
+fn Conn.rt_begin(mut c: Conn, r: Rt) -> RtOp needs { Sys } fails { SqlErr } { let op = RtOp {}; let _ = c.rt_node(r, mut op, 1, -1)?; op }
+fn Conn.rt_flush(mut c: Conn, r: Rt, mut op: RtOp) needs { Sys } fails { SqlErr } {
+    for i in 0..op.nodes.len() {
+        if op.nodes[i].gone || !op.nodes[i].dirty { continue }
+        let b = r.encode(op.nodes[i].cells, if i == 0 { op.depth } else { 0 })
+        let _ = c.sql("UPDATE ${r.node} SET data = ?2 WHERE nodeno = ?1", [.Int(op.nodes[i].no), .Blob(move b)])?
+        op.nodes[i].dirty = false
+    }
+}
+fn Conn.rt_new_node(mut c: Conn, r: Rt, mut op: RtOp, parent: i64) -> u64 needs { Sys } fails { SqlErr } {
+    let _ = c.sql("INSERT INTO ${r.node} VALUES(?1, ?2)", [.Null, .Blob(r.encode([], 0))])?
+    op.nodes.push(RNode { no: c.nested_rowid, parent, dirty: true })
+    op.nodes.len() - 1
+}
+
+fn cell_area(k: RCell) -> f64 { let a: f64 = 1.0; let i: u64 = 0; while i < k.c.len() { a *= k.c[i + 1] - k.c[i]; i += 2 }; a }
+fn cell_margin(k: RCell) -> f64 { let a: f64 = 0.0; let i: u64 = 0; while i < k.c.len() { a += k.c[i + 1] - k.c[i]; i += 2 }; a }
+fn cell_join(mut a: RCell, b: RCell) { let i: u64 = 0; while i < a.c.len() { if b.c[i] < a.c[i] { a.c[i] = b.c[i] }; if b.c[i + 1] > a.c[i + 1] { a.c[i + 1] = b.c[i + 1] }; i += 2 } }
+fn cell_holds(a: RCell, b: RCell) -> bool { let i: u64 = 0; while i < a.c.len() { if b.c[i] < a.c[i] || b.c[i + 1] > a.c[i + 1] { return false }; i += 2 }; true }
+fn cell_overlap(a: RCell, b: RCell) -> f64 {
+    let o: f64 = 1.0
+    let i: u64 = 0
+    while i < a.c.len() {
+        let lo = std.num.max(a.c[i], b.c[i])
+        let hi = std.num.min(a.c[i + 1], b.c[i + 1])
+        if hi < lo { return 0.0 }
+        o *= hi - lo
+        i += 2
+    }
+    o
+}
+fn RtOp.index_in_parent(op: RtOp, n: u64) -> u64 fails { SqlErr } {
+    let p = op.nodes[n].parent
+    if p < 0 { fail rt_corrupt() }
+    for i in 0..op.nodes[p.to_u64()].cells.len() { if op.nodes[p.to_u64()].cells[i].id == op.nodes[n].no { return i } }
+    fail rt_corrupt()
+}
+
+// ---------------------------------------------------------------- changes
+
+/// The node of a height into which a cell goes best.
+fn Conn.rt_choose(mut c: Conn, r: Rt, mut op: RtOp, k: RCell, height: u32) -> u64 needs { Sys } fails { SqlErr } {
+    let n = c.rt_node(r, mut op, 1, -1)?
+    let d = height
+    while d < op.depth {
+        d += 1
+        let best: i64 = -1
+        let area: f64 = 0.0
+        for i in 0..op.nodes[n].cells.len() { if cell_holds(op.nodes[n].cells[i], k) { let a = cell_area(op.nodes[n].cells[i]); if best < 0 || a < area { best = i.to_i64(); area = a } } }
+        if best < 0 {
+            let growth: f64 = 0.0
+            for i in 0..op.nodes[n].cells.len() {
+                let u = op.nodes[n].cells[i].clone()
+                let a = cell_area(u)
+                cell_join(mut u, k)
+                let more = cell_area(u) - a
+                if i == 0 || more < growth || (more == growth && a < area) { growth = more; area = a; best = i.to_i64() }
+            }
+        }
+        if best < 0 { fail rt_corrupt() }
+        let id = op.nodes[n].cells[best.to_u64()].id
+        n = c.rt_node(r, mut op, id, n.to_i64())?
+    }
+    n
+}
+/// The boxes above a node have to hold a cell of it.
+fn rt_adjust(mut op: RtOp, n: u64, k: RCell) fails { SqlErr } {
+    let q = n
+    let turns: i32 = 0
+    while op.nodes[q].parent >= 0 {
+        turns += 1
+        if turns > 100 { fail rt_corrupt() }
+        let i = op.index_in_parent(q)?
+        let p = op.nodes[q].parent.to_u64()
+        if !cell_holds(op.nodes[p].cells[i], k) { let u = op.nodes[p].cells[i].clone(); cell_join(mut u, k); op.nodes[p].cells[i] = move u; op.nodes[p].dirty = true }
+        q = p
+    }
+}
+fn Conn.rt_map(mut c: Conn, r: Rt, mut op: RtOp, id: i64, n: u64, height: u32) needs { Sys } fails { SqlErr } {
+    let no = op.nodes[n].no
+    if height == 0 {
+        // the columns that are only stored stay
+        let _ = c.sql("INSERT INTO ${r.rowid}(rowid,nodeno) VALUES(?1,?2) ON CONFLICT(rowid) DO UPDATE SET nodeno = excluded.nodeno", [.Int(id), .Int(no)])?
+        return
+    }
+    for i in 0..op.nodes.len() { if op.nodes[i].no == id && !op.nodes[i].gone { op.nodes[i].parent = n.to_i64() } }
+    let _ = c.sql("INSERT OR REPLACE INTO ${r.parent} VALUES(?1,?2)", [.Int(id), .Int(no)])?
+}
+fn Conn.rt_insert(mut c: Conn, r: Rt, mut op: RtOp, n: u64, k: RCell, height: u32) needs { Sys } fails { SqlErr } {
+    if height > 0 { for i in 0..op.nodes.len() { if op.nodes[i].no == k.id && !op.nodes[i].gone { op.nodes[i].parent = n.to_i64() } } }
+    if op.nodes[n].cells.len() >= r.most() { c.rt_split(r, mut op, n, k, height)?; return }
+    op.nodes[n].cells.push(k.clone())
+    op.nodes[n].dirty = true
+    rt_adjust(mut op, n, k)?
+    c.rt_map(r, mut op, k.id, n, height)?
+}
+fn Conn.rt_split(mut c: Conn, r: Rt, mut op: RtOp, n: u64, k: RCell, height: u32) needs { Sys } fails { SqlErr } {
+    let all = std.mem.replace(mut op.nodes[n].cells, [])
+    all.push(k.clone())
+    op.nodes[n].dirty = true
+    let root = op.nodes[n].no == 1
+    let right: u64 = 0
+    let left = n
+    if root { right = c.rt_new_node(r, mut op, n.to_i64())?; left = c.rt_new_node(r, mut op, n.to_i64())?; op.depth += 1 }
+    else { right = c.rt_new_node(r, mut op, op.nodes[n].parent)? }
+    let (order, at) = rt_divide(all, r)
+    let lb = all[order[0]].clone()
+    let rb = all[order[at]].clone()
+    for i in 0..order.len() {
+        let x = all[order[i]].clone()
+        if i < at { cell_join(mut lb, x); op.nodes[left].cells.push(move x) } else { cell_join(mut rb, x); op.nodes[right].cells.push(move x) }
+    }
+    lb.id = op.nodes[left].no
+    rb.id = op.nodes[right].no
+    if root { c.rt_insert(r, mut op, n, lb, height + 1)? }
+    else {
+        let i = op.index_in_parent(left)?
+        let p = op.nodes[left].parent.to_u64()
+        op.nodes[p].cells[i] = lb.clone()
+        op.nodes[p].dirty = true
+        rt_adjust(mut op, p, lb)?
+    }
+    c.rt_insert(r, mut op, op.nodes[right].parent.to_u64(), rb, height + 1)?
+    let is_right = false
+    let ids = [x.id for x in op.nodes[right].cells]
+    for id in ids { c.rt_map(r, mut op, id, right, height)?; if id == k.id { is_right = true } }
+    if root { let more = [x.id for x in op.nodes[left].cells]; for id in more { c.rt_map(r, mut op, id, left, height)? } }
+    else if !is_right { c.rt_map(r, mut op, k.id, left, height)? }
+}
+/// The order of the cells and where to divide them: the dimension with the least margins, and there the least overlap.
+fn rt_divide(all: Vec<RCell>, r: Rt) -> (Vec<u64>, u64) {
+    let n = all.len()
+    let least = r.least()
+    let best: Vec<u64> = []
+    let best_at: u64 = 0
+    let best_margin: f64 = 0.0
+    for d in 0..r.n / 2 {
+        let l: Vec<u64> = [i for i in 0..n]
+        l = rt_sort(l, all, d * 2)
+        let margin: f64 = 0.0
+        let overlap: f64 = 0.0
+        let area: f64 = 0.0
+        let at: u64 = 0
+        // what is left of each place, and what is right of it
+        let from_right: Vec<RCell> = Vec.filled(n, RCell {})
+        let u = all[l[n - 1]].clone()
+        let i = n - 1
+        while i > 0 { cell_join(mut u, all[l[i]]); from_right[i] = u.clone(); i -= 1 }
+        let left = all[l[0]].clone()
+        for m in 1..n - least + 1 {
+            if m >= least {
+                margin += cell_margin(left) + cell_margin(from_right[m])
+                let o = cell_overlap(left, from_right[m])
+                let a = cell_area(left) + cell_area(from_right[m])
+                if m == least || o < overlap || (o == overlap && a < area) { at = m; overlap = o; area = a }
+            }
+            if m < n { cell_join(mut left, all[l[m]]) }
+        }
+        if d == 0 || margin < best_margin { best = move l; best_at = at; best_margin = margin }
+    }
+    (best, best_at)
+}
+/// Sorts by one dimension: of equals the later one comes first, as in SQLite.
+fn rt_sort(l: Vec<u64>, all: Vec<RCell>, d: u64) -> Vec<u64> {
+    if l.len() < 2 { return l.clone() }
+    let half = l.len() / 2
+    let a = rt_sort(l[0..half].to_vec(), all, d)
+    let b = rt_sort(l[half..l.len()].to_vec(), all, d)
+    let out: Vec<u64> = Vec.with_capacity(l.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let left = i < a.len() && (j == b.len() || all[a[i]].c[d] < all[b[j]].c[d] || (all[a[i]].c[d] == all[b[j]].c[d] && all[a[i]].c[d + 1] < all[b[j]].c[d + 1]))
+        if left { out.push(a[i]); i += 1 } else { out.push(b[j]); j += 1 }
+    }
+    out
+}
+/// The leaf of a row with all nodes above it; none if there is no such row.
+fn Conn.rt_leaf(mut c: Conn, r: Rt, mut op: RtOp, id: i64) -> Option<u64> needs { Sys } fails { SqlErr } {
+    let l = c.sql("SELECT nodeno FROM ${r.rowid} WHERE rowid = ?1", [.Int(id)])?
+    if l.len() == 0 { return .None }
+    let nos: Vec<i64> = [l[0][0].to_int()]
+    while nos[nos.len() - 1] != 1 {
+        if nos.len() > 50 { fail rt_corrupt() }
+        let q = c.sql("SELECT parentnode FROM ${r.parent} WHERE nodeno = ?1", [.Int(nos[nos.len() - 1])])?
+        if q.len() == 0 { fail rt_corrupt() }
+        nos.push(q[0][0].to_int())
+    }
+    let at: i64 = -1
+    nos.reverse()
+    for no in nos { at = c.rt_node(r, mut op, no, at)?.to_i64() }
+    .Some(at.to_u64())
+}
+fn Conn.rt_delete_cell(mut c: Conn, r: Rt, mut op: RtOp, n: u64, i: u64, height: u32) needs { Sys } fails { SqlErr } {
+    if i >= op.nodes[n].cells.len() { fail rt_corrupt() }
+    let _ = op.nodes[n].cells.remove(i) ?? RCell {}
+    op.nodes[n].dirty = true
+    if op.nodes[n].parent < 0 { return }
+    if op.nodes[n].cells.len() < r.least() { c.rt_remove_node(r, mut op, n, height)?; return }
+    let q = n
+    while op.nodes[q].parent >= 0 {
+        let u = op.nodes[q].cells[0].clone()
+        for j in 1..op.nodes[q].cells.len() { cell_join(mut u, op.nodes[q].cells[j]) }
+        u.id = op.nodes[q].no
+        let at = op.index_in_parent(q)?
+        let p = op.nodes[q].parent.to_u64()
+        op.nodes[p].cells[at] = move u
+        op.nodes[p].dirty = true
+        q = p
+    }
+}
+fn Conn.rt_remove_node(mut c: Conn, r: Rt, mut op: RtOp, n: u64, height: u32) needs { Sys } fails { SqlErr } {
+    let i = op.index_in_parent(n)?
+    let p = op.nodes[n].parent.to_u64()
+    op.nodes[n].parent = -1
+    c.rt_delete_cell(r, mut op, p, i, height + 1)?
+    let _ = c.sql("DELETE FROM ${r.node} WHERE nodeno = ?1", [.Int(op.nodes[n].no)])?
+    let _ = c.sql("DELETE FROM ${r.parent} WHERE nodeno = ?1", [.Int(op.nodes[n].no)])?
+    op.nodes[n].gone = true
+    op.removed.push((n, height))
+}
+fn Conn.rt_delete(mut c: Conn, r: Rt, mut op: RtOp, id: i64) needs { Sys } fails { SqlErr } {
+    let leaf = c.rt_leaf(r, mut op, id)?
+    if leaf is .Some(n) {
+        let at: i64 = -1
+        for i in 0..op.nodes[n].cells.len() { if op.nodes[n].cells[i].id == id { at = i.to_i64(); break } }
+        if at < 0 { fail rt_corrupt() }
+        c.rt_delete_cell(r, mut op, n, at.to_u64(), 0)?
+    }
+    let _ = c.sql("DELETE FROM ${r.rowid} WHERE rowid = ?1", [.Int(id)])?
+    // a root with one child: the child goes, and what it had is put in again
+    if op.depth > 0 && op.nodes[0].cells.len() == 1 {
+        let child = c.rt_node(r, mut op, op.nodes[0].cells[0].id, 0)?
+        op.nodes[child].parent = 0
+        c.rt_remove_node(r, mut op, child, op.depth - 1)?
+        op.depth -= 1
+        op.nodes[0].dirty = true
+    }
+    while op.removed.len() > 0 {
+        let (n, height) = op.removed.pop() ?? (0, 0)
+        let cells = std.mem.replace(mut op.nodes[n].cells, [])
+        for k in cells { let to = c.rt_choose(r, mut op, k, height)?; c.rt_insert(r, mut op, to, k, height)? }
+    }
+}
+
+/// The float next to one, in the direction away from zero or towards it.
+fn float_next(f: f64, away: bool) -> f64 {
+    let b = f.to_f32().to_bits()
+    if (b & 0x7FFFFFFF) == 0 { return if away { std.f32.from_bits(b | 1).to_f64() } else { f } }
+    if away && (b & 0x7FFFFFFF) >= 0x7F800000 { return f }
+    std.f32.from_bits(if away { b + 1 } else { b - 1 }).to_f64()
+}
+/// The largest float that is not above a number, and the least that is not below it.
+fn float_down(d: f64) -> f64 { let f = d.to_f32().to_f64(); if f > d { if f == 0.0 { std.f32.from_bits(0x80000001).to_f64() } else { float_next(f, f < 0.0) } } else { f } }
+fn float_up(d: f64) -> f64 { let f = d.to_f32().to_f64(); if f < d { if f == 0.0 { std.f32.from_bits(1).to_f64() } else { float_next(f, f > 0.0) } } else { f } }
+fn clamp_i32(v: i64) -> f64 { std.num.clamp(v, -2147483648, 2147483647).to_f64() }
+fn rt_unique(r: Rt) -> SqlErr { SqlErr { code: CONSTRAINT, msg: "UNIQUE constraint failed: ${r.name}.${r.cols[0]}" } }
+
+/// Writes one row: args are its old rowid, the new one, and all columns; the old one alone deletes it.
+/// The rowid of the row, or none if there is no row now.
+fn Conn.rt_update(mut c: Conn, r: Rt, args: Vec<Val>, conf: u8, kept: bool) -> Option<i64> needs { Sys } fails { SqlErr } {
+    let op = c.rt_begin(r)?
+    let k = RCell {}
+    let have = false
+    let still = false
+    if args.len() > 1 {
+        let id = args[2].clone()
+        if r.geo {
+            id = args[1].clone()
+            // a shape that stays where it is does not go through the tree again; SQLite cannot move it to another rowid
+            still = kept && !(args[0] is .Null) && args[0].to_int() == args[1].to_int()
+            if !still { if kept { fail logic_err(NO_POLYGON.clone()) }; if geo_box(args[2]) is .Some(b) { k.c = b.clone() } else { fail logic_err(NO_POLYGON.clone()) } }
+        } else {
+            let i: u64 = 0
+            while i < r.n {
+                let a = args[3 + i]
+                let b = args[4 + i]
+                if r.ints { k.c.push(clamp_i32(a.to_int())); k.c.push(clamp_i32(b.to_int())) } else { k.c.push(float_down(a.to_real())); k.c.push(float_up(b.to_real())) }
+                if k.c[i] > k.c[i + 1] { fail SqlErr { code: CONSTRAINT, msg: "rtree constraint failed: ${r.name}.(${r.cols[i + 1]}<=${r.cols[i + 2]})" } }
+                i += 2
+            }
+        }
+        if !(id is .Null) {
+            k.id = id.to_int()
+            have = true
+            if args[0] is .Null || args[0].to_int() != k.id {
+                let q = c.sql("SELECT nodeno FROM ${r.rowid} WHERE rowid = ?1", [.Int(k.id)])?
+                if q.len() > 0 { if conf == OE_REPLACE { c.rt_delete(r, mut op, k.id)? } else { fail rt_unique(r) } }
+            }
+        }
+    }
+    if !still && !(args[0] is .Null) { c.rt_delete(r, mut op, args[0].to_int())? }
+    if args.len() <= 1 { c.rt_flush(r, mut op)?; return .None }
+    if !still {
+    if !have { let _ = c.sql("INSERT INTO ${r.rowid}(rowid) VALUES(?1)", [.Null])?; k.id = c.nested_rowid }
+    let n = c.rt_choose(r, mut op, k, 0)?
+    c.rt_insert(r, mut op, n, k, 0)?
+    }
+    if r.aux > 0 {
+        let first = if r.geo { 2 } else { 3 + r.n }
+        let set: str = ""
+        let vals: Vec<Val> = [.Int(k.id)]
+        for i in 0..r.aux {
+            if i == 0 && r.geo && kept { vals.push(.Null); continue }
+            if set != "" { set.push(",") }
+            set.push("a$i = ?${i + 2}")
+            vals.push(if r.geo && i == 0 { geo_stored(args[2]) } else { args[first + i].clone() })
+        }
+        if set != "" { let _ = c.sql("UPDATE ${r.rowid} SET $set WHERE rowid = ?1", vals.view_of())? }
+    }
+    c.rt_flush(r, mut op)?
+    .Some(k.id)
+}
+
+// ---------------------------------------------------------------- reading
+
+fn best_rtree(r: Rt, mut q: VPick) {
+    let matched = false
+    for x in q.cons { if x.op == VC_MATCH { matched = true } }
+    for i in 0..q.cons.len() {
+        let x = q.cons[i]
+        if !matched && x.usable && x.col <= 0 && x.op == VC_EQ {
+            for j in 0..q.cons.len() { q.cons[j].arg = 0; q.cons[j].omit = false }
+            q.cons[i].arg = 1
+            q.cons[i].omit = true
+            q.num = 1
+            q.text = ""
+            q.cost = 30.0
+            q.rows = 1
+            q.unique = true
+            return
+        }
+        if !x.usable || !((x.col > 0 && x.col.to_u64() <= r.n) || x.op == VC_MATCH) { continue }
+        let (op, omit): (u8, bool) = match x.op { VC_EQ => ('A', false), VC_GT => ('E', false), VC_LE => ('B', true), VC_LT => ('C', false), VC_GE => ('D', true), VC_MATCH => ('F', true), _ => (0, false) }
+        if op == 0 { continue }
+        let t: Vec<u8> = std.bytes.of_str(q.text)
+        t.push(op)
+        t.push((x.col - 1 + 48).to_u8())
+        q.text = lossy(t.view_of())
+        q.cons[i].arg = (t.len() / 2).to_i32()
+        q.cons[i].omit = omit
+    }
+    q.num = 2
+    let n = r.est >> (q.text.len() / 2).to_i64()
+    q.cost = 6.0 * n.to_f64()
+    q.rows = n
+}
+fn Conn.rt_filter(mut c: Conn, r: Rt, mut t: VtCur, num: i32, text: str, args: Vec<Val>) needs { Sys } fails { SqlErr } {
+    t.rt = RtCur {}
+    t.eof = true
+    if num == 1 {
+        let v = args[0].clone()
+        apply_affinity(mut v, AFF_NUMERIC)
+        let id: i64 = 0
+        match v { .Int(i) => id = i, .Real(f) => { id = v.to_int(); if id.to_f64() != f { return } }, _ => return }
+        let op = RtOp {}
+        let q = c.sql("SELECT nodeno FROM ${r.rowid} WHERE rowid = ?1", [.Int(id)])?
+        if q.len() == 0 { return }
+        let n = c.rt_node(r, mut op, q[0][0].to_int(), -1)?
+        for k in op.nodes[n].cells { if k.id == id { t.rt.cell = k.clone(); t.rowid = id; t.eof = false; t.rt.one = true; return } }
+        fail rt_corrupt()
+    }
+    let z: [u8] = text
+    if !r.geo {
+        for i in 0..args.len() {
+            // no geometry functions can be registered from JavaScript
+            if z[i * 2] == 'F' { fail plain_err(1) }
+            let k = RCon { op: z[i * 2], col: (z[i * 2 + 1] - 48).to_u64() }
+            let v = args[i].clone()
+            apply_affinity(mut v, AFF_NUMERIC)
+            match v {
+                .Int(n) => { k.v = n.to_f64(); if n >= 281474976710656 || n <= -281474976710656 { if k.op == 'C' { k.op = 'B' }; if k.op == 'E' { k.op = 'D' } } },
+                .Real(f) => k.v = f,
+                .Null => k.op = '0',
+                _ => k.op = if k.op == 'B' || k.op == 'C' { '1' } else { '0' },
+            }
+            t.rt.cons.push(k)
+        }
+    } else if args.len() > 0 {
+        // the box of the polygon; the rest is left to geopoly_overlap() or geopoly_within()
+        let b = geo_box(args[0])
+        if b is .None { fail plain_err(1) }
+        if move b is .Some(x) {
+            let within = num == 3
+            t.rt.cons = [
+                RCon { op: if within { 'D' } else { 'B' }, col: 0, v: if within { x[0] } else { x[1] } }, RCon { op: if within { 'B' } else { 'D' }, col: 1, v: if within { x[1] } else { x[0] } },
+                RCon { op: if within { 'D' } else { 'B' }, col: 2, v: if within { x[2] } else { x[3] } }, RCon { op: if within { 'B' } else { 'D' }, col: 3, v: if within { x[3] } else { x[2] } },
+            ]
+        }
+    }
+    let b = c.rt_blob(r, 1)?
+    let depth = be16(b, 0)
+    if depth > 40 { fail rt_corrupt() }
+    t.rt.path = [RtLevel { cells: r.decode(b)?, height: depth }]
+    c.rt_next(r, mut t)?
+}
+fn Conn.rt_next(mut c: Conn, r: Rt, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    t.eof = true
+    t.rt.aux_ok = false
+    if t.rt.one { return }
+    while t.rt.path.len() > 0 {
+        let l = t.rt.path.len() - 1
+        let at = t.rt.path[l].at
+        if at >= t.rt.path[l].cells.len() { t.rt.path.truncate(l); continue }
+        t.rt.path[l].at += 1
+        let leaf = t.rt.path[l].height == 0
+        let ok = true
+        for k in t.rt.cons {
+            let x = t.rt.path[l].cells[at].c[k.col]
+            if leaf { ok = match k.op { 'A' => x == k.v, 'B' => x <= k.v, 'C' => x < k.v, 'D' => x >= k.v, 'E' => x > k.v, '1' => true, _ => false } }
+            else {
+                let lo = t.rt.path[l].cells[at].c[k.col & 0xFFFFFFFFFFFFFFFE]
+                let hi = t.rt.path[l].cells[at].c[k.col | 1]
+                ok = match k.op { 'A' => k.v >= lo && k.v <= hi, 'B' | 'C' => k.v >= lo, 'D' | 'E' => k.v <= hi, '1' => true, _ => false }
+            }
+            if !ok { break }
+        }
+        if !ok { continue }
+        if leaf { t.rt.cell = t.rt.path[l].cells[at].clone(); t.rowid = t.rt.cell.id; t.eof = false; return }
+        let h = t.rt.path[l].height - 1
+        let no = t.rt.path[l].cells[at].id
+        for q in t.rt.path { if q.height < h { fail rt_corrupt() } }
+        let b = c.rt_blob(r, no)?
+        t.rt.path.push(RtLevel { cells: r.decode(b)?, height: h })
+    }
+}
+fn Conn.rt_column(mut c: Conn, r: Rt, mut t: VtCur, col: i32) -> Val needs { Sys } fails { SqlErr } {
+    let k = col.to_u64()
+    let a = k
+    if !r.geo {
+        if k == 0 { return .Int(t.rowid) }
+        if k <= r.n { let x = t.rt.cell.c[k - 1]; return if r.ints { .Int(x.to_i64()) } else { .Real(x) } }
+        a = k - r.n - 1
+    }
+    if !t.rt.aux_ok {
+        let q = c.sql("SELECT * FROM ${r.rowid} WHERE rowid = ?1", [.Int(t.rowid)])?
+        t.rt.aux = if q.len() > 0 { q[0].clone() } else { [] }
+        t.rt.aux_ok = true
+    }
+    if a + 2 < t.rt.aux.len() { t.rt.aux[a + 2].clone() } else { .Null }
+}
+
+// ---------------------------------------------------------------- functions
+
+fn rt_print(f: f64) -> str { let o: Vec<u8> = []; let l: Vec<Val> = [.Null, .Real(f)]; format_sql(mut o, "%g", l.view_of(), 100) ?? (); lossy(o.view_of()) }
+/// rtreenode(dimensions, blob): the cells of a node as text.
+fn rt_node_text(dims: i64, b: Vec<u8>) -> Val {
+    let r = Rt { n: std.num.clamp(dims, 0, 5).to_u64() * 2, size: b.len() }
+    if dims < 1 || dims > 5 || b.len() < 4 { return .Null }
+    let cells = r.decode(b) ?? return .Null
+    if cells.len() == 0 { return .Null }
+    let s: str = ""
+    for i in 0..cells.len() { if i > 0 { s.push(" ") }; s.push("{${cells[i].id}"); for x in cells[i].c { s.push(" ${rt_print(x)}") }; s.push("}") }
+    text_val(s)
+}
+struct RtCheck { r: Rt, msg: str = "", n: u32 = 0, leaves: i64 = 0, inner: i64 = 0 }
+fn RtCheck.say(mut k: RtCheck, s: str) { if k.n < 100 { if k.n > 0 { k.msg.push("\n") }; k.msg.push(s) }; k.n += 1 }
+/// rtreecheck([database,] table): "ok", or what is wrong.
+fn Conn.rt_check(mut c: Conn, db: str, name: str) -> str needs { Sys } fails { SqlErr } {
+    let aux: i64 = 0
+    let q = c.sql("SELECT * FROM ${full_name(db, "${name}_rowid")} LIMIT 1", []) catch { e => { if e.code == 1 { let t = c.db(db); if t >= 0 && c.dbs[t.to_u64()].table(name) >= 0 { return "Schema corrupt or not an rtree" }; fail plain_err(1) }; fail e } }
+    let d = c.db(db).to_u64()
+    let at = c.dbs[d].table(name)
+    let shadow = c.dbs[d].table("${name}_rowid")
+    if at < 0 || shadow < 0 { return "Schema corrupt or not an rtree" }
+    aux = c.dbs[d].tabs[shadow.to_u64()].cols.len().to_i64() - 2
+    if c.dbs[d].tabs[at.to_u64()].kind != 'x' { return "Schema corrupt or not an rtree" }
+    c.connect(TabRef { db: d.to_u32(), no: at.to_u32() })?
+    let vt = c.dbs[d].tabs[at.to_u64()].vtab
+    let n = c.dbs[d].tabs[at.to_u64()].cols.len().to_i64() - 1 - aux
+    if n < 2 || (n & 1) != 0 { return "Schema corrupt or not an rtree" }
+    let len = c.sql("SELECT length(data) FROM ${full_name(db, "${name}_node")} WHERE nodeno = 1", [])?
+    let r = Rt { n: n.to_u64(), size: if len.len() > 0 { len[0][0].to_int().to_u64() } else { 0 }, node: full_name(db, "${name}_node"), rowid: full_name(db, "${name}_rowid"), parent: full_name(db, "${name}_parent"), name: name.clone() }
+    if vt > 0 { if c.vtabs[vt.to_u64() - 1].kind is .Rtree(x) { r.ints = x.ints } }
+    let k = RtCheck { r: move r }
+    c.rt_check_node(mut k, 0, .None, 1)?
+    let a = c.sql("SELECT count(*) FROM ${k.r.rowid}", [])?[0][0].to_int()
+    let b = c.sql("SELECT count(*) FROM ${k.r.parent}", [])?[0][0].to_int()
+    if a != k.leaves { k.say("Wrong number of entries in %_rowid table - expected ${k.leaves}, actual $a") }
+    if b != k.inner { k.say("Wrong number of entries in %_parent table - expected ${k.inner}, actual $b") }
+    if k.n == 0 { "ok" } else { k.msg }
+}
+fn Conn.rt_check_node(mut c: Conn, mut k: RtCheck, depth: i64, above: Option<RCell>, no: i64) needs { Sys } fails { SqlErr } {
+    let q = c.sql("SELECT data FROM ${k.r.node} WHERE nodeno = ?1", [.Int(no)])?
+    if q.len() == 0 { k.say("Node $no missing from database"); return }
+    let b = q[0][0].bytes()
+    if b.len() < 4 { k.say("Node $no is too small (${b.len()} bytes)"); return }
+    let d = depth
+    if no == 1 { d = be16(b, 0).to_i64(); if d > 40 { k.say("Rtree depth out of range ($d)"); return } }
+    let n = be16(b, 2).to_u64()
+    if 4 + n * (8 + k.r.n * 4) > b.len() { k.say("Node $no is too small for cell count of $n (${b.len()} bytes)"); return }
+    let r = Rt { n: k.r.n, ints: k.r.ints, size: b.len() }
+    let cells = r.decode(b)?
+    for i in 0..cells.len() {
+        let j: u64 = 0
+        while j < k.r.n {
+            if cells[i].c[j] > cells[i].c[j + 1] { k.say("Dimension ${j / 2} of cell $i on node $no is corrupt") }
+            if above is .Some(p) { if cells[i].c[j] < p.c[j] || cells[i].c[j + 1] > p.c[j + 1] { k.say("Dimension ${j / 2} of cell $i on node $no is corrupt relative to parent") } }
+            j += 2
+        }
+        let id = cells[i].id
+        let (table, col, what) = if d > 0 { (k.r.parent.clone(), "parentnode", "%_parent") } else { (k.r.rowid.clone(), "nodeno", "%_rowid") }
+        let m = c.sql("SELECT $col FROM $table WHERE ${if d > 0 { "nodeno" } else { "rowid" }} = ?1", [.Int(id)])?
+        if m.len() == 0 { k.say("Mapping ($id -> $no) missing from $what table") }
+        else if m[0][0].to_int() != no { k.say("Found ($id -> ${m[0][0].to_int()}) in $what table, expected ($id -> $no)") }
+        if d > 0 { c.rt_check_node(mut k, d - 1, .Some(cells[i].clone()), id)?; k.inner += 1 } else { k.leaves += 1 }
+    }
+}
+fn Rt.rename(mut r: Rt, db: str, to: str) {
+    r.name = to.clone()
+    r.node = full_name(db, "${to}_node")
+    r.rowid = full_name(db, "${to}_rowid")
+    r.parent = full_name(db, "${to}_parent")
+}

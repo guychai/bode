@@ -1,0 +1,496 @@
+/// Reading FTS3 and FTS4 tables: plans, cursors, and the functions snippet(), offsets(), matchinfo() and optimize(),
+/// after SQLite's fts3.c and fts3_snippet.c; the tables fts4aux, which shows the terms of an index, and
+/// fts3tokenize, which shows what a tokenizer does.
+namespace bode.sql
+
+const F3_ROWID: u8 = 1
+const F3_MATCH: u8 = 2
+struct Cur3 {
+    plan: u8 = 0
+    e: E3 = E3 {}
+    rows: Vec<Vec<Val>> = []
+    at: u64 = 0
+    /// All rows have been read.
+    end: bool = false
+    desc: bool = false
+    lo: i64 = 0
+    hi: i64 = 0
+    lang: i64 = 0
+    /// The row of the content, once it is asked for.
+    row: Option<Vec<Val>> = .None
+    totals: Option<Vec<i64>> = .None
+}
+
+fn best_fts3(f: F3, mut q: VPick) {
+    let n = f.cols.len().to_i32()
+    let one: i64 = -1
+    let (lang, ge, le): (i64, i64, i64) = (-1, -1, -1)
+    q.cost = 5000000.0
+    for i in 0..q.cons.len() {
+        let x = q.cons[i]
+        if !x.usable {
+            if x.op == VC_MATCH { q.num = 0; q.cost = 1.0e50; q.rows = 1i64 << 50; return }
+            continue
+        }
+        let id = x.col < 0 || x.col == n + 1
+        if one < 0 && x.op == VC_EQ && id { q.num = 1; q.cost = 1.0; one = i.to_i64() }
+        if x.op == VC_MATCH && x.col >= 0 && x.col <= n { q.num = 2 + x.col; q.cost = 2.0; one = i.to_i64() }
+        if x.op == VC_EQ && x.col == n + 2 { lang = i.to_i64() }
+        if id && (x.op == VC_GE || x.op == VC_GT) { ge = i.to_i64() }
+        if id && (x.op == VC_LE || x.op == VC_LT) { le = i.to_i64() }
+    }
+    q.unique = q.num == 1
+    let k: i32 = 0
+    if one >= 0 { k += 1; q.cons[one.to_u64()].arg = k; q.cons[one.to_u64()].omit = true }
+    if lang >= 0 { k += 1; q.cons[lang.to_u64()].arg = k; q.num |= 0x10000 }
+    if ge >= 0 { k += 1; q.cons[ge.to_u64()].arg = k; q.num |= 0x20000 }
+    if le >= 0 { k += 1; q.cons[le.to_u64()].arg = k; q.num |= 0x40000 }
+    if q.order.len() == 1 {
+        let (col, desc) = q.order[0]
+        if col < 0 || col == n + 1 { q.text = if desc { "DESC" } else { "ASC" }; q.sorted = true }
+    }
+}
+fn Conn.f3_filter(mut c: Conn, f: F3, mut t: VtCur, num: i32, text: str, args: Vec<Val>) needs { Sys } fails { SqlErr } {
+    t.f3 = Cur3 {}
+    let k: u64 = 0
+    let what = num & 0xFFFF
+    let one: Val = .Null
+    if what != 0 { one = args[k].clone(); k += 1 }
+    if (num & 0x10000) != 0 { t.f3.lang = args[k].to_int(); k += 1 }
+    t.f3.lo = std.i64.MIN
+    t.f3.hi = std.i64.MAX
+    if (num & 0x20000) != 0 { t.f3.lo = row_limit(.Some(args[k].clone()), std.i64.MIN); k += 1 }
+    if (num & 0x40000) != 0 { t.f3.hi = row_limit(.Some(args[k].clone()), std.i64.MAX) }
+    t.f3.desc = if text == "" { f.desc } else { text == "DESC" }
+    if what == 1 {
+        t.f3.plan = F3_ROWID
+        t.f3.rows = c.f3_row(f, one)?
+        t.f3.end = true
+        c.f3_shown(f, mut t)?
+        return
+    }
+    if what >= 2 {
+        t.f3.plan = F3_MATCH
+        if !(one is .Null) { let z = upto_nul(one); t.f3.e = fts3_parse(f, z.view_of(), (what - 2).to_i64())? }
+        t.f3.e.desc = t.f3.desc
+        c.f3_load(f, mut t.f3.e, t.f3.lang)?
+        t.next3()
+        return
+    }
+    let (r, end) = c.f3_scan(f, t.f3.desc, t.f3.lo, t.f3.hi, 16)?
+    t.f3.rows = move r
+    t.f3.end = end
+    c.f3_shown(f, mut t)?
+}
+fn VtCur.next3(mut t: VtCur) {
+    t.f3.row = .None
+    t.f3.e.advance()
+    t.rowid = t.f3.e.prev
+    t.eof = t.f3.e.end || (if t.f3.desc { t.rowid < t.f3.lo } else { t.rowid > t.f3.hi })
+}
+/// Shows the row at `at`, for which more rows may have to be read.
+fn Conn.f3_shown(mut c: Conn, f: F3, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    if t.f3.at >= t.f3.rows.len() && !t.f3.end {
+        if if t.f3.desc { t.rowid == std.i64.MIN } else { t.rowid == std.i64.MAX } { t.eof = true; return }
+        if t.f3.desc { t.f3.hi = t.rowid - 1 } else { t.f3.lo = t.rowid + 1 }
+        let (r, end) = c.f3_scan(f, t.f3.desc, t.f3.lo, t.f3.hi, 256)?
+        t.f3.rows = move r
+        t.f3.end = end
+        t.f3.at = 0
+    }
+    t.eof = t.f3.at >= t.f3.rows.len()
+    if !t.eof { t.rowid = t.f3.rows[t.f3.at][0].to_int(); t.f3.row = .Some(t.f3.rows[t.f3.at].clone()) }
+}
+fn Conn.f3_next(mut c: Conn, f: F3, mut t: VtCur) needs { Sys } fails { SqlErr } {
+    if t.f3.plan == F3_MATCH { t.next3(); return }
+    t.f3.at += 1
+    c.f3_shown(f, mut t)?
+}
+/// The id, the columns, and the language if it has one; nothing if a table of the user has lost the row.
+fn Conn.f3_seek(mut c: Conn, f: F3, mut t: VtCur) -> Vec<Val> needs { Sys } fails { SqlErr } {
+    if t.f3.row is .Some(r) { return r.clone() }
+    let l = c.f3_row(f, .Int(t.rowid))?
+    if l.len() == 0 && f.content is .None { t.eof = true; fail f3_corrupt() }
+    let r: Vec<Val> = if l.len() > 0 { l[0].clone() } else { [] }
+    t.f3.row = .Some(r.clone())
+    r
+}
+fn Conn.f3_column(mut c: Conn, f: F3, mut t: VtCur, col: i32) -> Val needs { Sys } fails { SqlErr } {
+    let n = f.cols.len().to_i32()
+    if col == n { return .Null }
+    if col == n + 1 { return .Int(t.rowid) }
+    let k = col
+    if col == n + 2 { if t.f3.plan == F3_MATCH { return .Int(t.f3.lang) }; if f.lang == "" { return .Int(0) }; k = n }
+    let r = c.f3_seek(f, mut t)?
+    if (k + 1).to_u64() < r.len() { r[(k + 1).to_u64()].clone() } else { .Null }
+}
+
+// ---------------------------------------------------------------- functions
+
+fn Conn.f3_aux(mut c: Conn, mut f: F3, mut t: VtCur, col: i32, what: F, name: str, args: Vec<Val>) -> Val needs { Sys } fails { SqlErr } {
+    if what == .Snippet && args.len() > 5 { fail logic_err("wrong number of arguments to function snippet()") }
+    if col != f.cols.len().to_i32() { fail logic_err("illegal first argument to $name") }
+    let found = t.f3.plan == F3_MATCH && t.f3.e.root >= 0
+    match what {
+        .Snippet => {
+            for i in 0..std.num.min(args.len(), 3) { if args[i] is .Null { fail plain_err(7) } }
+            let of = if args.len() > 3 { args[3].to_int() } else { -1 }
+            let n = if args.len() > 4 { args[4].to_int() } else { 15 }
+            if n == 0 { return text_val("") }
+            let r = c.f3_seek(f, mut t)?
+            if !found { return text_val("") }
+            let s = Snip { f_cols: f.cols.len().to_i64(), row: r, open: if args.len() > 0 { args[0].bytes() } else { bytes_of("<b>") }, close: if args.len() > 1 { args[1].bytes() } else { bytes_of("</b>") }, more: if args.len() > 2 { args[2].bytes() } else { bytes_of("<b>...</b>") } }
+            s.make(f, mut t.f3.e, of, std.num.max(std.num.min(n, 64), -64))
+        },
+        .Offsets => { let r = c.f3_seek(f, mut t)?; if !found { return text_val("") }; f3_offsets(f, mut t.f3.e, r)? },
+        .Matchinfo => {
+            let form: Vec<u8> = if args.len() > 0 { if args[0] is .Null { bytes_of("pcx") } else { upto_nul(args[0]) } } else { bytes_of("pcx") }
+            if !found { return .Blob([]) }
+            c.f3_info(f, mut t, form)?
+        },
+        .Optimize => {
+            let _ = c.sql("SAVEPOINT fts3", []) catch { e => fail plain_err(e.code) }
+            let r = try c.f3_optimize(mut f)
+            let done = r is .Ok(true)
+            if move r is .Err(e) { let _ = c.sql("ROLLBACK TO fts3", [])?; let _ = c.sql("RELEASE fts3", [])?; fail plain_err(e.code) }
+            let _ = c.sql("RELEASE fts3", []) catch { e => fail plain_err(e.code) }
+            text_val(if done { "Index optimized" } else { "Index already optimal" })
+        },
+        _ => fail logic_err("unable to use function $name in the requested context"),
+    }
+}
+fn bytes_of(s: str) -> Vec<u8> { let b: Vec<u8> = []; b.push_str(s); b }
+
+struct Piece { col: i64 = 0, pos: i64 = 0, covered: u64 = 0, marks: u64 = 0 }
+struct Snip { f_cols: i64, row: Vec<Val>, open: Vec<u8>, close: Vec<u8>, more: Vec<u8>, out: Vec<u8> = [], some: bool = false }
+fn Snip.make(mut s: Snip, f: F3, mut e: E3, only: i64, n: i64) -> Val {
+    if only >= s.f_cols { return text_val("") }
+    let l: Vec<Piece> = []
+    let size: i64 = -1
+    for k in 1..5i64 {
+        let covered: u64 = 0
+        let seen: u64 = 0
+        l = []
+        size = if n >= 0 { (n + k - 1) / k } else { -n }
+        for _ in 0..k {
+            let best: i64 = -1
+            let p = Piece {}
+            for col in 0..s.f_cols {
+                if only >= 0 && col != only { continue }
+                let (q, score) = best_piece(mut e, s.f_cols, col, size, covered, mut seen)
+                if score > best { p = q; best = score }
+            }
+            covered |= p.covered
+            l.push(p)
+        }
+        if seen == covered { break }
+    }
+    for i in 0..l.len() { s.piece(f, l[i], i == 0, i + 1 == l.len(), size) }
+    if s.some { .Text(s.out.clone()) } else { .Null }
+}
+/// The part of a column with `size` tokens that has the most phrases which are not in another part already.
+fn best_piece(mut e: E3, cols: i64, col: i64, size: i64, covered: u64, mut seen: u64) -> (Piece, i64) {
+    let l: Vec<Vec<i64>> = []
+    let words: Vec<i64> = []
+    for k in e.order.clone() { l.push(e.places_of(k, col, cols)); words.push(e.n[k.to_u64()].words.len().to_i64()) }
+    for i in 0..l.len() { if l[i].len() > 0 { seen |= 1u64 << (i % 64) } }
+    let head: Vec<u64> = Vec.filled(l.len(), 0)
+    let tail: Vec<u64> = Vec.filled(l.len(), 0)
+    let start: i64 = -1
+    let best = Piece { col }
+    let top: i64 = -1
+    loop {
+        if start < 0 && top < 0 { start = 0; for i in 0..l.len() { while head[i] < l[i].len() && l[i][head[i]] < size { head[i] += 1 } } }
+        else {
+            let end = std.i64.MAX
+            for i in 0..l.len() { if head[i] < l[i].len() && l[i][head[i]] < end { end = l[i][head[i]] } }
+            if end == std.i64.MAX { break }
+            start = end - size + 1
+            for i in 0..l.len() {
+                while head[i] < l[i].len() && l[i][head[i]] < end + 1 { head[i] += 1 }
+                while tail[i] < l[i].len() && l[i][tail[i]] < start { tail[i] += 1 }
+            }
+        }
+        let score: i64 = 0
+        let cover: u64 = 0
+        let marks: u64 = 0
+        for i in 0..l.len() {
+            let k = tail[i]
+            while k < l[i].len() && l[i][k] >= start && l[i][k] < start + size {
+                let bit = 1u64 << (i % 64)
+                score += if ((cover | covered) & bit) != 0 { 1 } else { 1000 }
+                cover |= bit
+                let at = 1u64 << (l[i][k] - start).to_u64()
+                for j in 0..std.num.min(words[i], size) { marks |= at >> j.to_u64() }
+                k += 1
+            }
+        }
+        if score > top { top = score; best.pos = start; best.marks = marks; best.covered = cover }
+    }
+    (best, top)
+}
+fn Snip.put(mut s: Snip, b: [u8]) { s.some = true; s.out.push_bytes(b) }
+fn Snip.piece(mut s: Snip, f: F3, p: Piece, first: bool, last: bool, size: i64) {
+    let k = (p.col + 1).to_u64()
+    if k >= s.row.len() || s.row[k] is .Null { return }
+    let z = s.row[k].bytes()
+    let t = f.tok.run(z.view_of())
+    let n = t.len().to_i64()
+    let pos = p.pos
+    let marks = p.marks
+    // moves the part so that the marked words are in its middle
+    if marks != 0 && pos < n {
+        let (left, right) = (0i64, 0i64)
+        while (marks & (1u64 << left.to_u64())) == 0 { left += 1 }
+        while (marks & (1u64 << (size - 1 - right).to_u64())) == 0 { right += 1 }
+        let want = (left - right) / 2
+        if want > 0 { let by = std.num.min(n - pos - size, want); if by > 0 { pos += by; marks >>= by.to_u64() } }
+    }
+    let end: u64 = 0
+    let shown = false
+    for i in std.num.max(p.pos, 0)..n {
+        let (a, b) = (t.from[i.to_u64()].to_u64(), t.to[i.to_u64()].to_u64())
+        if !shown { shown = true; if pos > 0 || !first { s.put(s.more.clone().view_of()) } else if a > 0 { s.put(z[0..a]) } }
+        if i < pos { continue }
+        if i >= pos + size { if last { s.put(s.more.clone().view_of()) }; return }
+        let mark = (marks & (1u64 << (i - pos).to_u64())) != 0
+        if i > pos { s.put(z[end..a]) }
+        if mark { s.put(s.open.clone().view_of()) }
+        s.put(z[a..b])
+        if mark { s.put(s.close.clone().view_of()) }
+        end = b
+    }
+    // the end of the text, with what comes behind its last word
+    let stop = end
+    while stop < z.len() && z[stop] != 0 { stop += 1 }
+    s.put(z[end..stop])
+}
+fn f3_offsets(f: F3, mut e: E3, row: Vec<Val>) -> Val fails { SqlErr } {
+    let o: Vec<u8> = []
+    e.read_all()
+    let cols = f.cols.len().to_i64()
+    for col in 0..cols {
+        // each word of each phrase, with how far it is before the last one
+        let l: Vec<(Vec<i64>, u64, i64)> = []
+        for k in e.order.clone() {
+            let p = e.places_of(k, col, cols)
+            let n = e.n[k.to_u64()].words.len()
+            for j in 0..n { l.push((p.clone(), 0, (n - j - 1).to_i64())) }
+        }
+        let i = (col + 1).to_u64()
+        if i >= row.len() || row[i] is .Null { continue }
+        let z = row[i].bytes()
+        let t = f.tok.run(z.view_of())
+        if t.len() == 0 { continue }
+        loop {
+            let best: i64 = -1
+            let min = std.i64.MAX
+            for j in 0..l.len() { let (p, at, off) = l[j].clone(); if at < p.len() && p[at] - off < min { min = p[at] - off; best = j.to_i64() } }
+            if best < 0 { break }
+            let b = best.to_u64()
+            l[b].1 += 1
+            if min < 0 || min >= t.len().to_i64() { if f.content is .None { fail f3_corrupt() }; break }
+            let m = min.to_u64()
+            for x in [col, best, t.from[m].to_i64(), (t.to[m] - t.from[m]).to_i64()] { if o.len() > 0 { o.push(' ') }; o.push_i64(x) }
+        }
+    }
+    if o.len() == 0 { .Null } else { .Text(move o) }
+}
+/// The sums of _stat: rows, and tokens of each column.
+fn Conn.f3_known_totals(mut c: Conn, f: F3, mut t: VtCur) -> Vec<i64> needs { Sys } fails { SqlErr } {
+    if t.f3.totals is .Some(l) { return l.clone() }
+    let l = c.f3_totals(f)?
+    if l.len() == 0 { fail f3_corrupt() }
+    if l[0] == 0 { fail f3_corrupt() }
+    t.f3.totals = .Some(l.clone())
+    l
+}
+fn Conn.f3_info(mut c: Conn, f: F3, mut t: VtCur, form: Vec<u8>) -> Val needs { Sys } fails { SqlErr } {
+    let cols = f.cols.len()
+    let n = cols.to_i64()
+    let order = t.f3.e.order.clone()
+    let o: Vec<i64> = []
+    for w in form {
+        let ok = w == 'p' || w == 'c' || (w == 'n' && f.four) || (w == 'a' && f.four) || (w == 'l' && f.docsize) || w == 's' || w == 'x' || w == 'y' || w == 'b'
+        if !ok { let b: Vec<u8> = [w]; fail logic_err("unrecognized matchinfo request: ${lossy(b.view_of())}") }
+    }
+    for w in form {
+        match w {
+            'p' => o.push(order.len().to_i64()),
+            'c' => o.push(n),
+            'n' => o.push(c.f3_known_totals(f, mut t)?[0]),
+            'a' => { let l = c.f3_known_totals(f, mut t)?; for i in 0..cols { if i + 1 >= l.len() { fail f3_corrupt() }; o.push(((l[i + 1] & 0xFFFFFFFF) + l[0] / 2) / l[0]) } },
+            'l' => {
+                let r = c.sql("SELECT size FROM ${f.t_docsize} WHERE docid=?1", [.Int(t.rowid)]) catch { e => fail plain_err(e.code) }
+                if r.len() == 0 { fail f3_corrupt() }
+                if !(r[0][0] is .Blob(_)) { fail f3_corrupt() }
+                let b = r[0][0].bytes()
+                let i: u64 = 0
+                for _ in 0..cols { let (v, j) = low_varint(b.view_of(), i); if j > b.len() { fail f3_corrupt() }; o.push((v & 0xFFFFFFFF).cast_signed()); i = j }
+            },
+            's' => {
+                let l: Vec<Vec<Vec<i64>>> = []
+                let off: i64 = 0
+                for k in order {
+                    off -= t.f3.e.n[k.to_u64()].words.len().to_i64()
+                    let x: Vec<Vec<i64>> = []
+                    for col in 0..n { let p = t.f3.e.places_of(k, col, n); for j in 0..p.len() { p[j] += off }; x.push(move p) }
+                    l.push(move x)
+                }
+                for col in 0..cols { o.push(longest(l, col)) }
+            },
+            'y' | 'b' => {
+                let words = (cols + 31) / 32
+                let from = o.len()
+                for _ in 0..order.len() * (if w == 'y' { cols } else { words }) { o.push(0) }
+                let mark: Vec<i32> = []
+                t.f3.e.here(t.f3.e.root, mut mark)
+                for x in mark {
+                    // a phrase behind a NOT has no number: it takes that of the first
+                    let i = order.index_of(x) ?? 0
+                    let k = x.to_u64()
+                    let was: i64 = -1
+                    let own = t.f3.e.n[k].col
+                    for x in t.f3.e.n[k].list.clone() {
+                        let col = x >> 32
+                        if own < n && own != col { continue }
+                        if col >= n { fail f3_corrupt() }
+                        let q = col.to_u64()
+                        // SQLite counts words of 32 columns from the second one
+                        if w == 'y' { o[from + i * cols + q] = if was == col { o[from + i * cols + q] + 1 } else { 1 }; was = col } else { let at = from + i * words + (q + 1) / 32; if at < o.len() { o[at] |= 1i64 << (q & 31).to_i64() } }
+                    }
+                }
+            },
+            _ => {
+                let from = o.len()
+                for i in 0..order.len() {
+                    let s = t.f3.e.stats_of(order[i], cols)?
+                    for q in 0..cols { o.push(0); o.push(s[q][0]); o.push(s[q][1]) }
+                }
+                let _ = t.f3.e.holds(t.f3.e.root)
+                for i in 0..order.len() { for q in 0..cols { o[from + (i * cols + q) * 3] = t.f3.e.places_of(order[i], q.to_i64(), n).len().to_i64() } }
+            },
+        }
+    }
+    let b: Vec<u8> = []
+    for x in o { for k in 0..4i64 { b.push(((x >> (k * 8)) & 255).to_u8()) } }
+    .Blob(b)
+}
+/// The phrases that the row has by way of nodes which have it too.
+fn E3.here(e: E3, k: i32, mut o: Vec<i32>) {
+    let i = k.to_u64()
+    if e.n[i].eof || e.n[i].id != e.prev { return }
+    if e.n[i].typ == Q3_PHRASE { o.push(k); return }
+    e.here(e.n[i].left, mut o)
+    e.here(e.n[i].right, mut o)
+}
+/// How many phrases follow each other at most in a column.
+fn longest(l: Vec<Vec<Vec<i64>>>, col: u64) -> i64 {
+    let at: Vec<u64> = Vec.filled(l.len(), 0)
+    let best: i64 = 0
+    loop {
+        let next: i64 = -1
+        let run: i64 = 0
+        for i in 0..l.len() {
+            if at[i] >= l[i][col].len() { run = 0; continue }
+            let x = l[i][col][at[i]]
+            if next < 0 { next = i.to_i64() } else if x < l[next.to_u64()][col][at[next.to_u64()]] { next = i.to_i64() }
+            run = if run == 0 { 1 } else if x == l[i - 1][col][at[i - 1]] { run + 1 } else { 1 }
+            if run > best { best = run }
+        }
+        if next < 0 { return best }
+        at[next.to_u64()] += 1
+    }
+}
+
+// ---------------------------------------------------------------- fts4aux
+
+/// Whose terms are shown.
+pub struct Aux3 { db: str, table: str }
+fn Conn.aux3_make(mut c: Conn, mut v: Vtab) -> str fails { SqlErr } {
+    let own = c.dbs[v.db.to_u64()].name.clone()
+    let n = v.args.len()
+    if n != 1 && !(n == 2 && own == "temp") { fail logic_err("invalid arguments to fts4aux constructor") }
+    v.kind = .Aux3(Aux3 { db: if n == 2 { dequote(v.args[0]) } else { own }, table: dequote(v.args[n - 1]) })
+    "CREATE TABLE x(term, col, documents, occurrences, languageid HIDDEN)"
+}
+fn best_aux3(mut q: VPick) {
+    if q.order.len() == 1 { if q.order[0] == (0, false) { q.sorted = true } }
+    let at: [i64; 4] = [-1; 4]
+    for i in 0..q.cons.len() {
+        let x = q.cons[i]
+        if !x.usable { continue }
+        if x.col == 0 { if x.op == VC_EQ { at[0] = i.to_i64() } else if x.op == VC_GT || x.op == VC_GE { at[1] = i.to_i64() } else if x.op == VC_LT || x.op == VC_LE { at[2] = i.to_i64() } }
+        if x.col == 4 && x.op == VC_EQ { at[3] = i.to_i64() }
+    }
+    let n: i32 = 0
+    if at[0] >= 0 { q.num = 1; n = 1; q.cons[at[0].to_u64()].arg = 1; q.cost = 5.0 }
+    else {
+        q.cost = 20000.0
+        for k in 1..3u64 { if at[k] >= 0 { q.num += (k * 2).to_i32(); n += 1; q.cons[at[k].to_u64()].arg = n; q.cost /= 2.0 } }
+    }
+    if at[3] >= 0 { n += 1; q.cons[at[3].to_u64()].arg = n; q.cost -= 1.0 }
+}
+fn Conn.aux3_filter(mut c: Conn, w: Aux3, mut t: VtCur, num: i32, args: Vec<Val>) needs { Sys } fails { SqlErr } {
+    let f = F3 { db: w.db.clone(), four: true }
+    f.rename(w.db.clone(), w.table.clone())
+    // how many indexes the table has decides which one a language has; as in SQLite that is taken to be one
+    let k: u64 = 0
+    let key: Vec<u8> = []
+    if (num & 3) != 0 { key = args[0].bytes(); k = 1 }
+    let stop: Option<Vec<u8>> = .None
+    if (num & 4) != 0 { if !(args[k] is .Null) { stop = .Some(args[k].bytes()) }; k += 1 }
+    let lang = if k < args.len() { std.num.max(args[k].to_int(), 0) } else { 0i64 }
+    let how = F3_NO_EMPTY | (if (num & 1) == 0 { F3_SCAN } else { 0u8 })
+    let segs = c.f3_segs(f, f.base(lang, 0), F3_EVERY)?
+    let m = c.f3_merged(f, lang, 0, segs, false, key, how)?
+    t.rows = []
+    t.at = 0
+    while c.f3_step(f, mut m, key, how, -1, false)? {
+        if stop is .Some(s) { if m.term.view_of().cmp(s.view_of()) == .Greater { break } }
+        let sum: Vec<[i64; 2]> = [[0i64; 2]]
+        for i in 0..m.docs.ids.len() {
+            sum[0][0] += 1
+            let was: i64 = -1
+            for p in places(m.docs.at(i)) {
+                let q = (p >> 32).to_u64()
+                if q > 100000 { fail f3_corrupt() }
+                while sum.len() < q + 2 { sum.push([0i64; 2]) }
+                if p >> 32 != was { was = p >> 32; sum[q + 1][0] += 1 }
+                sum[0][1] += 1
+                sum[q + 1][1] += 1
+            }
+        }
+        for i in 0..sum.len() { if sum[i][0] > 0 { t.rows.push([.Text(m.term.clone()), if i == 0 { text_val("*") } else { .Int(i.to_i64() - 1) }, .Int(sum[i][0]), .Int(sum[i][1]), .Int(lang)]) } }
+        if (num & 1) != 0 { break }
+    }
+    t.eof = t.rows.len() == 0
+    t.rowid = 1
+}
+
+// ---------------------------------------------------------------- fts3tokenize
+
+fn fts3tokenize_make(mut v: Vtab) -> str fails { SqlErr } {
+    let l: Vec<str> = []
+    for a in v.args { l.push(dequote(a)) }
+    let name = if l.len() == 0 { "simple" } else { l.remove(0) ?? "" }
+    let r = try fts3_tokenizer(name, l)
+    match move r {
+        .Ok(t) => v.kind = .Tok3(t),
+        .Err(e) => fail if e.msg == "unknown tokenizer" { logic_err("vtable constructor failed: ${v.name}") } else { e },
+    }
+    "CREATE TABLE x(input, token, start, end, position)"
+}
+fn best_tok3(mut q: VPick) {
+    for i in 0..q.cons.len() { if q.cons[i].usable && q.cons[i].col == 0 && q.cons[i].op == VC_EQ { q.num = 1; q.cons[i].arg = 1; q.cons[i].omit = true; q.cost = 1.0; return } }
+}
+fn tok3_filter(k: Tokenizer, mut t: VtCur, num: i32, args: Vec<Val>) fails { SqlErr } {
+    if num != 1 { fail plain_err(ERROR) }
+    t.rows = []
+    t.at = 0
+    let z = args[0].bytes()
+    let l = k.run(z.view_of())
+    for i in 0..l.len() { t.rows.push([.Text(z.clone()), .Text(l.get(i).to_vec()), .Int(l.from[i].to_i64()), .Int(l.to[i].to_i64()), .Int(i.to_i64())]) }
+    t.eof = t.rows.len() == 0
+    t.rowid = 1
+}

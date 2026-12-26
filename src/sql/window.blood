@@ -1,0 +1,606 @@
+/// Window functions, the way SQLite computes them. The query becomes one over a subquery, whose rows come
+/// sorted by PARTITION BY and ORDER BY and are kept in a temporary table while a frame may need them. Three
+/// cursors go through that table: `start` (rows leave the frame), `cur` (its result is due) and `end` (rows
+/// enter the frame).
+namespace bode.sql
+
+// what a step does
+const W_STEP: u8 = 1
+const W_INVERSE: u8 = 2
+const W_RETURN: u8 = 3
+
+/// Chains the window functions that can be computed together with the first one.
+fn Gen.collect_windows(mut g: Gen, sel: u32) {
+    let s = g.a.sels[sel.to_u64()]
+    if s.rewritten { return }
+    let all: Vec<u32> = []
+    // a term of ORDER BY that names a result column is computed by the subquery on its own, as in SQLite: rows
+    // that sort alike may then come in another order
+    for l in [s.cols, s.order] { for i in 0..g.a.len(l) { let it = g.a.item(l, i); if l == s.cols || it.pos == 0 { g.windows_in(it.e, mut all) } } }
+    let head: u32 = 0
+    for w in all {
+        if head != 0 && !g.same_window(head, w) { continue }
+        g.a.wins[w.to_u64()].next = head
+        head = w
+    }
+    g.a.sels[sel.to_u64()].win = head
+}
+fn Gen.windows_in(g: Gen, e: u32, mut out: Vec<u32>) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    if x.win != 0 { out.push(x.win); return }
+    g.windows_in(x.l, mut out)
+    g.windows_in(x.r, mut out)
+    for i in 0..g.a.len(x.list) { g.windows_in(g.a.item(x.list, i).e, mut out) }
+}
+fn Gen.same_window(g: Gen, a: u32, b: u32) -> bool {
+    let p = g.a.wins[a.to_u64()]
+    let q = g.a.wins[b.to_u64()]
+    if p.frame != q.frame || p.start != q.start || p.end != q.end || p.exclude != q.exclude { return false }
+    if g.a.differ(p.start_e, q.start_e, -1) != 0 || g.a.differ(p.end_e, q.end_e, -1) != 0 { return false }
+    if g.a.lists_differ(p.partition, q.partition, -1) || g.a.lists_differ(p.order, q.order, -1) { return false }
+    for i in 0..g.a.len(p.order) { if g.a.item(p.order, i).sort != g.a.item(q.order, i).sort { return false } }
+    true
+}
+
+/// The columns of the subquery while they are collected.
+struct Moved { list: Vec<Item> = [], cur: i32, tab: TabRef, src: Vec<i32> = [], own: Vec<u32> = [], nc: i32 = 0 }
+
+/// What `e` needs of the tables becomes a column of the subquery.
+fn Gen.move_in(mut g: Gen, e: u32, mut m: Moved, inner: bool) {
+    if e == 0 { return }
+    let id = e.to_u64()
+    let x = g.a.ex[id]
+    if x.win != 0 && m.own.contains(x.win) { return }
+    let take = match x.op {
+        .Col => !inner || m.src.contains(x.tab),
+        .AggFn => !inner || x.tab == m.nc,
+        .IfNullRow | .AggCol => !inner,
+        _ => x.win != 0 && !inner,
+    }
+    if take {
+        let at = m.list.len()
+        for i in 0..m.list.len() { if g.a.differ(m.list[i].e, e, -1) == 0 { at = i; break } }
+        if at == m.list.len() { let copy = g.a.copy_expr(e); m.list.push(Item { e: copy }) }
+        g.a.ex[id] = Expr { op: .Col, tab: m.cur, col: at.to_i32(), of: m.tab, at: x.at }
+        return
+    }
+    g.move_in(x.l, mut m, inner)
+    g.move_in(x.r, mut m, inner)
+    g.move_list(x.list, mut m, inner)
+    g.move_in(x.filter, mut m, inner)
+    g.move_list(x.order, mut m, inner)
+    if x.sel != 0 { g.move_select(x.sel, mut m) }
+}
+fn Gen.move_list(mut g: Gen, l: u32, mut m: Moved, inner: bool) { for i in 0..g.a.len(l) { g.move_in(g.a.item(l, i).e, mut m, inner) } }
+fn Gen.move_select(mut g: Gen, sel: u32, mut m: Moved) {
+    let s = sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        for l in [q.cols, q.group, q.order] { g.move_list(l, mut m, true) }
+        for e in [q.where_, q.having, q.limit, q.offset] { g.move_in(e, mut m, true) }
+        for i in 0..g.a.srcs[q.src.to_u64()].items.len() {
+            let it = g.a.srcs[q.src.to_u64()].items[i]
+            if it.sel != 0 { g.move_select(it.sel, mut m) }
+            g.move_list(it.args, mut m, true)
+            g.move_in(it.on, mut m, true)
+        }
+        s = q.prior
+    }
+}
+
+/// Makes the query one over a subquery that has all the windows need.
+fn Gen.rewrite_windows(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    if s.rewritten { return }
+    let head = s.win.to_u64()
+    let w = g.a.wins[head]
+    // the rows come sorted; the order of the query may be the same
+    let sort: Vec<Item> = []
+    for l in [w.partition, w.order] {
+        for i in 0..g.a.len(l) {
+            let it = g.a.item(l, i)
+            let e = g.a.copy_expr(it.e)
+            if const_int(g.a, strip_collate(g.a, e)) is .Some(_) { e = g.a.add(Expr { op: .Null }) }
+            sort.push(Item { e, sort: it.sort })
+        }
+    }
+    let n = g.a.len(s.order)
+    if n > 0 && n <= sort.len() {
+        let same = true
+        for i in 0..n { let o = g.a.item(s.order, i); if o.sort != sort[i].sort || g.a.differ(o.e, sort[i].e, -1) != 0 { same = false } }
+        if same { s.order = 0 }
+    }
+    let tab = g.add_eph(Table {})
+    let m = Moved { cur: g.cursor(), tab, nc: s.nc, src: [it.cur for it in g.a.srcs[s.src.to_u64()].items] }
+    for _ in 0..3u64 { let _ = g.cursor() }
+    let k = s.win
+    while k != 0 { m.own.push(k); k = g.a.wins[k.to_u64()].next }
+    g.move_list(s.cols, mut m, false)
+    g.move_list(s.order, mut m, false)
+    g.a.wins[head].n_buffer = m.list.len().to_u32()
+    for l in [w.partition, w.order] { for i in 0..g.a.len(l) { let e = g.a.copy_expr(g.a.item(l, i).e); m.list.push(Item { e }) } }
+    for id in m.own.clone() {
+        let q = g.a.wins[id.to_u64()]
+        let x = g.a.e(q.owner)
+        let (c, _) = g.function(g.a.text(x.s), g.a.len(x.list).to_i64())
+        if c is .Some(d) && (d.flags & FN_SUBTYPE) != 0 && d.host == 0 {
+            // JSON would no longer be known as such
+            g.move_list(x.list, mut m, false)
+            q.arg_col = m.list.len().to_u32()
+            q.by_expr = true
+        } else {
+            q.arg_col = m.list.len().to_u32()
+            for i in 0..g.a.len(x.list) { let e = g.a.copy_expr(g.a.item(x.list, i).e); m.list.push(Item { e }) }
+        }
+        if x.filter != 0 { let e = g.a.copy_expr(x.filter); m.list.push(Item { e }) }
+        q.acc = g.reg().cast_unsigned()
+        q.result = g.reg().cast_unsigned()
+        g.op(.Null, 0, q.acc.cast_signed(), 0)
+        g.a.wins[id.to_u64()] = q
+    }
+    if m.list.len() == 0 { let e = g.a.int(0); m.list.push(Item { e }) }
+    let cols = g.a.list_of(m.list)
+    let order = if sort.len() > 0 { g.a.list_of(sort) } else { 0 }
+    let sub = g.a.add_sel(Select { cols, src: s.src, where_: s.where_, group: s.group, having: s.having, order, aggregate: s.aggregate, resolved: true, expanded: true, made: true, order_req: true, nc: s.nc })
+    g.eph[tab.no.to_u64()] = g.table_of(sub, "", [])?
+    let src = g.a.add_src()
+    let cur = g.cursor()
+    let t2 = g.table_of(sub, "", [])?
+    let tr = g.add_eph(move t2)
+    g.a.srcs[src.to_u64()].items.push(SrcItem { sel: sub, cur, tab: tr, correlated: true })
+    s.src = src
+    s.where_ = 0
+    s.group = 0
+    s.having = 0
+    s.aggregate = false
+    s.rewritten = true
+    g.a.sels[sel.to_u64()] = s
+    g.a.wins[head].cur = m.cur
+    // from here on the functions are registers
+    for id in m.own { let q = g.a.wins[id.to_u64()]; g.a.wins[id.to_u64()].func = g.a.add(g.a.e(q.owner)); g.a.ex[q.owner.to_u64()] = Expr { op: .Reg, n: q.result.to_i64() } }
+}
+
+// ---------------------------------------------------------------- code
+
+@derive(Copy)
+struct WinFn { call: i32, f: F, host: bool, list: u32, filter: bool, n: i32, arg: i32, acc: i32, result: i32, app: i32, app_reg: i32, by_expr: bool }
+/// What the steps have in common. Cursors and, unless the frame counts ROWS, registers with the last peer value.
+struct WinGen {
+    w: Window
+    fns: Vec<WinFn> = []
+    cur: i32
+    cur_reg: i32 = 0
+    start_reg: i32 = 0
+    end_reg: i32 = 0
+    ret: i32
+    sub: i32
+    arg: i32 = 0
+    /// Register with the rowid of the row that was put in last, while there is one.
+    row: i32 = 0
+    /// The step after which rows are not needed any more.
+    del: u8 = 0
+    peers: i32 = 0
+    key: i32 = 0
+    /// EXCLUDE: the first and last row of the frame, and the cursor for it.
+    from: i32 = 0
+    to: i32 = 0
+    all: i32 = 0
+    one: i32 = 0
+}
+fn WinGen.start(p: WinGen) -> i32 { p.cur + 2 }
+fn WinGen.end(p: WinGen) -> i32 { p.cur + 3 }
+
+/// Codes the loop over the subquery and what comes after it. The routine `sub` is called for each result row.
+fn Gen.window_loop(mut g: Gen, sel: u32, ret: i32, sub: i32) needs { Sys } fails { SqlErr } {
+    let s = g.a.sels[sel.to_u64()]
+    let w = g.a.wins[s.win.to_u64()]
+    let src = g.a.srcs[s.src.to_u64()].items[0]
+    let n_in = g.n_cols(src.tab).to_i32()
+    let n_part = g.a.len(w.partition).to_i32()
+    let p = WinGen { w, cur: w.cur, ret, sub, peers: g.a.len(w.order).to_i32() }
+    g.op(.OpenEphemeral, p.cur, n_in, 0)
+    for i in 1..4i32 { g.op(.OpenDup, p.cur + i, p.cur, 0) }
+    let part_reg: i32 = 0
+    if n_part > 0 { part_reg = g.regs(n_part); g.op(.Null, 0, part_reg, part_reg + n_part - 1) }
+    p.one = g.reg()
+    g.op(.Integer, 1, p.one, 0)
+    if w.exclude != 0 {
+        p.from = g.reg()
+        p.to = g.reg()
+        p.all = g.cursor()
+        g.op(.Integer, 1, p.from, 0)
+        g.op(.Integer, 0, p.to, 0)
+        g.op(.OpenDup, p.all, p.cur, 0)
+    }
+    let id = s.win
+    while id != 0 {
+        let q = g.a.wins[id.to_u64()]
+        let x = g.a.e(q.func)
+        let n = g.a.len(x.list).to_i32()
+        let (c, _) = g.function(g.a.text(x.s), n.to_i64())
+        let k = c ?? Call {}
+        let coll: i32 = -1
+        for i in 0..n.to_u64() { if coll < 0 { coll = g.coll(g.a.item(x.list, i).e) } }
+        k.coll = if coll < 0 { 0 } else { coll.to_u8() }
+        k.enc = g.enc()
+        let f = WinFn { call: 0, f: k.f, host: k.host != 0, list: x.list, filter: x.filter != 0, n, arg: q.arg_col.to_i32(), acc: q.acc.cast_signed(), result: q.result.cast_signed(), app: 0, app_reg: 0, by_expr: q.by_expr }
+        g.p.calls.push(move k)
+        f.call = (g.p.calls.len() - 1).to_i32()
+        if !f.host && w.exclude == 0 {
+            if f.f == .NthValue || f.f == .FirstValue { f.app_reg = g.regs(2) }
+            if f.f == .NthValue || f.f == .FirstValue || f.f == .Lead || f.f == .Lag { f.app = g.cursor(); g.op(.OpenDup, f.app, p.cur, 0) }
+        }
+        p.fns.push(f)
+        id = q.next
+    }
+    let info = g.sort_key(w.order, 0)
+    p.key = g.key(move info)
+    let has_start = w.start == WB_PRECEDING || w.start == WB_FOLLOWING
+    let has_end = w.end == WB_PRECEDING || w.end == WB_FOLLOWING
+    let keep = w.exclude != 0
+    for f in p.fns { if f.app != 0 { keep = true } }
+    // when rows can go
+    if w.start == WB_FOLLOWING { if w.frame != WF_RANGE && g.positive(w.start_e) { p.del = W_RETURN } }
+    else if w.start == WB_UNBOUNDED_PRECEDING {
+        if !keep { if w.end == WB_PRECEDING { if w.frame != WF_RANGE && g.positive(w.end_e) { p.del = W_STEP } } else { p.del = W_RETURN } }
+    } else { p.del = W_INVERSE }
+
+    let loop_ = g.where_begin(s.src, 0, 0, s.cols, 0, 0)?
+    let wend = g.label()
+    let new = g.regs(n_in)
+    let rec = g.reg()
+    p.row = g.reg()
+    let rstart: i32 = if has_start { g.reg() } else { 0 }
+    let rend: i32 = if has_end { g.reg() } else { 0 }
+    let new_peer: i32 = 0
+    let peer: i32 = 0
+    if w.frame != WF_ROWS {
+        new_peer = new + w.n_buffer.to_i32() + n_part
+        peer = g.regs(p.peers)
+        p.start_reg = g.regs(p.peers)
+        p.cur_reg = g.regs(p.peers)
+        p.end_reg = g.regs(p.peers)
+    }
+    g.op(.Copy, src.result_reg.cast_signed(), new, n_in - 1)
+    g.op(.MakeRecord, new, n_in, rec)
+    // a new partition: first the end of the one before
+    let flush: i32 = 0
+    let flush_ret: i32 = 0
+    if n_part > 0 {
+        let new_part = new + w.n_buffer.to_i32()
+        let k = g.sort_key(w.partition, 0)
+        for i in 0..k.order.len() { k.order[i] = 0 }
+        let kk = g.key(move k)
+        flush_ret = g.reg()
+        let at = g.op4(.Compare, new_part, part_reg, n_part, kk)
+        g.op(.Jump, at + 2, at + 4, at + 2)
+        flush = g.op(.Gosub, flush_ret, 0, 0)
+        g.op(.Copy, new_part, part_reg, n_part - 1)
+    }
+    g.op(.NewRowid, p.cur + 1, p.row, 0)
+    g.op(.Insert, p.cur + 1, rec, p.row)
+    let not_first = g.op(.Ne, p.one, 0, p.row)
+    // the first row of a partition
+    let n_arg: i32 = 1
+    for f in p.fns {
+        g.op5(.AggFinal, f.acc, f.n, 0, f.call, 1)
+        if f.n > n_arg { n_arg = f.n }
+        if f.app_reg != 0 { g.op(.Integer, 0, f.app_reg, 0); g.op(.Integer, 0, f.app_reg + 1, 0) }
+    }
+    p.arg = g.regs(n_arg)
+    let num: u64 = if w.frame == WF_RANGE { 3 } else { 0 }
+    if has_start { g.expr(w.start_e, rstart)?; g.check_bound(rstart, num) }
+    if has_end { g.expr(w.end_e, rend)?; g.check_bound(rend, num + 1) }
+    if w.frame != WF_RANGE && w.start == w.end && has_start {
+        // a frame that ends before it begins
+        let ok = g.op(if w.start == WB_FOLLOWING { .Ge } else { .Le }, rstart, 0, rend)
+        g.window_final(p, false)
+        g.op(.Rewind, p.cur, 0, 0)
+        g.window_row(p)?
+        g.op(.ResetSorter, p.cur, 0, 0)
+        g.goto(wend)
+        g.jump_here(ok)
+    }
+    if w.start == WB_FOLLOWING && w.frame != WF_RANGE && has_end { g.op(.Subtract, rstart, rend, rstart) }
+    if w.start != WB_UNBOUNDED_PRECEDING { g.op(.Rewind, p.start(), 0, 0) }
+    g.op(.Rewind, p.cur, 0, 0)
+    g.op(.Rewind, p.end(), 0, 0)
+    if peer != 0 && p.peers > 0 { for r in [peer, p.start_reg, p.cur_reg, p.end_reg] { g.op(.Copy, new_peer, r, p.peers - 1) } }
+    g.goto(wend)
+    // the rows after it
+    g.jump_here(not_first)
+    if w.frame != WF_ROWS { g.if_new_peer(p, new_peer, peer, wend) }
+    if w.start == WB_FOLLOWING {
+        g.window_op(p, W_STEP, 0, false)?
+        if w.end != WB_UNBOUNDED_FOLLOWING {
+            if w.frame == WF_RANGE {
+                let over = g.label()
+                let again = g.here()
+                g.range_test(p, .Ge, p.cur, rend, p.end(), over)?
+                g.window_op(p, W_INVERSE, rstart, false)?
+                g.window_op(p, W_RETURN, 0, false)?
+                g.goto(again)
+                g.at(over)
+            } else {
+                g.window_op(p, W_RETURN, rend, false)?
+                g.window_op(p, W_INVERSE, rstart, false)?
+            }
+        }
+    } else if w.end == WB_PRECEDING {
+        let both = w.start == WB_PRECEDING && w.frame == WF_RANGE
+        g.window_op(p, W_STEP, rend, false)?
+        if both { g.window_op(p, W_INVERSE, rstart, false)? }
+        g.window_op(p, W_RETURN, 0, false)?
+        if !both { g.window_op(p, W_INVERSE, rstart, false)? }
+    } else {
+        g.window_op(p, W_STEP, 0, false)?
+        if w.end != WB_UNBOUNDED_FOLLOWING {
+            if w.frame == WF_RANGE {
+                let again = g.here()
+                let over = g.label()
+                if has_end { g.range_test(p, .Ge, p.cur, rend, p.end(), over)? }
+                g.window_op(p, W_RETURN, 0, false)?
+                g.window_op(p, W_INVERSE, rstart, false)?
+                if has_end { g.goto(again) }
+                g.at(over)
+            } else {
+                let a: i32 = -1
+                if has_end { a = g.op(.IfPos, rend, 0, 1) }
+                g.window_op(p, W_RETURN, 0, false)?
+                g.window_op(p, W_INVERSE, rstart, false)?
+                if a >= 0 { g.jump_here(a) }
+            }
+        }
+    }
+    g.at(wend)
+    g.where_end(mut loop_)?
+    // all rows of the partition are there
+    let back: i32 = 0
+    if n_part > 0 { back = g.op(.Integer, 0, flush_ret, 0); g.jump_here(flush) }
+    p.row = 0
+    let empty = g.op(.Rewind, p.cur + 1, 0, 0)
+    if w.end == WB_PRECEDING {
+        let both = w.start == WB_PRECEDING && w.frame == WF_RANGE
+        g.window_op(p, W_STEP, rend, false)?
+        if both { g.window_op(p, W_INVERSE, rstart, false)? }
+        g.window_op(p, W_RETURN, 0, false)?
+    } else if w.start == WB_FOLLOWING {
+        g.window_op(p, W_STEP, 0, false)?
+        let again = g.here()
+        let b1: i32 = 0
+        let b2: i32 = 0
+        if w.frame == WF_RANGE { b2 = g.window_op(p, W_INVERSE, rstart, true)?; b1 = g.window_op(p, W_RETURN, 0, true)? }
+        else if w.end == WB_UNBOUNDED_FOLLOWING { b1 = g.window_op(p, W_RETURN, rstart, true)?; b2 = g.window_op(p, W_INVERSE, 0, true)? }
+        else { b1 = g.window_op(p, W_RETURN, rend, true)?; b2 = g.window_op(p, W_INVERSE, rstart, true)? }
+        g.goto(again)
+        g.jump_here(b2)
+        again = g.here()
+        let b3 = g.window_op(p, W_RETURN, 0, true)?
+        g.goto(again)
+        g.jump_here(b1)
+        g.jump_here(b3)
+    } else {
+        g.window_op(p, W_STEP, 0, false)?
+        let again = g.here()
+        let b = g.window_op(p, W_RETURN, 0, true)?
+        g.window_op(p, W_INVERSE, rstart, false)?
+        g.goto(again)
+        g.jump_here(b)
+    }
+    g.jump_here(empty)
+    g.op(.ResetSorter, p.cur, 0, 0)
+    if n_part > 0 {
+        if p.from != 0 { g.op(.Integer, 1, p.from, 0); g.op(.Integer, 0, p.to, 0) }
+        g.code[back.to_u64()].p1 = g.here()
+        g.op(.Return, flush_ret, 0, 0)
+        ()
+    }
+}
+fn Gen.positive(g: Gen, e: u32) -> bool { if const_int(g.a, e) is .Some(n) { n > 0 } else { false } }
+
+const BOUND_ERR: [str; 5] = [
+    "frame starting offset must be a non-negative integer", "frame ending offset must be a non-negative integer",
+    "second argument to nth_value must be a positive integer",
+    "frame starting offset must be a non-negative number", "frame ending offset must be a non-negative number",
+]
+fn Gen.check_bound(mut g: Gen, r: i32, kind: u64) {
+    let zero = g.reg()
+    g.op(.Integer, 0, zero, 0)
+    let h = g.here()
+    if kind >= 3 {
+        let s = g.reg()
+        g.load_text("", s)
+        g.op5(.Ge, s, h + 3, r, 0, AFF_NUMERIC.to_u16() | CF_JUMP_NULL)
+    } else { g.op(.MustBeInt, r, h + 2, 0) }
+    let at = g.here()
+    g.op5(if kind == 2 { .Gt } else { .Ge }, zero, at + 2, r, 0, AFF_NUMERIC.to_u16())
+    g.halt(ERROR, OE_ABORT, BOUND_ERR[kind])
+}
+/// ORDER BY values of the row under a cursor.
+fn Gen.peer_values(mut g: Gen, p: WinGen, cur: i32, reg: i32) {
+    let c = p.w.n_buffer.to_i32() + g.a.len(p.w.partition).to_i32()
+    for i in 0..p.peers { g.op(.Column, cur, c + i, reg + i) }
+}
+/// Jumps if the row has the same ORDER BY values as the one before, which are kept in `old`.
+fn Gen.if_new_peer(mut g: Gen, p: WinGen, new: i32, old: i32, same: i32) {
+    if p.peers == 0 { g.goto(same); return }
+    let a = g.op4(.Compare, old, new, p.peers, p.key)
+    g.op(.Jump, a + 2, same, a + 2)
+    g.op(.Copy, new, old, p.peers - 1)
+    ()
+}
+/// Jumps to `to` if [the peer value of `a`] + offset  op  [that of `b`].
+fn Gen.range_test(mut g: Gen, p: WinGen, op0: Op, a: i32, offset: i32, b: i32, to: i32) needs { Sys } fails { SqlErr } {
+    let r1 = g.reg()
+    let r2 = g.reg()
+    let text = g.reg()
+    let done = g.label()
+    g.peer_values(p, a, r1)
+    g.peer_values(p, b, r2)
+    let it = g.a.item(p.w.order, 0)
+    let op = op0
+    let desc = (it.sort & 1) != 0
+    if desc { op = match op0 { .Ge => .Le, .Gt => .Lt, _ => .Ge } }
+    if (it.sort & 2) != 0 {
+        // NULLs count as larger than all else
+        let x = g.op(.NotNull, r1, 0, 0)
+        match op { .Ge => { g.goto(to); () }, .Gt => { g.op(.NotNull, r2, to, 0); () }, .Le => { g.op(.IsNull, r2, to, 0); () }, _ => () }
+        g.goto(done)
+        g.jump_here(x)
+        g.op(.IsNull, r2, if op == .Gt || op == .Ge { done } else { to }, 0)
+    }
+    // the offset counts for numbers only
+    g.load_text("", text)
+    let not_num = g.op(.Ge, text, 0, r1)
+    let c = g.coll(it.e)
+    let coll = if c < 0 { 0 } else { c }
+    if (op == .Ge && !desc) || (op == .Le && desc) { g.op(op, r2, to, r1) }
+    g.op(if desc { .Subtract } else { .Add }, offset, r1, r1)
+    g.jump_here(not_num)
+    g.op5(op, r2, to, r1, coll, CF_NULL_EQ)
+    g.at(done)
+}
+
+/// One row enters or leaves the frame.
+fn Gen.window_step(mut g: Gen, p: WinGen, cur: i32, undo: bool) needs { Sys } fails { SqlErr } {
+    for f in p.fns {
+        if f.app != 0 && f.app_reg == 0 { continue }
+        if !f.host && (f.f == .Lead || f.f == .Lag) { continue }
+        let reg = p.arg
+        let n = if f.by_expr { 0 } else { f.n }
+        for i in 0..n { g.op(.Column, cur, f.arg + i, reg + i) }
+        let skip: i32 = -1
+        if f.filter { let t = g.reg(); g.op(.Column, cur, f.arg + n, t); skip = g.op(.IfNot, t, 0, 1) }
+        if f.app_reg != 0 { g.op(.AddImm, f.app_reg + (if undo { 0 } else { 1 }), 1, 0) }
+        else {
+            if f.by_expr {
+                let from = g.code.len()
+                let hoist = g.hoist
+                g.hoist = false
+                g.exprs(f.list, reg, false)?
+                g.hoist = hoist
+                for i in from..g.code.len() { if g.code[i].op == .Column && g.code[i].p1 == p.cur { g.code[i].p1 = cur } }
+            }
+            // p1 -1: rows can leave again
+            g.op5(if undo { .AggInverse } else { .AggStep }, if p.w.start != WB_UNBOUNDED_PRECEDING && p.from == 0 { -1 } else { 0 }, reg, f.acc, f.call, f.n.to_u16())
+        }
+        if skip >= 0 { g.jump_here(skip) }
+    }
+}
+/// Computes the results; with `end` the states are done with.
+fn Gen.window_final(mut g: Gen, p: WinGen, end: bool) {
+    for f in p.fns {
+        if f.app != 0 { continue }
+        if end { g.op4(.AggFinal, f.acc, f.n, 0, f.call); g.op(.Copy, f.acc, f.result, 0); g.op(.Null, 0, f.acc, 0) }
+        else { g.op4(.AggValue, f.acc, f.n, f.result, f.call) }
+    }
+}
+/// EXCLUDE: goes through all of the frame for each row.
+fn Gen.window_scan(mut g: Gen, p: WinGen) needs { Sys } fails { SqlErr } {
+    let next = g.label()
+    let brk = g.label()
+    let at = g.reg()
+    let row = g.reg()
+    let peer = g.regs(p.peers)
+    let mine = g.regs(p.peers)
+    g.op(.Rowid, p.cur, at, 0)
+    g.peer_values(p, p.cur, mine)
+    for f in p.fns { g.op(.Null, 0, f.acc, 0) }
+    g.op4(.SeekGE, p.all, brk, p.from, 1)
+    let top = g.here()
+    g.op(.Rowid, p.all, row, 0)
+    g.op5(.Gt, p.to, brk, row, 0, CF_NULL_EQ)
+    if p.w.exclude == WX_CURRENT { g.op5(.Eq, at, next, row, 0, CF_NULL_EQ) }
+    else {
+        let eq: i32 = -1
+        if p.w.exclude == WX_TIES { eq = g.op5(.Eq, at, 0, row, 0, CF_NULL_EQ) }
+        if p.peers > 0 {
+            g.peer_values(p, p.all, peer)
+            let a = g.op4(.Compare, peer, mine, p.peers, p.key)
+            g.op(.Jump, a + 2, next, a + 2)
+        } else { g.goto(next) }
+        if eq >= 0 { g.jump_here(eq) }
+    }
+    g.window_step(p, p.all, false)?
+    g.at(next)
+    g.op(.Next, p.all, top, 0)
+    g.at(brk)
+    g.window_final(p, true)
+}
+/// The results of the row at `cur` are complete: hands it over.
+fn Gen.window_row(mut g: Gen, p: WinGen) needs { Sys } fails { SqlErr } {
+    if p.from != 0 { g.window_scan(p)? }
+    for f in p.fns {
+        if f.app == 0 { continue }
+        let over = g.label()
+        let t = g.reg()
+        if f.f == .NthValue || f.f == .FirstValue {
+            g.op(.Null, 0, f.result, 0)
+            if f.f == .NthValue { g.op(.Column, p.cur, f.arg + 1, t); g.check_bound(t, 2) } else { g.op(.Integer, 1, t, 0) }
+            g.op(.Add, t, f.app_reg, t)
+            g.op(.Gt, f.app_reg + 1, over, t)
+            g.op(.SeekRowid, f.app, over, t)
+        } else {
+            if f.n < 3 { g.op(.Null, 0, f.result, 0) } else { g.op(.Column, p.cur, f.arg + 2, f.result) }
+            g.op(.Rowid, p.cur, t, 0)
+            if f.n < 2 { g.op(.AddImm, t, if f.f == .Lead { 1 } else { -1 }, 0) }
+            else { let t2 = g.reg(); g.op(.Column, p.cur, f.arg + 1, t2); g.op(if f.f == .Lead { .Add } else { .Subtract }, t2, t, t) }
+            g.op(.SeekRowid, f.app, over, t)
+        }
+        g.op(.Column, f.app, f.arg, f.result)
+        g.at(over)
+    }
+    g.op(.Gosub, p.ret, p.sub, 0)
+    ()
+}
+/// Moves one of the cursors on by a row, or by a group of peers. `count`: a register with the number of rows
+/// that it has to stay behind. With `at_end`, gives the address of a jump that is taken after the last row.
+fn Gen.window_op(mut g: Gen, p: WinGen, what: u8, count: i32, at_end: bool) -> i32 needs { Sys } fails { SqlErr } {
+    if what == W_INVERSE && p.w.start == WB_UNBOUNDED_PRECEDING { return 0 }
+    let peers = p.w.frame != WF_ROWS
+    let done = g.label()
+    let again: i32 = -1
+    let out: i32 = 0
+    if count > 0 {
+        if p.w.frame == WF_RANGE {
+            again = g.here()
+            if what == W_INVERSE {
+                if p.w.start == WB_FOLLOWING { g.range_test(p, .Le, p.cur, count, p.start(), done)? }
+                else { g.range_test(p, .Ge, p.start(), count, p.cur, done)? }
+            } else { g.range_test(p, .Gt, p.end(), count, p.cur, done)? }
+        } else { g.op(.IfPos, count, done, 1) }
+    }
+    if what == W_RETURN && p.from == 0 { g.window_final(p, false) }
+    let cont = g.here()
+    if p.w.start == p.w.end && count > 0 && p.w.frame == WF_RANGE {
+        // the start stays behind the end, and the end behind the rows that are still coming
+        let a = g.reg()
+        let b = g.reg()
+        if what == W_INVERSE { g.op(.Rowid, p.start(), a, 0); g.op(.Rowid, p.end(), b, 0); g.op(.Ge, b, done, a) }
+        else if p.row != 0 { g.op(.Rowid, p.end(), a, 0); g.op(.Ge, p.row, done, a) }
+    }
+    let cur = p.cur
+    let reg = p.cur_reg
+    if what == W_RETURN { g.window_row(p)? }
+    else if what == W_INVERSE {
+        cur = p.start()
+        reg = p.start_reg
+        if p.from != 0 { g.op(.AddImm, p.from, 1, 0) } else { g.window_step(p, cur, true)? }
+    } else {
+        cur = p.end()
+        reg = p.end_reg
+        if p.from != 0 { g.op(.AddImm, p.to, 1, 0) } else { g.window_step(p, cur, false)? }
+    }
+    if what == p.del { g.op(.Delete, cur, 0, 0); g.p5(OPF_SAVEPOS) }
+    if at_end { let h = g.here(); g.op(.Next, cur, h + 2, 0); out = g.goto(0) }
+    else { let h = g.here(); g.op(.Next, cur, h + 1 + (if peers { 1 } else { 0 }), 0); if peers { g.goto(done) } }
+    if peers {
+        let t = g.regs(p.peers)
+        g.peer_values(p, cur, t)
+        g.if_new_peer(p, t, reg, cont)
+    }
+    if again >= 0 { g.goto(again) }
+    g.at(done)
+    out
+}

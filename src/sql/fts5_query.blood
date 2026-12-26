@@ -1,0 +1,572 @@
+/// Queries of FTS5: MATCH expressions, after SQLite's fts5_expr.c and fts5parse.y, and the rows that they find.
+/// All rows of an expression are found at once, with the places of its phrases.
+namespace bode.sql
+
+struct FTerm { z: Vec<u8>, prefix: bool = false }
+/// A phrase; `^` before it says that it has to be at the beginning of a column.
+struct FPhrase {
+    terms: Vec<FTerm> = []
+    first: bool = false
+    node: u64 = 0
+    docs: PDocs = PDocs {}
+    /// How many rows have it, for bm25(), or -1.
+    hits: i64 = -1
+}
+const N_EMPTY: u8 = 0
+const N_STRING: u8 = 1
+const N_AND: u8 = 2
+const N_OR: u8 = 3
+const N_NOT: u8 = 4
+struct FNode { kind: u8, kids: Vec<u64> = [], near: Vec<u64> = [], dist: i64 = 10, cols: Option<Vec<i64>> = .None, depth: u64 = 0, ids: Vec<i64> = [] }
+pub struct FExpr {
+    nodes: Vec<FNode> = []
+    phrases: Vec<FPhrase> = []
+    /// The phrases that count, in the order of the text.
+    order: Vec<u64> = []
+    root: Option<u64> = .None
+}
+/// Rows with places: column << 32 | number of the token.
+struct PDocs { ids: Vec<i64> = [], end: Vec<u32> = [], pos: Vec<i64> = [] }
+fn PDocs.at(d: PDocs, i: u64) -> [i64] { d.pos[(if i == 0 { 0 } else { d.end[i - 1].to_u64() })..d.end[i].to_u64()] }
+fn PDocs.close(mut d: PDocs, id: i64) { d.ids.push(id); d.end.push(d.pos.len().to_u32()) }
+fn push_ints(mut o: Vec<i64>, l: [i64]) { for x in l { o.push(x) } }
+fn find_id(l: Vec<i64>, id: i64) -> i64 {
+    let lo: u64 = 0
+    let hi = l.len()
+    while lo < hi { let m = (lo + hi) / 2; if l[m] < id { lo = m + 1 } else { hi = m } }
+    if lo < l.len() && l[lo] == id { lo.to_i64() } else { -1 }
+}
+
+// ---------------------------------------------------------------- parsing
+
+const Q_END: u8 = 0
+const Q_STR: u8 = 1
+const Q_AND: u8 = 2
+const Q_OR: u8 = 3
+const Q_NOT: u8 = 4
+
+struct FParse {
+    z: Vec<u8>
+    at: u64 = 0
+    /// The token in hand: one of Q_*, or a character.
+    tok: u8 = 0
+    from: u64 = 0
+    to: u64 = 0
+    err: Option<SqlErr> = .None
+    nest: u32 = 0
+    /// Phrases stand for all of their tokens, wherever they are.
+    split: bool = false
+    e: FExpr = FExpr {}
+}
+fn is_bare(c: u8) -> bool { is_alnum(c) || c == '_' || c >= 128 || c == 26 }
+fn FParse.wrong(mut p: FParse, msg: str) { if p.err is .None { p.err = .Some(logic_err(msg.clone())) } }
+fn FParse.syntax(mut p: FParse) { let w = lossy(p.z[p.from..p.to]); p.wrong("fts5: syntax error near \"$w\"") }
+fn FParse.failed(p: FParse) -> bool { p.err is .Some(_) }
+fn FParse.next(mut p: FParse) {
+    let n = p.z.len()
+    while p.at < n && (p.z[p.at] == ' ' || (p.z[p.at] >= 9 && p.z[p.at] <= 13 && p.z[p.at] != 11 && p.z[p.at] != 12)) { p.at += 1 }
+    p.from = p.at
+    p.to = p.at
+    p.tok = Q_END
+    if p.at >= n { return }
+    let c = p.z[p.at]
+    if c == '"' {
+        let i = p.at + 1
+        loop {
+            if i >= n { p.wrong("unterminated string"); return }
+            if p.z[i] == '"' { i += 1; if i >= n || p.z[i] != '"' { break } }
+            i += 1
+        }
+        p.at = i
+        p.to = i
+        p.tok = Q_STR
+        return
+    }
+    if c == '(' || c == ')' || c == '{' || c == '}' || c == ':' || c == ',' || c == '+' || c == '*' || c == '-' || c == '^' { p.at += 1; p.to = p.at; p.tok = c; return }
+    if !is_bare(c) { p.to = p.at + 1; p.syntax(); p.to = p.at; return }
+    while p.at < n && is_bare(p.z[p.at]) { p.at += 1 }
+    p.to = p.at
+    let w = lossy(p.z[p.from..p.to])
+    p.tok = if w == "OR" { Q_OR } else if w == "AND" { Q_AND } else if w == "NOT" { Q_NOT } else { Q_STR }
+}
+fn FParse.word(p: FParse) -> str { dequote(lossy(p.z[p.from..p.to])) }
+
+fn FParse.column(mut p: FParse, f: F5, name: str, mut l: Vec<i64>) {
+    for i in 0..f.cols.len() { if eq_name(f.cols[i], name) { let k: u64 = 0; while k < l.len() && l[k] < i.to_i64() { k += 1 }; if k >= l.len() || l[k] != i.to_i64() { l.insert(k, i.to_i64()) ?? () }; return } }
+    p.wrong("no such column: $name")
+}
+fn other_cols(f: F5, l: Vec<i64>) -> Vec<i64> { let o: Vec<i64> = []; for i in 0..f.cols.len() { if !l.contains(i.to_i64()) { o.push(i.to_i64()) } }; o }
+/// expr OR expr, then AND, then NOT.
+fn FParse.expr(mut p: FParse, f: F5, level: u32) -> Option<u64> {
+    if level == 3 { return p.list(f) }
+    let l = p.expr(f, level + 1)
+    let (tok, kind) = if level == 0 { (Q_OR, N_OR) } else if level == 1 { (Q_AND, N_AND) } else { (Q_NOT, N_NOT) }
+    while !p.failed() && p.tok == tok {
+        p.next()
+        let r = p.expr(f, level + 1)
+        if p.failed() { return .None }
+        l = p.join(kind, l, r)
+    }
+    l
+}
+/// Phrases one after the other, or an expression in parentheses.
+fn FParse.list(mut p: FParse, f: F5) -> Option<u64> {
+    if p.failed() { return .None }
+    if p.tok == '(' { return p.group(f) }
+    let l: Option<u64> = .None
+    let any = false
+    loop {
+        let cols: Option<Vec<i64>> = .None
+        let r: Option<u64> = .None
+        if p.tok == '-' || p.tok == '{' {
+            let minus = p.tok == '-'
+            if minus { p.next() }
+            let list: Vec<i64> = []
+            if p.tok == '{' {
+                p.next()
+                if p.tok != Q_STR { p.syntax(); return .None }
+                while p.tok == Q_STR { let w = p.word(); p.column(f, w, mut list); p.next() }
+                if p.tok != '}' { p.syntax(); return .None }
+                p.next()
+            } else if minus && p.tok == Q_STR { let w = p.word(); p.column(f, w, mut list); p.next() }
+            else { p.syntax(); return .None }
+            if p.tok != ':' { p.syntax(); return .None }
+            p.next()
+            cols = .Some(if minus { other_cols(f, list) } else { move list })
+        } else if p.tok == Q_STR {
+            let (from, to) = (p.from, p.to)
+            let w = p.word()
+            p.next()
+            if p.tok == ':' { let list: Vec<i64> = []; p.column(f, w, mut list); p.next(); cols = .Some(move list) }
+            else { r = p.near(f, w, from, to) }
+        } else if p.tok != '^' { p.syntax(); return .None }
+        if p.failed() { return .None }
+        if cols is .Some(list) {
+            if p.tok == '(' {
+                if any { p.syntax(); return .None }
+                let g = p.group(f)
+                if g is .Some(k) { p.only(f, k, list) }
+                return g
+            }
+            if p.tok == Q_STR { let (from, to) = (p.from, p.to); let w = p.word(); p.next(); if p.tok == ':' { p.syntax(); return .None }; r = p.near(f, w, from, to) }
+            else if p.tok == '^' { r = p.caret(f) }
+            else { p.syntax(); return .None }
+            if r is .Some(k) { p.only(f, k, list) }
+        } else if r is .None { if p.tok == '^' { r = p.caret(f) } }
+        if p.failed() { return .None }
+        l = if any { p.and_too(l, r) } else { r }
+        any = true
+        if p.tok != Q_STR && p.tok != '^' && p.tok != '-' && p.tok != '{' { return l }
+    }
+}
+fn FParse.group(mut p: FParse, f: F5) -> Option<u64> {
+    p.next()
+    p.nest += 1
+    if p.nest > 256 { p.wrong("fts5: parser stack overflow"); return .None }
+    let e = p.expr(f, 0)
+    p.nest -= 1
+    if p.failed() { return .None }
+    if p.tok != ')' { p.syntax(); return .None }
+    p.next()
+    e
+}
+fn FParse.caret(mut p: FParse, f: F5) -> Option<u64> {
+    p.next()
+    if p.tok != Q_STR { p.syntax(); return .None }
+    let w = p.word()
+    p.next()
+    let k = p.phrase(f, w)
+    if p.failed() { return .None }
+    if p.e.phrases[k].terms.len() > 0 { p.e.phrases[k].first = true }
+    p.leaf(f, [k], 10)
+}
+/// What begins with a word: a phrase, or NEAR(...).
+fn FParse.near(mut p: FParse, f: F5, w: str, from: u64, to: u64) -> Option<u64> {
+    if p.tok != '(' { let k = p.phrase(f, w); if p.failed() { return .None }; return p.leaf(f, [k], 10) }
+    p.next()
+    let l: Vec<u64> = []
+    if p.tok != Q_STR { p.syntax(); return .None }
+    while p.tok == Q_STR {
+        let x = p.word()
+        p.next()
+        let k = p.phrase(f, x)
+        if p.failed() { return .None }
+        // empty ones do not count beside others
+        if l.len() > 0 {
+            let was = l[l.len() - 1]
+            if p.e.phrases[k].terms.len() == 0 { p.unlist(k); continue }
+            if p.e.phrases[was].terms.len() == 0 { p.unlist(was); l.truncate(l.len() - 1) }
+        }
+        l.push(k)
+    }
+    let dist: i64 = 10
+    let bad: str = ""
+    if p.tok == ',' {
+        p.next()
+        if p.tok != Q_STR { p.syntax(); return .None }
+        let b = p.z[p.from..p.to].to_vec()
+        dist = 0
+        for c in b { if !is_digit(c) { bad = "expected integer, got \"${lossy(b.view_of())}\""; break }; if dist < 214748363 { dist = dist * 10 + (c - '0').to_i64() } }
+        p.next()
+    }
+    if p.failed() { return .None }
+    if p.tok != ')' { p.syntax(); return .None }
+    if lossy(p.z[from..to]) != "NEAR" { p.wrong("fts5: syntax error near \"${lossy(p.z[from..to])}\""); return .None }
+    if bad != "" { p.wrong(bad); return .None }
+    p.next()
+    if p.failed() { return .None }
+    p.leaf(f, l, dist)
+}
+fn FParse.unlist(mut p: FParse, k: u64) { for i in 0..p.e.order.len() { if p.e.order[i] == k { let _ = p.e.order.remove(i) ?? 0; return } } }
+/// "a b" * + "c"
+fn FParse.phrase(mut p: FParse, f: F5, w: str) -> u64 {
+    let k = p.e.phrases.len()
+    p.e.phrases.push(FPhrase {})
+    p.e.order.push(k)
+    let z = w.clone()
+    loop {
+        let star = p.tok == '*'
+        if star { p.next() }
+        let t = f.tok.run(z)
+        for i in 0..t.len() { let b = t.get(i).to_vec(); if b.len() > 32768 { b.truncate(32768) }; p.e.phrases[k].terms.push(FTerm { z: move b }) }
+        let n = p.e.phrases[k].terms.len()
+        if n > 0 { p.e.phrases[k].terms[n - 1].prefix = star }
+        if p.failed() || p.tok != '+' { return k }
+        p.next()
+        if p.tok != Q_STR { p.syntax(); return k }
+        z = p.word()
+        p.next()
+    }
+}
+fn FParse.leaf(mut p: FParse, f: F5, near: Vec<u64>, dist: i64) -> Option<u64> {
+    let first = near[0]
+    if p.split && p.e.phrases[first].terms.len() > 1 {
+        let l: Option<u64> = .None
+        let terms = std.mem.replace(mut p.e.phrases[first].terms, [])
+        p.unlist(first)
+        for t in terms {
+            let k = p.e.phrases.len()
+            p.e.phrases.push(FPhrase { terms: [t.clone()] })
+            p.e.order.push(k)
+            let r = p.leaf(f, [k], 10)
+            l = p.join(N_AND, l, r)
+        }
+        return l
+    }
+    let kind = N_STRING
+    let me = p.e.nodes.len()
+    for k in near { p.e.phrases[k].node = me; if p.e.phrases[k].terms.len() == 0 { kind = N_EMPTY } }
+    if f.detail != F5_FULL && (near.len() != 1 || p.e.phrases[first].terms.len() > 1 || p.e.phrases[first].first) {
+        p.wrong("fts5: ${if near.len() == 1 { "phrase" } else { "NEAR" }} queries are not supported (detail!=full)")
+        return .None
+    }
+    p.e.nodes.push(FNode { kind, near: near.clone(), dist })
+    .Some(me)
+}
+fn FParse.join(mut p: FParse, kind: u8, l: Option<u64>, r: Option<u64>) -> Option<u64> {
+    let .Some(a) = l else { return r }
+    let .Some(b) = r else { return l }
+    let kids: Vec<u64> = []
+    let depth: u64 = 0
+    for k in [a, b] {
+        if kind != N_NOT && p.e.nodes[k].kind == kind { for x in p.e.nodes[k].kids.clone() { kids.push(x) }; depth = std.num.max(depth, p.e.nodes[k].depth) }
+        else { kids.push(k); depth = std.num.max(depth, p.e.nodes[k].depth + 1) }
+    }
+    if depth > 256 { p.wrong("fts5 expression tree is too large (maximum depth 256)"); return .None }
+    p.e.nodes.push(FNode { kind, kids: move kids, depth })
+    .Some(p.e.nodes.len() - 1)
+}
+/// AND that nobody has written: phrases without a token do not count.
+fn FParse.and_too(mut p: FParse, l: Option<u64>, r: Option<u64>) -> Option<u64> {
+    let .Some(a) = l else { return r }
+    let .Some(b) = r else { return l }
+    let last = if p.e.nodes[a].kind == N_AND { p.e.nodes[a].kids[p.e.nodes[a].kids.len() - 1] } else { a }
+    if p.e.nodes[b].kind == N_EMPTY { for k in p.e.nodes[b].near.clone() { p.unlist(k) }; return l }
+    if p.e.nodes[last].kind == N_EMPTY {
+        for k in p.e.nodes[last].near.clone() { p.unlist(k) }
+        if last == a { return r }
+        let n = p.e.nodes[a].kids.len()
+        p.e.nodes[a].kids[n - 1] = b
+        return l
+    }
+    p.join(N_AND, l, r)
+}
+/// Only these columns count for an expression.
+fn FParse.only(mut p: FParse, f: F5, k: u64, cols: Vec<i64>) {
+    if f.detail == F5_NONE { p.wrong("fts5: column queries are not supported (detail=none)"); return }
+    let kids = p.e.nodes[k].kids.clone()
+    if kids.len() > 0 { for x in kids { p.only(f, x, cols) }; return }
+    let l = cols.clone()
+    if p.e.nodes[k].cols is .Some(had) { l = []; for x in had { if cols.contains(x) { l.push(x) } }; if l.len() == 0 { p.e.nodes[k].kind = N_EMPTY } }
+    p.e.nodes[k].cols = .Some(move l)
+}
+/// Reads an expression for a column of the table, or for all of them.
+fn fts5_parse(f: F5, z: Vec<u8>, col: u64, split: bool) -> FExpr fails { SqlErr } {
+    let p = FParse { z: z.clone(), split }
+    for i in 0..z.len() { if z[i] == 0 { p.z.truncate(i); break } }
+    p.next()
+    let r = p.expr(f, 0)
+    if !p.failed() && p.tok != Q_END { p.syntax() }
+    if !p.failed() && col < f.cols.len() { if r is .Some(k) { p.only(f, k, [col.to_i64()]) } }
+    if move p.err is .Some(e) { fail move e }
+    p.e.root = r
+    move p.e
+}
+/// The expression that rows have to fulfil for a LIKE or GLOB pattern, if there is one.
+fn fts5_pattern(f: F5, z: Vec<u8>, col: u64, glob: bool) -> Option<FExpr> fails { SqlErr } {
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    let first: u64 = 0
+    while i <= z.len() {
+        let end = i == z.len()
+        let c: u8 = if end { 0 } else { z[i] }
+        if end || (if glob { c == '*' || c == '?' || c == '[' } else { c == '_' || c == '%' }) {
+            if i >= first + 3 { o.push('"'); for x in z[first..i] { o.push(x); if x == '"' { o.push('"') } }; o.push('"'); o.push(' ') }
+            if glob && c == '[' {
+                i += 2
+                if i - 1 < z.len() { if z[i - 1] == '^' { i += 1 } }
+                while i < z.len() { if z[i] == ']' { break }; i += 1 }
+            }
+            first = i + 1
+        }
+        i += 1
+    }
+    if o.len() == 0 { return .None }
+    .Some(fts5_parse(f, o, if f.detail == F5_NONE { f.cols.len() } else { col }, f.detail != F5_FULL)?)
+}
+/// Both of two expressions.
+fn FExpr.and(mut a: FExpr, move b: FExpr) {
+    let n = a.nodes.len()
+    let m = a.phrases.len()
+    for x in b.nodes { let y = x.clone(); for i in 0..y.kids.len() { y.kids[i] += n }; for i in 0..y.near.len() { y.near[i] += m }; a.nodes.push(move y) }
+    for x in b.phrases { let y = x.clone(); y.node += n; a.phrases.push(move y) }
+    for k in b.order { a.order.push(k + m) }
+    let .Some(r) = b.root else { return }
+    let .Some(l) = a.root else { a.root = .Some(r + n); return }
+    let p = FParse { z: [], e: std.mem.replace(mut a, FExpr {}) }
+    let k = p.join(N_AND, .Some(l), .Some(r + n))
+    a = move p.e
+    a.root = k
+}
+
+// ---------------------------------------------------------------- finding rows
+
+fn read_positions(b: [u8], mut o: Vec<i64>) fails { SqlErr } {
+    let i: u64 = 0
+    let p: i64 = 0
+    while i < b.len() {
+        let (v, j) = varint(b, i)
+        i = j
+        if v == 1 { let (col, j1) = varint(b, i); let (w, j2) = varint(b, j1); v = w; i = j2; p = (col & 0x7FFFFFFF).cast_signed() << 32 }
+        if v < 2 { fail f5_corrupt() }
+        p += (v - 2).cast_signed()
+        o.push(p)
+    }
+}
+/// The rows of a term, in some columns, with all of its places. With detail=column the places are the columns.
+fn docs_places(f: F5, d: FDocs, cols: Option<Vec<i64>>) -> PDocs fails { SqlErr } {
+    let o = PDocs {}
+    for i in 0..d.ids.len() {
+        if d.len[i] == 0 { continue }
+        if f.detail == F5_NONE { o.close(d.ids[i]); continue }
+        let n = o.pos.len()
+        read_positions(d.at(i), mut o.pos)?
+        if cols is .Some(l) {
+            let k = n
+            for j in n..o.pos.len() { let q = o.pos[j]; if l.contains(if f.detail == F5_COLUMN { q } else { q >> 32 }) { o.pos[k] = q; k += 1 } }
+            o.pos.truncate(k)
+            if k == n { continue }
+        }
+        o.close(d.ids[i])
+    }
+    o
+}
+fn places_or(a: PDocs, b: PDocs) -> PDocs {
+    let o = PDocs {}
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.ids.len() || j < b.ids.len() {
+        if j >= b.ids.len() || (i < a.ids.len() && a.ids[i] < b.ids[j]) { push_ints(mut o.pos, a.at(i)); o.close(a.ids[i]); i += 1 }
+        else if i >= a.ids.len() || b.ids[j] < a.ids[i] { push_ints(mut o.pos, b.at(j)); o.close(b.ids[j]); j += 1 }
+        else {
+            let (x, y) = (a.at(i), b.at(j))
+            let k: u64 = 0
+            let m: u64 = 0
+            while k < x.len() || m < y.len() {
+                if m >= y.len() || (k < x.len() && x[k] <= y[m]) { if m < y.len() && x[k] == y[m] { m += 1 }; o.pos.push(x[k]); k += 1 } else { o.pos.push(y[m]); m += 1 }
+            }
+            o.close(a.ids[i])
+            i += 1
+            j += 1
+        }
+    }
+    o
+}
+fn Conn.f5_find(mut c: Conn, f: F5, s: FStruct, t: FTerm, cols: Option<Vec<i64>>, lo: i64, hi: i64) -> PDocs needs { Sys } fails { SqlErr } {
+    let key: Vec<u8> = ['0']
+    let how = if f.tokendata { F5_DATA } else { F5_WHOLE }
+    if t.prefix {
+        how = F5_PREFIX
+        let n: u64 = 0
+        for x in t.z { if (x & 0xC0) != 0x80 { n += 1 } }
+        for i in 0..f.prefix.len() { if f.prefix[i] == n { key[0] = '1' + i.to_u8(); how = F5_WHOLE; break } }
+    }
+    key.push_bytes(t.z.view_of())
+    let m = c.f5_merged(f, s, key)?
+    let l: Vec<PDocs> = []
+    while c.f5_next_docs(f, mut m, key, how, lo, hi)? { l.push(docs_places(f, m.docs, cols)?) }
+    while l.len() > 1 {
+        let next: Vec<PDocs> = []
+        let i: u64 = 0
+        while i < l.len() { next.push(if i + 1 < l.len() { places_or(l[i], l[i + 1]) } else { l[i].clone() }); i += 2 }
+        l = move next
+    }
+    if l.len() == 0 { PDocs {} } else { std.mem.replace(mut l[0], PDocs {}) }
+}
+/// The rows of a phrase, with the places of its first token.
+fn Conn.f5_phrase(mut c: Conn, f: F5, s: FStruct, p: FPhrase, cols: Option<Vec<i64>>, lo: i64, hi: i64) -> PDocs needs { Sys } fails { SqlErr } {
+    if p.terms.len() == 0 { return PDocs {} }
+    let d = c.f5_find(f, s, p.terms[0], cols, lo, hi)?
+    for i in 1..p.terms.len() {
+        if d.ids.len() == 0 { return d }
+        let e = c.f5_find(f, s, p.terms[i], cols, lo, hi)?
+        let o = PDocs {}
+        let j: u64 = 0
+        for k in 0..d.ids.len() {
+            while j < e.ids.len() && e.ids[j] < d.ids[k] { j += 1 }
+            if j >= e.ids.len() { break }
+            if e.ids[j] != d.ids[k] { continue }
+            let n = o.pos.len()
+            let (x, y) = (d.at(k), e.at(j))
+            let m: u64 = 0
+            for q in x { let w = q + i.to_i64(); while m < y.len() && y[m] < w { m += 1 }; if m < y.len() && y[m] == w { o.pos.push(q) } }
+            if o.pos.len() > n { o.close(d.ids[k]) }
+        }
+        d = move o
+    }
+    if p.first {
+        let o = PDocs {}
+        for k in 0..d.ids.len() { let n = o.pos.len(); for q in d.at(k) { if (q & 0xFFFFFFFF) == 0 { o.pos.push(q) } }; if o.pos.len() > n { o.close(d.ids[k]) } }
+        d = move o
+    }
+    d
+}
+const FAR: i64 = 0x4000000000000000
+struct FLook { l: Vec<i64>, i: u64 = 0, pos: i64 = 0, ahead: i64 = 0, out: Vec<i64> = [] }
+fn FLook.next(mut k: FLook) -> bool { k.pos = k.ahead; if k.i < k.l.len() { k.ahead = k.l[k.i]; k.i += 1 } else { k.ahead = FAR }; k.pos != FAR }
+/// The places of phrases that are near each other: at most `dist` tokens between them.
+fn near_places(mut a: Vec<FLook>, sizes: Vec<i64>, dist: i64) -> bool {
+    for i in 0..a.len() { let _ = a[i].next(); if !a[i].next() { return false } }
+    loop {
+        let max = a[0].pos
+        loop {
+            let ok = true
+            for i in 0..a.len() {
+                let min = max - sizes[i] - dist
+                if a[i].pos < min || a[i].pos > max {
+                    ok = false
+                    while a[i].pos < min { if !a[i].next() { return a[0].out.len() > 0 } }
+                    if a[i].pos > max { max = a[i].pos }
+                }
+            }
+            if ok { break }
+        }
+        for i in 0..a.len() { let p = a[i].pos; let n = a[i].out.len(); if n == 0 { a[i].out.push(p) } else if a[i].out[n - 1] != p { a[i].out.push(p) } }
+        let k: u64 = 0
+        for i in 0..a.len() { if a[i].ahead < a[k].ahead { k = i } }
+        if !a[k].next() { return a[0].out.len() > 0 }
+    }
+}
+fn ids_and(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let o: Vec<i64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() { if a[i] < b[j] { i += 1 } else if b[j] < a[i] { j += 1 } else { o.push(a[i]); i += 1; j += 1 } }
+    o
+}
+fn ids_or(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let o: Vec<i64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] <= b[j]) { if j < b.len() && a[i] == b[j] { j += 1 }; o.push(a[i]); i += 1 } else { o.push(b[j]); j += 1 }
+    }
+    o
+}
+fn ids_not(a: Vec<i64>, b: Vec<i64>) -> Vec<i64> {
+    let o: Vec<i64> = []
+    let j: u64 = 0
+    for x in a { while j < b.len() && b[j] < x { j += 1 }; if j >= b.len() || b[j] != x { o.push(x) } }
+    o
+}
+/// Finds the rows of a part of the expression.
+fn Conn.f5_eval(mut c: Conn, f: F5, s: FStruct, mut e: FExpr, k: u64, lo: i64, hi: i64, desc: bool) needs { Sys } fails { SqlErr } {
+    let kind = e.nodes[k].kind
+    if kind == N_EMPTY { return }
+    if kind != N_STRING {
+        let kids = e.nodes[k].kids.clone()
+        c.f5_eval(f, s, mut e, kids[0], lo, hi, desc)?
+        let ids = e.nodes[kids[0]].ids.clone()
+        for i in 1..kids.len() {
+            if kind != N_OR && ids.len() == 0 { break }
+            c.f5_eval(f, s, mut e, kids[i], lo, hi, desc)?
+            ids = match kind { N_AND => ids_and(ids, e.nodes[kids[i]].ids), N_OR => ids_or(ids, e.nodes[kids[i]].ids), _ => ids_not(ids, e.nodes[kids[i]].ids) }
+        }
+        e.nodes[k].ids = move ids
+        return
+    }
+    let near = e.nodes[k].near.clone()
+    let cols = e.nodes[k].cols.clone()
+    let l: Vec<PDocs> = []
+    let sizes: Vec<i64> = []
+    for p in near { sizes.push(e.phrases[p].terms.len().to_i64()); let d = c.f5_phrase(f, s, e.phrases[p], cols, lo, hi)?; l.push(move d) }
+    if near.len() == 1 { e.phrases[near[0]].docs = std.mem.replace(mut l[0], PDocs {}); e.nodes[k].ids = e.phrases[near[0]].docs.ids.clone(); return }
+    // rows that have all of the terms, though not near each other, or not as phrases: SQLite shows their first phrases
+    // too when they are found by another part of the expression, and what is left of the row before
+    let ids: Vec<i64> = []
+    let some = false
+    for p in near { for t in 0..e.phrases[p].terms.len() { let d = if e.phrases[p].terms.len() == 1 { l[near_at(near, p)].ids.clone() } else { c.f5_find(f, s, e.phrases[p].terms[t], cols, lo, hi)?.ids }; ids = if some { ids_and(ids, d) } else { d }; some = true } }
+    let out: Vec<PDocs> = []
+    let left: Vec<Vec<i64>> = []
+    for _ in near { out.push(PDocs {}); left.push([]) }
+    let found: Vec<i64> = []
+    if desc { ids.reverse() }
+    for id in ids {
+        let a: Vec<FLook> = []
+        for i in 0..l.len() {
+            let at = find_id(l[i].ids, id)
+            left[i] = if at < 0 { [] } else { l[i].at(at.to_u64()).to_vec() }
+            if at < 0 { break }
+            a.push(FLook { l: left[i].clone() })
+        }
+        if a.len() == near.len() { if near_places(mut a, sizes, e.nodes[k].dist) { found.push(id) }; for i in 0..a.len() { left[i] = a[i].out.clone() } }
+        for i in 0..near.len() { push_ints(mut out[i].pos, left[i].view_of()); out[i].close(id) }
+    }
+    if desc {
+        found.reverse()
+        for i in 0..out.len() { let o = PDocs {}; let j = out[i].ids.len(); while j > 0 { j -= 1; push_ints(mut o.pos, out[i].at(j)); o.close(out[i].ids[j]) }; out[i] = move o }
+    }
+    e.nodes[k].ids = move found
+    for i in 0..near.len() { e.phrases[near[i]].docs = std.mem.replace(mut out[i], PDocs {}) }
+}
+/// Whether a part of the expression is true for the phrases that are there; unmarks those of parts that are not.
+fn FExpr.holds(e: FExpr, k: u64, mut on: Vec<bool>) -> bool {
+    let kids = e.nodes[k].kids.clone()
+    let ok = match e.nodes[k].kind {
+        N_EMPTY => false,
+        N_STRING => return on[e.nodes[k].near[0]],
+        N_AND => { let all = true; for x in kids { if !e.holds(x, mut on) { all = false; break } }; all },
+        N_OR => { let any = false; for x in kids { if e.holds(x, mut on) { any = true } }; any },
+        _ => { if e.holds(kids[0], mut on) { !e.holds(kids[1], mut on) } else { false } },
+    }
+    if !ok && e.nodes[k].kind != N_OR { e.unmark(k, mut on) }
+    ok
+}
+fn FExpr.unmark(e: FExpr, k: u64, mut on: Vec<bool>) { for p in e.nodes[k].near { on[p] = false }; for x in e.nodes[k].kids { e.unmark(x, mut on) } }
+fn near_at(l: Vec<u64>, p: u64) -> u64 { for i in 0..l.len() { if l[i] == p { return i } }; 0 }
+/// Marks the phrases that a row has been found by.
+fn FExpr.taken(e: FExpr, k: u64, id: i64, mut on: Vec<bool>) {
+    if e.nodes[k].kind != N_STRING && find_id(e.nodes[k].ids, id) < 0 { return }
+    if e.nodes[k].kind == N_STRING { for p in e.nodes[k].near { if find_id(e.phrases[p].docs.ids, id) >= 0 { on[p] = true } }; return }
+    for x in e.nodes[k].kids { e.taken(x, id, mut on) }
+}

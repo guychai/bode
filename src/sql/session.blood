@@ -1,0 +1,354 @@
+/// Sessions: which rows of which tables have changed, and changesets made of that, in the format of SQLite's session
+/// extension. Follows sqlite3session.c closely, down to the order of its hash tables, so that the bytes are the same.
+///
+/// The host runs the statements the extension runs (they are visible to its authorizer): PRAGMA table_xinfo when a table
+/// is written for the first time, and one SELECT for each changed row when a changeset is made. Applying a changeset
+/// is ordinary SQL and all done by the host.
+namespace bode.sql
+
+pub struct Session {
+    live: bool = false
+    db: str = ""
+    /// Tables are taken in as they are written to.
+    auto_: bool = false
+    /// The first error; the session is of no use after that.
+    rc: i32 = 0
+    tabs: Vec<SesTab> = []
+}
+pub struct SesTab {
+    name: str
+    asked: bool = false
+    known: bool = false
+    /// Names of the columns, their places in the primary key or 0, and where they are in the table.
+    cols: Vec<str> = []
+    pk: Vec<u8> = []
+    at: Vec<u32> = []
+    total: u64 = 0
+    keyed: bool = false
+    stat1: bool = false
+    /// Heads of the chains, -1 if empty.
+    heads: Vec<i32> = []
+    list: Vec<SesRow> = []
+}
+/// A row that was changed: what happened first, its key, and how it was (of a new row just the key).
+pub struct SesRow { op: u8, indirect: bool, next: i32 = -1, key: Vec<u8> = [], old: Vec<Val> = [] }
+
+pub const SES_INSERT: u8 = 18
+pub const SES_UPDATE: u8 = 23
+pub const SES_DELETE: u8 = 9
+
+fn push_be(mut out: Vec<u8>, v: u64) { let i: u64 = 8; while i > 0 { i -= 1; out.push(((v >> (i * 8)) & 0xFF).to_u8()) } }
+/// A value in the format of changesets.
+pub fn push_change_value(mut out: Vec<u8>, v: Val) {
+    match v {
+        .Null => out.push(5),
+        .Int(i) => { out.push(1); push_be(mut out, i.cast_unsigned()) },
+        .Real(f) => { out.push(2); push_be(mut out, f.to_bits()) },
+        _ => { let b = v.bytes(); out.push(if v.is_text() { 3 } else { 4 }); push_varint(mut out, b.len()); for x in b { out.push(x) } },
+    }
+}
+fn mix(h: u32, x: u32) -> u32 { (h << 3) ^ h ^ x }
+/// The hash of a key, as the extension computes it.
+fn ses_hash(key: [Val]) -> u32 {
+    let h: u32 = 0
+    for v in key {
+        match v {
+            .Null => (),
+            .Int(i) => { let x = i.cast_unsigned(); h = mix(mix(mix(h, 1), (x & 0xFFFFFFFF).to_u32()), (x >> 32).to_u32()) },
+            .Real(f) => { let x = f.to_bits(); h = mix(mix(mix(h, 2), (x & 0xFFFFFFFF).to_u32()), (x >> 32).to_u32()) },
+            _ => { h = mix(h, if v.is_text() { 3 } else { 4 }); for b in v.bytes() { h = mix(h, b.to_u32()) } },
+        }
+    }
+    h
+}
+fn SesTab.key_of(t: SesTab, row: [Val]) -> Vec<Val> {
+    let k: Vec<Val> = []
+    for i in 0..t.pk.len() { if t.pk[i] != 0 && i < row.len() { k.push(row[i].clone()) } }
+    k
+}
+fn SesTab.grow(mut t: SesTab) {
+    if t.heads.len() != 0 && t.list.len() < t.heads.len() / 2 { return }
+    let n = if t.heads.len() == 0 { 256 } else { t.heads.len() * 2 }
+    let heads: Vec<i32> = Vec.filled(n, -1)
+    for b in 0..t.heads.len() {
+        let e = t.heads[b]
+        while e >= 0 {
+            let x = e.to_u64()
+            let next = t.list[x].next
+            let h = ses_hash(t.key_of(t.list[x].old).view_of()).to_u64() % n
+            t.list[x].next = heads[h]
+            heads[h] = e
+            e = next
+        }
+    }
+    t.heads = move heads
+}
+
+pub fn Conn.session_new(mut c: Conn, db: str, table: Option<str>) -> u64 {
+    let s = Session { live: true, db: db.clone(), auto_: table is .None }
+    if table is .Some(n) { s.tabs.push(SesTab { name: n.clone() }) }
+    if !c.recording { c.recording = true; c.gen += 1 }
+    // the newest one comes first when a row changes; their numbers stay
+    for i in 0..c.sessions.len() { if !c.sessions[i].live { c.sessions[i] = move s; return i } }
+    c.sessions.push(move s)
+    c.sessions.len() - 1
+}
+pub fn Conn.session_end(mut c: Conn, id: u64) {
+    c.sessions[id] = Session {}
+    for s in c.sessions { if s.live { return } }
+    if c.recording { c.recording = false; c.gen += 1 }
+}
+
+/// Reads the columns of a table. False if there is no such table.
+fn Conn.ses_info(mut c: Conn, db: str, name: str, mut t: SesTab) -> bool needs { Sys } fails { SqlErr } {
+    t.cols = []
+    t.pk = []
+    t.at = []
+    t.total = 0
+    t.keyed = false
+    if eq_name(name, "sqlite_stat1") {
+        t.stat1 = true
+        t.keyed = true
+        t.cols = ["tbl", "idx", "stat"]
+        t.pk = [1, 2, 0]
+        t.at = [0, 1, 2]
+        t.total = 3
+        return true
+    }
+    let d = c.db(db)
+    if d < 0 { return false }
+    c.load(d.to_u64())?
+    let k = c.dbs[d.to_u64()].table(name)
+    if k < 0 { return false }
+    c.connect(TabRef { db: d.cast_unsigned(), no: k.to_u32() })?
+    let tb = c.dbs[d.to_u64()].tabs[k.to_u64()].clone()
+    t.total = tb.cols.len()
+    for i in 0..tb.cols.len() {
+        if tb.cols[i].gen != 0 || tb.cols[i].hidden { continue }
+        t.cols.push(tb.cols[i].name.clone())
+        t.pk.push((tb.cols[i].pk & 0xFF).to_u8())
+        t.at.push(i.to_u32())
+        if tb.cols[i].pk != 0 { t.keyed = true }
+    }
+    true
+}
+/// Reads the columns again before a changeset is made. A table can only have got more columns; the rows that were kept
+/// have the defaults of those.
+pub fn Conn.session_refresh(mut c: Conn, id: u64, i: u64) needs { Sys } fails { SqlErr } {
+    let db = c.sessions[id].db.clone()
+    let t = SesTab { name: c.sessions[id].tabs[i].name.clone() }
+    let _ = c.ses_info(db, t.name, mut t)?
+    let n = c.sessions[id].tabs[i].cols.len()
+    if t.cols.len() < n || t.total < c.sessions[id].tabs[i].total { fail plain_err(SCHEMA) }
+    for k in 0..n { if !eq_name(t.cols[k], c.sessions[id].tabs[i].cols[k]) || t.pk[k] != c.sessions[id].tabs[i].pk[k] { fail plain_err(SCHEMA) } }
+    if t.cols.len() > n {
+        let more: Vec<Val> = []
+        for k in n..t.cols.len() { more.push(c.default_of(db, t.name, t.at[k].to_u64())?) }
+        for e in 0..c.sessions[id].tabs[i].list.len() {
+            let have = c.sessions[id].tabs[i].list[e].old.len() - n
+            for k in have..more.len() { c.sessions[id].tabs[i].list[e].old.push(more[k].clone()) }
+        }
+    }
+    c.sessions[id].tabs[i].cols = t.cols.clone()
+    c.sessions[id].tabs[i].pk = t.pk.clone()
+    c.sessions[id].tabs[i].at = t.at.clone()
+    c.sessions[id].tabs[i].total = t.total
+}
+fn Conn.default_of(mut c: Conn, db: str, table: str, col: u64) -> Val needs { Sys } fails { SqlErr } {
+    let d = c.db(db).to_u64()
+    let k = c.dbs[d].table(table)
+    if k < 0 { return .Null }
+    let x = c.dbs[d].tabs[k.to_u64()].cols[col].clone()
+    if !x.has_dflt { return .Null }
+    let r = c.query("SELECT ${x.dflt}")?
+    if r.len() == 0 { .Null } else { r[0][0].clone() }
+}
+
+/// The columns of a stored row in the order of the table; virtual columns are NULL.
+fn Conn.stored_row(mut c: Conn, d: u64, t: u64, data: Vec<u8>, rowid: i64) -> Vec<Val> needs { Sys } fails { SqlErr } {
+    let vals = unpack(data.view_of(), c.dbs[d].enc)
+    let n = c.dbs[d].tabs[t].cols.len()
+    let out: Vec<Val> = Vec.filled(n, .Null)
+    if c.dbs[d].tabs[t].without_rowid {
+        let q = c.dbs[d].tabs[t].pk_index().to_u64()
+        for i in 0..c.dbs[d].tabs[t].indexes[q].cols.len() { let k = c.dbs[d].tabs[t].indexes[q].cols[i].col; if k >= 0 && i < vals.len() { out[k.to_u64()] = vals[i].clone() } }
+    } else {
+        let j: u64 = 0
+        for i in 0..n {
+            if c.dbs[d].tabs[t].cols[i].gen == 1 { continue }
+            if j < vals.len() { out[i] = vals[j].clone() }
+            else if c.dbs[d].tabs[t].cols[i].has_dflt { let a = c.dbs[d].name.clone(); let b = c.dbs[d].tabs[t].name.clone(); let x = c.default_of(a, b, i)?; apply_affinity(mut x, c.dbs[d].tabs[t].cols[i].aff); out[i] = move x }
+            j += 1
+        }
+        let k = c.dbs[d].tabs[t].ipk
+        if k >= 0 { out[k.to_u64()] = .Int(rowid) }
+    }
+    for i in 0..n { if c.dbs[d].tabs[t].cols[i].aff == AFF_REAL { if out[i] is .Int(x) { out[i] = .Real(x.to_f64()) } } }
+    out
+}
+
+/// What an instruction says about the table it writes to: 1 if in a trigger, the database from bit 1, the table from bit 8.
+fn marked(m: i32) -> (u64, u64) { (((m >> 1) & 127).to_u64(), (m >> 8).to_u64()) }
+/// Notes a change in all sessions that watch the table. False if the host has to run a statement first.
+fn Conn.record(mut c: Conn, mut v: Vdbe, mark: i32, op: u8, old: Vec<Val>, new: Vec<Val>) -> bool needs { Sys } fails { SqlErr } {
+    let (d, t) = marked(mark)
+    let name = c.dbs[d].tabs[t].name.clone()
+    let total = c.dbs[d].tabs[t].cols.len()
+    let inner = (mark & 1) != 0
+    let db = c.dbs[d].name.clone()
+    let which: Vec<(u64, u64)> = []
+    let s = c.sessions.len()
+    while s > 0 {
+        s -= 1
+        if !c.sessions[s].live || c.sessions[s].rc != 0 || !eq_name(c.sessions[s].db, db) { continue }
+        let k = -1
+        for i in 0..c.sessions[s].tabs.len() { if eq_name(c.sessions[s].tabs[i].name, name) { k = i.to_i64(); break } }
+        if k < 0 { if !c.sessions[s].auto_ { continue }; k = c.sessions[s].tabs.len().to_i64(); c.sessions[s].tabs.push(SesTab { name: name.clone() }) }
+        let i = k.to_u64()
+        if !c.sessions[s].tabs[i].known || c.sessions[s].tabs[i].total < total {
+            if !c.sessions[s].tabs[i].asked {
+                let a0 = std.mem.replace(mut v.answer, .None)
+                if move a0 is .Some(a) {
+                    c.sessions[s].tabs[i].asked = true
+                    let rc = a.to_int().to_i32()
+                    if rc != 0 { c.sessions[s].rc = rc; continue }
+                } else {
+                    v.ask = HostCall { kind: 'q', args: [text_val("PRAGMA ${quote_text(db)}.table_xinfo(${quote_text(c.sessions[s].tabs[i].name)})")] }
+                    return false
+                }
+            }
+            if c.sessions[s].tabs[i].known {
+                let r = try c.session_refresh(s, i)
+                if move r is .Err(e) { c.sessions[s].rc = e.code; continue }
+            } else {
+                let t = c.sessions[s].tabs[i].clone()
+                let r = try c.ses_info(db, name, mut t)
+                match move r { .Err(e) => { c.sessions[s].rc = e.code; continue }, .Ok(_) => () }
+                t.known = true
+                c.sessions[s].tabs[i] = move t
+            }
+            c.sessions[s].tabs[i].asked = false
+        }
+        if !c.sessions[s].tabs[i].keyed { continue }
+        if c.sessions[s].tabs[i].total != total { c.sessions[s].rc = SCHEMA; continue }
+        which.push((s, i))
+    }
+    for (s, i) in which {
+        if op != SES_INSERT { c.sessions[s].tabs[i].note(op, old, inner) }
+        if op != SES_DELETE { c.sessions[s].tabs[i].note(SES_INSERT, new, inner) }
+    }
+    true
+}
+fn SesTab.note(mut t: SesTab, op: u8, all: Vec<Val>, inner: bool) {
+    t.grow()
+    let row: Vec<Val> = []
+    for k in t.at { row.push(all[k.to_u64()].clone()) }
+    if t.stat1 && row[1].is_null() { row[1] = .Blob([]) }
+    let key = t.key_of(row.view_of())
+    let bytes: Vec<u8> = []
+    for v in key { if v.is_null() { return }; push_change_value(mut bytes, v) }
+    let h = ses_hash(key.view_of()).to_u64() % t.heads.len()
+    let e = t.heads[h]
+    while e >= 0 {
+        if t.list[e.to_u64()].key == bytes { if !inner { t.list[e.to_u64()].indirect = false }; return }
+        e = t.list[e.to_u64()].next
+    }
+    if op == SES_INSERT { for i in 0..row.len() { if t.pk[i] == 0 { row[i] = .Null } } }
+    t.list.push(SesRow { op, indirect: inner, next: t.heads[h], key: move bytes, old: move row })
+    t.heads[h] = (t.list.len() - 1).to_i32()
+}
+/// The row a cursor is on, in the order of the table.
+fn Conn.row_at(mut c: Conn, mut v: Vdbe, i: u64, mark: i32) -> Vec<Val> needs { Sys } fails { SqlErr } {
+    if !v.cur[i].fresh { c.load_row(mut v, i)? }
+    let (d, t) = marked(mark)
+    let bt = v.cur[i].bt
+    let row = if c.dbs[d].tabs[t].without_rowid { 0i64 } else { c.bts[bt].rowid(mut v.cur[i].c)? }
+    let data = v.cur[i].row.clone()
+    c.stored_row(d, t, data, row)?
+}
+fn Conn.record_insert(mut c: Conn, mut v: Vdbe, o: Ins, row: i64) -> bool needs { Sys } fails { SqlErr } {
+    if (o.p5 & OPF_UPDATE) != 0 { return true }
+    let mark = o.p4
+    let (d, t) = marked(mark)
+    let data = v.r[v.base + o.p2.to_u64()].bytes()
+    let new = c.stored_row(d, t, data, row)?
+    c.record(mut v, mark, SES_INSERT, [], new)?
+}
+/// A row is deleted or overwritten; the new one, if any, is in the registers from p3 on.
+fn Conn.record_delete(mut c: Conn, mut v: Vdbe, o: Ins, i: u64) -> bool needs { Sys } fails { SqlErr } {
+    let mark = o.p4
+    let old = c.row_at(mut v, i, mark)?
+    if (o.p5 & OPF_UPDATE) == 0 { return c.record(mut v, mark, SES_DELETE, old, [])? }
+    let (d, t) = marked(mark)
+    let new: Vec<Val> = []
+    let at = v.base + o.p3.to_u64()
+    for k in 0..old.len() {
+        let x = v.r[at + 1 + k].clone()
+        if k.to_i32() == c.dbs[d].tabs[t].ipk { x = v.r[at].clone() }
+        apply_affinity(mut x, c.dbs[d].tabs[t].cols[k].aff)
+        new.push(move x)
+    }
+    c.record(mut v, mark, SES_UPDATE, old, new)?
+}
+
+// ---------------------------------------------------------------- changesets
+
+/// The rows of a table that were noted, in the order of a changeset.
+pub fn Conn.session_order(c: Conn, id: u64, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for h in c.sessions[id].tabs[i].heads { let e = h; while e >= 0 { out.push(e.cast_unsigned()); e = c.sessions[id].tabs[i].list[e.to_u64()].next } }
+    out
+}
+pub fn Conn.session_head(c: Conn, id: u64, i: u64, patch: bool, mut out: Vec<u8>) {
+    out.push(if patch { 0x50 } else { 0x54 })
+    push_varint(mut out, c.sessions[id].tabs[i].cols.len())
+    for k in c.sessions[id].tabs[i].pk { out.push(k) }
+    out.push_str(c.sessions[id].tabs[i].name)
+    out.push(0)
+}
+/// What has become of a row: `now` is how it is, if it is there.
+pub fn Conn.session_change(c: Conn, id: u64, i: u64, e: u64, now: Option<Vec<Val>>, patch: bool, mut out: Vec<u8>) {
+    let r = c.sessions[id].tabs[i].list[e].clone()
+    let pk = c.sessions[id].tabs[i].pk.clone()
+    let ind: u8 = if r.indirect { 1 } else { 0 }
+    let .Some(row) = now else {
+        if r.op == SES_INSERT { return }
+        out.push(SES_DELETE)
+        out.push(ind)
+        for k in 0..r.old.len() { if !patch || pk[k] != 0 { push_change_value(mut out, r.old[k]) } }
+        return
+    }
+    if r.op == SES_INSERT {
+        out.push(SES_INSERT)
+        out.push(ind)
+        for x in row { push_change_value(mut out, x) }
+        return
+    }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let same = true
+    for k in 0..row.len() {
+        let x: Vec<u8> = []
+        let y: Vec<u8> = []
+        push_change_value(mut x, r.old[k])
+        push_change_value(mut y, row[k])
+        // 0.0 and -0.0 are equal
+        let changed = if r.old[k] is .Real(p) && row[k] is .Real(q) { p != q } else { x != y }
+        if changed { same = false }
+        if !patch { if changed || pk[k] != 0 { for z in x { a.push(z) } } else { a.push(0) } }
+        if changed || (patch && pk[k] != 0) { for z in y { b.push(z) } } else { b.push(0) }
+    }
+    if same { return }
+    out.push(SES_UPDATE)
+    out.push(ind)
+    for z in a { out.push(z) }
+    for z in b { out.push(z) }
+}
+/// The columns that a changeset for a table of the main database has to have; none if there is no such table.
+pub fn Conn.main_columns(mut c: Conn, name: str) -> SesTab needs { Sys } fails { SqlErr } {
+    let t = SesTab { name: name.clone() }
+    c.load(0)?
+    if c.dbs[0].table(name) < 0 { return t }
+    let _ = c.ses_info("main", name, mut t)?
+    t
+}

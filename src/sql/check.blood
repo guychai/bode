@@ -1,0 +1,356 @@
+/// PRAGMA integrity_check: whether every page of a database is where it belongs.
+namespace bode.sql
+
+pub struct PageCheck { msgs: Vec<str> = [], max: u64 = 100, seen: Vec<bool> = [], root: u32 = 0, deep: u32 = 0 }
+fn PageCheck.add(mut k: PageCheck, s: str) { if k.msgs.len() < k.max { k.msgs.push(s.clone()) } }
+
+/// Looks at the pages of all trees with these roots, the free list and what is left over.
+pub fn Bt.check(mut b: Bt, roots: Vec<u32>, max: u64, whole: bool) -> Vec<str> needs { Sys } fails { SqlErr } {
+    let k = PageCheck { max }
+    let n = b.n_pages.to_u64()
+    if n == 0 { return [] }
+    k.seen = Vec.filled(n + 1, false)
+    let lp = b.lock_page().to_u64()
+    if lp <= n { k.seen[lp] = true }
+    if whole {
+        let first = b.header(32)?
+        let count = b.header(36)?
+        b.check_list(mut k, "Freelist: ", true, first, count.to_i64())?
+        if b.auto_vacuum != 0 {
+            let most: u32 = 0
+            for r in roots { if r > most { most = r } }
+            let h = b.header(52)?
+            if most != h { k.add("max rootpage ($most) disagrees with header ($h)") }
+        } else if b.header(64)? != 0 { k.add("incremental_vacuum enabled with a max rootpage of zero") }
+    }
+    for r in roots {
+        if r == 0 { continue }
+        k.root = r
+        if b.auto_vacuum != 0 && r > 1 && whole { b.check_map(mut k, "", r, PM_ROOT, 0)? }
+        let low: i64 = 0
+        let _ = b.check_page(mut k, "", r, mut low, std.i64.MAX, true)?
+    }
+    if whole {
+        for i in 1..n + 1 {
+            let map = b.is_map(i.to_u32())
+            if !k.seen[i] && !map { k.add("Page $i: never used") }
+            if k.seen[i] && map { k.add("Page $i: pointer map referenced") }
+        }
+    }
+    k.msgs
+}
+fn Bt.check_ref(mut b: Bt, mut k: PageCheck, pre: str, no: u32) -> bool {
+    if no == 0 || no > b.n_pages { k.add("${pre}invalid page number $no"); return true }
+    if k.seen[no.to_u64()] { k.add("${pre}2nd reference to page $no"); return true }
+    k.seen[no.to_u64()] = true
+    false
+}
+fn Bt.check_map(mut b: Bt, mut k: PageCheck, pre: str, no: u32, kind: u8, up: u32) needs { Sys } fails { SqlErr } {
+    if no == 0 || no > b.n_pages { return }
+    match try b.get_map(no) {
+        .Err(_) => k.add("${pre}Failed to read ptrmap key=$no"),
+        .Ok((a, p)) => if a != kind || p != up { k.add("${pre}Bad ptr map entry key=$no expected=($kind,$up) got=($a,$p)") },
+    }
+}
+fn Bt.check_list(mut b: Bt, mut k: PageCheck, pre: str, free: bool, first: u32, want: i64) needs { Sys } fails { SqlErr } {
+    let left = want
+    let no = first
+    let errs = k.msgs.len()
+    while no != 0 && k.msgs.len() < k.max {
+        if b.check_ref(mut k, pre, no) { break }
+        left -= 1
+        let i = b.page(no) catch { e => { k.add("${pre}failed to get page $no"); break } }
+        let next = be32(b.pages[i].data, 0)
+        if free {
+            let n = be32(b.pages[i].data, 4).to_u64()
+            if b.auto_vacuum != 0 { b.check_map(mut k, pre, no, PM_FREE, 0)? }
+            if n > b.usable / 4 - 2 { k.add("${pre}freelist leaf count too big on page $no"); left -= 1 }
+            else {
+                let leaves: Vec<u32> = []
+                let i2 = b.page(no)?
+                for j in 0..n { leaves.push(be32(b.pages[i2].data, 8 + j * 4)) }
+                for l in leaves { if b.auto_vacuum != 0 { b.check_map(mut k, pre, l, PM_FREE, 0)? }; let _ = b.check_ref(mut k, pre, l) }
+                left -= n.to_i64()
+            }
+        } else if b.auto_vacuum != 0 && left > 0 { b.check_map(mut k, pre, next, PM_OVER2, no)? }
+        no = next
+    }
+    if left != 0 && errs == k.msgs.len() { k.add("$pre${if free { "size" } else { "overflow list length" }} is ${want - left} but should be $want") }
+}
+/// Returns how deep the tree below a page is.
+fn Bt.check_page(mut b: Bt, mut k: PageCheck, pre: str, no: u32, mut low: i64, high: i64, top: bool) -> i32 needs { Sys } fails { SqlErr } {
+    // a damaged file may have any chain of pages
+    if k.deep > 100 { k.add("Tree ${k.root} page $no: too many levels"); return 0 }
+    k.deep += 1
+    let r = try b.check_page_here(mut k, pre, no, mut low, high, top)
+    k.deep -= 1
+    r?
+}
+fn Bt.check_page_here(mut b: Bt, mut k: PageCheck, pre0: str, no: u32, mut low: i64, high: i64, top: bool) -> i32 needs { Sys } fails { SqlErr } {
+    if k.msgs.len() >= k.max { return 0 }
+    let pre = if top { "Tree ${k.root} page ${k.root}: " } else { pre0.clone() }
+    if no == 0 { return 0 }
+    if b.check_ref(mut k, pre, no) { return 0 }
+    let here = "Tree ${k.root} page $no: "
+    let i = b.page(no) catch { e => { k.add("${here}unable to get the page. error code=${e.code}"); return 0 } }
+    b.pages[i].init = false
+    let parsed = try b.parse(i)
+    if parsed is .Err(e) { k.add("${here}btreeInitPage() returns error code ${e.code}"); return 0 }
+    if (try b.free_bytes(i)) is .Err(_) { k.add("${here}free space corruption"); return 0 }
+    // the page may leave the cache while others are looked at
+    let d = b.pages[i].data.clone()
+    let h = b.pages[i].hdr
+    let leaf = b.pages[i].leaf
+    let intkey = b.pages[i].intkey
+    let ncell = b.pages[i].ncell
+    let cells = b.pages[i].cells
+    let content = be16(d, h + 5).to_u64()
+    if content == 0 { content = 65536 }
+    let depth: i32 = 0
+    let max = high
+    let equal = true
+    let cover = true
+    let used: Vec<(u64, u64)> = []
+    if !leaf {
+        let c = be32(d, h + 8)
+        let p = "Tree ${k.root} page $no right child: "
+        if b.auto_vacuum != 0 { b.check_map(mut k, p, c, PM_NODE, no)? }
+        let m: i64 = max
+        depth = b.check_page(mut k, p, c, mut m, max, false)?
+        max = m
+        equal = false
+    }
+    let j = ncell
+    while j > 0 && k.msgs.len() < k.max {
+        j -= 1
+        let p = "Tree ${k.root} page $no cell $j: "
+        let at = be16(d, cells + j * 2).to_u64()
+        if at < content || at + 4 > b.usable { k.add("${p}Offset $at out of range $content..${b.usable - 4}"); cover = false; continue }
+        let c = b.read_cell(d.view_of(), at, leaf, intkey)
+        if at + c.size > b.usable { k.add("${p}Extends off end of page"); cover = false; continue }
+        if intkey {
+            if if equal { c.rowid > max } else { c.rowid >= max } { k.add("${p}Rowid ${c.rowid} out of order") }
+            max = c.rowid
+            equal = false
+        }
+        if c.len > c.local {
+            let pages = (c.len - c.local + b.usable - 5) / (b.usable - 4)
+            if b.auto_vacuum != 0 { b.check_map(mut k, p, c.overflow, PM_OVER1, no)? }
+            b.check_list(mut k, p, false, c.overflow, pages.to_i64())?
+        }
+        if !leaf {
+            let ch = be32(d, at)
+            if b.auto_vacuum != 0 { b.check_map(mut k, p, ch, PM_NODE, no)? }
+            let m: i64 = max
+            let q = b.check_page(mut k, p, ch, mut m, max, false)?
+            max = m
+            equal = false
+            if q != depth { k.add("${p}Child page depth differs"); depth = q }
+        }
+        used.push((at, at + c.size - 1))
+    }
+    low = max
+    if cover && k.msgs.len() < k.max {
+        let at = be16(d, h + 1).to_u64()
+        while at != 0 { let n = be16(d, at + 2).to_u64(); used.push((at, at + n - 1)); at = be16(d, at).to_u64() }
+        used.sort_by { x, y => x.0.cmp(y.0) }
+        let frag: u64 = 0
+        let end = content - 1
+        let clash = false
+        for (s, e) in used {
+            if s <= end && end + 1 != s { k.add("${here}Multiple uses for byte $s of page $no"); clash = true; break }
+            frag += s - end - 1
+            end = e
+        }
+        frag += b.usable - end - 1
+        if !clash && frag != d[h + 7].to_u64() { k.add("${here}Fragmentation of $frag bytes reported as ${d[h + 7]} on page $no") }
+    }
+    depth + 1
+}
+
+// ---------------------------------------------------------------- rows
+
+fn Conn.integrity(mut c: Conn, d: i64, arg: Option<str>, quick: bool) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let max: i64 = 100
+    let only: str = ""
+    if arg is .Some(z) {
+        let b: [u8] = z
+        let digits = b.len() > 0
+        for x in b { if !is_digit(x) { digits = false } }
+        if digits { max = read_integer(b); if max <= 0 { max = 100 } } else { only = z }
+    }
+    let out: Vec<Vec<Val>> = []
+    if only != "" {
+        let found = false
+        for i in 0..c.dbs.len() { if d < 0 || d == i.to_i64() { c.load(i)?; let q = lower_name(only); if c.dbs[i].table(only) >= 0 || q == "sqlite_schema" || q == "sqlite_master" { found = true } } }
+        if !found { fail logic_err("no such table: $only") }
+    }
+    for i in 0..c.dbs.len() {
+        if d >= 0 && d != i.to_i64() { continue }
+        if i == 1 && !c.temp_used() { continue }
+        c.load(i)?
+        c.begin(i, false, false)?
+        let bt = c.dbs[i].bt
+        let roots: Vec<u32> = if only == "" { [1] } else { [] }
+        let tabs: Vec<u64> = []
+        let q = c.dbs[i].tabs.len()
+        while q > 0 {
+            q -= 1
+            let k = c.dbs[i].tabs[q].kind
+            if only != "" && !eq_name(c.dbs[i].tabs[q].name, only) { continue }
+            if k == 't' {
+                if q > 0 { roots.push(c.dbs[i].tabs[q].root) }
+                for x in c.dbs[i].tabs[q].indexes { if !roots.contains(x.root) { roots.push(x.root) } }
+            }
+            if k == 't' || k == 'x' { tabs.push(q) }
+        }
+        let msgs = c.bts[bt].check(roots, max.to_u64(), only == "")?
+        if msgs.len() > 0 {
+            let text = "*** in database ${c.dbs[i].name} ***"
+            for m in msgs { text.push("\n"); text.push(m) }
+            out.push([text_val(text)])
+            max -= 1
+        }
+        for t in tabs { if max > 0 { c.check_rows(TabRef { db: i.to_u32(), no: t.to_u32() }, quick, mut max, mut out)? } }
+    }
+    if out.len() == 0 { return row_text("ok") }
+    out
+}
+fn say(mut out: Vec<Vec<Val>>, mut max: i64, s: str) { if max > 0 { out.push([text_val(s)]); max -= 1 } }
+
+struct IxCheck { ix: Index, at: u64 = 0, cond: u64 = 0, count: u64 = 0, cur: Cursor = Cursor {} }
+/// Compares the rows of a table with its indexes and its constraints.
+fn Conn.check_rows(mut c: Conn, r: TabRef, quick: bool, mut max: i64, mut out: Vec<Vec<Val>>) needs { Sys } fails { SqlErr } {
+    let i = r.db.to_u64()
+    let t = c.dbs[i].tabs[r.no.to_u64()].clone()
+    if t.kind == 'x' { c.vt_integrity(r, mut max, mut out)?; return }
+    if r.no == 0 { return }
+    let bt = c.dbs[i].bt
+    // the key of the row, all columns, then what each index and each check has to say
+    let names: Vec<str> = ["rowid", "_rowid_", "oid"]
+    let row = ""
+    if !t.without_rowid { for n in names { if t.find(n) < 0 { row = n.clone(); break } } }
+    let sql = "SELECT ${if row == "" { "NULL" } else { row }}"
+    let ncol = t.cols.len()
+    for q in t.cols { sql.push(", "); sql.push(quote_id(q.name)) }
+    let n = ncol + 1
+    let list: Vec<IxCheck> = []
+    if !quick {
+        for x in t.indexes {
+            if t.without_rowid && x.kind == 'p' { continue }
+            let k = IxCheck { ix: x.clone(), at: n }
+            for q in x.cols { sql.push(", "); sql.push(if q.col == -1 { if row == "" { "NULL" } else { row.clone() } } else if q.col >= 0 { quote_id(t.cols[q.col.to_u64()].name) } else { "(${q.expr})" }); n += 1 }
+            if x.where_ != "" { k.cond = n; n += 1; sql.push(", (${x.where_})") }
+            k.cur.root = x.root
+            k.cur.index = true
+            k.cur.info = c.key_info(x)
+            list.push(move k)
+        }
+    } else { for x in t.indexes { if !(t.without_rowid && x.kind == 'p') && x.where_ == "" { let k = IxCheck { ix: x.clone() }; list.push(move k) } } }
+    let checks = n
+    if !c.flag(CF_IGNORE_CHECK) { for k in t.checks { sql.push(", (${k.text})") } }
+    sql.push(" FROM ${quote_id(c.dbs[i].name)}.${quote_id(t.name)} NOT INDEXED")
+    let auth = c.auth_on
+    c.auth_on = false
+    let p = try c.prepare(sql, [])
+    c.auth_on = auth
+    if p is .Err(e) && e.msg.starts_with("no such function: ") { fail logic_err("unknown function: ${e.msg[18..e.msg.len()]}()") }
+    let s = p?.stmt.to_u64()
+    let rows: u64 = 0
+    let res = try c.check_each(s, bt, t, mut list, checks, quick, mut rows, mut max, mut out)
+    c.finalize(s)
+    res?
+    for k in 0..list.len() {
+        if list[k].ix.where_ != "" && quick { continue }
+        let have = c.bts[bt].count(list[k].ix.root)?
+        if have != (if quick { rows } else { list[k].count }) { say(mut out, mut max, "wrong # of entries in index ${list[k].ix.name}") }
+    }
+}
+fn Conn.key_info(c: Conn, x: Index) -> KeyInfo {
+    let k = KeyInfo { n: x.cols.len(), enc: c.default_enc }
+    for q in x.cols { k.coll.push(if q.coll == 255 { 0 } else { q.coll }); k.order.push(if q.desc { 1 } else { 0 }) }
+    k
+}
+fn Conn.check_each(mut c: Conn, s: u64, bt: u64, t: Table, mut list: Vec<IxCheck>, checks: u64, quick: bool, mut rows: u64, mut max: i64, mut out: Vec<Vec<Val>>) needs { Sys } fails { SqlErr } {
+    let ncol = t.cols.len()
+    while max > 0 {
+        let k = c.step(s)?
+        if k == ST_DONE { break }
+        if k == ST_HOST { fail logic_err("a function of the program cannot be called here") }
+        rows += 1
+        let at = c.stmts[s].row_at
+        let v = c.stmts[s].r[at..at + c.stmts[s].row_n].to_vec()
+        for j in 0..ncol {
+            let q = t.cols[j].clone()
+            if t.ipk == j.to_i32() { continue }
+            let x = v[j + 1].clone()
+            if x is .Null { if q.not_null != 0 { say(mut out, mut max, "NULL value in ${t.name}.${q.name}") }; continue }
+            if q.gen == 1 { continue }
+            if t.strict {
+                let l = lower_name(q.typ)
+                let ok = match l { "any" => true, "int" | "integer" => x is .Int(_), "real" => x.is_number(), "text" => x.is_text(), _ => x is .Blob(_) }
+                if !ok { say(mut out, mut max, "non-${upper_name(q.typ)} value in ${t.name}.${q.name}") }
+            } else if q.aff == AFF_TEXT { if x.is_number() { say(mut out, mut max, "NUMERIC value in ${t.name}.${q.name}") } }
+            else if q.aff >= AFF_NUMERIC && x.is_text() { let y = x.clone(); apply_affinity(mut y, AFF_NUMERIC); if y.is_number() { say(mut out, mut max, "TEXT value in ${t.name}.${q.name}") } }
+        }
+        for j in 0..t.checks.len() { if checks + j < v.len() && !(v[checks + j] is .Null) && !v[checks + j].truth() { say(mut out, mut max, "CHECK constraint failed in ${t.name}") } }
+        if quick { continue }
+        for m in 0..list.len() {
+            if list[m].cond != 0 && !v[list[m].cond].truth() { continue }
+            list[m].count += 1
+            let n = list[m].ix.cols.len()
+            let a = list[m].at
+            let key = v[a..a + n].to_vec()
+            let found = c.bts[bt].seek_key(mut list[m].cur, key.view_of(), 0)? == 0 && list[m].cur.state == CU_VALID
+            if !found { say(mut out, mut max, "row $rows missing from index ${list[m].ix.name}"); continue }
+            if list[m].ix.uniq != 0 {
+                let u = list[m].ix.n_key
+                let null = false
+                for y in key[0..u] { if y is .Null { null = true } }
+                if !null && c.bts[bt].next(mut list[m].cur)? {
+                    let rec: Vec<u8> = []
+                    c.bts[bt].data(mut list[m].cur, mut rec)?
+                    if record_cmp(rec.view_of(), key[0..u], list[m].cur.info, 0) == 0 { say(mut out, mut max, "non-unique entry in index ${list[m].ix.name}") }
+                }
+            }
+        }
+    }
+}
+
+/// PRAGMA foreign_key_check
+fn Conn.fk_check(mut c: Conn, d: i64, arg: Option<str>) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let out: Vec<Vec<Val>> = []
+    let list: Vec<TabRef> = []
+    if arg is .Some(_) {
+        let .Some(r) = c.pragma_find(d, arg)? else { fail logic_err("no such table: ${arg ?? ""}") }
+        list.push(r)
+    } else {
+        let i = (if d < 0 { 0 } else { d }).to_u64()
+        c.load(i)?
+        let q = c.dbs[i].tabs.len()
+        while q > 1 { q -= 1; if c.dbs[i].tabs[q].kind == 't' { list.push(TabRef { db: i.to_u32(), no: q.to_u32() }) } }
+    }
+    for r in list {
+        let i = r.db.to_u64()
+        let t = c.dbs[i].tabs[r.no.to_u64()].clone()
+        let db = quote_id(c.dbs[i].name)
+        for k in 0..t.fks.len() {
+            let f = t.fks[t.fks.len() - 1 - k].clone()
+            let row = if t.without_rowid { "NULL" } else { "c.rowid" }
+            let sql = "SELECT $row FROM $db.${quote_id(t.name)} AS c WHERE "
+            for j in 0..f.cols.len() { if j > 0 { sql.push(" AND ") }; sql.push("c.${quote_id(t.cols[f.cols[j].to_u64()].name)} IS NOT NULL") }
+            let p = c.dbs[i].table(f.to)
+            if p >= 0 && c.dbs[i].tabs[p.to_u64()].kind == 't' {
+                let pt = c.dbs[i].tabs[p.to_u64()].clone()
+                let cols: Vec<str> = []
+                let q = fk_locate(pt, t.name, f)?
+                for x in q.to { cols.push(pt.cols[x.to_u64()].name.clone()) }
+                sql.push(" AND NOT EXISTS(SELECT 1 FROM $db.${quote_id(pt.name)} AS p WHERE ")
+                for j in 0..f.cols.len() { if j > 0 { sql.push(" AND ") }; sql.push("p.${quote_id(cols[j])}=+c.${quote_id(t.cols[q.cols[j].to_u64()].name)}") }
+                sql.push(")")
+            }
+            for x in c.query(sql)? { out.push([text_val(t.name), x[0].clone(), text_val(f.to), .Int(k.to_i64())]) }
+        }
+    }
+    out
+}
