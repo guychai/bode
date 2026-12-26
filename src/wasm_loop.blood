@@ -32,7 +32,24 @@ pub const WS_SPANS: u64 = 13
 pub const WS_LIMIT: u64 = 14
 /// How many more turns of loops until the next look at whether to stop.
 pub const WS_TURNS: u64 = 15
-pub const WS_COUNT: u64 = 16
+/// For machine code (wasm_jit_run.blood): the machine's stack when it was entered, how many instructions it may do in tests, and where it
+/// leaves its registers.
+pub const WS_NATIVE: u64 = 16
+pub const WS_FUEL: u64 = 17
+pub const WS_REGS: u64 = 18
+pub const WS_VECS: u64 = 34
+/// Where a function has to return to, if its results lie over the place in the frame where that was.
+pub const WS_BACK: u64 = 66
+/// See `WasmStore.places` and `WasmStore.rows`.
+pub const WS_PLACES: u64 = 68
+pub const WS_ROWS: u64 = 69
+pub const WS_PLACED: u64 = 70
+pub const WS_COUNT: u64 = 71
+
+/// Words before the first instruction of a function (see `WasmFn.body`).
+pub const WASM_HEAD: u64 = 3
+/// Such a word counts down to the time when machine code is made; a larger number is its address, 0 that there will be none.
+pub const HEAT_TOP: u64 = 1 << 20
 
 
 // ---------------------------------------------------------------- memory
@@ -73,6 +90,15 @@ fn xc(fp: u64, w: u64) -> u64 { fp + ((w >> 45) & 0x7FFF8) }
 
 // ---------------------------------------------------------------- the loop
 
+/// The address in a word that may have one of machine code.
+/// The bits; of a NaN, those the processor makes itself, as in V8.
+@inline(always)
+fn usual32(v: f32) -> u64 { if v != v { 0xFFC00000 } else { v.to_bits().to_u64() } }
+@inline(always)
+fn usual64(v: f64) -> u64 { if v != v { 0xFFF8000000000000 } else { v.to_bits() } }
+@inline(always)
+fn hot(w: u64) -> bool { w > HEAT_TOP }
+
 /// Runs from the state at address `st` on, and returns the event that ended it.
 @c_fn("bode_wasm_exec") @overflow(wrap)
 pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
@@ -96,7 +122,7 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
         let w = g64(m, pc)
         pc += 8
         match (w & 0xFFFF).to_u16() {
-            // calls and returns
+            // calls and returns; the word before the place where a call goes on is for the address of machine code
             WO_TRAP => break TRAP_UNREACHABLE,
             WO_RET1 => {
                 let x = g64(m, xa(fp, w))
@@ -106,12 +132,16 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 s64(mut m, fp, x)
                 fp = prev
                 if pc == ELSEWHERE { break EV_RETURN }
+                let to = g64(m, pc - 8)
+                if hot(to) { fun = to; break EV_NATIVE }
             },
             WO_RET0 => {
                 let h = xa(fp, w)
                 pc = g64(m, h)
                 fp = g64(m, h + 8)
                 if pc == ELSEWHERE { break EV_RETURN }
+                let to = g64(m, pc - 8)
+                if hot(to) { fun = to; break EV_NATIVE }
             },
             WO_RET2 => {
                 let x = g64(m, xa(fp, w))
@@ -123,6 +153,8 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 s64(mut m, fp + 8, y)
                 fp = prev
                 if pc == ELSEWHERE { break EV_RETURN }
+                let to = g64(m, pc - 8)
+                if hot(to) { fun = to; break EV_NATIVE }
             },
             WO_RETN => {
                 let from = xa(fp, w)
@@ -132,11 +164,21 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 for i in 0..w >> 48 { s64(mut m, fp + i * 8, g64(m, from + i * 8)) }
                 fp = prev
                 if pc == ELSEWHERE { break EV_RETURN }
+                let to = g64(m, pc - 8)
+                if hot(to) { fun = to; break EV_NATIVE }
             },
             WO_CALL => {
                 let code = g64(m, entries + (w >> 32 << 3))
                 let to = xa(fp, w)
+                pc += 8
                 if code == 0 { fun = g32(m, funcs + (w >> 32 << 2)).to_u64(); base = to; break EV_CALL }
+                let heat = g64(m, code + 16)
+                if heat != 0 {
+                    base = to
+                    if hot(heat) { fun = heat; break EV_NATIVE }
+                    s64(mut m, code + 16, heat - 1)
+                    if heat == 1 { fun = g32(m, funcs + (w >> 32 << 2)).to_u64(); break EV_HOT }
+                }
                 let head = g64(m, code)
                 if to + ((head & M32) << 3) > limit { break EV_OVERFLOW }
                 let h = to + ((head >> 29) & 0x7FFF8)
@@ -145,9 +187,9 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 s64(mut m, h, pc)
                 s64(mut m, h + 8, fp)
                 fp = to
-                pc = code + 16
+                pc = code + WASM_HEAD * 8
             },
-            WO_CALL_IMPORT => { fun = g32(m, funcs + (w >> 32 << 2)).to_u64(); base = xa(fp, w); break EV_CALL },
+            WO_CALL_IMPORT => { pc += 8; fun = g32(m, funcs + (w >> 32 << 2)).to_u64(); base = xa(fp, w); break EV_CALL },
             WO_CALL_INDIRECT | WO_TAIL_INDIRECT | WO_CALL_REF | WO_TAIL_REF => {
                 let op = (w & 0xFFFF).to_u16()
                 let r: u64 = 0
@@ -173,8 +215,15 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 let tail = op == WO_TAIL_INDIRECT || op == WO_TAIL_REF
                 // perhaps of a subtype
                 if sort & M32 != ty { extra = ty; break if tail { EV_CHECK_TAIL } else { EV_CHECK } }
-                if tail { pc += 8; break EV_TAIL }
+                pc += 8
+                if tail { break EV_TAIL }
                 if code == 0 || sort >> 32 != inst { break EV_CALL }
+                let heat = g64(m, code + 16)
+                if heat != 0 {
+                    if hot(heat) { fun = heat; break EV_NATIVE }
+                    s64(mut m, code + 16, heat - 1)
+                    if heat == 1 { break EV_HOT }
+                }
                 let head = g64(m, code)
                 if to + ((head & M32) << 3) > limit { break EV_OVERFLOW }
                 let h = to + ((head >> 29) & 0x7FFF8)
@@ -183,7 +232,7 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
                 s64(mut m, h, pc)
                 s64(mut m, h + 8, fp)
                 fp = to
-                pc = code + 16
+                pc = code + WASM_HEAD * 8
             },
             WO_TAIL | WO_TAIL_IMPORT => {
                 fun = g32(m, funcs + (w >> 32 << 2)).to_u64()
@@ -353,8 +402,8 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
             WO_SUBF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f32.from_bits(x.to_u32()) - std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
             WO_MULF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f32.from_bits(x.to_u32()) * std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
             WO_DIVF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f32.from_bits(x.to_u32()) / std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
-            WO_MINF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), std.f32.minimum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
-            WO_MAXF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), std.f32.maximum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())).to_bits().to_u64()) },
+            WO_MINF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), usual32(std.f32.minimum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())))) },
+            WO_MAXF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), usual32(std.f32.maximum(std.f32.from_bits(x.to_u32()), std.f32.from_bits(y.to_u32())))) },
             WO_COPYSIGNF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (x & 0x7FFFFFFF) | (y & 0x80000000)) },
             WO_EQF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), if std.f32.from_bits(x.to_u32()) == std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
             WO_NEF32 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), if std.f32.from_bits(x.to_u32()) != std.f32.from_bits(y.to_u32()) { 1 } else { 0 }) },
@@ -371,8 +420,8 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
             WO_SUBF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f64.from_bits(x) - std.f64.from_bits(y)).to_bits()) },
             WO_MULF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f64.from_bits(x) * std.f64.from_bits(y)).to_bits()) },
             WO_DIVF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (std.f64.from_bits(x) / std.f64.from_bits(y)).to_bits()) },
-            WO_MINF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), std.f64.minimum(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits()) },
-            WO_MAXF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), std.f64.maximum(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits()) },
+            WO_MINF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), usual64(std.f64.minimum(std.f64.from_bits(x), std.f64.from_bits(y)))) },
+            WO_MAXF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), usual64(std.f64.maximum(std.f64.from_bits(x), std.f64.from_bits(y)))) },
             WO_COPYSIGNF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), (x & 0x7FFFFFFFFFFFFFFF) | (y & 0x8000000000000000)) },
             WO_EQF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), if std.f64.from_bits(x) == std.f64.from_bits(y) { 1 } else { 0 }) },
             WO_NEF64 => { let x = g64(m, xb(fp, w)); let y = g64(m, xc(fp, w)); s64(mut m, xa(fp, w), if std.f64.from_bits(x) != std.f64.from_bits(y) { 1 } else { 0 }) },
@@ -414,7 +463,18 @@ pub fn wasm_exec(mut m: [u8], st: u64) -> u32 {
             WO_F64_F32 => { let x = g64(m, xb(fp, w)); s64(mut m, xa(fp, w), std.f32.from_bits(x.to_u32()).to_f64().to_bits()) },
             // the rest
             WO_EXT => break EV_EXT,
-            WO_LOOP => { let n = g64(m, st + WS_TURNS * 8); s64(mut m, st + WS_TURNS * 8, n - 1); if n == 0 { break EV_LOOP } },
+            WO_LOOP => {
+                let heat = g64(m, pc)
+                pc += 8
+                let n = g64(m, st + WS_TURNS * 8)
+                s64(mut m, st + WS_TURNS * 8, n - 1)
+                if n == 0 { break EV_LOOP }
+                if heat != 0 {
+                    if hot(heat) { fun = heat; break EV_NATIVE }
+                    s64(mut m, pc - 8, heat - 1)
+                    if heat == 1 { break EV_HOT_LOOP }
+                }
+            },
             WO_SIMD => { wasm_simd(mut m, fp, w, g64(m, pc)); pc += 8 },
             _ => break TRAP_UNREACHABLE,
         }
