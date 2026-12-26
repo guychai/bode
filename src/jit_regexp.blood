@@ -1,0 +1,1565 @@
+/// The JIT: regular expressions.
+///
+/// A program of the matcher (regexp_exec.blood) that is used often is translated to machine code, which finds the same matches with the same
+/// captures. Nothing of it depends on the rest of the engine, so it has memory of its own and goes only with its program, or all at once when
+/// that memory is full.
+///
+/// Machine code works on one block of words: what `RW_*` says, then the captures, the registers of loops and two words for each lookaround.
+/// Its stack of choices is a vector. An entry ends with the address of the code that takes it off and goes on there, so that failing is
+/// a jump to what is on top. Nothing is called from machine code: it leaves with the number of what it needs (`RS_*`) and is
+/// entered again where it was.
+///
+/// What makes it fast is what it does not do. `rx_firsts` tells which units a way can start with: a choice between ways that no unit has in
+/// common is only a look at the next one, and a repetition whose units cannot be what follows never gives any back. A capture or a register is
+/// saved on the stack only if a choice below could go on and read it (`live`, `below`).
+namespace bode
+
+// Places in the block, in bytes.
+const RW_INPUT: i32 = 0
+const RW_LEN: i32 = 8
+/// Where the attempt being made began.
+const RW_START: i32 = 16
+const RW_STACK: i32 = 24
+/// Address up to which the stack may be written without asking.
+const RW_LIMIT: i32 = 32
+/// Height of the stack in bytes, while outside.
+const RW_SP: i32 = 40
+const RW_POS: i32 = 48
+const RW_FUEL: i32 = 56
+/// Where to go on.
+const RW_RESUME: i32 = 64
+const RW_A: i32 = 72
+const RW_B: i32 = 80
+const RW_C: i32 = 88
+const RW_STICKY: i32 = 96
+/// The instruction that asks for help.
+const RW_PC: i32 = 104
+/// Where a repetition began.
+const RW_FROM: i32 = 112
+const RW_SLOTS: u64 = 16
+
+/// Room at the end of the stack for what is pushed after one look at the limit.
+const RX_SPARE: u64 = 16
+
+// How machine code is left.
+const RS_NONE: u64 = 0
+const RS_FOUND: u64 = 1
+/// The stack is full.
+const RS_GROW: u64 = 2
+/// No fuel left.
+const RS_PAUSE: u64 = 3
+/// A backreference that is compared in Blood.
+const RS_BACKREF: u64 = 4
+
+// Registers: rdi the block, rsi the input, rdx the position in it, rcx its length, r8 the stack, r11 the fuel. rax, r9 and r10 are free.
+
+/// Most programs need little: the memory is small until it was full once.
+const RX_REGION: u64 = 0x200000
+const RX_REGION_LARGE: u64 = 0x2000000
+/// Searches with a pattern before it is compiled, and failed paths that one search may have before.
+const RX_HEAT: u32 = 60
+const RX_LONG: u64 = 1500
+const RX_NEVER: u32 = 0xFFFFFFFF
+/// Largest machine code of one pattern.
+const RX_MOST: u64 = 0x80000
+
+/// What belongs to a program, by its number: not part of RxProg, which goes into snapshots.
+@derive(Copy)
+pub struct RxHot {
+    heat: u32 = 0
+    /// Captures, registers and words for lookarounds.
+    slots: u32 = 0
+    /// Address of its machine code, 0 for none.
+    at: u64 = 0
+}
+
+/// Memory for the machine code of all patterns.
+pub struct RxRoom {
+    size: u64 = RX_REGION
+    base: u64 = 0
+    used: u64 = 0
+    enter: u64 = 0
+    grow: u64 = 0
+    pause: u64 = 0
+    backref: u64 = 0
+    /// Searches that wait outside of machine code, which has to stay until they go on.
+    busy: u64 = 0
+    off: bool = false
+    words: Vec<u64> = []
+    stack: Vec<u64> = []
+}
+
+// ---------------------------------------------------------------- which units
+
+/// What a way through a program can begin with: any of the units in `set`, the end of the input, or `any`thing, which includes nothing at all.
+priv struct RxFirst {
+    any: bool = true
+    end: bool = false
+    set: Vec<u32> = []
+}
+
+priv fn disjoint(a: [u32], b: [u32]) -> bool { set_intersect(a, b).len() == 0 }
+
+/// The characters that a CHAR, SET or STAR takes, with the case folding and the inversion worked out.
+priv fn rx_taken(p: RxProg, t: RxTables, ins: RxIns) -> Vec<u32> {
+    let is_char = ins.op == RO_CHAR || (ins.op == RO_STAR && ins.flag & RIF_ISCHAR != 0)
+    let icase = ins.flag & RIF_ICASE != 0
+    let set: Vec<u32> = if is_char { [ins.a, ins.a] } else { p.sets[ins.a.to_u64()].clone() }
+    if icase {
+        // those that are themselves in canonical form, and those whose canonical form is in the set
+        let folded: Vec<u32> = []
+        let moved: Vec<u32> = []
+        let n = if p.unicode { t.fold_from.len() } else { t.upper_from.len() }
+        for i in 0..n {
+            let from = if p.unicode { t.fold_from[i] } else { t.upper_from[i] }
+            let to = if p.unicode { t.fold_to[i] } else { t.upper_to[i] }
+            if if is_char { from == ins.a } else { set_contains(set.view_of(), from) } { moved.push(from); moved.push(from) }
+            if if is_char { to == ins.a } else { set_contains(set.view_of(), to) } { folded.push(from); folded.push(from) }
+        }
+        if moved.len() > 0 { let m = set_normalize(moved.view_of()); set = set_subtract(set.view_of(), m.view_of()) }
+        if folded.len() > 0 { set = set_union(set.view_of(), folded.view_of()) }
+    }
+    if !is_char && ins.flag & RIF_INV != 0 { set = set_complement(set.view_of()) }
+    if !p.unicode { set = set_intersect(set.view_of(), [0, 0xFFFF]) }
+    set
+}
+
+/// The units that characters of a set begin with.
+priv fn rx_first_units(set: [u32]) -> Vec<u32> {
+    let out = set_intersect(set, [0, 0xFFFF])
+    let far = set_intersect(set, [0x10000, RX_MAXCP])
+    if far.len() == 0 { return out }
+    for i in 0..far.len() { out.push(0xD800 + ((far[i] - 0x10000) >> 10)) }
+    set_normalize(out.view_of())
+}
+
+const RX_LINE_ENDS: [u32; 6] = [10, 10, 13, 13, 0x2028, 0x2029]
+
+// ---------------------------------------------------------------- translating
+
+priv const RC_HIGH: u8 = 0
+priv const RC_GROW: u8 = 1
+/// The other way of a choice.
+priv const RC_OTHER: u8 = 2
+priv const RC_STAR: u8 = 3
+/// Puts a slot back.
+priv const RC_SLOT: u8 = 4
+priv const RC_PAUSE: u8 = 5
+
+/// Code that goes behind the rest because it is needed less often.
+priv struct RxLate {
+    kind: u8
+    label: u32
+    /// Where to go on, by kind.
+    x: u32 = 0
+    y: u32 = 0
+    top: u32 = 0
+    set: Vec<u32> = []
+}
+
+priv struct Rc {
+    a: Asm
+    /// By instruction: its code, what it takes, and what the ways of a choice, or what comes after a repetition, begin with.
+    at: Vec<u32> = []
+    taken: Vec<Vec<u32>> = []
+    one: Vec<RxFirst> = []
+    two: Vec<RxFirst> = []
+    /// It leaves a choice on the stack.
+    leaves: Vec<bool> = []
+    /// Something jumps there.
+    target: Vec<bool> = []
+    /// Bits for slots by instruction, `wide` words for each: those read before they are written from there on; and those that a choice
+    /// on the stack may read when it goes on, with a last bit that says whether there may be a choice at all.
+    wide: u64 = 1
+    live: Vec<u64> = []
+    below: Vec<u64> = []
+    nslots: u64 = 0
+    ncaps: u64 = 0
+    /// Of loops: whether they count, and whether they have to look for rounds that take nothing.
+    counts: Vec<bool> = []
+    empties: Vec<bool> = []
+    /// LOOK of each LOOK_END, and the first of its two slots by LOOK.
+    look_of: Vec<u32> = []
+    look_slot: Vec<u32> = []
+    slot_label: Vec<u32> = []
+    late: Vec<RxLate> = []
+    /// All slots, with those of lookarounds.
+    total: u64 = 0
+    /// Units below 256, one bit for each set in tables of bytes.
+    sets: Vec<Vec<u32>> = []
+    tables: Vec<u32> = []
+    /// 16 bytes of the same unit.
+    splats: Vec<(u32, u32)> = []
+    fail: u32 = 0
+    pop: u32 = 0
+    next: u32 = 0
+    none: u32 = 0
+    unicode: bool = false
+}
+
+@inline
+priv fn slot(i: u64) -> Mem { mem(RDI, ((RW_SLOTS + i) * 8).to_i32()) }
+@inline
+priv fn word(at: i32) -> Mem { mem(RDI, at) }
+/// The unit `by` after the position.
+@inline
+priv fn unit(by: i32) -> Mem { mem_x(RSI, RDX, 1, by * 2) }
+
+priv fn Rc.is_below(c: Rc, pc: u64, bit: u64) -> bool { (c.below[pc * c.wide + bit / 64] >> (bit % 64).to_u32()) & 1 != 0 }
+priv fn Rc.may_fail_back(c: Rc, pc: u64) -> bool { c.is_below(pc, c.nslots) }
+priv fn Rc.failing(c: Rc, pc: u64) -> u32 { if c.may_fail_back(pc) { c.fail } else { c.next } }
+
+/// Where ways from `pc` on can begin. Gives up after a number of instructions.
+priv fn Rc.firsts(c: Rc, p: RxProg, pc: u64) -> RxFirst {
+    let r = RxFirst { any: false }
+    let seen: Vec<u64> = []
+    let work: Vec<u64> = [pc]
+    let raw: Vec<u32> = []
+    while work.try_pop() is .Some(w) {
+        if seen.contains(w) { continue }
+        seen.push(w)
+        if seen.len() > 60 || raw.len() > 4000 { return RxFirst {} }
+        let ins = p.code[w]
+        match ins.op {
+            RO_CHAR | RO_SET | RO_STAR => {
+                if ins.flag & RIF_BACK != 0 { return RxFirst {} }
+                for u in rx_first_units(c.taken[w].view_of()) { raw.push(u) }
+                if ins.op == RO_STAR && ins.min == 0 { work.push(w + 1) }
+            },
+            RO_JMP => work.push(ins.a.to_u64()),
+            RO_SPLIT => { work.push(ins.a.to_u64()); work.push(ins.b.to_u64()) },
+            // a lookaround only makes fewer places possible
+            RO_LOOK => work.push(ins.a.to_u64()),
+            // the first round of a loop that has to go round
+            RO_REP_INIT => work.push(if p.code[w + 1].min > 0 { p.code[w + 1].b.to_u64() } else { w + 1 }),
+            RO_REP_LOOP => { work.push(ins.b.to_u64()); work.push(ins.c.to_u64()) },
+            RO_REP_END => work.push(ins.b.to_u64()),
+            RO_SAVE | RO_BOL | RO_WORDB | RO_REP_ENTER => work.push(w + 1),
+            RO_EOL => { r.end = true; if ins.flag & RIF_MULTI != 0 { for u in RX_LINE_ENDS { raw.push(u) } } },
+            RO_BUF => if ins.a == 0 { work.push(w + 1) } else { r.end = true; if ins.a == 2 { for u in RX_LINE_ENDS { raw.push(u) } } },
+            _ => return RxFirst {},
+        }
+    }
+    r.set = set_normalize(raw.view_of())
+    r
+}
+
+/// Whether the body of the loop entered at `enter` can be gone through without taking anything.
+priv fn takes_nothing(p: RxProg, enter: u64, end: u64) -> bool {
+    let seen: Vec<bool> = Vec.filled(end - enter + 1, false)
+    let work: Vec<u64> = [enter + 1]
+    while work.try_pop() is .Some(w) {
+        if w == end { return true }
+        if w < enter || w > end || seen[w - enter] { continue }
+        seen[w - enter] = true
+        let ins = p.code[w]
+        match ins.op {
+            RO_CHAR | RO_SET => {},
+            RO_STAR => if ins.min == 0 { work.push(w + 1) },
+            RO_JMP | RO_LOOK => work.push(ins.a.to_u64()),
+            RO_SPLIT => { work.push(ins.a.to_u64()); work.push(ins.b.to_u64()) },
+            RO_REP_LOOP => { work.push(ins.b.to_u64()); if ins.min == 0 { work.push(ins.c.to_u64()) } },
+            RO_REP_END => work.push(w + 1),
+            _ => work.push(w + 1),
+        }
+    }
+    false
+}
+
+/// Finds out about each instruction what `Rc` keeps of it. False if this is not for machine code.
+priv fn Rc.study(mut c: Rc, p: RxProg, t: RxTables) -> bool {
+    let n = p.code.len()
+    let nregs = p.nregs.to_u64()
+    c.ncaps = (p.ngroups.to_u64() + 1) * 2
+    c.nslots = c.ncaps + nregs
+    c.wide = c.nslots / 64 + 1
+    c.unicode = p.unicode
+    if n > 20000 || n * c.wide > 300000 { return false }
+    c.look_of = Vec.filled(n, NONE)
+    c.look_slot = Vec.filled(n, NONE)
+    c.target = Vec.filled(n + 1, false)
+    c.leaves = Vec.filled(n, false)
+    c.counts = Vec.filled(nregs / 2, true)
+    c.empties = Vec.filled(nregs / 2, true)
+    let extra = c.nslots
+    for pc in 0..n {
+        let ins = p.code[pc]
+        c.taken.push(if ins.op == RO_CHAR || ins.op == RO_SET || ins.op == RO_STAR { rx_taken(p, t, ins) } else { [] })
+        c.one.push(RxFirst {})
+        c.two.push(RxFirst {})
+        match ins.op {
+            RO_STAR | RO_REP_LOOP => if (ins.min > 0x3FFFFFFF) || (ins.max > 0x3FFFFFFF && ins.max != RX_INF) { return false },
+            RO_JMP => c.target[ins.a.to_u64()] = true,
+            RO_SPLIT => { c.target[ins.a.to_u64()] = true; c.target[ins.b.to_u64()] = true },
+            RO_LOOK => {
+                c.target[ins.a.to_u64()] = true
+                c.look_of[ins.a.to_u64() - 1] = pc.to_u32()
+                c.look_slot[pc] = extra.to_u32()
+                extra += 2
+            },
+            RO_REP_END => c.target[ins.b.to_u64()] = true,
+            _ => {},
+        }
+        if ins.op == RO_REP_LOOP {
+            c.target[ins.b.to_u64()] = true
+            c.target[ins.c.to_u64()] = true
+            c.counts[ins.a.to_u64()] = ins.min > 0 || ins.max != RX_INF
+            c.empties[ins.a.to_u64()] = takes_nothing(p, ins.b.to_u64(), ins.c.to_u64() - 1)
+        }
+    }
+    // which choices are left for later
+    for pc in 0..n {
+        let ins = p.code[pc]
+        match ins.op {
+            RO_SPLIT | RO_REP_LOOP => {
+                let greedy = ins.op == RO_SPLIT || ins.flag & RIF_GREEDY != 0
+                let (x, y) = if ins.op == RO_SPLIT { (ins.a, ins.b) } else if greedy { (ins.b, ins.c) } else { (ins.c, ins.b) }
+                c.one[pc] = c.firsts(p, x.to_u64())
+                c.two[pc] = c.firsts(p, y.to_u64())
+                c.leaves[pc] = c.one[pc].any || c.two[pc].any || (c.one[pc].end && c.two[pc].end) || !disjoint(c.one[pc].set.view_of(), c.two[pc].set.view_of())
+                if ins.op == RO_REP_LOOP && ins.min == ins.max { c.leaves[pc] = false }
+            },
+            RO_STAR => {
+                c.one[pc] = c.firsts(p, pc + 1)
+                c.leaves[pc] = ins.min != ins.max
+                if ins.flag & RIF_BACK != 0 { continue }
+                let units = rx_first_units(c.taken[pc].view_of())
+                if !c.one[pc].any && disjoint(units.view_of(), c.one[pc].set.view_of()) { c.leaves[pc] = false }
+                // \w+\b: with fewer it would end inside of a word
+                if ins.flag & RIF_GREEDY != 0 && ins.min > 0 {
+                    let q = pc + 1
+                    while p.code[q].op == RO_SAVE { q += 1 }
+                    if p.code[q].op == RO_WORDB && p.code[q].flag & RIF_MULTI == 0 {
+                        let words = rx_word_units(p.code[q].flag & RIF_EXT != 0)
+                        if set_subtract(c.taken[pc].view_of(), words.view_of()).len() == 0 { c.leaves[pc] = false }
+                    }
+                }
+            },
+            RO_LOOK => c.leaves[pc] = ins.flag & RIF_INV != 0,
+            _ => {},
+        }
+    }
+    c.study_live(p)
+    c.study_below(p)
+    c.total = extra
+    true
+}
+
+priv fn rx_word_units(ext: bool) -> Vec<u32> {
+    if ext { [48, 57, 65, 90, 95, 95, 97, 122, 0x17F, 0x17F, 0x212A, 0x212A] } else { [48, 57, 65, 90, 95, 95, 97, 122] }
+}
+
+/// Backwards through the program until nothing changes.
+priv fn Rc.study_live(mut c: Rc, p: RxProg) {
+    let n = p.code.len()
+    let w = c.wide
+    c.live = Vec.filled(n * w, 0u64)
+    let now: Vec<u64> = Vec.filled(w, 0u64)
+    let more = true
+    while more {
+        more = false
+        for back in 0..n {
+            let pc = n - 1 - back
+            let ins = p.code[pc]
+            let (x, y): (u64, u64) = match ins.op {
+                RO_JMP => (ins.a.to_u64(), n),
+                RO_SPLIT => (ins.a.to_u64(), ins.b.to_u64()),
+                RO_LOOK => (pc + 1, if ins.flag & RIF_INV != 0 { ins.a.to_u64() } else { n }),
+                RO_LOOK_END => (if p.code[c.look_of[pc].to_u64()].flag & RIF_INV != 0 { n } else { pc + 1 }, n),
+                RO_REP_LOOP => (ins.b.to_u64(), ins.c.to_u64()),
+                RO_REP_END => (ins.b.to_u64(), n),
+                RO_MATCH => (n, n),
+                _ => (pc + 1, n),
+            }
+            for i in 0..w {
+                let v: u64 = 0
+                if x < n { v = v | c.live[x * w + i] }
+                if y < n { v = v | c.live[y * w + i] }
+                now[i] = v
+            }
+            match ins.op {
+                RO_SAVE => clear_bit(mut now, ins.a.to_u64()),
+                RO_MATCH => for i in 2..c.ncaps { set_bit(mut now, i) },
+                RO_BACKREF => for k in 0..ins.b.to_u64() {
+                    let g = p.lists[ins.a.to_u64() + k].to_u64()
+                    set_bit(mut now, 2 * g)
+                    set_bit(mut now, 2 * g + 1)
+                },
+                RO_REP_INIT => clear_bit(mut now, c.ncaps + ins.a.to_u64() * 2),
+                RO_REP_LOOP => if c.counts[ins.a.to_u64()] { set_bit(mut now, c.ncaps + ins.a.to_u64() * 2) },
+                RO_REP_ENTER => {
+                    clear_bit(mut now, c.ncaps + ins.a.to_u64() * 2 + 1)
+                    for i in ins.b.to_u64()..ins.c.to_u64() { clear_bit(mut now, i) }
+                },
+                RO_REP_END => {
+                    if c.counts[ins.a.to_u64()] { set_bit(mut now, c.ncaps + ins.a.to_u64() * 2) }
+                    if c.empties[ins.a.to_u64()] { set_bit(mut now, c.ncaps + ins.a.to_u64() * 2 + 1) }
+                },
+                _ => {},
+            }
+            for i in 0..w { if c.live[pc * w + i] != now[i] { c.live[pc * w + i] = now[i]; more = true } }
+        }
+    }
+}
+
+priv fn set_bit(mut b: Vec<u64>, i: u64) { b[i / 64] = b[i / 64] | (1u64 << (i % 64).to_u32()) }
+priv fn clear_bit(mut b: Vec<u64>, i: u64) { b[i / 64] = b[i / 64] & ~(1u64 << (i % 64).to_u32()) }
+
+/// Adds to what may be on the stack at `to`: all that may be at `from`, and if `with` is an instruction, a choice that goes on there.
+priv fn Rc.flow(mut c: Rc, from: u64, to: u64, with: u64) -> bool {
+    let w = c.wide
+    let n = c.below.len() / w
+    if to >= n { return false }
+    let more = false
+    for i in 0..w {
+        let v = c.below[to * w + i] | c.below[from * w + i]
+        if with < n {
+            v = v | c.live[with * w + i]
+            if i == c.nslots / 64 { v = v | (1u64 << (c.nslots % 64).to_u32()) }
+        }
+        if v != c.below[to * w + i] { c.below[to * w + i] = v; more = true }
+    }
+    more
+}
+
+priv fn Rc.study_below(mut c: Rc, p: RxProg) {
+    let n = p.code.len()
+    c.below = Vec.filled(n * c.wide, 0u64)
+    let more = true
+    while more {
+        more = false
+        for pc in 0..n {
+            let ins = p.code[pc]
+            let leaves = c.leaves[pc]
+            let (a, b, d) = (ins.a.to_u64(), ins.b.to_u64(), ins.c.to_u64())
+            match ins.op {
+                RO_JMP => if c.flow(pc, a, n) { more = true },
+                RO_SPLIT => { if c.flow(pc, a, if leaves { b } else { n }) { more = true }; if c.flow(pc, b, n) { more = true } },
+                RO_REP_LOOP => {
+                    let greedy = ins.flag & RIF_GREEDY != 0
+                    if c.flow(pc, b, if leaves && greedy { d } else { n }) { more = true }
+                    if c.flow(pc, d, if leaves && !greedy { b } else { n }) { more = true }
+                },
+                RO_REP_END => if c.flow(pc, b, n) { more = true },
+                // what the body of a lookaround leaves goes when it is done
+                RO_LOOK => { if c.flow(pc, pc + 1, if leaves { a } else { n }) { more = true }; if c.flow(pc, a, n) { more = true } },
+                RO_LOOK_END | RO_MATCH => {},
+                RO_STAR => if c.flow(pc, pc + 1, if leaves { pc + 1 } else { n }) { more = true },
+                _ => if c.flow(pc, pc + 1, n) { more = true },
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- parts
+
+/// Jumps to `to` if (rax is in the set) == `when`; rax is from `bottom` to `top`. Changes r9.
+priv fn Rc.member(mut c: Rc, all: [u32], bottom: u32, top: u32, to: u32, when: bool) {
+    let s = set_intersect(all, [bottom, top])
+    let w = when
+    if s.len() == 0 { if !w { c.a.jmp(to) }; return }
+    if s.len() == 2 && s[0] == bottom && s[1] == top { if w { c.a.jmp(to) }; return }
+    let rest = set_complement(s.view_of())
+    let other = set_intersect(rest.view_of(), [bottom, top])
+    if other.len() < s.len() { s = other; w = !w }
+    let m = s.len() / 2
+    if m <= 2 || bottom != 0 || top < 255 {
+        if m <= 4 { c.chain(s.view_of(), bottom, top, to, w); return }
+        let on = c.a.label()
+        if w { c.tree(s.view_of(), 0, m, bottom, top, to, on) } else { c.tree(s.view_of(), 0, m, bottom, top, on, to) }
+        c.a.bind(on)
+        return
+    }
+    let low = set_intersect(s.view_of(), [0, 255])
+    let high = set_intersect(s.view_of(), [256, top])
+    let on = c.a.label()
+    c.a.cmp32_i(RAX, 255)
+    if high.len() == 0 { c.a.jcc(CC_A, if w { on } else { to }) }
+    else if high.len() == 2 && high[0] == 256 && high[1] == top { c.a.jcc(CC_A, if w { to } else { on }) }
+    else {
+        let l = c.a.label()
+        c.a.jcc(CC_A, l)
+        c.late.push(RxLate { kind: RC_HIGH, label: l, x: if w { to } else { on }, y: if w { on } else { to }, top, set: move high })
+    }
+    let id: u64 = 0
+    while id < c.sets.len() && c.sets[id] != low { id += 1 }
+    if id == c.sets.len() { c.sets.push(move low) }
+    if id / 8 == c.tables.len() { c.tables.push(c.a.label()) }
+    c.a.address(R9, c.tables[id / 8])
+    c.a.test8_mi(mem_x(R9, RAX, 0, 0), 1u8 << (id % 8).to_u8())
+    c.a.jcc(if w { CC_NE } else { CC_E }, to)
+    c.a.bind(on)
+}
+
+/// Compares with one range; the condition that holds when rax is in it.
+priv fn Rc.range(mut c: Rc, lo: u32, hi: u32, bottom: u32, top: u32) -> u8 {
+    if lo == hi { c.a.cmp32_i(RAX, lo.to_i32()); return CC_E }
+    if lo <= bottom { c.a.cmp32_i(RAX, hi.to_i32()); return CC_BE }
+    if hi >= top { c.a.cmp32_i(RAX, lo.to_i32()); return CC_AE }
+    c.a.lea(R9, mem(RAX, -(lo.to_i32())))
+    c.a.cmp32_i(R9, (hi - lo).to_i32())
+    CC_BE
+}
+
+/// Comparisons with a few ranges.
+priv fn Rc.chain(mut c: Rc, s: [u32], bottom: u32, top: u32, to: u32, w: bool) {
+    let m = s.len() / 2
+    if m == 2 && s[2] > s[0] {
+        // two that differ in one bit, as letters in both cases do
+        let bit = s[2] - s[0]
+        if bit & (bit - 1) == 0 && s[3] - s[1] == bit && s[1] - s[0] < bit && s[0] & bit == 0 && s[1] & bit == 0 {
+            c.a.mov32(R9, RAX)
+            c.a.or32_i(R9, bit.to_i32())
+            if s[2] == s[3] { c.a.cmp32_i(R9, s[2].to_i32()); c.a.jcc(if w { CC_E } else { CC_NE }, to); return }
+            c.a.sub_i(R9, s[2].to_i32())
+            c.a.cmp32_i(R9, (s[3] - s[2]).to_i32())
+            c.a.jcc(if w { CC_BE } else { CC_A }, to)
+            return
+        }
+    }
+    let yes = c.a.label()
+    for i in 0..m {
+        let cc = c.range(s[2 * i], s[2 * i + 1], bottom, top)
+        if w { c.a.jcc(cc, to) } else if i + 1 == m { c.a.jcc(cc ^ 1, to) } else { c.a.jcc(cc, yes) }
+    }
+    c.a.bind(yes)
+}
+
+/// The same with many: halves them until few are left.
+priv fn Rc.tree(mut c: Rc, s: [u32], from: u64, to: u64, bottom: u32, top: u32, yes: u32, no: u32) {
+    if to - from <= 3 {
+        for i in from..to { let cc = c.range(s[2 * i], s[2 * i + 1], bottom, top); c.a.jcc(cc, yes) }
+        c.a.jmp(no)
+        return
+    }
+    let mid = (from + to) / 2
+    let upper = c.a.label()
+    c.a.cmp32_i(RAX, s[2 * mid].to_i32())
+    c.a.jcc(CC_AE, upper)
+    c.tree(s, from, mid, bottom, s[2 * mid] - 1, yes, no)
+    c.a.bind(upper)
+    c.tree(s, mid, to, s[2 * mid], top, yes, no)
+}
+
+/// Only characters of one unit that is no half of a pair.
+priv fn is_narrow(c: Rc, set: [u32]) -> bool {
+    !c.unicode || (set_intersect(set, [0xD800, 0xDFFF]).len() == 0 && set_intersect(set, [0x10000, RX_MAXCP]).len() == 0)
+}
+
+/// Takes one character of the set, or goes to `no` with the position as it was. Changes rax and r9.
+priv fn Rc.take(mut c: Rc, set: [u32], back: bool, no: u32) {
+    if back { c.a.test(RDX, RDX); c.a.jcc(CC_E, no) } else { c.a.cmp(RDX, RCX); c.a.jcc(CC_AE, no) }
+    if is_narrow(c, set) {
+        c.a.load16(RAX, unit(if back { -1 } else { 0 }))
+        c.member(set, 0, 0xFFFF, no, false)
+        if back { c.a.sub_i(RDX, 1) } else { c.a.add_i(RDX, 1) }
+        return
+    }
+    let done = c.a.label()
+    let half = c.a.label()
+    let lone = c.a.label()
+    c.a.load16(RAX, unit(if back { -1 } else { 0 }))
+    c.a.lea(R9, mem(RAX, -0xD800))
+    c.a.cmp32_i(R9, 0x7FF)
+    c.a.jcc(CC_BE, half)
+    c.member(set, 0, 0xFFFF, no, false)
+    if back { c.a.sub_i(RDX, 1) } else { c.a.add_i(RDX, 1) }
+    c.a.jmp(done)
+    c.a.bind(half)
+    if back {
+        c.a.cmp32_i(RAX, 0xDC00)
+        c.a.jcc(CC_B, lone)
+        c.a.cmp_i(RDX, 2)
+        c.a.jcc(CC_B, lone)
+        c.a.load16(R9, unit(-2))
+        c.a.sub_i(R9, 0xD800)
+        c.a.cmp32_i(R9, 0x3FF)
+        c.a.jcc(CC_A, lone)
+        c.a.shl32_i(R9, 10)
+        c.a.lea(RAX, mem_x(RAX, R9, 0, 0x10000 - 0xDC00))
+        c.member(set, 0x10000, RX_MAXCP, no, false)
+        c.a.sub_i(RDX, 2)
+    } else {
+        c.a.cmp32_i(RAX, 0xDC00)
+        c.a.jcc(CC_AE, lone)
+        c.a.lea(R9, mem(RDX, 1))
+        c.a.cmp(R9, RCX)
+        c.a.jcc(CC_AE, lone)
+        c.a.load16(R9, unit(1))
+        c.a.sub_i(R9, 0xDC00)
+        c.a.cmp32_i(R9, 0x3FF)
+        c.a.jcc(CC_A, lone)
+        c.a.shl32_i(RAX, 10)
+        c.a.lea(RAX, mem_x(RAX, R9, 0, 0x10000 - (0xD800 << 10)))
+        c.member(set, 0x10000, RX_MAXCP, no, false)
+        c.a.add_i(RDX, 2)
+    }
+    c.a.jmp(done)
+    c.a.bind(lone)
+    c.member(set, 0xD800, 0xDFFF, no, false)
+    if back { c.a.sub_i(RDX, 1) } else { c.a.add_i(RDX, 1) }
+    c.a.bind(done)
+}
+
+/// Makes sure that a few entries can be pushed. Changes nothing.
+priv fn Rc.room(mut c: Rc) {
+    let l = c.a.label()
+    let back = c.a.label()
+    c.a.cmp_m(R8, word(RW_LIMIT))
+    c.a.jcc(CC_A, l)
+    c.a.bind(back)
+    c.late.push(RxLate { kind: RC_GROW, label: l, x: back })
+}
+
+/// Pushes the address of `to` after `n` words that were written there. Changes rax.
+priv fn Rc.push_way(mut c: Rc, n: i32, to: u32) {
+    c.a.address(RAX, to)
+    c.a.store64(mem(R8, n * 8), RAX)
+    c.a.add_i(R8, n * 8 + 8)
+}
+
+/// Before slot `i` is written: remembers what is in it if someone may want to know. Changes rax.
+priv fn Rc.keep(mut c: Rc, pc: u64, i: u64) {
+    if !c.is_below(pc, i) { return }
+    c.room()
+    c.a.load64(RAX, slot(i))
+    c.a.store64(mem(R8, 0), RAX)
+    c.push_way(1, c.label_of_slot(i))
+}
+
+priv fn Rc.label_of_slot(mut c: Rc, i: u64) -> u32 {
+    while c.slot_label.len() <= i { c.slot_label.push(NONE) }
+    if c.slot_label[i] == NONE {
+        let l = c.a.label()
+        c.slot_label[i] = l
+        c.late.push(RxLate { kind: RC_SLOT, label: l, x: i.to_u32() })
+    }
+    c.slot_label[i]
+}
+
+/// Uses up fuel for the way from the position in memory to the present one, or the other way round.
+priv fn Rc.burn(mut c: Rc, from: Mem, down: bool) {
+    if down { c.a.load64(RAX, from); c.a.sub(RAX, RDX) } else { c.a.mov(RAX, RDX); c.a.sub_m(RAX, from) }
+    c.a.shr_i(RAX, 6)
+    c.a.sub(R11, RAX)
+}
+
+/// 16 bytes of a unit.
+priv fn Rc.splat(mut c: Rc, u: u32) -> u32 {
+    for (v, l) in c.splats { if v == u { return l } }
+    let l = c.a.label()
+    c.splats.push((u, l))
+    l
+}
+
+/// The members of a set of at most four units.
+priv fn few_units(set: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..set.len() / 2 {
+        for u in set[2 * i]..set[2 * i + 1] + 1 { if out.len() == 4 { return [] }; out.push(u) }
+    }
+    out
+}
+
+/// Moves the position to the first of these units before `limit`, a register, and goes to `hit`, or to the limit and goes on. With `ahead`, the
+/// unit that far after it has to be `far` as well, but that is only checked while there is much input left. Changes rax and r9.
+priv fn Rc.seek(mut c: Rc, units: Vec<u32>, limit: u8, hit: u32, ahead: i32, far: u32) {
+    let top = c.a.label()
+    let tail = c.a.label()
+    let found = c.a.label()
+    let done = c.a.label()
+    c.a.lea(R9, mem(limit, -8 - ahead))
+    c.a.cmp(RDX, R9)
+    c.a.jcc(CC_G, tail)
+    for i in 0..units.len() { let l = c.splat(units[i]); c.a.load128_l(i.to_u8(), l) }
+    if ahead > 0 { let l = c.splat(far); c.a.load128_l(4, l) }
+    c.a.bind(top)
+    c.a.load128(5, unit(0))
+    if units.len() == 1 { c.a.equal16(5, 0) } else {
+        c.a.fmov(6, 5)
+        c.a.equal16(6, 0)
+        for i in 1..units.len() {
+            if i + 1 < units.len() { c.a.fmov(7, 5); c.a.equal16(7, i.to_u8()); c.a.for_bits(6, 7) } else { c.a.equal16(5, i.to_u8()); c.a.for_bits(5, 6) }
+        }
+    }
+    if ahead > 0 { c.a.load128(6, unit(ahead)); c.a.equal16(6, 4); c.a.fand(5, 6) }
+    c.a.mask8(RAX, 5)
+    c.a.test32(RAX, RAX)
+    c.a.jcc(CC_NE, found)
+    c.a.add_i(RDX, 8)
+    c.a.cmp(RDX, R9)
+    c.a.jcc(CC_LE, top)
+    c.a.bind(tail)
+    let again = c.a.label()
+    c.a.bind(again)
+    c.a.cmp(RDX, limit)
+    c.a.jcc(CC_AE, done)
+    c.a.load16(RAX, unit(0))
+    for u in units { c.a.cmp32_i(RAX, u.to_i32()); c.a.jcc(CC_E, hit) }
+    c.a.add_i(RDX, 1)
+    c.a.jmp(again)
+    c.a.bind(found)
+    c.a.lowest_bit(RAX, RAX)
+    c.a.shr32_i(RAX, 1)
+    c.a.add(RDX, RAX)
+    c.a.jmp(hit)
+    c.a.bind(done)
+}
+
+/// Goes to the code of an instruction.
+priv fn Rc.go(mut c: Rc, pc: u64, to: u32) { if to.to_u64() != pc + 1 { c.a.jmp(c.at[to.to_u64()]) } }
+
+/// Goes on at `x`, and at `y` if that fails.
+priv fn Rc.choice(mut c: Rc, pc: u64, x: u32, y: u32) {
+    let (lx, ly) = (c.at[x.to_u64()], c.at[y.to_u64()])
+    let one = std.mem.replace(mut c.one[pc], RxFirst {})
+    let two = std.mem.replace(mut c.two[pc], RxFirst {})
+    let both = c.a.label()
+    if !one.any {
+        c.a.cmp(RDX, RCX)
+        c.a.jcc(CC_AE, if !one.end { ly } else if two.end || two.any { both } else { lx })
+        c.a.load16(RAX, unit(0))
+        c.member(one.set.view_of(), 0, 0xFFFF, ly, false)
+        if !c.leaves[pc] { c.go(pc, x); return }
+        if !two.any { c.member(two.set.view_of(), 0, 0xFFFF, lx, false) }
+    } else if !two.any {
+        c.a.cmp(RDX, RCX)
+        c.a.jcc(CC_AE, if two.end { both } else { lx })
+        c.a.load16(RAX, unit(0))
+        c.member(two.set.view_of(), 0, 0xFFFF, lx, false)
+    }
+    c.a.bind(both)
+    c.room()
+    c.a.store64(mem(R8, 0), RDX)
+    let l = c.a.label()
+    c.late.push(RxLate { kind: RC_OTHER, label: l, x: ly })
+    c.push_way(1, l)
+    c.go(pc, x)
+}
+
+// ---------------------------------------------------------------- repetitions of one character
+
+/// Least number of characters that is taken one after the other rather than counted.
+const RX_FEW: u64 = 4
+
+/// Takes characters of one unit forwards.
+priv fn Rc.star(mut c: Rc, pc: u64, ins: RxIns) {
+    let set = c.taken[pc].clone()
+    let no = c.failing(pc)
+    let few = ins.min <= RX_FEW
+    if few { for _ in 0..ins.min { c.take(set.view_of(), false, no) } }
+    let least = if few { 0 } else { ins.min }
+    let most = if ins.max == RX_INF { RX_INF } else if few { ins.max - ins.min } else { ins.max }
+    if most == 0 { return }
+    let limit = RCX
+    if most != RX_INF {
+        limit = R10
+        c.a.lea(R10, mem(RDX, most.to_i32()))
+        c.a.cmp(R10, RCX)
+        c.a.cmov(CC_A, R10, RCX)
+    }
+    let on = c.at[pc + 1]
+    let greedy = ins.flag & RIF_GREEDY != 0
+    // without a choice, as few as possible are as many as possible
+    if !greedy && c.leaves[pc] {
+        c.a.cmp(RDX, limit)
+        c.a.jcc(CC_AE, on)
+        c.room()
+        c.a.store64(mem(R8, 0), limit)
+        c.a.store64(mem(R8, 8), RDX)
+        let l = c.a.label()
+        c.late.push(RxLate { kind: RC_STAR, label: l, x: pc.to_u32() })
+        c.push_way(2, l)
+        return
+    }
+    let long = most > 64
+    if long || c.leaves[pc] || least > 0 { c.a.store64(word(RW_FROM), RDX) }
+    let done = c.a.label()
+    let rest = set_complement(set.view_of())
+    let stops = set_intersect(rest.view_of(), [0, 0xFFFF])
+    let units = few_units(stops.view_of())
+    if stops.len() == 0 { c.a.mov(RDX, limit) } else if units.len() > 0 && long { c.seek(units, limit, done, 0, 0) } else {
+        let top = c.a.label()
+        c.a.cmp(RDX, limit)
+        c.a.jcc(CC_AE, done)
+        c.a.bind(top)
+        c.a.load16(RAX, unit(0))
+        c.member(set.view_of(), 0, 0xFFFF, done, false)
+        c.a.add_i(RDX, 1)
+        c.a.cmp(RDX, limit)
+        c.a.jcc(CC_B, top)
+    }
+    c.a.bind(done)
+    if long { c.burn(word(RW_FROM), false) }
+    if least > 0 {
+        c.a.load64(RAX, word(RW_FROM))
+        c.a.add_i(RAX, least.to_i32())
+        c.a.cmp(RDX, RAX)
+        c.a.jcc(CC_B, no)
+    }
+    if !c.leaves[pc] { return }
+    if least == 0 { c.a.load64(RAX, word(RW_FROM)) }
+    c.a.cmp(RDX, RAX)
+    c.a.jcc(CC_E, on)
+    c.room()
+    c.a.store64(mem(R8, 0), RAX)
+    c.a.store64(mem(R8, 8), RDX)
+    let l = c.a.label()
+    c.late.push(RxLate { kind: RC_STAR, label: l, x: pc.to_u32() })
+    c.push_way(2, l)
+}
+
+/// Whether `star` is for it, or `star_any`. As many as there are of a set with all pairs and halves of them can be taken unit by unit.
+priv fn Rc.is_plain_star(c: Rc, pc: u64, ins: RxIns) -> bool {
+    if ins.flag & RIF_BACK != 0 { return false }
+    let greedy = ins.flag & RIF_GREEDY != 0
+    let set = c.taken[pc].view_of()
+    if is_narrow(c, set) { return ins.min <= RX_FEW || greedy || !c.leaves[pc] }
+    ins.max == RX_INF && ins.min <= RX_FEW && (greedy || !c.leaves[pc]) && set_intersect(set, [0xD800, 0xDFFF, 0x10000, RX_MAXCP]) == [0xD800, 0xDFFF, 0x10000, RX_MAXCP]
+}
+
+/// The same for what goes on after it: with pairs it may only stop at a unit that is no second half.
+priv fn Rc.is_plain_again(c: Rc, pc: u64, ins: RxIns) -> bool {
+    c.is_plain_star(pc, ins) && (is_narrow(c, c.taken[pc].view_of()) || (!c.one[pc].any && disjoint(c.one[pc].set.view_of(), [0xDC00, 0xDFFF])))
+}
+
+/// Goes on after a repetition with one character less, or more: on top of the stack are how far it may go and where it was.
+priv fn Rc.star_again(mut c: Rc, pc: u64, ins: RxIns) {
+    let on = c.at[pc + 1]
+    let set = c.taken[pc].clone()
+    let next = std.mem.replace(mut c.one[pc], RxFirst {})
+    let last = c.a.label()
+    let dead = c.a.label()
+    let top = c.a.label()
+    c.a.load64(RDX, mem(R8, -8))
+    c.a.load64(R10, mem(R8, -16))
+    if ins.flag & RIF_GREEDY != 0 {
+        if next.any { c.a.sub_i(RDX, 1) } else {
+            let hit = c.a.label()
+            c.a.bind(top)
+            c.a.sub_i(RDX, 1)
+            c.a.load16(RAX, unit(0))
+            c.member(next.set.view_of(), 0, 0xFFFF, hit, true)
+            c.a.cmp(RDX, R10)
+            c.a.jcc(CC_A, top)
+            c.burn(mem(R8, -8), true)
+            c.a.jmp(dead)
+            c.a.bind(hit)
+            c.burn(mem(R8, -8), true)
+        }
+        c.a.cmp(RDX, R10)
+        c.a.jcc(CC_E, last)
+    } else {
+        c.a.bind(top)
+        c.a.load16(RAX, unit(0))
+        c.member(set.view_of(), 0, 0xFFFF, dead, false)
+        c.a.add_i(RDX, 1)
+        c.a.cmp(RDX, R10)
+        c.a.jcc(CC_AE, last)
+        if !next.any {
+            c.a.load16(RAX, unit(0))
+            c.member(next.set.view_of(), 0, 0xFFFF, top, false)
+        }
+        c.burn(mem(R8, -8), false)
+    }
+    c.a.store64(mem(R8, -8), RDX)
+    c.a.add_i(R8, 8)
+    c.a.jmp(on)
+    c.a.bind(last)
+    c.a.sub_i(R8, 16)
+    c.a.jmp(on)
+    c.a.bind(dead)
+    c.a.sub_i(R8, 16)
+    c.a.jmp(c.pop)
+}
+
+/// Repetitions backwards, and of characters that may be pairs. r10 counts.
+priv fn Rc.star_any(mut c: Rc, pc: u64, ins: RxIns) {
+    let set = c.taken[pc].clone()
+    let back = ins.flag & RIF_BACK != 0
+    let on = c.at[pc + 1]
+    c.a.imm(R10, 0)
+    if ins.min > 0 {
+        let top = c.a.label()
+        c.a.bind(top)
+        c.take(set.view_of(), back, c.failing(pc))
+        c.a.add_i(R10, 1)
+        c.a.cmp_i(R10, ins.min.to_i32())
+        c.a.jcc(CC_B, top)
+    }
+    if ins.min == ins.max { return }
+    let l = c.a.label()
+    if ins.flag & RIF_GREEDY == 0 && c.leaves[pc] {
+        c.room()
+        c.a.store64(mem(R8, 0), R10)
+        c.a.store64(mem(R8, 8), RDX)
+        c.late.push(RxLate { kind: RC_STAR, label: l, x: pc.to_u32() })
+        c.push_way(2, l)
+        return
+    }
+    let done = c.a.label()
+    let top = c.a.label()
+    c.a.store64(word(RW_FROM), RDX)
+    c.a.bind(top)
+    if ins.max != RX_INF { c.a.cmp_i(R10, ins.max.to_i32()); c.a.jcc(CC_AE, done) }
+    c.take(set.view_of(), back, done)
+    c.a.add_i(R10, 1)
+    c.a.jmp(top)
+    c.a.bind(done)
+    c.a.shr_i(R10, 6)
+    c.a.sub(R11, R10)
+    if !c.leaves[pc] { return }
+    c.a.load64(RAX, word(RW_FROM))
+    c.a.cmp(RDX, RAX)
+    c.a.jcc(CC_E, on)
+    c.room()
+    c.a.store64(mem(R8, 0), RAX)
+    c.a.store64(mem(R8, 8), RDX)
+    c.late.push(RxLate { kind: RC_STAR, label: l, x: pc.to_u32() })
+    c.push_way(2, l)
+}
+
+priv fn Rc.star_any_again(mut c: Rc, pc: u64, ins: RxIns) {
+    let on = c.at[pc + 1]
+    let set = c.taken[pc].clone()
+    let back = ins.flag & RIF_BACK != 0
+    let last = c.a.label()
+    c.a.load64(RDX, mem(R8, -8))
+    c.a.load64(R10, mem(R8, -16))
+    if ins.flag & RIF_GREEDY != 0 {
+        let one = c.a.label()
+        let have = c.a.label()
+        if c.unicode {
+            c.a.mov(R9, RDX)
+            if back { c.a.mov(R9, R10); c.a.sub(R9, RDX) } else { c.a.sub(R9, R10) }
+            c.a.cmp_i(R9, 2)
+            c.a.jcc(CC_L, one)
+            c.a.load16(RAX, unit(if back { 0 } else { -2 }))
+            c.a.sub_i(RAX, 0xD800)
+            c.a.cmp32_i(RAX, 0x3FF)
+            c.a.jcc(CC_A, one)
+            c.a.load16(RAX, unit(if back { 1 } else { -1 }))
+            c.a.sub_i(RAX, 0xDC00)
+            c.a.cmp32_i(RAX, 0x3FF)
+            c.a.jcc(CC_A, one)
+            c.a.add_i(RDX, if back { 2 } else { -2 })
+            c.a.jmp(have)
+        }
+        c.a.bind(one)
+        c.a.add_i(RDX, if back { 1 } else { -1 })
+        c.a.bind(have)
+        c.a.cmp(RDX, R10)
+        c.a.jcc(CC_E, last)
+    } else {
+        let dead = c.a.label()
+        let good = c.a.label()
+        c.take(set.view_of(), back, dead)
+        c.a.jmp(good)
+        c.a.bind(dead)
+        c.a.sub_i(R8, 16)
+        c.a.jmp(c.pop)
+        c.a.bind(good)
+        c.a.add_i(R10, 1)
+        if ins.max != RX_INF { c.a.cmp_i(R10, ins.max.to_i32()); c.a.jcc(CC_AE, last) }
+        c.a.store64(mem(R8, -16), R10)
+    }
+    c.a.store64(mem(R8, -8), RDX)
+    c.a.add_i(R8, 8)
+    c.a.jmp(on)
+    c.a.bind(last)
+    c.a.sub_i(R8, 16)
+    c.a.jmp(on)
+}
+
+// ---------------------------------------------------------------- instructions
+
+/// How many characters from `pc` on are single units that have to follow each other.
+priv fn Rc.run_from(c: Rc, p: RxProg, pc: u64) -> u64 {
+    let n: u64 = 0
+    while pc + n < p.code.len() && n < 64 {
+        let ins = p.code[pc + n]
+        if ins.op != RO_CHAR || ins.flag & RIF_BACK != 0 || (n > 0 && c.target[pc + n]) { break }
+        let s = c.taken[pc + n].view_of()
+        if s.len() != 2 || s[0] != s[1] || !is_narrow(c, s) { break }
+        n += 1
+    }
+    n
+}
+
+/// Translates the instruction at `pc`; the number of the next one.
+priv fn Rc.instruction(mut c: Rc, p: RxProg, pc: u64, help: u64) -> u64 {
+    let ins = p.code[pc]
+    let no = c.failing(pc)
+    match ins.op {
+        RO_CHAR | RO_SET => {
+            let run = c.run_from(p, pc)
+            if run > 1 {
+                c.a.lea(RAX, mem(RDX, run.to_i32()))
+                c.a.cmp(RAX, RCX)
+                c.a.jcc(CC_A, no)
+                let i: u64 = 0
+                while i < run {
+                    let left = run - i
+                    let v: u64 = 0
+                    let k: u64 = if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+                    for j in 0..k { v = v | (c.taken[pc + i + j][0].to_u64() << (16 * j).to_u32()) }
+                    if k == 4 { c.a.imm(RAX, v.cast_signed()); c.a.cmp_m(RAX, unit(i.to_i32())) }
+                    else if k == 2 { c.a.cmp32_mi(unit(i.to_i32()), v.to_u32().cast_signed()) }
+                    else { c.a.load16(RAX, unit(i.to_i32())); c.a.cmp32_i(RAX, v.to_i32()) }
+                    c.a.jcc(CC_NE, no)
+                    i += k
+                }
+                c.a.add_i(RDX, run.to_i32())
+                return pc + run
+            }
+            let set = c.taken[pc].clone()
+            c.take(set.view_of(), ins.flag & RIF_BACK != 0, no)
+        },
+        RO_SPLIT => c.choice(pc, ins.a, ins.b),
+        RO_JMP => c.go(pc, ins.a),
+        RO_SAVE => {
+            c.keep(pc, ins.a.to_u64())
+            c.a.store64(slot(ins.a.to_u64()), RDX)
+        },
+        RO_BOL => {
+            c.a.test(RDX, RDX)
+            if ins.flag & RIF_MULTI == 0 { c.a.jcc(CC_NE, no) } else {
+                c.a.jcc(CC_E, c.at[pc + 1])
+                c.a.load16(RAX, unit(-1))
+                c.member(RX_LINE_ENDS, 0, 0xFFFF, no, false)
+            }
+        },
+        RO_EOL => {
+            c.a.cmp(RDX, RCX)
+            if ins.flag & RIF_MULTI == 0 { c.a.jcc(CC_NE, no) } else {
+                c.a.jcc(CC_E, c.at[pc + 1])
+                c.a.load16(RAX, unit(0))
+                c.member(RX_LINE_ENDS, 0, 0xFFFF, no, false)
+            }
+        },
+        RO_BUF => {
+            let on = c.at[pc + 1]
+            if ins.a == 0 { c.a.test(RDX, RDX); c.a.jcc(CC_NE, no) } else {
+                c.a.cmp(RDX, RCX)
+                if ins.a == 1 { c.a.jcc(CC_NE, no) } else {
+                    let two = c.a.label()
+                    c.a.jcc(CC_E, on)
+                    c.a.lea(RAX, mem(RDX, 1))
+                    c.a.cmp(RAX, RCX)
+                    c.a.jcc(CC_NE, two)
+                    c.a.load16(RAX, unit(0))
+                    c.member(RX_LINE_ENDS, 0, 0xFFFF, no, false)
+                    c.a.jmp(on)
+                    c.a.bind(two)
+                    c.a.lea(RAX, mem(RDX, 2))
+                    c.a.cmp(RAX, RCX)
+                    c.a.jcc(CC_NE, no)
+                    c.a.cmp32_mi(unit(0), 13 | (10 << 16))
+                    c.a.jcc(CC_NE, no)
+                }
+            }
+        },
+        RO_WORDB => {
+            let words = rx_word_units(ins.flag & RIF_EXT != 0)
+            let on = c.at[pc + 1]
+            // where to go when there is a boundary, and when there is none
+            let (yes, none) = if ins.flag & RIF_MULTI != 0 { (no, on) } else { (on, no) }
+            let out = c.a.label()
+            c.a.test(RDX, RDX)
+            c.a.jcc(CC_E, out)
+            c.a.load16(RAX, unit(-1))
+            c.member(words.view_of(), 0, 0xFFFF, out, false)
+            // after a word character
+            c.a.cmp(RDX, RCX)
+            c.a.jcc(CC_AE, yes)
+            c.a.load16(RAX, unit(0))
+            c.member(words.view_of(), 0, 0xFFFF, yes, false)
+            c.a.jmp(none)
+            c.a.bind(out)
+            c.a.cmp(RDX, RCX)
+            c.a.jcc(CC_AE, none)
+            c.a.load16(RAX, unit(0))
+            c.member(words.view_of(), 0, 0xFFFF, none, false)
+            if yes != on { c.a.jmp(yes) }
+        },
+        RO_BACKREF => {
+            if ins.b == 1 && ins.flag & (RIF_ICASE | RIF_BACK) == 0 {
+                let g = p.lists[ins.a.to_u64()].to_u64()
+                let on = c.at[pc + 1]
+                let top = c.a.label()
+                c.a.load64(R9, slot(2 * g))
+                c.a.test(R9, R9)
+                c.a.jcc(CC_S, on)
+                c.a.load64(R10, slot(2 * g + 1))
+                c.a.test(R10, R10)
+                c.a.jcc(CC_S, on)
+                c.a.mov(RAX, R10)
+                c.a.sub(RAX, R9)
+                c.a.add(RAX, RDX)
+                c.a.cmp(RAX, RCX)
+                c.a.jcc(CC_A, no)
+                c.a.bind(top)
+                c.a.cmp(R9, R10)
+                c.a.jcc(CC_AE, on)
+                c.a.load16(RAX, mem_x(RSI, R9, 1, 0))
+                c.a.cmp16_m(RAX, unit(0))
+                c.a.jcc(CC_NE, no)
+                c.a.add_i(R9, 1)
+                c.a.add_i(RDX, 1)
+                c.a.jmp(top)
+            } else {
+                c.a.store64_i(word(RW_PC), pc.to_i32())
+                c.a.call_to(help)
+                c.a.test(RDX, RDX)
+                c.a.jcc(CC_S, no)
+            }
+        },
+        RO_LOOK => {
+            let s = c.look_slot[pc].to_u64()
+            c.a.mov(RAX, R8)
+            c.a.sub_m(RAX, word(RW_STACK))
+            c.a.store64(slot(s), RAX)
+            c.a.store64(slot(s + 1), RDX)
+            if ins.flag & RIF_INV != 0 {
+                c.room()
+                c.a.store64(mem(R8, 0), RDX)
+                let l = c.a.label()
+                c.late.push(RxLate { kind: RC_OTHER, label: l, x: c.at[ins.a.to_u64()] })
+                c.push_way(1, l)
+            }
+        },
+        RO_LOOK_END => {
+            let from = c.look_of[pc].to_u64()
+            let s = c.look_slot[from].to_u64()
+            let neg = p.code[from].flag & RIF_INV != 0
+            c.a.load64(R8, slot(s))
+            c.a.add_m(R8, word(RW_STACK))
+            c.a.load64(RDX, slot(s + 1))
+            // no capture in it was set before: loops forget those of their last round
+            for i in from + 1..pc {
+                if p.code[i].op != RO_SAVE { continue }
+                let k = p.code[i].a.to_u64()
+                if !c.is_below(from, k) { continue }
+                if neg { c.a.store64_i(slot(k), -1) } else {
+                    c.room()
+                    c.a.store64_i(mem(R8, 0), -1)
+                    c.push_way(1, c.label_of_slot(k))
+                }
+            }
+            if neg { c.a.jmp(c.failing(from)) }
+        },
+        RO_REP_INIT => if c.counts[ins.a.to_u64()] {
+            let r = c.ncaps + ins.a.to_u64() * 2
+            c.keep(pc, r)
+            c.a.store64_i(slot(r), 0)
+        },
+        RO_REP_LOOP => {
+            if c.counts[ins.a.to_u64()] {
+                c.a.load64(RAX, slot(c.ncaps + ins.a.to_u64() * 2))
+                if ins.min > 0 { c.a.cmp_i(RAX, ins.min.to_i32()); c.a.jcc(CC_B, c.at[ins.b.to_u64()]) }
+                if ins.max != RX_INF { c.a.cmp_i(RAX, ins.max.to_i32()); c.a.jcc(CC_AE, c.at[ins.c.to_u64()]) }
+                if ins.min == ins.max { return pc + 1 }
+            }
+            if ins.flag & RIF_GREEDY != 0 { c.choice(pc, ins.b, ins.c) } else { c.choice(pc, ins.c, ins.b) }
+        },
+        RO_REP_ENTER => {
+            if c.empties[ins.a.to_u64()] {
+                let r = c.ncaps + ins.a.to_u64() * 2 + 1
+                c.keep(pc, r)
+                c.a.store64(slot(r), RDX)
+            }
+            for i in ins.b.to_u64()..ins.c.to_u64() {
+                if !c.is_below(pc, i) { c.a.store64_i(slot(i), -1); continue }
+                let unset = c.a.label()
+                c.a.cmp64_mi(slot(i), -1)
+                c.a.jcc(CC_E, unset)
+                c.keep(pc, i)
+                c.a.store64_i(slot(i), -1)
+                c.a.bind(unset)
+            }
+        },
+        RO_REP_END => {
+            let r = c.ncaps + ins.a.to_u64() * 2
+            let counts = c.counts[ins.a.to_u64()]
+            if c.empties[ins.a.to_u64()] {
+                let good = c.a.label()
+                c.a.cmp_m(RDX, slot(r + 1))
+                if counts && ins.min > 0 {
+                    c.a.jcc(CC_NE, good)
+                    c.a.cmp64_mi(slot(r), ins.min.to_i32())
+                    c.a.jcc(CC_AE, no)
+                } else { c.a.jcc(CC_E, no) }
+                c.a.bind(good)
+            }
+            if counts { c.keep(pc, r); c.a.add64_mi(slot(r), 1) }
+            c.a.jmp(c.at[ins.b.to_u64()])
+        },
+        RO_STAR => if c.is_plain_star(pc, ins) { c.star(pc, ins) } else { c.star_any(pc, ins) },
+        _ => {
+            // RO_MATCH
+            c.a.load64(RAX, word(RW_START))
+            c.a.store64(slot(0), RAX)
+            c.a.store64(slot(1), RDX)
+            c.a.imm(RAX, RS_FOUND.to_i64())
+            c.a.ret()
+        },
+    }
+    pc + 1
+}
+
+/// The code for what was put off; more may come while it is made.
+priv fn Rc.make_late(mut c: Rc, p: RxProg, grow: u64, pause: u64) {
+    while c.late.try_pop() is .Some(l) {
+        c.a.bind(l.label)
+        match l.kind {
+            RC_HIGH => c.tree(l.set.view_of(), 0, l.set.len() / 2, 256, l.top, l.x, l.y),
+            RC_GROW => { c.a.call_to(grow); c.a.jmp(l.x) },
+            RC_OTHER => {
+                c.a.sub_i(R8, 8)
+                c.a.load64(RDX, mem(R8, 0))
+                c.a.jmp(l.x)
+            },
+            RC_SLOT => {
+                c.a.sub_i(R8, 8)
+                c.a.load64(RAX, mem(R8, 0))
+                c.a.store64(slot(l.x.to_u64()), RAX)
+                c.a.jmp(c.pop)
+            },
+            RC_PAUSE => { c.a.call_to(pause); c.a.jmp(l.x) },
+            _ => {
+                let pc = l.x.to_u64()
+                let ins = p.code[pc]
+                if c.is_plain_again(pc, ins) { c.star_again(pc, ins) } else { c.star_any_again(pc, ins) }
+            },
+        }
+        if c.a.code.len() > RX_MOST { return }
+    }
+}
+
+/// Machine code for a program that goes to `base`: its bytes, the distance to its entry and how many slots it has. No bytes if it is not for that.
+priv fn rx_translate(p: RxProg, t: RxTables, room: RxRoom, base: u64) -> (Vec<u8>, u32) {
+    let c = Rc { a: Asm.at(base) }
+    if !c.study(p, t) { return ([], 0) }
+    let n = p.code.len()
+    for _ in 0..n + 1 { c.at.push(c.a.label()) }
+    c.fail = c.a.label()
+    c.pop = c.a.label()
+    c.next = c.a.label()
+    c.none = c.a.label()
+    let attempt = c.a.label()
+    let search = c.a.label()
+    let bottom = c.a.label()
+    let first = c.firsts(p, 0)
+    let any_choice = false
+    for l in c.leaves { if l { any_choice = true } }
+    let q: u64 = 0
+    while p.code[q].op == RO_SAVE { q += 1 }
+    let anchored = (p.code[q].op == RO_BOL && p.code[q].flag & RIF_MULTI == 0) || (p.code[q].op == RO_BUF && p.code[q].a == 0)
+
+    // in: the position is where to start
+    if any_choice {
+        c.a.address(RAX, bottom)
+        c.a.store64(mem(R8, 0), RAX)
+        c.a.add_i(R8, 8)
+    }
+    if anchored { c.a.test(RDX, RDX); c.a.jcc(CC_NE, c.none) } else {
+        c.a.cmp64_mi(word(RW_STICKY), 0)
+        c.a.jcc(CC_NE, attempt)
+        // on to a place where a match can start
+        c.a.bind(search)
+        // the second half of a pair is no place to start: the first one has to be seen, so that both are passed over
+        if c.unicode && set_intersect(first.set.view_of(), [0xDC00, 0xDFFF]).len() > 0 { first.set = set_union(first.set.view_of(), [0xD800, 0xDBFF]) }
+        if !first.any {
+            let units = few_units(first.set.view_of())
+            if units.len() > 0 {
+                let run = c.run_from(p, q)
+                let ahead: i32 = if units.len() == 1 && run > 1 { run.to_i32() - 1 } else { 0 }
+                c.seek(units, RCX, attempt, ahead, if ahead > 0 { c.taken[q + run - 1][0] } else { 0 })
+            } else {
+                let top = c.a.label()
+                let end = c.a.label()
+                c.a.cmp(RDX, RCX)
+                c.a.jcc(CC_AE, end)
+                c.a.bind(top)
+                c.a.load16(RAX, unit(0))
+                c.member(first.set.view_of(), 0, 0xFFFF, attempt, true)
+                c.a.add_i(RDX, 1)
+                c.a.cmp(RDX, RCX)
+                c.a.jcc(CC_B, top)
+                c.a.bind(end)
+            }
+            if !first.end { c.a.jmp(c.none) }
+        }
+    }
+    c.a.bind(attempt)
+    c.a.store64(word(RW_START), RDX)
+    for i in 2..c.ncaps { if (c.live[i / 64] >> (i % 64).to_u32()) & 1 != 0 { c.a.store64_i(slot(i), -1) } }
+    let pc: u64 = 0
+    while pc < n {
+        c.a.bind(c.at[pc])
+        let to = c.instruction(p, pc, room.backref)
+        // nobody goes into the middle of a run of characters
+        for k in pc + 1..to { c.a.bind(c.at[k]) }
+        pc = to
+        if c.a.code.len() > RX_MOST { return ([], 0) }
+    }
+    c.a.bind(c.at[n])
+    // the attempt has failed: by the last entry on the stack, or without looking there
+    c.a.bind(bottom)
+    if any_choice { c.a.add_i(R8, 8) }
+    c.a.bind(c.next)
+    if anchored { c.a.bind(search) } else {
+        c.fuel()
+        c.a.cmp64_mi(word(RW_STICKY), 0)
+        c.a.jcc(CC_NE, c.none)
+        c.a.load64(RDX, word(RW_START))
+        if c.unicode {
+            // over a whole pair
+            let one = c.a.label()
+            c.a.lea(RAX, mem(RDX, 1))
+            c.a.cmp(RAX, RCX)
+            c.a.jcc(CC_AE, one)
+            c.a.load32(RAX, unit(0))
+            c.a.and32_i(RAX, 0xFC00FC00u32.cast_signed())
+            c.a.cmp32_i(RAX, 0xDC00D800u32.cast_signed())
+            c.a.jcc(CC_NE, one)
+            c.a.add_i(RDX, 1)
+            c.a.bind(one)
+        }
+        c.a.add_i(RDX, 1)
+        c.a.cmp(RDX, RCX)
+        c.a.jcc(CC_BE, search)
+    }
+    c.a.bind(c.none)
+    c.a.imm(RAX, RS_NONE.to_i64())
+    c.a.ret()
+    c.a.bind(c.fail)
+    c.fuel()
+    c.a.bind(c.pop)
+    c.a.sub_i(R8, 8)
+    c.a.jmp_mem(mem(R8, 0))
+    c.make_late(p, room.grow, room.pause)
+    if c.a.code.len() > RX_MOST { return ([], 0) }
+    // constants
+    while (c.a.code.len() & 15) != 0 { c.a.data(0) }
+    for (v, l) in c.splats {
+        c.a.bind(l)
+        for _ in 0..8 { c.a.data((v & 255).to_u8()); c.a.data((v >> 8).to_u8()) }
+    }
+    for t in 0..c.tables.len() {
+        c.a.bind(c.tables[t])
+        for u in 0..256u32 {
+            let b: u8 = 0
+            for k in 0..8u64 { if t * 8 + k < c.sets.len() && set_contains(c.sets[t * 8 + k].view_of(), u) { b = b | (1u8 << k.to_u8()) } }
+            c.a.data(b)
+        }
+    }
+    if !c.a.finish() { return ([], 0) }
+    (std.mem.replace(mut c.a.code, []), c.total.to_u32())
+}
+
+/// One failed path more; time for a pause when that was the last one.
+priv fn Rc.fuel(mut c: Rc) {
+    let l = c.a.label()
+    let back = c.a.label()
+    c.a.sub_i(R11, 1)
+    c.a.jcc(CC_S, l)
+    c.a.bind(back)
+    c.late.push(RxLate { kind: RC_PAUSE, label: l, x: back })
+}
+
+// ---------------------------------------------------------------- at run time
+
+/// Leaves with a status and keeps everything for when it is entered again.
+priv fn rx_leave(mut a: Asm, status: u64) {
+    a.store64(word(RW_A), RAX)
+    a.store64(word(RW_B), R9)
+    a.store64(word(RW_C), R10)
+    a.store64(word(RW_POS), RDX)
+    a.sub_m(R8, word(RW_STACK))
+    a.store64(word(RW_SP), R8)
+    a.store64(word(RW_FUEL), R11)
+    a.pop(RAX)
+    a.store64(word(RW_RESUME), RAX)
+    a.imm(RAX, status.to_i64())
+    a.ret()
+}
+
+/// Makes the memory for machine code of patterns, and what all of them use.
+priv fn Vm.rx_room(mut vm: Vm) -> bool needs { Io } {
+    if vm.rx.room.off || !vm.jit.on { return false }
+    if !vm.jit.ready { vm.jit_setup(); if !vm.jit.on { return false } }
+    if vm.rx.room.base == 0 {
+        // no access; private, anonymous, and no memory set aside
+        let at = Libc.mmap_at(0, vm.rx.room.size, 0, 0x4022, -1, 0)
+        if at == 0xFFFFFFFFFFFFFFFF { vm.rx.room.off = true; return false }
+        vm.rx.room.base = at
+    }
+    if vm.rx.room.used > 0 { return true }
+    let a = Asm.at(vm.rx.room.base)
+    // enter(block, address)
+    vm.rx.room.enter = a.here()
+    a.mov(RAX, RSI)
+    a.store64(word(RW_RESUME), RAX)
+    a.load64(RSI, word(RW_INPUT))
+    a.load64(RCX, word(RW_LEN))
+    a.load64(RDX, word(RW_POS))
+    a.load64(R8, word(RW_STACK))
+    a.add_m(R8, word(RW_SP))
+    a.load64(R11, word(RW_FUEL))
+    a.load64(R9, word(RW_B))
+    a.load64(R10, word(RW_C))
+    a.load64(RAX, word(RW_A))
+    a.jmp_mem(word(RW_RESUME))
+    vm.rx.room.grow = a.here()
+    rx_leave(mut a, RS_GROW)
+    vm.rx.room.pause = a.here()
+    rx_leave(mut a, RS_PAUSE)
+    vm.rx.room.backref = a.here()
+    rx_leave(mut a, RS_BACKREF)
+    vm.rx_install(a.code)
+}
+
+/// Writes code to the end of the used memory, which is never writable and executable at the same time.
+priv fn Vm.rx_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
+    let at = vm.rx.room.base + vm.rx.room.used
+    let from = at & ~4095
+    let len = ((at + code.len() + 4095) & ~4095) - from
+    if Native.mprotect(from, len, 3) != 0 { vm.rx.room.off = true; return false }
+    let _ = Native.copy_in(at, code.view_of(), code.len())
+    if Native.mprotect(from, len, 5) != 0 { vm.rx.room.off = true; return false }
+    vm.rx.room.used += (code.len() + 15) & ~15
+    true
+}
+
+/// Program `pi` is a new one, or is gone.
+pub fn Vm.rx_forget(mut vm: Vm, pi: u32) { if pi.to_u64() < vm.rx.hot.len() { vm.rx.hot[pi.to_u64()] = RxHot {} } }
+
+/// Makes machine code for program `pi`, if that is possible.
+@inline(never)
+priv fn Vm.rx_make(mut vm: Vm, pi: u32) needs { Io } {
+    let i = pi.to_u64()
+    vm.rx.hot[i].heat = RX_NEVER
+    if vm.jit.pieces == 0 || !vm.rx_room() { return }
+    if vm.rx.room.size - vm.rx.room.used < RX_MOST * 2 {
+        // all go, and are made again if they are still used
+        if vm.rx.room.busy > 0 { vm.rx.hot[i].heat = 0; return }
+        for k in 0..vm.rx.hot.len() { if vm.rx.hot[k].at != 0 { vm.rx.hot[k] = RxHot {} } }
+        vm.rx.room.used = 0
+        if vm.rx.room.size == RX_REGION {
+            let _ = Libc.munmap_at(vm.rx.room.base, RX_REGION)
+            vm.rx.room.base = 0
+            vm.rx.room.size = RX_REGION_LARGE
+        }
+        if !vm.rx_room() { return }
+    }
+    let at = vm.rx.room.base + vm.rx.room.used
+    let (code, slots) = rx_translate(vm.rx.progs[i], vm.rx.tables, vm.rx.room, at)
+    if vm.jit.log { vm.write_err("jit: pattern $pi, ${vm.rx.progs[i].code.len()} instructions, ${code.len()} bytes at $at\n") }
+    if code.len() == 0 { return }
+    vm.jit.pieces -= 1
+    if !vm.rx_install(code) { return }
+    vm.rx.hot[i] = RxHot { heat: RX_NEVER, slots, at }
+}
+
+/// Whether there is machine code for program `pi`. Counts how often that is asked.
+@inline
+pub fn Vm.rx_is_hot(mut vm: Vm, pi: u32) -> bool needs { Io } {
+    let i = pi.to_u64()
+    if !vm.jit.on { return false }
+    if i < vm.rx.hot.len() {
+        if vm.rx.hot[i].at != 0 { return true }
+        let heat = vm.rx.hot[i].heat
+        if heat == RX_NEVER { return false }
+        if heat < RX_HEAT && !vm.jit.always { vm.rx.hot[i].heat = heat + 1; return false }
+    } else {
+        while vm.rx.hot.len() <= i { vm.rx.hot.push(RxHot {}) }
+        if !vm.jit.always { return false }
+    }
+    vm.rx_make(pi)
+    vm.rx.hot[i].at != 0
+}
+
+/// How many failed paths the interpreter may have before machine code is made for program `pi`; 0 if there will be none.
+pub fn Vm.rx_patience(vm: Vm, pi: u32) -> u64 { if vm.jit.on && !vm.rx.room.off && vm.rx.hot[pi.to_u64()].heat != RX_NEVER { RX_LONG } else { 0 } }
+
+/// The search has turned out to be a long one.
+pub fn Vm.rx_is_long(mut vm: Vm, pi: u32) -> bool needs { Io } {
+    if vm.rx.hot[pi.to_u64()].at == 0 && vm.rx.hot[pi.to_u64()].heat != RX_NEVER { vm.rx_make(pi) }
+    vm.rx.hot[pi.to_u64()].at != 0
+}
+
+/// Address of the units of a string.
+priv fn Vm.units_address(mut vm: Vm, s: u32) -> u64 needs { Io } {
+    let l = vm.jit.layout
+    let words = Native.words_at(mut vm.jit.words, 0, 0)
+    let at = peek64(words.wrapping_add(l.v_strs.to_i64().cast_unsigned())) + s.to_u64() * l.str_size.to_u64()
+    let buf = peek32(at + l.s_buf.to_u64())
+    if buf == NONE { return peek64(at + l.s_own.to_u64()) }
+    peek64(peek64(words.wrapping_add(l.v_str_bufs.to_i64().cast_unsigned())) + buf.to_u64() * l.strbuf_size.to_u64() + l.sb_units.to_u64())
+}
+
+/// Searches string `s` as `rx_search` does, with the machine code of program `pi`. The captures are left in `vm.rx.m.caps`.
+pub fn Vm.rx_run_code(mut vm: Vm, pi: u32, r: u32, s: u32, start: u64, sticky: bool) -> bool needs { Io } fails { Throw } {
+    let hot = vm.rx.hot[pi.to_u64()]
+    let need = RW_SLOTS + hot.slots.to_u64()
+    while vm.rx.room.words.len() < need { vm.rx.room.words.push(0) }
+    if vm.rx.room.stack.len() == 0 { vm.rx.room.stack = Vec.filled(if vm.jit.always { 24 } else { 512 }, 0u64) }
+    vm.rx.room.words[(RW_LEN / 8).to_u64()] = vm.str_len(s)
+    vm.rx.room.words[(RW_POS / 8).to_u64()] = start
+    vm.rx.room.words[(RW_SP / 8).to_u64()] = 0
+    vm.rx.room.words[(RW_STICKY / 8).to_u64()] = if sticky { 1 } else { 0 }
+    vm.rx.room.words[(RW_FUEL / 8).to_u64()] = vm.rx_fuel()
+    let to = hot.at
+    let status: u64 = 0
+    loop {
+        let input = vm.units_address(s)
+        vm.rx.room.words[0] = input
+        let stack = Native.words_at(mut vm.rx.room.stack, 0, 0)
+        vm.rx.room.words[(RW_STACK / 8).to_u64()] = stack
+        vm.rx.room.words[(RW_LIMIT / 8).to_u64()] = stack + (vm.rx.room.stack.len() - RX_SPARE) * 8
+        let block = Native.words_at(mut vm.rx.room.words, 0, 0)
+        status = Native.call2(vm.rx.room.enter, block, to)
+        if status <= RS_FOUND { break }
+        to = vm.rx.room.words[(RW_RESUME / 8).to_u64()]
+        if status == RS_GROW { let n = vm.rx.room.stack.len(); vm.rx.room.stack.append_copy(Vec.filled(n, 0u64)) }
+        else if status == RS_BACKREF { vm.rx_help(pi, s) }
+        else { vm.rx_wait(r, s)? }
+    }
+    // a search that needed much does not keep it
+    if vm.rx.room.stack.len() > 0x20000 { vm.rx.room.stack = [] }
+    if status == RS_NONE { return false }
+    let n = (vm.rx.progs[pi.to_u64()].ngroups.to_u64() + 1) * 2
+    if vm.rx.m.caps.len() != n { vm.rx.m.caps = Vec.filled(n, -1i64) }
+    for i in 0..n { vm.rx.m.caps[i] = vm.rx.room.words[RW_SLOTS + i].cast_signed() }
+    true
+}
+
+/// Failed paths until the next look at the clock.
+priv fn Vm.rx_fuel(vm: Vm) -> u64 { if vm.jit.counted && vm.jit.always { 5 } else if vm.deadline > 0.0 { 20000 } else { 1 << 60 } }
+
+/// Compares a backreference: the position after it, or -1.
+@inline(never)
+priv fn Vm.rx_help(mut vm: Vm, pi: u32, s: u32) {
+    let p = pi.to_u64()
+    let caps: Vec<i64> = []
+    for i in 0..(vm.rx.progs[p].ngroups.to_u64() + 1) * 2 { caps.push(vm.rx.room.words[RW_SLOTS + i].cast_signed()) }
+    let pos = vm.rx.room.words[(RW_POS / 8).to_u64()]
+    let ins = vm.rx.progs[p].code[vm.rx.room.words[(RW_PC / 8).to_u64()]]
+    let to = rx_backref(vm.rx.progs[p], vm.rx.tables, vm.chars(s), ins, pos, caps)
+    vm.rx.room.words[(RW_POS / 8).to_u64()] = to.cast_unsigned()
+}
+
+/// Looks at the clock, and at signals and alarms. Other patterns may be used meanwhile.
+@inline(never)
+priv fn Vm.rx_wait(mut vm: Vm, r: u32, s: u32) needs { Io } fails { Throw } {
+    let words = std.mem.replace(mut vm.rx.room.words, [])
+    let stack = std.mem.replace(mut vm.rx.room.stack, [])
+    vm.rx.room.busy += 1
+    let done = try vm.rx_look_up(r, s)
+    vm.rx.room.busy -= 1
+    vm.rx.room.words = move words
+    vm.rx.room.stack = move stack
+    done?
+    vm.rx.room.words[(RW_FUEL / 8).to_u64()] = vm.rx_fuel()
+}

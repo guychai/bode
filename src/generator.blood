@@ -311,7 +311,12 @@ pub struct GenState {
 }
 
 @derive(bind.Pack)
-pub struct GenHeap { data: Vec<GenState> = [], free: Vec<u32> = [] }
+pub struct GenHeap {
+    data: Vec<GenState> = []
+    free: Vec<u32> = []
+    /// The coroutine that was suspended last.
+    last: u32 = NONE
+}
 
 priv fn empty_frame() -> Frame {
     Frame { func: .Undef, proto: 0, pc: 0, env: NONE, this_val: .Undef, new_target: .Undef,
@@ -427,6 +432,13 @@ pub fn Vm.gen_start(mut vm: Vm, fi: u64) -> Value needs { Io } fails { Throw } {
 /// Detaches frame `fi` (the top frame) into its generator object, handing out `v`.
 pub fn Vm.gen_suspend(mut vm: Vm, fi: u64, v: Value, susp: u8) {
     let g = vm.frames[fi].gen.obj_id()
+    if vm.objs[g.to_u64()].kind is .Promise { .. } {
+        // an async function waits for the first time: until now it only had its promise
+        g = vm.new_gen_obj(GK_ASYNC, .Null, .Obj(g))
+        vm.set_gen_state(g, GS_EXEC)
+        vm.frames[fi].gen = .Obj(g)
+    }
+    vm.gens.last = g
     let start = vm.frames[fi].base.to_u64() - 2
     let s32 = start.to_u32()
     let slot = vm.gen_slot(g)
@@ -681,15 +693,16 @@ pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value nee
     vm.enter_realm(vm.function_realm(fo))
     let p = vm.new_hooked_promise(.Undef)
     vm.handles.push(.Obj(p))
-    let g = vm.new_gen_obj(GK_ASYNC, .Null, .Obj(p))
-    vm.handles.push(.Obj(g))
     let entry = vm.frames.len()
     let pushed = try vm.push_frame(fo, base, argc, false, .Undef, true)
     if pushed is .Err(_) { vm.enter_realm(caller); fail Throw {} }
-    vm.frames[entry].gen = .Obj(g)
-    vm.set_gen_state(g, GS_EXEC)
+    vm.frames[entry].gen = .Obj(p)
     let r = try vm.run(entry)
-    vm.coroutine_continue(g, r)
+    match r {
+        .Ok(.Empty) => vm.coroutine_continue(vm.gens.last, r),
+        .Ok(v) => vm.resolve_promise(p, v),
+        .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
+    }
     vm.enter_realm(caller)
     .Obj(p)
 }
@@ -765,6 +778,15 @@ pub fn Vm.coroutine_continue(mut vm: Vm, g: u32, first: Result<Value, Throw>) ne
 
 /// Await(v) for coroutine `g`: subscribes its resumption to PromiseResolve(%Promise%, v).
 pub fn Vm.await_subscribe(mut vm: Vm, g: u32, v: Value) needs { Io } fails { Throw } {
+    if !vm.node.promise_hooked {
+        if v is .Obj(o) {
+            if vm.promise_as_made(o) { vm.wait_for(o, g); return }
+        } else {
+            // as if with a promise that has the value already
+            vm.push_job(Job { func: .Obj(g), arg: v, arg2: .Undef, kind: JOB_FULFILLED, ctx: vm.async_context() })
+            return
+        }
+    }
     let pc = vm.proto_of(I_PROMISE)
     if vm.node.promise_hooked && !vm.is_promise(v) {
         vm.node.hook_parent = if vm.gen_kind(.Obj(g)) == GK_ASYNC { vm.gen_data(g) } else if vm.gen_queue_len(g) > 0 { let (_, _, rp) = vm.gen_queue_front(g); rp } else { Value.Undef }
@@ -934,9 +956,12 @@ pub fn Vm.generator_step(mut vm: Vm, it: Value, next: Value) -> Value needs { Io
     if vm.gen_susp(g) == SUSP_YIELD_RAW { vm.step_value(sent)? } else { sent }
 }
 
+/// The coroutine that was just suspended in a frame whose `gen` was this before.
+pub fn Vm.suspended(vm: Vm, gen: u32) -> u32 { if vm.objs[gen.to_u64()].kind is .Promise { .. } { vm.gens.last } else { gen } }
+
 /// Where machine code goes on when `gen`, just suspended by the instruction at `pc`, is resumed.
 pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, pc: u32, at: u64) {
-    let slot = vm.gen_slot(gen.obj_id())
+    let slot = vm.gen_slot(vm.suspended(gen.obj_id()))
     // (code that ran since then may have resumed it)
     if slot != NONE.to_u64() && vm.gens.data[slot].frame.pc == pc + 1 { vm.gens.data[slot].frame.ret = at }
 }
@@ -1031,8 +1056,12 @@ pub fn Vm.afs_method(mut vm: Vm, this: Value, mode: u8, v: Value, has_v: bool) -
 // ---------------------------------------------------------------- natives
 
 pub fn Vm.native_closure(mut vm: Vm, id: u32, length: u32, data: Value) -> u32 {
-    let f = vm.native_fn("", length, id, false)
-    vm.objs[f.to_u64()].kind = Kind.Native { id, realm: vm.realm, ctor: false, data }
+    // nobody asks most of them for a property: the shape is worked out when somebody does
+    let props: Vec<Prop> = Vec.with_capacity(2)
+    props.push(Prop { key: .Atom(A_LENGTH), value: .Num(length.to_f64()), setter: NONE, flags: F_CONFIGURABLE })
+    props.push(Prop { key: .Atom(A_NAME), value: .Str(0), setter: NONE, flags: F_CONFIGURABLE })
+    let f = vm.alloc(Kind.Native { id, realm: vm.realm, ctor: false, data }, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+    vm.objs[f.to_u64()].props = props
     f
 }
 

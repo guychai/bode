@@ -12,7 +12,7 @@ pub const R_CHACHA12: u8 = 4
 /// CBC with the MAC inside, or (`etm`) over the ciphertext
 pub const R_CBC: u8 = 5
 
-pub struct RecordKeys { kind: u8, key: Vec<u8>, iv: Vec<u8>, mac: Vec<u8>, hash: u8, etm: bool, version: u64, seq: u64 }
+pub struct RecordKeys { kind: u8, key: Vec<u8>, iv: Vec<u8>, mac: Vec<u8>, hash: u8, etm: bool, version: u64, seq: u64, kit: AesKit = AesKit {} }
 
 /// None when a length does not fit the kind: there are no defaults for keys.
 pub fn RecordKeys.new(kind: u8, key: [u8], iv: [u8], mac: [u8], hash: u8, etm: bool, version: u64) -> Option<RecordKeys> {
@@ -56,7 +56,7 @@ priv fn RecordKeys.extra(r: RecordKeys, kind: u8, version: u64, len: u64) -> Vec
 priv fn RecordKeys.next(mut r: RecordKeys) { if r.seq >= 0xfffffffffffffffe { r.wipe() } else { r.seq = r.seq + 1 } }
 
 /// Appends one record with the contents d to out; false when that cannot be done.
-pub fn RecordKeys.seal(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc } {
+pub fn RecordKeys.seal(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc, Native } {
     if r.kind == 0 || d.len > 16384 { return false }
     if r.kind == R_CBC { return r.seal_cbc(kind, d, mut out) }
     let is13 = r.version == 0x304
@@ -66,6 +66,7 @@ pub fn RecordKeys.seal(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -
     let gcm = r.kind == R_GCM13 || r.kind == R_GCM12
     let .Some(x) = Cipher.new(if gcm { M_GCM } else { M_CHACHA_POLY }, false, true, r.key, n, 16, 0) else { return false }
     let c = x
+    c.use_kit(r.kit)
     let aad = r.extra(if is13 { 23 } else { kind }, 0x303, if is13 { inner + 16 } else { d.len })
     let ok = c.add_aad(aad)
     out.push(if is13 { 23 } else { kind })
@@ -80,7 +81,7 @@ pub fn RecordKeys.seal(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -
     r.next()
     ok
 }
-priv fn RecordKeys.seal_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc } {
+priv fn RecordKeys.seal_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> bool needs { Libc, Native } {
     let head = r.extra(kind, r.version, d.len)
     let body: Vec<u8> = Vec.with_capacity(d.len + 80)
     body.push_bytes(d)
@@ -96,6 +97,7 @@ priv fn RecordKeys.seal_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u
     let iv = if own { random_bytes(16) } else { r.iv.clone() }
     let .Some(x) = Cipher.new(M_CBC, false, true, r.key, iv, 0, 0) else { return false }
     let c = x
+    c.use_kit(r.kit)
     c.pad = false
     let made: Vec<u8> = []
     let ok = c.update(body, mut made) == C_OK && made.len() == body.len()
@@ -126,12 +128,12 @@ pub const RE_TYPE: u8 = 3
 
 /// Opens a whole record, its header included, into out. In TLS 1.3 the last byte is the type found inside.
 /// After any error the keys are gone: nothing can follow a record that was refused.
-pub fn RecordKeys.open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 {
+pub fn RecordKeys.open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 needs { Native } {
     let e = r.try_open(d, mut out)
     if e != 0 { wipe(mut out); out.clear(); r.wipe() } else { r.next() }
     e
 }
-priv fn RecordKeys.try_open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 {
+priv fn RecordKeys.try_open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 needs { Native } {
     if r.kind == 0 || d.len < 5 { return RE_MAC }
     let n = d.len - 5
     if (d[3].to_u64() << 8 | d[4].to_u64()) != n { return RE_LENGTH }
@@ -146,6 +148,7 @@ priv fn RecordKeys.try_open(mut r: RecordKeys, d: [u8], mut out: Vec<u8>) -> u8 
     let gcm = r.kind == R_GCM13 || r.kind == R_GCM12
     let .Some(x) = Cipher.new(if gcm { M_GCM } else { M_CHACHA_POLY }, false, false, r.key, nonce, 16, 0) else { return RE_MAC }
     let c = x
+    c.use_kit(r.kit)
     let at = 5 + explicit
     let ok = c.add_aad(r.extra(d[0], d[1].to_u64() << 8 | d[2].to_u64(), if is13 { n } else { len })) && c.set_tag(d[at + len..at + len + 16])
     ok = ok && c.update(d[at..at + len], mut out) == C_OK && c.finish(mut out) == C_OK
@@ -170,7 +173,7 @@ priv fn ct_lt_u(a: u64, b: u64) -> u64 { ct_fill(ct_sub(a, b)) }
 
 /// CBC. With the MAC inside, how long the padding is must not show, not even when it is wrong: every byte that
 /// could be padding or MAC is looked at, and the hash runs over as many blocks as with the shortest padding.
-priv fn RecordKeys.open_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> u8 {
+priv fn RecordKeys.open_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u8>) -> u8 needs { Native } {
     let h = hash_len(r.hash)
     let own: u64 = if r.version != 0x301 { 16 } else { 0 }
     let n = d.len
@@ -186,6 +189,7 @@ priv fn RecordKeys.open_cbc(mut r: RecordKeys, kind: u8, d: [u8], mut out: Vec<u
     let iv = if own > 0 { d[0..16].to_vec() } else { r.iv.clone() }
     let .Some(x) = Cipher.new(M_CBC, false, false, r.key, iv, 0, 0) else { return RE_MAC }
     let c = x
+    c.use_kit(r.kit)
     c.pad = false
     let ok = c.update(d[own..n], mut out) == C_OK && out.len() == n - own
     c.wipe()

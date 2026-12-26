@@ -19,6 +19,9 @@ pub const CE_GETTER: u8 = 1
 pub const CE_SETTER: u8 = 2
 pub const CE_FIELD: u8 = 3
 pub const CE_STATIC_BLOCK: u8 = 4
+// a field that gets a new empty array or object: these and constants need no function
+pub const CE_FIELD_ARRAY: u8 = 5
+pub const CE_FIELD_OBJECT: u8 = 6
 
 // Record codes stored in the fields array (plus CE_REC_STATIC when static).
 pub const CE_REC_FIELD: u32 = 1
@@ -412,6 +415,8 @@ priv fn Compiler.class_anon_value(c: Compiler, v: u32) -> bool {
     }
 }
 
+priv const NOT_PLAIN: u8 = 255
+
 /// Default constructor proto (absolute index).
 priv fn Compiler.default_ctor(mut c: Compiler, derived: bool, name: u32, start: u32, end: u32) -> u32 {
     let code: Vec<Op> = []
@@ -554,6 +559,18 @@ pub fn Compiler.compile_class(mut c: Compiler, ci: u32) needs { Stack } fails { 
                 let _ = c.emit(Op.Undef)
             } else {
                 let N.Func(ffi) = c.node(value) else { continue }
+                let eb = c.ast.funcs[ffi.to_u64()].expr_body
+                let plain: u8 = match c.node(eb) {
+                    .Num(_) | .Str(_) | .Null | .True | .False => { c.compile_expr(eb)?; CE_FIELD },
+                    .Unary { op, arg } => if op == P_MINUS && c.node(arg) is .Num(x) { let _ = c.emit(Op.Num(-x)); CE_FIELD } else { NOT_PLAIN },
+                    .Array(l) => if l.len == 0 { let _ = c.emit(Op.Undef); CE_FIELD_ARRAY } else { NOT_PLAIN },
+                    .Object(l) => if l.len == 0 { let _ = c.emit(Op.Undef); CE_FIELD_OBJECT } else { NOT_PLAIN },
+                    _ => NOT_PLAIN,
+                }
+                if plain != NOT_PLAIN {
+                    let _ = c.emit(Op.ClassElem { kind: plain, is_static, flag: false })
+                    continue
+                }
                 c.mark_initializer(k.members, i)
                 let p = c.compile_function(ffi)?
                 let _ = c.emit(Op.MakeClosure(p))
@@ -717,6 +734,11 @@ pub fn Vm.class_elem(mut vm: Vm, kind: u8, is_static: bool, flag: bool) needs { 
         vm.stack.truncate(n - 2)
         return
     }
+    if kind == CE_FIELD_ARRAY || kind == CE_FIELD_OBJECT {
+        vm.add_class_record(f, CE_REC_FIELD + stat, keyv, .Undef, .Num(kind.to_f64()))
+        vm.stack.truncate(n - 2)
+        return
+    }
     let prefix: u8 = if kind == CE_GETTER { 1 } else if kind == CE_SETTER { 2 } else { 0 }
     if flag { vm.class_fn_name(fnv, key, prefix) }
     if is_priv {
@@ -778,7 +800,8 @@ priv fn Vm.add_private_method(mut vm: Vm, o: u32, code: u32, keyv: Value, fnv: V
 /// Runs a field record on `o`.
 priv fn Vm.run_field(mut vm: Vm, o: u32, keyv: Value, fnv: Value, anon: Value) needs { Io } fails { Throw } {
     let key = vm.to_property_key(keyv)?
-    let v = if fnv is .Undef { fnv } else { vm.call(fnv, .Obj(o), [])? }
+    let v = vm.plain_field(fnv, anon)
+    if fnv is .Obj(_) { v = vm.call(fnv, .Obj(o), [])? }
     vm.define_field(o, key, v, anon is .Bool(true))?
 }
 
@@ -801,6 +824,33 @@ priv fn Vm.private_desc(mut vm: Vm, key: PropKey) -> str {
     "private member"
 }
 
+/// The value of a field without a function to make it.
+priv fn Vm.plain_field(mut vm: Vm, v: Value, extra: Value) -> Value {
+    if extra is .Num(x) { return .Obj(if x == CE_FIELD_ARRAY.to_f64() { vm.new_array([]) } else { vm.new_object() }) }
+    v
+}
+
+/// A class all of whose fields are plain has two numbers right after its records: the shape of an object before them,
+/// and the one with them, which says that such an object has none of them yet and can get them all at once. The array
+/// of the records then has the fields as properties of its own, except for new arrays and objects.
+priv fn Vm.add_fields(mut vm: Vm, o: u32, arr: u32) -> bool {
+    let (oi, ai) = (o.to_u64(), arr.to_u64())
+    let n = vm.objs[ai].elems.len() / 4
+    if vm.objs[ai].elems.len() != n * 4 + 3 { return false }
+    let .Num(before) = vm.objs[ai].elems[n * 4] else { return false }
+    if before != vm.lasting_shape(vm.objs[oi].shape) { return false }
+    if !vm.objs[oi].extensible || vm.objs[oi].watched || vm.objs[oi].props.len() + n > PROPS_LINEAR { return false }
+    let .Num(after) = vm.objs[ai].elems[n * 4 + 1] else { return false }
+    if vm.objs[oi].props.len() == 0 { vm.objs[oi].props = Vec.with_capacity(n + 1) }
+    for i in 0..n {
+        let p = vm.objs[ai].props[i]
+        if p.value is .Empty { p.value = vm.plain_field(.Undef, vm.objs[ai].elems[i * 4 + 3]) }
+        vm.objs[oi].props.push(p)
+    }
+    vm.objs[oi].shape = after.to_u32()
+    true
+}
+
 /// After as many instances the initialisers of a class become one function.
 const JOIN_AFTER: f64 = 8.0
 /// How many classes may have one.
@@ -812,7 +862,7 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fai
     let .Obj(o) = ov else { return .Undef }
     let .Obj(arr) = vm.closure_fields(f) else { return .Undef }
     let len = vm.array_len(arr).to_u64()
-    if vm.objs[f.to_u64()].kind is .Closure { is_class_ctor: true, .. } && len % 4 == 1 && !vm.dbg.on && !vm.dbg.enters && !vm.node.coverage.on {
+    if vm.objs[f.to_u64()].kind is .Closure { is_class_ctor: true, .. } && len % 2 == 1 && !vm.dbg.on && !vm.dbg.enters && !vm.node.coverage.on {
         // (what comes after the records)
         let init = vm.dense_get(arr, len - 1)
         if init is .Num(n) {
@@ -828,12 +878,18 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fai
             return init
         }
     }
+    if vm.add_fields(o, arr) { return .Undef }
     let recs: Vec<Value> = []
     for i in 0..len { recs.push(vm.dense_get(arr, i)) }
     let i: u64 = 0
+    let before = vm.shape_of(o)
+    let had = vm.objs[o.to_u64()].props.len()
+    let plain = true
     while i + 3 < recs.len() {
         if recs[i] is .Num(cv) {
             let code = cv.to_u32()
+            // (a key that is a number may be an element instead)
+            if code != CE_REC_FIELD || recs[i + 2] is .Obj(_) || !(recs[i + 1] is .Str(_) | .Sym(_)) { plain = false }
             if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR {
                 vm.add_private_method(o, code, recs[i + 1], recs[i + 2], recs[i + 3])?
             }
@@ -846,6 +902,18 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fai
             if cv.to_u32() == CE_REC_FIELD { vm.run_field(o, recs[i + 1], recs[i + 2], recs[i + 3])? }
         }
         i += 4
+    }
+    let n = recs.len() / 4
+    let after = vm.objs[o.to_u64()].shape
+    if plain && before > DICT_SHAPE && after > DICT_SHAPE && vm.objs[o.to_u64()].props.len() == had + n && len % 2 == 1 {
+        let a = arr.to_u64()
+        let last = vm.objs[a].elems[vm.objs[a].elems.len() - 1]
+        vm.objs[a].elems.truncate(n * 4)
+        vm.objs[a].props = vm.objs[o.to_u64()].props[had..had + n].to_vec()
+        for k in 0..n { vm.objs[a].props[k].value = if recs[k * 4 + 3] is .Num(_) { Value.Empty } else { recs[k * 4 + 2] } }
+        vm.reshaped(arr)
+        for v in [Value.Num(vm.lasting_shape(before)), .Num(after.to_f64()), last] { vm.objs[a].elems.push(v) }
+        vm.objs[a].kind = Kind.Array { len: vm.objs[a].elems.len().to_u32(), len_writable: true }
     }
     .Undef
 }
@@ -868,7 +936,12 @@ priv fn Vm.join_fields(mut vm: Vm, f: u32, arr: u32) -> Value needs { Io } fails
         any = true
         let name = match vm.to_property_key(vm.dense_get(arr, i * 4 + 1))? { .Atom(a) => a, .Sym(s) => SYM_NAME | s, _ => return .Undef }
         let init = vm.dense_get(arr, i * 4 + 2)
-        if init is .Undef { code.push(.Undef); pos.push(pos[pos.len() - 1]) } else {
+        let extra = vm.dense_get(arr, i * 4 + 3)
+        // (`plain_field` in code)
+        let plain = if extra is .Num(x) { if x == CE_FIELD_ARRAY.to_f64() { Op.NewArray(0) } else { Op.NewObject } } else {
+            match init { .Undef => Op.Undef, .Null => Op.Null, .Bool(b) => if b { Op.True } else { Op.False }, .Num(x) => Op.Num(x), .Str(a) => Op.Str(a), _ => Op.Nop }
+        }
+        if !(plain is .Nop) { code.push(plain); pos.push(pos[pos.len() - 1]) } else {
             let .Closure { proto, env, .. } = vm.objs[init.obj_id().to_u64()].kind else { return .Undef }
             if first == NONE { first = init.obj_id() }
             if env != class_env { return .Undef }
@@ -895,7 +968,7 @@ priv fn Vm.join_fields(mut vm: Vm, f: u32, arr: u32) -> Value needs { Io } fails
             }
             if !done { return .Undef }
         }
-        code.push(.DefineField { name, anon: vm.dense_get(arr, i * 4 + 3) is .Bool(true) })
+        code.push(.DefineField { name, anon: extra is .Bool(true) })
         pos.push(pos[pos.len() - 1])
     }
     if !any { return .Undef }

@@ -1,16 +1,32 @@
 /// Promise, the job queue, and AggregateError.
 ///
-/// A reaction is an internal record (null-prototype array)
-/// `[capPromise, capResolve, capReject, handler, type]`; type 1 fulfill, 2 reject. A capability
-/// whose promise is an object but whose resolve function is undefined is an internal one: the
-/// promise is settled directly (used for await, async functions and async generators). Records
-/// for closures created by combinators keep their state in the same way.
+/// What waits for a pending promise lies in its `elems`, four values for each `then` or `await`:
+/// `[onFulfilled, onRejected, to, context]`. A handler is a function, undefined, or a suspended coroutine, which then
+/// stands first for both outcomes. `to` says who gets the outcome of the handler: nobody (undefined), a promise that is settled
+/// directly, or a record `[promise, resolve, reject, shown]`: a capability of another constructor, or, with promise hooks on,
+/// also the promise that the hooks see. Records are arrays without a prototype; combinators keep their state in some, too.
 namespace bode
 
-pub const JOB_REACTION: u8 = 1
 pub const JOB_THENABLE: u8 = 2
 /// Calls `func` with no arguments (queueMicrotask).
 pub const JOB_CALL: u8 = 3
+
+/// `func` is what was waiting (undefined without a handler), `arg` the value, and `arg2` the `to` above.
+pub const JOB_FULFILLED: u8 = 1
+pub const JOB_REJECTED: u8 = 4
+
+pub struct PromiseState {
+    /// Queues being worked on, the innermost last, and an empty one to use again.
+    running: Vec<Vec<Job>> = []
+    spare: Vec<Job> = []
+    /// Where Promise.prototype has `constructor` and `then`, and Promise has [Symbol.species], as long as they have these shapes.
+    seen_proto: u32 = NONE
+    proto_shape: u32 = NO_SHAPE
+    ctor_shape: u32 = NO_SHAPE
+    at_ctor: u32 = NONE
+    at_then: u32 = NONE
+    at_species: u32 = NONE
+}
 
 /// Indices into `vm.node.promise_hooks`.
 pub const HOOK_INIT: u64 = 0
@@ -26,7 +42,7 @@ pub fn Vm.take_rejection(mut vm: Vm, p: u32) -> Option<Value> {
     let reason = result
     if !handled {
         vm.objs[p.to_u64()].kind = Kind.Promise { state: 2, result: reason, handled: true }
-        if vm.node.on { let c = vm.node.context; vm.node.rejections.push((true, p, c)) }
+        if vm.node.on { let c = vm.async_context(); vm.node.rejections.push((true, p, c)); vm.tell_library(CELL_REJECTIONS, true) }
     }
     .Some(reason)
 }
@@ -61,6 +77,29 @@ pub fn Vm.new_promise(mut vm: Vm) -> u32 {
     vm.new_promise_with_proto(p)
 }
 
+/// Whether `p` is a promise of this realm without properties of its own, and `constructor`, `then` and the species it inherits are as they
+/// were at the start: what `then` and `await` do with it can be done without asking for them.
+pub fn Vm.promise_as_made(mut vm: Vm, p: u32) -> bool {
+    let i = p.to_u64()
+    if vm.objs[i].props.len() != 0 || !(vm.objs[i].kind is .Promise { .. }) { return false }
+    let proto = vm.intr[I_PROMISE_PROTO]
+    if !(vm.objs[i].proto is .Obj(q) && q == proto) { return false }
+    let c = vm.intr[I_PROMISE]
+    let (pi, ci) = (proto.to_u64(), c.to_u64())
+    if vm.prom.seen_proto != proto || vm.prom.proto_shape != vm.objs[pi].shape || vm.prom.ctor_shape != vm.objs[ci].shape || vm.prom.proto_shape <= DICT_SHAPE || vm.prom.ctor_shape <= DICT_SHAPE {
+        vm.prom.seen_proto = proto
+        vm.prom.proto_shape = vm.shape_of(proto)
+        vm.prom.ctor_shape = vm.shape_of(c)
+        if vm.prom.proto_shape <= DICT_SHAPE || vm.prom.ctor_shape <= DICT_SHAPE { return false }
+        vm.prom.at_ctor = vm.find_prop(proto, .Atom(A_CONSTRUCTOR))
+        vm.prom.at_then = vm.find_prop(proto, .Atom(A_THEN))
+        vm.prom.at_species = vm.find_prop(c, .Sym(SYM_SPECIES))
+    }
+    if vm.prom.at_ctor == NONE || vm.prom.at_then == NONE || vm.prom.at_species == NONE { return false }
+    if !(vm.objs[pi].props[vm.prom.at_ctor.to_u64()].value is .Obj(k) && k == c) { return false }
+    vm.builtin_id(vm.objs[pi].props[vm.prom.at_then.to_u64()].value) == N_PROMISE + 20 && vm.builtin_id(vm.objs[ci].props[vm.prom.at_species.to_u64()].value) == N_PROMISE + 9
+}
+
 /// Calls promise hook `which` (HOOK_INIT..) of node:async_hooks with a promise and its parent.
 /// Errors are the hook's own business: lib/internal/promise_hooks.js reports them.
 pub fn Vm.promise_hook(mut vm: Vm, which: u64, p: u32, parent: Value) needs { Io } {
@@ -88,15 +127,23 @@ pub fn Vm.new_hooked_promise(mut vm: Vm, parent: Value) -> u32 needs { Io } {
     p
 }
 
-/// CreateResolvingFunctions(promise)
+/// CreateResolvingFunctions(promise). The first knows the promise, the second the first; which becomes RESOLVED once one of them was called.
 pub fn Vm.create_resolving_functions(mut vm: Vm, p: u32) -> (Value, Value) {
-    let r = vm.rec_new([.Obj(p), .Bool(false)])
-    vm.handles.push(.Obj(r))
-    let res = vm.native_closure(N_PROMISE + 80, 1, .Obj(r))
+    let res = vm.native_closure(RESOLVE, 1, .Obj(p))
     vm.handles.push(.Obj(res))
-    let rej = vm.native_closure(N_PROMISE + 81, 1, .Obj(r))
-    vm.handles.truncate(vm.handles.len() - 2)
+    let rej = vm.native_closure(REJECT, 1, .Obj(res))
+    vm.handles.truncate(vm.handles.len() - 1)
     (.Obj(res), .Obj(rej))
+}
+const RESOLVE: u32 = N_PROMISE + 80
+const REJECT: u32 = N_PROMISE + 81
+const RESOLVED: u32 = N_PROMISE + 79
+
+/// The promise of a resolving function; undefined for any other value.
+pub fn Vm.promise_resolved_by(vm: Vm, f: Value) -> Value {
+    let .Obj(o) = f else { return .Undef }
+    let .Native { id, data, .. } = vm.objs[o.to_u64()].kind else { return .Undef }
+    if id == RESOLVE || id == RESOLVED { data } else if id == REJECT { vm.native_data(data.obj_id()) } else { .Undef }
 }
 
 /// The body of a promise resolve function (without the alreadyResolved check).
@@ -109,13 +156,13 @@ pub fn Vm.resolve_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
         }
         vm.handles.push(x)
         vm.handles.push(.Obj(p))
-        let t = try vm.get(xo, .Atom(A_THEN))
+        let t: Result<Value, Throw> = if vm.promise_as_made(xo) { .Ok(vm.objs[vm.intr[I_PROMISE_PROTO].to_u64()].props[vm.prom.at_then.to_u64()].value) } else { try vm.get(xo, .Atom(A_THEN)) }
         vm.handles.truncate(vm.handles.len() - 2)
         match t {
             .Err(_) => { let ex = vm.exc; vm.reject_promise(p, ex) },
             .Ok(then) => {
                 if vm.is_callable(then) {
-                    vm.push_job(Job { func: then, arg: x, arg2: .Obj(p), kind: JOB_THENABLE, ctx: vm.node.context })
+                    vm.push_job(Job { func: then, arg: x, arg2: .Obj(p), kind: JOB_THENABLE, ctx: vm.async_context() })
                 } else {
                     vm.fulfill_promise(p, x)
                 }
@@ -173,42 +220,41 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
     let .Promise { state, handled, .. } = vm.objs[p.to_u64()].kind else { return }
     if state != 0 { return }
     vm.objs[p.to_u64()].kind = Kind.Promise { state: st, result: v, handled }
-    if st == 2 && !handled && vm.node.on { { let c = vm.node.context; vm.node.rejections.push((false, p, c)) } }
+    if st == 2 && !handled && vm.node.on { { let c = vm.async_context(); vm.node.rejections.push((false, p, c)); vm.tell_library(CELL_REJECTIONS, true) } }
     let list = std.mem.take(mut vm.objs[p.to_u64()].elems)
-    let i: u64 = if st == 1 { 0 } else { 1 }
-    while i < list.len() { vm.push_job(Job { func: list[i], arg: v, arg2: .Bool(st == 2), kind: JOB_REACTION }); i += 2 }
+    let i: u64 = 0
+    while i + 4 <= list.len() {
+        vm.push_job(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: if st == 1 { JOB_FULFILLED } else { JOB_REJECTED }, ctx: list[i + 3] })
+        i += 4
+    }
+}
+
+/// The one of two handlers that outcome `st` is for. One coroutine takes both.
+@inline
+priv fn Vm.waiting_handler(vm: Vm, onf: Value, onr: Value, st: u8) -> Value {
+    if st == 1 { return onf }
+    if onr is .Undef { if onf is .Obj(g) { if vm.objs[g.to_u64()].kind is .Generator { .. } { return onf } } }
+    onr
 }
 
 /// PerformPromiseThen(promise, onFulfilled, onRejected, capability). Returns the capability's
 /// promise (or undefined). With promise hooks on, a reaction without one gets a promise of its
-/// own for the hooks to see, in slot 6.
+/// own for the hooks to see.
 pub fn Vm.perform_then(mut vm: Vm, p: u32, onf: Value, onr: Value, cp: Value, cres: Value, crej: Value) -> Value needs { Io } {
+    let hmark = vm.handles.len()
+    let to = cp
     if vm.node.promise_hooked {
         let shown = if cp is .Undef { Value.Obj(vm.new_hooked_promise(.Obj(p))) } else { cp }
         vm.handles.push(shown)
-        let c = vm.node.context
-        let f = vm.rec_new([cp, cres, crej, if vm.is_callable(onf) { onf } else { Value.Undef }, .Num(1.0), c, shown])
-        vm.handles.push(.Obj(f))
-        let r = vm.rec_new([cp, cres, crej, if vm.is_callable(onr) { onr } else { Value.Undef }, .Num(2.0), c, shown])
-        vm.handles.truncate(vm.handles.len() - 2)
-        return vm.add_reactions(p, f, r, cp)
-    }
-    let f = if vm.is_callable(onf) { onf } else { Value.Undef }
-    let r = if vm.is_callable(onr) { onr } else { Value.Undef }
-    let ctx = vm.node.context
-    let fr = vm.rec_new(if ctx is .Undef { [cp, cres, crej, f, .Num(1.0)] } else { [cp, cres, crej, f, .Num(1.0), ctx] })
-    vm.handles.push(.Obj(fr))
-    let rr = vm.rec_new(if ctx is .Undef { [cp, cres, crej, r, .Num(2.0)] } else { [cp, cres, crej, r, .Num(2.0), ctx] })
-    vm.handles.truncate(vm.handles.len() - 1)
-    vm.add_reactions(p, fr, rr, cp)
+        to = .Obj(vm.rec_new([cp, cres, crej, shown]))
+    } else if !(cres is .Undef) { to = .Obj(vm.rec_new([cp, cres, crej, cp])) }
+    vm.add_reaction(p, if vm.is_callable(onf) { onf } else { Value.Undef }, if vm.is_callable(onr) { onr } else { Value.Undef }, to)
+    vm.handles.truncate(hmark)
+    cp
 }
 
-/// Coroutine `g` waits for promise `p`. One record serves both outcomes: its handler is the coroutine itself, and the job tells which it was.
-pub fn Vm.wait_for(mut vm: Vm, p: u32, g: u32) {
-    let ctx = vm.node.context
-    let r = vm.rec_new(if ctx is .Undef { [.Undef, .Undef, .Undef, .Obj(g), .Num(3.0)] } else { [.Undef, .Undef, .Undef, .Obj(g), .Num(3.0), ctx] })
-    let _ = vm.add_reactions(p, r, r, .Undef)
-}
+/// Coroutine `g` waits for promise `p`.
+pub fn Vm.wait_for(mut vm: Vm, p: u32, g: u32) { vm.add_reaction(p, .Obj(g), .Undef, .Undef) }
 
 /// A rejected promise gets its first handler. If its rejection was reported before, the place is kept in an error.
 priv fn Vm.note_handled(mut vm: Vm, p: u32) {
@@ -217,25 +263,33 @@ priv fn Vm.note_handled(mut vm: Vm, p: u32) {
     if !known { for i in 0..n { if vm.node.rejections[i].1 == p { known = true; break } } }
     let at = if known { Value.Undef } else { vm.make_error(I_ERROR_PROTO, "") }
     vm.node.rejections.push((true, p, at))
+    vm.tell_library(CELL_REJECTIONS, true)
 }
 
-priv fn Vm.add_reactions(mut vm: Vm, p: u32, fr: u32, rr: u32, cp: Value) -> Value {
-    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return cp }
+priv fn Vm.add_reaction(mut vm: Vm, p: u32, onf: Value, onr: Value, to: Value) {
+    let i = p.to_u64()
+    let .Promise { state, result, handled } = vm.objs[i].kind else { return }
     if state == 2 && !handled && vm.node.on { vm.note_handled(p) }
-    if state == 0 {
-        vm.objs[p.to_u64()].elems.push(.Obj(fr))
-        vm.objs[p.to_u64()].elems.push(.Obj(rr))
-    } else {
-        vm.push_job(Job { func: .Obj(if state == 1 { fr } else { rr }), arg: result, arg2: .Bool(state == 2), kind: JOB_REACTION })
-    }
-    vm.objs[p.to_u64()].kind = Kind.Promise { state, result, handled: true }
-    cp
+    let ctx = vm.async_context()
+    if state == 0 { vm.objs[i].elems.append_copy([onf, onr, to, ctx]) }
+    else { vm.push_job(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: if state == 1 { JOB_FULFILLED } else { JOB_REJECTED }, ctx }) }
+    if !handled { vm.objs[i].kind = Kind.Promise { state, result, handled: true } }
+}
+
+/// What `to` of a reaction stands for: promise, resolve, reject, and the promise that hooks see.
+pub fn Vm.reaction_target(vm: Vm, to: Value) -> (Value, Value, Value, Value) {
+    if to is .Obj(o) { if vm.objs[o.to_u64()].kind is .Array { .. } { return (vm.rec_get(o, 0), vm.rec_get(o, 1), vm.rec_get(o, 2), vm.rec_get(o, 3)) } }
+    (to, .Undef, .Undef, to)
 }
 
 /// Runs one job from the queue.
 pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) needs { Io } fails { Throw } {
     if kind == JOB_THENABLE {
         let p = arg2.obj_id()
+        if !vm.node.promise_hooked && vm.builtin_id(func) == N_PROMISE + 20 {
+            // nobody would see the resolving functions
+            if arg is .Obj(x) && vm.promise_as_made(x) { vm.add_reaction(x, .Undef, .Undef, arg2); return }
+        }
         let (res, rej) = vm.create_resolving_functions(p)
         vm.handles.push(res)
         vm.handles.push(rej)
@@ -248,24 +302,19 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
         return
     }
     if kind == JOB_CALL { let _ = vm.call(func, .Undef, [])?; return }
-    let rec = func.obj_id()
-    let cp = vm.rec_get(rec, 0)
-    let cres = vm.rec_get(rec, 1)
-    let crej = vm.rec_get(rec, 2)
-    let handler = vm.rec_get(rec, 3)
-    let ty = vm.rec_get(rec, 4)
-    if handler is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, arg2 is .Bool(true), arg); return }
+    if func is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, kind == JOB_REJECTED, arg); return }
     let ok = true
     let val = arg
-    if handler is .Undef {
-        ok = match ty { .Num(x) => x == 1.0, _ => false }
+    if func is .Undef {
+        ok = kind == JOB_FULFILLED
     } else {
-        let r = try vm.call(handler, .Undef, [arg])
+        let r = try vm.call(func, .Undef, [arg])
         match r {
             .Ok(v) => val = v,
             .Err(_) => { ok = false; val = vm.exc },
         }
     }
+    let (cp, cres, crej, _) = vm.reaction_target(arg2)
     let .Obj(po) = cp else {
         if !ok { fail vm.throw_value(val) }
         return
@@ -281,12 +330,11 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
 /// realm keeps its own.
 pub fn Vm.push_job(mut vm: Vm, move j: Job) {
     if vm.realms.len() > 1 {
-        let f = j.func
-        if j.kind == JOB_REACTION { if f is .Obj(r) { let h = vm.rec_get(r, 3); if h is .Obj(_) { f = h } } }
-        let r = vm.function_realm(f.obj_id()).to_u64()
+        let r = vm.function_realm(j.func.obj_id()).to_u64()
         if vm.realms[r].own_jobs { vm.realms[r].jobs.push(j); return }
     }
     vm.jobs.push(j)
+    vm.tell_library(CELL_JOBS, true)
 }
 
 /// Drains the main job queue (FIFO). Exceptions escaping a job propagate (reported as uncaught).
@@ -296,6 +344,7 @@ pub fn Vm.run_jobs(mut vm: Vm) needs { Io } fails { Throw } {
     let r = try vm.drain_jobs(0)
     vm.job_floor = floor
     if vm.kept.len() > 0 { vm.kept.clear() } // (as in V8, when all microtasks have run)
+    if !(r is .Err(_)) { vm.tell_library(CELL_JOBS, false) }
     r?
 }
 
@@ -304,37 +353,55 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
     loop {
         // jobs that make jobs may go on forever without a call or a loop where a time limit is looked at
         if vm.deadline > 0.0 { vm.check_deadline()? }
-        let batch = if q == 0 { std.mem.take(mut vm.jobs) } else { std.mem.take(mut vm.realms[q].jobs) }
-        if batch.len() == 0 { break }
+        if (if q == 0 { vm.jobs.len() } else { vm.realms[q].jobs.len() }) == 0 { break }
+        let empty = std.mem.take(mut vm.prom.spare)
+        let batch = if q == 0 { std.mem.replace(mut vm.jobs, move empty) } else { std.mem.replace(mut vm.realms[q].jobs, move empty) }
+        let n = batch.len()
+        let at = vm.prom.running.len()
+        vm.prom.running.push(move batch)
         let hmark = vm.handles.len()
-        for j in batch {
-            vm.handles.push(j.func)
-            vm.handles.push(j.arg)
-            vm.handles.push(j.arg2)
-            if !(j.ctx is .Undef) { vm.handles.push(j.ctx) }
-        }
-        let prior = vm.node.context
+        let prior = vm.async_context()
         vm.handles.push(prior)
-        for j in batch {
-            vm.node.context = j.ctx
-            vm.node.settling = if j.kind == JOB_THENABLE { j.arg2 } else { Value.Undef }
-            if j.kind == JOB_REACTION {
-                vm.node.reaction = j.func.obj_id()
-                vm.node.context = vm.rec_get(vm.node.reaction, 5)
-            }
-            let shown = if j.kind == JOB_THENABLE { j.arg2 } else if j.kind == JOB_REACTION { let rec = j.func.obj_id(); let s = vm.rec_get(rec, 6); if s is .Undef { vm.rec_get(rec, 0) } else { s } } else { Value.Undef }
-            if vm.is_promise(shown) { vm.promise_hook(HOOK_BEFORE, shown.obj_id(), .Undef) }
-            let r = try vm.run_job(j.func, j.arg, j.arg2, j.kind)
-            if vm.is_promise(shown) && !(r is .Err(_)) {
-                if j.kind == JOB_REACTION { if vm.rec_get(j.func.obj_id(), 0) is .Undef { vm.promise_hook(HOOK_SETTLED, shown.obj_id(), .Undef) } }
-                vm.promise_hook(HOOK_AFTER, shown.obj_id(), .Undef)
-            }
-            vm.node.reaction = NONE
-            vm.node.settling = .Undef
-            if r is .Err(_) || vm.terminating { vm.node.context = prior; fail Throw {} }
+        let failed = false
+        for i in 0..n {
+            let j = vm.prom.running[at][i]
+            let r = try vm.run_queued(j)
+            vm.handles.truncate(hmark + 1)
+            if r is .Err(_) || vm.terminating { failed = true; break }
         }
-        vm.node.context = prior
+        vm.node.settling = .Undef
+        vm.node.reacting = .Undef
+        vm.set_async_context(prior)
+        let done = vm.prom.running.pop() ?? []
+        if done.cap() <= 4096 { done.clear(); vm.prom.spare = move done }
         vm.handles.truncate(hmark)
+        if failed { fail Throw {} }
+    }
+}
+
+/// Runs a job with its context, and with the hooks around it.
+@inline
+priv fn Vm.run_queued(mut vm: Vm, j: Job) needs { Io } fails { Throw } {
+    vm.set_async_context(j.ctx)
+    if j.kind == JOB_CALL {
+        vm.node.settling = .Undef
+        vm.node.reacting = .Undef
+        return vm.run_job(j.func, j.arg, j.arg2, j.kind)?
+    }
+    // what async stack traces start from
+    vm.node.settling = j.arg2
+    vm.node.reacting = if j.kind == JOB_THENABLE { Value.Undef } else { j.func }
+    if vm.node.promise_hooked {
+        let (_, _, _, shown) = vm.reaction_target(j.arg2)
+        if vm.is_promise(shown) { vm.promise_hook(HOOK_BEFORE, shown.obj_id(), .Undef) }
+    }
+    vm.run_job(j.func, j.arg, j.arg2, j.kind)?
+    // the job may have turned hooks on
+    if !vm.node.promise_hooked { return }
+    let (cp, _, _, shown) = vm.reaction_target(j.arg2)
+    if vm.is_promise(shown) {
+        if j.kind != JOB_THENABLE && cp is .Undef { vm.promise_hook(HOOK_SETTLED, shown.obj_id(), .Undef) }
+        vm.promise_hook(HOOK_AFTER, shown.obj_id(), .Undef)
     }
 }
 
@@ -371,6 +438,7 @@ pub fn Vm.new_promise_capability(mut vm: Vm, c: Value) -> (Value, Value, Value) 
 /// PromiseResolve(C, x)
 pub fn Vm.promise_resolve(mut vm: Vm, c: Value, x: Value) -> Value needs { Io } fails { Throw } {
     if vm.is_promise(x) {
+        if vm.promise_as_made(x.obj_id()) && c is .Obj(co) && co == vm.intr[I_PROMISE] { return x }
         let xc = vm.get(x.obj_id(), .Atom(A_CONSTRUCTOR))?
         if vm.same_value(xc, c) { return x }
     }
@@ -619,6 +687,12 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
         20 => {
             if !vm.is_promise(this) { fail vm.throw_receiver("Promise.prototype.then", this) }
             let p = this.obj_id()
+            if !vm.node.promise_hooked && vm.promise_as_made(p) {
+                // nobody would see the resolving functions
+                let to = vm.new_promise()
+                vm.add_reaction(p, if vm.is_callable(a0) { a0 } else { Value.Undef }, if vm.is_callable(a1) { a1 } else { Value.Undef }, .Obj(to))
+                return .Obj(to)
+            }
             let c = vm.promise_species_ctor(p)?
             if vm.node.promise_hooked { vm.node.hook_parent = this }
             let cap = try vm.new_promise_capability(c)
@@ -641,13 +715,14 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             vm.invoke_then(this, [.Obj(tf), .Obj(cf)])?
         },
         80 | 81 => {
-            let rec = vm.native_data(f).obj_id()
-            if vm.rec_get(rec, 1) is .Bool(true) { return .Undef }
-            vm.rec_set(rec, 1, .Bool(true))
-            let p = vm.rec_get(rec, 0).obj_id()
-            if k == 80 { vm.resolve_promise(p, a0) } else { vm.reject_promise(p, a0) }
+            let first = if k == 80 { f } else { vm.native_data(f).obj_id() }
+            let .Native { id: state, realm, ctor, data } = vm.objs[first.to_u64()].kind else { return .Undef }
+            if state != RESOLVE { return .Undef }
+            vm.objs[first.to_u64()].kind = Kind.Native { id: RESOLVED, realm, ctor, data }
+            if k == 80 { vm.resolve_promise(data.obj_id(), a0) } else { vm.reject_promise(data.obj_id(), a0) }
             .Undef
         },
+        79 => .Undef,
         82 => {
             let rec = vm.native_data(f).obj_id()
             if !(vm.rec_get(rec, 0) is .Undef) { fail vm.throw_type("Promise executor has already been invoked with non-undefined arguments") }
