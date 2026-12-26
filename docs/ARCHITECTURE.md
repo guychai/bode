@@ -95,8 +95,16 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
 - **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
   (`defer.blood`). A compile error in a library function therefore only shows when it is called.
-- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers. The
-  library falls back to its JavaScript for arguments that need an error or a conversion.
+- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
+  slices them, and takes chunks from descriptors. Each does the usual case and otherwise says that it did not: the
+  library then falls back to its JavaScript, which also makes the errors.
+- **JSON**: `parse` remembers the last objects as models, and compares the next names in the text with those of the model
+  instead of looking them up. `stringify` first tries `json_plain`, which writes what needs no function of the
+  program (no accessor, `toJSON` or proxy) in one go and takes it back when it meets something else.
+- **Fields of classes** that are constants, `[]` or `{}` have no function (`plain_field`). When all fields of a class are,
+  the first instance leaves its shapes before and after in the record of the class, and later ones get all fields at once (`add_fields`).
+- **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
+- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
@@ -236,8 +244,11 @@ through `start_async_fn` (from `invoke`, never as an inline frame) so a throw ou
 rejects the promise; `coroutine_continue` handles each outcome (await → `wait_for`: one reaction
 record whose handler is the coroutine itself, or native closures holding it while promise hooks are on; async generator
 yields settle the request queue).
-Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drained FIFO by
-`run_jobs` after the script. The GC traces suspended frames through `mark_kind`.
+The reactions of a pending promise are four values each in its `elems`: the two handlers (the first is the coroutine
+for `await`), what to settle, and the async context. What to settle is the promise itself; only for a promise of a subclass, or while hooks
+are on, an array of promise, resolving functions and the promise that hooks see (`reaction_target`). Resolving functions are not
+made when nobody can get hold of them. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
+from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
 
 ## Buffers and typed arrays
 
@@ -435,7 +446,9 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_hash.blood` | Hashes and extendable outputs behind one `Digest`, HMAC, PBKDF2, HKDF, KMAC, cSHAKE, KangarooTwelve |
 | `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
+| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
+| `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
@@ -458,6 +471,12 @@ Node's tests find out whether there is cryptography.
   ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
+- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
+  (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
+  the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
+  secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
+- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`). `mul_base` reads every entry of a
+  window for each digit and starts from a point with random coordinates, like the general method.
 - **Not constant time**:
   - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
   - making keys: the search for RSA, DSA and Diffie-Hellman primes, with its sieve, its primality tests and

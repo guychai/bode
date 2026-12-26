@@ -1,0 +1,104 @@
+/// structuredClone of plain data without writing it out and reading it back.
+///
+/// The copy is only made when nothing about it can be seen from outside: objects and arrays as literals make them, with
+/// values and no accessors; Date, Map and Set as their constructors make them; and primitive values. For everything
+/// else (classes, errors, buffers, symbols, transfers, deep nesting) the answer is that it was not done, and
+/// `lib/internal/serdes.js` does it, or says why it cannot be done.
+namespace bode
+
+const CLONE_DEPTH: u64 = 100
+
+struct CloneRun { map: Map<u32, u32>, from: Vec<u32> = [], to: Vec<u32> = [] }
+
+fn CloneRun.seen(r: CloneRun, o: u32) -> u32 {
+    if r.from.len() > 16 { return r.map.lookup(o) ?? NONE }
+    for i in 0..r.from.len() { if r.from[i] == o { return r.to[i] } }
+    NONE
+}
+fn CloneRun.add(mut r: CloneRun, o: u32, c: u32) {
+    if r.from.len() == 16 { for i in 0..16 { r.map.insert(r.from[i], r.to[i]) } }
+    if r.from.len() >= 16 { r.map.insert(o, c) }
+    r.from.push(o)
+    r.to.push(c)
+}
+
+/// The copy of `v`, or `Empty` when this is not for here.
+pub fn Vm.clone_plain(mut vm: Vm, v: Value) -> Value needs { Stack } {
+    let run = CloneRun { map: Map.new() }
+    vm.clone_value(mut run, v, 0)
+}
+
+fn Vm.clone_value(mut vm: Vm, mut run: CloneRun, v: Value, depth: u64) -> Value needs { Stack } {
+    let o = match v { .Obj(o) => o, .Sym(_) => return .Empty, _ => return v }
+    let known = run.seen(o)
+    if known != NONE { return .Obj(known) }
+    if depth > CLONE_DEPTH { return .Empty }
+    let i = o.to_u64()
+    let proto = vm.objs[i].proto
+    match vm.objs[i].kind {
+        .Ordinary => {
+            if vm.objs[i].class != CLASS_OBJECT || !vm.same_value(proto, vm.proto_of(I_OBJECT_PROTO)) { return .Empty }
+            let n = vm.objs[i].props.len()
+            let plain = true
+            for k in 0..n {
+                let p = vm.objs[i].props[k]
+                if p.flags != F_DEFAULT { plain = false }
+                // numbers come before names, wherever they are; `__proto__` is not like the others
+                if !(p.key is .Atom(_)) || p.key == .Atom(A_PROTO) || p.flags & F_ACCESSOR != 0 { return .Empty }
+            }
+            let c = vm.new_object()
+            run.add(o, c)
+            let ci = c.to_u64()
+            let props: Vec<Prop> = Vec.with_capacity(n)
+            for k in 0..n {
+                let p = vm.objs[i].props[k]
+                if p.flags & F_ENUMERABLE == 0 { continue }
+                let x = vm.clone_value(mut run, p.value, depth + 1)
+                if x is .Empty { return .Empty }
+                props.push(Prop { key: p.key, value: x, setter: NONE, flags: F_DEFAULT })
+            }
+            if plain && n <= PROPS_LINEAR && vm.objs[i].shape > DICT_SHAPE {
+                vm.objs[ci].props = props
+                vm.objs[ci].shape = vm.objs[i].shape
+            } else { for p in props { vm.push_prop(c, p) } }
+            .Obj(c)
+        },
+        .Array { len, .. } => {
+            if vm.objs[i].props.len() != 0 || len.to_u64() != vm.objs[i].elems.len() || !vm.same_value(proto, vm.proto_of(I_ARRAY_PROTO)) { return .Empty }
+            let c = vm.new_array([])
+            run.add(o, c)
+            let elems: Vec<Value> = Vec.with_capacity(len.to_u64())
+            for k in 0..len.to_u64() {
+                // (Empty for a hole, too)
+                let x = vm.clone_value(mut run, vm.objs[i].elems[k], depth + 1)
+                if x is .Empty { return .Empty }
+                elems.push(x)
+            }
+            vm.objs[c.to_u64()].elems = elems
+            vm.objs[c.to_u64()].kind = Kind.Array { len, len_writable: true }
+            .Obj(c)
+        },
+        .Date(t) => {
+            if !vm.same_value(proto, vm.proto_of(I_DATE_PROTO)) { return .Empty }
+            let c = vm.alloc(Kind.Date(t), proto, CLASS_DATE)
+            run.add(o, c)
+            .Obj(c)
+        },
+        .MapData { is_set, weak, .. } => {
+            if weak || !vm.same_value(proto, vm.proto_of(if is_set { I_SET_PROTO } else { I_MAP_PROTO })) { return .Empty }
+            let c = vm.new_coll(proto, is_set, false)
+            run.add(o, c)
+            for e in 0..vm.coll_len(o) {
+                let k = vm.coll_key(o, e)
+                if k is .Empty { continue }
+                let k2 = vm.clone_value(mut run, k, depth + 1)
+                if k2 is .Empty { return .Empty }
+                let x = if is_set { k2 } else { vm.clone_value(mut run, vm.coll_val(o, e), depth + 1) }
+                if x is .Empty { return .Empty }
+                vm.coll_append(c, k2, x, true)
+            }
+            .Obj(c)
+        },
+        _ => .Empty,
+    }
+}
