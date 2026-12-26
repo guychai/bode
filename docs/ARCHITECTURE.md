@@ -780,6 +780,7 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
   instructions.
 - **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
   `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found.
+  Node runs with `--liftoff-only` there: V8's optimizing compiler joins equal calls, and its stack traces name the wrong one of them.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
 Error numbers and rights are those of uvwasi, with these differences on purpose:
