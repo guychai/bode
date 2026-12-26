@@ -1,0 +1,238 @@
+/// Functions in JavaScript that stand in for native ones which call back for each element of an array.
+///
+/// A native `forEach` has to start the interpreter for each call of its callback. These are ordinary functions to the interpreter and the JIT: the callback
+/// becomes a part of the loop. A program that calls such natives often gets them for calls whose array and callback leave nothing to tell the two
+/// apart, and a small callback that comes again a copy for itself, whose machine code only knows that one. Stack traces and profiles show the
+/// native function.
+namespace bode
+
+/// By number of the native function from N_ARRAY + STAND_FIRST on. `__call(f, this, ...)` is a call and `__push` adds an element to an array of ours, whatever
+/// a program made of `Function.prototype.call` and `Array.prototype.push`. `x !== undefined ||` is only there because it is quicker than `in`.
+const STAND_SRC: str = """
+'use strict';
+({
+  forEach(f, t) {
+    const a = this, n = a.length;
+    for (let i = 0; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) __call(f, t, x, i, a); }
+  },
+  map(f, t) {
+    const a = this, n = a.length, r = [];
+    for (let i = 0; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) __push(r, __call(f, t, x, i, a)); else r.length = i + 1; }
+    return r;
+  },
+  filter(f, t) {
+    const a = this, n = a.length, r = [];
+    for (let i = 0; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) { if (__call(f, t, x, i, a)) __push(r, x); } }
+    return r;
+  },
+  some(f, t) {
+    const a = this, n = a.length;
+    for (let i = 0; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) { if (__call(f, t, x, i, a)) return true; } }
+    return false;
+  },
+  every(f, t) {
+    const a = this, n = a.length;
+    for (let i = 0; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) { if (!__call(f, t, x, i, a)) return false; } }
+    return true;
+  },
+  reduce(f, init) {
+    const a = this, n = a.length;
+    let i = 0, r = init;
+    if (arguments.length < 2) { r = a[0]; i = 1; }
+    for (; i < n; i++) { const x = a[i]; if (x !== undefined || i in a) r = __call(f, undefined, r, x, i, a); }
+    return r;
+  },
+  reduceRight(f, init) {
+    const a = this;
+    let i = a.length - 1, r = init;
+    if (arguments.length < 2) { r = a[i]; i--; }
+    for (; i >= 0; i--) { const x = a[i]; if (x !== undefined || i in a) r = __call(f, undefined, r, x, i, a); }
+    return r;
+  },
+  find(f, t) {
+    const a = this, n = a.length;
+    for (let i = 0; i < n; i++) { const x = a[i]; if (__call(f, t, x, i, a)) return x; }
+  },
+  findIndex(f, t) {
+    const a = this, n = a.length;
+    for (let i = 0; i < n; i++) { if (__call(f, t, a[i], i, a)) return i; }
+    return -1;
+  },
+  findLast(f, t) {
+    const a = this;
+    for (let i = a.length - 1; i >= 0; i--) { const x = a[i]; if (__call(f, t, x, i, a)) return x; }
+  },
+  findLastIndex(f, t) {
+    const a = this;
+    for (let i = a.length - 1; i >= 0; i--) { if (__call(f, t, a[i], i, a)) return i; }
+    return -1;
+  },
+  // as sort_values does it
+  sort(f) {
+    const a = this, n = a.length;
+    let from = [], to = [];
+    for (let i = 0; i < n; i++) { const x = a[i]; __push(from, x); __push(to, x); }
+    for (let width = 1; width < n; width *= 2) {
+      for (let i = 0; i < n;) {
+        let p = i, t = i;
+        const mid = p + width < n ? p + width : n, end = mid + width < n ? mid + width : n;
+        let q = mid;
+        while (p < mid && q < end) {
+          const x = from[p], y = from[q];
+          if (+__call(f, undefined, x, y) > 0) { to[t++] = y; q++; } else { to[t++] = x; p++; }
+        }
+        while (p < mid) to[t++] = from[p++];
+        while (q < end) to[t++] = from[q++];
+        i = end;
+      }
+      const other = from;
+      from = to;
+      to = other;
+    }
+    for (let i = 0; i < n; i++) a[i] = from[i];
+    return a;
+  },
+})
+"""
+
+const STAND_FIRST: u32 = 18
+/// Whether each of the 18 from there on has one, and its place in the source.
+const STAND_AT: [u8; 18] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 255, 255, 255, 255, 255, 255, 11]
+const STAND_COUNT: u64 = 12
+/// Calls before there are any, those with the same callback before that gets its own, and how many get one.
+const STAND_AFTER: u32 = 100
+const STAND_OWN_AFTER: u32 = 3
+const STAND_OWN_MOST: u64 = 300
+/// Longest callback that does.
+const STAND_OWN_OPS: u64 = 130
+
+@derive(Copy)
+priv struct StandEntry { key: u64 = 0, count: u32 = 0, fun: u32 = NONE }
+
+pub struct StandIns {
+    /// Their script, or NONE.
+    script: u32 = NONE
+    /// The functions, and the native ones they stand for.
+    funs: Vec<u32> = []
+    natives: Vec<u32> = []
+    calls: u32 = 0
+    /// By callback and function: the copies there are, and those used last.
+    own: Map<u64, u32> = Map.new()
+    recent: [StandEntry; 64] = [StandEntry {}; 64]
+}
+
+/// The place of native `id` in `funs`, or 255.
+@inline
+pub fn stand_place(id: u32) -> u8 { let k = id.wrapping_sub(N_ARRAY + STAND_FIRST); if k < 18 { STAND_AT[k.to_u64()] } else { 255 } }
+
+/// The function that can do the call of `f`, native number `id`, at `vm.stack[base]`, or NONE.
+pub fn Vm.stand_in(mut vm: Vm, f: u32, id: u32, base: u64, argc: u64) -> u32 needs { Io } {
+    let place = stand_place(id)
+    if place == 255 || argc == 0 || !vm.jit.on || vm.realm != 0 || vm.dbg.on || vm.dbg.enters || vm.node.coverage.on { return NONE }
+    let fits = vm.stand_fits(place, vm.stack[base + 1], vm.stack[base + 2], argc)
+    if fits == NONE { return NONE }
+    if place == 11 {
+        // holes and undefined values go last there
+        for v in vm.objs[vm.stack[base + 1].obj_id().to_u64()].elems { if v is .Empty | .Undef { return NONE } }
+    }
+    vm.stand.calls = vm.stand.calls.saturating_add(1)
+    if vm.stand.calls < STAND_AFTER && !vm.jit.always { return NONE }
+    if vm.stand.script == NONE { vm.stand_begin() }
+    if vm.stand.funs.len() == 0 { return NONE }
+    vm.stand.natives[place.to_u64()] = f
+    vm.stand_for(place, fits)
+}
+
+/// The function of the callback `cb` if native `place` can be stood in for with array `a`, else NONE. What depends on prototypes holds as long as `vm.epoch` does.
+pub fn Vm.stand_fits(mut vm: Vm, place: u8, a: Value, cb: Value, argc: u64) -> u32 {
+    let .Obj(o) = a else { return NONE }
+    let .Obj(co) = cb else { return NONE }
+    let Kind.Closure { proto, is_class_ctor, .. } = vm.objs[co.to_u64()].kind else { return NONE }
+    if is_class_ctor || !vm.is_simple_array(o) || vm.objs[o.to_u64()].proto.obj_id() != vm.intr[I_ARRAY_PROTO] || !vm.protos_index_free(o) { return NONE }
+    if (place == 1 || place == 2) && vm.raw_kinds().kinds & RAW_SPECIES == 0 { return NONE }
+    if (place == 5 || place == 6) && argc < 2 {
+        let n = vm.objs[o.to_u64()].elems.len()
+        if n == 0 || vm.array_len(o).to_u64() != n || vm.objs[o.to_u64()].elems[if place == 5 { 0 } else { n - 1 }] is .Empty { return NONE }
+    }
+    proto
+}
+
+/// The function for native `place` and callbacks of function `proto`.
+pub fn Vm.stand_for(mut vm: Vm, place: u8, proto: u32) -> u32 {
+    let key = (proto.to_u64() << 8) | place.to_u64() | 0x80
+    let at = (proto.to_u64() * 13 + place.to_u64()) & 63
+    let e = vm.stand.recent[at]
+    if e.key != key { e = StandEntry { key, count: 0, fun: vm.stand.own.lookup(key) ?? NONE } }
+    if e.fun == NONE {
+        e.count += 1
+        if e.count > STAND_OWN_AFTER { e.fun = vm.stand_copy(place, proto); vm.stand.own.insert(key, e.fun) }
+    }
+    vm.stand.recent[at] = e
+    if e.fun == NONE { vm.stand.funs[place.to_u64()] } else { e.fun }
+}
+
+/// The same for a caller that will come again.
+pub fn Vm.stand_own(mut vm: Vm, place: u8, proto: u32) -> u32 {
+    let f = vm.stand_for(place, proto)
+    for _ in 0..STAND_OWN_AFTER { f = vm.stand_for(place, proto) }
+    f
+}
+
+/// Another function with the same code, or that itself.
+priv fn Vm.stand_copy(mut vm: Vm, place: u8, proto: u32) -> u32 {
+    let f = vm.stand.funs[place.to_u64()]
+    if vm.stand.own.len() >= STAND_OWN_MOST || vm.protos[proto.to_u64()].pos.len() > STAND_OWN_OPS { return f }
+    let Kind.Closure { proto: p, realm, env, home, this_val, new_target, is_class_ctor, derived, fields } = vm.objs[f.to_u64()].kind else { return f }
+    vm.protos.push(vm.protos[p.to_u64()].clone())
+    let to = (vm.protos.len() - 1).to_u32()
+    vm.alloc(Kind.Closure { proto: to, realm, env, home, this_val, new_target, is_class_ctor, derived, fields }, vm.objs[f.to_u64()].proto, CLASS_FUNCTION)
+}
+
+/// Compiles them.
+@inline(never)
+priv fn Vm.stand_begin(mut vm: Vm) needs { Io } {
+    let saved = vm.exc
+    let script = vm.add_script(Script { src: source(), name: "node:internal/stand_in", library: true })
+    vm.stand.script = script
+    let floor = vm.stack_floor
+    let r = try {
+        let ast = parse_script(source(), false, false, floor)?
+        compile_script(mut vm, move ast, script)?
+    }
+    vm.stand.natives = Vec.filled(STAND_COUNT, NONE)
+    if r is .Ok(p) {
+        if (try vm.run_proto(p)) is .Ok(.Obj(all)) {
+            vm.handles.push(.Obj(all))
+            for i in 0..std.num.min(vm.objs[all.to_u64()].props.len(), STAND_COUNT) {
+                vm.stand.funs.push(vm.objs[all.to_u64()].props[i].value.obj_id())
+            }
+            vm.handles.truncate(vm.handles.len() - 1)
+        }
+    }
+    vm.exc = saved
+}
+
+/// Whether function `proto` is one of them.
+@inline
+pub fn Vm.stands_in(vm: Vm, proto: u32) -> bool { vm.stand.script != NONE && vm.protos[proto.to_u64()].script == vm.stand.script }
+
+/// What the one of function `proto` stands for: a value to show in stack traces.
+pub fn Vm.stood_for(vm: Vm, proto: u32) -> Value {
+    for i in 0..vm.stand.funs.len() {
+        let Kind.Closure { proto: p, .. } = vm.objs[vm.stand.funs[i].to_u64()].kind else { continue }
+        if vm.protos[p.to_u64()].src_start == vm.protos[proto.to_u64()].src_start { return obj_or_undef(vm.stand.natives[i]) }
+    }
+    .Undef
+}
+
+pub fn Vm.stand_roots(vm: Vm, mut work: Vec<Value>) {
+    for f in vm.stand.funs { work.push(.Obj(f)) }
+    for f in vm.stand.natives { if f != NONE { work.push(.Obj(f)) } }
+    vm.stand.own.for_each { k, f => { let _ = k; work.push(.Obj(f)) } }
+}
+
+priv fn source() -> Vec<u8> {
+    let r: Vec<u8> = []
+    r.append_copy(std.bytes.of_str(STAND_SRC))
+    r
+}
