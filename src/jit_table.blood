@@ -1,0 +1,263 @@
+/// The JIT: properties of objects of many shapes.
+///
+/// An instruction that has met several shapes stops checking for each of them. It asks one table that all share, `vm.jit.places`:
+/// by shape and name it tells where the property is, on which prototype, that there is none, or for an assignment what shape
+/// the object gets with it. What is not there is done by the interpreter, and entered then (`jit_enter_place`). The table is only a
+/// cache: each place holds one entry, and the last one wins.
+///
+/// An entry is four words: shape and name (with NAME_SET for assignments); holder and PL_*; distance of the value from the start of
+/// the properties, and `vm.epoch`; the shape after adding.
+namespace bode
+
+const PLACES: u64 = 4096
+/// Marks names in entries for assignments; atoms never have so high a number.
+const NAME_SET: u32 = 0x80000000
+/// The object itself has it; for an assignment it is writable data as well.
+const PL_OWN: u32 = 0
+/// It is data of the prototype `holder`.
+const PL_HOLDER: u32 = 1
+const PL_NONE: u32 = 2
+/// Assigning adds it, as property number `holder`.
+const PL_ADD: u32 = 3
+/// `length` of an array.
+const PL_LENGTH: u32 = 4
+/// Mixes shapes with names.
+const PLACE_MIX: i32 = 0x2F0B4C47
+
+/// `vm.jit.words` from here on: undefined, and a value that lasts until the next look at the table.
+pub const WORDS_UNDEF: i32 = 6
+pub const WORDS_LENGTH: i32 = 72
+/// Where the machine's stack was when machine code was entered.
+pub const WORDS_SP: i32 = 74
+/// A number that must survive the making of an object.
+pub const WORDS_SPARE: i32 = 75
+
+@overflow(wrap)
+priv fn place_of(shape: u32, name: u32) -> u64 { ((shape.wrapping_mul(PLACE_MIX.cast_unsigned()) ^ name).to_u64() & (PLACES - 1)) * 4 }
+
+/// Empties the table. Its memory stays where it is: machine code knows the address.
+pub fn Vm.jit_clear_places(mut vm: Vm) {
+    if vm.jit.places.len() == 0 { vm.jit.places = Vec.filled(PLACES * 4, 0xFFFFFFFFFFFFFFFFu64); return }
+    for i in 0..PLACES { vm.jit.places[i * 4] = 0xFFFFFFFFFFFFFFFF }
+}
+
+/// Notes where property `a` of `v` is, or for `sets` goes. False if that is nothing for the table.
+@inline(never)
+pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
+    let .Obj(o) = v else { return false }
+    let oi = o.to_u64()
+    if vm.objs[oi].shape == DICT_SHAPE || vm.jit.places.len() == 0 { return false }
+    let shape = vm.shape_of(o)
+    if shape <= DICT_SHAPE || !(vm.key_of_atom(a) is .Atom(_)) { return false }
+    let l = vm.jit.layout
+    let name = if sets { a | NAME_SET } else { a }
+    let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else {
+        let .Some((h, idx)) = vm.locate(o, a) else { return false }
+        if sets {
+            let own = h == NONE && idx != IC_ABSENT
+            if own {
+                if idx & IC_ACCESSOR != 0 || vm.objs[oi].props[idx.to_u64()].flags & F_WRITABLE == 0 { return false }
+                (PL_OWN, 0, idx, 0)
+            } else {
+                if idx != IC_ABSENT && (idx & IC_ACCESSOR != 0 || vm.objs[h.to_u64()].props[idx.to_u64()].flags & F_WRITABLE == 0) { return false }
+                let n = vm.objs[oi].props.len()
+                let next = vm.next_shape(shape, .Atom(a), F_DEFAULT)
+                if n >= PROPS_LINEAR || next <= DICT_SHAPE { return false }
+                (PL_ADD, n.to_u32(), n.to_u32(), next)
+            }
+        } else if idx == IC_ABSENT { (PL_NONE, 0, 0, 0) }
+        else if idx & IC_ACCESSOR != 0 { return false }
+        else if h == NONE { (PL_OWN, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
+    }
+    let i = place_of(shape, name)
+    vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
+    vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
+    vm.jit.places[i + 2] = (at * l.prop_size + l.p_value).to_u64() | (vm.epoch.to_u64() << 32)
+    vm.jit.places[i + 3] = after.to_u64()
+    true
+}
+
+/// The shared looks at the table: eax is the number of an object, ecx the name. rax is then the address of the value, or the place for the
+/// new one; 0 if the interpreter has to do it. Changes only rax, rcx and rdx.
+pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
+    vm.jit_clear_places()
+    let table = Native.words_at(mut vm.jit.places, 0, 0)
+    vm.jit.get_any = a.here()
+    vm.jit_shared_place(mut a, table, false)
+    vm.jit.set_any = a.here()
+    vm.jit_shared_place(mut a, table, true)
+}
+
+priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool) {
+    let l = vm.jit.layout
+    let other = a.label()
+    let miss = a.label()
+    a.push(RSI)
+    a.imul_i(RAX, RAX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.load32(RDX, mem(RAX, l.o_shape.to_i32()))
+    a.mov(RSI, RDX)
+    a.imul_i(RDX, RDX, PLACE_MIX)
+    a.xor32(RDX, RCX)
+    a.and32_i(RDX, (PLACES - 1).to_i32())
+    a.shl_i(RDX, 5)
+    a.shl_i(RCX, 32)
+    a.or64(RCX, RSI)
+    a.imm(RSI, table.cast_signed())
+    a.add(RDX, RSI)
+    a.cmp_m(RCX, mem(RDX, 0))
+    a.jcc(CC_NE, miss)
+    a.cmp32_mi(mem(RDX, 12), PL_OWN.to_i32())
+    a.jcc(CC_NE, other)
+    a.load64(RAX, mem(RAX, l.o_props.to_i32()))
+    a.load32(RDX, mem(RDX, 16))
+    a.add(RAX, RDX)
+    a.pop(RSI)
+    a.ret()
+    a.bind(other)
+    if sets {
+        // the property is added, if there is room and nobody depends on what the object has
+        a.load32(RCX, mem(RDX, 20))
+        a.cmp32_m(RCX, mem(R15, l.v_epoch))
+        a.jcc(CC_NE, miss)
+        a.cmp8_mi(mem(RAX, l.o_extensible.to_i32()), 1)
+        a.jcc(CC_NE, miss)
+        a.cmp8_mi(mem(RAX, l.o_watched.to_i32()), 0)
+        a.jcc(CC_NE, miss)
+        a.load32(RCX, mem(RDX, 8))
+        a.cmp_m(RCX, mem(RAX, l.o_props.to_i32() + 16))
+        a.jcc(CC_AE, miss)
+        a.add_i(RCX, 1)
+        a.store64(mem(RAX, l.o_props.to_i32() + 8), RCX)
+        a.load32(RCX, mem(RDX, 24))
+        a.store32(mem(RAX, l.o_shape.to_i32()), RCX)
+        a.load64(RAX, mem(RAX, l.o_props.to_i32()))
+        a.load32(RCX, mem(RDX, 16))
+        a.add(RAX, RCX)
+        a.load32(RCX, mem(RDX, 4))
+        a.and32_i(RCX, 0x7FFFFFFF)
+        let v = l.p_value.to_i32()
+        a.store64_i(mem(RAX, l.p_key.to_i32() - v), l.key_atom.to_i32())
+        a.store32(mem(RAX, l.p_key.to_i32() - v + 4), RCX)
+        a.store32_i(mem(RAX, l.p_setter.to_i32() - v), -1)
+        a.store8_i(mem(RAX, l.p_flags.to_i32() - v), F_DEFAULT)
+        a.pop(RSI)
+        a.ret()
+    } else {
+        let absent = a.label()
+        let length = a.label()
+        a.cmp32_mi(mem(RDX, 12), PL_LENGTH.to_i32())
+        a.jcc(CC_E, length)
+        a.load32(RCX, mem(RDX, 20))
+        a.cmp32_m(RCX, mem(R15, l.v_epoch))
+        a.jcc(CC_NE, miss)
+        a.cmp32_mi(mem(RDX, 12), PL_HOLDER.to_i32())
+        a.jcc(CC_NE, absent)
+        a.load32(RAX, mem(RDX, 8))
+        a.imul_i(RAX, RAX, l.obj_size.to_i32())
+        a.load64(RAX, mem_x(R13, RAX, 0, l.o_props.to_i32()))
+        a.load32(RDX, mem(RDX, 16))
+        a.add(RAX, RDX)
+        a.pop(RSI)
+        a.ret()
+        a.bind(absent)
+        a.lea(RAX, mem(R15, WORDS_UNDEF * 8))
+        a.pop(RSI)
+        a.ret()
+        a.bind(length)
+        // a shape is that of arrays only
+        a.load32(RAX, mem(RAX, l.array_len.to_i32()))
+        a.from_int(0, RAX)
+        a.fstore(mem(R15, WORDS_LENGTH * 8 + 8), 0)
+        a.lea(RAX, mem(R15, WORDS_LENGTH * 8))
+        a.pop(RSI)
+        a.ret()
+    }
+    a.bind(miss)
+    a.imm(RAX, 0)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// Whether the present instruction, on the object in slot `i`, had better ask the table.
+pub fn Jc.has_many(c: Jc) -> bool { c.noted(JR_SHAPE) >= 2 || c.noted(JR_TYPE) >= 2 || c.noted(JR_COLD) >= 2 }
+
+/// The number of the object in slot `i` for the table, in rax; at `slow` it is no object.
+priv fn Jc.any_object(mut c: Jc, i: u64, slow: u32) {
+    if c.slots[i].ty <= TY_SOME {
+        c.compare_tag(i, c.tag(TY_OBJ))
+        c.a.jcc(CC_NE, slow)
+        c.learn(i, TY_OBJ)
+    }
+    let s = c.slots[i]
+    match s.at {
+        AT_REG => c.a.mov32(RAX, s.reg),
+        AT_BOX => { c.a.fhigh(0, s.reg); c.a.fbits(RAX, 0); c.a.mov32(RAX, RAX) },
+        AT_CONST => { if s.k is .Obj(o) { c.a.imm(RAX, o.to_i64()) } else { c.failed = true } },
+        _ => { let from = c.place(i); c.a.load32(RAX, from.plus(8)) },
+    }
+}
+
+/// Reads property `a` of the top value, whatever its shape.
+pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
+    let i = c.top()
+    if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ { return c.step() }
+    let p = c.take()
+    let slow = c.other_way()
+    c.fills()
+    c.any_object(i, slow)
+    c.a.imm(RCX, a.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(p, RAX)
+    let sample = Value.Empty
+    let o = c.object(i)
+    if o != NONE { if vm.objs[o.to_u64()].kind is .Array { len, .. } && a == A_LENGTH { sample = .Num(len.to_f64()) } else { sample = vm.jit_sample(o, a) } }
+    if !keep { c.pop() }
+    c.push_mem(TY_SOME, p, 0, sample)
+    // where the length of an array is told is used again
+    if a == A_LENGTH { let t = c.top(); c.box_up(t) }
+    c.pc + 1
+}
+
+/// What property `a` of object `o` is now, as far as it can be told without running anything.
+priv fn Vm.jit_sample(vm: Vm, o: u32, a: u32) -> Value {
+    let cur = o
+    for _ in 0..50 {
+        if !vm.plain_key(cur, a) { return .Empty }
+        let at = vm.find_prop(cur, .Atom(a))
+        if at != NONE {
+            let p = vm.objs[cur.to_u64()].props[at.to_u64()]
+            return if p.flags & F_ACCESSOR != 0 { Value.Empty } else { p.value }
+        }
+        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Undef }
+        cur = next
+    }
+    .Empty
+}
+
+/// Assigns the top value to property `a` of the object under it, whatever its shape.
+pub fn Vm.jit_set_any(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
+    let _ = vm
+    let v = c.top()
+    let i = v - 1
+    if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ { return c.step() }
+    let dropped = vm.jit_then_pop(c)
+    c.settle()
+    let p = c.take()
+    let slow = c.other_way()
+    c.fills()
+    c.any_object(i, slow)
+    c.a.imm(RCX, (a | NAME_SET).to_i64())
+    c.a.call_to(c.set_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(p, RAX)
+    // storing may use rax
+    c.store_slot(mem(p, 0), v)
+    // an object may have got another shape
+    let k: u64 = 0
+    while k < c.facts.len() { if c.facts[k].kind == CA_SHAPE { c.drop_fact(k) } else { k += 1 } }
+    c.assigned(1, dropped)
+}
