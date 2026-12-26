@@ -1,0 +1,176 @@
+/// V8's C++ API: v8::CpuProfiler with its profiles, and the sampling of allocations.
+///
+/// lib/internal/addons_profile.js makes a profile, one block of memory with offsets in it. A CpuProfile is the start of
+/// such a block and a CpuProfileNode a place in it, whose first word says how far from the start it is.
+namespace bode
+
+// v8::CpuProfile of ours
+priv const CP_START: u64 = 0
+priv const CP_END: u64 = 8
+priv const CP_SAMPLES: u64 = 16
+priv const CP_NODES: u64 = 20
+priv const CP_TIMES: u64 = 24
+priv const CP_JSON: u64 = 28
+priv const CP_TITLE: u64 = 32
+priv const CP_EMPTY: u64 = 40
+priv const CP_ROOT: u64 = 64
+
+// v8::CpuProfileNode
+priv const CN_NAME: u64 = 4
+priv const CN_URL: u64 = 8
+priv const CN_SCRIPT: u64 = 12
+priv const CN_LINE: u64 = 16
+priv const CN_COLUMN: u64 = 20
+priv const CN_HITS: u64 = 24
+priv const CN_ID: u64 = 28
+priv const CN_PARENT: u64 = 32
+priv const CN_CHILDREN: u64 = 36
+priv const CN_TICKS: u64 = 44
+priv const CN_SOURCE: u64 = 52
+
+/// The start of the profile that a node is in.
+priv fn cpu_base(node: u64) -> u64 needs { Io } { node - peek32(node).to_u64() }
+
+/// Starts a profile: its number, and the status in the upper half.
+priv fn Vm.v8_cpu_start(mut vm: Vm, profiler: u64, title: u64, interval: u32, max: u32, record: bool) -> u64 needs { Io } fails { Throw } {
+    let every = if interval > 0 { interval } else { peek32(profiler) }
+    let name = if title == 0 { Value.Undef } else { vm.v8_value(title) }
+    let r = vm.v8_host("profileStart", [name, .Num(every.to_f64()), .Num(max.to_f64()), .Bool(record)])?
+    let .Obj(o) = r else { return 0 }
+    let id = vm.to_uint32_v(vm.get_index(o, 0)?)?
+    let status = vm.to_uint32_v(vm.get_index(o, 1)?)?
+    id.to_u64() | (status.to_u64() << 32)
+}
+
+/// Copies the bytes of a value into a block of its own; 0 for undefined.
+priv fn Vm.v8_block(mut vm: Vm, bytes: Value) -> u64 needs { Io } fails { Throw } {
+    if bytes is .Undef { return 0 }
+    vm.handles.push(bytes)
+    let (at, n) = vm.v8_bytes_of(bytes)?
+    let to = Native.malloc(n + 1)
+    let _ = copy_memory(to, at, n)
+    to
+}
+
+/// The numbers in a Uint32Array.
+priv fn Vm.v8_places(mut vm: Vm, list: Value) -> Vec<u64> needs { Io } fails { Throw } {
+    let (at, n) = vm.v8_bytes_of(list)?
+    let out: Vec<u64> = []
+    for i in 0..n / 4 { out.push(peek32(at + i * 4).to_u64()) }
+    out
+}
+
+/// v8::AllocationProfile: an object with a vtable, whose nodes and vectors have the layout of the headers.
+priv fn Vm.v8_allocations(mut vm: Vm) -> u64 needs { Io } fails { Throw } {
+    let r = vm.v8_host("heapProfile", [])?
+    let .Obj(o) = r else { return 0 }
+    vm.handles.push(r)
+    let b = vm.v8_block(vm.get_index(o, 0)?)?
+    for p in vm.v8_places(vm.get_index(o, 1)?)? { poke64(b + p, b + peek64(b + p)) }
+    let slots = vm.v8_places(vm.get_index(o, 2)?)?
+    let texts = vm.get_index(o, 3)?
+    let .Obj(t) = texts else { return 0 }
+    for i in 0..slots.len() { poke64(b + slots[i], vm.v8_local(vm.get_index(t, i)?)) }
+    if vm.node.v8.more.profile_table == 0 {
+        let v = Native.calloc(4, 8)
+        // GetRootNode, GetSamples, and the two destructors
+        for (i, name) in [(0u64, "bode_v8_profile_root"), (1, "bode_v8_profile_samples"), (2, "bode_v8_nothing"), (3, "bode_v8_free_this")] { poke64(v + i * 8, vm.v8_symbol(name)) }
+        vm.node.v8.more.profile_table = v
+    }
+    poke64(b, vm.node.v8.more.profile_table)
+    b
+}
+
+pub fn Vm.v8_profile(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        V_CPU_PROFILER_NEW => { let p = Native.calloc(1, 16); poke32(p, 1000); p },
+        V_CPU_PROFILER_DISPOSE => { vm.v8_host("profileDispose", [])?; Native.free(a.at(0)); 0 },
+        V_CPU_PROFILER_SET_SAMPLING_INTERVAL => { poke32(a.at(0), std.num.max(a.uint32(1), 1)); 0 },
+        V_CPU_PROFILER_SET_USE_PRECISE_SAMPLING | V_CPU_PROFILER_USE_DETAILED_SOURCE_POSITIONS_FOR_PROFILING => 0,
+        V_CPU_PROFILER_COLLECT_SAMPLE => { if vm.prof.cpu { vm.sample_now() }; 0 },
+        // (this, options, delegate): the number and the status; those with a title give the status alone in the second one
+        V_CPU_PROFILER_START => vm.v8_cpu_start(a.at(0), 0, peek32(a.at(1) + 8), peek32(a.at(1) + 4), true)?,
+        // (this, title, options, delegate)
+        V_CPU_PROFILER_START_OPTIONS => vm.v8_cpu_start(a.at(0), a.at(1), peek32(a.at(2) + 8), peek32(a.at(2) + 4), true)?,
+        V_CPU_PROFILER_START_PROFILING_OPTIONS => vm.v8_cpu_start(a.at(0), a.at(1), peek32(a.at(2) + 8), peek32(a.at(2) + 4), true)? >> 32,
+        // (this, title, mode, record samples, most of them)
+        V_CPU_PROFILER_START_MODE => vm.v8_cpu_start(a.at(0), a.at(1), 0, a.uint32(4), a.at(3) & 255 != 0)?,
+        V_CPU_PROFILER_START_PROFILING_MODE => vm.v8_cpu_start(a.at(0), a.at(1), 0, a.uint32(4), a.at(3) & 255 != 0)? >> 32,
+        // (this, title, record samples)
+        V_CPU_PROFILER_START_TITLE => vm.v8_cpu_start(a.at(0), a.at(1), 0, 0xFFFFFFFF, a.at(2) & 255 != 0)?,
+        V_CPU_PROFILER_START_PROFILING => vm.v8_cpu_start(a.at(0), a.at(1), 0, 0xFFFFFFFF, a.at(2) & 255 != 0)? >> 32,
+        // (this, number), (this, title)
+        V_CPU_PROFILER_STOP => { let r = vm.v8_host("profileStop", [.Num(a.uint32(1).to_f64())])?; vm.v8_block(r)? },
+        V_CPU_PROFILER_STOP_PROFILING => { let r = vm.v8_host("profileStop", [vm.v8_value(a.at(1))])?; vm.v8_block(r)? },
+        // (this, mode, most samples, interval, context, source)
+        V_CPU_PROFILING_OPTIONS_MAKE => {
+            let p = a.at(0)
+            poke32(p, a.uint32(1)); poke32(p + 4, a.uint32(2)); poke32(p + 8, a.uint32(3))
+            poke64(p + 16, 0)
+            poke8(p + 24, (a.at(5) & 255).to_u8())
+            0
+        },
+        V_CPU_PROFILING_OPTIONS_RAW_FILTER_CONTEXT => 0,
+
+        V_CPU_PROFILE_DELETE => { Native.free(a.at(0)); 0 },
+        V_CPU_PROFILE_GET_START_TIME => peek64(a.at(0) + CP_START),
+        V_CPU_PROFILE_GET_END_TIME => peek64(a.at(0) + CP_END),
+        V_CPU_PROFILE_GET_TITLE => vm.v8_local(vm.new_str(units_at(a.at(0) + peek32(a.at(0) + CP_TITLE).to_u64(), NAPI_AUTO_LENGTH, TEXT_UTF8))),
+        V_CPU_PROFILE_GET_TOP_DOWN_ROOT => a.at(0) + CP_ROOT,
+        V_CPU_PROFILE_GET_SAMPLES_COUNT => peek32(a.at(0) + CP_SAMPLES).to_u64(),
+        V_CPU_PROFILE_GET_SAMPLE | V_CPU_PROFILE_GET_SAMPLE_TIMESTAMP => {
+            let (p, i) = (a.at(0), a.uint32(1))
+            if i >= peek32(p + CP_SAMPLES) { return 0 }
+            if id == V_CPU_PROFILE_GET_SAMPLE { p + peek32(p + peek32(p + CP_NODES).to_u64() + i.to_u64() * 4).to_u64() } else { peek64(p + peek32(p + CP_TIMES).to_u64() + i.to_u64() * 8) }
+        },
+        // JS and EMPTY
+        V_CPU_PROFILE_GET_SAMPLE_STATE => 0,
+        V_CPU_PROFILE_GET_SAMPLE_EMBEDDER_STATE => 0,
+        V_CPU_PROFILE_SERIALIZE => {
+            let at = a.at(0) + peek32(a.at(0) + CP_JSON).to_u64()
+            vm.v8_write_stream(at, Native.strlen(at), a.at(1))?
+            0
+        },
+
+        V_CPU_PROFILE_NODE_GET_FUNCTION_NAME_STR => cpu_base(a.at(0)) + peek32(a.at(0) + CN_NAME).to_u64(),
+        V_CPU_PROFILE_NODE_GET_SCRIPT_RESOURCE_NAME_STR => cpu_base(a.at(0)) + peek32(a.at(0) + CN_URL).to_u64(),
+        V_CPU_PROFILE_NODE_GET_FUNCTION_NAME | V_CPU_PROFILE_NODE_GET_SCRIPT_RESOURCE_NAME => {
+            let at = cpu_base(a.at(0)) + peek32(a.at(0) + (if id == V_CPU_PROFILE_NODE_GET_FUNCTION_NAME { CN_NAME } else { CN_URL })).to_u64()
+            vm.v8_local(vm.new_str(units_at(at, NAPI_AUTO_LENGTH, TEXT_UTF8)))
+        },
+        V_CPU_PROFILE_NODE_GET_SCRIPT_ID => peek32(a.at(0) + CN_SCRIPT).to_u64(),
+        V_CPU_PROFILE_NODE_GET_LINE_NUMBER => peek32(a.at(0) + CN_LINE).to_u64(),
+        V_CPU_PROFILE_NODE_GET_COLUMN_NUMBER => peek32(a.at(0) + CN_COLUMN).to_u64(),
+        V_CPU_PROFILE_NODE_GET_HIT_COUNT => peek32(a.at(0) + CN_HITS).to_u64(),
+        V_CPU_PROFILE_NODE_GET_NODE_ID => peek32(a.at(0) + CN_ID).to_u64(),
+        V_CPU_PROFILE_NODE_GET_SOURCE_TYPE => peek32(a.at(0) + CN_SOURCE).to_u64(),
+        V_CPU_PROFILE_NODE_GET_CHILDREN_COUNT => peek32(a.at(0) + CN_CHILDREN).to_u64(),
+        V_CPU_PROFILE_NODE_GET_HIT_LINE_COUNT => peek32(a.at(0) + CN_TICKS).to_u64(),
+        V_CPU_PROFILE_NODE_IS_SCRIPT_SHARED_CROSS_ORIGIN => 0,
+        V_CPU_PROFILE_NODE_GET_BAILOUT_REASON => cpu_base(a.at(0)) + CP_EMPTY,
+        V_CPU_PROFILE_NODE_GET_DEOPT_INFOS => cpu_base(a.at(0)) + CP_EMPTY,
+        V_CPU_PROFILE_NODE_GET_PARENT => { let p = peek32(a.at(0) + CN_PARENT).to_u64(); if p == 0 { 0 } else { cpu_base(a.at(0)) + p } },
+        V_CPU_PROFILE_NODE_GET_CHILD => {
+            let (n, i) = (a.at(0), a.uint32(1))
+            if i >= peek32(n + CN_CHILDREN) { return 0 }
+            let b = cpu_base(n)
+            b + peek32(b + peek32(n + CN_CHILDREN + 4).to_u64() + i.to_u64() * 4).to_u64()
+        },
+        // (this, entries of three words each, how many fit)
+        V_CPU_PROFILE_NODE_GET_LINE_TICKS => {
+            let n = peek32(a.at(0) + CN_TICKS)
+            if a.uint32(2) < n || a.at(1) == 0 { return 0 }
+            let _ = copy_memory(a.at(1), cpu_base(a.at(0)) + peek32(a.at(0) + CN_TICKS + 4).to_u64(), n.to_u64() * 12)
+            1
+        },
+
+        // (this, bytes between samples, depth of the stacks, flags)
+        V_HEAP_PROFILER_START_SAMPLING_HEAP_PROFILER => {
+            let r = vm.v8_host("heapStart", [.Num(std.num.max(a.at(1), 1).to_f64()), .Num(a.uint32(2).to_f64())])?
+            if vm.to_boolean(r) { 1 } else { 0 }
+        },
+        V_HEAP_PROFILER_STOP_SAMPLING_HEAP_PROFILER => { vm.v8_host("heapStop", [])?; 0 },
+        V_HEAP_PROFILER_GET_ALLOCATION_PROFILE => vm.v8_allocations()?,
+        _ => 0,
+    }
+}

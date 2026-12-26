@@ -1,0 +1,362 @@
+/// V8's C++ API: cppgc, its collector for objects of C++ ("Oilpan").
+///
+/// An object lives while something that lives leads to it: the object of JavaScript that wraps it, a cppgc::Persistent,
+/// another object that shows it in its Trace() method, or the stack of the addon. The collector calls Trace() with a
+/// visitor of ours. Its virtual methods are machine code that writes down what they were given (`v8_visitor_code`), and
+/// the collector reads that when Trace() has returned: so no call comes back while it marks.
+namespace bode
+
+/// An object of cppgc: its memory starts at `at`, that of malloc() at `raw`; `owner` is the object of JavaScript that
+/// wraps it, or NONE. The word 16 bytes before `at` is its number.
+@derive(Copy)
+pub struct V8Managed { at: u64, raw: u64, info: u32, owner: u32, mark: bool }
+
+@derive(Copy)
+pub struct V8GcInfo { trace: u64, finalize: u64 }
+
+/// What clears a weak reference after marking: call(broker, data), when `object` is dead or 0.
+@derive(Copy)
+struct V8Weak { object: u64, call: u64, data: u64 }
+
+/// While `key` lives, so does `value`.
+@derive(Copy)
+struct V8Pair { key: u64, value: u64, base: u64, call: u64 }
+
+pub struct V8Oilpan {
+    objects: Vec<V8Managed> = []
+    free: Vec<u32> = []
+    /// Dead ones, whose destructors have not run.
+    dead: Vec<u32> = []
+    infos: Vec<V8GcInfo> = []
+    /// The two visitors, and the end of what they wrote.
+    visitor: u64 = 0
+    roots: u64 = 0
+    notes: u64 = 0
+    /// Regions of persistent references: strong, weak, and both for other threads; and the blocks of 256 nodes of all.
+    regions: u64 = 0
+    blocks: Vec<u64> = []
+    todo: Vec<(u64, u64)> = []
+    weak: Vec<V8Weak> = []
+    pairs: Vec<V8Pair> = []
+    /// Prefinalizers, by the object that registered them.
+    before: Vec<(u64, u64)> = []
+    /// Depth of scopes that forbid collection.
+    held: u32 = 0
+    /// Whether the roots of this collection are done.
+    rooted: bool = false
+    /// The collector runs, so that no call may start it.
+    busy: bool = false
+}
+
+priv const NOTES_ROOM: u64 = 0x10000000
+/// kind, then five arguments
+priv const NOTE_SIZE: u64 = 48
+priv const REGION_SIZE: u64 = 128
+
+// Places in the vtable of v8::JSVisitor, which is what kinds are named after.
+priv const VISIT_WEAK_CALLBACK: u64 = 2
+priv const VISIT_OBJECT: u64 = 5
+priv const VISIT_WEAK: u64 = 6
+priv const VISIT_PAIR: u64 = 7
+priv const VISIT_WEAK_CONTAINER: u64 = 8
+priv const VISIT_MANY: u64 = 10
+priv const VISIT_TRACED: u64 = 11
+/// cppgc::RootVisitor
+priv const VISIT_ROOT: u64 = 14
+priv const VISIT_WEAK_ROOT: u64 = 15
+pub const VISIT_KINDS: u64 = 16
+
+/// A method of a visitor: writes its number and arguments where the word 1 of the visitor says, and moves that.
+pub fn v8_visitor_code(kind: u64) -> Vec<u8> {
+    let c: [u8] = [
+        0x48, 0x8b, 0x47, 0x08,                          // mov rax, [rdi+8]
+        0x48, 0x3b, 0x47, 0x10, 0x73, 0x20,              // cmp rax, [rdi+16]; jae out
+        0x48, 0xc7, 0x00, kind.to_u8(), 0, 0, 0,         // mov qword [rax], kind
+        0x48, 0x89, 0x70, 0x08, 0x48, 0x89, 0x50, 0x10,  // mov [rax+8], rsi; mov [rax+16], rdx
+        0x48, 0x89, 0x48, 0x18, 0x4c, 0x89, 0x40, 0x20,  // mov [rax+24], rcx; mov [rax+32], r8
+        0x4c, 0x89, 0x48, 0x28,                          // mov [rax+40], r9
+        0x48, 0x83, 0x47, 0x08, 0x30,                    // add qword [rdi+8], 48
+        0x31, 0xc0, 0xc3,                                // out: xor eax, eax; ret
+    ]
+    c.to_vec()
+}
+
+pub fn Vm.v8_oilpan_open(mut vm: Vm) needs { Io } {
+    if vm.node.v8.oilpan.notes != 0 { return }
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    let notes = Libc.mmap_at(0, address_room(NOTES_ROOM), 3, 0x4022, -1, 0)
+    if notes == 0xFFFFFFFFFFFFFFFF { return }
+    let (visitor, roots) = (Native.calloc(3, 8), Native.calloc(3, 8))
+    let methods = Native.calloc(VISIT_KINDS, 8)
+    for k in 0..VISIT_KINDS { poke64(methods + k * 8, vm.v8_symbol("bode_v8_visit$k")) }
+    poke64(visitor, methods)
+    poke64(roots, methods + (VISIT_ROOT - 2) * 8)
+    for v in [visitor, roots] { poke64(v + 8, notes); poke64(v + 16, notes + address_room(NOTES_ROOM) - NOTE_SIZE) }
+    vm.node.v8.oilpan.visitor = visitor
+    vm.node.v8.oilpan.roots = roots
+    vm.node.v8.oilpan.notes = notes
+    vm.node.v8.oilpan.regions = Native.calloc(4, REGION_SIZE)
+}
+
+/// The number of the object whose memory starts there, or NONE.
+priv fn Vm.v8_managed_at(vm: Vm, at: u64) -> u32 needs { Io } {
+    if at == 0 || at % 8 != 0 { return NONE }
+    let i = peek32(at - 16)
+    if i.to_u64() < vm.node.v8.oilpan.objects.len() && vm.node.v8.oilpan.objects[i.to_u64()].at == at { return i }
+    NONE
+}
+
+/// Joins an object of cppgc to the object that keeps it alive.
+pub fn Vm.v8_manage(mut vm: Vm, v: Value, at: u64) needs { Io } {
+    let .Obj(o) = v else { return }
+    let c = vm.v8_cell_of(o).to_u64()
+    vm.node.v8.cells[c].flags |= VC_STATE
+    let before = peek64(vm.node.v8.cells[c].at + CELL_WRAPPABLE)
+    poke64(vm.node.v8.cells[c].at + CELL_WRAPPABLE, at)
+    let old = vm.v8_managed_at(before)
+    if old != NONE && vm.node.v8.oilpan.objects[old.to_u64()].owner == o { vm.node.v8.oilpan.objects[old.to_u64()].owner = NONE }
+    let i = vm.v8_managed_at(at)
+    if i == NONE && at != 0 {
+        // the wrappable may be a base within the object
+        let best: u64 = 0
+        for k in 0..vm.node.v8.oilpan.objects.len() { let m = vm.node.v8.oilpan.objects[k].at; if m <= at && m > best { best = m; i = k.to_u32() } }
+    }
+    if i != NONE { vm.node.v8.oilpan.objects[i.to_u64()].owner = o }
+}
+
+// ---------------------------------------------------------------- marking
+
+/// Calls a C function while the collector runs.
+priv fn Vm.v8_quiet(mut vm: Vm, target: u64, a: u64, b: u64) -> u64 needs { Io } { vm.v8_talk(target, a, b, 0, 0) }
+
+/// Goes on from the object at `base`, or, if that is 0, from something within another one that `call` traces.
+priv fn Vm.v8_reach(mut vm: Vm, at: u64, base: u64, call: u64) needs { Io } {
+    let i = vm.v8_managed_at(base)
+    if i != NONE {
+        if vm.node.v8.oilpan.objects[i.to_u64()].mark { return }
+        vm.node.v8.oilpan.objects[i.to_u64()].mark = true
+        let info = vm.node.v8.oilpan.objects[i.to_u64()].info.to_u64()
+        vm.node.v8.oilpan.todo.push((base, vm.node.v8.oilpan.infos[info].trace))
+    } else if base == 0 && call != 0 { vm.node.v8.oilpan.todo.push((at, call)) }
+}
+
+/// Reads what a visitor wrote.
+priv fn Vm.v8_read_notes(mut vm: Vm, visitor: u64, mut work: Vec<Value>) needs { Io } {
+    let at = vm.node.v8.oilpan.notes
+    let end = peek64(visitor + 8)
+    poke64(visitor + 8, at)
+    // reading may call C, which writes more: so the notes are taken first
+    let notes: Vec<[u64; 6]> = []
+    while at < end { notes.push([peek64(at), peek64(at + 8), peek64(at + 16), peek64(at + 24), peek64(at + 32), peek64(at + 40)]); at += NOTE_SIZE }
+    for n in notes {
+        match n[0] {
+            VISIT_OBJECT | VISIT_WEAK_CONTAINER | VISIT_ROOT => vm.v8_reach(n[1], n[2], n[3]),
+            VISIT_WEAK | VISIT_WEAK_ROOT => vm.node.v8.oilpan.weak.push(V8Weak { object: n[2], call: n[4], data: n[5] }),
+            VISIT_WEAK_CALLBACK => vm.node.v8.oilpan.weak.push(V8Weak { object: 0, call: n[1], data: n[2] }),
+            VISIT_PAIR => vm.node.v8.oilpan.pairs.push(V8Pair { key: n[1], value: n[2], base: n[3], call: n[4] }),
+            // pointers in a row, and what gives the object of each
+            VISIT_MANY => for i in 0..n[2] { let p = peek64(n[1] + i * 8); if p != 0 { let base = vm.v8_quiet(n[3], p, 0); vm.v8_reach(p, base, 0) } },
+            VISIT_TRACED => {
+                let slot = peek64(n[1])
+                if slot != 0 && vm.v8_global_reached(slot) { work.push(vm.v8_word(peek64(slot))) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The part of marking that belongs to cppgc, after everything else is marked. Gives whether there may be more to mark.
+pub fn Vm.v8_trace(mut vm: Vm, mut work: Vec<Value>) -> bool needs { Io } {
+    vm.node.v8.oilpan.busy = true
+    if !vm.node.v8.oilpan.rooted {
+        vm.node.v8.oilpan.rooted = true
+        for block in vm.node.v8.oilpan.blocks.clone() {
+            for i in 0..256u64 {
+                let trace = peek64(block + i * 16 + 8)
+                if trace != 0 { let _ = vm.v8_quiet(trace, vm.node.v8.oilpan.roots, peek64(block + i * 16)) }
+            }
+        }
+        vm.v8_read_notes(vm.node.v8.oilpan.roots, mut work)
+        // what the stack of an addon refers to; its registers are on it too
+        if vm.node.v8.levels.len() > 1 {
+            let block = vm.node.napi.block
+            let at = peek64(block + ST_CO_SP * 8)
+            let end = vm.node.napi.stack_end
+            while at + 8 <= end { let w = peek64(at); if w > 0x10000 && vm.v8_known(w) { vm.v8_reach(w, w, 0) }; at += 8 }
+        }
+    }
+    let any = false
+    loop {
+        for i in 0..vm.node.v8.oilpan.objects.len() {
+            let m = vm.node.v8.oilpan.objects[i]
+            if !m.mark && m.at != 0 && m.owner != NONE && vm.objs[m.owner.to_u64()].mark { vm.v8_reach(m.at, m.at, 0) }
+        }
+        let pairs = std.mem.replace(mut vm.node.v8.oilpan.pairs, [])
+        for p in pairs {
+            let k = vm.v8_managed_at(p.key)
+            if k != NONE && vm.node.v8.oilpan.objects[k.to_u64()].mark { vm.v8_reach(p.value, p.base, p.call) } else { vm.node.v8.oilpan.pairs.push(p) }
+        }
+        if vm.node.v8.oilpan.todo.len() == 0 && work.len() == 0 { break }
+        any = true
+        while vm.node.v8.oilpan.todo.try_pop() is .Some((at, call)) {
+            let _ = vm.v8_quiet(call, vm.node.v8.oilpan.visitor, at)
+            vm.v8_read_notes(vm.node.v8.oilpan.visitor, mut work)
+        }
+        vm.mark_drain(mut work)
+    }
+    vm.node.v8.oilpan.busy = false
+    any
+}
+
+/// Whether a word is the address of one of the objects.
+priv fn Vm.v8_known(vm: Vm, w: u64) -> bool { for m in vm.node.v8.oilpan.objects { if m.at == w { return true } }; false }
+
+/// After marking: clears weak references, and finds the dead.
+pub fn Vm.v8_oilpan_sweep(mut vm: Vm) needs { Io } {
+    vm.node.v8.oilpan.busy = true
+    vm.node.v8.oilpan.rooted = false
+    vm.node.v8.oilpan.pairs = []
+    let weak = std.mem.replace(mut vm.node.v8.oilpan.weak, [])
+    for w in weak {
+        let i = vm.v8_managed_at(w.object)
+        if w.object == 0 || (i != NONE && !vm.node.v8.oilpan.objects[i.to_u64()].mark) { let _ = vm.v8_quiet(w.call, vm.node.v8.oilpan.visitor, w.data) }
+    }
+    // prefinalizers, the newest first; they ask themselves whether their object is dead
+    let before = std.mem.replace(mut vm.node.v8.oilpan.before, [])
+    let kept: Vec<(u64, u64)> = []
+    while before.try_pop() is .Some((at, call)) { if vm.v8_quiet(call, vm.node.v8.oilpan.visitor, at) & 1 == 0 { kept.push((at, call)) } }
+    kept.reverse()
+    vm.node.v8.oilpan.before = kept
+    for i in 0..vm.node.v8.oilpan.objects.len() {
+        let m = vm.node.v8.oilpan.objects[i]
+        if m.at == 0 { continue }
+        if m.owner != NONE && !vm.objs[m.owner.to_u64()].mark { vm.node.v8.oilpan.objects[i].owner = NONE }
+        if m.mark { vm.node.v8.oilpan.objects[i].mark = false; continue }
+        if m.info != NONE { vm.node.v8.oilpan.dead.push(i.to_u32()); vm.node.v8.oilpan.objects[i].mark = true }
+    }
+    vm.node.v8.oilpan.busy = false
+}
+
+/// Runs the destructors of the dead. A second collection before that leaves them alone.
+pub fn Vm.v8_oilpan_finish(mut vm: Vm) needs { Io } {
+    let dead = std.mem.replace(mut vm.node.v8.oilpan.dead, [])
+    for d in dead { vm.v8_unmanage(d) }
+}
+
+priv fn Vm.v8_unmanage(mut vm: Vm, d: u32) needs { Io } {
+    let i = d.to_u64()
+    let m = vm.node.v8.oilpan.objects[i]
+    if m.at == 0 { return }
+    let f = if m.info == NONE { 0 } else { vm.node.v8.oilpan.infos[m.info.to_u64()].finalize }
+    // it is gone already for those that ask
+    vm.node.v8.oilpan.objects[i].info = NONE
+    if f != 0 { let _ = try vm.v8_into(f, m.at, 0, 0, 0) }
+    vm.node.v8.oilpan.objects[i] = V8Managed { at: 0, raw: 0, info: NONE, owner: NONE, mark: false }
+    vm.node.v8.oilpan.free.push(d)
+    Native.free(m.raw)
+}
+
+/// The end of the program: all of them go.
+pub fn Vm.v8_oilpan_end(mut vm: Vm) needs { Io } {
+    for i in 0..vm.node.v8.oilpan.objects.len() { vm.v8_unmanage(i.to_u32()) }
+}
+
+// ---------------------------------------------------------------- functions
+
+pub fn Vm.v8_cppgc(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    vm.v8_oilpan_open()
+    let heap = vm.node.v8.more.environment + 64
+    match id {
+        V_ISOLATE_GET_CPP_HEAP | V_CPP_HEAP_GET_ALLOCATION_HANDLE | V_CPP_HEAP_GET_HEAP_HANDLE => heap,
+        // (index, trace[, finalize][, name])
+        V_GC_INFO_INDEX | V_GC_INFO_INDEX_FINALIZE => {
+            if vm.node.v8.oilpan.infos.len() == 0 { vm.node.v8.oilpan.infos.push(V8GcInfo { trace: 0, finalize: 0 }) }
+            let i = vm.node.v8.oilpan.infos.len()
+            vm.node.v8.oilpan.infos.push(V8GcInfo { trace: a.at(1), finalize: if id == V_GC_INFO_INDEX_FINALIZE { a.at(2) } else { 0 } })
+            // std::atomic<uint16_t>
+            poke8(a.at(0), (i & 255).to_u8())
+            poke8(a.at(0) + 1, (i >> 8).to_u8())
+            i
+        },
+        // (handle, size[, alignment], info index); the 16 bytes before it are a header, whose last word inline code writes to
+        V_GC_ALLOCATE | V_GC_ALLOCATE_ALIGNED => {
+            let align: u64 = if id == V_GC_ALLOCATE_ALIGNED { std.num.max(a.at(2), 16) } else { 16 }
+            let info = a.uint32(if id == V_GC_ALLOCATE_ALIGNED { 3 } else { 2 }) & 0xFFFF
+            let raw = Native.calloc(1, a.at(1) + 16 + align)
+            let at = (raw + 16 + align - 1) & ~(align - 1)
+            // much of it brings the next collection closer
+            vm.allocs += 1 + a.at(1) / 1024
+            let m = V8Managed { at, raw, info, owner: NONE, mark: false }
+            let i: u32 = 0
+            if vm.node.v8.oilpan.free.try_pop() is .Some(k) { i = k; vm.node.v8.oilpan.objects[k.to_u64()] = m }
+            else { i = vm.node.v8.oilpan.objects.len().to_u32(); vm.node.v8.oilpan.objects.push(m) }
+            poke32(at - 16, i)
+            at
+        },
+        // (isolate, address of the object, tag, wrappable)
+        V_OBJECT_WRAP => { vm.v8_manage(vm.v8_word(a.at(1)), a.at(3)); 0 },
+        V_OBJECT_WRAP_GLOBAL => { vm.v8_manage(vm.v8_value(peek64(a.at(1))), a.at(2)); 0 },
+        V_OBJECT_UNWRAP => if a.at(1) & 1 == 0 { 0 } else { peek64(a.at(1) - 1 + CELL_WRAPPABLE) },
+        V_CPP_HEAP_COLLECT_GARBAGE_FOR_TESTING | V_CPP_HEAP_COLLECT_GARBAGE_IN_YOUNG_GENERATION_FOR_TESTING | V_GC_HEAP_FORCE_GARBAGE_COLLECTION_SLOW => { vm.gc(); vm.v8_run_due(); 0 },
+        V_GC_IS_INITIALIZED => 1,
+        V_GC_INITIALIZE_PROCESS | V_GC_SHUTDOWN_PROCESS | V_CPP_HEAP_TERMINATE | V_CPP_HEAP_ENABLE_DETACHED_GARBAGE_COLLECTIONS_FOR_TESTING => 0,
+        V_GC_SUBTLE_HEAP_STATE_IS_MARKING | V_GC_SUBTLE_HEAP_STATE_IS_IN_ATOMIC_PAUSE => flag(vm.node.v8.oilpan.busy),
+        V_GC_SUBTLE_HEAP_STATE_IS_SWEEPING | V_GC_SUBTLE_HEAP_STATE_IS_SWEEPING_ON_OWNING_THREAD | V_GC_SUBTLE_HEAP_STATE_PREVIOUS_GC_WAS_CONSERVATIVE => 0,
+        // (broker, object)
+        V_GC_LIVENESS_BROKER_IS_HEAP_OBJECT_ALIVE_IMPL => { let i = vm.v8_managed_at(a.at(1)); flag(i == NONE || vm.node.v8.oilpan.objects[i.to_u64()].mark) },
+        // (result in two registers, object): the descriptor of a mixin
+        V_GC_INTERNAL_TRACE_TRAIT_FROM_INNER_ADDRESS_IMPL_GET_TRACE_DESCRIPTOR => {
+            let best: u64 = 0
+            let info: u64 = 0
+            for m in vm.node.v8.oilpan.objects { if m.at <= a.at(0) && m.at > best { best = m.at; info = m.info.to_u64() } }
+            a.give_second(if best == 0 { 0 } else { vm.node.v8.oilpan.infos[info].trace })
+            best
+        },
+        // ---- persistent references. A region: 3 words of ours, the first free node, how many are in use
+        V_GC_INTERNAL_STRONG_PERSISTENT_POLICY_GET_PERSISTENT_REGION => vm.node.v8.oilpan.regions,
+        V_GC_INTERNAL_WEAK_PERSISTENT_POLICY_GET_PERSISTENT_REGION => vm.node.v8.oilpan.regions + REGION_SIZE,
+        V_GC_INTERNAL_STRONG_CROSS_THREAD_PERSISTENT_POLICY_GET_PERSISTENT_REGION => vm.node.v8.oilpan.regions + REGION_SIZE * 2,
+        V_GC_INTERNAL_WEAK_CROSS_THREAD_PERSISTENT_POLICY_GET_PERSISTENT_REGION => vm.node.v8.oilpan.regions + REGION_SIZE * 3,
+        // (region, owner, trace): a node is its owner and that function, or the next free one and 0
+        V_GC_INTERNAL_PERSISTENT_REGION_BASE_REFILL_FREE_LIST_AND_ALLOCATE_NODE => {
+            let list = a.at(0)
+            let block = Native.calloc(256, 16)
+            for i in 1..255u64 { poke64(block + i * 16, block + (i + 1) * 16) }
+            poke64(list + 24, block + 16)
+            vm.node.v8.oilpan.blocks.push(block)
+            poke64(block, a.at(1))
+            poke64(block + 8, a.at(2))
+            poke64(list + 32, peek64(list + 32) + 1)
+            block
+        },
+        V_GC_INTERNAL_PERSISTENT_REGION_BASE_NODES_IN_USE | V_GC_INTERNAL_CROSS_THREAD_PERSISTENT_REGION_NODES_IN_USE => peek64(a.at(0) + 32),
+        // ---- TracedReference: (isolate, word, slot, store mode, handling)
+        V_INTERNAL_GLOBALIZE_TRACED_REFERENCE => vm.v8_global_traced(a.at(1)),
+        V_INTERNAL_DISPOSE_TRACED_REFERENCE => { vm.v8_global_free(a.at(0)); 0 },
+        // (from, to), addresses of references
+        V_INTERNAL_MOVE_TRACED_REFERENCE => {
+            if a.at(0) == a.at(1) { return 0 }
+            vm.v8_global_free(peek64(a.at(1)))
+            poke64(a.at(1), peek64(a.at(0)))
+            poke64(a.at(0), 0)
+            0
+        },
+        V_INTERNAL_COPY_TRACED_REFERENCE => {
+            if a.at(0) == a.at(1) { return 0 }
+            vm.v8_global_free(peek64(a.at(1)))
+            let from = peek64(a.at(0))
+            poke64(a.at(1), if from == 0 { 0 } else { vm.v8_global_traced(peek64(from)) })
+            0
+        },
+        V_GC_INTERNAL_FATAL | V_GC_INTERNAL_FATAL_IMPL | V_GC_INTERNAL_D_CHECK_IMPL => { vm.napi_die("", if id == V_GC_INTERNAL_FATAL { text_at(peek64(a.at(0))) } else { text_at(a.at(0)) }); 0 },
+        // (this, object, callback)
+        V_GC_INTERNAL_PREFINALIZER_REGISTRATION_MAKE => { vm.node.v8.oilpan.before.push((a.at(1), a.at(2))); 0 },
+        V_GC_SUBTLE_NO_GARBAGE_COLLECTION_SCOPE_ENTER | V_GC_SUBTLE_NO_GARBAGE_COLLECTION_SCOPE_MAKE | V_GC_SUBTLE_DISALLOW_GARBAGE_COLLECTION_SCOPE_ENTER | V_GC_SUBTLE_DISALLOW_GARBAGE_COLLECTION_SCOPE_MAKE => { vm.node.v8.oilpan.held += 1; 0 },
+        V_GC_SUBTLE_NO_GARBAGE_COLLECTION_SCOPE_LEAVE | V_GC_SUBTLE_NO_GARBAGE_COLLECTION_SCOPE_END | V_GC_SUBTLE_DISALLOW_GARBAGE_COLLECTION_SCOPE_LEAVE | V_GC_SUBTLE_DISALLOW_GARBAGE_COLLECTION_SCOPE_END => { if vm.node.v8.oilpan.held > 0 { vm.node.v8.oilpan.held -= 1 }; 0 },
+        V_GC_SUBTLE_DISALLOW_GARBAGE_COLLECTION_SCOPE_IS_GARBAGE_COLLECTION_ALLOWED => flag(vm.node.v8.oilpan.held == 0),
+        // both are for the explicit end of an object: (heap, object) and (object, size)
+        V_GC_INTERNAL_EXPLICIT_MANAGEMENT_IMPL_FREE_UNREFERENCED_OBJECT => { let i = vm.v8_managed_at(a.at(1)); if i != NONE { vm.v8_unmanage(i) }; 0 },
+        V_GC_INTERNAL_EXPLICIT_MANAGEMENT_IMPL_RESIZE => 0,
+        _ => 0,
+    }
+}

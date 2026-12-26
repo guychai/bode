@@ -1,0 +1,339 @@
+#!/usr/bin/env node
+// Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
+// warming up, without it (BODE_JIT=off), and in Node.
+//
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bode PATH] [--node PATH | --no-node] [--keep DIR] [--show]
+//
+// Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
+import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const args = process.argv.slice(2);
+const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
+const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
+const bode = resolve(option('--bode', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
+const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
+
+// ---------------------------------------------------------------- the generator
+
+class Random {
+  constructor(seed) { this.s = Math.imul(seed, 0x9E3779B1) ^ 0x5bd1e995; }
+  next() {
+    let t = (this.s = (this.s + 0x6D2B79F5) | 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  int(n) { return Math.floor(this.next() * n); }
+  of(list) { return list[this.int(list.length)]; }
+  chance(p) { return this.next() < p; }
+}
+
+const NUMBERS = ['0', '-0', '1', '-1', '2', '3', '7', '10', '31', '32', '33', '100', '255', '256', '1000', '65535', '65536', '0.5', '-0.5', '1.5', '-2.5', '0.1', '1e10', '-1e10',
+  '2147483647', '2147483648', '-2147483648', '-2147483649', '4294967295', '4294967296', '9007199254740991', '9007199254740992', '-9007199254740991', '1e300', '-1e300', '5e-324', '1e21',
+  'NaN', 'Infinity', '-Infinity', '1073741824', '1073741823', '-1073741824', '46341', '9223372036854775807', '18446744073709551616'];
+const SMALL = ['0', '1', '2', '3', '4', '5', '7', '8', '-1'];
+const OTHERS = ['undefined', 'null', 'true', 'false', '""', '"a"', '"12"', '"x1y"', '[]', '[3]', '{}', '{ valueOf() { return 5; } }', '3n'];
+const ARITH = ['+', '+', '+', '-', '-', '*', '*', '/', '%', '|', '&', '^', '<<', '>>', '>>>'];
+const COMPARE = ['<', '>', '<=', '>=', '===', '!==', '==', '!='];
+const TYPED = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
+const MATH1 = ['floor', 'ceil', 'round', 'trunc', 'sqrt', 'abs', 'sign', 'fround', 'clz32'];
+const MATH2 = ['min', 'max', 'imul'];
+
+class Maker {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + k); this.k = k; this.loops = []; this.names = 0; this.depth = 0; this.inLoop = 0; this.captured = false; }
+  /** A numeric expression over the locals. */
+  num(d = 0) {
+    const r = this.r;
+    if (d > 3 || r.chance(0.28)) {
+      const x = r.int(12);
+      if (x < 5) return r.of(['a', 'b', 'c', 'x', 'y']);
+      if (x < 7 && this.loops.length) return r.of(this.loops);
+      if (x < 9) return r.of(SMALL);
+      if (x < 10) return `(${r.of(NUMBERS)})`;
+      if (x < 11) return r.of(['g', 'top', 'K', 'up']);
+      return r.of(['o.p', 'o.q', 'o.r', 'arr.length', 'ta.length', 's.length', 'q.w', 'inst.v', 'inst.dbl']);
+    }
+    const e = () => this.num(d + 1);
+    switch (r.int(21)) {
+      case 0: case 1: case 2: case 3: case 4: case 5: return `(${e()} ${r.of(ARITH)} ${e()})`;
+      case 6: return `(${e()} ${r.of(ARITH)} ${r.of(SMALL)})`;
+      case 7: return `(-${this.wrapped(d)})`;
+      case 8: return `(~${this.wrapped(d)})`;
+      case 9: return `Math.${r.of(MATH1)}(${e()})`;
+      case 10: return `Math.${r.of(MATH2)}(${e()}, ${e()})`;
+      case 11: return `arr[${this.index(d)}]`;
+      case 12: return `ta[${this.index(d)}]`;
+      case 13: return `(${this.cond(d + 1)} ? ${e()} : ${e()})`;
+      case 14: return `s.charCodeAt(${this.index(d)})`;
+      case 15: return `(+${this.wrapped(d)})`;
+      case 16: return `inst.${r.of(['add', 'mix', 'over'])}(${e()})`;
+      case 17: return this.k > 0 && this.depth < 1 ? `f${r.int(this.k)}(${e()}, ${e()}, ${e()})` : `helper(${e()}, ${r.of(SMALL)})`;
+      case 18: return `(${r.of(['x', 'y'])} = ${e()})`;
+      case 19: return `(${e()} ${r.of(['&&', '||', '??'])} ${e()})`;
+      default: return r.of([`(${this.wrapped(d)} | 0)`, `(${this.wrapped(d)} >>> 0)`, `(${r.of(['x', 'y'])}++)`, `(--${r.of(['x', 'y'])})`, `inc()`, `o[${r.of(['"p"', '"q"', 'key'])}]`]);
+    }
+  }
+  wrapped(d) { return `(${this.num(d + 1)})`; }
+  index(d) {
+    const r = this.r;
+    if (this.loops.length && r.chance(0.6)) return r.of([r.of(this.loops), `${r.of(this.loops)} + 1`, `${r.of(this.loops)} - 1`, `${r.of(this.loops)} % 5`]);
+    return r.chance(0.6) ? r.of(SMALL) : this.num(d + 2);
+  }
+  cond(d = 0) {
+    const r = this.r;
+    switch (r.int(11)) {
+      case 0: return `!${this.wrapped(d)}`;
+      case 1: return `(${this.cond(d + 1)} ${r.of(['&&', '||'])} ${this.num(d + 1)} > 1)`;
+      case 2: return `(typeof ${r.of(['a', 'b', 'x', 'y', 'z', 'arr', 'inc'])} ${r.of(['===', '!=='])} ${r.of(['"number"', '"string"', '"undefined"', '"object"', '"function"'])})`;
+      case 3: return `(${r.of(['a', 'x', 'z', 'o', 'arr[1]', 'o.none'])} ${r.of(['===', '!==', '==', '!='])} ${r.of(['undefined', 'null'])})`;
+      case 4: return `(z ${r.of(['===', '!==', '=='])} ${r.of(['"a"', '"12"', 'z', 'x', 'true', 's'])})`;
+      case 5: return `(o ${r.of(['===', '!=='])} ${r.of(['q', 'o', 'arr'])})`;
+      default: return `(${this.num(d + 1)} ${r.of(COMPARE)} ${this.num(d + 1)})`;
+    }
+  }
+  /** Any value. */
+  any() {
+    const r = this.r;
+    if (r.chance(0.3)) return `(${r.of(OTHERS)})`;
+    if (r.chance(0.15)) return r.of(['o', 'arr', 's', 'z', 'q', 'inst', 'inc', `s + ${this.num(2)}`, `"" + ${this.num(3)}`, `[${this.num(3)}, x]`, `{ p: ${this.num(3)}, q: y }`]);
+    return this.num(1);
+  }
+  /** A value that may be of any type, over the atoms given, from operators that pass on what they get. */
+  value(atoms, d = 0) {
+    const r = this.r, v = () => this.value(atoms, d + 1);
+    if (d > 3 || r.chance(0.3)) return r.chance(0.12) ? `(${r.of(OTHERS)})` : r.of(atoms);
+    switch (r.int(9)) {
+      case 0: case 1: return `(${v()} && ${v()})`;
+      case 2: case 3: return `(${v()} || ${v()})`;
+      case 4: return `(${v()} ?? ${v()})`;
+      case 5: return `(${v()} ${r.of(['===', '!==', '==', '!='])} ${r.of(['undefined', 'null', 'undefined', '"a"', 'true', '0', v()])})`;
+      case 6: return `(${v()} ? ${v()} : ${v()})`;
+      case 7: return `(!${v()})`;
+      default: return `(typeof ${v()})`;
+    }
+  }
+  block(d) {
+    this.level = d;
+    const n = 1 + this.r.int(d === 0 ? 5 : 3);
+    let out = '';
+    for (let i = 0; i < n; i++) out += this.statement(d);
+    return out;
+  }
+  statement(d) {
+    const r = this.r, pad = '  '.repeat(d + 1);
+    const pick = r.int(d > 2 ? 15 : 51);
+    switch (pick) {
+      case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
+      case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
+      case 5: return `${pad}arr[${this.index(1)}] = ${r.chance(0.8) ? this.num(1) : this.any()};\n`;
+      case 6: return `${pad}ta[${this.index(1)}] = ${this.num(1)};\n`;
+      case 7: return `${pad}o.${r.of(['p', 'q', 'r', 'fresh'])} = ${r.chance(0.8) ? this.num(1) : this.any()};\n`;
+      case 8: return `${pad}${r.of(['x', 'y', 'c', 'top', 'g'])}${r.of(['++', '--'])};\n`;
+      case 9: return `${pad}z = ${this.any()};\n`;
+      case 10: return `${pad}arr.push(${this.num(1)});\n`;
+      case 11: return this.inLoop && r.chance(0.5) ? `${pad}if (${this.cond(1)}) ${r.of(['break', 'continue'])};\n` : `${pad}log(${this.num(1)});\n`;
+      case 12: return `${pad}s += ${r.of(['"z"', 'x', '"\\u1234"', 's.length'])};\n${pad}if (s.length > 300) s = "abc";\n`;
+      case 13: return `${pad}x = ${this.num(1)} | 0;\n`;
+      case 14: return `${pad}log(${r.of(['x', 'y', 'z', 'c', 'arr.length', 'typeof x', 'z == null'])});\n`;
+      case 15: case 16: case 17: return `${pad}if (${this.cond()}) {\n${this.block(d + 1)}${pad}}${r.chance(0.5) ? ` else {\n${this.block(d + 1)}${pad}}` : ''}\n`;
+      case 18: case 19: case 20: case 21: case 22: return this.loop(d, pad);
+      case 23: return `${pad}try {\n${this.block(d + 1)}${r.chance(0.5) ? `${pad}  if (${this.cond(1)}) throw ${r.of(['x', 'new TypeError("t")', '"s"'])};\n` : ''}${pad}} catch (e) { log(e); ${r.of(['x', 'y', 'z'])} = ${this.num(1)}; }${r.chance(0.3) ? ` finally { log(${this.num(2)}); }` : ''}\n`;
+      case 24: // a change of type or shape in the middle of things
+        return `${pad}if (${this.loops.length ? `${r.of(this.loops)} === ${r.of(['2', '3', '7', '11'])}` : this.cond(1)}) ${r.of([`x = ${r.of(NUMBERS)}`, `x = ${this.any()}`, `delete o.q`, `o = { q: 1, p: ${this.num(2)} }`, `arr[2] = undefined`,
+          `delete arr[1]`, `arr.length = 2`, `arr = [1.5, , "a"]`, `ta = new ${r.of(TYPED)}([1, 2, 300, -1])`, `drop(ta)`, `inst = new Sub(${this.num(2)})`, `y = "" + y`, `o = Object.create({ p: 1, q: 2 })`, `inc = () => ${this.num(2)}`,
+          `Base.prototype.add = function (n) { return this.v * n; }`, `Object.defineProperty(o, "p", { get() { return x; }, configurable: true })`, `Object.freeze(arr)`, `arr = ta`, `q = arr`])};\n`;
+      case 25: { const v = `v${this.names++}`; return `${pad}for (const ${v} of ${r.of(['arr.slice(0, 9)', '[1, 2.5, "q"]', 's.slice(0, 5)', 'gen(4)'])}) { ${r.of(['x', 'z'])} = ${v}; ${r.of([`log(${v})`, `c += ${v} | 0`, `if (${this.cond(2)}) break`])}; }\n`; }
+      case 26: { const v = `v${this.names++}`; return `${pad}for (const ${v} in o) log(${v} + o[${v}]);\n`; }
+      case 27: { const v = `v${this.names++}`; return `${pad}{ const [${v}, ${v}b = 4] = [${this.num(2)}, ${r.of(['undefined', 'x'])}]; y = ${v} + ${v}b; }\n`; }
+      case 28: { const v = `v${this.names++}`; return `${pad}{ let ${v} = ${this.num(1)}; const k${v} = () => ${v}++; k${v}(); k${v}(); c = ${v}; }\n`; }
+      case 29: { const v = `v${this.names++}`; return `${pad}{ const ${v} = { p: ${this.num(2)}, ${r.of(['q: x', 'q: { w: y }', '[key]: 1', 'p: 2', 'get q() { return 1; }', 'm() { return this.p; }', '...q'])}, w: ${this.any()} }; ${v}.${r.of(['p', 'extra', 'w'])} = ${this.num(2)}; ${r.of([`o = ${v}`, `arr.push(${v})`, `x = ${v}.p`, `log(${v})`, `keep = ${v}`])}; }\n`; }
+      case 30: { const v = `v${this.names++}`; return `${pad}{ const ${v} = new ${r.of(['Point', 'Old', 'Odd', 'Fields', 'Base', 'Sub'])}(${this.num(2)}, ${this.any()}); ${r.of([`x = ${v}.a`, `y = ${v}.b`, `log(${v})`, `arr.push(${v})`, `keep = ${v}`, `z = ${v} instanceof Old`, `${v}.more = x; log(${v})`])}; }\n`; }
+      case 31: { const v = `v${this.names++}`; return `${pad}{ const ${v} = []; for (let j = 0; j < ${r.of([3, 6])}; j++) { ${v}.push(() => j + ${r.of(['x', '1', 'c'])}); ${r.of(['', 'j += x > 3;', 'if (j === 2) continue;'])} } for (const h of ${v}) c = (c + h()) | 0; }\n`; }
+      case 32: { const v = `v${this.names++}`; return `${pad}{ const ${v} = [${this.num(2)}, ${this.any()}, x]; ${r.of([`${v}.push(y)`, `${v}[3] = y`, `${v}.length = 1`, `${v}.name = 1`])}; ${r.of([`log(${v})`, `keep = ${v}`, `x = ${v}[0]`, `y = ${v}.push(1, 2)`])}; }\n`; }
+      case 33: return `${pad}x = ((n) => ${r.of(['n + this_', '(() => n * 2)()', 'n > 2 ? n - 1 : y', '{ n += 1; return n; }'])})(${this.num(2)});\n`;
+      case 34: return `${pad}log(${r.of(['keep', 'keep.p', 'keep?.a', 'arr[arr.length - 1]'])});\n`;
+      case 35: { const v = `v${this.names++}`; return `${pad}{ const ${v} = new ${r.of(['Deep', 'Deep', 'Deeper', 'Rested', 'Sub', 'Own'])}(${this.num(2)}, ${this.any()}); ${r.of([`x = ${v}.half`, `y = ${v}.v`, `log(${v})`, `${v}.half = x; log(${v})`, `keep = ${v}`, `x = ${v}.bump?.(2)`, `z = Own.peek(${r.of([v, v, 'inst', 'x'])})`])}; }\n`; }
+      case 36: return `${pad}${r.of(['x', 'y', 'z'])} = o[${r.of(['key', 'key', 'z', 's', '["p", "q", "none"][c & 3]', '"" + x', 's[1]'])}];\n`;
+      case 37: return `${pad}${r.of(['z = s[#]', 'x = s.charCodeAt(#)', 'z = "abc"[#]', 'z = ("" + x)[#]']).replace('#', () => this.index(1))};\n`;
+      case 38: return `${pad}log(rest(${Array.from({ length: r.int(7) }, () => this.any()).join(', ')}));\n`;
+      case 39: return `${pad}${r.of(['x', 'y', 'z'])} = ${r.of(['arr', 'arr', '[1, 2, x]', '[]', 'q'])}.${r.of(['pop?.()', 'length'])};\n`;
+      case 40: return `${pad}if (${r.of(['s', 'z', '("" + x)', '[s, "a"].join("")', 's.slice(0, 5)', '(s + "x")'])} ${r.of(['===', '!==', '=='])} ${r.of(['s', '("" + y)', '[s, "a"].join("")', '(s + "a")', '"abc"', 's.slice(0, 5)'])}) ${r.of(['x', 'c'])} = ${this.num(2)};\n`;
+      case 41: return `${pad}log(typeof ${r.of(['inst', 'o', 'arr', 'keep', 'z', 'inc', 'Sub', 'Math.sin', 'null', 'q', 'arr[1]'])});\n`;
+      case 42: return `${pad}if (${r.of(['inst', 'o', 'keep', 'z', 'x', 'arr', 'inc', 'bare', '[inst, o, x, null][c & 3]', 'new Deeper(1)'])} instanceof ${r.of(['Base', 'Sub', 'Array', 'Object', 'Function', 'Old', 'Tested', '[Base, Sub][c & 1]'])}) ${r.of(['x', 'c'])} = ${this.num(1)}; else y++;\n`;
+      case 43: { const args = Array.from({ length: r.int(4) }, () => this.any()); return `${pad}log(${r.of(['rest', 'helper', 'who', 'inst.add', 'Math.max', '[who, rest, helper][c & 1]'])}.call(${[r.of(['inst', 'o', 'null', 'undefined', '5', 'this_']), ...args].join(', ')}));\n`; }
+      case 44: { const list = r.chance(0.6) ? `[${Array.from({ length: r.int(5) }, () => this.any()).join(', ')}]` : r.of(['arr.slice(0, 3)', 'arr.slice(0, c & 3)', '[1, , 3]', 'null', 'arr.slice(0, 9)']), f = r.of(['rest', 'helper', 'who', 'who', 'inst.add', 'Math.max', '[who, rest][c & 1]']), t = r.of(['inst', 'o', 'null', '5']);
+        return `${pad}log(${r.of([`${f}.apply(${t}, ${list})`, `Reflect.apply(${f}, ${t}, ${list} ?? [])`, `${f}(...${list} ?? [])`, `${f}(x, ...${list} ?? [])`])});\n`; }
+      case 45: return `${pad}${r.of(['o', 'bare', 'many', 'inst'])}[${r.of(['key', '["p", "q"][c & 1]', '["p", "v", "k3", "z"][c & 3]', '"k" + (c & 7)', 's'])}] = ${this.any()};\n`;
+      case 46: return `${pad}${r.of(['x = many.k7', 'y = many.p', 'many.k7 = x', 'z = many.half', 'x = many.count(y)', 'z = bare[["p", "q", "none"][c & 3]]', 'z = bare[key]', 'delete many.k3', 'x = getter', 'z = getter + y', 'getter = c'])};\n`;
+      case 47: return `${pad}for (const k in ${r.of(['o', 'inst', 'arr', 'bare', 'q', 's', 'null', 'new Deep(1)'])}) { ${r.of(['log(k);', 'x += k.length;', 'if (k === "q") continue; c++;', 'if (k === "q") delete o.r; z = o[k];'])} }\n`;
+      case 48: return `${pad}for (let j = 0; j < ${r.of([4, 10, 30])}; j++) log(h${this.k}(SHAPES[j % ${r.of([1, 2, 3, 8])}], SHAPES[(j * ${r.of([0, 1, 3])} + ${r.int(8)}) % 8]));\n`;
+      case 49: return `${pad}z = ${this.value(['x', 'z', 'o.none', 'o.p', 'o[key]', 'q.w', 'arr[1]', 'keep.p', 'bare.none', 's', 'this_'])};\n${pad}log(z);\n`;
+      case 50: return `${pad}${r.of(['x', 'y'])} = +(${this.value(['x', 'c', 'o.q', 'o.none', 'arr[0]', 'inst.v', 's.length', 'a'])} ${r.of(['> 1', '=== undefined', '| 0', '=== null'])});\n`;
+      default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
+    }
+  }
+  loop(d, pad) {
+    const r = this.r, v = `i${this.names++}`;
+    const most = d === 0 ? r.of([5, 12, 40, 90]) : d === 1 ? r.of([3, 6, 14]) : r.of([2, 4]);
+    this.loops.push(v);
+    this.inLoop++;
+    let out;
+    switch (r.int(5)) {
+      case 0: case 1: out = `${pad}for (let ${v} = ${r.of(['0', '0', '0', '1', '-2'])}; ${v} < ${r.of([`${most}`, `${most}`, `${Math.min(most, 12)} && ${v} < arr.length`])}; ${v}++) {\n${this.block(d + 1)}${pad}}\n`; break;
+      case 2: out = `${pad}for (let ${v} = ${most}; ${v} > 0; ${v}${r.of(['--', ' -= 2', '--'])}) {\n${this.block(d + 1)}${pad}}\n`; break;
+      case 3: out = `${pad}{ let ${v} = 0; do {\n${this.block(d + 1)}${pad}} while (++${v} < ${most}); }\n`; break;
+      default: out = `${pad}{ let ${v} = 0; while (${v}++ < ${most}) {\n${this.block(d + 1)}${pad}} }\n`;
+    }
+    this.inLoop--;
+    this.loops.pop();
+    return out;
+  }
+  make() {
+    const r = this.r, k = this.k;
+    const strict = r.chance(0.5) ? '  "use strict";\n' : '';
+    const array = r.of(['[1, 2, 3, 4, 5, 6, 7, 8]', '[1.5, 2.5, -0, 4]', '[1, , 3, "x", 5]', '[]', 'Array.from({ length: 20 }, (_, i) => i * 3)', '[[1], [2], null]']);
+    this.depth = 0;
+    const small = this.value(['s.a', 's.b', 'r.a', 'r.b', 's[r.name]', 'r[s.name]', 's.none', 'r.f && r.f(s)', 's.list', 'r.list && r.list[0]', 's', 'r.name']);
+    return `function h${k}(s, r) { return ${small}; }
+function f${k}(a, b, c) {
+${strict}  if (++calls > 400) return calls;
+  let x = ${r.of(['0', '1', 'a', 'b', '0.5', '-0'])}, y = ${r.of(['0', '1', 'a', 'c', '1e9'])}, z = ${r.of(OTHERS)}, up = ${r.of(SMALL)}, key = ${r.of(['"p"', '"r"'])};
+  let arr = ${array}, ta = new ${r.of(TYPED)}(${r.of(['8', '[1, 2, 3, 200, -5, 1.5]', 'new ArrayBuffer(16)', 'new ArrayBuffer(16, { maxByteLength: 32 })'])}), s = ${r.of(['"hello"', '"12\\u00e9x"', '""', '"ab" + a'])};
+  let o = { p: ${r.of(SMALL)}, q: ${r.of(['1.5', 'b', '"q"'])}, r: 0 }, q = { w: ${r.of(SMALL)}, get g() { return x; } }, inst = new ${r.of(['Base', 'Sub'])}(${r.of(SMALL)});
+  let inc = () => ++up;
+${this.block(0)}${this.loop(0, '  ')}  return [x, y, z, c, up, arr, o, ta, s, inst.v];
+}
+`;
+  }
+}
+
+const PRELUDE = `'use sloppy';
+let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
+class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
+function Old(a, b) { this.a = a; this.b = b | 0; if (b === null) return { a: 9 }; if (b === undefined) return 5; }
+Old.prototype.a = 7;
+function Odd(a) { this.a = a; this.b = new.target === Odd; this.c = new Point(a, this); this.c.b = 0; }
+class Fields { a = 1; #hidden = 2; b = this.a + this.#hidden; constructor(x) { this.x = x; } }
+const K = 5;
+const SHAPES = [{ name: 'a', a: 1, b: undefined }, { name: 'b', a: undefined, b: 'x', f: undefined }, { name: 'none', b: null, f: (o) => o.a }, { a: false, b: true, name: 'a', list: [undefined, 1] }, { name: 'list', a: {}, list: [] },
+  { name: 'b', a: undefined, b: undefined, f: (o) => undefined, list: undefined }, Object.assign(Object.create(null), { name: 'a', a: 0.5 }), { name: 'f', a: '', b: NaN, list: [null] }];
+var g = 3;
+class Base { constructor(v) { this.v = v; } add(n) { return this.v + n; } mix(n) { this.v = n; return this.v | 0; } over(n) { return n - 1; } get dbl() { return this.v * 2; } }
+class Sub extends Base { constructor(v) { super(v); this.extra = 1; } over(n) { return super.over(n) + this.extra; } }
+class Deep extends Base { constructor(v, w) { super(w === undefined ? v : v + 1); if (v > 5) this.deep = new.target.name; } get half() { return this.v / 2; } set half(n) { this.v = n * 2; } }
+class Deeper extends Deep { f = this.v; constructor(...a) { super(...a); if (a[1] === null) return { half: a }; } get half() { return super.half + 1; } }
+class Rested extends Deep { get half() { if (this.v > 1000) throw new RangeError('big'); return rest(this.v, 1); } }
+function who(a, b) { return [typeof this, this === globalThis, a, b, arguments.length]; }
+function Tested() {} Tested.prototype = Array.prototype;
+const many = {}; for (let i = 0; i < 200; i++) many["k" + i] = i;
+many.count = function (n) { return this.k1 + n; }; many.p = 1; Object.defineProperty(many, "half", { get() { return this.k7 / 2; }, configurable: true });
+const bare = Object.create(null); bare.p = 1; bare.v = 2;
+let hidden = 1; Object.defineProperty(globalThis, "getter", { get() { if (hidden > 1e6) throw new RangeError("hidden"); return hidden + 1; }, set(v) { hidden = v; }, configurable: true });
+class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
+function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }
+function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }
+function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
+function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
+function text(v, d) {
+  if (typeof v === 'number') return Object.is(v, -0) ? '-0' : String(v);
+  if (typeof v === 'string') { let h = 0; for (let i = 0; i < v.length; i++) h = (h * 33 + v.charCodeAt(i)) >>> 0; return JSON.stringify(v.slice(0, 12)) + v.length + ':' + h; }
+  if (typeof v === 'bigint') return v + 'n';
+  if (typeof v === 'function') return 'function';
+  if (typeof v === 'symbol' || v === null || typeof v !== 'object') return String(v);
+  if (v instanceof Error) return v.name + (globalThis.bodeOnly ? v.message : '');
+  if (d > 2) return '..';
+  if (Array.isArray(v) || ArrayBuffer.isView(v)) { let t = '['; for (let i = 0; i < Math.min(v.length, 24); i++) t += (i in v ? text(v[i], d + 1) : 'hole') + ','; return t + v.length + ']'; }
+  let t = '{'; for (const k of Object.keys(v)) { let w; try { w = v[k]; } catch (e) { w = e; } t += k + ':' + text(w, d + 1) + ','; } return t + '}';
+}
+function log(v) { if (logs++ < 400) out.push(text(v, 0)); }
+function run(name, f, ...a) {
+  out = []; logs = 0; calls = 0;
+  let r;
+  try { r = text(f(...a), 0); } catch (e) { r = 'throws ' + text(e, 0); }
+  console.log(name, out.join(' '), '=>', r);
+}
+`;
+
+const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
+
+function program(seed, keepOnly) {
+  const n = 6;
+  let text = PRELUDE.replace("'use sloppy';\n", '');
+  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new Maker(seed, k).make();
+  const r = new Random(seed ^ 0x55555);
+  for (let round = 0; round < 4; round++) for (let k = 0; k < n; k++) {
+    const a = r.of(ARGS), b = r.of(ARGS);
+    if (!keepOnly || keepOnly.has(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
+  }
+  if (keepOnly) for (let k = 0; k < n; k++) if (!keepOnly.has(k)) text += `function f${k}() { return ${k}; }\n`;
+  return text;
+}
+
+// ---------------------------------------------------------------- running
+
+function run(command, argv, mode, time = limit) {
+  return new Promise((done) => {
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), time);
+    child.on('close', (code, signal) => { clearTimeout(timer); done({ out, err, end: signal ?? code }); });
+  });
+}
+
+/** The first difference between the ways to run a program, or null. */
+async function check(text, file) {
+  writeFileSync(file, text);
+  const modes = ['off', 'always', 'on'];
+  const results = await Promise.all([...modes.map((m) => run(bode, [file], m)), ...(node ? [run(node, [file], '')] : [])]);
+  const names = [...modes, 'node'];
+  // the machine may just have been busy
+  if (!results.every((r) => r.end === 'SIGKILL')) {
+    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, [file], modes[i], limit * 5) : await run(node, [file], '', limit * 5);
+  }
+  if (results.every((r) => r.end === 'SIGKILL')) return null;
+  for (let i = 1; i < results.length; i++) {
+    const [a, b] = [results[0], results[i]];
+    if (a.out === b.out && a.end === b.end) continue;
+    const [la, lb] = [a.out.split('\n'), b.out.split('\n')];
+    const at = la.findIndex((l, j) => l !== lb[j]);
+    let from = 0;
+    while (la[at]?.[from] !== undefined && la[at][from] === lb[at]?.[from]) from++;
+    from = Math.max(0, from - 30);
+    return { kind: names[i], text: `off against ${names[i]}, line ${at + 1}:\n    ${la[at]?.slice(from, from + 130)} (${a.end})\n    ${lb[at]?.slice(from, from + 130)} (${b.end}) ${b.err.slice(0, 200)}` };
+  }
+  return null;
+}
+
+async function test(seed, dir) {
+  const file = join(dir, `${seed}.js`);
+  let bad = await check(program(seed), file);
+  if (!bad) { rmSync(file); return true; }
+  // which functions are needed for it
+  let set = new Set([0, 1, 2, 3, 4, 5]);
+  for (const k of [0, 1, 2, 3, 4, 5]) {
+    const less = new Set(set);
+    less.delete(k);
+    if (less.size === 0) break;
+    const still = await check(program(seed, less), file);
+    if (still && still.kind === bad.kind) { set = less; bad = still; }
+  }
+  mkdirSync(keep, { recursive: true });
+  const kept = join(keep, `${seed}.js`);
+  writeFileSync(kept, program(seed, set.size === 6 ? undefined : set));
+  console.log(`seed ${seed}: ${bad.text}\n    in ${kept}`);
+  return false;
+}
+
+if (args.includes('--show')) { process.stdout.write(program(first)); process.exit(0); }
+const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
+let next = first, bad = 0;
+await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
+rmSync(dir, { recursive: true });
+console.log(`${count} programs, ${bad} with differences`);
+process.exitCode = bad ? 1 : 0;

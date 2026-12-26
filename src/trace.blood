@@ -194,8 +194,8 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
         let h = vm.rec_get(r, 3)
         let id = vm.native_id(h)
         if id == N_GENERATOR + 50 {
-            let .Obj(ho) = h else { return }
-            let .Obj(g) = vm.native_data(ho) else { return }
+            let g = vm.waiting_coroutine(h)
+            if g == NONE { return }
             let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
             let frame = vm.gens.data[slot.to_u64()].frame
             let stack = vm.gens.data[slot.to_u64()].stack.view_of()
@@ -231,7 +231,8 @@ priv fn Vm.reaction_result(vm: Vm, r: u32) -> Value {
     let id = vm.native_id(h)
     if h is .Obj(ho) {
         if id == N_GENERATOR + 50 || id == N_GENERATOR + 51 {
-            let .Obj(g) = vm.native_data(ho) else { return .Undef }
+            let g = vm.waiting_coroutine(h)
+            if g == NONE { return .Undef }
             if vm.gen_kind(.Obj(g)) == GK_ASYNC { return vm.gen_data(g) }
             let (_, _, p) = vm.gen_queue_front(g)
             return p
@@ -251,9 +252,16 @@ priv fn Vm.reaction_result(vm: Vm, r: u32) -> Value {
     vm.rec_get(r, 0)
 }
 
+/// Number of a native function. A coroutine as handler stands for the function that would wake it.
 priv fn Vm.native_id(vm: Vm, f: Value) -> u32 {
     let .Obj(o) = f else { return NONE }
-    match vm.objs[o.to_u64()].kind { .Native { id, .. } => id, _ => NONE }
+    match vm.objs[o.to_u64()].kind { .Native { id, .. } => id, .Generator { .. } => N_GENERATOR + 50, _ => NONE }
+}
+
+/// The coroutine that handler `h` wakes, or NONE.
+priv fn Vm.waiting_coroutine(vm: Vm, h: Value) -> u32 {
+    let .Obj(o) = h else { return NONE }
+    if vm.objs[o.to_u64()].kind is .Generator { .. } { o } else { vm.native_data(o).obj_id() }
 }
 
 priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite> {
@@ -392,6 +400,38 @@ pub fn Vm.throw_line(mut vm: Vm, v: Value) -> Value {
     vm.raw_line(vm.node.thrown[1], vm.node.thrown[5], vm.node.thrown[3], vm.node.thrown[4])
 }
 
+/// Script and position where `v` came from: its `throw`, else where the error was made, else the running code. NONE when unknown.
+pub fn Vm.thrown_place(mut vm: Vm, v: Value) -> (u32, u32) {
+    if v is .Obj(o) && vm.dbg.syntax == o { return (vm.dbg.syntax_script, vm.dbg.syntax_pos) }
+    let raw: Vec<Value> = []
+    if vm.node.thrown.len() >= 1 + RAW && vm.same_value(vm.node.thrown[0], v) {
+        for x in vm.node.thrown { raw.push(x) }
+    } else {
+        raw.push(.Undef)
+        let o = vm.stack_holder(v)
+        if o != NONE { if vm.peek_data(o, .Sym(vm.node.stack_slot)) is .Obj(t) && vm.is_trace(t) { for i in 1..vm.array_len(t).to_u64() { raw.push(vm.dense_get(t, i)) } } }
+        if raw.len() == 1 { vm.raw_sites(4, .Undef, mut raw) }
+    }
+    let i: u64 = 1
+    while i + RAW <= raw.len() {
+        let (script, pos) = vm.raw_place(raw[i + 4], raw[i + 2], raw[i + 3])
+        if script != NONE { return (script, pos) }
+        i += RAW
+    }
+    (NONE, 0)
+}
+
+/// Script and position of a raw frame of JavaScript.
+priv fn Vm.raw_place(vm: Vm, flags: Value, index: Value, pc_value: Value) -> (u32, u32) {
+    let .Num(fl) = flags else { return (NONE, 0) }
+    let .Num(proto) = index else { return (NONE, 0) }
+    let .Num(at) = pc_value else { return (NONE, 0) }
+    if fl.to_u32() & (RF_NATIVE | RF_COMBINATOR | RF_WASM) != 0 { return (NONE, 0) }
+    let (pi, pc) = (proto.to_u64(), at.to_u64())
+    if pc >= vm.protos[pi].pos.len() || vm.protos[pi].pos[pc] == NONE { return (NONE, 0) }
+    (vm.protos[pi].script, vm.protos[pi].pos[pc])
+}
+
 /// The same for the call of the running function `f` from outside the library.
 pub fn Vm.call_line(mut vm: Vm, f: Value) -> Value {
     let raw: Vec<Value> = []
@@ -415,11 +455,13 @@ priv fn Vm.raw_line(mut vm: Vm, module: Value, flags: Value, index: Value, pc_va
         let p = vm.wasm_place(module, proto.to_u64(), at.to_u64())
         return .Obj(vm.new_array([vm.str_value(p.url), .Num(1.0), vm.str_value(""), .Num(1.0), .Num(p.offset.to_f64() + 1.0)]))
     }
-    let pi = proto.to_u64()
-    let pc = at.to_u64()
-    if pc >= vm.protos[pi].pos.len() || vm.protos[pi].pos[pc] == NONE { return .Undef }
-    let pos = vm.protos[pi].pos[pc]
-    let script = vm.protos[pi].script
+    let (script, pos) = vm.raw_place(flags, index, pc_value)
+    if script == NONE { return .Undef }
+    vm.line_at(script, pos)
+}
+
+/// [file, line, text of the line, column in the text, column] of a position; no file for code of eval.
+pub fn Vm.line_at(mut vm: Vm, script: u32, pos: u32) -> Value {
     let si = script.to_u64()
     let (line, col) = vm.text_position(script, pos)
     let (shown, shown_col) = vm.source_position(script, pos)

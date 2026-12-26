@@ -1,0 +1,792 @@
+/// What the JIT knows about a function while it translates it: where each value is and of what type.
+///
+/// A `Slot` describes one value of the frame: `this`, a local, or a temporary of the operand stack. Its *home* is its place in
+/// the interpreter's stack. The value may be there, in a register, both, or be a constant; `dirty` says that the home is out of
+/// date. To leave machine code is to write the dirty slots home.
+namespace bode
+
+// Types. A slot of type ANY may be Empty (a variable before its declaration), one of type SOME may not.
+pub const TY_ANY: u8 = 0
+pub const TY_SOME: u8 = 1
+pub const TY_UNDEF: u8 = 2
+pub const TY_NULL: u8 = 3
+pub const TY_BOOL: u8 = 4
+pub const TY_NUM: u8 = 5
+/// A Number that is an integer and not -0, with an absolute value of at most 2^bits.
+pub const TY_INT: u8 = 6
+pub const TY_STR: u8 = 7
+pub const TY_OBJ: u8 = 8
+pub const TY_EMPTY: u8 = 9
+
+// Places.
+pub const AT_HOME: u8 = 0
+/// In a general register: an integer (64 bits, signed), a bool as 0 or 1, or the number of an object or string.
+pub const AT_REG: u8 = 1
+/// A double in a floating point register.
+pub const AT_XMM: u8 = 2
+/// `k`.
+pub const AT_CONST: u8 = 3
+/// At an address: that in `reg`, plus `disp`. Only for temporaries, and until anything is stored or left.
+pub const AT_MEM: u8 = 4
+/// In the home of slot `disp`. Only for temporaries.
+pub const AT_SLOT: u8 = 5
+/// All 16 bytes of the value in a floating point register.
+pub const AT_BOX: u8 = 6
+
+/// Integers may take so many bits before they are kept as doubles: doubles are exact so far.
+pub const INT_BITS: u8 = 52
+
+@derive(Copy)
+pub struct Slot {
+    ty: u8 = 0
+    bits: u8 = 0
+    at: u8 = 0
+    reg: u8 = 0
+    dirty: bool = false
+    disp: i32 = 0
+    /// For a temporary: the local (or `this`) that it is a copy of, NONE for none.
+    from: u32 = NONE
+    k: Value = .Undef
+    /// What the value was when the function was compiled, Empty when not known. Types are guessed from it.
+    hint: Value = .Empty
+}
+
+// Facts about an object in a local or `this` that hold until something is called or stored.
+/// `r1` is the address of the object.
+pub const CA_ADDR: u8 = 0
+/// The object has shape `v`.
+pub const CA_SHAPE: u8 = 1
+/// It is an array: `r1` the address of its elements, `r2` how many there are.
+pub const CA_ELEMS: u8 = 2
+/// It is a typed array of elements of kind `v`: `r1` the address of the first, `r2` how many there are.
+pub const CA_BYTES: u8 = 3
+/// `r1` is the address of the variables in the scope `slot` levels up.
+pub const CA_ENV: u8 = 4
+/// `vm.epoch` is `v`.
+pub const CA_EPOCH: u8 = 5
+/// It is a string: `r1` the address of its units, `r2` its length.
+pub const CA_UNITS: u8 = 6
+/// Global name `v` is property `slot` of the global object.
+pub const CA_GLOBAL: u8 = 7
+/// It is an array.
+pub const CA_ARRAY: u8 = 8
+/// Properties can be added to the object, and nothing depends on it as a prototype.
+pub const CA_OPEN: u8 = 9
+/// It is an iterator of the library over the elements of something.
+pub const CA_ITER: u8 = 10
+
+@derive(Copy, Eq)
+pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8 }
+
+/// One translation of the code from `pc` on, for slots as given.
+pub struct Version {
+    pc: u32
+    /// The next one for the same `pc`, or NONE.
+    next: u32
+    /// Its address, or while it is being made 0 and its label.
+    address: u64
+    label: u32
+    slots: Vec<Slot>
+    facts: Vec<Fact>
+}
+
+/// What is kept of a function that has machine code.
+pub struct JitFun {
+    proto: u32
+    realm: u32
+    placed: u32
+    /// `this`, and the locals.
+    fixed: u64
+    strict: bool
+    /// It has handlers of exceptions.
+    catches: bool
+    derived: bool
+    /// How many ways lead to an instruction, up to 2, or WAYS_LOOP.
+    ways: Vec<u8>
+    loops: Vec<JitLoop>
+    /// Locals whose value may still be read, for the first 63; bit 63 stands for all others.
+    live: Vec<u64>
+    /// By instruction: the first version.
+    heads: Vec<u32>
+    versions: Vec<Version>
+    /// Where frames may come in: instruction and address.
+    entries: Vec<(u32, u64)>
+    /// By instruction: how often it was left for each of the JR_* reasons, 3 bits each.
+    notes: Vec<u16>
+    /// Side exits compiled so far.
+    sides: u32
+    /// `vm.epoch` when it was compiled first.
+    epoch: u32
+}
+
+/// `JitFun.ways` of the first instruction of a loop.
+pub const WAYS_LOOP: u8 = 3
+
+/// A loop from `head` to `end`, and the locals it assigns (as in `JitFun.live`).
+@derive(Copy)
+pub struct JitLoop { head: u32, end: u32, sets: u64 }
+
+pub fn JitFun.entry_at(f: JitFun, pc: u32) -> u64 {
+    for e in f.entries { if e.0 == pc { return e.1 } }
+    0
+}
+
+/// A way to code that is still to be made: at `label`, with the state as given less `pops` values, on to instruction `to`. Or
+/// if `step`, the interpreter does the instruction at `pc` first.
+pub struct Way { label: u32, pc: u32, to: u32, step: bool, pops: u64, undef: bool, env: u32, scopes: Vec<u32>, slots: Vec<Slot>, facts: Vec<Fact> }
+
+/// An exit whose code is still to be written: `from` to `to` are the slots in `saves` to write home.
+@derive(Copy)
+pub struct Stub { label: u32, id: u32, from: u32, to: u32, depth: u32 }
+
+/// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
+pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
+pub const POOL_SIZE: u32 = 8
+priv const FIRST_XMM: u8 = 2
+
+/// The translator.
+pub struct Jc {
+    a: Asm
+    l: JitLayout
+    f: JitFun
+    fun: u32
+    /// Where the function begins in `vm.code`.
+    start: u64
+    slots: Vec<Slot> = []
+    facts: Vec<Fact> = []
+    /// How many slots and facts use each register; those of doubles from 16 on.
+    rc: Vec<u8> = []
+    /// Registers in use by the current instruction.
+    pins: u32 = 0
+    /// When each register was used last.
+    used: Vec<u32> = []
+    clock: u32 = 0
+    ways: Vec<Way> = []
+    stubs: Vec<Stub> = []
+    saves: Vec<(u32, Slot)> = []
+    exits: Vec<JitExit> = []
+    /// Labels for `resume` and `alt` of the exits.
+    resumes: Vec<(u32, u32)> = []
+    /// Number of the first one.
+    first_exit: u32
+    pc: u32 = 0
+    /// The instruction at `pc`.
+    op: Op = Op.Nop
+    /// The frame's scope while compiling, NONE when not known, and how many arguments it has. Only to guess from.
+    env: u32
+    /// The numbers of variables in the scopes that this code made below `env`.
+    scopes: Vec<u32> = []
+    argc: u32
+    /// Shapes whose properties are known, and how many objects got a number (jit_alloc.blood).
+    known: Vec<Known> = []
+    unnamed: u32 = 0
+    /// The last exit made, which the same instruction can use again while nothing has moved.
+    last_exit: (u32, u8, u32, u32)
+    moves: u32 = 0
+    leave: u64
+    call: u64
+    truth: u64
+    same: u64
+    alloc: u64
+    construct: u64
+    epoch: u32
+    /// Backward jumps and calls are counted.
+    counted: bool
+    /// The first instruction is the start of the function.
+    entry: bool = false
+    /// The first instruction is still to come, and is translated here whatever versions there are of it.
+    fresh: bool = false
+    /// The function could not be translated.
+    failed: bool = false
+}
+
+// ---------------------------------------------------------------- registers
+
+@inline
+pub fn Jc.hold(mut c: Jc, r: u8) { c.rc[r.to_u64()] += 1 }
+@inline
+pub fn Jc.let_go(mut c: Jc, r: u8) { if c.rc[r.to_u64()] > 0 { c.rc[r.to_u64()] -= 1 } }
+
+@inline
+pub fn reg_bit(r: u8) -> u32 { 1u32 << r.to_u32() }
+
+/// Keeps a register for the rest of the instruction (those of doubles counted from 16).
+pub fn Jc.pin(mut c: Jc, r: u8) {
+    c.pins = c.pins | reg_bit(r)
+    c.clock += 1
+    c.used[r.to_u64()] = c.clock
+}
+
+/// A free register, taken from another value if there is none. It is pinned, but belongs to no slot yet.
+pub fn Jc.take(mut c: Jc) -> u8 {
+    for r in POOL {
+        if c.rc[r.to_u64()] == 0 && c.pins & reg_bit(r) == 0 { c.pin(r); return r }
+    }
+    let best = NO_REG
+    for r in POOL {
+        if c.pins & reg_bit(r) != 0 { continue }
+        if best == NO_REG || c.used[r.to_u64()] < c.used[best.to_u64()] { best = r }
+    }
+    if best == NO_REG { c.failed = true; return RBX }
+    c.evict(best)
+    c.pin(best)
+    best
+}
+
+pub fn Jc.take_x(mut c: Jc) -> u8 {
+    for r in FIRST_XMM..16 {
+        if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { c.pin(r + 16); return r }
+    }
+    let best = NO_REG
+    for r in FIRST_XMM + 16..32 {
+        if c.pins & reg_bit(r) != 0 { continue }
+        if best == NO_REG || c.used[r.to_u64()] < c.used[best.to_u64()] { best = r }
+    }
+    if best == NO_REG { c.failed = true; return 2 }
+    c.evict(best)
+    c.pin(best)
+    best - 16
+}
+
+pub fn Jc.free_count(c: Jc) -> u32 {
+    let n: u32 = 0
+    for r in POOL { if c.rc[r.to_u64()] == 0 { n += 1 } }
+    n
+}
+
+/// Frees a register: what is in it goes home.
+pub fn Jc.evict(mut c: Jc, r: u8) {
+    c.moves += 1
+    let i: u64 = 0
+    while i < c.facts.len() {
+        let f = c.facts[i]
+        if f.r1 == r || f.r2 == r { c.drop_fact(i) } else { i += 1 }
+    }
+    for i in 0..c.slots.len() { if c.register(i) == r { c.send_home(i) } }
+}
+
+/// The register that slot `i` uses, or NO_REG.
+@inline
+pub fn Jc.register(c: Jc, i: u64) -> u8 {
+    let s = c.slots[i]
+    if s.at == AT_REG || s.at == AT_MEM { s.reg } else if s.at == AT_XMM || s.at == AT_BOX { s.reg + 16 } else { NO_REG }
+}
+
+/// Takes slot `i` out of its register, or wherever it is, and makes its home hold the value.
+pub fn Jc.send_home(mut c: Jc, i: u64) {
+    let s = c.slots[i]
+    if s.at == AT_HOME { return }
+    if s.dirty { c.save(i, s) }
+    c.release(i)
+    c.slots[i].at = AT_HOME
+    c.slots[i].dirty = false
+}
+
+@inline
+pub fn Jc.release(mut c: Jc, i: u64) {
+    let r = c.register(i)
+    if r != NO_REG { c.let_go(r) }
+}
+
+pub fn Jc.drop_fact(mut c: Jc, i: u64) {
+    let f = c.facts[i]
+    if f.r1 != NO_REG { c.let_go(f.r1) }
+    if f.r2 != NO_REG { c.let_go(f.r2) }
+    let _ = try c.facts.remove(i)
+}
+
+/// Forgets what may have changed: everything after a call, the places of elements after a store that could move them.
+pub fn Jc.drop_facts(mut c: Jc) { while c.facts.len() > 0 { c.drop_fact(c.facts.len() - 1) } }
+
+pub fn Jc.fact(c: Jc, kind: u8, slot: u32) -> Option<Fact> {
+    if slot == NONE { return .None }
+    for f in c.facts { if f.kind == kind && f.slot == slot { return .Some(f) } }
+    .None
+}
+
+/// Notes a fact about a slot; its registers belong to it from now on.
+pub fn Jc.add_fact(mut c: Jc, f: Fact) {
+    if f.slot == NONE { return }
+    if f.r1 != NO_REG { c.hold(f.r1) }
+    if f.r2 != NO_REG { c.hold(f.r2) }
+    c.facts.push(f)
+}
+
+/// Forgets what is known about an object in slot `s`, which gets another value.
+pub fn Jc.forget(mut c: Jc, s: u32) {
+    let i: u64 = 0
+    while i < c.facts.len() {
+        let f = c.facts[i]
+        if f.slot == s && f.kind != CA_ENV && f.kind != CA_EPOCH && f.kind != CA_GLOBAL { c.drop_fact(i) } else { i += 1 }
+    }
+}
+
+// ---------------------------------------------------------------- homes
+
+/// Where slot `i` has its home.
+@inline
+pub fn Jc.home(c: Jc, i: u64) -> Mem { if i == 0 { mem(R12, c.l.f_this.to_i32()) } else { mem(R14, (i.to_i64() * 16 - 16).to_i32()) } }
+
+/// Where in memory the value of slot `i` is. Only for those in memory.
+pub fn Jc.place(c: Jc, i: u64) -> Mem {
+    let s = c.slots[i]
+    match s.at {
+        AT_MEM => mem(s.reg, s.disp),
+        AT_SLOT => c.home(s.disp.to_u64()),
+        _ => c.home(i),
+    }
+}
+
+/// Writes a slot's value to its home. Uses rax and xmm0.
+pub fn Jc.save(mut c: Jc, i: u64, s: Slot) {
+    let to = c.home(i)
+    if s.at == AT_SLOT { let from = c.home(s.disp.to_u64()); c.transfer(to, from) }
+    else { c.store(to, s) }
+}
+
+/// Copies a value. Uses rax.
+pub fn Jc.transfer(mut c: Jc, to: Mem, from: Mem) {
+    c.a.load64(RAX, from)
+    c.a.store64(to, RAX)
+    c.a.load64(RAX, from.plus(8))
+    c.a.store64(to.plus(8), RAX)
+}
+
+/// Writes the value of a slot that is not at home to `to`. Uses rax and xmm0.
+@overflow(wrap)
+pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
+    let l = c.l
+    match s.at {
+        AT_CONST => match s.k {
+            .Num(x) => {
+                c.a.store64_i(to, l.num.to_i32())
+                let bits = std.f64.to_bits(x)
+                if bits == 0 { c.a.store64_i(to.plus(8), 0) } else { c.a.imm(RAX, bits.cast_signed()); c.a.store64(to.plus(8), RAX) }
+            },
+            .Bool(b) => { c.a.store64_i(to, l.boolean.to_i32()); c.a.store64_i(to.plus(8), if b { 1 } else { 0 }) },
+            .Str(x) => { c.a.store64_i(to, l.text.to_i32()); c.a.store64_i(to.plus(8), x.cast_signed()) },
+            .Obj(x) => { c.a.store64_i(to, l.obj.to_i32()); c.a.store64_i(to.plus(8), x.cast_signed()) },
+            .Null => c.a.store64_i(to, l.null.to_i32()),
+            .Empty => c.a.store64_i(to, l.empty.to_i32()),
+            _ => c.a.store64_i(to, l.undef.to_i32()),
+        },
+        AT_XMM => { c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), s.reg) },
+        AT_BOX => c.a.store128(to, s.reg),
+        AT_REG => match s.ty {
+            TY_INT => { c.a.from_int(0, s.reg); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
+            // all 8 bytes at once: the CPU stalls when it reads more than was just written
+            _ => { c.a.store64_i(to, (if s.ty == TY_BOOL { l.boolean } else if s.ty == TY_STR { l.text } else { l.obj }).to_i32()); c.a.store64(to.plus(8), s.reg) },
+        },
+        _ => { let from = mem(s.reg, s.disp); c.transfer(to, from) },
+    }
+}
+
+/// Writes the value of slot `i`, wherever it is, to `to`.
+pub fn Jc.store_slot(mut c: Jc, to: Mem, i: u64) {
+    let s = c.slots[i]
+    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) } else { c.store(to, s) }
+}
+
+// ---------------------------------------------------------------- the operand stack
+
+@inline
+pub fn Jc.top(c: Jc) -> u64 { c.slots.len() - 1 }
+
+/// Pushes a value; a register in it must have been counted.
+@inline
+pub fn Jc.push(mut c: Jc, s: Slot) { c.slots.push(s) }
+
+pub fn Jc.push_reg(mut c: Jc, ty: u8, r: u8) { c.hold(r); c.push(Slot { ty, at: AT_REG, reg: r, dirty: true }) }
+pub fn Jc.push_int(mut c: Jc, r: u8, bits: u8) { c.hold(r); c.push(Slot { ty: TY_INT, bits, at: AT_REG, reg: r, dirty: true }) }
+pub fn Jc.push_x(mut c: Jc, x: u8) { c.hold(x + 16); c.push(Slot { ty: TY_NUM, at: AT_XMM, reg: x, dirty: true }) }
+/// A value in memory at `reg` + `disp`.
+pub fn Jc.push_mem(mut c: Jc, ty: u8, r: u8, disp: i32, hint: Value) { c.hold(r); c.push(Slot { ty, at: AT_MEM, reg: r, disp, dirty: true, hint }) }
+pub fn Jc.push_k(mut c: Jc, k: Value) { c.push(const_slot(k)) }
+
+pub fn Jc.pop(mut c: Jc) {
+    let i = c.top()
+    // a copy of it further down
+    for j in 0..i { if c.slots[j].at == AT_SLOT && c.slots[j].disp == i.to_i32() { c.box_up(j) } }
+    c.release(i)
+    c.slots.truncate(i)
+}
+
+/// An integer that fits 32 bits and is not -0.
+pub fn small_int(x: f64) -> bool {
+    x >= -2147483648.0 && x <= 2147483647.0 && std.f64.trunc(x) == x && !(x == 0.0 && std.f64.to_bits(x) != 0)
+}
+
+/// Bits that the absolute value of an integer takes.
+pub fn bits_for(v: i64) -> u8 {
+    let x = if v < 0 { -v } else { v }
+    let n: u8 = 0
+    while (1i64 << n.to_i64()) < x { n += 1 }
+    n
+}
+
+pub fn const_slot(k: Value) -> Slot {
+    let ty: u8 = match k {
+        .Undef => TY_UNDEF, .Null => TY_NULL, .Bool(_) => TY_BOOL, .Str(_) => TY_STR, .Obj(_) => TY_OBJ, .Empty => TY_EMPTY,
+        .Num(x) => if small_int(x) { TY_INT } else { TY_NUM },
+        _ => TY_ANY,
+    }
+    let bits: u8 = if ty == TY_INT { if k is .Num(x) { bits_for(x.to_i64()) } else { 0 } } else { 0 }
+    Slot { ty, bits, at: AT_CONST, dirty: true, k, hint: k }
+}
+
+/// Type of a value.
+pub fn type_of_value(v: Value) -> u8 { match v { .Sym(_) | .BigInt(_) => TY_SOME, _ => const_slot(v).ty } }
+
+/// The local that the value in slot `i` is known to be in, or another number that stands for the value; NONE for none.
+@inline
+pub fn Jc.identity(c: Jc, i: u64) -> u32 {
+    if i < c.f.fixed { return i.to_u32() }
+    if c.slots[i].from != NONE || c.slots[i].at != AT_CONST { return c.slots[i].from }
+    // a constant is known by its number
+    match c.slots[i].k { .Obj(o) => 0x80000000 | o, .Str(s) => 0xC0000000 | s, _ => NONE }
+}
+
+/// Copies slot `i` for a push.
+pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
+    let s = c.slots[i]
+    let id = c.identity(i)
+    if id == NONE && s.at != AT_CONST && (s.ty == TY_OBJ || s.ty <= TY_SOME) { id = c.name_it(i) }
+    let r = c.register(i)
+    if r != NO_REG { c.hold(r) }
+    let s2 = Slot { from: id, dirty: true, ..s }
+    if s.at == AT_HOME { s2.at = AT_SLOT; s2.disp = i.to_i32() }
+    s2
+}
+
+/// Pushes a copy of slot `i`. A local whose type is known goes into a register first, where both can use it.
+pub fn Jc.push_copy_of(mut c: Jc, i: u64) {
+    let s = c.slots[i]
+    if s.at == AT_HOME && (s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL) { c.load(i) }
+    let s2 = c.copied(i)
+    c.push(s2)
+}
+
+/// Gets slot `i` out of memory, whatever its type is: into a register of the kind for its type, or as it is.
+pub fn Jc.box_up(mut c: Jc, i: u64) {
+    let s = c.slots[i]
+    if s.at != AT_HOME && s.at != AT_SLOT && s.at != AT_MEM { return }
+    if s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL { c.load(i); return }
+    if s.at == AT_MEM { c.pin(s.reg) }
+    let x = c.take_x()
+    s = c.slots[i]
+    let from = c.place(i)
+    c.a.load128(x, from)
+    c.release(i)
+    c.hold(x + 16)
+    c.slots[i].at = AT_BOX
+    c.slots[i].reg = x
+    c.slots[i].dirty = s.at != AT_HOME
+}
+
+/// Before something is stored into an object: values that were left there are read now.
+pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT_MEM { c.box_up(i) } } }
+
+/// Before temporaries change places: none may depend on its home, or on that of another one.
+pub fn Jc.uproot(mut c: Jc, n: u64) {
+    for i in c.slots.len() - n..c.slots.len() {
+        if c.slots[i].at == AT_HOME { c.box_up(i); c.slots[i].dirty = true }
+        else if c.slots[i].at == AT_SLOT && c.slots[i].disp.to_u64() >= c.f.fixed { c.box_up(i) }
+        c.slots[i].dirty = true
+    }
+}
+
+/// What refers to the home of slot `i` moves elsewhere, because it gets another value.
+pub fn Jc.unlink(mut c: Jc, i: u64) {
+    let id = i.to_i32()
+    for j in 0..c.slots.len() {
+        if j == i { continue }
+        if c.slots[j].at == AT_SLOT && c.slots[j].disp == id { c.send_home(j) }
+        if c.slots[j].from == i.to_u32() { c.slots[j].from = NONE }
+    }
+}
+
+/// Assigns slot `v` to local `i`. Slot `v` stays.
+pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
+    let old = c.identity(v)
+    if old == i.to_u32() { return }
+    c.unlink(i)
+    c.forget(i.to_u32())
+    let s = c.slots[v]
+    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM {
+        if s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL { c.load(v); s = c.slots[v] }
+    }
+    let r = c.register(v)
+    if r != NO_REG && s.at != AT_MEM { c.hold(r) }
+    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM {
+        // of unknown type: it is copied
+        let to = c.home(i)
+        let from = c.place(v)
+        c.transfer(to, from)
+        c.release(i)
+        c.slots[i] = Slot { ty: s.ty, bits: s.bits, at: AT_HOME, dirty: false, hint: s.hint }
+    } else {
+        c.release(i)
+        c.slots[i] = Slot { dirty: true, from: NONE, ..s }
+    }
+    // the temporary is a copy of this local from now on
+    if v >= c.f.fixed { c.slots[v].from = i.to_u32() }
+    if !is_unnamed(old) { return }
+    // an object that only temporaries had gets the local's name
+    for k in 0..c.slots.len() { if c.slots[k].from == old { c.slots[k].from = i.to_u32() } }
+    for k in 0..c.facts.len() { if c.facts[k].slot == old { c.facts[k].slot = i.to_u32() } }
+}
+
+// ---------------------------------------------------------------- types
+
+/// Gets slot `i`, whose type is known and has a register form, into a register.
+pub fn Jc.load(mut c: Jc, i: u64) {
+    let s = c.slots[i]
+    if s.at == AT_REG || s.at == AT_XMM { let r = c.register(i); c.pin(r); return }
+    if s.at == AT_BOX { c.unbox(i); return }
+    // a base register in use must survive until the load is done
+    if s.at == AT_MEM { c.pin(s.reg) }
+    let into: u8 = if s.ty == TY_NUM { c.take_x() } else { c.take() }
+    // taking a register may have moved the slot
+    s = c.slots[i]
+    if s.at == AT_CONST {
+        match s.k {
+            .Num(x) => {
+                if s.ty == TY_INT { c.a.imm(into, x.to_i64()) }
+                else { let bits = std.f64.to_bits(x); if bits == 0 { c.a.fzero(into) } else { c.a.imm(RAX, bits.cast_signed()); c.a.from_bits(into, RAX) } }
+            },
+            .Bool(b) => c.a.imm(into, if b { 1 } else { 0 }),
+            .Str(x) | .Obj(x) => c.a.imm(into, x.to_i64()),
+            _ => { c.failed = true },
+        }
+    } else {
+        let from = c.place(i)
+        match s.ty {
+            TY_NUM => c.a.fload(into, from.plus(8)),
+            TY_INT => c.a.to_int_m(into, from.plus(8)),
+            TY_BOOL => c.a.load8(into, from.plus(8)),
+            _ => c.a.load32(into, from.plus(8)),
+        }
+    }
+    let at: u8 = if s.ty == TY_NUM { AT_XMM } else { AT_REG }
+    let r: u8 = if s.ty == TY_NUM { into + 16 } else { into }
+    // a temporary read from a local's home shares the register with it
+    if s.at == AT_SLOT {
+        let j = s.disp.to_u64()
+        if c.slots[j].at == AT_HOME && c.slots[j].ty == s.ty {
+            c.hold(r)
+            c.slots[j].at = at
+            c.slots[j].reg = into
+            c.slots[j].dirty = false
+        }
+    }
+    c.release(i)
+    c.hold(r)
+    c.slots[i].at = at
+    c.slots[i].reg = into
+    // a copy that was made of the home keeps it valid
+    c.slots[i].dirty = s.dirty && s.at != AT_HOME
+}
+
+/// Slot `i`, of known type and in a floating point register with its tag, gets the register for its type.
+pub fn Jc.unbox(mut c: Jc, i: u64) {
+    c.pin(c.slots[i].reg + 16)
+    let into: u8 = if c.slots[i].ty == TY_NUM { c.take_x() } else { c.take() }
+    let x = c.slots[i].reg
+    match c.slots[i].ty {
+        TY_NUM => c.a.fhigh(into, x),
+        TY_INT => { c.a.fhigh(0, x); c.a.to_int(into, 0) },
+        TY_BOOL => { c.a.fhigh(0, x); c.a.fbits(into, 0); c.a.and32_i(into, 1) },
+        _ => { c.a.fhigh(0, x); c.a.fbits(into, 0); c.a.mov32(into, into) },
+    }
+    let num = c.slots[i].ty == TY_NUM
+    c.release(i)
+    c.hold(if num { into + 16 } else { into })
+    c.slots[i].at = if num { AT_XMM } else { AT_REG }
+    c.slots[i].reg = into
+}
+
+/// The general register of slot `i`: INT, BOOL, OBJ or STR.
+pub fn Jc.reg(mut c: Jc, i: u64) -> u8 { c.load(i); c.slots[i].reg }
+
+/// The value of slot `i`, a NUM or INT, as a double. The register may be the slot's own: not to be changed.
+pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
+    if c.slots[i].ty == TY_NUM { c.load(i); return c.slots[i].reg }
+    if c.slots[i].at == AT_CONST {
+        let x = c.take_x()
+        if c.slots[i].k is .Num(n) {
+            if n == 0.0 { c.a.fzero(x) } else { c.a.imm(RAX, std.f64.to_bits(n).cast_signed()); c.a.from_bits(x, RAX) }
+        }
+        return x
+    }
+    let r = c.reg(i)
+    let x = c.take_x()
+    c.a.from_int(x, r)
+    x
+}
+
+/// A register with the value of `r` that the instruction may change: `r` itself when only the temporary `i` has it, which is
+/// about to be popped.
+pub fn Jc.own(mut c: Jc, i: u64, r: u8) -> u8 {
+    if i >= c.f.fixed && c.slots[i].at == AT_REG && c.slots[i].reg == r && c.rc[r.to_u64()] == 1 { return r }
+    let d = c.take()
+    c.a.mov(d, r)
+    d
+}
+pub fn Jc.own_x(mut c: Jc, i: u64, x: u8) -> u8 {
+    let mine = c.slots[i].at == AT_XMM && c.slots[i].reg == x
+    // one that `xmm` made
+    if !mine && c.rc[x.to_u64() + 16] == 0 { return x }
+    if mine && i >= c.f.fixed && c.rc[x.to_u64() + 16] == 1 { return x }
+    let d = c.take_x()
+    c.a.fmov(d, x)
+    d
+}
+
+/// Tag of values of a type that has one of its own.
+pub fn Jc.tag(c: Jc, ty: u8) -> u8 {
+    let l = c.l
+    let t: u32 = match ty {
+        TY_UNDEF => l.undef, TY_NULL => l.null, TY_BOOL => l.boolean, TY_NUM | TY_INT => l.num, TY_STR => l.text, TY_OBJ => l.obj, _ => l.empty,
+    }
+    t.to_u8()
+}
+
+/// Changes the type that is known of slot `i`, and of the local it is a copy of.
+pub fn Jc.learn(mut c: Jc, i: u64, ty: u8) {
+    c.slots[i].ty = ty
+    let j = c.identity(i)
+    if j == NONE { return }
+    for k in 0..c.slots.len() {
+        if k.to_u32() != j && c.slots[k].from != j { continue }
+        if c.slots[k].ty <= TY_SOME && (c.slots[k].at == AT_HOME || c.slots[k].at == AT_SLOT || c.slots[k].at == AT_MEM || c.slots[k].at == AT_BOX) { c.slots[k].ty = ty }
+    }
+}
+
+/// Compares the tag of slot `i`, of unknown type. Uses rax.
+pub fn Jc.compare_tag(mut c: Jc, i: u64, tag: u8) {
+    if c.slots[i].at == AT_BOX { c.a.fbits(RAX, c.slots[i].reg); c.a.cmp8_i(RAX, tag); return }
+    let from = c.place(i)
+    c.a.cmp8_mi(from, tag)
+}
+
+/// Makes sure that slot `i` is of type `ty`, which is not INT; leaves by a side exit if it turns out not to be. False when it
+/// is known not to be.
+pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
+    let have = c.slots[i].ty
+    if have == ty || (ty == TY_NUM && have == TY_INT) { return true }
+    if have > TY_SOME { return false }
+    let out = c.side(JR_TYPE)
+    c.compare_tag(i, c.tag(ty))
+    c.a.jcc(CC_NE, out)
+    c.learn(i, ty)
+    true
+}
+
+/// Turns slot `i`, a NUM, into an INT of 32 bits, or leaves.
+pub fn Jc.need_int(mut c: Jc, i: u64) -> bool {
+    if !c.need(i, TY_NUM) { return false }
+    if c.slots[i].ty == TY_INT { return true }
+    let x = c.xmm(i)
+    let r = c.take()
+    let out = c.side(JR_RANGE)
+    c.exact_int(r, x, out, true)
+    c.narrow(i, r)
+    true
+}
+
+/// r = the integer in x, or a jump to `out` when it is not one of 32 bits. With `signed_zero`, not for -0 either.
+pub fn Jc.exact_int(mut c: Jc, r: u8, x: u8, out: u32, signed_zero: bool) {
+    c.a.to_int(RAX, x)
+    c.a.extend32(r, RAX)
+    c.a.from_int(0, r)
+    c.a.fcmp(0, x)
+    c.a.jcc(CC_NE, out)
+    c.a.jcc(CC_P, out)
+    if signed_zero {
+        let fine = c.a.label()
+        c.a.test(r, r)
+        c.a.jcc(CC_NE, fine)
+        c.a.fbits(RAX, x)
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_NE, out)
+        c.a.bind(fine)
+    }
+}
+
+/// Slot `i` is now an INT in register `r`, with the same value.
+pub fn Jc.narrow(mut c: Jc, i: u64, r: u8) {
+    let j = c.identity(i)
+    for k in 0..c.slots.len() {
+        if k != i && (j == NONE || (k.to_u32() != j && c.slots[k].from != j)) { continue }
+        c.release(k)
+        c.hold(r)
+        let dirty = c.slots[k].dirty
+        c.slots[k] = Slot { ty: TY_INT, bits: 31, at: AT_REG, reg: r, dirty: dirty, ..c.slots[k] }
+    }
+}
+
+// ---------------------------------------------------------------- exits
+
+/// Whether the value of local slot `i` may be read from `pc` on.
+@inline
+pub fn Jc.is_live(c: Jc, pc: u32, i: u64) -> bool {
+    if i == 0 || i >= c.f.fixed { return true }
+    c.f.live[pc.to_u64()] & (1u64 << std.num.min(i - 1, 63).to_u32()) != 0
+}
+
+/// A label to jump to when the instruction cannot be done as compiled: the interpreter does it. Nothing of the
+/// instruction may have been done yet, and its operands must still be on the stack.
+pub fn Jc.side(mut c: Jc, why: u8) -> u32 {
+    let (at, w, l, m) = c.last_exit
+    if at == c.pc && w == why && m == c.moves + c.clock { return l }
+    let label = c.a.label()
+    let id = c.new_exit(JX_SIDE, why)
+    c.stub(label, id)
+    c.last_exit = (c.pc, why, label, c.moves + c.clock)
+    label
+}
+
+pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
+    let op = c.op
+    c.exits.push(JitExit { fun: c.fun, pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false })
+    c.resumes.push((NONE, NONE))
+    c.first_exit + (c.exits.len() - 1).to_u32()
+}
+
+/// Notes the code of an exit from the present state, to be written at the end.
+pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
+    let from = c.saves.len().to_u32()
+    for i in 0..c.slots.len() {
+        let s = c.slots[i]
+        if s.at == AT_HOME || !s.dirty { continue }
+        if !c.is_live(c.pc, i) { continue }
+        c.saves.push((i.to_u32(), s))
+    }
+    c.stubs.push(Stub { label, id, from, to: c.saves.len().to_u32(), depth: (c.slots.len() - 1).to_u32() })
+}
+
+pub fn Jc.write_stubs(mut c: Jc) {
+    for k in 0..c.stubs.len() {
+        let s = c.stubs[k]
+        c.a.bind(s.label)
+        for j in s.from.to_u64()..s.to.to_u64() { let (i, v) = c.saves[j]; c.save(i.to_u64(), v) }
+        c.a.imm(RAX, s.id.to_i64())
+        c.a.imm(RDX, s.depth.to_i64())
+        c.a.jmp_to(c.leave)
+    }
+}
+
+/// Writes everything home and empties the registers. Locals that nobody reads any more are forgotten.
+pub fn Jc.flush(mut c: Jc, pc: u32) {
+    for i in 0..c.slots.len() {
+        if c.slots[i].at == AT_HOME { continue }
+        if !c.is_live(pc, i) {
+            c.release(i)
+            c.slots[i] = Slot { hint: c.slots[i].hint }
+            continue
+        }
+        c.send_home(i)
+    }
+    c.drop_facts()
+    c.moves += 1
+}

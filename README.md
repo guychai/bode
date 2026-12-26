@@ -17,7 +17,7 @@ Pre-alpha: do not run anything important on it.
 
 - **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 604 are skipped by feature (a few proposals).
-- **Runtime:** 5,463 of the 5,574 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Runtime:** 5,539 of the 5,646 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb and swc.
@@ -25,11 +25,12 @@ Pre-alpha: do not run anything important on it.
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
   WebAssembly with its GC, SIMD, threads and exceptions, wasi, tls and https (1.2 and 1.3), http2, ZIP archives and vfs,
-  the web's Worker, native addons through Node-API and ffi (Linux on x86-64), single executable applications, startup
+  the web's Worker, native addons through Node-API, V8's C++ API, NAN and ffi (Linux on x86-64), single executable applications, startup
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
-- **Missing:** native addons that use the C++ API of V8, `--prof`.
+- **Missing:** the rarer parts of V8's C++ API for addons, `--prof`.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
-  There is no JIT, so heavy computation is many times slower than in V8.
+  The JIT is young: loops over numbers, arrays and properties run about as fast as in Node, but programs that
+  mostly allocate, call and handle strings are still several times slower.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 

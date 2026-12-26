@@ -1,0 +1,204 @@
+/// Node's C++ API for embedders, as far as an addon can use it, and V8's profiler of the heap.
+///
+/// A second environment is another realm in the same heap, with the same event loop: "its" isolate is ours. What it
+/// loads runs with `process` and `require` of the program.
+namespace bode
+
+// A node::Environment: the isolate, the handle of its context (0 for that of the program), its realm.
+priv const ENV_CONTEXT: u64 = 8
+priv const ENV_REALM: u64 = 16
+priv const ENV_SIZE: u64 = 256
+// What a node::CommonEnvironmentSetup points to starts the same way; its environment is word 3.
+priv const SETUP_ENV: u64 = 24
+
+/// node::GetCurrentEnvironment(): the environment of a realm, or 0.
+pub fn Vm.v8_environment(vm: Vm, realm: u32) -> u64 needs { Io } {
+    if realm == 0 { return vm.node.v8.more.environment }
+    for e in vm.node.v8.more.environments { if peek32(e + ENV_REALM) == realm { return e } }
+    0
+}
+
+priv fn Vm.v8_new_environment(mut vm: Vm, context: u64) -> u64 needs { Io } {
+    let r = vm.v8_realm_of(context)
+    let e = Native.calloc(1, ENV_SIZE)
+    poke64(e, vm.node.v8.isolate)
+    poke64(e + ENV_CONTEXT, vm.v8_context_slot(r))
+    poke32(e + ENV_REALM, r)
+    vm.node.v8.more.environments.push(e)
+    e
+}
+
+priv fn Vm.v8_free_environment(mut vm: Vm, e: u64) needs { Io } {
+    for i in 0..vm.node.v8.more.environments.len() {
+        if vm.node.v8.more.environments[i] == e { let _ = try vm.node.v8.more.environments.remove(i); Native.free(e); return }
+    }
+}
+
+/// A realm as Node sets its contexts up. A persistent handle in the caller's hands keeps it.
+pub fn Vm.v8_new_context(mut vm: Vm) -> u32 needs { Io } fails { Throw } {
+    let v = vm.v8_host("context", [])?
+    if v is .Obj(o) { if vm.objs[o.to_u64()].kind is .RealmRef { id } { return id } }
+    fail vm.throw_type("Could not make a context")
+}
+
+/// CommonEnvironmentSetup(…, make_environment): the function, a std::function, makes the environment.
+priv fn Vm.v8_setup(mut vm: Vm, this: u64, make: u64) needs { Io } fails { Throw } {
+    let r = vm.v8_new_context()?
+    let s = Native.calloc(8, 8)
+    poke64(this, s)
+    poke64(s, vm.node.v8.isolate)
+    // it has to outlive the handle scope of the caller
+    let c = vm.v8_context_slot(r)
+    let kept = vm.v8_global_new(peek64(c))
+    poke64(s + ENV_CONTEXT, kept)
+    poke32(s + ENV_REALM, r)
+    // {16 bytes of its own, manager, invoker}; the invoker gets the address of the argument
+    if peek64(make + 16) == 0 { return }
+    let cell = Native.malloc(8)
+    poke64(cell, this)
+    let e = vm.v8_talk_in(peek64(make + 24), make, cell)?
+    Native.free(cell)
+    poke64(s + SETUP_ENV, e)
+}
+
+/// Calls a C++ function that may leave an exception, and gives its result.
+priv fn Vm.v8_talk_in(mut vm: Vm, target: u64, a: u64, b: u64) -> u64 needs { Io } fails { Throw } {
+    let level = vm.v8_level_open()
+    let r = vm.v8_talk(target, a, b, 0, 0)
+    let e = vm.v8_level_close(level)
+    if !(e is .Empty) { fail vm.throw_value(e) }
+    r
+}
+
+// A v8::HeapSnapshot: a persistent handle for its bytes, a Uint8Array with the text of the file.
+
+/// HeapSnapshot::Serialize(stream): the methods of the stream are, after two destructors, EndOfStream, GetChunkSize and
+/// WriteAsciiChunk, which gives 1 to stop.
+pub fn Vm.v8_write_stream(mut vm: Vm, at: u64, n: u64, stream: u64) needs { Io } fails { Throw } {
+    let methods = peek64(stream)
+    let size = std.num.max(vm.v8_talk_in(peek64(methods + 24), stream, 0)? & 0x7FFFFFFF, 1)
+    let done: u64 = 0
+    while done < n {
+        let level = vm.v8_level_open()
+        let part = std.num.min(size, n - done)
+        let stop = vm.v8_talk(peek64(methods + 32), stream, at + done, part, 0) & 0xFFFFFFFF
+        let e = vm.v8_level_close(level)
+        if !(e is .Empty) { fail vm.throw_value(e) }
+        if stop == 1 { return }
+        done += part
+    }
+    vm.v8_into(peek64(methods + 16), stream, 0, 0, 0)?
+}
+
+pub fn Vm.v8_embed(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    let main = vm.node.v8.more.environment
+    match id {
+        // (isolate[, template])
+        V_NODE_NEW_CONTEXT => {
+            let r = vm.v8_new_context()?
+            if a.at(1) != 0 && vm.v8_value(a.at(1)) is .Obj(t) { vm.enter_realm(r); vm.v8_apply_global(vm.realm_global(r), t)? }
+            let w = peek64(vm.v8_context_slot(r))
+            vm.v8_slot(w)
+        },
+        // (environment, context, name view, origin view)
+        V_NODE_REGISTER_CONTEXT => {
+            let r = vm.v8_realm_of(a.at(1))
+            let c = vm.v8_value(a.at(1))
+            let (name, origin) = (vm.v8_view(a.at(2), a.at(3)), vm.v8_view(a.at(4), a.at(5)))
+            let _ = vm.v8_host("register", [.Obj(vm.realm_global(r)), c, name, origin])?
+            0
+        },
+        V_NODE_UNREGISTER_CONTEXT => { let r = vm.v8_realm_of(a.at(1)); let _ = vm.v8_host("unregister", [.Obj(vm.realm_global(r))])?; 0 },
+        // (this, platform, errors, function), or with a snapshot, flags and its configuration
+        V_NODE_COMMON_ENVIRONMENT_SETUP_MAKE => { vm.v8_setup(a.at(0), a.at(3))?; 0 },
+        V_NODE_COMMON_ENVIRONMENT_SETUP_MAKE_FROM => { vm.v8_setup(a.at(0), a.at(5))?; 0 },
+        V_NODE_COMMON_ENVIRONMENT_SETUP_END => {
+            let s = peek64(a.at(0))
+            if s != 0 { vm.v8_free_environment(peek64(s + SETUP_ENV)); vm.v8_global_free(peek64(s + ENV_CONTEXT)); Native.free(s); poke64(a.at(0), 0) }
+            0
+        },
+        V_NODE_COMMON_ENVIRONMENT_SETUP_ISOLATE => vm.node.v8.isolate,
+        V_NODE_COMMON_ENVIRONMENT_SETUP_CONTEXT => vm.v8_slot(peek64(peek64(peek64(a.at(0)) + ENV_CONTEXT))),
+        V_NODE_COMMON_ENVIRONMENT_SETUP_ENV => peek64(peek64(a.at(0)) + SETUP_ENV),
+        V_NODE_COMMON_ENVIRONMENT_SETUP_ISOLATE_DATA => main + 128,
+        V_NODE_COMMON_ENVIRONMENT_SETUP_EVENT_LOOP => vm.napi_loop(),
+        V_NODE_COMMON_ENVIRONMENT_SETUP_SNAPSHOT_CREATOR => 0,
+        // an empty std::shared_ptr
+        V_NODE_COMMON_ENVIRONMENT_SETUP_ARRAY_BUFFER_ALLOCATOR => { poke64(a.at(0), 0); poke64(a.at(0) + 8, 0); a.at(0) },
+        V_NODE_CREATE_ISOLATE_DATA => main + 128,
+        V_NODE_FREE_ISOLATE_DATA | V_NODE_SET_ISOLATE_UP_FOR_NODE | V_NODE_SET_PROCESS_EXIT_HANDLER => 0,
+        // (isolate data, context, …)
+        V_NODE_CREATE_ENVIRONMENT | V_NODE_CREATE_ENVIRONMENT_NAMED => vm.v8_new_environment(a.at(1)),
+        V_NODE_FREE_ENVIRONMENT => { vm.v8_free_environment(a.at(0)); 0 },
+        // (environment, source view, function that runs before)
+        V_NODE_LOAD_ENVIRONMENT_SOURCE => {
+            let r = peek32(a.at(0) + ENV_REALM)
+            let c = vm.v8_value(vm.v8_context_slot(r))
+            let text = vm.v8_view(a.at(1), a.at(2))
+            let v = vm.v8_host("load", [.Obj(vm.realm_global(r)), c, text])?
+            vm.v8_local(v)
+        },
+        V_NODE_SPIN_EVENT_LOOP => { let _ = vm.v8_host(if a.at(0) == main { "spin" } else { "spinOther" }, [])?; just_u32(0) },
+        V_NODE_EMIT_PROCESS_BEFORE_EXIT => just_bool(true),
+        V_NODE_EMIT_PROCESS_EXIT => just_u32(0),
+        V_NODE_ALLOCATE_ENVIRONMENT_THREAD_ID => 0xFFFFFFFFFFFFFFFF,
+        // (result): a std::string
+        V_NODE_GET_ANONYMOUS_MAIN_PATH => { put_std_string(a.at(0), "__node_anonymous_main"); a.at(0) },
+        // ---- memory for ArrayBuffers
+        V_ISOLATE_GET_ARRAY_BUFFER_ALLOCATOR | V_NODE_GET_ARRAY_BUFFER_ALLOCATOR => vm.v8_allocator(),
+        V_ARRAY_BUFFER_ALLOCATOR_NEW_DEFAULT_ALLOCATOR | V_NODE_CREATE_ARRAY_BUFFER_ALLOCATOR => vm.v8_new_allocator(),
+        // (result, always debug): a std::unique_ptr
+        V_NODE_ARRAY_BUFFER_ALLOCATOR_CREATE => { poke64(a.at(0), vm.v8_new_allocator()); a.at(0) },
+        V_NODE_FREE_ARRAY_BUFFER_ALLOCATOR => { Native.free(a.at(0)); 0 },
+        V_ARRAY_BUFFER_ALLOCATOR_GET_PAGE_ALLOCATOR => 0,
+        // ---- the profiler of the heap
+        V_ISOLATE_GET_HEAP_PROFILER => main + 224,
+        V_HEAP_PROFILER_TAKE_HEAP_SNAPSHOT | V_HEAP_PROFILER_TAKE_HEAP_SNAPSHOT_CONTROL => {
+            let bytes = vm.v8_host("snapshot", [])?
+            vm.handles.push(bytes)
+            let w = vm.v8_tag(bytes)
+            let s = Native.calloc(2, 8)
+            poke64(s, vm.v8_global_new(w))
+            vm.node.v8.more.snapshots.push(s)
+            s
+        },
+        V_HEAP_SNAPSHOT_SERIALIZE => { let (at, n) = vm.v8_bytes_of(vm.v8_value(peek64(a.at(0))))?; vm.v8_write_stream(at, n, a.at(1))?; 0 },
+        V_HEAP_SNAPSHOT_DELETE => {
+            for i in 0..vm.node.v8.more.snapshots.len() {
+                let s = vm.node.v8.more.snapshots[i]
+                if s == a.at(0) { let _ = try vm.node.v8.more.snapshots.remove(i); vm.v8_global_free(peek64(s)); Native.free(s); break }
+            }
+            0
+        },
+        V_HEAP_PROFILER_DELETE_ALL_HEAP_SNAPSHOTS => {
+            while vm.node.v8.more.snapshots.try_pop() is .Some(s) { vm.v8_global_free(peek64(s)); Native.free(s) }
+            0
+        },
+        V_HEAP_PROFILER_GET_SNAPSHOT_COUNT => vm.node.v8.more.snapshots.len(),
+        V_HEAP_PROFILER_GET_HEAP_SNAPSHOT => { let i = a.at(1) & 0xFFFFFFFF; if i < vm.node.v8.more.snapshots.len() { vm.node.v8.more.snapshots[i] } else { 0 } },
+        V_HEAP_PROFILER_IS_TAKING_SNAPSHOT | V_HEAP_PROFILER_CLEAR_OBJECT_IDS | V_HEAP_PROFILER_SET_GET_DETACHEDNESS_CALLBACK => 0,
+        V_HEAP_PROFILER_ADD_BUILD_EMBEDDER_GRAPH_CALLBACK | V_HEAP_PROFILER_REMOVE_BUILD_EMBEDDER_GRAPH_CALLBACK => 0,
+        V_HEAP_PROFILER_START_TRACKING_HEAP_OBJECTS | V_HEAP_PROFILER_STOP_TRACKING_HEAP_OBJECTS => 0,
+        V_HEAP_PROFILER_COPY_NAME_FOR_HEAP_SNAPSHOT => c_copy(text_at(a.at(1))),
+        _ => 0,
+    }
+}
+
+// A v8::ArrayBuffer::Allocator is only a vtable: two destructors, Allocate, AllocateUninitialized, Free, and what the
+// headers have an answer of their own for.
+priv fn Vm.v8_new_allocator(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.v8.more.allocator_table == 0 {
+        let t = Native.calloc(8, 8)
+        for (i, name) in [(0u64, "bode_v8_nothing"), (1, "bode_v8_free_this"), (2, "bode_v8_allocate"), (3, "bode_v8_allocate_any"), (4, "bode_v8_free"), (5, "bode_v8_most"), (6, "bode_v8_nothing"), (7, "bode_v8_nothing")] { poke64(t + i * 8, vm.v8_symbol(name)) }
+        vm.node.v8.more.allocator_table = t
+    }
+    let at = Native.malloc(8)
+    poke64(at, vm.node.v8.more.allocator_table)
+    at
+}
+
+/// The one that ArrayBuffers of the program count as made with.
+priv fn Vm.v8_allocator(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.v8.more.allocator == 0 { vm.node.v8.more.allocator = vm.v8_new_allocator() }
+    vm.node.v8.more.allocator
+}

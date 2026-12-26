@@ -1,0 +1,314 @@
+/// V8's C++ API: ArrayBuffers, their BackingStores, typed arrays and node::Buffer.
+///
+/// A BackingStore and an ArrayBuffer share bytes, and either may be the last to go. When an addon asks for the store of a buffer,
+/// its bytes become a pin: they stay where they are, the buffer refers to them as it does to memory of an addon,
+/// and the store's std::shared_ptr counts both. The deleter of the store marks the pin, which the next collection frees.
+namespace bode
+
+/// An object for a slot.
+pub fn Vm.v8_buffer_object(mut vm: Vm, slot: u32, n: u64, max: u64, resizable: bool, shared: bool) -> u32 {
+    let p = vm.proto_of(if shared { I_SHARED_BUFFER_PROTO } else { I_ARRAY_BUFFER_PROTO })
+    let _ = n
+    vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len: max, resizable }, p, if shared { CLASS_SHARED_BUFFER } else { CLASS_OBJECT })
+}
+
+/// An ArrayBuffer over memory of an addon; finalize(data, hint) runs when it is gone.
+pub fn Vm.v8_foreign_buffer(mut vm: Vm, at: u64, n: u64, max: u64, finalize: u64, data: u64, hint: u64, resizable: bool, shared: bool) -> u32 needs { Io } {
+    let live = at != 0 && max > 0
+    let bytes: Vec<u8> = if live { foreign_bytes(at, max) } else { [] }
+    if live { bytes.truncate(n) }
+    let slot = vm.buf_new(move bytes)
+    let o = vm.v8_buffer_object(slot, n, if live { max } else { 0 }, resizable, shared)
+    let r = NONE
+    if finalize != 0 {
+        r = vm.napi_new_ref(vm.node.v8.env, if live { Value.Empty } else { Value.Obj(o) }, 0, false, finalize, data, hint)
+        vm.node.napi.refs[r.to_u64()].no_env = true
+    }
+    if live { vm.bufs.foreign.insert(slot, r) }
+    o
+}
+
+/// A new BackingStore, which only its owner frees: a block for operator delete.
+priv fn store_new(data: u64, n: u64, max: u64, shared: bool, resizable: bool, deleter: u64, hint: u64) -> u64 needs { Io } {
+    let b = Native.calloc(1, 48)
+    poke64(b + BS_DATA, data)
+    poke64(b + BS_LENGTH, n)
+    poke64(b + BS_MAX, max)
+    poke8(b + BS_SHARED, if shared { 1 } else { 0 })
+    poke8(b + BS_RESIZABLE, if resizable { 1 } else { 0 })
+    poke64(b + BS_DELETER, deleter)
+    poke64(b + BS_DELETER_DATA, hint)
+    b
+}
+
+/// The control block of a std::shared_ptr that owns `store`.
+priv fn Vm.v8_control(vm: Vm, store: u64) -> u64 needs { Io } {
+    let c = Native.calloc(1, 24)
+    poke64(c, vm.node.v8.more.control)
+    poke32(c + 8, 1)
+    poke32(c + 12, 1)
+    poke64(c + 16, store)
+    c
+}
+
+/// Writes a std::shared_ptr<BackingStore> of buffer `v` to `out`.
+priv fn Vm.v8_store_of(mut vm: Vm, out: u64, v: Value) needs { Io } fails { Throw } {
+    poke64(out, 0)
+    poke64(out + 8, 0)
+    let .Some(b) = vm.buffer_info(v) else { return }
+    if vm.node.v8.stores.lookup(b.slot) is .Some(c) {
+        let r = vm.bufs.foreign.lookup(b.slot) ?? NONE
+        if r != NONE && vm.node.napi.refs[r.to_u64()].finalize == vm.node.v8.release && vm.node.napi.refs[r.to_u64()].data == c {
+            let _ = Native.call1(vm.node.v8.share, c)
+            poke64(out, vm.node.napi.refs[r.to_u64()].hint)
+            poke64(out + 8, c)
+            return
+        }
+    }
+    let at = if b.detached { 0 } else { vm.napi_address(b, v.obj_id())? }
+    if at == 0 || b.shared || vm.bufs.foreign.contains(b.slot) {
+        // the store keeps the buffer
+        let word = Native.calloc(1, 8)
+        vm.node.v8.pins.push(V8Pin { bytes: [], word, value: v })
+        let s = store_new(at, b.len, std.num.max(b.max_len, b.len), b.shared, b.resizable, vm.node.v8.mark, word)
+        poke64(out, s)
+        poke64(out + 8, vm.v8_control(s))
+        return
+    }
+    let bytes = std.mem.replace(mut vm.bufs.data[b.slot.to_u64()], [])
+    let n = bytes.len()
+    let max = std.num.max(b.max_len, n)
+    let word = Native.calloc(1, 8)
+    vm.node.v8.pins.push(V8Pin { bytes: move bytes, word })
+    let twin = foreign_bytes(at, max)
+    twin.truncate(n)
+    vm.bufs.data[b.slot.to_u64()] = twin
+    let s = store_new(at, n, max, false, b.resizable, vm.node.v8.mark, word)
+    let c = vm.v8_control(s)
+    let r = vm.napi_new_ref(vm.node.v8.env, .Empty, 0, false, vm.node.v8.release, c, s)
+    vm.node.napi.refs[r.to_u64()].no_env = true
+    vm.bufs.foreign.insert(b.slot, r)
+    vm.node.v8.stores.insert(b.slot, c)
+    let _ = Native.call1(vm.node.v8.share, c)
+    poke64(out, s)
+    poke64(out + 8, c)
+}
+
+/// A buffer over the std::shared_ptr<BackingStore> at `from`.
+priv fn Vm.v8_buffer_over(mut vm: Vm, from: u64, shared: bool) -> u32 needs { Io } {
+    let (s, c) = (peek64(from), peek64(from + 8))
+    if s == 0 { let slot = vm.buf_new([]); return vm.v8_buffer_object(slot, 0, 0, false, shared) }
+    let data = peek64(s + BS_DATA)
+    let max = peek64(s + BS_MAX)
+    let resizable = peek8(s + BS_RESIZABLE) != 0
+    if data == 0 || max == 0 { let slot = vm.buf_new([]); return vm.v8_buffer_object(slot, 0, 0, false, shared) }
+    if c != 0 { let _ = Native.call1(vm.node.v8.share, c) }
+    let o = vm.v8_foreign_buffer(data, peek64(s + BS_LENGTH), max, if c != 0 { vm.node.v8.release } else { 0 }, c, s, resizable, shared)
+    if c != 0 { if vm.buffer_info(.Obj(o)) is .Some(b) { vm.node.v8.stores.insert(b.slot, c) } }
+    o
+}
+
+/// Address and length of the bytes that a view, or a buffer, covers.
+pub fn Vm.v8_bytes_of(mut vm: Vm, v: Value) -> (u64, u64) needs { Io } fails { Throw } {
+    let .Obj(o) = v else { return (0, 0) }
+    let (buffer, offset, len) = if vm.is_typed_array(o) {
+        let t = vm.ta_view(o)
+        (t.buffer, if t.oob { 0 } else { t.offset }, t.len * ta_elem_size(t.kind))
+    } else if vm.dv_view(v) is .Some(d) { (d.buffer, d.offset, d.len) }
+    else if vm.buffer_info(v) is .Some(b) { (o, 0u64, b.len) } else { return (0, 0) }
+    let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return (0, 0) }
+    let at = vm.napi_address(b, buffer)?
+    (if at == 0 { 0 } else { at + offset }, len)
+}
+
+/// node::Buffer over all of an ArrayBuffer; only in the context of Node.
+priv fn Vm.v8_node_buffer(mut vm: Vm, buffer: u32, offset: u64, n: u64) -> u64 needs { Io } {
+    let p = vm.node.napi.buffer_proto
+    let o = vm.alloc(Kind.TypedArray { buffer, kind: TA_UINT8, offset, len: n, tracks: false }, p, CLASS_OBJECT)
+    vm.v8_local(.Obj(o))
+}
+
+/// Buffers cannot be made in contexts that are not Node's.
+priv fn Vm.v8_need_node(mut vm: Vm) needs { Io } fails { Throw } {
+    if vm.v8_is_node(peek64(vm.node.v8.isolate + ISO_CONTEXT)) { return }
+    let e = vm.make_error(I_ERROR_PROTO, "Buffer is not available for the current Context")
+    vm.put(e.obj_id(), .Atom(vm.intern_str("code")), vm.str_value("ERR_BUFFER_CONTEXT_NOT_AVAILABLE"), F_DEFAULT)
+    fail vm.throw_value(e)
+}
+
+priv const BUFFER_LARGEST: u64 = 0x1fffffffffffff
+
+priv fn Vm.v8_need_size(mut vm: Vm, n: u64) needs { Io } fails { Throw } {
+    if n <= BUFFER_LARGEST { return }
+    let e = vm.make_error(I_ERROR_PROTO, "Cannot create a Buffer larger than 0x1fffffffffffff bytes")
+    vm.put(e.obj_id(), .Atom(vm.intern_str("code")), vm.str_value("ERR_BUFFER_TOO_LARGE"), F_DEFAULT)
+    fail vm.throw_value(e)
+}
+
+priv fn array_kind(id: u32) -> u8 {
+    match id {
+        V_UINT8_ARRAY_NEW => TA_UINT8,
+        V_UINT8_CLAMPED_ARRAY_NEW => TA_UINT8C,
+        V_INT8_ARRAY_NEW => TA_INT8,
+        V_UINT16_ARRAY_NEW => TA_UINT16,
+        V_INT16_ARRAY_NEW => TA_INT16,
+        V_UINT32_ARRAY_NEW => TA_UINT32,
+        V_INT32_ARRAY_NEW => TA_INT32,
+        V_FLOAT16_ARRAY_NEW => TA_FLOAT16,
+        V_FLOAT32_ARRAY_NEW => TA_FLOAT32,
+        V_FLOAT64_ARRAY_NEW => TA_FLOAT64,
+        V_BIG_INT64_ARRAY_NEW => TA_BIGINT64,
+        _ => TA_BIGUINT64,
+    }
+}
+
+pub fn Vm.v8_buffers(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        // ---- ArrayBuffer: (isolate, length, …), (isolate, std::shared_ptr)
+        V_ARRAY_BUFFER_NEW | V_ARRAY_BUFFER_MAYBE_NEW | V_SHARED_ARRAY_BUFFER_NEW | V_SHARED_ARRAY_BUFFER_MAYBE_NEW => {
+            if a.at(1) > BUFFER_MAX && (id == V_ARRAY_BUFFER_MAYBE_NEW || id == V_SHARED_ARRAY_BUFFER_MAYBE_NEW) { return 0 }
+            let o = vm.new_buffer(a.at(1))?
+            if id == V_SHARED_ARRAY_BUFFER_NEW || id == V_SHARED_ARRAY_BUFFER_MAYBE_NEW {
+                vm.objs[o.to_u64()].class = CLASS_SHARED_BUFFER
+                vm.objs[o.to_u64()].proto = vm.proto_of(I_SHARED_BUFFER_PROTO)
+            }
+            vm.v8_local(.Obj(o))
+        },
+        V_ARRAY_BUFFER_NEW_OVER => { let o = vm.v8_buffer_over(a.at(1), false); vm.v8_local(.Obj(o)) },
+        V_SHARED_ARRAY_BUFFER_NEW_OVER => { let o = vm.v8_buffer_over(a.at(1), true); vm.v8_local(.Obj(o)) },
+        // the result's address comes first
+        V_ARRAY_BUFFER_GET_BACKING_STORE | V_SHARED_ARRAY_BUFFER_GET_BACKING_STORE => { vm.v8_store_of(a.at(0), vm.v8_value(a.at(1)))?; a.at(0) },
+        V_ARRAY_BUFFER_NEW_BACKING_STORE | V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE => {
+            let n = a.at(2)
+            let data = if n > BUFFER_MAX { 0 } else { Native.calloc(std.num.max(n, 1), 1) }
+            if data == 0 && a.uint32(4) == 0 { vm.napi_die("v8::ArrayBuffer::NewBackingStore", "Allocation failed - process out of memory") }
+            poke64(a.at(0), if data == 0 { 0 } else { store_new(data, n, n, id == V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE, false, 0, 0) })
+            a.at(0)
+        },
+        V_ARRAY_BUFFER_NEW_BACKING_STORE_OVER | V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE_OVER => {
+            poke64(a.at(0), store_new(a.at(1), a.at(2), a.at(2), id == V_SHARED_ARRAY_BUFFER_NEW_BACKING_STORE_OVER, false, a.at(3), a.at(4)))
+            a.at(0)
+        },
+        V_ARRAY_BUFFER_NEW_RESIZABLE_BACKING_STORE => {
+            poke64(a.at(0), store_new(Native.calloc(std.num.max(a.at(2), 1), 1), a.at(1), a.at(2), false, true, 0, 0))
+            a.at(0)
+        },
+        V_ARRAY_BUFFER_BYTE_LENGTH | V_SHARED_ARRAY_BUFFER_BYTE_LENGTH => if vm.buffer_info(vm.v8_value(a.at(0))) is .Some(b) && !b.detached { b.len } else { 0 },
+        V_ARRAY_BUFFER_MAX_BYTE_LENGTH | V_SHARED_ARRAY_BUFFER_MAX_BYTE_LENGTH => if vm.buffer_info(vm.v8_value(a.at(0))) is .Some(b) && !b.detached { std.num.max(b.max_len, b.len) } else { 0 },
+        V_ARRAY_BUFFER_DATA | V_SHARED_ARRAY_BUFFER_DATA => { let (at, _) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?; at },
+        V_ARRAY_BUFFER_IS_DETACHABLE => { let o = vm.v8_object(a.at(0)); flag(o != NONE && vm.objs[o.to_u64()].class != CLASS_LOCKED_BUFFER) },
+        V_ARRAY_BUFFER_WAS_DETACHED => flag(vm.buffer_info(vm.v8_value(a.at(0))) is .Some(b) && b.detached),
+        V_ARRAY_BUFFER_IS_RESIZABLE_BY_USER_JAVA_SCRIPT => flag(vm.buffer_info(vm.v8_value(a.at(0))) is .Some(b) && b.resizable),
+        V_ARRAY_BUFFER_IS_IMMUTABLE => 0,
+        V_ARRAY_BUFFER_DETACH => {
+            let o = vm.v8_object(a.at(0))
+            if o != NONE && vm.objs[o.to_u64()].class != CLASS_LOCKED_BUFFER { vm.detach_buffer(o); vm.napi_let_go()?; vm.napi_schedule() }
+            just_bool(true)
+        },
+        V_ARRAY_BUFFER_SET_DETACH_KEY => { let o = vm.v8_object(a.at(0)); if o != NONE { vm.objs[o.to_u64()].class = CLASS_LOCKED_BUFFER }; 0 },
+        // (this, to, count, source, from)
+        V_ARRAY_BUFFER_COPY_ARRAY_BUFFER_BYTES | V_SHARED_ARRAY_BUFFER_COPY_ARRAY_BUFFER_BYTES => {
+            let (to, _) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?
+            let (from, _) = vm.v8_bytes_of(vm.v8_value(a.at(3)))?
+            let b = bytes_at(from + a.at(4), a.at(2))
+            if b.len() > 0 { let _ = Native.copy_in(to + a.at(1), b, b.len()) }
+            0
+        },
+        // ---- views
+        V_ARRAY_BUFFER_VIEW_BUFFER => {
+            let v = vm.v8_value(a.at(0))
+            if vm.dv_view(v) is .Some(d) { return vm.v8_local(.Obj(d.buffer)) }
+            let t = vm.ta_view(v.obj_id())
+            vm.v8_local(.Obj(t.buffer))
+        },
+        V_ARRAY_BUFFER_VIEW_BYTE_LENGTH => {
+            let v = vm.v8_value(a.at(0))
+            if vm.dv_view(v) is .Some(d) { return d.len }
+            let t = vm.ta_view(v.obj_id())
+            t.len * ta_elem_size(t.kind)
+        },
+        V_ARRAY_BUFFER_VIEW_BYTE_OFFSET => {
+            let v = vm.v8_value(a.at(0))
+            if vm.dv_view(v) is .Some(d) { return d.offset }
+            let t = vm.ta_view(v.obj_id())
+            if t.oob { 0 } else { t.offset }
+        },
+        V_ARRAY_BUFFER_VIEW_HAS_BUFFER => 1,
+        // (this, destination, length)
+        V_ARRAY_BUFFER_VIEW_COPY_CONTENTS => {
+            let (at, n) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?
+            let b = bytes_at(at, std.num.min(n, a.at(2)))
+            if b.len() > 0 { let _ = Native.copy_in(a.at(1), b, b.len()) }
+            b.len()
+        },
+        V_ARRAY_BUFFER_VIEW_GET_CONTENTS => { let (at, n) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?; a.give_second(n); at },
+        V_TYPED_ARRAY_LENGTH => vm.ta_view(vm.v8_object(a.at(0))).len,
+        // (buffer, offset, length)
+        V_UINT8_ARRAY_NEW | V_UINT8_CLAMPED_ARRAY_NEW | V_INT8_ARRAY_NEW | V_UINT16_ARRAY_NEW | V_INT16_ARRAY_NEW | V_UINT32_ARRAY_NEW | V_INT32_ARRAY_NEW | V_FLOAT16_ARRAY_NEW | V_FLOAT32_ARRAY_NEW
+        | V_FLOAT64_ARRAY_NEW | V_BIG_INT64_ARRAY_NEW | V_BIG_UINT64_ARRAY_NEW => {
+            let kind = array_kind(id)
+            let p = vm.proto_of(I_TA_PROTOS + kind.to_u64())
+            let o = vm.alloc(Kind.TypedArray { buffer: vm.v8_object(a.at(0)), kind, offset: a.at(1), len: a.at(2), tracks: false }, p, CLASS_OBJECT)
+            vm.v8_local(.Obj(o))
+        },
+        V_DATA_VIEW_NEW => {
+            let o = vm.alloc(Kind.DataView { buffer: vm.v8_object(a.at(0)), offset: a.at(1), len: a.at(2), tracks: false }, vm.proto_of(I_DATAVIEW_PROTO), CLASS_OBJECT)
+            vm.v8_local(.Obj(o))
+        },
+        // ---- node::Buffer
+        V_NODE_BUFFER_HAS_INSTANCE => {
+            let o = vm.v8_object(a.at(0))
+            flag(o != NONE && vm.objs[o.to_u64()].kind is .TypedArray { .. } | .DataView { .. })
+        },
+        V_NODE_BUFFER_DATA => { let (at, _) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?; at },
+        V_NODE_BUFFER_LENGTH => { let (_, n) = vm.v8_bytes_of(vm.v8_value(a.at(0)))?; n },
+        // (isolate, length)
+        V_NODE_BUFFER_NEW => {
+            vm.v8_need_node()?
+            vm.v8_need_size(a.at(1))?
+            let o = vm.new_buffer(a.at(1))?
+            vm.v8_node_buffer(o, 0, a.at(1))
+        },
+        // (isolate, data, length)
+        V_NODE_BUFFER_COPY => {
+            vm.v8_need_node()?
+            vm.v8_need_size(a.at(2))?
+            let slot = vm.buf_new(bytes_at(a.at(1), a.at(2)))
+            let o = vm.v8_buffer_object(slot, a.at(2), a.at(2), false, false)
+            vm.v8_node_buffer(o, 0, a.at(2))
+        },
+        // (isolate, data, length): it is given away
+        V_NODE_BUFFER_NEW_TAKE => {
+            let free = Native.dlsym(0, c"free")
+            let size = try vm.v8_need_size(a.at(2))
+            if size is .Err(_) { Native.free(a.at(1)); size? }
+            vm.v8_need_node()?
+            let n = if a.at(1) == 0 { 0 } else { a.at(2) }
+            let o = vm.v8_foreign_buffer(a.at(1), n, n, if a.at(1) == 0 { 0 } else { free }, a.at(1), 0, false, false)
+            vm.v8_node_buffer(o, 0, n)
+        },
+        // (isolate, data, length, callback, hint)
+        V_NODE_BUFFER_NEW_CALLBACK => {
+            let bad = try { vm.v8_need_size(a.at(2))?; vm.v8_need_node()? }
+            if bad is .Err(_) {
+                let e = vm.exc
+                vm.handles.push(e)
+                let _ = try vm.v8_into(a.at(3), a.at(1), a.at(4), 0, 0)
+                fail vm.throw_value(e)
+            }
+            let n = if a.at(1) == 0 { 0 } else { a.at(2) }
+            let o = vm.v8_foreign_buffer(a.at(1), n, n, a.at(3), a.at(1), a.at(4), false, false)
+            if a.at(1) == 0 { vm.detach_buffer(o) }
+            vm.v8_node_buffer(o, 0, n)
+        },
+        // (isolate, buffer, offset, length)
+        V_NODE_BUFFER_NEW_OVER => {
+            vm.v8_need_node()?
+            let o = vm.v8_object(a.at(1))
+            vm.v8_node_buffer(o, a.at(2), a.at(3))
+        },
+        // (isolate, string, encoding)
+        V_NODE_BUFFER_NEW_STRING => { vm.v8_need_node()?; let v = vm.v8_host("bufferFrom", [vm.v8_value(a.at(1)), .Num(a.uint32(2).to_f64())])?; vm.v8_local(v) },
+        _ => 0,
+    }
+}

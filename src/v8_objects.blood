@@ -1,0 +1,586 @@
+/// V8's C++ API: objects, their properties and internal fields, functions, arrays, collections, promises.
+namespace bode
+
+/// Property flags from a v8::PropertyAttribute: ReadOnly 1, DontEnum 2, DontDelete 4.
+pub fn v8_flags(attributes: u32) -> u8 {
+    (if attributes & 1 == 0 { F_WRITABLE } else { 0 }) | (if attributes & 2 == 0 { F_ENUMERABLE } else { 0 }) | (if attributes & 4 == 0 { F_CONFIGURABLE } else { 0 })
+}
+
+priv fn v8_attributes(d: Desc) -> u32 { (if d.is_data() && !d.writable { 1u32 } else { 0 }) | (if d.enumerable { 0 } else { 2 }) | (if d.configurable { 0 } else { 4 }) }
+
+/// `n` handles at an address.
+pub fn Vm.v8_args(vm: Vm, at: u64, n: i32) -> Vec<Value> needs { Io } {
+    let out: Vec<Value> = []
+    for i in 0..std.num.max(n, 0).to_u64() { out.push(vm.v8_value(peek64(at + i * 8))) }
+    out
+}
+
+/// The object a method was called on.
+priv fn Vm.v8_this(mut vm: Vm, a: NapiArgs) -> u32 needs { Io } fails { Throw } {
+    let v = vm.v8_value(a.at(0))
+    if v is .Obj(o) { return o }
+    let o = vm.to_object(v)?
+    vm.handles.push(.Obj(o))
+    o
+}
+
+/// The object behind one with interceptors.
+priv fn Vm.v8_real(vm: Vm, o: u32) -> u32 {
+    if vm.objs[o.to_u64()].kind is .Proxy { target, .. } { if target is .Obj(t) && !vm.v8_plain_proxy(o) { return t } }
+    o
+}
+
+/// A property that the program does not see, as Private is used for.
+priv fn Vm.v8_hidden_set(mut vm: Vm, o: u32, k: PropKey, v: Value) {
+    let i = vm.find_prop(o, k)
+    if i == NONE { vm.push_prop(o, Prop { key: k, value: v, setter: NONE, flags: F_HIDDEN }) } else { vm.objs[o.to_u64()].props[i.to_u64()].value = v }
+}
+
+/// The index as a key; the largest number is a name.
+priv fn Vm.v8_index(mut vm: Vm, i: u32) -> PropKey { if i == NONE { vm.key_of_atom(vm.intern_str("4294967295")) } else { .Idx(i) } }
+
+// ---------------------------------------------------------------- internal fields
+
+/// The cell of an object if it has internal field `i`; ends the process otherwise, as V8 does.
+priv fn Vm.v8_field(mut vm: Vm, a: NapiArgs, i: i32, who: str) -> u64 needs { Io } {
+    let o = vm.v8_object(a.at(0))
+    if o != NONE {
+        let c = vm.v8_cell_of(o).to_u64()
+        if i >= 0 && i.to_u32() < vm.node.v8.cells[c].fields { return vm.node.v8.cells[c].at }
+    }
+    vm.napi_die(who, "Internal field out of bounds")
+    0
+}
+
+/// SetInternalField: the value is also kept in a hidden array of the object, where the collector finds it.
+priv fn Vm.v8_set_field(mut vm: Vm, a: NapiArgs) needs { Io } {
+    let i = a.int32(1)
+    let at = vm.v8_field(a, i, "v8::Object::SetInternalField()")
+    let w = if a.at(2) == 0 { peek64(vm.node.v8.isolate + ISO_ROOTS) } else { peek64(a.at(2)) }
+    poke64(at + CELL_FIELDS + i.to_u64() * 8, w)
+    if w & 1 == 0 { return }
+    let c = peek32(w - 1 + CELL_INDEX).to_u64()
+    vm.node.v8.cells[c].flags |= VC_KEPT
+    let v = vm.node.v8.cells[c].value
+    let o = vm.v8_object(a.at(0))
+    let k = PropKey.Sym(vm.node.v8.sym_fields)
+    let list = vm.own_data_at(o, k)
+    if !(list is .Obj(_)) {
+        list = .Obj(vm.v8_data_new(VD_ARRAY, 0, 0, []))
+        vm.push_prop(o, Prop { key: k, value: list, setter: NONE, flags: F_HIDDEN })
+    }
+    let l = list.obj_id().to_u64()
+    while vm.objs[l].elems.len() <= i.to_u64() { vm.objs[l].elems.push(.Undef) }
+    vm.objs[l].elems[i.to_u64()] = v
+}
+
+// ---------------------------------------------------------------- properties
+
+/// The names of GetPropertyNames. `conversion`: 0 to strings, 1 numbers stay, 2 none may come.
+priv fn Vm.v8_names(mut vm: Vm, o: u32, own: bool, filter: u32, skip_indices: bool, conversion: u32) -> u64 needs { Io } fails { Throw } {
+    let r = vm.napi_names(o, own, filter, conversion == 1)?
+    if skip_indices && r is .Obj(l) {
+        let kept: Vec<Value> = []
+        for i in 0..vm.dense_len(l) {
+            let v = vm.dense_get(l, i)
+            let index = v is .Num(_) || (v is .Str(s) && vm.key_of_str(s) is .Idx(_))
+            if !index { kept.push(v) }
+        }
+        r = .Obj(vm.new_array(move kept))
+    }
+    vm.v8_local(r)
+}
+
+/// A v8::PropertyDescriptor: a block with value, getter, setter and flags.
+priv fn Vm.v8_descriptor(vm: Vm, at: u64) -> Desc needs { Io } {
+    let b = peek64(at)
+    let f = peek32(b + 24)
+    let d = Desc { enumerable: f & 1 != 0, has_enumerable: f & 2 != 0, configurable: f & 4 != 0, has_configurable: f & 8 != 0, writable: f & 16 != 0, has_writable: f & 32 != 0 }
+    if peek64(b) != 0 { d.value = vm.v8_value(peek64(b)); d.has_value = true }
+    if peek64(b + 8) != 0 { d.get = vm.v8_value(peek64(b + 8)); d.has_get = true }
+    if peek64(b + 16) != 0 { d.set = vm.v8_value(peek64(b + 16)); d.has_set = true }
+    d
+}
+
+priv fn Vm.v8_clone(mut vm: Vm, o: u32) -> u32 needs { Io } {
+    let oi = o.to_u64()
+    let proto = vm.objs[oi].proto
+    let c = if vm.is_array(o) { vm.new_array(vm.objs[oi].elems.clone()) } else { vm.new_plain(proto) }
+    if vm.is_array(o) { vm.set_array_len_raw(c, vm.array_len(o)) }
+    vm.handles.push(.Obj(c))
+    for i in 0..vm.objs[oi].props.len() {
+        let p = vm.objs[oi].props[i]
+        if p.key == PropKey.Sym(vm.node.v8.sym_fields) || p.key == PropKey.Sym(vm.node.v8.sym_hash) { continue }
+        vm.push_prop(c, p)
+    }
+    // with its internal fields
+    let from = vm.v8_cell_of(o).to_u64()
+    let n = vm.node.v8.cells[from].fields
+    if n > 0 {
+        let to = vm.v8_give_fields(c, n).to_u64()
+        for i in 0..n.to_u64() { poke64(vm.node.v8.cells[to].at + CELL_FIELDS + i * 8, peek64(vm.node.v8.cells[from].at + CELL_FIELDS + i * 8)) }
+        let list = vm.own_data_at(o, .Sym(vm.node.v8.sym_fields))
+        if list is .Obj(l) {
+            let copy = vm.v8_data_new(VD_ARRAY, 0, 0, vm.objs[l.to_u64()].elems.clone())
+            vm.push_prop(c, Prop { key: .Sym(vm.node.v8.sym_fields), value: .Obj(copy), setter: NONE, flags: F_HIDDEN })
+        }
+    }
+    c
+}
+
+/// The realm an object was made in, as far as it can be told.
+priv fn Vm.v8_creation_realm(vm: Vm, o: u32) -> u32 {
+    if vm.is_callable(.Obj(o)) { return vm.function_realm(o) }
+    for r in 0..vm.realms.len() { if !vm.realms[r].free && vm.realm_global(r.to_u32()) == o { return r.to_u32() } }
+    if vm.peek_data(o, .Atom(A_CONSTRUCTOR)) is .Obj(c) { if vm.is_callable(.Obj(c)) { return vm.function_realm(c) } }
+    vm.realm
+}
+
+/// A property wherever it is on the chain but in interceptors: its descriptor and whose it is.
+priv fn Vm.v8_find_real(mut vm: Vm, o: u32, k: PropKey) -> (Option<Desc>, u32) needs { Io } fails { Throw } {
+    let cur = vm.v8_real(o)
+    loop {
+        let d = vm.get_own_property(cur, k)?
+        if d is .Some(_) { return (d, cur) }
+        let .Obj(p) = vm.get_proto(cur)? else { return (.None, NONE) }
+        cur = vm.v8_real(p)
+    }
+}
+
+priv fn Vm.v8_desc_value(mut vm: Vm, d: Desc, receiver: u32) -> Value needs { Io } fails { Throw } {
+    if !d.is_accessor() { return d.value }
+    if vm.is_callable(d.get) { vm.call(d.get, .Obj(receiver), [])? } else { .Undef }
+}
+
+// ---------------------------------------------------------------- functions
+
+/// A function that calls C++: `data` says what (VD_FUNCTION or a template).
+pub fn Vm.v8_new_function(mut vm: Vm, data: u32, constructs: bool, length: i32, name: Value) -> u32 {
+    let f = vm.alloc(Kind.Native { id: N_V8_CALL, realm: vm.realm, ctor: constructs, data: .Obj(data) }, vm.proto_of(I_FUNCTION_PROTO), CLASS_FUNCTION)
+    vm.push_prop(f, Prop { key: .Atom(A_LENGTH), value: .Num(length.to_f64()), setter: NONE, flags: F_CONFIGURABLE })
+    vm.push_prop(f, Prop { key: .Atom(A_NAME), value: name, setter: NONE, flags: F_CONFIGURABLE })
+    f
+}
+
+/// Function::New and the functions of accessors.
+pub fn Vm.v8_function_of(mut vm: Vm, callback: u64, data: Value, length: i32, constructs: bool) -> u32 {
+    let d = vm.v8_data_new(VD_FUNCTION, callback, 0, [data])
+    vm.handles.push(.Obj(d))
+    let f = vm.v8_new_function(d, constructs, length, .Str(A_EMPTY))
+    if constructs {
+        vm.handles.push(.Obj(f))
+        let p = vm.new_plain_proto()
+        vm.push_prop(p, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(f), setter: NONE, flags: F_HIDDEN })
+        vm.push_prop(f, Prop { key: .Atom(A_PROTOTYPE), value: .Obj(p), setter: NONE, flags: F_WRITABLE })
+        vm.handles.truncate(vm.handles.len() - 1)
+    }
+    vm.handles.truncate(vm.handles.len() - 1)
+    f
+}
+
+/// Script, line and column where a function starts, counted from 0; none for native ones.
+priv fn Vm.v8_function_place(mut vm: Vm, slot: u64) -> (u32, i32, i32) needs { Io } {
+    let o = vm.v8_object(slot)
+    if o != NONE {
+        if vm.objs[o.to_u64()].kind is .Closure { proto, .. } {
+            let script = vm.protos[proto.to_u64()].script
+            let (line, col) = vm.source_position(script, vm.params_start(proto.to_u64()))
+            return (script, (line - 1).to_i32(), (col - 1).to_i32())
+        }
+    }
+    (NONE, -1, -1)
+}
+
+priv fn Vm.v8_new_date(mut vm: Vm, t: f64) -> u64 needs { Io } {
+    let d = vm.alloc(Kind.Date(time_clip(t)), vm.proto_of(I_DATE_PROTO), CLASS_DATE)
+    vm.v8_local(.Obj(d))
+}
+
+priv fn Vm.v8_promise_result(vm: Vm, slot: u64) -> (u8, Value, bool) needs { Io } {
+    let o = vm.v8_object(slot)
+    if o != NONE { if vm.objs[o.to_u64()].kind is .Promise { state, result, handled } { return (state, result, handled) } }
+    (0, .Undef, false)
+}
+
+priv const REGEXP_FLAGS: [(u32, str); 9] = [(128, "d"), (1, "g"), (2, "i"), (4, "m"), (32, "s"), (16, "u"), (256, "v"), (8, "y"), (64, "l")]
+
+priv fn Vm.v8_new_collection(mut vm: Vm, is_set: bool) -> u32 {
+    let slot = vm.new_map_store()
+    vm.alloc(Kind.MapData { slot, is_set, weak: false }, vm.proto_of(if is_set { I_SET_PROTO } else { I_MAP_PROTO }), CLASS_OBJECT)
+}
+
+/// Object, Array, Map, Set, Function, Promise, Date, RegExp, Proxy, JSON.
+pub fn Vm.v8_objects(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails { Throw } {
+    match id {
+        V_OBJECT_NEW => { let o = vm.new_object(); vm.v8_local(.Obj(o)) },
+        // (isolate, prototype, names, values, count)
+        V_OBJECT_NEW_WITH => {
+            let o = vm.new_plain(vm.v8_value(a.at(1)))
+            vm.handles.push(.Obj(o))
+            for i in 0..a.at(4) {
+                let k = vm.to_property_key(vm.v8_value(peek64(a.at(2) + i * 8)))?
+                vm.put(o, k, vm.v8_value(peek64(a.at(3) + i * 8)), F_DEFAULT)
+            }
+            vm.v8_local(.Obj(o))
+        },
+        V_OBJECT_GET => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let v = vm.get(o, k)?
+            vm.v8_local(v)
+        },
+        V_OBJECT_GET_RECEIVER => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let v = vm.get_with(o, k, if a.at(3) == 0 { Value.Obj(o) } else { vm.v8_value(a.at(3)) })?
+            vm.v8_local(v)
+        },
+        V_OBJECT_GET_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); let v = vm.get(o, k)?; vm.v8_local(v) },
+        V_OBJECT_SET => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let _ = vm.set(o, k, vm.v8_value(a.at(3)))?
+            just_bool(true)
+        },
+        V_OBJECT_SET_RECEIVER => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let _ = vm.set_with(o, k, vm.v8_value(a.at(3)), if a.at(4) == 0 { Value.Obj(o) } else { vm.v8_value(a.at(4)) })?
+            just_bool(true)
+        },
+        V_OBJECT_SET_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); let _ = vm.set(o, k, vm.v8_value(a.at(3)))?; just_bool(true) },
+        V_OBJECT_CREATE_DATA_PROPERTY => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.to_property_key(vm.v8_value(a.at(2)))?; just_bool(vm.create_data_prop(o, k, vm.v8_value(a.at(3)))?) },
+        V_OBJECT_CREATE_DATA_PROPERTY_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); just_bool(vm.create_data_prop(o, k, vm.v8_value(a.at(3)))?) },
+        V_OBJECT_DEFINE_OWN_PROPERTY => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            just_bool(vm.define_own(o, k, data_desc(vm.v8_value(a.at(3)), v8_flags(a.uint32(4))))?)
+        },
+        V_OBJECT_DEFINE_PROPERTY => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            just_bool(vm.define_own(o, k, vm.v8_descriptor(a.at(3)))?)
+        },
+        V_OBJECT_HAS => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.to_property_key(vm.v8_value(a.at(2)))?; just_bool(vm.has_property(o, k)?) },
+        V_OBJECT_HAS_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); just_bool(vm.has_property(o, k)?) },
+        V_OBJECT_DELETE => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.to_property_key(vm.v8_value(a.at(2)))?; just_bool(vm.delete_prop(o, k)?) },
+        V_OBJECT_DELETE_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); just_bool(vm.delete_prop(o, k)?) },
+        V_OBJECT_HAS_OWN_PROPERTY => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.to_property_key(vm.v8_value(a.at(2)))?; just_bool(vm.has_own(o, k)?) },
+        V_OBJECT_HAS_OWN_PROPERTY_INDEX => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; let k = vm.v8_index(a.uint32(2)); just_bool(vm.has_own(o, k)?) },
+        V_OBJECT_HAS_REAL_NAMED_PROPERTY => { let o = vm.v8_real(vm.v8_this(a)?); let k = vm.to_property_key(vm.v8_value(a.at(2)))?; just_bool(vm.has_own(o, k)?) },
+        V_OBJECT_HAS_REAL_INDEXED_PROPERTY => { let o = vm.v8_real(vm.v8_this(a)?); let k = vm.v8_index(a.uint32(2)); just_bool(vm.has_own(o, k)?) },
+        V_OBJECT_HAS_REAL_NAMED_CALLBACK_PROPERTY => {
+            let o = vm.v8_real(vm.v8_this(a)?)
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let i = vm.find_prop(o, k)
+            just_bool(i != NONE && vm.objs[o.to_u64()].props[i.to_u64()].flags & F_ACCESSOR != 0)
+        },
+        V_OBJECT_GET_REAL_NAMED_PROPERTY | V_OBJECT_GET_REAL_NAMED_PROPERTY_IN_PROTOTYPE_CHAIN => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let start = o
+            if id != V_OBJECT_GET_REAL_NAMED_PROPERTY { let .Obj(p) = vm.get_proto(vm.v8_real(o))? else { return 0 }; start = p }
+            let (d, _) = vm.v8_find_real(start, k)?
+            let .Some(x) = d else { return 0 }
+            let v = vm.v8_desc_value(x, o)?
+            vm.v8_local(v)
+        },
+        V_OBJECT_GET_REAL_NAMED_PROPERTY_ATTRIBUTES | V_OBJECT_GET_REAL_NAMED_PROPERTY_ATTRIBUTES_IN_PROTOTYPE_CHAIN => {
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let start = o
+            if id != V_OBJECT_GET_REAL_NAMED_PROPERTY_ATTRIBUTES { let .Obj(p) = vm.get_proto(vm.v8_real(o))? else { return 0 }; start = p }
+            let (d, _) = vm.v8_find_real(start, k)?
+            let .Some(x) = d else { return 0 }
+            just_u32(v8_attributes(x))
+        },
+        V_OBJECT_GET_PROPERTY_ATTRIBUTES | V_OBJECT_GET_PROPERTY_ATTRIBUTES_OUT => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let cur = o
+            let found: u32 = 0
+            loop {
+                if vm.get_own_property(cur, k)? is .Some(d) { found = v8_attributes(d); break }
+                let .Obj(p) = vm.get_proto(cur)? else { break }
+                cur = p
+            }
+            if id == V_OBJECT_GET_PROPERTY_ATTRIBUTES { just_u32(found) } else { poke32(a.at(3), found); 1 }
+        },
+        V_OBJECT_GET_OWN_PROPERTY_DESCRIPTOR => {
+            vm.v8_in(a.at(1))
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            let d = vm.get_own_property(o, k)?
+            let .Some(x) = d else { return vm.v8_local(.Undef) }
+            let v = vm.from_property_descriptor(x)?
+            vm.v8_local(v)
+        },
+        V_OBJECT_GET_PROPERTY_NAMES => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; vm.v8_names(o, false, 18, false, 1)? },
+        V_OBJECT_GET_PROPERTY_NAMES_WITH => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; vm.v8_names(o, a.uint32(2) == 0, a.uint32(3), a.uint32(4) == 1, a.uint32(5))? },
+        V_OBJECT_GET_OWN_PROPERTY_NAMES => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; vm.v8_names(o, true, 18, false, 1)? },
+        V_OBJECT_GET_OWN_PROPERTY_NAMES_WITH => { vm.v8_in(a.at(1)); let o = vm.v8_this(a)?; vm.v8_names(o, true, a.uint32(2), false, a.uint32(3))? },
+        V_OBJECT_GET_PROTOTYPE_V2 => { let o = vm.v8_this(a)?; let p = vm.get_proto(o)?; vm.v8_local(p) },
+        V_OBJECT_SET_PROTOTYPE_V2 => { let o = vm.v8_this(a)?; just_bool(vm.set_proto(o, vm.v8_value(a.at(2)))?) },
+        V_OBJECT_GET_CONSTRUCTOR_NAME => {
+            let o = vm.v8_this(a)?
+            if vm.peek_data(o, .Atom(A_CONSTRUCTOR)) is .Obj(c) { if vm.own_data_at(c, .Atom(A_NAME)) is .Str(s) && vm.str_len(s) > 0 { return vm.v8_local(.Str(s)) } }
+            let s = vm.str_value("Object")
+            vm.v8_local(s)
+        },
+        V_OBJECT_OBJECT_PROTO_TO_STRING => { let v = vm.v8_method(I_OBJECT_PROTO, "toString", vm.v8_value(a.at(0)), [])?; vm.v8_local(v) },
+        V_OBJECT_SET_INTEGRITY_LEVEL => { let o = vm.v8_this(a)?; just_bool(vm.set_integrity(o, a.uint32(2) == 0)?) },
+        V_OBJECT_CLONE => { let o = vm.v8_clone(vm.v8_this(a)?); vm.v8_local(.Obj(o)) },
+        V_OBJECT_GET_CREATION_CONTEXT | V_OBJECT_GET_CREATION_CONTEXT_CHECKED => { let o = vm.v8_this(a)?; vm.v8_context_slot(vm.v8_creation_realm(o)) },
+        V_OBJECT_GET_ALIGNED_POINTER_FROM_EMBEDDER_DATA_IN_CREATION_CONTEXT | V_OBJECT_GET_ALIGNED_POINTER_FROM_EMBEDDER_DATA_IN_CREATION_CONTEXT_ISOLATE => {
+            let o = vm.v8_this(a)?
+            vm.v8_embedder_get(vm.v8_context_slot(vm.v8_creation_realm(o)), a.int32(if id == V_OBJECT_GET_ALIGNED_POINTER_FROM_EMBEDDER_DATA_IN_CREATION_CONTEXT { 1 } else { 2 }))
+        },
+        V_OBJECT_GET_IDENTITY_HASH => {
+            let o = vm.v8_this(a)?
+            let k = PropKey.Sym(vm.node.v8.sym_hash)
+            if vm.own_data_at(o, k) is .Num(n) { return n.to_u64() }
+            vm.node.v8.more.hashes += 1
+            let h = ((vm.node.v8.more.hashes.to_u64() * 2654435761) >> 3) & 0xFFFFF | 1
+            vm.push_prop(o, Prop { key: k, value: .Num(h.to_f64()), setter: NONE, flags: F_HIDDEN })
+            h
+        },
+        V_OBJECT_IS_CALLABLE => flag(vm.is_callable(vm.v8_value(a.at(0)))),
+        V_OBJECT_IS_CONSTRUCTOR => flag(vm.is_constructor(vm.v8_value(a.at(0)))),
+        V_OBJECT_IS_API_WRAPPER => { let o = vm.v8_this(a)?; flag(!(vm.own_data_at(o, .Sym(vm.node.v8.sym_template)) is .Undef)) },
+        V_OBJECT_IS_UNDETECTABLE | V_OBJECT_IS_CODE_LIKE => 0,
+        V_OBJECT_HAS_NAMED_LOOKUP_INTERCEPTOR | V_OBJECT_HAS_INDEXED_LOOKUP_INTERCEPTOR => { let o = vm.v8_this(a)?; flag(vm.v8_real(o) != o) },
+        V_OBJECT_CALL_AS_FUNCTION => { vm.v8_in(a.at(1)); let args = vm.v8_args(a.at(4), a.int32(3)); let v = vm.call(vm.v8_value(a.at(0)), vm.v8_value(a.at(2)), args)?; vm.v8_local(v) },
+        V_OBJECT_CALL_AS_CONSTRUCTOR => { vm.v8_in(a.at(1)); let f = vm.v8_value(a.at(0)); if !vm.is_constructor(f) { fail vm.throw_type("${vm.describe(f)} is not a constructor") }; let args = vm.v8_args(a.at(3), a.int32(2)); let v = vm.construct(f, args, f)?; vm.v8_local(v) },
+        // PreviewEntries(bool* is_key_value)
+        V_OBJECT_PREVIEW_ENTRIES => {
+            let o = vm.v8_this(a)?
+            let .MapData { is_set, .. } = vm.objs[o.to_u64()].kind else { return 0 }
+            poke8(a.at(1), if is_set { 0 } else { 1 })
+            vm.v8_entries(o, is_set)
+        },
+        V_OBJECT_SET_ACCESSOR_PROPERTY => {
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(1)))?
+            let d = Desc { get: vm.v8_value(a.at(2)), set: vm.v8_value(a.at(3)), has_get: true, has_set: true, enumerable: a.uint32(4) & 2 == 0, configurable: a.uint32(4) & 4 == 0, has_enumerable: true, has_configurable: true }
+            let _ = vm.define_own(o, k, d)?
+            0
+        },
+        // (context, name, getter, setter, data, attributes, …)
+        V_OBJECT_SET_NATIVE_DATA_PROPERTY => {
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            just_bool(vm.v8_native_property(o, k, a.at(3), a.at(4), vm.v8_value(a.at(5)), a.uint32(6), false))
+        },
+        V_OBJECT_SET_LAZY_DATA_PROPERTY => {
+            let o = vm.v8_this(a)?
+            let k = vm.to_property_key(vm.v8_value(a.at(2)))?
+            just_bool(vm.v8_native_property(o, k, a.at(3), 0, vm.v8_value(a.at(4)), a.uint32(5), true))
+        },
+        // ---- private properties
+        V_OBJECT_GET_PRIVATE => { let o = vm.v8_this(a)?; let v = vm.own_data_at(o, vm.to_property_key(vm.v8_value(a.at(2)))?); vm.v8_local(v) },
+        V_OBJECT_HAS_PRIVATE => { let o = vm.v8_this(a)?; just_bool(vm.find_prop(o, vm.to_property_key(vm.v8_value(a.at(2)))?) != NONE) },
+        V_OBJECT_SET_PRIVATE => { let o = vm.v8_this(a)?; let k = vm.to_property_key(vm.v8_value(a.at(2)))?; vm.v8_hidden_set(o, k, vm.v8_value(a.at(3))); just_bool(true) },
+        V_OBJECT_DELETE_PRIVATE => { let o = vm.v8_this(a)?; let i = vm.find_prop(o, vm.to_property_key(vm.v8_value(a.at(2)))?); if i != NONE { vm.remove_prop(o, i) }; just_bool(true) },
+        // ---- internal fields
+        V_OBJECT_INTERNAL_FIELD_COUNT => { let o = vm.v8_this(a)?; let c = vm.v8_cell_of(o); vm.node.v8.cells[c.to_u64()].fields.to_u64() },
+        V_OBJECT_SLOW_GET_INTERNAL_FIELD => { let i = a.int32(1); let at = vm.v8_field(a, i, "v8::Object::GetInternalField()"); vm.v8_slot(peek64(at + CELL_FIELDS + i.to_u64() * 8)) },
+        V_OBJECT_SET_INTERNAL_FIELD => { vm.v8_set_field(a); 0 },
+        V_OBJECT_SET_ALIGNED_POINTER_IN_INTERNAL_FIELD => { let i = a.int32(1); let at = vm.v8_field(a, i, "v8::Object::SetAlignedPointerInInternalField()"); poke64(at + CELL_FIELDS + i.to_u64() * 8, a.at(2)); 0 },
+        V_OBJECT_SLOW_GET_ALIGNED_POINTER_FROM_INTERNAL_FIELD => { let i = a.int32(1); let at = vm.v8_field(a, i, "v8::Object::GetAlignedPointerFromInternalField()"); peek64(at + CELL_FIELDS + i.to_u64() * 8) },
+        V_OBJECT_SLOW_GET_ALIGNED_POINTER_FROM_INTERNAL_FIELD_ISOLATE => { let i = a.int32(2); let at = vm.v8_field(a, i, "v8::Object::GetAlignedPointerFromInternalField()"); peek64(at + CELL_FIELDS + i.to_u64() * 8) },
+        // ---- functions
+        V_FUNCTION_NEW => {
+            vm.v8_in(a.at(0))
+            let f = vm.v8_function_of(a.at(1), vm.v8_value(a.at(2)), a.int32(3), a.uint32(4) == 1)
+            vm.v8_local(.Obj(f))
+        },
+        // nothing runs any more when the cleanup hooks do
+        V_FUNCTION_CALL => { if vm.node.napi.ending { return 0 }; vm.v8_in(a.at(1)); let args = vm.v8_args(a.at(4), a.int32(3)); let v = vm.call(vm.v8_value(a.at(0)), vm.v8_value(a.at(2)), args)?; vm.v8_local(v) },
+        V_FUNCTION_CALL_ISOLATE => { if vm.node.napi.ending { return 0 }; vm.v8_in(a.at(2)); let args = vm.v8_args(a.at(5), a.int32(4)); let v = vm.call(vm.v8_value(a.at(0)), vm.v8_value(a.at(3)), args)?; vm.v8_local(v) },
+        V_FUNCTION_NEW_INSTANCE | V_FUNCTION_NEW_INSTANCE_WITH_SIDE_EFFECT_TYPE => { if vm.node.napi.ending { return 0 }; vm.v8_in(a.at(1)); let f = vm.v8_value(a.at(0)); if !vm.is_constructor(f) { fail vm.throw_type("${vm.describe(f)} is not a constructor") }; let args = vm.v8_args(a.at(3), a.int32(2)); let v = vm.construct(f, args, f)?; vm.v8_local(v) },
+        V_FUNCTION_SET_NAME => { let o = vm.v8_this(a)?; vm.put(o, .Atom(A_NAME), vm.v8_value(a.at(1)), F_CONFIGURABLE); 0 },
+        V_FUNCTION_GET_NAME | V_FUNCTION_GET_DEBUG_NAME => { let o = vm.v8_this(a)?; let n = vm.own_data_at(o, .Atom(A_NAME)); vm.v8_local(if n is .Str(_) { n } else { .Str(A_EMPTY) }) },
+        V_FUNCTION_GET_INFERRED_NAME => vm.v8_local(.Str(A_EMPTY)),
+        V_FUNCTION_GET_BOUND_FUNCTION => { let o = vm.v8_this(a)?; if vm.objs[o.to_u64()].kind is .Bound { target, .. } { vm.v8_local(.Obj(target)) } else { vm.v8_local(.Undef) } },
+        V_FUNCTION_GET_SCRIPT_LINE_NUMBER => { let (_, line, _) = vm.v8_function_place(a.at(0)); line.cast_unsigned().to_u64() },
+        V_FUNCTION_GET_SCRIPT_COLUMN_NUMBER => { let (_, _, column) = vm.v8_function_place(a.at(0)); column.cast_unsigned().to_u64() },
+        V_FUNCTION_SCRIPT_ID => { let (script, _, _) = vm.v8_function_place(a.at(0)); script.to_u64() },
+        V_FUNCTION_GET_SCRIPT_ORIGIN => {
+            // a ScriptOrigin, by the address of the first argument
+            let (script, line, column) = vm.v8_function_place(a.at(1))
+            let to = a.at(0)
+            for i in 0..5u64 { poke64(to + i * 8, 0) }
+            if script != NONE { let name = vm.scripts[script.to_u64()].name.clone(); let n = if name == "" { Value.Undef } else { vm.str_value(name) }; poke64(to, vm.v8_local(n)); poke32(to + 8, line.cast_unsigned()); poke32(to + 12, column.cast_unsigned()) }
+            to
+        },
+        V_FUNCTION_FUNCTION_PROTO_TO_STRING => { let v = vm.v8_method(I_FUNCTION_PROTO, "toString", vm.v8_value(a.at(0)), [])?; vm.v8_local(v) },
+        V_FUNCTION_EXPERIMENTAL_IS_NOP_FUNCTION => 0,
+        // ---- arrays
+        V_ARRAY_NEW => { let o = vm.new_array([]); let n = a.int32(1); if n > 0 { vm.set_array_len_raw(o, n.to_u32()) }; vm.v8_local(.Obj(o)) },
+        V_ARRAY_NEW_WITH => { let v = vm.v8_args(a.at(1), a.at(2).to_i32()); let o = vm.new_array(move v); vm.v8_local(.Obj(o)) },
+        // (context, length, std::function<MaybeLocal<Value>()>)
+        V_ARRAY_NEW_FROM => {
+            let o = vm.new_array([])
+            vm.handles.push(.Obj(o))
+            for _ in 0..a.at(1) {
+                let level = vm.v8_level_open()
+                let r = vm.v8_talk(peek64(a.at(2) + 24), a.at(2), 0, 0, 0)
+                let v = vm.v8_value(r)
+                if r != 0 { vm.handles.push(v) }
+                let e = vm.v8_level_close(level)
+                if !(e is .Empty) { fail vm.throw_value(e) }
+                if r == 0 { return 0 }
+                vm.array_push(o, v)
+                vm.handles.truncate(vm.handles.len() - 1)
+            }
+            vm.v8_local(.Obj(o))
+        },
+        V_ARRAY_LENGTH => { let o = vm.v8_object(a.at(0)); if o != NONE && vm.is_array(o) { vm.array_len(o).to_u64() } else { 0 } },
+        // Iterate(context, callback, data): callback(index, element, data) says 0 exception, 1 break, 2 go on
+        V_ARRAY_ITERATE => {
+            let o = vm.v8_this(a)?
+            let i: u32 = 0
+            while i < vm.array_len(o) {
+                let v = vm.get(o, .Idx(i))?
+                vm.handles.push(v)
+                let level = vm.v8_level_open()
+                let r = vm.v8_talk(a.at(2), i.to_u64(), vm.v8_local(v), a.at(3), 0) & 0xFFFFFFFF
+                let e = vm.v8_level_close(level)
+                vm.handles.truncate(vm.handles.len() - 1)
+                if !(e is .Empty) { fail vm.throw_value(e) }
+                if r == 0 { return 0 }
+                if r == 1 { break }
+                i += 1
+            }
+            1
+        },
+        V_PRIMITIVE_ARRAY_NEW => { let o = vm.v8_data_new(VD_ARRAY, 0, 0, Vec.filled(std.num.max(a.int32(1), 0).to_u64(), Value.Undef)); vm.v8_local(.Obj(o)) },
+        V_PRIMITIVE_ARRAY_LENGTH | V_FIXED_ARRAY_LENGTH => { let o = vm.v8_this(a)?; vm.objs[o.to_u64()].elems.len() },
+        V_PRIMITIVE_ARRAY_SET => { let o = vm.v8_this(a)?; vm.objs[o.to_u64()].elems[a.uint32(2).to_u64()] = vm.v8_value(a.at(3)); 0 },
+        V_PRIMITIVE_ARRAY_GET => { let o = vm.v8_this(a)?; let v = vm.v8_elem(o, a.uint32(2).to_u64()); vm.v8_local(v) },
+        V_FIXED_ARRAY_GET => { let o = vm.v8_this(a)?; let v = vm.v8_elem(o, a.uint32(1).to_u64()); vm.v8_local(v) },
+        // ---- collections
+        V_MAP_NEW | V_SET_NEW => { let o = vm.v8_new_collection(id == V_SET_NEW); vm.v8_local(.Obj(o)) },
+        V_MAP_SIZE | V_SET_SIZE => { let o = vm.v8_this(a)?; vm.coll_live(o) },
+        V_MAP_CLEAR | V_SET_CLEAR => { let o = vm.v8_this(a)?; vm.coll_clear(o); 0 },
+        V_MAP_HAS | V_SET_HAS => { let o = vm.v8_this(a)?; just_bool(vm.coll_find(o, vm.v8_value(a.at(2))) != NOT_FOUND) },
+        V_MAP_DELETE | V_SET_DELETE => { let o = vm.v8_this(a)?; just_bool(vm.coll_delete(o, vm.v8_value(a.at(2)))) },
+        V_MAP_GET => { let o = vm.v8_this(a)?; let e = vm.coll_find(o, vm.v8_value(a.at(2))); let v = if e == NOT_FOUND { Value.Undef } else { vm.coll_val(o, e) }; vm.v8_local(v) },
+        V_MAP_SET => { let o = vm.v8_this(a)?; vm.coll_put(o, vm.v8_value(a.at(2)), vm.v8_value(a.at(3))); a.at(0) },
+        V_SET_ADD => { let o = vm.v8_this(a)?; let v = vm.v8_value(a.at(2)); vm.coll_put(o, v, v); a.at(0) },
+        V_MAP_AS_ARRAY | V_SET_AS_ARRAY => { let o = vm.v8_this(a)?; vm.v8_entries(o, id == V_SET_AS_ARRAY) },
+        // ---- promises: the resolver is the promise
+        V_PROMISE_RESOLVER_NEW => { vm.v8_in(a.at(0)); let p = vm.new_hooked_promise(.Undef); vm.v8_local(.Obj(p)) },
+        V_PROMISE_RESOLVER_GET_PROMISE => a.at(0),
+        V_PROMISE_RESOLVER_RESOLVE | V_PROMISE_RESOLVER_REJECT => {
+            vm.v8_in(a.at(1))
+            let (state, _, _) = vm.v8_promise_result(a.at(0))
+            if state != 0 { return just_bool(true) }
+            let p = vm.v8_object(a.at(0))
+            if id == V_PROMISE_RESOLVER_RESOLVE { vm.resolve_promise(p, vm.v8_value(a.at(2))) } else { vm.reject_promise(p, vm.v8_value(a.at(2))) }
+            just_bool(true)
+        },
+        V_PROMISE_THEN => { vm.v8_in(a.at(1)); let v = vm.v8_method(I_PROMISE_PROTO, "then", vm.v8_value(a.at(0)), [vm.v8_value(a.at(2))])?; vm.v8_local(v) },
+        V_PROMISE_THEN_BOTH => { vm.v8_in(a.at(1)); let v = vm.v8_method(I_PROMISE_PROTO, "then", vm.v8_value(a.at(0)), [vm.v8_value(a.at(2)), vm.v8_value(a.at(3))])?; vm.v8_local(v) },
+        V_PROMISE_CATCH => { vm.v8_in(a.at(1)); let v = vm.v8_method(I_PROMISE_PROTO, "then", vm.v8_value(a.at(0)), [.Undef, vm.v8_value(a.at(2))])?; vm.v8_local(v) },
+        V_PROMISE_STATE => { let (s, _, _) = vm.v8_promise_result(a.at(0)); s.to_u64() },
+        V_PROMISE_RESULT => { let (_, v, _) = vm.v8_promise_result(a.at(0)); vm.v8_local(v) },
+        V_PROMISE_HAS_HANDLER => { let (_, _, h) = vm.v8_promise_result(a.at(0)); flag(h) },
+        V_PROMISE_MARK_AS_HANDLED | V_PROMISE_MARK_AS_SILENT => {
+            let (state, result, _) = vm.v8_promise_result(a.at(0))
+            let p = vm.v8_object(a.at(0))
+            if p != NONE { vm.objs[p.to_u64()].kind = Kind.Promise { state, result, handled: true } }
+            0
+        },
+        // ---- dates, regular expressions, proxies, JSON
+        V_DATE_NEW => vm.v8_new_date(a.double()),
+        V_DATE_VALUE_OF => { let o = vm.v8_object(a.at(0)); let n = std.f64.NAN; if o != NONE { if vm.objs[o.to_u64()].kind is .Date(t) { n = t } }; a.give_double(n); 0 },
+        V_DATE_PARSE => { let v = vm.v8_static("Date", "parse", [vm.v8_value(a.at(1))])?; if v is .Num(t) { vm.v8_new_date(t) } else { 0 } },
+        V_DATE_TO_ISO_STRING | V_DATE_TO_UTC_STRING => { let v = vm.v8_method(I_DATE_PROTO, if id == V_DATE_TO_ISO_STRING { "toISOString" } else { "toUTCString" }, vm.v8_value(a.at(0)), [])?; vm.v8_local(v) },
+        V_REG_EXP_NEW | V_REG_EXP_NEW_WITH_BACKTRACK_LIMIT => {
+            vm.v8_in(a.at(0))
+            let text = ""
+            for (bit, c) in REGEXP_FLAGS { if a.uint32(2) & bit != 0 { text = "$text$c" } }
+            let flags = vm.str_value(text)
+            let v = vm.regexp_create(vm.v8_value(a.at(1)), flags)?
+            vm.v8_local(v)
+        },
+        V_REG_EXP_GET_SOURCE => { let o = vm.v8_this(a)?; let k = PropKey.Atom(A_SOURCE); let v = vm.get(o, k)?; vm.v8_local(v) },
+        V_REG_EXP_GET_FLAGS => {
+            let o = vm.v8_this(a)?
+            let .Str(s) = vm.get(o, .Atom(A_FLAGS))? else { return 0 }
+            let text = vm.str_to_utf8(s)
+            let bits: u32 = 0
+            for (bit, c) in REGEXP_FLAGS { if text.contains(c) { bits |= bit } }
+            bits.to_u64()
+        },
+        V_REG_EXP_EXEC => { vm.v8_in(a.at(1)); let v = vm.v8_method(I_REGEXP_PROTO, "exec", vm.v8_value(a.at(0)), [vm.v8_value(a.at(2))])?; vm.v8_local(v) },
+        V_PROXY_NEW => { vm.v8_in(a.at(0)); let o = vm.proxy_create(vm.v8_value(a.at(1)), vm.v8_value(a.at(2)))?; vm.v8_local(.Obj(o)) },
+        V_PROXY_GET_TARGET | V_PROXY_GET_HANDLER | V_PROXY_IS_REVOKED | V_PROXY_REVOKE => {
+            let o = vm.v8_this(a)?
+            let .Proxy { target, handler, callable, ctor } = vm.objs[o.to_u64()].kind else { return 0 }
+            match id {
+                V_PROXY_GET_TARGET => vm.v8_local(target),
+                V_PROXY_GET_HANDLER => vm.v8_local(handler),
+                V_PROXY_IS_REVOKED => flag(!(handler is .Obj(_))),
+                _ => { vm.objs[o.to_u64()].kind = Kind.Proxy { target: .Null, handler: .Null, callable, ctor }; 0 },
+            }
+        },
+        V_JSON_PARSE => { vm.v8_in(a.at(0)); let v = vm.v8_static("JSON", "parse", [vm.v8_value(a.at(1))])?; vm.v8_local(v) },
+        // (context, value, gap): undefined becomes a string, as with String()
+        V_JSON_STRINGIFY => {
+            vm.v8_in(a.at(0))
+            let v = vm.v8_static("JSON", "stringify", [vm.v8_value(a.at(1)), .Undef, if a.at(2) == 0 { Value.Undef } else { vm.v8_value(a.at(2)) }])?
+            let s = vm.to_string_value(v)?
+            vm.v8_local(s)
+        },
+        // ---- PropertyDescriptor
+        V_PROPERTY_DESCRIPTOR_MAKE | V_PROPERTY_DESCRIPTOR_MAKE_VALUE | V_PROPERTY_DESCRIPTOR_MAKE_WRITABLE | V_PROPERTY_DESCRIPTOR_MAKE_GET_SET => {
+            let b = Native.calloc(1, 32)
+            poke64(a.at(0), b)
+            match id {
+                V_PROPERTY_DESCRIPTOR_MAKE => {},
+                V_PROPERTY_DESCRIPTOR_MAKE_GET_SET => { poke64(b + 8, a.at(1)); poke64(b + 16, a.at(2)) },
+                _ => { poke64(b, a.at(1)); if id == V_PROPERTY_DESCRIPTOR_MAKE_WRITABLE { poke32(b + 24, if a.at(2) & 0xFF != 0 { 48 } else { 32 }) } },
+            }
+            0
+        },
+        V_PROPERTY_DESCRIPTOR_END => { Native.free(peek64(a.at(0))); 0 },
+        V_PROPERTY_DESCRIPTOR_VALUE => peek64(peek64(a.at(0))),
+        V_PROPERTY_DESCRIPTOR_GET => peek64(peek64(a.at(0)) + 8),
+        V_PROPERTY_DESCRIPTOR_SET => peek64(peek64(a.at(0)) + 16),
+        V_PROPERTY_DESCRIPTOR_HAS_VALUE => flag(peek64(peek64(a.at(0))) != 0),
+        V_PROPERTY_DESCRIPTOR_HAS_GET => flag(peek64(peek64(a.at(0)) + 8) != 0),
+        V_PROPERTY_DESCRIPTOR_HAS_SET => flag(peek64(peek64(a.at(0)) + 16) != 0),
+        V_PROPERTY_DESCRIPTOR_ENUMERABLE => flag(peek32(peek64(a.at(0)) + 24) & 1 != 0),
+        V_PROPERTY_DESCRIPTOR_HAS_ENUMERABLE => flag(peek32(peek64(a.at(0)) + 24) & 2 != 0),
+        V_PROPERTY_DESCRIPTOR_CONFIGURABLE => flag(peek32(peek64(a.at(0)) + 24) & 4 != 0),
+        V_PROPERTY_DESCRIPTOR_HAS_CONFIGURABLE => flag(peek32(peek64(a.at(0)) + 24) & 8 != 0),
+        V_PROPERTY_DESCRIPTOR_WRITABLE => flag(peek32(peek64(a.at(0)) + 24) & 16 != 0),
+        V_PROPERTY_DESCRIPTOR_HAS_WRITABLE => flag(peek32(peek64(a.at(0)) + 24) & 32 != 0),
+        V_PROPERTY_DESCRIPTOR_SET_ENUMERABLE => { let f = peek64(a.at(0)) + 24; poke32(f, peek32(f) & ~3 | (if a.at(1) & 0xFF != 0 { 3 } else { 2 })); 0 },
+        V_PROPERTY_DESCRIPTOR_SET_CONFIGURABLE => { let f = peek64(a.at(0)) + 24; poke32(f, peek32(f) & ~12 | (if a.at(1) & 0xFF != 0 { 12 } else { 8 })); 0 },
+        _ => 0,
+    }
+}
+
+/// The entries of a collection in one array: keys and values in turn for a Map.
+priv fn Vm.v8_entries(mut vm: Vm, o: u32, is_set: bool) -> u64 needs { Io } {
+    let out: Vec<Value> = []
+    for e in 0..vm.coll_len(o) {
+        let k = vm.coll_key(o, e)
+        if k is .Empty { continue }
+        out.push(k)
+        if !is_set { out.push(vm.coll_val(o, e)) }
+    }
+    let r = vm.new_array(move out)
+    vm.v8_local(.Obj(r))
+}

@@ -9,5 +9,5 @@ git clone -q --depth 1 --filter=blob:none --sparse --branch "$tag" https://githu
 git -C node sparse-checkout set --no-cone '/*' '!/*/' '/test/' '/benchmark/' '/doc/api/' '/doc/changelogs/' '/doc/node.1' \
   '/doc/contributing/internal-api.md' '/tools/pseudo-tty.py' '/tools/test.py' '/tools/utils.py' '/tools/icu/' \
   '/deps/acorn/' '/deps/corepack/' '/deps/npm/package.json' '/deps/uv/include/' '/deps/v8/include/' \
-  '/src/node.h' '/src/node_version.h' '/src/node_options.cc' '/src/node_api*' '/src/js_native_api*'
+  '/src/node.h' '/src/node_buffer.h' '/src/node_object_wrap.h' '/src/node_version.h' '/deps/zlib/zlib.h' '/deps/zlib/zconf.h' '/deps/zlib/chromeconf.h' '/src/node_options.cc' '/src/node_api*' '/src/js_native_api*'
 echo "fetched Node $tag tests"
