@@ -44,7 +44,10 @@ priv fn own_pages(cap: u64, len: u64) -> (Vec<u8>, u64, u64) needs { Libc } {
         }
         held.push(v)
     }
-    let _ = Libc.mallopt(-3, 131072)
+    // From now on malloc leaves its limits alone, so they get values like those it finds itself: blocks up to 4 MB come from the heap, which keeps 8 MB
+    // that are free. Otherwise each larger buffer would be mapped, cleared and unmapped again.
+    let _ = Libc.mallopt(-3, 4194304)
+    let _ = Libc.mallopt(-1, 8388608)
     let _ = try Libc.close(probe)
     (out, base, total)
 }
@@ -133,6 +136,8 @@ priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, 
     // the new block must have the same shape as the one the memory came from
     if size != total || Libc.mmap_at(base, total, 3, 0x11, fd, 0) != base { fail vm.throw_range("Array buffer allocation failed") }
     let slot = vm.buf_new(move bytes)
+    // each keeps a descriptor until it is collected, of which there are few
+    vm.allocs += 1000
     let lock = lock_place(base, cap)
     vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock })
     let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
@@ -346,18 +351,28 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
             vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
         },
-        // sealBytes(view): a descriptor of new memory that holds the bytes
+        // sealBytes(view, fd): a descriptor of memory that holds the bytes, or a negated errno. With `fd`, one that sealBytes() gave before,
+        // that memory is used again: -11 when the last contents were not read yet. In front are 16 bytes: 1 until they are read, and the length.
         189 => {
             let .Some((slot, off, len)) = vm.view_span(a0) else { return vm.num(-22) }
-            let fd = new_memory().to_i64()
+            let old = if a1 is .Undef { -1i64 } else { vm.int_arg(base, argc, 1) }
+            let fd = old
+            let head: Vec<u8> = Vec.filled(16, 0u8)
+            if old < 0 { fd = new_memory().to_i64() } else if sys_read(old.to_i32(), mut head, 0) != 16 || head[0] != 0 { return vm.num(-11) }
             if fd < 0 { return vm.num(fd) }
+            head[0] = 1
+            for i in 0..8 { head[8 + i] = ((len >> (i * 8).to_u32()) & 0xFF).to_u8() }
+            let r = sys_write(fd.to_i32(), head.view_of(), 0)
             let at: u64 = 0
-            while at < len {
-                let n = sys_write(fd.to_i32(), vm.bufs.data[slot.to_u64()].view_of()[off + at..off + len], at.to_i64())
-                if n <= 0 { let _ = try Libc.close(fd.to_i32()); return vm.num(n) }
-                at += n.to_u64()
+            while r == 16 && at < len {
+                r = sys_write(fd.to_i32(), vm.bufs.data[slot.to_u64()].view_of()[off + at..off + len], (16 + at).to_i64())
+                if r <= 0 { break }
+                at += r.to_u64()
+                r = 16
             }
-            vm.num(fd)
+            if at == len { return vm.num(fd) }
+            if old < 0 { let _ = try Libc.close(fd.to_i32()) }
+            vm.num(if r < 0 { r } else { -28 })
         },
         // dieWithParent(): prctl(PR_SET_PDEATHSIG, SIGKILL)
         190 => { let _ = try Libc.futex(157, 1, 9, 0, 0, 0, 0); .Undef },

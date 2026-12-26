@@ -144,10 +144,15 @@ async function round(r) {
     assert.deepStrictEqual(receiveMessageOnPort(port2).message, v);
   }
   port1.close();
+  // the descriptors of shared memory are closed after its collection
+  require('v8').setFlagsFromString('--expose-gc');
+  const gc = require('vm').runInNewContext('gc');
+  const settled = async () => { for (let i = 0; i < 3; i++) { gc(); await nap(20); structuredClone(new SharedArrayBuffer(8)); } return open(); };
   const open = () => (fs.existsSync('/proc/self/fd') ? fs.readdirSync('/proc/self/fd').length : 0);
   await round(0);
-  const before = open();
+  const before = await settled();
   for (let r = 1; r < rounds; r++) await round(r);
-  assert.ok(open() <= before + 2, `${open() - before} descriptors more than before`);
+  const after = await settled();
+  assert.ok(after <= before + 2, `${after - before} descriptors more than before`);
   console.log('ok');
 })().catch((e) => { console.error(`seed ${seed}`); throw e; });
