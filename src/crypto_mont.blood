@@ -1,0 +1,195 @@
+/// Multiplication modulo long odd numbers (Montgomery's), as machine code written at run time, for RSA and the curves.
+///
+/// The code does what `mont_mul` and `Fp.mul` do, in the same steps for all numbers of a length, and like them it has no
+/// branch and no address that depends on what it multiplies. These remain for other lengths, for processors without
+/// the instructions (mulx, adcx and adox) and for `--jitless`.
+namespace bode
+
+/// The lengths in words that there is code for: P-256, P-384, 512 bits, P-521, and RSA from 1024 to 4096 bits by halves and whole.
+priv const MONT_WORDS: [u64; 10] = [4, 6, 8, 9, 12, 16, 24, 32, 48, 64]
+@derive(Copy)
+pub struct MontKit { tried: bool = false, at: [u64; 10] = [0; 10] }
+
+/// The code for numbers of `l` words, or zero.
+pub fn MontKit.code(k: MontKit, l: u64) -> u64 {
+    for i in 0..10 { if MONT_WORDS[i] == l { return k.at[i] } }
+    0
+}
+
+/// What the code gets, as addresses but for the last.
+priv const M_OUT: i32 = 0
+priv const M_A: i32 = 8
+priv const M_B: i32 = 16
+priv const M_N: i32 = 24
+priv const M_N0: i32 = 32
+
+priv fn mont_enter(mut a: Asm) {
+    for r in [RBX, RBP, R12, R13, R14, R15, RDI] { a.push(r) }
+    a.load64(RSI, mem(RDI, M_A))
+    a.load64(RCX, mem(RDI, M_B))
+    a.load64(R8, mem(RDI, M_N))
+    a.load64(R9, mem(RDI, M_N0))
+}
+priv fn mont_leave(mut a: Asm) {
+    for r in [RDI, R15, R14, R13, R12, RBP, RBX] { a.pop(r) }
+    a.ret()
+}
+
+/// For up to six words: the sum stays in registers.
+priv fn mont_short(mut a: Asm, n: u64) {
+    mont_enter(mut a)
+    // the words of the sum from the lowest on, two more than the numbers have
+    let t: [u8; 8] = [R10, R11, R12, R13, R14, R15, RDI, RBP]
+    for i in 0..n + 2 { a.imm(t[i], 0) }
+    for i in 0..n {
+        for part in 0..2u8 {
+            // first a times a word of b, then the multiple of the modulus that clears the lowest word
+            if part == 0 { a.load64(RDX, mem(RCX, i.to_i32() * 8)) } else { a.mov(RDX, t[0]); a.imul(RDX, R9) }
+            // (clears both carries)
+            a.xor32(RAX, RAX)
+            for j in 0..n {
+                a.mulx(RBX, RAX, if part == 0 { RSI } else { R8 }, j.to_i32() * 8)
+                a.add_carry(t[j], RAX, false)
+                a.add_carry(t[j + 1], RBX, true)
+            }
+            a.imm(RAX, 0)
+            a.add_carry(t[n], RAX, false)
+            a.add_carry(t[n + 1], RAX, true)
+            a.add_carry(t[n + 1], RAX, false)
+        }
+        let low = t[0]
+        for j in 0..n + 1 { t[j] = t[j + 1] }
+        t[n + 1] = low
+    }
+    // less the modulus, unless that is below zero
+    a.load64(RBX, mem(RSP, 0))
+    a.load64(RBX, mem(RBX, M_OUT))
+    a.xor32(RAX, RAX)
+    for j in 0..n {
+        a.mov(RAX, t[j])
+        a.sub_borrow_m(RAX, mem(R8, j.to_i32() * 8))
+        a.store64(mem(RBX, j.to_i32() * 8), RAX)
+    }
+    a.imm(RAX, 0)
+    a.sub_borrow(t[n], RAX)
+    for j in 0..n {
+        a.load64(RAX, mem(RBX, j.to_i32() * 8))
+        a.cmov(CC_B, RAX, t[j])
+        a.store64(mem(RBX, j.to_i32() * 8), RAX)
+    }
+    mont_leave(mut a)
+}
+
+/// For more: the sum is on the stack, twice as long, and what counts of it moves up by a word in each round.
+priv fn mont_long(mut a: Asm, n: u64) {
+    mont_enter(mut a)
+    let room = ((2 * n + 2) * 8).to_i32()
+    a.sub_i(RSP, room)
+    a.imm(RAX, 0)
+    for j in 0..2 * n + 2 { a.store64(mem(RSP, j.to_i32() * 8), RAX) }
+    a.mov(R10, RSP)
+    a.imm(R11, n.cast_signed())
+    let again = a.label()
+    a.bind(again)
+    for part in 0..2u8 {
+        a.load64(RBP, mem(R10, 0))
+        if part == 0 { a.load64(RDX, mem(RCX, 0)) } else { a.mov(RDX, RBP); a.imul(RDX, R9) }
+        a.xor32(RAX, RAX)
+        // rbp: the word that both products go to
+        for j in 0..n {
+            a.mulx(RBX, RAX, if part == 0 { RSI } else { R8 }, j.to_i32() * 8)
+            a.add_carry(RBP, RAX, false)
+            a.store64(mem(R10, j.to_i32() * 8), RBP)
+            a.load64(RBP, mem(R10, j.to_i32() * 8 + 8))
+            a.add_carry(RBP, RBX, true)
+        }
+        a.imm(RAX, 0)
+        a.add_carry(RBP, RAX, false)
+        a.store64(mem(R10, n.to_i32() * 8), RBP)
+        a.load64(RBP, mem(R10, n.to_i32() * 8 + 8))
+        a.add_carry(RBP, RAX, true)
+        a.add_carry(RBP, RAX, false)
+        a.store64(mem(R10, n.to_i32() * 8 + 8), RBP)
+    }
+    a.add_i(R10, 8)
+    a.add_i(RCX, 8)
+    a.sub_i(R11, 1)
+    a.jcc(CC_NE, again)
+    a.load64(RBX, mem(RSP, room))
+    a.load64(RBX, mem(RBX, M_OUT))
+    a.xor32(RAX, RAX)
+    for j in 0..n {
+        a.load64(RAX, mem(R10, j.to_i32() * 8))
+        a.sub_borrow_m(RAX, mem(R8, j.to_i32() * 8))
+        a.store64(mem(RBX, j.to_i32() * 8), RAX)
+    }
+    a.load64(RBP, mem(R10, n.to_i32() * 8))
+    a.imm(RAX, 0)
+    a.sub_borrow(RBP, RAX)
+    // all ones for the sum, zero for the difference
+    a.sub_borrow(RBP, RBP)
+    for j in 0..n {
+        a.load64(RAX, mem(RBX, j.to_i32() * 8))
+        a.load64(RDX, mem(R10, j.to_i32() * 8))
+        a.xor64(RDX, RAX)
+        a.and64(RDX, RBP)
+        a.xor64(RAX, RDX)
+        a.store64(mem(RBX, j.to_i32() * 8), RAX)
+    }
+    // nothing of the sum stays behind
+    a.imm(RAX, 0)
+    for j in 0..2 * n + 2 { a.store64(mem(RSP, j.to_i32() * 8), RAX) }
+    a.add_i(RSP, room)
+    mont_leave(mut a)
+}
+
+/// out = a * b / 2^(64 len) mod n, by `code`. `out` may not be one of the others.
+@inline
+pub fn mont_run(code: u64, n: [u64], n0: u64, a: [u64], b: [u64], mut out: [u64]) needs { Native } requires a.len >= n.len && b.len >= n.len && out.len >= n.len {
+    let w: [u64; 5] = [Native.words_at(mut out, 0, 0), Native.words_of(a, 0, 0, 0), Native.words_of(b, 0, 0, 0), Native.words_of(n, 0, 0, 0), n0]
+    let _ = Native.call2(code, Native.words_at(mut w, 0, 0), 0)
+}
+
+/// Makes the code, once, if the processor has the instructions and machine code is allowed.
+pub fn Vm.mont_kit(mut vm: Vm) -> MontKit needs { Io } {
+    if vm.node.mont.tried { return vm.node.mont }
+    vm.node.mont.tried = true
+    if !vm.jit.on { return vm.node.mont }
+    if !vm.jit.ready { vm.jit_setup(); if !vm.jit.on { return vm.node.mont } }
+    let size: u64 = 131072
+    let base = Libc.mmap_at(0, size, 3, 0x22, -1, 0)
+    if base == 0xFFFFFFFFFFFFFFFF { return vm.node.mont }
+    let kit = MontKit { tried: true }
+    // mulx (bmi2), adcx and adox (adx); the features of leaf 7 exist where leaf 0 says so
+    let wanted: u64 = (1 << 8) | (1 << 19)
+    if vm.cpu_features(base, 0, false) >= 7 && vm.cpu_features(base, 7, true) & wanted == wanted {
+        let a = Asm.at(base)
+        for i in 0..10 {
+            while a.code.len() % 16 != 0 { a.data(0xCC) }
+            kit.at[i] = a.here()
+            if MONT_WORDS[i] <= 6 { mont_short(mut a, MONT_WORDS[i]) } else { mont_long(mut a, MONT_WORDS[i]) }
+        }
+        if a.finish() && a.code.len() <= size && Native.mprotect(base, size, 3) == 0 {
+            let _ = Native.copy_in(base, a.code.view_of(), a.code.len())
+            if Native.mprotect(base, size, 5) == 0 { vm.node.mont = kit }
+        }
+    }
+    vm.node.mont
+}
+
+/// What the processor says of itself in `leaf`: rbx or rax. The code for the question is written to `at`, where there is room for it.
+pub fn Vm.cpu_features(mut vm: Vm, at: u64, leaf: i64, rbx: bool) -> u64 needs { Io } {
+    let q = Asm.at(at)
+    q.push(RBX)
+    q.imm(RAX, leaf)
+    q.imm(RCX, 0)
+    q.data(0x0F)
+    q.data(0xA2)
+    if rbx { q.mov32(RAX, RBX) } else { q.mov32(RAX, RAX) }
+    q.pop(RBX)
+    q.ret()
+    if Native.mprotect(at, 4096, 3) != 0 { return 0 }
+    let _ = Native.copy_in(at, q.code.view_of(), q.code.len())
+    if Native.mprotect(at, 4096, 5) != 0 { return 0 }
+    Native.call0(at)
+}
