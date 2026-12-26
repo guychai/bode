@@ -1030,6 +1030,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_mark` | The collector's marking and sweeping |
+| `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -1096,6 +1097,16 @@ Rules for changes elsewhere:
 - `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
 - A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
   before it uses rax, rcx, rdx or the flags.
+
+**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
+`regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
+of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
+to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
+entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
+leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
+compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
+32 MB that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
+A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
