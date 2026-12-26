@@ -194,7 +194,7 @@ class Maker {
         return `${pad}${r.of([() => `z = ${e()}`, () => `log(${e()})`, () => `c += (${e()}).length`, () => `if (${e()} ${r.of(['<', '>', '<=', '>='])} ${e()}) c++`, () => `log(${t()} ${r.of(['<', '>', '<=', '>='])} ${t()})`, () => `KEPT.push(${e()}); if (KEPT.length > 60) { log(KEPT.join()); KEPT.length = 0; }`])()};\n`;
       }
       case 59: return r.chance(0.5) ? `${pad}if ((c & 7) === ${r.int(8)}) gc();\n`
-        : `${pad}if ((c & 63) === ${r.int(64)}) { const all = hoard(${r.of([0, 9, 900, 5000, 17000, 40000])}, ${r.of(['x', 's', 'inst', 'MANY', 'null'])}); gc(); log(tally(all)); }\n`;
+        : `${pad}if (hoards < 6 && ${r.of(['true', `(c & 3) === ${r.int(4)}`])}) { hoards++; const all = hoard(${r.of([0, 9, 900, 5000, 17000, 40000])}, ${r.of(['x', 's', 'inst', 'MANY', 'null'])}), held = () => all; gc(); log(tally(held())); }\n`;
       case 60: case 61: case 62: { // keys that are worked out, on objects of all kinds
         const v = `DICTS[(${this.loops.length ? r.of(this.loops) : 'c'} * ${r.of(['1', '3', '0'])} + ${r.int(10)} & 15) % 10]`, i = this.loops.length ? r.of(this.loops) : 'c';
         const k = () => r.of(['"a"', '"length"', '"4"', '"" + (# & 7)', '"k" + (# & 15)', '# & 7', '#', '-0', '1.5', 'key', 'KEYS[# & 7]', 'KEYS[(# * 3) & 7]', 'z', '"constructor"', '"up"', 'x']).replace('#', i);
@@ -269,7 +269,7 @@ function more(a, b, c, d, e) { return [a, b, c, d, e, arguments.length]; }
 const mp = new Map([[1, "one"], ["p", 2]]), st = new Set(["k1", 0]), wm = new WeakMap(), ws = new WeakSet();
 const KEYS = ["a", "4", 4, "k3", "none", 1, "length", "k11"], DICTS = [Object.create(null), {}, [1, 2, , 4], Object.create({ up: 1, 4: "four" }), many, Object.freeze([1, 2]), new Float32Array(5), Object.freeze({ a: 1, 4: 2 }), who, Object.assign(Object.create(null), { a: 1, 2: 3 })];
 const Shared = { said: 1, none: undefined, add(n) { return (this.p | 0) + n; } };
-const KEPT = [];
+const KEPT = []; let hoards = 0;
 function hoard(n, x) { const all = [x], few = [{ s: "few" + n }, [x, "a" + n]]; for (let i = 0; i < n; i++) all.push(i % 5 === 0 ? { i, s: "o" + i, up: few[i % 2] } : i % 5 === 1 ? ["e" + i, few] : i % 5 === 2 ? few[i % 2] : "t" + i); all.push(few, few, all, few, few, all); return all; }
 function tally(all) { let n = 0; for (let i = 1; i < all.length - 6; i++) { const v = all[i]; n += typeof v === "string" ? v.length : v.up ? v.s.length + (v.up.s ?? v.up[1]).length : v.s ? v.s.length : v[0] === all[0] ? v[1].length : v[0].length + v[1][0].s.length; } return n; }
 const MANY = Array.from({ length: 16 }, (_, i) => {
