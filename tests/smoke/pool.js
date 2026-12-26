@@ -47,7 +47,8 @@ async function busy() {
     look();
     clearInterval(timer);
     const took = performance.now() - begun;
-    assert(took < 60 || pause < took / 2, `${what}: held up for ${pause.toFixed()} of ${took.toFixed()} ms`);
+    // what is given to a job may have to be copied first
+    assert(took < 60 || pause < took * 0.75, `${what}: held up for ${pause.toFixed()} of ${took.toFixed()} ms`);
   };
   const data = crypto.randomBytes(4 << 20), large = Buffer.concat(Array(10).fill(data)), name = path.join(os.tmpdir(), `bode-pool-${process.pid}`);
   await longest('pbkdf2', () => promisify(crypto.pbkdf2)('a', 'b', 300000, 64, 'sha512'));
