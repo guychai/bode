@@ -47,6 +47,11 @@ priv fn sq_units(b: [u8]) -> Vec<u16> {
     }
     units
 }
+/// JavaScript has no strings of this many bytes, so the text is not made at all.
+priv fn Vm.sq_fits(mut vm: Vm, len: u64) fails { Throw } {
+    if len > MAX_STRING { fail vm.throw_module_error("ERR_STRING_TOO_LONG", "Cannot create a string longer than 0x1fffffe8 characters") }
+}
+priv fn sq_length(v: bode.sql.Val) -> u64 { match v { .Text(b) | .Json(b) => b.len(), _ => 0 } }
 priv fn Vm.sq_bytes(mut vm: Vm, move own: Vec<u8>) -> Value {
     let len = own.len()
     let ab = vm.buffer_from(move own)
@@ -92,6 +97,7 @@ priv fn Vm.sq_from(vm: Vm, v: Value) -> bode.sql.Val {
 
 /// Calls the program's side: host(kind, id, handle, values). The lowest bit of `id` says that integers are BigInts.
 priv fn Vm.sq_call(mut vm: Vm, host: Value, kind: u8, id: u32, handle: i64, args: Vec<bode.sql.Val>) -> Value needs { Io } fails { Throw } {
+    for a in args { vm.sq_fits(sq_length(a))? }
     let mark = vm.handles.len()
     let list = vm.new_array([])
     vm.handles.push(.Obj(list))
@@ -208,13 +214,14 @@ priv fn Vm.sq_names(mut vm: Vm, d: u64, s: u64) {
     vm.node.sqlite.dbs[d].names[s] = SqNames { keys, plain, ready: true }
 }
 /// The row a statement is at, or the integer that did not fit into a number.
-priv fn Vm.sq_row(mut vm: Vm, d: u64, s: u64, how: i64) -> Value {
+priv fn Vm.sq_row(mut vm: Vm, d: u64, s: u64, how: i64) -> Value fails { Throw } {
     let big = (how & SQ_BIGINTS) != 0
     let as_array = (how & SQ_ARRAYS) != 0
     if !as_array && !vm.node.sqlite.dbs[d].names[s].ready { vm.sq_names(d, s) }
     let at = vm.node.sqlite.dbs[d].c.stmts[s].row_at
     let n = vm.node.sqlite.dbs[d].c.stmts[s].row_n
     let plain = !as_array && vm.node.sqlite.dbs[d].names[s].plain
+    for j in 0..n { vm.sq_fits(sq_length(vm.node.sqlite.dbs[d].c.stmts[s].r[at + j]))? }
     let o = if as_array { vm.new_array([]) } else { vm.new_plain(.Null) }
     vm.handles.push(.Obj(o))
     for j in 0..n {
@@ -250,6 +257,8 @@ pub fn Vm.sq_close_all(mut vm: Vm) needs { Io } {
     vm.node.sqlite.dbs = []
 }
 
+/// The text of statements, copied once: it may be long.
+priv fn Vm.sq_sql(vm: Vm, v: Value) -> str { if v is .Str(s) { vm.str_to_utf8(s) } else { "" } }
 /// The place in a string (UTF-16) of a place in its UTF-8 form.
 priv fn sq_place(b: [u8], to: u64) -> f64 {
     let n: u64 = 0
@@ -277,6 +286,7 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
     // sqliteError(): [code, text, what the code means]
     if k == 347 {
         let code = vm.node.sqlite.code
+        vm.sq_fits(vm.node.sqlite.text.len())?
         let l = vm.new_array([.Num(code.to_f64())])
         vm.handles.push(.Obj(l))
         let t = vm.str_value(vm.node.sqlite.text.clone())
@@ -310,18 +320,21 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         },
         // sqlitePrepare(db, sql, host): [statement, or -1 if there is only space and comments, where the rest of the text begins]
         342 => {
-            let b = vm.bytes_arg(a1)
+            let text = vm.sq_sql(a1)
             let p = bode.sql.Prepared {}
-            if !vm.sq_prepare(d, bode.sql.lossy(b.view_of()), a2, mut p)? { return .Num(-1.0) }
-            return vm.num_array([p.stmt.to_f64(), sq_place(b.view_of(), p.tail)])
+            if !vm.sq_prepare(d, text, a2, mut p)? { return .Num(-1.0) }
+            let b: [u8] = text
+            return vm.num_array([p.stmt.to_f64(), sq_place(b, p.tail)])
         },
         // sqliteExec(db, sql, host): runs a script; undefined or a negative number
         356 => {
-            let b = vm.bytes_arg(a1)
+            let text = vm.sq_sql(a1)
+            let b: [u8] = text
             let at: u64 = 0
             while at < b.len() {
                 let p = bode.sql.Prepared {}
-                if !vm.sq_prepare(d, bode.sql.lossy(b.view_of()[at..b.len()]), a2, mut p)? { return .Num(-1.0) }
+                // the engine keeps copies of what it gets: only the next statement
+                if !vm.sq_prepare(d, bode.sql.lossy(b[at..bode.sql.statement_end(b, at)]), a2, mut p)? { return .Num(-1.0) }
                 if p.stmt >= 0 {
                     let s = p.stmt.to_u64()
                     loop {
@@ -433,7 +446,8 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
                 if x < 0 { vm.sq_drop(); return .Num(-1.0) }
                 if x == 2 { break }
                 if k == 346 { continue }
-                let v = vm.sq_row(d, s, how)
+                let made = try vm.sq_row(d, s, how)
+                let v = match made { .Ok(v) => v, .Err(t) => { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); fail t } }
                 if !(v is .Obj) { vm.sq_drop(); let _ = try vm.node.sqlite.dbs[d].c.reset(s); return v }
                 if k == 344 { vm.sq_drop(); return v }
                 vm.array_push(rows, v)
@@ -453,6 +467,10 @@ pub fn Vm.sys_sqlite(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         348 => .Bool(vm.node.sqlite.dbs[d].c.stmts[s].prog.readonly),
         // sqliteColumns(db, statement): for each column its name, declared type, database, table and column
         349 => {
+            for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.out.len() {
+                vm.sq_fits(vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].name.len())?
+                if vm.node.sqlite.dbs[d].c.stmts[s].prog.out[i].decl is .Some(t) { let n = t.len(); vm.sq_fits(n)? }
+            }
             let l = vm.new_array([])
             vm.handles.push(.Obj(l))
             for i in 0..vm.node.sqlite.dbs[d].c.stmts[s].prog.out.len() {
