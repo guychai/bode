@@ -385,7 +385,9 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
 - **Results** are written into the program's buffer by the main thread, when they are delivered.
 - **Operations in `lib/`** are `once` (a native call and what to make of its result) or `several` (a generator that yields
   native calls). Both can be done at once, for the functions that end in `Sync`. The generator runs on the main
-  thread, so between two calls it may use anything. Calls after the first go to the head of the queue.
+  thread, so between two calls it may use anything. Calls after the first go to the head of the queue,
+  but for what takes several requests in Node (`rm`, `truncate`, `realpath`). Others may work on the same files between two calls: what was
+  there a moment ago may be gone, and what was missing may exist.
 - **Long jobs on files are done in pieces** (512 KB, or 256 entries of a tree), and the next piece waits behind the other jobs.
   `readFile` is one request up to 512 KB and one for each piece above that, as in Node.
 - **What a request found out is told by the loop itself**, not from within the pool's callback (`endRequest`): a stack trace has ten places,
