@@ -162,7 +162,7 @@ priv fn Vm.jit_literal_size(vm: Vm, c: Jc, pc: u32) -> u64 {
         if ends_path(op) { break }
         if depth == 2 && op is .DefineProp(_) | .DefinePropSeen(_) | .DefinePropIc { .. } { n += 1 }
         // (a guess for what is spread)
-        if depth == 2 && op is .CopyDataProps { n += 4 }
+        if (depth == 2 && op is .CopyDataProps) || (depth == 1 && op is .CopyRestBut(_)) { n += 4; if depth == 1 { break } }
         let .Some((pops, pushes)) = stack_effect(op) else { break }
         depth += pushes.to_i64() - pops.to_i64()
         if depth < 1 { break }
@@ -409,26 +409,50 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
     let t = c.guess(i)
     if t == TY_UNKNOWN { return c.unknown() }
     if t == TY_UNDEF || t == TY_NULL { if !c.need(i, t) { return c.step() }; c.pop(); return c.pc + 1 }
+    if !vm.jit_copy_from(mut c, i, i - 1, []) { return c.step() }
+    c.pop()
+    c.pc + 1
+}
+
+/// CopyRestBut: [source names.. target] -> [target].
+pub fn Vm.jit_copy_rest(mut vm: Vm, mut c: Jc, names: u32) -> u32 {
+    let n = names.to_u64()
+    let i = c.top() - n - 1
+    if c.guess(i) == TY_UNKNOWN { return c.unknown() }
+    let skip: Vec<u32> = []
+    for j in 0..n {
+        if c.slots[i + 1 + j].at == AT_CONST && c.slots[i + 1 + j].k is .Str(a) { skip.push(a) } else { return c.step() }
+    }
+    if !vm.jit_copy_from(mut c, i, c.top(), skip) { return c.step() }
+    c.drop_under(n + 1)
+    c.pc + 1
+}
+
+/// Copies the properties of the object in slot `i`, except for those in `skip`, to the one just made in slot `to`. False, with nothing changed,
+/// if that takes more than this.
+priv fn Vm.jit_copy_from(mut vm: Vm, mut c: Jc, i: u64, to: u64, skip: Vec<u32>) -> bool {
+    let t = c.guess(i)
     let o = c.object(i)
-    if t != TY_OBJ || o == NONE || c.slots[i - 1].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
+    if t != TY_OBJ || o == NONE || c.slots[to].ty != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return false }
     let oi = o.to_u64()
     let l = c.l
     let shape = vm.shape_of(o)
     let n = vm.objs[oi].props.len()
-    if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || vm.objs[oi].elems.len() > 0 || n > 16 { return c.step() }
-    for p in vm.objs[oi].props { if !(p.key is .Atom(_)) || p.flags != F_DEFAULT { return c.step() } }
-    let k = vm.jit_known(mut c, i - 1)
-    if k == NONE { return c.step() }
+    if shape <= DICT_SHAPE || !(vm.objs[oi].kind is .Ordinary) || vm.objs[oi].elems.len() > 0 || n > 16 { return false }
+    for p in vm.objs[oi].props { if !(p.key is .Atom(_)) || p.flags != F_DEFAULT { return false } }
+    let k = vm.jit_known(mut c, to)
+    if k == NONE { return false }
     // where each goes
     let e = c.known[k.to_u64()]
     let count = e.count
     let after = e.shape
     let places: Vec<u32> = []
     for p in vm.objs[oi].props {
-        let .Atom(a) = p.key else { return c.step() }
+        let .Atom(a) = p.key else { return false }
+        if skip.contains(a) { places.push(NONE); continue }
         let old = c.find_known(k, a)
         if old != NONE {
-            if c.known[old.to_u64()].flags != F_DEFAULT { return c.step() }
+            if c.known[old.to_u64()].flags != F_DEFAULT { return false }
             places.push(c.known[old.to_u64()].count - 1)
             continue
         }
@@ -436,8 +460,8 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
         count += 1
         after = vm.next_shape(after, p.key, F_DEFAULT)
     }
-    if after <= DICT_SHAPE || count.to_u64() >= PROPS_LINEAR { return c.step() }
-    if !c.need(i, TY_OBJ) { return c.step() }
+    if after <= DICT_SHAPE || count.to_u64() >= PROPS_LINEAR { return false }
+    if !c.need(i, TY_OBJ) { return false }
     c.settle()
     let s = c.object_at(i)
     c.need_shape(i, s, shape)
@@ -445,11 +469,11 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
     // (the shape does not tell what kind of object it is)
     c.a.cmp64_mi(mem(s, l.o_elems.to_i32() + 8), 0)
     c.a.jcc(CC_NE, out)
-    let d = c.object_at(i - 1)
-    c.need_shape(i - 1, d, e.shape)
-    let id = c.identity(i - 1)
-    if c.fact(CA_OPEN, id) is .None { return c.step() }
-    if n == 0 { c.pop(); return c.pc + 1 }
+    let d = c.object_at(to)
+    c.need_shape(to, d, e.shape)
+    let id = c.identity(to)
+    if c.fact(CA_OPEN, id) is .None { return false }
+    if n == 0 { return true }
     let have = if c.fact(CA_OPEN, id) is .Some(f) { f.v } else { 0 }
     if count > have {
         let slow = c.other_way()
@@ -471,16 +495,17 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.load64(p, mem(d, l.o_props.to_i32()))
     let size = l.prop_size
     for j in 0..n {
+        if places[j] == NONE { continue }
         let from = (j.to_u32() * size).to_i32()
-        let to = (places[j] * size).to_i32()
+        let put = (places[j] * size).to_i32()
         if places[j] < e.count {
             c.a.load128(0, mem(RAX, from + l.p_value.to_i32()))
-            c.a.store128(mem(p, to + l.p_value.to_i32()), 0)
+            c.a.store128(mem(p, put + l.p_value.to_i32()), 0)
         } else {
             c.a.load128(0, mem(RAX, from))
             c.a.load128(1, mem(RAX, from + 16))
-            c.a.store128(mem(p, to), 0)
-            c.a.store128(mem(p, to + 16), 1)
+            c.a.store128(mem(p, put), 0)
+            c.a.store128(mem(p, put + 16), 1)
         }
     }
     if count != e.count {
@@ -490,7 +515,7 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
         let at = k
         let is = e.shape
         for j in 0..n {
-            if places[j] < e.count { continue }
+            if places[j] == NONE || places[j] < e.count { continue }
             let q = vm.objs[oi].props[j]
             let .Atom(a) = q.key else { continue }
             is = vm.next_shape(is, q.key, F_DEFAULT)
@@ -503,8 +528,7 @@ pub fn Vm.jit_copy_props(mut vm: Vm, mut c: Jc) -> u32 {
             at = there
         }
     }
-    c.pop()
-    c.pc + 1
+    true
 }
 
 /// Object `id` got shape `after`. The same object may be known by other names.

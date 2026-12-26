@@ -188,6 +188,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .CopyEnv => vm.jit_copy_env(mut c),
         .NewObject => vm.jit_new_object(mut c),
         .CopyDataProps => vm.jit_copy_props(mut c),
+        .CopyRestBut(n) => vm.jit_copy_rest(mut c, n),
         .ForInStart => vm.jit_for_in_start(mut c),
         .ForInNext(t) => c.jit_for_in_next(t),
         .NewArray(room) => vm.jit_new_array(mut c, room),
@@ -1907,7 +1908,10 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
             if list != 0 && c.guess(list) == TY_OBJ && c.object(list) == NONE && c.fact(CA_LIST, c.identity(list)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
             // what these are asked about decides how
             let about = if id == N_ARRAY + 1 || id == N_OBJECT + 41 { base + 2 } else if id == N_OBJECT + 1 { base + 1 } else { base }
-            if about < c.slots.len() && c.guess(about) == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() }
+            if about != base && about < c.slots.len() && c.noted(JR_COLD) < 2 {
+                let g = c.guess(about)
+                if g == TY_UNKNOWN || (g == TY_OBJ && c.object(about) == NONE && c.fact(CA_ARRAY, c.identity(about)) is .None) { return c.unknown() }
+            }
             let r = vm.jit_native(mut c, base, argc.to_u64(), f, id)
             if r != NONE || c.failed { return r }
             r = vm.jit_stand_in(mut c, base, argc.to_u64(), f, id)
@@ -1980,39 +1984,54 @@ priv fn Vm.jit_call_bound(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -
 /// A call of a native function that calls back, by way of the function that stands in for it (stand_in.blood). NONE if that is not to be had.
 priv fn Vm.jit_stand_in(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u32) -> u32 {
     let place = stand_place(id)
-    if place > 10 || argc == 0 || vm.stand.funs.len() == 0 || vm.builtin_id(.Obj(f)) != id || vm.realm != 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
-    let (a, g) = (c.object(base + 1), c.object(base + 2))
+    // Array.from has the list and the callback one place further up
+    let i = if place == STAND_FROM { base + 2 } else { base + 1 }
+    if place == 255 || place == 11 || argc == 0 || i + 1 >= c.slots.len() || vm.stand.funs.len() == 0 || vm.builtin_id(.Obj(f)) != id || vm.realm != 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
+    let (a, g) = (c.object(i), c.object(i + 1))
     if (a == NONE || g == NONE) && c.noted(JR_COLD) < 2 { return c.unknown() }
-    if a == NONE || g == NONE || c.guess(base + 1) != TY_OBJ || c.guess(base + 2) != TY_OBJ || (place == 6 && argc < 2) { return NONE }
-    let proto = vm.stand_fits(place, .Obj(a), .Obj(g), argc)
-    if proto == NONE || !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || !c.need(base + 2, TY_OBJ) { return NONE }
+    if a == NONE || g == NONE || c.guess(i) != TY_OBJ || c.guess(i + 1) != TY_OBJ || (place == 6 && argc < 2) { return NONE }
+    let ctor = vm.intr[I_ARRAY]
+    if place == STAND_FROM && (c.object(base + 1) != ctor || vm.stand_source(.Obj(a)) != STAND_FROM) { return NONE }
+    let proto = if place == STAND_FROM { vm.stand_called(.Obj(g)) } else if place >= STAND_MAP { if vm.stand_goes(place, .Obj(a)) { vm.stand_called(.Obj(g)) } else { NONE } } else { vm.stand_fits(place, .Obj(a), .Obj(g), argc) }
+    if proto == NONE || !c.need_native(base, id) || !c.need(i, TY_OBJ) || !c.need(i + 1, TY_OBJ) { return NONE }
     let l = c.l
     vm.stand.natives[place.to_u64()] = f
     c.need_epoch()
-    let d = c.object_at(base + 1)
-    c.need_kind(base + 1, d, l.k_array, CA_ARRAY)
-    let n = c.take()
-    let out = c.side(JR_SHAPE)
-    c.a.cmp32_mi(mem(d, l.o_proto.to_i32() + 8), vm.intr[I_ARRAY_PROTO].to_i32())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.o_extensible.to_i32()), 1)
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
-    c.a.jcc(CC_NE, out)
-    c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
-    c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
-    c.a.jcc(CC_NE, out)
-    if place == 5 && argc < 2 {
-        c.a.test(n, n)
-        c.a.jcc(CC_E, out)
-        c.a.load64(n, mem(d, l.o_elems.to_i32()))
-        c.a.cmp8_mi(mem(n, 0), l.empty.to_u8())
-        c.a.jcc(CC_E, out)
+    if place == STAND_FROM {
+        if !c.need(base + 1, TY_OBJ) { return NONE }
+        let r = c.reg(base + 1)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp32_i(r, ctor.cast_signed())
+        c.a.jcc(CC_NE, out)
+    }
+    let d = c.object_at(i)
+    if place >= STAND_MAP {
+        c.need_coll(i, d, place == STAND_SET)
+        vm.jit_need_bare(mut c, d, vm.intr[if place == STAND_SET { I_SET_PROTO } else { I_MAP_PROTO }])
+    } else {
+        c.need_kind(i, d, l.k_array, CA_ARRAY)
+        vm.jit_need_bare(mut c, d, vm.intr[I_ARRAY_PROTO])
+    }
+    if place <= 10 {
+        let n = c.take()
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, l.o_extensible.to_i32()), 1)
+        c.a.jcc(CC_NE, out)
+        c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+        c.a.jcc(CC_NE, out)
+        c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
+        c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+        c.a.jcc(CC_NE, out)
+        if place == 5 && argc < 2 {
+            c.a.test(n, n)
+            c.a.jcc(CC_E, out)
+            c.a.load64(n, mem(d, l.o_elems.to_i32()))
+            c.a.cmp8_mi(mem(n, 0), l.empty.to_u8())
+            c.a.jcc(CC_E, out)
+        }
     }
     c.pins = 0
-    let r = c.reg(base + 2)
+    let r = c.reg(i + 1)
     vm.jit_need_proto(mut c, r, proto)
     let fun = vm.stand_own(place, proto)
     c.release(base)

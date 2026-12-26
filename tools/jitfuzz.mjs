@@ -126,7 +126,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 97);
+    const pick = r.int(d > 2 ? 15 : 98);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -287,6 +287,12 @@ class Maker {
         const v = () => r.of(['x', 'y', 'this.a', '[this.a, y]', '{ x, a: this.a }', '() => this.a', 'x > 2 ? 1 : "no"', 'this.b?.c ?? 5', 'inc()', '`t${x}`', this.num(2)]);
         const body = () => `${r.of(['', `a = ${v()}; `, 'a; '])}${r.of(['', `b = ${v()}; `, `#p = ${v()}; peek() { return this.#p; } `])}${r.of(['', `[key] = ${v()}; `, `s = ${v()}; `, '#m() { return this.a; } get m() { return this.#m(); } '])}`;
         return `${pad}try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
+      }
+      case 97: { // what is left of an object when names are taken out
+        const w = r.of(['o', 'q', 'inst', 'arr', 'many', 's', 'x', '{ p: x, q: y, z }', "{ 0: x, a: y, get g() { x++; return s; } }", '{ ...o, j }', 'Object.create(o)', 'null']);
+        const names = ['p', 'q', 'a', '0: n0', "'k1': n1", 'p: { length }', 'q = x', 'a: inst.over', "[key]: n2", 'z: z'].filter(() => r.chance(0.3)).join(', ');
+        const target = r.of(['rest', 'rest', 'o.left', 'arr[0]']);
+        return `${pad}try { for (let j = 0; j < ${r.of([2, 30])}; j++) { let p, q, a, n0, n1, n2, length, rest; ({ ${names}${names && ', '}...${target} } = ${w}); if (j % 9 === 1) log(${target}, p, q, a, n0, Object.keys(${target})); } delete o.left; } catch (e) { log(e.name, x); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
