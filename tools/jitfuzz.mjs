@@ -444,7 +444,10 @@ function run(command, argv, mode, time = limit) {
 async function check(text, file) {
   writeFileSync(file, text);
   const modes = ['off', 'always,check', 'check'];
-  const results = await Promise.all([...modes.map((m) => run(bode, ['--expose-gc', file], m)), ...(node ? [run(node, ['--expose-gc', file], '')] : [])]);
+  // (first, since some programs are too much for anyone: they are left out and counted)
+  const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
+  if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
   // the machine may just have been busy
   if (!results.every((r) => r.end === 'SIGKILL')) {
@@ -486,8 +489,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0;
+let next = first, bad = 0, endless = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}`);
 process.exitCode = bad ? 1 : 0;
