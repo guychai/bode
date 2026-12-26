@@ -1,0 +1,524 @@
+/// The entropy stage of the zstd encoder: FSE (RFC 8878, 4.1) and Huffman (4.2) tables, how they are made,
+/// written and used. Follows the choices of the reference encoder, so that both give the same bytes.
+namespace bode.zstd
+
+/// The highest bit that is set: the logarithm, rounded down.
+@inline @overflow(wrap) fn log2(x: u64) -> u64 { 63 - std.u64.leading_zeros(x | 1) }
+
+// ---------------------------------------------------------------- bits, from the end of the data to its start
+
+struct Bits { acc: u64 = 0, n: u64 = 0, at: u64 = 0 }
+@inline @overflow(wrap) fn Bits.add(mut w: Bits, v: u64, n: u64) { w.acc = w.acc | (v << (w.n & 63)); w.n = w.n + n }
+/// Needs 8 bytes of room.
+@inline @overflow(wrap) fn Bits.flush(mut w: Bits, mut o: [u8]) {
+    std.bytes.store_u64_le_slice(mut o, w.at, w.acc)
+    w.at = w.at + (w.n >> 3)
+    w.acc = w.acc >> (w.n & 56)
+    w.n = w.n & 7
+}
+/// Ends the stream with a bit that marks where it begins; gives the place after it.
+fn Bits.close(mut w: Bits, mut o: [u8]) -> u64 { w.add(1, 1); w.flush(mut o); w.at + (if w.n > 0 { 1u64 } else { 0u64 }) }
+
+// ---------------------------------------------------------------- FSE
+
+/// A table for writing symbols, or one symbol without any bits (`log` 0).
+@derive(Copy) struct Fse { log: u64 = 0, max: u64 = 0, bits: [u32; 53] = [0; 53], find: [u32; 53] = [0; 53], next: [u16; 512] = [0; 512] }
+
+fn Fse.build(mut t: Fse, norm: [i32], max: u64, log: u64) {
+    let size = 1u64 << log
+    let mask = size - 1
+    let step = (size >> 1) + (size >> 3) + 3
+    let high = size - 1
+    let start = [0u64; 54]
+    let sym = [0u8; 512]
+    for s in 0..max + 1 {
+        if norm[s] < 0 { start[s + 1] = start[s] + 1; sym[high] = s.to_u8(); if high > 0 { high -= 1 } } else { start[s + 1] = start[s] + norm[s].to_u64() }
+    }
+    let at: u64 = 0
+    for s in 0..max + 1 {
+        for _ in 0..std.num.max(norm[s], 0) {
+            sym[at] = s.to_u8()
+            at = (at + step) & mask
+            while at > high { at = (at + step) & mask }
+        }
+    }
+    for i in 0..size { let s = sym[i].to_u64(); t.next[start[s]] = (size + i).to_u16(); start[s] += 1 }
+    t.log = log
+    t.max = max
+    let total: u32 = 0
+    let l = log.to_u32()
+    for s in 0..max + 1 {
+        let n = norm[s]
+        if n == 0 { t.bits[s] = ((l + 1) << 16) - (1u32 << l); t.find[s] = 0; continue }
+        if n == -1 || n == 1 { t.bits[s] = (l << 16) - (1u32 << l); t.find[s] = total.wrapping_sub(1); total += 1; continue }
+        let c = n.to_u32()
+        let out = l - log2((c - 1).to_u64()).to_u32()
+        t.bits[s] = (out << 16) - (c << out)
+        t.find[s] = total.wrapping_sub(c)
+        total += c
+    }
+}
+fn Fse.single(mut t: Fse, s: u64) { t.log = 0; t.max = s; t.bits[s] = 0; t.find[s] = 0; t.next[0] = 0; t.next[1] = 0 }
+
+/// The state that begins with `s`, without writing bits.
+@inline @overflow(wrap) fn Fse.first(t: Fse, s: u64) -> u64 {
+    let b = t.bits[s]
+    let n = (b + 32768) >> 16
+    let v = (n << 16) - b
+    t.next[((v >> n) + t.find[s]).to_u64()].to_u64()
+}
+@inline @overflow(wrap) fn Fse.put(t: Fse, mut w: Bits, v: u64, s: u64) -> u64 {
+    let n = (v + t.bits[s].to_u64()) >> 16
+    w.add(v & ((1u64 << n) - 1), n)
+    t.next[((v >> n).to_u32() + t.find[s]).to_u64()].to_u64()
+}
+
+/// How large a table is worth it for `total` symbols.
+fn table_log(most: u64, total: u64, max: u64, minus: u64) -> u64 {
+    let log = most
+    // below zero it does not count, as in the reference
+    let fits = log2(total - 1).wrapping_sub(minus)
+    let least = std.num.min(log2(total) + 1, log2(max) + 2)
+    if fits < log { log = fits }
+    if least > log { log = least }
+    std.num.min(std.num.max(log, 5), 12)
+}
+
+priv const ROUND: [u64; 8] = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000]
+/// Counts as shares of 2^log. `low` stands for symbols that are rarer than one share.
+@overflow(wrap) fn normalize(mut norm: [i32], log: u64, count: [u32], total: u64, max: u64, low: i32) {
+    let scale = 62 - log
+    let step = (1u64 << 62) / total
+    let v_step = 1u64 << (scale - 20)
+    let left = 1i64 << log.to_i64()
+    let (largest, most): (u64, i64) = (0, 0)
+    let rare = total >> log
+    for s in 0..max + 1 {
+        let c = count[s].to_u64()
+        if c == 0 { norm[s] = 0; continue }
+        if c <= rare { norm[s] = low; left -= 1; continue }
+        let p = (c * step) >> scale
+        if p < 8 && (c * step) - (p << scale) > v_step * ROUND[p] { p += 1 }
+        if p.to_i64() > most { most = p.to_i64(); largest = s }
+        norm[s] = p.to_i32()
+        left -= p.to_i64()
+    }
+    if 0 - left >= (norm[largest] >> 1).to_i64() { normalize_again(mut norm, log, count, total, max, low) } else { norm[largest] += left.to_i32() }
+}
+/// For the rare case that rounding up has given away too much.
+@overflow(wrap) priv fn normalize_again(mut norm: [i32], log: u64, count: [u32], all: u64, max: u64, low: i32) {
+    let total = all
+    let given: u64 = 0
+    let rare = total >> log
+    let one = (total * 3) >> (log + 1)
+    for s in 0..max + 1 {
+        let c = count[s].to_u64()
+        if c == 0 { norm[s] = 0; continue }
+        if c <= rare { norm[s] = low; given += 1; total -= c; continue }
+        if c <= one { norm[s] = 1; given += 1; total -= c; continue }
+        norm[s] = -2
+    }
+    let left = (1u64 << log) - given
+    if left == 0 { return }
+    if total / left > one {
+        one = (total * 3) / (left * 2)
+        for s in 0..max + 1 { if norm[s] == -2 && count[s].to_u64() <= one { norm[s] = 1; given += 1; total -= count[s].to_u64() } }
+        left = (1u64 << log) - given
+    }
+    if given == max + 1 {
+        let (v, c): (u64, u32) = (0, 0)
+        for s in 0..max + 1 { if count[s] > c { v = s; c = count[s] } }
+        norm[v] += left.to_i32()
+        return
+    }
+    if total == 0 {
+        let s: u64 = 0
+        while left > 0 { if norm[s] > 0 { left -= 1; norm[s] += 1 }; s = (s + 1) % (max + 1) }
+        return
+    }
+    let v_log = 62 - log
+    let mid = (1u64 << (v_log - 1)) - 1
+    let r = ((1u64 << v_log) * left + mid) / total
+    let at = mid
+    for s in 0..max + 1 {
+        if norm[s] != -2 { continue }
+        let end = at + count[s].to_u64() * r
+        norm[s] = ((end >> v_log) - (at >> v_log)).to_i32()
+        at = end
+    }
+}
+
+/// Writes the description of a table (4.1.1) at `at`; gives the place after it.
+@overflow(wrap) fn write_norm(mut o: [u8], from: u64, norm: [i32], max: u64, log: u64) -> u64 {
+    let at = from
+    let nb = log + 1
+    let size = 1i64 << log.to_i64()
+    let remaining = size + 1
+    let threshold = size
+    let acc = log - 5
+    let n: u64 = 4
+    let s: u64 = 0
+    let zero = false
+    while s <= max && remaining > 1 {
+        if zero {
+            let start = s
+            while s <= max && norm[s] == 0 { s += 1 }
+            if s > max { break }
+            while s >= start + 24 { start += 24; acc += 0xFFFF << n; o[at] = acc.to_u8(); o[at + 1] = (acc >> 8).to_u8(); at += 2; acc = acc >> 16 }
+            while s >= start + 3 { start += 3; acc += 3 << n; n += 2 }
+            acc += (s - start) << n
+            n += 2
+            if n > 16 { o[at] = acc.to_u8(); o[at + 1] = (acc >> 8).to_u8(); at += 2; acc = acc >> 16; n -= 16 }
+        }
+        let c = norm[s].to_i64()
+        s += 1
+        let most = (2 * threshold - 1) - remaining
+        remaining -= if c < 0 { 0 - c } else { c }
+        c += 1
+        if c >= threshold { c += most }
+        acc += c.to_u64() << n
+        n += nb
+        if c < most { n -= 1 }
+        zero = c == 1
+        while remaining < threshold && threshold > 0 { nb -= 1; threshold = threshold >> 1 }
+        if n > 16 { o[at] = acc.to_u8(); o[at + 1] = (acc >> 8).to_u8(); at += 2; acc = acc >> 16; n -= 16 }
+    }
+    o[at] = acc.to_u8()
+    o[at + 1] = (acc >> 8).to_u8()
+    at + (n + 7) / 8
+}
+
+// ---------------------------------------------------------------- Huffman
+
+const HUF_NONE: u8 = 0
+/// The table can be used again if it has all symbols.
+const HUF_CHECK: u8 = 1
+const HUF_VALID: u8 = 2
+priv const HUF_LOG: u64 = 11
+
+@derive(Copy) struct Huf { bits: [u8; 256] = [0; 256], code: [u16; 256] = [0; 256], again: u8 = 0 }
+/// For building a tree: leaves from the most frequent one on, then the inner nodes.
+struct HufNodes { count: [u32; 512] = [0; 512], up: [u16; 512] = [0; 512], sym: [u8; 512] = [0; 512], bits: [u8; 512] = [0; 512] }
+
+priv fn swap(mut t: HufNodes, a: u64, b: u64) {
+    let (c, s) = (t.count[a], t.sym[a])
+    t.count[a] = t.count[b]; t.sym[a] = t.sym[b]
+    t.count[b] = c; t.sym[b] = s
+}
+/// By falling count. The order of equal ones decides who gets the longer code, so it is that of the reference.
+priv fn sort_nodes(mut t: HufNodes, low: i64, high: i64) {
+    let (low, high) = (low, high)
+    if high - low < 8 {
+        for i in low + 1..high + 1 {
+            let (c, s) = (t.count[i.to_u64()], t.sym[i.to_u64()])
+            let j = i - 1
+            while j >= low && t.count[j.to_u64()] < c { t.count[(j + 1).to_u64()] = t.count[j.to_u64()]; t.sym[(j + 1).to_u64()] = t.sym[j.to_u64()]; j -= 1 }
+            t.count[(j + 1).to_u64()] = c
+            t.sym[(j + 1).to_u64()] = s
+        }
+        return
+    }
+    while low < high {
+        let pivot = t.count[high.to_u64()]
+        let i = low - 1
+        for j in low..high { if t.count[j.to_u64()] > pivot { i += 1; swap(mut t, i.to_u64(), j.to_u64()) } }
+        i += 1
+        swap(mut t, i.to_u64(), high.to_u64())
+        if i - low < high - i { sort_nodes(mut t, low, i - 1); low = i + 1 } else { sort_nodes(mut t, i + 1, high); high = i - 1 }
+    }
+}
+@inline priv fn rank_of(c: u32) -> u64 { if c < 165 { c.to_u64() } else { log2(c.to_u64()) + 158 } }
+
+/// Makes the codes for `count`, none longer than `most` bits; gives the length of the longest.
+fn Huf.build(mut h: Huf, mut t: HufNodes, count: [u32], max: u64, most: u64) -> u64 {
+    let base = [0u64; 193]
+    let next = [0u64; 193]
+    for s in 0..max + 1 { base[rank_of(count[s])] += 1 }
+    for i in 0..191u64 { let n = 191 - i; base[n - 1] += base[n]; next[n - 1] = base[n - 1] }
+    for s in 0..max + 1 {
+        let r = rank_of(count[s]) + 1
+        let at = next[r]
+        next[r] += 1
+        t.count[at] = count[s]
+        t.sym[at] = s.to_u8()
+    }
+    for n in 165..191u64 { if next[n] > base[n] + 1 { sort_nodes(mut t, base[n].to_i64(), next[n].to_i64() - 1) } }
+    // the tree
+    let last = max
+    while last > 0 && t.count[last] == 0 { last -= 1 }
+    let node: u64 = 256
+    let root = 256 + last - 1
+    let low = last.to_i64() - 2
+    t.count[node] = t.count[last] + t.count[last - 1]
+    t.up[last] = 256
+    t.up[last - 1] = 256
+    node += 1
+    for n in node..root + 2 { t.count[n] = 1u32 << 30 }
+    let inner: u64 = 256
+    while node <= root {
+        let sum: u32 = 0
+        for _ in 0..2 {
+            let leaf = low >= 0 && t.count[low.to_u64()] < t.count[inner]
+            let n = if leaf { low.to_u64() } else { inner }
+            if leaf { low -= 1 } else { inner += 1 }
+            sum += t.count[n]
+            t.up[n] = node.to_u16()
+        }
+        t.count[node] = sum
+        node += 1
+    }
+    t.bits[root] = 0
+    for i in 256..root { let n = root - 1 - (i - 256); t.bits[n] = t.bits[t.up[n].to_u64()] + 1 }
+    for n in 0..last + 1 { t.bits[n] = t.bits[t.up[n].to_u64()] + 1 }
+    let log = limit_height(mut t, last, most)
+    // codes in the order of the symbols, the longest first
+    let per = [0u16; 14]
+    let val = [0u16; 14]
+    for n in 0..last + 1 { per[t.bits[n].to_u64()] += 1 }
+    let min: u16 = 0
+    for i in 0..log { let n = log - i; val[n] = min; min += per[n]; min = min >> 1 }
+    h.bits = [0; 256]
+    for n in 0..last + 1 { h.bits[t.sym[n].to_u64()] = t.bits[n] }
+    for s in 0..max + 1 { let b = h.bits[s].to_u64(); h.code[s] = val[b]; val[b] = val[b].wrapping_add(1) }
+    log
+}
+/// Shortens codes to `most` bits, and pays for it with the cheapest others.
+priv fn limit_height(mut t: HufNodes, last: u64, most: u64) -> u64 {
+    let deepest = t.bits[last].to_u64()
+    if deepest <= most { return deepest }
+    let top = most.to_u8()
+    let shift = deepest - most
+    let cost: i64 = 0
+    let n = last.to_i64()
+    while n >= 0 && t.bits[n.to_u64()] > top { cost += (1i64 << shift.to_i64()) - (1i64 << (deepest - t.bits[n.to_u64()].to_u64()).to_i64()); t.bits[n.to_u64()] = top; n -= 1 }
+    while n >= 0 && t.bits[n.to_u64()] == top { n -= 1 }
+    cost = cost >> shift.to_i64()
+    let none: i64 = -1
+    // the last node of each length, by how much shorter than the longest it is
+    let place = [none; 16]
+    let now = top
+    let pos = n
+    while pos >= 0 { let b = t.bits[pos.to_u64()]; if b < now { now = b; place[(top - now).to_u64()] = pos }; pos -= 1 }
+    while cost > 0 {
+        let k = log2(cost.to_u64()) + 1
+        while k > 1 {
+            let (high, low) = (place[k], place[k - 1])
+            if high == none { k -= 1; continue }
+            if low == none { break }
+            if t.count[high.to_u64()].to_u64() <= 2 * t.count[low.to_u64()].to_u64() { break }
+            k -= 1
+        }
+        while k <= 12 && place[k] == none { k += 1 }
+        cost -= 1i64 << (k - 1).to_i64()
+        let p = place[k]
+        t.bits[p.to_u64()] += 1
+        if place[k - 1] == none { place[k - 1] = p }
+        if p == 0 { place[k] = none } else {
+            place[k] = p - 1
+            if t.bits[(p - 1).to_u64()].to_u64() != most - k { place[k] = none }
+        }
+    }
+    while cost < 0 {
+        if place[1] == none {
+            while t.bits[n.to_u64()] == top { n -= 1 }
+            t.bits[(n + 1).to_u64()] -= 1
+            place[1] = n + 1
+            cost += 1
+            continue
+        }
+        t.bits[(place[1] + 1).to_u64()] -= 1
+        place[1] += 1
+        cost += 1
+    }
+    most
+}
+fn Huf.has_all(h: Huf, count: [u32], max: u64) -> bool { for s in 0..max + 1 { if count[s] != 0 && h.bits[s] == 0 { return false } }; true }
+/// The size of the text in bytes.
+fn Huf.cost(h: Huf, count: [u32], max: u64) -> u64 { let n: u64 = 0; for s in 0..max + 1 { n += h.bits[s].to_u64() * count[s].to_u64() }; n >> 3 }
+
+/// Writes the lengths of the codes (4.2.1); gives how many bytes, or 0 if they cannot be written.
+fn Huf.write(h: Huf, mut o: [u8], at: u64, max: u64, log: u64) -> u64 {
+    let w = [0u8; 256]
+    for s in 0..max { w[s] = if h.bits[s] == 0 { 0 } else { log.to_u8() + 1 - h.bits[s] } }
+    let n = weights(w, max, mut o, at + 1)
+    if n > 1 && n < max / 2 { o[at] = n.to_u8(); return n + 1 }
+    if max > 128 { return 0 }
+    o[at] = (128 + (max - 1)).to_u8()
+    let i: u64 = 0
+    while i < max { o[at + 1 + i / 2] = (w[i] << 4) + w[i + 1]; i += 2 }
+    (max + 1) / 2 + 1
+}
+priv fn weights(w: [u8; 256], len: u64, mut o: [u8], from: u64) -> u64 {
+    if len <= 1 { return 0 }
+    let count = [0u32; 13]
+    for i in 0..len { count[w[i].to_u64()] += 1 }
+    let max: u64 = 12
+    while count[max] == 0 { max -= 1 }
+    let most: u32 = 0
+    for c in count { most = std.num.max(most, c) }
+    if most.to_u64() == len { return 1 }
+    if most == 1 { return 0 }
+    let log = table_log(6, len, max, 2)
+    let norm = [0i32; 13]
+    normalize(mut norm, log, count, len, max, 1)
+    let at = write_norm(mut o, from, norm, max, log)
+    if len <= 2 { return 0 }
+    let t = Fse {}
+    t.build(norm, max, log)
+    let b = Bits { at }
+    let i = len - 2
+    // two states take turns
+    let (one, two) = (t.first(w[len - 1].to_u64()), t.first(w[len - 2].to_u64()))
+    while i > 0 { i -= 1; let v = t.put(mut b, one, w[i].to_u64()); one = two; two = v; b.flush(mut o) }
+    b.add(one & ((1u64 << log) - 1), log)
+    b.add(two & ((1u64 << log) - 1), log)
+    b.close(mut o) - from
+}
+
+@overflow(wrap) priv fn huf_stream(mut o: [u8], at: u64, lits: [u8], packed: [u32; 256]) -> u64 {
+    let w = Bits { at }
+    let i = lits.len()
+    while (i & 3) != 0 { i -= 1; let c = packed[lits[i].to_u64()].to_u64(); w.add(c >> 8, c & 255) }
+    w.flush(mut o)
+    while i > 0 {
+        i -= 4
+        let four = std.bytes.load_u32_le(lits, i)
+        let c = packed[(four >> 24).to_u64()].to_u64()
+        w.add(c >> 8, c & 255)
+        c = packed[((four >> 16) & 255).to_u64()].to_u64()
+        w.add(c >> 8, c & 255)
+        c = packed[((four >> 8) & 255).to_u64()].to_u64()
+        w.add(c >> 8, c & 255)
+        c = packed[(four & 255).to_u64()].to_u64()
+        w.add(c >> 8, c & 255)
+        w.flush(mut o)
+    }
+    w.close(mut o)
+}
+/// Writes literals as one stream or as four; gives how many bytes, or 0 if it does not pay.
+priv fn Huf.encode(h: Huf, mut o: [u8], start: u64, from: u64, lits: [u8], one: bool) -> u64 {
+    let packed = [0u32; 256]
+    for s in 0..256u64 { packed[s] = (h.code[s].to_u32() << 8) | h.bits[s].to_u32() }
+    let end: u64 = 0
+    if one { end = huf_stream(mut o, from, lits, packed) } else {
+        if lits.len() < 12 { return 0 }
+        let part = (lits.len() + 3) / 4
+        let at = from + 6
+        for i in 0..4u64 {
+            let e = huf_stream(mut o, at, lits[i * part..(if i == 3 { lits.len() } else { (i + 1) * part })], packed)
+            if i < 3 { let n = e - at; if n > 65535 { return 0 }; o[from + 2 * i] = (n & 255).to_u8(); o[from + 2 * i + 1] = (n >> 8).to_u8() }
+            at = e
+        }
+        end = at
+    }
+    if end - start >= lits.len() - 1 { return 0 }
+    end - start
+}
+
+/// Counts bytes; gives the highest byte there is and the count of the most frequent one.
+@overflow(wrap) fn histogram(b: [u8], mut count: [u32; 256]) -> (u64, u64) {
+    let c1 = [0u32; 256]
+    let c2 = [0u32; 256]
+    count = [0; 256]
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        let w = std.bytes.load_u32_le(b, i)
+        count[(w & 255).to_u64()] += 1
+        c1[((w >> 8) & 255).to_u64()] += 1
+        c2[((w >> 16) & 255).to_u64()] += 1
+        c1[(w >> 24).to_u64()] += 1
+        i += 4
+    }
+    while i < b.len() { count[b[i].to_u64()] += 1; i += 1 }
+    let (max, most): (u64, u32) = (0, 0)
+    for s in 0..256u64 { let c = count[s] + c1[s] + c2[s]; count[s] = c; if c > 0 { max = s }; if c > most { most = c } }
+    (max, most.to_u64())
+}
+
+/// The length of the longest code: from the number of literals, or (`best`) by trying them all.
+fn huf_log(mut h: Huf, mut t: HufNodes, count: [u32; 256], max: u64, len: u64, best: bool, mut o: [u8], at: u64) -> u64 {
+    if !best { return table_log(HUF_LOG, len, max, 1) }
+    let n: u64 = 0
+    for c in count { if c != 0 { n += 1 } }
+    let least = log2(n) + 1
+    let size = std.u64.MAX - 1
+    let log = HUF_LOG
+    for g in least..HUF_LOG + 1 {
+        let bits = h.build(mut t, count, max, g)
+        if bits < g && g > least { break }
+        let head = h.write(mut o, at, max, bits)
+        if head == 0 { continue }
+        let all = h.cost(count, max) + head
+        if all > size + 1 { break }
+        if all < size { size = all; log = g }
+    }
+    log
+}
+
+const LIT_RAW: u64 = 0
+const LIT_SAME: u64 = 1
+const LIT_HUF: u64 = 2
+const LIT_AGAIN: u64 = 3
+
+fn min_gain(size: u64, strategy: u64) -> u64 { (size >> (if strategy >= 8 { strategy - 1 } else { 6 })) + 2 }
+
+/// Literals as they are, or a single one that repeats.
+fn plain_literals(mut o: [u8], at: u64, lits: [u8], same: bool) -> u64 {
+    let n = lits.len()
+    let t = if same { LIT_SAME } else { LIT_RAW }
+    let head: u64 = if n > 4095 { 3 } else if n > 31 { 2 } else { 1 }
+    if head == 1 { o[at] = (t + (n << 3)).to_u8() } else {
+        let v = t + (if head == 2 { 4 + (n << 4) } else { 12 + (n << 4) })
+        for i in 0..head { o[at + i] = ((v >> (8 * i)) & 255).to_u8() }
+    }
+    if same { o[at + head] = lits[0]; return at + head + 1 }
+    let _ = std.slice.copy_bytes(mut o[at + head..at + head + n], lits)
+    at + head + n
+}
+/// Writes the literals of a block (3.1.1.3.1); gives the place after them.
+fn literals(mut o: [u8], at: u64, lits: [u8], old: Huf, mut new: Huf, mut t: HufNodes, strategy: u64, off: bool, doubt: bool) -> u64 {
+    let n = lits.len()
+    let head: u64 = 3 + (if n >= 1024 { 1u64 } else { 0u64 }) + (if n >= 16384 { 1u64 } else { 0u64 })
+    new = old
+    if off { return plain_literals(mut o, at, lits, false) }
+    let least: u64 = if old.again == HUF_VALID { 6 } else { 8u64 << std.num.min(9 - strategy, 3) }
+    if n < least { return plain_literals(mut o, at, lits, false) }
+    let one = n < 256 || old.again == HUF_VALID && head == 3
+    let kind = LIT_HUF
+    let size = pack_literals(mut o, at + head, lits, one, old, mut new, mut t, strategy < 4 && n <= 1024, strategy >= 8, doubt, mut kind)
+    if size == 0 || size >= n - min_gain(n, strategy) { new = old; return plain_literals(mut o, at, lits, false) }
+    if size == 1 {
+        let same = n >= 8
+        if !same { same = true; for b in lits { if b != lits[0] { same = false } } }
+        if same { new = old; return plain_literals(mut o, at, lits, true) }
+    }
+    if kind == LIT_HUF { new.again = HUF_CHECK }
+    let v = kind + ((if head == 3 { if one { 0u64 } else { 4u64 } } else if head == 4 { 8u64 } else { 12u64 })) + (n << 4) + (size << (if head == 3 { 14u64 } else if head == 4 { 18u64 } else { 22u64 }))
+    for i in 0..head { o[at + i] = ((v >> (8 * i)) & 255).to_u8() }
+    at + head + size
+}
+priv fn pack_literals(mut o: [u8], at: u64, lits: [u8], one: bool, old: Huf, mut new: Huf, mut t: HufNodes, keep: bool, best: bool, doubt: bool, mut kind: u64) -> u64 {
+    let n = lits.len()
+    let again = old.again
+    if keep && again == HUF_VALID { kind = LIT_AGAIN; return old.encode(mut o, at, at, lits, one) }
+    let count = [0u32; 256]
+    if doubt && n >= 40960 {
+        let (_, a) = histogram(lits[0..4096], mut count)
+        let (_, b) = histogram(lits[n - 4096..n], mut count)
+        if a + b <= (8192 >> 7) + 4 { return 0 }
+    }
+    let (max, most) = histogram(lits, mut count)
+    if most == n { o[at] = lits[0]; return 1 }
+    if most <= (n >> 7) + 4 { return 0 }
+    if again == HUF_CHECK && !old.has_all(count, max) { again = HUF_NONE }
+    if keep && again != HUF_NONE { kind = LIT_AGAIN; return old.encode(mut o, at, at, lits, one) }
+    let log = huf_log(mut new, mut t, count, max, n, best, mut o, at)
+    log = new.build(mut t, count, max, log)
+    let head = new.write(mut o, at, max, log)
+    if head == 0 { return 0 }
+    if again != HUF_NONE {
+        if old.cost(count, max) <= head + new.cost(count, max) || head + 12 >= n { new = old; kind = LIT_AGAIN; return old.encode(mut o, at, at, lits, one) }
+    }
+    if head + 12 >= n { return 0 }
+    new.encode(mut o, at, at + head, lits, one)
+}

@@ -476,8 +476,15 @@ for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
   - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
     are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
-  - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
-    `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+  - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
+    (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
+    same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
+    searches the part before the seam in another way; here `Encoder.slide` moves one buffer), with dictionaries (here they
+    are simply put before the input), and with long distance matching (`far.blood` has random numbers of its own).
+    `params.blood` says what a level means for a size; `match.blood`, `lazy.blood` and `optimal.blood` find the sequences;
+    `sequences.blood` and `entropy.blood` write them; `split.blood` and `Encoder.divide` decide where blocks end. When a
+    change makes the bytes differ from Node's with input inside the window, the change is wrong. The decoder is
+    `std.compress.zstd`; `ZstdUnpack` walks the frame format itself to hand it exactly one frame at a time.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.

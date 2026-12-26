@@ -2,7 +2,8 @@
 ///
 ///     zlibNew(mode, windowBits, level, memLevel, strategy, dictionary, rejectGarbage): id
 ///     zlibNewBrotli(mode, quality, windowBits, dictionary): id
-///     zlibNewZstd(mode, level, windowLog, checksum, contentSize, pledgedSize, dictionary): id
+///     zlibNewZstd(10, parameters, pledgedSize, dictionary), zlibNewZstd(11, windowLog, none, dictionary): id; for the
+///         parameters see ZstdCompress in internal/zlib_handle.js
 ///     zlibWrite(id, flush, in, inOffset, inLength, out, outOffset, outLength):
 ///         [output left, input left], followed by [message, code, errno] after a failure
 ///     zlibParams(id, level, strategy), zlibReset(id): 0, or 1 in the middle of a frame
@@ -30,25 +31,15 @@ pub struct ZPack {
 }
 
 pub struct ZstdPack {
-    level: i64 = 3
-    window: u64 = 0
-    checksum: bool = false
-    sized: bool = true
+    o: bode.zstd.Options = bode.zstd.Options {}
+    /// The size that was promised for the first frame.
     pledged: Option<u64> = .None
-    /// `pledged` as given, for resets
-    promised: Option<u64> = .None
-    /// where the header of the open frame starts in `staged`, until it is rewritten
-    head_at: u64 = 0
-    window_used: u64 = 0
-    headless: bool = false
-    size: Option<u64> = .None
     dict: Vec<u8> = []
-    e: Option<std.compress.zstd.Encoder> = .None
+    /// The frame at hand, or none.
+    e: Vec<bode.zstd.Encoder> = []
     frames: u64 = 0
-    /// output not shown yet: a frame header alone is held back, so a reset stays possible
-    staged: Vec<u8> = []
-    emitted: bool = false
-    failed: bool = false
+    out: Vec<u8> = []
+    fault: Option<ZFault> = .None
 }
 
 pub struct ZstdUnpack {
@@ -139,69 +130,20 @@ priv fn ZPack.use_dictionary(mut z: ZPack, dict: [u8]) {
 
 // ---------------------------------------------------------------- zstd
 
-priv const ZSTD_WINDOWS: [u8; 23] = [21, 19, 20, 21, 21, 21, 21, 21, 21, 22, 22, 22, 22, 22, 22, 22, 22, 23, 23, 23, 23, 23, 23]
-
-priv fn ZstdPack.open(mut z: ZstdPack, size: Option<u64>) {
-    let w = if z.window > 0 { z.window } else { ZSTD_WINDOWS[std.num.max(std.num.min(z.level, 22), 0).to_u64()].to_u64() }
-    if size is .Some(n) { while w > 10 && (1u64 << (w - 1)) >= n + z.dict.len() { w -= 1 } }
-    let o = std.compress.zstd.EncodeOptions { window_log: w, checksum: z.checksum, content_size: if z.sized { size } else { .None } }
-    z.emitted = false
-    z.window_used = w
-    z.size = o.content_size
-    z.head_at = z.staged.len()
-    z.headless = true
-    if z.dict.len() == 0 { z.e = .Some(std.compress.zstd.Encoder.with_options(o)); return }
-    let d = try std.compress.zstd.Dict.parse(z.dict.view_of())
-    z.e = match d {
-        .Ok(x) => .Some(std.compress.zstd.Encoder.with_dict(o, x)),
-        .Err(_) => .Some(std.compress.zstd.Encoder.with_options(o)),
-    }
-}
-
-/// The encoder writes a header with fields of full width; this puts the shortest one in its place.
-priv fn ZstdPack.shorten_header(mut z: ZstdPack) {
-    let at = z.head_at
-    if !z.headless || z.staged.len() < at + 6 { return }
-    z.headless = false
-    let d = z.staged[at + 4].to_u64()
-    let id_len = [0u64, 1u64, 2u64, 4u64][d & 3]
-    let id: u64 = 0
-    for i in 0..id_len { id |= z.staged[at + 6 + i].to_u64() << (8 * i) }
-    let rest = at + 6 + id_len + [0u64, 2u64, 4u64, 8u64][d >> 6]
-    let head: Vec<u8> = z.staged.slice(0, at)
-    std.compress.zstd.write_frame_header(std.compress.zstd.EncodeOptions { window_log: z.window_used, checksum: z.checksum, content_size: z.size }, id.to_u32(), true, mut head)
-    head.push_bytes(z.staged.view_of()[rest..z.staged.len()])
-    z.staged = head
-}
-
 /// op: ZSTD_e_continue, _flush or _end.
 priv fn ZstdPack.run(mut z: ZstdPack, input: [u8], op: i64) {
-    if z.e is .None {
+    if z.e.len() == 0 {
         // an end with nothing new closes no second frame
         if input.len() == 0 && z.frames > 0 { return }
-        let size = z.pledged
+        let size: Option<u64> = if z.frames == 0 { z.pledged } else { .None }
         if size is .None && op == 2 { size = .Some(input.len()) }
-        z.open(size)
+        z.e.push(bode.zstd.Encoder.new(z.o, size, z.dict.view_of()))
+        if z.e[0].bad_dict { z.fault = .Some(ZFault { msg: "Dictionary is corrupted", code: "ZSTD_error_dictionary_corrupted", errno: 30 }); return }
     }
-    let move_out: Vec<u8> = std.mem.take(mut z.staged)
-    let closed = false
-    let held = std.mem.replace(mut z.e, .None)
-    if held is .Some(_) {
-        let .Some(e) = move held else { return }
-        e.push(input, mut move_out)
-        if op == 1 { e.flush(mut move_out) }
-        if op == 2 {
-            let expected = z.pledged ?? e.bytes_in()
-            if e.bytes_in() != expected { z.failed = true }
-            let r = try e.finish_reuse(mut move_out)
-            if r is .Err(_) { z.failed = true }
-            closed = true
-        }
-        if !closed { z.e = .Some(e) }
-    }
-    z.staged = move_out
-    z.shorten_header()
-    if closed { z.frames += 1; z.pledged = .None }
+    z.e[0].push(input, op)
+    if z.e[0].out.len() > 0 { if z.out.len() == 0 { std.mem.swap(mut z.out, mut z.e[0].out) } else { z.out.push_bytes(z.e[0].out.view_of()); z.e[0].out.clear() } }
+    if z.e[0].wrong { z.fault = .Some(ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 }) }
+    if op == 2 { z.e.clear(); z.frames += 1 }
 }
 
 /// Walks the frame format so that the decoder gets exactly the bytes of one frame.
@@ -280,8 +222,8 @@ priv fn ZstdUnpack.another(z: ZstdUnpack) -> bool {
 priv fn zstd_fault(e: std.compress.zstd.Error) -> ZFault {
     let (msg, code, errno) = match e {
         .BadMagic => ("Unknown frame descriptor", "ZSTD_error_prefix_unknown", 10i64),
-        .UnsupportedDict => ("Dictionary is corrupted", "ZSTD_error_dictionary_corrupted", 30i64),
-        .DictMismatch => ("Dictionary mismatch", "ZSTD_error_dictionary_wrong", 32i64),
+        // a frame that names a dictionary when there is none, or another one
+        .UnsupportedDict | .DictMismatch => ("Dictionary mismatch", "ZSTD_error_dictionary_wrong", 32i64),
         .WindowTooLarge => ("Frame requires too much memory for decoding", "ZSTD_error_frameParameter_windowTooLarge", 16i64),
         .ChecksumMismatch => ("Restored data doesn't match checksum", "ZSTD_error_checksum_wrong", 22i64),
         _ => ("Data corruption detected", "ZSTD_error_corruption_detected", 20i64),
@@ -347,16 +289,11 @@ priv fn ZStream.write(mut s: ZStream, input: [u8], flush: i64, room: u64) -> (Ve
         },
         .ZsPack(z0) => {
             let z = z0
-            if input.len() > 0 || sent == 0 { z.run(input, flush) }
+            if input.len() > 0 || sent == 0 && z.out.len() == 0 { z.run(input, flush) }
             taken = input.len()
-            if z.failed { fault = .Some(ZFault { msg: "Src size is incorrect", code: "ZSTD_error_srcSize_wrong", errno: 72 }) }
-            // 18 bytes is the longest frame header
-            if flush != 0 || z.staged.len() > 18 || z.e is .None || sent > 0 {
-                let n = hand_over(z.staged.view_of()[sent..z.staged.len()], mut out, room)
-                if n > 0 { z.emitted = true }
-                sent += n
-                if sent == z.staged.len() { z.staged.clear(); sent = 0 }
-            }
+            fault = std.mem.replace(mut z.fault, .None)
+            sent += hand_over(z.out.view_of()[sent..z.out.len()], mut out, room)
+            if sent == z.out.len() { z.out.clear(); sent = 0 }
             s.engine = .ZsPack(z)
         },
         .Inflate(z0) => {
@@ -490,12 +427,22 @@ pub fn Vm.sys_zlib(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             vm.new_zstream(ZStream { mode: i0, engine, dict })
         },
         122 => {
-            let dict = vm.bytes_arg(vm.arg(base, argc, 6))
+            let dict = vm.bytes_arg(vm.arg(base, argc, 3))
             let s = ZStream { mode: i0, dict }
             if i0 == 10 {
-                let pledged: Option<u64> = if vm.arg(base, argc, 5) is .Num(n) { .Some(n.to_u64()) } else { .None }
-                s.engine = .ZsPack(ZstdPack { level: i1, window: i2.to_u64(), checksum: i3 != 0, sized: i4 != 0, pledged, promised: pledged, dict: s.dict.clone() })
-            } else { s.wbits = i2.to_u64(); s.engine = .ZsUnpack(zstd_unpack(s.wbits, s.dict.view_of())) }
+                let pledged: Option<u64> = if vm.arg(base, argc, 2) is .Num(n) { .Some(n.to_u64()) } else { .None }
+                let list = [0i64; 16]
+                if vm.arg(base, argc, 1) is .Obj(l) { for i in 0..16u64 { if vm.dense_get(l, i) is .Num(n) { list[i] = n.to_i64() } } }
+                let o = bode.zstd.Options { level: list[0], checksum: list[8] != 0, sized: list[9] != 0, named: list[15] != 0, far: list[10].to_u8(),
+                    far_hash: list[11].to_u64(), far_min: list[12].to_u64(), far_bucket: list[13].to_u64(), far_rate: list[14].to_u64() }
+                o.own = bode.zstd.Params { window: list[1].to_u64(), hash: list[2].to_u64(), chain: list[3].to_u64(), search: list[4].to_u64(), min_match: list[5].to_u64(),
+                    target: list[6].to_u64(), strategy: list[7].to_u64() }
+                s.engine = .ZsPack(ZstdPack { o, pledged, dict: s.dict.clone() })
+            } else {
+                if !bode.zstd.dictionary_fits(s.dict.view_of()) { return vm.num(-1) }
+                s.wbits = i1.to_u64()
+                s.engine = .ZsUnpack(zstd_unpack(s.wbits, s.dict.view_of()))
+            }
             vm.new_zstream(s)
         },
         123 => {
@@ -587,7 +534,7 @@ priv fn ZStream.set_up(mut s: ZStream, wbits: u64, level: i64, mem_level: u64, s
 priv fn ZStream.reset(mut s: ZStream) -> bool {
     let partly = match s.engine {
         .Pack(z) => s.mode == ZM_GZIP && z.header && !z.done,
-        .ZsPack(z) => z.e is .Some(_) && z.emitted,
+        .ZsPack(z) => z.e.len() > 0 && z.e[0].is_begun(),
         _ => false,
     }
     if partly { return false }
@@ -610,7 +557,7 @@ priv fn ZStream.reset(mut s: ZStream) -> bool {
         },
         .BrPack(p) => .BrPack(BrEncoder.new(p.quality, p.wbits, d.view_of())),
         .BrUnpack(_) => .BrUnpack(BrDecoder { dict: d }),
-        .ZsPack(p) => .ZsPack(ZstdPack { level: p.level, window: p.window, checksum: p.checksum, sized: p.sized, pledged: p.promised, promised: p.promised, dict: d }),
+        .ZsPack(p) => .ZsPack(ZstdPack { o: p.o, pledged: p.pledged, dict: d }),
         .ZsUnpack(_) => .ZsUnpack(zstd_unpack(s.wbits, d.view_of())),
     }
     true
