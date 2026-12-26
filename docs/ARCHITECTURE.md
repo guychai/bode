@@ -767,15 +767,18 @@ compiled. One pass over the interpreter's instructions, whole functions at a tim
 - **Registers.** r15 `WasmStore.state` (`WS_*`), rbx the frame, r14 and r13 the address and length of the first memory; rax and xmm0 within an instruction; the others hold values. Nothing
   survives a call in a register. In loops the values used most stay in the same registers from round to round.
 - **Memory accesses.** Every address is compared with the current length. A 32-bit address plus the offset is worked out in 64 bits, so it cannot wrap; 64-bit addresses are checked for that.
-  A check is left out only if the same slot was already checked in this stretch of code for as many bytes, or a constant address lies within the memory's minimum. No guard pages:
+  `Wj.address` makes sure of the 32 bits itself and does not rely on the rest of the compiler. A check is left out only if the same slot was already checked in this stretch of code for as many bytes, or a constant address lies within the memory's minimum. No guard pages:
   they would take address space. Whatever may change a memory (calls, `memory.grow`) reloads r14 and r13.
 - **Calls** of functions of the same module are machine calls through a table (`WasmModule.natives`), in which functions without machine code have `slow`. `call_indirect` compares
   the table's length, null, the type and the instance, and leaves for all that is not plain. Every function checks the end of the stack; `wasm_limit` ties that to the machine's stack too.
 - **Entry and exit are a call and its return** as the processor sees them (`wasm_shared_code`). Otherwise it foretells all returns of the program wrongly up to there, which costs more than the call.
 - **`wasm_quick`** is the short way from JavaScript to a compiled function whose parameters are plain numbers.
 - **Memory for code** is a region of its own, up to 64 MB, writable or executable, never both. When it is full, all code is dropped (`wasm_drop_code`).
-- **What stays with `wasm_ext`**: garbage-collected objects, atomics, exceptions, bulk operations, several memories and 64-bit ones, a few vector instructions.
-- **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `BODE_JIT=log` tells what is compiled.
+- **Structs and arrays.** `WasmStore.places` has the address, type and length for each object of the engine that is one, `WasmStore.rows` the supertypes of each type by depth.
+  Fields, elements, lengths and casts to types of a module need no more than these.
+- **What stays with `wasm_ext`**: making objects, atomic operations other than loads, bulk operations, exceptions, memories after the first, casts to abstract types, a few vector
+  instructions.
+- **For tests**: `BODE_JIT=always` compiles at the first call, `always,count` also leaves after a few instructions all the time, `always,small` has room for a few functions only, `BODE_JIT=log` tells what is compiled.
   `node tools/wasmfuzz.mjs` compares random modules in all of these and in Node; `--case SEED` makes a small one of what it found.
 
 **`node:wasi`** (`lib/wasi.js`, `lib/internal/wasi.js`) has the system calls of preview 1 in JavaScript.
