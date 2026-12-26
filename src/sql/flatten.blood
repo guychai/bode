@@ -85,6 +85,7 @@ fn Gen.flatten(mut g: Gen, sel: u32) -> u32 needs { Sys } fails { SqlErr } {
     while i < g.a.srcs[g.a.sels[sel.to_u64()].src.to_u64()].items.len() {
         let p = g.a.sels[sel.to_u64()]
         let src = p.src.to_u64()
+        g.inner_join(p.where_, src, i)
         let it = g.a.srcs[src].items[i]
         if it.sel == 0 { i += 1; continue }
         let n = g.a.srcs[src].items.len()
@@ -95,6 +96,76 @@ fn Gen.flatten(mut g: Gen, sel: u32) -> u32 needs { Sys } fails { SqlErr } {
         i += 1
     }
     g.a.sels[sel.to_u64()].src
+}
+/// If WHERE cannot be true where table `i` has a row of NULLs, joins that would add such rows are plain ones.
+fn Gen.inner_join(mut g: Gen, cond: u32, src: u64, i: u64) {
+    let it = g.a.srcs[src].items[i]
+    let left_of = (it.jt & JT_LTORJ) != 0
+    if cond == 0 || (it.jt & (JT_LEFT | JT_LTORJ)) == 0 || !g.needs_row(cond, it.cur, left_of) { return }
+    if (it.jt & JT_LEFT) != 0 {
+        if (it.jt & JT_RIGHT) != 0 { g.a.srcs[src].items[i].jt = it.jt & ~JT_LEFT }
+        else { g.a.srcs[src].items[i].jt = it.jt & ~(JT_LEFT | JT_OUTER); g.unset_join(cond, it.cur, left_of) }
+    }
+    if !left_of { return }
+    let n = g.a.srcs[src].items.len()
+    for j in i + 1..n {
+        let y = g.a.srcs[src].items[j]
+        if (y.jt & JT_RIGHT) == 0 { continue }
+        if (y.jt & JT_LEFT) != 0 { g.a.srcs[src].items[j].jt = y.jt & ~JT_RIGHT }
+        else { g.a.srcs[src].items[j].jt = y.jt & ~(JT_RIGHT | JT_OUTER); g.unset_join(cond, y.cur, true) }
+    }
+    let j = n
+    while j > 0 {
+        j -= 1
+        g.a.srcs[src].items[j].jt &= ~JT_LTORJ
+        if (g.a.srcs[src].items[j].jt & JT_RIGHT) != 0 { break }
+    }
+}
+/// Whether a condition is only true if table `cur` has a real row.
+fn Gen.needs_row(g: Gen, cond: u32, cur: i32, left_of: bool) -> bool {
+    let e = cond
+    loop {
+        let x = g.a.e(e)
+        if e == 0 { return false }
+        if x.op == .Collate { e = x.l; continue }
+        if x.op == .Fn && g.a.len(x.list) > 0 { let f = lower_name(g.a.text(x.s)); if f == "likely" || f == "unlikely" || f == "likelihood" { e = g.a.item(x.list, 0).e; continue } }
+        if x.op == .NotNull { return g.null_with(x.l, cur, left_of) }
+        if x.op != .And { return g.null_with(e, cur, left_of) }
+        if g.needs_row(x.l, cur, left_of) { return true }
+        e = x.r
+    }
+}
+/// Whether an expression is NULL or false if table `cur` has a row of NULLs, as far as is easily seen.
+fn Gen.null_with(g: Gen, e: u32, cur: i32, left_of: bool) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if (x.flags & EF_OUTER_ON) != 0 || ((x.flags & EF_INNER_ON) != 0 && left_of) { return false }
+    match x.op {
+        .Col => return x.tab == cur,
+        .And | .Or => return g.null_with(x.l, cur, left_of) && g.null_with(x.r, cur, left_of),
+        // "x NOT IN ()" is true
+        .In => return x.sel == 0 && g.a.len(x.list) > 0 && g.null_with(x.l, cur, left_of),
+        .Between => return g.null_with(x.l, cur, left_of) || (g.null_with(g.a.item(x.list, 0).e, cur, left_of) && g.null_with(g.a.item(x.list, 1).e, cur, left_of)),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            // virtual tables may take x = NULL as they like
+            for k in [x.l, x.r] { let y = g.a.e(k); if y.op == .Col && y.of.some() && y.of.db != DB_EPHEMERAL && g.table_kind(y.of) == 'x' { return false } }
+        },
+        .Not | .BitAnd | .BitOr | .Shl | .Shr | .Plus | .Minus | .Mul | .Div | .Rem | .Concat | .Neg | .UPlus | .BitNot | .Collate | .Cast | .IfNullRow => (),
+        _ => return false,
+    }
+    g.null_with(x.l, cur, left_of) || g.null_with(x.r, cur, left_of)
+}
+/// The ON conditions of table `cur` become those of a plain join.
+fn Gen.unset_join(mut g: Gen, e: u32, cur: i32, nulls: bool) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    let f = x.flags
+    if (f & EF_OUTER_ON) != 0 && x.join == cur { f = (f & ~EF_OUTER_ON) | EF_INNER_ON }
+    if x.op == .Col && x.tab == cur && !nulls { f &= ~EF_CAN_NULL }
+    g.a.ex[e.to_u64()].flags = f
+    g.unset_join(x.l, cur, nulls)
+    g.unset_join(x.r, cur, nulls)
+    for i in 0..g.a.len(x.list) { g.unset_join(g.a.item(x.list, i).e, cur, nulls) }
 }
 /// Aggregates like group_concat() see the order of rows.
 fn Gen.order_matters(g: Gen, sel: u32) -> bool { let s = g.a.sels[sel.to_u64()]; s.aggregate }
