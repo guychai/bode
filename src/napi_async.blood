@@ -1,8 +1,7 @@
 /// Node-API: what happens later. Asynchronous work, thread-safe functions, async contexts, cleanup hooks and libuv handles.
 ///
 /// The event loop is JavaScript (lib/internal/loop.js), so lib/internal/addons.js does the waiting and tells us when to
-/// go on (`sys.addon*`, node_napi.blood). Work runs on threads whose whole program is `bode_worker` of the library:
-/// they take jobs from a pipe and write them back to another one, and never see the Vm.
+/// go on (`sys.addon*`, node_napi.blood). Work runs in the thread pool (pool.blood), between the jobs of the runtime itself.
 namespace bode
 
 // Functions of lib/internal/addons.js, by their place in the list it gives.
@@ -25,8 +24,8 @@ pub const HOST_REPORT: u64 = 14
 pub const HOST_V8: u64 = 15
 
 pub const WORK_IDLE: u8 = 0
+/// Queued or running.
 pub const WORK_QUEUED: u8 = 1
-pub const WORK_RUNNING: u8 = 2
 
 /// napi_async_work, or a uv_queue_work when `env` is NONE.
 pub struct NapiWork {
@@ -52,15 +51,6 @@ pub struct NapiHook { id: u64, kind: u8, env: u32, call: u64, arg: u64 }
 pub struct NapiAsync {
     works: Vec<NapiWork> = []
     works_free: Vec<u32> = []
-    waiting: std.VecDeque<u32> = std.VecDeque.new()
-    running: u32 = 0
-    threads: u32 = 0
-    /// UV_THREADPOOL_SIZE
-    max_threads: u32 = 4
-    /// The descriptors of the two pipes: jobs to read, results to write (both in a block for the threads), jobs to write, results to read.
-    pipes: u64 = 0
-    jobs_out: i32 = -1
-    results: i32 = -1
     event: i32 = -1
     /// What napi_get_uv_event_loop gives: a block whose only use is to be passed back to us.
     uv_loop: u64 = 0
@@ -134,48 +124,20 @@ pub fn Vm.napi_free_work(mut vm: Vm, i: u32) {
 }
 
 pub fn Vm.napi_queue_work(mut vm: Vm, i: u32) needs { Io } fails { Bad, Throw } {
-    vm.node.napi.async.works[i.to_u64()].state = WORK_QUEUED
-    vm.node.napi.async.waiting.push_back(i)
-    vm.napi_pump()?
-    let wrap = vm.node.napi.async.works[i.to_u64()].wrap
+    let w = i.to_u64()
+    let (env, data) = (vm.node.napi.async.works[w].env, vm.node.napi.async.works[w].data)
+    let first = if env == NONE { data } else { vm.node.napi.envs[env.to_u64()].at }
+    if !vm.pool_call(vm.node.napi.async.works[w].execute, first, data, w) { fail Bad { status: NS_GENERIC_FAILURE } }
+    vm.node.napi.async.works[w].state = WORK_QUEUED
+    let wrap = vm.node.napi.async.works[w].wrap
     let _ = vm.napi_host(HOST_WORK_QUEUED, [.Num(i.to_f64()), wrap])?
 }
 
-/// Hands out work while there are idle threads. The rest waits here, where it can still be cancelled.
-pub fn Vm.napi_pump(mut vm: Vm) needs { Io } fails { Bad } {
-    if vm.node.napi.async.pipes == 0 {
-        let at = Native.malloc(32)
-        // O_CLOEXEC
-        if Native.pipe2(at + 8, 0x80000) != 0 || Native.pipe2(at + 16, 0x80000) != 0 { fail Bad { status: NS_GENERIC_FAILURE } }
-        poke32(at, peek32(at + 8))
-        poke32(at + 4, peek32(at + 20))
-        vm.node.napi.async.jobs_out = peek32(at + 12).cast_signed()
-        vm.node.napi.async.results = peek32(at + 16).cast_signed()
-        vm.node.napi.async.pipes = at
-    }
-    while vm.node.napi.async.running < vm.node.napi.async.max_threads {
-        let .Some(i) = vm.node.napi.async.waiting.pop_front() else { return }
-        let w = i.to_u64()
-        // cancelled in the meantime
-        if vm.node.napi.async.works[w].state != WORK_QUEUED { continue }
-        if vm.node.napi.async.threads <= vm.node.napi.async.running {
-            if !vm.napi_start_thread() {
-                if vm.node.napi.async.threads == 0 { fail Bad { status: NS_GENERIC_FAILURE } }
-                vm.node.napi.async.waiting.push_front(i)
-                return
-            }
-        }
-        vm.node.napi.async.works[w].state = WORK_RUNNING
-        vm.node.napi.async.running += 1
-        let env = vm.node.napi.async.works[w].env
-        let job = Native.malloc(32)
-        poke64(job, vm.node.napi.async.works[w].execute)
-        poke64(job + 8, if env == NONE { vm.node.napi.async.works[w].data } else { vm.node.napi.envs[env.to_u64()].at })
-        poke64(job + 16, vm.node.napi.async.works[w].data)
-        poke64(job + 24, w)
-        let _ = Native.write_word(vm.node.napi.async.jobs_out, job, 32)
-        Native.free(job)
-    }
+/// Takes work back that no thread has begun with.
+priv fn Vm.napi_unqueue(mut vm: Vm, i: u64) -> bool needs { Io } {
+    if vm.node.napi.async.works[i].state != WORK_QUEUED || !vm.pool_cancel(i) { return false }
+    vm.node.napi.async.works[i].state = WORK_IDLE
+    true
 }
 
 /// Starts a thread, which gets none of the signals: they are the main thread's.
@@ -193,27 +155,12 @@ pub fn start_quiet_thread(start: u64, arg: u64) -> bool needs { Io } {
     Native.free(old)
     failed == 0
 }
-priv fn Vm.napi_start_thread(mut vm: Vm) -> bool needs { Io } {
-    if !start_quiet_thread(vm.node.napi.worker, vm.node.napi.async.pipes) { return false }
-    vm.node.napi.async.threads += 1
-    true
-}
-
-/// The work done since the last call, by number.
-pub fn Vm.napi_work_done(mut vm: Vm) -> Vec<Value> needs { Io } {
-    let out: Vec<Value> = []
-    let block = Native.malloc(2048)
-    // the pipe has something to read, so this does not wait; results are written whole
-    let n = Native.read_word(vm.node.napi.async.results, block, 2048)
-    for k in 0..std.num.max(n, 0).to_u64() / 32 {
-        let i = peek64(block + k * 32 + 24)
-        vm.node.napi.async.running -= 1
-        vm.node.napi.async.works[i].state = WORK_IDLE
-        if vm.node.napi.async.works[i].used { out.push(.Num(i.to_f64())) } else { vm.node.napi.async.works_free.push(i.to_u32()); out.push(.Num(-1.0)) }
-    }
-    Native.free(block)
-    let _ = try vm.napi_pump()
-    out
+/// A thread is done with work `i`: its number for addonWorkComplete(), or -1 if it was deleted meanwhile.
+pub fn Vm.napi_work_over(mut vm: Vm, i: u64) -> Value {
+    vm.node.napi.async.works[i].state = WORK_IDLE
+    if vm.node.napi.async.works[i].used { return .Num(i.to_f64()) }
+    vm.node.napi.async.works_free.push(i.to_u32())
+    .Num(-1.0)
 }
 
 /// Tells the addon that its work is done, or was cancelled.
@@ -514,7 +461,7 @@ pub fn Vm.napi_later(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad,
             let i = vm.napi_work_of(a.at(1))?
             let w = vm.node.napi.async.works[i.to_u64()].wrap
             let _ = vm.napi_handle(w)
-            if vm.node.napi.async.works[i.to_u64()].state == WORK_QUEUED { vm.node.napi.async.works[i.to_u64()].state = WORK_IDLE; let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(-1.0)])? }
+            if vm.napi_unqueue(i.to_u64()) { let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(-1.0)])? }
             vm.napi_free_work(i)
             let _ = vm.napi_host(HOST_ASYNC_DESTROY, [w])?
         },
@@ -528,8 +475,7 @@ pub fn Vm.napi_later(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad,
             napi_given(a.at(1))?
             let i = vm.napi_work_of(a.at(1))?
             // what a thread has begun cannot be stopped
-            if vm.node.napi.async.works[i.to_u64()].state != WORK_QUEUED { fail Bad { status: NS_GENERIC_FAILURE } }
-            vm.node.napi.async.works[i.to_u64()].state = WORK_IDLE
+            if !vm.napi_unqueue(i.to_u64()) { fail Bad { status: NS_GENERIC_FAILURE } }
             let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(i.to_f64())])?
         },
         158 => { napi_given(a.at(1))?; poke64(a.at(1), vm.napi_loop()) },
@@ -614,8 +560,7 @@ pub fn Vm.napi_uv(mut vm: Vm, name: str, a: NapiArgs) -> u64 needs { Io } fails 
     if name == "uv_cancel" {
         let i = peek64(a.at(0) + 8)
         // UV_EBUSY
-        if i >= vm.node.napi.async.works.len() || vm.node.napi.async.works[i].state != WORK_QUEUED { return 0xFFFFFFF0 }
-        vm.node.napi.async.works[i].state = WORK_IDLE
+        if i >= vm.node.napi.async.works.len() || !vm.napi_unqueue(i) { return 0xFFFFFFF0 }
         let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(i.to_f64())])?
         return 0
     }

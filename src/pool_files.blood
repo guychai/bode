@@ -1,0 +1,328 @@
+/// Operations on files as jobs of the thread pool (pool.blood): the system calls of node_bind.blood with arguments of their own, and
+/// those made of several calls, which a thread does in one go. `node:fs` uses the latter for its synchronous functions as well.
+///
+///     readFile(path or descriptor, flags): the bytes; [step, errno] with step 0 open, 1 stat, 2 read; [3, size] when it is too
+///         large; -1000 for what may have to wait for another process, which is then not opened
+///     writeFile(path or descriptor, data, flags, mode, sync): 0, or [step, errno] with step 0 open, 1 write, 2 fsync; -1000 for a FIFO
+///     copyFile(from, to, mode): 0 or errno
+///     removeTree(path, whether it is a directory): 0, or [errno, path]
+///     openPlain(path, flags, mode): as open(), but -1000 for a FIFO
+///     readv(fd, views, position), writev(fd, views, position)
+namespace bode
+
+priv const WAITS: i64 = -1000
+/// So much is read or written before others get their turn.
+priv const FILE_PIECE: u64 = 524288
+/// The largest file there is a Buffer for: 2 ** 31 - 1.
+priv const FILE_MAX: u64 = 0x7FFFFFFF
+
+pub struct FileCall {
+    k: u32
+    /// The arguments that are numbers, and up to two that are paths.
+    n: Vec<i64>
+    a: Vec<u8> = []
+    b: Vec<u8> = []
+    got: Got = .Nothing
+    /// Between two pieces: the descriptor, whether it is ours, what was read so far, and how much there will be.
+    fd: i32 = -1
+    own: bool = false
+    begun: bool = false
+    buf: Vec<u8> = []
+    at: u64 = 0
+    size: u64 = 0
+    /// Directories to remove, with what is left in them.
+    dirs: Vec<(Vec<u8>, Vec<(Vec<u8>, u8)>)> = []
+}
+
+pub fn Vm.file_args(vm: Vm, k: u32, base: u64, argc: u64) -> FileCall {
+    let n: Vec<i64> = []
+    for i in 0..6 { n.push(vm.int_arg(base, argc, i)) }
+    let c = FileCall { k, n }
+    let a0 = vm.arg(base, argc, 0)
+    // path operations have a number first; the data of write, writeFile and writev goes another way
+    if k == 4 || k == 5 || k == 6 { c.a = vm.bytes_arg(vm.arg(base, argc, 1)); if k == 6 { c.b = vm.bytes_arg(vm.arg(base, argc, 2)) } }
+    else if !(a0 is .Num(_)) { c.a = vm.bytes_arg(a0) }
+    if k == 597 { c.b = vm.bytes_arg(vm.arg(base, argc, 1)) }
+    if a0 is .Num(n0) { if k == 10 || k == 595 || k == 596 { c.fd = n0.to_i32() } } else { c.own = true }
+    if k == 600 { for b in vm.bytes_list(vm.arg(base, argc, 1)) { c.size += b.len() } }
+    c
+}
+
+pub fn Vm.names_value(mut vm: Vm, move list: Vec<(Vec<u8>, u8)>, raw: bool) -> Value {
+    let names = list
+    let out = vm.new_array([])
+    vm.handles.push(.Obj(out))
+    for i in 0..names.len() {
+        let ty = names[i].1
+        let name = std.mem.take(mut names[i].0)
+        let nv = if raw { vm.buffer_from(move name) } else { vm.new_str(decode_utf8(name.view_of())) }
+        vm.array_push(out, nv)
+        vm.array_push(out, .Num(ty.to_f64()))
+    }
+    vm.handles.truncate(vm.handles.len() - 1)
+    .Obj(out)
+}
+
+/// The names in a directory with their types, sorted by their bytes as libuv does; or an errno.
+pub fn list_directory(path: [u8]) -> (i64, Vec<(Vec<u8>, u8)>) needs { Libc } {
+    let names: Vec<(Vec<u8>, u8)> = []
+    let fd = sys_path(SP_OPEN, path, 0x10000, 0)
+    if fd < 0 { return (fd, names) }
+    let buf: Vec<u8> = Vec.filled(65536, 0u8)
+    let status: i64 = 0
+    loop {
+        let n = sys_getdents(fd.to_i32(), mut buf)
+        if n <= 0 { status = n; break }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let rec = buf[at + 16].to_u64() | (buf[at + 17].to_u64() << 8)
+            let ty = buf[at + 18]
+            let end = at + 19
+            while buf[end] != 0 { end += 1 }
+            let name = buf.slice(at + 19, end)
+            at += rec
+            if name.len() == 1 && name[0] == 46 || name.len() == 2 && name[0] == 46 && name[1] == 46 { continue }
+            names.push((name, ty))
+        }
+    }
+    let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
+    names.sort_by { a, b => a.0.cmp(b.0) }
+    (status, names)
+}
+
+priv fn file_kind(st: StatxBuf) -> u64 { (st.w[3] >> 32) & 0xF000 }
+priv const KIND_DIR: u64 = 0x4000
+priv const KIND_FILE: u64 = 0x8000
+/// Whether reading may have to wait: a FIFO, a socket, a device.
+priv fn may_wait(kind: u64) -> bool { kind == 0x1000 || kind == 0xC000 || kind == 0x2000 }
+
+priv fn failed_at(step: f64, r: i64) -> Got { .Nums([step, r.to_f64()]) }
+
+/// Waits until a descriptor that does not block can be read (1) or written (4).
+priv fn wait_for(fd: i32, events: u64) needs { Native, std.Unsafe } {
+    let at = Native.malloc(8)
+    poke64(at, (fd.to_i64() & 0xFFFFFFFF).to_u64() | (events << 32))
+    let _ = Native.poll_at(at, 1, -1)
+    Native.free(at)
+}
+
+/// Writes all of `data` from `at` on, or as much as makes a piece: how much, or an errno.
+priv fn write_piece(fd: i32, data: [u8], pos: i64, limit: u64) -> i64 needs { Native, Libc, std.Unsafe } {
+    let done: u64 = 0
+    let end = std.num.min(data.len(), limit)
+    while done < end {
+        let n = sys_write(fd, data[done..end], if pos < 0 { -1 } else { pos + done.to_i64() })
+        if n == -11 { wait_for(fd, 4); continue }
+        if n < 0 { return n }
+        done += n.to_u64()
+    }
+    done.to_i64()
+}
+
+/// Does the operation, or a piece of it: whether it is over. The result is in `got`.
+pub fn FileCall.run(mut c: FileCall, input: [u8], stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
+    let n0 = c.n[0].to_i32()
+    let (n1, n2, n3, n4) = (c.n[1], c.n[2], c.n[3], c.n[4])
+    match c.k {
+        0 => { c.got = .Num(sys_path(SP_OPEN, c.a.view_of(), n1, n2)) },
+        1 => { c.got = .Num(sys_fd(SF_CLOSE, n0, 0, 0)) },
+        2 => {
+            let b: Vec<u8> = Vec.filled(std.num.max(n3, 0).to_u64(), 0u8)
+            c.got = .Filled(sys_read(n0, mut b, n4), move b)
+        },
+        3 => { c.got = .Num(sys_write(n0, input, n4)) },
+        4 => {
+            let st = StatxBuf { w: [0; 32] }
+            let r = sys_stat(c.n[0].to_u8(), c.a.view_of(), n1.to_i32(), mut st)
+            c.got = if r < 0 { .Num(r) } else { .Nums(stat_numbers(st)) }
+        },
+        5 => { c.got = .Num(sys_path(c.n[0].to_u8(), c.a.view_of(), n2, n3)) },
+        6 => { c.got = .Num(sys_path2(c.n[0].to_u8(), c.a.view_of(), c.b.view_of())) },
+        7 => { c.got = .Num(sys_fd(c.n[0].to_u8(), n1.to_i32(), n2, n3)) },
+        8 => {
+            let buf: Vec<u8> = Vec.filled(4096, 0u8)
+            let r = sys_readlink(c.a.view_of(), mut buf)
+            if r < 0 { c.got = .Num(r) } else { buf.truncate(r.to_u64()); c.got = .Bytes(move buf) }
+        },
+        9 => { let (r, names) = list_directory(c.a.view_of()); c.got = if r < 0 { .Num(r) } else { .Names(move names) } },
+        10 => {
+            let t = TimePair { a_sec: n1, a_nsec: n2, m_sec: n3, m_nsec: n4 }
+            c.got = .Num(if c.own { sys_utimes(c.a.view_of(), t, c.n[5] != 0) } else { sys_futimes(c.fd, t) })
+        },
+        16 => {
+            let w = Words32 { w: [0; 32] }
+            let r = sys_statfs(c.a.view_of(), mut w)
+            let out: Vec<f64> = []
+            for i in 0..7u64 { out.push(w.w[i].to_f64()) }
+            c.got = if r < 0 { .Num(r) } else { .Nums(move out) }
+        },
+        595 => return c.read_file(stop),
+        596 => return c.write_file(input, stop),
+        597 => { c.got = .Num(copy_file(c.a.view_of(), c.b.view_of(), n2)) },
+        598 => return c.remove_tree(),
+        599 => {
+            let st = StatxBuf { w: [0; 32] }
+            // O_NONBLOCK does not wait
+            let fifo = n1 & 0x800 == 0 && sys_stat(0, c.a.view_of(), 0, mut st) >= 0 && file_kind(st) == 0x1000
+            c.got = .Num(if fifo { WAITS } else { sys_path(SP_OPEN, c.a.view_of(), n1, n2) })
+        },
+        600 => {
+            let b: Vec<u8> = Vec.filled(c.size, 0u8)
+            c.got = .Filled(sys_read(n0, mut b, n2), move b)
+        },
+        601 => { c.got = .Num(sys_write(n0, input, n2)) },
+        _ => {},
+    }
+    true
+}
+
+priv fn FileCall.end(mut c: FileCall, move got: Got) -> bool needs { Libc } {
+    if c.own && c.fd >= 0 { let _ = sys_fd(SF_CLOSE, c.fd, 0, 0); c.fd = -1 }
+    c.got = move got
+    true
+}
+
+priv fn FileCall.read_file(mut c: FileCall, stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
+    if stop { return c.end(.Nothing) }
+    if !c.begun {
+        c.begun = true
+        let st = StatxBuf { w: [0; 32] }
+        let r = sys_stat(if c.own { 0 } else { 2 }, c.a.view_of(), c.fd, mut st)
+        if r >= 0 && may_wait(file_kind(st)) { c.own = false; return c.end(.Num(WAITS)) }
+        if c.own {
+            let fd = sys_path(SP_OPEN, c.a.view_of(), c.n[1], 0x1B6)
+            if fd < 0 { return c.end(failed_at(0.0, fd)) }
+            c.fd = fd.to_i32()
+            r = sys_stat(2, [], c.fd, mut st)
+        }
+        if r < 0 { return c.end(failed_at(1.0, r)) }
+        if file_kind(st) == KIND_DIR { return c.end(failed_at(2.0, -21)) }
+        c.size = if file_kind(st) == KIND_FILE { st.w[5] } else { 0 }
+        if c.size > FILE_MAX { return c.end(.Nums([3.0, c.size.to_f64()])) }
+        c.buf = Vec.filled(if c.size > 0 { c.size } else { 65536 }, 0u8)
+    }
+    let piece = c.at + FILE_PIECE
+    loop {
+        if c.at == c.buf.len() {
+            if c.size > 0 && c.at == c.size { break }
+            if c.at > FILE_MAX { return c.end(.Nums([3.0, c.at.to_f64()])) }
+            c.buf.resize_u8(c.at * 2, 0u8)
+        }
+        if c.at >= piece { return false }
+        let n = sys_read(c.fd, mut c.buf[c.at..std.num.min(c.buf.len(), piece)], -1)
+        if n == -11 { wait_for(c.fd, 1); continue }
+        if n < 0 { return c.end(failed_at(2.0, n)) }
+        if n == 0 { break }
+        c.at += n.to_u64()
+    }
+    let b = std.mem.replace(mut c.buf, [])
+    // most of the room was for nothing
+    if c.at < b.len() / 2 { b = b.slice(0, c.at) } else { b.truncate(c.at) }
+    c.end(.Bytes(move b))
+}
+
+priv fn FileCall.write_file(mut c: FileCall, data: [u8], stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
+    if stop { return c.end(.Nothing) }
+    if !c.begun {
+        c.begun = true
+        if c.own {
+            let st = StatxBuf { w: [0; 32] }
+            if sys_stat(0, c.a.view_of(), 0, mut st) >= 0 && file_kind(st) == 0x1000 { c.own = false; return c.end(.Num(WAITS)) }
+            let fd = sys_path(SP_OPEN, c.a.view_of(), c.n[2], c.n[3])
+            if fd < 0 { return c.end(failed_at(0.0, fd)) }
+            c.fd = fd.to_i32()
+        }
+    }
+    let r = write_piece(c.fd, data[c.at..data.len()], -1, FILE_PIECE)
+    if r < 0 { return c.end(failed_at(1.0, r)) }
+    c.at += r.to_u64()
+    if c.at < data.len() { return false }
+    if c.n[4] != 0 {
+        let r = sys_fd(SF_FSYNC, c.fd, 0, 0)
+        if r < 0 { return c.end(failed_at(2.0, r)) }
+    }
+    c.end(.Num(0))
+}
+
+/// The numbers of the copy modes: 1 not over a file that exists, 4 only as a clone, which no file system here does.
+priv fn copy_file(from: [u8], to: [u8], mode: i64) -> i64 needs { Native, Libc, std.Unsafe } {
+    let a = sys_path(SP_OPEN, from, 0, 0)
+    if a < 0 { return a }
+    let r = copy_from(a.to_i32(), to, mode)
+    let _ = sys_fd(SF_CLOSE, a.to_i32(), 0, 0)
+    r
+}
+priv fn copy_from(a: i32, to: [u8], mode: i64) -> i64 needs { Native, Libc, std.Unsafe } {
+    let st = StatxBuf { w: [0; 32] }
+    let r = sys_stat(2, [], a, mut st)
+    if r < 0 { return r }
+    if file_kind(st) == KIND_DIR { return -21 }
+    if mode & 4 != 0 { return -95 }
+    let ds = StatxBuf { w: [0; 32] }
+    // the same file: the same device and inode
+    if sys_stat(0, to, 0, mut ds) >= 0 && ds.w[17] == st.w[17] && ds.w[4] == st.w[4] && mode & 1 == 0 { return 0 }
+    let perm = ((st.w[3] >> 32) & 0xFFF).to_i64()
+    // O_WRONLY | O_CREAT, then O_EXCL or O_TRUNC
+    let b = sys_path(SP_OPEN, to, 0x41 | (if mode & 1 != 0 { 0x80 } else { 0x200 }), perm)
+    if b < 0 { return b }
+    // not every file system has permissions to set
+    let _ = sys_fd(SF_FCHMOD, b.to_i32(), perm, 0)
+    let buf: Vec<u8> = Vec.filled(std.num.min(1048576, std.num.max(65536, st.w[5])), 0u8)
+    let status: i64 = 0
+    loop {
+        let n = sys_read(a, mut buf, -1)
+        if n <= 0 { status = n; break }
+        let w = write_piece(b.to_i32(), buf.view_of()[0..n.to_u64()], -1, std.u64.MAX)
+        if w < 0 { status = w; break }
+    }
+    let _ = sys_fd(SF_CLOSE, b.to_i32(), 0, 0)
+    status
+}
+
+/// Removes a file, or a directory with all that is in it; what others remove meanwhile is no error, but for the path itself when
+/// that is a file.
+priv fn FileCall.remove_tree(mut c: FileCall) -> bool needs { Libc } {
+    if !c.begun {
+        c.begun = true
+        if c.n[1] == 0 {
+            let r = sys_path(SP_UNLINK, c.a.view_of(), 0, 0)
+            c.got = if r < 0 { .Failed(r, c.a.clone()) } else { .Num(0) }
+            return true
+        }
+        let r = c.enter_dir(c.a.clone())
+        if r < 0 { c.got = .Failed(r, c.a.clone()); return true }
+    }
+    let left: u64 = 256
+    while c.dirs.len() > 0 {
+        if left == 0 { return false }
+        left -= 1
+        let top = c.dirs.len() - 1
+        if c.dirs[top].1.try_pop() is .Some((name, ty)) {
+            let path = c.dirs[top].0.clone()
+            path.push(47u8)
+            path.push_bytes(name.view_of())
+            let dir = ty == 4
+            if ty == 0 {
+                let st = StatxBuf { w: [0; 32] }
+                dir = sys_stat(1, path.view_of(), 0, mut st) >= 0 && file_kind(st) == KIND_DIR
+            }
+            let r = if dir { c.enter_dir(path.clone()) } else { sys_path(SP_UNLINK, path.view_of(), 0, 0) }
+            if r < 0 && r != -2 { c.got = .Failed(r, move path); return true }
+        } else {
+            let .Some((path, _)) = c.dirs.try_pop() else { break }
+            let r = sys_path(SP_RMDIR, path.view_of(), 0, 0)
+            if r < 0 && r != -2 { c.got = .Failed(r, move path); return true }
+        }
+    }
+    c.got = .Num(0)
+    true
+}
+
+/// Goes into a directory; one that is gone is no error.
+priv fn FileCall.enter_dir(mut c: FileCall, move path: Vec<u8>) -> i64 needs { Libc } {
+    let (r, names) = list_directory(path.view_of())
+    if r == -2 { return 0 }
+    if r < 0 { return r }
+    c.dirs.push((path, names))
+    0
+}

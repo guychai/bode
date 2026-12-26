@@ -363,6 +363,36 @@ In `lib/internal`, on top of the records above:
   `module.stripTypeScriptTypes()` in both over a directory of TypeScript files.
 - **WebAssembly modules** can be imported like others, and with `import source`; see [WebAssembly](#webassembly).
 
+## The thread pool
+
+What would hold up the event loop is done by threads, up to `UV_THREADPOOL_SIZE` of them (4), which are started when jobs
+come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the work of native addons, in one queue as in libuv.
+
+| File | Contents |
+|---|---|
+| `src/pool.blood` | The queue, the threads, handing jobs over and taking results back, lending bytes |
+| `src/pool_files.blood`, `crypto_call.blood` | What the jobs for files and for cryptography do |
+| `lib/internal/pool.js` | Jobs for the library: requests, computations made of several jobs, delivery in the poll phase |
+
+- **A job never touches the engine**: no `Vm`, no object, no string or buffer of the heap. It is a `PoolJob`, whose data
+  is its own, and belongs to one thread at a time; the queue's mutex decides which. The state of a compressor or a hash moves into
+  the job and back. Blood's allocator is made for values that one thread makes and another frees; the threads never
+  end, so none of their pages ever changes its owner. They block all signals.
+- **Input is copied, or lent from 256 KB on** (`Vm.lend`): the `Vec` of the buffer moves into the pool's `pins`, and the
+  buffer keeps one over the same memory, like one of an addon. So it may be detached, transferred or collected meanwhile, and
+  the bytes stay until the job is over. Buffers that can change their length, shared memory and memory of WebAssembly are
+  copied. The program may write to lent bytes, as in Node, so a job must not count on reading the same twice.
+- **Results** are written into the program's buffer by the main thread, when they are delivered.
+- **Operations in `lib/`** are `once` (a native call and what to make of its result) or `several` (a generator that yields
+  native calls). Both can be done at once, for the functions that end in `Sync`. The generator runs on the main
+  thread, so between two calls it may use anything. Calls after the first go to the head of the queue.
+- **Long jobs on files are done in pieces** (512 KB, or 256 entries of a tree), and the next piece waits behind the other jobs.
+- **What could wait for another process does not take a thread**, unlike in Node: the loop watches pipes and terminals, and tries
+  again to open a FIFO that has no reader.
+- **At the end of the process** all jobs are waited for, also those that no thread has begun with, as in Node; `process.abort()` does not wait.
+- Still on the main thread: `fs.watchFile`, `sqlite.backup()`, `fs.glob`, and the entries that `Dir` hands out one by one.
+- `tests/smoke/pool.js` mixes all kinds of jobs at random. Run some hundreds of it after a change here.
+
 ## HTTP
 
 - **Scanner** (`src/node_http.blood`, `sys.httpParse`): HTTP/1.1 with the rules, states and error
@@ -460,8 +490,10 @@ Node's tests find out whether there is cryptography.
 | `lib/internal/crypto/der.js`, `x509.js`, `pkcs12.js` | ASN.1, certificates, PKCS#12 |
 | `lib/internal/crypto/webidl.js`, `webkeys.js`, `webcrypto.js` | WebCrypto: algorithm dictionaries, what is done with each algorithm, the classes |
 
-- **There is no thread pool.** Asynchronous functions compute at once and deliver from the event loop, so
-  generating a large RSA key or a slow password hash holds up everything else.
+- **Asynchronous functions compute in the thread pool** (see "The thread pool"); those of TLS and all that end in `Sync` do it
+  at once. What takes long is written once, as a generator that yields the native calls: `runJob` gives them to
+  the pool, `perform` calls them. A computation of its own is `CryptoCall` (`src/crypto_call.blood`), with copies of all
+  its bytes, which are wiped afterwards. Bytes of the caller that a generator needs after its first call must be copied.
 - **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
   register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
   Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
@@ -550,7 +582,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   on a system without such a file nothing is trusted until `ca` is given.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
-- **Everything runs on the main thread**, so handshakes with large RSA keys hold up other connections.
+- **Handshakes run on the main thread**, as in Node, so those with large RSA keys hold up other connections.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
@@ -566,8 +598,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **zlib**. `lib/zlib.js` holds the stream classes and one-shot helpers, `lib/internal/zlib_handle.js`
   the handles they drive (`init`, `write`, `writeSync`, `params`, `reset`, `close`), and
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
-  operation, input and room for output, and answers with what is left of both. Asynchronous writes run
-  at once; only their callback waits for the poll phase.
+  operation, input and room for output, and answers with what is left of both. Asynchronous writes are
+  jobs of the thread pool, one at a time for each stream.
   - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
     are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
@@ -893,8 +925,8 @@ Rules:
   which hands it to `forget_bytes`; `foreign_bytes_work` checks the layout at the start.
 - **Finalizers** run from the event loop. Only those of addons with experimental features run right after a collection,
   where calls that touch the heap end the process, as in Node.
-- **Threads.** The stubs compare the thread pointer: on another thread they answer `napi_generic_failure`. Work runs on
-  threads that read jobs from a pipe and write them to another; thread-safe functions wake the loop through an eventfd.
+- **Threads.** The stubs compare the thread pointer: on another thread they answer `napi_generic_failure`. Work runs in
+  the thread pool, in one queue with everything else; thread-safe functions wake the loop through an eventfd.
   Signals that hit a thread of an addon are passed on to the main one (`bode_forward`).
 
 What does not work:

@@ -1,0 +1,605 @@
+/// The thread pool: up to UV_THREADPOOL_SIZE threads, as libuv has them, that do what would hold up the event loop.
+///
+/// A job never touches the engine: no `Vm`, no object, no string or buffer of the heap. The main thread copies what a job needs
+/// into a `PoolJob` (or lends it bytes that can neither move nor go away, see `Vm.lend`), a thread works on that `PoolJob` alone and leaves
+/// the result in it, and the main thread takes it over in the event loop (lib/internal/pool.js). Who owns a `PoolJob` changes under the mutex
+/// of the pool. Threads take jobs in the order they came in. Work of native addons waits in the same queue.
+///
+/// Threads allocate with Blood's allocator, which is made for that: each thread has pages of its own, and what it frees of
+/// another one is counted there. They never end, so their pages never change owner; a process ends with its threads asleep.
+///
+///     poolSubmit(first, function, ...arguments): the number of the job, or -1 for a function that is not for the pool
+///     poolTake(): what has finished: [number, result, start, end, ...], times in ns
+///     poolStop(number): a job that is done in pieces ends early
+///     poolInit(threads), poolState(): the descriptor to wait for, poolState(1): waits until nothing is left
+///     readFile, writeFile, copyFile, removeTree, openPlain: see pool_files.blood
+namespace bode
+
+// What the threads share, by its place in a block of C memory: a mutex, the conditions "there is work" and "all is done", the queue and
+// its end, the finished jobs and the last of them, how many threads wait, jobs wait and jobs run, the eventfd, whether it was
+// written to since the main thread looked, and whether that waits for the end.
+priv const PB_MUTEX: u64 = 0
+priv const PB_WORK: u64 = 64
+priv const PB_OVER: u64 = 128
+priv const PB_HEAD: u64 = 192
+priv const PB_TAIL: u64 = 200
+priv const PB_DONE: u64 = 208
+priv const PB_LAST: u64 = 216
+priv const PB_IDLE: u64 = 224
+priv const PB_QUEUED: u64 = 232
+priv const PB_RUNNING: u64 = 240
+priv const PB_EVENT: u64 = 248
+priv const PB_TOLD: u64 = 256
+priv const PB_ENDING: u64 = 264
+
+// A job in the queue: its neighbours, its state, its number, the function of an addon with two arguments or 0, the three words of
+// a Vec with the `PoolJob`, when it began and ended, and whether it is to stop early.
+priv const JB_NEXT: u64 = 0
+priv const JB_PREV: u64 = 8
+priv const JB_STATE: u64 = 16
+priv const JB_SLOT: u64 = 24
+priv const JB_CALL: u64 = 32
+priv const JB_ARG: u64 = 40
+priv const JB_ARG2: u64 = 48
+priv const JB_WORK: u64 = 56
+priv const JB_START: u64 = 80
+priv const JB_END: u64 = 88
+priv const JB_STOP: u64 = 96
+priv const JB_SIZE: u64 = 104
+
+priv const JS_QUEUED: u64 = 0
+priv const JS_RUNNING: u64 = 1
+priv const JS_DONE: u64 = 2
+
+/// What a computation gives, apart from the engine; `Vm.got_value` makes a value of it.
+pub enum Got {
+    Nothing,
+    Num(i64),
+    Truth(bool),
+    Bytes(Vec<u8>),
+    Nums(Vec<f64>),
+    /// A directory: names and types.
+    Names(Vec<(Vec<u8>, u8)>),
+    /// Bytes for the view the call was given, or the number of an error.
+    Filled(i64, Vec<u8>),
+    /// An error and the path it is about.
+    Failed(i64, Vec<u8>),
+    /// A step of a compression stream: output, input left, failure.
+    /// The first number is the room there was.
+    Packed(u64, Vec<u8>, u64, Option<ZFault>),
+}
+
+pub enum Work {
+    Nothing,
+    Crypto(CryptoCall),
+    /// More data for a hash, MAC or cipher.
+    Feed(CryptState),
+    Zlib(ZStream, i64, u64),
+    File(FileCall),
+}
+
+/// Input that may be long is in `input`; when it is `lent`, it belongs to someone else.
+pub struct PoolJob { work: Work, input: Vec<u8> = [], lent: bool = false, got: Got = .Nothing }
+
+/// What the main thread remembers of a job: where the result goes, and the place of what it works on meanwhile.
+pub struct PoolSlot { at: u64 = 0, target: Value = .Undef, offset: u64 = 0, stream: u64 = 0, pin: u64 = 0, raw: bool = false, addon: bool = false }
+
+/// A buffer whose bytes were lent: they are kept here, and the buffer refers to them as it does to memory of an addon.
+pub struct PoolPin { bytes: Vec<u8> = [], at: u64 = 0, slot: u32 = 0, uses: u32 = 0 }
+
+pub struct Pool {
+    block: u64 = 0
+    /// UV_THREADPOOL_SIZE
+    limit: u64 = 4
+    threads: u64 = 0
+    slots: Vec<PoolSlot> = []
+    free: Vec<u32> = []
+    pins: Vec<PoolPin> = []
+    /// Whether there can be a Vec over memory that is not its own.
+    lends: bool = false
+}
+
+pub fn Pool.mark_roots(p: Pool, mut work: Vec<Value>) { for s in p.slots { work.push(s.target) } }
+
+// ---------------------------------------------------------------- threads
+
+/// A Vec next to words whose address C can be asked for, as in napi_sys.blood.
+@repr(C) priv struct PoolLens { words: [u64; 2], v: Vec<PoolJob> }
+
+@inline(never)
+priv fn PoolLens.at(mut l: PoolLens) -> u64 needs { Native } { Native.words_at(mut l.words, 0, 0) + 16 }
+
+/// Puts a `PoolJob` into C memory: only its three words go there, and whoever takes them owns it.
+priv fn put_job(move v: Vec<PoolJob>, to: u64) needs { Native, std.Unsafe } {
+    let l = PoolLens { words: [0, 0], v: move v }
+    let w = l.at()
+    for i in 0..3u64 { poke64(to + i * 8, peek64(w + i * 8)); poke64(w + i * 8, 0) }
+    let _ = std.mem.replace(mut l.v, [])
+}
+
+priv fn take_job(from: u64) -> Vec<PoolJob> needs { Native, std.Unsafe } {
+    let l = PoolLens { words: [0, 0], v: [] }
+    let w = l.at()
+    for i in 0..3u64 { poke64(w + i * 8, peek64(from + i * 8)); poke64(from + i * 8, 0) }
+    std.mem.replace(mut l.v, [])
+}
+
+/// Adds job `j` to the end of the queue, or to its start. The mutex is held.
+priv fn enqueue(b: u64, j: u64, first: bool) needs { Native, std.Unsafe } {
+    let (head, tail) = (peek64(b + PB_HEAD), peek64(b + PB_TAIL))
+    poke64(j + JB_STATE, JS_QUEUED)
+    poke64(j + JB_NEXT, if first { head } else { 0 })
+    poke64(j + JB_PREV, if first { 0 } else { tail })
+    if first {
+        if head == 0 { poke64(b + PB_TAIL, j) } else { poke64(head + JB_PREV, j) }
+        poke64(b + PB_HEAD, j)
+    } else {
+        if tail == 0 { poke64(b + PB_HEAD, j) } else { poke64(tail + JB_NEXT, j) }
+        poke64(b + PB_TAIL, j)
+    }
+    poke64(b + PB_QUEUED, peek64(b + PB_QUEUED) + 1)
+}
+
+/// Takes job `j` out of the queue. The mutex is held.
+priv fn unqueue(b: u64, j: u64) needs { Native, std.Unsafe } {
+    let (next, prev) = (peek64(j + JB_NEXT), peek64(j + JB_PREV))
+    if prev == 0 { poke64(b + PB_HEAD, next) } else { poke64(prev + JB_NEXT, next) }
+    if next == 0 { poke64(b + PB_TAIL, prev) } else { poke64(next + JB_PREV, prev) }
+    poke64(j + JB_NEXT, 0)
+    poke64(b + PB_QUEUED, peek64(b + PB_QUEUED) - 1)
+}
+
+priv fn pool_clock(scratch: u64) -> u64 needs { Native, std.Unsafe } {
+    let _ = Native.clock_gettime(1, scratch)
+    peek64(scratch) * 1000000000 + peek64(scratch + 8)
+}
+
+/// The whole program of a thread.
+@export("bode_napi_pool")
+pub fn pool_thread(b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native, Libc } {
+        let scratch = Native.calloc(4, 8)
+        let _ = Native.mutex_lock(b + PB_MUTEX)
+        let on = true
+        while on {
+            while peek64(b + PB_HEAD) == 0 {
+                poke64(b + PB_IDLE, peek64(b + PB_IDLE) + 1)
+                let _ = Native.cond_wait(b + PB_WORK, b + PB_MUTEX)
+                poke64(b + PB_IDLE, peek64(b + PB_IDLE) - 1)
+            }
+            let j = peek64(b + PB_HEAD)
+            unqueue(b, j)
+            poke64(j + JB_STATE, JS_RUNNING)
+            poke64(b + PB_RUNNING, peek64(b + PB_RUNNING) + 1)
+            let stop = peek64(j + JB_STOP) != 0
+            let _ = Native.mutex_unlock(b + PB_MUTEX)
+            if peek64(j + JB_START) == 0 { poke64(j + JB_START, pool_clock(scratch)) }
+            let over = true
+            let f = peek64(j + JB_CALL)
+            if f != 0 { let _ = Native.call2(f, peek64(j + JB_ARG), peek64(j + JB_ARG2)) }
+            else {
+                let v = take_job(j + JB_WORK)
+                over = v[0].run(stop)
+                put_job(move v, j + JB_WORK)
+            }
+            if over { poke64(j + JB_END, pool_clock(scratch)) }
+            let _ = Native.mutex_lock(b + PB_MUTEX)
+            poke64(b + PB_RUNNING, peek64(b + PB_RUNNING) - 1)
+            if !over {
+                // the next piece waits behind the others
+                enqueue(b, j, false)
+                continue
+            }
+            poke64(j + JB_STATE, JS_DONE)
+            poke64(j + JB_NEXT, 0)
+            if peek64(b + PB_LAST) == 0 { poke64(b + PB_DONE, j) } else { poke64(peek64(b + PB_LAST) + JB_NEXT, j) }
+            poke64(b + PB_LAST, j)
+            if peek64(b + PB_ENDING) != 0 { let _ = Native.cond_signal(b + PB_OVER) }
+            if peek64(b + PB_TOLD) == 0 {
+                poke64(b + PB_TOLD, 1)
+                poke64(scratch, 1)
+                let _ = Native.write_word(peek64(b + PB_EVENT).to_i32(), scratch, 8)
+            }
+        }
+        0
+    } }
+}
+
+/// Does the job, or a piece of it: whether it is over.
+priv fn PoolJob.run(mut j: PoolJob, stop: bool) -> bool needs { Native, Libc, std.Unsafe } {
+    let over = true
+    match move std.mem.replace(mut j.work, .Nothing) {
+        .Nothing => {},
+        .Crypto(x) => { let c = x; j.got = c.run() },
+        .Feed(x) => {
+            let (s, got) = crypt_feed(move x, j.input.view_of())
+            j.got = move got
+            j.work = .Feed(move s)
+        },
+        .Zlib(x, flush, room) => {
+            let s = x
+            // these encoders look at their input more than once; lent bytes may change under their hands
+            if j.lent && s.keeps_reading() { let own = j.input.clone(); forget_bytes(std.mem.replace(mut j.input, move own)); j.lent = false }
+            let (out, left, fault) = s.write(j.input.view_of(), flush, room)
+            j.got = .Packed(room, move out, left, move fault)
+            j.work = .Zlib(move s, flush, room)
+        },
+        .File(x) => {
+            let f = x
+            over = f.run(j.input.view_of(), stop)
+            if over { j.got = std.mem.replace(mut f.got, .Nothing) } else { j.work = .File(move f) }
+        },
+    }
+    if over {
+        let input = std.mem.replace(mut j.input, [])
+        if j.lent { forget_bytes(move input) }
+    }
+    over
+}
+
+// ---------------------------------------------------------------- the main thread's side
+
+priv fn Vm.pool_block(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.pool.block == 0 {
+        let b = Native.calloc(1, 320)
+        let _ = Native.mutex_init(b + PB_MUTEX, 0)
+        let _ = Native.cond_init(b + PB_WORK, 0)
+        let _ = Native.cond_init(b + PB_OVER, 0)
+        // EFD_CLOEXEC | EFD_NONBLOCK
+        poke64(b + PB_EVENT, std.num.max(Native.eventfd(0, 0x80800), 0).to_u64())
+        vm.node.pool.block = b
+        vm.node.pool.lends = foreign_bytes_work()
+    }
+    vm.node.pool.block
+}
+
+/// Queues a job and sees to it that there are threads for it; false when there is not a single one.
+priv fn Vm.pool_queue(mut vm: Vm, j: u64, first: bool) -> bool needs { Io } {
+    let b = vm.pool_block()
+    let _ = Native.mutex_lock(b + PB_MUTEX)
+    enqueue(b, j, first)
+    let short = peek64(b + PB_IDLE) < peek64(b + PB_QUEUED)
+    let _ = Native.cond_signal(b + PB_WORK)
+    let _ = Native.mutex_unlock(b + PB_MUTEX)
+    if short && vm.node.pool.threads < vm.node.pool.limit {
+        if start_quiet_thread(std.ffi.CFn.raw(Native.at_pool()), b) { vm.node.pool.threads += 1 }
+        else if vm.node.pool.threads == 0 {
+            let _ = Native.mutex_lock(b + PB_MUTEX)
+            unqueue(b, j)
+            let _ = Native.mutex_unlock(b + PB_MUTEX)
+            return false
+        }
+    }
+    true
+}
+
+priv fn Vm.pool_slot(mut vm: Vm, move s: PoolSlot) -> u32 {
+    if vm.node.pool.free.try_pop() is .Some(i) { vm.node.pool.slots[i.to_u64()] = move s; return i }
+    vm.node.pool.slots.push(move s)
+    (vm.node.pool.slots.len() - 1).to_u32()
+}
+
+/// Gives a job to the pool: its number, or NONE when no thread can be started.
+priv fn Vm.pool_submit(mut vm: Vm, move job: PoolJob, move s: PoolSlot, first: bool) -> u32 needs { Io } {
+    let j = Native.calloc(1, JB_SIZE)
+    s.at = j
+    let i = vm.pool_slot(move s)
+    poke64(j + JB_SLOT, i.to_u64())
+    let v: Vec<PoolJob> = []
+    v.push(move job)
+    put_job(move v, j + JB_WORK)
+    if vm.pool_queue(j, first) { return i }
+    let v = take_job(j + JB_WORK)
+    let _ = vm.pool_finish(i, v.try_pop())
+    Native.free(j)
+    NONE
+}
+
+/// Queues `f(a, b)` of an addon.
+pub fn Vm.pool_call(mut vm: Vm, f: u64, a: u64, b: u64, work: u64) -> bool needs { Io } {
+    let j = Native.calloc(1, JB_SIZE)
+    let i = vm.pool_slot(PoolSlot { at: j, addon: true, stream: work })
+    poke64(j + JB_SLOT, i.to_u64())
+    poke64(j + JB_CALL, f)
+    poke64(j + JB_ARG, a)
+    poke64(j + JB_ARG2, b)
+    if vm.pool_queue(j, false) { return true }
+    Native.free(j)
+    vm.node.pool.slots[i.to_u64()] = PoolSlot {}
+    vm.node.pool.free.push(i)
+    false
+}
+
+/// Takes work of an addon back, if no thread has begun with it.
+pub fn Vm.pool_cancel(mut vm: Vm, work: u64) -> bool needs { Io } {
+    let b = vm.node.pool.block
+    if b == 0 { return false }
+    for i in 0..vm.node.pool.slots.len() {
+        let j = vm.node.pool.slots[i].at
+        if !vm.node.pool.slots[i].addon || vm.node.pool.slots[i].stream != work || j == 0 { continue }
+        let _ = Native.mutex_lock(b + PB_MUTEX)
+        let waits = peek64(j + JB_STATE) == JS_QUEUED
+        if waits { unqueue(b, j) }
+        let _ = Native.mutex_unlock(b + PB_MUTEX)
+        if !waits { return false }
+        Native.free(j)
+        vm.node.pool.slots[i] = PoolSlot {}
+        vm.node.pool.free.push(i.to_u32())
+        return true
+    }
+    false
+}
+
+/// Takes over what has finished.
+priv fn Vm.pool_take(mut vm: Vm) -> Value needs { Io } {
+    let b = vm.pool_block()
+    let word = Native.malloc(8)
+    // first the descriptor, then the list: what finishes in between wakes the loop once more
+    let _ = Native.read_word(peek64(b + PB_EVENT).to_i32(), word, 8)
+    Native.free(word)
+    let _ = Native.mutex_lock(b + PB_MUTEX)
+    let j = peek64(b + PB_DONE)
+    poke64(b + PB_DONE, 0)
+    poke64(b + PB_LAST, 0)
+    poke64(b + PB_TOLD, 0)
+    let _ = Native.mutex_unlock(b + PB_MUTEX)
+    let mark = vm.handles.len()
+    let out: Vec<Value> = []
+    while j != 0 {
+        let next = peek64(j + JB_NEXT)
+        let i = peek64(j + JB_SLOT).to_u32()
+        if vm.node.pool.slots[i.to_u64()].addon {
+            out.push(.Num(-1.0))
+            let work = vm.napi_work_over(vm.node.pool.slots[i.to_u64()].stream)
+            out.push(work)
+            vm.node.pool.slots[i.to_u64()] = PoolSlot {}
+            vm.node.pool.free.push(i)
+        } else {
+            let v = take_job(j + JB_WORK)
+            let r = vm.pool_finish(i, v.try_pop())
+            vm.handles.push(r)
+            out.push(.Num(i.to_f64()))
+            out.push(r)
+        }
+        out.push(.Num(peek64(j + JB_START).to_f64()))
+        out.push(.Num(peek64(j + JB_END).to_f64()))
+        Native.free(j)
+        j = next
+    }
+    let r = vm.new_array(move out)
+    vm.handles.truncate(mark)
+    .Obj(r)
+}
+
+/// Puts everything back where it was and gives the result; the number is free again.
+priv fn Vm.pool_finish(mut vm: Vm, i: u32, move done: Option<PoolJob>) -> Value needs { Io } {
+    let s = std.mem.replace(mut vm.node.pool.slots[i.to_u64()], PoolSlot {})
+    vm.node.pool.free.push(i)
+    if s.pin != 0 { vm.unlend(s.pin - 1) }
+    let .Some(x) = move done else { return .Undef }
+    let job = x
+    match move std.mem.replace(mut job.work, .Nothing) {
+        .Feed(c) => { vm.node.crypts[s.stream] = move c },
+        .Zlib(z, _, _) => { vm.node.zstreams[s.stream] = move z },
+        _ => {},
+    }
+    // `target` may be all that refers to the view
+    vm.handles.push(s.target)
+    let r = vm.got_value(std.mem.replace(mut job.got, .Nothing), s.target, s.offset, s.raw)
+    vm.handles.truncate(vm.handles.len() - 1)
+    r
+}
+
+/// Copies what a job read into the view that is waiting for it, as far as that is still there.
+priv fn Vm.pour(mut vm: Vm, target: Value, offset: u64, from: [u8]) {
+    if vm.view_span(target) is .Some((slot, off, len)) {
+        if offset < len { vm.bufs.data[slot.to_u64()].copy_from_slice(off + offset, from, 0, std.num.min(from.len(), len - offset)) }
+        return
+    }
+    // a list of views, one after the other
+    let .Obj(o) = target else { return }
+    let at: u64 = 0
+    for i in 0..vm.array_len(o).to_u64() {
+        let .Some((slot, off, len)) = vm.view_span(vm.dense_get(o, i)) else { continue }
+        let n = std.num.min(len, from.len() - at)
+        vm.bufs.data[slot.to_u64()].copy_from_slice(off, from, at, n)
+        at += n
+    }
+}
+
+pub fn Vm.got_value(mut vm: Vm, move got: Got, target: Value, offset: u64, raw: bool) -> Value needs { Io } {
+    match move got {
+        .Nothing => .Undef,
+        .Num(n) => vm.num(n),
+        .Truth(b) => .Bool(b),
+        .Bytes(b) => vm.buffer_from(move b),
+        .Nums(l) => vm.num_array(l),
+        .Names(l) => vm.names_value(move l, raw),
+        .Filled(n, b) => { if n > 0 { vm.pour(target, offset, b.view_of()[0..std.num.min(n.to_u64(), b.len())]) }; let w = b; wipe(mut w); vm.num(n) },
+        .Failed(n, path) => {
+            let p = vm.buffer_from(move path)
+            vm.handles.push(p)
+            let r = vm.new_array([vm.num(n), p])
+            vm.handles.truncate(vm.handles.len() - 1)
+            .Obj(r)
+        },
+        .Packed(room, out, left, fault) => {
+            vm.pour(target, offset, out.view_of())
+            vm.packed_value(room - out.len(), left, move fault)
+        },
+    }
+}
+
+// ---------------------------------------------------------------- lending
+
+/// Input shorter than this is copied, which takes no longer than what it saves.
+priv const LEND_FROM: u64 = 262144
+
+/// The bytes a view covers, for a job: a copy, or for much of it the bytes themselves and one more than the number of the pin.
+///
+/// Lent bytes stay where they are because their Vec moves to `pool.pins`, and stay until the job is over. The buffer gets a second Vec over
+/// the same memory, which is registered like memory of an addon: `transfer()` and `structuredClone` hand it on, and detaching or
+/// collecting the buffer drops it without freeing anything (`Vm.drop_bytes`). A buffer that can grow or shrink, memory of
+/// WebAssembly, shared memory and memory of an addon are never lent. The program may write to the bytes meanwhile, as in Node; a job
+/// must therefore not rely on reading the same twice.
+priv fn Vm.lend(mut vm: Vm, v: Value, from: u64, n: u64) -> (Vec<u8>, u64) needs { Io } {
+    let .Some((slot, off, len)) = vm.view_span(v) else { return (vm.bytes_arg(v), 0) }
+    let start = off + std.num.min(from, len)
+    let size = std.num.min(n, off + len - start)
+    if size < LEND_FROM || !vm.can_lend(v, slot) { return (vm.bufs.data[slot.to_u64()].slice(start, start + size), 0) }
+    let at = Libc.address_of(mut vm.bufs.data[slot.to_u64()], 0, 0)
+    let p: u64 = vm.node.pool.pins.len()
+    for i in 0..vm.node.pool.pins.len() {
+        if vm.node.pool.pins[i].uses > 0 && vm.node.pool.pins[i].at == at { vm.node.pool.pins[i].uses += 1; return (foreign_bytes(at + start, size), i + 1) }
+        if vm.node.pool.pins[i].uses == 0 { p = i }
+    }
+    if vm.bufs.foreign.contains(slot) { return (vm.bufs.data[slot.to_u64()].slice(start, start + size), 0) }
+    let twin = foreign_bytes(at, vm.bufs.data[slot.to_u64()].len())
+    let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], move twin)
+    vm.bufs.foreign.insert(slot, NONE)
+    if p == vm.node.pool.pins.len() { vm.node.pool.pins.push(PoolPin {}) }
+    vm.node.pool.pins[p] = PoolPin { bytes: move bytes, at, slot, uses: 1 }
+    (foreign_bytes(at + start, size), p + 1)
+}
+
+priv fn Vm.can_lend(vm: Vm, v: Value, slot: u32) -> bool {
+    let .Obj(o) = v else { return false }
+    let buffer = match vm.objs[o.to_u64()].kind { .TypedArray { buffer, .. } => buffer, .DataView { buffer, .. } => buffer, _ => o }
+    let .Some(b) = vm.buffer_info(.Obj(buffer)) else { return false }
+    b.slot == slot && !b.resizable && !b.shared && !b.detached && vm.objs[buffer.to_u64()].class != CLASS_LOCKED_BUFFER && vm.node.pool.lends
+}
+
+/// A job that borrowed is over. The buffer gets its bytes back, wherever it is by now; if it is gone, they are freed.
+priv fn Vm.unlend(mut vm: Vm, p: u64) needs { Io } {
+    vm.node.pool.pins[p].uses -= 1
+    if vm.node.pool.pins[p].uses > 0 { return }
+    let pin = std.mem.replace(mut vm.node.pool.pins[p], PoolPin {})
+    let home = NONE
+    if vm.bufs.foreign.contains(pin.slot) && Libc.address_of(mut vm.bufs.data[pin.slot.to_u64()], 0, 0) == pin.at { home = pin.slot }
+    else {
+        let slots: Vec<u32> = []
+        for (s, _) in vm.bufs.foreign.entries() { slots.push(s) }
+        for s in slots { if vm.bufs.data[s.to_u64()].len() > 0 && Libc.address_of(mut vm.bufs.data[s.to_u64()], 0, 0) == pin.at { home = s } }
+    }
+    if home != NONE {
+        vm.bufs.foreign.remove(home)
+        forget_bytes(std.mem.replace(mut vm.bufs.data[home.to_u64()], move pin.bytes))
+    }
+    vm.napi_forget()
+}
+
+// ---------------------------------------------------------------- sys
+
+/// The job that a call of native function `k` is, or none: it does not wait and does not take long, or has to be done here.
+priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, PoolSlot)> needs { Io } {
+    let a0 = vm.arg(base, argc, 0)
+    let i0 = vm.int_arg(base, argc, 0)
+    let i1 = vm.int_arg(base, argc, 1)
+    let s = PoolSlot {}
+    if k == 240 {
+        let .Some((_, _, len)) = vm.view_span(a0) else { return .None }
+        s.target = a0
+        s.offset = std.num.min(std.num.max(i1, 0).to_u64(), len)
+        let n = std.num.min(vm.int_arg(base, argc, 2).to_u64(), len - s.offset)
+        return .Some((PoolJob { work: .Crypto(CryptoCall { k, n: [n.to_i64()] }) }, move s))
+    }
+    // updates of a hash, a MAC, a cipher
+    if k == 242 && i0 == 1 || k == 244 && (i0 == 9 || i0 == 1) {
+        s.stream = i1.to_u64()
+        if s.stream >= vm.node.crypts.len() { return .None }
+        let (input, pin) = vm.lend(vm.arg(base, argc, 2), 0, std.u64.MAX)
+        s.pin = pin
+        let state = std.mem.replace(mut vm.node.crypts[s.stream], CryptState.Free)
+        return .Some((PoolJob { work: .Feed(move state), input: move input, lent: pin != 0 }, move s))
+    }
+    if k == 242 && !(i0 == 5 || i0 == 7 || i0 == 10 || i0 == 11) || k == 244 || k == 241 { return .None }
+    if k >= 242 && k <= 249 { return .Some((PoolJob { work: .Crypto(vm.crypto_job(k, base, argc)) }, move s)) }
+    if k == 123 {
+        let .Some((_, ooff, olen)) = vm.view_span(vm.arg(base, argc, 5)) else { return .None }
+        let _ = ooff
+        s.stream = i0.to_u64()
+        s.target = vm.arg(base, argc, 5)
+        s.offset = std.num.min(vm.int_arg(base, argc, 6).to_u64(), olen)
+        let room = std.num.min(vm.int_arg(base, argc, 7).to_u64(), olen - s.offset)
+        let (input, pin) = vm.lend(vm.arg(base, argc, 2), vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4).to_u64())
+        s.pin = pin
+        let z = std.mem.replace(mut vm.node.zstreams[s.stream], ZStream { mode: -1 })
+        return .Some((PoolJob { work: .Zlib(move z, i1, room), input: move input, lent: pin != 0 }, move s))
+    }
+    if k <= 11 || k == 16 || k >= 595 && k < 605 {
+        let f = vm.file_args(k, base, argc)
+        let job = PoolJob { work: .File(move f) }
+        // read(fd, view, offset, …), readv(fd, views, …)
+        if k == 2 { s.target = vm.arg(base, argc, 1); s.offset = std.num.max(vm.int_arg(base, argc, 2), 0).to_u64() }
+        if k == 600 { s.target = vm.arg(base, argc, 1) }
+        if k == 9 { s.raw = vm.to_boolean(vm.arg(base, argc, 1)) }
+        if k == 3 || k == 596 {
+            if k == 3 { vm.flush_out() }
+            let whole = k == 596
+            let (input, pin) = vm.lend(vm.arg(base, argc, 1), if whole { 0 } else { vm.int_arg(base, argc, 2).to_u64() }, if whole { std.u64.MAX } else { vm.int_arg(base, argc, 3).to_u64() })
+            s.pin = pin
+            s.target = vm.arg(base, argc, 1)
+            job.input = move input
+            job.lent = pin != 0
+        }
+        if k == 601 {
+            vm.flush_out()
+            for b in vm.bytes_list(vm.arg(base, argc, 1)) { job.input.push_bytes(b.view_of()) }
+        }
+        return .Some((move job, move s))
+    }
+    .None
+}
+
+pub fn Vm.sys_pool(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    let i0 = vm.int_arg(base, argc, 0)
+    match k {
+        590 => {
+            let .Obj(f) = vm.arg(base, argc, 1) else { return .Num(-1.0) }
+            let .Native { id, .. } = vm.objs[f.to_u64()].kind else { return .Num(-1.0) }
+            if id < N_NODE || argc < 2 { return .Num(-1.0) }
+            let .Some((job, s)) = vm.job_of(id - N_NODE, base + 2, argc - 2) else { return .Num(-1.0) }
+            let i = vm.pool_submit(move job, move s, i0 != 0)
+            if i == NONE { .Num(-1.0) } else { .Num(i.to_f64()) }
+        },
+        591 => vm.pool_take(),
+        592 => {
+            let i = i0.to_u64()
+            if i < vm.node.pool.slots.len() && vm.node.pool.slots[i].at != 0 {
+                let b = vm.pool_block()
+                let _ = Native.mutex_lock(b + PB_MUTEX)
+                poke64(vm.node.pool.slots[i].at + JB_STOP, 1)
+                let _ = Native.mutex_unlock(b + PB_MUTEX)
+            }
+            .Undef
+        },
+        593 => { vm.node.pool.limit = std.num.min(std.num.max(i0, 1), 1024).to_u64(); .Undef },
+        594 => if i0 == 1 { vm.pool_drain(); .Undef } else { .Num(peek64(vm.pool_block() + PB_EVENT).to_f64()) },
+        // the operations on files, done at once
+        _ => {
+            let .Some((job, s)) = vm.job_of(k, base, argc) else { return .Undef }
+            let j = job
+            while !j.run(false) {}
+            let i = vm.pool_slot(move s)
+            vm.pool_finish(i, .Some(move j))
+        },
+    }
+}
+
+/// Waits until every job is done, also those that no thread has begun with: at the end of the process, as libuv does. What they
+/// work on belongs to this Vm in part.
+pub fn Vm.pool_drain(mut vm: Vm) needs { Io } {
+    let b = vm.node.pool.block
+    if b == 0 { return }
+    let _ = Native.mutex_lock(b + PB_MUTEX)
+    poke64(b + PB_ENDING, 1)
+    while peek64(b + PB_QUEUED) + peek64(b + PB_RUNNING) > 0 { let _ = Native.cond_wait(b + PB_OVER, b + PB_MUTEX) }
+    poke64(b + PB_ENDING, 0)
+    let _ = Native.mutex_unlock(b + PB_MUTEX)
+}
+
+/// The process ends: nothing runs any more, and bytes that were lent have one owner again.
+pub fn Vm.pool_end(mut vm: Vm) needs { Io } {
+    vm.pool_drain()
+    for p in 0..vm.node.pool.pins.len() { if vm.node.pool.pins[p].uses > 0 { vm.node.pool.pins[p].uses = 1; vm.unlend(p) } }
+}
