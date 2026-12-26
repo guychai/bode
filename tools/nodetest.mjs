@@ -217,6 +217,9 @@ if (o.compare && fs.existsSync(passingFile)) {
   console.log(lost.length === 0 ? 'no regressions' : `${lost.length} regressions:`);
   for (const f of lost) console.log(`  ${f}: ${status.get(f).why}`);
   if (lost.length > 0) process.exitCode = 1;
+  // no regressions, but --save would take them out: often only the place or the machine of the run is the reason
+  const skipped = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && ['selfskip', 'na'].includes(status.get(f)?.status));
+  if (skipped.length > 0) console.log(`${skipped.length} that passed did not run:\n  ${skipped.join('\n  ')}`);
 }
 if (o.save) {
   fs.mkdirSync(OUT_DIR, { recursive: true });

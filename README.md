@@ -17,7 +17,7 @@ Pre-alpha: do not run anything important on it.
 
 - **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 604 are skipped by feature (a few proposals).
-- **Runtime:** 5,559 of the 5,651 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Runtime:** 5,560 of the 5,652 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb and swc.
