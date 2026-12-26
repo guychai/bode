@@ -8,8 +8,9 @@
 // --seconds  begins no batch after that time (default 50)
 // --case   runs the module of one seed, makes it as small as still shows a difference, says what every engine does, and writes it to --keep
 //
-// Machine code is tried three ways: when functions got warm, for every function at once, and in addition leaving it after a few instructions
-// all the time, with loops that look at a time limit (BODE_JIT=always,count). The bits of a NaN are the processor's affair, so one half of the
+// Machine code is tried several ways: when functions got warm, for every function at once, and in addition leaving it after a few instructions
+// all the time, with loops that look at a time limit (BODE_JIT=always,count). A last time there is so little memory for code that it is
+// dropped all the time. The bits of a NaN are the processor's affair, so one half of the
 // modules makes all NaNs the same; the other half is only compared among bode's own.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -25,7 +26,7 @@ const BATCH = 25;
 
 const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b, FUNCREF = 0x70;
 // references to a struct and to an array, by the numbers of these types
-const STRUCT = 0x103, ARRAY = 0x104, RECORD = 3, ROW = 4, isRef = (t) => t > 0xff || t === FUNCREF;
+const STRUCT = 0x103, ARRAY = 0x104, BYTES = 0x106, ANY = 0x6e, RECORD = 3, LARGER = 5, isRef = (t) => t > 0xff || t === FUNCREF || t === ANY;
 const typeBytes = (t) => (t > 0xff ? [0x63, t & 0xff] : [t]);
 const uns = (n) => { const o = []; n = BigInt(n); do { let b = Number(n & 127n); n >>= 7n; if (n) b |= 128; o.push(b); } while (n); return o; };
 const sig = (n) => { const o = []; n = BigInt(n); for (;;) { const b = Number(n & 127n); n >>= 7n; if (n === 0n && !(b & 64) || n === -1n && b & 64) { o.push(b); return o; } o.push(b | 128); } };
@@ -61,10 +62,10 @@ const PAGE = 65536;
 /** Makes the module of a seed: its parts, which `encode` puts together, so that parts can be left out again. */
 function make(seed) {
   const r = random(seed);
-  const same = seed % 2 === 0, vectors = r.chance(0.4), more = r.chance(0.35), wide = r.chance(0.5), throws = r.chance(0.4), wild = r.pick([0, 0.001, 0.002, 0.004, 0.03]), objects = r.chance(0.3), atomics = r.chance(0.3);
-  // a struct of i32, f64, i8, i64 and an array of i32
-  const types = [[[I32], []], [[], []], [[I32, I32], [I32]], ['struct', '', [0x5f, 4, I32, 1, F64, 1, 0x78, 1, I64, 1]], ['array', '', [0x5e, I32, 1]]];
-  const valueType = () => (vectors && r.chance(0.12) ? V128 : objects && r.chance(0.12) ? r.pick([STRUCT, ARRAY]) : r.pick([I32, I32, I32, I64, I64, F32, F64, F64]));
+  const same = seed % 2 === 0, vectors = r.chance(0.4), more = r.chance(0.35), wide = r.chance(0.5), throws = r.chance(0.4), wild = r.pick([0, 0.001, 0.002, 0.004, 0.03]), objects = r.chance(0.3), atomics = r.chance(0.3), long = r.chance(0.2);
+  // a struct of i32, f64, i8, i64, an array of i32, a struct with one field more than the first, an array of i8
+  const types = [[[I32], []], [[], []], [[I32, I32], [I32]], ['struct', '', [0x50, 0, 0x5f, 4, I32, 1, F64, 1, 0x78, 1, I64, 1]], ['array', '', [0x5e, I32, 1]], ['larger', '', [0x50, 1, 3, 0x5f, 5, I32, 1, F64, 1, 0x78, 1, I64, 1, F32, 1]], ['bytes', '', [0x5e, 0x78, 1]]];
+  const valueType = () => (vectors && r.chance(0.12) ? V128 : objects && r.chance(0.12) ? r.pick([STRUCT, ARRAY, BYTES, ANY]) : r.pick([I32, I32, I32, I64, I64, F32, F64, F64]));
   const typeAt = (params, results) => { const k = types.findIndex(([p, q]) => `${p}|${q}` === `${params}|${results}`); return k >= 0 ? k : types.push([params, results]) - 1; };
   const some = (n, f) => Array.from({ length: n }, f);
   // 0 log, 1 back into the module, 2 throws now and then
@@ -105,7 +106,7 @@ function make(seed) {
         case F32: return [0x43, ...bits(r.chance(0.8) ? r.pick(F32S) : same ? 0x3e000000 + r.below(0x3000000) : r.next(), 4)];
         case F64: return [0x44, ...bits(r.chance(0.8) ? r.pick(F64S) : same ? 0x3fe0000000000000n + BigInt(r.next()) : BigInt(r.next()) << 32n | BigInt(r.next()), 8)];
         case V128: return [0xfd, 12, ...(r.chance(0.5) ? some(16, () => r.below(256)) : [...bits(r.pick(F64S), 8), ...bits(r.pick(LONGS), 8)])];
-        case STRUCT: case ARRAY: return [0xd0, t & 0xff];
+        case STRUCT: case ARRAY: case BYTES: case ANY: return [0xd0, t & 0xff];
         default: return r.chance(0.3) ? [0xd0, FUNCREF] : [0xd2, ...uns(imported + r.below(count))];
       }
     };
@@ -119,7 +120,7 @@ function make(seed) {
     };
     /** An address, mostly one inside; and flags, memory and offset of the instruction. */
     const place = (d, size) => {
-      const second = more && r.chance(0.25), t = second && wide ? I64 : I32;
+      const second = more && r.chance(0.25), t = (second ? wide : long) ? I64 : I32;
       const align = r.below(Math.log2(size) + 1);
       const offset = !r.chance(wild) ? r.below(r.chance(0.7) ? 64 : PAGE / 2) : r.chance(0.6) ? r.pick([0x7ffffff8, 0x7fffffff, 0xffffffff, 0x80000000, 0xfffffff0]) : t === I64 ? r.pick([0xffffffffffffffffn, 0x7fffffffffffffffn, 0xfffffffffffffff0n]) : PAGE - r.below(20);
       let at = value(t, d + 1);
@@ -153,12 +154,19 @@ function make(seed) {
     };
     const fresh = (t, d) => {
       const v = (u) => value(u, d + 1);
+      if (t === ANY) return r.chance(0.3) ? [...v(I32), 0xfb, 28] : fresh(r.pick([STRUCT, ARRAY, BYTES]), d + 1);
+      if (r.chance(0.2)) {
+        // out of a value that may be anything
+        const x = temp(ANY), to = t === STRUCT ? r.pick([RECORD, LARGER]) : t & 0xff;
+        return r.chance(wild) ? [...v(ANY), 0xfb, 22, to] : [...v(ANY), 0x22, ...uns(x), 0xfb, 20 + r.below(2), to, 0x04, ...typeBytes(t), 0x20, ...uns(x), 0xfb, 23, to, 0x05, ...inside(t, () => fresh(t, d + 1)), 0x0b];
+      }
+      if (t === STRUCT && r.chance(0.3)) return [...v(I32), ...v(F64), ...v(I32), ...v(I64), ...v(F32), 0xfb, 0, LARGER];
       if (t === STRUCT) return r.chance(0.2) ? [0xfb, 1, RECORD] : [...v(I32), ...v(F64), ...v(I32), ...v(I64), 0xfb, 0, RECORD];
       const length = [...v(I32), 0x41, 31, 0x71];
-      return r.chance(0.3) ? [...v(I32), ...v(I32), ...v(I32), 0xfb, 8, ROW, 3] : r.chance(0.3) ? [...length, 0xfb, 7, ROW] : [...v(I32), ...length, 0xfb, 6, ROW];
+      return r.chance(0.3) ? [...v(I32), ...v(I32), ...v(I32), 0xfb, 8, t & 0xff, 3] : r.chance(0.3) ? [...length, 0xfb, 7, t & 0xff] : [...v(I32), ...length, 0xfb, 6, t & 0xff];
     };
     /** An array, which stays in a local variable, and the index of one of its elements if it has any. */
-    const element = (d) => { const x = temp(ARRAY), n = temp(I32); return [...value(I32, d + 1), ...solid(ARRAY, d), 0x22, ...uns(x), 0xfb, 15, 0x21, ...uns(n), ...(r.chance(wild) ? [] : [0x20, ...uns(n), 0x41, 1, 0x20, ...uns(n), 0x1b, 0x70]), 0x21, ...uns(n), 0x20, ...uns(x), 0x20, ...uns(n)]; };
+    const element = (t, d) => { const x = temp(t), n = temp(I32); return [...value(I32, d + 1), ...solid(t, d), 0x22, ...uns(x), 0xfb, 15, 0x21, ...uns(n), ...(r.chance(wild) ? [] : [0x20, ...uns(n), 0x41, 1, 0x20, ...uns(n), 0x1b, 0x70]), 0x21, ...uns(n), 0x20, ...uns(x), 0x20, ...uns(n)]; };
     const args = (type, d) => types[type][0].flatMap((t) => value(t, d + 1));
     /** A call of something whose results are `want`, or any if that is undefined; null if there is none. The type comes with it. */
     const call = (want, d) => {
@@ -200,19 +208,21 @@ function make(seed) {
         if (t === F64) return [...solid(STRUCT, d), 0xfb, 2, RECORD, 1, ...settle(t)];
         if (t === I64) return [...solid(STRUCT, d), 0xfb, 2, RECORD, 3];
         if (t === I32) {
-          switch (r.below(7)) {
+          switch (r.below(9)) {
             case 0: case 1: return [...solid(STRUCT, d), 0xfb, 2, RECORD, 0];
             case 2: return [...solid(STRUCT, d), 0xfb, 3 + r.below(2), RECORD, 2];
-            case 3: return [...element(d), 0xfb, 11, ROW];
-            case 4: return [...solid(ARRAY, d), 0xfb, 15];
+            case 3: return r.chance(0.5) ? [...element(ARRAY, d), 0xfb, 11, ARRAY & 0xff] : [...element(BYTES, d), 0xfb, 12 + r.below(2), BYTES & 0xff];
+            case 4: return [...solid(r.pick([ARRAY, BYTES]), d), 0xfb, 15];
             case 5: return [...v(r.pick([STRUCT, ARRAY])), 0xd1];
+            case 6: return [...v(ANY), 0xfb, 20 + r.below(2), r.pick([RECORD, ARRAY & 0xff, BYTES & 0xff, LARGER])];
+            case 7: { const x = temp(ANY); return [...v(ANY), 0x22, ...uns(x), 0xfb, 20, 0x6c, 0x04, I32, 0x20, ...uns(x), 0xfb, 22, 0x6c, 0xfb, 29 + r.below(2), 0x05, ...inside(I32, () => v(I32)), 0x0b]; }
             default: return [...v(STRUCT), ...v(r.pick([STRUCT, ARRAY])), 0xd3];
           }
         }
       }
       if (atomics && k < 46 && (t === I32 || t === I64)) {
         const [op, size] = r.pick(t === I32 ? [[0, 4], [2, 1], [3, 2]] : [[1, 8], [4, 1], [5, 2], [6, 4]]);
-        const at = [...v(I32), 0x41, ...sig(r.chance(wild) ? 0xfff : 0xff0), 0x71], m = [Math.log2(size), ...uns(r.below(100) * 8)];
+        const at = [...v(I32), 0x41, ...sig(r.chance(wild) ? 0xfff : 0xff0), 0x71, ...(long ? [0xad] : [])], m = [Math.log2(size), ...uns(r.below(100) * 8)];
         if (r.chance(0.3)) return [...at, 0xfe, 0x10 + op, ...m];
         if (r.chance(0.2)) {
           // V8 only looks at the lower bits of an expected value that is too large, the specification's suite wants all of them
@@ -229,7 +239,7 @@ function make(seed) {
             case 4: return [...v(I32), ...v(I32), 0x46 + r.below(10)];
             case 5: return [...v(I64), ...(r.chance(0.3) ? constant(I64) : v(I64)), 0x51 + r.below(10)];
             case 6: return r.chance(0.5) ? [...v(F32), ...v(F32), 0x5b + r.below(6)] : [...v(F64), ...v(F64), 0x61 + r.below(6)];
-            case 7: return r.chance(0.5) ? [...v(I32), r.pick([0x45, 0x67, 0x68, 0x69, 0xc0, 0xc1])] : r.chance(0.4) ? [...v(I64), r.pick([0x50, 0xa7])] : r.chance(0.6) ? divide(I32, d) : [0x3f, more && r.chance(0.3) && !wide ? 1 : 0];
+            case 7: return r.chance(0.5) ? [...v(I32), r.pick([0x45, 0x67, 0x68, 0x69, 0xc0, 0xc1])] : r.chance(0.4) ? [...v(I64), r.pick([0x50, 0xa7])] : r.chance(0.6) ? divide(I32, d) : more && r.chance(0.3) && !wide ? [0x3f, 1] : [0x3f, 0, ...(long ? [0xa7] : [])];
             case 8: return r.chance(0.05) ? (r.chance(0.5) ? [...v(F32), 0xa8 + r.below(2)] : [...v(F64), 0xaa + r.below(2)]) : r.chance(0.5) ? [...v(F32), 0xfc, r.below(2)] : [...v(F64), 0xfc, 2 + r.below(2)];
             case 9: return r.chance(0.6) ? [...v(F32), 0xbc] : [...v(FUNCREF), 0xd1];
             case 10: return [...v(V128), 0xfd, ...uns(r.pick(TESTS))];
@@ -270,7 +280,7 @@ function make(seed) {
               return [...v(V128), ...v(u), 0xfd, op, r.below(n)];
             }
           }
-        case STRUCT: case ARRAY: return fresh(t, d);
+        case STRUCT: case ARRAY: case BYTES: case ANY: return fresh(t, d);
         default: return r.chance(0.5) ? [...v(I32), 0x41, 7, 0x71, 0x25, 0] : constant(t);
       }
     };
@@ -287,7 +297,8 @@ function make(seed) {
       }
       if (objects && k < 38) {
         if (r.chance(0.5)) { const [field, t] = r.pick([[0, I32], [1, F64], [2, I32], [3, I64]]); return [...solid(STRUCT, d), ...v(t), 0xfb, 5, RECORD, field]; }
-        return [...element(d), ...v(I32), 0xfb, 14, ROW];
+        const t = r.pick([ARRAY, BYTES]);
+        return [...element(t, d), ...v(I32), 0xfb, 14, t & 0xff];
       }
       if (k < 42) return store(d);
       if (k < 48) { const g = 1 + r.below(globals.length - 1); return [...v(globals[g]), 0x24, ...uns(g)]; }
@@ -327,12 +338,12 @@ function make(seed) {
       }
       if (k < 89) return [...v(I32), 0x41, 7, 0x71, ...(r.chance(0.8) ? [0xd2, ...uns(imported + r.below(count))] : v(FUNCREF)), 0x26, 0];
       if (k < 94) {
-        const small = (n) => [...v(I32), 0x41, ...sig(n), 0x71];
+        const small = (n) => [...v(I32), 0x41, ...sig(n), 0x71], up = long ? [0xad] : [];
         switch (r.below(4)) {
-          case 0: return [...small(0x7fff), ...v(I32), ...small(0xff), 0xfc, 11, 0];
-          case 1: return [...small(0x7fff), ...small(0x7fff), ...small(0xff), 0xfc, 10, 0, 0];
-          case 2: return [...small(0x7fff), ...small(15), ...small(7), 0xfc, 8, 0, 0];
-          default: return r.chance(0.3) ? [...small(1), 0x40, 0, ...drop([I32])] : [...small(0xffff), ...v(I32), ...v(I32), 0xfc, 11, 0];
+          case 0: return [...small(0x7fff), ...up, ...v(I32), ...small(0xff), ...up, 0xfc, 11, 0];
+          case 1: return [...small(0x7fff), ...up, ...small(0x7fff), ...up, ...small(0xff), ...up, 0xfc, 10, 0, 0];
+          case 2: return [...small(0x7fff), ...up, ...small(15), ...small(7), 0xfc, 8, 0, 0];
+          default: return r.chance(0.3) ? [...small(1), ...up, 0x40, 0, ...drop([long ? I64 : I32])] : [...small(0xffff), ...up, ...v(I32), ...v(I32), ...up, 0xfc, 11, 0];
         }
       }
       if (throws) {
@@ -354,12 +365,12 @@ function make(seed) {
   funcs.forEach(body);
 
   const calls = [];
-  const plain = funcs.map((f, i) => [f, i]).filter(([f]) => !types[f.type].flat().some((t) => t === V128 || t > 0xff));
+  const plain = funcs.map((f, i) => [f, i]).filter(([f]) => !types[f.type].flat().some((t) => t === V128 || t > 0xff || t === ANY));
   for (let n = plain.length ? 24 : 0; n > 0; n--) {
     const [f, i] = r.pick(plain);
     calls.push([i, types[f.type][0].map((t) => (t === I32 ? [t, r.chance(0.7) ? r.pick(INTS) : r.next() | 0] : t === I64 ? [t, `${r.chance(0.5) ? r.pick(INTS) : r.pick(LONGS)}`] : t === F32 ? [t, r.pick(F32S)] : [t, `${r.pick(F64S)}`]))]);
   }
-  return { types, imports, funcs, globals, table, tag: throws ? tag : null, more, wide, vectors, same, calls };
+  return { types, imports, funcs, globals, table, tag: throws ? tag : null, more, wide, long, vectors, same, calls };
 }
 
 function encode(m) {
@@ -369,7 +380,7 @@ function encode(m) {
   o.push(...section(2, vec(m.imports.map((t, i) => [...text('m'), ...text(`${i}`), 0, ...uns(t)]))));
   o.push(...section(3, vec(m.funcs.map((f) => uns(f.type)))));
   o.push(...section(4, vec([[FUNCREF, 1, m.table, m.table]])));
-  o.push(...section(5, vec([[1, 1, 3], ...(m.more ? [[m.wide ? 5 : 1, 1, 2]] : [])])));
+  o.push(...section(5, vec([[m.long ? 5 : 1, 1, 3], ...(m.more ? [[m.wide ? 5 : 1, 1, 2]] : [])])));
   if (m.tag !== null) o.push(...section(13, vec([[0, ...uns(m.tag)]])));
   o.push(...section(6, vec(m.globals.map((t) => [t, 1, ...zero[t], 0x0b]))));
   o.push(...section(7, vec([...m.funcs.map((_, i) => [...text(`f${i}`), 0, ...uns(m.imports.length + i)]), [...text('memory'), 2, 0], ...(m.more ? [[...text('second'), 2, 1]] : []), [...text('table'), 1, 0], ...m.globals.flatMap((t, i) => (t === V128 ? [] : [[...text(`g${i}`), 3, i]]))])));
@@ -448,7 +459,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a in o) o[a] = +process.argv[++i];
   else { console.error(`unknown option ${process.argv[i]}`); process.exit(2); }
 }
-const engines = [['node', o.node, {}], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['warm', o.bin, {}], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with exits', o.bin, { BODE_JIT: 'always,count', WASMFUZZ_TIMED: '1' }]];
+const engines = [['node', o.node, {}], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['warm', o.bin, {}], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with exits', o.bin, { BODE_JIT: 'always,count', WASMFUZZ_TIMED: '1' }], ['no room', o.bin, { BODE_JIT: 'always,small' }]];
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wasmfuzz-'));
 process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
 let files = 0;
