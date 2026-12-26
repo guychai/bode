@@ -42,16 +42,18 @@ pub shareable extern service Libc {
     fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pread"
     fn pwrite(fd: i32, buf: [u8], off: i64) -> i64 fails { std.os.Errno } = "pwrite"
-    fn statx(dir: i32, path: std.ffi.CStr, flags: i32, mask: u32, mut out: StatxBuf) -> i32 fails { std.os.Errno } = "statx"
     fn getdents(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    // paths as bytes that end in 0: a CStr costs a guarded page each, and these are called very often
+    fn statx_at(dir: i32, @ptr path: [u8], flags: i32, mask: u32, mut out: StatxBuf) -> i32 fails { std.os.Errno } = "statx"
+    fn readlink_at(@ptr path: [u8], mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
+    fn access_at(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn open_at(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
     fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir"
     fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir"
     fn unlink(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unlink"
     fn rename(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rename"
     fn link(from: std.ffi.CStr, to: std.ffi.CStr) -> i32 fails { std.os.Errno } = "link"
     fn symlink(target: std.ffi.CStr, path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink"
-    fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink"
-    fn access(path: std.ffi.CStr, mode: i32) -> i32 fails { std.os.Errno } = "access"
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
     fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
     fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown"
@@ -218,22 +220,33 @@ pub const SP_SYMLINK: u8 = 12
 pub const SP_SETENV: u8 = 13
 pub const SP_ZONE: u8 = 14
 
+/// `path` with a 0 behind it, None if there is one in it.
+priv fn ended(path: [u8]) -> Option<Vec<u8>> {
+    let v: Vec<u8> = Vec.with_capacity(path.len() + 1)
+    for b in path { if b == 0 { return .None }; v.push(b) }
+    v.push(0)
+    .Some(v)
+}
+
 /// A system call on one path with up to two integer arguments.
 pub fn sys_path(op: u8, path: [u8], a: i64, b: i64) -> i64 needs { Libc } {
+    if op == SP_OPEN || op == SP_ACCESS {
+        let .Some(p) = ended(path) else { return -22 }
+        return if op == SP_OPEN { errno_of(try Libc.open_at(p.view_of(), a.to_i32() | O_CLOEXEC, b.to_u32())) } else { errno_of(try Libc.access_at(p.view_of(), a.to_i32())) }
+    }
     provide { std.mem.Arena } {
         let .Ok(p) = try std.ffi.CStr.from_bytes(path) else { return -22 }
         let r = try { match op {
             SP_MKDIR => Libc.mkdir(p, a.to_u32())?,
             SP_RMDIR => Libc.rmdir(p)?,
             SP_UNLINK => Libc.unlink(p)?,
-            SP_ACCESS => Libc.access(p, a.to_i32())?,
             SP_CHMOD => Libc.chmod(p, a.to_u32())?,
             SP_CHOWN => Libc.chown(p, (a & 0xFFFFFFFF).to_u32(), (b & 0xFFFFFFFF).to_u32())?,
             SP_LCHOWN => Libc.lchown(p, (a & 0xFFFFFFFF).to_u32(), (b & 0xFFFFFFFF).to_u32())?,
             SP_CHDIR => Libc.chdir(p)?,
             // the time zone may have changed
             SP_UNSETENV => { let r = Libc.unsetenv(p)?; if path == b"TZ" { Libc.tzset() }; r },
-            _ => Libc.open(p, a.to_i32() | O_CLOEXEC, b.to_u32())?,
+            _ => return -22,
         } }
         match r { .Ok(v) => v.to_i64(), .Err(e) => neg(e) }
     }
@@ -262,23 +275,19 @@ pub fn sys_path2(op: u8, x: [u8], y: [u8]) -> i64 needs { Libc } {
 }
 
 pub fn sys_readlink(path: [u8], mut buf: [u8]) -> i64 needs { Libc } {
-    provide { std.mem.Arena } {
-        let .Ok(p) = try std.ffi.CStr.from_bytes(path) else { return -22 }
-        match try Libc.readlink(p, mut buf) { .Ok(v) => v, .Err(e) => neg(e) }
-    }
+    let .Some(p) = ended(path) else { return -22 }
+    match try Libc.readlink_at(p.view_of(), mut buf) { .Ok(v) => v, .Err(e) => neg(e) }
 }
 
 /// kind: 0 stat, 1 lstat, 2 fstat (by `fd`).
 pub fn sys_stat(kind: u8, path: [u8], fd: i32, mut out: StatxBuf) -> i64 needs { Libc } {
-    provide { std.mem.Arena } {
-        let .Ok(p) = try std.ffi.CStr.from_bytes(path) else { return -22 }
-        let r = try { match kind {
-            0 => Libc.statx(AT_FDCWD, p, 0, 0xFFF, mut out)?,
-            1 => Libc.statx(AT_FDCWD, p, AT_SYMLINK_NOFOLLOW, 0xFFF, mut out)?,
-            _ => Libc.statx(fd, p, AT_EMPTY_PATH, 0xFFF, mut out)?,
-        } }
-        match r { .Ok(v) => v.to_i64(), .Err(e) => neg(e) }
-    }
+    let .Some(p) = ended(path) else { return -22 }
+    let r = try { match kind {
+        0 => Libc.statx_at(AT_FDCWD, p.view_of(), 0, 0xFFF, mut out)?,
+        1 => Libc.statx_at(AT_FDCWD, p.view_of(), AT_SYMLINK_NOFOLLOW, 0xFFF, mut out)?,
+        _ => Libc.statx_at(fd, p.view_of(), AT_EMPTY_PATH, 0xFFF, mut out)?,
+    } }
+    match r { .Ok(v) => v.to_i64(), .Err(e) => neg(e) }
 }
 
 /// Sets access and modification times by path (`nofollow` for the link itself).

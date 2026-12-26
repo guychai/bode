@@ -17,7 +17,7 @@ Pre-alpha: do not run anything important on it.
 
 - **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 604 are skipped by feature (a few proposals).
-- **Runtime:** 5,553 of the 5,645 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Runtime:** 5,560 of the 5,652 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb and swc.
@@ -29,8 +29,8 @@ Pre-alpha: do not run anything important on it.
   snapshots, ShadowRealm, the inspector with `node inspect`, CPU and heap profiles.
 - **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
-  The JIT is young: loops over numbers, arrays and properties run about as fast as in Node, but programs that
-  mostly allocate, call and handle strings are still several times slower.
+  Loops over numbers, arrays and properties run about as fast as in Node. Large programs such as TypeScript's checker, webpack
+  and Babel take about one and a half to two times Node's CPU time; small ones that mostly allocate, or run promises, are still several times slower.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 

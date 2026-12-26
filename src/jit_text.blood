@@ -1,0 +1,474 @@
+/// The JIT: making and comparing strings.
+///
+/// New strings of up to `TEXT_MOST` units get their memory as new objects do (jit_mark.blood): from the lists of blocks that sweeping fills, or
+/// from malloc. Longer ones, and additions to strings that are long enough to share a buffer (strings.blood), are left to the interpreter.
+namespace bode
+
+const TEXT_MOST: u64 = 192
+/// Where a string has to be before `+` appends to it.
+const TEXT_SHARED: u64 = 64
+/// The end of a part that goes on to the end of the string.
+pub const TEXT_END: i64 = 0x7FFFFFFF
+
+pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.concat = 0
+    vm.jit.slice = 0
+    let malloc = Native.dlsym(0, c"malloc")
+    if l.packed != 0 && malloc != 0 {
+        let make = a.here()
+        vm.jit_shared_new_text(mut a, malloc)
+        vm.jit.slice = a.here()
+        vm.jit_shared_slice(mut a, make, false)
+        vm.jit.substring = a.here()
+        vm.jit_shared_slice(mut a, make, true)
+        vm.jit.concat = a.here()
+        vm.jit_shared_concat(mut a, make)
+        vm.jit.digits = a.here()
+        vm.jit_shared_digits(mut a, make)
+    }
+    vm.jit.order = a.here()
+    vm.jit_shared_order(mut a)
+}
+
+/// A new string of rdx units, 1 to TEXT_MOST: rax is its number and rdi the address for its units; rax is -1 if there is none. Changes rcx and rdx
+/// as well, nothing else.
+priv fn Vm.jit_shared_new_text(mut vm: Vm, mut a: Asm, malloc: u64) needs { Io } {
+    let l = vm.jit.layout
+    let fail = a.label()
+    let sized = a.label()
+    a.load64(RAX, mem(R15, l.v_allocs))
+    a.cmp_m(RAX, mem(R15, l.v_threshold))
+    a.jcc(CC_AE, fail)
+    // there must be a number for it
+    let numbered = a.label()
+    a.cmp64_mi(mem(R15, l.v_free_strs + 8), 0)
+    a.jcc(CC_NE, numbered)
+    a.load64(RAX, mem(R15, l.v_strs + 8))
+    a.cmp_m(RAX, mem(R15, l.v_strs + 16))
+    a.jcc(CC_AE, fail)
+    a.bind(numbered)
+    let bytes: u64 = 64
+    while bytes <= TEXT_MOST * 2 {
+        let next = a.label()
+        a.cmp_i(RDX, (bytes / 2).to_i32())
+        a.jcc(CC_A, next)
+        a.imm(RCX, (block_class(bytes) * BLOCK_WORDS * 8).to_i64())
+        a.imm(RDI, (bytes + GUARD_BYTES).to_i64())
+        a.jmp(sized)
+        a.bind(next)
+        bytes = room_for(bytes + 1)
+    }
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.ret()
+    a.bind(sized)
+    a.push(RSI)
+    a.push(RDX)
+    a.push(RDI)
+    let none = a.label()
+    let have = a.label()
+    a.imm(RSI, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
+    a.add(RCX, RSI)
+    a.add64_mi(mem(RCX, BLOCK_TAKEN * 8), 1)
+    a.load64(RAX, mem(RCX, 0))
+    a.test(RAX, RAX)
+    a.jcc(CC_E, none)
+    a.load64(RDX, mem(RAX, 0))
+    a.store64(mem(RCX, 0), RDX)
+    a.add64_mi(mem(RCX, BLOCK_COUNT * 8), -1)
+    a.jmp(have)
+    a.bind(none)
+    let kept = [RBX, R8, R9, R10, R11]
+    for r in kept { a.push(r) }
+    a.mov(RBX, RSP)
+    a.sub_i(RSP, 16 * 16)
+    a.and_i(RSP, -16)
+    for x in 0..16u8 { a.store128(mem(RSP, x.to_i32() * 16), x) }
+    a.imm(RAX, malloc.cast_signed())
+    a.call_reg(RAX)
+    for x in 0..16u8 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
+    a.mov(RSP, RBX)
+    for i in 0..kept.len() { a.pop(kept[kept.len() - 1 - i]) }
+    a.bind(have)
+    // rax: the memory; rsi: how many units it has room for
+    a.pop(RSI)
+    a.pop(RDX)
+    let out = a.label()
+    a.mov(RDI, RAX)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, out)
+    a.sub_i(RSI, GUARD_BYTES.to_i32())
+    a.shr_i(RSI, 1)
+    a.add64_mi(mem(R15, l.v_allocs), 1)
+    let fresh = a.label()
+    let taken = a.label()
+    a.load64(RCX, mem(R15, l.v_free_strs + 8))
+    a.sub_i(RCX, 1)
+    a.jcc(CC_B, fresh)
+    a.store64(mem(R15, l.v_free_strs + 8), RCX)
+    a.load64(RAX, mem(R15, l.v_free_strs))
+    a.load32(RAX, mem_x(RAX, RCX, 2, 0))
+    a.jmp(taken)
+    a.bind(fresh)
+    a.load64(RAX, mem(R15, l.v_strs + 8))
+    a.add64_mi(mem(R15, l.v_strs + 8), 1)
+    a.bind(taken)
+    a.mov(RCX, RAX)
+    a.imul_i(RCX, RCX, l.str_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_strs))
+    a.store64(mem(RCX, l.s_own.to_i32()), RDI)
+    a.store64(mem(RCX, l.s_own.to_i32() + 8), RDX)
+    a.store64(mem(RCX, l.s_own.to_i32() + 16), RSI)
+    a.store32(mem(RCX, l.s_len.to_i32()), RDX)
+    a.store32_i(mem(RCX, l.s_buf.to_i32()), -1)
+    for at in [l.s_mark, l.s_atom, l.s_free, l.s_keep] { a.store8_i(mem(RCX, at.to_i32()), 0) }
+    a.pop(RSI)
+    a.ret()
+    a.bind(out)
+    a.imm(RAX, -1)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// Sets `to` to the address of the units of the string whose place in `vm.strs` is at address `from`.
+priv fn text_units(mut a: Asm, l: JitLayout, to: u8, from: u8) {
+    let own = a.label()
+    let done = a.label()
+    a.load32(to, mem(from, l.s_buf.to_i32()))
+    a.cmp32_i(to, -1)
+    a.jcc(CC_E, own)
+    a.imul_i(to, to, l.strbuf_size.to_i32())
+    a.add_m(to, mem(R15, l.v_str_bufs))
+    a.load64(to, mem(to, l.sb_units.to_i32()))
+    a.jmp(done)
+    a.bind(own)
+    a.load64(to, mem(from, l.s_own.to_i32()))
+    a.bind(done)
+}
+
+/// Copies rcx units from rsi to rdi, which both go on after them. Changes rax.
+priv fn copy_units(mut a: Asm) {
+    let four = a.label()
+    let one = a.label()
+    let done = a.label()
+    a.bind(four)
+    a.sub_i(RCX, 4)
+    a.jcc(CC_L, one)
+    a.load64(RAX, mem(RSI, 0))
+    a.store64(mem(RDI, 0), RAX)
+    a.add_i(RSI, 8)
+    a.add_i(RDI, 8)
+    a.jmp(four)
+    a.bind(one)
+    a.add_i(RCX, 4)
+    let next = a.label()
+    a.bind(next)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_L, done)
+    a.load16(RAX, mem(RSI, 0))
+    a.store16(mem(RDI, 0), RAX)
+    a.add_i(RSI, 2)
+    a.add_i(RDI, 2)
+    a.jmp(next)
+    a.bind(done)
+}
+
+/// Part of string eax from rcx to rdx, integers as `slice` or `substring` takes them: its number in rax, or -1. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_slice(vm: Vm, mut a: Asm, make: u64, sub: bool) {
+    let l = vm.jit.layout
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    let out = a.label()
+    let empty = a.label()
+    let many = a.label()
+    a.mov32(R8, RAX)
+    a.mov(RBX, R8)
+    a.imul_i(RBX, RBX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(RSI, mem(RBX, l.s_len.to_i32()))
+    a.imm(RDI, 0)
+    for r in [RCX, RDX] {
+        let plus = a.label()
+        a.test(r, r)
+        a.jcc(CC_NS, plus)
+        if sub { a.mov(r, RDI) } else { a.add(r, RSI); a.cmov(CC_S, r, RDI) }
+        a.bind(plus)
+        a.cmp(r, RSI)
+        a.cmov(CC_G, r, RSI)
+    }
+    if sub {
+        // the lesser one first
+        a.mov(RAX, RCX)
+        a.cmp(RCX, RDX)
+        a.cmov(CC_G, RCX, RDX)
+        a.cmov(CC_G, RDX, RAX)
+    }
+    a.sub(RDX, RCX)
+    a.jcc(CC_LE, empty)
+    a.mov(RAX, R8)
+    a.cmp(RDX, RSI)
+    a.jcc(CC_E, out)
+    text_units(mut a, l, RSI, RBX)
+    a.lea(RSI, mem_x(RSI, RCX, 1, 0))
+    a.cmp_i(RDX, 1)
+    a.jcc(CC_NE, many)
+    a.load16(RAX, mem(RSI, 0))
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, many)
+    a.load32(RAX, mem_x(R15, RAX, 2, (WORDS_CHARS * 8).to_i32()))
+    a.jmp(out)
+    a.bind(many)
+    let long = a.label()
+    a.cmp_i(RDX, TEXT_MOST.to_i32())
+    a.jcc(CC_A, long)
+    a.mov(R9, RDX)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(R8, RAX)
+    a.mov(RCX, R9)
+    copy_units(mut a)
+    a.mov(RAX, R8)
+    a.jmp(out)
+    a.bind(long)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(empty)
+    a.imm(RAX, A_EMPTY.to_i64())
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// Strings eax and edx after each other: the number of the result in rax, or -1. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64) {
+    let l = vm.jit.layout
+    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10]
+    for r in saved { a.push(r) }
+    let out = a.label()
+    let fail = a.label()
+    a.mov32(R8, RAX)
+    a.mov32(R9, RDX)
+    for (to, from) in [(RBX, R8), (RBP, R9)] {
+        a.mov(to, from)
+        a.imul_i(to, to, l.str_size.to_i32())
+        a.add_m(to, mem(R15, l.v_strs))
+    }
+    a.load32(R10, mem(RBX, l.s_len.to_i32()))
+    a.load32(RDX, mem(RBP, l.s_len.to_i32()))
+    a.mov(RAX, R9)
+    a.test(R10, R10)
+    a.jcc(CC_E, out)
+    a.mov(RAX, R8)
+    a.test(RDX, RDX)
+    a.jcc(CC_E, out)
+    a.cmp_i(R10, TEXT_SHARED.to_i32())
+    a.jcc(CC_AE, fail)
+    a.add(RDX, R10)
+    a.cmp_i(RDX, TEXT_MOST.to_i32())
+    a.jcc(CC_A, fail)
+    a.call_to(make)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(R8, RAX)
+    // `vm.strs` has not moved
+    text_units(mut a, l, RSI, RBX)
+    a.mov(RCX, R10)
+    copy_units(mut a)
+    text_units(mut a, l, RSI, RBP)
+    a.load32(RCX, mem(RBP, l.s_len.to_i32()))
+    copy_units(mut a)
+    a.mov(RAX, R8)
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// The digits of the integer in rax, which has at most 53 bits: the number of a string in rax, or -1. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_digits(vm: Vm, mut a: Asm, make: u64) {
+    let _ = vm
+    let several = a.label()
+    a.cmp_i(RAX, 9)
+    a.jcc(CC_A, several)
+    a.load32(RAX, mem_x(R15, RAX, 2, (WORDS_CHARS * 8).to_i32() + 48 * 4))
+    a.ret()
+    a.bind(several)
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    // from the last one, as units on the machine's stack
+    a.sub_i(RSP, 48)
+    a.lea(RSI, mem(RSP, 48))
+    a.mov(R8, RAX)
+    let plus = a.label()
+    a.test(RAX, RAX)
+    a.jcc(CC_NS, plus)
+    a.neg(RAX)
+    a.bind(plus)
+    a.imm(RBX, 10)
+    let next = a.label()
+    a.bind(next)
+    a.imm(RDX, 0)
+    a.divide64u(RBX)
+    a.add_i(RDX, 48)
+    a.sub_i(RSI, 2)
+    a.store16(mem(RSI, 0), RDX)
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, next)
+    let signed = a.label()
+    a.test(R8, R8)
+    a.jcc(CC_NS, signed)
+    a.sub_i(RSI, 2)
+    a.imm(RDX, 45)
+    a.store16(mem(RSI, 0), RDX)
+    a.bind(signed)
+    a.lea(RDX, mem(RSP, 48))
+    a.sub(RDX, RSI)
+    a.shr_i(RDX, 1)
+    a.mov(R9, RDX)
+    a.call_to(make)
+    let out = a.label()
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(R8, RAX)
+    a.mov(RCX, R9)
+    copy_units(mut a)
+    a.mov(RAX, R8)
+    a.bind(out)
+    a.add_i(RSP, 48)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// Sets the flags as if the strings eax and edx were two integers in their order. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    a.push(RSI)
+    a.push(RDI)
+    a.push(R8)
+    a.push(R9)
+    for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
+    text_units(mut a, l, RSI, RAX)
+    text_units(mut a, l, RDI, RDX)
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    a.load32(R9, mem(RDX, l.s_len.to_i32()))
+    a.mov(RCX, R8)
+    a.cmp(R9, R8)
+    a.cmov(CC_L, RCX, R9)
+    let next = a.label()
+    let lens = a.label()
+    let out = a.label()
+    a.bind(next)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_L, lens)
+    a.load16(RAX, mem(RSI, 0))
+    a.load16(RDX, mem(RDI, 0))
+    a.add_i(RSI, 2)
+    a.add_i(RDI, 2)
+    a.cmp32(RAX, RDX)
+    a.jcc(CC_E, next)
+    a.jmp(out)
+    a.bind(lens)
+    a.cmp(R8, R9)
+    a.bind(out)
+    a.pop(R9)
+    a.pop(R8)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+}
+
+// ---------------------------------------------------------------- instructions
+
+/// Takes the string that shared code left in eax: -1 is for the interpreter.
+priv fn Jc.take_text(mut c: Jc, d: u8, slow: u32) {
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov32(d, RAX)
+}
+
+/// `a + b` where one is a string and the other a string or an integer; NONE if they are not.
+pub fn Jc.add_texts(mut c: Jc) -> u32 {
+    let b = c.top()
+    let a = b - 1
+    let (ta, tb) = (c.guess(a), c.guess(b))
+    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || (ta != TY_STR && tb != TY_STR) { return NONE }
+    for i in [a, b] {
+        let t = c.guess(i)
+        if t != TY_STR && !(t == TY_INT || (t == TY_NUM && c.prefers_int(i))) { return NONE }
+    }
+    for i in [a, b] { if !(if c.guess(i) == TY_STR { c.need(i, TY_STR) } else { c.need_int(i) }) { return NONE } }
+    let x = c.reg(a)
+    let y = c.reg(b)
+    let d = c.take()
+    let slow = c.other_way()
+    let number = if c.slots[a].ty != TY_STR { x } else if c.slots[b].ty != TY_STR { y } else { NO_REG }
+    if number != NO_REG {
+        c.a.mov(RAX, number)
+        c.a.call_to(c.digits)
+        c.take_text(d, slow)
+    }
+    c.a.mov32(RAX, if number == x { d } else { x })
+    c.a.mov32(RDX, if number == y && number != x { d } else { y })
+    c.a.call_to(c.concat)
+    c.take_text(d, slow)
+    c.pops(2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// The value on top as a string, as a template takes it.
+pub fn Jc.to_text(mut c: Jc) -> u32 {
+    let i = c.top()
+    let t = c.guess(i)
+    if t == TY_UNKNOWN { return c.unknown() }
+    if t == TY_STR && c.noted(JR_TYPE) < 3 { return if c.need(i, TY_STR) { c.pc + 1 } else { c.step() } }
+    if c.concat == 0 || c.noted(JR_TYPE) >= 3 || !(t == TY_INT || (t == TY_NUM && c.prefers_int(i))) || !c.need_int(i) { return c.step() }
+    let r = c.reg(i)
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.mov(RAX, r)
+    c.a.call_to(c.digits)
+    c.take_text(d, slow)
+    c.pop()
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// String.prototype.slice and substring with integers. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.part_of_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    if c.slice == 0 || argc < 1 || argc > 2 || c.guess(base + 1) != TY_STR || c.noted(JR_RANGE) >= 2 { return NONE }
+    let x = base + 2
+    let open = argc == 1 || c.slots[x + 1].ty == TY_UNDEF
+    let last = if open { x } else { x + 1 }
+    for i in x..last + 1 { let t = c.guess(i); if t != TY_INT && t != TY_NUM { return NONE } }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
+    for i in x..last + 1 { if !c.need_int(i) { return NONE } }
+    let s = c.reg(base + 1)
+    let from = c.reg(x)
+    let to = if open { NO_REG } else { c.reg(x + 1) }
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.mov32(RAX, s)
+    c.a.mov(RCX, from)
+    if open { c.a.imm(RDX, TEXT_END) } else { c.a.mov(RDX, to) }
+    c.a.call_to(if id == N_STRING + 21 { c.substring } else { c.slice })
+    c.take_text(d, slow)
+    c.pops(argc + 2)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// Compares the strings in slots `a` and `b`: the flags are then those of two integers.
+pub fn Jc.order_texts(mut c: Jc, a: u64, b: u64) -> bool {
+    if !c.need(a, TY_STR) || !c.need(b, TY_STR) { return false }
+    let x = c.reg(a)
+    let y = c.reg(b)
+    c.a.mov32(RAX, x)
+    c.a.mov32(RDX, y)
+    c.a.call_to(c.order)
+    true
+}
