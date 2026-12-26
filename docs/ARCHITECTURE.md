@@ -243,7 +243,8 @@ Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drain
 call `vm.ta_view(o)` / `vm.dv_view(v)` / `vm.buffer_info(v)` again after anything that can run JS:
 they recompute length and out-of-bounds state from the live buffer. The object model functions in
 vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled by `ta_get`,
-`ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain.
+`ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain. Buffers may be larger than 4 GB; indices from
+4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
 ## Modules
 
