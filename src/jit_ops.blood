@@ -117,29 +117,29 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .Rot3 => { c.rotate(3); next },
         .Rot4 => { c.rotate(4); next },
         .Rot5 => { c.rotate(5); next },
-        .GetLocal(s) => { c.push_copy_of(s.to_u64() + 1); next },
+        .GetLocal(s) => { c.push_copy_of(c.local(s)); next },
         .GetLocalChecked { slot, .. } => {
-            let i = slot.to_u64() + 1
+            let i = c.local(slot)
             if !c.not_empty(i) { return c.step() }
             c.push_copy_of(i)
             next
         },
-        .SetLocal(s) => { c.assign(s.to_u64() + 1, n - 1); next },
-        .PutLocal(s) => { c.assign(s.to_u64() + 1, n - 1); c.pop(); next },
+        .SetLocal(s) => { c.assign(c.local(s), n - 1); next },
+        .PutLocal(s) => { c.assign(c.local(s), n - 1); c.pop(); next },
         .SetLocalChecked { slot, .. } => {
-            let i = slot.to_u64() + 1
+            let i = c.local(slot)
             if !c.not_empty(i) { return c.step() }
             c.assign(i, n - 1)
             next
         },
-        .LoadThis => { if !c.not_empty(0) { return c.step() }; c.push_copy_of(0); next },
-        .LoadNewTarget => { c.push_mem(TY_SOME, R12, c.l.f_nt.to_i32(), vm.frames[vm.frames.len() - 1].new_target); next },
+        .LoadThis => { let i = c.at.this_at; if !c.not_empty(i) { return c.step() }; c.push_copy_of(i); next },
+        .LoadNewTarget => { if c.at.base != 0 { return c.new_target() }; c.push_mem(TY_SOME, R12, c.l.f_nt.to_i32(), vm.frames[vm.frames.len() - 1].new_target); next },
         .CallSpread => {
             if c.guess(n - 1) == TY_OBJ && c.object(n - 1) == NONE && c.noted(JR_COLD) < 2 { return c.unknown() }
             let r = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { NONE } else { vm.jit_apply(mut c, n - 3, n - 3, NONE) }
             if r != NONE || c.failed { r } else { c.step() }
         },
-        .CallWithArgs => vm.jit_pass_on(mut c),
+        .CallWithArgs => if c.at.base != 0 { c.step() } else { vm.jit_pass_on(mut c) },
         .ThisInitCheck => {
             // it must still be empty
             if c.slots[n - 1].ty == TY_ANY && c.noted(JR_HOLE) < 3 {
@@ -164,8 +164,8 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
             c.drop_under(1)
             next
         },
-        .LoadCallee => { c.push_mem(TY_OBJ, R12, c.l.f_func.to_i32(), vm.frames[vm.frames.len() - 1].func); next },
-        .ArgCount => { let d = c.take(); c.a.load32(d, mem(R12, c.l.f_argc.to_i32())); c.push_int(d, 31); next },
+        .LoadCallee => { if c.at.base != 0 { let i = c.at.base; c.push_copy_of(i); return next }; c.push_mem(TY_OBJ, R12, c.l.f_func.to_i32(), vm.frames[vm.frames.len() - 1].func); next },
+        .ArgCount => { if c.at.base != 0 { c.push_k(.Num(c.at.argc.to_f64())); return next }; let d = c.take(); c.a.load32(d, mem(R12, c.l.f_argc.to_i32())); c.push_int(d, 31); next },
         .GetArg(i) => c.get_arg(vm, i),
         .GetEnv { hops, slot } => vm.jit_get_env(mut c, hops, slot, false),
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
@@ -270,10 +270,14 @@ priv fn Jc.not_empty(mut c: Jc, i: u64) -> bool {
 }
 
 priv fn Jc.get_arg(mut c: Jc, vm: Vm, i: u32) -> u32 {
+    if c.at.base != 0 {
+        if i < c.at.argc { let j = c.at.base + 2 + i.to_u64(); c.push_copy_of(j) } else { c.push_k(.Undef) }
+        return c.pc + 1
+    }
     if c.noted(JR_TYPE) >= 3 { return c.step() }
     let out = c.side(JR_TYPE)
     let count = mem(R12, c.l.f_argc.to_i32())
-    if i >= c.argc {
+    if i >= c.at.argc {
         c.a.cmp32_mi(count, i.to_i32())
         c.a.jcc(CC_A, out)
         c.push_k(.Undef)
@@ -294,7 +298,7 @@ priv fn Jc.get_arg(mut c: Jc, vm: Vm, i: u32) -> u32 {
 
 /// A register that slot `a`, which is about to be popped, does not need any more, for a result.
 priv fn Jc.result(mut c: Jc, a: u64, r: u8) -> u8 {
-    if a >= c.f.fixed && c.slots[a].at == AT_REG && c.slots[a].reg == r && c.rc[r.to_u64()] == 1 { r } else { c.take() }
+    if a >= c.fixed() && c.slots[a].at == AT_REG && c.slots[a].reg == r && c.rc[r.to_u64()] == 1 { r } else { c.take() }
 }
 
 /// Pops the operands and pushes a result in a register.
@@ -530,7 +534,7 @@ priv fn Jc.int32(mut c: Jc, i: u64) -> u8 {
 priv fn Jc.own_int32(mut c: Jc, i: u64, r: u8) -> u8 {
     let mine = c.slots[i].at == AT_REG && c.slots[i].reg == r
     if !mine { return r }
-    if i >= c.f.fixed && c.rc[r.to_u64()] == 1 { return r }
+    if i >= c.fixed() && c.rc[r.to_u64()] == 1 { return r }
     let d = c.take()
     c.a.mov32(d, r)
     d
@@ -762,7 +766,7 @@ priv fn Vm.jit_condition(mut vm: Vm, mut c: Jc) -> u32 {
     let jump = Op.Nop
     loop {
         if c.f.ways[at.to_u64()] > 1 { break }
-        let op = vm.jit_op_at(c.start + at.to_u64())
+        let op = vm.jit_op_at(c.at.start + at.to_u64())
         if op is .Not { flip = !flip; at += 1; continue }
         if op is .JmpIfFalse(_) | .JmpIfTrue(_) { jump = op }
         break
@@ -832,6 +836,7 @@ priv fn Vm.jit_branch(mut vm: Vm, mut c: Jc) -> u32 {
 
 /// Leaves the present instruction and what comes after to the interpreter.
 priv fn Jc.step_out(mut c: Jc) -> u32 {
+    if c.at.base != 0 { return c.leave_here() }
     c.flush(c.pc)
     let depth = c.slots.len() - 1
     let id = c.new_exit(JX_STEP, 0)
@@ -845,24 +850,25 @@ priv fn Jc.step_out(mut c: Jc) -> u32 {
 
 /// Address of the variables of the scope `hops` levels up.
 priv fn Jc.scope(mut c: Jc, hops: u32) -> u8 {
-    if c.fact(CA_ENV, hops) is .Some(f) { c.pin(f.r1); return f.r1 }
+    let id = hops | (c.outer.len().to_u32() << 16)
+    if c.fact(CA_ENV, id) is .Some(f) { c.pin(f.r1); return f.r1 }
     let d = c.take()
     let l = c.l
-    c.a.load32(d, mem(R12, l.f_env.to_i32()))
+    c.load_env(d)
     for _ in 0..hops {
         c.a.imul_i(d, d, l.obj_size.to_i32())
         c.a.load32(d, mem_x(R13, d, 0, l.env_parent.to_i32()))
     }
     c.a.imul_i(d, d, l.obj_size.to_i32())
     c.a.load64(d, mem_x(R13, d, 0, l.o_elems.to_i32()))
-    c.add_fact(Fact { kind: CA_ENV, slot: hops, v: 0, r1: d, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ENV, slot: id, v: 0, r1: d, r2: NO_REG })
     d
 }
 
 priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: bool) -> u32 {
     let hint = Value.Empty
-    let e = c.env
-    let made = c.scopes.len().to_u32()
+    let e = c.at.env
+    let made = c.at.scopes.len().to_u32()
     if hops < made { e = NONE }
     for _ in made..hops { if e != NONE { e = if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE } } }
     if e != NONE { if slot.to_u64() < vm.objs[e.to_u64()].elems.len() { hint = vm.env_get(e, slot) } }
@@ -1124,7 +1130,7 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     if keep { c.push_copy_of(i) } else { c.rotate(2) }
     // from here on it is a call without arguments
     c.op = .Call(0)
-    c.call_out(0, c.call)
+    vm.jit_call_closure(mut c, 0)
 }
 
 /// Reads property `a` of the top value, which has shape `k`.
@@ -1220,7 +1226,7 @@ pub fn Jc.need_kind(mut c: Jc, i: u64, d: u8, tag: u32, fact: u8) {
 }
 
 /// Whether the value that an assignment leaves is dropped at once; the next instruction.
-pub fn Vm.jit_then_pop(vm: Vm, c: Jc) -> bool { c.f.ways[c.pc.to_u64() + 1] < 2 && vm.jit_op_at(c.start + c.pc.to_u64() + 1) is .Pop }
+pub fn Vm.jit_then_pop(vm: Vm, c: Jc) -> bool { c.f.ways[c.pc.to_u64() + 1] < 2 && vm.jit_op_at(c.at.start + c.pc.to_u64() + 1) is .Pop }
 
 /// Ends an assignment: `under` operands are under the value.
 pub fn Jc.assigned(mut c: Jc, under: u64, dropped: bool) -> u32 {
@@ -1826,11 +1832,12 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
             return c.step()
         }
     }
-    c.call_out(argc, c.call)
+    vm.jit_call_closure(mut c, argc)
 }
 
 /// Calls the function under the `argc` arguments on the stack by way of the shared code at `to`.
 pub fn Jc.call_out(mut c: Jc, argc: u32, to: u64) -> u32 {
+    if c.at.base != 0 { return c.leave_here() }
     let base = c.slots.len() - argc.to_u64() - 2
     let news = c.op is .New(_) | .SuperCall(_)
     c.flush(c.pc)
@@ -2137,6 +2144,7 @@ priv fn Jc.resumed(mut c: Jc, t: u32) -> u32 {
 
 /// Return: to machine code that called, or to the interpreter.
 priv fn Jc.give_back(mut c: Jc) -> u32 {
+    if c.at.base != 0 { return c.return_here() }
     if c.f.catches && c.l.packed == 0 { return c.step() }
     let v = c.top()
     if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_up(v) }

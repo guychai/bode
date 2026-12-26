@@ -1,0 +1,339 @@
+/// The JIT: small functions as a part of the code that calls them.
+///
+/// When the function that a call will find is known (`jit_callee`), its instructions are translated in place of the call. No frame is made for that:
+/// the values of the called function get the slots, and with them the homes, that they would have after a real call, and `Jc.at` tells which slots
+/// are its locals. `Jc.outer` has its callers.
+///
+/// A frame is only missed by those who look from outside, which nobody can while machine code runs. So the frames are made on the way
+/// out: each exit writes its values home and then goes through `write_builds`, after which everything is as if the calls had been real. From there on the
+/// function runs in the interpreter or in its own code, and returns to its caller by way of `Jc.returns`. That also is how a function
+/// goes on that turns out to need its frame, for a call or for anything that only the interpreter does (`leave_here`). When that is so
+/// whenever it is called, it was no good idea to begin with: the piece of code is made again without it (`Jc.solid`).
+namespace bode
+
+/// How many calls in a row may be without a frame.
+pub const INLINE_DEPTH: u64 = 5
+/// Most slots, above those of the function itself, that such calls may take. Nobody checks for room when their frames are made.
+pub const INLINE_SLOTS: u64 = 72
+/// Most temporaries of a function that has a frame.
+pub const TEMPS_MOST: u64 = 168
+/// Most instructions of a function that becomes a part of others, and of all of them in one piece of code.
+const INLINE_OPS: u64 = 130
+const INLINE_ALL: u64 = 900
+
+/// Frames to be made: `label` leads to the code, which goes to the exit in rax afterwards.
+pub struct Build { label: u32, sites: Vec<Site> }
+
+/// One of them: where its values are, and where its caller goes on.
+@derive(Copy)
+pub struct Site { base: u64, low: u64, this_at: u64, target: u64, argc: u32, proto: u32, code: u32, news: bool, arrow: bool, next: u32, back: u32 }
+
+/// Whether an instruction needs the frame of its function in any case.
+pub fn keeps_frame(op: Op) -> bool {
+    op is .GenStart | .Yield | .YieldRaw | .Await | .ResumeMode(_) | .LoadArguments | .LoadMappedArguments(_) | .DirectEval { .. } | .DirectEvalSpread(_) | .PushDyn { .. } | .PushEnv(_) | .TryStart(_) | .TryStartBelow(_)
+        | .Trap | .EvalVarDecl { .. } | .GlobalCheck(_)
+}
+
+/// Makes function number `k` of this piece the one that `f` is.
+pub fn Jc.turn_to(mut c: Jc, k: u32) {
+    if c.at.body == k { return }
+    let old = c.at.body.to_u64()
+    let f = std.mem.replace(mut c.bodies[k.to_u64()], empty_fun())
+    c.bodies[old] = std.mem.replace(mut c.f, move f)
+    c.at.body = k
+}
+
+// ---------------------------------------------------------------- which
+
+/// The function in `vm.jit.funs` whose code can take the place of a call of closure `f`, NONE if there is none.
+pub fn Vm.jit_callee(mut vm: Vm, c: Jc, f: u32, news: bool) -> u32 {
+    if f == NONE || vm.prof.cpu || c.outer.len() >= INLINE_DEPTH || c.taken > INLINE_ALL || c.rare { return NONE }
+    let Kind.Closure { proto, realm, is_class_ctor, derived, .. } = vm.objs[f.to_u64()].kind else { return NONE }
+    let pi = proto.to_u64()
+    if realm != vm.realm || vm.protos[pi].code_at == NOT_COMPILED || (!news && is_class_ctor) || derived { return NONE }
+    if vm.protos[pi].is_async || vm.protos[pi].is_generator || vm.protos[pi].pos.len() > INLINE_OPS { return NONE }
+    let fun = vm.jit.fun_of.lookup(proto) ?? NONE
+    // not one that is being translated: it has no end then
+    if proto == c.f.proto { return NONE }
+    for i in 0..c.outer.len() { if c.bodies[c.outer[i].body.to_u64()].proto == proto { return NONE } }
+    if fun == NONE {
+        let .Some(g) = vm.jit_scan(proto) else { return NONE }
+        fun = vm.jit.funs.len().to_u32()
+        vm.jit.funs.push(g)
+        vm.jit.fun_of.insert(proto, fun)
+    }
+    let fi = fun.to_u64()
+    if vm.jit.funs[fi].realm != vm.realm || vm.jit.funs[fi].proto != proto || vm.jit.funs[fi].fits == 1 { return NONE }
+    if c.slots.len() + vm.jit.funs[fi].fixed + 8 > c.own + INLINE_SLOTS { return NONE }
+    fun
+}
+
+/// Whether slot `i` can be `this` for function `fun`: leaves if it is not what it seems. A sloppy function gets the global object for undefined.
+priv fn Vm.jit_this_fits(mut vm: Vm, mut c: Jc, i: u64, fun: u32) -> bool {
+    let f = vm.jit.funs[fun.to_u64()].proto.to_u64()
+    if vm.protos[f].kind == FK_ARROW || vm.protos[f].strict { return true }
+    let t = c.guess(i)
+    if t != TY_OBJ && t != TY_UNDEF && t != TY_NULL { return false }
+    c.need(i, t)
+}
+
+/// Leaves unless the object with the number in `r` is a closure of function `fun`.
+pub fn Vm.jit_need_callee(mut vm: Vm, mut c: Jc, r: u8, fun: u32) {
+    let l = c.l
+    let proto = vm.jit.funs[fun.to_u64()].proto
+    let _ = vm.jit.known.insert(proto)
+    let d = c.take()
+    let out = c.side(JR_SHAPE)
+    c.a.imul_i(d, r, l.obj_size.to_i32())
+    c.a.add(d, R13)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.closure_proto.to_i32()), proto.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.closure_realm.to_i32()), vm.realm.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.pins = c.pins & ~reg_bit(d)
+}
+
+/// Leaves unless there is room for the frames of functions called from here.
+pub fn Jc.need_room(mut c: Jc) {
+    if c.at.base != 0 || c.fact(CA_ROOM, 0) is .Some(_) { return }
+    let out = c.side(JR_SLOW)
+    c.a.cmp_m(R12, mem(R15, WORDS_ROOM * 8))
+    c.a.jcc(CC_A, out)
+    c.a.lea(RAX, mem(R14, ((c.own - 1) * 16).to_i32()))
+    c.a.cmp_m(RAX, mem(R15, 0))
+    c.a.jcc(CC_A, out)
+    c.add_fact(Fact { kind: CA_ROOM, slot: 0, v: 0, r1: NO_REG, r2: NO_REG })
+}
+
+/// A call of the closure under `argc` arguments and `this`: its code if it is known and small, or a real call.
+pub fn Vm.jit_call_closure(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
+    let base = c.slots.len() - argc.to_u64() - 2
+    let f = c.object(base)
+    let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ { NONE } else { vm.jit_callee(c, f, false) }
+    if fun == NONE || !c.need(base, TY_OBJ) || !vm.jit_this_fits(mut c, base + 1, fun) { return c.call_out(argc, c.call) }
+    let id = c.identity(base)
+    if c.slots[base].at != AT_CONST && !(c.fact(CA_FUN, id) is .Some(g) && g.v == fun) {
+        let r = c.reg(base)
+        vm.jit_need_callee(mut c, r, fun)
+        c.add_fact(Fact { kind: CA_FUN, slot: id, v: fun, r1: NO_REG, r2: NO_REG })
+    }
+    c.need_room()
+    if c.failed { return NONE }
+    vm.jit_go_in(mut c, fun, f, argc, false, 0)
+}
+
+// ---------------------------------------------------------------- in
+
+/// Goes on in function `fun`, for closure `f` in the slot under `this` and `argc` arguments. All checks have been made: nothing here leaves.
+pub fn Vm.jit_go_in(mut vm: Vm, mut c: Jc, fun: u32, f: u32, argc: u32, news: bool, target: u64) -> u32 {
+    let base = c.slots.len() - argc.to_u64() - 2
+    let next = c.pc + 1
+    let g = vm.jit.funs[fun.to_u64()]
+    let p = g.proto.to_u64()
+    let placed = g.placed
+    let arrow = vm.protos[p].kind == FK_ARROW
+    // what the caller does not need any more
+    for i in c.at.low + 1..c.at.high {
+        if c.is_live(next, i) { continue }
+        c.unlink(i)
+        c.release(i)
+        c.forget(i.to_u32())
+        c.slots[i] = if c.at.base != 0 { const_slot(.Undef) } else { Slot { hint: c.slots[i].hint } }
+    }
+    if g.returns > 1 && c.f.ways[next.to_u64()] < 2 { c.f.ways[next.to_u64()] = 2 }
+    let env = NONE
+    let own_this = Value.Empty
+    if vm.objs[f.to_u64()].kind is .Closure { env: e, this_val, .. } { env = e; own_this = this_val }
+    // `this`
+    let at = base + 1
+    if arrow {
+        c.release(at)
+        c.slots[at] = const_slot(.Undef)
+        if g.reads_this {
+            let d = c.object_at(base)
+            c.hold(d)
+            c.slots[at] = Slot { ty: TY_ANY, at: AT_MEM, reg: d, disp: c.l.closure_this.to_i32(), dirty: true, hint: own_this }
+            c.box_up(at)
+        }
+    } else if !news && !vm.protos[p].strict && c.slots[at].ty != TY_OBJ {
+        c.release(at)
+        c.slots[at] = const_slot(.Obj(vm.global))
+    }
+    // the locals begin with the arguments, or after them
+    if placed > 0 { while c.slots.len() > at + 1 + placed.to_u64() { c.pop() } }
+    let low = if placed > 0 { at } else { at + argc.to_u64() }
+    let high = low + g.fixed
+    while c.slots.len() < high { c.push_k(.Undef) }
+    for i in at..c.slots.len() { c.slots[i].dirty = c.slots[i].dirty || c.slots[i].at != AT_HOME }
+    let site = Site {
+        base, low, this_at: at, target, argc, proto: g.proto, code: vm.protos[p].code_at, news, arrow, next, back: c.a.label(),
+    }
+    // where it returns to if it gets a frame
+    let id = c.new_exit(JX_SIDE, JR_SLOW)
+    let k = c.exits.len() - 1
+    c.exits[k].pc = next
+    c.returns.push((site.back, id, (base - c.at.low).to_u32()))
+    let sites: Vec<Site> = []
+    for b in c.builds { if b.label == c.at.build { sites = b.sites.clone() } }
+    sites.push(site)
+    let build = c.a.label()
+    c.builds.push(Build { label: build, sites })
+    // over there
+    let body = c.bodies.len().to_u32()
+    c.bodies.push(JitFun {
+        ways: g.ways.clone(), seams: g.seams.clone(), loops: g.loops.clone(), live: g.live.clone(), heads: Vec.filled(g.heads.len(), NONE), versions: [], entries: [], notes: g.notes.clone(), ..g
+    })
+    c.at.next = next
+    c.outer.push(c.at.duplicate())
+    c.turn_to(body)
+    c.at = Level { body, fun, start: site.code.to_u64(), env, argc, low, this_at: at, high, base, news, target, build }
+    c.taken += g.heads.len()
+    c.moves += 1
+    c.pins = 0
+    placed * 2
+}
+
+/// The number of the scope that the function starts with.
+pub fn Jc.load_env(mut c: Jc, d: u8) {
+    let l = c.l
+    let b = c.at.base
+    if b == 0 { c.a.load32(d, mem(R12, l.f_env.to_i32())); return }
+    if c.fact(CA_ADDR, c.identity(b)) is .Some(f) { c.a.load32(d, mem(f.r1, l.closure_env.to_i32())); return }
+    let s = c.slots[b]
+    if s.at == AT_REG { c.a.imul_i(d, s.reg, l.obj_size.to_i32()) }
+    else if s.at == AT_CONST && s.k is .Obj(o) { c.a.imm(d, o.to_i64()); c.a.imul_i(d, d, l.obj_size.to_i32()) }
+    else if s.at == AT_BOX { c.a.fhigh(0, s.reg); c.a.fbits(d, 0); c.a.mov32(d, d); c.a.imul_i(d, d, l.obj_size.to_i32()) }
+    else { let from = c.place(b); c.a.load32(d, from.plus(8)); c.a.imul_i(d, d, l.obj_size.to_i32()) }
+    c.a.load32(d, mem_x(R13, d, 0, l.closure_env.to_i32()))
+}
+
+pub fn Jc.new_target(mut c: Jc) -> u32 {
+    if !c.at.news { if c.at.build != NONE { for b in c.builds { if b.label == c.at.build && b.sites[b.sites.len() - 1].arrow { return c.leave_here() } } }; c.push_k(.Undef); return c.pc + 1 }
+    let t = c.at.target
+    if t == 0 { c.push_mem(TY_OBJ, R12, c.l.f_nt.to_i32(), .Empty) } else { c.push_copy_of(t) }
+    c.pc + 1
+}
+
+// ---------------------------------------------------------------- out
+
+/// The function needs its frame from here on: the path ends.
+pub fn Jc.leave_here(mut c: Jc) -> u32 {
+    if c.at.sure { c.solid = c.at.fun; c.failed = true; return NONE }
+    let l = c.side(JR_SLOW)
+    c.a.jmp(l)
+    NONE
+}
+
+/// Return: the caller goes on with the value on top.
+pub fn Jc.return_here(mut c: Jc) -> u32 {
+    let base = c.at.base
+    if c.at.news && c.slots[c.top()].ty != TY_OBJ {
+        // `this` unless an object is returned
+        let v = c.top()
+        if c.slots[v].ty <= TY_SOME && c.guess(v) == TY_OBJ { if !c.need(v, TY_OBJ) { return NONE } } else {
+            if c.slots[v].ty <= TY_SOME {
+                let out = c.side(JR_TYPE)
+                c.compare_tag(v, c.tag(TY_OBJ))
+                c.a.jcc(CC_E, out)
+            }
+            let i = c.at.this_at
+            c.push_copy_of(i)
+        }
+    }
+    let v = c.top()
+    // its place, and those of the locals, are about to go
+    if c.slots[v].at == AT_SLOT && c.slots[v].disp.to_u64() >= base { c.box_up(v) }
+    c.uproot(1)
+    let s = c.slots[v]
+    if s.ty == TY_ANY { s.ty = TY_SOME }
+    let r = c.register(v)
+    if r != NO_REG { c.hold(r) }
+    c.pops(c.slots.len() - base)
+    // the value may have been known as one of the locals
+    let key = c.outer.len().to_u32()
+    let old = s.from
+    let named = old != NONE && !is_unnamed(old) && old < UNNAMED && old.to_u64() >= base
+    if named { c.unnamed += 1; s.from = UNNAMED + c.unnamed }
+    let i: u64 = 0
+    while i < c.facts.len() {
+        let f = c.facts[i]
+        if f.kind == CA_ENV { if f.slot >> 16 == key { c.drop_fact(i); continue } }
+        else if f.kind != CA_EPOCH && f.kind != CA_GLOBAL && f.kind != CA_ROOM && f.slot < UNNAMED && f.slot.to_u64() >= base {
+            if !named || f.slot != old { c.drop_fact(i); continue }
+            c.facts[i].slot = s.from
+        }
+        i += 1
+    }
+    c.push(s)
+    let .Some(up) = c.outer.try_pop() else { c.failed = true; return NONE }
+    c.turn_to(up.body)
+    c.at = up
+    c.moves += 1
+    c.at.next
+}
+
+/// Writes the code that makes frames, and what they return to.
+pub fn Jc.write_builds(mut c: Jc) {
+    let l = c.l
+    for k in 0..c.builds.len() {
+        c.a.bind(c.builds[k].label)
+        // rax and rdx are for `leave`. rcx: where the locals of the frame that there is begin
+        c.a.load32(RCX, mem(R12, l.f_locals.to_i32()))
+        let n = c.builds[k].sites.len()
+        for j in 0..n {
+            let s = c.builds[k].sites[j]
+            c.a.store32_i(mem(R12, l.f_pc.to_i32()), s.next.to_i32())
+            c.a.add_i(R12, l.frame_size.to_i32())
+            let f = c.home(s.base)
+            c.a.load32(RDI, f.plus(8))
+            c.a.store64_i(mem(R12, l.f_func.to_i32()), l.obj.to_i32())
+            c.a.store64(mem(R12, l.f_func.to_i32() + 8), RDI)
+            c.a.imul_i(RDI, RDI, l.obj_size.to_i32())
+            c.a.add(RDI, R13)
+            c.a.load32(RSI, mem(RDI, l.closure_env.to_i32()))
+            c.a.store32(mem(R12, l.f_env.to_i32()), RSI)
+            let this = if s.arrow { mem(RDI, l.closure_this.to_i32()) } else { c.home(s.this_at) }
+            for w in 0..2i32 { c.a.load64(RSI, this.plus(w * 8)); c.a.store64(mem(R12, l.f_this.to_i32() + w * 8), RSI) }
+            c.a.store32_i(mem(R12, l.f_proto.to_i32()), s.proto.to_i32())
+            c.a.store32_i(mem(R12, l.f_gen.to_i32()), l.undef.to_i32())
+            c.a.store8_i(mem(R12, l.f_construct.to_i32()), if s.news { 1 } else { 0 })
+            c.a.store8_i(mem(R12, l.f_entry.to_i32()), 0)
+            c.a.store32_i(mem(R12, l.f_argc.to_i32()), s.argc.to_i32())
+            c.a.store32_i(mem(R12, l.f_code.to_i32()), s.code.to_i32())
+            c.a.store32_i(mem(R12, l.f_realm.to_i32()), c.f.realm.to_i32())
+            c.a.lea(RSI, mem(RCX, (s.base + 1).to_i32()))
+            c.a.store32(mem(R12, l.f_base.to_i32()), RSI)
+            c.a.lea(RSI, mem(RCX, s.low.to_i32()))
+            c.a.store32(mem(R12, l.f_locals.to_i32()), RSI)
+            c.a.address(RSI, s.back)
+            c.a.store64(mem(R12, l.f_ret.to_i32()), RSI)
+            let nt = l.f_nt.to_i32()
+            c.a.store64_i(mem(R12, nt), l.undef.to_i32())
+            if s.news {
+                let from = if s.target == 0 { mem(R12, nt - l.frame_size.to_i32() * (j.to_i32() + 1)) } else { c.home(s.target) }
+                c.a.store64_i(mem(R12, nt), l.obj.to_i32())
+                c.a.load32(RSI, from.plus(8))
+                c.a.store64(mem(R12, nt + 8), RSI)
+            } else if s.arrow {
+                let none = c.a.label()
+                c.a.load32(RSI, mem(RDI, l.closure_nt.to_i32()))
+                c.a.cmp32_i(RSI, -1)
+                c.a.jcc(CC_E, none)
+                c.a.store64_i(mem(R12, nt), l.obj.to_i32())
+                c.a.store64(mem(R12, nt + 8), RSI)
+                c.a.bind(none)
+            }
+        }
+        c.a.add64_mi(mem(R15, l.v_frames + 8), n.to_i32())
+        c.a.add_i(R14, (c.builds[k].sites[n - 1].low * 16).to_i32())
+        c.a.jmp_to(c.leave)
+    }
+    for (label, id, depth) in c.returns {
+        c.a.bind(label)
+        c.a.imm(RAX, id.to_i64())
+        c.a.imm(RDX, depth.to_i64())
+        c.a.jmp_to(c.leave)
+    }
+}

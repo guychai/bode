@@ -74,6 +74,10 @@ pub const CA_ARRAY: u8 = 8
 pub const CA_OPEN: u8 = 9
 /// It is an iterator of the library over the elements of something.
 pub const CA_ITER: u8 = 10
+/// It is a closure of function `v`, of this realm.
+pub const CA_FUN: u8 = 11
+/// There is room for frames that are made late.
+pub const CA_ROOM: u8 = 12
 
 @derive(Copy, Eq)
 pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8 }
@@ -120,6 +124,10 @@ pub struct JitFun {
     sides: u32
     /// `vm.epoch` when it was compiled first.
     epoch: u32
+    /// Whether it can be a part of its callers' code: 0 when that was not looked at, 1 no, 2 yes. How often it returns, and whether it reads `this`.
+    fits: u8 = 0
+    returns: u32 = 0
+    reads_this: bool = false
 }
 
 /// `JitFun.ways` of the first instruction of a loop.
@@ -134,13 +142,47 @@ pub fn JitFun.entry_at(f: JitFun, pc: u32) -> u64 {
     0
 }
 
+/// The function that instructions are taken from: the one that is compiled, or one whose code becomes a part of it (jit_inline.blood). Then the
+/// slots of its frame begin where the call put its arguments, over those of its callers.
+pub struct Level {
+    /// Index in `Jc.bodies`.
+    body: u32 = 0
+    fun: u32 = 0
+    /// Where the function begins in `vm.code`.
+    start: u64 = 0
+    /// The frame's scope while compiling, NONE when not known, and how many arguments it has. Only to guess from, for the function itself.
+    env: u32 = NONE
+    /// The numbers of variables in the scopes that this code made below `env`.
+    scopes: Vec<u32> = []
+    argc: u32 = 0
+    /// The slot before the first local, and that of `this`.
+    low: u64 = 0
+    this_at: u64 = 0
+    /// The slot after the last local.
+    high: u64 = 0
+    /// The slot of the function that was called, or 0.
+    base: u64 = 0
+    /// Called by `new`; and the slot of new.target, 0 for that of the frame there is.
+    news: bool = false
+    target: u64 = 0
+    /// Label of the code that makes the frames of this one and its callers.
+    build: u32 = NONE
+    /// The path has met no condition in this function yet.
+    sure: bool = true
+    /// Of a caller: where it goes on.
+    next: u32 = 0
+}
+
+pub fn Level.duplicate(l: Level) -> Level { Level { scopes: l.scopes.clone(), ..l } }
+pub fn copy_levels(all: Vec<Level>) -> Vec<Level> { let r: Vec<Level> = Vec.with_capacity(all.len()); for i in 0..all.len() { r.push(all[i].duplicate()) }; r }
+
 /// A way to code that is still to be made: at `label`, with the state as given less `pops` values, on to instruction `to`. Or
 /// if `step`, the interpreter does the instruction at `pc` first.
-pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, rare: bool, pops: u64, undef: bool, env: u32, scopes: Vec<u32>, slots: Vec<Slot>, facts: Vec<Fact> }
+pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, rare: bool, pops: u64, undef: bool, at: Level, outer: Vec<Level>, slots: Vec<Slot>, facts: Vec<Fact> }
 
 /// An exit whose code is still to be written: `from` to `to` are the slots in `saves` to write home.
 @derive(Copy)
-pub struct Stub { label: u32, id: u32, from: u32, to: u32, depth: u32 }
+pub struct Stub { label: u32, id: u32, from: u32, to: u32, depth: u32, build: u32 }
 
 /// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
 pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
@@ -151,10 +193,17 @@ priv const FIRST_XMM: u8 = 2
 pub struct Jc {
     a: Asm
     l: JitLayout
+    /// The function that `at` is about, and all that there are, except for that one.
     f: JitFun
-    fun: u32
-    /// Where the function begins in `vm.code`.
-    start: u64
+    bodies: Vec<JitFun> = []
+    at: Level
+    /// Its callers in this piece of code, that of the frame first.
+    outer: Vec<Level> = []
+    /// Index in `vm.jit.funs` of the function that is compiled, and how many slots its `this` and locals are.
+    owner: u32
+    own: u64
+    /// How many versions there were before this piece.
+    old: u64
     slots: Vec<Slot> = []
     facts: Vec<Fact> = []
     /// How many slots and facts use each register; those of doubles from 16 on.
@@ -175,11 +224,13 @@ pub struct Jc {
     pc: u32 = 0
     /// The instruction at `pc`.
     op: Op = Op.Nop
-    /// The frame's scope while compiling, NONE when not known, and how many arguments it has. Only to guess from.
-    env: u32
-    /// The numbers of variables in the scopes that this code made below `env`.
-    scopes: Vec<u32> = []
-    argc: u32
+    builds: Vec<Build> = []
+    /// Where functions return to whose frames were made late: label, exit and depth.
+    returns: Vec<(u32, u32, u32)> = []
+    /// Instructions of other functions in this piece.
+    taken: u64 = 0
+    /// The function in `vm.jit.funs` that should not have been made part of its caller: the piece is made again without.
+    solid: u32 = NONE
     /// Shapes whose properties are known, and how many objects got a number (jit_alloc.blood).
     known: Vec<Known> = []
     unnamed: u32 = 0
@@ -316,7 +367,11 @@ pub fn Jc.drop_fact(mut c: Jc, i: u64) {
 }
 
 /// Forgets what may have changed: everything after a call, the places of elements after a store that could move them.
-pub fn Jc.drop_facts(mut c: Jc) { while c.facts.len() > 0 { c.drop_fact(c.facts.len() - 1) } }
+pub fn Jc.drop_facts(mut c: Jc) {
+    let room = false
+    while c.facts.len() > 0 { if c.facts[c.facts.len() - 1].kind == CA_ROOM { room = true }; c.drop_fact(c.facts.len() - 1) }
+    if room { c.add_fact(Fact { kind: CA_ROOM, slot: 0, v: 0, r1: NO_REG, r2: NO_REG }) }
+}
 
 pub fn Jc.fact(c: Jc, kind: u8, slot: u32) -> Option<Fact> {
     if slot == NONE { return .None }
@@ -337,7 +392,7 @@ pub fn Jc.forget(mut c: Jc, s: u32) {
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
-        if f.slot == s && f.kind != CA_ENV && f.kind != CA_EPOCH && f.kind != CA_GLOBAL { c.drop_fact(i) } else { i += 1 }
+        if f.slot == s && f.kind != CA_ENV && f.kind != CA_EPOCH && f.kind != CA_GLOBAL && f.kind != CA_ROOM { c.drop_fact(i) } else { i += 1 }
     }
 }
 
@@ -460,8 +515,9 @@ pub fn type_of_value(v: Value) -> u8 { match v { .Sym(_) | .BigInt(_) => TY_SOME
 /// The local that the value in slot `i` is known to be in, or another number that stands for the value; NONE for none.
 @inline
 pub fn Jc.identity(c: Jc, i: u64) -> u32 {
-    if i < c.f.fixed { return i.to_u32() }
-    if c.slots[i].from != NONE || c.slots[i].at != AT_CONST { return c.slots[i].from }
+    if c.slots[i].from != NONE { return c.slots[i].from }
+    if c.is_local(i) { return i.to_u32() }
+    if c.slots[i].at != AT_CONST { return NONE }
     // a constant is known by its number
     match c.slots[i].k { .Obj(o) => 0x80000000 | o, .Str(s) => 0xC0000000 | s, _ => NONE }
 }
@@ -510,7 +566,7 @@ pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT
 pub fn Jc.uproot(mut c: Jc, n: u64) {
     for i in c.slots.len() - n..c.slots.len() {
         if c.slots[i].at == AT_HOME { c.box_up(i); c.slots[i].dirty = true }
-        else if c.slots[i].at == AT_SLOT && c.slots[i].disp.to_u64() >= c.f.fixed { c.box_up(i) }
+        else if c.slots[i].at == AT_SLOT && c.slots[i].disp.to_u64() >= c.fixed() { c.box_up(i) }
         c.slots[i].dirty = true
     }
 }
@@ -549,7 +605,7 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
         c.slots[i] = Slot { dirty: true, from: NONE, ..s }
     }
     // the temporary is a copy of this local from now on
-    if v >= c.f.fixed { c.slots[v].from = i.to_u32() }
+    if v >= c.fixed() { c.slots[v].from = i.to_u32() }
     if !is_unnamed(old) { return }
     // an object that only temporaries had gets the local's name
     for k in 0..c.slots.len() { if c.slots[k].from == old { c.slots[k].from = i.to_u32() } }
@@ -647,7 +703,7 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
 /// A register with the value of `r` that the instruction may change: `r` itself when only the temporary `i` has it, which is
 /// about to be popped.
 pub fn Jc.own(mut c: Jc, i: u64, r: u8) -> u8 {
-    if i >= c.f.fixed && c.slots[i].at == AT_REG && c.slots[i].reg == r && c.rc[r.to_u64()] == 1 { return r }
+    if i >= c.fixed() && c.slots[i].at == AT_REG && c.slots[i].reg == r && c.rc[r.to_u64()] == 1 { return r }
     let d = c.take()
     c.a.mov(d, r)
     d
@@ -656,7 +712,7 @@ pub fn Jc.own_x(mut c: Jc, i: u64, x: u8) -> u8 {
     let mine = c.slots[i].at == AT_XMM && c.slots[i].reg == x
     // one that `xmm` made
     if !mine && c.rc[x.to_u64() + 16] == 0 { return x }
-    if mine && i >= c.f.fixed && c.rc[x.to_u64() + 16] == 1 { return x }
+    if mine && i >= c.fixed() && c.rc[x.to_u64() + 16] == 1 { return x }
     let d = c.take_x()
     c.a.fmov(d, x)
     d
@@ -747,11 +803,28 @@ pub fn Jc.narrow(mut c: Jc, i: u64, r: u8) {
 
 // ---------------------------------------------------------------- exits
 
+/// How many slots there are up to the last local.
+@inline
+pub fn Jc.fixed(c: Jc) -> u64 { c.at.high }
+
+/// The slot of a local.
+@inline
+pub fn Jc.local(c: Jc, s: u32) -> u64 { c.at.low + 1 + s.to_u64() }
+
+/// Whether slot `i` is `this` or a local, of whatever function.
+pub fn Jc.is_local(c: Jc, i: u64) -> bool {
+    if i < c.own || i == c.at.this_at { return true }
+    if c.at.base == 0 { return false }
+    if i > c.at.low && i < c.at.high { return true }
+    for k in 1..c.outer.len() { if i == c.outer[k].this_at || (i > c.outer[k].low && i < c.outer[k].high) { return true } }
+    false
+}
+
 /// Whether the value of local slot `i` may be read from `pc` on.
 @inline
 pub fn Jc.is_live(c: Jc, pc: u32, i: u64) -> bool {
-    if i == 0 || i >= c.f.fixed { return true }
-    c.f.live[pc.to_u64()] & (1u64 << std.num.min(i - 1, 63).to_u32()) != 0
+    if i <= c.at.low || i >= c.fixed() { return true }
+    c.f.live[pc.to_u64()] & (1u64 << std.num.min(i - c.at.low - 1, 63).to_u32()) != 0
 }
 
 /// A label to jump to when the instruction cannot be done as compiled: the interpreter does it. Nothing of the
@@ -768,7 +841,7 @@ pub fn Jc.side(mut c: Jc, why: u8) -> u32 {
 
 pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
     let op = c.op
-    c.exits.push(JitExit { fun: c.fun, pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false })
+    c.exits.push(JitExit { fun: c.at.fun, owner: c.owner, pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false })
     c.resumes.push((NONE, NONE))
     c.first_exit + (c.exits.len() - 1).to_u32()
 }
@@ -778,11 +851,13 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
     let from = c.saves.len().to_u32()
     for i in 0..c.slots.len() {
         let s = c.slots[i]
-        if s.at == AT_HOME || !s.dirty { continue }
         if !c.is_live(c.pc, i) { continue }
+        if s.at == AT_HOME || !s.dirty { continue }
         c.saves.push((i.to_u32(), s))
     }
-    c.stubs.push(Stub { label, id, from, to: c.saves.len().to_u32(), depth: (c.slots.len() - 1).to_u32() })
+    // the home of a local whose frame is only made on the way out has no value at all. Last, since others may be read from there
+    if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push((i.to_u32(), const_slot(.Undef))) } } }
+    c.stubs.push(Stub { label, id, from, to: c.saves.len().to_u32(), depth: (c.slots.len() - 1 - c.at.low).to_u32(), build: c.at.build })
 }
 
 pub fn Jc.write_stubs(mut c: Jc) {
@@ -792,8 +867,9 @@ pub fn Jc.write_stubs(mut c: Jc) {
         for j in s.from.to_u64()..s.to.to_u64() { let (i, v) = c.saves[j]; c.save(i.to_u64(), v) }
         c.a.imm(RAX, s.id.to_i64())
         c.a.imm(RDX, s.depth.to_i64())
-        c.a.jmp_to(c.leave)
+        if s.build == NONE { c.a.jmp_to(c.leave) } else { c.a.jmp(s.build) }
     }
+    c.write_builds()
 }
 
 /// Writes everything home and empties the registers. Locals that nobody reads any more are forgotten.
