@@ -1,0 +1,984 @@
+/// Virtual tables: how the planner asks a module for a way to go over its rows, and the instructions that do it.
+/// Modules are our own (pragma_*, json_each, dbstat, full-text search, R-trees) or JavaScript ones, for which the
+/// host is asked. The questions to a module are those of SQLite's xBestIndex, xFilter, xNext, xColumn and xUpdate.
+namespace bode.sql
+
+pub enum Vk {
+    None,
+    /// A module of the host.
+    Host,
+    Pragma { name: str, hidden: i32, arg: bool },
+    Json { tree: bool, blob: bool },
+    Dbstat,
+    Rtree(Rt),
+    Fts5(F5),
+    Vocab(Vocab),
+    Fts3(F3),
+    Aux3(Aux3),
+    Tok3(Tokenizer),
+}
+
+pub struct VtCur {
+    id: u32 = 0
+    eof: bool = true
+    rowid: i64 = 0
+    rows: Vec<Vec<Val>> = []
+    at: u64 = 0
+    args: Vec<Val> = []
+    mask: Vec<bool> = []
+    json: JsonCur = JsonCur {}
+    rt: RtCur = RtCur {}
+    ft: FtCur = FtCur {}
+    f3: Cur3 = Cur3 {}
+    /// The iterator of the host, and whether it was told to begin.
+    host: i64 = 0
+    asked: bool = false
+}
+
+@derive(Copy)
+pub struct VCon { col: i32 = 0, op: u8 = 0, usable: bool = false, arg: i32 = 0, omit: bool = false }
+/// A question to a module, and its answer.
+pub struct VPick {
+    cons: Vec<VCon> = []
+    order: Vec<(i32, bool)> = []
+    /// 1 GROUP BY, 2 DISTINCT, 3 both
+    distinct: u8 = 0
+    cols: u64 = 0
+    num: i32 = 0
+    text: str = ""
+    sorted: bool = false
+    cost: f64 = 5.0e98
+    rows: i64 = 25
+    unique: bool = false
+    hex: bool = false
+    /// Such a plan is not possible.
+    refused: bool = false
+}
+const VC_EQ: u8 = 2
+const VC_GT: u8 = 4
+const VC_LE: u8 = 8
+const VC_LT: u8 = 16
+const VC_GE: u8 = 32
+const VC_MATCH: u8 = 64
+const VC_LIKE: u8 = 65
+const VC_GLOB: u8 = 66
+const VC_FUNCTION: u8 = 150
+
+// ---------------------------------------------------------------- tables
+
+/// The native module of a name. Those that only exist as tables of their own name are not for CREATE VIRTUAL TABLE.
+fn native_module(name: str, create: bool) -> bool {
+    if name == "dbstat" || (create && (name == "rtree" || name == "rtree_i32" || name == "geopoly" || name == "fts5" || name == "fts5vocab" || name == "fts3" || name == "fts4" || name == "fts4aux" || name == "fts3tokenize")) { return true }
+    if create { return false }
+    if name == "json_each" || name == "json_tree" || name == "jsonb_each" || name == "jsonb_tree" { return true }
+    if !name.starts_with("pragma_") { return false }
+    let b: [u8] = name
+    match pragma_info(lossy(b[7..b.len()])) { .Some((flags, _)) => (flags & (PF_TABLE | PF_ARG)) != 0, .None => false }
+}
+fn Conn.host_module(c: Conn, name: str) -> i64 {
+    let i = c.modules.len()
+    while i > 0 { i -= 1; if eq_name(c.modules[i].name, name) { return i.to_i64() } }
+    -1
+}
+/// The table that a module is without CREATE VIRTUAL TABLE. It stands behind the tables of main, without a name there.
+fn Conn.eponymous_table(mut c: Conn, name: str) -> Option<TabRef> needs { Sys } fails { SqlErr } {
+    let low = lower_name(name)
+    let h = c.host_module(low)
+    if h < 0 && !native_module(low, false) { return .None }
+    c.load(0)?
+    for i in 0..c.dbs[0].tabs.len() { if c.dbs[0].tabs[i].epo && eq_name(c.dbs[0].tabs[i].name, low) { return .Some(TabRef { db: 0, no: i.to_u32() }) } }
+    let shown = if h >= 0 { c.modules[h.to_u64()].name.clone() } else { low.clone() }
+    c.dbs[0].tabs.push(Table { name: shown, kind: 'x', module: low, epo: true, dropped: true })
+    c.gen += 1
+    .Some(TabRef { db: 0, no: c.dbs[0].tabs.len().to_u32() - 1 })
+}
+fn Gen.eponymous(mut g: Gen, name: str, db: Option<str>) -> Option<TabRef> needs { Sys } fails { SqlErr } {
+    let r = g.c.eponymous_table(name)?
+    if r is .Some(t) {
+        g.connect_table(t)?
+        let low = lower_name(name)
+        // its rows come from a PRAGMA
+        if low.starts_with("pragma_") { let _ = g.auth(AUTH_PRAGMA, .Some(low[7..low.len()].clone()), .None, .None)? }
+    }
+    r
+}
+fn Gen.connect_table(mut g: Gen, t: TabRef) needs { Sys } fails { SqlErr } {
+    g.c.connect(t) catch { e => fail e }
+}
+/// Makes sure that the table has its module and its columns.
+pub fn Conn.connect(mut c: Conn, t: TabRef) needs { Sys } fails { SqlErr } {
+    let d = t.db.to_u64()
+    let i = t.no.to_u64()
+    if c.dbs[d].tabs[i].vtab != 0 || c.dbs[d].tabs[i].kind != 'x' { return }
+    let name = c.dbs[d].tabs[i].name.clone()
+    let module = c.dbs[d].tabs[i].module.clone()
+    let args = c.dbs[d].tabs[i].args.clone()
+    // the one from before the schema was read again
+    for k in 0..c.vtabs.len() {
+        if c.vtabs[k].live && c.vtabs[k].db == t.db && c.vtabs[k].name == name && eq_name(c.vtabs[k].module, module) && c.vtabs[k].args == args {
+            c.use_decl(t, k)?
+            return
+        }
+    }
+    let v = Vtab { db: t.db, name, module, args, live: true }
+    c.make_vtab(mut v, c.dbs[d].tabs[i].epo, false)?
+    c.vtabs.push(move v)
+    let k = c.vtabs.len() - 1
+    let r = try c.use_decl(t, k)
+    if move r is .Err(e) { c.vtabs[k].live = false; fail move e }
+}
+/// Finds the module and lets it declare the table.
+fn Conn.make_vtab(mut c: Conn, mut v: Vtab, epo: bool, create: bool) needs { Sys } fails { SqlErr } {
+    let low = lower_name(v.module)
+    let h = c.host_module(low)
+    if h >= 0 { v.kind = .Host; v.host = h.to_u32(); v.decl = c.modules[h.to_u64()].decl.clone(); return }
+    if !native_module(low, !epo) { fail logic_err("no such module: ${v.module}") }
+    if low == "dbstat" {
+        v.kind = .Dbstat
+        v.decl = "CREATE TABLE x(name TEXT,path TEXT,pageno INTEGER,pagetype TEXT,ncell INTEGER,payload INTEGER,unused INTEGER,mx_payload INTEGER,pgoffset INTEGER,pgsize INTEGER,schema TEXT HIDDEN,aggregate BOOLEAN HIDDEN)"
+        if v.args.len() > 0 {
+            let n = dequote(v.args[0])
+            if c.db(n) < 0 { fail logic_err("no such database: $n") }
+            v.args = [n]
+        }
+        return
+    }
+    if low == "rtree" || low == "rtree_i32" || low == "geopoly" { v.decl = c.rt_make(mut v, low == "geopoly", low == "rtree_i32", create)?; return }
+    if low == "fts5" { v.decl = c.f5_make(mut v, create)?; return }
+    if low == "fts3" || low == "fts4" { v.decl = c.f3_make(mut v, low == "fts4", create)?; return }
+    if low == "fts4aux" { v.decl = c.aux3_make(mut v)?; return }
+    if low == "fts3tokenize" { v.decl = fts3tokenize_make(mut v)?; return }
+    if low == "fts5vocab" { v.decl = c.vocab_make(mut v)?; return }
+    if low.starts_with("json") {
+        v.kind = .Json { tree: low == "json_tree" || low == "jsonb_tree", blob: low.starts_with("jsonb") }
+        v.decl = "CREATE TABLE x(key,value,type,atom,id,parent,fullkey,path,json HIDDEN,root HIDDEN)"
+        return
+    }
+    let b: [u8] = low
+    let p = lossy(b[7..b.len()])
+    if pragma_info(p) is .Some((flags, cols)) {
+        let l: Vec<str> = []
+        for x in cols { l.push("\"$x\"") }
+        let hidden: i32 = 0
+        if (flags & PF_ARG) != 0 { l.push("arg HIDDEN"); hidden += 1 }
+        if (flags & (PF_SCHEMA)) != 0 { l.push("schema HIDDEN"); hidden += 1 }
+        v.decl = "CREATE TABLE x(${join_strs(l, ",")})"
+        v.kind = .Pragma { name: p, hidden, arg: (flags & PF_ARG) != 0 }
+    }
+}
+/// Gives a table the columns that its module has declared.
+fn Conn.use_decl(mut c: Conn, t: TabRef, k: u64) needs { Sys } fails { SqlErr } {
+    let d = t.db.to_u64()
+    let i = t.no.to_u64()
+    let p = Parser.on(c.vtabs[k].decl.clone(), Ast {})?
+    p.schema = true
+    let s = p.statement()?
+    if move s is .CreateTable(ct) {
+        let x = build_table(mut p, ct, false)?
+        for j in 0..x.cols.len() {
+            // HIDDEN is a word of the type
+            let words: Vec<str> = []
+            for w in x.cols[j].typ.split(" ") { if eq_name(w, "hidden") { x.cols[j].hidden = true } else { words.push(w.clone()) } }
+            // HIDDEN alone makes a column numeric
+            if x.cols[j].hidden { x.cols[j].aff = affinity(x.cols[j].typ); x.cols[j].typ = join_strs(words, " ") }
+        }
+        c.dbs[d].tabs[i].cols = move x.cols
+        c.dbs[d].tabs[i].ipk = -1
+        c.dbs[d].tabs[i].without_rowid = x.without_rowid
+        c.dbs[d].tabs[i].has_pk = x.has_pk
+    }
+    c.dbs[d].tabs[i].rows = 200
+    estimate(mut c.dbs[d].tabs[i])
+    c.dbs[d].tabs[i].vtab = k.to_u32() + 1
+}
+fn dequote(s: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0 { return "" }
+    let q = b[0]
+    let end = if q == '[' { ']' } else if q == '\'' || q == '"' || q == '`' { q } else { return s.clone() }
+    let o: Vec<u8> = []
+    let i: u64 = 1
+    while i < b.len() { if b[i] == end { if i + 1 < b.len() && b[i + 1] == end && q != '[' { i += 1 } else { break } }; o.push(b[i]); i += 1 }
+    lossy(o.view_of())
+}
+fn Gen.vtab_id(g: Gen, t: TabRef) -> u32 { g.c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].vtab - 1 }
+/// Whether views and triggers of the schema may use it: not if it reaches out of the database.
+fn Gen.vtab_safe(g: Gen, t: TabRef) -> bool {
+    let k = g.vtab_id(t).to_u64()
+    let trusted = !g.c.flag(CF_UNTRUSTED_SCHEMA)
+    match g.c.vtabs[k].kind {
+        .Host => trusted && !g.c.modules[g.c.vtabs[k].host.to_u64()].direct,
+        .Dbstat => false,
+        .Json { tree, blob } => true,
+        .Rtree(_) | .Fts5(_) | .Fts3(_) => true,
+        _ => trusted,
+    }
+}
+fn Gen.vtab_read_only(g: Gen, t: TabRef) -> bool { !g.c.vt_writes(g.vtab_id(t).to_u64()) }
+fn Conn.vt_writes(c: Conn, k: u64) -> bool { c.vtabs[k].kind is .Rtree(_) || c.vtabs[k].kind is .Fts5(_) || c.vtabs[k].kind is .Fts3(_) }
+
+fn Gen.create_virtual(mut g: Gen, s: CreateVirtual) needs { Sys } fails { SqlErr } {
+    let db = g.new_db(false, s.db, "")?
+    let d = db.to_u64()
+    let name = g.a.text(s.name)
+    g.check_name(name)?
+    if g.c.dbs[d].table(name) >= 0 {
+        if s.if_not_exists { g.reads(db); return }
+        fail logic_err("${if g.c.dbs[d].tabs[g.c.dbs[d].table(name).to_u64()].kind == 'v' { "view" } else { "table" }} ${g.raw_name(s.name, s.at)} already exists")
+    }
+    if g.c.dbs[d].index(name) is .Some(_) { fail logic_err("there is already an index named $name") }
+    let module = g.a.text(s.module)
+    g.master_auth(AUTH_INSERT, db)?
+    if g.auth(AUTH_CREATE_VTABLE, .Some(name.clone()), .Some(module.clone()), .Some(g.db_name(db)))? != 0 { return }
+    g.master_update(db)?
+    g.schema_change(db)
+    let zero = g.reg()
+    g.op(.Integer, 0, zero, 0)
+    g.native(Native { kind: '+', db, a: "table", b: name.clone(), c: name.clone(), d: "CREATE VIRTUAL TABLE ${g.a.text(s.text)}" }, zero, 0, 0)
+    g.native(Native { kind: 'V', db, a: name.clone() }, 0, 0, 0)
+}
+/// The second half of CREATE VIRTUAL TABLE: the module makes what it needs.
+fn Conn.create_vtab(mut c: Conn, d: u64, name: str) needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].table(name)
+    if i < 0 { fail plain_err(CORRUPT) }
+    let t = c.dbs[d].tabs[i.to_u64()].clone()
+    let v = Vtab { db: d.to_u32(), name: t.name.clone(), module: t.module.clone(), args: t.args.clone(), live: true }
+    c.make_vtab(mut v, false, true)?
+    c.vtabs.push(move v)
+    c.use_decl(TabRef { db: d.to_u32(), no: i.to_u32() }, c.vtabs.len() - 1)?
+}
+/// Lets the module of a table say what is wrong with it.
+fn Conn.vt_integrity(mut c: Conn, r: TabRef, mut max: i64, mut out: Vec<Vec<Val>>) needs { Sys } fails { SqlErr } {
+    c.connect(r)?
+    let d = r.db.to_u64()
+    let name = c.dbs[d].tabs[r.no.to_u64()].name.clone()
+    let k = c.dbs[d].tabs[r.no.to_u64()].vtab.to_u64() - 1
+    let db = c.dbs[d].name.clone()
+    let tree = if c.vtabs[k].kind is .Rtree(x) { !x.geo } else { false }
+    let msg: str = ""
+    if tree { let m = c.rt_check(db, name)?; if m != "ok" { msg = "In RTree $db.$name:\n$m" } }
+    if c.vtabs[k].kind is .Fts5(_) {
+        c.flush_fts()?
+        let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+        let r: Result<(), SqlErr> = if kind is .Fts5(f) { try c.f5_check(f, false) } else { .Ok(()) }
+        c.vtabs[k].kind = move kind
+        if move r is .Err(e) { msg = if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS5 table $db.$name" } else { "unable to validate the inverted index for FTS5 table $db.$name: ${e.msg}" } }
+    }
+    if c.vtabs[k].kind is .Fts3(f) {
+        let four = if f.four { "4" } else { "3" }
+        let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+        let r: Result<bool, SqlErr> = if kind is .Fts3(f) { try c.f3_check(f) } else { .Ok(true) }
+        c.vtabs[k].kind = move kind
+        match move r {
+            .Ok(ok) => { if !ok { msg = "malformed inverted index for FTS$four table $db.$name" } },
+            .Err(e) => msg = if (e.code & 0xFF) == CORRUPT { "malformed inverted index for FTS$four table $db.$name" } else { "unable to validate the inverted index for FTS$four table $db.$name: ${e.msg}" },
+        }
+    }
+    if msg != "" && max > 0 { max -= 1; out.push([text_val(msg)]) }
+}
+fn Conn.vt_rename(mut c: Conn, t: TabRef, to: str) needs { Sys } fails { SqlErr } {
+    c.connect(t)?
+    let k = c.dbs[t.db.to_u64()].tabs[t.no.to_u64()].vtab.to_u64() - 1
+    c.flush_fts()?
+    let old = std.mem.replace(mut c.vtabs[k].name, to.clone())
+    let db = c.dbs[t.db.to_u64()].name.clone()
+    for (_, part) in c.shadow_parts(k) {
+        let had = "${old}_$part"
+        if c.dbs[t.db.to_u64()].table(had) >= 0 { let _ = c.sql("ALTER TABLE ${full_name(db, had)} RENAME TO ${wide_quote("${to}_$part")}", [])? }
+    }
+    let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+    let next: Vk = match move kind { .Rtree(r) => { r.rename(db, to); .Rtree(r) }, .Fts3(f) => { let g = move f; g.rename(db, to); .Fts3(g) }, x => x }
+    c.vtabs[k].kind = move next
+    // its hidden column has a new name: it is declared again
+    if c.vtabs[k].kind is .Fts5(_) || c.vtabs[k].kind is .Fts3(_) { c.vtabs[k].live = false }
+}
+/// The tables beside the one of a module: whether it always has them, and the end of their names.
+fn Conn.shadow_parts(c: Conn, k: u64) -> Vec<(bool, str)> {
+    match c.vtabs[k].kind { .Rtree(_) => [(true, "node"), (true, "parent"), (true, "rowid")], .Fts5(_) => [(false, "data"), (false, "idx"), (false, "config"), (false, "docsize"), (false, "content")], .Fts3(f) => if f.content is .None { [(false, "content"), (false, "segments"), (false, "segdir"), (false, "docsize"), (false, "stat")] } else { [(false, "segments"), (false, "segdir"), (false, "docsize"), (false, "stat")] }, _ => [] }
+}
+
+// ---------------------------------------------------------------- planning
+
+fn est_of(x: f64) -> i32 { if x <= 1.0 { 0 } else if x <= 2.0e9 { log_est(x.to_u64()) } else { ((x.to_bits() >> 52).to_i32() - 1022) * 10 } }
+
+/// A condition of an outer join only counts for the table it belongs to.
+fn Gen.fits_join(g: Gen, x: Term, it: SrcItem) -> bool {
+    if (it.jt & (JT_LEFT | JT_LTORJ | JT_RIGHT)) == 0 { return true }
+    let e = g.a.e(x.e)
+    if (e.flags & (EF_OUTER_ON | EF_INNER_ON)) == 0 || e.join != it.cur { return false }
+    (it.jt & (JT_LEFT | JT_RIGHT)) == 0 || (e.flags & EF_INNER_ON) == 0
+}
+
+struct VTry { terms: Vec<u64> = [], in_: Vec<bool> = [], no_omit: Vec<bool> = [], pick: VPick = VPick {}, uses_in: bool = false, prereq: u64 = 0 }
+
+fn Gen.vtab_loops(mut g: Gen, mut w: Where, i: u64, prereq: u64) needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[w.src.to_u64()].items[i]
+    // tables after an outer join that follows cannot give values
+    let unusable: u64 = 0
+    for k in i + 1..w.n_base { if unusable != 0 || (g.a.srcs[w.src.to_u64()].items[k].jt & (JT_OUTER | JT_CROSS)) != 0 { unusable |= 1u64 << k } }
+    let t = VTry {}
+    for k in 0..w.terms.len() {
+        let x = w.terms[k]
+        if x.cur != it.cur || (x.right & unusable) != 0 || (x.op & ~WO_EQUIV) == 0 || !g.fits_join(x, it) { continue }
+        let op = x.op & (WO_INDEXABLE | WO_AUX)
+        let c: u8 = match op {
+            WO_IN | WO_EQ => VC_EQ,
+            WO_AUX => x.aux,
+            WO_IS => 72,
+            WO_ISNULL => 71,
+            WO_LT => VC_LT,
+            WO_LE => VC_LE,
+            WO_GT => VC_GT,
+            WO_GE => VC_GE,
+            _ => continue,
+        }
+        let vec = (op & WO_RANGE) != 0 && g.width(g.a.e(x.e).r) > 1
+        if vec { if c == VC_LT { c = VC_LE }; if c == VC_GT { c = VC_GE } }
+        t.terms.push(k)
+        t.in_.push(op == WO_IN)
+        t.no_omit.push(vec)
+        t.pick.cons.push(VCon { col: x.col, op: c })
+    }
+    if w.order != 0 {
+        let ok = true
+        for k in 0..g.a.len(w.order) {
+            let o = g.a.item(w.order, k)
+            if g.is_const(o.e) { continue }
+            if (o.sort & 2) != 0 { ok = false; break }
+            let e = g.a.e(o.e)
+            if e.op == .Collate { let q = g.a.e(e.l); if q.op != .Col || q.tab != it.cur || (q.col >= 0 && g.coll(o.e) != g.table(it.tab).cols[q.col.to_u64()].coll.to_i32()) { ok = false; break }; t.pick.order.push((q.col, (o.sort & 1) != 0)); continue }
+            if e.op != .Col || e.tab != it.cur { ok = false; break }
+            t.pick.order.push((e.col, (o.sort & 1) != 0))
+        }
+        if !ok { t.pick.order = [] }
+        else { t.pick.distinct = if (w.flags & W_DISTINCT_BY) != 0 { 2 } else if (w.flags & W_GROUP) != 0 { 1 } else { 0 } }
+    }
+    let all: u64 = 0xFFFFFFFFFFFFFFFF
+    g.vtab_try(mut w, i, prereq, all, false, mut t)?
+    let best = t.prereq & ~prereq
+    if best == 0 && !t.uses_in { return }
+    let seen_zero = false
+    let seen_plain = false
+    let best_plain: u64 = 0
+    if t.uses_in {
+        g.vtab_try(mut w, i, prereq, all, true, mut t)?
+        best_plain = t.prereq & ~prereq
+        if best_plain == 0 { seen_zero = true; seen_plain = true }
+    }
+    let prev: u64 = 0
+    loop {
+        let next = all
+        for k in t.terms { let m = w.terms[k].right & ~prereq; if m > prev && m < next { next = m } }
+        prev = next
+        if next == all { break }
+        if next == best || next == best_plain { continue }
+        g.vtab_try(mut w, i, prereq, next | prereq, false, mut t)?
+        if t.prereq == prereq { seen_zero = true; if !t.uses_in { seen_plain = true } }
+    }
+    if !seen_zero { g.vtab_try(mut w, i, prereq, prereq, false, mut t)?; if !t.uses_in { seen_plain = true } }
+    if !seen_plain { g.vtab_try(mut w, i, prereq, prereq, true, mut t)? }
+}
+/// Asks the module what it can do when the tables of `usable` come before it.
+fn Gen.vtab_try(mut g: Gen, mut w: Where, i: u64, prereq: u64, usable: u64, no_in: bool, mut t: VTry) needs { Sys } fails { SqlErr } {
+    let it = g.a.srcs[w.src.to_u64()].items[i]
+    t.uses_in = false
+    t.prereq = prereq
+    let q = VPick { cons: t.pick.cons.clone(), order: t.pick.order.clone(), distinct: t.pick.distinct, cols: it.used }
+    let n = q.cons.len()
+    for k in 0..n { let r = w.terms[t.terms[k]].right; q.cons[k].usable = (r & usable) == r && !(no_in && t.in_[k]) }
+    let id = g.vtab_id(it.tab).to_u64()
+    g.c.vt_best(id, mut q)?
+    if q.refused { return }
+    let terms: Vec<i32> = Vec.filled(n, -1)
+    let omit: Vec<bool> = Vec.filled(n, false)
+    let max: u64 = 0
+    for k in 0..n {
+        let a = q.cons[k].arg
+        if a <= 0 { continue }
+        let j = a.to_u64() - 1
+        if j >= n || terms[j] >= 0 || !q.cons[k].usable { fail logic_err("${g.table(it.tab).name}.xBestIndex malfunction") }
+        terms[j] = t.terms[k].to_i32()
+        t.prereq |= w.terms[t.terms[k]].right
+        if j + 1 > max { max = j + 1 }
+        if q.cons[k].omit && k < 16 && !t.no_omit[k] { omit[j] = true }
+        // rows of several values come neither sorted nor alone
+        if t.in_[k] { q.sorted = false; q.unique = false; t.uses_in = true }
+    }
+    terms.truncate(max)
+    omit.truncate(max)
+    let text = if q.hex { "0x${hex_small(q.num)}" } else { "${q.num}" }
+    let plan = VPlan { num: q.num, text: q.text.clone(), shown: text, omit: move omit, ordered: q.sorted && q.order.len() > 0, unique: q.unique, used: true }
+    let l = Loop { self_: 1u64 << i, tab: i, flags: LF_VTAB | (if q.unique { LF_ONE_ROW } else { 0u32 }), terms: move terms, prereq: t.prereq, run: est_of(q.cost), out: log_est(if q.rows < 0 { 0 } else { q.rows.to_u64() }), plan: move plan }
+    w.keep(move l)
+}
+fn hex_small(v: i32) -> str { let d: [u8] = "0123456789abcdef"; let x = v.cast_unsigned(); let o: Vec<u8> = []; loop { o.insert(0, d[(x & 15).to_u64()]) ?? (); x >>= 4; if x == 0 { break } }; lossy(o.view_of()) }
+
+fn Gen.vtab_loop(mut g: Gen, mut w: Where, li: u64, brk: i32) needs { Sys } fails { SqlErr } {
+    let cur = w.levels[li].tab_cur
+    let terms = w.levels[li].lp.terms.clone()
+    let n = terms.len()
+    let r = g.regs(n.to_i32() + 2)
+    let out = brk
+    let ins: Vec<i64> = []
+    for j in 0..n {
+        let to = r + j.to_i32() + 2
+        let x = w.terms[terms[j].to_u64()]
+        if (x.op & WO_IN) != 0 {
+            let k = w.levels[li].in_loops.len()
+            let _ = g.eq_value(mut w, li, terms[j], j, false, to)?
+            ins.push(if w.levels[li].in_loops.len() > k { k.to_i64() } else { -1 })
+            out = w.levels[li].next
+        } else {
+            ins.push(-1)
+            let e = g.a.e(x.e).r
+            if e == 0 { g.op(.Null, 0, to, 0); () } else { g.expr(e, to)? }
+        }
+    }
+    g.op(.Integer, w.levels[li].lp.plan.num, r, 0)
+    g.op(.Integer, n.to_i32(), r + 1, 0)
+    let text = w.levels[li].lp.plan.text.clone()
+    g.p.strs.push(move text)
+    g.op4(.VFilter, cur, out, r, g.p.strs.len().to_i32() - 1)
+    w.levels[li].p1 = cur
+    w.levels[li].op = .VNext
+    w.levels[li].p2 = g.here()
+    for j in 0..n {
+        if w.levels[li].lp.plan.omit[j] { g.disable(mut w, li, terms[j]); continue }
+        if ins[j] < 0 { continue }
+        // the module may have changed the value
+        let l = w.levels[li].in_loops[ins[j].to_u64()]
+        let to = r + j.to_i32() + 2
+        g.op(.Column, l.cur, 0, to)
+        let x = g.a.e(w.terms[terms[j].to_u64()].e)
+        let b = g.a.add(Expr { op: .Reg, n: to.to_i64() })
+        let e = g.a.add(Expr { op: .Eq, l: x.l, r: b })
+        g.if_false(e, w.levels[li].cont, true)?
+    }
+}
+
+// ---------------------------------------------------------------- what the modules say
+
+fn Conn.vt_best(mut c: Conn, k: u64, mut q: VPick) needs { Sys } fails { SqlErr } {
+    let d = c.vtabs[k].db.to_u64()
+    let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+    match kind {
+        // a table that reads itself
+        .None => fail plain_err(ERROR),
+        .Host => best_host(c.modules[c.vtabs[k].host.to_u64()].hidden, mut q),
+        .Pragma { name, hidden, arg } => best_pragma(pragma_cols(name), hidden, mut q),
+        .Json { tree, blob } => best_json(mut q),
+        .Dbstat => best_dbstat(mut q),
+        .Rtree(r) => if r.geo { best_geopoly(r, mut q) } else { best_rtree(r, mut q) },
+        .Fts5(f) => best_fts5(f, mut q),
+        .Vocab(_) => best_vocab(mut q),
+        .Fts3(f) => best_fts3(f, mut q),
+        .Aux3(_) => best_aux3(mut q),
+        .Tok3(_) => best_tok3(mut q),
+    }
+    c.vtabs[k].kind = move kind
+}
+fn pragma_cols(name: str) -> i32 { match pragma_info(name) { .Some((_, l)) => l.len().to_i32(), .None => 0 } }
+
+/// Hidden columns are parameters; `hidden` has their numbers.
+fn best_host(hidden: Vec<i32>, mut q: VPick) {
+    let have: Vec<i64> = Vec.filled(hidden.len(), -1)
+    for i in 0..q.cons.len() {
+        if q.cons[i].op != VC_EQ { continue }
+        for j in 0..hidden.len() { if hidden[j] == q.cons[i].col { if !q.cons[i].usable { q.refused = true; return }; if have[j] < 0 { have[j] = i.to_i64() } } }
+    }
+    let n: i32 = 0
+    let l: Vec<str> = []
+    for j in 0..hidden.len() { if have[j] >= 0 { n += 1; q.cons[have[j].to_u64()].arg = n; q.cons[have[j].to_u64()].omit = true; l.push("$j") } }
+    q.num = n
+    q.text = join_strs(l, ",")
+    let cost: f64 = 1000.0
+    for _ in 0..n { if cost > 1.0 { cost /= 10.0 } }
+    q.cost = cost
+    q.rows = cost.to_i64()
+}
+fn best_pragma(first: i32, hidden: i32, mut q: VPick) {
+    q.cost = 1.0
+    if hidden == 0 { return }
+    let seen: [i64; 2] = [-1; 2]
+    for i in 0..q.cons.len() {
+        if q.cons[i].col < first || q.cons[i].op != VC_EQ { continue }
+        if !q.cons[i].usable { q.refused = true; return }
+        seen[(q.cons[i].col - first).to_u64()] = i.to_i64()
+    }
+    if seen[0] < 0 { q.cost = 2147483647.0; q.rows = 2147483647; return }
+    q.cons[seen[0].to_u64()].arg = 1
+    q.cons[seen[0].to_u64()].omit = true
+    q.cost = 20.0
+    q.rows = 20
+    if seen[1] >= 0 { q.cons[seen[1].to_u64()].arg = 2; q.cons[seen[1].to_u64()].omit = true }
+}
+fn best_json(mut q: VPick) {
+    let at: [i64; 2] = [-1; 2]
+    let bad: [bool; 2] = [false; 2]
+    for i in 0..q.cons.len() {
+        if q.cons[i].col < 8 { continue }
+        let k = (q.cons[i].col - 8).to_u64()
+        if !q.cons[i].usable { bad[k] = true } else if q.cons[i].op == VC_EQ { at[k] = i.to_i64() }
+    }
+    if q.order.len() > 0 { let (col, desc) = q.order[0]; if col < 0 && !desc { q.sorted = true } }
+    if (bad[0] && at[0] < 0) || (bad[1] && at[1] < 0) { q.refused = true; return }
+    if at[0] < 0 { return }
+    q.cost = 1.0
+    q.num = 1
+    q.cons[at[0].to_u64()].arg = 1
+    q.cons[at[0].to_u64()].omit = true
+    if at[1] >= 0 { q.num = 3; q.cons[at[1].to_u64()].arg = 2; q.cons[at[1].to_u64()].omit = true }
+}
+fn best_dbstat(mut q: VPick) {
+    let at: [i64; 3] = [-1; 3]
+    for i in 0..q.cons.len() {
+        if !q.cons[i].usable { q.refused = true; return }
+        if q.cons[i].op != VC_EQ { continue }
+        match q.cons[i].col { 10 => at[0] = i.to_i64(), 0 => at[1] = i.to_i64(), 11 => at[2] = i.to_i64(), _ => () }
+    }
+    let n: i32 = 0
+    for k in 0..3u64 { if at[k] >= 0 { n += 1; q.cons[at[k].to_u64()].arg = n; q.num |= 1i32 << k.to_i32() } }
+    if at[0] >= 0 { q.cons[at[0].to_u64()].omit = true }
+    q.cost = 1.0
+    q.hex = true
+    if (q.order.len() == 1 && q.order[0] == (0, false)) || (q.order.len() == 2 && q.order[0] == (0, false) && q.order[1] == (1, false)) { q.sorted = true; q.num |= 8 }
+}
+
+// ---------------------------------------------------------------- instructions
+
+fn Conn.vt_close(mut c: Conn, mut v: Vdbe, i: u64) needs { Sys } {
+    if v.cur[i].vt.host != 0 { c.vt_closed.push(v.cur[i].vt.host); v.cur[i].vt.host = 0 }
+}
+/// False if the host has to answer first.
+fn Conn.vt_op(mut c: Conn, mut v: Vdbe, o: Ins, pc: u64) -> bool needs { Sys } fails { SqlErr } {
+    let i = v.cbase + o.p1.to_u64()
+    match o.op {
+        .VOpen => {
+            c.close_cursor(mut v, i)
+            v.cur[i] = VCur { kind: CK_VTAB, vt: VtCur { id: o.p4.cast_unsigned() } }
+        },
+        .VFilter => {
+            let r = v.base + o.p3.to_u64()
+            let num = v.r[r].to_int().to_i32()
+            let n = v.r[r + 1].to_int().to_u64()
+            let args: Vec<Val> = []
+            for k in 0..n { args.push(v.r[r + 2 + k].clone()) }
+            v.cur[i].null_row = false
+            let vt = std.mem.replace(mut v.cur[i].vt, VtCur {})
+            let done = try c.vt_filter(mut v, mut vt, num, v.prog.strs[o.p4.to_u64()].clone(), args)
+            let eof = vt.eof
+            v.cur[i].vt = move vt
+            if !done? { return false }
+            if eof { v.pc = o.p2.to_u64() }
+        },
+        .VNext => {
+            if v.cur[i].null_row { return true }
+            let vt = std.mem.replace(mut v.cur[i].vt, VtCur {})
+            let done = try c.vt_next(mut v, mut vt)
+            let eof = vt.eof
+            v.cur[i].vt = move vt
+            if !done? { return false }
+            if !eof { v.pc = o.p2.to_u64() }
+        },
+        .VUpdate => {
+            let k = o.p4.to_u64()
+            let r = v.base + o.p3.to_u64()
+            let args = v.r[r..r + o.p2.to_u64()].to_vec()
+            // it writes to tables that this statement may be reading
+            for d in 0..c.dbs.len() { let bt = c.dbs[d].bt; c.save_cursors(mut v, bt, 0, 0xFFFFFFFF)? }
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let x: Result<Option<i64>, SqlErr> = .Ok(.None)
+            kind = match move kind { .Rtree(t) => { x = try c.rt_update(t, args, o.p5.to_u8(), (o.p1 & 2) != 0); .Rtree(t) }, .Fts5(f) => { x = try c.f5_update(mut f, args, o.p5.to_u8(), (o.p1 >> 1).cast_unsigned()); .Fts5(f) }, .Fts3(f) => { let g = move f; x = try c.f3_update(mut g, args, o.p5.to_u8()); .Fts3(g) }, q => { x = .Err(logic_err("table ${c.vtabs[k].name} may not be modified")); q } }
+            c.vtabs[k].kind = move kind
+            match move x {
+                .Ok(id) => { v.n_change += 1; if args.len() > 1 { if id is .Some(n) { c.last_rowid = n } } },
+                .Err(e) => {
+                    if (e.code & 0xFF) != CONSTRAINT { fail move e }
+                    if o.p5.to_i32() == OE_IGNORE.to_i32() { return true }
+                    v.conf = if o.p5.to_i32() == OE_REPLACE.to_i32() { OE_ABORT.to_i32() } else { o.p5.to_i32() }
+                    fail move e
+                },
+            }
+        },
+        .VDestroy => {
+            let k = o.p4.to_u64()
+            // the module drops its tables; the row of the schema goes with the statement
+            let db = c.dbs[c.vtabs[k].db.to_u64()].name.clone()
+            let name = c.vtabs[k].name.clone()
+            for (always, part) in c.shadow_parts(k) {
+                if always || c.dbs[c.vtabs[k].db.to_u64()].table("${name}_$part") >= 0 { let _ = c.sql("DROP TABLE ${full_name(db, "${name}_$part")}", [])? }
+            }
+            c.vtabs[k].live = false
+        },
+        _ => (),
+    }
+    true
+}
+fn Conn.vt_filter(mut c: Conn, mut v: Vdbe, mut t: VtCur, num: i32, text: str, args: Vec<Val>) -> bool needs { Sys } fails { SqlErr } {
+    let k = t.id.to_u64()
+    if c.vtabs[k].kind is .Host {
+        let a = std.mem.replace(mut v.answer, .None)
+        if move a is .Some(x) { t.host = v.ask.handle; t.eof = x.to_int() == 0; t.rowid = 1; return true }
+        let hid = c.modules[c.vtabs[k].host.to_u64()].hidden.len()
+        t.args = Vec.filled(hid, .Null)
+        let j: u64 = 0
+        for w in text.split(",") { if w != "" { let b: [u8] = w; let p = read_integer(b).to_u64(); if p < hid && j < args.len() { t.args[p] = args[j].clone() }; j += 1 } }
+        v.ask = HostCall { kind: 'r', id: c.modules[c.vtabs[k].host.to_u64()].id, handle: t.host, args: t.args.clone() }
+        return false
+    }
+    t.at = 0
+    t.rows = []
+    t.eof = false
+    let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+    let r: Result<(), SqlErr> = .Ok(())
+    match kind {
+        .Pragma { name, hidden, arg } => {
+            // one that is there before CREATE VIRTUAL TABLE: arg, then schema
+            let z: Vec<Option<str>> = [.None, .None]
+            let j: u64 = if arg { 0 } else { 1 }
+            for x in args { if j < 2 && !(x is .Null) { z[j] = .Some(x.to_text()) }; j += 1 }
+            t.args = [if z[0] is .Some(s) { text_val(s) } else { .Null }, if z[1] is .Some(s) { text_val(s) } else { .Null }]
+            let d: i64 = -1
+            let ok = true
+            if z[1] is .Some(s) { d = c.db(s).to_i64(); if d < 0 { r = .Err(logic_err("unknown database ${quote_text(s)}")); ok = false } }
+            if ok { match try c.pragma_run(name, d, z[0].clone(), false) { .Ok(l) => t.rows = move l, .Err(e) => r = .Err(e) } }
+            t.eof = t.rows.len() == 0
+            t.rowid = 1
+        },
+        .Json { tree, blob } => { t.json = JsonCur { tree, blob }; r = try t.json.start(num, args); t.eof = t.json.i >= t.json.end; t.rowid = 0 },
+        .Rtree(q) => r = try c.rt_filter(q, mut t, num, text, args),
+        .Vocab(q) => r = try c.vocab_filter(q, mut t, num, args),
+        .Fts3(f) => r = try c.f3_filter(f, mut t, num, text, args),
+        .Aux3(q) => r = try c.aux3_filter(q, mut t, num, args),
+        .Tok3(q) => r = try tok3_filter(q, mut t, num, args),
+        .Fts5(_) => {
+            kind = match move kind { .Fts5(f) => { r = try c.f5_filter(mut f, mut t, num, text, args); .Fts5(f) }, x => x }
+        },
+        .Dbstat => { match try c.dbstat(c.vtabs[k].args.clone(), num, args) { .Ok(l) => t.rows = move l, .Err(e) => r = .Err(e) }; t.eof = t.rows.len() == 0 },
+        _ => (),
+    }
+    c.vtabs[k].kind = move kind
+    r?
+    true
+}
+fn Conn.vt_next(mut c: Conn, mut v: Vdbe, mut t: VtCur) -> bool needs { Sys } fails { SqlErr } {
+    let k = t.id.to_u64()
+    match c.vtabs[k].kind {
+        .Host => {
+            let a = std.mem.replace(mut v.answer, .None)
+            if move a is .Some(x) { t.eof = x.to_int() == 0; t.rowid += 1; return true }
+            v.ask = HostCall { kind: 'n', id: c.modules[c.vtabs[k].host.to_u64()].id, handle: t.host }
+            return false
+        },
+        .Json { tree, blob } => { t.json.next()?; t.eof = t.json.i >= t.json.end; t.rowid += 1 },
+        .Rtree(_) | .Fts5(_) | .Vocab(_) | .Fts3(_) => {
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let x: Result<(), SqlErr> = match kind { .Rtree(r) => try c.rt_next(r, mut t), .Fts5(f) => try c.f5_next(f, mut t), .Vocab(w) => try c.vocab_next(w, mut t), .Fts3(f) => try c.f3_next(f, mut t), _ => .Ok(()) }
+            c.vtabs[k].kind = move kind
+            x?
+        },
+        _ => { t.at += 1; t.rowid += 1; t.eof = t.at >= t.rows.len() },
+    }
+    true
+}
+fn Conn.vt_rowid(mut c: Conn, mut v: Vdbe, i: u64, mut x: Val) -> bool needs { Sys } fails { SqlErr } { x = .Int(v.cur[i].vt.rowid); true }
+fn Conn.vt_column(mut c: Conn, mut v: Vdbe, i: u64, col: i32, mut x: Val) -> bool needs { Sys } fails { SqlErr } {
+    let k = v.cur[i].vt.id.to_u64()
+    match c.vtabs[k].kind {
+        .Host => {
+            let m = c.vtabs[k].host.to_u64()
+            let place = col.to_i64()
+            for j in 0..c.modules[m].hidden.len() {
+                if c.modules[m].hidden[j] == col { x = v.cur[i].vt.args[j].clone(); return true }
+                if c.modules[m].hidden[j] < col { place -= 1 }
+            }
+            let a = std.mem.replace(mut v.answer, .None)
+            if move a is .Some(z) { x = z; return true }
+            v.ask = HostCall { kind: 'k', id: c.modules[m].id, handle: v.cur[i].vt.host, args: [.Int(place)] }
+            return false
+        },
+        .Pragma { name, hidden, arg } => {
+            let at = v.cur[i].vt.at
+            let n = v.cur[i].vt.rows[at].len()
+            let q = pragma_cols(name)
+            if col < q { if col.to_u64() < n { x = v.cur[i].vt.rows[at][col.to_u64()].clone() } }
+            else { x = v.cur[i].vt.args[(col - q).to_u64() + (if arg { 0 } else { 1u64 })].clone() }
+        },
+        .Rtree(_) | .Fts5(_) | .Fts3(_) => {
+            let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+            let y: Result<Val, SqlErr> = match kind { .Rtree(r) => try c.rt_column(r, mut v.cur[i].vt, col), .Fts5(f) => try c.f5_column(f, mut v.cur[i].vt, col), .Fts3(f) => try c.f3_column(f, mut v.cur[i].vt, col), _ => .Ok(.Null) }
+            c.vtabs[k].kind = move kind
+            x = y?
+        },
+        .Json { tree, blob } => x = v.cur[i].vt.json.column(col, v.cur[i].vt.rowid)?,
+        _ => { let at = v.cur[i].vt.at; x = v.cur[i].vt.rows[at][col.to_u64()].clone() },
+    }
+    true
+}
+fn Conn.vt_function(mut c: Conn, mut v: Vdbe, k: u64, col: i32, cur: u64, at: u64, n: u64) -> Val needs { Sys } fails { SqlErr } {
+    let f = v.prog.calls[k].f
+    let id = v.cur[cur].vt.id.to_u64()
+    if v.cur[cur].kind == CK_VTAB && id < c.vtabs.len() {
+        if c.vtabs[id].kind is .Fts3(_) {
+            if f == .Snippet || f == .Offsets || f == .Matchinfo || f == .Optimize {
+                let args = v.r[at + 1..at + n].to_vec()
+                let kind = std.mem.replace(mut c.vtabs[id].kind, .None)
+                let y: Result<Val, SqlErr> = .Ok(.Null)
+                let next: Vk = match move kind { .Fts3(t) => { let g = move t; y = try c.f3_aux(mut g, mut v.cur[cur].vt, col, f, v.prog.calls[k].name.clone(), args); .Fts3(g) }, x => x }
+                c.vtabs[id].kind = move next
+                return y?
+            }
+        }
+        if c.vtabs[id].kind is .Fts5(_) {
+            if f == .Bm25 || f == .Highlight || f == .Snippet || f == .Fts5GetLocale {
+                let x: Val = .Null
+                let _ = c.vt_column(mut v, cur, col, mut x)?
+                let plan = v.cur[cur].vt.ft.plan
+                if plan == 0 || plan == P_SPECIAL || x.to_int() != v.cur[cur].vt.ft.id { fail logic_err("no such cursor: ${x.to_int()}") }
+                let args = v.r[at + 1..at + n].to_vec()
+                let kind = std.mem.replace(mut c.vtabs[id].kind, .None)
+                let y: Result<Val, SqlErr> = if kind is .Fts5(t) { try c.f5_aux(t, mut v.cur[cur].vt, v.prog.calls[k].name.clone(), args) } else { .Ok(.Null) }
+                c.vtabs[id].kind = move kind
+                return y?
+            }
+        }
+    }
+    fail logic_err("unable to use function ${if f == .Match { "MATCH" } else { v.prog.calls[k].name }} in the requested context")
+}
+
+// ---------------------------------------------------------------- json_each and json_tree
+
+@derive(Copy)
+struct JsonUp { key: i64 = 0, end: u64 = 0, head: u64 = 0, value: u64 = 0, path: u64 = 0 }
+struct JsonCur {
+    tree: bool = false
+    blob: bool = false
+    p: Json = Json {}
+    input: Val = .Null
+    i: u64 = 0
+    end: u64 = 0
+    /// What the element is in: J_ARRAY, J_OBJECT, or 0.
+    typ: u8 = 0
+    up: Vec<JsonUp> = []
+    path: Vec<u8> = []
+    n_root: u64 = 1
+    first: bool = true
+}
+fn JsonCur.start(mut j: JsonCur, num: i32, args: Vec<Val>) fails { SqlErr } {
+    if num == 0 || args.len() == 0 { return }
+    j.input = args[0].clone()
+    let .Some(p) = j_arg(args[0])? else { return }
+    j.p = move p
+    let i: u64 = 0
+    j.path = ['$']
+    if num == 3 {
+        if args[1] is .Null { return }
+        let path = j_path(args[1])
+        if path.len() == 0 || path[0] != '$' { fail path_err(args[1], BAD_PATH) }
+        if path.len() > 1 {
+            let r = j.p.find(0, path.view_of(), 1, 0)
+            if r == NOT_FOUND { return }
+            if r < 0 { fail path_err(args[1], r) }
+            i = r.to_u64()
+            if j.p.label > 0 { j.i = j.p.label; j.typ = J_OBJECT } else { j.i = i; j.typ = J_ARRAY }
+        }
+        j.path = move path
+        j.n_root = j.path.len()
+    }
+    let (n, sz) = j_size(j.p.b, i)
+    j.end = i + n + sz
+    if (j.p.b[i] & 15) >= J_ARRAY && !j.tree {
+        j.i = i + n
+        j.typ = j.p.b[i] & 15
+        j.up = [JsonUp { end: j.end, head: j.i, value: i }]
+    }
+}
+/// Where the value of the element is, behind its name if it is a member.
+fn JsonCur.value_at(j: JsonCur) -> u64 { if j.typ == J_OBJECT { j.i + j_whole(j.p.b, j.i) } else { j.i } }
+fn JsonCur.next(mut j: JsonCur) fails { SqlErr } {
+    let i = j.value_at()
+    let (n, sz) = j_size(j.p.b, i)
+    if n == 0 { fail json_err() }
+    if j.tree {
+        let level = false
+        if (j.p.b[i] & 15) >= J_ARRAY {
+            let u = JsonUp { key: -1, end: i + n + sz, head: j.i, value: i, path: j.path.len() }
+            if j.typ != 0 && j.up.len() > 0 { j.push_name() }
+            j.up.push(u)
+            j.i = i + n
+            level = true
+        } else { j.i = i + n + sz }
+        while j.up.len() > 0 && j.i >= j.up[j.up.len() - 1].end {
+            j.path.truncate(j.up[j.up.len() - 1].path)
+            j.up.truncate(j.up.len() - 1)
+            level = true
+        }
+        if level { j.typ = if j.up.len() > 0 { j.p.b[j.up[j.up.len() - 1].value] & 15 } else { 0 } }
+    } else { j.i = i + n + sz }
+    if j.typ == J_ARRAY && j.up.len() > 0 { j.up[j.up.len() - 1].key += 1 }
+    j.first = false
+}
+/// Appends `[1]` or `.name` of the element to the path.
+fn JsonCur.push_name(mut j: JsonCur) {
+    if j.typ == J_ARRAY { j.path.push_str("[${j.up[j.up.len() - 1].key}]"); return }
+    let (n, sz) = j_size(j.p.b, j.i)
+    let from = j.i + n
+    let quote = sz == 0
+    for k in from..from + sz { if !is_alnum(j.p.b[k]) { quote = true } }
+    j.path.push('.')
+    if quote { j.path.push('"') }
+    for k in from..from + sz { j.path.push(j.p.b[k]) }
+    if quote { j.path.push('"') }
+}
+/// Length of the path of what the element is in.
+fn JsonCur.path_len(j: JsonCur) -> u64 {
+    let n = j.path.len()
+    if j.first && j.tree && n >= 2 {
+        while n > 1 {
+            n -= 1
+            if j.path[n] == '[' || j.path[n] == '.' {
+                let q = Json { b: j.p.b.clone() }
+                let r = q.find(0, j.path[0..n], 1, 0)
+                if r < 0 { continue }
+                let (m, _) = j_size(j.p.b, r.to_u64())
+                if r.to_u64() + m == j.i { break }
+            }
+        }
+    }
+    n
+}
+fn JsonCur.column(j: JsonCur, col: i32, rowid: i64) -> Val fails { SqlErr } {
+    match col {
+        0 => {
+            if j.up.len() == 0 {
+                if j.n_root == 1 { return .Null }
+                let k = j.path_len()
+                if k >= j.n_root { return .Null }
+                let b = j.path[k..j.n_root]
+                let n = b.len()
+                if b[0] == '[' { return .Int(read_integer(b[1..n])) }
+                if n > 1 && b[1] == '"' { return .Text(b[2..n - 1].to_vec()) }
+                return .Text(b[1..n].to_vec())
+            }
+            if j.typ == J_OBJECT { return j_value(j.p.b, j.i, false, false)? }
+            .Int(j.up[j.up.len() - 1].key)
+        },
+        1 => j_value(j.p.b, j.value_at(), j.blob, true)?,
+        2 => text_val(j_type_name(j.p.b[j.value_at()] & 15)),
+        3 => { let i = j.value_at(); if (j.p.b[i] & 15) < J_ARRAY { j_value(j.p.b, i, false, false)? } else { .Null } },
+        4 => .Int(j.i.to_i64()),
+        5 => if j.up.len() > 0 && j.tree { .Int(j.up[j.up.len() - 1].head.to_i64()) } else { .Null },
+        6 => {
+            let q = JsonCur { typ: j.typ, up: j.up.clone(), path: j.path.clone(), i: j.i, p: Json { b: j.p.b.clone() } }
+            if q.up.len() > 0 { q.push_name() }
+            .Text(q.path.clone())
+        },
+        7 => .Text(j.path[0..j.path_len()].to_vec()),
+        8 => match j.input { .Blob(_) => if is_jsonb_val(j.input) { .Blob(j.p.b.clone()) } else { .Text(j.input.bytes()) }, .Null => .Null, _ => .Text(j.input.bytes()) },
+        _ => .Text(j.path[0..j.n_root].to_vec()),
+    }
+}
+fn is_jsonb_val(v: Val) -> bool { if v is .Blob(b) { is_jsonb(b) } else { false } }
+fn j_type_name(t: u8) -> str {
+    match t { J_NULL => "null", J_TRUE => "true", J_FALSE => "false", J_INT | J_INT5 => "integer", J_FLOAT | J_FLOAT5 => "real", J_ARRAY => "array", J_OBJECT => "object", _ => "text" }
+}
+
+// ---------------------------------------------------------------- dbstat
+
+struct Stat { db: u64, name: str, total: bool, rows: Vec<Vec<Val>> = [], pages: i64 = 0, cells: i64 = 0, payload: i64 = 0, unused: i64 = 0, max: i64 = 0, size: i64 = 0 }
+
+fn Conn.dbstat(mut c: Conn, own: Vec<str>, num: i32, args: Vec<Val>) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let j: u64 = 0
+    let d: i64 = if own.len() > 0 { c.db(own[0]).to_i64() } else { 0 }
+    if (num & 1) != 0 { let n = args[j].to_text(); d = c.db(n).to_i64(); j += 1; if d < 0 { return [] } }
+    let only: Option<str> = .None
+    if (num & 2) != 0 { only = if args[j] is .Null { return [] } else { .Some(args[j].to_text()) }; j += 1 }
+    let total = false
+    if (num & 4) != 0 { total = args[j].to_real() != 0.0 }
+    let k = d.to_u64()
+    c.load(k)?
+    let trees: Vec<(str, u32)> = [("sqlite_schema", 1)]
+    for (id, row) in c.schema_rows(k)? { let r = row[3].to_int(); if r != 0 { trees.push((row[1].to_text(), r.to_u32())) } }
+    if (num & 8) != 0 { trees.sort_by { a, b => a.0.cmp(b.0) } }
+    let out: Vec<Vec<Val>> = []
+    let bt = c.dbs[k].bt
+    if c.bts[bt].n_pages == 0 { return out }
+    for (name, root) in trees {
+        if only is .Some(o) { if o != name { continue } }
+        let s = Stat { db: k, name: name.clone(), total }
+        c.stat_page(mut s, root, "/", 0)?
+        if total { s.rows = [[text_val(s.name), .Null, .Int(s.pages), .Null, .Int(s.cells), .Int(s.payload), .Int(s.unused), .Int(s.max), .Null, .Int(s.size), text_val(c.dbs[k].name), .Int(1)]] }
+        for r in s.rows { out.push(r.clone()) }
+    }
+    out
+}
+fn Conn.stat_row(c: Conn, mut s: Stat, no: u32, path: str, kind: str, cells: i64, payload: i64, unused: i64, max: i64) {
+    let size = c.bts[c.dbs[s.db].bt].page_size.to_i64()
+    if s.total { s.pages += 1; s.cells += cells; s.payload += payload; s.unused += unused; if max > s.max { s.max = max }; s.size += size; return }
+    s.rows.push([text_val(s.name), text_val(path), .Int(no.to_i64()), text_val(kind), .Int(cells), .Int(payload), .Int(unused), .Int(max), .Int((no.to_i64() - 1) * size), .Int(size), text_val(c.dbs[s.db].name), .Int(0)])
+}
+fn hex_pad(v: u64, n: u64) -> str { let s = hex_small(v.to_i32()); while s.len() < n { s = "0$s" }; s }
+fn Conn.stat_page(mut c: Conn, mut s: Stat, no: u32, path: str, deep: u32) needs { Sys } fails { SqlErr } {
+    let bt = c.dbs[s.db].bt
+    if deep > 50 { fail plain_err(CORRUPT) }
+    if no == 0 || no > c.bts[bt].n_pages { c.stat_row(mut s, no, path, "corrupted", 0, 0, 0, 0); return }
+    let at = c.bts[bt].page(no)?
+    let p = c.bts[bt].pages[at].data.clone()
+    let size = c.bts[bt].page_size
+    let usable = c.bts[bt].usable
+    let h: u64 = if no == 1 { 100 } else { 0 }
+    let flags = p[h]
+    let leaf = flags == 10 || flags == 13
+    if !leaf && flags != 5 && flags != 2 { c.stat_row(mut s, no, path, "corrupted", 0, 0, 0, 0); return }
+    let head = h + (if leaf { 8 } else { 12u64 })
+    let n = be16(p, h + 3).to_u64()
+    let start = be16(p, h + 5).to_i64()
+    let unused = start - head.to_i64() - 2 * n.to_i64() + p[h + 7].to_i64()
+    let f = be16(p, h + 1).to_u64()
+    let bad = false
+    while f != 0 && !bad {
+        if f + 4 > size { bad = true; break }
+        unused += be16(p, f + 2).to_i64()
+        let next = be16(p, f).to_u64()
+        if next > 0 && next < f + 4 { bad = true }
+        f = next
+    }
+    let max: i64 = 0
+    let payload: i64 = 0
+    // child, and pages and last bytes of the overflow
+    let cells: Vec<(u32, Vec<u32>, i64)> = []
+    for i in 0..n {
+        if bad { break }
+        let o = be16(p, head + i * 2).to_u64()
+        if o < head || o >= size { bad = true; break }
+        let q = c.bts[bt].read_cell(p, o, leaf, flags == 5 || flags == 13)
+        let list: Vec<u32> = []
+        let last: i64 = 0
+        if flags != 5 {
+            let len = q.len.to_i64()
+            if len > max { max = len }
+            payload += q.local.to_i64()
+            if q.len > q.local {
+                let each = usable.to_i64() - 4
+                let m = (len - q.local.to_i64() + each - 1) / each
+                last = len - q.local.to_i64() - (m - 1) * each
+                let x = q.overflow
+                for _ in 0..m { list.push(x); if x == 0 || x > c.bts[bt].n_pages { break }; let y = c.bts[bt].page(x)?; x = be32(c.bts[bt].pages[y].data, 0) }
+            }
+        }
+        cells.push((if leaf { 0 } else { be32(p, o) }, move list, last))
+    }
+    if bad { c.stat_row(mut s, no, path, "corrupted", 0, 0, 0, 0); return }
+    c.stat_row(mut s, no, path, if leaf { "leaf" } else { "internal" }, n.to_i64(), payload, unused, max)
+    let each = usable.to_i64() - 4
+    for i in 0..n {
+        let (child, list, last) = cells[i].clone()
+        for k in 0..list.len() {
+            let end = k + 1 == list.len()
+            c.stat_row(mut s, list[k], "$path${hex_pad(i, 3)}+${hex_pad(k, 6)}", "overflow", 0, if end { last } else { each }, if end { each - last } else { 0 }, 0)
+        }
+        if !leaf { c.stat_page(mut s, child, "$path${hex_pad(i, 3)}/", deep + 1)? }
+    }
+    if !leaf { c.stat_page(mut s, be32(p, h + 8), "$path${hex_pad(n, 3)}/", deep + 1)? }
+}
+fn quote_text(s: str) -> str { let o: Vec<u8> = []; push_quoted(mut o, text_val(s)); lossy(o.view_of()) }

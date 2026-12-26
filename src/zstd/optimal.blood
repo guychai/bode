@@ -1,0 +1,422 @@
+/// The optimal parser of the highest levels (16 and more): from all matches at each place it finds the
+/// cheapest way through the block, with prices from the statistics of what came before.
+namespace bode.zstd
+
+priv const OPT_NUM: u64 = 4096
+priv const MAX_PRICE: i64 = 1i64 << 30
+
+/// Statistics that prices come from. They go on from block to block.
+struct Stats {
+    lit: [u32; 256] = [0; 256]
+    run: [u32; 53] = [0; 53]
+    len: [u32; 53] = [0; 53]
+    off: [u32; 53] = [0; 53]
+    lit_sum: u64 = 0, run_sum: u64 = 0, len_sum: u64 = 0, off_sum: u64 = 0
+    lit_base: i64 = 0, run_base: i64 = 0, len_base: i64 = 0, off_base: i64 = 0
+    /// Fixed prices, for blocks of a few bytes.
+    fixed: bool = false
+    /// Literals are not compressed.
+    raw: bool = false
+    /// Weights with fractions of bits.
+    exact: bool = false
+}
+/// The best way to a place: a match (`len` 0 for none) with literals after it.
+@derive(Copy) struct Way { price: i64 = 0, off: u64 = 0, len: u64 = 0, run: u64 = 0, r: Reps = Reps {} }
+@derive(Copy) struct Match { off: u32 = 0, len: u32 = 0 }
+struct Optimal { ways: Vec<Way> = [], found: Vec<Match> = [], stats: Stats = Stats {}, h3: Vec<u32> = [], next3: u64 = 0 }
+
+// ---------------------------------------------------------------- prices
+
+@inline @overflow(wrap) priv fn Stats.weight(s: Stats, n: u64) -> i64 {
+    let x = n + 1
+    let h = log2(x)
+    (if s.exact { h * 256 + ((x << 8) >> h) } else { h * 256 }).to_i64()
+}
+priv fn Stats.set_bases(mut s: Stats) {
+    if !s.raw { s.lit_base = s.weight(s.lit_sum) }
+    s.run_base = s.weight(s.run_sum)
+    s.len_base = s.weight(s.len_sum)
+    s.off_base = s.weight(s.off_sum)
+}
+priv fn scale_down(mut t: [u32], n: u64, shift: u64, at_least_one: bool) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n { let v = (if at_least_one || t[i] > 0 { 1u32 } else { 0u32 }) + (t[i] >> shift.to_u32()); t[i] = v; sum += v.to_u64() }
+    sum
+}
+priv fn scale(mut t: [u32], n: u64, log: u64) -> u64 {
+    let sum: u64 = 0
+    for i in 0..n { sum += t[i].to_u64() }
+    let f = sum >> log
+    if f <= 1 { return sum }
+    scale_down(mut t, n, log2(f), true)
+}
+priv fn Stats.start(mut s: Stats, block: [u8], e: Entropy) {
+    s.fixed = false
+    if s.run_sum != 0 {
+        if !s.raw { s.lit_sum = scale(mut s.lit, 256, 12) }
+        s.run_sum = scale(mut s.run, 36, 11)
+        s.len_sum = scale(mut s.len, 53, 11)
+        s.off_sum = scale(mut s.off, 32, 11)
+        s.set_bases()
+        return
+    }
+    if block.len() <= 8 { s.fixed = true }
+    if e.huf.again == HUF_VALID {
+        // a dictionary says what to expect
+        s.fixed = false
+        s.lit_sum = 0
+        s.run_sum = 0
+        s.len_sum = 0
+        s.off_sum = 0
+        if !s.raw { for i in 0..256u64 { let b = e.huf.bits[i].to_u32(); let v = if b != 0 { 1u32 << (11 - b) } else { 1u32 }; s.lit[i] = v; s.lit_sum += v.to_u64() } }
+        for i in 0..36u64 { let b = e.run.most_bits(i); let v = if b != 0 { 1u32 << (10 - b) } else { 1u32 }; s.run[i] = v; s.run_sum += v.to_u64() }
+        for i in 0..53u64 { let b = e.len.most_bits(i); let v = if b != 0 { 1u32 << (10 - b) } else { 1u32 }; s.len[i] = v; s.len_sum += v.to_u64() }
+        for i in 0..32u64 { let b = e.off.most_bits(i); let v = if b != 0 { 1u32 << (10 - b) } else { 1u32 }; s.off[i] = v; s.off_sum += v.to_u64() }
+    } else {
+        if !s.raw { let _ = histogram(block, mut s.lit); s.lit_sum = scale_down(mut s.lit, 256, 8, false) }
+        for i in 0..36u64 { s.run[i] = if i == 0 { 4 } else if i == 1 { 2 } else { 1 } }
+        s.run_sum = 40
+        for i in 0..53u64 { s.len[i] = 1 }
+        s.len_sum = 53
+        let first: [u32; 32] = [6, 2, 1, 1, 2, 3, 4, 4, 4, 3, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+        s.off_sum = 0
+        for i in 0..32u64 { s.off[i] = first[i]; s.off_sum += first[i].to_u64() }
+    }
+    s.set_bases()
+}
+@inline fn Fse.most_bits(t: Fse, s: u64) -> u32 { (t.bits[s] + 65535) >> 16 }
+
+@inline @overflow(wrap) priv fn Stats.lit_price(s: Stats, c: u8) -> i64 {
+    if s.raw { return 8 * 256 }
+    if s.fixed { return 6 * 256 }
+    let w = s.weight(s.lit[c.to_u64()].to_u64())
+    let most = s.lit_base - 256
+    s.lit_base - (if w > most { most } else { w })
+}
+@inline @overflow(wrap) priv fn Stats.run_price(s: Stats, n: u64) -> i64 {
+    if s.fixed { return s.weight(n) }
+    if n == 131072 { return 256 + s.run_price_of(run_code(131071)) }
+    s.run_price_of(run_code(n))
+}
+@inline @overflow(wrap) priv fn Stats.run_price_of(s: Stats, c: u64) -> i64 { RUN_BITS[c].to_i64() * 256 + s.run_base - s.weight(s.run[c].to_u64()) }
+@inline @overflow(wrap) priv fn Stats.match_price(s: Stats, off: u64, len: u64) -> i64 {
+    let c = log2(off)
+    if s.fixed { return s.weight(len - 3) + ((16 + c) * 256).to_i64() }
+    let p = (c * 256).to_i64() + (s.off_base - s.weight(s.off[c].to_u64()))
+    if !s.exact && c >= 20 { p += ((c - 19) * 512).to_i64() }
+    let l = len_code(len - 3)
+    p + LEN_BITS[l].to_i64() * 256 + (s.len_base - s.weight(s.len[l].to_u64())) + 51
+}
+priv fn Stats.learn(mut s: Stats, lits: [u8], off: u64, len: u64) {
+    if !s.raw { for c in lits { s.lit[c.to_u64()] += 2 }; s.lit_sum += 2 * lits.len() }
+    s.run[run_code(lits.len())] += 1
+    s.run_sum += 1
+    s.off[log2(off)] += 1
+    s.off_sum += 1
+    s.len[len_code(len - 3)] += 1
+    s.len_sum += 1
+}
+
+// ---------------------------------------------------------------- all matches
+
+/// Puts `i` into its tree; gives how many places to go on by.
+@overflow(wrap) fn Finder.insert(f: Finder, b: [u8], mut t: [u32], mut c: [u32], i: u64, end: u64, target: u64) -> u64 {
+    let h = f.h.at(b, i)
+    let m = t[h].to_u64()
+    let (small, large): (u64, u64) = (0, 0)
+    let far = if f.mask >= i { 0 } else { i - f.mask }
+    let s = 2 * (i & f.mask)
+    let l = s + 1
+    let low = f.k.lowest(target)
+    let reach = i + 9
+    let best: u64 = 8
+    let n = f.tries
+    t[h] = i.to_u32()
+    while n > 0 && m >= low {
+        n -= 1
+        let e = 2 * (m & f.mask)
+        let len = std.num.min(small, large)
+        len += same(b, i + len, m + len, end)
+        if len > best { best = len; if len > reach - m { reach = m + len } }
+        if i + len == end { break }
+        if b[m + len] < b[i + len] {
+            c[s] = m.to_u32()
+            small = len
+            if m <= far { s = std.u64.MAX; break }
+            s = e + 1
+            m = c[e + 1].to_u64()
+        } else {
+            c[l] = m.to_u32()
+            large = len
+            if m <= far { l = std.u64.MAX; break }
+            l = e
+            m = c[e].to_u64()
+        }
+    }
+    if s != std.u64.MAX { c[s] = 0 }
+    if l != std.u64.MAX { c[l] = 0 }
+    let skip: u64 = if best > 384 { std.num.min(192, best - 384) } else { 0 }
+    std.num.max(skip, reach - (i + 8))
+}
+/// Matches at `i` by rising length, the first longer than `beat`; gives how many.
+@overflow(wrap) priv fn Finder.all(mut f: Finder, b: [u8], mut t: [u32], mut c: [u32], mut h3: [u32], mut next3: u64, mut found: [Match], i: u64, end: u64, r: Reps, bare: bool, beat: u64, enough: u64, least: u64) -> u64 {
+    if i < f.next { return 0 }
+    let x = f.next
+    while x < i { x += f.insert(b, mut t, mut c, x, end, i) }
+    f.next = i
+    let h = f.h.at(b, i)
+    let m = t[h].to_u64()
+    let low = f.k.lowest(i)
+    let n: u64 = 0
+    let best = beat - 1
+    let first: u64 = if bare { 1 } else { 0 }
+    for k in first..3 + first {
+        let d = match k { 0 => r.a, 1 => r.b, 2 => r.c, _ => r.a - 1 }
+        if d - 1 >= i - f.k.low || i - d < low { continue }
+        let x = load32(b, i) ^ load32(b, i - d)
+        if (if least == 3 { x << 8 } else { x }) != 0 { continue }
+        let len = same(b, i + least, i + least - d, end) + least
+        if len > best {
+            best = len
+            found[n] = Match { off: (k - first + 1).to_u32(), len: len.to_u32() }
+            n += 1
+            if len > enough || i + len == end { return n }
+        }
+    }
+    if least == 3 && best < 3 {
+        let h = Hash.of(3, log2(h3.len()))
+        let x = next3
+        while x < i { h3[h.at(b, x)] = x.to_u32(); x += 1 }
+        next3 = i
+        let m3 = h3[h.at(b, i)].to_u64()
+        if m3 >= low && i - m3 < (1u64 << 18) {
+            let len = same(b, i, m3, end)
+            if len >= 3 {
+                best = len
+                found[0] = Match { off: (i - m3 + 3).to_u32(), len: len.to_u32() }
+                n = 1
+                if len > enough || i + len == end { f.next = i + 1; return 1 }
+            }
+        }
+    }
+    t[h] = i.to_u32()
+    let (small, large): (u64, u64) = (0, 0)
+    let far = if f.mask >= i { 0 } else { i - f.mask }
+    let s = 2 * (i & f.mask)
+    let l = s + 1
+    let reach = i + 9
+    let left = f.tries
+    while left > 0 && m >= low {
+        left -= 1
+        let e = 2 * (m & f.mask)
+        let len = std.num.min(small, large)
+        len += same(b, i + len, m + len, end)
+        if len > best {
+            if len > reach - m { reach = m + len }
+            best = len
+            found[n] = Match { off: (i - m + 3).to_u32(), len: len.to_u32() }
+            n += 1
+            if len > OPT_NUM || i + len == end { break }
+        }
+        if b[m + len] < b[i + len] {
+            c[s] = m.to_u32()
+            small = len
+            if m <= far { s = std.u64.MAX; break }
+            s = e + 1
+            m = c[e + 1].to_u64()
+        } else {
+            c[l] = m.to_u32()
+            large = len
+            if m <= far { l = std.u64.MAX; break }
+            l = e
+            m = c[e].to_u64()
+        }
+    }
+    if s != std.u64.MAX { c[s] = 0 }
+    if l != std.u64.MAX { c[l] = 0 }
+    f.next = reach - 8
+    n
+}
+
+// ---------------------------------------------------------------- the way through the block
+
+/// Matches over long distances (ldm.blood), as one more candidate at each place.
+struct Far { from: u64 = 0, to: u64 = 0, dist: u64 = 0, next: u64 = 0 }
+priv fn Far.offer(mut l: Far, far: [FarMatch], mut found: [Match], n: u64, i: u64, end: u64, least: u64) -> u64 {
+    while i >= l.to {
+        if l.next >= far.len() { l.from = std.u64.MAX; l.to = std.u64.MAX; break }
+        let m = far[l.next]
+        l.next += 1
+        l.from = m.at
+        l.to = std.num.min(m.at + m.len, end)
+        l.dist = m.dist
+    }
+    if i < l.from || i >= l.to || l.to - i < least { return n }
+    let len = l.to - i
+    if n == 0 || len > found[n - 1].len.to_u64() && n < OPT_NUM { found[n] = Match { off: (l.dist + 3).to_u32(), len: len.to_u32() }; return n + 1 }
+    n
+}
+
+@overflow(wrap) fn optimal(b: [u8], mut t: [u32], mut c: [u32], mut x: Optimal, mut q: Seqs, mut r: Reps, mut f: Finder, p: Params, e: Entropy, far: [FarMatch]) -> u64 {
+    let k = f.k
+    let end = k.end
+    let limit = end - 8
+    let enough = std.num.min(p.target, OPT_NUM - 1)
+    let least: u64 = if p.min_match == 3 { 3 } else { 4 }
+    let anchor = k.start
+    let i = k.start
+    if x.ways.len() == 0 { x.ways = Vec.filled(OPT_NUM + 3, Way {}); x.found = Vec.filled(OPT_NUM + 1, Match {}) }
+    x.next3 = f.next
+    x.stats.exact = p.strategy >= 8
+    x.stats.start(b[k.start..end], e)
+    let l = Far {}
+    let w = x.ways.slice_mut(0, x.ways.len())
+    let found = x.found.slice_mut(0, x.found.len())
+    let h3 = x.h3.slice_mut(0, x.h3.len())
+    if i == k.low { i += 1 }
+    while i < limit {
+        let run = i - anchor
+        let n = f.all(b, mut t, mut c, mut h3, mut x.next3, mut found, i, end, r, run == 0, least, enough, least)
+        if far.len() > 0 { n = l.offer(far, mut found, n, i, end, least) }
+        if n == 0 { i += 1; continue }
+        w[0] = Way { run, price: x.stats.run_price(run), r }
+        let last: u64 = 0
+        let cur: u64 = 0
+        let tail = Way {}
+        let done = false
+        let longest = found[n - 1].len.to_u64()
+        if longest > enough {
+            tail = Way { len: longest, off: found[n - 1].off.to_u64() }
+            last = longest
+            done = true
+        } else {
+            let zero = x.stats.run_price(0)
+            let pos: u64 = 1
+            while pos < least { w[pos].price = MAX_PRICE; w[pos].len = 0; w[pos].run = run + pos; pos += 1 }
+            for m in 0..n {
+                let off = found[m].off.to_u64()
+                let to = found[m].len.to_u64()
+                while pos <= to {
+                    w[pos].len = pos
+                    w[pos].off = off
+                    w[pos].run = 0
+                    w[pos].price = w[0].price + x.stats.match_price(off, pos) + zero
+                    pos += 1
+                }
+            }
+            last = pos - 1
+            w[pos].price = MAX_PRICE
+        }
+        if !done {
+            cur = 1
+            while cur <= last {
+                let here = i + cur
+                let run = w[cur - 1].run + 1
+                let price = w[cur - 1].price + x.stats.lit_price(b[here - 1]) + x.stats.run_price(run) - x.stats.run_price(run - 1)
+                if price <= w[cur].price {
+                    let before = w[cur]
+                    w[cur] = w[cur - 1]
+                    w[cur].run = run
+                    w[cur].price = price
+                    if x.stats.exact && before.run == 0 && here < end {
+                        let first = x.stats.run_price(1) - x.stats.run_price(0)
+                        if first < 0 {
+                            let lit = x.stats.lit_price(b[here])
+                            let one = before.price + lit + first
+                            let more = price + lit + x.stats.run_price(run + 1) - x.stats.run_price(run)
+                            if one < more && one < w[cur + 1].price {
+                                let from = cur - before.len
+                                let nr = w[from].r
+                                nr.add(before.off, w[from].run == 0)
+                                w[cur + 1] = before
+                                w[cur + 1].r = nr
+                                w[cur + 1].run = 1
+                                w[cur + 1].price = one
+                                if last < cur + 1 { last = cur + 1 }
+                            }
+                        }
+                    }
+                }
+                if w[cur].run == 0 {
+                    let from = cur - w[cur].len
+                    let nr = w[from].r
+                    nr.add(w[cur].off, w[from].run == 0)
+                    w[cur].r = nr
+                }
+                if here > limit { cur += 1; continue }
+                if cur == last { break }
+                if !x.stats.exact && w[cur + 1].price <= w[cur].price + 128 { cur += 1; continue }
+                let bare = w[cur].run == 0
+                let base = w[cur].price + x.stats.run_price(0)
+                let nr = w[cur].r
+                let n = f.all(b, mut t, mut c, mut h3, mut x.next3, mut found, here, end, nr, bare, least, enough, least)
+                if far.len() > 0 { n = l.offer(far, mut found, n, here, end, least) }
+                if n == 0 { cur += 1; continue }
+                let longest = found[n - 1].len.to_u64()
+                if longest > enough || cur + longest >= OPT_NUM || here + longest >= end {
+                    tail = Way { len: longest, off: found[n - 1].off.to_u64() }
+                    last = cur + longest
+                    done = true
+                    break
+                }
+                for m in 0..n {
+                    let off = found[m].off.to_u64()
+                    let len = found[m].len.to_u64()
+                    let from = if m > 0 { found[m - 1].len.to_u64() + 1 } else { least }
+                    while len >= from {
+                        let pos = cur + len
+                        let price = base + x.stats.match_price(off, len)
+                        if pos > last || price < w[pos].price {
+                            while last < pos { last += 1; w[last].price = MAX_PRICE; w[last].run = 1 }
+                            w[pos].len = len
+                            w[pos].off = off
+                            w[pos].run = 0
+                            w[pos].price = price
+                        } else if !x.stats.exact { break }
+                        len -= 1
+                    }
+                }
+                w[last + 1].price = MAX_PRICE
+                cur += 1
+            }
+            if !done { tail = w[last]; cur = last - tail.len }
+        }
+        if tail.len == 0 { i += last; continue }
+        if tail.run == 0 {
+            let nr = w[cur].r
+            nr.add(tail.off, w[cur].run == 0)
+            r = nr
+        } else { r = tail.r; cur -= tail.run }
+        // the way, from its end back to its start, is written over the end of the table
+        let to = cur + 2
+        let from = to
+        let pos = cur
+        if tail.run > 0 {
+            w[to].run = tail.run
+            w[to].len = 0
+            from = to - 1
+            w[from] = tail
+        } else { w[to] = tail }
+        loop {
+            let next = w[pos]
+            w[from].run = next.run
+            if next.len == 0 { break }
+            from -= 1
+            w[from] = next
+            pos -= next.run + next.len
+        }
+        while from <= to {
+            let v = w[from]
+            from += 1
+            // literals at the end belong to no sequence yet: their places are searched again
+            if v.len == 0 { i = anchor; continue }
+            let lits = b[anchor..anchor + v.run]
+            q.push(lits, v.off, v.len)
+            x.stats.learn(lits, v.off, v.len)
+            anchor += v.run + v.len
+            i = anchor
+        }
+        x.stats.set_bases()
+    }
+    anchor
+}

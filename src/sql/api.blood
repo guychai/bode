@@ -1,0 +1,212 @@
+/// What the program around the engine calls: opening, functions, statements that have to be compiled again, copies of
+/// whole databases. The rest of its interface is Conn.prepare, step, reset and finalize.
+namespace bode.sql
+
+/// Opens the main database of a connection by its name, which may be a URI.
+pub fn Conn.open_name(name: str, readonly: bool) -> Conn needs { Sys } fails { SqlErr } {
+    let o = read_name(name, true, readonly, !readonly)?
+    let c = Conn { readonly }
+    let i = c.add_bt(open_named(o)?)
+    c.dbs.push(Db.make("main", i))
+    let t = c.add_bt(Bt.temporary())
+    c.dbs.push(Db.make("temp", t))
+    c
+}
+/// The file of a database; empty if it has none.
+pub fn Conn.file_of(c: Conn, d: u64) -> str { let i = c.dbs[d].bt; if c.bts[i].memory { "" } else { c.bts[i].path.clone() } }
+
+/// Makes a function of the host known; one with the same name and number of arguments is replaced.
+pub fn Conn.add_function(mut c: Conn, name: str, narg: i32, kind: u8, flags: u32, id: u32) fails { SqlErr } {
+    let low = lower_name(name)
+    if name.len() > 255 || narg > 1000 { fail plain_err(21) }
+    for i in 0..c.funcs.len() {
+        if c.funcs[i].name != low || c.funcs[i].narg != narg { continue }
+        if c.active > 0 { fail SqlErr { code: BUSY, msg: "unable to delete/modify user-function due to active statements" } }
+        c.funcs[i] = HostFn { name: low, narg, kind, flags, id }
+        c.expired += 1
+        return
+    }
+    c.funcs.push(HostFn { name: low, narg, kind, flags, id })
+    c.expired += 1
+}
+pub fn Conn.add_module(mut c: Conn, m: HostModule) {
+    let n = c.modules.len()
+    for i in 0..n { if eq_name(c.modules[i].name, m.name) { c.modules[i].name = "" } }
+    // the table that the old one was by its own name goes too
+    for i in 0..c.dbs[0].tabs.len() {
+        if c.dbs[0].tabs[i].epo && eq_name(c.dbs[0].tabs[i].name, m.name) {
+            let k = c.dbs[0].tabs[i].vtab.to_u64()
+            if k > 0 { c.vtabs[k - 1].live = false }
+            c.dbs[0].tabs[i].epo = false
+            c.dbs[0].tabs[i].name = ""
+        }
+    }
+    c.modules.push(m.clone())
+    c.gen += 1
+}
+pub fn Conn.set_authorizer(mut c: Conn, on: bool) { c.expired += 1; c.auth_on = on }
+/// Sets a limit to at most what it was at first.
+pub fn Conn.set_limit(mut c: Conn, k: u64, v: i64) { let most = Conn {}.limits[k]; c.limits[k] = if v > most { most } else { v } }
+
+/// The host could not answer: the statement fails when it goes on.
+pub fn Conn.refuse(mut c: Conn, s: u64, move e: SqlErr) { c.stmts[s].refused = .Some(move e) }
+
+/// Compiles a statement again after the schema has changed. As prepare() it may ask for more answers.
+pub fn Conn.recompile(mut c: Conn, s: u64, answers: Vec<i32>) needs { Sys } fails { SqlErr } {
+    let sql = c.stmts[s].sql.clone()
+    let (p, _) = c.compile(sql, answers)?
+    let .Some(prog) = move p else { return }
+    c.stmts[s].prog = move prog
+    c.stmts[s].born = c.expired
+    c.stmts[s].stat[4] += 1
+    while c.stmts[s].vars.len() < c.stmts[s].prog.vars.len() { c.stmts[s].vars.push(.Null) }
+}
+
+/// Where the statement that begins at `from` ends at the latest: after its semicolon, or at the end of the
+/// text. Only triggers have semicolons inside; for them it is the end of the text.
+pub fn statement_end(z: [u8], from: u64) -> u64 {
+    let at = from
+    let n: u32 = 0
+    let create = false
+    while at < z.len() {
+        let t = next_token(z, at)
+        let e = t.e.to_u64()
+        if e <= at || t.k == T_BAD { break }
+        if t.k == T_SEMI && n > 0 { return e }
+        if t.k != T_SEMI {
+            n += 1
+            if t.k == T_ID && t.kw == K_CREATE { create = true }
+            if create && n < 8 && t.k == T_ID && t.kw == K_TRIGGER { break }
+        }
+        at = e
+    }
+    z.len()
+}
+
+/// The text of a statement with the values of its parameters; none if it would be too long.
+pub fn Conn.expanded(c: Conn, s: u64) -> Option<str> {
+    let z: [u8] = c.stmts[s].sql
+    let names = c.stmts[s].prog.vars.clone()
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    let last: i64 = 0
+    while at < z.len() {
+        let t = next_token(z, at)
+        let e = t.e.to_u64()
+        if e <= at { break }
+        // a comment may be the end
+        if t.s.to_u64() >= z.len() { for i in at..z.len() { out.push(z[i]) }; break }
+        let c0 = z[t.s.to_u64()]
+        let is_var = t.k == T_VAR
+        for i in at..t.s.to_u64() { out.push(z[i]) }
+        if !is_var { for i in t.s.to_u64()..e { out.push(z[i]) } }
+        else {
+            let k: i64 = last + 1
+            if c0 == '?' && e > t.s.to_u64() + 1 { k = read_integer(z[t.s.to_u64() + 1..e]) }
+            else if c0 != '?' { let n = lossy(z[t.s.to_u64()..e]); for i in 0..names.len() { if names[i] == n { k = i.to_i64() + 1; break } } }
+            if k > last { last = k }
+            let v: Val = if k > 0 && k.to_u64() <= c.stmts[s].vars.len() { c.stmts[s].vars[k.to_u64() - 1].clone() } else { .Null }
+            match v {
+                .Null => out.push_str("NULL"),
+                .Int(i) => out.push_str("$i"),
+                .Real(f) => { let g: Vec<Val> = [.Null, .Real(f)]; format_sql(mut out, "%!.15g", g.view_of(), 1000000000) ?? () },
+                .Text(b) | .Json(b) => { out.push('\''); for x in b { if x == 0 { break }; if x == '\'' { out.push(x) }; out.push(x) }; out.push('\'') },
+                .Blob(b) => { if b.len() == 0 { out.push_str("zeroblob(0)") } else { out.push_str("x'"); for x in b { let d: [u8] = "0123456789abcdef"; out.push(d[(x >> 4).to_u64()]); out.push(d[(x & 15).to_u64()]) }; out.push('\'') } },
+            }
+        }
+        at = e
+        if out.len().to_i64() > c.limits[LIM_LENGTH] { return .None }
+    }
+    .Some(lossy(out.view_of()))
+}
+
+// ---------------------------------------------------------------- copies of whole databases
+
+/// The pages of a database as its file would have them.
+pub fn Conn.image(mut c: Conn, d: u64) -> Vec<u8> needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let was = c.bts[i].reading
+    c.begin(d, false, false)?
+    if c.bts[i].n_pages == 0 {
+        // nothing was written yet: an empty database has a header
+        c.begin(d, true, false)?
+        if c.autocommit { c.commit_all()?; c.committed() }
+        c.begin(d, false, false)?
+    }
+    let out: Vec<u8> = Vec.with_capacity(c.bts[i].n_pages.to_u64() * c.bts[i].page_size)
+    for no in 1..c.bts[i].n_pages + 1 {
+        if no == c.bts[i].lock_page() { for _ in 0..c.bts[i].page_size { out.push(0) }; continue }
+        let j = c.bts[i].page(no)?
+        out.push_bytes(c.bts[i].pages[j].data.view_of())
+    }
+    // in memory nobody keeps these numbers
+    if out.len() >= 100 && c.bts[i].memory {
+        out.put_u32_be(28, c.bts[i].n_pages)
+        let stamp = be32(out, 24)
+        out.put_u32_be(92, stamp)
+        out.put_u32_be(96, 3054001)
+    }
+    if !was { c.settle() }
+    out
+}
+/// A database in memory with these pages. What is wrong with them shows when it is used.
+pub fn Bt.of_image(b: [u8]) -> Bt {
+    let t = Bt.temporary()
+    if b.len() < 100 || !b.starts_with("SQLite format 3") || b[15] != 0 { t.unusable = NOTADB; return t }
+    let head = b[0..100].to_vec()
+    if !t.read_sizes(head) { t.unusable = NOTADB; return t }
+    // there is no log without a file
+    if b[18] == 2 || b[19] == 2 { t.unusable = CANTOPEN; return t }
+    let n = (b.len() / t.page_size).to_u32()
+    let named = be32(head, 28)
+    if named > 0 && be32(head, 24) == be32(head, 92) { if named > n { t.unusable = CORRUPT; return t }; n = named }
+    t.auto_vacuum = if be32(head, 52) == 0 { 0 } else if be32(head, 64) == 0 { 1 } else { 2 }
+    for no in 1..n + 1 {
+        let i = t.place(no)
+        let at = (no.to_u64() - 1) * t.page_size
+        t.pages[i].data = b[at..at + t.page_size].to_vec()
+    }
+    t.n_pages = n
+    t.n_before = n
+    t.version = 1
+    t
+}
+/// Puts a database in memory in the place of another one.
+pub fn Conn.put_image(mut c: Conn, d: u64, b: [u8]) needs { Sys } fails { SqlErr } {
+    for k in 0..c.dbs.len() { c.load(k)? }
+    let i = c.dbs[d].bt
+    if c.bts[i].writing || c.active > 0 { fail SqlErr { code: BUSY, msg: "database is locked" } }
+    c.bts[i].end_read()
+    c.bts[i].close()
+    c.bts[i] = Bt.of_image(b)
+    c.dbs[d].loaded = false
+    c.dbs[d].tabs = []
+    c.dbs[d].names = Map.new()
+    c.dbs[d].trigs = []
+    c.gen += 1
+}
+/// Writes the pages of another database over this one, in one transaction.
+pub fn Conn.overwrite(mut c: Conn, d: u64, b: [u8]) needs { Sys } fails { SqlErr } {
+    let i = c.dbs[d].bt
+    let n = Bt.of_image_raw(b)?
+    c.begin(d, true, true)?
+    if c.bts[i].has_wal && c.bts[i].page_size != n.page_size { c.bts[i].rollback(); c.settle(); fail plain_err(READONLY) }
+    let r = try c.bts[i].replace_all(mut n)
+    if move r is .Err(e) { c.bts[i].rollback(); c.settle(); fail e }
+    c.dbs[d].loaded = false
+    c.gen += 1
+    c.settle()
+}
+/// The same for a copy that goes into a file: one of a database with a log is as good as any other.
+fn Bt.of_image_raw(b: [u8]) -> Bt fails { SqlErr } {
+    let t = b.to_vec()
+    if t.len() >= 100 { t[18] = 1; t[19] = 1 }
+    let r = Bt.of_image(t.view_of())
+    if r.unusable != 0 { fail plain_err(r.unusable) }
+    r.reading = true
+    r.writing = true
+    r
+}
+
+/// Roughly the memory of a compiled statement.
+pub fn Vdbe.weight(v: Vdbe) -> i64 { (v.prog.ops.len() * 32 + (v.prog.n_mem.to_u64() + v.prog.vars.len()) * 56 + v.sql.len() + 600).to_i64() }

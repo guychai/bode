@@ -1,0 +1,124 @@
+/// From the text of a statement to a program that can run.
+namespace bode.sql
+
+/// What preparing a statement gives: the number of the statement (none for empty text) and where the text goes on.
+pub struct Prepared { stmt: i64 = -1, tail: u64 = 0 }
+
+/// Compiles the first statement of `sql`. Errors NEED_AUTH and NEED_CONNECT ask the host for something; it
+/// calls again with one more answer.
+pub fn Conn.prepare(mut c: Conn, sql: str, answers: Vec<i32>) -> Prepared needs { Sys } fails { SqlErr } {
+    if sql.len().to_i64() > c.limits[LIM_SQL] { fail plain_err(TOOBIG) }
+    let (p, tail) = c.compile(sql, answers)?
+    let .Some(prog) = move p else { return Prepared { tail } }
+    let v = Vdbe { prog: move prog, live: true, born: c.expired }
+    let b: [u8] = sql
+    v.sql = lossy(b[0..std.num.min(tail, b.len())])
+    for _ in v.prog.vars { v.vars.push(.Null) }
+    v.rows = []
+    let i = c.free_stmts.pop() ?? c.stmts.len()
+    if i == c.stmts.len() { c.stmts.push(move v) } else { c.stmts[i] = move v }
+    Prepared { stmt: i.to_i64(), tail }
+}
+fn Conn.compile(mut c: Conn, sql: str, answers: Vec<i32>) -> (Option<Prog>, u64) needs { Sys } fails { SqlErr } {
+    let p = Parser.on(sql, Ast {})?
+    p.max_depth = c.limits[LIM_DEPTH].to_u32()
+    p.max_vars = c.limits[LIM_VARS]
+    p.max_columns = c.limits[LIM_COLUMN].to_u64()
+    p.max_compound = c.limits[LIM_COMPOUND].to_u64()
+    let st = p.statement()?
+    let tail = p.tail()
+    if st is .Empty { return (.None, tail) }
+    let g = Gen { c: std.mem.replace(mut c, Conn {}), sql: sql.clone() }
+    g.answers = answers.clone()
+    g.p.explain = p.explain
+    g.p.vars = p.vars.clone()
+    g.a = move p.a
+    let r = try g.program(st)
+    c = move g.c
+    match move r { .Err(e) => fail e, .Ok(_) => () }
+    g.p.gen = c.gen
+    (.Some(move g.p), tail)
+}
+
+/// A statement as a whole.
+fn Gen.program(mut g: Gen, st: Stmt) needs { Sys } fails { SqlErr } {
+    g.op(.Init, 0, 0, 0)
+    if g.simple_statement(st)? { g.finish()?; return }
+    g.load_all()?
+    match st {
+        .Select(s) => {
+            g.p.is_select = true
+            // ignored: a statement without columns and rows
+            if g.auth(AUTH_SELECT, .None, .None, .None)? == 2 { g.finish()?; return }
+            g.a.sels[s.to_u64()].allowed = true
+            g.resolve_select(s)?
+            g.result_columns(s)
+            let d = Dest { kind: .Output }
+            g.select(s, mut d)?
+        },
+        .Insert(s) => g.insert(s)?,
+        .Update(s) => g.update(s, .None)?,
+        .Delete(s) => g.delete(s)?,
+        _ => g.other_statement(st)?,
+    }
+    g.finish()?
+}
+/// The end of the program and its beginning, which runs first: transactions and constants.
+fn Gen.finish(mut g: Gen) needs { Sys } fails { SqlErr } {
+    g.autoinc_end()?
+    g.op(.Halt, 0, 0, 0)
+    if g.code.len().to_i64() > g.c.limits[LIM_OPS] { fail SqlErr { code: 7, msg: "out of memory" } }
+    g.jump_here(0)
+    for d in 0..g.c.dbs.len() {
+        let bit = 1u64 << d
+        if ((g.read_dbs | g.write_dbs) & bit) == 0 { continue }
+        let w = (g.write_dbs & bit) != 0
+        let cookie = g.c.dbs[d].cookie.cast_signed()
+        g.op(.Transaction, d.to_i32(), if w { 1 } else { 0 }, cookie)
+        g.p5(1)
+        if w { g.p.readonly = false }
+    }
+    for a in g.autoinc.clone() { g.autoinc_begin(a)? }
+    g.hoist = false
+    let i: u64 = 0
+    while i < g.consts.len() { let e = g.consts[i].e; let r = g.consts[i].reg; g.expr(e, r)?; i += 1 }
+    g.goto(1)
+    link(mut g.code, g.labels)
+    g.p.journal = g.multi_write
+    g.p.enc = g.c.default_enc
+    for i in 0..g.p.keys.len() { g.p.keys[i].enc = g.p.enc }
+    g.p.ops = std.mem.replace(mut g.code, [])
+    g.p.n_mem = g.n_mem
+    g.p.n_cur = g.n_cur
+    g.p.n_once = g.n_once
+    if g.p.explain != 0 { g.explained() }
+}
+
+/// Names, types and origins of the columns of the result.
+fn Gen.result_columns(mut g: Gen, s: u32) {
+    let first = g.chain(s)[0]
+    let l = g.a.sels[first.to_u64()].cols
+    let out: Vec<ColInfo> = []
+    for i in 0..g.a.len(l) {
+        let it = g.a.item(l, i)
+        let c = ColInfo { name: g.item_name(it, i, false) }
+        c.decl = g.decl_type(s, i)
+        let e = it.e
+        if g.a.op(e) == .Col { g.origin_of(e, mut c) } else if g.a.op(e) == .Select { let q = g.a.item(g.a.sels[g.chain(g.a.e(e).sel)[0].to_u64()].cols, 0).e; if g.a.op(q) == .Col { g.origin_of(q, mut c) } }
+        out.push(move c)
+    }
+    g.p.out = move out
+}
+/// Follows a column through subqueries to the table it is stored in.
+fn Gen.origin_of(g: Gen, e: u32, mut c: ColInfo) {
+    let x = g.a.e(e)
+    if !x.of.some() { return }
+    if x.of.db != DB_EPHEMERAL {
+        c.db = .Some(g.db_name(x.of.db))
+        c.table = .Some(g.c.dbs[x.of.db.to_u64()].tabs[x.of.no.to_u64()].name.clone())
+        c.origin = .Some(g.col_name(x.of, x.col))
+        return
+    }
+    if x.col < 0 { return }
+    for s in g.a.srcs { for it in s.items { if it.cur == x.tab && it.sel != 0 { let q = g.a.item(g.a.sels[g.chain(it.sel)[0].to_u64()].cols, x.col.to_u64()).e; if g.a.op(q) == .Col { g.origin_of(q, mut c) }; return } } }
+}

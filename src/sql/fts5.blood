@@ -1,0 +1,689 @@
+/// Full-text search, version 5: the options of a table, its tables beside it, what is written to it and its
+/// commands, after SQLite's fts5_config.c, fts5_storage.c and fts5_main.c.
+namespace bode.sql
+
+const F5_FULL: u8 = 0
+const F5_NONE: u8 = 1
+const F5_COLUMN: u8 = 2
+/// Where the text is: in a table beside this one, nowhere, in a table of the user, or beside only for UNINDEXED columns.
+const C_OWN: u8 = 0
+const C_NOT: u8 = 1
+const C_USER: u8 = 2
+const C_REST: u8 = 3
+
+pub struct F5 {
+    db: str = ""
+    name: str = ""
+    cols: Vec<str> = []
+    unindexed: Vec<bool> = []
+    prefix: Vec<u64> = []
+    tok: Tokenizer = Tokenizer {}
+    tok_args: Option<Vec<str>> = .None
+    content: u8 = 0
+    c_name: str = ""
+    c_rowid: str = ""
+    columnsize: bool = true
+    detail: u8 = 0
+    contentless_delete: bool = false
+    contentless_unindexed: bool = false
+    locale: bool = false
+    tokendata: bool = false
+    /// The names of its tables, for SQL.
+    t_data: str = ""
+    t_idx: str = ""
+    t_docsize: str = ""
+    t_content: str = ""
+    t_config: str = ""
+    /// What _config has; it is read again when the cookie of the structure is another one.
+    cookie: u32 = 0
+    pgsz: i64 = 4050
+    automerge: i64 = 4
+    usermerge: i64 = 4
+    crisis: i64 = 16
+    deletemerge: i64 = 10
+    hashsize: i64 = 1048576
+    secure: bool = false
+    rank: str = "bm25"
+    rank_args: str = ""
+    version: i64 = 0
+    /// What has not been written to the index yet.
+    pend: Vec<FPend> = []
+    pend_at: Map<Vec<u8>, u32> = Map.new()
+    pend_size: i64 = 0
+    pend_rows: i64 = 0
+    pend_del: bool = false
+    write_row: i64 = std.i64.MIN
+    write_del: bool = false
+    key: Vec<u8> = []
+    /// Rows, and tokens of each column.
+    totals: Option<(i64, Vec<i64>)> = .None
+    dirty: bool = false
+    /// Rows that contentless_delete=1 has deleted since the index was written.
+    buried: i64 = 0
+}
+const LOCALE_SIZE: u64 = 16
+
+// ---------------------------------------------------------------- options
+
+fn skip_bare(z: [u8], i: u64) -> Option<u64> { let k = i; while k < z.len() && is_bare(z[k]) { k += 1 }; if k == i { .None } else { .Some(k) } }
+/// Behind a string in quotes; none if it does not end.
+fn skip_quoted(z: [u8], i: u64) -> Option<u64> {
+    let q = if z[i] == '[' { ']' } else { z[i] }
+    let k = i + 1
+    while k < z.len() { if z[k] == q { k += 1; if q == ']' || k >= z.len() || z[k] != q { return .Some(k) } }; k += 1 }
+    .None
+}
+fn skip_space(z: [u8], i: u64) -> u64 { let k = i; while k < z.len() && z[k] == ' ' { k += 1 }; k }
+fn gobble(z: [u8], i: u64) -> Option<(str, u64, bool)> {
+    if i >= z.len() { return .None }
+    let quoted = z[i] == '[' || z[i] == '\'' || z[i] == '"' || z[i] == '`'
+    let e: Option<u64> = if quoted { .Some(skip_quoted(z, i) ?? z.len()) } else { skip_bare(z, i) }
+    let .Some(k) = e else { return .None }
+    .Some((if quoted { dequote(lossy(z[i..k])) } else { lossy(z[i..k]) }, k, quoted))
+}
+fn F5.option(mut f: F5, cmd: str, arg: str) fails { SqlErr } {
+    let c = lower_name(cmd)
+    let is = "prefix,tokenize,content,contentless_delete,contentless_unindexed,content_rowid,columnsize,locale,detail,tokendata"
+    let what: str = ""
+    for w in is.split(",") { if what == "" && w.starts_with(c) { what = w.clone() } }
+    let bit = arg == "1"
+    let is_bit = arg == "0" || arg == "1"
+    match what {
+        "prefix" => {
+            let b: [u8] = arg
+            let i: u64 = 0
+            let any = false
+            loop {
+                i = skip_space(b, i)
+                if any && i < b.len() && b[i] == ',' { i = skip_space(b, i + 1) } else if i >= b.len() { break }
+                if i >= b.len() || !is_digit(b[i]) { fail logic_err("malformed prefix=... directive") }
+                if f.prefix.len() == 31 { fail logic_err("too many prefix indexes (max 31)") }
+                let n: u64 = 0
+                while i < b.len() && is_digit(b[i]) && n < 1000 { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+                if n == 0 || n >= 1000 { fail logic_err("prefix length out of range (max 999)") }
+                f.prefix.push(n)
+                any = true
+            }
+        },
+        "tokenize" => {
+            if f.tok_args is .Some(_) { fail logic_err("multiple tokenize=... directives") }
+            f.tok_args = .Some(tokenizer_words(arg) ?? fail logic_err("parse error in tokenize directive"))
+        },
+        "content" => {
+            if f.content != C_OWN { fail logic_err("multiple content=... directives") }
+            if arg == "" { f.content = C_NOT } else { f.content = C_USER; f.c_name = arg.clone() }
+        },
+        "contentless_delete" => { if !is_bit { fail logic_err("malformed contentless_delete=... directive") }; f.contentless_delete = bit },
+        "contentless_unindexed" => { if !is_bit { fail logic_err("malformed contentless_unindexed=... directive") }; f.contentless_unindexed = bit },
+        "content_rowid" => { if f.c_rowid != "" { fail logic_err("multiple content_rowid=... directives") }; f.c_rowid = arg.clone() },
+        "columnsize" => { if !is_bit { fail logic_err("malformed columnsize=... directive") }; f.columnsize = bit },
+        "locale" => { if !is_bit { fail logic_err("malformed locale=... directive") }; f.locale = bit },
+        "tokendata" => { if !is_bit { fail logic_err("malformed tokendata=... directive") }; f.tokendata = bit },
+        "detail" => {
+            let a = lower_name(arg)
+            if a == "" { fail logic_err("malformed detail=... directive") }
+            if "none".starts_with(a) { f.detail = F5_NONE } else if "full".starts_with(a) { f.detail = F5_FULL } else if "columns".starts_with(a) { f.detail = F5_COLUMN } else { fail logic_err("malformed detail=... directive") }
+        },
+        _ => fail logic_err("unrecognized option: \"$cmd\""),
+    }
+}
+fn tokenizer_words(arg: str) -> Option<Vec<str>> {
+    let l: Vec<str> = []
+    let b: [u8] = arg
+    let i = skip_space(b, 0)
+    while i < b.len() {
+        let e = if b[i] == '\'' { skip_quoted(b, i) } else { skip_bare(b, i) }
+        let .Some(k) = e else { return .None }
+        l.push(dequote(lossy(b[i..k])))
+        i = skip_space(b, k)
+    }
+    .Some(move l)
+}
+/// Reads CREATE VIRTUAL TABLE's arguments; makes the tables beside it if it is new. The answer is its declaration.
+fn Conn.f5_make(mut c: Conn, mut v: Vtab, create: bool) -> str needs { Sys } fails { SqlErr } {
+    let f = F5 { name: v.name.clone() }
+    if eq_name(f.name, "rank") { fail logic_err("reserved fts5 table name: ${f.name}") }
+    for a in v.args {
+        let z: [u8] = a
+        if z.len() == 0 { continue }
+        let bad = logic_err("parse error in \"$a\"")
+        let .Some((one, i0, quoted)) = gobble(z, 0) else { fail bad }
+        let i = skip_space(z, i0)
+        let opt = i < z.len() && z[i] == '='
+        if opt { if quoted { fail bad }; i = skip_space(z, i + 1) }
+        let two: str = ""
+        if i < z.len() { let .Some((w, k, _)) = gobble(z, i) else { fail bad }; if k < z.len() { fail bad }; two = w }
+        if opt { f.option(one, two)?; continue }
+        if eq_name(one, "rank") || eq_name(one, "rowid") { fail logic_err("reserved fts5 column name: $one") }
+        if two != "" && !eq_name(two, "unindexed") { fail logic_err("unrecognized column option: $two") }
+        f.cols.push(one)
+        f.unindexed.push(two != "")
+    }
+    if f.contentless_delete && f.content != C_NOT { fail logic_err("contentless_delete=1 requires a contentless table") }
+    if f.contentless_delete && !f.columnsize { fail logic_err("contentless_delete=1 is incompatible with columnsize=0") }
+    if f.contentless_unindexed && f.content != C_NOT { fail logic_err("contentless_unindexed=1 requires a contentless table") }
+    if f.contentless_unindexed && f.unindexed.contains(true) { f.content = C_REST }
+    if f.c_rowid == "" { f.c_rowid = "rowid" }
+    let known = false
+    let args = f.tok_args.clone() ?? []
+    let t = fts5_tokenizer(args, mut known)
+    if !known { fail logic_err("no such tokenizer: ${args[0]}") }
+    f.tok = t ?? fail logic_err("error in tokenizer constructor")
+    f.db = c.dbs[v.db.to_u64()].name.clone()
+    f.rename(f.name.clone())
+    let names: Vec<str> = []
+    for i in 0..f.cols.len() {
+        for j in 0..i { if eq_name(f.cols[i], f.cols[j]) { fail logic_err("vtable constructor failed: ${v.name}") } }
+        if eq_name(f.cols[i], v.name) { fail logic_err("vtable constructor failed: ${v.name}") }
+        names.push(wide_quote(f.cols[i]))
+    }
+    if names.len() == 0 { fail logic_err("vtable constructor failed: ${v.name}") }
+    names.push("${wide_quote(v.name)} HIDDEN")
+    names.push("rank HIDDEN")
+    if create {
+        let own = "${wide_quote(f.db)}."
+        let _ = c.sql("CREATE TABLE $own${narrow_quote("${f.name}_data")}(id INTEGER PRIMARY KEY, block BLOB)", [])?
+        let _ = c.sql("CREATE TABLE $own${narrow_quote("${f.name}_idx")}(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID", [])?
+        if f.content == C_OWN || f.content == C_REST {
+            let l: Vec<str> = ["id INTEGER PRIMARY KEY"]
+            for i in 0..f.cols.len() { if f.content == C_OWN || f.unindexed[i] { l.push("c$i") } }
+            if f.locale { for i in 0..f.cols.len() { if !f.unindexed[i] { l.push("l$i") } } }
+            let _ = c.sql("CREATE TABLE $own${narrow_quote("${f.name}_content")}(${join_strs(l, ", ")})", [])?
+        }
+        if f.columnsize { let _ = c.sql("CREATE TABLE $own${narrow_quote("${f.name}_docsize")}(id INTEGER PRIMARY KEY, sz BLOB${if f.contentless_delete { ", origin INTEGER" } else { "" }})", [])? }
+        let _ = c.sql("CREATE TABLE $own${narrow_quote("${f.name}_config")}(k PRIMARY KEY, v) WITHOUT ROWID", [])?
+        c.f5_reset(mut f)?
+        c.f5_set(mut f, "version", .Int(4), false)?
+        f.version = 4
+    } else { c.f5_load(mut f)? }
+    v.kind = .Fts5(f)
+    "CREATE TABLE x(${join_strs(names, ", ")})"
+}
+fn narrow_quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+fn F5.rename(mut f: F5, to: str) {
+    f.name = to.clone()
+    f.t_data = full_name(f.db, "${to}_data")
+    f.t_idx = full_name(f.db, "${to}_idx")
+    f.t_docsize = full_name(f.db, "${to}_docsize")
+    f.t_config = full_name(f.db, "${to}_config")
+    f.t_content = if f.content == C_USER { full_name(f.db, f.c_name) } else { full_name(f.db, "${to}_content") }
+}
+
+// ---------------------------------------------------------------- the settings in _config
+
+/// Sets a value; false if it is none that the setting can have.
+fn F5.setting(mut f: F5, k: str, v: Val) -> bool {
+    let w = v.clone()
+    apply_affinity(mut w, AFF_NUMERIC)
+    let n: Option<i64> = if w is .Int(i) { .Some(i) } else { .None }
+    let x = n ?? -99999
+    match lower_name(k) {
+        "pgsz" => { if x < 32 || x > 65536 { return false }; f.pgsz = x },
+        "hashsize" => { if x <= 0 { return false }; f.hashsize = x },
+        "automerge" => { if x < 0 || x > 64 { return false }; f.automerge = if x == 1 { 4 } else { x } },
+        "usermerge" => { if x < 2 || x > 16 { return false }; f.usermerge = x },
+        "crisismerge" => { if x < 0 { return false }; f.crisis = if x <= 1 { 16 } else if x >= 2000 { 1999 } else { x } },
+        "deletemerge" => { if n is .None { return false }; f.deletemerge = if x < 0 { 10 } else if x > 100 { 0 } else { x } },
+        "rank" => { let r = parse_rank(v.to_text()); if r is .Some((name, args)) { f.rank = name.clone(); f.rank_args = args.clone() } else { return false } },
+        "secure-delete" => { if x < 0 { return false }; f.secure = x != 0 },
+        "insttoken" => { if x < 0 { return false } },
+        _ => return false,
+    }
+    true
+}
+/// name(arguments), of which each is a literal.
+fn parse_rank(s: str) -> Option<(str, str)> {
+    let z: [u8] = s
+    let from = skip_space(z, 0)
+    let .Some(k) = skip_bare(z, from) else { return .None }
+    let i = skip_space(z, k)
+    if i >= z.len() || z[i] != '(' { return .None }
+    i = skip_space(z, i + 1)
+    let start = i
+    if i < z.len() && z[i] == ')' { return .Some((lossy(z[from..k]), "")) }
+    loop {
+        i = skip_space(z, i)
+        let .Some(e) = skip_literal(z, i) else { return .None }
+        i = skip_space(z, e)
+        if i >= z.len() { return .None }
+        if z[i] == ')' { break }
+        if z[i] != ',' { return .None }
+        i += 1
+    }
+    .Some((lossy(z[from..k]), lossy(z[start..i])))
+}
+fn skip_literal(z: [u8], i: u64) -> Option<u64> {
+    if i >= z.len() { return .None }
+    if z[i] == 'n' || z[i] == 'N' { return if i + 4 <= z.len() && eq_name(lossy(z[i..i + 4]), "null") { .Some(i + 4) } else { .None } }
+    if z[i] == 'x' || z[i] == 'X' {
+        if i + 1 >= z.len() || z[i + 1] != '\'' { return .None }
+        let k = i + 2
+        while k < z.len() && is_hex(z[k]) { k += 1 }
+        return if k < z.len() && z[k] == '\'' && (k - i) % 2 == 0 { .Some(k + 1) } else { .None }
+    }
+    if z[i] == '\'' { return skip_quoted(z, i) }
+    let k = i
+    if z[k] == '-' || z[k] == '+' { k += 1 }
+    let from = k
+    while k < z.len() && is_digit(z[k]) { k += 1 }
+    if k == from { return .None }
+    if k + 1 < z.len() && z[k] == '.' && is_digit(z[k + 1]) { k += 2; while k < z.len() && is_digit(z[k]) { k += 1 } }
+    .Some(k)
+}
+/// Notes a setting in the table. Other connections see by the cookie that something has changed.
+fn Conn.f5_set(mut c: Conn, mut f: F5, k: str, v: Val, counted: bool) needs { Sys } fails { SqlErr } {
+    let _ = c.sql("REPLACE INTO ${f.t_config} VALUES(?1,?2)", [text_val(k), v.clone()])?
+    if counted {
+        f.cookie = f.cookie.wrapping_add(1)
+        let s = c.f5_read_structure(f)?
+        s.cookie = f.cookie
+        c.f5_put_structure(f, s)?
+    }
+}
+fn Conn.f5_load(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
+    let l = c.sql("SELECT k, v FROM ${f.t_config}", [])?
+    f.pgsz = 4050
+    f.automerge = 4
+    f.usermerge = 4
+    f.crisis = 16
+    f.deletemerge = 10
+    f.hashsize = 1048576
+    f.secure = false
+    f.rank = "bm25"
+    f.rank_args = ""
+    f.version = 0
+    for r in l { if r[0].to_text() == "version" { f.version = r[1].to_int() } else { let _ = f.setting(r[0].to_text(), r[1]) } }
+    if f.version != 4 && f.version != 5 { fail logic_err("invalid fts5 file format (found ${f.version}, expected 4 or 5) - run 'rebuild'") }
+    let b = c.sql("SELECT block FROM ${f.t_data} WHERE id = ?1", [.Int(F5_STRUCTURE)])?
+    if b.len() > 0 { let x = b[0][0].bytes(); if x.len() >= 4 { f.cookie = be32(x, 0) } }
+}
+/// Before anything is read: settings that another connection has made.
+fn Conn.f5_fresh(mut c: Conn, mut f: F5) -> FStruct needs { Sys } fails { SqlErr } {
+    let s = c.f5_read_structure(f)?
+    if s.cookie != f.cookie || f.version == 0 { c.f5_load(mut f)? }
+    s
+}
+
+// ---------------------------------------------------------------- pending changes of all tables
+
+/// Writes what full-text tables have not written yet, before a commit or a savepoint.
+fn Conn.flush_fts(mut c: Conn) needs { Sys } fails { SqlErr } { c.flush_fts_of(false)? }
+fn Conn.flush_fts_of(mut c: Conn, ends: bool) needs { Sys } fails { SqlErr } {
+    if !c.fts_dirty || c.nested > 0 { return }
+    for k in 0..c.vtabs.len() {
+        if !c.vtabs[k].live { continue }
+        let dirty = if c.vtabs[k].kind is .Fts5(f) { f.dirty || f.pend.len() > 0 } else if c.vtabs[k].kind is .Fts3(f) { f.leaves > 0 || f.pend[0].l.len() > 0 } else { false }
+        if !dirty { continue }
+        let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+        let r: Result<(), SqlErr> = .Ok(())
+        let next: Vk = match move kind { .Fts5(f) => { let g = move f; r = try c.f5_flush(mut g); .Fts5(g) }, .Fts3(f) => { let g = move f; r = if ends { try c.f3_sync(mut g) } else { try c.f3_flush(mut g) }; .Fts3(g) }, x => x }
+        c.vtabs[k].kind = move next
+        r?
+    }
+    c.fts_dirty = false
+}
+/// Forgets it, when what it belongs to is taken back.
+fn Conn.forget_fts(mut c: Conn) {
+    if !c.fts_used { return }
+    for k in 0..c.vtabs.len() {
+        let kind = std.mem.replace(mut c.vtabs[k].kind, .None)
+        let next: Vk = match move kind { .Fts5(f) => { let g = move f; g.forget(); g.version = 0; .Fts5(g) }, .Fts3(f) => { let g = move f; g.forget(); g.leaves = 0; .Fts3(g) }, x => x }
+        c.vtabs[k].kind = move next
+    }
+    c.fts_dirty = false
+}
+
+// ---------------------------------------------------------------- writing rows
+
+fn Conn.f5_totals(mut c: Conn, f: F5) -> (i64, Vec<i64>) needs { Sys } fails { SqlErr } {
+    if f.totals is .Some((n, l)) { return (n, l.clone()) }
+    let b = c.f5_block(f, F5_AVERAGES)?
+    let l: Vec<i64> = Vec.filled(f.cols.len(), 0)
+    if b.len() == 0 { return (0, l) }
+    let (n, i) = varint(b.view_of(), 0)
+    for k in 0..l.len() { if i >= b.len() { break }; let (v, j) = varint(b.view_of(), i); l[k] = v.cast_signed(); i = j }
+    (n.cast_signed(), l)
+}
+/// A row is going to be written or deleted. Rows of a segment have to come in their order.
+fn Conn.f5_begin(mut c: Conn, mut f: F5, row: i64, del: bool) needs { Sys } fails { SqlErr } {
+    c.fts_dirty = true
+    c.fts_used = true
+    if row < f.write_row || (row == f.write_row && !f.write_del) || f.pend_size > f.hashsize {
+        let t = f.totals.clone()
+        let d = f.dirty
+        f.dirty = false
+        c.f5_flush(mut f)?
+        f.totals = t
+        f.dirty = d
+    }
+    if f.totals is .None { let t = c.f5_totals(f)?; f.totals = .Some(t) }
+    f.write_row = row
+    f.write_del = del
+    if !del { f.pend_rows += 1 } else { f.pend_del = true }
+    f.dirty = true
+}
+/// Notes the tokens of a text: at places of a column, or as deleted. The answer is how many there are.
+fn F5.write_text(mut f: F5, z: [u8], col: i64, del: bool) -> i64 {
+    let t = f.tok.run(z)
+    for i in 0..t.len() {
+        let w = t.get(i)
+        if w.len() > 32768 { w = w[0..32768] }
+        f.note('0', w, if del { -1 } else { col }, i.to_i64())
+        for k in 0..f.prefix.len() {
+            let n = chars_len(w, f.prefix[k])
+            if n > 0 { f.note('1' + k.to_u8(), w[0..n], if del { -1 } else { col }, i.to_i64()) }
+        }
+    }
+    t.len().to_i64()
+}
+/// Bytes of the first characters, or 0 if there are not as many.
+fn chars_len(z: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    for _ in 0..n {
+        if i >= z.len() { return 0 }
+        i += 1
+        if z[i - 1] >= 0xC0 { while i < z.len() && (z[i] & 0xC0) == 0x80 { i += 1 } }
+    }
+    i
+}
+fn Conn.locale_head(mut c: Conn) -> Vec<u8> needs { Sys } { if c.fts_head.len() == 0 { let b: Vec<u8> = []; push_be(mut b, random_u64()); push_be(mut b, random_u64()); c.fts_head = move b }; c.fts_head.clone() }
+/// Takes apart what fts5_locale() has made.
+fn Conn.locale_of(c: Conn, v: Val) -> Option<(Vec<u8>, Vec<u8>)> {
+    let .Blob(b) = v else { return .None }
+    if c.fts_head.len() == 0 || b.len() <= LOCALE_SIZE || b[0..LOCALE_SIZE] != c.fts_head.view_of() { return .None }
+    let i = LOCALE_SIZE
+    while i < b.len() && b[i] != 0 { i += 1 }
+    if i >= b.len() { return .None }
+    .Some((b[LOCALE_SIZE..i].to_vec(), b[i + 1..b.len()].to_vec()))
+}
+fn F5.select_list(f: F5) -> str {
+    let l: Vec<str> = []
+    for i in 0..f.cols.len() {
+        l.push(match f.content { C_USER => "T.${wide_quote(f.cols[i])}", C_OWN => "T.c$i", C_REST => if f.unindexed[i] { "T.c$i" } else { "NULL" }, _ => "NULL" })
+    }
+    if f.locale && f.content == C_OWN { for i in 0..f.cols.len() { l.push(if f.unindexed[i] { "NULL" } else { "T.l$i" }) } }
+    join_strs(l, ", ")
+}
+fn F5.id_name(f: F5) -> str { if f.content == C_USER { "T.${wide_quote(f.c_rowid)}" } else { "T.id" } }
+/// The table that has the rows: for a table without content the one with their sizes.
+fn F5.rows_in(f: F5) -> Option<str> { if f.content != C_NOT { .Some(f.t_content.clone()) } else if f.columnsize { .Some(f.t_docsize.clone()) } else { .None } }
+fn Conn.f5_content(mut c: Conn, f: F5, row: i64) -> Option<Vec<Val>> needs { Sys } fails { SqlErr } {
+    if f.content == C_NOT { return .None }
+    let l = c.sql("SELECT ${f.select_list()} FROM ${f.t_content} T WHERE ${f.id_name()}=?1", [.Int(row)])?
+    if l.len() == 0 { .None } else { .Some(std.mem.replace(mut l[0], [])) }
+}
+fn Conn.f5_text(c: Conn, v: Val) -> Vec<u8> { if c.locale_of(v) is .Some((_, t)) { t.clone() } else { v.bytes() } }
+/// Deletes a row. `given` are the values it had, if they are not in a table.
+fn Conn.f5_delete(mut c: Conn, mut f: F5, row: i64, given: Option<Vec<Val>>) needs { Sys } fails { SqlErr } {
+    c.f5_begin(mut f, row, true)?
+    if f.contentless_delete {
+        let l = c.sql("SELECT sz, origin FROM ${f.t_docsize} WHERE id=?1", [.Int(row)])?
+        if l.len() > 0 {
+            let origin = l[0][1].to_int()
+            f.pend_del = false
+            if origin != 0 { c.f5_bury(mut f, row, origin.cast_unsigned())? }
+            let b = l[0][0].bytes()
+            let i: u64 = 0
+            if f.totals is .Some((n, t)) {
+                let u = t.clone()
+                for k in 0..u.len() { if i < b.len() { let (v, j) = varint(b.view_of(), i); u[k] -= v.cast_signed(); i = j } }
+                f.totals = .Some((n - 1, u))
+            }
+        }
+    } else {
+        let r = if given is .Some(_) { given.clone() } else { c.f5_content(f, row)? }
+        if r is .Some(vals) {
+            let (n, t) = f.totals.clone() ?? (0, [])
+            let u = t.clone()
+            for i in 0..f.cols.len() {
+                if f.unindexed[i] { continue }
+                let z = c.f5_text(vals[i])
+                u[i] -= f.write_text(z.view_of(), i.to_i64(), true)
+                if u[i] < 0 { fail f5_corrupt() }
+            }
+            if n < 1 { fail f5_corrupt() }
+            f.totals = .Some((n - 1, u))
+        }
+    }
+    if f.columnsize { let _ = c.sql("DELETE FROM ${f.t_docsize} WHERE id=?1", [.Int(row)])? }
+    if f.content == C_OWN || f.content == C_REST { let _ = c.sql("DELETE FROM ${f.t_content} WHERE id=?1", [.Int(row)])? }
+}
+/// Stores the values of a row, and gives it a number if it has none.
+fn Conn.f5_store(mut c: Conn, f: F5, replace: bool, id: Val, vals: [Val]) -> i64 needs { Sys } fails { SqlErr } {
+    if f.content != C_OWN && f.content != C_REST {
+        if id is .Int(n) { return n }
+        if !f.columnsize { fail plain_err(20) }
+        let _ = c.sql("REPLACE INTO ${f.t_docsize} VALUES(NULL,NULL${if f.contentless_delete { ",NULL" } else { "" }})", [])?
+        return c.nested_rowid
+    }
+    // SQLite's table has columns for the locales here, for which it has no values: nothing can be stored
+    if f.content == C_REST && f.locale { fail plain_err(CORRUPT) }
+    let args: Vec<Val> = [id.clone()]
+    let marks: Vec<str> = ["?1"]
+    let tail: Vec<Val> = []
+    for i in 0..f.cols.len() {
+        if f.content == C_REST && !f.unindexed[i] { continue }
+        let x = c.locale_of(vals[i])
+        if x is .Some((l, t)) { args.push(.Text(t.clone())); tail.push(.Text(l.clone())) } else { args.push(vals[i].clone()); if !f.unindexed[i] { tail.push(.Null) } }
+        marks.push("?${args.len()}")
+    }
+    if f.locale && f.content == C_OWN { for x in tail { args.push(x.clone()); marks.push("?${args.len()}") } }
+    let r = try c.sql("${if replace { "REPLACE" } else { "INSERT" }} INTO ${f.t_content} VALUES(${join_strs(marks, ",")})", args.view_of())
+    if move r is .Err(e) { if (e.code & 0xFF) == CONSTRAINT { fail plain_err(CONSTRAINT) }; if (e.code & 0xFF) == 20 { fail plain_err(20) }; fail move e }
+    c.nested_rowid
+}
+fn Conn.f5_index(mut c: Conn, mut f: F5, row: i64, vals: [Val]) needs { Sys } fails { SqlErr } {
+    c.f5_begin(mut f, row, false)?
+    let (n, t) = f.totals.clone() ?? (0, [])
+    let u = t.clone()
+    let sz: Vec<u8> = []
+    for i in 0..f.cols.len() {
+        let k: i64 = 0
+        if !f.unindexed[i] { let z = c.f5_text(vals[i]); k = f.write_text(z.view_of(), i.to_i64(), false) }
+        push_varint(mut sz, k.to_u64())
+        u[i] += k
+    }
+    f.totals = .Some((n + 1, u))
+    if !f.columnsize { return }
+    if f.contentless_delete {
+        let s = c.f5_read_structure(f)?
+        let _ = c.sql("REPLACE INTO ${f.t_docsize} VALUES(?1,?2,?3)", [.Int(row), .Blob(sz), .Int(s.origin.cast_signed())])?
+    } else { let _ = c.sql("REPLACE INTO ${f.t_docsize} VALUES(?1,?2)", [.Int(row), .Blob(sz)])? }
+}
+fn Conn.f5_insert(mut c: Conn, mut f: F5, id: Val, vals: [Val]) -> i64 needs { Sys } fails { SqlErr } {
+    let row = c.f5_store(f, false, id, vals)?
+    c.f5_index(mut f, row, vals)?
+    row
+}
+/// INSERT, UPDATE and DELETE. `kept` has a bit for each column that an UPDATE does not name.
+fn Conn.f5_update(mut c: Conn, mut f: F5, args: Vec<Val>, conf: u8, kept: u32) -> Option<i64> needs { Sys } fails { SqlErr } {
+    if !f.dirty && f.pend.len() == 0 { let _ = c.f5_fresh(mut f)? }
+    let n = f.cols.len()
+    if args.len() > 1 && args[0] is .Null && !(args[2 + n] is .Null) {
+        let cmd = lower_name(args[2 + n].to_text())
+        if cmd == "delete" && f.content != C_OWN {
+            if f.contentless_delete { fail logic_err("'delete' may not be used with a contentless_delete=1 table") }
+            let id = args[1].clone()
+            apply_affinity(mut id, AFF_NUMERIC)
+            if id is .Int(row) { c.f5_delete(mut f, row, .Some(args[2..2 + n].to_vec()))? }
+        } else { c.f5_command(mut f, cmd, args[3 + n])? }
+        return .Some(0)
+    }
+    let bare = f.content == C_NOT || f.content == C_REST
+    let mode = if f.content == C_OWN || f.contentless_delete { conf } else { OE_ABORT }
+    let changed = false
+    let out: Option<i64> = .None
+    if args.len() == 1 {
+        if bare && !f.contentless_delete { fail logic_err("cannot DELETE from contentless fts5 table: ${f.name}") }
+        c.f5_delete(mut f, args[0].to_int(), .None)?
+        changed = true
+    } else {
+        if !f.locale { for i in 0..n { if c.locale_of(args[2 + i]) is .Some(_) { fail SqlErr { code: 20, msg: "fts5_locale() requires locale=1" } } } }
+        let id = args[1].clone()
+        apply_affinity(mut id, AFF_NUMERIC)
+        let vals = args[2..2 + n].to_vec()
+        if !(args[0] is .Int(_)) {
+            if mode == OE_REPLACE { if id is .Int(k) { c.f5_delete(mut f, k, .None)?; changed = true } }
+            out = .Some(c.f5_insert(mut f, id, vals.view_of())?)
+        } else {
+            let old = args[0].to_int()
+            let same = if id is .Int(k) { k == old } else { false }
+            let rest_only = false
+            if bare {
+                let (some, none) = (false, false)
+                for i in 0..n { if !f.unindexed[i] { if ((kept >> std.num.min(i, 28).to_u32()) & 1) != 0 { none = true } else { some = true } } }
+                if !some && same { rest_only = true }
+                else if none || !f.contentless_delete {
+                    fail logic_err(if f.contentless_delete { "cannot UPDATE a subset of columns on fts5 contentless-delete table: ${f.name}" } else { "cannot UPDATE contentless fts5 table: ${f.name}" })
+                }
+            }
+            let .Int(new) = id else { fail plain_err(20) }
+            if rest_only { let _ = c.f5_store(f, true, id, vals.view_of())?; () }
+            else if same { c.f5_delete(mut f, old, .None)?; out = .Some(c.f5_insert(mut f, id, vals.view_of())?) }
+            else if mode == OE_REPLACE { c.f5_delete(mut f, old, .None)?; c.f5_delete(mut f, new, .None)?; out = .Some(c.f5_insert(mut f, id, vals.view_of())?) }
+            else {
+                let _ = c.f5_store(f, false, id, vals.view_of())?
+                c.f5_delete(mut f, old, .None)?
+                c.f5_index(mut f, new, vals.view_of())?
+                out = .Some(new)
+            }
+            changed = true
+        }
+    }
+    if changed && f.secure && f.version == 4 { c.f5_set(mut f, "version", .Int(5), false)?; f.version = 5 }
+    out
+}
+
+// ---------------------------------------------------------------- commands
+
+/// INSERT INTO t(t, rank) VALUES(command, value)
+fn Conn.f5_command(mut c: Conn, mut f: F5, cmd: str, v: Val) needs { Sys } fails { SqlErr } {
+    let bare = f.content == C_NOT || f.content == C_REST
+    match cmd {
+        "delete-all" => {
+            if f.content == C_OWN { fail logic_err("'delete-all' may only be used with a contentless or external content fts5 table") }
+            c.f5_empty(mut f)?
+        },
+        "rebuild" => {
+            if bare { fail logic_err("'rebuild' may not be used with a contentless fts5 table") }
+            c.f5_empty(mut f)?
+            f.totals = .Some((0, Vec.filled(f.cols.len(), 0)))
+            f.dirty = true
+            let at: Option<i64> = .None
+            loop {
+                let l = c.f5_rows(f, at, .None, false, 100) catch { e => fail plain_err(e.code) }
+                if l.len() == 0 { break }
+                for r in l { let row = r[0].to_int(); c.f5_index(mut f, row, r[1..r.len()])?; at = .Some(row) }
+            }
+            c.f5_flush(mut f)?
+        },
+        "optimize" => { c.f5_flush(mut f)?; c.f5_optimize(f)? },
+        "merge" => {
+            c.f5_flush(mut f)?
+            let n = v.to_int()
+            if n < 0 { c.f5_optimize(f)?; return }
+            let s = c.f5_read_structure(f)?
+            if n > 0 { if c.f5_merge_some(f, mut s, f.usermerge.to_u64())? { c.f5_put_structure(f, s)? } }
+        },
+        "integrity-check" => { c.f5_flush(mut f)?; c.f5_check(f, v.to_int() != 0)? },
+        "flush" => c.f5_flush(mut f)?,
+        _ => {
+            c.f5_flush(mut f)?
+            let _ = c.f5_fresh(mut f)?
+            if !f.setting(cmd, v) { fail plain_err(ERROR) }
+            c.f5_set(mut f, cmd, v, true)?
+        },
+    }
+}
+fn Conn.f5_empty(mut c: Conn, mut f: F5) needs { Sys } fails { SqlErr } {
+    let _ = c.sql("DELETE FROM ${f.t_data}", [])?
+    let _ = c.sql("DELETE FROM ${f.t_idx}", [])?
+    if f.columnsize { let _ = c.sql("DELETE FROM ${f.t_docsize}", [])? }
+    if f.content == C_REST { let _ = c.sql("DELETE FROM ${f.t_content}", [])? }
+    c.f5_reset(mut f)?
+    c.f5_set(mut f, "version", .Int(4), false)?
+    f.version = 4
+    c.f5_load(mut f)?
+}
+/// Some rows behind `after`, or before `before` when they are wanted from the end: rowid and columns.
+fn Conn.f5_rows(mut c: Conn, f: F5, after: Option<i64>, before: Option<i64>, desc: bool, n: i64) -> Vec<Vec<Val>> needs { Sys } fails { SqlErr } {
+    let .Some(from) = f.rows_in() else { fail logic_err("${f.name}: table does not support scanning") }
+    let id = f.id_name()
+    let l: Vec<str> = []
+    if after is .Some(_) { l.push("$id > ?1") }
+    if before is .Some(_) { l.push("$id < ?2") }
+    let cond = if l.len() > 0 { "WHERE ${join_strs(l, " AND ")} " } else { "" }
+    c.sql("SELECT $id, ${f.select_list()} FROM $from T ${cond}ORDER BY $id ${if desc { "DESC" } else { "ASC" }} LIMIT ?3", [.Int(after ?? 0), .Int(before ?? 0), .Int(n)])?
+}
+fn mix64(h: u64, x: u64) -> u64 { let v = (h ^ x).wrapping_mul(0x9E3779B97F4A7C15); v ^ (v >> 29) }
+fn entry_sum(row: i64, col: i64, at: i64, kind: u8, w: [u8]) -> u64 {
+    let h = mix64(mix64(mix64(0x51_7C_C1_B7_27_22_0A_95, row.cast_unsigned()), col.cast_unsigned()), at.cast_unsigned())
+    h = mix64(h, kind.to_u64())
+    for b in w { h = (h ^ b.to_u64()).wrapping_mul(0x100000001B3) }
+    mix64(h, w.len())
+}
+/// Compares the index with the text, by sums over all entries, and the sizes with those of the text.
+fn Conn.f5_check(mut c: Conn, f: F5, outside: bool) needs { Sys } fails { SqlErr } {
+    let whole = f.content == C_OWN || (f.content == C_USER && outside)
+    let want: u64 = 0
+    let (total, sums) = c.f5_totals(f)?
+    if whole {
+        let have: Vec<i64> = Vec.filled(f.cols.len(), 0)
+        let n: i64 = 0
+        let at: Option<i64> = .None
+        loop {
+            let l = c.f5_rows(f, at, .None, false, 100) catch { e => fail plain_err(e.code) }
+            if l.len() == 0 { break }
+            for r in l {
+                let row = r[0].to_int()
+                at = .Some(row)
+                n += 1
+                let sz: Vec<u8> = []
+                let seen: Map<Vec<u8>, bool> = Map.new()
+                for i in 0..f.cols.len() {
+                    if f.unindexed[i] { push_varint(mut sz, 0); continue }
+                    if f.detail == F5_COLUMN { seen = Map.new() }
+                    let z = c.f5_text(r[1 + i])
+                    let t = f.tok.run(z.view_of())
+                    push_varint(mut sz, t.len())
+                    have[i] += t.len().to_i64()
+                    for k in 0..t.len() {
+                        let w = t.get(k)
+                        if w.len() > 32768 { w = w[0..32768] }
+                        for p in 0..f.prefix.len() + 1 {
+                            let m = if p == 0 { w.len() } else { chars_len(w, f.prefix[p - 1]) }
+                            if m == 0 { continue }
+                            let kind = '0' + p.to_u8()
+                            if f.detail != F5_FULL { let key: Vec<u8> = [kind]; key.push_bytes(w[0..m]); if seen.contains(key) { continue }; seen.insert(move key, true) }
+                            want ^= entry_sum(row, if f.detail == F5_NONE { 0 } else { i.to_i64() }, if f.detail == F5_FULL { k.to_i64() } else { 0 }, kind, w[0..m])
+                        }
+                    }
+                }
+                if f.columnsize {
+                    let d = c.sql("SELECT sz FROM ${f.t_docsize} WHERE id=?1", [.Int(row)])?
+                    if d.len() == 0 { fail f5_corrupt() }
+                    if d[0][0].bytes() != sz { fail f5_corrupt() }
+                }
+            }
+        }
+        for i in 0..have.len() { if have[i] != sums[i] { fail f5_corrupt() } }
+        if f.content == C_OWN && n != total { fail f5_corrupt() }
+        if f.columnsize { let d = c.sql("SELECT count(*) FROM ${f.t_docsize}", [])?; if d[0][0].to_int() != total { fail f5_corrupt() } }
+    }
+    let s = c.f5_read_structure(f)?
+    let m = c.f5_merged(f, s, [])?
+    let got: u64 = 0
+    let last: Vec<u8> = []
+    while c.f5_next_docs(f, mut m, [], F5_ALL, std.i64.MIN, std.i64.MAX)? {
+        if m.term.len() == 0 { fail f5_corrupt() }
+        if last.len() > 0 && last.view_of().cmp(m.term.view_of()) != .Less { fail f5_corrupt() }
+        let d = docs_places(f, m.docs, .None)?
+        let w: [u8] = m.term
+        for i in 0..d.ids.len() {
+            if f.detail == F5_NONE { got ^= entry_sum(d.ids[i], 0, 0, w[0], w[1..w.len()]) }
+            for q in d.at(i) { got ^= if f.detail == F5_COLUMN { entry_sum(d.ids[i], q, 0, w[0], w[1..w.len()]) } else { entry_sum(d.ids[i], q >> 32, q & 0xFFFFFFFF, w[0], w[1..w.len()]) } }
+        }
+        last = m.term.clone()
+    }
+    if whole && got != want { fail f5_corrupt() }
+}

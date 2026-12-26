@@ -1,0 +1,265 @@
+/// Numbers and text as SQLite converts them. The digits of a REAL are those of SQLite's own algorithm,
+/// not the shortest ones: it multiplies with a power of ten of 64 bits and rounds 18 digits to what
+/// was asked for, so the last of 17 digits can differ from the exact one.
+namespace bode.sql
+
+/// Powers of ten, normalized to 64 bits: 1e0 to 1e26, and every 27th from 1e-351 with 32 further bits.
+const POW_BASE: [u64; 27] = [
+    0x8000000000000000, 0xa000000000000000, 0xc800000000000000, 0xfa00000000000000, 0x9c40000000000000,
+    0xc350000000000000, 0xf424000000000000, 0x9896800000000000, 0xbebc200000000000, 0xee6b280000000000,
+    0x9502f90000000000, 0xba43b74000000000, 0xe8d4a51000000000, 0x9184e72a00000000, 0xb5e620f480000000,
+    0xe35fa931a0000000, 0x8e1bc9bf04000000, 0xb1a2bc2ec5000000, 0xde0b6b3a76400000, 0x8ac7230489e80000,
+    0xad78ebc5ac620000, 0xd8d726b7177a8000, 0x878678326eac9000, 0xa968163f0a57b400, 0xd3c21bcecceda100,
+    0x84595161401484a0, 0xa56fa5b99019a5c8,
+]
+const POW_SCALE: [u64; 26] = [
+    0x8049a4ac0c5811ae, 0xcf42894a5dce35ea, 0xa76c582338ed2621, 0x873e4f75e2224e68, 0xda7f5bf590966848,
+    0xb080392cc4349dec, 0x8e938662882af53e, 0xe65829b3046b0afa, 0xba121a4650e4ddeb, 0x964e858c91ba2655,
+    0xf2d56790ab41c2a2, 0xc428d05aa4751e4c, 0x9e74d1b791e07e48, 0x8000000000000000, 0xcecb8f27f4200f3a,
+    0xa70c3c40a64e6c51, 0x86f0ac99b4e8dafd, 0xda01ee641a708de9, 0xb01ae745b101e9e4, 0x8e41ade9fbebc27d,
+    0xe5d3ef282a242e81, 0xb9a74a0637ce2ee1, 0x95f83d0a1fb69cd9, 0xf24a01a73cf2dccf, 0xc3b8358109e84f07,
+    0x9e19db92b4e31ba9,
+]
+const POW_SCALE_LO: [u64; 26] = [
+    0x205b896d, 0x52064cac, 0xaf2af2b8, 0x5a7744a6, 0xaf39a475,
+    0xbd8d794d, 0x547eb47b, 0xcb4a5a3, 0x92f34d62, 0x3a6a07f8,
+    0xfae27299, 0xaa97e14c, 0x775ea264, 0x0, 0x0,
+    0x999090b6, 0x69a028bb, 0xe80e6f48, 0x5ec05dcf, 0x14588f13,
+    0x8f1668c8, 0x6d953e2b, 0x4abdaf10, 0xbc633b39, 0xa862f80,
+    0x6c07a2c2,
+]
+
+priv fn power_of_ten(p: i32) -> u64 {
+    let g = p / 27
+    let n = p % 27
+    if n < 0 { n += 27; g -= 1 }
+    if g == 0 { return POW_BASE[n.to_u64()] }
+    let i = (g + 13).to_u64()
+    let s = POW_SCALE[i]
+    if n == 0 { return s }
+    // the upper 96 bits of (s, lo) * base
+    let b = POW_BASE[n.to_u64()]
+    let lo_part = POW_SCALE_LO[i]
+    let w = std.u64.mul_hi(s, b)
+    let l = s.wrapping_mul(b)
+    let cross = std.u64.mul_hi(lo_part << 32, b)
+    let sum = l.wrapping_add(cross)
+    if sum < l { w += 1 }
+    if (w >> 63) == 0 { w = (w << 1) | (sum >> 63) }
+    w
+}
+
+/// Decimal digits of a finite number that is not negative: `n` digits, the point after the first `point`.
+pub struct Digits { d: Vec<u8> = [], point: i32 = 0 }
+
+/// `round`: how many significant digits to keep, or if not positive, minus the digits after the point.
+/// `limit`: the most digits to give.
+pub fn decimal_digits(r: f64, round: i32, limit: i32) -> Digits {
+    if r == 0.0 { return Digits { d: ['0'], point: 1 } }
+    let bits = r.to_bits()
+    let e = ((bits >> 52) & 0x7FF).to_i32()
+    let m = bits & 0xF_FFFF_FFFF_FFFF
+    if e == 0 { let z = std.u64.leading_zeros(m).to_i32(); m = m << z.to_u64(); e = -1074 - z }
+    else { m = (m << 11) | (1u64 << 63); e -= 1086 }
+    // one digit more than asked for, and no others: that decides how ties are rounded
+    let n: i32 = if round <= 0 || round >= 18 { 18 } else { round + 1 }
+    let p: i32 = n - 1 - (((e + 63) * 78913) >> 18)
+    let h = std.u64.mul_hi(m, power_of_ten(p))
+    h = h >> (0 - (e + ((p * 108853) >> 15) + (if n == 18 { 2 } else { 1 }))).to_u64()
+    let v = if n == 18 { (h + ((h << 1) & 2)) >> 1 } else { h }
+    let rev: Vec<u8> = []
+    while v > 0 { rev.push('0' + (v % 10).to_u8()); v = v / 10 }
+    rev.reverse()
+    let z = rev
+    let point = z.len().to_i32() - p
+    let keep = round
+    if keep <= 0 {
+        keep = point - keep
+        if keep == 0 && z[0] >= '5' { let _ = try z.insert(0, '0'); keep = 1; point += 1 }
+        else if keep <= 0 { return Digits { d: ['0'], point: 1 } }
+    }
+    if keep < z.len().to_i32() || z.len().to_i32() > limit {
+        if keep > limit { keep = limit }
+        if keep == 17 {
+            // fewer digits, if those give the same number
+            let nines = z[15] == '9' && z[14] == '9'
+            if nines || (z[15] == '0' && z[14] == '0' && z[13] == '0') {
+                let skip: u8 = if nines { '9' } else { '0' }
+                let j: u64 = 14
+                while j > 0 && z[j - 1] == skip { j -= 1 }
+                let w: u64 = 0
+                for k in 0..j { w = w * 10 + (z[k] - '0').to_u64() }
+                if nines { w += 1 }
+                if real_from(w, point - j.to_i32()) == r { keep = j.to_i32() + 1 }
+            }
+        }
+        if keep < z.len().to_i32() {
+            let up = z[keep.to_u64()] >= '5'
+            z.truncate(keep.to_u64())
+            if up {
+                let k = keep.to_u64()
+                while true {
+                    if k == 0 { let _ = try z.insert(0, '1'); point += 1; break }
+                    k -= 1
+                    if z[k] == '9' { z[k] = '0' } else { z[k] += 1; break }
+                }
+            }
+        }
+    }
+    while z.len() > 1 && z[z.len() - 1] == '0' { z.truncate(z.len() - 1) }
+    Digits { d: move z, point }
+}
+
+/// m * 10^e, correctly rounded.
+pub fn real_from(m: u64, e: i32) -> f64 {
+    if m == 0 { return 0.0 }
+    if e == 0 { return m.to_f64() }
+    if m < 9007199254740992 {
+        if e > 0 && e <= 22 { return m.to_f64() * std.f64.pow(10.0, e.to_f64()) }
+        if e < 0 && e >= -22 { return m.to_f64() / std.f64.pow(10.0, (0 - e).to_f64()) }
+    }
+    if e > 400 { return std.f64.INFINITY }
+    if e < -400 { return 0.0 }
+    let t: Vec<u8> = []
+    t.push_u64(m)
+    t.push('e')
+    t.push_i64(e.to_i64())
+    std.num.parse_f64_bytes(t.view_of()) ?? 0.0
+}
+
+/// A REAL as text: what `CAST(r AS TEXT)` gives.
+pub fn push_real(mut out: Vec<u8>, r: f64) {
+    if std.f64.is_nan(r) { return }
+    let x = r
+    if x < 0.0 { out.push('-'); x = 0.0 - x }
+    if x == std.f64.INFINITY { out.push_str("Inf"); return }
+    let z = decimal_digits(x, 17, 26)
+    push_digits(mut out, z, 17)
+}
+
+/// Digits as "%!.<precision>g" has them: with a point, and an exponent for the very large and small.
+pub fn push_digits(mut out: Vec<u8>, z: Digits, precision: i32) {
+    let e = z.point - 1
+    let n = z.d.len().to_i32()
+    if e < -4 || e >= precision {
+        out.push(z.d[0])
+        out.push('.')
+        if n > 1 { out.push_bytes(z.d[1..z.d.len()]) } else { out.push('0') }
+        out.push('e')
+        let a = if e < 0 { out.push('-'); 0 - e } else { out.push('+'); e }
+        if a >= 100 { out.push('0' + (a / 100).to_u8()); a = a % 100 }
+        out.push('0' + (a / 10).to_u8())
+        out.push('0' + (a % 10).to_u8())
+        return
+    }
+    if e < 0 {
+        out.push('0')
+        out.push('.')
+        for _ in 0..(0 - e - 1) { out.push('0') }
+        out.push_bytes(z.d.view_of())
+        return
+    }
+    for i in 0..z.point { out.push(if i < n { z.d[i.to_u64()] } else { '0' }) }
+    out.push('.')
+    if n > z.point { out.push_bytes(z.d[z.point.to_u64()..z.d.len()]) } else { out.push('0') }
+}
+
+@inline
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// What a text says when it is read as a number. `whole`: nothing but spaces is around it.
+pub struct Numeric { value: Val = .Int(0), whole: bool = false, prefix: bool = false }
+
+/// Reads the longest number at the start of a text. `value` is an Int if it has neither point nor exponent
+/// and fits.
+pub fn read_number(s: [u8]) -> Numeric {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_space(s[i]) { i += 1 }
+    let neg = false
+    if i < n && (s[i] == '-' || s[i] == '+') { neg = s[i] == '-'; i += 1 }
+    let m: u64 = 0
+    let e: i32 = 0
+    let digits: u64 = 0
+    let exact = true
+    let integer = true
+    let from = i
+    while i < n && is_digit(s[i]) {
+        if m < 1844674407370955160 { m = m * 10 + (s[i] - '0').to_u64() } else { e += 1; exact = false }
+        i += 1
+        digits += 1
+    }
+    if i < n && s[i] == '.' {
+        let at = i + 1
+        let more: u64 = 0
+        while at < n && is_digit(s[at]) {
+            if m < 1844674407370955160 { m = m * 10 + (s[at] - '0').to_u64(); e -= 1 }
+            at += 1
+            more += 1
+        }
+        if digits + more > 0 { i = at; digits += more; integer = false }
+    }
+    if digits == 0 { return Numeric {} }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let at = i + 1
+        let sign: i32 = 1
+        if at < n && (s[at] == '-' || s[at] == '+') { if s[at] == '-' { sign = -1 }; at += 1 }
+        if at < n && is_digit(s[at]) {
+            let x: i32 = 0
+            while at < n && is_digit(s[at]) { if x < 10000 { x = x * 10 + (s[at] - '0').to_i32() }; at += 1 }
+            e += sign * x
+            i = at
+            integer = false
+        }
+    }
+    while i < n && is_space(s[i]) { i += 1 }
+    let whole = i == n
+    if integer && exact {
+        if !neg && m <= 9223372036854775807 { return Numeric { value: .Int(m.to_i64()), whole, prefix: true } }
+        if neg && m <= 9223372036854775808 { return Numeric { value: .Int((0u64).wrapping_sub(m).cast_signed()), whole, prefix: true } }
+    }
+    if integer && !exact {
+        // more than 19 digits: leading zeros do not count
+        let _ = from
+    }
+    let r = real_from(m, e)
+    Numeric { value: .Real(if neg { 0.0 - r } else { r }), whole, prefix: true }
+}
+
+/// The integer at the start of a text, cut to 64 bits: CAST(text AS INTEGER).
+pub fn read_integer(s: [u8]) -> i64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && is_space(s[i]) { i += 1 }
+    let neg = false
+    if i < n && (s[i] == '-' || s[i] == '+') { neg = s[i] == '-'; i += 1 }
+    let m: u64 = 0
+    while i < n && is_digit(s[i]) {
+        let d = (s[i] - '0').to_u64()
+        if m > 922337203685477580 || (m == 922337203685477580 && d > 8) { return if neg { std.i64.MIN } else { std.i64.MAX } }
+        m = m * 10 + d
+        i += 1
+    }
+    if neg { return (0u64).wrapping_sub(m).cast_signed() }
+    if m > 9223372036854775807 { return std.i64.MAX }
+    m.to_i64()
+}
+
+/// A REAL cut to an integer, with the ends of the range for what is outside.
+pub fn real_to_int(r: f64) -> i64 {
+    if std.f64.is_nan(r) { return 0 }
+    if r <= -9223372036854775808.0 { return std.i64.MIN }
+    if r >= 9223372036854775808.0 { return std.i64.MAX }
+    r.to_i64()
+}
+
+/// The integer a REAL stands for, if there is one that survives the way back.
+pub fn exact_int(r: f64) -> Option<i64> {
+    if !(r > -9223372036854775808.0 && r < 9223372036854775808.0) { return .None }
+    let i = r.to_i64()
+    if i.to_f64() == r && i > -2251799813685248 && i < 2251799813685248 { return .Some(i) }
+    if i.to_f64() == r && i > std.i64.MIN && i < std.i64.MAX { return .Some(i) }
+    .None
+}

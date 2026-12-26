@@ -1,0 +1,395 @@
+/// Subqueries in FROM become part of the query around them where that gives the same rows; else conditions on
+/// them are tested inside.
+namespace bode.sql
+
+/// What takes the place of the columns of a subquery.
+@derive(Copy)
+struct Subst2 { cur: i32, cols: u32, to: i32, outer: bool, last: i32 = -1 }
+
+fn Gen.subst(mut g: Gen, e: u32, s: Subst2) {
+    if e == 0 { return }
+    let id = e.to_u64()
+    let x = g.a.ex[id]
+    if x.join == s.cur && (x.flags & (EF_OUTER_ON | EF_INNER_ON)) != 0 { g.a.ex[id].join = if s.last >= 0 { s.last } else { s.to } }
+    if x.op == .Col && x.tab == s.cur && (x.flags & EF_FIXED) == 0 {
+        if x.col < 0 { g.a.ex[id] = Expr { op: .Null, flags: x.flags, join: g.a.ex[id].join }; return }
+        let c = g.a.item(s.cols, x.col.to_u64()).e
+        let copy = g.copy_resolved(c)
+        let y = g.a.e(copy)
+        if s.outer {
+            g.may_null(copy)
+            if y.op != .Col || y.tab != s.to { copy = g.a.add(Expr { op: .IfNullRow, l: copy, tab: s.to, aff: g.aff(copy) }); y = g.a.e(copy) } else { y = g.a.e(copy) }
+        }
+        if y.op != .Col && y.op != .Collate {
+            // the column had a collation of its own
+            let k = g.coll(copy)
+            let n = g.a.str(coll_name(if k < 0 { 0 } else { k.to_u8() }))
+            y = Expr { op: .Collate, l: copy, s: n, flags: EF_VIRTUAL }
+        } else if y.op == .Collate { y.flags |= EF_VIRTUAL }
+        let j = g.a.ex[id].join
+        y.flags = (y.flags & ~(EF_OUTER_ON | EF_INNER_ON)) | (x.flags & (EF_OUTER_ON | EF_INNER_ON))
+        y.join = j
+        g.a.ex[id] = y
+        return
+    }
+    if x.op == .IfNullRow && x.tab == s.cur { g.a.ex[id].tab = s.to }
+    g.subst(x.l, s)
+    g.subst(x.r, s)
+    g.subst_list(x.list, s)
+    g.subst_list(x.order, s)
+    g.subst(x.filter, s)
+    if x.win != 0 { let w = g.a.wins[x.win.to_u64()]; g.subst_list(w.partition, s); g.subst_list(w.order, s); g.subst(w.start_e, s); g.subst(w.end_e, s) }
+    if x.sel != 0 { g.subst_select(x.sel, s) }
+}
+fn Gen.may_null(mut g: Gen, e: u32) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    if x.op == .Col { g.a.ex[e.to_u64()].flags |= EF_CAN_NULL }
+    g.may_null(x.l)
+    g.may_null(x.r)
+    for i in 0..g.a.len(x.list) { g.may_null(g.a.item(x.list, i).e) }
+}
+fn Gen.subst_list(mut g: Gen, l: u32, s: Subst2) { for i in 0..g.a.len(l) { g.subst(g.a.item(l, i).e, s) } }
+fn Gen.subst_select(mut g: Gen, sel: u32, s: Subst2) {
+    let k = sel
+    while k != 0 {
+        let q = g.a.sels[k.to_u64()]
+        g.subst_list(q.cols, s)
+        g.subst_list(q.group, s)
+        g.subst_list(q.order, s)
+        g.subst(q.where_, s)
+        g.subst(q.having, s)
+        g.subst(q.limit, s)
+        g.subst(q.offset, s)
+        for it in g.a.srcs[q.src.to_u64()].items.clone() { if it.sel != 0 { g.subst_select(it.sel, s) }; g.subst_list(it.args, s) }
+        k = q.prior
+    }
+}
+
+fn Gen.has_window(g: Gen, sel: u32) -> bool {
+    let s = g.a.sels[sel.to_u64()]
+    if s.win != 0 { return true }
+    for l in [s.cols, s.order] { for i in 0..g.a.len(l) { if g.has_win(g.a.item(l, i).e) { return true } } }
+    false
+}
+/// Functions that may give something else each time must be called as often as was written.
+fn Gen.complex_result(g: Gen, sel: u32) -> bool {
+    let s = g.a.sels[sel.to_u64()]
+    for i in 0..g.a.len(s.cols) { let e = g.a.item(s.cols, i).e; if g.has_func(e) || g.has_select(e) { return true } }
+    false
+}
+
+/// Merges subqueries into query `sel`; its FROM afterwards.
+fn Gen.flatten(mut g: Gen, sel: u32) -> u32 needs { Sys } fails { SqlErr } {
+    let i: u64 = 0
+    while i < g.a.srcs[g.a.sels[sel.to_u64()].src.to_u64()].items.len() {
+        let p = g.a.sels[sel.to_u64()]
+        let src = p.src.to_u64()
+        g.inner_join(p.where_, src, i)
+        let it = g.a.srcs[src].items[i]
+        if it.sel == 0 { i += 1; continue }
+        let n = g.a.srcs[src].items.len()
+        // an order that the query around it undoes
+        let q = g.a.sels[it.sel.to_u64()]
+        if q.order != 0 && (p.order != 0 && g.a.len(p.order) > 0 || n > 1) && q.limit == 0 && !q.order_req && !p.order_req && !g.order_matters(sel) { g.a.sels[it.sel.to_u64()].order = 0 }
+        if g.can_flatten(sel, i) { g.merge_in(sel, i)?; continue }
+        i += 1
+    }
+    g.a.sels[sel.to_u64()].src
+}
+/// If WHERE cannot be true where table `i` has a row of NULLs, joins that would add such rows are plain ones.
+fn Gen.inner_join(mut g: Gen, cond: u32, src: u64, i: u64) {
+    let it = g.a.srcs[src].items[i]
+    let left_of = (it.jt & JT_LTORJ) != 0
+    if cond == 0 || (it.jt & (JT_LEFT | JT_LTORJ)) == 0 || !g.needs_row(cond, it.cur, left_of) { return }
+    if (it.jt & JT_LEFT) != 0 {
+        if (it.jt & JT_RIGHT) != 0 { g.a.srcs[src].items[i].jt = it.jt & ~JT_LEFT }
+        else { g.a.srcs[src].items[i].jt = it.jt & ~(JT_LEFT | JT_OUTER); g.unset_join(cond, it.cur, left_of) }
+    }
+    if !left_of { return }
+    let n = g.a.srcs[src].items.len()
+    for j in i + 1..n {
+        let y = g.a.srcs[src].items[j]
+        if (y.jt & JT_RIGHT) == 0 { continue }
+        if (y.jt & JT_LEFT) != 0 { g.a.srcs[src].items[j].jt = y.jt & ~JT_RIGHT }
+        else { g.a.srcs[src].items[j].jt = y.jt & ~(JT_RIGHT | JT_OUTER); g.unset_join(cond, y.cur, true) }
+    }
+    let j = n
+    while j > 0 {
+        j -= 1
+        g.a.srcs[src].items[j].jt &= ~JT_LTORJ
+        if (g.a.srcs[src].items[j].jt & JT_RIGHT) != 0 { break }
+    }
+}
+/// Whether a condition is only true if table `cur` has a real row.
+fn Gen.needs_row(g: Gen, cond: u32, cur: i32, left_of: bool) -> bool {
+    let e = cond
+    loop {
+        let x = g.a.e(e)
+        if e == 0 { return false }
+        if x.op == .Collate { e = x.l; continue }
+        if x.op == .Fn && g.a.len(x.list) > 0 { let f = lower_name(g.a.text(x.s)); if f == "likely" || f == "unlikely" || f == "likelihood" { e = g.a.item(x.list, 0).e; continue } }
+        if x.op == .NotNull { return g.null_with(x.l, cur, left_of) }
+        if x.op != .And { return g.null_with(e, cur, left_of) }
+        if g.needs_row(x.l, cur, left_of) { return true }
+        e = x.r
+    }
+}
+/// Whether an expression is NULL or false if table `cur` has a row of NULLs, as far as is easily seen.
+fn Gen.null_with(g: Gen, e: u32, cur: i32, left_of: bool) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if (x.flags & EF_OUTER_ON) != 0 || ((x.flags & EF_INNER_ON) != 0 && left_of) { return false }
+    match x.op {
+        .Col => return x.tab == cur,
+        .And | .Or => return g.null_with(x.l, cur, left_of) && g.null_with(x.r, cur, left_of),
+        // "x NOT IN ()" is true
+        .In => return x.sel == 0 && g.a.len(x.list) > 0 && g.null_with(x.l, cur, left_of),
+        .Between => return g.null_with(x.l, cur, left_of) || (g.null_with(g.a.item(x.list, 0).e, cur, left_of) && g.null_with(g.a.item(x.list, 1).e, cur, left_of)),
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            // virtual tables may take x = NULL as they like
+            for k in [x.l, x.r] { let y = g.a.e(k); if y.op == .Col && y.of.some() && y.of.db != DB_EPHEMERAL && g.table_kind(y.of) == 'x' { return false } }
+        },
+        .Not | .BitAnd | .BitOr | .Shl | .Shr | .Plus | .Minus | .Mul | .Div | .Rem | .Concat | .Neg | .UPlus | .BitNot | .Collate | .Cast | .IfNullRow => (),
+        _ => return false,
+    }
+    g.null_with(x.l, cur, left_of) || g.null_with(x.r, cur, left_of)
+}
+/// The ON conditions of table `cur` become those of a plain join.
+fn Gen.unset_join(mut g: Gen, e: u32, cur: i32, nulls: bool) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    let f = x.flags
+    if (f & EF_OUTER_ON) != 0 && x.join == cur { f = (f & ~EF_OUTER_ON) | EF_INNER_ON }
+    if x.op == .Col && x.tab == cur && !nulls { f &= ~EF_CAN_NULL }
+    g.a.ex[e.to_u64()].flags = f
+    g.unset_join(x.l, cur, nulls)
+    g.unset_join(x.r, cur, nulls)
+    for i in 0..g.a.len(x.list) { g.unset_join(g.a.item(x.list, i).e, cur, nulls) }
+}
+/// Aggregates like group_concat() see the order of rows.
+fn Gen.order_matters(g: Gen, sel: u32) -> bool { let s = g.a.sels[sel.to_u64()]; s.aggregate }
+
+fn Gen.can_flatten(g: Gen, sel: u32, i: u64) -> bool {
+    let p = g.a.sels[sel.to_u64()]
+    let items: [SrcItem] = g.a.srcs[p.src.to_u64()].items
+    let n = items.len()
+    let it = items[i]
+    let q = g.a.sels[it.sel.to_u64()]
+    if q.prior != 0 || q.recursive || q.aggregate || q.group != 0 || q.distinct || q.values { return false }
+    if it.cte != 0 && g.materialized_only(it) { return false }
+    let m = g.a.srcs[q.src.to_u64()].items.len()
+    if q.src == 0 || m == 0 { return false }
+    if g.has_window(sel) || g.has_window(it.sel) { return false }
+    let order = q.order != 0 && g.a.len(q.order) > 0
+    let p_order = p.order != 0 && g.a.len(p.order) > 0
+    let agg = p.aggregate || p.group != 0
+    if q.offset != 0 { return false }
+    if q.limit != 0 && (n > 1 || agg || p.where_ != 0 || p.distinct || p.limit != 0 || p.limit_reg != 0 || p.prior != 0 || p.next != 0) { return false }
+    if order && (p_order || agg || p.next != 0 || p.prior != 0) { return false }
+    if order && i == 0 && g.complex_result(sel) && (n == 1 || (items[1].jt & (JT_OUTER | JT_CROSS)) != 0) { return false }
+    if (it.jt & (JT_OUTER | JT_LTORJ)) != 0 {
+        if m > 1 || p.distinct || (it.jt & JT_RIGHT) != 0 { return false }
+        let one = g.a.srcs[q.src.to_u64()].items[0]
+        if one.sel == 0 && g.table_kind(one.tab) == 'x' { return false }
+    }
+    // a RIGHT JOIN inside must stay the first one
+    if i > 0 && m > 0 && (g.a.srcs[q.src.to_u64()].items[0].jt & JT_LTORJ) != 0 { return false }
+    // CROSS JOIN fixes an order that the tables inside would change
+    if m >= 2 && (it.jt & JT_CROSS) != 0 { return false }
+    if n + m > 64 { return false }
+    for k in 0..m { if g.a.srcs[q.src.to_u64()].items[k].recursive && n > 1 && (it.jt & JT_OUTER) != 0 { return false } }
+    // a random value is one value for the row, however often it is used
+    for k in 0..g.a.len(q.cols) { if g.volatile(g.a.item(q.cols, k).e) { return false } }
+    true
+}
+fn Gen.materialized_only(g: Gen, it: SrcItem) -> bool { for w in g.a.withs { for c in w.ctes { if c.name == it.cte { return c.mat == 1 } } }; false }
+/// Calls something that is not a function of its arguments alone.
+fn Gen.volatile(g: Gen, e: u32) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.op == .Fn && !g.is_const_fn(e) { return true }
+    if g.volatile(x.l) || g.volatile(x.r) { return true }
+    for i in 0..g.a.len(x.list) { if g.volatile(g.a.item(x.list, i).e) { return true } }
+    false
+}
+
+fn Gen.merge_in(mut g: Gen, sel: u32, i: u64) needs { Sys } fails { SqlErr } {
+    let p = g.a.sels[sel.to_u64()]
+    let src = p.src.to_u64()
+    let it = g.a.srcs[src].items[i]
+    let q = g.a.sels[it.sel.to_u64()]
+    if g.c.auth_on {
+        let by = std.mem.replace(mut g.auth_by, if it.name != 0 { g.a.text(it.name) } else { "" })
+        let _ = g.auth(AUTH_SELECT, .None, .None, .None)?
+        g.auth_by = move by
+    }
+    let inner = g.a.srcs[q.src.to_u64()].items.clone()
+    let outer = (it.jt & (JT_OUTER | JT_LTORJ)) != 0
+    let to = inner[0].cur
+    // its tables take its place
+    let items: Vec<SrcItem> = []
+    let all = g.a.srcs[src].items.clone()
+    for k in 0..i { items.push(all[k]) }
+    for k in 0..inner.len() {
+        let t = inner[k]
+        if k == 0 { t.jt = (it.jt & ~JT_LTORJ) | (t.jt & JT_LTORJ) }
+        t.jt |= it.jt & JT_LTORJ
+        if it.correlated { t.correlated = t.correlated || t.sel != 0 }
+        items.push(t)
+    }
+    for k in i + 1..all.len() { items.push(all[k]) }
+    g.a.srcs[src].items = move items
+    // then everything that read its columns reads the tables
+    let s = Subst2 { cur: it.cur, cols: q.cols, to, outer, last: if inner.len() > 1 { inner[inner.len() - 1].cur } else { -1 } }
+    let order = p.order
+    if (order == 0 || g.a.len(order) == 0) && q.order != 0 && g.a.len(q.order) > 0 {
+        let l: Vec<Item> = []
+        for k in 0..g.a.len(q.order) { let o = g.a.item(q.order, k); o.pos = 0; l.push(o) }
+        order = g.a.list_of(l)
+        g.a.sels[sel.to_u64()].order = order
+    }
+    let w = q.where_
+    if outer && w != 0 {
+        g.mark_outer(w, to)
+        // conditions of the join come after those of the table
+        g.subst(p.where_, s)
+        g.a.sels[sel.to_u64()].where_ = g.a.both(w, p.where_)
+    } else { g.subst(p.where_, s); g.a.sels[sel.to_u64()].where_ = g.a.both(w, p.where_) }
+    g.subst_list(p.cols, s)
+    g.subst_list(p.group, s)
+    if order == p.order { g.subst_list(order, s) }
+    g.subst(p.having, s)
+    for k in 0..g.a.srcs[src].items.len() { let z = g.a.srcs[src].items[k]; if z.sel != 0 && (k < i || k >= i + inner.len()) { g.subst_select(z.sel, s) }; if k < i || k >= i + inner.len() { g.subst_list(z.args, s) } }
+    if q.limit != 0 { g.a.sels[sel.to_u64()].limit = q.limit }
+}
+fn Gen.mark_outer(mut g: Gen, e: u32, cur: i32) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    g.a.ex[e.to_u64()].flags = (x.flags & ~EF_INNER_ON) | EF_OUTER_ON
+    g.a.ex[e.to_u64()].join = cur
+    g.mark_outer(x.l, cur)
+    g.mark_outer(x.r, cur)
+    for i in 0..g.a.len(x.list) { g.mark_outer(g.a.item(x.list, i).e, cur) }
+}
+
+/// Conditions that are only about one subquery are also tested inside of it.
+fn Gen.push_down(mut g: Gen, sel: u32) needs { Sys } fails { SqlErr } {
+    let p = g.a.sels[sel.to_u64()]
+    if p.where_ == 0 { return }
+    let terms: Vec<u32> = []
+    g.conjuncts(p.where_, mut terms)
+    for it in g.a.srcs[p.src.to_u64()].items.clone() {
+        if it.sel == 0 || (it.cte != 0 && g.materialized(it)) { continue }
+        if (it.jt & (JT_LTORJ | JT_RIGHT)) != 0 { continue }
+        let chain = g.chain(it.sel)
+        let ok = true
+        for c in chain {
+            let q = g.a.sels[c.to_u64()]
+            if q.recursive || q.limit != 0 || q.values || g.has_window(c) { ok = false; break }
+            if q.op != SO_ALL && q.op != SO_ONE { for k in 0..g.a.len(q.cols) { if g.coll(g.a.item(q.cols, k).e) > 0 { ok = false } } }
+            for k in 0..g.a.len(q.cols) { if g.volatile(g.a.item(q.cols, k).e) { ok = false } }
+            // with other affinities in the parts, a comparison means something else in each
+            if chain.len() > 1 { for k in 0..g.a.len(q.cols) { if g.aff(g.a.item(q.cols, k).e) != g.eph[it.tab.no.to_u64()].cols[k].aff { ok = false } } }
+        }
+        if !ok { continue }
+        for t in terms {
+            let x = g.a.e(t)
+            if (it.jt & JT_LEFT) != 0 && !((x.flags & EF_OUTER_ON) != 0 && x.join == it.cur) { continue }
+            if (it.jt & JT_LEFT) == 0 && (x.flags & EF_OUTER_ON) != 0 { continue }
+            if !g.only_table(t, it.cur) || g.volatile(t) || g.has_select(t) { continue }
+            for c in chain {
+                let q = g.a.sels[c.to_u64()]
+                let e = g.copy_resolved(t)
+                g.a.sels[c.to_u64()].pushed = true
+                g.unmark(e)
+                g.subst(e, Subst2 { cur: it.cur, cols: q.cols, to: -1, outer: false })
+                if q.aggregate || q.group != 0 { if q.group == 0 { continue }; g.a.sels[c.to_u64()].having = g.a.both(q.having, e) } else { g.a.sels[c.to_u64()].where_ = g.a.both(q.where_, e) }
+            }
+        }
+    }
+}
+fn Gen.unmark(mut g: Gen, e: u32) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    g.a.ex[e.to_u64()].flags &= ~(EF_OUTER_ON | EF_INNER_ON)
+    g.unmark(x.l)
+    g.unmark(x.r)
+    for i in 0..g.a.len(x.list) { g.unmark(g.a.item(x.list, i).e) }
+}
+/// Puts the constant in place of a column that a condition of the WHERE clause compares with it: a = 1 AND b = a.
+fn Gen.fix_columns(mut g: Gen, sel: u32) {
+    let s = g.a.sels[sel.to_u64()]
+    if s.where_ == 0 || g.a.op(s.where_) != .And { return }
+    let items = g.a.srcs[s.src.to_u64()].items.clone()
+    let not = if items.len() > 0 && (items[0].jt & JT_LTORJ) != 0 { EF_OUTER_ON | EF_INNER_ON } else { EF_OUTER_ON }
+    loop {
+        let all: Vec<u32> = []
+        g.conjuncts(s.where_, mut all)
+        let fix = Fixing { cols: [], vals: [], blob: false, changed: false }
+        for i in 0..all.len() {
+            let x = g.a.e(all[i])
+            if x.op != .Eq || (x.flags & not) != 0 { continue }
+            if g.a.op(x.r) == .Col && (g.a.e(x.r).flags & EF_FIXED) == 0 && g.is_const(x.l) { g.note_fixed(mut fix, x.r, x.l, all[i]) }
+            if g.a.op(x.l) == .Col && (g.a.e(x.l).flags & EF_FIXED) == 0 && g.is_const(x.r) { g.note_fixed(mut fix, x.l, x.r, all[i]) }
+        }
+        if fix.cols.len() == 0 { return }
+        for t in all { if (g.a.e(t).flags & not) == 0 { g.fix_in(t, mut fix) } }
+        if !fix.changed { return }
+    }
+}
+struct Fixing { cols: Vec<u32>, vals: Vec<u32>, blob: bool, changed: bool }
+fn Gen.note_fixed(mut g: Gen, mut f: Fixing, col: u32, val: u32, whole: u32) {
+    if g.aff(val) != AFF_NONE { return }
+    let w = g.a.e(whole)
+    if g.compare_coll(w.l, w.r) != COLL_BINARY { return }
+    let x = g.a.e(col)
+    for c in f.cols { let y = g.a.e(c); if y.tab == x.tab && y.col == x.col { return } }
+    if g.aff(col) <= AFF_BLOB { f.blob = true }
+    f.cols.push(col)
+    f.vals.push(val)
+}
+fn Gen.fix_one(mut g: Gen, e: u32, mut f: Fixing, no_blob: bool) {
+    let x = g.a.e(e)
+    if x.op != .Col || (x.flags & EF_FIXED) != 0 { return }
+    for i in 0..f.cols.len() {
+        let y = g.a.e(f.cols[i])
+        if f.cols[i] == e || y.tab != x.tab || y.col != x.col { continue }
+        if no_blob && g.aff(f.cols[i]) <= AFF_BLOB { return }
+        g.a.ex[e.to_u64()].l = g.copy_resolved(f.vals[i])
+        g.a.ex[e.to_u64()].flags |= EF_FIXED
+        f.changed = true
+        return
+    }
+}
+fn Gen.fix_in(mut g: Gen, e: u32, mut f: Fixing) {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    if f.blob && (x.op == .Eq || x.op == .Ne || x.op == .Lt || x.op == .Le || x.op == .Gt || x.op == .Ge || x.op == .Is) {
+        g.fix_one(x.l, mut f, false)
+        if g.aff(x.l) != AFF_TEXT { g.fix_one(x.r, mut f, false) }
+    }
+    if x.op == .Col { g.fix_one(e, mut f, f.blob); return }
+    g.fix_in(x.l, mut f)
+    g.fix_in(x.r, mut f)
+    for i in 0..g.a.len(x.list) { g.fix_in(g.a.item(x.list, i).e, mut f) }
+    g.fix_in(x.filter, mut f)
+    let s = x.sel
+    while s != 0 {
+        let q = g.a.sels[s.to_u64()]
+        for l in [q.cols, q.group, q.order] { for i in 0..g.a.len(l) { g.fix_in(g.a.item(l, i).e, mut f) } }
+        for y in [q.where_, q.having, q.limit, q.offset] { g.fix_in(y, mut f) }
+        for it in g.a.srcs[q.src.to_u64()].items.clone() { for i in 0..g.a.len(it.args) { g.fix_in(g.a.item(it.args, i).e, mut f) } }
+        s = q.prior
+    }
+}
+/// Reads columns of this table and of no other.
+fn Gen.only_table(g: Gen, e: u32, cur: i32) -> bool {
+    if e == 0 { return true }
+    let x = g.a.e(e)
+    if x.op == .Col { return (x.flags & EF_FIXED) != 0 || (x.tab == cur && x.col >= 0) }
+    if x.op == .AggCol || x.op == .AggFn || x.op == .WinFn || x.sel != 0 || x.op == .Trig || x.op == .Reg { return false }
+    if !g.only_table(x.l, cur) || !g.only_table(x.r, cur) { return false }
+    for i in 0..g.a.len(x.list) { if !g.only_table(g.a.item(x.list, i).e, cur) { return false } }
+    true
+}

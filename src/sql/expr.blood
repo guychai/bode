@@ -1,0 +1,816 @@
+/// Code for expressions.
+namespace bode.sql
+
+pub struct AggCol { tab: i32, col: i32, of: TabRef, e: u32, sort_col: i32 = -1, reg: i32 = 0 }
+pub struct AggFunc { e: u32, call: Call, distinct: i32 = -1, reg: i32 = 0, order_cur: i32 = -1, n_args: i32 = 0, once: i32 = 0 }
+/// What an aggregate query computes.
+pub struct Agg {
+    cols: Vec<AggCol> = []
+    fns: Vec<AggFunc> = []
+    group: u32 = 0
+    /// Columns are read from the tables, not from the registers.
+    direct: bool = false
+    use_sorter: bool = false
+    sorter: i32 = -1
+    pseudo: i32 = -1
+    n_sort: i32 = 0
+    /// Registers of accumulators, the first and how many.
+    first: i32 = 0
+    n: i32 = 0
+}
+
+// comparison flags in p5, beside the affinity
+pub const CF_JUMP_NULL: u16 = 0x100
+pub const CF_NULL_EQ: u16 = 0x200
+pub const CF_STORE: u16 = 0x400
+
+// p5 of Insert, IdxInsert and Delete
+pub const OPF_NCHANGE: u16 = 1
+pub const OPF_APPEND: u16 = 8
+pub const OPF_LASTROWID: u16 = 0x20
+pub const OPF_UPDATE: u16 = 4
+pub const OPF_SAVEPOS: u16 = 2
+
+/// The affinity that both sides of a comparison get, given that of one and the other expression.
+pub fn Gen.compare_aff(g: Gen, e: u32, aff: u8) -> u8 {
+    let a = g.aff(e)
+    if a > AFF_NONE && aff > AFF_NONE { return if a >= AFF_NUMERIC || aff >= AFF_NUMERIC { AFF_NUMERIC } else { AFF_BLOB } }
+    let r = if a <= AFF_NONE { aff } else { a }
+    if r < AFF_NONE { AFF_NONE } else { r }
+}
+pub fn Gen.comparison_aff(g: Gen, e: u32) -> u8 {
+    let x = g.a.e(e)
+    let a = g.aff(x.l)
+    if x.r != 0 { g.compare_aff(x.r, a) } else if x.sel != 0 { g.compare_aff(g.a.item(g.a.sels[x.sel.to_u64()].cols, 0).e, a) } else { if a <= AFF_NONE { AFF_BLOB } else { a } }
+}
+
+/// The value of a literal, to be put into the program as it is.
+pub fn Gen.literal(g: Gen, e: u32) -> Option<Val> {
+    let x = g.a.e(e)
+    match x.op {
+        .Null => .Some(.Null),
+        .Int => .Some(.Int(x.n)),
+        .Real => { let b: [u8] = g.a.strs[x.s.to_u64()]; .Some(.Real(read_number(b).value.to_real())) },
+        .Str => .Some(text_val(g.a.strs[x.s.to_u64()])),
+        .Blob => { let b: [u8] = g.a.strs[x.s.to_u64()]; .Some(.Blob(unhex(b))) },
+        .Truth => if x.l == 0 { .Some(.Int(x.n & 1)) } else { .None },
+        // the smallest integer, but not when written as a real number
+        .Neg => if g.a.e(x.l).op == .Real && g.all_digits(g.a.e(x.l).s) && neg_literal(read_number(g.a.strs[g.a.e(x.l).s.to_u64()]).value.to_real()) is .Int(i) { .Some(.Int(i)) } else { match g.literal(x.l) { .Some(v) => match v { .Int(i) => .Some(if i == std.i64.MIN { .Real(9223372036854775808.0) } else { .Int(0 - i) }), .Real(r) => .Some(.Real(0.0 - r)), .Null => .Some(.Null), _ => .None }, .None => .None } },
+        .UPlus => g.literal(x.l),
+        _ => .None,
+    }
+}
+fn Gen.all_digits(g: Gen, s: u32) -> bool { let b: [u8] = g.a.strs[s.to_u64()]; for c in b { if c < 48 || c > 57 { return false } }; true }
+fn neg_literal(r: f64) -> Val { if r == 9223372036854775808.0 { .Int(std.i64.MIN) } else { .Real(0.0 - r) } }
+pub fn unhex(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len() / 2)
+    let i: u64 = 0
+    while i + 1 < b.len() { out.push((hex_digit(b[i]) << 4) | hex_digit(b[i + 1])); i += 2 }
+    out
+}
+pub fn Gen.load(mut g: Gen, v: Val, reg: i32) {
+    match v {
+        .Null => { let _ = g.op(.Null, 0, reg, 0) },
+        .Int(i) => g.load_int(i, reg),
+        .Real(_) => { let k = g.val(v.clone()); let _ = g.op4(.Real, 0, reg, 0, k) },
+        .Text(_) | .Json(_) => { let k = g.val(v.clone()); let _ = g.op4(.String8, 0, reg, 0, k) },
+        .Blob(_) => { let k = g.val(v.clone()); let _ = g.op4(.Blob, 0, reg, 0, k) },
+    }
+    ()
+}
+
+/// Reads column `col` of the table under a cursor.
+pub fn Gen.column(mut g: Gen, cur: i32, col: i32, of: TabRef, reg: i32) needs { Sys } fails { SqlErr } {
+    if of.db == DB_EPHEMERAL { if col < 0 { g.op(.Rowid, cur, reg, 0) } else { g.op(.Column, cur, col, reg); if g.col_aff(of, col) == AFF_REAL { g.op(.RealAffinity, reg, 0, 0) } }; return }
+    let d = of.db.to_u64()
+    let t = of.no.to_u64()
+    if col < 0 || col == g.c.dbs[d].tabs[t].ipk { g.op(if g.c.dbs[d].tabs[t].kind == 'x' { .Rowid } else { .Rowid }, cur, reg, 0); return }
+    let c = col.to_u64()
+    if g.c.dbs[d].tabs[t].kind == 'x' { g.op(.VColumn, cur, col, reg); return }
+    if g.c.dbs[d].tabs[t].cols[c].gen == 1 {
+        // computed from the others
+        if g.busy_gen(of, col) { fail logic_err("generated column loop on \"${g.col_name(of, col)}\"") }
+        g.gen_busy.push((of, col))
+        let null_row = if cur >= 0 { g.op(.IfNullRow, cur, 0, reg) } else { -1 }
+        let e = g.generated(of, col, cur)?
+        g.expr(e, reg)?
+        g.gen_busy.truncate(g.gen_busy.len() - 1)
+        let a = g.c.dbs[d].tabs[t].cols[c].aff
+        if a >= AFF_TEXT { let k = g.affs([a]); g.op4(.Affinity, reg, 1, 0, k) }
+        if null_row >= 0 { g.jump_here(null_row) }
+        return
+    }
+    let place = if g.c.dbs[d].tabs[t].without_rowid { let q = g.c.dbs[d].tabs[t].pk_index().to_u64(); g.c.dbs[d].tabs[t].indexes[q].place(col) } else { g.c.dbs[d].tabs[t].stored(col) }
+    let dv = g.default_value(of, col)
+    let aff = g.c.dbs[d].tabs[t].cols[c].aff
+    g.op4(.Column, cur, place, reg, dv)
+    if aff == AFF_REAL { g.op(.RealAffinity, reg, 0, 0) }
+    ()
+}
+fn Gen.busy_gen(g: Gen, of: TabRef, col: i32) -> bool { for (t, c) in g.gen_busy { if t == of && c == col { return true } }; false }
+/// The expression of a generated column, for the row under cursor `cur`.
+pub fn Gen.generated(mut g: Gen, of: TabRef, col: i32, cur: i32) -> u32 needs { Sys } fails { SqlErr } {
+    let text = g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].cols[col.to_u64()].gen_text.clone()
+    let e = g.parse_expr(text)?
+    g.resolve_self(e, of, cur, NF_GEN_COL)?
+    e
+}
+/// Resolves an expression of the schema of a table, about the row under `cur`.
+pub fn Gen.resolve_self(mut g: Gen, e: u32, of: TabRef, cur: i32, flags: u32) needs { Sys } fails { SqlErr } {
+    let src = g.a.add_src()
+    let name = g.a.str(g.c.dbs[of.db.to_u64()].tabs[of.no.to_u64()].name.clone())
+    g.a.srcs[src.to_u64()].items.push(SrcItem { name, cur, tab: of })
+    let ncs = std.mem.replace(mut g.ncs, [])
+    let auth = g.no_read_auth
+    g.no_read_auth = true
+    g.from_schema += 1
+    let _ = g.push_nc(src, 0, flags | NF_DDL, 0)
+    let r = try g.resolve(e)
+    g.from_schema -= 1
+    g.no_read_auth = auth
+    g.ncs = move ncs
+    r?
+    g.one_value(e, false)?
+}
+/// The constant of DEFAULT, for rows that were written before the column was added: index in the values.
+pub fn Gen.default_value(mut g: Gen, of: TabRef, col: i32) -> i32 {
+    let c = col.to_u64()
+    let d = of.db.to_u64()
+    let t = of.no.to_u64()
+    if !g.c.dbs[d].tabs[t].cols[c].has_dflt { return 0 }
+    let text = g.c.dbs[d].tabs[t].cols[c].dflt.clone()
+    let r = try g.parse_expr(text)
+    if r is .Ok(e) {
+        let x = g.a.e(e)
+        let v: Option<Val> = if x.op == .Id { if eq_name(g.a.strs[x.s.to_u64()], "true") { .Some(.Int(1)) } else if eq_name(g.a.strs[x.s.to_u64()], "false") { .Some(.Int(0)) } else { .Some(text_val(g.a.strs[x.s.to_u64()])) } } else { g.literal(e) }
+        if move v is .Some(q) { let a = g.c.dbs[d].tabs[t].cols[c].aff; apply_affinity(mut q, a); return g.val(move q) }
+    }
+    0
+}
+
+// ---------------------------------------------------------------- values
+
+/// Computes `e` into exactly this register.
+pub fn Gen.expr(mut g: Gen, e: u32, target: i32) needs { Sys } fails { SqlErr } {
+    let r = g.value(e, target)?
+    if r != target {
+        // a subquery or column in a register that may change is copied
+        g.op(if g.a.op(strip_plus(g.a, e)) == .Select || r <= g.n_mem { .Copy } else { .SCopy }, r, target, 0)
+    }
+    ()
+}
+fn strip_plus(a: Ast, e: u32) -> u32 { let x = e; while a.op(x) == .Collate || a.op(x) == .UPlus { x = a.e(x).l }; x }
+/// The same into a register that is free afterwards: the register, and which one to give back.
+pub fn Gen.temp_expr(mut g: Gen, e: u32) -> (i32, i32) needs { Sys } fails { SqlErr } {
+    if g.hoist && e != 0 && g.a.op(e) != .Reg && (g.a.e(e).flags & EF_OUTER_ON) == 0 && g.is_const(e) { return (g.once_value(e, 0)?, 0) }
+    let t = g.temp()
+    let r = g.value(e, t)?
+    if r != t { g.free(t); return (r, 0) }
+    (t, t)
+}
+fn Gen.has_func(g: Gen, e: u32) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.op == .Fn { return true }
+    if g.has_func(x.l) || g.has_func(x.r) { return true }
+    for i in 0..g.a.len(x.list) { if g.has_func(g.a.item(x.list, i).e) { return true } }
+    false
+}
+/// A constant is computed once: before anything else, or at its first use if it might fail.
+pub fn Gen.once_value(mut g: Gen, e: u32, dest: i32) -> i32 needs { Sys } fails { SqlErr } {
+    if g.has_func(e) {
+        let a = g.once()
+        let hoist = g.hoist
+        g.hoist = false
+        let r = if dest != 0 { dest } else { g.reg() }
+        g.expr(e, r)?
+        g.hoist = hoist
+        g.jump_here(a)
+        return r
+    }
+    if dest == 0 { for c in g.consts { if c.reg > 0 && c.e != 0 && g.a.differ(c.e, e, -1) == 0 { return c.reg } } }
+    let r = if dest != 0 { dest } else { g.reg() }
+    g.consts.push(Const { e: if dest != 0 { e } else { e }, reg: r })
+    r
+}
+/// Computes a list into registers in a row.
+pub fn Gen.exprs(mut g: Gen, list: u32, first: i32, once: bool) needs { Sys } fails { SqlErr } {
+    for i in 0..g.a.len(list) {
+        let e = g.a.item(list, i).e
+        let r = first + i.to_i32()
+        if once && g.hoist && g.a.op(e) != .Reg && g.is_const(e) && !g.has_func(e) { g.consts.push(Const { e, reg: r }) } else { g.expr(e, r)? }
+    }
+}
+
+fn binary_op(op: E) -> Op {
+    match op {
+        .Plus => .Add, .Minus => .Subtract, .Mul => .Multiply, .Div => .Divide, .Rem => .Remainder, .BitAnd => .BitAnd, .BitOr => .BitOr,
+        .Shl => .ShiftLeft, .Shr => .ShiftRight, .Concat => .Concat, .And => .And, .Or => .Or, .Eq | .Is => .Eq, .Ne | .IsNot => .Ne,
+        .Lt => .Lt, .Le => .Le, .Gt => .Gt, _ => .Ge,
+    }
+}
+/// A comparison instruction: `op` jumps to `dest` if `l op r`.
+pub fn Gen.compare(mut g: Gen, op: E, l: u32, r: u32, a: i32, b: i32, dest: i32, flags: u16) {
+    let aff = g.compare_aff(r, g.aff(l))
+    let coll = g.compare_coll(l, r)
+    let f = flags
+    if op == .Is || op == .IsNot { f |= CF_NULL_EQ }
+    // as in SQLite: p3 op p1
+    g.op5(binary_op(op), b, dest, a, coll.to_i32(), aff.to_u16() | f)
+    ()
+}
+
+/// Computes `e`, if possible into `target`; returns the register that has it.
+pub fn Gen.value(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { SqlErr } {
+    if e == 0 { g.op(.Null, 0, target, 0); return target }
+    let x = g.a.e(e)
+    match x.op {
+        .AggCol => {
+            let ag = (x.n >> 32).to_u64()
+            let k = (x.n & 0xFFFFFFFF).to_u64()
+            if !g.aggs[ag].direct { return g.aggs[ag].cols[k].reg }
+            if g.aggs[ag].use_sorter { g.op(.Column, g.aggs[ag].pseudo, g.aggs[ag].cols[k].sort_col, target); if x.of.some() && x.col >= 0 && g.col_aff(x.of, x.col) == AFF_REAL { g.op(.RealAffinity, target, 0, 0) }; return target }
+            if g.a.op(g.aggs[ag].cols[k].e) != .AggCol { return g.value(g.aggs[ag].cols[k].e, target)? }
+            g.table_col(e, target)?
+        },
+        .Col => {
+            if (x.flags & EF_FIXED) != 0 {
+                g.expr(x.l, target)?
+                let a = if x.of.some() { g.col_aff(x.of, x.col) } else { AFF_NONE }
+                if a >= AFF_TEXT { let k = g.affs([a]); g.op4(.Affinity, target, 1, 0, k) }
+                return target
+            }
+            if g.agg_expr(e) is .Some(r) { return r }
+            g.table_col(e, target)?
+        },
+        .Int => { g.load_int(x.n, target); target },
+        .Null => { g.op(.Null, 0, target, 0); target },
+        .Real | .Str | .Blob => { if g.literal(e) is .Some(v) { g.load(v, target) }; target },
+        .Truth => {
+            if x.l == 0 { g.load_int(x.n & 1, target); return target }
+            let (r, f) = g.temp_expr(x.l)?
+            // p3: the result for NULL, p4: whether it is turned around
+            let is_true = (x.n & 1) != 0
+            let not = (x.n & 2) != 0
+            g.op4(.IsTrue, r, target, if not { 1 } else { 0 }, if is_true == not { 1 } else { 0 })
+            g.free(f)
+            target
+        },
+        .Var => { g.op(.Variable, x.n.to_i32(), target, 0); target },
+        .Reg => x.n.to_i32(),
+        .Trig => {
+            let n = g.n_stored_cols(x.of)
+            let base = if x.tab == 1 { n + 1 } else { 0 }
+            let c = if x.col < 0 { -1 } else { x.col }
+            g.op(.Param, base + 1 + c, target, 0)
+            if x.col >= 0 && g.col_aff(x.of, x.col) == AFF_REAL { g.op(.RealAffinity, target, 0, 0) }
+            target
+        },
+        .Cast => {
+            g.expr(x.l, target)?
+            let a = affinity(g.a.strs[x.s.to_u64()].clone())
+            g.op(.Cast, target, a.to_i32(), 0)
+            target
+        },
+        .Is | .IsNot | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let (a, fa) = g.temp_expr(x.l)?
+            let (b, fb) = g.temp_expr(x.r)?
+            let keep = target
+            if a == target || b == target { keep = g.reg() }
+            // 1 if it jumps, else 0 or NULL
+            g.op(.Integer, 1, keep, 0)
+            let j = g.here()
+            g.compare(x.op, x.l, x.r, a, b, j + 2, 0)
+            if x.op == .Is || x.op == .IsNot { g.op(.Integer, 0, keep, 0) } else { g.op(.ZeroOrNull, b, keep, a) }
+            g.free(fa)
+            g.free(fb)
+            keep
+        },
+        .And | .Or | .Plus | .Minus | .Mul | .Div | .Rem | .BitAnd | .BitOr | .Shl | .Shr | .Concat => {
+            if (x.op == .And || x.op == .Or) && g.simplify(e) is .Some(y) {
+                // the value is 0, 1 or NULL whatever that side is
+                let r = g.value(y, target)?
+                g.op(.And, r, r, target)
+                return target
+            }
+            // the right side need not be computed if the left one settles it
+            let skip = -1
+            if (x.op == .And || x.op == .Or) && g.has_select(x.r) && !g.has_select(x.l) {
+                let r = g.value(x.l, target)?
+                if r != target { g.op(.Copy, r, target, 0) }
+                skip = if x.op == .And { g.op(.IfNot, target, 0, 0) } else { g.op(.If, target, 0, 0) }
+                let (b, fb) = g.temp_expr(x.r)?
+                g.op(binary_op(x.op), b, target, target)
+                g.free(fb)
+                // normalize what was skipped to 0 or 1
+                let over = g.op(.Goto, 0, 0, 0)
+                g.jump_here(skip)
+                g.op(.Integer, if x.op == .And { 0 } else { 1 }, target, 0)
+                g.jump_here(over)
+                return target
+            }
+            let (a, fa) = g.temp_expr(x.l)?
+            let (b, fb) = g.temp_expr(x.r)?
+            g.op(binary_op(x.op), b, a, target)
+            g.free(fa)
+            g.free(fb)
+            target
+        },
+        .Neg => {
+            if g.literal(e) is .Some(v) { if v.is_number() { g.load(v, target); return target } }
+            let z = g.temp()
+            g.op(.Integer, 0, z, 0)
+            let (r, f) = g.temp_expr(x.l)?
+            g.op(.Subtract, r, z, target)
+            g.free(z)
+            g.free(f)
+            target
+        },
+        .UPlus | .Collate => return g.value(x.l, target)?,
+        .BitNot | .Not => {
+            let (r, f) = g.temp_expr(x.l)?
+            g.op(if x.op == .Not { .Not } else { .BitNot }, r, target, 0)
+            g.free(f)
+            target
+        },
+        .IsNull | .NotNull => {
+            let keep = target
+            let (r, f) = g.temp_expr(x.l)?
+            if r == keep { keep = g.reg() }
+            g.op(.Integer, 1, keep, 0)
+            let j = g.here()
+            g.op(if x.op == .IsNull { .IsNull } else { .NotNull }, r, j + 2, 0)
+            g.op(.Integer, 0, keep, 0)
+            g.free(f)
+            keep
+        },
+        .Between => { let y = g.between(e)?; g.value(y, target)? },
+        .In => {
+            let no = g.label()
+            let null = g.label()
+            g.op(.Null, 0, target, 0)
+            g.in_(e, no, null)?
+            g.op(.Integer, 1, target, 0)
+            g.at(no)
+            // 0 if it came here by the jump, 1 if not
+            g.op(.AddImm, target, 0, 0)
+            g.at(null)
+            target
+        },
+        .Exists | .Select => g.sub_value(e)?,
+        .Part => { let r = g.sub_value(x.l)?; r + x.n.to_i32() },
+        .Case => { g.case_(e, target)?; target },
+        .Fn => g.call(e, target)?,
+        .AggFn => {
+            for a in 0..g.aggs.len() { for k in 0..g.aggs[a].fns.len() { if g.aggs[a].fns[k].e == e { return g.aggs[a].fns[k].reg } } }
+            if (x.flags & EF_IN_REG) != 0 { return x.n.to_i32() }
+            // a copy, as DISTINCT makes them
+            for a in 0..g.aggs.len() { for k in 0..g.aggs[a].fns.len() { let o = g.aggs[a].fns[k].e; if g.a.e(o).tab == x.tab && g.a.differ(o, e, -1) == 0 { return g.aggs[a].fns[k].reg } } }
+            fail logic_err("misuse of aggregate: ${g.a.strs[x.s.to_u64()]}()")
+        },
+        .WinFn => { if (x.flags & EF_IN_REG) != 0 { x.n.to_i32() } else { fail logic_err("misuse of window function ${g.a.strs[x.s.to_u64()]}()") } },
+        .Raise => {
+            if x.n == OE_IGNORE.to_i64() { g.op(.Halt, 0, OE_IGNORE.to_i32(), 0) }
+            else {
+                g.may_abort = true
+                let (r, f) = g.temp_expr(x.l)?
+                g.op(.Halt, CONSTRAINT | (7 << 8), x.n.to_i32(), r)
+                g.free(f)
+            }
+            target
+        },
+        .Vector => fail logic_err("row value misused"),
+        .IfNullRow => {
+            // a value from the right side of an outer join, that is NULL without a match
+            let a = g.op(.IfNullRow, x.tab, 0, target)
+            let hoist = g.hoist
+            g.hoist = false
+            let r = g.value(x.l, target)?
+            if r != target { g.op(.Copy, r, target, 0) }
+            g.hoist = hoist
+            g.jump_here(a)
+            target
+        },
+        .Id | .Dot | .Star | .Row => fail logic_err("near \"*\": syntax error"),
+    }
+}
+pub fn Gen.n_stored_cols(g: Gen, r: TabRef) -> i32 { g.n_cols(r).to_i32() }
+/// If the expression is one of the terms of GROUP BY, or one the aggregate has kept.
+fn Gen.agg_expr(g: Gen, e: u32) -> Option<i32> { .None }
+
+fn Gen.table_col(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    for r in g.reg_tabs {
+        if r.cur == x.tab {
+            let ipk = if x.of.db != DB_EPHEMERAL { g.c.dbs[x.of.db.to_u64()].tabs[x.of.no.to_u64()].ipk } else { -1 }
+            if x.col < 0 || x.col == ipk { return r.rowid }
+            let k = r.reg + x.col
+            if g.col_aff(x.of, x.col) == AFF_REAL { g.op(.SCopy, k, target, 0); g.op(.RealAffinity, target, 0, 0); return target }
+            return k
+        }
+    }
+    // an index has the value of the whole expression only for columns of tables; see where.blood
+    g.column(x.tab, x.col, x.of, target)?
+    target
+}
+fn Gen.has_select(g: Gen, e: u32) -> bool {
+    if e == 0 { return false }
+    let x = g.a.e(e)
+    if x.sel != 0 { return true }
+    if g.has_select(x.l) || g.has_select(x.r) { return true }
+    for i in 0..g.a.len(x.list) { if g.has_select(g.a.item(x.list, i).e) { return true } }
+    false
+}
+/// x AND 0, x OR 1 and the like.
+fn Gen.simplify(g: Gen, e: u32) -> Option<u32> {
+    let x = g.a.e(e)
+    let l = g.truth_of(x.l)
+    let r = g.truth_of(x.r)
+    if x.op == .And { if l == 1 || r == 0 { return .Some(x.r) }; if r == 1 || l == 0 { return .Some(x.l) } }
+    else { if l == 0 || r == 1 { return .Some(x.r) }; if r == 0 || l == 1 { return .Some(x.l) } }
+    .None
+}
+/// 1 or 0 for whole numbers, TRUE and FALSE; else -1.
+fn Gen.truth_of(g: Gen, e: u32) -> i32 {
+    let x = g.a.e(e)
+    if (x.flags & EF_OUTER_ON) != 0 { return -1 }
+    if x.op == .Truth && x.l == 0 { return (x.n & 1).to_i32() }
+    if x.op == .Int && x.n >= 0 && x.n <= 0x7FFFFFFF { return if x.n == 0 { 0 } else { 1 } }
+    -1
+}
+/// x BETWEEN a AND b as x >= a AND x <= b, with x computed once.
+fn Gen.between(mut g: Gen, e: u32) -> u32 needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    let r = g.reg()
+    g.expr(x.l, r)?
+    let v = g.a.add(Expr { op: .Reg, n: r.to_i64(), aff: g.aff(x.l), col: g.coll(x.l) + 1, flags: 0 })
+    let w = if g.has_collate(x.l) { let c = g.a.str(coll_name(g.coll(x.l).to_u8())); g.a.add(Expr { op: .Collate, l: v, s: c }) } else { v }
+    let a = g.a.bin(.Ge, w, g.a.item(x.list, 0).e)
+    let b = g.a.bin(.Le, w, g.a.item(x.list, 1).e)
+    g.a.bin(.And, a, b)
+}
+fn Gen.case_(mut g: Gen, e: u32, target: i32) needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    let n = g.a.len(x.list)
+    let end = g.label()
+    let base: u32 = 0
+    if x.l != 0 {
+        let r = g.reg()
+        g.expr(x.l, r)?
+        base = g.a.add(Expr { op: .Reg, n: r.to_i64(), aff: g.aff(x.l), col: g.coll(x.l) + 1 })
+        if g.has_collate(x.l) { let c = g.a.str(coll_name(g.coll(x.l).to_u8())); base = g.a.add(Expr { op: .Collate, l: base, s: c }) }
+    }
+    let i: u64 = 0
+    while i + 1 < n {
+        let next = g.label()
+        let w = g.a.item(x.list, i).e
+        if base != 0 { let c = g.a.bin(.Eq, base, w); g.if_false(c, next, true)? } else { g.if_false(w, next, true)? }
+        g.expr(g.a.item(x.list, i + 1).e, target)?
+        g.goto(end)
+        g.at(next)
+        i += 2
+    }
+    if (n & 1) != 0 { g.expr(g.a.item(x.list, n - 1).e, target)? } else { g.op(.Null, 0, target, 0) }
+    g.at(end)
+}
+fn Gen.call(mut g: Gen, e: u32, target: i32) -> i32 needs { Sys } fails { SqlErr } {
+    if g.hoist && g.is_const(e) && (g.a.e(e).flags & EF_OUTER_ON) == 0 { return g.once_value(e, 0)? }
+    let x = g.a.e(e)
+    let name = g.a.text(x.s)
+    let n = g.a.len(x.list)
+    let (found, _) = g.function(name, n.to_i64())
+    let .Some(c) = found else { fail logic_err("no such function: $name") }
+    match c.f {
+        .Coalesce | .Ifnull => {
+            let end = g.label()
+            g.expr(g.a.item(x.list, 0).e, target)?
+            for i in 1..n { g.op(.NotNull, target, end, 0); g.expr(g.a.item(x.list, i).e, target)? }
+            g.at(end)
+            return target
+        },
+        .Iif => {
+            let y = g.a.add(Expr { op: .Case, list: x.list })
+            g.case_(y, target)?
+            return target
+        },
+        .Likely | .Unlikely | .Likelihood => return g.value(g.a.item(x.list, 0).e, target)?,
+        _ => (),
+    }
+    // functions that virtual tables provide for their own rows
+    if c.f == .Match && n == 2 || c.f == .Bm25 || c.f == .Highlight || c.f == .Snippet || c.f == .Offsets || c.f == .Matchinfo || c.f == .Optimize || c.f == .Fts5GetLocale {
+        let a = g.a.e(g.a.item(x.list, if c.f == .Match { 1 } else { 0 }).e)
+        if a.op == .Col && a.of.db != DB_EPHEMERAL && g.c.dbs[a.of.db.to_u64()].tabs[a.of.no.to_u64()].kind == 'x' {
+            // the cursor takes the place of the first argument
+            let r = g.temp_range(n.to_i32())
+            for i in 1..n { g.expr(g.a.item(x.list, i).e, r + i.to_i32())? }
+            g.op(.Integer, a.tab, r, 0)
+            c.enc = 9
+            g.p.calls.push(c.clone())
+            g.op5(.Function, a.tab, r, target, (g.p.calls.len() - 1).to_i32(), (std.num.max(a.col, -1) + 2).to_u16())
+            g.free_range(r, n.to_i32())
+            return target
+        }
+    }
+    let r: i32 = 0
+    // constants among the arguments stay where they are
+    let fixed = false
+    if g.hoist { for i in 0..n { if g.is_const(g.a.item(x.list, i).e) { fixed = true } } }
+    if n > 0 { r = if fixed { g.regs(n.to_i32()) } else { g.temp_range(n.to_i32()) }; g.exprs(x.list, r, fixed)? }
+    // the first argument with a collation gives it
+    let coll: i32 = -1
+    for i in 0..n { if coll < 0 { coll = g.coll(g.a.item(x.list, i).e) } }
+    c.coll = if coll < 0 { 0 } else { coll.to_u8() }
+    c.enc = g.enc()
+    c.flags |= if (x.flags & EF_IN_CHECK) != 0 { FN_IN_CHECK } else if (x.flags & EF_IN_GEN) != 0 { FN_IN_GEN } else if (x.flags & EF_IN_INDEX) != 0 { FN_IN_INDEX } else { 0 }
+    g.p.calls.push(c.clone())
+    let det = (x.flags & (EF_IN_CHECK | EF_IN_GEN | EF_IN_INDEX)) != 0
+    g.op4(if det { .PureFunc } else { .Function }, 0, r, target, (g.p.calls.len() - 1).to_i32())
+    if n > 0 && !fixed { g.free_range(r, n.to_i32()) }
+    target
+}
+
+// ---------------------------------------------------------------- subqueries
+
+pub struct Routine { e: u32, start: i32, ret: i32, reg: i32, cur: i32 = -1, null_reg: i32 = 0, sub: i32 = 0 }
+
+/// Code of a scalar subquery or EXISTS: the first of the registers with the result.
+fn Gen.sub_value(mut g: Gen, e: u32) -> i32 needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    for i in 0..g.routines.len() { if g.routines[i].e == e && g.routines[i].sub == g.sub_no { let (s, r, v) = (g.routines[i].start, g.routines[i].ret, g.routines[i].reg); g.op(.Gosub, r, s, 0); return v } }
+    let ret = g.reg()
+    g.op(.Integer, 0, ret, 0)
+    let start = g.here()
+    let correlated = (x.flags & EF_CORRELATED) != 0
+    let once = -1
+    if !correlated { once = g.once() }
+    let n = if x.op == .Select { g.a.len(g.a.sels[x.sel.to_u64()].cols).to_i32() } else { 1 }
+    let reg = g.regs(n)
+    let was = g.plan_push("${if correlated { "CORRELATED " } else { "" }}SCALAR SUBQUERY ${g.a.sels[x.sel.to_u64()].no}")
+    let hoist = g.hoist
+    if x.op == .Select { g.op(.Null, 0, reg, reg + n - 1) } else { g.op(.Integer, 0, reg, 0) }
+    // one row is enough
+    let q = g.a.sels[x.sel.to_u64()]
+    if q.limit != 0 {
+        let zero = g.a.int(0)
+        // LIMIT n: 0 stays 0, all else is 1
+        let num = g.a.add(Expr { op: .Ne, l: g.numeric(q.limit), r: zero })
+        g.a.sels[x.sel.to_u64()].limit = num
+    } else { g.a.sels[x.sel.to_u64()].limit = g.a.int(1) }
+    if x.op == .Exists { let d = Dest { kind: .Exists, reg }; g.select(x.sel, mut d)? }
+    else { let d = Dest { kind: .Mem, reg, n }; g.select(x.sel, mut d)? }
+    g.hoist = hoist
+    g.plan_pop(was)
+    if once >= 0 { g.jump_here(once) }
+    g.op(.Return, ret, start, 1)
+    g.routines.push(Routine { e, start, ret, reg, sub: g.sub_no })
+    g.clear_temps()
+    reg
+}
+fn Gen.numeric(mut g: Gen, e: u32) -> u32 { let s = g.a.str("INTEGER"); g.a.add(Expr { op: .Cast, l: e, s }) }
+
+/// The set on the right of IN, as an index: its cursor, and a register that tells whether NULL is in it.
+pub fn Gen.in_set(mut g: Gen, e: u32, want_null: bool, loop_: bool) -> (i32, i32) needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    for i in 0..g.routines.len() {
+        if g.routines[i].e == e && g.routines[i].cur >= 0 && g.routines[i].sub == g.sub_no {
+            let (s, r, c, n) = (g.routines[i].start, g.routines[i].ret, g.routines[i].cur, g.routines[i].null_reg)
+            g.op(.Gosub, r, s, 0)
+            // several loops over one set need a cursor each
+            let d = g.cursor()
+            g.op(.OpenDup, d, c, 0)
+            return (d, n)
+        }
+    }
+    let ret = g.reg()
+    g.op(.Integer, 0, ret, 0)
+    let start = g.here()
+    let varies = false
+    if x.sel != 0 { varies = (x.flags & EF_CORRELATED) != 0 } else { for i in 0..g.a.len(x.list) { if !g.is_const(g.a.item(x.list, i).e) { varies = true } } }
+    let once = -1
+    if !varies { once = g.once() }
+    let cur = g.cursor()
+    let n = g.width(x.l)
+    let info = KeyInfo { n }
+    let affs: Vec<u8> = []
+    for i in 0..n {
+        let l = if n == 1 { x.l } else if g.a.op(x.l) == .Vector { g.a.item(g.a.e(x.l).list, i).e } else { x.l }
+        let ln = if n > 1 && g.a.op(x.l) == .Select { g.a.item(g.a.sels[g.a.e(x.l).sel.to_u64()].cols, i).e } else { l }
+        let a = g.aff(ln)
+        if x.sel != 0 {
+            let r = g.a.item(g.a.sels[x.sel.to_u64()].cols, i).e
+            a = g.compare_aff(r, a)
+            info.coll.push(g.compare_coll(ln, r))
+        } else {
+            if a <= AFF_NONE { a = AFF_BLOB } else if a == AFF_REAL { a = AFF_NUMERIC }
+            let c = g.coll(ln)
+            info.coll.push(if c < 0 { 0 } else { c.to_u8() })
+        }
+        info.order.push(0)
+        affs.push(a)
+    }
+    let key = g.key(move info)
+    g.op4(.OpenEphemeral, cur, n.to_i32(), 0, key)
+    let null_reg: i32 = 0
+    if want_null && n == 1 { null_reg = g.reg() }
+    if x.sel != 0 {
+        let was = g.plan_push("${if varies { "CORRELATED " } else { "" }}LIST SUBQUERY ${g.a.sels[x.sel.to_u64()].no}")
+        g.a.sels[x.sel.to_u64()].order = if g.a.sels[x.sel.to_u64()].limit != 0 { g.a.sels[x.sel.to_u64()].order } else { 0 }
+        let k = g.affs(affs)
+        let d = Dest { kind: .Set, cur, aff: k }
+        g.select(x.sel, mut d)?
+        g.plan_pop(was)
+    } else {
+        let hoist = g.hoist
+        let r = g.temp()
+        let q = g.temp()
+        let k = g.affs(affs)
+        for i in 0..g.a.len(x.list) {
+            let v = g.value(g.a.item(x.list, i).e, r)?
+            g.op4(.MakeRecord, v, 1, q, k)
+            g.op(.IdxInsert, cur, q, v)
+        }
+        g.free(r)
+        g.free(q)
+        g.hoist = hoist
+    }
+    if null_reg != 0 {
+        // NULL sorts first
+        g.op(.Integer, 0, null_reg, 0)
+        let a = g.op(.Rewind, cur, 0, 0)
+        g.op(.Column, cur, 0, null_reg)
+        g.p5(1)
+        g.jump_here(a)
+    }
+    if once >= 0 { g.jump_here(once) }
+    g.op(.Return, ret, start, 1)
+    g.routines.push(Routine { e, start, ret, reg: 0, cur, null_reg, sub: g.sub_no })
+    if varies { g.clear_temps() }
+    (cur, null_reg)
+}
+
+/// Goes on if `x IN (..)` is true; jumps to `no` if it is false and to `null` if it is NULL.
+pub fn Gen.in_(mut g: Gen, e: u32, no: i32, null: i32) needs { Sys } fails { SqlErr } {
+    let x = g.a.e(e)
+    let n = g.width(x.l)
+    if x.sel == 0 {
+        let m = g.a.len(x.list)
+        if m == 0 { g.goto(no); return }
+        let all = true
+        for i in 0..m { if !g.is_const(g.a.item(x.list, i).e) { all = false } }
+        if m <= 2 || !all {
+            // compared one by one
+            let (l, fl) = g.temp_expr(x.l)?
+            let ok = g.label()
+            let aff = g.comparison_aff(e)
+            let c = g.coll(x.l)
+            let coll = if c < 0 { 0 } else { c }
+            let nulls: i32 = 0
+            if null != no { nulls = g.temp(); g.op(.BitAnd, l, l, nulls) }
+            for i in 0..m {
+                let (r, fr) = g.temp_expr(g.a.item(x.list, i).e)?
+                if nulls != 0 { g.op(.BitAnd, nulls, r, nulls) }
+                if i + 1 < m || null != no { g.op5(.Eq, r, ok, l, coll, aff.to_u16()) }
+                else { g.op5(.Ne, r, no, l, coll, aff.to_u16() | CF_JUMP_NULL) }
+                g.free(fr)
+            }
+            if nulls != 0 { g.op(.IsNull, nulls, null, 0); g.goto(no); g.free(nulls) }
+            g.at(ok)
+            g.free(fl)
+            return
+        }
+    }
+    let regs = g.temp_range(n.to_i32())
+    if n == 1 { g.expr(x.l, regs)? }
+    else if g.a.op(x.l) == .Vector { g.exprs(g.a.e(x.l).list, regs, false)? }
+    else { let r = g.sub_value(x.l)?; g.op(.Copy, r, regs, n.to_i32() - 1) }
+    let (cur, null_reg) = g.in_set(e, null != no, false)?
+    let affs: Vec<u8> = []
+    for i in 0..n {
+        let l = if n == 1 { x.l } else if g.a.op(x.l) == .Vector { g.a.item(g.a.e(x.l).list, i).e } else { g.a.item(g.a.sels[g.a.e(x.l).sel.to_u64()].cols, i).e }
+        let a = g.aff(l)
+        if x.sel != 0 { a = g.compare_aff(g.a.item(g.a.sels[x.sel.to_u64()].cols, i).e, a) } else { if a <= AFF_NONE { a = AFF_BLOB } }
+        affs.push(a)
+    }
+    let k = g.affs(affs)
+    g.op4(.Affinity, regs, n.to_i32(), 0, k)
+    if null == no {
+        for i in 0..n { g.op(.IsNull, regs + i.to_i32(), no, 0) }
+        g.op4(.NotFound, cur, no, regs, n.to_i32())
+        g.free_range(regs, n.to_i32())
+        return
+    }
+    if n == 1 {
+        let is_null = g.label()
+        let found = g.label()
+        g.op(.IsNull, regs, is_null, 0)
+        g.op4(.Found, cur, found, regs, 1)
+        g.op(.IsNull, null_reg, null, 0)
+        g.goto(no)
+        g.at(is_null)
+        // NULL IN () is false
+        g.op(.Rewind, cur, no, 0)
+        g.goto(null)
+        g.at(found)
+        g.free_range(regs, 1)
+        return
+    }
+    // a row of values with NULLs: look at all rows
+    let found = g.label()
+    let slow = g.label()
+    for i in 0..n { g.op(.IsNull, regs + i.to_i32(), slow, 0) }
+    g.op4(.Found, cur, found, regs, n.to_i32())
+    g.at(slow)
+    let top = g.op(.Rewind, cur, no, 0)
+    let next = g.label()
+    let body = g.here()
+    let t = g.temp()
+    for i in 0..n {
+        g.op(.Column, cur, i.to_i32(), t)
+        g.op5(.Ne, regs + i.to_i32(), next, t, g.p.keys[g.p.keys.len() - 1].coll[0].to_i32() * 0, 0)
+    }
+    g.free(t)
+    g.goto(null)
+    g.at(next)
+    g.op(.Next, cur, body, 0)
+    g.goto(no)
+    g.at(found)
+    g.free_range(regs, n.to_i32())
+}
+
+// ---------------------------------------------------------------- conditions
+
+/// Jumps to `dest` if `e` is true, and also for NULL if `null`.
+pub fn Gen.if_true(mut g: Gen, e: u32, dest: i32, null: bool) needs { Sys } fails { SqlErr } {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    let jn: u16 = if null { CF_JUMP_NULL } else { 0 }
+    match x.op {
+        .And | .Or => {
+            if g.simplify(e) is .Some(y) { g.if_true(y, dest, null)?; return }
+            if x.op == .And { let skip = g.label(); g.if_false(x.l, skip, !null)?; g.if_true(x.r, dest, null)?; g.at(skip) }
+            else { g.if_true(x.l, dest, null)?; g.if_true(x.r, dest, null)? }
+        },
+        .Not => g.if_false(x.l, dest, null)?,
+        .Truth if x.l != 0 => {
+            let not = (x.n & 2) != 0
+            let t = (x.n & 1) != 0
+            if t != not { g.if_true(x.l, dest, not)? } else { g.if_false(x.l, dest, not)? }
+        },
+        .Is | .IsNot | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let (a, fa) = g.temp_expr(x.l)?
+            let (b, fb) = g.temp_expr(x.r)?
+            g.compare(x.op, x.l, x.r, a, b, dest, if x.op == .Is || x.op == .IsNot { 0 } else { jn })
+            g.free(fa)
+            g.free(fb)
+        },
+        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; g.op(if x.op == .IsNull { .IsNull } else { .NotNull }, r, dest, 0); g.free(f) },
+        .Between => { let y = g.between(e)?; g.if_true(y, dest, null)? },
+        .In => { let no = g.label(); let nl = if null { dest } else { no }; g.in_(e, no, nl)?; g.goto(dest); g.at(no) },
+        _ => {
+            let t = g.truth_of(e)
+            if t == 1 { g.goto(dest); return }
+            if t == 0 { return }
+            let (r, f) = g.temp_expr(e)?
+            g.op(.If, r, dest, if null { 1 } else { 0 })
+            g.free(f)
+        },
+    }
+}
+/// Jumps to `dest` if `e` is false, and also for NULL if `null`.
+pub fn Gen.if_false(mut g: Gen, e: u32, dest: i32, null: bool) needs { Sys } fails { SqlErr } {
+    if e == 0 { return }
+    let x = g.a.e(e)
+    let jn: u16 = if null { CF_JUMP_NULL } else { 0 }
+    match x.op {
+        .And | .Or => {
+            if g.simplify(e) is .Some(y) { g.if_false(y, dest, null)?; return }
+            if x.op == .And { g.if_false(x.l, dest, null)?; g.if_false(x.r, dest, null)? }
+            else { let skip = g.label(); g.if_true(x.l, skip, !null)?; g.if_false(x.r, dest, null)?; g.at(skip) }
+        },
+        .Not => g.if_true(x.l, dest, null)?,
+        .Truth if x.l != 0 => {
+            let not = (x.n & 2) != 0
+            let t = (x.n & 1) != 0
+            if t != not { g.if_false(x.l, dest, !not)? } else { g.if_true(x.l, dest, !not)? }
+        },
+        .Is | .IsNot | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            let (a, fa) = g.temp_expr(x.l)?
+            let (b, fb) = g.temp_expr(x.r)?
+            let op: E = match x.op { .Is => .IsNot, .IsNot => .Is, .Eq => .Ne, .Ne => .Eq, .Lt => .Ge, .Le => .Gt, .Gt => .Le, _ => .Lt }
+            g.compare(op, x.l, x.r, a, b, dest, if x.op == .Is || x.op == .IsNot { 0 } else { jn })
+            g.free(fa)
+            g.free(fb)
+        },
+        .IsNull | .NotNull => { let (r, f) = g.temp_expr(x.l)?; g.op(if x.op == .IsNull { .NotNull } else { .IsNull }, r, dest, 0); g.free(f) },
+        .Between => { let y = g.between(e)?; g.if_false(y, dest, null)? },
+        .In => { if null { g.in_(e, dest, dest)? } else { let nl = g.label(); g.in_(e, dest, nl)?; g.at(nl) } },
+        _ => {
+            let t = g.truth_of(e)
+            if t == 0 { g.goto(dest); return }
+            if t == 1 { return }
+            let (r, f) = g.temp_expr(e)?
+            g.op(.IfNot, r, dest, if null { 1 } else { 0 })
+            g.free(f)
+        },
+    }
+}

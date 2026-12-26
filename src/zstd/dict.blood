@@ -1,0 +1,150 @@
+/// Dictionaries for the zstd encoder (RFC 8878, 5): plain content, or content with tables and offsets.
+namespace bode.zstd
+
+struct Dictionary {
+    id: u32 = 0
+    /// Where the content begins.
+    from: u64 = 0
+    /// It has tables and offsets.
+    full: bool = false
+    /// It is meant to have them, but they are damaged.
+    bad: bool = false
+    r: Reps = Reps {}
+    e: Entropy = Entropy {}
+}
+
+/// Whether something is no dictionary with tables, or one that is whole
+pub fn dictionary_fits(b: [u8]) -> bool { !Dictionary.read(b).bad }
+
+fn Dictionary.read(b: [u8]) -> Dictionary {
+    let d = Dictionary {}
+    if b.len() < 8 { d.from = b.len(); return d }
+    if std.bytes.load_u32_le(b, 0) != 0xEC30A437 { return d }
+    d.full = true
+    d.id = std.bytes.load_u32_le(b, 4)
+    let at = d.e.huf.read(b, 8)
+    let norm = [0i32; 53]
+    let (max, log): (u64, u64) = (0, 0)
+    let zeros = [false; 3]
+    let last = [0u64; 3]
+    for x in 0..3u64 {
+        if at == 0 { break }
+        norm = [0; 53]
+        at = read_norm(b, at, mut norm, [31u64, 52u64, 35u64][x], mut max, mut log)
+        if log > (if x == 0 { 8u64 } else { 9u64 }) { at = 0 }
+        if at == 0 { break }
+        // symbols from here on are missing
+        last[x] = max + 1
+        for i in 0..max + 1 { if norm[i] == 0 { last[x] = i; break } }
+        if x == 0 { d.e.off.build(norm, 31, log) } else if x == 1 { d.e.len.build(norm, max, log) } else { d.e.run.build(norm, max, log) }
+    }
+    if at == 0 || at + 12 > b.len() { d.bad = true; return d }
+    d.from = at + 12
+    let size = b.len() - d.from
+    let r = [0u64; 3]
+    for i in 0..3u64 { r[i] = std.bytes.load_u32_le(b, at + 4 * i).to_u64(); if r[i] == 0 || r[i] > size { d.bad = true } }
+    d.r = Reps { a: r[0], b: r[1], c: r[2] }
+    d.e.off_again = if last[0] > std.num.min(log2(size + 131072), 31) { HUF_VALID } else { HUF_CHECK }
+    d.e.len_again = if last[1] == 53 { HUF_VALID } else { HUF_CHECK }
+    d.e.run_again = if last[2] == 36 { HUF_VALID } else { HUF_CHECK }
+    d
+}
+
+priv fn bit(b: [u8], at: u64) -> u64 { if at >> 3 < b.len() { ((b[at >> 3] >> (at & 7).to_u8()) & 1).to_u64() } else { 0 } }
+priv fn bits(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v |= bit(b, at + i) << i }; v }
+/// Reads the description of an FSE table with symbols up to `most`; gives the place after it, or 0 if it is damaged.
+priv fn read_norm(b: [u8], from: u64, mut norm: [i32], most: u64, mut max: u64, mut log: u64) -> u64 {
+    let at = from * 8
+    log = bits(b, at, 4) + 5
+    if log > 12 { return 0 }
+    at += 4
+    let left = (1i64 << log.to_i64()) + 1
+    let threshold = 1i64 << log.to_i64()
+    let nb = log + 1
+    let s: u64 = 0
+    let zero = false
+    while left > 1 {
+        if zero { loop { let r = bits(b, at, 2); at += 2; s += r; if r < 3 || s > most { break } } }
+        if s > most || at >= b.len() * 8 { return 0 }
+        let few = (2 * threshold - 1) - left
+        let v = bits(b, at, nb).to_i64()
+        let c = v & (threshold - 1)
+        if c < few { at += nb - 1 } else { c = v; if c >= threshold { c -= few }; at += nb }
+        c -= 1
+        left -= if c < 0 { 0 - c } else { c }
+        if left < 1 { return 0 }
+        norm[s] = c.to_i32()
+        s += 1
+        zero = c == 0
+        while left < threshold { nb -= 1; threshold = threshold >> 1 }
+    }
+    max = s - 1
+    let end = (at + 7) / 8
+    if end > b.len() { 0 } else { end }
+}
+
+/// Reads the lengths of the codes; gives the place after them, or 0 if they are damaged.
+priv fn Huf.read(mut h: Huf, b: [u8], from: u64) -> u64 {
+    if from >= b.len() { return 0 }
+    let head = b[from].to_u64()
+    let w: Vec<u8> = []
+    let end: u64 = 0
+    if head >= 128 {
+        let n = head - 127
+        end = from + 1 + (n + 1) / 2
+        if end > b.len() { return 0 }
+        for i in 0..n { let v = b[from + 1 + i / 2]; w.push(if (i & 1) == 0 { v >> 4 } else { v & 15 }) }
+    } else {
+        end = from + 1 + head
+        if head < 2 || end > b.len() { return 0 }
+        let norm = [0i32; 53]
+        let (max, log): (u64, u64) = (0, 0)
+        let at = read_norm(b[0..end], from + 1, mut norm, 12, mut max, mut log)
+        if at == 0 || log > 6 || at >= end || b[end - 1] == 0 { return 0 }
+        // the table of a decoder: for each state its symbol, how many bits come, and what they are added to
+        let size = 1u64 << log
+        let sym = [0u8; 64]
+        let high = size - 1
+        for s in 0..max + 1 { if norm[s] == -1 { sym[high] = s.to_u8(); high -= 1 } }
+        let p: u64 = 0
+        for s in 0..max + 1 { for _ in 0..std.num.max(norm[s], 0) { sym[p] = s.to_u8(); loop { p = (p + (size >> 1) + (size >> 3) + 3) & (size - 1); if p <= high { break } } } }
+        let seen = [0u64; 13]
+        for s in 0..max + 1 { seen[s] = std.num.max(norm[s], 0 - norm[s]).to_u64() }
+        let nb = [0u64; 64]
+        let base = [0u64; 64]
+        for u in 0..size { let s = sym[u].to_u64(); let x = seen[s]; seen[s] += 1; nb[u] = log - log2(x); base[u] = (x << nb[u]) - size }
+        let pos = end * 8 - 1
+        while bit(b, pos) == 0 { pos -= 1 }
+        let start = at * 8
+        if pos < start + 2 * log { return 0 }
+        pos -= log
+        let one = bits(b, pos, log)
+        pos -= log
+        let two = bits(b, pos, log)
+        loop {
+            if w.len() > 254 { return 0 }
+            w.push(sym[one])
+            if pos < start + nb[one] { w.push(sym[two]); break }
+            pos -= nb[one]
+            let v = base[one] + bits(b, pos, nb[one])
+            one = two
+            two = v
+        }
+    }
+    let total: u64 = 0
+    for x in w { if x > 12 { return 0 }; if x > 0 { total += 1u64 << (x - 1).to_u64() } }
+    if total == 0 { return 0 }
+    let log = log2(total) + 1
+    let rest = (1u64 << log) - total
+    if log > 11 || rest != 1u64 << log2(rest) { return 0 }
+    w.push(log2(rest).to_u8() + 1)
+    let full = w.len() == 256
+    let per = [0u16; 14]
+    let val = [0u16; 14]
+    for s in 0..w.len() { let n = if w[s] == 0 { 0u64 } else { log + 1 - w[s].to_u64() }; h.bits[s] = n.to_u8(); per[n] += 1; if n == 0 { full = false } }
+    let min: u16 = 0
+    for i in 0..log { let n = log - i; val[n] = min; min += per[n]; min = min >> 1 }
+    for s in 0..w.len() { let n = h.bits[s].to_u64(); h.code[s] = val[n]; val[n] = val[n].wrapping_add(1) }
+    h.again = if full { HUF_VALID } else { HUF_CHECK }
+    end
+}

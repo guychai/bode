@@ -375,7 +375,9 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
-| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
+| `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
 | `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
 | `src/node_crypto.blood` | The binding (`sys` ids 240 to 249). Each call takes and returns bytes; only hashes and ciphers in progress are kept, by number |
 | `lib/internal/crypto/keydata.js` | `KeyData`, a record of a key's numbers, and every format it is read from or written to |
@@ -388,7 +390,8 @@ Node's tests find out whether there is cryptography.
 - **Built to run in constant time**, for a given length of input: AES and DES (S-boxes are byte shuffles in a
   register, no table is indexed by a secret), GHASH and Poly1305, all MACs and the comparison of tags,
   Montgomery multiplication and exponentiation (windows, each with a look at the whole table), scalar
-  multiplication on all curves (complete or exception-free formulas, the same window method), private RSA
+  multiplication on all curves (complete or exception-free formulas; the same window method, or a ladder of fixed
+  length over binary fields, whose word products are `std.u64.clmul`'s), private RSA
   operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
   ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
@@ -408,12 +411,18 @@ Node's tests find out whether there is cryptography.
 - **Secrets in memory**: the native code overwrites its copies of keys when it is done. Buffers and
   KeyObjects on the JavaScript side are ordinary garbage-collected memory, which is neither locked nor
   overwritten; `--secure-heap` does nothing.
+- **Curves with a cofactor**: a point is read when it is on the curve, as in Node, but nothing is computed with it
+  before the order of the base point has taken it to infinity. The addition formula for prime fields needs that,
+  and a private key must not meet a point of small order.
+- **SM2**: as in Node, a key that is made on this curve signs with ECDSA, and one that is read from DER or PEM with
+  SM2 (`kind` is `'sm2'`), has no `asymmetricKeyType`, and takes SM3 only.
 - **Random numbers** come from `getrandom(2)`, without a generator of our own in between.
 - **Stricter than Node** where a check costs nothing: Ed25519 and Ed448 signatures whose key or R has small
-  order are refused (as WebCrypto asks), so are the point at infinity, a private EC key of 0, RSA keys whose
+  order are refused (as WebCrypto asks), so are ECDSA keys outside of the group of the base point, curves given by
+  explicit parameters that are none of those in the table, the point at infinity, a private EC key of 0, RSA keys whose
   parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
   finishing a ChaCha20-Poly1305 decipher that was given no tag.
-- **Missing**: curves with a cofactor or over binary fields, SM2, engines, FIPS mode (`setFips(true)` throws),
+- **Missing**: encryption and key exchange of SM2, engines, FIPS mode (`setFips(true)` throws),
   ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
 - To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
   tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
@@ -480,8 +489,15 @@ for them with `@SECLEVEL=0`, as Node does. No OpenSSL is involved.
   - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
     are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
-  - Zstandard uses `std.compress.zstd`. That encoder has one effort, so levels only choose the window.
-    `ZstdUnpack` walks the frame format itself to hand the decoder exactly one frame at a time.
+  - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
+    (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
+    same bytes. Only the sizes are about the same for input longer than the window (the reference has it in a ring and
+    searches the part before the seam in another way; here `Encoder.slide` moves one buffer), with dictionaries (here they
+    are simply put before the input), and with long distance matching (`far.blood` has random numbers of its own).
+    `params.blood` says what a level means for a size; `match.blood`, `lazy.blood` and `optimal.blood` find the sequences;
+    `sequences.blood` and `entropy.blood` write them; `split.blood` and `Encoder.divide` decide where blocks end. When a
+    change makes the bytes differ from Node's with input inside the window, the change is wrong. The decoder is
+    `std.compress.zstd`; `ZstdUnpack` walks the frame format itself to hand it exactly one frame at a time.
   - **ZIP archives** (`lib/internal/zip/`): `format.js` reads and builds the records, `entry.js` has
     `ZipEntry` and `archive.js` the archives over it. What works on files is written once, as generators
     that yield file operations; `io.js` runs them with `fs` calls that block or with promises.
@@ -570,46 +586,45 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
 
 ## SQLite and Web Storage
 
-The database engine is `bsqlite`, SQLite written in Blood, which comes with the toolchain and is the
-only dependency of the project (`package.blood`, `package.lock`). Its handles are kept in
-`src/node_sqlite.blood` (`sys` ids 340 to 379); `process.versions.sqlite` is what its
-`sqlite_version()` says.
+The database engine is our own: SQLite in Blood, in `src/sql/` (`namespace bode.sql`). It keeps SQLite's file format,
+SQL, messages, authorizer calls and opcode names, so that files, tests and `EXPLAIN` fit. The version it says it is
+(`sqlite_version()`, `sqlite_source_id()`) is that of the SQLite in Node 26, whose behaviour it follows.
+It replaced `bsqlite`, the package that comes with the toolchain; no code of that is left.
+
+| File in `src/sql` | Contents |
+|---|---|
+| `os`, `pager`, `wal`, `btree`, `btree_edit` | Files and locks, journals and savepoints, the write-ahead log, trees |
+| `lex`, `parse`, `ast` | Text to a tree of numbered nodes |
+| `schema`, `conn`, `attach`, `ddl`, `alter`, `maint`, `check`, `pragma` | The schema, connections, everything that changes or examines it |
+| `resolve`, `gen`, `expr`, `select`, `flatten`, `where`, `whereloop`, `aggregate`, `window`, `dml`, `trigger` | The compiler: names, the planner, code |
+| `ops`, `vm`, `value`, `number`, `agg`, `func`, `func_table`, `printf`, `date`, `json` | The machine, values and functions |
+| `vtab`, `fts*`, `rtree`, `geopoly` | Virtual tables: those of the program, `pragma_*`, `json_each`, `dbstat`, FTS3, 4 and 5, R-trees |
+| `session` | Changesets |
+| `api` | What `src/node_sqlite.blood` (`sys` ids 340 to 379) uses |
 
 | File in `lib/internal` | Contents |
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
-| `sqlite_sql.js` | A tokenizer, `expandedSQL`, and SQLite's messages for the engine's error codes |
-| `sqlite_functions.js` | Functions and aggregates in JavaScript |
-| `sqlite_session.js` | Sessions, and changesets in SQLite's format |
-| `sqlite_backup.js` | `backup()` |
+| `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
-- **What the engine cannot do** is an error that says "not supported by the SQLite engine of this
-  runtime (bsqlite)" and what it is: `ATTACH`, temporary tables, `WITH RECURSIVE`, `EXPLAIN`, virtual
-  tables other than FTS5, databases in UTF-16. The same goes for `setAuthorizer()` with a function,
-  `createModule()` and `loadExtension()`. An authorizer guessed from the text of a statement would
-  let things through, so there is none.
-- **Functions in JavaScript**: the engine calls none. The statement is run without them to get their
-  arguments, and then again with the results in their place (`Plan`). So they work in SELECT, WHERE
-  and VALUES, and aggregates with and without GROUP BY, but not in windows, indexes and generated
-  columns; in a view or trigger the error comes when it is used.
-- **Pragmas as tables**: `pragma_table_info('t')` and its like are replaced by the rows of the pragma,
-  if the argument is a constant.
-- **Errors**: the engine gives a code and a place, no text. `describe()` finds SQLite's message by
-  looking at the statement and the schema.
-- **An open iterator** keeps the engine from changing tables. When a statement fails for that reason,
-  the rest of the rows of all iterators is read into memory and the statement is run again.
-- **Sessions** copy the tables they watch at the first write, and compare at the end. They cost
-  memory in proportion to these tables.
-- **Files that can be read but not written**: the engine does not write to a database with
-  `auto_vacuum`, with the tables that `ANALYZE` makes, or with things in its schema it cannot parse.
-  Such a database is opened for reading, and a write says why it fails. Opening for writing also
-  checks the whole file, so it takes longer the larger the file is.
-- **`localStorage`**: Node makes its file in UTF-16 and runs `PRAGMA optimize`, so the engine cannot
-  use it as it is. `sqlite_storage.js` reads the pages of such a file itself and writes a new one,
-  which Node also takes; not while another process has it open.
-- `'localtime'` uses the present offset of the time zone for all dates.
-- `stat()` of a statement counts only runs.
+- **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
+  the authorizer of the program; the host answers and steps again. `Conn.prepare` fails with `NEED_AUTH` for each question
+  to the authorizer and is repeated with the answers so far. Only where the engine runs SQL for itself (the content
+  table of an FTS table that is a view with such a function, `compress=` of FTS4) it cannot stop, and says so.
+- **Order of writes** is SQLite's: journal, its directory, database, end of the journal, with a sync between them as
+  `PRAGMA synchronous` says. Locks are those of SQLite too, so other programs may have the file open.
+- **The planner** follows `where.c` with its costs, because the order of rows without `ORDER BY` is visible. It has no
+  Bloom filters, no partial automatic indexes, no partial sorting, no `STAT4`, and no rewriting of `EXISTS` to a join.
+- **Of FTS5** an index is written without doclist-indexes, merges are done at once and not in steps, and deleting
+  securely merges everything. FTS4's automerge joins whole levels. SQLite reads all of it, and the other way round.
+- **Not there**: extensions in C (`loadExtension()` fails), shared cache of databases in memory, the `memdb` VFS, and
+  RBU, although `PRAGMA compile_options` lists it as Node's does.
+- **The authorizer** hears of what the program's statement does, not of the statements that SQLite runs for itself in
+  `ALTER TABLE`, `VACUUM`, `ANALYZE` and FTS tables.
+- **How it was tested**: random statements, scripts and API calls in both programs with the same result asked for, and
+  files that either program made, changed or was killed over, read and checked by the other.
 
 ## WebAssembly
 
