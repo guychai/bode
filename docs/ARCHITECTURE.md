@@ -387,6 +387,9 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   native calls). Both can be done at once, for the functions that end in `Sync`. The generator runs on the main
   thread, so between two calls it may use anything. Calls after the first go to the head of the queue.
 - **Long jobs on files are done in pieces** (512 KB, or 256 entries of a tree), and the next piece waits behind the other jobs.
+  `readFile` is one request up to 512 KB and one for each piece above that, as in Node.
+- **What a request found out is told by the loop itself**, not from within the pool's callback (`endRequest`): a stack trace has ten places,
+  and those of the runtime take them from the program.
 - **What could wait for another process does not take a thread**, unlike in Node: the loop watches pipes and terminals, and tries
   again to open a FIFO that has no reader.
 - **At the end of the process** all jobs are waited for, also those that no thread has begun with, as in Node; `process.abort()` does not wait.
