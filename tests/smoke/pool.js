@@ -178,7 +178,8 @@ function child(seed, mode) {
     },
     async trees() {
       const top = file();
-      await Promise.all([1, 2, 3].map((i) => fs.promises.mkdir(`${top}/a${i}/b`, { recursive: true })));
+      // several of them make the same directories
+      await Promise.all([1, 2, 3, 1, 2, 3, 1].map((i) => fs.promises.mkdir(`${top}/a${i}/b`, { recursive: true })));
       await Promise.all([1, 2, 3].map((i) => fs.promises.writeFile(`${top}/a${i}/b/c`, String(i))));
       await fs.promises.cp(top, `${top}x`, { recursive: true });
       assert.deepStrictEqual((await fs.promises.readdir(`${top}x`, { recursive: true })).sort(), (fs.readdirSync(top, { recursive: true })).sort());
