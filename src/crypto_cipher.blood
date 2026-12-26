@@ -669,6 +669,8 @@ pub struct Cipher {
     // the block that masks the tag (GCM), and OCB's checksum
     j0: [u8; 16], sum: [u8; 16]
     gh: Ghash, poly: Poly1305, key: [u8; 32], ctr: u32
+    // for the instructions of the processor: the round keys for this direction, and the powers of the key of GHASH
+    kit: AesKit = AesKit {}, hk: [u8; 240] = [0; 240], powers: [u8; 128] = [0; 128], raised: bool = false
 }
 
 /// Whether the mode takes its whole input in one call of update
@@ -737,7 +739,75 @@ pub fn Cipher.new(mode: u8, des: bool, enc: bool, key: [u8], iv: [u8], tag_len: 
     }
     .Some(c)
 }
+/// Lets the machine code of crypto_code.blood do what it can of this cipher.
+pub fn Cipher.use_kit(mut c: Cipher, kit: AesKit) {
+    if !kit.ready || c.k.bs != 16 || !(c.mode == M_ECB || c.mode == M_CBC || c.mode == M_CTR || c.mode == M_GCM) { return }
+    c.kit = kit
+    let back = !c.enc && (c.mode == M_ECB || c.mode == M_CBC)
+    let last = c.k.a.rounds
+    for r in 0..last + 1 {
+        // the other code has the constant of the S-box in all round keys but the first of all
+        let x: u8 = if r == (if back { last } else { 0 }) { 0 } else { 0x63 }
+        for i in 0..16 { c.hk[r * 16 + i] = (if back { c.k.a.dk[r * 32 + i] } else { c.k.a.ek[r * 32 + i] }) ^ x }
+    }
+}
+priv fn Cipher.run(mut c: Cipher, code: u64, mut b: [u8]) needs { Native } { aes_run(code, mut c.hk, c.k.a.rounds, mut b, mut c.reg, mut c.powers) }
+
+/// The same as `ctr_xor`.
+priv fn Cipher.ctr_run(mut c: Cipher, mut b: [u8], wide: bool) needs { Native } {
+    let at: u64 = 0
+    while c.pos < 16 && at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+    while at < b.len {
+        let left = (b.len - at) / 16
+        // the code counts in 32 bits
+        let most = 0x100000000 - std.bytes.load_u32_be(c.reg, 12).to_u64()
+        if left > 0 {
+            let n = if wide { std.num.min(left, most) } else { left }
+            c.run(c.kit.ctr, mut b[at..at + n * 16])
+            at = at + n * 16
+        } else {
+            let k: [u8; 16] = [0; 16]
+            c.run(c.kit.ctr, mut k)
+            for i in 0..16 { c.ks[i] = k[i] }
+            c.pos = 0
+            while at < b.len { b[at] = b[at] ^ c.ks[c.pos]; c.pos = c.pos + 1; at = at + 1 }
+        }
+        if wide && std.bytes.load_u32_be(c.reg, 12) == 0 { carry96(mut c.reg) }
+    }
+}
+/// Adds one to what lies above the last 32 bits.
+@overflow(wrap) priv fn carry96(mut b: [u8; 16]) {
+    let i: u64 = 12
+    while i > 0 { i = i - 1; b[i] = b[i] + 1; if b[i] != 0 { break } }
+}
+/// The same as `gcm_auth`; `d` only has to be mutable to have an address.
+priv fn Cipher.gcm_run(mut c: Cipher, mut d: [u8]) needs { Native } {
+    let at: u64 = 0
+    if c.pend.len() > 0 {
+        while c.pend.len() < 16 && at < d.len { c.pend.push(d[at]); at = at + 1 }
+        if c.pend.len() < 16 { return }
+        c.gh.update(c.pend)
+        c.pend.clear()
+    }
+    let e = at + (d.len - at) / 16 * 16
+    if !c.raised {
+        c.raised = true
+        let g = Ghash { h0: c.gh.h0, h1: c.gh.h1, r0: c.gh.r0, r1: c.gh.r1, y0: c.gh.h0, y1: c.gh.h1 }
+        for i in 0..8u64 {
+            let p = g.finish()
+            for k in 0..16 { c.powers[i * 16 + k] = p[k ^ 15] }
+            g.block(0, 0)
+        }
+    }
+    let y = c.gh.finish()
+    aes_run(c.kit.ghash, mut c.hk, c.k.a.rounds, mut d[at..e], mut y, mut c.powers)
+    c.gh.y1 = std.bytes.load_u64_be(y, 0)
+    c.gh.y0 = std.bytes.load_u64_be(y, 8)
+    c.pend.push_bytes(d[e..d.len])
+}
 pub fn Cipher.wipe(mut c: Cipher) {
+    std.mem.volatile_zero_slice(mut c.hk)
+    std.mem.volatile_zero_slice(mut c.powers)
     c.k.wipe()
     c.k2.wipe()
     std.mem.volatile_zero_slice(mut c.key)
@@ -1325,7 +1395,7 @@ pub fn Cipher.gcm_auth(mut c: Cipher, d: [u8]) {
 }
 
 /// Takes data and appends to out what it makes. After an answer other than C_OK out holds nothing new.
-pub fn Cipher.update(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
+pub fn Cipher.update(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 needs { Native } {
     if c.done || (c.begun && one_shot(c.mode)) { return C_STATE }
     let m = c.mode
     let at = out.len()
@@ -1348,7 +1418,8 @@ pub fn Cipher.update(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
         c.pend.clear()
         c.pend.push_bytes(d[used..d.len])
         let e = out.len()
-        if m == M_ECB { c.k.many(c.enc, mut out[at..e]) } else if m == M_CBC { c.cbc(mut out[at..e]) } else { c.ocb(mut out[at..e]) }
+        if c.kit.ready { c.run(if m == M_ECB { if c.enc { c.kit.encrypt } else { c.kit.decrypt } } else if c.enc { c.kit.cbc_enc } else { c.kit.cbc_dec }, mut out[at..e]) }
+        else if m == M_ECB { c.k.many(c.enc, mut out[at..e]) } else if m == M_CBC { c.cbc(mut out[at..e]) } else { c.ocb(mut out[at..e]) }
         return C_OK
     }
     if d.len == 0 { return C_OK }
@@ -1356,10 +1427,16 @@ pub fn Cipher.update(mut c: Cipher, d: [u8], mut out: Vec<u8>) -> u8 {
     if m == M_GCM || m == M_CHACHA_POLY {
         c.total = c.total + d.len
         if c.total > (if m == M_GCM { 0xfffffffe0 } else { 0x3fffffffc0 }) { c.done = true; return C_STATE }
-        if !c.enc { if m == M_GCM { c.gcm_auth(d) } else { c.poly.update(d) } }
+        if !c.enc { if m == M_GCM { if !c.kit.ready { c.gcm_auth(d) } } else { c.poly.update(d) } }
     }
     out.push_bytes(d)
     let e = out.len()
+    if c.kit.ready {
+        if m == M_GCM && !c.enc { c.gcm_run(mut out[at..e]) }
+        c.ctr_run(mut out[at..e], m == M_CTR)
+        if m == M_GCM && c.enc { c.gcm_run(mut out[at..e]) }
+        return C_OK
+    }
     if m == M_CTR { c.ctr_xor(mut out[at..e], true) }
     else if m == M_GCM { c.ctr_xor(mut out[at..e], false) }
     else if m == M_CHACHA20 || m == M_CHACHA_POLY { c.chacha(mut out[at..e]) }

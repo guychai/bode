@@ -30,7 +30,8 @@ Pre-alpha: do not run anything important on it.
 - **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** a worker thread is a process of its own. File system calls run on the main thread, without a pool.
   Loops over numbers, arrays and properties run about as fast as in Node. Large programs such as TypeScript's checker, webpack
-  and Babel take about one and a half to two times Node's CPU time; small ones that mostly allocate, or run promises, are still several times slower.
+  and Babel take about one and a half to two times Node's CPU time; small ones that mostly allocate
+  are still several times slower, and servers take two to three times Node's CPU time for a request.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 

@@ -186,7 +186,56 @@ priv fn Vm.compact(mut vm: Vm, si: u64, keep: u64) {
     }
     vm.maps.data[si].keys.truncate(to)
     vm.maps.data[si].vals.truncate(to)
-    vm.rehash(si)
+    if keep == 0 { vm.rehash(si); return }
+    // of a registry: the next `unregister` makes the table
+    vm.maps.data[si].table = []
+    vm.maps.data[si].used = 0
+}
+
+/// The unregister token of entry `e` of registry `o`; Undef when it has none, or that is gone.
+priv fn Vm.registry_token(vm: Vm, o: u32, e: u64) -> Value {
+    let .Obj(cell) = vm.coll_val(o, e) else { return .Undef }
+    match vm.dense_get(cell, 1) {
+        .Null => vm.coll_key(o, e),
+        .Obj(w) => match vm.objs[w.to_u64()].kind { .WeakRef(t) => t, _ => .Undef },
+        _ => .Undef,
+    }
+}
+
+/// Removes the entries of registry `o` that have this token. The table of a registry finds entries by token: `used` tells
+/// up to where they are in it.
+priv fn Vm.registry_remove(mut vm: Vm, o: u32, token: Value) -> bool {
+    let si = vm.map_slot(o)
+    let n = vm.maps.data[si].keys.len()
+    if n * 2 > vm.maps.data[si].table.len() {
+        let cap: u64 = 16
+        while cap < n * 4 { cap = cap * 2 }
+        vm.maps.data[si].table = Vec.filled(cap, NONE)
+        vm.maps.data[si].used = 1
+    }
+    for e in vm.maps.data[si].used..n {
+        let t = vm.registry_token(o, e)
+        if t is .Undef | .Empty { continue }
+        let h = vm.hash_value(t)
+        table_insert(mut vm.maps.data[si].table, h, e.to_u32())
+    }
+    vm.maps.data[si].used = n
+    let mask = vm.maps.data[si].table.len() - 1
+    let i = vm.hash_value(token) & mask
+    let removed = false
+    vm.coll_hold(o, 1)
+    while vm.maps.data[si].table[i] != NONE {
+        let e = vm.maps.data[si].table[i]
+        if e != TOMB && vm.same_value(vm.registry_token(o, e.to_u64()), token) {
+            vm.coll_remove(o, e.to_u64())
+            vm.maps.data[si].table[i] = TOMB
+            removed = true
+        }
+        i = (i + 1) & mask
+    }
+    vm.coll_hold(o, -1)
+    if n >= 16 && vm.maps.data[si].live * 2 < n { vm.compact(si, 1) }
+    removed
 }
 
 /// Removes entry `e` (leaving a tombstone, or compacting when no iterator is active).
@@ -304,8 +353,8 @@ priv fn Vm.keep_during_job(mut vm: Vm, v: Value) {
     let n = vm.frames.len()
     if n > 0 { if vm.scripts[vm.protos[vm.frames[n - 1].proto.to_u64()].script.to_u64()].library { return } }
     match v {
-        .Obj(o) => { vm.kept.insert(o.to_u64(), true) },
-        .Sym(s) => { vm.kept.insert(s.to_u64() | 0x100000000, true) },
+        .Obj(o) => { vm.kept.insert(o.to_u64(), true); vm.tell_library(CELL_JOBS, true) },
+        .Sym(s) => { vm.kept.insert(s.to_u64() | 0x100000000, true); vm.tell_library(CELL_JOBS, true) },
         _ => {},
     }
 }
@@ -332,6 +381,7 @@ pub fn Vm.clear_dead_weak(mut vm: Vm) {
                 if vm.maps.data[si].vals[e] is .Obj(cell) {
                     vm.node.finalized.push(vm.maps.data[si].vals[0])
                     vm.node.finalized.push(vm.dense_get(cell, 0))
+                    vm.tell_library(CELL_FINALIZED, true)
                 }
             }
             vm.maps.data[si].keys[e] = .Empty
@@ -940,8 +990,8 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
             if !vm.can_be_held_weakly(a0) { fail vm.throw_type("FinalizationRegistry.prototype.register: invalid target") }
             if vm.same_value(a0, a1) { fail vm.throw_type("FinalizationRegistry.prototype.register: target and holdings must not be same") }
             if !vm.can_be_held_weakly(a2) && !(a2 is .Undef) { fail vm.throw_type("FinalizationRegistry.prototype.register: invalid unregister token") }
-            // the token is held weakly too: it is often the target itself
-            let token: Value = if a2 is .Undef { .Undef } else { .Obj(vm.alloc(Kind.WeakRef(a2), .Null, CLASS_OBJECT)) }
+            // the token is held weakly too: null stands for the target itself, as it often is
+            let token: Value = if a2 is .Undef { .Undef } else if vm.same_value(a2, a0) { .Null } else { .Obj(vm.alloc(Kind.WeakRef(a2), .Null, CLASS_OBJECT)) }
             let cell = vm.new_array([a1, token])
             vm.coll_append(o, a0, .Obj(cell), false)
             .Undef
@@ -949,23 +999,7 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
         82 => {
             let o = vm.this_coll(this, 4, "FinalizationRegistry.prototype.unregister")?
             if !vm.can_be_held_weakly(a0) { fail vm.throw_type("Invalid unregisterToken") }
-            let removed = false
-            vm.coll_hold(o, 1)
-            let i: u64 = 1
-            while i < vm.coll_len(o) {
-                let kv = vm.coll_key(o, i)
-                if !(kv is .Empty) {
-                    let cell = vm.coll_val(o, i)
-                    if cell is .Obj(co) {
-                        let slot = vm.dense_get(co, 1)
-                        let tok = if slot is .Obj(wo) { match vm.objs[wo.to_u64()].kind { .WeakRef(t) => t, _ => Value.Undef } } else { Value.Undef }
-                        if vm.same_value(tok, a0) { vm.coll_remove(o, i); removed = true }
-                    }
-                }
-                i += 1
-            }
-            vm.coll_hold(o, -1)
-            .Bool(removed)
+            .Bool(vm.registry_remove(o, a0))
         },
         // ---- Object.groupBy
         90 => {

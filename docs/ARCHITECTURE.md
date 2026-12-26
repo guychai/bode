@@ -95,8 +95,16 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
 - **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
   (`defer.blood`). A compile error in a library function therefore only shows when it is called.
-- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers. The
-  library falls back to its JavaScript for arguments that need an error or a conversion.
+- **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
+  slices them, and takes chunks from descriptors. Each does the usual case and otherwise says that it did not: the
+  library then falls back to its JavaScript, which also makes the errors.
+- **JSON**: `parse` remembers the last objects as models, and compares the next names in the text with those of the model
+  instead of looking them up. `stringify` first tries `json_plain`, which writes what needs no function of the
+  program (no accessor, `toJSON` or proxy) in one go and takes it back when it meets something else.
+- **Fields of classes** that are constants, `[]` or `{}` have no function (`plain_field`). When all fields of a class are,
+  the first instance leaves its shapes before and after in the record of the class, and later ones get all fields at once (`add_fields`).
+- **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
+- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
@@ -236,8 +244,11 @@ through `start_async_fn` (from `invoke`, never as an inline frame) so a throw ou
 rejects the promise; `coroutine_continue` handles each outcome (await → `wait_for`: one reaction
 record whose handler is the coroutine itself, or native closures holding it while promise hooks are on; async generator
 yields settle the request queue).
-Promise reactions are null-prototype records; the job queue (`vm.jobs`) is drained FIFO by
-`run_jobs` after the script. The GC traces suspended frames through `mark_kind`.
+The reactions of a pending promise are four values each in its `elems`: the two handlers (the first is the coroutine
+for `await`), what to settle, and the async context. What to settle is the promise itself; only for a promise of a subclass, or while hooks
+are on, an array of promise, resolving functions and the promise that hooks see (`reaction_target`). Resolving functions are not
+made when nobody can get hold of them. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
+from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
 
 ## Buffers and typed arrays
 
@@ -435,7 +446,9 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_hash.blood` | Hashes and extendable outputs behind one `Digest`, HMAC, PBKDF2, HKDF, KMAC, cSHAKE, KangarooTwelve |
 | `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
+| `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
+| `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
@@ -458,6 +471,12 @@ Node's tests find out whether there is cryptography.
   ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
+- **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
+  (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
+  the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
+  secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
+- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`). `mul_base` reads every entry of a
+  window for each digit and starts from a point with random coordinates, like the general method.
 - **Not constant time**:
   - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
   - making keys: the search for RSA, DSA and Diffie-Hellman primes, with its sieve, its primality tests and
@@ -1030,6 +1049,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_mark` | The collector's marking and sweeping |
+| `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -1096,6 +1116,16 @@ Rules for changes elsewhere:
 - `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
 - A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
   before it uses rax, rcx, rdx or the flags.
+
+**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
+`regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
+of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
+to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
+entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
+leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
+compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
+2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
+A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.

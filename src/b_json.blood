@@ -24,10 +24,19 @@ pub fn Vm.native_json(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
     match id - N_JSON {
         0 => {
             let s = vm.to_string(a0)?
-            let u = vm.units(s)
-            let p = JsonParser { u, pos: 0 }
+            if !vm.is_callable(a1) {
+                // without a copy of the text: nobody looks at the string meanwhile, as errors are only made the second time
+                if vm.strs[s.to_u64()].buf == NONE {
+                    let p = JsonParser { u: std.mem.take(mut vm.strs[s.to_u64()].own), pos: 0, quiet: true }
+                    let r = try vm.json_parse_text(mut p)
+                    vm.strs[s.to_u64()].own = std.mem.take(mut p.u)
+                    if r is .Ok(v) { return v }
+                }
+                let p = JsonParser { u: vm.units(s), pos: 0 }
+                return vm.json_parse_text(mut p)?
+            }
+            let p = JsonParser { u: vm.units(s), pos: 0 }
             let v = vm.json_parse_text(mut p)?
-            if !vm.is_callable(a1) { return v }
             let root = vm.new_object()
             vm.handles.push(.Obj(root))
             vm.put(root, .Atom(A_EMPTY), v, F_DEFAULT)
@@ -63,7 +72,14 @@ pub fn Vm.native_json(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
 
 // ---------------------------------------------------------------- parse
 
-pub struct JsonParser { u: Vec<u16>, pos: u64 }
+pub struct JsonParser {
+    u: Vec<u16>
+    pos: u64
+    /// Only says that something is wrong.
+    quiet: bool = false
+    /// The name being looked up.
+    name: Vec<u16> = []
+}
 
 priv fn JsonParser.ws(mut p: JsonParser) {
     while p.pos < p.u.len() {
@@ -85,12 +101,14 @@ priv fn JsonParser.at(p: JsonParser) -> str {
 
 /// A syntax error described by `what`.
 priv fn Vm.json_expected(mut vm: Vm, p: JsonParser, what: str) -> Throw {
+    if p.quiet { return Throw {} }
     let at = p.at()
     vm.throw_syntax(if what.ends_with("after") { "$what $at" } else { "$what in $at" })
 }
 
 /// A token that cannot start a value.
 priv fn Vm.json_err(mut vm: Vm, p: JsonParser) -> Throw {
+    if p.quiet { return Throw {} }
     let n = p.u.len()
     if p.pos >= n { return vm.throw_syntax("Unexpected end of JSON input") }
     let c = p.u[p.pos]
@@ -101,11 +119,11 @@ priv fn Vm.json_err(mut vm: Vm, p: JsonParser) -> Throw {
     let end = p.pos + 1
     if c >= 0xD800 && c < 0xDC00 && end < n { end += 1 }
     let tok = utf8_of(p.u[p.pos..end])
-    if n <= 40 { return vm.throw_syntax("Unexpected token '$tok', \"$whole\" is not valid JSON") }
-    let from: u64 = if p.pos > 10 { p.pos - 10 } else { 0 }
+    if n <= 20 { return vm.throw_syntax("Unexpected token '$tok', \"$whole\" is not valid JSON") }
+    let from: u64 = if p.pos >= 10 { p.pos - 10 } else { 0 }
     let to = std.num.min(p.pos + 10, n)
     let part = utf8_of(p.u[from..to])
-    vm.throw_syntax("Unexpected token '$tok', ${if from > 0 { "..." } else { "" }}\"$part\"${if to < n { "..." } else { "" }} is not valid JSON")
+    vm.throw_syntax("Unexpected token '$tok', ${if p.pos >= 10 { "..." } else { "" }}\"$part\"${if to < n { "..." } else { "" }} is not valid JSON")
 }
 
 pub fn Vm.json_parse_text(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails { Throw } {
@@ -130,15 +148,99 @@ priv struct JsonOpen {
     object: u32
     /// The name whose value comes next.
     key: PropKey
-    elems: Vec<Value>
+    /// Of an array, where its elements begin in `vals`.
+    from: u64
+    /// An object that had the same names so far, or NONE: the names need not be looked up then, nor the shape.
+    model: u32
+}
+
+/// What is kept from one use of JSON to the next.
+pub struct JsonCache {
+    /// Atoms by a few of their units; whether one is still what it was must be looked at.
+    names: Vec<u32> = []
+    /// Room to write in.
+    out: Vec<u16> = []
+}
+
+priv const JSON_NAMES: u64 = 256
+
+@inline
+priv fn same_units(a: [u16], b: [u16]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// So many objects are remembered as models.
+priv const JSON_MODELS: u64 = 8
+
+/// The name of property `n` of an object like `model`, if it comes next in the text.
+@inline
+priv fn Vm.json_known_key(vm: Vm, mut p: JsonParser, model: u32, n: u64) -> Option<PropKey> {
+    let m = model.to_u64()
+    if n >= vm.objs[m].props.len() { return .None }
+    let key = vm.objs[m].props[n].key
+    let .Atom(a) = key else { return .None }
+    let name = vm.chars(a)
+    let from = p.pos + 1
+    if from + name.len() >= p.u.len() || p.u[from + name.len()] != 34 { return .None }
+    for i in 0..name.len() {
+        let c = name[i]
+        if p.u[from + i] != c || c < 32 || c == 34 || c == 92 { return .None }
+    }
+    p.pos = from + name.len() + 1
+    .Some(key)
 }
 
 /// The name of a property and the colon after it, up to the value.
-priv fn Vm.json_key(mut vm: Vm, mut p: JsonParser, first: bool) -> PropKey needs { Io } fails { Throw } {
+priv fn Vm.json_key(mut vm: Vm, mut p: JsonParser, first: bool, o: u32, mut model: u32, models: Vec<u32>) -> PropKey needs { Io } fails { Throw } {
     p.ws()
     if p.peek() != 34 { fail vm.json_expected(p, if first { "Expected property name or '}'" } else { "Expected double-quoted property name" }) }
-    let ku = vm.json_string_units(mut p)?
-    let a = vm.intern(ku)
+    let known: Option<PropKey> = .None
+    if first {
+        for m in models {
+            known = vm.json_known_key(mut p, m, 0)
+            if known is .Some(_) {
+                model = m
+                vm.objs[o.to_u64()].shape = NO_SHAPE
+                vm.objs[o.to_u64()].props = Vec.with_capacity(vm.objs[m.to_u64()].props.len())
+                break
+            }
+        }
+    } else if model != NONE {
+        known = vm.json_known_key(mut p, model, vm.objs[o.to_u64()].props.len())
+        if known is .None { model = NONE }
+    }
+    if known is .Some(k) {
+        p.ws()
+        if p.peek() != 58 { fail vm.json_expected(p, "Expected ':' after property name") }
+        p.pos += 1
+        p.ws()
+        return k
+    }
+    let end = plain_end(p.u.view_of(), p.pos + 1)
+    let a: u32 = 0
+    let found: Option<u32> = .None
+    if end < p.u.len() && p.u[end] == 34 {
+        let size = end - p.pos - 1
+        // names come again and again: one look at a small table finds most of them
+        let slot = if size == 0 { 0u64 } else { (size * 37 + p.u[p.pos + 1].to_u64() * 5 + p.u[end - 1].to_u64() * 11 + p.u[p.pos + 1 + size / 2].to_u64() * 3) % JSON_NAMES }
+        if vm.json.names.len() == 0 { vm.json.names = Vec.filled(JSON_NAMES, NONE) }
+        let guess = vm.json.names[slot].to_u64()
+        if guess < vm.strs.len() && vm.strs[guess].atom && same_units(vm.strs[guess].own.view_of(), p.u[p.pos + 1..end]) { found = .Some(guess.to_u32()) }
+        else {
+            p.name.clear()
+            append_units(mut p.name, p.u[p.pos + 1..end])
+            if vm.atoms.get_view(p.name) is .Some(id) { found = .Some(id.to_owned()); vm.json.names[slot] = id.to_owned() }
+        }
+    }
+    if found is .Some(id) {
+        a = id
+        p.pos = end + 1
+    } else {
+        let ku = vm.json_string_units(mut p)?
+        a = vm.intern(ku)
+    }
     p.ws()
     if p.peek() != 58 { fail vm.json_expected(p, "Expected ':' after property name") }
     p.pos += 1
@@ -149,6 +251,9 @@ priv fn Vm.json_key(mut vm: Vm, mut p: JsonParser, first: bool) -> PropKey needs
 /// Any value; how deep it nests makes no difference.
 priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails { Throw } {
     let open: Vec<JsonOpen> = []
+    let vals: Vec<Value> = []
+    let models: Vec<u32> = []
+    let turn: u64 = 0
     loop {
         let c = p.peek()
         let v = Value.Undef
@@ -157,8 +262,9 @@ priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails
             let o = vm.new_object()
             p.ws()
             if p.peek() != 125 {
-                let key = vm.json_key(mut p, true)?
-                open.push(JsonOpen { object: o, key, elems: [] })
+                let model = NONE
+                let key = vm.json_key(mut p, true, o, mut model, models)?
+                open.push(JsonOpen { object: o, key, from: 0, model })
                 continue
             }
             p.pos += 1
@@ -167,7 +273,7 @@ priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails
             p.pos += 1
             p.ws()
             if p.peek() != 93 {
-                open.push(JsonOpen { object: NONE, key: .Idx(0), elems: [] })
+                open.push(JsonOpen { object: NONE, key: .Idx(0), from: vals.len(), model: NONE })
                 continue
             }
             p.pos += 1
@@ -179,27 +285,37 @@ priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails
             if n == 0 { return v }
             let o = open[n - 1].object
             if o == NONE {
-                open[n - 1].elems.push(v)
+                vals.push(v)
                 p.ws()
                 let d = p.peek()
                 if d == 44 { p.pos += 1; p.ws(); break }
                 if d != 93 { fail vm.json_expected(p, "Expected ',' or ']' after array element") }
                 p.pos += 1
-                v = .Obj(vm.new_array(std.mem.take(mut open[n - 1].elems)))
+                let from = open[n - 1].from
+                v = .Obj(vm.new_array(vals[from..].to_vec()))
+                vals.truncate(from)
             } else {
                 let k = open[n - 1].key
-                let pi = vm.find_prop(o, k)
-                if pi == NONE {
+                let model = open[n - 1].model
+                let pi = if model == NONE { vm.find_prop(o, k) } else { NONE }
+                if model != NONE {
+                    vm.objs[o.to_u64()].props.push(Prop { key: k, value: v, setter: NONE, flags: F_DEFAULT })
+                } else if pi == NONE {
                     vm.push_prop(o, Prop { key: k, value: v, setter: NONE, flags: F_DEFAULT })
                 } else {
                     vm.objs[o.to_u64()].props[pi.to_u64()].value = v
                 }
                 p.ws()
                 let d = p.peek()
-                if d == 44 { p.pos += 1; open[n - 1].key = vm.json_key(mut p, false)?; break }
+                if d == 44 { p.pos += 1; open[n - 1].key = vm.json_key(mut p, false, o, mut model, models)?; open[n - 1].model = model; break }
                 if d != 125 { fail vm.json_expected(p, "Expected ',' or '}' after property value") }
                 p.pos += 1
                 v = .Obj(o)
+                let count = vm.objs[o.to_u64()].props.len()
+                if model != NONE && count == vm.objs[model.to_u64()].props.len() { vm.objs[o.to_u64()].shape = vm.objs[model.to_u64()].shape }
+                else if count <= PROPS_LINEAR {
+                    if models.len() < JSON_MODELS { models.push(o) } else { models[turn % JSON_MODELS] = o; turn += 1 }
+                }
             }
             open.truncate(n - 1)
         }
@@ -225,6 +341,17 @@ priv fn Vm.json_scalar(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fail
             let n: f64 = 0.0
             while end < p.u.len() && p.u[end] >= 48 && p.u[end] <= 57 && end - from < 16 { n = n * 10.0 + (p.u[end] - 48).to_f64(); end += 1 }
             let next: u16 = if end < p.u.len() { p.u[end] } else { 0 }
+            if next == 46 && end > from {
+                // a fraction of few digits is the quotient of two exact numbers, rounded once
+                let at = end + 1
+                while at < p.u.len() && p.u[at] >= 48 && p.u[at] <= 57 && at - from < 17 { n = n * 10.0 + (p.u[at] - 48).to_f64(); at += 1 }
+                let after: u16 = if at < p.u.len() { p.u[at] } else { 0 }
+                if at > end + 1 && at - from <= 16 && !(after >= 48 && after <= 57) && after != 101 && after != 69 && p.u[from] != 48 {
+                    p.pos = at
+                    let x = n / POWERS_OF_TEN[at - end - 1]
+                    return .Num(if c == 45 { -x } else { x })
+                }
+            }
             if end > from && end - from < 16 && p.u[from] != 48 && next != 46 && next != 101 && next != 69 {
                 p.pos = end
                 return .Num(if c == 45 { -n } else { n })
@@ -258,6 +385,35 @@ priv fn Vm.json_scalar(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fail
     fail vm.json_err(p)
 }
 
+priv const POWERS_OF_TEN: [f64; 17] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000.0, 1000000.0, 10000000.0, 100000000.0, 1000000000.0, 10000000000.0, 100000000000.0,
+    1000000000000.0, 10000000000000.0, 100000000000000.0, 1000000000000000.0, 10000000000000000.0]
+
+/// Where the characters that stand for themselves in a JSON string end: at a quote, a backslash, a control character, or the end.
+priv fn plain_end(u: [u16], from: u64) -> u64 {
+    let i = from
+    while i + 16 <= u.len() {
+        let odd: u16 = 0
+        for k in 0..16u64 { let c = u[i + k]; odd |= if c < 32 || c == 34 || c == 92 { 1u16 } else { 0u16 } }
+        if odd != 0 { break }
+        i += 16
+    }
+    while i < u.len() && u[i] != 34 && u[i] != 92 && u[i] >= 32 { i += 1 }
+    i
+}
+
+/// Where the characters end that are written as they are.
+priv fn written_as_is(u: [u16], from: u64) -> u64 {
+    let i = from
+    while i + 16 <= u.len() {
+        let odd: u16 = 0
+        for k in 0..16u64 { let c = u[i + k]; odd |= if c < 32 || c == 34 || c == 92 || c & 0xF800 == 0xD800 { 1u16 } else { 0u16 } }
+        if odd != 0 { break }
+        i += 16
+    }
+    while i < u.len() && u[i] >= 32 && u[i] != 34 && u[i] != 92 && u[i] & 0xF800 != 0xD800 { i += 1 }
+    i
+}
+
 priv fn hex16(c: u16) -> i32 {
     if c >= 48 && c <= 57 { return (c - 48).to_i32() }
     if c >= 97 && c <= 102 { return (c - 87).to_i32() }
@@ -269,8 +425,7 @@ priv fn hex16(c: u16) -> i32 {
 priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { Io } fails { Throw } {
     p.pos += 1
     // most strings have no escapes: take them in one piece
-    let end = p.pos
-    while end < p.u.len() && p.u[end] != 34 && p.u[end] != 92 && p.u[end] >= 32 { end += 1 }
+    let end = plain_end(p.u.view_of(), p.pos)
     let out = p.u[p.pos..end].to_vec()
     p.pos = end
     while true {
@@ -280,6 +435,7 @@ priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { 
         if c < 32 { fail vm.json_expected(p, "Bad control character in string literal") }
         if c != 92 { out.push(c); p.pos += 1; continue }
         p.pos += 1
+        if p.pos >= p.u.len() { fail vm.json_err(p) }
         let e = p.peek()
         p.pos += 1
         match e {
@@ -301,7 +457,8 @@ priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { 
                 p.pos += 4
                 out.push(v.to_u16())
             },
-            _ => { p.pos -= 1; fail vm.json_expected(p, "Bad escaped character") },
+            // (as in V8, which has a table for the first 256 characters)
+            _ => { p.pos -= 1; if e > 255 { fail vm.json_err(p) }; fail vm.json_expected(p, "Bad escaped character") },
         }
     }
     out
@@ -437,6 +594,8 @@ pub struct JsonOut {
     levels: Vec<JsonLevel>
     /// Those of `stack` after the first JSON_NEAR.
     far: Set<u32>
+    /// What `json_plain` wrote in vain.
+    wasted: u64 = 0
     /// How many there may be. Without functions of the program they are all different objects, so that this ends by itself;
     /// functions can go on making new ones.
     most: u64
@@ -510,6 +669,15 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
         let m = if u.len() > 10 { 10 } else { u.len() }
         for i in 0..m { st.gap.push(u[i]) }
     }
+    if !(vm.is_callable(value)) {
+        st.out = std.mem.take(mut vm.json.out)
+        let done = vm.json_try_plain(mut st, value)
+        let text: Vec<u16> = []
+        if done && st.out.len() <= 16384 { text = st.out[..].to_vec() } else if done { text = std.mem.take(mut st.out) }
+        if st.out.cap() <= 65536 { st.out.clear(); vm.json.out = std.mem.take(mut st.out) }
+        st.out = []
+        if done { return vm.new_str(move text) }
+    }
     let wrapper = vm.new_object()
     vm.handles.push(.Obj(wrapper))
     vm.put(wrapper, .Atom(A_EMPTY), value, F_DEFAULT)
@@ -541,6 +709,128 @@ priv fn Vm.circle_text(vm: Vm, st: JsonOut, start: u64, key: PropKey) -> str {
         else if i == start + 3 { out = "$out\n    |     ..." }
     }
     "$out\n    --- ${vm.circle_step(key)} closes the circle"
+}
+
+/// So deep `json_plain` goes.
+priv const PLAIN_DEPTH: u64 = 32
+
+/// Appends the text of a value if that takes no function of the program and nothing unusual. False when it does; `out` then has a part of it.
+/// `around` are the objects it lies in, `tame` prototypes known to have no toJSON.
+priv fn Vm.json_plain(vm: Vm, mut out: Vec<u16>, v: Value, gap: [u16], outside: u64, mut around: Vec<u32>, mut tame: Vec<Value>) -> bool {
+    match v {
+        .Str(s) => { vm.json_quote_str(mut out, s); return true },
+        .Num(n) => {
+            if n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { push_whole(mut out, n.to_u32()) }
+            else if n < 0.0 && n > -1000000000.0 && (-n).to_u32().to_f64() == -n { out.push(45); push_whole(mut out, (-n).to_u32()) }
+            else if std.f64.is_finite(n) { append_units(mut out, number_to_units(n).view_of()) } else { push_ascii(mut out, "null") }
+            return true
+        },
+        .Bool(b) => { push_ascii(mut out, if b { "true" } else { "false" }); return true },
+        .Null => { push_ascii(mut out, "null"); return true },
+        .Obj(_) => {},
+        _ => return false,
+    }
+    let o = v.obj_id()
+    let i = o.to_u64()
+    if around.len() >= PLAIN_DEPTH || out.len() > MAX_STRING { return false }
+    for x in around { if x == o { return false } }
+    let is_array = match vm.objs[i].kind {
+        .Ordinary => { if vm.objs[i].class != CLASS_OBJECT || vm.objs[i].elems.len() != 0 { return false }; false },
+        .Array { len, .. } => { if len.to_u64() != vm.objs[i].elems.len() || vm.objs[i].props.len() != 0 { return false }; true },
+        _ => return false,
+    }
+    let proto = vm.objs[i].proto
+    let known = false
+    for x in tame { if vm.same_value(x, proto) { known = true; break } }
+    if !known {
+        if !vm.lacks_tojson(proto) { return false }
+        tame.push(proto)
+    }
+    around.push(o)
+    let depth = outside + around.len()
+    let any = false
+    if is_array {
+        out.push(91)
+        for k in 0..vm.objs[i].elems.len() {
+            let e = vm.objs[i].elems[k]
+            if any { out.push(44) }
+            any = true
+            new_json_line(mut out, gap, depth)
+            if e is .Undef | .Sym(_) || vm.is_callable(e) { push_ascii(mut out, "null") }
+            else if e is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { push_whole(mut out, n.to_u32()) }
+            else if !vm.json_plain(mut out, e, gap, outside, mut around, mut tame) { return false }
+        }
+    } else {
+        out.push(123)
+        for k in 0..vm.objs[i].props.len() {
+            let p = vm.objs[i].props[k]
+            let .Atom(name) = p.key else { if p.key is .Sym(_) { continue } else { return false } }
+            if p.flags & F_ACCESSOR != 0 || name == A_TOJSON { return false }
+            if p.flags & F_ENUMERABLE == 0 || p.value is .Undef | .Sym(_) || vm.is_callable(p.value) { continue }
+            if any { out.push(44) }
+            any = true
+            new_json_line(mut out, gap, depth)
+            vm.json_quote_str(mut out, name)
+            out.push(58)
+            if gap.len() > 0 { out.push(32) }
+            if !vm.json_plain(mut out, p.value, gap, outside, mut around, mut tame) { return false }
+        }
+    }
+    around.truncate(around.len() - 1)
+    if any { new_json_line(mut out, gap, depth - 1) }
+    out.push(if is_array { 93 } else { 125 })
+    true
+}
+
+/// Whether nothing named toJSON is found from `proto` on, among objects that just have properties.
+priv fn Vm.lacks_tojson(vm: Vm, proto: Value) -> bool {
+    let at = proto
+    for _ in 0..16u64 {
+        let .Obj(o) = at else { return true }
+        if !(vm.objs[o.to_u64()].kind is .Ordinary | .Array { .. }) || vm.find_prop(o, .Atom(A_TOJSON)) != NONE { return false }
+        at = vm.objs[o.to_u64()].proto
+    }
+    false
+}
+
+@inline
+priv fn new_json_line(mut out: Vec<u16>, gap: [u16], depth: u64) {
+    if gap.len() == 0 { return }
+    out.push(10)
+    for _ in 0..depth { append_units(mut out, gap) }
+}
+
+priv fn push_whole(mut out: Vec<u16>, n: u32) {
+    if n < 10 { out.push(48 + n.to_u16()); return }
+    let size: u64 = 1
+    let most: u64 = 10
+    while n.to_u64() >= most { most = most * 10; size += 1 }
+    let at = out.len()
+    for _ in 0..size { out.push(48) }
+    let rest = n
+    let i = at + size
+    while i > at { i -= 1; out[i] = 48 + (rest % 10).to_u16(); rest = rest / 10 }
+}
+
+/// json_quote of a string: most go in one piece.
+priv fn Vm.json_quote_str(vm: Vm, mut out: Vec<u16>, s: u32) {
+    let u = vm.chars(s)
+    if written_as_is(u, 0) < u.len() { json_quote(mut out, u); return }
+    out.push(34)
+    vm.append_str(mut out, s)
+    out.push(34)
+}
+
+/// `json_plain` for all of `v`, a part of what is written. What it wrote is taken back when it does not work; that must not happen too often.
+priv fn Vm.json_try_plain(vm: Vm, mut st: JsonOut, v: Value) -> bool {
+    if !(st.replacer is .Undef) || st.has_list || st.wasted > st.out.len() / 2 + 4000 || st.out.len() > MAX_STRING { return false }
+    let mark = st.out.len()
+    let around: Vec<u32> = []
+    let tame: Vec<Value> = []
+    if vm.json_plain(mut st.out, v, st.gap.view_of(), st.levels.len(), mut around, mut tame) { return true }
+    st.wasted += st.out.len() - mark + 16
+    st.out.truncate(mark)
+    false
 }
 
 /// SerializeJSONProperty: appends the serialization, of an object only the beginning. JS_NOTHING when the value is undefined.
@@ -586,6 +876,7 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
         .BigInt(_) => fail vm.throw_type("Do not know how to serialize a BigInt"),
         .Obj(o) => {
             if vm.is_callable(value) { return JS_NOTHING }
+            if vm.json_try_plain(mut st, value) { return JS_WRITTEN }
             let handles = vm.handles.len()
             vm.handles.push(value)
             for i in 0..std.num.min(st.stack.len(), JSON_NEAR) { if st.stack[i] == o { fail vm.throw_type(vm.circle_text(st, i, key)) } }
@@ -693,8 +984,7 @@ pub fn json_quote(mut out: Vec<u16>, u: [u16]) {
     let i: u64 = 0
     while i < n {
         // characters that stand for themselves go in one piece
-        let plain = i
-        while plain < n && u[plain] >= 32 && u[plain] != 34 && u[plain] != 92 && (u[plain] < 0xD800 || u[plain] > 0xDFFF) { plain += 1 }
+        let plain = written_as_is(u, i)
         if plain > i {
             append_units(mut out, u[i..plain])
             i = plain
