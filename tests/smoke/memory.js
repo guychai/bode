@@ -47,4 +47,12 @@ kept.forEach((k, i) => {
   assert(k.r.test('kept' + i) && !k.r.test('kept'));
   assert(k.e.stack.includes('memory.js'));
 });
+
+// The target of a WeakRef stays while the code that made it runs.
+for (let i = 0; i < 3000; i++) {
+  const ref = new WeakRef({ i });
+  let junk;
+  for (let k = 0; k < 300; k++) junk = { k, junk: [] };
+  assert.strictEqual(ref.deref()?.i, i);
+}
 console.log('ok');

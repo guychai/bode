@@ -125,7 +125,7 @@ take very different amounts:
   compiler and patterns of regular expressions have no `vm`: they get the floor as a number and fail with `TOO_DEEP`,
   which `throw_syntax` turns into a `RangeError`.
 - Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
-  limits, and each worker has its own.
+  limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
   `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
 - `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
@@ -198,6 +198,9 @@ positions, source), atoms, symbols, programs of RegExps and records of modules.
 - Blood code may keep an atom, symbol or function in a local variable while it runs JavaScript: a tidy collection takes everything on the native stack
   for such numbers. **What is in a `Vec` is not seen.** Lists from `own_property_keys` are put on `vm.handles` for that reason; other lists that live
   across a call into JavaScript have to go there too.
+
+What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
+an addon refers to one, even weakly: it could see that.
 
 `BODE_GC=always` makes every collection tidy, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
 then shows soon: run the test suites with it after changes here.
