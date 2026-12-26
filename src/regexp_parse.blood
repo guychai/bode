@@ -72,7 +72,10 @@ pub struct RxParser {
     total_groups: u32 = 0
     /// Name of each group (index = group number - 1); empty when unnamed.
     names: Vec<Vec<u16>> = []
+    /// Of the named ones: where each is.
     name_paths: Vec<Vec<u64>> = []
+    /// The groups with a name.
+    named_at: Map<Vec<u16>, Vec<u64>> = Map.new()
     path: Vec<u64> = []
     disj_count: u64 = 0
     ref_names: Vec<Vec<u16>> = []
@@ -80,6 +83,8 @@ pub struct RxParser {
     /// Case folding pairs (v+i mode folds class operands eagerly).
     fold_from: Vec<u32> = []
     fold_to: Vec<u32> = []
+    /// Where the stack ends for recursion (stack.blood).
+    floor: u64
 }
 
 /// Adds the pattern to a message: "Invalid regular expression: /(/u: Unterminated group".
@@ -130,13 +135,13 @@ pub fn rx_source_elems(src: [u16], unicode: bool) -> Vec<u32> {
     out
 }
 
-pub fn RxParser.new(src: [u16], flags: u32) -> RxParser {
+pub fn RxParser.new(src: [u16], flags: u32, floor: u64) -> RxParser {
     let u = (flags & (RXF_U | RXF_V)) != 0
     let mods: u8 = 0
     if (flags & RXF_I) != 0 { mods = mods | RXM_I }
     if (flags & RXF_M) != 0 { mods = mods | RXM_M }
     if (flags & RXF_S) != 0 { mods = mods | RXM_S }
-    RxParser { src: rx_source_elems(src, u), u, v: (flags & RXF_V) != 0, mods }
+    RxParser { src: rx_source_elems(src, u), u, v: (flags & RXF_V) != 0, mods, floor }
 }
 
 // ---------------------------------------------------------------- range sets
@@ -409,7 +414,7 @@ priv fn RxParser.prescan(mut p: RxParser) {
 // ---------------------------------------------------------------- grammar
 
 /// Parses the whole pattern; returns the root node.
-pub fn RxParser.parse(mut p: RxParser) -> u32 fails { RxError } {
+pub fn RxParser.parse(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
     p.prescan()
     let root = p.parse_disjunction()?
     if !p.eof() {
@@ -431,7 +436,13 @@ pub fn RxParser.parse(mut p: RxParser) -> u32 fails { RxError } {
     root
 }
 
-priv fn RxParser.parse_disjunction(mut p: RxParser) -> u32 fails { RxError } {
+/// V8 calls a full stack a pattern that is too large.
+priv fn RxParser.stack_check(p: RxParser) needs { Stack } fails { RxError } {
+    if stack_here() < p.floor { fail rx_err("Regular expression too large") }
+}
+
+priv fn RxParser.parse_disjunction(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
+    p.stack_check()?
     let id = p.disj_count
     p.disj_count += 1
     let alts: Vec<u32> = []
@@ -448,7 +459,7 @@ priv fn RxParser.parse_disjunction(mut p: RxParser) -> u32 fails { RxError } {
     p.add(RxNode { kind: RK_ALT, kids: alts })
 }
 
-priv fn RxParser.parse_alternative(mut p: RxParser) -> u32 fails { RxError } {
+priv fn RxParser.parse_alternative(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
     let terms: Vec<u32> = []
     while !p.eof() && p.peek() != '|' && p.peek() != ')' {
         let t = p.parse_term()?
@@ -500,7 +511,7 @@ priv fn RxParser.at_quantifier(p: RxParser) -> bool {
     false
 }
 
-priv fn RxParser.parse_term(mut p: RxParser) -> u32 fails { RxError } {
+priv fn RxParser.parse_term(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
     let c = p.peek()
     let mods = p.mods
     if c == '^' || c == '$' || (c == '\\' && (p.peek_at(1) == 'b' || p.peek_at(1) == 'B')) {
@@ -563,7 +574,7 @@ priv fn RxParser.parse_quantifier(mut p: RxParser, atom: u32, before: u32) -> u3
     p.add(RxNode { kind: RK_QUANT, kids: [atom], min, max, flag: greedy, a: before, b: p.ngroups - before, mods: p.mods })
 }
 
-priv fn RxParser.parse_atom(mut p: RxParser) -> u32 fails { RxError } {
+priv fn RxParser.parse_atom(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
     let c = p.peek()
     let mods = p.mods
     if c == '.' {
@@ -603,7 +614,7 @@ priv fn RxParser.class_node(mut p: RxParser, move s: Vec<u32>, move strs: Vec<Ve
     p.add(RxNode { kind: RK_CLASS_STR, a: si, b: ti, mods: p.mods })
 }
 
-priv fn RxParser.parse_group(mut p: RxParser) -> u32 fails { RxError } {
+priv fn RxParser.parse_group(mut p: RxParser) -> u32 needs { Stack } fails { RxError } {
     p.pos += 1
     if p.peek() == '?' {
         let c2 = p.peek_at(1)
@@ -646,16 +657,17 @@ priv fn RxParser.parse_group(mut p: RxParser) -> u32 fails { RxError } {
     p.finish_capture([])?
 }
 
-priv fn RxParser.finish_capture(mut p: RxParser, move name: Vec<u16>) -> u32 fails { RxError } {
+priv fn RxParser.finish_capture(mut p: RxParser, move name: Vec<u16>) -> u32 needs { Stack } fails { RxError } {
     p.ngroups += 1
     let g = p.ngroups
     if name.len() > 0 {
-        for j in 0..p.names.len() {
-            if p.names[j] == name && p.might_both_participate(j) { fail rx_err("Duplicate capture group name") }
-        }
+        let same: Vec<u64> = match p.named_at.get_view(name) { .Some(l) => l.to_owned(), .None => [] }
+        for j in same { if p.might_both_participate(j) { fail rx_err("Duplicate capture group name") } }
+        same.push(p.names.len())
+        p.named_at.insert(name.clone(), same)
     }
+    p.name_paths.push(if name.len() > 0 { p.path.clone() } else { [] })
     p.names.push(name)
-    p.name_paths.push(p.path.clone())
     let body = p.parse_disjunction()?
     if p.peek() != ')' { fail rx_err("Unterminated group") }
     p.pos += 1
@@ -1029,7 +1041,7 @@ priv fn is_class_set_reserved_punct(c: u32) -> bool {
 }
 
 /// After `[` in v mode. Returns (set, strings, may_contain_strings).
-priv fn RxParser.parse_vclass(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) fails { RxError } {
+priv fn RxParser.parse_vclass(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) needs { Stack } fails { RxError } {
     let inv = false
     if p.peek() == '^' { inv = true; p.pos += 1 }
     let (s, strs, may) = p.parse_class_set_expr()?
@@ -1045,7 +1057,7 @@ priv fn RxParser.parse_vclass(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool
 priv fn RxParser.at_double(p: RxParser, c: u32) -> bool { p.peek() == c && p.peek_at(1) == c }
 
 /// One ClassSetOperand or ClassSetRange. Returns (set, strings, may, is_range).
-priv fn RxParser.class_set_item(mut p: RxParser, allow_range: bool) -> (Vec<u32>, Vec<Vec<u32>>, bool, bool) fails { RxError } {
+priv fn RxParser.class_set_item(mut p: RxParser, allow_range: bool) -> (Vec<u32>, Vec<Vec<u32>>, bool, bool) needs { Stack } fails { RxError } {
     let c = p.peek()
     if c == NONE { fail rx_err("Unterminated character class") }
     if c == '[' {
@@ -1134,7 +1146,8 @@ priv fn strs_contains(a: [Vec<u32>], s: [u32]) -> bool {
     false
 }
 
-priv fn RxParser.parse_class_set_expr(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) fails { RxError } {
+priv fn RxParser.parse_class_set_expr(mut p: RxParser) -> (Vec<u32>, Vec<Vec<u32>>, bool) needs { Stack } fails { RxError } {
+    p.stack_check()?
     if p.peek() == ']' { return ([], [], false) }
     let (s, strs, may, is_range) = p.class_set_item(true)?
     if is_range && (p.at_double('&') || p.at_double('-')) { fail rx_err("Invalid set operation in character class") }

@@ -11,6 +11,8 @@ pub fn Vm.maybe_gc(mut vm: Vm) needs { Io } {
 
 pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let work: Vec<Value> = []
+    vm.tidy.on = vm.tidy_due()
+    if vm.tidy.on { vm.tidy_begin() }
     vm.collect_roots(mut work)
     // mark
     vm.weak_holders.clear()
@@ -20,7 +22,13 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.mark_drain(mut work)
     // weak collections: ephemeron fixpoint, then clear entries whose keys died
     vm.mark_ephemerons(mut work)
-    if vm.node.v8.oilpan.notes != 0 { while vm.v8_trace(mut work) { vm.mark_ephemerons(mut work) } }
+    loop {
+        let more = vm.node.v8.oilpan.notes != 0 && vm.v8_trace(mut work)
+        if vm.tidy.on && vm.tidy_trace(mut work) { more = true }
+        if !more { break }
+        vm.mark_ephemerons(mut work)
+    }
+    if vm.tidy.on { vm.tidy_names() }
     vm.clear_dead_weak()
     let gone: Vec<u32> = []
     vm.former.for_each { o, _ => { if !vm.objs[o.to_u64()].mark { gone.push(o) } } }
@@ -29,6 +37,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     if vm.node.v8.isolate != 0 { vm.v8_clear_dead() }
     vm.mod_sweep()
     vm.free_dead_realms()
+    if vm.tidy.on { vm.tidy_sweep() }
     // sweep objects
     let n = vm.objs.len()
     let live: u64 = 0
@@ -58,10 +67,23 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     // object ids will be used again; caches depend on those of watched objects only
     if watched_died { vm.epoch = vm.epoch.wrapping_add(1) }
     vm.trim_shapes()
+    let tidied = vm.tidy.on
+    if tidied { vm.tidy_end() }
     // grow the threshold with the live heap so collection stays proportional
     let t = live * 2
     vm.gc_threshold = if t < 200000 { 200000 } else { t }
-    if vm.heap_limit > 0 { vm.pace_to_limit(vm.heap_used_with(extra), live) }
+    if vm.tidy.pace > 0 { vm.gc_threshold = vm.tidy.pace }
+    if vm.heap_limit > 0 {
+        vm.pace_to_limit(vm.heap_used_with(extra), live)
+        // code and names may be what fills it
+        if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.gc() }
+    }
+}
+
+/// A collection that frees all it can, for those who ask for one.
+pub fn Vm.full_gc(mut vm: Vm) needs { Io } {
+    vm.tidy.wanted = true
+    vm.gc()
 }
 
 /// Collects more often as the heap nears its limit, and calls it full when not even a small step would fit.
@@ -86,14 +108,20 @@ pub fn Vm.collect_roots(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     }
     for h in vm.handlers { if h.env != NONE { work.push(.Obj(h.env)) } }
     for v in vm.handles { work.push(v) }
+    for k in vm.kept.keys() { work.push(if k >> 32 == 0 { Value.Obj(k.to_u32()) } else { Value.Sym((k & 0xFFFFFFFF).to_u32()) }) }
     work.push(vm.exc)
     work.push(.Obj(vm.global))
     for v in vm.global_lex { work.push(v) }
     for i in vm.intr { if i != NONE { work.push(.Obj(i)) } }
     for j in vm.jobs { work.push(j.func); work.push(j.arg); work.push(j.arg2); work.push(j.ctx) }
-    vm.templates.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
+    if !vm.tidy.on {
+        // (else those of living code, see tidy_trace)
+        vm.templates.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
+        vm.mods.callbacks.for_each { k, v => { let _ = k; work.push(.Obj(v)) } }
+    }
     for f in vm.frames { if !vm.realms[f.realm.to_u64()].live { vm.mark_realm(f.realm, mut work) } }
-    for i in 0..vm.syms.len() { vm.syms[i].mark = false; work.push(vm.syms[i].desc) }
+    // (a tidy collection found some on the native stack already, and looks at the names of the living ones later)
+    if !vm.tidy.on { for i in 0..vm.syms.len() { vm.syms[i].mark = false; work.push(vm.syms[i].desc) } }
     for w in vm.waiters { work.push(.Obj(w.promise)) }
     vm.rx_mark_roots(mut work)
     vm.mod_mark_roots(mut work)
@@ -115,6 +143,7 @@ priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
     for s in vm.strs { units += s.own.len() }
     for b in vm.str_bufs { units += b.units.len() }
     (vm.objs.len() - vm.free_objs.len()) * 160 + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra
+        + vm.tidy.code_live + vm.tidy.code_new
 }
 
 /// Marks a string or number at once and queues an object not seen yet.
@@ -153,6 +182,7 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) {
                     .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(o); vm.mark_kind(o, mut work) },
                     _ => vm.mark_kind(o, mut work),
                 }
+                if vm.tidy.on { vm.tidy_look(oi) }
                 if vm.realms.len() > 1 {
                     let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm, .Native { realm, .. } => realm, .RealmRef { id } => id, _ => 0 }
                     if !vm.realms[r.to_u64()].live { vm.mark_realm(r, mut work) }

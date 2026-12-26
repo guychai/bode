@@ -26,6 +26,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
 | `gc.blood` | Mark-sweep collector |
+| `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `shape.blood` | Object shapes and inline caches |
 | `fuse.blood` | Fused instructions |
@@ -55,9 +56,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings and never
-  freed, and they are usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
-  first, so each constant equals its id. Use `vm.intern_str("x")` for others.
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings,
+  usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
+  first, so each constant equals its id. Use `vm.intern_str("x")` for other names that Blood code knows: those are never freed. Atoms made with
+  `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
 - `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
@@ -112,11 +114,28 @@ read makes the text, its first line included, so a name or message set in betwee
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
 
+### The end of the stack
+
+No input may crash the process, however deeply it nests: it ends in a `RangeError` that can be caught
+(`src/stack.blood`). The limit is an address, not a count, since a level of the parser and one of `JSON.stringify`
+take very different amounts:
+
+- At the start, `Vm.limit_stack` raises the soft limit of the process and sets `vm.stack_floor`. Whatever recurses on
+  the native stack asks for `needs { Stack }` (part of `Io`) and calls `vm.stack_check()?` first. The parser, the
+  compiler and patterns of regular expressions have no `vm`: they get the floor as a number and fail with `TOO_DEEP`,
+  which `throw_syntax` turns into a `RangeError`.
+- Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
+  limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
+  `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
+- `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
+  after adding one that recurses; `tests/smoke/deep.js` tries the depths.
+
 ## Interpreter
 
 - Stack VM. Calling convention: `[callee, this, arg0..argN]` on `vm.stack`. Frame locals sit
   above the args. JS-to-JS calls push a `Frame` and do not recurse natively. Natives and
-  `vm.call()` re-enter `run()` (the depth limit is 400 nested native levels).
+  `vm.call()` re-enter `run()`. How deep both may go: see "The end of the stack".
 - Try/catch uses a handler stack (`TryStart`/`TryEnd`). `run()` catches `Throw` from `exec`,
   unwinds to the nearest handler and resumes.
 - `finally` compiles to completion records `[value, kind]` with per-site dispatch.
@@ -163,6 +182,28 @@ Mark-sweep runs only at safepoints (calls, backward jumps, closure creation) onc
 global lexicals, jobs, templates, generator saves and `vm.handles`. **A native that holds a
 fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
 handles after the native returns.
+
+### Code and names
+
+Most collections free objects and strings only. When much has been compiled (8 MB, or half of what there is) or many names and symbols are new (20,000,
+or half), the next one is *tidy* (`tidy.blood`): it also frees compiled code with all that belongs to it (functions, inline caches, side tables,
+positions, source), atoms, symbols, programs of RegExps and records of modules.
+
+- Code goes by whole scripts. A script lives while there is a closure, frame, suspended generator, unread stack trace, `vm.Script` or module of it, or a
+  living script that it compiled. While a debugger, profile or coverage is on, code stays, because they know it by number.
+- Nothing moves. Free places are used again (`tidy.spare`), so **numbers of scripts, functions, atoms, symbols, inline caches and programs come back with
+  another meaning.** A table that has such numbers must keep what they stand for alive, or forget the dead ones in the sweep.
+  Machine code that contains the number of another function notes it in `vm.jit.known`; when one of those dies, all machine code is dropped.
+- Add scripts and symbols with `add_script` and `add_sym`, never with `push`, or places are not used again.
+- Blood code may keep an atom, symbol or function in a local variable while it runs JavaScript: a tidy collection takes everything on the native stack
+  for such numbers. **What is in a `Vec` is not seen.** Lists from `own_property_keys` are put on `vm.handles` for that reason; other lists that live
+  across a call into JavaScript have to go there too.
+
+What a `WeakRef` was made for or gave out stays until the microtasks have run (`vm.kept`), as in V8. Symbols from `Symbol.for` go as well, but not while
+an addon refers to one, even weakly: it could see that.
+
+`BODE_GC=always` makes every collection tidy, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
+then shows soon: run the test suites with it after changes here.
 
 ## Generators, async functions and promises
 

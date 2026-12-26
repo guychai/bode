@@ -43,7 +43,7 @@ pub fn Vm.install_sys(mut vm: Vm) -> u32 {
         ("addonsInit", 440), ("addonOpen", 441), ("addonsDue", 442), ("addonFinalize", 443), ("addonWorkDone", 444), ("addonWorkComplete", 445), ("addonTsfnNext", 446), ("addonTsfnCall", 447), ("addonTsfnFinalize", 448), ("addonTsfnAgain", 449),
         ("addonsAwake", 450), ("addonCleanup", 451), ("addonsState", 452), ("addonAddress", 453), ("addonCall", 454), ("addonMemory", 455), ("addonAsync", 456), ("addonLoop", 457), ("addonOwns", 458), ("addonAbort", 560), ("watchdogStart", 561), ("watchdogPhase", 562), ("stopWhen", 563), ("gcLog", 564), ("profileTake", 565),
         ("ffiOpen", 501), ("ffiClose", 502), ("ffiSymbol", 503), ("ffiFunction", 504), ("ffiCallback", 505), ("ffiAccessor", 507), ("ffiRelease", 508), ("ffiRegion", 509),
-        ("ffiText", 510), ("ffiMemory", 511), ("ffiWrite", 512), ("ffiAddress", 513), ("ffiDie", 514), ("allowNatives", 515), ("seaFuse", 516), ("writeSnapshot", 517), ("loadSnapshot", 518), ("setShadowRealms", 519), ("jitOff", 540),
+        ("ffiText", 510), ("ffiMemory", 511), ("ffiWrite", 512), ("ffiAddress", 513), ("ffiDie", 514), ("allowNatives", 515), ("seaFuse", 516), ("writeSnapshot", 517), ("loadSnapshot", 518), ("setShadowRealms", 519), ("jitOff", 540), ("setStackLimit", 541), ("setImportEntry", 542), ("importEntry", 543), ("scriptNumber", 544),
     ]
     for (name, id) in defs { let _ = vm.def_method(o, name, 0, N_NODE + id) }
     o
@@ -174,10 +174,11 @@ pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
     }
     if k == 387 {
         let name = vm.text_of(vm.arg(base, argc, 0))
-        let i = vm.scripts.len()
-        while i > 0 {
-            i -= 1
-            if vm.scripts[i].name != name { continue }
+        // the last script with that name
+        let i: u64 = 0
+        let newest: u64 = 0
+        for j in 0..vm.scripts.len() { if vm.scripts[j].serial >= newest && vm.scripts[j].name == name && !vm.scripts[j].dead { i = j; newest = vm.scripts[j].serial } }
+        if i < vm.scripts.len() && vm.scripts[i].name == name {
             let (from, to) = (vm.scripts[i].prefix.to_u64(), vm.scripts[i].src.len())
             let left = vm.int_arg(base, argc, 1) - vm.scripts[i].line_offset
             for at in from..to {
@@ -238,6 +239,17 @@ pub fn Vm.native_node(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
     if k == 565 { return vm.profile_take(vm.int_arg(base, argc, 0).to_u64(), vm.to_boolean(vm.arg(base, argc, 1))) }
     if k == 564 { return vm.sys_gc_log(vm.arg(base, argc, 0)) }
     if k == 540 { vm.jit_off(); return .Undef }
+    // setStackLimit(kilobytes), as for --stack-size
+    // setImportEntry(key, object or undefined) and importEntry(key): what import() from code with that referrer key leads to
+    if k == 542 {
+        let key = vm.text_of(vm.arg(base, argc, 0))
+        if vm.arg(base, argc, 1) is .Obj(o) { vm.mods.callbacks.insert(key, o) } else { let _ = vm.mods.callbacks.remove(key) }
+        return .Undef
+    }
+    // scriptNumber(what compileScript gave): the number that debuggers know it by
+    if k == 544 { let p = vm.script_arg(vm.arg(base, argc, 0))?; return .Num(vm.protos[p.to_u64()].script.to_f64()) }
+    if k == 543 { return if vm.mods.callbacks.lookup(vm.text_of(vm.arg(base, argc, 0))) is .Some(o) { .Obj(o) } else { .Undef } }
+    if k == 541 { vm.limit_stack(std.num.max(vm.int_arg(base, argc, 0), 0).to_u64()); return .Undef }
     if k >= 200 && k < 220 { return vm.sys_module(k, base, argc)? }
     if k >= 240 && k < 280 { return vm.sys_crypto(k, base, argc)? }
     vm.sys_share(k, base, argc)?
@@ -781,12 +793,12 @@ pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32,
 }
 
 pub fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, lazy: bool) -> u32 needs { Io } fails { Throw } {
-    let script = vm.scripts.len().to_u32()
-    vm.scripts.push(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/") || std.bytes.starts_with(name, "node:internal/inspector/"), library: std.bytes.starts_with(name, "node:") })
+    let script = vm.add_script(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/") || std.bytes.starts_with(name, "node:internal/inspector/"), library: std.bytes.starts_with(name, "node:") })
     let natives = vm.node.natives
+    let floor = vm.stack_floor
     let strict = vm.node.strict && !std.bytes.starts_with(name, "node:")
     let r = try {
-        let ast = parse_script(move bytes, natives, strict)?
+        let ast = parse_script(move bytes, natives, strict, floor)?
         compile_script(mut vm, move ast, script)?
     }
     match r {
@@ -810,11 +822,13 @@ pub fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, re
 priv fn Vm.wrapper_proto(vm: Vm, script: u32, top: u32) -> u32 {
     let best = NONE
     let at = NONE
-    let i = vm.protos.len()
-    while i > 0 {
-        i -= 1
-        if vm.protos[i].script != script { break }
-        if i.to_u32() == top { continue }
+    // all are in a row
+    let i = top.to_u64()
+    while i > 0 && vm.protos[i - 1].script == script { i -= 1 }
+    while i < vm.protos.len() && vm.protos[i].script == script {
+        i += 1
+        if i - 1 == top.to_u64() { continue }
+        let i = i - 1
         if at == NONE || vm.protos[i].src_start < at { at = vm.protos[i].src_start; best = i.to_u32() }
     }
     best
@@ -823,6 +837,8 @@ priv fn Vm.wrapper_proto(vm: Vm, script: u32, top: u32) -> u32 {
 /// A SyntaxError whose stack starts with "file:line", the source line and a caret.
 pub fn Vm.throw_syntax_at(mut vm: Vm, script: u32, pos: u32, to: u32, msg: str) -> Throw needs { Io } {
     let t = vm.throw_syntax(msg)
+    // no error of the text
+    if msg == TOO_DEEP { return t }
     vm.dbg.syntax = vm.exc.obj_id()
     vm.dbg.syntax_script = script
     vm.dbg.syntax_pos = pos
@@ -908,7 +924,8 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             let shown = vm.text_of(vm.arg(base, argc, 3))
             let (line_offset, column_offset) = (vm.int_arg(base, argc, 4), vm.int_arg(base, argc, 5))
             if shown == "" { shown = key.clone() } else if r is .Ok(_) {
-                let si = vm.scripts.len() - 1
+                let m = if r is .Ok(id) { id.to_u64() } else { 0 }
+                let si = vm.protos[vm.mods.recs[m].code.body.to_u64()].script.to_u64()
                 vm.scripts[si].name = shown.clone()
                 vm.scripts[si].line_offset = line_offset
                 vm.scripts[si].column_offset = column_offset
@@ -916,8 +933,7 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             match r {
                 .Ok(id) => .Num(id.to_f64()),
                 .Err(e) => {
-                    let script = vm.scripts.len().to_u32()
-                    vm.scripts.push(Script { src, name: shown, line_offset, column_offset })
+                    let script = vm.add_script(Script { src, name: shown, line_offset, column_offset })
                     fail vm.throw_syntax_at(script, e.pos, e.end, e.msg)
                 },
             }
@@ -962,7 +978,7 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         },
         // parseModule(source): whether the text parses as an ES module
         71 => {
-            let r = try parse_program(vm.source_arg(a0), true, true)
+            let r = try parse_program(vm.source_arg(a0), true, true, vm.stack_floor)
             .Bool(r is .Ok(_))
         },
         // moduleGraph(id, asIs): links the module's graph (unless asIs) and lists it
@@ -992,14 +1008,15 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             let ref_v = vm.alloc(Kind.RealmRef { id: r }, .Null, CLASS_OBJECT)
             .Obj(vm.new_array([.Obj(ref_v), .Obj(vm.realm_global(r))]))
         },
-        // compileScript(source, filename, referrer, line, column): script id
+        // compileScript(source, filename, referrer, line, column): what runScriptIn takes; the code lives as long as it
         74 => {
             let src = vm.source_arg(a0)
             if src.len() > 1 && src[0] == 35 && src[1] == 33 { src[0] = 47; src[1] = 47 }
-            .Num(vm.compile_at(move src, vm.text_of(a1), 0, vm.text_of(a2), vm.int_arg(base, argc, 3), vm.int_arg(base, argc, 4), false)?.to_f64())
+            let p = vm.compile_at(move src, vm.text_of(a1), 0, vm.text_of(a2), vm.int_arg(base, argc, 3), vm.int_arg(base, argc, 4), false)?
+            vm.script_value(p)
         },
         // runScriptIn(script, realm, timeout, breakOnSigint)
-        75 => vm.run_timed(vm.int_arg(base, argc, 0).to_u32(), false, vm.realm_arg(a1), if a2 is .Num(n) { n } else { -1.0 }, vm.to_boolean(vm.arg(base, argc, 3)))?,
+        75 => vm.run_timed(vm.script_arg(a0)?, false, vm.realm_arg(a1), if a2 is .Num(n) { n } else { -1.0 }, vm.to_boolean(vm.arg(base, argc, 3)))?,
         // stopReason(): why the last run was stopped (STOP_*), 0 for not at all
         76 => { let t = vm.node.stopped; vm.node.stopped = 0; .Num(t.to_f64()) },
         // setModuleLinks(id, ids)
@@ -1026,6 +1043,14 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         79 => { vm.link_module(vm.int_arg(base, argc, 0).to_u32())?; .Undef },
         _ => .Undef,
     }
+}
+
+/// An object that stands for the script whose code is function `p`, for JavaScript of the library.
+pub fn Vm.script_value(mut vm: Vm, p: u32) -> Value { .Obj(vm.v8_data_new(VD_SCRIPT, p.to_u64(), vm.realm.to_u64(), [])) }
+
+pub fn Vm.script_arg(mut vm: Vm, v: Value) -> u32 fails { Throw } {
+    if vm.v8_data_kind(v) != VD_SCRIPT { fail vm.throw_type("Not a script") }
+    vm.v8_data_ptr(v.obj_id()).to_u32()
 }
 
 /// A realm argument: a `RealmRef`, or for anything else the realm this `sys` belongs to, the main one outside a ShadowRealm.

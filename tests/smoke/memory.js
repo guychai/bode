@@ -1,0 +1,58 @@
+// Code and names that nothing refers to any more are freed: memory does not grow with what was made in the past.
+// (Node takes longer before it collects: --max-old-space-size=50 --max-semi-space-size=2)
+'use strict';
+const assert = require('node:assert');
+const vm = require('node:vm');
+
+const o = {};
+const work = {
+  'new Function': (i) => new Function('return ' + i)(),
+  'eval': (i) => (0, eval)('(() => { class A { #x' + i + ' = 1; } return new A(); })()'),
+  'vm.Script': (i) => new vm.Script('((x) => x + ' + i + ')', { importModuleDynamically() {} }).runInThisContext()(1),
+  'property keys': (i) => { o['k' + i] = 1; delete o['k' + i]; },
+  'JSON keys': (i) => JSON.parse('{"j' + i + '":{"n' + i + '":2}}'),
+  'Symbol.for': (i) => Symbol.for('s' + i),
+  'RegExp': (i) => new RegExp('a' + i + '|b').test('b'),
+};
+
+// What is still in use must survive all of this.
+const kept = [];
+for (let i = 0; i < 50; i++) {
+  kept.push({
+    f: new Function('a', `let s = 0; for (let i = 0; i < 9; i++) s += i; return { ['own${i}']: s + a, tag: ((t) => t)\`x${i}\${a}y\` }`),
+    s: Symbol.for('kept' + i),
+    g: new Function(`return function* () { yield 'one${i}'; yield 'two${i}'; }`)()(),
+    r: new RegExp('^kept' + i + '$', 'u'),
+    e: new Error('kept' + i),
+  });
+  assert.strictEqual(kept[i].g.next().value, 'one' + i);
+}
+const tags = kept.map((k) => k.f(1).tag);
+
+function run(name, n) { for (let i = 0; i < n; i++) work[name](i); }
+for (const name in work) run(name, 20000);
+const before = process.memoryUsage.rss();
+for (const name in work) run(name, 60000);
+const grown = (process.memoryUsage.rss() - before) / 1048576;
+assert(grown < 60, `memory grew by ${grown.toFixed()} MB`);
+
+kept.forEach((k, i) => {
+  const { tag, ...rest } = k.f(1);
+  assert.deepStrictEqual(rest, { ['own' + i]: 37 });
+  assert.strictEqual(tag, tags[i]);
+  assert.deepStrictEqual([...tag], ['x' + i, 'y']);
+  assert.strictEqual(k.s, Symbol.for('kept' + i));
+  assert.strictEqual(Symbol.keyFor(k.s), 'kept' + i);
+  assert.strictEqual(k.g.next().value, 'two' + i);
+  assert(k.r.test('kept' + i) && !k.r.test('kept'));
+  assert(k.e.stack.includes('memory.js'));
+});
+
+// The target of a WeakRef stays while the code that made it runs.
+for (let i = 0; i < 3000; i++) {
+  const ref = new WeakRef({ i });
+  let junk;
+  for (let k = 0; k < 300; k++) junk = { k, junk: [] };
+  assert.strictEqual(ref.deref()?.i, i);
+}
+console.log('ok');

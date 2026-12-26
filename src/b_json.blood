@@ -110,7 +110,7 @@ priv fn Vm.json_err(mut vm: Vm, p: JsonParser) -> Throw {
 
 pub fn Vm.json_parse_text(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails { Throw } {
     p.ws()
-    let v = vm.json_value(mut p, 0)?
+    let v = vm.json_value(mut p)?
     p.ws()
     if p.pos != p.u.len() { fail vm.json_expected(p, "Unexpected non-whitespace character after") }
     v
@@ -124,58 +124,91 @@ priv fn Vm.json_lit(mut vm: Vm, mut p: JsonParser, w: str) -> bool {
     true
 }
 
-priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser, depth: u32) -> Value needs { Io } fails { Throw } {
-    if depth > 5000 { fail vm.throw_range("JSON nesting too deep") }
-    let c = p.peek()
-    if c == 123 {
-        p.pos += 1
-        let o = vm.new_object()
-        p.ws()
-        if p.peek() == 125 { p.pos += 1; return .Obj(o) }
-        let first = true
-        while true {
+/// An object or array of which the end is still to come.
+priv struct JsonOpen {
+    /// NONE for an array.
+    object: u32
+    /// The name whose value comes next.
+    key: PropKey
+    elems: Vec<Value>
+}
+
+/// The name of a property and the colon after it, up to the value.
+priv fn Vm.json_key(mut vm: Vm, mut p: JsonParser, first: bool) -> PropKey needs { Io } fails { Throw } {
+    p.ws()
+    if p.peek() != 34 { fail vm.json_expected(p, if first { "Expected property name or '}'" } else { "Expected double-quoted property name" }) }
+    let ku = vm.json_string_units(mut p)?
+    let a = vm.intern(ku)
+    p.ws()
+    if p.peek() != 58 { fail vm.json_expected(p, "Expected ':' after property name") }
+    p.pos += 1
+    p.ws()
+    vm.key_of_atom(a)
+}
+
+/// Any value; how deep it nests makes no difference.
+priv fn Vm.json_value(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails { Throw } {
+    let open: Vec<JsonOpen> = []
+    loop {
+        let c = p.peek()
+        let v = Value.Undef
+        if c == 123 {
+            p.pos += 1
+            let o = vm.new_object()
             p.ws()
-            if p.peek() != 34 { fail vm.json_expected(p, if first { "Expected property name or '}'" } else { "Expected double-quoted property name" }) }
-            first = false
-            let ku = vm.json_string_units(mut p)?
-            let a = vm.intern(ku)
-            let k = vm.key_of_atom(a)
-            p.ws()
-            if p.peek() != 58 { fail vm.json_expected(p, "Expected ':' after property name") }
+            if p.peek() != 125 {
+                let key = vm.json_key(mut p, true)?
+                open.push(JsonOpen { object: o, key, elems: [] })
+                continue
+            }
+            p.pos += 1
+            v = .Obj(o)
+        } else if c == 91 {
             p.pos += 1
             p.ws()
-            let v = vm.json_value(mut p, depth + 1)?
-            let pi = vm.find_prop(o, k)
-            if pi == NONE {
-                vm.push_prop(o, Prop { key: k, value: v, setter: NONE, flags: F_DEFAULT })
-            } else {
-                vm.objs[o.to_u64()].props[pi.to_u64()].value = v
+            if p.peek() != 93 {
+                open.push(JsonOpen { object: NONE, key: .Idx(0), elems: [] })
+                continue
             }
-            p.ws()
-            let d = p.peek()
-            if d == 44 { p.pos += 1; continue }
-            if d == 125 { p.pos += 1; break }
-            fail vm.json_expected(p, "Expected ',' or '}' after property value")
+            p.pos += 1
+            v = .Obj(vm.new_array([]))
+        } else { v = vm.json_scalar(mut p)? }
+        // the value is complete, and so may be what it is the last part of
+        loop {
+            let n = open.len()
+            if n == 0 { return v }
+            let o = open[n - 1].object
+            if o == NONE {
+                open[n - 1].elems.push(v)
+                p.ws()
+                let d = p.peek()
+                if d == 44 { p.pos += 1; p.ws(); break }
+                if d != 93 { fail vm.json_expected(p, "Expected ',' or ']' after array element") }
+                p.pos += 1
+                v = .Obj(vm.new_array(std.mem.take(mut open[n - 1].elems)))
+            } else {
+                let k = open[n - 1].key
+                let pi = vm.find_prop(o, k)
+                if pi == NONE {
+                    vm.push_prop(o, Prop { key: k, value: v, setter: NONE, flags: F_DEFAULT })
+                } else {
+                    vm.objs[o.to_u64()].props[pi.to_u64()].value = v
+                }
+                p.ws()
+                let d = p.peek()
+                if d == 44 { p.pos += 1; open[n - 1].key = vm.json_key(mut p, false)?; break }
+                if d != 125 { fail vm.json_expected(p, "Expected ',' or '}' after property value") }
+                p.pos += 1
+                v = .Obj(o)
+            }
+            open.truncate(n - 1)
         }
-        return .Obj(o)
     }
-    if c == 91 {
-        p.pos += 1
-        let elems: Vec<Value> = []
-        p.ws()
-        if p.peek() == 93 { p.pos += 1; return .Obj(vm.new_array(move elems)) }
-        while true {
-            p.ws()
-            let v = vm.json_value(mut p, depth + 1)?
-            elems.push(v)
-            p.ws()
-            let d = p.peek()
-            if d == 44 { p.pos += 1; continue }
-            if d == 93 { p.pos += 1; break }
-            fail vm.json_expected(p, "Expected ',' or ']' after array element")
-        }
-        return .Obj(vm.new_array(move elems))
-    }
+}
+
+/// A value that is no object or array.
+priv fn Vm.json_scalar(mut vm: Vm, mut p: JsonParser) -> Value needs { Io } fails { Throw } {
+    let c = p.peek()
     if c == 34 {
         let u = vm.json_string_units(mut p)?
         return vm.new_str(move u)
@@ -277,6 +310,7 @@ priv fn Vm.json_string_units(mut vm: Vm, mut p: JsonParser) -> Vec<u16> needs { 
 /// Where the values of a text came from, for the third argument of a reviver: an array of the value, its source when it
 /// is a primitive, and the records of its elements (an array) or properties (an object). `v` is what the text gave.
 priv fn Vm.json_record(mut vm: Vm, mut p: JsonParser, v: Value) -> Value needs { Io } fails { Throw } {
+    vm.stack_check()?
     p.ws()
     let c = p.peek()
     if c == 123 {
@@ -323,7 +357,7 @@ priv fn Vm.json_record(mut vm: Vm, mut p: JsonParser, v: Value) -> Value needs {
         return .Obj(vm.new_array([v, .Undef, .Obj(list)]))
     }
     let start = p.pos
-    let _ = vm.json_value(mut p, 0)?
+    let _ = vm.json_scalar(mut p)?
     let text = p.u[start..p.pos].to_vec()
     let source = vm.new_str(move text)
     .Obj(vm.new_array([v, source, .Undef]))
@@ -337,6 +371,8 @@ priv fn Vm.own_value(vm: Vm, o: u32, k: PropKey) -> Value {
 
 /// InternalizeJSONProperty(holder, name, reviver, parse record)
 priv fn Vm.json_internalize(mut vm: Vm, holder: u32, name: PropKey, reviver: Value, record: Value) -> Value needs { Io } fails { Throw } {
+    vm.stack_check()?
+    let hmark = vm.handles.len()
     let val = vm.get(holder, name)?
     // the record only counts while the value is the one that was parsed
     let source = Value.Undef
@@ -374,7 +410,9 @@ priv fn Vm.json_internalize(mut vm: Vm, holder: u32, name: PropKey, reviver: Val
     let nv = vm.key_to_value(name)
     let context = vm.new_object()
     if !(source is .Undef) && !(val is .Obj(_)) { let k = vm.intern_str("source"); vm.put(context, .Atom(k), source, F_DEFAULT) }
-    vm.call(reviver, .Obj(holder), [nv, val, .Obj(context)])?
+    let made = vm.call(reviver, .Obj(holder), [nv, val, .Obj(context)])?
+    vm.handles.truncate(hmark)
+    made
 }
 
 /// [[Delete]] including Proxy.
@@ -396,13 +434,41 @@ pub struct JsonOut {
     /// The objects being written, and the key each one was found under.
     stack: Vec<u32>
     path: Vec<PropKey>
+    levels: Vec<JsonLevel>
+    /// Those of `stack` after the first JSON_NEAR.
+    far: Set<u32>
+    /// How many there may be. Without functions of the program they are all different objects, so that this ends by itself;
+    /// functions can go on making new ones.
+    most: u64
 }
 
+/// How far an object being written is.
+priv struct JsonLevel {
+    is_array: bool
+    /// Of an object, the names to write.
+    keys: Vec<PropKey>
+    count: u64
+    next: u64
+    /// Something was written.
+    any: bool
+    handles: u64
+}
+
+/// So many objects around one are looked through one by one.
+priv const JSON_NEAR: u64 = 32
+
+/// What `json_ser_prop` found.
+priv const JS_NOTHING: u8 = 0
+priv const JS_WRITTEN: u8 = 1
+/// An object: it is the last of `levels` now.
+priv const JS_OPENED: u8 = 2
+
 priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Value) -> Value needs { Io } fails { Throw } {
-    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [] }
+    let st = JsonOut { out: [], gap: [], indent: [], replacer: .Undef, list: [], has_list: false, stack: [], path: [], levels: [], far: Set.new(), most: vm.objs.len() + 1000 }
     if replacer is .Obj(ro) {
         if vm.is_callable(replacer) {
             st.replacer = replacer
+            st.most = vm.max_frames
         } else if vm.is_array_value(replacer)? {
             st.has_list = true
             let len = vm.length_of(ro)?
@@ -421,7 +487,7 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
                     let k = vm.key_of_str(s)
                     let dup = false
                     for e in st.list { if e == k { dup = true } }
-                    if !dup { st.list.push(k) }
+                    if !dup { st.list.push(k); vm.hold_keys([k]) }
                 }
             }
         }
@@ -447,7 +513,11 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
     let wrapper = vm.new_object()
     vm.handles.push(.Obj(wrapper))
     vm.put(wrapper, .Atom(A_EMPTY), value, F_DEFAULT)
-    if !vm.json_ser_prop(mut st, wrapper, .Atom(A_EMPTY))? { return .Undef }
+    if vm.json_ser_prop(mut st, wrapper, .Atom(A_EMPTY))? == JS_NOTHING { return .Undef }
+    while st.levels.len() > 0 {
+        vm.json_ser_next(mut st)?
+        if st.out.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
+    }
     let out = std.mem.replace(mut st.out, [])
     vm.new_str(move out)
 }
@@ -473,8 +543,8 @@ priv fn Vm.circle_text(vm: Vm, st: JsonOut, start: u64, key: PropKey) -> str {
     "$out\n    --- ${vm.circle_step(key)} closes the circle"
 }
 
-/// SerializeJSONProperty: appends the serialization; false when the value is undefined.
-priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey) -> bool needs { Io } fails { Throw } {
+/// SerializeJSONProperty: appends the serialization, of an object only the beginning. JS_NOTHING when the value is undefined.
+priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey) -> u8 needs { Io } fails { Throw } {
     let value = vm.get(holder, key)?
     let has_tojson_lookup = if value is .BigInt(_) { vm.intr[I_BIGINT_PROTO] != NONE } else { value is .Obj(_) }
     if has_tojson_lookup {
@@ -482,6 +552,7 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
         if vm.is_callable(tj) {
             let kv = vm.key_to_value(key)
             value = vm.call(tj, value, [kv])?
+            st.most = vm.max_frames
         }
     }
     if !(st.replacer is .Undef) {
@@ -493,7 +564,7 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
         if c == CLASS_RAW_JSON {
             let k = vm.intern_str("rawJSON")
             if vm.get(vo, .Atom(k))? is .Str(s) { for u in vm.chars(s) { st.out.push(u) } }
-            return true
+            return JS_WRITTEN
         }
         if vm.objs[vo.to_u64()].kind is .Primitive(pv) {
             if c == CLASS_NUMBER { value = .Num(vm.to_number(value)?) }
@@ -503,28 +574,38 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
         }
     }
     match value {
-        .Null => { push_ascii(mut st.out, "null"); true },
-        .Bool(b) => { push_ascii(mut st.out, if b { "true" } else { "false" }); true },
-        .Str(s) => { json_quote(mut st.out, vm.chars(s)); true },
+        .Null => { push_ascii(mut st.out, "null"); JS_WRITTEN },
+        .Bool(b) => { push_ascii(mut st.out, if b { "true" } else { "false" }); JS_WRITTEN },
+        .Str(s) => { json_quote(mut st.out, vm.chars(s)); JS_WRITTEN },
         .Num(n) => {
             if std.f64.is_finite(n) {
                 for c in number_to_units(n) { st.out.push(c) }
             } else { push_ascii(mut st.out, "null") }
-            true
+            JS_WRITTEN
         },
         .BigInt(_) => fail vm.throw_type("Do not know how to serialize a BigInt"),
         .Obj(o) => {
-            if vm.is_callable(value) { return false }
+            if vm.is_callable(value) { return JS_NOTHING }
+            let handles = vm.handles.len()
             vm.handles.push(value)
-            for i in 0..st.stack.len() { if st.stack[i] == o { fail vm.throw_type(vm.circle_text(st, i, key)) } }
+            for i in 0..std.num.min(st.stack.len(), JSON_NEAR) { if st.stack[i] == o { fail vm.throw_type(vm.circle_text(st, i, key)) } }
+            if st.stack.len() >= JSON_NEAR {
+                if !st.far.insert(o) {
+                    for i in JSON_NEAR..st.stack.len() { if st.stack[i] == o { fail vm.throw_type(vm.circle_text(st, i, key)) } }
+                }
+                if st.stack.len() > st.most { fail vm.throw_too_deep() }
+            }
             st.stack.push(o)
             st.path.push(key)
-            let r = if vm.is_array_value(value)? { vm.json_ser_array(mut st, o)? } else { vm.json_ser_object(mut st, o)? }
-            st.stack.truncate(st.stack.len() - 1)
-            st.path.truncate(st.path.len() - 1)
-            r
+            let is_array = vm.is_array_value(value)?
+            let keys: Vec<PropKey> = if is_array { [] } else if st.has_list { st.list.clone() } else { vm.json_names(o)? }
+            let count = if is_array { vm.length_of(o)? } else { keys.len() }
+            for c in st.gap { st.indent.push(c) }
+            st.out.push(if is_array { 91 } else { 123 })
+            st.levels.push(JsonLevel { is_array, keys, count, next: 0, any: false, handles })
+            JS_OPENED
         },
-        _ => false,
+        _ => JS_NOTHING,
     }
 }
 
@@ -536,69 +617,62 @@ priv fn Vm.has_only_names(vm: Vm, o: u32) -> bool {
     true
 }
 
-priv fn Vm.json_ser_object(mut vm: Vm, mut st: JsonOut, o: u32) -> bool needs { Io } fails { Throw } {
-    let stepback = st.indent.clone()
-    for c in st.gap { st.indent.push(c) }
-    let keys: Vec<PropKey> = if st.has_list { st.list.clone() } else if vm.has_only_names(o) {
-        let ks: Vec<PropKey> = []
+/// EnumerableOwnProperties(o, key)
+priv fn Vm.json_names(mut vm: Vm, o: u32) -> Vec<PropKey> needs { Io } fails { Throw } {
+    let ks: Vec<PropKey> = []
+    if vm.has_only_names(o) {
         for p in vm.objs[o.to_u64()].props { if p.flags & F_ENUMERABLE != 0 && p.key is .Atom(_) { ks.push(p.key) } }
-        ks
-    } else {
-        let ks: Vec<PropKey> = []
-        let all = vm.own_property_keys(o)?
-        for k in all {
-            if k is .Sym(_) { continue }
-            let d = vm.get_own_property(o, k)?
-            let .Some(desc) = d else { continue }
-            if desc.enumerable { ks.push(k) }
-        }
-        ks
+        vm.hold_keys(ks)
+        return ks
     }
-    st.out.push(123)
-    let any = false
-    for k in keys {
-        let mark = st.out.len()
-        if any { st.out.push(44) }
-        if st.gap.len() > 0 {
-            st.out.push(10)
-            for c in st.indent { st.out.push(c) }
-        }
-        let kv = vm.key_to_value(k)
-        if kv is .Str(ks) { json_quote(mut st.out, vm.chars(ks)) }
-        st.out.push(58)
-        if st.gap.len() > 0 { st.out.push(32) }
-        if vm.json_ser_prop(mut st, o, k)? { any = true } else { st.out.truncate(mark) }
+    let all = vm.own_property_keys(o)?
+    for k in all {
+        if k is .Sym(_) { continue }
+        let d = vm.get_own_property(o, k)?
+        let .Some(desc) = d else { continue }
+        if desc.enumerable { ks.push(k) }
     }
-    if any && st.gap.len() > 0 {
-        st.out.push(10)
-        for c in stepback { st.out.push(c) }
-    }
-    st.out.push(125)
-    st.indent = stepback
-    true
+    ks
 }
 
-priv fn Vm.json_ser_array(mut vm: Vm, mut st: JsonOut, o: u32) -> bool needs { Io } fails { Throw } {
-    let stepback = st.indent.clone()
-    for c in st.gap { st.indent.push(c) }
-    let len = vm.length_of(o)?
-    st.out.push(91)
-    for i in 0..len {
-        if i > 0 { st.out.push(44) }
-        if st.gap.len() > 0 {
-            st.out.push(10)
-            for c in st.indent { st.out.push(c) }
-        }
+priv fn JsonOut.new_line(mut st: JsonOut) {
+    if st.gap.len() == 0 { return }
+    st.out.push(10)
+    append_units(mut st.out, st.indent.view_of())
+}
+
+/// Writes the next element or property of the innermost object, or its end.
+priv fn Vm.json_ser_next(mut vm: Vm, mut st: JsonOut) needs { Io } fails { Throw } {
+    let at = st.levels.len() - 1
+    let i = st.levels[at].next
+    let o = st.stack[at]
+    if i == st.levels[at].count {
+        st.indent.truncate(st.indent.len() - st.gap.len())
+        if st.levels[at].any { st.new_line() }
+        st.out.push(if st.levels[at].is_array { 93 } else { 125 })
+        vm.handles.truncate(st.levels[at].handles)
+        st.levels.truncate(at)
+        st.stack.truncate(at)
+        st.path.truncate(at)
+        if at >= JSON_NEAR { let _ = st.far.remove(o) }
+        return
+    }
+    st.levels[at].next = i + 1
+    let mark = st.out.len()
+    if st.levels[at].any { st.out.push(44) }
+    st.new_line()
+    if st.levels[at].is_array {
+        st.levels[at].any = true
         let k = vm.index_key(i)
-        if !vm.json_ser_prop(mut st, o, k)? { push_ascii(mut st.out, "null") }
+        if vm.json_ser_prop(mut st, o, k)? == JS_NOTHING { push_ascii(mut st.out, "null") }
+        return
     }
-    if len > 0 && st.gap.len() > 0 {
-        st.out.push(10)
-        for c in stepback { st.out.push(c) }
-    }
-    st.out.push(93)
-    st.indent = stepback
-    true
+    let k = st.levels[at].keys[i]
+    let kv = vm.key_to_value(k)
+    if kv is .Str(ks) { json_quote(mut st.out, vm.chars(ks)) }
+    st.out.push(58)
+    if st.gap.len() > 0 { st.out.push(32) }
+    if vm.json_ser_prop(mut st, o, k)? == JS_NOTHING { st.out.truncate(mark) } else { st.levels[at].any = true }
 }
 
 priv fn push_hex4(mut out: Vec<u16>, c: u16) {
