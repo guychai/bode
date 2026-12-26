@@ -30,6 +30,63 @@ priv fn Jc.need_value(mut c: Jc, o: u32, at: u32, f: Value, out: u32) {
     c.a.jcc(CC_NE, out)
 }
 
+/// Leaves unless arrays are gone through as they always are. `need_epoch` has been called.
+priv fn Vm.jit_need_iteration(mut vm: Vm, mut c: Jc, out: u32) {
+    let .Some((ap, v, ip, n)) = vm.jit_iteration() else { return }
+    if !vm.jit_pin(ap, v) { c.need_value(ap, v, vm.objs[ap.to_u64()].props[v.to_u64()].value, out) }
+    if !vm.jit_pin(ip, n) { c.need_value(ip, n, vm.objs[ip.to_u64()].props[n.to_u64()].value, out) }
+}
+
+/// Leaves unless the array in slot `i`, at address `d`, is gone through as arrays always are.
+priv fn Vm.jit_need_plain(mut vm: Vm, mut c: Jc, i: u64, d: u8) {
+    let l = c.l
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    c.need_epoch()
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_mi(mem(d, l.o_proto.to_i32() + 8), vm.intr[I_ARRAY_PROTO].to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
+    c.a.jcc(CC_NE, out)
+    vm.jit_need_iteration(mut c, out)
+}
+
+/// `f(...x)` with nothing else, from `NewArray` on: when `x` is an array and only has to be read, its elements are the arguments, and there is no
+/// array in between. NONE with nothing done if that is not what comes, or not to be had.
+pub fn Vm.jit_call_spread(mut vm: Vm, mut c: Jc) -> u32 {
+    let at = c.at.start + c.pc.to_u64()
+    let pc = c.pc
+    let p = pc.to_u64()
+    if p + 3 >= c.f.heads.len() || !(vm.jit_op_at(at + 2) is .ArraySpread) || !(vm.jit_op_at(at + 3) is .CallSpread) { return NONE }
+    if c.f.ways[p + 1] > 1 || c.f.ways[p + 2] > 1 || c.f.ways[p + 3] > 1 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return NONE }
+    let load = vm.jit_op_at(at + 1)
+    let n = c.slots.len()
+    match load {
+        .GetLocal(s) => { let i = c.local(s); if c.slots[i].ty == TY_ANY || c.slots[i].ty == TY_EMPTY { return NONE }; c.push_copy_of(i) },
+        .GetEnv { .. } | .GetEnvChecked { .. } => {
+            let was = c.op
+            c.op = load
+            let r = vm.jit_op(mut c)
+            c.op = was
+            // it may have done another thing than to push a value
+            if r != pc + 1 { return r }
+        },
+        _ => return NONE,
+    }
+    let i = c.top()
+    c.extra = 1
+    let o = c.object(i)
+    let fine = c.guess(i) == TY_OBJ && (c.fact(CA_LIST, c.identity(i)) is .Some(_) || (o != NONE && vm.is_simple_array(o) && vm.array_iteration_is_pristine(o))) && vm.jit_iteration() is .Some(_) && c.need(i, TY_OBJ)
+    let r = NONE
+    if fine && !c.failed {
+        let d = c.object_at(i)
+        vm.jit_need_plain(mut c, i, d)
+        r = vm.jit_apply(mut c, n - 2, n - 2, NONE, pc + 3)
+    }
+    if r == NONE && !c.failed && c.extra == 1 { c.pop() }
+    c.extra = 0
+    r
+}
+
 pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     if c.guess(i) == TY_UNKNOWN { return c.unknown() }
@@ -41,16 +98,10 @@ pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 {
     let shape = vm.root_shape(.Obj(ip), 0)
     if shape <= DICT_SHAPE || !c.need(i, TY_OBJ) { return c.step() }
     let d = c.object_at(i)
-    c.need_kind(i, d, l.k_array, CA_ARRAY)
-    c.need_epoch()
-    let out = c.side(JR_SHAPE)
-    c.a.cmp32_mi(mem(d, l.o_proto.to_i32() + 8), ap.to_i32())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
-    c.a.jcc(CC_NE, out)
+    let _ = ap
+    let _ = v
+    vm.jit_need_plain(mut c, i, d)
     let next = vm.objs[ip.to_u64()].props[n.to_u64()].value
-    c.need_value(ap, v, vm.objs[ap.to_u64()].props[v.to_u64()].value, out)
-    c.need_value(ip, n, next, out)
     c.send_home(i)
     c.allocate(0)
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_iter.to_i32())
@@ -76,27 +127,20 @@ pub fn Vm.jit_spread(mut vm: Vm, mut c: Jc) -> u32 {
     if o == NONE || c.guess(i) != TY_OBJ || c.l.packed == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return c.step() }
     if !(vm.objs[o.to_u64()].kind is .Array { .. }) || !vm.array_iteration_is_pristine(o) { return c.step() }
     let count = vm.objs[o.to_u64()].elems.len()
-    let .Some((ap, v, ip, n)) = vm.jit_iteration() else { return c.step() }
+    if vm.jit_iteration() is .None { return c.step() }
     if count > 8 || !c.need(i, TY_OBJ) || !c.need(i - 1, TY_OBJ) { return c.step() }
     let l = c.l
     c.settle()
     let d = c.object_at(i)
-    c.need_kind(i, d, l.k_array, CA_ARRAY)
-    c.need_epoch()
+    vm.jit_need_plain(mut c, i, d)
     let to = c.object_at(i - 1)
     c.need_kind(i - 1, to, l.k_array, CA_ARRAY)
     let from = c.take()
     let out = c.side(JR_SHAPE)
-    c.a.cmp32_mi(mem(d, l.o_proto.to_i32() + 8), ap.to_i32())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
-    c.a.jcc(CC_NE, out)
     c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 8), count.to_i32())
     c.a.jcc(CC_NE, out)
     c.a.cmp32_mi(mem(d, l.array_len.to_i32()), count.to_i32())
     c.a.jcc(CC_NE, out)
-    c.need_value(ap, v, vm.objs[ap.to_u64()].props[v.to_u64()].value, out)
-    c.need_value(ip, n, vm.objs[ip.to_u64()].props[n.to_u64()].value, out)
     c.a.load64(from, mem(d, l.o_elems.to_i32()))
     let slow = c.other_way()
     for j in 0..count.to_i32() {
@@ -115,8 +159,7 @@ pub fn Vm.jit_spread(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.shl_i(RCX, 4)
     c.a.add_m(RCX, mem(to, elems))
     for j in 0..count.to_i32() { c.a.load128(0, mem(from, j * 16)); c.a.store128(mem(RCX, j * 16), 0) }
-    let k: u64 = 0
-    while k < c.facts.len() { if c.facts[k].kind == CA_ELEMS { c.drop_fact(k) } else { k += 1 } }
+    c.drop_lengths()
     c.pop()
     c.pc + 1
 }
