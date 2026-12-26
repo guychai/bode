@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Finds the piece of machine code that makes a program go wrong.
 //
-//   node tools/jitbisect.mjs [--bode PATH] [--limit SECONDS] [--always] -- program.js [arguments...]
+//   node tools/jitbisect.mjs [--bin PATH] [--limit SECONDS] [--always] -- program.js [arguments...]
 //
 // The program must end with code 0 without the JIT and with another one, or too late, with it, and do the same in each run. The JIT is
 // allowed to make fewer and fewer pieces of code (BODE_JIT=N) until the last one that matters is found and described.
@@ -10,8 +10,8 @@ import { spawnSync } from 'node:child_process';
 const all = process.argv.slice(2), cut = all.indexOf('--');
 const args = all.slice(0, cut), command = all.slice(cut + 1);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
-const bode = option('--bode', './bode'), timeout = Number(option('--limit', 60)) * 1000, always = args.includes('--always') ? 'always,' : '';
-if (cut < 0 || command.length === 0) { console.error('usage: jitbisect.mjs [--bode PATH] [--limit SECONDS] [--always] -- program.js'); process.exit(2); }
+const bode = option('--bin', './bode'), timeout = Number(option('--limit', 60)) * 1000, always = args.includes('--always') ? 'always,' : '';
+if (cut < 0 || command.length === 0) { console.error('usage: jitbisect.mjs [--bin PATH] [--limit SECONDS] [--always] -- program.js'); process.exit(2); }
 
 const run = (jit) => spawnSync(bode, command, { env: { ...process.env, BODE_JIT: jit }, timeout, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 1 << 28 });
 const good = (n) => run(`${always}${n}`).status === 0;
