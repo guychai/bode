@@ -29,7 +29,27 @@ All stores into objects go through some ten functions in `object.blood`. Machine
 
 ### What it brought
 
-NUMBERS
+Least of three runs, taking turns, on a machine busy with other work: differences below 10 % mean nothing. Objects are made in a loop, one of 50 is kept, 20,000 are alive.
+
+| | Before | Now | Node |
+|---|---|---|---|
+| `{ x, y }` | 26 ns | 15 ns | 12 ns |
+| `{ a, b, c, d, e }` | 55 ns | 24 ns | 11 ns |
+| `new P(x, y)` | 54 ns | 19 ns | 8 ns |
+| `[a, b]` | 69 ns | 17 ns | 10 ns |
+| `[]` | 93 ns | 15 ns | 7 ns |
+| A closure with the scope it keeps | 201 ns | 44 ns | 13 ns |
+| Memory of `{ x, y }` | 240 bytes | 128 bytes | 40 bytes |
+| Memory of five properties | 360 bytes | 160 bytes | 64 bytes |
+| Memory of a closure with its scope | 400 bytes | 256 bytes | 96 bytes |
+| Longest pause, 400,000 records of three objects alive | 140 ms | 54 ms | 38 ms |
+| TypeScript compiler, a small program: time | 1.51 s | 1.51 s | 1.31 s |
+| The same: most memory | 496 MB | 356 MB | 214 MB |
+| A request of Express, processor time | 136 µs | 130 µs | 61 µs |
+
+- The compiler is no faster. Making and marking objects takes less time there, but finding a property by name in Blood code takes a step more (shape, table, key), and calls and stores of shared machine code took a little longer in the profile.
+- Slower for the same reason: `throw` by a quarter (it looks up `Error.stackTraceLimit`), computed names by a tenth. Start-up takes 2 % longer.
+- What is left of the time of a closure or `{ x, y }` is the sweep, and lines of cache that it emptied: the next steps.
 
 ## Other designs, by a model
 
