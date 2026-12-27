@@ -1223,6 +1223,8 @@ interpreter, as a call of the getter that the table told, or by the shared code 
 a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
+Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
+register that is written between the label and the jump to it may be one that the noted state still counts on.
 
 **Constants of modules.** What a program or a module of `lib/` declares at its top with `const`, and functions there that nobody assigns to (`Compiler.is_fixed`: a program is
 looked through for that, for `lib/` the lint sees to it), are read by `GetEnvConst`. The functions of a module are made once, in the one scope that has no other around it, so their

@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 136);
+    const pick = r.int(d > 2 ? 15 : 139);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -382,6 +382,13 @@ class Maker {
         const h = () => r.of(['VIEWS[j % 8]', 'VIEWS[j % 8]', 'VIEWS[1]', 'VIEWS[j & 1]', 'VIEWS[10 - (j % 11)]']), p = () => r.of(['byteLength', 'byteOffset', 'length', 'buffer.byteLength', 'buffer === VIEWS[j % 8].buffer']);
         return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { log(${h()}.${p()}, ${h()}.${p()}); const v = ${h()}; z = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); log(z.length, z.byteOffset, z.byteLength + ${r.of(['j', 'v.byteOffset', 'v.length'])}); } catch (e) { log(e.name ?? e); } }\n`;
       }
+      case 136: case 137: case 138: { // operands that come from properties, for instructions that are given up now and then, among many values that are in use
+        const m = () => r.of(['WORKS[at]', 'w', 'w', 'w']), few = r.of([2, 3, 4]), some = ['k', 'p', 't', 'g'].slice(0, 1 + r.int(4));
+        const e = () => r.of([() => `z = Reflect.apply(${m()}.run, w, ${m()}.args)`, () => `z = ${m()}.run.apply(w, ${m()}.args)`, () => `z = ${m()}.run(...w.args)`, () => `z = (0, w.run).call(w, ...${m()}.args)`,
+          () => `z = new Array(${m()}.size).length`, () => `z = ${m()}.text.${r.of(['trim', 'trimStart', 'trimEnd', 'toLowerCase'])}()`, () => `z = ${m()}.size * ${r.of(['0', '-3', '7'])}`, () => `z = ${m()}.text.indexOf(${m()}.find)`,
+          () => `z = String(${m()}.text)`, () => `z = ${m()}.list[${m()}.size & 3]`, () => `${m()}.list[${m()}.size & 7] = j`, () => `z = ${m()}.text[${m()}.size]`])();
+        return `${pad}{ let k = 1, p = 2.5, t = "t", g = w0; for (let j = 0; j < ${r.of([30, 80])}; j++) { const at = j < ${r.of([10, 25, 60])} ? j % ${few} : j % 9, w = WORKS[at]; try { ${e()}; log(z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } ${some.map((v) => ({ k: 'k = (k + 3) & 15;', p: 'p += 0.5;', t: 't = w.text;', g: 'g = w;' })[v]).join(' ')} if (j % 9 === 8) log(${some.map((v) => (v === 'g' ? 'g.k' : v)).join(' + "," + ')}); } }\n`;
+      }
       case 133: case 134: { // constants of scopes that nothing is around
         const o = () => r.of(['OWNS[j % 5]', 'OWNS[j % 5]', 'OWNS[1]', 'OWNS[j & 1]', 'OWN(j)']), m = () => r.of(['get', 'text', 'call', 'late', 'turn', 'loop', 'inner', 'count', 'make', 'name', 'tick']);
         const e = () => r.chance(0.2) ? `log(adders[${r.of(['j % 9', '1', 'j & 3'])}](${r.of(['j', 'x', 's'])}))` : `log(${o()}.${m()}(${r.of(['j', 'j', 'x', '7'])}))`;
@@ -523,6 +530,9 @@ const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new Array
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
+function work() { let s = "" + (this && this.k); for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i), ["a", 2.5, null], { length: 2, 0: 5, 1: 6 }, [1, 2, 3, 4, 5, 6, 7, 8, 9], 7].map((args, i) => ({ run: [work, work, (...a) => a.length, work, work.bind({ k: 9 }), work, work, Math.max, work][i], k: i, args,
+  size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
 const notes = []; let jobs = 0;
