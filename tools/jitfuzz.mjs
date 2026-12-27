@@ -517,7 +517,7 @@ const OWN = (0, eval)('(function (n) { const A = n, B = n > 2 ? "k" + n : n / 2,
   'count: (x) => (C.v += x & 3), make: (x) => P.make(x).twice, name: (x) => { const o = { [S]: x + A, [B]: 1 }; return o[S] + Object.keys(o)[0]; }, *ticks(x) { for (let i = 0; i < 3; i++) { yield x + A; yield fn(i); } }, tick: (x) => [...OWNS[n % 5].ticks(x)].join() }; })');
 const OWNS = [0, 1, 2, 3, 4].map(OWN);
 require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { const z = y * 2; adders.push((x) => x + y + z); for (const w of [4, 5]) adders.push((x) => { let t = 0; for (let k = 0; k < 3; k++) { const v = k + x; t += v + w; } return t + z; }); }');
-const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from("some bytes"), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
+const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
