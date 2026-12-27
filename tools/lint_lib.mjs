@@ -49,9 +49,36 @@ function undeclared(src) {
   visit(acorn.parse(src, { ecmaVersion: 'latest', allowReturnOutsideFunction: true, allowSuperOutsideMethod: true }).body);
   return [...used].filter((name) => !declared.has(name) && !globals.has(name));
 }
+/** Declared functions that get another value: the engine takes those of the library for constants (Compiler.is_fixed). */
+function reassigned(src) {
+  const functions = new Set(), others = new Set(), set = new Set();
+  const names = (p, to) => {
+    if (!p) return;
+    if (p.type === 'Identifier') to.add(p.name);
+    else if (p.type === 'ObjectPattern') p.properties.forEach((x) => names(x.value ?? x.argument, to));
+    else if (p.type === 'ArrayPattern') p.elements.forEach((x) => names(x, to));
+    else if (p.type === 'RestElement') names(p.argument, to);
+    else if (p.type === 'AssignmentPattern') names(p.left, to);
+  };
+  const visit = (n) => {
+    if (Array.isArray(n)) return n.forEach(visit);
+    if (n === null || typeof n !== 'object' || typeof n.type !== 'string') return;
+    if (n.type === 'FunctionDeclaration') functions.add(n.id.name);
+    else if (n.type === 'VariableDeclarator') names(n.id, others);
+    else if (n.type === 'AssignmentExpression') names(n.left, set);
+    else if (n.type === 'UpdateExpression') names(n.argument, set);
+    else if (n.type === 'ForInStatement' || n.type === 'ForOfStatement') names(n.left, set);
+    if (n.params) names({ type: 'ArrayPattern', elements: n.params }, others);
+    for (const key in n) if (key !== 'type') visit(n[key]);
+  };
+  visit(acorn.parse(src, { ecmaVersion: 'latest', allowReturnOutsideFunction: true, allowSuperOutsideMethod: true }).body);
+  // (a variable of the same name in another function is fine)
+  return [...functions].filter((name) => set.has(name) && !others.has(name));
+}
 for (const f of files) {
   const src = fs.readFileSync(path.join(lib, f), 'utf8');
   try { new vm.Script(`(function(exports, require, module${f.endsWith('bootstrap/realm.js') ? '' : ', process'}, sys) {${src}\n})`, { filename: f }); } catch (e) { problems.push(`${f}: ${e.stack.split('\n').slice(0, 5).join('\n')}`); }
+  if (acorn) { try { for (const name of reassigned(src)) problems.push(`${f}: function ${name} gets another value`); } catch { /* told below */ } }
   if (acorn) { try { for (const name of undeclared(src)) if (name !== 'main' || f !== 'internal/shadow_realm.js') problems.push(`${f}: ${name} is not declared`); } catch (e) { problems.push(`${f}: ${e.message}`); } }
   for (const [, list] of src.matchAll(/codes: \{([^}]*)\}/g)) for (const c of list.split(',').map((s) => s.trim()).filter(Boolean)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);
   for (const [, c] of src.matchAll(/codes\.(ERR_\w+)/g)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);

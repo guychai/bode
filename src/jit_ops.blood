@@ -202,6 +202,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .ArgAt => c.arg_at(vm),
         .GetEnv { hops, slot } => vm.jit_get_env(mut c, hops, slot, false),
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
+        .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
         .SetEnvChecked { hops, slot, .. } => { c.set_env(hops, slot, true); next },
         .PutEnv { hops, slot } => { c.set_env(hops, slot, false); c.pop(); next },
@@ -970,6 +971,73 @@ priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: boo
     c.pc + 1
 }
 
+/// A binding that keeps its value. Most are those of a module: its functions are made once, in one scope that nothing is around. So their code
+/// is made for that scope, and what it has is as good as written into the code.
+priv fn Vm.jit_get_const(mut vm: Vm, mut c: Jc, hops: u32, slot: u32) -> u32 {
+    let made = c.at.scopes.len().to_u32()
+    let e = c.at.env
+    if c.f.consts && hops >= made && e != NONE {
+        for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
+        if e != NONE && slot.to_u64() < vm.objs[e.to_u64()].elems.len() && vm.scope_around(e) == NONE {
+            let v = vm.env_get(e, slot)
+            if !(v is .Empty | .Undef | .Sym(_) | .BigInt(_)) && vm.jit_in_root(mut c, hops, e) { c.push_k(v); return c.pc + 1 }
+        }
+    }
+    vm.jit_get_env(mut c, hops, slot, true)
+}
+
+/// The parent of scope `e`, or NONE.
+priv fn Vm.scope_around(vm: Vm, e: u32) -> u32 { if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE } }
+
+/// Whether the outermost scope, `hops` levels up, is `e`; leaves if it could be and is not. The frame has the scope as long as it runs, so this is only
+/// looked at once.
+pub fn Vm.jit_in_root(mut vm: Vm, mut c: Jc, hops: u32, e: u32) -> bool {
+    let id = c.outer.len().to_u32() << 16
+    if c.fact(CA_ROOT, id) is .Some(f) { return f.v == e }
+    let known = Fact { kind: CA_ROOT, slot: id, v: e, r1: NO_REG, r2: NO_REG }
+    if c.at.base != 0 && c.slots[c.at.base].at == AT_CONST {
+        // it is known which closure that is, and so where it was made
+        let .Obj(f) = c.slots[c.at.base].k else { return false }
+        let .Closure { env, .. } = vm.objs[f.to_u64()].kind else { return false }
+        for _ in 0..hops { if env != NONE { env = vm.scope_around(env) } }
+        if env == e { c.add_fact(known) }
+        return env == e
+    }
+    // the number says which scope it is as long as that is alive
+    vm.objs[e.to_u64()].watched = true
+    c.need_epoch()
+    if hops == 0 && c.at.base == 0 {
+        let out = c.side(JR_ROOT)
+        c.a.cmp32_mi(mem(R12, c.l.f_env.to_i32()), e.cast_signed())
+        c.a.jcc(CC_NE, out)
+    } else {
+        let d = c.take()
+        c.load_env(d)
+        for _ in 0..hops {
+            c.a.imul_i(d, d, c.l.obj_size.to_i32())
+            c.a.load32(d, mem_x(R13, d, 0, c.l.env_parent.to_i32()))
+        }
+        let out = c.side(JR_ROOT)
+        c.a.cmp32_i(d, e.cast_signed())
+        c.a.jcc(CC_NE, out)
+    }
+    c.add_fact(known)
+    true
+}
+
+/// Looks at the outermost scope where code begins, so that all paths know it.
+pub fn Vm.jit_find_root(mut vm: Vm, mut c: Jc, pc: u32) {
+    let e = c.at.env
+    if !c.f.consts || e == NONE { return }
+    let hops: u32 = 0
+    while vm.scope_around(e) != NONE { e = vm.scope_around(e); hops += 1 }
+    let was = c.pc
+    c.pc = pc
+    c.op = vm.jit_op_at(c.at.start + pc.to_u64())
+    let _ = vm.jit_in_root(mut c, hops, e)
+    c.pc = was
+}
+
 /// Stores the top value into a variable.
 priv fn Jc.set_env(mut c: Jc, hops: u32, slot: u32, checked: bool) {
     c.settle()
@@ -1338,11 +1406,48 @@ pub fn Jc.assigned(mut c: Jc, under: u64, dropped: bool) -> u32 {
     c.pc + 1
 }
 
+/// Longer arrays give memory back when they are cut.
+const CUT_MOST: i32 = 256
+
+/// `length = n` of an array that has as many elements or more. NONE, with nothing done but checks, if it is something else.
+priv fn Vm.jit_shorten(mut vm: Vm, mut c: Jc) -> u32 {
+    let v = c.top()
+    let i = v - 1
+    let o = c.object(i)
+    let l = c.l
+    if o == NONE || !(vm.objs[o.to_u64()].kind is .Array { .. }) || !is_num(c.guess(v)) || c.noted(JR_SHAPE) > 0 || c.noted(JR_TYPE) > 0 || c.noted(JR_RANGE) > 0 { return NONE }
+    let dropped = vm.jit_then_pop(c)
+    c.settle()
+    if !c.need(i, TY_OBJ) || !c.need_int(v) { return NONE }
+    let d = c.object_at(i)
+    let n = c.reg(v)
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+    c.a.jcc(CC_NE, slow)
+    // elements that are kept as properties may refuse to go
+    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RAX, mem(d, l.array_len.to_i32()))
+    c.a.cmp(n, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32() + 8))
+    c.a.cmp_i(RAX, CUT_MOST)
+    c.a.jcc(CC_A, slow)
+    c.a.store32(mem(d, l.array_len.to_i32()), n)
+    c.a.cmp(n, RAX)
+    c.a.cmov(CC_B, RAX, n)
+    c.a.store64(mem(d, l.o_elems.to_i32() + 8), RAX)
+    c.drop_lengths()
+    c.assigned(1, dropped)
+}
+
 priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
     if a == A_LENGTH { c.drop_lists() }
     let v = c.top()
     let i = v - 1
     let t = c.guess(i)
+    if a == A_LENGTH && t == TY_OBJ { let r = vm.jit_shorten(mut c); if r != NONE || c.failed { return r } }
     let key = vm.key_of_atom(a)
     if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() { return vm.jit_set_any(mut c, a) }
     if t == TY_UNKNOWN { return c.unknown() }
@@ -2709,7 +2814,7 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     if c.at.base != 0 { return c.return_here() }
     if (c.f.catches && c.l.packed == 0) || c.f.is_generator { return c.step() }
     let v = c.top()
-    if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_up(v) }
+    if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_halves(v) }
     let l = c.l
     // the interpreter, for the first frame of a loop of its own and for `new`
     let label = c.a.label()
