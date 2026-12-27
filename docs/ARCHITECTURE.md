@@ -1223,6 +1223,16 @@ a way comes back. Use it where both cases will go on happening. An instruction w
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
 
+**Constants of modules.** What a program or a module of `lib/` declares at its top with `const`, and functions there that nobody assigns to (`Compiler.is_fixed`: a program is
+looked through for that, for `lib/` the lint sees to it), are read by `GetEnvConst`. The functions of a module are made once, in the one scope that has no other around it, so their
+machine code is made for that scope: it compares the scope's number where it begins (`jit_find_root`, the fact `CA_ROOT`), and has the values of these bindings as constants, so
+flags are numbers in the code and functions of the module are called without a look at which they are. A function that turns up in a second outermost scope starts over and
+does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
+calls `jit_outdate`.
+
+**Values in memory** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
+fetched in halves (`box_halves`).
+
 **`arguments`** is made in machine code for up to five of them, or as many as there were (`jit_arguments`); the shape depends on their number. `super.x` starts
 at the home object of the running function (`jit_super_base`). `f.apply(x, list)` and `f(...list)` copy any number of arguments up to `SPREAD_MOST`.
 

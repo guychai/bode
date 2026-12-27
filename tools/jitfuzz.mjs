@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 135);
+    const pick = r.int(d > 2 ? 15 : 136);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -377,6 +377,10 @@ class Maker {
         const e = () => r.of([() => `log(${h()}.${r.of(['indexOf', 'includes', 'startsWith', 'endsWith', 'lastIndexOf'])}(${n()}${r.chance(0.15) ? ', j & 3' : ''}))`, () => `log(${h()}.${r.of(['trim', 'trimStart', 'trimEnd'])}())`, () => `log(String(${r.of([h(), n(), 'MIXED[j % 11]'])}))`, () => `if (${h()}.indexOf(${n()}) ${r.of(['!== -1', '>= 0', '=== 0'])}) c++`, () => `z = ${h()}.trim().toLowerCase() === ${h()}`])();
         return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
       }
+      case 135: { // where the bytes of typed arrays are
+        const h = () => r.of(['VIEWS[j % 8]', 'VIEWS[j % 8]', 'VIEWS[1]', 'VIEWS[j & 1]', 'VIEWS[10 - (j % 11)]']), p = () => r.of(['byteLength', 'byteOffset', 'length', 'buffer.byteLength', 'buffer === VIEWS[j % 8].buffer']);
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { log(${h()}.${p()}, ${h()}.${p()}); const v = ${h()}; z = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); log(z.length, z.byteOffset, z.byteLength + ${r.of(['j', 'v.byteOffset', 'v.length'])}); } catch (e) { log(e.name ?? e); } }\n`;
+      }
       case 133: case 134: { // constants of scopes that nothing is around
         const o = () => r.of(['OWNS[j % 5]', 'OWNS[j % 5]', 'OWNS[1]', 'OWNS[j & 1]', 'OWN(j)']), m = () => r.of(['get', 'text', 'call', 'late', 'turn', 'loop', 'inner', 'count', 'make', 'name', 'tick']);
         const e = () => r.chance(0.2) ? `log(adders[${r.of(['j % 9', '1', 'j & 3'])}](${r.of(['j', 'x', 's'])}))` : `log(${o()}.${m()}(${r.of(['j', 'j', 'x', '7'])}))`;
@@ -513,6 +517,9 @@ const OWN = (0, eval)('(function (n) { const A = n, B = n > 2 ? "k" + n : n / 2,
   'count: (x) => (C.v += x & 3), make: (x) => P.make(x).twice, name: (x) => { const o = { [S]: x + A, [B]: 1 }; return o[S] + Object.keys(o)[0]; }, *ticks(x) { for (let i = 0; i < 3; i++) { yield x + A; yield fn(i); } }, tick: (x) => [...OWNS[n % 5].ticks(x)].join() }; })');
 const OWNS = [0, 1, 2, 3, 4].map(OWN);
 require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { const z = y * 2; adders.push((x) => x + y + z); for (const w of [4, 5]) adders.push((x) => { let t = 0; for (let k = 0; k < 3; k++) { const v = k + x; t += v + w; } return t + z; }); }');
+const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from("some bytes"), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
+  Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
+{ const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));

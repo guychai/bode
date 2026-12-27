@@ -37,7 +37,7 @@ const TESTS = {
   mocha: { args: [bin('mocha/bin/mocha.js'), 'suites/mocha.spec.cjs'] },
   jest: { args: [bin('jest/bin/jest.js'), '--rootDir', 'suites', '--testMatch', '**/jest.test.cjs', '-i', '--no-cache'] },
   vitest: { args: [bin('vitest/vitest.mjs'), 'run', '--root', 'suites', 'vitest.spec.mjs'] },
-  tsc: { args: [bin('typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--types', '', 'suites/enum.ts'] },
+  tsc: { args: [bin('typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--types', 'node', 'suites/enum.ts'] },
   tsx: { args: [bin('tsx/dist/cli.mjs'), 'suites/enum.ts'] },
   vite: { args: [bin('vite/bin/vite.js'), 'build', 'vite', '--outDir', 'TEMP', '--emptyOutDir'] },
   next: { args: [bin('next/dist/bin/next'), 'build', 'next'], before: () => fs.rmSync(path.join(DIR, 'next/.next'), { recursive: true, force: true }) },
