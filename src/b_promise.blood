@@ -26,6 +26,53 @@ pub struct PromiseState {
     at_ctor: u32 = NONE
     at_then: u32 = NONE
     at_species: u32 = NONE
+    /// The job at work is the last one of its queue.
+    alone: bool = false
+}
+
+// An async function that goes on after an `await` is a job, whose frame is the first one of it. If it awaits again, something that has its outcome
+// already, and no other job waits, it would be the next one itself. So it just goes on. `WORDS_WOKEN` tells the place of a frame for which that is so
+// (in bytes and one more, for machine code; 0 for none): it is set where the coroutine is woken, and taken back by the first job that is queued.
+
+/// Whether the coroutine that is woken next may go on without waiting.
+pub fn Vm.note_woken(mut vm: Vm) {
+    if vm.prom.alone && vm.jobs.len() == 0 && !vm.node.promise_hooked && !vm.dbg.on && vm.realms.len() <= 1 {
+        vm.jit.words[WORDS_WOKEN.to_u64()] = vm.frames.len() * std.mem.size_of<Frame>() + 1
+    }
+}
+
+/// From here on every `await` waits.
+@inline
+pub fn Vm.waits_again(mut vm: Vm) { vm.jit.words[WORDS_WOKEN.to_u64()] = 0 }
+
+/// `await v` in frame `fi` that need not wait: what `ResumeMode` expects is on the stack then. False if it has to.
+@inline
+pub fn Vm.await_passes(mut vm: Vm, fi: u64, v: Value) -> bool {
+    if vm.jit.words[WORDS_WOKEN.to_u64()] != fi * std.mem.size_of<Frame>() + 1 { return false }
+    let .Obj(p) = v else { vm.stack.push(v); vm.stack.push(.Num(0.0)); return true }
+    if !vm.promise_as_made(p) { return false }
+    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return false }
+    if state == 0 { return false }
+    if !handled {
+        if state == 2 && vm.node.on { vm.note_handled(p) }
+        vm.objs[p.to_u64()].kind = Kind.Promise { state, result, handled: true }
+    }
+    vm.stack.push(result)
+    vm.stack.push(.Num(if state == 2 { 1.0 } else { 0.0 }))
+    true
+}
+
+/// Lets machine code rely on promises being as they were made (`promise_as_made`), as long as `vm.epoch` stays.
+pub fn Vm.pin_promises(mut vm: Vm) -> bool {
+    let (p, c) = (vm.intr[I_PROMISE_PROTO], vm.intr[I_PROMISE])
+    if p == NONE || c == NONE || vm.realms.len() > 1 { return false }
+    vm.objs[p.to_u64()].watched = true
+    vm.objs[c.to_u64()].watched = true
+    let (k, t, s) = (vm.find_prop(p, .Atom(A_CONSTRUCTOR)), vm.find_prop(p, .Atom(A_THEN)), vm.find_prop(c, .Sym(SYM_SPECIES)))
+    if k == NONE || t == NONE || s == NONE { return false }
+    if !(vm.objs[p.to_u64()].props[k.to_u64()].value is .Obj(x) && x == c) { return false }
+    if vm.builtin_id(vm.objs[p.to_u64()].props[t.to_u64()].value) != N_PROMISE + 20 || vm.builtin_id(vm.objs[c.to_u64()].props[s.to_u64()].value) != N_PROMISE + 9 { return false }
+    vm.jit_pin(p, k) && vm.jit_pin(p, t) && vm.jit_pin(c, s)
 }
 
 /// Indices into `vm.node.promise_hooks`.
@@ -333,6 +380,7 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
 /// Queues a job: on the main queue, or that of the realm the job's function belongs to when the
 /// realm keeps its own.
 pub fn Vm.push_job(mut vm: Vm, move j: Job) {
+    vm.waits_again()
     if vm.realms.len() > 1 {
         let who = if vm.waiting_record(j.func) is .Some(rec) { vm.rec_get(rec, 3) } else { j.func }
         let r = vm.function_realm(who.obj_id()).to_u64()
@@ -370,6 +418,7 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
         let failed = false
         for i in 0..n {
             let j = vm.prom.running[at][i]
+            vm.prom.alone = i + 1 == n && q == 0
             let r = try vm.run_queued(j)
             vm.handles.truncate(hmark + 1)
             if r is .Err(_) || vm.terminating { failed = true; break }
