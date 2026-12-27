@@ -1,17 +1,113 @@
 /// Where the parts of an object lie. Everything else asks here for its properties, by their place in the order they were made in, and
 /// puts values into objects through the functions below: what has to happen at every such store is written once.
 /// Machine code has the same in `jit_alloc.blood` and `jit_ops.blood`, with the places from `jit_layout.blood`.
+///
+/// The shape of an object tells the keys and flags of its properties. The first three values are in the object itself, the others in its list
+/// (`Obj.elems`). Kinds that use this list for something else, as arrays do for their elements (`keeps_list`), have an object of kind Values instead of
+/// the third value once there are more than three: it holds that one and all after it as if they were its own.
 namespace bode
+
+/// Bytes of an object without what it holds beside itself.
+pub const OBJ_BYTES: u64 = 128
+
+/// Whether objects of this kind have something else than the values of properties in `Obj.elems`.
+@inline
+pub fn keeps_list(k: Kind) -> bool {
+    k is .Array { .. } | .Env { .. } | .Bound { .. } | .Promise { .. } | .ForInIter | .Accessor | .IterHelper { .. } | .Temporal(_) | .External { .. } | .Wasm { .. }
+}
 
 /// Number of named properties of object `o`.
 @inline
-pub fn Vm.prop_count(vm: Vm, o: u64) -> u64 { vm.objs[o].props.len() }
+pub fn Vm.prop_count(vm: Vm, o: u64) -> u64 { vm.objs[o].count.to_u64() }
+
+/// The object that has value `i` of the properties of `o`, and which of its values that is.
+@inline
+pub fn Vm.value_home(vm: Vm, o: u64, i: u64) -> (u64, u64) {
+    if i < NEAR - 1 || vm.objs[o].kind is .Ordinary { (o, i) } else { vm.far_home(o, i) }
+}
+
+priv fn Vm.far_home(vm: Vm, o: u64, i: u64) -> (u64, u64) {
+    if vm.prop_count(o) > NEAR && keeps_list(vm.objs[o].kind) { (vm.objs[o].vals[NEAR - 1].obj_id().to_u64(), i - (NEAR - 1)) } else { (o, i) }
+}
+
+/// The value of a data property. Of an accessor, what is kept there: its getter, or the object with getter and setter.
+@inline
+pub fn Vm.prop_value(vm: Vm, o: u64, i: u64) -> Value {
+    let (h, k) = vm.value_home(o, i)
+    if k < NEAR { vm.objs[h].vals[k] } else { vm.objs[h].elems[k - NEAR] }
+}
+
+/// Gives a data property another value. Its flags stay.
+@inline
+pub fn Vm.set_prop_value(mut vm: Vm, o: u64, i: u64, v: Value) {
+    let (h, k) = vm.value_home(o, i)
+    if k < NEAR { vm.objs[h].vals[k] = v } else { vm.objs[h].elems[k - NEAR] = v }
+}
+
+/// Appends the value of a property, as it is kept, without telling the shape: for those who know that. Makes an object at times, but never collects.
+@inline
+pub fn Vm.append_value(mut vm: Vm, o: u64, v: Value) {
+    let n = vm.prop_count(o)
+    if n < NEAR { vm.objs[o].vals[n] = v }
+    else if vm.objs[o].kind is .Ordinary | .Values || !keeps_list(vm.objs[o].kind) { vm.objs[o].elems.push(v) }
+    else { vm.append_beside(o, v) }
+    vm.objs[o].count += 1
+}
+
+@inline(never)
+priv fn Vm.append_beside(mut vm: Vm, o: u64, v: Value) {
+    if vm.prop_count(o) == NEAR {
+        let q = vm.alloc(Kind.Values, .Null, CLASS_OBJECT)
+        vm.append_value(q.to_u64(), vm.objs[o].vals[NEAR - 1])
+        vm.objs[o].vals[NEAR - 1] = .Obj(q)
+    }
+    vm.append_value(vm.objs[o].vals[NEAR - 1].obj_id().to_u64(), v)
+}
+
+/// Takes the last value away. The caller tells the shape.
+pub fn Vm.drop_last_value(mut vm: Vm, o: u64) {
+    let n = vm.prop_count(o)
+    if n > NEAR {
+        if keeps_list(vm.objs[o].kind) {
+            let q = vm.objs[o].vals[NEAR - 1].obj_id().to_u64()
+            if n == NEAR + 1 { vm.objs[o].vals[NEAR - 1] = vm.prop_value(q, 0) } else { vm.drop_last_value(q) }
+        } else { vm.objs[o].elems.truncate(n - NEAR - 1) }
+    }
+    vm.objs[o].count = (n - 1).to_u32()
+}
+
+/// Takes value `i` away; those after it move up. The caller tells the shape.
+priv fn Vm.remove_value(mut vm: Vm, o: u64, i: u64) {
+    for j in i + 1..vm.prop_count(o) { vm.set_prop_value(o, j - 1, vm.prop_value(o, j)) }
+    vm.drop_last_value(o)
+}
+
+/// Makes room for `n` properties in all.
+@inline
+pub fn Vm.room_for_props(mut vm: Vm, o: u64, n: u64) {
+    let have = std.num.max(vm.prop_count(o), NEAR)
+    if n > have && !keeps_list(vm.objs[o].kind) { vm.objs[o].elems.reserve(n - have) }
+}
+
+/// The key of property `i` of object `o`.
+@inline
+pub fn Vm.prop_key(vm: Vm, o: u64, i: u64) -> PropKey { vm.shape_key(vm.objs[o].shape, i) }
+
+@inline
+pub fn Vm.prop_flags(vm: Vm, o: u64, i: u64) -> u8 { vm.shape_flags(vm.objs[o].shape, i) }
 
 /// Property `i` of object `o` as a whole.
 @inline
 pub fn Vm.prop_at(vm: Vm, o: u64, i: u64) -> Prop {
-    let p = vm.objs[o].props[i]
+    let p = vm.kept_prop(o, i)
     if p.flags & F_ACCESSOR == 0 { p } else { vm.unpaired(p) }
+}
+
+/// The same with an accessor as it is kept.
+@inline
+priv fn Vm.kept_prop(vm: Vm, o: u64, i: u64) -> Prop {
+    let (key, flags) = vm.shape_entry(vm.objs[o].shape, i)
+    Prop { key, value: vm.prop_value(o, i), setter: NONE, flags }
 }
 
 /// An accessor as it is kept, with getter and setter as they are told.
@@ -22,9 +118,9 @@ priv fn Vm.unpaired(vm: Vm, p: Prop) -> Prop {
     Prop { key: p.key, value: vm.objs[pair.to_u64()].elems[0], setter: vm.objs[pair.to_u64()].elems[1].obj_id(), flags: p.flags }
 }
 
-/// The other way around. Makes an object at times, but never collects.
+/// The other way around: what is kept for `p`. Makes an object at times, but never collects.
 @inline
-priv fn Vm.paired(mut vm: Vm, p: Prop) -> Prop { if p.setter == NONE { p } else { vm.make_pair(p) } }
+priv fn Vm.paired(mut vm: Vm, p: Prop) -> Value { if p.setter == NONE { p.value } else { .Obj(vm.make_pair(p)) } }
 
 /// Getter and setter of `callee` in strict functions, as they are kept: all have the same.
 pub fn Vm.thrower_pair(mut vm: Vm) -> u32 {
@@ -36,61 +132,37 @@ pub fn Vm.thrower_pair(mut vm: Vm) -> u32 {
 }
 
 @inline(never)
-priv fn Vm.make_pair(mut vm: Vm, p: Prop) -> Prop {
+priv fn Vm.make_pair(mut vm: Vm, p: Prop) -> u32 {
     let known = p.setter == vm.intr[I_THROW_TYPE_ERROR] && p.value is .Obj(g) && g == p.setter
-    let pair = if known { vm.thrower_pair() } else { vm.alloc_with(Kind.Accessor, .Null, CLASS_OBJECT, [p.value, .Obj(p.setter)]) }
-    Prop { key: p.key, value: .Obj(pair), setter: NONE, flags: p.flags }
+    if known { vm.thrower_pair() } else { vm.alloc_with(Kind.Accessor, .Null, CLASS_OBJECT, [p.value, .Obj(p.setter)]) }
 }
 
+/// The getter of an accessor. (Of a data property the value.) That the property is one is known; it may be that of `value_home`.
 @inline
-pub fn Vm.prop_key(vm: Vm, o: u64, i: u64) -> PropKey { vm.objs[o].props[i].key }
-
-/// The value of a data property. Of an accessor, what is kept there: for the collector.
-@inline
-pub fn Vm.prop_value(vm: Vm, o: u64, i: u64) -> Value { vm.objs[o].props[i].value }
-
-/// The getter of an accessor. (Of a data property the value.)
-@inline
-pub fn Vm.prop_getter(vm: Vm, o: u64, i: u64) -> Value { vm.prop_at(o, i).value }
-
-@inline
-pub fn Vm.prop_flags(vm: Vm, o: u64, i: u64) -> u8 { vm.objs[o].props[i].flags }
+pub fn Vm.prop_getter(vm: Vm, o: u64, i: u64) -> Value { vm.unpaired(Prop { key: .Idx(0), value: vm.prop_value(o, i), setter: NONE, flags: F_ACCESSOR }).value }
 
 @inline
 pub fn Vm.prop_setter(vm: Vm, o: u64, i: u64) -> u32 { vm.prop_at(o, i).setter }
 
-/// Gives a data property another value. Its flags stay.
-@inline
-pub fn Vm.set_prop_value(mut vm: Vm, o: u64, i: u64, v: Value) { vm.objs[o].props[i].value = v }
-
 /// Changes the flags of property `i`.
 pub fn Vm.set_flags(mut vm: Vm, o: u32, i: u64, flags: u8) {
-    vm.objs[o.to_u64()].props[i].flags = flags
     vm.shape_flags_change(o, i, flags)
     vm.was_changed(o)
 }
 
 /// The same for a flag that only those who store ask for.
-pub fn Vm.pin_flags(mut vm: Vm, o: u32, i: u64, flags: u8) {
-    vm.objs[o.to_u64()].props[i].flags = flags
-    vm.shape_flags_change(o, i, flags)
+pub fn Vm.pin_flags(mut vm: Vm, o: u32, i: u64, flags: u8) { vm.shape_flags_change(o, i, flags) }
+
+/// Overwrites the value of a property. The caller tells the shape of other flags; the key is the same.
+@inline
+pub fn Vm.store_prop(mut vm: Vm, o: u64, i: u64, p: Prop) { let v = vm.paired(p); vm.set_prop_value(o, i, v) }
+
+/// Gives an object without properties the values that `from` has, as they are kept. The caller tells the shape.
+pub fn Vm.copy_values(mut vm: Vm, o: u64, from: u64) {
+    let n = vm.prop_count(from)
+    vm.room_for_props(o, n)
+    for i in 0..n { vm.append_value(o, vm.prop_value(from, i)) }
 }
-
-/// Overwrites a property as a whole. The caller tells the shape.
-@inline
-pub fn Vm.store_prop(mut vm: Vm, o: u64, i: u64, p: Prop) { let q = vm.paired(p); vm.objs[o].props[i] = q }
-
-/// Appends a property without telling the shape or the hash table: for those who know both.
-@inline
-pub fn Vm.append_prop(mut vm: Vm, o: u64, p: Prop) { let q = vm.paired(p); vm.objs[o].props.push(q) }
-
-/// Gives an object all its properties at once, as `copy_props` has them. The caller tells the shape.
-@inline
-pub fn Vm.store_props(mut vm: Vm, o: u64, move props: Vec<Prop>) { vm.objs[o].props = props }
-
-/// Makes room for `n` properties in an object that has none.
-@inline
-pub fn Vm.room_for_props(mut vm: Vm, o: u64, n: u64) { vm.objs[o].props = Vec.with_capacity(n) }
 
 /// Puts a value into the list of an object: an element, a variable of a scope, an internal slot.
 @inline
@@ -110,9 +182,17 @@ pub fn Vm.store_elems(mut vm: Vm, o: u64, move elems: Vec<Value>) { vm.objs[o].e
 @inline
 pub fn Vm.store_kind(mut vm: Vm, o: u64, move kind: Kind) { vm.objs[o].kind = kind }
 
+/// The prototype of an object: an object or Null. (Undef for the arrays that hold a raw stack trace.)
+@inline
+pub fn Vm.proto_at(vm: Vm, o: u64) -> Value { let p = vm.objs[o].proto; if p < RAW_PROTO { .Obj(p) } else if p == NONE { .Null } else { .Undef } }
+
 /// Changes the prototype and nothing else; see `change_proto`.
 @inline
-pub fn Vm.store_proto(mut vm: Vm, o: u64, p: Value) { vm.objs[o].proto = p }
+pub fn Vm.store_proto(mut vm: Vm, o: u64, p: Value) { vm.objs[o].proto = proto_word(p) }
+
+/// How `Obj.proto` says that the prototype is `p`.
+@inline
+pub fn proto_word(p: Value) -> u32 { match p { .Obj(o) => o, .Undef => RAW_PROTO, _ => NONE } }
 
 /// Whether the collector has found object `o`. Machine code has its own way to it (jit_mark.blood).
 @inline
@@ -132,105 +212,43 @@ pub fn Vm.push_entry(mut vm: Vm, si: u64, key: Value, val: Value) {
 @inline
 pub fn Vm.store_entry(mut vm: Vm, si: u64, e: u64, val: Value) { vm.maps.data[si].vals[e] = val }
 
-/// A copy of the properties from place `a` to before place `b`, accessors as they are kept.
-pub fn Vm.copy_props(vm: Vm, o: u64, a: u64, b: u64) -> Vec<Prop> { vm.objs[o].props[a..b].to_vec() }
-
-/// Takes all properties away and gives them, as they are kept (adding them again is right). The caller tells the shape.
+/// Takes all properties away and gives them, as they are kept (adding them again is right).
 pub fn Vm.take_props(mut vm: Vm, o: u64) -> Vec<Prop> {
-    vm.objs[o].index = []
-    std.mem.take(mut vm.objs[o].props)
+    let all: Vec<Prop> = []
+    for i in 0..vm.prop_count(o) { all.push(vm.kept_prop(o, i)) }
+    if !keeps_list(vm.objs[o].kind) { vm.objs[o].elems = [] }
+    vm.objs[o].count = 0
+    vm.objs[o].shape = NO_SHAPE
+    all
 }
 
-/// Takes the last property away. The caller tells the shape; there must be no hash table.
+/// Bytes an object holds beside itself.
 @inline
-pub fn Vm.drop_last_prop(mut vm: Vm, o: u64) { let n = vm.prop_count(o); vm.objs[o].props.truncate(n - 1) }
-
-@inline
-pub fn Vm.more_room_for_props(mut vm: Vm, o: u64, n: u64) { vm.objs[o].props.reserve(n) }
-
-/// Bytes an object holds beside itself, for the collector's reckoning.
-pub fn Obj.extra_bytes(o: Obj) -> u64 { o.props.len() * 40 + (if o.kind is .Array { .. } { o.elems.len() * 16 } else { 0 }) }
+pub fn Obj.extra_bytes(o: Obj) -> u64 { o.elems.len() * 16 }
 
 /// Bytes of an object with all it holds, for heap snapshots.
-pub fn Obj.whole_bytes(o: Obj) -> u64 { 160 + o.props.len() * 40 + o.elems.len() * 16 }
+pub fn Obj.whole_bytes(o: Obj) -> u64 { OBJ_BYTES + o.extra_bytes() }
 
-// ---------------------------------------------------------------- finding, adding and removing
+// ---------------------------------------------------------------- adding and removing
 
-/// Up to so many properties are always searched one by one.
+/// Up to so many properties are always searched one by one. The key table of a shape with more has a hash table of them.
 pub const PROPS_LINEAR: u64 = 24
-/// Objects with more properties than this keep a hash table of them (`index`). Those without a shape may do so from `PROPS_LINEAR` on; with a
-/// shape and no more than this, there is no such table: machine code relies on it when it adds a property.
+/// More than this are not added in machine code one after the other.
 pub const PROPS_PLAIN: u64 = 64
-
-@overflow(wrap)
-@inline
-priv fn key_hash(k: PropKey) -> u64 {
-    let x: u64 = match k { .Atom(a) => a.to_u64(), .Sym(s) => s.to_u64() + 0x40000000, .Idx(i) => i.to_u64() + 0x9E3779B9 }
-    let h = x * 0x9E3779B97F4A7C15
-    h ^ (h >> 32)
-}
-
-/// Index of an own property in `props`, or NONE.
-pub fn Vm.find_prop(vm: Vm, o: u32, key: PropKey) -> u32 {
-    let obj = vm.objs[o.to_u64()]
-    let n = obj.props.len()
-    if n > PROPS_LINEAR && obj.index.len() > 0 { return vm.find_indexed(o, key) }
-    match key {
-        .Atom(a) => { for i in 0..n { if obj.props[i].key is .Atom(b) { if a == b { return i.to_u32() } } } },
-        .Sym(a) => { for i in 0..n { if obj.props[i].key is .Sym(b) { if a == b { return i.to_u32() } } } },
-        .Idx(a) => { for i in 0..n { if obj.props[i].key is .Idx(b) { if a == b { return i.to_u32() } } } },
-    }
-    NONE
-}
-
-priv fn Vm.find_indexed(vm: Vm, o: u32, key: PropKey) -> u32 {
-    let obj = vm.objs[o.to_u64()]
-    let mask = obj.index.len() - 1
-    let i = key_hash(key) & mask
-    loop {
-        let at = obj.index[i]
-        if at == NONE { return NONE }
-        if obj.props[at.to_u64()].key == key { return at }
-        i = (i + 1) & mask
-    }
-}
 
 /// Appends a property (caller ensures it is absent).
 pub fn Vm.push_prop(mut vm: Vm, o: u32, p: Prop) {
-    let oi = o.to_u64()
-    vm.append_prop(oi, p)
-    let n = vm.prop_count(oi)
+    let v = vm.paired(p)
+    vm.append_value(o.to_u64(), v)
     vm.shape_adds(o, p.key, p.flags)
     vm.was_changed(o)
-    if n <= PROPS_LINEAR || (n <= PROPS_PLAIN && vm.objs[oi].index.len() == 0 && !vm.is_dict(oi)) { return }
-    if n * 2 > vm.objs[oi].index.len() { vm.build_index(o); return }
-    let mask = vm.objs[oi].index.len() - 1
-    let i = key_hash(p.key) & mask
-    while vm.objs[oi].index[i] != NONE { i = (i + 1) & mask }
-    vm.objs[oi].index[i] = (n - 1).to_u32()
-}
-
-/// Makes the hash table of an object's properties, with room for as many again.
-priv fn Vm.build_index(mut vm: Vm, o: u32) {
-    let oi = o.to_u64()
-    let n = vm.prop_count(oi)
-    let cap: u64 = 32
-    while cap < n * 4 { cap = cap * 2 }
-    let index: Vec<u32> = Vec.filled(cap, NONE)
-    for j in 0..n {
-        let i = key_hash(vm.prop_key(oi, j)) & (cap - 1)
-        while index[i] != NONE { i = (i + 1) & (cap - 1) }
-        index[i] = j.to_u32()
-    }
-    vm.objs[oi].index = index
 }
 
 /// Removes property at index `i`, keeping insertion order.
 pub fn Vm.remove_prop(mut vm: Vm, o: u32, i: u32) {
     let oi = o.to_u64()
     if i.to_u64() + 1 == vm.prop_count(oi) && vm.undo_shape(o, vm.prop_key(oi, i.to_u64())) { return }
-    let _ = try vm.objs[oi].props.remove(i.to_u64())
+    vm.remove_value(oi, i.to_u64())
     vm.shape_removes(o, i.to_u64())
     vm.was_changed(o)
-    if vm.prop_count(oi) > PROPS_LINEAR { vm.build_index(o) } else { vm.objs[oi].index = [] }
 }

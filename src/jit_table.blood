@@ -6,7 +6,7 @@
 /// cache: each place holds one entry, and the last one wins.
 ///
 /// An entry is four words: shape and name (with NAME_SET for assignments); holder and PL_*; distance of the value from the start of
-/// the properties, and `vm.epoch`; the shape after adding.
+/// the object, or with BESIDE added from that of its `elems`, and `vm.epoch`; the shape after adding.
 namespace bode
 
 const PLACES: u64 = 4096
@@ -33,6 +33,8 @@ const PL_LENGTH: u32 = 4
 const PL_GETTER: u32 = 5
 /// It is the length of a typed array, as the engine's own getter tells it.
 const PL_TYPED: u32 = 6
+/// More than any distance within an object.
+const BESIDE: u64 = 0x1000
 /// Mixes shapes with names.
 const PLACE_MIX: i32 = 0x2F0B4C47
 
@@ -90,7 +92,7 @@ priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> 
             if f & F_ACCESSOR != 0 { return .None }
             return .Some((if cur == o { NONE } else { cur }, at))
         }
-        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Some((NONE, IC_ABSENT)) }
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Some((NONE, IC_ABSENT)) }
         vm.objs[next.to_u64()].watched = true
         cur = next
     }
@@ -118,7 +120,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
     let oi = o.to_u64()
     if a & NAME_INDEX != 0 && vm.objs[oi].kind is .Array { .. } {
         // only what is not there has to be known
-        let p = vm.objs[oi].proto.obj_id()
+        let p = vm.proto_at(oi).obj_id()
         if p == NONE || !vm.protos_index_free(o) { return false }
         vm.jit.words[WORDS_PLAIN.to_u64()] = p.to_u64() | (vm.epoch.to_u64() << 32)
         return true
@@ -126,7 +128,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
     if vm.is_dict(oi) || vm.jit.places.len() == 0 { return false }
     let shape = vm.shape_of(o)
     if vm.objs[oi].kind is .Array { .. } && vm.prop_count(oi) == 0 {
-        if vm.objs[oi].proto is .Obj(p) { vm.jit.words[WORDS_ARRAY.to_u64()] = p.to_u64() | (shape.to_u64() << 32) }
+        if vm.proto_at(oi) is .Obj(p) { vm.jit.words[WORDS_ARRAY.to_u64()] = p.to_u64() | (shape.to_u64() << 32) }
     }
     if shape <= DICT_SHAPE || (a & (NAME_INDEX | NAME_SYMBOL) == 0 && !(vm.key_of_atom(a) is .Atom(_))) { return false }
     let l = vm.jit.layout
@@ -154,10 +156,14 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
         }
         else if h == NONE { (PL_OWN, 0, idx, 0) } else { (PL_HOLDER, h, idx, 0) }
     }
+    // where the value is: from the object on, or as BESIDE from its `elems` on
+    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else { (0u64, at.to_u64()) }
+    if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER) { holder = home.to_u32() }
+    let place = if own_at < NEAR { l.o_vals.to_u64() + own_at * 16 } else { BESIDE + (own_at - NEAR) * 16 }
     let i = place_of(shape, name)
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
     vm.jit.places[i + 1] = holder.to_u64() | (kind.to_u64() << 32)
-    vm.jit.places[i + 2] = (at * l.prop_size + l.p_value).to_u64() | (vm.epoch.to_u64() << 32)
+    vm.jit.places[i + 2] = place | (vm.epoch.to_u64() << 32)
     vm.jit.places[i + 3] = after.to_u64()
     true
 }
@@ -249,35 +255,29 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool)
     // rcx is still the index
     if !sets {
         // undefined, if the prototypes have no elements either
-        a.cmp64_mi(mem(RDX, l.o_props.to_i32() + 8), 0)
+        a.cmp32_mi(mem(RDX, l.o_count.to_i32()), 0)
         a.jcc(CC_NE, zero)
-        a.cmp8_mi(mem(RDX, l.o_proto.to_i32()), l.obj.to_u8())
-        a.jcc(CC_NE, zero)
-        a.load32(RCX, mem(RDX, l.o_proto.to_i32() + 8))
+        a.load32(RCX, mem(RDX, l.o_proto.to_i32()))
         a.cmp32_m(RCX, mem(R15, WORDS_PLAIN * 8))
         a.jcc(CC_NE, zero)
         a.load32(RDX, mem(R15, l.v_epoch))
         a.cmp32_m(RDX, mem(R15, WORDS_PLAIN * 8 + 4))
         a.jcc(CC_NE, zero)
         a.imul_i(RCX, RCX, l.obj_size.to_i32())
-        a.cmp64_mi(mem_x(R13, RCX, 0, l.o_elems.to_i32() + 8), 0)
-        a.jcc(CC_NE, zero)
+        no_elements(mut a, l, RCX, zero)
         a.lea(RAX, mem(R15, WORDS_UNDEF * 8))
         a.ret()
     } else {
         // a hole, or one more than there are: a plain array takes it if its prototypes have no elements and there is room
-        a.cmp64_mi(mem(RDX, l.o_props.to_i32() + 8), 0)
+        a.cmp32_mi(mem(RDX, l.o_count.to_i32()), 0)
         a.jcc(CC_NE, zero)
         a.cmp8_mi(mem(RDX, l.o_extensible.to_i32()), 1)
         a.jcc(CC_NE, zero)
-        a.cmp8_mi(mem(RDX, l.o_proto.to_i32()), l.obj.to_u8())
-        a.jcc(CC_NE, zero)
-        a.load32(RAX, mem(RDX, l.o_proto.to_i32() + 8))
+        a.load32(RAX, mem(RDX, l.o_proto.to_i32()))
         a.cmp32_m(RAX, mem(R15, WORDS_PLAIN * 8))
         a.jcc(CC_NE, zero)
         a.imul_i(RAX, RAX, l.obj_size.to_i32())
-        a.cmp64_mi(mem_x(R13, RAX, 0, l.o_elems.to_i32() + 8), 0)
-        a.jcc(CC_NE, zero)
+        no_elements(mut a, l, RAX, zero)
         a.load32(RAX, mem(R15, l.v_epoch))
         a.cmp32_m(RAX, mem(R15, WORDS_PLAIN * 8 + 4))
         a.jcc(CC_NE, zero)
@@ -413,9 +413,8 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.jcc(CC_NE, search)
     a.cmp32_mi(mem(RDX, 12), PL_OWN.to_i32())
     a.jcc(CC_NE, other)
-    a.load64(RAX, mem(RAX, l.o_props.to_i32()))
     a.load32(RDX, mem(RDX, 16))
-    a.add(RAX, RDX)
+    to_value(mut a, l)
     a.pop(RSI)
     a.ret()
     a.bind(other)
@@ -428,9 +427,12 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         a.jcc(CC_NE, miss)
         a.cmp8_mi(mem(RAX, l.o_watched.to_i32()), 0)
         a.jcc(CC_NE, miss)
-        a.load32(RCX, mem(RDX, 8))
         let room = a.label()
-        a.cmp_m(RCX, mem(RAX, l.o_props.to_i32() + 16))
+        let few = a.label()
+        a.load32(RCX, mem(RDX, 8))
+        a.sub_i(RCX, NEAR.to_i32())
+        a.jcc(CC_B, few)
+        a.cmp_m(RCX, mem(RAX, l.o_elems.to_i32() + 16))
         a.jcc(CC_B, room)
         a.mov(RSI, RAX)
         a.call_to(vm.jit.grow)
@@ -438,48 +440,13 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         a.jcc(CC_E, miss)
         a.mov(RAX, RSI)
         a.bind(room)
-        // the hash table that an object with many properties has gets a number too
-        let few = a.label()
-        a.cmp_i(RCX, PROPS_PLAIN.to_i32())
-        a.jcc(CC_B, few)
-        a.lea(RSI, mem_x(RCX, RCX, 0, 2))
-        a.cmp_m(RSI, mem(RAX, l.o_index.to_i32() + 8))
-        a.jcc(CC_A, miss)
-        for r in [RDX, RDI, R8] { a.push(r) }
-        a.load32(RSI, mem(RDX, 4))
-        a.and32_i(RSI, 0x7FFFFFFF)
-        a.imm(RDI, 0x9E3779B97F4A7C15u64.cast_signed())
-        a.imul(RSI, RDI)
-        a.mov(RDI, RSI)
-        a.shr_i(RDI, 32)
-        a.xor32(RSI, RDI)
-        a.load64(RDX, mem(RAX, l.o_index.to_i32()))
-        a.load64(R8, mem(RAX, l.o_index.to_i32() + 8))
-        a.sub_i(R8, 1)
-        let taken = a.label()
-        a.bind(taken)
-        a.and64(RSI, R8)
-        a.mov(RDI, RSI)
-        a.add_i(RSI, 1)
-        a.cmp32_mi(mem_x(RDX, RDI, 2, 0), -1)
-        a.jcc(CC_NE, taken)
-        a.store32(mem_x(RDX, RDI, 2, 0), RCX)
-        for r in [R8, RDI, RDX] { a.pop(r) }
+        a.add64_mi(mem(RAX, l.o_elems.to_i32() + 8), 1)
         a.bind(few)
-        a.add_i(RCX, 1)
-        a.store64(mem(RAX, l.o_props.to_i32() + 8), RCX)
+        a.add32_mi(mem(RAX, l.o_count.to_i32()), 1)
         a.load32(RCX, mem(RDX, 24))
         a.store32(mem(RAX, l.o_shape.to_i32()), RCX)
-        a.load64(RAX, mem(RAX, l.o_props.to_i32()))
-        a.load32(RCX, mem(RDX, 16))
-        a.add(RAX, RCX)
-        a.load32(RCX, mem(RDX, 4))
-        a.and32_i(RCX, 0x7FFFFFFF)
-        let v = l.p_value.to_i32()
-        a.store64_i(mem(RAX, l.p_key.to_i32() - v), l.key_atom.to_i32())
-        a.store32(mem(RAX, l.p_key.to_i32() - v + 4), RCX)
-        a.store32_i(mem(RAX, l.p_setter.to_i32() - v), -1)
-        a.store8_i(mem(RAX, l.p_flags.to_i32() - v), F_DEFAULT)
+        a.load32(RDX, mem(RDX, 16))
+        to_value(mut a, l)
         a.pop(RSI)
         a.ret()
     } else {
@@ -494,9 +461,9 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         a.jcc(CC_NE, absent)
         a.load32(RAX, mem(RDX, 8))
         a.imul_i(RAX, RAX, l.obj_size.to_i32())
-        a.load64(RAX, mem_x(R13, RAX, 0, l.o_props.to_i32()))
+        a.add(RAX, R13)
         a.load32(RDX, mem(RDX, 16))
-        a.add(RAX, RDX)
+        to_value(mut a, l)
         a.pop(RSI)
         a.ret()
         a.bind(absent)
@@ -546,9 +513,8 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         a.imul_i(RAX, RCX, l.obj_size.to_i32())
         a.add(RAX, R13)
         a.bind(own)
-        a.load64(RAX, mem(RAX, l.o_props.to_i32()))
         a.load32(RDX, mem(RDX, 16))
-        a.add(RAX, RDX)
+        to_value(mut a, l)
         a.cmp8_mi(mem(RAX, 0), l.obj.to_u8())
         a.jcc(CC_NE, miss)
         // with a setter, it is in an object of its own
@@ -581,11 +547,9 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.jcc(CC_NE, shaped)
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_array.to_u8())
     a.jcc(CC_NE, shaped)
-    a.cmp64_mi(mem(RAX, l.o_props.to_i32() + 8), 0)
+    a.cmp32_mi(mem(RAX, l.o_count.to_i32()), 0)
     a.jcc(CC_NE, shaped)
-    a.cmp8_mi(mem(RAX, l.o_proto.to_i32()), l.obj.to_u8())
-    a.jcc(CC_NE, shaped)
-    a.load32(RDX, mem(RAX, l.o_proto.to_i32() + 8))
+    a.load32(RDX, mem(RAX, l.o_proto.to_i32()))
     a.cmp32_m(RDX, mem(R15, WORDS_ARRAY * 8))
     a.jcc(CC_NE, shaped)
     a.load32(RDX, mem(R15, WORDS_ARRAY * 8 + 4))
@@ -605,12 +569,33 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.ret()
 }
 
+/// Changes rax from the address of an object to that of the value whose place, as the table has it, is in rdx. Changes rdx.
+priv fn to_value(mut a: Asm, l: JitLayout) {
+    let near = a.label()
+    a.cmp32_i(RDX, BESIDE.to_i32())
+    a.jcc(CC_B, near)
+    a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    a.sub_i(RDX, BESIDE.to_i32())
+    a.bind(near)
+    a.add(RAX, RDX)
+}
+
+/// Goes to `out` if the object at `r` from the first one on is an array with elements. An ordinary object has other values there.
+priv fn no_elements(mut a: Asm, l: JitLayout, r: u8, out: u32) {
+    let none = a.label()
+    a.cmp64_mi(mem_x(R13, r, 0, l.o_elems.to_i32() + 8), 0)
+    a.jcc(CC_E, none)
+    a.cmp8_mi(mem_x(R13, r, 0, l.o_kind.to_i32()), l.k_array.to_u8())
+    a.jcc(CC_E, out)
+    a.bind(none)
+}
+
 /// Looks for the name in the upper half of rcx among the properties of the ordinary object at rax.
 priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, sets: bool, miss: u32) {
     let l = vm.jit.layout
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_NE, miss)
-    let saved = [RBX, RDI, R8, R9]
+    let saved = [RBX, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
     let hashed = a.label()
     let found = a.label()
@@ -638,24 +623,34 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, sets: bool, miss: u32) {
     a.imm(RDX, 0x9E3779B9)
     a.lea(RDI, mem_x(RSI, RDX, 0, 0))
     a.bind(atom)
-    a.load64(R9, mem(RAX, l.o_index.to_i32() + 8))
-    a.test(R9, R9)
-    a.jcc(CC_NE, hashed)
+    // r10: the table of keys that its shape has; r11: the keys; rdx: a place among them
+    a.load32(RCX, mem(RAX, l.o_count.to_i32()))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, none)
+    a.load32(R10, mem(RAX, l.o_shape.to_i32()))
+    a.and32_i(R10, (~DICT_BIT).cast_signed())
+    a.shl_i(R10, 4)
+    a.add_m(R10, mem(R15, l.v_shapes))
+    a.load32(R10, mem(R10, 0))
+    a.imul_i(R10, R10, std.mem.size_of<KeyTable>().to_i32())
+    a.add_m(R10, mem(R15, l.v_tables))
+    a.load64(R11, mem(R10, 0))
+    a.cmp_i(RCX, PROPS_LINEAR.to_i32())
+    a.jcc(CC_A, hashed)
     // one after the other
-    a.load64(RDX, mem(RAX, l.o_props.to_i32()))
-    a.load64(RCX, mem(RAX, l.o_props.to_i32() + 8))
+    a.imm(RDX, 0)
     let next = a.label()
     let other = a.label()
     a.bind(next)
-    a.sub_i(RCX, 1)
-    a.jcc(CC_B, none)
-    a.cmp32_m(RSI, mem(RDX, l.p_key.to_i32() + 4))
+    a.cmp32_m(RSI, mem_x(R11, RDX, 3, 4))
     a.jcc(CC_NE, other)
-    a.cmp_byte(RBX, mem(RDX, l.p_key.to_i32()))
+    a.cmp_byte(RBX, mem_x(R11, RDX, 3, 0))
     a.jcc(CC_E, found)
     a.bind(other)
-    a.add_i(RDX, l.prop_size.to_i32())
-    a.jmp(next)
+    a.add_i(RDX, 1)
+    a.cmp(RDX, RCX)
+    a.jcc(CC_B, next)
+    a.jmp(none)
     // by the hash table, as `Vm.find_indexed` does
     a.bind(hashed)
     a.imm(RDX, 0x9E3779B97F4A7C15u64.cast_signed())
@@ -663,7 +658,8 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, sets: bool, miss: u32) {
     a.mov(RDX, RDI)
     a.shr_i(RDX, 32)
     a.xor64(RDI, RDX)
-    a.load64(R8, mem(RAX, l.o_index.to_i32()))
+    a.load64(R8, mem(R10, 48))
+    a.load64(R9, mem(R10, 56))
     a.sub_i(R9, 1)
     let probe = a.label()
     a.bind(probe)
@@ -672,26 +668,39 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, sets: bool, miss: u32) {
     a.cmp32_i(RDX, -1)
     a.jcc(CC_E, none)
     a.add_i(RDI, 1)
-    a.imul_i(RDX, RDX, l.prop_size.to_i32())
-    a.add_m(RDX, mem(RAX, l.o_props.to_i32()))
-    a.cmp32_m(RSI, mem(RDX, l.p_key.to_i32() + 4))
+    // (a table that several shapes share goes on behind what is this one's)
+    a.cmp32_m(RDX, mem(RAX, l.o_count.to_i32()))
+    a.jcc(CC_AE, probe)
+    a.cmp32_m(RSI, mem_x(R11, RDX, 3, 4))
     a.jcc(CC_NE, probe)
-    a.cmp_byte(RBX, mem(RDX, l.p_key.to_i32()))
+    a.cmp_byte(RBX, mem_x(R11, RDX, 3, 0))
     a.jcc(CC_NE, probe)
     a.bind(found)
-    a.load8(RCX, mem(RDX, l.p_flags.to_i32()))
-    a.imm(RAX, 0)
+    a.load64(RCX, mem(R10, 24))
+    a.load8(RCX, mem_x(RCX, RDX, 0, 0))
     a.and32_i(RCX, (if sets { F_STORE } else { F_ACCESSOR }).to_i32())
     a.cmp32_i(RCX, (if sets { F_WRITABLE } else { 0 }).to_i32())
-    a.jcc(CC_NE, out)
-    a.lea(RAX, mem(RDX, l.p_value.to_i32()))
+    let good = a.label()
+    a.jcc(CC_E, good)
+    a.imm(RAX, 0)
+    a.jmp(out)
+    a.bind(good)
+    let near = a.label()
+    a.shl_i(RDX, 4)
+    a.cmp_i(RDX, (NEAR * 16).to_i32())
+    a.jcc(CC_B, near)
+    a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    a.lea(RAX, mem_x(RAX, RDX, 0, -(NEAR * 16).to_i32()))
+    a.jmp(out)
+    a.bind(near)
+    a.lea(RAX, mem_x(RAX, RDX, 0, l.o_vals.to_i32()))
     a.jmp(out)
     a.bind(none)
     if !sets {
         // without a prototype there is no such property, unless a string is an index
         let some = a.label()
         let sure = a.label()
-        a.cmp8_mi(mem(RAX, l.o_proto.to_i32()), l.null.to_u8())
+        a.cmp32_mi(mem(RAX, l.o_proto.to_i32()), -1)
         a.imm(RAX, 0)
         a.jcc(CC_NE, some)
         a.cmp32_i(RBX, l.key_atom.to_i32())
@@ -778,7 +787,7 @@ pub fn Vm.jit_sample(vm: Vm, o: u32, key: PropKey) -> Value {
             let p = vm.prop_at(cur.to_u64(), at.to_u64())
             return if p.flags & F_ACCESSOR != 0 { Value.Empty } else { p.value }
         }
-        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Undef }
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Undef }
         cur = next
     }
     .Empty
@@ -902,12 +911,9 @@ pub fn Vm.jit_has_own(mut vm: Vm, mut c: Jc, base: u64, through: u32, i: u64) ->
     // its own if the place found is in its properties or elements
     let o = c.object_at(i)
     let (yes, done) = (c.a.label(), c.a.label())
-    let one = l.prop_size.to_i32()
-    c.a.mov(RDX, p)
-    c.a.sub_m(RDX, mem(o, l.o_props.to_i32()))
-    c.a.load64(d, mem(o, l.o_props.to_i32() + 8))
-    c.a.imul_i(d, d, one)
-    c.a.cmp(RDX, d)
+    c.a.lea(RDX, mem(p, -l.o_vals.to_i32()))
+    c.a.sub(RDX, o)
+    c.a.cmp_i(RDX, (NEAR * 16).to_i32())
     c.a.jcc(CC_B, yes)
     c.a.mov(RDX, p)
     c.a.sub_m(RDX, mem(o, l.o_elems.to_i32()))
@@ -964,11 +970,17 @@ pub fn Vm.jit_proto_of(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     c.settle()
     if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
     let d = c.object_at(i)
+    let p = c.take()
     let slow = c.other_way()
     c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_proxy.to_u8())
     c.a.jcc(CC_E, slow)
+    c.a.load32(p, mem(d, c.l.o_proto.to_i32()))
+    c.a.cmp32_i(p, RAW_PROTO.cast_signed())
+    c.a.jcc(CC_AE, slow)
     c.pops(3)
-    c.push_mem(TY_ANY, d, c.l.o_proto.to_i32(), vm.objs[o.to_u64()].proto)
+    c.push_reg(TY_OBJ, p)
+    let t = c.top()
+    c.slots[t].hint = vm.proto_at(o.to_u64())
     c.pc + 1
 }
 

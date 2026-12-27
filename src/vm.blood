@@ -432,7 +432,7 @@ pub fn Vm.alloc(mut vm: Vm, move kind: Kind, proto: Value, class: u8) -> u32 {
 /// Allocates an object with its list of values (array elements, scope slots, ...).
 pub fn Vm.alloc_with(mut vm: Vm, move kind: Kind, proto: Value, class: u8, move elems: Vec<Value>) -> u32 {
     vm.allocs += 1 + big_list_cost(elems.len())
-    let o = Obj { kind, proto, props: [], elems, index: [], shape: NO_SHAPE, extensible: true, mark: false, watched: false, class }
+    let o = Obj { shape: NO_SHAPE, extensible: true, mark: false, watched: false, class, proto: proto_word(proto), count: 0, vals: [.Undef, .Undef, .Undef], kind, elems }
     if vm.free_objs.len() > 0 {
         let i = vm.free_objs.pop() ?? 0
         vm.objs[i.to_u64()] = o
@@ -843,6 +843,8 @@ pub fn Vm.define_own_ordinary(mut vm: Vm, o: u32, key: PropKey, d: Desc) -> bool
             if d.has_value && !vm.same_value(d.value, c.value) { return false }
         }
     }
+    // the characters and length of a string object stay what they are
+    if vm.objs[oi].kind is .Primitive(_) && vm.find_prop(o, key) == NONE { return true }
     // apply
     let enumerable = if d.has_enumerable { d.enumerable } else { c.enumerable }
     let configurable = if d.has_configurable { d.configurable } else { c.configurable }
@@ -1017,14 +1019,14 @@ pub fn Vm.delete_prop(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fai
 /// [[GetPrototypeOf]]
 pub fn Vm.get_proto(mut vm: Vm, o: u32) -> Value needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.proxy_get_proto(o)? }
-    vm.objs[o.to_u64()].proto
+    vm.proto_at(o.to_u64())
 }
 
 /// [[SetPrototypeOf]]
 pub fn Vm.set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Io } fails { Throw } {
     let oi = o.to_u64()
     if vm.objs[oi].kind is .Proxy { .. } { return vm.proxy_set_proto(o, p)? }
-    let cur = vm.objs[oi].proto
+    let cur = vm.proto_at(oi)
     if vm.same_value(cur, p) { return true }
     if !vm.objs[oi].extensible { return false }
     // immutable prototype exotic: Object.prototype
@@ -1035,7 +1037,7 @@ pub fn Vm.set_proto(mut vm: Vm, o: u32, p: Value) -> bool needs { Io } fails { T
         let .Obj(w) = walk else { break }
         if w == o { return false }
         if vm.objs[w.to_u64()].kind is .Proxy { .. } { break }
-        walk = vm.objs[w.to_u64()].proto
+        walk = vm.proto_at(w.to_u64())
     }
     if p is .Null { if cur is .Obj(was) { if was != vm.intr[I_OBJECT_PROTO] { vm.former.insert(o, was) } } }
     vm.change_proto(o, p)
@@ -1075,7 +1077,7 @@ pub fn Vm.get_with(mut vm: Vm, o: u32, key: PropKey, receiver: Value) -> Value n
                     }
                     return d.value
                 }
-                let p = vm.objs[ci].proto
+                let p = vm.proto_at(ci)
                 let .Obj(next) = p else { return .Undef }
                 cur = next
                 continue
@@ -1092,7 +1094,7 @@ pub fn Vm.get_with(mut vm: Vm, o: u32, key: PropKey, receiver: Value) -> Value n
             }
             return p.value
         }
-        let p = vm.objs[ci].proto
+        let p = vm.proto_at(ci)
         let .Obj(next) = p else { return .Undef }
         cur = next
     }
@@ -1152,7 +1154,7 @@ priv fn Vm.nobody_has(vm: Vm, from: Value, key: PropKey) -> bool {
     for _ in 0..8u64 {
         let .Obj(o) = at else { return true }
         if !(vm.objs[o.to_u64()].kind is .Ordinary) || vm.find_prop(o, key) != NONE { return false }
-        at = vm.objs[o.to_u64()].proto
+        at = vm.proto_at(o.to_u64())
     }
     false
 }
@@ -1195,7 +1197,7 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
                             vm.set_prop_value(oi, pi.to_u64(), v)
                             return true
                         }
-                    } else if !(key is .Idx(_)) && vm.objs[oi].extensible && vm.nobody_has(vm.objs[oi].proto, key) {
+                    } else if !(key is .Idx(_)) && vm.objs[oi].extensible && vm.nobody_has(vm.proto_at(oi), key) {
                         vm.push_prop(o, Prop { key, value: v, setter: NONE, flags: F_DEFAULT })
                         return true
                     }
@@ -1238,7 +1240,7 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
             if !d.writable { return false }
             break
         }
-        let p = vm.objs[ci].proto
+        let p = vm.proto_at(ci)
         let .Obj(next) = p else { break }
         cur = next
     }
@@ -1262,10 +1264,10 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
 
 /// True when no object on o's prototype chain has index-keyed properties or is exotic.
 pub fn Vm.protos_index_free(mut vm: Vm, o: u32) -> bool {
-    let cur = vm.objs[o.to_u64()].proto
+    let cur = vm.proto_at(o.to_u64())
     if cur is .Obj(p) {
         // the answer of last time holds until one of the prototypes changes
-        if vm.index_free_proto == p && vm.index_free_epoch == vm.epoch { return vm.objs[p.to_u64()].elems.len() == 0 }
+        if vm.index_free_proto == p && vm.index_free_epoch == vm.epoch { return vm.dense_len(p) == 0 }
     }
     let first = cur.obj_id()
     let simple = true
@@ -1282,7 +1284,7 @@ pub fn Vm.protos_index_free(mut vm: Vm, o: u32) -> bool {
             _ => return false,
         }
         for k_ in 0..vm.prop_count(ci) { let p = vm.prop_at(ci, k_); if p.key is .Idx(_) { return false } }
-        cur = vm.objs[ci].proto
+        cur = vm.proto_at(ci)
     }
     if simple {
         vm.index_free_proto = first
@@ -1329,7 +1331,7 @@ pub fn Vm.has_property(mut vm: Vm, o: u32, key: PropKey) -> bool needs { Io } fa
         vm.ns_touch(cur, .Some(key))?
         if vm.get_own_desc(cur, key).is_some() { return true }
         if vm.is_typed_array(cur) { if vm.ta_key_index(key) != TA_NOT_NUMERIC { return false } }
-        let p = vm.objs[cur.to_u64()].proto
+        let p = vm.proto_at(cur.to_u64())
         let .Obj(next) = p else { return false }
         cur = next
     }
@@ -1395,7 +1397,7 @@ pub fn Vm.peek_data(vm: Vm, o: u32, key: PropKey) -> Value {
             let p = vm.prop_at(cur.to_u64(), pi.to_u64())
             return if p.flags & F_ACCESSOR != 0 { Value.Undef } else { p.value }
         }
-        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Undef }
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Undef }
         cur = next
     }
 }
