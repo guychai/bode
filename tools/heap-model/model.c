@@ -61,6 +61,10 @@ ALWAYS int marked(u64 o){ u64 g=(o&(BLOCK-1))>>4; return marks(o)[g>>6]>>(g&63)&
 ALWAYS void setmark(u64 o, u64 n){ u64 g=(o&(BLOCK-1))>>4, k=n>>4; u64*m=marks(o)+(g>>6); u64 bits=k>=64?~0ull:(1ull<<k)-1; m[0]|=bits<<(g&63); if((g&63)+k>64) m[1]|=bits>>(64-(g&63)); }
 static u64 fullness(u64 b){ u64*m=(u64*)(base+b*BLOCK), n=0; for(int i=0;i<32;i++) n+=__builtin_popcountll(m[i]); return n; }
 static void collect(int d);
+// now, a: the sweep of slots from..to. With LAZY=n in the environment n at a time, when there are no free numbers left.
+static u64 lazy, swept, sweepend;
+ALWAYS void sweep(int d, u64 from, u64 to){ for(u64 i=from;i<to;i++){ u64 o=at(d,i); if(W(o)&MARK){ W(o)&=~MARK; continue; } if((u8)W(o)==9) continue; u64 b=W(o+16), n=nvals(o); if(b) give(b,d==NOW?(n==2?80:n*32):(n-4)*16); W(o)=9; W(o+16)=0; if(d==NOW){ W(o+24)=0; W(o+32)=0; W(o+40)=0; W(o+144)=0; } else W(o+8)=0; fre[nfre++]=i; } }
+COLD static void sweepsome(int d){ while(!nfre&&swept<sweepend){ u64 to=swept+lazy<sweepend?swept+lazy:sweepend; if(d==NOW) sweep(NOW,swept,to); else sweep(A,swept,to); swept=to; } }
 // The next free run of at least n bytes.
 COLD static void nextrun(int d, u64 n){
   if(since>=budget && nroots && d>=SLOT && d<B) { collect(d); }
@@ -86,7 +90,7 @@ ALWAYS u64 newobj(int d, u64 h, u64 n){
   if(d==SLOT||d==SLOTS){ o=bump(d,128); W(o)=1|n<<8|128<<16|(d==SLOTS?LISTED:0); W(o+8)=77; W(o+16)=0; if(n>4){ W(o+16)=take((n-4)*16); u64 k=(o&(BLOCK-1))>>7; ((u64*)((o&~(BLOCK-1))+256))[k>>6]|=1ull<<(k&63); } W(o+24)=0; W(o+32)=0; return (o-base)>>7; }
   if(d==NOW||d==A){
     if(__builtin_expect(allocs>=threshold,0)) collect(d); allocs++;
-    r=nfre?fre[--nfre]:cnt++; o=at(d,r);
+    if(__builtin_expect(!nfre,0)&&swept<sweepend) sweepsome(d); r=nfre?fre[--nfre]:cnt++; o=at(d,r);
     if(d==NOW){ u64 b=take(n==2?80:n*32); W(o)=1|n<<8; W(o+16)=b; W(o+24)=n; W(o+32)=n; W(o+40)=6; W(o+48)=3; W(o+144)=77; for(u64 i=0;i<n;i++){ W(b+i*32)=5+i; W(b+i*32+24)=7; } }
     else { W(o)=1|n<<8; W(o+8)=77; W(o+16)=n>4?take((n-4)*16):0; W(o+24)=0; W(o+32)=0; }
     return r; }
@@ -119,8 +123,8 @@ static void rootsto(void){ for(u64 i=0;i<nroots;i++) stack[sp++]=roots[i]; if(pr
 static int nurseryroots;
 ALWAYS void collect1(int d){
   double t=now(); u64 live;
-  if(d==NOW||d==A){ majors++; rootsto(); live=mark(d);
-    for(u64 i=0;i<cnt;i++){ u64 o=at(d,i); if(W(o)&MARK){ W(o)&=~MARK; continue; } if((u8)W(o)==9) continue; u64 b=W(o+16), n=nvals(o); if(b) give(b,d==NOW?(n==2?80:n*32):(n-4)*16); W(o)=9; W(o+16)=0; if(d==NOW){ W(o+24)=0; W(o+32)=0; W(o+40)=0; W(o+144)=0; } else W(o+8)=0; fre[nfre++]=i; }
+  if(d==NOW||d==A){ majors++; if(swept<sweepend){ sweep(d,swept,sweepend); swept=sweepend; } rootsto(); live=mark(d);
+    if(lazy){ swept=0; sweepend=cnt; } else sweep(d,0,cnt);
     allocs=0; threshold=live*2<200000?200000:live*2; }
   else if(d==FULL||d==SLOT){ majors++; for(u64 b=0;b<blocks;b++){ memset((void*)(base+b*BLOCK),0,256); W(base+b*BLOCK)=0xffffffff; } livebytes=0; rootsto(); mark(d); block=-1; word=32; since=0; budget=livebytes*2<(24u<<20)?(24u<<20):livebytes*2; }
   else if(d==STICKY||d==STICKYN||d==SLOTS){
@@ -155,7 +159,7 @@ ALWAYS double visit(int d, u64 n){ u64 s=0; double t=now(); u64 x=1; for(u64 i=0
 // Walks all that is reachable: every value has to be what was written.
 ALWAYS u64 check(int d){ u64 bad=0; for(u64 i=0;i<nh;i++) for(u64 f=0;f<8;f++){ u64 p=val(d,at(d,roots[i]),f); if((u8)W(p)!=OBJ){ bad++; continue; } u64 o=at(d,W(p+8)); if((u8)W(o)!=1||nvals(o)!=nv){ bad++; continue; }
   for(u64 k=1;k<nv;k++) if(W(val(d,o,k)+8)!=k) bad++; p=val(d,o,0); if((u8)W(p)!=OBJ){ bad++; continue; } o=at(d,W(p+8)); if((u8)W(o)!=1){ bad++; continue; } for(u64 k=0;k<nv;k++) if(W(val(d,o,k)+8)!=k) bad++; } return bad; }
-int main(int c, char**v){ if(getenv("CROWDED")) crowded=2048*atof(getenv("CROWDED"));
+int main(int c, char**v){ if(getenv("LAZY")) lazy=atoi(getenv("LAZY")); if(getenv("CROWDED")) crowded=2048*atof(getenv("CROWDED"));
   const char*names[]={"now","a","slot","full","sticky","stickyn","slots","b","c"}; int d=0; while(strcmp(names[d],v[1])) d++;
   hdr=atoi(v[2]); nv=atoi(v[3]); double surv=atof(v[4])/100; u64 live=atoll(v[5]), old=atoll(v[6]), N=atof(v[7]), young=atof(v[8])*1024*1024;
   size=hdr+nv*16; holders8=live/2/8*8; if(holders8<8) holders8=8; nh=holders8/8+old/16; 
