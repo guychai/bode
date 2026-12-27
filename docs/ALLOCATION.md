@@ -48,7 +48,7 @@ Least of three runs, taking turns, on a machine busy with other work: difference
 | A request of Express, processor time | 136 µs | 130 µs | 61 µs |
 
 - The compiler is no faster. Making and marking objects takes less time there, but finding a property by name in Blood code takes a step more (shape, table, key), and calls and stores of shared machine code took a little longer in the profile.
-- Slower for the same reason: `throw` by a quarter (it looks up `Error.stackTraceLimit`), computed names by a tenth. Start-up takes 2 % longer.
+- Slower for the same reason: `throw` by 15 % (it looks up `Error.stackTraceLimit`), computed names by a tenth. Start-up takes 2 % longer.
 - What is left of the time of a closure or `{ x, y }` is the sweep, and lines of cache that it emptied: the next steps.
 
 ## Other designs, by a model
