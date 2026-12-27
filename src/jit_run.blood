@@ -52,12 +52,16 @@ pub const JR_RANGE: u8 = 2
 pub const JR_SHAPE: u8 = 3
 /// An element that is not there.
 pub const JR_HOLE: u8 = 4
+/// The interpreter has to do something in a function that is part of its caller's code, or this returns to it (jit_inline.blood).
+pub const JR_SLOW: u8 = 5
+/// Reasons from here on are not noted.
 pub const JR_COUNT: u8 = 5
 
 @derive(Copy)
 pub struct JitExit {
-    /// Index in `vm.jit.funs`.
+    /// Index in `vm.jit.funs`, and that of the function whose code it is in.
     fun: u32
+    owner: u32
     pc: u32
     kind: u8
     why: u8
@@ -82,7 +86,9 @@ pub struct JitExit {
 pub const WORDS_TARGET: i32 = 3
 pub const WORDS_THIS: i32 = 4
 /// How many frames there may be at most (stack.blood).
-pub const WORDS_FRAMES: u64 = 5
+pub const WORDS_FRAMES: u64 = 84
+/// The last address of a frame of which others may be made without a look (jit_inline.blood).
+pub const WORDS_ROOM: i32 = 85
 pub const WORDS_CHARS: u64 = 8
 
 priv const JIT_REGION: u64 = 0x4000000
@@ -92,7 +98,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 84] = [0; 84]
+    words: [u64; 96] = [0; 96]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -119,6 +125,7 @@ pub struct JitState {
     /// Functions whose numbers are in machine code of others, which compares them. Whoever writes such a number adds it here.
     known: Set<u32> = Set.new()
     room: u64 = 0
+    size: u64 = 0
     used: u64 = 0
     /// Addresses of the shared pieces of code.
     enter: u64 = 0
@@ -164,6 +171,12 @@ pub struct JitState {
     alloc: u64 = 0
     /// Advanced when all code is given up.
     turn: u32 = 0
+    /// The generator that a loop steps is done: the loop goes on at `ended` (generator.blood).
+    ends: bool = false
+    /// Shared code: a generator goes on, and it waits again (jit_gen.blood).
+    step_in: u64 = 0
+    step_out: u64 = 0
+    ended: u64 = 0
     outdated: bool = false
     /// Taken exits by instruction, for the log.
     tally: Map<str, u64> = Map.new()
@@ -240,6 +253,8 @@ pub fn Vm.jit_profile(mut vm: Vm, on: bool) {
 @inline(never)
 pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     vm.jit.ready = true
+    // (regular expressions use these without the rest)
+    for i in 0..128u64 { vm.jit.words[WORDS_CHARS + i / 2] |= vm.intern_kept([i.to_u16()]).to_u64() << (32 * (i % 2)) }
     let .Some(l) = vm.jit_layout() else {
         if vm.jit.log { vm.write_err("jit: off, unexpected layout\n") }
         vm.jit.on = false
@@ -247,11 +262,17 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     }
     vm.jit.layout = l
     // no access; private, anonymous, and no memory set aside
-    let at = Libc.mmap_at(0, JIT_REGION, 0, 0x4022, -1, 0)
+    // (and less of the addresses when there is a limit on them)
+    let size = if address_room(8) < 8 { JIT_REGION / 2 } else { JIT_REGION }
+    let at = Libc.mmap_at(0, size + LARGE_PAGE, 0, 0x4022, -1, 0)
     if at == 0xFFFFFFFFFFFFFFFF { vm.jit.on = false; return }
-    vm.jit.room = at
+    vm.jit.room = (at + LARGE_PAGE - 1) & ~(LARGE_PAGE - 1)
+    vm.jit.size = size
+    let _ = Libc.munmap_at(vm.jit.room + size, at + LARGE_PAGE - vm.jit.room)
+    if vm.jit.room != at { let _ = Libc.munmap_at(at, vm.jit.room - at) }
+    // (the first megabytes are in small pages: most programs have no more)
+    let _ = Native.madvise(vm.jit.room + LARGE_PAGE, size - LARGE_PAGE, 14)
     vm.jit.words[2] = JIT_ROUNDS
-    for i in 0..128u64 { vm.jit.words[WORDS_CHARS + i / 2] |= vm.intern_kept([i.to_u16()]).to_u64() << (32 * (i % 2)) }
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_LENGTH.to_u64()] = l.num.to_u64()
     vm.jit_shared_code()
@@ -260,8 +281,12 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
 /// Writes code to the end of the used memory. Memory is never writable and executable at the same time. False when that is refused.
 pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     let at = vm.jit.room + vm.jit.used
-    let from = at & ~(JIT_PAGE - 1)
-    let len = ((at + code.len() + JIT_PAGE - 1) & ~(JIT_PAGE - 1)) - from
+    // (large pages as a whole, or they would be taken apart)
+    let end = at + code.len()
+    let first = vm.jit.room + LARGE_PAGE
+    let from = at & ~((if at < first { JIT_PAGE } else { LARGE_PAGE }) - 1)
+    let last = (if end <= first { JIT_PAGE } else { LARGE_PAGE }) - 1
+    let len = ((end + last) & ~last) - from
     if Native.mprotect(from, len, 3) != 0 { vm.jit.on = false; return false }
     let _ = Native.copy_in(at, code.view_of(), code.len())
     if Native.mprotect(from, len, 5) != 0 { vm.jit.on = false; return false }
@@ -269,7 +294,7 @@ pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     true
 }
 
-pub fn Vm.jit_space(vm: Vm) -> u64 { JIT_REGION - vm.jit.used }
+pub fn Vm.jit_space(vm: Vm) -> u64 { vm.jit.size - vm.jit.used }
 
 /// Forgets all machine code, because what it relies on is no longer so. Whoever has an address of it in hand finds out by
 /// `turn`.
@@ -279,7 +304,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.outdated = true
     vm.jit.turn += 1
     for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
-    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0 }
+    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = 0 }
     let i = JT_ENTRY
     while i < vm.jit.table.len() {
         vm.jit.table[i] = 0
@@ -365,11 +390,12 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_sweep(mut a)
     vm.jit_shared_maps(mut a)
     vm.jit_shared_texts(mut a)
+    vm.jit_shared_generators(mut a)
     if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false; return }
     if !vm.jit.map { return }
     let j = vm.jit
     for (name, at) in [("in, out", j.call_in), ("call", j.call), ("new", j.construct), ("alloc", j.alloc), ("truth", j.truth), ("same", j.same), ("grow", j.grow), ("get", j.get_any), ("set", j.set_any), ("get key", j.get_key), ("set key", j.set_key),
-        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
+        ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("equal", j.equal), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("generator in", j.step_in), ("generator out", j.step_out), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
@@ -389,6 +415,10 @@ priv fn jit_prologue(mut a: Asm, l: JitLayout) {
     a.cmp(RAX, RCX)
     a.cmov(CC_A, RAX, RCX)
     a.store64(mem(R15, 8), RAX)
+    a.sub_i(RAX, (INLINE_DEPTH + 1).to_i32())
+    a.imul_i(RAX, RAX, l.frame_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_frames))
+    a.store64(mem(R15, WORDS_ROOM * 8), RAX)
     a.load64(R13, mem(R15, l.v_objs))
     a.load64(R12, mem(R15, l.v_frames + 8))
     a.sub_i(R12, 1)
@@ -699,9 +729,12 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
     }
 }
 
+/// Room on the machine's stack for the values in registers, in units of 16 bytes.
+const ROOM_X: i32 = 16
+
 /// Takes an object from the free ones, or the next new one if there is room, and rdx bytes of memory. eax is then its number, rbx its address
 /// and rbp that of the memory; the object has no properties, elements or index yet, and its other fields are to be written.
-/// eax is -1, and nothing changed, if there is no room, no memory, or a collection is due. All other registers are lost.
+/// eax is -1, and nothing changed, if there is no room, no memory, or a collection is due. rcx, rdx, rdi, xmm0 and xmm1 are lost.
 priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.alloc = 0
@@ -722,6 +755,11 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.test(RBX, RBX)
     a.jcc(CC_E, fresh)
     a.load64(RCX, mem(R15, l.v_free))
+    // the one after the next two is asked for: most of the time that this takes is waiting for memory. There are 16 bytes before each block of memory
+    a.load32(RDI, mem_x(RCX, RBX, 2, -16))
+    a.imul_i(RDI, RDI, l.obj_size.to_i32())
+    let k: i32 = 0
+    while k < l.obj_size.to_i32() { a.prefetch_w(mem_x(R13, RDI, 0, k)); k += 64 }
     a.load32(RBX, mem_x(RCX, RBX, 2, -4))
     a.jmp(have)
     a.bind(fresh)
@@ -743,15 +781,22 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.jcc(CC_E, other)
     a.load64(RAX, mem(RBP, 0))
     a.store64(mem(RSI, 0), RAX)
+    a.prefetch_w(mem(RAX, 0))
+    a.prefetch_w(mem(RAX, 64))
     a.add64_mi(mem(RSI, BLOCK_COUNT * 8), -1)
     a.jmp(ready)
     a.bind(other)
     a.mov(RDI, RDX)
     a.imm(RAX, malloc.cast_signed())
-    // C wants the stack aligned
+    // C wants the stack aligned, and may use the registers that values are in
     a.mov(RBP, RSP)
+    a.sub_i(RSP, ROOM_X * 16)
     a.and_i(RSP, -16)
+    for x in 2u8..16 { a.store128(mem(RSP, x.to_i32() * 16 - 32), x) }
+    for r in 8u8..12 { a.store64(mem(RSP, 224 + (r.to_i32() - 8) * 8), r) }
     a.call_reg(RAX)
+    for x in 2u8..16 { a.load128(x, mem(RSP, x.to_i32() * 16 - 32)) }
+    for r in 8u8..12 { a.load64(r, mem(RSP, 224 + (r.to_i32() - 8) * 8)) }
     a.mov(RSP, RBP)
     a.test(RAX, RAX)
     a.jcc(CC_E, fail)
@@ -1048,7 +1093,7 @@ priv fn Vm.jit_enter(mut vm: Vm, to: u64) -> u64 needs { Io } {
 @inline
 priv fn Vm.jit_room(mut vm: Vm) {
     if vm.stack.cap() - vm.stack.len() < JIT_SPARE * 2 { vm.stack.reserve(std.num.max(vm.stack.len(), 1024)) }
-    if vm.frames.cap() == vm.frames.len() { vm.frames.reserve(std.num.max(vm.frames.len(), 64)) }
+    if vm.frames.cap() < vm.frames.len() + INLINE_DEPTH + 2 { vm.frames.reserve(std.num.max(vm.frames.len(), 64)) }
 }
 
 /// Goes on with the current frame in machine code at `to`. When this returns, the interpreter takes over with the frame that is then
@@ -1104,10 +1149,11 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
             if leaves? {
-                if e.resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await { vm.gen_goes_on(gen, e.resume) }
+                if e.resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await { vm.gen_goes_on(gen, e.pc, e.resume) }
                 return true
             }
             vm.maybe_gc()
+            if vm.jit.ends { back = vm.jit.ended; vm.jit.ends = false }
             if vm.heap_full || turn != vm.jit.turn { return false }
             let n = vm.frames.len()
             if n == fi + 1 {
@@ -1118,10 +1164,16 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
                 // a frame of another realm is left by the interpreter
                 if vm.frames[fi + 1].realm != vm.frames[fi].realm { return false }
                 vm.frames[fi + 1].ret = e.resume
-                at = vm.jit_start(fi + 1)
+                if vm.frames[fi + 1].gen is .Obj(g) {
+                    vm.gen_ends_at(g, id + 1)
+                    at = vm.gen_code(fi + 1)
+                } else { at = vm.jit_start(fi + 1) }
                 // the code may just have been dropped
                 if turn != vm.jit.turn && vm.frames[fi + 1].ret == e.resume { vm.frames[fi + 1].ret = 0 }
-            } else if n == fi { at = back } else { at = 0 }
+            } else if n == fi {
+                if op is .Yield | .YieldRaw && e.resume != 0 { vm.gen_goes_on(gen, e.pc, e.resume) }
+                at = back
+            } else { at = 0 }
             if at == 0 { return false }
             continue
         }
@@ -1165,7 +1217,7 @@ priv fn Vm.jit_note_place(mut vm: Vm, id: u64, op: Op) {
 priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
     if op is .Call(argc) {
         let base = vm.stack.len() - argc.to_u64() - 2
-        if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT {
+        if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT && stand_place(id) == 255 {
             vm.jit_invoke(base, argc.to_u64())?
             return false
         }
@@ -1187,7 +1239,7 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
     vm.enter_realm(caller)
     vm.natives.truncate(vm.natives.len() - 1)
     match r {
-        .Ok(v) => { vm.stack[base] = v; vm.stack.truncate(base + 1) },
+        .Ok(v) => { vm.stack[base] = v.in_parts(); vm.stack.truncate(base + 1) },
         .Err(_) => fail Throw {},
     }
 }
@@ -1196,7 +1248,7 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
 priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
     let at = vm.jit_side(id, fi)
-    if at == 0 { vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
+    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
     at
 }
 
@@ -1205,7 +1257,7 @@ priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
 priv fn exit_text(e: JitExit) -> str {
     if e.kind == JX_STEP { return "step" }
     if e.kind == JX_PAUSE { return "pause" }
-    match e.why { JR_TYPE => "type", JR_COLD => "cold", JR_RANGE => "range", JR_SHAPE => "shape", _ => "hole" }
+    match e.why { JR_TYPE => "type", JR_COLD => "cold", JR_RANGE => "range", JR_SHAPE => "shape", JR_SLOW => "slow", _ => "hole" }
 }
 
 /// Tells of the piece that is made for exit `e`.

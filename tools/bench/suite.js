@@ -207,7 +207,15 @@ async function measure(fn) {
     if (took >= SAMPLE_US / 4 || n > 1e8) break;
     n *= 4;
   }
-  n = Math.max(64, Math.round(n * SAMPLE_US / Math.max(took, 1)));
+  // Some do a thousand at once, so there is a least number; and the first rounds may only have been slow because code was made: look again.
+  const enough = () => { n = Math.max(4000, Math.round(n * SAMPLE_US / Math.max(took, 1))); };
+  enough();
+  for (let i = 0; i < 2; i++) {
+    const t = cpu();
+    await fn(n);
+    took = cpu() - t;
+    enough();
+  }
   let best = Infinity;
   for (let i = 0; i < SAMPLES; i++) {
     const t = cpu();

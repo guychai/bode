@@ -106,44 +106,63 @@ pub struct SyntaxError { pos: u32, msg: str, end: u32 = 0 }
 
 /// Interned UTF-16 strings shared by the lexer, the parser and the AST.
 pub struct StrPool {
-    items: Vec<Vec<u16>>
-    index: Map<Vec<u16>, u32>
-    /// Ids of recently seen ASCII names, by a hash of their characters (see `intern_ascii`).
-    recent: Vec<u32>
+    /// All texts, one after the other, and where each ends.
+    text: Vec<u16>
+    ends: Vec<u32>
+    hashes: Vec<u32>
+    index: NameIndex
 }
 
-priv const RECENT_NAMES: u64 = 1024
+pub fn StrPool.new() -> StrPool { StrPool { text: [], ends: [], hashes: [], index: NameIndex {} } }
 
-pub fn StrPool.new() -> StrPool { StrPool { items: [], index: Map.new(), recent: [] } }
+pub fn StrPool.count(p: StrPool) -> u64 { p.ends.len() }
 
-pub fn StrPool.intern(mut p: StrPool, move s: Vec<u16>) -> u32 {
-    if p.index.get_view(s) is .Some(id) { return id.to_owned() }
-    let id = p.items.len().to_u32()
-    p.items.push(s.clone())
-    p.index.insert(move s, id)
+@inline
+priv fn StrPool.from(p: StrPool, i: u64) -> u64 { if i == 0 { 0 } else { p.ends[i - 1].to_u64() } }
+
+/// Text `id`.
+@inline
+pub fn StrPool.get(p: StrPool, id: u32) -> [u16] { p.text[p.from(id.to_u64())..p.ends[id.to_u64()].to_u64()] }
+
+pub fn StrPool.intern(mut p: StrPool, s: Vec<u16>) -> u32 {
+    let h = text_hash(s.view_of())
+    let at = h.to_u64()
+    loop {
+        let id = p.index.next(h, mut at)
+        if id == NONE { break }
+        if p.get(id) == s.view_of() { return id }
+    }
+    p.text.append_copy(s)
+    p.added(h)
+}
+
+/// The end of `text` has a new name.
+priv fn StrPool.added(mut p: StrPool, h: u32) -> u32 {
+    let id = p.ends.len().to_u32()
+    p.ends.push(p.text.len().to_u32())
+    p.hashes.push(h)
+    p.index.add(h, id)
     id
 }
 
-/// Interns `src[from..to]`, a short piece of ASCII text such as an identifier.
-priv fn StrPool.intern_ascii(mut p: StrPool, src: Vec<u8>, from: u64, to: u64) -> u32 {
-    let h: u64 = to - from
-    for i in from..to { h = (h * 31 + src[i].to_u64()) & 0xFFFFFFFF }
-    let slot = (h ^ (h >> 10)) & (RECENT_NAMES - 1)
-    if p.recent.len() == 0 { p.recent = Vec.filled(RECENT_NAMES, NONE) }
-    let seen = p.recent[slot]
-    if seen != NONE && p.is_ascii_item(seen, src, from, to) { return seen }
-    let units: Vec<u16> = Vec.with_capacity(to - from)
-    for i in from..to { units.push(src[i].to_u16()) }
-    let id = p.intern(move units)
-    p.recent[slot] = id
-    id
+/// Interns ASCII text, such as nearly all names.
+pub fn StrPool.intern_ascii(mut p: StrPool, s: [u8]) -> u32 {
+    let h = ascii_hash(s)
+    let at = h.to_u64()
+    loop {
+        let id = p.index.next(h, mut at)
+        if id == NONE { break }
+        if p.is_ascii(id, s) { return id }
+    }
+    for c in s { p.text.push(c.to_u16()) }
+    p.added(h)
 }
 
 @inline
-priv fn StrPool.is_ascii_item(p: StrPool, id: u32, src: Vec<u8>, from: u64, to: u64) -> bool {
-    let item = p.items[id.to_u64()]
-    if item.len() != to - from { return false }
-    for i in 0..item.len() { if item[i] != src[from + i].to_u16() { return false } }
+priv fn StrPool.is_ascii(p: StrPool, id: u32, s: [u8]) -> bool {
+    let from = p.from(id.to_u64())
+    if p.ends[id.to_u64()].to_u64() - from != s.len() { return false }
+    for i in 0..s.len() { if p.text[from + i] != s[i].to_u16() { return false } }
     true
 }
 
@@ -196,12 +215,17 @@ pub fn utf8_of(u: [u16]) -> str {
 /// Source bytes for UTF-16 text: UTF-8, with lone surrogates kept as three-byte sequences (the
 /// lexer decodes them back).
 pub fn wtf8_of(u: [u16]) -> Vec<u8> {
-    let b = std.bytes.Bytes.with_capacity(u.len())
     let n = u.len()
-    let i: u64 = 0
+    let i = ascii_units(u)
+    // most text is ASCII only
+    let out: Vec<u8> = Vec.filled(i, 0u8)
+    for k in 0..i { out[k] = (u[k] & 0x7F).to_u8() }
+    if i == n { return out }
+    let b = std.bytes.Bytes.with_capacity(n - i + 64)
     while i < n {
         let cp = u[i].to_u32()
         i += 1
+        if cp < 0x80 { b.push_byte(cp.to_u8()); continue }
         if cp >= 0xD800 && cp < 0xDC00 && i < n {
             let d = u[i].to_u32()
             if d >= 0xDC00 && d < 0xE000 {
@@ -211,9 +235,34 @@ pub fn wtf8_of(u: [u16]) -> Vec<u8> {
         }
         push_utf8(mut b, cp)
     }
-    let out: Vec<u8> = Vec.with_capacity(b.len())
     for x in b.view_of() { out.push(x) }
     out
+}
+
+/// How many units there are before the first that is not ASCII.
+pub fn ascii_units(u: [u16]) -> u64 {
+    let i: u64 = 0
+    while i + 32 <= u.len() {
+        let all: u16 = 0
+        for x in u[i..i + 32] { all = all | x }
+        if all >= 0x80 { break }
+        i += 32
+    }
+    while i < u.len() && u[i] < 0x80 { i += 1 }
+    i
+}
+
+/// The same for bytes.
+pub fn ascii_bytes(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + 32 <= b.len() {
+        let all: u8 = 0
+        for x in b[i..i + 32] { all = all | x }
+        if all >= 0x80 { break }
+        i += 32
+    }
+    while i < b.len() && b[i] < 0x80 { i += 1 }
+    i
 }
 
 pub fn push_utf8(mut b: std.bytes.Bytes, cp: u32) {
@@ -540,7 +589,7 @@ priv fn Lexer.scan_ident(mut l: Lexer, t: Token) -> Token fails { SyntaxError } 
     let end = l.pos
     while end < l.src.len() && l.src[end] < 0x80 && is_id_part(l.src[end].to_u32()) { end += 1 }
     if end > l.pos && (end == l.src.len() || (l.src[end] < 0x80 && l.src[end] != '\\')) && is_id_start(l.src[l.pos].to_u32()) {
-        let id = l.pool.intern_ascii(l.src, l.pos, end)
+        let id = l.pool.intern_ascii(l.src[l.pos..end])
         l.pos = end
         return Token { kind: TK_NAME, end: end.to_u32(), sval: id, ..t }
     }
@@ -566,7 +615,7 @@ priv fn Lexer.scan_ident(mut l: Lexer, t: Token) -> Token fails { SyntaxError } 
         }
         first = false
     }
-    let id = l.pool.intern(move units)
+    let id = l.pool.intern(units)
     Token { kind: TK_NAME, end: l.pos.to_u32(), sval: id, escaped, ..t }
 }
 
@@ -787,7 +836,7 @@ priv fn Lexer.scan_string(mut l: Lexer, t: Token, quote: u8) -> Token fails { Sy
         push_code_point(mut out, c)
         l.pos += len
     }
-    let id = l.pool.intern(move out)
+    let id = l.pool.intern(out)
     Token { kind: TK_STR, end: l.pos.to_u32(), sval: id, legacy_octal: legacy, ..t }
 }
 
@@ -834,8 +883,8 @@ pub fn Lexer.scan_template(mut l: Lexer, t: Token) -> Token fails { SyntaxError 
         push_code_point(mut raw, c)
         l.pos += len
     }
-    let cid = l.pool.intern(move cooked)
-    let rid = l.pool.intern(move raw)
+    let cid = l.pool.intern(cooked)
+    let rid = l.pool.intern(raw)
     Token { kind: TK_TEMPLATE, end: l.pos.to_u32(), sval: cid, sval2: rid, tpl_cont: cont, tpl_bad: bad, ..t }
 }
 
@@ -871,8 +920,8 @@ pub fn Lexer.rescan_regex(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
         push_code_point(mut flags, c)
         l.pos += len
     }
-    let bid = l.pool.intern(move body)
-    let fid = l.pool.intern(move flags)
+    let bid = l.pool.intern(body)
+    let fid = l.pool.intern(flags)
     Token { kind: TK_REGEX, end: l.pos.to_u32(), sval: bid, sval2: fid, nl_before: t.nl_before, start: t.start }
 }
 
