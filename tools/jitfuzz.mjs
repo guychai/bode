@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 100);
+    const pick = r.int(d > 2 ? 15 : 139);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -206,7 +206,7 @@ class Maker {
       }
       case 67: case 68: case 69: { // built-ins that call back
         const v = `v${this.names++}`, from = r.of(['arr', 'arr', 'arr.slice(0, 9)', '[1, , 3, "x"]', '[x, y, 2.5]', 'ta', '[]', 'NUMS']);
-        const act = () => r.of(['', '', '', `c += v | 0;`, `if (i === ${r.of(SMALL)}) ${from === 'NUMS' ? 'x++' : `${from.startsWith('arr') ? 'arr' : 'a'}.${r.of(['length = 2', 'push?.(1)', 'pop?.()', '[1] = "n"'])}`};`, `if (v === ${r.of(SMALL)}) throw new RangeError("cb");`, `x = v;`, `log(i);`]);
+        const act = () => r.of(['', '', '', `c += v | 0;`, `if (i === ${r.of(SMALL)}) ${from === 'NUMS' ? 'x++' : `${from.startsWith('arr') ? 'arr' : 'a'}${r.of(['.length = 2', '.push?.(1)', '.pop?.()', '[1] = "n"'])}`};`, `if (v === ${r.of(SMALL)}) throw new RangeError("cb");`, `x = v;`, `log(i);`]);
         const say = () => r.of(['v', 'v * 2', 'v > 2', 'i', 'a.length', 'v === x', this.num(2), 'small(v, i)', 'typeof v', '[v]', 'undefined', 'this === undefined']);
         const back = () => r.of([() => `(v) => ${say().replace(/\bi\b/, 'x').replace('a.length', 'y')}`, () => `(v, i, a) => { ${act()} return ${say()}; }`, () => `function (v, i, a) { ${act()} return ${say()}; }`, () => r.of(['who', 'few', 'small', 'Boolean', 'String', 'inc', 'helper', 'inst.add', 'Number', 'z'])])();
         const fold = () => r.of(['(t, v) => t + v', '(t, v, i) => i & 1 ? t : v', `(t, v) => { ${act().replace(/\bi\b/g, 'c')} return small(t, v); }`, 'Math.max', '(t, v, i, a) => a.length + i']);
@@ -306,6 +306,106 @@ class Maker {
         const list = [r.of(SMALL), ...Array.from({ length: 2 + r.int(5) }, () => (r.chance(0.6) ? r.of(NUMBERS) : r.of(['x', 'y', 'o', 'arr', 's', 'null', 'undefined', 'true', '9n', 'inst', '"t"'])))];
         return `${pad}try { const ask = (v) => ${chain}${r.of(['v', 'v', 'String(v)', '[v]', 'v + 1'])}, seen = []; for (let j = 0; j < ${r.of([1, 30])}; j++) for (const e of [${list.join(', ')}].map((v) => ({ v }))) seen.push(${r.of(['ask(e.v)', 'ask(e.v)', '[ask(e.v), e.v]'])}); log(seen.slice(0, 7), seen.slice(-7)); } catch (e) { log(e.name, x); }\n`;
       }
+      case 100: case 101: { // literals and constructors with many properties, a prototype, and methods that need their home or not
+        const n = r.of([3, 9, 17, 25, 40, 49, 63, 65, 70]), v = `v${this.names++}`, extra = () => r.of(['', '__proto__: null, ', '__proto__: null, ', '__proto__: Shared, ', '__proto__: x, ', "'__proto__': { up: 7 }, ", '__proto__() { return 3; }, ']);
+        const method = () => r.of(['m0() { return 1; }, ', 'm1(a) { return (this.k1 | 0) + a; }, ', 'm2() { return super.add; }, ', 'm3() { return (() => super.said)(); }, ', "m4() { return eval('typeof super.add'); }, ", 'async m5() { return 1; }, ', '*m6() { yield 1; }, ', "'m 7'() { return 7; }, ", '8() { return 8; }, ', '[key]() { return 9; }, ']);
+        const many = Array.from({ length: n }, (_, i) => `k${i}: ${i % 7 === 3 ? r.of(['x', 's', 'j']) : i}`), at = r.int(n), use = () => r.of([`log(${v}.k${at})`, `x = ${v}.k${r.int(n)}`, `${v}.k${at} = x`, `${v}.late = y; ${v}.k1 = ${v}.late`, `log(Object.keys(${v}).length)`, `log(${v}['k' + j])`, `log(typeof ${v}.none + typeof ${v}.toString)`, `log(${v}.m1?.(2) + (${v}.m0 ? ${v}.m0.name.length : 0))`,
+          `log(typeof ${v}.m2?.() + ${v}.m3?.() + ${v}.m4?.())`, `log(Object.getPrototypeOf(${v}) === null)`, `log(Reflect.getPrototypeOf(${v}) === Object.prototype)`, `for (const k in ${v}) c += k.length`, `delete ${v}.k${r.of([at, n - 1])}`, `log({ ...${v} }.k${n - 1})`]);
+        const body = r.chance(0.75) ? `const ${v} = { ${extra()}${method()}${many.join(', ')}, ${method()}${method()}};` : `const ${v} = new (class { constructor(j) { ${many.map((p) => `this.${p.replace(':', ' =')};`).join(' ')} ${r.of(['', 'if (j > 3) this.more = 1;', 'delete this.k0;'])} } })(j);`;
+        return `${pad}try { for (let j = 0; j < ${r.of([2, 30])}; j++) { ${body} ${use()}; ${use()}; ${use()}; } } catch (e) { log(e); }\n`;
+      }
+      case 102: { // names that come and go
+        const w = r.of(['o', 'bare', 'on', 'on', 'inst']), k = () => r.of(['.late', '.late', '.gone', "['l' + (j & 1)]", "['n' + j]", '[key]']);
+        return `${pad}{ const on = { ${r.of(['', '__proto__: null, ', 'p: 1, '])}q: 2 }; for (let j = 0; j < ${r.of([5, 40, 300])}; j++) { ${w}${k()} = j; ${r.of(['', `${w}${k()} = x;`, `c += ${w}.late === undefined ? 1 : 2;`])} ${r.of(['delete', 'delete', 'c |= delete'])} ${w}${k()}; ${r.of(['', `if (${w}.late === undefined) c++;`, `delete ${w}${k()};`])} } log(Object.keys(${w}).join()); log(${w}.late); }\n`;
+      }
+      case 103: case 104: { // what natives in machine code are asked
+        const v = () => r.of(['x', 'y', 'z', 's', 'o', 'arr', 'ta', 'j', 'j / 2', '"" + j', 'null', 'undefined', '-0', 'NaN', '1e21', '2 ** 53', '9007199254740991', 'inst', '3n', '""', 'new DataView(ta.buffer)', 'Infinity', 'true', '[]']);
+        const t = () => r.of(['s', '"Hello World"', '"already lower"', '"ALL UP 09[]{}"', '"" + z', '"\\u00c9t\\u00c9"', '"a\\u0130B"', '"\\u00df"', '"x".repeat(j * 9)', '("K" + j)', '"\\ud83d\\ude00A"', '""']);
+        const e = () => r.of([() => `Boolean(${v()})`, () => `Number.is${r.of(['Finite', 'Integer', 'NaN', 'SafeInteger'])}(${v()})`, () => `ArrayBuffer.isView(${v()})`, () => `${t()}.to${r.of(['Lower', 'Upper'])}Case()`, () => `${t()}.to${r.of(['Lower', 'Upper'])}Case() === ${t()}`, () => `Object.getPrototypeOf(${v()} ?? 1) === ${r.of(['null', 'Object.prototype', 'Base.prototype', 'Array.prototype'])}`,
+          () => `Object.prototype.toString.call(${v()})`, () => `ta.byteLength + ta[Symbol.toStringTag]`, () => `("i" + ${r.of(['j', 'j * 1000', '-j', 'x', 'j / 4', 'c'])}).length`, () => `\`\${${v()}}-\${j}\`.length`])();
+        return `${pad}for (let j = 0; j < ${r.of([3, 30])}; j++) { try { log(${e()}); if (${e()}) c++; z = ${e()}; } catch (e) { log(e); } }\n`;
+      }
+      case 110: case 111: case 112: { // symbols as keys, on objects of one shape and of many
+        const w = `HELD[${r.of(['c & 7', 'j & 7', 'j % 3', '0', '1', '6'])}]`, k = () => r.of(['KS[0]', 'KS[1]', 'KS[j & 3]', 'KS[2]', 'KS[3]', 'KS[4]', 'Symbol.iterator']), e = () => r.of([() => `z = ${w}[${k()}]`, () => `log(${w}[${k()}])`, () => `${w}[${k()}] = ${r.of(['j', 'x', 's', 'null'])}`, () => `if (${k()} in ${w}) c++`, () => `${w}[${k()}]++`, () => `log(Object.hasOwn(${w}, ${k()}))`, () => `log(typeof ${w}[KS[4]]?.(j))`,
+          () => `if (j === 3) delete ${w}[${k()}]`, () => `if (j === 5) HELD[${r.int(8)}] = held(${r.int(8)}, x)`, () => `if (j === 7) Object.defineProperty(HELD[1].constructor.prototype, KS[3], { get() { return ${r.of(['this[KS[0]]', 'x', '"new"'])}; }, configurable: true })`])();
+        return `${pad}for (let j = 0; j < ${r.of([3, 9, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e); } }\n`;
+      }
+      case 113: case 114: { // calls with lists of any length, of functions that take turns
+        const f = () => r.of(['small', 'tail', 'count', '[small, tail, count, bound, Math.max, String][j % 6]', 'box.nothing', '(j & 1 ? tail : small)']), l = () => r.of(['LISTS[j % 9]', 'LISTS[j % 5]', 'LISTS[7]', 'NUMS', '[j, x]', 'null', 'gen(j & 3)', '"ab"']), t = r.of(['null', 'j', 'box', 'undefined', '"t"']);
+        const e = () => r.of([() => `${f()}.apply(${t}, ${l()})`, () => `${f()}(...${l()})`, () => `Reflect.apply(${f()}, ${t}, ${l()})`, () => `${f()}(j, ...${l()}, ...${l()})`, () => `box.last(...${l()})`, () => `new Tail(...${l()}).n`])();
+        return `${pad}for (let j = 0; j < ${r.of([6, 40])}; j++) { try { ${r.of(['log', 'z ='])}(${e()}); ${r.chance(0.3) ? `LISTS[${r.int(9)}][${r.int(4)}] = ${r.of(['j', 'x', 's'])};` : ''} log(${e()}); } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 115: case 116: { // entries that go while others come, and are gone over
+        const m = r.of(['new Map([[1, 2], ["a", 3]])', 'new Set([1, "a", null])']), isMap = m[4] === 'M', key = () => r.of(['j', 'j % 5', '"k" + (j & 7)', 'o', 'null', 'KS[j & 3]', '-0', 'NaN', '1', 'j - 9', '(j & 7) * 0.5', '10n']), put = () => (isMap ? `m.set(${key()}, j)` : `m.add(${key()})`);
+        const e = () => r.of([() => `log(m.delete(${key()}))`, () => `if (m.delete(${key()})) c++`, () => put(), () => `${put()}; m.delete(${key()})`, () => `log(m.has(${key()}))`, () => `if (j === 20) m.clear()`, () => `log(m.size)`, () => `if (j % 9 === 4) { let left = j; for (const v of m.keys()) { m.delete(v); ${put()}; if (left-- < 1) break; } }`])();
+        return `${pad}{ const m = ${m}; for (let j = 0; j < ${r.of([12, 70])}; j++) { ${e()}; ${e()}; ${e()}; } log([...m.keys()]); }\n`;
+      }
+      case 117: case 118: { // getters of objects of many shapes
+        const w = () => r.of(['SEEN[j % 9]', 'SEEN[j % 9]', 'SEEN[j & 3]', 'SEEN[c % 9]']), p = () => r.of(['got', 'got', 'own', 'none', 'length']), e = () => r.of([() => `log(${w()}.${p()})`, () => `if (${w()}.${p()}) c++`, () => `z = small(${w()}.${p()}, ${w()}.${p()})`, () => `log(${w()}.got?.(j))`, () => `${w()}.got = j`, () => `const { got, own } = ${w()}; log(got)`, () => `${w()}.own += 1`, () => `log({ a: ${w()}.got, b: ${w()}.own })`,
+          () => `if (j === 11) Object.defineProperty(Object.getPrototypeOf(SEEN[${r.int(4)}]), 'got', { get: ${r.of(['() => j', 'undefined', 'function () { return this.own; }', 'small', 'bound'])}, configurable: true })`, () => `if (j === 13) SEEN[${r.int(9)}] = seen(${r.int(9)})`])();
+        return `${pad}for (let j = 0; j < ${r.of([20, 60])}; j++) { try { ${e()}; } catch (e) { log(e); } try { ${e()}; } catch (e) { log(e); } }\n`;
+      }
+      case 119: case 120: { // `arguments` that go elsewhere
+        const e = () => r.of([() => 'keep.push(a)', () => 'log(a)', () => 'log(a.length)', () => `log(a[${r.of(['0', '1', '5', '-1', 'k & 3', '"0"', '"length"', '"callee"'])}])`, () => 'for (let i = 0; i < a.length; i++) t += String(a[i])', () => 'for (const v of a) t += String(v)', () => 'a[1] = "set"', () => 'a.length = 1', () => 'log(Object.getOwnPropertyNames(a))', () => 'log([...a].length)', () => 'log(typeof a.callee)', () => 'a.extra = k', () => 'log(Array.prototype.slice.call(a, 1))', () => 'log(small.apply(null, a))', () => 'delete a[0]', () => 'if (k === 3) return a'])();
+        return `${pad}{ const keep = []; const f = function (${r.of([') {', ') { "use strict";', 'p) {', 'p) { "use strict";', 'p, q = 2) {', '...p) {'])} const a = arguments; let t = ''; ${e()}; ${e()}; ${e()}; return t; }; for (let k = 0; k < ${r.of([8, 40])}; k++) { try { log(k % 7 === 6 ? f() : k % 5 === 4 ? f(k, x, s, 4, 5) : f(k, x)); } catch (e) { log(e.name ?? e); } } log(keep.length + String(keep.at(-1)?.[0])); }\n`;
+      }
+      case 121: case 122: { // arrays that grow by assignments, or were made with holes
+        // (V8 leaves the length of an empty array writable that is frozen after `preventExtensions`, against the specification)
+        const at = () => r.of(['j', 'j', 'm.length', 'j + 1', 'j * 3 % 8', 'm.length - 1', '40 - j', 'j & 3']), e = () => r.of([() => `m[${at()}] = ${r.of(['j', 'x', 's', 'j * 0.5', '[j]', 'undefined'])}`, () => `log(m[${at()}])`, () => `log(m.length)`, () => `z = m[${at()}]`, () => `m[${at()}]++`, () => `m.push(j)`, () => `if (j === 9) m.length = 4`, () => `m.length = ${r.of(['0', '2', 'j % 5', 'm.length', 'm.length - 1', 'z', '1.5'])}`, () => `z = m.length = ${r.int(4)}`, () => `if (j === 12 && Object.isExtensible(m)) Object.${r.of(['freeze', 'preventExtensions'])}(m)`, () => `if (j === 15) Object.defineProperty(m, "length", { writable: false })`])();
+        return `${pad}{ let m = ${r.of(['new Array(8)', 'new Array(j0)', '[]', 'new Array()', 'new Array(3.5 - 0.5)', '[1, , 3]', 'new Array(100)', 'Object.create([])'])}; for (let j = 0; j < ${r.of([10, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); }${r.chance(0.4) ? ` if (j % 8 === 7) { log(m); m = new Array(j & ${r.of([3, 15])}); }` : ''} } log(m); log(Object.keys(m)); }\n`.replace('j0', String(r.int(20)));
+      }
+      case 123: case 124: { // names that are put together
+        const k = () => r.of(['"k" + (j & 7)', 's.slice(0, 3)', '`${j & 3}`', '"K1".toLowerCase()', '"x-" + "abc".slice(j & 1)', '["a", "b"].join("-")', '"got"', '"__pro" + "to__"', '"len" + "gth"', '"kä" + j % 3', '"a".repeat(70)']), w = () => r.of(['bag', 'bag', 'bare', 'SEEN[j % 9]', 'NUMS', 'box']), e = () => r.of([() => `${w()}[${k()}] = j`, () => `log(${w()}[${k()}])`, () => `z = ${w()}[${k()}]`, () => `if (${k()} in ${w()}) c++`, () => `delete bag[${k()}]`, () => `bare[${k()}] ??= x`, () => `if (j % 11 === 10) gc()`, () => `bag[${k()}] = (bag[${k()}] || 0) + 1`])();
+        return `${pad}{ const bag = {}, bare = { __proto__: null }; for (let j = 0; j < ${r.of([12, 50])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } } log(Object.keys(bag)); log(Object.entries(bare)); }\n`;
+      }
+      case 125: case 126: { // super, from methods, getters, statics, arrows and literals
+        const w = () => r.of(['UPS[j % 5]', 'UPS[j % 5]', 'UPS[j & 1]', 'UPS[0]', 'Up2']), p = () => r.of(['name1', 'got', 'none', 'viaArrow()', 'both(j)', 'sets(j)', 'here()', 'keyed("got")', 'stat?.(j)']);
+        const e = () => r.of([() => `log(${w()}.${p()})`, () => `z = ${w()}.${p()}`, () => `if (${w()}.${p()}) c++`, () => `if (j === ${r.int(30)}) Object.setPrototypeOf(${r.of(['Up2.prototype', 'UPS[4]'])}, ${r.of(['Up0.prototype', 'Up1.prototype', '{ name1: "swapped", both(v) { return v; } }', 'null'])})`, () => `if (j === ${r.int(30)}) Up1.prototype.name1 = j`, () => `if (j === ${r.int(30)}) delete Up1.prototype.both`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 127: case 128: { // values of types that change, in every operator
+        const v = () => r.of(['MIXED[j % 11]', 'MIXED[j % 11]', 'MIXED[j % 3]', 'MIXED[(j * 7) % 11]', 'MIXED[10 - j % 11]', 'j', 's']), op = () => r.of([...ARITH, ...COMPARE]);
+        const e = () => r.of([() => `z = ${v()} ${op()} ${v()}`, () => `z = +${v()}`, () => `z = -${v()}`, () => `z = ~${v()}`, () => `{ let m = ${v()}; m++; z = m; }`, () => `{ let m = ${v()}; z = m-- - 1; }`, () => 'z = `<${' + v() + '}|${' + v() + '}>`', () => `{ const { length } = ${v()}; z = length; }`, () => `z = ${v()} instanceof ${r.of(['Object', 'Array', 'Up1', 'String'])}`, () => `z = typeof ${v()}`, () => `{ let t = ""; t += ${v()}; t += ${v()}; z = t; }`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 50])}; j++) { try { ${e()}; log(typeof z === "bigint" ? String(z) : z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 129: case 130: { // o[k] op= v, with keys and objects of any kind
+        const w = () => r.of(['bag', 'list', 'bag', 'MIXED[j % 11]', 'NUMS', 'held', '(log("o"), bag)']), k = () => r.of(['j & 3', '"k" + (j & 1)', 'KEYED[j % 6]', 'KEYED[j % 6]', '"n"', 'j * 0.5', '(log("k"), "n")', '{ toString() { return "obj"; } }']);
+        const e = () => r.of([() => `z = ${w()}[${k()}]++`, () => `--${w()}[${k()}]`, () => `${w()}[${k()}] ${r.of(['+', '-', '*', '|', '??', '||', '&&'])}= ${r.of(['j', '"s"', '1', 'MIXED[j % 11]'])}`, () => `log(${w()}[${k()}])`])();
+        return `${pad}{ const bag = { n: 1, k0: 0 }, list = [1, 2, , 4], held = { __proto__: { n: 5, get k1() { return 7; }, set k1(v) { log(v); } } }; for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } } log(bag); log(list); log(Object.entries(held)); }\n`;
+      }
+      case 131: case 132: { // looking for text in text
+        const h = () => r.of(['TEXTS[j % 12]', 'TEXTS[j % 12]', 'TEXTS[j & 3]', 's', 's + j', 'TEXTS[j % 12].slice(1)', 'KEYED[j % 6]']), n = () => r.of(['"b"', '"ab"', '""', 'TEXTS[(j * 5) % 12]', 's', '"\\u00e9"', 'j', '" "', 'TEXTS[j % 12]', 'undefined', '/b/']);
+        const e = () => r.of([() => `log(${h()}.${r.of(['indexOf', 'includes', 'startsWith', 'endsWith', 'lastIndexOf'])}(${n()}${r.chance(0.15) ? ', j & 3' : ''}))`, () => `log(${h()}.${r.of(['trim', 'trimStart', 'trimEnd'])}())`, () => `log(String(${r.of([h(), n(), 'MIXED[j % 11]'])}))`, () => `if (${h()}.indexOf(${n()}) ${r.of(['!== -1', '>= 0', '=== 0'])}) c++`, () => `z = ${h()}.trim().toLowerCase() === ${h()}`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 135: { // where the bytes of typed arrays are
+        const h = () => r.of(['VIEWS[j % 8]', 'VIEWS[j % 8]', 'VIEWS[1]', 'VIEWS[j & 1]', 'VIEWS[10 - (j % 11)]']), p = () => r.of(['byteLength', 'byteOffset', 'length', 'buffer.byteLength', 'buffer === VIEWS[j % 8].buffer']);
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { log(${h()}.${p()}, ${h()}.${p()}); const v = ${h()}; z = new Uint8Array(v.buffer, v.byteOffset, v.byteLength); log(z.length, z.byteOffset, z.byteLength + ${r.of(['j', 'v.byteOffset', 'v.length'])}); } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 136: case 137: case 138: { // operands that come from properties, for instructions that are given up now and then, among many values that are in use
+        const m = () => r.of(['WORKS[at]', 'w', 'w', 'w']), few = r.of([2, 3, 4]), some = ['k', 'p', 't', 'g'].slice(0, 1 + r.int(4));
+        const e = () => r.of([() => `z = Reflect.apply(${m()}.run, w, ${m()}.args)`, () => `z = ${m()}.run.apply(w, ${m()}.args)`, () => `z = ${m()}.run(...w.args)`, () => `z = (0, w.run).call(w, ...${m()}.args)`,
+          () => `z = new Array(${m()}.size).length`, () => `z = ${m()}.text.${r.of(['trim', 'trimStart', 'trimEnd', 'toLowerCase'])}()`, () => `z = ${m()}.size * ${r.of(['0', '-3', '7'])}`, () => `z = ${m()}.text.indexOf(${m()}.find)`,
+          () => `z = String(${m()}.text)`, () => `z = ${m()}.list[${m()}.size & 3]`, () => `${m()}.list[${m()}.size & 7] = j`, () => `z = ${m()}.text[${m()}.size]`])();
+        return `${pad}if (works++ < 300) { let k = 1, p = 2.5, t = "t", g = w0; for (let j = 0; j < ${r.of([30, 80])}; j++) { const at = j < ${r.of([10, 25, 60])} ? j % ${few} : j % 9, w = WORKS[at]; try { ${e()}; log(z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } ${some.map((v) => ({ k: 'k = (k + 3) & 15;', p: 'p += 0.5;', t: 't = w.text;', g: 'g = w;' })[v]).join(' ')} if (j % 9 === 8) log(${some.map((v) => (v === 'g' ? 'g.k' : v)).join(' + "," + ')}); } }\n`;
+      }
+      case 133: case 134: { // constants of scopes that nothing is around
+        const o = () => r.of(['OWNS[j % 5]', 'OWNS[j % 5]', 'OWNS[1]', 'OWNS[j & 1]', 'OWN(j)']), m = () => r.of(['get', 'text', 'call', 'late', 'turn', 'loop', 'inner', 'count', 'make', 'name', 'tick']);
+        const e = () => r.chance(0.2) ? `log(adders[${r.of(['j % 9', '1', 'j & 3'])}](${r.of(['j', 'x', 's'])}))` : `log(${o()}.${m()}(${r.of(['j', 'j', 'x', '7'])}))`;
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
+        const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
+        const step = () => r.of([() => `note(await ${w()});`, () => `a += await ${w()};`, () => `if (j === ${r.int(4)}) ${r.of(['break', 'continue', 'throw j', 'return a', 'await null'])};`, () => `for await (const v of ${r.of(['[1, Promise.resolve(2)]', 'ticks(3)', 'gen(3)'])}) { note(v); ${r.of(['', 'if (v === 1) break;', 'await v;'])} }`, () => `try { await ${w()}; } finally { note(j); }`, () => `if (j === 1) gc();`, () => `a = small(a, await ${w()});`])();
+        const run = r.of([() => `job(x).then(note, note)`, () => `job(1); job("a").catch(note)`, () => `Promise.${r.of(['all', 'allSettled', 'race', 'any'])}([job(1), job(2), x]).then(note, note)`, () => `job(0).finally(() => note("last")).catch(note).then((v) => note(v)).then(null, note)`])();
+        return `${pad}if (jobs++ < 25) { const job = ${r.of(['async (n) =>', 'async function (n)'])} { let a = n; try { for (let j = 0; j < ${r.of([2, 3, 12])}; j++) { ${step()} ${step()} } } ${r.of(['catch (e) { note(e); a = 3; }', 'finally { note(a); }', 'catch (e) { note(await e); throw 1; }'])} return ${r.of(['a', '[a, n]', 'Promise.resolve(a)', 'await a'])}; }; ${run}.catch(note); }\n`;
+      }
+      case 108: case 109: { // functions that are made, used and dropped, with collections in between
+        const body = r.of(['let t = 0; for (let i = 0; i < 40; i++) t += a * i + N; return t;', 'const o = { a, b: N }; for (let i = 0; i < 30; i++) o.a += i; return o;', 'return [a, N].map((v) => v + 1);', 'return a > 0 ? small(a, N) : N;']);
+        const slow = r.of(['let t = 0; for (let i = 0; i < 20; i++) { t += i; if (i % 6 === N % 6) t += await a; } note(t);', 'for (let i = 0; i < 4; i++) { try { note(await a); await null; } catch (e) { note(e); } }', 'for await (const v of ticks(4)) note(v + N);']);
+        return r.chance(0.5) ? `${pad}for (let j = 0; j < ${r.of([3, 12])}; j++) { const f = new Function('small', 'a', ${JSON.stringify(body)}.replaceAll('N', j)); for (let k = 0; k < 12; k++) z = f(small, k); log(z); if (j % 3 === 2) gc(); }\n`
+          : `${pad}if (jobs++ < 25) { for (let j = 0; j < 3; j++) { const f = (0, eval)('(async (a) => { ' + ${JSON.stringify(slow)}.replaceAll('N', j) + ' })'); f(${r.of(['j', 'Promise.resolve(x)', 'new Promise((f) => setTimeout(f, 1, 5))', 'gate'])}).catch(note); } ${r.of(['gc();', 'setTimeout(gc);', 'queueMicrotask(gc);'])} }\n`;
+      }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -398,6 +498,49 @@ const cell = new Cell();
 function* steps(n) { try { for (let i = 0; i < n; i++) { const got = yield i; if (got) log(got); } } finally { closed++; } return 9; }
 function* both(n) { yield* gen(n); const r = yield* steps(2); yield r; for (const v of NUMS) yield v; }
 function closes() { let i = 0; return { [Symbol.iterator]() { return this; }, next() { return { value: i++, done: i > 6 }; }, return(v) { closed++; log(closed & 1); return { value: v, done: true }; } }; }
+const KS = [Symbol("a"), Symbol("b"), Symbol.for("c"), Symbol("got"), Symbol("m")];
+class Holder { [KS[0]] = 1; [KS[1]] = "b"; constructor(n) { this.n = n; } get [KS[3]]() { return this[KS[0]] + 1; } set [KS[3]](v) { this[KS[0]] = v; } [KS[4]](j) { return j + this.n; } }
+class Holder2 extends Holder { late = 1; [KS[2]] = 2; get [KS[3]]() { return super[KS[3]] + 10; } }
+function held(i, n) {
+  if (i < 2) return new Holder(n); if (i < 4) return new Holder2(n); if (i === 4) return { [KS[1]]: n, __proto__: null }; if (i === 5) return Object.freeze({ [KS[0]]: 1, [KS[1]]: n });
+  if (i === 6) { const o = {}; for (let j = 0; j < 90; j++) o["n" + j] = j; o[KS[0]] = 6; o[KS[2]] = 7; delete o.n3; return o; } return [n, 1];
+}
+const HELD = Array.from({ length: 8 }, (_, i) => held(i, i));
+const LISTS = [[], [1], [1, 2], ["a", 2, 3], [1, , 3], [1, 2, 3, 4, 5], Array.from({ length: 40 }, (_, i) => i), [{}, null, undefined, 1.5, "s", 6, 7, 8, 9, 10], [3, "b"]];
+const tail = (() => { "use strict"; return function (a, ...rest) { return [typeof this, a, rest.length, rest.at(-1)]; }; })();
+function count() { return arguments.length + typeof this; }
+class Tail { constructor(...all) { this.n = all.length; this.all = all; } }
+box.last = function (...all) { return this.held + all.length + String(all.at(-1)); };
+class SeenA { own = 1; get got() { return this.own + 1; } } class SeenB extends SeenA { more = 2; get got() { return super.got * 2; } } class SeenC extends SeenB { last = 3; set got(v) { this.own = v; } }
+class SeenD { x = 1; own = "d"; get got() { if (this.own === 3) throw new RangeError("got"); return names(new Error("t")); } set got(v) { this.own = v; } }
+function seen(i) { return [() => new SeenA(), () => new SeenB(), () => new SeenC(), () => new SeenD(), () => ({ get got() { return i; }, own: 1 }), () => ({ own: 2, got: small }), () => [1, 2, 3], () => Object.create(new SeenA(), { y: { value: 1 } }), () => ({ __proto__: SeenD.prototype, own: 5 })][i](); }
+class Up0 { name1 = "own"; get got() { return "got0" + this.name1; } both(v) { return "b0" + v; } here() { return "h0"; } static stat(v) { return "s0" + v; } }
+Up0.prototype.none = undefined;
+class Up1 extends Up0 { get got() { return super.got + 1; } both(v) { return super.both(v) + super.nothing; } viaArrow() { return (() => super.both(1) + [2].map(() => super.here()))(); } sets(v) { super.kept = v; return Object.keys(this).length; } keyed(k) { return super[k]; } here() { return super.here() + "h1"; } static stat(v) { return super.stat(v) + super.name; } }
+class Up2 extends Up1 { both(v) { return v & 1 ? super.both(v) : super.got; } here() { const f = super.here; return f.call(1); } static stat(v) { return super.stat(v); } }
+const UPS = [new Up2(), new Up1(), new Up0(), { __proto__: { name1: "lit", both(v) { return "l" + v; }, here() { return this.name1; } }, both(v) { return super.both(v) + super.name1; }, viaArrow() { return (() => super.here())(); }, here() { return super.here?.(); } }, Object.create(new Up2(), { name1: { value: 3 } })];
+const OWN = (0, eval)('(function (n) { const A = n, B = n > 2 ? "k" + n : n / 2, C = { v: n }, E = () => A + 1, S = Symbol(n); const early = (() => { try { return LATE; } catch (e) { return e.name; } })(); const LATE = n * 3;' +
+  'function fn(x) { return x + A; } function turn(x) { if (x === 7) turn = (y) => "turned " + y; return A - x; } class P { static make(x) { const p = new P(); p.x = x + A; return p; } get twice() { return this.x * 2; } }' +
+  'return { get: (x) => x + A + C.v, text: (x) => B + String(x), call: (x) => E() + fn(x), late: () => LATE + early, turn: (x) => turn(x), loop(x) { for (const q of [1, 2]) x += q + A; return x; }, inner: (x) => { const y = x + A; return (() => y + A + C.v)(); },' +
+  'count: (x) => (C.v += x & 3), make: (x) => P.make(x).twice, name: (x) => { const o = { [S]: x + A, [B]: 1 }; return o[S] + Object.keys(o)[0]; }, *ticks(x) { for (let i = 0; i < 3; i++) { yield x + A; yield fn(i); } }, tick: (x) => [...OWNS[n % 5].ticks(x)].join() }; })');
+const OWNS = [0, 1, 2, 3, 4].map(OWN);
+require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { const z = y * 2; adders.push((x) => x + y + z); for (const w of [4, 5]) adders.push((x) => { let t = 0; for (let k = 0; k < 3; k++) { const v = k + x; t += v + w; } return t + z; }); }');
+const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
+  Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
+{ const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
+const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
+const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
+function work() { let s = "" + (this && this.k); for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
+const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i), ["a", 2.5, null], { length: 2, 0: 5, 1: 6 }, [1, 2, 3, 4, 5, 6, 7, 8, 9], 7].map((args, i) => ({ run: [work, work, (...a) => a.length, work, work.bind({ k: 9 }), work, work, Math.max, work][i], k: i, args,
+  size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
+const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
+// What asynchronous code says, told when the program ends.
+const notes = []; let jobs = 0, works = 0;
+globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
+globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
+const gate = new Promise((f) => setTimeout(f, 1, "gate"));
+process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
+process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
 function text(v, d) {
@@ -455,6 +598,7 @@ async function check(text, file) {
   // (first, since some programs are too much for anyone: they are left out and counted)
   const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
   if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
   // the machine may just have been busy

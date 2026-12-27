@@ -69,7 +69,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
-- `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 12 props), shape, extensible, class }`.
+- `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 24 props, or 64 for an object with a shape), shape, extensible, class }`.
   `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`. For an accessor,
   `value` is the getter and `setter` is the setter.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
@@ -1183,15 +1183,21 @@ shape 41" or "its elements are at r9, r10 of them". Types that are not known are
 moment, and checked. Where paths meet, `goto` takes a version whose expectations can be met, or makes another one, up to a
 limit; the last one expects nothing. Paths that begin after a step of the interpreter in the middle of an instruction's fast way (`other_way`) meet at the next
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
-hold, and that is the loop that runs.
+hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
+begin like that (`LATE_VERSIONS`).
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
 2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
-property, a prototype's, none, or the shape that adding it leads to. The interpreter does what is not there and enters it. It is a cache of 4,096 places without
-chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Objects without a shape have their properties looked through.
+property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
+It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Objects without a shape have their
+properties looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
+are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
+
+**Taking back the last property** (`undo_shape`): `Shapes.before` remembers from which shape one was made, so an object whose last property is deleted has its earlier
+shape again. Without that each `delete` would make a dictionary or a new line of shapes.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
@@ -1212,6 +1218,30 @@ again. So a value may be stored in place only where `flags & F_STORE == F_WRITAB
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 
+**Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
+interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
+a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
+for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
+the code after the way believes what it knew before.
+Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
+register that is written between the label and the jump to it may be one that the noted state still counts on.
+
+**Constants of modules.** What a program or a module of `lib/` declares at its top with `const`, and functions there that nobody assigns to (`Compiler.is_fixed`: a program is
+looked through for that, for `lib/` the lint sees to it), are read by `GetEnvConst`. The functions of a module are made once, in the one scope that has no other around it, so their
+machine code is made for that scope: it compares the scope's number where it begins (`jit_find_root`, the fact `CA_ROOT`), and has the values of these bindings as constants, so
+flags are numbers in the code and functions of the module are called without a look at which they are. A function that turns up in a second outermost scope starts over and
+does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
+calls `jit_outdate`.
+
+**Values in memory** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
+fetched in halves (`box_halves`).
+
+**`arguments`** is made in machine code for up to five of them, or as many as there were (`jit_arguments`); the shape depends on their number. `super.x` starts
+at the home object of the running function (`jit_super_base`). `f.apply(x, list)` and `f(...list)` copy any number of arguments up to `SPREAD_MOST`.
+
+**Room for properties.** A constructor learns how many properties its objects end up with (`FuncProto.fields`), and the next ones get room for all at once. Literals of any size
+are made in one go; the parts that are constants are copied, and plain methods and `__proto__: null` belong to that.
+
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
 
@@ -1231,7 +1261,8 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
 goes up, which tells everybody with an address in hand.
 
 **New objects and strings** get blocks that the sweep in machine code took from dead objects (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty.
-Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those.
+Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
+What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:

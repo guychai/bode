@@ -14,9 +14,11 @@ const MAP_HAS: u64 = 1
 const MAP_PUT: u64 = 2
 /// The key is its own value, and what is there stays.
 const MAP_ADD: u64 = 3
+/// Takes the entry away, and tells like MAP_HAS whether there was one.
+const MAP_DELETE: u64 = 4
 
 pub fn Vm.jit_shared_maps(mut vm: Vm, mut a: Asm) {
-    for how in [MAP_GET, MAP_HAS, MAP_PUT, MAP_ADD] {
+    for how in [MAP_GET, MAP_HAS, MAP_PUT, MAP_ADD, MAP_DELETE] {
         vm.jit.maps[how] = a.here()
         vm.jit_shared_map(mut a, how)
     }
@@ -57,10 +59,11 @@ pub fn Vm.jit_shared_maps(mut vm: Vm, mut a: Asm) {
 }
 
 /// eax is the number of an object, rcx the address of a key and edx which collection it must be: 1 for a set, and 2 for a weak one.
-/// MAP_GET gives the address of the value in rax and MAP_HAS 1 or 2, the others store the value of WORDS_VALUE, or the key, and give 1; all
+/// MAP_GET gives the address of the value in rax, MAP_HAS and MAP_DELETE 1 or 2, the others store the value of WORDS_VALUE, or the key, and give 1; all
 /// give 0 if the interpreter has to do it. Changes only rax, rcx and rdx.
 priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     let l = vm.jit.layout
+    let puts = how == MAP_PUT || how == MAP_ADD
     let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
     let slow = a.label()
@@ -181,7 +184,7 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.load64(RDI, mem(RBP, l.m_table.to_i32() + 8))
     a.load64(RSI, mem(RBP, l.m_table.to_i32()))
     a.test(RDI, RDI)
-    a.jcc(CC_E, if how >= MAP_PUT { slow } else { absent })
+    a.jcc(CC_E, if puts { slow } else { absent })
     a.sub_i(RDI, 1)
     a.mov(R11, RAX)
     a.push(RAX)
@@ -235,7 +238,27 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     a.jmp(found)
 
     a.bind(found)
-    if how == MAP_HAS || how == MAP_ADD { a.imm(RAX, 1) } else {
+    if how == MAP_DELETE {
+        // as Vm.coll_remove, which also packs the entries when many are gone
+        let few = a.label()
+        a.load64(RDX, mem(RBP, l.m_keys.to_i32() + 8))
+        a.cmp_i(RDX, 16)
+        a.jcc(CC_B, few)
+        a.load64(RCX, mem(RBP, l.m_live.to_i32()))
+        a.lea(RCX, mem_x(RCX, RCX, 0, -2))
+        a.cmp(RCX, RDX)
+        a.jcc(CC_L, slow)
+        a.bind(few)
+        a.store32_i(mem_x(RSI, R11, 2, 0), TOMB.cast_signed())
+        a.add64_mi(mem(RBP, l.m_live.to_i32()), -1)
+        a.load64(RCX, mem(RBP, l.m_keys.to_i32()))
+        a.imm(RDX, l.empty.to_i64())
+        a.store64(mem_x(RCX, RAX, 0, 0), RDX)
+        a.load64(RCX, mem(RBP, l.m_vals.to_i32()))
+        a.imm(RDX, l.undef.to_i64())
+        a.store64(mem_x(RCX, RAX, 0, 0), RDX)
+        a.imm(RAX, 1)
+    } else if how == MAP_HAS || how == MAP_ADD { a.imm(RAX, 1) } else {
         a.add_m(RAX, mem(RBP, l.m_vals.to_i32()))
         if how == MAP_PUT {
             a.load128(0, mem(R15, WORDS_VALUE * 8))
@@ -245,7 +268,7 @@ priv fn Vm.jit_shared_map(vm: Vm, mut a: Asm, how: u64) {
     }
     a.jmp(out)
     a.bind(absent)
-    if how == MAP_GET { a.lea(RAX, mem(R15, WORDS_UNDEF * 8)) } else if how == MAP_HAS { a.imm(RAX, 2) } else {
+    if how == MAP_GET { a.lea(RAX, mem(R15, WORDS_UNDEF * 8)) } else if !puts { a.imm(RAX, 2) } else {
         // the hash is in rax; there must be room everywhere
         a.load64(RCX, mem(RBP, l.m_used.to_i32()))
         a.lea(RDX, mem_x(RCX, RCX, 0, 1))
@@ -416,12 +439,13 @@ pub fn Jc.same_values(mut c: Jc, a: u64, b: u64, loose: bool) {
     c.a.jcc(CC_A, slow)
 }
 
-/// Methods of Map, Set, WeakMap and WeakSet that look for a key or put one in; NONE for others.
+/// Methods of Map, Set, WeakMap and WeakSet that look for a key, put one in or take it away; NONE for others.
 pub fn Vm.jit_map_method(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let k = id - N_MAP
     // which collection, what to do, and how many arguments
     let (which, how, n): (i64, u64, u64) = match k {
         1 => (0, MAP_GET, 1), 2 => (0, MAP_PUT, 2), 3 => (0, MAP_HAS, 1), 21 => (1, MAP_ADD, 1), 22 => (1, MAP_HAS, 1),
+        4 => (0, MAP_DELETE, 1), 23 => (1, MAP_DELETE, 1),
         41 => (2, MAP_GET, 1), 42 => (2, MAP_PUT, 2), 43 => (2, MAP_HAS, 1), 51 => (3, MAP_PUT, 1), 52 => (3, MAP_HAS, 1),
         _ => return NONE,
     }
@@ -449,7 +473,7 @@ pub fn Vm.jit_map_method(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -
     c.a.call_to(c.maps[how])
     c.a.test(RAX, RAX)
     c.a.jcc(CC_E, slow)
-    if how >= MAP_PUT {
+    if how == MAP_PUT || how == MAP_ADD {
         c.pops(argc)
         c.drop_under(1)
         return c.pc + 1

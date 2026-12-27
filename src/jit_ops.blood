@@ -67,6 +67,25 @@ pub fn Jc.unknown(mut c: Jc) -> u32 {
     NONE
 }
 
+/// The same for an instruction that has to go on: slot `i`, about which nothing is known, is taken for a value of type `ty`, and the interpreter does the
+/// instruction for all others.
+pub fn Jc.presume(mut c: Jc, i: u64, ty: u8) {
+    let slow = c.other_way()
+    c.compare_tag(i, c.tag(ty))
+    c.a.jcc(CC_NE, slow)
+    c.learn(i, ty)
+}
+
+/// `presume` for the two operands of an instruction on numbers or, if one of them is text and `texts`, on text. False if nothing is to be presumed yet.
+priv fn Jc.presume_both(mut c: Jc, a: u64, b: u64, texts: bool) -> bool {
+    if c.noted(JR_COLD) < 2 { return false }
+    for side in 0..2 {
+        let (i, j) = if side == 0 { (a, b) } else { (b, a) }
+        if c.guess(i) == TY_UNKNOWN { c.presume(i, if texts && c.guess(j) == TY_STR { TY_STR } else { TY_NUM }) }
+    }
+    true
+}
+
 /// Whether slot `i` is better taken as an integer: it is one, or a local that held one.
 pub fn Jc.prefers_int(c: Jc, i: u64) -> bool {
     let s = c.slots[i]
@@ -146,7 +165,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .CallSpread => {
             if c.guess(n - 1) == TY_OBJ && c.object(n - 1) == NONE && c.fact(CA_LIST, c.identity(n - 1)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
             let r = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { NONE } else { vm.jit_apply(mut c, n - 3, n - 3, NONE, c.pc) }
-            if r != NONE || c.failed { r } else { c.step() }
+            if r != NONE || c.failed { r } else { vm.jit_apply_any(mut c, n - 3, n - 3, NONE) }
         },
         .CallWithArgs => if c.at.base != 0 { c.step() } else { vm.jit_pass_on(mut c) },
         .ThisInitCheck => {
@@ -162,7 +181,10 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .InstanceOf => vm.jit_instance_of(mut c),
         .In => if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) < 2 { c.unknown() } else if c.guess(n - 1) == TY_OBJ || c.guess(n - 1) == TY_UNKNOWN { vm.jit_has_key(mut c) } else { c.step() },
         .LoadHome => { c.push_k(.Undef); next },
+        .LoadSuperBase => vm.jit_super_base(mut c),
+        .GetSuper => vm.jit_super_get(mut c),
         .RestArgs(i) => vm.jit_rest(mut c, i),
+        .LoadArguments => vm.jit_arguments(mut c),
         .PrivateGet => vm.jit_private(mut c, false),
         .PrivateSet => vm.jit_private(mut c, true),
         .SuperCtor => vm.jit_super_ctor(mut c),
@@ -180,6 +202,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .ArgAt => c.arg_at(vm),
         .GetEnv { hops, slot } => vm.jit_get_env(mut c, hops, slot, false),
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
+        .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
         .SetEnvChecked { hops, slot, .. } => { c.set_env(hops, slot, true); next },
         .PutEnv { hops, slot } => { c.set_env(hops, slot, false); c.pop(); next },
@@ -188,6 +211,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .CopyEnv => vm.jit_copy_env(mut c),
         .NewObject => vm.jit_new_object(mut c),
         .CopyDataProps => vm.jit_copy_props(mut c),
+        .SetProtoLit => vm.jit_set_proto(mut c),
         .CopyRestBut(n) => vm.jit_copy_rest(mut c, n),
         .ForInStart => vm.jit_for_in_start(mut c),
         .ForInNext(t) => c.jit_for_in_next(t),
@@ -217,7 +241,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr => c.bits(),
         .Inc | .Dec => { c.push_k(.Num(if c.op is .Inc { 1.0 } else { -1.0 })); c.op = .Add; c.inc() },
         .BitNot => { if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.a.extend32(d, d); c.pop(); c.push_int(d, 31); next },
-        .ToNumeric | .Plus => { if !is_num(c.guess(n - 1)) { return c.stuck(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
+        .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if !is_num(c.guess(n - 1)) { return c.stuck(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
         .Neg => c.negate(),
         .ToStringOp => c.to_text(),
         .TypeOf => {
@@ -236,9 +260,27 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .JmpIfFalse(_) | .JmpIfTrue(_) | .JmpIfFalseKeep(_) | .JmpIfTrueKeep(_) | .JmpIfNotNullishKeep(_) | .JmpIfNullishUndef(_) | .JmpIfNullish(_) => vm.jit_branch(mut c),
         .RequireObjectCoercible => {
             let t = c.guess(n - 1)
-            if t == TY_UNKNOWN { return c.unknown() }
+            if t == TY_UNKNOWN && c.noted(JR_COLD) < 2 { return c.unknown() }
+            // (what was nothing the first time is something the next)
+            if t == TY_UNKNOWN || (c.slots[n - 1].ty <= TY_SOME && c.slots[n - 1].at != AT_CONST && (t <= TY_SOME || t == TY_UNDEF || t == TY_NULL)) {
+                let slow = c.other_way()
+                for nothing in [TY_UNDEF, TY_NULL] { c.compare_tag(n - 1, c.tag(nothing)); c.a.jcc(CC_E, slow) }
+                return next
+            }
             if t == TY_UNDEF || t == TY_NULL || t <= TY_SOME { return c.step() }
             let _ = c.need(n - 1, if t == TY_INT { TY_NUM } else { t })
+            next
+        },
+        .ToElemKey => {
+            // a key that is no object stays as it is: turning it into one twice makes no difference then
+            let (to, tk) = (c.slots[n - 2].ty, c.slots[n - 1].ty)
+            if tk == TY_OBJ || tk == TY_EMPTY || to == TY_UNDEF || to == TY_NULL { return c.step() }
+            let some = tk <= TY_SOME && c.slots[n - 1].at != AT_CONST
+            if some || (to <= TY_SOME && c.slots[n - 2].at != AT_CONST) {
+                let slow = c.other_way()
+                if some { c.compare_tag(n - 1, c.l.obj.to_u8()); c.a.jcc(CC_E, slow) }
+                if to <= TY_SOME && c.slots[n - 2].at != AT_CONST { for nothing in [TY_UNDEF, TY_NULL] { c.compare_tag(n - 2, c.tag(nothing)); c.a.jcc(CC_E, slow) } }
+            }
             next
         },
         .RequireObject => { if c.slots[n - 1].ty == TY_OBJ { next } else { c.step() } },
@@ -336,7 +378,7 @@ priv fn Jc.result(mut c: Jc, a: u64, r: u8) -> u8 {
 }
 
 /// Pops the operands and pushes a result in a register.
-priv fn Jc.done_int(mut c: Jc, pops: u64, d: u8, bits: u8) -> u32 { c.pops(pops); c.push_int(d, bits); c.pc + 1 }
+pub fn Jc.done_int(mut c: Jc, pops: u64, d: u8, bits: u8) -> u32 { c.pops(pops); c.push_int(d, bits); c.pc + 1 }
 priv fn Jc.done_x(mut c: Jc, pops: u64, d: u8) -> u32 { c.pops(pops); c.push_x(d); c.pc + 1 }
 
 priv fn Jc.inc(mut c: Jc) -> u32 {
@@ -347,7 +389,11 @@ priv fn Jc.inc(mut c: Jc) -> u32 {
     let a = c.top()
     let t = c.guess(a)
     c.op = if k.k is .Num(x) { if x > 0.0 { Op.Inc } else { Op.Dec } } else { Op.Inc }
-    if t == TY_UNKNOWN { return c.unknown() }
+    if t == TY_UNKNOWN {
+        if c.noted(JR_COLD) < 2 { return c.unknown() }
+        c.presume(a, TY_NUM)
+        t = TY_NUM
+    }
     if !is_num(t) { return c.step() }
     let by: i32 = if c.op is .Inc { 1 } else { -1 }
     if c.prefers_int(a) {
@@ -374,7 +420,11 @@ priv fn Jc.arith(mut c: Jc) -> u32 {
     let b = c.top()
     let a = b - 1
     let (ta, tb) = (c.guess(a), c.guess(b))
-    if ta == TY_UNKNOWN || tb == TY_UNKNOWN { return c.unknown() }
+    if ta == TY_UNKNOWN || tb == TY_UNKNOWN {
+        if !c.presume_both(a, b, c.op is .Add) { return c.unknown() }
+        ta = c.guess(a)
+        tb = c.guess(b)
+    }
     if !is_num(ta) || !is_num(tb) {
         if c.op is .Add { let r = c.add_texts(); if r != NONE { return r } }
         return c.step()
@@ -416,10 +466,10 @@ priv fn Jc.whole_arith(mut c: Jc, op: Op, a: u64, b: u64, bits: u8) -> u32 {
     if op is .Mul {
         let (i, k) = if ka is .Some(v) { (b, v) } else if kb is .Some(v) { (a, v) } else { (a, 0i64) }
         let has = ka is .Some(_) || kb is .Some(_)
-        let out = c.side(JR_RANGE)
         if has {
             let r = c.reg(i)
             let d = c.take()
+            let out = c.side(JR_RANGE)
             // 0 times something negative is -0
             if k <= 0 { c.a.test(r, r); c.a.jcc(if k == 0 { CC_S } else { CC_E }, out) }
             c.a.imul_i(d, r, k.to_i32())
@@ -428,7 +478,7 @@ priv fn Jc.whole_arith(mut c: Jc, op: Op, a: u64, b: u64, bits: u8) -> u32 {
         let x = c.reg(a)
         let y = c.reg(b)
         let d = c.take()
-        out = c.side(JR_RANGE)
+        let out = c.side(JR_RANGE)
         let fine = c.a.label()
         c.a.mov(d, x)
         c.a.imul(d, y)
@@ -580,7 +630,7 @@ priv fn Jc.bits(mut c: Jc) -> u32 {
     let a = b - 1
     for i in [a, b] {
         if c.has_odd_int32(i) { continue }
-        if c.guess(i) == TY_UNKNOWN { return c.unknown() }
+        if c.guess(i) == TY_UNKNOWN { if c.noted(JR_COLD) < 2 { return c.unknown() }; c.presume(i, TY_NUM) }
         if !c.has_int32(i) { return c.step() }
     }
     let op = c.op
@@ -809,6 +859,7 @@ priv fn Vm.jit_condition(mut vm: Vm, mut c: Jc) -> u32 {
     let k = match first {
         .Not => { let k = c.truth_of(n - 1); k.inverted() },
         .Lt | .Gt | .Le | .Ge => {
+            if c.guess(n - 2) == TY_UNKNOWN || c.guess(n - 1) == TY_UNKNOWN { let _ = c.presume_both(n - 2, n - 1, true) }
             let (ta, tb) = (c.guess(n - 2), c.guess(n - 1))
             if ta == TY_UNKNOWN || tb == TY_UNKNOWN { unclear(CK_COLD) } else if ta == TY_STR && tb == TY_STR && c.noted(JR_TYPE) < 3 {
                 if c.order_texts(n - 2, n - 1) { flags(match first { .Lt => CC_L, .Gt => CC_G, .Le => CC_LE, _ => CC_GE }) } else { unclear(CK_STEP) }
@@ -918,6 +969,73 @@ priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: boo
         c.push(Slot { ty: TY_SOME, ..s })
     }
     c.pc + 1
+}
+
+/// A binding that keeps its value. Most are those of a module: its functions are made once, in one scope that nothing is around. So their code
+/// is made for that scope, and what it has is as good as written into the code.
+priv fn Vm.jit_get_const(mut vm: Vm, mut c: Jc, hops: u32, slot: u32) -> u32 {
+    let made = c.at.scopes.len().to_u32()
+    let e = c.at.env
+    if c.f.consts && hops >= made && e != NONE {
+        for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
+        if e != NONE && slot.to_u64() < vm.objs[e.to_u64()].elems.len() && vm.scope_around(e) == NONE {
+            let v = vm.env_get(e, slot)
+            if !(v is .Empty | .Undef | .Sym(_) | .BigInt(_)) && vm.jit_in_root(mut c, hops, e) { c.push_k(v); return c.pc + 1 }
+        }
+    }
+    vm.jit_get_env(mut c, hops, slot, true)
+}
+
+/// The parent of scope `e`, or NONE.
+priv fn Vm.scope_around(vm: Vm, e: u32) -> u32 { if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE } }
+
+/// Whether the outermost scope, `hops` levels up, is `e`; leaves if it could be and is not. The frame has the scope as long as it runs, so this is only
+/// looked at once.
+pub fn Vm.jit_in_root(mut vm: Vm, mut c: Jc, hops: u32, e: u32) -> bool {
+    let id = c.outer.len().to_u32() << 16
+    if c.fact(CA_ROOT, id) is .Some(f) { return f.v == e }
+    let known = Fact { kind: CA_ROOT, slot: id, v: e, r1: NO_REG, r2: NO_REG }
+    if c.at.base != 0 && c.slots[c.at.base].at == AT_CONST {
+        // it is known which closure that is, and so where it was made
+        let .Obj(f) = c.slots[c.at.base].k else { return false }
+        let .Closure { env, .. } = vm.objs[f.to_u64()].kind else { return false }
+        for _ in 0..hops { if env != NONE { env = vm.scope_around(env) } }
+        if env == e { c.add_fact(known) }
+        return env == e
+    }
+    // the number says which scope it is as long as that is alive
+    vm.objs[e.to_u64()].watched = true
+    c.need_epoch()
+    if hops == 0 && c.at.base == 0 {
+        let out = c.side(JR_ROOT)
+        c.a.cmp32_mi(mem(R12, c.l.f_env.to_i32()), e.cast_signed())
+        c.a.jcc(CC_NE, out)
+    } else {
+        let d = c.take()
+        c.load_env(d)
+        for _ in 0..hops {
+            c.a.imul_i(d, d, c.l.obj_size.to_i32())
+            c.a.load32(d, mem_x(R13, d, 0, c.l.env_parent.to_i32()))
+        }
+        let out = c.side(JR_ROOT)
+        c.a.cmp32_i(d, e.cast_signed())
+        c.a.jcc(CC_NE, out)
+    }
+    c.add_fact(known)
+    true
+}
+
+/// Looks at the outermost scope where code begins, so that all paths know it.
+pub fn Vm.jit_find_root(mut vm: Vm, mut c: Jc, pc: u32) {
+    let e = c.at.env
+    if !c.f.consts || e == NONE { return }
+    let hops: u32 = 0
+    while vm.scope_around(e) != NONE { e = vm.scope_around(e); hops += 1 }
+    let was = c.pc
+    c.pc = pc
+    c.op = vm.jit_op_at(c.at.start + pc.to_u64())
+    let _ = vm.jit_in_root(mut c, hops, e)
+    c.pc = was
 }
 
 /// Stores the top value into a variable.
@@ -1134,6 +1252,8 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     let l = c.l
     let f = vm.objs[holder.to_u64()].props[at.to_u64()].value
     let .Obj(g) = f else { return c.step() }
+    if vm.objs[g.to_u64()].kind is .Native { id, .. } && id >= N_TYPED + 20 && id <= N_TYPED + 22 && !own { return vm.jit_get_typed(mut c, holder, at, id - N_TYPED, keep) }
+    if vm.objs[g.to_u64()].kind is .Native { id: N_BUFFER_LENGTH, .. } && !own { return vm.jit_get_buffer_length(mut c, d, holder, at, keep) }
     // other native ones are done by the interpreter, which is just as fast
     let size: u32 = if vm.objs[g.to_u64()].kind is .Native { id, .. } { if id == N_MAP + 10 { 0 } else if id == N_MAP + 28 { 1 } else { return c.step() } } else { NONE }
     if size == NONE && !(vm.objs[g.to_u64()].kind is .Closure { .. }) { return c.step() }
@@ -1176,6 +1296,52 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     if fun == NONE && c.at.base != 0 { return c.step() }
     c.push_reg(TY_OBJ, p)
     vm.jit_get_by(mut c, i, fun, g, keep)
+}
+
+/// `buffer` (20), `byteLength` or `byteOffset` of the typed array on top, whose shape is known; the getter is property `at` of `holder`.
+priv fn Vm.jit_get_typed(mut vm: Vm, mut c: Jc, holder: u32, at: u32, which: u32, keep: bool) -> u32 {
+    let i = c.top()
+    let o = c.object(i)
+    if o == NONE || c.noted(JR_SHAPE) >= 2 || !(vm.objs[o.to_u64()].kind is .TypedArray { .. }) || !vm.jit_can_view(o) { return c.step() }
+    c.need_epoch()
+    if !vm.jit_pin(holder, at) { return c.step() }
+    let kind = vm.ta_view(o).kind
+    let (_, len) = vm.jit_bytes(mut c, i, o)
+    let d = c.object_at(i)
+    let r = c.take()
+    if which == 20 { c.a.load32(r, mem(d, c.l.typed_buffer.to_i32())) }
+    else if which == 22 { c.a.load64(r, mem(d, c.l.typed_offset.to_i32())) }
+    else {
+        c.a.mov(r, len)
+        let by: u8 = match ta_elem_size(kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+        if by > 0 { c.a.shl_i(r, by) }
+    }
+    if !keep { c.pop() }
+    if which == 20 { c.push_reg(TY_OBJ, r) } else { c.push_int(r, 40) }
+    c.pc + 1
+}
+
+/// `byteLength` of the ArrayBuffer on top, which is at address `d` and of a known shape.
+priv fn Vm.jit_get_buffer_length(mut vm: Vm, mut c: Jc, d: u8, holder: u32, at: u32, keep: bool) -> u32 {
+    let o = c.object(c.top())
+    if o == NONE || c.noted(JR_SHAPE) >= 2 { return c.step() }
+    let .ArrayBuffer { detached: false, .. } = vm.objs[o.to_u64()].kind else { return c.step() }
+    c.need_epoch()
+    if !vm.jit_pin(holder, at) { return c.step() }
+    let l = c.l
+    let r = c.take()
+    let out = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp8_mi(mem(d, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, out)
+    c.a.load32(r, mem(d, l.buffer_slot.to_i32()))
+    c.a.imul_i(r, r, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(r, mem(R15, l.v_bufs))
+    c.a.load64(r, mem(r, 8))
+    if !keep { c.pop() }
+    c.push_int(r, 40)
+    c.pc + 1
 }
 
 /// Calls the getter on top for the object in slot `i`, under it. `fun` says which code to take in, NONE for none; `f` is what the getter is now.
@@ -1255,10 +1421,7 @@ priv fn Vm.jit_length(mut vm: Vm, mut c: Jc) -> u32 {
         .TypedArray { .. } => {
             let shape = vm.shape_of(o)
             if shape <= DICT_SHAPE { return NONE }
-            let .Some((h, idx)) = vm.locate(o, A_LENGTH) else { return NONE }
-            if idx == IC_ABSENT || idx & IC_ACCESSOR == 0 || h == NONE { return NONE }
-            if vm.builtin_id(vm.objs[h.to_u64()].props[(idx & ~IC_ACCESSOR).to_u64()].value) != N_TYPED_LENGTH { return NONE }
-            if !vm.jit_can_view(o) || !c.need(i, TY_OBJ) { return NONE }
+            if !vm.has_typed_length(o) || !vm.jit_can_view(o) || !c.need(i, TY_OBJ) { return NONE }
             let d = c.object_at(i)
             c.need_shape(i, d, shape)
             c.need_epoch()
@@ -1291,11 +1454,48 @@ pub fn Jc.assigned(mut c: Jc, under: u64, dropped: bool) -> u32 {
     c.pc + 1
 }
 
+/// Longer arrays give memory back when they are cut.
+const CUT_MOST: i32 = 256
+
+/// `length = n` of an array that has as many elements or more. NONE, with nothing done but checks, if it is something else.
+priv fn Vm.jit_shorten(mut vm: Vm, mut c: Jc) -> u32 {
+    let v = c.top()
+    let i = v - 1
+    let o = c.object(i)
+    let l = c.l
+    if o == NONE || !(vm.objs[o.to_u64()].kind is .Array { .. }) || !is_num(c.guess(v)) || c.noted(JR_SHAPE) > 0 || c.noted(JR_TYPE) > 0 || c.noted(JR_RANGE) > 0 { return NONE }
+    let dropped = vm.jit_then_pop(c)
+    c.settle()
+    if !c.need(i, TY_OBJ) || !c.need_int(v) { return NONE }
+    let d = c.object_at(i)
+    let n = c.reg(v)
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+    c.a.jcc(CC_NE, slow)
+    // elements that are kept as properties may refuse to go
+    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RAX, mem(d, l.array_len.to_i32()))
+    c.a.cmp(n, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32() + 8))
+    c.a.cmp_i(RAX, CUT_MOST)
+    c.a.jcc(CC_A, slow)
+    c.a.store32(mem(d, l.array_len.to_i32()), n)
+    c.a.cmp(n, RAX)
+    c.a.cmov(CC_B, RAX, n)
+    c.a.store64(mem(d, l.o_elems.to_i32() + 8), RAX)
+    c.drop_lengths()
+    c.assigned(1, dropped)
+}
+
 priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
     if a == A_LENGTH { c.drop_lists() }
     let v = c.top()
     let i = v - 1
     let t = c.guess(i)
+    if a == A_LENGTH && t == TY_OBJ { let r = vm.jit_shorten(mut c); if r != NONE || c.failed { return r } }
     let key = vm.key_of_atom(a)
     if key is .Atom(_) && (t == TY_UNKNOWN || t == TY_OBJ) && c.has_many() { return vm.jit_set_any(mut c, a) }
     if t == TY_UNKNOWN { return c.unknown() }
@@ -1484,7 +1684,7 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 {
     let k = c.top()
     let i = k - 1
     let (ti, tk) = (c.guess(i), c.guess(k))
-    if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) && c.symbol(k) == NONE { return vm.jit_get_key(mut c, keep) }
+    if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) { return vm.jit_get_key(mut c, keep) }
     if ti == TY_UNKNOWN || tk == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
     if c.guess(i) == TY_STR && c.has_index(k) && c.noted(JR_HOLE) < 3 && c.noted(JR_TYPE) < 3 { return c.unit_at(i, k, keep) }
@@ -1513,7 +1713,7 @@ priv fn Vm.jit_get_elem(mut vm: Vm, mut c: Jc, keep: bool) -> u32 {
             let r = c.index(k, n)
             c.load_typed(kind, p, r, if keep { 1 } else { 2 })
         },
-        .Ordinary => vm.jit_get_key(mut c, keep),
+        .Ordinary | .Arguments => vm.jit_get_key(mut c, keep),
         _ => c.step(),
     }
 }
@@ -1543,7 +1743,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
     let k = v - 1
     let i = v - 2
     let (ti, tk) = (c.guess(i), c.guess(k))
-    if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) && c.symbol(k) == NONE { return vm.jit_set_key(mut c) }
+    if (ti == TY_OBJ || ti == TY_UNKNOWN) && (c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_COLD) >= 2 || c.noted(JR_RANGE) >= 2) { return vm.jit_set_key(mut c) }
     if ti == TY_UNKNOWN || tk == TY_UNKNOWN { return c.unknown() }
     let o = c.object(i)
     if c.guess(i) == TY_OBJ && c.guess(k) == TY_STR { return vm.jit_set_key(mut c) }
@@ -1553,12 +1753,14 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
     let dropped = vm.jit_then_pop(c)
     match vm.objs[o.to_u64()].kind {
         .Array { .. } => {
+            if c.slots[k].hint is .Num(x) { if x >= 0.0 && x.to_u64() == vm.objs[o.to_u64()].elems.len() { return vm.jit_set_key(mut c) } }
             c.settle()
             if !c.need(i, TY_OBJ) || !c.need_int(k) { return c.step() }
             let (p, n) = c.elements(i)
-            // one more than there are, or a hole: the interpreter does it
+            // one more than there are, or a hole: that is for the shared code
             let r = c.reg(k)
             let slow = c.other_way()
+            if c.at.base == 0 { let w = c.ways.len() - 1; c.ways[w].how = WAY_KEY }
             c.a.cmp(r, n)
             c.a.jcc(CC_AE, slow)
             let d = c.take()
@@ -1566,6 +1768,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
             c.a.shl_i(d, 4)
             c.a.add(d, p)
             slow = c.other_way()
+            if c.at.base == 0 { let w = c.ways.len() - 1; c.ways[w].how = WAY_KEY }
             c.a.cmp8_mi(mem(d, 0), c.tag(TY_EMPTY))
             c.a.jcc(CC_E, slow)
             c.store_slot(mem(d, 0), v)
@@ -1694,9 +1897,9 @@ priv fn Vm.jit_get_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: b
         place = c.known[at.to_u64()].count - 1
         sample = c.known[at.to_u64()].sample
     } else {
-        if shape <= DICT_SHAPE { return c.step() }
+        if shape <= DICT_SHAPE { return vm.jit_get_key(mut c, keep) }
         let .Some((h, idx)) = vm.locate_key(o, .Sym(s)) else { return c.step() }
-        if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return c.step() }
+        if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_symbol_getter(mut c, i, k, o, h, idx & ~IC_ACCESSOR, keep) }
         holder = h
         place = idx
         if idx != IC_ABSENT { sample = vm.objs[(if h == NONE { o } else { h }).to_u64()].props[idx.to_u64()].value }
@@ -1717,6 +1920,24 @@ priv fn Vm.jit_get_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: b
     c.pops(gone)
     c.push_mem(TY_SOME, p, (place * l.prop_size + l.p_value).to_i32(), sample)
     c.pc + 1
+}
+
+/// The same where that is property `at` of `holder`, a prototype of `o`, with a getter.
+priv fn Vm.jit_symbol_getter(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, holder: u32, at: u32, keep: bool) -> u32 {
+    if holder == NONE { return c.step() }
+    let f = vm.objs[holder.to_u64()].props[at.to_u64()].value
+    let .Obj(g) = f else { return c.step() }
+    if !(vm.objs[g.to_u64()].kind is .Closure { .. }) || !vm.jit_pin(holder, at) || !c.need(i, TY_OBJ) { return c.step() }
+    let s = c.symbol(k)
+    c.need_symbol(k, s)
+    let d = c.object_at(i)
+    c.need_shape(i, d, vm.shape_of(o))
+    c.need_epoch()
+    let fun = vm.jit_may_enter(mut c, g, NO_REG)
+    if fun == NONE && c.at.base != 0 { return c.step() }
+    c.pop()
+    c.push_k(f)
+    vm.jit_get_by(mut c, i, fun, g, keep)
 }
 
 /// `o[s] = v` for a symbol that `o` has, or gets now if its shape is known well.
@@ -1743,7 +1964,8 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 {
     } else {
         if o == NONE { return c.unknown() }
         shape = vm.shape_of(o)
-        if shape <= DICT_SHAPE || !(vm.locate_key(o, .Sym(s)) is .Some((h, idx)) && h == NONE && idx & IC_ACCESSOR == 0) { return c.step() }
+        if shape <= DICT_SHAPE { return vm.jit_set_key(mut c) }
+        if !(vm.locate_key(o, .Sym(s)) is .Some((h, idx)) && h == NONE && idx & IC_ACCESSOR == 0) { return c.step() }
         place = vm.find_prop(o, .Sym(s))
         if place == NONE || vm.objs[o.to_u64()].props[place.to_u64()].flags & F_STORE != F_WRITABLE { return c.step() }
     }
@@ -1786,7 +2008,9 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     if shape <= DICT_SHAPE || at == NONE { return c.step() }
     let q = vm.objs[f.to_u64()].props[at.to_u64()]
     if q.flags & F_ACCESSOR != 0 || !(q.value is .Obj(_)) { return c.step() }
-    if !c.need(k, TY_OBJ) || !c.need(i, if t == TY_INT { TY_NUM } else { t }) { return c.step() }
+    // values of more than one type, which are looked at each time
+    let mixed = t == TY_OBJ && c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
+    if !c.need(k, TY_OBJ) || (!mixed && !c.need(i, if t == TY_INT { TY_NUM } else { t })) { return c.step() }
     let l = c.l
     let d = c.object_at(k)
     c.need_shape(k, d, shape)
@@ -1806,11 +2030,16 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
         c.push_k(.Bool(false))
         return c.pc + 1
     }
-    let r = c.reg(i)
+    let r = if mixed { RAX } else { c.reg(i) }
     let e = c.take()
     let slow = c.other_way()
     let next = c.a.label()
     let no = c.a.label()
+    if mixed {
+        c.compare_tag(i, l.obj.to_u8())
+        c.a.jcc(CC_NE, no)
+        if c.slots[i].at == AT_BOX { c.a.fhigh(0, c.slots[i].reg); c.a.fbits(RAX, 0); c.a.mov32(RAX, RAX) } else { let m = c.place(i); c.a.load32(RAX, m.plus(8)) }
+    }
     let done = c.a.label()
     c.a.load64(RCX, mem(d, l.o_props.to_i32()))
     c.a.cmp8_mi(mem(RCX, from), l.obj.to_u8())
@@ -1836,6 +2065,54 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     c.pc + 1
 }
 
+/// Where `super.x` begins to look: the prototype of the object that the running method was defined on.
+priv fn Vm.jit_super_base(mut vm: Vm, mut c: Jc) -> u32 {
+    let fi = vm.frames.len() - 1
+    if c.at.base != 0 { return c.step() }
+    let .Obj(h) = vm.frame_home(fi) else { return c.step() }
+    let l = c.l
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.load32(RAX, mem(R12, l.f_func.to_i32() + 8))
+    c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
+    c.a.load32(RAX, mem_x(R13, RAX, 0, l.closure_home.to_i32()))
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.imul_i(d, RAX, l.obj_size.to_i32())
+    c.a.add(d, R13)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.push_mem(TY_SOME, d, l.o_proto.to_i32(), vm.objs[h.to_u64()].proto)
+    let t = c.top()
+    c.box_up(t)
+    c.pc + 1
+}
+
+/// [this base key] -> [value]: the interpreter does it unless the table of properties has it as data.
+priv fn Vm.jit_super_get(mut vm: Vm, mut c: Jc) -> u32 {
+    let k = c.top()
+    let i = k - 1
+    if c.slots[k].at != AT_CONST || (c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ) { return c.step() }
+    let .Str(a) = c.slots[k].k else { return c.step() }
+    if !vm.strs[a.to_u64()].atom || !(vm.key_of_atom(a) is .Atom(_)) { return c.step() }
+    let o = c.object(i)
+    let p = c.take()
+    let slow = c.other_way()
+    c.fills()
+    c.any_object(i, slow)
+    c.a.imm(RCX, a.to_i64())
+    c.a.call_to(c.get_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(p, RAX)
+    let sample = if o == NONE { Value.Empty } else { vm.jit_sample(o, .Atom(a)) }
+    c.pops(3)
+    c.push_mem(TY_SOME, p, 0, sample)
+    let t = c.top()
+    c.box_up(t)
+    c.pc + 1
+}
+
 /// `typeof` of an object.
 priv fn Vm.jit_type_of_object(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
@@ -1845,6 +2122,7 @@ priv fn Vm.jit_type_of_object(mut vm: Vm, mut c: Jc) -> u32 {
     let (tag, name) = match vm.objs[o.to_u64()].kind {
         .Closure { .. } => (l.k_closure, A_FUNCTION), .Native { .. } => (l.k_native, A_FUNCTION),
         .Ordinary => (l.k_ordinary, A_OBJECT), .Array { .. } => (l.k_array, A_OBJECT), .TypedArray { .. } => (l.k_typed, A_OBJECT),
+        .ArrayBuffer { .. } => (l.k_buffer, A_OBJECT), .MapData { .. } => (l.k_map, A_OBJECT),
         _ => return c.step(),
     }
     if c.noted(JR_SHAPE) >= 4 || !c.need(i, TY_OBJ) { return c.step() }
@@ -1916,7 +2194,7 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
             if r != NONE || c.failed { return r }
             r = vm.jit_stand_in(mut c, base, argc.to_u64(), f, id)
             if r != NONE || c.failed { return r }
-            return c.step()
+            return if list != 0 { vm.jit_apply_any(mut c, base, list - 2, id) } else { c.step() }
         }
         if vm.objs[f.to_u64()].kind is .Bound { .. } {
             let r = vm.jit_call_bound(mut c, base, argc.to_u64(), f)
@@ -2139,6 +2417,100 @@ pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: 
     vm.jit_go_on(mut c, fun, f, n)
 }
 
+/// As `jit_apply` for functions and arrays of any length that come and go: asks what they are each time, and copies the elements one by one.
+priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -> u32 {
+    if c.at.base != 0 || c.extra > 0 || c.noted(JR_TYPE) >= 5 || c.guess(from) != TY_OBJ || c.guess(from + 2) != TY_OBJ { return c.step() }
+    if (id != NONE && !(c.guess(base) == TY_OBJ && c.need_native(base, id))) || !c.need(from, TY_OBJ) || !c.need(from + 2, TY_OBJ) { return c.step() }
+    let l = c.l
+    // all registers first: the way out has to know what goes home for them
+    let f = c.object_at(from)
+    let d = c.object_at(from + 2)
+    let n = c.take()
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(f, l.o_kind.to_i32()), l.k_closure.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
+    c.a.cmp_i(n, SPREAD_MOST.to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    // no holes: they are looked up on the prototype
+    let look = c.a.label()
+    let whole = c.a.label()
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32()))
+    c.a.shl_i(n, 4)
+    c.a.bind(look)
+    c.a.test(n, n)
+    c.a.jcc(CC_E, whole)
+    c.a.sub_i(n, 16)
+    c.a.cmp8_mi(mem_x(RAX, n, 0, 0), l.empty.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.jmp(look)
+    c.a.bind(whole)
+    c.pins = 0
+    c.flush(c.pc)
+    // rax: the elements, rcx: how many, rbx: how many bytes are still to be copied, rdx: where to
+    c.a.load32(RAX, c.home(from + 2).plus(8))
+    c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
+    c.a.add(RAX, R13)
+    c.a.load64(RCX, mem(RAX, l.o_elems.to_i32() + 8))
+    c.a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    if from != base {
+        c.move_down(base, from)
+        c.move_down(base + 1, from + 1)
+    }
+    c.a.lea(RDX, c.home(base + 2))
+    c.a.mov(RBX, RCX)
+    c.a.shl_i(RBX, 4)
+    let copy = c.a.label()
+    let copied = c.a.label()
+    c.a.bind(copy)
+    c.a.test(RBX, RBX)
+    c.a.jcc(CC_E, copied)
+    c.a.sub_i(RBX, 16)
+    c.a.load128(0, mem_x(RAX, RBX, 0, 0))
+    c.a.store128(mem_x(RDX, RBX, 0, 0), 0)
+    c.a.jmp(copy)
+    c.a.bind(copied)
+    c.pops(c.slots.len() - base)
+    c.op = .Call(MANY_ARGS)
+    let exit = c.new_exit(JX_STEP, 0)
+    let k = c.exits.len() - 1
+    let on = c.a.label()
+    c.a.store32_i(mem(R12, l.f_pc.to_i32()), (c.pc + 1).to_i32())
+    c.a.mov(RBX, RCX)
+    c.a.shl_i(RBX, 32)
+    c.a.imm(RAX, exit.to_i64() | ((base + 1).to_i64() << 32))
+    c.a.add(RBX, RAX)
+    c.a.lea(RDX, c.home(base))
+    c.a.call_to(c.call)
+    c.a.bind(on)
+    c.resumes[k].0 = on
+    c.exits[k].depth = base.to_u32()
+    c.push(Slot { ty: TY_SOME })
+    c.pc + 1
+}
+
+/// GetProp and GetPropKeep after the shared code found no value: calls the getter that it noted, or leaves the instruction to the interpreter.
+pub fn Jc.call_getter(mut c: Jc) -> u32 {
+    let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. }
+    let slow = c.other_way()
+    c.fills()
+    c.a.cmp64_mi(mem(R15, WORDS_GETTER * 8), 0)
+    c.a.jcc(CC_E, slow)
+    let i = c.top()
+    let base = if keep { i + 1 } else { i }
+    c.flush(c.pc)
+    c.move_down(base + 1, i)
+    c.a.load64(RCX, mem(R15, WORDS_GETTER * 8))
+    c.a.load128(0, mem(RCX, 0))
+    c.a.store128(c.home(base), 0)
+    while c.slots.len() < base + 2 { c.push(Slot { ty: TY_SOME }) }
+    c.call_moved(base, 0)
+}
+
 /// Function.prototype.apply with the arguments that the running function got, as many as now.
 priv fn Vm.jit_pass_on(mut vm: Vm, mut c: Jc) -> u32 {
     let base = c.slots.len() - 3
@@ -2214,6 +2586,90 @@ pub fn Jc.need_native(mut c: Jc, base: u64, id: u32) -> bool {
     true
 }
 
+/// Boolean(value). NONE, with nothing done but checks, if it is to be called.
+priv fn Jc.to_boolean(mut c: Jc, base: u64, id: u32) -> u32 {
+    if c.guess(base + 2) == TY_UNKNOWN || !c.need_native(base, id) { return NONE }
+    let d = c.take()
+    let k = c.truth_of(base + 2)
+    match k.kind {
+        CK_ALWAYS | CK_NEVER => { c.pops(3); c.push_k(.Bool(k.kind == CK_ALWAYS)); return c.pc + 1 },
+        CK_FLAGS => c.a.setcc(k.cc, d),
+        CK_SAME => { c.a.setcc(CC_E, d); c.a.setcc(CC_NP, RAX); c.a.and32(d, RAX) },
+        CK_STEP | CK_COLD => return NONE,
+        _ => { c.a.setcc(CC_NE, d); c.a.setcc(CC_P, RAX); c.a.or32(d, RAX) },
+    }
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
+}
+
+/// Number.isFinite, isInteger, isNaN and isSafeInteger, likewise.
+priv fn Jc.what_number(mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 2
+    let t = c.guess(i)
+    if t <= TY_SOME || t == TY_UNKNOWN || t == TY_EMPTY { return NONE }
+    if !c.need_native(base, id) || !c.need(i, if t == TY_INT { TY_NUM } else { t }) { return NONE }
+    let what = id - N_NUMBER
+    if !is_num(t) || c.slots[i].ty == TY_INT {
+        // (such an integer has at most INT_BITS bits)
+        let is = is_num(t) && what != 3
+        c.pops(3)
+        c.push_k(.Bool(is))
+        return c.pc + 1
+    }
+    let s = c.xmm(i)
+    let d = c.take()
+    if what == 3 { c.a.fcmp(s, s); c.a.setcc(CC_P, d) } else {
+        // what is left without the integer part, or without itself, is 0 unless it was infinite or none at all
+        c.a.fmov(0, s)
+        if what == 1 { c.a.fsub(0, s) } else { c.a.fround(1, s, 3); c.a.fsub(0, 1) }
+        c.a.fzero(1)
+        c.a.fcmp(0, 1)
+        c.a.setcc(CC_E, d)
+        c.a.setcc(CC_NP, RAX)
+        c.a.and32(d, RAX)
+        if what == 4 {
+            c.a.imm(RAX, 0x7FFFFFFFFFFFFFFF)
+            c.a.from_bits(0, RAX)
+            c.a.fand(0, s)
+            c.a.imm(RAX, std.f64.to_bits(9007199254740991.0).cast_signed())
+            c.a.from_bits(1, RAX)
+            c.a.fcmp(0, 1)
+            c.a.setcc(CC_BE, RAX)
+            c.a.and32(d, RAX)
+        }
+    }
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
+}
+
+/// The getters of %TypedArray%.prototype for its tag and its length in bytes, by way of Function.prototype.call, as checks for bytes that nothing can deceive do it.
+priv fn Vm.jit_ask_typed(mut vm: Vm, mut c: Jc, base: u64) -> u32 {
+    let getter = vm.builtin_id(.Obj(c.object(base + 1)))
+    if getter != N_TYPED + 21 && getter != N_TYPED + 24 { return NONE }
+    let i = base + 2
+    let o = c.object(i)
+    let Kind.TypedArray { kind, .. } = vm.objs[o.to_u64()].kind else { return NONE }
+    if getter == N_TYPED + 21 && (!vm.jit_can_view(o) || ta_elem_size(kind) != 1) { return NONE }
+    if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, getter) || !c.need(i, TY_OBJ) { return NONE }
+    if getter == N_TYPED + 24 {
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_typed.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.cmp8_mi(mem(d, c.l.typed_kind.to_i32()), kind)
+        c.a.jcc(CC_NE, out)
+        c.pops(3)
+        c.push_k(.Str(vm.intern_str(ta_name(kind))))
+        return c.pc + 1
+    }
+    let (_, n) = vm.jit_bytes(mut c, i, o)
+    let d = c.take()
+    c.a.mov(d, n)
+    c.done_int(3, d, INT_BITS)
+}
+
 /// Native functions that machine code does itself. NONE, with nothing done but checks, for others.
 priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u32) -> u32 {
     let _ = f
@@ -2245,10 +2701,22 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return c.done_int(all, d, 21)
     }
     if id == N_STRING + 20 || id == N_STRING + 21 { return c.part_of_text(base, argc, id) }
+    if (id == N_STRING + 23 || id == N_STRING + 24) && argc == 0 { return c.text_case(base, id, id == N_STRING + 23) }
+    if id >= N_STRING + 15 && id < N_STRING + 20 && id != N_STRING + 16 && argc == 1 { return c.seek_text(base, id) }
+    if id >= N_STRING + 25 && id < N_STRING + 28 && argc == 0 { return c.trim_text(base, id) }
+    if id == N_STRING && argc == 1 { return c.as_text(base, id) }
+    if id == N_BOOLEAN && argc == 1 { return c.to_boolean(base, id) }
+    if id > N_NUMBER && id < N_NUMBER + 5 && argc == 1 { return c.what_number(base, id) }
+    if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && c.object(x) != NONE {
+        let r = vm.jit_ask_typed(mut c, base)
+        if r != NONE { return r }
+    }
     if id == N_ARRAY + 10 && argc == 1 { return vm.jit_push(mut c, base, id) }
     if id == N_ARRAY + 11 && argc == 0 { return vm.jit_take_last(mut c, base, id) }
     if id == N_ARRAY + 31 && argc == 0 { return vm.jit_take_first(mut c, base, id) }
     if (id == N_OBJECT + 28 || id == N_OBJECT + 29) && argc == 1 { return vm.jit_keys(mut c, base, id) }
+    if (id == N_OBJECT + 20 || id == N_REFLECT + 6) && argc == 1 { return vm.jit_proto_of(mut c, base, id) }
+    if id == N_BUFFER + 1 && argc == 1 { return vm.jit_is_view(mut c, base, id) }
     if id == N_ARRAY + 1 && argc == 1 { return vm.jit_is_array(mut c, base, id) }
     if id == N_OBJECT + 1 && argc == 1 { return vm.jit_has_own(mut c, base, NONE, base + 1) }
     if id == N_OBJECT + 41 && argc == 2 { return vm.jit_has_own(mut c, base, NONE, base + 2) }
@@ -2395,7 +2863,7 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     if c.at.base != 0 { return c.return_here() }
     if (c.f.catches && c.l.packed == 0) || c.f.is_generator { return c.step() }
     let v = c.top()
-    if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_up(v) }
+    if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_halves(v) }
     let l = c.l
     // the interpreter, for the first frame of a loop of its own and for `new`
     let label = c.a.label()
