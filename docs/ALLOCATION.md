@@ -1,58 +1,53 @@
-# Cheaper objects: a proposal
+# Cheap objects
 
-Not built. This says what an allocation costs today, which designs would change that, what a prototype measured, and what each would risk.
+What an object costs, what was done about it, and what comes next.
 
-## Today
+## Where the time goes
 
-`{ x, y }` takes 23 ns, in Node 2 ns. Machine code already makes the object without leaving, so this is what the layout asks for:
+Machine code makes objects without leaving, so what counts is memory. An object is a slot in one table, `vm.objs`, and found by its number. Making one takes a number
+from a list and writes to lines of cache that the collector emptied long before, so they come from slow memory. A dead object costs as much again: the sweep visits
+each slot and puts its number back into the list. There are no generations: each collection marks all that lives, and `gc_threshold` grows with the heap to keep that in proportion.
 
-- An object is a slot of 144 bytes in `vm.objs`, found by its number, and its properties are a second block of memory: 32 bytes for each, with key, flags, setter
-  and value, though the shape knows all but the value.
-- Making one takes a number and a block from free lists and writes 4 to 6 lines of cache. The collector has emptied those lines long before, so most of them come from
-  slow memory: that wait is most of the 23 ns.
-- A dead object costs as much again as a visit by the sweep, which looks at each slot and puts number and block back into their lists.
-- There are no generations. Each collection marks all that lives; `gc_threshold` grows with the heap to keep that in proportion.
+So an object has to touch few lines when it is made, and best none when it dies.
 
-## What was measured
+## Built: values in the object
 
-A model in C that does the same reads and writes as each design: objects with two properties, one of 50 kept, 20,000 alive, collections included. That the model of today's layout
-takes as long as bode does suggests that the others are about right, too. These are upper bounds for programs: allocation, that of strings
-included, is about a third of the time that an HTTP server spends outside the kernel, and hardly any of that of numeric code.
+Until this, a slot took 144 bytes, and an object's properties were a second block of memory, with 32 bytes for each: key, flags, setter and value, though the shape knows all but the
+value. Now a slot takes 128 bytes, two lines, and has room for three values.
 
-| Design | ns for `{ x, y }` |
-|---|---|
-| Today | 23 |
-| A. Values in the object, keys and flags only in the shape | 11 |
-| B. A, and a nursery for new objects, which keep their numbers | 3 |
-| C. A nursery whose objects are known by their address | 1.2 |
+- **Values.** The first three (`NEAR`) are in the slot, the others in a block of values only (`Obj.elems`), 16 bytes each. Three, not four, because number of properties, prototype, shape and flags
+  are in the same line, so that reading a property of a small object touches one line.
+- **Keys and flags** are in tables that the shapes own (`KeyTable`). Shapes along one line of added properties share a table. So every object with a property has a shape, dictionaries one of their own.
+- **Accessors** with a setter are a pair in an object of kind `Accessor`; one with a getter only is just that.
+- **Variables of scopes** lie like the values of properties. A scope with up to three has no second block.
+- **Short arrays** made by machine code, up to three elements or empty, have their elements in the slot as well. `elems` then points into the slot, so the rest of the engine need not know. They
+  move out when the array grows beyond that or gets a named property (`elems_out`), and the pointers are corrected when the table moves (`room_for_objs`).
+- **Kinds that use `elems` for something else** and have more than three named properties keep the others in an object of kind `Values`. They are rare: an array with many named properties, for example.
+- **The table** begins at a line of cache. A large one grows by `realloc`, which gives its pages other addresses and copies nothing.
 
-## A. Values in the object
+All stores into objects go through some ten functions in `object.blood`. Machine code has its own in `jit_alloc.blood`, and `Vm.jit_value_of`, `Jc.value_in` in `jit_ops.blood`.
 
-The slot shrinks to 128 bytes: 64 for the header, the rest for the first four values of 16 bytes. More go into a block of values only. Accessors and unusual flags are the
-business of the shape. Objects in dictionary mode keep a table of today's `Prop`s.
+### What it brought
 
-- Gain: about half of the time and of the memory of small objects. Property access stays as it is (machine code has the offset from the shape either way), but the sample of a constant
-  that the JIT keeps moves.
-- Work: `props` is used in some 230 places, which need functions in its place (`prop_value(o, i)`, `prop_flags(o, i)`). All of the JIT's code for properties, `add_fields`, `json_plain`, `structuredClone`,
-  snapshots and `v8_*` know the layout. This can go in by steps, as the functions can first stand in front of today's layout.
-- Risk: moderate. Each mistake shows in the suites, as it gives wrong values, not rare crashes. Programs with many shapes pay more, since a dictionary object has a second block.
+NUMBERS
 
-## B. A nursery, with numbers
+## Other designs, by a model
 
-New objects are laid down one after the other in 1 MB, and `vm.objs` becomes a table of addresses. When the nursery is full, what the roots and the remembered set reach is copied out,
-and only the entry in the table changes: all of the Blood code, which knows objects by number, goes on without knowing. Numbers of the dead are given back by walking over
-those handed out since the last time.
+A program in C (`tools/heap-model` on the branch `trial/heap`) made the same reads and writes as each design, and a counter in the engine told what programs do. In short:
 
-- Gain: most of the time of allocation, and short-lived objects cost the collector nothing. Large heaps no longer stop for a full mark after each 200,000 objects.
-- Work: A first. Then every store of an object into an older one needs a barrier that notes it, in some 1,150 places where Blood code uses `vm.objs[…]`, and in machine code. Each use of an object goes through the table, which
-  is one more load than today's multiplication.
-- Risk: high. A forgotten barrier is a use after free that shows once in a million collections, in a program of somebody else. It could only go in with a mode that checks all
-  references after each minor collection, run over both suites. Addresses in machine code (`CA_ADDR`) hold until the next collection, as now, but that comes more often.
+- **Objects by address, as V8 has them: no.** A number in a table that does not move is as good as an address, and Blood has no way to store into an object behind a pointer.
+- **Generations: no.** Of what a server makes 2 to 4 % survive a nursery, but half of what the TypeScript compiler makes. There every such design is slower than marks beside the objects, and
+  each needs a write barrier, which is a use after free wherever one is forgotten.
+- **Marks in a table beside the objects, and new objects in the gaps between them: yes.** By the model 8 to 12 ns for an object instead of 14 to 21, at any rate of survival, and pauses of a third.
+- Allocation is about 14 % of the time of a server. What else makes these slow has to be looked for outside the heap.
 
-## C. Objects by address
+## Next
 
-What V8 does. All of Blood's code would have to find objects through handles instead of numbers: that is another engine. Not recommended; B gets most of it.
+| Step | What changes | Risk |
+|---|---|---|
+| 1. Marks beside | A table of bits by number in place of `Obj.mark`, which is only used through `is_marked` and `set_marked` | low |
+| 2. Owners | A second table of bits: slots whose death means work (a block, buffer, map, generator, `watched`). The sweep visits only those that are dead | a missing bit is a leak, or a number used again while a cache knows it |
+| 3. Gaps | New objects go through the gaps between marks, and the list of free numbers goes. The dead look alive until their slot is taken, so loops over all objects ask the marks | run the suites with `BODE_GC=always,2000`, and with dead slots overwritten |
+| 4. Strings | The same for `vm.strs`, whose sweep visits each string, too | as 3 |
 
-## Recommendation
-
-A, by steps, and B only if servers and compilers still spend much of their time in allocation afterwards. Strings gain from neither: their units would need a nursery of their own.
+Steps 2 and 3 only pay since most small objects own nothing any more.
