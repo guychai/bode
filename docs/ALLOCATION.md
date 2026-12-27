@@ -16,8 +16,9 @@ Not built. This says what an allocation costs today, which designs would change 
 ## What was measured
 
 A model in C that does the same reads and writes as each design: objects with two properties, one of 50 kept, 20,000 alive, collections included. That the model of today's layout
-takes as long as bode does suggests that the others are about right, too. These are upper bounds for programs: allocation, that of strings
-included, is about a third of the time that an HTTP server spends outside the kernel, and hardly any of that of numeric code.
+takes as long as bode does suggests that the others are about right, too. These are upper bounds for programs: making, marking and sweeping
+objects is about 18 % of the time that an Express server spends outside the kernel (14 % of all its time), a third together with strings and what `malloc` and
+`free` do for native functions ([SERVERS.md](SERVERS.md)), and hardly any of that of numeric code.
 
 | Design | ns for `{ x, y }` |
 |---|---|
