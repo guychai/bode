@@ -1,0 +1,240 @@
+/// The head of an HTTP/1 message that is all there and has nothing unusual in it, read in one go.
+///
+/// `Vm.http_head` does what the machine of node_http.blood would do up to the end of the headers, for the messages that nearly all are: the
+/// whole head in the input, one space where one is due, CRLF, no folded or empty values. When it meets anything else it gives up with
+/// the registers as they were, and the machine starts over: it alone knows about errors, lenience and messages that come in pieces.
+namespace bode
+
+// Registers beyond those of the machine.
+/// What follows when the callback for the headers wants the body: PLAN_*, and PLAN_KEEP if the connection stays open afterwards.
+const W_PLAN: u64 = 30
+/// Headers that the server asks for: SEEN_*.
+const W_SEEN: u64 = 31
+/// When the message began, in nanoseconds: low word, then high word.
+const W_CLOCK: u64 = 32
+const HEAD_WORDS: u64 = 34
+
+const PLAN_MACHINE: u32 = 0
+/// The message ends here.
+const PLAN_DONE: u32 = 1
+/// Its body goes from W_FROM to W_UNTIL, and is all in the input.
+const PLAN_BODY: u32 = 2
+const PLAN_KEEP: u32 = 4
+const SEEN_HOST: u32 = 1
+const SEEN_EXPECT: u32 = 2
+
+/// Fields that Node takes at once; more come in groups.
+const HEAD_FIELDS: u64 = 31
+/// Texts up to this length are looked for among those of earlier messages.
+const KEEP_MOST: u64 = 128
+const KEEP_MASK: u32 = 511
+
+priv fn head_word(b: Vec<u8>, at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+priv fn put_head_word(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = ((v >> 8) & 255).to_u8()
+    b[at + 2] = ((v >> 16) & 255).to_u8()
+    b[at + 3] = (v >> 24).to_u8()
+}
+
+/// Whether the bytes from `at` to `end` are `word`, which is in lower case.
+priv fn is_word(d: Vec<u8>, at: u64, end: u64, word: [u8]) -> bool {
+    if end - at != word.len() { return false }
+    for i in 0..word.len() { if lower(d[at + i]) != word[i] { return false } }
+    true
+}
+priv fn starts(d: Vec<u8>, at: u64, end: u64, word: [u8]) -> bool {
+    if at + word.len() > end { return false }
+    for i in 0..word.len() { if d[at + i] != word[i] { return false } }
+    true
+}
+
+pub struct Head {
+    pos: u64 = 0
+    method: u32 = 0
+    minor: u32 = 0
+    status: u32 = 0
+    flags: u32 = 0
+    left: u64 = 0
+    seen: u32 = 0
+    count: u64 = 0
+    /// Bytes of all texts together.
+    size: u64 = 0
+    /// The URL or the reason, then name and value of each field: where they start and end.
+    spans: [u32; 128] = [0; 128]
+}
+
+/// Reads a head from `from` on; false if it is not a plain one.
+priv fn read_head(d: Vec<u8>, from: u64, n: u64, request: bool, mut h: Head) -> bool {
+    let p = from
+    if request {
+        if starts(d, p, n, "GET ") { h.method = 1; p += 4 }
+        else if starts(d, p, n, "POST ") { h.method = 3; p += 5 }
+        else if starts(d, p, n, "HEAD ") { h.method = 2; p += 5 }
+        else if starts(d, p, n, "PUT ") { h.method = 4; p += 4 }
+        else if starts(d, p, n, "DELETE ") { h.method = 0; p += 7 }
+        else if starts(d, p, n, "OPTIONS ") { h.method = 6; p += 8 }
+        else if starts(d, p, n, "PATCH ") { h.method = 28; p += 6 }
+        else { return false }
+        if p >= n || d[p] != 47 { return false }
+        h.spans[0] = p.to_u32()
+        while p < n && (is_url(d[p]) || d[p] == 63) { p += 1 }
+        h.spans[1] = p.to_u32()
+        if !starts(d, p, n, " HTTP/1.") || p + 11 > n { return false }
+        p += 8
+    } else {
+        if !starts(d, p, n, "HTTP/1.") || p + 14 > n { return false }
+        p += 7
+    }
+    if d[p] != 48 && d[p] != 49 { return false }
+    h.minor = (d[p] - 48).to_u32()
+    p += 1
+    if !request {
+        if d[p] != 32 || !is_digit(d[p + 1]) || !is_digit(d[p + 2]) || !is_digit(d[p + 3]) || d[p + 4] != 32 { return false }
+        h.status = (d[p + 1] - 48).to_u32() * 100 + (d[p + 2] - 48).to_u32() * 10 + (d[p + 3] - 48).to_u32()
+        if h.status < 200 { return false }
+        p += 5
+        h.spans[0] = p.to_u32()
+        while p < n && d[p] >= 32 && d[p] < 127 { p += 1 }
+        h.spans[1] = p.to_u32()
+        if h.spans[1] == h.spans[0] { return false }
+    }
+    h.size = (h.spans[1] - h.spans[0]).to_u64()
+    loop {
+        // at the end of a line
+        if p + 3 >= n || d[p] != 13 || d[p + 1] != 10 { return false }
+        p += 2
+        if d[p] == 13 {
+            if d[p + 1] != 10 { return false }
+            h.pos = p + 2
+            return true
+        }
+        if h.count == HEAD_FIELDS { return false }
+        let name = p
+        while p < n && is_token(d[p]) { p += 1 }
+        let end = p
+        if p >= n || d[p] != 58 || end == name { return false }
+        p += 1
+        while p < n && is_ws(d[p]) { p += 1 }
+        let value = p
+        while p < n && is_value(d[p]) { p += 1 }
+        if p == value || is_ws(d[p - 1]) { return false }
+        let at = 2 + h.count * 4
+        h.spans[at] = name.to_u32()
+        h.spans[at + 1] = end.to_u32()
+        h.spans[at + 2] = value.to_u32()
+        h.spans[at + 3] = p.to_u32()
+        h.count += 1
+        h.size += end - name + p - value
+        match end - name {
+            4 => if is_word(d, name, end, "host") { h.seen |= SEEN_HOST },
+            6 => if is_word(d, name, end, "expect") { h.seen |= SEEN_EXPECT },
+            7 => if is_word(d, name, end, "upgrade") { return false },
+            10 | 16 => if is_word(d, name, end, "connection") || is_word(d, name, end, "proxy-connection") {
+                if is_word(d, value, p, "keep-alive") { h.flags |= F_KEEP_ALIVE } else if is_word(d, value, p, "close") { h.flags |= F_CLOSE } else { return false }
+            },
+            14 => if is_word(d, name, end, "content-length") {
+                if h.flags & (F_LENGTH | F_TRANSFER) != 0 || p - value > 15 { return false }
+                for i in value..p {
+                    if !is_digit(d[i]) { return false }
+                    h.left = h.left * 10 + (d[i] - 48).to_u64()
+                }
+                h.flags |= F_LENGTH
+            },
+            17 => if is_word(d, name, end, "transfer-encoding") {
+                if h.flags & (F_LENGTH | F_TRANSFER) != 0 || !is_word(d, value, p, "chunked") { return false }
+                h.flags |= F_TRANSFER | F_CHUNKED
+            },
+            _ => {},
+        }
+    }
+}
+
+/// The text of some bytes: a string of an earlier message if it is still in `kept`, an array whose length is KEEP_MASK + 1.
+priv fn Vm.kept_text(mut vm: Vm, kept: u32, slot: u64, from: u64, until: u64) -> Value {
+    let n = until - from
+    if n == 0 { return .Str(A_EMPTY) }
+    let place: u64 = 0
+    if n <= KEEP_MOST {
+        let h: u32 = n.to_u32()
+        let same = false
+        {
+            let d = vm.bufs.data[slot].view_of()
+            for i in from..until { h = (h ^ d[i].to_u32()).wrapping_mul(16777619) }
+            h = h ^ (h >> 15)
+            place = (h & KEEP_MASK).to_u64()
+            if vm.dense_get(kept, place) is .Str(s) {
+                let old = vm.chars(s)
+                if old.len() == n {
+                    same = true
+                    for i in 0..n { if old[i] != d[from + i].to_u16() { same = false; break } }
+                }
+            }
+        }
+        if same { return vm.dense_get(kept, place) }
+    }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    {
+        let d = vm.bufs.data[slot].view_of()
+        for i in from..until { units.push(d[i].to_u16()) }
+    }
+    let v = vm.new_str(move units)
+    if n <= KEEP_MOST { vm.dense_set(kept, place, v) }
+    v
+}
+
+/// 104: httpHead(registers, input, text, kept, most) reads the head of a message, if it is a plain one that begins at W_POS: an array of the names and
+/// values of its fields, with the URL or the reason in `text[0]` and the registers as the machine leaves them for EV_HEADERS. Undefined if not.
+pub fn Vm.http_head(mut vm: Vm, base: u64, argc: u64) -> Value {
+    let .Some((rs, ro, rl)) = vm.view_span(vm.arg(base, argc, 0)) else { return .Undef }
+    let .Some((ds, off, len)) = vm.view_span(vm.arg(base, argc, 1)) else { return .Undef }
+    let .Obj(text) = vm.arg(base, argc, 2) else { return .Undef }
+    let .Obj(kept) = vm.arg(base, argc, 3) else { return .Undef }
+    let most = vm.int_arg(base, argc, 4).to_u64()
+    if rl < HEAD_WORDS * 4 { return .Undef }
+    let reg = rs.to_u64()
+    let state = head_word(vm.bufs.data[reg], ro + W_STATE * 4)
+    let kind = head_word(vm.bufs.data[reg], ro + W_TYPE * 4)
+    let request = kind == TYPE_REQUEST
+    if state == S_CLEANUP {
+        // what is left of the message before
+        let f = head_word(vm.bufs.data[reg], ro + W_FLAGS * 4)
+        let status = head_word(vm.bufs.data[reg], ro + W_STATUS * 4)
+        if head_word(vm.bufs.data[reg], ro + W_MAJOR * 4) == 0 || !stays_open(request, status, head_word(vm.bufs.data[reg], ro + W_MINOR * 4), f) { return .Undef }
+    } else if state != S_START { return .Undef }
+    let from = off + head_word(vm.bufs.data[reg], ro + W_POS * 4).to_u64()
+    let limit = head_word(vm.bufs.data[reg], ro + W_MAX * 4).to_u64()
+    let before = head_word(vm.bufs.data[reg], ro + W_NREAD * 4).to_u64()
+    let h = Head {}
+    if !read_head(vm.bufs.data[ds.to_u64()], from, off + len, request, mut h) { return .Undef }
+    if before + h.size >= limit || (request && most > 0 && h.count * 2 > most) { return .Undef }
+    let plan = PLAN_MACHINE
+    let left = h.left
+    let pos = h.pos - off
+    if h.status == 204 || h.status == 304 { plan = PLAN_DONE }
+    else if h.flags & F_CHUNKED != 0 {}
+    else if h.left > 0 { if pos + h.left <= len { plan = PLAN_BODY } }
+    else if request || h.flags & F_LENGTH != 0 { plan = PLAN_DONE }
+    if stays_open(request, h.status, h.minor, h.flags) { plan |= PLAN_KEEP }
+    let now = std.perf.now_ns()
+    {
+        let words = [(W_STATE, S_HEADERS_DONE), (W_POS, pos.to_u32()), (W_FLAGS, h.flags), (W_METHOD, h.method), (W_MAJOR, 1), (W_MINOR, h.minor), (W_STATUS, h.status), (W_UPGRADE, 0), (W_HEADER, 0),
+            (W_LEFT, (left & 0xFFFFFFFF).to_u32()), (W_LEFT + 1, (left >> 32).to_u32()), (W_FINISH, 2), (W_SPAN, 0), (W_FROM, pos.to_u32()), (W_UNTIL, (pos + left).to_u32()), (W_PLAN, plan), (W_SEEN, h.seen),
+            (W_CLOCK, (now & 0xFFFFFFFF).to_u32()), (W_CLOCK + 1, (now >> 32).to_u32())]
+        for (w, v) in words { put_head_word(mut vm.bufs.data[reg], ro + w * 4, v) }
+    }
+    let first = vm.kept_text(kept, ds.to_u64(), h.spans[0].to_u64(), h.spans[1].to_u64())
+    vm.dense_set(text, 0, first)
+    let out: Vec<Value> = Vec.with_capacity(h.count * 2)
+    for i in 0..h.count * 2 { out.push(vm.kept_text(kept, ds.to_u64(), h.spans[2 + i * 2].to_u64(), h.spans[3 + i * 2].to_u64())) }
+    .Obj(vm.new_array(move out))
+}
+
+/// `http_keep_alive` for a message of HTTP/1.
+priv fn stays_open(request: bool, status: u32, minor: u32, f: u32) -> bool {
+    if minor > 0 { if f & F_CLOSE != 0 { return false } } else if f & F_KEEP_ALIVE == 0 { return false }
+    if request || status / 100 == 1 || status == 204 || status == 304 || f & F_SKIP_BODY != 0 { return true }
+    f & (F_CHUNKED | F_LENGTH) != 0 && !(f & F_TRANSFER != 0 && f & F_CHUNKED == 0)
+}
