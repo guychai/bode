@@ -2214,6 +2214,90 @@ pub fn Jc.need_native(mut c: Jc, base: u64, id: u32) -> bool {
     true
 }
 
+/// Boolean(value). NONE, with nothing done but checks, if it is to be called.
+priv fn Jc.to_boolean(mut c: Jc, base: u64, id: u32) -> u32 {
+    if c.guess(base + 2) == TY_UNKNOWN || !c.need_native(base, id) { return NONE }
+    let d = c.take()
+    let k = c.truth_of(base + 2)
+    match k.kind {
+        CK_ALWAYS | CK_NEVER => { c.pops(3); c.push_k(.Bool(k.kind == CK_ALWAYS)); return c.pc + 1 },
+        CK_FLAGS => c.a.setcc(k.cc, d),
+        CK_SAME => { c.a.setcc(CC_E, d); c.a.setcc(CC_NP, RAX); c.a.and32(d, RAX) },
+        CK_STEP | CK_COLD => return NONE,
+        _ => { c.a.setcc(CC_NE, d); c.a.setcc(CC_P, RAX); c.a.or32(d, RAX) },
+    }
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
+}
+
+/// Number.isFinite, isInteger, isNaN and isSafeInteger, likewise.
+priv fn Jc.what_number(mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 2
+    let t = c.guess(i)
+    if t <= TY_SOME || t == TY_UNKNOWN || t == TY_EMPTY { return NONE }
+    if !c.need_native(base, id) || !c.need(i, if t == TY_INT { TY_NUM } else { t }) { return NONE }
+    let what = id - N_NUMBER
+    if !is_num(t) || c.slots[i].ty == TY_INT {
+        // (such an integer has at most INT_BITS bits)
+        let is = is_num(t) && what != 3
+        c.pops(3)
+        c.push_k(.Bool(is))
+        return c.pc + 1
+    }
+    let s = c.xmm(i)
+    let d = c.take()
+    if what == 3 { c.a.fcmp(s, s); c.a.setcc(CC_P, d) } else {
+        // what is left without the integer part, or without itself, is 0 unless it was infinite or none at all
+        c.a.fmov(0, s)
+        if what == 1 { c.a.fsub(0, s) } else { c.a.fround(1, s, 3); c.a.fsub(0, 1) }
+        c.a.fzero(1)
+        c.a.fcmp(0, 1)
+        c.a.setcc(CC_E, d)
+        c.a.setcc(CC_NP, RAX)
+        c.a.and32(d, RAX)
+        if what == 4 {
+            c.a.imm(RAX, 0x7FFFFFFFFFFFFFFF)
+            c.a.from_bits(0, RAX)
+            c.a.fand(0, s)
+            c.a.imm(RAX, std.f64.to_bits(9007199254740991.0).cast_signed())
+            c.a.from_bits(1, RAX)
+            c.a.fcmp(0, 1)
+            c.a.setcc(CC_BE, RAX)
+            c.a.and32(d, RAX)
+        }
+    }
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
+}
+
+/// The getters of %TypedArray%.prototype for its tag and its length in bytes, by way of Function.prototype.call, as checks for bytes that nothing can deceive do it.
+priv fn Vm.jit_ask_typed(mut vm: Vm, mut c: Jc, base: u64) -> u32 {
+    let getter = vm.builtin_id(.Obj(c.object(base + 1)))
+    if getter != N_TYPED + 21 && getter != N_TYPED + 24 { return NONE }
+    let i = base + 2
+    let o = c.object(i)
+    let Kind.TypedArray { kind, .. } = vm.objs[o.to_u64()].kind else { return NONE }
+    if getter == N_TYPED + 21 && (!vm.jit_can_view(o) || ta_elem_size(kind) != 1) { return NONE }
+    if !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, getter) || !c.need(i, TY_OBJ) { return NONE }
+    if getter == N_TYPED + 24 {
+        let d = c.object_at(i)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_typed.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.cmp8_mi(mem(d, c.l.typed_kind.to_i32()), kind)
+        c.a.jcc(CC_NE, out)
+        c.pops(3)
+        c.push_k(.Str(vm.intern_str(ta_name(kind))))
+        return c.pc + 1
+    }
+    let (_, n) = vm.jit_bytes(mut c, i, o)
+    let d = c.take()
+    c.a.mov(d, n)
+    c.done_int(3, d, INT_BITS)
+}
+
 /// Native functions that machine code does itself. NONE, with nothing done but checks, for others.
 priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u32) -> u32 {
     let _ = f
@@ -2245,6 +2329,13 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return c.done_int(all, d, 21)
     }
     if id == N_STRING + 20 || id == N_STRING + 21 { return c.part_of_text(base, argc, id) }
+    if (id == N_STRING + 23 || id == N_STRING + 24) && argc == 0 { return c.text_case(base, id, id == N_STRING + 23) }
+    if id == N_BOOLEAN && argc == 1 { return c.to_boolean(base, id) }
+    if id > N_NUMBER && id < N_NUMBER + 5 && argc == 1 { return c.what_number(base, id) }
+    if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && c.object(x) != NONE {
+        let r = vm.jit_ask_typed(mut c, base)
+        if r != NONE { return r }
+    }
     if id == N_ARRAY + 10 && argc == 1 { return vm.jit_push(mut c, base, id) }
     if id == N_ARRAY + 11 && argc == 0 { return vm.jit_take_last(mut c, base, id) }
     if id == N_ARRAY + 31 && argc == 0 { return vm.jit_take_first(mut c, base, id) }
