@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 110);
+    const pick = r.int(d > 2 ? 15 : 113);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -325,6 +325,11 @@ class Maker {
           () => `Object.prototype.toString.call(${v()})`, () => `ta.byteLength + ta[Symbol.toStringTag]`, () => `("i" + ${r.of(['j', 'j * 1000', '-j', 'x', 'j / 4', 'c'])}).length`, () => `\`\${${v()}}-\${j}\`.length`])();
         return `${pad}for (let j = 0; j < ${r.of([3, 30])}; j++) { try { log(${e()}); if (${e()}) c++; z = ${e()}; } catch (e) { log(e); } }\n`;
       }
+      case 110: case 111: case 112: { // symbols as keys, on objects of one shape and of many
+        const w = `HELD[${r.of(['c & 7', 'j & 7', 'j % 3', '0', '1', '6'])}]`, k = () => r.of(['KS[0]', 'KS[1]', 'KS[j & 3]', 'KS[2]', 'KS[3]', 'KS[4]', 'Symbol.iterator']), e = () => r.of([() => `z = ${w}[${k()}]`, () => `log(${w}[${k()}])`, () => `${w}[${k()}] = ${r.of(['j', 'x', 's', 'null'])}`, () => `if (${k()} in ${w}) c++`, () => `${w}[${k()}]++`, () => `log(Object.hasOwn(${w}, ${k()}))`, () => `log(typeof ${w}[KS[4]]?.(j))`,
+          () => `if (j === 3) delete ${w}[${k()}]`, () => `if (j === 5) HELD[${r.int(8)}] = held(${r.int(8)}, x)`, () => `if (j === 7) Object.defineProperty(HELD[1].constructor.prototype, KS[3], { get() { return ${r.of(['this[KS[0]]', 'x', '"new"'])}; }, configurable: true })`])();
+        return `${pad}for (let j = 0; j < ${r.of([3, 9, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e); } }\n`;
+      }
       case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
         const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
         const step = () => r.of([() => `note(await ${w()});`, () => `a += await ${w()};`, () => `if (j === ${r.int(4)}) ${r.of(['break', 'continue', 'throw j', 'return a', 'await null'])};`, () => `for await (const v of ${r.of(['[1, Promise.resolve(2)]', 'ticks(3)', 'gen(3)'])}) { note(v); ${r.of(['', 'if (v === 1) break;', 'await v;'])} }`, () => `try { await ${w()}; } finally { note(j); }`, () => `if (j === 1) gc();`, () => `a = small(a, await ${w()});`])();
@@ -429,6 +434,14 @@ const cell = new Cell();
 function* steps(n) { try { for (let i = 0; i < n; i++) { const got = yield i; if (got) log(got); } } finally { closed++; } return 9; }
 function* both(n) { yield* gen(n); const r = yield* steps(2); yield r; for (const v of NUMS) yield v; }
 function closes() { let i = 0; return { [Symbol.iterator]() { return this; }, next() { return { value: i++, done: i > 6 }; }, return(v) { closed++; log(closed & 1); return { value: v, done: true }; } }; }
+const KS = [Symbol("a"), Symbol("b"), Symbol.for("c"), Symbol("got"), Symbol("m")];
+class Holder { [KS[0]] = 1; [KS[1]] = "b"; constructor(n) { this.n = n; } get [KS[3]]() { return this[KS[0]] + 1; } set [KS[3]](v) { this[KS[0]] = v; } [KS[4]](j) { return j + this.n; } }
+class Holder2 extends Holder { late = 1; [KS[2]] = 2; get [KS[3]]() { return super[KS[3]] + 10; } }
+function held(i, n) {
+  if (i < 2) return new Holder(n); if (i < 4) return new Holder2(n); if (i === 4) return { [KS[1]]: n, __proto__: null }; if (i === 5) return Object.freeze({ [KS[0]]: 1, [KS[1]]: n });
+  if (i === 6) { const o = {}; for (let j = 0; j < 90; j++) o["n" + j] = j; o[KS[0]] = 6; o[KS[2]] = 7; delete o.n3; return o; } return [n, 1];
+}
+const HELD = Array.from({ length: 8 }, (_, i) => held(i, i));
 // What asynchronous code says, told when the program ends.
 const notes = []; let jobs = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;

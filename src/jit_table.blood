@@ -14,6 +14,8 @@ const PLACES: u64 = 4096
 const NAME_SET: u32 = 0x80000000
 /// Marks names that are numbers.
 const NAME_INDEX: u32 = 0x40000000
+/// Marks numbers of symbols.
+const NAME_SYMBOL: u32 = 0x20000000
 /// The object itself has it; for an assignment it is writable data as well.
 const PL_OWN: u32 = 0
 /// It is data of the prototype `holder`.
@@ -44,12 +46,15 @@ const WORDS_ARRAY: i32 = 81
 priv fn place_of(shape: u32, name: u32) -> u64 { ((shape.wrapping_mul(PLACE_MIX.cast_unsigned()) ^ name ^ (name >> 31) * PLACE_SETS).to_u64() & (PLACES - 1)) * 4 }
 const PLACE_SETS: u32 = 0x555
 
-priv fn place_key(name: u32) -> PropKey { if name & NAME_INDEX != 0 { .Idx(name & ~(NAME_INDEX | NAME_SET)) } else { .Atom(name & ~NAME_SET) } }
+priv fn place_key(name: u32) -> PropKey {
+    if name & NAME_INDEX != 0 { .Idx(name & ~(NAME_INDEX | NAME_SET)) } else if name & NAME_SYMBOL != 0 { .Sym(name & ~(NAME_SYMBOL | NAME_SET)) } else { .Atom(name & ~NAME_SET) }
+}
 
 /// The name in the table for a key as a program has it; NONE if it cannot be there.
 pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 {
     match k {
         .Str(s) => if vm.strs[s.to_u64()].atom && vm.key_of_atom(s) is .Atom(_) { s } else { NONE },
+        .Sym(s) => if s < NAME_SYMBOL { s | NAME_SYMBOL } else { NONE },
         .Num(n) => if n >= 0.0 && n < 536870912.0 && std.f64.trunc(n) == n { n.to_u32() | NAME_INDEX } else { NONE },
         _ => NONE,
     }
@@ -97,11 +102,11 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
     if vm.objs[oi].kind is .Array { .. } && vm.objs[oi].props.len() == 0 {
         if vm.objs[oi].proto is .Obj(p) { vm.jit.words[WORDS_ARRAY.to_u64()] = p.to_u64() | (shape.to_u64() << 32) }
     }
-    if shape <= DICT_SHAPE || (a & NAME_INDEX == 0 && !(vm.key_of_atom(a) is .Atom(_))) { return false }
+    if shape <= DICT_SHAPE || (a & (NAME_INDEX | NAME_SYMBOL) == 0 && !(vm.key_of_atom(a) is .Atom(_))) { return false }
     let l = vm.jit.layout
     let name = if sets { a | NAME_SET } else { a }
     let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else {
-        let .Some((h, idx)) = (if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else { vm.locate(o, a) }) else { return false }
+        let .Some((h, idx)) = (if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else { vm.locate_key(o, place_key(a)) }) else { return false }
         if sets {
             let own = h == NONE && idx != IC_ABSENT
             if own {
@@ -111,8 +116,8 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
                 if idx != IC_ABSENT && (idx & IC_ACCESSOR != 0 || vm.objs[h.to_u64()].props[idx.to_u64()].flags & F_WRITABLE == 0) { return false }
                 let n = vm.objs[oi].props.len()
                 let next = vm.next_shape(shape, place_key(a), F_DEFAULT)
-                // numbers are added by the interpreter: the shared code writes the names of others only
-                if n >= SHAPE_PROPS || next <= DICT_SHAPE || a & NAME_INDEX != 0 { return false }
+                // numbers and symbols are added by the interpreter: the shared code writes names only
+                if n >= SHAPE_PROPS || next <= DICT_SHAPE || a & (NAME_INDEX | NAME_SYMBOL) != 0 { return false }
                 (PL_ADD, n.to_u32(), n.to_u32(), next)
             }
         } else if idx == IC_ABSENT { (PL_NONE, 0, 0, 0) }
@@ -149,9 +154,12 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, sets: bool) {
     let l = vm.jit.layout
     let zero = a.label()
     let text = a.label()
+    let symbol = a.label()
     a.load8(RCX, mem(RDX, 0))
     a.cmp32_i(RCX, l.text.to_i32())
     a.jcc(CC_E, text)
+    a.cmp32_i(RCX, l.sym.to_i32())
+    a.jcc(CC_E, symbol)
     a.cmp32_i(RCX, l.num.to_i32())
     a.jcc(CC_NE, zero)
     a.to_int_m(RCX, mem(RDX, 8))
@@ -170,6 +178,10 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, sets: bool) {
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_NE, zero)
     a.or32_i(RCX, (NAME_INDEX | (if sets { NAME_SET } else { 0 })).cast_signed())
+    a.jmp_to(named)
+    a.bind(symbol)
+    a.load32(RCX, mem(RDX, 8))
+    a.or32_i(RCX, (NAME_SYMBOL | (if sets { NAME_SET } else { 0 })).cast_signed())
     a.jmp_to(named)
     a.bind(text)
     a.load32(RCX, mem(RDX, 8))
@@ -387,8 +399,16 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, sets: bool, miss: u32) {
     a.and32_i(RSI, 0x7FFFFFFF)
     a.imm(RBX, l.key_atom.to_i64())
     a.mov(RDI, RSI)
-    a.cmp32_i(RSI, NAME_INDEX.to_i32())
+    a.cmp32_i(RSI, NAME_SYMBOL.to_i32())
     a.jcc(CC_B, atom)
+    let number = a.label()
+    a.cmp32_i(RSI, NAME_INDEX.to_i32())
+    a.jcc(CC_AE, number)
+    a.and32_i(RSI, 0x1FFFFFFF)
+    a.imm(RBX, l.key_sym.to_i64())
+    a.lea(RDI, mem(RSI, 0x40000000))
+    a.jmp(atom)
+    a.bind(number)
     a.and32_i(RSI, 0x3FFFFFFF)
     a.imm(RBX, l.key_index.to_i64())
     a.imm(RDX, 0x9E3779B9)
@@ -505,7 +525,7 @@ pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
     c.a.mov(p, RAX)
     let sample = Value.Empty
     let o = c.object(i)
-    if o != NONE { if vm.objs[o.to_u64()].kind is .Array { len, .. } && a == A_LENGTH { sample = .Num(len.to_f64()) } else { sample = vm.jit_sample(o, a) } }
+    if o != NONE { if vm.objs[o.to_u64()].kind is .Array { len, .. } && a == A_LENGTH { sample = .Num(len.to_f64()) } else { sample = vm.jit_sample(o, .Atom(a)) } }
     if !keep { c.pop() }
     c.push_mem(TY_SOME, p, 0, sample)
     // where the length of an array is told is used again
@@ -513,12 +533,12 @@ pub fn Vm.jit_get_any(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
     c.pc + 1
 }
 
-/// What property `a` of object `o` is now, as far as it can be told without running anything.
-priv fn Vm.jit_sample(vm: Vm, o: u32, a: u32) -> Value {
+/// What property `key` of object `o` is now, as far as it can be told without running anything.
+priv fn Vm.jit_sample(vm: Vm, o: u32, key: PropKey) -> Value {
     let cur = o
     for _ in 0..50 {
-        if !vm.plain_key(cur, a) { return .Empty }
-        let at = vm.find_prop(cur, .Atom(a))
+        if !(match key { .Atom(a) => vm.plain_key(cur, a), _ => true }) { return .Empty }
+        let at = vm.find_prop(cur, key)
         if at != NONE {
             let p = vm.objs[cur.to_u64()].props[at.to_u64()]
             return if p.flags & F_ACCESSOR != 0 { Value.Empty } else { p.value }
@@ -582,7 +602,7 @@ pub fn Vm.jit_get_key(mut vm: Vm, mut c: Jc, keep: bool) -> u32 {
     let key = if c.slots[k].at == AT_CONST { c.slots[k].k } else { c.slots[k].hint }
     if o != NONE {
         let oi = o.to_u64()
-        if key is .Str(s) { sample = vm.jit_sample(o, s) }
+        if key is .Str(s) { sample = vm.jit_sample(o, .Atom(s)) } else if key is .Sym(s) { sample = vm.jit_sample(o, .Sym(s)) }
         else if vm.objs[oi].kind is .Array { .. } && vm.objs[oi].elems.len() > 0 {
             let n = vm.objs[oi].elems.len()
             let at = n / 2
