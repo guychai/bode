@@ -1,0 +1,244 @@
+/// One computation of node:crypto: its arguments, apart from the engine, and how it is done, here or on a thread of the pool.
+/// The functions and their arguments are described in node_crypto.blood.
+namespace bode
+
+pub struct CryptoCall {
+    k: u32
+    /// The arguments that are numbers.
+    n: Vec<i64>
+    /// Copies of those that hold bytes, from the second argument on; they are wiped afterwards.
+    b: Vec<Vec<u8>> = []
+    mont: MontKit = MontKit {}
+    aes: AesKit = AesKit {}
+    /// `Curve.base`, if it was worth its time, and one more than its place in `vm.node.bases`.
+    base: Vec<u64> = []
+    table: u64 = 0
+}
+
+/// The multiples of the base point are kept for so many curves.
+priv const BASES_KEPT: u64 = 4
+
+/// Machine code is written here if it was not yet: a thread only runs it.
+pub fn Vm.crypto_args(mut vm: Vm, k: u32, base: u64, argc: u64) -> CryptoCall needs { Io } {
+    let c = CryptoCall { k, n: [] }
+    for i in 0..13 { c.n.push(vm.int_arg(base, argc, i)) }
+    for i in 1..12 { c.b.push(vm.bytes_arg(vm.arg(base, argc, i))) }
+    if k >= 245 && k <= 248 { c.mont = vm.mont_kit() }
+    // a table of multiples of the base point pays when that is multiplied again and again
+    if k == 247 && (c.n[0] == 1 || c.n[0] == 3) { c.table = vm.base_table(c) }
+    c
+}
+
+/// The table for the curve of a call; zero for the first few calls, and for large curves.
+priv fn Vm.base_table(mut vm: Vm, c: CryptoCall) -> u64 needs { Io } {
+    if c.b[0].len() > 48 { return 0 }
+    for i in 0..vm.node.bases.len() {
+        if vm.node.bases[i].g != c.b[3] { continue }
+        if vm.node.bases[i].uses < 4 {
+            vm.node.bases[i].uses += 1
+            if vm.node.bases[i].uses < 4 { return 0 }
+            let .Some(x) = Curve.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return 0 }
+            let curve = x
+            curve.make_base()
+            vm.node.bases[i].words = std.mem.replace(mut curve.base, [])
+        }
+        return i + 1
+    }
+    if vm.node.bases.len() >= BASES_KEPT { let _ = try vm.node.bases.remove(0) }
+    vm.node.bases.push(BaseTable { g: c.b[3].clone(), uses: 1 })
+    0
+}
+
+/// The arguments for a thread, which gets a copy of the table.
+pub fn Vm.crypto_job(mut vm: Vm, k: u32, base: u64, argc: u64) -> CryptoCall needs { Io } {
+    let c = vm.crypto_args(k, base, argc)
+    if c.table != 0 { c.base = vm.node.bases[c.table - 1].words.clone() }
+    c
+}
+
+pub fn Vm.crypto_now(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    let c = vm.crypto_args(k, base, argc)
+    if c.table != 0 { std.mem.swap(mut c.base, mut vm.node.bases[c.table - 1].words) }
+    let got = c.run()
+    if c.table != 0 { std.mem.swap(mut c.base, mut vm.node.bases[c.table - 1].words) }
+    vm.got_value(move got, .Undef, 0, false)
+}
+
+/// Copies of keys do not stay behind in freed memory
+pub fn wipe_all(mut v: Vec<Vec<u8>>) { for i in 0..v.len() { wipe(mut v[i]) } }
+
+/// What an empty result means: it failed.
+priv fn bytes_or(move out: Vec<u8>, error: i64) -> Got { if out.len() == 0 { .Num(error) } else { .Bytes(move out) } }
+
+pub fn CryptoCall.run(mut c: CryptoCall) -> Got needs { Native, Libc } {
+    let got: Got = match c.k {
+        240 => {
+            let b: Vec<u8> = Vec.filled(c.n[0].to_u64(), 0u8)
+            let r = sys_random(mut b)
+            // the number of bytes tells how many to copy
+            if r == 0 { .Filled(c.n[0], move b) } else { .Num(r) }
+        },
+        242 => c.hash(),
+        243 => c.derive(),
+        245 => c.bn(),
+        246 => c.rsa(),
+        247 => if c.n[0] >= 16 { c.ec2(c.n[0] - 16) } else { c.ec() },
+        248 => c.ed(),
+        _ => .Bytes(pq_run(c.n[0].to_u64(), c.n[1].to_u64(), c.b[1], c.b[2], c.b[3], c.b[4])),
+    }
+    wipe_all(mut c.b)
+    got
+}
+
+priv fn CryptoCall.hash(mut c: CryptoCall) -> Got {
+    let wide = c.n[1] != 0
+    let id = (c.n[1] & 255).to_u8()
+    match c.n[0] {
+        5 => { let d = Digest.new(id); d.update(c.b[1].view_of()); .Bytes(d.finish(c.n[3].to_u64())) },
+        7 => .Bytes(hmac_of(id, c.b[1].view_of(), c.b[2].view_of())),
+        10 => .Bytes(turbo_shake(wide, (c.n[2] & 255).to_u8(), c.b[2].view_of(), c.n[4].to_u64())),
+        _ => .Bytes(kangaroo(wide, c.b[1].view_of(), c.b[2].view_of(), c.n[4].to_u64())),
+    }
+}
+
+priv fn CryptoCall.derive(mut c: CryptoCall) -> Got {
+    let id = (c.n[1] & 255).to_u8()
+    match c.n[0] {
+        0 => .Bytes(pbkdf2(id, c.b[1].view_of(), c.b[2].view_of(), c.n[4].to_u64(), c.n[5].to_u64())),
+        1 => .Bytes(hkdf(id, c.b[1].view_of(), c.b[2].view_of(), c.b[3].view_of(), c.n[5].to_u64())),
+        2 => {
+            // the caller has checked memory use against `maxmem`
+            let p = try std.crypto.ScryptParams.new(c.n[3].to_u8(), c.n[4].to_u32(), c.n[5].to_u32(), std.u64.MAX)
+            let .Ok(params) = p else { return .Num(-1) }
+            let r = try std.crypto.scrypt(c.b[0], c.b[1], params, c.n[6].to_u64())
+            match move r { .Ok(v) => .Bytes(v), .Err(_) => .Num(-1) }
+        },
+        _ => {
+            let variant: std.crypto.Argon2Variant = if id == 0 { .Argon2d } else if id == 1 { .Argon2i } else { .Argon2id }
+            let params = std.crypto.Argon2Params { variant, parallelism: c.n[6].to_u32(), mem_kib: c.n[7].to_u32(), iterations: c.n[8].to_u32() }
+            let r = try std.crypto.argon2(c.b[1], c.b[2], c.b[3], c.b[4], params, c.n[9].to_u64())
+            match move r { .Ok(v) => .Bytes(v), .Err(_) => .Num(-1) }
+        },
+    }
+}
+
+/// 0: base^exponent mod n. 1: is it prime (number, rounds). 2: a prime (bits, safe, add, rem). 3: a random number below a bound.
+priv fn CryptoCall.bn(mut c: CryptoCall) -> Got needs { Native, Libc } {
+    match c.n[0] {
+        0 => .Bytes(any_pow(c.b[0], c.b[1], c.b[2], c.mont)),
+        1 => .Truth(is_prime(limbs_of(c.b[0], vt_words(c.b[0])), c.n[2].to_u64(), c.mont)),
+        2 => {
+            let bits = c.n[1].to_u64()
+            if bits < 2 { return .Num(-1) }
+            let p = gen_prime(bits, c.n[2] != 0, c.b[2].len() == 0, limbs_of(c.b[2], vt_words(c.b[2])), limbs_of(c.b[3], vt_words(c.b[3])), c.mont)
+            if p.len() == 0 { return .Num(-1) }
+            .Bytes(bytes_of(p, (bits + 7) / 8))
+        },
+        _ => .Bytes(random_private(c.b[0])),
+    }
+}
+
+/// Errors of RSA are a number below zero: the caller knows from its arguments what can have gone wrong
+priv fn CryptoCall.rsa(mut c: CryptoCall) -> Got needs { Native, Libc } {
+    let (n1, n2) = (c.n[1], c.n[2])
+    let h1 = (n1 & 255).to_u8()
+    let h2 = (n2 & 255).to_u8()
+    let u3 = std.num.max(c.n[3], 0).to_u64()
+    let out: Vec<u8> = []
+    match c.n[0] {
+        0 => { out = rsa_public(c.b[0], c.b[1], c.b[2], c.mont) },
+        1 => {
+            let key = RsaKey { n: c.b[0].clone(), e: c.b[1].clone(), d: c.b[2].clone(), p: c.b[3].clone(), q: c.b[4].clone(), dp: c.b[5].clone(), dq: c.b[6].clone(), qi: c.b[7].clone() }
+            out = rsa_private(key, c.b[8], c.mont)
+        },
+        2 => { if n1 >= 16 && n2 > 0 && n2 < 0x100000000 { out = rsa_generate(n1.to_u64(), n2.to_u64(), c.mont) } },
+        3 => { out = pkcs1_pad(n1.to_u64(), c.b[1]) },
+        // the empty message is a message
+        4 => return .Bytes(pkcs1_unpad(c.b[0], c.b[1], c.b[2])),
+        5 => { out = oaep_pad(h1, h2, u3, c.b[3], c.b[4]) },
+        6 => { let r = oaep_unpad(h1, h2, c.b[2], c.b[3]); let .Some(m) = move r else { return .Num(-1) }; return .Bytes(m) },
+        7 => { if u3 > 8 { out = pss_encode(h1, h2, u3, c.b[3], c.n[5].to_u64()) } },
+        8 => return .Truth(u3 > 8 && pss_verify(h1, h2, u3, c.b[3], c.b[4], c.n[6])),
+        9 => { out = dsa_sign(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) },
+        10 => return .Truth(dsa_verify(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.b[5], c.b[6], c.mont)),
+        _ => { if n1 >= 2 && n2 >= 2 { out = dsa_params(n1.to_u64(), n2.to_u64(), c.mont) } },
+    }
+    bytes_or(move out, -1)
+}
+
+/// The operation, then p, a, b, g and n of the curve, then what the operation takes. 0: a private key, 1: the public key of one,
+/// 2: ECDH (private, public), 3 and 4: ECDSA (private, hash) and (public, hash, r, s), 5: a point from x and a bit, 6: whether
+/// x and y are on the curve, 7: whether a number can be a private key, 8 and 9: as 3 and 4, for SM2.
+/// From 16 on the same for a curve over a binary field, whose p has the bits of the polynomial, but 24: the bit of a point.
+priv fn CryptoCall.ec(mut c: CryptoCall) -> Got needs { Native, Libc } {
+    let .Some(x) = Curve.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return .Num(-2) }
+    let e = x
+    std.mem.swap(mut c.base, mut e.base)
+    let out: Vec<u8> = match c.n[0] {
+        0 => e.generate(),
+        1 => { let r = e.public(c.b[5]); std.mem.swap(mut c.base, mut e.base); r },
+        2 => e.shared(c.b[5], c.b[6]),
+        3 => { let r = e.sign(c.b[5], c.b[6]); std.mem.swap(mut c.base, mut e.base); r },
+        4 => return .Truth(e.verify(c.b[5], c.b[6], c.b[7], c.b[8])),
+        5 => e.decompress(c.b[5], c.n[7] != 0),
+        6 => return .Truth(e.point(c.b[5]) is .Some(_)),
+        8 => e.sm2_sign(c.b[5], c.b[6]),
+        9 => return .Truth(e.sm2_verify(c.b[5], c.b[6], c.b[7], c.b[8])),
+        _ => return .Truth(e.scalar(c.b[5]) is .Some(_)),
+    }
+    bytes_or(move out, -1)
+}
+priv fn CryptoCall.ec2(mut c: CryptoCall, op: i64) -> Got needs { Native, Libc } {
+    let .Some(e) = Curve2.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return .Num(-2) }
+    let out: Vec<u8> = match op {
+        0 => e.generate(),
+        1 => e.public(c.b[5]),
+        2 => e.shared(c.b[5], c.b[6]),
+        3 => e.sign(c.b[5], c.b[6]),
+        4 => return .Truth(e.verify(c.b[5], c.b[6], c.b[7], c.b[8])),
+        5 => e.decompress(c.b[5], c.n[7] != 0),
+        6 => return .Truth(e.point(c.b[5]) is .Some(_)),
+        8 => return .Truth(e.odd(c.b[5])),
+        _ => return .Truth(e.scalar(c.b[5]) is .Some(_)),
+    }
+    bytes_or(move out, -1)
+}
+
+/// 0, 1: X25519 and X448 of a private and a public key, both empty the public one for the base point. 2, 3: public keys of
+/// Ed25519 and Ed448. 4, 5: signatures (seed, message, context). 6, 7: checks (public key, message, context, signature).
+priv fn CryptoCall.ed(mut c: CryptoCall) -> Got needs { Native } {
+    let out: Vec<u8> = []
+    match c.n[0] {
+        0 => { if c.b[0].len() == 32 { if c.b[1].len() == 32 { let r = std.crypto.x25519(arr32(c.b[0]), arr32(c.b[1])); out = r[0..32].to_vec() } else if c.b[1].len() == 0 { let r = std.crypto.x25519_public(arr32(c.b[0])); out = r[0..32].to_vec() } } },
+        1 => { if c.b[1].len() == 0 { c.b[1].push(5); c.b[1].resize_u8(56, 0) }; out = x448(c.b[0], c.b[1], c.mont) },
+        2 => { if c.b[0].len() == 32 { let r = std.crypto.ed25519_public_slice(c.b[0]); out = r[0..32].to_vec() } },
+        3 => { out = ed_public(true, c.b[0], c.mont) },
+        4 => { if c.b[2].len() > 0 { out = ed_sign(false, c.b[0], c.b[2], c.b[1], c.mont) } else if c.b[0].len() == 32 { let r = std.crypto.ed25519_sign_slice(c.b[0], c.b[1]); out = r[0..64].to_vec() } },
+        5 => { out = ed_sign(true, c.b[0], c.b[2], c.b[1], c.mont) },
+        6 => {
+            if c.b[2].len() > 0 { return .Truth(ed_verify(false, c.b[0], c.b[2], c.b[1], c.b[3], c.mont)) }
+            if c.b[0].len() != 32 || c.b[3].len() != 64 { return .Truth(false) }
+            // std also refuses keys with a part of small order, which RFC 8032 lets pass; its word is final only when it is yes
+            return .Truth(std.crypto.ed25519_verify_bytes(arr32(c.b[0]), c.b[1], c.b[3]) == .Valid || ed_verify(false, c.b[0], c.b[2], c.b[1], c.b[3], c.mont))
+        },
+        _ => return .Truth(ed_verify(true, c.b[0], c.b[2], c.b[1], c.b[3], c.mont)),
+    }
+    bytes_or(move out, -1)
+}
+priv fn arr32(b: [u8]) -> [u8; 32] { let r: [u8; 32] = [0; 32]; for i in 0..std.num.min(b.len, 32) { r[i] = b[i] }; r }
+
+/// Gives more data to a hash, a MAC or a cipher; a cipher answers with output, or with the negated number of an error.
+pub fn crypt_feed(move state: CryptState, data: [u8]) -> (CryptState, Got) needs { Native } {
+    match move state {
+        .Hash(x) => { let d = x; d.update(data); (.Hash(d), .Nothing) },
+        .Hmac(x) => { let d = x; d.update(data); (.Hmac(d), .Nothing) },
+        .Mac(x) => { let m = x; m[0].update(data); (.Mac(m), .Nothing) },
+        .Cipher(x) => {
+            let c = x
+            let out: Vec<u8> = []
+            let r = c[0].update(data, mut out)
+            (.Cipher(c), if r != 0 { .Num(-(r.to_i64())) } else { .Bytes(move out) })
+        },
+        .Free => (.Free, .Num(-1)),
+    }
+}
