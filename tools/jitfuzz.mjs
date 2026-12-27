@@ -126,7 +126,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 99);
+    const pick = r.int(d > 2 ? 15 : 100);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -297,6 +297,12 @@ class Maker {
       case 98: { // classes without a constructor of their own hand on the arguments; many objects, so that one of them needs a collection
         const own = r.of(['', '', 'tag = 7;', '#n = 1; n() { return this.#n; }']), args = r.of(['j', 'j, null', '...[j, y]', 'j, { a: j }, s', '']);
         return `${pad}try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
+      }
+      case 99: { // questions about a value that is a small number at first and anything later
+        const ask = ['Array.isArray(v)', "typeof v === 'number'", 'Number.isInteger(v)', 'Number.isNaN(v)', 'Object.is(v, -0)', "typeof v === 'bigint'", 'v instanceof Base', 'v == null', 'v === 7', 'isNaN(v)', 'v?.p'];
+        const chain = Array.from({ length: 1 + r.int(4) }, () => `${r.chance(0.3) ? '!' : ''}${r.of(ask).replace(/^(?=.* )/, '(').replace(/^\(.*$/, '$&)')} ? ${r.of(['1', "'no'", 'v', '[v]'])} : `).join('');
+        const list = [r.of(SMALL), ...Array.from({ length: 2 + r.int(5) }, () => (r.chance(0.6) ? r.of(NUMBERS) : r.of(['x', 'y', 'o', 'arr', 's', 'null', 'undefined', 'true', '9n', 'inst', '"t"'])))];
+        return `${pad}try { const ask = (v) => ${chain}${r.of(['v', 'v', 'String(v)', '[v]', 'v + 1'])}, seen = []; for (let j = 0; j < ${r.of([1, 30])}; j++) for (const e of [${list.join(', ')}].map((v) => ({ v }))) seen.push(${r.of(['ask(e.v)', 'ask(e.v)', '[ask(e.v), e.v]'])}); log(seen.slice(0, 7), seen.slice(-7)); } catch (e) { log(e.name, x); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
