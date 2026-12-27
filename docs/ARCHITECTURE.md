@@ -1214,7 +1214,8 @@ properties looked through. Symbols and numbers are names there too. A key that w
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
 
 **Taking back the last property** (`undo_shape`): `Shapes.before` remembers from which shape one was made, so an object whose last property is deleted has its earlier
-shape again. Without that each `delete` would make a dictionary or a new line of shapes.
+shape again. Without that each `delete` would make a dictionary or a new line of shapes. The same goes, in objects of up to
+`PROPS_FEW` properties, for one in the middle: the object then takes the shape of what is left, in its order.
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
