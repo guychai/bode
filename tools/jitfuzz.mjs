@@ -471,7 +471,7 @@ class ObjectMaker {
       case 8: return `Object.assign(${r.of(['() => i', 'function named(x) {}', 'class { static k2 = i; }'])}, { k1: i, k5: 2 })`;
       case 9: return `new (class extends Holder { k1 = i; k2 = 3; k3 = "f"; })(i)`;
       case 10: return `{ ...${r.of(['p', 'q', 'o'])}, k3: i }`;
-      case 11: return `JSON.parse(JSON.stringify([{ ${list} }, { ${list} }]))[1]`;
+      case 11: return `JSON.parse(JSON.stringify([flat({ ${list} }), flat({ ${list} })]))[1]`;
       default: return `${r.of(['new Map()', 'new Date(0)', '/x/g', 'new Error("e")', 'Object("ab")', 'Promise.resolve(1)', '(function () { return arguments; })(1, i)', 'small.bind(null, i)', 'new Uint8Array(3)', 'new Proxy({ k1: 1 }, {})'])}`;
     }
   }
@@ -491,8 +491,8 @@ class ObjectMaker {
       case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
       case 22: return `{ const { ${this.name()}: u, ...rest } = ${o}; told.push(text(u, 2), text(rest, 1)); }`;
       case 23: return `os[i % os.length] = ${this.made()};`;
-      case 24: return `for (let j = 0; j < ${r.of([5, 30, 70, 140])}; j++) ${o}["n" + j] = j;`;
-      case 25: return `os.push(${r.of([`{ ...${o} }`, `Object.assign({}, ${o})`, `Object.create(${o})`, `JSON.parse(JSON.stringify(shown(${o})))`])}); if (os.length > 12) os.shift();`;
+      case 24: return `if (i % 8 === ${r.int(8)}) for (let j = 0; j < ${r.of([5, 30, 70, 140])}; j++) ${o}["n" + j] = j;`;
+      case 25: return `os.push(${r.of([`{ ...${o} }`, `Object.assign({}, ${o})`, `Object.create(${o})`, `JSON.parse(JSON.stringify(flat(${o})))`])}); if (os.length > 12) os.shift();`;
       case 26: return `${r.of(['p', 'q'])} = ${this.made()};`;
       default: return `Object.assign(${o}, ${this.object()});`;
     }
@@ -504,7 +504,7 @@ class ObjectMaker {
   const told = []; let i = 0, i0 = 0, t = 0, p = ${this.made()}, q = { k1: 1 }, o = p;
   const os = [${this.made()}, ${this.made()}, ${this.made()}, p, q];
   const quick = (o, p, i) => { ${few}; return t; };
-  for (i = 0; i < ${r.of([20, 60, 150])}; i++) {
+  for (i = 0; i < ${r.of([20, 50, 100])}; i++) {
     o = os[i % os.length];
 ${acts(4 + r.int(9))}    if (i % 3 === 0) o = ${this.made()};
     try { told.push(text(quick(o, p, i), 1)); } catch (e) { told.push(e.name); }
@@ -634,6 +634,8 @@ function whole(o) {
   for (const k of Reflect.ownKeys(o)) { if (k === "stack") continue; const d = Reflect.getOwnPropertyDescriptor(o, k); t += String(k) + (d.writable ? "w" : "") + (d.enumerable ? "e" : "") + (d.configurable ? "c" : "") + (d.get ? "G" : "") + (d.set ? "S" : "") + ":" + ("value" in d ? text(shown(d.value), 1) : "") + ","; }
   return t + "}" + (up === null ? "null" : up === Object.prototype ? "" : Reflect.ownKeys(up).length);
 }
+/** Its properties, without the objects among the values: in JSON, objects that share others would grow without end. */
+function flat(o) { const to = {}; for (const k of Object.keys(o)) { const v = o[k]; to[k] = Object(v) === v ? [k] : typeof v === "bigint" ? 0 : v; } return to; }
 /** What may be told of a value without running code of it that never ends. */
 function shown(v) { return v instanceof Error ? v.name : typeof v === "function" ? "function" : v; }
 function log(v) { if (logs++ < 400) out.push(text(v, 0)); }
