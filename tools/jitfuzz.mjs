@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 113);
+    const pick = r.int(d > 2 ? 15 : 119);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -330,6 +330,21 @@ class Maker {
           () => `if (j === 3) delete ${w}[${k()}]`, () => `if (j === 5) HELD[${r.int(8)}] = held(${r.int(8)}, x)`, () => `if (j === 7) Object.defineProperty(HELD[1].constructor.prototype, KS[3], { get() { return ${r.of(['this[KS[0]]', 'x', '"new"'])}; }, configurable: true })`])();
         return `${pad}for (let j = 0; j < ${r.of([3, 9, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e); } }\n`;
       }
+      case 113: case 114: { // calls with lists of any length, of functions that take turns
+        const f = () => r.of(['small', 'tail', 'count', '[small, tail, count, bound, Math.max, String][j % 6]', 'box.nothing', '(j & 1 ? tail : small)']), l = () => r.of(['LISTS[j % 9]', 'LISTS[j % 5]', 'LISTS[7]', 'NUMS', '[j, x]', 'null', 'gen(j & 3)', '"ab"']), t = r.of(['null', 'j', 'box', 'undefined', '"t"']);
+        const e = () => r.of([() => `${f()}.apply(${t}, ${l()})`, () => `${f()}(...${l()})`, () => `Reflect.apply(${f()}, ${t}, ${l()})`, () => `${f()}(j, ...${l()}, ...${l()})`, () => `box.last(...${l()})`, () => `new Tail(...${l()}).n`])();
+        return `${pad}for (let j = 0; j < ${r.of([6, 40])}; j++) { try { ${r.of(['log', 'z ='])}(${e()}); ${r.chance(0.3) ? `LISTS[${r.int(9)}][${r.int(4)}] = ${r.of(['j', 'x', 's'])};` : ''} log(${e()}); } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 115: case 116: { // entries that go while others come, and are gone over
+        const m = r.of(['new Map([[1, 2], ["a", 3]])', 'new Set([1, "a", null])']), isMap = m[4] === 'M', key = () => r.of(['j', 'j % 5', '"k" + (j & 7)', 'o', 'null', 'KS[j & 3]', '-0', 'NaN', '1', 'j - 9', '(j & 7) * 0.5', '10n']), put = () => (isMap ? `m.set(${key()}, j)` : `m.add(${key()})`);
+        const e = () => r.of([() => `log(m.delete(${key()}))`, () => `if (m.delete(${key()})) c++`, () => put(), () => `${put()}; m.delete(${key()})`, () => `log(m.has(${key()}))`, () => `if (j === 20) m.clear()`, () => `log(m.size)`, () => `if (j % 9 === 4) for (const v of m.keys()) { m.delete(v); ${put()}; if (c++ % 3 === 0) break; }`])();
+        return `${pad}{ const m = ${m}; for (let j = 0; j < ${r.of([12, 70])}; j++) { ${e()}; ${e()}; ${e()}; } log([...m.keys()]); }\n`;
+      }
+      case 117: case 118: { // getters of objects of many shapes
+        const w = () => r.of(['SEEN[j % 9]', 'SEEN[j % 9]', 'SEEN[j & 3]', 'SEEN[c % 9]']), p = () => r.of(['got', 'got', 'own', 'none', 'length']), e = () => r.of([() => `log(${w()}.${p()})`, () => `if (${w()}.${p()}) c++`, () => `z = small(${w()}.${p()}, ${w()}.${p()})`, () => `log(${w()}.got?.(j))`, () => `${w()}.got = j`, () => `const { got, own } = ${w()}; log(got)`, () => `${w()}.own += 1`, () => `log({ a: ${w()}.got, b: ${w()}.own })`,
+          () => `if (j === 11) Object.defineProperty(Object.getPrototypeOf(SEEN[${r.int(4)}]), 'got', { get: ${r.of(['() => j', 'undefined', 'function () { return this.own; }', 'small', 'bound'])}, configurable: true })`, () => `if (j === 13) SEEN[${r.int(9)}] = seen(${r.int(9)})`])();
+        return `${pad}for (let j = 0; j < ${r.of([20, 60])}; j++) { try { ${e()}; } catch (e) { log(e); } try { ${e()}; } catch (e) { log(e); } }\n`;
+      }
       case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
         const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
         const step = () => r.of([() => `note(await ${w()});`, () => `a += await ${w()};`, () => `if (j === ${r.int(4)}) ${r.of(['break', 'continue', 'throw j', 'return a', 'await null'])};`, () => `for await (const v of ${r.of(['[1, Promise.resolve(2)]', 'ticks(3)', 'gen(3)'])}) { note(v); ${r.of(['', 'if (v === 1) break;', 'await v;'])} }`, () => `try { await ${w()}; } finally { note(j); }`, () => `if (j === 1) gc();`, () => `a = small(a, await ${w()});`])();
@@ -442,6 +457,15 @@ function held(i, n) {
   if (i === 6) { const o = {}; for (let j = 0; j < 90; j++) o["n" + j] = j; o[KS[0]] = 6; o[KS[2]] = 7; delete o.n3; return o; } return [n, 1];
 }
 const HELD = Array.from({ length: 8 }, (_, i) => held(i, i));
+const LISTS = [[], [1], [1, 2], ["a", 2, 3], [1, , 3], [1, 2, 3, 4, 5], Array.from({ length: 40 }, (_, i) => i), [{}, null, undefined, 1.5, "s", 6, 7, 8, 9, 10], [3, "b"]];
+function tail(a, ...rest) { "use strict"; return [typeof this, a, rest.length, rest.at(-1)]; }
+function count() { return arguments.length + typeof this; }
+class Tail { constructor(...all) { this.n = all.length; this.all = all; } }
+box.last = function (...all) { return this.held + all.length + String(all.at(-1)); };
+class SeenA { own = 1; get got() { return this.own + 1; } } class SeenB extends SeenA { more = 2; get got() { return super.got * 2; } } class SeenC extends SeenB { last = 3; set got(v) { this.own = v; } }
+class SeenD { x = 1; own = "d"; get got() { if (this.own === 3) throw new RangeError("got"); return names(new Error("t")); } set got(v) { this.own = v; } }
+function seen(i) { return [() => new SeenA(), () => new SeenB(), () => new SeenC(), () => new SeenD(), () => ({ get got() { return i; }, own: 1 }), () => ({ own: 2, got: small }), () => [1, 2, 3], () => Object.create(new SeenA(), { y: { value: 1 } }), () => ({ __proto__: SeenD.prototype, own: 5 })][i](); }
+const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
 const notes = []; let jobs = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;

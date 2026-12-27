@@ -146,7 +146,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .CallSpread => {
             if c.guess(n - 1) == TY_OBJ && c.object(n - 1) == NONE && c.fact(CA_LIST, c.identity(n - 1)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
             let r = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { NONE } else { vm.jit_apply(mut c, n - 3, n - 3, NONE, c.pc) }
-            if r != NONE || c.failed { r } else { c.step() }
+            if r != NONE || c.failed { r } else { vm.jit_apply_any(mut c, n - 3, n - 3, NONE) }
         },
         .CallWithArgs => if c.at.base != 0 { c.step() } else { vm.jit_pass_on(mut c) },
         .ThisInitCheck => {
@@ -1936,7 +1936,7 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
             if r != NONE || c.failed { return r }
             r = vm.jit_stand_in(mut c, base, argc.to_u64(), f, id)
             if r != NONE || c.failed { return r }
-            return c.step()
+            return if list != 0 { vm.jit_apply_any(mut c, base, list - 2, id) } else { c.step() }
         }
         if vm.objs[f.to_u64()].kind is .Bound { .. } {
             let r = vm.jit_call_bound(mut c, base, argc.to_u64(), f)
@@ -2157,6 +2157,100 @@ pub fn Vm.jit_apply(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32, last: 
     c.moves += 1
     for j in 0..n { c.push_mem(TY_SOME, e, (j * 16).to_i32(), like[j]) }
     vm.jit_go_on(mut c, fun, f, n)
+}
+
+/// As `jit_apply` for functions and arrays of any length that come and go: asks what they are each time, and copies the elements one by one.
+priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -> u32 {
+    if c.at.base != 0 || c.extra > 0 || c.noted(JR_TYPE) >= 5 || c.guess(from) != TY_OBJ || c.guess(from + 2) != TY_OBJ { return c.step() }
+    if (id != NONE && !(c.guess(base) == TY_OBJ && c.need_native(base, id))) || !c.need(from, TY_OBJ) || !c.need(from + 2, TY_OBJ) { return c.step() }
+    let l = c.l
+    let slow = c.other_way()
+    let f = c.object_at(from)
+    c.a.cmp8_mi(mem(f, l.o_kind.to_i32()), l.k_closure.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.pins = 0
+    let d = c.object_at(from + 2)
+    let n = c.take()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.load64(n, mem(d, l.o_elems.to_i32() + 8))
+    c.a.cmp_i(n, SPREAD_MOST.to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    // no holes: they are looked up on the prototype
+    let look = c.a.label()
+    let whole = c.a.label()
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32()))
+    c.a.shl_i(n, 4)
+    c.a.bind(look)
+    c.a.test(n, n)
+    c.a.jcc(CC_E, whole)
+    c.a.sub_i(n, 16)
+    c.a.cmp8_mi(mem_x(RAX, n, 0, 0), l.empty.to_u8())
+    c.a.jcc(CC_E, slow)
+    c.a.jmp(look)
+    c.a.bind(whole)
+    c.pins = 0
+    c.flush(c.pc)
+    // rax: the elements, rcx: how many, rbx: how many bytes are still to be copied, rdx: where to
+    c.a.load32(RAX, c.home(from + 2).plus(8))
+    c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
+    c.a.add(RAX, R13)
+    c.a.load64(RCX, mem(RAX, l.o_elems.to_i32() + 8))
+    c.a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    if from != base {
+        c.move_down(base, from)
+        c.move_down(base + 1, from + 1)
+    }
+    c.a.lea(RDX, c.home(base + 2))
+    c.a.mov(RBX, RCX)
+    c.a.shl_i(RBX, 4)
+    let copy = c.a.label()
+    let copied = c.a.label()
+    c.a.bind(copy)
+    c.a.test(RBX, RBX)
+    c.a.jcc(CC_E, copied)
+    c.a.sub_i(RBX, 16)
+    c.a.load128(0, mem_x(RAX, RBX, 0, 0))
+    c.a.store128(mem_x(RDX, RBX, 0, 0), 0)
+    c.a.jmp(copy)
+    c.a.bind(copied)
+    c.pops(c.slots.len() - base)
+    c.op = .Call(MANY_ARGS)
+    let exit = c.new_exit(JX_STEP, 0)
+    let k = c.exits.len() - 1
+    let on = c.a.label()
+    c.a.store32_i(mem(R12, l.f_pc.to_i32()), (c.pc + 1).to_i32())
+    c.a.mov(RBX, RCX)
+    c.a.shl_i(RBX, 32)
+    c.a.imm(RAX, exit.to_i64() | ((base + 1).to_i64() << 32))
+    c.a.add(RBX, RAX)
+    c.a.lea(RDX, c.home(base))
+    c.a.call_to(c.call)
+    c.a.bind(on)
+    c.resumes[k].0 = on
+    c.exits[k].depth = base.to_u32()
+    c.push(Slot { ty: TY_SOME })
+    c.pc + 1
+}
+
+/// GetProp and GetPropKeep after the shared code found no value: calls the getter that it noted, or leaves the instruction to the interpreter.
+pub fn Jc.call_getter(mut c: Jc) -> u32 {
+    let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. }
+    let slow = c.other_way()
+    c.fills()
+    c.a.cmp64_mi(mem(R15, WORDS_GETTER * 8), 0)
+    c.a.jcc(CC_E, slow)
+    let i = c.top()
+    let base = if keep { i + 1 } else { i }
+    c.flush(c.pc)
+    c.move_down(base + 1, i)
+    c.a.load64(RCX, mem(R15, WORDS_GETTER * 8))
+    c.a.load128(0, mem(RCX, 0))
+    c.a.store128(c.home(base), 0)
+    while c.slots.len() < base + 2 { c.push(Slot { ty: TY_SOME }) }
+    c.call_moved(base, 0)
 }
 
 /// Function.prototype.apply with the arguments that the running function got, as many as now.
