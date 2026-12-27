@@ -388,7 +388,7 @@ priv fn mark_odd(mut a: Asm) {
 // gets as many blocks as were taken since the last collection; what is too much goes back to the C library.
 
 /// Sizes that have a list: 64, 96, 128, 192 and so on. Number 0 is for no memory.
-const BLOCK_CLASSES: u64 = 11
+const BLOCK_CLASSES: u64 = 12
 /// For each list: the first block, whose first word is the next one; blocks in it; blocks taken since the last collection; how many it may
 /// still get.
 pub const BLOCK_WORDS: u64 = 4
@@ -467,6 +467,7 @@ priv fn Vm.jit_sweep_some(mut vm: Vm, mut state: Vec<u64>) needs { Io } {
 pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.sweep = 0
+    vm.jit.sweep_texts = 0
     if l.packed == 0 { return }
     vm.jit_make_blocks()
     vm.jit.sweep = a.here()
@@ -591,5 +592,126 @@ pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     a.store64(mem(R8, 40), RSI)
     a.store64(mem(R8, 48), RDI)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    vm.jit_shared_sweep_texts(mut a)
+}
+
+/// Strings have at most this many units if their memory goes to a list.
+const TEXT_BLOCKS: u64 = 1024
+/// Lists for strings are looked up by the units that their memory has room for, of which there are always so many.
+const TEXT_STEP: u64 = 16
+
+/// Frees dead strings and takes the marks off the others, except for those that need more, which `Vm.sweep_str` does. Not for a
+/// collection that takes names, too. False, with nothing done, if there is no machine code for it.
+pub fn Vm.jit_sweep_texts(mut vm: Vm) -> bool needs { Io } {
+    let n = vm.strs.len()
+    if vm.jit.sweep_texts == 0 || vm.jit.odd.len() == 0 { return false }
+    vm.free_strs.reserve(n - vm.free_strs.len())
+    let state: Vec<u64> = Vec.filled(5, 0u64)
+    while state[0] < n {
+        state[1] = n
+        state[2] = 0
+        state[3] = Native.words_at(mut vm.jit.odd, 0, 0)
+        state[4] = vm.jit.odd.len()
+        let at = Native.words_at(mut vm.jit.words, 0, 0)
+        let _ = Native.call2(vm.jit.sweep_texts, at, Native.words_at(mut state, 0, 0))
+        for i in 0..state[2] { let s = vm.jit.odd[i]; vm.sweep_str(s) }
+    }
+    true
+}
+
+/// sweep(words, state). The state: the next string, how many there are; strings left to `Vm.sweep_str`, address and room of their list.
+priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.text_classes = Vec.filled(TEXT_BLOCKS / TEXT_STEP / 8 + 1, 0u64)
+    for k in 1..TEXT_BLOCKS / TEXT_STEP + 1 {
+        let class = block_class(k * TEXT_STEP * 2)
+        vm.jit.text_classes[k / 8] |= (if class == 0 { BLOCK_ODD } else { class }) << (k % 8 * 8)
+    }
+    vm.jit.sweep_texts = a.here()
+    a.push(RBX)
+    a.push(R12)
+    let on = a.label()
+    let next = a.label()
+    let dead = a.label()
+    let odd = a.label()
+    let empty = a.label()
+    let done = a.label()
+    // rsi: the state; rbx: the string; r8, r9: its number, and how many there are; r10, r11: the list of free numbers and its length
+    a.load64(R8, mem(RSI, 0))
+    a.load64(R9, mem(RSI, 8))
+    a.mov(RBX, R8)
+    a.imul_i(RBX, RBX, l.str_size.to_i32())
+    a.add_m(RBX, mem(RDI, l.v_strs))
+    a.load64(R10, mem(RDI, l.v_free_strs))
+    a.load64(R11, mem(RDI, l.v_free_strs + 8))
+    a.imm(R12, Native.words_at(mut vm.jit.text_classes, 0, 0).cast_signed())
+    a.bind(on)
+    a.cmp(R8, R9)
+    a.jcc(CC_AE, done)
+    a.cmp8_mi(mem(RBX, l.s_mark.to_i32()), 0)
+    a.jcc(CC_E, dead)
+    // one that lies in a buffer shows how much of that is in use
+    a.cmp32_mi(mem(RBX, l.s_buf.to_i32()), -1)
+    a.jcc(CC_NE, odd)
+    a.store8_i(mem(RBX, l.s_mark.to_i32()), 0)
+    a.bind(next)
+    a.add_i(R8, 1)
+    a.add_i(RBX, l.str_size.to_i32())
+    a.jmp(on)
+
+    a.bind(dead)
+    a.cmp8_mi(mem(RBX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, next)
+    a.cmp8_mi(mem(RBX, l.s_free.to_i32()), 0)
+    a.jcc(CC_NE, next)
+    a.load64(RAX, mem(RBX, l.s_own.to_i32() + 16))
+    a.test(RAX, RAX)
+    a.jcc(CC_E, empty)
+    a.cmp_i(RAX, TEXT_BLOCKS.to_i32())
+    a.jcc(CC_A, odd)
+    a.mov(RCX, RAX)
+    a.and_i(RCX, (TEXT_STEP - 1).to_i32())
+    a.jcc(CC_NE, odd)
+    a.shr_i(RAX, 4)
+    a.load8(RAX, mem_x(R12, RAX, 0, 0))
+    a.cmp32_i(RAX, BLOCK_ODD.to_i32())
+    a.jcc(CC_E, odd)
+    a.shl_i(RAX, 5)
+    a.imm(RCX, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
+    a.add(RAX, RCX)
+    a.cmp64_mi(mem(RAX, BLOCK_ROOM * 8), 0)
+    a.jcc(CC_LE, odd)
+    a.load64(RDX, mem(RBX, l.s_own.to_i32()))
+    a.load64(RCX, mem(RAX, 0))
+    a.store64(mem(RDX, 0), RCX)
+    a.store64(mem(RAX, 0), RDX)
+    a.add64_mi(mem(RAX, BLOCK_COUNT * 8), 1)
+    a.add64_mi(mem(RAX, BLOCK_ROOM * 8), -1)
+    a.store64_i(mem(RBX, l.s_own.to_i32()), l.none.to_i32())
+    a.store64_i(mem(RBX, l.s_own.to_i32() + 16), 0)
+    a.bind(empty)
+    a.store64_i(mem(RBX, l.s_own.to_i32() + 8), 0)
+    a.store32_i(mem(RBX, l.s_len.to_i32()), 0)
+    a.store32_i(mem(RBX, l.s_buf.to_i32()), -1)
+    a.store8_i(mem(RBX, l.s_free.to_i32()), 1)
+    a.store32(mem_x(R10, R11, 2, 0), R8)
+    a.add_i(R11, 1)
+    a.jmp(next)
+
+    a.bind(odd)
+    a.load64(RAX, mem(RSI, 16))
+    a.load64(RCX, mem(RSI, 24))
+    a.store64(mem_x(RCX, RAX, 3, 0), R8)
+    a.add_i(RAX, 1)
+    a.store64(mem(RSI, 16), RAX)
+    a.cmp_m(RAX, mem(RSI, 32))
+    a.jcc(CC_B, next)
+    a.add_i(R8, 1)
+    a.bind(done)
+    a.store64(mem(RSI, 0), R8)
+    a.store64(mem(RDI, l.v_free_strs + 8), R11)
+    a.pop(R12)
+    a.pop(RBX)
     a.ret()
 }
