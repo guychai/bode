@@ -16,6 +16,10 @@ const NAME_SET: u32 = 0x80000000
 const NAME_INDEX: u32 = 0x40000000
 /// Marks numbers of symbols.
 const NAME_SYMBOL: u32 = 0x20000000
+/// Stands for every text that is no name of any property anywhere, and does not begin like a number.
+pub const NAME_NOWHERE: u32 = 0x3FFFFFFF
+/// Longer texts are not looked up among the names.
+const NAME_UNITS: u64 = 64
 /// The object itself has it; for an assignment it is writable data as well.
 const PL_OWN: u32 = 0
 /// It is data of the prototype `holder`.
@@ -27,6 +31,8 @@ const PL_ADD: u32 = 3
 const PL_LENGTH: u32 = 4
 /// A getter of `holder`, or of the object itself for NONE: the function is where the value would be.
 const PL_GETTER: u32 = 5
+/// It is the length of a typed array, as the engine's own getter tells it.
+const PL_TYPED: u32 = 6
 /// Mixes shapes with names.
 const PLACE_MIX: i32 = 0x2F0B4C47
 
@@ -57,7 +63,16 @@ priv fn place_key(name: u32) -> PropKey {
 /// The name in the table for a key as a program has it; NONE if it cannot be there.
 pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 {
     match k {
-        .Str(s) => if vm.strs[s.to_u64()].atom && vm.key_of_atom(s) is .Atom(_) { s } else { NONE },
+        .Str(s) => {
+            let a = s
+            if !vm.strs[s.to_u64()].atom {
+                let units = vm.chars(s)
+                if units.len() > NAME_UNITS || units.len() == 0 { return NONE }
+                a = vm.known_atom(units)
+                if a == NONE { return if units[0] >= 48 && units[0] <= 57 { NONE } else { NAME_NOWHERE } }
+            }
+            if vm.key_of_atom(a) is .Atom(_) { a } else { NONE }
+        },
         .Sym(s) => if s < NAME_SYMBOL { s | NAME_SYMBOL } else { NONE },
         .Num(n) => if n >= 0.0 && n < 536870912.0 && std.f64.trunc(n) == n { n.to_u32() | NAME_INDEX } else { NONE },
         _ => NONE,
@@ -79,6 +94,13 @@ priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> 
         vm.objs[next.to_u64()].watched = true
         cur = next
     }
+}
+
+/// Whether `length` of object `o` is that of a typed array of bytes.
+pub fn Vm.has_typed_length(mut vm: Vm, o: u32) -> bool {
+    if !(vm.objs[o.to_u64()].kind is .TypedArray { .. }) { return false }
+    let .Some((h, idx)) = vm.locate(o, A_LENGTH) else { return false }
+    idx != IC_ABSENT && idx & IC_ACCESSOR != 0 && h != NONE && vm.builtin_id(vm.objs[h.to_u64()].props[(idx & ~IC_ACCESSOR).to_u64()].value) == N_TYPED_LENGTH
 }
 
 /// Empties the table. Its memory stays where it is: machine code knows the address.
@@ -109,7 +131,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool {
     if shape <= DICT_SHAPE || (a & (NAME_INDEX | NAME_SYMBOL) == 0 && !(vm.key_of_atom(a) is .Atom(_))) { return false }
     let l = vm.jit.layout
     let name = if sets { a | NAME_SET } else { a }
-    let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else {
+    let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else if a == A_LENGTH && !sets && vm.has_typed_length(o) { (PL_TYPED, 0, 0, 0) } else {
         let .Some((h, idx)) = (if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else { vm.locate_key(o, place_key(a)) }) else { return false }
         if sets {
             let own = h == NONE && idx != IC_ABSENT
@@ -209,6 +231,7 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool)
     a.call_to(find)
     a.cmp32_i(RCX, -1)
     a.jcc(CC_E, zero)
+    if sets { a.cmp32_i(RCX, NAME_NOWHERE.to_i32()); a.jcc(CC_E, zero) }
     a.bind(atom)
     if sets { a.or32_i(RCX, NAME_SET.cast_signed()) }
     a.jmp_to(named)
@@ -285,7 +308,7 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool)
     a.ret()
 }
 
-/// The name whose text is that of the string at address rdx: its number in ecx, or NONE if there is none or the text is long. Changes nothing else but
+/// The name whose text is that of the string at address rdx: its number in ecx, NAME_NOWHERE if there is none, or NONE if that cannot be told. Changes nothing else but
 /// rdx.
 priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
@@ -295,20 +318,10 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
     let out = a.label()
     a.mov(R11, RDX)
     a.load32(RDI, mem(R11, l.s_len.to_i32()))
-    a.cmp32_i(RDI, 64)
-    a.jcc(CC_A, none)
-    let own = a.label()
-    let units = a.label()
-    a.load32(RSI, mem(R11, l.s_buf.to_i32()))
-    a.cmp32_i(RSI, -1)
-    a.jcc(CC_E, own)
-    a.imul_i(RSI, RSI, l.strbuf_size.to_i32())
-    a.add_m(RSI, mem(R15, l.v_str_bufs))
-    a.load64(RSI, mem(RSI, l.sb_units.to_i32()))
-    a.jmp(units)
-    a.bind(own)
-    a.load64(RSI, mem(R11, l.s_own.to_i32()))
-    a.bind(units)
+    let long = a.label()
+    a.cmp32_i(RDI, NAME_UNITS.to_i32())
+    a.jcc(CC_A, long)
+    text_units(mut a, l, RSI, R11)
     // `text_hash`, to r8
     a.mov(R8, RDI)
     a.imm(RBX, 0x9E3779B97F4A7C15u64.cast_signed())
@@ -360,6 +373,14 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
     a.mov32(RCX, RSI)
     a.jmp(out)
     a.bind(none)
+    a.imm(RCX, NAME_NOWHERE.to_i64())
+    // what begins with a digit may be a number, by which properties are not kept as names
+    text_units(mut a, l, RSI, R11)
+    a.load16(RSI, mem(RSI, 0))
+    a.sub_i(RSI, 48)
+    a.cmp32_i(RSI, 10)
+    a.jcc(CC_AE, out)
+    a.bind(long)
     a.imm(RCX, 0xFFFFFFFF)
     a.bind(out)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
@@ -482,7 +503,38 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
         let getter = a.label()
         a.cmp32_mi(mem(RDX, 12), PL_GETTER.to_i32())
         a.jcc(CC_E, getter)
+        let typed = a.label()
+        a.cmp32_mi(mem(RDX, 12), PL_TYPED.to_i32())
+        a.jcc(CC_E, typed)
         a.lea(RAX, mem(R15, WORDS_UNDEF * 8))
+        a.pop(RSI)
+        a.ret()
+        a.bind(typed)
+        // elements of one byte, all of which are there
+        a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_typed.to_u8())
+        a.jcc(CC_NE, miss)
+        a.cmp8_mi(mem(RAX, l.typed_kind.to_i32()), TA_UINT8C)
+        a.jcc(CC_A, miss)
+        a.cmp8_mi(mem(RAX, l.typed_tracks.to_i32()), 0)
+        a.jcc(CC_NE, miss)
+        a.load32(RDX, mem(RAX, l.typed_buffer.to_i32()))
+        a.imul_i(RDX, RDX, l.obj_size.to_i32())
+        a.add(RDX, R13)
+        a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_buffer.to_u8())
+        a.jcc(CC_NE, miss)
+        a.cmp8_mi(mem(RDX, l.buffer_detached.to_i32()), 0)
+        a.jcc(CC_NE, miss)
+        a.load32(RDX, mem(RDX, l.buffer_slot.to_i32()))
+        a.imul_i(RDX, RDX, std.mem.size_of<Vec<u8>>().to_i32())
+        a.add_m(RDX, mem(R15, l.v_bufs))
+        a.load64(RCX, mem(RAX, l.typed_len.to_i32()))
+        a.load64(RAX, mem(RAX, l.typed_offset.to_i32()))
+        a.add(RAX, RCX)
+        a.cmp_m(RAX, mem(RDX, 8))
+        a.jcc(CC_A, miss)
+        a.from_int(0, RCX)
+        a.fstore(mem(R15, WORDS_LENGTH * 8 + 8), 0)
+        a.lea(RAX, mem(R15, WORDS_LENGTH * 8))
         a.pop(RSI)
         a.ret()
         a.bind(getter)

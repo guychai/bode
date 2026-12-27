@@ -34,6 +34,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     }
     vm.jit.order = a.here()
     vm.jit_shared_order(mut a)
+    vm.jit.seek = a.here()
+    vm.jit_shared_seek(mut a)
 }
 
 /// A new string of rdx units, 1 to TEXT_MOST: rax is its number and rdi the address for its units; rax is -1 if there is none. Changes rcx and rdx
@@ -137,7 +139,7 @@ priv fn Vm.jit_shared_new_text(mut vm: Vm, mut a: Asm, malloc: u64) needs { Io }
 }
 
 /// Sets `to` to the address of the units of the string whose place in `vm.strs` is at address `from`.
-priv fn text_units(mut a: Asm, l: JitLayout, to: u8, from: u8) {
+pub fn text_units(mut a: Asm, l: JitLayout, to: u8, from: u8) {
     let own = a.label()
     let done = a.label()
     a.load32(to, mem(from, l.s_buf.to_i32()))
@@ -449,6 +451,77 @@ priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     a.ret()
 }
 
+/// Longer texts are searched by the native function.
+const SEEK_MOST: u64 = 256
+/// Where a text may be found: anywhere, at the start, or at the end.
+const SEEK_ALL: i64 = 0
+const SEEK_START: i64 = 1
+const SEEK_END: i64 = 2
+
+/// Looks for string edx in string eax where rcx says: rax is where it begins, -1 if it is not there, and -2 if the text is long. Changes rcx and rdx as
+/// well, nothing else.
+priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
+    text_units(mut a, l, RSI, RAX)
+    text_units(mut a, l, RDI, RDX)
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    a.load32(R9, mem(RDX, l.s_len.to_i32()))
+    let out = a.label()
+    let none = a.label()
+    let many = a.label()
+    // r10: the last place where it may begin, rax: the present one
+    a.mov(R10, R8)
+    a.sub(R10, R9)
+    a.jcc(CC_L, none)
+    a.imm(RAX, 0)
+    let ready = a.label()
+    let all = a.label()
+    a.cmp_i(RCX, SEEK_START.to_i32())
+    a.jcc(CC_L, all)
+    let end = a.label()
+    a.jcc(CC_NE, end)
+    a.imm(R10, 0)
+    a.jmp(ready)
+    a.bind(end)
+    a.mov(RAX, R10)
+    a.jmp(ready)
+    a.bind(all)
+    a.cmp_i(R8, SEEK_MOST.to_i32())
+    a.jcc(CC_A, many)
+    a.bind(ready)
+    let next = a.label()
+    let unit = a.label()
+    let other = a.label()
+    a.bind(next)
+    a.cmp(RAX, R10)
+    a.jcc(CC_G, none)
+    a.imm(RCX, 0)
+    a.bind(unit)
+    a.cmp(RCX, R9)
+    a.jcc(CC_E, out)
+    a.lea(R11, mem_x(RAX, RCX, 0, 0))
+    a.load16(RBX, mem_x(RSI, R11, 1, 0))
+    a.load16(RDX, mem_x(RDI, RCX, 1, 0))
+    a.cmp32(RBX, RDX)
+    a.jcc(CC_NE, other)
+    a.add_i(RCX, 1)
+    a.jmp(unit)
+    a.bind(other)
+    a.add_i(RAX, 1)
+    a.jmp(next)
+    a.bind(many)
+    a.imm(RAX, -2)
+    a.jmp(out)
+    a.bind(none)
+    a.imm(RAX, -1)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
 // ---------------------------------------------------------------- instructions
 
 /// Takes the string that shared code left in eax: -1 is for the interpreter.
@@ -549,6 +622,65 @@ pub fn Jc.text_case(mut c: Jc, base: u64, id: u32, upper: bool) -> u32 {
     c.take_text(d, slow)
     c.pops(2)
     c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// indexOf, includes, startsWith and endsWith of a string, for one that is a string too. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.seek_text(mut c: Jc, base: u64, id: u32) -> u32 {
+    let x = base + 2
+    if c.guess(base + 1) != TY_STR || c.guess(x) != TY_STR || !c.need_native(base, id) || !c.need(base + 1, TY_STR) || !c.need(x, TY_STR) { return NONE }
+    let s = c.reg(base + 1)
+    let t = c.reg(x)
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.mov32(RAX, s)
+    c.a.mov32(RDX, t)
+    c.a.imm(RCX, match id - N_STRING { 18 => SEEK_START, 19 => SEEK_END, _ => SEEK_ALL })
+    c.a.call_to(c.seek)
+    c.a.cmp_i(RAX, -2)
+    c.a.jcc(CC_E, slow)
+    if id == N_STRING + 15 {
+        c.a.mov(d, RAX)
+        return c.done_int(3, d, 31)
+    }
+    c.a.cmp_i(RAX, 0)
+    c.a.setcc(CC_GE, d)
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
+}
+
+/// trim, trimStart and trimEnd where there is nothing to take away. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.trim_text(mut c: Jc, base: u64, id: u32) -> u32 {
+    if c.guess(base + 1) != TY_STR || !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
+    let s = c.reg(base + 1)
+    let l = c.l
+    let slow = c.other_way()
+    let p = c.take()
+    let done = c.a.label()
+    c.a.imul_i(RDX, s, l.str_size.to_i32())
+    c.a.add_m(RDX, mem(R15, l.v_strs))
+    c.a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    c.a.test(RCX, RCX)
+    c.a.jcc(CC_E, done)
+    text_units(mut c.a, l, p, RDX)
+    // what is neither ASCII nor above the space may be white space
+    for end in 0..2 {
+        if (id == N_STRING + 26 && end == 1) || (id == N_STRING + 27 && end == 0) { continue }
+        c.a.load16(RAX, if end == 0 { mem(p, 0) } else { mem_x(p, RCX, 1, -2) })
+        c.a.sub_i(RAX, 33)
+        c.a.cmp32_i(RAX, 94)
+        c.a.jcc(CC_A, slow)
+    }
+    c.a.bind(done)
+    c.drop_under(1)
+    c.pc + 1
+}
+
+/// `String(x)` of a string.
+pub fn Jc.as_text(mut c: Jc, base: u64, id: u32) -> u32 {
+    if c.guess(base + 2) != TY_STR || !c.need_native(base, id) || !c.need(base + 2, TY_STR) { return NONE }
+    c.drop_under(2)
     c.pc + 1
 }
 

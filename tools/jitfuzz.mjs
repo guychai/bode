@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 131);
+    const pick = r.int(d > 2 ? 15 : 133);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -372,6 +372,11 @@ class Maker {
         const e = () => r.of([() => `z = ${w()}[${k()}]++`, () => `--${w()}[${k()}]`, () => `${w()}[${k()}] ${r.of(['+', '-', '*', '|', '??', '||', '&&'])}= ${r.of(['j', '"s"', '1', 'MIXED[j % 11]'])}`, () => `log(${w()}[${k()}])`])();
         return `${pad}{ const bag = { n: 1, k0: 0 }, list = [1, 2, , 4], held = { __proto__: { n: 5, get k1() { return 7; }, set k1(v) { log(v); } } }; for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } } log(bag); log(list); log(Object.entries(held)); }\n`;
       }
+      case 131: case 132: { // looking for text in text
+        const h = () => r.of(['TEXTS[j % 12]', 'TEXTS[j % 12]', 'TEXTS[j & 3]', 's', 's + j', 'TEXTS[j % 12].slice(1)', 'KEYED[j % 6]']), n = () => r.of(['"b"', '"ab"', '""', 'TEXTS[(j * 5) % 12]', 's', '"\\u00e9"', 'j', '" "', 'TEXTS[j % 12]', 'undefined', '/b/']);
+        const e = () => r.of([() => `log(${h()}.${r.of(['indexOf', 'includes', 'startsWith', 'endsWith', 'lastIndexOf'])}(${n()}${r.chance(0.15) ? ', j & 3' : ''}))`, () => `log(${h()}.${r.of(['trim', 'trimStart', 'trimEnd'])}())`, () => `log(String(${r.of([h(), n(), 'MIXED[j % 11]'])}))`, () => `if (${h()}.indexOf(${n()}) ${r.of(['!== -1', '>= 0', '=== 0'])}) c++`, () => `z = ${h()}.trim().toLowerCase() === ${h()}`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
+      }
       case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
         const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
         const step = () => r.of([() => `note(await ${w()});`, () => `a += await ${w()};`, () => `if (j === ${r.int(4)}) ${r.of(['break', 'continue', 'throw j', 'return a', 'await null'])};`, () => `for await (const v of ${r.of(['[1, Promise.resolve(2)]', 'ticks(3)', 'gen(3)'])}) { note(v); ${r.of(['', 'if (v === 1) break;', 'await v;'])} }`, () => `try { await ${w()}; } finally { note(j); }`, () => `if (j === 1) gc();`, () => `a = small(a, await ${w()});`])();
@@ -497,6 +502,7 @@ Up0.prototype.none = undefined;
 class Up1 extends Up0 { get got() { return super.got + 1; } both(v) { return super.both(v) + super.nothing; } viaArrow() { return (() => super.both(1) + [2].map(() => super.here()))(); } sets(v) { super.kept = v; return Object.keys(this).length; } keyed(k) { return super[k]; } here() { return super.here() + "h1"; } static stat(v) { return super.stat(v) + super.name; } }
 class Up2 extends Up1 { both(v) { return v & 1 ? super.both(v) : super.got; } here() { const f = super.here; return f.call(1); } static stat(v) { return super.stat(v); } }
 const UPS = [new Up2(), new Up1(), new Up0(), { __proto__: { name1: "lit", both(v) { return "l" + v; }, here() { return this.name1; } }, both(v) { return super.both(v) + super.name1; }, viaArrow() { return (() => super.here())(); }, here() { return super.here?.(); } }, Object.create(new Up2(), { name1: { value: 3 } })];
+const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
