@@ -26,6 +26,8 @@ pub struct PromiseState {
     at_ctor: u32 = NONE
     at_then: u32 = NONE
     at_species: u32 = NONE
+    /// The shape of an Object.prototype that has no `then`.
+    no_then: u32 = NO_SHAPE
     /// The job at work is the last one of its queue.
     alone: bool = false
 }
@@ -37,7 +39,7 @@ pub struct PromiseState {
 /// Whether the coroutine that is woken next may go on without waiting.
 pub fn Vm.note_woken(mut vm: Vm) {
     if vm.prom.alone && vm.jobs.len() == 0 && !vm.node.promise_hooked && !vm.dbg.on && vm.realms.len() <= 1 {
-        vm.jit.words[WORDS_WOKEN.to_u64()] = vm.frames.len() * std.mem.size_of<Frame>() + 1
+        vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(vm.frames.len())
     }
 }
 
@@ -48,18 +50,48 @@ pub fn Vm.waits_again(mut vm: Vm) { vm.jit.words[WORDS_WOKEN.to_u64()] = 0 }
 /// `await v` in frame `fi` that need not wait: what `ResumeMode` expects is on the stack then. False if it has to.
 @inline
 pub fn Vm.await_passes(mut vm: Vm, fi: u64, v: Value) -> bool {
-    if vm.jit.words[WORDS_WOKEN.to_u64()] != fi * std.mem.size_of<Frame>() + 1 { return false }
-    let .Obj(p) = v else { vm.stack.push(v); vm.stack.push(.Num(0.0)); return true }
-    if !vm.promise_as_made(p) { return false }
-    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return false }
-    if state == 0 { return false }
+    if !vm.may_pass(fi) { return false }
+    let .Obj(p) = v else { return vm.passes(v, 0.0) }
+    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return vm.has_no_then(p) && vm.passes(v, 0.0) }
+    if state == 0 || !vm.promise_as_made(p) { return false }
     if !handled {
         if state == 2 && vm.node.on { vm.note_handled(p) }
         vm.objs[p.to_u64()].kind = Kind.Promise { state, result, handled: true }
     }
-    vm.stack.push(result)
-    vm.stack.push(.Num(if state == 2 { 1.0 } else { 0.0 }))
+    vm.passes(result, if state == 2 { 1.0 } else { 0.0 })
+}
+
+/// Whether frame `fi` is the one of `WORDS_WOKEN`.
+@inline
+pub fn Vm.may_pass(vm: Vm, fi: u64) -> bool { vm.jit.words[WORDS_WOKEN.to_u64()] == place_word(fi) }
+
+/// What is in WORDS_WOKEN for frame `fi`.
+@inline
+pub fn place_word(fi: u64) -> u64 { fi * std.mem.size_of<Frame>() + 1 }
+
+/// Goes on after an `await` with `v`, which is an exception if `mode` is 1.
+@inline
+priv fn Vm.passes(mut vm: Vm, v: Value, mode: f64) -> bool {
+    vm.jit.words[WORDS_PASSED.to_u64()] = 1
+    vm.stack.push(v)
+    vm.stack.push(.Num(mode))
     true
+}
+
+/// Whether `o`, no promise, is sure to have no `then`, so that a promise is fulfilled with it. False where asking could be noticed.
+pub fn Vm.has_no_then(mut vm: Vm, o: u32) -> bool {
+    let i = o
+    for _ in 0..8u32 {
+        if i == vm.intr[I_OBJECT_PROTO] && vm.objs[i.to_u64()].shape == vm.prom.no_then && vm.prom.no_then > DICT_SHAPE { return true }
+        if !(vm.objs[i.to_u64()].kind is .Ordinary | .Array { .. } | .Closure { .. } | .Native { .. } | .Date(_) | .MapData { .. } | .TypedArray { .. } | .ArrayBuffer { .. } | .Error(_)) { return false }
+        if vm.find_prop(i, .Atom(A_THEN)) != NONE { return false }
+        match vm.objs[i.to_u64()].proto {
+            .Null => { if i == vm.intr[I_OBJECT_PROTO] { vm.prom.no_then = vm.shape_of(i) }; return true },
+            .Obj(q) => i = q,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Lets machine code rely on promises being as they were made (`promise_as_made`), as long as `vm.epoch` stays.

@@ -167,16 +167,14 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
         let _ = c.emit(Op.StrictEq)
         let _ = c.emit(Op.JmpIfFalse(top))
         let _ = c.emit(Op.Pop)
-        let jt = c.emit(Op.TryStart(0))
+        let jt = c.emit(Op.TryStartBelow(0))
         c.emit_await()
         let _ = c.emit(Op.TryEnd)
         let _ = c.emit(Op.Num(2.0))
         let _ = c.emit(Op.Jmp(top))
         let h = c.here()
         c.gpatch(jt, h)
-        // [iter next recv exc]
-        let _ = c.emit(Op.Swap)
-        let _ = c.emit(Op.Pop)
+        // [iter next exc]
         let _ = c.emit(Op.Num(1.0))
     }
     let _ = c.emit(Op.Jmp(top))
@@ -242,14 +240,14 @@ pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, lef
     c.gpatch(jtry, h)
     let _ = c.emit(Op.Rot3)
     let jq = c.emit(Op.AsyncIterCloseQuietCall(0))
-    let jt2 = c.emit(Op.TryStart(0))
+    let jt2 = c.emit(Op.TryStartBelow(0))
     c.emit_await()
     let _ = c.emit(Op.TryEnd)
     let _ = c.emit(Op.Pop)
     let jskip = c.emit(Op.Jmp(0))
     let h2 = c.here()
+    // [exc exc2]
     c.gpatch(jt2, h2)
-    let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
     let h3 = c.here()
     c.gpatch(jq, h3)
@@ -649,6 +647,117 @@ pub fn Vm.op_async_iter_close_call(mut vm: Vm, fi: u64, t: u32, quiet: bool) nee
     vm.stack.push(r)
 }
 
+// The loop of `for await` calls `next` and waits for the promise it gets. If it need not wait (b_promise.blood), an async generator can go on until its `yield`
+// while the loop's frame may pass, which it hands on: all that would run in between is the generator itself. Then there are neither promises nor a result object.
+// The request in the generator's queue has no promise meanwhile, and in place of the value sent stands what WORDS_PASSED was for the loop.
+// Once anything else was queued, or the generator has to wait, the promise is made after all and everything takes its usual way.
+
+/// The next value of the loop in frame `fi`, whose body then comes next, or a promise to wait for. False with nothing done if `next` has to be called.
+pub fn Vm.async_step(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
+    if !vm.may_pass(fi) { return false }
+    let n = vm.stack.len()
+    let .Obj(g) = vm.stack[n - 2] else { return false }
+    let .Generator { slot: s32, kind } = vm.objs[g.to_u64()].kind else { return false }
+    let slot = s32.to_u64()
+    let own = place_word(fi)
+    if kind == GK_ASYNC_FROM_SYNC && vm.builtin_id(vm.stack[n - 1]) == N_GENERATOR + 20 {
+        let hmark = vm.handles.len()
+        let r = try vm.async_list_step(fi, g)
+        vm.handles.truncate(hmark)
+        return r?
+    }
+    if kind != GK_ASYNC_GEN || vm.builtin_id(vm.stack[n - 1]) != N_GENERATOR + 10 { return false }
+    let state = vm.gens.data[slot].state
+    if (state != GS_START && state != GS_YIELD) || vm.gens.data[slot].queue.len() != 0 || vm.gens.data[slot].frame.realm != vm.realm { return false }
+    vm.gen_queue_push(g, 0, .Num(vm.jit.words[WORDS_PASSED.to_u64()].to_f64()), .Undef)
+    vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(vm.frames.len())
+    vm.jit.words[WORDS_PASSED.to_u64()] = 0
+    let r = try vm.gen_resume(g, 0, .Undef)
+    let on = vm.jit.words[WORDS_WOKEN.to_u64()] != 0
+    let gives = if r is .Ok(v) { v is .Empty && vm.gens.data[slot].susp != SUSP_AWAIT } else { false }
+    if on && gives && vm.gens.data[slot].queue.len() == 3 {
+        vm.gens.data[slot].queue.clear()
+        vm.gens.data[slot].state = GS_YIELD
+        vm.jit.words[WORDS_WOKEN.to_u64()] = own
+        vm.jit.words[WORDS_PASSED.to_u64()] = 1
+        vm.stack.push(vm.gens.data[slot].sent)
+        vm.frames[fi].pc += 3
+        return true
+    }
+    let settles = gives || !(r is .Ok(.Empty))
+    vm.waits_again()
+    let p = vm.new_promise()
+    vm.stack.push(.Obj(p))
+    if vm.gens.data[slot].queue.len() >= 3 {
+        vm.gens.data[slot].queue[1] = .Undef
+        vm.gens.data[slot].queue[2] = .Obj(p)
+    }
+    vm.coroutine_continue(g, r)
+    if on && settles && vm.jobs.len() == 0 { vm.jit.words[WORDS_WOKEN.to_u64()] = own }
+    true
+}
+
+/// The same for the iterator `g` that makes one that knows nothing of promises into an async one.
+priv fn Vm.async_list_step(mut vm: Vm, fi: u64, g: u32) -> bool needs { Io } fails { Throw } {
+    let (it, next) = (vm.gen_data(g), vm.gen_sent(g))
+    let own = vm.jit.words[WORDS_WOKEN.to_u64()]
+    let r = try {
+        if it is .Obj(o) && (vm.objs[o.to_u64()].kind is .BuiltinIter { .. } || vm.gen_kind(it) == GK_GEN) {
+            // (what comes with the end is lost, but a loop does not look at it)
+            let v = vm.iter_step(it, next)?
+            if v is .Empty { (true, Value.Undef) } else { (false, v) }
+        } else {
+            let .Obj(ro) = vm.call(next, it, [])? else { fail vm.throw_type("Iterator result is not an object") }
+            vm.handles.push(.Obj(ro))
+            let d = vm.get(ro, .Atom(A_DONE))?
+            let done = vm.to_boolean(d)
+            (done, vm.get(ro, .Atom(A_VALUE))?)
+        }
+    }
+    let on = vm.jit.words[WORDS_WOKEN.to_u64()] == own
+    if r is .Ok((false, v)) && on {
+        let x = v
+        let direct = true
+        if v is .Obj(o) {
+            if vm.objs[o.to_u64()].kind is .Promise { state, result, handled } {
+                direct = state == 1 && vm.promise_as_made(o)
+                if direct {
+                    x = result
+                    if !handled { vm.objs[o.to_u64()].kind = Kind.Promise { state, result: x, handled: true } }
+                }
+            } else { direct = vm.has_no_then(o) }
+        }
+        if direct {
+            vm.jit.words[WORDS_PASSED.to_u64()] = 1
+            vm.stack.push(x)
+            vm.frames[fi].pc += 3
+            return true
+        }
+    }
+    if r is .Err(_) && on { fail Throw {} }
+    let ex = vm.exc
+    let p = vm.new_promise()
+    vm.stack.push(.Obj(p))
+    match r {
+        .Err(_) => vm.reject_promise(p, ex),
+        .Ok((done, value)) => {
+            vm.handles.push(value)
+            if done && on { let ir = vm.iter_result(.Undef, true); vm.settle_promise(p, 1, ir) } else { vm.afs_settle(p, done, value, it, true) }
+        },
+    }
+    true
+}
+
+/// Whether the frame below `fi` waits for this one without having been suspended (`async_step`, `hand_on`). If so, whether an `await` in it has passed before.
+pub fn Vm.steps_async(vm: Vm, fi: u64) -> Option<bool> {
+    if vm.frames[fi].gen is .Num(x) { return .Some(x != 0.0) }
+    let .Obj(g) = vm.frames[fi].gen else { return .None }
+    let .Generator { slot, kind: GK_ASYNC_GEN, .. } = vm.objs[g.to_u64()].kind else { return .None }
+    let q = vm.gens.data[slot.to_u64()].queue.view_of()
+    if q.len() < 3 || !(q[2] is .Undef) { return .None }
+    .Some(if q[1] is .Num(x) { x != 0.0 } else { false })
+}
+
 pub fn Vm.op_async_iter_step(mut vm: Vm, fi: u64, t: u32) needs { Io } fails { Throw } {
     let n = vm.stack.len()
     let r = vm.stack[n - 1]
@@ -717,12 +826,41 @@ pub fn Vm.start_async_fn(mut vm: Vm, fo: u32, base: u64, argc: u64) -> Value nee
 // An async function that is called from a function runs like any other in the same loop, its frame on that of the caller. The promise is made when it is known
 // what for: at the first `await`, with the coroutine, or at the end. Its frame is no `entry` until then, and has no `gen`.
 
+// Where the result of the call goes to an `await` at once (`await f()`), and that need not wait (b_promise.blood), what `f` waits for need not either: when it is
+// settled, everything up to the next line of the caller is what would run next anyway. So the caller hands that on (`hand_on`), and gets it back with the result.
+// `f` then returns the value itself, as nobody sees the promise. `gen` of such a frame is a number: what WORDS_PASSED was for the caller.
+
+/// The last frame is a new one of an async function, called from the one below it.
+pub fn Vm.hand_on(mut vm: Vm) {
+    let fi = vm.frames.len() - 1
+    if fi == 0 || !vm.may_pass(fi - 1) || !(vm.plain_op(vm.frames[fi - 1].code + vm.frames[fi - 1].pc) is .Await) { return }
+    vm.frames[fi].gen = .Num(vm.jit.words[WORDS_PASSED.to_u64()].to_f64())
+    vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(fi)
+    vm.jit.words[WORDS_PASSED.to_u64()] = 0
+}
+
+/// Whether frame `fi` is one whose caller handed it that, and everything can still go on without waiting.
+@inline
+priv fn Vm.is_handed(vm: Vm, fi: u64) -> bool { vm.frames[fi].gen is .Num(_) && vm.may_pass(fi) }
+
 /// Whether async functions have to begin in a loop of their own, with their promise: promise hooks hear of it first, and a debugger wants to know the coroutine.
 @inline
 pub fn Vm.starts_apart(vm: Vm) -> bool { vm.node.promise_hooked || vm.dbg.on }
 
 /// `return r` in frame `fi` of such a function.
 pub fn Vm.return_promise(mut vm: Vm, fi: u64, r: Value) needs { Io } fails { Throw } {
+    if vm.is_handed(fi) {
+        let raw = match r {
+            .Obj(o) => if vm.objs[o.to_u64()].kind is .Promise { state, .. } { state == 1 && vm.promise_as_made(o) } else { vm.has_no_then(o) },
+            _ => true,
+        }
+        if raw {
+            vm.leave_async(fi)
+            vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(fi - 1)
+            vm.stack.push(r)
+            return
+        }
+    }
     vm.handles.push(r)
     let p = vm.new_promise()
     vm.leave_async(fi)
@@ -733,14 +871,21 @@ pub fn Vm.return_promise(mut vm: Vm, fi: u64, r: Value) needs { Io } fails { Thr
 /// The exception in `vm.exc` leaves frame `fi` of such a function.
 pub fn Vm.throw_promise(mut vm: Vm, fi: u64) needs { Io } {
     let p = vm.new_promise()
+    let handed = vm.is_handed(fi)
     vm.leave_async(fi)
     vm.stack.push(.Obj(p))
     let ex = vm.exc
+    if handed {
+        vm.objs[p.to_u64()].kind = Kind.Promise { state: 2, result: ex, handled: true }
+        vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(fi - 1)
+        return
+    }
     vm.reject_promise(p, ex)
 }
 
 /// `await v`, the first in frame `fi`.
 pub fn Vm.await_first(mut vm: Vm, fi: u64, v: Value) needs { Io } {
+    vm.waits_again()
     let p = vm.new_promise()
     vm.frames[fi].gen = .Obj(p)
     vm.gen_suspend(fi, v, SUSP_AWAIT)
@@ -1047,6 +1192,11 @@ priv fn Vm.afs_continuation(mut vm: Vm, result: Value, p: u32, it: Value, close_
         (done, value)
     }
     let .Ok((done, value)) = r else { let ex = vm.exc; vm.reject_promise(p, ex); return }
+    vm.afs_settle(p, done, value, it, close_on_rej)
+}
+
+/// Settles `p` with a result that has `value`, once that is known.
+priv fn Vm.afs_settle(mut vm: Vm, p: u32, done: bool, value: Value, it: Value, close_on_rej: bool) needs { Io } {
     let pc = vm.proto_of(I_PROMISE)
     let w = try vm.promise_resolve(pc, value)
     let .Ok(wrapper) = w else {

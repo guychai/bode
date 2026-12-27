@@ -286,9 +286,10 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 {
         .RequireObject => { if c.slots[n - 1].ty == TY_OBJ { next } else { c.step() } },
         .Call(argc) => vm.jit_call(mut c, argc),
         .New(argc) => vm.jit_new(mut c, argc),
-        .Return => c.give_back(),
+        .Return | .ReturnAsync => c.give_back(),
         .Yield => vm.jit_yield(mut c),
         .Await => vm.jit_await(mut c),
+        .AsyncIterNext => c.step_either(4),
         .ResumeMode(t) => c.resumed(t),
         _ => c.step(),
     }
@@ -2333,6 +2334,7 @@ pub fn Jc.call_out(mut c: Jc, argc: u32, to: u64) -> u32 {
     let k = c.exits.len() - 1
     let on = c.a.label()
     c.a.store32_i(mem(R12, c.l.f_pc.to_i32()), (c.pc + 1).to_i32())
+    if c.hands != 0 { c.a.store64_i(mem(R15, WORDS_HANDS * 8), c.hands.to_i32()) }
     let callee = c.home(base)
     c.a.lea(RDX, callee)
     c.a.imm(RCX, argc.to_i64())
@@ -2893,6 +2895,9 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     let v = c.top()
     if c.slots[v].at == AT_HOME || c.slots[v].at == AT_SLOT { c.box_halves(v) }
     let l = c.l
+    let promised = c.op is .ReturnAsync
+    // (an object may be a promise)
+    if promised && c.slots[v].ty == TY_OBJ { return c.step() }
     // the interpreter, for the first frame of a loop of its own and for `new`
     let label = c.a.label()
     let id = c.new_exit(JX_STEP, 0)
@@ -2900,6 +2905,17 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     c.a.cmp64_mi(mem(R12, l.f_ret.to_i32()), 0)
     c.a.jcc(CC_E, label)
     if c.f.catches { c.need_no_handler(label) }
+    if promised {
+        // only where the caller handed on that it need not wait (generator.blood)
+        if c.slots[v].ty <= TY_SOME { c.compare_tag(v, l.obj.to_u8()); c.a.jcc(CC_E, label) }
+        c.a.cmp8_mi(mem(R12, l.f_gen.to_i32()), l.num.to_u8())
+        c.a.jcc(CC_NE, label)
+        c.a.lea(RAX, mem(R12, 1))
+        c.a.sub_m(RAX, mem(R15, l.v_frames))
+        c.a.cmp_m(RAX, mem(R15, WORDS_WOKEN * 8))
+        c.a.jcc(CC_NE, label)
+        c.a.add64_mi(mem(R15, WORDS_WOKEN * 8), -l.frame_size.to_i32())
+    }
     if c.f.derived {
         // `new` gives an object, or the interpreter tells what is wrong
         if c.slots[v].ty <= TY_SOME {
@@ -2922,7 +2938,7 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
         to = mem(RDX, -32)
     }
     let joined = c.a.label()
-    if !c.f.derived && c.slots[v].ty != TY_OBJ {
+    if !promised && !c.f.derived && c.slots[v].ty != TY_OBJ {
         // `new` gives `this` unless an object is returned
         let plain = c.a.label()
         c.a.cmp8_mi(mem(R12, l.f_construct.to_i32()), 0)
