@@ -1,8 +1,8 @@
 /// Promise, the job queue, and AggregateError.
 ///
 /// What waits for a pending promise lies in its `elems`, four values for each `then` or `await`:
-/// `[onFulfilled, onRejected, to, context]`. A handler is a function, undefined, or a suspended coroutine, which then
-/// stands first for both outcomes. `to` says who gets the outcome of the handler: nobody (undefined), a promise that is settled
+/// `[onFulfilled, onRejected, to, context]`. A handler is a function, undefined, or a suspended coroutine or a record of
+/// `Promise.all` (`Vm.combine`), which then stand first for both outcomes. `to` says who gets the outcome of the handler: nobody (undefined), a promise that is settled
 /// directly, or a record `[promise, resolve, reject, shown]`: a capability of another constructor, or, with promise hooks on,
 /// also the promise that the hooks see. Records are arrays without a prototype; combinators keep their state in some, too.
 namespace bode
@@ -236,7 +236,7 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
 @inline
 priv fn Vm.waiting_handler(vm: Vm, onf: Value, onr: Value, st: u8) -> Value {
     if st == 1 { return onf }
-    if onr is .Undef { if onf is .Obj(g) { if vm.objs[g.to_u64()].kind is .Generator { .. } { return onf } } }
+    if onr is .Undef { if onf is .Obj(g) { if vm.objs[g.to_u64()].kind is .Generator { .. } | .Array { .. } { return onf } } }
     onr
 }
 
@@ -306,6 +306,7 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
     }
     if kind == JOB_CALL { let _ = vm.call(func, .Undef, [])?; return }
     if func is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, kind == JOB_REJECTED, arg); return }
+    if func is .Obj(r) && vm.objs[r.to_u64()].kind is .Array { .. } { vm.combine_outcome(r, if arg2 is .Num(i) { i.to_u64() } else { 0 }, kind == JOB_FULFILLED, arg); return }
     let ok = true
     let val = arg
     if func is .Undef {
@@ -333,7 +334,8 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
 /// realm keeps its own.
 pub fn Vm.push_job(mut vm: Vm, move j: Job) {
     if vm.realms.len() > 1 {
-        let r = vm.function_realm(j.func.obj_id()).to_u64()
+        let who = if vm.waiting_record(j.func) is .Some(rec) { vm.rec_get(rec, 3) } else { j.func }
+        let r = vm.function_realm(who.obj_id()).to_u64()
         if vm.realms[r].own_jobs { vm.realms[r].jobs.push(j); return }
     }
     vm.jobs.push(j)
@@ -483,7 +485,11 @@ priv fn Vm.invoke_then(mut vm: Vm, p: Value, args: Vec<Value>) -> Value needs { 
 // ---------------------------------------------------------------- combinators
 
 /// Promise.all (0) / allSettled (1) / any (2) / race (3)
-priv fn Vm.promise_combinator(mut vm: Vm, c: Value, iterable: Value, which: u8) -> Value needs { Io } fails { Throw } {
+priv fn Vm.promise_combinator(mut vm: Vm, f: u32, c: Value, iterable: Value, which: u8) -> Value needs { Io } fails { Throw } {
+    if c is .Obj(co) && co == vm.intr[I_PROMISE] && !vm.node.promise_hooked {
+        let own = vm.find_prop(co, .Atom(A_RESOLVE))
+        if own != NONE && vm.builtin_id(vm.data_value(co.to_u64(), own.to_u64())) == N_PROMISE + 1 { return vm.combine(f, c, iterable) }
+    }
     let (cp, cres, crej) = vm.new_promise_capability(c)?
     vm.handles.push(cp)
     vm.handles.push(cres)
@@ -502,6 +508,107 @@ priv fn Vm.promise_combinator(mut vm: Vm, c: Value, iterable: Value, which: u8) 
         let _ = vm.call(crej, .Undef, [ex])?
     }
     cp
+}
+
+/// `Promise.all` and the like, whose function `f` is, as long as `Promise.resolve` is what it was. The standard gives two functions to `then` of each promise.
+/// If that is the usual `then`, nobody sees them: one record `[count, values, promise, f]` is the handler of all promises, and `to` of a reaction is the index.
+/// The place of the promise becomes undefined as soon as its fate is settled.
+priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs { Io } {
+    let p = vm.new_promise()
+    vm.handles.push(.Obj(p))
+    let values = vm.new_array([])
+    vm.handles.push(.Obj(values))
+    let rec = vm.rec_new([.Num(1.0), .Obj(values), .Obj(p), .Obj(f)])
+    vm.handles.push(.Obj(rec))
+    let r = try {
+        let (it, next) = vm.get_iterator(iterable)?
+        vm.handles.push(it)
+        vm.handles.push(next)
+        let hmark = vm.handles.len()
+        let index: u64 = 0
+        loop {
+            let nv = vm.iter_step(it, next)?
+            if nv is .Empty { break }
+            vm.array_push(values, .Undef)
+            let one = try vm.combine_one(rec, c, nv, index)
+            if one is .Err(_) {
+                let ex = vm.exc
+                let _ = try vm.iter_close(it)
+                vm.exc = ex
+                fail Throw {}
+            }
+            vm.handles.truncate(hmark)
+            index += 1
+        }
+    }
+    if r is .Err(_) {
+        if vm.rec_get(rec, 2) is .Obj(_) { vm.rec_set(rec, 2, .Undef); let ex = vm.exc; vm.reject_promise(p, ex) }
+    } else { vm.combine_count(rec) }
+    .Obj(p)
+}
+
+priv fn Vm.combine_one(mut vm: Vm, rec: u32, c: Value, x: Value, index: u64) needs { Io } fails { Throw } {
+    let np = vm.promise_resolve(c, x)?
+    vm.handles.push(np)
+    let n = vm.rec_count(rec) + 1.0
+    if np is .Obj(o) && vm.promise_as_made(o) {
+        vm.rec_set(rec, 0, .Num(n))
+        vm.add_reaction(o, .Obj(rec), .Undef, .Num(index.to_f64()))
+        return
+    }
+    let one = vm.rec_new([.Obj(rec), .Num(index.to_f64())])
+    vm.handles.push(.Obj(one))
+    let onf = vm.native_closure(N_PROMISE + 92, 1, .Obj(one))
+    vm.handles.push(.Obj(onf))
+    let onr = vm.native_closure(N_PROMISE + 93, 1, .Obj(one))
+    vm.handles.push(.Obj(onr))
+    vm.rec_set(rec, 0, .Num(n))
+    let _ = vm.invoke_then(np, [.Obj(onf), .Obj(onr)])?
+}
+
+/// Promise number `index` has the outcome `x`.
+priv fn Vm.combine_outcome(mut vm: Vm, rec: u32, index: u64, ok: bool, x: Value) needs { Io } {
+    let caller = vm.realm
+    let own = vm.function_realm(vm.rec_get(rec, 3).obj_id())
+    if own != caller { vm.enter_realm(own) }
+    vm.combine_with(rec, index, ok, x)
+    if own != caller { vm.enter_realm(caller) }
+}
+
+priv fn Vm.combine_with(mut vm: Vm, rec: u32, index: u64, ok: bool, x: Value) needs { Io } {
+    let .Obj(p) = vm.rec_get(rec, 2) else { return }
+    let id = vm.builtin_id(vm.rec_get(rec, 3))
+    let v = x
+    if id == N_PROMISE + 4 {
+        let o = vm.new_object()
+        vm.push_prop(o, Prop { key: .Atom(A_STATUS), value: .Str(if ok { A_FULFILLED } else { A_REJECTED }), setter: NONE, flags: F_DEFAULT })
+        vm.push_prop(o, Prop { key: .Atom(if ok { A_VALUE } else { A_REASON }), value: x, setter: NONE, flags: F_DEFAULT })
+        v = .Obj(o)
+    } else if id == N_PROMISE + 6 || ok == (id == N_PROMISE + 5) {
+        // the first one decides
+        vm.rec_set(rec, 2, .Undef)
+        if ok { vm.resolve_promise(p, x) } else { vm.reject_promise(p, x) }
+        return
+    }
+    let values = vm.rec_get(rec, 1).obj_id()
+    vm.rec_set(values, index, v)
+    vm.combine_count(rec)
+}
+
+/// One outcome less to wait for.
+priv fn Vm.combine_count(mut vm: Vm, rec: u32) needs { Io } {
+    let n = vm.rec_count(rec) - 1.0
+    vm.rec_set(rec, 0, .Num(n))
+    if n != 0.0 { return }
+    let id = vm.builtin_id(vm.rec_get(rec, 3))
+    let .Obj(p) = vm.rec_get(rec, 2) else { return }
+    if id == N_PROMISE + 6 { return }
+    let values = vm.rec_get(rec, 1)
+    vm.rec_set(rec, 2, .Undef)
+    if id == N_PROMISE + 5 {
+        let e = vm.make_aggregate_error(values)
+        vm.reject_promise(p, e)
+    } else { vm.resolve_promise(p, values) }
 }
 
 priv fn Vm.perform_combinator(mut vm: Vm, which: u8, c: Value, it: Value, next: Value, cp: Value, cres: Value, crej: Value, pr: Value) needs { Io } fails { Throw } {
@@ -553,6 +660,10 @@ priv fn Vm.combinator_finish(mut vm: Vm, which: u8, values: u32, cres: Value, cr
 pub fn Vm.make_aggregate_error(mut vm: Vm, errors: Value) -> Value {
     let p = vm.proto_of(I_AGGREGATE_ERROR_PROTO)
     let o = vm.alloc(Kind.Error(.Undef), p, CLASS_ERROR)
+    vm.handles.push(.Obj(o))
+    let text = vm.str_value("All promises were rejected")
+    vm.handles.truncate(vm.handles.len() - 1)
+    vm.def_value(o, "message", text, F_HIDDEN)
     vm.put(o, .Atom(A_ERRORS), errors, F_HIDDEN)
     vm.capture_stack(o)
     .Obj(o)
@@ -653,10 +764,10 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             let _ = vm.call(rej, .Undef, [a0])?
             p
         },
-        3 => vm.promise_combinator(this, a0, 0)?,
-        4 => vm.promise_combinator(this, a0, 1)?,
-        5 => vm.promise_combinator(this, a0, 2)?,
-        6 => vm.promise_combinator(this, a0, 3)?,
+        3 => vm.promise_combinator(f, this, a0, 0)?,
+        4 => vm.promise_combinator(f, this, a0, 1)?,
+        5 => vm.promise_combinator(f, this, a0, 2)?,
+        6 => vm.promise_combinator(f, this, a0, 3)?,
         7 => {
             let (p, res, rej) = vm.new_promise_capability(this)?
             vm.handles.push(p)
@@ -735,6 +846,17 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
             .Undef
         },
         83 | 84 | 85 | 86 => vm.combinator_element(k, f, a0)?,
+        92 | 93 => {
+            let one = vm.native_data(f).obj_id()
+            let rec = vm.rec_get(one, 0)
+            let index = vm.rec_get(one, 1)
+            if rec is .Obj(r) && index is .Num(i) {
+                vm.handles.push(rec)
+                vm.rec_set(one, 0, .Undef)
+                vm.combine_outcome(r, i.to_u64(), k == 92, a0)
+            }
+            .Undef
+        },
         50 | 51 | 52 | 53 | 54 | 55 | 56 => vm.native_from_async(k, f, this, base, argc)?,
         87 | 88 => {
             let rec = vm.native_data(f).obj_id()

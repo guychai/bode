@@ -36,6 +36,8 @@ pub const PRIM_SHAPE: u32 = 0xFFFF0000
 /// No further shapes are made for objects with more properties than this.
 pub const SHAPE_PROPS: u64 = 128
 const MAX_SHAPES: u32 = 400000
+/// An object with no more properties than this may lose one from the middle and keep to shared shapes: with more there would be too many orders.
+const PROPS_FEW: u64 = 6
 
 @derive(Copy, Eq, Hash, bind.Pack)
 pub struct ShapeStep { from: u32, key: PropKey, flags: u8 }
@@ -48,6 +50,12 @@ const RECENT_ROOTS: u64 = 256
 @derive(Copy)
 priv struct StepEntry { step: ShapeStep, to: u32 }
 
+/// What an object of shape `from` became with prototype `proto` (as `Obj.proto` has it).
+@derive(Copy)
+priv struct ProtoMove { from: u32, proto: u32, to: u32 }
+
+const RECENT_MOVES: u64 = 256
+const NO_MOVE: ProtoMove = ProtoMove { from: NO_SHAPE, proto: 0, to: NO_SHAPE }
 const RECENT_STEPS: u64 = 1024
 const RECENT_UNDONE: u64 = 256
 
@@ -174,8 +182,10 @@ pub struct Shapes {
     seen: Vec<bool> = []
     /// How often the numbers began anew.
     turn: u64 = 0
-    /// Names taken away lately from the end of an object's properties, by their low bits: `Vm.undo_shape`.
+    /// Names of properties taken away lately, by their low bits: `Vm.goes_often`.
     undone: Vec<u32> = Vec.filled(RECENT_UNDONE, NONE)
+    /// Shapes that objects got lately with another prototype, by a mix of that and the shape before: `Vm.change_proto`.
+    moves: Vec<ProtoMove> = Vec.filled(RECENT_MOVES, NO_MOVE)
     /// Steps taken lately, by a mix of their parts.
     recent_steps: Vec<StepEntry> = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
     /// Roots looked up lately, by the low bits of the prototype.
@@ -458,12 +468,18 @@ pub fn Vm.shape_of(mut vm: Vm, o: u32) -> u32 {
     s
 }
 
-/// Takes away the last property of `o`, if the object may keep its shapes: listeners, for one, come and go with the same few names.
-/// Not the first time for each name, or a table of names in a program would make shapes without end.
-pub fn Vm.undo_shape(mut vm: Vm, o: u32, key: PropKey) -> bool {
+/// Whether the property last taken away with a name like `key` was this one. If not, it is noted now. Listeners, for one, come and go with the
+/// same few names, and their objects may keep to shared shapes. With all names, a table of them in a program would make shapes without end.
+pub fn Vm.goes_often(mut vm: Vm, key: PropKey) -> bool {
     let .Atom(a) = key else { return false }
     let e = a.to_u64() % RECENT_UNDONE
-    if vm.shapes.undone[e] != a { vm.shapes.undone[e] = a; return false }
+    if vm.shapes.undone[e] == a { return true }
+    vm.shapes.undone[e] = a
+    false
+}
+
+/// Takes away the last property of `o`, whose name `goes_often`. False, with nothing done, if the object has a shape of its own.
+pub fn Vm.undo_shape(mut vm: Vm, o: u32) -> bool {
     let oi = o.to_u64()
     let f = vm.shapes.info[place(vm.objs[oi].shape)]
     if f.own { return false }
@@ -473,13 +489,38 @@ pub fn Vm.undo_shape(mut vm: Vm, o: u32, key: PropKey) -> bool {
     true
 }
 
+/// Tells the shape of `o` that property `i`, one of few whose name `goes_often`, is gone: it gets the shape it would have had without it. False if the object is to be a
+/// dictionary.
+pub fn Vm.shape_without(mut vm: Vm, o: u32, i: u64) -> bool {
+    let s = vm.objs[o.to_u64()].shape
+    let f = vm.shapes.info[place(s)]
+    let n = f.count.to_u64()
+    if f.own || n > PROPS_FEW { return false }
+    let to = vm.shape_before(s, i)
+    for k in i + 1..n { let (key, flags) = vm.shape_entry(s, k); to = vm.next_shape(to, key, flags) }
+    if to <= DICT_SHAPE { return false }
+    vm.objs[o.to_u64()].shape = to
+    true
+}
+
 /// To be called when properties, flags or the prototype of `o` changed: caches may have come by it on their way.
 @inline
 pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched { vm.epoch = vm.epoch.wrapping_add(1) } }
 
 pub fn Vm.change_proto(mut vm: Vm, o: u32, p: Value) {
-    vm.store_proto(o.to_u64(), p)
-    vm.shape_again(o)
+    let oi = o.to_u64()
+    let from = vm.objs[oi].shape
+    let proto = proto_word(p)
+    vm.store_proto(oi, p)
+    // servers give each request and response the prototype of their program
+    let e = (from.to_u64() * 37 + proto.to_u64()) % RECENT_MOVES
+    let m = vm.shapes.moves[e]
+    if from > DICT_SHAPE && m.from == from && m.proto == proto { vm.objs[oi].shape = m.to }
+    else {
+        vm.shape_again(o)
+        let to = vm.objs[oi].shape
+        if vm.is_shared(from) && vm.is_shared(to) { vm.shapes.moves[e] = ProtoMove { from, proto, to } }
+    }
     vm.was_changed(o)
 }
 
@@ -703,6 +744,7 @@ pub fn Vm.trim_shapes(mut vm: Vm) {
     vm.shapes.roots.retain { _, to => live[to.to_u64()] }
     vm.shapes.recent = Vec.filled(RECENT_ROOTS, RootEntry { key: 0xFFFFFFFFFFFFFFFF, shape: 0 })
     vm.shapes.recent_steps = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
+    vm.shapes.moves = Vec.filled(RECENT_MOVES, NO_MOVE)
     vm.shapes.trim_at = std.num.max(200000, count * 2)
     vm.shapes.trim_tabled = std.num.max(MAX_TABLED, vm.shapes.tabled * 2)
     // whoever keeps a number for long keeps that of the turn with it, see `lasting_shape`

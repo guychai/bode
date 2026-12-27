@@ -208,7 +208,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
     let Kind.Closure { proto, realm, env, extra, this_tag, this_bits, is_class_ctor, .. } = vm.objs[fo.to_u64()].kind else { return false }
     let pi = proto.to_u64()
     let code = vm.protos[pi].code_at
-    if code == NOT_COMPILED || realm != vm.realm || is_class_ctor || vm.protos[pi].is_async || vm.allocs >= vm.gc_threshold || vm.frames.len() >= vm.max_frames { return false }
+    if code == NOT_COMPILED || realm != vm.realm || is_class_ctor || (vm.protos[pi].is_async && vm.starts_apart()) || vm.allocs >= vm.gc_threshold || vm.frames.len() >= vm.max_frames { return false }
     let this_val = vm.stack[base + 1]
     let new_target = Value.Undef
     if vm.protos[pi].kind == FK_ARROW {
@@ -297,18 +297,22 @@ priv fn Vm.go_on(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
     vm.exec(entry)?
 }
 
-/// Takes the last frame away, which an exception went through.
-priv fn Vm.drop_frame(mut vm: Vm) {
+/// Takes the last frame away, which an exception went through. True if that ends the matter: an async function that did not wait yet, whose
+/// caller gets a rejected promise.
+priv fn Vm.drop_frame(mut vm: Vm) -> bool needs { Io } {
     let fi = vm.frames.len() - 1
+    let p = vm.frames[fi].proto.to_u64()
+    if vm.protos[p].is_async && !vm.protos[p].is_generator && !vm.frames[fi].entry && !vm.terminating { vm.throw_promise(fi); return true }
     let g = vm.frames[fi].gen
     let stepped = vm.is_stepped(fi)
     vm.frames.truncate(fi)
     if stepped { vm.gen_left(g) }
+    false
 }
 
 /// Transfers control to the innermost handler at or above frame `entry`. Returns false (after
 /// popping frames down past `entry`) when there is none.
-pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
+pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool needs { Io } {
     if vm.terminating {
         while vm.handlers.len() > 0 && vm.handlers[vm.handlers.len() - 1].frame.to_u64() >= entry { vm.handlers.truncate(vm.handlers.len() - 1) }
     }
@@ -316,7 +320,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
         let h = vm.handlers[vm.handlers.len() - 1]
         if h.frame.to_u64() >= entry {
             vm.handlers.truncate(vm.handlers.len() - 1)
-            while vm.frames.len() > h.frame.to_u64() + 1 { vm.drop_frame() }
+            while vm.frames.len() > h.frame.to_u64() + 1 { if vm.drop_frame() { vm.handlers.push(h); return true } }
             let fi = h.frame.to_u64()
             vm.frames[fi].pc = h.pc
             vm.frames[fi].env = h.env
@@ -327,7 +331,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool {
         }
     }
     let base = vm.frames[entry].base.to_u64() - 2
-    while vm.frames.len() > entry { vm.drop_frame() }
+    while vm.frames.len() > entry { if vm.drop_frame() { return true } }
     vm.stack.truncate(base + 2)
     false
 }
@@ -1681,6 +1685,11 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             if g is .Obj(_) { vm.gen_left(g); vm.steps_end(g); return false }
             vm.stack.push(result)
         },
+        .ReturnAsync => {
+            let r = vm.pop()
+            if vm.frames[fi].entry { vm.result = vm.do_return(r)?; return true }
+            vm.return_promise(fi, r)?
+        },
         .Throw => {
             let v = vm.pop()
             if vm.node.on { vm.note_throw(v) }
@@ -1868,7 +1877,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .Yield => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
         .YieldRaw => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD_RAW)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
-        .Await => { let v = vm.pop(); vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
+        .Await => { let v = vm.pop(); if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
         .ResumeMode(t) => {
             let m = vm.pop()
             if m is .Num(x) {
@@ -1998,7 +2007,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
 pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target: Value) needs { Io } fails { Throw } {
     let f = vm.stack[base]
     if f is .Obj(fo) {
-        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !vm.is_async_fn_closure(fo) {
+        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, construct, new_target, false)?
             return
@@ -2024,7 +2033,7 @@ pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target:
 /// call_op of a function that needs no unwrapping.
 priv fn Vm.call_direct(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Throw } {
     if vm.stack[base] is .Obj(fo) {
-        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !vm.is_async_fn_closure(fo) {
+        if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, false, .Undef, false)?
             return

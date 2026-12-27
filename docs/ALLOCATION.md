@@ -59,7 +59,7 @@ A program in C (`tools/heap-model` on the branch `trial/heap`) made the same rea
 - **Generations: no.** Of what a server makes 2 to 4 % survive a nursery, but half of what the TypeScript compiler makes. There every such design is slower than marks beside the objects, and
   each needs a write barrier, which is a use after free wherever one is forgotten.
 - **Marks in a table beside the objects, and new objects in the gaps between them: yes.** By the model 8 to 12 ns for an object instead of 14 to 21, at any rate of survival, and pauses of a third.
-- Allocation is about 14 % of the time of a server. What else makes these slow has to be looked for outside the heap.
+- Making, marking and sweeping objects is about 14 % of the time of an Express server ([SERVERS.md](SERVERS.md)). What else makes these slow has to be looked for outside the heap.
 
 ## Next
 

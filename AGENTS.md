@@ -66,6 +66,7 @@ node tools/packagetest.mjs                                # programs and tools f
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
+node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.
