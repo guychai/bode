@@ -1,0 +1,189 @@
+/// Where the parts of an object lie. Everything else asks here for its properties, by their place in the order they were made in, and
+/// puts values into objects through the functions below: what has to happen at every such store is written once.
+/// Machine code has the same in `jit_alloc.blood` and `jit_ops.blood`, with the places from `jit_layout.blood`.
+namespace bode
+
+/// Number of named properties of object `o`.
+@inline
+pub fn Vm.prop_count(vm: Vm, o: u64) -> u64 { vm.objs[o].props.len() }
+
+/// Property `i` of object `o` as a whole.
+@inline
+pub fn Vm.prop_at(vm: Vm, o: u64, i: u64) -> Prop { vm.objs[o].props[i] }
+
+@inline
+pub fn Vm.prop_key(vm: Vm, o: u64, i: u64) -> PropKey { vm.objs[o].props[i].key }
+
+/// The value of a property, or its getter.
+@inline
+pub fn Vm.prop_value(vm: Vm, o: u64, i: u64) -> Value { vm.objs[o].props[i].value }
+
+@inline
+pub fn Vm.prop_flags(vm: Vm, o: u64, i: u64) -> u8 { vm.objs[o].props[i].flags }
+
+@inline
+pub fn Vm.prop_setter(vm: Vm, o: u64, i: u64) -> u32 { vm.objs[o].props[i].setter }
+
+/// Gives a data property another value. Its flags stay.
+@inline
+pub fn Vm.set_prop_value(mut vm: Vm, o: u64, i: u64, v: Value) { vm.objs[o].props[i].value = v }
+
+/// Changes the flags of a property. The caller tells the shape.
+@inline
+pub fn Vm.store_flags(mut vm: Vm, o: u64, i: u64, flags: u8) { vm.objs[o].props[i].flags = flags }
+
+/// Overwrites a property as a whole. The caller tells the shape.
+@inline
+pub fn Vm.store_prop(mut vm: Vm, o: u64, i: u64, p: Prop) { vm.objs[o].props[i] = p }
+
+/// Appends a property without telling the shape or the hash table: for those who know both.
+@inline
+pub fn Vm.append_prop(mut vm: Vm, o: u64, p: Prop) { vm.objs[o].props.push(p) }
+
+/// Gives an object all its properties at once. The caller tells the shape.
+@inline
+pub fn Vm.store_props(mut vm: Vm, o: u64, move props: Vec<Prop>) { vm.objs[o].props = props }
+
+/// Makes room for `n` properties in an object that has none.
+@inline
+pub fn Vm.room_for_props(mut vm: Vm, o: u64, n: u64) { vm.objs[o].props = Vec.with_capacity(n) }
+
+/// Puts a value into the list of an object: an element, a variable of a scope, an internal slot.
+@inline
+pub fn Vm.store_elem(mut vm: Vm, o: u64, i: u64, v: Value) { vm.objs[o].elems[i] = v }
+
+@inline
+pub fn Vm.push_elem(mut vm: Vm, o: u64, v: Value) { vm.objs[o].elems.push(v) }
+
+@inline
+pub fn Vm.append_elems(mut vm: Vm, o: u64, more: Vec<Value>) { vm.objs[o].elems.append_copy(more) }
+
+/// Gives an object another list.
+@inline
+pub fn Vm.store_elems(mut vm: Vm, o: u64, move elems: Vec<Value>) { vm.objs[o].elems = elems }
+
+/// Changes what an object is, or the values it holds besides properties and list.
+@inline
+pub fn Vm.store_kind(mut vm: Vm, o: u64, move kind: Kind) { vm.objs[o].kind = kind }
+
+/// Changes the prototype and nothing else; see `change_proto`.
+@inline
+pub fn Vm.store_proto(mut vm: Vm, o: u64, p: Value) { vm.objs[o].proto = p }
+
+/// Appends an entry to the list of a map or set. Its hash table is the matter of the caller.
+@inline
+pub fn Vm.push_entry(mut vm: Vm, si: u64, key: Value, val: Value) {
+    vm.maps.data[si].keys.push(key)
+    vm.maps.data[si].vals.push(val)
+}
+
+/// Gives an entry of a map another value.
+@inline
+pub fn Vm.store_entry(mut vm: Vm, si: u64, e: u64, val: Value) { vm.maps.data[si].vals[e] = val }
+
+/// A copy of the properties from place `a` to before place `b`.
+pub fn Vm.copy_props(vm: Vm, o: u64, a: u64, b: u64) -> Vec<Prop> { vm.objs[o].props[a..b].to_vec() }
+
+/// Takes all properties away and gives them. The caller tells the shape.
+pub fn Vm.take_props(mut vm: Vm, o: u64) -> Vec<Prop> {
+    vm.objs[o].index = []
+    std.mem.take(mut vm.objs[o].props)
+}
+
+/// Takes the last property away. The caller tells the shape; there must be no hash table.
+@inline
+pub fn Vm.drop_last_prop(mut vm: Vm, o: u64) { let n = vm.prop_count(o); vm.objs[o].props.truncate(n - 1) }
+
+@inline
+pub fn Vm.more_room_for_props(mut vm: Vm, o: u64, n: u64) { vm.objs[o].props.reserve(n) }
+
+/// Bytes an object holds beside itself, for the collector's reckoning.
+pub fn Obj.extra_bytes(o: Obj) -> u64 { o.props.len() * 40 + (if o.kind is .Array { .. } { o.elems.len() * 16 } else { 0 }) }
+
+/// Bytes of an object with all it holds, for heap snapshots.
+pub fn Obj.whole_bytes(o: Obj) -> u64 { 160 + o.props.len() * 40 + o.elems.len() * 16 }
+
+// ---------------------------------------------------------------- finding, adding and removing
+
+/// Up to so many properties are always searched one by one.
+pub const PROPS_LINEAR: u64 = 24
+/// Objects with more properties than this keep a hash table of them (`index`). Those without a shape may do so from `PROPS_LINEAR` on; with a
+/// shape and no more than this, there is no such table: machine code relies on it when it adds a property.
+pub const PROPS_PLAIN: u64 = 64
+
+@overflow(wrap)
+@inline
+priv fn key_hash(k: PropKey) -> u64 {
+    let x: u64 = match k { .Atom(a) => a.to_u64(), .Sym(s) => s.to_u64() + 0x40000000, .Idx(i) => i.to_u64() + 0x9E3779B9 }
+    let h = x * 0x9E3779B97F4A7C15
+    h ^ (h >> 32)
+}
+
+/// Index of an own property in `props`, or NONE.
+pub fn Vm.find_prop(vm: Vm, o: u32, key: PropKey) -> u32 {
+    let obj = vm.objs[o.to_u64()]
+    let n = obj.props.len()
+    if n > PROPS_LINEAR && obj.index.len() > 0 { return vm.find_indexed(o, key) }
+    match key {
+        .Atom(a) => { for i in 0..n { if obj.props[i].key is .Atom(b) { if a == b { return i.to_u32() } } } },
+        .Sym(a) => { for i in 0..n { if obj.props[i].key is .Sym(b) { if a == b { return i.to_u32() } } } },
+        .Idx(a) => { for i in 0..n { if obj.props[i].key is .Idx(b) { if a == b { return i.to_u32() } } } },
+    }
+    NONE
+}
+
+priv fn Vm.find_indexed(vm: Vm, o: u32, key: PropKey) -> u32 {
+    let obj = vm.objs[o.to_u64()]
+    let mask = obj.index.len() - 1
+    let i = key_hash(key) & mask
+    loop {
+        let at = obj.index[i]
+        if at == NONE { return NONE }
+        if obj.props[at.to_u64()].key == key { return at }
+        i = (i + 1) & mask
+    }
+}
+
+/// Appends a property (caller ensures it is absent).
+pub fn Vm.push_prop(mut vm: Vm, o: u32, p: Prop) {
+    let oi = o.to_u64()
+    vm.append_prop(oi, p)
+    let n = vm.prop_count(oi)
+    if vm.objs[oi].shape > DICT_SHAPE {
+        let s = if n > SHAPE_PROPS { DICT_SHAPE } else { vm.next_shape(vm.objs[oi].shape, p.key, p.flags) }
+        vm.objs[oi].shape = s
+    }
+    if vm.objs[oi].watched { vm.epoch = vm.epoch.wrapping_add(1) }
+    if n <= PROPS_LINEAR || (n <= PROPS_PLAIN && vm.objs[oi].index.len() == 0 && vm.objs[oi].shape != DICT_SHAPE) { return }
+    if n * 2 > vm.objs[oi].index.len() { vm.build_index(o); return }
+    let mask = vm.objs[oi].index.len() - 1
+    let i = key_hash(p.key) & mask
+    while vm.objs[oi].index[i] != NONE { i = (i + 1) & mask }
+    vm.objs[oi].index[i] = (n - 1).to_u32()
+}
+
+/// Makes the hash table of an object's properties, with room for as many again.
+priv fn Vm.build_index(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let n = vm.prop_count(oi)
+    let cap: u64 = 32
+    while cap < n * 4 { cap = cap * 2 }
+    let index: Vec<u32> = Vec.filled(cap, NONE)
+    for j in 0..n {
+        let i = key_hash(vm.prop_key(oi, j)) & (cap - 1)
+        while index[i] != NONE { i = (i + 1) & (cap - 1) }
+        index[i] = j.to_u32()
+    }
+    vm.objs[oi].index = index
+}
+
+/// Removes property at index `i`, keeping insertion order.
+pub fn Vm.remove_prop(mut vm: Vm, o: u32, i: u32) {
+    let oi = o.to_u64()
+    if i.to_u64() + 1 == vm.prop_count(oi) && vm.undo_shape(o, vm.prop_key(oi, i.to_u64())) { return }
+    let _ = try vm.objs[oi].props.remove(i.to_u64())
+    vm.reshaped(o)
+    // deleted keys mark a dictionary
+    vm.objs[oi].shape = DICT_SHAPE
+    if vm.prop_count(oi) > PROPS_LINEAR { vm.build_index(o) } else { vm.objs[oi].index = [] }
+}

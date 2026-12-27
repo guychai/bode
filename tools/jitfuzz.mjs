@@ -444,6 +444,79 @@ ${this.block(0)}${this.loop(0, '  ')}  return [x, y, z, c, up, arr, o, ta, s, in
   }
 }
 
+/** Functions that do nothing but change objects: properties come, go and change what they are, on objects of all kinds, and all are told in the end. */
+class ObjectMaker {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 500 + k); this.k = k; }
+  name() { const r = this.r; return r.chance(0.8) ? `k${r.int(7)}` : r.of(['length', 'name', 'constructor', 'late', 'x']); }
+  key() { const r = this.r, x = r.int(12); return x < 7 ? `["k${r.int(7)}"]` : x < 9 ? `[KS[${r.int(5)}]]` : x < 10 ? `[${r.int(6)}]` : x < 11 ? '["n" + (i % 40)]' : `["k" + (i % ${1 + r.int(9)})]`; }
+  at() { return this.r.chance(0.6) ? `.${this.name()}` : this.key(); }
+  /** The key of `at` as a value. */
+  static value(at) { return at[0] === '.' ? `"${at.slice(1)}"` : at.slice(1, -1); }
+  object() { const r = this.r; return r.chance(0.5) ? 'o' : r.of(['p', 'q', 'os[i % os.length]', 'os[(i * 7) % os.length]', 'Object(Object.getPrototypeOf(o))']); }
+  datum() { const r = this.r; return r.of(['i', 'i', 'i + 0.5', 'a', 'b', '"s" + i', 'null', 'undefined', 'p', '[i]', '{ k1: i }', '() => i', String(r.int(100))]); }
+  attributes() { const r = this.r; let t = ''; for (const n of ['writable', 'enumerable', 'configurable']) if (r.chance(0.7)) t += `, ${n}: ${r.chance(n === 'configurable' ? 0.85 : 0.6)}`; return t; }
+  accessor() {
+    const r = this.r, get = r.of(['get() { return this === undefined ? 0 : i0; }', 'get() { return i0 + 1; }', 'get: undefined']), set = r.of(['set(v) { told.push(text(v, 2)); }', 'set: undefined']), x = r.int(3);
+    return (x === 0 ? get : x === 1 ? set : `${get}, ${set}`) + this.attributes().replace(/, writable: \w+/, '');
+  }
+  made() {
+    const r = this.r, n = r.of([0, 1, 2, 2, 3, 3, 4, 5, 8, 12, 30]), from = r.int(3);
+    const list = Array.from({ length: n }, (_, j) => `${j + from < 7 ? 'k' : 'm'}${j + from}: ${r.chance(0.8) ? this.datum() : 'i0'}`).join(', ');
+    switch (r.int(13)) {
+      case 0: case 1: case 2: case 3: return `{ ${list} }`;
+      case 4: return `{ ${list}${n ? ', ' : ''}get g() { return this.k1; }, ["c" + (i & 3)]: i }`;
+      case 5: return `{ __proto__: ${r.of(['p', 'null', 'q'])}${n ? ', ' : ''}${list} }`;
+      case 6: return `Object.assign(Object.create(${r.of(['p', 'null', 'Shared'])}), { ${list} })`;
+      case 7: return `Object.assign([1, 2, 3], { ${list} })`;
+      case 8: return `Object.assign(${r.of(['() => i', 'function named(x) {}', 'class { static k2 = i; }'])}, { k1: i, k5: 2 })`;
+      case 9: return `new (class extends Holder { k1 = i; k2 = 3; k3 = "f"; })(i)`;
+      case 10: return `{ ...${r.of(['p', 'q', 'o'])}, k3: i }`;
+      case 11: return `JSON.parse(JSON.stringify([{ ${list} }, { ${list} }]))[1]`;
+      default: return `${r.of(['new Map()', 'new Date(0)', '/x/g', 'new Error("e")', 'Object("ab")', 'Promise.resolve(1)', '(function () { return arguments; })(1, i)', 'small.bind(null, i)', 'new Uint8Array(3)', 'new Proxy({ k1: 1 }, {})'])}`;
+    }
+  }
+  act() {
+    const r = this.r, o = this.object(), at = this.at(), key = ObjectMaker.value(at);
+    switch (r.int(28)) {
+      case 0: case 1: case 2: case 3: case 4: case 5: return `${o}${at} = ${this.datum()};`;
+      case 6: case 7: case 8: return `told.push(text(${o}${at}, 1));`;
+      case 9: return `${o}${at} += 1;`;
+      case 10: case 11: case 12: return `delete ${o}${at};`;
+      case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${this.attributes()} });`;
+      case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
+      case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
+      case 18: return `if (i % 9 === ${r.int(9)}) Object.${r.of(['freeze', 'seal', 'preventExtensions'])}(${o});`;
+      case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
+      case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `Object.isSealed(${o})`])});`;
+      case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
+      case 22: return `{ const { ${this.name()}: u, ...rest } = ${o}; told.push(text(u, 2), text(rest, 1)); }`;
+      case 23: return `os[i % os.length] = ${this.made()};`;
+      case 24: return `for (let j = 0; j < ${r.of([5, 30, 70, 140])}; j++) ${o}["n" + j] = j;`;
+      case 25: return `os.push(${r.of([`{ ...${o} }`, `Object.assign({}, ${o})`, `Object.create(${o})`, `JSON.parse(JSON.stringify(shown(${o})))`])}); if (os.length > 12) os.shift();`;
+      case 26: return `${r.of(['p', 'q'])} = ${this.made()};`;
+      default: return `Object.assign(${o}, ${this.object()});`;
+    }
+  }
+  make() {
+    const r = this.r, acts = (n) => Array.from({ length: n }, () => `    try { ${this.act()} } catch (e) { told.push(e.name); }\n`).join('');
+    const few = Array.from({ length: 2 + r.int(3) }, () => { const at = this.at(); return r.of([`t = o${at}`, `o${at} = i`, `o${at} = "" + i`, `t = p${at}; o${at} = t`]); }).join('; ');
+    return `function f${this.k}(a, b, c) {
+  const told = []; let i = 0, i0 = 0, t = 0, p = ${this.made()}, q = { k1: 1 }, o = p;
+  const os = [${this.made()}, ${this.made()}, ${this.made()}, p, q];
+  const quick = (o, p, i) => { ${few}; return t; };
+  for (i = 0; i < ${r.of([20, 60, 150])}; i++) {
+    o = os[i % os.length];
+${acts(4 + r.int(9))}    if (i % 3 === 0) o = ${this.made()};
+    try { told.push(text(quick(o, p, i), 1)); } catch (e) { told.push(e.name); }
+${acts(1 + r.int(4))}    if (told.length > 1000) { log(told.join()); told.length = 0; }
+  }
+  log(told.join());
+  return [...os, o, p, q].map(whole).join("\\n");
+}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
 class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
@@ -554,6 +627,15 @@ function text(v, d) {
   if (Array.isArray(v) || ArrayBuffer.isView(v)) { let t = '['; for (let i = 0; i < Math.min(v.length, 24); i++) t += (i in v ? text(v[i], d + 1) : 'hole') + ','; return t + v.length + ']'; }
   let t = '{'; for (const k of Object.keys(v)) { let w; try { w = v[k]; } catch (e) { w = e; } t += k + ':' + text(w, d + 1) + ','; } return t + '}';
 }
+/** An object with all its properties, in order, and what they are. */
+function whole(o) {
+  if (Object(o) !== o) return text(o, 1);
+  let t = Object.isExtensible(o) ? "{" : "{!"; const up = Object.getPrototypeOf(o);
+  for (const k of Reflect.ownKeys(o)) { if (k === "stack") continue; const d = Reflect.getOwnPropertyDescriptor(o, k); t += String(k) + (d.writable ? "w" : "") + (d.enumerable ? "e" : "") + (d.configurable ? "c" : "") + (d.get ? "G" : "") + (d.set ? "S" : "") + ":" + ("value" in d ? text(shown(d.value), 1) : "") + ","; }
+  return t + "}" + (up === null ? "null" : up === Object.prototype ? "" : Reflect.ownKeys(up).length);
+}
+/** What may be told of a value without running code of it that never ends. */
+function shown(v) { return v instanceof Error ? v.name : typeof v === "function" ? "function" : v; }
 function log(v) { if (logs++ < 400) out.push(text(v, 0)); }
 function run(name, f, ...a) {
   out = []; logs = 0; calls = 0; closed = 0; fakes = 0;
@@ -565,10 +647,13 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
+/** So many functions has a program: six over numbers, lists and calls, and the rest over the properties of objects. */
+const FUNCTIONS = 8;
+
 function program(seed, keepOnly) {
-  const n = 6;
+  const n = FUNCTIONS;
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new Maker(seed, k).make();
+  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new (k < 6 ? Maker : ObjectMaker)(seed, k).make();
   const r = new Random(seed ^ 0x55555);
   for (let round = 0; round < 4; round++) for (let k = 0; k < n; k++) {
     const a = r.of(ARGS), b = r.of(ARGS);
@@ -624,8 +709,9 @@ async function test(seed, dir) {
   let bad = await check(program(seed), file);
   if (!bad) { rmSync(file); return true; }
   // which functions are needed for it
-  let set = new Set([0, 1, 2, 3, 4, 5]);
-  for (const k of [0, 1, 2, 3, 4, 5]) {
+  const all = Array.from({ length: FUNCTIONS }, (_, k) => k);
+  let set = new Set(all);
+  for (const k of all) {
     const less = new Set(set);
     less.delete(k);
     if (less.size === 0) break;
@@ -634,7 +720,7 @@ async function test(seed, dir) {
   }
   mkdirSync(keep, { recursive: true });
   const kept = join(keep, `${seed}.js`);
-  writeFileSync(kept, program(seed, set.size === 6 ? undefined : set));
+  writeFileSync(kept, program(seed, set.size === FUNCTIONS ? undefined : set));
   console.log(`seed ${seed}: ${bad.text}\n    in ${kept}`);
   return false;
 }
