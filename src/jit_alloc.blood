@@ -608,14 +608,7 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let l = c.l
     let s = c.object_at(x)
     c.need_plain(x, s, shape)
-    let bytes = room_for(n * 16)
-    c.allocate(bytes)
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
-    c.a.store32_i(mem(RBX, l.array_len.to_i32()), n.to_i32())
-    c.a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
-    c.set_proto(p, 0)
-    c.give_room(l.o_elems, n, bytes, 16)
-    c.stamp(NO_SHAPE, CLASS_ARRAY)
+    let room = c.make_array(p, n, n)
     let like: Vec<Value> = []
     let o = c.object(x).to_u64()
     if values {
@@ -634,7 +627,7 @@ pub fn Vm.jit_keys(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
     let made = c.name_made_here(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: made, v: 0, r1: RBX, r2: NO_REG })
     c.add_fact(Fact { kind: CA_ARRAY, slot: made, v: 0, r1: NO_REG, r2: NO_REG })
-    if n <= LIST_MOST.to_u64() { c.know_list(made, move like, bytes / 16) }
+    if n <= LIST_MOST.to_u64() { c.know_list(made, move like, room) }
     c.pc + 1
 }
 
@@ -924,20 +917,29 @@ pub fn Vm.jit_new_array(mut vm: Vm, mut c: Jc, n: u32) -> u32 {
     // one that another is spread into gets some room
     let at = c.at.start + c.pc.to_u64()
     let spread = n < 8 && c.pc.to_u64() + 3 < c.f.ways.len() && vm.jit_op_at(at + 2) is .ArraySpread
-    let bytes = room_for(if spread { 128 } else { n.to_u64() * 16 })
-    c.allocate(bytes)
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
-    c.a.store32_i(mem(RBX, l.array_len.to_i32()), 0)
-    c.a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
-    c.set_proto(p, 0)
-    c.give_room(l.o_elems, 0, bytes, 16)
-    c.stamp(NO_SHAPE, CLASS_ARRAY)
+    let room = c.make_array(p, 0, if spread { 8 } else if n == 0 { NEAR + 1 } else { n.to_u64() })
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
-    c.know_list(id, [], bytes / 16)
+    c.know_list(id, [], room)
     c.pc + 1
+}
+
+/// Takes an array of prototype `p` with room for `room` elements, of which the caller writes the first `len` at rbp: it is `allocate` with all its rules, and
+/// changes rax too. How many it has room for: a few are in the object itself (`Vm.elems_out`).
+pub fn Jc.make_array(mut c: Jc, p: u32, len: u64, room: u64) -> u64 {
+    let l = c.l
+    let bytes = if room <= NEAR { 0 } else { room_for(room * 16) }
+    c.allocate(bytes)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
+    c.a.store32_i(mem(RBX, l.array_len.to_i32()), len.to_i32())
+    c.a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
+    c.set_proto(p, 0)
+    if bytes == 0 { c.a.lea(RBP, mem(RBX, l.o_vals.to_i32())) }
+    c.give_room(l.o_elems, len, bytes, 16)
+    c.stamp(NO_SHAPE, CLASS_ARRAY)
+    if bytes == 0 { NEAR } else { bytes / 16 }
 }
 
 /// Longest array whose elements are followed while it is made.
@@ -955,9 +957,17 @@ pub fn Jc.know_list(mut c: Jc, id: u32, move like: Vec<Value>, room: u64) {
 priv fn Jc.append(mut c: Jc, d: u8, n: u8, v: u64, slow: u32) {
     let l = c.l
     let elems = l.o_elems.to_i32()
+    let room = c.a.label()
     c.a.load64(n, mem(d, elems + 8))
     c.a.cmp_m(n, mem(d, elems + 16))
+    c.a.jcc(CC_B, room)
+    // or they are in the object itself, and there is room
+    c.a.cmp_i(n, NEAR.to_i32())
     c.a.jcc(CC_AE, slow)
+    c.a.lea(RCX, mem(d, l.o_vals.to_i32()))
+    c.a.cmp_m(RCX, mem(d, elems))
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(room)
     c.a.cmp32_m(n, mem(d, l.array_len.to_i32()))
     c.a.jcc(CC_NE, slow)
     c.a.mov(RCX, n)
@@ -1473,21 +1483,14 @@ pub fn Vm.jit_rest(mut vm: Vm, mut c: Jc, i: u32) -> u32 {
         let n = if c.at.argc > i { (c.at.argc - i).to_u64() } else { 0 }
         if n > LIST_MOST.to_u64() { return c.step() }
         let first = c.at.base + 2 + i.to_u64()
-        let bytes = room_for(n * 16)
-        c.allocate(bytes)
-        c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
-        c.a.store32_i(mem(RBX, l.array_len.to_i32()), n.to_i32())
-        c.a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
-        c.set_proto(p, 0)
-        c.give_room(l.o_elems, n, bytes, 16)
-        c.stamp(NO_SHAPE, CLASS_ARRAY)
+        let room = c.make_array(p, n, n)
         let like: Vec<Value> = []
         for j in 0..n { c.store_slot(mem(RBP, (j * 16).to_i32()), first + j); like.push(c.slots[first + j].hint) }
         c.push_reg(TY_OBJ, RSI)
         let id = c.name_made_here(c.top())
         c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
         c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
-        c.know_list(id, move like, bytes / 16)
+        c.know_list(id, move like, room)
         return c.pc + 1
     }
     let i = i.to_i32()

@@ -28,7 +28,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `gc.blood` | Mark-sweep collector |
 | `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
-| `shape.blood` | Object shapes and inline caches |
+| `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
+| `shape.blood` | Object shapes with their tables of keys, and inline caches |
 | `fuse.blood` | Fused instructions |
 | `names.blood` | Names used by each function, for capture analysis |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
@@ -69,13 +70,19 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
-- `Obj { kind, proto, props: Vec<Prop>, elems, index (hash, built past 24 props, or 64 for an object with a shape), shape, extensible, class }`.
-  `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`. For an accessor,
-  `value` is the getter and `setter` is the setter.
+- `Obj { shape, extensible, mark, watched, class, proto, count, vals: [Value; 3], kind, elems }` takes 128 bytes, two lines of cache. `proto` is a number
+  (`vm.proto_at` gives the value). **Properties** are in two places: the *values* in the object, the first three (`NEAR`) in `vals` and the others in `elems`; the
+  *keys and flags* in the table of its shape. Reach them by place, through the functions of `object.blood`: `prop_value(o, i)`, `prop_key`, `prop_flags`, `prop_at` (a whole `Prop`),
+  `set_prop_value`, `push_prop`, `remove_prop`. `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`.
+- Kinds that use `elems` for something else (`keeps_list`: arrays, bound functions, promises, …) have an object of kind `Values` in the third value once they have more than three
+  named properties. It holds that value and all after it as if they were its own (`value_home`), and the object is then always a dictionary, so machine code never meets this.
+- The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
-  Arrays keep dense elements in `Obj.elems`, environments their slots. Sparse elements, or elements with non-default flags,
-  go in `props`.
+  Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
+  lie like the values of properties, but it has no shape.
+- Arrays that machine code makes with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
+  `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
 
 ## What makes it fast
@@ -90,8 +97,10 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Fused instructions** (`fuse.blood`): the first of a frequent sequence is overwritten with one that does all
   of it. The others stay in place, so jump targets and positions keep their meaning.
 - **Inline caches** (`shape.blood`): a property instruction that runs a second time turns into one with a cache
-  of the object's shape. Whoever changes `props`, `proto` or `extensible` has to use `push_prop`,
-  `remove_prop`, `put` or `change_proto`, or call `reshaped`. Storing into `props[i].value` is free.
+  of the object's shape. Whoever changes properties, `proto` or `extensible` has to use `push_prop`,
+  `remove_prop`, `set_flags`, `put` or `change_proto`. Storing a value (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
+  Every object with a property has a shape. Shapes along one line of added properties share a table of keys; each knows how many are its own. A dictionary, and a
+  prototype that changes, has a shape and a table to itself, changed in place.
 - **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
   functions. Parameters that are plain locals stay where the caller pushed them (`FuncProto.args_in_place`).
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
@@ -298,7 +307,7 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 - A module has two protos: `init` instantiates hoisted functions at link time, `body` is the code
   (an async function when it contains top-level await).
 - Namespace objects are `Kind.ModuleNs`: prop i reads slot `slots[i]` of `envs[i]`. Read them
-  through `get`/`get_own_property`, never through `props[i].value`.
+  through `get`/`get_own_property`, never through `prop_value`.
 - **Host hooks** (`module_host.blood`): `host_resolve(specifier, referrer) -> key`,
   `host_load(key, type) -> module id` and `host_import_meta(key, meta)`. Keys are opaque strings.
   `new_synthetic_module` builds JSON, built-in and CommonJS-style modules. Loading is synchronous;
@@ -1192,8 +1201,8 @@ xmm1 within an instruction; the others hold values. Numbers are kept as integers
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
-It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Objects without a shape have their
-properties looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
+It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Dictionaries have the keys of
+their own table looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
 
 **Taking back the last property** (`undo_shape`): `Shapes.before` remembers from which shape one was made, so an object whose last property is deleted has its earlier
