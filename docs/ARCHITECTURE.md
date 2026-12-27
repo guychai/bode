@@ -94,7 +94,9 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`).
 - **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
 - **Start-up**: `lib/` is parsed when required, but its functions are compiled at their first call
-  (`defer.blood`). A compile error in a library function therefore only shows when it is called.
+  (`defer.blood`), and most of their bodies are not even parsed before: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's parser agrees that
+  they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With `BODE_DEV_LIB` all is parsed.
+  An error in a library function therefore only shows when it is called.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, and takes chunks from descriptors. Each does the usual case and otherwise says that it did not: the
   library then falls back to its JavaScript, which also makes the errors.
@@ -451,15 +453,34 @@ it does what nghttp2 does as Node uses it, down to the texts in GOAWAY frames, b
 
 ## Workers
 
-A worker thread is a process of its own (`bode --bode-worker`), because the engine has one heap per process.
-`lib/internal/worker.js` starts it with a socket as descriptor 3, which carries control messages: the script,
-standard streams, errors, requests, the exit code. It dies with its parent.
+A worker thread is a process of its own, because the engine has one heap per process. `lib/internal/worker.js` gives it a socket as
+descriptor 3, which carries control messages: the script, standard streams, errors, requests, the exit code. It dies with its parent.
 
+- **The nursery** (`lib/internal/worker/nursery.js`). Only the first thread of a program is started like a program (`bode --bode-nursery`). Before it
+  hears what it is to do, it forks a process that loads what every thread needs and then waits: each further thread is a fork of that one, which costs a few
+  milliseconds and shares most of its memory. The program keeps no descriptor of the nursery open but connects to it for each thread, over a socket whose
+  name the system made up; both sides look at the process id of the other. The answer is the id of the new process, which the fork itself gives before it reads anything: so an end
+  without an answer means that there is no such process, whenever the nursery was killed. The forks are made with
+  `CLONE_PARENT` (`fork_sibling` in `src/node_share.blood`) and so are children of the program, which waits for them and kills them as before; for the
+  same reason the nursery may end at any time, and does after ten seconds without work. A request that gets no answer is done the long way (`--bode-worker`).
+  - A nursery serves threads with the same options, the same variables that count while bode starts, and the same limits, ids, directory, umask and standard
+    streams (`surroundings`). Otherwise the next thread brings a new one.
+  - A fork starts over with everything that must not be common: `sys.fork` seeds the generator behind `Math.random()` from the
+    system, `forget()` drops the pool of random bytes, `forked()` sets the environment and process ids, and `renew()` the clocks. A module that has such state must be
+    added to `begin()`.
+  - Whatever the nursery loads is loaded before the thread knows who it is. A module that copies the state of the thread when it loads takes it from
+    `settledState()` of `internal/worker.js`, which throws there. Without that a thread would take itself for the program, run the program's part and start threads without end.
+    `tests/smoke/worker_state.js` checks what a thread knows of itself, whichever way it came about.
+  - The nursery has one thread and never more: a process with others cannot be forked safely, and then `serve` does not.
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
   one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
+  A frame has 16 bytes in front: length of the body, number of descriptors, length of a body in shared memory, kind. Plain data is written by
+  `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
+  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
+  and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
-- **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and a thread costs a
+- **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and the first thread costs a
   process start.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
   word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
