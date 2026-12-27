@@ -50,7 +50,8 @@ priv fn Compiler.gpatch(mut c: Compiler, at: u32, target: u32) {
         .ResumeMode(_) => Op.ResumeMode(target),
         .AsyncIterCloseCall(_) => Op.AsyncIterCloseCall(target),
         .AsyncIterCloseQuietCall(_) => Op.AsyncIterCloseQuietCall(target),
-        .AsyncIterStep(_) => Op.AsyncIterStep(target),
+        .AsyncIterNext(_) => Op.AsyncIterNext(target),
+        .JmpIfTrue(_) => Op.JmpIfTrue(target),
         .TryStart(_) => Op.TryStart(target),
         .TryStartBelow(_) => Op.TryStartBelow(target),
         .Jmp(_) => Op.Jmp(target),
@@ -220,9 +221,15 @@ pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, lef
     c.fns[fi].ctl.push(Ctl.AsyncIter)
     let bi = c.push_breakable(labels, true)
     let top = c.here()
-    let _ = c.emit(Op.AsyncIterNext)
+    // (V8 has the place of the variable)
+    c.set_pos(c.for_target(left))
+    let jnext = c.emit(Op.AsyncIterNext(0))
     c.emit_await()
-    let jdone = c.emit(Op.AsyncIterStep(0))
+    let _ = c.emit(Op.RequireObject)
+    let _ = c.emit(Op.GetPropKeep(A_DONE))
+    let jdone = c.emit(Op.JmpIfTrue(0))
+    let _ = c.emit(Op.GetProp(A_VALUE))
+    c.gpatch(jnext, c.here())
     let jtry = c.emit(Op.TryStartBelow(0))
     c.fns[fi].ctl.push(Ctl.Try)
     let opened2 = c.open_for_scope(left)
@@ -259,9 +266,10 @@ pub fn Compiler.compile_for_await_of(mut c: Compiler, move labels: Vec<u32>, lef
     let jend = c.emit(Op.Jmp(0))
     c.pop_breakable(bi, brk)
     let _ = c.fns[fi].ctl.pop() ?? Ctl.Env
-    let h4 = c.here()
-    c.gpatch(jdone, h4)
-    c.gpatch(jend, h4)
+    // [iter next result]
+    c.gpatch(jdone, c.here())
+    for _ in 0..3u32 { let _ = c.emit(Op.Pop) }
+    c.gpatch(jend, c.here())
 }
 
 // ---------------------------------------------------------------- closures
@@ -653,8 +661,8 @@ pub fn Vm.op_async_iter_close_call(mut vm: Vm, fi: u64, t: u32, quiet: bool) nee
 // Once anything else was queued, or the generator has to wait, the promise is made after all and everything takes its usual way.
 
 /// The next value of the loop in frame `fi`, whose body then comes next, or a promise to wait for. False with nothing done if `next` has to be called.
-pub fn Vm.async_step(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
-    if !vm.may_pass(fi) { return false }
+pub fn Vm.async_step(mut vm: Vm, fi: u64, to: u32) -> bool needs { Io } fails { Throw } {
+    if !vm.may_pass(fi) || !vm.results_have_no_then() { return false }
     let n = vm.stack.len()
     let .Obj(g) = vm.stack[n - 2] else { return false }
     let .Generator { slot: s32, kind } = vm.objs[g.to_u64()].kind else { return false }
@@ -662,7 +670,7 @@ pub fn Vm.async_step(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
     let own = place_word(fi)
     if kind == GK_ASYNC_FROM_SYNC && vm.builtin_id(vm.stack[n - 1]) == N_GENERATOR + 20 {
         let hmark = vm.handles.len()
-        let r = try vm.async_list_step(fi, g)
+        let r = try vm.async_list_step(fi, g, to)
         vm.handles.truncate(hmark)
         return r?
     }
@@ -675,13 +683,13 @@ pub fn Vm.async_step(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
     let r = try vm.gen_resume(g, 0, .Undef)
     let on = vm.jit.words[WORDS_WOKEN.to_u64()] != 0
     let gives = if r is .Ok(v) { v is .Empty && vm.gens.data[slot].susp != SUSP_AWAIT } else { false }
-    if on && gives && vm.gens.data[slot].queue.len() == 3 {
+    if on && gives && vm.gens.data[slot].queue.len() == 3 && vm.results_have_no_then() {
         vm.gens.data[slot].queue.clear()
         vm.gens.data[slot].state = GS_YIELD
         vm.jit.words[WORDS_WOKEN.to_u64()] = own
         vm.jit.words[WORDS_PASSED.to_u64()] = 1
         vm.stack.push(vm.gens.data[slot].sent)
-        vm.frames[fi].pc += 3
+        vm.frames[fi].pc = to
         return true
     }
     let settles = gives || !(r is .Ok(.Empty))
@@ -698,7 +706,7 @@ pub fn Vm.async_step(mut vm: Vm, fi: u64) -> bool needs { Io } fails { Throw } {
 }
 
 /// The same for the iterator `g` that makes one that knows nothing of promises into an async one.
-priv fn Vm.async_list_step(mut vm: Vm, fi: u64, g: u32) -> bool needs { Io } fails { Throw } {
+priv fn Vm.async_list_step(mut vm: Vm, fi: u64, g: u32, to: u32) -> bool needs { Io } fails { Throw } {
     let (it, next) = (vm.gen_data(g), vm.gen_sent(g))
     let own = vm.jit.words[WORDS_WOKEN.to_u64()]
     let r = try {
@@ -714,7 +722,7 @@ priv fn Vm.async_list_step(mut vm: Vm, fi: u64, g: u32) -> bool needs { Io } fai
             (done, vm.get(ro, .Atom(A_VALUE))?)
         }
     }
-    let on = vm.jit.words[WORDS_WOKEN.to_u64()] == own
+    let on = vm.jit.words[WORDS_WOKEN.to_u64()] == own && vm.results_have_no_then()
     if r is .Ok((false, v)) && on {
         let x = v
         let direct = true
@@ -730,7 +738,7 @@ priv fn Vm.async_list_step(mut vm: Vm, fi: u64, g: u32) -> bool needs { Io } fai
         if direct {
             vm.jit.words[WORDS_PASSED.to_u64()] = 1
             vm.stack.push(x)
-            vm.frames[fi].pc += 3
+            vm.frames[fi].pc = to
             return true
         }
     }
@@ -756,20 +764,6 @@ pub fn Vm.steps_async(vm: Vm, fi: u64) -> Option<bool> {
     let q = vm.gens.data[slot.to_u64()].queue.view_of()
     if q.len() < 3 || !(q[2] is .Undef) { return .None }
     .Some(if q[1] is .Num(x) { x != 0.0 } else { false })
-}
-
-pub fn Vm.op_async_iter_step(mut vm: Vm, fi: u64, t: u32) needs { Io } fails { Throw } {
-    let n = vm.stack.len()
-    let r = vm.stack[n - 1]
-    let .Obj(ro) = r else { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
-    let d = vm.get(ro, .Atom(A_DONE))?
-    if vm.to_boolean(d) {
-        vm.stack.truncate(n - 3)
-        vm.frames[fi].pc = t
-        return
-    }
-    let v = vm.get(ro, .Atom(A_VALUE))?
-    vm.stack[n - 1] = v
 }
 
 /// GetIterator(obj, async)

@@ -8,7 +8,7 @@
 namespace bode
 
 pub const JOB_THENABLE: u8 = 2
-/// Calls `func` with no arguments (queueMicrotask).
+/// Calls `func` (queueMicrotask), with `arg` if that is not undefined.
 pub const JOB_CALL: u8 = 3
 
 /// `func` is what was waiting (undefined without a handler), `arg` the value, and `arg2` the `to` above.
@@ -30,6 +30,9 @@ pub struct PromiseState {
     no_then: u32 = NO_SHAPE
     /// The job at work is the last one of its queue.
     alone: bool = false
+    /// The frame whose next `await` is to have this async context again (`context_changes`).
+    back: u64 = 0xFFFFFFFF
+    context: Value = Value.Undef
 }
 
 // An async function that goes on after an `await` is a job, whose frame is the first one of it. If it awaits again, something that has its outcome
@@ -47,9 +50,34 @@ pub fn Vm.note_woken(mut vm: Vm) {
 @inline
 pub fn Vm.waits_again(mut vm: Vm) { vm.jit.words[WORDS_WOKEN.to_u64()] = 0 }
 
+/// The code at work sets another async context for what comes after it. Who waits for that code keeps the one there was when it began to wait. Where an `await`
+/// has passed in between, that is the present one, but the frame is still to come to its `await`. All that wait above it have the same one.
+pub fn Vm.context_changes(mut vm: Vm) {
+    if vm.jit.words[WORDS_WOKEN.to_u64()] == 0 { return }
+    vm.waits_again()
+    let passed = vm.jit.words[WORDS_PASSED.to_u64()] != 0
+    let i = vm.frames.len()
+    while i > 1 {
+        i -= 1
+        if vm.steps_async(i) is .Some(outer) {
+            if passed {
+                vm.prom.back = i - 1
+                vm.prom.context = vm.async_context()
+                return
+            }
+            passed = outer
+        }
+    }
+}
+
 /// `await v` in frame `fi` that need not wait: what `ResumeMode` expects is on the stack then. False if it has to.
 @inline
 pub fn Vm.await_passes(mut vm: Vm, fi: u64, v: Value) -> bool {
+    if vm.prom.back == fi {
+        vm.set_async_context(vm.prom.context)
+        vm.prom.back = 0xFFFFFFFF
+        vm.prom.context = .Undef
+    }
     if !vm.may_pass(fi) { return false }
     let .Obj(p) = v else { return vm.passes(v, 0.0) }
     let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return vm.has_no_then(p) && vm.passes(v, 0.0) }
@@ -92,6 +120,13 @@ pub fn Vm.has_no_then(mut vm: Vm, o: u32) -> bool {
         }
     }
     false
+}
+
+/// Whether `{ value, done }` has no `then`: promises are resolved with such objects, which nobody misses if they are not made.
+@inline
+pub fn Vm.results_have_no_then(mut vm: Vm) -> bool {
+    let o = vm.intr[I_OBJECT_PROTO]
+    vm.prom.no_then > DICT_SHAPE && vm.objs[o.to_u64()].shape == vm.prom.no_then || vm.has_no_then(o)
 }
 
 /// Lets machine code rely on promises being as they were made (`promise_as_made`), as long as `vm.epoch` stays.
@@ -236,6 +271,7 @@ pub fn Vm.resolve_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
             vm.reject_promise(p, e)
             return
         }
+        if vm.has_no_then(xo) { vm.fulfill_promise(p, x); return }
         vm.handles.push(x)
         vm.handles.push(.Obj(p))
         let t: Result<Value, Throw> = if vm.promise_as_made(xo) { .Ok(vm.objs[vm.intr[I_PROMISE_PROTO].to_u64()].props[vm.prom.at_then.to_u64()].value) } else { try vm.get(xo, .Atom(A_THEN)) }
@@ -383,7 +419,7 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
         vm.handles.truncate(vm.handles.len() - 2)
         return
     }
-    if kind == JOB_CALL { let _ = vm.call(func, .Undef, [])?; return }
+    if kind == JOB_CALL { let _ = if arg is .Undef { vm.call(func, .Undef, [])? } else { vm.call(func, .Undef, [arg])? }; return }
     if func is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, kind == JOB_REJECTED, arg); return }
     if func is .Obj(r) && vm.objs[r.to_u64()].kind is .Array { .. } { vm.combine_outcome(r, if arg2 is .Num(i) { i.to_u64() } else { 0 }, kind == JOB_FULFILLED, arg); return }
     let ok = true
@@ -429,7 +465,8 @@ pub fn Vm.run_jobs(mut vm: Vm) needs { Io } fails { Throw } {
     let r = try vm.drain_jobs(0)
     vm.job_floor = floor
     if vm.kept.len() > 0 { vm.kept.clear() } // (as in V8, when all microtasks have run)
-    if !(r is .Err(_)) { vm.tell_library(CELL_JOBS, false) }
+    // (after a failure, jobs may have gone that the library still counts on)
+    vm.tell_library(CELL_JOBS, r is .Err(_))
     r?
 }
 

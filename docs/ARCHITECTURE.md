@@ -286,6 +286,29 @@ reaction is one record that they share (`combine`), and what would be settled is
 gets real functions. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
 from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
 
+### `await` that does not wait
+
+Most awaits meet something that is settled already. The function would be suspended, queued and resumed only to find its own frame again. When
+nothing else could run in between, nobody can tell whether that happened, so the frame stays where it is and goes on at once:
+
+- `WORDS_WOKEN` holds the place of the frame for which that is so. It is set when the last job of the queue wakes a coroutine and no hooks or debugger
+  listen (`note_woken`), and set to 0 by the first job that is queued (`waits_again`). `may_pass` compares it with the frame that awaits. What is
+  awaited has to be a settled promise as the engine made it, or a value without `then` (`has_no_then`).
+- After such a pass (`WORDS_PASSED`) the function has *not* returned to its caller, although the caller may believe it did. Who needs to know asks
+  for it: the async context (`context_changes`) and stack traces (`steps_async`).
+- `await f()` hands the frame of `f` the state of the caller (`hand_on`). When `f` returns, `ReturnAsync` gives the raw value and no promise is made.
+  `WORDS_HANDS` is where the last call like that was made; machine code sets it.
+- `for await` over an async generator or a plain list steps it in the same way (`AsyncIterNext`, `async_step`): the value goes from `yield` to the loop
+  without a request, promise or result object. If the generator does wait, its request is made then.
+
+Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 6,7,8`, which compares the order of events in async functions, async
+generators and generators with Node.
+
+### Texts of errors
+
+"x.y is not a function" needs the source of the expression. `messages.blood` parses the function at work for it, or the whole file where that does
+not do, and notes the text by script and position in a small table (`SiteText`), so a place that fails again and again is parsed once.
+
 ## Buffers and typed arrays
 
 `Kind.ArrayBuffer` holds a slot into `vm.bufs.data`; the GC frees the slot with the object. Always
