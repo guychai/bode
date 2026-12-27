@@ -68,9 +68,9 @@ Measured on the branch `trial/heap` on 2026-12-27; nothing of it is in the engin
 
 - **Blood does not allow it.** `MutPtr<T>.read` is refused for a type that is not `Copy`, and `Obj` owns lists. No function can return a place to write to (`-> mut T` is a syntax error). So
   `vm.objs[i]` cannot become a function that goes to an address: each of its 1,142 uses in 78 files (835 in 76 after the first steps of `feat/objects`) would become reads and writes of single words with `Unsafe`.
-- What else holds an object as 32 bits: `Obj.proto` and `Prop.setter`, 13 fields of `Kind`, scopes in frames, handlers, module cells and realms, keys of shapes, inline caches, the lists of the marker, `Map<u32, …>` in messages, clones, JSON and profiles,
+- What else holds an object as 32 bits: `Obj.proto` and `Prop.setter`, 10 fields of `Kind`, scopes in frames, handlers, module cells and realms, keys of shapes, inline caches, the lists of the marker, `Map<u32, …>` in messages, clones, JSON and profiles,
   and snapshots, which save numbers and would need every reference corrected. 944 comparisons with `NONE` go along, though some of these are for other tables. `Value` itself has room for 64 bits; `Kind.Closure` would grow by 16 bytes.
-- **It gains nothing.** The model with numbers in place of addresses (address / 16) takes the same time to allocate and 1 to 10 ns more for a visit of three objects. A number in a table that does not move *is* an address.
+- **It gains nothing.** The model with numbers in place of addresses (address / 16) takes the same time to allocate and 2 to 12 ns more for a visit of three objects. A number in a table that does not move *is* an address.
 
 ### What was measured
 
@@ -125,13 +125,13 @@ Not needed for the recommendation. Should servers ask for generations later:
 
 ## Recommendation
 
-**A, then marks beside the slots with allocation through the gaps; not B, not C, no generations.** It has most of what can be gained at any survival rate, is the best of all for the compiler, and a mistake is found by the tests there are,
+**A, then marks beside the slots with allocation through the gaps; not B, not C, no generations.** It has most of what can be gained at any survival rate, beats all designs with generations for the compiler, and a mistake is found by the tests there are,
 as no rule is added that all of Blood's code has to keep. After that the time of servers has to be looked for outside the heap.
 
 | Step | What changes | Places | Risk |
 |---|---|---|---|
 | 0. In A | The variables of a scope (a sixth of all objects of Express) and short arrays use the values in the slot, not only properties. `mark` is read through a function | `feat/objects` | as A |
-| 1. Marks beside | A table of bits by number in place of `Obj.mark`. The sweep still visits all | 27 uses in 11 files, marker and sweep in machine code | low |
+| 1. Marks beside | A table of bits by number in place of `Obj.mark`. The sweep still visits all | 25 uses in 10 files, marker and sweep in machine code | low |
 | 2. Owners | A second table of bits: slots whose death means work (a block, buffer, map, generator, `watched`). The sweep visits only those that are dead | `free_obj`, `jit_sweep`, whoever gives an object a block | moderate: a missing bit is a leak, or a number used again while a cache knows it |
 | 3. Gaps | New objects go through gaps between marks; `free_objs` goes. The dead look alive until their slot is taken, so loops over all objects ask the marks | `alloc_with`, `jit_shared_alloc`, 6 loops, snapshots, debugger | moderate: run the suites with `BODE_GC=always,2000`, and with dead slots overwritten |
 | 4. Measure | Then a second size of slot for objects of 5 to 12 values, still by number, if compilers are to gain more | open: a `Vec<Obj>` has one size | not known |
