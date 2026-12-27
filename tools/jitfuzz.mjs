@@ -128,7 +128,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 119);
+    const pick = r.int(d > 2 ? 15 : 131);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -337,13 +337,40 @@ class Maker {
       }
       case 115: case 116: { // entries that go while others come, and are gone over
         const m = r.of(['new Map([[1, 2], ["a", 3]])', 'new Set([1, "a", null])']), isMap = m[4] === 'M', key = () => r.of(['j', 'j % 5', '"k" + (j & 7)', 'o', 'null', 'KS[j & 3]', '-0', 'NaN', '1', 'j - 9', '(j & 7) * 0.5', '10n']), put = () => (isMap ? `m.set(${key()}, j)` : `m.add(${key()})`);
-        const e = () => r.of([() => `log(m.delete(${key()}))`, () => `if (m.delete(${key()})) c++`, () => put(), () => `${put()}; m.delete(${key()})`, () => `log(m.has(${key()}))`, () => `if (j === 20) m.clear()`, () => `log(m.size)`, () => `if (j % 9 === 4) for (const v of m.keys()) { m.delete(v); ${put()}; if (c++ % 3 === 0) break; }`])();
+        const e = () => r.of([() => `log(m.delete(${key()}))`, () => `if (m.delete(${key()})) c++`, () => put(), () => `${put()}; m.delete(${key()})`, () => `log(m.has(${key()}))`, () => `if (j === 20) m.clear()`, () => `log(m.size)`, () => `if (j % 9 === 4) { let left = j; for (const v of m.keys()) { m.delete(v); ${put()}; if (left-- < 1) break; } }`])();
         return `${pad}{ const m = ${m}; for (let j = 0; j < ${r.of([12, 70])}; j++) { ${e()}; ${e()}; ${e()}; } log([...m.keys()]); }\n`;
       }
       case 117: case 118: { // getters of objects of many shapes
         const w = () => r.of(['SEEN[j % 9]', 'SEEN[j % 9]', 'SEEN[j & 3]', 'SEEN[c % 9]']), p = () => r.of(['got', 'got', 'own', 'none', 'length']), e = () => r.of([() => `log(${w()}.${p()})`, () => `if (${w()}.${p()}) c++`, () => `z = small(${w()}.${p()}, ${w()}.${p()})`, () => `log(${w()}.got?.(j))`, () => `${w()}.got = j`, () => `const { got, own } = ${w()}; log(got)`, () => `${w()}.own += 1`, () => `log({ a: ${w()}.got, b: ${w()}.own })`,
           () => `if (j === 11) Object.defineProperty(Object.getPrototypeOf(SEEN[${r.int(4)}]), 'got', { get: ${r.of(['() => j', 'undefined', 'function () { return this.own; }', 'small', 'bound'])}, configurable: true })`, () => `if (j === 13) SEEN[${r.int(9)}] = seen(${r.int(9)})`])();
         return `${pad}for (let j = 0; j < ${r.of([20, 60])}; j++) { try { ${e()}; } catch (e) { log(e); } try { ${e()}; } catch (e) { log(e); } }\n`;
+      }
+      case 119: case 120: { // `arguments` that go elsewhere
+        const e = () => r.of([() => 'keep.push(a)', () => 'log(a)', () => 'log(a.length)', () => `log(a[${r.of(['0', '1', '5', '-1', 'k & 3', '"0"', '"length"', '"callee"'])}])`, () => 'for (let i = 0; i < a.length; i++) t += String(a[i])', () => 'for (const v of a) t += String(v)', () => 'a[1] = "set"', () => 'a.length = 1', () => 'log(Object.getOwnPropertyNames(a))', () => 'log([...a].length)', () => 'log(typeof a.callee)', () => 'a.extra = k', () => 'log(Array.prototype.slice.call(a, 1))', () => 'log(small.apply(null, a))', () => 'delete a[0]', () => 'if (k === 3) return a'])();
+        return `${pad}{ const keep = []; const f = function (${r.of([') {', ') { "use strict";', 'p) {', 'p) { "use strict";', 'p, q = 2) {', '...p) {'])} const a = arguments; let t = ''; ${e()}; ${e()}; ${e()}; return t; }; for (let k = 0; k < ${r.of([8, 40])}; k++) { try { log(k % 7 === 6 ? f() : k % 5 === 4 ? f(k, x, s, 4, 5) : f(k, x)); } catch (e) { log(e.name ?? e); } } log(keep.length + String(keep.at(-1)?.[0])); }\n`;
+      }
+      case 121: case 122: { // arrays that grow by assignments, or were made with holes
+        const at = () => r.of(['j', 'j', 'm.length', 'j + 1', 'j * 3 % 8', 'm.length - 1', '40 - j', 'j & 3']), e = () => r.of([() => `m[${at()}] = ${r.of(['j', 'x', 's', 'j * 0.5', '[j]', 'undefined'])}`, () => `log(m[${at()}])`, () => `log(m.length)`, () => `z = m[${at()}]`, () => `m[${at()}]++`, () => `m.push(j)`, () => `if (j === 9) m.length = 4`, () => `if (j === 12) Object.${r.of(['freeze', 'preventExtensions'])}(m)`, () => `if (j === 15) Object.defineProperty(m, "length", { writable: false })`])();
+        return `${pad}{ let m = ${r.of(['new Array(8)', 'new Array(j0)', '[]', 'new Array()', 'new Array(3.5 - 0.5)', '[1, , 3]', 'new Array(100)', 'Object.create([])'])}; for (let j = 0; j < ${r.of([10, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); }${r.chance(0.4) ? ` if (j % 8 === 7) { log(m); m = new Array(j & ${r.of([3, 15])}); }` : ''} } log(m); log(Object.keys(m)); }\n`.replace('j0', String(r.int(20)));
+      }
+      case 123: case 124: { // names that are put together
+        const k = () => r.of(['"k" + (j & 7)', 's.slice(0, 3)', '`${j & 3}`', '"K1".toLowerCase()', '"x-" + "abc".slice(j & 1)', '["a", "b"].join("-")', '"got"', '"__pro" + "to__"', '"len" + "gth"', '"kä" + j % 3', '"a".repeat(70)']), w = () => r.of(['bag', 'bag', 'bare', 'SEEN[j % 9]', 'NUMS', 'box']), e = () => r.of([() => `${w()}[${k()}] = j`, () => `log(${w()}[${k()}])`, () => `z = ${w()}[${k()}]`, () => `if (${k()} in ${w()}) c++`, () => `delete bag[${k()}]`, () => `bare[${k()}] ??= x`, () => `if (j % 11 === 10) gc()`, () => `bag[${k()}] = (bag[${k()}] || 0) + 1`])();
+        return `${pad}{ const bag = {}, bare = { __proto__: null }; for (let j = 0; j < ${r.of([12, 50])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } } log(Object.keys(bag)); log(Object.entries(bare)); }\n`;
+      }
+      case 125: case 126: { // super, from methods, getters, statics, arrows and literals
+        const w = () => r.of(['UPS[j % 5]', 'UPS[j % 5]', 'UPS[j & 1]', 'UPS[0]', 'Up2']), p = () => r.of(['name1', 'got', 'none', 'viaArrow()', 'both(j)', 'sets(j)', 'here()', 'keyed("got")', 'stat?.(j)']);
+        const e = () => r.of([() => `log(${w()}.${p()})`, () => `z = ${w()}.${p()}`, () => `if (${w()}.${p()}) c++`, () => `if (j === ${r.int(30)}) Object.setPrototypeOf(${r.of(['Up2.prototype', 'UPS[4]'])}, ${r.of(['Up0.prototype', 'Up1.prototype', '{ name1: "swapped", both(v) { return v; } }', 'null'])})`, () => `if (j === ${r.int(30)}) Up1.prototype.name1 = j`, () => `if (j === ${r.int(30)}) delete Up1.prototype.both`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 127: case 128: { // values of types that change, in every operator
+        const v = () => r.of(['MIXED[j % 11]', 'MIXED[j % 11]', 'MIXED[j % 3]', 'MIXED[(j * 7) % 11]', 'MIXED[10 - j % 11]', 'j', 's']), op = () => r.of([...ARITH, ...COMPARE]);
+        const e = () => r.of([() => `z = ${v()} ${op()} ${v()}`, () => `z = +${v()}`, () => `z = -${v()}`, () => `z = ~${v()}`, () => `{ let m = ${v()}; m++; z = m; }`, () => `{ let m = ${v()}; z = m-- - 1; }`, () => 'z = `<${' + v() + '}|${' + v() + '}>`', () => `{ const { length } = ${v()}; z = length; }`, () => `z = ${v()} instanceof ${r.of(['Object', 'Array', 'Up1', 'String'])}`, () => `z = typeof ${v()}`, () => `{ let t = ""; t += ${v()}; t += ${v()}; z = t; }`])();
+        return `${pad}for (let j = 0; j < ${r.of([12, 50])}; j++) { try { ${e()}; log(typeof z === "bigint" ? String(z) : z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } }\n`;
+      }
+      case 129: case 130: { // o[k] op= v, with keys and objects of any kind
+        const w = () => r.of(['bag', 'list', 'bag', 'MIXED[j % 11]', 'NUMS', 'held', '(log("o"), bag)']), k = () => r.of(['j & 3', '"k" + (j & 1)', 'KEYED[j % 6]', 'KEYED[j % 6]', '"n"', 'j * 0.5', '(log("k"), "n")', '{ toString() { return "obj"; } }']);
+        const e = () => r.of([() => `z = ${w()}[${k()}]++`, () => `--${w()}[${k()}]`, () => `${w()}[${k()}] ${r.of(['+', '-', '*', '|', '??', '||', '&&'])}= ${r.of(['j', '"s"', '1', 'MIXED[j % 11]'])}`, () => `log(${w()}[${k()}])`])();
+        return `${pad}{ const bag = { n: 1, k0: 0 }, list = [1, 2, , 4], held = { __proto__: { n: 5, get k1() { return 7; }, set k1(v) { log(v); } } }; for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } } log(bag); log(list); log(Object.entries(held)); }\n`;
       }
       case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
         const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
@@ -458,13 +485,19 @@ function held(i, n) {
 }
 const HELD = Array.from({ length: 8 }, (_, i) => held(i, i));
 const LISTS = [[], [1], [1, 2], ["a", 2, 3], [1, , 3], [1, 2, 3, 4, 5], Array.from({ length: 40 }, (_, i) => i), [{}, null, undefined, 1.5, "s", 6, 7, 8, 9, 10], [3, "b"]];
-function tail(a, ...rest) { "use strict"; return [typeof this, a, rest.length, rest.at(-1)]; }
+const tail = (() => { "use strict"; return function (a, ...rest) { return [typeof this, a, rest.length, rest.at(-1)]; }; })();
 function count() { return arguments.length + typeof this; }
 class Tail { constructor(...all) { this.n = all.length; this.all = all; } }
 box.last = function (...all) { return this.held + all.length + String(all.at(-1)); };
 class SeenA { own = 1; get got() { return this.own + 1; } } class SeenB extends SeenA { more = 2; get got() { return super.got * 2; } } class SeenC extends SeenB { last = 3; set got(v) { this.own = v; } }
 class SeenD { x = 1; own = "d"; get got() { if (this.own === 3) throw new RangeError("got"); return names(new Error("t")); } set got(v) { this.own = v; } }
 function seen(i) { return [() => new SeenA(), () => new SeenB(), () => new SeenC(), () => new SeenD(), () => ({ get got() { return i; }, own: 1 }), () => ({ own: 2, got: small }), () => [1, 2, 3], () => Object.create(new SeenA(), { y: { value: 1 } }), () => ({ __proto__: SeenD.prototype, own: 5 })][i](); }
+class Up0 { name1 = "own"; get got() { return "got0" + this.name1; } both(v) { return "b0" + v; } here() { return "h0"; } static stat(v) { return "s0" + v; } }
+Up0.prototype.none = undefined;
+class Up1 extends Up0 { get got() { return super.got + 1; } both(v) { return super.both(v) + super.nothing; } viaArrow() { return (() => super.both(1) + [2].map(() => super.here()))(); } sets(v) { super.kept = v; return Object.keys(this).length; } keyed(k) { return super[k]; } here() { return super.here() + "h1"; } static stat(v) { return super.stat(v) + super.name; } }
+class Up2 extends Up1 { both(v) { return v & 1 ? super.both(v) : super.got; } here() { const f = super.here; return f.call(1); } static stat(v) { return super.stat(v); } }
+const UPS = [new Up2(), new Up1(), new Up0(), { __proto__: { name1: "lit", both(v) { return "l" + v; }, here() { return this.name1; } }, both(v) { return super.both(v) + super.name1; }, viaArrow() { return (() => super.here())(); }, here() { return super.here?.(); } }, Object.create(new Up2(), { name1: { value: 3 } })];
+const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
 const notes = []; let jobs = 0;
@@ -530,6 +563,7 @@ async function check(text, file) {
   // (first, since some programs are too much for anyone: they are left out and counted)
   const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
   if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
   // the machine may just have been busy
