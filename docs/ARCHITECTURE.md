@@ -113,8 +113,11 @@ several runs, taking turns). Measure before and after a change to anything below
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
-  slices them, and takes chunks from descriptors. Each does the usual case and otherwise says that it did not: the
+  slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
+  Buffers in one system call). Each does the usual case and otherwise says that it did not: the
   library then falls back to its JavaScript, which also makes the errors.
+- **Prototypes that change**: Express gives each request and response the prototype of its program. `change_proto` remembers which
+  shape an object got the last time that one of its old shape got this prototype (`Shapes.moves`), from the second time on.
 - **JSON**: `parse` remembers the last objects as models, and compares the next names in the text with those of the model
   instead of looking them up. `stringify` first tries `json_plain`, which writes what needs no function of the
   program (no accessor, `toJSON` or proxy) in one go and takes it back when it meets something else.
@@ -263,15 +266,24 @@ handler entries into that object (indices relative to the segment) and makes `ex
 `Empty`. `gen_resume` pushes them back above the current stack as an entry frame, pushes
 `[received mode]` (0 next/fulfilled, 1 throw/rejected, 2 return) and runs a nested loop;
 `ResumeMode` dispatches on the mode, and the compiled return path runs `finally` blocks via
-`emit_exit` after `TrimStack` drops untracked expression temporaries. Async functions start
-through `start_async_fn` (from `invoke`, never as an inline frame) so a throw out of the body
-rejects the promise; `coroutine_continue` handles each outcome (await → `wait_for`: one reaction
+`emit_exit` after `TrimStack` drops untracked expression temporaries.
+
+An async function begins as an ordinary frame, on the stack and in the machine code of its caller, and has neither a coroutine object nor a
+promise at first. Most return without waiting: `ReturnAsync`, which the compiler writes for `Return` there, then hands out a promise that is
+settled already (`return_promise`), and a throw out of the body ends in `unwind` with a rejected one (`throw_promise`). The first
+`Await` makes the coroutine object and the promise, moves the frame into it and returns the promise to the caller (`await_first`); from then on it
+is resumed like any other. What must be seen from the outside is the same, except for promise hooks and debuggers, which want to hear of the
+promise before the body runs: while there are any (`starts_apart`, for machine code the word `WORDS_HOOKED`) `start_async_fn` makes all of it first.
+
+`coroutine_continue` handles each outcome (await → `wait_for`: one reaction
 record whose handler is the coroutine itself, or native closures holding it while promise hooks are on; async generator
 yields settle the request queue).
 The reactions of a pending promise are four values each in its `elems`: the two handlers (the first is the coroutine
 for `await`), what to settle, and the async context. What to settle is the promise itself; only for a promise of a subclass, or while hooks
 are on, an array of promise, resolving functions and the promise that hooks see (`reaction_target`). Resolving functions are not
-made when nobody can get hold of them. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
+made when nobody can get hold of them. `Promise.all`, `allSettled`, `any` and `race` make no functions for their elements either: the handler of each
+reaction is one record that they share (`combine`), and what would be settled is the index of the element. A thenable that is no ordinary promise
+gets real functions. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
 from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
 
 ## Buffers and typed arrays
@@ -434,6 +446,11 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   packet, but not after "headers complete" and "message complete", as in Node: what follows in the
   same packet may still show that the request was bad. A listener for 'data' or 'readable' on the
   socket gives the handle back.
+- **The usual head** takes a shorter way: `sys.httpHead` (`src/node_http_head.blood`) reads the first line and all fields in one pass, if the packet
+  has all of them and there is nothing unusual about them, and gives the strings of the message before where the bytes are the same: a
+  client sends the same names, and mostly the same values, each time. For anything else it does nothing, and the scanner begins at the same
+  place. `sys.headText` likewise writes the head of an answer whose headers are plain texts and integers.
+- **Idle connections** keep one timer object each, which is set again and again instead of being made anew.
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
 - `lib/https.js` is the same over `node:tls`: a server, an agent that keeps sessions, and tunnels through a proxy (`CONNECT`).
@@ -1302,6 +1319,14 @@ what is compiled and at the end which exits were taken most. `node tools/jitfuzz
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
+## The event loop
+
+`lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
+kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
+has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. Callbacks for signals and the ends
+of children come last in a turn either way.
+
 ## Programs that hang
 
 - **`vm.deadline`** is the time at which the program has to look up (`timeout` of `node:vm`, alarms of the library, samples of a profile). Calls and
@@ -1327,7 +1352,7 @@ When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- progra
   using `import()` get their real path through `--script-path`.
 - `tests/test262/passing.txt` is the committed baseline. Run `--compare` before committing an
   engine change, and refresh the baseline with `--save` when the pass count goes up.
-- `tests/smoke/*.js` holds quick hand-written checks; `tests/smoke/modules/main.mjs` covers modules.
+- `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong
 
