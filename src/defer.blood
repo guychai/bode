@@ -9,6 +9,10 @@
 /// are called where they stand, and short ones, for which waiting costs more than it saves.
 ///
 /// In a library module only the functions directly inside the wrapper wait, always in the same order: a snapshot counts on it.
+///
+/// The bodies of most of these are not even parsed before: `lib_bodies`, made with the embedded text, tells where they are, and
+/// the parser goes on behind them. What such a function uses is then unknown, so the variables of the module are all kept in its
+/// environment, as if each were used in one.
 namespace bode
 
 /// `FuncProto.code_at` of a function still to be compiled. Its `nlocals` is its number in `DeferredFns.fns`.
@@ -112,10 +116,13 @@ priv fn Ast.is_risky(a: Ast, start: u32, end: u32) -> bool {
 
 /// Notes function `fi` for later if it can wait. Returns the absolute index of its proto, or NONE when it must be compiled now.
 pub fn Compiler.defer_function(mut c: Compiler, fi: u32) -> u32 {
-    if c.now == fi { c.now = NONE; return NONE }
+    let now = c.now == fi
+    if now { c.now = NONE }
     if c.is_library {
+        // (also one that is called where it stands: its body may not be parsed yet)
         if c.fns.len() != 2 { return NONE }
     } else {
+        if now { return NONE }
         if !c.defers || (c.wrapped && c.fns.len() == 1) { return NONE }
         let f = c.ast.funcs[fi.to_u64()]
         // (what initializes a class runs with it)
@@ -142,6 +149,35 @@ pub fn Compiler.shift_deferred(mut c: Compiler, from: u32, count: u32, by: u32) 
         let p = c.deferred.fns[i].proto
         if p >= from && p - from < count { c.deferred.fns[i].proto = p.wrapping_add(by) }
     }
+}
+
+/// Parses library module `script`, whose text is `bytes`, except for the bodies that can wait.
+pub fn Vm.parse_library_script(mut vm: Vm, script: u32, move bytes: Vec<u8>) -> Ast needs { Stack } fails { SyntaxError } {
+    let later = vm.bodies_to_skip(script)
+    parse_library(move bytes, move later, vm.stack_floor)?
+}
+
+/// Places of the braces around the bodies to skip; none for a text that is not the embedded one (BODE_DEV_LIB).
+priv fn Vm.bodies_to_skip(vm: Vm, script: u32) -> Vec<u32> {
+    let s = script.to_u64()
+    let name = vm.scripts[s].name
+    if !std.bytes.starts_with(name, "node:") { return [] }
+    let module = std.bytes.to_str(std.bytes.of_str(name).view_of()[5..name.len()]) ?? ""
+    let text = std.bytes.of_str(lib_source(module)).view_of()
+    let from = vm.scripts[s].prefix.to_u64()
+    let src = vm.scripts[s].src.view_of()
+    if text.len() == 0 || src.len() < from + text.len() || src[from..from + text.len()] != text { return [] }
+    // distances in base 36
+    let out: Vec<u32> = []
+    let at = from.to_u32()
+    let n: u32 = 0
+    let marks = lib_bodies(module)
+    for i in 0..marks.len() {
+        let b = marks.byte(i).to_u32()
+        if b == 32 { at += n; out.push(at); n = 0 } else { n = n * 36 + (if b >= 97 { b - 87 } else { b - 48 }) }
+    }
+    if marks.len() > 0 { out.push(at + n) }
+    out
 }
 
 /// Keeps a compiler whose functions are not all compiled.
@@ -194,6 +230,18 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
     c.debug = vm.dbg.enters || !is_library
     c.floor = vm.stack_floor
     c.now = d.fnode
+    if c.ast.funcs[d.fnode.to_u64()].body_at != 0 {
+        let nodes = c.ast.nodes.len()
+        let r = try c.ast.parse_later(d.fnode, mut vm.scripts[script.to_u64()].src, vm.stack_floor)
+        if r is .Err(e) {
+            c.is_library = is_library
+            c.scopes = []
+            vm.library[unit].compiler = move c
+            fail vm.throw_library(e)
+        }
+        c.add_atoms(mut vm, nodes, true)
+        c.forget_names(d.fnode)
+    }
     let r = try c.compile_function(d.fnode)
     c.is_library = is_library
     if r is .Err(e) {
@@ -320,7 +368,7 @@ pub fn Vm.unpack_deferred(mut vm: Vm, bytes: [u8], mut r: bind.Reader) fails { s
 priv fn Vm.wake_compiler(mut vm: Vm, unit: u64) needs { Io } fails { Throw } {
     let script = vm.library[unit].script
     let r = try {
-        let ast = parse_program(vm.scripts[script.to_u64()].src.clone(), false, false, vm.stack_floor)?
+        let ast = vm.parse_library_script(script, vm.scripts[script.to_u64()].src.clone())?
         let c = new_compiler(mut vm, move ast, script)
         c.is_library = true
         let _ = c.compile_top()?

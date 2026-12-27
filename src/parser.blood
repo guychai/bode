@@ -143,12 +143,19 @@ pub struct Parser {
     private_uses: Vec<(u32, u32)> = []
     /// One more than the place of the last `yield`, `await` or name `await`.
     last_wait: u32 = 0
+    /// Bodies of functions to skip (defer.blood): places of the braces, in pairs, and the next one.
+    later: Vec<u32> = []
+    next_later: u64 = 0
 }
 
 pub fn Parser.new(move src: Vec<u8>, is_module: bool, floor: u64) -> Parser {
     let l = Lexer.new(move src)
     l.is_module = is_module
     for k in keyword_names() { let _ = l.pool.intern_ascii(std.bytes.of_str(k).view_of()) }
+    Parser.over(move l, is_module, floor)
+}
+
+pub fn Parser.over(move l: Lexer, is_module: bool, floor: u64) -> Parser {
     Parser {
         l, tok: Token {}, prev_end: 0, nodes: [], lists: [], funcs: [], classes: [], scratch: [], rest_comma: [],
         strict: is_module, in_function: false, in_async: is_module, in_generator: false,
@@ -162,6 +169,60 @@ pub fn parse_program(move src: Vec<u8>, is_module: bool, force_strict: bool, flo
     let p = Parser.new(move src, is_module, floor)
     if force_strict { p.strict = true }
     p.finish_program()?
+}
+
+/// Parses a module of the library but for the bodies between the braces at the places `later`.
+pub fn parse_library(move src: Vec<u8>, move later: Vec<u32>, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(move src, false, floor)
+    p.later = move later
+    p.finish_program()?
+}
+
+/// Whether the body of function `fi`, which starts at the current token, is one to leave for later. If so its end comes next.
+priv fn Parser.skip_body(mut p: Parser, fi: u32) -> bool {
+    let at = p.tok.start
+    while p.next_later < p.later.len() && p.later[p.next_later] < at { p.next_later += 2 }
+    if p.next_later >= p.later.len() || p.later[p.next_later] != at || !p.is_punct(P_LBRACE) { return false }
+    p.funcs[fi.to_u64()].body_at = at
+    // a name to start from (names_enter), for the functions inside
+    if p.fni.names.len() > 0 { p.funcs[fi.to_u64()].inferred = (p.fni.names[0] & 0xFFFFFFFF).to_u32() }
+    p.l.pos = p.later[p.next_later + 1].to_u64()
+    p.next_later += 2
+    true
+}
+
+/// Parses the body of function `fi`, which was skipped. `src` is the text of the program; when this fails, all is as it was
+/// but for nodes that nothing refers to.
+pub fn Ast.parse_later(mut a: Ast, fi: u32, mut src: Vec<u8>, floor: u64) needs { Stack } fails { SyntaxError } {
+    let f = a.funcs[fi.to_u64()]
+    let l = Lexer { src: std.mem.take(mut src), pos: f.body_at.to_u64(), pool: std.mem.replace(mut a.pool, StrPool.new()), is_module: false, map_at: NONE, url_at: NONE }
+    let p = Parser.over(move l, false, floor)
+    p.nodes = std.mem.take(mut a.nodes)
+    p.lists = std.mem.take(mut a.lists)
+    p.funcs = std.mem.take(mut a.funcs)
+    p.classes = std.mem.take(mut a.classes)
+    p.cur_func = fi
+    p.in_function = true
+    p.in_async = f.is_async
+    p.in_generator = f.is_generator
+    p.strict = f.strict
+    if f.inferred != NONE && f.name != NONE { p.names_around(f.inferred) }
+    let r = try {
+        p.advance()?
+        p.expect(P_LBRACE)?
+        p.parse_body(true, P_RBRACE)?
+    }
+    let Parser { l, nodes, lists, funcs, classes, .. } = move p
+    let Lexer { src: text, pool, .. } = move l
+    src = text
+    a.pool = pool
+    a.nodes = nodes
+    a.lists = lists
+    a.funcs = funcs
+    a.classes = classes
+    let body = r?
+    a.funcs[fi.to_u64()].body = body
+    a.funcs[fi.to_u64()].body_at = 0
 }
 
 /// Parses a script; `natives` allows `%Name(…)`.
@@ -1154,7 +1215,8 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     p.ts_annotation(true)?
     let bodyless = p.ts && !p.is_punct(P_LBRACE)
     let body = List {}
-    if !bodyless {
+    if p.later.len() > 0 && saved_func == 1 && p.skip_body(fi) { p.advance()? }
+    else if !bodyless {
         p.expect(P_LBRACE)?
         body = p.parse_body(true, P_RBRACE)?
     }
@@ -1797,8 +1859,9 @@ pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, star
     let names = p.names_enter(NONE, start)
     if p.is_punct(P_LBRACE) {
         p.ts_cond = false
+        let later = p.later.len() > 0 && saved_func == 1 && p.skip_body(fi)
         p.advance()?
-        let body = p.parse_body(true, P_RBRACE)?
+        let body = if later { List {} } else { p.parse_body(true, P_RBRACE)? }
         p.funcs[fi.to_u64()].body = body
         p.funcs[fi.to_u64()].end = p.tok.end
         p.validate_params(fi)?
