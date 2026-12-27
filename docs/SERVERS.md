@@ -85,3 +85,51 @@ There is no single cause. The largest that belong together:
 4. **Small native functions**: each costs about 50 ns to reach. `hrtime`, `Buffer.byteLength`, `Reflect.apply`, `String.prototype.trim`, `in` and `delete`, `Number()`.
 5. **Properties that machine code finds nowhere**, as Express gives each request another prototype.
 6. **Layers**: ten calls between the loop and `onHeadersComplete`.
+
+# After the work of phase 5
+
+Taken on 2026-12-27 at the end of `feat/servers`: the binary from before, the new one and Node in turns, each the least of 9 to 18 runs, as the machine was busy with other work.
+That made all of them slower than in the tables above, so compare within a row. Node needs some 100,000 requests until it is at its best.
+
+| µs of CPU time for each request | before | after | Node | after / Node |
+|---|---|---|---|---|
+| hello | 36.2 | 26.6 | 15.8 | 1.7 |
+| json | 51.1 | 39.2 | 21.3 | 1.8 |
+| express | 121 | 89 | 41.5 | 2.1 |
+| file (64 KB) | 204 | 179 | 133 | 1.35 |
+| proxy | 152 | 123 | 47.2 | 2.6 |
+
+| | before | after | Node |
+|---|---|---|---|
+| hello, 5,000 requests a second: 50th percentile, µs | 57 | 38 | 30 |
+| the same, 99th percentile | 9,600 | 6,300 | 1,300 |
+| express, 1,500 a second: 50th percentile | 548 | 157 | 111 |
+| the same, 99th percentile | 33,800 | 14,200 | 1,800 |
+| CPU with 3,000 idle connections and 3,000 requests a second | 241 % | 28 % | 18 % |
+| Memory for an idle connection, KB | 10.6 | 6.0 | 12.4 |
+
+| ns | before | after | Node |
+|---|---|---|---|
+| `await` in a function that need not wait | 323 | 237 | 31 |
+| `await` of one such function | 522 | 436 | 88 |
+| `await` of a promise that is pending | 1,337 | 1,192 | 187 |
+| `Promise.all` | 3,015 | 1,629 | 454 |
+| `process.nextTick` | 224 | 134 | 85 |
+| `queueMicrotask` | 475 | 326 | 42 |
+| `emit` with listeners of several kinds | 109 | 72 | 32 |
+| `String(number)` | 123 | 25 | |
+| `push` into a stream that flows, bytes / objects | 214 / 413 | 232 / 456 | 28 / 77 |
+| `for await` over a stream | 2,857 | 2,643 | 364 |
+
+## What remains, and why
+
+- **The code of the functions themselves**, a third of the time of Express: calls and access to properties. Integers in properties go through a double and back each time, as nothing says
+  what kind of value a property holds.
+- **Exits to the interpreter**: 50 for a request of Express, 75 ns each; there were 69. Seven are regular expressions, others `FastBuffer`, `JSON` and promises. A
+  way to call Blood on top of the machine's stack would save about a third of each.
+- **Streams**: five to eight times Node's time for a small piece. There is no single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
+- **`await`** itself runs in the interpreter: machine code neither waits nor goes on in the middle of a function.
+- **The 99th percentile** is the collector: a small server is marked in 3.5 ms, but freeing the 200,000 objects that died since the last time takes some 12 ms more. Freeing them in slices, between
+  requests, would bring the pause close to Node's.
+- **From the layout of objects** these would help: the kind of value of a property known by shape; freeing in slices; `length` and `name` of native functions made only when asked for;
+  machine code for a typed array over an `ArrayBuffer`.
