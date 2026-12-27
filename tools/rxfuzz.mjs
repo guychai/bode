@@ -12,6 +12,7 @@
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { expectJit } from './jit_check.mjs';
 
 const self = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(self), '..');
@@ -128,6 +129,7 @@ for (let i = 2; i < process.argv.length; i++) {
   else if (a in o) o[a] = +process.argv[++i];
   else { console.error(`unknown option ${process.argv[i]}`); process.exit(2); }
 }
+expectJit(o.bin);
 const engines = [['node', o.node, {}], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with pauses', o.bin, { BODE_JIT: 'always,count' }]];
 
 function ask([, bin, env], what) {

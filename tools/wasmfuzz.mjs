@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
+import { expectJit } from './jit_check.mjs';
 
 const self = fileURLToPath(import.meta.url), root = path.resolve(path.dirname(self), '..');
 const BATCH = 25;
@@ -461,6 +462,7 @@ for (let i = 2; i < process.argv.length; i++) {
 }
 // V8's optimizing compiler joins equal calls and then names the place of one of them for all in stack traces: its first compiler is the measure.
 const engines = [['node', o.node, {}, '--liftoff-only'], ['interpreter', o.bin, { BODE_JIT: 'off' }], ['warm', o.bin, {}], ['machine code', o.bin, { BODE_JIT: 'always' }], ['with exits', o.bin, { BODE_JIT: 'always,count', WASMFUZZ_TIMED: '1' }], ['no room', o.bin, { BODE_JIT: 'always,small' }]];
+expectJit(o.bin);
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wasmfuzz-'));
 process.on('exit', () => fs.rmSync(temp, { recursive: true, force: true }));
 let files = 0;

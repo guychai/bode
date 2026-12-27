@@ -10,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { expectJit } from './jit_check.mjs';
 
 const args = process.argv.slice(2);
 for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show'].includes(a)) throw new Error(`unknown option ${a}`);
@@ -17,6 +18,7 @@ const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? v
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
+expectJit(bode);
 
 // ---------------------------------------------------------------- the generator
 

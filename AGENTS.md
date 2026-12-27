@@ -74,7 +74,8 @@ node tools/wasmfuzz.mjs                                   # random WebAssembly m
 - A change in the engine (`src/`, except `node_*.blood`) needs all of test262 and Node's tests before it is
   pushed. A change in one module needs its own tests and those of what depends on it.
 - A change of the JIT also needs `jitfuzz` and `packagetest`: they find what the suites do not. `tools/jitbisect.mjs`
-  finds the piece of machine code that is wrong.
+  finds the piece of machine code that is wrong. These tools and `test262.mjs` stop when the JIT of the binary has turned itself off
+  (`BODE_JIT=log` says why), as they would test nothing then.
 - Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
 - Refresh a baseline (`--save`) only from a full run without regressions.
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
