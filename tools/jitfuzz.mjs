@@ -2,10 +2,10 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--show]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts] [--show]
 //        [--only N,N]     only these functions of every program: 0-5 numbers, lists and calls, 6-7 properties, 8 copies
 //
-// Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -15,7 +15,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show', '--only'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -23,6 +23,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
+const TEXTS = args.includes('--texts');
 
 // ---------------------------------------------------------------- the generator
 
@@ -132,7 +133,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = r.int(d > 2 ? 15 : 139);
+    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : r.int(d > 2 ? 15 : 143);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -409,6 +410,20 @@ class Maker {
         const slow = r.of(['let t = 0; for (let i = 0; i < 20; i++) { t += i; if (i % 6 === N % 6) t += await a; } note(t);', 'for (let i = 0; i < 4; i++) { try { note(await a); await null; } catch (e) { note(e); } }', 'for await (const v of ticks(4)) note(v + N);']);
         return r.chance(0.5) ? `${pad}for (let j = 0; j < ${r.of([3, 12])}; j++) { const f = new Function('small', 'a', ${JSON.stringify(body)}.replaceAll('N', j)); for (let k = 0; k < 12; k++) z = f(small, k); log(z); if (j % 3 === 2) gc(); }\n`
           : `${pad}if (jobs++ < 25) { for (let j = 0; j < 3; j++) { const f = (0, eval)('(async (a) => { ' + ${JSON.stringify(slow)}.replaceAll('N', j) + ' })'); f(${r.of(['j', 'Promise.resolve(x)', 'new Promise((f) => setTimeout(f, 1, 5))', 'gate'])}).catch(note); } ${r.of(['gc();', 'setTimeout(gc);', 'queueMicrotask(gc);'])} }\n`;
+      }
+      case 139: case 140: case 141: case 142: { // long strings that are joined in all orders, and read now and then
+        const a = () => `t[${r.of(['j & 3', '(j + 1) & 3', 'j % 5', 'j % 6', '0', '1', '2', 'j & 1'])}]`, k = () => r.of(['j', 'j * 7', 'j * 41 % 900', '511', '-1', '0', '1024 - j']);
+        const bit = () => r.of(['"x"', 'j', '"\\ud83d"', '"\\ude00"', '"<p>"', '", "', '"\\u00e9"', 'piece(127, j)', 'piece(128, 1)', 'piece(40, 2)', 'piece(600, j)', 's', 'x', 'null']);
+        const join = () => r.of([() => `${a()} = ${a()} + ${a()}`, () => `${a()} += ${a()}`, () => `${a()} += ${bit()}`, () => `${a()} += ${bit()}`, () => `${a()} = ${bit()} + ${a()}`, () => `${a()} = ${bit()} + ${a()} + ${bit()}`, () => `${a()} = "<b>" + ${a()} + ${a()} + "</b>"`,
+          () => `${a()} = \`\${${bit()}}\${${a()}}-\${${a()}}\``, () => `{ const u = ${a()}; ${a()} = u + u; }`, () => `held.v = (held.v ?? "") + ${bit()}`, () => `held.v += ${a()}`, () => `${a()} = held.v + ${bit()}`, () => `for (let n = 0; n < ${r.of([3, 9, 20])}; n++) ${a()} += ${bit()}`,
+          () => `for (let n = 0; n < 12; n++) ${a()} = ${bit()} + ${a()}`, () => `{ const u = ${a()}, v = u + "1", w = u + "2"; log(v); log(w + v); }`, () => `${a()} = ${a()}.concat(${a()}, ${bit()})`, () => `${a()} = [${a()}, ${bit()}].join(${a()}.slice(0, 2))`])();
+        const read = () => r.of([() => `log(${a()}.charCodeAt(${k()}))`, () => `log(${a()}[${k()}])`, () => `log(${a()}.length)`, () => `log(${a()} === ${a()})`, () => `log(${a()} < ${a()})`, () => `log(${a()} == held.v)`, () => `bag[${a()}] = j`, () => `log(bag[${a()}])`, () => `log(${a()} in bag)`, () => `m.set(${a()}, j)`,
+          () => `log(m.get(${a()}))`, () => `log(m.has(${a()} + ${a()}))`, () => `log(JSON.parse(JSON.stringify([${a()}, held]))[0])`, () => `log(${a()}.replace(${r.of(['/a+b/g', '/[^a-z]/', '"x"', '/(.)\\1/g', '/$/'])}, ${r.of(['"-"', '"$&$&"', '(q) => q + q'])}))`, () => `log(${a()}.split(${r.of(['"x"', '"b"', '/b/', '", "'])}).length)`,
+          () => `log(/b(c+)d/.exec(${a()})?.index)`, () => `log(${a()}.indexOf(${bit()}))`, () => `log(${a()}.endsWith(${a()}))`, () => `log(${a()}.${r.of(['toUpperCase', 'trim', 'toLowerCase', 'trimEnd', 'toWellFormed'])}())`, () => `log([...${a()}].length)`, () => `log(${a()}.codePointAt(${k()}))`, () => `log(${a()}.slice(${k()}, ${k()}))`,
+          () => `${a()} = ${a()}.slice(${r.of(['1', '-600', '0, 700', 'j'])})`, () => `log(Number(${a()}))`, () => `log(parseInt(${a()}))`, () => `log(new Error(${a()}).message)`, () => `log(Symbol(${a()}).description)`, () => `log(structuredClone({ v: ${a()} }).v)`, () => `log(Buffer.from(${a()}).length)`, () => `log(${a()} ? 1 : 0)`,
+          () => `log(encodeURIComponent(${a()}.toWellFormed()).length)`, () => `if (j % 9 === 8) gc()`, () => `log(isNaN(${a()}))`, () => `log([${a()}, ${a()}, ${a()}].sort()[1])`, () => `switch (${a()}) { case ${a()}: log("same"); break; case held.v: log("held"); }`])();
+        const some = () => (r.chance(0.6) ? join() : read());
+        return `${pad}{ const t = [${[0, 1, 2, 3, 4, 5].map(() => r.of(['""', '"ab"', 'piece(500, 1)', 'piece(511, 2)', 'piece(512, 3)', 'piece(1024, 4)', 'piece(1025, 5)', 'piece(4096, 6)', 'piece(4097, 7)', 'piece(300, 0) + piece(300, 1)', '"a".repeat(700)'])).join(', ')}], held = {}, bag = {}, m = new Map(); for (let j = 0; j < ${r.of([8, 8, 12, 20, 60])}; j++) { try { ${some()}; ${some()}; ${some()}; ${some()}; } catch (e) { log(e); } for (let n = 0; n < 6; n++) if (t[n].length > 5000) t[n] = t[n].slice(n, 600); if (held.v?.length > 5000) held.v = ""; } log(t); log(held); log(Object.keys(bag)); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
@@ -695,7 +710,7 @@ function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
 function text(v, d) {
   if (typeof v === 'number') return Object.is(v, -0) ? '-0' : String(v);
-  if (typeof v === 'string') { let h = 0; for (let i = 0; i < v.length; i++) h = (h * 33 + v.charCodeAt(i)) >>> 0; return JSON.stringify(v.slice(0, 12)) + v.length + ':' + h; }
+  if (typeof v === 'string') { let h = 0; for (let i = 0; i < v.length; i += i < 200 || i > v.length - 200 ? 1 : 1 + (v.length >> 9)) h = (h * 33 + v.charCodeAt(i)) >>> 0; return JSON.stringify(v.slice(0, 12)) + v.length + ':' + h; }
   if (typeof v === 'bigint') return v + 'n';
   if (typeof v === 'function') return 'function';
   if (typeof v === 'symbol' || v === null || typeof v !== 'object') return String(v);
@@ -715,6 +730,9 @@ function whole(o) {
 function flat(o) { const to = {}; for (const k of Object.keys(o)) { const v = o[k]; to[k] = Object(v) === v ? [k] : typeof v === "bigint" ? 0 : v; } return to; }
 /** What may be told of a value without running code of it that never ends. */
 function shown(v) { return v instanceof Error ? v.name : typeof v === "function" ? "function" : v; }
+/** A text of n units that is not like others. */
+const PIECES = {};
+function piece(n, k) { k &= 7; let t = PIECES[n * 8 + k] ?? ""; if (!t) { for (let i = 0; i < n; i++) t += String.fromCharCode(97 + (i * (k + 3) + (i >> 4)) % 26); PIECES[n * 8 + k] = t = [t].join(); } return t; }
 function log(v) { if (logs++ < 400) out.push(text(v, 0)); }
 function run(name, f, ...a) {
   out = []; logs = 0; calls = 0; closed = 0; fakes = 0;

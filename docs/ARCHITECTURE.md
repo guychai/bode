@@ -65,7 +65,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 - `Value` is `Copy`: `Undef | Null | Bool | Num(f64) | Str(u32) | Sym(u32) | Obj(u32) | BigInt(u32) | Empty`.
   The u32 values index into `vm.strs`, `vm.syms`, `vm.objs` and `vm.bigints`. `Empty` is internal only: an array hole, a TDZ binding, or "done".
-- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be in a buffer shared with other strings. **Atoms** are interned strings,
+- Strings are UTF-16. Read them through `vm.chars(s)` (a view) and `vm.str_len(s)`: the units may be elsewhere (see "Strings"). **Atoms** are interned strings,
   usable as property keys. Well-known atoms `A_*` (vm.blood) are interned
   first, so each constant equals its id. Use `vm.intern_str("x")` for other names that Blood code knows: those are never freed. Atoms made with
   `vm.intern` go when nothing refers to them any more (see "GC").
@@ -85,6 +85,30 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - Arrays that machine code makes with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
   `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
+
+### Strings
+
+`JsStr.at` says where the units of a string are, and `src/strings.blood` begins with how that works:
+
+| `at` | The units |
+|---|---|
+| `[NONE, _]` | its own, in `own` |
+| `[b, 0]` | the first `len` of buffer `b` (`vm.str_bufs`), which other strings may share and extend |
+| `[s, t]` | a *link*: those of string `s`, then those of `t`. Nobody has read it yet |
+| `[s, PART_OF + i]` | a *part*: `len` units of string `s`, from number `i` on. `s` is neither a link nor a part |
+
+- **Reading changes the string.** `vm.chars` puts a link together (`make_flat`) although `vm` is not `mut`: only what vectors of the heap hold is written there,
+  never a field of `Vm` itself, as Blood's compiler may keep those in registers. What was put together is counted in `vm.flat_units`, and `count_flat` adds
+  it to `vm.allocs`. As this takes memory and raw addresses, functions that read strings declare `needs { Units }`, or `Io`, which contains it.
+- **Nothing here is recursive.** A chain of a million links is put together, marked and freed in loops: the shorter half of a link goes by a call, the longer one in the
+  loop, so there are at most as many calls inside each other as the length has bits.
+- **The collector** follows links and parts after all other marking, in one pass over `vm.str_links` from the newest to the oldest (`mark_links`). That suffices since what
+  a string refers to is always older than the string. A new way to make links must push them there, in this order. When a text is only kept by parts of less than a
+  quarter of its length, these get copies and the text goes.
+- Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
+  no such code yet (`vm.jit.flat == 0`), no links and parts are made.
+- A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
+- `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 
 ## What makes it fast
 
@@ -113,7 +137,9 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
-- **Strings**: long results of `+` share a growing buffer, so `s += t` costs the length of `t`.
+- **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
+  (see "Strings"). `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
+  or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
@@ -1417,3 +1443,6 @@ of children come last in a turn either way.
   and then `match move k`. Alternatively, reassign the whole `Kind` value.
 - Closures are second-class: `m.for_each { k, v => ... }`. Parenthesized parameters need `-> R`.
 - A function that uses a service directly or transitively must declare `needs { Io }`.
+- `needs { Units }` is for functions that read strings and nothing else. `std.Unsafe` can only be provided in `main`, tests and exports.
+- A local vector is dropped after its last use, not at the end of its scope. Who holds an address in it has to use the vector once more afterwards.
+- When `blood check` or `blood build` suddenly takes minutes, its database (`.blood`) may be damaged, for example after a check that was killed: remove it.
