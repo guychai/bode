@@ -15,7 +15,7 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+- **Engine:** 51,865 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 604 are skipped by feature (a few proposals).
 - **Runtime:** 5,786 of the 5,859 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
@@ -31,7 +31,8 @@ Pre-alpha: do not run anything important on it.
 - **Different:** a worker thread is a process of its own, with a thread pool of its own.
   Loops over numbers, arrays and properties run about as fast as in Node, and so does most WebAssembly (x86-64). Calls, callbacks, `for…of` and
   spread come close to it. Large programs such as TypeScript's checker, jsdom and CSS tools take about 1.3 to 1.5 times Node's CPU time;
-  small ones that mostly allocate are still several times slower, and servers take between a third more and two and a half times Node's CPU time for a request.
+  small ones that mostly allocate are still several times slower, and servers take between a third more and a little over twice Node's CPU time for a request.
+  Async functions whose `await` need not wait are faster than in Node; a small chunk through a stream takes four to eight times Node's time.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 

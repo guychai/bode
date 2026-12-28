@@ -229,6 +229,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
         func: .Obj(fo), proto, pc: placed * 2, env, this_val, new_target, base: (base + 2).to_u32(), argc, locals: locals.to_u32(),
         construct: false, entry: false, gen: .Undef, realm, code,
     })
+    if vm.protos[pi].is_async && !vm.protos[pi].is_generator { vm.hand_on() }
     true
 }
 
@@ -1357,6 +1358,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .NewObject => { let o = vm.new_object(); vm.stack.push(.Obj(o)) },
         .NewArray(_) => { let a = vm.new_array([]); vm.stack.push(.Obj(a)) },
+        .PromisePart(k) => vm.promise_part(k),
         .ArrayPush => {
             let v = vm.pop()
             let .Obj(a) = vm.top() else { return false }
@@ -1665,8 +1667,15 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .New(argc) => {
             let base = vm.stack.len() - argc.to_u64() - 2
             let f = vm.stack[base]
-            if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
-            vm.call_op(base, argc.to_u64(), true, f)?
+            let g = if f is .Obj(o) && o == vm.intr[I_PROMISE] { vm.stand_in_promise(base, argc.to_u64()) } else { NONE }
+            if g != NONE {
+                vm.stack[base] = .Obj(g)
+                vm.stack[base + 1] = .Undef
+                vm.call_op(base, argc.to_u64(), false, .Undef)?
+            } else {
+                if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
+                vm.call_op(base, argc.to_u64(), true, f)?
+            }
         },
         .CallSpread | .NewSpread => {
             let arr = vm.pop()
@@ -1883,7 +1892,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .Yield => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
         .YieldRaw => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD_RAW)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
-        .Await => { let v = vm.pop(); if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
+        .Await => { let v = vm.pop(); if vm.await_passes(fi, v) { return false }; if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
         .ResumeMode(t) => {
             let m = vm.pop()
             if m is .Num(x) {
@@ -1901,13 +1910,13 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .YieldStarCheck { done, ret, is_async } => vm.op_yield_star_check(fi, done, ret, is_async)?,
         .AsyncIterCloseCall(t) => vm.op_async_iter_close_call(fi, t, false)?,
         .AsyncIterCloseQuietCall(t) => vm.op_async_iter_close_call(fi, t, true)?,
-        .AsyncIterNext => {
+        .AsyncIterNext(t) => {
+            if vm.async_step(fi, t)? { return false }
             let n = vm.stack.len()
             let r = vm.call(vm.stack[n - 1], vm.stack[n - 2], [])?
             vm.stack.push(r)
         },
-        .AsyncIterStep(t) => vm.op_async_iter_step(fi, t)?,
-        .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method"),
+        .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method."),
         .GetAsyncIter => {
             let o = vm.pop()
             let (it, next) = vm.get_async_iterator(o)?
@@ -2016,6 +2025,7 @@ pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target:
         if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, construct, new_target, false)?
+            if vm.is_async_fn_closure(fo) { vm.hand_on() }
             return
         }
     }
@@ -2042,6 +2052,7 @@ priv fn Vm.call_direct(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Th
         if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, false, .Undef, false)?
+            if vm.is_async_fn_closure(fo) { vm.hand_on() }
             return
         }
     }
@@ -2122,7 +2133,7 @@ priv fn Vm.set_elem_fast(mut vm: Vm, o: u32, x: f64, v: Value) -> bool {
         vm.store_elem(oi, i, v)
         return true
     }
-    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.prop_count(oi) > 0 || !vm.protos_index_free(o) { return false }
+    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.prop_count(oi) > 0 || !vm.adds_elems(o) { return false }
     vm.count_growth(oi)
     vm.push_elem(oi, v)
     vm.store_kind(oi, move Kind.Array { len: len + 1, len_writable })

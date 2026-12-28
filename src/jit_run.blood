@@ -95,17 +95,25 @@ pub const WORDS_FRAMES: u64 = 84
 pub const WORDS_ROOM: i32 = 85
 /// Not 0 with promise hooks on.
 pub const WORDS_HOOKED: i32 = 87
+/// One more than the place in `vm.frames`, in bytes, of a frame that need not wait at `await` (b_promise.blood).
+pub const WORDS_WOKEN: i32 = 90
+/// 1 once an `await` of that frame did not wait.
+pub const WORDS_PASSED: i32 = 91
+/// The place in `vm.code` of the last `await` that machine code called a function for.
+pub const WORDS_HANDS: i32 = 92
+/// Not 0 once a realm has a queue of jobs of its own.
+pub const WORDS_APART: i32 = 93
 pub const WORDS_CHARS: u64 = 8
 /// `this` of an arrow function that is entered, whole: two words.
 const WORDS_ARROW: i32 = 88
 /// Free places in the group of objects that new ones come from, and the number of its first object (heap.blood).
-pub const WORDS_OPEN: u64 = 90
-pub const WORDS_GROUP: u64 = 91
+pub const WORDS_OPEN: u64 = 94
+pub const WORDS_GROUP: u64 = 95
 /// Addresses of `Heap.marks` and `Heap.clean`.
-pub const WORDS_MARKS: u64 = 92
-pub const WORDS_CLEAN: u64 = 93
+pub const WORDS_MARKS: u64 = 96
+pub const WORDS_CLEAN: u64 = 97
 /// How many numbers there are in `JitState.late`.
-pub const WORDS_LATE: u64 = 94
+pub const WORDS_LATE: u64 = 98
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
@@ -114,7 +122,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 96] = [0; 96]
+    words: [u64; 104] = [0; 104]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -756,6 +764,26 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
         a.store64(mem(R12, l.f_nt.to_i32() + 8), RAX)
         a.bind(none)
     }
+    if vm.protos[p].is_async && !vm.protos[p].is_generator {
+        // as `hand_on` does
+        let waits = a.label()
+        let caller = mem(R12, -l.frame_size.to_i32())
+        a.lea(RAX, caller.plus(1))
+        a.sub_m(RAX, mem(R15, l.v_frames))
+        a.cmp_m(RAX, mem(R15, WORDS_WOKEN * 8))
+        a.jcc(CC_NE, waits)
+        a.load32(RAX, caller.plus(l.f_code.to_i32()))
+        a.load32(RSI, caller.plus(l.f_pc.to_i32()))
+        a.add(RAX, RSI)
+        a.cmp_m(RAX, mem(R15, WORDS_HANDS * 8))
+        a.jcc(CC_NE, waits)
+        a.store64_i(mem(R12, l.f_gen.to_i32()), l.num.to_i32())
+        a.load64(RAX, mem(R15, WORDS_PASSED * 8))
+        a.store64(mem(R12, l.f_gen.to_i32() + 8), RAX)
+        a.store64_i(mem(R15, WORDS_PASSED * 8), 0)
+        a.add64_mi(mem(R15, WORDS_WOKEN * 8), l.frame_size.to_i32())
+        a.bind(waits)
+    }
     // arguments that are missing, and the other locals
     if placed > 0 {
         let all = a.label()
@@ -864,7 +892,7 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.ret()
 }
 
-/// Gives the object at address rax room for more properties: rax is then 1, or 0 if it has too many for this. Changes nothing else.
+/// Gives the object at address rax room for more properties, or an array for more elements: rax is then 1, or 0 if it has too many for this. Changes nothing else.
 priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.grow = a.here()
@@ -902,6 +930,7 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.and_i(RSP, -16)
     for x in 0..16u8 { a.store128(mem(RSP, x.to_i32() * 16), x) }
     a.store64(mem(RSP, 256), RCX)
+    a.store64(mem(RSP, 264), RAX)
     let first = a.label()
     a.imm(RDI, 0)
     a.test(RAX, RAX)
@@ -912,11 +941,20 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.call_reg(RAX)
     for x in 0..16u8 { a.load128(x, mem(RSP, x.to_i32() * 16)) }
     a.load64(RCX, mem(RSP, 256))
+    a.load64(RDX, mem(RSP, 264))
     a.mov(RSP, RBP)
     a.test(RAX, RAX)
     a.jcc(CC_E, fail)
     a.store64(mem(RBX, l.o_elems.to_i32()), RAX)
     a.store64(mem(RBX, l.o_elems.to_i32() + 16), RCX)
+    // the elements of a small array were in the object itself
+    let moved = a.label()
+    a.test(RDX, RDX)
+    a.jcc(CC_NE, moved)
+    a.cmp64_mi(mem(RBX, l.o_elems.to_i32() + 8), 0)
+    a.jcc(CC_E, moved)
+    for i in 0..NEAR.to_i32() * 2 { a.load64(RDX, mem(RBX, l.o_vals.to_i32() + i * 8)); a.store64(mem(RAX, i * 8), RDX) }
+    a.bind(moved)
     a.imm(RAX, 1)
     let out = a.label()
     a.jmp(out)

@@ -2,13 +2,15 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts] [--show]
-//        [--only N,N]     only these functions of every program: 0-5 numbers, lists and calls, 6-7 properties, 8 copies
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts] [--show] [--only 8,9,10]
+//
+// --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
+// lists and objects.
 //
 // With --texts most of the programs is about strings that are joined. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expectJit } from './jit_check.mjs';
@@ -463,6 +465,84 @@ ${this.block(0)}${this.loop(0, '  ')}  return [x, y, z, c, up, arr, o, ta, s, in
   }
 }
 
+/** Functions that wait and are gone on with: w6 is an async function, w7 an async generator, w8 a generator. They call each other. */
+class Waiter {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 500 + k); this.k = k; this.names = 0; this.loops = []; this.vars = ['n', 'a', 'b']; this.waits = k !== 8; this.yields = k !== 6; }
+  value() {
+    const r = this.r;
+    return r.of([() => r.of(this.vars), () => r.of(this.vars), () => r.of(SMALL), () => r.of(['"s"', 'null', '1.5', 'undefined', 'n + 1', 'd', '[a]', 'b?.v', 'typeof a', 'this?.m', 'arguments.length'])])();
+  }
+  /** Something to wait for. */
+  wait() {
+    const r = this.r, v = this.value();
+    return r.of([() => v, () => v, () => `Promise.resolve(${v})`, () => `new Promise((f) => f(${v}))`, () => `tick(${v})`, () => `micro(${v})`, () => `later(${v})`, () => `w6(${v}, d + 1)`, () => `w6.call({ m: a }, ${v}, d + 1)`,
+      () => `Promise.reject(${v})`, () => `(async () => ${v})()`, () => `(async () => { b = await ${v}; return this?.m ?? arguments.length; })()`, () => `{ then(f) { f(${v}); } }`, () => `{ then(f, g) { say("then"); g(${v}); } }`,
+      () => `Promise.all([${v}, w6(${this.value()}, d + 1), tick(1)])`, () => `Promise.race([tick(${v}), micro(2)])`, () => `Promise.allSettled([${v}, Promise.reject(1)])`, () => `Promise.any([Promise.reject(1), ${v}])`,
+      () => `w7(${v}, d + 1).next()`, () => `Promise.resolve(${v}).then((v) => [v])`, () => `Promise.reject(${v}).catch((e) => e).finally(() => say("f"))`, () => 'settled', () => 'settled'])();
+  }
+  /** An expression, with places to wait or to hand something out inside. */
+  expr() {
+    const r = this.r;
+    if (r.chance(0.3)) return this.value();
+    const stop = () => (this.yields && (!this.waits || r.chance(0.5)) ? `(yield ${this.value()})` : `(await ${this.wait()})`);
+    return r.of([stop, stop, () => `mix(${this.value()}, ${stop()}, ${this.value()})`, () => `[${this.value()}, ${stop()}]`, () => `(${this.value()} ?? ${stop()})`, () => `(${this.value()} ? ${stop()} : ${this.value()})`, () => `wbox.sum(${stop()}, ${stop()})`,
+      () => '`${' + this.value() + '}-${' + stop() + '}`', () => `{ v: ${stop()}, w: ${this.value()} }`, () => `mix(...[${stop()}, 1], ${stop()})`, () => `(${stop()}, ${this.value()})`, () => `(b = ${stop()})`])();
+  }
+  block(d) { let s = ''; for (let i = 1 + this.r.int(3); i > 0; i--) s += this.statement(d); return s; }
+  statement(d) {
+    const r = this.r, pad = '  '.repeat(d + 1), old = this.vars.length;
+    const inner = (f) => { const s = f(); this.vars.length = old; return s; };
+    if (d < 4 && r.chance(0.42)) switch (r.int(7)) {
+      case 0: case 1: {
+        const e = `e${this.names++}`, body = this.block(d + 1), shape = r.int(3);
+        const c = shape === 2 ? '' : inner(() => { this.vars.push(e); return ` catch (${e}) { say(${e});\n${this.block(d + 1)}${pad}}`; });
+        return `${pad}try {\n${body}${pad}}${c}${shape === 0 ? '' : ` finally {\n${this.block(d + 1)}${pad}}`}\n`;
+      }
+      case 2: case 3: case 4: {
+        const i = `i${this.names++}`, label = `L${this.names}`, some = this.waits && r.chance(0.4);
+        const head = r.of([() => `for (let ${i} = 0; ${i} < ${r.of([2, 3, 5, 20])}; ${i}++)`, () => `for (const ${i} of ${r.of(['[1, a, 3]', 'new Set([1, "x"])', 'w8(2, d + 1)', '"ab"', 'closing(4)'])})`,
+          () => (some ? `for await (const ${i} of ${r.of(['[1, tick(2), Promise.resolve(a)]', 'w7(n, d + 1)', 'w8(1, d + 1)', 'closing(3)', '[Promise.reject(4)]'])})` : `for (let ${i} = 3; ${i}--;)`)])();
+        this.loops.push(label);
+        const body = inner(() => { this.vars.push(i); return `${pad}  spend();${r.chance(0.2) ? ` kept.push(() => ${i});` : ''}\n${this.block(d + 1)}`; });
+        this.loops.pop();
+        return `${pad}${label}: ${head} {\n${body}${pad}}\n`;
+      }
+      case 5: return `${pad}if (${this.expr()}) {\n${this.block(d + 1)}${pad}} else {\n${this.block(d + 1)}${pad}}\n`;
+      default: return `${pad}switch (${this.expr()}) { case 1: case "s":\n${this.block(d + 1)}${pad}  break; case ${this.expr()}: a = 3; default:\n${this.block(d + 1)}${pad}}\n`;
+    }
+    return pad + r.of([() => `a = ${this.expr()};`, () => `a = ${this.expr()};`, () => `say(${this.expr()});`, () => `say(${this.expr()});`, () => `b = ${this.expr()};`, () => `a = small(a, ${this.expr()});`, () => `[a, b = ${this.expr()}] = [${this.expr()}];`,
+      () => `({ v: b = ${this.expr()} } = { w: 1 });`, () => { const v = `v${this.names++}`; return `const ${v} = ${this.expr()}; say(${v});`; }, () => held_(r), () => `if (${this.value()} === ${r.of(SMALL)}) throw ${this.value()};`,
+      () => `if (${this.value()} == ${r.of(SMALL)}) return ${this.expr()};`, () => (this.loops.length ? `if (${this.value()} ${r.of(['==', '>', '<'])} ${r.of(SMALL)}) ${r.of(['break', 'continue'])} ${r.of(this.loops)};` : 'a = null;'),
+      () => (this.yields ? `a = yield* ${this.waits ? r.of(['w7(n, d + 1)', 'w8(n, d + 1)', '[1, tick(2)]', 'closing(3)']) : r.of(['w8(n, d + 1)', '[1, a]', 'closing(3)', '"xy"'])};` : `await w6(a, d + 1);`),
+      () => (this.yields ? `say(yield ${this.value()});` : 'await null;')])() + '\n';
+  }
+  make() {
+    return `${['async function', 'async function*', 'function*'][this.k - 6]} w${this.k}(n, d = 0) {\n${this.r.chance(0.5) ? '  "use strict";\n' : ''}  if (d > 3) return d;\n  spend();\n  let a = n, b = 0;\n${this.block(0)}${this.block(0)}${this.block(0)}  return a;\n}\n`
+      .replace(/\(n, d = 0\) \{\n  "use strict";/, (m) => '(n, d) {\n  "use strict"; d ??= 0;');
+  }
+}
+const held_ = (r) => r.of(['kept.push(() => a);', 'say(kept.pop()?.());', 'queueMicrotask(() => say("micro"));', 'process.nextTick(say, "tick");']);
+
+// How they are called: one after the other until they are warm, many at a time, and generators by hand.
+const WAITING = `
+let spent = 0, told = 0, sum = 0; const heard = [], kept = [], settled = Promise.resolve(7), wbox = { m: 2, sum(a, b) { return String(a) + b + this.m; } };
+function say(v) { const t = text(v, 0); told++; for (let i = 0; i < t.length; i++) sum = (sum * 33 + t.charCodeAt(i)) >>> 0; if (heard.length < 1500) heard.push(t); }
+function spend() { if (++spent > 3000) throw "spent"; }
+function mix(a, b, c) { return typeof a === "number" ? a + (b | 0) : [a, b, c]; }
+const tick = (v) => new Promise((f) => process.nextTick(f, v)), micro = (v) => new Promise((f) => queueMicrotask(() => f(v))), later = (v) => new Promise((f) => setImmediate(f, v));
+function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, next(v) { return { value: i++, done: i > n }; }, return(v) { say("closed"); return { value: v, done: true }; } }; }
+function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
+const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
+async function byHands(g, how, waits) { const all = []; for (const [m, v] of how) { const p = g[m](v); all.push(p); if (waits) try { say(await p); } catch (e) { say(e); } } for (const r of await Promise.allSettled(all)) say(r.status + String(r.value?.done)); }
+process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited', told, sum); });
+async function waiting() {
+  for (let i = 0; i < 30; i++) { spent = 0; try { say(await w6(i % 7)); } catch (e) { say(e); } }
+  for (let i = 0; i < 6; i++) { spent = 0; for (const r of await Promise.allSettled([w6(i), w6("x"), w6(1), byHands(w7(i), WAYS[i % 5], i & 1), w6(null)])) say(r.value ?? r.reason); }
+  for (let i = 0; i < 20; i++) { spent = 0; byHand(w8(i), WAYS[i % 5]); try { for await (const v of w7(i % 4)) { say(v); if (told % 7 === 0) break; } } catch (e) { say(e); } try { for (const v of w8(i % 4)) { spend(); say(v); if (told % 11 === 0) break; } } catch (e) { say(e); } }
+}
+waiting().then(say, say);
+`;
+
 /** Functions that do nothing but change objects: properties come, go and change what they are, on objects of all kinds, and all are told in the end. */
 class ObjectMaker {
   constructor(seed, k) { this.r = new Random(seed * 1000 + 500 + k); this.k = k; }
@@ -703,7 +783,7 @@ const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 const notes = []; let jobs = 0, works = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
-const gate = new Promise((f) => setTimeout(f, 1, "gate"));
+const gate = new Promise((f) => setImmediate(f, "gate"));
 process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
@@ -744,32 +824,39 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
-/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, and one over copies. */
-const FUNCTIONS = 9;
+/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one over copies. */
+const PLAIN = 8, COPIES = PLAIN + 3, FUNCTIONS = COPIES + 1;
 
 function program(seed, keepOnly) {
-  const n = FUNCTIONS;
+  const plain = [...Array(PLAIN).keys(), COPIES], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new (k < 6 ? Maker : k < 8 ? ObjectMaker : CopyMaker)(seed, k).make();
+  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : CopyMaker)(seed, k).make();
   const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333);
-  for (let round = 0; round < 4; round++) for (let k = 0; k < n; k++) {
-    const from = k < 8 ? r : others, a = from.of(ARGS), b = from.of(ARGS);
-    if (!keepOnly || keepOnly.has(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
+  for (let round = 0; round < 4; round++) for (const k of plain) {
+    const from = k < PLAIN ? r : others, a = from.of(ARGS), b = from.of(ARGS);
+    if (kept(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
-  if (keepOnly) for (let k = 0; k < n; k++) if (!keepOnly.has(k)) text += `function f${k}() { return ${k}; }\n`;
+  for (const k of plain) if (!kept(k)) text += `function f${k}() { return ${k}; }\n`;
+  const waits = [6, 7, 8].filter((k) => !keepOnly || keepOnly.has(k - 6 + PLAIN));
+  if (waits.length) {
+    for (const k of [6, 7, 8]) text += waits.includes(k) ? new Waiter(seed, k).make() : `${['async function', 'async function*', 'function*'][k - 6]} w${k}() { return ${k}; }\n`;
+    text += WAITING;
+  }
   return text;
 }
 
 // ---------------------------------------------------------------- running
 
+let runs = 0;
 function run(command, argv, mode, time = limit) {
   return new Promise((done) => {
-    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    child.stdout.on('data', (d) => { out += d; });
+    // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
+    const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', fd, 'pipe'] });
+    let err = '';
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), time);
-    child.on('close', (code, signal) => { clearTimeout(timer); done({ out, err, end: signal ?? code }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); const out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
   });
 }
 
@@ -780,6 +867,8 @@ async function check(text, file) {
   // (first, since some programs are too much for anyone: they are left out and counted)
   const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
   if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
+  if (theirs[0]?.end && theirs[0].err.startsWith('node:internal')) { broken++; theirs.pop(); }
   if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
@@ -824,8 +913,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0;
+let next = first, bad = 0, endless = 0, broken = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}`);
 process.exitCode = bad ? 1 : 0;

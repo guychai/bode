@@ -8,7 +8,7 @@
 namespace bode
 
 pub const JOB_THENABLE: u8 = 2
-/// Calls `func` with no arguments (queueMicrotask).
+/// Calls `func` (queueMicrotask), with `arg` if that is not undefined.
 pub const JOB_CALL: u8 = 3
 
 /// `func` is what was waiting (undefined without a handler), `arg` the value, and `arg2` the `to` above.
@@ -23,9 +23,125 @@ pub struct PromiseState {
     seen_proto: u32 = NONE
     proto_shape: u32 = NO_SHAPE
     ctor_shape: u32 = NO_SHAPE
+    /// They are pinned (jit_inline.blood): with these shapes they are the library's.
+    stays: bool = false
     at_ctor: u32 = NONE
     at_then: u32 = NONE
     at_species: u32 = NONE
+    /// The shape of an Object.prototype that has no `then`.
+    no_then: u32 = NO_SHAPE
+    /// The job at work is the last one of its queue.
+    alone: bool = false
+    /// The frame whose next `await` is to have this async context again (`context_changes`).
+    back: u64 = 0xFFFFFFFF
+    context: Value = Value.Undef
+}
+
+// An async function that goes on after an `await` is a job, whose frame is the first one of it. If it awaits again, something that has its outcome
+// already, and no other job waits, it would be the next one itself. So it just goes on. `WORDS_WOKEN` tells the place of a frame for which that is so
+// (in bytes and one more, for machine code; 0 for none): it is set where the coroutine is woken, and taken back by the first job that is queued.
+
+/// Whether the coroutine that is woken next may go on without waiting.
+pub fn Vm.note_woken(mut vm: Vm) {
+    if vm.prom.alone && vm.jobs.len() == 0 && !vm.node.promise_hooked && !vm.dbg.on && vm.realms.len() <= 1 {
+        vm.jit.words[WORDS_WOKEN.to_u64()] = place_word(vm.frames.len())
+    }
+}
+
+/// From here on every `await` waits.
+@inline
+pub fn Vm.waits_again(mut vm: Vm) { vm.jit.words[WORDS_WOKEN.to_u64()] = 0 }
+
+/// The code at work sets another async context for what comes after it. Who waits for that code keeps the one there was when it began to wait. Where an `await`
+/// has passed in between, that is the present one, but the frame is still to come to its `await`. All that wait above it have the same one.
+pub fn Vm.context_changes(mut vm: Vm) {
+    if vm.jit.words[WORDS_WOKEN.to_u64()] == 0 { return }
+    vm.waits_again()
+    let passed = vm.jit.words[WORDS_PASSED.to_u64()] != 0
+    let i = vm.frames.len()
+    while i > 1 {
+        i -= 1
+        if vm.steps_async(i) is .Some(outer) {
+            if passed {
+                vm.prom.back = i - 1
+                vm.prom.context = vm.async_context()
+                return
+            }
+            passed = outer
+        }
+    }
+}
+
+/// `await v` in frame `fi` that need not wait: what `ResumeMode` expects is on the stack then. False if it has to.
+@inline
+pub fn Vm.await_passes(mut vm: Vm, fi: u64, v: Value) -> bool needs { Units } {
+    if vm.prom.back == fi {
+        vm.set_async_context(vm.prom.context)
+        vm.prom.back = 0xFFFFFFFF
+        vm.prom.context = .Undef
+    }
+    if !vm.may_pass(fi) { return false }
+    let .Obj(p) = v else { return vm.passes(v, 0.0) }
+    let .Promise { state, result, handled } = vm.objs[p.to_u64()].kind else { return vm.has_no_then(p) && vm.passes(v, 0.0) }
+    if state == 0 || !vm.promise_as_made(p) { return false }
+    if !handled {
+        if state == 2 && vm.node.on { vm.note_handled(p) }
+        vm.store_kind(p.to_u64(), move Kind.Promise { state, result, handled: true })
+    }
+    vm.passes(result, if state == 2 { 1.0 } else { 0.0 })
+}
+
+/// Whether frame `fi` is the one of `WORDS_WOKEN`.
+@inline
+pub fn Vm.may_pass(vm: Vm, fi: u64) -> bool { vm.jit.words[WORDS_WOKEN.to_u64()] == place_word(fi) }
+
+/// What is in WORDS_WOKEN for frame `fi`.
+@inline
+pub fn place_word(fi: u64) -> u64 { fi * std.mem.size_of<Frame>() + 1 }
+
+/// Goes on after an `await` with `v`, which is an exception if `mode` is 1.
+@inline
+priv fn Vm.passes(mut vm: Vm, v: Value, mode: f64) -> bool {
+    vm.jit.words[WORDS_PASSED.to_u64()] = 1
+    vm.stack.push(v)
+    vm.stack.push(.Num(mode))
+    true
+}
+
+/// Whether `o`, no promise, is sure to have no `then`, so that a promise is fulfilled with it. False where asking could be noticed.
+pub fn Vm.has_no_then(mut vm: Vm, o: u32) -> bool {
+    let i = o
+    for _ in 0..8u32 {
+        if i == vm.intr[I_OBJECT_PROTO] && vm.objs[i.to_u64()].shape == vm.prom.no_then && vm.prom.no_then > DICT_SHAPE { return true }
+        if !(vm.objs[i.to_u64()].kind is .Ordinary | .Array { .. } | .Closure { .. } | .Native { .. } | .Date(_) | .MapData { .. } | .TypedArray { .. } | .ArrayBuffer { .. } | .Error(_)) { return false }
+        if vm.find_prop(i, .Atom(A_THEN)) != NONE { return false }
+        match vm.proto_at(i.to_u64()) {
+            .Null => { if i == vm.intr[I_OBJECT_PROTO] { vm.prom.no_then = vm.shape_of(i) }; return true },
+            .Obj(q) => i = q,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether `{ value, done }` has no `then`: promises are resolved with such objects, which nobody misses if they are not made.
+@inline
+pub fn Vm.results_have_no_then(mut vm: Vm) -> bool {
+    let o = vm.intr[I_OBJECT_PROTO]
+    vm.prom.no_then > DICT_SHAPE && vm.objs[o.to_u64()].shape == vm.prom.no_then || vm.has_no_then(o)
+}
+
+/// Lets machine code rely on promises being as they were made (`promise_as_made`), as long as `vm.epoch` stays.
+pub fn Vm.pin_promises(mut vm: Vm) -> bool {
+    let (p, c) = (vm.intr[I_PROMISE_PROTO], vm.intr[I_PROMISE])
+    if p == NONE || c == NONE || vm.realms.len() > 1 { return false }
+    vm.watch(p)
+    vm.watch(c)
+    let (k, t, s) = (vm.find_prop(p, .Atom(A_CONSTRUCTOR)), vm.find_prop(p, .Atom(A_THEN)), vm.find_prop(c, .Sym(SYM_SPECIES)))
+    if k == NONE || t == NONE || s == NONE { return false }
+    if !(vm.prop_value(p.to_u64(), k.to_u64()) is .Obj(x) && x == c) { return false }
+    if vm.builtin_id(vm.prop_value(p.to_u64(), t.to_u64())) != N_PROMISE + 20 || vm.builtin_id(vm.prop_getter(c.to_u64(), s.to_u64())) != N_PROMISE + 9 { return false }
+    vm.jit_pin(p, k) && vm.jit_pin(p, t) && vm.jit_pin(c, s)
 }
 
 /// Indices into `vm.node.promise_hooks`.
@@ -91,6 +207,8 @@ pub fn Vm.promise_as_made(mut vm: Vm, p: u32) -> bool {
     let (pi, ci) = (proto.to_u64(), c.to_u64())
     if vm.prom.seen_proto != proto || vm.prom.proto_shape != vm.objs[pi].shape || vm.prom.ctor_shape != vm.objs[ci].shape || vm.prom.proto_shape <= DICT_SHAPE || vm.prom.ctor_shape <= DICT_SHAPE {
         vm.prom.seen_proto = proto
+        // (before the shapes are asked for: pinning gives others)
+        vm.prom.stays = vm.pin_promises()
         vm.prom.proto_shape = vm.shape_of(proto)
         vm.prom.ctor_shape = vm.shape_of(c)
         if vm.prom.proto_shape <= DICT_SHAPE || vm.prom.ctor_shape <= DICT_SHAPE { return false }
@@ -98,6 +216,7 @@ pub fn Vm.promise_as_made(mut vm: Vm, p: u32) -> bool {
         vm.prom.at_then = vm.find_prop(proto, .Atom(A_THEN))
         vm.prom.at_species = vm.find_prop(c, .Sym(SYM_SPECIES))
     }
+    if vm.prom.stays { return true }
     if vm.prom.at_ctor == NONE || vm.prom.at_then == NONE || vm.prom.at_species == NONE { return false }
     if !(vm.prop_value(pi, vm.prom.at_ctor.to_u64()) is .Obj(k) && k == c) { return false }
     vm.builtin_id(vm.prop_value(pi, vm.prom.at_then.to_u64())) == N_PROMISE + 20 && vm.builtin_id(vm.prop_getter(ci, vm.prom.at_species.to_u64())) == N_PROMISE + 9
@@ -138,9 +257,25 @@ pub fn Vm.create_resolving_functions(mut vm: Vm, p: u32) -> (Value, Value) {
     vm.handles.truncate(vm.handles.len() - 1)
     (.Obj(res), .Obj(rej))
 }
-const RESOLVE: u32 = N_PROMISE + 80
-const REJECT: u32 = N_PROMISE + 81
-const RESOLVED: u32 = N_PROMISE + 79
+pub const RESOLVE: u32 = N_PROMISE + 80
+pub const REJECT: u32 = N_PROMISE + 81
+pub const RESOLVED: u32 = N_PROMISE + 79
+
+/// The instruction `PromisePart`.
+pub fn Vm.promise_part(mut vm: Vm, k: u8) {
+    if k == 0 {
+        let p = vm.new_promise()
+        vm.stack.push(.Obj(p))
+        let r = vm.native_closure(RESOLVE, 1, .Obj(p))
+        let n = vm.stack.len()
+        vm.stack[n - 1] = .Obj(r)
+        return
+    }
+    let n = vm.stack.len()
+    let r = vm.stack[n - 1]
+    let v = if k == 1 { Value.Obj(vm.native_closure(REJECT, 1, r)) } else { vm.native_data(r.obj_id()) }
+    vm.stack[n - 1] = v
+}
 
 /// The promise of a resolving function; undefined for any other value.
 pub fn Vm.promise_resolved_by(vm: Vm, f: Value) -> Value {
@@ -157,6 +292,7 @@ pub fn Vm.resolve_promise(mut vm: Vm, p: u32, x: Value) needs { Io } {
             vm.reject_promise(p, e)
             return
         }
+        if vm.has_no_then(xo) { vm.fulfill_promise(p, x); return }
         vm.handles.push(x)
         vm.handles.push(.Obj(p))
         let t: Result<Value, Throw> = if vm.promise_as_made(xo) { .Ok(vm.prop_value(vm.intr[I_PROMISE_PROTO].to_u64(), vm.prom.at_then.to_u64())) } else { try vm.get(xo, .Atom(A_THEN)) }
@@ -202,15 +338,20 @@ pub fn Vm.reject_promise(mut vm: Vm, p: u32, r: Value) needs { Io } {
 @inline(never)
 priv fn Vm.report_lost_rejection(mut vm: Vm) needs { Io } {
     let place = ""
-    if vm.frames.len() > 0 {
-        let f = vm.frames[vm.frames.len() - 1]
+    let at = vm.frames.len()
+    while at > 0 && vm.stands_in(vm.frames[at - 1].proto) { at -= 1 }
+    if at > 0 {
+        let f = vm.frames[at - 1]
         let (p, pc) = (f.proto.to_u64(), if f.pc > 0 { f.pc.to_u64() - 1 } else { 0 })
         let mark = vm.handles.len()
         if pc < vm.protos[p].pos.len() && vm.protos[p].pos[pc] != NONE {
             if vm.line_at(vm.protos[p].script, vm.protos[p].pos[pc]) is .Obj(l) {
                 let name = vm.text_of(vm.dense_get(l, 0))
                 let line = if vm.dense_get(l, 1) is .Num(n) { n.to_i64() } else { 0 }
-                place = "$name:$line\n${vm.text_of(vm.dense_get(l, 2))}\n\n"
+                let col = if vm.dense_get(l, 3) is .Num(n) { n.to_u64() } else { 0 }
+                let under = ""
+                for _ in 1..col { under = "$under " }
+                place = "$name:$line\n${vm.text_of(vm.dense_get(l, 2))}\n$under^\n\n"
             }
         }
         vm.handles.truncate(mark)
@@ -304,7 +445,7 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
         vm.handles.truncate(vm.handles.len() - 2)
         return
     }
-    if kind == JOB_CALL { let _ = vm.call(func, .Undef, [])?; return }
+    if kind == JOB_CALL { let _ = if arg is .Undef { vm.call(func, .Undef, [])? } else { vm.call(func, .Undef, [arg])? }; return }
     if func is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, kind == JOB_REJECTED, arg); return }
     if func is .Obj(r) && vm.objs[r.to_u64()].kind is .Array { .. } { vm.combine_outcome(r, if arg2 is .Num(i) { i.to_u64() } else { 0 }, kind == JOB_FULFILLED, arg); return }
     let ok = true
@@ -333,6 +474,7 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
 /// Queues a job: on the main queue, or that of the realm the job's function belongs to when the
 /// realm keeps its own.
 pub fn Vm.push_job(mut vm: Vm, move j: Job) {
+    vm.waits_again()
     if vm.realms.len() > 1 {
         let who = if vm.waiting_record(j.func) is .Some(rec) { vm.rec_get(rec, 3) } else { j.func }
         let r = vm.function_realm(who.obj_id()).to_u64()
@@ -349,7 +491,8 @@ pub fn Vm.run_jobs(mut vm: Vm) needs { Io } fails { Throw } {
     let r = try vm.drain_jobs(0)
     vm.job_floor = floor
     if vm.kept.len() > 0 { vm.kept.clear() } // (as in V8, when all microtasks have run)
-    if !(r is .Err(_)) { vm.tell_library(CELL_JOBS, false) }
+    // (after a failure, jobs may have gone that the library still counts on)
+    vm.tell_library(CELL_JOBS, r is .Err(_))
     r?
 }
 
@@ -370,6 +513,7 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
         let failed = false
         for i in 0..n {
             let j = vm.prom.running[at][i]
+            vm.prom.alone = i + 1 == n && q == 0
             let r = try vm.run_queued(j)
             vm.handles.truncate(hmark + 1)
             if r is .Err(_) || vm.terminating { failed = true; break }
@@ -520,20 +664,23 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
     vm.handles.push(.Obj(values))
     let rec = vm.rec_new([.Num(1.0), .Obj(values), .Obj(p), .Obj(f)])
     vm.handles.push(.Obj(rec))
+    let at = vm.stack.len()
     let r = try {
-        let (it, next) = vm.get_iterator(iterable)?
-        vm.handles.push(it)
-        vm.handles.push(next)
+        // a pair as in raw_iter.blood
+        let raw = vm.raw_start(iterable)
+        let (it, next) = if raw { (Value.Num(0.0), iterable) } else { vm.get_iterator(iterable)? }
+        vm.stack.push(it)
+        vm.stack.push(next)
         let hmark = vm.handles.len()
         let index: u64 = 0
         loop {
-            let nv = vm.iter_step(it, next)?
+            let nv = if raw { vm.raw_step(at)? } else { vm.iter_step(it, next)? }
             if nv is .Empty { break }
             vm.array_push(values, .Undef)
             let one = try vm.combine_one(rec, c, nv, index)
             if one is .Err(_) {
                 let ex = vm.exc
-                let _ = try vm.iter_close(it)
+                let _ = try vm.pair_close(vm.stack[at], next)
                 vm.exc = ex
                 fail Throw {}
             }
@@ -541,6 +688,7 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
             index += 1
         }
     }
+    vm.stack.truncate(at)
     if r is .Err(_) {
         if vm.rec_get(rec, 2) is .Obj(_) { vm.rec_set(rec, 2, .Undef); let ex = vm.exc; vm.reject_promise(p, ex) }
     } else { vm.combine_count(rec) }
@@ -548,9 +696,15 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
 }
 
 priv fn Vm.combine_one(mut vm: Vm, rec: u32, c: Value, x: Value, index: u64) needs { Io } fails { Throw } {
+    let n = vm.rec_count(rec) + 1.0
+    if !(x is .Obj(_)) && vm.rec_get(rec, 2) is .Obj(all) && vm.promise_as_made(all) {
+        // as if with a promise that has the value already
+        vm.rec_set(rec, 0, .Num(n))
+        vm.push_job(Job { func: .Obj(rec), arg: x, arg2: .Num(index.to_f64()), kind: JOB_FULFILLED, ctx: vm.async_context() })
+        return
+    }
     let np = vm.promise_resolve(c, x)?
     vm.handles.push(np)
-    let n = vm.rec_count(rec) + 1.0
     if np is .Obj(o) && vm.promise_as_made(o) {
         vm.rec_set(rec, 0, .Num(n))
         vm.add_reaction(o, .Obj(rec), .Undef, .Num(index.to_f64()))

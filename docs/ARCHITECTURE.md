@@ -344,6 +344,44 @@ reaction is one record that they share (`combine`), and what would be settled is
 gets real functions. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
 from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
 
+### `await` that does not wait
+
+Most awaits meet something that is settled already. The function would be suspended, queued and resumed only to find its own frame again. When
+nothing else could run in between, nobody can tell whether that happened, so the frame stays where it is and goes on at once:
+
+- `WORDS_WOKEN` holds the place of the frame for which that is so. It is set when the last job of the queue wakes a coroutine and no hooks or debugger
+  listen (`note_woken`), and set to 0 by the first job that is queued (`waits_again`). `may_pass` compares it with the frame that awaits. What is
+  awaited has to be a settled promise as the engine made it, or a value without `then` (`has_no_then`).
+- After such a pass (`WORDS_PASSED`) the function has *not* returned to its caller, although the caller may believe it did. Who needs to know asks
+  for it: the async context (`context_changes`) and stack traces (`steps_async`).
+- `await f()` hands the frame of `f` the state of the caller (`hand_on`). When `f` returns, `ReturnAsync` gives the raw value and no promise is made.
+  `WORDS_HANDS` is where the last call like that was made; machine code sets it.
+- `for await` over an async generator or a plain list steps it in the same way (`AsyncIterNext`, `async_step`): the value goes from `yield` to the loop
+  without a request, promise or result object. If the generator does wait, its request is made then.
+
+- `new Promise(f)` with a plain function is done by a stand-in (`stand_in.blood`): `f` runs in the machine code of the caller, and `PromisePart` makes
+  the promise and settles it. Stand-ins are not shown in traces, "new Promise" is.
+- The library's own promises (`sys.newPromise`, `sys.settlePromise`, `sys.soon`; `Deferred` in `internal/webstreams/util.js`) have no resolving functions, and
+  machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
+  `vm.jobs`. A value that is an object has to be known to have no `then`.
+- An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
+- `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
+
+Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
+generators and generators with Node.
+
+### Lists of the library
+
+A program may put a setter or a read-only value on `Array.prototype[0]`. In functions of `lib/`, `a[a.length] = x` and `a[i] = x` for a missing element
+therefore add the element to the list itself and ask no prototype (`Vm.adds_elems`), as Node's do with `ArrayPrototypePush` and friends.
+`slice`, `map` and their like give plain arrays there, whatever `Array.prototype.constructor` is by now (`Vm.in_library`).
+
+### Texts of errors
+
+"x.y is not a function" needs the source of the expression. `messages.blood` parses the function at work for it, or the whole file where that does
+not do, and notes the text by script and position in a small table (`SiteText`), so a place that fails again and again is parsed once.
+
 ## Buffers and typed arrays
 
 `Kind.ArrayBuffer` holds a slot into `vm.bufs.data`; the GC frees the slot with the object. Always
@@ -1260,6 +1298,11 @@ limit; the last one expects nothing. Paths that begin after a step of the interp
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
+
+**Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
+time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
+any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
+property has to go through `store_prop` or `store_heap`, which see to it.
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
