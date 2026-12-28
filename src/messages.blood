@@ -19,7 +19,13 @@ pub fn Vm.describe(mut vm: Vm, v: Value) -> str needs { Units } {
     }
 }
 
-priv fn Vm.describe_object(mut vm: Vm, o: u32) -> str needs { Units } {
+priv fn Vm.describe_object(mut vm: Vm, from: u32) -> str needs { Units } {
+    let o = from
+    // a proxy reads as what is behind it
+    while vm.objs[o.to_u64()].kind is .Proxy { target, .. } {
+        if target == NONE { return "[object Object]" }
+        o = target
+    }
     if vm.is_callable(.Obj(o)) {
         let src = vm.function_text(o)
         return utf8_of(src.view_of())
@@ -29,25 +35,28 @@ priv fn Vm.describe_object(mut vm: Vm, o: u32) -> str needs { Units } {
         let msg = if vm.peek_data(o, .Atom(A_MESSAGE)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
         return if msg == "" { name } else if name == "" { msg } else { "$name: $msg" }
     }
-    let ctor = vm.peek_ctor_name(o)
-    let tag = if vm.is_array(o) { "Array" } else {
-        match vm.objs[o.to_u64()].kind {
-            .Date(_) => "Date",
-            .RegExp { .. } => "RegExp",
-            _ => "Object",
-        }
-    }
     // An object with a toString() of its own is named by its tag, not by its constructor.
     let own = vm.peek_data(o, .Atom(A_TOSTRING))
     let common = if vm.proto_of(I_OBJECT_PROTO) is .Obj(top) { vm.peek_data(top, .Atom(A_TOSTRING)) } else { Value.Undef }
-    if own is .Obj(f) && common is .Obj(g) && f != g {
-        if vm.peek_data(o, .Sym(SYM_TO_STRING_TAG)) is .Str(t) {
-            let name = vm.str_to_utf8(t)
-            return "[object $name]"
+    if own is .Obj(f) && common is .Obj(g) && f == g {
+        let c = vm.peek_data(o, .Atom(A_CONSTRUCTOR))
+        if c is .Obj(maker) && vm.is_callable(c) && vm.peek_data(maker, .Atom(A_NAME)) is .Str(n) {
+            let name = vm.str_to_utf8(n)
+            if name != "" { return "#<$name>" }
         }
-        return "[object $tag]"
     }
-    if tag != "Object" || ctor == "" { "[object $tag]" } else { "#<$ctor>" }
+    let tag = if vm.peek_data(o, .Sym(SYM_TO_STRING_TAG)) is .Str(t) { vm.str_to_utf8(t) } else if vm.is_array(o) { "Array" } else {
+        match vm.objs[o.to_u64()].kind {
+            .Date(_) => "Date",
+            .RegExp { .. } => "RegExp",
+            .Primitive(.Str(_)) => "String",
+            .Primitive(.Num(_)) => "Number",
+            .Primitive(.Bool(_)) => "Boolean",
+            .TypedArray { kind, .. } => ta_name(kind),
+            _ => "Object",
+        }
+    }
+    "[object $tag]"
 }
 
 /// A value named by its type, used where V8 has no source text for it ("number 5", "object null").
@@ -91,7 +100,7 @@ pub fn Vm.throw_receiver(mut vm: Vm, method: str, this: Value) -> Throw needs { 
 pub fn Vm.describe_target(mut vm: Vm, v: Value) -> str needs { Units } {
     let d = vm.describe(v)
     match v {
-        .Obj(_) => "object '$d'",
+        .Obj(_) => if vm.is_callable(v) { "function '$d'" } else { "object '$d'" },
         .Str(_) => "string '$d'",
         .Num(_) => "number '$d'",
         .Bool(_) => "boolean '$d'",
@@ -107,10 +116,9 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
     let at = base
     let inherited = false
     loop {
-        let .Obj(o) = at else { break }
-        if vm.objs[o.to_u64()].kind is .Proxy { .. } {
-            return vm.throw_type("'set' on proxy: trap returned falsish for property '$kd'")
-        }
+        let .Obj(met) = at else { break }
+        let (trapped, o) = vm.refused_by_trap(met, "set")
+        if trapped || vm.objs[o.to_u64()].kind is .Proxy { .. } { return vm.throw_type("'set' on proxy: trap returned falsish for property '$kd'") }
         let own_d = vm.get_own_desc(o, key)
         if vm.objs[o.to_u64()].kind is .CtxGlobal { sandbox } {
             if vm.get_own_desc(sandbox, key) is .Some(_) { return vm.throw_type("Cannot redefine property: $kd") }
@@ -119,6 +127,7 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
             if own.has_get || own.has_set { return vm.throw_type("Cannot set property $kd of $d which has only a getter") }
             // an inherited one that could be written: what failed was to add one of its own
             if own.writable && inherited { return vm.throw_type("Cannot add property $kd, object is not extensible") }
+            if own.writable && base is .Obj(id) && vm.refused_by_trap(id, "defineProperty").0 { return vm.define_refused(id, key) }
             let t = vm.describe_target(base)
             return vm.throw_type("Cannot assign to read only property '$kd' of $t")
         }
@@ -126,15 +135,17 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
         at = p
         inherited = base is .Obj(_)
     }
-    if base is .Obj(o) {
+    if base is .Obj(id) {
+        if vm.refused_by_trap(id, "defineProperty").0 { return vm.throw_type("'defineProperty' on proxy: trap returned falsish for property '$kd'") }
+        if vm.objs[id.to_u64()].kind is .Proxy { .. } { return vm.define_refused(id, key) }
         // an array that could have more elements, if its length could change
-        if vm.is_array(o) && vm.objs[o.to_u64()].extensible && !vm.array_len_writable(o) && key is .Idx(_) {
+        if vm.is_array(id) && vm.objs[id.to_u64()].extensible && !vm.array_len_writable(id) && key is .Idx(_) {
             return vm.throw_type("Cannot assign to read only property 'length' of object '[object Array]'")
         }
         return vm.throw_type("Cannot add property $kd, object is not extensible")
     }
     let t = vm.describe_target(base)
-    if base is .Str(_) && kd == "length" { return vm.throw_type("Cannot assign to read only property '$kd' of $t") }
+    if base is .Str(s) && (kd == "length" || (key is .Idx(i) && i.to_u64() < vm.str_len(s))) { return vm.throw_type("Cannot assign to read only property '$kd' of $t") }
     vm.throw_type("Cannot create property '$kd' on $t")
 }
 
@@ -541,4 +552,48 @@ pub fn Parser.unexpected(p: Parser) -> str {
         },
         _ => if p.tok.op == P_AT || p.tok.op == P_HASH { "Invalid or unexpected token" } else { "Unexpected token '$text'" },
     }
+}
+
+/// Whether what `o` refused was refused by `trap` of a proxy: for the text of the error, so nobody is asked again. Else the object behind the proxies.
+priv fn Vm.refused_by_trap(mut vm: Vm, o: u32, trap: str) -> (bool, u32) needs { Units } {
+    let name = vm.intern_str(trap)
+    let at = o
+    while vm.objs[at.to_u64()].kind is .Proxy { target, handler, .. } {
+        if target == NONE || handler == NONE { break }
+        let h = handler
+        loop {
+            if vm.objs[h.to_u64()].kind is .Proxy { .. } { return (true, at) }
+            if vm.own_data_at(h, .Atom(name)) is .Obj(_) { return (true, at) }
+            let .Obj(above) = vm.proto_at(h.to_u64()) else { break }
+            h = above
+        }
+        at = target
+    }
+    (false, at)
+}
+
+/// Why `delete` said no to strict code.
+pub fn Vm.delete_refused(mut vm: Vm, o: u32, key: PropKey) -> Throw needs { Units } {
+    let kd = vm.key_display(key)
+    if vm.refused_by_trap(o, "deleteProperty").0 { return vm.throw_type("'deleteProperty' on proxy: trap returned falsish for property '$kd'") }
+    let d = vm.describe(.Obj(o))
+    vm.throw_type("Cannot delete property '$kd' of $d")
+}
+
+/// Why `o` would not become an object that takes no more properties.
+pub fn Vm.prevent_refused(mut vm: Vm, o: u32) -> Throw needs { Units } {
+    if vm.refused_by_trap(o, "preventExtensions").0 { return vm.throw_type("'preventExtensions' on proxy: trap returned falsish") }
+    vm.throw_type("Cannot prevent extensions")
+}
+
+/// Why [[DefineOwnProperty]] of `o` said no.
+pub fn Vm.define_refused(mut vm: Vm, o: u32, key: PropKey) -> Throw needs { Units } {
+    let kd = vm.key_display(key)
+    let (trapped, at) = vm.refused_by_trap(o, "defineProperty")
+    if trapped { return vm.throw_type("'defineProperty' on proxy: trap returned falsish for property '$kd'") }
+    // the global object of vm.createContext() has the properties of its sandbox
+    let had = vm.get_own_desc(at, key) is .Some(_) || (vm.objs[at.to_u64()].kind is .CtxGlobal { sandbox } && vm.get_own_desc(sandbox, key) is .Some(_))
+    if had { return vm.throw_type("Cannot redefine property: $kd") }
+    if vm.objs[at.to_u64()].kind is .TypedArray { .. } && vm.ta_key_index(key) != TA_NOT_NUMERIC { return vm.throw_type("Invalid typed array index") }
+    vm.throw_type("Cannot define property $kd, object is not extensible")
 }

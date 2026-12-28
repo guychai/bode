@@ -1,0 +1,145 @@
+# Builds bode once and runs all test suites on it, spread over many machines. The pushes to `main` and `feat/**` run it, and pull requests.
+# What must not get worse is what tests/*/passing.txt lists.
+name: tests
+on:
+  push:
+    branches: [main, 'feat/**']
+    paths-ignore: ['docs/**', '*.md']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BLOOD: 0.0.22
+  NODE: 26.15.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: '${{ env.NODE }}' }
+      - uses: actions/cache@v6
+        with: { path: ~/.blood, key: 'blood-${{ env.BLOOD }}' }
+      - name: Install Blood
+        run: |
+          [ -x ~/.blood/bin/blood ] || curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check the sources and what is generated from them
+        run: |
+          node tools/lint_src.mjs
+          node tools/lint_lib.mjs
+          node tools/gen_lib.mjs
+          git diff --exit-code --stat
+      - run: blood build
+      - run: ./bode -p 'process.version'
+      - uses: actions/upload-artifact@v7
+        with: { name: bode, path: bode, retention-days: 3 }
+
+  test262:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1, 2, 3, 4, 5] }
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-node@v7
+        with: { node-version: '${{ env.NODE }}' }
+      - uses: actions/download-artifact@v8
+        with: { name: bode }
+      - run: chmod +x bode && node tools/test262.mjs --shard ${{ matrix.shard }}/5 --jobs 4 --timeout 30000 --out test262-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v7
+        with: { name: 'test262-${{ matrix.shard }}', path: 'test262-*.json', retention-days: 3 }
+
+  node:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix: { shard: [1, 2, 3, 4, 5, 6, 7, 8] }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: '${{ env.NODE }}' }
+      - uses: actions/download-artifact@v8
+        with: { name: bode }
+      - uses: actions/cache@v6
+        with: { path: third_party/node, key: "node-tests-${{ hashFiles('tools/fetch_node_tests.sh') }}" }
+      - name: Fetch Node's tests
+        run: for i in 1 2 3; do timeout 180 tools/fetch_node_tests.sh && exit 0; done; exit 1
+      # some tests of TLS look for a program of this name beside the binary
+      - run: chmod +x bode && ln -s "$(command -v openssl)" openssl-cli
+      - run: node tools/nodetest.mjs --shard ${{ matrix.shard }}/8 --jobs 2 --timeout 20000 --out node-${{ matrix.shard }}.json
+      - name: Failures again, one at a time
+        run: node tools/nodetest.mjs --rerun node-${{ matrix.shard }}.json --jobs 1 --timeout 60000 --verbose
+      - uses: actions/upload-artifact@v7
+        with: { name: 'node-${{ matrix.shard }}', path: 'node-*.json', retention-days: 3 }
+
+  programs:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: packages
+            run: node tools/packagetest.mjs
+          - name: smoke
+            run: node tools/smoketest.mjs && node tools/smoketest.mjs --gc always,3000
+          - name: wasm
+            run: node tools/wasmtest.mjs && node tools/wasmfuzz.mjs --count 1000 --seed $RANDOM && node tools/rxfuzz.mjs --count 2000 --seed $RANDOM
+          - name: http
+            run: node tools/httpfuzz.mjs --count 100000 --show 2
+          - name: jit 1
+            run: node tools/jitfuzz.mjs --count 80 --seed $RANDOM$RANDOM
+          - name: jit 2
+            run: node tools/jitfuzz.mjs --count 80 --seed $RANDOM$RANDOM
+          - name: jit 3
+            run: node tools/jitfuzz.mjs --count 80 --seed $RANDOM$RANDOM
+          - name: jit, joined strings
+            run: node tools/jitfuzz.mjs --texts --count 80 --seed $RANDOM$RANDOM
+          - name: jit with collections 1
+            run: BODE_GC=mixed node tools/jitfuzz.mjs --count 60 --seed $RANDOM$RANDOM
+          - name: jit with collections 2
+            run: BODE_GC=mixed node tools/jitfuzz.mjs --count 60 --seed $RANDOM$RANDOM
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: '${{ env.NODE }}' }
+      - uses: actions/download-artifact@v8
+        with: { name: bode }
+      - if: matrix.name == 'wasm'
+        run: |
+          git init -q third_party/wasm-testsuite
+          git -C third_party/wasm-testsuite fetch -q --depth 1 https://github.com/WebAssembly/testsuite.git 8e2554a5363cfc97c12b99604cde12bd04c4e11c
+          git -C third_party/wasm-testsuite checkout -q FETCH_HEAD
+      - run: chmod +x bode && ${{ matrix.run }}
+
+  compare:
+    needs: [test262, node]
+    if: '!cancelled()'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: '${{ env.NODE }}' }
+      - uses: actions/download-artifact@v8
+        with: { path: results, merge-multiple: true }
+      - name: Compare with the baselines
+        run: |
+          code=0
+          node tools/test262.mjs --merge results/test262-*.json --compare > test262.txt 2>&1 || code=1
+          node tools/nodetest.mjs --merge results/node-*.json --compare > node.txt 2>&1 || code=1
+          { echo '```'; cat test262.txt node.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $code
