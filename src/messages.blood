@@ -105,6 +105,7 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
     let kd = vm.key_display(key)
     let d = vm.describe(base)
     let at = base
+    let inherited = false
     loop {
         let .Obj(o) = at else { break }
         if vm.objs[o.to_u64()].kind is .Proxy { .. } {
@@ -116,11 +117,14 @@ pub fn Vm.throw_set_failed(mut vm: Vm, base: Value, key: PropKey) -> Throw needs
         }
         if own_d is .Some(own) {
             if own.has_get || own.has_set { return vm.throw_type("Cannot set property $kd of $d which has only a getter") }
+            // an inherited one that could be written: what failed was to add one of its own
+            if own.writable && inherited { return vm.throw_type("Cannot add property $kd, object is not extensible") }
             let t = vm.describe_target(base)
             return vm.throw_type("Cannot assign to read only property '$kd' of $t")
         }
         let p = vm.proto_at(o.to_u64())
         at = p
+        inherited = base is .Obj(_)
     }
     if base is .Obj(_) { return vm.throw_type("Cannot add property $kd, object is not extensible") }
     let t = vm.describe_target(base)
@@ -160,6 +164,9 @@ fn expr_text(a: Ast, e: u32) -> str {
         .Index { obj, prop, optional } => {
             let base = expr_text(a, obj)
             if a.node(prop) is .Str(id) { return "$base${if optional { "?" } else { "" }}.${pool_text(a, id)}" }
+            if a.node(prop) is .Template { quasis, exprs } {
+                if exprs.len == 0 { if a.node(a.item(quasis, 0)) is .TemplateElem { cooked, .. } { return "$base${if optional { "?" } else { "" }}.${pool_text(a, cooked)}" } }
+            }
             "$base${if optional { "?." } else { "" }}[${expr_text(a, prop)}]"
         },
         .Call { callee, .. } => "${expr_text(a, callee)}(...)",
@@ -203,6 +210,7 @@ fn expr_text(a: Ast, e: u32) -> str {
             for i in 0..l.len { out = "$out${if i > 0 { " , " } else { "" }}${expr_text(a, a.item(l, i))}" }
             "$out)"
         },
+        .Cond { .. } => "$PART$PART$PART",
         _ => PART,
     }
 }
@@ -247,93 +255,250 @@ fn op_text(op: u8) -> str {
     }
 }
 
-/// The syntax tree of the running function's script, parsed again: messages are rare, and
-/// keeping every tree in memory for them is not worth it.
-priv fn Vm.running_ast(vm: Vm) -> Option<(Ast, u32)> needs { Stack } {
+/// What a message says of the place in the source where it came about. The text is there again by parsing the function at work (keeping
+/// all trees in memory for it is not worth it), and then noted: programs may fail at the same place again and again.
+pub struct SiteText {
+    /// The script (`Script.serial`), proto and pc, and which question it was (SITE_*).
+    serial: u64
+    proto: u32
+    pc: u32
+    what: u8
+    /// The form of the message, 0 when the source did not help.
+    form: u8 = 0
+    text: str = ""
+    from: str = ""
+}
+
+const SITE_CALLEE: u8 = 0
+const SITE_NEW: u8 = 1
+const SITE_ITERATED: u8 = 2
+const SITE_ASYNC_ITERATED: u8 = 3
+const SITE_PATTERN: u8 = 4
+const SITES: u64 = 128
+
+/// The text for the instruction at work.
+priv fn Vm.source_site(mut vm: Vm, what: u8) -> u64 needs { Stack } {
+    if vm.sites.len() == 0 { for _ in 0..SITES { vm.sites.push(SiteText { serial: 0, proto: NONE, pc: 0, what: 0 }) } }
     let n = vm.frames.len()
-    if n == 0 { return .None }
-    let f = vm.frames[n - 1]
-    let pi = f.proto.to_u64()
-    let si = vm.protos[pi].script.to_u64()
-    let pc = if f.pc > 0 { f.pc - 1 } else { 0 }
-    let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { return .None }
-    let src = vm.scripts[si].src.clone()
-    let script = try parse_program(src.clone(), false, false, vm.stack_floor)
-    if script is .Ok(a) { return .Some((move a, pos)) }
-    let module = try parse_program(move src, true, false, vm.stack_floor)
-    if module is .Ok(b) { return .Some((move b, pos)) }
+    if n == 0 { vm.sites[0] = SiteText { serial: 0, proto: NONE, pc: 0, what: 0 }; return 0 }
+    let proto = vm.frames[n - 1].proto
+    let pc = if vm.frames[n - 1].pc > 0 { vm.frames[n - 1].pc - 1 } else { 0 }
+    let serial = vm.scripts[vm.protos[proto.to_u64()].script.to_u64()].serial
+    let at = (proto.to_u64() * 31 + pc.to_u64() * 5 + what.to_u64()) % SITES
+    if vm.sites[at].proto == proto && vm.sites[at].pc == pc && vm.sites[at].what == what && vm.sites[at].serial == serial { return at }
+    let site = SiteText { serial, proto, pc, what }
+    vm.read_site(mut site)
+    vm.sites[at] = move site
+    at
+}
+
+priv fn Vm.read_site(vm: Vm, mut site: SiteText) needs { Stack } {
+    let pi = site.proto.to_u64()
+    if site.pc.to_u64() >= vm.protos[pi].pos.len() { return }
+    let pos = vm.protos[pi].pos[site.pc.to_u64()]
+    let .Some((a, base)) = vm.ast_around(pi, pos) else { return }
+    let at = pos - base
+    match site.what {
+        SITE_CALLEE | SITE_NEW => a.read_callee(at, mut site),
+        SITE_PATTERN => a.read_pattern(at, mut site),
+        _ => {
+            // an array pattern in a pattern has the position of the outer one
+            let from = vm.protos[pi].code_at.to_u64()
+            for i in 0..site.pc.to_u64() { if vm.protos[pi].pos[i] == pos && vm.code[from + i] is .GetIter { return } }
+            a.read_iterated(at, mut site)
+        },
+    }
+}
+
+/// A syntax tree with the source around `pos` in function `pi`, and where in the script its text begins.
+priv fn Vm.ast_around(vm: Vm, pi: u64, pos: u32) -> Option<(Ast, u32)> needs { Stack } {
+    let p = vm.protos[pi]
+    let src = vm.scripts[p.script.to_u64()].src
+    let (from, to) = (p.src_start.to_u64(), p.src_end.to_u64())
+    if p.kind != FK_CLASS_FIELD_INIT && from < to && to <= src.len() && pos.to_u64() >= from && pos.to_u64() < to && to - from < src.len() {
+        let method = !p.is_class_ctor && (p.kind == FK_METHOD || p.kind == FK_GETTER || p.kind == FK_SETTER)
+        let r = try parse_function_text(src[from..to].to_vec(), method, p.strict, vm.stack_floor)
+        if r is .Ok(a) { return .Some((move a, p.src_start)) }
+    }
+    let script = try parse_script(src.clone(), true, false, vm.stack_floor)
+    if script is .Ok(a) { return .Some((move a, 0)) }
+    let module = try parse_program(src.clone(), true, false, vm.stack_floor)
+    if module is .Ok(b) { return .Some((move b, 0)) }
     .None
+}
+
+/// The callee of the call or `new` at `at`.
+priv fn Ast.read_callee(a: Ast, at: u32, mut site: SiteText) {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i].pos != at { continue }
+        let callee = match a.nodes[i].n {
+            .Call { callee, .. } => if site.what == SITE_NEW { NONE } else { callee },
+            .TaggedTemplate { tag, .. } => if site.what == SITE_NEW { NONE } else { tag },
+            .New { callee, .. } => if site.what == SITE_NEW { callee } else { NONE },
+            _ => NONE,
+        }
+        if callee == NONE { continue }
+        site.text = expr_text(a, callee)
+        site.form = 1
+        // a call whose result is iterated
+        for j in 0..a.nodes.len() {
+            let e = match a.nodes[j].n {
+                .ForOf { right, is_await, .. } => { if right == i.to_u32() && is_await { site.form = 3 }; right },
+                .Array(l) => a.spread_item(l, i.to_u32()),
+                .Assign { target, value, .. } => if a.node(target) is .Array(_) { value } else { NONE },
+                .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
+                _ => NONE,
+            }
+            if e == i.to_u32() { if site.form == 1 { site.form = 2 }; break }
+        }
+        return
+    }
+}
+
+/// `e` if there is an item `...e` in the list.
+priv fn Ast.spread_item(a: Ast, l: List, e: u32) -> u32 {
+    for i in 0..l.len {
+        let x = a.item(l, i)
+        if x != NONE { if a.node(x) is .Spread(y) { if y == e { return e } } }
+    }
+    NONE
+}
+
+/// The expression that is iterated at `at`.
+priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
+    for i in 0..a.nodes.len() {
+        let result = false
+        let e = match a.nodes[i].n {
+            .ForOf { right, .. } => { result = true; right },
+            .Array(l) => {
+                let found: u32 = NONE
+                for k in 0..l.len {
+                    let x = a.item(l, k)
+                    if x != NONE { if a.node(x) is .Spread(y) { if a.pos(y) == at { found = y; break } } }
+                }
+                result = true
+                found
+            },
+            .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
+            .Yield { arg, delegate: true } => {
+                if a.pos(arg) != at && a.nodes[i].pos != at { continue }
+                site.text = "yield* $PART"
+                site.form = 1
+                return
+            },
+            .Call { args, .. } | .New { args, .. } => {
+                // f(a, ...b): with another place for `...`, V8 makes an array first
+                if a.nodes[i].pos != at || args.len == 0 { continue }
+                let last: u32 = NONE
+                let spreads: u32 = 0
+                for k in 0..args.len { last = NONE; if a.node(a.item(args, k)) is .Spread(y) { last = y; spreads += 1 } }
+                if spreads == 0 { continue }
+                if spreads == 1 && last != NONE { site.text = expr_text(a, last); site.form = 4 }
+                return
+            },
+            _ => NONE,
+        }
+        if e == NONE || a.pos(e) != at { continue }
+        if a.node(e) is .Call { callee, .. } {
+            if !result { return }
+            site.form = 2
+            site.text = expr_text(a, if site.what == SITE_ASYNC_ITERATED { e } else { callee })
+            return
+        }
+        site.form = 1
+        site.text = expr_text(a, e)
+        return
+    }
+}
+
+/// The object pattern whose first property is at `at`: its name, and the expression that is taken apart.
+priv fn Ast.read_pattern(a: Ast, at: u32, mut site: SiteText) {
+    let pat: u32 = NONE
+    for i in 0..a.nodes.len() {
+        if a.nodes[i].n is .Object(l) {
+            if l.len > 0 && a.pos(a.item(l, 0)) == at {
+                pat = i.to_u32()
+                if a.node(a.item(l, 0)) is .Prop { key, computed: false, kind, value, .. } {
+                    if kind != PROP_SPREAD {
+                        site.text = match a.node(key) { .Ident(id) | .Str(id) => pool_text(a, id), .Num(_) => expr_text(a, key), _ => "" }
+                        // V8 reads one that has a default at once
+                        if value != NONE && a.node(value) is .Assign { .. } { site.form = 2 }
+                    }
+                }
+                break
+            }
+        }
+    }
+    if site.text == "" { return }
+    if site.form == 2 { return }
+    site.form = 1
+    for i in 0..a.nodes.len() {
+        match a.nodes[i].n {
+            .Declarator { target, init } => if target == pat && init != NONE { site.from = expr_text(a, init) },
+            .Assign { target, value, .. } => if target == pat { site.from = expr_text(a, value) },
+            // of something inside another pattern
+            .Prop { value, .. } => if value == pat { site.form = 2 },
+            .Array(l) => for k in 0..l.len { if a.item(l, k) == pat { site.form = 2 } },
+            .ForOf { left, .. } => if left == pat { site.form = 2 } else if left != NONE {
+                if a.node(left) is .VarDecl { decls, .. } { if decls.len > 0 { if a.node(a.item(decls, 0)) is .Declarator { target, .. } { if target == pat { site.from = ".for" } } } }
+            },
+            .Try { param, .. } => if param == pat { site.from = ".catch" },
+            _ => {},
+        }
+    }
 }
 
 /// "f.g is not a function" for the call the interpreter is executing, with `what` after the callee.
 pub fn Vm.throw_callee(mut vm: Vm, f: Value, construct: bool) -> Throw needs { Stack, Native, std.Unsafe } {
     let what = if construct { "is not a constructor" } else { "is not a function" }
-    if vm.running_ast() is .Some((a, pos)) {
-        for i in 0..a.nodes.len() {
-            if a.nodes[i].pos != pos { continue }
-            let callee = match a.nodes[i].n {
-                .Call { callee, .. } => if construct { NONE } else { callee },
-                .TaggedTemplate { tag, .. } => if construct { NONE } else { tag },
-                .New { callee, .. } => if construct { callee } else { NONE },
-                _ => NONE,
-            }
-            if callee != NONE { return vm.throw_type("${expr_text(a, callee)} $what") }
-        }
+    let at = vm.source_site(if construct { SITE_NEW } else { SITE_CALLEE })
+    let text = vm.sites[at].text
+    match vm.sites[at].form {
+        0 => { let d = vm.describe_typed(f); vm.throw_type("$d $what") },
+        1 => vm.throw_type("$text $what"),
+        2 => vm.throw_type("$text is not a function or its return value is not iterable"),
+        _ => vm.throw_type("$text(...) is not a function or its return value is not async iterable"),
     }
-    let d = vm.describe_typed(f)
-    vm.throw_type("$d $what")
 }
 
 /// "xs is not iterable" for the expression being iterated.
 pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
-    if vm.running_ast() is .Some((a, pos)) {
-        for i in 0..a.nodes.len() {
-            let e = match a.nodes[i].n {
-                .ForOf { right, .. } => right,
-                .Spread(x) => x,
-                .Assign { target, value, .. } => if a.node(target) is .Array(_) { value } else { NONE },
-                .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
-                _ => NONE,
-            }
-            if e == NONE || a.pos(e) != pos { continue }
-            return vm.throw_type("${expr_text(a, e)} is not iterable")
-        }
+    let at = vm.source_site(SITE_ITERATED)
+    let text = vm.sites[at].text
+    match vm.sites[at].form {
+        0 => vm.throw_not_iterable(v),
+        1 => vm.throw_type("$text is not iterable"),
+        2 => vm.throw_type("$text is not a function or its return value is not iterable"),
+        _ => if v.is_nullish() {
+            vm.throw_type("$text is not iterable (cannot read property ${if v is .Null { "null" } else { "undefined" }})")
+        } else { vm.throw_type("Spread syntax requires ...iterable[Symbol.iterator] to be a function") },
     }
-    vm.throw_not_iterable(v)
+}
+
+/// The same for `for await`.
+pub fn Vm.throw_async_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
+    let at = vm.source_site(SITE_ASYNC_ITERATED)
+    let text = vm.sites[at].text
+    match vm.sites[at].form {
+        0 => { let d = vm.describe(v); vm.throw_type("$d is not async iterable") },
+        1 => vm.throw_type("$text is not async iterable"),
+        _ => vm.throw_type("$text is not a function or its return value is not async iterable"),
+    }
 }
 
 /// "Cannot destructure property 'x' of 'v' as it is undefined."
 pub fn Vm.throw_destructure(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let d = vm.describe(v)
-    if vm.running_ast() is .Some((a, pos)) {
-        let prop = ""
-        let pat: u32 = NONE
-        for i in 0..a.nodes.len() {
-            if a.nodes[i].n is .Object(l) {
-                if l.len > 0 && a.pos(a.item(l, 0)) == pos {
-                    pat = i.to_u32()
-                    if a.node(a.item(l, 0)) is .Prop { key, computed: false, kind, .. } {
-                        if kind != PROP_SPREAD {
-                            prop = match a.node(key) { .Ident(id) | .Str(id) => pool_text(a, id), .Num(_) => expr_text(a, key), _ => "" }
-                        }
-                    }
-                    break
-                }
-            }
-        }
-        if prop != "" {
-            let from = if v is .Null { "object null" } else { "undefined" }
-            for i in 0..a.nodes.len() {
-                match a.nodes[i].n {
-                    .Declarator { target, init } => if target == pat && init != NONE { from = expr_text(a, init) },
-                    .Assign { target, value, .. } => if target == pat { from = expr_text(a, value) },
-                    _ => {},
-                }
-            }
-            return vm.throw_type("Cannot destructure property '$prop' of '$from' as it is $d.")
-        }
+    let at = vm.source_site(SITE_PATTERN)
+    let prop = vm.sites[at].text
+    match vm.sites[at].form {
+        0 => vm.throw_type("Cannot destructure '$d' as it is $d."),
+        1 => {
+            let from = if vm.sites[at].from != "" { vm.sites[at].from } else if v is .Null { "object null" } else { "undefined" }
+            vm.throw_type("Cannot destructure property '$prop' of '$from' as it is $d.")
+        },
+        _ => vm.throw_type("Cannot read properties of $d (reading '$prop')"),
     }
-    vm.throw_type("Cannot destructure '$d' as it is $d.")
 }
 
 // ---------------------------------------------------------------- unexpected tokens

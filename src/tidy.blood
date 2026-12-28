@@ -78,13 +78,14 @@ priv const NAMES_LEAST: u64 = 20000
 pub const NO_SCRIPT: u32 = 4294967295
 
 /// BODE_GC=always: looks for dead code and names in every collection, `mixed`: in every second one. A number is how many allocations there are between
-/// two. For tests: they make what is freed too early show soon.
+/// two. For tests: they make what is freed too early show soon. `log` tells what each collection took,
+/// `dead` overwrites the dead.
 pub fn Vm.tidy_options(mut vm: Vm) needs { Io } {
     vm.pages_begin()
     if std.sys.Env.var("BODE_DEFER") is .Some(d) { vm.tidy.defer = if d == "always" { DEFER_ALWAYS } else if d == "never" { DEFER_NEVER } else { 0 } }
     let .Some(v) = std.sys.Env.var("BODE_GC") else { return }
     for w in v.split(",") {
-        if w == "always" { vm.tidy.always = true } else if w == "mixed" { vm.tidy.mixed = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.pace(vm.tidy.pace) }
+        if w == "always" { vm.tidy.always = true } else if w == "mixed" { vm.tidy.mixed = true } else if w == "log" { vm.heap.log = true } else if w == "dead" { vm.heap.overwrite = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.pace(vm.tidy.pace) }
     }
 }
 
@@ -343,25 +344,60 @@ pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
 
 /// Takes the native stack and the registers for numbers of atoms, strings, symbols and functions: Blood code that is
 /// running may hold them. A number that only looks like one keeps something a while longer.
+///
+/// A collection that is not tidy does so for strings and BigInts only (`pin_texts`): an operator or built-in function that has one in hand while it converts
+/// another value, which may call JavaScript, need not think of it. `pin_objects` does it for objects.
 @inline(never)
-priv fn Vm.pin_stack(mut vm: Vm) needs { Io } {
+pub fn Vm.pin_stack(mut vm: Vm) needs { Io } {
     // (a ucontext_t; registers that callers rely on are in it or below on the stack)
     let context: Vec<u64> = Vec.filled(1024, 0u64)
     let at = Native.words_at(mut context, 0, 0)
     let _ = Native.getcontext(at)
-    for i in 0..1024u64 { vm.pin((context[i] & 0xFFFFFFFF).to_u32()); vm.pin((context[i] >> 32).to_u32()) }
+    for i in 0..1024u64 { vm.pin_word(context[i]) }
+    let p = stack_here() & 0xFFFFFFFFFFFFFFF8
+    while p < vm.stack_top { vm.pin_word(peek64(p)); p += 8 }
+}
+
+/// The objects among the numbers on the native stack and in the registers go to `work`: built-in functions that call JavaScript while they have some in local
+/// variables need not think of it. (What is in a `Vec` is not found.) Called before the marks are cleared, which tell what is an object that lives.
+///
+/// Not when a program asks for a collection: it may want to see something die that was in use just now, and is still on the stack.
+@inline(never)
+pub fn Vm.pin_objects(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
+    let context: Vec<u64> = Vec.filled(1024, 0u64)
+    let at = Native.words_at(mut context, 0, 0)
+    let _ = Native.getcontext(at)
+    let n = vm.objs.len()
+    for i in 0..1024u64 { let w = context[i]; if w != 0 { vm.pin_object(w & 0xFFFFFFFF, n, mut work); vm.pin_object(w >> 32, n, mut work) } }
     let p = stack_here() & 0xFFFFFFFFFFFFFFF8
     while p < vm.stack_top {
         let w = peek64(p)
-        if w != 0 { vm.pin((w & 0xFFFFFFFF).to_u32()); vm.pin((w >> 32).to_u32()) }
+        if w != 0 { vm.pin_object(w & 0xFFFFFFFF, n, mut work); vm.pin_object(w >> 32, n, mut work) }
         p += 8
     }
 }
 
 @inline
-priv fn Vm.pin(mut vm: Vm, v: u32) {
+priv fn Vm.pin_object(vm: Vm, o: u64, n: u64, mut work: Vec<Value>) { if o < n && vm.in_use(o) { work.push(.Obj(o.to_u32())) } }
+
+@inline
+priv fn Vm.pin_word(mut vm: Vm, w: u64) {
+    if w == 0 { return }
+    let (low, high) = ((w & 0xFFFFFFFF).to_u32(), (w >> 32).to_u32())
+    if vm.tidy.on { vm.pin(low); vm.pin(high) } else { vm.pin_texts(low); vm.pin_texts(high) }
+}
+
+@inline
+priv fn Vm.pin_texts(mut vm: Vm, v: u32) {
     let i = v.to_u64()
     if i < vm.strs.len() { if !vm.strs[i].free { vm.strs[i].mark = true } }
+    if i < vm.bigints.vals.len() { vm.bigints.vals[i].mark = true }
+}
+
+@inline
+priv fn Vm.pin(mut vm: Vm, v: u32) {
+    let i = v.to_u64()
+    vm.pin_texts(v)
     if i < vm.syms.len() { vm.syms[i].mark = true }
     if i < vm.protos.len() { vm.keep_script(vm.protos[i].script) }
     if i < vm.tidy.progs.len() { vm.tidy.progs[i] = true }
@@ -529,6 +565,7 @@ priv fn Vm.free_tables(mut vm: Vm, move gone: Spare) {
 /// Gives up places of `vm.code`.
 priv fn Vm.free_code(mut vm: Vm, move freed: Vec<Gap>) {
     let _ = join_gaps(mut freed, 0)
+    vm.jit.words[WORDS_HANDS.to_u64()] = 0
     if vm.fused.len() > 0 {
         // both lists are in order
         let kept: Vec<Fused> = Vec.with_capacity(vm.fused.len())

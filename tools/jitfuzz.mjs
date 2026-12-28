@@ -2,22 +2,28 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts] [--show]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts] [--show] [--only 8,9,10]
+//
+// --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
+// lists and objects.
 //
 // With --texts most of the programs is about strings that are joined. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expectJit } from './jit_check.mjs';
+import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show', '--texts'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
+const only = args.includes('--only') ? new Set(option('--only').split(',').map(Number)) : undefined;
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
+expectSource();
 expectJit(bode);
 const TEXTS = args.includes('--texts');
 
@@ -459,6 +465,84 @@ ${this.block(0)}${this.loop(0, '  ')}  return [x, y, z, c, up, arr, o, ta, s, in
   }
 }
 
+/** Functions that wait and are gone on with: w6 is an async function, w7 an async generator, w8 a generator. They call each other. */
+class Waiter {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 500 + k); this.k = k; this.names = 0; this.loops = []; this.vars = ['n', 'a', 'b']; this.waits = k !== 8; this.yields = k !== 6; }
+  value() {
+    const r = this.r;
+    return r.of([() => r.of(this.vars), () => r.of(this.vars), () => r.of(SMALL), () => r.of(['"s"', 'null', '1.5', 'undefined', 'n + 1', 'd', '[a]', 'b?.v', 'typeof a', 'this?.m', 'arguments.length'])])();
+  }
+  /** Something to wait for. */
+  wait() {
+    const r = this.r, v = this.value();
+    return r.of([() => v, () => v, () => `Promise.resolve(${v})`, () => `new Promise((f) => f(${v}))`, () => `tick(${v})`, () => `micro(${v})`, () => `later(${v})`, () => `w6(${v}, d + 1)`, () => `w6.call({ m: a }, ${v}, d + 1)`,
+      () => `Promise.reject(${v})`, () => `(async () => ${v})()`, () => `(async () => { b = await ${v}; return this?.m ?? arguments.length; })()`, () => `{ then(f) { f(${v}); } }`, () => `{ then(f, g) { say("then"); g(${v}); } }`,
+      () => `Promise.all([${v}, w6(${this.value()}, d + 1), tick(1)])`, () => `Promise.race([tick(${v}), micro(2)])`, () => `Promise.allSettled([${v}, Promise.reject(1)])`, () => `Promise.any([Promise.reject(1), ${v}])`,
+      () => `w7(${v}, d + 1).next()`, () => `Promise.resolve(${v}).then((v) => [v])`, () => `Promise.reject(${v}).catch((e) => e).finally(() => say("f"))`, () => 'settled', () => 'settled'])();
+  }
+  /** An expression, with places to wait or to hand something out inside. */
+  expr() {
+    const r = this.r;
+    if (r.chance(0.3)) return this.value();
+    const stop = () => (this.yields && (!this.waits || r.chance(0.5)) ? `(yield ${this.value()})` : `(await ${this.wait()})`);
+    return r.of([stop, stop, () => `mix(${this.value()}, ${stop()}, ${this.value()})`, () => `[${this.value()}, ${stop()}]`, () => `(${this.value()} ?? ${stop()})`, () => `(${this.value()} ? ${stop()} : ${this.value()})`, () => `wbox.sum(${stop()}, ${stop()})`,
+      () => '`${' + this.value() + '}-${' + stop() + '}`', () => `{ v: ${stop()}, w: ${this.value()} }`, () => `mix(...[${stop()}, 1], ${stop()})`, () => `(${stop()}, ${this.value()})`, () => `(b = ${stop()})`])();
+  }
+  block(d) { let s = ''; for (let i = 1 + this.r.int(3); i > 0; i--) s += this.statement(d); return s; }
+  statement(d) {
+    const r = this.r, pad = '  '.repeat(d + 1), old = this.vars.length;
+    const inner = (f) => { const s = f(); this.vars.length = old; return s; };
+    if (d < 4 && r.chance(0.42)) switch (r.int(7)) {
+      case 0: case 1: {
+        const e = `e${this.names++}`, body = this.block(d + 1), shape = r.int(3);
+        const c = shape === 2 ? '' : inner(() => { this.vars.push(e); return ` catch (${e}) { say(${e});\n${this.block(d + 1)}${pad}}`; });
+        return `${pad}try {\n${body}${pad}}${c}${shape === 0 ? '' : ` finally {\n${this.block(d + 1)}${pad}}`}\n`;
+      }
+      case 2: case 3: case 4: {
+        const i = `i${this.names++}`, label = `L${this.names}`, some = this.waits && r.chance(0.4);
+        const head = r.of([() => `for (let ${i} = 0; ${i} < ${r.of([2, 3, 5, 20])}; ${i}++)`, () => `for (const ${i} of ${r.of(['[1, a, 3]', 'new Set([1, "x"])', 'w8(2, d + 1)', '"ab"', 'closing(4)'])})`,
+          () => (some ? `for await (const ${i} of ${r.of(['[1, tick(2), Promise.resolve(a)]', 'w7(n, d + 1)', 'w8(1, d + 1)', 'closing(3)', '[Promise.reject(4)]'])})` : `for (let ${i} = 3; ${i}--;)`)])();
+        this.loops.push(label);
+        const body = inner(() => { this.vars.push(i); return `${pad}  spend();${r.chance(0.2) ? ` kept.push(() => ${i});` : ''}\n${this.block(d + 1)}`; });
+        this.loops.pop();
+        return `${pad}${label}: ${head} {\n${body}${pad}}\n`;
+      }
+      case 5: return `${pad}if (${this.expr()}) {\n${this.block(d + 1)}${pad}} else {\n${this.block(d + 1)}${pad}}\n`;
+      default: return `${pad}switch (${this.expr()}) { case 1: case "s":\n${this.block(d + 1)}${pad}  break; case ${this.expr()}: a = 3; default:\n${this.block(d + 1)}${pad}}\n`;
+    }
+    return pad + r.of([() => `a = ${this.expr()};`, () => `a = ${this.expr()};`, () => `say(${this.expr()});`, () => `say(${this.expr()});`, () => `b = ${this.expr()};`, () => `a = small(a, ${this.expr()});`, () => `[a, b = ${this.expr()}] = [${this.expr()}];`,
+      () => `({ v: b = ${this.expr()} } = { w: 1 });`, () => { const v = `v${this.names++}`; return `const ${v} = ${this.expr()}; say(${v});`; }, () => held_(r), () => `if (${this.value()} === ${r.of(SMALL)}) throw ${this.value()};`,
+      () => `if (${this.value()} == ${r.of(SMALL)}) return ${this.expr()};`, () => (this.loops.length ? `if (${this.value()} ${r.of(['==', '>', '<'])} ${r.of(SMALL)}) ${r.of(['break', 'continue'])} ${r.of(this.loops)};` : 'a = null;'),
+      () => (this.yields ? `a = yield* ${this.waits ? r.of(['w7(n, d + 1)', 'w8(n, d + 1)', '[1, tick(2)]', 'closing(3)']) : r.of(['w8(n, d + 1)', '[1, a]', 'closing(3)', '"xy"'])};` : `await w6(a, d + 1);`),
+      () => (this.yields ? `say(yield ${this.value()});` : 'await null;')])() + '\n';
+  }
+  make() {
+    return `${['async function', 'async function*', 'function*'][this.k - 6]} w${this.k}(n, d = 0) {\n${this.r.chance(0.5) ? '  "use strict";\n' : ''}  if (d > 3) return d;\n  spend();\n  let a = n, b = 0;\n${this.block(0)}${this.block(0)}${this.block(0)}  return a;\n}\n`
+      .replace(/\(n, d = 0\) \{\n  "use strict";/, (m) => '(n, d) {\n  "use strict"; d ??= 0;');
+  }
+}
+const held_ = (r) => r.of(['kept.push(() => a);', 'say(kept.pop()?.());', 'queueMicrotask(() => say("micro"));', 'process.nextTick(say, "tick");']);
+
+// How they are called: one after the other until they are warm, many at a time, and generators by hand.
+const WAITING = `
+let spent = 0, told = 0, sum = 0; const heard = [], kept = [], settled = Promise.resolve(7), wbox = { m: 2, sum(a, b) { return String(a) + b + this.m; } };
+function say(v) { const t = text(v, 0); told++; for (let i = 0; i < t.length; i++) sum = (sum * 33 + t.charCodeAt(i)) >>> 0; if (heard.length < 1500) heard.push(t); }
+function spend() { if (++spent > 3000) throw "spent"; }
+function mix(a, b, c) { return typeof a === "number" ? a + (b | 0) : [a, b, c]; }
+const tick = (v) => new Promise((f) => process.nextTick(f, v)), micro = (v) => new Promise((f) => queueMicrotask(() => f(v))), later = (v) => new Promise((f) => setImmediate(f, v));
+function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, next(v) { return { value: i++, done: i > n }; }, return(v) { say("closed"); return { value: v, done: true }; } }; }
+function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
+const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
+async function byHands(g, how, waits) { const all = []; for (const [m, v] of how) { const p = g[m](v); all.push(p); if (waits) try { say(await p); } catch (e) { say(e); } } for (const r of await Promise.allSettled(all)) say(r.status + String(r.value?.done)); }
+process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited', told, sum); });
+async function waiting() {
+  for (let i = 0; i < 30; i++) { spent = 0; try { say(await w6(i % 7)); } catch (e) { say(e); } }
+  for (let i = 0; i < 6; i++) { spent = 0; for (const r of await Promise.allSettled([w6(i), w6("x"), w6(1), byHands(w7(i), WAYS[i % 5], i & 1), w6(null)])) say(r.value ?? r.reason); }
+  for (let i = 0; i < 20; i++) { spent = 0; byHand(w8(i), WAYS[i % 5]); try { for await (const v of w7(i % 4)) { say(v); if (told % 7 === 0) break; } } catch (e) { say(e); } try { for (const v of w8(i % 4)) { spend(); say(v); if (told % 11 === 0) break; } } catch (e) { say(e); } }
+}
+waiting().then(say, say);
+`;
+
 /** Functions that do nothing but change objects: properties come, go and change what they are, on objects of all kinds, and all are told in the end. */
 class ObjectMaker {
   constructor(seed, k) { this.r = new Random(seed * 1000 + 500 + k); this.k = k; }
@@ -532,6 +616,75 @@ ${acts(1 + r.int(4))}    if (told.length > 1000) { log(told.join()); told.length
   }
 }
 
+/** Functions that copy lists and objects in every way there is, change one side, let the other go or keep it, and tell later what became of them:
+ *  a copy shares nothing with what it was made from. */
+class CopyMaker {
+  static LISTS = ['[].concat(x)', 'x.concat()', 'x.concat(x)', '[i].concat(x)', 'x.concat(i, [i])', 'Array.prototype.concat.apply([], [x, x])', 'Array.from(x)', 'Array.from(x, (v) => v)', 'Array.from(x.values())',
+    'Array.from({ length: x.length }, (_, j) => x[j])', 'Array.from(new Set(x))', 'Array.of(...x)', 'x.slice()', 'x.slice(1)', 'x.slice(0, -1)', 'Array.prototype.slice.call(x)', '[...x]', '[i, ...x]', '[...x, ...x]', '[...x.entries()]',
+    'x.map((v) => v)', 'x.filter(() => true)', 'x.flat()', '[x].flat()', '[x, x].flat(2)', 'x.flatMap((v) => [v])', '[0].flatMap(() => x)', 'x.toSorted(() => 0)', 'x.toSorted()', 'x.toReversed()', 'x.toSpliced(0, 0)', 'x.toSpliced(1, 1, i)', 'x.with(0, i)',
+    'x.splice(0)', 'x.splice(1)', 'x.splice(0, 1, i, i)', 'Object.values(x)', 'Object.entries(x)', 'Object.assign([], x)', 'Object.assign([1, 2, 3, 4], x)', 'Object.values({ ...x })', '{ ...x }',
+    'x.values().toArray()', 'x.values().map((v) => v).toArray()', 'x.values().drop(1).toArray()', 'x.values().take(2).toArray()', 'x.values().filter(() => true).toArray()', 'x.values().flatMap((v) => [v]).toArray()', 'Iterator.from(x).toArray()', '[...Iterator.from(x)]',
+    'structuredClone(x)', 'JSON.parse(JSON.stringify(x))', 'x.reduce((t, v) => (t.push(v), t), [])', '[...(function* () { yield* x; })()]', '[...new Set(x)]', '[...new Map(x.map((v, j) => [j, v])).values()]', 'Object.groupBy(x, () => "k").k ?? []',
+    'all(...x)', 'all(i, ...x)', 'all.apply(null, x)', 'all.call(null, ...x)', 'Reflect.apply(all, null, x)', 'all.bind(null, ...x)()', 'all.bind(null, ...x)(...x)', 'Function.prototype.apply.call(all, null, x)', 'rest1(...x)', 'rest1.apply(null, x)',
+    'given(...x)', 'given.apply(null, x)', 'Reflect.apply(given, null, x)', 'given.bind(null, ...x)()', 'names2.apply(null, x)', 'names2(...x)', '[...given(...x)]', 'Array.from(given.apply(null, x))', 'Array.prototype.slice.call(given(...x))', '[].concat(given(...x))',
+    'Reflect.construct(Array, x)', 'new Array(...x)', 'new Tail(...x).all', 'Reflect.construct(Tail, x).all', 'new (Tail.bind(null, ...x))().all', '(() => { const [...r] = x; return r; })()', '(() => { const [f, ...r] = x; return r; })()', '(() => { let r; [...r] = x; return r; })()',
+    '(([...r]) => r)(x)', 'new Listed(...x)', 'Listed.from(x)', 'new Proxy(x, {}).slice()', '[].concat(new Proxy(x, {}))', 'Array.from(Buffer.from(x))', 'Array.from(new Float64Array(x.length).fill(i))'];
+  static OBJECTS = ['{ ...x }', '{ ...x, p0: i }', '{ z: i, ...x }', '{ ...x, ...x }', 'Object.assign({}, x)', 'Object.assign({ p1: 1, y: 2 }, x)', 'Object.assign(Object.create(Object.getPrototypeOf(x)), x)', 'Object.fromEntries(Object.entries(x))', 'structuredClone(x)',
+    'JSON.parse(JSON.stringify(x))', '(({ ...r }) => r)(x)', '(({ p0, ...r }) => r)(x)', '(() => { let r; ({ p1: t, ...r } = x); return r; })()', 'Object.create(null, Object.getOwnPropertyDescriptors(x))', 'Object.defineProperties({}, Object.getOwnPropertyDescriptors(x))',
+    'Object.values(x)', 'Object.entries(x)', 'Object.keys(x)', 'Object.assign([], x)', 'Reflect.ownKeys(x).reduce((o, k) => (o[k] = x[k], o), {})', 'new Spread(x)'];
+  static TABLES = ['new Map(x)', 'new Set(x)', 'new Map([...x.entries()])', 'structuredClone(x)', '[...x]', '[...x.keys()]', 'Array.from(x.values())', 'x.entries().toArray()'];
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 700 + k); this.k = k; this.at = seed * 31; }
+  /** The ways take turns, so that a few programs have them all. */
+  way(ways) { return ways[this.at++ % ways.length]; }
+  datum() { const r = this.r; return r.of(['i', 'i', '1', 'i + 0.5', '"s" + i', '[i]', '{ k: i }', 'null', 'undefined', 'a', 'x0', 'true']); }
+  list(n) { return Array.from({ length: n }, () => this.datum()).join(', '); }
+  made(what) {
+    const r = this.r, n = r.of([0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5]), list = this.list(n);
+    if (what === 'table') return r.chance(0.5) ? `new Map([${Array.from({ length: n }, (_, j) => `[${r.of([j, `"k${j}"`, 'i'])}, ${this.datum()}]`).join(', ')}])` : `new Set([${list}].map((v, j) => [j, v]))`;
+    if (what === 'object') return r.of([`{ ${Array.from({ length: n }, (_, j) => `p${j}: ${this.datum()}`).join(', ')} }`, `Object.assign(new Point(i, 1), { p0: ${this.datum()} })`, `{ p0: i, ["c" + (i & 3)]: 1 }`]);
+    switch (r.int(20)) {
+      case 0: return `all(${list})`;
+      case 1: return `given(${list})`;
+      case 2: return `[${list}${n ? ', ' : ''}, i]`;
+      case 3: return `new Array(${n < 2 ? '3' : list})`;
+      case 4: return `Array.of(${list})`;
+      case 5: return `[${list}].slice(${r.int(2)})`;
+      default: return `[${list}]`;
+    }
+  }
+  change(what, s) {
+    const r = this.r;
+    if (what === 'table') return r.of([`${s}.clear?.()`, `${s}.delete?.(${r.of(['0', '"k0"', 'i'])})`, `${s}.set?.(i, "new")`, `${s}.add?.(i)`, `${s}.push?.(i)`, `${s}.length = 0`]);
+    const both = [`${s}[0] = -i - 1`, `${s}[0] = -i - 1`, `${s}[1] = "changed" + i`, `delete ${s}[0]`, `${s}.late = i`, `Object.freeze(${s})`, `${s}[7] = i`];
+    if (what === 'object' || r.chance(0.2)) return r.of([...both, `${s}.p0 = -i - 1`, `${s}.p1 = "changed" + i`, `delete ${s}.p0`, `${s}.p2 = [i]`, `for (let j = 0; j < 9; j++) ${s}["n" + j] = j`]);
+    if (r.chance(0.6)) return `${s}[${r.of([0, 0, 1, 2])}] = ${r.of(['-1', 'i * 2', '"other"', '[i]'])}`;
+    return r.of([`${s}[${s}.length - 1] = "end" + i`, `${s}.push(i)`, `${s}.push(${this.list(4)})`, `${s}.pop()`, `${s}.shift()`, `${s}.unshift("u" + i)`, `${s}.length = 0`, `${s}.length = 1`, `${s}.length = 6`, `${s}.reverse()`, `${s}.fill(i)`, `${s}.fill("f", 1)`,
+      `${s}.splice(0, 1)`, `${s}.splice(1, 0, "in" + i)`, `${s}.copyWithin(0, 1)`, `[${s}[0], ${s}[1]] = [${s}[1], ${s}[0]]`, `${s}.push(...${s})`, `${s}.sort(() => -1)`]);
+  }
+  site() {
+    const r = this.r, x = r.int(10), what = x < 7 ? 'list' : x < 9 ? 'object' : 'table', ways = { list: CopyMaker.LISTS, object: CopyMaker.OBJECTS, table: CopyMaker.TABLES }[what], [s, o] = r.of([['x', 'y'], ['y', 'x']]);
+    const again = r.chance(0.3) ? ` const z = ${this.way(ways)}; ${this.change(what, 'z')}; held.push(["z", z]);` : '';
+    const later = r.chance(0.15) ? ` if (i % 8 === 0) Promise.all(${what === 'object' ? 'Object.values(x)' : 'x'}).then((v) => { v[0] = "later"; note(told2(x)); });` : '';
+    return `    try { const x = ${this.made(what)}, y = ${this.way(ways)};${again} ${this.change(what, s)};${r.chance(0.3) ? ` ${this.change(what, r.of([s, o]))};` : ''}${later} held.push(${r.of(['["both", x, y]', '["both", x, y]', '["both", x, y]', `["other", ${o}]`, `["changed", ${s}]`])}); } catch (e) { held.push([e.name]); }\n`;
+  }
+  make() {
+    const r = this.r, every = r.of([7, 16, 25]);
+    return `function f${this.k}(a, b, c) {
+  let held = [], junk = [], t = 0, x0 = [a];
+  for (let i = 0; i < ${r.of([20, 40, 60])}; i++) {
+${Array.from({ length: 12 + r.int(20) }, () => this.site()).join('')}    if (i % ${every} === ${every - 1}) {
+      for (let j = 0; j < ${r.of([10, 100])}; j++) junk.push([j], { p0: j }, [j, "junk", j]);
+      junk = [];${r.chance(0.2) ? ` if (i % 5 === 0) gc();` : ''}
+      out.push(held.map((h) => h.map(told2).join("~")).join("\\n  "));
+      held = held.filter((_, j) => j % 5 === 0).slice(-40);
+    }
+  }
+  return held.length;
+}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
 class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
@@ -598,6 +751,10 @@ const LISTS = [[], [1], [1, 2], ["a", 2, 3], [1, , 3], [1, 2, 3, 4, 5], Array.fr
 const tail = (() => { "use strict"; return function (a, ...rest) { return [typeof this, a, rest.length, rest.at(-1)]; }; })();
 function count() { return arguments.length + typeof this; }
 class Tail { constructor(...all) { this.n = all.length; this.all = all; } }
+const all = (...r) => r, rest1 = (a, ...r) => r; function given() { return arguments; } function names2(a, b) { a = "named"; return arguments; }
+class Listed extends Array {} class Spread { constructor(o) { Object.assign(this, o); } }
+/** A list, an object or a table in full, for copies. */
+function told2(v) { return v instanceof Map || v instanceof Set ? "t" + text([...v], 0) : typeof v === "string" ? v : Object.prototype.toString.call(v) === "[object Arguments]" ? "a" + text(Array.prototype.slice.call(v), 0) : text(v, 0); }
 box.last = function (...all) { return this.held + all.length + String(all.at(-1)); };
 class SeenA { own = 1; get got() { return this.own + 1; } } class SeenB extends SeenA { more = 2; get got() { return super.got * 2; } } class SeenC extends SeenB { last = 3; set got(v) { this.own = v; } }
 class SeenD { x = 1; own = "d"; get got() { if (this.own === 3) throw new RangeError("got"); return names(new Error("t")); } set got(v) { this.own = v; } }
@@ -626,7 +783,7 @@ const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 const notes = []; let jobs = 0, works = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
-const gate = new Promise((f) => setTimeout(f, 1, "gate"));
+const gate = new Promise((f) => setImmediate(f, "gate"));
 process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
@@ -667,32 +824,39 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
-/** So many functions has a program: six over numbers, lists and calls, and the rest over the properties of objects. */
-const FUNCTIONS = 8;
+/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one over copies. */
+const PLAIN = 8, COPIES = PLAIN + 3, FUNCTIONS = COPIES + 1;
 
 function program(seed, keepOnly) {
-  const n = FUNCTIONS;
+  const plain = [...Array(PLAIN).keys(), COPIES], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new (k < 6 ? Maker : ObjectMaker)(seed, k).make();
-  const r = new Random(seed ^ 0x55555);
-  for (let round = 0; round < 4; round++) for (let k = 0; k < n; k++) {
-    const a = r.of(ARGS), b = r.of(ARGS);
-    if (!keepOnly || keepOnly.has(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
+  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : CopyMaker)(seed, k).make();
+  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333);
+  for (let round = 0; round < 4; round++) for (const k of plain) {
+    const from = k < PLAIN ? r : others, a = from.of(ARGS), b = from.of(ARGS);
+    if (kept(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
-  if (keepOnly) for (let k = 0; k < n; k++) if (!keepOnly.has(k)) text += `function f${k}() { return ${k}; }\n`;
+  for (const k of plain) if (!kept(k)) text += `function f${k}() { return ${k}; }\n`;
+  const waits = [6, 7, 8].filter((k) => !keepOnly || keepOnly.has(k - 6 + PLAIN));
+  if (waits.length) {
+    for (const k of [6, 7, 8]) text += waits.includes(k) ? new Waiter(seed, k).make() : `${['async function', 'async function*', 'function*'][k - 6]} w${k}() { return ${k}; }\n`;
+    text += WAITING;
+  }
   return text;
 }
 
 // ---------------------------------------------------------------- running
 
+let runs = 0;
 function run(command, argv, mode, time = limit) {
   return new Promise((done) => {
-    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    child.stdout.on('data', (d) => { out += d; });
+    // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
+    const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', fd, 'pipe'] });
+    let err = '';
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), time);
-    child.on('close', (code, signal) => { clearTimeout(timer); done({ out, err, end: signal ?? code }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); const out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
   });
 }
 
@@ -703,6 +867,8 @@ async function check(text, file) {
   // (first, since some programs are too much for anyone: they are left out and counted)
   const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
   if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
+  if (theirs[0]?.end && theirs[0].err.startsWith('node:internal')) { broken++; theirs.pop(); }
   if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
@@ -726,10 +892,10 @@ async function check(text, file) {
 
 async function test(seed, dir) {
   const file = join(dir, `${seed}.js`);
-  let bad = await check(program(seed), file);
+  let bad = await check(program(seed, only), file);
   if (!bad) { rmSync(file); return true; }
   // which functions are needed for it
-  const all = Array.from({ length: FUNCTIONS }, (_, k) => k);
+  const all = only ? [...only] : Array.from({ length: FUNCTIONS }, (_, k) => k);
   let set = new Set(all);
   for (const k of all) {
     const less = new Set(set);
@@ -745,10 +911,10 @@ async function test(seed, dir) {
   return false;
 }
 
-if (args.includes('--show')) { process.stdout.write(program(first)); process.exit(0); }
+if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0;
+let next = first, bad = 0, endless = 0, broken = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}`);
 process.exitCode = bad ? 1 : 0;

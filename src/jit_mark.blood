@@ -7,7 +7,7 @@
 ///
 /// `vm.jit.marking`: address and room of the list of objects still to look at (numbers of 32 bits); address, room and
 /// length of the list of what is left to `Vm.jit_mark` (a tag of Value in the upper half, or SHAPE_TAG); address of `vm.shapes.seen`;
-/// the object there was no room for.
+/// the object there was no room for; address of the marks; how many values the lists of the objects have, and how many of them the long ones.
 namespace bode
 
 /// How many objects wait in each ring; a power of two.
@@ -25,7 +25,7 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     if vm.jit.grey.len() == 0 { vm.jit.grey = Vec.filled(16384, 0u64) }
     if vm.jit.odd.len() == 0 { vm.jit.odd = Vec.filled(4096, 0u64) }
     let l = vm.jit.layout
-    let state: Vec<u64> = Vec.filled(7, 0u64)
+    let state: Vec<u64> = Vec.filled(10, 0u64)
     let n: u64 = 0
     while true {
         while work.try_pop() is .Some(v) {
@@ -42,6 +42,7 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         state[3] = vm.jit.odd.len()
         state[4] = 0
         state[5] = vm.jit_seen_at()
+        state[7] = vm.jit.words[WORDS_MARKS]
         n = vm.jit_mark_some(mut state, n)
         let odd = state[4]
         for i in 0..odd {
@@ -63,6 +64,8 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         else if n + MARK_LARGE * 2 > state[1] { twice(mut vm.jit.grey) }
         else if odd < state[3] / 2 { twice(mut vm.jit.odd) }
     }
+    vm.heap.values += state[8]
+    vm.heap.long += state[9]
     if vm.jit.checked { vm.jit_check_marks() }
     if vm.jit.grey.len() > 0x80000 { vm.jit.grey = [] }
     if vm.jit.odd.len() > 0x80000 { vm.jit.odd = [] }
@@ -79,7 +82,7 @@ priv fn Vm.jit_list(mut vm: Vm, n: u64, o: u32) {
 /// Marks object `i` and follows it. The list has `n` objects; how many it has then. Object `i` stays on it, where nothing more is done about it.
 @inline(never)
 priv fn Vm.jit_mark_large(mut vm: Vm, i: u64, n: u64, mut work: Vec<Value>) -> u64 needs { Io } {
-    vm.set_marked(i, true)
+    vm.set_marked(i)
     vm.mark_value(vm.proto_at(i), mut work)
     vm.mark_shape(vm.objs[i].shape)
     for k in 0..std.num.min(vm.prop_count(i), NEAR) { vm.mark_value(vm.objs[i].vals[k], mut work) }
@@ -156,7 +159,6 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     for i in 0..MARK_RING * 2 { a.store32_i(mem(RSP, i * 4), -1) }
     let next = a.label()
     let empty = a.label()
-    let again = a.label()
     let first = a.label()
     let second = a.label()
     let turn = a.label()
@@ -168,6 +170,14 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     a.jcc(CC_E, empty)
     a.sub_i(RSI, 1)
     a.load32(RBP, mem_x(RDI, RSI, 2, 0))
+    // one that was marked already is not looked at
+    a.mov32(RAX, RBP)
+    a.shr_i(RAX, 6)
+    a.load64(RDX, mem(R8, 56))
+    a.load64(RCX, mem_x(RDX, RAX, 3, 0))
+    a.set_bit(RCX, RBP)
+    a.jcc(CC_B, next)
+    a.store64(mem_x(RDX, RAX, 3, 0), RCX)
     a.imm(R15, 0)
     a.mov(RAX, RBP)
     a.imul_i(RAX, RAX, size)
@@ -181,11 +191,7 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     a.jcc(CC_E, second)
     // the second ring
     a.imul_i(RAX, RAX, size)
-    a.lea(RBX, mem_x(R13, RAX, 0, 0))
-    a.cmp8_mi(mem(RBX, l.o_mark.to_i32()), 0)
-    a.jcc(CC_NE, again)
-    a.store8_i(mem(RBX, l.o_mark.to_i32()), 1)
-    a.load64(RAX, mem(RBX, l.o_elems.to_i32()))
+    a.load64(RAX, mem_x(R13, RAX, 0, l.o_elems.to_i32()))
     a.prefetch(mem(RAX, 0))
     a.bind(second)
     a.load32(RAX, mem_x(RSP, R10, 2, ring2))
@@ -196,10 +202,6 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, next)
     a.jmp(turn)
-    // one that was marked already: the rings did not move on
-    a.bind(again)
-    a.imm(R15, 0)
-    a.jmp(next)
     // nothing on the list: the rings are emptied, with so many turns in which they move on
     a.bind(empty)
     a.add_i(R15, 1)
@@ -244,6 +246,12 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     a.test(R14, R14)
     let kind = a.label()
     a.jcc(CC_E, kind)
+    a.add_to(mem(R8, 64), R14)
+    let short = a.label()
+    a.cmp_i(R14, BIG_LIST.to_i32())
+    a.jcc(CC_B, short)
+    a.add_to(mem(R8, 72), R14)
+    a.bind(short)
     a.load64(RCX, mem(RBX, l.o_elems.to_i32()))
     let elem = a.label()
     a.bind(elem)
@@ -278,22 +286,27 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     // no room: what was marked and not followed goes back to the list
     a.bind(full)
     a.store64(mem(R8, 48), RBP)
-    a.store8_i(mem(RBX, l.o_mark.to_i32()), 0)
-    a.store32(mem_x(RDI, RSI, 2, 0), RBP)
+    a.load64(R14, mem(R8, 56))
+    let back = a.label()
+    a.imm(RCX, 0)
+    a.mov(RAX, RBP)
+    a.bind(back)
+    a.store32(mem_x(RDI, RSI, 2, 0), RAX)
     a.add_i(RSI, 1)
-    for i in 0..MARK_RING * 2 {
-        let none = a.label()
-        a.load32(RAX, mem(RSP, i * 4))
-        a.cmp32_i(RAX, -1)
-        a.jcc(CC_E, none)
-        a.store32(mem_x(RDI, RSI, 2, 0), RAX)
-        a.add_i(RSI, 1)
-        if i >= MARK_RING {
-            a.imul_i(RAX, RAX, size)
-            a.store8_i(mem_x(R13, RAX, 0, l.o_mark.to_i32()), 0)
-        }
-        a.bind(none)
-    }
+    a.mov(RDX, RAX)
+    a.shr_i(RDX, 6)
+    a.load64(RBX, mem_x(R14, RDX, 3, 0))
+    a.clear_bit(RBX, RAX)
+    a.store64(mem_x(R14, RDX, 3, 0), RBX)
+    let none = a.label()
+    a.bind(none)
+    a.cmp_i(RCX, MARK_RING * 2)
+    a.jcc(CC_E, done)
+    a.load32(RAX, mem_x(RSP, RCX, 2, 0))
+    a.add_i(RCX, 1)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, none)
+    a.jmp(back)
     a.bind(done)
     a.mov(RAX, RSI)
     a.add_i(RSP, MARK_RING * 8 + 8)
@@ -357,17 +370,17 @@ priv fn mark_odd(mut a: Asm) {
 
 // ---------------------------------------------------------------- sweeping
 
-// The memory of dead objects goes to lists by size, from which machine code takes that of new ones (`jit_shared_alloc`). A list
-// gets as many blocks as were taken since the last collection; what is too much goes back to the C library.
+// The memory of dead objects goes to lists by size, from which machine code takes that of new ones (`jit_shared_alloc`). What a list has beyond
+// what is taken from it between two collections goes back to the C library, a part at each stop.
 
 /// Sizes that have a list: 64, 96, 128, 192 and so on. Number 0 is for no memory.
 const BLOCK_CLASSES: u64 = 12
-/// For each list: the first block, whose first word is the next one; blocks in it; blocks taken since the last collection; how many it may
-/// still get.
+/// For each list: the first block, whose first word is the next one; blocks in it; blocks taken since the last collection; how many there were
+/// between the two before.
 pub const BLOCK_WORDS: u64 = 4
 pub const BLOCK_COUNT: i32 = 1
 pub const BLOCK_TAKEN: i32 = 2
-const BLOCK_ROOM: i32 = 3
+const BLOCK_BEFORE: i32 = 3
 /// Vectors of at most this many things are looked up.
 const BLOCK_CAPS: u64 = 64
 const BLOCK_ODD: u64 = 255
@@ -391,164 +404,230 @@ pub fn Vm.jit_make_blocks(mut vm: Vm) {
     }
 }
 
-/// Frees dead objects and takes the marks off the others: how far it came, how many live, their bytes, whether one of those that caches depend on
-/// has died, and what big arrays weigh (`big_list_cost`).
-@inline(never)
-pub fn Vm.jit_sweep(mut vm: Vm) -> (u64, u64, u64, u64) needs { Io } {
-    if vm.jit.sweep == 0 || vm.jit.odd.len() == 0 { return (0, 0, 0, 0) }
-    let free = Native.dlsym(0, c"free")
+/// Most blocks of a size that a stop gives back.
+const TRIM_MOST: u64 = 4000
+
+/// A collection has begun: what is taken from now on is counted anew.
+pub fn Vm.jit_count_blocks(mut vm: Vm) {
+    if vm.jit.blocks.len() == 0 { return }
     for k in 1..BLOCK_CLASSES {
         let at = k * BLOCK_WORDS
-        let (count, taken) = (vm.jit.blocks[at + BLOCK_COUNT.to_u64()], vm.jit.blocks[at + BLOCK_TAKEN.to_u64()])
-        while count > taken + 64 {
+        vm.jit.blocks[at + BLOCK_BEFORE.to_u64()] = vm.jit.blocks[at + BLOCK_TAKEN.to_u64()]
+        vm.jit.blocks[at + BLOCK_TAKEN.to_u64()] = 0
+    }
+}
+
+/// What the lists have too much of goes back to the C library: some of it, or with `all` everything.
+@inline(never)
+pub fn Vm.jit_trim_blocks(mut vm: Vm, all: bool) needs { Io } {
+    if vm.jit.blocks.len() == 0 { return }
+    for k in 1..BLOCK_CLASSES {
+        let at = k * BLOCK_WORDS
+        let count = vm.jit.blocks[at + BLOCK_COUNT.to_u64()]
+        let keep = std.num.max(vm.jit.blocks[at + BLOCK_TAKEN.to_u64()], vm.jit.blocks[at + BLOCK_BEFORE.to_u64()]) + 64
+        if count <= keep { continue }
+        let n = if all { count - keep } else { std.num.min(count - keep, TRIM_MOST) }
+        for _ in 0..n {
             let p = vm.jit.blocks[at]
             vm.jit.blocks[at] = peek64(p)
-            let _ = Native.call1(free, p)
-            count -= 1
+            Native.free(p)
         }
-        vm.jit.blocks[at + BLOCK_COUNT.to_u64()] = count
-        vm.jit.blocks[at + BLOCK_TAKEN.to_u64()] = 0
-        vm.jit.blocks[at + BLOCK_ROOM.to_u64()] = taken + 64 - count
+        vm.jit.blocks[at + BLOCK_COUNT.to_u64()] = count - n
     }
-    let n = vm.objs.len()
-    let state: Vec<u64> = Vec.filled(9, 0u64)
-    while state[0] < n {
-        vm.free_objs.reserve(n - vm.free_objs.len())
-        state[1] = n
-        state[2] = 0
-        state[3] = Native.words_at(mut vm.jit.odd, 0, 0)
-        state[4] = vm.jit.odd.len()
-        vm.jit_sweep_some(mut state)
-        for i in 0..state[2] { let o = vm.jit.odd[i]; vm.free_obj(o) }
-    }
-    (n, state[5], state[6], state[8] / 10)
 }
 
+/// `Vm.release_groups` in machine code. How far it came: it stops when there may be no room for more in `vm.jit.late`.
 @inline(never)
-priv fn Vm.jit_sweep_some(mut vm: Vm, mut state: Vec<u64>) needs { Io } {
+pub fn Vm.jit_sweep(mut vm: Vm, from: u64, to: u64) -> u64 needs { Io } {
     let at = Native.words_at(mut vm.jit.words, 0, 0)
-    let _ = Native.call2(vm.jit.sweep, at, Native.words_at(mut state, 0, 0))
+    Native.call3(vm.jit.sweep, at, from, to)
 }
 
-/// sweep(words, state). The state: the next object, how many there are; objects left to `Vm.jit_sweep`, address and room of their list;
-/// how many objects live, their bytes, a word without use, and how many elements big arrays have.
+/// Word `w` of `vm.jit.words`.
+priv fn vm_word(w: u64) -> Mem { mem(R15, w.to_i32() * 8) }
+
+/// Machine code for what heap.blood does with groups of dead objects:
+/// - sweep(words, from, to), called from Blood;
+/// - `vm.jit.next_group`, for machine code: like `Vm.open_group`, but there is no open place after it if the table would have to move, or `vm.jit.late` is full.
+///   Changes rax, rcx, rdi, rbx and rbp.
 pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.sweep = 0
-    vm.jit.sweep_texts = 0
+    vm.jit.next_group = 0
     if l.packed == 0 { return }
     vm.jit_make_blocks()
-    vm.jit.sweep = a.here()
-    let saved = [RBP, RBX, R12, R13, R14, R15]
-    for r in saved { a.push(r) }
-    let next = a.label()
-    let on = a.label()
-    let dead = a.label()
-    let done = a.label()
-    let odd = a.label()
-    let common = a.label()
-    a.mov(R15, RDI)
-    a.mov(R8, RSI)
-    a.load64(RBP, mem(R8, 0))
-    a.load64(R9, mem(R8, 8))
-    a.mov(RBX, RBP)
-    a.imul_i(RBX, RBX, l.obj_size.to_i32())
-    a.add_m(RBX, mem(R15, l.v_objs))
-    a.load64(R10, mem(R15, l.v_free))
-    a.load64(R11, mem(R15, l.v_free + 8))
-    a.imm(R12, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
-    a.imm(R14, Native.words_at(mut vm.jit.classes, 0, 0).cast_signed())
-    a.load64(RSI, mem(R8, 40))
-    a.load64(RDI, mem(R8, 48))
-    a.bind(on)
-    a.cmp(RBP, R9)
-    a.jcc(CC_AE, done)
-    a.cmp8_mi(mem(RBX, l.o_mark.to_i32()), 0)
-    a.jcc(CC_E, dead)
-    a.store8_i(mem(RBX, l.o_mark.to_i32()), 0)
-    a.add_i(RSI, 1)
-    a.load64(RAX, mem(RBX, l.o_elems.to_i32() + 8))
-    let small = a.label()
-    a.cmp64_mi(mem(RBX, l.o_elems.to_i32() + 16), 0)
-    a.jcc(CC_E, next)
-    a.cmp_i(RAX, BIG_LIST.to_i32())
-    a.jcc(CC_B, small)
-    a.cmp8_mi(mem(RBX, l.o_kind.to_i32()), l.k_array.to_u8())
-    a.jcc(CC_NE, small)
-    a.load64(RCX, mem(R8, 64))
-    a.add(RCX, RAX)
-    a.store64(mem(R8, 64), RCX)
-    a.bind(small)
-    a.shl_i(RAX, 4)
-    a.add(RDI, RAX)
-    a.bind(next)
-    a.add_i(RBP, 1)
-    a.add_i(RBX, l.obj_size.to_i32())
-    a.jmp(on)
+    if vm.jit.late.len() == 0 { vm.jit.late = Vec.filled(LATE_ROOM, 0u64) }
+    let blocks = Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed()
+    let classes = Native.words_at(mut vm.jit.classes, 0, 0).cast_signed()
+    let late_at = Native.words_at(mut vm.jit.late, 0, 0).cast_signed()
+    let size = l.obj_size.to_i32()
+    let elems = l.o_elems.to_i32()
 
-    a.bind(dead)
+    // rbp: number of the first object of a group, rcx: a bit for each dead one in it, not 0. These get rid of what they have; rcx then tells whose places are
+    // free. Changes rax, rdx, rbx, rsi, rdi, r8 and r9.
+    let group = a.label()
+    a.bind(group)
+    let on = a.label()
+    let ok = a.label()
+    let odd = a.label()
+    a.mov(RDI, RCX)
+    a.imm(RSI, l.k_owners.cast_signed())
+    a.bind(on)
+    a.lowest_bit64(R9, RDI)
+    a.lea(RDX, mem(RDI, -1))
+    a.and64(RDI, RDX)
+    a.lea(R8, mem_x(RBP, R9, 0, 0))
+    a.imul_i(RBX, R8, size)
+    a.add(RBX, R13)
+    // the next group will be written to when the places of this one are used up: both lines of its objects come from slow memory until then
+    a.prefetch_w(mem(RBX, size * GROUP.to_i32()))
+    a.prefetch_w(mem(RBX, size * GROUP.to_i32() + 64))
     a.load8(RAX, mem(RBX, l.o_kind.to_i32()))
-    a.cmp32_i(RAX, l.k_free.to_i32())
-    a.jcc(CC_E, next)
-    a.cmp8_mi(mem(RBX, l.o_watched.to_i32()), 0)
-    a.jcc(CC_NE, odd)
-    // kinds that have nothing else to give back
-    for k in [l.k_ordinary, l.k_array, l.k_env, l.k_closure, l.k_native] { a.cmp32_i(RAX, k.to_i32()); a.jcc(CC_E, common) }
-    a.bind(odd)
-    a.load64(RAX, mem(R8, 16))
-    a.load64(RCX, mem(R8, 24))
-    a.store64(mem_x(RCX, RAX, 3, 0), RBP)
-    a.add_i(RAX, 1)
-    a.store64(mem(R8, 16), RAX)
-    a.cmp_m(RAX, mem(R8, 32))
-    a.jcc(CC_B, next)
-    a.add_i(RBP, 1)
-    a.jmp(done)
-    a.bind(common)
+    a.test_bit(RSI, RAX)
+    a.jcc(CC_B, odd)
+    a.store8_i(mem(RBX, l.o_kind.to_i32()), l.k_free.to_u8())
     // the list for its memory, in rax
-    let bare = a.label()
-    let at = l.o_elems.to_i32()
-    a.load64(RAX, mem(RBX, at + 16))
+    a.load64(RAX, mem(RBX, elems + 16))
     a.test(RAX, RAX)
-    a.jcc(CC_E, bare)
+    a.jcc(CC_E, ok)
     a.cmp_i(RAX, BLOCK_CAPS.to_i32())
     a.jcc(CC_A, odd)
-    a.load8(RAX, mem_x(R14, RAX, 0, 0))
+    a.imm(RDX, classes)
+    a.load8(RAX, mem_x(RDX, RAX, 0, 0))
     a.cmp32_i(RAX, BLOCK_ODD.to_i32())
     a.jcc(CC_E, odd)
     a.shl_i(RAX, 5)
-    a.add(RAX, R12)
-    a.cmp64_mi(mem(RAX, BLOCK_ROOM * 8), 0)
-    a.jcc(CC_LE, odd)
-    a.load64(R13, mem(RBX, at))
-    a.load64(RCX, mem(RAX, 0))
-    a.store64(mem(R13, 0), RCX)
-    a.store64(mem(RAX, 0), R13)
+    a.imm(RDX, blocks)
+    a.add(RAX, RDX)
+    a.load64(R8, mem(RBX, elems))
+    a.load64(RDX, mem(RAX, 0))
+    a.store64(mem(R8, 0), RDX)
+    a.store64(mem(RAX, 0), R8)
     a.add64_mi(mem(RAX, BLOCK_COUNT * 8), 1)
-    a.add64_mi(mem(RAX, BLOCK_ROOM * 8), -1)
-    a.store64_i(mem(RBX, at + 16), 0)
-    a.bind(bare)
-    // (without a block it may be an array with its elements in it)
-    a.store64_i(mem(RBX, at), l.none.to_i32())
-    a.store64_i(mem(RBX, at + 8), 0)
-    a.store8_i(mem(RBX, l.o_kind.to_i32()), l.k_free.to_u8())
-    // no prototype, and no properties
+    a.store64_i(mem(RBX, elems + 16), 0)
+    a.bind(ok)
+    a.test(RDI, RDI)
+    a.jcc(CC_NE, on)
+    a.ret()
+    // one for `Vm.free_late`
+    a.bind(odd)
+    a.clear_bit(RCX, R9)
+    a.store8_i(mem(RBX, l.o_class.to_i32()), CLASS_DEAD)
+    a.load64(RDX, vm_word(WORDS_LATE))
+    a.imm(RAX, late_at)
+    a.store64(mem_x(RAX, RDX, 3, 0), R8)
+    a.add64_mi(vm_word(WORDS_LATE), 1)
+    a.jmp(ok)
+
+    vm.jit.next_group = a.here()
+    let others = [RSI, RDX, R8, R9]
+    for r in others { a.push(r) }
+    let next = a.label()
+    let all = a.label()
+    let some = a.label()
+    let got = a.label()
+    let end = a.label()
+    let extend = a.label()
+    a.load64(RBP, vm_word(WORDS_GROUP))
+    a.bind(next)
+    a.cmp64_mi(vm_word(WORDS_LATE), (LATE_ROOM - GROUP).to_i32())
+    a.jcc(CC_A, end)
+    a.add_i(RBP, GROUP.to_i32())
+    a.cmp_m(RBP, mem(R15, l.v_objs + 8))
+    a.jcc(CC_AE, extend)
+    a.store64(vm_word(WORDS_GROUP), RBP)
+    a.mov(RDI, RBP)
+    a.shr_i(RDI, 6)
+    a.load64(RAX, vm_word(WORDS_MARKS))
+    a.load64(RCX, mem_x(RAX, RDI, 3, 0))
+    a.not64(RCX)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, next)
+    // those that are done already, which are among the dead
+    a.load64(RAX, vm_word(WORDS_CLEAN))
+    a.load64(RDX, mem_x(RAX, RDI, 3, 0))
+    a.store64_i(mem_x(RAX, RDI, 3, 0), 0)
+    a.test(RDX, RDX)
+    a.jcc(CC_E, all)
+    a.xor64(RCX, RDX)
+    a.jcc(CC_E, some)
+    a.push(RDX)
+    a.call(group)
+    a.pop(RDX)
+    a.bind(some)
+    a.or64(RCX, RDX)
+    a.jmp(got)
+    a.bind(all)
+    a.call(group)
+    a.bind(got)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, next)
+    a.store64(vm_word(WORDS_OPEN), RCX)
+    a.bind(end)
+    for i in 0..others.len() { a.pop(others[others.len() - 1 - i]) }
+    a.ret()
+    // a new group at the end of the table, if there is room
+    a.bind(extend)
+    a.lea(RAX, mem(RBP, GROUP.to_i32()))
+    a.cmp_m(RAX, mem(R15, l.v_objs + 16))
+    a.jcc(CC_A, end)
+    a.store64(mem(R15, l.v_objs + 8), RAX)
+    a.store64(vm_word(WORDS_GROUP), RBP)
+    a.imul_i(RBX, RBP, size)
+    a.add(RBX, R13)
+    a.imm(RDI, GROUP.to_i64())
+    let more = a.label()
+    a.bind(more)
+    a.store64_i(mem(RBX, l.o_shape.to_i32()), NO_SHAPE.to_i32())
     a.store32_i(mem(RBX, l.o_proto.to_i32()), -1)
     a.store32_i(mem(RBX, l.o_count.to_i32()), 0)
-    // shape, flags and class, which are together
-    a.store64_i(mem(RBX, l.o_shape.to_i32()), NO_SHAPE.to_i32())
-    a.store32(mem_x(R10, R11, 2, 0), RBP)
-    a.add_i(R11, 1)
-    a.jmp(next)
+    a.store8_i(mem(RBX, l.o_kind.to_i32()), l.k_free.to_u8())
+    a.store64_i(mem(RBX, elems), l.none.to_i32())
+    a.store64_i(mem(RBX, elems + 8), 0)
+    a.store64_i(mem(RBX, elems + 16), 0)
+    a.add_i(RBX, size)
+    a.sub_i(RDI, 1)
+    a.jcc(CC_NE, more)
+    a.store64_i(vm_word(WORDS_OPEN), -1)
+    a.jmp(end)
 
+    vm.jit.sweep = a.here()
+    let saved = [RBP, RBX, R12, R13, R14, R15]
+    for r in saved { a.push(r) }
+    a.mov(R15, RDI)
+    a.mov(R12, RSI)
+    a.mov(R14, RDX)
+    a.load64(R13, mem(R15, l.v_objs))
+    let turn = a.label()
+    let done = a.label()
+    let after = a.label()
+    a.bind(turn)
+    a.cmp(R12, R14)
+    a.jcc(CC_AE, done)
+    a.cmp64_mi(vm_word(WORDS_LATE), (LATE_ROOM - GROUP).to_i32())
+    a.jcc(CC_A, done)
+    a.load64(RAX, vm_word(WORDS_MARKS))
+    a.load64(RCX, mem_x(RAX, R12, 3, 0))
+    a.load64(RAX, vm_word(WORDS_CLEAN))
+    a.load64(RDX, mem_x(RAX, R12, 3, 0))
+    a.or64(RCX, RDX)
+    a.not64(RCX)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, after)
+    a.mov(RBP, R12)
+    a.shl_i(RBP, 6)
+    a.call(group)
+    a.load64(RAX, vm_word(WORDS_CLEAN))
+    a.load64(RDX, mem_x(RAX, R12, 3, 0))
+    a.or64(RDX, RCX)
+    a.store64(mem_x(RAX, R12, 3, 0), RDX)
+    a.bind(after)
+    a.add_i(R12, 1)
+    a.jmp(turn)
     a.bind(done)
-    a.store64(mem(R8, 0), RBP)
-    a.store64(mem(R15, l.v_free + 8), R11)
-    a.store64(mem(R8, 40), RSI)
-    a.store64(mem(R8, 48), RDI)
+    a.mov(RAX, R12)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
-    vm.jit_shared_sweep_texts(mut a)
 }
 
 /// Strings have at most this many units if their memory goes to a list.
@@ -556,15 +635,15 @@ const TEXT_BLOCKS: u64 = 1024
 /// Lists for strings are looked up by the units that their memory has room for, of which there are always so many.
 const TEXT_STEP: u64 = 16
 
-/// Frees dead strings and takes the marks off the others, except for those that need more, which `Vm.sweep_str` does. Not for a
+/// Frees the dead ones of a row of strings and takes the marks off the others, except for those that need more, which `Vm.sweep_str` does. Not for a
 /// collection that takes names, too. False, with nothing done, if there is no machine code for it.
-pub fn Vm.jit_sweep_texts(mut vm: Vm) -> bool needs { Io } {
-    let n = vm.strs.len()
+pub fn Vm.jit_sweep_texts(mut vm: Vm, from: u64, to: u64) -> bool needs { Io } {
     if vm.jit.sweep_texts == 0 || vm.jit.odd.len() == 0 { return false }
-    vm.free_strs.reserve(n - vm.free_strs.len())
-    let state: Vec<u64> = Vec.filled(5, 0u64)
-    while state[0] < n {
-        state[1] = n
+    vm.free_strs.reserve(to - from)
+    let state: Vec<u64> = Vec.filled(6, 0u64)
+    state[0] = from
+    while state[0] < to {
+        state[1] = to
         state[2] = 0
         state[3] = Native.words_at(mut vm.jit.odd, 0, 0)
         state[4] = vm.jit.odd.len()
@@ -572,12 +651,16 @@ pub fn Vm.jit_sweep_texts(mut vm: Vm) -> bool needs { Io } {
         let _ = Native.call2(vm.jit.sweep_texts, at, Native.words_at(mut state, 0, 0))
         for i in 0..state[2] { let s = vm.jit.odd[i]; vm.sweep_str(s) }
     }
+    vm.heap.text_sum += state[5]
     true
 }
 
-/// sweep(words, state). The state: the next string, how many there are; strings left to `Vm.sweep_str`, address and room of their list.
-priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
+/// sweep(words, state). The state: the next string, how many there are; strings left to `Vm.sweep_str`, address and room of their list;
+/// units of the living.
+pub fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
+    vm.jit.sweep_texts = 0
+    if l.packed == 0 { return }
     vm.jit.text_classes = Vec.filled(TEXT_BLOCKS / TEXT_STEP / 8 + 1, 0u64)
     for k in 1..TEXT_BLOCKS / TEXT_STEP + 1 {
         let class = block_class(k * TEXT_STEP * 2)
@@ -614,6 +697,8 @@ priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     a.jcc(CC_E, odd)
     a.bind(plain)
     a.store8_i(mem(RBX, l.s_mark.to_i32()), 0)
+    a.load64(RAX, mem(RBX, l.s_own.to_i32() + 8))
+    a.add_to(mem(RSI, 40), RAX)
     a.bind(next)
     a.add_i(R8, 1)
     a.add_i(RBX, l.str_size.to_i32())
@@ -622,8 +707,9 @@ priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     a.bind(dead)
     a.cmp8_mi(mem(RBX, l.s_atom.to_i32()), 0)
     a.jcc(CC_NE, next)
+    let free = a.label()
     a.cmp8_mi(mem(RBX, l.s_free.to_i32()), 0)
-    a.jcc(CC_NE, next)
+    a.jcc(CC_NE, free)
     a.load64(RAX, mem(RBX, l.s_own.to_i32() + 16))
     a.test(RAX, RAX)
     a.jcc(CC_E, empty)
@@ -639,14 +725,11 @@ priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     a.shl_i(RAX, 5)
     a.imm(RCX, Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed())
     a.add(RAX, RCX)
-    a.cmp64_mi(mem(RAX, BLOCK_ROOM * 8), 0)
-    a.jcc(CC_LE, odd)
     a.load64(RDX, mem(RBX, l.s_own.to_i32()))
     a.load64(RCX, mem(RAX, 0))
     a.store64(mem(RDX, 0), RCX)
     a.store64(mem(RAX, 0), RDX)
     a.add64_mi(mem(RAX, BLOCK_COUNT * 8), 1)
-    a.add64_mi(mem(RAX, BLOCK_ROOM * 8), -1)
     a.store64_i(mem(RBX, l.s_own.to_i32()), l.none.to_i32())
     a.store64_i(mem(RBX, l.s_own.to_i32() + 16), 0)
     a.bind(empty)
@@ -655,6 +738,7 @@ priv fn Vm.jit_shared_sweep_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     a.store32_i(mem(RBX, l.s_buf.to_i32()), -1)
     a.store32_i(mem(RBX, l.s_next.to_i32()), 0)
     a.store8_i(mem(RBX, l.s_free.to_i32()), 1)
+    a.bind(free)
     a.store32(mem_x(R10, R11, 2, 0), R8)
     a.add_i(R11, 1)
     a.jmp(next)

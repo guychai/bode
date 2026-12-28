@@ -25,7 +25,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `vm.blood` | `Vm` state, atoms, object model ([[Get]]/[[Set]]/[[DefineOwnProperty]]/…), errors |
 | `convert.blood` | Abstract ops: ToNumber/ToString/ToPrimitive/equality/number formatting |
 | `interp.blood` | Calls, frames, the `exec` loop, iterators, operators |
-| `gc.blood` | Mark-sweep collector |
+| `gc.blood` | The collector: when, and what is reachable |
+| `heap.blood` | Places for objects, and what becomes of the dead |
 | `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
@@ -38,7 +39,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
 | `raw_iter.blood` | Going through arrays, typed arrays, sets, maps and strings without an iterator object |
 | `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
-| `pages.blood` | Large pages for programs with a large heap |
+| `pages.blood` | Short stops between collections, room for the tables, large pages for programs with a large heap |
 | `stand_in.blood` | JavaScript that stands in for `forEach`, `map`, `sort` and others that call back |
 | `realm.blood`, `b_shadow.blood` | Realms and switching between them; `ShadowRealm` |
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
@@ -243,11 +244,32 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 
 ## GC
 
-Mark-sweep runs only at safepoints (calls, backward jumps, closure creation) once
+Marking runs only at safepoints (calls, backward jumps, closure creation) once
 `vm.allocs >= vm.gc_threshold`. Roots: the stack, frames, handlers, `vm.intr`, the global,
-global lexicals, jobs, templates, generator saves and `vm.handles`. **A native that holds a
-fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
+global lexicals, jobs, templates, generator saves, `vm.handles`, and what a native has in its
+local variables: numbers on the native stack and in the registers that are those of living
+objects, strings or BigInts keep them (`pin_objects`, `pin_stack`). **What is in a `Vec` is not found: a native that holds a list
+of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
+stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
+`tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns.
+
+### The dead
+
+A collection only marks, in a table of bits beside the objects (`vm.heap.marks`), and touches nothing that is dead (`heap.blood`).
+
+- **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
+  with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
+- **The rest is freed in slices** at the stops, every 20,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
+  No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
+  Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
+- **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
+- **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
+  are used only after the next collection.
+- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
+  machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
+  large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
+- **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`).
 
 ### The limit of the heap
 
@@ -290,7 +312,8 @@ What a `WeakRef` was made for or gave out stays until the microtasks have run (`
 an addon refers to one, even weakly: it could see that.
 
 `BODE_GC=always` makes every collection tidy, `mixed` every second one, and a number (`BODE_GC=always,2000`) is how many allocations there are between two. What is freed too early
-then shows soon: run the test suites with it after changes here.
+then shows soon: run the test suites with it after changes here. With `dead` the dead are overwritten with references to nobody, so that whoever still uses one fails at once.
+`log` tells how long each part of a collection took, and the stops before it.
 
 ## Generators, async functions and promises
 
@@ -320,6 +343,44 @@ made when nobody can get hold of them. `Promise.all`, `allSettled`, `any` and `r
 reaction is one record that they share (`combine`), and what would be settled is the index of the element. A thenable that is no ordinary promise
 gets real functions. The job queue (`vm.jobs`) is drained FIFO by `run_jobs` after the script. The engine reads the current async context
 from a cell shared with `internal/async_context.js` (`asyncCell`), without a call. The GC traces suspended frames through `mark_kind`.
+
+### `await` that does not wait
+
+Most awaits meet something that is settled already. The function would be suspended, queued and resumed only to find its own frame again. When
+nothing else could run in between, nobody can tell whether that happened, so the frame stays where it is and goes on at once:
+
+- `WORDS_WOKEN` holds the place of the frame for which that is so. It is set when the last job of the queue wakes a coroutine and no hooks or debugger
+  listen (`note_woken`), and set to 0 by the first job that is queued (`waits_again`). `may_pass` compares it with the frame that awaits. What is
+  awaited has to be a settled promise as the engine made it, or a value without `then` (`has_no_then`).
+- After such a pass (`WORDS_PASSED`) the function has *not* returned to its caller, although the caller may believe it did. Who needs to know asks
+  for it: the async context (`context_changes`) and stack traces (`steps_async`).
+- `await f()` hands the frame of `f` the state of the caller (`hand_on`). When `f` returns, `ReturnAsync` gives the raw value and no promise is made.
+  `WORDS_HANDS` is where the last call like that was made; machine code sets it.
+- `for await` over an async generator or a plain list steps it in the same way (`AsyncIterNext`, `async_step`): the value goes from `yield` to the loop
+  without a request, promise or result object. If the generator does wait, its request is made then.
+
+- `new Promise(f)` with a plain function is done by a stand-in (`stand_in.blood`): `f` runs in the machine code of the caller, and `PromisePart` makes
+  the promise and settles it. Stand-ins are not shown in traces, "new Promise" is.
+- The library's own promises (`sys.newPromise`, `sys.settlePromise`, `sys.soon`; `Deferred` in `internal/webstreams/util.js`) have no resolving functions, and
+  machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
+  `vm.jobs`. A value that is an object has to be known to have no `then`.
+- An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
+- `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
+
+Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
+generators and generators with Node.
+
+### Lists of the library
+
+A program may put a setter or a read-only value on `Array.prototype[0]`. In functions of `lib/`, `a[a.length] = x` and `a[i] = x` for a missing element
+therefore add the element to the list itself and ask no prototype (`Vm.adds_elems`), as Node's do with `ArrayPrototypePush` and friends.
+`slice`, `map` and their like give plain arrays there, whatever `Array.prototype.constructor` is by now (`Vm.in_library`).
+
+### Texts of errors
+
+"x.y is not a function" needs the source of the expression. `messages.blood` parses the function at work for it, or the whole file where that does
+not do, and notes the text by script and position in a small table (`SiteText`), so a place that fails again and again is parsed once.
 
 ## Buffers and typed arrays
 
@@ -1238,6 +1299,11 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
+**Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
+time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
+any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
+property has to go through `store_prop` or `store_heap`, which see to it.
+
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
 2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
@@ -1319,7 +1385,7 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
 **Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.
 
-**New objects and strings** get blocks that the sweep in machine code took from dead objects (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty.
+**New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
 What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
 

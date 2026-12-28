@@ -63,6 +63,7 @@ node tools/test262.mjs --compare                          # against tests/test26
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
+node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise

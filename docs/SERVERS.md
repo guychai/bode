@@ -121,15 +121,33 @@ That made all of them slower than in the tables above, so compare within a row. 
 | `push` into a stream that flows, bytes / objects | 214 / 413 | 232 / 456 | 28 / 77 |
 | `for await` over a stream | 2,857 | 2,643 | 364 |
 
+Then `await`, promises and web streams came into machine code (`feat/async`). Nanoseconds, a quiet machine; short streams in microseconds from making to end:
+
+| | Before | After | Node |
+|---|---|---|---|
+| `await` of a new promise that is fulfilled | 897 | 64 | 51 |
+| `await f(i)` of an async function | 206 | 7 | 31 |
+| `await` with `try` and `finally` | 593 | 11 | 62 |
+| `await` of `process.nextTick` | 968 | 485 | 141 |
+| `Promise.all` of two | 1,544 | 1,067 | 289 |
+| `then()` | 170 | 174 | 46 |
+| `queueMicrotask` | 214 | 16 | 24 |
+| async generator | 650 | 101 | 88 |
+| `for await` over a stream | 1,719 | 733 | 176 |
+| chunk of a web stream: read / write / through a `TransformStream` | 2,307 / 1,924 / 7,114 | 558 / 546 / 2,759 | 470 / 162 / 430 |
+| short stream: `Readable` / `PassThrough` / `pipeline` / web, µs | 3.4 / 4.6 / 63 / 9.6 | 2.0 / 3.0 / 34 / 3.8 | 1.7 / 1.7 / 26 / 1.0 |
+
 ## What remains, and why
 
 - **The code of the functions themselves**, a third of the time of Express: calls and access to properties. Integers in properties go through a double and back each time, as nothing says
   what kind of value a property holds.
-- **Exits to the interpreter**: 50 for a request of Express, 75 ns each; there were 69. Seven are regular expressions, others `FastBuffer`, `JSON` and promises. A
+- **Exits to the interpreter**: some 45 for a request of Express. Nearly all are natives that machine code leaves for: regular expressions, `JSON`, hashes, headers. A
   way to call Blood on top of the machine's stack would save about a third of each.
-- **Streams**: five to eight times Node's time for a small piece. There is no single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
-- **`await`** itself runs in the interpreter: machine code neither waits nor goes on in the middle of a function.
-- **The 99th percentile** is the collector: a small server is marked in 3.5 ms, but freeing the 200,000 objects that died since the last time takes some 12 ms more. Freeing them in slices, between
-  requests, would bring the pause close to Node's.
-- **From the layout of objects** these would help: the kind of value of a property known by shape; freeing in slices; `length` and `name` of native functions made only when asked for;
+- **Streams**: four to eight times Node's time for a small piece, 1.2 to 2.4 times for a short stream from beginning to end; web streams 1.2 to 6.4 times. There is no
+  single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
+- **`await`** goes on in machine code. What is left is a wait that really has to wait (`process.nextTick` and the like, 3.4 times Node's time), `then()` and `Promise.all`, whose jobs run in Blood.
+- **The 99th percentile** was the collector, which marked for 3.5 ms and then freed 200,000 objects at once. It frees them in slices now ([ALLOCATION.md](ALLOCATION.md)): the longest stop of a small server is
+  about 0.8 ms, of Express 1.5 ms, and the 99th percentile of Express went from 29 to 5.6 ms on a busy machine where Node had 7.1 (on a busier one from 31 to 12, Node 16). The figures of the table above are from before that.
+- **Bursts of the compiler** are the longest stops now: when the kind of load changes, 5 to 10 ms twice, for some 140 pieces of machine code.
+- **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.

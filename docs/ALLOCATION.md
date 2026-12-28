@@ -4,9 +4,8 @@ What an object costs, what was done about it, and what comes next.
 
 ## Where the time goes
 
-Machine code makes objects without leaving, so what counts is memory. An object is a slot in one table, `vm.objs`, and found by its number. Making one takes a number
-from a list and writes to lines of cache that the collector emptied long before, so they come from slow memory. A dead object costs as much again: the sweep visits
-each slot and puts its number back into the list. There are no generations: each collection marks all that lives, and `gc_threshold` grows with the heap to keep that in proportion.
+Machine code makes objects without leaving, so what counts is memory. An object is a slot in one table, `vm.objs`, and found by its number. Making one writes two lines of cache
+that were last used long before, so they come from slow memory. There are no generations: each collection marks all that lives, and `gc_threshold` grows with the heap to keep that in proportion.
 
 So an object has to touch few lines when it is made, and best none when it dies.
 
@@ -51,7 +50,7 @@ Least of three runs, taking turns, on a machine busy with other work: difference
 - Slower: what Blood code makes itself, as it writes all 128 bytes of an object: errors by a tenth, promises and `await` by 5 to 15 %. Start-up takes 1 ms longer.
 - The table is of a program that keeps some of its objects, for which Node pays a write barrier. If nothing is kept, as in `tools/bench`, an object with one field takes 31 ns before, 13 ns now
   and 3 ns in Node, and a literal of three 20, 13 and 4.
-- What is left of the time of a closure or `{ x, y }` is the sweep, and lines of cache that it emptied: the next steps.
+- What was left of the time of a closure or `{ x, y }` was the sweep, and lines of cache that it emptied: the next section.
 
 ## Other designs, by a model
 
@@ -63,13 +62,48 @@ A program in C (`tools/heap-model` on the branch `trial/heap`) made the same rea
 - **Marks in a table beside the objects, and new objects in the gaps between them: yes.** By the model 8 to 12 ns for an object instead of 14 to 21, at any rate of survival, and pauses of a third.
 - Making, marking and sweeping objects is about 14 % of the time of an Express server ([SERVERS.md](SERVERS.md)). What else makes these slow has to be looked for outside the heap.
 
+## Built: marks beside the objects, and new ones in the gaps
+
+How it works is in [ARCHITECTURE.md](ARCHITECTURE.md), "The dead". A collection marks in a table of bits and touches nothing dead. New objects take the places without a mark, 64 at a time, whose dead give back what they
+own just before they are written over. The rest is freed in slices.
+
+- **No second table of owners.** The plan had bits for slots whose death means work. A forgotten bit there is a leak or a crash. But the slot is written to right after, so its line is needed anyway, and it can be asked itself.
+- **Fetching ahead** is where the time of allocation went down: while the dead of one group are freed, both lines of the objects of the next are asked for (a quarter to a third less; without this the marks only moved the waiting from the sweep to the allocation).
+- **Room for a million objects and strings from the start.** Until then the table was copied at each doubling, which took a fifth of the time of a program's first second. Address space costs nothing.
+- **Places of objects that caches know are used last.** Each dead one used to outdate all machine code. Now its place waits until 8192 of them do, or the code is outdated for another reason: 15 % of the time of the TypeScript compiler.
+
+Least of three runs, or medians of pauses, large programs and latencies, on a machine busy with other work. "Before" is `main` with the section above, linked strings and `await` in machine code.
+
+| | Before | Now | Node |
+|---|---|---|---|
+| `{ x, y }` | 18 ns | 13 ns | 11 ns |
+| `{ a, b, c, d, e }` | 31 ns | 28 ns | 11 ns |
+| `new P(x, y)` | 24 ns | 15 ns | 10 ns |
+| `[a, b]` | 21 ns | 14 ns | 12 ns |
+| `[]` | 18 ns | 13 ns | 10 ns |
+| A closure with the scope it keeps | 51 ns | 32 ns | 17 ns |
+| Pause of a small server | 6.8 ms | 0.8 ms | 0.2 ms |
+| Pause of Express | 13 ms | 1.5 ms | 0.6 ms |
+| Longest stop between two collections of Express | - | 0.6 to 1 ms | - |
+| Small server, 5,000 requests a second: 99th percentile | 16 ms | 7.6 ms | 9.6 ms |
+| Express, 1,500 requests a second: 99th percentile | 31 ms | 12 ms | 16 ms |
+| A request of Express, processor time | 122 µs | 103 µs | 75 µs |
+| Most memory of Express | 115 MB | 114 MB | 96 MB |
+| TypeScript compiler, a small program: time | 2.15 s | 1.73 s | 1.52 s |
+| The same: most memory | 347 MB | 331 MB | 223 MB |
+| ESLint | 0.34 s | 0.30 s | 0.27 s |
+| Babel | 0.75 s | 0.69 s | 0.56 s |
+| Prettier | 0.39 s | 0.38 s | 0.33 s |
+
+- Latencies are after two seconds at that rate. When the kind of load changes, some 140 pieces of machine code are made in two bursts of 5 to 10 ms. In a short test these alone are the 99th percentile.
+- A request takes a little less processor time (Express 103 µs instead of 122): the pauses are shorter, but objects were never what makes servers slow.
+- **Slower**: `process.nextTick` by a seventh, `Buffer.alloc` by some 5 %. A buffer's memory is given back at a stop, when its lines have left the cache, and objects made by Blood code are not fetched ahead.
+- **Few but large values** (strings, lists, buffers of megabytes) are freed at once. In slices they took up to half as much memory again.
+- `tools/bench` takes the shortest of short samples, and before this many of them had no collection in them. Now each allocation pays its share, so small objects look no faster there. Averages show it.
+
 ## Next
 
-| Step | What changes | Risk |
-|---|---|---|
-| 1. Marks beside | A table of bits by number in place of `Obj.mark`, which is only used through `is_marked` and `set_marked` | low |
-| 2. Owners | A second table of bits: slots whose death means work (a block, buffer, map, generator, `watched`). The sweep visits only those that are dead | a missing bit is a leak, or a number used again while a cache knows it |
-| 3. Gaps | New objects go through the gaps between marks, and the list of free numbers goes. The dead look alive until their slot is taken, so loops over all objects ask the marks | run the suites with `BODE_GC=always,2000`, and with dead slots overwritten |
-| 4. Strings | The same for `vm.strs`, whose sweep visits each string, too | as 3 |
-
-Steps 2 and 3 only pay since most small objects own nothing any more.
+- **Marking** is what is left of a pause: 0.7 ms for a small server, 1.3 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
+- **Strings** take a slot, a block of memory and a visit when they are swept. Long texts are joined and cut without copies ([STRINGS.md](STRINGS.md)), short ones are not.
+- **Fetching ahead for objects that Blood code makes**: buffers, errors and promises, as machine code does it for its own.
+- **A second size of slot**, for objects of 4 to 12 values, if compilers are to gain more: a third of theirs have a second block.

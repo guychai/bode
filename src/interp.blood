@@ -229,6 +229,7 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
         func: .Obj(fo), proto, pc: placed * 2, env, this_val, new_target, base: (base + 2).to_u32(), argc, locals: locals.to_u32(),
         construct: false, entry: false, gen: .Undef, realm, code,
     })
+    if vm.protos[pi].is_async && !vm.protos[pi].is_generator { vm.hand_on() }
     true
 }
 
@@ -429,6 +430,7 @@ pub fn Vm.env_set(mut vm: Vm, e: u32, slot: u32, v: Value) {
 pub fn Vm.new_env(mut vm: Vm, size: u32, parent: u32) -> u32 {
     let n = size.to_u64()
     let e = vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, if n > NEAR { Vec.filled(n - NEAR, Value.Undef) } else { [] })
+    vm.objs[e.to_u64()].vals = [.Undef, .Undef, .Undef]
     vm.objs[e.to_u64()].count = size
     e
 }
@@ -463,7 +465,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
 /// Some living closure of function `p`, or NONE: what the next one will look like.
 pub fn Vm.sample_closure(vm: Vm, p: u32) -> u32 {
     let o = vm.protos[p.to_u64()].made
-    if o.to_u64() >= vm.objs.len() { return NONE }
+    if o.to_u64() >= vm.objs.len() || !vm.in_use(o.to_u64()) { return NONE }
     match vm.objs[o.to_u64()].kind { .Closure { proto, .. } => if proto == p { o } else { NONE }, _ => NONE }
 }
 
@@ -1343,7 +1345,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let key = vm.pop()
             let o = vm.pop()
             if o.is_nullish() { fail vm.throw_type("Cannot convert undefined or null to object") }
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, o, .Undef)?
             let r = vm.delete_value(o, k, vm.protos[pi].strict)?
             vm.stack.push(.Bool(r))
         },
@@ -1351,12 +1353,13 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let o = vm.pop()
             let key = vm.pop()
             let .Obj(oo) = o else { fail vm.throw_type("Cannot use 'in' operator to search for '${vm.describe(key)}' in ${vm.describe(o)}") }
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, o, .Undef)?
             let r = vm.has_property(oo, k)?
             vm.stack.push(.Bool(r))
         },
         .NewObject => { let o = vm.new_object(); vm.stack.push(.Obj(o)) },
         .NewArray(_) => { let a = vm.new_array([]); vm.stack.push(.Obj(a)) },
+        .PromisePart(k) => vm.promise_part(k),
         .ArrayPush => {
             let v = vm.pop()
             let .Obj(a) = vm.top() else { return false }
@@ -1394,14 +1397,14 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let v = vm.pop()
             let key = vm.pop()
             let .Obj(o) = vm.top() else { return false }
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, v, .Undef)?
             let _ = vm.create_data_prop(o, k, v)?
         },
         .DefineGetter | .DefineSetter | .DefineGetterHidden | .DefineSetterHidden => {
             let f = vm.pop()
             let key = vm.pop()
             let .Obj(o) = vm.top() else { return false }
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, f, .Undef)?
             let enumerable = op is .DefineGetter | .DefineSetter
             let d = if op is .DefineGetter | .DefineGetterHidden {
                 Desc { get: f, has_get: true, enumerable, has_enumerable: true, configurable: true, has_configurable: true }
@@ -1414,7 +1417,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let f = vm.pop()
             let key = vm.pop()
             let .Obj(o) = vm.top() else { return false }
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, f, .Undef)?
             let _ = vm.define_own(o, k, data_desc(f, F_HIDDEN))?
         },
         .CopyDataProps => {
@@ -1436,7 +1439,12 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let from = n - 1 - names.to_u64()
             let skip: Vec<PropKey> = []
             skip.reserve(names.to_u64())
-            for i in from..n - 1 { skip.push(vm.to_property_key(vm.stack[i])?) }
+            for i in from..n - 1 {
+                let k = vm.to_property_key(vm.stack[i])?
+                // (it lives as long as the others are made)
+                vm.stack[i] = vm.key_to_value(k)
+                skip.push(k)
+            }
             vm.copy_data_props_but(target, vm.stack[from - 1], skip)?
             vm.stack[from - 1] = .Obj(target)
             vm.stack.truncate(from)
@@ -1455,7 +1463,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             // [key fn] -> [key fn]
             let f = vm.pop()
             let key = vm.pop()
-            let k = vm.to_property_key(key)?
+            let k = vm.to_property_key_beside(key, f, key)?
             if f is .Obj(fo) { vm.set_function_name(fo, k, prefix) }
             vm.stack.push(key)
             vm.stack.push(f)
@@ -1660,8 +1668,15 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .New(argc) => {
             let base = vm.stack.len() - argc.to_u64() - 2
             let f = vm.stack[base]
-            if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
-            vm.call_op(base, argc.to_u64(), true, f)?
+            let g = if f is .Obj(o) && o == vm.intr[I_PROMISE] { vm.stand_in_promise(base, argc.to_u64()) } else { NONE }
+            if g != NONE {
+                vm.stack[base] = .Obj(g)
+                vm.stack[base + 1] = .Undef
+                vm.call_op(base, argc.to_u64(), false, .Undef)?
+            } else {
+                if !vm.is_constructor(f) { fail vm.throw_callee(f, true) }
+                vm.call_op(base, argc.to_u64(), true, f)?
+            }
         },
         .CallSpread | .NewSpread => {
             let arr = vm.pop()
@@ -1878,7 +1893,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .Yield => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
         .YieldRaw => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD_RAW)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
-        .Await => { let v = vm.pop(); if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
+        .Await => { let v = vm.pop(); if vm.await_passes(fi, v) { return false }; if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
         .ResumeMode(t) => {
             let m = vm.pop()
             if m is .Num(x) {
@@ -1896,13 +1911,13 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .YieldStarCheck { done, ret, is_async } => vm.op_yield_star_check(fi, done, ret, is_async)?,
         .AsyncIterCloseCall(t) => vm.op_async_iter_close_call(fi, t, false)?,
         .AsyncIterCloseQuietCall(t) => vm.op_async_iter_close_call(fi, t, true)?,
-        .AsyncIterNext => {
+        .AsyncIterNext(t) => {
+            if vm.async_step(fi, t)? { return false }
             let n = vm.stack.len()
             let r = vm.call(vm.stack[n - 1], vm.stack[n - 2], [])?
             vm.stack.push(r)
         },
-        .AsyncIterStep(t) => vm.op_async_iter_step(fi, t)?,
-        .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method"),
+        .ThrowIterNoThrow => fail vm.throw_type("The iterator does not provide a 'throw' method."),
         .GetAsyncIter => {
             let o = vm.pop()
             let (it, next) = vm.get_async_iterator(o)?
@@ -2011,6 +2026,7 @@ pub fn Vm.call_op(mut vm: Vm, base: u64, argc: u64, construct: bool, new_target:
         if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, construct, new_target, false)?
+            if vm.is_async_fn_closure(fo) { vm.hand_on() }
             return
         }
     }
@@ -2037,6 +2053,7 @@ priv fn Vm.call_direct(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Th
         if vm.objs[fo.to_u64()].kind is .Closure { .. } && !(vm.starts_apart() && vm.is_async_fn_closure(fo)) {
             vm.maybe_gc()
             vm.push_frame(fo, base, argc, false, .Undef, false)?
+            if vm.is_async_fn_closure(fo) { vm.hand_on() }
             return
         }
     }
@@ -2117,7 +2134,7 @@ priv fn Vm.set_elem_fast(mut vm: Vm, o: u32, x: f64, v: Value) -> bool {
         vm.store_elem(oi, i, v)
         return true
     }
-    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.prop_count(oi) > 0 || !vm.protos_index_free(o) { return false }
+    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.prop_count(oi) > 0 || !vm.adds_elems(o) { return false }
     vm.count_growth(oi)
     vm.push_elem(oi, v)
     vm.store_kind(oi, move Kind.Array { len: len + 1, len_writable })
@@ -2263,14 +2280,14 @@ pub fn Vm.get_elem(mut vm: Vm, o: Value, key: Value) -> Value needs { Io } fails
                 }
             }
         }
-        let k = vm.to_property_key(key)?
+        let k = vm.to_property_key_beside(key, o, .Undef)?
         return vm.get_with(oo, k, o)?
     }
     if o.is_nullish() {
         let kd = vm.describe(key)
         fail vm.throw_type("Cannot read properties of ${vm.describe(o)} (reading '$kd')")
     }
-    let k = vm.to_property_key(key)?
+    let k = vm.to_property_key_beside(key, o, .Undef)?
     vm.get_v(o, k)?
 }
 
@@ -2285,7 +2302,7 @@ pub fn Vm.set_elem(mut vm: Vm, o: Value, key: Value, v: Value, strict: bool) nee
             if i.to_f64() == n { vm.ta_set(oo, i, v)?; return }
         }
     }
-    let k = vm.to_property_key(key)?
+    let k = vm.to_property_key_beside(key, o, v)?
     vm.put_value(o, k, v, strict)?
 }
 
@@ -2371,7 +2388,11 @@ priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32, skip: Vec<PropKey
 pub fn Vm.copy_data_props(mut vm: Vm, target: u32, src: Value, excluded: u32) needs { Io } fails { Throw } {
     if src.is_nullish() { return }
     let skip: Vec<PropKey> = []
-    if excluded != NONE { for i in 0..vm.array_len(excluded).to_u64() { skip.push(vm.to_property_key(vm.dense_get(excluded, i))?) } }
+    if excluded != NONE { for i in 0..vm.array_len(excluded).to_u64() {
+        let k = vm.to_property_key(vm.dense_get(excluded, i))?
+        vm.dense_set(excluded, i, vm.key_to_value(k))
+        skip.push(k)
+    } }
     vm.copy_data_props_but(target, src, skip)?
 }
 
@@ -2653,8 +2674,8 @@ pub fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { Io } fails { Thro
     if a is .Str(sa) {
         if b is .Str(sb) { return vm.concat(sa, sb)? }
     }
-    let pa = vm.to_primitive(a, 0)?
-    let pb = vm.to_primitive(b, 0)?
+    let pa = vm.to_primitive_beside(a, 0, b)?
+    let pb = vm.to_primitive_beside(b, 0, pa)?
     if pa is .Str(_) || pb is .Str(_) {
         let sa = vm.to_string(pa)?
         let sb = vm.to_string(pb)?
@@ -2676,8 +2697,8 @@ pub fn Vm.add(mut vm: Vm, a: Value, b: Value) -> Value needs { Io } fails { Thro
 }
 
 pub fn Vm.arith(mut vm: Vm, op: Op, a: Value, b: Value) -> Value needs { Io } fails { Throw } {
-    let na = if a is .Num(_) { a } else { vm.to_numeric(a)? }
-    let nb = if b is .Num(_) { b } else { vm.to_numeric(b)? }
+    let na = if a is .Num(_) { a } else { vm.to_numeric(vm.to_primitive_beside(a, 1, b)?)? }
+    let nb = if b is .Num(_) { b } else { vm.to_numeric(vm.to_primitive_beside(b, 1, na)?)? }
     if na is .Num(x) {
         if nb is .Num(y) {
             return .Num(num_arith(op, x, y))
