@@ -584,7 +584,11 @@ class ObjectMaker {
       case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${this.attributes()} });`;
       case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
       case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
-      case 18: return `if (i % 9 === ${r.int(9)}) Object.${r.of(['freeze', 'seal', 'preventExtensions'])}(${o});`;
+      case 18: {
+        // (V8 takes a typed array for sealed when it is only not extensible)
+        const way = r.of(['freeze', 'seal', 'preventExtensions']);
+        return `if (i % 9 === ${r.int(9)}${way === 'seal' ? ` && !ArrayBuffer.isView(${o})` : ''}) Object.${way}(${o});`;
+      }
       case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
       case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `Object.isSealed(${o})`])});`;
       case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
