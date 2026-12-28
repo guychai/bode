@@ -124,7 +124,7 @@ process.removeAllListeners();\n`;
     }
     return `${HEAD}${go}(function next() {
   if (line) { lines.push(turn + ': ' + line); line = ''; }
-  if (turn++ >= ${turns}) { process.removeAllListeners(); console.log(lines.join('\\n')); process.exit(0); }
+  if (turn++ >= ${turns}) { process.removeAllListeners(); require('node:fs').writeFileSync(1, lines.join('\\n') + '\\n'); process.exit(0); }
   ${change}
   go([turn, 'x', { b: 1 }, Promise.resolve(turn)][turn % 4]);
   setImmediate(() => setImmediate(() => setImmediate(next)));
