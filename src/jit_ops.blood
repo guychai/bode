@@ -933,7 +933,7 @@ priv fn Jc.step_out(mut c: Jc) -> u32 {
 
 // ---------------------------------------------------------------- variables of other functions, and global ones
 
-/// Address of the variables of the scope `hops` levels up.
+/// Address of the scope `hops` levels up, which has its variables as other objects the values of their properties.
 priv fn Jc.scope(mut c: Jc, hops: u32) -> u8 {
     let id = hops | (c.outer.len().to_u32() << 16)
     if c.fact(CA_ENV, id) is .Some(f) { c.pin(f.r1); return f.r1 }
@@ -945,7 +945,7 @@ priv fn Jc.scope(mut c: Jc, hops: u32) -> u8 {
         c.a.load32(d, mem_x(R13, d, 0, l.env_parent.to_i32()))
     }
     c.a.imul_i(d, d, l.obj_size.to_i32())
-    c.a.load64(d, mem_x(R13, d, 0, l.o_elems.to_i32()))
+    c.a.add(d, R13)
     c.add_fact(Fact { kind: CA_ENV, slot: id, v: 0, r1: d, r2: NO_REG })
     d
 }
@@ -956,9 +956,10 @@ priv fn Vm.jit_get_env(mut vm: Vm, mut c: Jc, hops: u32, slot: u32, checked: boo
     let made = c.at.scopes.len().to_u32()
     if hops < made { e = NONE }
     for _ in made..hops { if e != NONE { e = if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE } } }
-    if e != NONE { if slot.to_u64() < vm.objs[e.to_u64()].elems.len() { hint = vm.env_get(e, slot) } }
+    if e != NONE { if slot.to_u64() < vm.prop_count(e.to_u64()) { hint = vm.env_get(e, slot) } }
     let r = c.scope(hops)
-    c.push_mem(TY_ANY, r, (slot * 16).to_i32(), hint)
+    let from = c.value_at(r, slot)
+    c.push_mem(TY_ANY, from.base, from.disp, hint)
     if checked {
         // the value is not on the interpreter's stack yet
         let s = c.slots[c.top()]
@@ -978,7 +979,7 @@ priv fn Vm.jit_get_const(mut vm: Vm, mut c: Jc, hops: u32, slot: u32) -> u32 {
     let e = c.at.env
     if c.f.consts && hops >= made && e != NONE {
         for _ in made..hops { if e != NONE { e = vm.scope_around(e) } }
-        if e != NONE && slot.to_u64() < vm.objs[e.to_u64()].elems.len() && vm.scope_around(e) == NONE {
+        if e != NONE && slot.to_u64() < vm.prop_count(e.to_u64()) && vm.scope_around(e) == NONE {
             let v = vm.env_get(e, slot)
             if !(v is .Empty | .Undef | .Sym(_) | .BigInt(_)) && vm.jit_in_root(mut c, hops, e) { c.push_k(v); return c.pc + 1 }
         }
@@ -1042,13 +1043,13 @@ pub fn Vm.jit_find_root(mut vm: Vm, mut c: Jc, pc: u32) {
 priv fn Jc.set_env(mut c: Jc, hops: u32, slot: u32, checked: bool) {
     c.settle()
     let r = c.scope(hops)
-    let to = mem(r, (slot * 16).to_i32())
+    let to = c.value_at(r, slot)
     if checked {
         let out = c.side(JR_HOLE)
         c.a.cmp8_mi(to, c.tag(TY_EMPTY))
         c.a.jcc(CC_E, out)
     }
-    c.store_slot(to, c.top())
+    c.store_heap(to, c.top())
 }
 
 priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 {
@@ -1071,49 +1072,86 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 {
     if vm.objs[g.to_u64()].kind is .CtxGlobal { .. } || !(key is .Atom(_)) || c.noted(JR_SHAPE) >= 2 { return c.step() }
     let at = vm.find_prop(g, key)
     if at == NONE { return c.step() }
-    let p = vm.objs[g.to_u64()].props[at.to_u64()]
+    let p = vm.prop_at(g.to_u64(), at.to_u64())
     let getter = p.flags & F_ACCESSOR != 0
     if at > 100000 || (getter && !(p.value is .Obj(f) && vm.objs[f.to_u64()].kind is .Closure { .. })) { return c.step() }
+    // with a shape of its own, its table of keys stays where it is
+    vm.own_shape(g, false)
+    let table = vm.own_table(g.to_u64())
     let l = c.l
     let d = c.take()
     let seen = c.fact(CA_GLOBAL, at) is .Some(_)
     let out = c.side(JR_SHAPE)
-    let place = (at * l.prop_size).to_i32()
-    c.a.load32(d, mem(R15, l.v_global))
-    c.a.imul_i(d, d, l.obj_size.to_i32())
-    c.a.add(d, R13)
     if !seen {
         // no such name was declared by `let` or `const` meanwhile, and the property is where it was
         c.a.cmp64_mi(mem(R15, l.v_lex + 8), vm.global_lex.len().to_i32())
         c.a.jcc(CC_NE, out)
-        c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), at.to_i32())
-        c.a.jcc(CC_BE, out)
-    }
-    c.a.load64(d, mem(d, l.o_props.to_i32()))
-    if !seen {
-        c.a.cmp32_mi(mem(d, place + l.p_key.to_i32() + 4), name.to_i32())
+        c.a.cmp32_mi(mem(R15, l.v_global), g.cast_signed())
         c.a.jcc(CC_NE, out)
-        c.a.cmp8_mi(mem(d, place + l.p_key.to_i32()), l.key_atom.to_u8())
-        c.a.jcc(CC_NE, out)
-        c.a.load8(RAX, mem(d, place + l.p_flags.to_i32()))
-        c.a.and32_i(RAX, F_ACCESSOR.to_i32())
-        c.a.jcc(if getter { CC_E } else { CC_NE }, out)
+        c.need_entry(d, table, at, name, getter, out)
         c.add_fact(Fact { kind: CA_GLOBAL, slot: at, v: name, r1: NO_REG, r2: NO_REG })
     }
+    let from = vm.jit_value_of(mut c, g, at, d)
     if getter {
-        c.a.cmp8_mi(mem(d, place + l.p_value.to_i32()), l.obj.to_u8())
+        c.a.cmp8_mi(from, l.obj.to_u8())
         c.a.jcc(CC_NE, out)
         if c.at.base != 0 { return c.step() }
-        c.push_mem(TY_OBJ, d, place + l.p_value.to_i32(), p.value)
+        c.a.load32(d, from.plus(8))
+        c.getter_of(d, out)
+        c.push_reg(TY_OBJ, d)
         c.push_k(.Obj(g))
         c.op = .Call(0)
         return c.call_out(0, c.call)
     }
-    c.push_mem(TY_SOME, d, place + l.p_value.to_i32(), p.value)
+    c.push_mem(TY_SOME, from.base, from.disp, p.value)
     c.pc + 1
 }
 
 // ---------------------------------------------------------------- properties
+
+/// Where value `at` of the object at address `d` is, which keeps no list beside its properties: so do all whose shape tells of more than NEAR. `p` is a register
+/// for the way there, and may be `d`.
+pub fn Jc.value_in(mut c: Jc, d: u8, at: u32, p: u8) -> Mem {
+    if at.to_u64() < NEAR { return mem(d, (c.l.o_vals + at * 16).to_i32()) }
+    c.a.load64(p, mem(d, c.l.o_elems.to_i32()))
+    mem(p, ((at - NEAR.to_u32()) * 16).to_i32())
+}
+
+/// The same with a register taken for it if one is needed.
+pub fn Jc.value_at(mut c: Jc, d: u8, at: u32) -> Mem {
+    let p = if at.to_u64() < NEAR { d } else { c.take() }
+    c.value_in(d, at, p)
+}
+
+/// Where value `at` of `holder` is, an object that is alive and has the same properties whenever this runs. The place hangs on `p`.
+pub fn Vm.jit_value_of(mut vm: Vm, mut c: Jc, holder: u32, at: u32, p: u8) -> Mem {
+    let (o, i) = vm.value_home(holder.to_u64(), at.to_u64())
+    let size = c.l.obj_size.to_u64()
+    if (o + 1) * size < 0x7FFFFFFF { c.a.lea(p, mem(R13, (o * size).to_i32())) } else {
+        c.a.imm(p, (o * size).to_i64())
+        c.a.add(p, R13)
+    }
+    c.value_in(p, i.to_u32(), p)
+}
+
+/// Leaves for `out` unless entry `at` of a table of keys, which is that of one object, is `name` for a property with a getter or without. `p` is a register for this.
+priv fn Jc.need_entry(mut c: Jc, p: u8, table: u32, at: u32, name: u32, getter: bool, out: u32) {
+    let l = c.l
+    let t = (table.to_u64() * std.mem.size_of<KeyTable>()).to_i32()
+    c.a.load64(p, mem(R15, l.v_tables))
+    c.a.cmp64_mi(mem(p, t + 8), at.to_i32())
+    c.a.jcc(CC_BE, out)
+    c.a.load64(p, mem(p, t))
+    c.a.cmp32_mi(mem(p, (at * 8).to_i32() + 4), name.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp8_mi(mem(p, (at * 8).to_i32()), l.key_atom.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.load64(p, mem(R15, l.v_tables))
+    c.a.load64(p, mem(p, t + 24))
+    c.a.load8(p, mem(p, at.to_i32()))
+    c.a.and32_i(p, F_ACCESSOR.to_i32())
+    c.a.jcc(if getter { CC_E } else { CC_NE }, out)
+}
 
 /// The address of the object in slot `i`, which is known to be one.
 pub fn Jc.object_at(mut c: Jc, i: u64) -> u8 {
@@ -1182,10 +1220,9 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_getter(mut c, d, if h == NONE { o } else { h }, h == NONE, idx & ~IC_ACCESSOR, keep) }
         if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
         if h == NONE {
-            let p = c.take()
-            c.a.load64(p, mem(d, l.o_props.to_i32()))
+            let from = c.value_at(d, idx)
             if !keep { c.pop() }
-            c.push_mem(TY_SOME, p, (idx * l.prop_size + l.p_value).to_i32(), vm.objs[o.to_u64()].props[idx.to_u64()].value)
+            c.push_mem(TY_SOME, from.base, from.disp, vm.prop_value(o.to_u64(), idx.to_u64()))
             return c.pc + 1
         }
         holder = h
@@ -1205,23 +1242,23 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 {
         place = idx
     }
     c.need_epoch()
-    if vm.jit_pin(holder, place) { if !keep { c.pop() }; c.push_k(vm.objs[holder.to_u64()].props[place.to_u64()].value); return c.pc + 1 }
+    if vm.jit_pin(holder, place) { if !keep { c.pop() }; c.push_k(vm.prop_value(holder.to_u64(), place.to_u64())); return c.pc + 1 }
     // the holder is alive and the same as long as `epoch` says that nothing changed
     let p = c.take()
-    c.a.imm(p, holder.to_i64())
-    c.a.imul_i(p, p, l.obj_size.to_i32())
-    c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
+    let from = vm.jit_value_of(mut c, holder, place, p)
     if !keep { c.pop() }
-    c.push_mem(TY_SOME, p, (place * l.prop_size + l.p_value).to_i32(), vm.objs[holder.to_u64()].props[place.to_u64()].value)
+    c.push_mem(TY_SOME, from.base, from.disp, vm.prop_value(holder.to_u64(), place.to_u64()))
     c.pc + 1
 }
 
 /// Reads property `a` of object `o` itself, which is on top each time and has too many properties for a shape.
 priv fn Vm.jit_get_placed(mut vm: Vm, mut c: Jc, o: u32, a: u32, keep: bool) -> u32 {
     if !vm.plain_key(o, a) || c.noted(JR_SHAPE) >= 2 { return c.step() }
+    let kind = match vm.objs[o.to_u64()].kind { .Ordinary => c.l.k_ordinary, .Closure { .. } => c.l.k_closure, _ => return c.step() }
+    let table = vm.own_table(o.to_u64())
     let at = vm.find_prop(o, .Atom(a))
-    if at == NONE || at > 100000 { return c.step() }
-    let p = vm.objs[o.to_u64()].props[at.to_u64()]
+    if at == NONE || at > 100000 || table == NONE { return c.step() }
+    let p = vm.prop_at(o.to_u64(), at.to_u64())
     let i = c.top()
     if p.flags & F_ACCESSOR != 0 || !c.need(i, TY_OBJ) { return c.step() }
     let l = c.l
@@ -1231,26 +1268,26 @@ priv fn Vm.jit_get_placed(mut vm: Vm, mut c: Jc, o: u32, a: u32, keep: bool) -> 
     let out = c.side(JR_SHAPE)
     c.a.cmp32_i(r, o.cast_signed())
     c.a.jcc(CC_NE, out)
-    let place = (at * l.prop_size).to_i32()
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), at.to_i32())
-    c.a.jcc(CC_BE, out)
-    c.a.load64(e, mem(d, l.o_props.to_i32()))
-    c.a.cmp32_mi(mem(e, place + l.p_key.to_i32() + 4), a.to_i32())
+    // another object may have its number by now: is this still its table, and one of this kind?
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), kind.to_u8())
     c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(e, place + l.p_key.to_i32()), l.key_atom.to_u8())
+    c.a.load32(e, mem(d, l.o_shape.to_i32()))
+    c.a.and32_i(e, (~DICT_BIT).cast_signed())
+    c.a.shl_i(e, 4)
+    c.a.add_m(e, mem(R15, l.v_shapes))
+    c.a.cmp32_mi(mem(e, 0), table.cast_signed())
     c.a.jcc(CC_NE, out)
-    c.a.load8(RAX, mem(e, place + l.p_flags.to_i32()))
-    c.a.and32_i(RAX, F_ACCESSOR.to_i32())
-    c.a.jcc(CC_NE, out)
+    c.need_entry(e, table, at, a, false, out)
+    let from = c.value_in(d, at, e)
     if !keep { c.pop() }
-    c.push_mem(TY_SOME, e, place + l.p_value.to_i32(), p.value)
+    c.push_mem(TY_SOME, from.base, from.disp, p.value)
     c.pc + 1
 }
 
 /// Calls the getter that is property `at` of `holder`, for the object on top, which is at address `d` and of a known shape. `own` if that is the holder.
 priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: u32, keep: bool) -> u32 {
     let l = c.l
-    let f = vm.objs[holder.to_u64()].props[at.to_u64()].value
+    let f = vm.prop_getter(holder.to_u64(), at.to_u64())
     let .Obj(g) = f else { return c.step() }
     if vm.objs[g.to_u64()].kind is .Native { id, .. } && id >= N_TYPED + 20 && id <= N_TYPED + 22 && !own { return vm.jit_get_typed(mut c, holder, at, id - N_TYPED, keep) }
     if vm.objs[g.to_u64()].kind is .Native { id: N_BUFFER_LENGTH, .. } && !own { return vm.jit_get_buffer_length(mut c, d, holder, at, keep) }
@@ -1267,17 +1304,12 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     }
     let p = c.take()
     let out = c.side(JR_SHAPE)
-    if own { c.a.load64(p, mem(d, l.o_props.to_i32())) } else {
-        c.a.imm(p, holder.to_i64())
-        c.a.imul_i(p, p, l.obj_size.to_i32())
-        c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
-    }
-    let from = (at * l.prop_size + l.p_value).to_i32()
-    c.a.cmp8_mi(mem(p, from), l.obj.to_u8())
+    let from = if own { c.value_in(d, at, p) } else { vm.jit_value_of(mut c, holder, at, p) }
+    c.a.cmp8_mi(from, l.obj.to_u8())
     c.a.jcc(CC_NE, out)
     if size != NONE {
         // of a Map or Set
-        c.a.cmp32_mi(mem(p, from + 8), g.to_i32())
+        c.a.cmp32_mi(from.plus(8), g.to_i32())
         c.a.jcc(CC_NE, out)
         c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_map.to_u8())
         c.a.jcc(CC_NE, out)
@@ -1291,7 +1323,8 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
         c.push_int(p, 32)
         return c.pc + 1
     }
-    c.a.load32(p, mem(p, from + 8))
+    c.a.load32(p, from.plus(8))
+    c.getter_of(p, out)
     let fun = vm.jit_may_enter(mut c, g, p)
     if fun == NONE && c.at.base != 0 { return c.step() }
     c.push_reg(TY_OBJ, p)
@@ -1365,10 +1398,9 @@ priv fn Vm.jit_get_known(mut vm: Vm, mut c: Jc, k: u32, a: u32, keep: bool) -> u
     if at != NONE {
         let e = c.known[at.to_u64()]
         if e.flags & F_ACCESSOR != 0 { return c.step() }
-        let p = c.take()
-        c.a.load64(p, mem(d, l.o_props.to_i32()))
+        let from = c.value_at(d, e.count - 1)
         if !keep { c.pop() }
-        c.push_mem(TY_SOME, p, ((e.count - 1) * l.prop_size + l.p_value).to_i32(), e.sample)
+        c.push_mem(TY_SOME, from.base, from.disp, e.sample)
         return c.pc + 1
     }
     let from = c.known[k.to_u64()].proto
@@ -1382,13 +1414,11 @@ priv fn Vm.jit_get_known(mut vm: Vm, mut c: Jc, k: u32, a: u32, keep: bool) -> u
         c.need_epoch()
     }
     if place == IC_ABSENT { if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
-    if vm.jit_pin(holder, place) { if !keep { c.pop() }; c.push_k(vm.objs[holder.to_u64()].props[place.to_u64()].value); return c.pc + 1 }
+    if vm.jit_pin(holder, place) { if !keep { c.pop() }; c.push_k(vm.prop_value(holder.to_u64(), place.to_u64())); return c.pc + 1 }
     let p = c.take()
-    c.a.imm(p, holder.to_i64())
-    c.a.imul_i(p, p, l.obj_size.to_i32())
-    c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
+    let from = vm.jit_value_of(mut c, holder, place, p)
     if !keep { c.pop() }
-    c.push_mem(TY_SOME, p, (place * l.prop_size + l.p_value).to_i32(), vm.objs[holder.to_u64()].props[place.to_u64()].value)
+    c.push_mem(TY_SOME, from.base, from.disp, vm.prop_value(holder.to_u64(), place.to_u64()))
     c.pc + 1
 }
 
@@ -1474,7 +1504,7 @@ priv fn Vm.jit_shorten(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
     c.a.jcc(CC_NE, slow)
     // elements that are kept as properties may refuse to go
-    c.a.cmp64_mi(mem(d, l.o_props.to_i32() + 8), 0)
+    c.a.cmp32_mi(mem(d, l.o_count.to_i32()), 0)
     c.a.jcc(CC_NE, slow)
     c.a.load32(RAX, mem(d, l.array_len.to_i32()))
     c.a.cmp(n, RAX)
@@ -1518,27 +1548,52 @@ priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
         if !c.need(i, TY_OBJ) { return c.step() }
         let d = c.object_at(i)
         c.need_shape(i, d, c.known[k.to_u64()].shape)
-        let p = c.take()
-        c.a.load64(p, mem(d, c.l.o_props.to_i32()))
-        c.store_slot(mem(p, ((e.count - 1) * c.l.prop_size + c.l.p_value).to_i32()), v)
+        let to = c.value_at(d, e.count - 1)
+        c.store_heap(to, v)
         return c.assigned(1, dropped)
     }
     if o == NONE { return c.unknown() }
     let shape = vm.shape_of(o)
     if shape <= DICT_SHAPE || !vm.plain_key(o, a) { return c.step() }
     let idx = vm.find_prop(o, key)
-    if (idx == NONE || vm.objs[o.to_u64()].props[idx.to_u64()].flags & F_ACCESSOR != 0) && vm.jit_then_pop(c) { return vm.jit_setter(mut c, i, o, shape, a) }
+    if (idx == NONE || vm.prop_flags(o.to_u64(), idx.to_u64()) & F_ACCESSOR != 0) && vm.jit_then_pop(c) { return vm.jit_setter(mut c, i, o, shape, a) }
     if idx == NONE { return vm.jit_set_any(mut c, a) }
-    if vm.objs[o.to_u64()].props[idx.to_u64()].flags & F_STORE != F_WRITABLE { return c.step() }
+    if vm.prop_flags(o.to_u64(), idx.to_u64()) & F_STORE != F_WRITABLE { return c.step() }
     let dropped = vm.jit_then_pop(c)
     c.settle()
     if !c.need(i, TY_OBJ) { return c.step() }
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
-    let p = c.take()
-    c.a.load64(p, mem(d, c.l.o_props.to_i32()))
-    c.store_slot(mem(p, (idx * c.l.prop_size + c.l.p_value).to_i32()), v)
+    let to = c.value_at(d, idx)
+    c.store_heap(to, v)
     c.assigned(1, dropped)
+}
+
+/// Changes `p` from what an accessor holds, the number of its getter or of a Kind.Accessor, to that of its getter; to `out` if it has none.
+/// A property may get a setter without another shape.
+priv fn Jc.getter_of(mut c: Jc, p: u8, out: u32) {
+    let l = c.l
+    let alone = c.a.label()
+    c.a.imul_i(RAX, p, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RAX, 0, l.o_kind.to_i32()), l.k_accessor.to_u8())
+    c.a.jcc(CC_NE, alone)
+    c.a.load64(RAX, mem_x(R13, RAX, 0, l.o_elems.to_i32()))
+    c.a.cmp8_mi(mem(RAX, 0), l.obj.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.load32(p, mem(RAX, 8))
+    c.a.bind(alone)
+}
+
+/// Changes `p` from the number of a Kind.Accessor to that of its setter; to `out` if it is no such object or has none.
+priv fn Jc.setter_of(mut c: Jc, p: u8, out: u32) {
+    let l = c.l
+    c.a.imul_i(p, p, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, p, 0, l.o_kind.to_i32()), l.k_accessor.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.load64(p, mem_x(R13, p, 0, l.o_elems.to_i32()))
+    c.a.cmp8_mi(mem(p, 16), l.obj.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.load32(p, mem(p, 24))
 }
 
 /// `o.a = v;` where that calls a setter. Its result takes the place of the value, which the next instruction drops.
@@ -1547,7 +1602,7 @@ priv fn Vm.jit_setter(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32, a: u32)
     if idx == IC_ABSENT || idx & IC_ACCESSOR == 0 { return vm.jit_set_any(mut c, a) }
     let at = idx & ~IC_ACCESSOR
     let holder = if h == NONE { o } else { h }
-    let f = vm.objs[holder.to_u64()].props[at.to_u64()].setter
+    let f = vm.prop_setter(holder.to_u64(), at.to_u64())
     if f == NONE || !(vm.objs[f.to_u64()].kind is .Closure { .. }) || !c.need(i, TY_OBJ) { return c.step() }
     let l = c.l
     let d = c.object_at(i)
@@ -1561,14 +1616,11 @@ priv fn Vm.jit_setter(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32, a: u32)
     } else {
         let p = c.take()
         let out = c.side(JR_SHAPE)
-        if h == NONE { c.a.load64(p, mem(d, l.o_props.to_i32())) } else {
-            c.a.imm(p, holder.to_i64())
-            c.a.imul_i(p, p, l.obj_size.to_i32())
-            c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
-        }
-        c.a.load32(p, mem(p, (at * l.prop_size + l.p_setter).to_i32()))
-        c.a.cmp32_i(p, -1)
-        c.a.jcc(CC_E, out)
+        let from = if h == NONE { c.value_in(d, at, p) } else { vm.jit_value_of(mut c, holder, at, p) }
+        c.a.cmp8_mi(from, l.obj.to_u8())
+        c.a.jcc(CC_NE, out)
+        c.a.load32(p, from.plus(8))
+        c.setter_of(p, out)
         fun = vm.jit_may_enter(mut c, f, p)
         if fun == NONE && c.at.base != 0 { return c.step() }
         c.push_reg(TY_OBJ, p)
@@ -1771,7 +1823,7 @@ priv fn Vm.jit_set_elem(mut vm: Vm, mut c: Jc) -> u32 {
             if c.at.base == 0 { let w = c.ways.len() - 1; c.ways[w].how = WAY_KEY }
             c.a.cmp8_mi(mem(d, 0), c.tag(TY_EMPTY))
             c.a.jcc(CC_E, slow)
-            c.store_slot(mem(d, 0), v)
+            c.store_heap(mem(d, 0), v)
             c.assigned(2, dropped)
         },
         .TypedArray { .. } => {
@@ -1902,30 +1954,24 @@ priv fn Vm.jit_get_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: b
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_symbol_getter(mut c, i, k, o, h, idx & ~IC_ACCESSOR, keep) }
         holder = h
         place = idx
-        if idx != IC_ABSENT { sample = vm.objs[(if h == NONE { o } else { h }).to_u64()].props[idx.to_u64()].value }
+        if idx != IC_ABSENT { sample = vm.prop_value((if h == NONE { o } else { h }).to_u64(), idx.to_u64()) }
     }
     if !c.need(i, TY_OBJ) { return c.step() }
-    let l = c.l
     c.need_symbol(k, s)
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
     if holder != NONE || place == IC_ABSENT { c.need_epoch() }
     if place == IC_ABSENT { c.pops(gone); c.push_k(.Undef); return c.pc + 1 }
-    let p = c.take()
-    if holder == NONE { c.a.load64(p, mem(d, l.o_props.to_i32())) } else {
-        c.a.imm(p, holder.to_i64())
-        c.a.imul_i(p, p, l.obj_size.to_i32())
-        c.a.load64(p, mem_x(R13, p, 0, l.o_props.to_i32()))
-    }
+    let from = if holder == NONE { c.value_at(d, place) } else { let p = c.take(); vm.jit_value_of(mut c, holder, place, p) }
     c.pops(gone)
-    c.push_mem(TY_SOME, p, (place * l.prop_size + l.p_value).to_i32(), sample)
+    c.push_mem(TY_SOME, from.base, from.disp, sample)
     c.pc + 1
 }
 
 /// The same where that is property `at` of `holder`, a prototype of `o`, with a getter.
 priv fn Vm.jit_symbol_getter(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, holder: u32, at: u32, keep: bool) -> u32 {
     if holder == NONE { return c.step() }
-    let f = vm.objs[holder.to_u64()].props[at.to_u64()].value
+    let f = vm.prop_getter(holder.to_u64(), at.to_u64())
     let .Obj(g) = f else { return c.step() }
     if !(vm.objs[g.to_u64()].kind is .Closure { .. }) || !vm.jit_pin(holder, at) || !c.need(i, TY_OBJ) { return c.step() }
     let s = c.symbol(k)
@@ -1967,16 +2013,15 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 {
         if shape <= DICT_SHAPE { return vm.jit_set_key(mut c) }
         if !(vm.locate_key(o, .Sym(s)) is .Some((h, idx)) && h == NONE && idx & IC_ACCESSOR == 0) { return c.step() }
         place = vm.find_prop(o, .Sym(s))
-        if place == NONE || vm.objs[o.to_u64()].props[place.to_u64()].flags & F_STORE != F_WRITABLE { return c.step() }
+        if place == NONE || vm.prop_flags(o.to_u64(), place.to_u64()) & F_STORE != F_WRITABLE { return c.step() }
     }
     if !c.need(i, TY_OBJ) { return c.step() }
     c.need_symbol(k, s)
     c.settle()
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
-    let p = c.take()
-    c.a.load64(p, mem(d, c.l.o_props.to_i32()))
-    c.store_slot(mem(p, (place * c.l.prop_size + c.l.p_value).to_i32()), k + 1)
+    let to = c.value_at(d, place)
+    c.store_heap(to, k + 1)
     c.assigned(2, dropped)
 }
 
@@ -1994,11 +2039,11 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     loop {
         let at = vm.find_prop(cur, .Sym(SYM_HAS_INSTANCE))
         if at != NONE {
-            let p = vm.objs[cur.to_u64()].props[at.to_u64()]
+            let p = vm.prop_at(cur.to_u64(), at.to_u64())
             if cur == f || p.flags & (F_ACCESSOR | F_WRITABLE) != 0 || vm.builtin_id(p.value) != N_FUNCTION + 6 { return c.step() }
             break
         }
-        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return c.step() }
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return c.step() }
         if !(vm.objs[next.to_u64()].kind is .Closure { .. } | .Native { .. } | .Ordinary) { return c.step() }
         vm.objs[next.to_u64()].watched = true
         cur = next
@@ -2006,7 +2051,7 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     let shape = vm.shape_of(f)
     let at = vm.find_prop(f, .Atom(A_PROTOTYPE))
     if shape <= DICT_SHAPE || at == NONE { return c.step() }
-    let q = vm.objs[f.to_u64()].props[at.to_u64()]
+    let q = vm.prop_at(f.to_u64(), at.to_u64())
     if q.flags & F_ACCESSOR != 0 || !(q.value is .Obj(_)) { return c.step() }
     // values of more than one type, which are looked at each time
     let mixed = t == TY_OBJ && c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
@@ -2020,11 +2065,10 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     let other = c.side(JR_SHAPE)
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), kind.to_u8())
     c.a.jcc(CC_NE, other)
-    let from = (at * l.prop_size + l.p_value).to_i32()
     if t != TY_OBJ {
         let out = c.side(JR_SHAPE)
-        c.a.load64(RAX, mem(d, l.o_props.to_i32()))
-        c.a.cmp8_mi(mem(RAX, from), l.obj.to_u8())
+        let from = c.value_in(d, at, RAX)
+        c.a.cmp8_mi(from, l.obj.to_u8())
         c.a.jcc(CC_NE, out)
         c.pops(2)
         c.push_k(.Bool(false))
@@ -2041,18 +2085,18 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
         if c.slots[i].at == AT_BOX { c.a.fhigh(0, c.slots[i].reg); c.a.fbits(RAX, 0); c.a.mov32(RAX, RAX) } else { let m = c.place(i); c.a.load32(RAX, m.plus(8)) }
     }
     let done = c.a.label()
-    c.a.load64(RCX, mem(d, l.o_props.to_i32()))
-    c.a.cmp8_mi(mem(RCX, from), l.obj.to_u8())
+    let from = c.value_in(d, at, RCX)
+    c.a.cmp8_mi(from, l.obj.to_u8())
     c.a.jcc(CC_NE, slow)
-    c.a.load32(RCX, mem(RCX, from + 8))
+    c.a.load32(RCX, from.plus(8))
     c.a.imul_i(RDX, r, l.obj_size.to_i32())
     c.a.imm(e, 1)
     c.a.bind(next)
     c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
     c.a.jcc(CC_E, slow)
-    c.a.cmp8_mi(mem_x(R13, RDX, 0, l.o_proto.to_i32()), l.obj.to_u8())
-    c.a.jcc(CC_NE, no)
-    c.a.load32(RDX, mem_x(R13, RDX, 0, l.o_proto.to_i32() + 8))
+    c.a.load32(RDX, mem_x(R13, RDX, 0, l.o_proto.to_i32()))
+    c.a.cmp32_i(RDX, RAW_PROTO.cast_signed())
+    c.a.jcc(CC_AE, no)
     c.a.cmp32(RDX, RCX)
     c.a.jcc(CC_E, done)
     c.a.imul_i(RDX, RDX, l.obj_size.to_i32())
@@ -2082,9 +2126,12 @@ priv fn Vm.jit_super_base(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.add(d, R13)
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
     c.a.jcc(CC_E, slow)
-    c.push_mem(TY_SOME, d, l.o_proto.to_i32(), vm.objs[h.to_u64()].proto)
+    c.a.load32(d, mem(d, l.o_proto.to_i32()))
+    c.a.cmp32_i(d, RAW_PROTO.cast_signed())
+    c.a.jcc(CC_AE, slow)
+    c.push_reg(TY_OBJ, d)
     let t = c.top()
-    c.box_up(t)
+    c.slots[t].hint = vm.proto_at(h.to_u64())
     c.pc + 1
 }
 
@@ -2146,7 +2193,7 @@ priv fn Vm.jit_private(mut vm: Vm, mut c: Jc, sets: bool) -> u32 {
     let shape = vm.shape_of(o)
     let at = vm.find_prop(o, .Sym(s))
     if shape <= DICT_SHAPE || at == NONE { return c.step() }
-    let q = vm.objs[o.to_u64()].props[at.to_u64()]
+    let q = vm.prop_at(o.to_u64(), at.to_u64())
     if q.flags & F_ACCESSOR != 0 || (sets && q.flags & F_WRITABLE == 0) { return c.step() }
     if sets { c.settle() }
     if !c.need(i, TY_OBJ) { return c.step() }
@@ -2161,16 +2208,14 @@ priv fn Vm.jit_private(mut vm: Vm, mut c: Jc, sets: bool) -> u32 {
     c.a.jcc(CC_NE, out)
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
-    let p = c.take()
-    c.a.load64(p, mem(d, c.l.o_props.to_i32()))
-    let from = (at * c.l.prop_size + c.l.p_value).to_i32()
+    let from = c.value_at(d, at)
     if sets {
         let dropped = vm.jit_then_pop(c)
-        c.store_slot(mem(p, from), c.top())
+        c.store_heap(from, c.top())
         return c.assigned(2, dropped)
     }
     c.pops(2)
-    c.push_mem(TY_SOME, p, from, q.value)
+    c.push_mem(TY_SOME, from.base, from.disp, q.value)
     c.pc + 1
 }
 

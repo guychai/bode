@@ -1,10 +1,12 @@
 /// Shapes and inline caches.
 ///
-/// A shape number stands for a prototype, a class of exotic behaviour and a list of (key, flags):
-/// two objects with the same shape have the same named properties at the same places in `props`.
-/// `Obj.shape` is NO_SHAPE until an inline cache asks for it, and NO_SHAPE again after a change
-/// other than an added property. Objects used as dictionaries (many keys, or deleted ones) get
-/// DICT_SHAPE and are not cached.
+/// A shape number stands for a prototype, a class of exotic behaviour and a list of (key, flags): two objects with the same shape have the same
+/// named properties at the same places. What it stands for is in `Shapes.info` and the tables of keys there. An object with a property always
+/// has a shape; one without any may have NO_SHAPE until an inline cache asks.
+///
+/// Some objects have a shape of their own, with a table that nothing else uses, which is changed in place: those with many properties or
+/// deleted ones (dictionaries, which are not cached), and prototypes whose properties change or are relied on by machine code. Such a shape gets
+/// another number at a change, if somebody may have noted the one it had.
 ///
 /// An instruction that reads or writes a named property remembers in `vm.ics` the shape it saw last
 /// and where the property was. A property found on a prototype, or on none, also depends on the
@@ -12,22 +14,32 @@
 /// prototype of a watched object advances `vm.epoch`, which outdates all such entries. So does a
 /// collection that frees one, because object ids are used again.
 ///
-/// Whoever changes `props`, `proto` or `extensible` must go through `push_prop`, `remove_prop`,
-/// `put`, `change_proto` or call `reshaped`. Storing into `props[i].value` is free where `flags & F_STORE == F_WRITABLE`.
+/// Whoever changes properties, `proto` or `extensible` must go through `push_prop`, `remove_prop`,
+/// `put`, `set_flags` or `change_proto`. Storing the value of a property (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
+///
+/// An object whose `elems` are not the values of properties (`keeps_list`) is a dictionary once it has more than NEAR of them. So whoever has a
+/// shape that is no dictionary's, and the place of a property, knows where its value is.
 ///
 /// A key may be collected while shapes with it remain (tidy.blood). An object with such a shape has the key, so there is none; if
 /// the number then becomes another key, the shape stands for the same places with that one.
 namespace bode
 
 pub const NO_SHAPE: u32 = 0
+/// In the number of a dictionary's shape. (`PRIM_SHAPE` has it, too, but no object has such a number.)
+pub const DICT_BIT: u32 = 0x40000000
+/// What `shape_of` says of a dictionary, and what comes after a shape that no property can be added to: no object has it.
 pub const DICT_SHAPE: u32 = 1
+/// An object of which more properties than this come after one that changes gets a shape of its own.
+const REPLAY_MOST: u64 = 16
 /// Shapes of primitive values as receivers: this plus 8 * realm plus a type number.
 pub const PRIM_SHAPE: u32 = 0xFFFF0000
 /// No further shapes are made for objects with more properties than this.
 pub const SHAPE_PROPS: u64 = 128
 const MAX_SHAPES: u32 = 400000
+/// An object with no more properties than this may lose one from the middle and keep to shared shapes: with more there would be too many orders.
+const PROPS_FEW: u64 = 6
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, bind.Pack)
 pub struct ShapeStep { from: u32, key: PropKey, flags: u8 }
 
 @derive(Copy)
@@ -38,32 +50,142 @@ const RECENT_ROOTS: u64 = 256
 @derive(Copy)
 priv struct StepEntry { step: ShapeStep, to: u32 }
 
-@derive(Copy)
-priv struct MadeShape { shape: u32, from: u32 }
-
+/// What an object of shape `from` became with prototype `proto` (as `Obj.proto` has it).
 @derive(Copy)
 priv struct ProtoMove { from: u32, proto: u32, to: u32 }
 
+const RECENT_MOVES: u64 = 256
+const NO_MOVE: ProtoMove = ProtoMove { from: NO_SHAPE, proto: 0, to: NO_SHAPE }
 const RECENT_STEPS: u64 = 1024
 const RECENT_UNDONE: u64 = 256
-const RECENT_MADE: u64 = 256
-const RECENT_MOVES: u64 = 256
+
+/// Keys of properties with their flags, in the order of their places. The shapes along one line of added properties share a table: each knows
+/// how many of the entries are its own, and what is written stays as it is.
+@repr(C)
+@derive(bind.Pack)
+pub struct KeyTable {
+    keys: Vec<PropKey>
+    flags: Vec<u8>
+    /// Hash table of the places (NONE: vacant), once there are more than PROPS_LINEAR.
+    index: Vec<u32>
+    /// There may be symbols among the keys.
+    symbols: bool = false
+}
+
+priv fn no_keys() -> KeyTable { KeyTable { keys: [], flags: [], index: [] } }
+
+@overflow(wrap)
+@inline
+priv fn key_hash(k: PropKey) -> u64 {
+    let x: u64 = match k { .Atom(a) => a.to_u64(), .Sym(s) => s.to_u64() + 0x40000000, .Idx(i) => i.to_u64() + 0x9E3779B9 }
+    let h = x * 0x9E3779B97F4A7C15
+    h ^ (h >> 32)
+}
+
+/// The place of `key` among the first `n` entries, or NONE.
+priv fn KeyTable.find(t: KeyTable, key: PropKey, n: u64) -> u32 {
+    if n > PROPS_LINEAR { return t.find_indexed(key, n) }
+    match key {
+        .Atom(a) => { for i in 0..n { if t.keys[i] is .Atom(b) { if a == b { return i.to_u32() } } } },
+        .Sym(a) => { for i in 0..n { if t.keys[i] is .Sym(b) { if a == b { return i.to_u32() } } } },
+        .Idx(a) => { for i in 0..n { if t.keys[i] is .Idx(b) { if a == b { return i.to_u32() } } } },
+    }
+    NONE
+}
+
+priv fn KeyTable.find_indexed(t: KeyTable, key: PropKey, n: u64) -> u32 {
+    let mask = t.index.len() - 1
+    let i = key_hash(key) & mask
+    loop {
+        let at = t.index[i]
+        if at == NONE { return NONE }
+        if t.keys[at.to_u64()] == key { return if at.to_u64() < n { at } else { NONE } }
+        i = (i + 1) & mask
+    }
+}
+
+priv fn KeyTable.add(mut t: KeyTable, key: PropKey, flags: u8) {
+    t.keys.push(key)
+    t.flags.push(flags)
+    if key is .Sym(_) { t.symbols = true }
+    let n = t.keys.len()
+    if n <= PROPS_LINEAR { return }
+    if n * 2 > t.index.len() { t.build_index(); return }
+    let mask = t.index.len() - 1
+    let i = key_hash(key) & mask
+    while t.index[i] != NONE { i = (i + 1) & mask }
+    t.index[i] = (n - 1).to_u32()
+}
+
+priv fn KeyTable.remove(mut t: KeyTable, i: u64) {
+    let _ = try t.keys.remove(i)
+    let _ = try t.flags.remove(i)
+    t.build_index()
+}
+
+/// Makes the hash table, with room for as many again.
+priv fn KeyTable.build_index(mut t: KeyTable) {
+    let n = t.keys.len()
+    if n <= PROPS_LINEAR { t.index = []; return }
+    let cap: u64 = 32
+    while cap < n * 4 { cap = cap * 2 }
+    let index: Vec<u32> = Vec.filled(cap, NONE)
+    for j in 0..n {
+        let i = key_hash(t.keys[j]) & (cap - 1)
+        while index[i] != NONE { i = (i + 1) & (cap - 1) }
+        index[i] = j.to_u32()
+    }
+    t.index = move index
+}
+
+/// What a shape stands for.
+@repr(C)
+@derive(Copy, bind.Pack)
+pub struct ShapeInfo {
+    /// Its table in `Shapes.tables`, NONE without properties.
+    table: u32
+    /// So many entries of the table are its own.
+    count: u32
+    /// The shape before its last property, or itself without any.
+    from: u32
+    /// Of one object only, which changes its table in place.
+    own: bool = false
+    /// Of a shape of its own: somebody may have noted the number.
+    asked: bool = false
+    /// Of objects that `keeps_list` is true of. (Not told of a shape of its own.)
+    lists: bool = false
+}
+
+/// Entries in all tables together that are thought of as too many: they are what branching shapes with many properties cost.
+const MAX_TABLED: u64 = 4000000
 
 pub struct Shapes {
+    /// By shape. The first two are no shapes.
+    info: Vec<ShapeInfo> = Vec.filled(2, ShapeInfo { table: NONE, count: 0, from: NO_SHAPE })
+    tables: Vec<KeyTable> = []
+    /// Entries in all tables.
+    tabled: u64 = 0
+    /// Numbers and tables that `trim_shapes` found unused.
+    free: Vec<u32> = []
+    free_tables: Vec<u32> = []
+    /// Dictionaries made since the last look for dead ones.
+    dicts: u64 = 0
+    /// So many shapes, or entries, are when the next look for unused ones is due.
+    trim_at: u64 = 200000
+    trim_tabled: u64 = MAX_TABLED
     /// The next shape after adding a property.
     steps: Map<ShapeStep, u32> = Map.new()
     /// Shapes without properties by prototype and behaviour.
     roots: Map<u64, u32> = Map.new()
     last: u32 = DICT_SHAPE
+    /// By shape: the running collection has marked its names, or need not.
+    seen: Vec<bool> = []
     /// How often the numbers began anew.
     turn: u64 = 0
-    /// Names taken away lately from the end of an object's properties, by their low bits: `Vm.undo_shape`.
+    /// Names of properties taken away lately, by their low bits: `Vm.goes_often`.
     undone: Vec<u32> = Vec.filled(RECENT_UNDONE, NONE)
-    /// Shapes that properties led to lately and the ones before them, by the low bits of the later one.
-    before: Vec<MadeShape> = Vec.filled(RECENT_MADE, MadeShape { shape: 0, from: 0 })
-    /// Shapes that objects got lately with another prototype, by a mix of the prototype and the shape before; NO_SHAPE in `to` where that
-    /// was seen once only: `Vm.change_proto`.
-    moves: Vec<ProtoMove> = Vec.filled(RECENT_MOVES, ProtoMove { from: 0, proto: 0, to: 0 })
+    /// Shapes that objects got lately with another prototype, by a mix of that and the shape before: `Vm.change_proto`.
+    moves: Vec<ProtoMove> = Vec.filled(RECENT_MOVES, NO_MOVE)
     /// Steps taken lately, by a mix of their parts.
     recent_steps: Vec<StepEntry> = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
     /// Roots looked up lately, by the low bits of the prototype.
@@ -87,21 +209,22 @@ pub struct Ic { shape: u32, holder: u32, idx: u32, epoch: u32 }
 /// Matches no object.
 pub const EMPTY_IC: Ic = Ic { shape: NONE, holder: NONE, idx: IC_ABSENT, epoch: 0 }
 
-/// Whether and how named properties of a kind are special: NONE for objects that are never cached.
+/// Whether and how named properties of a kind are special, or how their values are kept: NONE for objects that are never cached.
 priv fn kind_class(k: Kind) -> u32 {
     match k {
+        .Ordinary => 0,
         .Array { .. } => 1,
         .TypedArray { .. } => 2,
         .Primitive(v) => if v is .Str(_) { 3 } else { 0 },
         .Proxy { .. } | .CtxGlobal { .. } | .ModuleNs { .. } | .Free => NONE,
-        _ => 0,
+        _ => if keeps_list(k) { 4 } else { 0 },
     }
 }
 
 /// True when `props` alone decides about key `a` on an object of this kind.
 pub fn Vm.plain_key(vm: Vm, o: u32, a: u32) -> bool {
     match kind_class(vm.objs[o.to_u64()].kind) {
-        0 => true,
+        0 | 4 => true,
         1 | 3 => a != A_LENGTH,
         2 => vm.ta_key_index(.Atom(a)) == TA_NOT_NUMERIC,
         _ => false,
@@ -109,9 +232,193 @@ pub fn Vm.plain_key(vm: Vm, o: u32, a: u32) -> bool {
 }
 
 priv fn Vm.new_shape(mut vm: Vm) -> u32 {
-    if vm.shapes.last >= MAX_SHAPES { return DICT_SHAPE }
+    if vm.shapes.last >= MAX_SHAPES && vm.shapes.free.len() == 0 { return DICT_SHAPE }
+    vm.shape_number(false)
+}
+
+/// Where shape `s` is in `Shapes.info`.
+@inline
+priv fn place(s: u32) -> u64 { (s & ~DICT_BIT).to_u64() }
+
+/// A number that stands for nothing yet; `dict` for that of a dictionary.
+priv fn Vm.shape_number(mut vm: Vm, dict: bool) -> u32 {
+    if dict { vm.shapes.dicts += 1; return vm.shape_number(false) | DICT_BIT }
+    if vm.shapes.free.try_pop() is .Some(s) { vm.shapes.info[place(s)] = ShapeInfo { table: NONE, count: 0, from: s }; return s }
     vm.shapes.last += 1
-    vm.shapes.last
+    let s = vm.shapes.last
+    vm.shapes.info.push(ShapeInfo { table: NONE, count: 0, from: s })
+    s
+}
+
+priv fn Vm.new_table(mut vm: Vm, move table: KeyTable) -> u32 {
+    vm.shapes.tabled += table.keys.len()
+    if vm.shapes.free_tables.try_pop() is .Some(t) { vm.shapes.tables[t.to_u64()] = table; return t }
+    vm.shapes.tables.push(table)
+    (vm.shapes.tables.len() - 1).to_u32()
+}
+
+/// A copy of the entries of shape `s`.
+priv fn Vm.table_of(vm: Vm, s: u32) -> KeyTable {
+    let f = vm.shapes.info[place(s)]
+    if f.table == NONE { return no_keys() }
+    let n = f.count.to_u64()
+    let t = KeyTable { keys: vm.shapes.tables[f.table.to_u64()].keys[0..n].to_vec(), flags: vm.shapes.tables[f.table.to_u64()].flags[0..n].to_vec(), index: [], symbols: vm.shapes.tables[f.table.to_u64()].symbols }
+    t.build_index()
+    t
+}
+
+/// Tells shape `s`, just made, that it is `from` with one more property.
+priv fn Vm.tell_shape(mut vm: Vm, s: u32, from: u32, key: PropKey, flags: u8) {
+    let f = vm.shapes.info[place(from)]
+    let n = f.count.to_u64()
+    let t = f.table
+    if t == NONE || vm.shapes.tables[t.to_u64()].keys.len() != n {
+        // another shape went on from there already, or none did yet
+        let table = vm.table_of(from)
+        t = vm.new_table(move table)
+    }
+    vm.shapes.tables[t.to_u64()].add(key, flags)
+    vm.shapes.tabled += 1
+    vm.shapes.info[place(s)] = ShapeInfo { table: t, count: f.count + 1, from, lists: f.lists }
+}
+
+/// The key and flags of property `i` of objects with shape `s`.
+@inline
+pub fn Vm.shape_key(vm: Vm, s: u32, i: u64) -> PropKey { vm.shapes.tables[vm.shapes.info[place(s)].table.to_u64()].keys[i] }
+@inline
+pub fn Vm.shape_flags(vm: Vm, s: u32, i: u64) -> u8 { vm.shapes.tables[vm.shapes.info[place(s)].table.to_u64()].flags[i] }
+@inline
+pub fn Vm.shape_entry(vm: Vm, s: u32, i: u64) -> (PropKey, u8) { let t = vm.shapes.info[place(s)].table.to_u64(); (vm.shapes.tables[t].keys[i], vm.shapes.tables[t].flags[i]) }
+
+/// Place of the property `key` of `o` itself, or NONE.
+pub fn Vm.find_prop(vm: Vm, o: u32, key: PropKey) -> u32 {
+    let f = vm.shapes.info[place(vm.objs[o.to_u64()].shape)]
+    if f.count == 0 { NONE } else { vm.shapes.tables[f.table.to_u64()].find(key, f.count.to_u64()) }
+}
+
+/// Where the table of keys of an object with a shape of its own is, for machine code; it stays there as long as the object lives. NONE for others.
+pub fn Vm.own_table(vm: Vm, o: u64) -> u32 { let f = vm.shapes.info[place(vm.objs[o].shape)]; if f.own { f.table } else { NONE } }
+
+/// The shape that objects of shared shape `s` had with only `n` properties.
+pub fn Vm.shape_before(vm: Vm, s: u32, n: u64) -> u32 {
+    let s = s
+    while vm.shapes.info[place(s)].count.to_u64() > n { s = vm.shapes.info[place(s)].from }
+    s
+}
+
+/// Whether the shape of `o` tells of as many properties as the object has, and these are where they should be.
+pub fn Vm.shape_agrees(vm: Vm, o: u64) -> bool {
+    let s = vm.objs[o].shape
+    let n = vm.prop_count(o)
+    if s == NO_SHAPE { return n == 0 || vm.objs[o].kind is .Values | .Env { .. } }
+    if s == DICT_SHAPE || place(s) >= vm.shapes.info.len() || vm.shapes.info[place(s)].count.to_u64() != n { return false }
+    if n > NEAR && keeps_list(vm.objs[o].kind) { vm.is_dict(o) && vm.objs[o].vals[NEAR - 1] is .Obj(q) && vm.objs[q.to_u64()].kind is .Values && vm.prop_count(q.to_u64()) == n - NEAR + 1 }
+    else { keeps_list(vm.objs[o].kind) || vm.objs[o].elems.len() == (if n > NEAR { n - NEAR } else { 0 }) }
+}
+
+/// Whether `o` is a dictionary, which nobody caches.
+@inline
+pub fn Vm.is_dict(vm: Vm, o: u64) -> bool { vm.objs[o].shape & DICT_BIT != 0 }
+
+/// Whether shape `s` is that of all objects with such properties, and may be given to another.
+@inline
+pub fn Vm.is_shared(vm: Vm, s: u32) -> bool { s > DICT_SHAPE && !vm.shapes.info[place(s)].own }
+
+/// Gives `o` a shape of its own with the properties of the one it has; as a dictionary if `dict`.
+pub fn Vm.own_shape(mut vm: Vm, o: u32, dict: bool) {
+    let was = vm.objs[o.to_u64()].shape
+    let f = vm.shapes.info[place(was)]
+    if f.own && (was & DICT_BIT != 0 || !dict) { return }
+    let t = f.table
+    if !f.own { let table = vm.table_of(was); t = vm.new_table(move table) }
+    let s = vm.shape_number(dict)
+    vm.shapes.info[place(s)] = ShapeInfo { table: t, count: f.count, from: s, own: true }
+    if f.own { vm.shapes.info[place(was)].table = NONE; vm.shapes.info[place(was)].count = 0 }
+    vm.objs[o.to_u64()].shape = s
+}
+
+/// Gives an object with a shape of its own another number if somebody may know this one: something about it is about to change.
+priv fn Vm.renumber(mut vm: Vm, o: u32) {
+    let was = vm.objs[o.to_u64()].shape
+    let f = vm.shapes.info[place(was)]
+    if !f.asked { return }
+    let s = vm.shape_number(false)
+    vm.shapes.info[place(s)] = ShapeInfo { table: f.table, count: f.count, from: s, own: true }
+    vm.shapes.info[place(was)].table = NONE
+    vm.shapes.info[place(was)].count = 0
+    vm.objs[o.to_u64()].shape = s
+}
+
+/// Tells the shape of `o` that a property was added.
+pub fn Vm.shape_adds(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
+    let oi = o.to_u64()
+    if vm.objs[oi].shape == NO_SHAPE { vm.begin_shape(o) }
+    let s = vm.objs[oi].shape
+    let f = vm.shapes.info[place(s)]
+    if f.count.to_u64() >= NEAR && keeps_list(vm.objs[oi].kind) { vm.own_shape(o, true) }
+    else if !f.own {
+        let next = if f.count.to_u64() >= SHAPE_PROPS { DICT_SHAPE } else { vm.next_shape(s, key, flags) }
+        if next > DICT_SHAPE { vm.objs[oi].shape = next; return }
+        vm.own_shape(o, true)
+    }
+    vm.renumber(o)
+    let at = place(vm.objs[oi].shape)
+    let t = vm.shapes.info[at].table
+    if t == NONE { t = vm.new_table(no_keys()); vm.shapes.info[at].table = t }
+    vm.shapes.tables[t.to_u64()].add(key, flags)
+    vm.shapes.tabled += 1
+    vm.shapes.info[at].count += 1
+}
+
+/// The first shape of `o`, which has no properties.
+priv fn Vm.begin_shape(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let s = vm.root_shape(vm.proto_at(oi), kind_class(vm.objs[oi].kind))
+    if s > DICT_SHAPE { vm.objs[oi].shape = s; return }
+    s = vm.shape_number(true)
+    vm.shapes.info[place(s)] = ShapeInfo { table: NONE, count: 0, from: s, own: true }
+    vm.objs[oi].shape = s
+}
+
+/// Tells the shape of `o` that property `i` has other flags now.
+pub fn Vm.shape_flags_change(mut vm: Vm, o: u32, i: u64, flags: u8) {
+    let oi = o.to_u64()
+    let s = vm.objs[oi].shape
+    let f = vm.shapes.info[place(s)]
+    let n = f.count.to_u64()
+    if !f.own && !vm.objs[oi].watched && n - i <= REPLAY_MOST {
+        // the shape before the property, and the way from there
+        let to = s
+        for _ in i..n { to = vm.shapes.info[place(to)].from }
+        for k in i..n { to = vm.next_shape(to, vm.shape_key(s, k), if k == i { flags } else { vm.shape_flags(s, k) }) }
+        if to > DICT_SHAPE { vm.objs[oi].shape = to; return }
+    }
+    vm.own_shape(o, false)
+    vm.renumber(o)
+    let t = vm.shapes.info[place(vm.objs[oi].shape)].table.to_u64()
+    vm.shapes.tables[t].flags[i] = flags
+}
+
+/// Tells the shape of `o`, which is a dictionary from now on, that property `i` is gone.
+pub fn Vm.shape_removes(mut vm: Vm, o: u32, i: u64) {
+    vm.own_shape(o, true)
+    let at = place(vm.objs[o.to_u64()].shape)
+    let t = vm.shapes.info[at].table.to_u64()
+    vm.shapes.tables[t].remove(i)
+    vm.shapes.tabled -= 1
+    vm.shapes.info[at].count -= 1
+}
+
+/// Works out the shape of `o` anew: it got another prototype or kind.
+pub fn Vm.shape_again(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let was = vm.objs[oi].shape
+    if was > DICT_SHAPE && vm.shapes.info[place(was)].own { vm.renumber(o); return }
+    vm.objs[oi].shape = NO_SHAPE
+    let n = vm.prop_count(oi)
+    if n == 0 { return }
+    vm.begin_shape(o)
+    for i in 0..n { let (key, flags) = vm.shape_entry(was, i); vm.shape_adds(o, key, flags) }
 }
 
 /// Shape of an object without properties.
@@ -123,6 +430,7 @@ pub fn Vm.root_shape(mut vm: Vm, proto: Value, class: u32) -> u32 {
     let s = vm.shapes.roots.lookup(key) ?? NO_SHAPE
     if s == NO_SHAPE {
         s = vm.new_shape()
+        if s != DICT_SHAPE { vm.shapes.info[place(s)].lists = class == 1 || class == 4 }
         vm.shapes.roots.insert(key, s)
     }
     vm.shapes.recent[e] = RootEntry { key, shape: s }
@@ -131,6 +439,8 @@ pub fn Vm.root_shape(mut vm: Vm, proto: Value, class: u32) -> u32 {
 
 pub fn Vm.next_shape(mut vm: Vm, from: u32, key: PropKey, flags: u8) -> u32 {
     if from <= DICT_SHAPE { return from }
+    let f = vm.shapes.info[place(from)]
+    if f.own || (f.lists && f.count.to_u64() >= NEAR) { return DICT_SHAPE }
     let step = ShapeStep { from, key, flags }
     let k = match key { .Atom(a) => a, .Sym(s) => s + 77, .Idx(i) => i }
     let e = (from.to_u64() * 37 + k.to_u64()) % RECENT_STEPS
@@ -139,28 +449,27 @@ pub fn Vm.next_shape(mut vm: Vm, from: u32, key: PropKey, flags: u8) -> u32 {
     if s == NO_SHAPE {
         s = vm.new_shape()
         if s == DICT_SHAPE { return s }
+        vm.tell_shape(s, from, key, flags)
         vm.shapes.steps.insert(step, s)
     }
     vm.shapes.recent_steps[e] = StepEntry { step, to: s }
-    vm.shapes.before[s.to_u64() % RECENT_MADE] = MadeShape { shape: s, from }
     s
 }
 
-/// The shape of `o`, worked out if necessary.
+/// The shape of `o` for those who note it: DICT_SHAPE if they should not.
 pub fn Vm.shape_of(mut vm: Vm, o: u32) -> u32 {
     let oi = o.to_u64()
-    if vm.objs[oi].shape != NO_SHAPE { return vm.objs[oi].shape }
-    let n = vm.objs[oi].props.len()
-    let s = if n > SHAPE_PROPS { DICT_SHAPE } else { vm.root_shape(vm.objs[oi].proto, kind_class(vm.objs[oi].kind)) }
-    for i in 0..n {
-        let p = vm.objs[oi].props[i]
-        s = vm.next_shape(s, p.key, p.flags)
-    }
-    vm.objs[oi].shape = s
+    if vm.objs[oi].shape == NO_SHAPE { vm.begin_shape(o) }
+    let s = vm.objs[oi].shape
+    let f = vm.shapes.info[place(s)]
+    if !f.own { return s }
+    if s & DICT_BIT != 0 { return DICT_SHAPE }
+    vm.shapes.info[place(s)].asked = true
     s
 }
 
-/// Whether the property last taken away with a name like `key` was this one. If not, it is noted now.
+/// Whether the property last taken away with a name like `key` was this one. If not, it is noted now. Listeners, for one, come and go with the
+/// same few names, and their objects may keep to shared shapes. With all names, a table of them in a program would make shapes without end.
 pub fn Vm.goes_often(mut vm: Vm, key: PropKey) -> bool {
     let .Atom(a) = key else { return false }
     let e = a.to_u64() % RECENT_UNDONE
@@ -169,40 +478,50 @@ pub fn Vm.goes_often(mut vm: Vm, key: PropKey) -> bool {
     false
 }
 
-/// Takes away the last property of `o`, if the object may keep its shapes: listeners, for one, come and go with the same few names.
-/// Not the first time for each name (`goes_often`), or a table of names in a program would make shapes without end.
+/// Takes away the last property of `o`, whose name `goes_often`. False, with nothing done, if the object has a shape of its own.
 pub fn Vm.undo_shape(mut vm: Vm, o: u32) -> bool {
     let oi = o.to_u64()
-    let s = vm.objs[oi].shape
-    if s == DICT_SHAPE || vm.objs[oi].index.len() > 0 { return false }
-    vm.objs[oi].props.truncate(vm.objs[oi].props.len() - 1)
-    vm.reshaped(o)
-    let made = vm.shapes.before[s.to_u64() % RECENT_MADE]
-    if s != NO_SHAPE && made.shape == s { vm.objs[oi].shape = made.from }
+    let f = vm.shapes.info[place(vm.objs[oi].shape)]
+    if f.own { return false }
+    vm.drop_last_value(oi)
+    vm.objs[oi].shape = f.from
+    vm.was_changed(o)
     true
 }
 
-/// To be called when the properties, flags or prototype of `o` changed other than by `push_prop`.
-pub fn Vm.reshaped(mut vm: Vm, o: u32) {
-    let oi = o.to_u64()
-    if vm.objs[oi].shape != DICT_SHAPE { vm.objs[oi].shape = NO_SHAPE }
-    if vm.objs[oi].watched { vm.epoch = vm.epoch.wrapping_add(1) }
+/// Tells the shape of `o` that property `i`, one of few whose name `goes_often`, is gone: it gets the shape it would have had without it. False if the object is to be a
+/// dictionary.
+pub fn Vm.shape_without(mut vm: Vm, o: u32, i: u64) -> bool {
+    let s = vm.objs[o.to_u64()].shape
+    let f = vm.shapes.info[place(s)]
+    let n = f.count.to_u64()
+    if f.own || n > PROPS_FEW { return false }
+    let to = vm.shape_before(s, i)
+    for k in i + 1..n { let (key, flags) = vm.shape_entry(s, k); to = vm.next_shape(to, key, flags) }
+    if to <= DICT_SHAPE { return false }
+    vm.objs[o.to_u64()].shape = to
+    true
 }
+
+/// To be called when properties, flags or the prototype of `o` changed: caches may have come by it on their way.
+@inline
+pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched { vm.epoch = vm.epoch.wrapping_add(1) } }
 
 pub fn Vm.change_proto(mut vm: Vm, o: u32, p: Value) {
     let oi = o.to_u64()
     let from = vm.objs[oi].shape
-    vm.objs[oi].proto = p
-    // a dictionary stays one; what it inherits is not cached by shape
-    vm.reshaped(o)
-    if from <= DICT_SHAPE { return }
-    // servers give each request and response the prototype of their program: from the second time on the new shape is known at once
-    let proto = p.obj_id()
+    let proto = proto_word(p)
+    vm.store_proto(oi, p)
+    // servers give each request and response the prototype of their program
     let e = (from.to_u64() * 37 + proto.to_u64()) % RECENT_MOVES
     let m = vm.shapes.moves[e]
-    if m.from != from || m.proto != proto { vm.shapes.moves[e] = ProtoMove { from, proto, to: NO_SHAPE }; return }
-    if m.to == NO_SHAPE { m.to = vm.shape_of(o); vm.shapes.moves[e] = m }
-    vm.objs[oi].shape = m.to
+    if from > DICT_SHAPE && m.from == from && m.proto == proto { vm.objs[oi].shape = m.to }
+    else {
+        vm.shape_again(o)
+        let to = vm.objs[oi].shape
+        if vm.is_shared(from) && vm.is_shared(to) { vm.shapes.moves[e] = ProtoMove { from, proto, to } }
+    }
+    vm.was_changed(o)
 }
 
 /// Looks for `a` on `o` and its prototypes for an inline cache, and marks the objects passed.
@@ -216,11 +535,11 @@ pub fn Vm.locate_key(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> {
         if !(match key { .Atom(a) => vm.plain_key(cur, a), .Sym(_) => kind_class(vm.objs[cur.to_u64()].kind) != NONE, _ => false }) { return .None }
         let pi = vm.find_prop(cur, key)
         if pi != NONE {
-            if vm.objs[cur.to_u64()].props[pi.to_u64()].flags & F_NATIVE != 0 { return .None }
-            let at = if vm.objs[cur.to_u64()].props[pi.to_u64()].flags & F_ACCESSOR != 0 { pi | IC_ACCESSOR } else { pi }
+            if vm.prop_flags(cur.to_u64(), pi.to_u64()) & F_NATIVE != 0 { return .None }
+            let at = if vm.prop_flags(cur.to_u64(), pi.to_u64()) & F_ACCESSOR != 0 { pi | IC_ACCESSOR } else { pi }
             return .Some((if cur == o { NONE } else { cur }, at))
         }
-        let .Obj(next) = vm.objs[cur.to_u64()].proto else { return .Some((NONE, IC_ABSENT)) }
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Some((NONE, IC_ABSENT)) }
         vm.objs[next.to_u64()].watched = true
         cur = next
     }
@@ -271,7 +590,7 @@ pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, stric
     if before == DICT_SHAPE || k is .Idx(_) || !vm.plain_key(o, a) { vm.put_value(target, k, v, strict)?; return }
     let pi = vm.find_prop(o, k)
     if pi != NONE {
-        if vm.objs[oi].props[pi.to_u64()].flags & F_STORE == F_WRITABLE {
+        if vm.prop_flags(oi, pi.to_u64()) & F_STORE == F_WRITABLE {
             vm.ics[ic] = Ic { shape: before, holder: NONE, idx: pi, epoch: 0 }
         }
         vm.put_value(target, k, v, strict)?
@@ -280,11 +599,11 @@ pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, stric
     // an added property: nothing on the prototypes may intercept it
     let found = vm.locate(o, a)
     let free = match found {
-        .Some((h, idx)) => idx == IC_ABSENT || (idx & IC_ACCESSOR == 0 && vm.objs[h.to_u64()].props[idx.to_u64()].flags & F_WRITABLE != 0),
+        .Some((h, idx)) => idx == IC_ABSENT || (idx & IC_ACCESSOR == 0 && vm.prop_flags(h.to_u64(), idx.to_u64()) & F_WRITABLE != 0),
         .None => false,
     }
     vm.put_value(target, k, v, strict)?
-    let n = vm.objs[oi].props.len()
+    let n = vm.prop_count(oi)
     let after = vm.objs[oi].shape
     if free && after > DICT_SHAPE && n > 0 && after == vm.next_shape(before, k, F_DEFAULT) {
         vm.ics[ic] = Ic { shape: before, holder: after, idx: (n - 1).to_u32(), epoch: vm.epoch }
@@ -307,17 +626,133 @@ pub fn Vm.cache_global(mut vm: Vm, ic: u64, a: u32) {
 /// Number `shape` for a place where it outlives `trim_shapes`.
 pub fn Vm.lasting_shape(vm: Vm, shape: u32) -> f64 { (vm.shapes.turn * 0x100000000 + shape.to_u64()).to_f64() }
 
-/// Drops all shapes when there are very many, most of them of objects long gone.
-pub fn Vm.trim_shapes(mut vm: Vm) {
-    if vm.shapes.last < MAX_SHAPES / 2 { return }
-    // (whoever keeps a number for long keeps that of the turn with it, see `lasting_shape`)
-    vm.shapes = Shapes { turn: vm.shapes.turn + 1 }
-    vm.forget_key_lists()
-    for i in 0..vm.objs.len() {
-        vm.objs[i].shape = NO_SHAPE
-        // (a loop over names keeps the shape of its object first)
-        if vm.objs[i].kind is .ForInIter && vm.objs[i].elems.len() > 0 { vm.objs[i].elems[0] = .Num(-1.0) }
+/// Marks the names of the properties that shape `s` tells of, once in each collection.
+@inline
+pub fn Vm.mark_shape(mut vm: Vm, s: u32) { if !vm.shapes.seen[place(s)] { vm.mark_keys(s) } }
+
+/// The same, when that was not done before.
+@inline(never)
+pub fn Vm.mark_keys(mut vm: Vm, s: u32) {
+    vm.shapes.seen[place(s)] = true
+    let f = vm.shapes.info[place(s)]
+    if f.count == 0 { return }
+    let t = f.table.to_u64()
+    for i in 0..f.count.to_u64() {
+        match vm.shapes.tables[t].keys[i] { .Atom(a) => { vm.strs[a.to_u64()].mark = true }, .Sym(y) => { vm.syms[y.to_u64()].mark = true }, _ => {} }
     }
+}
+
+/// Before a collection. Names only matter to one that frees them, but symbols do to others too (`sym_lives`): those without any are taken for seen.
+pub fn Vm.shapes_unseen(mut vm: Vm) {
+    let n = vm.shapes.info.len()
+    vm.shapes.seen = Vec.filled(n, false)
+    if vm.tidy.on { return }
+    for i in 0..n {
+        let f = vm.shapes.info[i]
+        if f.count == 0 { vm.shapes.seen[i] = true; continue }
+        vm.shapes.seen[i] = !vm.shapes.tables[f.table.to_u64()].symbols
+    }
+}
+
+/// The shapes for a startup snapshot, and back.
+pub fn Vm.pack_shapes(vm: Vm, mut out: buf<u8>) {
+    let s = vm.shapes
+    s.info.pack(mut out)
+    s.tables.pack(mut out)
+    s.tabled.pack(mut out)
+    s.free.pack(mut out)
+    s.free_tables.pack(mut out)
+    let steps: Vec<(ShapeStep, u32)> = []
+    for (step, to) in s.steps.entries() { steps.push((step, to)) }
+    steps.pack(mut out)
+    s.roots.pack(mut out)
+    s.last.pack(mut out)
+}
+
+pub fn Vm.unpack_shapes(mut vm: Vm, bytes: [u8], mut r: bind.Reader) fails { std.Malformed } {
+    vm.shapes.info = bind.Pack.unpack(bytes, mut r)?
+    vm.shapes.tables = bind.Pack.unpack(bytes, mut r)?
+    vm.shapes.tabled = bind.Pack.unpack(bytes, mut r)?
+    vm.shapes.free = bind.Pack.unpack(bytes, mut r)?
+    vm.shapes.free_tables = bind.Pack.unpack(bytes, mut r)?
+    let steps: Vec<(ShapeStep, u32)> = bind.Pack.unpack(bytes, mut r)?
+    for (step, to) in steps { vm.shapes.steps.insert(step, to) }
+    vm.shapes.roots = bind.Pack.unpack(bytes, mut r)?
+    vm.shapes.last = bind.Pack.unpack(bytes, mut r)?
+}
+
+/// For tests (BODE_JIT=check): ends the program when an object has another shape than its properties say.
+pub fn Vm.check_shapes(vm: Vm) needs { Io } {
+    for o in 0..vm.objs.len() {
+        if !vm.is_marked(o) || vm.shape_agrees(o) { continue }
+        write_stderr("shape ${vm.objs[o].shape} of object $o does not agree with its ${vm.prop_count(o)} properties and ${vm.objs[o].elems.len()} others\n")
+        Libc.exit(70)
+    }
+}
+
+/// Lets go of the tables of dictionaries that are gone. Nobody noted their numbers.
+priv fn Vm.trim_dicts(mut vm: Vm) {
+    let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)
+    for i in 0..vm.objs.len() { if vm.is_dict(i) { live[place(vm.objs[i].shape)] = true } }
+    vm.shapes.dicts = 0
+    for s in 2..live.len() {
+        let f = vm.shapes.info[s]
+        if live[s] || !f.own || f.from & DICT_BIT == 0 { continue }
+        if f.table != NONE {
+            vm.shapes.tabled -= vm.shapes.tables[f.table.to_u64()].keys.len()
+            vm.shapes.tables[f.table.to_u64()] = no_keys()
+            vm.shapes.free_tables.push(f.table)
+        }
+        vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
+        vm.shapes.free.push(s.to_u32())
+    }
+}
+
+/// Lets go of the shapes that no object has any more, and that none of these came from, when there are very many. Their numbers are used again.
+pub fn Vm.trim_shapes(mut vm: Vm) {
+    if vm.shapes.dicts > 20000 && vm.shapes.dicts > vm.objs.len() / 16 { vm.trim_dicts() }
+    let used = vm.shapes.last.to_u64() - vm.shapes.free.len()
+    if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled { return }
+    let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)
+    live[0] = true
+    live[1] = true
+    for i in 0..vm.objs.len() {
+        let s = place(vm.objs[i].shape)
+        while !live[s] { live[s] = true; s = place(vm.shapes.info[s].from) }
+        // (a loop over names keeps the shape of its object first)
+        if vm.objs[i].kind is .ForInIter && vm.objs[i].elems.len() > 0 { vm.store_elem(i, 0, .Num(-1.0)) }
+    }
+    let tables: Vec<bool> = Vec.filled(vm.shapes.tables.len(), false)
+    vm.shapes.free.clear()
+    let count: u64 = 0
+    for s in 2..live.len() {
+        if live[s] {
+            count += 1
+            if vm.shapes.info[s].table != NONE { tables[vm.shapes.info[s].table.to_u64()] = true }
+        } else {
+            vm.shapes.info[s] = ShapeInfo { table: NONE, count: 0, from: NO_SHAPE }
+            vm.shapes.free.push(s.to_u32())
+        }
+    }
+    vm.shapes.free_tables.clear()
+    vm.shapes.tabled = 0
+    for t in 0..tables.len() {
+        if tables[t] { vm.shapes.tabled += vm.shapes.tables[t].keys.len() }
+        else { vm.shapes.tables[t] = no_keys(); vm.shapes.free_tables.push(t.to_u32()) }
+    }
+    vm.shapes.steps.retain { step, to => live[step.from.to_u64()] && live[to.to_u64()] }
+    vm.shapes.roots.retain { _, to => live[to.to_u64()] }
+    vm.shapes.recent = Vec.filled(RECENT_ROOTS, RootEntry { key: 0xFFFFFFFFFFFFFFFF, shape: 0 })
+    vm.shapes.recent_steps = Vec.filled(RECENT_STEPS, StepEntry { step: ShapeStep { from: 0, key: .Idx(0), flags: 0 }, to: 0 })
+    vm.shapes.moves = Vec.filled(RECENT_MOVES, NO_MOVE)
+    vm.shapes.trim_at = std.num.max(200000, count * 2)
+    vm.shapes.trim_tabled = std.num.max(MAX_TABLED, vm.shapes.tabled * 2)
+    // whoever keeps a number for long keeps that of the turn with it, see `lasting_shape`
+    vm.shapes.turn += 1
+    vm.prom.proto_shape = NO_SHAPE
+    vm.prom.ctor_shape = NO_SHAPE
+    vm.rx.as_seen = NO_SHAPE
+    vm.forget_key_lists()
     for i in 0..vm.ics.len() { vm.ics[i] = EMPTY_IC }
     vm.jit_outdate()
 }
