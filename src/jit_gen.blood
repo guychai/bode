@@ -56,6 +56,273 @@ pub fn Vm.jit_yield(vm: Vm, mut c: Jc) -> u32 {
     c.pc + 1
 }
 
+/// The loop of `for await` calls `next`. What an async generator or a list gives may be there at once (`async_step`): the loop goes on at `to` then.
+pub fn Vm.jit_async_next(mut vm: Vm, mut c: Jc, to: u32) -> u32 {
+    let i = c.top()
+    if c.at.base != 0 || c.guess(i) != TY_OBJ { return c.step_either(to) }
+    let next = c.object(i)
+    if next == NONE || !(vm.objs[next.to_u64()].kind is .Closure { .. }) { return c.step_either(to) }
+    c.push_copy_of(i)
+    c.push_copy_of(i - 1)
+    c.op = .Call(0)
+    c.call_out(0, c.call)
+}
+
+/// `await`. Where nothing else could run before this goes on (b_promise.blood) it takes no more than a look at the value.
+pub fn Vm.jit_await(mut vm: Vm, mut c: Jc) -> u32 {
+    if c.at.base != 0 || !vm.protos[c.f.proto.to_u64()].is_async { return c.step() }
+    let i = c.top()
+    let ty = c.slots[i].ty
+    let plain = ty == TY_NUM || ty == TY_BOOL || ty == TY_STR || (c.slots[i].at == AT_CONST && !(c.slots[i].k is .Obj(_)))
+    if !plain { if !vm.pin_promises() { return c.step() }; c.need_epoch() }
+    c.flush(c.pc)
+    let l = c.l
+    let slow = c.other_way()
+    c.a.lea(RAX, mem(R12, 1))
+    c.a.sub_m(RAX, mem(R15, l.v_frames))
+    c.a.cmp_m(RAX, mem(R15, WORDS_WOKEN * 8))
+    c.a.jcc(CC_NE, slow)
+    c.a.store64_i(mem(R15, WORDS_PASSED * 8), 1)
+    if !plain {
+        let m = c.home(i)
+        let done = c.a.label()
+        c.a.cmp8_mi(m, l.obj.to_u8())
+        c.a.jcc(CC_NE, done)
+        c.a.load32(RCX, m.plus(8))
+        c.a.imul_i(RCX, RCX, l.obj_size.to_i32())
+        c.a.add(RCX, R13)
+        c.a.cmp8_mi(mem(RCX, l.o_kind.to_i32()), l.k_promise.to_u8())
+        c.a.jcc(CC_NE, slow)
+        c.a.cmp32_mi(mem(RCX, l.o_count.to_i32()), 0)
+        c.a.jcc(CC_NE, slow)
+        c.a.cmp32_mi(mem(RCX, l.o_proto.to_i32()), vm.intr[I_PROMISE_PROTO].cast_signed())
+        c.a.jcc(CC_NE, slow)
+        // (a rejected one may have to be reported)
+        c.a.cmp8_mi(mem(RCX, l.promise_state.to_i32()), 1)
+        c.a.jcc(CC_NE, slow)
+        c.a.store8_i(mem(RCX, l.promise_handled.to_i32()), 1)
+        c.a.load64(RAX, mem(RCX, l.promise_result.to_i32()))
+        c.a.load64(RDX, mem(RCX, l.promise_result.to_i32() + 8))
+        c.a.store64(m, RAX)
+        c.a.store64(m.plus(8), RDX)
+        c.a.bind(done)
+        c.pop()
+        c.push(Slot { ty: TY_SOME })
+    }
+    c.push_k(.Num(0.0))
+    c.pc + 1
+}
+
+/// `PromisePart` (stand_in.blood).
+pub fn Vm.jit_promise_part(mut vm: Vm, mut c: Jc, k: u8) -> u32 {
+    let l = c.l
+    let (pp, fp) = (vm.intr[I_PROMISE_PROTO], vm.intr[I_FUNCTION_PROTO])
+    if c.alloc == 0 || l.packed == 0 || pp == NONE || fp == NONE || vm.stand.sample == NONE { return c.step() }
+    if k == 2 {
+        let i = c.top()
+        if !c.need(i, TY_OBJ) { return c.step() }
+        let d = c.object_at(i)
+        c.hold(d)
+        c.pop()
+        c.let_go(d)
+        c.push_mem(TY_OBJ, d, l.native_data.to_i32(), vm.native_data(vm.stand.sample))
+        return c.pc + 1
+    }
+    let shape = vm.next_shape(vm.next_shape(vm.root_shape(.Obj(fp), 0), .Atom(A_LENGTH), F_CONFIGURABLE), .Atom(A_NAME), F_CONFIGURABLE)
+    let root = vm.root_shape(.Obj(pp), 0)
+    if shape <= DICT_SHAPE || root <= DICT_SHAPE || (k == 1 && !c.need(c.top(), TY_OBJ)) { return c.step() }
+    if k == 0 {
+        // if there is no room for the other object, nobody knows of this one
+        c.new_promise(pp, root)
+        c.a.store64(mem(R15, WORDS_SPARE * 8), RSI)
+    }
+    c.allocate(0)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_native.to_i32())
+    c.a.store32_i(mem(RBX, l.native_id.to_i32()), (if k == 0 { RESOLVE } else { REJECT }).to_i32())
+    c.a.store32_i(mem(RBX, l.native_realm.to_i32()), vm.realm.to_i32())
+    c.a.store8_i(mem(RBX, l.native_ctor.to_i32()), 0)
+    let data = mem(RBX, l.native_data.to_i32())
+    if k == 0 {
+        c.a.load64(RAX, mem(R15, WORDS_SPARE * 8))
+        c.a.store64_i(data, l.obj.to_i32())
+        c.a.store64(data.plus(8), RAX)
+    } else { c.store_heap(data, c.top()) }
+    c.set_proto(fp, 2)
+    let v = l.o_vals.to_i32()
+    c.store(mem(RBX, v), const_slot(.Num(1.0)))
+    c.store(mem(RBX, v + 16), const_slot(.Str(0)))
+    c.stamp(shape, CLASS_FUNCTION)
+    if k == 1 { c.pop() }
+    c.push_made(shape, 0)
+    if k == 0 { let top = c.top(); c.slots[top].hint = .Obj(vm.stand.sample) }
+    c.pc + 1
+}
+
+/// Makes a promise; its number is in rsi then.
+priv fn Jc.new_promise(mut c: Jc, proto: u32, root: u32) {
+    let l = c.l
+    c.allocate(0)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_promise.to_i32())
+    c.a.store8_i(mem(RBX, l.promise_state.to_i32()), 0)
+    c.a.store8_i(mem(RBX, l.promise_handled.to_i32()), 0)
+    c.a.store64_i(mem(RBX, l.promise_result.to_i32()), l.undef.to_i32())
+    c.set_proto(proto, 0)
+    c.stamp(root, CLASS_OBJECT)
+}
+
+/// The library's `sys.newPromise()`, `sys.settlePromise(promise, value, false)` and `sys.soon(resolved, fn)`. NONE, with nothing done but checks, if they are to be
+/// called.
+pub fn Vm.jit_promises(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let l = c.l
+    let cell = vm.node.cell
+    let x = base + 2
+    if vm.jit.layout.packed == 0 || c.alloc == 0 || cell == NONE || vm.stand.sample == NONE { return NONE }
+    if id == N_NODE + 390 {
+        let pp = vm.intr[I_PROMISE_PROTO]
+        let root = vm.root_shape(.Obj(pp), 0)
+        if argc != 0 || root <= DICT_SHAPE || !c.need_native(base, id) { return NONE }
+        let slow = c.other_way()
+        c.a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
+        c.a.jcc(CC_NE, slow)
+        c.new_promise(pp, root)
+        c.pops(2)
+        c.push_made(root, 0)
+        let top = c.top()
+        c.slots[top].hint = vm.native_data(vm.stand.sample)
+        return c.pc + 1
+    }
+    if id == N_NODE + 392 {
+        if argc != 2 || c.guess(x + 1) != TY_OBJ || !c.need_native(base, id) || !c.need(x + 1, TY_OBJ) { return NONE }
+        c.settle()
+        let d = c.object_at(x + 1)
+        c.pin(d)
+        let q = c.take()
+        let slow = c.other_way()
+        c.a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
+        c.a.jcc(CC_NE, slow)
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
+        c.a.jcc(CC_NE, slow)
+        c.job_room(q, slow)
+        c.store_beside(mem(q, l.j_func.to_i32()), x + 1)
+        c.a.store64_i(mem(q, l.j_arg.to_i32()), l.undef.to_i32())
+        c.a.store64_i(mem(q, l.j_arg2.to_i32()), l.undef.to_i32())
+        let from = vm.jit_value_of(mut c, cell, CELL_FRAME.to_u32(), RCX)
+        c.a.load128(0, from)
+        c.a.store128(mem(q, l.j_ctx.to_i32()), 0)
+        vm.jit_job_made(mut c, cell, q)
+        c.pops(4)
+        c.push_k(.Undef)
+        return c.pc + 1
+    }
+    let v = x + 1
+    if argc != 3 || c.guess(x) != TY_OBJ || c.slots[x + 2].at != AT_CONST || !(c.slots[x + 2].k is .Bool(false)) { return NONE }
+    let t = c.guess(v)
+    if t == TY_UNKNOWN { return if c.noted(JR_COLD) < 2 { c.unknown() } else { NONE } }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) { return NONE }
+    if t == TY_OBJ {
+        // an object of which it is known that it has no `then`
+        let op = vm.intr[I_OBJECT_PROTO]
+        let k = vm.jit_known(mut c, v)
+        if k == NONE || c.known[k.to_u64()].proto != op || c.find_known(k, A_THEN) != NONE || !vm.has_no_then(op) || !c.need(v, TY_OBJ) { return NONE }
+        vm.objs[op.to_u64()].watched = true
+        let e = c.object_at(v)
+        c.need_shape(v, e, c.known[k.to_u64()].shape)
+        c.need_epoch()
+        c.pins = 0
+    }
+    c.settle()
+    let d = c.object_at(x)
+    c.pin(d)
+    let (q, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    if c.slots[v].ty <= TY_SOME {
+        c.compare_tag(v, c.tag(TY_OBJ))
+        c.a.jcc(CC_E, slow)
+    }
+    c.a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_promise.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.promise_state.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    let count = mem(d, l.o_elems.to_i32() + 8)
+    let alone = c.a.label()
+    c.a.cmp64_mi(count, 0)
+    c.a.jcc(CC_E, alone)
+    // one that waits for it
+    c.a.cmp64_mi(count, 4)
+    c.a.jcc(CC_NE, slow)
+    c.job_room(q, slow)
+    c.a.load64(e, mem(d, l.o_elems.to_i32()))
+    for (from, to) in [(0i32, l.j_func), (32, l.j_arg2), (48, l.j_ctx)] {
+        c.a.load128(0, mem(e, from))
+        c.a.store128(mem(q, to.to_i32()), 0)
+    }
+    c.store_beside(mem(q, l.j_arg.to_i32()), v)
+    c.a.store64_i(count, 0)
+    vm.jit_job_made(mut c, cell, q)
+    c.a.bind(alone)
+    c.store_beside(mem(d, l.promise_result.to_i32()), v)
+    c.a.store8_i(mem(d, l.promise_state.to_i32()), 1)
+    c.pops(5)
+    c.push_k(.Undef)
+    c.pc + 1
+}
+
+/// q = where the next job goes, or a jump to `slow` if the list has to grow or there is more than one.
+priv fn Jc.job_room(mut c: Jc, q: u8, slow: u32) {
+    let l = c.l
+    c.a.cmp64_mi(mem(R15, WORDS_APART * 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load64(RAX, mem(R15, l.v_jobs + 8))
+    c.a.cmp_m(RAX, mem(R15, l.v_jobs + 16))
+    c.a.jcc(CC_AE, slow)
+    c.a.imul_i(q, RAX, l.job_size.to_i32())
+    c.a.add_m(q, mem(R15, l.v_jobs))
+}
+
+/// The job at `q` is complete, for a promise that was fulfilled.
+priv fn Vm.jit_job_made(mut vm: Vm, mut c: Jc, cell: u32, q: u8) {
+    let l = c.l
+    c.a.store8_i(mem(q, l.j_kind.to_i32()), JOB_FULFILLED)
+    c.a.add64_mi(mem(R15, l.v_jobs + 8), 1)
+    c.a.store64_i(mem(R15, WORDS_WOKEN * 8), 0)
+    let to = vm.jit_value_of(mut c, cell, CELL_JOBS.to_u32(), RCX)
+    c.store(to, const_slot(.Bool(true)))
+}
+
+/// A call of the resolving function of a promise that nobody waits for yet, with no object. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.jit_resolve(mut c: Jc, base: u64, argc: u64) -> u32 {
+    let x = base + 2
+    if argc == 1 && (c.guess(x) == TY_OBJ || c.guess(x) == TY_UNKNOWN) { return NONE }
+    if c.noted(JR_SHAPE) >= 2 || !c.need_native(base, RESOLVE) { return NONE }
+    c.settle()
+    let l = c.l
+    let d = c.object_at(base)
+    c.pin(d)
+    let p = c.take()
+    let slow = c.other_way()
+    if argc == 1 && c.slots[x].ty <= TY_SOME {
+        c.compare_tag(x, c.tag(TY_OBJ))
+        c.a.jcc(CC_E, slow)
+    }
+    c.a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(p, mem(d, l.native_data.to_i32() + 8))
+    c.a.imul_i(p, p, l.obj_size.to_i32())
+    c.a.add(p, R13)
+    c.a.cmp8_mi(mem(p, l.promise_state.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp64_mi(mem(p, l.o_elems.to_i32() + 8), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.store32_i(mem(d, l.native_id.to_i32()), RESOLVED.to_i32())
+    if argc == 1 { c.store_heap(mem(p, l.promise_result.to_i32()), x) }
+    c.a.store8_i(mem(p, l.promise_state.to_i32()), 1)
+    c.pops(argc + 2)
+    c.push_k(.Undef)
+    c.pc + 1
+}
+
 pub fn Vm.jit_shared_generators(mut vm: Vm, mut a: Asm) {
     vm.jit.step_in = 0
     vm.jit.step_out = 0

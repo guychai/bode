@@ -31,7 +31,8 @@ Pre-alpha: do not run anything important on it.
 - **Different:** a worker thread is a process of its own, with a thread pool of its own.
   Loops over numbers, arrays and properties run about as fast as in Node, and so does most WebAssembly (x86-64). Calls, callbacks, `for…of` and
   spread come close to it. Large programs such as TypeScript's checker, jsdom and CSS tools take about 1.3 to 1.5 times Node's CPU time;
-  small ones that mostly allocate are still several times slower, and servers take between a third more and two and a half times Node's CPU time for a request.
+  small ones that mostly allocate are still several times slower, and servers take between a third more and a little over twice Node's CPU time for a request.
+  Async functions whose `await` need not wait are faster than in Node; a small chunk through a stream takes four to eight times Node's time.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 
