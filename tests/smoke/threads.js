@@ -51,9 +51,11 @@ inThread.exits = () => {
 };
 /** Module hooks run in a thread beside this one. It ends with this one, also in the middle of a loop. */
 inThread.hooks = () => {
-  const source = (busy) => `data:text/javascript,${encodeURIComponent(`export async function resolve(s, c, next) { ${busy ? 'setImmediate(() => { for (;;); });' : ''} return s === 'made:up' ? { url: 'data:text/javascript,export default 42', shortCircuit: true } : next(s, c); }`)}`;
-  require('module').register(source(workerData.busy));
-  import('made:up').then((m) => { parentPort.postMessage(m.default); process.exit(2); });
+  // (the loop begins after the last request: one that comes while it runs is never answered)
+  const source = `export async function resolve(s, c, next) { return s === 'made:up' ? { url: s, shortCircuit: true } : next(s, c); }
+    export async function load(url) { if (${workerData.busy}) setImmediate(() => { for (;;); }); return { format: 'module', source: 'export default 42', shortCircuit: true }; }`;
+  require('module').register(`data:text/javascript,${encodeURIComponent(source)}`);
+  import('made:up').then((m) => { parentPort.postMessage(m.default); setTimeout(() => process.exit(2), 50); });
 };
 inThread.work = () => {
   const v = new Int32Array(workerData.shared);
