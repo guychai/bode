@@ -3,7 +3,7 @@
 //
 //   node tools/promisefuzz.mjs [--seed N] [--count N] [--jobs N] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--show]
 //
-// Each program does the same things for many turns, so that its functions get machine code on the way. With --show the program of --seed is printed.
+// One program in four is a module, which waits at its top level. Each program does the same things for many turns, so that its functions get machine code on the way. With --show the program of --seed is printed.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,7 +44,7 @@ const later = (v, how, bad) => new Promise((f, g) => { const go = bad ? g : f; i
 
 /** One program. */
 class Program {
-  constructor(seed) { this.r = new Dice(seed); this.names = []; this.n = 0; this.level = 3; }
+  constructor(seed) { this.module = seed % 4 === 0; this.r = new Dice(seed); this.names = []; this.n = 0; this.level = 3; }
 
   value() { return this.r.of(['turn', '1.5', '"s"', 'undefined', 'null', '{ a: turn }', '[turn]', 'new Point(turn)', 'true', '(() => 1)', 'Buffer.from("b")', 'x']); }
   error() { return this.r.of(['new Error("e" + turn % 3)', '"bad"', 'undefined', 'new RangeError("r")', 'new Point(2)']); }
@@ -59,7 +59,7 @@ class Program {
       () => `Promise.resolve(thenable(${this.value()}, ${r.int(4)}))`, () => `new Promise((f) => f(${more()}))`, () => `later(${more()}, ${r.int(4)}, false)`, () => this.job(this.value(), 0),
       () => this.job(more(), 0), () => `${more()}.then(${this.handler(deep)}${r.chance(0.3) ? `, ${this.handler(deep)}` : ''})`, () => `${more()}.catch(${this.handler(deep)})`, () => `${more()}.finally(${this.handler(deep)})`,
       () => `Promise.${r.of(['all', 'allSettled', 'any', 'race'])}([${Array.from({ length: r.int(5) }, () => r.of([() => this.value(), more, more])()).join(', ')}])`, () => `Mine.resolve(${this.value()})`,
-      () => `store.run(${r.int(9)}, () => ${more()})`, () => `Promise.try(${this.handler(deep)}, turn)`, () => `Promise.resolve(Object.create({ get then() { say("get", 1); return ${r.of(['undefined', '1', '(f) => f(3)'])}; } }))`,
+      () => `store.run(${r.int(9)}, () => ${more()})`, () => `Promise.try(${this.handler(deep)}, turn)`, () => `new Promise((f, g) => { ${more()}.then(f${r.chance(0.5) ? ', g' : ''}); })`, () => `Promise.resolve(Object.create({ get then() { say("get", 1); return ${r.of(['undefined', '1', '(f) => f(3)'])}; } }))`,
     ])();
   }
 
@@ -109,8 +109,20 @@ class Program {
       '', '', '', `if (turn === ${at}) { const then = Promise.prototype.then; let n = 0; Promise.prototype.then = function(a, b) { if (n++ < 50) say("own", 1); return then.call(this, a, b); }; }`,
       `if (turn === ${at}) { let n = 0; hook = createHook({ init(id, type) { if (type === "PROMISE" && n++ < 200) line += "i"; }, before() { line += "<"; }, after() { line += ">"; } }).enable(); } if (turn === ${at + 5}) hook.disable();`,
       `if (turn === ${at}) Object.prototype.then = undefined; if (turn === ${at + 3}) delete Object.prototype.then;`,
-    ][odd];
-    return `${HEAD}let hook;\n${functions.join('\n')}\nfunction go(x) {\n  let ${this.names.length ? this.names.join(', ') : 'none'};\n  ${steps.join('\n  ')}\n}\n(function next() {
+    ][this.module && odd === 4 ? 0 : odd];
+    const go = `let hook;\n${functions.join('\n')}\nfunction go(x) {\n  let ${this.names.length ? this.names.join(', ') : 'none'};\n  ${steps.join('\n  ')}\n}\n`;
+    if (this.module) {
+      return `${HEAD.replace(/const (.*) = require\((.*)\);/, 'import $1 from $2;')}${go}while (turn++ < ${turns}) {
+  ${change}
+  go([turn, 'x', { b: 1 }, Promise.resolve(turn)][turn % 4]);
+  await new Promise((f) => setImmediate(() => setImmediate(() => setImmediate(f))));
+  ${r.of(['', 'await turn;', 'try { await job0(turn, 0); } catch (e) { say("top", e); }', 'await Promise.allSettled([job1(turn, 0), job2(turn, 1)]);'])}
+  if (line) { lines.push(turn + ': ' + line); line = ''; }
+}
+console.log(lines.join('\\n'));
+process.removeAllListeners();\n`;
+    }
+    return `${HEAD}${go}(function next() {
   if (line) { lines.push(turn + ': ' + line); line = ''; }
   if (turn++ >= ${turns}) { process.removeAllListeners(); console.log(lines.join('\\n')); process.exit(0); }
   ${change}
@@ -149,8 +161,8 @@ fs.mkdirSync(dir, { recursive: true });
 let next = first, bad = 0;
 await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < first + count) {
-    const seed = next++, file = path.join(dir, `p${seed}.js`);
-    fs.writeFileSync(file, new Program(seed).make());
+    const seed = next++, program = new Program(seed), file = path.join(dir, `p${seed}.${program.module ? 'mjs' : 'js'}`);
+    fs.writeFileSync(file, program.make());
     const results = [];
     if (node) results.push(['node', await run(node, file, {})]);
     for (const [name, env] of MODES) results.push([name, await run(bode, file, env)]);
