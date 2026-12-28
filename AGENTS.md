@@ -62,6 +62,7 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
@@ -71,6 +72,8 @@ node tools/wasmfuzz.mjs                                   # random WebAssembly m
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 ```
 
+- GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
+  zone UTC: `gh run list`, `gh run view ID`. That is the full run that a change of the engine needs; run by hand what you work on.
 - To run one test by hand, pass the flags of its `// Flags:` line.
 - 16 tests of TLS and signatures skip themselves unless a program `openssl-cli` lies beside the binary, in Node too.
   After changes there, run them with a copy of bode in a folder with a link of that name to the system's `openssl`.

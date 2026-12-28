@@ -72,6 +72,14 @@ function collect() {
 }
 
 const isAddonTest = (file) => ADDON_SUITES.some((s) => file.startsWith(`${s}/`));
+/** Tests elsewhere that load an addon of those suites skip themselves when it is not built, so in a shard or a run of few tests they would not run. */
+const allAddons = [];
+function addonsNamedIn(file) {
+  const src = fs.readFileSync(path.join(TEST, file), 'utf8');
+  if (!/\baddons\b|\b(js-native|node)-api\b/.test(src)) return [];
+  if (allAddons.length === 0) allAddons.push(...ADDON_SUITES.flatMap(addonDirs));
+  return allAddons.filter((dir) => new RegExp(`['"/]${RegExp.escape(path.basename(dir))}['"/]`).test(src));
+}
 let notBuilt = new Map(); // directories of addons that could not be built
 /** Why the addons of a test are out of scope, or null: bode has no OpenSSL that they could call. */
 function wrongAddon(file) {
@@ -179,7 +187,7 @@ if (o.merge.length > 0) {
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
   // a library of V8's API is only built for tests that load it without calling it
-  notBuilt = await buildAddons(new Set([...tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`)),
+  notBuilt = await buildAddons(new Set([...tests.flatMap((t) => (isAddonTest(t) ? [path.dirname(t)] : addonsNamedIn(t))).filter((d) => !wrongAddon(`${d}/x`)),
     ...Object.entries(FIXTURES).filter(([suite]) => tests.some((t) => t.startsWith(`${suite}/`))).map(([, dir]) => dir)]));
   for (const [dir, errors] of notBuilt) if (Object.values(FIXTURES).includes(dir)) { console.error(`${dir}: ${Object.values(errors)[0]}`); process.exit(2); }
   let next = 0;

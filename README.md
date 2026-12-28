@@ -2,6 +2,8 @@
 
 # bode
 
+[![tests](https://github.com/guychai/bode/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/guychai/bode/actions/workflows/tests.yml)
+
 A JavaScript engine and Node.js-compatible runtime written from scratch in
 [Blood](https://blood-lang.org). No V8, no QuickJS: the lexer, parser, bytecode
 compiler, VM, garbage collector and built-ins are all Blood.
