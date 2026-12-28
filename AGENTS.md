@@ -85,6 +85,8 @@ node tools/httpfuzz.mjs                                   # random HTTP messages
 - Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
 - Refresh a baseline (`--save`) only from a full run without regressions.
 - `tests/node/left-out.txt` names tests whose result says nothing about bode, with the reason. Only the owner of the project adds to it.
+- `jitfuzz` ends with a list of the programs that it left out, since Node did not finish them either, and of those that were lost, as bode ran out of time or
+  memory (`--memory MB` for each process). Lost ones are findings: look at them.
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
   `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
 - Split long runs with `--shard I/N` and `--out`, then `--merge`.
