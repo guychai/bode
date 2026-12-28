@@ -728,7 +728,7 @@ function small(a, b) { return a > b ? a - b : a + b; }
 function middle(a, b) { return small(a, 1) + small(b, a); }
 function chain(a, b) { if (a === "n") throw new TypeError("chain"); return middle(small(a, b), b); }
 function pickOne(n, ...fs) { return fs[n & 1]; }
-function names(e) { return e.name + ":" + e.stack.split("\\n").filter((l) => l.startsWith("    at ")).slice(0, 5).map((l) => { const m = /^    at (.*) \\(/.exec(l); return m ? m[1] : "-"; }).join(">") + ":" + /:(\\d+):\\d+\\)?$/m.exec(e.stack)?.[1]; }
+function names(e) { return e.name + ":" + e.stack.split("\\n").filter((l) => l.startsWith("    at ")).slice(0, 5).map((l) => { const m = /^    at (.*) \\(/.exec(l); return m ? m[1].replace("Object.constructor.<", "Object.<") : "-"; }).join(">") + ":" + /:(\\d+):\\d+\\)?$/m.exec(e.stack)?.[1]; }
 function trail(n) { return n > 0 ? inner(n) : names(new Error("t")); }
 function inner(n) { return trail(n - 1); }
 function thrower(n) { return small(n, { valueOf() { if (n === 1) throw new RangeError("v"); return 2; } }); }
