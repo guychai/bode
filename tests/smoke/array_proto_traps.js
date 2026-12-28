@@ -7,6 +7,7 @@ const { spawnSync } = require('child_process');
 const traps = {
   readOnly(at) { Object.defineProperty(Array.prototype, at, { value: 5, writable: false, configurable: true }); },
   throws(at) { Object.defineProperty(Array.prototype, at, { get() { throw new Error('get'); }, set() { throw new Error('set'); }, configurable: true }); },
+  noConstructor() { Object.defineProperty(Array.prototype, 'constructor', { value: null, writable: true, configurable: true }); },
   pushes(at) { Object.defineProperty(Array.prototype, at, { get() { return 7; }, set() { const a = []; a.push(1, 2, 3); }, configurable: true }); },
   // what slice() and map() ask for the class of their result
   noClass() { Array.prototype.constructor += 1; },
