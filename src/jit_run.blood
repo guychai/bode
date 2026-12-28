@@ -31,7 +31,7 @@ pub const JF_ARROW: u64 = 2
 
 priv const HEAT_CALL: u64 = 4
 priv const HEAT_LOOP: u64 = 64
-const HEAT_LIMIT: u64 = 1200
+pub const HEAT_LIMIT: u64 = 1200
 /// The same once the event loop goes round. A server runs most of its functions once for each request, and until they are compiled a request costs several times
 /// as much, so new ones wait for old ones.
 priv const HEAT_SERVING: u64 = 300
@@ -55,6 +55,8 @@ pub const JX_SIDE: u8 = 1
 pub const JX_PAUSE: u8 = 2
 /// A way whose code was not made yet (`Vm.jit_go_way`). Never an exit for `jit_handle`.
 pub const JX_WAY: u8 = 3
+/// Its owner has made enough calls to be compiled again, larger.
+pub const JX_GROW: u8 = 4
 /// Backward jumps and calls in machine code between two looks at it.
 priv const JIT_ROUNDS: u64 = 4000
 
@@ -98,6 +100,8 @@ pub struct JitExit {
     done: bool
     /// For a step: its property was not in the table that all share (jit_table.blood).
     fills: bool
+    /// The code after it counts for the growth of its owner (`Vm.jit_grow`).
+    grows: bool
     /// For the log: it was taken.
     seen: bool = false
 }
@@ -147,6 +151,8 @@ pub const WORDS_MARKS: u64 = 96
 pub const WORDS_CLEAN: u64 = 97
 /// How many numbers there are in `JitState.late`.
 pub const WORDS_LATE: u64 = 98
+/// How many calls are still to be counted before functions grow: GROWERS words (jit_inline.blood).
+pub const WORDS_GROW: u64 = 328
 /// The registers of an exit whose code is still to be written: `POOL`, and then xmm2 and up with two words each.
 const WORDS_KEPT: i32 = 100
 
@@ -166,7 +172,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 328] = [0; 328]
+    words: [u64; 392] = [0; 392]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -189,10 +195,12 @@ pub struct JitState {
     patience: u32 = SIDE_LIMIT_TAKEN
     /// How often a function is called, by HEAT_CALL, before it is compiled.
     heat: u64 = HEAT_LIMIT
-    /// Limits of what becomes a part of other code (jit_inline.blood).
-    most_deep: u64 = INLINE_DEPTH
-    most_ops: u64 = INLINE_OPS
-    most_all: u64 = INLINE_ALL
+    /// Limits of what becomes a part of the code of functions that have grown, by the numbers of their protos (jit_inline.blood), and how many calls let them grow.
+    most_deep: u64 = INLINE_DEEPEST
+    most_ops: u64 = GROWN_OPS
+    most_all: u64 = GROWN_ALL
+    grown: Set<u32> = Set.new()
+    grow_calls: u64 = GROW_CALLS
     /// The event loop goes round: how often it did, when this turn began, and how long machine code was made in it.
     turns: u32 = 0
     turn_from: u64 = 0
@@ -328,12 +336,12 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of other code. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` makes sure after each marking that nothing was missed.
+/// address and length of each piece, for those who take samples, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` makes sure after each marking that nothing was missed.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     let .Some(v) = std.sys.Env.var("BODE_JIT") else { return }
     for w in v.split(",") {
         if w == "off" { vm.jit.on = false }
-        else if w == "always" { vm.jit.always = true }
+        else if w == "always" { vm.jit.always = true; vm.jit.grow_calls = 20 }
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
         else if w == "keyless" { vm.jit.keyless = true }
@@ -347,6 +355,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w.starts_with("deep:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.most_deep = std.num.min(n.to_u64(), INLINE_DEEPEST) } }
         else if w.starts_with("ops:") { if (try std.num.parse_f64(w[4..w.len()])) is .Ok(n) { vm.jit.most_ops = n.to_u64() } }
         else if w.starts_with("all:") { if (try std.num.parse_f64(w[4..w.len()])) is .Ok(n) { vm.jit.most_all = n.to_u64() } }
+        else if w.starts_with("grow:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.grow_calls = n.to_u64() } }
         else if w.starts_with("heat:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.heat = n.to_u64() } }
         else if w.starts_with("side:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.patience = n.to_u32() } }
         else if (try std.num.parse_f64(w)) is .Ok(n) { vm.jit.pieces = n.to_u64() }
@@ -380,6 +389,7 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) {
         let t = p.to_u64() * JT_WORDS
         if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
         let _ = vm.jit.fun_of.remove(p)
+        let _ = vm.jit.grown.remove(p)
         if vm.jit.known.len() > 0 && vm.jit.known.contains(p) { known = true }
     }
     if known { vm.jit_outdate() }
@@ -414,6 +424,7 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
         return
     }
     vm.jit.layout = l
+    for i in 0..GROWERS { vm.jit.words[WORDS_GROW + i] = vm.jit.grow_calls }
     // no access; private, anonymous, and no memory set aside
     // (and less of the addresses when there is a limit on them)
     let size = if address_room(8) < 8 { JIT_REGION / 2 } else { JIT_REGION }
@@ -1541,6 +1552,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             if vm.prof.cpu { vm.sample_soon() }
             return false
         }
+        if e.kind == JX_GROW { vm.jit_grow(e.owner); return false }
         vm.jit.exits[id].count = e.count + 1
         // the first times the interpreter goes on, which also fills the caches
         if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
@@ -1619,6 +1631,7 @@ priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
 priv fn exit_text(e: JitExit) -> str {
     if e.kind == JX_STEP { return "step" }
     if e.kind == JX_PAUSE { return "pause" }
+    if e.kind == JX_GROW { return "grow" }
     if e.kind == JX_WAY { return "way" }
     match e.why { JR_TYPE => "type", JR_COLD => "cold", JR_RANGE => "range", JR_SHAPE => "shape", JR_SLOW => "slow", JR_ROOT => "root", _ => "hole" }
 }
