@@ -117,6 +117,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   and their iterators. It gives none if going through the value could run code of the program; then the steps of the iterator are taken.
 - **Arrays that become a text** (`join_elements`): a text alone in its array is itself, neither copied nor put together, as in Node. If all elements are texts, their
   lengths are added first and the characters written once. Elements of a million characters and more are linked to the rest as `+` does it, not copied.
+- **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
+  memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
 
