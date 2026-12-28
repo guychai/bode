@@ -21,6 +21,8 @@ pub const GROUP: u64 = 64
 pub const NO_GROUP: u64 = 0xFFFFFFFFFFFFFFC0
 /// `Obj.class` of the dead in `Heap.late`.
 pub const CLASS_DEAD: u8 = 255
+/// So many places of dead objects are kept closed for the sake of caches.
+priv const RETIRED_MOST: u64 = 8192
 /// Memory of machine code for the numbers of these.
 pub const LATE_ROOM: u64 = 16384
 
@@ -33,6 +35,9 @@ pub struct Heap {
     late: Vec<u32> = []
     /// The objects that are `watched`.
     watched: Vec<u32> = []
+    /// The places of those that died since epoch `retired_at` (`Vm.watched_dead`).
+    retired: Vec<u32> = []
+    retired_at: u32 = 0
     /// The groups from here on are done.
     ahead: u64 = 0
     /// The strings before `text_at` have been swept, those up to `text_end` are still to be; how many units those that live have, and the bytes of
@@ -85,7 +90,7 @@ pub fn Vm.objects_in_use(vm: Vm) -> u64 {
     let next = at.wrapping_add(GROUP)
     let n: u64 = if at == NO_GROUP { 0 } else { next - std.u64.popcount(vm.jit.words[WORDS_OPEN]) }
     for g in next / GROUP..vm.heap.marks.len() { n += std.u64.popcount(vm.heap.marks[g]) }
-    n
+    n - std.num.min(n, vm.heap.retired.len())
 }
 
 // ---------------------------------------------------------------- taking places
@@ -225,17 +230,25 @@ pub fn Vm.watch(mut vm: Vm, o: u32) {
     vm.heap.watched.push(o)
 }
 
-/// After marking. The numbers of dead objects will be used again, and caches depend on those of watched ones: once for all of them, as whoever outdates
-/// the caches also has machine code made anew.
-priv fn Vm.watched_dead(mut vm: Vm) {
+/// After marking, before anything is freed. Caches and machine code know watched objects by their number, so the places of dead ones are not taken again
+/// before these are outdated: they stay marked, with nothing in them, until there is a new epoch for another reason, or are too many. (Outdating all for each
+/// of them would have large programs compile the same functions again after every collection.)
+priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
+    if vm.epoch != vm.heap.retired_at { vm.heap.retired.clear() }
     let n: u64 = 0
     for k in 0..vm.heap.watched.len() {
         let o = vm.heap.watched[k]
-        if vm.is_marked(o.to_u64()) { vm.heap.watched[n] = o; n += 1 }
+        if vm.is_marked(o.to_u64()) { vm.heap.watched[n] = o; n += 1; continue }
+        vm.free_obj(o.to_u64())
+        vm.heap.retired.push(o)
     }
-    if n == vm.heap.watched.len() { return }
     vm.heap.watched.truncate(n)
-    vm.epoch = vm.epoch.wrapping_add(1)
+    if vm.heap.retired.len() > RETIRED_MOST {
+        vm.epoch = vm.epoch.wrapping_add(1)
+        vm.heap.retired.clear()
+    }
+    vm.heap.retired_at = vm.epoch
+    for o in vm.heap.retired { vm.heap.marks[o.to_u64() / GROUP] |= 1u64 << (o.to_u64() % GROUP).to_u32() }
 }
 
 /// Before marking.
@@ -392,6 +405,11 @@ priv const NOBODY: u32 = 0x7FFFFFF0
 /// Whoever still uses a dead object finds nothing but references to nobody.
 @inline(never)
 priv fn Vm.overwrite_dead(mut vm: Vm) needs { Io } {
+    for o in vm.heap.retired {
+        vm.objs[o.to_u64()].vals = [.Obj(NOBODY), .Obj(NOBODY), .Obj(NOBODY)]
+        vm.objs[o.to_u64()].count = 3
+        vm.objs[o.to_u64()].proto = NOBODY
+    }
     for i in 0..vm.objs.len() {
         let done = vm.heap.clean[i / GROUP] >> (i % GROUP).to_u32() & 1 != 0
         if vm.is_marked(i) {
