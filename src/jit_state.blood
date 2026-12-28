@@ -310,6 +310,7 @@ pub struct Jc {
     /// Handlers that are still to be entered, the innermost last. Whatever can throw or leave enters them.
     tries: Vec<Try> = []
     tails: Vec<Tail> = []
+    mends: Vec<Mend> = []
     /// The last exit made, which the same instruction can use again while nothing has moved.
     last_exit: (u32, u8, u32, u32)
     moves: u32 = 0
@@ -590,7 +591,51 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
 /// Writes the value of slot `i`, wherever it is, to `to`.
 pub fn Jc.store_slot(mut c: Jc, to: Mem, i: u64) {
     let s = c.slots[i]
-    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) } else { c.store(to, s) }
+    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) }
+    else if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 {
+        c.a.mov32(RAX, s.reg)
+        c.a.shl_i(RAX, 32)
+        c.a.add_i(RAX, c.l.num.to_i32())
+        c.a.store64(to, RAX)
+        c.a.from_int(0, s.reg)
+        c.a.fstore(to.plus(8), 0)
+    } else if s.at == AT_CONST && s.k is .Num(x) && small_int(x) {
+        c.a.imm(RAX, (x.to_i64() << 32) + c.l.num.to_i64())
+        c.a.store64(to, RAX)
+        if x == 0.0 { c.a.store64_i(to.plus(8), 0) } else { c.a.imm(RAX, std.f64.to_bits(x).cast_signed()); c.a.store64(to.plus(8), RAX) }
+    } else { c.store(to, s) }
+}
+
+/// An integer that is read from memory at `at` into `r`, and was not found beside the double: `out` if it is none.
+@derive(Copy)
+pub struct Mend { label: u32, back: u32, at: Mem, r: u8, out: u32 }
+
+/// r = the integer at `at`, a number, or a jump to `out` as from `exact_int`.
+///
+/// Numbers are doubles, and a counter in an object would wait for two conversions each time, about 20 cycles. So machine code writes integers a second
+/// time into the four bytes before the double, which mean nothing to anyone else and may hold anything. What is there is used at once, and whether the
+/// double is the same number is found out beside that: the CPU does not wait for a jump that it foresees.
+priv fn Jc.int_at(mut c: Jc, r: u8, at: Mem, out: u32) {
+    let (label, back) = (c.a.label(), c.a.label())
+    c.a.load32_s(r, at.plus(4))
+    c.a.from_int(0, r)
+    c.a.fbits(RAX, 0)
+    c.a.cmp_m(RAX, at.plus(8))
+    c.a.jcc(CC_NE, label)
+    c.a.bind(back)
+    c.mends.push(Mend { label, back, at, r, out })
+}
+
+priv fn Jc.write_mends(mut c: Jc) {
+    for k in 0..c.mends.len() {
+        let m = c.mends[k]
+        c.a.bind(m.label)
+        c.a.fload(1, m.at.plus(8))
+        c.exact_int(m.r, 1, m.out)
+        // it is there the next time
+        c.a.store32(m.at.plus(4), m.r)
+        c.a.jmp(m.back)
+    }
 }
 
 /// Puts the value of slot `i` into an object that may have been there for long: a property, an element, a variable of a scope. All such
@@ -931,10 +976,19 @@ pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
 pub fn Jc.need_int(mut c: Jc, i: u64) -> bool {
     if !c.need(i, TY_NUM) { return false }
     if c.slots[i].ty == TY_INT { return true }
-    let x = c.xmm(i)
-    let r = c.take()
-    let out = c.side(JR_RANGE)
-    c.exact_int(r, x, out)
+    let r: u8 = 0
+    if c.slots[i].at == AT_MEM && c.noted(JR_RANGE) == 0 {
+        c.pin(c.slots[i].reg)
+        r = c.take()
+        let out = c.side(JR_RANGE)
+        let at = c.place(i)
+        c.int_at(r, at, out)
+    } else {
+        let x = c.xmm(i)
+        r = c.take()
+        let out = c.side(JR_RANGE)
+        c.exact_int(r, x, out)
+    }
     c.narrow(i, r)
     let Seen { at, id, disp } = c.seen
     if at == i.to_u32() {
@@ -1038,6 +1092,7 @@ pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>) {
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
+    c.write_mends()
     if c.lazy != 0 {
         for k in 0..c.stubs.len() {
             c.a.bind(c.stubs[k].label)
