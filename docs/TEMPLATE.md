@@ -71,6 +71,21 @@ About 8,500 workers of the final build under `churn.mjs` and `stress.mjs`, a par
 `jitfuzz` twice ran into its
 time limit, so there is no full run of it; the one difference it showed (seed 272) is there on `main` as well. test262 and the whole of Node's tests were not run.
 
+### The tests that differ
+
+175 of 186 pass with the template, 180 with processes. The five that only fail with threads, each cause seen in a small program of its own:
+
+| Test | Cause |
+|---|---|
+| `addons/async-cleanup-hook/test.js` | "Module did not self-register": the constructor of an addon runs at the first `dlopen` of the process, and the module it registers is known to that engine only. Needs one table for the process |
+| `addons/uv-thread-name/test.js` | The same. If only the worker loads the addon it works, and the name of the thread is right |
+| `node-api/test_worker_terminate/test.js` | Ends the process (SIGSEGV), only if the main thread loaded the addon before: its calls are bound to the library of the first engine, whose state block belongs to the main thread. Needs a block for each thread |
+| `parallel/test-worker-init-failure.js` | With 128 descriptors for 256 workers the message that starts a worker arrives without some of its descriptors (`MSG_CTRUNC`), and the worker waits for ever. With processes each has a limit of its own. Has to be reported as `ERR_WORKER_INIT_FAILED` |
+| `parallel/test-worker-fs-mkstemp-terminate.js` | One descriptor more than before: the eventfd of the thread pool, which is kept for the next engine. It is one, however many workers follow; one pool for the process would have it from the start |
+
+Six fail in both, none of them in `tests/node/passing.txt`: `addons/worker-addon/test.js` and `addons/worker-buffer-callback/test-free-called.js` (with threads already at "did not self-register"), `node-api/test_worker_buffer_callback/test-free-called.js`,
+`node-api/test_threadsafe_function_shutdown/test-reentrant-release.js`, `parallel/test-worker-track-unmanaged-fds.js`, `pummel/test-worker-take-heapsnapshot.js`.
+
 ## What the prototype taught
 
 - **Compile before freezing.** Functions of the library wait until they are first called. A template of a merely started engine makes each copy compile the same ones, and each compile writes to code, prototypes and library. So the
