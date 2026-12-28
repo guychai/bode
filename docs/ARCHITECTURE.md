@@ -312,6 +312,9 @@ nothing else could run in between, nobody can tell whether that happened, so the
 
 - `new Promise(f)` with a plain function is done by a stand-in (`stand_in.blood`): `f` runs in the machine code of the caller, and `PromisePart` makes
   the promise and settles it. Stand-ins are not shown in traces, "new Promise" is.
+- The library's own promises (`sys.newPromise`, `sys.settlePromise`, `sys.soon`; `Deferred` in `internal/webstreams/util.js`) have no resolving functions, and
+  machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
+  `vm.jobs`. A value that is an object has to be known to have no `then`.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
@@ -1246,6 +1249,11 @@ limit; the last one expects nothing. Paths that begin after a step of the interp
 instruction (`seams`), for otherwise each would get the rest of the function for itself. So the first round of a loop ends in a second version, for which the checks made in the first one still
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
+
+**Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
+time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
+any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
+property has to go through `store_prop` or `store_heap`, which see to it.
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
