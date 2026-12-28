@@ -63,13 +63,14 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
-node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
+node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser

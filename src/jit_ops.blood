@@ -1023,7 +1023,7 @@ pub fn Vm.jit_in_root(mut vm: Vm, mut c: Jc, hops: u32, e: u32) -> bool {
         // it is known which closure that is, and so where it was made
         let .Obj(f) = c.slots[c.at.base].k else { return false }
         let .Closure { env, .. } = vm.objs[f.to_u64()].kind else { return false }
-        for _ in 0..hops { if env != NONE { env = vm.scope_around(env) } }
+        for _ in c.at.scopes.len().to_u32()..hops { if env != NONE { env = vm.scope_around(env) } }
         if env == e { c.add_fact(known) }
         return env == e
     }
@@ -1118,13 +1118,17 @@ priv fn Vm.jit_get_global(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Units
     if getter {
         c.a.cmp8_mi(from, l.obj.to_u8())
         c.a.jcc(CC_NE, out)
-        if c.at.base != 0 { return c.step() }
+        let .Obj(f) = p.value else { return c.step() }
+        if c.at.base != 0 && vm.jit_callee(mut c, f, false) == NONE { return c.step() }
         c.a.load32(d, from.plus(8))
         c.getter_of(d, out)
+        let fun = vm.jit_may_enter(mut c, f, d)
+        if fun == NONE && c.at.base != 0 { return c.step() }
         c.push_reg(TY_OBJ, d)
         c.push_k(.Obj(g))
         c.op = .Call(0)
-        return c.call_out(0, c.call)
+        if fun == NONE { return c.call_out(0, c.call) }
+        return vm.jit_go_in(mut c, fun, f, 0, false, 0)
     }
     c.push_mem(TY_SOME, from.base, from.disp, p.value)
     c.pc + 1
@@ -2323,7 +2327,7 @@ priv fn Vm.jit_call_bound(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -
     let n = like.len()
     if n + argc > 8 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ { return NONE }
     let Kind.Closure { proto, .. } = vm.objs[target.to_u64()].kind else { return NONE }
-    let callee = vm.jit_callee(c, target, false)
+    let callee = vm.jit_callee(mut c, target, false)
     // a sloppy function makes something else of some values
     let sloppy = vm.protos[proto.to_u64()].kind != FK_ARROW && !vm.protos[proto.to_u64()].strict
     let t: u8 = match this_val { .Obj(_) => TY_OBJ, .Undef => TY_UNDEF, .Null => TY_NULL, _ => TY_SOME }
@@ -2436,7 +2440,7 @@ pub fn Vm.jit_new_promise(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32) -
     let proto = vm.stand_called(.Obj(g))
     if proto == NONE || c.guess(base + 2) != TY_OBJ { return c.step() }
     let own = vm.stand_own(STAND_PROMISE, proto)
-    let fun = vm.jit_callee(c, own, false)
+    let fun = vm.jit_callee(mut c, own, false)
     if (fun == NONE && c.at.base != 0) || !c.need(base, TY_OBJ) || !c.need(base + 2, TY_OBJ) { return c.step() }
     vm.stand.natives[STAND_PROMISE.to_u64()] = f
     vm.jit_need_same(mut c, base, f)
@@ -2521,7 +2525,7 @@ priv fn Vm.jit_call_loose(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 {
 /// `jit_may_enter` for the closure in slot `at`, with `this` in slot `this`.
 priv fn Vm.jit_may_pass(mut vm: Vm, mut c: Jc, at: u64, this: u64) -> u32 {
     let f = c.object(at)
-    let fun = vm.jit_callee(c, f, false)
+    let fun = vm.jit_callee(mut c, f, false)
     if fun == NONE || !vm.jit_this_fits(mut c, this, fun) { return NONE }
     let r = if c.slots[at].at == AT_CONST { NO_REG } else { c.reg(at) }
     vm.jit_may_enter(mut c, f, r)
@@ -2857,6 +2861,11 @@ priv fn Vm.jit_kind_of(mut vm: Vm, mut c: Jc, base: u64) -> u32 {
 /// Native functions that machine code does itself. NONE, with nothing done but checks, for others.
 priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u32) -> u32 needs { Units } {
     let _ = f
+    // (jit_jobs.blood)
+    if id == RESOLVE || id == RESOLVED || id == REJECT || id == N_PROMISE + 1 || id == N_PROMISE + 20 || id == N_PROMISE + 21 || id == N_PROMISE + 22 || id == N_NODE + 42 {
+        if c.at.base == 0 && vm.jit.jobs != 0 { return c.call_out(argc.to_u32(), c.call) }
+        return if (id == RESOLVE || id == RESOLVED) && argc <= 1 { c.jit_resolve(base, argc) } else { NONE }
+    }
     if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return if id == N_FUNCTION_CALL && argc > 0 { vm.jit_call_loose(mut c, base, argc) } else { NONE } }
     let x = base + 2
     let all = argc + 2
@@ -2933,7 +2942,6 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         return c.done_int(all, d, 21)
     }
     if id == N_STRING + 20 || id == N_STRING + 21 { return c.part_of_text(base, argc, id) }
-    if (id == RESOLVE || id == RESOLVED) && argc <= 1 { return c.jit_resolve(base, argc) }
     if (id == N_STRING + 23 || id == N_STRING + 24) && argc == 0 { return c.text_case(base, id, id == N_STRING + 23) }
     if id >= N_STRING + 15 && id < N_STRING + 20 && id != N_STRING + 16 && argc == 1 { return c.seek_text(base, id) }
     if id >= N_STRING + 25 && id < N_STRING + 28 && argc == 0 { return c.trim_text(base, id) }
@@ -3103,11 +3111,13 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     let l = c.l
     let promised = c.op is .ReturnAsync
     // (an object may be a promise)
-    if promised && c.slots[v].ty == TY_OBJ { return c.step() }
+    if promised && c.slots[v].ty == TY_OBJ { return if c.async_out == 0 { c.step() } else { let any = c.a.label(); c.a.jmp(any); c.async_end(any) } }
     // the interpreter, for the first frame of a loop of its own and for `new`
     let label = c.a.label()
-    let id = c.new_exit(JX_STEP, 0)
-    c.stub(label, id)
+    if promised && c.async_out != 0 { c.flush(c.pc) } else {
+        let id = c.new_exit(JX_STEP, 0)
+        c.stub(label, id)
+    }
     c.a.cmp64_mi(mem(R12, l.f_ret.to_i32()), 0)
     c.a.jcc(CC_E, label)
     if c.f.catches { c.need_no_handler(label) }
@@ -3169,5 +3179,17 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
     c.a.cmp_m(RDX, mem(RSP, 0))
     c.a.jcc_to(CC_NE, c.far)
     c.a.ret()
+    if promised && c.async_out != 0 { c.async_end(label) } else { NONE }
+}
+
+/// `return` in an async function, from `label` on: its promise is settled, or its caller gets one.
+priv fn Jc.async_end(mut c: Jc, label: u32) -> u32 {
+    c.a.bind(label)
+    c.flush(c.pc)
+    let v = c.top()
+    let id = c.new_exit(JX_STEP, 0)
+    c.a.lea(RDX, c.home(v))
+    c.a.imm(RBX, id.to_i64() | ((c.slots.len() - 1).to_i64() << 32))
+    c.a.jmp_to(c.async_out)
     NONE
 }

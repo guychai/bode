@@ -11,26 +11,35 @@
 /// whenever it is called, it was no good idea to begin with: the piece of code is made again without it (`Jc.solid`).
 namespace bode
 
-/// How many calls in a row may be without a frame.
+/// How many calls in a row may be without a frame, and the most that there is room for. Here and below, the first number is for functions that are not
+/// known to be worth more, and the second for those that have grown (`Vm.jit_grow`).
 pub const INLINE_DEPTH: u64 = 5
+pub const INLINE_DEEPEST: u64 = 14
 /// Most slots, above those of the function itself, that such calls may take. Nobody checks for room when their frames are made.
 pub const INLINE_SLOTS: u64 = 72
+pub const GROWN_SLOTS: u64 = 144
 /// Most temporaries of a function that has a frame.
 pub const TEMPS_MOST: u64 = 168
 /// Most instructions of a function that becomes a part of others, and of all of them in one piece of code.
-const INLINE_OPS: u64 = 130
+pub const INLINE_OPS: u64 = 130
+pub const GROWN_OPS: u64 = 600
 pub const INLINE_ALL: u64 = 900
+pub const GROWN_ALL: u64 = 6000
+/// So many calls that were only made because of the smaller limits let a function grow. Functions with the same rest by GROWERS share the counting.
+pub const GROW_CALLS: u64 = 100000
+pub const GROWERS: u64 = 64
 
-/// Frames to be made: `label` leads to the code, which goes to the exit in rax afterwards.
+/// Frames to be made, with the handlers noted for them and for the one there is: `label` leads to the code, which goes to the exit in rax afterwards.
 pub struct Build { label: u32, sites: Vec<Site>, tries: Vec<Try> }
 
 /// One of them: where its values are, and where its caller goes on.
-@derive(Copy)
-pub struct Site { base: u64, low: u64, this_at: u64, target: u64, argc: u32, proto: u32, code: u32, news: bool, arrow: bool, next: u32, back: u32 }
+@derive(Copy, Eq)
+pub struct Site { base: u64, low: u64, this_at: u64, target: u64, argc: u32, proto: u32, code: u32, news: bool, arrow: bool, scoped: bool, next: u32, back: u32 }
 
-/// Whether an instruction needs the frame of its function in any case.
+/// Whether an instruction needs the frame of its function in any case. (A loop does so where it begins: what has one only on some ways can be a part of
+/// functions that have grown.)
 pub fn keeps_frame(op: Op) -> bool {
-    op is .GenStart | .Yield | .YieldRaw | .Await | .ResumeMode(_) | .LoadArguments | .LoadMappedArguments(_) | .DirectEval { .. } | .DirectEvalSpread(_) | .PushDyn { .. } | .PushEnv(_) | .TryStart(_) | .TryStartBelow(_)
+    op is .GenStart | .Yield | .YieldRaw | .Await | .ResumeMode(_) | .LoadArguments | .LoadMappedArguments(_) | .DirectEval { .. } | .DirectEvalSpread(_) | .PushDyn { .. }
         | .Trap | .EvalVarDecl { .. } | .GlobalCheck(_)
 }
 
@@ -46,12 +55,12 @@ pub fn Jc.turn_to(mut c: Jc, k: u32) {
 // ---------------------------------------------------------------- which
 
 /// The function in `vm.jit.funs` whose code can take the place of a call of closure `f`, NONE if there is none.
-pub fn Vm.jit_callee(mut vm: Vm, c: Jc, f: u32, news: bool) -> u32 {
-    if f == NONE || vm.prof.cpu || c.outer.len() >= INLINE_DEPTH || c.taken > INLINE_ALL || c.rare { return NONE }
+pub fn Vm.jit_callee(mut vm: Vm, mut c: Jc, f: u32, news: bool) -> u32 {
+    if f == NONE || vm.prof.cpu || c.outer.len() >= vm.jit.most_deep || c.taken > vm.jit.most_all || c.rare { return NONE }
     let Kind.Closure { proto, realm, is_class_ctor, derived, .. } = vm.objs[f.to_u64()].kind else { return NONE }
     let pi = proto.to_u64()
     if realm != vm.realm || vm.protos[pi].code_at == NOT_COMPILED || (!news && (is_class_ctor || derived)) { return NONE }
-    if vm.protos[pi].is_async || vm.protos[pi].is_generator || vm.protos[pi].pos.len() > INLINE_OPS { return NONE }
+    if vm.protos[pi].is_async || vm.protos[pi].is_generator || vm.protos[pi].pos.len() > vm.jit.most_ops { return NONE }
     let fun = vm.jit.fun_of.lookup(proto) ?? NONE
     // not one that is being translated: it has no end then
     if proto == c.f.proto { return NONE }
@@ -64,8 +73,39 @@ pub fn Vm.jit_callee(mut vm: Vm, c: Jc, f: u32, news: bool) -> u32 {
     }
     let fi = fun.to_u64()
     if vm.jit.funs[fi].realm != vm.realm || vm.jit.funs[fi].proto != proto || vm.jit.funs[fi].fits == 1 { return NONE }
-    if c.slots.len() + vm.jit.funs[fi].fixed + 8 > c.own + INLINE_SLOTS { return NONE }
+    let most = c.slots.len() + vm.jit.funs[fi].fixed + 8
+    if most > c.own + GROWN_SLOTS { return NONE }
+    if !c.big && (c.outer.len() >= INLINE_DEPTH || c.taken > INLINE_ALL || vm.protos[pi].pos.len() > INLINE_OPS || most > c.own + INLINE_SLOTS || vm.jit.funs[fi].fits == 3) {
+        c.grows = c.owner
+        return NONE
+    }
     fun
+}
+
+pub fn Vm.jit_is_grown(vm: Vm, proto: u32) -> bool { vm.jit.grow_calls == 0 || (vm.jit.grown.len() > 0 && vm.jit.grown.contains(proto)) }
+
+/// Counts that a call was made which would be none with the larger limits. After many of them `fun` grows.
+pub fn Vm.jit_count_growth(mut vm: Vm, mut c: Jc, fun: u32) {
+    let label = c.a.label()
+    let id = c.new_exit(JX_GROW, 0)
+    c.exits[c.exits.len() - 1].owner = fun
+    c.stub(label, id)
+    c.a.add64_mi(mem(R15, (WORDS_GROW + fun.to_u64() % GROWERS).to_i32() * 8), -1)
+    c.a.jcc(CC_S, label)
+}
+
+/// Function `fun` starts over, at once, and may have more of what it calls as a part of its code from now on. To give each function that much
+/// would cost programs that run many functions for a short time more than it saves.
+pub fn Vm.jit_grow(mut vm: Vm, fun: u32) needs { Io } {
+    vm.jit.words[WORDS_GROW + fun.to_u64() % GROWERS] = vm.jit.grow_calls
+    let proto = vm.jit.funs[fun.to_u64()].proto
+    if (vm.jit.fun_of.lookup(proto) ?? NONE) != fun || !vm.jit.grown.insert(proto) { return }
+    if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto grows\n") }
+    let t = proto.to_u64() * JT_WORDS
+    let again = vm.jit.table[t + JT_AGAIN]
+    vm.jit_forget(fun)
+    vm.jit.table[t + JT_AGAIN] = again
+    vm.jit.table[t + JT_HEAT] = std.num.max(vm.jit.heat, HEAT_LIMIT)
 }
 
 /// Whether slot `i` can be `this` for function `fun`: leaves if it is not what it seems. A sloppy function gets the global object for undefined.
@@ -156,7 +196,7 @@ priv fn Vm.jit_know_same(mut vm: Vm, mut c: Jc, i: u64, o: u32) {
 /// frame. Makes all checks for that. NONE if not, with nothing done.
 pub fn Vm.jit_may_enter(mut vm: Vm, mut c: Jc, f: u32, r: u8) -> u32 {
     if c.noted(JR_SHAPE) >= 3 { return NONE }
-    let fun = vm.jit_callee(c, f, false)
+    let fun = vm.jit_callee(mut c, f, false)
     if fun == NONE { return NONE }
     if r != NO_REG { vm.jit_need_callee(mut c, r, fun) }
     c.need_room()
@@ -167,7 +207,7 @@ pub fn Vm.jit_may_enter(mut vm: Vm, mut c: Jc, f: u32, r: u8) -> u32 {
 pub fn Vm.jit_call_closure(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let base = c.slots.len() - argc.to_u64() - 2
     let f = c.object(base)
-    let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ { NONE } else { vm.jit_callee(c, f, false) }
+    let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ { NONE } else { vm.jit_callee(mut c, f, false) }
     if fun == NONE || !c.need(base, TY_OBJ) || !vm.jit_this_fits(mut c, base + 1, fun) { return c.call_out(argc, c.call) }
     let id = c.identity(base)
     if c.slots[base].at != AT_CONST && !(c.fact(CA_FUN, id) is .Some(g) && g.v == fun) {
@@ -216,7 +256,7 @@ pub fn Vm.jit_go_in(mut vm: Vm, mut c: Jc, fun: u32, f: u32, argc: u32, news: bo
     while c.slots.len() < high { c.push_k(.Undef) }
     for i in at..c.slots.len() { c.slots[i].dirty = c.slots[i].dirty || c.slots[i].at != AT_HOME }
     let site = Site {
-        base, low, this_at: at, target, argc, proto: g.proto, code: vm.protos[p].code_at, news, arrow, next, back: c.a.label(),
+        base, low, this_at: at, target, argc, proto: g.proto, code: vm.protos[p].code_at, news, arrow, scoped: false, next, back: c.a.label(),
     }
     // where it returns to if it gets a frame
     let id = c.new_exit(JX_SIDE, JR_SLOW)
@@ -275,18 +315,51 @@ pub fn Jc.lexical_this(mut c: Jc) {
     c.slots[i].hint = c.at.own_this
 }
 
-/// The number of the scope that the function starts with.
+/// The number of the scope that the function is in now.
 pub fn Jc.load_env(mut c: Jc, d: u8) {
     let l = c.l
     let b = c.at.base
     if b == 0 { c.a.load32(d, mem(R12, l.f_env.to_i32())); return }
+    if c.at.scoped { c.a.load32(d, scope_word(c.outer.len())); return }
     if c.fact(CA_ADDR, c.identity(b)) is .Some(f) { c.a.load32(d, mem(f.r1, l.closure_env.to_i32())); return }
-    let s = c.slots[b]
-    if s.at == AT_REG { c.a.imul_i(d, s.reg, l.obj_size.to_i32()) }
-    else if s.at == AT_CONST && s.k is .Obj(o) { c.a.imm(d, o.to_i64()); c.a.imul_i(d, d, l.obj_size.to_i32()) }
-    else if s.at == AT_BOX { c.a.fhigh(0, s.reg); c.a.fbits(d, 0); c.a.mov32(d, d); c.a.imul_i(d, d, l.obj_size.to_i32()) }
-    else { let from = c.place(b); c.a.load32(d, from.plus(8)); c.a.imul_i(d, d, l.obj_size.to_i32()) }
+    c.object_number(b, d)
+    c.a.imul_i(d, d, l.obj_size.to_i32())
     c.a.load32(d, mem_x(R13, d, 0, l.closure_env.to_i32()))
+}
+
+/// Copies the number of the object in slot `i` to `d`, without changing where it is.
+pub fn Jc.object_number(mut c: Jc, i: u64, d: u8) {
+    let s = c.slots[i]
+    if s.at == AT_REG { c.a.mov32(d, s.reg) }
+    else if s.at == AT_CONST && s.k is .Obj(o) { c.a.imm(d, o.to_i64()) }
+    else if s.at == AT_BOX { c.a.fhigh(0, s.reg); c.a.fbits(d, 0); c.a.mov32(d, d) }
+    else { let from = c.place(i); c.a.load32(d, from.plus(8)) }
+}
+
+/// Where the scope of a function without a frame is that has made one of its own: the one that `depth` calls lead to. Nobody else needs to know of it: all that could
+/// collect garbage or run other machine code makes the frames first.
+priv fn scope_word(depth: u64) -> Mem { mem(R15, (WORDS_SCOPES + depth).to_i32() * 8) }
+
+/// The scope in `r` is that of the function from here on.
+pub fn Jc.set_scope(mut c: Jc, r: u8) {
+    if c.at.base == 0 { c.a.store32(mem(R12, c.l.f_env.to_i32()), r); return }
+    c.a.store64(scope_word(c.outer.len()), r)
+    if c.at.scoped { return }
+    c.at.scoped = true
+    c.renew_build()
+}
+
+/// The frame that the function would get on the way out is another one from here on: by its scope, or by its handlers.
+pub fn Jc.renew_build(mut c: Jc) {
+    c.moves += 1
+    let sites: Vec<Site> = []
+    for b in c.builds { if b.label == c.at.build { sites = b.sites.clone() } }
+    let n = sites.len() - 1
+    sites[n] = Site { scoped: c.at.scoped, ..sites[n] }
+    for b in c.builds { if b.sites == sites && b.tries == c.tries { c.at.build = b.label; return } }
+    let label = c.a.label()
+    c.builds.push(Build { label, sites, tries: c.tries.clone() })
+    c.at.build = label
 }
 
 pub fn Jc.new_target(mut c: Jc) -> u32 {
@@ -301,7 +374,12 @@ pub fn Jc.new_target(mut c: Jc) -> u32 {
 /// The function needs its frame from here on: the path ends.
 pub fn Jc.leave_here(mut c: Jc) -> u32 {
     if c.at.sure { c.solid = c.at.fun; c.failed = true; return NONE }
-    let l = c.side(JR_SLOW)
+    if c.grows == NONE { let l = c.side(JR_SLOW); c.a.jmp(l); return NONE }
+    // (one of its own, whose code counts)
+    let l = c.a.label()
+    let id = c.new_exit(JX_SIDE, JR_SLOW)
+    c.exits[c.exits.len() - 1].grows = true
+    c.stub(l, id)
     c.a.jmp(l)
     NONE
 }
@@ -322,6 +400,7 @@ pub fn Jc.return_here(mut c: Jc) -> u32 {
             c.push_copy_of(i)
         }
     }
+    while c.has_tries() { let _ = c.tries.try_pop() }
     let v = c.top()
     // its place, and those of the locals, are about to go
     if c.slots[v].at == AT_SLOT && c.slots[v].disp.to_u64() >= base { c.box_up(v) }
@@ -365,11 +444,12 @@ pub fn Jc.write_builds(mut c: Jc) {
 /// One of them. In a piece of its own (`Vm.jit_write_exit`), `Site.back` counts from `room`; otherwise that is 0.
 pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
     let l = c.l
-    c.write_tries(b.tries, RBX)
+    c.write_tries(b.tries, 0, RBX)
     // rax and rdx are for `leave`. rcx: where the locals of the frame that there is begin
     c.a.load32(RCX, mem(R12, l.f_locals.to_i32()))
     let n = b.sites.len()
     for j in 0..n {
+        if j > 0 && b.tries.len() > 0 { c.write_tries(b.tries, j.to_u32(), RBX); c.a.load32(RCX, mem(R12, l.f_locals.to_i32() - l.frame_size.to_i32() * j.to_i32())) }
         let s = b.sites[j]
         c.a.store32_i(mem(R12, l.f_pc.to_i32()), s.next.to_i32())
         c.a.add_i(R12, l.frame_size.to_i32())
@@ -379,7 +459,7 @@ pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
         c.a.store64(mem(R12, l.f_func.to_i32() + 8), RDI)
         c.a.imul_i(RDI, RDI, l.obj_size.to_i32())
         c.a.add(RDI, R13)
-        c.a.load32(RSI, mem(RDI, l.closure_env.to_i32()))
+        c.a.load32(RSI, if s.scoped { scope_word(j + 1) } else { mem(RDI, l.closure_env.to_i32()) })
         c.a.store32(mem(R12, l.f_env.to_i32()), RSI)
         let this = if s.arrow { mem(RDI, l.closure_this.to_i32()) } else { c.home(s.this_at) }
         c.a.load8(RSI, this)
@@ -416,6 +496,7 @@ pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
             c.a.bind(none)
         }
     }
+    c.write_tries(b.tries, n.to_u32(), RBX)
     c.a.add64_mi(mem(R15, l.v_frames + 8), n.to_i32())
     c.a.add_i(R14, (b.sites[n - 1].low * 16).to_i32())
     c.a.jmp_to(c.leave)

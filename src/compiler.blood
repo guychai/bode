@@ -301,6 +301,8 @@ pub fn Compiler.patch_here(mut c: Compiler, at: u32) {
     c.patch(at, h)
 }
 
+priv fn Compiler.patch_all(mut c: Compiler, all: Vec<u32>) { for j in all { c.patch_here(j) } }
+
 pub fn Compiler.atom(c: Compiler, pool_id: u32) -> u32 { c.atoms[pool_id.to_u64()] }
 
 pub fn Compiler.node(c: Compiler, i: u32) -> N { c.ast.nodes[i.to_u64()].n }
@@ -736,6 +738,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 needs { Stack } fails { Synt
     c.stop_at(c.ast.size, true)
     let _ = c.emit(Op.Return)
     c.finish_fn(top, idx, false)
+    if c.ast.funcs[top.to_u64()].is_async { c.returns_promise(idx.to_u64()) }
     idx
 }
 
@@ -879,6 +882,20 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     }
     c.class_fn_declare(f.kind)
     let has_env = c.scopes[fsi].has_env
+    // The arguments stay where the caller put them if the code begins with these (fuse.blood, args_in_place): that is before anything can be seen
+    let first: u32 = 0
+    if f.simple_params && !has_args_binding {
+        while first < f.params.len {
+            let p = c.item(f.params, first)
+            let .Ident(id) = c.node(p) else { break }
+            let .Local { slot, .. } = c.resolve(c.atom(id)) else { break }
+            if slot != first { break }
+            c.set_pos(p)
+            let _ = c.emit(Op.GetArg(first))
+            let _ = c.emit(Op.PutLocal(slot))
+            first += 1
+        }
+    }
     if has_env {
         let _ = c.emit(Op.PushEnv(c.scopes[fsi].env_size))
         c.scopes[fsi].start = c.here()
@@ -917,7 +934,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
         c.emit_init_name(args_atom)
     }
     // Parameters
-    for i in 0..f.params.len {
+    for i in first..f.params.len {
         let p = c.item(f.params, i)
         c.set_pos(p)
         match c.node(p) {
@@ -985,11 +1002,13 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     }
     c.ast.funcs[fi.to_u64()].uses_arguments = has_args_binding
     c.finish_fn(fi, idx, has_env)
-    if f.is_async && !f.is_generator {
-        let i = idx.to_u64()
-        for k in 0..c.protos[i].code.len() { if c.protos[i].code[k] is .Return { c.protos[i].code[k] = .ReturnAsync } }
-    }
+    if f.is_async && !f.is_generator { c.returns_promise(idx.to_u64()) }
     idx + c.proto_base
+}
+
+/// Every `return` in the finished function `i` settles a promise.
+pub fn Compiler.returns_promise(mut c: Compiler, i: u64) {
+    for k in 0..c.protos[i].code.len() { if c.protos[i].code[k] is .Return { c.protos[i].code[k] = .ReturnAsync } }
 }
 
 // ---------------------------------------------------------------- statements
@@ -1047,21 +1066,21 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             c.count_never_after(s)
         },
         .If { cond, cons, alt } => {
-            c.compile_expr(cond)?
             c.cv_reset()
+            let no: Vec<u32> = []
+            c.compile_condition(cond, false, mut no)?
             c.mute_after(cons)
             c.mute_after(alt)
-            let j = c.emit(Op.JmpIfFalse(0))
             c.count_node(cons)
             c.compile_stmt(cons)?
             if alt != NONE {
                 let j2 = c.emit(Op.Jmp(0))
-                c.patch_here(j)
+                c.patch_all(no)
                 if c.marks.on { c.count_range(c.ast.nodes[cons.to_u64()].end, c.ast.nodes[alt.to_u64()].end) }
                 c.compile_stmt(alt)?
                 c.patch_here(j2)
             } else {
-                c.patch_here(j)
+                c.patch_all(no)
             }
             c.count_after(s)
         },
@@ -1082,14 +1101,14 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             let bi = c.push_breakable(labels, true)
             let top = c.here()
             c.stop_at_expr(cond)
-            c.compile_expr(cond)?
-            let j = c.emit(Op.JmpIfFalse(0))
+            let no: Vec<u32> = []
+            c.compile_condition(cond, false, mut no)?
             c.mute_after(body)
             c.count_node(body)
             c.compile_stmt(body)?
             c.patch_continues(bi, top)
             let _ = c.emit(Op.Jmp(top))
-            c.patch_here(j)
+            c.patch_all(no)
             c.pop_breakable(bi, NONE)
             c.count_after(s)
         },
@@ -1103,8 +1122,9 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             let ct = c.here()
             c.patch_continues(bi, ct)
             c.stop_at_expr(cond)
-            c.compile_expr(cond)?
-            let _ = c.emit(Op.JmpIfTrue(top))
+            let yes: Vec<u32> = []
+            c.compile_condition(cond, true, mut yes)?
+            for j in yes { c.patch(j, top) }
             c.pop_breakable(bi, NONE)
             c.count_after(s)
         },
@@ -1396,11 +1416,10 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     if per_iter { let _ = c.emit(Op.CopyEnv) }
     let bi = c.push_breakable(labels, true)
     let top = c.here()
-    let jexit: u32 = NONE
+    let no: Vec<u32> = []
     if cond != NONE {
         c.stop_at_expr(cond)
-        c.compile_expr(cond)?
-        jexit = c.emit(Op.JmpIfFalse(0))
+        c.compile_condition(cond, false, mut no)?
     }
     c.mute_after(body)
     c.count_node(body)
@@ -1414,7 +1433,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         let _ = c.emit(Op.Pop)
     }
     let _ = c.emit(Op.Jmp(top))
-    if jexit != NONE { c.patch_here(jexit) }
+    c.patch_all(no)
     c.pop_breakable(bi, NONE)
     if disposing is .Some((d, is_async)) { c.end_dispose(d, is_async)? }
     if lexical {
@@ -1791,12 +1810,12 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             let at = e
             while c.node(at) is .Cond { cond, cons, alt } {
                 c.set_pos(at)
-                c.compile_expr(cond)?
-                let j = c.emit(Op.JmpIfFalse(0))
+                let no: Vec<u32> = []
+                c.compile_condition(cond, false, mut no)?
                 c.count_from_token(cond, cons)
                 c.compile_expr(cons)?
                 ends.push(c.emit(Op.Jmp(0)))
-                c.patch_here(j)
+                c.patch_all(no)
                 c.count_from_token(cons, alt)
                 at = alt
             }
@@ -1870,6 +1889,39 @@ priv fn Compiler.number_of(c: Compiler, e: u32, depth: u32) -> Option<f64> {
         },
         _ => .None,
     }
+}
+
+/// Evaluates `e` for nothing but a jump, which is taken when it is true or false as `when` says, and is noted in `out`. What `&&`, `||` and `!` in it
+/// give is never made.
+priv fn Compiler.compile_condition(mut c: Compiler, e: u32, when: bool, mut out: Vec<u32>) needs { Stack } fails { SyntaxError } {
+    let at = c.unparen(e)
+    match c.node(at) {
+        .Unary { op, arg } if op == P_BANG => { c.compile_condition(arg, !when, mut out)?; return },
+        .Logical { op, l, r } if (op == P_AND || op == P_OR) && c.is_short(l) => {
+            // what the left side has to be for the right one not to count: then all of it is just that
+            let decides = op == P_OR
+            if decides == when { c.compile_condition(l, when, mut out)? }
+            let past: Vec<u32> = []
+            if decides != when { c.compile_condition(l, decides, mut past)? }
+            c.count_from_token(l, r)
+            c.compile_condition(r, when, mut out)?
+            c.patch_all(past)
+            return
+        },
+        _ => {},
+    }
+    c.compile_expr(at)?
+    out.push(c.emit(if when { Op.JmpIfTrue(0) } else { Op.JmpIfFalse(0) }))
+}
+
+/// Not a chain of hundreds of operators, which `compile_operators` does without a call for each.
+priv fn Compiler.is_short(c: Compiler, e: u32) -> bool {
+    let at = e
+    for i in 0..100 {
+        let _ = i
+        match c.node(at) { .Logical { l, .. } | .Binary { l, .. } => at = l, _ => return true }
+    }
+    false
 }
 
 /// `a + b + c ...`: from the innermost, on the left, outwards, without a call for each.
