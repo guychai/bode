@@ -67,7 +67,9 @@ A program without workers, `main` before the branch against the prototype: empty
 
 Tests: of 186 tests of the areas worker, webworker, broadcastchannel, messagechannel, atomics and addons with workers, 175 pass with the template and 180 with processes. All six failures with processes are outside of `tests/node/passing.txt`. Only with the
 template fail `addons/async-cleanup-hook`, `addons/uv-thread-name`, `node-api/test_worker_terminate` (crash), `test-worker-init-failure` (waits for ever), `test-worker-fs-mkstemp-terminate`. They need an address space without limit, 516 MB for each thread.
-About 8,500 workers of the final build under `churn.mjs` and `stress.mjs`, a part of them ended early, gave no wrong result. test262, `jitfuzz`, `packagetest` and the whole of Node's tests were not run.
+About 8,500 workers of the final build under `churn.mjs` and `stress.mjs`, a part of them ended early, gave no wrong result. Without workers: `packagetest` 33 of 33, and the 667 tests of Node that the change for processes touches (areas process, child-process, cluster, module-hooks, es-module) without a regression.
+`jitfuzz` twice ran into its
+time limit, so there is no full run of it; the one difference it showed (seed 272) is there on `main` as well. test262 and the whole of Node's tests were not run.
 
 ## What the prototype taught
 
