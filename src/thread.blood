@@ -17,7 +17,7 @@
 ///     threadJoin(number, whether not to wait): [exit code, signal] as waitpid() has them, or undefined while it runs
 namespace bode
 
-// What all engines share: a mutex, the threads that wait for an engine, the pools of threads that wait for one, and which descriptors
+// What all engines share: a mutex, the thread that waits for an engine or 0, the pools of threads that wait for one, and which descriptors
 // belong to a worker, one byte for each, as far as the list goes.
 const PR_MUTEX: u64 = 0
 priv const PR_IDLE: u64 = 64
@@ -26,7 +26,7 @@ priv const PR_FDS: u64 = 80
 priv const PR_FDS_LEN: u64 = 88
 /// The variable TZ of the main thread, which is that of all, as a text that is never freed.
 priv const PR_ZONE: u64 = 96
-/// How many threads there are for engines, those that wait for one included.
+/// How many threads there are for engines, the one that waits for one included.
 priv const PR_THREADS: u64 = 104
 /// The templates of engines (template.blood): a condition that tells of a change, a counter, the file that has them, as its descriptor + 1 (or ~0: there is none), the
 /// thread whose descriptor that is (0: of all), which parts of it are in use, how many engines run or are about to, and the places for them.
@@ -39,19 +39,18 @@ const PR_LIVE: u64 = 208
 const PR_PLACES: u64 = 216
 priv const PR_SIZE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
 
-// A thread: the condition it waits at, its next engine, the block above, the next thread that waits, the size of its stack.
+// A thread: the condition it waits at, its next engine, the block above, the size of its stack.
 priv const TH_COND: u64 = 0
 priv const TH_JOB: u64 = 64
 priv const TH_PROCESS: u64 = 72
-priv const TH_NEXT: u64 = 80
-priv const TH_STACK: u64 = 88
+priv const TH_STACK: u64 = 80
 /// A time, as cond_timedwait() has it.
-priv const TH_UNTIL: u64 = 96
-priv const TH_SIZE: u64 = 112
+priv const TH_UNTIL: u64 = 88
+priv const TH_SIZE: u64 = 104
 
 /// How many heaps the C library may have for all threads.
 priv const HEAPS: u64 = 4
-/// So long a thread waits for its next engine; when it was the last that ran, the templates go, too.
+/// So long the last thread waits for another engine, and so long templates stay when none runs.
 priv const IDLE_SECONDS: u64 = 10
 
 // One engine: descriptors of its socket and its end, how it ended, and its arguments and environment, each ended by a zero.
@@ -196,53 +195,48 @@ pub fn Vm.fd_close(mut vm: Vm, fd: i64) -> i64 needs { Io } {
 
 // ---------------------------------------------------------------- the thread
 
-/// Takes a thread out of the list of those that wait; with the mutex held.
-priv fn leave_idle(p: u64, t: u64) needs { Native, std.Unsafe } {
-    let at = p + PR_IDLE
-    while peek64(at) != t { at = peek64(at) + TH_NEXT }
-    poke64(at, peek64(t + TH_NEXT))
-    poke64(p + PR_THREADS, peek64(p + PR_THREADS) - 1)
-}
-
-/// The whole program of a thread: one engine after the other, until none has come for a while.
+/// The whole program of a thread: an engine, and if no other runs then, the next one that comes within a while.
+///
+/// What Blood's allocator keeps for a thread, up to some megabytes, goes back when the thread ends and not before. So only one thread ever waits.
 @export("bode_worker_thread")
 pub fn worker_thread(t: u64) -> u64 {
     provide { std.Unsafe } { provide { std.sys.Host, Libc, Native, Stack, bode.sql.Os } {
         let (p, size) = (peek64(t + TH_PROCESS), peek64(t + TH_STACK))
-        let on = true
-        while on {
+        while peek64(t + TH_JOB) != 0 {
             run_engine(p, peek64(t + TH_JOB), stack_here(), size)
-            // what is free now goes back to the system: of the heap, and of the stack (MADV_DONTNEED)
-            let trim = Native.dlsym(0, c"malloc_trim")
-            if trim != 0 { let _ = Native.call1(trim, 0) }
-            let low = (stack_here() & ~4095) - size + STACK_EDGE * 2
-            let _ = Native.madvise(low, size - STACK_EDGE * 3, 4)
+            // what is free now goes back to the system
+            let _ = std.mem.trim_heap()
             let _ = Native.mutex_lock(p + PR_MUTEX)
             poke64(t + TH_JOB, 0)
-            poke64(t + TH_NEXT, peek64(p + PR_IDLE))
-            poke64(p + PR_IDLE, t)
             poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
-            if Native.clock_gettime(0, t + TH_UNTIL) == 0 {
-                poke64(t + TH_UNTIL, peek64(t + TH_UNTIL) + IDLE_SECONDS)
-                let over: i32 = 0
-                while peek64(t + TH_JOB) == 0 && over == 0 { over = Native.cond_timedwait(t + TH_COND, p + PR_MUTEX, t + TH_UNTIL) }
-            }
-            // nobody needs this thread, and when no engine runs any more, nobody needs the templates
-            if peek64(t + TH_JOB) == 0 {
-                on = false
-                leave_idle(p, t)
-                let unused = if peek64(p + PR_LIVE) == 0 { take_templates(p) } else { [] }
-                let _ = Native.mutex_unlock(p + PR_MUTEX)
-                for at in unused { drop_template(p, at) }
-                if unused.len() > 0 && trim != 0 { let _ = Native.call1(trim, 0) }
-                let _ = Native.mutex_lock(p + PR_MUTEX)
-            }
+            if peek64(p + PR_LIVE) == 0 && peek64(p + PR_IDLE) == 0 { wait_for_job(p, t, size) }
+            if peek64(t + TH_JOB) == 0 { poke64(p + PR_THREADS, peek64(p + PR_THREADS) - 1) }
             let _ = Native.mutex_unlock(p + PR_MUTEX)
         }
         let _ = Native.cond_destroy(t + TH_COND)
         Native.free(t)
         0
     } }
+}
+
+/// Waits for the next engine, with the mutex held. If none has come after IDLE_SECONDS and none runs, nobody needs the templates.
+priv fn wait_for_job(p: u64, t: u64, size: u64) needs { Io } {
+    // the stack that was used goes back, too (MADV_DONTNEED)
+    let low = (stack_here() & ~4095) - size + STACK_EDGE * 2
+    let _ = Native.madvise(low, size - STACK_EDGE * 3, 4)
+    if Native.clock_gettime(0, t + TH_UNTIL) != 0 { return }
+    poke64(t + TH_UNTIL, peek64(t + TH_UNTIL) + IDLE_SECONDS)
+    poke64(p + PR_IDLE, t)
+    let over: i32 = 0
+    while peek64(t + TH_JOB) == 0 && over == 0 { over = Native.cond_timedwait(t + TH_COND, p + PR_MUTEX, t + TH_UNTIL) }
+    if peek64(t + TH_JOB) != 0 { return }
+    poke64(p + PR_IDLE, 0)
+    if peek64(p + PR_LIVE) != 0 { return }
+    let unused = take_templates(p)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    for at in unused { drop_template(p, at) }
+    let _ = std.mem.trim_heap()
+    let _ = Native.mutex_lock(p + PR_MUTEX)
 }
 
 /// The parts of a text that end with a zero.
@@ -453,7 +447,7 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     poke64(p + PR_LIVE, peek64(p + PR_LIVE) + 1)
     let t = peek64(p + PR_IDLE)
     if t != 0 {
-        poke64(p + PR_IDLE, peek64(t + TH_NEXT))
+        poke64(p + PR_IDLE, 0)
         poke64(t + TH_JOB, job)
         let _ = Native.cond_signal(t + TH_COND)
     }

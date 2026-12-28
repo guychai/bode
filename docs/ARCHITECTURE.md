@@ -660,8 +660,8 @@ there are templates of engines, below. Processes stay the default until threads 
   a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
-  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
-  since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
+  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
+  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Its threads of the pool wait for the next engine that wants some.
 - **Templates** (`src/template.blood`, whose head says how lists are shared). To start an engine is to run the runtime's modules, with the same result for every worker
   with the same options. So one worker leaves a copy of its tables behind before it hears what it is to run, and later ones begin with that: large
   tables are mapped privately, so that only pages that are written to take memory, and texts and syntax trees are read in place, write-protected.
