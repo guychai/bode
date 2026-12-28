@@ -233,8 +233,9 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **The rest is freed in slices** at the stops, every 20,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
-- **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those, and objects that caches know by number (`watched`),
-  are freed at a stop, and their places are used only after the next collection.
+- **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
+  are used only after the next collection.
+- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: when one of that list has died, the collection advances `vm.epoch`, once.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`).
 
 ### The limit of the heap

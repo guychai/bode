@@ -17,6 +17,7 @@ const makers = [
   (n) => { const a = [n, n + 1]; const b = Array.from({ length: n % 90 }, (_, i) => i ^ n); return () => a[1] === n + 1 && b.every((x, i) => x === (i ^ n)); },
   (n) => { const m = new Map([[n, 'x' + n], ['k', { n }]]); const s = new Set([n, n + 1]); return () => m.get(n) === 'x' + n && m.get('k').n === n && s.has(n + 1) && s.size === 2; },
   (n) => { const g = count(n % 7 + 2); g.next(); return () => { const r = g.next(); return r.done || typeof r.value === 'number'; }; },
+  (n) => { var never, later; const get = () => never === undefined && later === n; if (n < 0) never = n; const early = later === undefined; later = n; return () => early && get(); },
   (n) => { const u = new Uint32Array(n % 50 + 1).fill(n); return () => u.every((x) => x === n); },
   (n) => { const b = Buffer.alloc(n % 3000 + 1, n & 255); return () => b[b.length - 1] === (n & 255) && b[0] === (n & 255); },
   (n) => { const o = new Shape(n); return () => o.sum === n * 3 && o.name === 'shape ' + n && o.list[4] === n + 4; },
