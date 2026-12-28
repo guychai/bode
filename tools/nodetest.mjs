@@ -72,6 +72,14 @@ function collect() {
 }
 
 const isAddonTest = (file) => ADDON_SUITES.some((s) => file.startsWith(`${s}/`));
+/** Tests elsewhere that load an addon of those suites skip themselves when it is not built, so in a shard or a run of few tests they would not run. */
+const allAddons = [];
+function addonsNamedIn(file) {
+  const src = fs.readFileSync(path.join(TEST, file), 'utf8');
+  if (!/\baddons\b|\b(js-native|node)-api\b/.test(src)) return [];
+  if (allAddons.length === 0) allAddons.push(...ADDON_SUITES.flatMap(addonDirs));
+  return allAddons.filter((dir) => new RegExp(`['"/]${RegExp.escape(path.basename(dir))}['"/]`).test(src));
+}
 let notBuilt = new Map(); // directories of addons that could not be built
 /** Why the addons of a test are out of scope, or null: bode has no OpenSSL that they could call. */
 function wrongAddon(file) {
@@ -179,7 +187,7 @@ if (o.merge.length > 0) {
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
   // a library of V8's API is only built for tests that load it without calling it
-  notBuilt = await buildAddons(new Set([...tests.filter((t) => isAddonTest(t)).map((t) => path.dirname(t)).filter((d) => !wrongAddon(`${d}/x`)),
+  notBuilt = await buildAddons(new Set([...tests.flatMap((t) => (isAddonTest(t) ? [path.dirname(t)] : addonsNamedIn(t))).filter((d) => !wrongAddon(`${d}/x`)),
     ...Object.entries(FIXTURES).filter(([suite]) => tests.some((t) => t.startsWith(`${suite}/`))).map(([, dir]) => dir)]));
   for (const [dir, errors] of notBuilt) if (Object.values(FIXTURES).includes(dir)) { console.error(`${dir}: ${Object.values(errors)[0]}`); process.exit(2); }
   let next = 0;
@@ -203,8 +211,10 @@ if (o.out) fs.writeFileSync(o.out, JSON.stringify(results));
 
 const by = (s) => results.filter((r) => r.status === s);
 if (o.failures || o.verbose) for (const r of by('fail')) console.log(`${r.file}: ${r.why}${r.output ? `\n${r.output}` : ''}`);
-const pass = by('pass'), fail = by('fail');
-console.log(`${pass.length} / ${pass.length + fail.length} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
+// tests whose result says nothing about bode, with the reason: they are not counted as passed, whatever they do
+const leftOut = new Map(fs.readFileSync(path.join(OUT_DIR, 'left-out.txt'), 'utf8').split('\n').filter((l) => l && l[0] !== '#').map((l) => [l.slice(0, l.indexOf(': ')), l.slice(l.indexOf(': ') + 2)]));
+const pass = by('pass').filter((r) => !leftOut.has(r.file)), fail = by('fail'), count = by('pass').length + fail.length;
+console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
 
 const passingFile = path.join(OUT_DIR, 'passing.txt');
 if (o.compare && fs.existsSync(passingFile)) {
@@ -233,11 +243,15 @@ if (o.save) {
 
 Suites: ${SUITES.join(', ')} of Node v26.15.1. Written by \`tools/nodetest.mjs --save\`.
 
-**${pass.length} / ${pass.length + fail.length} passed.** ${by('selfskip').length} tests skipped themselves (mostly for lack of OpenSSL or Intl) and ${by('na').length} test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**${pass.length} / ${count} passed.** ${by('selfskip').length} tests skipped themselves (mostly for lack of OpenSSL or Intl) and ${by('na').length} test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
 ${rows.join('\n')}
+
+Tests that say nothing about bode, whether they pass or fail (\`left-out.txt\`), and are not counted as passed:
+
+${[...leftOut].map(([file, why]) => `- \`${file}\`: ${why}`).join('\n')}
 `);
 }
 process.exit();

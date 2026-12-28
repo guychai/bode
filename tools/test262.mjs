@@ -158,7 +158,7 @@ function firstLine(s) {
 
 async function main() {
   const o = parseArgs(process.argv.slice(2));
-  if (!fs.existsSync(o.bin)) { console.error(`missing ${o.bin}; run 'blood build' first`); process.exit(2); }
+  if (!o.merge.length && !fs.existsSync(o.bin)) { console.error(`missing ${o.bin}; run 'blood build' first`); process.exit(2); }
   const files = [];
   if (!o.merge.length) { expectSource(); expectJit(o.bin, ["--engine"]); }
   if (!o.merge.length) for (const p of o.paths) walk(p, files);

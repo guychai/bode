@@ -2,23 +2,23 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5786 / 5859 passed.** 178 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5804 / 5877 passed.** 160 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
-| http | 432 | 435 | 2 | 2 |
-| fs | 367 | 367 | 12 | 22 |
+| http | 433 | 436 | 1 | 2 |
+| fs | 366 | 367 | 12 | 22 |
 | http2 | 327 | 327 | 1 | 1 |
-| tls | 239 | 246 | 15 | 6 |
+| tls | 251 | 258 | 3 | 6 |
 | es-module | 243 | 245 | 1 | 5 |
 | stream | 236 | 236 | 0 | 4 |
 | net | 175 | 178 | 0 | 3 |
-| crypto | 161 | 165 | 13 | 6 |
+| crypto | 162 | 166 | 12 | 6 |
 | worker | 147 | 148 | 0 | 7 |
 | vfs | 124 | 124 | 0 | 3 |
 | child | 116 | 117 | 2 | 3 |
 | module-hooks | 113 | 113 | 0 | 0 |
-| test-runner | 107 | 107 | 4 | 0 |
+| test-runner | 110 | 110 | 1 | 0 |
 | repl | 103 | 104 | 2 | 3 |
 | vm | 104 | 104 | 0 | 0 |
 | process | 101 | 103 | 2 | 0 |
@@ -30,9 +30,9 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | webcrypto | 81 | 82 | 1 | 3 |
 | dgram | 81 | 81 | 0 | 3 |
 | permission | 77 | 78 | 3 | 3 |
+| https | 76 | 76 | 0 | 0 |
 | inspector | 75 | 76 | 2 | 2 |
 | client-proxy | 75 | 75 | 0 | 0 |
-| https | 75 | 75 | 1 | 0 |
 | addons | 69 | 71 | 1 | 11 |
 | diagnostics | 71 | 71 | 1 | 0 |
 | whatwg | 71 | 71 | 0 | 11 |
@@ -103,3 +103,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | socket | 5 | 5 | 0 | 0 |
 | stdio | 5 | 5 | 0 | 0 |
 | webstream | 5 | 5 | 0 | 0 |
+
+Tests that say nothing about bode, whether they pass or fail (`left-out.txt`), and are not counted as passed:
+
+- `parallel/test-fs-readfile-one-roundtrip.js`: it wants the program's own /proc/self/maps to be longer than 4096 characters, as an example of a file whose size the system gives as 0. bode loads so few libraries that its map has about 3300, and it passes or fails with the length of the path that bode lies in. With a longer path the whole test passes.

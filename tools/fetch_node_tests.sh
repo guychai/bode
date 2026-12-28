@@ -4,10 +4,12 @@ set -eu
 tag=v26.15.1
 cd "$(dirname "$0")/../third_party"
 if [ -d node ]; then echo "third_party/node already exists"; exit 0; fi
-git clone -q --depth 1 --filter=blob:none --sparse --branch "$tag" https://github.com/nodejs/node.git node
+rm -rf node.part # of a run that was stopped
+git clone -q --depth 1 --filter=blob:none --sparse --branch "$tag" https://github.com/nodejs/node.git node.part
 # besides the tests themselves: files that some of them read, and the headers addons are compiled with
-git -C node sparse-checkout set --no-cone '/*' '!/*/' '/test/' '/benchmark/' '/doc/api/' '/doc/changelogs/' '/doc/node.1' \
+git -C node.part sparse-checkout set --no-cone '/*' '!/*/' '/test/' '/benchmark/' '/doc/api/' '/doc/changelogs/' '/doc/node.1' \
   '/doc/contributing/internal-api.md' '/tools/pseudo-tty.py' '/tools/test.py' '/tools/utils.py' '/tools/icu/' \
   '/deps/acorn/' '/deps/corepack/' '/deps/npm/package.json' '/deps/uv/include/' '/deps/v8/include/' \
   '/src/node.h' '/src/node_buffer.h' '/src/node_object_wrap.h' '/src/node_version.h' '/deps/zlib/zlib.h' '/deps/zlib/zconf.h' '/deps/zlib/chromeconf.h' '/src/node_options.cc' '/src/node_api*' '/src/js_native_api*'
+mv node.part node
 echo "fetched Node $tag tests"
