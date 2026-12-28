@@ -641,7 +641,8 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
   since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
-- **Address space.** Stacks are 516 MB each, of which only what is used takes memory, and 1 % of the address space where that is limited (17 MB at least).
+- **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
+  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
 - **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
   (`src/napi_shim.blood`). In the main thread both work as always.
 - **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.

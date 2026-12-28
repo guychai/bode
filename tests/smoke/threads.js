@@ -22,7 +22,7 @@ inThread.descriptors = () => {
 };
 inThread.environment = () => {
   process.env.A = '2'; process.env.NEW = 'x'; delete process.env.GONE;
-  parentPort.postMessage([process.env.A, process.env.GONE, process.env.KEEP, Object.keys(process.env).sort().join(), new Date(0).getHours() === 0 || process.env.TZ === undefined]);
+  parentPort.postMessage([process.env.A, process.env.GONE, process.env.KEEP, Object.keys(process.env).sort().join(), new Date(0).getHours(), Intl.DateTimeFormat().resolvedOptions().timeZone]);
 };
 inThread.refused = () => {
   const text = (f) => { try { f(); return 'no error'; } catch (e) { return `${e.code}: ${e.message}`; } };
@@ -71,7 +71,7 @@ const open = () => fs.readdirSync('/proc/self/fd').length;
 
 if (!isMainThread) { inThread[workerData?.what]?.(); return; }
 if (!process.env.BODE_THREADS) {
-  const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: '1,log', KEEP: 'main' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
+  const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: '1,log', KEEP: 'main', TZ: 'Asia/Tokyo' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
   process.stderr.write(r.stderr);
   // the only descriptors that the wrong side tried to close are those of the test below
   assert.strictEqual(r.stderr.split('\n').filter((l) => /not this thread's to close/.test(l)).length, 4);
@@ -98,9 +98,9 @@ if (!process.env.BODE_THREADS) {
   assert.throws(() => fs.fstatSync(kept), { code: 'EBADF' });
   fs.closeSync(fd);
 
-  // each has an environment of its own
+  // each has an environment of its own, but the time zone is that of the process
   const e = await run('environment', {}, { env: { A: '1', GONE: 'y', TZ: 'UTC' } });
-  assert.deepStrictEqual(e.got, [['2', undefined, undefined, 'A,NEW,TZ', true]]);
+  assert.deepStrictEqual(e.got, [['2', undefined, undefined, 'A,NEW,TZ', 9, 'Asia/Tokyo']]);
   assert.strictEqual(process.env.KEEP, 'main');
   assert.strictEqual(process.env.NEW, undefined);
 

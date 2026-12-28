@@ -22,7 +22,11 @@ priv const PR_IDLE: u64 = 64
 const PR_POOLS: u64 = 72
 priv const PR_FDS: u64 = 80
 priv const PR_FDS_LEN: u64 = 88
-priv const PR_SIZE: u64 = 96
+/// The variable TZ of the main thread, which is that of all, as a text that is never freed.
+priv const PR_ZONE: u64 = 96
+/// How many threads there are for engines, those that wait for one included.
+priv const PR_THREADS: u64 = 104
+priv const PR_SIZE: u64 = 112
 
 // A thread: the condition it waits at, its next engine, the block above, the next thread that waits, the size of its stack.
 priv const TH_COND: u64 = 0
@@ -50,6 +54,8 @@ priv const THREAD_STACK_LEAST: u64 = 0x1100000
 priv const THREAD_STACK_PART: u64 = 100
 /// Not known to be the thread's: thread-local memory and what the C library keeps at the top.
 priv const STACK_EDGE: u64 = 0x40000
+/// Addresses that an engine takes beside its stack, where they are limited: machine code, tables, and the C library's memory for a thread.
+priv const ENGINE_ROOM: u64 = 0x8000000
 priv const FDS_MOST: u64 = 0x400000
 
 pub struct ThreadState {
@@ -94,6 +100,16 @@ pub fn Vm.env_var(vm: Vm, name: str) -> Option<str> needs { Io } {
     let .Some(i) = vm.env_find(name) else { return .None }
     let text = try vm.node.own.env[i].1.to_str()
     if text is .Ok(t) { .Some(t.clone()) } else { .None }
+}
+
+/// The variable TZ that counts: as in Node, the one of the process and not the thread's own.
+pub fn Vm.zone_var(vm: Vm) -> str needs { Io } {
+    if vm.in_thread() { text_at(peek64(vm.node.own.process + PR_ZONE)) } else { std.sys.Env.var("TZ") ?? "" }
+}
+
+/// In the main thread, after a change of TZ: tells the others.
+pub fn Vm.zone_changed(mut vm: Vm) needs { Io } {
+    if vm.node.own.process != 0 { poke64(vm.node.own.process + PR_ZONE, c_copy(std.sys.Env.var("TZ") ?? "")) }
 }
 
 /// Where a variable is in the thread's copy.
@@ -292,6 +308,9 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         let list = Native.calloc(len, 1)
         if list != 0 { poke64(p + PR_FDS, list); poke64(p + PR_FDS_LEN, len) }
         vm.node.own.process = p
+        // the C library reads the variable now, and then only when the main thread changes it
+        Libc.tzset()
+        vm.zone_changed()
     }
     vm.node.own.process
 }
@@ -311,10 +330,24 @@ priv fn free_engine(job: u64) needs { Native, std.Unsafe } {
     Native.free(job)
 }
 
+/// Whether one more thread fits into the address space, an eighth of which stays free: without addresses for its memory an engine ends
+/// the whole program. Threads that have just begun do not take all of their share yet, so those are counted, too.
+priv fn Vm.thread_fits(vm: Vm, size: u64, limit: u64) -> bool needs { Io } {
+    let (_, text) = vm.read_whole(b"/proc/self/statm")
+    let pages: u64 = 0
+    for c in text { if c < 48 || c > 57 { break }; pages = pages * 10 + (c - 48).to_u64() }
+    let used = std.num.max(pages * 4096, peek64(vm.node.own.process + PR_THREADS) * (size + ENGINE_ROOM))
+    used + size + ENGINE_ROOM < limit / 8 * 7
+}
+
 /// A thread of its own for an engine; false when there can be none.
-priv fn new_thread(p: u64, job: u64) -> bool needs { Io } {
-    let room = sys_space_limit()
-    let size = if room == std.u64.MAX { THREAD_STACK } else { std.num.clamp(room / THREAD_STACK_PART, THREAD_STACK_LEAST, THREAD_STACK) & ~0xFFFF }
+priv fn Vm.new_thread(mut vm: Vm, p: u64, job: u64) -> bool needs { Io } {
+    let limit = sys_space_limit()
+    let size = THREAD_STACK
+    if limit != std.u64.MAX {
+        size = std.num.clamp(limit / THREAD_STACK_PART, THREAD_STACK_LEAST, THREAD_STACK) & ~0xFFFF
+        if !vm.thread_fits(size, limit) { return false }
+    }
     let t = Native.calloc(1, TH_SIZE)
     let _ = Native.cond_init(t + TH_COND, 0)
     poke64(t + TH_JOB, job)
@@ -327,8 +360,11 @@ priv fn new_thread(p: u64, job: u64) -> bool needs { Io } {
     let ok = start_quiet_thread(std.ffi.CFn.raw(Native.at_worker()), t, attr)
     let _ = Native.call1(Native.dlsym(0, c"pthread_attr_destroy"), attr)
     Native.free(attr)
-    if !ok { Native.free(t) }
-    ok
+    if !ok { Native.free(t); return false }
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(p + PR_THREADS, peek64(p + PR_THREADS) + 1)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    true
 }
 
 /// The socket `fd` is the thread's from here on, unless it fails.
@@ -351,7 +387,7 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
         let _ = Native.cond_signal(t + TH_COND)
     }
     let _ = Native.mutex_unlock(p + PR_MUTEX)
-    if t == 0 && !new_thread(p, job) {
+    if t == 0 && !vm.new_thread(p, job) {
         free_engine(job)
         let _ = try Libc.close(event)
         vm.fd_opened(fd)
