@@ -48,7 +48,9 @@ Least of three runs, taking turns, on a machine busy with other work: difference
 | A request of Express, processor time | 136 µs | 130 µs | 61 µs |
 
 - The compiler is no faster. Making and marking objects takes less time there, but finding a property by name in Blood code takes a step more (shape, table, key), and calls and stores of shared machine code took a little longer in the profile.
-- Slower for the same reason: `throw` by 15 % (it looks up `Error.stackTraceLimit`), computed names by a tenth. Start-up takes 2 % longer.
+- Slower: what Blood code makes itself, as it writes all 128 bytes of an object: errors by a tenth, promises and `await` by 5 to 15 %. Start-up takes 1 ms longer.
+- The table is of a program that keeps some of its objects, for which Node pays a write barrier. If nothing is kept, as in `tools/bench`, an object with one field takes 31 ns before, 13 ns now
+  and 3 ns in Node, and a literal of three 20, 13 and 4.
 - What is left of the time of a closure or `{ x, y }` is the sweep, and lines of cache that it emptied: the next steps.
 
 ## Other designs, by a model
