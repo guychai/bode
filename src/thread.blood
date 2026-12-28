@@ -28,13 +28,15 @@ priv const PR_FDS_LEN: u64 = 88
 priv const PR_ZONE: u64 = 96
 /// How many threads there are for engines, those that wait for one included.
 priv const PR_THREADS: u64 = 104
-/// The templates of engines (template.blood): a condition that tells of a change, a counter, the file that has them, as its descriptor + 1, which parts of it
-/// are in use, and the places for them.
+/// The templates of engines (template.blood): a condition that tells of a change, a counter, the file that has them, as its descriptor + 1 (or ~0: there is none), the
+/// thread whose descriptor that is (0: of all), which parts of it are in use, how many engines run or are about to, and the places for them.
 const PR_CHANGED: u64 = 112
 const PR_TURN: u64 = 176
 const PR_FILE: u64 = 184
 const PR_BLOCKS: u64 = 192
-const PR_PLACES: u64 = 200
+const PR_KEEPER: u64 = 200
+const PR_LIVE: u64 = 208
+const PR_PLACES: u64 = 216
 priv const PR_SIZE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
 
 // A thread: the condition it waits at, its next engine, the block above, the next thread that waits, the size of its stack.
@@ -43,7 +45,12 @@ priv const TH_JOB: u64 = 64
 priv const TH_PROCESS: u64 = 72
 priv const TH_NEXT: u64 = 80
 priv const TH_STACK: u64 = 88
-priv const TH_SIZE: u64 = 96
+/// A time, as cond_timedwait() has it.
+priv const TH_UNTIL: u64 = 96
+priv const TH_SIZE: u64 = 112
+
+/// So long after the last engine has ended the templates go.
+priv const IDLE_SECONDS: u64 = 10
 
 // One engine: descriptors of its socket and its end, how it ended, and its arguments and environment, each ended by a zero.
 priv const EN_CONTROL: u64 = 0
@@ -204,6 +211,20 @@ pub fn worker_thread(t: u64) -> u64 {
             poke64(t + TH_JOB, 0)
             poke64(t + TH_NEXT, peek64(p + PR_IDLE))
             poke64(p + PR_IDLE, t)
+            poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
+            // once in a while no engine runs any more, and then nobody needs the templates
+            if peek64(t + TH_JOB) == 0 && Native.clock_gettime(0, t + TH_UNTIL) == 0 {
+                poke64(t + TH_UNTIL, peek64(t + TH_UNTIL) + IDLE_SECONDS)
+                let over: i32 = 0
+                while peek64(t + TH_JOB) == 0 && over == 0 { over = Native.cond_timedwait(t + TH_COND, p + PR_MUTEX, t + TH_UNTIL) }
+                if over != 0 && peek64(p + PR_LIVE) == 0 {
+                    let unused = take_templates(p)
+                    let _ = Native.mutex_unlock(p + PR_MUTEX)
+                    for at in unused { drop_template(p, at) }
+                    if unused.len() > 0 && trim != 0 { let _ = Native.call1(trim, 0) }
+                    let _ = Native.mutex_lock(p + PR_MUTEX)
+                }
+            }
             while peek64(t + TH_JOB) == 0 { let _ = Native.cond_wait(t + TH_COND, p + PR_MUTEX) }
             let _ = Native.mutex_unlock(p + PR_MUTEX)
         }
@@ -235,7 +256,7 @@ priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
 /// Runs the engine to its end, made from template `from` if that is not 0. The template that it still holds, or 0.
 @inline(never)
 priv fn run_thread(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 needs { Io } {
-    let vm = if from != 0 { engine_from(from) } else { Vm.new() }
+    let vm = if from != 0 { engine_from(p, from) } else { Vm.new() }
     vm.node.thread = true
     vm.node.own.on = true
     vm.node.own.process = p
@@ -413,6 +434,7 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     put_texts(env, job + EN_ENV)
     choose_role(p, job, key)
     let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(p + PR_LIVE, peek64(p + PR_LIVE) + 1)
     let t = peek64(p + PR_IDLE)
     if t != 0 {
         poke64(p + PR_IDLE, peek64(t + TH_NEXT))
@@ -422,6 +444,9 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     let _ = Native.mutex_unlock(p + PR_MUTEX)
     if t == 0 && !vm.new_thread(p, job) {
         no_template(p, job)
+        let _ = Native.mutex_lock(p + PR_MUTEX)
+        poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
+        let _ = Native.mutex_unlock(p + PR_MUTEX)
         free_engine(job)
         let _ = try Libc.close(event)
         vm.fd_opened(fd)

@@ -7,7 +7,7 @@ const { Worker, isMainThread, parentPort, workerData, threadId, getEnvironmentDa
 const assert = require('assert');
 const { spawnSync } = require('child_process');
 
-const kKeys = 6, kAtOnce = 3; // more keys than there are places for templates
+const kKeys = 6, kAtOnce = 4; // more keys than there are places for templates
 
 if (!isMainThread) {
   const { randomUUID } = require('crypto'), fs = require('fs'), changed = [];
@@ -58,7 +58,7 @@ if (!isMainThread) {
     const r = spawnSync('/bin/sh', ['-c', `${limit}exec "$0" "$@"`, process.execPath, '--expose-gc', __filename, 'on'], { env, encoding: 'utf8' });
     assert.deepStrictEqual([r.status, r.signal, r.stdout], [0, null, 'done\n'], `${limit}\n${r.stderr}`);
     const same = r.stderr.match(/a copy is the same/g)?.length ?? 0;
-    assert.ok(copies ? same >= kKeys * (kAtOnce - 1) * 2 : same === 0, `${limit}${same} copies`);
+    assert.ok(copies ? same >= kKeys * (kAtOnce - 2) * 2 : same === 0, `${limit}${same} copies`);
   }
   console.log('templates ok');
 }

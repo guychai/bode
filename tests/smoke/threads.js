@@ -144,7 +144,7 @@ if (process.env.KEEP !== 'main') {
   assert.strictEqual(new Int32Array(shared)[0], 15 * 20000);
   server.close(); for (const f of files) fs.closeSync(f);
   gc(); await new Promise((r) => setTimeout(r, 50));
-  // (one more is that of `shared`, another waits for all others, once there are many, and one has the templates of engines, however many of these there are)
-  assert.ok(open() <= before + 3, `${open()} descriptors, ${before} before`);
+  // (one more is that of `shared`, another waits for all others, once there are many)
+  assert.ok(open() <= before + 2, `${open()} descriptors, ${before} before`);
   console.log(`threads ok, ${threadId}`);
 })();

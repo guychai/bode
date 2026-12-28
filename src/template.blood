@@ -13,7 +13,8 @@
 /// (`borrow_compiler`). All the rest is copied for each engine.
 ///
 /// Engines can only be copies of each other if they start with the same options and surroundings, which the library puts into a key. There is a
-/// place for each of the last few keys. The first worker with a key makes a template only if others wait for it by then; if not, the second one does.
+/// place for each of the last few keys. The first worker with a key makes a template only if others wait for it by then; if not, the next one does. The
+/// second one does not wait for the first.
 /// A template goes when its place is taken and the last engine that uses it has ended.
 ///
 /// What is in it is what a startup snapshot has (node_snapshot.blood). `tools/lint_src.mjs` demands that each field of `Vm` is either set in
@@ -50,6 +51,8 @@ priv const SHEET_LEAST: u64 = 0x8000
 
 /// The block while it is being filled.
 struct Block { base: u64, used: u64 = 0,
+    /// The file that it is a part of, from `at` on.
+    fd: i32, at: u64,
     /// memcpy(), looked up once.
     copier: u64 = 0 }
 
@@ -153,7 +156,7 @@ priv fn lend<T: std.Storable>(mut v: Vec<T>) -> Vec<T> needs { Native, std.Unsaf
 
 /// Lays a table into the block, at the place of its page where lists of this type begin when they have a mapping of their own.
 @inline(never)
-priv fn Block.lay<T: std.Storable>(mut b: Block, mut v: Vec<T>, room: u64) -> Sheet needs { Native, std.Unsafe } {
+priv fn Block.lay<T: std.Storable>(mut b: Block, mut v: Vec<T>, room: u64) -> Sheet needs { Native, Libc, std.Unsafe } {
     let n = v.len()
     let size = std.mem.size_of<T>()
     let wide = std.num.max(room, SHEET_ROOM / size + 1)
@@ -161,7 +164,10 @@ priv fn Block.lay<T: std.Storable>(mut b: Block, mut v: Vec<T>, room: u64) -> Sh
     let lead = words_of(mut sample)[0] & 4095
     b.used = (b.used + 4095) & ~4095
     let at = b.base + b.used + lead
-    let _ = copy_memory(at, words_of(mut v)[0], n * size)
+    // (into the file with one call: the system takes longest to come up with the pages, and more so when they are asked for one by one)
+    let from = words_of(mut v)[0]
+    let r = try Libc.pwrite_at(b.fd, from, n * size, (b.at + at - b.base).to_i64())
+    if !(r is .Ok(done) && done == (n * size).to_i64()) { let _ = copy_memory(at, from, n * size) }
     b.used = (b.used + lead + n * size + 4095) & ~4095
     Sheet { at, len: n, room: wide }
 }
@@ -171,7 +177,7 @@ priv fn Sheet.open<T: std.Storable>(s: Sheet) -> Vec<T> needs { Native, std.Unsa
 
 /// A list with the items of a sheet whose pages are shared until they are written to. `narrow`: addresses are few, so it gets no more room than it needs and a copy.
 @inline(never)
-priv fn Sheet.spread<T: std.Storable>(s: Sheet, t: Template, narrow: bool) -> Vec<T> needs { Native, Libc, std.Unsafe } {
+priv fn Sheet.spread<T: std.Storable>(s: Sheet, t: Template, fd: i32, narrow: bool) -> Vec<T> needs { Native, Libc, std.Unsafe } {
     let size = std.mem.size_of<T>()
     let bytes = s.len * size
     let v: Vec<T> = Vec.with_capacity(if narrow { s.len + s.len / 4 + 64 } else { s.room })
@@ -183,7 +189,7 @@ priv fn Sheet.spread<T: std.Storable>(s: Sheet, t: Template, narrow: bool) -> Ve
         done = 4096 - lead
         let pages = (bytes - done + 4095) & ~4095
         // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED
-        if Libc.mmap_at(to + done, pages, 3, 0x12, t.fd, (t.at + s.at + done - t.base).to_i64()) != to + done { done = bytes }
+        if Libc.mmap_at(to + done, pages, 3, 0x12, fd, (t.at + s.at + done - t.base).to_i64()) != to + done { done = bytes }
     }
     let _ = copy_memory(to, s.at, done)
     let l: ListWords<T> = ListWords { words: [0, 0], v: move v }
@@ -198,7 +204,6 @@ struct Template {
     /// The block, its size, and the file that it is a part of, from `at` on.
     base: u64 = 0
     size: u64 = 0
-    fd: i32 = -1
     at: u64 = 0
     objs: Sheet = Sheet {}
     /// The objects that have lists, which each engine needs for itself: machine code writes to them.
@@ -289,18 +294,14 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
     vm.all_elems_out()
     // (these have lists of their own; the library makes none)
     for i in 0..vm.objs.len() { if vm.objs[i].kind is .MappedArgs { .. } | .ModuleNs { .. } { vm.node.thrown = thrown; return .None } }
-    let (p, narrow) = (vm.node.own.process, sys_space_limit() != std.u64.MAX)
+    let p = vm.node.own.process
     let .Some((fd, at)) = take_block(p) else { vm.node.thrown = thrown; return .None }
     // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE
     let base = Libc.mmap_at(0, BLOCK_ROOM, 3, 0x4001, fd, at.to_i64())
-    if base == 0xFFFFFFFFFFFFFFFF { give_block(p, at); vm.node.thrown = thrown; return .None }
+    if base == 0xFFFFFFFFFFFFFFFF { close_file(p, fd); give_block(p, at); vm.node.thrown = thrown; return .None }
     let collected = std.perf.now_ns()
-    let b = Block { base, copier: Native.dlsym(0, c"memcpy") }
-    // all at once is faster than page by page (MADV_POPULATE_WRITE); what is too much goes at the end
-    let guess = vm.objs.len() * std.mem.size_of<Obj>() + vm.strs.len() * 80 + vm.protos.len() * 500 + vm.code.len() * 16 + vm.atoms.slots.len() * 8 + 0x80000
-    let populated = if narrow { 0 } else { guess & ~4095 }
-    if populated > 0 { let _ = Native.madvise(base, populated, 23) }
-    let t = Template { base, fd, at, start }
+    let b = Block { base, fd, at, copier: Native.dlsym(0, c"memcpy") }
+    let t = Template { base, at, start }
 
     t.objs = b.lay(mut vm.objs, vm.objs.cap())
     let objs: Vec<Obj> = t.objs.open()
@@ -400,7 +401,7 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
     t.heap_sizes = [vm.heap.text_bytes, vm.heap.values, vm.heap.long]
 
     t.size = (b.used + 4095) & ~4095
-    if populated > t.size { let _ = Native.madvise(base + t.size, populated - t.size, FREE_PAGES) }
+    close_file(p, fd)
     let _ = Libc.munmap_at(base + t.size, BLOCK_ROOM - t.size)
     let _ = Native.mprotect(base, t.size, 1)
     vm.node.thrown = thrown
@@ -410,32 +411,32 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
 }
 
 /// An engine in the state of the template.
-priv fn Template.engine(t: Template, narrow: bool) -> Vm needs { Io } {
+priv fn Template.engine(t: Template, fd: i32, narrow: bool) -> Vm needs { Io } {
     let vm = Vm.new()
-    vm.objs = t.objs.spread(t, narrow)
+    vm.objs = t.objs.spread(t, fd, narrow)
     // (the lists that lie in the block are constants until here)
     for o in t.listed { let own = vm.elems_copy(o.to_u64()); vm.objs[o.to_u64()].elems = own }
     vm.heap.marks = t.marks.clone()
     vm.heap.watched = t.watched.clone()
     vm.heap.retired = t.retired.clone()
     vm.heap.retired_at = t.retired_at
-    vm.strs = t.strs.spread(t, narrow)
+    vm.strs = t.strs.spread(t, fd, narrow)
     vm.free_strs = t.free_strs.clone()
     vm.str_bufs = t.str_bufs.clone()
     vm.free_str_bufs = t.free_str_bufs.clone()
     vm.str_links = t.str_links.clone()
-    vm.atoms = NameIndex { slots: t.atoms.spread(t, narrow), count: t.atoms_count, used: t.atoms_used }
+    vm.atoms = NameIndex { slots: t.atoms.spread(t, fd, narrow), count: t.atoms_count, used: t.atoms_used }
     vm.syms = t.syms.clone()
     vm.sym_registry = t.sym_registry.clone()
-    vm.protos = t.protos.spread(t, narrow)
+    vm.protos = t.protos.spread(t, fd, narrow)
     for u in t.library { vm.library.push(lent_unit(u)) }
     vm.former = t.former.clone()
-    vm.code = t.code.spread(t, narrow)
+    vm.code = t.code.spread(t, fd, narrow)
     vm.fused = t.fused.clone()
     vm.joined = t.joined.clone()
     vm.shapes = t.shapes.clone()
-    vm.shapes.info = t.shape_info.spread(t, narrow)
-    vm.ics = t.ics.spread(t, narrow)
+    vm.shapes.info = t.shape_info.spread(t, fd, narrow)
+    vm.ics = t.ics.spread(t, fd, narrow)
     vm.epoch = t.epoch
     vm.tidy.spare = t.spare.clone()
     vm.tidy.code_live = t.code_live
@@ -542,7 +543,7 @@ priv fn Template.describe(t: Template) -> str needs { Io } {
 // ---------------------------------------------------------------- the compilers of the library
 
 /// A unit whose compiler is with the template.
-priv fn lent_unit(u: LibraryUnit) -> LibraryUnit { LibraryUnit { script: u.script, compiler: empty_compiler(), left: u.left, asleep: u.asleep.clone(), lent: true } }
+priv fn lent_unit(u: LibraryUnit) -> LibraryUnit { LibraryUnit { script: u.script, left: u.left, asleep: u.asleep.clone(), lent: true } }
 
 /// Gets a copy of the compiler of a unit.
 @inline(never)
@@ -554,17 +555,18 @@ pub fn Vm.borrow_compiler(mut vm: Vm, unit: u64) needs { Io } {
 }
 
 /// With BODE_TEMPLATE=learn: the functions that wait in a new copy, and at its end which of them were compiled, on standard error, for tools/gen_warm.mjs.
-fn Vm.waiting_functions(vm: Vm) -> Vec<u32> {
-    let out: Vec<u32> = []
-    for i in 0..vm.protos.len() { if vm.protos[i].code_at == NOT_COMPILED { out.push(i.to_u32()) } }
+fn Vm.waiting_functions(vm: Vm) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..vm.protos.len() { if vm.protos[i].code_at == NOT_COMPILED { out.push((i.to_u32(), vm.protos[i].nlocals)) } }
     out
 }
-fn Vm.tell_learnt(vm: Vm, waited: Vec<u32>) needs { Io } {
+fn Vm.tell_learnt(vm: Vm, waited: Vec<(u32, u32)>) needs { Io } {
     let out = ""
-    for i in waited {
+    for (i, number) in waited {
         let p = vm.protos[i.to_u64()]
         if p.code_at == NOT_COMPILED { continue }
-        out.push("learnt ${vm.scripts[p.script.to_u64()].name} ${vm.str_to_utf8(if p.inferred != NONE && vm.strs[p.name.to_u64()].len == 0 { p.inferred } else { p.name })}\n")
+let name = vm.str_to_utf8(if p.inferred != NONE && vm.strs[p.name.to_u64()].len == 0 { p.inferred } else { p.name })
+        out.push("learnt ${vm.scripts[p.script.to_u64()].name} ${if name.len() > 0 { name } else { "#$number" }}\n")
     }
     write_stderr(out)
 }
@@ -574,12 +576,14 @@ fn Vm.tell_learnt(vm: Vm, waited: Vec<u32>) needs { Io } {
 /// How many places for templates there are, in the block of all engines (thread.blood). Each has a state, the key with its length, the template,
 /// how many engines are about to take that, and when one last asked.
 const TEMPLATES: u64 = 4
-const PL_SIZE: u64 = 48
+const PL_SIZE: u64 = 56
 priv const PL_STATE: u64 = 0
 priv const PL_KEY: u64 = 8
 priv const PL_TEMPLATE: u64 = 24
 priv const PL_WAITING: u64 = 32
 priv const PL_USED: u64 = 40
+/// Whether one has begun like a program while the first one was under way.
+priv const PL_SECOND: u64 = 48
 
 /// Nobody asked before; somebody did, but there is no template.
 priv const TP_NONE: u64 = 0
@@ -631,6 +635,10 @@ fn choose_role(p: u64, job: u64, key: Vec<u8>) needs { Io } {
         if state == TP_NONE || state == TP_ASKED {
             poke64(place + PL_STATE, TP_BEING_MADE)
             poke64(job + EN_ROLE, if state == TP_NONE { ROLE_FIRST } else { ROLE_MAKER })
+            poke64(place + PL_SECOND, if state == TP_NONE { 0 } else { 1 })
+        } else if state == TP_BEING_MADE && peek64(place + PL_SECOND) == 0 {
+            // two at once are ready sooner if neither waits for the other
+            poke64(place + PL_SECOND, 1)
         } else if state != TP_FAILED {
             poke64(place + PL_WAITING, peek64(place + PL_WAITING) + 1)
             poke64(job + EN_ROLE, ROLE_COPY)
@@ -703,9 +711,11 @@ fn Vm.leave_template(mut vm: Vm, start: Value) needs { Io } {
 }
 
 @inline(never)
-fn engine_from(at: u64) -> Vm needs { Io } {
+fn engine_from(p: u64, at: u64) -> Vm needs { Io } {
     let list = held_template(at)
-    let vm = list[0].engine(sys_space_limit() != std.u64.MAX)
+    let fd = open_file(p)
+    let vm = list[0].engine(fd, sys_space_limit() != std.u64.MAX)
+    close_file(p, fd)
     forget(move list)
     vm
 }
@@ -732,28 +742,76 @@ priv fn free_template(p: u64, at: u64) needs { Io } {
     Native.free(at)
 }
 
-/// A free part of the file for templates, as the descriptor and the place in it. The file is made with the first one and stays: programs count their descriptors.
+/// A free part of the file for templates, as a descriptor for `close_file` and the place in it.
 priv fn take_block(p: u64) -> Option<(i32, u64)> needs { Io } {
-    let _ = Native.mutex_lock(p + PR_MUTEX)
-    let fd = peek64(p + PR_FILE).to_i32() - 1
-    let i = (~peek64(p + PR_BLOCKS)).trailing_zeros()
     // (the system ends a program that makes a file larger than it may)
-    let ok = i < BLOCKS && sys_file_limit() > BLOCK_ROOM * BLOCKS
-    if ok && fd < 0 {
-        fd = new_memory()
-        if fd >= 0 {
-            fd_note(p, fd.to_u64(), 1)
-            poke64(p + PR_FILE, (fd + 1).to_u64())
-        }
-        ok = fd >= 0 && (try Libc.ftruncate(fd, (BLOCK_ROOM * BLOCKS).to_i64())) is .Ok(_)
+    if sys_file_limit() < BLOCK_ROOM * BLOCKS { return .None }
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    if peek64(p + PR_FILE) == 0 {
+        if start_quiet_thread(std.ffi.CFn.raw(Native.at_template_file()), p, 0) {
+            while peek64(p + PR_FILE) == 0 { let _ = Native.cond_wait(p + PR_CHANGED, p + PR_MUTEX) }
+        } else { poke64(p + PR_FILE, NO_FILE) }
     }
+    let i = (~peek64(p + PR_BLOCKS)).trailing_zeros()
+    let ok = i < BLOCKS && peek64(p + PR_FILE) != NO_FILE
     if ok { poke64(p + PR_BLOCKS, peek64(p + PR_BLOCKS) | (1u64 << i.to_u32())) }
     let _ = Native.mutex_unlock(p + PR_MUTEX)
-    if ok { .Some((fd, i * BLOCK_ROOM)) } else { .None }
+    if !ok { return .None }
+    let fd = open_file(p)
+    if fd < 0 { give_block(p, i * BLOCK_ROOM); return .None }
+    .Some((fd, i * BLOCK_ROOM))
 }
 
 priv fn give_block(p: u64, at: u64) needs { Io } {
     let _ = Native.mutex_lock(p + PR_MUTEX)
     poke64(p + PR_BLOCKS, peek64(p + PR_BLOCKS) & ~(1u64 << (at / BLOCK_ROOM).to_u32()))
     let _ = Native.mutex_unlock(p + PR_MUTEX)
+}
+
+/// `PR_FILE` when there can be no file.
+priv const NO_FILE: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// The program of a thread that does nothing but have the file. Programs count their descriptors, and it has a table of descriptors of its own, with only
+/// that one in it. Where the system does not allow that, the file is a descriptor like others.
+@export("bode_template_file")
+pub fn keep_file(p: u64) -> u64 {
+    provide { std.Unsafe } { provide { std.sys.Host, Libc, Native, Stack, bode.sql.Os } {
+        // unshare(CLONE_FILES), close_range()
+        let own = Native.system_call(272, 0x400, 0, 0) == 0
+        if own && Native.system_call(436, 0, 0xFFFFFFFF, 0) != 0 { for i in 0..std.num.min(sys_fd_limit(), 0x10000) { let _ = try Libc.close(i.to_i32()) } }
+        let fd = new_memory()
+        let ok = fd >= 0 && (try Libc.ftruncate(fd, (BLOCK_ROOM * BLOCKS).to_i64())) is .Ok(_)
+        let _ = Native.mutex_lock(p + PR_MUTEX)
+        if ok && !own { fd_note(p, fd.to_u64(), 1) }
+        // gettid()
+        poke64(p + PR_KEEPER, if own { Native.system_call(186, 0, 0, 0).to_u64() } else { 0 })
+        poke64(p + PR_FILE, if ok { (fd + 1).to_u64() } else { NO_FILE })
+        let _ = Native.cond_broadcast(p + PR_CHANGED)
+        let _ = Native.mutex_unlock(p + PR_MUTEX)
+        // pause()
+        while ok && own { let _ = Native.system_call(34, 0, 0, 0) }
+        0
+    } }
+}
+
+/// A descriptor of the file, for a moment, or a negative number.
+priv fn open_file(p: u64) -> i32 needs { Io } {
+    let (fd, keeper) = (peek64(p + PR_FILE) - 1, peek64(p + PR_KEEPER))
+    if keeper == 0 { return fd.to_i32() }
+    // O_RDWR | O_CLOEXEC
+    errno_of(try Libc.open_at(std.bytes.of_str("/proc/self/task/$keeper/fd/$fd\0").view_of(), 0x80002, 0)).to_i32()
+}
+priv fn close_file(p: u64, fd: i32) needs { Io } { if fd >= 0 && peek64(p + PR_KEEPER) != 0 { let _ = try Libc.close(fd) } }
+
+/// With the mutex: the templates of all places, which nobody waits for. Whoever asks next makes a new one.
+fn take_templates(p: u64) -> Vec<u64> needs { Io } {
+    let out: Vec<u64> = []
+    for i in 0..TEMPLATES {
+        let place = p + PR_PLACES + i * PL_SIZE
+        if peek64(place + PL_STATE) != TP_READY || peek64(place + PL_WAITING) > 0 { continue }
+        out.push(peek64(place + PL_TEMPLATE))
+        poke64(place + PL_TEMPLATE, 0)
+        poke64(place + PL_STATE, TP_ASKED)
+    }
+    out
 }
