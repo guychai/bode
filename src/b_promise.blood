@@ -584,6 +584,8 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
             if r is .Err(_) || vm.terminating { failed = true; break }
             // (the batch may have changed: jobs that jobs queue take its place)
             if r is .Ok(k) { i = k; n = vm.prom.running[at].len() }
+            // Jobs may go on for ever without a loop or a call in the interpreter, where a collection could begin, and machine code makes no object once one is due.
+            vm.maybe_gc()
         }
         vm.node.settling = .Undef
         vm.node.reacting = .Undef
@@ -736,20 +738,21 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
     let p = vm.new_promise()
     vm.handles.push(.Obj(p))
     // (as many as there will be, as a rule)
-    let room = if iterable is .Obj(a) && vm.objs[a.to_u64()].kind is .Array { .. } { std.num.min(vm.objs[a.to_u64()].elems.len(), 4096) } else { 0 }
-    let values = vm.new_array(Vec.with_capacity(room))
+    let n = if iterable is .Obj(a) && vm.objs[a.to_u64()].kind is .Array { .. } { vm.objs[a.to_u64()].elems.len() } else { 0 }
+    let raw = vm.raw_start(iterable)
+    let quick = raw && n > 0 && n <= 4096 && vm.realms.len() == 1 && c is .Obj(co) && co == vm.intr[I_PROMISE] && vm.promise_as_made(p)
+    let values = vm.new_array(if quick { Vec.filled(n, .Undef) } else { Vec.with_capacity(std.num.min(n, 4096)) })
     vm.handles.push(.Obj(values))
     let rec = vm.rec_new([.Num(1.0), .Obj(values), .Obj(p), .Obj(f)])
     vm.handles.push(.Obj(rec))
     let at = vm.stack.len()
     let r = try {
         // a pair as in raw_iter.blood
-        let raw = vm.raw_start(iterable)
-        let (it, next) = if raw { (Value.Num(0.0), iterable) } else { vm.get_iterator(iterable)? }
+        let index: u64 = if quick { vm.combine_quick(rec, iterable.obj_id().to_u64(), values.to_u64()) } else { 0 }
+        let (it, next) = if raw { (Value.Num(index.to_f64()), iterable) } else { vm.get_iterator(iterable)? }
         vm.stack.push(it)
         vm.stack.push(next)
         let hmark = vm.handles.len()
-        let index: u64 = 0
         loop {
             let nv = if raw { vm.raw_step(at)? } else { vm.iter_step(it, next)? }
             if nv is .Empty { break }
@@ -770,6 +773,37 @@ priv fn Vm.combine(mut vm: Vm, f: u32, c: Value, iterable: Value) -> Value needs
         if vm.rec_get(rec, 2) is .Obj(_) { vm.rec_set(rec, 2, .Undef); let ex = vm.exc; vm.reject_promise(p, ex) }
     } else { vm.combine_count(rec) }
     .Obj(p)
+}
+
+/// `combine_one` for the first ones of array `list`, as long as they are promises as they were made or no objects: no code of the program runs for those, and
+/// what is the same for all is done once. How many there were; `values`, which has room for all of the array, has as many places then.
+priv fn Vm.combine_quick(mut vm: Vm, rec: u32, list: u64, values: u64) -> u64 needs { Units } {
+    let n = vm.objs[list].elems.len()
+    let ctx = vm.async_context()
+    let jobs = vm.jobs.len()
+    let k: u64 = 0
+    while k < n {
+        let x = vm.objs[list].elems[k]
+        if x is .Empty { break }
+        let to = Value.Num(k.to_f64())
+        if x is .Obj(o) {
+            if !vm.promise_as_made(o) { break }
+            let i = o.to_u64()
+            let .Promise { state, result, handled } = vm.objs[i].kind else { break }
+            if state == 0 { vm.append_elems(i, [.Obj(rec), .Undef, to, ctx]) }
+            else if state == 1 { vm.jobs.push(Job { func: .Obj(rec), arg: result, arg2: to, kind: JOB_FULFILLED, ctx }) }
+            else { vm.add_reaction(o, .Obj(rec), .Undef, to); k += 1; continue }
+            if !handled { vm.store_kind(i, move Kind.Promise { state, result, handled: true }) }
+        } else { vm.jobs.push(Job { func: .Obj(rec), arg: x, arg2: to, kind: JOB_FULFILLED, ctx }) }
+        k += 1
+    }
+    if vm.jobs.len() != jobs { vm.waits_again(); vm.tell_library(CELL_JOBS, true) }
+    vm.rec_set(rec, 0, .Num((k + 1).to_f64()))
+    if k < n {
+        vm.objs[values].elems.truncate(k)
+        vm.store_kind(values, move Kind.Array { len: k.to_u32(), len_writable: true })
+    }
+    k
 }
 
 priv fn Vm.combine_one(mut vm: Vm, rec: u32, c: Value, x: Value, index: u64) needs { Io } fails { Throw } {
