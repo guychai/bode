@@ -1,0 +1,74 @@
+/// Native addons: what there is once in a process, and who owns everything else.
+///
+/// Several engines may run addons at the same time, each in a thread of its own (thread.blood). An address that an addon holds is then
+/// good for one engine only, and the engine may end while other threads still have it. So this is settled here, for each kind of thing that
+/// C can point at: whose it is, who frees it, and when. New state has to find its place in one of the three lists.
+///
+/// # Once in the process
+///
+/// The block made here (`NP_*`). Engines find it in `vm.node.napi.process`; it is never freed.
+///
+/// | What | Why it is safe |
+/// |---|---|
+/// | The two libraries of machine code (napi_shim, v8_shim) | Made by the first engine that needs them, with the lock held, and loaded from a file. The pages with code are never written to after that, by anybody |
+/// | The addresses in them (`NP_ENTER` …) and the table of functions for any thread | Written before the library is told to anyone, under the lock; each engine copies what it needs, under the lock too |
+/// | Vtables, constants and type information for C++ (`v8_fill_tables`, `v8_fill_types`) | Written once under the lock, before the first library that could read them is initialized |
+/// | Which module a library registered (`NP_MODULES`), and how many engines hold it | Read and written under the lock, which dlopen() and dlclose() run under, too: constructors of the library register the module, and nobody may meet a library between two states. As in Node, functions of the addon that take their time (its init function) run without it |
+/// | Numbers of the types of cppgc (`NP_TYPES`) | An addon keeps such a number in static memory of its own, for all its engines. Added under the lock; an entry never changes once its number is given out, so reading needs none |
+/// | Texts that C may keep (`native_text`) | Added under the lock, never changed or freed: an addon may have the address of V8::GetVersion() in a static variable |
+/// | The counter for names of files in memory (`NP_IMAGES`) | Under the lock. The loader knows libraries by path, and descriptors get the same number again |
+/// | Who writes the report when another thread meets a fatal error (`NP_FATAL`, `NP_EVENT`) | Under the lock, which the thread with the error takes, too |
+/// | node::SetAbortHandler() | One word, as in Node |
+/// | Handlers of signals, names of threads, the user, locale and environment that C sees | The system's, and the same for all of them in Node. An addon that changes them does so for the process |
+///
+/// The library of an addon itself, with its static data, belongs to the system, which counts dlopen() and dlclose(). The main thread never
+/// closes one. A worker closes at its end each that it opened, as in Node: destructors of the library then run on the worker's thread
+/// if nobody else has it.
+///
+/// # Each engine's own
+///
+/// Its *state block* (`ST_*` in napi_shim.blood) is where machine code finds everything: the two stacks and the isolate. A thread has the
+/// address of the block of its engine in a thread-local word. 0 there means: this thread is not an engine's, or its engine takes no calls any
+/// more; a function of Node-API then answers napi_generic_failure and one of V8 gives 0, whatever pointer it was given. So no call can come
+/// into an engine from a thread that is not its own, and pointers that only the engine looks at need no lock.
+///
+/// | What C has | What it is | Freed |
+/// |---|---|---|
+/// | napi_env | A block for each addon in each engine (`NapiEnv.at`) | With the engine |
+/// | napi_value, scopes, napi_ref, napi_deferred, napi_async_work, hooks | Numbers in tables of the `Vm`. Those of another engine are wrong or mean something else, but lead to no memory | With the `Vm` |
+/// | napi_callback_info | The number of a call that runs | - |
+/// | Stack of addons | A mapping (`stack`) | With the engine, when no frame of C is left on it |
+/// | v8::Isolate | A block with a mutex and the interrupts that wait | With the engine; interrupts that never ran are dropped. As in V8, nobody may use an isolate that has ended |
+/// | Locals, frames of callbacks | The mapping `handles` | With the engine |
+/// | Cells, persistent handles, slots of contexts, internal fields | Slabs and blocks, known by the tables of the `Vm` | One by one when they die, the rest with the engine |
+/// | node::Environment and what is within | A block | With the engine |
+/// | Objects of cppgc | A block each | By the collector or the end of the environment, after their destructor |
+/// | Persistent references of cppgc, visitors | Blocks | With the engine |
+/// | Callbacks of node:ffi | Stubs in regions of the engine, which name its state block: any other thread that comes in there ends the process, as in Node | With the engine. Written before they can run, and never again |
+/// | uv_loop_t | A block that has only the descriptor of the engine's event | With the engine. A uv_async_t has its address: as in Node, it has to be closed before the engine ends |
+///
+/// # Shared by an engine and other threads
+///
+/// These are the ones that can be pulled away under somebody's feet. Each has one rule for its last owner.
+///
+/// | What | Who has it | Who frees it, and when |
+/// |---|---|---|
+/// | Thread-safe function | The engine, and each thread that counts in `TF_THREADS` | Whoever is last, under its own mutex. The engine closes it before it ends (a cleanup hook does), and from then on nobody wakes the engine's event, whose descriptor may be another file's by then |
+/// | Work for the pool | The engine and the thread that runs it | The engine, which waits for all of it before its cleanup hooks run, as in Node. Work that has not begun is run, not dropped |
+/// | v8::BackingStore, by std::shared_ptr | C++ on any thread, and the buffer | The last one, on whichever thread: the control block and a deleter in C or machine code, which know nothing of an engine |
+/// | Bytes of a buffer whose BackingStore C++ holds (a *pin*) | The store, and the engine whose allocator they are from | A word says whether the store is gone, and whether the engine is. The one that comes second frees the bytes; they change hands with one atomic exchange |
+/// | Memory of an addon in a buffer, or behind an External | The engine, until its finalizer | The finalizer of the addon, on the thread of the engine, at the latest at the end of the environment |
+///
+/// # The end of an engine, in order
+///
+/// 1. JavaScript ends: by itself, by process.exit(), or by terminate(). Calls into it that C makes from now on fail. Functions of C that are
+///    on the stack return first, all of them: what follows runs with an empty stack.
+/// 2. Work in the pool is waited for, and its callbacks run.
+/// 3. Cleanup hooks, the newest first; what asynchronous ones wait for goes on. Thread-safe functions are such hooks, and are closed.
+/// 4. For each environment its finalizers, the newest first, and the instance data last.
+/// 5. Libraries that this engine opened are closed.
+/// 6. The word of the thread becomes 0: nothing comes in any more.
+/// 7. The memory of the second list goes, then the `Vm`.
+///
+/// In the main thread the process ends instead of 5 and 7, and 6 comes before the destructors that exit() runs.
+namespace bode
