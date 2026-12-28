@@ -31,6 +31,10 @@ priv const PB_RUNNING: u64 = 240
 priv const PB_EVENT: u64 = 248
 priv const PB_TOLD: u64 = 256
 priv const PB_ENDING: u64 = 264
+// How many threads are about to write to the eventfd. While no engine has the block: how many threads there are, and the next such block.
+priv const PB_WAKING: u64 = 272
+priv const PB_THREADS: u64 = 280
+priv const PB_NEXT: u64 = 288
 
 // A job in the queue: its neighbours, its state, its number, the function of an addon with two arguments or 0, the three words of
 // a Vec with the `PoolJob`, when it began and ended, and whether it is to stop early.
@@ -84,7 +88,7 @@ pub enum Work {
 pub struct PoolJob { work: Work, input: Vec<u8> = [], lent: bool = false, got: Got = .Nothing }
 
 /// What the main thread remembers of a job: where the result goes, and the place of what it works on meanwhile.
-pub struct PoolSlot { at: u64 = 0, target: Value = .Undef, offset: u64 = 0, stream: u64 = 0, pin: u64 = 0, raw: bool = false, addon: bool = false }
+pub struct PoolSlot { at: u64 = 0, target: Value = .Undef, offset: u64 = 0, stream: u64 = 0, pin: u64 = 0, raw: bool = false, addon: bool = false, opens: bool = false }
 
 /// A buffer whose bytes were lent: they are kept here, and the buffer refers to them as it does to memory of an addon.
 pub struct PoolPin { bytes: Vec<u8> = [], at: u64 = 0, slot: u32 = 0, uses: u32 = 0 }
@@ -202,9 +206,12 @@ pub fn pool_thread(b: u64) -> u64 {
                 poke64(b + PB_TOLD, 1)
                 poke64(scratch, 1)
                 // without the mutex, which the main thread wants as soon as it wakes up; if it has looked meanwhile, it does so once more
+                poke64(b + PB_WAKING, peek64(b + PB_WAKING) + 1)
                 let _ = Native.mutex_unlock(b + PB_MUTEX)
                 let _ = Native.write_word(peek64(b + PB_EVENT).to_i32(), scratch, 8)
                 let _ = Native.mutex_lock(b + PB_MUTEX)
+                poke64(b + PB_WAKING, peek64(b + PB_WAKING) - 1)
+                if peek64(b + PB_ENDING) != 0 { let _ = Native.cond_signal(b + PB_OVER) }
             }
         }
         0
@@ -249,16 +256,50 @@ priv fn PoolJob.run(mut j: PoolJob, stop: bool) -> bool needs { Native, Libc, st
 
 priv fn Vm.pool_block(mut vm: Vm) -> u64 needs { Io } {
     if vm.node.pool.block == 0 {
-        let b = Native.calloc(1, 320)
-        let _ = Native.mutex_init(b + PB_MUTEX, 0)
-        let _ = Native.cond_init(b + PB_WORK, 0)
-        let _ = Native.cond_init(b + PB_OVER, 0)
+        let b = vm.pool_left()
+        if b == 0 {
+            b = Native.calloc(1, 320)
+            let _ = Native.mutex_init(b + PB_MUTEX, 0)
+            let _ = Native.cond_init(b + PB_WORK, 0)
+            let _ = Native.cond_init(b + PB_OVER, 0)
+        }
+        vm.node.pool.threads = peek64(b + PB_THREADS)
         // EFD_CLOEXEC | EFD_NONBLOCK
         poke64(b + PB_EVENT, std.num.max(Native.eventfd(0, 0x80800), 0).to_u64())
         vm.node.pool.block = b
         vm.node.pool.lends = foreign_bytes_work()
     }
     vm.node.pool.block
+}
+
+/// A block that an engine which ended in another thread has left, with its threads, or 0.
+priv fn Vm.pool_left(vm: Vm) -> u64 needs { Io } {
+    if !vm.in_thread() { return 0 }
+    let p = vm.node.own.process
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    let b = peek64(p + PR_POOLS)
+    if b != 0 { poke64(p + PR_POOLS, peek64(b + PB_NEXT)) }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    b
+}
+
+/// Leaves the block and its threads to the next engine. Nothing is in the queue any more.
+pub fn Vm.pool_give_back(mut vm: Vm) needs { Io } {
+    let (b, p) = (vm.node.pool.block, vm.node.own.process)
+    if b == 0 { return }
+    vm.node.pool.block = 0
+    let _ = Native.mutex_lock(b + PB_MUTEX)
+    poke64(b + PB_ENDING, 1)
+    while peek64(b + PB_WAKING) > 0 { let _ = Native.cond_wait(b + PB_OVER, b + PB_MUTEX) }
+    poke64(b + PB_ENDING, 0)
+    let _ = Native.mutex_unlock(b + PB_MUTEX)
+    // (0 if there was none to be had)
+    if peek64(b + PB_EVENT) != 0 { let _ = try Libc.close(peek64(b + PB_EVENT).to_i32()) }
+    poke64(b + PB_THREADS, vm.node.pool.threads)
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(b + PB_NEXT, peek64(p + PR_POOLS))
+    poke64(p + PR_POOLS, b)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
 }
 
 /// Queues a job and sees to it that there are threads for it; false when there is not a single one.
@@ -272,7 +313,7 @@ priv fn Vm.pool_queue(mut vm: Vm, j: u64, first: bool) -> bool needs { Io } {
     // a thread that is not idle looks at the queue before it sleeps
     if idle > 0 { let _ = Native.cond_signal(b + PB_WORK) }
     if short && vm.node.pool.threads < vm.node.pool.limit {
-        if start_quiet_thread(std.ffi.CFn.raw(Native.at_pool()), b) { vm.node.pool.threads += 1 }
+        if start_quiet_thread(std.ffi.CFn.raw(Native.at_pool()), b, 0) { vm.node.pool.threads += 1 }
         else if vm.node.pool.threads == 0 {
             let _ = Native.mutex_lock(b + PB_MUTEX)
             unqueue(b, j)
@@ -341,7 +382,7 @@ pub fn Vm.pool_cancel(mut vm: Vm, work: u64) -> bool needs { Io } {
 }
 
 /// Takes over what has finished.
-priv fn Vm.pool_take(mut vm: Vm) -> Value needs { Io } {
+pub fn Vm.pool_take(mut vm: Vm) -> Value needs { Io } {
     let b = vm.pool_block()
     let word = Native.malloc(8)
     // first the descriptor, then the list: what finishes in between wakes the loop once more
@@ -388,6 +429,7 @@ priv fn Vm.pool_finish(mut vm: Vm, i: u32, move done: Option<PoolJob>) -> Value 
     if s.pin != 0 { vm.unlend(s.pin - 1) }
     let .Some(x) = move done else { return .Undef }
     let job = x
+    if s.opens { if job.got is .Num(n) { vm.fd_opened(n) } }
     match move std.mem.replace(mut job.work, .Nothing) {
         .Feed(c) => { vm.node.crypts[s.stream] = move c },
         .Zlib(z, _, _) => { vm.node.zstreams[s.stream] = move z },
@@ -562,6 +604,10 @@ priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, 
     if k <= 11 || k == 16 || k >= 595 && k < 605 {
         let f = vm.file_args(k, base, argc)
         if k == 595 { s.raw = f.text }
+        if k == 0 || k == 599 { s.opens = true }
+        // one that is not ours to close becomes one that nobody has
+        if k == 1 && !vm.fd_closing(f.n[0]) { f.n[0] = -1 }
+        if k == 7 && f.n[0] == SF_CLOSE.to_i64() && !vm.fd_closing(f.n[1]) { f.n[1] = -1 }
         let job = PoolJob { work: .File(move f) }
         // read(fd, view, offset, …), readv(fd, views, …)
         if k == 2 { s.target = vm.arg(base, argc, 1); s.offset = std.num.max(vm.int_arg(base, argc, 2), 0).to_u64() }

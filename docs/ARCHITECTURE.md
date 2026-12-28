@@ -623,6 +623,30 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
 
+### Workers as threads
+
+An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
+loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what starts and
+ends a worker is another function (`begin` and `reap` in `lib/internal/worker.js`). There is no nursery: every thread starts bode in full, which is slower
+than a fork and takes more memory for more than a few. Processes stay the default until threads are better in all of it.
+
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
+  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
+  that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
+  with its engine. Closing one of another thread gives `EBADF`, as with processes, and `BODE_THREADS=1,log` prints a line for it: such a line without
+  a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
+  message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
+- **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
+  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
+  since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
+- **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
+- **Address space.** Stacks are 516 MB each, of which only what is used takes memory, and 1 % of the address space where that is limited (17 MB at least).
+- **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
+  (`src/napi_shim.blood`). In the main thread both work as always.
+- **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+- `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
+
 ## Cryptography
 
 **This is a new implementation that nobody has audited. It has been tested, which is not the same. Do not

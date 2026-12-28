@@ -69,6 +69,7 @@ node tools/jitfuzz.mjs --texts --count 300                # the same, mostly wit
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs   # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```
 
 - To run one test by hand, pass the flags of its `// Flags:` line.

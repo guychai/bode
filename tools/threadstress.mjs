@@ -1,0 +1,63 @@
+// Starts and ends workers of many kinds all the time, and looks whether anything is left of them. With threads, and with processes for comparison:
+//
+//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed]
+//
+// Prints the number of workers, results that were wrong, and memory, address space, mappings, threads and descriptors as it goes. Fails when a
+// result was wrong or a worker did not end.
+import { Worker } from 'node:worker_threads';
+import { fstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+
+const [seconds = 30, jobs = 4, seed = 1] = process.argv.slice(2).map(Number);
+const P = 'const {parentPort:p,workerData:d,Worker}=require("worker_threads"),fs=require("fs");';
+/** Its code, what it sends, its exit code, and whether it is stopped from outside at some time. */
+const kinds = [
+  ['p.postMessage(d+1)', (d) => d + 1, 0],
+  ['const a=[];for(let i=0;i<3e4;i++)a.push({i,s:"x"+i});let n=0;for(const o of a)n+=o.s.length+o.i;p.postMessage(n+d)', (d) => 450153890 + d, 0],
+  ['for(;;);', undefined, 1, true],
+  ['throw new Error("wanted")', undefined, 1],
+  ['try{process.exit(5)}finally{p.postMessage("no")}', undefined, 5],
+  ['setInterval(()=>{},1)', undefined, 1, true],
+  ['const a=[];for(let i=0;i<6;i++)a.push(fs.openSync(process.execPath));fs.closeSync(a[2]);require("crypto").pbkdf2("a","b",500,32,"sha256",(e,k)=>p.postMessage(k.toString("hex").slice(0,8)));fs.readFile("/proc/self/stat",()=>{});fs.open("/dev/null",()=>{})', () => 'fa6d2ee2', 0],
+  ['const b=[];for(let i=0;i<20;i++)b.push(new ArrayBuffer(1e6));let n=0;const f=(x)=>/(a+)b/.test("aaab"+x);for(let i=0;i<3e3;i++)n+=f(i);p.postMessage(n+d)', (d) => 3000 + d, 0],
+  ['const m=new WebAssembly.Memory({initial:10,maximum:20,shared:true});p.postMessage(m.buffer.byteLength);require("net").createServer().listen(0,()=>process.exit(7))', () => 655360, 7],
+  ['const w=new Worker("require(\\"worker_threads\\").parentPort.postMessage(1);setInterval(()=>{},9)",{eval:true});w.on("message",(m)=>{p.postMessage(m+d);process.exit(3)})', (d) => 1 + d, 3],
+  ['const s=new Int32Array(new SharedArrayBuffer(1e5));const w=new Worker("const{workerData:s,parentPort:p}=require(\\"worker_threads\\");for(let i=0;i<s.length;i++)Atomics.add(s,i,i);p.postMessage(0)",{eval:true,workerData:s});w.on("exit",()=>{let n=0;for(const x of s)n+=x;p.postMessage(n+d)})', (d) => 312487500 + d, 0],
+];
+let x = seed; const random = () => ((x = (Math.imul(x, 1103515245) + 12345) >>> 0) >>> 8) / 0x1000000;
+const end = Date.now() + seconds * 1000, open = new Set();
+let ended = 0, bad = 0;
+
+function state() {
+  const status = readFileSync('/proc/self/status', 'latin1'), of = (name) => Number(new RegExp(`^${name}:\\s*(\\d+)`, 'm').exec(status)[1]);
+  return `${ended} ended, ${bad} wrong: ${of('VmRSS') >> 10} MB, address space ${of('VmSize') >> 10} MB, ${readFileSync('/proc/self/maps', 'latin1').split('\n').length - 1} mappings, ${of('Threads')} threads, ${readdirSync('/proc/self/fd').length} descriptors`;
+}
+function wrong(...what) { bad++; console.log('WRONG', ...what); }
+function one() {
+  const k = Math.floor(random() * kinds.length), [code, sends, exit, stop] = kinds[k], d = Math.floor(random() * 1000), early = !stop && random() < 0.15;
+  return new Promise((done) => {
+    const w = new Worker(P + code, { eval: true, workerData: d }), got = [], mine = { k, since: Date.now() };
+    open.add(mine);
+    w.on('message', (m) => got.push(m));
+    w.on('error', (e) => { if (k !== 3 || e.message !== 'wanted') wrong(k, e.message); });
+    if (stop || early) setTimeout(() => w.terminate(), random() * 60);
+    w.on('exit', (c) => {
+      open.delete(mine); ended++;
+      // (Node says 0 for one that was stopped before it began)
+      if (c !== exit && !(early && c === 1) && !((early || stop) && c === 0)) wrong(k, 'code', c);
+      const want = sends?.(d);
+      if (!early && got.length !== (want === undefined ? 0 : 1) || got.length > 0 && got[0] !== want) wrong(k, 'sent', got, 'instead of', want);
+      done();
+    });
+  });
+}
+
+setTimeout(() => { for (const o of open) console.log('STUCK', o.k, Date.now() - o.since, 'ms'); console.log(state()); process.reallyExit(2); }, seconds * 1000 + 15000).unref();
+// files that nobody else may close
+const files = Array.from({ length: 20 }, () => openSync(process.execPath)), inode = fstatSync(files[0]).ino;
+const print = setInterval(() => console.log(state()), Math.max(1000, seconds * 200));
+await Promise.all(Array.from({ length: jobs }, async () => { while (Date.now() < end) await one(); }));
+clearInterval(print);
+if (!files.every((f) => fstatSync(f).ino === inode)) wrong('a file of the main thread was closed');
+globalThis.gc?.();
+console.log(state());
+process.exitCode = bad > 0 ? 1 : 0;
