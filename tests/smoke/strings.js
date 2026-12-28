@@ -54,3 +54,14 @@ let deep = long('string', 100); while (deep.length < 2 ** 27) { deep += deep; de
 if (process.versions.bode) check('memory', process.resourceUsage().maxRSS - before < 100000);
 console.log(Object.keys(bad).length ? bad : 'fine');
 process.exitCode = Object.keys(bad).length ? 1 : 0;
+
+// an array of one text gives that text, not a copy: here it would be 700 MB
+{
+  const add = (a, b) => (a > b ? a - b : a + b);
+  let a = 'abc', failed = '';
+  const before = process.memoryUsage().rss;
+  try { for (let i = 0; i < 40; i++) a = add(a, [a]); } catch (e) { failed = e.message; }
+  require('node:assert').strictEqual(failed, 'Invalid string length');
+  require('node:assert').strictEqual(a.length, 402653184);
+  require('node:assert').ok(process.memoryUsage().rss - before < 200e6);
+}

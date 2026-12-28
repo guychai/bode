@@ -708,7 +708,6 @@ pub fn Jc.jit_for_in_next(mut c: Jc, to: u32) -> u32 {
 // ---------------------------------------------------------------- functions
 
 pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
-    if c.at.base != 0 { return c.step() }
     let pi = p.to_u64()
     let kind = vm.protos[pi].kind
     let fp = vm.closure_proto_for(p).obj_id()
@@ -722,6 +721,13 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     if twice { shape = vm.next_shape(shape, .Atom(A_PROTOTYPE), F_WRITABLE) }
     let op = vm.intr[I_OBJECT_PROTO]
     if shape <= DICT_SHAPE || c.l.packed == 0 || op == NONE { return c.step() }
+    // an arrow function has `this` of the function around it, which has no frame when it is a part of another one
+    let inner = kind == FK_ARROW && c.at.base != 0
+    if inner && c.at.this_id == NONE {
+        let i = c.at.this_at
+        if c.at.news { return c.step() }
+        if c.slots[i].ty != TY_UNDEF && (c.guess(i) != TY_OBJ || !c.need(i, TY_OBJ)) { return c.step() }
+    }
     let l = c.l
     let v = l.o_vals.to_i32()
     if twice {
@@ -740,7 +746,7 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     c.a.store64_i(made(l.o_kind), l.k_closure.to_i32())
     c.a.store32_i(made(l.closure_proto), p.to_i32())
     c.a.store32_i(made(l.closure_realm), vm.realm.to_i32())
-    c.a.load32(RAX, mem(R12, l.f_env.to_i32()))
+    c.load_env(RAX)
     c.a.store32(made(l.closure_env), RAX)
     // it keeps the scopes (Vm.keep_env)
     let kept = c.a.label()
@@ -758,7 +764,30 @@ pub fn Vm.jit_make_closure(mut vm: Vm, mut c: Jc, p: u32) -> u32 {
     c.a.bind(kept)
     c.a.store8_i(made(l.closure_class), 0)
     c.a.store8_i(made(l.closure_derived), 0)
-    if kind == FK_ARROW {
+    if inner {
+        let b = c.at.base
+        c.object_number(b, RCX)
+        c.a.imul_i(RCX, RCX, l.obj_size.to_i32())
+        c.a.add(RCX, R13)
+        c.a.load32(RAX, mem(RCX, l.closure_home.to_i32()))
+        c.a.store32(made(l.closure_home), RAX)
+        if c.at.this_id != NONE {
+            c.a.load32(RAX, mem(RCX, l.closure_nt.to_i32()))
+            c.a.store32(made(l.closure_nt), RAX)
+            c.a.load8(RAX, mem(RCX, l.closure_this.to_i32()))
+            c.a.store8(made(l.closure_this), RAX)
+            c.a.load64(RAX, mem(RCX, l.closure_bits.to_i32()))
+            c.a.store64(made(l.closure_bits), RAX)
+        } else {
+            let i = c.at.this_at
+            c.a.store32_i(made(l.closure_nt), -1)
+            if c.slots[i].ty == TY_UNDEF { c.a.store8_i(made(l.closure_this), l.undef.to_u8()) } else {
+                c.a.store8_i(made(l.closure_this), l.obj.to_u8())
+                c.object_number(i, RAX)
+                c.a.store64(made(l.closure_bits), RAX)
+            }
+        }
+    } else if kind == FK_ARROW {
         c.a.load8(RAX, mem(R12, l.f_this.to_i32()))
         c.a.store8(made(l.closure_this), RAX)
         c.a.load64(RAX, mem(R12, l.f_this.to_i32() + 8))
@@ -816,9 +845,10 @@ priv fn made(at: u32) -> Mem { mem(RBX, at.to_i32()) }
 /// Moves what is known about scopes `by` levels.
 priv fn Jc.shift_scopes(mut c: Jc, by: i64) {
     let i: u64 = 0
+    let key = c.outer.len().to_u32() << 16
     while i < c.facts.len() {
-        if c.facts[i].kind == CA_ENV {
-            if by < 0 && c.facts[i].slot == 0 { c.drop_fact(i); continue }
+        if c.facts[i].kind == CA_ENV && c.facts[i].slot & 0xFFFF0000 == key {
+            if by < 0 && c.facts[i].slot == key { c.drop_fact(i); continue }
             c.facts[i].slot = (c.facts[i].slot.to_i64() + by).to_u32()
         }
         i += 1
@@ -830,35 +860,33 @@ priv fn Jc.make_scope(mut c: Jc, size: u64) {
     let l = c.l
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_env.to_i32())
     c.a.store32(mem(RBX, l.env_parent.to_i32()), RAX)
-    c.a.store32(mem(R12, l.f_env.to_i32()), RSI)
     c.set_proto(NONE, size.to_u32())
     if size > NEAR { c.give_room(l.o_elems, size - NEAR, room_beside(size), 16) }
     c.stamp(NO_SHAPE, CLASS_OBJECT)
 }
 
 pub fn Vm.jit_push_env(mut vm: Vm, mut c: Jc, size: u32) -> u32 {
-    if c.at.base != 0 { return c.step() }
-    c.enter_tries(0)
+    if c.at.base == 0 { c.enter_tries(0) } else if c.has_tries() { return c.step() }
     let _ = vm
     if c.alloc == 0 || size > 48 || c.l.packed == 0 { return c.step() }
     c.allocate(room_beside(size.to_u64()))
-    c.a.load32(RAX, mem(R12, c.l.f_env.to_i32()))
+    c.load_env(RAX)
     c.make_scope(size.to_u64())
     for i in 0..size { c.a.store64_i(value_place(c.l, RBX, RBP, i), c.l.undef.to_i32()) }
+    c.set_scope(RSI)
     c.shift_scopes(1)
-    c.add_fact(Fact { kind: CA_ENV, slot: 0, v: 0, r1: RBX, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ENV, slot: c.outer.len().to_u32() << 16, v: 0, r1: RBX, r2: NO_REG })
     c.at.scopes.push(size)
     c.pc + 1
 }
 
 pub fn Vm.jit_pop_env(mut vm: Vm, mut c: Jc) -> u32 {
-    if c.at.base != 0 { return c.step() }
-    c.enter_tries(0)
+    if c.at.base == 0 { c.enter_tries(0) } else if c.has_tries() { return c.step() }
     let l = c.l
-    c.a.load32(RAX, mem(R12, l.f_env.to_i32()))
+    c.load_env(RAX)
     c.a.imul_i(RAX, RAX, l.obj_size.to_i32())
     c.a.load32(RAX, mem_x(R13, RAX, 0, l.env_parent.to_i32()))
-    c.a.store32(mem(R12, l.f_env.to_i32()), RAX)
+    c.set_scope(RAX)
     c.shift_scopes(-1)
     if c.at.scopes.len() > 0 { let _ = c.at.scopes.try_pop() }
     else if c.at.env != NONE { c.at.env = if vm.objs[c.at.env.to_u64()].kind is .Env { parent } { parent } else { NONE } }
@@ -901,6 +929,7 @@ pub fn Vm.jit_copy_env(mut vm: Vm, mut c: Jc) -> u32 {
     for i in 0..size { c.a.load128(0, value_place(l, RCX, RDX, i)); c.a.store128(value_place(l, RBX, RBP, i), 0) }
     c.a.load32(RAX, mem(RCX, l.env_parent.to_i32()))
     c.make_scope(size.to_u64())
+    c.set_scope(RSI)
     c.a.bind(same)
     let i: u64 = 0
     while i < c.facts.len() { if c.facts[i].kind == CA_ENV && c.facts[i].slot == 0 { c.drop_fact(i) } else { i += 1 } }
@@ -1246,7 +1275,7 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     if c.alloc == 0 || l.packed == 0 || realm != vm.realm || !vm.is_constructor(.Obj(f)) || vm.protos[proto.to_u64()].code_at == NOT_COMPILED || c.noted(JR_SHAPE) >= 3 { return c.step() }
     // an arrow function in a constructor may call `super` for it
     let borrowed = whose != base && c.at.base != 0 && !c.at.news
-    let fun = if borrowed { NONE } else { vm.jit_callee(c, f, true) }
+    let fun = if borrowed { NONE } else { vm.jit_callee(mut c, f, true) }
     if fun == NONE && c.at.base != 0 { return c.step() }
     let q = NONE
     let fresh = NO_SHAPE
