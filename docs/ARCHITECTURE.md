@@ -261,11 +261,14 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
 - **The rest is freed in slices** at the stops, every 20,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
+  No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
   are used only after the next collection.
-- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: when one of that list has died, the collection advances `vm.epoch`, once.
+- **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
+  machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
+  large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`).
 
 ### The limit of the heap

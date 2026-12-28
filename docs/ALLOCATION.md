@@ -70,7 +70,7 @@ own just before they are written over. The rest is freed in slices.
 - **No second table of owners.** The plan had bits for slots whose death means work. A forgotten bit there is a leak or a crash. But the slot is written to right after, so its line is needed anyway, and it can be asked itself.
 - **Fetching ahead** is where the time of allocation went down: while the dead of one group are freed, both lines of the objects of the next are asked for (a quarter to a third less; without this the marks only moved the waiting from the sweep to the allocation).
 - **Room for a million objects and strings from the start.** Until then the table was copied at each doubling, which took a fifth of the time of a program's first second. Address space costs nothing.
-- **Epochs advance once in a collection.** Freeing the objects that caches know at any stop outdated machine code all the time, and cost the TypeScript compiler 8 %.
+- **Places of objects that caches know are used last.** Each dead one used to outdate all machine code. Now its place waits until 8192 of them do, or the code is outdated for another reason: 15 % of the time of the TypeScript compiler.
 
 Least of three runs, or medians of the pauses; "before" is the section above, on another day, so its figures differ a little from those there.
 
