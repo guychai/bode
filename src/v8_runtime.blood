@@ -18,41 +18,26 @@ pub struct V8More {
     /// Collections since the hooks were called.
     collected: u32 = 0
     hashes: u32 = 0
-    /// Modules that called node_module_register while they were loaded, and those of each library.
+    /// Modules that called node_module_register while they were loaded.
     registered: Vec<u64> = []
-    known: Map<u64, u64> = Map.new()
     /// node::Environment, whose first word is the isolate.
     environment: u64 = 0
     /// Functions of node::AtExit.
     exits: u64 = 0
-    /// Vtable of the control blocks of our std::shared_ptr<BackingStore>.
-    control: u64 = 0
     /// Depth of v8::MicrotasksScope.
     scopes: u32 = 0
-    /// node::SetAbortHandler()
-    abort: u64 = 0
     /// The last module that was registered knows nothing of contexts: it can be used once in a process.
     plain: bool = false
     /// A callback of node::RequestInterrupt() runs, which may not call JavaScript.
     no_js: bool = false
-    /// std::ostream::write of an addon's libstdc++.
-    stream_write: u64 = 0
-    /// Whether the type information in our library is complete.
-    typed: bool = false
     /// Environments that node::CreateEnvironment() made.
     environments: Vec<u64> = []
     snapshots: Vec<u64> = []
     allocator: u64 = 0
-    allocator_table: u64 = 0
-    /// Vtable of our v8::AllocationProfile.
-    profile_table: u64 = 0
-    /// The text of V8::GetVersion().
-    version: u64 = 0
     /// Isolate::AddMessageListener
     listeners: Vec<u64> = []
-    /// Streams of zlib's C functions, and texts that they gave.
+    /// Streams of zlib's C functions.
     zstreams: Vec<ZStream> = []
-    texts: Map<str, u64> = Map.new()
 }
 
 pub fn V8More.mark_roots(m: V8More, mut work: Vec<Value>) { let _ = m.hashes; let _ = work.len() }
@@ -93,49 +78,74 @@ pub fn load_image(name: str, dir: str, image: std.bytes.Bytes) -> u64 needs { Io
 }
 
 /// The address of a symbol of the library.
-pub fn Vm.v8_symbol(vm: Vm, name: str) -> u64 needs { Io } {
+pub fn Vm.v8_symbol(vm: Vm, name: str) -> u64 needs { Io } { symbol_in(vm.node.v8.library, name) }
+priv fn symbol_in(lib: u64, name: str) -> u64 needs { Io } {
     let t = c_copy(name)
-    let at = Native.dlsym_at(vm.node.v8.library, t)
+    let at = Native.dlsym_at(lib, t)
     Native.free(t)
     at
 }
 
 /// The type information of classes that addons derive from. Its own vtable belongs to the C++ library that `lib` uses.
 pub fn Vm.v8_fill_types(mut vm: Vm, lib: u64) needs { Io } {
-    if vm.node.v8.more.stream_write == 0 { vm.node.v8.more.stream_write = Native.dlsym(lib, c"_ZNSo5writeEPKcl") }
-    if vm.node.v8.more.typed { return }
-    let class = Native.dlsym(lib, c"_ZTVN10__cxxabiv117__class_type_infoE")
-    if class == 0 { return }
-    vm.node.v8.more.typed = true
-    for t in V8_TABLES {
-        if !t.starts_with("_ZTI") { continue }
-        let at = vm.v8_symbol(t)
-        poke64(at, class + 16)
-        poke64(at + 8, c_copy(t.replace("_ZTI", "")))
+    let np = vm.node.napi.process
+    native_lock(np)
+    if peek64(np + NP_STREAM_WRITE) == 0 { poke64(np + NP_STREAM_WRITE, kept_library(Native.dlsym(lib, c"_ZNSo5writeEPKcl"))) }
+    if peek64(np + NP_TYPED) == 0 {
+        let class = kept_library(Native.dlsym(lib, c"_ZTVN10__cxxabiv117__class_type_infoE"))
+        if class != 0 {
+            for t in V8_TABLES {
+                if !t.starts_with("_ZTI") { continue }
+                let at = vm.v8_symbol(t)
+                poke64(at + 8, c_copy(t.replace("_ZTI", "")))
+                poke64(at, class + 16)
+            }
+            poke64(np + NP_TYPED, 1)
+        }
     }
+    native_unlock(np)
 }
 
-/// The vtables that addons use through our library.
-pub fn Vm.v8_fill_tables(mut vm: Vm) needs { Io } {
-    let t = Native.calloc(8, 8)
-    let nothing = vm.node.v8.nothing
+/// Keeps the library that an address is in for good, as the C++ library is part of Node: the last worker with an addon would take it along. Gives the address.
+priv fn kept_library(at: u64) -> u64 needs { Io } {
+    if at == 0 { return 0 }
+    // a Dl_info, which starts with the path
+    let info = Native.calloc(4, 8)
+    if Native.call2(Native.dlsym(0, c"dladdr"), at, info) & 0xFFFFFFFF != 0 {
+        // RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE
+        let lib = Native.call2(Native.dlsym(0, c"dlopen"), peek64(info), 0x1006)
+        if lib != 0 { let _ = Native.dlclose(lib) }
+    }
+    Native.free(info)
+    at
+}
+
+/// The vtables and constants that addons use through library `lib`, which is new.
+pub fn v8_fill_tables(np: u64, lib: u64) needs { Io } {
     // of std::_Sp_counted_base: two destructors, _M_dispose, _M_destroy, _M_get_deleter
+    let nothing = symbol_in(lib, "bode_v8_nothing")
+    let t = Native.calloc(8, 8)
     poke64(t, nothing)
     poke64(t + 8, nothing)
     poke64(t + 16, std.ffi.CFn.raw(Native.at_store_dispose()))
     poke64(t + 24, Native.dlsym(0, c"free"))
     poke64(t + 32, nothing)
-    vm.node.v8.more.control = t
+    poke64(np + NP_CONTROL, t)
+    // of v8::ArrayBuffer::Allocator: two destructors, Allocate, AllocateUninitialized, Free, and what the headers have an answer of their own for
+    let u = Native.calloc(8, 8)
+    for (i, name) in [(0u64, "bode_v8_nothing"), (1, "bode_v8_free_this"), (2, "bode_v8_allocate"), (3, "bode_v8_allocate_any"), (4, "bode_v8_free"), (5, "bode_v8_most"), (6, "bode_v8_nothing"), (7, "bode_v8_nothing")] { poke64(u + i * 8, symbol_in(lib, name)) }
+    poke64(np + NP_ALLOCATOR, u)
+    // of v8::AllocationProfile: GetRootNode, GetSamples, and the two destructors
+    let v = Native.calloc(4, 8)
+    for (i, name) in [(0u64, "bode_v8_profile_root"), (1, "bode_v8_profile_samples"), (2, "bode_v8_nothing"), (3, "bode_v8_free_this")] { poke64(v + i * 8, symbol_in(lib, name)) }
+    poke64(np + NP_PROFILE, v)
     // constants
-    poke32(vm.v8_symbol("_ZN2v88Function19kLineOffsetNotFoundE"), 0xFFFFFFFF)
-    for (name, text) in [("_ZN5cppgc12NameProvider11kHiddenNameE", "InternalNode"), ("_ZN5cppgc12NameProvider16kNoNameDeducibleE", "<No name>")] { let _ = Native.copy_in(vm.v8_symbol(name), std.bytes.of_str(text), text.len()) }
-    let resource = vm.v8_symbol("_ZTVN4node13AsyncResourceE")
-    poke64(resource + 8, vm.v8_symbol("_ZTIN4node13AsyncResourceE"))
-    poke64(resource + 16, vm.v8_symbol("_ZN4node13AsyncResourceD1Ev"))
-    poke64(resource + 24, vm.v8_symbol("_ZN4node13AsyncResourceD0Ev"))
-    let e = Native.calloc(1, 256)
-    poke64(e, vm.node.v8.isolate)
-    vm.node.v8.more.environment = e
+    poke32(symbol_in(lib, "_ZN2v88Function19kLineOffsetNotFoundE"), 0xFFFFFFFF)
+    for (name, text) in [("_ZN5cppgc12NameProvider11kHiddenNameE", "InternalNode"), ("_ZN5cppgc12NameProvider16kNoNameDeducibleE", "<No name>")] { let _ = Native.copy_in(symbol_in(lib, name), std.bytes.of_str(text), text.len()) }
+    let resource = symbol_in(lib, "_ZTVN4node13AsyncResourceE")
+    poke64(resource + 8, symbol_in(lib, "_ZTIN4node13AsyncResourceE"))
+    poke64(resource + 16, symbol_in(lib, "_ZN4node13AsyncResourceD1Ev"))
+    poke64(resource + 24, symbol_in(lib, "_ZN4node13AsyncResourceD0Ev"))
 }
 
 // ---------------------------------------------------------------- serving
@@ -653,7 +663,7 @@ pub fn Vm.v8_runtime(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails
         V_ISOLATE_GET_HASH_SEED => 0x626f6465,
         V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_GET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => vm.v8_local(vm.async_context()),
         V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA | V_ISOLATE_SET_CONTINUATION_PRESERVED_EMBEDDER_DATA_V2 => { let _ = vm.async_cell(); vm.set_async_context(vm.v8_value(a.at(1))); 0 },
-        V_V8_GET_VERSION => { if vm.node.v8.more.version == 0 { vm.node.v8.more.version = c_copy(vm.text_of(vm.v8_process_version("v8")?)) }; vm.node.v8.more.version },
+        V_V8_GET_VERSION => vm.native_text(vm.text_of(vm.v8_process_version("v8")?)),
         V_V8_DISPOSE | V_V8_DISPOSE_PLATFORM => 1,
         V_V8_SET_FATAL_ERROR_HANDLER | V_V8_SET_DCHECK_ERROR_HANDLER | V_V8_SET_FATAL_MEMORY_ERROR_CALLBACK | V_V8_SET_SNAPSHOT_DATA_BLOB => 0,
         // V8::SetFlagsFromString(text) and (text, length)

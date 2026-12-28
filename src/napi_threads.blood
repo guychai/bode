@@ -1,8 +1,11 @@
 /// What native addons may call from any thread: thread-safe functions, and the parts of libuv for threads.
 ///
 /// These functions are exported to C and reached through the library's table (napi_shim.blood, `direct`). They run while
-/// the main thread runs too, so they know nothing of the Vm: they work on blocks of C memory only, under a mutex, and
-/// wake the event loop through an eventfd. The main thread's side is in napi_async.blood.
+/// engines run too, so they know nothing of a Vm: they work on blocks of C memory only, under a mutex, and
+/// wake the event loop through an eventfd. The engine's side is in napi_async.blood.
+///
+/// None of them may ask the dynamic loader for anything: it has a lock, which is held while the constructors of a library run, and those may wait
+/// for a thread that is in here.
 namespace bode
 
 // A thread-safe function, in words: a mutex (5), a condition variable (6), then these.
@@ -53,6 +56,15 @@ pub fn tf_free(f: u64) needs { Native, std.Unsafe } {
     let _ = Native.cond_destroy(f + TF_COND * 8)
     Native.free(peek64(f + TF_RING * 8))
     Native.free(f)
+}
+
+/// The engine is gone, and could not say so before: threads that call the function hear that it closes, and the last one frees it.
+pub fn tf_abandon(f: u64) needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(f)
+    poke64(f + TF_STATE * 8, TF_CLOSED)
+    poke64(f + TF_EVENT * 8, 0)
+    let _ = Native.cond_broadcast(f + TF_COND * 8)
+    if peek64(f + TF_THREADS * 8) == 0 { tf_free(f) } else { let _ = Native.mutex_unlock(f) }
 }
 
 priv fn tf_push(f: u64, data: u64, block: bool) -> u32 needs { Native, std.Unsafe } {
@@ -133,33 +145,29 @@ pub fn napi_tf_context(f: u64, out: u64) -> u32 {
     provide { std.Unsafe } { if f == 0 || out == 0 { return NS_INVALID_ARG }; poke64(out, peek64(f + TF_CONTEXT * 8)); NS_OK }
 }
 
-/// napi_fatal_error on a thread that is not the main one. If a report is wanted the main thread writes it.
+/// napi_fatal_error on a thread that is no engine's. If a report is wanted, the engine that said so writes it.
 @export("bode_napi_fatal")
-pub fn napi_thread_fatal(location: u64, location_len: u64, message: u64, message_len: u64) {
+pub fn napi_thread_fatal(location: u64, location_len: u64, message: u64, message_len: u64, np: u64) {
     provide { std.Unsafe } { provide { Native } {
         for (at, len, before, after) in [(location, location_len, c"FATAL ERROR: ", c" "), (message, message_len, c"", c"\n")] {
             let _ = Native.write_text(2, before, before.len())
             if at != 0 { let _ = Native.write_word(2, at, if len == NAPI_AUTO_LENGTH { Native.strlen(at) } else { len }) }
             let _ = Native.write_text(2, after, after.len())
         }
-        let block = Native.dlsym(0, c"bode_state")
-        if block != 0 {
-            if peek64(block + ST_FATAL * 8) == 1 {
-                poke64(block + ST_FATAL * 8, 2)
-                wake_loop(peek64(block + ST_EVENT * 8))
-                let _ = Native.usleep(10000000)
-            }
-        }
+        native_lock(np)
+        let waits = peek64(np + NP_FATAL) != 0
+        if peek64(np + NP_FATAL) == 1 { poke64(np + NP_FATAL, 2); wake_loop(peek64(np + NP_EVENT)) }
+        native_unlock(np)
+        if waits { let _ = Native.usleep(10000000) }
         Native.abort()
     } }
 }
 
-/// A callback of node:ffi called on a thread that is not the main one. Destructors that run when the process exits get zero.
+/// A callback of node:ffi called on a thread that is not its engine's. Destructors that run when the process exits get zero.
 @export("bode_napi_ffi_thread")
-pub fn ffi_other_thread() -> u64 {
+pub fn ffi_other_thread(owner: u64) -> u64 {
     provide { std.Unsafe } { provide { Native } {
-        let block = Native.dlsym(0, c"bode_state")
-        if block != 0 && peek64(block + ST_THREAD * 8) != 0 {
+        if peek64(owner + ST_STOPPED * 8) == 0 {
             let text = c"Callbacks can only be invoked on the system thread they were created on\n"
             let _ = Native.write_text(2, text, text.len())
             Native.abort()
@@ -268,10 +276,10 @@ pub fn uv_cond_timedwait(at: u64, mutex: u64, ns: u64) -> i32 {
         let end = peek64(t + 8) + ns % 1000000000
         poke64(t, std.num.min(peek64(t) + ns / 1000000000 + end / 1000000000, 0x7FFFFFFFFFFFFFFF))
         poke64(t + 8, end % 1000000000)
-        let r = Native.call3(Native.dlsym(0, c"pthread_cond_timedwait"), at, mutex, t)
+        let r = Native.cond_timedwait(at, mutex, t)
         Native.free(t)
         // ETIMEDOUT
-        if r & 0xFFFFFFFF == 0 { 0 } else { -110 }
+        if r == 0 { 0 } else { -110 }
     } }
 }
 
@@ -291,7 +299,7 @@ pub fn uv_thread_getname(at: u64, to: u64, size: u64) -> i32 {
     provide { std.Unsafe } { provide { Native } {
         if to == 0 || size == 0 { return -22 }
         let name = Native.calloc(1, 16)
-        let r = (Native.call3(Native.dlsym(0, c"pthread_getname_np"), peek64(at), name, 16) & 0xFFFFFFFF).to_i32()
+        let r = Native.thread_getname(peek64(at), name, 16)
         let n = std.num.min(Native.strlen(name), size - 1)
         for i in 0..n { poke8(to + i, peek8(name + i)) }
         poke8(to + n, 0)
@@ -307,7 +315,7 @@ pub fn uv_thread_setname(from: u64) -> i32 {
         if from == 0 { return -22 }
         let name = Native.calloc(1, 16)
         for i in 0..std.num.min(Native.strlen(from), 15) { poke8(name + i, peek8(from + i)) }
-        let r = (Native.call2(Native.dlsym(0, c"pthread_setname_np"), Native.thread_self(), name) & 0xFFFFFFFF).to_i32()
+        let r = Native.thread_setname(Native.thread_self(), name)
         Native.free(name)
         -r
     } }

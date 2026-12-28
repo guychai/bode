@@ -1,6 +1,6 @@
 /// The library that addons written for the C++ API of V8 and Node find it in, made at run time.
 ///
-/// It is made like the one with Node-API (napi_shim.blood) and shares its state block, stacks and way back to Blood.
+/// It is made like the one with Node-API (napi_shim.blood), once for all engines, and shares its state blocks, stacks and way back to Blood.
 /// It holds a stub for every mangled name of v8_table.blood. A call leaves two registers of floating point and
 /// may return two words, as C++ needs; the few functions that are called most, or by other threads, are machine code
 /// that never leaves the addon's stack (v8_direct.blood).
@@ -18,18 +18,20 @@ pub fn le64(v: u64) -> [u8; 8] {
     b
 }
 
-/// The library. `block` is the state block of the other one.
-pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes {
+/// mov r10, fs:[tls]: the address of the thread's state block
+priv fn state_code(tls: u64) -> [u8; 9] { let b = le64(tls); [0x64, 0x4c, 0x8b, 0x14, 0x25, b[0], b[1], b[2], b[3]] }
+
+/// The library. `tls` is the distance of the thread-local word of the other one from the thread pointer.
+pub fn v8_library(tls: u64, addresses: [u64]) -> std.bytes.Bytes {
     let s = new_shim()
     // enter from an addon: eax is the number. The frame has the layout that NapiArgs reads, with xmm1 after xmm0.
     let wrong = s.code.len()
     s.put([0x31, 0xc0, 0xc3])                                                 // xor eax, eax; ret
     s.align()
     let common = s.code.len()
-    s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0, 0x49, 0xba])             // mov r11, fs:0; mov r10, block
-    s.put(le64(block))
-    s.put([0x4d, 0x3b, 0x5a, (ST_THREAD * 8).to_u8()])                        // cmp r11, [r10+thread]
-    s.back_to([0x0f, 0x85], wrong)                                            // jne wrong
+    s.put(state_code(tls))
+    s.put([0x4d, 0x85, 0xd2])                                                 // test r10, r10
+    s.back_to([0x0f, 0x84], wrong)                                            // jz wrong
     s.put([0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])       // push rbp, rbx, r12 to r15
     s.put([0x48, 0x83, 0xec, 0x10, 0xf2, 0x0f, 0x11, 0x04, 0x24])             // sub rsp, 16; movsd [rsp], xmm0
     s.put([0xf2, 0x0f, 0x11, 0x4c, 0x24, 0x08])                               // movsd [rsp+8], xmm1
@@ -43,8 +45,8 @@ pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes
     s.align()
     // resume(frame, rax): rdx, xmm0 and xmm1 come from the frame
     s.define("bode_v8_resume")
-    s.put([0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0xba])
-    s.put(le64(block))
+    s.put([0x55, 0x53, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57])
+    s.put(state_code(tls))
     s.put([0x49, 0x89, 0x62, (ST_MAIN_SP * 8).to_u8()])                       // mov [r10+main_sp], rsp
     s.put([0x48, 0x89, 0xfc, 0x48, 0x89, 0xf0])                               // mov rsp, rdi; mov rax, rsi
     s.put([0x48, 0x8b, 0x54, 0x24, 0x10])                                     // mov rdx, [rsp+16]
@@ -64,9 +66,16 @@ pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes
     s.put([0x48, 0x8b, 0x03, 0x48, 0x89, 0xdf, 0xff, 0x50, 0x18])             // mov rax, [rbx]; mov rdi, rbx; call [rax+24]
     s.put([0x5b, 0xc3])                                                       // out: pop rbx; ret
     s.align()
-    // mark(data, length, word): the deleter of memory that Blood owns
+    // mark(data, length, pin): the deleter of memory that Blood owns. If the engine is gone already it is our turn to free
     s.define("bode_v8_mark")
-    s.put([0xc7, 0x02, 1, 0, 0, 0, 0xc3])                                     // mov dword [rdx], 1; ret
+    s.put([0xb8, 1, 0, 0, 0, 0x87, 0x02, 0x85, 0xc0, 0x74, 0x0f])             // mov eax, 1; xchg [rdx], eax; test eax, eax; jz out
+    s.put([0x48, 0x89, 0xd7])                                                 // mov rdi, rdx
+    s.put(code_jump(addresses[DIRECT_PIN_END]))
+    s.put([0xc3])                                                             // out: ret
+    s.align()
+    // leave_pin(pin): the engine is gone. Gives 1 if the store was gone before
+    s.define("bode_v8_leave_pin")
+    s.put([0xb8, 2, 0, 0, 0, 0x87, 0x07, 0xc3])                               // mov eax, 2; xchg [rdi], eax; ret
     s.align()
     s.define("bode_v8_nothing")
     s.put([0x31, 0xc0, 0xc3])
@@ -102,7 +111,7 @@ pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes
     for chunk in V8_NAMES {
         for row in chunk.split(" ") {
             for name in row.split("|") { s.define(name) }
-            if id < V8_END_DIRECT { s.put(v8_direct_code(id, block, isolate, addresses)) }
+            if id < V8_END_DIRECT { s.put(v8_direct_code(id, tls, addresses)) }
             else {
                 s.put([0xf3, 0x0f, 0x1e, 0xfa, 0xb8])                         // endbr64; mov eax, id
                 s.word32(id.to_u64())
@@ -115,7 +124,7 @@ pub fn v8_library(block: u64, isolate: u64, addresses: [u64]) -> std.bytes.Bytes
     let at = SHIM_STATE_AT
     for t in V8_TABLES { s.define_data(t, at, V8_TABLE_SIZE); at += V8_TABLE_SIZE }
     let code = (s.symbols.len() * 160 + 0x10000) & ~0xFFFFu64
-    s.library("libbode-v8.so", code, (code + s.code.len() + 0x1FFFF) & ~0xFFFFu64, at)
+    s.library("libbode-v8.so", code, (code + s.code.len() + 0x1FFFF) & ~0xFFFFu64, at, false)
 }
 
 /// Functions start at even addresses: C++ tells virtual methods from others by the lowest bit.

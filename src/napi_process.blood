@@ -72,3 +72,284 @@
 ///
 /// In the main thread the process ends instead of 5 and 7, and 6 comes before the destructors that exit() runs.
 namespace bode
+
+// The block of the process: a mutex that one thread may take several times (64 bytes), then these words.
+/// Addresses in the library with Node-API, 0 until it is loaded. `NP_TLS` is where a thread finds the word with its state block,
+/// from the address that the processor's register for the thread has.
+priv const NP_ENTER: u64 = 64
+priv const NP_RESUME: u64 = 72
+priv const NP_FORWARD: u64 = 80
+priv const NP_SET: u64 = 88
+priv const NP_FFI_CALL: u64 = 96
+priv const NP_FFI_RESUME: u64 = 104
+priv const NP_FFI_ENTRY: u64 = 112
+priv const NP_TLS: u64 = 120
+/// The library with the C++ API and addresses in it.
+priv const NP_V8: u64 = 128
+/// Vtables: of the control blocks of our std::shared_ptr<BackingStore>, of ArrayBuffer::Allocator, of v8::AllocationProfile.
+const NP_CONTROL: u64 = 136
+const NP_ALLOCATOR: u64 = 144
+const NP_PROFILE: u64 = 152
+/// std::ostream::write of the addons' libstdc++, and whether the type information in our library is complete.
+const NP_STREAM_WRITE: u64 = 160
+const NP_TYPED: u64 = 168
+/// The first of the modules: next, library, how many hold it, node_module or 0, init function of an old napi_module or 0.
+priv const NP_MODULES: u64 = 176
+/// Of cppgc: trace and finalize for each number, and how many there are.
+priv const NP_TYPES: u64 = 184
+priv const NP_TYPES_LEN: u64 = 192
+/// The first of the texts: next, then the text.
+priv const NP_TEXTS: u64 = 200
+/// How many libraries were loaded from memory.
+priv const NP_IMAGES: u64 = 208
+/// 1 when a fatal error on a thread that is no engine's has to wait for a report, 2 when there was one; then the word that wakes the engine that
+/// writes it (`wake_loop`).
+const NP_FATAL: u64 = 216
+const NP_EVENT: u64 = 224
+/// node::SetAbortHandler()
+const NP_ABORT: u64 = 232
+/// Signals that the main thread listens to, one bit for each.
+priv const NP_SIGNALS: u64 = 240
+/// The napi_node_version, once an addon has asked for it.
+priv const NP_VERSION: u64 = 248
+priv const NP_SIZE: u64 = 256
+
+priv const TYPES_MOST: u64 = 16384
+
+/// The block, made by whoever needs it first.
+pub fn Vm.native_process(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.napi.process == 0 { vm.node.napi.process = vm.native_block() }
+    vm.node.napi.process
+}
+
+pub fn new_native_process() -> u64 needs { Io } {
+    let np = Native.calloc(1, NP_SIZE)
+    // PTHREAD_MUTEX_RECURSIVE: constructors of a library call us while it is loaded
+    let attr = Native.calloc(8, 8)
+    let _ = Native.mutexattr_init(attr)
+    let _ = Native.mutexattr_settype(attr, 1)
+    let _ = Native.mutex_init(np, attr)
+    Native.free(attr)
+    np
+}
+
+pub fn native_lock(np: u64) needs { Native } { let _ = Native.mutex_lock(np) }
+pub fn native_unlock(np: u64) needs { Native } { let _ = Native.mutex_unlock(np) }
+
+// ---------------------------------------------------------------- the libraries
+
+/// Takes over the addresses of the library with Node-API; it is made if this is the first engine that needs it.
+pub fn Vm.native_library(mut vm: Vm, names: Vec<str>) -> bool needs { Io } {
+    let np = vm.native_process()
+    native_lock(np)
+    if peek64(np + NP_ENTER) == 0 { load_napi(np, names) }
+    vm.node.napi.enter = peek64(np + NP_ENTER)
+    vm.node.napi.resume = peek64(np + NP_RESUME)
+    vm.node.napi.set = peek64(np + NP_SET)
+    vm.node.ffi.call = peek64(np + NP_FFI_CALL)
+    vm.node.ffi.resume = peek64(np + NP_FFI_RESUME)
+    vm.node.ffi.entry = peek64(np + NP_FFI_ENTRY)
+    native_unlock(np)
+    vm.node.napi.enter != 0
+}
+
+priv fn load_napi(np: u64, names: Vec<str>) needs { Io } {
+    let direct = direct_functions()
+    let direct_names: Vec<str> = []
+    for (n, _) in direct { direct_names.push(n.clone()) }
+    let lib = load_image("bode-napi", "/proc/self/fd/", napi_library(names, direct_names))
+    if lib == 0 { return }
+    let table = Native.dlsym(lib, c"bode_shared")
+    poke64(table + SH_PROCESS * 8, np)
+    for i in 0..direct.len() { poke64(table + (SH_DIRECT + i) * 8, direct[i].1) }
+    poke64(np + NP_RESUME, Native.dlsym(lib, c"bode_resume"))
+    poke64(np + NP_FORWARD, Native.dlsym(lib, c"bode_forward"))
+    poke64(np + NP_SET, Native.dlsym(lib, c"bode_set_state"))
+    poke64(np + NP_FFI_CALL, Native.dlsym(lib, c"bode_ffi_call"))
+    poke64(np + NP_FFI_RESUME, Native.dlsym(lib, c"bode_ffi_resume"))
+    poke64(np + NP_FFI_ENTRY, Native.dlsym(lib, c"bode_ffi_callback"))
+    poke64(np + NP_TLS, peek64(table + SH_TLS * 8))
+    poke64(np + NP_ENTER, Native.dlsym(lib, c"bode_enter"))
+    // the main thread may listen to signals already
+    let mask = peek64(np + NP_SIGNALS)
+    for sig in 1..65i32 { if mask >> (sig - 1).to_u32() & 1 != 0 { let _ = Libc.signal(sig, peek64(np + NP_FORWARD)) } }
+}
+
+/// The library with the C++ API, 0 when it cannot be loaded.
+pub fn Vm.native_v8(mut vm: Vm) -> u64 needs { Io } {
+    let np = vm.native_process()
+    native_lock(np)
+    if peek64(np + NP_V8) == 0 {
+        let addresses: Vec<u64> = [
+            std.ffi.CFn.raw(Native.at_store_end()), std.ffi.CFn.raw(Native.at_interrupt()), std.ffi.CFn.raw(Native.at_interrupt_node()), std.ffi.CFn.raw(Native.at_terminate()),
+            Native.dlsym(0, c"abort"), Native.dlsym(0, c"calloc"), Native.dlsym(0, c"malloc"), Native.dlsym(0, c"free"), std.ffi.CFn.raw(Native.at_pin_end()),
+        ]
+        let lib = load_image("bode-v8", "/proc/self/./fd/", v8_library(peek64(np + NP_TLS), addresses))
+        if lib != 0 { v8_fill_tables(np, lib); poke64(np + NP_V8, lib) }
+    }
+    let lib = peek64(np + NP_V8)
+    native_unlock(np)
+    lib
+}
+
+/// Whether some engine needed the C++ API already.
+pub fn native_has_v8(np: u64) -> bool needs { Native, std.Unsafe } { native_lock(np); let yes = peek64(np + NP_V8) != 0; native_unlock(np); yes }
+
+/// The main thread blocks the signals it listens to and reads them from a descriptor. Threads that do not block them get a handler, which passes
+/// them on: those that addons start, and workers that run C (`quiet_no_more`).
+pub fn Vm.napi_watch_signal(mut vm: Vm, sig: i32, on: bool) needs { Io } {
+    if on { vm.node.napi.signals.push(sig) }
+    else { for i in 0..vm.node.napi.signals.len() { if vm.node.napi.signals[i] == sig { let _ = try vm.node.napi.signals.remove(i); break } } }
+    // others may still listen
+    if !on && vm.node.napi.signals.contains(sig) || sig < 1 || sig > 64 { return }
+    let np = vm.native_process()
+    let bit = 1u64 << (sig - 1).to_u32()
+    native_lock(np)
+    let mask = peek64(np + NP_SIGNALS)
+    poke64(np + NP_SIGNALS, if on { mask | bit } else { mask & ~bit })
+    let forward = peek64(np + NP_FORWARD)
+    // SIGPIPE and SIGXFSZ stay ignored
+    if forward != 0 { let _ = Libc.signal(sig, if on { forward } else if sig == 13 || sig == 25 { 1 } else { 0 }) }
+    native_unlock(np)
+}
+
+/// This engine writes the report of a fatal error on another thread, if none does so already; 0 when it ends.
+pub fn Vm.native_reporter(mut vm: Vm, event: u64) needs { Io } {
+    let np = vm.native_process()
+    native_lock(np)
+    if event != 0 && peek64(np + NP_FATAL) == 0 { poke64(np + NP_EVENT, event); poke64(np + NP_FATAL, 1) }
+    if event == 0 && peek64(np + NP_EVENT) == vm.node.napi.async.event.to_i64().cast_unsigned() + 1 { poke64(np + NP_EVENT, 0); poke64(np + NP_FATAL, 0) }
+    native_unlock(np)
+}
+
+// ---------------------------------------------------------------- modules
+
+/// Remembers what a library registered, which happens once for all engines, and that one more engine holds it.
+pub fn native_register(np: u64, lib: u64, module: u64, init: u64) needs { Native, std.Unsafe } {
+    let m = native_module(np, lib)
+    if m == 0 {
+        m = Native.calloc(5, 8)
+        poke64(m, peek64(np + NP_MODULES))
+        poke64(m + 8, lib)
+        poke64(np + NP_MODULES, m)
+    }
+    poke64(m + 16, peek64(m + 16) + 1)
+    poke64(m + 24, module)
+    poke64(m + 32, init)
+}
+
+/// The entry of a library, or 0. The lock is held, as for the other two.
+pub fn native_module(np: u64, lib: u64) -> u64 needs { std.Unsafe } {
+    let m = peek64(np + NP_MODULES)
+    while m != 0 && peek64(m + 8) != lib { m = peek64(m) }
+    m
+}
+
+/// One engine less holds a library.
+pub fn native_unregister(np: u64, lib: u64) needs { Native, std.Unsafe } {
+    let from = np + NP_MODULES
+    while peek64(from) != 0 && peek64(peek64(from) + 8) != lib { from = peek64(from) }
+    let m = peek64(from)
+    if m == 0 { return }
+    poke64(m + 16, peek64(m + 16) - 1)
+    if peek64(m + 16) == 0 { poke64(from, peek64(m)); Native.free(m) }
+}
+
+// ---------------------------------------------------------------- types, texts, images
+
+/// A number for a type of cppgc, by its functions: a library that comes back to the same place gets the numbers it had. 0 when there are no more.
+pub fn native_type(np: u64, trace: u64, finalize: u64) -> u64 needs { Native, std.Unsafe } {
+    native_lock(np)
+    if peek64(np + NP_TYPES) == 0 { poke64(np + NP_TYPES, Native.calloc(TYPES_MOST, 16)); poke64(np + NP_TYPES_LEN, 1) }
+    let (list, n) = (peek64(np + NP_TYPES), peek64(np + NP_TYPES_LEN))
+    let i: u64 = 1
+    while i < n && (peek64(list + i * 16) != trace || peek64(list + i * 16 + 8) != finalize) { i += 1 }
+    if i == TYPES_MOST { i = 0 }
+    else if i == n {
+        poke64(list + i * 16, trace)
+        poke64(list + i * 16 + 8, finalize)
+        poke64(np + NP_TYPES_LEN, n + 1)
+    }
+    native_unlock(np)
+    i
+}
+/// The functions of a type.
+pub fn native_type_trace(np: u64, i: u32) -> u64 needs { std.Unsafe } { peek64(peek64(np + NP_TYPES) + i.to_u64() * 16) }
+pub fn native_type_finalize(np: u64, i: u32) -> u64 needs { std.Unsafe } { peek64(peek64(np + NP_TYPES) + i.to_u64() * 16 + 8) }
+
+/// A NUL-terminated text that an addon may keep. Each is there once.
+pub fn Vm.native_text(mut vm: Vm, text: str) -> u64 needs { Io } {
+    let np = vm.native_process()
+    let b = std.bytes.of_str(text)
+    native_lock(np)
+    let t = peek64(np + NP_TEXTS)
+    while t != 0 && !(Native.strlen(t + 8) == b.len() && bytes_at(t + 8, b.len()).view_of() == b) { t = peek64(t) }
+    if t == 0 {
+        t = Native.calloc(1, 9 + b.len())
+        if b.len() > 0 { let _ = Native.copy_in(t + 8, b, b.len()) }
+        poke64(t, peek64(np + NP_TEXTS))
+        poke64(np + NP_TEXTS, t)
+    }
+    native_unlock(np)
+    t + 8
+}
+
+/// The napi_node_version.
+pub fn Vm.native_version(mut vm: Vm) -> u64 needs { Io } {
+    let np = vm.native_process()
+    let name = vm.native_text("node")
+    native_lock(np)
+    if peek64(np + NP_VERSION) == 0 {
+        let at = Native.calloc(1, 24)
+        for i in 0..3u64 { poke32(at + i * 4, vm.node.napi.node_version[i]) }
+        poke64(at + 16, name)
+        poke64(np + NP_VERSION, at)
+    }
+    let at = peek64(np + NP_VERSION)
+    native_unlock(np)
+    at
+}
+
+/// A path to a descriptor that no library had before: the loader knows libraries by path, and the next one gets the same descriptor.
+/// (The first was the library of machine code.)
+pub fn Vm.native_image_path(mut vm: Vm, fd: i32) -> str needs { Io } {
+    let np = vm.native_process()
+    native_lock(np)
+    let turn = peek64(np + NP_IMAGES) + 1
+    poke64(np + NP_IMAGES, turn)
+    native_unlock(np)
+    let way = "/proc/self/fd/"
+    while turn > 0 { way = if turn % 2 == 0 { "$way./" } else { "$way.//" }; turn = turn / 2 }
+    "$way$fd"
+}
+
+// ---------------------------------------------------------------- the end of an engine
+
+/// Steps 2 to 6 of the end of a worker's engine. The program has stopped, and its functions of C have returned.
+pub fn Vm.end_addons(mut vm: Vm) needs { Io } {
+    if vm.node.napi.enter == 0 { return }
+    vm.node.napi.ending = true
+    // the hooks may take a while, and wait for handles and threads of the addon
+    if vm.node.napi.host.len() > HOST_END { let _ = try vm.napi_host(HOST_END, []) }
+    if vm.node.v8.isolate != 0 {
+        vm.v8_dispose_strings()
+        vm.v8_oilpan_end()
+    }
+    vm.ffi_close_all()
+    for (lib, holds) in std.mem.take(mut vm.node.napi.loaded) { vm.napi_close(lib, holds) }
+    vm.native_reporter(0)
+    let _ = Native.call1(vm.node.napi.set, 0)
+}
+
+/// Step 7: memory that is known by address only.
+pub fn Vm.release_addons(mut vm: Vm) needs { Io } {
+    for at in vm.node.ffi.regions { let _ = Libc.munmap_at(at, FFI_REGION) }
+    if vm.node.napi.block == 0 { return }
+    // a hook has closed them all, unless one before it never came back
+    for t in vm.node.napi.async.tsfns { if t.used { tf_abandon(t.at) } }
+    Native.free(vm.node.napi.async.uv_loop)
+    for e in vm.node.napi.envs { Native.free(e.at); Native.free(e.file) }
+    if vm.node.v8.isolate != 0 { vm.v8_release() }
+    let _ = Libc.munmap_at(vm.node.napi.stack, vm.node.napi.stack_size)
+    Native.free(vm.node.napi.block)
+}
