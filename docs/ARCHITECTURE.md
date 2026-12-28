@@ -302,6 +302,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
 `ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
+(`Vm.pace_to_memory`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of more
   than `BIG_LIST` elements, tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new

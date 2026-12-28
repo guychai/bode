@@ -59,25 +59,28 @@ what differs from run to run.
 - **Memory**: exits of machine code are written down in half the room, a syntax node takes 24 bytes instead of 32, trees and names of functions that wait give back what they
   were not grown into, and tables of keys count for the collector.
 - **Texts**: characters of two units in `for...of`, `codePointAt`, `fromCharCode` and `fromCodePoint` in machine code. An array of one text turned into a text is that text, and longer
-  ones are written once.
+  ones are written once. A few looks into a very long joined text do not put it together.
+- **`Array.prototype.fill`** of a plain array makes its room at once: `new Array(1e6).fill(0)` takes 1 ms instead of 120.
+- **A limit on the memory of the process** (`ulimit -d`, `-v`) lets the collector run in time, instead of only that of the heap.
 
-CPU time and elapsed time in seconds, and memory, each the least of 4 to 8 runs taken in turns with load 3 to 5. *Before* is `main` at the start of this round. The parser and
-the modules bring little to the programs that run for long: there the times of one build differ by more from run to run than the builds do (tsc-big: 3.2 to 3.9 s).
+CPU time and elapsed time in seconds, and memory, each the least of 6 runs taken in turns with load 3 to 5. *Before* is `main` at the start of this round, *now* this
+work with promises, streams and threads (`feat/jobs`, `feat/threads`), which take 3 to 4 % more memory in tsc. The parser and the modules bring little to the
+programs that run for long: there the times of one build differ by more from run to run than the builds do (tsc-big: 3.1 to 3.9 s).
 
 | Program | before | now | Node | now / Node | elapsed now | elapsed Node | MB before | MB now | MB Node |
 |---|---|---|---|---|---|---|---|---|---|
-| tsc | 1.14 | 1.08 | 1.31 | 0.82 | 1.08 | 0.67 | 328 | 308 | 222 |
-| tsc-big | 3.19 | 3.30 | 3.26 | 1.01 | 3.33 | 1.65 | 616 | 575 | 280 |
-| eslint-big | 1.39 | 1.27 | 1.71 | 0.74 | 1.27 | 0.97 | 412 | 372 | 221 |
-| prettier-big | 1.28 | 1.26 | 1.38 | 0.91 | 1.27 | 0.69 | 187 | 186 | 186 |
-| babel-big | 1.01 | 0.96 | 1.33 | 0.72 | 0.97 | 0.70 | 322 | 302 | 208 |
-| jsdom | 0.82 | 0.75 | 0.69 | 1.09 | 0.75 | 0.59 | 223 | 199 | 151 |
-| css | 0.97 | 0.90 | 0.80 | 1.12 | 0.91 | 0.61 | 236 | 223 | 147 |
-| misc | 0.69 | 0.60 | 0.60 | 1.00 | 0.61 | 0.48 | 160 | 150 | 126 |
-| webpack | 2.99 | 2.80 | 2.70 | 1.04 | 2.53 | 1.44 | 314 | 280 | 248 |
-| jest | 0.66 | 0.59 | 0.66 | 0.89 | 0.69 | 0.65 | 145 | 145 | 126 |
-| vitest | 0.52 | 0.46 | 0.42 | 1.10 | 0.46 | 0.34 | 163 | 162 | 116 |
-| rollup | 0.25 | 0.20 | 0.20 | 1.00 | 0.21 | 0.20 | 79 | 80 | 80 |
+| tsc | 1.18 | 1.17 | 1.24 | 0.94 | 1.17 | 0.60 | 330 | 318 | 210 |
+| tsc-big | 3.08 | 3.14 | 3.31 | 0.95 | 3.16 | 1.66 | 616 | 599 | 279 |
+| eslint-big | 1.31 | 1.25 | 1.75 | 0.71 | 1.26 | 0.96 | 417 | 401 | 219 |
+| prettier-big | 1.31 | 1.22 | 1.36 | 0.90 | 1.23 | 0.69 | 186 | 182 | 186 |
+| babel-big | 1.01 | 0.97 | 1.30 | 0.75 | 0.97 | 0.69 | 322 | 301 | 207 |
+| jsdom | 0.83 | 0.77 | 0.75 | 1.03 | 0.77 | 0.60 | 223 | 205 | 147 |
+| css | 1.04 | 0.95 | 0.85 | 1.12 | 0.96 | 0.63 | 236 | 227 | 149 |
+| misc | 0.74 | 0.63 | 0.67 | 0.94 | 0.64 | 0.55 | 160 | 152 | 126 |
+| webpack | 3.04 | 2.76 | 2.63 | 1.05 | 2.52 | 1.44 | 313 | 274 | 238 |
+| jest | 0.48 | 0.44 | 0.54 | 0.81 | 0.55 | 0.49 | 147 | 137 | 126 |
+| vitest | 0.57 | 0.48 | 0.46 | 1.04 | 0.47 | 0.36 | 164 | 161 | 115 |
+| rollup | 0.17 | 0.17 | 0.15 | 1.13 | 0.17 | 0.14 | 79 | 80 | 80 |
 
 ## What is left
 
