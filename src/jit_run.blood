@@ -158,9 +158,13 @@ pub struct JitState {
     floor: u64 = 0
     /// Do without a key.
     keyless: bool = false
+    /// How often a watched object changed, for the log.
+    changes: u32 = 0
     /// Where such exits leave, and where they come back.
     lazy: u64 = 0
     back: u64 = 0
+    /// Where functions return to that the interpreter called.
+    home: u64 = 0
     /// Where ways do that are to be made, and those there are.
     lazy_way: u64 = 0
     late: Vec<Later> = []
@@ -499,6 +503,13 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     for i in 0..8i32 { a.load64(POOL[i.to_u64()], mem(R15, (WORDS_KEPT + i) * 8)) }
     for i in 2..16i32 { a.load128(i.to_u8(), mem(R15, (WORDS_KEPT + 4 + i * 2) * 8)) }
     a.jmp_reg(RAX)
+    vm.jit.home = a.here()
+    // the result is where the function was, two places before its first argument
+    a.load32(RCX, mem(R12, (l.frame_size + l.f_base).to_i32()))
+    a.sub_i(RCX, 1)
+    a.store64(mem(R15, l.v_stack + 8), RCX)
+    a.imm(RAX, JIT_HOME.to_i64())
+    jit_epilogue(mut a)
     vm.jit.missed = a.here()
     a.mov32(RAX, RBX)
     a.shr_i(RBX, 32)
@@ -571,6 +582,8 @@ priv fn jit_epilogue(mut a: Asm) {
 /// it has no machine code, and nothing was done.
 pub const JIT_DONE: u64 = 0xFFFFFFFF
 pub const JIT_NOT: u64 = 0xFFFFFFFE
+/// A function that the interpreter called has returned to it.
+pub const JIT_HOME: u64 = 0xFFFFFFFD
 
 priv const JC_CALL: u8 = 0
 priv const JC_NEW: u8 = 1
@@ -1227,14 +1240,14 @@ priv fn Vm.jit_enter(mut vm: Vm, to: u64) -> u64 needs { Io } {
     // asked for each time: this also tells the compiler that the call may change all of the Vm
     let at = Native.words_at(mut vm.jit.words, 0, 0)
     let id = Native.call2(vm.jit.enter, at, to)
-    if id >= JIT_LAZY && id < JIT_NOT { vm.jit_settle(id) } else { id }
+    if id >= JIT_LAZY && id < JIT_HOME { vm.jit_settle(id) } else { id }
 }
 
 /// Machine code was left by an exit that has no code yet. That is written and done, after which everything is as if it had been there.
 @inline(never)
 priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
     let r = id
-    while r >= JIT_LAZY && r < JIT_NOT {
+    while r >= JIT_LAZY && r < JIT_HOME {
         let n = r & ~JIT_LAZY
         let to = if vm.jit.exits[n].kind == JX_WAY { vm.jit_go_way(n) } else { vm.jit_write_exit(n, 0) }
         if vm.jit.log { vm.jit.exits[n].seen = true }
@@ -1249,6 +1262,13 @@ priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
 priv fn Vm.jit_room(mut vm: Vm) {
     if vm.stack.cap() - vm.stack.len() < JIT_SPARE * 2 { vm.stack.reserve(std.num.max(vm.stack.len(), 1024)) }
     if vm.frames.cap() < vm.frames.len() + INLINE_DEPTH + 2 { vm.frames.reserve(std.num.max(vm.frames.len(), 64)) }
+}
+
+/// Frame `fi` was made by the interpreter for a call, and its machine code is about to run: it comes back without a step of the interpreter for the return.
+@inline
+pub fn Vm.jit_returns_here(mut vm: Vm, fi: u64) {
+    let p = vm.frames[fi].proto.to_u64()
+    if !vm.protos[p].is_generator && !vm.protos[p].is_async { vm.frames[fi].ret = vm.jit.home }
 }
 
 /// Goes on with the current frame in machine code at `to`. When this returns, the interpreter takes over with the frame that is then
@@ -1267,7 +1287,7 @@ pub fn Vm.jit_call_in(mut vm: Vm, base: u64, argc: u64) -> u64 needs { Io } {
     let entry = vm.frames.len()
     let at = Native.words_at(mut vm.jit.words, 0, 0)
     let id = Native.call3(vm.jit.call_in, at, base, argc)
-    if id >= JIT_LAZY && id < JIT_NOT { id = vm.jit_settle(id) }
+    if id >= JIT_LAZY && id < JIT_HOME { id = vm.jit_settle(id) }
     // from here on it returns like any function that the interpreter was called for
     if id < JIT_NOT { vm.frames[entry].ret = 0 }
     id
@@ -1282,6 +1302,7 @@ pub fn Vm.jit_handle(mut vm: Vm, first: u64) -> bool needs { Io } fails { Throw 
             vm.jit_room()
             id = vm.jit_enter(at)
         }
+        if id == JIT_HOME { return false }
         let e = vm.jit.exits[id]
         let fi = vm.frames.len() - 1
         if vm.jit.log { vm.jit_note(e); vm.jit.exits[id].seen = true }
@@ -1452,7 +1473,7 @@ pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
     all.sort_by { x, y => y.0.cmp(x.0) }
     let total: u64 = 0
     for x in all { total += x.0 }
-    vm.write_err("jit: ${vm.jit.funs.len()} functions, ${vm.jit.used} bytes, $total exits, epoch ${vm.epoch}, ${vm.shapes.last} shapes\n")
+    vm.write_err("jit: ${vm.jit.funs.len()} functions, ${vm.jit.used} bytes, $total exits, epoch ${vm.epoch}, ${vm.jit.changes} changes, ${vm.shapes.last} shapes\n")
     for i in 0..std.num.min(all.len(), 400) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
     // exits that were made and those that were taken
     for kind in [JX_STEP, JX_SIDE, JX_WAY] {
