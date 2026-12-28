@@ -226,17 +226,29 @@ pub fn empty_fun() -> JitFun {
 
 /// A translator for function `fun`, with the state that frame `fi` is in.
 priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc needs { Io } {
-    let f = std.mem.replace(mut vm.jit.funs[fun.to_u64()], empty_fun())
+    let f = if fun == NONE { empty_fun() } else { std.mem.replace(mut vm.jit.funs[fun.to_u64()], empty_fun()) }
+    // (NONE: only to write an exit)
+    if fun == NONE { return vm.jit_blank(move f) }
     let locals = vm.frames[fi].locals.to_u64()
     let own = f.fixed
     let old = f.versions.len()
     let slots: Vec<Slot> = Vec.with_capacity(vm.stack.len() - locals + 16)
     slots.push(Slot { hint: vm.frames[fi].this_val })
     for i in locals..vm.stack.len() { slots.push(Slot { hint: vm.stack[i] }) }
+    let c = vm.jit_blank(move f)
+    c.owner = fun
+    c.own = own
+    c.old = old
+    c.slots = slots
+    c.at = Level { fun, start: vm.frames[fi].code.to_u64(), high: own, env: vm.frames[fi].env, argc: vm.frames[fi].argc }
+    c
+}
+
+priv fn Vm.jit_blank(mut vm: Vm, move f: JitFun) -> Jc needs { Io } {
     Jc {
-        began: if vm.jit.log { std.perf.now_ns() } else { 0 }, a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, owner: fun, own, old, slots, bodies: [empty_fun()],
-        at: Level { fun, start: vm.frames[fi].code.to_u64(), high: own, env: vm.frames[fi].env, argc: vm.frames[fi].argc },
-        rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
+        began: if vm.jit.log { std.perf.now_ns() } else { 0 }, a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, owner: NONE, own: 0, old: 0, bodies: [empty_fun()],
+        at: Level {},
+        lazy: if vm.jit.writer != 0 { vm.jit.lazy } else { 0 }, last_saves: (NONE, 0, 0, 0), rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
         leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, same: vm.jit.same, flat: vm.jit.flat, get_any: vm.jit.get_any, set_any: vm.jit.set_any, get_key: vm.jit.get_key, set_key: vm.jit.set_key, grow: vm.jit.grow, maps: vm.jit.maps, equal: vm.jit.equal, int32: vm.jit.int32, alike: vm.jit.alike, concat: vm.jit.concat, slice: vm.jit.slice, cases: vm.jit.cases, substring: vm.jit.substring, digits: vm.jit.digits, order: vm.jit.order, number: vm.jit.number, seek: vm.jit.seek, far: vm.jit.far, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, last_exit: (NONE, 0, 0, 0),
     }
 }
@@ -261,6 +273,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
             vm.jit.exits.push(e)
             vm.jit.links.push(0)
         }
+        if c.lazy != 0 { vm.jit_keep_stubs(c) }
     }
     let f = c.f
     let code = c.a.code
@@ -271,7 +284,76 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
     }
     vm.jit.funs[c.owner.to_u64()] = f
     if (vm.jit.log || vm.jit.map) && good { vm.write_err("jit: code ${vm.jit.room + vm.jit.used} ${code.len()} #${vm.jit.funs[c.owner.to_u64()].proto} $main ${c.exits.len()} ${c.stubs.len()} ${std.perf.now_ns() - c.began}\n") }
-    if !good || !vm.jit_install(code) { return 0 }
+    if !good || !vm.jit_install(mut code) { return 0 }
+    at
+}
+
+/// Keeps what the exits of a piece need to be written later.
+priv fn Vm.jit_keep_stubs(mut vm: Vm, c: Jc) {
+    let room = vm.jit.used.to_u32()
+    let first = vm.jit.saves.len().to_u32()
+    for s in c.saves { vm.jit.saves.push(s) }
+    while vm.jit.stubs.len() < vm.jit.exits.len() { vm.jit.stubs.push(Stub { label: 0, id: 0, from: 0, to: 0, depth: 0, build: NONE, tail: NONE }) }
+    // by label: which of those that are kept
+    let kept: Vec<u32> = if c.builds.len() + c.tails.len() > 0 { Vec.filled(c.a.labels.len(), NONE) } else { [] }
+    for b in c.builds {
+        kept[b.label.to_u64()] = vm.jit.builds.len().to_u32()
+        let sites: Vec<Site> = Vec.with_capacity(b.sites.len())
+        for s in b.sites { sites.push(Site { back: c.a.labels[s.back.to_u64()] + room, ..s }) }
+        vm.jit.builds.push(KeptBuild { address: 0, realm: c.f.realm, build: Build { label: 0, sites, tries: b.tries.clone() } })
+    }
+    for t in c.tails {
+        kept[t.label.to_u64()] = vm.jit.tails.len().to_u32()
+        vm.jit.tails.push(KeptTail { address: 0, tries: t.tries.clone() })
+    }
+    for s in c.stubs {
+        vm.jit.stubs[s.id.to_u64()] = Stub {
+            label: c.a.labels[s.label.to_u64()] + room, id: s.id, from: s.from + first, to: s.to + first, depth: s.depth,
+            build: if s.build == NONE { NONE } else { kept[s.build.to_u64()] }, tail: if s.tail == NONE { NONE } else { kept[s.tail.to_u64()] },
+        }
+    }
+}
+
+/// Writes the code of exit `id`, which goes on to `target`, or with 0 to wherever `links` says; from now on the exit goes there at once. Its address. The
+/// code of frames that are still to be made always goes by way of `links`. When memory is about to end, the code only serves once.
+pub fn Vm.jit_write_exit(mut vm: Vm, id: u64, target: u64) -> u64 needs { Io } {
+    let used = vm.jit.used
+    let once = vm.jit_space() < 0x80000
+    let s = vm.jit.stubs[id]
+    let c = vm.jit_begin(NONE, 0)
+    let to = target
+    if s.build != NONE {
+        let k = s.build.to_u64()
+        if vm.jit.builds[k].address == 0 {
+            to = c.a.here()
+            if !once { vm.jit.builds[k].address = to }
+            c.f.realm = vm.jit.builds[k].realm
+            c.write_build(vm.jit.builds[k].build, vm.jit.room)
+        } else { to = vm.jit.builds[k].address }
+    } else if s.tail != NONE {
+        let k = s.tail.to_u64()
+        if vm.jit.tails[k].address == 0 {
+            to = c.a.here()
+            if !once { vm.jit.tails[k].address = to }
+            c.write_tries(vm.jit.tails[k].tries, RBX)
+            c.a.jmp_to(c.leave)
+        } else { to = vm.jit.tails[k].address }
+    }
+    let at = c.a.here()
+    c.write_saves(s.from.to_u64(), s.to.to_u64(), vm.jit.saves)
+    if to == 0 || to != target {
+        c.a.imm(RAX, id.to_i64())
+        c.a.imm(RDX, s.depth.to_i64())
+    }
+    c.a.jmp_to(if to == 0 { c.leave } else { to })
+    let _ = c.a.finish()
+    if vm.jit.map { vm.write_err("jit: code ${vm.jit.room + vm.jit.used} ${c.a.code.len()} #0\n") }
+    let _ = vm.jit_install(mut c.a.code)
+    if once { vm.jit.used = used; return at }
+    let there = vm.jit.room + s.label.to_u64()
+    let jump = Asm.at(there)
+    jump.jmp_to(at)
+    vm.jit_overwrite(there, mut jump.code)
     at
 }
 

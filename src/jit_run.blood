@@ -102,15 +102,26 @@ pub const WORDS_HOOKED: i32 = 87
 pub const WORDS_CHARS: u64 = 8
 /// `this` of an arrow function that is entered, whole: two words.
 const WORDS_ARROW: i32 = 88
+/// The registers of an exit whose code is still to be written: `POOL`, and then xmm2 and up with two words each.
+const WORDS_KEPT: i32 = 92
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
+const SYS_PKEY_MPROTECT: i64 = 329
+const SYS_PKEY_ALLOC: i64 = 330
+
+/// What `enter` and `call_in` add to the number of an exit whose code is still to be written.
+priv const JIT_LAZY: u64 = 0x80000000
+
+/// `Build` and `Tail` for exits to come: where their code is, 0 while there is none.
+pub struct KeptBuild { address: u64, realm: u32, build: Build }
+pub struct KeptTail { address: u64, tries: Vec<Try> }
 
 pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 96] = [0; 96]
+    words: [u64; 128] = [0; 128]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -135,6 +146,19 @@ pub struct JitState {
     /// By exit: where its machine code goes on instead of leaving, or 0.
     links: Vec<u64> = []
     exits: Vec<JitExit> = []
+    /// By exit: what its code will be (`jit_write_exit`), with the place of what there is now in `label`, counted from `room`; and what they refer to.
+    stubs: Vec<Stub> = []
+    saves: Vec<Saved> = []
+    builds: Vec<KeptBuild> = []
+    tails: Vec<KeptTail> = []
+    /// Machine code that copies code to its place, where the memory has a key; 0 where it has none. How much of the memory that takes.
+    writer: u64 = 0
+    floor: u64 = 0
+    /// Do without a key.
+    keyless: bool = false
+    /// Where such exits leave, and where they come back.
+    lazy: u64 = 0
+    back: u64 = 0
     funs: Vec<JitFun> = []
     fun_of: Map<u32, u32> = Map.new()
     /// Functions that were made in more than one outermost scope.
@@ -222,6 +246,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "always" { vm.jit.always = true }
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
+        else if w == "keyless" { vm.jit.keyless = true }
         else if w == "check" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if w.starts_with("heat:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.heat = n.to_u64() } }
@@ -302,15 +327,51 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     if vm.jit.room != at { let _ = Libc.munmap_at(at, vm.jit.room - at) }
     // (the first megabytes are in small pages: most programs have no more)
     let _ = Native.madvise(vm.jit.room + LARGE_PAGE, size - LARGE_PAGE, 14)
+    vm.jit_take_key()
     vm.jit.words[2] = JIT_ROUNDS
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_LENGTH.to_u64()] = l.num.to_u64()
     vm.jit_shared_code()
 }
 
-/// Writes code to the end of the used memory. Memory is never writable and executable at the same time. False when that is refused.
-pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
+/// Where the processor and the system have keys for memory, the memory for code gets one: it can then only be written to between two instructions of
+/// `writer`, by this thread. That makes a change of the code cheap, which is what `Jc.lazy` needs.
+priv fn Vm.jit_take_key(mut vm: Vm) needs { Io } {
+    if vm.jit.keyless { return }
+    // (2: no writing)
+    let key = Native.pkey_alloc(SYS_PKEY_ALLOC, 0, 2)
+    if key <= 0 || key > 15 { return }
+    let a = Asm.at(vm.jit.room)
+    // writer(to, from, length)
+    a.mov(R8, RDX)
+    a.xor32(RCX, RCX)
+    a.load_rights()
+    a.mov32(R9, RAX)
+    a.and32_i(RAX, ~(2i32 << (key.to_i32() * 2)))
+    a.store_rights()
+    a.mov(RCX, R8)
+    a.copy_bytes()
+    a.xor32(RCX, RCX)
+    a.xor32(RDX, RDX)
+    a.mov32(RAX, R9)
+    a.store_rights()
+    a.ret()
+    if !vm.jit_install(mut a.code) { return }
+    vm.jit.floor = vm.jit.used
+    if Native.pkey_mprotect(SYS_PKEY_MPROTECT, vm.jit.room, vm.jit.size, 7, key.cast_unsigned()) == 0 { vm.jit.writer = vm.jit.room }
+}
+
+/// Writes over code at `at`, with a key only.
+pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } { let _ = Native.call3(vm.jit.writer, at, Native.place_of(mut code, 0, 0), code.len()) }
+
+/// Writes code to the end of the used memory. Memory is never writable and executable at the same time, or has a key. False when that is refused.
+pub fn Vm.jit_install(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     let at = vm.jit.room + vm.jit.used
+    if vm.jit.writer != 0 {
+        vm.jit_overwrite(at, mut code)
+        vm.jit.used += (code.len() + 15) & ~15
+        return true
+    }
     // (large pages as a whole, or they would be taken apart)
     let end = at + code.len()
     let first = vm.jit.room + LARGE_PAGE
@@ -345,6 +406,10 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     }
     vm.jit.links.clear()
     vm.jit.exits.clear()
+    vm.jit.stubs.clear()
+    vm.jit.saves.clear()
+    vm.jit.builds.clear()
+    vm.jit.tails.clear()
     vm.jit.funs.clear()
     vm.jit.fun_of = Map.new()
     vm.jit.known.clear()
@@ -355,7 +420,7 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
     if vm.jit.log { vm.write_err("jit: drops ${vm.jit.used} bytes of code\n") }
     vm.jit_outdate()
     vm.jit.outdated = false
-    vm.jit.used = 0
+    vm.jit.used = vm.jit.floor
     vm.jit_shared_code()
 }
 
@@ -401,6 +466,21 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.add(RCX, RDX)
     a.store64(mem(R15, l.v_stack + 8), RCX)
     jit_epilogue(mut a)
+    // lazy: eax is an exit whose code is not written yet. Whatever it may have to write home is kept, and back(words, address) goes to the code with it
+    vm.jit.lazy = a.here()
+    for i in 0..8i32 { a.store64(mem(R15, (WORDS_KEPT + i) * 8), POOL[i.to_u64()]) }
+    for i in 2..16i32 { a.store128(mem(R15, (WORDS_KEPT + 4 + i * 2) * 8), i.to_u8()) }
+    a.or32_i(RAX, JIT_LAZY.to_u32().cast_signed())
+    jit_epilogue(mut a)
+    vm.jit.back = a.here()
+    jit_prologue(mut a, l)
+    a.load32(R14, mem(R12, l.f_locals.to_i32()))
+    a.shl_i(R14, 4)
+    a.add_m(R14, mem(R15, l.v_stack))
+    a.mov(RAX, RSI)
+    for i in 0..8i32 { a.load64(POOL[i.to_u64()], mem(R15, (WORDS_KEPT + i) * 8)) }
+    for i in 2..16i32 { a.load128(i.to_u8(), mem(R15, (WORDS_KEPT + 4 + i * 2) * 8)) }
+    a.jmp_reg(RAX)
     vm.jit.missed = a.here()
     a.mov32(RAX, RBX)
     a.shr_i(RBX, 32)
@@ -423,7 +503,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_maps(mut a)
     vm.jit_shared_texts(mut a)
     vm.jit_shared_generators(mut a)
-    if !a.finish() || !vm.jit_install(a.code) { vm.jit.on = false; return }
+    if !a.finish() || !vm.jit_install(mut a.code) { vm.jit.on = false; return }
     if !vm.jit.map { return }
     let l = vm.jit.layout
     vm.write_err("jit: frames ${Native.words_at(mut vm.jit.words, 0, 0)} ${l.v_frames} ${l.frame_size} ${l.f_proto}\n")
@@ -1128,7 +1208,16 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
 priv fn Vm.jit_enter(mut vm: Vm, to: u64) -> u64 needs { Io } {
     // asked for each time: this also tells the compiler that the call may change all of the Vm
     let at = Native.words_at(mut vm.jit.words, 0, 0)
-    Native.call2(vm.jit.enter, at, to)
+    let id = Native.call2(vm.jit.enter, at, to)
+    if id >= JIT_LAZY && id < JIT_NOT { vm.jit_settle(id) } else { id }
+}
+
+/// Machine code was left by an exit that has no code yet. That is written and done, after which everything is as if it had been there.
+@inline(never)
+priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
+    let to = vm.jit_write_exit(id & ~JIT_LAZY, 0)
+    let at = Native.words_at(mut vm.jit.words, 0, 0)
+    Native.call2(vm.jit.back, at, to)
 }
 
 /// Makes sure that machine code finds the room it does not check for.
@@ -1154,6 +1243,7 @@ pub fn Vm.jit_call_in(mut vm: Vm, base: u64, argc: u64) -> u64 needs { Io } {
     let entry = vm.frames.len()
     let at = Native.words_at(mut vm.jit.words, 0, 0)
     let id = Native.call3(vm.jit.call_in, at, base, argc)
+    if id >= JIT_LAZY && id < JIT_NOT { id = vm.jit_settle(id) }
     // from here on it returns like any function that the interpreter was called for
     if id < JIT_NOT { vm.frames[entry].ret = 0 }
     id
@@ -1294,7 +1384,10 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
 priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
     let at = vm.jit_side(id, fi)
-    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
+    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else {
+        vm.jit.links[id] = at
+        if vm.jit.writer != 0 && vm.jit.stubs[id].label != 0 && vm.jit_space() > 0x80000 { let _ = vm.jit_write_exit(id, at) }
+    }
     at
 }
 
