@@ -116,6 +116,8 @@ pub struct FnState {
     return_end: u32 = 0
     outer: u32 = 4294967295
     outer_pc: u32 = 0
+    /// See `is_once`.
+    once: bool = false
 }
 
 pub struct Compiler {
@@ -156,6 +158,8 @@ pub struct Compiler {
     shortest: u32 = 0
     /// A function that is compiled at once when it is met, or NONE.
     now: u32 = 4294967295
+    /// The function being started was that one.
+    runs_now: bool = false
     /// Names that the program assigns to, and whether it may do so in the text of an `eval`.
     assigned: Set<u32> = Set.new()
     evals: bool = false
@@ -198,6 +202,9 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
         marks: vm.coverage_marks(script), debug: vm.dbg.enters || !vm.scripts[script.to_u64()].library, wrapped: vm.scripts[script.to_u64()].prefix > 0,
         floor: vm.stack_floor,
     }
+    // (coverage looks at the text)
+    if c.marks.on && c.ast.src.len() == 0 { c.ast.src = vm.scripts[script.to_u64()].src.clone() }
+    c.atoms = vm.keywords(c.ast.pool)
     c.add_atoms(mut vm, 0, keep)
     if !keep { c.note_assigned() }
     c
@@ -475,19 +482,10 @@ priv fn Compiler.is_fixed(c: Compiler, name: u32) -> bool { c.is_library || (!c.
 
 /// Notes the names that the program assigns to.
 priv fn Compiler.note_assigned(mut c: Compiler) {
-    let names: Vec<u32> = []
-    for i in 0..c.ast.nodes.len() {
-        match c.ast.nodes[i].n {
-            .Assign { target, .. } | .ForIn { left: target, .. } | .ForOf { left: target, .. } | .Update { arg: target, .. } => {
-                let to = target
-                while to != NONE && c.node(to) is .Paren(inner) { to = inner }
-                c.pattern_names(to, mut names)
-            },
-            .Ident(id) => { if id == KW_EVAL { c.evals = true } },
-            _ => {},
-        }
+    c.evals = c.says_eval()
+    for i in 0..c.ast.pool.marks.len() {
+        if c.ast.pool.marks[i] & MARK_ASSIGNED != 0 { let _ = c.assigned.insert(c.atoms[i]) }
     }
-    for n in names { let _ = c.assigned.insert(n) }
 }
 
 /// Like emit_get_name, ignoring dynamic scopes in between.
@@ -655,13 +653,14 @@ pub fn Compiler.hoist_functions(mut c: Compiler, funcs: Vec<u32>) needs { Stack 
 
 pub fn Compiler.new_fn(mut c: Compiler, fnode: u32, proto_idx: u32) {
     let f = c.ast.funcs[fnode.to_u64()]
-    let captured = c.captured_names(fnode)
+    let once = c.is_once(fnode)
+    let captured = if once { c.names_below(f.depth) } else { c.captured_names(fnode) }
     let has_eval = captured.contains(NONE)
     c.fns.push(FnState {
         code: [], pos: [], nlocals: 0, scope_base: c.scopes.len(), captured, ctl: [], finallies: [],
         patches: [], labels: [], pending_labels: [], fnode, proto_idx, strict: f.strict,
         is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, is_script_top: false,
-        has_eval, cv: NONE,
+        has_eval, cv: NONE, once,
     })
 }
 
@@ -671,7 +670,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 needs { Stack } fails { Synt
     c.protos.push(placeholder_proto())
     c.new_fn(top, idx)
     let fi = c.f()
-    c.count_entry(0, c.ast.src.len().to_u32(), COUNT_FUNCTION)
+    c.count_entry(0, c.ast.size, COUNT_FUNCTION)
     c.mute_last(c.ast.funcs[top.to_u64()].body)
     c.fns[fi].is_script_top = true
     c.push_scope(true)
@@ -732,7 +731,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 needs { Stack } fails { Synt
     } else {
         let _ = c.emit(Op.GetLocal(c.fns[fi].cv))
     }
-    c.stop_at(c.ast.src.len().to_u32(), true)
+    c.stop_at(c.ast.size, true)
     let _ = c.emit(Op.Return)
     c.finish_fn(top, idx, false)
     idx
@@ -809,8 +808,9 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     if f.is_async && f.kind == FK_ARROW { c.check_async_arrow_params(f.params)? }
     let sloppy = !f.strict
     let pexpr = !f.simple_params && c.params_have_exprs(fi)
-    let params_eval = sloppy && c.params_have_eval(fi)
-    let body_eval = sloppy && c.body_has_eval(fi)
+    let evals = sloppy && c.says_eval()
+    let params_eval = evals && c.params_have_eval(fi)
+    let body_eval = evals && c.body_has_eval(fi)
     let callee_name = if f.is_named_expr { c.atom(f.name) } else { NONE }
     if callee_name != NONE && (params_eval || body_eval) {
         // eval may declare a variable shadowing the function's name: keep it in an outer scope
