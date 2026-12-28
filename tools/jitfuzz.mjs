@@ -9,7 +9,7 @@
 // Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { closeSync, openSync, readFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expectJit } from './jit_check.mjs';
@@ -753,14 +753,16 @@ function program(seed, keepOnly) {
 
 // ---------------------------------------------------------------- running
 
+let runs = 0;
 function run(command, argv, mode, time = limit) {
   return new Promise((done) => {
-    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    child.stdout.on('data', (d) => { out += d; });
+    // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
+    const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', fd, 'pipe'] });
+    let err = '';
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), time);
-    child.on('close', (code, signal) => { clearTimeout(timer); done({ out, err, end: signal ?? code }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); const out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
   });
 }
 
