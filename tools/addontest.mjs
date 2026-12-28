@@ -4,7 +4,7 @@
 //
 //   node tools/addontest.mjs [NAME...] [--bin PATH] [--timeout MS] [--rounds N]
 //
-// It needs a C compiler, and Node's headers from third_party/node. BODE_THREADS and BODE_GC are passed on.
+// It needs a compiler for C and C++, and Node's headers from third_party/node. BODE_THREADS and BODE_GC are passed on.
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,14 +26,16 @@ for (const name of tests) {
   const dir = path.join(DIR, name), out = path.join(dir, 'build');
   fs.mkdirSync(out, { recursive: true });
   for (const f of fs.readdirSync(dir)) {
-    if (!f.endsWith('.c')) continue;
-    const to = path.join(out, f.replace('.c', '.node'));
+    if (!/\.cc?$/.test(f)) continue;
+    const to = path.join(out, f.replace(/\.cc?$/, '.node')), cpp = f.endsWith('.cc');
     if ((fs.statSync(to, { throwIfNoEntry: false })?.mtimeMs ?? 0) > fs.statSync(path.join(dir, f)).mtimeMs) continue;
-    execFileSync('gcc', ['-shared', '-fPIC', '-pthread', '-O1', '-Wall', `-I${path.join(NODE_DIR, 'src')}`, `-I${path.join(NODE_DIR, 'deps/uv/include')}`, `-DNODE_GYP_MODULE_NAME=${name}`, path.join(dir, f), '-o', `${to}.new`], { stdio: ['ignore', 'inherit', 'inherit'] });
+    execFileSync(cpp ? 'g++' : 'gcc', ['-shared', '-fPIC', '-pthread', '-O1', ...(cpp ? ['-w', '-std=gnu++20', '-fno-exceptions'] : ['-Wall']), ...['src', 'deps/uv/include', 'deps/v8/include'].map((d) => `-I${path.join(NODE_DIR, d)}`),
+      `-DNODE_GYP_MODULE_NAME=${name}`, path.join(dir, f), '-o', `${to}.new`], { stdio: ['ignore', 'inherit', 'inherit'] });
     fs.renameSync(`${to}.new`, to);
   }
+  const flags = /^\/\/ Flags: (.*)/.exec(fs.readFileSync(path.join(dir, 'test.js'), 'utf8'))?.[1].split(' ') ?? [];
   const run = (bin) => {
-    const r = spawnSync(bin, [path.join('tests/addons', name, 'test.js'), ...(o.rounds ? [o.rounds] : [])], { cwd: ROOT, encoding: 'utf8', timeout: o.timeout, killSignal: 'SIGKILL' });
+    const r = spawnSync(bin, [...flags, path.join('tests/addons', name, 'test.js'), ...(o.rounds ? [o.rounds] : [])], { cwd: ROOT, encoding: 'utf8', timeout: o.timeout, killSignal: 'SIGKILL' });
     return `${r.stdout}${r.stderr.replace(/^\(node:\d+\)/gm, '(node:PID)')}${r.error ? r.error.message : r.signal ?? `exit ${r.status}`}`;
   };
   const wanted = run(process.execPath), got = run(o.bin);
