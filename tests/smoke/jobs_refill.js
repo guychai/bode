@@ -24,3 +24,26 @@
   for (let r = 0; r < 60; r++) setImmediate(() => { for (let k = 0; k < 6; k++) { wanted++; Promise.resolve(k).then((v) => job(14, v)); wanted += 8; waits(8, k); } });
   process.on('exit', () => { require('node:assert').strictEqual(done, wanted); require('node:assert').ok(done > 10000); });
 }
+
+// coroutines that begin to wait in the interpreter and end in machine code: the next one in the same record holds nothing of theirs
+{
+  const odd = (n) => { if (n > 0) JSON.parse('[1]'); return n; };
+  const first = async (p) => { const v = await p; return v + 1; };
+  const second = async (n) => { let s = 0; for (let i = 0; i < n; i++) s += await i; return s; };
+  let sum = 0;
+  const round = async (r) => {
+    const ones = [];
+    for (let k = 0; k < 30; k++) ones.push(first(k & 1 ? new Promise((f) => { setImmediate(f, k); }) : Promise.resolve(odd(k))));
+    for (const p of ones) sum += await p;
+    ones.length = 0;
+    const twos = [];
+    for (let k = 0; k < 30; k++) twos.push(second(40));
+    for (let k = 0; k < 400; k++) twos.push({ k });
+    await null;
+    for (let k = 0; k < 400; k++) twos.push({ k });
+    for (let k = 0; k < 30; k++) sum += await twos[k];
+    if (r > 0) setImmediate(round, r - 1);
+  };
+  round(100);
+  process.on('exit', () => { require('node:assert').strictEqual(sum, 101 * (30 * 780 + 465)); });
+}
