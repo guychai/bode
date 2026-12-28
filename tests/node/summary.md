@@ -2,7 +2,7 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5786 / 5859 passed.** 178 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5785 / 5859 passed.** 178 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
@@ -103,3 +103,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | socket | 5 | 5 | 0 | 0 |
 | stdio | 5 | 5 | 0 | 0 |
 | webstream | 5 | 5 | 0 | 0 |
+
+Tests that say nothing about bode, whether they pass or fail (`left-out.txt`), and are not counted as passed:
+
+- `parallel/test-fs-readfile-one-roundtrip.js`: it wants the program's own /proc/self/maps to be longer than 4096 characters, as an example of a file whose size the system gives as 0. bode loads so few libraries that its map has about 3300, and it passes or fails with the length of the path that bode lies in. With a longer path the whole test passes.

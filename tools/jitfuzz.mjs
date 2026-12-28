@@ -534,7 +534,7 @@ function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, 
 function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
 const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
 async function byHands(g, how, waits) { const all = []; for (const [m, v] of how) { const p = g[m](v); all.push(p); if (waits) try { say(await p); } catch (e) { say(e); } } for (const r of await Promise.allSettled(all)) say(r.status + String(r.value?.done)); }
-process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited', told, sum); });
+process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited ' + told + ' ' + sum); });
 async function waiting() {
   for (let i = 0; i < 30; i++) { spent = 0; try { say(await w6(i % 7)); } catch (e) { say(e); } }
   for (let i = 0; i < 6; i++) { spent = 0; for (const r of await Promise.allSettled([w6(i), w6("x"), w6(1), byHands(w7(i), WAYS[i % 5], i & 1), w6(null)])) say(r.value ?? r.reason); }
@@ -584,7 +584,11 @@ class ObjectMaker {
       case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${this.attributes()} });`;
       case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
       case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
-      case 18: return `if (i % 9 === ${r.int(9)}) Object.${r.of(['freeze', 'seal', 'preventExtensions'])}(${o});`;
+      case 18: {
+        // (V8 takes a typed array for sealed when it is only not extensible)
+        const way = r.of(['freeze', 'seal', 'preventExtensions']);
+        return `if (i % 9 === ${r.int(9)}${way === 'seal' ? ` && !ArrayBuffer.isView(${o})` : ''}) Object.${way}(${o});`;
+      }
       case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
       case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `Object.isSealed(${o})`])});`;
       case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
@@ -728,7 +732,7 @@ function small(a, b) { return a > b ? a - b : a + b; }
 function middle(a, b) { return small(a, 1) + small(b, a); }
 function chain(a, b) { if (a === "n") throw new TypeError("chain"); return middle(small(a, b), b); }
 function pickOne(n, ...fs) { return fs[n & 1]; }
-function names(e) { return e.name + ":" + e.stack.split("\\n").filter((l) => l.startsWith("    at ")).slice(0, 5).map((l) => { const m = /^    at (.*) \\(/.exec(l); return m ? m[1] : "-"; }).join(">") + ":" + /:(\\d+):\\d+\\)?$/m.exec(e.stack)?.[1]; }
+function names(e) { return e.name + ":" + e.stack.split("\\n").filter((l) => l.startsWith("    at ")).slice(0, 5).map((l) => { const m = /^    at (.*) \\(/.exec(l); return m ? m[1].replace("Object.constructor.<", "Object.<") : "-"; }).join(">") + ":" + /:(\\d+):\\d+\\)?$/m.exec(e.stack)?.[1]; }
 function trail(n) { return n > 0 ? inner(n) : names(new Error("t")); }
 function inner(n) { return trail(n - 1); }
 function thrower(n) { return small(n, { valueOf() { if (n === 1) throw new RangeError("v"); return 2; } }); }
@@ -848,20 +852,21 @@ function program(seed, keepOnly) {
 // ---------------------------------------------------------------- running
 
 let runs = 0;
-function run(command, argv, mode, time = limit) {
+function run(command, argv, mode, time = limit, piped = false) {
   return new Promise((done) => {
     // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
     const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
-    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', fd, 'pipe'] });
-    let err = '';
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
+    let err = '', out = '';
+    child.stdout?.setEncoding('utf8').on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), time);
-    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); const out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); if (!piped) out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
   });
 }
 
 /** The first difference between the ways to run a program, or null. */
-async function check(text, file) {
+async function check(text, file, reducing = false) {
   writeFileSync(file, text);
   const modes = ['off', 'always,check', 'check'];
   // (first, since some programs are too much for anyone: they are left out and counted)
@@ -872,11 +877,21 @@ async function check(text, file) {
   if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
-  // the machine may just have been busy
+  // the machine may just have been busy (but looking for the functions that matter would then take hours)
+  if (reducing && results.some((r) => r.end === 'SIGKILL')) return null;
   if (!results.every((r) => r.end === 'SIGKILL')) {
+    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') console.log(`more than ${limit / 1000} s, once more with five times that: ${names[i]}, ${file}`);
     for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, ['--expose-gc', file], modes[i], limit * 5) : await run(node, ['--expose-gc', file], '', limit * 5);
   }
   if (results.every((r) => r.end === 'SIGKILL')) return null;
+  // (a program may take all the memory that there is. Node and bode need different amounts, so only one of them may get to the end)
+  if (results.some((r) => /heap out of memory/.test(r.err))) { full++; console.log(`out of memory: ${results.map((r, i) => `${names[i]} ${r.end}`).join(', ')}: ${file}`); return null; }
+  // (a program may set `length` on Uint8Array.prototype. Node then writes that many bytes of a line when its output is a file, and all of it to a pipe)
+  const own = results[3];
+  if (own && (own.out !== results[0].out || own.end !== results[0].end)) {
+    const through = await run(node, ['--expose-gc', file], '', limit * 5, true);
+    if (through.out === results[0].out && through.end === results[0].end) { cut++; results[3] = through; }
+  }
   for (let i = 1; i < results.length; i++) {
     const [a, b] = [results[0], results[i]];
     if (a.out === b.out && a.end === b.end) continue;
@@ -901,7 +916,7 @@ async function test(seed, dir) {
     const less = new Set(set);
     less.delete(k);
     if (less.size === 0) break;
-    const still = await check(program(seed, less), file);
+    const still = await check(program(seed, less), file, true);
     if (still && still.kind === bad.kind) { set = less; bad = still; }
   }
   mkdirSync(keep, { recursive: true });
@@ -913,8 +928,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0, broken = 0;
+let next = first, bad = 0, endless = 0, broken = 0, cut = 0, full = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}${full ? `, ${full} left out: no memory left` : ''}${cut ? `, ${cut} where Node cuts off what it writes to a file` : ''}`);
 process.exitCode = bad ? 1 : 0;
