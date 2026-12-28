@@ -5,6 +5,9 @@
 /// length-tracking views need no bookkeeping: an out-of-bounds view simply has length 0.
 namespace bode
 
+/// What `ta_find` says when there is no such element.
+priv const NOT_THERE: u64 = 0xFFFFFFFFFFFFFFFF
+
 /// `ta_key_index` result for keys that are not canonical numeric strings.
 pub const TA_NOT_NUMERIC: u64 = 0xFFFFFFFFFFFFFFFF
 /// `ta_key_index` result for numeric keys that are never valid indices ("-0", "1.5", ...).
@@ -250,13 +253,53 @@ priv fn Vm.ta_copy_elems(mut vm: Vm, dst: u32, at: u64, s: TaView) {
         vm.buf_copy(d.slot, d.offset + at * ds, s.slot, s.offset, s.len * ss)
         return
     }
-    let raw: Vec<u64> = Vec.with_capacity(s.len)
-    for i in 0..s.len { raw.push(vm.raw_load(s.slot, s.offset + i * ss, ss, true)) }
-    let big = ta_is_big(s.kind)
-    for i in 0..s.len {
-        let bits = if big { raw[i] } else { f64_to_raw(d.kind, raw_to_f64(s.kind, raw[i])) }
-        vm.raw_store(d.slot, d.offset + (at + i) * ds, ds, bits, true)
+    if s.len == 0 { return }
+    let from = d.offset + at * ds
+    let to = from + s.len * ds
+    if d.slot == s.slot {
+        let same: Vec<u8> = vm.bufs.data[s.slot.to_u64()].view_of()[s.offset..s.offset + s.len * ss].to_vec()
+        convert_elems(mut vm.bufs.data[d.slot.to_u64()][from..to], d.kind, same, s.kind)
+        return
     }
+    let into = std.mem.replace(mut vm.bufs.data[d.slot.to_u64()], [])
+    convert_elems(mut into[from..to], d.kind, vm.bufs.data[s.slot.to_u64()].view_of()[s.offset..s.offset + s.len * ss], s.kind)
+    vm.bufs.data[d.slot.to_u64()] = into
+}
+
+/// The first element equal to `v` from `first` to before `end`, or the last one, or NOT_THERE. NaN is found if `nan` says so. This runs no JavaScript.
+priv fn Vm.ta_find(mut vm: Vm, t: TaView, first: u64, end: u64, v: Value, nan: bool, backwards: bool) -> u64 {
+    if first >= end { return NOT_THERE }
+    let size = ta_elem_size(t.kind)
+    // the bits an element equal to `v` has: of floating point numbers there may be several (zeros, NaN)
+    let floats = t.kind >= TA_FLOAT16
+    let bits: u64 = 0
+    let x = 0.0
+    if ta_is_big(t.kind) {
+        let .BigInt(b) = v else { return NOT_THERE }
+        bits = vm.bigints.vals[b.to_u64()].v.to_u64_wrapping()
+        let back = vm.raw_to_value(t.kind, bits)
+        if !vm.strict_equals(back, v) { return NOT_THERE }
+    } else {
+        let .Num(n) = v else { return NOT_THERE }
+        x = n
+        bits = f64_to_raw(t.kind, n)
+        if n != n { if !floats || !nan { return NOT_THERE } }
+        else if raw_to_f64(t.kind, bits) != n { return NOT_THERE }
+    }
+    let h = vm.bufs.data[t.slot.to_u64()].view_of()[t.offset..t.offset + end * size]
+    if !floats && !backwards {
+        let i = scan_elem(h, size, bits, first)
+        return if i < end { i } else { NOT_THERE }
+    }
+    for j in 0..end - first {
+        let i = if backwards { end - 1 - j } else { first + j }
+        let e = load_elem(h, i * size, size)
+        if !floats { if e == bits { return i } } else {
+            let f = raw_to_f64(t.kind, e)
+            if f == x || (f != f && x != x) { return i }
+        }
+    }
+    NOT_THERE
 }
 
 // ---------------------------------------------------------------- sorting
@@ -506,7 +549,7 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let fin = vm.relative_index(a2, len, len)?
             let n = vm.ta_validate(this)?
             fin = std.num.min(fin, n.len)
-            for i in first..std.num.max(first, fin) { vm.raw_store(n.slot, n.offset + i * size, size, bits, true) }
+            if fin > first { fill_elems(mut vm.bufs.data[n.slot.to_u64()][n.offset + first * size..n.offset + fin * size], size, bits) }
             this
         },
         // filter
@@ -551,22 +594,18 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
         11 => {
             if len == 0 { return .Bool(false) }
             let first = vm.relative_index(a1, len, 0)?
-            for i in first..len {
-                let v = vm.ta_get(o, i)
-                if vm.same_value_zero(v, a0) { return .Bool(true) }
-            }
-            .Bool(false)
+            // (what is gone by now counts as undefined)
+            let n = vm.ta_view(o)
+            if a0 is .Undef { return .Bool(std.num.max(first, n.len) < len) }
+            .Bool(vm.ta_find(n, first, std.num.min(len, n.len), a0, true, false) != NOT_THERE)
         },
         // indexOf
         12 => {
             if len == 0 { return .Num(-1.0) }
             let first = vm.relative_index(a1, len, 0)?
-            let n = std.num.min(len, vm.ta_view(o).len)
-            for i in first..std.num.max(first, n) {
-                let v = vm.ta_get(o, i)
-                if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
-            }
-            .Num(-1.0)
+            let n = vm.ta_view(o)
+            let i = vm.ta_find(n, first, std.num.min(len, n.len), a0, false, false)
+            .Num(if i == NOT_THERE { -1.0 } else { i.to_f64() })
         },
         // join, toLocaleString
         13 | 25 => {
@@ -593,13 +632,9 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let n = if argc > 1 { vm.to_integer(a1)? } else { len.to_f64() - 1.0 }
             let last = if n >= 0.0 { std.num.min(n, len.to_f64() - 1.0) } else { len.to_f64() + n }
             if last < 0.0 { return .Num(-1.0) }
-            let i = std.num.min(last.to_u64() + 1, vm.ta_view(o).len)
-            while i > 0 {
-                i -= 1
-                let v = vm.ta_get(o, i)
-                if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
-            }
-            .Num(-1.0)
+            let n = vm.ta_view(o)
+            let i = vm.ta_find(n, 0, std.num.min(last.to_u64() + 1, n.len), a0, false, true)
+            .Num(if i == NOT_THERE { -1.0 } else { i.to_f64() })
         },
         // map
         16 => {
@@ -631,10 +666,13 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
         },
         // reverse, toReversed
         19 | 26 => {
-            let raw: Vec<u64> = Vec.with_capacity(len)
-            for i in 0..len { raw.push(vm.raw_load(t.slot, t.offset + i * size, size, true)) }
-            let dst = if m == 26 { vm.ta_same_type(t.kind, len)? } else { o }
-            for i in 0..len { vm.ta_store(dst, i, raw[len - 1 - i]) }
+            let dst = o
+            if m == 26 {
+                dst = vm.ta_same_type(t.kind, len)?
+                vm.ta_copy_elems(dst, 0, t)
+            }
+            let d = vm.ta_view(dst)
+            if len > 0 { reverse_elems(mut vm.bufs.data[d.slot.to_u64()][d.offset..d.offset + len * size], size) }
             .Obj(dst)
         },
         // slice
