@@ -72,30 +72,36 @@ own just before they are written over. The rest is freed in slices.
 - **Room for a million objects and strings from the start.** Until then the table was copied at each doubling, which took a fifth of the time of a program's first second. Address space costs nothing.
 - **Places of objects that caches know are used last.** Each dead one used to outdate all machine code. Now its place waits until 8192 of them do, or the code is outdated for another reason: 15 % of the time of the TypeScript compiler.
 
-Least of three runs, or medians of the pauses; "before" is the section above, on another day, so its figures differ a little from those there.
+Least of three runs, or medians of pauses, large programs and latencies, on a machine busy with other work. "Before" is `main` with the section above and linked strings.
 
 | | Before | Now | Node |
 |---|---|---|---|
-| `{ x, y }` | 17 ns | 13 ns | 10 ns |
-| `{ a, b, c, d, e }` | 29 ns | 26 ns | 10 ns |
-| `new P(x, y)` | 23 ns | 15 ns | 8 ns |
-| `[a, b]` | 20 ns | 13 ns | 11 ns |
-| `[]` | 18 ns | 12 ns | 7 ns |
-| A closure with the scope it keeps | 49 ns | 29 ns | 16 ns |
-| `throw new Error()` | 1.20 µs | 1.03 µs | 1.77 µs |
-| A call of an async function with `await` | 474 ns | 408 ns | 62 ns |
-| Pause of a small server | 4.2 ms | 0.7 ms | 0.2 ms |
-| Pause of Express | 11.2 ms | 1.4 ms | 0.5 ms |
-| Longest stop between two collections | - | 0.5 ms | - |
-| Most memory of Express | 114 MB | 125 MB | 97 MB |
-| TypeScript compiler, a small program: time | 2.24 s | 2.14 s | - |
-| The same: most memory | 353 MB | 350 MB | 214 MB |
+| `{ x, y }` | 19 ns | 13 ns | 10 ns |
+| `{ a, b, c, d, e }` | 32 ns | 27 ns | 11 ns |
+| `new P(x, y)` | 23 ns | 14 ns | 10 ns |
+| `[a, b]` | 22 ns | 13 ns | 13 ns |
+| `[]` | 19 ns | 12 ns | 9 ns |
+| A closure with the scope it keeps | 53 ns | 31 ns | 17 ns |
+| Pause of a small server | 6.4 ms | 0.8 ms | 0.2 ms |
+| Pause of Express | 15 ms | 1.5 ms | 0.4 ms |
+| Longest stop between two collections of Express | - | 0.6 to 1 ms | - |
+| Small server, 5,000 requests a second: 99th percentile | 13 ms | 6.5 ms | 6.0 ms |
+| Express, 1,500 requests a second: 99th percentile | 29 ms | 5.6 ms | 7.1 ms |
+| Most memory of Express | 115 MB | 113 MB | 95 MB |
+| TypeScript compiler, a small program: time | 2.22 s | 1.83 s | 1.49 s |
+| The same: most memory | 345 MB | 332 MB | 222 MB |
+| ESLint | 0.34 s | 0.31 s | 0.27 s |
+| Babel | 0.76 s | 0.67 s | 0.55 s |
+| Prettier | 0.38 s | 0.38 s | 0.31 s |
 
-- A request takes as much processor time as before (hello 24 µs, Express 100 µs): the pauses are shorter, but objects were never what makes servers slow.
+- Latencies are after two seconds at that rate. When the kind of load changes, some 140 pieces of machine code are made in two bursts of 5 to 10 ms. In a short test these alone are the 99th percentile.
+- A request takes a little less processor time (Express 107 µs instead of 123): the pauses are shorter, but objects were never what makes servers slow.
+- **Slower**: `Buffer.alloc` and `process.nextTick` by a tenth. A buffer's memory is given back at a stop, when its lines have left the cache, and objects made by Blood code are not fetched ahead.
 - `tools/bench` takes the shortest of short samples, and before this many of them had no collection in them. Now each allocation pays its share, so small objects look no faster there. Averages show it.
 
 ## Next
 
 - **Marking** is what is left of a pause: 0.7 ms for a small server, 1.3 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
-- **Strings** take a slot, a block of memory and a visit when they are swept. Texts put together with `+` are copied, too.
+- **Strings** take a slot, a block of memory and a visit when they are swept. Long texts are joined and cut without copies ([STRINGS.md](STRINGS.md)), short ones are not.
+- **Fetching ahead for objects that Blood code makes**: buffers, errors and promises, as machine code does it for its own.
 - **A second size of slot**, for objects of 4 to 12 values, if compilers are to gain more: a third of theirs have a second block.
