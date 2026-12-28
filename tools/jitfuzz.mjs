@@ -897,7 +897,7 @@ async function check(text, file, seed, reducing = false) {
   const theirs = node ? [await once(3, Math.min(limit, 10000))] : [];
   if (theirs[0]?.why) { if (!reducing) note(theirs[0].why === 'time' || theirs[0].why === 'memory' ? left : lost, `${theirs[0].why}, in Node`, seed); return null; }
   // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
-  if (theirs[0]?.end && theirs[0].err.startsWith('node:internal')) { if (!reducing) broken++; theirs.pop(); }
+  if (theirs[0]?.end && theirs[0].err.startsWith('node:')) { if (!reducing) broken++; theirs.pop(); }
   if (theirs[0]?.end && theirs[0].out === '') {
     if (!reducing) { console.log(`Node cannot run ${seed}: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`); note(lost, 'Node cannot run it', seed); }
     return null;
