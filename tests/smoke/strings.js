@@ -48,7 +48,7 @@ try { new Map([[1, 2], 3]); check('new Map of 3', false); } catch (e) { check('n
 // ---- memory: each of these would have to put 128 million units together
 let huge = long('abcdefgh', 128); while (huge.length < 2 ** 27) huge += huge;
 const before = process.resourceUsage().maxRSS;
-check('huge', huge > 'aa' && !(huge < 'aa') && huge <= 'b' && huge !== 'x' + huge.slice(0, 0) && huge.startsWith('abc') && !huge.endsWith('abc') && (() => { for (let i = 0; i < 3000; i++) if (!(huge < 'string')) return false; return true; })());
+check('huge', huge > 'aa' && !(huge < 'aa') && huge <= 'b' && huge !== 'x' + huge.slice(0, 0) && huge.startsWith('abc') && !huge.endsWith('abc') && (() => { for (let i = 0; i < 3000; i++) if (!(huge < 'string') || huge > huge || !(huge >= huge)) return false; return true; })());
 // (what is joined and added to in turns lies deeper)
 let deep = long('string', 100); while (deep.length < 2 ** 27) { deep += deep; deep += typeof deep; deep = deep + 'x'; check('deep', deep > 'str' && deep >= typeof deep && deep !== deep + deep); }
 if (process.versions.bode) check('memory', process.resourceUsage().maxRSS - before < 100000);
