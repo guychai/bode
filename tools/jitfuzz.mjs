@@ -3,6 +3,7 @@
 // warming up, without it (BODE_JIT=off), and in Node.
 //
 //   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--show]
+//        [--only N,N]     only these functions of every program: 0-5 numbers, lists and calls, 6-7 properties, 8 copies
 //
 // Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
@@ -11,13 +12,16 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expectJit } from './jit_check.mjs';
+import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--bin', '--node', '--no-node', '--keep', '--show', '--only'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000;
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
+const only = args.includes('--only') ? new Set(option('--only').split(',').map(Number)) : undefined;
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
+expectSource();
 expectJit(bode);
 
 // ---------------------------------------------------------------- the generator
@@ -517,6 +521,75 @@ ${acts(1 + r.int(4))}    if (told.length > 1000) { log(told.join()); told.length
   }
 }
 
+/** Functions that copy lists and objects in every way there is, change one side, let the other go or keep it, and tell later what became of them:
+ *  a copy shares nothing with what it was made from. */
+class CopyMaker {
+  static LISTS = ['[].concat(x)', 'x.concat()', 'x.concat(x)', '[i].concat(x)', 'x.concat(i, [i])', 'Array.prototype.concat.apply([], [x, x])', 'Array.from(x)', 'Array.from(x, (v) => v)', 'Array.from(x.values())',
+    'Array.from({ length: x.length }, (_, j) => x[j])', 'Array.from(new Set(x))', 'Array.of(...x)', 'x.slice()', 'x.slice(1)', 'x.slice(0, -1)', 'Array.prototype.slice.call(x)', '[...x]', '[i, ...x]', '[...x, ...x]', '[...x.entries()]',
+    'x.map((v) => v)', 'x.filter(() => true)', 'x.flat()', '[x].flat()', '[x, x].flat(2)', 'x.flatMap((v) => [v])', '[0].flatMap(() => x)', 'x.toSorted(() => 0)', 'x.toSorted()', 'x.toReversed()', 'x.toSpliced(0, 0)', 'x.toSpliced(1, 1, i)', 'x.with(0, i)',
+    'x.splice(0)', 'x.splice(1)', 'x.splice(0, 1, i, i)', 'Object.values(x)', 'Object.entries(x)', 'Object.assign([], x)', 'Object.assign([1, 2, 3, 4], x)', 'Object.values({ ...x })', '{ ...x }',
+    'x.values().toArray()', 'x.values().map((v) => v).toArray()', 'x.values().drop(1).toArray()', 'x.values().take(2).toArray()', 'x.values().filter(() => true).toArray()', 'x.values().flatMap((v) => [v]).toArray()', 'Iterator.from(x).toArray()', '[...Iterator.from(x)]',
+    'structuredClone(x)', 'JSON.parse(JSON.stringify(x))', 'x.reduce((t, v) => (t.push(v), t), [])', '[...(function* () { yield* x; })()]', '[...new Set(x)]', '[...new Map(x.map((v, j) => [j, v])).values()]', 'Object.groupBy(x, () => "k").k ?? []',
+    'all(...x)', 'all(i, ...x)', 'all.apply(null, x)', 'all.call(null, ...x)', 'Reflect.apply(all, null, x)', 'all.bind(null, ...x)()', 'all.bind(null, ...x)(...x)', 'Function.prototype.apply.call(all, null, x)', 'rest1(...x)', 'rest1.apply(null, x)',
+    'given(...x)', 'given.apply(null, x)', 'Reflect.apply(given, null, x)', 'given.bind(null, ...x)()', 'names2.apply(null, x)', 'names2(...x)', '[...given(...x)]', 'Array.from(given.apply(null, x))', 'Array.prototype.slice.call(given(...x))', '[].concat(given(...x))',
+    'Reflect.construct(Array, x)', 'new Array(...x)', 'new Tail(...x).all', 'Reflect.construct(Tail, x).all', 'new (Tail.bind(null, ...x))().all', '(() => { const [...r] = x; return r; })()', '(() => { const [f, ...r] = x; return r; })()', '(() => { let r; [...r] = x; return r; })()',
+    '(([...r]) => r)(x)', 'new Listed(...x)', 'Listed.from(x)', 'new Proxy(x, {}).slice()', '[].concat(new Proxy(x, {}))', 'Array.from(Buffer.from(x))', 'Array.from(new Float64Array(x.length).fill(i))'];
+  static OBJECTS = ['{ ...x }', '{ ...x, p0: i }', '{ z: i, ...x }', '{ ...x, ...x }', 'Object.assign({}, x)', 'Object.assign({ p1: 1, y: 2 }, x)', 'Object.assign(Object.create(Object.getPrototypeOf(x)), x)', 'Object.fromEntries(Object.entries(x))', 'structuredClone(x)',
+    'JSON.parse(JSON.stringify(x))', '(({ ...r }) => r)(x)', '(({ p0, ...r }) => r)(x)', '(() => { let r; ({ p1: t, ...r } = x); return r; })()', 'Object.create(null, Object.getOwnPropertyDescriptors(x))', 'Object.defineProperties({}, Object.getOwnPropertyDescriptors(x))',
+    'Object.values(x)', 'Object.entries(x)', 'Object.keys(x)', 'Object.assign([], x)', 'Reflect.ownKeys(x).reduce((o, k) => (o[k] = x[k], o), {})', 'new Spread(x)'];
+  static TABLES = ['new Map(x)', 'new Set(x)', 'new Map([...x.entries()])', 'structuredClone(x)', '[...x]', '[...x.keys()]', 'Array.from(x.values())', 'x.entries().toArray()'];
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 700 + k); this.k = k; this.at = seed * 31; }
+  /** The ways take turns, so that a few programs have them all. */
+  way(ways) { return ways[this.at++ % ways.length]; }
+  datum() { const r = this.r; return r.of(['i', 'i', '1', 'i + 0.5', '"s" + i', '[i]', '{ k: i }', 'null', 'undefined', 'a', 'x0', 'true']); }
+  list(n) { return Array.from({ length: n }, () => this.datum()).join(', '); }
+  made(what) {
+    const r = this.r, n = r.of([0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5]), list = this.list(n);
+    if (what === 'table') return r.chance(0.5) ? `new Map([${Array.from({ length: n }, (_, j) => `[${r.of([j, `"k${j}"`, 'i'])}, ${this.datum()}]`).join(', ')}])` : `new Set([${list}].map((v, j) => [j, v]))`;
+    if (what === 'object') return r.of([`{ ${Array.from({ length: n }, (_, j) => `p${j}: ${this.datum()}`).join(', ')} }`, `Object.assign(new Point(i, 1), { p0: ${this.datum()} })`, `{ p0: i, ["c" + (i & 3)]: 1 }`]);
+    switch (r.int(20)) {
+      case 0: return `all(${list})`;
+      case 1: return `given(${list})`;
+      case 2: return `[${list}${n ? ', ' : ''}, i]`;
+      case 3: return `new Array(${n < 2 ? '3' : list})`;
+      case 4: return `Array.of(${list})`;
+      case 5: return `[${list}].slice(${r.int(2)})`;
+      default: return `[${list}]`;
+    }
+  }
+  change(what, s) {
+    const r = this.r;
+    if (what === 'table') return r.of([`${s}.clear?.()`, `${s}.delete?.(${r.of(['0', '"k0"', 'i'])})`, `${s}.set?.(i, "new")`, `${s}.add?.(i)`, `${s}.push?.(i)`, `${s}.length = 0`]);
+    const both = [`${s}[0] = -i - 1`, `${s}[0] = -i - 1`, `${s}[1] = "changed" + i`, `delete ${s}[0]`, `${s}.late = i`, `Object.freeze(${s})`, `${s}[7] = i`];
+    if (what === 'object' || r.chance(0.2)) return r.of([...both, `${s}.p0 = -i - 1`, `${s}.p1 = "changed" + i`, `delete ${s}.p0`, `${s}.p2 = [i]`, `for (let j = 0; j < 9; j++) ${s}["n" + j] = j`]);
+    if (r.chance(0.6)) return `${s}[${r.of([0, 0, 1, 2])}] = ${r.of(['-1', 'i * 2', '"other"', '[i]'])}`;
+    return r.of([`${s}[${s}.length - 1] = "end" + i`, `${s}.push(i)`, `${s}.push(${this.list(4)})`, `${s}.pop()`, `${s}.shift()`, `${s}.unshift("u" + i)`, `${s}.length = 0`, `${s}.length = 1`, `${s}.length = 6`, `${s}.reverse()`, `${s}.fill(i)`, `${s}.fill("f", 1)`,
+      `${s}.splice(0, 1)`, `${s}.splice(1, 0, "in" + i)`, `${s}.copyWithin(0, 1)`, `[${s}[0], ${s}[1]] = [${s}[1], ${s}[0]]`, `${s}.push(...${s})`, `${s}.sort(() => -1)`]);
+  }
+  site() {
+    const r = this.r, x = r.int(10), what = x < 7 ? 'list' : x < 9 ? 'object' : 'table', ways = { list: CopyMaker.LISTS, object: CopyMaker.OBJECTS, table: CopyMaker.TABLES }[what], [s, o] = r.of([['x', 'y'], ['y', 'x']]);
+    const again = r.chance(0.3) ? ` const z = ${this.way(ways)}; ${this.change(what, 'z')}; held.push(["z", z]);` : '';
+    const later = r.chance(0.15) ? ` if (i % 8 === 0) Promise.all(${what === 'object' ? 'Object.values(x)' : 'x'}).then((v) => { v[0] = "later"; note(told2(x)); });` : '';
+    return `    try { const x = ${this.made(what)}, y = ${this.way(ways)};${again} ${this.change(what, s)};${r.chance(0.3) ? ` ${this.change(what, r.of([s, o]))};` : ''}${later} held.push(${r.of(['["both", x, y]', '["both", x, y]', '["both", x, y]', `["other", ${o}]`, `["changed", ${s}]`])}); } catch (e) { held.push([e.name]); }\n`;
+  }
+  make() {
+    const r = this.r, every = r.of([7, 16, 25]);
+    return `function f${this.k}(a, b, c) {
+  let held = [], junk = [], t = 0, x0 = [a];
+  for (let i = 0; i < ${r.of([20, 40, 60])}; i++) {
+${Array.from({ length: 12 + r.int(20) }, () => this.site()).join('')}    if (i % ${every} === ${every - 1}) {
+      for (let j = 0; j < ${r.of([10, 100])}; j++) junk.push([j], { p0: j }, [j, "junk", j]);
+      junk = [];${r.chance(0.2) ? ` if (i % 5 === 0) gc();` : ''}
+      out.push(held.map((h) => h.map(told2).join("~")).join("\\n  "));
+      held = held.filter((_, j) => j % 5 === 0).slice(-40);
+    }
+  }
+  return held.length;
+}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
 class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
@@ -583,6 +656,10 @@ const LISTS = [[], [1], [1, 2], ["a", 2, 3], [1, , 3], [1, 2, 3, 4, 5], Array.fr
 const tail = (() => { "use strict"; return function (a, ...rest) { return [typeof this, a, rest.length, rest.at(-1)]; }; })();
 function count() { return arguments.length + typeof this; }
 class Tail { constructor(...all) { this.n = all.length; this.all = all; } }
+const all = (...r) => r, rest1 = (a, ...r) => r; function given() { return arguments; } function names2(a, b) { a = "named"; return arguments; }
+class Listed extends Array {} class Spread { constructor(o) { Object.assign(this, o); } }
+/** A list, an object or a table in full, for copies. */
+function told2(v) { return v instanceof Map || v instanceof Set ? "t" + text([...v], 0) : typeof v === "string" ? v : Object.prototype.toString.call(v) === "[object Arguments]" ? "a" + text(Array.prototype.slice.call(v), 0) : text(v, 0); }
 box.last = function (...all) { return this.held + all.length + String(all.at(-1)); };
 class SeenA { own = 1; get got() { return this.own + 1; } } class SeenB extends SeenA { more = 2; get got() { return super.got * 2; } } class SeenC extends SeenB { last = 3; set got(v) { this.own = v; } }
 class SeenD { x = 1; own = "d"; get got() { if (this.own === 3) throw new RangeError("got"); return names(new Error("t")); } set got(v) { this.own = v; } }
@@ -649,16 +726,16 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
-/** So many functions has a program: six over numbers, lists and calls, and the rest over the properties of objects. */
-const FUNCTIONS = 8;
+/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, and one over copies. */
+const FUNCTIONS = 9;
 
 function program(seed, keepOnly) {
   const n = FUNCTIONS;
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new (k < 6 ? Maker : ObjectMaker)(seed, k).make();
-  const r = new Random(seed ^ 0x55555);
+  for (let k = 0; k < n; k++) if (!keepOnly || keepOnly.has(k)) text += new (k < 6 ? Maker : k < 8 ? ObjectMaker : CopyMaker)(seed, k).make();
+  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333);
   for (let round = 0; round < 4; round++) for (let k = 0; k < n; k++) {
-    const a = r.of(ARGS), b = r.of(ARGS);
+    const from = k < 8 ? r : others, a = from.of(ARGS), b = from.of(ARGS);
     if (!keepOnly || keepOnly.has(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
   if (keepOnly) for (let k = 0; k < n; k++) if (!keepOnly.has(k)) text += `function f${k}() { return ${k}; }\n`;
@@ -708,10 +785,10 @@ async function check(text, file) {
 
 async function test(seed, dir) {
   const file = join(dir, `${seed}.js`);
-  let bad = await check(program(seed), file);
+  let bad = await check(program(seed, only), file);
   if (!bad) { rmSync(file); return true; }
   // which functions are needed for it
-  const all = Array.from({ length: FUNCTIONS }, (_, k) => k);
+  const all = only ? [...only] : Array.from({ length: FUNCTIONS }, (_, k) => k);
   let set = new Set(all);
   for (const k of all) {
     const less = new Set(set);
@@ -727,7 +804,7 @@ async function test(seed, dir) {
   return false;
 }
 
-if (args.includes('--show')) { process.stdout.write(program(first)); process.exit(0); }
+if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
 let next = first, bad = 0, endless = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
