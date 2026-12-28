@@ -44,6 +44,11 @@ const WORDS_FN_STAMP: i32 = 322
 const WORDS_THENABLE: i32 = 323
 const WORDS_THEN_HOLDER: i32 = 324
 const WORDS_THEN_PLACE: i32 = 325
+/// The place of the first job of the batch, and the one after its last when it began: jobs queued meanwhile are moved there when it is over, as often as the last word says.
+const WORDS_FIRST: i32 = 408
+const WORDS_LAST: i32 = 409
+const WORDS_REFILLS: i32 = 410
+priv const REFILLS: u64 = 1000
 
 /// Addresses of pieces that are called from others here. They give 1 in eax, or 0 with nothing done.
 @derive(Copy)
@@ -1019,6 +1024,33 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.imm(RAX, JIT_NOT.to_i64())
     jit_epilogue(mut a)
     a.bind(done)
+    // Often each job queues the next one. They take the place of those that are done, if there are no more of them: that saves a round by way of `drain_jobs`.
+    let (over_, copy) = (a.label(), a.label())
+    a.load64(RCX, mem(R15, l.v_jobs + 8))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, over_)
+    a.cmp64_mi(jword(WORDS_APART), 0)
+    a.jcc(CC_NE, over_)
+    a.add64_mi(jword(WORDS_REFILLS), -1)
+    a.jcc(CC_S, over_)
+    a.imul_i(RDX, RCX, l.job_size.to_i32())
+    a.load64(RDI, jword(WORDS_FIRST))
+    a.add(RDX, RDI)
+    a.cmp_m(RDX, jword(WORDS_LAST))
+    a.jcc(CC_A, over_)
+    a.store64(jword(WORDS_JOB), RDI)
+    a.store64(jword(WORDS_BATCH), RDX)
+    a.load64(RSI, mem(R15, l.v_jobs))
+    a.store64_i(mem(R15, l.v_jobs + 8), 0)
+    a.bind(copy)
+    a.load64(RAX, mem(RSI, 0))
+    a.store64(mem(RDI, 0), RAX)
+    a.add_i(RSI, 8)
+    a.add_i(RDI, 8)
+    a.cmp(RDI, RDX)
+    a.jcc(CC_NE, copy)
+    a.jmp(begin)
+    a.bind(over_)
     a.imm(RAX, JIT_DONE.to_i64())
     jit_epilogue(mut a)
 
@@ -1475,32 +1507,47 @@ pub fn Vm.jobs_place(mut vm: Vm) -> u64 needs { Io } {
     peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + vm.jit.layout.v_jobs.to_i64()).cast_unsigned())
 }
 
-/// Does jobs of batch `at`, which is at address `place`, from number `i` on: as many as machine code can, and one more. The number of the next one.
+/// Does jobs of batch `at`, which is at address `place`, from number `i` on: as many as machine code can, and one more. The number of the next one. The batch
+/// may be another one afterwards, not longer than it was: `drain_jobs` need not know of those between.
 pub fn Vm.jit_do_jobs(mut vm: Vm, place: u64, at: u64, i: u64) -> u64 needs { Io } fails { Throw } {
     let n = vm.prom.running[at].len()
     if !vm.jit_runs_jobs() { vm.do_job(at, i, i + 1 == n)?; return i + 1 }
     vm.jit_room()
     // (a job may run others before it is over)
-    let outer: [u64; 5] = [0; 5]
-    for k in 0..5u64 { outer[k] = vm.jit.words[JOB_WORDS[k].to_u64()] }
+    let outer: [u64; 8] = [0; 8]
+    for k in 0..8u64 { outer[k] = vm.jit.words[JOB_WORDS[k].to_u64()] }
     let size = vm.jit.layout.job_size.to_u64()
     let entry = vm.frames.len()
+    vm.jit.words[WORDS_FIRST.to_u64()] = place
+    vm.jit.words[WORDS_LAST.to_u64()] = place + n * size
+    vm.jit.words[WORDS_REFILLS.to_u64()] = if vm.deadline > 0.0 { 0 } else { REFILLS }
     let words = Native.words_at(mut vm.jit.words, 0, 0)
     let id = vm.jit_settled(Native.call3(vm.jit.jobs, words, place + i * size, place + n * size))
-    let r: Result<u64, Throw> = if id == JIT_DONE { .Ok(n) } else { try vm.jit_after_jobs(place, at, entry, id) }
-    for k in 0..5u64 { vm.jit.words[JOB_WORDS[k].to_u64()] = outer[k] }
+    let r: Result<u64, Throw> = if id == JIT_DONE { .Ok(vm.jit_batch_len(place, at)) } else { try vm.jit_after_jobs(place, at, entry, id) }
+    for k in 0..8u64 { vm.jit.words[JOB_WORDS[k].to_u64()] = outer[k] }
     r?
 }
-const JOB_WORDS: [i32; 5] = [WORDS_JOB, WORDS_BATCH, WORDS_READY, WORDS_FLOOR, WORDS_RESUME]
+/// Which job is at work: its place, and how often other jobs took the places in the batch.
+@inline
+pub fn Vm.jit_job_now(vm: Vm) -> u64 { vm.jit.words[WORDS_JOB.to_u64()] | (vm.jit.words[WORDS_REFILLS.to_u64()] << 48) }
+
+const JOB_WORDS: [i32; 8] = [WORDS_JOB, WORDS_BATCH, WORDS_READY, WORDS_FLOOR, WORDS_RESUME, WORDS_FIRST, WORDS_LAST, WORDS_REFILLS]
+
+/// The length of batch `at`, which may have become shorter in machine code. To be asked before anything else looks at it.
+priv fn Vm.jit_batch_len(mut vm: Vm, place: u64, at: u64) -> u64 {
+    let n = (vm.jit.words[WORDS_BATCH.to_u64()] - place) / vm.jit.layout.job_size.to_u64()
+    if n < vm.prom.running[at].len() { vm.prom.running[at].truncate(n) }
+    n
+}
 
 /// `jit_shared_batch` was left with `first`: the number of the next job.
 priv fn Vm.jit_after_jobs(mut vm: Vm, place: u64, at: u64, entry: u64, first: u64) -> u64 needs { Io } fails { Throw } {
     let id = first
-    let n = vm.prom.running[at].len()
     let hmark = vm.handles.len()
     let floor = vm.jit.words[WORDS_FLOOR.to_u64()]
     let caller = vm.frames[entry - 1].realm
     loop {
+        let n = vm.jit_batch_len(place, at)
         if id == JIT_DONE { return n }
         let k = (vm.jit.words[WORDS_JOB.to_u64()] - place) / vm.jit.layout.job_size.to_u64()
         vm.prom.alone = k + 1 == n
