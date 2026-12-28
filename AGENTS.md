@@ -19,7 +19,7 @@ its own runtime. The goal is full parity with **Node.js 26 (LTS)**, native addon
 ## Set up
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
+mise trust && mise install && eval "$(mise env -s bash)"   # Blood and Node in the versions of mise.toml
 git submodule update --init --depth 1    # test262
 tools/fetch_node_tests.sh                # Node's tests, into third_party/node (not committed)
 blood check                              # type check only
@@ -34,7 +34,8 @@ node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
 
 To try a change in `lib/` without a build, run with `BODE_DEV_LIB=$PWD/lib`: library modules then come from that
 folder. New modules still need a build, and so does the final test. Do not run `blood check` during a build in the
-same checkout: it makes the build give up.
+same checkout: it makes the build give up. The versions of Blood and Node are pinned in `mise.toml`, for the runs on GitHub too:
+a new version of Blood is a change of its own, with all test suites, and is tried against the list of traps below.
 
 ## Where things are
 

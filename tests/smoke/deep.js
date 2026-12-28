@@ -38,7 +38,7 @@ const say = (what) => { wrong++; console.log(what); };
 const fails = (what, f) => { try { f(); say(`${what} does not end`); } catch (err) { if (err?.name !== 'RangeError') say(`${what}: ${err}`); } };
 for (const [name, [least, f]] of Object.entries(deep)) {
   try { f(least); } catch (err) { say(`${name} at ${least}: ${err}`); }
-  fails(name, () => f(300000));
+  fails(name, () => f(1000000));
 }
 for (const [name, f] of Object.entries(endless)) { try { if (!f(100000)) say(`${name}: wrong result`); } catch (err) { say(`${name}: ${err}`); } }
 for (const [name, f] of Object.entries(forever)) fails(name, f);
