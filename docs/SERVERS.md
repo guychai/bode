@@ -146,7 +146,6 @@ Then `await`, promises and web streams came into machine code (`feat/async`). Na
 - **Streams**: four to eight times Node's time for a small piece, 1.2 to 2.4 times for a short stream from beginning to end; web streams 1.2 to 6.4 times. There is no
   single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
 - **`await`** goes on in machine code. What is left is a wait that really has to wait (`process.nextTick` and the like, 3.4 times Node's time), `then()` and `Promise.all`, whose jobs run in Blood.
-- **Strings are copied when they are joined**, not linked. A program that doubles a long string again and again pays for every copy with time and memory.
 - **The 99th percentile** is the collector: a small server is marked in 3.5 ms, but freeing the 200,000 objects that died since the last time takes some 12 ms more. Freeing them in slices, between
   requests, would bring the pause close to Node's.
 - **From the layout of objects** these would help: the kind of value of a property known by shape; freeing in slices; `length` and `name` of native functions made only when asked for;
