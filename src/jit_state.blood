@@ -218,9 +218,22 @@ pub const WAY_KEY: u8 = 2
 
 pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u64, undef: bool, at: Level, outer: Vec<Level>, slots: Vec<Slot>, facts: Vec<Fact>, tries: Vec<Try> }
 
-/// An exit whose code is still to be written: `from` to `to` are the slots in `saves` to write home.
+/// A way whose code is only made when it is first taken (`Vm.jit_go_way`), in a function that is not part of another one's code. `owner` is that function and
+/// `count` the number of slots; those that are not simply at home are in `JitState.late_slots` from `slots` on, and the facts likewise.
+pub struct Later { label: u32, owner: u32, pc: u32, to: u32, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u8, undef: bool, tries: Vec<Try> }
+
+/// `Slot` for that, and which it is.
+@derive(Copy)
+pub struct LateSlot { slot: u32, from: u32, disp: i32, ty: u8, bits: u8, at: u8, reg: u8, dirty: bool, k: Value }
+
+/// An exit whose code is still to be written: `from` to `to` are the slots in `saves` to write home. (In `JitState.stubs`, `id` is the place of the only
+/// jump to it, or 0, and for a way `from` is its number.)
 @derive(Copy)
 pub struct Stub { label: u32, id: u32, from: u32, to: u32, depth: u32, build: u32, tail: u32 }
+
+/// What an exit has to write home: slot `slot`, whose value is where the rest says, as in `Slot`.
+@derive(Copy)
+pub struct Saved { slot: u32, disp: i32, ty: u8, at: u8, reg: u8, k: Value }
 
 /// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
 pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
@@ -230,6 +243,8 @@ priv const FIRST_XMM: u8 = 2
 /// The translator.
 pub struct Jc {
     a: Asm
+    /// For the log: when this was begun.
+    began: u64
     l: JitLayout
     /// The function that `at` is about, and all that there are, except for that one.
     f: JitFun
@@ -253,7 +268,18 @@ pub struct Jc {
     clock: u32 = 0
     ways: Vec<Way> = []
     stubs: Vec<Stub> = []
-    saves: Vec<(u32, Slot)> = []
+    saves: Vec<Saved> = []
+    /// The state that the last ones are for: `pc`, `moves` and `clock`, and which they are.
+    last_saves: (u32, u32, u32, u32)
+    /// Where exits go whose code is only written when they are taken; 0 if it is written at once.
+    lazy: u64
+    /// The same for ways, and those that there are.
+    lazy_way: u64
+    later: Vec<Later> = []
+    late_slots: Vec<LateSlot> = []
+    late_facts: Vec<Fact> = []
+    /// The last way noted is one of these.
+    is_late: bool = false
     exits: Vec<JitExit> = []
     /// Labels for `resume` and `alt` of the exits.
     resumes: Vec<(u32, u32)> = []
@@ -981,29 +1007,56 @@ pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
 
 /// Notes the code of an exit from the present state, to be written at the end.
 pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
-    let from = c.saves.len().to_u32()
-    for i in 0..c.slots.len() - c.extra {
-        let s = c.slots[i]
-        if !c.is_live(c.pc, i) { continue }
-        if s.at == AT_HOME || !s.dirty { continue }
-        c.saves.push((i.to_u32(), s))
+    let (pc, state, from, to) = c.last_saves
+    if pc != c.pc || state != c.moves + c.clock {
+        from = c.saves.len().to_u32()
+        for i in 0..c.slots.len() - c.extra {
+            let s = c.slots[i]
+            if s.at == AT_HOME || !s.dirty || !c.is_live(c.pc, i) { continue }
+            c.saves.push(Saved { slot: i.to_u32(), disp: s.disp, ty: s.ty, at: s.at, reg: s.reg, k: s.k })
+        }
+        // the home of a local whose frame is only made on the way out has no value at all. Last, since others may be read from there
+        if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push(Saved { slot: i.to_u32(), disp: 0, ty: TY_UNDEF, at: AT_CONST, reg: 0, k: .Undef }) } } }
+        to = c.saves.len().to_u32()
+        c.last_saves = (c.pc, c.moves + c.clock, from, to)
     }
-    // the home of a local whose frame is only made on the way out has no value at all. Last, since others may be read from there
-    if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push((i.to_u32(), const_slot(.Undef))) } } }
     let tail = c.tail()
-    c.stubs.push(Stub { label, id, from, to: c.saves.len().to_u32(), depth: (c.slots.len() - c.extra - 1 - c.at.low).to_u32(), build: c.at.build, tail })
+    c.stubs.push(Stub { label, id, from, to, depth: (c.slots.len() - c.extra - 1 - c.at.low).to_u32(), build: c.at.build, tail })
 }
 
+/// Writes values home.
+pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>) {
+    for j in from..to { let s = saves[j]; c.save(s.slot.to_u64(), Slot { ty: s.ty, at: s.at, reg: s.reg, disp: s.disp, k: s.k }) }
+}
+
+/// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
+    if c.lazy != 0 {
+        for k in 0..c.stubs.len() {
+            c.a.bind(c.stubs[k].label)
+            c.a.imm(RAX, c.stubs[k].id.to_i64())
+            c.a.jmp_to(c.lazy)
+        }
+        for k in 0..c.later.len() {
+            c.a.bind(c.later[k].label)
+            c.pc = c.later[k].pc
+            c.a.imm(RAX, c.new_exit(JX_WAY, 0).to_i64())
+            c.a.imm(RDX, c.later[k].count.to_i64() - 1)
+            c.a.jmp_to(c.lazy_way)
+        }
+        c.write_returns()
+        return
+    }
     for k in 0..c.stubs.len() {
         let s = c.stubs[k]
         c.a.bind(s.label)
-        for j in s.from.to_u64()..s.to.to_u64() { let (i, v) = c.saves[j]; c.save(i.to_u64(), v) }
+        c.write_saves(s.from.to_u64(), s.to.to_u64(), c.saves)
         c.a.imm(RAX, s.id.to_i64())
         c.a.imm(RDX, s.depth.to_i64())
         if s.build != NONE { c.a.jmp(s.build) } else if s.tail != NONE { c.a.jmp(s.tail) } else { c.a.jmp_to(c.leave) }
     }
     c.write_builds()
+    c.write_returns()
     for k in 0..c.tails.len() {
         c.a.bind(c.tails[k].label)
         // rax and rdx are for `leave`
