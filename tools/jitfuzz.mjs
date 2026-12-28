@@ -595,7 +595,7 @@ class ObjectMaker {
       }
       case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
       case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `!ArrayBuffer.isView(${o}) && Object.isSealed(${o})`])});`; // V8 takes a view for sealed as soon as it takes no more properties
-      case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
+      case 21: return `for (const k in walkable(${o})) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
       case 22: return `{ const { ${this.name()}: u, ...rest } = ${o}; told.push(text(u, 2), text(rest, 1)); }`;
       case 23: return `os[i % os.length] = ${this.made()};`;
       case 24: return `if (i % 8 === ${r.int(8)}) for (let j = 0; j < ${r.of([5, 30, 70, 140])}; j++) ${o}["n" + j] = j;`;
@@ -733,6 +733,8 @@ const MANY = Array.from({ length: 16 }, (_, i) => {
   const o = Object.create(i & 1 ? Shared : Object.create(Shared, { twice: { get() { return (this.p | 0) * 2; }, configurable: true }, own: { value: i, writable: i > 4, configurable: true } }));
   if (i & 2) o.q = i; if (i & 4) o.r = "r" + i; if (i & 8) o.k = null; o.p = i; if (i === 14) for (let j = 0; j < 30; j++) o["late" + j] = j; return o;
 });
+// (V8's for-in lists elements that are not enumerable, when a prototype of their object is a proxy)
+const walkable = (o) => { let hidden = false; for (let p = o; Object(p) === p; p = Object.getPrototypeOf(p)) { if (hidden && require('util').types.isProxy(p)) return {}; for (const k of Reflect.ownKeys(p)) if (/^\\d+$/.test(String(k)) && !Reflect.getOwnPropertyDescriptor(p, k).enumerable) hidden = true; } return o; };
 const NUMS = [5, 3, 1, 4, 2], ArrayStep = Object.getPrototypeOf([][Symbol.iterator]()); let fakes = 0, closed = 0;
 function small(a, b) { return a > b ? a - b : a + b; }
 function middle(a, b) { return small(a, 1) + small(b, a); }

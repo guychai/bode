@@ -11,11 +11,13 @@
 /// A thread is not ended with its engine but waits for the next one: the allocator's pages of an ended thread would have no owner.
 ///
 ///     threadControl(): undefined without the switch, the descriptor of the thread's socket, or -1 in the main thread
-///     threadStart(arguments, environment as NAME=value, socket): [number for threadJoin(), descriptor that is readable at the end], or an errno
+///     threadStart(arguments, environment as NAME=value, socket, what a template has to agree in): [number for threadJoin(), descriptor that is readable at the end], or an errno
+///     makesTemplate(): whether this engine is the one that is to leave a template
+///     leaveTemplate(function): in the first worker, before it hears what it is to run (template.blood)
 ///     threadJoin(number, whether not to wait): [exit code, signal] as waitpid() has them, or undefined while it runs
 namespace bode
 
-// What all engines share: a mutex, the threads that wait for an engine, the pools of threads that wait for one, and which descriptors
+// What all engines share: a mutex, the thread that waits for an engine or 0, the pools of threads that wait for one, and which descriptors
 // belong to a worker, one byte for each, as far as the list goes.
 const PR_MUTEX: u64 = 0
 priv const PR_IDLE: u64 = 64
@@ -24,17 +26,32 @@ priv const PR_FDS: u64 = 80
 priv const PR_FDS_LEN: u64 = 88
 /// The variable TZ of the main thread, which is that of all, as a text that is never freed.
 priv const PR_ZONE: u64 = 96
-/// How many threads there are for engines, those that wait for one included.
+/// How many threads there are for engines, the one that waits for one included.
 priv const PR_THREADS: u64 = 104
-priv const PR_SIZE: u64 = 112
+/// The templates of engines (template.blood): a condition that tells of a change, a counter, the file that has them, as its descriptor + 1 (or ~0: there is none), the
+/// thread whose descriptor that is (0: of all), which parts of it are in use, how many engines run or are about to, and the places for them.
+const PR_CHANGED: u64 = 112
+const PR_TURN: u64 = 176
+const PR_FILE: u64 = 184
+const PR_BLOCKS: u64 = 192
+const PR_KEEPER: u64 = 200
+const PR_LIVE: u64 = 208
+const PR_PLACES: u64 = 216
+priv const PR_SIZE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
 
-// A thread: the condition it waits at, its next engine, the block above, the next thread that waits, the size of its stack.
+// A thread: the condition it waits at, its next engine, the block above, the size of its stack.
 priv const TH_COND: u64 = 0
 priv const TH_JOB: u64 = 64
 priv const TH_PROCESS: u64 = 72
-priv const TH_NEXT: u64 = 80
-priv const TH_STACK: u64 = 88
-priv const TH_SIZE: u64 = 96
+priv const TH_STACK: u64 = 80
+/// A time, as cond_timedwait() has it.
+priv const TH_UNTIL: u64 = 88
+priv const TH_SIZE: u64 = 104
+
+/// How many heaps the C library may have for all threads.
+priv const HEAPS: u64 = 4
+/// So long the last thread waits for another engine, and so long templates stay when none runs.
+priv const IDLE_SECONDS: u64 = 10
 
 // One engine: descriptors of its socket and its end, how it ended, and its arguments and environment, each ended by a zero.
 priv const EN_CONTROL: u64 = 0
@@ -45,7 +62,10 @@ priv const EN_ARGS: u64 = 32
 priv const EN_ARGS_LEN: u64 = 40
 priv const EN_ENV: u64 = 48
 priv const EN_ENV_LEN: u64 = 56
-priv const EN_SIZE: u64 = 64
+/// How it begins (ROLE_* in template.blood), and with which place for a template.
+const EN_ROLE: u64 = 64
+const EN_PLACE: u64 = 72
+priv const EN_SIZE: u64 = 80
 
 /// Address space for a stack: what `limit_stack` gives at most, and some more. Only what is used takes memory.
 priv const THREAD_STACK: u64 = 0x20400000
@@ -75,6 +95,8 @@ pub struct ThreadState {
     env: Vec<(Vec<u8>, Vec<u8>)> = []
     /// One bit for each descriptor that it opened.
     fds: Vec<u64> = []
+    /// The template that it was made from, or that it made: some of its memory is there (template.blood).
+    template: u64 = 0
     /// Memory for machine code that nothing frees while the engine runs: address and size.
     regions: Vec<(u64, u64)> = []
 }
@@ -144,10 +166,8 @@ pub fn Vm.fd_num(mut vm: Vm, fd: i64) -> Value needs { Native, std.Unsafe } {
     vm.num(fd)
 }
 
-priv fn Vm.fd_mark(vm: Vm, i: u64, owned: u8) needs { Native, std.Unsafe } {
-    let p = vm.node.own.process
-    if i < peek64(p + PR_FDS_LEN) { poke8(peek64(p + PR_FDS) + i, owned) }
-}
+priv fn Vm.fd_mark(vm: Vm, i: u64, owned: u8) needs { Native, std.Unsafe } { fd_note(vm.node.own.process, i, owned) }
+fn fd_note(p: u64, i: u64, owned: u8) needs { Native, std.Unsafe } { if i < peek64(p + PR_FDS_LEN) { poke8(peek64(p + PR_FDS) + i, owned) } }
 
 /// Before a descriptor is closed, or given to another thread: whether this engine may do that. It is no longer its own then; to be
 /// called first, as the number can be another file's as soon as it is closed.
@@ -175,28 +195,48 @@ pub fn Vm.fd_close(mut vm: Vm, fd: i64) -> i64 needs { Io } {
 
 // ---------------------------------------------------------------- the thread
 
-/// The whole program of a thread: one engine after the other.
+/// The whole program of a thread: an engine, and if no other runs then, the next one that comes within a while.
+///
+/// What Blood's allocator keeps for a thread, up to some megabytes, goes back when the thread ends and not before. So only one thread ever waits.
 @export("bode_worker_thread")
 pub fn worker_thread(t: u64) -> u64 {
     provide { std.Unsafe } { provide { std.sys.Host, Libc, Native, Stack, bode.sql.Os } {
         let (p, size) = (peek64(t + TH_PROCESS), peek64(t + TH_STACK))
-        let on = true
-        while on {
+        while peek64(t + TH_JOB) != 0 {
             run_engine(p, peek64(t + TH_JOB), stack_here(), size)
-            // what is free now goes back to the system: of the heap, and of the stack (MADV_DONTNEED)
-            let trim = Native.dlsym(0, c"malloc_trim")
-            if trim != 0 { let _ = Native.call1(trim, 0) }
-            let low = (stack_here() & ~4095) - size + STACK_EDGE * 2
-            let _ = Native.madvise(low, size - STACK_EDGE * 3, 4)
+            // what is free now goes back to the system
+            let _ = std.mem.trim_heap()
             let _ = Native.mutex_lock(p + PR_MUTEX)
             poke64(t + TH_JOB, 0)
-            poke64(t + TH_NEXT, peek64(p + PR_IDLE))
-            poke64(p + PR_IDLE, t)
-            while peek64(t + TH_JOB) == 0 { let _ = Native.cond_wait(t + TH_COND, p + PR_MUTEX) }
+            poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
+            if peek64(p + PR_LIVE) == 0 && peek64(p + PR_IDLE) == 0 { wait_for_job(p, t, size) }
+            if peek64(t + TH_JOB) == 0 { poke64(p + PR_THREADS, peek64(p + PR_THREADS) - 1) }
             let _ = Native.mutex_unlock(p + PR_MUTEX)
         }
+        let _ = Native.cond_destroy(t + TH_COND)
+        Native.free(t)
         0
     } }
+}
+
+/// Waits for the next engine, with the mutex held. If none has come after IDLE_SECONDS and none runs, nobody needs the templates.
+priv fn wait_for_job(p: u64, t: u64, size: u64) needs { Io } {
+    // the stack that was used goes back, too (MADV_DONTNEED)
+    let low = (stack_here() & ~4095) - size + STACK_EDGE * 2
+    let _ = Native.madvise(low, size - STACK_EDGE * 3, 4)
+    if Native.clock_gettime(0, t + TH_UNTIL) != 0 { return }
+    poke64(t + TH_UNTIL, peek64(t + TH_UNTIL) + IDLE_SECONDS)
+    poke64(p + PR_IDLE, t)
+    let over: i32 = 0
+    while peek64(t + TH_JOB) == 0 && over == 0 { over = Native.cond_timedwait(t + TH_COND, p + PR_MUTEX, t + TH_UNTIL) }
+    if peek64(t + TH_JOB) != 0 { return }
+    poke64(p + PR_IDLE, 0)
+    if peek64(p + PR_LIVE) != 0 { return }
+    let unused = take_templates(p)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    for at in unused { drop_template(p, at) }
+    let _ = std.mem.trim_heap()
+    let _ = Native.mutex_lock(p + PR_MUTEX)
 }
 
 /// The parts of a text that end with a zero.
@@ -211,7 +251,19 @@ priv fn zero_ended(at: u64, len: u64) -> Vec<Vec<u8>> needs { Native } {
 /// As `run_program` in main.blood, for one worker. `top` is an address on the stack above everything here, `size` that of the stack.
 @inline(never)
 priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
-    let vm = Vm.new()
+    let from = begin_template(p, job)
+    let held = run_thread(p, job, top, size, from)
+    // (when nothing of the engine is left that could be in there)
+    if made_none(job) { no_template(p, job) }
+    drop_template(p, held)
+    // whoever waits may go on; `job` is theirs from here on
+    wake_loop(peek64(job + EN_EVENT) + 1)
+}
+
+/// Runs the engine to its end, made from template `from` if that is not 0. The template that it still holds, or 0.
+@inline(never)
+priv fn run_thread(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 needs { Io } {
+    let vm = if from != 0 { engine_from(p, from) } else { Vm.new() }
     vm.node.thread = true
     vm.node.own.on = true
     vm.node.own.process = p
@@ -223,6 +275,7 @@ priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
         while n < e.len() && e[n] != 61 { n += 1 }
         if n < e.len() { vm.node.own.env.push((e.slice(0, n), e.slice(n + 1, e.len()))) }
     }
+    vm.node.own.template = from
     if vm.env_var("BODE_THREADS") is .Some(v) { for w in v.split(",") { if w == "log" { vm.node.own.log = true } } }
     vm.fd_opened(peek64(job + EN_CONTROL).to_i64())
     vm.jit_options()
@@ -231,14 +284,20 @@ priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
     // all of the stack is there
     vm.stack_size = size - STACK_EDGE
     vm.limit_stack(V8_STACK_KB)
-    vm.init_realm()
-    let _ = try vm.install_js_builtins()
-    let code = vm.run_node()
+    let code: u8 = 0
+    if from != 0 {
+        let learns = vm.env_var("BODE_TEMPLATE") is .Some("learn")
+        let waited = if learns { vm.waiting_functions() } else { [] }
+        code = vm.run_restored()
+        if learns { vm.tell_learnt(waited) }
+    } else {
+        vm.init_realm()
+        let _ = try vm.install_js_builtins()
+        code = vm.run_node()
+    }
     if !vm.node.own.over { poke64(job + EN_CODE, code.to_u64()) }
-    let event = peek64(job + EN_EVENT)
     vm.release()
-    // whoever waits may go on; `job` is theirs from here on
-    wake_loop(event + 1)
+    vm.node.own.template
 }
 
 /// Gives back what is not freed with the `Vm`: threads, descriptors, mappings, memory known by address only. A new kind of these has to be
@@ -304,10 +363,14 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
     if vm.node.own.process == 0 {
         let p = Native.calloc(1, PR_SIZE)
         let _ = Native.mutex_init(p + PR_MUTEX, 0)
+        let _ = Native.cond_init(p + PR_CHANGED, 0)
         let len = std.num.min(sys_fd_limit(), FDS_MOST)
         let list = Native.calloc(len, 1)
         if list != 0 { poke64(p + PR_FDS, list); poke64(p + PR_FDS_LEN, len) }
         vm.node.own.process = p
+        // M_ARENA_MAX: each heap of the C library keeps some memory for good, and engines take little from it
+        let option = Native.dlsym(0, c"mallopt")
+        if option != 0 { let _ = Native.call2(option, ~7, HEAPS) }
         // the C library reads the variable now, and then only when the main thread changes it
         Libc.tzset()
         vm.zone_changed()
@@ -315,7 +378,7 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
     vm.node.own.process
 }
 
-priv fn put_texts(list: Vec<Vec<u8>>, to: u64) needs { Native, std.Unsafe } {
+fn put_texts(list: Vec<Vec<u8>>, to: u64) needs { Native, std.Unsafe } {
     let all: Vec<u8> = []
     for t in list { all.push_bytes(t.view_of()); all.push(0u8) }
     let at = Native.malloc(all.len() + 1)
@@ -368,7 +431,7 @@ priv fn Vm.new_thread(mut vm: Vm, p: u64, job: u64) -> bool needs { Io } {
 }
 
 /// The socket `fd` is the thread's from here on, unless it fails.
-priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64) -> Value needs { Io } {
+priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64, key: Vec<u8>) -> Value needs { Io } {
     let p = vm.process_block()
     // EFD_CLOEXEC | EFD_NONBLOCK
     let event = Native.eventfd(0, 0x80800)
@@ -379,15 +442,21 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     poke64(job + EN_EVENT, event.to_u64())
     put_texts(args, job + EN_ARGS)
     put_texts(env, job + EN_ENV)
+    choose_role(p, job, key)
     let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(p + PR_LIVE, peek64(p + PR_LIVE) + 1)
     let t = peek64(p + PR_IDLE)
     if t != 0 {
-        poke64(p + PR_IDLE, peek64(t + TH_NEXT))
+        poke64(p + PR_IDLE, 0)
         poke64(t + TH_JOB, job)
         let _ = Native.cond_signal(t + TH_COND)
     }
     let _ = Native.mutex_unlock(p + PR_MUTEX)
     if t == 0 && !vm.new_thread(p, job) {
+        no_template(p, job)
+        let _ = Native.mutex_lock(p + PR_MUTEX)
+        poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
+        let _ = Native.mutex_unlock(p + PR_MUTEX)
         free_engine(job)
         let _ = try Libc.close(event)
         vm.fd_opened(fd)
@@ -418,9 +487,13 @@ pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
     match k {
         162 => {
             let (args, env) = (vm.bytes_list(vm.arg(base, argc, 0)), vm.bytes_list(vm.arg(base, argc, 1)))
-            vm.thread_start(args, env, vm.int_arg(base, argc, 2))
+            vm.thread_start(args, env, vm.int_arg(base, argc, 2), vm.bytes_arg(vm.arg(base, argc, 3)))
         },
         163 => vm.thread_join(vm.int_arg(base, argc, 0).to_u64(), vm.to_boolean(vm.arg(base, argc, 1))),
+        // leaveTemplate(start): the copies begin with a call of `start`
+        165 => { if vm.in_thread() && vm.makes_template() { vm.leave_template(vm.arg(base, argc, 0)) }; .Undef },
+        // makesTemplate()
+        166 => .Bool(vm.in_thread() && vm.makes_template()),
         _ => if !vm.node.own.on { .Undef } else { .Num(if vm.in_thread() { peek64(vm.node.own.job + EN_CONTROL).to_f64() } else { -1.0 }) },
     }
 }
