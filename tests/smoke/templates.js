@@ -58,7 +58,8 @@ if (!isMainThread) {
     const r = spawnSync('/bin/sh', ['-c', `${limit}exec "$0" "$@"`, process.execPath, '--expose-gc', __filename, 'on'], { env, encoding: 'utf8' });
     assert.deepStrictEqual([r.status, r.signal, r.stdout], [0, null, 'done\n'], `${limit}\n${r.stderr}`);
     const same = r.stderr.match(/a copy is the same/g)?.length ?? 0;
-    assert.ok(copies ? same >= kKeys * (kAtOnce - 2) * 2 : same === 0, `${limit}${same} copies`);
+    // of those at once two never are copies, and a third one is not if the first was ready before it was asked for
+    assert.ok(copies ? same >= kKeys * (kAtOnce - 3) * 2 : same === 0, `${limit}${same} copies`);
   }
   console.log('templates ok');
 }

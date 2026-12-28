@@ -649,8 +649,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 
 An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
 loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what a worker
-is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. There is no nursery: every thread starts bode in full, which is slower
-than a fork and takes more memory for more than a few. Processes stay the default until threads are better in all of it.
+is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. In place of the nursery
+there are templates of engines, below. Processes stay the default until threads are better in all of it.
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
   that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
@@ -662,6 +662,19 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
   since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
+- **Templates** (`src/template.blood`, whose head says how lists are shared). To start an engine is to run the runtime's modules, with the same result for every worker
+  with the same options. So one worker leaves a copy of its tables behind before it hears what it is to run, and later ones begin with that: large
+  tables are mapped privately, so that only pages that are written to take memory, and texts and syntax trees are read in place, write-protected.
+  - *Who makes it.* The first worker of a program starts at once, and leaves a template only if others wait for it by the time it is ready; the second does not wait.
+    If none was made, the next worker with the same options makes it. There are places for four kinds of options (`fresh.keyOf` in `lib/internal/worker/fresh.js`);
+    a template goes when another takes its place or when no worker has run for ten seconds. Whatever the library does before the program begins must not depend
+    on anything outside that key.
+  - *The file.* Templates lie in one file without a name. Its descriptor belongs to a thread that shares no descriptors with the others (`keep_file`), since programs
+    count theirs. Where the system refuses that, it is an ordinary descriptor; without a file, or with `ulimit -v`, tables are copied, and with a small `ulimit -f` there is no template.
+  - *Fields.* A new field of `Vm` or of a table is either set in `Template.engine` or named in the head of the file; `tools/lint_src.mjs` demands it. `BODE_TEMPLATE=check` compares each
+    copy with the engine that left the template and ends the program at a difference; `log` tells sizes and times.
+  - *Compiled ahead.* The maker compiles the functions that nearly every worker needs, those in `lib/internal/worker/warm.js`. `node tools/gen_warm.mjs ./bode` writes that list
+    anew; an old one costs time and nothing else.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
 - **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
   is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
