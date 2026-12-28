@@ -485,7 +485,7 @@ In `lib/internal`, on top of the records above:
 
 - **Loading is synchronous** up to evaluation. Native code that the loader needs is in
   `src/node_module.blood` (`sys` ids 200 to 219).
-- **Asynchronous hooks** run in a process of their own, as bode's worker threads do. The program sends
+- **Asynchronous hooks** run in a process of their own, or with `BODE_THREADS=1` in a thread, as bode's worker threads do. The program sends
   one request at a time and blocks for the answer. Seen from outside: `process.pid` differs in the
   hooks, and what `register()` passes has to survive structured cloning.
 - **The compile cache holds no byte code.** An entry has what the loader works out from a file before
@@ -626,6 +626,17 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
   and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
+- **User and groups** (`lib/internal/worker/followers.js`, `src/node_follow.blood`). When the main thread calls `process.setuid()` or its like, every worker changes with it before the
+  call returns, also one in an endless loop, those of workers, and the thread of the module hooks. This is what a program relies on that gives up the rights of root.
+  Only a program that can change its ids at all pays for it: it shares a table with all workers, and in each a small thread waits there and does the change through the C library, which reaches all
+  threads of that process.
+  - The main thread first has all of them answer, and ends the nurseries; then it changes itself, publishes the ids that the system says it has, and waits until all have them. No worker starts meanwhile, and one
+    that is starting is waited for. So whoever answers has the ids of the main thread, whatever it had before.
+  - It fails closed. A worker that cannot take the ids ends itself; one that does not answer within ten seconds is killed while the program still may; if that fails, too, the call throws.
+  - A place in the table is taken by the parent before the start and freed by it afterwards. `lives()` tells a process from a later one with its number by the start time, and in doubt it lives.
+  - After a change the system lets nobody look into the process any more, so `chdir()` leaves the directory in the table, and new workers are started from `/proc/self/exe`, as the path may be closed to the new user.
+  - Not followed: an addon that calls the C functions by itself, and capabilities that are given up without a change of ids.
+  - `tools/roottest.sh`, which needs root, compares all of this with Node.
 - **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and the first thread costs a
   process start.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
@@ -633,6 +644,45 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   its addons and exits. What it does outside of JavaScript, such as a call of an addon, is done first, as in Node.
 - **The web's `Worker`** (`lib/internal/webworker.js`, `--experimental-web-worker`) is an `EventTarget` around such a
   thread, whose global object gets `DedicatedWorkerGlobalScope.prototype` as its prototype.
+
+### Workers as threads
+
+An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
+loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what a worker
+is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. There is no nursery: every thread starts bode in full, which is slower
+than a fork and takes more memory for more than a few. Processes stay the default until threads are better in all of it.
+
+- **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
+  that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
+- **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
+  that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
+  with its engine. Closing one of another thread gives `EBADF`, as with processes, and `BODE_THREADS=1,log` prints a line for it: such a line without
+  a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
+  message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
+- **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
+  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
+  since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
+- **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
+- **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
+  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
+- **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
+  (`src/napi_shim.blood`). In the main thread both work as always.
+- **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+- **Where processes are still better.** When this list is empty the switch and the processes can go. Measured on 2026-12-28 on four cores that had other work too: medians of
+  six rounds, processes / threads / Node 26. Threads have no template yet, which is to change the first three.
+  - Processor time of a worker: 17 / 41 / 11 ms for a text, 18 / 44 / 11 for a file, 18 / 47 / 13 for an ES module; until it is online 8 / 29 / 8 ms.
+  - Pools: 4 at once 61 / 75 / 25 ms, 8: 78 / 127 / 47, 32: 205 / 463 / 185. (One: 51 / 41 / 14, two: 55 / 50 / 18.)
+  - Memory of each, from 8 workers on: 9.4 / 14.3 / 6.6 MB, of 32: 6.2 / 13.8 / 6.2. (One: 29.7 / 19.1 / 9.6.)
+  - Memory that stays when all have ended: 38 / 94 / 147 MB after 32. (After one: 19 / 8 / 11.)
+  - Native addons and `node:ffi` in workers: threads refuse them (the tests in `tests/node/threads.txt`).
+  - A crash of bode in a worker, or a full table, ends the program and not only the worker.
+  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`.
+
+  Messages are equally fast with both: a round trip takes 37 / 39 / 24 us.
+- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
+  the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
+  tells a worker from the main thread.
+- `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
 
 ## Cryptography
 

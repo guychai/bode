@@ -1,6 +1,7 @@
 /// Sharing between threads. A worker thread is a process of its own (docs/ARCHITECTURE.md,
 /// "Workers"), so what threads share goes through the kernel: descriptors travel over sockets
 /// (SCM_RIGHTS), and a SharedArrayBuffer's bytes live in memory that both processes map.
+/// Threads of one process (thread.blood) do the same, with a mapping for each.
 namespace bode
 
 /// A buffer slot whose memory other processes map. `cap` is the capacity its Vec was made with,
@@ -51,6 +52,34 @@ priv fn own_pages(cap: u64, len: u64, large: bool) -> (Vec<u8>, u64, u64) needs 
     (out, base, total)
 }
 
+/// The size of the mapping for `cap` bytes, with 16 in front, where malloc knows nothing of it.
+priv fn mapped_size(cap: u64) -> u64 { (cap + 16 + PAGE - 1) & ~(PAGE - 1) }
+
+/// As `own_pages`. With threads it is a plain mapping: malloc's limits are those of all threads, and an engine that ended leaves its thread so
+/// much free memory that a block of its own is hard to get. What malloc would say in front is there all the same.
+priv fn Vm.shared_pages(vm: Vm, cap: u64, len: u64) -> (Vec<u8>, u64, u64) needs { Io } {
+    if !vm.node.own.on { return own_pages(cap, len, vm.pages.top != vm.pages.start) }
+    let total = mapped_size(cap)
+    let base = Libc.mmap_at(0, total, 3, 0x22, -1, 0)
+    if base > ~4096u64 { return ([], 0, 0) }
+    poke64(base + 8, total | 2)
+    let v = foreign_bytes(base + 16, cap)
+    v.truncate(len)
+    (v, base, total)
+}
+
+/// Slot `slot` has memory from `shared_pages`, which it must not free if that is a mapping.
+priv fn Vm.shared_slot_made(mut vm: Vm, slot: u32) { if vm.node.own.on { vm.bufs.foreign.insert(slot, NONE) } }
+
+/// All shared memory goes, at the end of an engine in a thread.
+pub fn Vm.release_shared(mut vm: Vm) needs { Io } {
+    for s in std.mem.take(mut vm.bufs.shared) {
+        if s.fd >= 0 { let _ = vm.fd_close(s.fd.to_i64()) }
+        let _ = Libc.munmap_at(s.base - 16, mapped_size(s.cap))
+    }
+    vm.close_stale()
+}
+
 /// A descriptor of new, empty shared memory.
 priv fn new_memory() -> i32 needs { Libc } {
     let name: Vec<u8> = [98, 111, 100, 101, 0]
@@ -89,7 +118,7 @@ pub fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw
     while room > least && !can_allocate(room + LOCK_ROOM) { room = std.num.max(least, room / 2 & ~(WASM_PAGE - 1)) }
     let cap = std.num.max(std.num.max(b.max_len, room), 8192) + LOCK_ROOM
     if !can_allocate(cap) { fail vm.throw_range("Array buffer allocation failed") }
-    let (bytes, base, total) = own_pages(cap, room, vm.pages.top != vm.pages.start)
+    let (bytes, base, total) = vm.shared_pages(cap, room)
     if base == 0 { fail vm.throw_range("Array buffer allocation failed") }
     let old = std.mem.replace(mut vm.bufs.data[b.slot.to_u64()], [])
     let used = old.len()
@@ -100,6 +129,7 @@ pub fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw
     let lock = lock_place(base, cap)
     if ok { ok = Libc.mmap_at(base, total, 3, 0x11, fd, 0) == base }
     vm.bufs.data[b.slot.to_u64()] = bytes
+    vm.shared_slot_made(b.slot)
     if !ok { fail vm.throw_range("Array buffer allocation failed") }
     // a mutex that works across processes and survives the death of its holder
     let attr: Vec<u8> = Vec.filled(16, 0u8)
@@ -107,6 +137,7 @@ pub fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw
     let _ = Libc.mutexattr_setpshared(mut attr, 1)
     let _ = Libc.mutexattr_setrobust(mut attr, 1)
     let _ = Libc.mutex_init(lock, mut attr)
+    vm.fd_opened(fd.to_i64())
     vm.bufs.shared.push(SharedSlot { slot: b.slot, fd, cap, base: base + 16, lock })
     if room > 0 { wr64(lock + 48, used); vm.wasm_slot_shared(b.slot, lock + 48) }
     .Obj(vm.new_array([.Num(fd.to_f64()), .Num(cap.to_f64()), .Num(room.to_f64())]))
@@ -116,7 +147,7 @@ priv fn Vm.close_shared(mut vm: Vm, v: Value) needs { Io } {
     let .Some(b) = vm.buffer_info(v) else { return }
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == b.slot && vm.bufs.shared[i].fd >= 0 {
-            let _ = try Libc.close(vm.bufs.shared[i].fd)
+            let _ = vm.fd_close(vm.bufs.shared[i].fd.to_i64())
             vm.bufs.shared[i].fd = -1
         }
     }
@@ -125,7 +156,7 @@ priv fn Vm.close_shared(mut vm: Vm, v: Value) needs { Io } {
 /// The other end of share_buffer: a SharedArrayBuffer over memory received as a descriptor.
 priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, growable: bool, room: u64) -> Value needs { Io } fails { Throw } {
     if !can_allocate(cap) { fail vm.throw_range("Array buffer allocation failed") }
-    let (bytes, base, size) = own_pages(cap, room, vm.pages.top != vm.pages.start)
+    let (bytes, base, size) = vm.shared_pages(cap, room)
     let head: Vec<u8> = Vec.filled(16, 0u8)
     let _ = sys_read(fd, mut head, 0)
     let total = word_at(head.view_of(), 8) & ~7
@@ -135,6 +166,7 @@ priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, 
     // the new block must have the same shape as the one the memory came from
     if size != total || Libc.mmap_at(base, total, 3, 0x11, fd, 0) != base { fail vm.throw_range("Array buffer allocation failed") }
     let slot = vm.buf_new(move bytes)
+    vm.shared_slot_made(slot)
     // each keeps a descriptor until it is collected, of which there are few
     vm.allocs += 1000
     let lock = lock_place(base, cap)
@@ -159,6 +191,7 @@ pub fn Vm.slot_unused(mut vm: Vm, slot: u32) -> bool {
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == slot {
             vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next call of a function for messages
+            if vm.node.own.on { vm.bufs.stale_maps.push((vm.bufs.shared[i].base - 16, mapped_size(vm.bufs.shared[i].cap))) }
             let _ = try vm.bufs.shared.swap_remove(i)
             return true
         }
@@ -243,9 +276,11 @@ priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Va
             let size = word_at(control.view_of(), at)
             if size < 16 { break }
             let p = at + 16
-            while p + 4 <= at + size { out.push(.Num((word_at(control.view_of(), p) & 0xFFFFFFFF).to_f64())); p += 4 }
+            while p + 4 <= at + size { out.push(vm.fd_num((word_at(control.view_of(), p) & 0xFFFFFFFF).to_i64())); p += 4 }
             at = (at + size + 7) & ~7
         }
+        // MSG_CTRUNC: this process may have no more
+        if word_at(msg.view_of(), 48) & 8 != 0 { out.push(.Num(-1.0)) }
     }
     .Obj(vm.new_array(move out))
 }
@@ -290,10 +325,11 @@ priv fn fork_sibling() -> i64 needs { Io } {
     pid
 }
 
-/// Closes the descriptors of shared memory that the collector found to be no longer in use.
+/// Gives back what is left of shared memory that the collector found to be no longer in use.
 @inline
-pub fn Vm.close_stale(mut vm: Vm) needs { Libc } {
-    while vm.bufs.stale.len() > 0 { let _ = try Libc.close(vm.bufs.stale.pop() ?? -1) }
+pub fn Vm.close_stale(mut vm: Vm) needs { Io } {
+    while vm.bufs.stale.try_pop() is .Some(fd) { if fd >= 0 { let _ = vm.fd_close(fd.to_i64()) } }
+    while vm.bufs.stale_maps.try_pop() is .Some((at, size)) { let _ = Libc.munmap_at(at, size) }
 }
 
 pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
@@ -347,7 +383,7 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             vm.bufs.data[slot.to_u64()] = bytes
             vm.num(r)
         },
-        // recvmsg(fd, view): [length, fds...]
+        // recvmsg(fd, view): [length, fds...], with -1 at the end if there were more, which are lost
         187 => {
             let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
             vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
@@ -371,10 +407,11 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
                 at += r.to_u64()
                 r = 16
             }
-            if at == len { return vm.num(fd) }
+            if at == len { return if old < 0 { vm.fd_num(fd) } else { vm.num(fd) } }
             if old < 0 { let _ = try Libc.close(fd.to_i32()) }
             vm.num(if r < 0 { r } else { -28 })
         },
+        // These three are only for workers that are processes, as are `fork_sibling` and `own_pages`.
         // dieWithParent(): prctl(PR_SET_PDEATHSIG, SIGKILL)
         190 => { let _ = try Libc.futex(157, 1, 9, 0, 0, 0, 0); .Undef },
         191 => { let _ = Libc.signal(vm.int_arg(base, argc, 0).to_i32(), 1); .Undef },
@@ -405,12 +442,10 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
         195 => { vm.node.default_prepare = a0; .Undef },
         // setIds(of the group, id, real and saved too)
         196 => {
-            let id = vm.int_arg(base, argc, 1).to_u64()
-            let keep: u64 = 4294967295
-            let all = vm.to_boolean(vm.arg(base, argc, 2))
-            let r = if all { try Libc.futex(if vm.to_boolean(a0) { 106 } else { 105 }, id, 0, 0, 0, 0, 0) }
-                else { try Libc.futex(if vm.to_boolean(a0) { 119 } else { 117 }, keep, id, keep, 0, 0, 0) }
-            vm.num(errno_of64(r))
+            // (through the C library, which does it for every thread; the system call is for one)
+            let id = vm.int_arg(base, argc, 1).to_u32()
+            let (group, all) = (vm.to_boolean(a0), vm.to_boolean(vm.arg(base, argc, 2)))
+            vm.num(errno_of(if all { if group { try Libc.setgid(id) } else { try Libc.setuid(id) } } else if group { try Libc.setegid(id) } else { try Libc.seteuid(id) }))
         },
         // setGroups(Uint32Array)
         197 => {
@@ -418,9 +453,9 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             let n = list.len()
             // one byte more, so that there is an address
             list.push(0)
-            let r = try Libc.futex(116, n / 4, Libc.address_of(mut list, 0, 0), 0, 0, 0, 0)
+            let r = try Libc.setgroups(n / 4, Libc.address_of(mut list, 0, 0))
             keep(list)
-            vm.num(errno_of64(r))
+            vm.num(errno_of(r))
         },
         // throwSites(value): as callSites() gives them
         198 => { let sites = vm.throw_sites(a0); vm.sites_array(sites) },

@@ -1,0 +1,426 @@
+/// Worker threads as threads of this process: an experiment behind a switch, BODE_THREADS=1 (docs/ARCHITECTURE.md, "Workers as threads").
+/// Without it each worker is a process, and nothing here runs.
+///
+/// Each thread has an engine and an event loop of its own, and no engine sees anything of another one: messages go over the same sockets
+/// as between processes, and shared memory is mapped once per engine. What the system has once per process, but an engine wants for
+/// itself, is in `Vm.node.own`: arguments, environment, and which descriptors it opened.
+///
+/// An engine closes the descriptors it opened and no others. A number that was closed twice could by then be a file of another engine, so
+/// `fd_closing` refuses that, and every descriptor passes through `fd_opened` or `fd_num` when it comes and `fd_close` when it goes.
+///
+/// A thread is not ended with its engine but waits for the next one: the allocator's pages of an ended thread would have no owner.
+///
+///     threadControl(): undefined without the switch, the descriptor of the thread's socket, or -1 in the main thread
+///     threadStart(arguments, environment as NAME=value, socket): [number for threadJoin(), descriptor that is readable at the end], or an errno
+///     threadJoin(number, whether not to wait): [exit code, signal] as waitpid() has them, or undefined while it runs
+namespace bode
+
+// What all engines share: a mutex, the threads that wait for an engine, the pools of threads that wait for one, and which descriptors
+// belong to a worker, one byte for each, as far as the list goes.
+const PR_MUTEX: u64 = 0
+priv const PR_IDLE: u64 = 64
+const PR_POOLS: u64 = 72
+priv const PR_FDS: u64 = 80
+priv const PR_FDS_LEN: u64 = 88
+/// The variable TZ of the main thread, which is that of all, as a text that is never freed.
+priv const PR_ZONE: u64 = 96
+/// How many threads there are for engines, those that wait for one included.
+priv const PR_THREADS: u64 = 104
+priv const PR_SIZE: u64 = 112
+
+// A thread: the condition it waits at, its next engine, the block above, the next thread that waits, the size of its stack.
+priv const TH_COND: u64 = 0
+priv const TH_JOB: u64 = 64
+priv const TH_PROCESS: u64 = 72
+priv const TH_NEXT: u64 = 80
+priv const TH_STACK: u64 = 88
+priv const TH_SIZE: u64 = 96
+
+// One engine: descriptors of its socket and its end, how it ended, and its arguments and environment, each ended by a zero.
+priv const EN_CONTROL: u64 = 0
+priv const EN_EVENT: u64 = 8
+priv const EN_CODE: u64 = 16
+priv const EN_SIGNAL: u64 = 24
+priv const EN_ARGS: u64 = 32
+priv const EN_ARGS_LEN: u64 = 40
+priv const EN_ENV: u64 = 48
+priv const EN_ENV_LEN: u64 = 56
+priv const EN_SIZE: u64 = 64
+
+/// Address space for a stack: what `limit_stack` gives at most, and some more. Only what is used takes memory.
+priv const THREAD_STACK: u64 = 0x20400000
+/// The least, and which part of the address space each one gets where that is limited.
+priv const THREAD_STACK_LEAST: u64 = 0x1100000
+priv const THREAD_STACK_PART: u64 = 100
+/// Not known to be the thread's: thread-local memory and what the C library keeps at the top.
+priv const STACK_EDGE: u64 = 0x40000
+/// Addresses that an engine takes beside its stack, where they are limited: machine code, tables, and the C library's memory for a thread.
+priv const ENGINE_ROOM: u64 = 0x8000000
+priv const FDS_MOST: u64 = 0x400000
+
+pub struct ThreadState {
+    /// Whether workers are to be threads.
+    on: bool = false
+    /// Tells of descriptors that were not closed because they are another engine's.
+    log: bool = false
+    /// It ended: nothing of the program runs any more.
+    over: bool = false
+    /// The block of all engines, 0 while there is but one.
+    process: u64 = 0
+    /// The block of this engine, 0 for the main one.
+    job: u64 = 0
+    /// An address on its stack above the `Vm`, 0 for the main one.
+    top: u64 = 0
+    args: Vec<str> = []
+    env: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// One bit for each descriptor that it opened.
+    fds: Vec<u64> = []
+    /// Memory for machine code that nothing frees while the engine runs: address and size.
+    regions: Vec<(u64, u64)> = []
+}
+
+// ---------------------------------------------------------------- the switch
+
+/// Reads the switch, in the main thread. `BODE_THREADS=1`; `log` with a comma.
+pub fn Vm.thread_options(mut vm: Vm) needs { Io } {
+    let .Some(v) = std.sys.Env.var("BODE_THREADS") else { return }
+    for w in v.split(",") { if w == "1" { vm.node.own.on = true } else if w == "log" { vm.node.own.log = true } }
+}
+
+/// Whether this engine is a worker in a thread.
+@inline
+pub fn Vm.in_thread(vm: Vm) -> bool { vm.node.own.job != 0 }
+
+/// What a thread may not do as long as there is one block for calls of C functions in the process (napi_shim.blood).
+pub const NO_C_CALLS: str = "Native addons and node:ffi are not available in worker threads with BODE_THREADS"
+
+/// A variable of the environment. A thread has a copy of its own: the main thread may be changing that of the C library.
+pub fn Vm.env_var(vm: Vm, name: str) -> Option<str> needs { Io } {
+    if !vm.in_thread() { return std.sys.Env.var(name) }
+    let .Some(i) = vm.env_find(name) else { return .None }
+    let text = try vm.node.own.env[i].1.to_str()
+    if text is .Ok(t) { .Some(t.clone()) } else { .None }
+}
+
+/// The variable TZ that counts: as in Node, the one of the process and not the thread's own.
+pub fn Vm.zone_var(vm: Vm) -> str needs { Io } {
+    if vm.in_thread() { text_at(peek64(vm.node.own.process + PR_ZONE)) } else { std.sys.Env.var("TZ") ?? "" }
+}
+
+/// In the main thread, after a change of TZ: tells the others.
+pub fn Vm.zone_changed(mut vm: Vm) needs { Io } {
+    if vm.node.own.process != 0 { poke64(vm.node.own.process + PR_ZONE, c_copy(std.sys.Env.var("TZ") ?? "")) }
+}
+
+/// Where a variable is in the thread's copy.
+pub fn Vm.env_find(vm: Vm, name: str) -> Option<u64> {
+    let wanted = std.bytes.of_str(name)
+    for i in 0..vm.node.own.env.len() { if vm.node.own.env[i].0.view_of() == wanted { return .Some(i) } }
+    .None
+}
+
+/// Sets a variable in the thread's copy, or removes it.
+pub fn Vm.env_change(mut vm: Vm, move name: Vec<u8>, move value: Option<Vec<u8>>) {
+    let i: u64 = 0
+    while i < vm.node.own.env.len() && vm.node.own.env[i].0 != name { i += 1 }
+    if i < vm.node.own.env.len() { let _ = try vm.node.own.env.remove(i) }
+    if move value is .Some(v) { vm.node.own.env.push((name, v)) }
+}
+
+// ---------------------------------------------------------------- descriptors
+
+/// Notes a new descriptor, which is this engine's to close from now on.
+pub fn Vm.fd_opened(mut vm: Vm, fd: i64) needs { Native, std.Unsafe } {
+    if vm.node.own.job == 0 || fd < 0 { return }
+    let i = fd.to_u64()
+    while vm.node.own.fds.len() <= i / 64 { vm.node.own.fds.push(0) }
+    vm.node.own.fds[i / 64] = vm.node.own.fds[i / 64] | (1u64 << (i % 64).to_u32())
+    vm.fd_mark(i, 1)
+}
+
+/// As `Vm.num`, for a descriptor that was just opened, or a negated errno.
+pub fn Vm.fd_num(mut vm: Vm, fd: i64) -> Value needs { Native, std.Unsafe } {
+    vm.fd_opened(fd)
+    vm.num(fd)
+}
+
+priv fn Vm.fd_mark(vm: Vm, i: u64, owned: u8) needs { Native, std.Unsafe } {
+    let p = vm.node.own.process
+    if i < peek64(p + PR_FDS_LEN) { poke8(peek64(p + PR_FDS) + i, owned) }
+}
+
+/// Before a descriptor is closed, or given to another thread: whether this engine may do that. It is no longer its own then; to be
+/// called first, as the number can be another file's as soon as it is closed.
+pub fn Vm.fd_closing(mut vm: Vm, fd: i64) -> bool needs { Io } {
+    let p = vm.node.own.process
+    if p == 0 || fd < 0 { return true }
+    let i = fd.to_u64()
+    let mine = if vm.node.own.job == 0 { i >= peek64(p + PR_FDS_LEN) || peek8(peek64(p + PR_FDS) + i) == 0 }
+        else { i / 64 < vm.node.own.fds.len() && vm.node.own.fds[i / 64] & (1u64 << (i % 64).to_u32()) != 0 }
+    if !mine {
+        if vm.node.own.log { write_stderr("bode: descriptor $fd is not this thread's to close\n") }
+        return false
+    }
+    if vm.node.own.job != 0 {
+        vm.node.own.fds[i / 64] = vm.node.own.fds[i / 64] & ~(1u64 << (i % 64).to_u32())
+        vm.fd_mark(i, 0)
+    }
+    true
+}
+
+/// Closes a descriptor: 0 or a negated errno, EBADF if it is another engine's.
+pub fn Vm.fd_close(mut vm: Vm, fd: i64) -> i64 needs { Io } {
+    if vm.fd_closing(fd) { errno_of(try Libc.close(fd.to_i32())) } else { -9 }
+}
+
+// ---------------------------------------------------------------- the thread
+
+/// The whole program of a thread: one engine after the other.
+@export("bode_worker_thread")
+pub fn worker_thread(t: u64) -> u64 {
+    provide { std.Unsafe } { provide { std.sys.Host, Libc, Native, Stack, bode.sql.Os } {
+        let (p, size) = (peek64(t + TH_PROCESS), peek64(t + TH_STACK))
+        let on = true
+        while on {
+            run_engine(p, peek64(t + TH_JOB), stack_here(), size)
+            // what is free now goes back to the system: of the heap, and of the stack (MADV_DONTNEED)
+            let trim = Native.dlsym(0, c"malloc_trim")
+            if trim != 0 { let _ = Native.call1(trim, 0) }
+            let low = (stack_here() & ~4095) - size + STACK_EDGE * 2
+            let _ = Native.madvise(low, size - STACK_EDGE * 3, 4)
+            let _ = Native.mutex_lock(p + PR_MUTEX)
+            poke64(t + TH_JOB, 0)
+            poke64(t + TH_NEXT, peek64(p + PR_IDLE))
+            poke64(p + PR_IDLE, t)
+            while peek64(t + TH_JOB) == 0 { let _ = Native.cond_wait(t + TH_COND, p + PR_MUTEX) }
+            let _ = Native.mutex_unlock(p + PR_MUTEX)
+        }
+        0
+    } }
+}
+
+/// The parts of a text that end with a zero.
+priv fn zero_ended(at: u64, len: u64) -> Vec<Vec<u8>> needs { Native } {
+    let all = bytes_at(at, len)
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i] == 0 { out.push(all.slice(from, i)); from = i + 1 } }
+    out
+}
+
+/// As `run_program` in main.blood, for one worker. `top` is an address on the stack above everything here, `size` that of the stack.
+@inline(never)
+priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
+    let vm = Vm.new()
+    vm.node.thread = true
+    vm.node.own.on = true
+    vm.node.own.process = p
+    vm.node.own.job = job
+    vm.node.own.top = top
+    for a in zero_ended(peek64(job + EN_ARGS), peek64(job + EN_ARGS_LEN)) { vm.node.own.args.push(a.to_str() ?? "") }
+    for e in zero_ended(peek64(job + EN_ENV), peek64(job + EN_ENV_LEN)) {
+        let n: u64 = 0
+        while n < e.len() && e[n] != 61 { n += 1 }
+        if n < e.len() { vm.node.own.env.push((e.slice(0, n), e.slice(n + 1, e.len()))) }
+    }
+    if vm.env_var("BODE_THREADS") is .Some(v) { for w in v.split(",") { if w == "log" { vm.node.own.log = true } } }
+    vm.fd_opened(peek64(job + EN_CONTROL).to_i64())
+    vm.jit_options()
+    vm.tidy_options()
+    vm.rng = random_seed(job >> 4)
+    // all of the stack is there
+    vm.stack_size = size - STACK_EDGE
+    vm.limit_stack(V8_STACK_KB)
+    vm.init_realm()
+    let _ = try vm.install_js_builtins()
+    let code = vm.run_node()
+    if !vm.node.own.over { poke64(job + EN_CODE, code.to_u64()) }
+    let event = peek64(job + EN_EVENT)
+    vm.release()
+    // whoever waits may go on; `job` is theirs from here on
+    wake_loop(event + 1)
+}
+
+/// Gives back what is not freed with the `Vm`: threads, descriptors, mappings, memory known by address only. A new kind of these has to be
+/// added here.
+priv fn Vm.release(mut vm: Vm) needs { Io } {
+    vm.flush_out()
+    vm.pool_end()
+    // files that were opened and that nobody was told of
+    if vm.node.pool.block != 0 { let _ = vm.pool_take() }
+    vm.sq_close_all()
+    vm.pool_give_back()
+    let slots: Vec<u32> = []
+    for (slot, _) in vm.bufs.foreign.entries() { slots.push(slot) }
+    for s in slots { vm.drop_bytes(s) }
+    vm.napi_forget()
+    vm.release_shared()
+    for i in 0..vm.node.own.fds.len() {
+        let w = vm.node.own.fds[i]
+        let k: u64 = 0
+        while w != 0 {
+            if w & 1 != 0 { vm.fd_mark(i * 64 + k, 0); let _ = try Libc.close((i * 64 + k).to_i32()) }
+            w = w >> 1
+            k += 1
+        }
+    }
+    // free blocks for objects, see jit_mark.blood
+    let i: u64 = 0
+    while i < vm.jit.blocks.len() {
+        let at = vm.jit.blocks[i]
+        while at != 0 { let next = peek64(at); Native.free(at); at = next }
+        vm.jit.blocks[i] = 0
+        i += BLOCK_WORDS
+    }
+    let maps = std.mem.take(mut vm.node.own.regions)
+    maps.push((vm.jit.room, vm.jit.size))
+    maps.push((vm.rx.room.base, vm.rx.room.size))
+    maps.push((vm.node.wasm.jit.room, vm.node.wasm.jit.size))
+    for (at, size) in maps { if at != 0 { let _ = Libc.munmap_at(at, size) } }
+}
+
+/// The engine ends here: nothing of the program runs any more, handlers and `finally` included.
+pub fn Vm.end_engine(mut vm: Vm, code: i64, signal: u64) -> Throw needs { Io } {
+    if !vm.node.own.over {
+        poke64(vm.node.own.job + EN_CODE, (code & 255).to_u64())
+        poke64(vm.node.own.job + EN_SIGNAL, signal)
+        vm.node.own.over = true
+    }
+    vm.stop_all()
+}
+
+/// An exception that nothing catches, for as long as the engine is `over`.
+pub fn Vm.stop_all(mut vm: Vm) -> Throw {
+    vm.terminating = true
+    vm.deadline = 1e300
+    vm.exc = .Undef
+    Throw {}
+}
+
+// ---------------------------------------------------------------- the parent's side
+
+/// The block of all engines, made by the main one with the first thread.
+priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.own.process == 0 {
+        let p = Native.calloc(1, PR_SIZE)
+        let _ = Native.mutex_init(p + PR_MUTEX, 0)
+        let len = std.num.min(sys_fd_limit(), FDS_MOST)
+        let list = Native.calloc(len, 1)
+        if list != 0 { poke64(p + PR_FDS, list); poke64(p + PR_FDS_LEN, len) }
+        vm.node.own.process = p
+        // the C library reads the variable now, and then only when the main thread changes it
+        Libc.tzset()
+        vm.zone_changed()
+    }
+    vm.node.own.process
+}
+
+priv fn put_texts(list: Vec<Vec<u8>>, to: u64) needs { Native, std.Unsafe } {
+    let all: Vec<u8> = []
+    for t in list { all.push_bytes(t.view_of()); all.push(0u8) }
+    let at = Native.malloc(all.len() + 1)
+    if all.len() > 0 { let _ = Native.copy_in(at, all.view_of(), all.len()) }
+    poke64(to, at)
+    poke64(to + 8, all.len())
+}
+
+priv fn free_engine(job: u64) needs { Native, std.Unsafe } {
+    Native.free(peek64(job + EN_ARGS))
+    Native.free(peek64(job + EN_ENV))
+    Native.free(job)
+}
+
+/// Whether one more thread fits into the address space, an eighth of which stays free: without addresses for its memory an engine ends
+/// the whole program. Threads that have just begun do not take all of their share yet, so those are counted, too.
+priv fn Vm.thread_fits(vm: Vm, size: u64, limit: u64) -> bool needs { Io } {
+    let (_, text) = vm.read_whole(b"/proc/self/statm")
+    let pages: u64 = 0
+    for c in text { if c < 48 || c > 57 { break }; pages = pages * 10 + (c - 48).to_u64() }
+    let used = std.num.max(pages * 4096, peek64(vm.node.own.process + PR_THREADS) * (size + ENGINE_ROOM))
+    used + size + ENGINE_ROOM < limit / 8 * 7
+}
+
+/// A thread of its own for an engine; false when there can be none.
+priv fn Vm.new_thread(mut vm: Vm, p: u64, job: u64) -> bool needs { Io } {
+    let limit = sys_space_limit()
+    let size = THREAD_STACK
+    if limit != std.u64.MAX {
+        size = std.num.clamp(limit / THREAD_STACK_PART, THREAD_STACK_LEAST, THREAD_STACK) & ~0xFFFF
+        if !vm.thread_fits(size, limit) { return false }
+    }
+    let t = Native.calloc(1, TH_SIZE)
+    let _ = Native.cond_init(t + TH_COND, 0)
+    poke64(t + TH_JOB, job)
+    poke64(t + TH_PROCESS, p)
+    poke64(t + TH_STACK, size)
+    // a pthread_attr_t
+    let attr = Native.calloc(1, 128)
+    let _ = Native.call1(Native.dlsym(0, c"pthread_attr_init"), attr)
+    let _ = Native.call2(Native.dlsym(0, c"pthread_attr_setstacksize"), attr, size)
+    let ok = start_quiet_thread(std.ffi.CFn.raw(Native.at_worker()), t, attr)
+    let _ = Native.call1(Native.dlsym(0, c"pthread_attr_destroy"), attr)
+    Native.free(attr)
+    if !ok { Native.free(t); return false }
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(p + PR_THREADS, peek64(p + PR_THREADS) + 1)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    true
+}
+
+/// The socket `fd` is the thread's from here on, unless it fails.
+priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64) -> Value needs { Io } {
+    let p = vm.process_block()
+    // EFD_CLOEXEC | EFD_NONBLOCK
+    let event = Native.eventfd(0, 0x80800)
+    if event < 0 { return .Num(-24.0) }
+    if !vm.fd_closing(fd) { let _ = try Libc.close(event); return .Num(-9.0) }
+    let job = Native.calloc(1, EN_SIZE)
+    poke64(job + EN_CONTROL, fd.to_u64())
+    poke64(job + EN_EVENT, event.to_u64())
+    put_texts(args, job + EN_ARGS)
+    put_texts(env, job + EN_ENV)
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    let t = peek64(p + PR_IDLE)
+    if t != 0 {
+        poke64(p + PR_IDLE, peek64(t + TH_NEXT))
+        poke64(t + TH_JOB, job)
+        let _ = Native.cond_signal(t + TH_COND)
+    }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    if t == 0 && !vm.new_thread(p, job) {
+        free_engine(job)
+        let _ = try Libc.close(event)
+        vm.fd_opened(fd)
+        return .Num(-11.0)
+    }
+    vm.fd_opened(event.to_i64())
+    .Obj(vm.new_array([.Num(job.to_f64()), .Num(event.to_f64())]))
+}
+
+priv fn Vm.thread_join(mut vm: Vm, job: u64, no_wait: bool) -> Value needs { Io } {
+    let event = peek64(job + EN_EVENT)
+    let word = Native.malloc(16)
+    let got = Native.read_word(event.to_i32(), word, 8)
+    while got != 8 && !no_wait {
+        // a pollfd with POLLIN
+        poke64(word + 8, event | (1u64 << 32))
+        let _ = Native.poll_at(word + 8, 1, -1)
+        got = Native.read_word(event.to_i32(), word, 8)
+    }
+    Native.free(word)
+    if got != 8 { return .Undef }
+    let (code, signal) = (peek64(job + EN_CODE), peek64(job + EN_SIGNAL))
+    free_engine(job)
+    vm.num_array([code.to_f64(), signal.to_f64()])
+}
+
+pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    match k {
+        162 => {
+            let (args, env) = (vm.bytes_list(vm.arg(base, argc, 0)), vm.bytes_list(vm.arg(base, argc, 1)))
+            vm.thread_start(args, env, vm.int_arg(base, argc, 2))
+        },
+        163 => vm.thread_join(vm.int_arg(base, argc, 0).to_u64(), vm.to_boolean(vm.arg(base, argc, 1))),
+        _ => if !vm.node.own.on { .Undef } else { .Num(if vm.in_thread() { peek64(vm.node.own.job + EN_CONTROL).to_f64() } else { -1.0 }) },
+    }
+}

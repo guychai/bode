@@ -212,14 +212,19 @@ if (o.out) fs.writeFileSync(o.out, JSON.stringify(results));
 const by = (s) => results.filter((r) => r.status === s);
 if (o.failures || o.verbose) for (const r of by('fail')) console.log(`${r.file}: ${r.why}${r.output ? `\n${r.output}` : ''}`);
 // tests whose result says nothing about bode, with the reason: they are not counted as passed, whatever they do
-const leftOut = new Map(fs.readFileSync(path.join(OUT_DIR, 'left-out.txt'), 'utf8').split('\n').filter((l) => l && l[0] !== '#').map((l) => [l.slice(0, l.indexOf(': ')), l.slice(l.indexOf(': ') + 2)]));
+const listOf = (name) => new Map(fs.readFileSync(path.join(OUT_DIR, name), 'utf8').split('\n').filter((l) => l && l[0] !== '#').map((l) => [l.slice(0, l.indexOf(': ')), l.slice(l.indexOf(': ') + 2)]));
+const leftOut = listOf('left-out.txt');
 const pass = by('pass').filter((r) => !leftOut.has(r.file)), fail = by('fail'), count = by('pass').length + fail.length;
 console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
 
 const passingFile = path.join(OUT_DIR, 'passing.txt');
 if (o.compare && fs.existsSync(passingFile)) {
   const status = new Map(results.map((r) => [r.file, r]));
-  const lost = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && status.has(f) && status.get(f).status === 'fail');
+  // what workers that are threads cannot do yet, with the reason
+  const refused = process.env.BODE_THREADS ? listOf('threads.txt') : new Map();
+  const lost = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && !refused.has(f) && status.has(f) && status.get(f).status === 'fail');
+  const better = [...refused.keys()].filter((f) => status.get(f)?.status === 'pass');
+  if (better.length > 0) { console.log(`${better.length} of threads.txt pass:\n  ${better.join('\n  ')}`); process.exitCode = 1; }
   console.log(lost.length === 0 ? 'no regressions' : `${lost.length} regressions:`);
   for (const f of lost) console.log(`  ${f}: ${status.get(f).why}`);
   if (lost.length > 0) process.exitCode = 1;
