@@ -523,7 +523,7 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
   is its own, and belongs to one thread at a time; the queue's mutex decides which. The state of a compressor or a hash moves into
   the job and back. Blood's allocator is made for values that one thread makes and another frees; the threads never
   end, so none of their pages ever changes its owner. They block all signals.
-- **Input is copied, or lent from 256 KB on** (`Vm.lend`): the `Vec` of the buffer moves into the pool's `pins`, and the
+- **Input is copied, or lent from 256 KB on, for files from 16 KB on** (`Vm.lend`), and so is the buffer that a file is read into: the `Vec` of the buffer moves into the pool's `pins`, and the
   buffer keeps one over the same memory, like one of an addon. So it may be detached, transferred or collected meanwhile, and
   the bytes stay until the job is over. Buffers that can change their length, shared memory and memory of WebAssembly are
   copied. The program may write to lent bytes, as in Node, so a job must not count on reading the same twice.
@@ -1447,7 +1447,7 @@ What such a piece is made of decides how fast it is, more than anything within i
   If it turns out to be called often after all, the function may grow a second time.
 - *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run as often as a function has to be called to grow, the function starts over and does not guess there again, up to `MENDS` times.
+  run as often as a function has to be called to grow, the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
 prints for each instruction where its code is, of which function it is and how many facts there were, for a profiler that wants to tell by source line.
