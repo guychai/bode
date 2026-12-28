@@ -49,6 +49,12 @@ inThread.exits = () => {
   if (how === 'loop') { parentPort.postMessage('go'); for (;;); }
   if (how === 'wait') { parentPort.postMessage('go'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
 };
+/** Module hooks run in a thread beside this one. It ends with this one, also in the middle of a loop. */
+inThread.hooks = () => {
+  const source = (busy) => `data:text/javascript,${encodeURIComponent(`export async function resolve(s, c, next) { ${busy ? 'setImmediate(() => { for (;;); });' : ''} return s === 'made:up' ? { url: 'data:text/javascript,export default 42', shortCircuit: true } : next(s, c); }`)}`;
+  require('module').register(source(workerData.busy));
+  import('made:up').then((m) => { parentPort.postMessage(m.default); process.exit(2); });
+};
 inThread.work = () => {
   const v = new Int32Array(workerData.shared);
   for (let i = 0; i < 20000; i++) Atomics.add(v, 0, 1);
@@ -111,7 +117,7 @@ if (!process.env.BODE_THREADS) {
   assert.match(no[3], /^ERR_WORKER_UNSUPPORTED_OPERATION/);
 
   const { got: [p] } = await run('process');
-  assert.strictEqual(p.title, process.title); assert.strictEqual(p.after, process.title);
+  assert.strictEqual(p.title, process.title); assert.strictEqual(p.after, 'other'); assert.notStrictEqual(process.title, 'other');
   assert.strictEqual(p.umask, process.umask()); assert.strictEqual(p.pid, process.pid); assert.strictEqual(p.cwd, process.cwd());
   assert.ok(p.busy > 20000 && p.busy < 200000, `${p.busy}`);
 
@@ -119,6 +125,8 @@ if (!process.env.BODE_THREADS) {
   const stop = (w) => setTimeout(() => w.terminate(), 30);
   for (const [how, code, got, options, act] of [['finally', 3, []], ['callback', 4, []], ['event', 9, ['event']], ['vm', 6, []], ['memory', 1, ['ERR_WORKER_OUT_OF_MEMORY'], { resourceLimits: { maxOldGenerationSizeMb: 40 } }],
     ['loop', 1, ['go'], {}, stop], ['wait', 1, ['go'], {}, stop]]) assert.deepStrictEqual(await run('exits', { how }, options, act), { got, code }, how);
+
+  for (const busy of [false, true]) assert.deepStrictEqual(await run('hooks', { busy }), { got: [42], code: 2 });
 
   // many at once, with files and a server of the main thread beside them
   const shared = new SharedArrayBuffer(8), files = Array.from({ length: 8 }, () => fs.openSync(__filename)), inos = files.map((f) => fs.fstatSync(f).ino);
@@ -134,6 +142,7 @@ if (!process.env.BODE_THREADS) {
   assert.strictEqual(new Int32Array(shared)[0], 15 * 20000);
   server.close(); for (const f of files) fs.closeSync(f);
   gc(); await new Promise((r) => setTimeout(r, 50));
-  assert.ok(open() <= before + 1, `${open()} descriptors, ${before} before`);
+  // (one more is that of `shared`, another waits for all others, once there are many)
+  assert.ok(open() <= before + 2, `${open()} descriptors, ${before} before`);
   console.log(`threads ok, ${threadId}`);
 })();

@@ -477,7 +477,7 @@ In `lib/internal`, on top of the records above:
 
 - **Loading is synchronous** up to evaluation. Native code that the loader needs is in
   `src/node_module.blood` (`sys` ids 200 to 219).
-- **Asynchronous hooks** run in a process of their own, as bode's worker threads do. The program sends
+- **Asynchronous hooks** run in a process of their own, or with `BODE_THREADS=1` in a thread, as bode's worker threads do. The program sends
   one request at a time and blocks for the answer. Seen from outside: `process.pid` differs in the
   hooks, and what `register()` passes has to survive structured cloning.
 - **The compile cache holds no byte code.** An entry has what the loader works out from a file before
