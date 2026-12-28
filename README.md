@@ -15,7 +15,7 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,864 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+- **Engine:** 51,865 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
   them. Another 604 are skipped by feature (a few proposals).
 - **Runtime:** 5,786 of the 5,859 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
