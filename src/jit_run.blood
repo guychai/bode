@@ -32,6 +32,14 @@ pub const JF_ARROW: u64 = 2
 priv const HEAT_CALL: u64 = 4
 priv const HEAT_LOOP: u64 = 64
 priv const HEAT_LIMIT: u64 = 1200
+/// The same once the event loop goes round. A server runs most of its functions once for each request, and until they are compiled a request costs several times
+/// as much, so new ones wait for old ones.
+priv const HEAT_SERVING: u64 = 300
+/// So many turns of the loop make a server of a program.
+priv const SERVING_TURNS: u32 = 4
+/// How long machine code may be made in a turn of the event loop, in ns. After that no longer than the turn has run already, or requests wait for it: the functions of
+/// a server get hot at the same request.
+priv const TURN_BUDGET: u64 = 500000
 /// The interpreter tells about one of so many backward jumps.
 pub const JIT_PACE: u32 = 32
 
@@ -146,6 +154,15 @@ pub struct JitState {
     installing: u64 = 0
     /// Look after the collector's marking.
     checked: bool = false
+    /// How often a function is called, by HEAT_CALL, before it is compiled.
+    heat: u64 = HEAT_LIMIT
+    /// The event loop goes round: how often it did, when this turn began, and how long machine code was made in it.
+    turns: u32 = 0
+    turn_from: u64 = 0
+    turn_spent: u64 = 0
+    /// For experiments: BODE_JIT=heat:N, serve:N and budget:N (in µs).
+    serve: u64 = HEAT_SERVING
+    budget: u64 = TURN_BUDGET
     /// How many more pieces of code may be made.
     pieces: u64 = 0xFFFFFFFFFFFF
     ready: bool = false
@@ -245,6 +262,9 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
         else if w == "time" { vm.jit.timed = true }
+        else if w.starts_with("heat:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.heat = n.to_u64() } }
+        else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
+        else if w.starts_with("budget:") { if (try std.num.parse_f64(w[7..w.len()])) is .Ok(n) { vm.jit.budget = n.to_u64() * 1000 } }
         else if w == "check" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if (try std.num.parse_f64(w)) is .Ok(n) { vm.jit.pieces = n.to_u64() }
@@ -357,13 +377,15 @@ priv fn Vm.jit_write_code(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     true
 }
 
-/// For BODE_JIT=time, around the making of a piece.
+/// These are around the making of a piece: they count what of a turn of the event loop that takes, and note it for BODE_JIT=time.
 @inline
-pub fn Vm.jit_clock(vm: Vm) -> (u64, u64, u64) needs { Io } { if vm.jit.timed { (std.perf.now_ns(), vm.jit.installing, vm.jit.used) } else { (0, 0, 0) } }
+pub fn Vm.jit_clock(vm: Vm) -> (u64, u64, u64) needs { Io } { if vm.jit.turn_from != 0 || vm.jit.timed { (std.perf.now_ns(), vm.jit.installing, vm.jit.used) } else { (0, 0, 0) } }
 @inline
 pub fn Vm.jit_made(mut vm: Vm, from: (u64, u64, u64), proto: u32, pc: u32, kind: u8) needs { Io } {
-    if !vm.jit.timed { return }
     let (at, installed, used) = from
+    if at == 0 { return }
+    if vm.jit.turn_from != 0 { vm.jit.turn_spent += std.perf.now_ns() - at }
+    if !vm.jit.timed { return }
     vm.jit.made.push(JitMade { at, took: std.perf.now_ns() - at, install: vm.jit.installing - installed, bytes: if vm.jit.used > used { vm.jit.used - used } else { 0 }, proto, pc, kind })
 }
 
@@ -1099,10 +1121,27 @@ pub fn Vm.jit_start(mut vm: Vm, fi: u64) -> u64 needs { Io } {
         let begin = vm.jit.table[t + JT_BEGIN]
         if begin != 0 { return if (vm.jit.table[t + JT_REALM] & 0xFFFFFFFF) == vm.realm.to_u64() { begin } else { 0 } }
         let heat = vm.jit.table[t + JT_HEAT]
-        if heat < HEAT_LIMIT && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_CALL; return 0 }
+        if heat < vm.jit.heat && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_CALL; return 0 }
         if heat == JIT_NEVER { return 0 }
     }
     vm.jit_warm(fi, vm.frames[fi].pc)
+}
+
+/// The event loop has waited, or looked whether there is something to do: a turn begins.
+pub fn Vm.jit_turn(mut vm: Vm) needs { Io } {
+    if vm.jit.turns < SERVING_TURNS {
+        vm.jit.turns += 1
+        if vm.jit.turns == SERVING_TURNS { vm.jit.heat = std.num.min(vm.jit.heat, vm.jit.serve) }
+        return
+    }
+    vm.jit.turn_from = std.perf.now_ns()
+    vm.jit.turn_spent = 0
+}
+
+/// Whether machine code may be made now, or the interpreter shall go on and ask again.
+priv fn Vm.jit_may(vm: Vm) -> bool needs { Io } {
+    if vm.jit.turn_spent < vm.jit.budget || vm.jit.always { return true }
+    std.perf.now_ns() - vm.jit.turn_from >= vm.jit.turn_spent * 2
 }
 
 /// Address `ret` of the caller in machine code, unless that must not run now.
@@ -1156,7 +1195,7 @@ pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
             let at = vm.jit.funs[f.to_u64()].entry_at(pc)
             if at != 0 { return at }
         }
-        if heat < HEAT_LIMIT && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_LOOP; return 0 }
+        if heat < vm.jit.heat && !vm.jit.always { vm.jit.table[t + JT_HEAT] = heat + HEAT_LOOP; return 0 }
     }
     vm.jit_warm(fi, pc)
 }
@@ -1164,7 +1203,7 @@ pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
 /// Compiles the function of frame `fi` from `pc` on.
 @inline(never)
 priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
-    if vm.heap_full { return 0 }
+    if vm.heap_full || !vm.jit_may() { return 0 }
     if vm.deadline > 0.0 && !vm.jit.counted {
         vm.jit.counted = true
         vm.jit_outdate()
@@ -1357,7 +1396,7 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
 
 /// Compiles code for the state in which side exit `id` was just taken, and links the exit to it.
 priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
-    if vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
+    if vm.heap_full || vm.jit_space() < 0x100000 || !vm.jit_may() { return 0 }
     let t = vm.jit_clock()
     let at = vm.jit_side(id, fi)
     vm.jit_made(t, vm.frames[fi].proto, vm.jit.exits[id].pc, 2)
