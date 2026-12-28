@@ -649,6 +649,17 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
 - **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
   (`src/napi_shim.blood`). In the main thread both work as always.
 - **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+- **Where processes are still better.** When this list is empty the switch and the processes can go. Measured on 2026-12-28 on four cores that had other work too: medians of
+  six rounds, processes / threads / Node 26. Threads have no template yet, which is to change the first three.
+  - Processor time of a worker: 17 / 41 / 11 ms for a text, 18 / 44 / 11 for a file, 18 / 47 / 13 for an ES module; until it is online 8 / 29 / 8 ms.
+  - Pools: 4 at once 61 / 75 / 25 ms, 8: 78 / 127 / 47, 32: 205 / 463 / 185. (One: 51 / 41 / 14, two: 55 / 50 / 18.)
+  - Memory of each, from 8 workers on: 9.4 / 14.3 / 6.6 MB, of 32: 6.2 / 13.8 / 6.2. (One: 29.7 / 19.1 / 9.6.)
+  - Memory that stays when all have ended: 38 / 94 / 147 MB after 32. (After one: 19 / 8 / 11.)
+  - Native addons and `node:ffi` in workers: threads refuse them (the tests in `tests/node/threads.txt`).
+  - A crash of bode in a worker, or a full table, ends the program and not only the worker.
+  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`.
+
+  Messages are equally fast with both: a round trip takes 37 / 39 / 24 us.
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.

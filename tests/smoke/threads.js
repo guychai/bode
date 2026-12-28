@@ -78,7 +78,7 @@ const run = (what, data, options, act) => new Promise((done) => {
 const open = () => fs.readdirSync('/proc/self/fd').length;
 
 if (!isMainThread) { inThread[workerData?.what]?.(); return; }
-if (!process.env.BODE_THREADS) {
+if (process.env.KEEP !== 'main') {
   const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: '1,log', KEEP: 'main', TZ: 'Asia/Tokyo' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
   process.stderr.write(r.stderr);
   // the only descriptors that the wrong side tried to close are those of the test below
