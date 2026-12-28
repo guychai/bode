@@ -3,7 +3,7 @@
 // outside while a function of the addon runs, a callback is on its way or a finalizer waits. At the end everything that the addon made has been
 // freed, once and on the thread where it was made.
 const { Worker, isMainThread, workerData, parentPort } = require('worker_threads');
-const own = workerData?.n ?? 0, file = process.env.ENGINES, addon = require(file);
+const own = workerData?.n ?? 0, addon = require('./build/binding.node');
 const [rounds = 6, many = 8, seed = 1] = process.argv.slice(2).map(Number);
 
 const ways = {
