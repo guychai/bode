@@ -8,6 +8,9 @@ const traps = {
   readOnly(at) { Object.defineProperty(Array.prototype, at, { value: 5, writable: false, configurable: true }); },
   throws(at) { Object.defineProperty(Array.prototype, at, { get() { throw new Error('get'); }, set() { throw new Error('set'); }, configurable: true }); },
   pushes(at) { Object.defineProperty(Array.prototype, at, { get() { return 7; }, set() { const a = []; a.push(1, 2, 3); }, configurable: true }); },
+  // what slice() and map() ask for the class of their result
+  noClass() { Array.prototype.constructor += 1; },
+  noSpecies() { Object.defineProperty(Array, Symbol.species, { value: 1 }); },
 };
 const say = (text) => require('fs').writeSync(1, `${text} `);
 const ways = {

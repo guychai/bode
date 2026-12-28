@@ -310,8 +310,20 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - `for await` over an async generator or a plain list steps it in the same way (`AsyncIterNext`, `async_step`): the value goes from `yield` to the loop
   without a request, promise or result object. If the generator does wait, its request is made then.
 
+- `new Promise(f)` with a plain function is done by a stand-in (`stand_in.blood`): `f` runs in the machine code of the caller, and `PromisePart` makes
+  the promise and settles it. Stand-ins are not shown in traces, "new Promise" is.
+- An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
+- `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
+
 Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
 generators and generators with Node.
+
+### Lists of the library
+
+A program may put a setter or a read-only value on `Array.prototype[0]`. In functions of `lib/`, `a[a.length] = x` and `a[i] = x` for a missing element
+therefore add the element to the list itself and ask no prototype (`Vm.adds_elems`), as Node's do with `ArrayPrototypePush` and friends.
+`slice`, `map` and their like give plain arrays there, whatever `Array.prototype.constructor` is by now (`Vm.in_library`).
 
 ### Texts of errors
 
