@@ -57,7 +57,7 @@ either side and run `node tools/gen_lib.mjs`.
 
 ```sh
 node tools/nodetest.mjs http stream --jobs 2 --failures   # areas, suites, or prefixes of test names
-node tools/nodetest.mjs --compare                         # against tests/node/passing.txt
+node tools/nodetest.mjs --compare                         # against tests/node/passing.txt; with BODE_THREADS=1 less those in tests/node/threads.txt
 node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
