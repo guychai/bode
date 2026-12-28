@@ -773,6 +773,8 @@ async function check(text, file) {
   // (first, since some programs are too much for anyone: they are left out and counted)
   const theirs = node ? [await run(node, ['--expose-gc', file], '', Math.min(limit, 10000))] : [];
   if (theirs[0]?.end === 'SIGKILL') { endless++; return null; }
+  // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
+  if (theirs[0]?.end && theirs[0].err.startsWith('node:internal')) { broken++; theirs.pop(); }
   if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
@@ -817,8 +819,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first, only && new Set(only))); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0;
+let next = first, bad = 0, endless = 0, broken = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}`);
 process.exitCode = bad ? 1 : 0;
