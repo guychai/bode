@@ -161,7 +161,7 @@ function child(seed, mode) {
       let n = 0;
       for await (const chunk of fs.createReadStream(`${name}c`, { highWaterMark: pick([1000, 65536, 300000]) })) { same(chunk, data.subarray(n, n + chunk.length)); n += chunk.length; }
       assert.strictEqual(n, data.length);
-      await Promise.all([fs.promises.unlink(name), fs.promises.rm(`${name}c`), fs.promises.rm(`${name}c`, { force: true })]);
+      await Promise.all([fs.promises.unlink(name), fs.promises.rm(`${name}c`), fs.promises.rm(`${name}d`, { force: true })]);
       await assert.rejects(fs.promises.readFile(name), { code: 'ENOENT' });
     },
     async handles() {
