@@ -75,6 +75,27 @@ for (const t of ['x', '€', 'ab', '😀', 'abc', 'x'.repeat(511), wide, long + 
 let twice = 'ab€'.repeat(2 ** 18), hashes = [];
 for (let i = 0; i < 5; i++) { twice = twice + twice; hashes.push(hash(twice.slice(-9999)), twice.charCodeAt(twice.length >> 1)); if (i & 1) twice += 'z'; }
 log(twice.length, hashes.join(), failing((s) => s + s + s.charAt(s.length >> 1)), failing((s) => s.repeat(3)));
+// looks into the middle of a very long text, which is not put together for a few of them: single characters, and pieces across what was joined
+{
+  const third = 'ab€😀'.repeat(2 ** 17), parts = [third, 'xyz', third.slice(1), '-', third, wide, third];
+  let whole = ''; for (const p of parts) whole += p;
+  const joined = () => parts.slice(0, 3).join('').concat(parts[3] + parts[4] + (parts[5] + parts[6]));
+  const starts = []; let at = 0; for (const p of parts) { starts.push(at); at += p.length; }
+  const flat = whole.split('').join('');
+  let bad = 0, looks = 0, t = joined();
+  const look = (i, n) => {
+    looks++;
+    const j = Math.min(i + n, at);
+    if (t.charCodeAt(i) !== flat.charCodeAt(i) && i < at) bad++;
+    if (t[i] !== flat[i] || t.at(i) !== flat.at(i) || t.charAt(i) !== flat.charAt(i) || t.codePointAt(i) !== flat.codePointAt(i)) bad++;
+    if (t.slice(i, j) !== flat.slice(i, j) || t.substring(j, i) !== flat.substring(j, i) || !t.startsWith(flat.slice(i, j), i) || !t.endsWith(flat.slice(i, j), j)) bad++;
+    if (Object.getOwnPropertyDescriptor(Object(t), i)?.value !== flat[i]) bad++;
+  };
+  for (const s of starts) for (const d of [-3, -2, -1, 0, 1, 2]) for (const n of [0, 1, 2, 5, 3000]) { t = joined(); if (s + d >= 0) look(s + d, n); }
+  for (let i = 0; i < at; i += 9973) look(i, i % 7);
+  t = joined(); for (let i = 5; i < at; i += 101) if (t.charCodeAt(i) !== flat.charCodeAt(i)) bad++;
+  log('looks', looks, 'bad', bad, at);
+}
 const file = require('node:path').join(__dirname, 'joined-arrays.txt');
 if (process.argv[2] === '--save') require('node:fs').writeFileSync(file, out.join('\n') + '\n');
 else assert.strictEqual(out.join('\n') + '\n', require('node:fs').readFileSync(file, 'utf8'));

@@ -119,6 +119,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   lengths are added first and the characters written once. Elements of a million characters and more are linked to the rest as `+` does it, not copied.
 - **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
   memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
+  A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
+- What lies on the native stack is taken for texts in use (`pin_texts`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
+  live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
 
