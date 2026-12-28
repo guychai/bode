@@ -1,0 +1,52 @@
+// Arrays of texts turned into one text: of all kinds of texts, against the same built by hand, and without copies that nobody needs. joined-arrays.txt is what Node prints.
+const assert = require('node:assert');
+const out = [], log = (...a) => out.push(a.join(' '));
+const long = 'abcdefghij'.repeat(100), wide = 'äöü€漢字'.repeat(150);
+let grown = '';
+for (let i = 0; i < 400; i++) grown += String.fromCharCode(97 + i % 26) + i;
+const texts = {
+  empty: '', one: 'x', wideOne: '€', short: 'hello', wideShort: 'hé€', long, wide,
+  linked: long + wide, linked2: long + long.toUpperCase(), cut: long.slice(3, 903), wideCut: wide.slice(1, 890), cutOfLinked: (long + wide).slice(500, 1500), grown,
+};
+const hash = s => { let h = 0; for (let i = 0; i < s.length; i++) h = h * 31 + s.charCodeAt(i) | 0; return h; };
+const names = Object.keys(texts);
+let wrong = 0, all = 0;
+for (const a of names) {
+  for (const sep of [undefined, '', '-', ', ', '€', long]) {
+    const alone = [texts[a]].join(sep);
+    if (alone !== texts[a]) { wrong++; log('alone', a, sep); }
+    for (const b of names) {
+      const by = sep === undefined ? ',' : sep;
+      const want = texts[a] + by + texts[b], got = [texts[a], texts[b]].join(sep);
+      if (got !== want || got.length !== want.length || hash(got) !== hash(want)) { wrong++; log('wrong', a, b, sep); }
+      all = all * 7 + hash(got) | 0;
+    }
+  }
+  if (String([texts[a]]) !== texts[a] || [texts[a]] + '' !== texts[a] || `${[[texts[a]]]}` !== texts[a]) { wrong++; log('text of', a); }
+}
+log('wrong', wrong, all);
+// what is no text, holes, and code that runs meanwhile
+const list = ['a', { toString() { list.length = 2; return 'b'; } }, 'c', 'd'];
+log(list.join('+'), [, 'a', , null, undefined, 1, 2n, true].join('|'), JSON.stringify([[null] + '', [undefined] + '', [,] + '', [[]] + '', [7] + '']));
+const own = ['x']; own.push(own); log(own.join('/'), [own].join());
+try { new Array(2 ** 30).join(); } catch (e) { log(e.name, e.message); }
+Object.prototype[1] = 'inherited'; log(['a', , 'b'].join()); delete Object.prototype[1];
+try { [Symbol('s')].join(); } catch (e) { log(e.message); }
+// a text alone is the same text: nothing grows
+const most = () => process.resourceUsage().maxRSS / 1024;
+const failing = f => { let s = 'abcdefghijk', n = 0; try { for (;;) { s = f(s); n++; } } catch (e) { return [n, s.length, e.name, e.message].join(' '); } };
+const before = most();
+log(failing(s => s + [s]), failing(s => [s] + [s].join('-')), failing(s => String([s]) + s));
+log(most() - before < 100 ? 'small' : `grew by ${most() - before} MB`);
+const top = (() => { let s = 'a'; while (s.length < 2 ** 28) s += s; return s; })();
+for (const f of [() => [top, top, top].join(), () => [1, top, null, top, top].join(), () => new Array(1000).fill('a').join('b'.repeat(2 ** 20))]) {
+  try { log(f().length); } catch (e) { log(e.name, e.message); }
+}
+// and those that are thrown away do not pile up: 1.2 GB in all
+const half = 'x'.repeat(2 ** 23);
+let sum = 0;
+for (let i = 0; i < 40; i++) sum += [half, half].join('-').length;
+log(sum, most() - before < 600 ? 'small' : `grew by ${most() - before} MB`);
+const file = require('node:path').join(__dirname, 'joined-arrays.txt');
+if (process.argv[2] === '--save') require('node:fs').writeFileSync(file, out.join('\n') + '\n');
+else assert.strictEqual(out.join('\n') + '\n', require('node:fs').readFileSync(file, 'utf8'));

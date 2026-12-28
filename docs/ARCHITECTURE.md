@@ -115,6 +115,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - The first 256 characters have one string each (`Vm.new_char`), which machine code finds in `vm.jit.words`.
 - Who needs all characters at once, as `[...text]`, `Array.from(text)` and `new Set(text)`, gets them as a list from `Vm.plain_values`, which does the same for arrays, sets, maps
   and their iterators. It gives none if going through the value could run code of the program; then the steps of the iterator are taken.
+- **Arrays that become a text** (`join_elements`): a text alone in its array is itself, neither copied nor put together, as in Node. If all elements are texts,
+  their lengths are added first and the characters written once, into a list of that length. For a large one the collector is asked first, so that texts nobody
+  needs any more make room.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
 
@@ -147,7 +150,8 @@ several runs, taking turns). Measure before and after a change to anything below
   them have been compiled.
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
-  count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does.
+  count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
+  of two units too, as soon as it has met one (`jit_pair_step`).
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
