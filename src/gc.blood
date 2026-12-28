@@ -1,4 +1,4 @@
-/// Mark-sweep garbage collector over the object and string tables.
+/// Garbage collector over the object and string tables: marks what is reachable. What becomes of dead objects is in heap.blood.
 ///
 /// Collection only happens at safepoints in the interpreter (calls, backward jumps, closure
 /// creation), when every live value is reachable from VM roots. Natives that hold values across
@@ -12,7 +12,7 @@ pub fn Vm.maybe_gc(mut vm: Vm) needs { Io } {
 pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let work: Vec<Value> = []
     let start = vm.gc_clock()
-    vm.unmark_all()
+    vm.heap_begin()
     if vm.tidy.mixed { vm.tidy.always = !vm.tidy.always }
     vm.tidy.on = vm.tidy_due()
     if vm.tidy.on { vm.tidy_begin() }
@@ -46,55 +46,36 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let live = vm.count_marked()
     let (extra, lists) = (vm.heap.values * 16, vm.heap.long / 10)
     let marked = vm.gc_clock()
-    // sweep objects
-    let n = vm.objs.len()
-    let (from, watched_died) = vm.jit_sweep()
-    for i in from..n {
-        if vm.is_marked(i) || vm.objs[i].kind is .Free { continue }
-        if vm.objs[i].watched { watched_died = true }
-        vm.free_obj(i)
-    }
+    // the dead give back what they had when their places are taken
+    vm.heap_end(vm.tidy.wanted)
     let swept = vm.gc_clock()
     vm.sweep_strs()
     let read = vm.gc_clock()
     vm.bigint_sweep()
     vm.allocs = 0
-    // object ids will be used again; caches depend on those of watched objects only
-    if watched_died { vm.epoch = vm.epoch.wrapping_add(1) }
     vm.trim_shapes()
     let tidied = vm.tidy.on
-    vm.gc_says([start, marked, swept, read, vm.gc_clock()], n, live)
+    vm.gc_says([start, marked, swept, read, vm.gc_clock()], live)
     if tidied { vm.tidy_end() }
     // grow the threshold with the live heap so collection stays proportional
     let t = (live + lists) * 2
     let step = if vm.tidy.pace > 0 { vm.tidy.pace } else if t < 200000 { 200000 } else { t }
     vm.pace(step)
     // as many objects may be made until the next one: the table does not move meanwhile, and what is not used takes no memory
-    if vm.jit.layout.packed != 0 && step > vm.free_objs.len() { vm.room_for_objs(step - vm.free_objs.len()) }
+    let free = vm.objs.len() - live
+    if vm.jit.layout.packed != 0 && step > free { vm.room_for_objs(step - free + GROUP) }
     if vm.heap_limit > 0 {
         vm.pace_to_limit(vm.heap_used_with(extra), live)
         // code and names may be what fills it
-        if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.gc() }
+        if vm.heap_full && !tidied && vm.tidy_helps() { vm.heap_full = false; vm.tidy.wanted = true; vm.gc(); return }
     }
+    vm.heap_paced(vm.pages.due)
 }
 
 /// A collection that frees all it can, for those who ask for one.
 pub fn Vm.full_gc(mut vm: Vm) needs { Io } {
     vm.tidy.wanted = true
     vm.gc()
-}
-
-/// Object `i` is not reachable any more.
-pub fn Vm.free_obj(mut vm: Vm, i: u64) needs { Io } {
-    match vm.objs[i].kind {
-        .ArrayBuffer { slot, .. } => vm.buf_release(slot),
-        .MapData { slot, .. } => vm.map_release(slot),
-        .Generator { slot, .. } => vm.gen_release(slot),
-        .Wasm { kind, slot } => vm.wasm_release(kind, slot),
-        _ => {},
-    }
-    vm.objs[i] = Obj { shape: NO_SHAPE, extensible: false, watched: false, class: 0, proto: NONE, count: 0, vals: [.Undef, .Undef, .Undef], kind: Kind.Free, elems: [] }
-    vm.free_objs.push(i.to_u32())
 }
 
 /// Collects more often as the heap nears its limit, and calls it full when not even a small step would fit.
@@ -144,7 +125,7 @@ pub fn Vm.collect_roots(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
 /// Roughly the bytes that live objects and strings take (buffers are counted apart, as in V8).
 pub fn Vm.heap_used(vm: Vm) -> u64 {
     let extra: u64 = 0
-    for o in vm.objs { extra += o.extra_bytes() }
+    for i in 0..vm.objs.len() { if vm.in_use(i) { extra += vm.objs[i].extra_bytes() } }
     vm.heap_used_with(extra)
 }
 
@@ -156,7 +137,7 @@ priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
     for b in vm.str_bufs { units += b.units.len() }
     let maps: u64 = 0
     for m in vm.maps.data { maps += m.bytes() }
-    (vm.objs.len() - vm.free_objs.len()) * OBJ_BYTES + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra + maps
+    vm.objects_in_use() * OBJ_BYTES + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra + maps
         + vm.tidy.code_live + vm.tidy.code_new
 }
 

@@ -1,35 +1,225 @@
-/// What the collector knows of the objects, beside them: reading and writing it touches no object.
+/// Places for objects: which are free, and what becomes of the dead.
+///
+/// The collector (gc.blood) marks in a table beside the objects (`Heap.marks`), so that it touches none of the dead. Nobody goes through these after it either.
+/// A new object takes the next place without a mark, and when the places of one word of marks (a group) are used up, the dead of the next group give back
+/// what they had: their memory is written to right after, so looking at it costs little. What is not freed by the time of the next collection stays as it is, and is dead in that one, too.
+///
+/// - `vm.jit.words[WORDS_GROUP]` is the number of the first object of the group that places are taken from, `WORDS_OPEN` has a bit for each place in it that can still be taken.
+///   These own nothing any more. Machine code takes places in the same way (`Vm.jit_shared_alloc`), and goes on to the next group by itself (jit_mark.blood).
+/// - Some of the dead need more than their block of memory freed: buffers, maps, coroutines, and those that caches depend on (`watched`). They are noted
+///   (`Heap.late`) and freed at the next stop (pages.blood), but their places are not used before the next collection.
+/// - Groups that allocation will not get to before the next collection are freed a few at each stop, from the end of the table down. `Heap.clean` tells which places there are done.
+///
+/// So the dead still look alive for a while. Whoever goes through all objects, or has kept the number of one that may be dead, asks `Vm.in_use`.
 namespace bode
+
+/// Objects in a group.
+pub const GROUP: u64 = 64
+/// `WORDS_GROUP` before the first group.
+pub const NO_GROUP: u64 = 0xFFFFFFFFFFFFFFC0
+/// `Obj.class` of the dead in `Heap.late`.
+pub const CLASS_DEAD: u8 = 255
+/// Memory of machine code for the numbers of these.
+pub const LATE_ROOM: u64 = 4096
 
 pub struct Heap {
     /// A bit for each object: the last collection found it.
     marks: Vec<u64> = []
+    /// A bit for each place whose object is dead and has given back what it had. Cleared when places are taken from the group.
+    clean: Vec<u64> = []
+    /// The dead that are still to be freed, besides those that machine code has noted.
+    late: Vec<u32> = []
+    /// The groups from here on are done.
+    ahead: u64 = 0
     /// Counted while marking: values in the lists of live objects, and how many of them are in long lists.
     values: u64 = 0
     long: u64 = 0
-    /// BODE_GC=log: tells what each collection took.
+    /// How many collections there were.
+    rounds: u64 = 0
+    /// BODE_GC=dead: what is dead is overwritten.
+    overwrite: bool = false
+    /// BODE_GC=log: tells what each collection took. Besides, µs that stops took since the last one, and the longest.
     log: bool = false
+    stops: u64 = 0
+    longest: u64 = 0
 }
 
 /// Whether the running collection has found object `o`. Machine code has its own way to it (jit_mark.blood).
 @inline
-pub fn Vm.is_marked(vm: Vm, o: u64) -> bool { vm.heap.marks[o >> 6] >> (o & 63).to_u32() & 1 != 0 }
+pub fn Vm.is_marked(vm: Vm, o: u64) -> bool { vm.heap.marks[o / GROUP] >> (o % GROUP).to_u32() & 1 != 0 }
 
 /// Marks object `o`, and counts it.
 @inline
 pub fn Vm.set_marked(mut vm: Vm, o: u64) {
-    vm.heap.marks[o >> 6] |= 1u64 << (o & 63).to_u32()
+    vm.heap.marks[o / GROUP] |= 1u64 << (o % GROUP).to_u32()
     let n = vm.objs[o].elems.len()
     vm.heap.values += n
     if n >= BIG_LIST { vm.heap.long += n }
 }
 
+/// Whether place `o` has an object that was alive at the last collection, or made since.
+pub fn Vm.in_use(vm: Vm, o: u64) -> bool {
+    if vm.objs[o].kind is .Free || vm.objs[o].class == CLASS_DEAD { return false }
+    let at = vm.jit.words[WORDS_GROUP]
+    if at == NO_GROUP || o >= at + GROUP { return o / GROUP < vm.heap.marks.len() && vm.is_marked(o) }
+    o < at || vm.jit.words[WORDS_OPEN] >> (o - at).to_u32() & 1 == 0
+}
+
+/// How many objects there are, about: without those that the last collection found dead.
+pub fn Vm.objects_in_use(vm: Vm) -> u64 {
+    let at = vm.jit.words[WORDS_GROUP]
+    let next = at.wrapping_add(GROUP)
+    let n: u64 = if at == NO_GROUP { 0 } else { next - std.u64.popcount(vm.jit.words[WORDS_OPEN]) }
+    for g in next / GROUP..vm.heap.marks.len() { n += std.u64.popcount(vm.heap.marks[g]) }
+    n
+}
+
+// ---------------------------------------------------------------- taking places
+
+/// The number of a place for a new object. What it holds means nothing, but it owns nothing.
+@inline
+pub fn Vm.take_place(mut vm: Vm) -> u64 {
+    if vm.jit.words[WORDS_OPEN] == 0 { vm.open_group() }
+    let open = vm.jit.words[WORDS_OPEN]
+    vm.jit.words[WORDS_OPEN] = open & (open - 1)
+    vm.jit.words[WORDS_GROUP] + open.trailing_zeros()
+}
+
+/// Goes on to the next group that has free places, a new one at the end of the table if there is none.
+@inline(never)
+priv fn Vm.open_group(mut vm: Vm) {
+    let at = vm.jit.words[WORDS_GROUP]
+    loop {
+        at = at.wrapping_add(GROUP)
+        vm.jit.words[WORDS_GROUP] = at
+        if at >= vm.objs.len() {
+            vm.add_group()
+            vm.jit.words[WORDS_OPEN] = 0xFFFFFFFFFFFFFFFF
+            return
+        }
+        let g = at / GROUP
+        let free = ~vm.heap.marks[g]
+        if free == 0 { continue }
+        let kept = vm.release_group(at, free & ~vm.heap.clean[g])
+        vm.heap.clean[g] = 0
+        free = free & ~kept
+        if free != 0 { vm.jit.words[WORDS_OPEN] = free; return }
+    }
+}
+
+priv fn no_object() -> Obj {
+    Obj { shape: NO_SHAPE, extensible: false, watched: false, class: 0, proto: NONE, count: 0, vals: [.Undef, .Undef, .Undef], kind: Kind.Free, elems: [] }
+}
+
+/// The table always has whole groups.
+priv fn Vm.add_group(mut vm: Vm) {
+    if vm.objs.len() + GROUP > vm.objs.cap() { vm.all_elems_out() }
+    for _ in 0..GROUP { vm.objs.push(no_object()) }
+}
+
+/// Whether an object of this kind has something beside itself and its list. Machine code has the same list (`JitLayout.k_owners`).
+priv fn owns_more(k: Kind) -> bool { k is .ArrayBuffer { .. } | .MapData { .. } | .Generator { .. } | .Wasm { .. } | .MappedArgs { .. } | .ModuleNs { .. } }
+
+/// Frees the lists of the `dead` in the group that begins at `at`. Gives those that need more: they are noted for `free_late`.
+priv fn Vm.release_group(mut vm: Vm, at: u64, dead: u64) -> u64 {
+    let kept: u64 = 0
+    let rest = dead
+    while rest != 0 {
+        let bit = rest.trailing_zeros()
+        rest = rest & (rest - 1)
+        let i = at + bit
+        if vm.objs[i].watched || owns_more(vm.objs[i].kind) {
+            vm.objs[i].class = CLASS_DEAD
+            vm.heap.late.push(i.to_u32())
+            kept |= 1u64 << bit.to_u32()
+            continue
+        }
+        if vm.objs[i].elems.cap() > 0 { vm.objs[i].elems = [] }
+        vm.objs[i].kind = Kind.Free
+    }
+    kept
+}
+
+// ---------------------------------------------------------------- freeing
+
+/// Object `i` is not reachable any more.
+priv fn Vm.free_obj(mut vm: Vm, i: u64) needs { Io } {
+    match vm.objs[i].kind {
+        .ArrayBuffer { slot, .. } => vm.buf_release(slot),
+        .MapData { slot, .. } => vm.map_release(slot),
+        .Generator { slot, .. } => vm.gen_release(slot),
+        .Wasm { kind, slot } => vm.wasm_release(kind, slot),
+        _ => {},
+    }
+    vm.objs[i] = no_object()
+}
+
+/// Frees the dead that were noted.
+priv fn Vm.free_late(mut vm: Vm) needs { Io } {
+    for k in 0..vm.jit.words[WORDS_LATE] { vm.heap.late.push(vm.jit.late[k].to_u32()) }
+    vm.jit.words[WORDS_LATE] = 0
+    if vm.heap.late.len() == 0 { return }
+    let list = std.mem.take(mut vm.heap.late)
+    let seen = false
+    for i in list {
+        if vm.objs[i.to_u64()].watched { seen = true }
+        vm.free_obj(i.to_u64())
+    }
+    // object ids will be used again; caches depend on those of watched objects only
+    if seen { vm.epoch = vm.epoch.wrapping_add(1) }
+    list.clear()
+    vm.heap.late = move list
+}
+
+/// Frees the dead of the groups from `from` on, up to `to`.
+priv fn Vm.release_groups(mut vm: Vm, from: u64, to: u64) needs { Io } {
+    let g = from
+    while g < to {
+        if vm.jit.sweep != 0 { g = vm.jit_sweep(g, to) } else {
+            let dead = ~vm.heap.marks[g] & ~vm.heap.clean[g]
+            let kept = vm.release_group(g * GROUP, dead)
+            vm.heap.clean[g] |= dead & ~kept
+            g += 1
+        }
+        vm.free_late()
+    }
+}
+
+/// Some allocations came since the last stop: frees what was noted, and a part of what allocation will not get to at this rate.
+pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
+    let start = vm.gc_clock()
+    vm.free_late()
+    let next = vm.jit.words[WORDS_GROUP].wrapping_add(GROUP) / GROUP
+    if vm.allocs > 0 && vm.pages.due > vm.allocs && next < vm.heap.ahead {
+        let left = vm.pages.due - vm.allocs
+        let goal = next + next * left / vm.allocs * 9 / 8 + 16
+        if goal < vm.heap.ahead {
+            let from = vm.heap.ahead - ((vm.heap.ahead - goal) / (left / STOP_EVERY + 1) + 1)
+            vm.release_groups(from, vm.heap.ahead)
+            vm.heap.ahead = from
+        }
+    }
+    if vm.heap.log { let took = vm.gc_clock() - start; vm.heap.stops += took; vm.heap.longest = std.num.max(vm.heap.longest, took) }
+}
+
 /// Before marking.
-pub fn Vm.unmark_all(mut vm: Vm) {
-    let n = vm.objs.len() / 64 + 1
-    if vm.heap.marks.len() < n { vm.heap.marks = Vec.filled(n, 0u64) } else { for i in 0..vm.heap.marks.len() { vm.heap.marks[i] = 0 } }
+pub fn Vm.heap_begin(mut vm: Vm) needs { Io } {
+    vm.free_late()
+    vm.heap.rounds += 1
+    vm.fit_tables()
+    for i in 0..vm.heap.marks.len() { vm.heap.marks[i] = 0 }
     vm.heap.values = 0
     vm.heap.long = 0
+}
+
+/// The tables get a word for each group.
+priv fn Vm.fit_tables(mut vm: Vm) needs { Io } {
+    let n = vm.objs.len() / GROUP
+    while vm.heap.marks.len() < n { vm.heap.marks.push(0) }
+    while vm.heap.clean.len() < n { vm.heap.clean.push(0) }
+    if n == 0 { return }
+    vm.jit.words[WORDS_MARKS] = Native.words_at(mut vm.heap.marks, 0, 0)
+    vm.jit.words[WORDS_CLEAN] = Native.words_at(mut vm.heap.clean, 0, 0)
 }
 
 /// How many objects are marked.
@@ -39,7 +229,93 @@ pub fn Vm.count_marked(vm: Vm) -> u64 {
     n
 }
 
-// ---------------------------------------------------------------- a log for those who work on this
+/// After marking: from here on new objects take the places of the dead. With `all` these are freed now, for those who want to see the result.
+pub fn Vm.heap_end(mut vm: Vm, all: bool) needs { Io } {
+    if vm.heap.overwrite { vm.overwrite_dead() }
+    vm.jit_trim_blocks()
+    vm.jit.words[WORDS_OPEN] = 0
+    vm.jit.words[WORDS_GROUP] = NO_GROUP
+    vm.heap.ahead = vm.heap.marks.len()
+    // WebAssembly takes numbers on its stack for objects when they are in use, which the marks do not tell while they are being made
+    if all || vm.node.wasm.modules.items.len() > 0 {
+        vm.release_groups(0, vm.heap.ahead)
+        vm.heap.ahead = 0
+    }
+}
+
+/// `places` objects may be made until the next collection. With only a few there will be no stops: what these do is done now.
+pub fn Vm.heap_paced(mut vm: Vm, places: u64) needs { Io } {
+    if places >= STOP_EVERY * 2 || vm.heap.ahead == 0 { return }
+    let left = places + GROUP
+    let g: u64 = 0
+    while g < vm.heap.ahead && left > 0 { left -= std.num.min(left, GROUP - std.u64.popcount(vm.heap.marks[g])); g += 1 }
+    vm.release_groups(g, vm.heap.ahead)
+    vm.heap.ahead = g
+}
+
+// ---------------------------------------------------------------- for others
+
+/// Runs with the dead out of the way: new objects come after all others until `heap_resume` gets what this returns.
+pub fn Vm.heap_aside(mut vm: Vm) -> (u64, u64, u64) {
+    let was = (vm.jit.words[WORDS_GROUP], vm.jit.words[WORDS_OPEN], vm.heap.rounds)
+    vm.jit.words[WORDS_GROUP] = vm.objs.len().wrapping_sub(GROUP)
+    vm.jit.words[WORDS_OPEN] = 0
+    was
+}
+
+pub fn Vm.heap_resume(mut vm: Vm, was: (u64, u64, u64)) needs { Io } {
+    let (group, open, rounds) = was
+    // (a collection has begun anew)
+    if rounds != vm.heap.rounds { return }
+    let had = vm.heap.marks.len()
+    vm.fit_tables()
+    // what was made meanwhile is after the group that is taken up again, where marks tell what lives
+    for g in had..vm.heap.marks.len() { vm.heap.marks[g] = 0xFFFFFFFFFFFFFFFF }
+    vm.jit.words[WORDS_GROUP] = group
+    vm.jit.words[WORDS_OPEN] = open
+}
+
+/// Before a snapshot of the tables is taken: nothing of the dead is in it.
+pub fn Vm.heap_forget_dead(mut vm: Vm) needs { Io } {
+    vm.free_late()
+    for i in 0..vm.objs.len() { if !vm.in_use(i) { vm.free_obj(i) } }
+}
+
+/// The table of objects comes from such a snapshot.
+pub fn Vm.heap_loaded(mut vm: Vm) needs { Io } {
+    while vm.objs.len() % GROUP != 0 { vm.objs.push(no_object()) }
+    vm.jit.words[WORDS_OPEN] = 0
+    vm.jit.words[WORDS_GROUP] = NO_GROUP
+    vm.heap.marks = []
+    vm.heap.clean = []
+    vm.fit_tables()
+    for i in 0..vm.objs.len() { if !(vm.objs[i].kind is .Free) { vm.heap.marks[i / GROUP] |= 1u64 << (i % GROUP).to_u32() } }
+    vm.heap.ahead = 0
+}
+
+// ---------------------------------------------------------------- for tests
+
+/// The number of no object: who follows it leaves the table.
+priv const NOBODY: u32 = 0x7FFFFFF0
+
+/// Whoever still uses a dead object finds nothing but references to nobody.
+@inline(never)
+priv fn Vm.overwrite_dead(mut vm: Vm) needs { Io } {
+    for i in 0..vm.objs.len() {
+        let done = vm.heap.clean[i / GROUP] >> (i % GROUP).to_u32() & 1 != 0
+        if vm.is_marked(i) {
+            if !done { continue }
+            write_stderr("gc: something refers to object $i, which was freed before\n")
+            Libc.exit(70)
+        }
+        vm.objs[i].vals = [.Obj(NOBODY), .Obj(NOBODY), .Obj(NOBODY)]
+        vm.objs[i].count = 3
+        vm.objs[i].proto = NOBODY
+        if done { continue }
+        for k in 0..vm.objs[i].elems.len() { vm.objs[i].elems[k] = .Obj(NOBODY) }
+        if !owns_more(vm.objs[i].kind) { vm.objs[i].kind = Kind.Free }
+    }
+}
 
 /// Processor time so far, in µs: a busy machine changes it little.
 pub fn Vm.gc_clock(vm: Vm) -> u64 needs { Io } {
@@ -49,7 +325,9 @@ pub fn Vm.gc_clock(vm: Vm) -> u64 needs { Io } {
 }
 
 /// `at`: when marking, objects, strings and the rest began, and when all was over.
-pub fn Vm.gc_says(vm: Vm, at: [u64; 5], objects: u64, live: u64) needs { Io } {
+pub fn Vm.gc_says(mut vm: Vm, at: [u64; 5], live: u64) needs { Io } {
     if !vm.heap.log { return }
-    write_stderr("gc: ${at[4] - at[0]} us: marks ${at[1] - at[0]}, objects ${at[2] - at[1]}, strings ${at[3] - at[2]}, rest ${at[4] - at[3]}; $live of $objects live${if vm.tidy.on { ", tidy" } else { "" }}\n")
+    write_stderr("gc: ${at[4] - at[0]} us: marks ${at[1] - at[0]}, objects ${at[2] - at[1]}, strings ${at[3] - at[2]}, rest ${at[4] - at[3]}; stops before ${vm.heap.stops}, longest ${vm.heap.longest}; $live of ${vm.objs.len()} objects live${if vm.tidy.on { ", tidy" } else { "" }}\n")
+    vm.heap.stops = 0
+    vm.heap.longest = 0
 }
