@@ -23,7 +23,7 @@ console.log(run(blood, ['--version']).out.trim());
 // ---- what the programs say: whether it is as bode expects, for each of their lines
 const fast = (a, b, times) => +a * times < +b;
 const PROGRAMS = {
-  triangle: (r) => [r.wrong === '0', 'loops over pairs are right; 0.0.21 and 0.0.22 had them wrong'],
+  triangle: (r) => [r.right === 'true', 'loops over pairs whose first index goes on in the next round are right; 0.0.21 and 0.0.22 had them wrong'],
   static_clone: (r) => [r.clone_shares === 'true' && r.append_copy_shares === 'false', 'the clone of a vector without a capacity shares its memory: Vm.elems_copy, tools/lint_src.mjs'],
   growth: (r) => [fast(r.plain_us, r.aligned_us, 8), 'a large vector of items at lines of cache is copied when it grows: Vm.grow_table'],
   pointers: (r) => [!fast(r.slice_us, r.pointer_us, 1.5), 'accesses by address are part of the code around them: wasm_loop.blood'],
@@ -31,6 +31,8 @@ const PROGRAMS = {
   folding: (r) => [r.hidden === 'true', 'black_box() has a constant read from the program as it is now: sea_fuse'],
   vectors: (r) => [r.same === 'true' && fast(r.fixed_us, r.any_length_us, 1.2), 'loops over arrays of a fixed length are faster: base64_digits'],
   early_drop: (r) => [r.without === 'true' && r.with_defer === 'false', 'a vector is dropped after its last use, not at the end of the block: `defer keep(v)`'],
+  popping: (r) => [fast(r.handed_index_us, r.handed_us, 4), 'try_pop() is slow where the vector is lent to who gets the value: Vm.jit_mark'],
+  halves: (r) => [fast(r.parts_us, r.whole_us, 1.5), 'a value that was just written in two parts is slow to read as one (issue 3179 of Blood): Value.in_parts'],
   own_symbols: (r) => [r.found === 'false', 'a loaded library does not see the functions of the program: napi_shim.blood'],
 };
 const names = Object.keys(PROGRAMS);
