@@ -40,7 +40,10 @@ Pre-alpha: do not run anything important on it.
 
 ## Build
 
+[mise](https://mise.jdx.dev) installs the versions of Blood and Node that `mise.toml` names; without it, any Blood of that version will do.
+
 ```sh
+mise trust && mise install && eval "$(mise env -s bash)"
 blood build          # produces ./bode
 ./bode file.js
 ```
