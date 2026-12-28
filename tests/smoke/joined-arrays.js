@@ -63,6 +63,18 @@ for (const t of [huge, cutHuge, wideHuge, huge + wideHuge]) {
   }
 }
 log(sum, most() - before < 600 ? 'small' : `grew by ${most() - before} MB`);
+// texts that are repeated, short and long, and long ones added to themselves
+for (const t of ['x', '€', 'ab', '😀', 'abc', 'x'.repeat(511), wide, long + wide, huge, cutHuge]) {
+  for (const n of [0, 1, 2, 3, 7, 100, 1000, 2 ** 20, 2 ** 20 + 1, 2 ** 20 + 77, 3 * 2 ** 20 + 5]) {
+    if (t.length * n > 2 ** 24) continue;
+    const got = t.repeat(n); let right = got.length === t.length * n;
+    for (let i = 0; right && i < got.length; i += 1 + (got.length >> 12)) right = got.charCodeAt(i) === t.charCodeAt(i % t.length);
+    if (!right || !got.endsWith(n ? t : '') || got.slice(0, 5000) !== t.repeat(Math.min(n, Math.ceil(5000 / t.length))).slice(0, 5000)) log('repeat', t.length, n, got.length);
+  }
+}
+let twice = 'ab€'.repeat(2 ** 18), hashes = [];
+for (let i = 0; i < 5; i++) { twice = twice + twice; hashes.push(hash(twice.slice(-9999)), twice.charCodeAt(twice.length >> 1)); if (i & 1) twice += 'z'; }
+log(twice.length, hashes.join(), failing((s) => s + s + s.charAt(s.length >> 1)), failing((s) => s.repeat(3)));
 const file = require('node:path').join(__dirname, 'joined-arrays.txt');
 if (process.argv[2] === '--save') require('node:fs').writeFileSync(file, out.join('\n') + '\n');
 else assert.strictEqual(out.join('\n') + '\n', require('node:fs').readFileSync(file, 'utf8'));

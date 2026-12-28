@@ -208,6 +208,8 @@ take very different amounts:
   which `throw_syntax` turns into a `RangeError`.
 - Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
   limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- V8 has the arguments of a call on its stack, so that `f(...list)`, `apply` and their like fail with more than 125,952 (`Vm.args_check`; it goes by `--stack-size`, too). bode
+  has room for more but does the same: programs count on the error, and `lib/` must not spread lists of any length either.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
   `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
 - The look at the stack is in every step of the parser, so it has to be two instructions: see `Stack.at` for how the address is had without a call.

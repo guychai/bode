@@ -95,7 +95,6 @@ the modules bring little to the programs that run for long: there the times of o
   (`ALLOCATION.md`).
 - **`for...of` over `entries()`** makes an array in each round (34 ns, Node 4, which sees that nobody keeps it).
 - **Names in stacks**: for an object that reaches no `constructor`, each error looks through all functions for the one that made it (`maker_name`).
-- **Spreading more than about 120,000 values into a call** works in bode and is a `RangeError` in Node. A program that counts on the error keeps more alive here.
 
 ## Parts, before
 
