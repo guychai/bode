@@ -41,6 +41,34 @@ D is built, in `src/template.blood`.
 | Links put together when read | only strings of the engine itself are links |
 | Elements of objects, maps, buffers, `watched`, prototypes | copied for each engine at the start |
 
+## Numbers
+
+Best / median of three rounds in which the four took turns, 4 cores, no build and no suite of this project running. The machine still had a load of 4 to 6 from other work, which disturbed the first round most; so read the best values, and small differences as none.
+The binary of "threads" and "processes" is that of the prototype, with its faster start of workers.
+
+| | threads | threads with template | processes | Node |
+|---|---|---|---|---|
+| empty CommonJS file, until `online` (ms) | 23.4 / 32.9 | 3.3 / 3.5 | 9.7 / 10.9 | 9.9 / 13.3 |
+| the same, until `exit` | 31.3 / 44.6 | 5.5 / 5.7 | 16.4 / 19.0 | 11.0 / 15.0 |
+| module with an import, until `exit` | 33.0 / 33.0 | 6.2 / 6.9 | 19.7 / 25.2 | 12.3 / 16.2 |
+| the first worker of a program, until `online` | 35 / 38 | **71 / 93** | 46 / 56 | 16 / 16 |
+| processor time for one worker, start to end (ms) | 36.3 / 39.0 | 8.1 / 8.9 | 22.2 / 27.6 | 13.4 / 18.5 |
+| memory, 1 worker (MB) | 18.5 | 25.9 | 30.7 | 9.9 |
+| memory, each of 8 | 15.4 | 10.6 | 11.0 | 7.1 |
+| memory, each of 32 | 14.9 | 8.8 | 9.6 | 6.7 |
+| small message, there and back (us) | 36 | 37 | 37 | 21 |
+| 1 MB, there and back (us) | 516 | 519 | 540 | 169 |
+| arithmetic, 1 / 4 at once, each (ms) | 524 / 732 | 532 / 725 | 546 / 735 | 1463 / 1842 |
+| small objects, 1 / 4 at once | 872 / 1548 | 886 / 1533 | 901 / 1559 | 239 / 643 |
+| compiling, 1 / 4 at once | 61 / 102 | 63 / 110 | 59 / 102 | 246 / 968 |
+| buffers of 3 MB, 1 / 4 at once | 157 / 492 | 183 / 476 | 818 / 408 | 342 / 1070 |
+
+A program without workers, `main` before the branch against the prototype: empty program 44.1 against 44.6 ms, mixed program 565 against 569 ms of processor time (best). No difference beyond noise.
+
+Tests: of 186 tests of the areas worker, webworker, broadcastchannel, messagechannel, atomics and addons with workers, 175 pass with the template and 180 with processes. All six failures with processes are outside of `tests/node/passing.txt`. Only with the
+template fail `addons/async-cleanup-hook`, `addons/uv-thread-name`, `node-api/test_worker_terminate` (crash), `test-worker-init-failure` (waits for ever), `test-worker-fs-mkstemp-terminate`. They need an address space without limit, 516 MB for each thread.
+About 8,500 workers of the final build under `churn.mjs` and `stress.mjs`, a part of them ended early, gave no wrong result. test262, `jitfuzz`, `packagetest` and the whole of Node's tests were not run.
+
 ## What the prototype taught
 
 - **Compile before freezing.** Functions of the library wait until they are first called. A template of a merely started engine makes each copy compile the same ones, and each compile writes to code, prototypes and library. So the
@@ -52,6 +80,7 @@ D is built, in `src/template.blood`.
 - **A copy changes few pages.** Of what a copy has of its own when it ends, these pages of 4 KB differ from the template: objects 214 of 330, strings 16 of 119, function prototypes 27 of 121, code 92 of 270, shapes 2 of 20, atoms 5 of 65.
   Mapping these tables page by page (`MAP_PRIVATE` of a memfd) instead of copying them whole would save an estimated 2.3 MB for each worker. Not built: it needs vectors whose memory Blood neither frees nor grows, and it depends on marks being
   outside of the objects.
+- **Open:** each copy that ends leaves about 28 KB behind in malloc's memory. Plain threads do not. The cause is not found.
 - **The list of fields in `Template` is kept by hand.** A new field of `Vm` that is forgotten there is empty in copies, without a complaint. Before this can stay, a test has to compare a copy with a started engine field by field.
 
 ## What else threads need before they could replace processes
@@ -76,4 +105,30 @@ Days are days of work of one person or agent who knows the code, with tests. "No
 | Memory after the end | Kept threads and slabs are used again | Done, but each new kind of memory outside of vectors must be added to `Vm.release` | - | no |
 | Names, processor time, trace events per thread | Those of the process | Small calls | 1 | per thread |
 
-Together about 20 to 27 days, a third of it for addons. Processes need none of it.
+Together about 20 to 27 days, a third to a half of it for addons. Processes need none of it.
+
+## Recommendation
+
+**Threads with a template, but later and in steps; processes stay the default until the last one.** With a template, threads start three times faster than processes and twice as fast as Node, for a third of the processor time and slightly less memory. Without one they lose
+in everything. What speaks against them now is not speed: a mistake with a descriptor or a crash reaches the whole program, and addons do not work in two threads yet. The template also depends on tables that `feat/heap` and `feat/large` are changing.
+
+| Step | Days | Risk |
+|---|---|---|
+| 1. Into `main` now, for processes: `preload` and the place of the title (`lib/internal/process.js`, `lib/internal/worker/nursery.js`) | 0.5 | low |
+| 2. Threads behind a switch, off: `src/thread.blood` and the small changes in other files | 3-4 | low |
+| 3. The template, once the heap and the parser are settled. With a test that compares a copy with a started engine, and the leak found | 5-6 | middle: a forgotten field |
+| 4. The first worker: start it without a template and make that when a second one is asked for, or when the program is idle | 2 | low |
+| 5. Descriptors with one owner; the failure of a start reported | 5-7 | **high**: one mistake hits another engine |
+| 6. Addons: a state block for each thread, registering, V8's API | 7-10 | **high** |
+| 7. The rest of the table above: pool, stack, inspector, environment, small calls | 7-10 | middle |
+| 8. Tables page by page, about 2.3 MB less for each worker | 3-4 | middle, can be left out |
+| 9. Messages through memory instead of sockets | 3-4 | middle, can be left out |
+| 10. Full suites, stress and sanitizers with threads, then the default | 3-4 | - |
+
+About 33 to 44 days without 8 and 9. Decide again after step 4: until then little is lost if processes stay.
+
+By-products:
+
+- For processes, step 1: per worker with a file 5 to 6 ms less processor time (of about 35), for 0.8 MB more memory each.
+- Forked workers handle buffers of 3 MB four times slower than the main program (818 against about 200 ms): `own_pages` leaves malloc with limits that make it give the memory back each time. Worth a look on `main`. Not tried.
+- A template kept in a file or in the binary could start the main program without loading the library, which is over 90 % of its 45 ms. Not tried; it has to be mapped at a fixed address.
