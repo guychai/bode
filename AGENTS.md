@@ -63,7 +63,7 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
-node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000
+node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
