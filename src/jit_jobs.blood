@@ -381,7 +381,7 @@ priv fn Vm.jit_shared_make(vm: Vm, mut a: Asm) {
 priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
     let l = vm.jit.layout
     let (slow, undef, done) = (a.label(), a.label(), a.label())
-    let (then, catch_, resolve, reject, made) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    let (then, catch_, resolve, reject, made, enqueue) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
     a.store64(jword(WORDS_OUT), RBX)
     a.mov(R10, RDX)
     may_do(mut a, l, slow)
@@ -389,7 +389,7 @@ priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
     a.shl_i(RCX, 4)
     a.store64_i(mem_x(R10, RCX, 0, 32), l.undef.to_i32())
     a.load32(RAX, mem(RDI, l.native_id.to_i32()))
-    for (id, to) in [(N_PROMISE + 20, then), (N_PROMISE + 21, catch_), (RESOLVE, resolve), (REJECT, reject), (RESOLVED, undef), (N_PROMISE + 1, made)] {
+    for (id, to) in [(N_PROMISE + 20, then), (N_PROMISE + 21, catch_), (RESOLVE, resolve), (REJECT, reject), (RESOLVED, undef), (N_PROMISE + 1, made), (N_NODE + 42, enqueue)] {
         a.cmp32_i(RAX, id.to_i32())
         a.jcc(CC_E, to)
     }
@@ -456,6 +456,20 @@ priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
     a.bind(undef)
     a.store64_i(mem(R10, 0), l.undef.to_i32())
     a.ret()
+
+    // sys.enqueueMicrotask, always with a function: its job has no async context
+    a.bind(enqueue)
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_B, slow)
+    copy_one(mut a, jword(WORDS_REACTION), mem(R10, 32))
+    a.store64_i(jword(WORDS_REACTION + 4), l.undef.to_i32())
+    a.lea(RDX, mem(R10, 48))
+    a.imm(RCX, JOB_CALL.to_i64())
+    a.call_to(j.post)
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, slow)
+    a.store64_i(mem(RSI, l.j_ctx.to_i32()), l.undef.to_i32())
+    a.jmp(undef)
 
     // then
     let both = a.label()
@@ -897,6 +911,7 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.imm(RCX, 0)
     a.bind(given)
     a.call(own)
+    vm.jit.after_call = a.here()
     // its value is where the function was (and code that was written meanwhile left the stack as it was then)
     a.load64(RAX, jword(WORDS_FLOOR))
     a.store64(mem(R15, l.v_stack + 8), RAX)
@@ -972,6 +987,7 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.cmp8_mi(mem(RDI, l.gen_kind.to_i32()), GK_ASYNC)
     a.jcc(CC_NE, odd)
     a.call(go)
+    vm.jit.after_wake = a.here()
     a.store64_i(jword(WORDS_WOKEN), 0)
     a.load64(RAX, jword(WORDS_FLOOR))
     a.store64(mem(R15, l.v_stack + 8), RAX)
@@ -1142,46 +1158,70 @@ pub fn Vm.jobs_place(mut vm: Vm) -> u64 needs { Io } {
 /// Does jobs of batch `at`, which is at address `place`, from number `i` on: as many as machine code can, and one more. The number of the next one.
 pub fn Vm.jit_do_jobs(mut vm: Vm, place: u64, at: u64, i: u64) -> u64 needs { Io } fails { Throw } {
     let n = vm.prom.running[at].len()
-    if place == 0 || !vm.jit_runs_jobs() { vm.do_job(at, i, i + 1 == n)?; return i + 1 }
+    if !vm.jit_runs_jobs() { vm.do_job(at, i, i + 1 == n)?; return i + 1 }
     vm.jit_room()
+    // (a job may run others before it is over)
+    let outer: [u64; 5] = [0; 5]
+    for k in 0..5u64 { outer[k] = vm.jit.words[JOB_WORDS[k].to_u64()] }
     let size = vm.jit.layout.job_size.to_u64()
-    let (entry, floor) = (vm.frames.len(), vm.stack.len())
+    let entry = vm.frames.len()
     let words = Native.words_at(mut vm.jit.words, 0, 0)
     let id = vm.jit_settled(Native.call3(vm.jit.jobs, words, place + i * size, place + n * size))
-    if id == JIT_DONE { return n }
-    let k = (vm.jit.words[WORDS_JOB.to_u64()] - place) / size
-    vm.prom.alone = k + 1 == n
-    if id == JIT_NOT {
-        if vm.jit.words[WORDS_READY.to_u64()] == 0 { vm.do_job(at, k, k + 1 == n)?; return k + 1 }
-        let v = vm.stack.pop() ?? .Undef
+    let r: Result<u64, Throw> = if id == JIT_DONE { .Ok(n) } else { try vm.jit_after_jobs(place, at, entry, id) }
+    for k in 0..5u64 { vm.jit.words[JOB_WORDS[k].to_u64()] = outer[k] }
+    r?
+}
+const JOB_WORDS: [i32; 5] = [WORDS_JOB, WORDS_BATCH, WORDS_READY, WORDS_FLOOR, WORDS_RESUME]
+
+/// `jit_shared_batch` was left with `first`: the number of the next job.
+priv fn Vm.jit_after_jobs(mut vm: Vm, place: u64, at: u64, entry: u64, first: u64) -> u64 needs { Io } fails { Throw } {
+    let id = first
+    let n = vm.prom.running[at].len()
+    let hmark = vm.handles.len()
+    let floor = vm.jit.words[WORDS_FLOOR.to_u64()]
+    let caller = vm.frames[entry - 1].realm
+    loop {
+        if id == JIT_DONE { return n }
+        let k = (vm.jit.words[WORDS_JOB.to_u64()] - place) / vm.jit.layout.job_size.to_u64()
+        vm.prom.alone = k + 1 == n
+        if id == JIT_NOT {
+            if vm.jit.words[WORDS_READY.to_u64()] == 0 { vm.do_job(at, k, k + 1 == n)?; return k + 1 }
+            let v = vm.stack.pop() ?? .Undef
+            let j = vm.prom.running[at][k]
+            vm.job_begins(j)
+            vm.job_gives(j.arg2, true, v)?
+            vm.job_ends(j)
+            return k + 1
+        }
+        // Its function runs like any that was called from Blood, until it returns or waits: in machine code that goes on with the other jobs.
         let j = vm.prom.running[at][k]
         vm.job_begins(j)
-        vm.job_gives(j.arg2, true, v)?
+        let gen = vm.frames[entry].gen
+        let p = NONE
+        if !(gen is .Obj(_)) && vm.protos[vm.frames[entry].proto.to_u64()].is_async {
+            p = vm.new_promise()
+            vm.handles.push(.Obj(p))
+            vm.frames[entry].gen = .Obj(p)
+            vm.frames[entry].ret = 0
+        }
+        vm.jit.went_on = 0
+        let r = try vm.run_on(entry, id)
+        if vm.jit.went_on != 0 {
+            id = vm.jit.went_on
+            vm.jit.went_on = 0
+            continue
+        }
+        vm.enter_realm(caller)
+        vm.stack.truncate(floor)
+        if gen is .Obj(g) { vm.waits_again(); vm.coroutine_continue(g, r); vm.enter_realm(caller) } else {
+            if p != NONE { vm.async_begun(p, r); vm.enter_realm(caller); r = .Ok(.Obj(p)) }
+            match r {
+                .Ok(v) => vm.job_gives(j.arg2, true, v)?,
+                .Err(_) => { let ex = vm.exc; vm.job_gives(j.arg2, false, ex)? },
+            }
+        }
+        vm.handles.truncate(hmark)
         vm.job_ends(j)
         return k + 1
     }
-    // from here on its function runs like any that was called from Blood
-    let j = vm.prom.running[at][k]
-    vm.job_begins(j)
-    vm.frames[entry].ret = 0
-    let gen = vm.frames[entry].gen
-    let p = NONE
-    if !(gen is .Obj(_)) && vm.protos[vm.frames[entry].proto.to_u64()].is_async {
-        p = vm.new_promise()
-        vm.handles.push(.Obj(p))
-        vm.frames[entry].gen = .Obj(p)
-    }
-    let caller = vm.frames[entry - 1].realm
-    let r = try vm.run_on(entry, id)
-    vm.enter_realm(caller)
-    vm.stack.truncate(floor)
-    if gen is .Obj(g) { vm.waits_again(); vm.coroutine_continue(g, r); vm.enter_realm(caller) } else {
-        if p != NONE { vm.async_begun(p, r); vm.enter_realm(caller); r = .Ok(.Obj(p)) }
-        match r {
-            .Ok(v) => vm.job_gives(j.arg2, true, v)?,
-            .Err(_) => { let ex = vm.exc; vm.job_gives(j.arg2, false, ex)? },
-        }
-    }
-    vm.job_ends(j)
-    k + 1
 }
