@@ -165,7 +165,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 140] = [0; 140]
+    words: [u64; 200] = [0; 200]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -300,6 +300,10 @@ pub struct JitState {
     /// Shared code: a generator goes on, and it waits again (jit_gen.blood).
     step_in: u64 = 0
     step_out: u64 = 0
+    /// Shared code: a batch of jobs, `await` that waits, and the end of an async function (jit_jobs.blood); 0 if there is none.
+    jobs: u64 = 0
+    await_out: u64 = 0
+    async_out: u64 = 0
     ended: u64 = 0
     outdated: bool = false
     /// Taken exits by instruction, for the log.
@@ -623,6 +627,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_maps(mut a)
     vm.jit_shared_texts(mut a)
     vm.jit_shared_generators(mut a)
+    vm.jit_shared_jobs(mut a)
     if !a.finish() || !vm.jit_install(mut a.code) { vm.jit.on = false; return }
     if !vm.jit.map { return }
     let l = vm.jit.layout
@@ -633,7 +638,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
-priv fn jit_prologue(mut a: Asm, l: JitLayout) {
+fn jit_prologue(mut a: Asm, l: JitLayout) {
     for r in [RBP, RBX, R12, R13, R14, R15] { a.push(r) }
     a.mov(R15, RDI)
     a.load64(RAX, mem(R15, WORDS_SP * 8))
@@ -661,7 +666,7 @@ priv fn jit_prologue(mut a: Asm, l: JitLayout) {
 }
 
 /// Whatever calls are still on the machine's stack are forgotten; `Frame.ret` has their addresses too.
-priv fn jit_epilogue(mut a: Asm) {
+fn jit_epilogue(mut a: Asm) {
     a.load64(RSP, mem(R15, WORDS_SP * 8))
     a.pop(RCX)
     a.store64(mem(R15, WORDS_SP * 8), RCX)
@@ -679,7 +684,7 @@ pub const JIT_HOME: u64 = 0xFFFFFFFD
 priv const JC_CALL: u8 = 0
 priv const JC_NEW: u8 = 1
 /// A call from a native function.
-priv const JC_IN: u8 = 2
+const JC_IN: u8 = 2
 
 /// Room on the stack that the temporaries of a function may take, which is not checked for each.
 pub const JIT_SPARE: u64 = 256
@@ -691,7 +696,7 @@ pub const SPREAD_MOST: u64 = 32
 /// A call of the function at address rdx with ecx arguments above it and `this`. The caller goes on where the call instruction left the
 /// address on the machine's stack; rbx has what `leave` gets when this is not a call of a closure with machine code.
 /// For `new`, `this` and new.target are in `words` and the function is known to be a constructor.
-priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
+fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     let l = vm.jit.layout
     let news = kind == JC_NEW
     let slow = a.label()
@@ -700,8 +705,9 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     a.load32(RDI, mem(RDX, 8))
     a.imul_i(RDI, RDI, l.obj_size.to_i32())
     a.add(RDI, R13)
+    let other = a.label()
     a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_closure.to_u8())
-    a.jcc(CC_NE, slow)
+    a.jcc(CC_NE, if kind == JC_CALL { other } else { slow })
     if !news {
         a.cmp8_mi(mem(RDI, l.closure_class.to_i32()), 0)
         a.jcc(CC_NE, slow)
@@ -719,6 +725,8 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
         a.test(RAX, RAX)
         a.jcc(CC_E, slow)
         a.jmp_reg(RAX)
+        a.bind(other)
+        vm.jit_to_natives(mut a, slow)
         a.bind(slow)
         a.jmp_to(vm.jit.missed)
         return
@@ -1376,8 +1384,12 @@ priv fn Vm.jit_enter(mut vm: Vm, to: u64) -> u64 needs { Io } {
     // asked for each time: this also tells the compiler that the call may change all of the Vm
     let at = Native.words_at(mut vm.jit.words, 0, 0)
     let id = Native.call2(vm.jit.enter, at, to)
-    if id >= JIT_LAZY && id < JIT_HOME { vm.jit_settle(id) } else { id }
+    vm.jit_settled(id)
 }
+
+/// `id`, or where machine code was left after the exit `id`, which had no code yet.
+@inline
+fn Vm.jit_settled(mut vm: Vm, id: u64) -> u64 needs { Io } { if id >= JIT_LAZY && id < JIT_HOME { vm.jit_settle(id) } else { id } }
 
 /// Machine code was left by an exit that has no code yet. That is written and done, after which everything is as if it had been there.
 @inline(never)
@@ -1397,7 +1409,7 @@ priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
 
 /// Makes sure that machine code finds the room it does not check for.
 @inline
-priv fn Vm.jit_room(mut vm: Vm) {
+fn Vm.jit_room(mut vm: Vm) {
     if vm.stack.cap() - vm.stack.len() < JIT_SPARE * 2 { vm.stack.reserve(std.num.max(vm.stack.len(), 1024)) }
     if vm.frames.cap() < vm.frames.len() + INLINE_DEPTH + 2 { vm.frames.reserve(std.num.max(vm.frames.len(), 64)) }
 }
