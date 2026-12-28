@@ -4,9 +4,8 @@ What an object costs, what was done about it, and what comes next.
 
 ## Where the time goes
 
-Machine code makes objects without leaving, so what counts is memory. An object is a slot in one table, `vm.objs`, and found by its number. Making one takes a number
-from a list and writes to lines of cache that the collector emptied long before, so they come from slow memory. A dead object costs as much again: the sweep visits
-each slot and puts its number back into the list. There are no generations: each collection marks all that lives, and `gc_threshold` grows with the heap to keep that in proportion.
+Machine code makes objects without leaving, so what counts is memory. An object is a slot in one table, `vm.objs`, and found by its number. Making one writes two lines of cache
+that were last used long before, so they come from slow memory. There are no generations: each collection marks all that lives, and `gc_threshold` grows with the heap to keep that in proportion.
 
 So an object has to touch few lines when it is made, and best none when it dies.
 
@@ -51,7 +50,7 @@ Least of three runs, taking turns, on a machine busy with other work: difference
 - Slower: what Blood code makes itself, as it writes all 128 bytes of an object: errors by a tenth, promises and `await` by 5 to 15 %. Start-up takes 1 ms longer.
 - The table is of a program that keeps some of its objects, for which Node pays a write barrier. If nothing is kept, as in `tools/bench`, an object with one field takes 31 ns before, 13 ns now
   and 3 ns in Node, and a literal of three 20, 13 and 4.
-- What is left of the time of a closure or `{ x, y }` is the sweep, and lines of cache that it emptied: the next steps.
+- What was left of the time of a closure or `{ x, y }` was the sweep, and lines of cache that it emptied: the next section.
 
 ## Other designs, by a model
 
@@ -63,13 +62,40 @@ A program in C (`tools/heap-model` on the branch `trial/heap`) made the same rea
 - **Marks in a table beside the objects, and new objects in the gaps between them: yes.** By the model 8 to 12 ns for an object instead of 14 to 21, at any rate of survival, and pauses of a third.
 - Making, marking and sweeping objects is about 14 % of the time of an Express server ([SERVERS.md](SERVERS.md)). What else makes these slow has to be looked for outside the heap.
 
+## Built: marks beside the objects, and new ones in the gaps
+
+How it works is in [ARCHITECTURE.md](ARCHITECTURE.md), "The dead". A collection marks in a table of bits and touches nothing dead. New objects take the places without a mark, 64 at a time, whose dead give back what they
+own just before they are written over. The rest is freed in slices.
+
+- **No second table of owners.** The plan had bits for slots whose death means work. A forgotten bit there is a leak or a crash. But the slot is written to right after, so its line is needed anyway, and it can be asked itself.
+- **Fetching ahead** is where the time of allocation went down: while the dead of one group are freed, both lines of the objects of the next are asked for (a quarter to a third less; without this the marks only moved the waiting from the sweep to the allocation).
+- **Room for a million objects and strings from the start.** Until then the table was copied at each doubling, which took a fifth of the time of a program's first second. Address space costs nothing.
+- **Epochs advance once in a collection.** Freeing the objects that caches know at any stop outdated machine code all the time, and cost the TypeScript compiler 8 %.
+
+Least of three runs, or medians of the pauses; "before" is the section above, on another day, so its figures differ a little from those there.
+
+| | Before | Now | Node |
+|---|---|---|---|
+| `{ x, y }` | 17 ns | 13 ns | 10 ns |
+| `{ a, b, c, d, e }` | 29 ns | 26 ns | 10 ns |
+| `new P(x, y)` | 23 ns | 15 ns | 8 ns |
+| `[a, b]` | 20 ns | 13 ns | 11 ns |
+| `[]` | 18 ns | 12 ns | 7 ns |
+| A closure with the scope it keeps | 49 ns | 29 ns | 16 ns |
+| `throw new Error()` | 1.20 µs | 1.03 µs | 1.77 µs |
+| A call of an async function with `await` | 474 ns | 408 ns | 62 ns |
+| Pause of a small server | 4.2 ms | 0.7 ms | 0.2 ms |
+| Pause of Express | 11.2 ms | 1.4 ms | 0.5 ms |
+| Longest stop between two collections | - | 0.5 ms | - |
+| Most memory of Express | 114 MB | 125 MB | 97 MB |
+| TypeScript compiler, a small program: time | 2.24 s | 2.14 s | - |
+| The same: most memory | 353 MB | 350 MB | 214 MB |
+
+- A request takes as much processor time as before (hello 24 µs, Express 100 µs): the pauses are shorter, but objects were never what makes servers slow.
+- `tools/bench` takes the shortest of short samples, and before this many of them had no collection in them. Now each allocation pays its share, so small objects look no faster there. Averages show it.
+
 ## Next
 
-| Step | What changes | Risk |
-|---|---|---|
-| 1. Marks beside | A table of bits by number in place of `Obj.mark`, which is only used through `is_marked` and `set_marked` | low |
-| 2. Owners | A second table of bits: slots whose death means work (a block, buffer, map, generator, `watched`). The sweep visits only those that are dead | a missing bit is a leak, or a number used again while a cache knows it |
-| 3. Gaps | New objects go through the gaps between marks, and the list of free numbers goes. The dead look alive until their slot is taken, so loops over all objects ask the marks | run the suites with `BODE_GC=always,2000`, and with dead slots overwritten |
-| 4. Strings | The same for `vm.strs`, whose sweep visits each string, too | as 3 |
-
-Steps 2 and 3 only pay since most small objects own nothing any more.
+- **Marking** is what is left of a pause: 0.7 ms for a small server, 1.3 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
+- **Strings** take a slot, a block of memory and a visit when they are swept. Texts put together with `+` are copied, too.
+- **A second size of slot**, for objects of 4 to 12 values, if compilers are to gain more: a third of theirs have a second block.

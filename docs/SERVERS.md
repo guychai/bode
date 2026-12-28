@@ -129,7 +129,7 @@ That made all of them slower than in the tables above, so compare within a row. 
   way to call Blood on top of the machine's stack would save about a third of each.
 - **Streams**: five to eight times Node's time for a small piece. There is no single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
 - **`await`** itself runs in the interpreter: machine code neither waits nor goes on in the middle of a function.
-- **The 99th percentile** is the collector: a small server is marked in 3.5 ms, but freeing the 200,000 objects that died since the last time takes some 12 ms more. Freeing them in slices, between
-  requests, would bring the pause close to Node's.
-- **From the layout of objects** these would help: the kind of value of a property known by shape; freeing in slices; `length` and `name` of native functions made only when asked for;
+- **The 99th percentile** was the collector, which marked for 3.5 ms and then freed 200,000 objects at once. It frees them in slices now ([ALLOCATION.md](ALLOCATION.md)): the longest stop of a small server is
+  about 0.7 ms, of Express 1.3 ms. The figures of the table above are from before that.
+- **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.
