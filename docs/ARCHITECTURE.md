@@ -1293,6 +1293,14 @@ instruction: it writes the values it has in registers to their places (their *ho
 - `JX_SIDE`: something is not as when this was compiled (`JR_*` says what). The interpreter goes on. When that has happened several times,
   the code from there on is compiled for the state the frame is in, and the exit is linked to it.
 - `JX_PAUSE`: see below.
+- `JX_WAY`: a branch or a fallback that nobody has taken yet (next paragraph).
+
+**Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
+to `lazy_way` in the shared code, and a note in `vm.jit.stubs` and `saves` of what it has to write home. The first time it is taken, `jit_write_exit` writes its code and
+turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
+`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Not so in code that became a part of another function. A
+return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
+(see "Memory"); without them everything is made at once, as before.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
@@ -1385,7 +1393,9 @@ survive `jit_outdate`; the interpreter goes on then.
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 
-**Memory** for code is one reserved region of 64 MB. A page is writable or executable, never both. When it is full all code is dropped and `vm.jit.turn`
+**Memory** for code is one reserved region of 64 MB. Where processor and system have memory keys, the region has one (`jit_take_key`): its pages are mapped as writable and
+executable, but the key forbids every thread to write there, except between two instructions of `writer`. Without keys a page is writable or executable, never both, which costs two
+system calls for each piece of code. When it is full all code is dropped and `vm.jit.turn`
 goes up, which tells everybody with an address in hand.
 
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
