@@ -211,8 +211,10 @@ if (o.out) fs.writeFileSync(o.out, JSON.stringify(results));
 
 const by = (s) => results.filter((r) => r.status === s);
 if (o.failures || o.verbose) for (const r of by('fail')) console.log(`${r.file}: ${r.why}${r.output ? `\n${r.output}` : ''}`);
-const pass = by('pass'), fail = by('fail');
-console.log(`${pass.length} / ${pass.length + fail.length} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
+// tests whose result says nothing about bode, with the reason: they are not counted as passed, whatever they do
+const leftOut = new Map(fs.readFileSync(path.join(OUT_DIR, 'left-out.txt'), 'utf8').split('\n').filter((l) => l && l[0] !== '#').map((l) => [l.slice(0, l.indexOf(': ')), l.slice(l.indexOf(': ') + 2)]));
+const pass = by('pass').filter((r) => !leftOut.has(r.file)), fail = by('fail'), count = by('pass').length + fail.length;
+console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped themselves, ${by('na').length} not applicable)`);
 
 const passingFile = path.join(OUT_DIR, 'passing.txt');
 if (o.compare && fs.existsSync(passingFile)) {
@@ -241,11 +243,15 @@ if (o.save) {
 
 Suites: ${SUITES.join(', ')} of Node v26.15.1. Written by \`tools/nodetest.mjs --save\`.
 
-**${pass.length} / ${pass.length + fail.length} passed.** ${by('selfskip').length} tests skipped themselves (mostly for lack of OpenSSL or Intl) and ${by('na').length} test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**${pass.length} / ${count} passed.** ${by('selfskip').length} tests skipped themselves (mostly for lack of OpenSSL or Intl) and ${by('na').length} test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
 ${rows.join('\n')}
+
+Tests that say nothing about bode, whether they pass or fail (\`left-out.txt\`), and are not counted as passed:
+
+${[...leftOut].map(([file, why]) => `- \`${file}\`: ${why}`).join('\n')}
 `);
 }
 process.exit();
