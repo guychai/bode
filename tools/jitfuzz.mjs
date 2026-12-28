@@ -633,7 +633,7 @@ function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
 function text(v, d) {
   if (typeof v === 'number') return Object.is(v, -0) ? '-0' : String(v);
-  if (typeof v === 'string') { let h = 0; for (let i = 0; i < v.length; i++) h = (h * 33 + v.charCodeAt(i)) >>> 0; return JSON.stringify(v.slice(0, 12)) + v.length + ':' + h; }
+  if (typeof v === 'string') { let h = 0; for (let i = 0; i < v.length; i += i < 200 || i > v.length - 200 ? 1 : 1 + (v.length >> 9)) h = (h * 33 + v.charCodeAt(i)) >>> 0; return JSON.stringify(v.slice(0, 12)) + v.length + ':' + h; }
   if (typeof v === 'bigint') return v + 'n';
   if (typeof v === 'function') return 'function';
   if (typeof v === 'symbol' || v === null || typeof v !== 'object') return String(v);

@@ -8,7 +8,11 @@
 ///   string for a million steps instead of a chain of a million links. `grow` says when a buffer is begun.
 /// - What was put together once is appended to as well, even in a loop that reads the string in each round.
 ///
-/// A link is always newer than its halves, and nothing turns into a link later. So the collector finds all that links refer to in one pass over
+/// Long parts of a string (`Vm.part`) are not copied either: they say where in the whole they begin. The whole always has its units together, in a string or
+/// buffer that stays as it is, so a part is read like any other string. When only parts refer to a text, the collector decides: a small part gets a copy of
+/// its own, a large one keeps the text.
+///
+/// A link is always newer than its halves, and nothing turns into a link later. So the collector finds all that links and parts refer to in one pass over
 /// `vm.str_links`, from the newest to the oldest (`mark_links`), however long a chain is.
 namespace bode
 
@@ -29,6 +33,12 @@ pub const MAX_STRING: u64 = 536870888
 pub const OWN: [u32; 2] = [NONE, 0]
 /// `JsStr.at[1]` of such a string that was a link before.
 pub const WAS_LINKED: u32 = 1
+/// In `JsStr.at[1]`: this is a part of string `at[0]`, and the other bits are where it begins.
+pub const PART_OF: u32 = 0x80000000
+/// Shorter parts are copied.
+pub const PART_FROM: u64 = 512
+/// A part keeps a text that nobody else needs if it is at least one so-many-th of it.
+const PART_SHARE: u32 = 4
 
 @repr(C)
 pub struct StrBuf {
@@ -152,9 +162,19 @@ pub fn Vm.chars(vm: Vm, s: u32) -> [u16] needs { Units } {
 
 @inline(never)
 priv fn Vm.chars_elsewhere(vm: Vm, i: u64) -> [u16] needs { Units } {
-    if vm.strs[i].at[1] != 0 { vm.make_flat(i) }
+    let next = vm.strs[i].at[1]
+    if next & PART_OF != 0 {
+        let from = part_start(next)
+        let to = from + vm.strs[i].len.to_u64()
+        return vm.flat_chars(vm.strs[i].at[0].to_u64())[from..to]
+    }
+    if next != 0 { vm.make_flat(i) }
     vm.flat_chars(i)
 }
+
+/// Where a part begins that has this in `at[1]`.
+@inline(never)
+priv fn part_start(next: u32) -> u64 { (next & ~PART_OF).to_u64() }
 
 /// (A function of its own, so that nothing is remembered from before `make_flat`.)
 @inline(never)
@@ -165,7 +185,7 @@ priv fn Vm.flat_chars(vm: Vm, i: u64) -> [u16] {
 
 /// Whether nobody has put the units of string `s` together yet.
 @inline
-pub fn Vm.is_link(vm: Vm, s: u32) -> bool { vm.strs[s.to_u64()].at[0] != NONE && vm.strs[s.to_u64()].at[1] != 0 }
+pub fn Vm.is_link(vm: Vm, s: u32) -> bool { vm.strs[s.to_u64()].at[0] != NONE && vm.strs[s.to_u64()].at[1] != 0 && vm.strs[s.to_u64()].at[1] & PART_OF == 0 }
 
 /// Whether string `s` ends where its buffer does.
 @inline
@@ -231,7 +251,7 @@ priv fn Vm.write_units(vm: Vm, s: u32, to: u64, skip: u64) needs { Units } {
         }
     }
     let n = vm.str_len(s)
-    if skip != n { let _ = Native.copy_units_in(to, vm.flat_chars(s.to_u64()), n * 2) }
+    if skip != n { let _ = Native.copy_units_in(to, vm.chars(s), n * 2) }
 }
 
 /// What was put together since the last call counts as allocated.
@@ -252,7 +272,7 @@ pub fn Vm.append_str(vm: Vm, mut out: Vec<u16>, s: u32) needs { Units } {
     let u = vm.chars(s)
     let at = vm.strs[s.to_u64()].at[0]
     if at == NONE { out.append_copy(vm.strs[s.to_u64()].own) }
-    else if vm.str_bufs[at.to_u64()].units.len() == u.len() { out.append_copy(vm.str_bufs[at.to_u64()].units) }
+    else if vm.ends_buffer(s) { out.append_copy(vm.str_bufs[at.to_u64()].units) }
     else { append_units(mut out, u) }
 }
 
@@ -271,7 +291,14 @@ pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Value needs { Io } fails { Throw
         return vm.new_str(move u)
     }
     if lb < LINK_SHORT || (lb <= APPEND_MOST && !vm.is_link(b) && vm.ends_buffer(a)) { return vm.grow(a, b) }
-    // what is put together over and over needs room to grow
+    // what grows, or is put together over and over, needs room for that
+    if vm.ends_buffer(a) {
+        let buf = vm.strs[a.to_u64()].at[0].to_u64()
+        if vm.str_bufs[buf].units.cap() < la + lb {
+            vm.allocs += la / 256
+            vm.str_bufs[buf].units.reserve(std.num.max(lb, la / 2))
+        }
+    }
     if vm.strs[a.to_u64()].at == [NONE, WAS_LINKED] { let _ = vm.to_buffer(a, la + lb) }
     vm.link(a, b)
 }
@@ -283,6 +310,12 @@ priv fn Vm.grow(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
     if !vm.is_link(a) {
         if vm.strs[i].at[0] == NONE && (vm.strs[i].len.to_u64() <= BUFFER_AT_ONCE || vm.strs[i].at[1] == WAS_LINKED) {
             let buf = vm.to_buffer(a, 0)
+            return vm.append(buf, b)
+        }
+        if vm.strs[i].at[1] & PART_OF != 0 && vm.strs[i].len.to_u64() <= BUFFER_AT_ONCE {
+            let u: Vec<u16> = Vec.with_capacity(vm.str_len(a) + vm.str_len(b))
+            vm.append_str(mut u, a)
+            let buf = vm.new_str_buf(move u)
             return vm.append(buf, b)
         }
         return vm.link(a, b)
@@ -347,19 +380,46 @@ priv fn Vm.link(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
     made
 }
 
-/// Marks what the marked links refer to, and forgets those that are dead or put together. Once after marking.
-pub fn Vm.mark_links(mut vm: Vm) {
+/// The units of string `s` from `from` to before `to`.
+pub fn Vm.part(mut vm: Vm, s: u32, from: u64, to: u64) -> Value needs { Units } {
+    let n = to - from
+    if n == vm.str_len(s) { return .Str(s) }
+    if n < PART_FROM || (vm.jit.on && vm.jit.flat == 0) { return vm.new_str(vm.chars(s)[from..to].to_vec()) }
+    vm.count_flat()
+    // (puts a link together)
+    let _ = vm.chars(s)
+    let (whole, start) = (s, from.to_u32())
+    let i = s.to_u64()
+    if vm.strs[i].at[0] != NONE && vm.strs[i].at[1] & PART_OF != 0 { whole = vm.strs[i].at[0]; start += part_start(vm.strs[i].at[1]).to_u32() }
+    let made = vm.add_str(JsStr { own: [], len: n.to_u32(), at: [whole, PART_OF | start], mark: false, atom: false, free: false })
+    if made is .Str(t) { vm.str_links.push(t) }
+    made
+}
+
+/// Marks what the marked links and parts refer to, and forgets those that are dead or put together. Once after marking.
+pub fn Vm.mark_links(mut vm: Vm) needs { Units } {
     let kept: u64 = 0
+    let small: Vec<u32> = []
     let n = vm.str_links.len()
     for k in 0..n {
         let s = vm.str_links[n - 1 - k]
-        if !vm.strs[s.to_u64()].mark || !vm.is_link(s) { continue }
-        for h in vm.strs[s.to_u64()].at { vm.strs[h.to_u64()].mark = true }
+        let at = vm.strs[s.to_u64()].at
+        if !vm.strs[s.to_u64()].mark || at[0] == NONE || at[1] == 0 { continue }
+        if at[1] & PART_OF == 0 { vm.strs[at[1].to_u64()].mark = true; vm.strs[at[0].to_u64()].mark = true }
+        else if vm.strs[s.to_u64()].len >= vm.strs[at[0].to_u64()].len / PART_SHARE { vm.strs[at[0].to_u64()].mark = true }
+        else if !vm.strs[at[0].to_u64()].mark { small.push(s) }
         kept += 1
         vm.str_links[n - kept] = s
     }
     for k in 0..kept { vm.str_links[k] = vm.str_links[n - kept + k] }
     vm.str_links.truncate(kept)
+    // (by now all is marked that will be. What gets its own units here is dropped from the list the next time)
+    for s in small {
+        if vm.strs[vm.strs[s.to_u64()].at[0].to_u64()].mark { continue }
+        let own = vm.units(s)
+        vm.strs[s.to_u64()].own = own
+        vm.strs[s.to_u64()].at = OWN
+    }
 }
 
 priv fn Vm.new_str_buf(mut vm: Vm, move units: Vec<u16>) -> u32 {
