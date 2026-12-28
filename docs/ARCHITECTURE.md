@@ -684,17 +684,25 @@ there are templates of engines, below. Processes stay the default until threads 
 - **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
   (`src/napi_shim.blood`). In the main thread both work as always.
 - **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
-- **Where processes are still better.** When this list is empty the switch and the processes can go. Measured on 2026-12-28 on four cores that had other work too: medians of
-  six rounds, processes / threads / Node 26. Threads have no template yet, which is to change the first three.
-  - Processor time of a worker: 17 / 41 / 11 ms for a text, 18 / 44 / 11 for a file, 18 / 47 / 13 for an ES module; until it is online 8 / 29 / 8 ms.
-  - Pools: 4 at once 61 / 75 / 25 ms, 8: 78 / 127 / 47, 32: 205 / 463 / 185. (One: 51 / 41 / 14, two: 55 / 50 / 18.)
-  - Memory of each, from 8 workers on: 9.4 / 14.3 / 6.6 MB, of 32: 6.2 / 13.8 / 6.2. (One: 29.7 / 19.1 / 9.6.)
-  - Memory that stays when all have ended: 38 / 94 / 147 MB after 32. (After one: 19 / 8 / 11.)
+- **Where processes are still better.** When this list is empty the switch and the processes can go.
   - Native addons and `node:ffi` in workers: threads refuse them (the tests in `tests/node/threads.txt`).
   - A crash of bode in a worker, or a full table, ends the program and not only the worker.
-  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`.
+  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`, where 40 processes do.
+  - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
-  Messages are equally fast with both: a round trip takes 37 / 39 / 24 us.
+  Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star
+  of nine or more rounds without Node in between, as six did not tell the two apart. Messages in bulk were compared like that, too, and are level.
+
+  | | Processes | Threads | Node 26 |
+  |---|---|---|---|
+  | First worker of a program, ms | 62 | 50 | 19 |
+  | Processor time of a later one: text / file / ES module, ms | 19.9 / 19.9 / 22.2 | 11.3 / 10.8 / 15.2 | 16.8 / 14.7 / 18.6 |
+  | Until it is online / until its end, for a file, ms | 9.1 / 16.3 | 6.7 / 10.2 | 12.6 / 14.1 |
+  | 8 at once until all answer, ms * | 82 | 78 | 91 |
+  | 32 at once, ms * | 225 | 208 | 293 |
+  | Memory of each of 1 / 2 / 8 / 32, MB | 30.4 / 18.2 / 9.9 / 6.5 | 19.7 / 16.8 / 7.7 / 4.6 | 10.1 / 8.2 / 6.6 / 6.2 |
+  | Memory that stays after 1 / 8 / 32, MB | 20 / 22 / 40 | 9 / 26 / 34 | 11 / 41 / 147 |
+  | Round trip of a message, us | 37.5 | 38.3 | 27 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
