@@ -154,12 +154,13 @@ Then `await`, promises and web streams came into machine code (`feat/async`). Na
 
   | | before | now | Node |
   |---|---|---|---|
-  | `hello`, 1,000 requests a second | 9.1, 12.6 | 1.5, 3.4 | 0.4, 2.8 |
-  | `hello`, 5,000 a second | 34.6, 37.6 | 22.7, 23.9 | 2.3, 4.1 |
-  | Express, 300 a second | 8.7, 15.4 | 2.4, 12.5 | 3.3, 11.0 |
-  | Express, 1,500 a second | 19.5, 22.2 | 25.9, 26.8 | 11.0, 13.0 |
+  | `hello`, 1,000 requests a second | 2.9, 8.2 | 1.0, 3.4 | 0.3, 2.7 |
+  | Express, 300 a second | 6.9, 15.7 | 3.4, 14.0 | 2.9, 10.4 |
+  | `hello`, 5,000 a second | 13.5, 17.5 | 16.9, 19.0 | 0.8, 3.2 |
+  | Express, 1,500 a second | 17.2, 17.4 | 23.0, 23.8 | 9.4, 12.0 |
 
-  The last one asks for more than a cold server can do. Its longest answers got longer, as code that has to wait is run by the interpreter; it catches up sooner. A small server that is warm takes some 3 % more time for a request.
-- **When the kind of load changes**, the longest answer is that to the first new request, for which modules are loaded: 12 ms with Express, Node 8.
+  The last two ask for more than a cold server can do. Their worst moment got worse, as code that has to wait is run by the interpreter, but it is over sooner: starting costs a third less processor
+  time (Express 105 ms instead of 157, Node 115). For servers that are warm no difference is certain; it is 5 % at most.
+- **When the kind of load changes**, the longest answer is that to the first new request, for which modules are loaded: 11 ms with Express, as before; Node 5 to 8.
 - **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.
