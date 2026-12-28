@@ -14,6 +14,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     if vm.tidy.mixed { vm.tidy.always = !vm.tidy.always }
     vm.tidy.on = vm.tidy_due()
     if vm.tidy.on { vm.tidy_begin() }
+    vm.shapes_unseen()
     vm.collect_roots(mut work)
     // mark
     vm.weak_holders.clear()
@@ -31,8 +32,9 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     }
     if vm.tidy.on { vm.tidy_names() }
     vm.clear_dead_weak()
+    if vm.jit.checked { vm.check_shapes() }
     let gone: Vec<u32> = []
-    vm.former.for_each { o, _ => { if !vm.objs[o.to_u64()].mark { gone.push(o) } } }
+    vm.former.for_each { o, _ => { if !vm.is_marked(o.to_u64()) { gone.push(o) } } }
     for o in gone { vm.former.remove(o) }
     if vm.node.napi.enter != 0 { vm.napi_clear_dead() }
     if vm.node.v8.isolate != 0 { vm.v8_clear_dead() }
@@ -43,8 +45,8 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let n = vm.objs.len()
     let (from, live, extra, watched_died, lists) = vm.jit_sweep()
     for i in from..n {
-        if vm.objs[i].mark {
-            vm.objs[i].mark = false
+        if vm.is_marked(i) {
+            vm.set_marked(i, false)
             live += 1
             extra += vm.objs[i].extra_bytes()
             lists += big_list_cost(vm.objs[i].elems.len())
@@ -63,7 +65,10 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     if tidied { vm.tidy_end() }
     // grow the threshold with the live heap so collection stays proportional
     let t = (live + lists) * 2
-    vm.pace(if vm.tidy.pace > 0 { vm.tidy.pace } else if t < 200000 { 200000 } else { t })
+    let step = if vm.tidy.pace > 0 { vm.tidy.pace } else if t < 200000 { 200000 } else { t }
+    vm.pace(step)
+    // as many objects may be made until the next one: the table does not move meanwhile, and what is not used takes no memory
+    if vm.jit.layout.packed != 0 && step > vm.free_objs.len() { vm.room_for_objs(step - vm.free_objs.len()) }
     if vm.heap_limit > 0 {
         vm.pace_to_limit(vm.heap_used_with(extra), live)
         // code and names may be what fills it
@@ -86,15 +91,15 @@ pub fn Vm.free_obj(mut vm: Vm, i: u64) needs { Io } {
         .Wasm { kind, slot } => vm.wasm_release(kind, slot),
         _ => {},
     }
-    vm.objs[i] = Obj { kind: Kind.Free, proto: .Null, props: [], elems: [], index: [], shape: NO_SHAPE, extensible: false, mark: false, watched: false, class: 0 }
+    vm.objs[i] = Obj { shape: NO_SHAPE, extensible: false, mark: false, watched: false, class: 0, proto: NONE, count: 0, vals: [.Undef, .Undef, .Undef], kind: Kind.Free, elems: [] }
     vm.free_objs.push(i.to_u32())
 }
 
 /// Collects more often as the heap nears its limit, and calls it full when not even a small step would fit.
 pub fn Vm.pace_to_limit(mut vm: Vm, used: u64, live: u64) {
     let step = if live / 16 > 5000 { live / 16 } else { 5000 }
-    if used + step * 160 > vm.heap_limit { vm.heap_full = true; return }
-    let room = (vm.heap_limit - used) / 160
+    if used + step * OBJ_BYTES > vm.heap_limit { vm.heap_full = true; return }
+    let room = (vm.heap_limit - used) / OBJ_BYTES
     if vm.pages.due > room { vm.pace(if room < step { step } else { room }) }
 }
 
@@ -143,7 +148,6 @@ pub fn Vm.heap_used(vm: Vm) -> u64 {
 }
 
 @inline
-priv fn Obj.extra_bytes(o: Obj) -> u64 { o.props.len() * 40 + (if o.kind is .Array { .. } { o.elems.len() * 16 } else { 0 }) }
 
 priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
     let units: u64 = 0
@@ -151,7 +155,7 @@ priv fn Vm.heap_used_with(vm: Vm, extra: u64) -> u64 {
     for b in vm.str_bufs { units += b.units.len() }
     let maps: u64 = 0
     for m in vm.maps.data { maps += m.bytes() }
-    (vm.objs.len() - vm.free_objs.len()) * 160 + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra + maps
+    (vm.objs.len() - vm.free_objs.len()) * OBJ_BYTES + (vm.strs.len() - vm.free_strs.len()) * 48 + units * 2 + extra + maps
         + vm.tidy.code_live + vm.tidy.code_new
 }
 
@@ -173,7 +177,7 @@ pub fn Vm.count_growth(mut vm: Vm, oi: u64) {
 @inline
 pub fn Vm.mark_value(mut vm: Vm, v: Value, mut work: Vec<Value>) {
     match v {
-        .Obj(o) => { if !vm.objs[o.to_u64()].mark { work.push(v) } },
+        .Obj(o) => { if !vm.is_marked(o.to_u64()) { work.push(v) } },
         .Str(s) => { vm.strs[s.to_u64()].mark = true },
         .BigInt(b) => vm.bigint_mark(b),
         .Sym(s) => { vm.syms[s.to_u64()].mark = true },
@@ -192,15 +196,11 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
             .Sym(s) => { vm.syms[s.to_u64()].mark = true },
             .Obj(o) => {
                 let oi = o.to_u64()
-                if vm.objs[oi].mark { continue }
-                vm.objs[oi].mark = true
-                vm.mark_value(vm.objs[oi].proto, mut work)
-                for i in 0..vm.objs[oi].props.len() {
-                    let p = vm.objs[oi].props[i]
-                    vm.mark_value(p.value, mut work)
-                    if p.setter != NONE { work.push(.Obj(p.setter)) }
-                    if p.key is .Atom(a) { vm.strs[a.to_u64()].mark = true } else if p.key is .Sym(s) { vm.syms[s.to_u64()].mark = true }
-                }
+                if vm.is_marked(oi) { continue }
+                vm.set_marked(oi, true)
+                vm.mark_value(vm.proto_at(oi), mut work)
+                vm.mark_shape(vm.objs[oi].shape)
+                for i in 0..std.num.min(vm.prop_count(oi), NEAR) { vm.mark_value(vm.objs[oi].vals[i], mut work) }
                 for i in 0..vm.objs[oi].elems.len() { vm.mark_value(vm.objs[oi].elems[i], mut work) }
                 match vm.objs[oi].kind {
                     .Ordinary | .Array { .. } => {},
@@ -220,12 +220,16 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
 
 pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
     match vm.objs[o.to_u64()].kind {
-        .Closure { env, this_val, new_target, home, fields, .. } => {
+        .Closure { env, home, extra, this_tag, this_bits, .. } => {
             if env != NONE { work.push(.Obj(env)) }
-            work.push(this_val)
-            for id in [new_target, home, fields] { if id != NONE { work.push(.Obj(id)) } }
+            work.push(value_of(this_tag, this_bits))
+            for id in [home, extra] { if id != NONE { work.push(.Obj(id)) } }
         },
-        .Native { data, .. } => work.push(data),
+        .Native { data, id, .. } => {
+            work.push(data)
+            // a function of a WebAssembly instance keeps that
+            if id == N_NODE + 300 && data is .Num(n) { let h = vm.wasm_owner(n.to_u32()); if h != NONE { work.push(.Obj(h)) } }
+        },
         .Bound { target, this_val } => {
             work.push(.Obj(target))
             work.push(this_val)
@@ -246,7 +250,7 @@ pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
         },
         .BuiltinIter { target, .. } => work.push(target),
         .Promise { result, .. } => work.push(result),
-        .Proxy { target, handler, .. } => { work.push(target); work.push(handler) },
+        .Proxy { target, handler, .. } => { for id in [target, handler] { if id != NONE { work.push(.Obj(id)) } } },
         .Generator { slot, .. } => {
             let s = vm.gens.data[slot.to_u64()]
             work.push(s.frame.func)

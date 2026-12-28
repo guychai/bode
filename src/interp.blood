@@ -141,7 +141,7 @@ priv fn Vm.invoke_through(mut vm: Vm, first: u32, base: u64, argc: u64, construc
 
 /// Pushes a frame for closure `fo` whose callee sits at stack[base].
 pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool, new_target: Value, entry: bool) needs { Io } fails { Throw } {
-    let Kind.Closure { proto, realm, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, derived, .. } = vm.objs[fo.to_u64()].kind else {
+    let Kind.Closure { proto, realm, env, extra, this_tag, this_bits, is_class_ctor, derived, .. } = vm.objs[fo.to_u64()].kind else {
         fail vm.throw_type("not a function")
     }
     vm.enter_realm(realm)
@@ -157,8 +157,8 @@ pub fn Vm.push_frame(mut vm: Vm, fo: u32, base: u64, argc: u64, construct: bool,
     let this_val = Value.Undef
     let nt = new_target
     if kind == FK_ARROW {
-        this_val = cap_this
-        nt = obj_or_undef(cap_nt)
+        this_val = value_of(this_tag, this_bits)
+        nt = obj_or_undef(extra)
     } else if construct {
         if derived {
             this_val = .Empty
@@ -205,15 +205,15 @@ priv fn Vm.enter_closure(mut vm: Vm, argc: u32) -> bool {
     let locals = vm.stack.len()
     let base = locals - argc.to_u64() - 2
     let .Obj(fo) = vm.stack[base] else { return false }
-    let Kind.Closure { proto, realm, env, this_val: cap_this, new_target: cap_nt, is_class_ctor, .. } = vm.objs[fo.to_u64()].kind else { return false }
+    let Kind.Closure { proto, realm, env, extra, this_tag, this_bits, is_class_ctor, .. } = vm.objs[fo.to_u64()].kind else { return false }
     let pi = proto.to_u64()
     let code = vm.protos[pi].code_at
     if code == NOT_COMPILED || realm != vm.realm || is_class_ctor || (vm.protos[pi].is_async && vm.starts_apart()) || vm.allocs >= vm.gc_threshold || vm.frames.len() >= vm.max_frames { return false }
     let this_val = vm.stack[base + 1]
     let new_target = Value.Undef
     if vm.protos[pi].kind == FK_ARROW {
-        this_val = cap_this
-        new_target = obj_or_undef(cap_nt)
+        this_val = value_of(this_tag, this_bits)
+        new_target = obj_or_undef(extra)
     } else if !vm.protos[pi].strict && !(this_val is .Obj(_)) {
         if !this_val.is_nullish() { return false }
         this_val = .Obj(vm.global)
@@ -341,7 +341,7 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool needs { Io } {
 @inline
 priv fn Vm.count_fields(mut vm: Vm, pi: u64, r: Value) {
     let .Obj(o) = r else { return }
-    let n = vm.objs[o.to_u64()].props.len().to_u32()
+    let n = vm.prop_count(o.to_u64()).to_u32()
     if n > vm.protos[pi].fields { vm.protos[pi].fields = n }
 }
 
@@ -415,13 +415,23 @@ pub fn Vm.env_at(vm: Vm, hops: u32) -> u32 {
 }
 
 @inline
-pub fn Vm.env_get(vm: Vm, e: u32, slot: u32) -> Value { vm.objs[e.to_u64()].elems[slot.to_u64()] }
+pub fn Vm.env_get(vm: Vm, e: u32, slot: u32) -> Value {
+    let (i, k) = (e.to_u64(), slot.to_u64())
+    if k < NEAR { vm.objs[i].vals[k] } else { vm.objs[i].elems[k - NEAR] }
+}
 
 @inline
-pub fn Vm.env_set(mut vm: Vm, e: u32, slot: u32, v: Value) { vm.objs[e.to_u64()].elems[slot.to_u64()] = v }
+pub fn Vm.env_set(mut vm: Vm, e: u32, slot: u32, v: Value) {
+    let (i, k) = (e.to_u64(), slot.to_u64())
+    if k < NEAR { vm.objs[i].vals[k] = v } else { vm.objs[i].elems[k - NEAR] = v }
+}
 
+/// A scope with `size` variables. They are kept as values of properties are, but have no names.
 pub fn Vm.new_env(mut vm: Vm, size: u32, parent: u32) -> u32 {
-    vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, Vec.filled(size.to_u64(), Value.Undef))
+    let n = size.to_u64()
+    let e = vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, if n > NEAR { Vec.filled(n - NEAR, Value.Undef) } else { [] })
+    vm.objs[e.to_u64()].count = size
+    e
 }
 
 /// Creates a function object for proto `p` capturing the current frame.
@@ -436,7 +446,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     let fp = vm.closure_proto_for(p)
     let env = vm.frames[fi].env
     vm.keep_env(env)
-    let o = vm.alloc(Kind.Closure { proto: p, realm: vm.realm, env, this_val, new_target: nt, home, fields: NONE, is_class_ctor: false, derived: false }, fp, CLASS_FUNCTION)
+    let o = vm.alloc(closure(p, vm.realm, env, this_val, nt, home), fp, CLASS_FUNCTION)
     vm.protos[pi].made = o
     let len = vm.protos[pi].length
     vm.push_prop(o, Prop { key: .Atom(A_LENGTH), value: .Num(len.to_f64()), setter: NONE, flags: F_CONFIGURABLE })
@@ -465,7 +475,7 @@ priv fn Vm.make_arguments(mut vm: Vm) -> Value {
     let argc = vm.frames[fi].argc.to_u64()
     let op = vm.proto_of(I_OBJECT_PROTO)
     let o = vm.alloc(Kind.Arguments, op, CLASS_ARGUMENTS)
-    vm.objs[o.to_u64()].props = Vec.with_capacity(argc + 3)
+    vm.room_for_props(o.to_u64(), argc + 3)
     for i in 0..argc {
         vm.push_prop(o, Prop { key: .Idx(i.to_u32()), value: vm.stack[base + i], setter: NONE, flags: F_DEFAULT })
     }
@@ -490,7 +500,7 @@ priv fn Vm.make_mapped_arguments(mut vm: Vm, id: u32) -> Value {
     let argc = vm.frames[fi].argc.to_u64()
     let map: Vec<u32> = []
     for s in vm.lang.arg_maps[id.to_u64()] { if map.len() < argc { map.push(s) } }
-    vm.objs[o.to_u64()].kind = Kind.MappedArgs { env: vm.frames[fi].env, map }
+    vm.store_kind(o.to_u64(), move Kind.MappedArgs { env: vm.frames[fi].env, map })
     a
 }
 
@@ -814,8 +824,8 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 let c = vm.ics[ic.to_u64()]
                 if vm.stack[n] is .Obj(o) {
                     if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR {
-                        if c.holder == NONE { vm.stack[n] = vm.objs[o.to_u64()].props[c.idx.to_u64()].value; continue }
-                        if c.epoch == vm.epoch { vm.stack[n] = vm.objs[c.holder.to_u64()].props[c.idx.to_u64()].value; continue }
+                        if c.holder == NONE { vm.stack[n] = vm.prop_value(o.to_u64(), c.idx.to_u64()); continue }
+                        if c.epoch == vm.epoch { vm.stack[n] = vm.prop_value(c.holder.to_u64(), c.idx.to_u64()); continue }
                     }
                 }
             },
@@ -827,7 +837,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                         .TypedArray { .. } => {
                             let c = vm.ics[ic.to_u64()]
                             if vm.objs[o.to_u64()].shape == c.shape && c.epoch == vm.epoch && c.idx != IC_ABSENT && c.idx & IC_ACCESSOR != 0 && c.holder != NONE {
-                                let getter = vm.objs[c.holder.to_u64()].props[(c.idx & ~IC_ACCESSOR).to_u64()].value
+                                let getter = vm.prop_getter(c.holder.to_u64(), (c.idx & ~IC_ACCESSOR).to_u64())
                                 if vm.builtin_id(getter) == N_TYPED_LENGTH { vm.stack[n] = .Num(vm.ta_view(o).len.to_f64()); continue }
                             }
                         },
@@ -844,7 +854,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
                         let h = if c.holder == NONE { o } else { c.holder }
                         vm.stack.push(vm.stack[n])
-                        vm.stack[n] = vm.objs[h.to_u64()].props[c.idx.to_u64()].value
+                        vm.stack[n] = vm.prop_value(h.to_u64(), c.idx.to_u64())
                         ip += 1
                         continue
                     }
@@ -855,7 +865,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if vm.stack[vm.stack.len() - 1] is .Obj(o) {
                     if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
                         let h = if c.holder == NONE { o } else { c.holder }
-                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        vm.stack.push(vm.prop_value(h.to_u64(), c.idx.to_u64()))
                         continue
                     }
                 }
@@ -870,7 +880,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if vm.stack[n - 2] is .Obj(o) {
                     let oi = o.to_u64()
                     if vm.objs[oi].shape == c.shape && c.holder == NONE {
-                        vm.objs[oi].props[c.idx.to_u64()].value = vm.stack[n - 1]
+                        vm.set_prop_value(oi, c.idx.to_u64(), vm.stack[n - 1])
                         if vm.code[ip] is .Pop { vm.drop_top(2); ip += 1; continue }
                         vm.stack[n - 2] = vm.stack[n - 1]
                         vm.drop_top(1)
@@ -890,8 +900,8 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                         if !(vm.global_lex[c.idx.to_u64()] is .Empty) { vm.stack.push(vm.global_lex[c.idx.to_u64()]); continue }
                     } else {
                         let g = vm.global.to_u64()
-                        if c.idx.to_u64() < vm.objs[g].props.len() {
-                            let p = vm.objs[g].props[c.idx.to_u64()]
+                        if c.idx.to_u64() < vm.prop_count(g) {
+                            let p = vm.prop_at(g, c.idx.to_u64())
                             if p.key is .Atom(k) { if k == atom && p.flags & F_ACCESSOR == 0 { vm.stack.push(p.value); continue } }
                         }
                     }
@@ -945,7 +955,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     let c = vm.ics[ic.to_u64()]
                     if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
                         let h = if c.holder == NONE { o } else { c.holder }
-                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        vm.stack.push(vm.prop_value(h.to_u64(), c.idx.to_u64()))
                         ip += 1
                         continue
                     }
@@ -958,7 +968,7 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                     let c = vm.ics[ic.to_u64()]
                     if vm.objs[o.to_u64()].shape == c.shape && c.idx < IC_ACCESSOR && (c.holder == NONE || c.epoch == vm.epoch) {
                         let h = if c.holder == NONE { o } else { c.holder }
-                        vm.stack.push(vm.objs[h.to_u64()].props[c.idx.to_u64()].value)
+                        vm.stack.push(vm.prop_value(h.to_u64(), c.idx.to_u64()))
                         ip += 1
                         continue
                     }
@@ -1191,8 +1201,8 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             // nobody else has it
             if vm.objs[e.to_u64()].extensible { return false }
             let Kind.Env { parent } = vm.objs[e.to_u64()].kind else { return false }
-            let slots = vm.objs[e.to_u64()].elems.clone()
-            let ne = vm.alloc_with(Kind.Env { parent }, .Null, CLASS_OBJECT, move slots)
+            let ne = vm.new_env(0, parent)
+            vm.copy_values(ne.to_u64(), e.to_u64())
             vm.frames[fi].env = ne
         },
         .GetGlobalSeen(a) => {
@@ -2114,13 +2124,13 @@ priv fn Vm.set_elem_fast(mut vm: Vm, o: u32, x: f64, v: Value) -> bool {
     let n = vm.objs[oi].elems.len()
     if i < n {
         if vm.objs[oi].elems[i] is .Empty { return false }
-        vm.objs[oi].elems[i] = v
+        vm.store_elem(oi, i, v)
         return true
     }
-    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.objs[oi].props.len() > 0 || !vm.adds_elems(o) { return false }
+    if i != n || len.to_u64() != n || !len_writable || !vm.objs[oi].extensible || vm.prop_count(oi) > 0 || !vm.adds_elems(o) { return false }
     vm.count_growth(oi)
-    vm.objs[oi].elems.push(v)
-    vm.objs[oi].kind = Kind.Array { len: len + 1, len_writable }
+    vm.push_elem(oi, v)
+    vm.store_kind(oi, move Kind.Array { len: len + 1, len_writable })
     true
 }
 
@@ -2140,7 +2150,7 @@ priv fn Vm.get_named_fast(vm: Vm, o: u32, key: Value) -> Value {
     }
     let pi = vm.find_prop(o, k)
     if pi == NONE { return .Empty }
-    let p = vm.objs[o.to_u64()].props[pi.to_u64()]
+    let p = vm.prop_at(o.to_u64(), pi.to_u64())
     if p.flags & F_ACCESSOR != 0 { .Empty } else { p.value }
 }
 
@@ -2156,7 +2166,7 @@ priv fn Vm.op_get_prop(mut vm: Vm, ic: u32, a: u32) needs { Io } fails { Throw }
         if v is .Empty {
             let c = vm.ics[ic.to_u64()]
             let h = if c.holder == NONE { o.obj_id() } else { c.holder }
-            let getter = vm.objs[h.to_u64()].props[(c.idx & ~IC_ACCESSOR).to_u64()].value
+            let getter = vm.prop_getter(h.to_u64(), (c.idx & ~IC_ACCESSOR).to_u64())
             if getter is .Obj(_) {
                 if vm.view_property(getter, o) is .Some(x) { vm.stack[n] = x; return }
                 vm.stack[n] = getter
@@ -2202,7 +2212,7 @@ priv fn Vm.ic_value(vm: Vm, ic: u32, o: Value) -> Value {
     if c.idx == IC_ABSENT { return .Undef }
     if c.idx & IC_ACCESSOR != 0 { return .Empty }
     let h = if c.holder == NONE { o.obj_id() } else { c.holder }
-    vm.objs[h.to_u64()].props[c.idx.to_u64()].value
+    vm.prop_value(h.to_u64(), c.idx.to_u64())
 }
 
 /// Adds property `a` to `target` if cache `ic` knows its shape.
@@ -2212,9 +2222,8 @@ priv fn Vm.add_cached(mut vm: Vm, ic: u32, target: Value, a: u32, v: Value) -> b
     let oi = o.to_u64()
     let c = vm.ics[ic.to_u64()]
     if vm.objs[oi].shape != c.shape || c.holder == NONE || c.epoch != vm.epoch || !vm.objs[oi].extensible { return false }
-    let p = Prop { key: .Atom(a), value: v, setter: NONE, flags: F_DEFAULT }
-    if vm.objs[oi].props.len() >= PROPS_PLAIN || vm.objs[oi].watched { vm.push_prop(o, p); return true }
-    vm.objs[oi].props.push(p)
+    if vm.objs[oi].watched { vm.push_prop(o, Prop { key: .Atom(a), value: v, setter: NONE, flags: F_DEFAULT }); return true }
+    vm.append_value(oi, v)
     vm.objs[oi].shape = c.holder
     true
 }
@@ -2224,7 +2233,7 @@ priv fn Vm.define_cached(mut vm: Vm, ic: u32, o: u32, a: u32, v: Value) needs { 
     let k = vm.key_of_atom(a)
     let before = vm.shape_of(o)
     let _ = vm.create_data_prop(o, k, v)?
-    let n = vm.objs[o.to_u64()].props.len()
+    let n = vm.prop_count(o.to_u64())
     let after = vm.objs[o.to_u64()].shape
     if before > DICT_SHAPE && after > DICT_SHAPE && k is .Atom(_) && after == vm.next_shape(before, k, F_DEFAULT) {
         vm.ics[ic.to_u64()] = Ic { shape: before, holder: after, idx: (n - 1).to_u32(), epoch: vm.epoch }
@@ -2237,7 +2246,7 @@ pub fn Vm.get_prop_atom(mut vm: Vm, o: Value, a: u32) -> Value needs { Io } fail
         if vm.objs[oo.to_u64()].kind is .Ordinary {
             let pi = vm.find_prop(oo, .Atom(a))
             if pi != NONE {
-                let p = vm.objs[oo.to_u64()].props[pi.to_u64()]
+                let p = vm.prop_at(oo.to_u64(), pi.to_u64())
                 if p.flags & F_ACCESSOR == 0 { return p.value }
             }
         }
@@ -2306,32 +2315,32 @@ priv fn Vm.delete_value(mut vm: Vm, o: Value, k: PropKey, strict: bool) -> bool 
 /// or NONE for all of them.
 pub fn Vm.assign_plain_props(mut vm: Vm, target: u32, src: u32) -> u32 {
     let (ti, si) = (target.to_u64(), src.to_u64())
-    if !(vm.objs[si].kind is .Ordinary) || vm.objs[si].elems.len() > 0 || target == src { return 0 }
-    if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible || vm.objs[ti].elems.len() > 0 { return 0 }
-    for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return 0 } }
+    if !(vm.objs[si].kind is .Ordinary) || target == src { return 0 }
+    if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible { return 0 }
+    for k_ in 0..vm.prop_count(si) { let p = vm.prop_at(si, k_); if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return 0 } }
     // what is new to the target must not be found above it
-    let above = vm.objs[ti].proto
+    let above = vm.proto_at(ti)
     let root = vm.intr[I_OBJECT_PROTO]
     if !(above is .Null) && above.obj_id() != root { return 0 }
     let clear = true
-    for i in 0..vm.objs[si].props.len() {
-        let p = vm.objs[si].props[i]
+    for i in 0..vm.prop_count(si) {
+        let p = vm.prop_at(si, i)
         if p.flags & F_ENUMERABLE == 0 { continue }
         if above is .Null { break }
         if vm.find_prop(root, p.key) != NONE { clear = false; break }
     }
-    if clear && vm.objs[ti].props.len() == 0 && vm.copy_plain_props(target, src, []) { return NONE }
-    for i in 0..vm.objs[si].props.len() {
-        let p = vm.objs[si].props[i]
+    if clear && vm.prop_count(ti) == 0 && vm.copy_plain_props(target, src, []) { return NONE }
+    for i in 0..vm.prop_count(si) {
+        let p = vm.prop_at(si, i)
         if p.flags & F_ENUMERABLE == 0 { continue }
         let at = vm.find_prop(target, p.key)
         if at == NONE {
             if !clear { return i.to_u32() }
             vm.push_prop(target, Prop { key: p.key, value: p.value, setter: NONE, flags: F_DEFAULT })
         } else {
-            let f = vm.objs[ti].props[at.to_u64()].flags
+            let f = vm.prop_flags(ti, at.to_u64())
             if f & F_ACCESSOR != 0 || f & F_WRITABLE == 0 { return i.to_u32() }
-            vm.objs[ti].props[at.to_u64()].value = p.value
+            vm.set_prop_value(ti, at.to_u64(), p.value)
         }
     }
     NONE
@@ -2340,28 +2349,30 @@ pub fn Vm.assign_plain_props(mut vm: Vm, target: u32, src: u32) -> u32 {
 /// Copies the properties of an object that has only plain ones, except for the keys in `skip`. False, with nothing done, for others.
 priv fn Vm.copy_plain_props(mut vm: Vm, target: u32, src: u32, skip: Vec<PropKey>) -> bool {
     let (ti, si) = (target.to_u64(), src.to_u64())
-    if !(vm.objs[si].kind is .Ordinary) || vm.objs[si].elems.len() > 0 || target == src { return false }
+    if !(vm.objs[si].kind is .Ordinary) || target == src { return false }
     if !(vm.objs[ti].kind is .Ordinary) || !vm.objs[ti].extensible { return false }
     let usual = true
-    for p in vm.objs[si].props { if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return false }; if p.flags != F_DEFAULT { usual = false } }
-    let is_new = vm.objs[ti].props.len() == 0
-    if is_new && usual && skip.len() == 0 && vm.objs[si].props.len() <= PROPS_PLAIN {
-        let same = vm.objs[ti].proto.obj_id() == vm.objs[si].proto.obj_id() && vm.objs[si].shape > DICT_SHAPE && vm.objs[ti].shape > DICT_SHAPE
+    for k_ in 0..vm.prop_count(si) { let p = vm.prop_at(si, k_); if !(p.key is .Atom(_)) || p.flags & F_ACCESSOR != 0 { return false }; if p.flags != F_DEFAULT { usual = false } }
+    let is_new = vm.prop_count(ti) == 0
+    if is_new && usual && skip.len() == 0 && vm.prop_count(si) <= PROPS_PLAIN {
+        let same = vm.proto_at(ti).obj_id() == vm.proto_at(si).obj_id() && vm.is_shared(vm.objs[si].shape) && (vm.objs[ti].shape == NO_SHAPE || vm.is_shared(vm.objs[ti].shape))
         let shape = vm.objs[si].shape
-        vm.objs[ti].props = vm.objs[si].props.clone()
-        vm.reshaped(target)
-        if same { vm.objs[ti].shape = shape }
+        if same { vm.copy_values(ti, si); vm.objs[ti].shape = shape } else {
+            vm.room_for_props(ti, vm.prop_count(si))
+            for i in 0..vm.prop_count(si) { vm.push_prop(target, vm.prop_at(si, i)) }
+        }
+        vm.was_changed(target)
         return true
     }
-    if !is_new { for p in vm.objs[ti].props { if p.flags != F_DEFAULT { return false } } }
-    let room = vm.objs[ti].props.len() + vm.objs[si].props.len()
-    vm.objs[ti].props.reserve(if room > skip.len() { room - skip.len() } else { 0 })
-    for i in 0..vm.objs[si].props.len() {
-        let p = vm.objs[si].props[i]
+    if !is_new { for k_ in 0..vm.prop_count(ti) { let p = vm.prop_at(ti, k_); if p.flags != F_DEFAULT { return false } } }
+    let room = vm.prop_count(ti) + vm.prop_count(si)
+    vm.room_for_props(ti, if room > skip.len() { room - skip.len() } else { 0 })
+    for i in 0..vm.prop_count(si) {
+        let p = vm.prop_at(si, i)
         if p.flags & F_ENUMERABLE == 0 || (skip.len() > 0 && skip.contains(p.key)) { continue }
         let at = if is_new { NONE } else { vm.find_prop(target, p.key) }
         if at == NONE { vm.push_prop(target, Prop { key: p.key, value: p.value, setter: NONE, flags: F_DEFAULT }) }
-        else { vm.objs[ti].props[at.to_u64()].value = p.value }
+        else { vm.set_prop_value(ti, at.to_u64(), p.value) }
     }
     true
 }
@@ -2444,7 +2455,7 @@ pub fn Vm.is_own_enumerable(mut vm: Vm, o: u32, k: PropKey) -> bool needs { Io }
 pub fn Vm.settle_lazy(mut vm: Vm, o: u32, k: PropKey) -> bool needs { Io } fails { Throw } {
     let pi = vm.find_prop(o, k)
     if pi == NONE { return false }
-    let p = vm.objs[o.to_u64()].props[pi.to_u64()]
+    let p = vm.prop_at(o.to_u64(), pi.to_u64())
     if p.flags & F_LAZY == 0 { return false }
     let _ = vm.call(p.value, .Obj(o), [])?
     true
@@ -2481,9 +2492,9 @@ pub fn Vm.spread_into(mut vm: Vm, a: u32, src: Value) needs { Io } fails { Throw
 /// True if all elements of array `a` are present and iterating it just reads them in order.
 pub fn Vm.array_iteration_is_pristine(vm: Vm, a: u32) -> bool {
     let ai = a.to_u64()
-    if vm.objs[ai].props.len() > 0 || vm.dense_len(a) != vm.array_len(a).to_u64() { return false }
+    if vm.prop_count(ai) > 0 || vm.dense_len(a) != vm.array_len(a).to_u64() { return false }
     let ap = vm.intr[I_ARRAY_PROTO]
-    if vm.objs[ai].proto.obj_id() != ap || vm.intr[I_ARRAY_ITER_PROTO] == NONE { return false }
+    if vm.proto_at(ai).obj_id() != ap || vm.intr[I_ARRAY_ITER_PROTO] == NONE { return false }
     if vm.builtin_id(vm.peek_data(ap, .Sym(SYM_ITERATOR))) != N_ARRAY_VALUES { return false }
     if vm.builtin_id(vm.peek_data(vm.intr[I_ARRAY_ITER_PROTO], .Atom(A_NEXT))) != N_ARRAY_ITER_NEXT { return false }
     for v in vm.objs[ai].elems { if v is .Empty { return false } }
@@ -2508,7 +2519,7 @@ pub fn Vm.library_iterates(vm: Vm, o: Value) -> bool {
         .BuiltinIter { src, .. } => if src == 0 { I_ARRAY_ITER_PROTO } else if src == 2 { I_MAP_ITER_PROTO } else if src == 3 { I_SET_ITER_PROTO } else { return false },
         _ => return false,
     }
-    if vm.objs[a.to_u64()].proto.obj_id() != vm.intr[slot] || vm.find_prop(a, .Sym(SYM_ITERATOR)) != NONE { return false }
+    if vm.proto_at(a.to_u64()).obj_id() != vm.intr[slot] || vm.find_prop(a, .Sym(SYM_ITERATOR)) != NONE { return false }
     let p = vm.frames[vm.frames.len() - 1].proto
     vm.scripts[vm.protos[p.to_u64()].script.to_u64()].library
 }
@@ -2594,7 +2605,7 @@ priv fn Vm.get_global(mut vm: Vm, a: u32, for_typeof: bool) -> Value needs { Io 
     // fast own data property
     let pi = vm.find_prop(g, k)
     if pi != NONE {
-        let p = vm.objs[g.to_u64()].props[pi.to_u64()]
+        let p = vm.prop_at(g.to_u64(), pi.to_u64())
         if p.flags & F_ACCESSOR == 0 { return p.value }
     }
     if !vm.has_property(g, k)? {

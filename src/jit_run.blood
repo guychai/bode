@@ -102,6 +102,8 @@ pub const WORDS_PASSED: i32 = 90
 /// The place in `vm.code` of the last `await` that machine code called a function for.
 pub const WORDS_HANDS: i32 = 91
 pub const WORDS_CHARS: u64 = 8
+/// `this` of an arrow function that is entered, whole: two words.
+const WORDS_ARROW: i32 = 88
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
@@ -161,7 +163,6 @@ pub struct JitState {
     mark: u64 = 0
     grey: Vec<u64> = []
     odd: Vec<u64> = []
-    named: Vec<u64> = []
     /// The same for sweeping, and the blocks it has for new objects.
     sweep: u64 = 0
     blocks: Vec<u64> = []
@@ -566,7 +567,12 @@ priv fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
         a.jcc(CC_E, coerce)
         a.and32_i(RAX, JF_ARROW.to_i32())
         a.jcc(CC_E, this_done)
-        a.lea(R9, mem(RDI, l.closure_this.to_i32()))
+        // the two halves lie apart in a closure
+        a.load8(RAX, mem(RDI, l.closure_this.to_i32()))
+        a.store64(mem(R15, WORDS_ARROW * 8), RAX)
+        a.load64(RAX, mem(RDI, l.closure_bits.to_i32()))
+        a.store64(mem(R15, WORDS_ARROW * 8 + 8), RAX)
+        a.lea(R9, mem(R15, WORDS_ARROW * 8))
     }
     a.bind(this_done)
     // the new frame
@@ -702,9 +708,9 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
     a.add_i(RSI, 1)
     a.store64(mem(R15, l.v_frames + 8), RSI)
     a.add_i(R12, l.frame_size.to_i32())
-    a.load64(RAX, this)
+    a.load8(RAX, this)
     a.store64(mem(R12, l.f_this.to_i32()), RAX)
-    a.load64(RAX, this.plus(8))
+    a.load64(RAX, if arrow { mem(RDI, l.closure_bits.to_i32()) } else { this.plus(8) })
     a.store64(mem(R12, l.f_this.to_i32() + 8), RAX)
     a.store64_i(mem(R12, l.f_func.to_i32()), l.obj.to_i32())
     a.load64(RAX, mem(RDX, 8))
@@ -870,11 +876,10 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RAX, RBX)
     a.imul_i(RBX, RBX, l.obj_size.to_i32())
     a.add(RBX, R13)
-    for at in [l.o_props, l.o_elems, l.o_index] {
-        a.store64_i(mem(RBX, at.to_i32()), l.none.to_i32())
-        a.store64_i(mem(RBX, at.to_i32() + 8), 0)
-        a.store64_i(mem(RBX, at.to_i32() + 16), 0)
-    }
+    let at = l.o_elems.to_i32()
+    a.store64_i(mem(RBX, at), l.none.to_i32())
+    a.store64_i(mem(RBX, at + 8), 0)
+    a.store64_i(mem(RBX, at + 16), 0)
     a.ret()
     a.bind(fail)
     a.imm(RAX, -1)
@@ -891,9 +896,9 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     let saved = [RBX, RBP, RCX, RDX, RSI, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
     a.mov(RBX, RAX)
-    a.load64(RAX, mem(RBX, l.o_props.to_i32() + 16))
+    a.load64(RAX, mem(RBX, l.o_elems.to_i32() + 16))
     let sized = a.label()
-    let size = l.prop_size.to_u64()
+    let size: u64 = 16
     let cap: u64 = 0
     while cap <= SHAPE_PROPS {
         // blocks of less than 64 bytes are not from malloc
@@ -923,7 +928,7 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.imm(RDI, 0)
     a.test(RAX, RAX)
     a.jcc(CC_E, first)
-    a.load64(RDI, mem(RBX, l.o_props.to_i32()))
+    a.load64(RDI, mem(RBX, l.o_elems.to_i32()))
     a.bind(first)
     a.imm(RAX, realloc.cast_signed())
     a.call_reg(RAX)
@@ -932,8 +937,8 @@ priv fn Vm.jit_shared_grow(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RSP, RBP)
     a.test(RAX, RAX)
     a.jcc(CC_E, fail)
-    a.store64(mem(RBX, l.o_props.to_i32()), RAX)
-    a.store64(mem(RBX, l.o_props.to_i32() + 16), RCX)
+    a.store64(mem(RBX, l.o_elems.to_i32()), RAX)
+    a.store64(mem(RBX, l.o_elems.to_i32() + 16), RCX)
     a.imm(RAX, 1)
     let out = a.label()
     a.jmp(out)
@@ -966,23 +971,29 @@ priv fn Vm.jit_shared_same(mut vm: Vm, mut a: Asm) {
     }
     let four = a.label()
     let one = a.label()
+    let rest = a.label()
     let out = a.label()
+    a.sub_i(RCX, 4)
+    a.jcc(CC_B, rest)
+    a.align()
     a.bind(four)
-    a.cmp_i(RCX, 4)
-    a.jcc(CC_B, one)
     a.load64(RAX, mem(RSI, 0))
     a.cmp_m(RAX, mem(RDI, 0))
     a.jcc(CC_NE, out)
     a.add_i(RSI, 8)
     a.add_i(RDI, 8)
     a.sub_i(RCX, 4)
-    a.jmp(four)
+    a.jcc(CC_AE, four)
+    // up to three are left (there are four less in rcx): the last four again, with one that was compared already
+    a.load64(RAX, mem_x(RSI, RCX, 1, 0))
+    a.cmp_m(RAX, mem_x(RDI, RCX, 1, 0))
+    a.jmp(out)
+    a.bind(rest)
+    a.add_i(RCX, 4)
     a.bind(one)
-    a.test(RCX, RCX)
     a.jcc(CC_E, out)
     a.load16(RAX, mem(RSI, 0))
-    a.load16(RDX, mem(RDI, 0))
-    a.cmp32(RAX, RDX)
+    a.cmp16_m(RAX, mem(RDI, 0))
     a.jcc(CC_NE, out)
     a.add_i(RSI, 2)
     a.add_i(RDI, 2)

@@ -67,7 +67,7 @@ pub struct Prop {
     flags: u8
 }
 
-/// Object-kind specific state. Keep it small (48 bytes): every object carries one, and changing a
+/// Object-kind specific state. Keep it small (40 bytes): every object carries one, and changing a
 /// payload means replacing it. Lists of values go in `Obj.elems`, larger state in tables of `Vm`.
 @derive(bind.Pack)
 pub enum Kind {
@@ -77,10 +77,9 @@ pub enum Kind {
     /// The dense elements are in `Obj.elems`; `Empty` marks holes. `len` may exceed `elems.len()`
     /// (trailing holes).
     Array { len: u32, len_writable: bool },
-    /// Bytecode function. `this_val`/`new_target`/`home` are captured for arrow functions and
-    /// methods. `new_target`, `home` and `fields` are object ids or NONE. `realm` indexes
-    /// `vm.realms` (realm.blood).
-    Closure { proto: u32, realm: u32, env: u32, this_val: Value, new_target: u32, home: u32, fields: u32, is_class_ctor: bool, derived: bool },
+    /// Bytecode function, see `closure`. `this_tag` and `this_bits` are the two halves of a Value (`Value.halves`): as a whole it would not
+    /// leave room for the rest. `realm` indexes `vm.realms` (realm.blood).
+    Closure { proto: u32, realm: u32, env: u32, home: u32, extra: u32, this_tag: u8, is_class_ctor: bool, derived: bool, this_bits: u64 },
     /// Built-in function implemented in Blood; dispatched by `id`.
     Native { id: u32, realm: u32, ctor: bool, data: Value },
     /// The bound arguments are in `Obj.elems`.
@@ -100,6 +99,11 @@ pub enum Kind {
     RegExp { source: u32, flags: u32, prog: u32, legacy: bool, quiet: bool },
     /// See key_lists.blood for its elements.
     ForInIter,
+    /// Getter and setter of a property that has a setter, in `Obj.elems`: the property holds this object. Only object.blood knows; it is not
+    /// changed once made, and programs never see it.
+    Accessor,
+    /// The values of the properties from the third on of an object whose `elems` are something else, if it has more than three. Only object.blood knows.
+    Values,
     /// Map/Set; the entries are in `vm.maps.data[slot]` (b_collections.blood).
     MapData { slot: u32, is_set: bool, weak: bool },
     /// Iterator over a Map/Set/Array/String. kind: 0 keys, 1 values, 2 entries.
@@ -110,7 +114,8 @@ pub enum Kind {
     /// (generator.blood). `kind`: 0 generator, 1 async function, 2 async generator,
     /// 3 async-from-sync iterator.
     Generator { slot: u32, kind: u8 },
-    Proxy { target: Value, handler: Value, callable: bool, ctor: bool },
+    /// Target and handler are object ids, NONE once revoked.
+    Proxy { target: u32, handler: u32, callable: bool, ctor: bool },
     /// The bytes live in `vm.bufs.data[slot]` (see b_buffer.blood).
     ArrayBuffer { slot: u32, detached: bool, max_len: u64, resizable: bool },
     /// `kind`: element type TA_*; `tracks`: length-tracking view (then `len` is unused).
@@ -142,17 +147,16 @@ pub enum Kind {
     Wasm { kind: u8, slot: u32 },
 }
 
-@derive(bind.Pack)
+/// So many of its values are in an object itself.
+pub const NEAR: u64 = 3
+/// `Obj.proto` of the arrays that hold a raw stack trace (trace.blood).
+pub const RAW_PROTO: u32 = 0xFFFFFFFE
+
+/// An object: two lines of the cache, and the first has all that a small one needs. What its properties are called, and their flags, is in its shape
+/// (shape.blood); where their values are is told by object.blood.
+@align(64)
+@repr(C)
 pub struct Obj {
-    kind: Kind
-    /// Prototype: `Obj(i)` or `Null`.
-    proto: Value
-    props: Vec<Prop>
-    /// Dense array elements, scope slots and other lists of values, see `Kind`. Kept outside of
-    /// `kind` so that they can be written in place.
-    elems: Vec<Value>
-    /// Hash table of positions in `props` (NONE: vacant), kept once there are many (vm.blood).
-    index: Vec<u32>
     /// Number for its prototype and property layout (shape.blood).
     shape: u32
     extensible: bool
@@ -161,6 +165,16 @@ pub struct Obj {
     watched: bool
     /// Class tag for Object.prototype.toString and brand checks (CLASS_* constants).
     class: u8
+    /// The number of its prototype, NONE for null: `Vm.proto_at`.
+    proto: u32
+    /// How many named properties it has.
+    count: u32
+    /// The values of the first ones. What is behind `count` means nothing.
+    vals: [Value; 3]
+    kind: Kind
+    /// Dense array elements, scope slots and other lists of values, see `Kind`. Kept outside of
+    /// `kind` so that they can be written in place. For all other kinds, the values of the properties from the fourth on.
+    elems: Vec<Value>
 }
 
 pub const CLASS_OBJECT: u8 = 0
@@ -224,9 +238,39 @@ pub fn Value.in_parts(v: Value) -> Value {
     }
 }
 
+/// A value as its tag and the 8 bytes after it, as they are in memory. The tags are in the order of the enum, which machine code makes sure of.
+@inline
+pub fn Value.halves(v: Value) -> (u8, u64) {
+    match v {
+        .Undef => (0, 0), .Null => (1, 0), .Bool(b) => (2, if b { 1 } else { 0 }), .Num(x) => (3, std.f64.to_bits(x)), .Str(s) => (4, s.to_u64()),
+        .Sym(s) => (5, s.to_u64()), .Obj(o) => (6, o.to_u64()), .BigInt(b) => (7, b.to_u64()), .Empty => (8, 0),
+    }
+}
+
+/// The value of two halves. What is beside a number of 32 bits, or a Bool, has no meaning.
+@inline
+pub fn value_of(tag: u8, bits: u64) -> Value {
+    let low = (bits & 0xFFFFFFFF).to_u32()
+    match tag {
+        0 => .Undef, 1 => .Null, 2 => .Bool(low & 0xFF != 0), 3 => .Num(std.f64.from_bits(bits)), 4 => .Str(low), 5 => .Sym(low), 6 => .Obj(low), 7 => .BigInt(low),
+        _ => .Empty,
+    }
+}
+
+/// A closure over scope `env` that is no class constructor. `this_val`, `new_target` and `home` are those of the function around an arrow function;
+/// a method has a home object, too. `extra` is `new_target` here, and the list of fields for a class constructor: none is both. All are object ids or NONE.
+pub fn closure(proto: u32, realm: u32, env: u32, this_val: Value, new_target: u32, home: u32) -> Kind {
+    let (this_tag, this_bits) = this_val.halves()
+    Kind.Closure { proto, realm, env, home, extra: new_target, this_tag, is_class_ctor: false, derived: false, this_bits }
+}
+
 pub fn Value.obj_id(v: Value) -> u32 {
     match v { .Obj(i) => i, _ => NONE }
 }
+
+/// The value for an object id, Null for NONE.
+@inline
+pub fn obj_or_null(id: u32) -> Value { if id == NONE { .Null } else { .Obj(id) } }
 
 /// The value for an object id, Undef for NONE.
 @inline
