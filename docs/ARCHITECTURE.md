@@ -652,8 +652,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 
 An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
 loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what a worker
-is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. There is no nursery: every thread starts bode in full, which is slower
-than a fork and takes more memory for more than a few. Processes stay the default until threads are better in all of it.
+is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. In place of the nursery
+there are templates of engines, below. Processes stay the default until threads are better in all of it.
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
   that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
@@ -663,25 +663,46 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
   a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
-  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread then waits for the next engine,
-  since the allocator's pages of an ended thread would have no owner, and so do its threads of the pool.
+  own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
+  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Its threads of the pool wait for the next engine that wants some.
+- **Templates** (`src/template.blood`, whose head says how lists are shared). To start an engine is to run the runtime's modules, with the same result for every worker
+  with the same options. So one worker leaves a copy of its tables behind before it hears what it is to run, and later ones begin with that: large
+  tables are mapped privately, so that only pages that are written to take memory, and texts and syntax trees are read in place, write-protected.
+  - *Who makes it.* The first worker of a program starts at once, and leaves a template only if others wait for it by the time it is ready; the second does not wait.
+    If none was made, the next worker with the same options makes it. There are places for four kinds of options (`fresh.keyOf` in `lib/internal/worker/fresh.js`);
+    a template goes when another takes its place or when no worker has run for ten seconds. Whatever the library does before the program begins must not depend
+    on anything outside that key.
+  - *The file.* Templates lie in one file without a name. Its descriptor belongs to a thread that shares no descriptors with the others (`keep_file`), since programs
+    count theirs. Where the system refuses that, it is an ordinary descriptor; without a file, or with `ulimit -v`, tables are copied, and with a small `ulimit -f` there is no template.
+  - *Fields.* A new field of `Vm` or of a table is either set in `Template.engine` or named in the head of the file; `tools/lint_src.mjs` demands it. `BODE_TEMPLATE=check` compares each
+    copy with the engine that left the template and ends the program at a difference; `log` tells sizes and times.
+  - *Compiled ahead.* The maker compiles the functions that nearly every worker needs, those in `lib/internal/worker/warm.js`. `node tools/gen_warm.mjs ./bode` writes that list
+    anew; an old one costs time and nothing else.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
 - **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
   is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
 - **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
   (`src/napi_shim.blood`). In the main thread both work as always.
 - **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
-- **Where processes are still better.** When this list is empty the switch and the processes can go. Measured on 2026-12-28 on four cores that had other work too: medians of
-  six rounds, processes / threads / Node 26. Threads have no template yet, which is to change the first three.
-  - Processor time of a worker: 17 / 41 / 11 ms for a text, 18 / 44 / 11 for a file, 18 / 47 / 13 for an ES module; until it is online 8 / 29 / 8 ms.
-  - Pools: 4 at once 61 / 75 / 25 ms, 8: 78 / 127 / 47, 32: 205 / 463 / 185. (One: 51 / 41 / 14, two: 55 / 50 / 18.)
-  - Memory of each, from 8 workers on: 9.4 / 14.3 / 6.6 MB, of 32: 6.2 / 13.8 / 6.2. (One: 29.7 / 19.1 / 9.6.)
-  - Memory that stays when all have ended: 38 / 94 / 147 MB after 32. (After one: 19 / 8 / 11.)
+- **Where processes are still better.** When this list is empty the switch and the processes can go.
   - Native addons and `node:ffi` in workers: threads refuse them (the tests in `tests/node/threads.txt`).
   - A crash of bode in a worker, or a full table, ends the program and not only the worker.
-  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`.
+  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`, where 40 processes do.
+  - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
-  Messages are equally fast with both: a round trip takes 37 / 39 / 24 us.
+  Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star
+  of nine or more rounds without Node in between, as six did not tell the two apart. Messages in bulk were compared like that, too, and are level.
+
+  | | Processes | Threads | Node 26 |
+  |---|---|---|---|
+  | First worker of a program, ms | 62 | 50 | 19 |
+  | Processor time of a later one: text / file / ES module, ms | 19.9 / 19.9 / 22.2 | 11.3 / 10.8 / 15.2 | 16.8 / 14.7 / 18.6 |
+  | Until it is online / until its end, for a file, ms | 9.1 / 16.3 | 6.7 / 10.2 | 12.6 / 14.1 |
+  | 8 at once until all answer, ms * | 82 | 78 | 91 |
+  | 32 at once, ms * | 225 | 208 | 293 |
+  | Memory of each of 1 / 2 / 8 / 32, MB | 30.4 / 18.2 / 9.9 / 6.5 | 19.7 / 16.8 / 7.7 / 4.6 | 10.1 / 8.2 / 6.6 / 6.2 |
+  | Memory that stays after 1 / 8 / 32, MB | 20 / 22 / 40 | 9 / 26 / 34 | 11 / 41 / 147 |
+  | Round trip of a message, us | 37.5 | 38.3 | 27 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.

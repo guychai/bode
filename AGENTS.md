@@ -75,6 +75,7 @@ node tools/rxfuzz.mjs                                     # random regular expre
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs   # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+node tools/gen_warm.mjs ./bode                            # not a test: what an engine made from a template has compiled ahead; after large changes of what `lib/` runs at a worker's start
 ```
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time

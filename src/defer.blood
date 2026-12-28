@@ -45,11 +45,14 @@ pub struct DeferredFns {
 /// A script with functions still to be compiled.
 pub struct LibraryUnit {
     script: u32
-    compiler: Compiler
+    /// One, or none while it is at work or somewhere else.
+    compiler: Vec<Compiler> = []
     /// How many are still to be compiled.
     left: u32 = 0
     /// In a heap from a snapshot: the deferred functions of a module whose compiler has yet to be made again.
     asleep: Vec<u32> = []
+    /// In a worker thread: the compiler is that of the template (template.blood), until a function is compiled.
+    lent: bool = false
 }
 
 /// Whether functions of `script`, a program, may wait: not while something looks at all code.
@@ -188,7 +191,7 @@ pub fn Vm.keep_compiler(mut vm: Vm, move c: Compiler) {
     // the source is in the script
     c.ast.src = []
     if !c.is_library { vm.count_code(c.ast.nodes.len() * 32) }
-    vm.add_unit(LibraryUnit { script, compiler: move c, left })
+    vm.add_unit(LibraryUnit { script, compiler: [c], left })
 }
 
 priv fn Vm.add_unit(mut vm: Vm, move u: LibraryUnit) {
@@ -207,7 +210,7 @@ pub fn Vm.drop_unit(mut vm: Vm, script: u32) {
     let u = vm.scripts[script.to_u64()].unit
     if u == NONE { return }
     vm.scripts[script.to_u64()].unit = NONE
-    vm.library[u.to_u64()] = LibraryUnit { script: NONE, compiler: empty_compiler() }
+    vm.library[u.to_u64()] = LibraryUnit { script: NONE }
     vm.tidy.spare.units.push(u)
 }
 
@@ -216,8 +219,9 @@ pub fn Vm.drop_unit(mut vm: Vm, script: u32) {
 pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } {
     let script = vm.protos[proto.to_u64()].script
     let unit = vm.scripts[script.to_u64()].unit.to_u64()
+    if vm.library[unit].lent { vm.borrow_compiler(unit) }
     if vm.library[unit].asleep.len() > 0 { vm.wake_compiler(unit)? }
-    let c = std.mem.replace(mut vm.library[unit].compiler, empty_compiler())
+    let .Some(c) = vm.library[unit].compiler.try_pop() else { return }
     let is_library = c.is_library
     let before = c.deferred.fns.len()
     c.noted_before = before
@@ -236,7 +240,7 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
         if r is .Err(e) {
             c.is_library = is_library
             c.scopes = []
-            vm.library[unit].compiler = move c
+            vm.library[unit].compiler = [c]
             fail vm.throw_library(e)
         }
         c.add_atoms(mut vm, nodes, true)
@@ -249,7 +253,7 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
         c.deferred.fns.truncate(before)
         c.protos = []
         c.scopes = []
-        vm.library[unit].compiler = move c
+        vm.library[unit].compiler = [c]
         fail vm.throw_library(e)
     }
     vm.library[unit].left += (c.deferred.fns.len() - before).to_u32()
@@ -272,7 +276,7 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
     // functions inside it know it by its new place
     for i in first + 1..first + count { if vm.protos[i].outer == first.to_u32() { vm.protos[i].outer = proto } }
     vm.protos[at] = move p
-    if vm.library[unit].left == 0 && !is_library { vm.drop_unit(script) } else { vm.library[unit].compiler = move c }
+    if vm.library[unit].left == 0 && !is_library { vm.drop_unit(script) } else { vm.library[unit].compiler = [c] }
 }
 
 /// Makes the scopes and functions around a deferred function the current ones.
@@ -307,28 +311,50 @@ pub fn Vm.compile_waiting(mut vm: Vm, script: u32, library: bool) -> u32 needs {
     done
 }
 
+priv const NUMBERED: u32 = 0x80000000
+priv fn number_after(word: str) -> u32 {
+    let n: u32 = 0
+    for b in std.bytes.of_str(word).view_of() { if b >= 48 && b <= 57 { n = n.wrapping_mul(10).wrapping_add((b - 48).to_u32()) } }
+    NUMBERED | n
+}
+
+/// Compiles functions of the library that are likely to be needed. Each text is the name of a module and those of functions, with spaces; one without a
+/// name is `#` and its number among those that wait.
+pub fn Vm.compile_likely(mut vm: Vm, list: Vec<Vec<u8>>) needs { Io } fails { Throw } {
+    let modules: Map<str, u32> = Map.new()
+    for i in 0..vm.scripts.len() { if vm.scripts[i].lazy { modules.insert(vm.scripts[i].name.clone(), i.to_u32()) } }
+    let wanted: Set<u64> = Set.new()
+    for text in list {
+        let script = NONE
+        for word in (text.to_str() ?? "").split(" ") {
+            if script == NONE { script = modules.get("node:$word") ?? break; continue }
+            let key = if word.starts_with("#") { number_after(word) } else { vm.intern_str(word) }
+            wanted.insert(script.to_u64() << 32 | key.to_u64())
+        }
+    }
+    for i in 0..vm.protos.len() {
+        let p = vm.protos[i]
+        if p.code_at != NOT_COMPILED { continue }
+        let known = false
+        for key in [p.name, p.inferred, NUMBERED | p.nlocals] { known = known || wanted.contains(p.script.to_u64() << 32 | key.to_u64()) }
+        if known { vm.compile_deferred(i.to_u32())? }
+    }
+}
+
 /// Marks the names that functions still to be compiled may use. After it is known which scripts live.
 pub fn Vm.mark_waiting(mut vm: Vm) {
     for u in 0..vm.library.len() {
         let s = vm.library[u].script
         if s == NONE || vm.scripts[s.to_u64()].lazy || !vm.tidy.scripts[s.to_u64()] { continue }
-        for i in 0..vm.library[u].compiler.atoms.len() { vm.mark_name(vm.library[u].compiler.atoms[i]) }
-        vm.mark_names(vm.library[u].compiler.num_atoms.values())
-        vm.mark_names(vm.library[u].compiler.big_atoms.values())
+        if vm.library[u].compiler.len() == 0 { continue }
+        for i in 0..vm.library[u].compiler[0].atoms.len() { vm.mark_name(vm.library[u].compiler[0].atoms[i]) }
+        vm.mark_names(vm.library[u].compiler[0].num_atoms.values())
+        vm.mark_names(vm.library[u].compiler[0].big_atoms.values())
     }
 }
 
 priv fn Vm.throw_library(mut vm: Vm, e: SyntaxError) -> Throw needs { Units } {
     if e.msg == TOO_DEEP { vm.throw_too_deep() } else { vm.throw_syntax("in a function compiled late: ${e.msg}") }
-}
-
-/// Holds the place of a compiler that is in use.
-priv fn empty_compiler() -> Compiler {
-    Compiler {
-        ast: Ast { nodes: [], lists: [], funcs: [], classes: [], pool: StrPool.new(), body: List {}, top: 0, is_module: false, src: [] },
-        atoms: [], protos: [], proto_base: 0, scopes: [], fns: [], script: 0, num_atoms: Map.new(), big_atoms: Map.new(),
-        lang: LangTables {}, marks: CoverageMarks {}, annexb: Set.new(), names: NameTable {}, any_dyn: false, is_library: false, deferred: DeferredFns {},
-    }
 }
 
 /// Stands for a function around the one being compiled.
@@ -349,7 +375,7 @@ pub fn Vm.pack_deferred(vm: Vm, mut out: buf<u8>) {
         let left = false
         if u.script == NONE { continue }
         let protos: Vec<u32> = u.asleep.clone()
-        if protos.len() == 0 { for d in u.compiler.deferred.fns { protos.push(d.proto) } }
+        if protos.len() == 0 { for c in u.compiler { for d in c.deferred.fns { protos.push(d.proto) } } }
         for p in protos { if vm.protos[p.to_u64()].code_at == NOT_COMPILED { left = true } }
         if left { units.push((u.script, protos)) }
     }
@@ -360,7 +386,7 @@ pub fn Vm.unpack_deferred(mut vm: Vm, bytes: [u8], mut r: bind.Reader) fails { s
     let units: Vec<(u32, Vec<u32>)> = bind.Pack.unpack(bytes, mut r)?
     // (the places that were free then are of the table that is not there any more)
     vm.tidy.spare.units.clear()
-    for (script, asleep) in units { vm.add_unit(LibraryUnit { script, compiler: empty_compiler(), left: asleep.len().to_u32(), asleep: asleep.clone() }) }
+    for (script, asleep) in units { vm.add_unit(LibraryUnit { script, left: asleep.len().to_u32(), asleep: asleep.clone() }) }
 }
 
 /// Compiles the wrapper of a library module again, only for the notes about its deferred functions: these come out in the
@@ -380,7 +406,7 @@ priv fn Vm.wake_compiler(mut vm: Vm, unit: u64) needs { Io } fails { Throw } {
             if protos.len() != c.deferred.fns.len() { fail vm.throw_error(I_ERROR_PROTO, "a library module changed since the snapshot") }
             for i in 0..protos.len() { c.deferred.fns[i].proto = protos[i] }
             c.ast.src = []
-            vm.library[unit].compiler = c
+            vm.library[unit].compiler = [c]
         },
         .Err(e) => fail vm.throw_library(e),
     }
