@@ -606,6 +606,9 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   - Whatever the nursery loads is loaded before the thread knows who it is. A module that copies the state of the thread when it loads takes it from
     `settledState()` of `internal/worker.js`, which throws there. Without that a thread would take itself for the program, run the program's part and start threads without end.
     `tests/smoke/worker_state.js` checks what a thread knows of itself, whichever way it came about.
+  - A request never waits for work that only makes later threads cheaper. The nursery loads the smaller part (`stream`, `module`) first, the rest when nobody has asked yet. Once a second wave of requests shows that
+    the program goes on starting threads, or after 16 forks, it compiles all functions of the library that wait (`sys.compileLibrary`), which each thread would else do for itself, in memory of its own. A program that starts
+    one pool does not pay for that.
   - The nursery has one thread and never more: a process with others cannot be forked safely, and then `serve` does not.
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
@@ -626,8 +629,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 ### Workers as threads
 
 An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
-loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what starts and
-ends a worker is another function (`begin` and `reap` in `lib/internal/worker.js`). There is no nursery: every thread starts bode in full, which is slower
+loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what a worker
+is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. There is no nursery: every thread starts bode in full, which is slower
 than a fork and takes more memory for more than a few. Processes stay the default until threads are better in all of it.
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
@@ -646,6 +649,9 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
 - **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
   (`src/napi_shim.blood`). In the main thread both work as always.
 - **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
+  the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
+  tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
 
 ## Cryptography
