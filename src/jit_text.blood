@@ -1,12 +1,11 @@
 /// The JIT: making and comparing strings.
 ///
 /// New strings of up to `TEXT_MOST` units get their memory as new objects do (jit_mark.blood): from the lists of blocks that sweeping fills, or
-/// from malloc. Longer ones, and additions to strings that are long enough to share a buffer (strings.blood), are left to the interpreter.
+/// from malloc. Longer joins become links or are appended to a buffer (strings.blood); beginning a buffer and making it larger are left to the interpreter.
+/// A link that is read is put together here, too.
 namespace bode
 
 const TEXT_MOST: u64 = 1024
-/// Where a string has to be before `+` appends to it.
-const TEXT_SHARED: u64 = 512
 /// The end of a part that goes on to the end of the string.
 pub const TEXT_END: i64 = 0x7FFFFFFF
 
@@ -50,14 +49,7 @@ priv fn Vm.jit_shared_new_text(mut vm: Vm, mut a: Asm, malloc: u64) needs { Io }
     a.load64(RAX, mem(R15, l.v_allocs))
     a.cmp_m(RAX, mem(R15, l.v_threshold))
     a.jcc(CC_AE, fail)
-    // there must be a number for it
-    let numbered = a.label()
-    a.cmp64_mi(mem(R15, l.v_free_strs + 8), 0)
-    a.jcc(CC_NE, numbered)
-    a.load64(RAX, mem(R15, l.v_strs + 8))
-    a.cmp_m(RAX, mem(R15, l.v_strs + 16))
-    a.jcc(CC_AE, fail)
-    a.bind(numbered)
+    need_number(mut a, l, fail)
     let bytes: u64 = 64
     while bytes <= TEXT_MOST * 2 {
         let next = a.label()
@@ -118,6 +110,35 @@ priv fn Vm.jit_shared_new_text(mut vm: Vm, mut a: Asm, malloc: u64) needs { Io }
     a.add_i(RCX, 1)
     a.add_m(RCX, mem(R15, l.v_allocs))
     a.store64(mem(R15, l.v_allocs), RCX)
+    take_number(mut a, l)
+    a.store64(mem(RCX, l.s_own.to_i32()), RDI)
+    a.store64(mem(RCX, l.s_own.to_i32() + 8), RDX)
+    a.store64(mem(RCX, l.s_own.to_i32() + 16), RSI)
+    a.store32(mem(RCX, l.s_len.to_i32()), RDX)
+    a.store32_i(mem(RCX, l.s_buf.to_i32()), -1)
+    a.store32_i(mem(RCX, l.s_next.to_i32()), 0)
+    for at in [l.s_mark, l.s_atom, l.s_free, l.s_keep] { a.store8_i(mem(RCX, at.to_i32()), 0) }
+    a.pop(RSI)
+    a.ret()
+    a.bind(out)
+    a.imm(RAX, -1)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// Goes to `fail` if there is no number for a new string. Changes rax.
+priv fn need_number(mut a: Asm, l: JitLayout, fail: u32) {
+    let numbered = a.label()
+    a.cmp64_mi(mem(R15, l.v_free_strs + 8), 0)
+    a.jcc(CC_NE, numbered)
+    a.load64(RAX, mem(R15, l.v_strs + 8))
+    a.cmp_m(RAX, mem(R15, l.v_strs + 16))
+    a.jcc(CC_AE, fail)
+    a.bind(numbered)
+}
+
+/// Takes the number of a new string, after `need_number`: rax, and its place in rcx.
+priv fn take_number(mut a: Asm, l: JitLayout) {
     let fresh = a.label()
     let taken = a.label()
     a.load64(RCX, mem(R15, l.v_free_strs + 8))
@@ -140,27 +161,28 @@ priv fn Vm.jit_shared_new_text(mut vm: Vm, mut a: Asm, malloc: u64) needs { Io }
     a.mov(RCX, RAX)
     a.imul_i(RCX, RCX, l.str_size.to_i32())
     a.add_m(RCX, mem(R15, l.v_strs))
-    a.store64(mem(RCX, l.s_own.to_i32()), RDI)
-    a.store64(mem(RCX, l.s_own.to_i32() + 8), RDX)
-    a.store64(mem(RCX, l.s_own.to_i32() + 16), RSI)
-    a.store32(mem(RCX, l.s_len.to_i32()), RDX)
-    a.store32_i(mem(RCX, l.s_buf.to_i32()), -1)
-    for at in [l.s_mark, l.s_atom, l.s_free, l.s_keep] { a.store8_i(mem(RCX, at.to_i32()), 0) }
-    a.pop(RSI)
-    a.ret()
-    a.bind(out)
-    a.imm(RAX, -1)
-    a.pop(RSI)
-    a.ret()
 }
 
-/// Sets `to` to the address of the units of the string whose place in `vm.strs` is at address `from`.
-pub fn text_units(mut a: Asm, l: JitLayout, to: u8, from: u8) {
+/// Sets `to` to the address of the units of the string whose place in `vm.strs` is at address `from`, putting it together if it is a link: `flat` is
+/// `vm.jit.flat`. Changes nothing else.
+pub fn text_units(mut a: Asm, l: JitLayout, flat: u64, to: u8, from: u8) {
     let own = a.label()
+    let shared = a.label()
     let done = a.label()
+    let again = a.label()
+    a.bind(again)
     a.load32(to, mem(from, l.s_buf.to_i32()))
     a.cmp32_i(to, -1)
     a.jcc(CC_E, own)
+    if flat != 0 {
+        a.cmp32_mi(mem(from, l.s_next.to_i32()), 0)
+        a.jcc(CC_E, shared)
+        a.push(from)
+        a.call_to(flat)
+        a.pop(from)
+        a.jmp(again)
+        a.bind(shared)
+    }
     a.imul_i(to, to, l.strbuf_size.to_i32())
     a.add_m(to, mem(R15, l.v_str_bufs))
     a.load64(to, mem(to, l.sb_units.to_i32()))
@@ -170,31 +192,188 @@ pub fn text_units(mut a: Asm, l: JitLayout, to: u8, from: u8) {
     a.bind(done)
 }
 
-/// Copies rcx units from rsi to rdi, which both go on after them. Changes rax.
+/// Copies rcx units from rsi to rdi, which both go on after them. Changes rax, rcx and xmm0.
 priv fn copy_units(mut a: Asm) {
-    let four = a.label()
-    let one = a.label()
+    let few = a.label()
+    let eight = a.label()
     let done = a.label()
-    a.bind(four)
-    a.sub_i(RCX, 4)
+    a.sub_i(RCX, 8)
+    a.jcc(CC_L, few)
+    a.bind(eight)
+    a.load128(0, mem(RSI, 0))
+    a.store128(mem(RDI, 0), 0)
+    a.add_i(RSI, 16)
+    a.add_i(RDI, 16)
+    a.sub_i(RCX, 8)
+    a.jcc(CC_GE, eight)
+    // what is left, with units before it that were copied already
+    a.load128(0, mem_x(RSI, RCX, 1, 0))
+    a.store128(mem_x(RDI, RCX, 1, 0), 0)
+    a.lea(RSI, mem_x(RSI, RCX, 1, 16))
+    a.lea(RDI, mem_x(RDI, RCX, 1, 16))
+    a.jmp(done)
+    a.bind(few)
+    a.add_i(RCX, 8)
+    let one = a.label()
+    a.cmp_i(RCX, 4)
     a.jcc(CC_L, one)
     a.load64(RAX, mem(RSI, 0))
     a.store64(mem(RDI, 0), RAX)
-    a.add_i(RSI, 8)
-    a.add_i(RDI, 8)
-    a.jmp(four)
+    a.lea(RSI, mem_x(RSI, RCX, 1, 0))
+    a.lea(RDI, mem_x(RDI, RCX, 1, 0))
+    a.load64(RAX, mem(RSI, -8))
+    a.store64(mem(RDI, -8), RAX)
+    a.jmp(done)
     a.bind(one)
-    a.add_i(RCX, 4)
-    let next = a.label()
-    a.bind(next)
     a.sub_i(RCX, 1)
     a.jcc(CC_L, done)
     a.load16(RAX, mem(RSI, 0))
     a.store16(mem(RDI, 0), RAX)
     a.add_i(RSI, 2)
     a.add_i(RDI, 2)
-    a.jmp(next)
+    a.jmp(one)
     a.bind(done)
+}
+
+/// Sets `to` to the place of the string whose number is at `m`.
+priv fn string_at(mut a: Asm, l: JitLayout, to: u8, m: Mem) {
+    a.load32(to, m)
+    a.imul_i(to, to, l.str_size.to_i32())
+    a.add_m(to, mem(R15, l.v_strs))
+}
+
+/// `Vm.make_flat` for the string at the address that was pushed before the call. Changes no register.
+pub fn Vm.jit_shared_flat(mut vm: Vm, mut a: Asm) needs { Io } {
+    let l = vm.jit.layout
+    vm.jit.flat = 0
+    let malloc = Native.dlsym(0, c"malloc")
+    if l.packed == 0 || malloc == 0 { return }
+    // write: the units of the string at rsi to address rdi, but not the first rdx, which are those of its leftmost part. Changes rax, rcx, rdx, rsi, rdi and xmm0
+    let write = a.label()
+    let (own, units, half, left_first, nothing) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    a.bind(write)
+    a.load32(RAX, mem(RSI, l.s_buf.to_i32()))
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, own)
+    a.cmp32_mi(mem(RSI, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, half)
+    a.imul_i(RAX, RAX, l.strbuf_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_str_bufs))
+    a.load64(RAX, mem(RAX, l.sb_units.to_i32()))
+    a.jmp(units)
+    a.bind(own)
+    a.load64(RAX, mem(RSI, l.s_own.to_i32()))
+    a.bind(units)
+    a.load32(RCX, mem(RSI, l.s_len.to_i32()))
+    a.cmp(RCX, RDX)
+    a.jcc(CC_E, nothing)
+    a.mov(RSI, RAX)
+    copy_units(mut a)
+    a.bind(nothing)
+    a.ret()
+    // the shorter half by a call, the longer one in this loop
+    a.bind(half)
+    string_at(mut a, l, RAX, mem(RSI, l.s_buf.to_i32()))
+    string_at(mut a, l, RCX, mem(RSI, l.s_next.to_i32()))
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    a.lea(R9, mem_x(RDI, R8, 1, 0))
+    let right_only = a.label()
+    a.cmp(R8, RDX)
+    a.jcc(CC_E, right_only)
+    a.cmp32_m(R8, mem(RCX, l.s_len.to_i32()))
+    a.jcc(CC_B, left_first)
+    for r in [RAX, RDI, RDX] { a.push(r) }
+    a.mov(RSI, RCX)
+    a.mov(RDI, R9)
+    a.imm(RDX, 0)
+    a.call(write)
+    for r in [RDX, RDI, RSI] { a.pop(r) }
+    a.jmp(write)
+    a.bind(left_first)
+    for r in [RCX, R9] { a.push(r) }
+    a.mov(RSI, RAX)
+    a.call(write)
+    for r in [R9, RCX] { a.pop(r) }
+    a.bind(right_only)
+    a.mov(RSI, RCX)
+    a.mov(RDI, R9)
+    a.imm(RDX, 0)
+    a.jmp(write)
+
+    vm.jit.flat = a.here()
+    let saved = [RAX, RBX, RCX, RDX, RSI, RDI, RBP, R8, R9, R10, R11]
+    for r in saved { a.push(r) }
+    a.load64(RBX, mem(RSP, saved.len().to_i32() * 8 + 8))
+    a.sub_i(RSP, 16)
+    a.store128(mem(RSP, 0), 0)
+    a.load32(R10, mem(RBX, l.s_len.to_i32()))
+    a.mov(RCX, R10)
+    a.shr_i(RCX, 7)
+    a.add_m(RCX, mem(R15, l.v_allocs))
+    a.store64(mem(R15, l.v_allocs), RCX)
+    // rsi: the leftmost part
+    let (down, leaf, fresh, out) = (a.label(), a.label(), a.label(), a.label())
+    a.mov(RSI, RBX)
+    a.bind(down)
+    a.load32(RAX, mem(RSI, l.s_buf.to_i32()))
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fresh)
+    a.cmp32_mi(mem(RSI, l.s_next.to_i32()), 0)
+    a.jcc(CC_E, leaf)
+    string_at(mut a, l, RSI, mem(RSI, l.s_buf.to_i32()))
+    a.jmp(down)
+    // it is in a buffer: is it the end of that, and is there room behind it?
+    a.bind(leaf)
+    a.mov(RBP, RAX)
+    a.mov(R11, RAX)
+    a.imul_i(R11, R11, l.strbuf_size.to_i32())
+    a.add_m(R11, mem(R15, l.v_str_bufs))
+    a.load32(RDX, mem(RSI, l.s_len.to_i32()))
+    a.cmp_m(RDX, mem(R11, l.sb_units.to_i32() + 8))
+    a.jcc(CC_NE, fresh)
+    a.cmp_m(R10, mem(R11, l.sb_units.to_i32() + 16))
+    a.jcc(CC_A, fresh)
+    a.mov(RSI, RBX)
+    a.load64(RDI, mem(R11, l.sb_units.to_i32()))
+    a.call(write)
+    a.store64(mem(R11, l.sb_units.to_i32() + 8), R10)
+    a.store32(mem(RBX, l.s_buf.to_i32()), RBP)
+    a.store32_i(mem(RBX, l.s_next.to_i32()), 0)
+    a.jmp(out)
+    a.bind(fresh)
+    a.push(R10)
+    a.mov(RBP, RSP)
+    a.sub_i(RSP, 15 * 16)
+    a.and_i(RSP, -16)
+    for x in 1..16u8 { a.store128(mem(RSP, (x - 1).to_i32() * 16), x) }
+    a.lea(RDI, mem_x(R10, R10, 0, GUARD_BYTES.to_i32()))
+    a.imm(RAX, malloc.cast_signed())
+    a.call_reg(RAX)
+    for x in 1..16u8 { a.load128(x, mem(RSP, (x - 1).to_i32() * 16)) }
+    a.mov(RSP, RBP)
+    a.pop(R10)
+    let some = a.label()
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, some)
+    // no memory: ends the process, as everywhere else (ud2)
+    a.data(0x0F)
+    a.data(0x0B)
+    a.bind(some)
+    a.mov(R11, RAX)
+    a.mov(RSI, RBX)
+    a.mov(RDI, RAX)
+    a.imm(RDX, 0)
+    a.call(write)
+    a.store64(mem(RBX, l.s_own.to_i32()), R11)
+    a.store64(mem(RBX, l.s_own.to_i32() + 8), R10)
+    a.store64(mem(RBX, l.s_own.to_i32() + 16), R10)
+    a.store32_i(mem(RBX, l.s_buf.to_i32()), -1)
+    a.store32_i(mem(RBX, l.s_next.to_i32()), WAS_LINKED.to_i32())
+    a.bind(out)
+    a.load128(0, mem(RSP, 0))
+    a.add_i(RSP, 16)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
 }
 
 /// Part of string eax from rcx to rdx, integers as `slice` or `substring` takes them: its number in rax, or -1. Changes only rax, rcx and rdx.
@@ -232,7 +411,7 @@ priv fn Vm.jit_shared_slice(vm: Vm, mut a: Asm, make: u64, sub: bool) {
     a.mov(RAX, R8)
     a.cmp(RDX, RSI)
     a.jcc(CC_E, out)
-    text_units(mut a, l, RSI, RBX)
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
     a.lea(RSI, mem_x(RSI, RCX, 1, 0))
     a.cmp_i(RDX, 1)
     a.jcc(CC_NE, many)
@@ -280,7 +459,7 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.load32(R9, mem(RBX, l.s_len.to_i32()))
     a.cmp_i(R9, TEXT_MOST.to_i32())
     a.jcc(CC_A, fail)
-    text_units(mut a, l, RSI, RBX)
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
     // rdi: whether there is a letter to change
     a.imm(RDI, 0)
     a.mov(RCX, R9)
@@ -327,10 +506,10 @@ priv fn Vm.jit_shared_case(vm: Vm, mut a: Asm, make: u64, upper: bool) {
     a.ret()
 }
 
-/// Strings eax and edx after each other: the number of the result in rax, or -1. Changes only rax, rcx and rdx.
+/// Strings eax and edx after each other, as `Vm.concat` does it: the number of the result in rax, or -1. Changes only rax, rcx, rdx and xmm0.
 priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64) {
     let l = vm.jit.layout
-    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10]
+    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
     let out = a.label()
     let fail = a.label()
@@ -349,23 +528,123 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64) {
     a.mov(RAX, R8)
     a.test(RDX, RDX)
     a.jcc(CC_E, out)
-    a.cmp_i(R10, TEXT_SHARED.to_i32())
-    a.jcc(CC_AE, fail)
+    let long = a.label()
     a.add(RDX, R10)
-    a.cmp_i(RDX, TEXT_MOST.to_i32())
-    a.jcc(CC_A, fail)
+    a.cmp_i(RDX, LINK_FROM.to_i32())
+    a.jcc(CC_AE, long)
     a.call_to(make)
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, out)
     a.mov(R8, RAX)
     // `vm.strs` has not moved
-    text_units(mut a, l, RSI, RBX)
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
     a.mov(RCX, R10)
     copy_units(mut a)
-    text_units(mut a, l, RSI, RBP)
+    text_units(mut a, l, vm.jit.flat, RSI, RBP)
     a.load32(RCX, mem(RBP, l.s_len.to_i32()))
     copy_units(mut a)
     a.mov(RAX, R8)
+    a.jmp(out)
+    // rbx and rbp are the places of the two, r8 and r9 their numbers, r10 the length of the first and rdx that of both
+    a.bind(long)
+    a.cmp_i(RDX, MAX_STRING.to_i32())
+    a.jcc(CC_A, fail)
+    a.load64(RAX, mem(R15, l.v_allocs))
+    a.cmp_m(RAX, mem(R15, l.v_threshold))
+    a.jcc(CC_AE, fail)
+    need_number(mut a, l, fail)
+    let (link, linked, other, append) = (a.label(), a.label(), a.label(), a.label())
+    a.load32(RCX, mem(RBP, l.s_len.to_i32()))
+    a.load32(RAX, mem(RBX, l.s_buf.to_i32()))
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, other)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, linked)
+    // the first is in a buffer. The second is appended if that ends there and has room
+    a.cmp_i(RCX, APPEND_MOST.to_i32())
+    a.jcc(CC_A, link)
+    a.mov(R11, RAX)
+    a.imul_i(R11, R11, l.strbuf_size.to_i32())
+    a.add_m(R11, mem(R15, l.v_str_bufs))
+    a.cmp_m(R10, mem(R11, l.sb_units.to_i32() + 8))
+    a.jcc(CC_NE, link)
+    a.cmp32_mi(mem(RBP, l.s_buf.to_i32()), -1)
+    a.jcc(CC_E, append)
+    a.cmp32_mi(mem(RBP, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, link)
+    a.bind(append)
+    a.cmp_m(RDX, mem(R11, l.sb_units.to_i32() + 16))
+    a.jcc(CC_A, fail)
+    a.load64(RDI, mem(R11, l.sb_units.to_i32()))
+    a.lea(RDI, mem_x(RDI, R10, 1, 0))
+    text_units(mut a, l, 0, RSI, RBP)
+    a.mov(R10, RDX)
+    a.mov(RAX, RCX)
+    a.shr_i(RAX, 7)
+    a.add_m(RAX, mem(R15, l.v_allocs))
+    a.store64(mem(R15, l.v_allocs), RAX)
+    copy_units(mut a)
+    a.store64(mem(R11, l.sb_units.to_i32() + 8), R10)
+    a.load32(R8, mem(RBX, l.s_buf.to_i32()))
+    a.imm(R9, 0)
+    let write = a.label()
+    a.jmp(write)
+    // units of its own: those that are short, or were a link before, become the start of a buffer
+    a.bind(other)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, fail)
+    a.cmp_i(RCX, LINK_SHORT.to_i32())
+    a.jcc(CC_AE, link)
+    a.cmp_i(R10, BUFFER_AT_ONCE.to_i32())
+    a.jcc(CC_BE, fail)
+    a.jmp(link)
+    // a link: many short ones in a row begin a buffer, and go on in it
+    a.bind(linked)
+    a.cmp_i(RCX, LINK_SHORT.to_i32())
+    a.jcc(CC_AE, link)
+    a.mov(RSI, RBX)
+    a.imm(RDI, SHORTS_IN_ROW.to_i64())
+    string_at(mut a, l, RAX, mem(RSI, l.s_next.to_i32()))
+    let look = a.label()
+    let first = a.label()
+    a.cmp32_mi(mem(RAX, l.s_buf.to_i32()), -1)
+    a.jcc(CC_E, first)
+    a.cmp32_mi(mem(RAX, l.s_next.to_i32()), 0)
+    a.jcc(CC_E, fail)
+    a.jmp(first)
+    a.bind(look)
+    a.cmp32_mi(mem(RSI, l.s_buf.to_i32()), -1)
+    a.jcc(CC_E, link)
+    a.cmp32_mi(mem(RSI, l.s_next.to_i32()), 0)
+    a.jcc(CC_E, link)
+    string_at(mut a, l, RAX, mem(RSI, l.s_next.to_i32()))
+    a.bind(first)
+    a.cmp32_mi(mem(RAX, l.s_len.to_i32()), LINK_SHORT.to_i32())
+    a.jcc(CC_AE, link)
+    string_at(mut a, l, RSI, mem(RSI, l.s_buf.to_i32()))
+    a.sub_i(RDI, 1)
+    a.jcc(CC_NE, look)
+    a.jmp(fail)
+    a.bind(link)
+    a.mov(R10, RDX)
+    a.load64(RSI, mem(R15, l.v_str_links + 8))
+    a.cmp_m(RSI, mem(R15, l.v_str_links + 16))
+    a.jcc(CC_AE, fail)
+    a.add64_mi(mem(R15, l.v_str_links + 8), 1)
+    a.bind(write)
+    take_number(mut a, l)
+    a.add64_mi(mem(R15, l.v_allocs), 1)
+    a.store64_i(mem(RCX, l.s_own.to_i32()), l.none.to_i32())
+    a.store64_i(mem(RCX, l.s_own.to_i32() + 8), 0)
+    a.store64_i(mem(RCX, l.s_own.to_i32() + 16), 0)
+    a.store32(mem(RCX, l.s_len.to_i32()), R10)
+    a.store32(mem(RCX, l.s_buf.to_i32()), R8)
+    a.store32(mem(RCX, l.s_next.to_i32()), R9)
+    for at in [l.s_mark, l.s_atom, l.s_free, l.s_keep] { a.store8_i(mem(RCX, at.to_i32()), 0) }
+    a.test(R9, R9)
+    a.jcc(CC_E, out)
+    a.load64(RDI, mem(R15, l.v_str_links))
+    a.store32(mem_x(RDI, RSI, 2, 0), RAX)
     a.jmp(out)
     a.bind(fail)
     a.imm(RAX, -1)
@@ -437,8 +716,8 @@ priv fn Vm.jit_shared_order(vm: Vm, mut a: Asm) {
     a.push(R8)
     a.push(R9)
     for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
-    text_units(mut a, l, RSI, RAX)
-    text_units(mut a, l, RDI, RDX)
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    text_units(mut a, l, vm.jit.flat, RDI, RDX)
     a.load32(R8, mem(RAX, l.s_len.to_i32()))
     a.load32(R9, mem(RDX, l.s_len.to_i32()))
     a.mov(RCX, R8)
@@ -479,7 +758,7 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
     a.mov32(RDX, RDX)
     a.imul_i(RDX, RDX, l.str_size.to_i32())
     a.add_m(RDX, mem(R15, l.v_strs))
-    text_units(mut a, l, RSI, RDX)
+    text_units(mut a, l, vm.jit.flat, RSI, RDX)
     a.load32(R8, mem(RDX, l.s_len.to_i32()))
     a.imm(RAX, 0)
     a.test(R8, R8)
@@ -558,8 +837,8 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
     for r in [RAX, RDX] { a.mov32(r, r); a.imul_i(r, r, l.str_size.to_i32()); a.add_m(r, mem(R15, l.v_strs)) }
-    text_units(mut a, l, RSI, RAX)
-    text_units(mut a, l, RDI, RDX)
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    text_units(mut a, l, vm.jit.flat, RDI, RDX)
     a.load32(R8, mem(RAX, l.s_len.to_i32()))
     a.load32(R9, mem(RDX, l.s_len.to_i32()))
     let out = a.label()
@@ -756,7 +1035,7 @@ pub fn Jc.trim_text(mut c: Jc, base: u64, id: u32) -> u32 {
     c.a.load32(RCX, mem(RDX, l.s_len.to_i32()))
     c.a.test(RCX, RCX)
     c.a.jcc(CC_E, done)
-    text_units(mut c.a, l, p, RDX)
+    text_units(mut c.a, l, c.flat, p, RDX)
     // what is neither ASCII nor above the space may be white space
     for end in 0..2 {
         if (id == N_STRING + 26 && end == 1) || (id == N_STRING + 27 && end == 0) { continue }
