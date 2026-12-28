@@ -848,15 +848,16 @@ function program(seed, keepOnly) {
 // ---------------------------------------------------------------- running
 
 let runs = 0;
-function run(command, argv, mode, time = limit) {
+function run(command, argv, mode, time = limit, piped = false) {
   return new Promise((done) => {
     // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
     const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
-    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', fd, 'pipe'] });
-    let err = '';
+    const child = spawn(command, argv, { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
+    let err = '', out = '';
+    child.stdout?.setEncoding('utf8').on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => child.kill('SIGKILL'), time);
-    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); const out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
+    child.on('close', (code, signal) => { clearTimeout(timer); closeSync(fd); if (!piped) out = readFileSync(text, 'utf8'); rmSync(text); done({ out, err, end: signal ?? code }); });
   });
 }
 
@@ -877,6 +878,12 @@ async function check(text, file) {
     for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, ['--expose-gc', file], modes[i], limit * 5) : await run(node, ['--expose-gc', file], '', limit * 5);
   }
   if (results.every((r) => r.end === 'SIGKILL')) return null;
+  // (a program may set `length` on Uint8Array.prototype. Node then writes that many bytes of a line when its output is a file, and all of it to a pipe)
+  const own = results[3];
+  if (own && (own.out !== results[0].out || own.end !== results[0].end)) {
+    const through = await run(node, ['--expose-gc', file], '', limit * 5, true);
+    if (through.out === results[0].out && through.end === results[0].end) { cut++; results[3] = through; }
+  }
   for (let i = 1; i < results.length; i++) {
     const [a, b] = [results[0], results[i]];
     if (a.out === b.out && a.end === b.end) continue;
@@ -913,8 +920,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0, broken = 0;
+let next = first, bad = 0, endless = 0, broken = 0, cut = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}${cut ? `, ${cut} where Node cuts off what it writes to a file` : ''}`);
 process.exitCode = bad ? 1 : 0;
