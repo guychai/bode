@@ -75,6 +75,26 @@ const state = { n: 0, failed: 0, changed: 0 };
 for (let i = 0; i < N; i++) step(i & 15, state, i % 10 === 0 ? (c, cb) => cb(c) : (c, cb) => cb(null, c || null));
 out.push(['step', state]);
 
+// handlers of functions that have no frame when the error comes: which one gets it, and what it sees
+function inner(i) { let at = 'a'; try { at = 'b'; if (i % 40 === 0) null.x; at = 'c'; return at; } catch (e) { return `${at}${e.name[0]}`; } }
+function middle(i, f) { let r = 'm'; try { r += f(i); if (i % 90 === 1) throw i; } catch (e) { r += `(${e})`; } finally { r += '!'; } return r; }
+function outer(i) { let list = [i]; try { list.push(middle(i, inner)); list.push(middle(i, i % 70 === 3 ? thrower : inner)); if (i % 200 === 7) undefined.y(); } catch (e) { list.push(e instanceof TypeError); } return list.join(); }
+let all = 0; const some = [];
+for (let i = 0; i < N; i++) { const t = outer(i); all += t.length; if (i % 40 === 0 || i % 90 === 1 || i % 70 === 3 || i % 200 === 7) some.push(t); }
+let mark = 0;
+for (const t of some) for (let i = 0; i < t.length; i++) mark = (mark * 31 + t.charCodeAt(i)) | 0;
+out.push(['handlers', all, some.length, mark, some.slice(0, 4)]);
+function caughtHere(f, x) { let n = 0; try { n = 1; n += f(x); } catch { n = -n; } return n; }
+function passes(x) { return x + thrower(x); }
+sum = 0;
+for (let i = 0; i < N; i++) sum += caughtHere(passes, i) + caughtHere((x) => { try { return thrower(x); } finally { sum++; } }, i);
+out.push(['caught', sum]);
+// a scope made while a handler is there
+function scoped(i) { let r = 0; try { let v = i; const f = () => v; v++; if (i % 77 === 5) throw f; { const w = v; const g = () => w + v; r = g(); } } catch (f) { r = f(); } return r; }
+sum = 0;
+for (let i = 0; i < N; i++) sum += scoped(i);
+out.push(['scoped', sum]);
+
 // garbage is collected meanwhile
 function grow(i) { let box = { i, text: `${i}` }; const get = () => box; box = { i: get().i + 1, text: get().text + i }; return get; }
 let gets = [];
@@ -90,6 +110,9 @@ const wants = [
   '["odd",10916]',
   '["side",9080573]',
   '["step",{"n":20368,"failed":262,"changed":2550}]',
+  '["handlers",35604,167,-1927452245,["0,mbT!,mbT!","1,mc(1)!,mc(1)!","3,mc!,m3!","7,mc!,mc!,true"]]',
+  '["caught",13361970]',
+  '["scoped",8945709]',
 ];
 for (let i = 0; i < wants.length; i++) assert.strictEqual(JSON.stringify(out[i]), wants[i]);
 assert.strictEqual(out.at(-1)[1], Array.from({ length: 61 }, (_, i) => i * 997 + 1).slice(0, gets.length).join());
