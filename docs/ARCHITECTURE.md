@@ -372,6 +372,9 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - The library's own promises (`sys.newPromise`, `sys.settlePromise`, `sys.soon`; `Deferred` in `internal/webstreams/util.js`) have no resolving functions, and
   machine code makes and fulfils them (`jit_promises` in `jit_gen.blood`). Where one coroutine or function waits, the job goes from there straight into
   `vm.jobs`. A value that is an object has to be known to have no `then`.
+- The queue of jobs runs in machine code (`jit_jobs.blood`): `then` with a function, `finally`, resolving functions, thenables, and async functions that go on. It leaves for one job at a time when that needs
+  the interpreter. Jobs that were queued meanwhile take the places of those that are done, if there are no more of them than before, so that a chain does not go through `drain_jobs` for
+  each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
@@ -1403,6 +1406,14 @@ included. Its values get the slots they would have after a real call, and no fra
 the way out (`write_builds`), before an exit gives its number: traces, `arguments`, the debugger and the interpreter find what they always do. A function that
 turns out to need its frame each time is made again without this.
 
+What would be in the frame has another place until then. A scope that such a function makes, for variables that its closures keep, is named by a word for each depth of calls (`WORDS_SCOPES`,
+`Jc.set_scope`): all that could collect garbage or run other machine code makes the frames first. Handlers of `try` are noted with the depth they belong to (`Try.level`). Where either changes, the
+frames to be made are other ones from there on (`renew_build`). Loops are not done like this, but a function that has one only on some ways can be a part of others until it gets there.
+
+How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
+compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
+made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+
 **Methods that stay.** Code that calls a method of a prototype would have to compare its value each time. Instead it *pins* the property (`jit_pin`): the flag `F_PINNED` makes
 every store go through `replace_prop_at`, which reshapes the prototype and so advances `vm.epoch`, and the code only looks at the epoch. A property that was changed once is `F_LOOSE` and never pinned
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
@@ -1426,6 +1437,10 @@ machine code is made for that scope: it compares the scope's number where it beg
 flags are numbers in the code and functions of the module are called without a look at which they are. A function that turns up in a second outermost scope starts over and
 does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
 calls `jit_outdate`.
+
+**Integers beside their doubles.** A number is a double, and the word of its tag has room for 32 bits more. Machine code that stores an integer writes it there as well (`store_slot`), and code that needs
+an integer takes it from there and compares it with the double (`need_int`), which is faster than turning the double into one. Nobody else has to write it: if the two do not agree, code out of
+the way finds the integer as before (`write_mends`).
 
 **Values in memory** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).

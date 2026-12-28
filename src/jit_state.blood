@@ -114,9 +114,10 @@ pub struct Version {
     tries: Vec<Try>
 }
 
-/// A handler of exceptions that `vm.handlers` does not have yet (jit_iter.blood): its instruction, and the last slot of what it gets.
+/// A handler of exceptions that `vm.handlers` does not have yet (jit_iter.blood): its instruction, and the last slot of what it gets, counted from
+/// where the locals of its function begin. `level` calls without a frame lead to that function.
 @derive(Copy, Eq)
-pub struct Try { to: u32, top: u32 }
+pub struct Try { to: u32, top: u32, level: u32 }
 
 /// Code that enters such handlers and leaves.
 pub struct Tail { label: u32, tries: Vec<Try> }
@@ -155,7 +156,7 @@ pub struct JitFun {
     sides: u32
     /// `vm.epoch` when it was compiled first.
     epoch: u32
-    /// Whether it can be a part of its callers' code: 0 when that was not looked at, 1 no, 2 yes. How often it returns.
+    /// Whether it can be a part of its callers' code: 0 when that was not looked at, 1 no, 2 yes, 3 only in functions that have grown. How often it returns.
     fits: u8 = 0
     returns: u32 = 0
     /// Constants of the outermost scope are taken for what they are (Vm.jit_in_root).
@@ -197,6 +198,8 @@ pub struct Level {
     high: u64 = 0
     /// The slot of the function that was called, or 0.
     base: u64 = 0
+    /// It has made a scope, and the present one is in the word that belongs to it (`Jc.set_scope`), without a frame.
+    scoped: bool = false
     /// Called by `new`; and the slot of new.target, 0 for that of the frame there is.
     news: bool = false
     target: u64 = 0
@@ -217,6 +220,7 @@ pub fn copy_levels(all: Vec<Level>) -> Vec<Level> { let r: Vec<Level> = Vec.with
 pub const WAY_STEP: u8 = 0
 pub const WAY_GETTER: u8 = 1
 pub const WAY_KEY: u8 = 2
+pub const WAY_AWAIT: u8 = 3
 
 pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u64, undef: bool, at: Level, outer: Vec<Level>, slots: Vec<Slot>, facts: Vec<Fact>, tries: Vec<Try> }
 
@@ -299,6 +303,10 @@ pub struct Jc {
     taken: u64 = 0
     /// The function in `vm.jit.funs` that should not have been made part of its caller: the piece is made again without.
     solid: u32 = NONE
+    /// It may have as much of other functions as there is room for.
+    big: bool = false
+    /// The function whose growth would make a part of the code out of what the present instruction calls, NONE if there is no such call.
+    grows: u32 = NONE
     /// Shapes whose properties are known, and how many objects got a number (jit_alloc.blood).
     known: Vec<Known> = []
     /// Arrays made here: what their elements were like.
@@ -309,10 +317,14 @@ pub struct Jc {
     /// Handlers that are still to be entered, the innermost last. Whatever can throw or leave enters them.
     tries: Vec<Try> = []
     tails: Vec<Tail> = []
+    mends: Vec<Mend> = []
     /// The last exit made, which the same instruction can use again while nothing has moved.
     last_exit: (u32, u8, u32, u32)
     moves: u32 = 0
     leave: u64
+    /// As in `JitState`.
+    await_out: u64
+    async_out: u64
     call: u64
     truth: u64
     same: u64
@@ -586,7 +598,52 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
 /// Writes the value of slot `i`, wherever it is, to `to`.
 pub fn Jc.store_slot(mut c: Jc, to: Mem, i: u64) {
     let s = c.slots[i]
-    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) } else { c.store(to, s) }
+    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) }
+    else if s.at == AT_REG && s.ty == TY_INT {
+        // (one that is too large is found not to match)
+        c.a.mov32(RAX, s.reg)
+        c.a.shl_i(RAX, 32)
+        c.a.add_i(RAX, c.l.num.to_i32())
+        c.a.store64(to, RAX)
+        c.a.from_int(0, s.reg)
+        c.a.fstore(to.plus(8), 0)
+    } else if s.at == AT_CONST && s.k is .Num(x) && small_int(x) {
+        c.a.imm(RAX, (x.to_i64() << 32) + c.l.num.to_i64())
+        c.a.store64(to, RAX)
+        if x == 0.0 { c.a.store64_i(to.plus(8), 0) } else { c.a.imm(RAX, std.f64.to_bits(x).cast_signed()); c.a.store64(to.plus(8), RAX) }
+    } else { c.store(to, s) }
+}
+
+/// An integer that is read from memory at `at` into `r`, and was not found beside the double: `out` if it is none.
+@derive(Copy)
+pub struct Mend { label: u32, back: u32, at: Mem, r: u8, out: u32 }
+
+/// r = the integer at `at`, a number, or a jump to `out` as from `exact_int`.
+///
+/// Numbers are doubles, and a counter in an object would wait for two conversions each time, about 20 cycles. So machine code writes integers a second
+/// time into the four bytes before the double, which mean nothing to anyone else and may hold anything. What is there is used at once, and whether the
+/// double is the same number is found out beside that: the CPU does not wait for a jump that it foresees.
+priv fn Jc.int_at(mut c: Jc, r: u8, at: Mem, out: u32) {
+    let (label, back) = (c.a.label(), c.a.label())
+    c.a.load32_s(r, at.plus(4))
+    c.a.from_int(0, r)
+    c.a.fbits(RAX, 0)
+    c.a.cmp_m(RAX, at.plus(8))
+    c.a.jcc(CC_NE, label)
+    c.a.bind(back)
+    c.mends.push(Mend { label, back, at, r, out })
+}
+
+priv fn Jc.write_mends(mut c: Jc) {
+    for k in 0..c.mends.len() {
+        let m = c.mends[k]
+        c.a.bind(m.label)
+        c.a.fload(1, m.at.plus(8))
+        c.exact_int(m.r, 1, m.out)
+        // it is there the next time
+        c.a.store32(m.at.plus(4), m.r)
+        c.a.jmp(m.back)
+    }
 }
 
 /// Puts the value of slot `i` into an object that may have been there for long: a property, an element, a variable of a scope. All such
@@ -723,12 +780,23 @@ priv fn Jc.box_from(mut c: Jc, i: u64, halves: bool) {
 }
 
 /// Before something is stored into an object: values that were left there are read now.
-pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT_MEM { c.box_up(i) } } }
+pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT_MEM { c.box_halves(i) } } }
 
 /// Before temporaries change places: none may depend on its home, or on that of another one.
 pub fn Jc.uproot(mut c: Jc, n: u64) {
+    // one of them must not send another one back to its home
+    for i in c.slots.len() - n..c.slots.len() { let r = c.register(i); if r != NO_REG { c.pin(r) } }
     for i in c.slots.len() - n..c.slots.len() {
-        if c.slots[i].at == AT_HOME { c.box_up(i); c.slots[i].dirty = true }
+        let left: u32 = 0
+        for r in POOL { if c.pins & reg_bit(r) == 0 { left += 1 } }
+        if c.slots[i].at == AT_HOME && left < 3 {
+            let x = c.take_x()
+            let from = c.home(i)
+            c.a.load128(x, from)
+            c.hold(x + 16)
+            c.slots[i].at = AT_BOX
+            c.slots[i].reg = x
+        } else if c.slots[i].at == AT_HOME { c.box_up(i); c.slots[i].dirty = true }
         else if c.slots[i].at == AT_SLOT && c.slots[i].disp.to_u64() >= c.fixed() { c.box_up(i) }
         c.slots[i].dirty = true
     }
@@ -927,10 +995,19 @@ pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
 pub fn Jc.need_int(mut c: Jc, i: u64) -> bool {
     if !c.need(i, TY_NUM) { return false }
     if c.slots[i].ty == TY_INT { return true }
-    let x = c.xmm(i)
-    let r = c.take()
-    let out = c.side(JR_RANGE)
-    c.exact_int(r, x, out)
+    let r: u8 = 0
+    if c.slots[i].at == AT_MEM && c.noted(JR_RANGE) == 0 {
+        c.pin(c.slots[i].reg)
+        r = c.take()
+        let out = c.side(JR_RANGE)
+        let at = c.place(i)
+        c.int_at(r, at, out)
+    } else {
+        let x = c.xmm(i)
+        r = c.take()
+        let out = c.side(JR_RANGE)
+        c.exact_int(r, x, out)
+    }
     c.narrow(i, r)
     let Seen { at, id, disp } = c.seen
     if at == i.to_u32() {
@@ -1003,7 +1080,7 @@ pub fn Jc.side(mut c: Jc, why: u8) -> u32 {
 
 pub fn Jc.new_exit(mut c: Jc, kind: u8, why: u8) -> u32 {
     let op = c.op
-    c.exits.push(JitExit { fun: c.at.fun, owner: c.owner, pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false })
+    c.exits.push(JitExit { fun: c.at.fun, owner: c.owner, pc: c.pc, kind, why, fresh: has_cache(op), count: 0, op, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false, grows: false })
     c.resumes.push((NONE, NONE))
     c.first_exit + (c.exits.len() - 1).to_u32()
 }
@@ -1034,6 +1111,7 @@ pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>) {
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
+    c.write_mends()
     if c.lazy != 0 {
         for k in 0..c.stubs.len() {
             c.a.bind(c.stubs[k].label)
@@ -1063,7 +1141,7 @@ pub fn Jc.write_stubs(mut c: Jc) {
     for k in 0..c.tails.len() {
         c.a.bind(c.tails[k].label)
         // rax and rdx are for `leave`
-        c.write_tries(c.tails[k].tries, RBX)
+        c.write_tries(c.tails[k].tries, 0, RBX)
         c.a.jmp_to(c.leave)
     }
 }
