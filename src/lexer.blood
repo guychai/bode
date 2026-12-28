@@ -110,6 +110,7 @@ pub struct StrPool {
     text: Vec<u16>
     ends: Vec<u32>
     hashes: Vec<u32>
+    /// By `quick_hash`.
     index: NameIndex
 }
 
@@ -125,7 +126,9 @@ priv fn StrPool.from(p: StrPool, i: u64) -> u64 { if i == 0 { 0 } else { p.ends[
 pub fn StrPool.get(p: StrPool, id: u32) -> [u16] { p.text[p.from(id.to_u64())..p.ends[id.to_u64()].to_u64()] }
 
 pub fn StrPool.intern(mut p: StrPool, s: Vec<u16>) -> u32 {
-    let h = text_hash(s.view_of())
+    let q: u64 = 0
+    for c in s { q = quick_step(q, c.to_u64()) }
+    let h = quick_hash(q)
     let at = h.to_u64()
     loop {
         let id = p.index.next(h, mut at)
@@ -133,21 +136,33 @@ pub fn StrPool.intern(mut p: StrPool, s: Vec<u16>) -> u32 {
         if p.get(id) == s.view_of() { return id }
     }
     p.text.append_copy(s)
-    p.added(h)
+    p.added(text_hash(s.view_of()), h)
 }
 
+/// A hash that a loop over the characters of a name makes on its way, and its end.
+@inline @overflow(wrap)
+priv fn quick_step(h: u64, c: u64) -> u64 { (h << 5) - h + c }
+@inline
+priv fn quick_hash(h: u64) -> u32 { let x = h.wrapping_mul(0x9E3779B97F4A7C15); ((x ^ (x >> 29)) >> 16 & 0xFFFFFFFF).to_u32() }
+
 /// The end of `text` has a new name.
-priv fn StrPool.added(mut p: StrPool, h: u32) -> u32 {
+priv fn StrPool.added(mut p: StrPool, h: u32, quick: u32) -> u32 {
     let id = p.ends.len().to_u32()
     p.ends.push(p.text.len().to_u32())
     p.hashes.push(h)
-    p.index.add(h, id)
+    p.index.add(quick, id)
     id
 }
 
 /// Interns ASCII text, such as nearly all names.
 pub fn StrPool.intern_ascii(mut p: StrPool, s: [u8]) -> u32 {
-    let h = ascii_hash(s)
+    let q: u64 = 0
+    for c in s { q = quick_step(q, c.to_u64()) }
+    p.intern_name(s, quick_hash(q))
+}
+
+/// The same with the hash.
+priv fn StrPool.intern_name(mut p: StrPool, s: [u8], h: u32) -> u32 {
     let at = h.to_u64()
     loop {
         let id = p.index.next(h, mut at)
@@ -155,7 +170,7 @@ pub fn StrPool.intern_ascii(mut p: StrPool, s: [u8]) -> u32 {
         if p.is_ascii(id, s) { return id }
     }
     for c in s { p.text.push(c.to_u16()) }
-    p.added(h)
+    p.added(ascii_hash(s), h)
 }
 
 @inline
@@ -296,6 +311,10 @@ pub struct Lexer {
     token_at: u64 = 0
     /// The source ended inside a token that may span lines.
     unfinished: bool = false
+    /// The token that `Parser.peek` read last: from where, and where it ended.
+    ahead: Token = Token {}
+    ahead_from: u64 = 0xFFFFFFFFFFFFFFFF
+    ahead_to: u64 = 0
 }
 
 pub fn Lexer.new(move src: Vec<u8>) -> Lexer {
@@ -413,7 +432,13 @@ pub fn Lexer.skip_trivia(mut l: Lexer) -> bool fails { SyntaxError } {
     let n = l.src.len()
     while l.pos < n {
         let b = l.src[l.pos]
-        if b == ' ' || b == '\t' || b == 0x0B || b == 0x0C {
+        if b == ' ' {
+            let p = l.pos + 1
+            while p < n && l.src[p] == ' ' { p += 1 }
+            l.pos = p
+        } else if b > '/' && b < 0x80 && b != '<' {
+            break
+        } else if b == '\t' || b == 0x0B || b == 0x0C {
             l.pos += 1
         } else if b == '\n' || b == '\r' {
             nl = true
@@ -422,7 +447,9 @@ pub fn Lexer.skip_trivia(mut l: Lexer) -> bool fails { SyntaxError } {
             if l.peek_at(2) == '#' || l.peek_at(2) == '@' { l.note_magic() }
             l.pos += 2
             while l.pos < n {
-                while l.pos < n && l.src[l.pos] < 0x80 && l.src[l.pos] != '\n' && l.src[l.pos] != '\r' { l.pos += 1 }
+                let p = l.pos
+                while p < n { let x = l.src[p]; if x >= 0x80 || x == '\n' || x == '\r' { break }; p += 1 }
+                l.pos = p
                 if l.pos >= n { break }
                 let (c, len) = l.cp_at(l.pos)
                 if is_line_terminator(c) { break }
@@ -432,6 +459,10 @@ pub fn Lexer.skip_trivia(mut l: Lexer) -> bool fails { SyntaxError } {
             l.pos += 2
             let closed = false
             while l.pos < n {
+                let p = l.pos
+                while p < n { let x = l.src[p]; if x >= 0x80 || x == '*' || x == '\n' || x == '\r' { break }; p += 1 }
+                l.pos = p
+                if p >= n { break }
                 if l.src[l.pos] == '*' && l.peek_at(1) == '/' {
                     l.pos += 2
                     closed = true
@@ -480,6 +511,7 @@ pub fn Lexer.next(mut l: Lexer) -> Token fails { SyntaxError } {
         return Token { kind: TK_EOF, end: start.to_u32(), ..t }
     }
     let b = l.src[l.pos]
+    if b < 0x80 && is_id_start(b.to_u32()) { return l.scan_ident(t)? }
     if b == '"' || b == '\'' {
         return l.scan_string(t, b)?
     }
@@ -499,9 +531,9 @@ pub fn Lexer.next(mut l: Lexer) -> Token fails { SyntaxError } {
         }
         return Token { kind: TK_PUNCT, op: P_HASH, end: l.pos.to_u32(), ..t }
     }
-    let (c, _) = l.cp_at(l.pos)
-    if is_id_start(c) || b == '\\' {
-        return l.scan_ident(t)?
+    if b >= 0x80 || b == '\\' {
+        let (c, _) = l.cp_at(l.pos)
+        if is_id_start(c) || b == '\\' { return l.scan_ident(t)? }
     }
     l.scan_punct(t)?
 }
@@ -587,9 +619,16 @@ priv fn Lexer.read_unicode_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
 priv fn Lexer.scan_ident(mut l: Lexer, t: Token) -> Token fails { SyntaxError } {
     // nearly all names are plain ASCII
     let end = l.pos
-    while end < l.src.len() && l.src[end] < 0x80 && is_id_part(l.src[end].to_u32()) { end += 1 }
-    if end > l.pos && (end == l.src.len() || (l.src[end] < 0x80 && l.src[end] != '\\')) && is_id_start(l.src[l.pos].to_u32()) {
-        let id = l.pool.intern_ascii(l.src[l.pos..end])
+    let n = l.src.len()
+    let q: u64 = 0
+    while end < n {
+        let x = l.src[end]
+        if x >= 0x80 || !is_id_part(x.to_u32()) { break }
+        q = quick_step(q, x.to_u64())
+        end += 1
+    }
+    if end > l.pos && (end == n || (l.src[end] < 0x80 && l.src[end] != '\\')) && is_id_start(l.src[l.pos].to_u32()) {
+        let id = l.pool.intern_name(l.src[l.pos..end], quick_hash(q))
         l.pos = end
         return Token { kind: TK_NAME, end: end.to_u32(), sval: id, ..t }
     }
@@ -830,6 +869,20 @@ priv fn Lexer.scan_string(mut l: Lexer, t: Token, quote: u8) -> Token fails { Sy
             let r = l.read_escape(mut out, false)?
             if r == 1 { legacy = true }
             continued = l.src[l.pos - 1] == '\n' || l.src[l.pos - 1] == '\r'
+            continue
+        }
+        if b < 0x80 {
+            // as far as it is plain
+            let p = l.pos
+            let n = l.src.len()
+            while p < n { let x = l.src[p]; if x >= 0x80 || x == quote || x == '\\' || x == '\n' || x == '\r' { break }; p += 1 }
+            if out.len() == 0 && p < n && l.src[p] == quote {
+                let id = l.pool.intern_ascii(l.src[l.pos..p])
+                l.pos = p + 1
+                return Token { kind: TK_STR, end: l.pos.to_u32(), sval: id, legacy_octal: legacy, ..t }
+            }
+            for i in l.pos..p { out.push(l.src[i].to_u16()) }
+            l.pos = p
             continue
         }
         let (c, len) = l.cp_at(l.pos)

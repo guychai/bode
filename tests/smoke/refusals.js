@@ -1,0 +1,187 @@
+// What errors say when an object refuses something: one that is frozen, a proxy, a typed array and so on. The expected texts, in refusals.txt, are
+// those of Node: `node tests/smoke/refusals.js --write` writes them.
+'use strict';
+const fs = require('fs'), path = require('path');
+const lines = [];
+const show = (name, f) => { let r; try { r = f(); } catch (e) { r = e.name + ': ' + e.message; } lines.push(require('util').format(name, r).replaceAll('\n', '\\n')); };
+{
+  const o = Object.freeze({ a: 1 }), arr = Object.freeze([1]);
+  show('defineProperties', () => Object.defineProperties(o, { b: { value: 1 } }));
+  show('dp a', () => Object.defineProperty(o, 'a', { value: 2 }));
+  show('reflect', () => Reflect.defineProperty(o, 'b', { value: 2 }));
+  show('proxy', () => Object.defineProperty(new Proxy(o, {}), 'b', { value: 2 }));
+  show('proxy trap', () => Object.defineProperty(new Proxy({}, { defineProperty() { return false; } }), 'b', { value: 2 }));
+  show('arr len', () => Object.defineProperty(arr, 'length', { value: 0 }));
+  show('arr idx', () => Object.defineProperty(arr, 0, { value: 5 }));
+  show('ta', () => Object.defineProperty(new Uint8Array(2), 5, { value: 5 }));
+  show('ta1', () => Object.defineProperty(new Uint8Array(2), 1, { value: 5, writable: false }));
+  show('ta -0', () => Object.defineProperty(new Uint8Array(2), '-0', { value: 5 }));
+  show('ta 1.5', () => Object.defineProperty(new Uint8Array(2), '1.5', { value: 5 }));
+  show('ta acc', () => Object.defineProperty(new Uint8Array(2), 1, { get() {} }));
+  show('class static', () => { class A { static { Object.freeze(this); } static x = 1; } });
+  show('class field', () => { class B { constructor() { Object.preventExtensions(this); } } class A extends B { x = 1; } new A(); });
+  show('class field computed', () => { class B { constructor() { Object.preventExtensions(this); } } class A extends B { ['y' + 1] = 1; 5 = 2; } new A(); });
+  show('private', () => { class B { constructor(o) { return o; } } class A extends B { #x = 1; } new A(o); });
+  show('ns', () => Object.defineProperty(Object.preventExtensions(function f() {}), 'zz', { get() {} }));
+  show('getter', () => o.__defineGetter__('zz', () => 1));
+  show('setter', () => o.__defineSetter__('zz', () => 1));
+  show('getter a', () => o.__defineGetter__('a', () => 1));
+  show('capture', () => Error.captureStackTrace(o));
+  show('from', () => Array.from.call(function () { return Object.freeze([]); }, [1]));
+  show('species', () => { const a = [1]; a.constructor = { [Symbol.species]: function () { return Object.freeze([]); } }; return a.map((x) => x); });
+  show('concat', () => { const a = [1]; a.constructor = { [Symbol.species]: function () { return Object.freeze([]); } }; return a.concat([1]); });
+  show('of', () => Array.of.call(function () { return Object.freeze({}); }, 1));
+  show('json', () => JSON.parse('{"a":1,"b":2}', function (k, v) { if (k === 'a') Object.freeze(this); return v; }));
+  show('groupBy', () => Object.fromEntries([['a', 1]]).a);
+}
+{
+  const no = (t) => new Proxy({ a: 1 }, { [t]: () => false });
+  show('set', () => { no('set').x = 1; });
+  show('delete', () => delete no('deleteProperty').x);
+  show('setProto', () => Object.setPrototypeOf(no('setPrototypeOf'), null));
+  show('prevent', () => Object.preventExtensions(no('preventExtensions')));
+  show('freeze', () => Object.freeze(no('preventExtensions')));
+  show('freeze2', () => Object.freeze(no('defineProperty')));
+  show('seal2', () => Object.seal(no('defineProperty')));
+  show('ownKeys', () => Object.keys(no('ownKeys')));
+  show('gopd', () => Object.getOwnPropertyDescriptor(no('getOwnPropertyDescriptor'), 'a'));
+  show('getProto', () => Object.getPrototypeOf(no('getPrototypeOf')));
+  show('construct', () => new (new Proxy(function () {}, { construct: () => 1 }))());
+  show('delete frozen', () => delete Object.freeze({ a: 1 }).a);
+  show('delete arr', () => delete [].length);
+  show('set frozen', () => { Object.freeze({ a: 1 }).a = 2; });
+  show('set getter', () => { ({ get a() { return 1; } }).a = 2; });
+  show('arr push', () => Object.freeze([1]).push(2));
+  show('arr pop', () => Object.freeze([1]).pop());
+  show('arr shift', () => Object.freeze([1]).shift());
+  show('arr unshift', () => Object.freeze([1]).unshift(1));
+  show('arr splice', () => Object.freeze([1]).splice(0, 1));
+  show('sort', () => Object.freeze([2, 1]).sort());
+  show('reverse', () => Object.freeze([2, 1]).reverse());
+  show('fill', () => Object.freeze([2, 1]).fill(1));
+  show('copyWithin', () => Object.freeze([2, 1]).copyWithin(0, 1));
+  show('length', () => { Object.freeze([1]).length = 0; });
+  show('push sealed', () => Object.seal([1]).push(1));
+  show('pop sealed', () => Object.seal([1]).pop());
+  show('prim', () => { 'abc'.x = 1; });
+  show('str idx', () => { 'abc'[0] = 'x'; });
+  show('str obj', () => { new String('abc')[0] = 'x'; });
+  show('fn name', () => { (function f() {}).name = 1; });
+  show('undefined', () => { undefined.x = 1; });
+  show('assign', () => Object.assign(Object.freeze({ a: 1 }), { a: 2 }));
+  show('assign new', () => Object.assign(Object.freeze({ a: 1 }), { b: 2 }));
+  show('proto', () => { Object.freeze({}).__proto__ = {}; });
+  show('setProto frozen', () => Object.setPrototypeOf(Object.freeze({}), {}));
+  show('cyclic', () => { const a = {}; Object.setPrototypeOf(a, Object.create(a)); });
+  show('Object.prototype', () => Object.setPrototypeOf(Object.prototype, {}));
+  show('defprops desc', () => Object.defineProperty({}, 'a', { get() {}, value: 1 }));
+  show('desc not obj', () => Object.defineProperty({}, 'a', 1));
+  show('getter not fn', () => Object.defineProperty({}, 'a', { get: 1 }));
+  show('on prim', () => Object.defineProperty(1, 'a', {}));
+  show('module ns', () => { Reflect.defineProperty(1, 'a', {}); });
+}
+{
+  class Foo {} class Bar extends Array {} class Baz { get [Symbol.toStringTag]() { return 'Tagged'; } }
+  const kinds = { obj: () => ({}), nul: () => Object.create(null), foo: () => new Foo(), arr: () => [], bar: () => new Bar(), baz: () => new Baz(), str: () => new String('abc'), num: () => new Number(1), bool: () => new Boolean(true), sym: () => Object(Symbol('q')), big: () => Object(1n), date: () => new Date(0), re: () => /a/g, map: () => new Map(), set: () => new Set(), wm: () => new WeakMap(), err: () => new TypeError('boo'), prom: () => Promise.resolve(), fn: () => function g() {}, arrow: () => (a) => a, cls: () => class Q {}, bound: () => (function g() {}).bind(), native: () => Math.max, ab: () => new ArrayBuffer(1), u8: () => new Uint8Array(1), dv: () => new DataView(new ArrayBuffer(1)), args: () => (function () { return arguments; })(), gen: () => (function* () {})(), json: () => JSON, math: () => Math, glob: () => Object.create(globalThis), proxy: () => new Proxy({}, {}), pfn: () => new Proxy(function () {}, {}), ctorless: () => ({ constructor: undefined }), ctorstr: () => ({ constructor: 'x' }), own: () => ({ constructor: { name: 'Own' } }), intl: () => new Intl.NumberFormat() };
+  for (const k in kinds) {
+    const o = kinds[k]();
+    show(k + ' ro', () => { Object.defineProperty(o, 'zz', { value: 1 }); o.zz = 2; });
+    show(k + ' del', () => delete o.zz);
+    show(k + ' get', () => { Object.defineProperty(o, 'yy', { get() {} }); o.yy = 2; });
+    show(k + ' call', () => o.nope());
+  show(k + ' iter', () => { [...o]; return 'ok'; });
+  show(k + ' new', () => { new o(); return 'ok'; });
+  }
+  for (const [n, v] of Object.entries({ s: 'abc', n: 5, b: true, y: Symbol('d'), i: 7n })) { show(n + ' set', () => { v.zz = 1; });
+  show(n + ' idx', () => { v[1] = 1; });
+  show(n + ' idx9', () => { v[9] = 1; });
+  show(n + ' del', () => delete v[0]);
+  show(n + ' in', () => 'a' in v);
+  show(n + ' inst', () => 1 instanceof v); }
+  const r = Reflect; for (const m of Reflect.ownKeys(r)) if (typeof r[m] === 'function') show('Reflect.' + m, () => r[m](1, 'a', []));
+}
+{
+  const fixed = Object.freeze({ a: 1 });
+  const shut = Object.preventExtensions({ a: 1 });
+  const lock = Object.defineProperty({}, 'a', { value: 1 });
+  const lockw = Object.defineProperty({}, 'a', { value: 1, writable: true });
+  const acc = Object.defineProperty({}, 'a', { get: undefined, set: undefined });
+  const P = (t, h) => new Proxy(t, h);
+  show('gpo type', () => Object.getPrototypeOf(P({}, { getPrototypeOf: () => 1 })));
+  show('gpo fixed', () => Object.getPrototypeOf(P(shut, { getPrototypeOf: () => Array.prototype })));
+  show('spo false', () => Object.setPrototypeOf(P({}, { setPrototypeOf: () => false }), null));
+  show('spo true', () => Object.setPrototypeOf(P(shut, { setPrototypeOf: () => true }), null));
+  show('ext', () => Object.isExtensible(P({}, { isExtensible: () => false })));
+  show('ext2', () => Object.isExtensible(P(shut, { isExtensible: () => true })));
+  show('pe', () => Object.preventExtensions(P({}, { preventExtensions: () => true })));
+  show('pe false', () => Object.preventExtensions(P({}, { preventExtensions: () => false })));
+  const G = (t, r) => Object.getOwnPropertyDescriptor(P(t, { getOwnPropertyDescriptor: () => r }), 'a');
+  show('god type', () => G({}, 1));
+  show('god undef', () => G(lock, undefined));
+  show('god shut', () => G(shut, undefined));
+  show('god incompatible', () => G(lock, { value: 2, configurable: false }));
+  show('god new', () => G(Object.preventExtensions({}), { value: 2, configurable: true }));
+  show('god nonconf', () => G({}, { value: 2, configurable: false }));
+  show('god nonconf2', () => G({ a: 1 }, { value: 1, configurable: false, writable: true, enumerable: true }));
+  show('god nonwritable', () => G(lockw, { value: 1, configurable: false, writable: false }));
+  const D = (t, d, r = true) => Object.defineProperty(P(t, { defineProperty: () => r }), 'a', d);
+  show('def false', () => D({}, { value: 1 }, false));
+  show('def shut', () => D(Object.preventExtensions({}), { value: 1, configurable: true }));
+  show('def nonconf', () => D({}, { value: 1, configurable: false }));
+  show('def nonconf2', () => D({ a: 1 }, { value: 1, configurable: false }));
+  show('def incompatible', () => D(lock, { value: 3 }));
+  show('def nonwritable', () => D(lockw, { value: 1, configurable: false, writable: false }));
+  show('has', () => 'a' in P(lock, { has: () => false }));
+  show('has shut', () => 'a' in P(shut, { has: () => false }));
+  show('get', () => P(lock, { get: () => 5 }).a);
+  show('get acc', () => P(acc, { get: () => 5 }).a);
+  show('set false', () => { P({}, { set: () => false }).a = 1; });
+  show('set', () => { P(lock, { set: () => true }).a = 5; });
+  show('set acc', () => { P(acc, { set: () => true }).a = 5; });
+  show('set below', () => { Object.create(P({}, { set: () => false })).a = 1; });
+  show('set define', () => { P({}, { defineProperty: () => false }).a = 1; });
+  show('set define has', () => { P({ a: 1 }, { defineProperty: () => false }).a = 1; });
+  show('set target', () => { P(fixed, {}).a = 5; });
+  show('set target new', () => { P(fixed, {}).b = 5; });
+  show('set twice', () => { P(P({}, { set: () => false }), {}).a = 5; });
+  show('del false', () => delete P({}, { deleteProperty: () => false }).a);
+  show('del', () => delete P(lock, { deleteProperty: () => true }).a);
+  show('del shut', () => delete P(shut, { deleteProperty: () => true }).a);
+  show('del target', () => delete P(fixed, {}).a);
+  const K = (t, k) => Reflect.ownKeys(P(t, { ownKeys: () => k }));
+  show('keys type', () => K({}, 1));
+  show('keys item', () => K({}, [1]));
+  show('keys item2', () => K({}, [{}]));
+  show('keys twice', () => K({}, ['a', 'a']));
+  show('keys missing', () => K(lock, []));
+  show('keys shut', () => K(shut, []));
+  show('keys more', () => K(shut, ['a', 'b']));
+  show('construct', () => new (P(function() {}, { construct: () => 1 }))());
+  show('construct str', () => new (P(function() {}, { construct: () => 'x' }))());
+  show('construct undefined', () => new (P(function() {}, { construct() {} }))());
+  show('trap type', () => P({}, { get: 1 }).a);
+  show('trap type2', () => P({}, { has: {} }) && 'a' in P({}, { has: {} }));
+  show('symbol', () => delete P(Object.freeze({ [Symbol('q')]: 1 }), { deleteProperty: () => false })[Symbol('q')]);
+  const { proxy, revoke } = Proxy.revocable({}, {}); revoke();
+  show('revoked get', () => proxy.a);
+  show('revoked set', () => { proxy.a = 1; });
+  show('revoked has', () => 'a' in proxy);
+  show('revoked del', () => delete proxy.a);
+  show('revoked keys', () => Object.keys(proxy));
+  show('revoked def', () => Object.defineProperty(proxy, 'a', {}));
+  show('revoked proto', () => Object.getPrototypeOf(proxy));
+  show('revoked god', () => Object.getOwnPropertyDescriptor(proxy, 'a'));
+  show('revoked spo', () => Object.setPrototypeOf(proxy, null));
+  show('revoked ext', () => Object.isExtensible(proxy));
+  show('revoked pe', () => Object.preventExtensions(proxy));
+  show('revoked arr', () => Array.isArray(proxy));
+  show('revoked new', () => new Proxy(proxy, {}) && 'fine');
+  show('new', () => new Proxy(1, {}));
+  show('new call', () => Proxy({}, {}));
+}
+const file = path.join(__dirname, 'refusals.txt');
+if (process.argv[2] === '--write') fs.writeFileSync(file, lines.join('\n') + '\n');
+const want = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+for (let i = 0; i < Math.max(want.length, lines.length); i++) {
+  if (lines[i] !== want[i]) { console.error(`${lines[i]}\n  expected: ${want[i]}`); process.exitCode = 1; }
+}
