@@ -692,7 +692,7 @@ const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 const notes = []; let jobs = 0, works = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
-const gate = new Promise((f) => setTimeout(f, 1, "gate"));
+const gate = new Promise((f) => setImmediate(f, "gate"));
 process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
