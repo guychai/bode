@@ -861,7 +861,7 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
   with an offset that begin like a month (`0809+05`). We follow the standard. Error messages are V8's.
 - `sys.temporal(what, ...)` in `temporal_intl.blood` is what `lib/internal/intl` takes from here.
 
-`lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`: the compiler takes no file over 8 MiB.
+`lib/` is embedded by generated files, `node_lib.blood` and `node_lib_0.blood` to `node_lib_7.blood`, of which only those that changed are compiled again.
 
 ## SQLite and Web Storage
 
@@ -1489,8 +1489,8 @@ of children come last in a turn either way.
 
 ## Blood details that are easy to get wrong
 
-- One source file must stay below about 8 MB, or the compiler stops with "inconsistent access input". That is why
-  `tools/gen_lib.mjs` spreads the library over eight files.
+- `node tools/bloodtest.mjs` tries most of this, and what `src/` works around, against the Blood of `mise.toml` in about 20 seconds. Run it with a
+  new version of Blood (`--blood PATH`): a line that begins with `!` names what has changed, and the place in bode that it is about.
 - No imports: use full dot paths. `let` bindings are mutable. Don't use `/* */` comments, and
   `test` is a keyword.
 - Parameters are read borrows unless marked `mut`/`move`, and the call site must repeat it:
@@ -1513,4 +1513,5 @@ of children come last in a turn either way.
 - A function that uses a service directly or transitively must declare `needs { Io }`.
 - `needs { Units }` is for functions that read strings and nothing else. `std.Unsafe` can only be provided in `main`, tests and exports.
 - A local vector is dropped after its last use, not at the end of its scope. Who holds an address in it has to use the vector once more afterwards.
-- When `blood check` or `blood build` suddenly takes minutes, its database (`.blood`) may be damaged, for example after a check that was killed: remove it.
+- When `blood check` or `blood build` suddenly takes minutes, its cache for this checkout (in `~/.cache/blood`) may be damaged, for example after a check that was
+  killed: `--slot NAME` begins another one, and tells whether that was it.

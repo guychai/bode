@@ -1,0 +1,263 @@
+/// Small programs for what bode works around in Blood. Each says what this version of Blood does, in one line: a name, then `key=value`.
+/// tools/bloodtest.mjs runs them and knows what bode counts on.
+namespace blood_probes
+
+pub shareable extern service C {
+    fn words_at(@ptr mut words: [u64], c: i32, n: u64) -> u64 = "memset"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn call1(f: u64, a: u64) -> u64;
+}
+pub bundle Io = { C, std.sys.Stdio, std.Unsafe }
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("${line}\n") }
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, C } { run() } }
+    0
+}
+
+fn run() needs { Io } {
+    triangle()
+    static_clone()
+    growth()
+    pointers()
+    stores()
+    folding()
+    vectors()
+    early_drop()
+    own_symbols()
+}
+
+@inline(never)
+priv fn peek(at: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at).read() }
+@inline(never)
+priv fn poke(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+/// The fastest of some runs, in µs.
+priv fn best(mut b: u64, t: u64) { let us = (std.perf.now_ns() - t) / 1000; if us < b { b = us } }
+
+// ---------------------------------------------------------------- loops over pairs (wrong in 0.0.21 and 0.0.22)
+
+@inline(never)
+priv fn pairs(v: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for i in 0..v.len() { for j in i + 1..v.len() { if v[i] > v[j] { n += v[i] - v[j] } else { n += (v[j] - v[i]) * 3 } } }
+    n
+}
+@inline(never)
+priv fn pairs_slowly(v: Vec<u64>) -> u64 {
+    let n: u64 = 0
+    for i in 0..v.len() { for j in 0..v.len() { if j.black_box() <= i { continue }; if v[i] > v[j] { n += v[i] - v[j] } else { n += (v[j] - v[i]) * 3 } } }
+    n
+}
+@inline(never)
+priv fn swaps(mut v: Vec<u64>) { for i in 0..v.len() { for j in i + 1..v.len() { if v[j] < v[i] { let t = v[i]; v[i] = v[j]; v[j] = t } } } }
+
+priv fn triangle() needs { Io } {
+    let wrong: u64 = 0
+    for n in 0..70u64 {
+        let v: Vec<u64> = []
+        let x: u64 = n + 7
+        for _ in 0..n { x = (x * 1103515245 + 12345) % 2147483648; v.push(x % 1000) }
+        if pairs(v) != pairs_slowly(v) { wrong += 1 }
+        swaps(mut v)
+        for i in 1..v.len() { if v[i - 1] > v[i] { wrong += 1; break } }
+    }
+    say("triangle wrong=$wrong")
+}
+
+// ---------------------------------------------------------------- vectors without a capacity (Vm.elems_copy)
+
+@repr(C) priv struct Lens { words: [u64; 2], v: Vec<u64> }
+
+@inline(never)
+priv fn header(mut l: Lens) -> u64 needs { Io } { C.words_at(mut l.words, 0, 0) + 16 }
+
+/// Machine code makes vectors that lie in objects, with the capacity 0. Does a clone of one share the memory?
+priv fn static_clone() needs { Io } {
+    let l = Lens { words: [0, 0], v: Vec.with_capacity(4) }
+    l.v.push(1); l.v.push(2)
+    let at = header(mut l)
+    let (data, cap) = (peek(at), peek(at + 16))
+    poke(at + 16, 0)
+    let c = l.v.clone()
+    poke(data, 99)
+    let first = c[0]
+    poke(data, 1)
+    let copied: Vec<u64> = Vec.with_capacity(2)
+    copied.append_copy(l.v)
+    poke(data, 99)
+    let second = copied[0]
+    poke(at + 16, cap)
+    say("static_clone clone_shares=${first == 99} append_copy_shares=${second == 99}")
+}
+
+// ---------------------------------------------------------------- large vectors that grow (Vm.grow_table)
+
+@align(64) @derive(Copy)
+priv struct Line { a: [u64; 16] }
+@derive(Copy)
+priv struct Plain { a: [u64; 16] }
+
+@repr(C) priv struct LensL { words: [u64; 2], v: Vec<Line> }
+@repr(C) priv struct LensP { words: [u64; 2], v: Vec<Plain> }
+
+/// A list of 128 MB gets room for twice as much: µs, with items that begin at a line of cache and with others. realloc moves pages, a copy touches them all.
+priv fn growth() needs { Io } {
+    let n: u64 = 1 << 20
+    let lines = u64.MAX
+    let plain = u64.MAX
+    for _ in 0..3 {
+        let a: Vec<Line> = Vec.with_capacity(n)
+        for i in 0..n { a.push(Line { a: [i; 16] }) }
+        let t = std.perf.now_ns()
+        a.reserve(n)
+        best(mut lines, t)
+        if a[n - 1].a[3] != n - 1 { say("growth lost") }
+    }
+    for _ in 0..3 {
+        let a: Vec<Plain> = Vec.with_capacity(n)
+        for i in 0..n { a.push(Plain { a: [i; 16] }) }
+        let t = std.perf.now_ns()
+        a.reserve(n)
+        best(mut plain, t)
+        if a[n - 1].a[3] != n - 1 { say("growth lost") }
+    }
+    say("growth aligned_us=$lines plain_us=$plain")
+}
+
+// ---------------------------------------------------------------- accesses by address (wasm_loop.blood)
+
+@inline(never)
+priv fn sum_slice(v: [u8], n: u64) -> u64 {
+    let s: u64 = 0
+    let i: u64 = 0
+    while i < n { let x = std.bytes.load_u64_le(v, i & 0xFFF8); s = s.wrapping_mul(31) ^ x; i += 8 }
+    s
+}
+@inline(never)
+priv fn sum_pointer(at: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let s: u64 = 0
+    let i: u64 = 0
+    while i < n { let x = std.ffi.Ptr.from_raw<u64>(at + (i & 0xFFF8)).read(); s = s.wrapping_mul(31) ^ x; i += 8 }
+    s
+}
+
+priv fn pointers() needs { Io } {
+    let w: Vec<u64> = Vec.filled(8192, 5)
+    let b: Vec<u8> = Vec.filled(65536, 0u8)
+    for i in 0..8192 { b[i * 8] = 5 }
+    let at = C.words_at(mut w, 0, 0)
+    let n: u64 = 1 << 26
+    let (slice, pointer) = (u64.MAX, u64.MAX)
+    for _ in 0..5 {
+        let t = std.perf.now_ns()
+        let x = sum_slice(b, n)
+        best(mut slice, t)
+        t = std.perf.now_ns()
+        let y = sum_pointer(at, n)
+        best(mut pointer, t)
+        if x != y { say("pointers differ") }
+    }
+    if w.len() == 0 { say("") }
+    say("pointers slice_us=$slice pointer_us=$pointer")
+}
+
+// ---------------------------------------------------------------- stores of several bytes (wasm_loop.blood)
+
+@inline(always)
+fn bytewise(mut d: [u8], v: u64) { d[0] = v.to_u8(); d[1] = (v >> 8).to_u8(); d[2] = (v >> 16).to_u8(); d[3] = (v >> 24).to_u8(); d[4] = (v >> 32).to_u8(); d[5] = (v >> 40).to_u8(); d[6] = (v >> 48).to_u8(); d[7] = (v >> 56).to_u8() }
+
+@inline(never)
+priv fn fill_bytes(mut b: [u8], n: u64) { let i: u64 = 0; while i < n { let k = i & 0xFFF8; bytewise(mut b[k..k + 8], i.black_box()); i += 8 } }
+@inline(never)
+priv fn fill_known(mut b: [u8], n: u64) { let i: u64 = 0; while i < n { let k = i & 0xFFF8; bytewise(mut b[k..k + 8], i); i += 8 } }
+@inline(never)
+priv fn fill_std(mut b: [u8], n: u64) { let i: u64 = 0; while i < n { std.bytes.store_u64_le_slice(mut b, i & 0xFFF8, i); i += 8 } }
+
+priv fn stores() needs { Io } {
+    let b: Vec<u8> = Vec.filled(65544, 0u8)
+    let n: u64 = 1 << 26
+    let (bytes, known, whole) = (u64.MAX, u64.MAX, u64.MAX)
+    for _ in 0..5 {
+        let t = std.perf.now_ns()
+        fill_bytes(mut b, n)
+        best(mut bytes, t)
+        t = std.perf.now_ns()
+        fill_known(mut b, n)
+        best(mut known, t)
+        t = std.perf.now_ns()
+        fill_std(mut b, n)
+        best(mut whole, t)
+    }
+    say("stores bytes_us=$bytes known_us=$known std_us=$whole")
+}
+
+// ---------------------------------------------------------------- a constant that is changed in the file (sea_fuse)
+
+priv const FUSE: str = "BLOOD_PROBE_FUSE_b7c1d94ce2abb467e6b072b8:0"
+
+@inline(never)
+priv fn fuse_plain() -> bool { let f = std.bytes.of_str(FUSE); f[f.len() - 1] == 49 }
+@inline(never)
+priv fn fuse_hidden() -> bool { let f = std.bytes.of_str(FUSE); f[(f.len() - 1).black_box()] == 49 }
+
+/// The runner makes a 1 of the 0 in a copy of the program: who sees it?
+priv fn folding() needs { Io } { say("folding plain=${fuse_plain()} hidden=${fuse_hidden()}") }
+
+// ---------------------------------------------------------------- loops that become vector instructions (base64_digits)
+
+@inline(always)
+fn digit(v: u8) -> u8 { v.wrapping_add(65).wrapping_add(if v >= 26 { 6u8 } else { 0u8 }).wrapping_sub(if v >= 52 { 75u8 } else { 0u8 }).wrapping_sub(if v >= 62 { 15u8 } else { 0u8 }).wrapping_add(if v >= 63 { 3u8 } else { 0u8 }) }
+@inline(never)
+priv fn digits_any(z: [u8], mut out: [u16]) { let n = std.num.min(z.len(), out.len()); for k in 0..n { out[k] = digit(z[k]).to_u16() } }
+@inline(never)
+priv fn digits_fixed(z: [u8], mut out: [u16]) {
+    let at: u64 = 0
+    while at + 32 <= z.len() && at + 32 <= out.len() {
+        let c: [u8; 32] = [0; 32]
+        for k in 0..32u64 { c[k] = z[at + k] }
+        for k in 0..32u64 { c[k] = digit(c[k]) }
+        for k in 0..32u64 { out[at + k] = c[k].to_u16() }
+        at += 32
+    }
+}
+
+priv fn vectors() needs { Io } {
+    let z: Vec<u8> = []
+    for i in 0..65536u64 { z.push((i * 7 % 64).to_u8()) }
+    let o: Vec<u16> = Vec.filled(65536, 0u16)
+    let p: Vec<u16> = Vec.filled(65536, 0u16)
+    let (free, fixed) = (u64.MAX, u64.MAX)
+    for _ in 0..5 {
+        let t = std.perf.now_ns()
+        for _ in 0..200 { digits_any(z, mut o) }
+        best(mut free, t)
+        t = std.perf.now_ns()
+        for _ in 0..200 { digits_fixed(z, mut p) }
+        best(mut fixed, t)
+    }
+    say("vectors any_length_us=$free fixed_us=$fixed same=${o == p}")
+}
+
+// ---------------------------------------------------------------- what is dropped after its last use (keep)
+
+/// The address of a vector is held after its last use: is the memory already given back while the block still runs?
+priv fn early_drop() needs { Io } {
+    let v: Vec<u64> = Vec.filled(64, 7)
+    let at = C.words_at(mut v, 0, 0)
+    let next: Vec<u64> = Vec.filled(64, 8)
+    let early = C.words_at(mut next, 0, 0) == at
+    let w: Vec<u64> = Vec.filled(64, 7)
+    let held = C.words_at(mut w, 0, 0)
+    defer keep(w)
+    let after: Vec<u64> = Vec.filled(64, 8)
+    say("early_drop without=$early with_defer=${C.words_at(mut after, 0, 0) == held}")
+}
+priv fn keep<T>(_v: T) {}
+
+// ---------------------------------------------------------------- does a loaded library see the program's functions? (napi_shim.blood)
+
+@export("blood_probe_symbol") pub fn probe_symbol(x: u64) -> u64 { x + 1 }
+
+priv fn own_symbols() needs { Io } { say("own_symbols found=${C.dlsym(0, c"blood_probe_symbol") != 0}") }
