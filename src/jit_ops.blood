@@ -242,7 +242,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .Add | .Sub | .Mul | .Div | .Mod => c.arith(),
         .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr => c.bits(),
         .Inc | .Dec => { c.push_k(.Num(if c.op is .Inc { 1.0 } else { -1.0 })); c.op = .Add; c.inc() },
-        .BitNot => { if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.a.extend32(d, d); c.pop(); c.push_int(d, 31); next },
+        .BitNot => { if c.const_int(n - 1) is .Some(v) { c.pop(); c.push_k(.Num((~v.to_i32()).to_f64())); return c.pc + 1 }; if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.a.extend32(d, d); c.pop(); c.push_int(d, 31); next },
         .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, false); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.stuck(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
         .Neg => c.negate(),
         .ToStringOp => c.to_text(),
@@ -608,8 +608,9 @@ priv fn Jc.has_odd_int32(c: Jc, i: u64) -> bool {
 priv fn Jc.int32(mut c: Jc, i: u64) -> u8 {
     if c.slots[i].ty == TY_INT { return c.reg(i) }
     if c.has_odd_int32(i) { return c.any_int32(i) }
-    // a number of an object is likely to be asked for again
-    if c.seen.at == i.to_u32() && c.noted(JR_RANGE) == 0 && c.need_int(i) { return c.reg(i) }
+    // a number of an object is likely to be asked for again, and the integer beside a double is there sooner than one made from it
+    let small = if c.slots[i].hint is .Num(x) { small_int(x) } else { false }
+    if (c.seen.at == i.to_u32() || (c.slots[i].at == AT_MEM && small)) && c.noted(JR_RANGE) == 0 && c.need_int(i) { return c.reg(i) }
     let _ = c.need(i, TY_NUM)
     let x = c.xmm(i)
     let d = c.take()
@@ -1249,7 +1250,7 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs 
             let from = c.value_at(d, idx)
             let id = c.identity(i)
             if !keep { c.pop() }
-            c.push_prop(id, d, from, vm.prop_value(o.to_u64(), idx.to_u64()))
+            c.push_prop(id, idx, from, vm.prop_value(o.to_u64(), idx.to_u64()))
             return c.pc + 1
         }
         holder = h
@@ -1428,7 +1429,7 @@ priv fn Vm.jit_get_known(mut vm: Vm, mut c: Jc, k: u32, a: u32, keep: bool) -> u
         let from = c.value_at(d, e.count - 1)
         let id = c.identity(i)
         if !keep { c.pop() }
-        c.push_prop(id, d, from, e.sample)
+        c.push_prop(id, e.count - 1, from, e.sample)
         return c.pc + 1
     }
     let from = c.known[k.to_u64()].proto
@@ -1577,8 +1578,7 @@ priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
         let d = c.object_at(i)
         c.need_shape(i, d, c.known[k.to_u64()].shape)
         let to = c.value_at(d, e.count - 1)
-        let id = c.identity(i)
-        c.store_prop(id, d, to, v)
+        c.store_prop(c.identity(i), e.count - 1, to, v)
         return c.assigned(1, dropped)
     }
     if o == NONE { return c.unknown() }
@@ -1594,8 +1594,7 @@ priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
     let to = c.value_at(d, idx)
-    let id = c.identity(i)
-    c.store_prop(id, d, to, v)
+    c.store_prop(c.identity(i), idx, to, v)
     c.assigned(1, dropped)
 }
 
@@ -2038,7 +2037,7 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 needs { 
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
     let to = c.value_at(d, place)
-    c.store_heap(to, k + 1)
+    c.store_prop(c.identity(i), place, to, k + 1)
     c.assigned(2, dropped)
 }
 
@@ -2229,13 +2228,14 @@ priv fn Vm.jit_private(mut vm: Vm, mut c: Jc, sets: bool, asks: bool) -> u32 {
     c.need_shape(i, d, shape)
     if asks { c.pops(2); c.push_k(.Bool(at != NONE)); return c.pc + 1 }
     let from = c.value_at(d, at)
+    let id = c.identity(i)
     if sets {
         let dropped = vm.jit_then_pop(c)
-        c.store_heap(from, c.top())
+        c.store_prop(id, at, from, c.top())
         return c.assigned(2, dropped)
     }
     c.pops(2)
-    c.push_mem(TY_SOME, from.base, from.disp, vm.prop_at(o.to_u64(), at.to_u64()).value)
+    c.push_prop(id, at, from, vm.prop_at(o.to_u64(), at.to_u64()).value)
     c.pc + 1
 }
 

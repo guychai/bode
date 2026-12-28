@@ -91,15 +91,17 @@ pub const CA_PLAIN: u8 = 17
 /// The outermost scope of the function `slot` >> 16 levels down is `v`.
 pub const CA_ROOT: u8 = 18
 
-/// The object's property at `v` bytes from its address is an integer of 32 bits, which is also in `r1`. Only for values inside of the object.
+/// The object's property number `v` is an integer of 32 bits, which is also in `r1`.
 pub const CA_NUM: u8 = 19
+/// The object's property number `v` is the object known as `is`. What is known of that one holds for the property then, without reading it again.
+pub const CA_HAS: u8 = 20
 
-/// A property that was read: the slot of the value, the object's, and the place in the object.
+/// A property that was read: the slot of the value, the object's, and the number of the property.
 @derive(Copy)
-pub struct Seen { at: u32 = NONE, id: u32 = NONE, disp: i32 = 0 }
+pub struct Seen { at: u32 = NONE, id: u32 = NONE, v: u32 = 0 }
 
 @derive(Copy, Eq)
-pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8 }
+pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8, is: u32 = NONE }
 
 /// One translation of the code from `pc` on, for slots as given.
 pub struct Version {
@@ -505,11 +507,11 @@ pub fn Jc.drop_lengths(mut c: Jc) {
     while i < c.facts.len() { if c.facts[i].kind == CA_ELEMS || c.facts[i].kind == CA_WHOLE || c.facts[i].kind == CA_LIST { c.drop_fact(i) } else { i += 1 } }
 }
 
-/// Forgets which numbers of objects are in registers: those at `at` in whatever object, or all if that is -1.
-pub fn Jc.drop_numbers(mut c: Jc, at: i32) {
+/// Forgets what properties hold: those with number `v` of whatever object, or all if that is NONE.
+pub fn Jc.drop_held(mut c: Jc, v: u32) {
     c.seen = Seen {}
     let i: u64 = 0
-    while i < c.facts.len() { if c.facts[i].kind == CA_NUM && (at < 0 || c.facts[i].v == at.to_u32()) { c.drop_fact(i) } else { i += 1 } }
+    while i < c.facts.len() { if c.facts[i].kind >= CA_NUM && (v == NONE || c.facts[i].v == v) { c.drop_fact(i) } else { i += 1 } }
 }
 
 pub fn Jc.drop_lists(mut c: Jc) {
@@ -531,7 +533,7 @@ pub fn Jc.forget(mut c: Jc, s: u32) {
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
-        if f.slot == s && f.kind != CA_ENV && f.kind != CA_EPOCH && f.kind != CA_GLOBAL && f.kind != CA_ROOM && f.kind != CA_ROOT { c.drop_fact(i) } else { i += 1 }
+        if (f.slot == s && f.kind != CA_ENV && f.kind != CA_EPOCH && f.kind != CA_GLOBAL && f.kind != CA_ROOM && f.kind != CA_ROOT) || (f.kind == CA_HAS && f.is == s) { c.drop_fact(i) } else { i += 1 }
     }
 }
 
@@ -646,10 +648,10 @@ priv fn Jc.write_mends(mut c: Jc) {
     }
 }
 
-/// Puts the value of slot `i` into an object that may have been there for long: a property, an element, a variable of a scope. All such
-/// stores of machine code are made here; what is written into an object just made is not, and needs nothing beside.
+/// Puts the value of slot `i` into an object that may have been there for long, where any property of any object may be. All stores of machine code
+/// into such objects are made here and in the next two; what is written into an object just made is not, and needs nothing beside.
 pub fn Jc.store_heap(mut c: Jc, to: Mem, i: u64) {
-    c.drop_numbers(-1)
+    c.drop_held(NONE)
     c.store_slot(to, i)
 }
 
@@ -657,23 +659,43 @@ pub fn Jc.store_heap(mut c: Jc, to: Mem, i: u64) {
 @inline
 pub fn Jc.store_beside(mut c: Jc, to: Mem, i: u64) { c.store_slot(to, i) }
 
-/// The same for a property of the object `id`, which is at address `d`.
-pub fn Jc.store_prop(mut c: Jc, id: u32, d: u8, to: Mem, i: u64) {
-    if to.base != d { c.store_slot(to, i); return }
+/// The same for property number `v` of the object `id`.
+pub fn Jc.store_prop(mut c: Jc, id: u32, v: u32, to: Mem, i: u64) {
     // other objects may be the same one
-    c.drop_numbers(to.disp)
+    c.drop_held(v)
     c.store_slot(to, i)
+    if id == NONE { return }
     let s = c.slots[i]
-    if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 { c.add_fact(Fact { kind: CA_NUM, slot: id, v: to.disp.to_u32(), r1: s.reg, r2: NO_REG }) }
+    if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 { c.add_fact(Fact { kind: CA_NUM, slot: id, v, r1: s.reg, r2: NO_REG }) }
+    else if s.ty == TY_OBJ { let is = c.known_as(i); c.has(id, v, is) }
 }
 
-/// Pushes a property of the object `id`, which was at address `d` and has been popped.
-pub fn Jc.push_prop(mut c: Jc, id: u32, d: u8, from: Mem, hint: Value) {
-    if from.base == d && id != NONE {
-        for f in c.facts { if f.kind == CA_NUM && f.slot == id && f.v == from.disp.to_u32() { c.push_int(f.r1, 31); return } }
+/// Notes that property number `v` of the object `id` is the object `is`.
+priv fn Jc.has(mut c: Jc, id: u32, v: u32, is: u32) {
+    let n = 0u32
+    for f in c.facts { if f.kind == CA_HAS { n += 1 } }
+    if is != NONE && is != id && n < HELD_MOST { c.add_fact(Fact { kind: CA_HAS, slot: id, v, r1: NO_REG, r2: NO_REG, is }) }
+}
+/// Objects in properties that are followed at a time.
+const HELD_MOST: u32 = 12
+
+/// Pushes property number `v` of the object `id`, which is at `from`. The object has been popped.
+pub fn Jc.push_prop(mut c: Jc, id: u32, v: u32, from: Mem, hint: Value) {
+    if id != NONE {
+        for f in c.facts {
+            if f.slot != id || f.v != v { continue }
+            if f.kind == CA_NUM { c.push_int(f.r1, 31); return }
+            if f.kind == CA_HAS {
+                // (mostly nobody asks for more than its name)
+                c.push_mem(TY_OBJ, from.base, from.disp, hint)
+                let i = c.top()
+                c.slots[i].from = f.is
+                return
+            }
+        }
     }
     c.push_mem(TY_SOME, from.base, from.disp, hint)
-    if from.base == d && id != NONE && hint is .Num(x) && small_int(x) { c.seen = Seen { at: c.top().to_u32(), id, disp: from.disp } }
+    if id != NONE && (hint is .Obj(_) || (hint is .Num(x) && small_int(x))) { c.seen = Seen { at: c.top().to_u32(), id, v } }
 }
 
 // ---------------------------------------------------------------- the operand stack
@@ -840,7 +862,10 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
     if !is_unnamed(old) { return }
     // an object that only temporaries had gets the local's name
     for k in 0..c.slots.len() { if c.slots[k].from == old { c.slots[k].from = i.to_u32() } }
-    for k in 0..c.facts.len() { if c.facts[k].slot == old { c.facts[k].slot = i.to_u32() } }
+    for k in 0..c.facts.len() {
+        if c.facts[k].slot == old { c.facts[k].slot = i.to_u32() }
+        if c.facts[k].is == old { c.facts[k].is = i.to_u32() }
+    }
 }
 
 // ---------------------------------------------------------------- types
@@ -988,6 +1013,8 @@ pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
     c.compare_tag(i, c.tag(ty))
     c.a.jcc(CC_NE, out)
     c.learn(i, ty)
+    let Seen { at, id, v } = c.seen
+    if ty == TY_OBJ && at == i.to_u32() { let is = c.known_as(i); c.has(id, v, is) }
     true
 }
 
@@ -1009,11 +1036,8 @@ pub fn Jc.need_int(mut c: Jc, i: u64) -> bool {
         c.exact_int(r, x, out)
     }
     c.narrow(i, r)
-    let Seen { at, id, disp } = c.seen
-    if at == i.to_u32() {
-        c.drop_numbers(disp)
-        c.add_fact(Fact { kind: CA_NUM, slot: id, v: disp.to_u32(), r1: r, r2: NO_REG })
-    }
+    let Seen { at, id, v } = c.seen
+    if at == i.to_u32() { c.add_fact(Fact { kind: CA_NUM, slot: id, v, r1: r, r2: NO_REG }) }
     true
 }
 
