@@ -48,16 +48,54 @@ CPU time and elapsed time in seconds, and memory, each the least of 2 to 14 runs
 These are few runs each. With 14 pairs css takes 2 % less than before (12 % by the median), misc 10 % (8 %); with 12 pairs jsdom 6 % (9 %), and vitest and rollup are within
 what differs from run to run.
 
+## The second round
+
+- **The parser** is 1.45 times as fast: names, spaces and comments in one go, keywords by number, and most functions are compiled without a second
+  look at their insides (`names_below`, `is_once`).
+- **Loading modules**: the text of a file goes from hand to hand instead of being copied, and is given up after compiling.
+- **Global variables** assigned at the top level of scripts and `eval` workers stay in machine code. Each pass left it before.
+- **Setters** run in the loop of the interpreter instead of entering the engine anew: recursion through them is 15 times faster and needs no native stack.
+- **Deleting** from objects with many properties leaves gaps, so that it takes the same time however many there are (it was quadratic).
+- **Memory**: exits of machine code are written down in half the room, a syntax node takes 24 bytes instead of 32, trees and names of functions that wait give back what they
+  were not grown into, and tables of keys count for the collector.
+- **Texts**: characters of two units in `for...of`, `codePointAt`, `fromCharCode` and `fromCodePoint` in machine code. An array of one text turned into a text is that text, and longer
+  ones are written once.
+
+CPU time and elapsed time in seconds, and memory, each the least of 4 to 8 runs taken in turns with load 3 to 5. *Before* is `main` at the start of this round. The parser and
+the modules bring little to the programs that run for long: there the times of one build differ by more from run to run than the builds do (tsc-big: 3.2 to 3.9 s).
+
+| Program | before | now | Node | now / Node | elapsed now | elapsed Node | MB before | MB now | MB Node |
+|---|---|---|---|---|---|---|---|---|---|
+| tsc | 1.14 | 1.08 | 1.31 | 0.82 | 1.08 | 0.67 | 328 | 308 | 222 |
+| tsc-big | 3.19 | 3.30 | 3.26 | 1.01 | 3.33 | 1.65 | 616 | 575 | 280 |
+| eslint-big | 1.39 | 1.27 | 1.71 | 0.74 | 1.27 | 0.97 | 412 | 372 | 221 |
+| prettier-big | 1.28 | 1.26 | 1.38 | 0.91 | 1.27 | 0.69 | 187 | 186 | 186 |
+| babel-big | 1.01 | 0.96 | 1.33 | 0.72 | 0.97 | 0.70 | 322 | 302 | 208 |
+| jsdom | 0.82 | 0.75 | 0.69 | 1.09 | 0.75 | 0.59 | 223 | 199 | 151 |
+| css | 0.97 | 0.90 | 0.80 | 1.12 | 0.91 | 0.61 | 236 | 223 | 147 |
+| misc | 0.69 | 0.60 | 0.60 | 1.00 | 0.61 | 0.48 | 160 | 150 | 126 |
+| webpack | 2.99 | 2.80 | 2.70 | 1.04 | 2.53 | 1.44 | 314 | 280 | 248 |
+| jest | 0.66 | 0.59 | 0.66 | 0.89 | 0.69 | 0.65 | 145 | 145 | 126 |
+| vitest | 0.52 | 0.46 | 0.42 | 1.10 | 0.46 | 0.34 | 163 | 162 | 116 |
+| rollup | 0.25 | 0.20 | 0.20 | 1.00 | 0.21 | 0.20 | 79 | 80 | 80 |
+
 ## What is left
 
-- **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.2 to 2.2 times Node's. Making machine code reads the heap everywhere and
+- **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
   cannot go to a thread as it is.
-- **Parsing on a thread** was tried (`feat/ahead`, not merged): a thread follows `require('./x')` and `import './x'` and parses what the program will ask for. It foresaw 975 of the 1,139 files
-  of jsdom, with nothing wrong in small tests, but saved no time on a busy machine and took 8 to 25 % more CPU time. To be measured again on a quiet one.
+- **css, misc, jsdom**: nothing stands out any more. Of css the parser is 14 %, the bytecode compiler 12 %, making machine code 10 %, regular expressions 10 %, the collector 6 %. Files are
+  looked for as often as in Node.
+- **webpack** waits for its minifier, which runs in a worker: a process that loads and warms up everything again (threads, `feat/threads`, are to change that). A third of what the worker does is
+  making machine code.
+- **Parsing on a thread** was tried (`feat/ahead`, not merged): it foresaw 975 of the 1,139 files of jsdom, but saved no time on a busy machine and took 8 to 25 % more CPU time.
 - **`module.enableCompileCache`**: tsc and others ask for it. bode only keeps formats of files there. It could keep where functions are and what they use, so that their bodies are
   not parsed until they are called, as is done for the library (`lib_bodies`).
-- **Parser and bytecode compiler** take 1.5 times as long as Node's for the same files (css: 234 ms and 159 ms).
-- **Memory of tsc**: 333 MB, and Node 218.
+- **Memory of tsc**: what is counted is 250 MB, of which objects are 92 (128 bytes each), their properties from the fourth on 52, syntax trees 17, long texts 12, tables of
+  Maps and Sets 9, machine code with its exits 13. A value takes 16 bytes and in Node 8, so less than that needs another layout of objects
+  (`ALLOCATION.md`).
+- **Arrays with entries that are not texts** are joined piece by piece, which copies a large text once more.
+- **`for...of` over `entries()`** makes an array in each round (34 ns, Node 4, which sees that nobody keeps it).
+- **Spreading more than about 120,000 values into a call** works in bode and is a `RangeError` in Node. A program that counts on the error keeps more alive here.
 
 ## Parts, before
 
@@ -88,9 +126,10 @@ Milliseconds of samples. *Functions* is machine code made from JavaScript, *shar
   css 9.7, misc 5.8, webpack 8. tsc, eslint and others ask for `module.enableCompileCache`: Node then takes the compiled code from the disk.
 - **Steps out of machine code**: 1.7 million in tsc. 647,000 are returns from hot functions that the interpreter had called, 290,000
   assignments of properties to objects of many shapes, 140,000 calls of native functions, 50,000 beginnings of `for of`.
-- **webpack** waits for its minifier, which runs in a worker: a process of its own that loads and warms up everything again.
 
 ## Tools
 
 `BODE_JIT=log` ends each `jit: code` line with the bytes that are not exits, the exits made, those with code of their own and nanoseconds, and
 says at the end how many exits were taken. `BODE_JIT=heat:N,side:N` changes when functions and exits are compiled.
+
+`BODE_HEAP=parts` tells at the end what the heap consists of, with the room of lists that is not used.
