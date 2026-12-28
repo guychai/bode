@@ -95,7 +95,7 @@ Least of three runs, or medians of pauses, large programs and latencies, on a ma
 | Babel | 0.75 s | 0.69 s | 0.56 s |
 | Prettier | 0.39 s | 0.38 s | 0.33 s |
 
-- Latencies are after two seconds at that rate. When the kind of load changes, some 140 pieces of machine code are made in two bursts of 5 to 10 ms. In a short test these alone are the 99th percentile.
+- Latencies are after two seconds at that rate. When these were measured, a new kind of load meant two bursts of 5 to 10 ms in which machine code was made; how that is spread out now is in [SERVERS.md](SERVERS.md).
 - A request takes a little less processor time (Express 103 µs instead of 122): the pauses are shorter, but objects were never what makes servers slow.
 - **Slower**: `process.nextTick` by a seventh, `Buffer.alloc` by some 5 %. A buffer's memory is given back at a stop, when its lines have left the cache, and objects made by Blood code are not fetched ahead.
 - **Few but large values** (strings, lists, buffers of megabytes) are freed at once. In slices they took up to half as much memory again.

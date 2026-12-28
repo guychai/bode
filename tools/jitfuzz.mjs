@@ -590,7 +590,7 @@ class ObjectMaker {
         return `if (i % 9 === ${r.int(9)}${way === 'seal' ? ` && !ArrayBuffer.isView(${o})` : ''}) Object.${way}(${o});`;
       }
       case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
-      case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `Object.isSealed(${o})`])});`;
+      case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `!ArrayBuffer.isView(${o}) && Object.isSealed(${o})`])});`; // V8 takes a view for sealed as soon as it takes no more properties
       case 21: return `for (const k in ${o}) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
       case 22: return `{ const { ${this.name()}: u, ...rest } = ${o}; told.push(text(u, 2), text(rest, 1)); }`;
       case 23: return `os[i % os.length] = ${this.made()};`;

@@ -148,6 +148,19 @@ Then `await`, promises and web streams came into machine code (`feat/async`). Na
 - **`await`** goes on in machine code. What is left is a wait that really has to wait (`process.nextTick` and the like, 3.4 times Node's time), `then()` and `Promise.all`, whose jobs run in Blood.
 - **The 99th percentile** was the collector, which marked for 3.5 ms and then freed 200,000 objects at once. It frees them in slices now ([ALLOCATION.md](ALLOCATION.md)): the longest stop of a small server is
   about 0.8 ms, of Express 1.5 ms, and the 99th percentile of Express went from 29 to 5.6 ms on a busy machine where Node had 7.1 (on a busier one from 31 to 12, Node 16). The figures of the table above are from before that.
-- **Bursts of the compiler** are the longest stops now: when the kind of load changes, 5 to 10 ms twice, for some 140 pieces of machine code.
+- **A server that has just started** answered its first 300 requests in the interpreter and then made the machine code for all of them at once. Now functions of a server are translated after 75 calls
+  instead of 300, and a turn of the event loop makes machine code for half a millisecond, or for as long as it runs otherwise ("When to compile" in [ARCHITECTURE.md](ARCHITECTURE.md)). From the first request on, worked out
+  from the processor time of each request, 99th percentile and longest answer in ms:
+
+  | | before | now | Node |
+  |---|---|---|---|
+  | `hello`, 1,000 requests a second | 2.9, 8.2 | 1.0, 3.4 | 0.3, 2.7 |
+  | Express, 300 a second | 6.9, 15.7 | 3.4, 14.0 | 2.9, 10.4 |
+  | `hello`, 5,000 a second | 13.5, 17.5 | 16.9, 19.0 | 0.8, 3.2 |
+  | Express, 1,500 a second | 17.2, 17.4 | 23.0, 23.8 | 9.4, 12.0 |
+
+  The last two ask for more than a cold server can do. Their worst moment got worse, as code that has to wait is run by the interpreter, but it is over sooner: starting costs a third less processor
+  time (Express 105 ms instead of 157, Node 115). For servers that are warm no difference is certain; it is 5 % at most.
+- **When the kind of load changes**, the longest answer is that to the first new request, for which modules are loaded: 11 ms with Express, as before; Node 5 to 8.
 - **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.
