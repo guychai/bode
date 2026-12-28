@@ -607,6 +607,9 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   - Whatever the nursery loads is loaded before the thread knows who it is. A module that copies the state of the thread when it loads takes it from
     `settledState()` of `internal/worker.js`, which throws there. Without that a thread would take itself for the program, run the program's part and start threads without end.
     `tests/smoke/worker_state.js` checks what a thread knows of itself, whichever way it came about.
+  - A request never waits for work that only makes later threads cheaper. The nursery loads the smaller part (`stream`, `module`) first, the rest when nobody has asked yet. Once a second wave of requests shows that
+    the program goes on starting threads, or after 16 forks, it compiles all functions of the library that wait (`sys.compileLibrary`), which each thread would else do for itself, in memory of its own. A program that starts
+    one pool does not pay for that.
   - The nursery has one thread and never more: a process with others cannot be forked safely, and then `serve` does not.
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
