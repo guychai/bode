@@ -58,9 +58,9 @@ async function buildDir(dir) {
     fs.mkdirSync(out, { recursive: true });
     const cpp = sources.some((s) => /\.(cc|cpp)$/.test(s));
     const args = ['-shared', '-fPIC', '-pthread', '-O1', '-w', ...(cpp ? ['-std=gnu++20', '-fno-exceptions'] : []), `-DNODE_GYP_MODULE_NAME=${target.target_name}`, '-DBUILDING_NODE_EXTENSION',
-      ...(target.defines ?? []).map((d) => `-D${d}`), ...INCLUDES.map((d) => `-I${d}`), ...sources, '-o', `${file}.new`];
+      ...(target.defines ?? []).map((d) => `-D${d}`), ...INCLUDES.map((d) => `-I${d}`), ...sources, '-o', `${file}.${process.pid}.new`];
     const error = await command(cpp ? 'g++' : 'gcc', args, cwd);
-    if (error) failed[target.target_name] = error; else fs.renameSync(`${file}.new`, file);
+    if (error) failed[target.target_name] = error; else fs.renameSync(`${file}.${process.pid}.new`, file);
   }
   const place = (p) => path.resolve(cwd, p.replace('<(PRODUCT_DIR)', out).replace('<(source_dir)', cwd));
   for (const { files, destination } of targets.flatMap((t) => t.copies ?? [])) {

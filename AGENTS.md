@@ -64,6 +64,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
+node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
