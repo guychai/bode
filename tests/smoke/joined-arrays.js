@@ -39,7 +39,7 @@ const before = most();
 log(failing(s => s + [s]), failing(s => [s] + [s].join('-')), failing(s => String([s]) + s));
 log(most() - before < 100 ? 'small' : `grew by ${most() - before} MB`);
 const top = (() => { let s = 'a'; while (s.length < 2 ** 28) s += s; return s; })();
-for (const f of [() => [top, top, top].join(), () => [1, top, null, top, top].join(), () => new Array(1000).fill('a').join('b'.repeat(2 ** 20))]) {
+for (const f of [() => [top, top, top].join(), () => [1, long + wide, null, undefined, 2.5, grown].join('€€'), () => new Array(1000).fill('a').join('b'.repeat(2 ** 20))]) {
   try { log(f().length); } catch (e) { log(e.name, e.message); }
 }
 // and those that are thrown away do not pile up: 1.2 GB in all
