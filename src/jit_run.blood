@@ -96,16 +96,24 @@ pub const WORDS_ROOM: i32 = 85
 /// Not 0 with promise hooks on.
 pub const WORDS_HOOKED: i32 = 87
 /// One more than the place in `vm.frames`, in bytes, of a frame that need not wait at `await` (b_promise.blood).
-pub const WORDS_WOKEN: i32 = 89
+pub const WORDS_WOKEN: i32 = 90
 /// 1 once an `await` of that frame did not wait.
-pub const WORDS_PASSED: i32 = 90
+pub const WORDS_PASSED: i32 = 91
 /// The place in `vm.code` of the last `await` that machine code called a function for.
-pub const WORDS_HANDS: i32 = 91
+pub const WORDS_HANDS: i32 = 92
 /// Not 0 once a realm has a queue of jobs of its own.
-pub const WORDS_APART: i32 = 92
+pub const WORDS_APART: i32 = 93
 pub const WORDS_CHARS: u64 = 8
 /// `this` of an arrow function that is entered, whole: two words.
 const WORDS_ARROW: i32 = 88
+/// Free places in the group of objects that new ones come from, and the number of its first object (heap.blood).
+pub const WORDS_OPEN: u64 = 94
+pub const WORDS_GROUP: u64 = 95
+/// Addresses of `Heap.marks` and `Heap.clean`.
+pub const WORDS_MARKS: u64 = 96
+pub const WORDS_CLEAN: u64 = 97
+/// How many numbers there are in `JitState.late`.
+pub const WORDS_LATE: u64 = 98
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
@@ -114,7 +122,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 96] = [0; 96]
+    words: [u64; 104] = [0; 104]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -165,8 +173,11 @@ pub struct JitState {
     mark: u64 = 0
     grey: Vec<u64> = []
     odd: Vec<u64> = []
-    /// The same for sweeping, and the blocks it has for new objects.
+    /// Frees the dead in a row of groups; goes on to the next group with free places; and the numbers of those that Blood has to free.
     sweep: u64 = 0
+    next_group: u64 = 0
+    late: Vec<u64> = []
+    /// The memory of the dead for new objects.
     blocks: Vec<u64> = []
     /// The same for strings, and the lists for what they had by its size.
     sweep_texts: u64 = 0
@@ -305,6 +316,8 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_LENGTH.to_u64()] = l.num.to_u64()
     vm.jit_shared_code()
+    // (until the first stop, see `heap_stop`)
+    if l.packed != 0 { vm.room_for_objs(STOP_EVERY + GROUP * 16) }
 }
 
 /// Writes code to the end of the used memory. Memory is never writable and executable at the same time. False when that is refused.
@@ -411,6 +424,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_call(mut a, JC_CALL)
     vm.jit.construct = a.here()
     vm.jit_shared_call(mut a, JC_NEW)
+    vm.jit_shared_sweep(mut a)
     vm.jit_shared_alloc(mut a)
     vm.jit_shared_flat(mut a)
     vm.jit_shared_truth(mut a)
@@ -418,7 +432,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_grow(mut a)
     vm.jit_shared_places(mut a)
     vm.jit_shared_mark(mut a)
-    vm.jit_shared_sweep(mut a)
+    vm.jit_shared_sweep_texts(mut a)
     vm.jit_shared_maps(mut a)
     vm.jit_shared_texts(mut a)
     vm.jit_shared_generators(mut a)
@@ -799,7 +813,7 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
 /// Room on the machine's stack for the values in registers, in units of 16 bytes.
 const ROOM_X: i32 = 16
 
-/// Takes an object from the free ones, or the next new one if there is room, and rdx bytes of memory. eax is then its number, rbx its address
+/// Takes the next free place for an object (heap.blood), and rdx bytes of memory. eax is then its number, rbx its address
 /// and rbp that of the memory; the object has no properties, elements or index yet, and its other fields are to be written.
 /// eax is -1, and nothing changed, if there is no room, no memory, or a collection is due. rcx, rdx, rdi, xmm0 and xmm1 are lost.
 priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
@@ -810,29 +824,17 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_make_blocks()
     vm.jit.alloc = a.here()
     let fail = a.label()
-    let fresh = a.label()
     let have = a.label()
     let ready = a.label()
-    let grow = a.label()
-    let taken = a.label()
+    let open = mem(R15, WORDS_OPEN.to_i32() * 8)
     a.load64(RAX, mem(R15, l.v_allocs))
     a.cmp_m(RAX, mem(R15, l.v_threshold))
     a.jcc(CC_AE, fail)
-    a.load64(RBX, mem(R15, l.v_free + 8))
-    a.test(RBX, RBX)
-    a.jcc(CC_E, fresh)
-    a.load64(RCX, mem(R15, l.v_free))
-    // the one after the next two is asked for: most of the time that this takes is waiting for memory. There are 16 bytes before each block of memory
-    a.load32(RDI, mem_x(RCX, RBX, 2, -16))
-    a.imul_i(RDI, RDI, l.obj_size.to_i32())
-    let k: i32 = 0
-    while k < l.obj_size.to_i32() { a.prefetch_w(mem_x(R13, RDI, 0, k)); k += 64 }
-    a.load32(RBX, mem_x(RCX, RBX, 2, -4))
-    a.jmp(have)
-    a.bind(fresh)
-    a.load64(RBX, mem(R15, l.v_objs + 8))
-    a.cmp_m(RBX, mem(R15, l.v_objs + 16))
-    a.jcc(CC_AE, fail)
+    a.cmp64_mi(open, 0)
+    a.jcc(CC_NE, have)
+    a.call_to(vm.jit.next_group)
+    a.cmp64_mi(open, 0)
+    a.jcc(CC_E, fail)
     a.bind(have)
     a.test(RDX, RDX)
     a.jcc(CC_E, ready)
@@ -870,14 +872,13 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RBP, RAX)
     a.bind(ready)
     // nothing can fail from here on
-    a.cmp64_mi(mem(R15, l.v_free + 8), 0)
-    a.jcc(CC_E, grow)
-    a.add64_mi(mem(R15, l.v_free + 8), -1)
-    a.jmp(taken)
-    a.bind(grow)
-    a.add64_mi(mem(R15, l.v_objs + 8), 1)
-    a.bind(taken)
+    a.load64(RCX, open)
+    a.lowest_bit64(RBX, RCX)
+    a.lea(RAX, mem(RCX, -1))
+    a.and64(RAX, RCX)
+    a.store64(open, RAX)
     a.add64_mi(mem(R15, l.v_allocs), 1)
+    a.add_m(RBX, mem(R15, WORDS_GROUP.to_i32() * 8))
     a.mov(RAX, RBX)
     a.imul_i(RBX, RBX, l.obj_size.to_i32())
     a.add(RBX, R13)

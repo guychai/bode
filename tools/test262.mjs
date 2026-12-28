@@ -15,6 +15,7 @@
 // --failures prints each failing test with the first line of its output
 import { spawn } from "node:child_process";
 import { expectJit } from "./jit_check.mjs";
+import { expectSource } from "./lint_src.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -159,7 +160,7 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   if (!fs.existsSync(o.bin)) { console.error(`missing ${o.bin}; run 'blood build' first`); process.exit(2); }
   const files = [];
-  if (!o.merge.length) expectJit(o.bin, ["--engine"]);
+  if (!o.merge.length) { expectSource(); expectJit(o.bin, ["--engine"]); }
   if (!o.merge.length) for (const p of o.paths) walk(p, files);
   if (o.shard) {
     const [k, n] = o.shard;

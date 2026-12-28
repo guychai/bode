@@ -146,7 +146,8 @@ Then `await`, promises and web streams came into machine code (`feat/async`). Na
 - **Streams**: four to eight times Node's time for a small piece, 1.2 to 2.4 times for a short stream from beginning to end; web streams 1.2 to 6.4 times. There is no
   single cause; Node's compiler makes one piece of code of the ten functions that a chunk goes through.
 - **`await`** goes on in machine code. What is left is a wait that really has to wait (`process.nextTick` and the like, 3.4 times Node's time), `then()` and `Promise.all`, whose jobs run in Blood.
-- **The 99th percentile** is the collector: a small server is marked in 3.5 ms, but freeing the 200,000 objects that died since the last time takes some 12 ms more. Freeing them in slices, between
-  requests, would bring the pause close to Node's.
-- **From the layout of objects** these would help: the kind of value of a property known by shape; freeing in slices; `length` and `name` of native functions made only when asked for;
+- **The 99th percentile** was the collector, which marked for 3.5 ms and then freed 200,000 objects at once. It frees them in slices now ([ALLOCATION.md](ALLOCATION.md)): the longest stop of a small server is
+  about 0.8 ms, of Express 1.5 ms, and the 99th percentile of Express went from 29 to 5.6 ms on a busy machine where Node had 7.1. The figures of the table above are from before that.
+- **Bursts of the compiler** are the longest stops now: when the kind of load changes, 5 to 10 ms twice, for some 140 pieces of machine code.
+- **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.

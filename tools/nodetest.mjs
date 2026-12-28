@@ -22,6 +22,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ADDON_SUITES, FIXTURES, addonDirs, buildAddons } from './build_addons.mjs';
+import { expectSource } from './lint_src.mjs';
 import { missingInternals } from './node_internals.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -169,6 +170,7 @@ function reason(out, err) {
 }
 
 let results = [];
+if (o.merge.length === 0) expectSource();
 if (o.merge.length > 0) {
   for (const f of o.merge) results.push(...JSON.parse(fs.readFileSync(f, 'utf8')));
 } else {
