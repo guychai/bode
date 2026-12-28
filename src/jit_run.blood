@@ -86,6 +86,11 @@ pub struct JitExit {
     fills: bool
 }
 
+/// For BODE_JIT=time: a piece of machine code. Times are in ns, `at` by the clock of the system; `kind` is 0 for the start of a function, 1 for a loop, 2 for what
+/// follows an exit, 3 for a regular expression and 4 for giving up all code.
+@derive(Copy)
+pub struct JitMade { at: u64, took: u64, install: u64, bytes: u64, proto: u32, pc: u32, kind: u8 }
+
 /// Executable memory. It is reserved at once and used from the start to the end; when it is full, all code is dropped.
 pub const WORDS_TARGET: i32 = 3
 pub const WORDS_THIS: i32 = 4
@@ -134,6 +139,11 @@ pub struct JitState {
     log: bool = false
     /// Tell where the machine code of each function is.
     map: bool = false
+    /// Tell when each piece was made, and how long that took.
+    timed: bool = false
+    /// Such pieces, and what all `mprotect` took so far.
+    made: Vec<JitMade> = []
+    installing: u64 = 0
     /// Look after the collector's marking.
     checked: bool = false
     /// How many more pieces of code may be made.
@@ -226,7 +236,7 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples. `check` makes sure after each marking that nothing was missed.
+/// address and length of each piece, for those who take samples, and `time` at the end when each was made and how long that took. `check` makes sure after each marking that nothing was missed.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     let .Some(v) = std.sys.Env.var("BODE_JIT") else { return }
     for w in v.split(",") {
@@ -234,6 +244,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "always" { vm.jit.always = true }
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
+        else if w == "time" { vm.jit.timed = true }
         else if w == "check" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if (try std.num.parse_f64(w)) is .Ok(n) { vm.jit.pieces = n.to_u64() }
@@ -322,6 +333,16 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
 
 /// Writes code to the end of the used memory. Memory is never writable and executable at the same time. False when that is refused.
 pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
+    if vm.jit.timed {
+        let t = std.perf.now_ns()
+        let good = vm.jit_put(code)
+        vm.jit.installing += std.perf.now_ns() - t
+        return good
+    }
+    vm.jit_put(code)
+}
+
+priv fn Vm.jit_put(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     let at = vm.jit.room + vm.jit.used
     // (large pages as a whole, or they would be taken apart)
     let end = at + code.len()
@@ -334,6 +355,16 @@ pub fn Vm.jit_install(mut vm: Vm, code: Vec<u8>) -> bool needs { Io } {
     if Native.mprotect(from, len, 5) != 0 { vm.jit.on = false; return false }
     vm.jit.used += (code.len() + 15) & ~15
     true
+}
+
+/// For BODE_JIT=time, around the making of a piece.
+@inline
+pub fn Vm.jit_clock(vm: Vm) -> (u64, u64, u64) needs { Io } { if vm.jit.timed { (std.perf.now_ns(), vm.jit.installing, vm.jit.used) } else { (0, 0, 0) } }
+@inline
+pub fn Vm.jit_made(mut vm: Vm, from: (u64, u64, u64), proto: u32, pc: u32, kind: u8) needs { Io } {
+    if !vm.jit.timed { return }
+    let (at, installed, used) = from
+    vm.jit.made.push(JitMade { at, took: std.perf.now_ns() - at, install: vm.jit.installing - installed, bytes: if vm.jit.used > used { vm.jit.used - used } else { 0 }, proto, pc, kind })
 }
 
 pub fn Vm.jit_space(vm: Vm) -> u64 { vm.jit.size - vm.jit.used }
@@ -1147,8 +1178,12 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
     }
     if !vm.jit.ready { vm.jit_setup() }
     if !vm.jit.on { return 0 }
-    if vm.jit.outdated || vm.jit_space() < 0x100000 { vm.jit_drop() }
-    vm.jit_compile(fi, pc)
+    if vm.jit.outdated || vm.jit_space() < 0x100000 { let t = vm.jit_clock(); vm.jit_drop(); vm.jit_made(t, 0, 0, 4) }
+    let t = vm.jit_clock()
+    let proto = vm.frames[fi].proto
+    let at = vm.jit_compile(fi, pc)
+    vm.jit_made(t, proto, pc, if pc == vm.protos[proto.to_u64()].args_in_place * 2 { 0 } else { 1 })
+    at
 }
 
 // ---------------------------------------------------------------- in and out
@@ -1323,7 +1358,9 @@ priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Thr
 /// Compiles code for the state in which side exit `id` was just taken, and links the exit to it.
 priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.heap_full || vm.jit_space() < 0x100000 { return 0 }
+    let t = vm.jit_clock()
     let at = vm.jit_side(id, fi)
+    vm.jit_made(t, vm.frames[fi].proto, vm.jit.exits[id].pc, 2)
     if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else { vm.jit.links[id] = at }
     at
 }
@@ -1358,6 +1395,12 @@ priv fn Vm.jit_note(mut vm: Vm, e: JitExit) needs { Units } {
 
 /// Prints the exits that were taken most often.
 pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
+    for i in 0..vm.jit.made.len() {
+        let m = vm.jit.made[i]
+        let name = if m.kind < 3 && m.proto.to_u64() < vm.protos.len() { vm.str_to_utf8(vm.protos[m.proto.to_u64()].name) } else { "" }
+        vm.write_err("made ${m.at} ${m.took} ${m.install} ${m.bytes} ${m.kind} ${m.proto} ${m.pc} $name\n")
+    }
+    vm.jit.made.clear()
     if !vm.jit.log || !vm.jit.on || vm.jit.tally.len() == 0 { return }
     let all: Vec<(u64, str)> = []
     vm.jit.tally.for_each { k, n => all.push((n, k.clone())) }
