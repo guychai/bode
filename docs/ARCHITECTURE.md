@@ -626,6 +626,17 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
   and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
 - **SharedArrayBuffer** is `memfd` memory that all processes map; `Atomics.wait` is a futex.
+- **User and groups** (`lib/internal/worker/followers.js`, `src/node_follow.blood`). When the main thread calls `process.setuid()` or its like, every worker changes with it before the
+  call returns, also one in an endless loop, those of workers, and the thread of the module hooks. This is what a program relies on that gives up the rights of root.
+  Only a program that can change its ids at all pays for it: it shares a table with all workers, and in each a small thread waits there and does the change through the C library, which reaches all
+  threads of that process.
+  - The main thread first has all of them answer, and ends the nurseries; then it changes itself, publishes the ids that the system says it has, and waits until all have them. No worker starts meanwhile, and one
+    that is starting is waited for. So whoever answers has the ids of the main thread, whatever it had before.
+  - It fails closed. A worker that cannot take the ids ends itself; one that does not answer within ten seconds is killed while the program still may; if that fails, too, the call throws.
+  - A place in the table is taken by the parent before the start and freed by it afterwards. `lives()` tells a process from a later one with its number by the start time, and in doubt it lives.
+  - After a change the system lets nobody look into the process any more, so `chdir()` leaves the directory in the table, and new workers are started from `/proc/self/exe`, as the path may be closed to the new user.
+  - Not followed: an addon that calls the C functions by itself, and capabilities that are given up without a change of ids.
+  - `tools/roottest.sh`, which needs root, compares all of this with Node.
 - **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and the first thread costs a
   process start.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
@@ -668,7 +679,7 @@ than a fork and takes more memory for more than a few. Processes stay the defaul
   - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`.
 
   Messages are equally fast with both: a round trip takes 37 / 39 / 24 us.
-- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
+- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
