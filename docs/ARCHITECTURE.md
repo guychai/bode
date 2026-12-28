@@ -377,7 +377,9 @@ nothing else could run in between, nobody can tell whether that happened, so the
   each link; `jit_job_now` tells the old job at a place from the new one. All of this holds as long as nobody changed promises (`WORDS_MADE`), and stops while there are promise hooks or a debugger.
 - An async function that is over gives up its coroutine at once (`gen_over`), so the next call finds the place still in the cache.
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
-- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise.
+- `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
+  through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- Jobs that run one after another in machine code never come by the places where the interpreter collects: `drain_jobs` asks between two of them (`maybe_gc`).
 
 Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
 generators and generators with Node.
@@ -1395,7 +1397,11 @@ begin like that (`LATE_VERSIONS`).
 **Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
 time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
 any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
-property has to go through `store_prop` or `store_heap`, which see to it.
+property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
+only what is known of the same number ends.
+
+**Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
+identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
@@ -1434,6 +1440,17 @@ frames to be made are other ones from there on (`renew_build`). Loops are not do
 How much one piece of code may have of other functions is limited twice. Usually five calls deep and 900 instructions; more would cost programs that run a lot of code for a short time, as
 compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
+
+What such a piece is made of decides how fast it is, more than anything within it, so three rules guard the room:
+
+- *Large and seldom called* (`jit_seldom`): more than `INLINE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
+  If it turns out to be called often after all, the function may grow a second time.
+- *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
+- *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
+  run as often as a function has to be called to grow, the function starts over and does not guess there again, up to `MENDS` times.
+
+A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
+prints for each instruction where its code is, of which function it is and how many facts there were, for a profiler that wants to tell by source line.
 
 **Methods that stay.** Code that calls a method of a prototype would have to compare its value each time. Instead it *pins* the property (`jit_pin`): the flag `F_PINNED` makes
 every store go through `replace_prop_at`, which reshapes the prototype and so advances `vm.epoch`, and the code only looks at the epoch. A property that was changed once is `F_LOOSE` and never pinned
