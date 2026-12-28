@@ -17,7 +17,50 @@ handful of small libraries, the ones with `-big` work on the source of a large f
 | babel-big | 1.99 | 1.42 | 1.40 | 230 | 215 |
 | jest | 0.78 | 0.63 | 1.24 | | |
 
-## Parts
+These figures are of the state before this work, and bode and Node were not measured in turns. Do that: on a machine that others use too, the same program
+takes half as long again from one minute to the next.
+
+## What was done
+
+- **Exits, branches and fallbacks of machine code are made when they are first taken** (see "The JIT" in `ARCHITECTURE.md`). It needs memory keys of the processor.
+- **Machine code stays when the collector frees a function or scope that it knows.** Each collection used to throw all of it away.
+- **Functions that the interpreter called return to it** without a step.
+- **The parser** reads names, strings, comments and spaces in one go, and a token it looked ahead at only once.
+- **In machine code now**: named properties of arrays, `push` of several values, `charAt`, names on strings where values of many kinds arrive.
+
+CPU time and elapsed time in seconds, and memory, each the least of 2 to 14 runs taken in turns with load 4 to 8. *Before* is `main` with the heap of 2026-12-28.
+
+| Program | before | now | Node | now / Node | elapsed now | elapsed Node | MB now | MB Node |
+|---|---|---|---|---|---|---|---|---|
+| tsc | 1.32 | 1.34 | 1.42 | 0.94 | 1.35 | 0.94 | 333 | 218 |
+| tsc-big | 4.04 | 3.22 | 3.51 | 0.92 | 3.24 | 1.97 | 619 | 281 |
+| eslint-big | 1.92 | 1.78 | 1.89 | 0.94 | 1.81 | 1.25 | 416 | 224 |
+| prettier-big | 1.99 | 1.54 | 1.52 | 1.01 | 1.55 | 0.96 | 188 | 188 |
+| babel-big | 1.48 | 1.38 | 1.35 | 1.02 | 1.44 | 0.90 | 323 | 211 |
+| jsdom | 1.15 | 1.13 | 0.86 | 1.31 | 1.13 | 0.75 | 224 | 150 |
+| css | 1.37 | 1.52 | 1.05 | 1.45 | 1.62 | 1.01 | 244 | 148 |
+| misc | 0.93 | 1.00 | 0.81 | 1.23 | 1.04 | 0.68 | 162 | 126 |
+| webpack | 3.99 | 3.75 | 2.78 | 1.35 | 3.53 | 1.63 | 311 | 256 |
+| jest | 0.68 | 0.65 | 0.66 | 0.98 | 0.84 | 0.68 | 148 | 127 |
+| vitest | 0.65 | 0.66 | 0.58 | 1.14 | 0.66 | 0.49 | 166 | 115 |
+| rollup | 0.24 | 0.24 | 0.20 | 1.20 | 0.28 | 0.22 | 81 | 80 |
+
+These are few runs each. With 14 pairs css takes 2 % less than before (12 % by the median), misc 10 % (8 %); with 12 pairs jsdom 6 % (9 %), and vitest and rollup are within
+what differs from run to run.
+
+## What is left
+
+- **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.2 to 2.2 times Node's. Making machine code reads the heap everywhere and
+  cannot go to a thread as it is.
+- **Parsing on a thread** was tried (`feat/ahead`, not merged): a thread follows `require('./x')` and `import './x'` and parses what the program will ask for. It foresaw 975 of the 1,139 files
+  of jsdom, with nothing wrong in small tests, but saved no time on a busy machine and took 8 to 25 % more CPU time. To be measured again on a quiet one.
+- **`module.enableCompileCache`**: tsc and others ask for it. bode only keeps formats of files there. It could keep where functions are and what they use, so that their bodies are
+  not parsed until they are called, as is done for the library (`lib_bodies`).
+- **Parser and bytecode compiler** take 1.5 times as long as Node's for the same files (css: 234 ms and 159 ms).
+- **Memory of tsc**: 333 MB, and Node 218.
+
+## Parts, before
+
 
 Milliseconds of samples. *Functions* is machine code made from JavaScript, *shared* the pieces that all functions use (calls, properties).
 
