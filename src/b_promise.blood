@@ -2,7 +2,7 @@
 ///
 /// What waits for a pending promise lies in its `elems`, four values for each `then` or `await`:
 /// `[onFulfilled, onRejected, to, context]`. A handler is a function, undefined, or a suspended coroutine or a record of
-/// `Promise.all` (`Vm.combine`), which then stand first for both outcomes. `to` says who gets the outcome of the handler: nobody (undefined), a promise that is settled
+/// `Promise.all` (`Vm.combine`), which then stand first for both outcomes; so does the function of `finally`, with `true` as onRejected. `to` says who gets the outcome of the handler: nobody (undefined), a promise that is settled
 /// directly, or a record `[promise, resolve, reject, shown]`: a capability of another constructor, or, with promise hooks on,
 /// also the promise that the hooks see. Records are arrays without a prototype; combinators keep their state in some, too.
 namespace bode
@@ -14,6 +14,10 @@ pub const JOB_CALL: u8 = 3
 /// `func` is what was waiting (undefined without a handler), `arg` the value, and `arg2` the `to` above.
 pub const JOB_FULFILLED: u8 = 1
 pub const JOB_REJECTED: u8 = 4
+/// Added to these two: `func` is what `finally` was given, and is called without the value.
+pub const JOB_FINALLY: u8 = 4
+/// Added to them as well: `arg2` gets the outcome by one more job. This is the place in the queue of a promise that nobody sees.
+pub const JOB_LATE: u8 = 8
 
 pub struct PromiseState {
     /// Queues being worked on, the innermost last, and an empty one to use again.
@@ -367,7 +371,7 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
     let list = std.mem.take(mut vm.objs[p.to_u64()].elems)
     let i: u64 = 0
     while i + 4 <= list.len() {
-        vm.push_job(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: if st == 1 { JOB_FULFILLED } else { JOB_REJECTED }, ctx: list[i + 3] })
+        vm.push_job(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: job_kind(list[i + 1], st), ctx: list[i + 3] })
         i += 4
     }
 }
@@ -375,10 +379,14 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
 /// The one of two handlers that outcome `st` is for. One coroutine takes both.
 @inline
 priv fn Vm.waiting_handler(vm: Vm, onf: Value, onr: Value, st: u8) -> Value {
-    if st == 1 { return onf }
+    if st == 1 || onr is .Bool(_) { return onf }
     if onr is .Undef { if onf is .Obj(g) { if vm.objs[g.to_u64()].kind is .Generator { .. } | .Array { .. } { return onf } } }
     onr
 }
+
+/// The kind of job for a reaction with `onr` as second handler to outcome `st`.
+@inline
+priv fn job_kind(onr: Value, st: u8) -> u8 { (if st == 1 { JOB_FULFILLED } else { JOB_REJECTED }) + (if onr is .Bool(_) { JOB_FINALLY } else { 0 }) }
 
 /// PerformPromiseThen(promise, onFulfilled, onRejected, capability). Returns the capability's
 /// promise (or undefined). With promise hooks on, a reaction without one gets a promise of its
@@ -415,7 +423,7 @@ priv fn Vm.add_reaction(mut vm: Vm, p: u32, onf: Value, onr: Value, to: Value) n
     if state == 2 && !handled && vm.node.on { vm.note_handled(p) }
     let ctx = vm.async_context()
     if state == 0 { vm.append_elems(i, [onf, onr, to, ctx]) }
-    else { vm.push_job(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: if state == 1 { JOB_FULFILLED } else { JOB_REJECTED }, ctx }) }
+    else { vm.push_job(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: job_kind(onr, state), ctx }) }
     if !handled { vm.store_kind(i, move Kind.Promise { state, result, handled: true }) }
 }
 
@@ -447,10 +455,68 @@ pub fn Vm.run_job(mut vm: Vm, func: Value, arg: Value, arg2: Value, kind: u8) ne
     if kind == JOB_CALL { let _ = if arg is .Undef { vm.call(func, .Undef, [])? } else { vm.call(func, .Undef, [arg])? }; return }
     if func is .Obj(g) && vm.objs[g.to_u64()].kind is .Generator { .. } { vm.coroutine_wake(g, kind == JOB_REJECTED, arg); return }
     if func is .Obj(r) && vm.objs[r.to_u64()].kind is .Array { .. } { vm.combine_outcome(r, if arg2 is .Num(i) { i.to_u64() } else { 0 }, kind == JOB_FULFILLED, arg); return }
-    if func is .Undef { return vm.job_gives(arg2, kind == JOB_FULFILLED, arg)? }
+    if func is .Undef {
+        if kind > JOB_LATE {
+            if kind == JOB_LATE + JOB_FULFILLED && arg is .Obj(x) && !vm.has_no_then(x) {
+                // the promise that nobody sees is needed after all
+                let p = vm.new_promise()
+                vm.handles.push(.Obj(p))
+                vm.resolve_promise(p, arg)
+                vm.add_reaction(p, .Undef, .Undef, arg2)
+                vm.handles.truncate(vm.handles.len() - 1)
+            } else { vm.push_job(Job { func, arg, arg2, kind: kind - JOB_LATE, ctx: vm.async_context() }) }
+            return
+        }
+        return vm.job_gives(arg2, kind == JOB_FULFILLED, arg)?
+    }
+    if kind > JOB_REJECTED {
+        let v = try vm.call(func, .Undef, [])
+        return vm.finally_gives(arg, arg2, kind, v)?
+    }
     match try vm.call(func, .Undef, [arg]) {
         .Ok(v) => vm.job_gives(arg2, true, v)?,
         .Err(_) => { let ex = vm.exc; vm.job_gives(arg2, false, ex)? },
+    }
+}
+
+/// The function of `finally` is done, for a promise with the outcome `arg`, which promise `to` gets as well. The standard has two more promises on the way there: the result of
+/// the function as one, and what its `then` gives. Unless that result has to be waited for, nobody can tell them from two jobs that do nothing but come in their places,
+/// and the first of these comes right before the second.
+priv fn Vm.finally_gives(mut vm: Vm, arg: Value, to: Value, kind: u8, r: Result<Value, Throw>) needs { Io } fails { Throw } {
+    let .Ok(v) = r else { let ex = vm.exc; return vm.job_gives(to, false, ex)? }
+    let ok = kind - JOB_FINALLY == JOB_FULFILLED
+    let soon = if v is .Obj(o) { vm.has_no_then(o) } else { true }
+    if soon && to is .Obj(t) && vm.promise_as_made(t) && !vm.node.promise_hooked {
+        if v is .Obj(o) { vm.jit_note_thenless(o) }
+        vm.push_job(Job { func: .Undef, arg, arg2: to, kind: kind - JOB_FINALLY + JOB_LATE, ctx: vm.async_context() })
+        return
+    }
+    let hmark = vm.handles.len()
+    vm.handles.push(v)
+    let c = vm.proto_of(I_PROMISE)
+    let given = try {
+        let p = vm.promise_resolve(c, v)?
+        vm.handles.push(p)
+        let thunk = vm.native_closure(if ok { N_PROMISE + 89 } else { N_PROMISE + 91 }, 0, arg)
+        vm.handles.push(.Obj(thunk))
+        vm.invoke_then(p, [.Obj(thunk)])?
+    }
+    let ex = vm.exc
+    if given is .Ok(g) { vm.handles.push(g); vm.job_gives(to, true, g)? } else { vm.job_gives(to, false, ex)? }
+    vm.handles.truncate(hmark)
+}
+
+/// The function that job `j` called in machine code has come to its end.
+pub fn Vm.job_over(mut vm: Vm, j: Job, r: Result<Value, Throw>) needs { Io } fails { Throw } {
+    if j.kind == JOB_THENABLE {
+        // (`func` is the second resolving function by now)
+        if r is .Err(_) { let ex = vm.exc; let _ = vm.call(j.func, .Undef, [ex])? }
+        return
+    }
+    if j.kind > JOB_REJECTED && j.kind < JOB_LATE + JOB_FULFILLED { return vm.finally_gives(j.arg, j.arg2, j.kind, r)? }
+    match r {
+        .Ok(v) => vm.job_gives(j.arg2, true, v)?,
+        .Err(_) => { let ex = vm.exc; vm.job_gives(j.arg2, false, ex)? },
     }
 }
 
@@ -547,7 +613,7 @@ pub fn Vm.do_job(mut vm: Vm, at: u64, i: u64, alone: bool) needs { Io } fails { 
 @inline
 pub fn Vm.job_begins(mut vm: Vm, j: Job) {
     vm.node.settling = if j.kind == JOB_CALL { Value.Undef } else { j.arg2 }
-    vm.node.reacting = if j.kind == JOB_CALL || j.kind == JOB_THENABLE { Value.Undef } else { j.func }
+    vm.node.reacting = if j.kind == JOB_CALL || j.kind == JOB_THENABLE || j.kind > JOB_REJECTED { Value.Undef } else { j.func }
 }
 
 /// The hooks after a job, which may have turned them on.
@@ -978,6 +1044,11 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
         21 => vm.invoke_then(this, [.Undef, a0])?,
         22 => {
             let .Obj(po) = this else { fail vm.throw_type("Promise.prototype.finally called on non-object") }
+            if !vm.node.promise_hooked && vm.realms.len() <= 1 && vm.is_callable(a0) && vm.promise_as_made(po) {
+                let to = vm.new_promise()
+                vm.add_reaction(po, a0, .Bool(true), .Obj(to))
+                return .Obj(to)
+            }
             let c = vm.promise_species_ctor(po)?
             vm.handles.push(c)
             if !vm.is_callable(a0) { return vm.invoke_then(this, [a0, a0])? }

@@ -35,10 +35,14 @@ const WORDS_REACTION: i32 = 154
 /// Shapes of objects without a `then`, by their last bits, with the epoch for which that is so in the upper half.
 const WORDS_THENLESS: i32 = 160
 priv const THENLESS: u32 = 32
+/// The second resolving function of the thenable at work, and what such functions have in the words of `Obj.proto` and `Obj.shape`.
+pub const WORDS_REJECT: i32 = 192
+const WORDS_FN_PROTO: i32 = 193
+const WORDS_FN_STAMP: i32 = 194
 
 /// Addresses of pieces that are called from others here. They give 1 in eax, or 0 with nothing done.
 @derive(Copy)
-priv struct JobCode { plain: u64 = 0, post: u64 = 0, settle: u64 = 0, resolve: u64 = 0, react: u64 = 0, make: u64 = 0 }
+priv struct JobCode { plain: u64 = 0, post: u64 = 0, settle: u64 = 0, resolve: u64 = 0, react: u64 = 0, make: u64 = 0, resolver: u64 = 0 }
 
 priv fn jword(i: i32) -> Mem { mem(R15, i * 8) }
 priv fn copy_one(mut a: Asm, to: Mem, from: Mem) { a.load128(0, from); a.store128(to, 0) }
@@ -93,6 +97,8 @@ pub fn Vm.jit_shared_jobs(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_shared_react(mut a, j)
     j.make = a.here()
     vm.jit_shared_make(mut a)
+    j.resolver = a.here()
+    vm.jit_shared_resolver(mut a)
     let natives = a.here()
     vm.jit_shared_natives(mut a, j)
     vm.jit.words[WORDS_NATIVES.to_u64()] = natives
@@ -210,8 +216,10 @@ priv fn Vm.jit_shared_settle(mut vm: Vm, mut a: Asm) needs { Io } {
     a.shl_i(R9, 4)
     a.add(R9, R8)
     let each = a.label()
-    let (first, second, have) = (a.label(), a.label(), a.label())
+    let (first, second, have, last) = (a.label(), a.label(), a.label(), a.label())
     a.bind(each)
+    a.cmp8_mi(mem(R8, 16), l.boolean.to_u8())
+    a.jcc(CC_E, last)
     a.cmp32_i(RCX, 1)
     a.jcc(CC_E, first)
     choose(mut a, l, first, second)
@@ -221,11 +229,13 @@ priv fn Vm.jit_shared_settle(mut vm: Vm, mut a: Asm) needs { Io } {
     a.bind(first)
     a.load128(0, mem(R8, 0))
     a.bind(have)
+    a.store8(mem(RSI, l.j_kind.to_i32()), RDI)
+    let kind = a.label()
+    a.bind(kind)
     a.store128(mem(RSI, l.j_func.to_i32()), 0)
     copy_one(mut a, mem(RSI, l.j_arg.to_i32()), mem(RDX, 0))
     copy_one(mut a, mem(RSI, l.j_arg2.to_i32()), mem(R8, 32))
     copy_one(mut a, mem(RSI, l.j_ctx.to_i32()), mem(R8, 48))
-    a.store8(mem(RSI, l.j_kind.to_i32()), RDI)
     a.add_i(R8, 64)
     a.add_i(RSI, l.job_size.to_i32())
     a.cmp(R8, R9)
@@ -250,6 +260,12 @@ priv fn Vm.jit_shared_settle(mut vm: Vm, mut a: Asm) needs { Io } {
     gives(mut a, 1)
     a.bind(no)
     gives(mut a, 0)
+    // the function of `finally`
+    a.bind(last)
+    a.lea(RAX, mem(RDI, JOB_FINALLY.to_i32()))
+    a.store8(mem(RSI, l.j_kind.to_i32()), RAX)
+    a.load128(0, mem(R8, 0))
+    a.jmp(kind)
 }
 
 /// The list of blocks for one reaction.
@@ -343,6 +359,8 @@ priv fn Vm.jit_shared_react(mut vm: Vm, mut a: Asm, j: JobCode) needs { Io } {
     a.jcc(CC_E, post)
     a.cmp8_mi(mem(RBX, l.promise_handled.to_i32()), 0)
     a.jcc(CC_E, no)
+    a.cmp8_mi(jword(WORDS_REACTION + 2), l.boolean.to_u8())
+    a.jcc(CC_E, first)
     a.lea(R8, jword(WORDS_REACTION))
     choose(mut a, l, first, second)
     a.bind(second)
@@ -350,6 +368,11 @@ priv fn Vm.jit_shared_react(mut vm: Vm, mut a: Asm, j: JobCode) needs { Io } {
     a.bind(first)
     a.imm(RCX, JOB_REJECTED.to_i64())
     a.bind(post)
+    let usual = a.label()
+    a.cmp8_mi(jword(WORDS_REACTION + 2), l.boolean.to_u8())
+    a.jcc(CC_NE, usual)
+    a.add_i(RCX, JOB_FINALLY.to_i32())
+    a.bind(usual)
     a.call_to(j.post)
     a.test32(RAX, RAX)
     a.jcc(CC_E, no)
@@ -377,11 +400,44 @@ priv fn Vm.jit_shared_make(vm: Vm, mut a: Asm) {
     a.ret()
 }
 
-/// `then`, `catch`, `Promise.resolve` and the functions that `new Promise` gives.
+/// A resolving function: the first one if ecx is RESOLVE, with r11 as its promise, or the second with r11 as the first. Its number is in eax, or -1. Changes rdx, rdi, rbx and rbp.
+priv fn Vm.jit_shared_resolver(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let no = a.label()
+    a.push(RCX)
+    a.imm(RDX, 0)
+    a.call_to(vm.jit.alloc)
+    a.pop(RCX)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, no)
+    a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_native.to_i32())
+    a.store32(mem(RBX, l.native_id.to_i32()), RCX)
+    // (there is one realm)
+    a.load32(RDX, mem(R15, l.v_realm))
+    a.store32(mem(RBX, l.native_realm.to_i32()), RDX)
+    a.store8_i(mem(RBX, l.native_ctor.to_i32()), 0)
+    a.store64_i(mem(RBX, l.native_data.to_i32()), l.obj.to_i32())
+    a.store64(mem(RBX, l.native_data.to_i32() + 8), R11)
+    a.load64(RDX, jword(WORDS_FN_PROTO))
+    a.store64(mem(RBX, l.o_proto.to_i32()), RDX)
+    a.load64(RDX, jword(WORDS_FN_STAMP))
+    a.store64(mem(RBX, l.o_shape.to_i32()), RDX)
+    // its length and name
+    let v = l.o_vals.to_i32()
+    a.store64_i(mem(RBX, v), l.num.to_i32())
+    a.imm(RDX, 0x3FF0000000000000)
+    a.store64(mem(RBX, v + 8), RDX)
+    a.store64_i(mem(RBX, v + 16), l.text.to_i32())
+    a.store64_i(mem(RBX, v + 24), 0)
+    a.bind(no)
+    a.ret()
+}
+
+/// `then`, `catch`, `finally`, `Promise.resolve` and the functions that `new Promise` gives.
 priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
     let l = vm.jit.layout
     let (slow, undef, done) = (a.label(), a.label(), a.label())
-    let (then, catch_, resolve, reject, made, enqueue) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    let (then, catch_, resolve, reject, made, enqueue, finally_) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
     a.store64(jword(WORDS_OUT), RBX)
     a.mov(R10, RDX)
     may_do(mut a, l, slow)
@@ -389,7 +445,7 @@ priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
     a.shl_i(RCX, 4)
     a.store64_i(mem_x(R10, RCX, 0, 32), l.undef.to_i32())
     a.load32(RAX, mem(RDI, l.native_id.to_i32()))
-    for (id, to) in [(N_PROMISE + 20, then), (N_PROMISE + 21, catch_), (RESOLVE, resolve), (REJECT, reject), (RESOLVED, undef), (N_PROMISE + 1, made), (N_NODE + 42, enqueue)] {
+    for (id, to) in [(N_PROMISE + 20, then), (N_PROMISE + 21, catch_), (N_PROMISE + 22, finally_), (RESOLVE, resolve), (REJECT, reject), (RESOLVED, undef), (N_PROMISE + 1, made), (N_NODE + 42, enqueue)] {
         a.cmp32_i(RAX, id.to_i32())
         a.jcc(CC_E, to)
     }
@@ -473,6 +529,13 @@ priv fn Vm.jit_shared_natives(vm: Vm, mut a: Asm, j: JobCode) {
 
     // then
     let both = a.label()
+    a.bind(finally_)
+    take_handler(mut a, l, 0, 32, slow)
+    a.cmp8_mi(jword(WORDS_REACTION), l.obj.to_u8())
+    a.jcc(CC_NE, slow)
+    a.store64_i(jword(WORDS_REACTION + 2), l.boolean.to_i32())
+    a.store64_i(jword(WORDS_REACTION + 3), 1)
+    a.jmp(both)
     a.bind(catch_)
     a.store64_i(jword(WORDS_REACTION), l.undef.to_i32())
     take_handler(mut a, l, 2, 32, slow)
@@ -856,7 +919,7 @@ priv fn Vm.jit_shared_async_end(mut vm: Vm, mut a: Asm, j: JobCode) {
 priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     let l = vm.jit.layout
     let (next, after, done, odd, own, ready) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
-    let (function, passes, thenable, wake) = (a.label(), a.label(), a.label(), a.label())
+    let (function, passes, thenable, wake, late, native, combine) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
     jit_prologue(mut a, l)
     a.store64(jword(WORDS_JOB), RSI)
     a.store64(jword(WORDS_BATCH), RDX)
@@ -878,6 +941,8 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.load8(RCX, mem(RSI, l.j_kind.to_i32()))
     a.cmp32_i(RCX, JOB_THENABLE.to_i32())
     a.jcc(CC_E, thenable)
+    a.cmp32_i(RCX, JOB_LATE.to_i32())
+    a.jcc(CC_A, late)
     a.load8(RAX, mem(RSI, l.j_func.to_i32()))
     a.cmp32_i(RAX, l.obj.to_i32())
     a.jcc(CC_NE, passes)
@@ -888,6 +953,10 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.jcc(CC_E, function)
     a.cmp32_i(RAX, l.k_gen.to_i32())
     a.jcc(CC_E, wake)
+    a.cmp32_i(RAX, l.k_native.to_i32())
+    a.jcc(CC_E, native)
+    a.cmp32_i(RAX, l.k_array.to_i32())
+    a.jcc(CC_E, combine)
     a.bind(odd)
     a.imm(RAX, JIT_NOT.to_i64())
     jit_epilogue(mut a)
@@ -903,11 +972,14 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     copy_one(mut a, mem(RDX, 32), mem(RSI, l.j_arg.to_i32()))
     a.mov32(RAX, RCX)
     a.imm(RCX, 1)
-    let given = a.label()
+    let (given, empty) = (a.label(), a.label())
+    a.cmp32_i(RAX, JOB_REJECTED.to_i32())
+    a.jcc(CC_A, empty)
     a.cmp32_i(RAX, JOB_CALL.to_i32())
     a.jcc(CC_NE, given)
     a.cmp8_mi(mem(RSI, l.j_arg.to_i32()), l.undef.to_u8())
     a.jcc(CC_NE, given)
+    a.bind(empty)
     a.imm(RCX, 0)
     a.bind(given)
     a.call(own)
@@ -916,8 +988,14 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.load64(RAX, jword(WORDS_FLOOR))
     a.store64(mem(R15, l.v_stack + 8), RAX)
     a.load64(RSI, jword(WORDS_JOB))
-    a.cmp8_mi(mem(RSI, l.j_kind.to_i32()), JOB_CALL)
+    a.load8(RCX, mem(RSI, l.j_kind.to_i32()))
+    a.cmp32_i(RCX, JOB_CALL.to_i32())
     a.jcc(CC_E, next)
+    a.cmp32_i(RCX, JOB_THENABLE.to_i32())
+    a.jcc(CC_E, next)
+    let over = a.label()
+    a.cmp32_i(RCX, JOB_REJECTED.to_i32())
+    a.jcc(CC_A, over)
     a.cmp8_mi(mem(RSI, l.j_arg2.to_i32()), l.undef.to_u8())
     a.jcc(CC_E, next)
     a.cmp8_mi(mem(RSI, l.j_arg2.to_i32()), l.obj.to_u8())
@@ -938,6 +1016,131 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.jmp(odd)
     a.bind(own)
     vm.jit_shared_call(mut a, JC_IN)
+
+    // that was the function of `finally`, whose value matters only if it has to be waited for
+    let plain = a.label()
+    a.bind(over)
+    may_do(mut a, l, ready)
+    top_of_stack(mut a, l, RDX)
+    a.cmp8_mi(mem(RDX, 0), l.obj.to_u8())
+    a.jcc(CC_NE, plain)
+    a.load32(RSI, mem(RDX, 8))
+    place_of_object(mut a, l, RSI, RSI)
+    a.call_to(j.plain)
+    a.jcc(CC_NE, ready)
+    a.bind(plain)
+    a.load64(RSI, jword(WORDS_JOB))
+    a.load32(RBX, mem(RSI, l.j_arg2.to_i32() + 8))
+    place_of_object(mut a, l, RBX, RBX)
+    as_made(mut a, l, RBX, ready)
+    a.store64_i(jword(WORDS_REACTION), l.undef.to_i32())
+    copy_one(mut a, jword(WORDS_REACTION + 4), mem(RSI, l.j_arg2.to_i32()))
+    a.lea(RDX, mem(RSI, l.j_arg.to_i32()))
+    a.load8(RCX, mem(RSI, l.j_kind.to_i32()))
+    a.add_i(RCX, (JOB_LATE - JOB_FINALLY).to_i32())
+    a.call_to(j.post)
+    a.test32(RAX, RAX)
+    a.jcc(CC_NE, next)
+    a.jmp(ready)
+
+    // the job in the place of a promise that nobody sees
+    let hand = a.label()
+    a.bind(late)
+    a.cmp32_i(RCX, (JOB_LATE + JOB_FULFILLED).to_i32())
+    a.jcc(CC_NE, hand)
+    a.cmp8_mi(mem(RSI, l.j_arg.to_i32()), l.obj.to_u8())
+    a.jcc(CC_NE, hand)
+    a.mov(R8, RSI)
+    a.load32(RSI, mem(RSI, l.j_arg.to_i32() + 8))
+    place_of_object(mut a, l, RSI, RSI)
+    a.call_to(j.plain)
+    a.jcc(CC_NE, odd)
+    a.mov(RSI, R8)
+    a.bind(hand)
+    a.store64_i(jword(WORDS_REACTION), l.undef.to_i32())
+    copy_one(mut a, jword(WORDS_REACTION + 4), mem(RSI, l.j_arg2.to_i32()))
+    a.lea(RDX, mem(RSI, l.j_arg.to_i32()))
+    a.load8(RCX, mem(RSI, l.j_kind.to_i32()))
+    a.sub_i(RCX, JOB_LATE.to_i32())
+    a.call_to(j.post)
+    a.jmp(after)
+
+    // the function that resolves a promise as a handler: `p.then(resolve)`
+    let undefined_ = a.label()
+    a.bind(native)
+    a.cmp32_i(RCX, JOB_REJECTED.to_i32())
+    a.jcc(CC_A, odd)
+    a.cmp32_i(RCX, JOB_CALL.to_i32())
+    a.jcc(CC_E, odd)
+    a.cmp32_mi(mem(RDI, l.native_id.to_i32()), RESOLVE.to_i32())
+    a.jcc(CC_NE, odd)
+    a.load32(R11, mem(RDI, l.native_data.to_i32() + 8))
+    place_of_object(mut a, l, RBX, R11)
+    a.lea(RDX, mem(RSI, l.j_arg.to_i32()))
+    a.push(RDI)
+    a.call_to(j.resolve)
+    a.pop(RDI)
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, odd)
+    a.store32_i(mem(RDI, l.native_id.to_i32()), RESOLVED.to_i32())
+    a.load64(RSI, jword(WORDS_JOB))
+    a.cmp8_mi(mem(RSI, l.j_arg2.to_i32()), l.undef.to_u8())
+    a.jcc(CC_E, next)
+    // it gave undefined
+    a.bind(undefined_)
+    top_of_stack(mut a, l, RDX)
+    a.store64_i(mem(RDX, 0), l.undef.to_i32())
+    a.cmp8_mi(mem(RSI, l.j_arg2.to_i32()), l.obj.to_u8())
+    a.jcc(CC_NE, ready)
+    a.load32(R11, mem(RSI, l.j_arg2.to_i32() + 8))
+    place_of_object(mut a, l, RBX, R11)
+    a.cmp8_mi(mem(RBX, l.o_kind.to_i32()), l.k_promise.to_u8())
+    a.jcc(CC_NE, ready)
+    a.call_to(j.resolve)
+    a.test32(RAX, RAX)
+    a.jcc(CC_NE, next)
+    a.jmp(ready)
+
+    // one outcome for the record of `Promise.all` or `Promise.any` (as `combine_with`), unless it is the last one
+    a.bind(combine)
+    a.load64(R8, mem(RDI, l.o_elems.to_i32()))
+    a.cmp8_mi(mem(R8, 32), l.obj.to_u8())
+    a.jcc(CC_NE, next)
+    a.load32(RAX, mem(R8, 56))
+    place_of_object(mut a, l, RAX, RAX)
+    a.load32(RAX, mem(RAX, l.native_id.to_i32()))
+    let (all, counts) = (a.label(), a.label())
+    a.cmp32_i(RAX, (N_PROMISE + 3).to_i32())
+    a.jcc(CC_E, all)
+    a.cmp32_i(RAX, (N_PROMISE + 5).to_i32())
+    a.jcc(CC_NE, odd)
+    a.cmp32_i(RCX, JOB_REJECTED.to_i32())
+    a.jcc(CC_NE, odd)
+    a.jmp(counts)
+    a.bind(all)
+    a.cmp32_i(RCX, JOB_FULFILLED.to_i32())
+    a.jcc(CC_NE, odd)
+    a.bind(counts)
+    a.cmp8_mi(mem(R8, 0), l.num.to_u8())
+    a.jcc(CC_NE, odd)
+    a.cmp8_mi(mem(RSI, l.j_arg2.to_i32()), l.num.to_u8())
+    a.jcc(CC_NE, odd)
+    a.imm(RAX, 1)
+    a.from_int(1, RAX)
+    a.fload(2, mem(R8, 8))
+    a.fcmp(2, 1)
+    a.jcc(CC_BE, odd)
+    a.to_int_m(RCX, mem(RSI, l.j_arg2.to_i32() + 8))
+    a.load32(RAX, mem(R8, 24))
+    place_of_object(mut a, l, RAX, RAX)
+    a.cmp_m(RCX, mem(RAX, l.o_elems.to_i32() + 8))
+    a.jcc(CC_AE, odd)
+    a.shl_i(RCX, 4)
+    a.add_m(RCX, mem(RAX, l.o_elems.to_i32()))
+    copy_one(mut a, mem(RCX, 0), mem(RSI, l.j_arg.to_i32()))
+    a.fsub(2, 1)
+    a.fstore(mem(R8, 8), 2)
+    a.jmp(next)
 
     // no handler: the outcome is handed on
     a.bind(passes)
@@ -966,10 +1169,11 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     a.jmp(after)
 
     // a promise was resolved with another one: it gets the outcome of that
+    let foreign = a.label()
     a.bind(thenable)
     a.load32(RAX, mem(RSI, l.j_func.to_i32() + 8))
     a.cmp_m(RAX, jword(WORDS_THEN))
-    a.jcc(CC_NE, odd)
+    a.jcc(CC_NE, foreign)
     a.load32(RBX, mem(RSI, l.j_arg.to_i32() + 8))
     place_of_object(mut a, l, RBX, RBX)
     a.cmp8_mi(mem(RBX, l.o_kind.to_i32()), l.k_promise.to_u8())
@@ -980,6 +1184,35 @@ priv fn Vm.jit_shared_batch(mut vm: Vm, mut a: Asm, j: JobCode) {
     copy_one(mut a, jword(WORDS_REACTION + 4), mem(RSI, l.j_arg2.to_i32()))
     a.call_to(j.react)
     a.jmp(after)
+
+    // a `then` that the program wrote gets the resolving functions
+    a.bind(foreign)
+    place_of_object(mut a, l, RDI, RAX)
+    a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_closure.to_u8())
+    a.jcc(CC_NE, odd)
+    a.cmp64_mi(jword(WORDS_FN_STAMP), 0)
+    a.jcc(CC_E, odd)
+    a.load32(R11, mem(RSI, l.j_arg2.to_i32() + 8))
+    a.imm(RCX, RESOLVE.to_i64())
+    a.call_to(j.resolver)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, odd)
+    a.mov32(R11, RAX)
+    a.imm(RCX, REJECT.to_i64())
+    a.call_to(j.resolver)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, odd)
+    a.store64(jword(WORDS_REJECT), RAX)
+    a.load64(RSI, jword(WORDS_JOB))
+    top_of_stack(mut a, l, RDX)
+    copy_one(mut a, mem(RDX, 0), mem(RSI, l.j_func.to_i32()))
+    copy_one(mut a, mem(RDX, 16), mem(RSI, l.j_arg.to_i32()))
+    a.store64_i(mem(RDX, 32), l.obj.to_i32())
+    a.store64(mem(RDX, 40), R11)
+    a.store64_i(mem(RDX, 48), l.obj.to_i32())
+    a.store64(mem(RDX, 56), RAX)
+    a.imm(RCX, 2)
+    a.jmp(given)
 
     // an async function goes on
     let (go, no) = (a.label(), a.label())
@@ -1120,9 +1353,12 @@ pub fn Vm.jit_promises_made(mut vm: Vm) -> bool needs { Units } {
     if root <= DICT_SHAPE { return false }
     let l = vm.jit.layout
     let cell = vm.async_cell()
+    let fp = vm.intr[I_FUNCTION_PROTO]
+    let fns = vm.next_shape(vm.next_shape(vm.root_shape(.Obj(fp), 0), .Atom(A_LENGTH), F_CONFIGURABLE), .Atom(A_NAME), F_CONFIGURABLE)
     let then = vm.prop_value(pp.to_u64(), vm.find_prop(pp, .Atom(A_THEN)).to_u64())
     for (at, v) in [
         (WORDS_PROMISE, pp.to_u64()), (WORDS_STAMP, stamp_word(l, root, CLASS_OBJECT).cast_unsigned()), (WORDS_CELL, cell.to_u64() * l.obj_size.to_u64() + l.o_vals.to_u64()),
+        (WORDS_FN_PROTO, fp.to_u64() | (2u64 << 32)), (WORDS_FN_STAMP, if fns <= DICT_SHAPE { 0 } else { stamp_word(l, fns, CLASS_FUNCTION).cast_unsigned() }),
         (WORDS_THEN, then.obj_id().to_u64()), (WORDS_CTOR, vm.intr[I_PROMISE].to_u64()), (WORDS_MADE, vm.epoch.to_u64()),
     ] { vm.jit.words[at.to_u64()] = v }
     true
@@ -1189,10 +1425,11 @@ priv fn Vm.jit_after_jobs(mut vm: Vm, place: u64, at: u64, entry: u64, first: u6
             let v = vm.stack.pop() ?? .Undef
             let j = vm.prom.running[at][k]
             vm.job_begins(j)
-            vm.job_gives(j.arg2, true, v)?
+            vm.job_over(j, .Ok(v))?
             vm.job_ends(j)
             return k + 1
         }
+        if vm.prom.running[at][k].kind == JOB_THENABLE { vm.prom.running[at][k].func = .Obj(vm.jit.words[WORDS_REJECT.to_u64()].to_u32()) }
         // Its function runs like any that was called from Blood, until it returns or waits: in machine code that goes on with the other jobs.
         let j = vm.prom.running[at][k]
         vm.job_begins(j)
@@ -1215,10 +1452,7 @@ priv fn Vm.jit_after_jobs(mut vm: Vm, place: u64, at: u64, entry: u64, first: u6
         vm.stack.truncate(floor)
         if gen is .Obj(g) { vm.waits_again(); vm.coroutine_continue(g, r); vm.enter_realm(caller) } else {
             if p != NONE { vm.async_begun(p, r); vm.enter_realm(caller); r = .Ok(.Obj(p)) }
-            match r {
-                .Ok(v) => vm.job_gives(j.arg2, true, v)?,
-                .Err(_) => { let ex = vm.exc; vm.job_gives(j.arg2, false, ex)? },
-            }
+            vm.job_over(j, r)?
         }
         vm.handles.truncate(hmark)
         vm.job_ends(j)
