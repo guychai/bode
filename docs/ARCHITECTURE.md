@@ -929,8 +929,8 @@ string builtins, promise integration). `sys` ids 300 to 339.
 - **Frames** lie on a stack of their own and overlap: the arguments a caller writes are the first
   locals of the function called. Calls inside WebAssembly do not nest on the native stack.
 - **The inner loop** (`bode_wasm_exec`) is a C function called with address 1 and a length that covers
-  the whole address space, so code, stack, tables and memories are one slice. The reason is that the
-  compiler inlines accesses to slices, but not those through `std.ffi.Ptr`. Whatever it cannot do itself
+  the whole address space, so code, stack, tables and memories are one slice. The reason is that `std.ffi.Ptr` wants
+  aligned addresses, which programs need not use, and checks each for null. Whatever it cannot do itself
   it returns as an event (`EV_*`, or a trap); `Vm.wasm_loop` acts on it and starts it again. An
   address from a program is always checked against the size of its memory first: nothing else would stop it.
 - **Loops that never end.** A loop starts with `WO_LOOP`, which counts turns and looks at the deadline now and then. Machine code does so only
