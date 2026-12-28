@@ -538,7 +538,7 @@ function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, 
 function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
 const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
 async function byHands(g, how, waits) { const all = []; for (const [m, v] of how) { const p = g[m](v); all.push(p); if (waits) try { say(await p); } catch (e) { say(e); } } for (const r of await Promise.allSettled(all)) say(r.status + String(r.value?.done)); }
-process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited ' + told + ' ' + sum); });
+process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) print(heard.slice(i, i + 20).join(' ')); print('waited ' + told + ' ' + sum); });
 async function waiting() {
   for (let i = 0; i < 30; i++) { spent = 0; try { say(await w6(i % 7)); } catch (e) { say(e); } }
   for (let i = 0; i < 6; i++) { spent = 0; for (const r of await Promise.allSettled([w6(i), w6("x"), w6(1), byHands(w7(i), WAYS[i % 5], i & 1), w6(null)])) say(r.value ?? r.reason); }
@@ -694,6 +694,8 @@ ${Array.from({ length: 12 + r.int(20) }, () => this.site()).join('')}    if (i %
 }
 
 const PRELUDE = `'use sloppy';
+// (not by console.log: Node's own moves its arguments along a list, and loses one to a setter that the program gave Object.prototype at that index)
+const print = (line) => { process.stdout.write(line + '\\n'); };
 let top = 1, out = [], logs = 0, calls = 0, keep = { p: 0 }, this_ = 4;
 class Point { constructor(a, b) { this.a = a; this.b = b; if (a > 3) this.big = true; } }
 function Old(a, b) { this.a = a; this.b = b | 0; if (b === null) return { a: 9 }; if (b === undefined) return 5; }
@@ -792,7 +794,7 @@ const notes = []; let jobs = 0, works = 0;
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
 const gate = new Promise((f) => setImmediate(f, "gate"));
-process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
+process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) print(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
@@ -826,7 +828,7 @@ function run(name, f, ...a) {
   out = []; logs = 0; calls = 0; closed = 0; fakes = 0;
   let r;
   try { r = text(f(...a), 0); } catch (e) { r = 'throws ' + text(e, 0); }
-  console.log(name, out.join(' '), '=>', r);
+  print(name + ' ' + out.join(' ') + ' => ' + r);
 }
 `;
 
