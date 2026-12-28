@@ -42,10 +42,26 @@ const top = (() => { let s = 'a'; while (s.length < 2 ** 28) s += s; return s; }
 for (const f of [() => [top, top, top].join(), () => [1, long + wide, null, undefined, 2.5, grown].join('€€'), () => new Array(1000).fill('a').join('b'.repeat(2 ** 20))]) {
   try { log(f().length); } catch (e) { log(e.name, e.message); }
 }
-// and those that are thrown away do not pile up: 1.2 GB in all
+// and those that are thrown away do not pile up: 1.2 GB in all, and later 2
 const half = 'x'.repeat(2 ** 23);
 let sum = 0;
 for (let i = 0; i < 40; i++) sum += [half, half].join('-').length;
+// neither do arrays of large joined texts and other things
+let big = 'ab€defgh'; while (big.length < 2 ** 23) big += big;
+for (let i = 0; i < 20; i++) sum += [i, big, null, big, { toString() { return big + i; } }].join('-').length + hash([1, big].join().slice(-1000));
+// large ones among others are linked, not copied: the same as added by hand, whatever they are made of
+const huge = 'abcdefgh'.repeat(2 ** 17), cutHuge = (huge + huge).slice(5, 2 ** 20 + 9), wideHuge = '€' + huge;
+const others = [1, null, 'x', undefined, wide, '', long + wide, 2.5];
+for (const t of [huge, cutHuge, wideHuge, huge + wideHuge]) {
+  for (const list of [[t, 1], [1, t], [t, t], [null, t, undefined], ['', t, ''], [...others, t, ...others, t], [t, [t, [t]]]]) {
+    for (const sep of [undefined, '', '--', long]) {
+      const by = sep === undefined ? ',' : sep;
+      let want = ''; list.forEach((x, i) => { want += (i ? by : '') + (x ?? ''); });
+      const got = list.join(sep);
+      if (got.length !== want.length || got !== want || got.slice(-3000) !== want.slice(-3000)) log('wrong', list.length, sep, got.length, want.length);
+    }
+  }
+}
 log(sum, most() - before < 600 ? 'small' : `grew by ${most() - before} MB`);
 const file = require('node:path').join(__dirname, 'joined-arrays.txt');
 if (process.argv[2] === '--save') require('node:fs').writeFileSync(file, out.join('\n') + '\n');

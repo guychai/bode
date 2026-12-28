@@ -93,8 +93,8 @@ the modules bring little to the programs that run for long: there the times of o
 - **Memory of tsc**: what is counted is 250 MB, of which objects are 92 (128 bytes each), their properties from the fourth on 52, syntax trees 17, long texts 12, tables of
   Maps and Sets 9, machine code with its exits 13. A value takes 16 bytes and in Node 8, so less than that needs another layout of objects
   (`ALLOCATION.md`).
-- **Arrays with entries that are not texts** are joined piece by piece, which copies a large text once more.
 - **`for...of` over `entries()`** makes an array in each round (34 ns, Node 4, which sees that nobody keeps it).
+- **Names in stacks**: for an object that reaches no `constructor`, each error looks through all functions for the one that made it (`maker_name`).
 - **Spreading more than about 120,000 values into a call** works in bode and is a `RangeError` in Node. A program that counts on the error keeps more alive here.
 
 ## Parts, before
