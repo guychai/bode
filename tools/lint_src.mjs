@@ -15,12 +15,47 @@ const RULES = [
 // `vm.jit.words` is shared by all of the JIT, and each file names its places in it. These take more than one.
 const WORDS = { THIS: 2, UNDEF: 2, CHARS: 128, LENGTH: 2, KEY: 2, VALUE: 2, ARROW: 2 };
 
+/** The fields of a struct of the engine, as [name, type]. */
+function fieldsOf(text, name) {
+  const body = new RegExp(`^(?:pub |priv )?struct ${name}(?:<[^>]*>)? \\{\\n(.*?)^\\}`, 'ms').exec(text)?.[1] ?? '';
+  return [...body.replace(/\/\/.*$/gm, '').matchAll(/(?:^ {4}|, )([a-z]\w*): ([^=\n]*?)(?=,\s|\s*=|\s*$)/gm)].map(([, field, type]) => [field, type]);
+}
+// Parts of the engine that template.blood takes over field by field, and what lies there in tables that are copied with everything in them.
+const PARTS = { 'vm': 'Vm', 'vm.heap': 'Heap', 'vm.tidy': 'Tidy', 'vm.rx': 'RxState', 'vm.bufs': 'BufHeap', 'vm.node': 'NodeState' }, ITEMS = ['Obj', 'JsStr', 'FuncProto', 'ShapeInfo', 'Ic'], PLAIN = ['Op', 'Value'];
+/** A field that a copy of an engine lacks would only show later, somewhere else. */
+function lintTemplate(texts) {
+  const problems = [], file = texts.get('template.blood'), all = [...texts.values()].join('\n');
+  const say = (text) => problems.push(`src/template.blood: ${text}`), engine = /^priv fn Template\.engine.*?^\}/ms.exec(file)?.[0] ?? '';
+  for (const [at, name] of Object.entries(PARTS)) {
+    const fields = fieldsOf(all, name).map(([field]) => field), fresh = [...file.matchAll(new RegExp(`^/// {5}new in ${at}: ([\\w ]+)`, 'gm'))].flatMap((m) => m[1].split(' '));
+    if (fields.length < 5) say(`struct ${name} is not found`);
+    for (const field of fields) {
+      const set = new RegExp(`\\b${at.replace('.', '\\.')}\\.${field}(?: = |\\.push\\()`).test(engine) || `${at}.${field}` in PARTS;
+      if (!set && !fresh.includes(field)) say(`${at}.${field} is neither taken over in Template.engine nor named among what is new in each engine`);
+      if (set && fresh.includes(field)) say(`${at}.${field} is said to be new in each engine, but it is taken over`);
+    }
+    for (const field of fresh) if (!fields.includes(field)) say(`there is no ${at}.${field}`);
+  }
+  const make = /^priv fn Vm\.make_template.*?^\}/ms.exec(file)?.[0] ?? '';
+  for (const name of ITEMS) {
+    const fields = fieldsOf(all, name);
+    if (fields.length === 0 && !new RegExp(`struct ${name}\\b`).test(all)) say(`struct ${name} is not found`);
+    for (const [field, type] of fields) if (/\b(?:Vec|Map|Set|str|buf|Option|Bytes)\b/.test(type) && !new RegExp(`\\]\\.${field}\\)`).test(make)) say(`${name}.${field} has memory of its own, which Vm.make_template does not make constant`);
+  }
+  const kinds = /^pub enum Kind \{\n(.*?)^\}/ms.exec(all)?.[1] ?? '';
+  if (kinds === '') say('enum Kind is not found');
+  for (const [, name, inside] of kinds.matchAll(/^ {4}(\w+) ?[{(]([^\n]*)[)}],$/gm)) if (/\b(?:Vec|Map|Set|str|buf|Bytes)\b/.test(inside) && !make.includes(`.${name} {`)) say(`objects of kind ${name} have memory of their own, which Vm.make_template does not look for`);
+  for (const name of PLAIN) if (!new RegExp(`@derive\\((?:\\w+, )*Copy\\b[^\\n]*\\n(?:///?[^\\n]*\\n)*(?:pub )?enum ${name}\\b`).test(all)) say(`${name} is no longer a plain value, but items of tables that are mapped have it`);
+  return problems;
+}
+
 /** What is wrong, a line for each. */
 export function lintSource(dir = src) {
-  const problems = [], words = [];
+  const problems = [], words = [], texts = new Map();
   for (const f of fs.readdirSync(dir)) {
     if (!f.endsWith('.blood') || f.startsWith('node_lib')) continue;
-    fs.readFileSync(path.join(dir, f), 'utf8').split('\n').forEach((line, i) => {
+    texts.set(f, fs.readFileSync(path.join(dir, f), 'utf8'));
+    texts.get(f).split('\n').forEach((line, i) => {
       const code = line.replace(/\/\/.*$/, '');
       for (const { find, say } of RULES) if (find.test(code)) problems.push(`src/${f}:${i + 1}: ${say}`);
       const [, name, at] = /\bconst WORDS_([A-Z]+): \w+ = (\d+)/.exec(code) ?? [];
@@ -31,7 +66,7 @@ export function lintSource(dir = src) {
       }
     });
   }
-  return problems;
+  return [...problems, ...lintTemplate(texts)];
 }
 
 /** Ends the program if there is something. */
