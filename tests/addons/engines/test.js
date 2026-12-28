@@ -33,40 +33,45 @@ const ways = {
 };
 const ends = { use: 0, exits: 4, throws: 1, throwsLater: 1 }; // the others are stopped
 
+let mistakes = 0;
+const wrong = (...what) => { mistakes++; console.log(...what); };
+/** Starts worker number `n`, and resolves when it has ended. */
+const one = (n, random) => new Promise((resolve) => {
+  const names = process.env.WAYS?.split(',') ?? Object.keys(ways), way = names[n % names.length], w = new Worker(__filename, { workerData: { way, n } });
+  let got;
+  w.on('message', (m) => { got = m; });
+  w.on('error', (err) => { if (err.message !== 'wanted') wrong(way, err); });
+  if (ends[way] === undefined) w.on('online', () => setTimeout(() => w.terminate(), random() * 40));
+  w.on('exit', (code) => {
+    if (code !== (ends[way] ?? 1)) wrong(way, 'ended with', code);
+    if (way === 'use' && String(got) !== '19099000,true,true,true,60,1') wrong(way, got);
+    resolve();
+  });
+});
+/** Whether all has been freed that workers made; `used` is how often the main thread did all of ways.use(). */
+async function even(used = 0) {
+  // threads that nobody waits for take a moment to see that their function is closed
+  for (let i = 0; i < 100 && addon.state().threads[1] < addon.state().threads[0]; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const { wrong: bad, ...counts } = addon.state();
+  if (bad !== 0) wrong('wrong', bad);
+  const most = { instances: 1, hooks: used, asyncHooks: used, wraps: 300 * used, finalizers: 200 * used, buffers: 20 * used };
+  for (const [name, [made, gone]] of Object.entries(counts)) if (made - gone > (most[name] ?? 0) || made < gone) wrong(name, made, gone);
+  return mistakes === 0;
+}
+
 if (!isMainThread) {
-  ways[workerData.way]((result) => { parentPort.postMessage(result); });
-} else {
+  ways[workerData.way]?.((result) => { parentPort.postMessage(result); });
+} else if (require.main !== module) module.exports = { one, even };
+else {
   let x = seed;
   const random = () => ((x = (Math.imul(x, 1103515245) + 12345) >>> 0) >>> 8) / 0x1000000;
-  const names = process.env.WAYS?.split(',') ?? Object.keys(ways);
-  const one = (n) => new Promise((resolve) => {
-    const way = names[n % names.length], w = new Worker(__filename, { workerData: { way, n } });
-    let got;
-    w.on('message', (m) => { got = m; });
-    w.on('error', (err) => { if (err.message !== 'wanted') console.log(way, err); });
-    if (ends[way] === undefined) w.on('online', () => setTimeout(() => w.terminate(), random() * 40));
-    w.on('exit', (code) => {
-      if (code !== (ends[way] ?? 1)) console.log(way, 'ended with', code);
-      if (way === 'use' && String(got) !== '19099000,true,true,true,60,1') console.log(way, got);
-      resolve();
-    });
-  });
   (async () => {
     for (let r = 0; r < rounds; r++) {
-      await Promise.all([...Array.from({ length: many }, (_, i) => one(r * many + i)), new Promise((resolve) => ways.use((got) => {
-        if (String([...got.slice(0, 5)]) !== '19099000,true,true,true,60') console.log('main', got);
+      await Promise.all([...Array.from({ length: many }, (_, i) => one(r * many + i, random)), new Promise((resolve) => ways.use((got) => {
+        if (String(got.slice(0, 5)) !== '19099000,true,true,true,60') wrong('main', got);
         resolve();
       }))]);
     }
-    // threads that nobody waits for take a moment to see that their function is closed
-    for (let i = 0; i < 100 && addon.state().threads[1] < addon.state().threads[0]; i++) await new Promise((resolve) => setTimeout(resolve, 20));
-    const { wrong, ...counts } = addon.state();
-    console.log('wrong', wrong);
-    // the main thread has things of its own
-    for (const name of ['works', 'functions', 'threads']) if (counts[name][0] !== counts[name][1]) console.log(name, counts[name]);
-    if (counts.instances[1] !== counts.instances[0] - 1) console.log('instances', counts.instances);
-    if (counts.asyncHooks[1] !== counts.asyncHooks[0] - rounds || counts.hooks[1] !== counts.hooks[0] - rounds) console.log('hooks', counts.hooks, counts.asyncHooks);
-    for (const [name, most] of [['wraps', 300], ['finalizers', 200], ['buffers', 20]]) if (counts[name][0] - counts[name][1] > most * rounds) console.log(name, counts[name]);
-    console.log('done');
+    console.log(await even(rounds) ? 'even' : 'NOT EVEN');
   })();
 }

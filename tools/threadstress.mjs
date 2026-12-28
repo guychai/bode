@@ -1,13 +1,18 @@
 // Starts and ends workers of many kinds all the time, and looks whether anything is left of them. With threads, and with processes for comparison:
 //
-//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed]
+//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons]
+//
+// With `addons` half of them use the native addon of tests/addons/engines, which `node tools/addontest.mjs engines` builds, and its account of what it
+// made and freed has to come out even.
 //
 // Prints the number of workers, results that were wrong, and memory, address space, mappings, threads and descriptors as it goes. Fails when a
 // result was wrong or a worker did not end.
 import { Worker } from 'node:worker_threads';
 import { fstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 
-const [seconds = 30, jobs = 4, seed = 1] = process.argv.slice(2).map(Number);
+const [seconds = 30, jobs = 4, seed = 1] = process.argv.slice(2, 5).map(Number);
+const engines = process.argv[5] === 'addons' ? createRequire(import.meta.url)('../tests/addons/engines/test.js') : undefined;
 const P = 'const {parentPort:p,workerData:d,Worker}=require("worker_threads"),fs=require("fs");';
 /** Its code, what it sends, its exit code, and whether it is stopped from outside at some time. */
 const kinds = [
@@ -55,9 +60,11 @@ setTimeout(() => { for (const o of open) console.log('STUCK', o.k, Date.now() - 
 // files that nobody else may close
 const files = Array.from({ length: 20 }, () => openSync(process.execPath)), inode = fstatSync(files[0]).ino;
 const print = setInterval(() => console.log(state()), Math.max(1000, seconds * 200));
-await Promise.all(Array.from({ length: jobs }, async () => { while (Date.now() < end) await one(); }));
+let turn = 0;
+await Promise.all(Array.from({ length: jobs }, async () => { while (Date.now() < end) if (engines && turn++ % 2 === 0) { await engines.one(ended++, random); } else await one(); }));
 clearInterval(print);
 if (!files.every((f) => fstatSync(f).ino === inode)) wrong('a file of the main thread was closed');
+if (engines && !await engines.even()) wrong('the account of the addon');
 globalThis.gc?.();
 console.log(state());
 process.exitCode = bad > 0 ? 1 : 0;
