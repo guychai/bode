@@ -862,7 +862,7 @@ function run(command, argv, mode, time = limit, piped = false) {
 }
 
 /** The first difference between the ways to run a program, or null. */
-async function check(text, file) {
+async function check(text, file, reducing = false) {
   writeFileSync(file, text);
   const modes = ['off', 'always,check', 'check'];
   // (first, since some programs are too much for anyone: they are left out and counted)
@@ -873,11 +873,15 @@ async function check(text, file) {
   if (theirs[0]?.end && theirs[0].out === '') throw new Error(`Node cannot run ${file}, so nothing was tested: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`);
   const results = [...await Promise.all(modes.map((m) => run(bode, ['--expose-gc', file], m))), ...theirs];
   const names = [...modes, 'node'];
-  // the machine may just have been busy
+  // the machine may just have been busy (but looking for the functions that matter would then take hours)
+  if (reducing && results.some((r) => r.end === 'SIGKILL')) return null;
   if (!results.every((r) => r.end === 'SIGKILL')) {
+    for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') console.log(`more than ${limit / 1000} s, once more with five times that: ${names[i]}, ${file}`);
     for (let i = 0; i < results.length; i++) if (results[i].end === 'SIGKILL') results[i] = i < 3 ? await run(bode, ['--expose-gc', file], modes[i], limit * 5) : await run(node, ['--expose-gc', file], '', limit * 5);
   }
   if (results.every((r) => r.end === 'SIGKILL')) return null;
+  // (a program may take all the memory that there is. Node and bode need different amounts, so only one of them may get to the end)
+  if (results.some((r) => /heap out of memory/.test(r.err))) { full++; console.log(`out of memory: ${results.map((r, i) => `${names[i]} ${r.end}`).join(', ')}: ${file}`); return null; }
   // (a program may set `length` on Uint8Array.prototype. Node then writes that many bytes of a line when its output is a file, and all of it to a pipe)
   const own = results[3];
   if (own && (own.out !== results[0].out || own.end !== results[0].end)) {
@@ -908,7 +912,7 @@ async function test(seed, dir) {
     const less = new Set(set);
     less.delete(k);
     if (less.size === 0) break;
-    const still = await check(program(seed, less), file);
+    const still = await check(program(seed, less), file, true);
     if (still && still.kind === bad.kind) { set = less; bad = still; }
   }
   mkdirSync(keep, { recursive: true });
@@ -920,8 +924,8 @@ async function test(seed, dir) {
 
 if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
-let next = first, bad = 0, endless = 0, broken = 0, cut = 0;
+let next = first, bad = 0, endless = 0, broken = 0, cut = 0, full = 0;
 await Promise.all(Array.from({ length: jobs }, async () => { while (next < first + count) if (!await test(next++, dir)) bad++; }));
 rmSync(dir, { recursive: true });
-console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}${cut ? `, ${cut} where Node cuts off what it writes to a file` : ''}`);
+console.log(`${count} programs, ${bad} with differences${endless ? `, ${endless} left out: Node did not finish them either` : ''}${broken ? `, ${broken} without Node, whose own library failed` : ''}${full ? `, ${full} left out: no memory left` : ''}${cut ? `, ${cut} where Node cuts off what it writes to a file` : ''}`);
 process.exitCode = bad ? 1 : 0;
