@@ -1441,15 +1441,18 @@ How much one piece of code may have of other functions is limited twice. Usually
 compilers do, up to a tenth of their time. Whoever makes a call only because of these limits counts it (`jit_count_growth`), and after `GROW_CALLS` of them the function *grows*: it is
 made again, with the limits `GROWN_*`. A chunk that goes through a stream takes ten functions, which are one piece then. `BODE_JIT=grow:N` changes the number, `log` tells who grew, and with `always` 20 calls are enough.
 
-What such a piece is made of decides how fast it is, more than anything within it, so four rules guard the room:
+What such a piece is made of decides how fast it is, more than anything within it, so these rules guard the room (counted in instructions that are translated, `GROWN_ALL`):
 
 - *Large and seldom called* (`jit_seldom`): more than `INLINE_OPS` instructions, no machine code of its own and none in sight. It stays a call, for otherwise the ways of errors use up the room.
   If it turns out to be called often after all, the function may grow a second time.
 - *Found unfit* (`JitFun.fits`): needing its frame at the first try may only mean that little was known then. The verdict is looked at again, twice at most, when a function grows.
 - *Once more within itself*: streams that are piped into each other call the same functions for the next one, from within those for the first. So what has grown may have one more of a
   function inside the first, 24 calls deep. Not more: what calls itself would fill the room.
+- *Notes for each place* (`JitState.inner`): that an instruction has met several shapes or functions is noted for the function, and once more for where it is a part of what has grown. In
+  a pipeline each place meets only one, though the function as such meets many.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
-  run as often as a function has to be called to grow, the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times.
+  run as often as a function has to be called to grow, the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
+  refused. `log` tells which were, and why.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
 prints for each instruction where its code is, of which function it is and how many facts there were, for a profiler that wants to tell by source line.
