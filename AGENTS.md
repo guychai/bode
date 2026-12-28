@@ -65,6 +65,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
+node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
@@ -87,6 +88,8 @@ node tools/httpfuzz.mjs                                   # random HTTP messages
 - Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
 - Refresh a baseline (`--save`) only from a full run without regressions.
 - `tests/node/left-out.txt` names tests whose result says nothing about bode, with the reason. Only the owner of the project adds to it.
+- `jitfuzz` ends with a list of the programs that it left out, since Node did not finish them either, and of those that were lost, as bode ran out of time or
+  memory (`--memory MB` for each process). Lost ones are findings: look at them.
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
   `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
 - Split long runs with `--shard I/N` and `--out`, then `--merge`.
