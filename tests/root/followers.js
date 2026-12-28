@@ -26,7 +26,12 @@ if (!isMainThread) {
     return;
   }
   const port = workerData.port && kind === 'busy' ? workerData.port : parentPort;
-  if (kind === 'once') { port.postMessage(self(dir)); return; }
+  if (kind === 'once') {
+    // speaks once the calls have returned: before that it may have the old ids or the new ones
+    while (Atomics.load(turn, 0) < workerData.after);
+    port.postMessage(self(dir));
+    return;
+  }
   port.postMessage('here');
   // answers at each turn, straight from a loop
   for (let last = 0; last >= 0;) {
@@ -60,7 +65,7 @@ function others() {
   return n;
 }
 async function stage(name, ...calls) {
-  const fresh = Array.from({ length: 3 }, () => new Worker(__filename, { workerData: { dir, kind: 'once', turn } })), said = fresh.map((w) => once(w, 'message')); // these are just starting
+  const after = Atomics.load(turn, 0) + 1, fresh = Array.from({ length: 3 }, () => new Worker(__filename, { workerData: { dir, kind: 'once', turn, after } })), said = fresh.map((w) => once(w, 'message')); // these are just starting
   const from = busy.map((b) => b.length);
   for (const [f, ...args] of calls) { try { process[f](...args); } catch (e) { console.log(f, e.code, e.message); } }
   const strays = others();
@@ -69,7 +74,7 @@ async function stage(name, ...calls) {
   await Promise.all(busy.map(async (b, i) => { while (b.length === from[i]) await new Promise((f) => setTimeout(f, 5)); }));
   console.log('busy', busy.map((b) => b.at(-1)).join('\n     '));
   console.log('starting', (await Promise.all(said)).join('\n         '));
-  console.log('new', await once(new Worker(__filename, { workerData: { dir, kind: 'once', turn } }), 'message'));
+  console.log('new', await once(new Worker(__filename, { workerData: { dir, kind: 'once', turn, after } }), 'message'));
   console.log('hooks', (await import(`ids:${name.replace(/ /g, '-')}`)).default);
   const child = spawnSync(process.execPath, ['-e', `const fs = require('fs'); (${function(self, dir) { console.log(self(dir)); }})(${self.toString().replace("path.join(dir, 'secret')", "dir + '/secret'")}, ${JSON.stringify(dir)})`], { encoding: 'utf8' });
   console.log('child', child.error?.code, child.status, child.stdout.trim(), child.stderr);
