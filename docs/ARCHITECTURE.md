@@ -115,6 +115,13 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - The first 256 characters have one string each (`Vm.new_char`), which machine code finds in `vm.jit.words`.
 - Who needs all characters at once, as `[...text]`, `Array.from(text)` and `new Set(text)`, gets them as a list from `Vm.plain_values`, which does the same for arrays, sets, maps
   and their iterators. It gives none if going through the value could run code of the program; then the steps of the iterator are taken.
+- **Arrays that become a text** (`join_elements`): a text alone in its array is itself, neither copied nor put together, as in Node. If all elements are texts, their
+  lengths are added first and the characters written once. Elements of a million characters and more are linked to the rest as `+` does it, not copied.
+- **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
+  memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
+  A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
+- What lies on the native stack is taken for texts in use (`pin_texts`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
+  live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
 
@@ -134,14 +141,21 @@ several runs, taking turns). Measure before and after a change to anything below
   `remove_prop`, `set_flags`, `put` or `change_proto`. Storing a value (`set_prop_value`) is free where `flags & F_STORE == F_WRITABLE`.
   Every object with a property has a shape. Shapes along one line of added properties share a table of keys; each knows how many are its own. A dictionary, and a
   prototype that changes, has a shape and a table to itself, changed in place.
+  Deleting from an object with more than 24 properties (`PROPS_LINEAR`) moves nothing: the key becomes `SYM_GONE`, a private symbol, with no flags and the value undefined,
+  and when more than half are such gaps, `close_gaps` moves the others together. What goes through all properties passes over private symbols, or has to look for this one.
 - **Calls** between functions of one realm stay in `exec` (`enter_closure`), as do `call`, `apply` and bound
   functions. Parameters that are plain locals stay where the caller pushed them (`FuncProto.args_in_place`).
 - **Captured variables** live in an environment, all others in registers. `names.blood` finds out which are captured: a name counts only for
   the functions around one that does not bind it itself, or minified code, which has the same few names everywhere, would have
-  environments everywhere, and a new one in each round of a loop.
+  environments everywhere, and a new one in each round of a loop. The parser notes for each name in how many functions and classes the deepest variable
+  of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`names_below`, `is_once`).
+- **Parsing** is a large part of every program that loads much, so a token costs a few comparisons: names, spaces and comments are read in one go, and keywords are the first
+  names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`), as trees stay until the functions in
+  them have been compiled.
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
-  count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does.
+  count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
+  of two units too, as soon as it has met one (`jit_pair_step`).
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
@@ -199,8 +213,11 @@ take very different amounts:
   which `throw_syntax` turns into a `RangeError`.
 - Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
   limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- V8 has the arguments of a call on its stack, so that `f(...list)`, `apply` and their like fail with more than 125,952 (`Vm.args_check`; it goes by `--stack-size`, too). bode
+  has room for more but does the same: programs count on the error, and `lib/` must not spread lists of any length either.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
   `JSON.parse`, `JSON.stringify`, bound functions and proxies in a row, module graphs.
+- The look at the stack is in every step of the parser, so it has to be two instructions: see `Stack.at` for how the address is had without a call.
 - The SQL engine has errors of its own for this. `Conn.room` says for how many levels of nesting there is stack, at most 8 KB each; the parser counts
   against it (`Parser.nested`), and so does what makes one expression of views over views (`Gen.shallow`). A statement is not compiled with little stack left.
 - `node tools/recursion.mjs` lists functions in `src/` that may call each other without a look at the stack. Run it
@@ -285,6 +302,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 group allows counts, `lib/internal/memory_limits.js`) set `vm.heap_limit`. When what is left after a collection is over it, `vm.heap_full` is set
 and the next look at `check_deadline` ends the program with V8's message and SIGABRT (`heap_exhausted`), or ends the worker with
 `ERR_WORKER_OUT_OF_MEMORY`. `--heapsnapshot-near-heap-limit` hooks in there.
+If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
+(`Vm.pace_to_memory`).
 
 - **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of more
   than `BIG_LIST` elements, tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
@@ -1407,6 +1426,9 @@ It is a cache of 4,096 places without chains; entries about prototypes hold for 
 their own table looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
 
+**Setters** written in JavaScript that the interpreter meets as a statement run in the same loop as it (`op_set_prop`), so recursion through them takes no native stack.
+Assignments to global variables, those that scripts share and those that are properties of the global object, are in machine code too (`jit_set_global`).
+
 **Taking back a property** (`undo_shape`): `ShapeInfo.from` tells from which shape one was made, so an object whose last property is deleted has its earlier
 shape again. Without that each `delete` would make a dictionary. The same goes, in objects of up to
 `PROPS_FEW` properties, for one in the middle (`shape_without`): the object then takes the shape of what is left, in its order. Both only for names that were
@@ -1565,6 +1587,8 @@ of children come last in a turn either way.
 
 - **`--prof`** (`lib/internal/profile_log.js`) writes the samples of the profiler as a log in V8's format while the program runs, and
   `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
+- **`BODE_HEAP=parts`** (`heap_report.blood`) says at the end what the memory of the process went to: objects, properties, texts, tables of keys, syntax trees, records of
+  machine code. *Room* is what the tables have beyond that, most of which was never touched.
 - **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
 
 ## Testing

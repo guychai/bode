@@ -45,15 +45,18 @@ pub const FK_CTOR: u8 = 5
 pub const FK_DERIVED_CTOR: u8 = 6
 pub const FK_CLASS_FIELD_INIT: u8 = 7
 
+/// What a node says takes 12 bytes at most, and no field is wider than 32 bits: with the kind and its place in the source it is 24 bytes then (BODE_HEAP=parts
+/// tells). Large programs keep a million of them (defer.blood).
 @derive(Copy)
 pub enum N {
     // ---- expressions
-    Num(f64),
+    /// the two halves (`number_of_halves`): with a 64-bit field each node would take a third more
+    Num { hi: u32, lo: u32 },
     Str(u32),
     BigInt(u32),
     Regex { body: u32, flags: u32 },
-    /// quasis: TemplateElem nodes (one more than exprs)
-    Template { quasis: List, exprs: List },
+    /// quasis: TemplateElem nodes; exprs: where the list of the expressions between them starts, one fewer (`between`)
+    Template { quasis: List, exprs: u32 },
     /// cooked == NONE when the template contains an invalid escape (tagged templates only)
     TemplateElem { cooked: u32, raw: u32 },
     TaggedTemplate { tag: u32, quasi: u32 },
@@ -68,7 +71,7 @@ pub enum N {
     /// Prop nodes
     Object(List),
     /// key: expression node (Ident/Str/Num for non-computed); value: expression or NONE
-    Prop { kind: u8, key: u32, computed: bool, value: u32, is_static: bool },
+    Prop { kind: u8, computed: bool, is_static: bool, key: u32, value: u32 },
     PrivateName(u32),
     Func(u32),
     Class(u32),
@@ -78,7 +81,7 @@ pub enum N {
     Logical { op: u8, l: u32, r: u32 },
     Assign { op: u8, target: u32, value: u32 },
     Cond { cond: u32, cons: u32, alt: u32 },
-    Call { callee: u32, args: List, optional: bool },
+    Call { callee: u32, args: Args },
     New { callee: u32, args: List },
     Member { obj: u32, name: u32, optional: bool },
     Index { obj: u32, prop: u32, optional: bool },
@@ -103,16 +106,19 @@ pub enum N {
     Empty,
     Debugger,
     If { cond: u32, cons: u32, alt: u32 },
-    For { init: u32, cond: u32, update: u32, body: u32 },
+    /// ends: where condition and update are in `Ast.lists`
+    For { init: u32, body: u32, ends: u32 },
     ForIn { left: u32, right: u32, body: u32 },
-    ForOf { left: u32, right: u32, body: u32, is_await: bool },
+    ForOf { left: u32, right: u32, body: u32 },
+    ForAwait { left: u32, right: u32, body: u32 },
     While { cond: u32, body: u32 },
     DoWhile { body: u32, cond: u32 },
     Return(u32),
     Break(u32),
     Continue(u32),
     Throw(u32),
-    Try { block: u32, param: u32, handler: u32, finalizer: u32 },
+    /// ends: where the parameter of `catch` and the block of `finally` are in `Ast.lists`
+    Try { block: u32, handler: u32, ends: u32 },
     Switch { disc: u32, cases: List },
     /// cond == NONE for `default:`
     Case { cond: u32, body: List },
@@ -123,8 +129,8 @@ pub enum N {
     /// Directive prologue entry ("use strict"); compiled like an expression statement.
     Directive(u32),
     // ---- modules
-    /// specifiers: ImportSpec nodes; source (here and in exports): a ModuleSource node
-    Import { specs: List, source: u32, phase: u8 },
+    /// specs: ImportSpec nodes; ends: where the source, a ModuleSource node, and the phase are in `Ast.lists`
+    Import { specs: List, ends: u32 },
     /// imported == NONE for namespace import (`* as x`); imported == "default" for default import.
     ImportSpec { imported: u32, local: u32 },
     ExportNamed { specs: List, source: u32 },
@@ -166,7 +172,19 @@ pub struct FuncNode {
     outer: u32 = 0
     /// Position of the `{` of a body that is still to be parsed, else 0 (defer.blood).
     body_at: u32 = 0
+    /// How deep it lies in functions and classes, from 1 (see `MARK_DEPTH`); MARK_DEPTH if that is not known.
+    depth: u8 = 63
+    /// A loop stands in it, functions and classes in it left out.
+    has_loop: bool = false
+    /// The name `arguments` stands in it or in its arrow functions.
+    says_arguments: bool = false
 }
+
+/// What the parser notes of each name of the pool, in `StrPool.marks`: how deep in functions and classes the deepest variable of
+/// that name stands (0: nowhere), if there is a private one, and if a variable of that name is assigned to.
+pub const MARK_DEPTH: u8 = 63
+pub const MARK_PRIVATE: u8 = 64
+pub const MARK_ASSIGNED: u8 = 128
 
 pub struct ClassNode {
     name: u32 = 4294967295
@@ -194,6 +212,8 @@ pub struct Ast {
     top: u32
     is_module: bool
     src: Vec<u8>
+    /// How many bytes the text has.
+    size: u32 = 0
     /// Places, in order, of what may be an error that the parser leaves to the compiler: a function with none in it can be
     /// compiled later (defer.blood).
     risks: Vec<u32> = []
@@ -205,3 +225,27 @@ pub fn Ast.pos(a: Ast, i: u32) -> u32 { a.nodes[i.to_u64()].pos }
 
 pub fn Ast.item(a: Ast, l: List, i: u32) -> u32 { a.lists[(l.start + i).to_u64()] }
 
+/// The two nodes that `ends` of a node stands for.
+pub fn Ast.two(a: Ast, ends: u32) -> (u32, u32) { (a.lists[ends.to_u64()], a.lists[ends.to_u64() + 1]) }
+
+/// The expressions of a template.
+pub fn between(quasis: List, exprs: u32) -> List { List { start: exprs, len: quasis.len - 1 } }
+
+/// The arguments of a call: a list, and whether it is `f?.(...)`.
+@derive(Copy)
+pub struct Args { start: u32, count: u32 }
+
+const ARGS_OPTIONAL: u32 = 0x80000000
+
+pub fn args_of(l: List, optional: bool) -> Args { Args { start: l.start, count: if optional { l.len | ARGS_OPTIONAL } else { l.len } } }
+
+pub fn Args.list(a: Args) -> List { List { start: a.start, len: a.count & ~ARGS_OPTIONAL } }
+
+pub fn Args.optional(a: Args) -> bool { a.count & ARGS_OPTIONAL != 0 }
+
+pub fn number_node(x: f64) -> N {
+    let bits = std.f64.to_bits(x)
+    N.Num { hi: (bits >> 32).to_u32(), lo: (bits & 0xFFFFFFFF).to_u32() }
+}
+
+pub fn number_of_halves(hi: u32, lo: u32) -> f64 { std.f64.from_bits((hi.to_u64() << 32) | lo.to_u64()) }

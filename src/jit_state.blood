@@ -228,18 +228,19 @@ pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, how: u8,
 /// `count` the number of slots; those that are not simply at home are in `JitState.late_slots` from `slots` on, and the facts likewise.
 pub struct Later { label: u32, owner: u32, pc: u32, to: u32, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u8, undef: bool, tries: Vec<Try> }
 
-/// `Slot` for that, and which it is.
+/// `Slot` for that, and which it is. `k` is the place of the constant in `late_k`, NONE for undefined.
 @derive(Copy)
-pub struct LateSlot { slot: u32, from: u32, disp: i32, ty: u8, bits: u8, at: u8, reg: u8, dirty: bool, k: Value }
+pub struct LateSlot { slot: u32, from: u32, disp: i32, k: u32, ty: u8, bits: u8, at: u8, reg: u8, dirty: bool }
 
 /// An exit whose code is still to be written: `from` to `to` are the slots in `saves` to write home. (In `JitState.stubs`, `id` is the place of the only
 /// jump to it, or 0, and for a way `from` is its number.)
 @derive(Copy)
 pub struct Stub { label: u32, id: u32, from: u32, to: u32, depth: u32, build: u32, tail: u32 }
 
-/// What an exit has to write home: slot `slot`, whose value is where the rest says, as in `Slot`.
+/// What an exit has to write home: slot `slot`, whose value is where the rest says, as in `Slot`. Programs that run for long have millions of
+/// these, so that they are small: `how` is `at` * 16 + `ty`, and for a constant `disp` is its place in `saved_k`, or -1 for undefined.
 @derive(Copy)
-pub struct Saved { slot: u32, disp: i32, ty: u8, at: u8, reg: u8, k: Value }
+pub struct Saved { disp: i32, slot: u16, how: u8, reg: u8 }
 
 /// Registers for values. rax, rcx and rdx, xmm0 and xmm1 are only used within an instruction.
 pub const POOL: [u8; 8] = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
@@ -275,6 +276,7 @@ pub struct Jc {
     ways: Vec<Way> = []
     stubs: Vec<Stub> = []
     saves: Vec<Saved> = []
+    saved_k: Vec<Value> = []
     /// The state that the last ones are for: `pc`, `moves` and `clock`, and which they are.
     last_saves: (u32, u32, u32, u32)
     /// Where exits go whose code is only written when they are taken; 0 if it is written at once.
@@ -283,6 +285,7 @@ pub struct Jc {
     lazy_way: u64
     later: Vec<Later> = []
     late_slots: Vec<LateSlot> = []
+    late_k: Vec<Value> = []
     late_facts: Vec<Fact> = []
     /// The last way noted is one of these.
     is_late: bool = false
@@ -384,19 +387,23 @@ pub fn Jc.pin(mut c: Jc, r: u8) {
     c.used[r.to_u64()] = c.clock
 }
 
-/// What it costs to take register `r` away. A number that goes home and comes back is slow, more so if each round of a loop waits for the last one's;
-/// an address is found again without anybody waiting for it.
-priv fn Jc.price(c: Jc, r: u8) -> u32 {
-    let known = false
-    for f in c.facts { if f.r1 == r || f.r2 == r { known = true; break } }
-    let most: u32 = 0
-    for i in 0..c.slots.len() {
-        if c.register(i) != r || !c.is_live(c.pc, i) { continue }
-        most = std.num.max(most, if c.slots[i].ty == TY_INT && c.slots[i].dirty { 3 } else { 2 })
+/// What it costs to take each of the first 16 registers away, two bits for each. A number that goes home and comes back is slow, more so if each round of a
+/// loop waits for the last one's; an address is found again without anybody waiting for it.
+priv fn Jc.prices(c: Jc) -> u32 {
+    // (a register that only facts use; what was used just now will be needed again)
+    let all: u32 = 0
+    for f in c.facts {
+        for r in [f.r1, f.r2] { if r < 16 { all = all | ((if c.used[r.to_u64()] + 3 > c.clock { 2u32 } else { 1u32 }) << (r.to_u32() * 2)) } }
     }
-    if most > 0 { return most }
-    // what was used just now will be needed again
-    if known && c.used[r.to_u64()] + 3 > c.clock { 2 } else if known { 1 } else { 0 }
+    let held: u32 = 0
+    for i in 0..c.slots.len() {
+        let r = c.register(i)
+        if r >= 16 || !c.is_live(c.pc, i) { continue }
+        held = held | ((if c.slots[i].ty == TY_INT && c.slots[i].dirty { 3u32 } else { 2u32 }) << (r.to_u32() * 2))
+    }
+    // slots count for more than facts
+    let by_slots = (held | (held >> 1)) & 0x55555555
+    (all & ~(by_slots * 3)) | held
 }
 
 /// Notes that this cannot be translated, and which check said so for the log.
@@ -410,9 +417,10 @@ pub fn Jc.take(mut c: Jc) -> u8 {
     }
     let best = NO_REG
     let least: u32 = 0
+    let prices = c.prices()
     for r in POOL {
         if c.pins & reg_bit(r) != 0 { continue }
-        let price = c.price(r)
+        let price = (prices >> (r.to_u32() * 2)) & 3
         if best == NO_REG || price < least || (price == least && c.used[r.to_u64()] < c.used[best.to_u64()]) { best = r; least = price }
     }
     if best == NO_REG { c.give_up(8); return RBX }
@@ -1093,10 +1101,12 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
         for i in 0..c.slots.len() - c.extra {
             let s = c.slots[i]
             if s.at == AT_HOME || !s.dirty || !c.is_live(c.pc, i) { continue }
-            c.saves.push(Saved { slot: i.to_u32(), disp: s.disp, ty: s.ty, at: s.at, reg: s.reg, k: s.k })
+            let disp = s.disp
+            if s.at == AT_CONST { disp = -1; if s.k is .Undef {} else { disp = c.saved_k.len().to_i32(); c.saved_k.push(s.k) } }
+            c.saves.push(Saved { disp, slot: i.to_u16(), how: s.at * 16 + s.ty, reg: s.reg })
         }
         // the home of a local whose frame is only made on the way out has no value at all. Last, since others may be read from there
-        if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push(Saved { slot: i.to_u32(), disp: 0, ty: TY_UNDEF, at: AT_CONST, reg: 0, k: .Undef }) } } }
+        if c.at.base != 0 { for i in c.at.low + 1..c.at.high { if !c.is_live(c.pc, i) { c.saves.push(Saved { disp: -1, slot: i.to_u16(), how: AT_CONST * 16 + TY_UNDEF, reg: 0 }) } } }
         to = c.saves.len().to_u32()
         c.last_saves = (c.pc, c.moves + c.clock, from, to)
     }
@@ -1105,8 +1115,12 @@ pub fn Jc.stub(mut c: Jc, label: u32, id: u32) {
 }
 
 /// Writes values home.
-pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>) {
-    for j in from..to { let s = saves[j]; c.save(s.slot.to_u64(), Slot { ty: s.ty, at: s.at, reg: s.reg, disp: s.disp, k: s.k }) }
+pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>, saved_k: Vec<Value>) {
+    for j in from..to {
+        let s = saves[j]
+        let at = s.how / 16
+        c.save(s.slot.to_u64(), Slot { ty: s.how % 16, at, reg: s.reg, disp: s.disp, k: if at == AT_CONST && s.disp >= 0 { saved_k[s.disp.to_u64()] } else { .Undef } })
+    }
 }
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
@@ -1131,7 +1145,7 @@ pub fn Jc.write_stubs(mut c: Jc) {
     for k in 0..c.stubs.len() {
         let s = c.stubs[k]
         c.a.bind(s.label)
-        c.write_saves(s.from.to_u64(), s.to.to_u64(), c.saves)
+        c.write_saves(s.from.to_u64(), s.to.to_u64(), c.saves, c.saved_k)
         c.a.imm(RAX, s.id.to_i64())
         c.a.imm(RDX, s.depth.to_i64())
         if s.build != NONE { c.a.jmp(s.build) } else if s.tail != NONE { c.a.jmp(s.tail) } else { c.a.jmp_to(c.leave) }

@@ -371,7 +371,7 @@ priv fn Vm.sys_fs(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io 
         11 => {
             let (r, bytes) = vm.read_whole(vm.bytes_arg(a0).view_of())
             if r < 0 { return vm.num(r) }
-            vm.new_str(decode_utf8(bytes.view_of()))
+            vm.read_as_text(move bytes)
         },
         12 => {
             let buf: Vec<u8> = Vec.filled(4097, 0u8)
@@ -503,7 +503,7 @@ priv fn Vm.sys_process(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs 
         23 => vm.num_array([Libc.getpid().to_f64(), Libc.getppid().to_f64(), Libc.getuid().to_f64(), Libc.geteuid().to_f64(), Libc.getgid().to_f64(), Libc.getegid().to_f64()]),
         24 => vm.num(Libc.umask(i0.to_u32()).to_i64()),
         25 => vm.num(sys_kill(i0.to_i32(), i1.to_i32())),
-        26 => { if vm.in_thread() { fail vm.end_engine(i0, 0) }; vm.pool_end(); vm.jit_report(); vm.sq_close_all(); vm.napi_stop(); vm.flush_out(); vm.tty_restore(); Libc.exit(i0.to_i32()); .Undef },
+        26 => { if vm.in_thread() { fail vm.end_engine(i0, 0) }; vm.pool_end(); vm.jit_report(); vm.report_heap(); vm.sq_close_all(); vm.napi_stop(); vm.flush_out(); vm.tty_restore(); Libc.exit(i0.to_i32()); .Undef },
         27 => .Num(std.perf.now_ns().to_f64()),
         28 => .Num(std.time.wall_ns().to_f64() / 1000000.0),
         29 => {
@@ -813,8 +813,8 @@ priv fn Vm.sys_engine(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
 
 /// Compiles `src` as the body of a function with the given parameters. Positions and stack
 /// frames refer to `name` and to the unwrapped source.
-pub fn Vm.compile_wrapper(mut vm: Vm, src: [u8], name: str, params: str, referrer: str) -> Value needs { Io } fails { Throw } {
-    vm.compile_wrapped(src, name, "(function ($params) {", "\n})", referrer, 0, 0, true)?
+pub fn Vm.compile_wrapper(mut vm: Vm, move src: Vec<u8>, name: str, params: str, referrer: str) -> Value needs { Io } fails { Throw } {
+    vm.compile_wrapped(move src, name, "(function ($params) {", "\n})", referrer, 0, 0, true)?
 }
 
 /// For work on bode itself: the source of a library module in the folder BODE_DEV_LIB, so that a change needs no build.
@@ -836,18 +836,19 @@ pub fn Vm.library_function(mut vm: Vm, name: str, params: str) -> Value needs { 
     let src = lib_source(name)
     if src == "" { return .Undef }
     let dev = vm.dev_lib(name)
-    let f = vm.compile_wrapper(if dev.len() > 0 { dev.view_of() } else { std.bytes.of_str(src).view_of() }, "node:$name", params, "node:$name")?
+    let f = vm.compile_wrapper(if dev.len() > 0 { dev } else { std.bytes.of_str(src) }, "node:$name", params, "node:$name")?
     if f is .Obj(o) { if vm.objs[o.to_u64()].kind is .Closure { proto, env: NONE, .. } { vm.node.wrappers.insert(name.clone(), proto) } }
     f
 }
 
 /// Compiles and runs `head` + `src` + `tail`.
-pub fn Vm.compile_wrapped(mut vm: Vm, src: [u8], name: str, head: str, tail: str, referrer: str, line: i64, column: i64, lazy: bool) -> Value needs { Io } fails { Throw } {
+pub fn Vm.compile_wrapped(mut vm: Vm, move src: Vec<u8>, name: str, head: str, tail: str, referrer: str, line: i64, column: i64, lazy: bool) -> Value needs { Io } fails { Throw } {
     let bytes: Vec<u8> = Vec.with_capacity(src.len() + head.len() + 4)
     bytes.append_copy(std.bytes.of_str(head))
     // a hashbang line becomes a comment
     if src.len() > 1 && src[0] == 35 && src[1] == 33 { bytes.push(47); bytes.push(47) }
-    bytes.append_copy(src.to_vec())
+    bytes.append_copy(src)
+    src = []
     bytes.append_copy(std.bytes.of_str(tail))
     let prefix = head.len().to_u32()
     let p = vm.compile_at(move bytes, name, prefix, referrer, line, column, lazy)?
@@ -860,13 +861,18 @@ pub fn Vm.compile_named(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32,
 }
 
 pub fn Vm.compile_at(mut vm: Vm, move bytes: Vec<u8>, name: str, prefix: u32, referrer: str, line_offset: i64, column_offset: i64, lazy: bool) -> u32 needs { Io } fails { Throw } {
-    let script = vm.add_script(Script { src: bytes.clone(), name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/") || std.bytes.starts_with(name, "node:internal/inspector/"), library: std.bytes.starts_with(name, "node:") })
+    let script = vm.add_script(Script { src: if lazy { bytes.clone() } else { [] }, name: name.clone(), prefix, line_offset, column_offset, lazy, hidden: std.bytes.starts_with(name, "node:internal/binding/") || std.bytes.starts_with(name, "node:internal/inspector/"), library: std.bytes.starts_with(name, "node:") })
     vm.pages_for_text(bytes.len())
     let natives = vm.node.natives
     let floor = vm.stack_floor
     let strict = vm.node.strict && !std.bytes.starts_with(name, "node:")
     let r = try {
-        let ast = if lazy { vm.parse_library_script(script, move bytes)? } else { parse_script(move bytes, natives, strict, floor)? }
+        let ast = if lazy { vm.parse_library_script(script, move bytes)? } else {
+            let read = try parse_text(mut bytes, false, natives, strict, floor)
+            vm.count_code(bytes.len())
+            vm.scripts[script.to_u64()].src = move bytes
+            read?
+        }
         compile_script(mut vm, move ast, script)?
     }
     match r {
@@ -947,7 +953,7 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
         // compileFunction(source, filename, "params", referrer, realm, line, column, scopes):
         // with `scopes` the result takes that many scope objects and returns the function
         60 => {
-            let src = vm.source_arg(a0)
+            let src = vm.take_source(a0)
             let name = vm.text_of(a1)
             let params = vm.text_of(a2)
             let r = vm.text_of(vm.arg(base, argc, 3))
@@ -963,7 +969,7 @@ priv fn Vm.sys_loader(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             }
             let caller = vm.realm
             vm.enter_realm(vm.realm_arg(vm.arg(base, argc, 4)))
-            let f = try vm.compile_wrapped(src.view_of(), name, head, tail, if r == "" { name } else { r }, vm.int_arg(base, argc, 5), vm.int_arg(base, argc, 6), false)
+            let f = try vm.compile_wrapped(move src, name, head, tail, if r == "" { name } else { r }, vm.int_arg(base, argc, 5), vm.int_arg(base, argc, 6), false)
             vm.enter_realm(caller)
             f?
         },
@@ -1134,6 +1140,23 @@ pub fn Vm.source_arg(vm: Vm, v: Value) -> Vec<u8> needs { Units } {
     if v is .Str(s) { wtf8_of(vm.chars(s)) } else { vm.bytes_arg(v) }
 }
 
+/// The text of the file read last, as long as nothing was collected since: if it is a program, its bytes need not be made again
+/// from the string.
+pub struct LastRead { str: u32 = 4294967295, bytes: Vec<u8> = [] }
+
+/// A string of the UTF-8 text `bytes` of a file.
+priv fn Vm.read_as_text(mut vm: Vm, move bytes: Vec<u8>) -> Value {
+    let v = vm.new_str(decode_utf8(bytes.view_of()))
+    if v is .Str(s) { if is_ascii(bytes.view_of()) { vm.node.last_read = LastRead { str: s, bytes: move bytes } } }
+    v
+}
+
+/// Like `source_arg`.
+priv fn Vm.take_source(mut vm: Vm, v: Value) -> Vec<u8> needs { Units } {
+    if v is .Str(s) && s == vm.node.last_read.str { vm.node.last_read.str = NONE; return std.mem.take(mut vm.node.last_read.bytes) }
+    vm.source_arg(v)
+}
+
 /// Runs `bode [options] [script] [args]` as Node: the JavaScript bootstrap takes over.
 pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
     vm.init_stack_accessor()
@@ -1143,7 +1166,7 @@ pub fn Vm.run_node(mut vm: Vm) -> u8 needs { Io } {
         let sys = vm.install_sys()
         vm.handles.push(.Obj(sys))
         let dev = vm.dev_lib("internal/bootstrap/realm")
-        let f = vm.compile_wrapper(if dev.len() > 0 { dev.view_of() } else { std.bytes.of_str(lib_source("internal/bootstrap/realm")).view_of() }, "node:internal/bootstrap/realm", "sys", "node:internal/bootstrap/realm")?
+        let f = vm.compile_wrapper(if dev.len() > 0 { dev } else { std.bytes.of_str(lib_source("internal/bootstrap/realm")) }, "node:internal/bootstrap/realm", "sys", "node:internal/bootstrap/realm")?
         vm.call(f, .Undef, [.Obj(sys)])?
     }
     if vm.node.snapshot.len() > 0 { return 0 }

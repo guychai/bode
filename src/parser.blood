@@ -75,15 +75,15 @@ pub const PH_EVALUATION: u8 = 0
 pub const PH_DEFER: u8 = 1
 pub const PH_SOURCE: u8 = 2
 
-pub fn keyword_names() -> Vec<str> {
-    ["var", "let", "const", "function", "async", "await", "class", "if", "else", "for", "while", "do",
+/// The texts of the keyword ids.
+pub const KEYWORDS: [str; 66] = [
+     "var", "let", "const", "function", "async", "await", "class", "if", "else", "for", "while", "do",
      "return", "break", "continue", "throw", "try", "catch", "finally", "switch", "case", "default",
      "new", "delete", "typeof", "void", "in", "of", "instanceof", "this", "super", "null", "true",
      "false", "yield", "static", "get", "set", "extends", "debugger", "with", "import", "export",
      "enum", "implements", "interface", "package", "private", "protected", "public", "arguments",
      "eval", "target", "meta", "from", "as", "constructor", "prototype", "use strict", "length",
      "name", "", "*default*", "using", "defer", "source"]
-}
 
 pub struct Parser {
     l: Lexer
@@ -143,17 +143,25 @@ pub struct Parser {
     private_uses: Vec<(u32, u32)> = []
     /// How often `super` or the name `eval` was seen.
     supers: u32 = 0
+    /// How many `var` were read in this function: where the number stays there is none to clash with.
+    vars_seen: u32 = 0
+    /// For `check_redeclarations`: what is known of each name, on top of `stamp`.
+    stamps: Vec<u32> = []
+    stamp: u32 = 0
     /// One more than the place of the last `yield`, `await` or name `await`.
     last_wait: u32 = 0
     /// Bodies of functions to skip (defer.blood): places of the braces, in pairs, and the next one.
     later: Vec<u32> = []
     next_later: u64 = 0
+    /// See `MARK_DEPTH`.
+    depth: u8 = 1
 }
 
 pub fn Parser.new(move src: Vec<u8>, is_module: bool, floor: u64) -> Parser {
+    let size = src.len()
     let l = Lexer.new(move src)
     l.is_module = is_module
-    for k in keyword_names() { let _ = l.pool.intern_ascii(std.bytes.of_str(k).view_of()) }
+    l.pool = StrPool.for_source(size)
     Parser.over(move l, is_module, floor)
 }
 
@@ -204,6 +212,7 @@ pub fn Ast.parse_later(mut a: Ast, fi: u32, mut src: Vec<u8>, floor: u64) needs 
     p.funcs = std.mem.take(mut a.funcs)
     p.classes = std.mem.take(mut a.classes)
     p.cur_func = fi
+    p.depth = f.depth
     p.in_function = true
     p.in_async = f.is_async
     p.in_generator = f.is_generator
@@ -249,22 +258,46 @@ pub fn parse_script(move src: Vec<u8>, natives: bool, strict: bool, floor: u64) 
     p.finish_program()?
 }
 
+/// Like `parse_program`, for a text that is needed afterwards: `src` is the same again then, and the tree has none.
+pub fn parse_text(mut src: Vec<u8>, is_module: bool, natives: bool, strict: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+    let p = Parser.new(std.mem.take(mut src), is_module, floor)
+    p.natives = natives
+    if strict { p.strict = true }
+    let r = try p.parse_all()
+    src = std.mem.take(mut p.l.src)
+    let body = r?
+    let size = src.len().to_u32()
+    let a = p.into_ast(body)
+    a.size = size
+    a
+}
+
 priv fn Parser.finish_program(move p: Parser) -> Ast needs { Stack } fails { SyntaxError } {
-    let is_module = p.is_module
-    p.funcs.push(FuncNode { strict: p.strict })
+    let body = p.parse_all()?
+    p.into_ast(body)
+}
+
+priv fn Parser.parse_all(mut p: Parser) -> List needs { Stack } fails { SyntaxError } {
+    p.funcs.push(FuncNode { strict: p.strict, depth: 1 })
     p.cur_func = 0
     p.advance()?
     let body = p.parse_body(true, P_EOF_SENTINEL)?
     p.funcs[0].body = body
-    if is_module { p.check_module_early(body)? }
+    if p.is_module { p.check_module_early(body)? }
     p.funcs[0].strict = p.strict
+    body
+}
+
+priv fn Parser.into_ast(move p: Parser, body: List) -> Ast {
+    let is_module = p.is_module
     let risks: Vec<u32> = []
     for (at, _) in p.risks { risks.push(at) }
     for (_, at) in p.private_uses { risks.push(at) }
     risks.sort_unstable()
     let Parser { l, nodes, lists, funcs, classes, .. } = move p
     let Lexer { src, pool, .. } = move l
-    Ast { nodes, lists, funcs, classes, pool, body, top: 0, is_module, src, risks }
+    let size = src.len().to_u32()
+    Ast { nodes, lists, funcs, classes, pool, body, top: 0, is_module, src, size, risks }
 }
 
 /// Parses a script that may use `await` outside functions, as typed at the REPL prompt.
@@ -313,6 +346,18 @@ pub fn magic_comments(move src: Vec<u8>, is_module: bool, floor: u64) -> (u32, u
     (p.l.map_at, p.l.url_at)
 }
 
+/// The keywords as atoms, which never change.
+pub fn Vm.keywords(mut vm: Vm, pool: StrPool) -> Vec<u32> {
+    if vm.tidy.keywords.len() == 0 {
+        for i in 0..KEYWORDS.len() {
+            let a = vm.intern_text(pool.get(i.to_u32()), pool.hashes[i])
+            vm.keep_atom(a)
+            vm.tidy.keywords.push(a)
+        }
+    }
+    vm.tidy.keywords.clone()
+}
+
 priv const P_EOF_SENTINEL: u8 = 255
 
 // ---------------------------------------------------------------- token helpers
@@ -352,22 +397,27 @@ pub fn Parser.advance(mut p: Parser) fails { SyntaxError } {
         p.l.token_at = p.tok.start.to_u64()
         return
     }
-    p.tok = p.l.next()?
+    p.l.scan(mut p.tok)?
 }
 
+@inline
 pub fn Parser.is_punct(p: Parser, op: u8) -> bool { p.tok.kind == TK_PUNCT && p.tok.op == op }
 
 /// Current token is the unescaped keyword/contextual word `kw`.
+@inline
 pub fn Parser.is_kw(p: Parser, kw: u32) -> bool { p.tok.kind == TK_NAME && p.tok.sval == kw && !p.tok.escaped }
 
+@inline
 pub fn Parser.eat(mut p: Parser, op: u8) -> bool fails { SyntaxError } {
     if p.is_punct(op) { p.advance()?; true } else { false }
 }
 
+@inline
 pub fn Parser.eat_kw(mut p: Parser, kw: u32) -> bool fails { SyntaxError } {
     if p.is_kw(kw) { p.advance()?; true } else { false }
 }
 
+@inline
 pub fn Parser.expect(mut p: Parser, op: u8) fails { SyntaxError } {
     if !p.is_punct(op) { fail p.err_token() }
     p.advance()?
@@ -462,33 +512,32 @@ pub fn Parser.finish_list(mut p: Parser, mark: u64) -> List {
     List { start, len: (n - mark).to_u32() }
 }
 
-pub fn Parser.list_item(p: Parser, l: List, i: u32) -> u32 { p.lists[(l.start + i).to_u64()] }
-
-pub fn Parser.node(p: Parser, i: u32) -> N { p.nodes[i.to_u64()].n }
-
-pub fn is_reserved_word(id: u32, strict: bool) -> bool {
-    if id <= KW_LAST {
-        if id == KW_VAR || id == KW_CONST || id == KW_FUNCTION || id == KW_CLASS || id == KW_IF ||
-            id == KW_ELSE || id == KW_FOR || id == KW_WHILE || id == KW_DO || id == KW_RETURN ||
-            id == KW_BREAK || id == KW_CONTINUE || id == KW_THROW || id == KW_TRY || id == KW_CATCH ||
-            id == KW_FINALLY || id == KW_SWITCH || id == KW_CASE || id == KW_DEFAULT || id == KW_NEW ||
-            id == KW_DELETE || id == KW_TYPEOF || id == KW_VOID || id == KW_IN || id == KW_INSTANCEOF ||
-            id == KW_THIS || id == KW_SUPER || id == KW_NULL || id == KW_TRUE || id == KW_FALSE ||
-            id == KW_EXTENDS || id == KW_DEBUGGER || id == KW_WITH || id == KW_IMPORT || id == KW_EXPORT || id == KW_ENUM {
-            return true
-        }
-        if strict && (id == KW_LET || id == KW_STATIC || id == KW_YIELD || id == KW_IMPLEMENTS ||
-            id == KW_INTERFACE || id == KW_PACKAGE || id == KW_PRIVATE || id == KW_PROTECTED || id == KW_PUBLIC) {
-            return true
-        }
-    }
-    false
+/// Notes two nodes that did not fit into theirs (`Ast.two`).
+priv fn Parser.two(mut p: Parser, a: u32, b: u32) -> u32 {
+    p.lists.push(a)
+    p.lists.push(b)
+    (p.lists.len() - 2).to_u32()
 }
 
+@inline
+pub fn Parser.list_item(p: Parser, l: List, i: u32) -> u32 { p.lists[(l.start + i).to_u64()] }
+
+@inline
+pub fn Parser.node(p: Parser, i: u32) -> N { p.nodes[i.to_u64()].n }
+
+/// The keywords that are never names, and with those that are none in strict code: a bit for each id.
+priv const NEVER_NAMES: u64 = 0xFC3F7FFFFCD
+priv const NEVER_STRICT: u64 = 0x3FFCFF7FFFFCF
+
+@inline
+pub fn is_reserved_word(id: u32, strict: bool) -> bool { id < 64 && ((if strict { NEVER_STRICT } else { NEVER_NAMES }) >> id) & 1 != 0 }
+
 /// Current token can be used as a binding/reference identifier.
+@inline
 pub fn Parser.is_ident_tok(p: Parser) -> bool {
     if p.tok.kind != TK_NAME { return false }
     let id = p.tok.sval
+    if id > KW_LAST { return true }
     if is_reserved_word(id, p.strict) { return false }
     if id == KW_YIELD && (p.in_generator || p.strict) { return false }
     if id == KW_AWAIT && (p.in_async || p.is_module) { return false }
@@ -505,6 +554,7 @@ pub fn Parser.parse_ident_name_checked(mut p: Parser) -> u32 fails { SyntaxError
 }
 
 pub fn Parser.check_binding_name(mut p: Parser, id: u32, pos: u32) fails { SyntaxError } {
+    if id > KW_LAST { return }
     if p.strict && (id == KW_EVAL || id == KW_ARGUMENTS) {
         fail SyntaxError { pos, msg: "Unexpected eval or arguments in strict mode" }
     }
@@ -528,6 +578,7 @@ priv fn continues_expr(t: Token) -> bool {
 /// `directives` is true.
 pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List needs { Stack } fails { SyntaxError } {
     let mark = p.scratch.len()
+    let vars = p.vars_seen
     let in_prologue = directives
     let octal_directive = false
     while true {
@@ -568,17 +619,16 @@ pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List needs
         p.scratch.push(s)
     }
     if directives {
-        let items: Vec<u32> = []
-        for i in mark..p.scratch.len() { items.push(p.scratch[i]) }
-        p.check_redeclarations(items, true)?
+        let may = false
+        for i in mark..p.scratch.len() { if p.may_clash(p.scratch[i], true) { may = true; break } }
+        if may { p.check_redeclarations(p.scratch[mark..].to_vec(), true, p.vars_seen != vars)? }
     }
     p.finish_list(mark)
 }
 
 pub fn Parser.parse_statement_list_item(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
-    p.stack_check()?
     if p.ts { let s = p.ts_statement()?; if s != NONE { return s } }
-    if p.tok.kind == TK_NAME && !p.tok.escaped {
+    if p.tok.kind == TK_NAME && !p.tok.escaped && p.tok.sval <= KW_LAST {
         let id = p.tok.sval
         if id == KW_FUNCTION { return p.parse_function_decl(false, p.tok.start)? }
         if id == KW_CLASS { return p.parse_class_decl()? }
@@ -637,7 +687,7 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 needs { Stack } fails { Synt
         if p.tok.op == P_LBRACE { return p.parse_block()? }
         if p.tok.op == P_SEMI { p.advance()?; return p.add(N.Empty, start) }
     }
-    if p.tok.kind == TK_NAME && !p.tok.escaped {
+    if p.tok.kind == TK_NAME && !p.tok.escaped && p.tok.sval <= KW_LAST {
         let id = p.tok.sval
         if id == KW_VAR { return p.parse_var_statement(DECL_VAR)? }
         if id == KW_IF { return p.parse_if()? }
@@ -723,7 +773,7 @@ pub fn Parser.parse_statement(mut p: Parser) -> u32 needs { Stack } fails { Synt
     }
     if p.tok.kind == TK_NAME {
         // Labeled statement
-        if p.is_ident_tok() {
+        if p.is_ident_tok() && p.l.colon_may_follow() {
             let nt = p.peek()?
             if nt.kind == TK_PUNCT && nt.op == P_COLON {
                 let label = p.tok.sval
@@ -759,6 +809,7 @@ priv fn Parser.check_plain_function(p: Parser, n: u32) fails { SyntaxError } {
 
 priv fn Parser.parse_loop_body(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     p.loop_depth += 1
+    p.funcs[p.cur_func.to_u64()].has_loop = true
     let saved = p.labels.len()
     let b = p.parse_statement()?
     p.labels.truncate(saved)
@@ -777,9 +828,10 @@ priv fn Parser.parse_loop_body(mut p: Parser) -> u32 needs { Stack } fails { Syn
 
 pub fn Parser.parse_block(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
+    let vars = p.vars_seen
     p.expect(P_LBRACE)?
     let body = p.parse_body(false, P_RBRACE)?
-    p.check_list_redeclarations(body, false)?
+    p.check_list_redeclarations(body, false, p.vars_seen != vars)?
     p.expect(P_RBRACE)?
     p.add(N.Block(body), start)
 }
@@ -823,6 +875,7 @@ pub fn Parser.parse_var_statement(mut p: Parser, kind: u8) -> u32 needs { Stack 
 pub fn Parser.parse_var_decl(mut p: Parser, kind: u8, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
     let start = p.tok.start
     if kind == DECL_AWAIT_USING { p.advance()? }
+    if kind == DECL_VAR { p.vars_seen += 1 }
     p.advance()?
     let mark = p.scratch.len()
     loop {
@@ -845,6 +898,36 @@ pub fn Parser.parse_var_decl(mut p: Parser, kind: u8, no_in: bool) -> u32 needs 
     }
     let decls = p.finish_list(mark)
     p.add(N.VarDecl { kind, decls }, start)
+}
+
+/// A variable `id` stands here.
+@inline
+pub fn Parser.note_variable(mut p: Parser, id: u32) {
+    let m = p.l.pool.marks[id.to_u64()]
+    if m & MARK_DEPTH < p.depth { p.l.pool.marks[id.to_u64()] = m & (MARK_PRIVATE | MARK_ASSIGNED) | p.depth }
+    if id == KW_ARGUMENTS { p.funcs[p.cur_func.to_u64()].says_arguments = true }
+}
+
+@inline
+priv fn Parser.note_private(mut p: Parser, id: u32) { p.l.pool.marks[id.to_u64()] = p.l.pool.marks[id.to_u64()] | MARK_PRIVATE }
+
+@inline
+priv fn Parser.note_assigned(mut p: Parser, id: u32) { p.l.pool.marks[id.to_u64()] = p.l.pool.marks[id.to_u64()] | MARK_ASSIGNED }
+
+/// Goes into a function or class; the caller puts `depth` back.
+@inline
+priv fn Parser.go_deeper(mut p: Parser) { if p.depth < MARK_DEPTH { p.depth += 1 } }
+
+/// The parameters of an arrow function from `start` on, now at their `depth`, were read as if they were outside.
+priv fn Parser.note_parameters(mut p: Parser, start: u32) {
+    let i = p.nodes.len()
+    while i > 0 && p.nodes[i - 1].pos >= start {
+        i -= 1
+        if p.nodes[i].n is .Ident(id) {
+            let m = p.l.pool.marks[id.to_u64()]
+            if m & MARK_DEPTH < p.depth { p.l.pool.marks[id.to_u64()] = m & (MARK_PRIVATE | MARK_ASSIGNED) | p.depth }
+        }
+    }
 }
 
 /// Gives an anonymous function/class the binding's name (`let f = function(){}` => f.name == "f").
@@ -877,6 +960,7 @@ pub fn Parser.parse_binding_target(mut p: Parser, lexical: bool) -> u32 needs { 
     let id = p.parse_ident_name_checked()?
     p.check_binding_name(id, start)?
     if lexical && id == KW_LET { fail SyntaxError { pos: start, msg: "let is disallowed as a lexically bound name" } }
+    p.note_variable(id)
     p.add(N.Ident(id), start)
 }
 
@@ -937,6 +1021,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             p.advance()?
             let id = p.parse_ident_name_checked()?
             p.check_binding_name(id, ps)?
+            p.note_variable(id)
             let t = p.add(N.Ident(id), ps)
             let r = p.add(N.Prop { kind: PROP_SPREAD, key: NONE, computed: false, value: t, is_static: false }, ps)
             p.scratch.push(r)
@@ -954,6 +1039,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             // shorthand: {a} / {a = 1}
             if !p.ident_ok(name_id) { fail SyntaxError { pos: ps, msg: "unexpected reserved word" } }
             p.check_binding_name(name_id, ps)?
+            p.note_variable(name_id)
             let target = p.add(N.Ident(name_id), ps)
             let value = target
             p.see_variable(name_id)
@@ -1000,6 +1086,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
     p.expect(P_LPAREN)?
     let init: u32 = NONE
     let uk = DECL_VAR
+    let vars = p.vars_seen
     if p.is_punct(P_SEMI) {
         // no init
     } else {
@@ -1046,9 +1133,9 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
         let right = p.parse_assign(false)?
         p.expect(P_RPAREN)?
         let body = p.parse_loop_body()?
-        p.check_for_head(init, body)?
+        p.check_for_head(init, body, p.vars_seen != vars)?
         if uk != DECL_VAR { body = p.dispose_each(init, body, uk) }
-        return p.add(N.ForOf { left: init, right, body, is_await }, start)
+        return p.add(if is_await { N.ForAwait { left: init, right, body } } else { N.ForOf { left: init, right, body } }, start)
     }
     if is_await { fail p.err_token() }
     if p.is_kw(KW_IN) {
@@ -1056,7 +1143,7 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
         let right = p.parse_expression(false)?
         p.expect(P_RPAREN)?
         let body = p.parse_loop_body()?
-        p.check_for_head(init, body)?
+        p.check_for_head(init, body, p.vars_seen != vars)?
         return p.add(N.ForIn { left: init, right, body }, start)
     }
     if init != NONE {
@@ -1074,8 +1161,8 @@ priv fn Parser.parse_for(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
     if !p.is_punct(P_RPAREN) { update = p.parse_expression(false)? }
     p.expect(P_RPAREN)?
     let body = p.parse_loop_body()?
-    p.check_for_head(init, body)?
-    p.add(N.For { init, cond, update, body }, start)
+    p.check_for_head(init, body, p.vars_seen != vars)?
+    p.add(N.For { init, body, ends: p.two(cond, update) }, start)
 }
 
 /// `for (using of ...` is a loop over a variable called `using`.
@@ -1095,6 +1182,7 @@ priv fn Parser.dispose_each(mut p: Parser, init: u32, body: u32, kind: u8) -> u3
     let at = p.nodes[init.to_u64()].pos
     let N.VarDecl { decls, .. } = p.node(init) else { return body }
     let N.Declarator { target, .. } = p.node(p.list_item(decls, 0)) else { return body }
+    p.note_variable(KW_STAR_DEFAULT)
     let hidden = p.add(N.Ident(KW_STAR_DEFAULT), at)
     let d = p.add(N.Declarator { target: hidden, init: target }, at)
     let mark = p.scratch.len()
@@ -1143,17 +1231,19 @@ priv fn Parser.parse_try(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
             p.ts_annotation(false)?
             p.expect(P_RPAREN)?
         }
+        let vars = p.vars_seen
         handler = p.parse_block()?
-        p.check_catch_param(param, handler)?
+        p.check_catch_param(param, handler, p.vars_seen != vars)?
     }
     if p.eat_kw(KW_FINALLY)? {
         finalizer = p.parse_block()?
     }
     if handler == NONE && finalizer == NONE { fail SyntaxError { pos: p.prev_end - 1, msg: "Missing catch or finally after try" } }
-    p.add(N.Try { block, param, handler, finalizer }, start)
+    p.add(N.Try { block, handler, ends: p.two(param, finalizer) }, start)
 }
 
 priv fn Parser.parse_switch(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
+    let vars = p.vars_seen
     let start = p.tok.start
     p.advance()?
     p.expect(P_LPAREN)?
@@ -1188,7 +1278,7 @@ priv fn Parser.parse_switch(mut p: Parser) -> u32 needs { Stack } fails { Syntax
     p.switch_depth -= 1
     p.expect(P_RBRACE)?
     let cases = p.finish_list(cases_mark)
-    p.check_switch_redeclarations(cases)?
+    p.check_switch_redeclarations(cases, p.vars_seen != vars)?
     p.add(N.Switch { disc, cases }, start)
 }
 
@@ -1211,7 +1301,9 @@ pub fn Parser.parse_function_decl(mut p: Parser, is_async: bool, start: u32) -> 
 pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: bool, is_gen: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     p.stack_check()?
     let fi = p.funcs.len().to_u32()
-    p.funcs.push(FuncNode { name, kind, is_async, is_generator: is_gen, strict: p.strict, start })
+    let saved_depth = p.depth
+    p.go_deeper()
+    p.funcs.push(FuncNode { name, kind, is_async, is_generator: is_gen, strict: p.strict, start, depth: p.depth })
     let saved_func = p.cur_func
     let saved_strict = p.strict
     let saved_in_function = p.in_function
@@ -1229,6 +1321,7 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     p.in_class_field = false
     p.in_static_block = false
     let saved_no_args = p.no_arguments
+    let saved_vars = p.vars_seen
     p.no_arguments = false
     p.loop_depth = 0
     p.switch_depth = 0
@@ -1269,6 +1362,8 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     p.in_class_field = saved_field
     p.in_static_block = saved_static_block
     p.no_arguments = saved_no_args
+    p.vars_seen = saved_vars
+    p.depth = saved_depth
     fi
 }
 
@@ -1301,32 +1396,33 @@ pub fn Parser.parse_formal_params(mut p: Parser) -> List needs { Stack } fails {
 /// eval/arguments names in strict code.
 priv fn Parser.validate_params(p: Parser, fi: u32) fails { SyntaxError } {
     let f = p.funcs[fi.to_u64()]
-    let names: Vec<u32> = []
+    if f.params.len == 0 { return }
+    let strict = p.strict || f.strict
+    let start = f.start
+    let body = f.body
+    let names: Vec<u32> = Vec.with_capacity(f.params.len.to_u64())
     for i in 0..f.params.len {
         p.collect_bound_names(p.list_item(f.params, i), mut names)
     }
-    let strict = p.strict || f.strict
     let no_dups = strict || !f.simple_params || f.kind == FK_ARROW || f.kind == FK_METHOD ||
         f.kind == FK_GETTER || f.kind == FK_SETTER || f.kind == FK_CTOR || f.kind == FK_DERIVED_CTOR
     for i in 0..names.len() {
         let n = names[i]
-        if strict && (n == KW_EVAL || n == KW_ARGUMENTS) {
-            fail SyntaxError { pos: f.start, msg: "Unexpected eval or arguments in strict mode" }
-        }
-        if strict && is_reserved_word(n, true) {
-            fail SyntaxError { pos: f.start, msg: "Unexpected eval or arguments in strict mode" }
+        if strict && (n == KW_EVAL || n == KW_ARGUMENTS || is_reserved_word(n, true)) {
+            fail SyntaxError { pos: start, msg: "Unexpected eval or arguments in strict mode" }
         }
         if no_dups {
-            for j in 0..i { if names[j] == n { fail SyntaxError { pos: p.name_after(f.start, n, 2), msg: "Duplicate parameter name not allowed in this context" } } }
+            for j in 0..i { if names[j] == n { fail SyntaxError { pos: p.name_after(start, n, 2), msg: "Duplicate parameter name not allowed in this context" } } }
         }
     }
     // Parameters may not redeclare top-level lexical declarations of the body.
-    let lex: Vec<u32> = []
-    for i in 0..f.body.len { p.collect_lexical_decl_names(p.list_item(f.body, i), mut lex) }
-    for n in lex {
-        if names.contains(n) { fail p.redeclared(n, p.name_after(f.start, n, 2)) }
+    for i in 0..body.len {
+        let s = p.list_item(body, i)
+        if !p.may_clash(s, true) { continue }
+        let lex: Vec<u32> = []
+        p.collect_lexical_decl_names(s, mut lex)
+        for n in lex { if names.contains(n) { fail p.redeclared(n, p.name_after(start, n, 2)) } }
     }
-    p.check_lexical_duplicates(f.body, mut lex)?
 }
 
 /// Names bound by a pattern node.
@@ -1359,17 +1455,6 @@ priv fn Parser.collect_lexical_decl_names(p: Parser, s: u32, mut out: Vec<u32>) 
     }
 }
 
-/// Duplicate let/const/class names in one statement list are early errors.
-priv fn Parser.check_lexical_duplicates(p: Parser, body: List, mut names: Vec<u32>) fails { SyntaxError } {
-    let n = names.len()
-    for i in 0..n {
-        for j in 0..i {
-            if names[i] == names[j] { fail SyntaxError { pos: 0, msg: "duplicate lexical declaration" } }
-        }
-    }
-    let _ = body
-}
-
 // ---------------------------------------------------------------- classes
 
 priv fn Parser.parse_class_decl(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
@@ -1387,6 +1472,8 @@ priv fn Parser.parse_class_decl(mut p: Parser) -> u32 needs { Stack } fails { Sy
 
 pub fn Parser.parse_class_rest(mut p: Parser, name: u32, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     p.stack_check()?
+    let saved_depth = p.depth
+    p.go_deeper()
     let saved_strict = p.strict
     p.strict = true
     let is_abstract = p.ts_is_abstract
@@ -1467,6 +1554,7 @@ pub fn Parser.parse_class_rest(mut p: Parser, name: u32, start: u32) -> u32 need
     p.classes[ci.to_u64()].end = p.prev_end
     p.name_class_later(ci)
     p.strict = saved_strict
+    p.depth = saved_depth
     ci
 }
 
@@ -1491,7 +1579,7 @@ priv fn Parser.parse_static_block(mut p: Parser, start: u32) -> u32 needs { Stac
     p.no_arguments = true
     p.expect(P_LBRACE)?
     let body = p.parse_body(false, P_RBRACE)?
-    p.check_list_redeclarations(body, true)?
+    p.check_list_redeclarations(body, true, true)?
     p.expect(P_RBRACE)?
     p.in_static_block = saved_static_block
     p.no_arguments = saved_no_args
@@ -1526,10 +1614,10 @@ pub fn Parser.parse_property_key(mut p: Parser) -> u32 needs { Stack } fails { S
         },
         TK_NUM => {
             if p.tok.legacy_octal && p.strict { fail p.err_octal() }
-            let v = p.tok.num; p.advance()?; p.add(N.Num(v), start)
+            let v = p.tok.num; p.advance()?; p.add(number_node(v), start)
         },
         TK_BIGINT => { let id = p.tok.sval; p.advance()?; p.add(N.BigInt(id), start) },
-        TK_PRIVATE => { let id = p.tok.sval; p.advance()?; p.add(N.PrivateName(id), start) },
+        TK_PRIVATE => { let id = p.tok.sval; p.advance()?; p.note_private(id); p.add(N.PrivateName(id), start) },
         _ => {
             if p.is_punct(P_LBRACK) {
                 p.advance()?
@@ -1680,28 +1768,50 @@ priv fn Parser.parse_expression_no_in(mut p: Parser) -> u32 needs { Stack } fail
     p.parse_expression(true)?
 }
 
+@inline
 pub fn is_assign_op(op: u8) -> bool { op >= P_ASSIGN && op <= P_NULLISH_ASSIGN }
 
 /// AssignmentExpression, including arrow functions, yield and async arrows.
 pub fn Parser.parse_assign(mut p: Parser, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
+    if p.is_plain_operand() && p.l.ends_operand() && !p.ts {
+        // a name or value and nothing else
+        let start = p.tok.start
+        let n = p.plain_operand()
+        p.advance()?
+        return p.add(n, start)
+    }
     p.stack_check()?
     let start = p.tok.start
     let in_cond = p.ts_cond
     p.ts_cond = false
     let names = p.names_open()
-    let special = p.parse_special_assign(no_in, in_cond)?
-    if special != NONE { p.names_close(names); return special }
+    if p.ts || p.tok.kind == TK_NAME && p.tok.sval <= KW_LAST {
+        let special = p.parse_special_assign(no_in, in_cond)?
+        if special != NONE { p.names_close(names); return special }
+    }
     let head = p.assign_head()?
     let left = p.parse_conditional(no_in)?
-    let whole = p.finish_assign(left, start, head, no_in, in_cond)?
+    // (nearly always the expression ends here)
+    let whole = if p.tok.kind == TK_PUNCT && p.tok.op >= P_ASSIGN && p.tok.op <= P_ARROW { p.finish_assign(left, start, head, no_in, in_cond)? } else { left }
     p.names_close(names)
     whole
+}
+
+/// Whether the current token is a number, a string or a name that has no other meaning anywhere.
+@inline
+priv fn Parser.is_plain_operand(p: Parser) -> bool {
+    p.tok.kind == TK_NAME && p.tok.sval > KW_LAST && !p.tok.escaped || (p.tok.kind == TK_STR || p.tok.kind == TK_NUM) && !p.tok.legacy_octal
+}
+@inline
+priv fn Parser.plain_operand(mut p: Parser) -> N {
+    if p.tok.kind == TK_NAME { p.note_variable(p.tok.sval); N.Ident(p.tok.sval) } else if p.tok.kind == TK_STR { N.Str(p.tok.sval) } else { number_node(p.tok.num) }
 }
 
 /// What an AssignmentExpression begins with, as far as that matters for the arrow function it may turn out to be.
 @derive(Copy)
 priv struct AssignHead { paren: bool, name: bool, async_arrow_ok: bool }
 
+@inline
 priv fn Parser.assign_head(mut p: Parser) -> AssignHead fails { SyntaxError } {
     // `async (...) =>` needs an unescaped `async` with no line break before `(`
     let async_arrow_ok = false
@@ -1737,6 +1847,7 @@ priv fn Parser.parse_special_assign(mut p: Parser, no_in: bool, in_cond: bool) -
                 let id = p.parse_ident_name_checked()?
                 p.in_async = saved_async
                 if !p.is_punct(P_ARROW) || p.tok.nl_before { fail p.err_token() }
+                p.note_variable(id)
                 let param = p.add(N.Ident(id), ps)
                 let mark = p.scratch.len()
                 p.scratch.push(param)
@@ -1767,7 +1878,8 @@ priv fn Parser.finish_assign(mut p: Parser, left: u32, start: u32, head: AssignH
                 p.ts_cond = in_cond
                 return p.parse_arrow_body(params, false, start)?
             }
-            if p.node(left) is .Call { callee, args, .. } {
+            if p.node(left) is .Call { callee, args: given } {
+                let args = given.list()
                 // async (a, b) => ...
                 if p.node(callee) is .Ident(cid) {
                     if cid == KW_ASYNC {
@@ -1860,11 +1972,14 @@ priv fn Parser.parse_yield(mut p: Parser, no_in: bool) -> u32 needs { Stack } fa
 pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, start: u32) -> u32 needs { Stack } fails { SyntaxError } {
     p.expect(P_ARROW)?
     let fi = p.funcs.len().to_u32()
-    p.funcs.push(FuncNode { kind: FK_ARROW, is_async, params, strict: p.strict, start, outer: p.cur_func })
+    let saved_depth = p.depth
+    p.go_deeper()
+    p.funcs.push(FuncNode { kind: FK_ARROW, is_async, params, strict: p.strict, start, outer: p.cur_func, depth: p.depth })
     if p.last_wait > start { p.risk(start) }
     for i in 0..params.len {
         if !(p.node(p.list_item(params, i)) is .Ident(_)) { p.funcs[fi.to_u64()].simple_params = false }
     }
+    if !p.funcs[fi.to_u64()].simple_params { p.note_parameters(start) }
     // Parameters may not contain await expressions in async arrows, or yield expressions.
     let saved_func = p.cur_func
     let saved_in_function = p.in_function
@@ -1907,6 +2022,8 @@ pub fn Parser.parse_arrow_body(mut p: Parser, params: List, is_async: bool, star
     p.in_static_block = saved_static_block
     p.labels = labels_backup
     p.cur_func = saved_func
+    p.depth = saved_depth
+    if p.funcs[fi.to_u64()].says_arguments { p.funcs[saved_func.to_u64()].says_arguments = true }
     p.in_function = saved_in_function
     p.in_async = saved_async
     p.in_generator = saved_gen
@@ -1950,6 +2067,7 @@ pub fn Parser.to_assign_target(mut p: Parser, n: u32, allow_member: bool) needs 
     match p.node(n) {
         .Ident(id) => {
             if p.strict && (id == KW_EVAL || id == KW_ARGUMENTS) { fail SyntaxError { pos, msg: "Unexpected eval or arguments in strict mode" } }
+            p.note_assigned(id)
         },
         .Member { optional, .. } => { if optional { fail SyntaxError { pos, msg: "Invalid left-hand side in assignment" } } },
         .Index { optional, .. } => { if optional { fail SyntaxError { pos, msg: "Invalid left-hand side in assignment" } } },
@@ -2019,13 +2137,14 @@ priv fn Parser.trailing_comma_after_rest(p: Parser, n: u32) -> bool {
 }
 
 /// Target of compound assignment / update: identifier or member only.
-priv fn Parser.check_simple_target(p: Parser, around: u32, msg: str) fails { SyntaxError } {
+priv fn Parser.check_simple_target(mut p: Parser, around: u32, msg: str) fails { SyntaxError } {
     let n = around
     while p.node(n) is .Paren(inner) { if inner == NONE { break }; n = inner }
     let pos = p.nodes[n.to_u64()].pos
     match p.node(n) {
         .Ident(id) => {
             if p.strict && (id == KW_EVAL || id == KW_ARGUMENTS) { fail SyntaxError { pos, msg: "Unexpected eval or arguments in strict mode" } }
+            p.note_assigned(id)
         },
         .Member { optional, .. } | .Index { optional, .. } | .PrivateMember { optional, .. } => {
             if optional { fail SyntaxError { pos, msg: msg.clone() } }
@@ -2066,33 +2185,18 @@ priv fn Parser.parse_conditional(mut p: Parser, no_in: bool) -> u32 needs { Stac
     last
 }
 
-/// Binary operator precedence (0 = not a binary operator).
+/// How strongly a punctuator binds as a binary operator, 0 for others.
+priv const PRECEDENCE: [u8; 64] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 7, 7, 7, 7, 10, 10, 11, 11, 11, 12, 0, 0, 9, 9, 9, 6, 4, 5, 0, 0, 3, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The same for the current token. (Keyword operators bind like the relational ones.)
+@inline
 priv fn Parser.binary_prec(p: Parser, no_in: bool) -> u8 {
-    if p.tok.kind == TK_NAME && !p.tok.escaped {
-        if p.tok.sval == KW_INSTANCEOF { return 7 }
-        if p.tok.sval == KW_IN && !no_in { return 7 }
-        return 0
-    }
-    if p.tok.kind != TK_PUNCT { return 0 }
-    match p.tok.op {
-        P_NULLISH => 1,
-        P_OR => 2,
-        P_AND => 3,
-        P_PIPE => 4,
-        P_CARET => 5,
-        P_AMP => 6,
-        P_EQ | P_NE | P_SEQ | P_SNE => 7,
-        P_LT | P_GT | P_LE | P_GE => 8,
-        P_SHL | P_SAR | P_SHR => 9,
-        P_PLUS | P_MINUS => 10,
-        P_STAR | P_SLASH | P_PERCENT => 11,
-        P_STARSTAR => 12,
-        _ => 0,
-    }
+    if p.tok.kind == TK_PUNCT { return PRECEDENCE[(p.tok.op & 63).to_u64()] }
+    if p.tok.kind != TK_NAME || p.tok.escaped { return 0 }
+    if p.tok.sval == KW_INSTANCEOF || p.tok.sval == KW_IN && !no_in { 8 } else { 0 }
 }
 
 priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 needs { Stack } fails { SyntaxError } {
-    p.stack_check()?
     let start = p.tok.start
     let left: u32 = NONE
     // `#x in obj`
@@ -2100,6 +2204,7 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 nee
         let id = p.tok.sval
         p.advance()?
         if !p.is_kw(KW_IN) || no_in { fail p.err_token() }
+        p.note_private(id)
         let pn = p.add(N.PrivateName(id), start)
         p.private_uses.push((id, start))
         p.advance()?
@@ -2112,10 +2217,7 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 nee
     let saw_logical = false
     loop {
         if p.ts && min_prec < 8 && p.ts_as()? { continue }
-        let raw_prec = p.binary_prec(no_in)
-        // relational ops share 8 with keyword relational ops; equality 7 — remap keyword prec.
-        let prec: u8 = if p.tok.kind == TK_NAME && raw_prec != 0 { 8 } else { raw_prec }
-        if prec == 0 || prec <= min_prec && !(prec == 12 && min_prec == 12) { break }
+        let prec = p.binary_prec(no_in)
         if prec <= min_prec { break }
         let op: u8 = if p.tok.kind == TK_NAME { if p.tok.sval == KW_IN { OP_IN } else { OP_INSTANCEOF } } else { p.tok.op }
         if op == P_NULLISH { if saw_logical { fail p.err_token() }; saw_nullish = true }
@@ -2127,7 +2229,8 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 nee
         }
         let at = p.tok.start
         p.advance()?
-        // ** is right-associative
+        // ** is right-associative: `a ** b ** c` goes one deeper with each operator
+        if op == P_STARSTAR { p.stack_check()? }
         let right = if op == P_STARSTAR { p.parse_binary(prec - 1, no_in)? } else { p.parse_binary(prec, no_in)? }
         if op == P_NULLISH {
             if p.node(right) is .Logical { op: rop, .. } {
@@ -2148,8 +2251,23 @@ priv fn Parser.parse_binary(mut p: Parser, min_prec: u8, no_in: bool) -> u32 nee
 }
 
 pub fn Parser.parse_unary(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
-    p.stack_check()?
     let start = p.tok.start
+    if p.is_plain_operand() && !p.ts {
+        // the usual operand, with what may follow it
+        let n = p.plain_operand()
+        let is_name = p.tok.kind == TK_NAME
+        p.advance()?
+        if p.tok.kind == TK_PUNCT && PRECEDENCE[(p.tok.op & 63).to_u64()] == 0 || p.tok.kind == TK_TEMPLATE {
+            if is_name && !p.is_punct(P_ARROW) { if n is .Ident(id) { p.see_variable(id) } }
+            let e = p.add(n, start)
+            if p.tok.kind == TK_PUNCT && (p.tok.op == P_RPAREN || p.tok.op == P_COMMA || p.tok.op == P_SEMI) { return e }
+            let whole = p.parse_call_tail(e, start, true)?
+            return p.end_postfix(whole, start)?
+        }
+        if n is .Ident(id) { p.see_variable(id) }
+        return p.add(n, start)
+    }
+    p.stack_check()?
     if p.tok.kind == TK_PUNCT {
         let op = p.tok.op
         if op == P_BANG || op == P_TILDE || op == P_PLUS || op == P_MINUS {
@@ -2190,8 +2308,8 @@ pub fn Parser.parse_unary(mut p: Parser) -> u32 needs { Stack } fails { SyntaxEr
             return p.add(N.Await(arg), start)
         }
     }
-    let e = p.parse_postfix()?
-    e
+    let e = p.parse_lhs_expression()?
+    p.end_postfix(e, start)?
 }
 
 pub fn Parser.unparen(p: Parser, n: u32) -> u32 {
@@ -2202,9 +2320,9 @@ pub fn Parser.unparen(p: Parser, n: u32) -> u32 {
     cur
 }
 
-priv fn Parser.parse_postfix(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
-    let start = p.tok.start
-    let e = p.parse_lhs_expression()?
+/// `++` or `--` behind `e`, if there is one.
+@inline
+priv fn Parser.end_postfix(mut p: Parser, e: u32, start: u32) -> u32 fails { SyntaxError } {
     if p.tok.kind == TK_PUNCT && (p.tok.op == P_INC || p.tok.op == P_DEC) && !p.tok.nl_before {
         let op = p.tok.op
         p.check_simple_target(e, "Invalid left-hand side expression in postfix operation")?
@@ -2281,6 +2399,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 p.see_private(id)
                 p.private_uses.push((id, at))
                 if p.node(e) is .Super { p.risk(at) }
+                p.note_private(id)
                 e = p.add(N.PrivateMember { obj: e, name: id, optional: false }, at)
                 continue
             }
@@ -2307,7 +2426,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 let at = p.call_pos(e)
                 let args = p.parse_arguments()?
                 p.name_not()
-                e = p.add(N.Call { callee: e, args, optional: true }, at)
+                e = p.add(N.Call { callee: e, args: args_of(args, true) }, at)
             } else if p.is_punct(P_LBRACK) {
                 let at = p.tok.start
                 p.advance()?
@@ -2320,6 +2439,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
                 p.advance()?
                 p.see_private(id)
                 p.private_uses.push((id, at))
+                p.note_private(id)
                 e = p.add(N.PrivateMember { obj: e, name: id, optional: true }, at)
             } else {
                 if p.tok.kind != TK_NAME { fail p.err_token() }
@@ -2334,7 +2454,7 @@ priv fn Parser.parse_call_tail(mut p: Parser, base: u32, start: u32, allow_call:
             let args = p.parse_arguments()?
             p.name_not()
             called = true
-            e = p.add(N.Call { callee: e, args, optional: false }, at)
+            e = p.add(N.Call { callee: e, args: args_of(args, false) }, at)
         } else if p.tok.kind == TK_TEMPLATE {
             if in_chain { fail p.err("Invalid tagged template on optional chain") }
             let at = p.tok.start
@@ -2360,9 +2480,9 @@ priv fn Parser.parse_native(mut p: Parser) -> u32 needs { Stack } fails { Syntax
         let args = p.parse_arguments()?
         if args.len != 1 { fail p.err("Runtime function given wrong number of arguments") }
         let arg = p.list_item(args, 0)
-        let simple = match p.node(arg) { .Num(_) => true, .Ident(_) => true, _ => false }
+        let simple = match p.node(arg) { .Num { .. } => true, .Ident(_) => true, _ => false }
         if !simple { fail p.err("%IsSmi is only for a number or a variable") }
-        let zero = p.add(N.Num(0.0), start)
+        let zero = p.add(number_node(0.0), start)
         let int = p.add(N.Binary { op: P_PIPE, l: arg, r: zero }, start)
         return p.add(N.Binary { op: P_SEQ, l: int, r: arg }, start)
     }
@@ -2460,7 +2580,7 @@ pub fn Parser.parse_template(mut p: Parser, tagged: bool) -> u32 needs { Stack }
     let emark = p.scratch.len()
     for x in exprs { p.scratch.push(x) }
     let el = p.finish_list(emark)
-    p.add(N.Template { quasis, exprs: el }, start)
+    p.add(N.Template { quasis, exprs: el.start }, start)
 }
 
 priv fn Parser.parse_primary(mut p: Parser) -> u32 needs { Stack } fails { SyntaxError } {
@@ -2470,7 +2590,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 needs { Stack } fails { Synta
         TK_NUM => {
             if t.legacy_octal && p.strict { fail p.err_octal() }
             p.advance()?
-            return p.add(N.Num(t.num), start)
+            return p.add(number_node(t.num), start)
         },
         TK_STR => {
             if t.legacy_octal && p.strict { fail p.err("Octal escape sequences are not allowed in strict mode.") }
@@ -2549,6 +2669,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 needs { Stack } fails { Synta
     if !p.is_punct(P_ARROW) { p.see_variable(id) }
     if id == KW_AWAIT { p.last_wait = std.num.max(p.last_wait, start + 1) }
     if id == KW_EVAL { p.supers += 1 }
+    p.note_variable(id)
     p.add(N.Ident(id), start)
 }
 
@@ -2673,6 +2794,7 @@ priv fn Parser.parse_object_literal(mut p: Parser) -> u32 needs { Stack } fails 
                 p.see_variable(t.sval)
                 if t.sval == KW_AWAIT { p.last_wait = std.num.max(p.last_wait, ps + 1) }
                 let key = p.add(N.Ident(t.sval), ps)
+                p.note_variable(t.sval)
                 let value = p.add(N.Ident(t.sval), ps)
                 if p.is_punct(P_ASSIGN) {
                     p.risk(ps)
@@ -2819,7 +2941,8 @@ priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> 
         let source = p.module_source(start)?
         p.consume_semi()?
         let specs = p.finish_list(mark)
-        return p.add(N.Import { specs, source, phase: PH_EVALUATION }, start)
+        let ends = p.two(source, PH_EVALUATION.to_u32())
+        return p.add(N.Import { specs, ends }, start)
     }
     let phase = p.import_phase()?
     if phase == PH_DEFER {
@@ -2837,7 +2960,8 @@ priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> 
         let source = p.module_source(start)?
         p.consume_semi()?
         let specs = p.finish_list(mark)
-        return p.add(N.Import { specs, source, phase }, start)
+        let ends = p.two(source, phase.to_u32())
+        return p.add(N.Import { specs, ends }, start)
     }
     if p.tok.kind == TK_NAME {
         let ps = p.tok.start
@@ -2851,7 +2975,8 @@ priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> 
             let source = p.module_source(start)?
             p.consume_semi()?
             let specs = p.finish_list(mark)
-            return p.add(N.Import { specs, source, phase }, start)
+            let ends = p.two(source, phase.to_u32())
+            return p.add(N.Import { specs, ends }, start)
         }
     }
     if p.is_punct(P_STAR) {
@@ -2893,7 +3018,8 @@ priv fn Parser.parse_import_rest(mut p: Parser, start: u32, only_type: bool) -> 
     let source = p.module_source(start)?
     p.consume_semi()?
     let specs = p.finish_list(mark)
-    p.add(N.Import { specs, source, phase }, start)
+    let ends = p.two(source, phase.to_u32())
+    p.add(N.Import { specs, ends }, start)
 }
 
 /// Tells `import defer * as x` and `import source x from` from imports of those names; the
