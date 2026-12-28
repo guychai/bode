@@ -248,7 +248,7 @@ priv fn Vm.jit_blank(mut vm: Vm, move f: JitFun) -> Jc needs { Io } {
     Jc {
         began: if vm.jit.log { std.perf.now_ns() } else { 0 }, a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, owner: NONE, own: 0, old: 0, bodies: [empty_fun()],
         at: Level {},
-        lazy: if vm.jit.writer != 0 { vm.jit.lazy } else { 0 }, last_saves: (NONE, 0, 0, 0), rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
+        lazy: if vm.jit.writer != 0 { vm.jit.lazy } else { 0 }, lazy_way: if vm.jit.writer != 0 && !vm.jit.eager { vm.jit.lazy_way } else { 0 }, last_saves: (NONE, 0, 0, 0), rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.exits.len().to_u32(),
         leave: vm.jit.leave, call: vm.jit.call, truth: vm.jit.truth, same: vm.jit.same, flat: vm.jit.flat, get_any: vm.jit.get_any, set_any: vm.jit.set_any, get_key: vm.jit.get_key, set_key: vm.jit.set_key, grow: vm.jit.grow, maps: vm.jit.maps, equal: vm.jit.equal, int32: vm.jit.int32, alike: vm.jit.alike, concat: vm.jit.concat, slice: vm.jit.slice, cases: vm.jit.cases, substring: vm.jit.substring, digits: vm.jit.digits, order: vm.jit.order, number: vm.jit.number, seek: vm.jit.seek, far: vm.jit.far, alloc: vm.jit.alloc, construct: vm.jit.construct, counted: vm.jit.counted, epoch: vm.epoch, last_exit: (NONE, 0, 0, 0),
     }
 }
@@ -306,11 +306,24 @@ priv fn Vm.jit_keep_stubs(mut vm: Vm, c: Jc) {
         kept[t.label.to_u64()] = vm.jit.tails.len().to_u32()
         vm.jit.tails.push(KeptTail { address: 0, tries: t.tries.clone() })
     }
+    let sites = c.a.sites()
     for s in c.stubs {
+        let site = sites[s.label.to_u64()]
         vm.jit.stubs[s.id.to_u64()] = Stub {
-            label: c.a.labels[s.label.to_u64()] + room, id: s.id, from: s.from + first, to: s.to + first, depth: s.depth,
+            label: c.a.labels[s.label.to_u64()] + room, id: if site == 0 { 0 } else { site + room }, from: s.from + first, to: s.to + first, depth: s.depth,
             build: if s.build == NONE { NONE } else { kept[s.build.to_u64()] }, tail: if s.tail == NONE { NONE } else { kept[s.tail.to_u64()] },
         }
+    }
+    // ways: theirs are the last exits
+    let (slots, facts) = (vm.jit.late_slots.len().to_u32(), vm.jit.late_facts.len().to_u32())
+    for s in c.late_slots { vm.jit.late_slots.push(s) }
+    for f in c.late_facts { vm.jit.late_facts.push(f) }
+    for i in 0..c.later.len() {
+        let l = c.later[i]
+        let site = sites[l.label.to_u64()]
+        let id = vm.jit.exits.len() - c.later.len() + i
+        vm.jit.stubs[id] = Stub { label: c.a.labels[l.label.to_u64()] + room, id: if site == 0 { 0 } else { site + room }, from: vm.jit.late.len().to_u32(), to: 0, depth: 0, build: NONE, tail: NONE }
+        vm.jit.late.push(Later { slots: l.slots + slots, slots_end: l.slots_end + slots, facts: l.facts + facts, facts_end: l.facts_end + facts, tries: l.tries.clone(), ..l })
     }
 }
 
@@ -350,10 +363,7 @@ pub fn Vm.jit_write_exit(mut vm: Vm, id: u64, target: u64) -> u64 needs { Io } {
     if vm.jit.map { vm.write_err("jit: code ${vm.jit.room + vm.jit.used} ${c.a.code.len()} #0\n") }
     let _ = vm.jit_install(mut c.a.code)
     if once { vm.jit.used = used; return at }
-    let there = vm.jit.room + s.label.to_u64()
-    let jump = Asm.at(there)
-    jump.jmp_to(at)
-    vm.jit_overwrite(there, mut jump.code)
+    vm.jit_redirect(id, at)
     at
 }
 
@@ -491,6 +501,11 @@ pub fn Vm.jit_forget(mut vm: Vm, fun: u32) {
 /// Translates from `pc` on, and all that is reached from there.
 priv fn Vm.jit_translate(mut vm: Vm, mut c: Jc, pc: u32) needs { Units } {
     vm.jit_path(mut c, pc)
+    vm.jit_ways(mut c)
+}
+
+/// The ways that are noted.
+priv fn Vm.jit_ways(mut vm: Vm, mut c: Jc) needs { Units } {
     while !c.failed {
         let .Some(w) = c.ways.try_pop() else { break }
         c.a.bind(w.label)
@@ -506,13 +521,132 @@ priv fn Vm.jit_translate(mut vm: Vm, mut c: Jc, pc: u32) needs { Units } {
         c.pc = w.pc
         for _ in 0..w.pops { c.pop() }
         if w.undef { c.push_k(.Undef) }
-        if w.step {
-            c.op = vm.jit_op_at(c.at.start + w.pc.to_u64())
-            let next = if w.how == WAY_GETTER { c.call_getter() } else if w.how == WAY_KEY { vm.jit_set_key(mut c) } else { c.step() }
-            if w.fills { c.exits[c.exits.len() - 1].fills = true }
-            if next != NONE { c.f.seams[next.to_u64()] = true; vm.jit_path(mut c, next) }
-        } else { vm.jit_path(mut c, w.to) }
+        if w.step { vm.jit_step_way(mut c, w.how, w.fills) } else { vm.jit_path(mut c, w.to) }
     }
+}
+
+/// A way that begins with the present instruction.
+priv fn Vm.jit_step_way(mut vm: Vm, mut c: Jc, how: u8, fills: bool) needs { Units } {
+    c.op = vm.jit_op_at(c.at.start + c.pc.to_u64())
+    let next = if how == WAY_GETTER { c.call_getter() } else if how == WAY_KEY { vm.jit_set_key(mut c) } else { c.step() }
+    if fills { c.exits[c.exits.len() - 1].fills = true }
+    if next != NONE { c.f.seams[next.to_u64()] = true; vm.jit_path(mut c, next) }
+}
+
+/// Makes the code of way `id`, which was just taken for the first time, and lets it go there from now on. The registers are as they were, in `words`, and
+/// so is all that is known, so that the code is as good as if it had been made with the rest. What nobody needs is never made. Its address.
+pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
+    let k = vm.jit.stubs[id].from.to_u64()
+    let used = vm.jit.used
+    let once = vm.jit_space() < 0x80000
+    let at: u64 = 0
+    if vm.jit.log { vm.jit_describe(vm.jit.exits[id]) }
+    if !vm.heap_full && vm.jit.pieces > 0 && vm.jit_space() >= 0x100000 {
+        vm.jit.pieces -= 1
+        loop {
+            let c = vm.jit_begin_way(k)
+            let begin = c.a.label()
+            c.a.bind(begin)
+            let l = vm.jit.late[k]
+            let (step, how, fills, to) = (l.step, l.how, l.fills, l.to)
+            c.take_operands(l.pops, l.undef)
+            if step { vm.jit_step_way(mut c, how, fills) } else { vm.jit_path(mut c, to) }
+            vm.jit_ways(mut c)
+            let solid = c.solid
+            if solid != NONE { vm.jit_say_solid(c) }
+            at = vm.jit_end(move c, begin)
+            if solid == NONE { break }
+            vm.jit.funs[solid.to_u64()].fits = 1
+        }
+    }
+    if at == 0 {
+        // it only leaves
+        let c = vm.jit_begin_way(k)
+        let begin = c.a.label()
+        c.a.bind(begin)
+        let l = vm.jit.late[k]
+        if !l.step { c.take_operands(l.pops, l.undef); c.pc = l.to }
+        c.op = vm.jit_op_at(c.at.start + c.pc.to_u64())
+        c.cold()
+        at = vm.jit_end(move c, begin)
+    }
+    if once { vm.jit.used = used } else { vm.jit_redirect(id, at) }
+    at
+}
+
+priv fn Jc.take_operands(mut c: Jc, pops: u8, undef: bool) {
+    for _ in 0..pops { c.pop() }
+    if undef { c.push_k(.Undef) }
+}
+
+/// A translator in the state of way `k`, which the frame there is has just taken.
+priv fn Vm.jit_begin_way(mut vm: Vm, k: u64) -> Jc needs { Io } {
+    let l = vm.jit.late[k]
+    let (owner, pc, count, rare) = (l.owner, l.pc, l.count, l.rare)
+    let live_at = if l.step { l.pc } else { l.to }
+    let (from, end, facts, facts_end) = (l.slots.to_u64(), l.slots_end.to_u64(), l.facts.to_u64(), l.facts_end.to_u64())
+    let tries = l.tries.clone()
+    let fi = vm.frames.len() - 1
+    let c = vm.jit_blank(std.mem.replace(mut vm.jit.funs[owner.to_u64()], empty_fun()))
+    c.owner = owner
+    c.own = c.f.fixed
+    c.old = c.f.versions.len()
+    c.at = Level { fun: owner, start: vm.frames[fi].code.to_u64(), high: c.own, env: vm.frames[fi].env, argc: vm.frames[fi].argc, sure: false }
+    c.slots = Vec.filled(count.to_u64(), Slot {})
+    for j in from..end {
+        let s = vm.jit.late_slots[j]
+        c.slots[s.slot.to_u64()] = Slot { ty: s.ty, bits: s.bits, at: s.at, reg: s.reg, dirty: s.dirty, disp: s.disp, from: s.from, k: s.k }
+        c.passed(s.from)
+    }
+    for j in facts..facts_end { let f = vm.jit.late_facts[j]; c.facts.push(f); c.passed(f.slot) }
+    c.tries = tries
+    c.recount()
+    c.rare = rare
+    c.pc = pc
+    for i in 0..count.to_u64() { if c.is_live(live_at, i) { c.slots[i].hint = vm.jit_value_now(c.slots[i], i, fi) } }
+    c
+}
+
+/// Numbers that are given from now on are larger than `id`.
+priv fn Jc.passed(mut c: Jc, id: u32) { if id != NONE && is_unnamed(id) && id & PLACED == 0 { c.unnamed = std.num.max(c.unnamed, id & (PLACED - 1)) } }
+
+/// The value of slot `i` in frame `fi`, which machine code has just left with its registers in `words`; Empty when it is not known.
+priv fn Vm.jit_value_now(vm: Vm, s: Slot, i: u64, fi: u64) -> Value {
+    match s.at {
+        AT_HOME => if i == 0 { vm.frames[fi].this_val } else { vm.stack[vm.frames[fi].locals.to_u64() + i - 1] },
+        AT_SLOT => if s.disp == 0 { vm.frames[fi].this_val } else { vm.stack[vm.frames[fi].locals.to_u64() + s.disp.to_u64() - 1] },
+        AT_REG => {
+            let w = vm.jit_kept(s.reg)
+            match s.ty { TY_INT => .Num(w.cast_signed().to_f64()), TY_BOOL => .Bool(w & 0xFF != 0), TY_STR => .Str((w & 0xFFFFFFFF).to_u32()), TY_OBJ => .Obj((w & 0xFFFFFFFF).to_u32()), _ => .Empty }
+        },
+        AT_XMM => .Num(std.f64.from_bits(vm.jit.words[WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2])),
+        AT_BOX => {
+            let at = WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2
+            vm.jit_unpacked(vm.jit.words[at], vm.jit.words[at + 1])
+        },
+        AT_CONST => s.k,
+        _ => .Empty,
+    }
+}
+
+/// A general register as it was.
+priv fn Vm.jit_kept(vm: Vm, r: u8) -> u64 { for i in 0..8u64 { if POOL[i] == r { return vm.jit.words[WORDS_KEPT.to_u64() + i] } }; 0 }
+
+/// The value that is in memory as `tag` and `bits`, if it is of one of the usual types.
+priv fn Vm.jit_unpacked(vm: Vm, tag: u64, bits: u64) -> Value {
+    let t = (tag & 0xFF).to_u32()
+    let l = vm.jit.layout
+    if t == l.num { .Num(std.f64.from_bits(bits)) } else if t == l.obj { .Obj((bits & 0xFFFFFFFF).to_u32()) } else if t == l.text { .Str((bits & 0xFFFFFFFF).to_u32()) } else if t == l.boolean { .Bool(bits & 0xFF != 0) } else if t == l.undef { .Undef } else if t == l.null { .Null } else { .Empty }
+}
+
+/// The jump that led to exit or way `id` goes to `to` from now on.
+priv fn Vm.jit_redirect(mut vm: Vm, id: u64, to: u64) needs { Io } {
+    let s = vm.jit.stubs[id]
+    // the only one there is, or the one in its place
+    let at = vm.jit.room + (if s.id != 0 { s.id } else { s.label }).to_u64()
+    let a = Asm.at(at)
+    if s.id != 0 { a.far(to) } else { a.jmp_to(to) }
+    vm.jit_overwrite(at, mut a.code)
 }
 
 priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
@@ -609,6 +743,8 @@ priv fn Jc.after_step(mut c: Jc, op: Op, pops: u64, pushes: u64) {
 /// Notes a way that begins at `label` with the present state, less `pops` values.
 pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
     c.at.sure = false
+    if c.lazy_way != 0 && c.outer.len() == 0 { c.put_off(label, to, false, pops.to_u8(), c.slots.len()); return }
+    c.is_late = false
     c.ways.push(Way { label, pc: c.pc, to, step: false, fills: false, how: WAY_STEP, rare: c.rare, pops, undef: false, at: c.at.duplicate(), outer: copy_levels(c.outer), slots: c.slots.clone(), facts: c.facts.clone(), tries: c.tries.clone() })
 }
 
@@ -616,12 +752,41 @@ pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
 pub fn Jc.other_way(mut c: Jc) -> u32 {
     if c.at.base != 0 { return c.side(JR_SLOW) }
     let label = c.a.label()
+    if c.lazy_way != 0 && c.outer.len() == 0 { c.put_off(label, NONE, true, 0, c.slots.len() - c.extra); return label }
+    c.is_late = false
     c.ways.push(Way { label, pc: c.pc, to: NONE, step: true, fills: false, how: WAY_STEP, rare: true, pops: 0, undef: false, at: c.at.duplicate(), outer: copy_levels(c.outer), slots: c.slots[0..c.slots.len() - c.extra].to_vec(), facts: c.facts.clone(), tries: c.tries.clone() })
     label
 }
 
+/// Notes a way for later. `n` is the number of slots.
+priv fn Jc.put_off(mut c: Jc, label: u32, to: u32, step: bool, pops: u8, n: u64) {
+    let slots = c.late_slots.len().to_u32()
+    let facts = c.late_facts.len().to_u32()
+    for i in 0..n {
+        let s = c.slots[i]
+        if s.at == AT_HOME && s.ty == TY_ANY && s.from == NONE { continue }
+        c.late_slots.push(LateSlot { slot: i.to_u32(), from: s.from, disp: s.disp, ty: s.ty, bits: s.bits, at: s.at, reg: s.reg, dirty: s.dirty, k: s.k })
+    }
+    // (`lists` ends with the piece)
+    for f in c.facts { if f.kind != CA_LIST { c.late_facts.push(f) } }
+    c.is_late = true
+    c.later.push(Later {
+        label, owner: c.owner, pc: c.pc, to, count: n.to_u32(), slots, slots_end: c.late_slots.len().to_u32(), facts, facts_end: c.late_facts.len().to_u32(),
+        step, fills: false, how: WAY_STEP, rare: step || c.rare, pops, undef: false, tries: c.tries.clone(),
+    })
+}
+
 /// The interpreter's answer in the last such case is to be entered in the table of properties.
-pub fn Jc.fills(mut c: Jc) { if c.at.base != 0 { return }; let k = c.ways.len() - 1; c.ways[k].fills = true }
+pub fn Jc.fills(mut c: Jc) {
+    if c.at.base != 0 { return }
+    if c.is_late { let k = c.later.len() - 1; c.later[k].fills = true } else { let k = c.ways.len() - 1; c.ways[k].fills = true }
+}
+
+/// How the last way noted does its instruction (WAY_*).
+pub fn Jc.way_does(mut c: Jc, how: u8) { if c.is_late { let k = c.later.len() - 1; c.later[k].how = how } else { let k = c.ways.len() - 1; c.ways[k].how = how } }
+
+/// The last way noted begins with undefined on top.
+pub fn Jc.way_puts(mut c: Jc) { if c.is_late { let k = c.later.len() - 1; c.later[k].undef = true } else { let k = c.ways.len() - 1; c.ways[k].undef = true } }
 
 /// Counts the users of each register again.
 priv fn Jc.recount(mut c: Jc) {
