@@ -48,7 +48,8 @@ const TESTS = {
 for (const f of fs.readdirSync(path.join(FROM, 'programs'))) TESTS[path.parse(f).name] = { args: [`programs/${f}`] };
 
 /** What differs between any two runs: times, places in the library, temporary directories. */
-const normal = (text, temp) => text.replaceAll(temp, 'TEMP').replaceAll(path.basename(temp), 'TEMP').replace(/\d+(\.\d+)? ?m?s\b/g, 'TIME').replace(/\d\d:\d\d:\d\d/g, 'TIME').replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\d+%/g, 'PERCENT').replace(/^.*Duration.*$/gm, '');
+// (Jest leaves out the time of a test that took less than a millisecond)
+const normal = (text, temp) => text.replaceAll(temp, 'TEMP').replaceAll(path.basename(temp), 'TEMP').replace(/\d+(\.\d+)? ?m?s\b/g, 'TIME').replace(/ \(TIME\)$/gm, '').replace(/\d\d:\d\d:\d\d/g, 'TIME').replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\d+%/g, 'PERCENT').replace(/^.*Duration.*$/gm, '');
 async function run(exe, test) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-'));
   for (const [name, text] of Object.entries(test.inTemp ?? {})) fs.writeFileSync(path.join(temp, name), text);

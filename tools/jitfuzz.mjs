@@ -534,13 +534,13 @@ function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, 
 function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
 const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
 async function byHands(g, how, waits) { const all = []; for (const [m, v] of how) { const p = g[m](v); all.push(p); if (waits) try { say(await p); } catch (e) { say(e); } } for (const r of await Promise.allSettled(all)) say(r.status + String(r.value?.done)); }
-process.on('exit', () => { for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited ' + told + ' ' + sum); });
+process.on('exit', () => { tidy(); for (let i = 0; i < heard.length; i += 20) console.log(heard.slice(i, i + 20).join(' ')); console.log('waited ' + told + ' ' + sum); });
 async function waiting() {
   for (let i = 0; i < 30; i++) { spent = 0; try { say(await w6(i % 7)); } catch (e) { say(e); } }
   for (let i = 0; i < 6; i++) { spent = 0; for (const r of await Promise.allSettled([w6(i), w6("x"), w6(1), byHands(w7(i), WAYS[i % 5], i & 1), w6(null)])) say(r.value ?? r.reason); }
   for (let i = 0; i < 20; i++) { spent = 0; byHand(w8(i), WAYS[i % 5]); try { for await (const v of w7(i % 4)) { say(v); if (told % 7 === 0) break; } } catch (e) { say(e); } try { for (const v of w8(i % 4)) { spend(); say(v); if (told % 11 === 0) break; } } catch (e) { say(e); } }
 }
-waiting().then(say, say);
+tidy(); waiting().then(say, say);
 `;
 
 /** Functions that do nothing but change objects: properties come, go and change what they are, on objects of all kinds, and all are told in the end. */
@@ -785,10 +785,12 @@ const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
 const notes = []; let jobs = 0, works = 0;
+// (elements left on these prototypes get in the way of Node's own library as soon as something is written or waits)
+function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
 const gate = new Promise((f) => setImmediate(f, "gate"));
-process.on('exit', () => { for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
+process.on('exit', () => { tidy(); for (let i = 0; i < notes.length; i += 20) console.log(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
 function drop(ta) { try { structuredClone(ta.buffer, { transfer: [ta.buffer] }); } catch {} }
