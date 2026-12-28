@@ -13,7 +13,7 @@ const files = fs.readdirSync(lib, { recursive: true }).filter((f) => f.endsWith(
 const quote = (s) => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, '$$$$')
   .replace(/\n/g, '\\n').replace(/\r/g, '\\r').replace(/\t/g, '\\t') + '"';
 const names = files.map((f) => f.slice(0, -3).split(path.sep).join('/'));
-const PARTS = 8; // the compiler does not take one file of this size, and rebuilds only the parts that changed
+const PARTS = 8; // the compiler rebuilds only the parts that changed
 const partOf = (name) => { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % PARTS; };
 
 const parses = (text) => { try { new vm.Script(text); return true; } catch { return false; } };
