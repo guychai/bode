@@ -101,18 +101,43 @@ pub fn Vm.keep_atom(mut vm: Vm, id: u32) {
 /// Allocates a (non-atom) string value.
 pub fn Vm.new_str(mut vm: Vm, move units: Vec<u16>) -> Value {
     if units.len() == 0 { return .Str(A_EMPTY) }
-    if units.len() == 1 && units[0] < 128 { return vm.new_char(units[0]) }
+    if units.len() == 1 && units[0].to_u64() < CHARS { return vm.new_char(units[0]) }
     // long strings count for more, so that building them triggers collection by size
     vm.allocs += units.len() / 128
     let len = units.len().to_u32()
     vm.add_str(JsStr { own: units, len, at: OWN, mark: false, atom: false, free: false })
 }
 
-/// The string of one code unit. Those of ASCII are atoms and exist once.
+/// So many characters, the first ones, have one string each, an atom that is always there. Machine code finds them at WORDS_CHARS.
+pub const CHARS: u64 = 256
+
+/// The string of one code unit.
 pub fn Vm.new_char(mut vm: Vm, c: u16) -> Value {
-    if c >= 128 { return vm.add_str(JsStr { own: [c], len: 1, at: OWN, mark: false, atom: false, free: false }) }
-    if vm.ascii.len() == 0 { for i in 0..128u16 { let id = vm.intern_kept([i]); vm.ascii.push(id) } }
+    if c.to_u64() >= CHARS { return vm.add_str(JsStr { own: [c], len: 1, at: OWN, mark: false, atom: false, free: false }) }
+    if vm.ascii.len() == 0 { vm.make_chars() }
     .Str(vm.ascii[c.to_u64()])
+}
+@inline(never)
+priv fn Vm.make_chars(mut vm: Vm) { for i in 0..CHARS { let id = vm.intern_kept([i.to_u16()]); vm.ascii.push(id) } }
+
+/// The characters of a string, as going through it gives them: a pair of surrogates is one.
+pub fn Vm.characters(mut vm: Vm, s: u32) -> Vec<Value> needs { Units } {
+    let r: Vec<Value> = []
+    let n = vm.str_len(s)
+    r.reserve(n)
+    if vm.ascii.len() == 0 { vm.make_chars() }
+    let i: u64 = 0
+    while i < n {
+        // (the view is taken anew as soon as there is a new string)
+        let u = vm.chars(s)
+        while i < n && u[i].to_u64() < CHARS { r.push(.Str(vm.ascii[u[i].to_u64()])); i += 1 }
+        if i >= n { break }
+        if is_lead(u[i]) && i + 1 < n && is_trail(u[i + 1]) {
+            r.push(vm.new_str([u[i], u[i + 1]]))
+            i += 2
+        } else { r.push(vm.new_char(u[i])); i += 1 }
+    }
+    r
 }
 
 priv fn Vm.add_str(mut vm: Vm, move s: JsStr) -> Value {
@@ -136,7 +161,7 @@ pub fn Vm.str_to_utf8(vm: Vm, s: u32) -> str needs { Units } { utf8_of(vm.chars(
 
 pub fn Vm.str_eq(vm: Vm, a: u32, b: u32) -> bool needs { Units } {
     if a == b { return true }
-    if vm.str_len(a) != vm.str_len(b) { return false }
+    if vm.str_len(a) != vm.str_len(b) || vm.order_of_starts(a, b) != 0 { return false }
     let x = vm.chars(a)
     let y = vm.chars(b)
     for i in 0..x.len() { if x[i] != y[i] { return false } }
@@ -186,6 +211,39 @@ priv fn Vm.flat_chars(vm: Vm, i: u64) -> [u16] {
 /// Whether nobody has put the units of string `s` together yet.
 @inline
 pub fn Vm.is_link(vm: Vm, s: u32) -> bool { vm.strs[s.to_u64()].at[0] != NONE && vm.strs[s.to_u64()].at[1] != 0 && vm.strs[s.to_u64()].at[1] & PART_OF == 0 }
+
+/// So many links are gone down at most to find a unit, and one more for each `1 << DOWN_MORE` units: whoever joins and looks in turns shall not have a longer
+/// way each time, but putting a huge string together costs more than any way down.
+pub const DOWN_MOST: u32 = 32
+pub const DOWN_MORE: u32 = 16
+
+/// The string that begins (or with `end`, ends) as `s` does and is in one piece; `s` itself if that is too far down.
+pub fn Vm.outer_piece(vm: Vm, s: u32, end: bool) -> u32 {
+    let at = s
+    let side: u64 = if end { 1 } else { 0 }
+    for _ in 0..DOWN_MOST + (vm.strs[s.to_u64()].len >> DOWN_MORE) {
+        if !vm.is_link(at) { return at }
+        at = vm.strs[at.to_u64()].at[side]
+    }
+    if vm.is_link(at) { s } else { at }
+}
+
+/// How two strings compare if that shows before a link among them has to be put together: -1 or 1, else 0. Always 0 if neither is one.
+@inline
+pub fn Vm.order_of_starts(vm: Vm, a: u32, b: u32) -> i32 needs { Units } {
+    if vm.is_link(a) || vm.is_link(b) { vm.order_of_pieces(a, b) } else { 0 }
+}
+@inline(never)
+priv fn Vm.order_of_pieces(vm: Vm, a: u32, b: u32) -> i32 needs { Units } {
+    let (p, q) = (vm.outer_piece(a, false), vm.outer_piece(b, false))
+    if vm.is_link(p) || vm.is_link(q) { return 0 }
+    let (x, y) = (vm.chars(p), vm.chars(q))
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n { if x[i] != y[i] { return if x[i] < y[i] { -1 } else { 1 } } }
+    // one of them may be over
+    let (la, lb) = (vm.str_len(a), vm.str_len(b))
+    if n < std.num.min(la, lb) || la == lb { 0 } else if la < lb { -1 } else { 1 }
+}
 
 /// Whether string `s` ends where its buffer does.
 @inline

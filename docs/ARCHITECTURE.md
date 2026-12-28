@@ -101,6 +101,9 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Reading changes the string.** `vm.chars` puts a link together (`make_flat`) although `vm` is not `mut`: only what vectors of the heap hold is written there,
   never a field of `Vm` itself, as Blood's compiler may keep those in registers. What was put together is counted in `vm.flat_units`, and `count_flat` adds
   it to `vm.allocs`. As this takes memory and raw addresses, functions that read strings declare `needs { Units }`, or `Io`, which contains it.
+- **What the ends decide leaves a link as it is.** `<`, `===` and their like first compare the first pieces of both strings (`order_of_starts`, `jit_shared_starts`), and
+  `startsWith`, `endsWith`, `at` and `slice` look into the first or last one (`Vm.near`) if that suffices. They go down 32 links, and more only in huge strings: a program that joins and compares in
+  turns would else have a longer way each time. Reading in the middle puts the string together, as who does it goes on there.
 - **Nothing here is recursive.** A chain of a million links is put together, marked and freed in loops: the shorter half of a link goes by a call, the longer one in the
   loop, so there are at most as many calls inside each other as the length has bits.
 - **The collector** follows links and parts after all other marking, in one pass over `vm.str_links` from the newest to the oldest (`mark_links`). That suffices since what
@@ -109,7 +112,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
   no such code yet (`vm.jit.flat == 0`), no links and parts are made.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
+- The first 256 characters have one string each (`Vm.new_char`), which machine code finds in `vm.jit.words`.
+- Who needs all characters at once, as `[...text]`, `Array.from(text)` and `new Set(text)`, gets them as a list from `Vm.plain_values`, which does the same for arrays, sets, maps
+  and their iterators. It gives none if going through the value could run code of the program; then the steps of the iterator are taken.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
+- `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
 
 ## What makes it fast
 
