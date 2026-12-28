@@ -31,9 +31,10 @@ const tags = kept.map((k) => k.f(1).tag);
 
 function run(name, n) { for (let i = 0; i < n; i++) work[name](i); }
 for (const name in work) run(name, 20000);
-const before = process.memoryUsage.rss();
+const mb = () => process.memoryUsage.rss() / 1048576;
+const before = mb();
 for (const name in work) run(name, 60000);
-const grown = (process.memoryUsage.rss() - before) / 1048576;
+const grown = mb() - before;
 assert(grown < 60, `memory grew by ${grown.toFixed()} MB`);
 
 kept.forEach((k, i) => {
@@ -55,4 +56,20 @@ for (let i = 0; i < 3000; i++) {
   for (let k = 0; k < 300; k++) junk = { k, junk: [] };
   assert.strictEqual(ref.deref()?.i, i);
 }
-console.log('ok');
+
+// Nor does it grow in a loop that only goes round by way of jobs.
+const thenable = { then(resolve) { resolve(1); } };
+const rounds = {
+  'await of a thenable': async (n) => { for (let i = 0; i < n; i++) await thenable; },
+  'await of a job': async (n) => { for (let i = 0; i < n; i++) await new Promise((resolve) => queueMicrotask(resolve)); },
+  'then': (n) => new Promise((resolve) => { const next = () => { if (n-- > 0) Promise.resolve(thenable).then(next); else resolve(); }; next(); }),
+};
+(async () => {
+  for (const name in rounds) {
+    const before = mb();
+    await rounds[name](400000);
+    const grown = mb() - before;
+    assert(grown < 60, `memory grew by ${grown.toFixed()} MB with ${name}`);
+  }
+  console.log('ok');
+})();
