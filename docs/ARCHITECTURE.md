@@ -220,8 +220,12 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 
 Marking runs only at safepoints (calls, backward jumps, closure creation) once
 `vm.allocs >= vm.gc_threshold`. Roots: the stack, frames, handlers, `vm.intr`, the global,
-global lexicals, jobs, templates, generator saves and `vm.handles`. **A native that holds a
-fresh object across a call into JS must push it onto `vm.handles`.** `invoke` truncates the
+global lexicals, jobs, templates, generator saves, `vm.handles`, and what a native has in its
+local variables: numbers on the native stack and in the registers that are those of living
+objects, strings or BigInts keep them (`pin_objects`, `pin_stack`). **What is in a `Vec` is not found: a native that holds a list
+of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
+stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
+`tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns.
 
 ### The dead
