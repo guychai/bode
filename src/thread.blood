@@ -19,7 +19,23 @@ const PR_PAGES: u64 = 64
 const PR_IDLE: u64 = 128
 const PR_POOLS: u64 = 136
 const PR_ADDONS: u64 = 144
-priv const PR_SIZE: u64 = 160
+/// The template (template.blood): its address, TP_*, the condition that tells of a change, and what it was made for.
+const PR_TEMPLATE: u64 = 152
+const PR_STATE: u64 = 160
+const PR_CHANGED: u64 = 168
+const PR_KEY: u64 = 232
+const PR_KEY_LEN: u64 = 240
+priv const PR_SIZE: u64 = 256
+
+const TP_NONE: u64 = 0
+const TP_BEING_MADE: u64 = 1
+const TP_READY: u64 = 2
+const TP_FAILED: u64 = 3
+
+// How an engine begins: like a program, the same and leaves a template behind, or from that.
+const ROLE_PLAIN: u64 = 0
+const ROLE_MAKER: u64 = 1
+const ROLE_COPY: u64 = 2
 
 // A thread: the condition it waits at, its next engine, the block above, the next thread that waits, whether it ends with its engine.
 priv const TH_COND: u64 = 0
@@ -38,7 +54,10 @@ priv const EN_ARGS: u64 = 32
 priv const EN_ARGS_LEN: u64 = 40
 priv const EN_ENV: u64 = 48
 priv const EN_ENV_LEN: u64 = 56
-priv const EN_SIZE: u64 = 64
+priv const EN_ROLE: u64 = 64
+/// When it was asked for, in nanoseconds.
+priv const EN_BEGAN: u64 = 72
+priv const EN_SIZE: u64 = 80
 
 /// Address space for the stack: what `limit_stack` gives at most, and some more.
 priv const THREAD_STACK: u64 = 0x20400000
@@ -97,7 +116,10 @@ priv fn zero_ended(at: u64, len: u64) -> Vec<Vec<u8>> needs { Native } {
 /// As `run_program` in main.blood.
 @inline(never)
 priv fn run_engine(p: u64, job: u64, top: u64) needs { Io } {
-    let vm = Vm.new()
+    let from = if peek64(job + EN_ROLE) == ROLE_COPY { template_when_ready(p) } else { 0 }
+    let begun = std.perf.now_ns()
+    let vm = if from != 0 { vm_of_template(from) } else { Vm.new() }
+    let made = std.perf.now_ns()
     vm.node.thread = true
     vm.node.own.process = p
     vm.node.own.job = job
@@ -115,9 +137,19 @@ priv fn run_engine(p: u64, job: u64, top: u64) needs { Io } {
     // all of the stack is there
     vm.stack_size = THREAD_STACK - 0x40000
     vm.limit_stack(V8_STACK_KB)
-    vm.init_realm()
-    let _ = try vm.install_js_builtins()
-    let code = vm.run_node()
+    let code: u8 = 0
+    if from != 0 {
+        if (std.sys.Env.var("BODE_TEMPLATE") ?? "") == "log" {
+            let began = peek64(job + EN_BEGAN)
+            write_stderr("thread: begins after ${(begun - began) / 1000} us, engine took ${(made - begun) / 1000}, the rest ${(std.perf.now_ns() - made) / 1000}\n")
+        }
+        code = vm.run_restored()
+    } else {
+        vm.init_realm()
+        let _ = try vm.install_js_builtins()
+        code = vm.run_node()
+    }
+    if peek64(job + EN_ROLE) == ROLE_MAKER && peek64(p + PR_STATE) == TP_BEING_MADE { set_template(p, 0) }
     if !vm.node.own.over { poke64(job + EN_CODE, code.to_u64()) }
     let event = peek64(job + EN_EVENT).to_i32()
     vm.release()
@@ -126,6 +158,41 @@ priv fn run_engine(p: u64, job: u64, top: u64) needs { Io } {
     poke64(one, 1)
     let _ = Native.write_word(event, one, 8)
     Native.free(one)
+}
+
+/// The template as soon as it is there, or 0 if nothing came of it.
+priv fn template_when_ready(p: u64) -> u64 needs { Io } {
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    while peek64(p + PR_STATE) == TP_BEING_MADE { let _ = Native.cond_wait(p + PR_CHANGED, p + PR_MUTEX) }
+    let at = if peek64(p + PR_STATE) == TP_READY { peek64(p + PR_TEMPLATE) } else { 0 }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    at
+}
+
+priv fn set_template(p: u64, at: u64) needs { Io } {
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    poke64(p + PR_TEMPLATE, at)
+    poke64(p + PR_STATE, if at == 0 { TP_FAILED } else { TP_READY })
+    let _ = Native.cond_broadcast(p + PR_CHANGED)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+}
+
+/// How a thread for `key`, its options and what else counts at a start, is to begin. The first one with a key makes the template.
+priv fn role_for(p: u64, key: Vec<u8>) -> u64 needs { Io } {
+    if key.len() == 0 { return ROLE_PLAIN }
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    let state = peek64(p + PR_STATE)
+    let role = ROLE_PLAIN
+    if state == TP_NONE {
+        put_texts([key.clone()], p + PR_KEY)
+        poke64(p + PR_STATE, TP_BEING_MADE)
+        role = ROLE_MAKER
+    } else if state != TP_FAILED {
+        let known = bytes_at(peek64(p + PR_KEY), peek64(p + PR_KEY_LEN) - 1)
+        if known == key { role = ROLE_COPY }
+    }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    role
 }
 
 /// Gives back what is not freed with the `Vm`: threads, descriptors, mappings, memory known by address only.
@@ -284,6 +351,7 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         let p = Native.calloc(1, PR_SIZE)
         let _ = Native.mutex_init(p + PR_MUTEX, 0)
         let _ = Native.mutex_init(p + PR_PAGES, 0)
+        let _ = Native.cond_init(p + PR_CHANGED, 0)
         vm.node.own.process = p
     }
     vm.node.own.process
@@ -304,13 +372,15 @@ priv fn free_engine(job: u64) needs { Native, std.Unsafe } {
     Native.free(job)
 }
 
-priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64) -> Value needs { Io } {
+priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i64, key: Vec<u8>) -> Value needs { Io } {
     let p = vm.process_block()
     // EFD_CLOEXEC | EFD_NONBLOCK
     let event = Native.eventfd(0, 0x80800)
     if event < 0 { return .Num(-24.0) }
     let job = Native.calloc(1, EN_SIZE)
     poke64(job + EN_CONTROL, fd.to_u64())
+    poke64(job + EN_BEGAN, std.perf.now_ns())
+    poke64(job + EN_ROLE, role_for(p, key))
     poke64(job + EN_EVENT, event.to_u64())
     put_texts(args, job + EN_ARGS)
     put_texts(env, job + EN_ENV)
@@ -350,7 +420,8 @@ pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
         162 => {
             let args = vm.bytes_list(vm.arg(base, argc, 0))
             let env = vm.bytes_list(vm.arg(base, argc, 1))
-            vm.thread_start(args, env, vm.int_arg(base, argc, 2))
+            let key: Vec<u8> = if vm.arg(base, argc, 3) is .Str(s) { std.bytes.of_str(vm.str_to_utf8(s)).clone() } else { [] }
+            vm.thread_start(args, env, vm.int_arg(base, argc, 2), key)
         },
         163 => {
             let job = vm.int_arg(base, argc, 0).to_u64()
@@ -370,6 +441,13 @@ pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
             vm.num_array([r[0], r[1]])
         },
         164 => .Num(if vm.node.own.job == 0 { -1.0 } else { peek64(vm.node.own.job + EN_CONTROL).to_f64() }),
+        // threadRole(), and makeTemplate(start), which tells whether there is one now
+        166 => .Num(if vm.node.own.job == 0 { 0.0 } else { peek64(vm.node.own.job + EN_ROLE).to_f64() }),
+        167 => {
+            let at = vm.make_template(vm.arg(base, argc, 0))
+            set_template(vm.node.own.process, at)
+            .Bool(at != 0)
+        },
         _ => .Bool(vm.node.own.job != 0 || (std.os.env("BODE_THREADS") ?? "") != ""),
     }
 }

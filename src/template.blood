@@ -1,0 +1,363 @@
+/// A prototype: engines made from a template (BODE_THREADS=template, docs/TEMPLATE.md).
+///
+/// The first worker thread starts like any program and loads what every thread needs. Then it leaves a copy of its tables behind, the *template*,
+/// and each later thread begins with that instead of building an engine.
+///
+/// Blood has what makes this cheap: a vector whose capacity is 0 is a constant. Copies of it share its memory, nobody frees it, and who writes to one
+/// gets a copy first. So the tables that only Blood code writes are *frozen* here: moved into one block of memory, which is then write-protected, with
+/// a capacity of 0. A copy of the template shares these for good, or until the first write to that table. A frozen vector may only hold frozen
+/// ones, since the copy made by the first write is a flat one. What machine code writes to (objects and their elements, maps, buffers) is copied for each
+/// engine at once, as Blood copies any value.
+///
+/// Only what a startup snapshot has is taken over (node_snapshot.blood), so the same rules decide what state may be in it.
+namespace bode
+
+/// Address space for the frozen tables. Only what is used takes memory.
+priv const CELLAR_ROOM: u64 = 0x10000000
+
+/// Memory for the frozen tables.
+struct Cellar { base: u64, used: u64 = 0 }
+
+priv fn Cellar.take(mut c: Cellar, n: u64) -> u64 {
+    let at = c.base + c.used
+    c.used += (n + 63) & ~63
+    at
+}
+
+/// A Vec next to words whose address C can be asked for, as `Lens` in napi_sys.blood.
+@repr(C) priv struct LensAny<T: std.Storable> { words: [u64; 2], v: Vec<T> }
+
+@inline(never)
+priv fn LensAny.at<T: std.Storable>(mut l: LensAny<T>) -> u64 needs { Native } { Native.words_at(mut l.words, 0, 0) + 16 }
+
+/// Moves the contents of `v` into the cellar and makes it a constant. What the elements themselves hold has to be frozen before.
+@inline(never)
+priv fn freeze<T: std.Storable>(mut v: Vec<T>, mut c: Cellar) needs { Native, std.Unsafe } {
+    let l: LensAny<T> = LensAny { words: [0, 0], v: std.mem.take(mut v) }
+    let w = l.at()
+    let (at, n, cap) = (peek64(w), peek64(w + 8), peek64(w + 16))
+    // (nothing there, or a constant of the program already)
+    if n > 0 && cap > 0 {
+        let bytes = n * std.mem.size_of<T>()
+        let to = c.take(bytes)
+        copy_bytes(to, at, bytes)
+        // the old block goes, without its elements
+        let old: LensAny<T> = LensAny { words: [0, 0], v: [] }
+        let o = old.at()
+        poke64(o, at)
+        poke64(o + 8, 0)
+        poke64(o + 16, cap)
+        let gone = std.mem.replace(mut old.v, [])
+        gone.truncate(0)
+        poke64(w, to)
+        poke64(w + 8, n)
+        poke64(w + 16, 0)
+    }
+    v = std.mem.replace(mut l.v, [])
+}
+
+@inline(never)
+priv fn copy_bytes(to: u64, from: u64, n: u64) needs { Native, std.Unsafe } { let _ = copy_memory(to, from, n) }
+
+/// What an engine begins with. The names are those of the fields of `Vm`.
+struct Template {
+    objs: Vec<Obj> = []
+    free_objs: Vec<u32> = []
+    strs: Vec<JsStr> = []
+    free_strs: Vec<u32> = []
+    str_bufs: Vec<StrBuf> = []
+    free_str_bufs: Vec<u32> = []
+    str_links: Vec<u32> = []
+    atoms: NameIndex = NameIndex {}
+    syms: Vec<Sym> = []
+    sym_registry: Map<u32, u32> = Map.new()
+    protos: Vec<FuncProto> = []
+    library: Vec<LibraryUnit> = []
+    code: Vec<Op> = []
+    fused: Vec<Fused> = []
+    joined: Map<u32, Op> = Map.new()
+    spare: Spare = Spare {}
+    shapes: Shapes = Shapes {}
+    ics: Vec<Ic> = []
+    epoch: u32 = 0
+    scripts: Vec<Script> = []
+    realm: u32 = 0
+    realms: Vec<Realm> = []
+    global: u32 = 0
+    global_lex_names: Map<u32, u32> = Map.new()
+    global_lex: Vec<Value> = []
+    global_lex_const: Vec<bool> = []
+    intr: Vec<u32> = []
+    templates: Map<u64, u32> = Map.new()
+    template_count: u32 = 0
+    big_vals: Vec<BigVal> = []
+    big_free: Vec<u32> = []
+    zones: Vec<Zone> = []
+    temporal_locale: Value = .Undef
+    rx_tables: RxTables = RxTables {}
+    rx_progs: Vec<RxProg> = []
+    rx_cache: Map<u64, u32> = Map.new()
+    lang: LangTables = LangTables {}
+    bufs: Vec<Vec<u8>> = []
+    bufs_free: Vec<u32> = []
+    maps: MapHeap = MapHeap {}
+    gens: GenHeap = GenHeap {}
+    mods: ModState = ModState.new()
+    ascii: Vec<u32> = []
+    stand: StandIns = StandIns {}
+    layout: JitLayout = JitLayout {}
+    // of `vm.node`
+    values: Vec<Value> = []
+    flags: Vec<bool> = []
+    ids: Vec<u32> = []
+    promise_hooks: Vec<Value> = []
+    floor: Vec<Value> = []
+    wrappers: Map<str, u32> = Map.new()
+    zstreams: u64 = 0
+    crypts: u64 = 0
+    /// What the engine runs.
+    start: Value = .Undef
+}
+
+@repr(C) priv struct LensTemplate { words: [u64; 2], t: Template }
+
+@inline(never)
+priv fn LensTemplate.at(mut l: LensTemplate) -> u64 needs { Native } { Native.words_at(mut l.words, 0, 0) + 16 }
+
+@inline(never)
+priv fn LensTemplate.fill(mut l: LensTemplate, from: u64) needs { Native, std.Unsafe } { let at = l.at(); copy_bytes(at, from, std.mem.size_of<Template>()) }
+
+/// Empties it without giving anything back.
+@inline(never)
+priv fn LensTemplate.forget(mut l: LensTemplate) needs { Native, std.Unsafe } {
+    let at = l.at()
+    for i in 0..std.mem.size_of<Template>() / 8 { poke64(at + i * 8, 0) }
+}
+
+priv fn Template.freeze(mut t: Template, mut c: Cellar) needs { Native, std.Unsafe } {
+    for i in 0..t.strs.len() { freeze(mut t.strs[i].own, mut c) }
+    freeze(mut t.strs, mut c)
+    freeze(mut t.free_strs, mut c)
+    freeze(mut t.free_objs, mut c)
+    freeze(mut t.atoms.slots, mut c)
+    freeze(mut t.syms, mut c)
+    for i in 0..t.protos.len() {
+        freeze(mut t.protos[i].code, mut c)
+        freeze(mut t.protos[i].pos, mut c)
+        freeze(mut t.protos[i].stops, mut c)
+        freeze(mut t.protos[i].scopes, mut c)
+        freeze(mut t.protos[i].scope_vars, mut c)
+    }
+    freeze(mut t.protos, mut c)
+    freeze(mut t.code, mut c)
+    freeze(mut t.fused, mut c)
+    freeze(mut t.ics, mut c)
+    freeze(mut t.shapes.info, mut c)
+    for i in 0..t.shapes.tables.len() {
+        freeze(mut t.shapes.tables[i].keys, mut c)
+        freeze(mut t.shapes.tables[i].flags, mut c)
+        freeze(mut t.shapes.tables[i].index, mut c)
+    }
+    freeze(mut t.shapes.tables, mut c)
+    for i in 0..t.scripts.len() { freeze(mut t.scripts[i].src, mut c); freeze(mut t.scripts[i].lines, mut c) }
+    freeze(mut t.rx_tables.upper_map, mut c)
+    freeze(mut t.rx_tables.upper_from, mut c)
+    freeze(mut t.rx_tables.upper_to, mut c)
+    freeze(mut t.rx_tables.fold_bmp, mut c)
+    freeze(mut t.rx_tables.fold_from, mut c)
+    freeze(mut t.rx_tables.fold_to, mut c)
+    for i in 0..t.library.len() {
+        freeze(mut t.library[i].compiler.ast.nodes, mut c)
+        freeze(mut t.library[i].compiler.ast.lists, mut c)
+        freeze(mut t.library[i].compiler.ast.funcs, mut c)
+        freeze(mut t.library[i].compiler.ast.classes, mut c)
+        freeze(mut t.library[i].compiler.ast.src, mut c)
+        freeze(mut t.library[i].compiler.ast.risks, mut c)
+        freeze(mut t.library[i].compiler.ast.pool.text, mut c)
+        freeze(mut t.library[i].compiler.ast.pool.ends, mut c)
+        freeze(mut t.library[i].compiler.ast.pool.hashes, mut c)
+        freeze(mut t.library[i].compiler.ast.pool.index.slots, mut c)
+        freeze(mut t.library[i].compiler.atoms, mut c)
+    }
+}
+
+/// The heap as it is now, for engines that begin with `start`. Its address, which stays for good, or 0 if there is something in it that cannot be copied.
+fn Vm.make_template(mut vm: Vm, start: Value) -> u64 needs { Io } {
+    if vm.snapshot_obstacle() != "" { return 0 }
+    let began = std.perf.now_ns()
+    vm.node.thrown = []
+    vm.exc = .Undef
+    vm.jit_outdate()
+    vm.tidy.off = true
+    vm.gc()
+    vm.tidy.off = false
+    // elements inside of objects would be shared by the copies
+    vm.all_elems_out()
+    let t = Template {
+        objs: vm.objs.clone(), free_objs: vm.free_objs.clone(), strs: vm.strs.clone(), free_strs: vm.free_strs.clone(), str_bufs: vm.str_bufs.clone(), free_str_bufs: vm.free_str_bufs.clone(), str_links: vm.str_links.clone(),
+        atoms: vm.atoms.clone(), syms: vm.syms.clone(), sym_registry: vm.sym_registry.clone(), protos: vm.protos.clone(), library: vm.library.clone(), code: vm.code.clone(), fused: vm.fused.clone(), joined: vm.joined.clone(), spare: vm.tidy.spare.clone(),
+        shapes: vm.shapes.clone(), ics: vm.ics.clone(), epoch: vm.epoch, scripts: vm.scripts.clone(), realm: vm.realm, realms: vm.realms.clone(), global: vm.global, global_lex_names: vm.global_lex_names.clone(),
+        global_lex: vm.global_lex.clone(), global_lex_const: vm.global_lex_const.clone(), intr: vm.intr.clone(), templates: vm.templates.clone(), template_count: vm.template_count,
+        big_vals: vm.bigints.vals.clone(), big_free: vm.bigints.free.clone(), zones: vm.zones.zones.clone(), temporal_locale: vm.temporal_locale, rx_tables: vm.rx.tables.clone(), rx_progs: vm.rx.progs.clone(), rx_cache: vm.rx.cache.clone(),
+        lang: vm.lang.clone(), bufs: vm.bufs.data.clone(), bufs_free: vm.bufs.free.clone(), maps: vm.maps.clone(), gens: vm.gens.clone(), mods: vm.mods.clone(), ascii: vm.ascii.clone(), stand: vm.stand.clone(), layout: vm.jit.layout,
+        values: [vm.node.resolve, vm.node.load, vm.node.meta, vm.node.dynamic, vm.node.prepare, vm.node.default_prepare, vm.node.stack_get, vm.node.stack_set, vm.node.zone_name, vm.node.shadow],
+        flags: [vm.node.trace_throws, vm.node.natives, vm.node.map_stacks, vm.node.promise_hooked, vm.node.zone_name_always],
+        ids: [vm.node.stack_slot, vm.node.error_name, vm.node.limit_name, vm.node.node_error, vm.node.cell],
+        promise_hooks: vm.node.promise_hooks.clone(), floor: vm.node.floor.clone(), wrappers: vm.node.wrappers.clone(), zstreams: vm.node.zstreams.len(), crypts: vm.node.crypts.len(), start,
+    }
+    let copied = std.perf.now_ns()
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    let c = Cellar { base: Libc.mmap_at(0, CELLAR_ROOM, 3, 0x4022, -1, 0) }
+    let log = (std.sys.Env.var("BODE_TEMPLATE") ?? "") == "log"
+    if log { write_stderr(t.describe()) }
+    t.freeze(mut c)
+    let used = (c.used + 4095) & ~4095
+    let _ = Libc.munmap_at(c.base + used, CELLAR_ROOM - used)
+    // whoever writes to it by mistake is told
+    let _ = Native.mprotect(c.base, used, 1)
+    let size = std.mem.size_of<Template>()
+    let at = Native.malloc(size)
+    let l = LensTemplate { words: [0, 0], t: move t }
+    copy_bytes(at, l.at(), size)
+    l.forget()
+    if log { write_stderr("template: copy ${(copied - began) / 1000} us, freeze ${(std.perf.now_ns() - copied) / 1000} us, ${c.used} bytes frozen\n") }
+    at
+}
+
+/// How large the tables are.
+priv fn Template.describe(t: Template) -> str {
+    let elems: u64 = 0
+    let lists: u64 = 0
+    let bodies: u64 = 0
+    let native: u64 = 0
+    for o in t.objs {
+        if o.elems.len() > 0 { lists += 1; elems += o.elems.len() * 16 }
+        if o.kind is .Closure { .. } { bodies += 1 }
+        if o.kind is .Native { .. } { native += 1 }
+    }
+    let text: u64 = 0
+    for s in t.strs { text += s.own.len() * 2 }
+    let pos: u64 = 0
+    let waiting: u64 = 0
+    for p in t.protos { pos += p.pos.len() * 4 + p.code.len() * 16; if p.code_at == NOT_COMPILED { waiting += 1 } }
+    let keys: u64 = 0
+    for k in t.shapes.tables { keys += k.keys.len() * std.mem.size_of<PropKey>() + k.flags.len() + k.index.len() * 4 }
+    let src: u64 = 0
+    for s in t.scripts { src += s.src.len() }
+    let nodes: u64 = 0
+    let other: u64 = 0
+    let pools: u64 = 0
+    for u in t.library {
+        nodes += u.compiler.ast.nodes.len() * std.mem.size_of<Node>() + u.compiler.ast.lists.len() * 4
+        other += u.compiler.ast.funcs.len() * std.mem.size_of<FuncNode>() + u.compiler.atoms.len() * 4 + u.compiler.ast.src.len()
+        pools += u.compiler.ast.pool.text.len() * 2 + u.compiler.ast.pool.ends.len() * 8 + u.compiler.ast.pool.index.slots.len() * 8
+    }
+    let bytes: u64 = 0
+    for b in t.bufs { bytes += b.len() }
+    let maps: u64 = 0
+    for m in t.maps.data { maps += m.bytes() }
+    let out = ""
+    out.push("objects ${t.objs.len()} x ${std.mem.size_of<Obj>()}, free ${t.free_objs.len()}, closures $bodies, natives $native, with elements $lists: $elems bytes\n")
+    out.push("strings ${t.strs.len()} x ${std.mem.size_of<JsStr>()}, free ${t.free_strs.len()}, text $text; atoms ${t.atoms.slots.len() * 8}\n")
+    out.push("protos ${t.protos.len()} x ${std.mem.size_of<FuncProto>()}, waiting $waiting, positions $pos\n")
+    out.push("code ${t.code.len() * 16}, caches ${t.ics.len() * 16}, fused ${t.fused.len()}, joined ${t.joined.len()}\n")
+    out.push("shapes ${t.shapes.info.len()} x ${std.mem.size_of<ShapeInfo>()}, tables ${t.shapes.tables.len()}: $keys bytes, steps ${t.shapes.steps.len()}\n")
+    out.push("scripts ${t.scripts.len()}, source $src; library units ${t.library.len()} x ${std.mem.size_of<LibraryUnit>()}: nodes $nodes, names $pools, other $other\n")
+    out.push("buffers ${t.bufs.len()}: $bytes; maps ${t.maps.data.len()}: $maps; programs of regular expressions ${t.rx_progs.len()}, case tables ${t.rx_tables.fold_bmp.len() * 4}; modules ${t.mods.recs.len()}\n")
+    out.push("Vm ${std.mem.size_of<Vm>()} bytes\n")
+    out
+}
+
+/// Gives a frozen table memory of its own, with some room, as machine code writes to it without asking.
+@inline(never)
+priv fn thaw<T: std.Storable>(mut v: Vec<T>, room: u64) { v.reserve(room) }
+
+/// An engine in the state of the template at `at`.
+fn vm_of_template(at: u64) -> Vm needs { Io } {
+    let l = LensTemplate { words: [0, 0], t: Template {} }
+    l.fill(at)
+    let vm = Vm.new()
+    vm.take_template(l.t.clone())
+    l.forget()
+    vm
+}
+
+@inline(never)
+priv fn Vm.take_template(mut vm: Vm, move t: Template) needs { Io } {
+    vm.objs = t.objs
+    vm.free_objs = t.free_objs
+    thaw(mut vm.free_objs, 1024)
+    vm.strs = t.strs
+    thaw(mut vm.strs, 1024)
+    vm.free_strs = t.free_strs
+    thaw(mut vm.free_strs, 1024)
+    vm.str_bufs = t.str_bufs
+    vm.free_str_bufs = t.free_str_bufs
+    vm.str_links = t.str_links
+    vm.atoms = t.atoms
+    vm.syms = t.syms
+    vm.sym_registry = t.sym_registry
+    vm.protos = t.protos
+    vm.library = t.library
+    vm.code = t.code
+    vm.fused = t.fused
+    vm.joined = t.joined
+    vm.tidy.spare = t.spare
+    vm.shapes = t.shapes
+    vm.ics = t.ics
+    thaw(mut vm.ics, 256)
+    vm.epoch = t.epoch
+    vm.scripts = t.scripts
+    vm.realm = t.realm
+    vm.realms = t.realms
+    vm.global = t.global
+    vm.global_lex_names = t.global_lex_names
+    vm.global_lex = t.global_lex
+    vm.global_lex_const = t.global_lex_const
+    vm.intr = t.intr
+    vm.templates = t.templates
+    vm.template_count = t.template_count
+    vm.bigints.vals = t.big_vals
+    vm.bigints.free = t.big_free
+    vm.zones.zones = t.zones
+    vm.temporal_locale = t.temporal_locale
+    vm.rx.tables = t.rx_tables
+    vm.rx.progs = t.rx_progs
+    vm.rx.cache = t.rx_cache
+    vm.lang = t.lang
+    vm.bufs.data = t.bufs
+    vm.bufs.free = t.bufs_free
+    vm.maps = t.maps
+    vm.gens = t.gens
+    vm.mods = t.mods
+    vm.ascii = t.ascii
+    vm.stand = t.stand
+    vm.node.on = true
+    vm.node.resolve = t.values[0]
+    vm.node.load = t.values[1]
+    vm.node.meta = t.values[2]
+    vm.node.dynamic = t.values[3]
+    vm.node.prepare = t.values[4]
+    vm.node.default_prepare = t.values[5]
+    vm.node.stack_get = t.values[6]
+    vm.node.stack_set = t.values[7]
+    vm.node.zone_name = t.values[8]
+    vm.node.shadow = t.values[9]
+    vm.node.trace_throws = t.flags[0]
+    vm.node.natives = t.flags[1]
+    vm.node.map_stacks = t.flags[2]
+    vm.node.promise_hooked = t.flags[3]
+    vm.jit.words[WORDS_HOOKED.to_u64()] = if vm.node.promise_hooked { 1 } else { 0 }
+    vm.node.zone_name_always = t.flags[4]
+    vm.node.stack_slot = t.ids[0]
+    vm.node.error_name = t.ids[1]
+    vm.node.limit_name = t.ids[2]
+    vm.node.node_error = t.ids[3]
+    vm.node.cell = t.ids[4]
+    vm.node.promise_hooks = t.promise_hooks
+    vm.node.floor = t.floor
+    vm.node.wrappers = t.wrappers
+    for _ in 0..t.zstreams { vm.node.zstreams.push(ZStream {}) }
+    for i in 0..t.crypts { vm.node.crypts.push(.Free); vm.node.crypts_free.push(i) }
+    vm.node.start = t.start
+}
