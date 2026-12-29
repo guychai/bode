@@ -113,13 +113,15 @@ async function prepare(name) {
     if (code !== 0 && network) code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, limit);
     if (code !== 0) throw new Error(`${command.join(' ')}: ${code}\n${fs.readFileSync(log, 'utf8').slice(-3000)}`);
   };
-  const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', ...a], true);
+  const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', '-c', 'url.https://github.com/.insteadOf=git@github.com:', ...a], true);
   await git('init', '-q');
   await git('fetch', '-q', '--depth', '1', `https://github.com/${s.repo}.git`, s.commit);
   await git('checkout', '-q', 'FETCH_HEAD');
   if (s.submodules) await git('submodule', '-q', 'update', '--init', '--depth', '1', ...s.submodules);
+  // (what they name may be a module that is still to come)
+  const { NODE_OPTIONS, ...early } = s.env ?? {};
   for (const c of s.install ?? [['npm', 'install']]) {
-    await step(c[0] === 'npm' ? [...c, '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--legacy-peer-deps', '--loglevel=error', `--before=${BEFORE}`] : c, true, s.env);
+    await step(c[0] === 'npm' ? [...c, '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--legacy-peer-deps', '--loglevel=error', `--before=${BEFORE}`] : c, true, early);
   }
   for (const c of s.prepare ?? []) await step(c[0] === 'gyp' ? commandOf('gyp', c.slice(1), tree) : c, false, s.env, c[0] === 'gyp' ? 3600 : undefined);
   fs.writeFileSync(stamp, wanted);
