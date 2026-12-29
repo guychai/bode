@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists] [--every] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --kinds 92,150] [--every] [--jit WORDS] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -11,10 +11,13 @@
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
+//
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
-// Each process may have --memory MB (default 800), so that a program which eats memory ends alone. Programs that Node cannot finish either, as they never end or need
+// Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
+// is reserved at the start, which counts, and the machine code of the checks takes up to 350 MB besides what the program needs. Programs that Node cannot finish either, as they never end or need
 // more than that, are left out. Those that bode did not get through although Node did are lost: nobody knows whether they would be right. Both are named by their
 // seeds at the end, and with lost ones the run does not end as passed.
 import { spawn } from 'node:child_process';
@@ -25,15 +28,15 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--every'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--kinds', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
-const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
+const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
 const only = args.includes('--only') ? new Set(option('--only').split(',').map(Number)) : undefined;
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), EVERY = args.includes('--every') ? 'check:2' : 'check';
+const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -150,8 +153,10 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    if (r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
-    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
+    if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
+    if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
+    if (!KINDS && r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
+    const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -294,6 +299,13 @@ class Maker {
         return `${pad}{ const w = ${w}; log(Array.isArray(${r.of(['w', 'o', 's', 'ta', 'x', 'null'])}), w.${r.of(['indexOf', 'includes', 'lastIndexOf'])}(${k}${r.of(['', '', ', 1', ', -1'])}), w.slice(${r.of(['', '', '1', '0, 2', '-1', '1, -1', 'x', '0, 100'])}), ${r.of(['o', 'q', 'inst', 'arr', 's', 'w'])}.hasOwnProperty(${r.of(["'p'", "'q'", 'key', "'length'", '1', 'x'])}), Object.hasOwn(${r.of(['o', 'q', 'inst', 'w'])}, ${r.of(["'p'", 'key', '0'])})); }\n`;
       }
       case 92: { // functions bound to something
+        if (r.chance(0.6)) {
+          // again and again, where what is bound does not stay the same
+          const f = r.of(['who', 'rest', 'inst.add', '(j & 1 ? who : rest)', 'function n1(a, b) { return [this === undefined, a, b, j]; }', '((a) => [a, j])', '({ m(...a) { return a; } }).m', 'Math.max', 'class { static q(a) { return [a, this?.p]; } }.q', 'who.bind(1)']), v = () => r.of(['j', 'x', 'y', 's', 'o', 'null', 'undefined', 'j / 2', '{ j }', '[j]', 'false']);
+          const odd = r.chance(0.5) ? `if (j === ${r.of([5, 17, 33])}) ${r.of(['Object.defineProperty(f, "name", { value: s })', 'Object.defineProperty(f, "name", { value: j })', 'Object.defineProperty(f, "length", { value: 4.5 })', 'Object.defineProperty(f, "length", { get: () => j })', 'delete f.length', 'delete f.name', 'f.more = j', 'Object.freeze(f)', 'Object.setPrototypeOf(f, { bind: f.bind, up: j })', 'f = new Proxy(f, {})', 'f = null'])}; ` : '';
+          const use = r.of(['log(b.name, b.length, b.up)', 'z = [b(j), b.name]', 'b.k1 = j; b.k2 = 1; b.k3 = x; z = [b.k1, b.k2, b.k3, b.length, Object.keys(b)]', 'kept.push(b)', 'z = b(...[j, y])', 'z = [Object.getOwnPropertyNames(b), Object.freeze(b) === b, b.call(5, 6)]', 'z = b.bind(3, 4)(j)', 'if (j % 16 === 9) gc(); kept[j & 3] = b']);
+          return `${pad}{ const kept = []; let z = 0; for (let j = 0; j < ${r.of([20, 40, 60])}; j++) { try { let f = ${f}; ${odd}const b = f.bind(${r.of(['', v(), v(), `${v()}, ${v()}`, `${v()}, ${v()}, ${v()}`, `${v()}, j, ${v()}, ${v()}, ${v()}`, `${v()}, 1, 2, 3, 4, 5`, '...[j, x]'])}); ${use}; } catch (e) { log(e); } } log(z, kept.map((b) => [b.name, b.length, b(1)])); }\n`;
+        }
         return `${pad}{ const b = ${r.of(['who', 'rest', 'helper', 'inst.add', 'twice', 'Math.max'])}.bind(${r.of(['inst', 'null', 'o', '5'])}${r.of(['', ', x', ', x, 2'])}); for (let j = 0; j < 3; j++) log(b(${r.of(['', 'j', 'j, y', 'j, y, s, o'])})); log(b.name, b.length); }\n`;
       }
       case 93: { // methods that give iterators
@@ -501,6 +513,48 @@ class Maker {
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
+  }
+  /** BigInts in a loop: small ones, ones at the border of 64 bits and long ones, now and then with something else in between. */
+  bigints(d, pad) {
+    const r = this.r, names = ['m', 'n', 'k'];
+    const small = () => r.of(['0n', '1n', '2n', '-1n', '3n', '7n', '63n', '64n', '-5n', '1000003n']);
+    const wide = () => r.of(['0xffffffffn', '-0x80000000n', '0x7fffffffffffffffn', '-0x8000000000000000n', '0x8000000000000000n', '0xffffffffffffffffn', '-0xffffffffffffffffn', '0x123456789abcdefn', '(2n ** 100n)']);
+    const odd = () => r.of(['MIXED[j % 11]', 'j', '1.5', '"3"', 'undefined', 'x']);
+    const atom = () => { const w = r.int(20); return w < 10 ? r.of(names) : w < 14 ? small() : w < 17 ? wide() : w < 19 ? r.of(['BigInt(j)', 'BigInt(c | 0)', 'BigInt(-j)', 'BIGS[j % 7]', 'BIGS[j & 1]']) : odd(); };
+    const value = (e = 0) => {
+      if (e > 2 || r.chance(0.25)) return atom();
+      switch (r.int(12)) {
+        case 0: case 1: case 2: return `(${value(e + 1)} ${r.of(['+', '-', '+', '-', '*'])} ${value(e + 1)})`;
+        case 3: case 4: return `(${value(e + 1)} ${r.of(['&', '|', '^'])} ${value(e + 1)})`;
+        case 5: case 6: return `(${value(e + 1)} ${r.of(['<<', '>>'])} ${r.of(['1n', '7n', '31n', '63n', '64n', '65n', '-1n', '-3n', '0n', 'BigInt(j & 63)', '(n & 31n)'])})`;
+        case 7: case 8: return `BigInt.${r.of(['asIntN', 'asUintN'])}(${r.of(['64', '64', '32', '63', '1', '8', '0', '65', 'j & 63'])}, ${value(e + 1)})`;
+        case 9: return `${r.of(['(-(#))', '(~(#))']).replace('#', () => value(e + 1))}`;
+        case 10: return `(${value(e + 1)} ${r.of(['/', '%'])} ${r.of(['3n', '10n', '-7n', '0x100000000n', atom()])})`;
+        default: return `(${ask(e + 1)} ? ${value(e + 1)} : ${value(e + 1)})`;
+      }
+    };
+    const ask = (e = 0) => `(${value(e + 1)} ${r.of(['<', '>', '<=', '>=', '===', '!==', '==', '!='])} ${r.chance(0.2) ? odd() : value(e + 1)})`;
+    // they stay below a size, or each round would take twice as long as the last one
+    const step = () => { const v = r.of(names); return r.of([() => `${v} = BigInt.as${r.of(['Int', 'Uint'])}N(${r.of(['64', '64', '32', '100'])}, ${value()})`, () => `${v}${r.of(['++', '--'])}`, () => `if (${ask()}) ${v} = ${small()}`,
+      () => `{ const t = ${value()}; if (t) c++; log(typeof t === "bigint" ? t & 0xffffffffffffffffn : t); }`, () => `log(${ask()})`, () => `log(!${value()})`, () => `BIGS[j % 7] = BigInt.asIntN(${r.of(['64', '70'])}, ${value()})`, () => `log(Number(BigInt.asIntN(64, ${value()})))`])(); };
+    const all = Array.from({ length: 1 + r.int(4) }, step);
+    return `${pad}{ let m = ${small()}, n = ${wide()}, k = ${small()}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name ?? e); } } log(BigInt.asIntN(200, m)); log(BigInt.asIntN(200, n)); log(k & 0xffffn); }\n`;
+  }
+  /** Numbers of all kinds that DataViews read and write, at offsets within and beyond them; some of the buffers get longer and shorter, or are gone. */
+  dataViews(d, pad) {
+    const r = this.r, kinds = ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64', 'Float16', 'BigInt64', 'BigUint64'], kind = () => kinds[r.chance(0.15) ? 8 + r.int(3) : r.int(8)];
+    const view = () => r.of(['v', 'v', 'v', 'v', 'w', 'DATAS[j % 4]', 'DATAS[j % 8]', 'DATAS[j & 1]']);
+    const at = () => r.of(['j & 7', 'j & 15', 'j & 7', 'at', 'at', 'at++ & 31', 'j * 4 & 31', '0', '1', '3', '8', '12', 'j', '24 - (j & 7)', r.of(['-1', 'j - 3', 'j * 0.5', '2 ** 32', 'NaN', 'undefined', '"4"', 'null', 'x', 'MIXED[j % 11]'])]);
+    const le = () => r.of(['', '', ', true', ', true', ', false', ', le', ', le', ', j & 1', ', j % 3 === 0', ', undefined', ', !le', ', MIXED[j % 11]']);
+    const read = () => `${view()}.get${kind()}(${at()}${le()})`;
+    const some = () => r.of(['j', '-j', 'j * 0x1234567', 'n', 'n | 0', 'n >>> 0', '0xfffffffe', '-2147483649', '65535.9', 'j / 3', '1e300', '-0', 'true', '"7"', 'c', 'MIXED[j % 11]']);
+    // (which of the many NaNs is written differs from run to run in Node too)
+    const write = () => { const k = kind(), x = k.startsWith('Big') ? r.of(['BigInt(j)', '-1n', '0x123456789abcdefn', '3']) : k.startsWith('Float') ? `noNaN(${some()})` : some(); return `${view()}.set${k}(${at()}, ${x}${le()})`; };
+    const step = () => r.of([() => `n = Number(${read()}) || n`, () => `n = (n ^ Number(${read()})) | 0`, () => `log(${read()})`, () => `log(${read()}, ${read()})`, write, write, write, () => `log(${write()})`, () => `at = (at + ${r.of(['1', '2', '4', '7'])}) & 31`, () => `le = ${r.of(['!le', 'j % 5 === 0', '+le', 'false'])}`,
+      () => `log(+(${r.of(['j > 3', 'le', 'n < 0', 'undefined', 'null', '(n >>> 0) < (j >>> 0)'])}))`, () => `n = n + +(n > j) | 0`, () => `log(v.byteLength + v.byteOffset, v.buffer === w.buffer)`, () => `v = DATAS[${r.of(['0', '1', '2', '3', 'j & 3'])}]`,
+      () => `if (j % ${r.of(['5', '9', '40'])} === 4) LONGER.resize(${r.of(['8', '20', '64', '(j * 7) & 63'])})`, () => `if (at + 4 <= v.byteLength) n = v.getInt32(at) + n | 0`, () => `for (let q = 0; q < 16; q += ${r.of(['1', '2', '4'])}) n = (n + ${r.of(['v', 'w'])}.get${r.of(kinds.slice(0, 6))}(q${le()})) | 0`])();
+    const all = Array.from({ length: 2 + r.int(4) }, step);
+    return `${pad}{ let v = DATAS[${r.int(4)}], w = DATAS[${r.int(8)}], n = 1, at = 0, le = ${r.of(['true', 'false'])}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name + ': ' + e.message); } } log(n); log(new Uint8Array(DATAS[0].buffer).join()); LONGER.resize(32); }\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;
@@ -1029,7 +1083,13 @@ require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { co
 const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
+const noNaN = (x) => { x = Number(x); return x === x ? x : 0; };
+// (the last four may be gone or too short)
+const LONGER = new ArrayBuffer(32, { maxByteLength: 64 }), DATAS = [new DataView(new ArrayBuffer(32)), new DataView(new ArrayBuffer(48), 5, 32), new DataView(new SharedArrayBuffer(40), 8), new DataView(new ArrayBuffer(9), 1),
+  new DataView(LONGER), new DataView(LONGER, 4), new DataView(LONGER, 3, 16), new DataView(new ArrayBuffer(32))];
+structuredClone(DATAS[7].buffer, { transfer: [DATAS[7].buffer] });
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
+const BIGS = [0n, 1n, -1n, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 64n, 12345678901234567890123n];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
 function work() { let s = "" + (this && this.k); for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
 const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i), ["a", 2.5, null], { length: 2, 0: 5, 1: 6 }, [1, 2, 3, 4, 5, 6, 7, 8, 9], 7].map((args, i) => ({ run: [work, work, (...a) => a.length, work, work.bind({ k: 9 }), work, work, Math.max, work][i], k: i, args,
@@ -1126,7 +1186,7 @@ function run(command, argv, mode, time = limit, piped = false) {
   return new Promise((done) => {
     // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
     const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
-    const child = spawn('/bin/sh', ['-c', `ulimit -d ${memory * 1024} && exec "$@"`, 'sh', command, ...argv], { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', `ulimit -d ${memory * 1024} && exec "$@"`, 'sh', command, ...argv], { env: { ...process.env, BODE_JIT: JIT && mode !== 'off' ? [mode, JIT].filter(Boolean).join(',') : mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
     let err = '', out = '', late = false, over = false;
     child.stdout?.setEncoding('utf8').on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
@@ -1152,7 +1212,7 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'], n = modes.length;
+  const modes = ['off', `always,${EVERY}`, `always`, `check:0`], n = modes.length;
   const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
   const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];
@@ -1220,7 +1280,8 @@ async function test(seed, dir) {
   return false;
 }
 
-if (args.includes('--show')) { process.stdout.write(program(first, only)); process.exit(0); }
+// (all of it: what a slow reader of a pipe has not taken yet would be lost at the exit)
+if (args.includes('--show')) { await new Promise((written) => process.stdout.write(program(first, only), written)); process.exit(0); }
 const dir = mkdtempSync(join(tmpdir(), 'jitfuzz-'));
 let next = first, bad = 0, broken = 0, cut = 0, done = 0;
 const now = new Set();

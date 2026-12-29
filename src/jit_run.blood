@@ -169,8 +169,6 @@ const WORDS_KEPT: i32 = 100
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
-const SYS_PKEY_MPROTECT: i64 = 329
-const SYS_PKEY_ALLOC: i64 = 330
 
 /// What `enter` and `call_in` add to the number of an exit whose code is still to be written.
 priv const JIT_LAZY: u64 = 0x80000000
@@ -191,6 +189,8 @@ pub struct JitState {
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
+    /// It is to be `on` when the options of the program allow it, which are not known yet.
+    waits: bool = false
     /// The debugger needs the interpreter; whether `on` is to be set again afterwards.
     held: bool = false
     was_on: bool = false
@@ -268,11 +268,13 @@ pub struct JitState {
     inners: Vec<Inner> = []
     outers: Vec<Vec<Level>> = []
     tails: Vec<KeptTail> = []
-    /// Machine code that copies code to its place, where the memory has a key; 0 where it has none. How much of the memory that takes.
+    /// Machine code that copies code to its place, 0 if there is none (`jit_take_twin`). How much of the memory that takes.
     writer: u64 = 0
     floor: u64 = 0
-    /// Do without a key.
-    keyless: bool = false
+    /// The same memory at another address, where it can be written to and not run; 0 if there is none.
+    twin: u64 = 0
+    /// Do without it.
+    twinless: bool = false
     /// How often a watched object changed, for the log.
     changes: u32 = 0
     changed: Vec<u32> = []
@@ -334,6 +336,7 @@ pub struct JitState {
     /// The collector's marking and its lists (jit_mark.blood); 0 if there is no machine code for it.
     mark: u64 = 0
     grey: Vec<u64> = []
+    realms_met: Vec<u64> = []
     odd: Vec<u64> = []
     /// Frees the dead in a row of groups; goes on to the next group with free places; and the numbers of those that Blood has to free.
     sweep: u64 = 0
@@ -341,6 +344,8 @@ pub struct JitState {
     /// Frees dead ArrayBuffers.
     let_go: u64 = 0
     late: Vec<u64> = []
+    /// Names that machine code writes, and no bytecode has: they are alive as long as the code.
+    names: Vec<u32> = []
     /// The memory of the dead for new objects.
     blocks: Vec<u64> = []
     /// How many blocks each of these lists had after the last stop.
@@ -361,6 +366,8 @@ pub struct JitState {
     equal: u64 = 0
     int32: u64 = 0
     alike: u64 = 0
+    /// BigInts (jit_big.blood).
+    big_ops: [u64; 10] = [0; 10]
     /// Strings (jit_text.blood).
     concat: u64 = 0
     /// Puts a link together; 0 if there is no code for it.
@@ -424,8 +431,8 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `keyless` does without keys for
-/// memory, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
+/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `twinless` does
+/// without the second address of the code, as where the system refuses it, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
 /// (jit_check.blood), and after each marking whether nothing was missed; `check:0` only does the last. With
 /// `check:tell` as well, nothing that is found ends the process, and up to 100 places are told;  with `check:tell:FILE` they are added to that file.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
@@ -437,7 +444,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "map" { vm.jit.map = true }
         else if w == "ops" { vm.jit.map = true; vm.jit.ops = true }
         else if w == "small" { vm.jit.small = true; vm.jit.whole = LARGE_PAGE }
-        else if w == "keyless" { vm.jit.keyless = true }
+        else if w == "twinless" { vm.jit.twinless = true }
         else if w == "eager" { vm.jit.eager = true }
         else if w == "time" { vm.jit.timed = true }
         else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
@@ -464,10 +471,16 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     }
 }
 
-/// Leaves everything to the interpreter from here on.
-pub fn Vm.jit_off(mut vm: Vm) {
-    vm.jit_outdate()
+/// Until the library has read the options everything is left to the interpreter: with --jitless there is never memory that can be run.
+pub fn Vm.jit_wait(mut vm: Vm) {
+    vm.jit.waits = vm.jit.on
     vm.jit.on = false
+}
+
+/// The options have been read, and allow machine code or not.
+pub fn Vm.jit_decide(mut vm: Vm, may: bool) {
+    if !may { vm.jit_outdate(); vm.jit.on = false } else if vm.jit.waits { vm.jit.on = true }
+    vm.jit.waits = false
 }
 
 /// Realm `id` is gone, and its number may be given to another one: code for it, which knows its objects, must not be entered again.
@@ -543,7 +556,8 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     if vm.jit.room != at { let _ = Libc.munmap_at(at, vm.jit.room - at) }
     // (the first megabytes are in small pages: most programs have no more)
     let _ = Native.madvise(vm.jit.room + LARGE_PAGE, size - LARGE_PAGE, 14)
-    vm.jit_take_key()
+    if !vm.jit.twinless && address_room(8) == 8 { vm.jit_take_twin() }
+    if vm.jit.room == 0 { vm.jit.on = false; return }
     vm.jit.words[2] = JIT_ROUNDS
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_MATH.to_u64()] = std.ffi.CFn.raw(Libc.math_function())
@@ -557,37 +571,66 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     if l.packed != 0 { vm.room_for_objs(STOP_ROOM + GROUP * 16) }
 }
 
-/// Where the processor and the system have keys for memory, the memory for code gets one: it can then only be written to between two instructions of
-/// `writer`, by this thread. That makes a change of the code cheap, which is what `Jc.lazy` needs.
-priv fn Vm.jit_take_key(mut vm: Vm) needs { Io } {
-    if vm.jit.keyless { return }
-    // (2: no writing)
-    let key = Native.pkey_alloc(SYS_PKEY_ALLOC, 0, 2)
-    if key <= 0 || key > 15 { return }
-    let a = Asm.at(vm.jit.room)
+/// The memory for code gets a second address where it can be written to, somewhere else: there it cannot be run, and here not written to. That makes a change
+/// of the code cheap, which is what `Jc.lazy` needs. Not where the system refuses files in memory that can be run, or has a limit on addresses or on the size of files.
+priv fn Vm.jit_take_twin(mut vm: Vm) needs { Io } {
+    let (room, size) = (vm.jit.room, vm.jit.size)
+    if sys_file_limit() < size { return }
+    let name = c_copy("bode-code")
+    // (close on exec, 2: it takes seals, and 16: it may be run. Before Linux 6.3 there is no 16, and no need to say so)
+    let made = try Libc.memfd_create(name, 0x13)
+    if made is .Err(_) { made = try Libc.memfd_create(name, 3) }
+    Native.free(name)
+    let .Ok(fd) = made else { return }
+    if (try Libc.ftruncate(fd, size.to_i64())) is .Ok(_) { vm.jit_map_twin(fd) }
+    let _ = try Libc.close(fd)
+    if vm.jit.twin == 0 { return }
+    let a = Asm.at(room)
     // writer(to, from, length)
-    a.mov(R8, RDX)
-    a.xor32(RCX, RCX)
-    a.load_rights()
-    a.mov32(R9, RAX)
-    a.and32_i(RAX, ~(2i32 << (key.to_i32() * 2)))
-    a.store_rights()
-    a.mov(RCX, R8)
+    a.imm(RAX, vm.jit.twin.wrapping_sub(room).cast_signed())
+    a.add(RDI, RAX)
+    a.mov(RCX, RDX)
     a.copy_bytes()
-    a.xor32(RCX, RCX)
-    a.xor32(RDX, RDX)
-    a.mov32(RAX, R9)
-    a.store_rights()
+    // (by its other address the processor may not notice that code has changed)
+    a.read_anew()
     a.ret()
-    if !vm.jit_install(mut a.code) { return }
+    if !a.finish() { return }
+    let _ = Native.copy_in(vm.jit.twin, a.code.view_of(), a.code.len())
+    vm.jit.used = (a.code.len() + 15) & ~15
     vm.jit.floor = vm.jit.used
-    if Native.pkey_mprotect(SYS_PKEY_MPROTECT, vm.jit.room, vm.jit.size, 7, key.cast_unsigned()) == 0 { vm.jit.writer = vm.jit.room }
+    vm.jit.writer = room
 }
 
-/// Writes over code at `at`, with a key only.
+/// Maps file `fd` where code is run, and once more to write. The system puts what it is asked for side by side, so that the address of the one would tell that of the
+/// other: this one goes to a place by chance, a multiple of large pages as well.
+priv fn Vm.jit_map_twin(mut vm: Vm, fd: i32) needs { Io } {
+    let (room, size) = (vm.jit.room, vm.jit.size)
+    let twin: u64 = 0
+    for _ in 0..8 {
+        let wish: u64 = 0
+        for b in random_bytes(8) { wish = wish << 8 | b.to_u64() }
+        // (all of the 47 bits that a program has, but for the first 4 GB and the last 64. The stack of the main thread begins somewhere in the last 16 GB and gets its
+        // memory only as it grows down: the system does not count that room as taken, and a mapping in it would end deep recursion with a crash)
+        wish = (0x100000000 + wish % 0x7FEE00000000) & ~(LARGE_PAGE - 1)
+        // (shared, no memory set aside, and only where there is nothing yet. Before Linux 4.17 that is no more than a wish)
+        let at = Libc.mmap_at(wish, size, 3, 0x104011, fd, 0)
+        if at == wish { twin = at; break }
+        if at != 0xFFFFFFFFFFFFFFFF { let _ = Libc.munmap_at(at, size) }
+    }
+    if twin == 0 { return }
+    // from here on nobody can map it to write, nor make this mapping writable (F_ADD_SEALS: SEAL, SHRINK, GROW, FUTURE_WRITE). Not before Linux 5.1
+    let _ = try Libc.fcntl(fd, 1033, 0x17)
+    if Libc.mmap_at(room, size, 5, 0x4011, fd, 0) == room { vm.jit.twin = twin; return }
+    let _ = Libc.munmap_at(twin, size)
+    // (what was here may be gone: as before. If that fails too, these addresses may be anybody's from now on: no machine code then)
+    if Libc.mmap_at(room, size, 0, 0x4032, -1, 0) != room { vm.jit.room = 0; vm.jit.size = 0 }
+}
+
+/// Writes over code at `at`, with a `writer` only.
 pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } {
-    // (the key opens all that has it, and what lies behind may be anybody's)
-    if at < vm.jit.room || at + code.len() > vm.jit.room + vm.jit.size { code_does_not_fit() }
+    // (what lies behind may be anybody's, and before `floor` is `writer` itself)
+    let (room, size) = (vm.jit.room, vm.jit.size)
+    if at < room + vm.jit.floor || code.len() > size || at - room > size - code.len() { code_does_not_fit() }
     let _ = Native.call3(vm.jit.writer, at, Native.place_of(mut code, 0, 0), code.len())
 }
 
@@ -610,7 +653,7 @@ pub fn put_code(from: u64, len: u64, at: u64, code: [u8]) -> bool needs { Io } {
     false
 }
 
-/// Writes code to the end of the used memory. Memory is never writable and executable at the same time, or has a key. False when that is refused.
+/// Writes code to the end of the used memory. Memory is never writable and executable at the same address. False when that is refused.
 pub fn Vm.jit_install(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     if vm.jit.timed {
         let t = thread_ns()
@@ -627,6 +670,7 @@ priv fn Vm.jit_write_code(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     if vm.jit.writer != 0 {
         vm.jit_overwrite(at, mut code)
         vm.jit.used += (code.len() + 15) & ~15
+        if vm.jit.twin != 0 { vm.jit_large_page(at, code.len()) }
         return true
     }
     // (large pages as a whole, or they would be taken apart)
@@ -638,6 +682,14 @@ priv fn Vm.jit_write_code(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     if !put_code(from, len, at, code.view_of()) { vm.jit.on = false; return false }
     vm.jit.used += (code.len() + 15) & ~15
     true
+}
+
+/// Files in memory get no large pages by themselves on most systems. The first code in the next 2 MB has just been written: the system makes one page of them
+/// (MADV_COLLAPSE, since Linux 6.1; 0.3 ms), which is cheap only as long as nothing else is there. The first 2 MB stay as they are: most programs have no more.
+@inline
+priv fn Vm.jit_large_page(vm: Vm, at: u64, n: u64) needs { Io } {
+    let page = (at + n - 1) & ~(LARGE_PAGE - 1)
+    if page != (at - 1) & ~(LARGE_PAGE - 1) && page != vm.jit.room { let _ = Native.madvise(page, LARGE_PAGE, 25) }
 }
 
 /// These are around the making of a piece: they count what of a turn of the event loop that takes, and note it for BODE_JIT=time.
@@ -698,6 +750,7 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
     vm.jit_outdate()
     vm.jit.outdated = false
     vm.jit.used = vm.jit.floor
+    vm.jit.names = []
     vm.jit_shared_code()
 }
 
@@ -808,6 +861,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_lists(mut a)
     vm.jit_shared_bytes(mut a)
     vm.jit_shared_flat(mut a)
+    vm.jit_shared_big(mut a)
     vm.jit_shared_truth(mut a)
     if vm.jit.flat != 0 { vm.jit_shared_starts(mut a) }
     vm.jit_shared_same(mut a)
@@ -829,7 +883,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.write_err("jit: frames ${Native.words_at(mut vm.jit.words, 0, 0)} ${l.v_frames} ${l.frame_size} ${l.f_proto}\n")
     let j = vm.jit
     for (name, at) in [("in, out", j.call_in), ("call", j.call), ("new", j.construct), ("fetch", j.fetch), ("alloc", j.alloc), ("room", j.more_room), ("extend", j.extend), ("list", j.list), ("truth", j.truth), ("same", j.same), ("flat", j.flat), ("starts", j.starts), ("grow", j.grow), ("get", j.get_any), ("set", j.set_any), ("get key", j.get_key), ("set key", j.set_key),
-        ("let go", j.let_go), ("rx test", j.rx[0]), ("rx exec", j.rx[1]), ("rx match", j.rx[2]), ("rx search", j.rx[3]), ("rx step", j.rx[9]), ("rx replace", j.rx[4]), ("rx replace text", j.rx[5]), ("rx split", j.rx[6]), ("rx split text", j.rx[7]), ("rx all", j.rx[8]), ("trim", j.trim), ("decode", j.decode), ("encode", j.encode), ("bytes", j.bytes), ("count", j.raws[0]), ("move", j.raws[1]), ("differ", j.raws[2]), ("to digits", j.raws[3]), ("from digits", j.raws[4]), ("fill", j.raws[5]), ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("map delete", j.maps[4]), ("equal", j.equal), ("alike", j.alike), ("new text", j.new_text), ("char", j.char_text), ("lower case", j.cases[0]), ("upper case", j.cases[1]), ("sweep texts", j.sweep_texts), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("generator in", j.step_in), ("generator out", j.step_out), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
+        ("let go", j.let_go), ("rx test", j.rx[0]), ("rx exec", j.rx[1]), ("rx match", j.rx[2]), ("rx search", j.rx[3]), ("rx step", j.rx[9]), ("rx replace", j.rx[4]), ("rx replace text", j.rx[5]), ("rx split", j.rx[6]), ("rx split text", j.rx[7]), ("rx all", j.rx[8]), ("trim", j.trim), ("decode", j.decode), ("encode", j.encode), ("bytes", j.bytes), ("count", j.raws[0]), ("move", j.raws[1]), ("differ", j.raws[2]), ("to digits", j.raws[3]), ("from digits", j.raws[4]), ("fill", j.raws[5]), ("mark", j.mark), ("sweep", j.sweep), ("map get", j.maps[0]), ("map has", j.maps[1]), ("map set", j.maps[2]), ("set add", j.maps[3]), ("map delete", j.maps[4]), ("equal", j.equal), ("alike", j.alike), ("big values", j.big_ops[0]), ("big add", j.big_ops[1]), ("big sub", j.big_ops[2]), ("big mul", j.big_ops[3]), ("big and", j.big_ops[4]), ("big or", j.big_ops[5]), ("big xor", j.big_ops[6]), ("big shl", j.big_ops[7]), ("big sar", j.big_ops[8]), ("big make", j.big_ops[9]), ("new text", j.new_text), ("char", j.char_text), ("lower case", j.cases[0]), ("upper case", j.cases[1]), ("sweep texts", j.sweep_texts), ("concat", j.concat), ("slice", j.slice), ("substring", j.substring), ("generator in", j.step_in), ("generator out", j.step_out), ("digits", j.digits), ("order", j.order)] { vm.write_err("jit: shared $at $name\n") }
 }
 
 /// Saves the registers of the native caller, notes how far the stack and the frames may go, and loads the fixed registers except for r14.
@@ -1468,8 +1522,20 @@ priv fn Vm.jit_shared_truth(mut vm: Vm, mut a: Asm) {
     a.jcc(CC_E, number)
     a.cmp32_i(RAX, l.text.to_i32())
     a.jcc(CC_E, text)
+    let big = a.label()
+    a.cmp32_i(RAX, l.big.to_i32())
+    a.jcc(CC_E, big)
     a.imm(RAX, 2)
     a.ret()
+    a.bind(big)
+    a.load32(RAX, mem(RDX, 8))
+    a.imul_i(RAX, RAX, l.big_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_bigs))
+    a.cmp8_mi(mem(RAX, l.b_small.to_i32()), 0)
+    a.jcc(CC_E, yes)
+    a.cmp64_mi(mem(RAX, l.b_n.to_i32()), 0)
+    a.jcc(CC_E, no)
+    a.jmp(yes)
     a.bind(number)
     a.fload(0, mem(RDX, 8))
     a.fzero(1)
@@ -1536,9 +1602,9 @@ priv fn Vm.jit_may(vm: Vm) -> bool needs { Io } {
 @inline
 pub fn Vm.jit_back(vm: Vm, ret: u64) -> u64 { if vm.heap_full || !vm.jit.on || (vm.deadline > 0.0 && !vm.jit.counted) { 0 } else { ret } }
 
-/// How many backward jumps the interpreter does for each one it tells about.
+/// How many backward jumps the interpreter does for each one it tells about. It asks once, and what runs while the options are read goes on to run the program.
 @inline
-pub fn Vm.jit_pace(vm: Vm) -> u32 { if !vm.jit.on { 0xFFFFFFFF } else if vm.jit.always { 1 } else { JIT_PACE } }
+pub fn Vm.jit_pace(vm: Vm) -> u32 { if !vm.jit.on && !vm.jit.waits { 0xFFFFFFFF } else if vm.jit.always { 1 } else { JIT_PACE } }
 
 /// Under a time limit: whether a backward jump may do without a look at the clock, which counts it. A profile takes its sample here; the
 /// jump of frame `fi` is to `to`.

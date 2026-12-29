@@ -43,12 +43,14 @@ pub struct Heap {
     retired_at: u32 = 0
     /// The groups from here on are done.
     ahead: u64 = 0
-    /// The strings before `text_at` have been swept, those up to `text_end` are still to be; how many units those that live have, and the bytes of
-    /// all when this was last known.
+    /// The strings from `text_at` up to `text_end` are still to be swept; how many units those that live have, and the bytes of all when this was last known.
     text_at: u64 = 0
     text_end: u64 = 0
     text_sum: u64 = 0
     text_bytes: u64 = 0
+    /// A byte for each string, 1 if the last collection found it. They lie beside the strings, so that marking one that lives need not fetch it.
+    /// Those of strings that were swept mean nothing any more.
+    text_marks: Vec<u64> = []
     /// The shared buffers of strings (strings.blood) there were at the last collection, and how many units each had.
     bufs: Vec<(u32, u32)> = []
     /// Counted while marking: values in the lists of live objects, and how many of them are in long lists.
@@ -64,6 +66,27 @@ pub struct Heap {
     log: bool = false
     stops: u64 = 0
     longest: u64 = 0
+}
+
+/// Marks string `s`.
+@inline
+pub fn Vm.mark_text(mut vm: Vm, s: u32) {
+    let i = s.to_u64()
+    if i / 8 >= vm.heap.text_marks.len() { vm.fit_texts() }
+    vm.heap.text_marks[i / 8] |= 1u64 << (i % 8 * 8).to_u32()
+}
+
+/// Whether the last collection found string `s`. Only while it runs, until strings are swept.
+@inline
+pub fn Vm.text_marked(vm: Vm, s: u32) -> bool {
+    let i = s.to_u64()
+    i / 8 < vm.heap.text_marks.len() && vm.heap.text_marks[i / 8] >> (i % 8 * 8).to_u32() & 1 != 0
+}
+
+/// Room for the marks of all strings there are.
+@inline(never)
+pub fn Vm.fit_texts(mut vm: Vm) {
+    while vm.heap.text_marks.len() < vm.strs.len() / 8 + 1 { vm.heap.text_marks.push(0) }
 }
 
 /// Whether the running collection has found object `o`. Machine code has its own way to it (jit_mark.blood).
@@ -234,7 +257,8 @@ pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
     let texts = vm.heap.text_end - vm.heap.text_at
     if texts > 0 {
         let stops = if vm.pages.due > vm.allocs { (vm.pages.due - vm.allocs) / STOP_EVERY } else { 0 }
-        vm.sweep_texts(vm.heap.text_end - (if stops < 2 { 0 } else { texts - texts / stops }))
+        vm.sweep_texts(if stops < 2 { texts } else { texts / stops })
+        vm.find_texts()
     }
     if vm.heap.log { let took = vm.gc_clock() - start; vm.heap.stops += took; vm.heap.longest = std.num.max(vm.heap.longest, took) }
 }
@@ -301,10 +325,12 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
 /// Before marking.
 pub fn Vm.heap_begin(mut vm: Vm) needs { Io } {
     vm.free_late()
-    vm.sweep_texts(vm.heap.text_end)
+    vm.sweep_texts(ALL_TEXTS)
     vm.heap.rounds += 1
     vm.fit_tables()
     for i in 0..vm.heap.marks.len() { vm.heap.marks[i] = 0 }
+    vm.fit_texts()
+    for i in 0..vm.heap.text_marks.len() { vm.heap.text_marks[i] = 0 }
     vm.heap.values = 0
     vm.heap.long = 0
 }
@@ -344,8 +370,12 @@ pub fn Vm.heap_end(mut vm: Vm, all: bool) needs { Io } {
 
 /// `places` objects may be made until the next collection. With only a few there will be no stops: what these do is done now.
 pub fn Vm.heap_paced(mut vm: Vm, places: u64) needs { Io } {
-    if places >= STOP_EVERY * 2 { vm.sweep_texts(vm.heap.text_at + (vm.heap.text_end - vm.heap.text_at) / (places / STOP_EVERY)); return }
-    vm.sweep_texts(vm.heap.text_end)
+    if places >= STOP_EVERY * 2 {
+        vm.sweep_texts((vm.heap.text_end - vm.heap.text_at) / (places / STOP_EVERY))
+        vm.find_texts()
+        return
+    }
+    vm.sweep_texts(ALL_TEXTS)
     vm.jit_trim_blocks(false)
     if vm.heap.ahead == 0 { return }
     let left = places + GROUP
@@ -361,6 +391,7 @@ pub fn Vm.heap_paced(mut vm: Vm, places: u64) needs { Io } {
 /// new string gets a place that is still to be looked at.
 pub fn Vm.sweep_texts_begin(mut vm: Vm) {
     vm.free_strs.clear()
+    vm.fit_texts()
     vm.heap.text_at = 0
     vm.heap.text_end = vm.strs.len()
     vm.heap.text_sum = 0
@@ -372,13 +403,36 @@ pub fn Vm.sweep_texts_begin(mut vm: Vm) {
     }
 }
 
-/// Sweeps the strings up to number `to`, and after the last ones the buffers.
-pub fn Vm.sweep_texts(mut vm: Vm, to: u64) needs { Io } {
+/// So many strings are looked at for free places at once: about 0.1 ms if all of them live.
+const FIND_MOST: u64 = 0x10000
+pub const ALL_TEXTS: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Sweeps at the end of the table until there are numbers for all strings that may be made before the next stop. Where many live there are none for long, and new strings
+/// would make the table longer in every collection. What a program keeps from its beginning on is at the front, and where there were no places left, new strings came to the
+/// end: the dead are found there. If `FIND_MOST` do not have enough the table does grow a little, so that nobody waits for a large one.
+/// No more than that are swept here: what the dead had is in the cache when it is used again soon.
+priv fn Vm.find_texts(mut vm: Vm) needs { Io } {
+    let least = std.num.max(vm.heap.text_end.saturating_sub(FIND_MOST), vm.heap.text_at)
+    while vm.free_strs.len() < STOP_EVERY && vm.heap.text_end > least {
+        let end = vm.heap.text_end
+        vm.heap.text_end = std.num.max(end.saturating_sub(STOP_EVERY), least)
+        vm.sweep_row(vm.heap.text_end, end)
+    }
+}
+
+/// Sweeps the next `n` strings, from the front of the table on.
+pub fn Vm.sweep_texts(mut vm: Vm, n: u64) needs { Io } {
     let from = vm.heap.text_at
+    let to = from + std.num.min(n, vm.heap.text_end - from)
     if from == to { return }
     vm.heap.text_at = to
+    vm.sweep_row(from, to)
+}
+
+/// Sweeps these strings, and after the last ones the buffers.
+priv fn Vm.sweep_row(mut vm: Vm, from: u64, to: u64) needs { Io } {
     if vm.tidy.on || !vm.jit_sweep_texts(from, to) { for i in from..to { vm.sweep_str(i) } }
-    if to < vm.heap.text_end { return }
+    if vm.heap.text_at < vm.heap.text_end { return }
     let units = vm.heap.text_sum
     for (b, had) in vm.heap.bufs {
         let i = b.to_u64()
@@ -421,7 +475,7 @@ pub fn Vm.heap_resume(mut vm: Vm, was: (u64, u64, u64)) needs { Io } {
 /// Before a snapshot of the tables is taken: nothing of the dead is in it.
 pub fn Vm.heap_forget_dead(mut vm: Vm) needs { Io } {
     vm.free_late()
-    vm.sweep_texts(vm.heap.text_end)
+    vm.sweep_texts(ALL_TEXTS)
     for i in 0..vm.objs.len() {
         if !vm.in_use(i) { vm.free_obj(i); continue }
         // machine code leaves the half of an undefined `this` as it was
@@ -442,6 +496,7 @@ pub fn Vm.heap_loaded(mut vm: Vm) needs { Io } {
     for i in 0..vm.objs.len() { if vm.objs[i].watched { vm.objs[i].whole = true; vm.heap.watched.push(i.to_u32()) } }
     for i in 0..vm.objs.len() { if !(vm.objs[i].kind is .Free) { vm.heap.marks[i / GROUP] |= 1u64 << (i % GROUP).to_u32() } }
     vm.heap.ahead = 0
+    vm.heap.text_at = 0
     vm.heap.text_end = 0
 }
 
@@ -452,6 +507,7 @@ pub fn Vm.heap_copied(mut vm: Vm) needs { Io } {
     vm.jit.words[WORDS_OPEN] = 0
     vm.jit.words[WORDS_GROUP] = vm.objs.len().wrapping_sub(GROUP)
     vm.heap.ahead = 0
+    vm.heap.text_at = 0
     vm.heap.text_end = 0
 }
 

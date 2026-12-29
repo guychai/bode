@@ -327,12 +327,14 @@ handles after the native returns. A native that makes much without calling JavaS
 
 ### The dead
 
-A collection only marks, in a table of bits beside the objects (`vm.heap.marks`), and touches nothing that is dead (`heap.blood`).
+A collection only marks, in a table of bits beside the objects (`vm.heap.marks`) and one of bytes beside the strings (`text_marks`), and touches nothing that is dead (`heap.blood`), nor the strings that live.
 
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
 - **The rest is freed in slices** at the stops, every 4,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
-  No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
+  No new string gets a place that is not swept yet. So a stop sweeps on until there are places for all that may be made before the next one (`find_texts`): where many strings live, few places are found,
+  and new ones at the end of the table would make it longer with every collection. It looks for them at the end of the table, and at 65,536 strings at most, about 0.1 ms, after which the table grows a little instead. The even share of each stop is taken from the front, where a program has what it keeps
+  from its beginning on. Taking all from the end freed the dead long before their memory was used again, when it was no longer in the cache. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
@@ -1498,6 +1500,8 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
+| `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
@@ -1517,8 +1521,8 @@ instruction: it writes the values it has in registers to their places (their *ho
 to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
 `late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
-return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
-(see "Memory"); without them everything is made at once, as before.
+return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs its second
+address (see "Memory"); without one everything is made at once, as before.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
@@ -1638,6 +1642,11 @@ a function in JavaScript for it, if the array and the callback leave nothing to 
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
+**Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
+`then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
+of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
+`tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and enters `jit_handle_in` with
 `JIT_CALL`. `calls_only` tells which natives may be called so: not those that make a call of another function. That code is reached by a jump. Reached by a machine `call` that no `ret` belongs to, it
 would spoil the processor's prediction of all returns above it, which costs 20 ns a call. The trip takes some 30 ns, so what programs ask most is done in place: see `jit_native`.
@@ -1665,6 +1674,12 @@ the outermost one (`jit_closed_over`): constants of a factory or a class are con
 What an ES module imports is a variable of another module, found when the modules are linked (`ImportCell`). The scope of that is `watched` too, so machine code reads the
 variable at its place, or has the value as a constant where nothing gives the name another one (`ImportCell.fixed`: `const`, and what `Compiler.is_unassigned` says of functions,
 classes and `let`). A member of a namespace object that is known is the same variable (`jit_get_member`). `tools/modulefuzz.mjs` looks after both.
+
+**A difference on purpose: circles that failed after an `await`.** `a.mjs` is `import './b.mjs'; await 0; throw new Error('of a')`, and `b.mjs` is `import './a.mjs'`. After
+`import('./a.mjs')` was rejected, `import('./b.mjs')` is rejected with the same error in bode and fulfilled in Node 26, whose V8 only looks at `b`, which had come to its end. The standard
+has `Evaluate` go on with `module.[[CycleRoot]]`, that is `a`, and give its error; test262 asks for that in
+`language/expressions/dynamic-import/import-fulfilled-member-of-errored-cycle.js`, which Node does not pass. Without the `await` both reject. `tools/modulefuzz.mjs` makes no modules that fail
+so.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
@@ -1699,6 +1714,8 @@ way begins, on every way into a version, and after each instruction that wrote i
 what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
 suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
 what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
+Memory is less exact with these switches: the smoke test `memory`, which allows 60 MB, grows by 33 MB as it is, by 58 with `always`, where all code is compiled that runs once, and by about 8 more
+with `always,check`, since the checks are code as well. So it can fail there without a leak. `jitfuzz --every` gives each process more memory than the other modes.
 
 | What is believed | What has to be so |
 |---|---|
@@ -1724,10 +1741,41 @@ survive `jit_outdate`; the interpreter goes on then.
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 
-**Memory** for code is one reserved region of 64 MB. Where processor and system have memory keys, the region has one (`jit_take_key`): its pages are mapped as writable and
-executable, but the key forbids every thread to write there, except between two instructions of `writer`. Without keys a page is writable or executable, never both, which costs two
-system calls for each piece of code. When it is full all code is dropped and `vm.jit.turn`
-goes up, which tells everybody with an address in hand.
+**Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
+
+- No address is ever writable and executable. The region can be read and run, and `vm.jit.twin` can be read and written; neither changes. The system would put the two side by side, so the
+  second gets an address by chance (26 bits of it; not in the last 64 GB, into which the stack grows), and the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there,
+  but native addons can read all memory of the process.
+- The file is made with `MFD_CLOEXEC` and, where the system knows it (Linux 6.3), `MFD_EXEC`. Once the writable mapping is there it gets the seals `SHRINK`, `GROW`, `FUTURE_WRITE` and `SEAL`:
+  no other writable mapping of it can be made, and that of the region cannot become one. Then it is closed. A child that starts a program inherits neither the file nor the mappings.
+  Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
+- Linux counts the pages of code twice in the resident memory of the process, and so in `process.memoryUsage().rss`, although they are there once: some MB for large programs. To compare the
+  memory of two versions, or with Node, take `Pss` of `/proc/PID/smaps_rollup`.
+- `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
+- Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
+- `--jitless` and `BODE_JIT=off` make none of this. The option may come from the environment or a file, so there is no machine code until the library has read all of them (`jit_wait`, `jit_decide`).
+
+Where the system refuses that (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
+system calls for each piece of code, and no code is changed later: ways that are rarely taken are all made at once, which takes three times the memory, and nothing waits for values
+(`look_later`), so large programs are slower. `BODE_JIT=twinless` chooses this way on any machine.
+
+*What this does not protect from.* Until December 2026 bode used the memory keys of processors that have them (`pkey_mprotect`), and most machines in the cloud do not. For somebody who has found
+a mistake in bode that lets a program write to any address, the difference is this:
+
+| | Two mappings | Memory keys |
+|---|---|---|
+| Writes only, without reading memory first | has to guess the address: code is not found | writing to code is refused at any address |
+| Writes and reads anywhere | finds the address in `vm.jit` and can write code of their own | has to misuse `writer`, or what is there of code, by false return addresses; or to change code before it is written |
+| Without any such mistake | nothing | nothing |
+
+The address is no secret from a program that can read files: `/proc/self/maps` names both. With `/proc/self/mem` such a program can write to all of its own memory anyway, in Node too, unless
+`--permission` forbids it to read and write those files.
+
+So with keys the last step of such an attack is harder, and not impossible: neither way protects return addresses, function pointers or what the compiler has in hand. We gave that up for one way that is
+the same on all machines, and so is tested everywhere. Whoever runs code they do not trust needs a sandbox around the process, as with Node, and may use `--jitless` too.
+
+When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
+fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
 
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
@@ -1737,10 +1785,17 @@ What an allocation still costs, and what would change that, is in `docs/ALLOCATI
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
 translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 
+**BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
+of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
+`vm.bigints.baked`, as the numbers stand in the code.
+
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
-the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
+the present one; other kinds it hands to `mark_kind`. Without a layout, or in a
+collection that tidies up (`tidy.blood`), all of it is done in Blood, and so it must stay complete there:
 a new kind of object needs nothing here, but a new reference in one of these four does. Objects with more than 65536 properties and elements
 are followed in Blood too (`jit_mark_large`): the lists would need room for all of their elements at once.
+A closure keeps its realm. `vm.jit.realms_met` has a byte for each: with the first closure of a realm it goes to `mark_realm`, and the others only look at that byte.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
@@ -1777,6 +1832,10 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+
+**DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
+for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
+calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
 
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
