@@ -47,6 +47,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
 | `bigint.blood` | BigInt heap (`vm.bigints`, cells of `std.bigint.BigInt`) and BigInt abstract ops |
+| `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
 | `regexp_parse.blood` | RegExp pattern parser (all modes, early errors) and range-set helpers |
@@ -283,6 +284,17 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `create_data_prop_or_throw`, `length_of`, `get_index`/`set_index`, `get_method`, `call`/`construct`,
 `get_iterator`/`iter_step`/`iter_close`, `iter_result`, `get_prototype_from_ctor`,
 `array_species_create`, `to_*` conversions.
+
+### Math
+
+`b_math.blood` has the functions that are no single instruction. Their results are those of V8 to the last bit, so they follow fdlibm operation by operation, and none may be
+put in another order, however equal it looks: that changes the last digit of some results. There is one of each, for the interpreter,
+for callbacks and for machine code, which calls them itself (`jit_math.blood`), and nothing of Math is calculated while compiling. SQL's functions of the same names are those of the C library, as in Node.
+
+`x ** y` and `Math.pow` are both `js_pow`: Node takes these from the C library, and so do we, except for squares and roots, which are one instruction. Constants are put together
+by `exact_pow` while compiling only if they are integers and the result is exact, so that it does not matter which library the machine has.
+
+`node tools/mathfuzz.mjs` compares all of it with Node, also `String`, `toFixed`, `toString(radix)` and the like.
 
 ## GC
 
@@ -1437,6 +1449,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_lists` | Arrays made of parts of others: spread, `slice`, `concat`, `Array.from`, the rest in a pattern |
+| `jit_math` | Calls of the functions of Math that are calculated in steps, and `**` |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
@@ -1451,7 +1464,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 
 - `JX_STEP`: the interpreter does this one instruction (`exec_op`), then machine code goes on. This is how an instruction is supported that
   has no translation, and how everything is done that allocates much, throws or runs other code. Machine code itself never calls
-  Blood; of C it calls `malloc`, `realloc` and `free`.
+  Blood, but for the functions of Math, which only calculate (`jit_math.blood`); of C it calls `malloc`, `realloc` and `free`.
 - `JX_SIDE`: something is not as when this was compiled (`JR_*` says what). The interpreter goes on. When that has happened several times,
   the code from there on is compiled for the state the frame is in, and the exit is linked to it.
 - `JX_PAUSE`: see below.
@@ -1545,6 +1558,13 @@ known by their place in `JitState.builds`, since labels end with the piece (`Bui
 function can be left out of the piece any more, so `Level.sure` is off. A jump that is known to be taken always the same way does not end in a stub that is left at once: `JitState.went` has the
 jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`).
 `BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown.
+
+**Looking later** (`Jc.unknown`). A piece that is made at a call or a loop knows the values that are there, and nothing about those that are still to come, such as what a call gives. An instruction
+that gets one of these ends the path with a way of its own kind (`WAY_LOOK`): when it is taken the values are there, and the code goes on with the same instruction, all registers and all that is
+known. What was seen is kept for each instruction (`JitState.looks`), so that pieces made later need not stop there (`jit_recall`); the collector takes dead examples out. The versions of a loop
+that led to such a place only know the loop up to there and are *partial*: later pieces do not go on in them, but make a version that has all of it. So `const a = f(); for (…) a[i]` has the whole
+loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
+the last that a loop gets, or made when an unusual way needs it, as whoever gets into that one stays there.
 
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
