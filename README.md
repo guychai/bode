@@ -34,6 +34,7 @@ Pre-alpha: do not run anything important on it.
   Loops over numbers, arrays and properties run about as fast as in Node, and so does most WebAssembly (x86-64). Calls, callbacks, `for…of` and
   spread come close to it. Large programs such as TypeScript's checker, jsdom and CSS tools take about 1.3 to 1.5 times Node's CPU time;
   small ones that mostly allocate are still several times slower, and servers take between a third more and a little over twice Node's CPU time for a request.
+  Objects of classes that are made anew each time, as by a factory, take three to five times Node's time.
   Async functions whose `await` need not wait are faster than in Node; a small chunk through a stream takes four to eight times Node's time.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
