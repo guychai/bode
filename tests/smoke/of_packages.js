@@ -66,6 +66,31 @@ const checks = {
     assert.deepStrictEqual(await seen(), []);
     assert.deepStrictEqual(await seen({ env: { NODE_CHANNEL_FD: '3' } }), ['channel', 'connected', 'send', 'disconnect']);
   },
+  'a Map of many large numbers, and -0n'() {
+    const m = new Map(Array.from({ length: 100000 }, (_, i) => [2n ** 62n + BigInt(i), i]));
+    assert.strictEqual(m.get(2n ** 62n + 77n), 77);
+    assert.ok(new Set([0n]).has(-0n) && !new Set([1n]).has(-1n) && !new Set([1n]).has(1));
+  },
+  async 'a library can stand in for the network at the handle of a socket'() {
+    const net = require('node:net'), socket = new net.Socket(), seen = [];
+    socket.once('connectionAttempt', (...args) => {
+      seen.push(args);
+      const handle = socket._handle;
+      handle.connect = (req, address, port) => { seen.push([address, port]); process.nextTick(() => req.oncomplete(0, handle, req, true, true)); return 0; };
+      handle.readStart = () => 0;
+      handle.getpeername = (out) => { Object.assign(out, { address: '192.0.2.1', port: 7, family: 'IPv4' }); return 0; };
+      handle.shutdown = () => 1;
+    });
+    socket.connect(7, '127.0.0.1');
+    await new Promise((done) => { socket.on('connect', done); });
+    seen.push(socket.remoteAddress);
+    const closed = new Promise((done) => { socket.on('close', done); });
+    socket.resume();
+    socket.push(null);
+    socket.end();
+    await closed;
+    assert.deepStrictEqual(seen, [['127.0.0.1', 7, 4], ['127.0.0.1', 7], '192.0.2.1']);
+  },
   async 'toArray and map of a stream read from it at once'() {
     const { Readable } = require('node:stream');
     for (const read of [(r) => r.toArray(), (r) => r.map((x) => x).toArray(), (r) => r.reduce((a, x) => a + x, '').then((x) => [x])]) {
