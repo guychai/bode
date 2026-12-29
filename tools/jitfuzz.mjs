@@ -607,14 +607,16 @@ class ObjectMaker {
   }
   act() {
     const r = this.r, o = this.object(), at = this.at(), key = ObjectMaker.value(at);
+    // (what is put on a prototype, perhaps that of all arrays, can be deleted again by `tidy`: Node's own library trips over a setter for element 0)
+    const removable = (attributes) => o.includes('getPrototypeOf') ? attributes.replace(/(^|, )configurable: \w+/, '') + ', configurable: true' : attributes;
     switch (r.int(28)) {
       case 0: case 1: case 2: case 3: case 4: case 5: return `${o}${at} = ${this.datum()};`;
       case 6: case 7: case 8: return `told.push(text(${o}${at}, 1));`;
       case 9: return `${o}${at} += 1;`;
       case 10: case 11: case 12: return `delete ${o}${at};`;
-      case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${this.attributes()} });`;
-      case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
-      case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
+      case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${removable(this.attributes())} });`;
+      case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${removable(this.accessor())} }); }`;
+      case 17: return `Object.defineProperty(${o}, ${key}, { ${removable(this.attributes() || ', enumerable: true').slice(2)} });`;
       case 18: {
         // (V8 takes a typed array for sealed when it is only not extensible, and an array without elements for frozen, whose length then stays writable)
         const way = r.of(['freeze', 'seal', 'preventExtensions']);
@@ -833,15 +835,14 @@ ${Array.from({ length: 4 + r.int(5) }, part).join('')}}
 
 /** Calculations with more values at a time than there are registers, into arrays of every kind; variables of scripts, and scripts with a time limit; patterns over whatever can be iterated; small constructors that return something. */
 class TightMaker {
-  // (bode's sines, logarithms and so on are not always the same as Node's in the last digit, so these are rounded)
   constructor(seed, k) { this.r = new Random(seed * 1000 + 970 + k); this.k = k; this.n = 0; }
   /** The body of a function of `n` and a typed array `t`, with so many numbers, integers, booleans and texts. */
   kernel() {
     const r = this.r, many = [r.of([3, 6, 12, 18, 24]), r.of([2, 4, 9, 14]), r.of([1, 3, 6]), r.of([1, 2])], [d, i, b, s] = ['d', 'i', 'b', 's'].map((c, x) => () => c + r.int(many[x]));
     const big = () => r.of(['2147483647', '-2147483648', '4294967295', '4294967296', '1e10', '1e15', '3', '-7', '1000']), small = () => r.of(['1', '2', '3', '7', '8', '16', '100', '-3', '0', '1000003']);
     const one = () => r.of([
-      () => `${d()} = ${d()} ${r.of(['+', '-', '*', '/'])} ${d()};`, () => `${d()} = ${d()} * ${d()} + ${d()} * ${d()};`, () => `${d()} = (${d()} - ${d()}) * (${d()} + (${d()} - ${d()} * ${d()}));`, () => `${d()} = Math.${r.of(['round', 'floor', 'ceil', 'trunc', 'sqrt', 'abs', 'fround', 'sign'])}(${d()});`, () => `${d()} = Math.round(Math.${r.of(['sin', 'log', 'cbrt', 'exp', 'atan'])}(${d()} / 1e3) * 1e6);`,
-      () => `${d()} = Math.${r.of(['min', 'max', 'hypot'])}(${d()}, ${d()});`, () => `${d()} = ${i()};`, () => `${d()} += t[j${r.of(['', '', ' + 1', ' & 7'])}];`, () => `t[j] = ${d()};`, () => `t[${r.of(['j', 'j & 7', 'j + 3', i()])}] = ${i()};`, () => `u[j & 15] = ${r.of([d, i])()};`, () => `c8[j & 7] = ${i()} ${r.of(['- 9', '+ 200', '', '* 3'])};`,
+      () => `${d()} = ${d()} ${r.of(['+', '-', '*', '/'])} ${d()};`, () => `${d()} = ${d()} * ${d()} + ${d()} * ${d()};`, () => `${d()} = (${d()} - ${d()}) * (${d()} + (${d()} - ${d()} * ${d()}));`, () => `${d()} = Math.${r.of(['round', 'floor', 'ceil', 'trunc', 'sqrt', 'abs', 'fround', 'sign'])}(${d()});`, () => `${d()} = Math.${r.of(['sin', 'cos', 'tan', 'log', 'log2', 'cbrt', 'exp', 'atan', 'tanh'])}(${d()}${r.of(['', ' / 1e3'])});`,
+      () => `${d()} = Math.${r.of(['min', 'max', 'hypot', 'pow', 'atan2'])}(${d()}, ${d()});`, () => `${d()} = ${d()} ** ${r.of([d(), '2', '0.5', '-1', '1.5'])};`, () => `${d()} = ${i()};`, () => `${d()} += t[j${r.of(['', '', ' + 1', ' & 7'])}];`, () => `t[j] = ${d()};`, () => `t[${r.of(['j', 'j & 7', 'j + 3', i()])}] = ${i()};`, () => `u[j & 15] = ${r.of([d, i])()};`, () => `c8[j & 7] = ${i()} ${r.of(['- 9', '+ 200', '', '* 3'])};`,
       () => `${i()} = (${i()} ${r.of(['+', '-', '*', '&', '|', '^', '<<', '>>', '>>>'])} ${i()}) | 0;`, () => `${i()} = ${d()} | 0;`, () => `${i()} = (${i()} % ${small()}) | 0;`, () => `${i()} = (${i()} % ${i()}) | 0;`, () => `${d()} = ${i()} + ${big()};`, () => `${d()} = ${i()} - ${big()};`, () => `${d()} = ${i()} * ${i()};`, () => `${d()} = -${i()};`,
       () => `${i()} = Math.${r.of(['abs', 'sign', 'clz32', 'round', 'floor'])}(${i()}) | 0;`, () => `${i()} = Math.imul(${i()}, ${i()});`, () => `${i()} = t[j & 3] ${r.of(['| 0', '>> 1', '>>> 3', '& 255'])};`, () => `${i()}++;`, () => `${i()} = ${i()} >> ${r.int(33)};`, () => `${i()} = ${i()} >>> ${r.int(33)} | 0;`,
       () => `${b()} = ${r.of([d, i])()} ${r.of(COMPARE)} ${r.of([d, i])()};`, () => `${b()} = !${r.of([d, i, b, s])()};`, () => `${b()} = Boolean(${r.of([d, i, s, () => `${d()} !== ${d()}`, () => `${d()} === ${d()}`])()});`, () => `${b()} = Number.${r.of(['isInteger', 'isNaN', 'isFinite', 'isSafeInteger'])}(${r.of([d, d, i, s])()});`, () => `${b()} = isNaN(${r.of([d, i, b, s, () => 'undefined', () => 'null'])()});`,

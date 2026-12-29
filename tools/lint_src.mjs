@@ -58,7 +58,7 @@ export function lintSource(dir = src) {
     texts.get(f).split('\n').forEach((line, i) => {
       const code = line.replace(/\/\/.*$/, '');
       for (const { find, say } of RULES) if (find.test(code)) problems.push(`src/${f}:${i + 1}: ${say}`);
-      const [, name, at] = /\bconst WORDS_([A-Z]+): \w+ = (\d+)/.exec(code) ?? [];
+      const [, name, at] = /\bconst WORDS_([A-Z_]+): \w+ = (\d+)/.exec(code) ?? [];
       for (let k = 0; name && k < (WORDS[name] ?? 1); k++) {
         const other = words[+at + k];
         if (other) problems.push(`src/${f}:${i + 1}: word ${+at + k} of vm.jit.words is that of WORDS_${other}, too`);
