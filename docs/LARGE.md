@@ -121,21 +121,47 @@ a chain of objects takes 8 % longer (0.15 ns for each) and adding up a Float64Ar
   a collection: up to three long texts that nobody holds stay alive as before (peak 119 MB against 121).
 - **css and rollup**: reading files is waiting for the disk, not CPU time. The rest is flat: half of rollup is the parser and the bytecode compiler, with nothing in it over 8 %.
 
+## The fourth round: shapes for all that is made again and again
+
+tsc gives its arrays of nodes four names and more (`pos`, `end`, `hasTrailingComma`, `transformFlags`): each became a dictionary of its own. terser makes its classes in a function, freezes and seals objects in
+constructors, and asks `hasOwnProperty`. All of these share shapes now, and are done in machine code. Of 65,000 shapes in tsc-big 14,000 are left, and of 1.7 million ways out of machine code 0.7.
+
+CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` with everything else that this has.
+
+| Program | before | now | Node | MB before | MB now | MB Node |
+|---|---|---|---|---|---|---|
+| terser on lodash | 6.28 | 2.73 | 2.09 | | | |
+| tsc | 1.80 | 1.48 | 1.56 | 297 | 289 | 219 |
+| tsc-big | 4.54 | 4.18 | 3.71 | 505 | 502 | 279 |
+| webpack | 3.62 | 3.47 | 3.00 | 351 | 351 | 239 |
+| babel-big | 1.48 | 1.38 | 1.60 | 283 | 286 | 209 |
+| eslint-big, prettier-big, jsdom, jest, vitest | | as before | | | | |
+
+| Small programs, ns | before | now | Node |
+|---|---|---|---|
+| an array gets four names | 929 | 57 | 48 |
+| one of these is read, written | 136, 196 | 4, 3 | 3, 3 |
+| `new` of a class made anew, of one that extends another, of one that extends two | 130, 231, 309 | 42, 48, 97 | 34, 51, 67 |
+| the same with `new X(...args)` | 183 | 86 | 48 |
+| `hasOwnProperty`: a name that is not there | 130 | 10 | 11 |
+| `new Map()`, `new Set()` | 136, 116 | 50, 54 | 31, 29 |
+| `getOwnPropertyDescriptor` | 239 | 145 | 31 |
+| `bind` | 200 | 162 | 8 |
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
   cannot go to a thread as it is.
 - **css, misc, jsdom**: nothing stands out any more. Of css the parser is 14 %, the bytecode compiler 12 %, making machine code 10 %, regular expressions 10 %, the collector 6 %. Files are
   looked for as often as in Node.
-- **webpack** waits for its minifier, which runs in a worker: a process that loads and warms up everything again (threads, `feat/threads`, are to change that). A third of what the worker does is
-  making machine code.
+- **webpack** waits for its minifier (terser), which runs in a worker and takes 1.4 times the CPU time of Node.
 - **Parsing on a thread** was tried (`feat/ahead`, not merged): it foresaw 975 of the 1,139 files of jsdom, but saved no time on a busy machine and took 8 to 25 % more CPU time.
 - **`module.enableCompileCache`**: tsc and others ask for it. bode only keeps formats of files there. It could keep where functions are and what they use, so that their bodies are
   not parsed until they are called, as is done for the library (`lib_bodies`).
 - **Memory of tsc**: 253 MB against 223. Objects are still the largest part. What else is known: the ways to compile a function again (11 MB in tsc-big) could be packed as the exits are,
   bodies of functions could be let go while the rest of a file is still being parsed, and one byte per character would save 6 MB in tsc-big.
-- **Classes made anew** by a factory, a mixin or code within a function: each has its own prototype, and with it its own shapes, and the machine code for `new` gives up after
-  three of them. The objects of a class made for every 500 of them take 146 ns (Node 49), of one that extends two others 549 (Node 101): `class/anew` in `tools/bench`.
+- **Calls of natives that make objects** take 100 ns and more, where Node has them in machine code or sees that nobody keeps the object: `bind`, `next()` by hand (130 to 200, Node 1 to 12; `for...of` is not
+  concerned), `groupBy`, `Object.create`.
 - **Exchanging** two variables by `[x, y] = [y, x]` makes an array (18 ns, Node 0.3, which sees that nobody keeps it).
 
 ## Parts, before

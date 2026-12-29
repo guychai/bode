@@ -81,7 +81,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   `set_prop_value`, `push_prop`, `remove_prop`. A **`Cell`** is a value in 8 bytes, only for `vals` and `elems`: `Cell.of(v)` and `c.get()`, `cells_of` and `values_of` for lists; everywhere
   else a `Value` takes 16. `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`.
 - Kinds that use `elems` for something else (`keeps_list`: arrays, bound functions, promises, …) have an object of kind `Values` in the third value once they have more than three
-  named properties. It holds that value and all after it as if they were its own (`value_home`), and the object is then always a dictionary, so machine code never meets this.
+  named properties. It holds that value and all after it as if they were its own (`value_home`). Its shape is shared like any other; machine code
+  finds the value through the list (`AT_LISTED`, and `LISTED` in the table of properties).
 - The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
@@ -1552,6 +1553,13 @@ deleted just before (`goes_often`).
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
 
+**Sealed and frozen** objects (`shape_fixed`) take the shape that has all steps from the start with the changed flags, and `Shapes.moves` remembers that too: a constructor may end with
+`Object.seal(this)`, as those of terser do. Private names are properties here, but not for JavaScript: whatever goes over all properties of an object has to leave them as they are
+(eslint writes private fields of frozen objects). Natives that make the same object again and again take its shape at once: `new_known`, `new_bound`.
+
+**Classes made anew** by a factory or a mixin have one code, but each has a prototype, and so shapes, of its own. Once `CLASSES_MANY` of them were met (`jit_made_anew`), the machine code
+for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_any`), and a place that makes objects of any class asks for its code then too (`make_from`).
+
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
 frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
@@ -1744,6 +1752,9 @@ loads modules, say, and what it calls often may never be called again. All funct
 turn makes machine code for half a millisecond (`TURN_BUDGET`), and after that only as long as it has run already. What has to wait goes on in the interpreter and asks again at its
 next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each piece was made and how long that took; `heat:N`, `serve:N`, `budget:N` and `long:N` change these limits
 (heat is four times the calls; the last two are in µs).
+
+**When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
+`AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
 
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
