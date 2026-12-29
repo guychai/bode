@@ -1,15 +1,20 @@
 // Starts and ends workers of many kinds all the time, and looks whether anything is left of them. With threads, and with processes for comparison:
 //
-//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons]
+//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons | starts]
 //
 // With `addons` half of them use the native addons of tests/addons, which `node tools/addontest.mjs` builds, and node:ffi with --experimental-ffi. The
 // addons' accounts of what they made and freed have to come out even.
+//
+// With `starts` it starts programs of its own instead, one after the other, which only make a few workers at the same moment, with one to three different
+// environments, and end: what the first ones make for all is made once in a program, so a long run says nothing about it. Copies of templates are checked.
 //
 // Prints the number of workers, results that were wrong, and memory, address space, mappings, threads and descriptors as it goes. Fails when a
 // result was wrong or a worker did not end.
 import { Worker } from 'node:worker_threads';
 import { fstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { spawn } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 const [seconds = 30, jobs = 4, seed = 1] = process.argv.slice(2, 5).map(Number);
 const names = process.argv[5] === 'addons' ? ['engines', 'objects', ...(process.execArgv.includes('--experimental-ffi') ? ['callbacks'] : [])] : [];
@@ -38,10 +43,10 @@ function state() {
   return `${ended} ended, ${bad} wrong: ${of('VmRSS') >> 10} MB, address space ${of('VmSize') >> 10} MB, ${readFileSync('/proc/self/maps', 'latin1').split('\n').length - 1} mappings, ${of('Threads')} threads, ${readdirSync('/proc/self/fd').length} descriptors`;
 }
 function wrong(...what) { bad++; console.log('WRONG', ...what); }
-function one() {
+function one(environment = 0) {
   const k = Math.floor(random() * kinds.length), [code, sends, exit, stop] = kinds[k], d = Math.floor(random() * 1000), early = !stop && random() < 0.15;
   return new Promise((done) => {
-    const w = new Worker(P + code, { eval: true, workerData: d }), got = [], mine = { k, since: Date.now() };
+    const w = new Worker(P + code, { eval: true, workerData: d, env: { ...process.env, NODE_KEY: `${environment}` } }), got = [], mine = { k, since: Date.now() };
     open.add(mine);
     w.on('message', (m) => got.push(m));
     w.on('error', (e) => { if (k !== 3 || e.message !== 'wanted') wrong(k, e.message); });
@@ -57,7 +62,28 @@ function one() {
   });
 }
 
+if (process.argv[5] === 'starts') {
+  let programs = 0;
+  await Promise.all(Array.from({ length: jobs }, async () => {
+    while (Date.now() < end) {
+      const number = Math.floor(random() * 1e9), args = [...process.execArgv, process.argv[1], '20', '1', `${number}`, 'start'];
+      const child = spawn(process.execPath, args, { env: { ...process.env, BODE_TEMPLATE: 'check' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let text = '';
+      for (const s of [child.stdout, child.stderr]) s.on('data', (b) => { text += b; });
+      const [code, signal] = await new Promise((r) => child.on('close', (...a) => r(a)));
+      programs++;
+      if (code !== 0) wrong('program', number, code, signal, text.slice(-2000));
+    }
+  }));
+  console.log(`${programs} programs, ${bad} wrong`);
+  process.exit(bad > 0 ? 1 : 0);
+}
 setTimeout(() => { for (const o of open) console.log('STUCK', o.k, Date.now() - o.since, 'ms'); console.log(state()); process.reallyExit(2); }, seconds * 1000 + 15000).unref();
+if (process.argv[5] === 'start') {
+  const environments = 1 + Math.floor(random() * 3), spread = random() < 0.7 ? 0 : 30; // (from three with the same one on there are templates)
+  await Promise.all(Array.from({ length: environments * (2 + Math.floor(random() * 3)) }, async (_, i) => { await sleep(random() * spread); await one(i % environments); }));
+  process.exit(bad > 0 ? 1 : 0);
+}
 // files that nobody else may close
 const files = Array.from({ length: 20 }, () => openSync(process.execPath)), inode = fstatSync(files[0]).ino;
 const print = setInterval(() => console.log(state()), Math.max(1000, seconds * 200));
