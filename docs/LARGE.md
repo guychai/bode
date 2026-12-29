@@ -82,6 +82,45 @@ programs that run for long: there the times of one build differ by more from run
 | vitest | 0.57 | 0.48 | 0.46 | 1.04 | 0.47 | 0.36 | 164 | 161 | 115 |
 | rollup | 0.17 | 0.17 | 0.15 | 1.13 | 0.17 | 0.14 | 79 | 80 | 80 |
 
+## The third round: values of 8 bytes in objects
+
+What the heap of tsc-big (597 MB, Node 279) consists of at its end, by `BODE_HEAP=parts`: objects 239 MB (139 of them dead), their properties from the fourth on 86, exits of
+machine code 66 (now packed: 20 bytes instead of 150), syntax trees 30 (now let go), tables of Maps and Sets 14, texts 13 (one byte per character would save 6), bytecode 7. So the layout of
+objects is what is left, and texts and bytecode are not worth a change.
+
+- A value takes 16 bytes on the stack, in frames and in Maps, as before: machine code tests tags there, and registers hold numbers without one. In an object (`vals`, and `elems` for elements
+  and further properties) it is a `Cell` of 8 bytes: a double is itself; everything else has `0xFFF90000 | tag` in its upper half, which no canonical NaN has, and the payload in the
+  lower half.
+- NaN is made canonical wherever a double comes from outside (typed arrays, `DataView`, addons, WebAssembly, copied messages): otherwise a script could make a reference out of a number.
+- An object takes 96 bytes instead of 128: three cells near (24), the kind (32, which needs smaller closures, iterators, promises, buffers and views), the list (24), the header (16).
+
+What it brought, against `main` without it, with packed exits and trees let go on both sides. The machine was busy, so CPU time is the mean of the differences between runs that took turns, with its standard error,
+and beside it what `main` differs from itself by.
+
+| Program | MB before | MB now | MB Node | CPU time | `main` against itself |
+|---|---|---|---|---|---|
+| tsc | 301 | 253 | 223 | -2.1 ± 1.3 % | -5.7 ± 1.6 % |
+| tsc-big | 560 | 462 | 280 | -1.6 ± 2.5 % | -1.8 ± 3.0 % |
+| css | 199 | 180 | 147 | -3.6 ± 2.8 % | -1.1 ± 1.1 % |
+| eslint-big | 404 | 327 | 223 | | |
+| babel-big | 293 | 253 | 208 | | |
+| prettier-big | 173 | 153 | 189 | | |
+| webpack | 389 | 376 | 240 | | |
+| jsdom | 192 | 181 | 157 | | |
+| misc | 145 | 143 | 126 | | |
+
+So it costs no CPU time that can be measured. Small programs that allocate gain most: `push` takes 32 % less, sorting numbers 24 %, `new` of three doubles 10 %. Products of matrices, n-body, FFT and the like take as long as before; following
+a chain of objects takes 8 % longer (0.15 ns for each) and adding up a Float64Array 4 %. `for...of` over `entries()` went from 17.8 to 9.7 ns (Node 7.6).
+
+- **Integers are doubles**: machine code first wrote them in a form of their own, and loaded an element as an integer if the last one was. With whole and other numbers in one list both mispredict a branch
+  each time, and a product of matrices took 3.2 times as long. Programs that only count did not show it, and no suite did.
+- **Trees that are let go** cost css 1.4 ± 0.3 % CPU time for 15 % less memory, since 388 functions of one script are parsed again; in tsc it is 45, and nothing can be measured. Letting go only of trees whose functions
+  were hardly called since the last collection did not change that.
+- **Names in stacks**: which function made a prototype without a `constructor` is remembered (`Vm.owner_of`), instead of looking through all functions for each error: 14.5 us instead of 53.7 with 20,000 functions.
+- **Tried and dropped**: a collector that runs at 100 or 150 % growth (10 to 15 % less memory for 5 to 17 % more CPU time), and overwriting what functions that are over left on the stack before
+  a collection: up to three long texts that nobody holds stay alive as before (peak 119 MB against 121).
+- **css and rollup**: reading files is waiting for the disk, not CPU time. The rest is flat: half of rollup is the parser and the bytecode compiler, with nothing in it over 8 %.
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
@@ -93,11 +132,9 @@ programs that run for long: there the times of one build differ by more from run
 - **Parsing on a thread** was tried (`feat/ahead`, not merged): it foresaw 975 of the 1,139 files of jsdom, but saved no time on a busy machine and took 8 to 25 % more CPU time.
 - **`module.enableCompileCache`**: tsc and others ask for it. bode only keeps formats of files there. It could keep where functions are and what they use, so that their bodies are
   not parsed until they are called, as is done for the library (`lib_bodies`).
-- **Memory of tsc**: what is counted is 250 MB, of which objects are 92 (128 bytes each), their properties from the fourth on 52, syntax trees 17, long texts 12, tables of
-  Maps and Sets 9, machine code with its exits 13. A value takes 16 bytes and in Node 8, so less than that needs another layout of objects
-  (`ALLOCATION.md`).
-- **`for...of` over `entries()`** makes an array in each round (34 ns, Node 4, which sees that nobody keeps it).
-- **Names in stacks**: for an object that reaches no `constructor`, each error looks through all functions for the one that made it (`maker_name`).
+- **Memory of tsc**: 253 MB against 223. Objects are still the largest part. What else is known: the ways to compile a function again (11 MB in tsc-big) could be packed as the exits are,
+  bodies of functions could be let go while the rest of a file is still being parsed, and one byte per character would save 6 MB in tsc-big.
+- **Exchanging** two variables by `[x, y] = [y, x]` makes an array (18 ns, Node 0.3, which sees that nobody keeps it).
 
 ## Parts, before
 

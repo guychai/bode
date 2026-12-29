@@ -1,0 +1,20 @@
+// Every way to copy an array or object of up to ten values, then one of the two is changed: the other one must not see it.
+//   bode tests/smoke/copies_more.js
+'use strict';
+const assert = require('node:assert');
+const V = [1, 2.5, 'a', null, undefined, true, -0, NaN, { z: 1 }, 9n]; const out = [];
+const show = (x) => { const f = (v) => Object.is(v, -0) ? '-0' : typeof v === 'bigint' ? v + 'n' : typeof v === 'object' && v ? 'o' : String(v); return Array.isArray(x) ? x.length + '[' + Array.from({ length: x.length }, (_, i) => i in x ? f(x[i]) : '_').join() + ']' : '{' + Object.keys(x).map((k) => k + ':' + f(x[k])).join() + '}'; };
+const arr = { slice: (a) => a.slice(), sliceN: (a) => a.slice(0, a.length), slice1: (a) => a.slice(1), spread: (a) => [...a], spreadMore: (a) => [...a, 7], concat: (a) => a.concat(), concat2: (a) => [].concat(a), concat3: (a) => a.concat(a), from: (a) => Array.from(a), fromLen: (a) => Array.from({ length: a.length }, (_, i) => a[i]), map: (a) => a.map((x) => x), filter: (a) => a.filter(() => true), rest: (a) => { const [...r] = a; return r; }, rest1: (a) => { const [, ...r] = a; return r; }, args: (a) => (function () { return Array.prototype.slice.call(arguments); })(...a), argsRest: (a) => ((...r) => r)(...a), apply: (a) => ((...r) => r).apply(null, a), of: (a) => Array.of(...a), splice: (a) => a.slice().splice(0), toSorted: (a) => a.toSorted(() => 0), toReversed: (a) => a.toReversed(), toSpliced: (a) => a.toSpliced(0, 0), with: (a) => a.length ? a.with(0, 5) : [], flat: (a) => a.flat(), values: (a) => [...a.values()], entries: (a) => [...a.entries()].map((e) => e[1]), clone: (a) => structuredClone(a), assign: (a) => Object.assign([], a), keys: (a) => Object.values(a), iter: (a) => Iterator.from(a).toArray(), set: (a) => [...new Map(a.map((v, i) => [i, v])).values()], bound: (a) => ((...r) => r).bind(null, ...a)(), reflect: (a) => Reflect.apply((...r) => r, null, a), copyWithin: (a) => a.slice().copyWithin(0, 0), push: (a) => { const b = []; b.push(...a); return b; }, unshift: (a) => { const b = []; b.unshift(...a); return b; } };
+const obj = { spread: (o) => ({ ...o }), assign: (o) => Object.assign({}, o), rest: (o) => { const { ...r } = o; return r; }, rest1: (o) => { const { k0, ...r } = o; return r; }, entries: (o) => Object.fromEntries(Object.entries(o)), clone: (o) => structuredClone(o), spread2: (o) => ({ q: 1, ...o }), spread3: (o) => ({ ...o, k1: 8 }), descr: (o) => Object.defineProperties({}, Object.getOwnPropertyDescriptors(o)) };
+const changeA = [(a) => { a[0] = 77.5; }, (a) => a.push(78, 0.5), (a) => a.pop(), (a) => a.shift(), (a) => a.unshift('u'), (a) => a.reverse(), (a) => a.fill('f'), (a) => { a.length = 1; }, (a) => { a[a.length + 2] = 3; }, (a) => a.sort(), (a) => a.splice(1, 1, 'p', 'q')];
+const changeO = [(o) => { o.k0 = 77.5; }, (o) => { o.new1 = 1; o.new2 = 2; }, (o) => { delete o.k0; }, (o) => { for (const k in o) o[k] = 'f'; }, (o) => { for (let i = 0; i < 9; i++) o['n' + i] = i; }];
+let h = 0; const note = (s) => { for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0; };
+for (let round = 0; round < 14; round++) for (let n = 0; n <= 10; n++) {
+  if (round % 5 === 4 && globalThis.gc) gc();
+  for (const k in arr) for (const [ci, c] of changeA.entries()) for (const side of [0, 1]) {
+    const a = []; for (let i = 0; i < n; i++) a.push(V[(i + ci) % V.length]); const b = arr[k](a), was = show(side ? a : b); c(side ? b : a); const now = show(side ? a : b); if (was !== now) out.push(`array ${k} ${n} change ${ci} side ${side}: ${was} -> ${now}`); note(show(a) + show(b)); }
+  for (const k in obj) for (const [ci, c] of changeO.entries()) for (const side of [0, 1]) {
+    const a = {}; for (let i = 0; i < n; i++) a['k' + i] = V[(i + ci) % V.length]; const b = obj[k](a), was = show(side ? a : b); c(side ? b : a); const now = show(side ? a : b); if (was !== now) out.push(`object ${k} ${n} change ${ci} side ${side}: ${was} -> ${now}`); note(show(a) + show(b)); }
+}
+assert.deepStrictEqual([...new Set(out)], []);
+assert.strictEqual(h, 621913056); // what Node 26 finds
