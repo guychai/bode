@@ -21,11 +21,8 @@ priv const ERROR_TEXTS: [str; 24] = [
     "An arraybuffer was expected", "A detachable arraybuffer was expected", "Main thread would deadlock", "External buffers are not allowed", "Cannot run JavaScript",
 ]
 
-/// Makes the library and loads it, before the first addon.
-pub fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
-    if vm.node.napi.enter != 0 { return true }
-    // there is one block for calls in the process
-    if vm.in_thread() { return false }
+/// Names of the functions by number, and what each checks first.
+priv fn napi_functions() -> (Vec<str>, Vec<u8>) {
     let names: Vec<str> = []
     let modes: Vec<u8> = []
     for (start, list) in NAPI_NAMES {
@@ -40,48 +37,33 @@ pub fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
     while names.len() < 170 { names.push(""); modes.push(MODE_PLAIN) }
     for list in UV_NAMES { for w in list.split(" ") { names.push("uv_$w"); modes.push(MODE_UV) } }
     for list in UV_MISSING { for w in list.split(" ") { names.push("uv_$w"); modes.push(MODE_MISSING) } }
-    let direct = direct_functions()
-    let direct_names: Vec<str> = []
-    for (n, _) in direct { direct_names.push(n.clone()) }
-    let image = napi_library(names, direct_names)
+    (names, modes)
+}
 
-    let lib = load_image("bode-napi", "/proc/self/fd/", image)
-    if lib == 0 { return false }
-    vm.node.napi.enter = Native.dlsym(lib, c"bode_enter")
-    vm.node.napi.resume = Native.dlsym(lib, c"bode_resume")
-    vm.node.napi.block = Native.dlsym(lib, c"bode_state")
-    vm.node.napi.forward = Native.dlsym(lib, c"bode_forward")
-    vm.node.ffi.call = Native.dlsym(lib, c"bode_ffi_call")
-    vm.node.ffi.resume = Native.dlsym(lib, c"bode_ffi_resume")
-    vm.node.ffi.entry = Native.dlsym(lib, c"bode_ffi_callback")
-    let block = vm.node.napi.block
-    for i in 0..direct.len() { poke64(block + (ST_DIRECT + i) * 8, direct[i].1) }
+/// Gets this engine ready to run C, before its first addon.
+pub fn Vm.napi_prepare(mut vm: Vm) -> bool needs { Io } {
+    if vm.node.napi.enter != 0 { return true }
+    let (names, modes) = napi_functions()
+    if !vm.native_library(names) { return false }
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE; then a page nobody may touch at its end
     let room = address_room(ADDON_STACK)
     let stack = Libc.mmap_at(0, room, 3, 0x4022, -1, 0)
     if stack == 0xFFFFFFFFFFFFFFFF { vm.node.napi.enter = 0; return false }
     let _ = Libc.mmap_at(stack, 4096, 0, 0x4032, -1, 0)
+    vm.node.napi.stack = stack
+    vm.node.napi.stack_size = room
     vm.node.napi.stack_end = stack + room - 64
+    let block = Native.calloc(ST_WORDS, 8)
+    vm.node.napi.block = block
     poke64(block + ST_CO_SP * 8, stack + room - 64)
-    poke64(block + ST_THREAD * 8, Native.call0(Native.dlsym(lib, c"bode_thread")))
-    poke64(block + ST_TID * 8, Libc.getpid().to_u64())
+    let _ = Native.call1(vm.node.napi.set, block)
     vm.node.napi.modes = move modes
     vm.node.napi.foreign_ok = foreign_bytes_work()
     vm.napi_init_tables()
-    for sig in vm.node.napi.signals { let _ = Libc.signal(sig, vm.node.napi.forward) }
     vm.node.napi.uv_names = names
+    // a program that C starts would inherit what the thread blocks
+    if vm.in_thread() { let _ = try Libc.sigprocmask(2, SigSet { w: [0; 16] }, 0) }
     true
-}
-
-/// The main thread blocks the signals it listens to and reads them from a descriptor. The threads of addons do not
-/// block them, so there a handler passes them on.
-pub fn Vm.napi_watch_signal(mut vm: Vm, sig: i32, on: bool) needs { Io } {
-    if on { vm.node.napi.signals.push(sig) }
-    else { for i in 0..vm.node.napi.signals.len() { if vm.node.napi.signals[i] == sig { let _ = try vm.node.napi.signals.remove(i); break } } }
-    if vm.node.napi.forward == 0 { return }
-    // others may still listen; SIGPIPE stays ignored
-    for s in vm.node.napi.signals { if s == sig && !on { return } }
-    let _ = Libc.signal(sig, if on { vm.node.napi.forward } else if sig == 13 || sig == 25 { 1 } else { 0 })
 }
 
 // ---------------------------------------------------------------- calls of addons
@@ -93,6 +75,7 @@ pub fn Vm.napi_run(mut vm: Vm, env: u32, target: u64, a: u64, b: u64, c: u64, d:
     let r = vm.napi_talk(env, target, a, b, c, d)
     vm.node.napi.top = handles
     if env != NONE { vm.napi_rethrow(env)? }
+    if vm.terminating { fail Throw {} }
     if vm.node.v8.isolate != 0 { vm.v8_rethrow()? }
     r
 }
@@ -141,6 +124,7 @@ pub fn Vm.napi_into(mut vm: Vm, env: u32, cb: u64, a: u64, b: u64, c: u64) -> Va
     if h < 0x1000000000000 && h % 8 == 0 && i > 0 && i <= vm.node.napi.handles.len() { v = vm.node.napi.handles[i - 1] }
     vm.node.napi.top = handles
     vm.napi_rethrow(env)?
+    if vm.terminating { fail Throw {} }
     if vm.node.v8.isolate != 0 { vm.v8_rethrow()? }
     v
 }
@@ -159,7 +143,7 @@ priv fn Vm.napi_serve(mut vm: Vm, id: u32, frame: u64) -> u64 needs { Io } {
             vm.napi_die("", "Finalizer is calling a function that may affect GC state.\nThe finalizers are run directly from GC and must not affect GC state.\nUse `node_api_post_finalizer` from inside of the finalizer to work around this issue.\nIt schedules the call as a new task in the event loop.")
         }
         if mode == 2 {
-            let no = if vm.node.napi.envs[ei].threw { NS_PENDING_EXCEPTION } else if vm.node.napi.ending { if vm.node.napi.envs[ei].version >= 10 { NS_CANNOT_RUN_JS } else { NS_PENDING_EXCEPTION } } else { 0 }
+            let no = if vm.node.napi.envs[ei].threw { NS_PENDING_EXCEPTION } else if vm.napi_no_calls() { if vm.node.napi.envs[ei].version >= 10 { NS_CANNOT_RUN_JS } else { NS_PENDING_EXCEPTION } } else { 0 }
             if no != 0 { vm.napi_set_status(e, no); return no.to_u64() }
         }
     }
@@ -191,8 +175,7 @@ priv fn Vm.napi_last_error(mut vm: Vm, ei: u64, a: NapiArgs) -> u64 needs { Io }
     let at = vm.node.napi.envs[ei].at
     if a.at(1) == 0 { poke64(at + 16, NS_INVALID_ARG.to_u64() << 32); return NS_INVALID_ARG.to_u64() }
     let status = peek32(at + 20).to_u64()
-    if vm.node.napi.error_texts.len() == 0 { for t in ERROR_TEXTS { vm.node.napi.error_texts.push(if t == "" { 0 } else { c_copy(t) }) } }
-    poke64(at, if status < 24 { vm.node.napi.error_texts[status] } else { 0 })
+    poke64(at, if status > 0 && status < 24 { vm.native_text(ERROR_TEXTS[status]) } else { 0 })
     poke64(a.at(1), at)
     0
 }
@@ -261,55 +244,95 @@ priv fn file_mentions(path: u64, name: str) -> bool needs { Io } {
     found
 }
 
-/// Loads a library, as process.dlopen does. Gives what the addon exports in an array, or the text of an error.
-priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: Value, module: Value) -> Value needs { Io } fails { Throw } {
-    let shown = utf8_of(decode_utf8(file.view_of()))
-    if vm.in_thread() { return vm.str_value("$NO_C_CALLS: '$shown'") }
-    if !vm.napi_prepare() { return vm.str_value("bode could not prepare Node-API for '$shown'") }
+/// What a library that was opened has for us: a module for the C++ API, which may be a function alone, or the init function for Node-API.
+@derive(Copy)
+struct AddonEntry { lib: u64, module: u64, by_name: u64, init: u64, version: u32 }
+
+/// Opens a library, as process.dlopen does, and finds its entry point; or gives the text of an error, undefined for none. The lock of the process is held.
+priv fn Vm.napi_find(mut vm: Vm, path: u64, flags: u64, shown: str) -> std.Result<AddonEntry, Value> needs { Io } fails { Throw } {
+    let np = vm.node.napi.process
     vm.node.napi.registered = []
     vm.node.v8.more.registered = []
+    // what another engine has loaded finds all its symbols, so nothing would tell that this one is not ready for them
+    if vm.node.v8.isolate == 0 && native_has_v8(np) && file_mentions(path, "_ZN2v8") { let _ = vm.v8_prepare() }
+    let (lib, why) = vm.napi_dlopen(path, flags)?
+    if lib == 0 { return .Err(vm.str_value(why)) }
+    let e = AddonEntry { lib, module: vm.node.v8.more.registered.try_pop() ?? 0, by_name: Native.dlsym(lib, c"node_register_module_v147"), init: 0, version: 8 }
+    let old = vm.node.napi.registered.try_pop() ?? 0
+    let holds = false
+    let bad = Value.Undef
+    let empty = false
+    if e.module != 0 || old != 0 {
+        if e.module != 0 { bad = vm.v8_refuses(e.module)? } else { e.init = peek64(old + 16) }
+        if bad is .Undef { native_register(np, lib, e.module, e.init); holds = true }
+        // the older way, for Node-API
+        if bad is .Undef && e.module == 0 { e.by_name = 0; empty = e.init == 0; if empty { bad = .Null } }
+    } else if e.by_name == 0 {
+        e.init = Native.dlsym(lib, c"napi_register_module_v1")
+        if e.init != 0 {
+            let ask = Native.dlsym(lib, c"node_api_module_get_api_version_v1")
+            if ask != 0 { e.version = (vm.napi_run(NONE, ask, 0, 0, 0, 0)? & 0xFFFFFFFF).to_u32() }
+        } else {
+            // it was loaded before: only modules that know about contexts can be used again
+            let m = native_module(np, lib)
+            if m != 0 && (peek64(m + 24) == 0 || v8_knows_contexts(peek64(m + 24))) {
+                e.module = peek64(m + 24)
+                e.init = peek64(m + 32)
+                native_register(np, lib, e.module, e.init)
+                holds = true
+            } else { bad = vm.str_value("Module did not self-register: '$shown'.") }
+        }
+    }
+    if bad is .Undef && e.module != 0 {
+        if v8_version_fits(e.module) { if !v8_has_entry(e.module) { bad = vm.str_value("Module has no declared entry point.") } }
+        else if e.by_name != 0 { e.module = 0 } else { bad = vm.v8_wrong_version(e.module, shown) }
+    }
+    if bad is .Undef { vm.node.napi.loaded.push((lib, holds)); return .Ok(e) }
+    vm.napi_close(lib, holds)
+    // (an error without a code, as in Node)
+    if empty { fail vm.throw_error(I_ERROR_PROTO, "Module has no declared entry point.") }
+    .Err(bad)
+}
+
+/// Closes a library that this engine opened. The lock keeps others from finding it while its destructors run.
+pub fn Vm.napi_close(mut vm: Vm, lib: u64, holds: bool) needs { Io } {
+    let np = vm.node.napi.process
+    native_lock(np)
+    if holds { native_unregister(np, lib) }
+    let _ = try vm.napi_run(NONE, Native.dlsym(0, c"dlclose"), lib, 0, 0, 0)
+    native_unlock(np)
+}
+
+/// process.dlopen: gives what the addon exports in an array, or the text of an error.
+priv fn Vm.napi_open(mut vm: Vm, file: Vec<u8>, flags: u64, url: str, exports: Value, module: Value) -> Value needs { Io } fails { Throw } {
+    let shown = utf8_of(decode_utf8(file.view_of()))
+    if !vm.napi_prepare() { return vm.str_value("bode could not prepare Node-API for '$shown'") }
     let path = Native.malloc(file.len() + 1)
     if file.len() > 0 { let _ = Native.copy_in(path, file, file.len()) }
     poke8(path + file.len(), 0)
-    let opened = try vm.napi_dlopen(path, flags)
+    let np = vm.node.napi.process
+    native_lock(np)
+    let found = try vm.napi_find(path, flags, shown)
+    native_unlock(np)
     Native.free(path)
-    let (lib, why) = opened?
-    if lib == 0 { return vm.str_value(why) }
-
-    let newly = vm.node.v8.more.registered.try_pop() ?? 0
-    // an addon with an API of its own for each may only need the library now
-    if newly != 0 || Native.dlsym(lib, c"node_register_module_v147") != 0 { if !vm.v8_prepare() { return vm.str_value("bode could not prepare the C++ API of V8 for '$shown'") } }
-    if vm.node.v8.isolate != 0 {
-        if vm.v8_register(lib, shown, newly, exports, module)? is .Some(text) {
-            if text is .Str(_) { let _ = Native.dlclose(lib); return text }
-            return .Undef
-        }
+    let e = AddonEntry { lib: 0, module: 0, by_name: 0, init: 0, version: 0 }
+    match found? { .Ok(x) => e = x, .Err(text) => return text }
+    if e.module != 0 || e.by_name != 0 {
+        if !vm.v8_prepare() { return vm.str_value("bode could not prepare the C++ API of V8 for '$shown'") }
+        vm.v8_start(e.lib, e.module, e.by_name, exports, module)?
+        return .Undef
     }
-    let version: u32 = 8
-    let init = Native.dlsym(lib, c"napi_register_module_v1")
-    let old = false
-    if init != 0 {
-        let ask = Native.dlsym(lib, c"node_api_module_get_api_version_v1")
-        if ask != 0 { version = (vm.napi_run(NONE, ask, 0, 0, 0, 0)? & 0xFFFFFFFF).to_u32() }
-    } else {
-        // the older way: the library called napi_module_register when it was loaded, which happens once
-        if vm.node.napi.registered.try_pop() is .Some(m) { init = peek64(m + 16); old = true; vm.node.napi.old_style.insert(lib, init) }
-        else if vm.node.napi.old_style.get_view(lib) is .Some(m) { init = m.to_owned(); old = true }
-        else {
-            let _ = Native.dlclose(lib)
-            return vm.str_value("Module did not self-register: '$shown'.")
-        }
-        if init == 0 { return vm.str_value("Module has no declared entry point.") }
-    }
+    let version = e.version
     if version > 10 && version != NAPI_EXPERIMENTAL {
-        return vm.str_value("$shown requires Node-API version $version, but this version of Node.js only supports version 10 add-ons.")
+        // (an ordinary error, which has the URL of the module)
+        fail vm.throw_error(I_ERROR_PROTO, "$url requires Node-API version $version, but this version of Node.js only supports version 10 add-ons.")
     }
-    let e = vm.napi_new_env(std.num.max(version, 8), url)
+    let env = vm.napi_new_env(std.num.max(version, 8), url)
     // hooks run newest first: those that the addon adds before the end of its environment
-    vm.node.napi.env = e
-    let _ = vm.napi_add_hook(3, 0, e.to_u64())
+    vm.node.napi.env = env
+    let _ = vm.napi_add_hook(3, 0, env.to_u64())
     let h = vm.node.napi.top
-    let r = try vm.napi_into(e, init, vm.napi_handle(exports), 0, 0)
+    let r = try vm.napi_into(env, e.init, vm.napi_handle(exports), 0, 0)
     vm.node.napi.top = h
     let v = r?
     vm.handles.push(v)
@@ -390,7 +413,8 @@ pub fn Vm.napi_end_env(mut vm: Vm, e: u32) needs { Io } {
 /// No code of addons may call us any more; they have destructors that run when the process exits.
 pub fn Vm.napi_stop(mut vm: Vm) needs { Io } {
     if vm.node.napi.enter == 0 { return }
-    poke64(vm.node.napi.block + ST_THREAD * 8, 0)
+    poke64(vm.node.napi.block + ST_STOPPED * 8, 1)
+    let _ = Native.call1(vm.node.napi.set, 0)
     let slots: Vec<u32> = []
     for (slot, _) in vm.bufs.foreign.entries() { slots.push(slot) }
     for s in slots { vm.drop_bytes(s) }
@@ -418,8 +442,7 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             vm.node.napi.reports = vm.to_boolean(vm.arg(base, argc, 3)) && vm.napi_prepare()
             if vm.node.napi.reports {
                 let uv = vm.napi_loop()
-                poke64(vm.node.napi.block + ST_EVENT * 8, peek64(uv + UV_EVENT))
-                poke64(vm.node.napi.block + ST_FATAL * 8, 1)
+                vm.native_reporter(peek64(uv + UV_EVENT))
                 // makes the interpreter look now and then
                 if vm.deadline <= 0.0 { vm.deadline = 1e300 }
             }
@@ -437,8 +460,8 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             if vm.node.napi.queue.pop_front() is .Some(r) { vm.napi_finalize(r)? }
             .Undef
         },
-        // addonWorkComplete(number, cancelled)
-        445 => { vm.napi_complete(n0, vm.to_boolean(vm.arg(base, argc, 1)))?; .Undef },
+        // addonWorkComplete(number)
+        445 => { vm.napi_complete(n0)?; .Undef },
         446 => .Num(vm.napi_tsfn_next(n0)),
         447 => { vm.napi_tsfn_call(n0)?; .Undef },
         448 => { vm.napi_tsfn_finalize(n0)?; .Undef },
@@ -447,11 +470,13 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
         // addonCleanup(): the newest cleanup hook
         451 => vm.napi_cleanup()?,
         // addonState(): [eventfd, cleanup hooks that have not finished, whether the C++ API of V8 is there,
-        // whether the module just loaded can be used once only]
+        // whether the module just loaded can be used once only, works that are not over, and those of them that the addon has only to be told of]
         452 => {
             let plain = std.mem.replace(mut vm.node.v8.more.plain, false)
+            let works: u64 = 0
+            for w in vm.node.napi.async.works { if w.state != WORK_IDLE { works += 1 } }
             let s = [vm.node.napi.async.event.to_f64(), vm.node.napi.async.hooks_running.len().to_f64()]
-            .Obj(vm.new_array([.Num(s[0]), .Num(s[1]), .Bool(vm.node.v8.isolate != 0), .Bool(plain)]))
+            .Obj(vm.new_array([.Num(s[0]), .Num(s[1]), .Bool(vm.node.v8.isolate != 0), .Bool(plain), .Num(works.to_f64()), .Num(vm.napi_untold().len().to_f64())]))
         },
         // addonAddress(external): as inspect() shows it; addonAddress(number) makes one
         453 => {
@@ -483,8 +508,21 @@ pub fn Vm.sys_napi(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
         457 => .Num(vm.napi_loop().to_f64()),
         // addonOwns(buffer): whether its bytes are memory of an addon
         458 => { let yes = if vm.buffer_info(vm.arg(base, argc, 0)) is .Some(b) { vm.bufs.foreign.contains(b.slot) && !vm.is_lent(b.slot) } else { false }; .Bool(yes) },
+        // (459 is N_NAPI_CALL.) addonsEnd(first): nothing of the program runs any more. The numbers of works that the addon has to be told of; what
+        // else the pool has finished is dropped
+        444 => {
+            vm.node.napi.ending = true
+            if vm.to_boolean(vm.arg(base, argc, 0)) { vm.napi_awake_again() }
+            let before = vm.napi_untold()
+            let done = vm.pool_take()
+            vm.handles.push(done)
+            let all = vm.list_from_array_like(done)?
+            vm.handles.truncate(vm.handles.len() - 1)
+            for i in 0..all.len() / 4 { if all[i * 4] is .Num(n) && n < 0.0 && all[i * 4 + 1] is .Num(w) && w >= 0.0 { before.push(.Num(w)) } }
+            .Obj(vm.new_array(move before))
+        },
         // addonAbort(): ends the process if an addon has a handler for that
-        560 => { if vm.node.v8.more.abort != 0 { vm.napi_abort() }; .Undef },
+        560 => { if vm.node.napi.process != 0 && peek64(vm.node.napi.process + NP_ABORT) != 0 { vm.napi_abort() }; .Undef },
         _ => .Undef,
     }
 }

@@ -11,9 +11,6 @@ namespace bode
 @derive(Copy)
 pub struct V8Managed { at: u64, raw: u64, info: u32, owner: u32, mark: bool }
 
-@derive(Copy)
-pub struct V8GcInfo { trace: u64, finalize: u64 }
-
 /// What clears a weak reference after marking: call(broker, data), when `object` is dead or 0.
 @derive(Copy)
 struct V8Weak { object: u64, call: u64, data: u64 }
@@ -27,7 +24,6 @@ pub struct V8Oilpan {
     free: Vec<u32> = []
     /// Dead ones, whose destructors have not run.
     dead: Vec<u32> = []
-    infos: Vec<V8GcInfo> = []
     /// The two visitors, and the end of what they wrote.
     visitor: u64 = 0
     roots: u64 = 0
@@ -135,8 +131,7 @@ priv fn Vm.v8_reach(mut vm: Vm, at: u64, base: u64, call: u64) needs { Io } {
     if i != NONE {
         if vm.node.v8.oilpan.objects[i.to_u64()].mark { return }
         vm.node.v8.oilpan.objects[i.to_u64()].mark = true
-        let info = vm.node.v8.oilpan.objects[i.to_u64()].info.to_u64()
-        vm.node.v8.oilpan.todo.push((base, vm.node.v8.oilpan.infos[info].trace))
+        vm.node.v8.oilpan.todo.push((base, native_type_trace(vm.node.napi.process, vm.node.v8.oilpan.objects[i.to_u64()].info)))
     } else if base == 0 && call != 0 { vm.node.v8.oilpan.todo.push((at, call)) }
 }
 
@@ -247,7 +242,7 @@ priv fn Vm.v8_unmanage(mut vm: Vm, d: u32) needs { Io } {
     let i = d.to_u64()
     let m = vm.node.v8.oilpan.objects[i]
     if m.at == 0 { return }
-    let f = if m.info == NONE { 0 } else { vm.node.v8.oilpan.infos[m.info.to_u64()].finalize }
+    let f = if m.info == NONE { 0 } else { native_type_finalize(vm.node.napi.process, m.info) }
     // it is gone already for those that ask
     vm.node.v8.oilpan.objects[i].info = NONE
     if f != 0 { let _ = try vm.v8_into(f, m.at, 0, 0, 0) }
@@ -256,9 +251,18 @@ priv fn Vm.v8_unmanage(mut vm: Vm, d: u32) needs { Io } {
     Native.free(m.raw)
 }
 
-/// The end of the program: all of them go.
+/// The end of the engine: all of them go.
 pub fn Vm.v8_oilpan_end(mut vm: Vm) needs { Io } {
     for i in 0..vm.node.v8.oilpan.objects.len() { vm.v8_unmanage(i.to_u32()) }
+}
+
+/// Frees what is not an object.
+pub fn Vm.v8_oilpan_release(mut vm: Vm) needs { Io } {
+    if vm.node.v8.oilpan.notes == 0 { return }
+    Native.free(peek64(vm.node.v8.oilpan.visitor))
+    for at in [vm.node.v8.oilpan.visitor, vm.node.v8.oilpan.roots, vm.node.v8.oilpan.regions] { Native.free(at) }
+    for at in vm.node.v8.oilpan.blocks { Native.free(at) }
+    let _ = Libc.munmap_at(vm.node.v8.oilpan.notes, address_room(NOTES_ROOM))
 }
 
 // ---------------------------------------------------------------- functions
@@ -270,12 +274,10 @@ pub fn Vm.v8_cppgc(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails {
         V_ISOLATE_GET_CPP_HEAP | V_CPP_HEAP_GET_ALLOCATION_HANDLE | V_CPP_HEAP_GET_HEAP_HANDLE => heap,
         // (index, trace[, finalize][, name])
         V_GC_INFO_INDEX | V_GC_INFO_INDEX_FINALIZE => {
-            if vm.node.v8.oilpan.infos.len() == 0 { vm.node.v8.oilpan.infos.push(V8GcInfo { trace: 0, finalize: 0 }) }
-            let i = vm.node.v8.oilpan.infos.len()
-            vm.node.v8.oilpan.infos.push(V8GcInfo { trace: a.at(1), finalize: if id == V_GC_INFO_INDEX_FINALIZE { a.at(2) } else { 0 } })
-            // std::atomic<uint16_t>
-            poke8(a.at(0), (i & 255).to_u8())
-            poke8(a.at(0) + 1, (i >> 8).to_u8())
+            let i = native_type(vm.node.napi.process, a.at(1), if id == V_GC_INFO_INDEX_FINALIZE { a.at(2) } else { 0 })
+            if i == 0 { vm.napi_die("", "Oilpan: too many types") }
+            // std::atomic<uint16_t>; two engines may write it, but the same number
+            poke16(a.at(0), i.to_u16())
             i
         },
         // (handle, size[, alignment], info index); the 16 bytes before it are a header, whose last word inline code writes to
@@ -307,9 +309,9 @@ pub fn Vm.v8_cppgc(mut vm: Vm, id: u32, a: NapiArgs) -> u64 needs { Io } fails {
         // (result in two registers, object): the descriptor of a mixin
         V_GC_INTERNAL_TRACE_TRAIT_FROM_INNER_ADDRESS_IMPL_GET_TRACE_DESCRIPTOR => {
             let best: u64 = 0
-            let info: u64 = 0
-            for m in vm.node.v8.oilpan.objects { if m.at <= a.at(0) && m.at > best { best = m.at; info = m.info.to_u64() } }
-            a.give_second(if best == 0 { 0 } else { vm.node.v8.oilpan.infos[info].trace })
+            let info: u32 = 0
+            for m in vm.node.v8.oilpan.objects { if m.at <= a.at(0) && m.at > best { best = m.at; info = m.info } }
+            a.give_second(if best == 0 { 0 } else { native_type_trace(vm.node.napi.process, info) })
             best
         },
         // ---- persistent references. A region: 3 words of ours, the first free node, how many are in use
