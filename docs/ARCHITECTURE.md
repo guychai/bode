@@ -1388,11 +1388,33 @@ before and after.
   environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
-- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a
+- **Order of a start**: the runtime starts with the library's image (below) and reads its options, because only they say whether there is a
   snapshot. Then the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary
   start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
   the configuration says `withoutCodeCache`.
+
+## The library's image
+
+Programs do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format,
+`lib/internal/image.js` the list of modules in it and what the first function does.
+
+- **It is a template** ("Workers as threads") whose block lies in a file, at an address that is the same in every process (`IMAGE_BASE`), since its
+  lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
+  only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
+- **Making it**: `node tools/gen_image.mjs` after `blood build`. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
+  lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary in a segment with a type of its own. A binary without
+  one works the same and starts slower.
+- **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
+  `leaveImage` and start the slow way.
+- **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
+  compiles or loads (`misfit`); processes of workers; `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
+  `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.
+- **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
+  surroundings, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
+  and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
+- **A new module in the list**, or a new value that a module in it keeps from the process while it loads (a time, an option, `process.env`), needs
+  steps in `internal/moment`.
 
 ## ShadowRealm
 
