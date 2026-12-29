@@ -3,11 +3,11 @@ const assert = require('node:assert');
 const NUMBERS = [0, -0, 1, -1, 2, 77, 0x7fffffff, -0x80000000, 0x80000000, 0xffffffff, 0x12345678, 0xdeadbeef, 2 ** 40 + 5, -(2 ** 33) - 1, 0.5, -1.9, 1e300, NaN, Infinity];
 const ODD = [undefined, null, true, '7', '0x1F', {}, [3], { valueOf: () => -5 }];
 const shl = (x, n) => Number(BigInt.asIntN(32, BigInt(x | 0) << BigInt(n & 31))), shr = (x, n) => Number(BigInt.asUintN(32, BigInt(x | 0)) >> BigInt(n & 31));
-const rotl = (x, n) => (x << n) | (x >>> (32 - n)), rotr = (x, n) => (x >>> n) | (x << (32 - n)), high = (h, l, n) => (h >>> n) | (l << (32 - n)), low = (h, l, n) => (h << n) | (l >>> (32 - n));
+const rotl = (x, n) => (x << n) | (x >>> (32 - n)), rotr = (x, n) => (x >>> n) | (x << (32 - n)), high = (h, l, n) => (h >>> n) | (l << (32 - n)), low = (h, l, n) => (h << n) | (l >>> (32 - n)), right = (x, n) => (x << (32 - n)) | (x >>> n), either = (x, n, m) => (x >>> m) ^ (x << n);
 const forms = [];
 for (const n of [0, 1, 2, 7, 13, 16, 24, 31, 32]) {
   const m = 32 - n;
-  const add = (text, want) => forms.push([text, new Function('rotl', 'rotr', 'high', 'low', `return function (x, y) { let z = 1; ${text}; return z; }`)(rotl, rotr, high, low), want]);
+  const add = (text, want) => forms.push([text, new Function('rotl', 'rotr', 'high', 'low', 'right', 'either', `return function (x, y) { let z = 1; ${text}; return z; }`)(rotl, rotr, high, low, right, either), want]);
   add(`z = (x << ${n}) | (x >>> ${m})`, (x) => shl(x, n) | shr(x, m));
   add(`z = (x >>> ${n}) | (x << ${m})`, (x) => shr(x, n) | shl(x, m));
   add(`z = (x << ${n}) ^ (x >>> ${m})`, (x) => shl(x, n) ^ shr(x, m));
@@ -18,6 +18,8 @@ for (const n of [0, 1, 2, 7, 13, 16, 24, 31, 32]) {
   add(`z = high(x, y, ${n}) - low(y, x, ${n})`, (x, y) => (shr(x, n) | shl(y, m)) - (shl(y, n) | shr(x, m)));
   add(`const t = (x + 1) | 0; z = (t << ${n}) | (t >>> ${m}); z ^= t`, (x) => { const t = (x + 1) | 0; return (shl(t, n) | shr(t, m)) ^ t; });
   add(`x = (x << ${n}) | (x >>> ${m}); x = (x << ${n}) | (x >>> ${m}); z = x`, (x) => { x = shl(x, n) | shr(x, m); return shl(x, n) | shr(x, m); });
+  add(`z = right(x, ${n}) - right(x ^ y, ${m})`, (x, y) => (shl(x, m) | shr(x, n)) - (shl(x ^ y, n) | shr(x ^ y, m)));
+  add(`z = either(y, ${n}, ${m}) - either(x, ${n}, 5)`, (x, y) => (shl(y, n) ^ shr(y, m)) - (shl(x, n) ^ shr(x, 5)));
   // these do not turn anything
   add(`z = (x << ${n}) + (x >>> ${m})`, (x) => shl(x, n) + shr(x, m));
   add(`z = (x << ${n}) & (x >>> ${m})`, (x) => shl(x, n) & shr(x, m));
