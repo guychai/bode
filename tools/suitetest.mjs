@@ -1,0 +1,235 @@
+#!/usr/bin/env node
+// Runs the test suites of npm packages with Node and with bode, and names the tests that end differently.
+//
+//   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--dir PATH]
+//   node tools/suitetest.mjs --in NAME [--bin PATH] COMMAND...      a command in the sandbox of a suite, with Node and then with bode as `node`
+//
+// The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
+// --reuse takes the results that Node had the last time; --prepare only fetches, installs and builds; --again runs what differs once
+// more, and counts only what differs both times; --show prints what the tests said that differ.
+//
+// All of this is the code of others, so it runs in bubblewrap, which shows it neither the home folder nor the environment of whoever
+// runs this. The network is there only while packages are installed, and then no code of theirs runs (`--ignore-scripts`). Their builds
+// and tests have a network of their own with nothing but themselves on it. Each run begins with the tree as it was installed.
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import util from 'node:util';
+import { BEFORE, SUITES } from '../tests/suites/suites.mjs';
+
+const ROOT = path.resolve(import.meta.dirname, '..'), HERE = path.join(ROOT, 'tests/suites');
+const o = { bin: path.join(ROOT, 'bode'), jobs: 2, dir: path.join(ROOT, 'third_party/suites') }, names = [];
+for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
+  if (o.in && names.length > 0) { names.push(a[i]); continue; }
+  if (a[i] === '--in') { o.in = a[++i]; continue; }
+  if (['--reuse', '--prepare', '--again', '--show'].includes(a[i])) o[a[i].slice(2)] = true;
+  else if (a[i] === '--bin' || a[i] === '--dir') o[a[i].slice(2)] = path.resolve(a[++i]);
+  else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
+  else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
+  else if (a[i].startsWith('--')) { console.error(`unknown option ${a[i]}`); process.exit(2); }
+  else names.push(a[i]);
+}
+for (const n of o.in ? [o.in] : names) if (!Object.hasOwn(SUITES, n)) { console.error(`no such suite: ${n}`); process.exit(2); }
+
+/** The Node that runs this is the one to compare with. Its folder also has npm, node-gyp and the headers for addons. */
+const NODE = fs.realpathSync(process.execPath), PREFIX = path.resolve(NODE, '../..');
+const GYP = '/opt/node/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js';
+const LIMIT = 300;
+
+// what /etc has to have for programs to work at all
+const ETC = path.join(o.dir, 'etc');
+fs.mkdirSync(ETC, { recursive: true });
+const write = (name, text) => fs.writeFileSync(path.join(ETC, name), text);
+write('passwd', 'root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\n');
+write('group', 'root:x:0:\ntest:x:1000:\n');
+write('hosts', '127.0.0.1 localhost test\n::1 localhost ip6-localhost\n');
+write('nsswitch.conf', 'passwd: files\ngroup: files\nhosts: files dns\n');
+write('resolv.conf', fs.readFileSync('/etc/resolv.conf', 'utf8'));
+
+/** The arguments of bubblewrap: `exe` becomes `node` in PATH, `tree` the folder at work. */
+function sandbox({ exe, tree, keep, network, env = {}, out }) {
+  // (bluebird wants to be in a folder of its name)
+  const work = `/work/${path.basename(path.dirname(tree))}`;
+  const a = ['--unshare-all', '--die-with-parent', '--new-session', '--uid', '1000', '--gid', '1000', '--hostname', 'test', '--clearenv',
+    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--ro-bind', '/usr', '/usr'];
+  for (const d of ['bin', 'sbin', 'lib', 'lib64']) if (fs.existsSync(`/${d}`)) a.push('--symlink', `usr/${d}`, `/${d}`);
+  for (const f of fs.readdirSync(ETC)) if (f !== 'resolv.conf' || network) a.push('--ro-bind', path.join(ETC, f), `/etc/${f}`);
+  for (const f of ['alternatives', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'mime.types', 'protocols', 'services', 'ssl/certs', 'ssl/openssl.cnf']) a.push('--ro-bind-try', `/etc/${f}`, `/etc/${f}`);
+  if (network) a.push('--share-net');
+  a.push('--ro-bind', exe, '/opt/node/bin/node', '--ro-bind', path.join(PREFIX, 'include'), '/opt/node/include',
+    '--ro-bind', path.join(PREFIX, 'lib/node_modules'), '/opt/node/lib/node_modules',
+    '--symlink', '../lib/node_modules/npm/bin/npm-cli.js', '/opt/node/bin/npm', '--symlink', '../lib/node_modules/npm/bin/npx-cli.js', '/opt/node/bin/npx',
+    '--ro-bind', HERE, '/suites', '--dir', '/home/test');
+  if (keep) a.push('--bind', tree, work, '--bind', path.join(o.dir, 'npm'), '/home/test/.npm');
+  else a.push('--overlay-src', tree, '--tmp-overlay', work);
+  if (out) a.push('--bind', out, '/out');
+  if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
+  const all = { PATH: `${work}/node_modules/.bin:/opt/node/bin:/usr/bin:/bin`, HOME: '/home/test', USER: 'test', LANG: 'C.UTF-8', TZ: 'UTC', CI: '1', NO_COLOR: '1', SHELL: '/bin/sh',
+    npm_config_nodedir: '/opt/node', npm_config_update_notifier: 'false', ...env };
+  for (const [k, v] of Object.entries(all)) a.push('--setenv', k, String(v));
+  a.push('--chdir', work);
+  return a;
+}
+/** Runs a command, which gets `limit` seconds. What it prints goes to `file`. */
+function run(command, options, file, limit) {
+  return new Promise((resolve) => {
+    fs.appendFileSync(file, `$ ${command.join(' ')}\n`);
+    const fd = fs.openSync(file, 'a');
+    const child = spawn('bwrap', [...sandbox(options), '--', ...command], { stdio: ['ignore', fd, fd], env: { PATH: process.env.PATH }, detached: true });
+    fs.closeSync(fd);
+    let late = false;
+    const timer = setTimeout(() => { late = true; child.kill('SIGKILL'); }, limit * 1000);
+    child.on('error', (e) => { clearTimeout(timer); resolve(`no bubblewrap: ${e.message}`); });
+    child.on('close', (code, signal) => { clearTimeout(timer); resolve(late ? 'timeout' : code ?? signal); });
+  });
+}
+/** A command may have patterns for files, which are looked up in the tree. */
+const expand = (command, tree) => command.flatMap((a) => (/[*{]/.test(a) && a[0] !== '-' ? fs.globSync(a, { cwd: tree }).sort() : [a]));
+
+/** The tree of a package, installed and built. Made again only when its entry changes. */
+async function prepare(name) {
+  const s = SUITES[name], at = path.join(o.dir, name.replace('/', '+')), tree = path.join(at, 'tree'), log = path.join(at, 'prepare.txt'), stamp = path.join(at, 'stamp');
+  const wanted = crypto.hash('sha256', JSON.stringify([BEFORE, process.version, s.repo, s.commit, s.install, s.prepare, s.submodules]));
+  if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === wanted) return { tree, at };
+  fs.rmSync(at, { recursive: true, force: true });
+  fs.mkdirSync(tree, { recursive: true });
+  const step = async (command, network, env) => {
+    const code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
+    if (code !== 0) throw new Error(`${command.join(' ')}: ${code}\n${fs.readFileSync(log, 'utf8').slice(-3000)}`);
+  };
+  const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', ...a], true);
+  await git('init', '-q');
+  await git('fetch', '-q', '--depth', '1', `https://github.com/${s.repo}.git`, s.commit);
+  await git('checkout', '-q', 'FETCH_HEAD');
+  if (s.submodules) await git('submodule', '-q', 'update', '--init', '--depth', '1', ...s.submodules);
+  for (const c of s.install ?? [['npm', 'install']]) {
+    await step(c[0] === 'npm' ? [...c, '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--legacy-peer-deps', '--loglevel=error', `--before=${BEFORE}`] : c, true, s.env);
+  }
+  for (const c of s.prepare ?? []) await step(c, false, s.env);
+  fs.writeFileSync(stamp, wanted);
+  return { tree, at };
+}
+
+/** The tests in what a program printed as TAP: those with tests below them by the path to them, those of tape and its like by the comment above. */
+function fromTap(text) {
+  const above = [], found = new Map();
+  let group = '', nested = false;
+  const add = (id, state, error) => { const old = found.get(id); if (!old || state === 'fail') found.set(id, { state: old?.state === 'fail' ? 'fail' : state, error }); };
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const sub = /^( *)# Subtest: (.*)/.exec(lines[i]);
+    if (sub) { nested = true; above.length = sub[1].length / 4; above.push(sub[2]); continue; }
+    if (!nested && /^# (?!tests |pass |fail |ok$|skip)/.test(lines[i])) { group = lines[i].slice(2); continue; }
+    const m = /^( *)(not )?ok\b(?: \d+)?(?: -)? ?(.*?)(?:\s+# (SKIP|TODO|time=).*?)?(?: \{)?$/i.exec(lines[i]);
+    if (!m) continue;
+    const state = /skip|todo/i.test(m[4] ?? '') ? 'skip' : m[2] ? 'fail' : 'pass';
+    const names = nested ? [...above.slice(0, m[1].length / 4), m[3]] : [group || m[3]];
+    add(names.join(' > ').trim(), state, state === 'fail' ? lines.slice(i, i + 25).join('\n') : undefined);
+  }
+  return found;
+}
+
+/** The command for a suite's entry, and how its results are read. */
+function commandOf(kind, args, tree) {
+  const bin = (tool) => {
+    const { bin: b, name } = JSON.parse(fs.readFileSync(path.join(tree, 'node_modules', tool, 'package.json'), 'utf8'));
+    return path.join('node_modules', tool, typeof b === 'string' ? b : b[name]);
+  };
+  switch (kind) {
+    case 'mocha': return ['node', bin('mocha'), '--reporter', '/suites/reporters/mocha.cjs', ...args];
+    case 'jest': return ['node', bin('jest'), '--reporters', '/suites/reporters/jest.cjs', '--coverage=false', ...args];
+    case 'vitest': return ['node', bin('vitest'), 'run', '--reporter', '/suites/reporters/vitest.mjs', '--coverage.enabled=false', ...args];
+    case 'test': return ['node', '--test', '--test-reporter=/suites/reporters/node.mjs', ...args];
+    case 'gyp': return ['node', GYP, ...args];
+    case 'tape': return ['node', bin('tape'), ...args];
+    case 'tap': return ['node', bin('tap'), ...args];
+    default: return args;
+  }
+}
+/** All tests of a suite with one of the two binaries. */
+async function results(name, exe, who, { tree, at }) {
+  const s = SUITES[name], out = path.join(at, who), log = path.join(out, 'output.txt'), start = Date.now(), found = new Map();
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
+  // (everything in one sandbox, since what a build makes has to be there for the tests)
+  const steps = s.run.map(([kind, ...args], i) => ({ kind, i, command: expand(commandOf(kind, args, tree), tree) }));
+  fs.writeFileSync(path.join(out, 'steps.json'), JSON.stringify(steps.map((x) => x.command)));
+  const code = await run(['/usr/bin/python3', '-I', '/suites/steps.py', '/out/steps.json'], { exe, tree, out, env: { ...s.env } }, log, s.limit ?? LIMIT);
+  for (const { kind, i } of steps) {
+    const file = path.join(out, `${i}.results`), printed = path.join(out, `${i}.txt`), exit = path.join(out, `${i}.exit`);
+    const text = fs.existsSync(printed) ? fs.readFileSync(printed, 'utf8') : '';
+    const add = (id, r) => { let n = 1, as = id; while (found.has(as)) as = `${id} #${++n}`; found.set(as, r); };
+    if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
+    else if (kind === 'marks') {
+      for (const { groups: { id, mark } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
+    } else if (fs.existsSync(file)) for (const l of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) { const [id, state, error] = JSON.parse(l); add(id, { state, error }); }
+    const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
+    add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${ended}`, error: text.slice(-3000) });
+  }
+  const all = { seconds: (Date.now() - start) / 1000, tests: [...found].map(([id, r]) => [id, r.state, r.error]) };
+  fs.writeFileSync(path.join(at, `${who}.json`), JSON.stringify(all));
+  return all;
+}
+
+// `differs NAME: TEST` and `varies NAME: TEST`, with `*` for any text, below comments that say why
+const stays = fs.readFileSync(path.join(HERE, 'stays.txt'), 'utf8').split('\n').filter((l) => /^(differs|varies) /.test(l)).map((l) => {
+  const [, how, name, test] = /^(\w+) ([^:]+): (.*)$/.exec(l);
+  return { how, name, line: l, used: false, test: new RegExp(`^${test.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 's') };
+});
+/** The tests that differ and are not expected to: `[id, with Node, with bode, error]`. */
+function differences(name, node, bode) {
+  const a = new Map(node.tests.map((t) => [t[0], t])), b = new Map(bode.tests.map((t) => [t[0], t])), found = [];
+  for (const id of new Set([...a.keys(), ...b.keys()])) {
+    const x = a.get(id), y = b.get(id);
+    if (x?.[1] === y?.[1]) continue;
+    const known = stays.filter((s) => s.name === name && s.test.test(id));
+    for (const s of known) s.used = true;
+    if (known.length === 0) found.push([id, x?.[1] ?? 'missing', y?.[1] ?? 'missing', y?.[2] ?? x?.[2]]);
+  }
+  return found;
+}
+
+if (o.in) {
+  const { tree } = await prepare(o.in);
+  for (const [who, exe] of [['node', NODE], ['bode', o.bin]]) {
+    console.log(`--- ${who}`);
+    const r = spawnSync('bwrap', [...sandbox({ exe, tree, env: { ...SUITES[o.in].env, SUITE_RESULTS: '/tmp/results' } }), '--', ...names], { stdio: ['ignore', 'inherit', 'inherit'], timeout: LIMIT * 1000, killSignal: 'SIGKILL' });
+    console.log(`--- exit ${r.status ?? r.signal}`);
+  }
+  process.exit();
+}
+let list = Object.keys(SUITES).filter((n) => (names.length === 0 ? !SUITES[n].off : names.includes(n)));
+if (o.shard) list = list.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
+if (spawnSync('bwrap', ['--version']).status !== 0) { console.error('needs bubblewrap: these packages are the code of others'); process.exit(2); }
+fs.mkdirSync(path.join(o.dir, 'npm'), { recursive: true });
+const queue = [...list];
+let same = 0;
+await Promise.all(Array.from({ length: o.jobs }, async () => {
+  for (let name; (name = queue.shift()) !== undefined;) {
+    let place;
+    try { place = await prepare(name); } catch (e) { console.log(`NOT PREPARED ${name}: ${e.message}`); process.exitCode = 1; continue; }
+    if (o.prepare) { console.log(`prepared ${name}`); continue; }
+    const before = path.join(place.at, 'node.json');
+    let node = o.reuse && fs.existsSync(before) ? JSON.parse(fs.readFileSync(before, 'utf8')) : await results(name, NODE, 'node', place);
+    let bode = await results(name, o.bin, 'bode', place), found = differences(name, node, bode);
+    if (found.length > 0 && o.again) {
+      const first = new Set(found.map((d) => d[0]));
+      node = await results(name, NODE, 'node', place);
+      bode = await results(name, o.bin, 'bode', place);
+      found = differences(name, node, bode).filter((d) => first.has(d[0]));
+    }
+    const count = (r, s) => r.tests.filter((t) => t[1] === s).length;
+    // (nothing that passes with Node: then the entry in the list is wrong, and says nothing about bode)
+    const empty = count(node, 'pass') === 0 && !node.tests.some((t) => t[1] === 'exit 0' && /: plain /.test(t[0]));
+    if (found.length === 0 && !empty) same++; else process.exitCode = 1;
+    console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
+    for (const [id, x, y, error] of found.slice(0, o.show ? Infinity : 40)) {
+      console.log(`  ${x} | ${y}  ${id}`);
+      if (o.show && error) console.log(error.replace(/^/gm, '      '));
+    }
+    if (found.length > 40 && !o.show) console.log(`  and ${found.length - 40} more`);
+  }
+}));
+if (!o.prepare) console.log(`${same} of ${list.length} the same`);
