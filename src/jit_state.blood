@@ -42,11 +42,10 @@ pub const AT_PACK: u8 = 8
 pub const WORDS_CELL_OBJ: i32 = 437
 pub const WORDS_CELL_STR: i32 = 438
 pub const WORDS_CELL_BOOL: i32 = 439
-pub const WORDS_CELL_INT: i32 = 440
 /// Room for a value on its way into a cell: two words.
-const WORDS_BOX: i32 = 441
+const WORDS_BOX: i32 = 440
 /// A cell with undefined, for properties that are not there.
-pub const WORDS_NOTHING: i32 = 443
+pub const WORDS_NOTHING: i32 = 442
 
 /// The upper half of a cell with something of type `ty`, which is no TY_NUM.
 priv fn Jc.mark_of(c: Jc, ty: u8) -> i32 { (CELL_TAGS + c.tag(ty).to_u32()).cast_signed() }
@@ -353,7 +352,6 @@ pub struct Jc {
     /// Handlers that are still to be entered, the innermost last. Whatever can throw or leave enters them.
     tries: Vec<Try> = []
     tails: Vec<Tail> = []
-    mends: Vec<Mend> = []
     /// The last exit made, which the same instruction can use again while nothing has moved.
     last_exit: (u32, u8, u32, u32)
     moves: u32 = 0
@@ -667,20 +665,15 @@ pub fn Jc.one_nan(mut c: Jc, x: u8) {
 /// Compares what the cell at `at` holds with `ty`, which is no TY_NUM: equal, or not.
 pub fn Jc.cell_is(mut c: Jc, at: Mem, ty: u8) { let mark = c.mark_of(ty); c.a.cmp32_mi(at.plus(4), mark) }
 
-/// Writes the value of the cell in `r` as 16 bytes to `to`. Changes `r` and xmm0.
+/// Writes the value of the cell in `r` as 16 bytes to `to`. Changes `r`.
 @overflow(wrap)
 pub fn unpack_value(mut a: Asm, l: JitLayout, to: Mem, r: u8) {
-    let (double, done) = (a.label(), a.label())
+    let done = a.label()
     // (its lower half counts, and what is beside it means nothing)
     a.store64(to.plus(8), r)
     a.shr_i(r, 32)
     a.sub32_i(r, CELL_TAGS.cast_signed())
-    a.jcc(CC_B, double)
-    a.cmp32_i(r, l.num.to_i32())
-    a.jcc(CC_NE, done)
-    a.from_int32_m(0, to.plus(8))
-    a.fstore(to.plus(8), 0)
-    a.bind(double)
+    a.jcc(CC_AE, done)
     a.imm(r, l.num.to_i64())
     a.bind(done)
     a.store64(to, r)
@@ -706,23 +699,16 @@ pub fn pack_value(mut a: Asm, l: JitLayout, to: Mem, from: Mem) {
     a.bind(done)
 }
 
-/// The bits of a constant in a cell. Integers as such.
-fn cell_bits(k: Value) -> i64 {
-    if k is .Num(x) && small_int(x) { return (((CELL_TAGS + 3).to_u64() << 32) | x.to_i64().to_i32().cast_unsigned().to_u64()).cast_signed() }
-    Cell.of(k).bits.cast_signed()
-}
-
 /// Writes a constant into a cell. Uses rax.
 pub fn Jc.cell_const(mut c: Jc, to: Mem, k: Value) {
-    let bits = cell_bits(k)
-    c.a.imm(RAX, bits)
+    c.a.imm(RAX, Cell.of(k).bits.cast_signed())
     c.a.store64(to, RAX)
 }
 
-/// The cell for the number of an object or string, or an integer of 32 bits, in `r`: in rax.
+/// The cell for the number of an object or string, or a boolean, in `r`: in rax.
 pub fn Jc.pack_reg(mut c: Jc, r: u8, ty: u8) {
     c.a.mov32(RAX, r)
-    let k = match ty { TY_OBJ => WORDS_CELL_OBJ, TY_STR => WORDS_CELL_STR, TY_BOOL => WORDS_CELL_BOOL, _ => WORDS_CELL_INT }
+    let k = match ty { TY_OBJ => WORDS_CELL_OBJ, TY_STR => WORDS_CELL_STR, _ => WORDS_CELL_BOOL }
     c.a.or64_m(RAX, mem(R15, k * 8))
 }
 
@@ -733,7 +719,7 @@ pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
         AT_CONST => c.cell_const(to, s.k),
         AT_XMM => c.a.fstore(to, s.reg),
         AT_REG => {
-            if s.ty == TY_INT && s.bits > 31 { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
+            if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
             c.pack_reg(s.reg, s.ty)
             c.a.store64(to, RAX)
         },
@@ -760,56 +746,18 @@ pub fn Jc.store_slot(mut c: Jc, to: Mem, i: u64) {
     if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) } else { c.store(to, s) }
 }
 
-/// A number that is read from the cell at `at` into `r`, and is not there in the form that was expected; `other` for what is no number, `out` for a double
-/// that is no integer.
-@derive(Copy)
-pub struct Mend { label: u32, back: u32, at: Mem, r: u8, ints: bool, other: u32, out: u32 }
-
 /// r = the integer in the cell at `at`, or a jump to `other` if that is no number, or to `out` as from `exact_int`.
 /// `r` may have been written to by then, so take it before the exits are made: what they save must not be in it any more.
-///
-/// Blood writes all numbers as doubles, and a counter in an object would wait for two conversions each time, about 20 cycles. So machine code writes integers
-/// as such, also in the place of a double that turned out to be one.
 pub fn Jc.int_at(mut c: Jc, r: u8, at: Mem, other: u32, out: u32) {
-    let (label, back) = (c.a.label(), c.a.label())
-    let mark = c.mark_of(TY_INT)
-    c.a.cmp32_mi(at.plus(4), mark)
-    c.a.jcc(CC_NE, label)
-    c.a.load32_s(r, at)
-    c.a.bind(back)
-    c.mends.push(Mend { label, back, at, r, ints: true, other, out })
+    c.double_at(1, at, other)
+    c.exact_int(r, 1, out)
 }
 
 /// x = the number in the cell at `at`, or a jump to `other`.
 pub fn Jc.double_at(mut c: Jc, x: u8, at: Mem, other: u32) {
-    let (label, back) = (c.a.label(), c.a.label())
     c.a.cmp32_mi(at.plus(4), CELL_TAGS.cast_signed())
-    c.a.jcc(CC_AE, label)
+    c.a.jcc(CC_AE, other)
     c.a.fload(x, at)
-    c.a.bind(back)
-    c.mends.push(Mend { label, back, at, r: x, ints: false, other, out: other })
-}
-
-priv fn Jc.write_mends(mut c: Jc) {
-    let mark = c.mark_of(TY_INT)
-    for k in 0..c.mends.len() {
-        let m = c.mends[k]
-        c.a.bind(m.label)
-        if m.ints {
-            c.a.cmp32_mi(m.at.plus(4), CELL_TAGS.cast_signed())
-            c.a.jcc(CC_AE, m.other)
-            c.a.fload(1, m.at)
-            c.exact_int(m.r, 1, m.out)
-            // it is there the next time
-            c.a.store32(m.at, m.r)
-            c.a.store32_i(m.at.plus(4), mark)
-        } else {
-            c.a.cmp32_mi(m.at.plus(4), mark)
-            c.a.jcc(CC_NE, m.other)
-            c.a.from_int32_m(m.r, m.at)
-        }
-        c.a.jmp(m.back)
-    }
 }
 
 /// Puts the value of slot `i` into an object that may have been there for long, where any property of any object may be. All stores of machine code
@@ -1060,7 +1008,7 @@ pub fn Jc.load(mut c: Jc, i: u64) {
     } else if s.at == AT_CELL {
         let from = c.place(i)
         match s.ty {
-            TY_NUM => { let l = c.l; load_number(mut c.a, l, into, from) },
+            TY_NUM => c.a.fload(into, from),
             TY_INT => c.give_up(12),
             TY_BOOL => c.a.load8(into, from),
             _ => c.a.load32(into, from),
@@ -1101,7 +1049,7 @@ pub fn Jc.unbox(mut c: Jc, i: u64) {
     let x = c.slots[i].reg
     if c.slots[i].at == AT_PACK {
         match c.slots[i].ty {
-            TY_NUM => { let l = c.l; unpack_number(mut c.a, l, into, x) },
+            TY_NUM => c.a.fmov(into, x),
             TY_INT => c.give_up(12),
             TY_BOOL => { c.a.fbits(into, x); c.a.and32_i(into, 1) },
             _ => { c.a.fbits(into, x); c.a.mov32(into, into) },
@@ -1117,29 +1065,6 @@ pub fn Jc.unbox(mut c: Jc, i: u64) {
     c.hold(if num { into + 16 } else { into })
     c.slots[i].at = if num { AT_XMM } else { AT_REG }
     c.slots[i].reg = into
-}
-
-/// x = the number in the cell at `at`, which is known to be one.
-priv fn load_number(mut a: Asm, l: JitLayout, x: u8, at: Mem) {
-    let done = a.label()
-    a.fload(x, at)
-    a.cmp32_mi(at.plus(4), (CELL_TAGS + l.num).cast_signed())
-    a.jcc(CC_NE, done)
-    a.from_int32_m(x, at)
-    a.bind(done)
-}
-
-/// The same for a cell in `from`. Uses rax.
-priv fn unpack_number(mut a: Asm, l: JitLayout, x: u8, from: u8) {
-    let done = a.label()
-    a.fbits(RAX, from)
-    a.fmov(x, from)
-    a.shr_i(RAX, 32)
-    a.cmp32_i(RAX, (CELL_TAGS + l.num).cast_signed())
-    a.jcc(CC_NE, done)
-    a.fbits(RAX, from)
-    a.from_int32(x, RAX)
-    a.bind(done)
 }
 
 /// The general register of slot `i`: INT, BOOL, OBJ or STR.
@@ -1201,15 +1126,11 @@ pub fn Jc.learn(mut c: Jc, i: u64, ty: u8) {
 
 /// Compares the upper half of a cell, in rax, with the tag: equal, or not.
 priv fn compare_mark(mut a: Asm, l: JitLayout, tag: u8) {
-    a.cmp32_i(RAX, (CELL_TAGS + tag.to_u32()).cast_signed())
-    if tag.to_u32() != l.num { return }
+    if tag.to_u32() != l.num { a.cmp32_i(RAX, (CELL_TAGS + tag.to_u32()).cast_signed()); return }
     // a double is below all
-    let done = a.label()
-    a.jcc(CC_E, done)
     a.cmp32_i(RAX, CELL_TAGS.cast_signed())
     a.setcc(CC_B, RAX)
     a.cmp8_i(RAX, 1)
-    a.bind(done)
 }
 
 /// Compares the tag of slot `i`, of unknown type: the flags say equal, or not. Uses rax.
@@ -1391,7 +1312,6 @@ pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>, saved_k:
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
-    c.write_mends()
     if c.lazy != 0 {
         for k in 0..c.stubs.len() {
             c.a.bind(c.stubs[k].label)

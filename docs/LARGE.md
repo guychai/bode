@@ -90,7 +90,7 @@ objects is what is left, and texts and bytecode are not worth a change.
 
 - A value takes 16 bytes on the stack, in frames and in Maps, as before: machine code tests tags there, and registers hold numbers without one. In an object (`vals`, and `elems` for elements
   and further properties) it is a `Cell` of 8 bytes: a double is itself; everything else has `0xFFF90000 | tag` in its upper half, which no canonical NaN has, and the payload in the
-  lower half. Machine code may also write an int32 (tag 3), as it holds whole numbers in integer registers.
+  lower half.
 - NaN is made canonical wherever a double comes from outside (typed arrays, `DataView`, addons, WebAssembly, copied messages): otherwise a script could make a reference out of a number.
 - An object takes 96 bytes instead of 128: three cells near (24), the kind (32, which needs smaller closures, iterators, promises, buffers and views), the list (24), the header (16).
 
