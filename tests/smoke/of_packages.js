@@ -183,6 +183,15 @@ const checks = {
       await assert.rejects(read, { name: 'NotReadableError' });
     } finally { fs.unlinkSync(file); }
   },
+  'names of a pattern in catch cannot be read before they are bound'() {
+    const early = { name: 'ReferenceError', message: "Cannot access 'a' before initialization" };
+    assert.throws(() => { try { throw 42; } catch ({ [a]: a }) { return a; } }, early);
+    assert.throws(() => { try { throw { b: 1 }; } catch ({ x = a, a }) { return x; } }, early);
+    assert.throws(() => { try { throw {}; } catch ({ x = eval('a'), a }) { return x; } }, early);
+    assert.throws(() => { try { throw {}; } catch ({ x = (a = 3), a }) { return x; } }, early);
+    const read = (e) => { try { throw e; } catch ([x = () => a, a = 5, b = a]) { return [x(), a, b]; } };
+    for (let i = 0; i < 300; i++) assert.deepStrictEqual(read([undefined, i]), [i, i, i]);
+  },
   async 'the library goes on when a program replaces global functions and classes'() {
     const names = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'queueMicrotask', 'Promise', 'Map', 'Set', 'WeakMap', 'Array', 'Object', 'Symbol', 'Date', 'Error', 'Reflect', 'Number', 'Math', 'Uint8Array', 'Function'];
     const real = Object.fromEntries(names.map((n) => [n, globalThis[n]])), { defineProperty, getOwnPropertyDescriptor } = Object;

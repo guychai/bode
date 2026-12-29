@@ -6,6 +6,7 @@
 //   run            what is compared: [kind, ...arguments]. Kinds are the test tools mocha, jest, vitest and `test` (node --test), which
 //                  report each test; `tape` and `tap`, whose output is TAP, and `printed`, any other command that prints it; `gyp`, node-gyp; `marks`, a command that marks tests with ✓ or ×, found by the
 //                  pattern `marks` with the groups `id` and `mark`; and `plain`, a command that only counts by how it ends
+//   off            only run when it is named
 //   env, limit     more of the environment; seconds for the whole suite (300)
 
 /** Dependencies are taken as they were on this day. */
@@ -61,7 +62,8 @@ export const SUITES = {
   'js-yaml': { version: '5.6.2', repo: 'nodeca/js-yaml', commit: 'ce3d00434f297995e8cae36a1ddf55542c04b013', prepare: [['npm', 'run', 'build']], run: [['test', 'test/core/**/*.test.mjs']] },
   yaml: { version: '2.9.1', repo: 'eemeli/yaml', commit: '1440ecd3d1bff41e4ac399f8f6839e810328bd16', run: [['jest', '--config', 'config/jest.config.js']] },
   terser: { version: '5.51.4', repo: 'terser/terser', commit: 'bd270d079070403e398df8a3b6652de0ed4dcc20', install: MOCHA_11, prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/compress.js'], ['mocha', 'test/mocha']], limit: 900 },
-  'uglify-js': { version: '3.19.3', repo: 'mishoo/UglifyJS', commit: '3ea33afc72462a470466473208a33379b7204765', run: [['plain', 'node', 'test/compress.js'], ['plain', 'node', 'test/mocha.js']], limit: 900 },
+  // (takes 9 minutes with Node alone)
+  'uglify-js': { off: true, version: '3.19.3', repo: 'mishoo/UglifyJS', commit: '3ea33afc72462a470466473208a33379b7204765', run: [['plain', 'node', 'test/compress.js'], ['plain', 'node', 'test/mocha.js']], limit: 900 },
   busboy: { version: '1.6.0', repo: 'mscdex/busboy', commit: '9aadb7afbcb8c70c81c93b1018313c1b1835afb0', run: [['plain', 'node', 'test/test.js']] },
   jsonwebtoken: { version: '9.0.3', repo: 'auth0/node-jsonwebtoken', commit: 'ed59e76ea37a80f54b833668c02a5271984dcba3', run: [['mocha']] },
   msgpackr: { version: '2.1.6', repo: 'kriszyp/msgpackr', commit: '840392845c56337254c62d9a25a427addaf44b9d', prepare: [['npm', 'run', 'build']], run: [['mocha', 'tests/test**.*js', '-u', 'tdd']] },
