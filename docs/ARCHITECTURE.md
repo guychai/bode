@@ -36,7 +36,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
-| `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
+| `key_lists.blood` | `Object.keys`, `values`, `entries`, `assign` and `for…in` for ordinary objects, by shape |
+| `lists.blood` | Memory for the lists of new arrays, and copying from one to another |
 | `raw_iter.blood` | Going through arrays, typed arrays, sets, maps and strings without an iterator object |
 | `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
 | `pages.blood` | Short stops between collections, room for the tables, large pages for programs with a large heap |
@@ -84,8 +85,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
-- Arrays that machine code makes with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
-  `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`.
+- New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
+  `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
+  those who fill a new array use `fill`.
+- A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
+  is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
 
 ### Strings
@@ -1386,6 +1390,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
+| `jit_lists` | Arrays made of parts of others: spread, `slice`, `concat`, `Array.from`, the rest in a pattern |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
@@ -1563,6 +1568,10 @@ goes up, which tells everybody with an address in hand.
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
 What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
+
+**Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
+prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
+translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
