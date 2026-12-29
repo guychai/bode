@@ -9,6 +9,7 @@ const addon = require('./build/binding.node'), plain = require('./build/plain.no
 
 if (!isMainThread) {
   const { way, shared } = workerData;
+  if (way === 'bump') { fs.writeSync(1, `worker ${plain.bump(shared)} ${Atomics.load(shared, 1)}\n`); return; }
   const { busy } = way.startsWith('plain') ? plain : addon;
   if (way.endsWith('throws')) busy(shared, true); else busy(shared);
   fs.writeSync(1, 'WENT ON\n');
@@ -31,7 +32,16 @@ if (!isMainThread) {
     const r = spawnSync(process.execPath, [__filename, 'call', kind], { encoding: 'utf8' });
     console.log(kind, r.status, r.stdout, /undefined symbol: \S+/.exec(r.stderr)?.[0]);
   }
+  // the address of shared memory stays the same when a worker gets it, and takes no descriptor before that
+  const open = () => fs.readdirSync('/proc/self/fd').length, before = open(), many = [];
+  for (let i = 0; i < 50; i++) { many.push(new Int32Array(new SharedArrayBuffer(8 + i * 1000))); plain.bump(many[i]); }
+  console.log(open() - before, many.every((a) => a[0] === 1));
   (async () => {
+    const shared = many[49];
+    shared[1] = 7;
+    plain.bump(shared);
+    await new Promise((resolve) => new Worker(__filename, { workerData: { way: 'bump', shared } }).on('exit', resolve));
+    console.log(shared[0], plain.bump(), shared[0]);
     for (const way of ['plain', 'v8', 'plain throws', 'v8 throws']) {
       const shared = new Int32Array(new SharedArrayBuffer(4));
       const w = new Worker(__filename, { workerData: { way, shared } });
