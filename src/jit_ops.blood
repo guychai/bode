@@ -110,7 +110,7 @@ priv fn Jc.has_small(c: Jc, i: u64) -> bool {
 }
 
 /// The integer that slot `i` always is.
-priv fn Jc.const_int(c: Jc, i: u64) -> Option<i64> {
+pub fn Jc.const_int(c: Jc, i: u64) -> Option<i64> {
     if c.slots[i].at != AT_CONST || c.slots[i].ty != TY_INT { return .None }
     if c.slots[i].k is .Num(x) { .Some(x.to_i64()) } else { .None }
 }
@@ -220,6 +220,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .ArgAt => c.arg_at(vm),
         .GetEnv { hops, slot } => vm.jit_get_env(mut c, hops, slot, false),
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
+        .BigInt(a) => vm.jit_big_literal(mut c, a),
         .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
         .GetImport { cell, .. } => vm.jit_get_import(mut c, cell),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
@@ -264,9 +265,11 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .Add | .Sub | .Mul | .Div | .Mod => c.arith(),
         .Exp => c.power(),
         .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr => c.bits(),
+        .Inc | .Dec | .Neg | .BitNot if c.both_big(n - 1, n - 1) => vm.jit_big_one(mut c),
+        .ToNumeric if c.both_big(n - 1, n - 1) => { let slow = c.other_way(); c.compare_tag(n - 1, c.l.big.to_u8()); c.a.jcc(CC_NE, slow); next },
         .Inc | .Dec => { c.push_k(.Num(if c.op is .Inc { 1.0 } else { -1.0 })); c.op = .Add; c.inc() },
         .BitNot => { if c.const_int(n - 1) is .Some(v) { c.pop(); c.push_k(.Num((~v.to_i32()).to_f64())); return c.pc + 1 }; if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.a.extend32(d, d); c.pop(); c.push_int(d, 31); next },
-        .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, false); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.stuck(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
+        .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, false); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.plain_number(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
         .Neg => c.negate(),
         .ToStringOp => c.to_text(),
         .TypeOf => {
@@ -318,6 +321,22 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .ResumeMode(t) => c.resumed(t),
         _ => c.step(),
     }
+}
+
+/// The number that `+x` makes of a boolean, undefined or null in slot `i`, the top one.
+priv fn Jc.plain_number(mut c: Jc, i: u64) -> u32 {
+    let t = c.guess(i)
+    if (t != TY_BOOL && t != TY_UNDEF && t != TY_NULL) || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return c.stuck(i) }
+    if t != TY_BOOL || c.slots[i].at == AT_CONST {
+        let v = if t == TY_UNDEF { std.f64.NAN } else if c.slots[i].k is .Bool(true) { 1.0 } else { 0.0 }
+        c.pop()
+        c.push_k(.Num(v))
+        return c.pc + 1
+    }
+    let r = c.reg(i)
+    let d = c.take()
+    c.a.mov32(d, r)
+    c.done_int(1, d, 1)
 }
 
 /// An instruction that needs another type than slot `i` has.
@@ -454,6 +473,7 @@ priv fn Jc.arith(mut c: Jc) -> u32 {
         tb = c.guess(b)
     }
     if !is_num(ta) || !is_num(tb) {
+        if c.op is .Add | .Sub | .Mul { if c.both_big(a, b) { return c.big_arith(a, b) } }
         if c.op is .Add { let r = c.add_texts(); if r != NONE { return r } }
         return c.step()
     }
@@ -658,6 +678,7 @@ priv fn Jc.own_int32(mut c: Jc, i: u64, r: u8) -> u8 {
 priv fn Jc.bits(mut c: Jc) -> u32 {
     let b = c.top()
     let a = b - 1
+    if !(c.op is .Shr) && c.both_big(a, b) { return c.big_arith(a, b) }
     for i in [a, b] {
         if c.has_odd_int32(i) { continue }
         if c.guess(i) == TY_UNKNOWN { if c.noted(JR_COLD) < 2 { return c.unknown() }; c.presume(i, TY_NUM) }
@@ -807,6 +828,7 @@ priv fn Vm.jit_equal(mut vm: Vm, mut c: Jc, a: u64, b: u64, loose: bool) -> Cond
         c.a.bind(done)
         return flags(CC_E)
     }
+    if c.both_big(a, b) { c.big_compare(a, b); return flags(CC_E) }
     let sure = c.slots[a].ty > TY_SOME && c.slots[b].ty > TY_SOME
     if !sure && (c.noted(JR_TYPE) >= 2 || c.noted(JR_COLD) >= 2) { c.same_values(a, b, loose); return flags(CC_E) }
     if ta == TY_UNKNOWN || tb == TY_UNKNOWN { return unclear(CK_COLD) }
@@ -939,6 +961,9 @@ priv fn Vm.jit_condition(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
             let (ta, tb) = (c.guess(n - 2), c.guess(n - 1))
             if ta == TY_UNKNOWN || tb == TY_UNKNOWN { unclear(CK_COLD) } else if ta == TY_STR && tb == TY_STR && c.noted(JR_TYPE) < 3 {
                 if c.order_texts(n - 2, n - 1) { flags(match first { .Lt => CC_L, .Gt => CC_G, .Le => CC_LE, _ => CC_GE }) } else { unclear(CK_STEP) }
+            } else if c.both_big(n - 2, n - 1) {
+                c.big_compare(n - 2, n - 1)
+                flags(match first { .Lt => CC_L, .Gt => CC_G, .Le => CC_LE, _ => CC_GE })
             } else if !is_num(ta) || !is_num(tb) { unclear(CK_STEP) } else { c.compare_numbers(n - 2, n - 1, first) }
         },
         .StrictEq | .Eq => vm.jit_equal(mut c, n - 2, n - 1, first is .Eq),
@@ -1567,6 +1592,7 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     let f = vm.prop_getter(holder.to_u64(), at.to_u64())
     let .Obj(g) = f else { return c.step() }
     if vm.objs[g.to_u64()].kind is .Native { id, .. } && id >= N_TYPED + 20 && id <= N_TYPED + 22 && !own { return vm.jit_get_typed(mut c, holder, at, id - N_TYPED, keep) }
+    if vm.objs[g.to_u64()].kind is .Native { id, .. } && id > N_DATAVIEW && id <= N_DATAVIEW + 3 && !own { return vm.jit_get_data(mut c, holder, at, id - N_DATAVIEW, keep) }
     if vm.objs[g.to_u64()].kind is .Native { id: N_BUFFER_LENGTH, .. } && !own { return vm.jit_get_buffer_length(mut c, d, holder, at, keep) }
     // other native ones are done by the interpreter, which is just as fast
     let size: u32 = if vm.objs[g.to_u64()].kind is .Native { id, .. } { if id == N_MAP + 10 { 0 } else if id == N_MAP + 28 { 1 } else { return c.step() } } else { NONE }
@@ -3221,6 +3247,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if (id == N_STRING + 36 && argc == 2) || (id == N_STRING + 31 && argc == 1) { return vm.jit_change_text(mut c, base, id) }
     if ((id == N_NUMBER || id == N_GLOBAL + 4) && argc == 1) || (id == N_GLOBAL + 2 && (argc == 1 || argc == 2)) { return c.as_number(base, argc, id) }
     if id == N_TYPED + 50 || (id >= N_NODE + 81 && id < N_NODE + 99) || id == N_NODE + 225 || id == N_NODE + 219 { return vm.jit_on_bytes(mut c, base, argc, id) }
+    if id >= N_DATAVIEW + 10 && id < N_DATAVIEW + 50 { return vm.jit_data_method(mut c, base, argc, id) }
     if id == N_NODE + 80 && argc == 4 { return c.decode_bytes(base, id) }
     if id == N_NODE + 99 && argc == 3 { return c.decode_whole(base, id) }
     if id == N_NODE + 221 && argc == 7 { return vm.jit_encode_at(mut c, base, id) }
@@ -3228,6 +3255,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if id == N_NODE + 223 && argc == 4 { return vm.jit_view_bytes(mut c, base, id) }
     if id == N_NODE + 224 || id == N_TYPED + 54 { return vm.jit_part_view(mut c, base, argc, id) }
     if id == N_NODE + 46 && argc == 1 && c.object(x) != NONE { return vm.jit_kind_of(mut c, base) }
+    if (id == N_BIGINT + 1 || id == N_BIGINT + 2) && argc == 2 { return c.big_cut(base, id) }
     if id == N_BOOLEAN && argc == 1 { return c.to_boolean(base, id) }
     if id > N_NUMBER && id < N_NUMBER + 5 && argc == 1 { return c.what_number(base, id) }
     if id == N_FUNCTION_CALL && argc == 1 && c.object(base + 1) != NONE && c.object(x) != NONE {
