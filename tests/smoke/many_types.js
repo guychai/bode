@@ -69,6 +69,9 @@ const same = (a, b, what) => { if (!Object.is(a, b)) assert.fail(`${String(a)} i
   const strings = (s) => s; const s = strings`a${1}\u{41}b`; assert(Object.isFrozen(s) && Object.isFrozen(s.raw)); same(s.length, 2); same(s.raw[1], '\\u{41}b'); same(s[1], 'Ab');
   assert.deepStrictEqual(Object.getOwnPropertyDescriptor(s, 'raw'), { value: s.raw, writable: false, enumerable: false, configurable: false });
   assert.deepStrictEqual(Reflect.ownKeys(s), ['0', '1', 'length', 'raw']);
+  const site = () => strings`one ${1} of ${2}`, first = site(); for (let i = 0; i < 2000; i++) assert(site() === first); assert(strings`one ${1} of ${2}` !== first);
+  const { Script, createContext } = require('node:vm'), script = new Script('((s) => () => s`x${1}y`)((s) => s)'), of = [createContext(), createContext()].map((c) => script.runInContext(c)), made = of.map((f) => f());
+  for (let i = 0; i < 2000; i++) assert(of[i & 1]() === made[i & 1]); assert(made[0] !== made[1] && Object.getPrototypeOf(made[0]) !== Object.getPrototypeOf(made[1]) && made[0].raw[1] === 'y');
 }
 
 // getters, methods and `super` of many classes
@@ -87,5 +90,20 @@ const same = (a, b, what) => { if (!Object.is(a, b)) assert.fail(`${String(a)} i
   Object.defineProperty(base, 'names', { value: 41, configurable: true }); for (let i = 0; i < 130; i++) same(names(l[0]), 42);
   const odd = { __proto__: { get x() { return typeof this; } }, get x() { return super.x; } }; const x = Object.getOwnPropertyDescriptor(odd, 'x').get;
   for (let i = 0; i < 300; i++) { same(odd.x, 'object'); same(x.call(5), 'number'); same(x.call('t'), 'string'); }
+}
+
+// what `new` gives where the constructor returns something, from machine code, from the interpreter and from a function that is part of its caller's code
+{
+  const other = { other: true };
+  const makers = Array.from({ length: 11 }, (_, k) => new Function('other', 'slow', `return function K${k}(x) { this.x = x; this.k = ${k}; if (x % 7 === 3) return; if (x % 7 === 4) return other; if (x % 7 === 5) return ${k % 2 ? "'text'" : 5.5}; if (x % 7 === 6) return slow(this, x); ${k % 3 ? 'return null;' : ''} }`)(other, (t, x) => { if (x % 2) { try { throw t; } catch (e) { return x % 3 ? e : x; } } return x; }));
+  const make = (K, x) => new K(x), one = (x) => new makers[0](x), nested = (x) => [x, new makers[1](x), new makers[2](x + 1), x];
+  const right = (o, k, x) => { if (x % 7 === 4) return o === other; return o.x === x && o.k === k && Object.getPrototypeOf(o) === makers[k].prototype; };
+  for (let x = 0; x < 6000; x++) {
+    const k = x % 11; assert(right(make(makers[k], x), k, x), `${k} ${x}`); assert(right(one(x), 0, x)); const [a, b, c, d] = nested(x); assert(a === x && d === x && right(b, 1, x) && right(c, 2, x + 1));
+    const r = Reflect.construct(makers[k], [x]); assert(right(r, k, x)); same(makers[k].call({}, 5), k % 2 ? 'text' : 5.5);
+  }
+  class Base { constructor(x) { this.x = x; if (x % 3 === 1) return other; if (x % 3 === 2) return undefined; } } class Derived extends Base { constructor(x) { super(x); this.y = x; } } class Plain extends Base {}
+  for (let x = 0; x < 3000; x++) { const d = new Derived(x), p = new Plain(x); if (x % 3 === 1) assert(d === other && p === other && other.y === x); else assert(d.x === x && d.y === x && d instanceof Derived && p.x === x && p instanceof Plain); }
+  class Odd extends Base { constructor(x, y) { super(x); return y; } } for (let x = 0; x < 900; x += 3) { assert(new Odd(x).x === x); assert(new Odd(x, other) === other); assert.throws(() => new Odd(x, 5), TypeError); }
 }
 globalThis.gc?.();
