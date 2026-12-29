@@ -1561,8 +1561,8 @@ does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come
 calls `jit_outdate`.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
-could only be NaN. Integers are doubles too. For a while machine code wrote them as such, with the tag of numbers: that saves two conversions, but where a list holds integers and other
-numbers, each load has a branch that the CPU cannot foresee (a product of matrices took three times as long). A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
+could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
+holds integers and other numbers, each load has a branch that the CPU cannot foresee (a product of matrices took three times as long). A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
 bits in a floating point register; `store_cell` writes one, `unpack_value` and `pack_value` turn one into 16 bytes and back.
 
 **One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
