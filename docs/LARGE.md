@@ -146,7 +146,15 @@ CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` w
 | `hasOwnProperty`: a name that is not there | 130 | 10 | 11 |
 | `new Map()`, `new Set()` | 136, 116 | 50, 54 | 31, 29 |
 | `getOwnPropertyDescriptor` | 239 | 145 | 31 |
-| `bind` | 200 | 162 | 8 |
+| `bind` | 200 | 20 | 8 |
+
+| Programs with many strings | before | now | Node |
+|---|---|---|---|
+| beside a million live: `slice`, `split`, `exec`, ns | 136, 596, 479 | 81, 296, 309 | 14, 47, 86 |
+| the same: memory | 416 MB | 207 MB | 172 MB |
+| the same: a collection, and the longest stop between two, ms | 4.0, 4.9 | 3.5, 0.2 | |
+| a table of 120,000 rows from CSV, changed and written | 214 MB | 166 MB | 162 MB |
+| answers kept by the paths of parsed JSON | 170 MB | 108 MB | 115 MB |
 
 ## What is left
 
@@ -160,7 +168,7 @@ CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` w
   not parsed until they are called, as is done for the library (`lib_bodies`).
 - **Memory of tsc**: 253 MB against 223. Objects are still the largest part. What else is known: the ways to compile a function again (11 MB in tsc-big) could be packed as the exits are,
   bodies of functions could be let go while the rest of a file is still being parsed, and one byte per character would save 6 MB in tsc-big.
-- **Calls of natives that make objects** take 100 ns and more, where Node has them in machine code or sees that nobody keeps the object: `bind`, `next()` by hand (130 to 200, Node 1 to 12; `for...of` is not
+- **Calls of natives that make objects** take 100 ns and more, where Node has them in machine code or sees that nobody keeps the object: `next()` by hand (130 to 200, Node 1 to 12; `for...of` is not
   concerned), `groupBy`, `Object.create`.
 - **Exchanging** two variables by `[x, y] = [y, x]` makes an array (18 ns, Node 0.3, which sees that nobody keeps it).
 
