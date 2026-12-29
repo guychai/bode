@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views] [--every] [--keyless] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound] [--every] [--keyless] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -13,7 +13,7 @@
 //
 // --keyless: machine code is made as on machines whose memory has no protection keys (`grep pku /proc/cpuinfo`), where it is changed in another way.
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. Programs that Node cannot finish either, as they never end or need
@@ -27,7 +27,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -35,7 +35,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
+const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
 
 // ---------------------------------------------------------------- the generator
 
@@ -143,6 +143,14 @@ class Maker {
     for (let i = 0; i < n; i++) out += this.statement(d);
     return out;
   }
+  /** Functions bound to others and to `call`, called with all sorts of values; some are another one in each round. */
+  bound(d, pad) {
+    const r = this.r, v = () => r.of(['o', 'o', 's', 'arr', 'j', 'x', 'null', 'undefined', '"p"', '"q"', '1', 'j & 1 ? "p" : "z"', 'MIXED[j % 11]', '[j, 2]', 'inst']), args = () => Array.from({ length: r.int(4) }, v).join(', ');
+    const f = () => r.of(['b', 'b', 'b', 'BOUND[j % 14]', 'BOUND[j & 1]', `BOUND[${r.int(14)}]`]), use = () => r.of([() => `${f()}(${args()})`, () => `${f()}(${args()})`, () => `${f()}(${v()}, ${v()})`, () => `NATIVES[${r.of(['j % 7', String(r.int(7)), String(r.int(7))])}].call(${args()})`, () => `f(${args()})`])();
+    const step = () => r.of([() => `log(${use()})`, () => `z = ${use()}`, () => `if (${use()}) c++`, () => `log(typeof ${use()}, ${use()})`, () => `b = BOUND[${r.of(['j % 14', String(r.int(14))])}]`, () => `const w = Function.prototype.call.bind(NATIVES[${r.int(7)}]); log(w(${args()}))`])();
+    const all = Array.from({ length: 1 + r.int(3) }, () => `try { ${step()}; } catch (e) { log(e.name ?? e); }`);
+    return `${pad}{ let b = BOUND[${r.int(14)}]; const f = ${r.of(['BOUND', 'NATIVES'])}[${r.int(7)}]; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { ${all.join(' ')} } }\n`;
+  }
   /** What a search finds in lists that were filled from places where values of several types were, one after the other. */
   searched(d, pad) {
     const r = this.r, none = () => r.of(['null', 'null', 'undefined', 'undefined', 'true', 'false', 'k > 2', 'NaN', '-0', 'x']), thing = () => r.of(['{ k }', '"s" + k', 'k', 'k / 2', '[k]', 'o', 's', 'box.nothing', '3n']);
@@ -155,6 +163,7 @@ class Maker {
     if (r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
     if (r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
+    if (r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
     const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
@@ -1075,6 +1084,8 @@ require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { co
 const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
+const NATIVES = [Object.prototype.hasOwnProperty, Object.prototype.toString, String.prototype.charCodeAt, Array.prototype.slice, Array.prototype.indexOf, Math.max, Object.is];
+const BOUND = [...NATIVES.map((f) => Function.prototype.call.bind(f)), Function.prototype.call.bind(function (a) { return typeof this + typeof a; }), Function.prototype.call.bind(work), Math.max.bind(null, 3), Object.is.bind(null), Object.keys.bind(Object), Function.prototype.call.bind(Function.prototype.call), Function.prototype.apply.bind(Math.min, null)];
 const noNaN = (x) => { x = Number(x); return x === x ? x : 0; };
 // (the last four may be gone or too short)
 const LONGER = new ArrayBuffer(32, { maxByteLength: 64 }), DATAS = [new DataView(new ArrayBuffer(32)), new DataView(new ArrayBuffer(48), 5, 32), new DataView(new SharedArrayBuffer(40), 8), new DataView(new ArrayBuffer(9), 1),

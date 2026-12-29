@@ -1688,7 +1688,8 @@ are made in one go; the parts that are constants are copied, and plain methods a
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
 
-**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
+**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
