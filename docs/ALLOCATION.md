@@ -107,7 +107,7 @@ Least of three runs, or medians of pauses, large programs and latencies, on a ma
 
 ## Next
 
-- **Marking** is what is left of a pause: 0.7 ms for a small server, 1.3 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
+- **Marking** is what is left of a pause: 0.7 ms for a small server, 1.1 ms for Express, 35 ms in the TypeScript compiler with 330,000 objects alive. Only marking in steps would change that, and it needs a write barrier.
 - **Strings** take a slot, a block of memory and a visit when they are swept. Long texts are joined and cut without copies ([STRINGS.md](STRINGS.md)), short ones are not.
 - **Fetching ahead for objects that Blood code makes**: buffers, errors and promises, as machine code does it for its own.
 - **A second size of slot**, for objects of 4 to 12 values, if compilers are to gain more: a third of theirs have a second block.

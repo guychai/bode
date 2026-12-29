@@ -95,8 +95,11 @@ pub const CA_WHOLE: u8 = 10
 pub const CA_FUN: u8 = 11
 /// There is room for frames that are made late.
 pub const CA_ROOM: u8 = 12
-/// It is an array made here, with as many elements as `Jc.lists[v]` and none missing. Not after anything that may change an array's length.
+/// It is an array made here, with a known number of elements and none missing. Not after anything that may change an array's length. `v` says how many
+/// (`LIST_SAYS`: 8 bits), how many it has room for (8 bits), and above that which of `Jc.lists` tells what they are like. That number ends with the piece of
+/// code, but the versions of a function stay, so it is no part of what two paths have to agree on (`Fact.says`).
 pub const CA_LIST: u8 = 13
+pub const LIST_SAYS: u32 = 0xFFFF
 /// It is object `v`.
 pub const CA_SAME: u8 = 14
 /// The object is a set (v = 1) or a map (v = 0), and not a weak one.
@@ -120,6 +123,12 @@ pub struct Seen { at: u32 = NONE, id: u32 = NONE, v: u32 = 0 }
 @derive(Copy, Eq)
 pub struct Fact { kind: u8, slot: u32, v: u32, r1: u8, r2: u8, is: u32 = NONE }
 
+/// Whether `f` and `g` say the same, whatever the registers. They may come from different pieces of code.
+@inline
+pub fn Fact.says(f: Fact, g: Fact) -> bool {
+    f.kind == g.kind && f.slot == g.slot && f.is == g.is && (f.v == g.v || (f.kind == CA_LIST && (f.v ^ g.v) & LIST_SAYS == 0))
+}
+
 /// One translation of the code from `pc` on, for slots as given.
 pub struct Version {
     pc: u32
@@ -128,10 +137,16 @@ pub struct Version {
     /// Its address, or while it is being made 0 and its label.
     address: u64
     label: u32
-    slots: Vec<Slot>
+    slots: Vec<Expected>
+    /// The constants among them.
+    ks: Vec<Value>
     facts: Vec<Fact>
     tries: Vec<Try>
 }
+
+/// What a version expects of a slot, as in `Slot`; `k` is the place of a constant in `Version.ks`. Large programs have millions of these.
+@derive(Copy)
+pub struct Expected { k: u32, ty: u8, bits: u8, at: u8, reg: u8, dirty: bool }
 
 /// A handler of exceptions that `vm.handlers` does not have yet (jit_iter.blood): its instruction, and the last slot of what it gets, counted from
 /// where the locals of its function begin. `level` calls without a frame lead to that function.
@@ -173,6 +188,8 @@ pub struct JitFun {
     versions: Vec<Version>
     /// Where frames may come in: instruction and address.
     entries: Vec<(u32, u64)>
+    /// Those that are part of its code (`Jc.bodies`), for the pieces that are made later. The first is empty.
+    bodies: Vec<JitFun> = []
     /// By instruction: how often it was left for each of the JR_* reasons, 3 bits each.
     notes: Vec<u16>
     /// Side exits compiled so far.
@@ -254,9 +271,13 @@ pub const WAY_AWAIT: u8 = 3
 
 pub struct Way { label: u32, pc: u32, to: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u64, undef: bool, at: Level, outer: Vec<Level>, slots: Vec<Slot>, facts: Vec<Fact>, tries: Vec<Try> }
 
-/// A way whose code is only made when it is first taken (`Vm.jit_go_way`), in a function that is not part of another one's code. `owner` is that function and
+/// A way whose code is only made when it is first taken (`Vm.jit_go_way`). `owner` is the function whose code it belongs to, and
 /// `count` the number of slots; those that are not simply at home are in `JitState.late_slots` from `slots` on, and the facts likewise.
-pub struct Later { label: u32, owner: u32, pc: u32, to: u32, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u8, undef: bool, tries: Vec<Try> }
+pub struct Later { label: u32, owner: u32, inner: u32, proto: u32, pc: u32, to: u32, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, step: bool, fills: bool, how: u8, rare: bool, pops: u8, undef: bool, tries: Vec<Try> }
+
+/// Where such a way is in a function that is part of another one's code: that function, and which of `JitState.outers` are its callers. `Later.inner` is
+/// the number of this, NONE for the function itself. `Level.build` is a place in `JitState.builds` here.
+pub struct Inner { at: Level, outer: u32 }
 
 /// `Slot` for that, and which it is. `k` is the place of the constant in `late_k`, NONE for undefined.
 @derive(Copy)
@@ -334,6 +355,17 @@ pub struct Jc {
     returns: Vec<(u32, u32, u32)> = []
     /// Instructions of other functions in this piece.
     taken: u64 = 0
+    /// For `Later.inner`; `outer_at` is the number of the present callers in `outers`, NONE if they are not in it.
+    inners: Vec<Inner> = []
+    outers: Vec<Vec<Level>> = []
+    outer_at: u32 = NONE
+    /// Ways in functions that are part of this one are put off too (`JitState.late_in`).
+    lates: bool = false
+    /// Slots may be AT_SLOT, copies of what is in the home of another one. If not, `pop` need not look for them.
+    copies: bool = false
+    /// Versions made in this piece for functions that are part of it: which of `bodies`, and which of its versions. And how many bodies there were before.
+    made: Vec<(u32, u32)> = []
+    old_bodies: u64 = 1
     /// The same for the pieces that the function has already.
     spent: u64 = 0
     /// The function in `vm.jit.funs` that should not have been made part of its caller: the piece is made again without.
@@ -834,7 +866,11 @@ pub fn Jc.pop(mut c: Jc) {
     let i = c.top()
     if c.seen.at == i.to_u32() { c.seen = Seen {} }
     // a copy of it further down
-    for j in 0..i { if c.slots[j].at == AT_SLOT && c.slots[j].disp == i.to_i32() { c.box_up(j) } }
+    if c.copies {
+        let left = false
+        for j in 0..i { if c.slots[j].at == AT_SLOT { if c.slots[j].disp == i.to_i32() { c.box_up(j) } else { left = true } } }
+        c.copies = left
+    }
     c.release(i)
     c.slots.truncate(i)
 }
@@ -883,7 +919,7 @@ pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
     let r = c.register(i)
     if r != NO_REG { c.hold(r) }
     let s2 = Slot { from: id, dirty: true, ..s }
-    if s.at == AT_HOME { s2.at = AT_SLOT; s2.disp = i.to_i32() }
+    if s.at == AT_HOME { s2.at = AT_SLOT; s2.disp = i.to_i32(); c.copies = true }
     s2
 }
 
