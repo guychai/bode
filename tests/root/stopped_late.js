@@ -14,10 +14,15 @@ const pids = () => fs.readdirSync('/proc').filter((p) => { try { return /^\d+$/.
   let ended = false;
   stopped.on('exit', () => { ended = true; });
   const over = Promise.all(busy.map((b) => new Promise((f) => b.on('exit', f))));
+  // one that keeps the rights of before says whether it came to that: a remark, as nothing can be sure of it
+  const watcher = spawn('timeout', ['20', 'sh', '-c', `until grep -q '^Uid:.1' /proc/${process.pid}/status; do sleep 0.02; done; grep State: /proc/${pid}/status || echo gone`]), saw = [];
+  watcher.stdout.on('data', (b) => saw.push(b));
+  await new Promise((f) => setTimeout(f, 100));
   process.kill(Number(pid), 'SIGSTOP');
   process.setuid(1);
   await new Promise((f) => setTimeout(f, 100));
   await over;
+  console.log('# when the ids had changed, that one was', String(Buffer.concat(saw)).trim());
   console.log('uid', process.getuid(), 'stopped one ended', ended, 'others', pids().map((p) => /^Uid:.*$/m.exec(fs.readFileSync(`/proc/${p}/status`, 'utf8'))[0].replace(/\s+/g, ' ')).join());
   await well.terminate();
   console.log('terminated');
