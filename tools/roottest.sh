@@ -12,19 +12,10 @@ for p in open locked; do cp -L "$1" "$top/$p/node"; cp -L "$2" "$top/$p/bode"; c
 run() { dir=$(mktemp -d); chmod 777 "$dir"; status=0; (cd /; timeout 300 "$top/$1/$2" $flags "$top/tests/$3" "$dir" 2>&1) || status=$?; echo "exit $status"; rm -rf "$dir"; }
 for test in ids followers locked foreign; do
   place=open; [ $test != locked ] || place=locked
-  # C that changes the user by itself: workers as processes do not hear of that
-  flags= modes="0 1"; [ $test != foreign ] || { flags="--no-warnings --experimental-ffi"; modes=1; }
+  flags=; [ $test != foreign ] || flags="--no-warnings --experimental-ffi"
   run $place node $test.js > node.txt; echo "== $test"; cut -c1-300 node.txt
-  for threads in $modes; do
-    export BODE_THREADS=$threads
-    run $place bode $test.js > bode.txt
-    if diff node.txt bode.txt | cut -c1-600 > diff.txt; [ ! -s diff.txt ]; then echo "same with BODE_THREADS=$threads"; else cat diff.txt; echo "DIFFERENT with BODE_THREADS=$threads"; bad=1; fi
-  done
+  run $place bode $test.js > bode.txt
+  if diff node.txt bode.txt | cut -c1-600 > diff.txt; [ ! -s diff.txt ]; then echo "same"; else cat diff.txt; echo "DIFFERENT"; bad=1; fi
 done
-export BODE_THREADS=0; flags=
-run open bode stopped.js > bode.txt; cat bode.txt
-printf 'uid 1 stopped one ended true others Uid: 1 1 1 1\nterminated\nexit 0\n' | diff - bode.txt || { echo "DIFFERENT: a worker that does not answer"; bad=1; }
-run open bode stopped_late.js > bode.txt; cat bode.txt
-printf 'uid 1 stopped one ended true others Uid: 1 1 1 1\nterminated\nexit 0\n' > node.txt; grep -v '^#' bode.txt | diff node.txt - || { echo "DIFFERENT: a worker that stops answering during the change"; bad=1; }
 rm -f node.txt bode.txt diff.txt
 exit $bad

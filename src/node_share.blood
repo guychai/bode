@@ -1,10 +1,9 @@
-/// Sharing between threads. A worker thread is a process of its own (docs/ARCHITECTURE.md,
-/// "Workers"), so what threads share goes through the kernel: descriptors travel over sockets
-/// (SCM_RIGHTS), and a SharedArrayBuffer's bytes live in memory that both processes map.
-/// Threads of one process (thread.blood) do the same, with a mapping for each.
+/// Sharing between threads. Their engines know nothing of each other (docs/ARCHITECTURE.md, "Workers"), so what they
+/// share goes through the kernel: descriptors travel over sockets (SCM_RIGHTS), and a SharedArrayBuffer's bytes live
+/// in memory that each engine maps for itself.
 namespace bode
 
-/// A buffer slot whose memory other processes map. `cap` is the capacity its Vec was made with,
+/// A buffer slot whose memory other engines map. `cap` is the capacity its Vec was made with,
 /// `lock` the address of the mutex that serializes Atomics operations on it.
 @derive(Copy)
 pub struct SharedSlot { slot: u32, fd: i32, cap: u64, base: u64, lock: u64 }
@@ -18,47 +17,13 @@ pub fn Vm.shared_slot(vm: Vm, slot: u32) -> Option<SharedSlot> {
     .None
 }
 
-/// A buffer that is a mapping of its own, and the mapping's size. glibc gives a large block whole
-/// pages, with 16 bytes of header in front, so other memory can be mapped over the block (header
-/// included) without touching anything else; `free` then unmaps it as usual. It prefers free
-/// space it already has, though, so blocks from there are held until none is left.
-/// With `len`, the block starts with that many zeros, which take no memory yet.
-priv fn own_pages(cap: u64, len: u64, large: bool) -> (Vec<u8>, u64, u64) needs { Libc } {
-    let probe = new_memory()
-    let head: Vec<u8> = Vec.filled(16, 0u8)
-    let held: Vec<Vec<u8>> = []
-    let _ = Libc.mallopt(-3, 4096)
-    let out: Vec<u8> = []
-    let base: u64 = 0
-    let total: u64 = 0
-    while held.len() < 200000 && probe >= 0 {
-        let v: Vec<u8> = if len > 0 { Vec.filled(cap, 0u8) } else { Vec.with_capacity(cap) }
-        if len == 0 { v.push(0u8) }
-        let at = Libc.address_of(mut v, 0, 0)
-        v.truncate(len)
-        if at % PAGE == 16 {
-            let _ = try Libc.pwrite_at(probe, at - 16, 16, 0)
-            let _ = sys_read(probe, mut head, 0)
-            let size = word_at(head.view_of(), 8)
-            // IS_MMAPPED
-            if size & 2 != 0 && size & ~7 >= cap + 16 { out = v; base = at - 16; total = size & ~7; break }
-        }
-        held.push(v)
-    }
-    // From now on malloc leaves its limits alone, so they get values like those it finds itself, or those of a large heap. Otherwise each larger buffer would be
-    // mapped, cleared and unmapped again. (These are the limits of the whole process, threads and all.)
-    malloc_limits(large)
-    let _ = try Libc.close(probe)
-    (out, base, total)
-}
-
 /// The size of the mapping for `cap` bytes, with 16 in front, where malloc knows nothing of it.
 pub fn mapped_size(cap: u64) -> u64 { (cap + 16 + PAGE - 1) & ~(PAGE - 1) }
 
-/// As `own_pages`. With threads it is a plain mapping: malloc's limits are those of all threads, and an engine that ended leaves its thread so
-/// much free memory that a block of its own is hard to get. What malloc would say in front is there all the same.
+/// A buffer that is a mapping of its own, its address and the mapping's size, so that other memory can be mapped over it. Not a block of malloc: whose
+/// limits are those of all threads, and an engine that ended leaves its thread so much free memory that a block of its own is hard to get.
+/// What malloc would say in front is there all the same.
 priv fn Vm.shared_pages(vm: Vm, cap: u64, len: u64) -> (Vec<u8>, u64, u64) needs { Io } {
-    if !vm.node.own.on { return own_pages(cap, len, vm.pages.top != vm.pages.start) }
     let total = mapped_size(cap)
     let base = Libc.mmap_at(0, total, 3, 0x22, -1, 0)
     if base > ~4096u64 { return ([], 0, 0) }
@@ -68,8 +33,8 @@ priv fn Vm.shared_pages(vm: Vm, cap: u64, len: u64) -> (Vec<u8>, u64, u64) needs
     (v, base, total)
 }
 
-/// Slot `slot` has memory from `shared_pages`, which it must not free if that is a mapping.
-priv fn Vm.shared_slot_made(mut vm: Vm, slot: u32) { if vm.node.own.on { vm.bufs.foreign.insert(slot, NONE) } }
+/// Slot `slot` has memory from `shared_pages`, which it must not free.
+priv fn Vm.shared_slot_made(mut vm: Vm, slot: u32) { vm.bufs.foreign.insert(slot, NONE) }
 
 /// All shared memory goes, at the end of an engine in a thread.
 pub fn Vm.release_shared(mut vm: Vm) needs { Io } {
@@ -107,7 +72,7 @@ priv fn put_word(mut b: Vec<u8>, w: u64) {
 /// Where the mutex of a shared block is; 48 bytes after it is the length, if it is a WebAssembly memory.
 priv fn lock_place(base: u64, cap: u64) -> u64 { (base + 16 + (cap - LOCK_ROOM) + 63) & ~63 }
 
-/// Makes a SharedArrayBuffer's memory available to other processes: [fd, capacity, room].
+/// Makes a SharedArrayBuffer's memory available to other engines: [fd, capacity, room].
 pub fn Vm.share_buffer(mut vm: Vm, v: Value) -> Value needs { Io } fails { Throw } {
     let .Some(b) = vm.buffer_info(v) else { return .Undef }
     if vm.shared_slot(b.slot) is .Some(s) { if s.fd < 0 { fail vm.throw_type("This SharedArrayBuffer cannot be shared any more") }; return .Obj(vm.new_array([.Num(s.fd.to_f64()), .Num(s.cap.to_f64()), .Num((if vm.wasm_slot_room(b.slot) is .Some(r) && r > 0 { s.cap - LOCK_ROOM } else { 0 }).to_f64())])) }
@@ -191,7 +156,7 @@ pub fn Vm.slot_unused(mut vm: Vm, slot: u32) -> bool {
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == slot {
             vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next call of a function for messages
-            if vm.node.own.on { vm.bufs.stale_maps.push((vm.bufs.shared[i].base - 16, mapped_size(vm.bufs.shared[i].cap))) }
+            vm.bufs.stale_maps.push((vm.bufs.shared[i].base - 16, mapped_size(vm.bufs.shared[i].cap)))
             let _ = try vm.bufs.shared.swap_remove(i)
             return true
         }
@@ -199,7 +164,7 @@ pub fn Vm.slot_unused(mut vm: Vm, slot: u32) -> bool {
     true
 }
 
-/// Enters the critical section of a buffer shared with other processes; 0 when there is none.
+/// Enters the critical section of a buffer shared with other engines; 0 when there is none.
 pub fn Vm.lock_slot(vm: Vm, slot: u32) -> u64 needs { Libc } {
     if vm.bufs.shared.len() == 0 { return 0 }
     let .Some(s) = vm.shared_slot(slot) else { return 0 }
@@ -302,29 +267,6 @@ priv fn Vm.objects_under(mut vm: Vm, proto: u32) -> Value needs { Io } {
     .Obj(vm.new_array(move out))
 }
 
-/// A copy of this process that is not its child but that of its parent; 0 in the copy, or a negated errno. For a process with one thread.
-/// What fork() of the C library does beside the call has to be done here: the thread's number, which mutexes hold, and the list
-/// of mutexes that the kernel releases when a thread dies.
-priv fn fork_sibling() -> i64 needs { Io } {
-    let me = Native.thread_self()
-    let tid = errno_of64(try Libc.futex(186, 0, 0, 0, 0, 0, 0)).to_u32()
-    // its place in glibc's `struct pthread`, first where it is on x86-64
-    let at: u64 = me + 720
-    if peek32(at) != tid {
-        at = 0
-        for i in 0..512 { if peek32(me + i * 4) == tid { at = me + i * 4; break } }
-        if at == 0 { return -38 }
-    }
-    let list: Vec<u8> = Vec.filled(16, 0u8)
-    let place = Libc.address_of(mut list, 0, 0)
-    if errno_of64(try Libc.futex(274, 0, place, place + 8, 0, 0, 0)) != 0 { return -38 }
-    let (head, size) = (word_at(list.view_of(), 0), word_at(list.view_of(), 8))
-    // CLONE_PARENT | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD
-    let pid = errno_of64(try Libc.futex(56, 0x1208011, 0, 0, at, 0, 0))
-    if pid == 0 { let _ = try Libc.futex(273, head, size, 0, 0, 0, 0) }
-    pid
-}
-
 /// Gives back what is left of shared memory that the collector found to be no longer in use.
 @inline
 pub fn Vm.close_stale(mut vm: Vm) needs { Io } {
@@ -342,8 +284,8 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             if a0 is .Obj(o) && vm.objs[o.to_u64()].kind is .ArrayBuffer { .. } && !vm.is_shared_buffer(o) { vm.objs[o.to_u64()].class = CLASS_LOCKED_BUFFER }
             .Undef
         },
-        // compileLibrary(names): the functions of the library that wait to be called, or those named in a list of texts `module function ...`
-        179 => { if argc > 0 { vm.compile_likely(vm.bytes_list(vm.arg(base, argc, 0)))? } else { let _ = vm.compile_waiting(NONE, true)? }; .Undef },
+        // compileLibrary(names): the functions of the library that are named in a list of texts `module function ...`
+        179 => { vm.compile_likely(vm.bytes_list(vm.arg(base, argc, 0)))?; .Undef },
         // isOneByte(string)
         180 => {
             let .Str(s) = a0 else { return .Bool(false) }
@@ -410,21 +352,6 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
             if at == len { return if old < 0 { vm.fd_num(fd) } else { vm.num(fd) } }
             if old < 0 { let _ = try Libc.close(fd.to_i32()) }
             vm.num(if r < 0 { r } else { -28 })
-        },
-        // These three are only for workers that are processes, as are `fork_sibling` and `own_pages`.
-        // dieWithParent(): prctl(PR_SET_PDEATHSIG, SIGKILL)
-        190 => { let _ = try Libc.futex(157, 1, 9, 0, 0, 0, 0); .Undef },
-        191 => { let _ = Libc.signal(vm.int_arg(base, argc, 0).to_i32(), 1); .Undef },
-        // fork(from, to): fork_sibling(); in the copy descriptor `from` becomes `to`, unless it is negative
-        161 => {
-            vm.flush_out()
-            let pid = fork_sibling()
-            if pid == 0 {
-                vm.rng = random_seed(Libc.getpid().to_u64())
-                let (from, to) = (vm.int_arg(base, argc, 0).to_i32(), vm.int_arg(base, argc, 1).to_i32())
-                if from >= 0 && from != to { let _ = try Libc.futex(33, from.to_u64(), to.to_u64(), 0, 0, 0, 0); let _ = try Libc.close(from) }
-            }
-            vm.num(pid)
         },
         // setHeapLimit(bytes, thread); a thread may be over it already, a program gets its first collection before it is told so
         192 => {

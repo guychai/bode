@@ -4,7 +4,7 @@
 //
 //   node tools/addontest.mjs [NAME...] [--bin PATH] [--timeout MS] [--rounds N]
 //
-// It needs a compiler for C and C++, and Node's headers from third_party/node. BODE_THREADS and BODE_GC are passed on.
+// It needs a compiler for C and C++, and Node's headers from third_party/node. BODE_GC is passed on.
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';

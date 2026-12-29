@@ -65,7 +65,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
-node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood, also with BODE_THREADS=0
+node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first

@@ -52,7 +52,7 @@ if (!isMainThread) {
     console.log('done');
   })();
 } else {
-  const env = { ...process.env, BODE_THREADS: '1', BODE_TEMPLATE: 'check' };
+  const env = { ...process.env, BODE_TEMPLATE: 'check' };
   // a limit of addresses, where tables are copied instead of mapped, and of the size of files, where there can be no template
   for (const [limit, copies] of [['', true], ['ulimit -v 16000000; ', true], ['ulimit -f 1000; ', false]]) {
     const r = spawnSync('/bin/sh', ['-c', `${limit}exec "$0" "$@"`, process.execPath, '--expose-gc', __filename, 'on'], { env, encoding: 'utf8' });

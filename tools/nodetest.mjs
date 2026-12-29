@@ -104,7 +104,7 @@ function notApplicable(src, flags) {
 
 const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
 // (of addresses, of which each worker thread takes some 800 MB)
-const MEM = process.env.BODE_TEST_MEM || (process.env.BODE_THREADS === '0' ? 3000000000 : 60000000000);
+const MEM = process.env.BODE_TEST_MEM || 60000000000;
 const PTY = ['python3', path.join(NODE_DIR, 'tools/pseudo-tty.py')]; // runs a program on a terminal
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
