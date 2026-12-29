@@ -1662,6 +1662,10 @@ calls `jit_outdate`.
 Where the closure that runs is known by its number, which is so for most methods and functions that were taken into the code of a caller, all scopes around it are known, not just
 the outermost one (`jit_closed_over`): constants of a factory or a class are constants in the code then, and so are the names of private members.
 
+What an ES module imports is a variable of another module, found when the modules are linked (`ImportCell`). The scope of that is `watched` too, so machine code reads the
+variable at its place, or has the value as a constant where nothing gives the name another one (`ImportCell.fixed`: `const`, and what `Compiler.is_unassigned` says of functions,
+classes and `let`). A member of a namespace object that is known is the same variable (`jit_get_member`). `tools/modulefuzz.mjs` looks after both.
+
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
 holds integers and other numbers, each load has a branch that the CPU cannot foresee (a product of matrices took three times as long). A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
