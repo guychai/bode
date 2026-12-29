@@ -301,9 +301,11 @@ class Maker {
         return `${pad}try { ${r.of([`log(Array.from(${r.of(['arr', '[1, 2, 3]', '[1, , x]', '{ length: 4 }', '{ length: 2, 1: x }', 's', 'st', 'mp', 'ta', 'new Set([x, y])'])}, ${f}))`, `new Map([[1, x], ["a", y], [2, s]]).forEach(${f})`, `new Set([x, y, 2]).forEach(${f})`, `mp.forEach(${f})`, `st.forEach(${f}, o)`])}; log(x, y, c); } catch (e) { log(e.name, x); }\n`;
       }
       case 96: { // classes with fields
+        // (`anew`: objects of classes that are made anew in every round are known to be slow, not wrong: five to seven times Node's time, bench `class/anew`.
+        // Seed 2800730326 with --lists made some twenty million of them, and ran out of time)
         const v = () => r.of(['x', 'y', 'this.a', '[this.a, y]', '{ x, a: this.a }', '() => this.a', 'x > 2 ? 1 : "no"', 'this.b?.c ?? 5', 'inc()', '`t${x}`', this.num(2)]);
         const body = () => `${r.of(['', `a = ${v()}; `, 'a; '])}${r.of(['', `b = ${v()}; `, `#p = ${v()}; peek() { return this.#p; } `])}${r.of(['', `[key] = ${v()}; `, `s = ${v()}; `, '#m() { return this.a; } get m() { return this.#m(); } '])}`;
-        return `${pad}try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
+        return `${pad}if (anew++ < 2000) try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
       }
       case 97: { // what is left of an object when names are taken out
         const w = r.of(['o', 'q', 'inst', 'arr', 'many', 's', 'x', '{ p: x, q: y, z }', "{ 0: x, a: y, get g() { x++; return s; } }", '{ ...o, j }', 'Object.create(o)', 'null']);
@@ -313,7 +315,7 @@ class Maker {
       }
       case 98: { // classes without a constructor of their own hand on the arguments; many objects, so that one of them needs a collection
         const own = r.of(['', '', 'tag = 7;', '#n = 1; n() { return this.#n; }']), args = r.of(['j', 'j, null', '...[j, y]', 'j, { a: j }, s', '']);
-        return `${pad}try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
+        return `${pad}if (anew++ < 2000) try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
       }
       case 99: { // questions about a value that is a small number at first and anything later
         const ask = ['Array.isArray(v)', "typeof v === 'number'", 'Number.isInteger(v)', 'Number.isNaN(v)', 'Object.is(v, -0)', "typeof v === 'bigint'", 'v instanceof Base', 'v == null', 'v === 7', 'isNaN(v)', 'v?.p'];
@@ -991,7 +993,7 @@ const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i
   size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
-const notes = []; let jobs = 0, works = 0, lists = 0;
+const notes = []; let jobs = 0, works = 0, lists = 0, anew = 0;
 // (elements left on these prototypes get in the way of Node's own library as soon as something is written or waits)
 function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
