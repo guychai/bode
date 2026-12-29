@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --kinds 92,150 | --hashes | --entries] [--every] [--keyless] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --kinds 92,150 | --hashes | --entries] [--every] [--jit WORDS] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -11,7 +11,7 @@
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
-// --keyless: machine code is made as on machines whose memory has no protection keys (`grep pku /proc/cpuinfo`), where it is changed in another way.
+// With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --hashes about what hash functions do, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--kinds', '--hashes', '--entries', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--kinds', '--hashes', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +37,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'),
-  HASHES = args.includes('--hashes'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
+  HASHES = args.includes('--hashes'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -1239,7 +1239,7 @@ function run(command, argv, mode, time = limit, piped = false) {
   return new Promise((done) => {
     // (to a file: Node loses what an 'exit' listener prints when it cannot be written at once)
     const text = join(dir, `out${runs++}`), fd = openSync(text, 'w+');
-    const child = spawn('/bin/sh', ['-c', `ulimit -d ${memory * 1024} && exec "$@"`, 'sh', command, ...argv], { env: { ...process.env, BODE_JIT: mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', `ulimit -d ${memory * 1024} && exec "$@"`, 'sh', command, ...argv], { env: { ...process.env, BODE_JIT: JIT && mode !== 'off' ? [mode, JIT].filter(Boolean).join(',') : mode }, stdio: ['ignore', piped ? 'pipe' : fd, 'pipe'] });
     let err = '', out = '', late = false, over = false;
     child.stdout?.setEncoding('utf8').on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
@@ -1265,7 +1265,7 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', `always,${EVERY}${KEYLESS}`, `always${KEYLESS}`, `check:0${KEYLESS}`], n = modes.length;
+  const modes = ['off', `always,${EVERY}`, `always`, `check:0`], n = modes.length;
   const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
   const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];
