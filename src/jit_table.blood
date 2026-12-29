@@ -18,6 +18,8 @@ const NAME_INDEX: u32 = 0x40000000
 const NAME_SYMBOL: u32 = 0x20000000
 /// Stands for every text that is no name of any property anywhere, and does not begin like a number.
 pub const NAME_NOWHERE: u32 = 0x3FFFFFFF
+/// Stands for the method that a template calls for the text of an object (`Vm.text_place`).
+pub const NAME_TEXT: u32 = 0x3FFFFFFE
 /// Longer texts are not looked up among the names.
 const NAME_UNITS: u64 = 64
 /// The object itself has it; for an assignment it is writable data as well.
@@ -87,8 +89,12 @@ pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 needs { Units } {
     }
 }
 
-/// As `Vm.locate_key`, for an index: only through objects that have such properties like any other.
+/// As `Vm.locate_key`, for an index: only through objects that have such properties like any other. An array has them when it is frozen, for example.
 priv fn Vm.locate_index(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> {
+    if vm.objs[o.to_u64()].kind is .Array { .. } {
+        let at = vm.find_prop(o, key)
+        return if at == NONE || vm.prop_flags(o.to_u64(), at.to_u64()) & F_ACCESSOR != 0 { .None } else { .Some((NONE, at)) }
+    }
     let cur = o
     loop {
         if !(vm.objs[cur.to_u64()].kind is .Ordinary | .Arguments) { return .None }
@@ -126,8 +132,8 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     let .Obj(o) = (if v is .Str(_) { Value.Obj(vm.intr[I_STRING_PROTO]) } else { v }) else { return false }
     if a == NONE { return false }
     let oi = o.to_u64()
-    if a & NAME_INDEX != 0 && vm.objs[oi].kind is .Array { .. } {
-        // only what is not there has to be known
+    if a & NAME_INDEX != 0 && vm.objs[oi].kind is .Array { .. } && (sets || vm.find_prop(o, place_key(a)) == NONE) {
+        // only what is not there has to be known, or that it is a property like any other
         let p = vm.proto_at(oi).obj_id()
         if p == NONE || !vm.protos_index_free(o) { return false }
         vm.jit.words[WORDS_PLAIN.to_u64()] = p.to_u64() | (vm.epoch.to_u64() << 32)
@@ -142,7 +148,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     let l = vm.jit.layout
     let name = if sets { a | NAME_SET } else { a }
     let (kind, holder, at, after): (u32, u32, u32, u32) = if a == A_LENGTH && !sets && vm.objs[oi].kind is .Array { .. } { (PL_LENGTH, 0, 0, 0) } else if a == A_LENGTH && !sets && vm.has_typed_length(o) { (PL_TYPED, 0, 0, 0) } else {
-        let .Some((h, idx)) = (if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else if sets { vm.locate_to_add(o, place_key(a)) } else { vm.locate_key(o, place_key(a)) }) else { return false }
+        let .Some((h, idx)) = (if a == NAME_TEXT { vm.text_place(o) } else if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else if sets { vm.locate_to_add(o, place_key(a)) } else { vm.locate_key(o, place_key(a)) }) else { return false }
         if sets {
             let own = h == NONE && idx != IC_ABSENT
             if own {
@@ -300,8 +306,9 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool,
     a.jmp_to(named)
     a.bind(array)
     let absent = a.label()
+    let behind = a.label()
     a.cmp_m(RCX, mem(RDX, l.o_elems.to_i32() + 8))
-    a.jcc(CC_AE, absent)
+    a.jcc(CC_AE, if own || sets { absent } else { behind })
     a.mov(RAX, RCX)
     a.shl_i(RAX, 3)
     a.add_m(RAX, mem(RDX, l.o_elems.to_i32()))
@@ -329,6 +336,12 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool,
         no_elements(mut a, l, RCX, zero)
         a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
         a.ret()
+        // elements of a frozen array are properties
+        a.bind(behind)
+        a.cmp32_mi(mem(RDX, l.o_count.to_i32()), 0)
+        a.jcc(CC_E, absent)
+        a.or32_i(RCX, NAME_INDEX.cast_signed())
+        a.jmp_to(named)
     } else {
         // a hole, or one more than there are: a plain array takes it if its prototypes have no elements and there is room
         a.cmp32_mi(mem(RDX, l.o_count.to_i32()), 0)
@@ -1046,7 +1059,8 @@ pub fn Vm.jit_sample(vm: Vm, o: u32, key: PropKey) -> Value needs { Units } {
             let p = vm.prop_at(cur.to_u64(), at.to_u64())
             return if p.flags & F_ACCESSOR != 0 { Value.Empty } else { p.value }
         }
-        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Undef }
+        // that it is not there says little, as `o` and `key` need not belong together: code for undefined would leave a sum to the interpreter for good
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Empty }
         cur = next
     }
     .Empty
@@ -1111,6 +1125,9 @@ pub fn Vm.jit_get_key(mut vm: Vm, mut c: Jc, keep: bool) -> u32 needs { Units } 
             let at = n / 2
             if key is .Num(x) && x >= 0.0 && x < n.to_f64() { at = x.to_u64() }
             sample = vm.objs[oi].elems[at].get()
+        } else if key is .Num(x) && x >= 0.0 && x < 4294967295.0 && vm.objs[oi].kind is .Array { .. } {
+            let at = vm.find_prop(o, .Idx(x.to_u32()))
+            if at != NONE { sample = vm.jit_sample(o, .Idx(x.to_u32())) }
         }
     }
     c.pops(if keep { 1 } else { 2 })

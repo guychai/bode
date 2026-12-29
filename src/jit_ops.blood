@@ -232,6 +232,8 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .CopyEnv => vm.jit_copy_env(mut c),
         .NewObject => vm.jit_new_object(mut c),
         .Regex { body, flags } => vm.jit_regexp(mut c, body, flags),
+        // the same array each time, once it is there
+        .TemplateObject(id) => if vm.templates.lookup((vm.realm.to_u64() << 32) | id.to_u64()) is .Some(o) { c.push_k(.Obj(o)); next } else { c.step() },
         .CopyDataProps => vm.jit_copy_props(mut c),
         .SetProtoLit => vm.jit_set_proto(mut c),
         .CopyRestBut(n) => vm.jit_copy_rest(mut c, n),
@@ -271,7 +273,8 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .BitNot => { if c.const_int(n - 1) is .Some(v) { c.pop(); c.push_k(.Num((~v.to_i32()).to_f64())); return c.pc + 1 }; if !c.has_int32(n - 1) { return c.stuck(n - 1) }; let r = c.int32(n - 1); let d = c.own_int32(n - 1, r); c.a.not32(d); c.a.extend32(d, d); c.pop(); c.push_int(d, 31); next },
         .ToNumeric | .Plus => { if c.guess(n - 1) == TY_UNKNOWN && c.noted(JR_COLD) >= 2 { c.presume(n - 1, TY_NUM) }; if c.guess(n - 1) == TY_STR && c.need(n - 1, TY_STR) { let d = c.number_of(n - 1, false); c.pop(); c.push_x(d); return next }; if !is_num(c.guess(n - 1)) { return c.plain_number(n - 1) }; let _ = c.need(n - 1, TY_NUM); next },
         .Neg => c.negate(),
-        .ToStringOp => c.to_text(),
+        .TextOf(t) => vm.jit_text_of(mut c, t),
+        .TextDone => c.text_done(),
         .TypeOf => {
             let t = c.guess(n - 1)
             if t == TY_UNKNOWN { return c.unknown() }
@@ -2440,7 +2443,10 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     let t = c.guess(i)
     if t == TY_UNKNOWN || c.guess(k) == TY_UNKNOWN { return c.unknown() }
     let f = c.object(k)
-    if f == NONE || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || t <= TY_SOME || t == TY_EMPTY { return c.step() }
+    // values of more than one type, which are looked at each time. (Copies of a function in others may each be left once before they are made anew)
+    let mixed = c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
+    // (and a class gets another shape when its first objects are made)
+    if f == NONE || c.noted(JR_SHAPE) >= 7 || c.noted(JR_TYPE) >= (if mixed { 7 } else { 3 }) || (t <= TY_SOME && !mixed) || t == TY_EMPTY { return c.step() }
     if !(vm.objs[f.to_u64()].kind is .Closure { .. } | .Native { .. }) { return c.step() }
     // Symbol.hasInstance is that of Function.prototype
     let cur = f
@@ -2461,8 +2467,6 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     if shape <= DICT_SHAPE || at == NONE { return c.step() }
     let q = vm.prop_at(f.to_u64(), at.to_u64())
     if q.flags & F_ACCESSOR != 0 || !(q.value is .Obj(_)) { return c.step() }
-    // values of more than one type, which are looked at each time
-    let mixed = t == TY_OBJ && c.noted(JR_TYPE) > 0 && c.slots[i].ty <= TY_SOME && c.slots[i].at != AT_CONST && c.slots[i].at != AT_REG
     if !c.need(k, TY_OBJ) || (!mixed && !c.need(i, if t == TY_INT { TY_NUM } else { t })) { return c.step() }
     let l = c.l
     let d = c.object_at(k)
@@ -2473,7 +2477,7 @@ priv fn Vm.jit_instance_of(mut vm: Vm, mut c: Jc) -> u32 {
     let other = c.side(JR_SHAPE)
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), kind.to_u8())
     c.a.jcc(CC_NE, other)
-    if t != TY_OBJ {
+    if t != TY_OBJ && !mixed {
         let out = c.side(JR_SHAPE)
         let from = c.value_in(d, at, RAX)
         c.cell_is(from, TY_OBJ)
@@ -2556,9 +2560,11 @@ priv fn Vm.jit_super_get(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     c.fills()
     c.any_object(i, slow)
     c.a.imm(RCX, a.to_i64())
+    let none = if c.at.base != 0 { slow } else { c.other_way() }
+    if none != slow { c.way_does(WAY_GETTER) }
     c.a.call_to(c.get_any)
     c.a.test(RAX, RAX)
-    c.a.jcc(CC_E, slow)
+    c.a.jcc(CC_E, none)
     c.a.mov(p, RAX)
     let sample = if o == NONE { Value.Empty } else { vm.jit_sample(o, .Atom(a)) }
     c.pops(3)
@@ -2885,11 +2891,23 @@ pub fn Jc.call_out(mut c: Jc, argc: u32, to: u64) -> u32 {
     // (a call that no return belongs to would have the processor guess wrong at every return of what comes next)
     if to == c.native { c.a.jmp_to(to) } else { c.a.call_to(to) }
     c.a.bind(on)
+    if news || to == c.construct { c.made_at(callee) }
     c.resumes[k].0 = on
     c.exits[k].depth = (depth - argc.to_u64() - 1).to_u32()
     c.pops(argc.to_u64() + 2)
     c.push(Slot { ty: if news { TY_OBJ } else { TY_SOME } })
     c.pc + 1
+}
+
+/// `new` goes on here with what the constructor returned at `at`. If that is no object it is `this`, which is still in the frame that machine code has just
+/// left. (The interpreter does that itself before it goes on here.) Every place where machine code goes on after a constructor needs this: also
+/// where the interpreter did the instruction, as it lets machine code run for the constructor.
+pub fn Jc.made_at(mut c: Jc, at: Mem) {
+    let made = c.a.label()
+    c.a.cmp8_mi(at, c.l.obj.to_u8())
+    c.a.jcc(CC_E, made)
+    c.transfer(at, mem(R12, (c.l.frame_size + c.l.f_this).to_i32()))
+    c.a.bind(made)
 }
 
 /// Function.prototype.call of a closure: what is under the arguments is a call already, one place further up. It moves down, and the present instruction
@@ -3067,22 +3085,25 @@ priv fn Vm.jit_apply_any(mut vm: Vm, mut c: Jc, base: u64, from: u64, id: u32) -
     c.pc + 1
 }
 
-/// GetProp and GetPropKeep after the shared code found no value: calls the getter that it noted, or leaves the instruction to the interpreter.
+/// GetProp, GetPropKeep and GetSuper after the shared code found no value: calls the getter that it noted, or leaves the instruction to the interpreter.
 pub fn Jc.call_getter(mut c: Jc) -> u32 {
     let keep = c.op is .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. }
     let slow = c.other_way()
     c.fills()
     c.a.cmp64_mi(mem(R15, WORDS_GETTER * 8), 0)
     c.a.jcc(CC_E, slow)
+    // (`super.x` has the object that it is asked for under the one where the look begins, and the name)
+    if c.op is .GetSuper { c.pops(2) }
     let i = c.top()
     let base = if keep { i + 1 } else { i }
+    // `this` is written like all else, not copied from where it was just written: the CPU would stall
+    if keep { c.push(Slot { ty: TY_SOME }) }
+    c.push_copy_of(i)
     c.flush(c.pc)
-    c.move_down(base + 1, i)
     c.a.load64(RCX, mem(R15, WORDS_GETTER * 8))
     c.a.load64(RAX, mem(RCX, 0))
     let l = c.l
     unpack_value(mut c.a, l, c.home(base), RAX)
-    while c.slots.len() < base + 2 { c.push(Slot { ty: TY_SOME }) }
     c.call_moved(base, 0)
 }
 
@@ -3555,22 +3576,8 @@ priv fn Jc.give_back(mut c: Jc) -> u32 {
         c.a.add_m(RDX, mem(R15, l.v_stack))
         to = mem(RDX, -32)
     }
-    let joined = c.a.label()
-    if !promised && !c.f.derived && c.slots[v].ty != TY_OBJ {
-        // `new` gives `this` unless an object is returned
-        let plain = c.a.label()
-        c.a.cmp8_mi(mem(R12, l.f_construct.to_i32()), 0)
-        c.a.jcc(CC_E, plain)
-        if c.slots[v].ty <= TY_SOME {
-            c.compare_tag(v, l.obj.to_u8())
-            c.a.jcc(CC_E, plain)
-        }
-        c.transfer(to, mem(R12, l.f_this.to_i32()))
-        c.a.jmp(joined)
-        c.a.bind(plain)
-    }
+    // (that `new` gives `this` unless this is an object is for its code, `Jc.made_at`: here every return of every function would have to ask)
     c.store_slot(to, v)
-    c.a.bind(joined)
     c.a.add64_mi(mem(R15, l.v_frames + 8), -1)
     c.a.load64(RDX, mem(R12, l.f_ret.to_i32()))
     c.a.sub_i(R12, l.frame_size.to_i32())
