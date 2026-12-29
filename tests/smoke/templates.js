@@ -1,5 +1,5 @@
 'use strict';
-// Worker threads made from a template of an engine (BODE_THREADS=1, src/template.blood): copies equal what they are copies of, know what they are
+// Worker threads made from a template of an engine (src/template.blood): copies equal what they are copies of, know what they are
 // themselves, and see nothing of each other. Starts itself again with the switch on, also where the system gives little.
 //
 //   ./bode tests/smoke/templates.js
