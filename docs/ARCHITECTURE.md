@@ -1391,6 +1391,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
+| `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -1502,6 +1503,8 @@ prints for each instruction where its code is, of which function it is and how m
 **Methods that stay.** Code that calls a method of a prototype would have to compare its value each time. Instead it *pins* the property (`jit_pin`): the flag `F_PINNED` makes
 every store go through `replace_prop_at`, which reshapes the prototype and so advances `vm.epoch`, and the code only looks at the epoch. A property that was changed once is `F_LOOSE` and never pinned
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
+To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
+whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
@@ -1549,6 +1552,13 @@ none of them can tell. `RunFields` calls it, so constructor and fields become on
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
 A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
 length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
+
+**Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
+read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
+way begins, on every way into a version, and after each instruction that wrote into an object; with `check:2` before every instruction. It compares each slot, copy, constant and fact with
+what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
+suites can run with it. `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
+what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
 
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
 
@@ -1608,7 +1618,7 @@ compiler refuses (very large patterns or sets) stays with the interpreter. The c
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
-what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
+what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
