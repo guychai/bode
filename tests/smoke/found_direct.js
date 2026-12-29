@@ -63,7 +63,7 @@ for (const n of [1, 2, 126, 127, 128, 129, 130, 180, 255, 256, 257, 600]) for (c
 }
 // between the halves of a pair: never with u and y, else also there
 class Own extends RegExp {}
-for (const source of ['\\B', '(?<!a)', '(\\B)|-', '', 'x*']) for (const f of ['u', 'yu', 'gyu', 'v', 'yv', 'gyv']) for (const s of ['ab𐐨c', 'a😀b😀', 'cat𐐀Ā']) for (const R of [RegExp, Own]) out.push(JSON.stringify([source, f, cut(s, new R(source, f))]));
+for (const source of ['\\b', '$', '(?!.)', '\\B', '(?<!a)', '(\\B)|-', '', 'x*']) for (const f of ['u', 'yu', 'gyu', 'v', 'yv', 'gyv']) for (const s of ['ab𐐨c', 'a😀b😀', 'cat𐐀Ā', 'abc', '--']) for (const R of [RegExp, Own]) out.push(JSON.stringify([source, f, cut(s, new R(source, f))]));
 for (const n of [32767, 32768]) { try { new RegExp('()'.repeat(n)); out.push('fine'); } catch (e) { out.push(e.message.slice(-20)); } }
 
 // arrays that are made have what arrays have, and strings are what others are
@@ -107,5 +107,5 @@ const { createHash } = require('crypto');
 // (made with Node: with an argument it prints them)
 const got = createHash('md5').update(out.join('\n')).digest('hex');
 if (process.argv[2]) console.log(out.join('\n'));
-else if (got !== '2c2bc7e2691dad38ccbafea2234fbcce') throw new Error(`other results: ${got}`);
+else if (got !== '6e50e3201d524728db83a2140d169097') throw new Error(`other results: ${got}`);
 else console.log('ok');
