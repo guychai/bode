@@ -1792,7 +1792,7 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
-`x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_turn`), also in a small function that became a part of its caller: one instruction. With two variables,
+`x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 
 **DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
