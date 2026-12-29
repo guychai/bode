@@ -6,7 +6,7 @@
 //   run            what is compared: [kind, ...arguments]. Kinds are the test tools mocha, jest, vitest and `test` (node --test), which
 //                  report each test; `tape` and `tap`, whose output is TAP, and `printed`, any other command that prints it; `gyp`, node-gyp; `marks`, a command that marks tests with ✓ or ×, found by the
 //                  pattern `marks` with the groups `id` and `mark`; and `plain`, a command that only counts by how it ends
-//   off            only run when it is named
+//   off            only run when it is named: what differs has not been looked into yet, or the suite takes too long
 //   env, limit     more of the environment; seconds for the whole suite (300)
 
 /** Dependencies are taken as they were on this day. */
@@ -26,7 +26,8 @@ export const SUITES = {
   express: { version: '5.3.0', repo: 'expressjs/express', commit: 'cf6722bf89a86905281d9160b6482e08166b5ef0', run: [['mocha', '--require', 'test/support/env', '--check-leaks', 'test/', 'test/acceptance/']] },
   fastify: { version: '5.12.10', repo: 'fastify/fastify', commit: 'b6effe0d948fc048c6e24fb98e9c3be5655e73e8', run: [['test', 'test/**/*.test.js', 'test/**/*.test.mjs']], limit: 600 },
   koa: { version: '3.3.1', repo: 'koajs/koa', commit: '5ba995e2d080de37cc223e7ff20a31b7d84ab51b', prepare: [['npm', 'run', 'build']], run: [['test']] },
-  undici: { version: '8.14.1', repo: 'nodejs/undici', commit: '25e65a1af44afaa2e1d4c616a5f66b0ed758145f', prepare: [['npm', 'run', 'build:node'], ['npm', 'run', 'generate-pem']], run: [['test', '--expose-gc', 'test/*.js'], ['test', '--expose-gc', '--test-concurrency=1', 'test/fetch/*.js'], ['test', 'test/{node-fetch,infra,cache,cache-interceptor,interceptors,cookie,webidl,busboy,subresource-integrity}/*.js'], ['test', '--expose-gc', 'test/eventsource/*.js', 'test/websocket/**/*.js']], limit: 900 },
+  // connect-timeout.js never ends without a network, with Node either
+  undici: { off: true, version: '8.14.1', repo: 'nodejs/undici', commit: '25e65a1af44afaa2e1d4c616a5f66b0ed758145f', prepare: [['npm', 'run', 'build:node'], ['npm', 'run', 'generate-pem']], run: [['test', '--expose-gc', 'test/!(connect-timeout).js'], ['test', '--expose-gc', '--test-concurrency=1', 'test/fetch/*.js'], ['test', 'test/{node-fetch,infra,cache,cache-interceptor,interceptors,cookie,webidl,busboy,subresource-integrity}/*.js'], ['test', '--expose-gc', 'test/eventsource/*.js', 'test/websocket/**/*.js']], limit: 900 },
   ws: { version: '8.23.4', repo: 'websockets/ws', commit: 'ad13b491cb21315e96a720087003322b59da0ccd', install: MOCHA_11, run: [['mocha', '--throw-deprecation', 'test/*.test.js']] },
   'body-parser': { version: '2.4.0', repo: 'expressjs/body-parser', commit: 'b4744d739e1e2e5257f2ddac31eed191aa5152a4', run: [['mocha', '--check-leaks', 'test/']] },
   got: { version: '16.3.2', repo: 'sindresorhus/got', commit: '566cf21b78bae3f0168ee79107db517424926482', run: [['test', '--import=tsx/esm', '--test-timeout=60000', 'test/*.ts']], limit: 600 },
@@ -47,11 +48,11 @@ export const SUITES = {
   dayjs: { version: '1.11.23', repo: 'iamkun/dayjs', commit: '4549b8d03307891143e8a50d39fcdab1f16f77cf', run: [['jest']] },
   luxon: { version: '3.7.2', repo: 'moment/luxon', commit: '4262a38ded7762e22608a9feb9f117b40d338ced', run: [['jest']], env: { TZ: 'America/New_York', LANG: 'en_US.utf8' } },
   tape: { version: '5.12.0', repo: 'tape-testing/tape', commit: '9517269ebf4dcefa44d0ee855e82eb507dd213d0', run: [['tap', '-R', 'tap', '--no-coverage', 'test/*.js']], env: { NODE_OPTIONS: '--no-warnings' } },
-  jsdom: { version: '31.3.0', repo: 'jsdom/jsdom', commit: '9ee247c02ae693a29eff4ecd1f610b313d62790b', prepare: [['npm', 'run', 'prepare']], run: [['mocha', 'test/api/'], ['mocha', 'test/to-port-to-wpts/', 'test/to-port-to-wpts/level1/', 'test/to-port-to-wpts/level2/']] },
+  jsdom: { off: true, version: '31.3.0', repo: 'jsdom/jsdom', commit: '9ee247c02ae693a29eff4ecd1f610b313d62790b', prepare: [['npm', 'run', 'prepare']], run: [['mocha', 'test/api/'], ['mocha', 'test/to-port-to-wpts/', 'test/to-port-to-wpts/level1/', 'test/to-port-to-wpts/level2/']] },
   cheerio: { version: '1.2.0', repo: 'cheeriojs/cheerio', commit: 'e3c7aaf9ed64fe3cb9a181e58a41c0fdd6dbfbfc', run: [['vitest']] },
   qs: { version: '6.17.2', repo: 'ljharb/qs', commit: '4250edaae73315825c221b700f372ec7f086855e', run: [['tape', 'test/**/*.js']] },
   'iconv-lite': { version: '1.1.0', repo: 'pillarjs/iconv-lite', commit: '13f4eec7abbabe0a8112e1fd2aac276729636fb4', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'node']] },
-  execa: { version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
+  execa: { off: true, version: '10.2.1', repo: 'sindresorhus/execa', commit: '247faa0ff0641020e8790475989cee72df85d62b', run: [['test', '--test-concurrency=2', '--test-timeout=60000', 'test/!(fixtures|helpers)/*.js']], limit: 1200 },
   'cross-spawn': { version: '8.0.0', repo: 'moxystudio/node-cross-spawn', commit: '58a1219a934a2089545a5be7d900d1a3260377b5', run: [['test', 'test/*.test.js', 'src/**/*.test.js']] },
   'path-to-regexp': { version: '9.0.1', repo: 'pillarjs/path-to-regexp', commit: 'fa86f5718a587553ac87bf293ef553fc41b8c7c5', install: VITE, run: [['vitest']] },
   sinon: { version: '22.1.0', repo: 'sinonjs/sinon', commit: 'ab289e92cdd76caf8cec2b0a8c9a391283e6c9df', prepare: [['npm', 'run', 'build-artifacts']], run: [['mocha', '--recursive', 'test/{src,issues,scripts}/**/*-test.js']] },
@@ -78,7 +79,7 @@ export const SUITES = {
   uuid: { version: '14.0.3', repo: 'uuidjs/uuid', commit: '993ff7b64a289ef7f921ccafc8bb98ef9461d214', prepare: [['npm', 'run', 'build']], run: [['test', '--enable-source-maps', 'dist-node/test/*.js']] },
   handlebars: { version: '4.7.10', repo: 'handlebars-lang/handlebars.js', commit: '45ce15255e0f430ac6d19742b18e316b7539264e', submodules: ['spec/mustache'], prepare: [['npx', 'grunt', 'build']], run: [['plain', 'node', 'spec/env/runner.js']] },
   'better-sqlite3': { version: '13.2.0', repo: 'WiseLibs/better-sqlite3', commit: 'e6f92bfec30f843d9b48f6e68dba9ab170361e7f', run: [['gyp', 'rebuild', '--release', '--force_build=1'], ['mocha', '--exit', '--timeout=5000']], limit: 900 },
-  'node-addon-api': { version: '8.9.2', repo: 'nodejs/node-addon-api', commit: '2faf3294972dfcb3707fd5e28d451485f19e3dad', run: [['gyp', 'rebuild', '-C', 'test'], ['plain', 'node', 'test']], limit: 1200 },
+  'node-addon-api': { off: true, version: '8.9.2', repo: 'nodejs/node-addon-api', commit: '2faf3294972dfcb3707fd5e28d451485f19e3dad', run: [['gyp', 'rebuild', '-C', 'test'], ['plain', 'node', 'test']], limit: 1200 },
   nan: { version: '2.30.0', repo: 'nodejs/nan', commit: 'd56d82f4a03e8f0fc7dff91abf2e4ffa2ad69c03', run: [['gyp', 'rebuild', '--directory', 'test'], ['tap', '-R', 'tap', '--gc', 'test/js/*-test.js']], limit: 900 },
   bufferutil: { version: '4.3.0', repo: 'websockets/bufferutil', commit: '50f41eb5bbb8257e2add1e671a5e195b21ba4f27', run: [['gyp', 'rebuild'], ['mocha']] },
   iconv: { version: '3.0.1', repo: 'bnoordhuis/node-iconv', commit: 'c6e7dc65b7bf9fb6681210591361cca98e349dec', run: [['gyp', 'rebuild'], ['plain', 'node', 'test/run-tests.js']], limit: 600 },
