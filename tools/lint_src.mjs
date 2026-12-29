@@ -20,31 +20,31 @@ function fieldsOf(text, name) {
   const body = new RegExp(`^(?:pub |priv )?struct ${name}(?:<[^>]*>)? \\{\\n(.*?)^\\}`, 'ms').exec(text)?.[1] ?? '';
   return [...body.replace(/\/\/.*$/gm, '').matchAll(/(?:^ {4}|, )([a-z]\w*): ([^=\n]*?)(?=,\s|\s*=|\s*$)/gm)].map(([, field, type]) => [field, type]);
 }
-// Parts of the engine that template.blood takes over field by field, and what lies there in tables that are copied with everything in them.
+// Parts of the engine that image_tables.blood takes over field by field, and what lies there in tables that are taken over with everything in them.
 const PARTS = { 'vm': 'Vm', 'vm.heap': 'Heap', 'vm.tidy': 'Tidy', 'vm.rx': 'RxState', 'vm.bufs': 'BufHeap', 'vm.node': 'NodeState' }, ITEMS = ['Obj', 'JsStr', 'FuncProto', 'ShapeInfo', 'Ic'], PLAIN = ['Op', 'Value'];
-/** A field that a copy of an engine lacks would only show later, somewhere else. */
-function lintTemplate(texts) {
-  const problems = [], file = texts.get('template.blood'), all = [...texts.values()].join('\n');
-  const say = (text) => problems.push(`src/template.blood: ${text}`), engine = /^fn Template\.engine.*?^\}/ms.exec(file)?.[0] ?? '';
+/** A field that an engine from the image lacks would only show later, somewhere else. */
+function lintTables(texts) {
+  const problems = [], file = texts.get('image_tables.blood'), all = [...texts.values()].join('\n');
+  const say = (text) => problems.push(`src/image_tables.blood: ${text}`), engine = /^fn Tables\.engine.*?^\}/ms.exec(file)?.[0] ?? '';
   for (const [at, name] of Object.entries(PARTS)) {
     const fields = fieldsOf(all, name).map(([field]) => field), fresh = [...file.matchAll(new RegExp(`^/// {5}new in ${at}: ([\\w ]+)`, 'gm'))].flatMap((m) => m[1].split(' '));
     if (fields.length < 5) say(`struct ${name} is not found`);
     for (const field of fields) {
       const set = new RegExp(`\\b${at.replace('.', '\\.')}\\.${field}(?: = |\\.push\\()`).test(engine) || `${at}.${field}` in PARTS;
-      if (!set && !fresh.includes(field)) say(`${at}.${field} is neither taken over in Template.engine nor named among what is new in each engine`);
+      if (!set && !fresh.includes(field)) say(`${at}.${field} is neither taken over in Tables.engine nor named among what is new in each engine`);
       if (set && fresh.includes(field)) say(`${at}.${field} is said to be new in each engine, but it is taken over`);
     }
     for (const field of fresh) if (!fields.includes(field)) say(`there is no ${at}.${field}`);
   }
-  const make = ['settle_for_copies', 'fill_template'].map((name) => new RegExp(`^fn Vm\\.${name}.*?^\\}`, 'ms').exec(file)?.[0] ?? '').join('\n');
+  const make = ['settle_for_copies', 'fill_tables'].map((name) => new RegExp(`^fn Vm\\.${name}.*?^\\}`, 'ms').exec(file)?.[0] ?? '').join('\n');
   for (const name of ITEMS) {
     const fields = fieldsOf(all, name);
     if (fields.length === 0 && !new RegExp(`struct ${name}\\b`).test(all)) say(`struct ${name} is not found`);
-    for (const [field, type] of fields) if (/\b(?:Vec|Map|Set|str|buf|Option|Bytes)\b/.test(type) && !new RegExp(`\\]\\.${field}\\)`).test(make)) say(`${name}.${field} has memory of its own, which Vm.fill_template does not make constant`);
+    for (const [field, type] of fields) if (/\b(?:Vec|Map|Set|str|buf|Option|Bytes)\b/.test(type) && !new RegExp(`\\]\\.${field}\\)`).test(make)) say(`${name}.${field} has memory of its own, which Vm.fill_tables does not make constant`);
   }
   const kinds = /^pub enum Kind \{\n(.*?)^\}/ms.exec(all)?.[1] ?? '';
   if (kinds === '') say('enum Kind is not found');
-  for (const [, name, inside] of kinds.matchAll(/^ {4}(\w+) ?[{(]([^\n]*)[)}],$/gm)) if (/\b(?:Vec|Map|Set|str|buf|Bytes)\b/.test(inside) && !make.includes(`.${name} {`)) say(`objects of kind ${name} have memory of their own, which Vm.fill_template does not look for`);
+  for (const [, name, inside] of kinds.matchAll(/^ {4}(\w+) ?[{(]([^\n]*)[)}],$/gm)) if (/\b(?:Vec|Map|Set|str|buf|Bytes)\b/.test(inside) && !make.includes(`.${name} {`)) say(`objects of kind ${name} have memory of their own, which Vm.fill_tables does not look for`);
   for (const name of PLAIN) if (!new RegExp(`@derive\\((?:\\w+, )*Copy\\b[^\\n]*\\n(?:///?[^\\n]*\\n)*(?:pub )?enum ${name}\\b`).test(all)) say(`${name} is no longer a plain value, but items of tables that are mapped have it`);
   return problems;
 }
@@ -66,7 +66,7 @@ export function lintSource(dir = src) {
       }
     });
   }
-  return [...problems, ...lintTemplate(texts)];
+  return [...problems, ...lintTables(texts)];
 }
 
 /** Ends the program if there is something. */

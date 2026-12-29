@@ -657,23 +657,14 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
-  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Its threads of the pool wait for the next engine that wants some.
-- **Templates** (`src/template.blood`, whose head says how lists are shared). To start an engine is to run the runtime's modules, with the same result for every worker
-  with the same options. So one worker leaves a copy of its tables behind before it hears what it is to run, and later ones begin with that: large
-  tables are mapped privately, so that only pages that are written to take memory, and texts and syntax trees are read in place, write-protected.
-  - *Who makes it.* The first worker of a program starts at once, and leaves a template only if others wait for it by the time it is ready; the second does not wait.
-    If none was made, the next worker with the same options makes it. There are places for four kinds of options (`fresh.keyOf` in `lib/internal/worker/fresh.js`);
-    a template goes when another takes its place or when no worker has run for ten seconds. Whatever the library does before the program begins must not depend
-    on anything outside that key.
-  - *What a copy must not share.* `copied` in `internal/moment` renews what is of one thread: random bytes, the environment, times. A module with such state adds itself there.
-    What the maker loads is loaded before it knows who it is: a module that copies the state of the thread when it loads takes it from `settledState()` of `internal/worker.js`,
-    which throws there. Without that a thread would take itself for the program and start threads without end. `tests/smoke/worker_state.js` checks what a thread knows of itself.
-  - *The file.* Templates lie in one file without a name. Its descriptor belongs to a thread that shares no descriptors with the others (`keep_file`), since programs
-    count theirs. Where the system refuses that, it is an ordinary descriptor; without a file, or with `ulimit -v`, tables are copied, and with a small `ulimit -f` there is no template.
-  - *Fields.* A new field of `Vm` or of a table is either set in `Template.engine` or named in the head of the file; `tools/lint_src.mjs` demands it. `BODE_TEMPLATE=check` compares each
-    copy with the engine that left the template and ends the program at a difference; `log` tells sizes and times.
-  - *Compiled ahead.* The maker compiles the functions that nearly every worker needs, those in `lib/internal/worker/warm.js`. `node tools/gen_warm.mjs ./bode` writes that list
-    anew; an old one costs time and nothing else.
+  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Free memory of the C library goes back to the system when half of
+  the workers are gone, and at most once a second otherwise, as all threads have to wait for that. Its threads of the pool wait for the next engine that wants some.
+- **The start.** A thread begins as the program did: `run_image` makes it an engine from the library's image (below), and `renew` in `internal/moment` finds out what is of this thread:
+  options, environment, times, random bytes. Then it waits for the message that says what it is to run. Each thread looks for itself whether its options fit the image (`misfit`), and
+  starts the slow way (`run_slowly`) if not, as all do when the program did not begin with the image.
+  - *What a module may copy.* Modules in the image are loaded before the thread knows that it is one. Such a module must not copy the state of the thread when it loads. `settledState()` of
+    `internal/worker.js` throws there; `worker_threads`, which is in the image, has its values set by `told`. Otherwise a thread would take itself for the program and start
+    threads without end. `tests/smoke/worker_state.js` checks what a thread knows of itself, `worker_copies.js` that it has nothing of another one.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
 - **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
   is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`). With `ulimit -v 3000000`
@@ -685,7 +676,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 
   | What | Why it is right |
   |---|---|
-  | Block of the process, idle threads, their next engine, pools, templates and the file that has them (`thread.blood`, `pool.blood`, `template.blood`) | Under its mutex; a template is read without it, and is write-protected and counted |
+  | Block of the process, idle threads, their next engine, pools (`thread.blood`, `pool.blood`) | Under its mutex |
+  | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
   | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
@@ -697,8 +689,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
   without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
 
-  What is made for all at first use (the file of the templates, the block and the libraries of addons) is made with the lock held from the look to the end, or, if that takes a wait, which gives the lock up, noted as begun before
-  it (`FILE_COMES`). ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
+  What is made for all at first use (the block and the libraries of addons) is made with the lock held from the look to the end. ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
 
   `blood build --tsan` makes a binary with ThreadSanitizer, which works, with `BODE_JIT=off` for the most part of it. `tools/threadstress.mjs` finds nothing with it but the bytes of descriptors and the pins, whose order it cannot see
   (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`). It also tells of programs that
@@ -1346,8 +1337,7 @@ before and after.
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
   ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing
-  says in `internal/moment` how it is given up and found out again. That is the one place for it: snapshots use it, and so do threads
-  that begin as a copy (`copied`). `forget` runs before writing, so that neither the arguments nor the values of the
+  says in `internal/moment` how it is given up and found out again. That is the one place for it: snapshots use it, and so does the library's image. `forget` runs before writing, so that neither the arguments nor the values of the
   environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
@@ -1359,12 +1349,13 @@ before and after.
 
 ## The library's image
 
-Programs do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format,
-`lib/internal/image.js` the list of modules in it and what the first function does.
+Programs and worker threads do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format, `src/image_tables.blood`
+the tables (its head says how lists are shared), `lib/internal/image.js` the list of modules in it and what the first function does.
 
-- **It is a template** ("Workers as threads") whose block lies in a file, at an address that is the same in every process (`IMAGE_BASE`), since its
+- **It is a block** with the tables of an engine, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
-  only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
+  only when it is written to. What each engine needs for itself is packed behind the block. All functions of the modules in it are compiled.
+- **Fields.** A new field of `Vm` or of a table is either set in `Tables.engine` or named in the head of `image_tables.blood`; `tools/lint_src.mjs` demands it.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
   one works the same and starts slower.
@@ -1374,7 +1365,7 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
   of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
-  `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.
+  `need` ends the program if the image is not used, `check` compares the tables, those of each thread as well, with a sum of those that were written.
 - **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
   surroundings, by binaries in two places, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
   and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
@@ -1390,6 +1381,11 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
 - **A module that decides something by an option while it loads** has decided it for every heap that goes on elsewhere, a user's snapshot included. So a check of
   security is made at each call (`guardedCall` in `lib/fs.js`), and defaults such as those of TLS are read again in `renew`. `tests/smoke/late_permission.js` and
   `late_options.js` start applications from snapshots with options that their snapshots were made without.
+- **Switches for globals** (`--experimental-websocket`, `--webstorage` and others) are a table in `lib/internal/globals.js`. It is gone through when the library loads and again in `renew`,
+  where it changes only what differs. A new switch belongs there and in `renewed`; `tools/imagetest.mjs` has a list of options that must not lead to the slow start.
+- **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
+  `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
+  `SSL_CERT_FILE` without).
 
 ## ShadowRealm
 
@@ -1430,6 +1426,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
+| `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
 **Frames are the interpreter's.** Machine code works on `vm.stack` and `vm.frames` as they are, and can leave before any
@@ -1541,6 +1538,8 @@ prints for each instruction where its code is, of which function it is and how m
 **Methods that stay.** Code that calls a method of a prototype would have to compare its value each time. Instead it *pins* the property (`jit_pin`): the flag `F_PINNED` makes
 every store go through `replace_prop_at`, which reshapes the prototype and so advances `vm.epoch`, and the code only looks at the epoch. A property that was changed once is `F_LOOSE` and never pinned
 again. So a value may be stored in place only where `flags & F_STORE == F_WRITABLE`, in machine code too.
+To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
+whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
 
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
@@ -1588,6 +1587,13 @@ none of them can tell. `RunFields` calls it, so constructor and fields become on
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
 A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
 length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
+
+**Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
+read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
+way begins, on every way into a version, and after each instruction that wrote into an object; with `check:2` before every instruction. It compares each slot, copy, constant and fact with
+what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
+suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
+what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
 
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
 
@@ -1651,7 +1657,7 @@ compiler refuses (very large patterns or sets) stays with the interpreter. The c
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
-what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways and in Node, and compares.
+what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 

@@ -261,7 +261,9 @@ priv fn Vm.jit_blank(mut vm: Vm, move own: JitFun) -> Jc needs { Io } {
     let f = own
     let bodies = std.mem.take(mut f.bodies)
     if bodies.len() == 0 { bodies.push(empty_fun()) }
+    vm.jit.numbered += 1
     Jc {
+        checking: vm.jit.checking, check_at: vm.jit.check, piece: vm.jit.numbered, first_check: vm.jit.checks.at.len().to_u32(),
         old_bodies: bodies.len(), spent: f.spent, began: if vm.jit.log { std.perf.now_ns() } else { 0 }, a: Asm.at(vm.jit.room + vm.jit.used), l: vm.jit.layout, f, owner: NONE, own: 0, old: 0, bodies,
         at: Level {},
         lazy: if vm.jit.writer != 0 { vm.jit.lazy } else { 0 }, lazy_way: if vm.jit.writer != 0 && !vm.jit.eager { vm.jit.lazy_way } else { 0 }, last_saves: (NONE, 0, 0, 0), rc: Vec.filled(32, 0u8), used: Vec.filled(32, 0u32), first_exit: vm.jit.links.len().to_u32(),
@@ -283,6 +285,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32) -> u64 needs { Io } {
         }
         for (b, v) in c.made { c.bodies[b.to_u64()].versions[v.to_u64()].address = c.a.address_of(c.bodies[b.to_u64()].versions[v.to_u64()].label) }
         c.drop_bodies()
+        if c.checking != 0 { vm.jit_keep_checks(mut c) }
         let stubs: Vec<Stub> = if c.lazy != 0 { vm.jit_keep_stubs(mut c) } else { [] }
         // those of the exit before
         let (from, to) = (NONE, NONE)
@@ -451,8 +454,9 @@ pub fn Vm.jit_write_exit(mut vm: Vm, id: u64, target: u64) -> u64 needs { Io } {
     at
 }
 
-/// Machine code for frame `fi`, which stands before `pc`. 0 if there is none.
-pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
+/// Machine code for frame `fi`, which stands before `pc`. 0 if there is none. `begins`: the function was just called, so that nothing is in its variables yet. A function
+/// may begin with a loop, whose later rounds come to the same place with other values, and have to get code of their own.
+pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { Io } {
     let proto = vm.frames[fi].proto
     let t = proto.to_u64() * JT_WORDS
     let fun = vm.jit.fun_of.lookup(proto) ?? NONE
@@ -463,18 +467,21 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
         vm.jit.fun_of.insert(proto, fun)
     }
     if vm.jit.funs[fun.to_u64()].realm != vm.realm { return 0 }
-    let known = vm.jit.funs[fun.to_u64()].entry_at(pc)
+    let start = vm.protos[proto.to_u64()].args_in_place * 2
+    // (whoever comes to the start of a function that does not begin with a loop has just been called)
+    let loops = vm.jit.funs[fun.to_u64()].ways[pc.to_u64()] == WAYS_LOOP
+    let at_start = pc == start && (begins || !loops) && vm.stack.len() - vm.frames[fi].locals.to_u64() == vm.protos[proto.to_u64()].nlocals.to_u64()
+    let place = if at_start && loops { AT_CALL } else { pc }
+    let known = vm.jit.funs[fun.to_u64()].entry_at(place)
     if known != 0 { return known }
     if vm.jit.pieces == 0 { return 0 }
     if vm.jit.funs[fun.to_u64()].entries.len() > 24 { vm.jit.table[t + JT_HEAT] = JIT_NEVER; return 0 }
-    let start = vm.protos[proto.to_u64()].args_in_place * 2
     if vm.jit.log || vm.jit.map {
         let p = vm.protos[proto.to_u64()]
         let from = if p.name == A_EMPTY || vm.jit.map { " from ${p.src_start} in ${vm.scripts[p.script.to_u64()].name}" } else { "" }
         vm.write_err("jit: ${vm.str_to_utf8(p.name)}#$proto at $pc of ${p.pos.len()}$from\n")
     }
     vm.jit.pieces -= 1
-    let at_start = pc == start && vm.stack.len() - vm.frames[fi].locals.to_u64() == vm.protos[proto.to_u64()].nlocals.to_u64()
     let arrives = at_start && !vm.protos[proto.to_u64()].is_generator
     let arrive = if arrives { vm.jit.room + vm.jit.used } else { 0 }
     let at: u64 = 0
@@ -482,7 +489,8 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
         let c = vm.jit_begin(fun, fi)
         if at_start {
             c.entry = true
-            if !c.f.derived { c.slots[0].ty = TY_SOME }
+            // (an arrow function in the constructor of a derived class may be there before its `this` is)
+            if !c.f.derived && vm.protos[proto.to_u64()].kind != FK_ARROW { c.slots[0].ty = TY_SOME }
             for i in c.f.placed.to_u64() + 1..c.fixed() { c.slots[i] = Slot { ty: TY_UNDEF, at: AT_CONST, k: .Undef, hint: .Undef } }
         }
         if arrives { vm.jit_arrive(mut c.a, proto) }
@@ -501,7 +509,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32) -> u64 needs { Io } {
         vm.jit.table[t + JT_HEAT] = JIT_NEVER
         return 0
     }
-    vm.jit.funs[fun.to_u64()].entries.push((pc, at))
+    vm.jit.funs[fun.to_u64()].entries.push((place, at))
     if at_start {
         let p = vm.protos[proto.to_u64()]
         let flags = (if p.strict { JF_STRICT } else { 0 }) | (if p.kind == FK_ARROW { JF_ARROW } else { 0 })
@@ -610,7 +618,7 @@ priv fn Vm.jit_ways(mut vm: Vm, mut c: Jc) needs { Units } {
         c.pc = w.pc
         for _ in 0..w.pops { c.pop() }
         if w.undef { c.push_k(.Undef) }
-        if w.step { vm.jit_step_way(mut c, w.how, w.fills) } else { vm.jit_path(mut c, w.to) }
+        if w.step { c.check(CHECK_STEP); vm.jit_step_way(mut c, w.how, w.fills) } else { vm.jit_path(mut c, w.to) }
     }
 }
 
@@ -642,14 +650,16 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
             let l = vm.jit.later[k]
             let (step, how, fills, to) = (l.step, l.how, l.fills, l.to)
             c.take_operands(l.pops, l.undef)
-            if step { vm.jit_step_way(mut c, how, fills) } else { vm.jit_path(mut c, to) }
+            vm.jit.pinned.clear()
+            if step { c.check(CHECK_STEP); vm.jit_step_way(mut c, how, fills) } else { vm.jit_path(mut c, to) }
             vm.jit_ways(mut c)
+            let again = vm.jit_lost_shapes(k) && !c.failed
+            if again { c.fault = 13; c.failed = true }
             let solid = c.solid
             let fits = vm.jit_fits_where(c)
             if solid != NONE { vm.jit_say_solid(c) }
             at = vm.jit_end(move c, begin)
-            if solid == NONE { break }
-            vm.jit_found_unfit(solid.to_u64(), fits)
+            if solid != NONE { vm.jit_found_unfit(solid.to_u64(), fits) } else if !again { break }
         }
     }
     if at == 0 {
@@ -665,6 +675,16 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
     }
     if once { vm.jit.used = used } else { vm.jit_redirect(id, at) }
     at
+}
+
+/// Whether making way `k` gave a shape to something that the frame has looked at already (`jit_pin`). Then the way has to be made again without what is no longer so.
+priv fn Vm.jit_lost_shapes(mut vm: Vm, k: u64) -> bool {
+    let (from, to) = (vm.jit.later[k].facts.to_u64(), vm.jit.later[k].facts_end.to_u64())
+    let lost = false
+    for old in vm.jit.pinned.clone() {
+        for j in from..to { if vm.jit.late_facts[j].kind == CA_SHAPE && vm.jit.late_facts[j].v == old { vm.jit.late_facts[j].kind = CA_WAS; lost = true } }
+    }
+    lost
 }
 
 /// The place in `JitState.went` of the jump at `pc` of function `proto`.
@@ -734,7 +754,8 @@ priv fn Vm.jit_begin_way(mut vm: Vm, k: u64) -> Jc needs { Io } {
     c.recount()
     c.rare = rare
     c.pc = pc
-    for i in 0..count.to_u64() { if c.is_live(live_at, i) { c.slots[i].hint = vm.jit_value_now(c.slots[i], i, fi) } }
+    // (not those that go at once: the interpreter may have dropped them before it came here, and the collector freed what they were)
+    for i in 0..count.to_u64() - vm.jit.later[k].pops.to_u64() { if c.is_live(live_at, i) { c.slots[i].hint = vm.jit_value_now(c.slots[i], i, fi) } }
     // the scope and `this` of those without a frame: what was noted may be gone since
     if inner != NONE {
         for j in 1..c.outer.len() { vm.jit_closure_now(c.slots.view_of(), mut c.outer[j]) }
@@ -806,6 +827,7 @@ priv fn Vm.jit_redirect(mut vm: Vm, id: u64, to: u64) needs { Io } {
 
 priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
     let pc = from
+    let first = true
     loop {
         // the room that is only checked for once
         if c.slots.len() > c.own + TEMPS_MOST { c.give_up(1) }
@@ -828,6 +850,8 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
             c.a.jcc(CC_S, label)
         }
         c.entry = false
+        if first { c.check(CHECK_START); first = false } else if c.checking == 2 || (c.wrote && c.checking == 1) { c.check(CHECK_OP) }
+        c.wrote = false
         if c.grows != NONE {
             // the call just made, or that this piece begins with
             let fun = c.grows
@@ -1028,7 +1052,12 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
             TY_ANY => { if s.ty > TY_SOME { k += better } },
             TY_SOME => { if s.ty == TY_ANY || s.ty == TY_EMPTY { return UNFIT }; if s.ty > TY_SOME { k += better } },
             TY_NUM => { if s.ty == TY_INT { k += 1 } else if s.ty != TY_NUM { if guess != TY_NUM && guess != TY_INT { return UNFIT }; k += 1 } },
-            TY_INT => { if s.ty == TY_NUM || guess != TY_INT { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
+            TY_INT => {
+                if s.ty == TY_NUM || guess != TY_INT { return UNFIT }
+                // (`conform` can make sure of 32 bits, not of fewer: what is calculated from it there may do without a look at the range)
+                if t.bits < 31 && (s.ty != TY_INT || s.bits > t.bits) { return UNFIT }
+                if s.ty <= TY_SOME { k += 1 }
+            },
             _ => { if guess != t.ty { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
         }
         if t.at == AT_CONST { if s.at != AT_CONST || !same_const(s.k, c.f.versions[v].ks[t.k.to_u64()]) { return UNFIT } }
@@ -1052,7 +1081,8 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
 /// Whether slot `i` is at home and of the same type here and in version `v`: the most frequent case by far, in which there is nothing to do.
 @inline
 priv fn Jc.rests(c: Jc, v: u64, i: u64) -> bool {
-    c.slots[i].at == AT_HOME && !c.slots[i].dirty && c.f.versions[v].slots[i].at == AT_HOME && c.slots[i].ty == c.f.versions[v].slots[i].ty
+    let (s, t) = (c.slots[i], c.f.versions[v].slots[i])
+    s.at == AT_HOME && !s.dirty && t.at == AT_HOME && s.ty == t.ty && (s.ty != TY_INT || s.bits <= t.bits)
 }
 
 /// Index of the fact that says the same, whatever the registers, or NONE.
@@ -1065,6 +1095,8 @@ priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
 priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
     let is_loop = c.f.ways[pc.to_u64()] == WAYS_LOOP
     c.settle()
+    // (what is on top came from a property on this path only)
+    c.seen = Seen {}
     if is_loop { c.drop_held(NONE) }
     c.drop_unnamed(is_loop)
     for i in 0..c.facts.len() { if c.facts[i].kind == CA_OPEN { c.facts[i].v = 0 } }
@@ -1101,6 +1133,7 @@ priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
     if n >= most { c.give_up(2); return false }
     c.pins = 0
     c.normalise(pc, is_loop, n, n + 1 == last)
+    c.check_from()
     let label = c.a.label()
     c.a.bind(label)
     let slots: Vec<Expected> = Vec.with_capacity(c.slots.len())
@@ -1114,6 +1147,7 @@ priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
     c.f.heads[pc.to_u64()] = (c.f.versions.len() - 1).to_u32()
     if c.at.body != 0 { c.made.push((c.at.body, c.f.heads[pc.to_u64()])) }
     c.moves += 1
+    c.check(CHECK_VERSION)
     true
 }
 
@@ -1253,6 +1287,7 @@ priv fn Jc.conform(mut c: Jc, v: u64) {
     c.shuffle(rs, false)
     for m in loads { c.fetch(m.dst, m.i.to_u64(), c.f.versions[v].slots[m.i.to_u64()].ty) }
     let to = c.f.versions[v].address
+    c.check_from()
     if to != 0 { c.a.jmp_to(to) } else { c.a.jmp(c.f.versions[v].label) }
 }
 
