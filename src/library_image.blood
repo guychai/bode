@@ -2,7 +2,7 @@
 ///
 /// It is a template (template.blood) whose block lies in a file and at an address that is the same in every process, as its lists name others by
 /// address. `BODE_IMAGE=write:FILE` makes one: bode starts as always, but instead of running a program it loads what programs need, forgets what it
-/// knows of the machine and the moment (lib/internal/moment.js), and writes the block with the rest of the template behind it, packed. `tools/gen_image.mjs`
+/// knows of the machine and the moment (lib/internal/moment.js), overwrites what items do not use, and writes the block with the rest of the template behind it, packed. `tools/gen_image.mjs`
 /// adds the file to the binary, in a segment of a type of its own. A program then maps the block and has an engine of its own, whose tables share
 /// their pages with the file until they are written to; `lib/internal/image.js` tells it what the machine and the moment are.
 ///
@@ -101,6 +101,7 @@ priv fn Template.write_rest(mut t: Template, mut b: Block, mut vm: Vm) -> buf<u8
     t.shapes.free_tables.pack(mut out)
     let steps: Vec<(ShapeStep, u32)> = []
     for (step, to) in t.shapes.steps.entries() { steps.push((step, to)) }
+    wipe(mut steps)
     put_items(mut b, mut steps, mut out)
     t.shapes.roots.pack(mut out)
     t.shapes.last.pack(mut out)
@@ -256,7 +257,100 @@ priv fn read_rest(bytes: [u8], file_at: u64) -> Template needs { Native, std.Uns
 /// `node:x` without the scheme.
 priv fn module_of(name: str) -> str { if name.starts_with("node:") { name[5..name.len()] } else { "" } }
 
+// ---------------------------------------------------------------- what an item does not use
+
+// A value of 16 bytes that is `undefined` uses one of them. In the others is what was there before, on the stack for the most part: addresses, and
+// anything else. That must not get into a file that others see, so it is overwritten with zeros. What an item uses is told by what `bind.Pack`
+// writes of it: a byte that can be zero without a difference there means nothing.
+
+@inline(never)
+priv fn packed_item<T: std.Storable + bind.Pack>(v: Vec<T>, i: u64) -> Vec<u8> {
+    let out: buf<u8> = std.buf.new()
+    v[i].pack(mut out)
+    out.view_of().to_vec()
+}
+priv fn same_item<T: std.Storable + bind.Pack>(v: Vec<T>, i: u64, was: Vec<u8>) -> bool {
+    let now = packed_item(v, i)
+    if now.len() != was.len() { return false }
+    for k in 0..now.len() { if now[k] != was[k] { return false } }
+    true
+}
+/// Item `i`, which has no lists now.
+@inline(never)
+priv fn wipe_item<T: std.Storable + bind.Pack>(mut v: Vec<T>, i: u64) needs { Native, std.Unsafe } {
+    let size = std.mem.size_of<T>()
+    let at = words_of(mut v)[0] + i * size
+    let was = packed_item(v, i)
+    let k: u64 = 0
+    while k < size {
+        // eight at once if that will do
+        let n = std.num.min(8, size - k)
+        let kept: [u8; 8] = [0; 8]
+        let any = false
+        for j in 0..n { kept[j] = peek8(at + k + j); any = any || kept[j] != 0 }
+        if any {
+            for j in 0..n { poke8(at + k + j, 0) }
+            if !same_item(v, i, was) {
+                for j in 0..n { poke8(at + k + j, kept[j]) }
+                for j in 0..n { if kept[j] != 0 { poke8(at + k + j, 0); if !same_item(v, i, was) { poke8(at + k + j, kept[j]) } } }
+            }
+        }
+        k += n
+    }
+}
+priv fn wipe<T: std.Storable + bind.Pack>(mut v: Vec<T>) needs { Native, std.Unsafe } { for i in 0..v.len() { wipe_item(mut v, i) } }
+
+/// All tables whose items have places that they do not use. (The rest are numbers.)
+priv fn Template.wipe(mut t: Template) needs { Native, std.Unsafe } {
+    let objs: Vec<Obj> = t.objs.open()
+    for i in 0..objs.len() {
+        let list = std.mem.take(mut objs[i].elems)
+        wipe_item(mut objs, i)
+        if list.len() > 0 { wipe(mut list); objs[i].elems = list }
+    }
+    forget(move objs)
+    let strs: Vec<JsStr> = t.strs.open()
+    for i in 0..strs.len() {
+        let list = std.mem.take(mut strs[i].own)
+        wipe_item(mut strs, i)
+        if list.len() > 0 { strs[i].own = list }
+    }
+    forget(move strs)
+    let protos: Vec<FuncProto> = t.protos.open()
+    for i in 0..protos.len() {
+        let (code, pos, stops) = (std.mem.take(mut protos[i].code), std.mem.take(mut protos[i].pos), std.mem.take(mut protos[i].stops))
+        let (scopes, vars) = (std.mem.take(mut protos[i].scopes), std.mem.take(mut protos[i].scope_vars))
+        wipe_item(mut protos, i)
+        if code.len() > 0 { wipe(mut code); protos[i].code = code }
+        if pos.len() > 0 { protos[i].pos = pos }
+        if stops.len() > 0 { protos[i].stops = stops }
+        if scopes.len() > 0 { wipe(mut scopes); protos[i].scopes = scopes }
+        if vars.len() > 0 { wipe(mut vars); protos[i].scope_vars = vars }
+    }
+    forget(move protos)
+    let code: Vec<Op> = t.code.open()
+    wipe(mut code)
+    forget(move code)
+    let shapes: Vec<ShapeInfo> = t.shape_info.open()
+    wipe(mut shapes)
+    forget(move shapes)
+    wipe(mut t.fused)
+    for i in 0..t.shapes.tables.len() {
+        let (keys, flags, index) = (std.mem.take(mut t.shapes.tables[i].keys), std.mem.take(mut t.shapes.tables[i].flags), std.mem.take(mut t.shapes.tables[i].index))
+        wipe_item(mut t.shapes.tables, i)
+        if keys.len() > 0 { wipe(mut keys); t.shapes.tables[i].keys = keys }
+        if flags.len() > 0 { t.shapes.tables[i].flags = flags }
+        if index.len() > 0 { t.shapes.tables[i].index = index }
+    }
+}
+
 // ---------------------------------------------------------------- making it
+
+/// BODE_IMAGE=write:FILE: this program starts again with nothing but `make:FILE` in its environment, whose names become strings that stay. Returns if there is nothing to write.
+fn start_image() needs { Io } {
+    let how = std.sys.Env.var("BODE_IMAGE") ?? ""
+    if how.starts_with("write:") { let _ = sys_execve(std.bytes.of_str("/proc/self/exe"), [std.bytes.of_str("bode")], [std.bytes.of_str("BODE_IMAGE=make:${how[6..how.len()]}")]) }
+}
 
 /// Writes the image of this engine, whose copies begin with a call of `start`. What went wrong, or "".
 fn Vm.write_image(mut vm: Vm, start: Value, file: str) -> str needs { Io } fails { Throw } {
@@ -280,6 +374,7 @@ fn Vm.write_image(mut vm: Vm, start: Value, file: str) -> str needs { Io } fails
     let b = Block { base: at, used: 4096, fd, at: 0, copier: Native.dlsym(0, c"memcpy") }
     let t = vm.fill_template(mut b, start)
     for i in 0..t.scripts.len() { if t.scripts[i].library { t.scripts[i].src = [] } }
+    t.wipe()
     let packed = t.write_rest(mut b, mut vm)
     let rest = packed.view_of().to_vec()
     let size = rest.len()
@@ -307,7 +402,7 @@ priv fn image_segment() -> (u64, u64) needs { Io } {
 /// An engine that has loaded the library, for a program with these arguments, or none.
 fn engine_from_image(args: Vec<std.bytes.Bytes>) -> Option<Vm> needs { Io } {
     let how = std.sys.Env.var("BODE_IMAGE") ?? ""
-    if how == "off" || how.starts_with("write:") || (std.sys.Env.var("BODE_DEV_LIB") ?? "") != "" { return .None }
+    if how == "off" || how.starts_with("make:") || (std.sys.Env.var("BODE_DEV_LIB") ?? "") != "" { return .None }
     // processes of workers
     if args.len() > 0 && (args[0].to_str() ?? "").starts_with("--bode-") { return .None }
     let (vm, why) = map_image(how == "check")
