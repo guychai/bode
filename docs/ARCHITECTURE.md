@@ -316,7 +316,8 @@ Marking runs only at safepoints (calls, backward jumps, closure creation) once
 global lexicals, jobs, templates, generator saves, `vm.handles`, and what a native has in its
 local variables: numbers on the native stack and in the registers that are those of living
 objects, strings or BigInts keep them (`stack_numbers` goes over the stack once and notes each number in a bitmap, from which
-`pin_objects` and `pin_stack` take theirs). Deep recursion makes that stack tens of megabytes long, so its size counts for when the next
+`pin_objects` and `pin_stack` take theirs). Symbols are numbered from `SYM_BASE` on, as small numbers are
+all over that stack and would keep some of them for no reason. Deep recursion makes that stack tens of megabytes long, so its size counts for when the next
 collection comes, like the living objects do. **What is in a `Vec` is not found: a native that holds a list
 of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
 stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
@@ -1525,7 +1526,7 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet) and not -0, otherwise as doubles.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
