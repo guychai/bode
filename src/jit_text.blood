@@ -5,7 +5,7 @@
 /// A link that is read is put together here, too.
 namespace bode
 
-const TEXT_MOST: u64 = 1024
+pub const TEXT_MOST: u64 = 1024
 /// Blood takes vectors of up to so many bytes in sizes of `room_for`, and larger ones as they are.
 const ROUNDED_MOST: u64 = 4096
 /// The end of a part that goes on to the end of the string.
@@ -15,6 +15,7 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.concat = 0
     vm.jit.slice = 0
+    vm.jit.trim = 0
     vm.jit.cases = [0; 2]
     let malloc = Native.dlsym(0, c"malloc")
     if l.packed != 0 && malloc != 0 {
@@ -27,6 +28,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit_shared_slice(mut a, make, false)
         vm.jit.substring = a.here()
         vm.jit_shared_slice(mut a, make, true)
+        vm.jit.trim = a.here()
+        vm.jit_shared_trim(mut a, vm.jit.slice)
         vm.jit.cases[0] = a.here()
         vm.jit_shared_case(mut a, make, false)
         vm.jit.cases[1] = a.here()
@@ -343,7 +346,7 @@ priv fn part_units(mut a: Asm, l: JitLayout) {
 }
 
 /// Copies rcx units from rsi to rdi, which both go on after them. Changes rax, rcx and xmm0.
-priv fn copy_units(mut a: Asm) {
+pub fn copy_units(mut a: Asm) {
     let few = a.label()
     let eight = a.label()
     let done = a.label()
@@ -684,6 +687,57 @@ priv fn Vm.jit_shared_slice(vm: Vm, mut a: Asm, make: u64, sub: bool) {
     a.imm(RAX, A_EMPTY.to_i64())
     a.bind(out)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// String eax without the white space at its start, if bit 0 of ecx is set, and at its end, for bit 1: its number in rax, or -1, also for text that is not ASCII there.
+/// Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_trim(vm: Vm, mut a: Asm, slice: u64) {
+    let l = vm.jit.layout
+    a.push(RSI)
+    a.push(RBX)
+    a.push(RAX)
+    a.times(RBX, RAX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(RDX, mem(RBX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RBX)
+    a.mov32(RBX, RCX)
+    a.imm(RCX, 0)
+    let fail = a.label()
+    let out = a.label()
+    for end in 0..2 {
+        let next = a.label()
+        let white = a.label()
+        let kept = a.label()
+        a.mov32(RAX, RBX)
+        a.and32_i(RAX, if end == 0 { 1 } else { 2 })
+        a.jcc(CC_E, kept)
+        a.bind(next)
+        a.cmp(RCX, RDX)
+        a.jcc(CC_AE, kept)
+        a.load16(RAX, if end == 0 { mem_x(RSI, RCX, 1, 0) } else { mem_x(RSI, RDX, 1, -2) })
+        a.cmp32_i(RAX, 32)
+        a.jcc(CC_E, white)
+        a.cmp32_i(RAX, 127)
+        a.jcc(CC_A, fail)
+        // 9 to 13
+        a.sub_i(RAX, 9)
+        a.cmp32_i(RAX, 4)
+        a.jcc(CC_A, kept)
+        a.bind(white)
+        if end == 0 { a.add_i(RCX, 1) } else { a.sub_i(RDX, 1) }
+        a.jmp(next)
+        a.bind(kept)
+    }
+    a.pop(RAX)
+    a.call_to(slice)
+    a.jmp(out)
+    a.bind(fail)
+    a.pop(RAX)
+    a.imm(RAX, -1)
+    a.bind(out)
+    a.pop(RBX)
+    a.pop(RSI)
     a.ret()
 }
 
@@ -1086,7 +1140,7 @@ priv fn Vm.jit_shared_number(vm: Vm, mut a: Asm) {
 /// Longer texts are searched by the native function.
 const SEEK_MOST: u64 = 256
 /// Where a text may be found: anywhere, at the start, or at the end.
-const SEEK_ALL: i64 = 0
+pub const SEEK_ALL: i64 = 0
 const SEEK_START: i64 = 1
 const SEEK_END: i64 = 2
 /// Anywhere, but from the end backwards.
@@ -1331,30 +1385,40 @@ pub fn Jc.seek_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     c.pc + 1
 }
 
-/// trim, trimStart and trimEnd where there is nothing to take away. NONE, with nothing done but checks, if it is to be called.
+/// trim, trimStart and trimEnd. NONE, with nothing done but checks, if it is to be called.
 pub fn Jc.trim_text(mut c: Jc, base: u64, id: u32) -> u32 {
-    if c.guess(base + 1) != TY_STR || !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
+    if c.trim == 0 || c.guess(base + 1) != TY_STR || !c.need_native(base, id) || !c.need(base + 1, TY_STR) { return NONE }
     let s = c.reg(base + 1)
     let l = c.l
-    let p = c.take()
+    let d = c.take()
     let slow = c.other_way()
     let done = c.a.label()
+    let cut = c.a.label()
     c.a.imul_i(RDX, s, l.str_size.to_i32())
     c.a.add_m(RDX, mem(R15, l.v_strs))
     c.a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    text_units(mut c.a, l, c.flat, d, RDX)
+    c.a.mov32(RAX, s)
     c.a.test(RCX, RCX)
     c.a.jcc(CC_E, done)
-    text_units(mut c.a, l, c.flat, p, RDX)
     // what is neither ASCII nor above the space may be white space
     for end in 0..2 {
         if (id == N_STRING + 26 && end == 1) || (id == N_STRING + 27 && end == 0) { continue }
-        c.a.load16(RAX, if end == 0 { mem(p, 0) } else { mem_x(p, RCX, 1, -2) })
-        c.a.sub_i(RAX, 33)
-        c.a.cmp32_i(RAX, 94)
-        c.a.jcc(CC_A, slow)
+        c.a.load16(RDX, if end == 0 { mem(d, 0) } else { mem_x(d, RCX, 1, -2) })
+        c.a.sub_i(RDX, 33)
+        c.a.cmp32_i(RDX, 94)
+        c.a.jcc(CC_A, cut)
     }
+    c.a.jmp(done)
+    c.a.bind(cut)
+    c.a.imm(RCX, if id == N_STRING + 26 { 1 } else if id == N_STRING + 27 { 2 } else { 3 })
+    c.a.call_to(c.trim)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
     c.a.bind(done)
-    c.drop_under(1)
+    c.a.mov32(d, RAX)
+    c.pops(2)
+    c.push_reg(TY_STR, d)
     c.pc + 1
 }
 
