@@ -102,6 +102,14 @@ const same = (a, b, what) => { if (!Object.is(a, b)) assert.fail(`${String(a)} i
     const k = x % 11; assert(right(make(makers[k], x), k, x), `${k} ${x}`); assert(right(one(x), 0, x)); const [a, b, c, d] = nested(x); assert(a === x && d === x && right(b, 1, x) && right(c, 2, x + 1));
     const r = Reflect.construct(makers[k], [x]); assert(right(r, k, x)); same(makers[k].call({}, 5), k % 2 ? 'text' : 5.5);
   }
+  // with another new.target, for a constructor that starts a generator, and where frames are left by an error or finished by the interpreter
+  class Target {} const steps = function* (o) { yield o; return 7; };
+  function Caller(x) { const g = steps(this); this.x = x; this.g = g.next().value; if (x % 4 === 1) return g.next().value; if (x % 4 === 2) return g; if (x % 4 === 3) { try { new Caller(-1 - x); throw x; } catch (e) { return e; } } if (x < 0) throw this; }
+  const caller = (x) => new Caller(x);
+  for (let x = 0; x < 4000; x++) {
+    const k = x % 11, r = Reflect.construct(makers[k], [x], Target); if (x % 7 === 4) assert(r === other); else assert(r instanceof Target && !(r instanceof makers[k]) && r.x === x);
+    const c = caller(x); if (x % 4 === 2) assert(c.next().value === 7 && !(c instanceof Caller)); else assert(c instanceof Caller && c.x === (x % 4 === 3 ? -1 - x : x) && c.g === c);
+  }
   class Base { constructor(x) { this.x = x; if (x % 3 === 1) return other; if (x % 3 === 2) return undefined; } } class Derived extends Base { constructor(x) { super(x); this.y = x; } } class Plain extends Base {}
   for (let x = 0; x < 3000; x++) { const d = new Derived(x), p = new Plain(x); if (x % 3 === 1) assert(d === other && p === other && other.y === x); else assert(d.x === x && d.y === x && d instanceof Derived && p.x === x && p instanceof Plain); }
   class Odd extends Base { constructor(x, y) { super(x); return y; } } for (let x = 0; x < 900; x += 3) { assert(new Odd(x).x === x); assert(new Odd(x, other) === other); assert.throws(() => new Odd(x, 5), TypeError); }
