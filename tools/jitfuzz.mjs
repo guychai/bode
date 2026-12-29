@@ -5,7 +5,8 @@
 //   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists] [--every] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
-// lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot.
+// lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
+// 13 has undeclared variables, arguments that are passed on and setters, and 14 calculates with many values at a time, in scripts with a time limit too.
 //
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
@@ -828,6 +829,66 @@ ${Array.from({ length: 4 + r.int(5) }, part).join('')}}
   }
 }
 
+/** Calculations with more values at a time than there are registers, into arrays of every kind; variables of scripts, and scripts with a time limit; patterns over whatever can be iterated; small constructors that return something. */
+class TightMaker {
+  // (bode's sines, logarithms and so on are not always the same as Node's in the last digit, so these are rounded)
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 970 + k); this.k = k; this.n = 0; }
+  /** The body of a function of `n` and a typed array `t`, with so many numbers, integers, booleans and texts. */
+  kernel() {
+    const r = this.r, many = [r.of([3, 6, 12, 18, 24]), r.of([2, 4, 9, 14]), r.of([1, 3, 6]), r.of([1, 2])], [d, i, b, s] = ['d', 'i', 'b', 's'].map((c, x) => () => c + r.int(many[x]));
+    const big = () => r.of(['2147483647', '-2147483648', '4294967295', '4294967296', '1e10', '1e15', '3', '-7', '1000']), small = () => r.of(['1', '2', '3', '7', '8', '16', '100', '-3', '0', '1000003']);
+    const one = () => r.of([
+      () => `${d()} = ${d()} ${r.of(['+', '-', '*', '/'])} ${d()};`, () => `${d()} = ${d()} * ${d()} + ${d()} * ${d()};`, () => `${d()} = (${d()} - ${d()}) * (${d()} + (${d()} - ${d()} * ${d()}));`, () => `${d()} = Math.${r.of(['round', 'floor', 'ceil', 'trunc', 'sqrt', 'abs', 'fround', 'sign'])}(${d()});`, () => `${d()} = Math.round(Math.${r.of(['sin', 'log', 'cbrt', 'exp', 'atan'])}(${d()} / 1e3) * 1e6);`,
+      () => `${d()} = Math.${r.of(['min', 'max', 'hypot'])}(${d()}, ${d()});`, () => `${d()} = ${i()};`, () => `${d()} += t[j${r.of(['', '', ' + 1', ' & 7'])}];`, () => `t[j] = ${d()};`, () => `t[${r.of(['j', 'j & 7', 'j + 3', i()])}] = ${i()};`, () => `u[j & 15] = ${r.of([d, i])()};`, () => `c8[j & 7] = ${i()} ${r.of(['- 9', '+ 200', '', '* 3'])};`,
+      () => `${i()} = (${i()} ${r.of(['+', '-', '*', '&', '|', '^', '<<', '>>', '>>>'])} ${i()}) | 0;`, () => `${i()} = ${d()} | 0;`, () => `${i()} = (${i()} % ${small()}) | 0;`, () => `${i()} = (${i()} % ${i()}) | 0;`, () => `${d()} = ${i()} + ${big()};`, () => `${d()} = ${i()} - ${big()};`, () => `${d()} = ${i()} * ${i()};`, () => `${d()} = -${i()};`,
+      () => `${i()} = Math.${r.of(['abs', 'sign', 'clz32', 'round', 'floor'])}(${i()}) | 0;`, () => `${i()} = Math.imul(${i()}, ${i()});`, () => `${i()} = t[j & 3] ${r.of(['| 0', '>> 1', '>>> 3', '& 255'])};`, () => `${i()}++;`, () => `${i()} = ${i()} >> ${r.int(33)};`, () => `${i()} = ${i()} >>> ${r.int(33)} | 0;`,
+      () => `${b()} = ${r.of([d, i])()} ${r.of(COMPARE)} ${r.of([d, i])()};`, () => `${b()} = !${r.of([d, i, b, s])()};`, () => `${b()} = Boolean(${r.of([d, i, s, () => `${d()} !== ${d()}`, () => `${d()} === ${d()}`])()});`, () => `${b()} = Number.${r.of(['isInteger', 'isNaN', 'isFinite', 'isSafeInteger'])}(${r.of([d, d, i, s])()});`, () => `${b()} = isNaN(${r.of([d, i, b, s, () => 'undefined', () => 'null'])()});`,
+      () => `if (${b()}) ${d()} = ${d()} + 1;`, () => `if (${d()} ${r.of(COMPARE)} ${d()}) { ${i()} = ${i()} + 1 | 0; } else { ${d()} = ${i()}; }`, () => `${d()} = ${b()} ? ${d()} : ${i()};`, () => `if (${b()} && ${i()} > ${i()}) continue;`, () => `${s()} = String.${r.of(['fromCodePoint', 'fromCharCode'])}(${i()} & ${r.of(['127', '0xffff', '0x1ffff'])});`, () => `${s()} = ${s()} + (${i()} & 3);`,
+      () => `if (${s()} < ${s()}) ${i()} = ${s()}.length;`, () => `${i()} = ${s()}.charCodeAt(${i()} & 1) | 0;`, () => `if (${s()}.length > 20) ${s()} = "x";`, () => `other(${r.of([d, i, b, s])()});`, () => `${d()} = same(${d()});`, () => `fs[j & 3] = () => ${r.of([d, i, b])()};`, () => `for (let q = 0; q < 3; q++) { ${d()} += q * ${d()}; ${i()} ^= q; }`, () => `try { ${d()} = maybe(j, ${d()}); } catch { ${i()} = ${i()} + 1 | 0; }`,
+    ])();
+    const names = [...'dibs'].map((c, x) => Array.from({ length: many[x] }, (_, y) => c + y)), start = [() => r.of(['0.5', 'n / 3', '-0', '1.5', 'n * 1.25', '1e9 + 0.5', 'NaN']), () => r.of(['0', '1', 'n', '-1', 'n * 7 | 0', '65535']), () => r.of(['true', 'false', 'n > 3']), () => r.of(['""', '"a"', '"b" + n'])];
+    return `let ${names.flatMap((l, x) => l.map((v) => `${v} = ${start[x]()}`)).join(', ')}; const c8 = new Uint8ClampedArray(8), u = new ${r.of(TYPED)}(16), fs = []; for (let j = 0; j < ${r.of(['n', 'n', 't.length', '40'])}; j++) { ${Array.from({ length: 3 + r.int(12) }, one).join(' ')} } return [${names.flat().join(', ')}, c8.join(), u.join(), fs.length && fs[0]?.()].map(exact).join();`;
+  }
+  calls(f) { const r = this.r; return `for (let i = 0; i < ${r.of([3, 30, 120])}; i++) h = hashed(h, ${f}(${r.of(['i & 15', 'i % 5', '12', 'i & 1 ? 9 : 9.5'])}, new ${r.of(TYPED)}(${r.of(['10', 'i & 15', '16'])}).fill(${r.of(['1', 'i', '1.5', '-3', '300'])})));`; }
+  tight() { return `const f = function tight(n, t) { ${this.kernel()} }; ${this.calls('f')}`; }
+  /** In a script, with variables that are neither local nor properties of the global object, maybe with a time limit. */
+  script() {
+    const r = this.r, id = `x${this.k}_${this.n++}`, limit = r.of(['', '{ timeout: 100000 }', '{ timeout: 100000 }']), e = () => r.of(['i', 'i * 0.5', '"s" + i', 'null', '[i]', `lex + 1`, 'fixed + i', '{ i }', 'i & 1 ? i : "t"']);
+    const inside = r.chance(0.5) ? `(function (exact, hashed, other, same, maybe) { let h = 0; const f = function (n, t) { ${this.kernel()} }; ${this.calls('f')} return h; })`
+      : `let lex = ${r.of(['0', '1.5', '"g"', '{}', 'null'])}; const fixed = ${r.of(['3', '2.5', '"c"', '[1, 2]', 'Symbol.iterator', '(q) => q'])}; class Made { constructor(v) { this.v = v; } } var loose_ = 0; function next_(i) { lex = ${e()}; loose_ = ${e()}; if (i === 50) late = 1; return [lex, typeof fixed, new Made(lex).v]; } if (tries_ & 1) { let late; } let late = 0; (function (exact) { let n = 0; for (let i = 0; i < 90; i++) { ${r.of(['lex = i;', 'n += lex | 0;', 'try { fixed = i; } catch { n++; }', 'next_(i);'])} n += next_(i).length + late; if (typeof fixed === "function") n += fixed(i); ${r.of(['', `lex = ${e()};`, `n += lex?.length ?? 1;`])} } return exact(n) + exact(lex); })`.replace(/\b(lex|fixed|Made|loose_|next_|late)\b/g, `$1${id}_`);
+    return `const id = globalThis.count${id} = (globalThis.count${id} ?? 0) + 1, code = ${JSON.stringify(inside)}.replaceAll(/${id}_/g, '${id}_' + id + '_').replaceAll('tries_', id), vm = require('vm');
+    h = hashed(h, vm.runInThisContext(code${limit && r.chance(0.5) ? `, ${limit}` : ''})(exact, hashed, other, same, maybe)); ${limit ? `h = hashed(h, vm.runInThisContext('(function () { const g = globalThis.held${id}; let n = 0; for (let i = 0; i < 300; i++) n += g(i); return n; })()', (globalThis.held${id} = (i) => { let n = 0; for (let j = 0; j < (i & 7); j++) n += j * i; return n; }, ${limit})));` : ''}`;
+  }
+  /** `const [a, b] = x` and other ways to take a few values of something, which is not always an array. */
+  take() {
+    const r = this.r, from = () => r.of(['"ab" + i', '"\\u{1f600}x\\ud800" + i', '/(a)(\\d)?/.exec("xa" + (i % 12))', '"a1b2".match(/[a-z]/g)', '"k=v" .split("=")', 'new Set([i, 1, "s"])', 'new Map([[i, 1], [2, [i]]])', 'new Map([[i, i]]).values()', 'Object.entries({ a: i, b: 2 })', '[i, [2, 3]]', 'new Uint8Array([i, 2, 3])', 'new Float64Array([i / 2, 2])', 'arguments', '[]', '(function* () { yield i; yield 2; yield 3; })()', 'Object.assign([1, 2], { more: 3 })', '[, i]', '[1, 2, 3].entries()']);
+    const way = r.of(['const [p, q] = x; h = hashed(h, [p, q]);', 'const [p = 7, , q = p] = x; h = hashed(h, [p, q]);', 'const [p, ...q] = x; h = hashed(h, [p, q]);', '[o.p, o["q"]] = x; h = hashed(h, o);', 'let n = 0; for (const v of x) { n++; if (n > 2) break; h = hashed(h, v); }', 'let n = 0; for (const [p, q] of [x, x]) n = p; h = hashed(h, n);', 'h = hashed(h, [...x, ...x]);', 'h = hashed(h, more(...x));', 'h = hashed(h, Math.max(...x));', 'for (const v of x) { h = hashed(h, v); }']);
+    const kinds = Array.from({ length: r.of([1, 1, 2, 3]) }, from);
+    return `const o = {}, f = function (x) { ${way} }; for (let i = 0; i < ${r.of([20, 90, 300])}; i++) try { f(${kinds.length > 1 ? `i < ${r.of([10, 60, 150])} ? ${kinds[0]} : ${kinds.at(-1)}` : kinds[0]}); } catch (e) { h = hashed(h, e.name); }`;
+  }
+  /** Constructors that return something, or call `super` in an arrow function, in a small function that is hot. */
+  made() {
+    const r = this.r, gives = () => r.of(['return v;', 'return v & 1 ? { v } : 1;', 'if (v > 5) return this;', 'return undefined;', 'return { v };', 'return this.w;', '']), id = r.of(['v', 'v + 1', '[v]', '"s"']);
+    const what = r.of([`function C(v) { this.v = v; ${gives()} }`, `class C { constructor(v) { this.v = v; ${gives()} } }`, `class A { constructor(v) { this.v = v; ${gives()} } } class C extends A { constructor(v) { ${r.of(['super(v);', 'const go = () => super(v); go();', 'const go = () => { super(v); return this; }; if (v < 90) go(); ', 'super(v); this.x = () => this.v;'])} ${gives()} } }`, `class A { v = ${id}; #p = 1; get p() { return this.#p; } } class C extends A { w = ${id}; constructor(v) { super(); this.x = v; ${gives()} } }`]);
+    return `var v = 3; ${what} const f = (${r.of(['v', 'v, w'])}) => ${r.of(['new C(v)', 'new C(v).v', '[new C(v), v]', 'typeof new C(v) + v', '{ const c = new C(v); return c.p ?? c.x ?? c.v; }', 'new C(v).constructor.name'])}; for (let i = 0; i < ${r.of([20, 120, 400])}; i++) try { h = hashed(h, f(${r.of(['i', 'i % 9', 'i & 1 ? i : { i }', 'i * 0.5', '"q"'])})); } catch (e) { h = hashed(h, e.name); }`;
+  }
+  /** Closures that keep the variables of rounds of a loop, beside many other values. */
+  rounds() {
+    const r = this.r, many = r.of([2, 6, 11]), all = Array.from({ length: many }, (_, x) => `k${x}`), some = () => r.of(all);
+    return `const f = function (n) { const fs = []; let ${all.map((v, x) => `${v} = ${r.of(['n', 'n + ' + x, '"t" + n', 'fs', 'n * 0.5', 'n > 2'])}`).join(', ')}; for (let i = 0, ${r.of(['m = n', 'm = n, z = [n]', 'm = n, y = 1.5, x = "s"'])}; i < m; ${r.of(['i++', 'i += 2', 'i++, ' + some() + ' = i'])}) { ${r.of(['if (i & 1) ', '', 'if (i > 6) '])}fs.push(() => ${r.of(['i', 'i++', '[i, m]', 'm + i', `[i, ${some()}]`])}); ${some()} = ${r.of(['i', some(), 'i + m', 'fs.length'])}; ${r.of(['', 'if (i === 5) continue;', 'try { maybe(i, 1); } catch { ' + some() + ' = i; }'])} } return [${all.filter((v) => v).map((v) => `typeof ${v} === "object" ? 0 : ${v}`).join(', ')}, ...fs.map((g) => g()), ...fs.map((g) => g())]; }; for (let i = 0; i < ${r.of([30, 150])}; i++) h = hashed(h, f(i % ${r.of([4, 9, 14])}));`;
+  }
+  make() {
+    const r = this.r;
+    const part = () => { const code = r.of([() => this.tight(), () => this.tight(), () => this.tight(), () => this.script(), () => this.take(), () => this.take(), () => this.made(), () => this.rounds()])(); return `  try { let h = 0; ${code}\n    log(h); } catch (e) { log(e.name); }\n`; };
+    return `function f${this.k}(a, b, c) {
+  const exact = (v) => v === 0 && 1 / v < 0 ? '-0' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+  let heard = 0; const other = (v) => { heard += typeof v === 'number' ? 1 : 2; }, same = (v) => v, maybe = (j, v) => { if (j % 7 === 6) throw j; return v * 2; };
+${Array.from({ length: 4 + r.int(4) }, part).join('')}  log(heard);
+}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 // (not by console.log: Node's own moves its arguments along a list, and loses one to a setter that the program gave Object.prototype at that index)
 const print = (line) => { process.stdout.write(line + '\\n'); };
@@ -991,16 +1052,16 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
-/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, one over copies and one over what grows by them. */
-const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, LOOSE = GROWS + 1, FUNCTIONS = LOOSE + 1;
+/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one each over copies, over what grows by them, over older and looser code, and over calculations with many values. */
+const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, LOOSE = GROWS + 1, TIGHT = LOOSE + 1, FUNCTIONS = TIGHT + 1;
 
 function program(seed, keepOnly) {
-  const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE], kept = (k) => !keepOnly || keepOnly.has(k);
+  const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE, TIGHT], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : LooseMaker)(seed, k).make();
-  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999);
+  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : k === LOOSE ? LooseMaker : TightMaker)(seed, k).make();
+  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999), tights = new Random(seed ^ 0xbbbbb);
   for (let round = 0; round < 4; round++) for (const k of plain) {
-    const from = k < PLAIN ? r : k === COPIES ? others : k === GROWS ? grows : looses, a = from.of(ARGS), b = from.of(ARGS);
+    const from = k < PLAIN ? r : k === COPIES ? others : k === GROWS ? grows : k === LOOSE ? looses : tights, a = from.of(ARGS), b = from.of(ARGS);
     if (kept(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
   for (const k of plain) if (!kept(k)) text += `function f${k}() { return ${k}; }\n`;
