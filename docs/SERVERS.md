@@ -156,14 +156,10 @@ Then the queue of jobs came into machine code, and functions became a part of th
 
 ## What remains, and why
 
-- **The code of the functions themselves**, a third of the time of Express: calls and access to properties. Integers in properties go through a double and back each time, as nothing says
-  what kind of value a property holds.
+- **The code of the functions themselves**, a third of the time of Express: calls and access to properties.
 - **Exits to the interpreter**: some 45 for a request of Express. Nearly all are natives that machine code leaves for: regular expressions, `JSON`, hashes, headers. A
   way to call Blood on top of the machine's stack would save about a third of each.
-- **Streams**: 1.7 to 2.7 times Node's time for a small piece through one stream, 5.4 times for a `pipeline` of three. There is no single place left that takes much of it: it is the code of the
-  streams themselves, spread over some twenty functions, with the integers in properties of the first point.
-- **Promises**: jobs run one after the other in machine code, and those that they queue as well ("Generators, async functions and promises" in [ARCHITECTURE.md](ARCHITECTURE.md)). What is left: `Promise.all`, `any` and
-  `race` of a few async functions (about 3 times Node's time), and an object with a `then` of its own (3.8 times).
+- **Streams and promises**: see "After the work on streams" below. What is left is the code of the functions themselves.
 - **The 99th percentile** was the collector, which marked for 3.5 ms and then freed 200,000 objects at once. It frees them in slices now ([ALLOCATION.md](ALLOCATION.md)): the longest stop of a small server is
   about 0.8 ms, of Express 1.5 ms, and the 99th percentile of Express went from 29 to 5.6 ms on a busy machine where Node had 7.1 (on a busier one from 31 to 12, Node 16). The figures of the table above are from before that.
 - **A server that has just started** answered its first 300 requests in the interpreter and then made the machine code for all of them at once. Now functions of a server are translated after 75 calls
@@ -182,3 +178,42 @@ Then the queue of jobs came into machine code, and functions became a part of th
 - **When the kind of load changes**, the longest answer is that to the first new request, for which modules are loaded: 11 ms with Express, as before; Node 5 to 8.
 - **From the layout of objects** these would help: the kind of value of a property known by shape; `length` and `name` of native functions made only when asked for;
   machine code for a typed array over an `ArrayBuffer`.
+
+# After the work on streams
+
+Taken on 2026-12-28 at the head of `feat/streams`. "Before" is `main` before it (648c308).
+
+| ns | before | now | Node |
+|---|---|---|---|
+| a piece of 64 bytes: read / written / through a `Transform` | 43 / 26 / 105 | 33 / 23 / 54 | 17 / 14 / 38 |
+| a piece of 64 bytes through a `pipeline` of three | 250 | 145 | 63 |
+| `Promise.all` / `race` of 10 async functions, each | 216 / 161 | 130 / 125 | 77 / 64 |
+| `await` of an object with a `then` | 227 | 67 | 74 |
+| `for await` over an async generator / an array | 107 / 54 | 101 / 53 | 82 / 96 |
+
+These are the least of many rounds. `pipeline` varies by a quarter from run to run, with what the first chunks happened to find: how its functions become one piece of machine code is told under
+"Calls without a call" in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+Whole servers gain little. Processor time of a request of a warm server in µs, the least of four rounds in turns, on a machine that was busy (so all three are higher than above):
+
+| | before | now | Node |
+|---|---|---|---|
+| `hello` | 26.4 | 25.4 | 18.2 |
+| JSON in and out | 43.2 | 41.5 | 25.7 |
+| Express | 95.1 | 95.0 | 51.9 |
+| `proxy` | 134.7 | 130.9 | 61.5 |
+| a file of 64 KB | 189.8 | 183.7 | 138.0 |
+
+The largest share of Express is the machine code of the functions themselves, 26 %, with no line above half a percent; the kernel has 24 %, natives 16 %, shared machine code 14 %, `malloc` 9 %, the collector 3 %.
+
+99th percentile and longest answer of warm servers in ms, worked out from the processor time of each request, medians of three runs:
+
+| | before | now | Node |
+|---|---|---|---|
+| `hello`, 5,000 a second, from the 15,000th request on | 0.19, 1.3 | 0.73, 7.2 | 0.31, 0.9 |
+| the same from the 21,000th on | 0.13, 1.2 | 0.11, 0.9 | 0.16, 0.4 |
+| Express, 1,500 a second, from the 7,500th on | 0.56, 2.0 | 0.74, 5.8 | 0.44, 0.8 |
+| the same from the 7,900th on | 0.59, 2.0 | 0.64, 1.9 | 0.44, 0.8 |
+
+What is longer now is that functions grow, once each, after 100,000 calls that were refused before: a piece of 60 to 90 KB takes 3 to 6 ms, and a `hello` server has four such functions, 10 ms together. Smaller
+limits did not make that clearly shorter, and `pipeline` needs the room. In runs of 8 seconds one more such stop of 4 ms came after that. Node compiles in another thread.
