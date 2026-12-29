@@ -1557,7 +1557,7 @@ length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends wit
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
 way begins, on every way into a version, and after each instruction that wrote into an object; with `check:2` before every instruction. It compares each slot, copy, constant and fact with
 what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
-suites can run with it. `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
+suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
 what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
 
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.

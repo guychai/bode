@@ -30,6 +30,28 @@ const programs = {
     for (let i = 0; i < 300; i++) { const [a, b = i, c = b] = [i]; const [d, e = 1] = of(...[a, 2].slice(i & 1)).values(); t += a + b + c + d + e; }
     return t;
   },
+  // `k ? o.a : o.b` used as a number at once: that number was taken for what o.a is, whichever it was
+  either() {
+    const f = (o, k) => ((k ? o.a : o.b) | 0) * 1000 + (o.a | 0);
+    const g = (o, k) => (k ? o.p : o.q).c * 1000 + o.p.c + o.q.c;
+    const h = (o, d) => ((o.a ?? d) | 0) * 1000 + (o.a | 0);
+    let bad = 0;
+    for (let i = 0; i < 6000; i++) {
+      const v = i % 100, k = i < 1500 ? i % 2 : i < 3000 ? 1 : i < 4000 ? 0 : i % 3 === 0;
+      if (f({ a: v, b: 200 }, k) !== (k ? v : 200) * 1000 + v) bad++;
+      if (g({ p: { c: v }, q: { c: 300 } }, k) !== (k ? v : 300) * 1000 + v + 300) bad++;
+      if (h({ a: k ? v : undefined }, 7) !== (k ? v * 1001 : 7000)) bad++;
+    }
+    return bad;
+  },
+  // an arrow function that is called before `super()`
+  early() {
+    class A { constructor() { this.a = 1; } }
+    let told = 0;
+    class B extends A { constructor(k) { const f = () => this, g = () => 1; if (k) { told += g(); try { f(); } catch { told++; } } super(); told += f().a; } }
+    for (let i = 0; i < 400; i++) new B(i & 1);
+    return told;
+  },
   // a list that grows by a copy
   lists() {
     const f = (m, x) => { let l = m > 3 ? [x, 1, x] : []; for (let i = 0; i < m; i++) l = [...l, i]; return l.length; };
