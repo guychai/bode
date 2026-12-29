@@ -1,4 +1,4 @@
-// The main thread ends at each moment of the end of another one: also when that has closed its connection, but its process has not ended yet.
+// The main thread ends at each moment of the end of another one: also when that has closed its connection, but its thread has not ended yet.
 const { Worker } = require('worker_threads');
 if (process.argv[2]) {
   const w = new Worker("require('worker_threads').parentPort.postMessage({})", { eval: true });
