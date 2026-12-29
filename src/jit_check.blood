@@ -1,0 +1,472 @@
+/// The JIT: for BODE_JIT=check, whether what a piece of machine code believes is so.
+///
+/// Most mistakes of a translator are beliefs that hold nearly always: a fact that should have been dropped, a register that somebody else took, a shape from
+/// before a store. The code goes on with them, and only another program, much later, goes wrong. So with this switch each version and the start of each piece and
+/// each way calls `vm.jit.check` first, with all registers as they are, and `jit_verify` compares every slot and every fact with the truth: the types, the
+/// constants, what is said to be at home as well, copies, and all of CA_*. With `check:2` that happens before each instruction. The first thing that is not
+/// so ends the process, with what it was and where. Besides, the homes of locals that nobody reads any more get a value that must not turn up again.
+///
+/// What is said here about each kind of fact is their definition: whoever adds one adds it here.
+namespace bode
+
+/// Where the code is that calls: the beginning of a piece or a way, a version, any instruction (`check:2`), or a way that begins with a step of the interpreter.
+pub const CHECK_START: u8 = 0
+pub const CHECK_VERSION: u8 = 1
+pub const CHECK_OP: u8 = 2
+pub const CHECK_STEP: u8 = 3
+
+/// Beside JIT_LAZY in what machine code leaves with: this is no exit, but one of `Checks.at`.
+pub const JIT_CHECK: u64 = 0x40000000
+/// The address after the call, and r12, r13 and r14 as they were.
+const WORDS_CHECK: i32 = 443
+const WORDS_BASE: i32 = 444
+/// Where the code came from that last went into a version: the instruction, and the piece.
+const WORDS_CAME: i32 = 447
+
+/// A place that calls. What was believed there is in the lists.
+@derive(Copy)
+pub struct CheckAt { proto: u32, pc: u32, owner: u32, piece: u32, what: u8, count: u32, slots: u32, slots_end: u32, facts: u32, facts_end: u32, levels: u32, levels_end: u32, seen: Seen }
+/// One of the functions that are active there (`Level`). `live` is about the instruction that it is at, as `JitFun.live`.
+@derive(Copy)
+pub struct CheckLevel { proto: u32, base: u32, low: u32, high: u32, scoped: bool, this_id: u32, live: u64 }
+
+/// `slots` are those that are not simply at home and of any type.
+pub struct Checks { at: Vec<CheckAt> = [], slots: Vec<LateSlot> = [], ks: Vec<Value> = [], facts: Vec<Fact> = [], levels: Vec<CheckLevel> = [] }
+
+pub fn Checks.clear(mut a: Checks) { a.at.clear(); a.slots.clear(); a.ks.clear(); a.facts.clear(); a.levels.clear() }
+
+// ---------------------------------------------------------------- while translating
+
+/// Lets the present state be looked at when the code gets here. It changes rax, rcx, rdx, xmm0, xmm1 and the flags, which nobody uses between two instructions.
+pub fn Jc.check(mut c: Jc, what: u8) {
+    if c.checking == 0 || c.failed { return }
+    let all = c.checks
+    let (slots, facts, levels) = (all.slots.len().to_u32(), all.facts.len().to_u32(), all.levels.len().to_u32())
+    for i in 0..c.slots.len() {
+        let s = c.slots[i]
+        if s.at == AT_HOME && s.ty == TY_ANY && s.from == NONE { continue }
+        let k = NONE
+        if s.at == AT_CONST { k = c.checks.ks.len().to_u32(); c.checks.ks.push(s.k) }
+        c.checks.slots.push(LateSlot { slot: i.to_u32(), from: s.from, disp: s.disp, k, ty: s.ty, bits: s.bits, at: s.at, reg: s.reg, dirty: s.dirty })
+    }
+    for f in c.facts { c.checks.facts.push(f) }
+    for j in 0..c.outer.len() {
+        let l = c.outer[j]
+        c.checks.levels.push(CheckLevel { proto: c.bodies[l.body.to_u64()].proto, base: l.base.to_u32(), low: l.low.to_u32(), high: l.high.to_u32(), scoped: l.scoped, this_id: l.this_id, live: c.bodies[l.body.to_u64()].live[l.next.to_u64()] })
+    }
+    c.checks.levels.push(CheckLevel { proto: c.f.proto, base: c.at.base.to_u32(), low: c.at.low.to_u32(), high: c.at.high.to_u32(), scoped: c.at.scoped, this_id: c.at.this_id, live: c.f.live[c.pc.to_u64()] })
+    let id = c.first_check.to_u64() + c.checks.at.len()
+    c.checks.at.push(CheckAt {
+        proto: c.f.proto, pc: c.pc, owner: c.owner, piece: c.piece, what, count: c.slots.len().to_u32(), slots, slots_end: c.checks.slots.len().to_u32(),
+        facts, facts_end: c.checks.facts.len().to_u32(), levels, levels_end: c.checks.levels.len().to_u32(), seen: c.seen,
+    })
+    c.a.imm(RAX, (id | JIT_CHECK).to_i64())
+    c.a.imm(RDX, c.slots.len().to_i64() - 1)
+    c.a.call_to(c.check_at)
+}
+
+/// Before the code goes into a version: says where it comes from.
+pub fn Jc.check_from(mut c: Jc) {
+    if c.checking == 0 { return }
+    c.a.store64_i(mem(R15, WORDS_CAME * 8), c.pc.to_i32())
+    c.a.store64_i(mem(R15, WORDS_CAME * 8 + 8), c.piece.to_i32())
+}
+
+/// Keeps the places of a finished piece.
+pub fn Vm.jit_keep_checks(mut vm: Vm, mut c: Jc) {
+    let (slots, facts, levels) = (vm.jit.checks.slots.len().to_u32(), vm.jit.checks.facts.len().to_u32(), vm.jit.checks.levels.len().to_u32())
+    let ks = vm.jit.checks.ks.len().to_u32()
+    for s in c.checks.slots { vm.jit.checks.slots.push(if s.k == NONE { s } else { LateSlot { k: s.k + ks, ..s } }) }
+    for k in c.checks.ks { vm.jit.checks.ks.push(k) }
+    for f in c.checks.facts { vm.jit.checks.facts.push(f) }
+    for l in c.checks.levels { vm.jit.checks.levels.push(l) }
+    for a in c.checks.at { vm.jit.checks.at.push(CheckAt { slots: a.slots + slots, slots_end: a.slots_end + slots, facts: a.facts + facts, facts_end: a.facts_end + facts, levels: a.levels + levels, levels_end: a.levels_end + levels, ..a }) }
+}
+
+/// The shared code for it: leaves as a way does whose code is still to be made (`lazy_way`), and `back` goes on after the call.
+pub fn Vm.jit_shared_check(mut vm: Vm, mut a: Asm) {
+    vm.jit.check = a.here()
+    a.pop(RCX)
+    a.store64(mem(R15, WORDS_CHECK * 8), RCX)
+    for (i, r) in [(0i32, R12), (1i32, R13), (2i32, R14)] { a.store64(mem(R15, (WORDS_BASE + i) * 8), r) }
+    a.jmp_to(vm.jit.lazy_way)
+}
+
+// ---------------------------------------------------------------- at run time
+
+/// What is found out about a place that called: the values of its slots, and which of these are not read any more.
+struct Found { slots: Vec<Slot>, values: Vec<Value>, dead: Vec<bool>, words: u64, objs: u64, base: u64, frame: u64 }
+
+/// Compares what the code at place `n` believes with what is so. Where it goes on.
+@inline(never)
+pub fn Vm.jit_verify(mut vm: Vm, n: u64) -> u64 needs { Io } {
+    let a = vm.jit.checks.at[n]
+    let l = vm.jit.layout
+    let words = Native.words_at(mut vm.jit.words, 0, 0)
+    let fi = vm.frames.len() - 1
+    let frame = vm.jit.words[WORDS_BASE.to_u64()]
+    let objs = vm.jit.words[WORDS_BASE.to_u64() + 1]
+    let base = vm.jit.words[WORDS_BASE.to_u64() + 2]
+    if objs != peek64(words.wrapping_add(l.v_objs.to_i64().cast_unsigned())) { vm.jit_wrong(a, "r13 is not where the objects are") }
+    if frame != peek64(words.wrapping_add(l.v_frames.to_i64().cast_unsigned())) + fi * l.frame_size.to_u64() { vm.jit_wrong(a, "r12 is not where the frame is") }
+    if base != peek64(words.wrapping_add(l.v_stack.to_i64().cast_unsigned())) + vm.frames[fi].locals.to_u64() * 16 { vm.jit_wrong(a, "r14 is not where the locals are") }
+    let count = a.count.to_u64()
+    let w = Found { slots: Vec.filled(count, Slot {}), values: Vec.filled(count, .Empty), dead: Vec.filled(count, false), words, objs, base, frame }
+    for j in a.slots.to_u64()..a.slots_end.to_u64() {
+        let s = vm.jit.checks.slots[j]
+        w.slots[s.slot.to_u64()] = Slot { ty: s.ty, bits: s.bits, at: s.at, reg: s.reg, dirty: s.dirty, disp: s.disp, from: s.from, k: if s.k == NONE { .Undef } else { vm.jit.checks.ks[s.k.to_u64()] } }
+    }
+    for j in a.levels.to_u64()..a.levels_end.to_u64() {
+        let v = vm.jit.checks.levels[j]
+        for i in v.low + 1..v.high { if i < a.count && v.live & (1u64 << std.num.min((i - v.low - 1).to_u64(), 63)) == 0 { w.dead[i.to_u64()] = true } }
+    }
+    for i in 0..count { if !w.dead[i] { vm.jit_verify_slot(a, mut w, i) } }
+    vm.jit_verify_copies(a, w)
+    for j in a.levels.to_u64() + 1..a.levels_end.to_u64() {
+        let v = vm.jit.checks.levels[j]
+        if vm.jit_closure_of(w, v) == NONE { vm.jit_wrong(a, "slot ${v.base} is not the function #${v.proto} that is called there") }
+    }
+    for j in a.facts.to_u64()..a.facts_end.to_u64() { let f = vm.jit.checks.facts[j]; vm.jit_verify_fact(a, w, f) }
+    if a.seen.at != NONE && a.seen.at.to_u64() < count && !w.dead[a.seen.at.to_u64()] {
+        if vm.jit_named(a, w, a.seen.id) is .Some(.Obj(o)) {
+            if !same_value(vm.jit_own_value(o, a.seen.v), w.values[a.seen.at.to_u64()]) { vm.jit_wrong(a, "slot ${a.seen.at} is not what property ${a.seen.v} of ${a.seen.id} holds") }
+        }
+    }
+    // what is not read any more gets a value that must not turn up again
+    for i in 1..count { if w.slots[i].at == AT_SLOT && !w.dead[i] { let j = w.slots[i].disp.to_u64(); w.dead[j] = false } }
+    for i in 1..count {
+        if !w.dead[i] { continue }
+        poke64(base + i * 16 - 16, l.text.to_u64())
+        poke64(base + i * 16 - 8, vm.jit.poison.to_u64())
+    }
+    vm.jit.words[WORDS_CHECK.to_u64()]
+}
+
+/// A value from its 16 bytes, None if they are none. The bits beside a number of 32 bits mean nothing.
+priv fn Vm.jit_value_at(vm: Vm, at: u64) -> Option<Value> needs { Io } { vm.jit_value_from(peek8(at).to_u32(), peek64(at + 8)) }
+
+priv fn Vm.jit_value_from(vm: Vm, tag: u32, bits: u64) -> Option<Value> {
+    let l = vm.jit.layout
+    let low = (bits & 0xFFFFFFFF).to_u32()
+    if tag == l.num {
+        // (any other NaN would be a reference in a cell)
+        if (bits >> 32).to_u32() >= CELL_TAGS { return .None }
+        return .Some(.Num(std.f64.from_bits(bits)))
+    }
+    if tag == l.obj { return .Some(.Obj(low)) }
+    if tag == l.text { return .Some(.Str(low)) }
+    if tag == l.boolean { return if bits & 0xFF <= 1 { .Some(.Bool(bits & 1 != 0)) } else { .None } }
+    if tag == l.sym { return .Some(.Sym(low)) }
+    if tag == l.big { return .Some(.BigInt(low)) }
+    if tag == l.undef { .Some(.Undef) } else if tag == l.null { .Some(.Null) } else if tag == l.empty { .Some(.Empty) } else { .None }
+}
+
+priv fn cell_value(bits: u64) -> Option<Value> {
+    let hi = (bits >> 32).to_u32()
+    if hi >= CELL_TAGS && (hi - CELL_TAGS > 8 || hi - CELL_TAGS == 3) { return .None }
+    .Some(Cell { bits }.get())
+}
+
+priv fn same_value(a: Option<Value>, b: Value) -> bool {
+    let .Some(x) = a else { return false }
+    match (x, b) {
+        (.Num(p), .Num(q)) => std.f64.to_bits(p) == std.f64.to_bits(q) || (p != p && q != q),
+        (.Bool(p), .Bool(q)) => p == q,
+        (.Str(p), .Str(q)) | (.Obj(p), .Obj(q)) | (.Sym(p), .Sym(q)) | (.BigInt(p), .BigInt(q)) => p == q,
+        (.Undef, .Undef) | (.Null, .Null) | (.Empty, .Empty) => true,
+        _ => false,
+    }
+}
+
+/// A general register as it was.
+priv fn Vm.jit_reg_then(vm: Vm, r: u8) -> u64 {
+    if r >= R12 && r <= R14 { return vm.jit.words[WORDS_BASE.to_u64() + (r - R12).to_u64()] }
+    for i in 0..8u64 { if POOL[i] == r { return vm.jit.words[WORDS_KEPT.to_u64() + i] } }
+    0
+}
+
+priv fn home_of(l: JitLayout, w: Found, i: u64) -> u64 { if i == 0 { w.frame + l.f_this.to_u64() } else { w.base + i * 16 - 16 } }
+
+/// The value of a slot, from where it is said to be.
+priv fn Vm.jit_slot_now(vm: Vm, w: Found, i: u64) -> Option<Value> needs { Io } {
+    let s = w.slots[i]
+    let l = vm.jit.layout
+    match s.at {
+        AT_HOME => vm.jit_value_at(home_of(l, w, i)),
+        AT_SLOT => vm.jit_value_at(home_of(l, w, s.disp.to_u64())),
+        AT_CONST => .Some(s.k),
+        AT_MEM => vm.jit_value_at(vm.jit_reg_then(s.reg).wrapping_add(s.disp.to_i64().cast_unsigned())),
+        AT_CELL => cell_value(peek64(vm.jit_reg_then(s.reg).wrapping_add(s.disp.to_i64().cast_unsigned()))),
+        AT_REG => {
+            let x = vm.jit_reg_then(s.reg)
+            match s.ty {
+                TY_INT => .Some(.Num(x.cast_signed().to_f64())),
+                TY_BOOL => if x <= 1 { .Some(.Bool(x != 0)) } else { .None },
+                TY_OBJ => if x >> 32 == 0 { .Some(.Obj(x.to_u32())) } else { .None },
+                TY_STR => if x >> 32 == 0 { .Some(.Str(x.to_u32())) } else { .None },
+                _ => .None,
+            }
+        },
+        AT_XMM | AT_BOX | AT_PACK => {
+            let at = WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2
+            let (low, high) = (vm.jit.words[at], vm.jit.words[at + 1])
+            if s.at == AT_XMM { vm.jit_value_from(l.num, low) } else if s.at == AT_PACK { cell_value(low) } else { vm.jit_value_from((low & 0xFF).to_u32(), high) }
+        },
+        _ => .None,
+    }
+}
+
+/// Whether what a value refers to is there.
+priv fn Vm.jit_is_there(vm: Vm, v: Value) -> bool {
+    match v {
+        .Obj(o) => o.to_u64() < vm.objs.len() && vm.in_use(o.to_u64()),
+        .Str(s) => s.to_u64() < vm.strs.len() && !vm.strs[s.to_u64()].free,
+        .Sym(s) => s.to_u64() < vm.syms.len(),
+        _ => true,
+    }
+}
+
+priv fn Vm.jit_verify_slot(mut vm: Vm, a: CheckAt, mut w: Found, i: u64) needs { Io } {
+    let s = w.slots[i]
+    let .Some(v) = vm.jit_slot_now(w, i) else { vm.jit_wrong(a, "slot $i, ${slot_text(s)}, holds no value"); return }
+    w.values[i] = v
+    if !vm.jit_is_there(v) { vm.jit_wrong(a, "slot $i, ${slot_text(s)}, holds ${vm.value_text(v)}, which is not there") }
+    if v is .Str(t) && t == vm.jit.poison { vm.jit_wrong(a, "slot $i, ${slot_text(s)}, was read from a local that nobody was to read any more") }
+    let good = match s.ty {
+        TY_ANY => true, TY_SOME => !(v is .Empty), TY_UNDEF => v is .Undef, TY_NULL => v is .Null, TY_BOOL => v is .Bool(_), TY_NUM => v is .Num(_), TY_STR => v is .Str(_), TY_OBJ => v is .Obj(_), TY_EMPTY => v is .Empty,
+        TY_INT => if v is .Num(x) { std.f64.trunc(x) == x && !(x == 0.0 && std.f64.to_bits(x) != 0) && std.num.max(x, -x) <= (1i64 << std.num.min(s.bits, 62).to_i64()).to_f64() } else { false },
+        _ => false,
+    }
+    if !good { vm.jit_wrong(a, "slot $i, ${slot_text(s)}, holds ${vm.value_text(v)}") }
+    if s.at != AT_HOME && !s.dirty {
+        let home = vm.jit_value_at(home_of(vm.jit.layout, w, i))
+        if !same_value(home, v) { vm.jit_wrong(a, "slot $i, ${slot_text(s)}, holds ${vm.value_text(v)}, but its home ${if home is .Some(x) { vm.value_text(x) } else { "no value" }}") }
+    }
+}
+
+/// Copies: what has the name of a local has its value, and what has the same name is the same.
+priv fn Vm.jit_verify_copies(mut vm: Vm, a: CheckAt, w: Found) needs { Io } {
+    for i in 0..w.slots.len() {
+        let id = w.slots[i].from
+        if w.dead[i] || id == NONE { continue }
+        let good = if id >= 0xC0000000 { w.values[i] is .Str(s) && s == id & 0x3FFFFFFF } else if id >= 0x80000000 { w.values[i] is .Obj(o) && o == id & 0x7FFFFFFF } else if id < UNNAMED { id.to_u64() >= w.slots.len() || w.dead[id.to_u64()] || same_value(.Some(w.values[id.to_u64()]), w.values[i]) } else {
+            let same = true
+            for j in 0..i { if w.slots[j].from == id && !w.dead[j] { same = same_value(.Some(w.values[j]), w.values[i]); break } }
+            same
+        }
+        if !good { vm.jit_wrong(a, "slot $i, ${slot_text(w.slots[i])}, is no copy of ${name_text(id)}: it holds ${vm.value_text(w.values[i])}") }
+    }
+}
+
+/// What goes by the name `id` in a fact, None if nothing does any more.
+priv fn Vm.jit_named(vm: Vm, a: CheckAt, w: Found, id: u32) -> Option<Value> {
+    if id == NONE { return .None }
+    if id >= 0xC0000000 { return .Some(.Str(id & 0x3FFFFFFF)) }
+    if id >= 0x80000000 { return .Some(.Obj(id & 0x7FFFFFFF)) }
+    if id < UNNAMED { return if id.to_u64() < w.values.len() && !w.dead[id.to_u64()] { .Some(w.values[id.to_u64()]) } else { .None } }
+    for i in 0..w.slots.len() { if w.slots[i].from == id && !w.dead[i] { return .Some(w.values[i]) } }
+    // `this` of an arrow function
+    for j in a.levels.to_u64()..a.levels_end.to_u64() {
+        let v = vm.jit.checks.levels[j]
+        if v.this_id != id { continue }
+        let f = vm.jit_closure_of(w, v)
+        if f != NONE { if vm.objs[f.to_u64()].kind is .Closure { this_tag, this_bits, .. } { return .Some(this_bits.value(this_tag)) } }
+    }
+    // the property of another one
+    for j in a.facts.to_u64()..a.facts_end.to_u64() {
+        let f = vm.jit.checks.facts[j]
+        if f.kind != CA_HAS || f.is != id || f.slot == id { continue }
+        if vm.jit_named(a, w, f.slot) is .Some(.Obj(o)) { return vm.jit_own_value(o, f.v) }
+    }
+    .None
+}
+
+/// Value `v` of object `o` where machine code looks for it: with nothing beside its properties.
+priv fn Vm.jit_own_value(vm: Vm, o: u32, v: u32) -> Option<Value> {
+    let (i, k) = (o.to_u64(), v.to_u64())
+    if k < NEAR { .Some(vm.objs[i].vals[k].get()) } else if k - NEAR < vm.objs[i].elems.len() { .Some(vm.objs[i].elems[k - NEAR].get()) } else { .None }
+}
+
+/// The closure that a level without a frame runs, NONE if there is none in its slot.
+priv fn Vm.jit_closure_of(vm: Vm, w: Found, v: CheckLevel) -> u32 {
+    if v.base == 0 { return NONE }
+    let .Obj(f) = w.values[v.base.to_u64()] else { return NONE }
+    if vm.objs[f.to_u64()].kind is .Closure { proto, .. } && proto == v.proto { f } else { NONE }
+}
+
+/// The scope that level `k` is in.
+priv fn Vm.jit_scope_of(vm: Vm, a: CheckAt, w: Found, k: u32) -> u32 {
+    if k >= a.levels_end - a.levels { return NONE }
+    if k == 0 { return vm.frames[vm.frames.len() - 1].env }
+    let v = vm.jit.checks.levels[(a.levels + k).to_u64()]
+    if v.scoped { return (vm.jit.words[WORDS_SCOPES + k.to_u64()] & 0xFFFFFFFF).to_u32() }
+    let f = vm.jit_closure_of(w, v)
+    if f == NONE { return NONE }
+    if vm.objs[f.to_u64()].kind is .Closure { env, .. } { env } else { NONE }
+}
+
+priv fn Vm.jit_scope_above(vm: Vm, e: u32) -> u32 { if e == NONE || e.to_u64() >= vm.objs.len() { NONE } else if vm.objs[e.to_u64()].kind is .Env { parent } { parent } else { NONE } }
+
+/// The address of the units of string `s`, 0 for a link that nobody has put together.
+priv fn Vm.jit_units_of(vm: Vm, w: Found, s: u32) -> u64 needs { Io } {
+    let l = vm.jit.layout
+    let at = peek64(w.words.wrapping_add(l.v_strs.to_i64().cast_unsigned())) + s.to_u64() * l.str_size.to_u64()
+    let (first, next) = (vm.strs[s.to_u64()].at[0], vm.strs[s.to_u64()].at[1])
+    if first == NONE { return peek64(at + l.s_own.to_u64()) }
+    if next == 0 { return peek64(peek64(w.words.wrapping_add(l.v_str_bufs.to_i64().cast_unsigned())) + first.to_u64() * l.strbuf_size.to_u64() + l.sb_units.to_u64()) }
+    if next & PART_OF == 0 { return 0 }
+    let whole = vm.jit_units_of(w, first)
+    if whole == 0 { 0 } else { whole + (next & ~PART_OF).to_u64() * 2 }
+}
+
+/// The name of a kind of fact, as in `CA_*`.
+pub fn fact_name(kind: u8) -> str {
+    match kind {
+        CA_ADDR => "ADDR", CA_SHAPE => "SHAPE", CA_ELEMS => "ELEMS", CA_BYTES => "BYTES", CA_ENV => "ENV", CA_EPOCH => "EPOCH", CA_UNITS => "UNITS", CA_GLOBAL => "GLOBAL", CA_ARRAY => "ARRAY", CA_OPEN => "OPEN",
+        CA_WHOLE => "WHOLE", CA_FUN => "FUN", CA_ROOM => "ROOM", CA_LIST => "LIST", CA_SAME => "SAME", CA_COLL => "COLL", CA_WAS => "WAS", CA_PLAIN => "PLAIN", CA_ROOT => "ROOT", CA_NUM => "NUM", CA_HAS => "HAS", _ => "?",
+    }
+}
+
+/// Compares a fact with what is so.
+priv fn Vm.jit_verify_fact(mut vm: Vm, a: CheckAt, w: Found, f: Fact) needs { Io } {
+    let l = vm.jit.layout
+    let (x, y) = (if f.r1 == NO_REG { 0 } else { vm.jit_reg_then(f.r1) }, if f.r2 == NO_REG { 0 } else { vm.jit_reg_then(f.r2) })
+    let size = l.obj_size.to_u64()
+    // those that are about no slot
+    match f.kind {
+        CA_EPOCH => { if vm.epoch != f.v { vm.jit_no_fact(a, f, "it is ${vm.epoch}") }; return },
+        CA_ROOM => {
+            if w.frame > vm.jit.words[WORDS_ROOM.to_u64()] || w.base + (vm.jit.checks.levels[a.levels.to_u64()].high.to_u64() - 1) * 16 > vm.jit.words[0] { vm.jit_no_fact(a, f, "there is none") }
+            return
+        },
+        CA_GLOBAL => {
+            let g = vm.global.to_u64()
+            let at = (f.slot & (WRITES_GLOBAL - 1)).to_u64()
+            if vm.global_lex_names.contains(f.v) { vm.jit_no_fact(a, f, "a script has declared it") }
+            if at >= vm.prop_count(g) || vm.prop_key(g, at) != PropKey.Atom(f.v) { vm.jit_no_fact(a, f, "it is elsewhere") }
+            if f.slot & WRITES_GLOBAL != 0 && vm.prop_flags(g, at) & F_STORE != F_WRITABLE { vm.jit_no_fact(a, f, "it cannot be written") }
+            return
+        },
+        CA_ENV | CA_ROOT => {
+            let e = vm.jit_scope_of(a, w, f.slot >> 16)
+            if f.kind == CA_ENV { for _ in 0..f.slot & 0xFFFF { e = vm.jit_scope_above(e) } } else {
+                while e != NONE && vm.jit_scope_above(e) != NONE { e = vm.jit_scope_above(e) }
+                if e != f.v { vm.jit_no_fact(a, f, "it is $e") }
+                return
+            }
+            if e == NONE || !vm.in_use(e.to_u64()) || !(vm.objs[e.to_u64()].kind is .Env { .. }) { vm.jit_no_fact(a, f, "$e is no scope"); return }
+            if x != w.objs + e.to_u64() * size { vm.jit_no_fact(a, f, "it is object $e, and the register ${place_text(w, l, x)}") }
+            return
+        },
+        CA_WAS => return,
+        _ => {},
+    }
+    // (nothing goes by that name any more: nobody can ask for it either)
+    let .Some(v) = vm.jit_named(a, w, f.slot) else { return }
+    if f.kind == CA_UNITS {
+        let .Str(s) = v else { vm.jit_no_fact(a, f, "that is ${vm.value_text(v)}"); return }
+        let at = vm.jit_units_of(w, s)
+        if y != vm.strs[s.to_u64()].len.to_u64() { vm.jit_no_fact(a, f, "it has ${vm.strs[s.to_u64()].len} units, and the register is $y") }
+        if x != at && y > 0 { vm.jit_no_fact(a, f, "its units are at $at, and the register is $x") }
+        return
+    }
+    let .Obj(id) = v else { vm.jit_no_fact(a, f, "that is ${vm.value_text(v)}"); return }
+    let o = id.to_u64()
+    if !vm.jit_is_there(v) { vm.jit_no_fact(a, f, "object $o is not there"); return }
+    let there = w.objs + o * size
+    match f.kind {
+        CA_ADDR => if x != there { vm.jit_no_fact(a, f, "it is object $o, and the register ${place_text(w, l, x)}") },
+        CA_SHAPE => if vm.objs[o].shape != f.v { vm.jit_no_fact(a, f, "object $o has shape ${vm.objs[o].shape}") },
+        CA_ELEMS => {
+            let (at, n) = (peek64(there + l.o_elems.to_u64()), vm.objs[o].elems.len())
+            if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is no array") }
+            if y != n { vm.jit_no_fact(a, f, "it has $n, and the register is $y") }
+            if x != at && n > 0 { vm.jit_no_fact(a, f, "they are at $at, and the register is $x") }
+        },
+        CA_BYTES => {
+            let t = vm.ta_view(id)
+            if t.oob || t.tracks || t.kind.to_u32() != f.v { vm.jit_no_fact(a, f, "it is of kind ${t.kind}, or not so any more"); return }
+            let at = peek64(peek64(w.words.wrapping_add(l.v_bufs.to_i64().cast_unsigned())) + t.slot.to_u64() * std.mem.size_of<Vec<u8>>())
+            if y != t.len { vm.jit_no_fact(a, f, "it has ${t.len}, and the register is $y") }
+            if x != at + t.offset && t.len > 0 { vm.jit_no_fact(a, f, "they are at ${at + t.offset}, and the register is $x") }
+        },
+        CA_ARRAY => if !(vm.objs[o].kind is .Array { .. }) { vm.jit_no_fact(a, f, "object $o is none") },
+        CA_OPEN => {
+            if !vm.objs[o].extensible || vm.objs[o].watched { vm.jit_no_fact(a, f, "object $o is not extensible, or watched") }
+            if f.v.to_u64() > NEAR + vm.objs[o].elems.cap() { vm.jit_no_fact(a, f, "it has room for ${vm.objs[o].elems.cap()} beside itself") }
+        },
+        CA_WHOLE => if !(vm.objs[o].kind is .Array { len, .. } && len.to_u64() == vm.objs[o].elems.len()) { vm.jit_no_fact(a, f, "object $o is not so long as it has elements, or no array") },
+        CA_FUN => {
+            let proto = vm.jit.funs[f.v.to_u64()].proto
+            if !(vm.objs[o].kind is .Closure { proto: p, realm, .. } && p == proto && realm.to_u32() == vm.realm) { vm.jit_no_fact(a, f, "object $o is no closure of #$proto") }
+        },
+        CA_LIST => {
+            let (n, room) = ((f.v & 0xFF).to_u64(), ((f.v >> 8) & 0xFF).to_u64())
+            if !(vm.objs[o].kind is .Array { len, len_writable } && len.to_u64() == n && len_writable && n == vm.objs[o].elems.len() && vm.objs[o].extensible) { vm.jit_no_fact(a, f, "object $o is no array of $n, but has ${vm.objs[o].elems.len()}"); return }
+            let near = peek64(there + l.o_elems.to_u64()) == there + l.o_vals.to_u64()
+            if room > (if near { NEAR } else { vm.objs[o].elems.cap() }) { vm.jit_no_fact(a, f, "it has room for ${vm.objs[o].elems.cap()}") }
+            for k in 0..n { if vm.objs[o].elems[k].get() is .Empty { vm.jit_no_fact(a, f, "element $k is not there") } }
+        },
+        CA_SAME => if id != f.v { vm.jit_no_fact(a, f, "it is object $o") },
+        CA_COLL => if !(vm.objs[o].kind is .MapData { is_set, weak, .. } && !weak && is_set == (f.v == 1)) { vm.jit_no_fact(a, f, "object $o is none") },
+        CA_PLAIN => if !(vm.objs[o].kind is .Ordinary) { vm.jit_no_fact(a, f, "object $o is none") },
+        CA_NUM => {
+            let have = vm.jit_own_value(id, f.v)
+            if !(have is .Some(.Num(n)) && small_int(n) && n == x.cast_signed().to_f64()) { vm.jit_no_fact(a, f, "it is ${if have is .Some(q) { vm.value_text(q) } else { "not there" }}, and the register is ${x.cast_signed()}") }
+        },
+        CA_HAS => {
+            let have = vm.jit_own_value(id, f.v)
+            if !(have is .Some(.Obj(_))) { vm.jit_no_fact(a, f, "it is ${if have is .Some(q) { vm.value_text(q) } else { "not there" }}"); return }
+            // (one that is only known by this fact is what the property holds)
+            if vm.jit_named(a, w, f.is) is .Some(q) && !same_value(have, q) { vm.jit_no_fact(a, f, "it is ${if have is .Some(z) { vm.value_text(z) } else { "" }}, and that ${vm.value_text(q)}") }
+        },
+        _ => vm.jit_no_fact(a, f, "nobody has said here what that means"),
+    }
+}
+
+// ---------------------------------------------------------------- telling
+
+/// Which object is at address `x`.
+priv fn place_text(w: Found, l: JitLayout, x: u64) -> str {
+    let size = l.obj_size.to_u64()
+    if x >= w.objs && (x - w.objs) % size == 0 { "has object ${(x - w.objs) / size}" } else { "is $x" }
+}
+
+priv fn Vm.value_text(vm: Vm, v: Value) -> str {
+    match v {
+        .Num(x) => "the number $x", .Bool(b) => "$b", .Undef => "undefined", .Null => "null", .Empty => "nothing", .Str(s) => "string $s", .Sym(s) => "symbol $s", .BigInt(b) => "bigint $b",
+        .Obj(o) => "object $o of shape ${if o.to_u64() < vm.objs.len() { vm.objs[o.to_u64()].shape } else { 0 }}",
+    }
+}
+
+priv fn name_text(id: u32) -> str {
+    if id == NONE { "nothing" } else if id >= 0xC0000000 { "string ${id & 0x3FFFFFFF}" } else if id >= 0x80000000 { "object ${id & 0x7FFFFFFF}" } else if id < UNNAMED { "slot $id" } else { "name ${id & 0x3FFFFFFF}" }
+}
+
+priv fn reg_text(r: u8) -> str { if r == NO_REG { "none" } else if r < 16 { ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"][r.to_u64()].clone() } else { "xmm${r - 16}" } }
+
+priv fn slot_text(s: Slot) -> str {
+    let ty = match s.ty { TY_ANY => "anything", TY_SOME => "some value", TY_UNDEF => "undefined", TY_NULL => "null", TY_BOOL => "a boolean", TY_NUM => "a number", TY_INT => "an integer of ${s.bits} bits", TY_STR => "a string", TY_OBJ => "an object", _ => "nothing" }
+    let at = match s.at {
+        AT_HOME => "at home", AT_REG => "in ${reg_text(s.reg)}", AT_XMM => "in xmm${s.reg}", AT_BOX => "whole in xmm${s.reg}", AT_PACK => "packed in xmm${s.reg}", AT_CONST => "a constant", AT_SLOT => "in the home of slot ${s.disp}",
+        _ => "in memory at ${reg_text(s.reg)} + ${s.disp}",
+    }
+    "$ty $at"
+}
+
+priv fn Vm.jit_no_fact(mut vm: Vm, a: CheckAt, f: Fact, but: str) needs { Io } {
+    let regs = if f.r1 == NO_REG { "" } else if f.r2 == NO_REG { ", in ${reg_text(f.r1)}" } else { ", in ${reg_text(f.r1)} and ${reg_text(f.r2)}" }
+    let of = if f.kind == CA_ENV || f.kind == CA_ROOT { "${f.slot & 0xFFFF} up from level ${f.slot >> 16}" } else if f.kind == CA_GLOBAL { "property ${f.slot & (WRITES_GLOBAL - 1)}" } else { name_text(f.slot) }
+    let v = if f.kind == CA_LIST { "${f.v & 0xFF} with room for ${(f.v >> 8) & 0xFF}" } else { "${f.v}" }
+    vm.jit_wrong(a, "the fact ${fact_name(f.kind)} of $of ($v${if f.is == NONE { "" } else { ", ${name_text(f.is)}" }}$regs) is not so: $but")
+}
+
+/// Tells what is wrong and where, and ends the process.
+@inline(never)
+priv fn Vm.jit_wrong(mut vm: Vm, a: CheckAt, what: str) needs { Io } {
+    let p = a.proto.to_u64()
+    let where = match a.what { CHECK_START => "at the start of piece ${a.piece}", CHECK_STEP => "before a step in piece ${a.piece}", CHECK_OP => "in piece ${a.piece}", _ => "in a version of piece ${a.piece}, come to from ${vm.jit.words[WORDS_CAME.to_u64()]} in piece ${vm.jit.words[WORDS_CAME.to_u64() + 1]}" }
+    vm.write_err("jit: check: $what\n")
+    vm.write_err("jit: check: ${vm.str_to_utf8(vm.protos[p].name)}#${a.proto} at ${a.pc}, ${op_name(vm.jit_op_at(vm.protos[p].code_at.to_u64() + a.pc.to_u64()))}, $where, ${a.levels_end - a.levels - 1} calls deep in #${vm.jit.funs[a.owner.to_u64()].proto}; ${vm.scripts[vm.protos[p].script.to_u64()].name}:${vm.protos[p].pos[a.pc.to_u64()]}\n")
+    Native.abort()
+}

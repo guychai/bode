@@ -184,7 +184,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 443] = [0; 443]
+    words: [u64; 449] = [0; 449]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -205,6 +205,13 @@ pub struct JitState {
     installing: u64 = 0
     /// Look after the collector's marking.
     checked: bool = false
+    /// And what machine code believes (jit_check.blood): `Jc.checking`, what was believed where, the shared code, and how many pieces there were. `poison` is a string
+    /// that locals get which nobody reads any more.
+    checking: u8 = 0
+    checks: Checks = Checks {}
+    check: u64 = 0
+    poison: u32 = NONE
+    numbered: u32 = 0
     /// How often an exit is taken before there is code for it.
     patience: u32 = SIDE_LIMIT_TAKEN
     /// How often a function is called, by HEAT_CALL, before it is compiled.
@@ -368,7 +375,8 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` makes sure after each marking that nothing was missed.
+/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
+/// (jit_check.blood), and after each marking whether nothing was missed; `check:0` only does the last.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     let .Some(v) = vm.env_var("BODE_JIT") else { return }
     for w in v.split(",") {
@@ -383,7 +391,8 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
         else if w.starts_with("budget:") { if (try std.num.parse_f64(w[7..w.len()])) is .Ok(n) { vm.jit.budget = n.to_u64() * 1000 } }
         else if w.starts_with("long:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.long = n.to_u64() * 1000 } }
-        else if w == "check" { vm.jit.checked = true }
+        else if w == "check" || w == "check:2" { vm.jit.checked = true; vm.jit.checking = if w == "check" { 1 } else { 2 } }
+        else if w == "check:0" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
         else if w.starts_with("whole:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.most_whole = n.to_u64() } }
         else if w.starts_with("wait:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.patience_mend = n.to_u32() } }
@@ -484,6 +493,7 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     for (at, tag) in [(WORDS_CELL_OBJ, l.obj), (WORDS_CELL_STR, l.text), (WORDS_CELL_BOOL, l.boolean)] {
         vm.jit.words[at.to_u64()] = (CELL_TAGS + tag).to_u64() << 32
     }
+    if vm.jit.checking != 0 { vm.jit.poison = vm.intern_str("(a value that nobody was to read any more)") }
     vm.jit_shared_code()
     // (until the first stop, see `heap_stop`)
     if l.packed != 0 { vm.room_for_objs(STOP_ROOM + GROUP * 16) }
@@ -584,6 +594,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
         i += JT_WORDS
     }
     vm.jit.links.clear()
+    vm.jit.checks.clear()
     vm.jit.exits.clear()
     vm.jit.saved_k.clear()
     vm.jit.builds.clear()
@@ -670,6 +681,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     for i in 0..8i32 { a.load64(POOL[i.to_u64()], mem(R15, (WORDS_KEPT + i) * 8)) }
     for i in 2..16i32 { a.load128(i.to_u8(), mem(R15, (WORDS_KEPT + 4 + i * 2) * 8)) }
     a.jmp_reg(RAX)
+    vm.jit_shared_check(mut a)
     vm.jit.home = a.here()
     // the result is where the function was, two places before its first argument
     a.load32(RCX, mem(R12, (l.frame_size + l.f_base).to_i32()))
@@ -1471,6 +1483,12 @@ priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
     let r = id
     while r >= JIT_LAZY && r < JIT_HOME {
         let n = r & ~JIT_LAZY
+        if n & JIT_CHECK != 0 {
+            let to = vm.jit_verify(n & ~JIT_CHECK)
+            let at = Native.words_at(mut vm.jit.words, 0, 0)
+            r = Native.call2(vm.jit.back, at, to)
+            continue
+        }
         let t = vm.jit_clock()
         let x = vm.jit_exit(n)
         let (kind, pc) = (vm.jit.exits.ready[x].kind, vm.jit.exits.ready[x].pc)
