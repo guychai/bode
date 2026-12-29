@@ -93,7 +93,25 @@ objects is what is left, and texts and bytecode are not worth a change.
   lower half. Machine code may also write an int32 (tag 3), as it holds whole numbers in integer registers.
 - NaN is made canonical wherever a double comes from outside (typed arrays, `DataView`, addons, WebAssembly, copied messages): otherwise a script could make a reference out of a number.
 - An object takes 96 bytes instead of 128: three cells near (24), the kind (32, which needs smaller closures, iterators, promises, buffers and views), the list (24), the header (16).
-@@RESULTS@@
+
+What it brought, against `main` without it (which already had what the second round did): CPU time and memory, the least of 3 or 4 runs taken in turns with load 5. CPU time is what it was, within
+the few percent by which runs of one build differ; 16 more pairs of css gave 5 % more, and three rounds after those 3 % less.
+
+| Program | before | now | Node | MB before | MB now | MB Node |
+|---|---|---|---|---|---|---|
+| tsc | 1.40 | 1.23 | 1.36 | 324 | 254 | 220 |
+| tsc-big | 3.66 | 3.79 | 3.12 | 602 | 471 | 282 |
+| babel-big | 1.02 | 1.08 | 1.34 | 303 | 252 | 210 |
+| css | 0.93 | 1.12 | 0.93 | 226 | 184 | 147 |
+| misc | 0.74 | 0.65 | 0.71 | 155 | 142 | 126 |
+
+With the machine busier: eslint-big 377 to 331 MB, webpack 285 to 217. In small loops reading and writing properties takes 5 to 30 % less time and `push` 28 % less, but adding up an array of
+whole numbers 28 % more. `for...of` over `entries()` went from 17.8 to 9.7 ns (Node 7.6).
+
+- **Names in stacks**: which function made a prototype without a `constructor` is remembered (`Vm.owner_of`), instead of looking through all functions for each error.
+- **Tried and dropped**: a collector that runs at 100 or 150 % growth (10 to 15 % less memory for 5 to 17 % more CPU time), and overwriting what functions that are over left on the stack before
+  a collection: up to three long texts that nobody holds stay alive as before (`make` 119 MB against 121).
+- **css and rollup**: reading files is waiting for the disk, not CPU time. The rest is flat: half of rollup is the parser and the bytecode compiler, with no function over 6 %.
 
 ## What is left
 
