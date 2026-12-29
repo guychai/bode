@@ -33,6 +33,8 @@ class Dice {
 const VALUES = ['0', '1', '-1', '7', '-0', '1.5', '2147483647', '1e10', 'NaN', '"a"', '"text"', '""', 'true', 'false', 'null', 'undefined', '12n', 'Symbol("s")', '[1, 2, 3]', '["x"]',
   '{ p: 1, q: "q" }', '{ p: 2 }', '(x) => x + 1', '(x) => [x, "f"].join()', 'class { constructor(x) { this.p = x; } get() { return this.p; } }', 'new Map([[1, 2]])'];
 
+// (No module may fail at its top: where one of a circle with `await` does, `import()` of the others is fulfilled in Node and rejected in bode, as test262 has it.
+// See "A known difference" in docs/ARCHITECTURE.md. So the names of a namespace that have no value yet do not end this.)
 /** What the modules use of main.js: `say`, `hot` and the changes of all modules. */
 const MAIN = `'use strict';
 const lines = [];
