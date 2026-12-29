@@ -29,17 +29,47 @@ pub struct MapStore {
 pub fn MapStore.bytes(m: MapStore) -> u64 { m.keys.len() * 32 + m.table.len() * 4 }
 
 @derive(bind.Pack)
-pub struct MapHeap { data: Vec<MapStore> = [], free: Vec<u32> = [] }
+pub struct MapHeap {
+    data: Vec<MapStore> = []
+    free: Vec<u32> = []
+    /// So many of the last ones in `free` may still have memory for a few entries.
+    warm: u64 = 0
+}
+
+/// Up to so many entries, memory is kept for the next collection of entries.
+const FEW_ENTRIES: u64 = 8
 
 pub fn Vm.new_map_store(mut vm: Vm) -> u32 {
-    if vm.maps.free.try_pop() is .Some(slot) { return slot }
+    if vm.maps.free.try_pop() is .Some(slot) { if vm.maps.warm > 0 { vm.maps.warm -= 1 }; return slot }
     vm.maps.data.push(MapStore {})
     (vm.maps.data.len() - 1).to_u32()
 }
 
+/// Many maps and sets live for a moment and have few entries: the next one gets the memory of this one.
 pub fn Vm.map_release(mut vm: Vm, slot: u32) {
-    vm.maps.data[slot.to_u64()] = MapStore {}
     vm.maps.free.push(slot)
+    if vm.heap.exact { vm.maps.data[slot.to_u64()] = MapStore {}; return }
+    vm.map_wipe(slot.to_u64())
+    vm.maps.warm += 1
+}
+
+/// No entries any more, and no memory for them either if there were many.
+priv fn Vm.map_wipe(mut vm: Vm, si: u64) {
+    let n = vm.maps.data[si].table.len()
+    if n == 0 || n > FEW_ENTRIES * 4 || vm.maps.data[si].keys.cap() > FEW_ENTRIES || vm.maps.data[si].vals.cap() > FEW_ENTRIES { vm.maps.data[si] = MapStore {}; return }
+    vm.maps.data[si].keys.clear()
+    vm.maps.data[si].vals.clear()
+    for i in 0..n { vm.maps.data[si].table[i] = NONE }
+    vm.maps.data[si].live = 0
+    vm.maps.data[si].used = 0
+    vm.maps.data[si].iters = 0
+}
+
+/// Gives back the memory of those that nobody has taken since the last collection of garbage.
+pub fn Vm.cool_maps(mut vm: Vm) {
+    let n = vm.maps.free.len()
+    for i in n - std.num.min(n, vm.maps.warm)..n { vm.maps.data[vm.maps.free[i].to_u64()] = MapStore {} }
+    vm.maps.warm = 0
 }
 
 /// Index into `vm.maps.data` of collection `o`.
@@ -274,12 +304,8 @@ pub fn Vm.coll_remove(mut vm: Vm, o: u32, e: u64) needs { Units } {
 pub fn Vm.coll_clear(mut vm: Vm, o: u32) {
     let si = vm.map_slot(o)
     if si == NOT_FOUND { return }
-    if vm.maps.data[si].iters == 0 {
-        vm.maps.data[si].keys = []
-        vm.maps.data[si].vals = []
-    } else {
-        for j in 0..vm.maps.data[si].keys.len() { vm.maps.data[si].keys[j] = .Empty; vm.maps.data[si].vals[j] = .Undef }
-    }
+    if vm.maps.data[si].iters == 0 { vm.map_wipe(si); return }
+    for j in 0..vm.maps.data[si].keys.len() { vm.maps.data[si].keys[j] = .Empty; vm.maps.data[si].vals[j] = .Undef }
     vm.maps.data[si].table = []
     vm.maps.data[si].used = 0
     vm.maps.data[si].live = 0
@@ -859,35 +885,43 @@ priv fn Vm.set_method_inner(mut vm: Vm, k: u32, o: u32, other: Value, osize: f64
 /// GroupBy(items, callback, keyCoercion): a Map from keys to arrays. `prop` coerces keys with
 /// ToPropertyKey (Object.groupBy), otherwise -0 becomes +0 (Map.groupBy).
 priv fn Vm.group_by(mut vm: Vm, items: Value, cb: Value, prop: bool) -> u32 needs { Io } fails { Throw } {
-    if items.is_nullish() { fail vm.throw_type("groupBy called on null or undefined") }
+    if items.is_nullish() { fail vm.throw_type("${if prop { "Object" } else { "Map" }}.groupBy called on null or undefined") }
     if !vm.is_callable(cb) { fail vm.throw_not_function(cb) }
     let p = vm.proto_of(I_MAP_PROTO)
     let groups = vm.new_coll(p, false, false)
     vm.handles.push(.Obj(groups))
-    let (it, next) = vm.get_iterator(items)?
-    vm.handles.push(it)
-    vm.handles.push(next)
+    // a pair as in raw_iter.blood
+    let raw = vm.raw_start(items)
+    let (it, next) = if raw { (Value.Num(0.0), items) } else { vm.get_iterator(items)? }
+    let at = vm.stack.len()
+    vm.stack.push(it)
+    vm.stack.push(next)
+    let held = vm.handles.len()
     let k: f64 = 0.0
-    while true {
-        let v = vm.iter_step(it, next)?
+    loop {
+        let v = if raw { vm.raw_step(at)? } else { vm.iter_step(it, next)? }
         if v is .Empty { break }
-        let kr = try vm.call(cb, .Undef, [v, .Num(k)])
-        let .Ok(key0) = kr else { fail vm.iter_close_on_throw(it) }
-        let key = if prop {
-            let pr = try vm.to_property_key(key0)
-            let .Ok(pk) = pr else { fail vm.iter_close_on_throw(it) }
-            vm.key_to_value(pk)
-        } else { canon_zero(key0) }
+        vm.handles.push(v)
+        let one = try {
+            let key = vm.call(cb, .Undef, [v, .Num(k)])?
+            if !prop { canon_zero(key) } else if key is .Str(_) { key } else { vm.key_to_value(vm.to_property_key(key)?) }
+        }
+        let .Ok(key) = one else {
+            let ex = vm.exc
+            let _ = try vm.pair_close(vm.stack[at], next)
+            vm.exc = ex
+            fail Throw {}
+        }
+        vm.handles.push(key)
         let e = vm.coll_find(groups, key)
         if e == NOT_FOUND {
             let a = vm.new_array([v])
             vm.coll_append(groups, key, .Obj(a), true)
-        } else {
-            let a = vm.coll_val(groups, e)
-            if a is .Obj(ao) { vm.array_push(ao, v) }
-        }
+        } else if vm.coll_val(groups, e) is .Obj(a) { vm.array_push(a, v) }
+        vm.handles.truncate(held)
         k += 1.0
     }
+    vm.stack.truncate(at)
     groups
 }
 
