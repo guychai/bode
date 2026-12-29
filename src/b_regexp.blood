@@ -20,10 +20,13 @@ pub struct RxState {
     seen_proto: u32 = NONE
     as_seen: u32 = NO_SHAPE
     seen: [u32; 12] = [0; 12]
-    /// Legacy static properties: last successful match input and capture slots; empty caps =
-    /// invalidated.
-    leg_input: Value = .Str(0)
-    leg_caps: Vec<i64> = [0, 0]
+    /// The shape of the constructor then; and whether all that the methods here ask an ordinary RegExp for is as it was made and pinned, so that it
+    /// stays as long as both have these shapes.
+    ctor_seen: u32 = NO_SHAPE
+    stays: bool = false
+    /// Legacy static properties: the numbers of the strings `RegExp.input` and what was searched by the last match, how many places follow, and those of its
+    /// captures. Machine code writes it, too (jit_rx.blood).
+    legacy: Vec<u64> = [0, 0, 2, 0, 0]
 }
 
 @derive(Copy)
@@ -31,7 +34,8 @@ pub struct RxLiteral { body: u32, flags: u32, prog: u32 }
 
 /// GC roots owned by the RegExp subsystem.
 pub fn Vm.rx_mark_roots(vm: Vm, mut work: Vec<Value>) {
-    work.push(vm.rx.leg_input)
+    work.push(.Str(vm.rx.legacy[0].to_u32()))
+    work.push(.Str(vm.rx.legacy[1].to_u32()))
 }
 
 pub fn RxState.new() -> RxState { RxState {} }
@@ -292,17 +296,38 @@ const RX_IDS: [u32; 10] = [10, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 
 /// Whether `r` is an ordinary RegExp of this realm that got no properties of its own and inherits the first `n` of `RX_IDS` as they
 /// were at the start. What it does can then be done without asking for them.
+@inline
 priv fn Vm.rx_as_made(mut vm: Vm, r: u32, n: u64) -> bool {
     let i = r.to_u64()
     if vm.prop_count(i) != 1 || !vm.has_plain_last_index(r) { return false }
     let p = vm.intr[I_REGEXP_PROTO]
     if !(vm.proto_at(i) is .Obj(q) && q == p) { return false }
-    if vm.rx.seen_proto != p || vm.rx.as_seen != vm.objs[p.to_u64()].shape || vm.rx.as_seen <= DICT_SHAPE {
+    if vm.rx_stays(p) { return true }
+    vm.rx_look_closely(r, p, n)
+}
+
+/// Whether RegExp.prototype, which is `p`, and RegExp are as they were seen, with all that is asked for here in its place.
+@inline
+priv fn Vm.rx_stays(vm: Vm, p: u32) -> bool {
+    vm.rx.stays && vm.rx.seen_proto == p && vm.rx.as_seen == vm.objs[p.to_u64()].shape && vm.rx.ctor_seen == vm.objs[vm.intr[I_REGEXP].to_u64()].shape
+}
+
+/// The rest of `rx_as_made`, where something has changed, or this is the first time.
+@inline(never)
+priv fn Vm.rx_look_closely(mut vm: Vm, r: u32, p: u32, n: u64) -> bool {
+    let c = vm.intr[I_REGEXP]
+    if vm.rx.seen_proto != p || vm.rx.as_seen != vm.objs[p.to_u64()].shape || vm.rx.as_seen <= DICT_SHAPE || vm.rx.ctor_seen != vm.objs[c.to_u64()].shape {
         vm.rx.seen_proto = p
+        // (before the shapes are asked for: pinning gives others)
+        vm.rx.stays = vm.rx_pin(p, c)
         vm.rx.as_seen = vm.shape_of(p)
+        vm.rx.ctor_seen = vm.shape_of(c)
+        if vm.rx.as_seen <= DICT_SHAPE || vm.rx.ctor_seen <= DICT_SHAPE { vm.rx.stays = false }
+        vm.rx_tell_shapes(r, p)
         if vm.rx.as_seen <= DICT_SHAPE { return false }
         let names: Vec<str> = ["exec", "flags", "global", "ignoreCase", "multiline", "dotAll", "unicode", "unicodeSets", "sticky", "hasIndices", "constructor"]
         for k in 0..names.len() { let a = vm.intern_str(names[k]); vm.rx.seen[k] = vm.find_prop(p, .Atom(a)) }
+        if vm.rx.stays { return true }
     }
     for k in 0..n {
         let at = vm.rx.seen[k]
@@ -311,9 +336,36 @@ priv fn Vm.rx_as_made(mut vm: Vm, r: u32, n: u64) -> bool {
     true
 }
 
+/// Whether RegExp.prototype and RegExp have everything as it was made. If so it is pinned (`jit_pin`): their shapes tell from then on.
+priv fn Vm.rx_pin(mut vm: Vm, p: u32, c: u32) -> bool {
+    vm.watch(p)
+    vm.watch(c)
+    let ids: [(str, u32); 10] = [("exec", 10), ("flags", 20), ("global", 21), ("ignoreCase", 22), ("multiline", 23), ("dotAll", 24), ("unicode", 25), ("unicodeSets", 26), ("sticky", 27), ("hasIndices", 28)]
+    let places: Vec<u32> = []
+    for (name, id) in ids {
+        let a = vm.intern_str(name)
+        let at = vm.find_prop(p, .Atom(a))
+        if at == NONE || vm.builtin_id(vm.prop_getter(p.to_u64(), at.to_u64())) != N_REGEXP + id { return false }
+        places.push(at)
+    }
+    for (sym, id) in [(SYM_MATCH, 14u32), (SYM_MATCH_ALL, 15), (SYM_REPLACE, 16), (SYM_SEARCH, 17), (SYM_SPLIT, 18)] {
+        let at = vm.find_prop(p, .Sym(sym))
+        if at == NONE || vm.builtin_id(vm.prop_getter(p.to_u64(), at.to_u64())) != N_REGEXP + id { return false }
+        places.push(at)
+    }
+    let k = vm.find_prop(p, .Atom(A_CONSTRUCTOR))
+    if k == NONE || !(vm.prop_value(p.to_u64(), k.to_u64()) is .Obj(q) && q == c) { return false }
+    places.push(k)
+    let sp = vm.find_prop(c, .Sym(SYM_SPECIES))
+    if sp == NONE || vm.builtin_id(vm.prop_getter(c.to_u64(), sp.to_u64())) != N_REGEXP + 2 || !vm.jit_pin(c, sp) { return false }
+    for at in places { if !vm.jit_pin(p, at) { return false } }
+    true
+}
+
 /// The same for all that `split` and `matchAll` ask for, which make another RegExp.
 priv fn Vm.rx_species_as_made(mut vm: Vm, r: u32) -> bool {
     if !vm.rx_as_made(r, RX_FLAGS) { return false }
+    if vm.rx_stays(vm.intr[I_REGEXP_PROTO]) { return true }
     let at = vm.rx.seen[10]
     let c = vm.intr[I_REGEXP]
     if at == NONE || !(vm.prop_value(vm.intr[I_REGEXP_PROTO].to_u64(), at.to_u64()) is .Obj(q) && q == c) { return false }
@@ -326,6 +378,7 @@ pub fn Vm.rx_method_as_made(mut vm: Vm, v: Value, sym: u32, id: u32) -> bool {
     let .Obj(r) = v else { return false }
     if !(vm.objs[r.to_u64()].kind is .RegExp { .. }) || !vm.rx_as_made(r, RX_EXEC) { return false }
     let p = vm.intr[I_REGEXP_PROTO]
+    if vm.rx_stays(p) { return true }
     let at = vm.find_prop(p, .Sym(sym))
     at != NONE && vm.builtin_id(vm.prop_getter(p.to_u64(), at.to_u64())) == N_REGEXP + id
 }
@@ -458,6 +511,8 @@ pub fn Vm.native_regexp(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
             let .Obj(r) = this else { return .Null }
             let s = vm.to_string(a0)?
             vm.handles.push(.Str(s))
+            // (machine code does it from now on if it is an ordinary one)
+            let _ = vm.rx_as_made(r, RX_EXEC)
             return vm.rx_builtin_exec(r, s)?
         },
         11 => {
@@ -538,7 +593,7 @@ pub fn Vm.native_regexp(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         50 | 51 | 52 | 53 | 54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 | 63 => return vm.rx_legacy_get(f, this, k - 50)?,
         70 => {
             let s = vm.to_string(a0)?
-            vm.rx_set_legacy_input(.Str(s))
+            vm.rx.legacy[0] = s.to_u64()
             return .Undef
         },
         71 => return .Undef,
@@ -1174,23 +1229,22 @@ priv fn Vm.rx_update_legacy(mut vm: Vm, r: u32, s: u32) {
 }
 
 priv fn Vm.rx_note_legacy(mut vm: Vm, s: u32) {
-    vm.rx.leg_input = .Str(s)
     let n = vm.rx.m.caps.len()
-    if vm.rx.leg_caps.len() != n { vm.rx.leg_caps = Vec.filled(n, -1i64) }
-    for i in 0..n { vm.rx.leg_caps[i] = vm.rx.m.caps[i] }
-}
-
-priv fn Vm.rx_set_legacy_input(mut vm: Vm, v: Value) {
-    vm.rx.leg_input = v
+    // (it is not made shorter: machine code knows where it is)
+    if vm.rx.legacy.len() < n + 3 { vm.rx.legacy.append_copy(Vec.filled(n + 3 - vm.rx.legacy.len(), 0u64)); vm.rx_hide() }
+    vm.rx.legacy[0] = s.to_u64()
+    vm.rx.legacy[1] = s.to_u64()
+    vm.rx.legacy[2] = n.to_u64()
+    for i in 0..n { vm.rx.legacy[3 + i] = vm.rx.m.caps[i].cast_unsigned() }
 }
 
 priv fn Vm.rx_legacy_get(mut vm: Vm, f: u32, this: Value, which: u32) -> Value needs { Io } fails { Throw } {
     let _ = f
     let _ = this // as in V8, any receiver will do
-    let caps = vm.rx.leg_caps.clone()
-    let input = vm.rx.leg_input
-    if which == 9 { return input }
-    let .Str(s) = input else { return .Str(A_EMPTY) }
+    if which == 9 { return .Str(vm.rx.legacy[0].to_u32()) }
+    let caps: Vec<i64> = []
+    for i in 0..vm.rx.legacy[2] { caps.push(vm.rx.legacy[3 + i].cast_signed()) }
+    let s = vm.rx.legacy[1].to_u32()
     let len = vm.str_len(s)
     let ng = caps.len() / 2 - 1
     let (a, b) = if which < 9 {
