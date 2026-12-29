@@ -1638,6 +1638,11 @@ a function in JavaScript for it, if the array and the callback leave nothing to 
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
+**Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
+`then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
+of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
+`tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
+
 **Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and enters `jit_handle_in` with
 `JIT_CALL`. `calls_only` tells which natives may be called so: not those that make a call of another function. That code is reached by a jump. Reached by a machine `call` that no `ret` belongs to, it
 would spoil the processor's prediction of all returns above it, which costs 20 ns a call. The trip takes some 30 ns, so what programs ask most is done in place: see `jit_native`.
@@ -1770,9 +1775,11 @@ prototypes have, and then the native function or the interpreter does all of it.
 translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
-the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:
+the present one; other kinds it hands to `mark_kind`. Without a layout, or in a
+collection that tidies up (`tidy.blood`), all of it is done in Blood, and so it must stay complete there:
 a new kind of object needs nothing here, but a new reference in one of these four does. Objects with more than 65536 properties and elements
 are followed in Blood too (`jit_mark_large`): the lists would need room for all of their elements at once.
+A closure keeps its realm. `vm.jit.realms_met` has a byte for each: with the first closure of a realm it goes to `mark_realm`, and the others only look at that byte.
 
 **Pauses.** Machine code does not allocate without looking at `gc_threshold`, and collections happen only between instructions, with
 everything at home. Under a time limit, or when a signal or an alarm is waited for (`vm.deadline`), code is compiled that counts its backward jumps and calls and
