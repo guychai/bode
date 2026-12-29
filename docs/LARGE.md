@@ -82,7 +82,7 @@ programs that run for long: there the times of one build differ by more from run
 | vitest | 0.57 | 0.48 | 0.46 | 1.04 | 0.47 | 0.36 | 164 | 161 | 115 |
 | rollup | 0.17 | 0.17 | 0.15 | 1.13 | 0.17 | 0.14 | 79 | 80 | 80 |
 
-## Plan: values of 8 bytes in objects
+## The third round: values of 8 bytes in objects
 
 What the heap of tsc-big (597 MB, Node 279) consists of at its end, by `BODE_HEAP=parts`: objects 239 MB (139 of them dead), their properties from the fourth on 86, exits of
 machine code 66 (now packed: 20 bytes instead of 150), syntax trees 30 (now let go), tables of Maps and Sets 14, texts 13 (one byte per character would save 6), bytecode 7. So the layout of
@@ -93,7 +93,7 @@ objects is what is left, and texts and bytecode are not worth a change.
   lower half. Machine code may also write an int32 (tag 3), as it holds whole numbers in integer registers.
 - NaN is made canonical wherever a double comes from outside (typed arrays, `DataView`, addons, WebAssembly, copied messages): otherwise a script could make a reference out of a number.
 - An object takes 96 bytes instead of 128: three cells near (24), the kind (32, which needs smaller closures, iterators, promises, buffers and views), the list (24), the header (16).
-- Expected: 100 MB less for tsc-big, 45 for tsc, and less to read for the collector. The risk is CPU time of loads, which now decode. It is dropped if that costs more than it saves.
+@@RESULTS@@
 
 ## What is left
 
@@ -106,11 +106,9 @@ objects is what is left, and texts and bytecode are not worth a change.
 - **Parsing on a thread** was tried (`feat/ahead`, not merged): it foresaw 975 of the 1,139 files of jsdom, but saved no time on a busy machine and took 8 to 25 % more CPU time.
 - **`module.enableCompileCache`**: tsc and others ask for it. bode only keeps formats of files there. It could keep where functions are and what they use, so that their bodies are
   not parsed until they are called, as is done for the library (`lib_bodies`).
-- **Memory of tsc**: what is counted is 250 MB, of which objects are 92 (128 bytes each), their properties from the fourth on 52, syntax trees 17, long texts 12, tables of
-  Maps and Sets 9, machine code with its exits 13. A value takes 16 bytes and in Node 8, so less than that needs another layout of objects
-  (`ALLOCATION.md`).
-- **`for...of` over `entries()`** makes an array in each round (34 ns, Node 4, which sees that nobody keeps it).
-- **Names in stacks**: for an object that reaches no `constructor`, each error looks through all functions for the one that made it (`maker_name`).
+- **Memory of tsc**: 252 MB against 210. Objects are still the largest part. What else is known: the ways to compile a function again (11 MB in tsc-big) could be packed as the exits are,
+  bodies of functions could be let go while the rest of a file is still being parsed, and one byte per character would save 6 MB in tsc-big.
+- **Exchanging** two variables by `[x, y] = [y, x]` makes an array (18 ns, Node 0.3, which sees that nobody keeps it).
 
 ## Parts, before
 
