@@ -78,7 +78,7 @@ class Maker {
       return r.of(['o.p', 'o.q', 'o.r', 'arr.length', 'ta.length', 's.length', 'q.w', 'inst.v', 'inst.dbl']);
     }
     const e = () => this.num(d + 1);
-    if (r.chance(0.03)) {
+    if (r.chance(0.07)) {
       const n = r.of([0, 1, 5, 8, 16, 25, 31, 32]), v = () => r.of(['a', 'b', 'c', 'x', 'y']), x = v(), y = r.chance(0.6) ? x : v(), [p, q] = r.of([['<<', '>>>'], ['>>>', '<<'], ['<<', '>>']]);
       return r.chance(0.4) ? `turned(${e()}, ${n})` : `((${x} ${p} ${n}) ${r.of(['|', '|', '^', '+'])} (${y} ${q} ${r.chance(0.9) ? 32 - n : r.int(33)}))`;
     }
