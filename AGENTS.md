@@ -80,7 +80,7 @@ node tools/jitfuzz.mjs --lists --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --bigints --count 300              # the same, mostly with BigInts; after any change of bigint.blood or jit_big.blood
 node tools/jitfuzz.mjs --views --count 300                # the same, mostly with numbers in the bytes of DataViews; after any change of jit_dataview.blood
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
-node tools/jitfuzz.mjs --keyless --count 100              # the same with machine code as machines without memory protection keys get it (also BODE_JIT=keyless), which most of those of GitHub are; --kinds 92,150 takes only these patterns
+node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
