@@ -1742,7 +1742,8 @@ next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each p
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
 (`vm.jit.raws`) know nothing of objects: they get addresses and lengths, which the caller has compared, and one that meets something else says so before the program could see anything of
-it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks (`keep_block`), like that of objects.
+it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
+does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
