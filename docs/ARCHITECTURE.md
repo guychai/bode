@@ -653,7 +653,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
-  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Its threads of the pool wait for the next engine that wants some.
+  then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Free memory of the C library goes back to the system when half of
+  the workers are gone, and at most once a second otherwise, as all threads have to wait for that. Its threads of the pool wait for the next engine that wants some.
 - **The start.** A thread begins as the program did: `run_image` makes it an engine from the library's image (below), and `renew` in `internal/moment` finds out what is of this thread:
   options, environment, times, random bytes. Then it waits for the message that says what it is to run. Each thread looks for itself whether its options fit the image (`misfit`), and
   starts the slow way (`run_slowly`) if not, as all do when the program did not begin with the image.
@@ -1376,6 +1377,11 @@ the tables (its head says how lists are shared), `lib/internal/image.js` the lis
 - **A module that decides something by an option while it loads** has decided it for every heap that goes on elsewhere, a user's snapshot included. So a check of
   security is made at each call (`guardedCall` in `lib/fs.js`), and defaults such as those of TLS are read again in `renew`. `tests/smoke/late_permission.js` and
   `late_options.js` start applications from snapshots with options that their snapshots were made without.
+- **Switches for globals** (`--experimental-websocket`, `--webstorage` and others) are a table in `lib/internal/globals.js`. It is gone through when the library loads and again in `renew`,
+  where it changes only what differs. A new switch belongs there and in `renewed`; `tools/imagetest.mjs` has a list of options that must not lead to the slow start.
+- **Files that the runtime reads for itself** go through `lib/internal/own_files.js`, for which `--permission` is not asked, as in Node: the system's certificates and the blob of
+  `--snapshot-blob`. The name must never come from the program. So a place of certificates that the program itself put into `process.env` is read with a permission only (Node reads that of
+  `SSL_CERT_FILE` without).
 
 ## ShadowRealm
 
