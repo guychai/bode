@@ -47,3 +47,17 @@ for (const by of realms) {
   }
   for (const k of [0, 1]) for (let i = 0; i < N; i++) assert.strictEqual(Object.getPrototypeOf(keys[k]({ a: i })), realms[k].Array.prototype);
 }
+// methods that take a function, of the other context, and those of ours for its arrays; and functions that are constants where they are called
+{
+  const twice = (x) => x * 2, odd = (x) => x & 1, theirs = there.Array.prototype, ours = Array.prototype, list = vm.runInContext('[1, 2, 3]', vm.createContext({}));
+  const other = Object.getPrototypeOf(list), mapOf = list.map, { keys } = list.constructor.constructor('return Object')(), own = [1, 2, 3];
+  assert(other !== ours && other !== theirs);
+  const given = Object.assign([1, 2, 3], { map: mapOf, filter: list.filter, some: list.some });
+  for (let i = 0; i < 6000; i++) {
+    assert.strictEqual(Object.getPrototypeOf(list.map(twice)), other); assert.strictEqual(Object.getPrototypeOf(list.filter(odd)), other);
+    assert.strictEqual(Object.getPrototypeOf(own.map(twice)), ours); assert.strictEqual(Object.getPrototypeOf(ours.map.call(list, twice)), ours);
+    assert.strictEqual(Object.getPrototypeOf(given.map(twice)), other); assert.strictEqual(Object.getPrototypeOf(given.filter(odd)), other); assert(given.some(odd));
+    assert.strictEqual(Object.getPrototypeOf(mapOf.call(own, twice)), other); assert.strictEqual(Object.getPrototypeOf(keys(own)), other);
+    const k = i % 3 === 0 ? keys : Object.keys; assert.strictEqual(Object.getPrototypeOf(k(own)), i % 3 === 0 ? other : ours);
+  }
+}
