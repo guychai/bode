@@ -81,7 +81,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   `set_prop_value`, `push_prop`, `remove_prop`. A **`Cell`** is a value in 8 bytes, only for `vals` and `elems`: `Cell.of(v)` and `c.get()`, `cells_of` and `values_of` for lists; everywhere
   else a `Value` takes 16. `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`.
 - Kinds that use `elems` for something else (`keeps_list`: arrays, bound functions, promises, …) have an object of kind `Values` in the third value once they have more than three
-  named properties. It holds that value and all after it as if they were its own (`value_home`), and the object is then always a dictionary, so machine code never meets this.
+  named properties. It holds that value and all after it as if they were its own (`value_home`). Its shape is shared like any other; machine code
+  finds the value through the list (`AT_LISTED`, and `LISTED` in the table of properties).
 - The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
@@ -1498,6 +1499,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
 | `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
@@ -1563,6 +1565,13 @@ deleted just before (`goes_often`).
 
 **Another prototype** (`change_proto`) means another shape, for which all steps from the start have to be taken again. `Shapes.moves` remembers those taken lately, as servers do this
 for each request.
+
+**Sealed and frozen** objects (`shape_fixed`) take the shape that has all steps from the start with the changed flags, and `Shapes.moves` remembers that too: a constructor may end with
+`Object.seal(this)`, as those of terser do. Private names are properties here, but not for JavaScript: whatever goes over all properties of an object has to leave them as they are
+(eslint writes private fields of frozen objects). Natives that make the same object again and again take its shape at once: `new_known`, `new_bound`.
+
+**Classes made anew** by a factory or a mixin have one code, but each has a prototype, and so shapes, of its own. Once `CLASSES_MANY` of them were met (`jit_made_anew`), the machine code
+for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_any`), and a place that makes objects of any class asks for its code then too (`make_from`).
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
@@ -1654,6 +1663,10 @@ calls `jit_outdate`.
 
 Where the closure that runs is known by its number, which is so for most methods and functions that were taken into the code of a caller, all scopes around it are known, not just
 the outermost one (`jit_closed_over`): constants of a factory or a class are constants in the code then, and so are the names of private members.
+
+What an ES module imports is a variable of another module, found when the modules are linked (`ImportCell`). The scope of that is `watched` too, so machine code reads the
+variable at its place, or has the value as a constant where nothing gives the name another one (`ImportCell.fixed`: `const`, and what `Compiler.is_unassigned` says of functions,
+classes and `let`). A member of a namespace object that is known is the same variable (`jit_get_member`). `tools/modulefuzz.mjs` looks after both.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
@@ -1762,12 +1775,19 @@ turn makes machine code for half a millisecond (`TURN_BUDGET`), and after that o
 next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each piece was made and how long that took; `heat:N`, `serve:N`, `budget:N` and `long:N` change these limits
 (heat is four times the calls; the last two are in µs).
 
+**When to start over.** Code that relies on `vm.epoch` (`JitFun.relies`) is forgotten when it finds that this has advanced; other code stays. A function is never given up for that: after
+`AGAIN_AT_ONCE` times it waits, each time twice as long, until it is compiled once more (upper half of `JT_AGAIN`).
+
 **Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
 and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
 (`vm.jit.raws`) know nothing of objects: they get addresses and lengths, which the caller has compared, and one that meets something else says so before the program could see anything of
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+
+**DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
+for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
+calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
 
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block

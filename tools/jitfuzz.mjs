@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints] [--every] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views] [--every] [--keyless] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -11,7 +11,9 @@
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// --keyless: machine code is made as on machines whose memory has no protection keys (`grep pku /proc/cpuinfo`), where it is changed in another way.
+//
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. Programs that Node cannot finish either, as they never end or need
@@ -25,7 +27,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--every'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -33,7 +35,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), EVERY = args.includes('--every') ? 'check:2' : 'check';
+const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
 
 // ---------------------------------------------------------------- the generator
 
@@ -144,7 +146,8 @@ class Maker {
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
     if (r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
-    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(4) : r.int(d > 2 ? 15 : 150);
+    if (r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
+    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -302,11 +305,9 @@ class Maker {
         return `${pad}try { ${r.of([`log(Array.from(${r.of(['arr', '[1, 2, 3]', '[1, , x]', '{ length: 4 }', '{ length: 2, 1: x }', 's', 'st', 'mp', 'ta', 'new Set([x, y])'])}, ${f}))`, `new Map([[1, x], ["a", y], [2, s]]).forEach(${f})`, `new Set([x, y, 2]).forEach(${f})`, `mp.forEach(${f})`, `st.forEach(${f}, o)`])}; log(x, y, c); } catch (e) { log(e.name, x); }\n`;
       }
       case 96: { // classes with fields
-        // (`anew`: objects of classes that are made anew in every round are known to be slow, not wrong: five to seven times Node's time, bench `class/anew`.
-        // Seed 2800730326 with --lists made some twenty million of them, and ran out of time)
         const v = () => r.of(['x', 'y', 'this.a', '[this.a, y]', '{ x, a: this.a }', '() => this.a', 'x > 2 ? 1 : "no"', 'this.b?.c ?? 5', 'inc()', '`t${x}`', this.num(2)]);
         const body = () => `${r.of(['', `a = ${v()}; `, 'a; '])}${r.of(['', `b = ${v()}; `, `#p = ${v()}; peek() { return this.#p; } `])}${r.of(['', `[key] = ${v()}; `, `s = ${v()}; `, '#m() { return this.a; } get m() { return this.#m(); } '])}`;
-        return `${pad}if (anew++ < 2000) try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
+        return `${pad}try { class V ${r.of(['', '', 'extends Base ', 'extends Rested ', 'extends Array '])}{ ${body()}} class W extends V { ${body()}${r.of(['', 'constructor(q) { super(q, 1); this.late = q; } '])}} for (let j = 0; j < ${r.of([2, 30])}; j++) { const t = new ${r.of(['V', 'W'])}(j); z = t.a; if (j % 7 === 1) log(t, t.peek?.(), t.m); } } catch (e) { log(e.name, e.message); }\n`;
       }
       case 97: { // what is left of an object when names are taken out
         const w = r.of(['o', 'q', 'inst', 'arr', 'many', 's', 'x', '{ p: x, q: y, z }', "{ 0: x, a: y, get g() { x++; return s; } }", '{ ...o, j }', 'Object.create(o)', 'null']);
@@ -316,7 +317,7 @@ class Maker {
       }
       case 98: { // classes without a constructor of their own hand on the arguments; many objects, so that one of them needs a collection
         const own = r.of(['', '', 'tag = 7;', '#n = 1; n() { return this.#n; }']), args = r.of(['j', 'j, null', '...[j, y]', 'j, { a: j }, s', '']);
-        return `${pad}if (anew++ < 2000) try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
+        return `${pad}try { class M { ${own} constructor(k, d) { this.k = k; this.d = d; ${r.of(['', 'this.z = helper(1, 2);', 'if (k === 7) return { k };'])} } } class N extends M { get twice() { return this.k * 2; } } class O extends ${r.of(['N', 'N', 'Base'])} {} let odd = 0, kept = []; for (let j = 0; j < ${r.of([20, 200, 500])}; j++) { const o = new O(${args}); if (!(o instanceof O)) odd++; kept[j % 5] = () => [o, j]; } log(odd, kept.map((f) => f().length), kept[1]()[0]); } catch (e) { log(e.name, x); }\n`;
       }
       case 99: { // questions about a value that is a small number at first and anything later
         const ask = ['Array.isArray(v)', "typeof v === 'number'", 'Number.isInteger(v)', 'Number.isNaN(v)', 'Object.is(v, -0)', "typeof v === 'bigint'", 'v instanceof Base', 'v == null', 'v === 7', 'isNaN(v)', 'v?.p'];
@@ -476,6 +477,24 @@ class Maker {
         const change = other ? `if (j === ${r.of([5, 12, 40])}) ${other} = ${r.of(['function (...all) { c++; return was.apply(this, all); }', '() => null'])}; ` : '';
         return `${pad}{ const w = [1, 2, "c", x], w2 = {}, kx = /${r.of(['o', 'a(b)?', '[^a-z]'])}/${r.of(['', 'g', 'y'])}; ${head}try { for (let j = 0; j < ${r.of([3, 12, 60])}; j++) { ${change}try { log(${e()}); z = ${e()}; if (${e()}) c++; log(z); } catch (e) { log(e); } } }${tail || ' finally { log(w, w2); }'} }\n`;
       }
+      case 150: case 151: { // classes made anew, which share their code but neither prototype nor shape, and what changes them on the way
+        const v = () => r.of(['j', 'x', 'y', 'null', '{ j }', 's', '[j]']), args = () => r.of(['j', 'j, x', '...[j, y]', '...l', '...[j, , 3]', '...l, 1', '', 'j, 1, 2, 3']);
+        const own = r.of(['', '', 'e = 1; ', '#p = 2; get p() { return this.#p; } ', 'e = 1; f = 2; g = 3; h = 4; ', 'static s = 1; ', '#q = 0; bump() { return ++this.#q; } ']), more = r.of(['', '', 'if (k === 5) return { k }; ', 'this.z = helper(1, 2); ', 'this.a1 = k; this.a2 = 1; this.a3 = 2; ', 'Object.seal(this); ', 'this.b = [k]; Object.freeze(this); ', 'if (d) Object.preventExtensions(this); ']);
+        const first = r.of([`class M { ${own}constructor(k, d) { this.k = k; this.d = d; ${more}} m() { return this.k; } }`, `function M(k, d) { this.k = k; this.d = d; ${more}} M.prototype.m = function () { return this.d; };`, `const M = ((B) => class extends B { ${own}m() { return this.size; } })(${r.of(['Map', 'Object', 'Base', 'Array'])});`]);
+        const second = r.of(['const N = M;', 'class N extends M {}', `class N extends M { ${own}get twice() { return this.k * 2; } }`, `class N extends M { constructor(...a) { super(${r.of(['...a', '...a, 7', 'a[0], a[1]', '1'])}); this.late = new.target === N; } m() { return super.m?.(); } }`, 'class N extends M { constructor(k) { const f = () => super(k, 2); f(); } }']);
+        const odd = r.chance(0.35) ? `if (j === ${r.of([3, 11, 25])}${r.of(['', ' && i > 5'])}) { ${r.of(['M.prototype.k2 = j', 'Object.defineProperty(M.prototype, "d", { set(v) { c++; }, get: () => "d", configurable: true })', 'Object.defineProperty(N.prototype, "k", { value: 1, writable: false })', 'Object.setPrototypeOf(N, Base)', 'Object.setPrototypeOf(N.prototype, { m: () => "other" })', 'M.prototype = { m: () => "new" }', 'M.prototype = 5', 'Object.freeze(M.prototype)', 'Object.setPrototypeOf(N, null)', 'gc()'])}; } ` : '';
+        const make = r.of([`new N(${args()})`, `new N(${args()})`, `new N(${args()})`, `new (j & 1 ? N : M)(${args()})`, `new (KINDS[(i + j) % KINDS.length] ?? N)(${args()})`, `Reflect.construct(M, [${v()}], N)`, `new (N.bind(null, ${v()}))(j)`,
+          `new MANY[(i * 5 + j) % MANY.length](${args()})`, `MANY[j % MANY.length].prototype.copy.call(new N(${args()}))`, `new MANY[(i + j) % MANY.length](${v()}).copy()`]);
+        return `${pad}if (lists++ < 40) { const l = [x, 2], KINDS = [${r.of(['', 'Base, Object, , Array', 'Map, , Rested, Date'])}]; ${make.includes('MANY') ? `const MANY = Array.from({ length: ${r.of([3, 9, 20])} }, (_, q) => { const B = q % 3 === 2 ? Base : Object; const C = new Function('B', q % 3 ? \`return class Q\${q} extends B { constructor(p, w) { super(p); this.q\${q} = p; this.w = w; } }\` : \`return function Q\${q}(p, w) { this.k = p?.k; this.q\${q} = w; ${r.of(['', 'Object.seal(this); ', 'this.u = 1; this.v = 2; this.t = 3; '])}}\`)(B); C.prototype.CTOR = C; C.prototype.copy = function (deep) { if (deep) return this.copy(); return new this.CTOR(this, deep); }; return C; });` : ''} let kept = [], odd = 0; for (let i = 0; i < ${r.of([4, 12, 30])}; i++) { ${first} ${second} for (let j = 0; j < ${r.of([3, 12, 40])}; j++) try { ${odd}const o = ${make}; if (!(o instanceof N)) odd++; kept[j % 5] = ${r.of(['o', '() => [o, j]', '[o.m?.(), o.k, o.z, Object.keys(o)]', '[o.bump?.(), Object.isFrozen(o), { ...o }, o.bump?.()]'])}; } catch (e) { kept[4] = e.name; } } log(odd, kept.map((f) => typeof f === "function" ? f() : f)); }\n`;
+      }
+      case 152: case 153: { // arrays and others with more names than fit in the object, in many orders
+        const N = ['pos', 'end', 'tr', 'flags', 'p', 'q', 'v5'], name = () => r.of(N), v = () => r.of(['j', 'j', 'x', 'y', 'j / 2', 's', '{ j }', 'false', 'null', '[j]', 'a.length']);
+        const from = r.of(['[j]', '[j]', '[]', '[1, 2, 3, 4]', '[, 1]', '[...w]', 'new L(1, 2)', '/(?<g>b)(c)?/.exec("abd")', 'j & 1 ? [j] : { k: 1 }', '[[1], {}, () => 1, Promise.resolve(1), new Map()][j % 5]', 'w.slice(j % 3)', 'Object.assign([], { a: 1, b: 2, c: 3, d: j })']);
+        const sets = Array.from({ length: r.of([3, 4, 4, 4, 5, 6, 8]) }, (_, k) => `a.${k < 7 && r.chance(0.8) ? N[k] : name()} = ${v()};`).join(' ');
+        const act = () => r.of([() => `a.${name()} = ${v()}`, () => `a.${name()}`, () => `sum += Number(a.${name()}) || 1`, () => `a.push?.(${v()})`, () => `delete a.${name()}`, () => `a[${r.of(['"pos"', '"fl" + "ags"', 'j % 3', 'KS[j & 3]'])}] = ${v()}`, () => `z = [a.hasOwnProperty("${name()}"), Object.hasOwn(a, "${name()}"), "${name()}" in a]`, () => `if (j === 7) Object.defineProperty(a, "${name()}", { get() { return this.pos; }, configurable: true })`,
+          () => `if (j % 9 === 4) Object.freeze(a)`, () => 'z = { ...a }', () => 'z = Object.keys(a)', () => 'z = Object.assign([5], a)', () => 'z = Object.create(a).flags', () => 'a.length = 1', () => 'a = structuredClone([a])[0]', () => `a.${name()} ??= 3`, () => `sum += a.flags & 3`, () => 'if (j === 9) gc()', () => 'z = a.concat?.(a)'])();
+        return `${pad}if (lists++ < 40) { class L extends Array {} const w = [1, 2, "c"], kept = []; let sum = 0; for (let j = 0; j < ${r.of([4, 14, 60])}; j++) { try { let a = ${from}; ${sets} ${act()}; ${act()}; ${act()}; kept[j % 4] = a; const b = kept[(j + 1) % 4]; if (b) { ${act().replace(/\ba\b/g, 'b')}; z = [b.pos, b.tr, b.flags]; } } catch (e) { log(e); } } log(sum, z, kept, kept.map((a) => Object.keys(a))); }\n`;
+      }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
   }
@@ -504,6 +523,22 @@ class Maker {
       () => `{ const t = ${value()}; if (t) c++; log(typeof t === "bigint" ? t & 0xffffffffffffffffn : t); }`, () => `log(${ask()})`, () => `log(!${value()})`, () => `BIGS[j % 7] = BigInt.asIntN(${r.of(['64', '70'])}, ${value()})`, () => `log(Number(BigInt.asIntN(64, ${value()})))`])(); };
     const all = Array.from({ length: 1 + r.int(4) }, step);
     return `${pad}{ let m = ${small()}, n = ${wide()}, k = ${small()}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name ?? e); } } log(BigInt.asIntN(200, m)); log(BigInt.asIntN(200, n)); log(k & 0xffffn); }\n`;
+  }
+  /** Numbers of all kinds that DataViews read and write, at offsets within and beyond them; some of the buffers get longer and shorter, or are gone. */
+  dataViews(d, pad) {
+    const r = this.r, kinds = ['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Float32', 'Float64', 'Float16', 'BigInt64', 'BigUint64'], kind = () => kinds[r.chance(0.15) ? 8 + r.int(3) : r.int(8)];
+    const view = () => r.of(['v', 'v', 'v', 'v', 'w', 'DATAS[j % 4]', 'DATAS[j % 8]', 'DATAS[j & 1]']);
+    const at = () => r.of(['j & 7', 'j & 15', 'j & 7', 'at', 'at', 'at++ & 31', 'j * 4 & 31', '0', '1', '3', '8', '12', 'j', '24 - (j & 7)', r.of(['-1', 'j - 3', 'j * 0.5', '2 ** 32', 'NaN', 'undefined', '"4"', 'null', 'x', 'MIXED[j % 11]'])]);
+    const le = () => r.of(['', '', ', true', ', true', ', false', ', le', ', le', ', j & 1', ', j % 3 === 0', ', undefined', ', !le', ', MIXED[j % 11]']);
+    const read = () => `${view()}.get${kind()}(${at()}${le()})`;
+    const some = () => r.of(['j', '-j', 'j * 0x1234567', 'n', 'n | 0', 'n >>> 0', '0xfffffffe', '-2147483649', '65535.9', 'j / 3', '1e300', '-0', 'true', '"7"', 'c', 'MIXED[j % 11]']);
+    // (which of the many NaNs is written differs from run to run in Node too)
+    const write = () => { const k = kind(), x = k.startsWith('Big') ? r.of(['BigInt(j)', '-1n', '0x123456789abcdefn', '3']) : k.startsWith('Float') ? `noNaN(${some()})` : some(); return `${view()}.set${k}(${at()}, ${x}${le()})`; };
+    const step = () => r.of([() => `n = Number(${read()}) || n`, () => `n = (n ^ Number(${read()})) | 0`, () => `log(${read()})`, () => `log(${read()}, ${read()})`, write, write, write, () => `log(${write()})`, () => `at = (at + ${r.of(['1', '2', '4', '7'])}) & 31`, () => `le = ${r.of(['!le', 'j % 5 === 0', '+le', 'false'])}`,
+      () => `log(+(${r.of(['j > 3', 'le', 'n < 0', 'undefined', 'null', '(n >>> 0) < (j >>> 0)'])}))`, () => `n = n + +(n > j) | 0`, () => `log(v.byteLength + v.byteOffset, v.buffer === w.buffer)`, () => `v = DATAS[${r.of(['0', '1', '2', '3', 'j & 3'])}]`,
+      () => `if (j % ${r.of(['5', '9', '40'])} === 4) LONGER.resize(${r.of(['8', '20', '64', '(j * 7) & 63'])})`, () => `if (at + 4 <= v.byteLength) n = v.getInt32(at) + n | 0`, () => `for (let q = 0; q < 16; q += ${r.of(['1', '2', '4'])}) n = (n + ${r.of(['v', 'w'])}.get${r.of(kinds.slice(0, 6))}(q${le()})) | 0`])();
+    const all = Array.from({ length: 2 + r.int(4) }, step);
+    return `${pad}{ let v = DATAS[${r.int(4)}], w = DATAS[${r.int(8)}], n = 1, at = 0, le = ${r.of(['true', 'false'])}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name + ': ' + e.message); } } log(n); log(new Uint8Array(DATAS[0].buffer).join()); LONGER.resize(32); }\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;
@@ -1032,6 +1067,11 @@ require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { co
 const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
+const noNaN = (x) => { x = Number(x); return x === x ? x : 0; };
+// (the last four may be gone or too short)
+const LONGER = new ArrayBuffer(32, { maxByteLength: 64 }), DATAS = [new DataView(new ArrayBuffer(32)), new DataView(new ArrayBuffer(48), 5, 32), new DataView(new SharedArrayBuffer(40), 8), new DataView(new ArrayBuffer(9), 1),
+  new DataView(LONGER), new DataView(LONGER, 4), new DataView(LONGER, 3, 16), new DataView(new ArrayBuffer(32))];
+structuredClone(DATAS[7].buffer, { transfer: [DATAS[7].buffer] });
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
 const BIGS = [0n, 1n, -1n, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 64n, 12345678901234567890123n];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
@@ -1040,7 +1080,7 @@ const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i
   size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
-const notes = []; let jobs = 0, works = 0, lists = 0, anew = 0;
+const notes = []; let jobs = 0, works = 0, lists = 0;
 // (elements left on these prototypes get in the way of Node's own library as soon as something is written or waits)
 function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
@@ -1156,7 +1196,7 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'], n = modes.length;
+  const modes = ['off', `always,${EVERY}${KEYLESS}`, `always${KEYLESS}`, `check:0${KEYLESS}`], n = modes.length;
   const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
   const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];

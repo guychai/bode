@@ -18,7 +18,7 @@ pub const JT_HEAT: u64 = 3
 pub const JIT_NEVER: u64 = 0xFFFFFFFF
 /// `FuncProto.code_at`.
 pub const JT_CODE: u64 = 4
-/// How often it was compiled anew.
+/// How often it was compiled anew, and above it how many more times it has to get hot first.
 pub const JT_AGAIN: u64 = 5
 /// Address of the code that makes the frame for a call and goes on into it, 0 if there is none (`jit_arrive`).
 pub const JT_ARRIVE: u64 = 6
@@ -28,6 +28,9 @@ pub const JT_BEGIN: u64 = 7
 /// Takes `this` as it is.
 pub const JF_STRICT: u64 = 1
 pub const JF_ARROW: u64 = 2
+/// A constructor: one that gets the object, or one that has it made by `super`.
+pub const JF_MAKES: u64 = 4
+pub const JF_DERIVED: u64 = 8
 
 priv const HEAT_CALL: u64 = 4
 priv const HEAT_LOOP: u64 = 64
@@ -296,6 +299,8 @@ pub struct JitState {
     roams: Set<u32> = Set.new()
     /// Functions whose numbers are in machine code of others, which compares them. Whoever writes such a number adds it here.
     known: Set<u32> = Set.new()
+    /// By the number of its code: the class that was met last where machine code was made, and in the upper half how many others were before (`Vm.jit_made_anew`).
+    anew: Map<u32, u64> = Map.new()
     room: u64 = 0
     size: u64 = 0
     used: u64 = 0
@@ -313,6 +318,11 @@ pub struct JitState {
     /// Looks at the table of properties that all share, and that table (jit_table.blood).
     get_any: u64 = 0
     set_any: u64 = 0
+    /// Whether an object itself has a property (`jit_shared_own`).
+    own_key: u64 = 0
+    /// `new` where the class is another one each time (`jit_shared_new`).
+    make_any: u64 = 0
+    make_from: u64 = 0
     get_key: u64 = 0
     set_key: u64 = 0
     places: Vec<u64> = []
@@ -651,6 +661,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.funs.clear()
     vm.jit.fun_of = Map.new()
     vm.jit.known.clear()
+    vm.jit.anew.clear()
 }
 
 /// The same, and uses its memory again.
@@ -775,6 +786,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     vm.jit_shared_same(mut a)
     vm.jit_shared_grow(mut a)
     vm.jit_shared_places(mut a)
+    vm.jit_shared_new(mut a)
     vm.jit_shared_mark(mut a)
     vm.jit_shared_sweep_texts(mut a)
     vm.jit_shared_maps(mut a)
@@ -938,7 +950,7 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     if news { a.lea(R9, mem(R15, WORDS_THIS * 8)) } else { a.lea(R9, mem(RDX, 16)) }
     if !news {
         a.load32(RAX, mem(R8, (JT_REALM * 8 + 4).to_i32()))
-        a.test32(RAX, RAX)
+        a.and32_i(RAX, (JF_STRICT | JF_ARROW).to_i32())
         a.jcc(CC_E, coerce)
         a.and32_i(RAX, JF_ARROW.to_i32())
         a.jcc(CC_E, this_done)
@@ -991,8 +1003,9 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
         a.store64(mem(R12, l.f_nt.to_i32() + 8), RAX)
     } else {
         a.store64_i(mem(R12, l.f_nt.to_i32()), l.undef.to_i32())
-        a.cmp32_mi(mem(R8, (JT_REALM * 8 + 4).to_i32()), JF_ARROW.to_i32())
-        a.jcc(CC_B, nt_done)
+        a.load32(RAX, mem(R8, (JT_REALM * 8 + 4).to_i32()))
+        a.and32_i(RAX, JF_ARROW.to_i32())
+        a.jcc(CC_E, nt_done)
         a.load32(RAX, mem(RDI, l.closure_nt.to_i32()))
         a.cmp32_i(RAX, -1)
         a.jcc(CC_E, plain_nt)
@@ -1569,6 +1582,12 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
         vm.jit_outdate()
         return 0
     }
+    let own = vm.frames[fi].proto.to_u64() * JT_WORDS
+    if own < vm.jit.table.len() && vm.jit.table[own + JT_AGAIN] >> 32 != 0 && !vm.jit.always {
+        vm.jit.table[own + JT_AGAIN] -= 1u64 << 32
+        vm.jit.table[own + JT_HEAT] = 0
+        return 0
+    }
     let need = vm.protos.len() * JT_WORDS
     if vm.jit.table.len() < need {
         vm.jit.table.reserve(need + need / 2 - vm.jit.table.len())
@@ -1784,6 +1803,11 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) needs { Units } {
         .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } | .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } =>
             vm.jit_enter_place(vm.stack[n - 1], a, false),
         .SetProp(a) | .SetPropSeen(a) | .SetPropIc { atom: a, .. } => vm.jit_enter_place(vm.stack[n - 2], a, true),
+        .New(argc) => vm.jit_enter_class(vm.stack[n - argc.to_u64() - 2]),
+        .SuperCall(argc) => vm.jit_enter_class(vm.stack[n - argc.to_u64() - 1]),
+        .NewSpread => vm.jit_enter_class(vm.stack[n - 3]),
+        .SuperCallSpread => vm.jit_enter_class(vm.stack[n - 2]),
+        .SuperCallArgs => vm.jit_enter_class(vm.stack[vm.frames[vm.frames.len() - 1].locals.to_u64() + 1]),
         .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
         .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2]); k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
         .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },

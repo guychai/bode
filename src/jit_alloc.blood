@@ -142,13 +142,18 @@ pub fn Jc.allocate(mut c: Jc, bytes: u64) {
     c.pins = 0
     c.moves += 1
     let slow = c.other_way()
-    c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
-    if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
+    c.want(bytes)
     c.a.call_to(c.alloc)
     c.a.cmp32_i(RAX, -1)
     c.a.jcc(CC_E, slow)
     c.a.mov(RSI, RAX)
     for r in [RSI, RBX, RBP] { c.pin(r) }
+}
+
+/// How much memory the shared code is to take: rdx and rsi for it.
+priv fn Jc.want(mut c: Jc, bytes: u64) {
+    c.a.imm(RDX, if bytes == 0 { 0 } else { (bytes + GUARD_BYTES).to_i64() })
+    if bytes != 0 { c.a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64()) }
 }
 
 /// Shape, class and flags of the object just made.
@@ -1292,23 +1297,53 @@ pub fn Vm.jit_super_args(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
     r
 }
 
-pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
-    let base = c.slots.len() - argc.to_u64() - 2
+/// So many classes with the same code are taken for the first ones of many.
+priv const CLASSES_MANY: u64 = 4
+
+/// `new`, or `super(...)`, with `argc` arguments in slots.
+pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } { vm.jit_new_with(mut c, argc.to_u64(), .None) }
+
+/// `new f(...list)`, or `super(...list)`, where the list has as many elements as the one seen now, or as is known of it.
+pub fn Vm.jit_new_spread(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let i = c.top()
+    let o = c.object(i)
+    let made = c.fact(CA_LIST, c.identity(i))
+    if made is .None && o == NONE { return c.unknown() }
+    if c.guess(i) != TY_OBJ || (made is .None && (!vm.is_array(o) || !vm.all_dense(o))) { return c.step() }
+    let like = if made is .Some(f) { c.lists[list_of(f.v)].like.clone() } else { vm.elems_copy(o.to_u64()) }
+    if like.len() > 8 || c.noted(JR_TYPE) >= 3 { return c.step() }
+    vm.jit_new_with(mut c, 1, .Some(move like))
+}
+
+/// The two of them: `held` slots are above the function and `this`, and if there is a `list` it is the only one.
+priv fn Vm.jit_new_with(mut vm: Vm, mut c: Jc, held: u64, move list: Option<Vec<Value>>) -> u32 needs { Units } {
+    let base = c.slots.len() - held - 2
+    let supers = c.op is .SuperCall(_) | .SuperCallSpread
     // for `super(...)` new.target is in the place of `this`
-    let whose = if c.op is .SuperCall(_) { base + 1 } else { base }
+    let whose = if supers { base + 1 } else { base }
     let f = c.object(base)
     let t = c.object(whose)
     if f == NONE || t == NONE { return if c.guess(base) == TY_UNKNOWN || c.guess(whose) == TY_UNKNOWN { c.unknown() } else { c.step() } }
     let l = c.l
-    if vm.objs[f.to_u64()].kind is .Native { id: N_ARRAY, .. } && base == whose && argc <= 1 { return vm.jit_construct_array(mut c, base, argc.to_u64(), f) }
-    if f == vm.intr[I_PROMISE] && base == whose && argc > 0 { return vm.jit_new_promise(mut c, base, argc.to_u64(), f) }
-    if vm.objs[f.to_u64()].kind is .Native { id, .. } && id >= N_TYPED && id < N_TYPED + TA_KINDS.to_u32() && base == whose { return vm.jit_new_typed(mut c, base, argc.to_u64(), f, (id - N_TYPED).to_u8()) }
+    if list is .None && base == whose {
+        if f == vm.intr[I_PROMISE] && held > 0 { return vm.jit_new_promise(mut c, base, held, f) }
+        if vm.objs[f.to_u64()].kind is .Native { id, .. } {
+            if id == N_ARRAY && held <= 1 { return vm.jit_construct_array(mut c, base, held, f) }
+            if (id == N_MAP || id == N_MAP + 20) && held == 0 { return vm.jit_new_coll(mut c, base, f, id == N_MAP + 20) }
+            if id >= N_TYPED && id < N_TYPED + TA_KINDS.to_u32() { return vm.jit_new_typed(mut c, base, held, f, (id - N_TYPED).to_u8()) }
+        }
+    }
     let Kind.Closure { proto, realm, .. } = vm.objs[f.to_u64()].kind else { return c.step() }
     let derived = vm.protos[proto.to_u64()].derived
-    if c.alloc == 0 || l.packed == 0 || realm.to_u32() != vm.realm || !vm.is_constructor(.Obj(f)) || vm.protos[proto.to_u64()].code_at == NOT_COMPILED || c.noted(JR_SHAPE) >= 3 { return c.step() }
+    let met = c.noted(JR_SHAPE)
+    if c.alloc == 0 || l.packed == 0 || realm.to_u32() != vm.realm || !vm.is_constructor(.Obj(f)) || vm.protos[proto.to_u64()].code_at == NOT_COMPILED { return c.step() }
+    // the same code each time with other classes, or after some other code any
+    let anew = vm.jit_made_anew(t) || met >= 3
+    let any = c.noted(JR_HOLE) >= 2
+    if any && (c.at.base != 0 || c.noted(JR_TYPE) >= 3) { return c.step() }
     // an arrow function in a constructor may call `super` for it
     let borrowed = whose != base && c.at.base != 0 && !c.at.news
-    let fun = if borrowed { NONE } else { vm.jit_callee(mut c, f, true) }
+    let fun = if borrowed || any { NONE } else { vm.jit_callee(mut c, f, true) }
     if fun == NONE && c.at.base != 0 { return c.step() }
     let q = NONE
     let fresh = NO_SHAPE
@@ -1323,42 +1358,82 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
         if fresh <= DICT_SHAPE { return c.step() }
     }
     if !c.need(base, TY_OBJ) || !c.need(whose, TY_OBJ) { return c.step() }
+    if fun != NONE { c.need_room() }
+    let n = held
+    if list is .Some(like) {
+        n = like.len()
+        if !c.need(base + 2, TY_OBJ) || !vm.jit_need_list(mut c, base + 2, n) { return c.step() }
+    }
+    let bytes = room_beside(vm.jit_fields_of(f, t))
+    if any {
+        // the shared code needs the registers
+        c.flush(c.pc)
+        c.pins = 0
+        let slow = c.other_way()
+        c.fills()
+        c.object_number(whose, RCX)
+        c.a.store64(mem(R15, WORDS_TARGET * 8), RCX)
+        c.object_number(base, RAX)
+        c.want(bytes)
+        c.a.call_to(c.make_from)
+        c.a.test(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+        if bytes > 0 {
+            // (a derived class has no object yet)
+            let none = c.a.label()
+            c.a.cmp32_i(RAX, 1)
+            c.a.jcc(CC_E, none)
+            c.give_beside(bytes)
+            c.a.bind(none)
+        }
+        c.extra = 0
+        if list is .Some(like) { c.spread_out(base + 2, like, supers) }
+        c.flush(c.pc)
+        c.drop_facts()
+        c.pins = 0
+        return c.call_out(n.to_u32(), c.construct)
+    }
     let _ = vm.jit.known.insert(proto)
     vm.watch(t)
-    if c.noted(JR_SHAPE) == 0 && (derived || vm.jit_pin(t, q)) {
+    if met == 0 && !anew && (derived || vm.jit_pin(t, q)) {
         // the same class each time
         vm.jit_need_same(mut c, base, f)
         if whose != base { vm.jit_need_same(mut c, whose, t) }
     } else {
         let d = c.object_at(base)
-        let out = c.side(JR_SHAPE)
+        let out = c.side(if anew { JR_HOLE } else { JR_SHAPE })
         c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
         c.a.jcc(CC_NE, out)
         c.a.cmp32_mi(mem(d, l.closure_proto.to_i32()), proto.to_i32())
         c.a.jcc(CC_NE, out)
         c.a.cmp16_mi(mem(d, l.closure_realm.to_i32()), vm.realm.to_u16())
         c.a.jcc(CC_NE, out)
-        if !derived {
+        if !derived && !anew {
             let shape = vm.shape_of(t)
             if shape <= DICT_SHAPE { return c.step() }
             let dt = c.object_at(whose)
             vm.jit_need_look(mut c, whose, dt, shape)
             out = c.side(JR_SHAPE)
-            let value = c.value_in(dt, q, RAX)
+            let value = c.value_in(dt, vm.jit_place_of(t, q), RAX)
             c.cell_is(value, TY_OBJ)
             c.a.jcc(CC_NE, out)
             c.a.cmp32_mi(value, p.to_i32())
             c.a.jcc(CC_NE, out)
         }
     }
-    if fun != NONE {
-        c.need_room()
-        let bytes = room_beside(vm.jit_fields_of(f, t))
-        if !derived { c.make_this(fresh, p, bytes) }
-        // (not earlier: a collection for the new object begins this again)
-        c.extra = 0
+    if !derived {
+        if anew { c.make_this_of(whose, bytes) } else { c.make_this(fresh, p, bytes) }
         if c.failed { return NONE }
-        let i = base + 1
+    }
+    // (not earlier: a collection for the new object begins this again)
+    c.extra = 0
+    let i = base + 1
+    if fun != NONE {
+        // `spread_out` may use the registers that the new object is in
+        if !derived { c.hold(RSI); c.hold(RBX) }
+        if list is .Some(like) { c.spread_out(base + 2, like, supers) }
+        if !derived { c.let_go(RSI); c.let_go(RBX) }
+        if c.failed { return NONE }
         c.unlink(i)
         c.release(i)
         c.forget(i.to_u32())
@@ -1366,29 +1441,71 @@ pub fn Vm.jit_new(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
             c.hold(RSI)
             c.slots[i] = Slot { ty: TY_OBJ, at: AT_REG, reg: RSI, dirty: true }
             c.add_fact(Fact { kind: CA_ADDR, slot: i.to_u32(), v: 0, r1: RBX, r2: NO_REG })
-            c.add_fact(Fact { kind: CA_SHAPE, slot: i.to_u32(), v: fresh, r1: NO_REG, r2: NO_REG })
-            c.add_fact(Fact { kind: CA_OPEN, slot: i.to_u32(), v: room_of(bytes), r1: NO_REG, r2: NO_REG })
-            c.know_root(fresh, p)
+            if !anew {
+                c.add_fact(Fact { kind: CA_SHAPE, slot: i.to_u32(), v: fresh, r1: NO_REG, r2: NO_REG })
+                c.add_fact(Fact { kind: CA_OPEN, slot: i.to_u32(), v: room_of(bytes), r1: NO_REG, r2: NO_REG })
+                c.know_root(fresh, p)
+            }
         }
-        return vm.jit_go_in(mut c, fun, f, argc, true, if whose != base { c.at.target } else { base })
+        return vm.jit_go_in(mut c, fun, f, n.to_u32(), true, if whose != base { c.at.target } else { base })
     }
-    c.flush(c.pc)
     if !derived {
-        c.make_this(fresh, p, room_beside(vm.jit_fields_of(f, t)))
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.obj.to_i32())
         c.a.store64(mem(R15, WORDS_THIS * 8 + 8), RSI)
     } else {
         // `super` will make it
         c.a.store64_i(mem(R15, WORDS_THIS * 8), l.empty.to_i32())
     }
-    c.extra = 0
-    let target = c.home(whose)
-    c.a.load64(RAX, target.plus(8))
+    c.object_number(whose, RAX)
     c.a.store64(mem(R15, WORDS_TARGET * 8), RAX)
+    if list is .Some(like) { c.spread_out(base + 2, like, supers) }
+    c.flush(c.pc)
     // and the call
     c.drop_facts()
     c.pins = 0
-    c.call_out(argc, c.construct)
+    c.call_out(n.to_u32(), c.construct)
+}
+
+/// Whether class `t` is one of many with the same code, each with a prototype of its own. More of them will come.
+priv fn Vm.jit_made_anew(mut vm: Vm, t: u32) -> bool {
+    let Kind.Closure { proto, .. } = vm.objs[t.to_u64()].kind else { return false }
+    let seen = vm.jit.anew.lookup(proto) ?? t.to_u64()
+    if seen & 0xFFFFFFFF != t.to_u64() { seen = t.to_u64() | (((seen >> 32) + 1) << 32) }
+    vm.jit.anew.insert(proto, seen)
+    seen >> 32 >= CLASSES_MANY
+}
+
+/// Leaves unless the object in slot `i` is an array of `n` elements without holes.
+priv fn Vm.jit_need_list(mut vm: Vm, mut c: Jc, i: u64, n: u64) -> bool {
+    let _ = vm
+    if c.fact(CA_LIST, c.identity(i)) is .Some(_) { return true }
+    let l = c.l
+    let d = c.object_at(i)
+    let e = c.take()
+    let out = c.side(JR_TYPE)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_array.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp64_mi(mem(d, l.o_elems.to_i32() + 8), n.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.array_len.to_i32()), n.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.load64(e, mem(d, l.o_elems.to_i32()))
+    for j in 0..n {
+        c.cell_is(mem(e, (j * 8).to_i32()), TY_EMPTY)
+        c.a.jcc(CC_E, out)
+    }
+    !c.failed
+}
+
+/// The elements of the array on top, slot `i`, take its place; the instruction is a call with so many arguments from here on.
+priv fn Jc.spread_out(mut c: Jc, i: u64, like: Vec<Value>, supers: bool) {
+    let d = c.object_at(i)
+    let e = c.take()
+    c.a.load64(e, mem(d, c.l.o_elems.to_i32()))
+    c.pin(e)
+    c.pop()
+    for j in 0..like.len() { c.push_cell(TY_SOME, e, (j * 8).to_i32(), like[j]) }
+    c.op = if supers { .SuperCall(like.len().to_u32()) } else { .New(like.len().to_u32()) }
 }
 
 /// `new Array()` and `new Array(n)`, where there is room for `n` elements from the start.
@@ -1421,6 +1538,39 @@ priv fn Vm.jit_construct_array(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u
     }
     c.pops(argc + 2)
     let _ = c.push_new_array()
+    c.pc + 1
+}
+
+/// `new Map()` and `new Set()`, with one of the empty collections that `Vm.new_map_store` keeps ready.
+priv fn Vm.jit_new_coll(mut vm: Vm, mut c: Jc, base: u64, f: u32, is_set: bool) -> u32 {
+    let l = c.l
+    let p = vm.intr[if is_set { I_SET_PROTO } else { I_MAP_PROTO }]
+    if c.alloc == 0 || l.packed == 0 || p == NONE || c.extra > 0 || c.noted(JR_SHAPE) >= 3 || !c.need(base, TY_OBJ) { return c.step() }
+    // that of another realm has another prototype; it cannot be changed
+    let q = vm.find_prop(f, .Atom(A_PROTOTYPE))
+    if q == NONE || vm.prop_value(f.to_u64(), q.to_u64()).obj_id() != p { return c.step() }
+    let shape = vm.root_shape(.Obj(p), 0)
+    if shape <= DICT_SHAPE { return c.step() }
+    vm.jit_need_same(mut c, base, f)
+    let slow = c.other_way()
+    c.a.cmp64_mi(mem(R15, l.v_free_maps + 8), 0)
+    c.a.jcc(CC_E, slow)
+    c.allocate(0)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_map.to_i32())
+    c.a.store8_i(mem(RBX, l.map_is_set.to_i32()), if is_set { 1 } else { 0 })
+    c.a.store8_i(mem(RBX, l.map_weak.to_i32()), 0)
+    c.a.load64(RAX, mem(R15, l.v_free_maps + 8))
+    c.a.sub_i(RAX, 1)
+    c.a.store64(mem(R15, l.v_free_maps + 8), RAX)
+    c.a.load64(RCX, mem(R15, l.v_free_maps))
+    c.a.load32(RAX, mem_x(RCX, RAX, 2, 0))
+    c.a.store32(mem(RBX, l.map_slot.to_i32()), RAX)
+    c.set_proto(p, 0)
+    c.stamp(shape, CLASS_OBJECT)
+    c.pops(2)
+    c.push_reg(TY_OBJ, RSI)
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
     c.pc + 1
 }
 
@@ -1529,16 +1679,47 @@ priv fn Jc.make_this(mut c: Jc, shape: u32, p: u32, bytes: u64) {
     c.stamp(shape, CLASS_OBJECT)
 }
 
+/// The same with the prototype that the class in slot `whose` has now, for which there may be a shape.
+priv fn Jc.make_this_of(mut c: Jc, whose: u64, bytes: u64) {
+    for r in [RSI, RBX, RBP, RDI] { if c.rc[r.to_u64()] > 0 { c.evict(r) } }
+    c.pins = 0
+    c.moves += 1
+    let slow = c.other_way()
+    c.fills()
+    c.object_number(whose, RAX)
+    c.want(bytes)
+    c.a.call_to(c.make_any)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    for r in [RSI, RBX, RBP] { c.pin(r) }
+    c.give_beside(bytes)
+}
+
 /// The function that `super` calls: the prototype of the one on top.
 pub fn Vm.jit_super_ctor(mut vm: Vm, mut c: Jc) -> u32 {
     let i = c.top()
     let o = c.object(i)
     if o == NONE { return if c.guess(i) == TY_UNKNOWN { c.unknown() } else { c.step() } }
     let shape = vm.shape_of(o)
-    if shape <= DICT_SHAPE || !(vm.objs[o.to_u64()].kind is .Closure { .. }) || c.noted(JR_SHAPE) >= 3 { return c.step() }
+    if shape <= DICT_SHAPE || !(vm.objs[o.to_u64()].kind is .Closure { .. }) || c.noted(JR_TYPE) >= 3 { return c.step() }
     let .Obj(p) = vm.proto_at(o.to_u64()) else { return c.step() }
     if !c.need(i, TY_OBJ) { return c.step() }
     let d = c.object_at(i)
+    if vm.jit_made_anew(o) || c.noted(JR_SHAPE) >= 3 {
+        // whichever it is now
+        let out = c.side(JR_TYPE)
+        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_closure.to_u8())
+        c.a.jcc(CC_NE, out)
+        let r = c.take()
+        c.a.load32(r, mem(d, c.l.o_proto.to_i32()))
+        c.a.cmp32_i(r, -1)
+        c.a.jcc(CC_E, out)
+        c.pop()
+        c.push_reg(TY_OBJ, r)
+        let k = c.top()
+        c.slots[k].hint = .Obj(p)
+        return c.pc + 1
+    }
     vm.jit_need_look(mut c, i, d, shape)
     c.pop()
     c.push_k(.Obj(p))
