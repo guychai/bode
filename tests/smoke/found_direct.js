@@ -99,5 +99,5 @@ const { createHash } = require('crypto');
 // (made with Node: with an argument it prints them)
 const got = createHash('md5').update(out.join('\n')).digest('hex');
 if (process.argv[2]) console.log(out.join('\n'));
-else if (got !== '') throw new Error(`other results: ${got}`);
+else if (got !== 'c432e495c3a22d76750ab8a2815f2b6c') throw new Error(`other results: ${got}`);
 else console.log('ok');
