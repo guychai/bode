@@ -272,8 +272,11 @@ take very different amounts:
 ## Built-ins
 
 - **The library's globals:** Node's own code does not notice when a program replaces `Promise`, `setTimeout` or `Map`. Once the library is loaded, `sys.keepGlobals()` lets the global names
-  in its functions mean the values of that time (`Vm.keep_globals`). That is for names only: a method that a program replaces on a prototype, or a property that it puts on `Object.prototype`, does
-  reach the library. Tables that are asked with a program's keys, and objects of options, therefore have `__proto__: null`.
+  in its functions mean the values of that time (`Vm.keep_globals`).
+- **The library's methods** (`kept.blood`): neither does it notice when a program replaces or removes a built-in method, such as `Map.prototype.get` or `Object.keys`. All of them are pinned at
+  the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
+  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
+  asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
 - **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
 
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
@@ -1475,6 +1478,9 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
+| `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
+| `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
+| `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
@@ -1740,7 +1746,17 @@ leaves no choices, one that can leaves a single entry for the whole run, and a s
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
 A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.
-That is asked once for an epoch: the methods are pinned, as `watch` alone tells of a new shape but not of another value. Library code never looks at what a program put on `RegExp.prototype`.
+Whether that is so is a comparison of two shapes: `rx_pin` pins the methods and getters of `RegExp.prototype` once all are as they were made, and what changes one of them changes a shape.
+`test`, `exec` and `match` of such a RegExp do not leave machine code at all (`jit_rx`): the shared code looks up the program in a table (`RxRoom.table`), enters its machine code with the
+same block of words, and makes the array of captures. It writes nothing that a program could see until all that it needs is there, so it can give up at any moment before that, and
+the call is then done by `b_regexp.blood` from the start. All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
+`replace` with a text and `split` have shared code of the same kind (`jit_found`), for strings and for RegExps as the thing to look for. `$1` and its kin in a replacement are taken apart once
+(`template_of`), and what they stand for is copied from the subject without strings of its own.
+`new RegExp(text)` with the constructor as it was made goes the way of literals, and finds its program in the same table.
+What `RegExp.$1` shows is kept as places in the last string (`RxState.legacy`), and becomes text when somebody asks.
+Library code never looks at what a program put on `RegExp.prototype`.
+With the flags u and v, V8 also tries a pattern between the halves of a pair, where no character can be read, so that only assertions can hold there: `'ab𐐨c'.split(/\B/u)` cuts the pair. bode does
+the same for patterns that look around and can match nothing (`RxProg.halves`). `split` with u and y goes from character to character and never stops in between (`rx_steps`), with v it does.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
