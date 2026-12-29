@@ -786,6 +786,48 @@ ${Array.from({ length: 4 + r.int(6) }, () => { const x = r.int(20); return x < 1
   }
 }
 
+/** What older and looser code does: variables that nobody declared, arguments passed on, functions called through others, and setters, own or inherited, all in loops that change their mind. */
+class LooseMaker {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 950 + k); this.k = k; this.n = 0; }
+  value() { return this.r.of(['i', 'i', 'i', 'i | 0', 'i * 0.5', '"s" + i', '[i]', '{ k: i }', 'null', 'undefined', 'i & 1 ? i : "t"', 'a', 'b', '-i', '1 << i', 'i % 3 === 0']); }
+  when() { const r = this.r; return r.of([`i === ${r.of([7, 40, 150])}`, `i % ${r.of([13, 50])} === 9`, 'i & 1', 'i > 100']); }
+  /** Declares what the loop uses, and says what the loop does, as [declarations, statements of the loop]. */
+  globals() {
+    const r = this.r, g = `free${this.k}_${this.n++}`, v = () => this.value();
+    const use = () => r.of([`${g} = ${v()};`, `${g} += ${v()};`, `${g}++;`, `n = mixed(n, ${g});`, `n = mixed(n, ${g} = ${v()});`, `n = mixed(n, globalThis.${g});`, `globalThis.${g} = ${v()};`, `n = mixed(n, typeof ${g});`, `${g} = ${g} | 0;`, `if (${this.when()}) ${g} = ${v()};`, `bump();`]);
+    const odd = r.of(['', '', '', `delete globalThis.${g};`, `Object.defineProperty(globalThis, '${g}', { value: 3, writable: ${r.of([true, false])}, configurable: true });`, `Object.defineProperty(globalThis, '${g}', { get() { return i; }, set(q) { n = mixed(n, q); }, configurable: true });`, `(0, eval)('var ${g}_ = 1');`]);
+    return [`${g} = ${r.of(['0', '1', '"g"', 'a', 'undefined'])}; const bump = () => { ${g} = ${r.of([`${g} + 1`, 'n', '[n]'])}; return ${g}; };`, `${use()} ${use()} ${use()} ${odd ? `if (${this.when()}) { ${odd} }` : ''}`, `delete globalThis.${g};`];
+  }
+  passes() {
+    const r = this.r, v = () => this.value(), many = () => r.of(['', 'i', 'i, 2', `${v()}, ${v()}`, '1, 2, 3', `i, ${v()}, 3, 4`, '1, 2, 3, 4, 5, 6, 7, 8, 9, 10']);
+    const target = r.of(['small', 'few', 'more', 'rest', 'tail', 'count', 'Math.max', 'this.at', 'to', 'who', 'work']), call = r.of([`${target}.apply(this, arguments)`, `${target}.apply(this, arguments)`, `${target}.apply(this, arguments)`, `${target}.call(this, ...arguments)`, `${target}(...arguments)`, `Reflect.apply(${target}, this, arguments)`]);
+    return [`let to = small; const holder = { at(p, q) { return [this === holder, p, q]; }, pass(${r.of(['', 'p', 'p, q', 'p, q = 2'])}) { ${r.of(['', '', '', 'arguments[0] = 5;', 'if (arguments.length > 3) return 1;'])} return ${call}; } };`,
+      `n = mixed(n, holder.pass(${many()})); ${r.of(['', `n = mixed(n, holder.pass(${many()}));`, `if (${this.when()}) to = ${r.of(['few', 'more', 'Math.min', '(p) => p'])};`, `if (${this.when()}) n = mixed(n, holder.pass(${many()}));`])}`, ''];
+  }
+  through() {
+    const r = this.r, many = r.of([2, 5, 12]), f = () => r.of([`fns[i % ${many}]`, `fns[i % ${many}]`, 'fns[0]', 'box.nothing', 'Math.abs']), how = r.of(['f.call(null, x)', 'f.call(o, x, 1)', 'f.call(x)', 'f.apply(null, [x])', 'f(x)', 'f.bind(o, x)()', 'f.call(o, ...[x, 2])', '[x].map(f)[0]', 'o.m(x)']);
+    return [`const fns = Array.from({ length: ${many} }, (_, j) => ${r.of(['(p) => p + j', 'function (p) { return [p, typeof this, j]; }', 'j & 1 ? (p) => p + j : function (p, q) { return q ? j : p; }', 'new Function("p", "return p * " + j)'])}), via = (f, o, x) => ${how};`,
+      `{ const g = ${f()}; n = mixed(n, via(g, { m: g, i }, ${this.value()})); }`, ''];
+  }
+  setters() {
+    const r = this.r, v = () => this.value(), body = () => r.of(['this.w = v;', 'this.w = v; return 5;', 'n = mixed(n, v);', 'this.w = (this.w | 0) + 1;', 'Object.defineProperty(this, "v", { value: v, writable: true, configurable: true });', 'if (v === 9) throw new RangeError("nine"); this.w = v;', 'this.#own(v);']);
+    const one = body().replace('this.#own(v);', 'this.w = [v];'), kinds = r.of(['new S1(i)', 'new S2(i)', 'i & 1 ? new S1(i) : new S2(i)', '{ __proto__: S1.prototype, i }', '{ set v(v) { this.w = v; }, get v() { return 1; } }', '[() => new S1(i), () => new S2(i), () => ({ v: 1 }), () => Object.create(new S2(i)), () => ({ __proto__: S1.prototype }), () => Object.freeze(new S1(i))][i % 6]()']);
+    return [`class S1 { constructor(j) { this.j = j; } get v() { return this.w; } set v(v) { ${one} } } class S2 extends S1 { x = 1; ${r.chance(0.4) ? `set v(v) { super.v = v; } get v() { return super.v; }` : ''} }${r.chance(0.3) ? ' const kept = new S2(1);' : ' const kept = null;'}`,
+      `{ const s = kept ?? ${kinds}; ${r.of(['s.v = ', 's.v = ', 'n = mixed(n, s.v = ', 's.v += (', 's["v"] = '])}${v()}`.replace(/(= mixed.*|\(.*)$/, (m) => m.includes('(') && m.split('(').length > m.split(')').length ? m + ')' : m) + `; n = mixed(n, s.w, s.v); ${r.chance(0.2) ? `if (${this.when()}) Object.defineProperty(S1.prototype, 'v', { set(q) { this.w = 'other' + q; }, configurable: true });` : ''} }`, ''];
+  }
+  make() {
+    const r = this.r;
+    const part = () => {
+      const [before, inside, after] = r.of([() => this.globals(), () => this.globals(), () => this.passes(), () => this.through(), () => this.setters()])();
+      return `  try { let n = 0; ${before}\n    for (let i = 0; i < ${r.of([5, 60, 200, 900])}; i++) { try { ${inside} } catch (e) { n = mixed(n, e.name); } }\n    log(n); ${after} } catch (e) { log(e.name); }\n`;
+    };
+    return `function f${this.k}(a, b, c) {
+  const mixed = (h, ...more) => { for (const v of more) h = hashed(h | 0, v === undefined ? 'u' : typeof v === 'function' ? 'f' : v); return h; };
+${Array.from({ length: 4 + r.int(5) }, part).join('')}}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 // (not by console.log: Node's own moves its arguments along a list, and loses one to a setter that the program gave Object.prototype at that index)
 const print = (line) => { process.stdout.write(line + '\\n'); };
@@ -950,15 +992,15 @@ function run(name, f, ...a) {
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
 /** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, one over copies and one over what grows by them. */
-const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, FUNCTIONS = GROWS + 1;
+const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, LOOSE = GROWS + 1, FUNCTIONS = LOOSE + 1;
 
 function program(seed, keepOnly) {
-  const plain = [...Array(PLAIN).keys(), COPIES, GROWS], kept = (k) => !keepOnly || keepOnly.has(k);
+  const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : GrowMaker)(seed, k).make();
-  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777);
+  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : LooseMaker)(seed, k).make();
+  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999);
   for (let round = 0; round < 4; round++) for (const k of plain) {
-    const from = k < PLAIN ? r : k === COPIES ? others : grows, a = from.of(ARGS), b = from.of(ARGS);
+    const from = k < PLAIN ? r : k === COPIES ? others : k === GROWS ? grows : looses, a = from.of(ARGS), b = from.of(ARGS);
     if (kept(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
   for (const k of plain) if (!kept(k)) text += `function f${k}() { return ${k}; }\n`;
