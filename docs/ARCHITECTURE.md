@@ -1530,6 +1530,13 @@ function can be left out of the piece any more, so `Level.sure` is off. A jump t
 jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`).
 `BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown.
 
+**Looking later** (`Jc.unknown`). A piece that is made at a call or a loop knows the values that are there, and nothing about those that are still to come, such as what a call gives. An instruction
+that gets one of these ends the path with a way of its own kind (`WAY_LOOK`): when it is taken the values are there, and the code goes on with the same instruction, all registers and all that is
+known. What was seen is kept for each instruction (`JitState.looks`), so that pieces made later need not stop there (`jit_recall`); the collector takes dead examples out. The versions of a loop
+that led to such a place only know the loop up to there and are *partial*: later pieces do not go on in them, but make a version that has all of it. So `const a = f(); for (…) a[i]` has the whole
+loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
+the last that a loop gets, or made when an unusual way needs it, as whoever gets into that one stays there.
+
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
