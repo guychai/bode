@@ -1740,7 +1740,7 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
   Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
 - `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
 - Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
-- `--jitless` and `BODE_JIT=off` make none of this.
+- `--jitless` and `BODE_JIT=off` make none of this. The option may come from the environment or a file, so there is no machine code until the library has read all of them (`jit_wait`, `jit_decide`).
 
 Where the system refuses that (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
 system calls for each piece of code, and no code is changed later: ways that are rarely taken are all made at once, which takes three times the memory, and nothing waits for values

@@ -1,0 +1,30 @@
+'use strict';
+// No memory of the process can be written to and run, and with --jitless there is none at all that bode has made to be run, in workers neither.
+// Without it a loop that runs only once does get machine code.
+const assert = require('node:assert');
+const fs = require('node:fs');
+const { Worker, isMainThread } = require('node:worker_threads');
+const { spawnSync } = require('node:child_process');
+
+const jitless = process.execArgv.includes('--jitless') || process.env.NODE_OPTIONS === '--jitless';
+if (process.argv[2] === 'once') {
+  (function once(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) & 0xFFFF; return s; })(3e6);
+  if (isMainThread) new Worker(__filename, { argv: ['once'] });
+} else if (process.argv[2] === 'child') {
+  const f = (n) => { let s = 0; for (let i = 0; i < n; i++) s += /^a+b$/.test(i % 2 ? 'aab' : 'b') ? i : 1; return s; };
+  for (let i = 0; i < 300; i++) f(100);
+  // (of files: the program and its libraries. The system has a page of its own)
+  const made = fs.readFileSync('/proc/self/maps', 'utf8').split('\n').filter((l) => /^\S+ \S\S[x]/.test(l) && !/ \/(?!memfd)| \[v/.test(l));
+  assert.deepStrictEqual(made.filter((l) => / .wx/.test(l)), []);
+  if (jitless) assert.deepStrictEqual(made, []);
+  if (isMainThread) new Worker(__filename, { argv: ['child'] });
+  else console.log('done');
+} else {
+  const BODE_JIT = `${process.env.BODE_JIT ?? 'x'},log`;
+  const told = spawnSync(process.execPath, [__filename, 'once'], { env: { ...process.env, BODE_JIT }, encoding: 'utf8' }).stderr;
+  assert.strictEqual(told.match(/^jit: once#\d+ at/mg)?.length, 2, told.slice(0, 2000));
+  for (const [args, options] of [[[], ''], [['--jitless'], ''], [[], '--jitless']]) {
+    const r = spawnSync(process.execPath, [...args, __filename, 'child'], { env: { ...process.env, NODE_OPTIONS: options }, encoding: 'utf8' });
+    assert.deepStrictEqual([r.stderr, r.stdout, r.status], ['', 'done\n', 0], `${args} ${options}`);
+  }
+}
