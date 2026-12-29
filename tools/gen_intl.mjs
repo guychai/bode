@@ -407,7 +407,7 @@ function likely() {
   const letters = [..."abcdefghijklmnopqrstuvwxyz"], max = (t) => new Intl.Locale(t).maximize().toString(), same = (t) => new Intl.Locale(t).toString() === t;
   const languages = letters.flatMap((a) => letters.flatMap((b) => ["", ...letters].map((c) => a + b + c))).filter((l) => l !== "und" && same(l) && max(l) !== l);
   const regions = letters.flatMap((a) => letters.map((b) => (a + b).toUpperCase())).concat(["001", "003", "005", "013", "150", "419"]).filter((r) => same(`und-${r}`) && r !== "ZZ");
-  const scripts = letters.flatMap((a) => letters.flatMap((b) => letters.flatMap((c) => letters.map((d) => a.toUpperCase() + b + c + d)))).filter((s) => s !== "Zzzz" && same(`und-${s}`) && (max(`und-${s}`) !== `en-${s}-US`));
+  const scripts = letters.flatMap((a) => letters.flatMap((b) => letters.flatMap((c) => letters.map((d) => a.toUpperCase() + b + c + d)))).filter((s) => s !== "Zzzz" && same(`und-${s}`) && (s === "Latn" || max(`und-${s}`) !== `en-${s}-US`));
   const groups = {}, more = {};
   for (const l of languages) (groups[max(l).slice(l.length + 1)] ??= []).push(l);
   for (const r of regions) { const m = max(`und-${r}`); if (m !== `en-Latn-${r}`) more[`und-${r}`] = m; }
@@ -452,9 +452,9 @@ function tags(all) {
   const hourOf = (t) => new Intl.Locale(t).getHourCycles().join("+"), weekOf = (t) => { const w = new Intl.Locale(t).getWeekInfo(); return `${w.firstDay}/${w.weekend.join("+")}`; };
   // what most have is left out
   const usual = (by) => { const [most] = Object.entries(by).sort(([, a], [, b]) => b.length - a.length)[0]; delete by[most]; return { "": most, ...Object.fromEntries(Object.entries(by).map(([k, v]) => [k, v.join(" ")])) }; };
-  const hours = usual(grouped(current.map((r) => [r, hourOf(`und-${r}`)]))), weeks = usual(grouped(current.map((r) => [r, weekOf(`und-${r}`)])));
+  const hours = usual(grouped(current.map((r) => [r, hourOf(`zxx-${r}`)]))), weeks = usual(grouped(current.map((r) => [r, weekOf(`und-${r}`)])));
   const hoursOwn = {};
-  for (const t of new Set(tagsOf.map((t) => { const { language, region } = max(t); return `${language}-${region}`; }))) { const own = hourOf(t); if (own !== hourOf(`und-${t.split("-")[1]}`)) hoursOwn[t] = own; }
+  for (const t of new Set([...tagsOf.map((t) => { const { language, region } = max(t); return `${language}-${region}`; }), ...Object.keys(all).map((l) => `${l}-001`)])) { const own = hourOf(t); if (own !== hourOf(`zxx-${t.split("-")[1]}`)) hoursOwn[t] = own; }
   const rightToLeft = scripts.filter((x) => new Intl.Locale(`und-${x}`).getTextInfo().direction === "rtl").join(" ");
   const collationsOf = (t) => new Intl.Locale(t).getCollations().join("+"), root = collationsOf("en"), collations = {};
   for (const t of [...tagsOf, ...known]) { const own = collationsOf(t), up = t.includes("-") ? collations[t.replace(/-[^-]*$/, "")] ?? collations[t.split("-")[0]] ?? root : root; if (own !== up) collations[t] = own; }
