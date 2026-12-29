@@ -72,4 +72,7 @@ if (isMainThread) {
   // a thread that ends with a read under way
   const worker = new Worker(`const fs = require('fs'); const fd = fs.openSync(process.execPath); for (let i = 0; i < 8; i++) fs.read(fd, Buffer.alloc(1 << 20), 0, 1 << 20, 0, () => process.exit(3));`, { eval: true });
   worker.on('exit', (code) => assert.strictEqual(code, 3));
+  // the same with input that is lent
+  new Worker(`const z = require('zlib'); const b = Buffer.alloc(1 << 22, 'ab'); for (let i = 0; i < 4; i++) z.deflate(b, () => {}); setImmediate(() => process.exit(4));`, { eval: true })
+    .on('exit', (code) => assert.strictEqual(code, 4));
 }
