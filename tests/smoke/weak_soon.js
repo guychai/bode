@@ -4,6 +4,10 @@
 const assert = require('node:assert');
 const { setImmediate: turn } = require('node:timers/promises');
 const v8 = require('node:v8');
+const { PerformanceObserver } = require('node:perf_hooks');
+
+let ended = 0; // collections, told a turn or two later
+new PerformanceObserver((list) => { ended += list.getEntries().length; }).observe({ entryTypes: ['gc'] });
 
 let collections = 0;
 const watch = new FinalizationRegistry(() => { collections++; });
@@ -12,9 +16,9 @@ async function collection() {
   const before = collections;
   (() => { watch.register({}, 0); })();
   for (let i = 0; collections === before; i++) {
-    assert.ok(i < 5000, 'no collection');
+    assert.ok(i < 50000, 'no collection');
     let a = [];
-    for (let j = 0; j < 2000; j++) a = [a.length, { j }];
+    for (let j = 0; j < 200; j++) a = [a.length, { j }];
     await turn();
   }
 }
@@ -22,12 +26,19 @@ async function collection() {
 const make = (i) => new WeakRef({ i });
 
 (async () => {
-  for (let round = 0; round < 5; round++) {
+  // (with BODE_GC there may be two collections where one is meant: such rounds say nothing)
+  let told = 0;
+  for (let round = 0; told < 5; round++) {
+    assert.ok(round < 100, 'never a single collection');
     await collection();
+    await turn(); await turn();
+    const before = ended;
     const refs = Array.from({ length: 100 }, (_, i) => make(i));
     await turn();
     await collection();
-    assert.strictEqual(refs.filter((r) => r.deref() !== undefined).length, 100);
+    const live = refs.filter((r) => r.deref() !== undefined).length;
+    await turn(); await turn();
+    if (ended - before === 1) { told++; assert.strictEqual(live, 100); }
     await turn();
     await collection();
     await collection();
