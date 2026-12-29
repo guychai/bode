@@ -5,7 +5,7 @@
 //   prepare        builds that are the same for Node and bode, done once, by Node, without the network
 //   run            what is compared: [kind, ...arguments]. Kinds are the test tools mocha, jest, vitest and `test` (node --test), which
 //                  report each test; `tape` and `tap`, whose output is TAP, and `printed`, any other command that prints it; `gyp`, node-gyp; `marks`, a command that marks tests with ✓ or ×, found by the
-//                  pattern `marks` with the groups `id` and `mark`; and `plain`, a command that only counts by how it ends
+//                  pattern `marks` with the groups `id` and `mark`, or `pass`, which is there when it passed; and `plain`, a command that only counts by how it ends
 //   off            only run when it is named: what differs has not been looked into yet, or the suite takes too long
 //   env, limit     more of the environment; seconds for the whole suite (300)
 
@@ -78,12 +78,13 @@ export const SUITES = {
   mocha: { version: '12.0.3', repo: 'mochajs/mocha', commit: '51a0cc5530d8e29272406384723e8871245821f1', run: [['printed', 'node', 'bin/mocha.js', '--reporter', 'tap', '--no-config', 'test/smoke/smoke.spec.cjs'], ['printed', 'node', 'bin/mocha.js', '--reporter', 'tap', '--no-config', '--require', './test/setup.cjs', 'test/unit/*.spec.{js,cjs,mjs}', 'test/node-unit/**/*.spec.{js,cjs,mjs}']] },
   uuid: { version: '14.0.3', repo: 'uuidjs/uuid', commit: '993ff7b64a289ef7f921ccafc8bb98ef9461d214', prepare: [['npm', 'run', 'build']], run: [['test', '--enable-source-maps', 'dist-node/test/*.js']] },
   handlebars: { version: '4.7.10', repo: 'handlebars-lang/handlebars.js', commit: '45ce15255e0f430ac6d19742b18e316b7539264e', submodules: ['spec/mustache'], prepare: [['npx', 'grunt', 'build']], run: [['plain', 'node', 'spec/env/runner.js']] },
-  // (all of test262 is among what it installs, for a run of its own)
-  acorn: { version: '8.19.2', repo: 'acornjs/acorn', commit: 'a6778602db10a56c6dec967cb91ccc4472ca5181', install: [['npm', 'pkg', 'delete', 'devDependencies'], ['npm', 'install', '--no-save', 'rollup@4', '@rollup/plugin-buble@1']], prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/run.js']] },
-  ajv: { version: '8.21.0', repo: 'ajv-validator/ajv', commit: 'fec9ef330ab303899dacb0e0aee87fb19418b1b3', submodules: [], prepare: [['npm', 'run', 'build'], ['npm', 'run', 'json-tests']], run: [['mocha', '-r', 'ts-node/register', 'spec/**/*.spec.{ts,js}']], env: { TS_NODE_PROJECT: 'spec/tsconfig.json' }, limit: 600 },
-  immutable: { version: '5.2.1', repo: 'immutable-js/immutable-js', commit: '4c18997be6706ea9b817e23c19efa218c4068c89', run: [['jest']] },
-  postcss: { version: '8.5.35', repo: 'postcss/postcss', commit: '7c6320aa2e0b538be78d7a10e1c0668d167df1b8', run: [['plain', 'node', 'node_modules/uvu/bin.js', '-r', 'ts-node/register/transpile-only', 'test', '\\.test\\.(ts|js)$']] },
-  protobufjs: { version: '8.8.1', repo: 'protobufjs/protobuf.js', commit: '798b4c942cca81a7ae0a2694f28ecd2985d386c9', run: [['tape', '-r', './lib/tape-adapter', 'tests/*.js', 'tests/node/*.js']] },
+  // (All of test262 is among what it installs, for a run of its own. One test wants the stack to be full after 2000 brackets, which it is not in bode: the second run,
+  // with less of it, is for all the others.)
+  acorn: { version: '8.19.2', repo: 'acornjs/acorn', commit: 'a6778602db10a56c6dec967cb91ccc4472ca5181', install: [['npm', 'pkg', 'delete', 'devDependencies'], ['npm', 'install', '--no-save', 'rollup@4', '@rollup/plugin-buble@1']], prepare: [['npm', 'run', 'build']], run: [['marks', 'node', 'test/run.js'], ['marks', 'node', '--stack-size=400', 'test/run.js']], marks: /^ +(?<id>.*parser): \d+ tests run in \d+ms; (?<pass>all passed)?/gm },
+  ajv: { version: '8.21.0', repo: 'ajv-validator/ajv', commit: 'fec9ef330ab303899dacb0e0aee87fb19418b1b3', submodules: [], prepare: [['gyp', 'rebuild', '-C', 'node_modules/re2'], ['npm', 'run', 'build'], ['npm', 'run', 'json-tests']], run: [['mocha', '-r', 'ts-node/register', 'spec/**/*.spec.{ts,js}']], env: { TS_NODE_PROJECT: 'spec/tsconfig.json' }, limit: 600 },
+  immutable: { version: '5.2.1', repo: 'immutable-js/immutable-js', commit: '4c18997be6706ea9b817e23c19efa218c4068c89', prepare: [['npm', 'run', 'build:dist']], run: [['jest']] },
+  postcss: { version: '8.5.35', repo: 'postcss/postcss', commit: '7c6320aa2e0b538be78d7a10e1c0668d167df1b8', marks: /(?<id>\S+\.test\.(?:ts|js))\n.*?\((?:(?<pass>(\d+) \/ \3)|\d+ \/ \d+)\)/g, run: [['marks', 'node', 'node_modules/uvu/bin.js', '-r', 'ts-node/register/transpile-only', 'test', '\\.test\\.(ts|js)$']] },
+  protobufjs: { version: '8.8.1', repo: 'protobufjs/protobuf.js', commit: '798b4c942cca81a7ae0a2694f28ecd2985d386c9', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'cli']], run: [['tape', '-r', './lib/tape-adapter', 'tests/*.js', 'tests/node/*.js']] },
   'node-fetch': { version: '3.3.2', repo: 'node-fetch/node-fetch', commit: '8b3320d2a7c07bce4afc6b2bf6c3bbddda85b01f', install: MOCHA_11, run: [['mocha']] },
   send: { version: '1.2.1', repo: 'pillarjs/send', commit: '096a6148bea0b82ca974fe0016e6eac280869249', run: [['mocha', '--check-leaks']] },
   compression: { version: '1.8.2', repo: 'expressjs/compression', commit: '0f9707417bd53d41a319fce8bdb80dfa08b435c8', install: MOCHA_11, run: [['mocha', '--check-leaks']] },

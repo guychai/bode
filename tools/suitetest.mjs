@@ -177,7 +177,7 @@ async function results(name, exe, who, { tree, at }) {
     const add = (id, r) => { let n = 1, as = id; while (found.has(as)) as = `${id} #${++n}`; found.set(as, r); };
     if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
     else if (kind === 'marks') {
-      for (const { groups: { id, mark } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
+      for (const { groups: { id, mark, pass } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: pass !== undefined || /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
     } else if (fs.existsSync(file)) for (const l of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) { const [id, state, error] = JSON.parse(l); add(id, { state, error }); }
     const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
     add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${ended}`, error: text.slice(-3000) });
