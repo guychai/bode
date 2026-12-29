@@ -24,3 +24,6 @@ let hits = 0;
 for (let i = 0; i < 30000; i++) if (outer(seen) === outer) hits++;
 assert.strictEqual(hits, 30000);
 for (const f of [() => {}, function () {}, class {}, { m() {} }.m, async function () {}, function* () {}]) for (const key of ['caller', 'arguments']) assert.throws(() => f[key], TypeError);
+// arguments beyond the parameters, also in a function whose variables lie where they would be
+const more = sloppy('function more(a) { let b = 5, c = 6; return JSON.stringify(more.arguments) + b + c; }');
+assert.strictEqual(more(1, 2, 3), '{"0":1,"1":2,"2":3}56');
