@@ -132,6 +132,9 @@ process.removeAllListeners();\n`;
   }
 }
 
+/** What a program that died says, without the lines that show the library's own source: each has its own there. The error itself stays. */
+const own = (text) => text.replace(/^node:internal\/.*:\d+\n.*\n *\^+\n/gm, '').replace(/^ {4}at .*node:internal\/.*$/gm, '').replace(/\n+/g, '\n');
+
 /** Runs a file: what it says and how it ends. */
 const run = (bin, file, env) => new Promise((done) => {
   const child = spawn(bin, [file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -139,7 +142,7 @@ const run = (bin, file, env) => new Promise((done) => {
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
   const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
-  child.on('close', (code, signal) => { clearTimeout(timer); done(`${out}\nend ${signal ?? code}`); });
+  child.on('close', (code, signal) => { clearTimeout(timer); done(`${code ? own(out) : out}\nend ${signal ?? code}`); });
 });
 
 /** The first line in which two texts differ. */
