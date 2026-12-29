@@ -14,7 +14,7 @@
 /// after the other are never both in use, and a shape only says at which places an object has its keys.
 ///
 /// Blood code can hold an atom or a symbol while it calls JavaScript, as it always could: what lies on the native stack
-/// is taken for numbers of things in use (`pin_stack`). A list of keys on the heap has to be on `vm.handles`, where
+/// is taken for numbers of things in use (`stack_numbers`). A list of keys on the heap has to be on `vm.handles`, where
 /// `own_property_keys` puts it.
 namespace bode
 
@@ -59,6 +59,8 @@ pub struct Tidy {
     /// While `on`: the scripts found alive, and the programs of RegExps.
     scripts: Vec<bool> = []
     progs: Vec<bool> = []
+    /// While a collection begins: one bit for each number that was on the native stack.
+    held: Vec<u64> = []
     /// A module was freed since the last time.
     lost_module: bool = false
     /// DEFER_*, or 0 (defer.blood).
@@ -344,62 +346,68 @@ pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
     work.len() > before
 }
 
-/// Takes the native stack and the registers for numbers of atoms, strings, symbols and functions: Blood code that is
-/// running may hold them. A number that only looks like one keeps something a while longer.
-///
-/// A collection that is not tidy does so for strings and BigInts only (`pin_texts`): an operator or built-in function that has one in hand while it converts
-/// another value, which may call JavaScript, need not think of it. `pin_objects` does it for objects.
+/// Notes which numbers are on the native stack and in the registers, each half of a word as one: Blood code that is running may hold atoms, strings, symbols,
+/// functions and objects by them. A number that only looks like one keeps something a while longer. Deep recursion makes the stack up to 100 MB long, full of the
+/// same numbers, so they are only looked at once each.
 @inline(never)
-pub fn Vm.pin_stack(mut vm: Vm) needs { Io } {
+pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
+    let most = vm.objs.len()
+    for n in [vm.strs.len(), vm.bigints.vals.len(), vm.syms.len(), vm.protos.len(), vm.rx.progs.len()] { most = std.num.max(most, n) }
+    let held = Vec.filled(most / 64 + 1, 0u64)
+    let limit = held.len() * 64
     // (a ucontext_t; registers that callers rely on are in it or below on the stack)
-    let context: Vec<u64> = Vec.filled(1024, 0u64)
-    let at = Native.words_at(mut context, 0, 0)
-    let _ = Native.getcontext(at)
-    for i in 0..1024u64 { vm.pin_word(context[i]) }
-    let p = stack_here() & 0xFFFFFFFFFFFFFFF8
-    while p < vm.stack_top { vm.pin_word(peek64(p)); p += 8 }
+    let words: Vec<u64> = Vec.filled(1024, 0u64)
+    let to = Native.words_at(mut words, 0, 0)
+    let _ = Native.getcontext(to)
+    let (p, n) = (stack_here() & 0xFFFFFFFFFFFFFFF8, 1024u64)
+    loop {
+        for i in 0..n {
+            let w = words[i]
+            if w == 0 { continue }
+            let (low, high) = (w & 0xFFFFFFFF, w >> 32)
+            if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
+            if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
+        }
+        if p >= vm.stack_top { break }
+        n = std.num.min((vm.stack_top - p + 7) / 8, 1024)
+        let _ = Native.move_bytes(to, p, n * 8)
+        p += n * 8
+    }
+    vm.tidy.held = move held
 }
 
-/// The objects among the numbers on the native stack and in the registers go to `work`: built-in functions that call JavaScript while they have some in local
-/// variables need not think of it. (What is in a `Vec` is not found.) Called before the marks are cleared, which tell what is an object that lives.
-///
-/// Not when a program asks for a collection: it may want to see something die that was in use just now, and is still on the stack.
-@inline(never)
-pub fn Vm.pin_objects(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
-    let context: Vec<u64> = Vec.filled(1024, 0u64)
-    let at = Native.words_at(mut context, 0, 0)
-    let _ = Native.getcontext(at)
-    let n = vm.objs.len()
-    for i in 0..1024u64 { let w = context[i]; if w != 0 { vm.pin_object(w & 0xFFFFFFFF, n, mut work); vm.pin_object(w >> 32, n, mut work) } }
-    let p = stack_here() & 0xFFFFFFFFFFFFFFF8
-    while p < vm.stack_top {
-        let w = peek64(p)
-        if w != 0 { vm.pin_object(w & 0xFFFFFFFF, n, mut work); vm.pin_object(w >> 32, n, mut work) }
-        p += 8
+/// Marks what the numbers of `stack_numbers` may mean, but for objects. In a collection that is not tidy these are strings and BigInts only: an operator or built-in
+/// function that has one in hand while it converts another value, which may call JavaScript, need not think of it. `pin_objects` does it for objects.
+pub fn Vm.pin_stack(mut vm: Vm) {
+    for at in 0..vm.tidy.held.len() {
+        let bits = vm.tidy.held[at]
+        while bits != 0 {
+            vm.pin(at * 64 + std.u64.trailing_zeros(bits))
+            bits &= bits - 1
+        }
     }
 }
 
-@inline
-priv fn Vm.pin_object(vm: Vm, o: u64, n: u64, mut work: Vec<Value>) { if o < n && vm.in_use(o) { work.push(.Obj(o.to_u32())) } }
-
-@inline
-priv fn Vm.pin_word(mut vm: Vm, w: u64) {
-    if w == 0 { return }
-    let (low, high) = ((w & 0xFFFFFFFF).to_u32(), (w >> 32).to_u32())
-    if vm.tidy.on { vm.pin(low); vm.pin(high) } else { vm.pin_texts(low); vm.pin_texts(high) }
+/// The objects among the numbers of `stack_numbers` go to `work`: built-in functions that call JavaScript while they have some in local variables need not think
+/// of it. (What is in a `Vec` is not found.) Called before the marks are cleared, which tell what is an object that lives.
+///
+/// Not when a program asks for a collection: it may want to see something die that was in use just now, and is still on the stack.
+pub fn Vm.pin_objects(mut vm: Vm, mut work: Vec<Value>) {
+    let n = vm.objs.len()
+    for at in 0..vm.tidy.held.len() {
+        let bits = vm.tidy.held[at]
+        while bits != 0 {
+            let o = at * 64 + std.u64.trailing_zeros(bits)
+            if o < n && vm.in_use(o) { work.push(.Obj(o.to_u32())) }
+            bits &= bits - 1
+        }
+    }
 }
 
-@inline
-priv fn Vm.pin_texts(mut vm: Vm, v: u32) {
-    let i = v.to_u64()
+priv fn Vm.pin(mut vm: Vm, i: u64) {
     if i < vm.strs.len() { if !vm.strs[i].free { vm.strs[i].mark = true } }
     if i < vm.bigints.vals.len() { vm.bigints.vals[i].mark = true }
-}
-
-@inline
-priv fn Vm.pin(mut vm: Vm, v: u32) {
-    let i = v.to_u64()
-    vm.pin_texts(v)
+    if !vm.tidy.on { return }
     if i < vm.syms.len() { vm.syms[i].mark = true }
     if i < vm.protos.len() { vm.keep_script(vm.protos[i].script) }
     if i < vm.tidy.progs.len() { vm.tidy.progs[i] = true }

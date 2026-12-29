@@ -62,7 +62,11 @@ priv const EN_ARGS: u64 = 32
 priv const EN_ARGS_LEN: u64 = 40
 priv const EN_ENV: u64 = 48
 priv const EN_ENV_LEN: u64 = 56
-priv const EN_SIZE: u64 = 64
+/// 1 when it is to stop: its parent ends.
+priv const EN_STOP: u64 = 64
+/// 1 while its end of the socket is open. Changes under the mutex of all engines.
+priv const EN_HEARS: u64 = 72
+priv const EN_SIZE: u64 = 80
 
 /// Address space for a stack: what `limit_stack` gives at most, and some more. Only what is used takes memory.
 priv const THREAD_STACK: u64 = 0x20400000
@@ -92,6 +96,8 @@ pub struct ThreadState {
     env: Vec<(Vec<u8>, Vec<u8>)> = []
     /// One bit for each descriptor that it opened.
     fds: Vec<u64> = []
+    /// The threads that it started and has not joined, by their blocks. It must not end before them, see `end_threads`.
+    children: Vec<u64> = []
     /// Memory for machine code that nothing frees while the engine runs: address and size.
     regions: Vec<(u64, u64)> = []
 }
@@ -141,16 +147,18 @@ pub fn Vm.env_change(mut vm: Vm, move name: Vec<u8>, move value: Option<Vec<u8>>
 // ---------------------------------------------------------------- descriptors
 
 /// Notes a new descriptor, which is this engine's to close from now on.
-pub fn Vm.fd_opened(mut vm: Vm, fd: i64) needs { Native, std.Unsafe } {
+pub fn Vm.fd_opened(mut vm: Vm, fd: i64) needs { Io } {
     if vm.node.own.job == 0 || fd < 0 { return }
     let i = fd.to_u64()
+    // the system gives the lowest number that is free, so this is none: memory was overwritten
+    if i >= FDS_MOST { write_stderr("bode: $fd cannot be the number of a descriptor\n"); Native.abort() }
     while vm.node.own.fds.len() <= i / 64 { vm.node.own.fds.push(0) }
     vm.node.own.fds[i / 64] = vm.node.own.fds[i / 64] | (1u64 << (i % 64).to_u32())
     vm.fd_mark(i, 1)
 }
 
 /// As `Vm.num`, for a descriptor that was just opened, or a negated errno.
-pub fn Vm.fd_num(mut vm: Vm, fd: i64) -> Value needs { Native, std.Unsafe } {
+pub fn Vm.fd_num(mut vm: Vm, fd: i64) -> Value needs { Io } {
     vm.fd_opened(fd)
     vm.num(fd)
 }
@@ -171,10 +179,23 @@ pub fn Vm.fd_closing(mut vm: Vm, fd: i64) -> bool needs { Io } {
         return false
     }
     if vm.node.own.job != 0 {
-        vm.node.own.fds[i / 64] = vm.node.own.fds[i / 64] & ~(1u64 << (i % 64).to_u32())
-        vm.fd_mark(i, 0)
+        if i == peek64(vm.node.own.job + EN_CONTROL) { vm.hears_no_more() }
+        vm.fd_forget(i)
     }
     true
+}
+
+/// The descriptor is not this thread's any more.
+priv fn Vm.fd_forget(mut vm: Vm, i: u64) needs { Native, std.Unsafe } {
+    vm.node.own.fds[i / 64] = vm.node.own.fds[i / 64] & ~(1u64 << (i % 64).to_u32())
+    vm.fd_mark(i, 0)
+}
+
+/// The thread's end of its socket is about to be closed: from here on the parent leaves that number alone.
+priv fn Vm.hears_no_more(vm: Vm) needs { Native, std.Unsafe } {
+    let _ = Native.mutex_lock(vm.node.own.process + PR_MUTEX)
+    poke64(vm.node.own.job + EN_HEARS, 0)
+    let _ = Native.mutex_unlock(vm.node.own.process + PR_MUTEX)
 }
 
 /// Closes a descriptor: 0 or a negated errno, EBADF if it is another engine's.
@@ -258,7 +279,7 @@ priv fn run_image(p: u64, job: u64, top: u64, size: u64) -> bool needs { Io } {
     let code = vm.run_restored()
     if vm.node.slow {
         // its socket is for the next one
-        let _ = vm.fd_closing(peek64(job + EN_CONTROL).to_i64())
+        vm.fd_forget(peek64(job + EN_CONTROL))
         vm.release()
         return false
     }
@@ -300,6 +321,7 @@ priv fn Vm.begin_thread(mut vm: Vm, p: u64, job: u64, top: u64, size: u64) needs
 /// After its program.
 priv fn Vm.end_thread(mut vm: Vm, code: u8) needs { Io } {
     if !vm.node.own.over { poke64(vm.node.own.job + EN_CODE, code.to_u64()) }
+    vm.end_threads()
     vm.last_calls()
     vm.release()
 }
@@ -337,6 +359,7 @@ priv fn Vm.release(mut vm: Vm) needs { Io } {
     vm.napi_forget()
     vm.release_shared()
     vm.release_addons()
+    if !vm.node.slow { vm.hears_no_more() }
     for i in 0..vm.node.own.fds.len() {
         let w = vm.node.own.fds[i]
         let k: u64 = 0
@@ -379,7 +402,30 @@ pub fn Vm.stop_all(mut vm: Vm) -> Throw {
     Throw {}
 }
 
+/// Whether the parent wants this thread to stop, and it can: before `stopWhen` it finds its socket closed.
+@inline
+pub fn Vm.parent_ends(vm: Vm) -> bool needs { Native, std.Unsafe } { vm.node.own.job != 0 && peek64(vm.node.own.job + EN_STOP) != 0 && !(vm.node.stop_hook is .Undef) }
+
 // ---------------------------------------------------------------- the parent's side
+//
+// A thread tells of its end through a descriptor of its parent, and the parent frees its block then. So the parent has to be there until all its threads
+// have ended, on whichever way it ends itself: terminate() stops JavaScript anywhere, also right after a call that started a thread or joined one. Hence the engine
+// keeps the list of them, and not the library.
+
+/// Stops the threads that this engine started, and waits for them.
+pub fn Vm.end_threads(mut vm: Vm) needs { Io } {
+    let list = std.mem.take(mut vm.node.own.children)
+    if list.len() == 0 { return }
+    let p = vm.node.own.process
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    for job in list {
+        poke64(job + EN_STOP, 1)
+        // SHUT_RDWR, in case that it waits for something to do
+        if peek64(job + EN_HEARS) != 0 { let _ = try Libc.shutdown(peek64(job + EN_CONTROL).to_i32(), 2) }
+    }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    for job in list { while !has_ended(job) { wait_for_end(job) }; free_engine(job) }
+}
 
 /// The block of all engines, made by the main one with the first thread.
 priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
@@ -475,6 +521,7 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
     let job = Native.calloc(1, EN_SIZE)
     poke64(job + EN_CONTROL, fd.to_u64())
     poke64(job + EN_EVENT, event.to_u64())
+    poke64(job + EN_HEARS, 1)
     put_texts(args, job + EN_ARGS)
     put_texts(env, job + EN_ENV)
     let _ = Native.mutex_lock(p + PR_MUTEX)
@@ -498,21 +545,32 @@ priv fn Vm.thread_start(mut vm: Vm, args: Vec<Vec<u8>>, env: Vec<Vec<u8>>, fd: i
         return .Num(-11.0)
     }
     vm.fd_opened(event.to_i64())
+    vm.node.own.children.push(job)
     .Obj(vm.new_array([.Num(job.to_f64()), .Num(event.to_f64())]))
 }
 
-priv fn Vm.thread_join(mut vm: Vm, job: u64, no_wait: bool) -> Value needs { Io } {
-    let event = peek64(job + EN_EVENT)
-    let word = Native.malloc(16)
-    let got = Native.read_word(event.to_i32(), word, 8)
-    while got != 8 && !no_wait {
-        // a pollfd with POLLIN
-        poke64(word + 8, event | (1u64 << 32))
-        let _ = Native.poll_at(word + 8, 1, -1)
-        got = Native.read_word(event.to_i32(), word, 8)
-    }
+/// Whether a thread has ended. It says so once.
+priv fn has_ended(job: u64) -> bool needs { Native, std.Unsafe } {
+    let word = Native.malloc(8)
+    let got = Native.read_word(peek64(job + EN_EVENT).to_i32(), word, 8)
     Native.free(word)
-    if got != 8 { return .Undef }
+    got == 8
+}
+priv fn wait_for_end(job: u64) needs { Native, std.Unsafe } {
+    // a pollfd with POLLIN
+    let at = Native.malloc(8)
+    poke64(at, peek64(job + EN_EVENT) | (1u64 << 32))
+    let _ = Native.poll_at(at, 1, -1)
+    Native.free(at)
+}
+
+/// How a thread ended, or undefined if it still runs.
+priv fn Vm.thread_join(mut vm: Vm, job: u64) -> Value needs { Io } {
+    let i: u64 = 0
+    while i < vm.node.own.children.len() && vm.node.own.children[i] != job { i += 1 }
+    if i == vm.node.own.children.len() { return .Num(-1.0) }
+    if !has_ended(job) { return .Undef }
+    let _ = try vm.node.own.children.swap_remove(i)
     let (code, signal) = (peek64(job + EN_CODE), peek64(job + EN_SIGNAL))
     free_engine(job)
     vm.num_array([code.to_f64(), signal.to_f64()])
@@ -524,7 +582,8 @@ pub fn Vm.sys_thread(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { 
             let (args, env) = (vm.bytes_list(vm.arg(base, argc, 0)), vm.bytes_list(vm.arg(base, argc, 1)))
             vm.thread_start(args, env, vm.int_arg(base, argc, 2))
         },
-        163 => vm.thread_join(vm.int_arg(base, argc, 0).to_u64(), vm.to_boolean(vm.arg(base, argc, 1))),
+        163 => vm.thread_join(vm.int_arg(base, argc, 0).to_u64()),
+        165 => { vm.end_threads(); .Undef },
         _ => .Num(if vm.in_thread() { peek64(vm.node.own.job + EN_CONTROL).to_f64() } else { -1.0 }),
     }
 }
