@@ -1,9 +1,11 @@
-// What an addon needs that nobody has, functions for V8's fast calls, and terminate() while C++ runs: no JavaScript comes after it.
+// Flags: --expose-gc
+// What an addon needs that nobody has, functions for V8's fast calls, and terminate() while C++ runs: no
+// JavaScript comes after it. And one that uses Node-API and V8's C++ API together.
 'use strict';
 const { Worker, isMainThread, workerData } = require('node:worker_threads');
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
-const addon = require('./build/binding.node'), plain = require('./build/plain.node');
+const addon = require('./build/binding.node'), plain = require('./build/plain.node'), both = require('./build/both.node');
 
 if (!isMainThread) {
   const { way, shared } = workerData;
@@ -18,6 +20,13 @@ if (!isMainThread) {
   let sum = 0;
   for (let i = 0; i < 200000; i++) sum = addon.sum(sum, 0.5);
   console.log(sum, addon.missing(false, false));
+  const o = {}, twice = both.put(o);
+  console.log(twice === o.twice, twice(21), o.twice('4'));
+  console.log(both.look(undefined, null, true, false, '', 'text', 1, 1.5, -0, 2 ** 40, 5n, o, twice, Symbol.iterator));
+  for (let i = 0; i < 50; i++) { both.many(100); if (i % 10 === 0) globalThis.gc?.(); }
+  console.log(both.many(20000), both.many(0));
+  console.log(both.call((x) => { globalThis.gc?.(); return [x, both.look(x)]; }, o), both.call((x) => both.call((y) => y + 1, x), 1));
+  try { both.call((x) => { throw x; }, 'thrown'); } catch (e) { console.log(e); }
   for (const kind of ['c', 'c++']) {
     const r = spawnSync(process.execPath, [__filename, 'call', kind], { encoding: 'utf8' });
     console.log(kind, r.status, r.stdout, /undefined symbol: \S+/.exec(r.stderr)?.[0]);

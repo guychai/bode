@@ -60,6 +60,8 @@ pub struct NapiEnv {
     /// A finalizer that the collector called runs.
     in_gc: bool
     gone: bool
+    /// The addon also uses V8's C++ API, and takes a napi_value for a `v8::Local` and the other way round (`napi_slot`).
+    mixed: bool
 }
 
 /// A finalizer, with what it waits for: napi_ref, wraps, instance data, external memory.
@@ -118,6 +120,8 @@ pub struct NapiState {
     /// How many of them are in use. Those after are of closed scopes: they can be read until the next collection, as
     /// there are addons that return a value of a scope they closed, which works in V8 as well.
     top: u64 = 0
+    /// Room for a word of V8 for each of them, once there is an addon that needs that.
+    slots: u64 = 0
     scopes: Vec<NapiScope> = []
     scope_ids: u64 = 0
     calls: Vec<NapiCallInfo> = []
@@ -167,7 +171,7 @@ pub fn Vm.napi_env_at(vm: Vm, at: u64) -> u32 {
 pub fn Vm.napi_new_env(mut vm: Vm, version: u32, file: str) -> u32 needs { Io } {
     let at = Native.calloc(1, 64)
     vm.node.napi.envs.push(NapiEnv {
-        at, version, file: c_copy(file), exc: .Undef, threw: false, open_scopes: 0, open_callbacks: 0, data: NONE, in_gc: false, gone: false,
+        at, version, file: c_copy(file), exc: .Undef, threw: false, open_scopes: 0, open_callbacks: 0, data: NONE, in_gc: false, gone: false, mixed: false,
     })
     (vm.node.napi.envs.len() - 1).to_u32()
 }
@@ -211,28 +215,64 @@ pub fn Vm.napi_init_tables(mut vm: Vm) {
 }
 
 @inline
-priv fn Vm.napi_hold(mut vm: Vm, v: Value) {
+priv fn Vm.napi_hold(mut vm: Vm, v: Value) needs { Io } {
     let t = vm.node.napi.top
+    if vm.node.napi.slots != 0 && (t + 1) * 8 < address_room(SLOT_ROOM) { poke64(vm.node.napi.slots + (t + 1) * 8, 0) }
     if t < vm.node.napi.handles.len() { vm.node.napi.handles[t] = v } else { vm.node.napi.handles.push(v) }
     vm.node.napi.top = t + 1
 }
 
 /// A napi_value for `v`.
 @inline
-pub fn Vm.napi_handle(mut vm: Vm, v: Value) -> u64 {
-    match v {
+pub fn Vm.napi_handle(mut vm: Vm, v: Value) -> u64 needs { Io } {
+    let n: u64 = match v {
         .Undef | .Empty => 8,
         .Null => 16,
         .Bool(b) => if b { 24 } else { 32 },
         _ => { vm.napi_hold(v); vm.node.napi.top * 8 },
     }
+    if vm.node.napi.slots == 0 { n } else { vm.napi_slot(n, v) }
+}
+
+/// Room for the slots; only what is used takes memory.
+pub const SLOT_ROOM: u64 = 0x10000000
+
+/// From now on the environment gets addresses for its values: in Node a napi_value is a `v8::Local`, and addons that use both APIs copy one to
+/// the other. V8's inline functions then read what is there.
+pub fn Vm.napi_mix(mut vm: Vm, env: u32) needs { Io } {
+    if vm.node.napi.slots == 0 {
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+        let room = Libc.mmap_at(0, address_room(SLOT_ROOM), 3, 0x4022, -1, 0)
+        if room == 0xFFFFFFFFFFFFFFFF { return }
+        vm.node.napi.slots = room
+    }
+    vm.node.napi.envs[env.to_u64()].mixed = true
+}
+
+/// The napi_value with the number `n`: the address of a slot for environments that need that.
+pub fn Vm.napi_slot(mut vm: Vm, n: u64, v: Value) -> u64 needs { Io } {
+    if !vm.node.napi.envs[vm.node.napi.env.to_u64()].mixed || n >= address_room(SLOT_ROOM) { return n }
+    poke64(vm.node.napi.slots + n, vm.v8_tag(if v is .Empty { .Undef } else { v }))
+    vm.node.napi.slots + n
+}
+
+/// The value of an address in place of a number: one of our slots, or a `v8::Local`. `.Empty` for others.
+pub fn Vm.napi_at(vm: Vm, h: u64) -> Value needs { Io } {
+    let slots = vm.node.napi.slots
+    if slots == 0 || h % 8 != 0 { return .Empty }
+    if h > slots && h - slots <= vm.node.napi.handles.len() * 8 { return vm.node.napi.handles[(h - slots) / 8 - 1] }
+    if vm.v8_is_slot(h) { vm.v8_value(h) } else { .Empty }
 }
 
 /// The value of a napi_value.
 @inline
-pub fn Vm.napi_value(vm: Vm, h: u64) -> Value fails { Bad } {
+pub fn Vm.napi_value(vm: Vm, h: u64) -> Value needs { Io } fails { Bad } {
     let i = h / 8
-    if i == 0 || h % 8 != 0 || i > vm.node.napi.handles.len() { fail Bad { status: NS_INVALID_ARG } }
+    if i == 0 || h % 8 != 0 || i > vm.node.napi.handles.len() {
+        let v = vm.napi_at(h)
+        if v is .Empty { fail Bad { status: NS_INVALID_ARG } }
+        return v
+    }
     vm.node.napi.handles[i - 1]
 }
 
@@ -247,7 +287,7 @@ pub fn Vm.napi_object(mut vm: Vm, h: u64) -> u32 needs { Io } fails { Bad } {
 }
 
 /// The function of a napi_value.
-pub fn Vm.napi_function(vm: Vm, h: u64) -> Value fails { Bad } {
+pub fn Vm.napi_function(vm: Vm, h: u64) -> Value needs { Io } fails { Bad } {
     let v = vm.napi_value(h)?
     if !vm.is_callable(v) { fail Bad { status: NS_INVALID_ARG } }
     v
