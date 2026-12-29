@@ -327,12 +327,13 @@ handles after the native returns. A native that makes much without calling JavaS
 
 ### The dead
 
-A collection only marks, in a table of bits beside the objects (`vm.heap.marks`), and touches nothing that is dead (`heap.blood`).
+A collection only marks, in a table of bits beside the objects (`vm.heap.marks`) and one of bytes beside the strings (`text_marks`), and touches nothing that is dead (`heap.blood`), nor the strings that live.
 
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
 - **The rest is freed in slices** at the stops, every 4,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
-  No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
+  No new string gets a place that is not swept yet. So a stop sweeps on until there are places for all that may be made before the next one (`find_texts`): where many strings live, few places are found,
+  and new ones at the end of the table would make it longer with every collection. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places

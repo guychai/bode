@@ -148,6 +148,13 @@ CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` w
 | `getOwnPropertyDescriptor` | 239 | 145 | 31 |
 | `bind` | 200 | 20 | 8 |
 
+| Programs with many strings | before | now | Node |
+|---|---|---|---|
+| a million live, `slice`, `split`, `exec` beside them: ns | 109, 417, 376 | 55, 193, 195 | 14, 53, 125 |
+| the same: memory | 416 MB | 205 MB | 171 MB |
+| a table of 120,000 rows from CSV, changed and written | 208 MB | 158 MB | 159 MB |
+| answers kept by the paths of parsed JSON | 170 MB | 108 MB | 115 MB |
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
