@@ -322,6 +322,18 @@ const checks = {
       return got;`);
     assert.deepStrictEqual(sloppy(), ['reads', 'reads', 'writes', 'joins', 'inside', null, null]);
   },
+  /** hapi: the message names the object that has the getter. */
+  'assignments to what has only a getter'() {
+    class A { get x() { return 1; } }
+    class B extends A {}
+    const Unnamed = (() => class { get x() { return 1; } })();
+    class C extends Unnamed {}
+    for (const [o, key, name] of [[new B(), 'x', '#<A>'], [new C(), 'x', '[object Object]'], [new Uint8Array(1), 'length', '[object Object]'], [/a/, 'flags', '[object Object]'], [Symbol('s'), 'description', '[object Symbol]'], [new Map(), 'size', '#<Map>']]) {
+      assert.throws(() => { o[key] = 1; }, { name: 'TypeError', message: `Cannot set property ${key} of ${name} which has only a getter` });
+    }
+    assert.throws(() => { 'abc'.length = 1; }, { message: "Cannot assign to read only property 'length' of string 'abc'" });
+    assert.throws(() => { 'abc'.concat = 1; }, { message: "Cannot create property 'concat' on string 'abc'" });
+  },
   /** jest: a module that another one asked for stays, while the others that it asked for are awaited. */
   'modules that are linked while the collector runs'() {
     const program = `const vm = require('vm'), wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });

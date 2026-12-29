@@ -18,8 +18,8 @@ const MOCHA_11 = [['npm', 'install'], ['npm', 'install', '--no-save', 'mocha@11.
 /** Vitest wants its peer dependency, which is not installed by itself here. */
 const VITE = [['npm', 'install'], ['npm', 'install', '--no-save', 'vite']];
 
-/** Names only what failed, and how many passed; in an order that `--seed` keeps. */
-const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|fail:|(?<pass>pass:)) (?<id>.*)$/gm;
+/** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
+const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?<id>.*)$/gm;
 
 export const SUITES = {
   async: { version: '3.2.6', repo: 'caolan/async', commit: '85fb18f3d319d14d893ec24648929ff0eb908768', run: [['mocha', '--opts', 'test/mocha.opts', 'test/*.js']] },
