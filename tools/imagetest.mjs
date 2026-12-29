@@ -98,6 +98,12 @@ for (const most of [3e6, 8e6, 30e6]) {
 const many = file('many.cjs', 'const all = []; for (let i = 0; i < 700000; i++) all.push({ i }); console.log(all.length, process.resourceUsage().maxRSS)');
 const under = (how) => run(['-c', 'ulimit -d 600000 && exec "$@"', 'sh', bin, many], { BODE_IMAGE: how }, { program: '/bin/sh' });
 for (const how of ['off', 'need']) { const r = under(how); assert.ok(r.status === 0 && r.stdout.startsWith('700000 '), `ulimit -d 600000, ${how}: ${JSON.stringify(r)}`); }
+// (the table of the objects must be able to grow without a copy, whatever its size)
+const sizes = file('sizes.cjs', 'const more = [], all = []; for (let i = 0; i < Number(process.argv[2]) * 64; i++) more.push({}); for (let i = 0; i < 700000; i++) all.push({ i }); console.log(all.length)');
+for (let more = 0; more <= 128; more += 8) {
+  const r = run(['-c', 'ulimit -d 600000 && exec "$@"', 'sh', bin, sizes, String(more)], {}, { program: '/bin/sh' });
+  assert.ok(r.status === 0 && r.stdout === '700000\n', `ulimit -d 600000, ${more} times 64 objects more: ${JSON.stringify(r)}`);
+}
 const [most, usual] = ['need', 'off'].map((how) => Number(run([many], { BODE_IMAGE: how }).stdout.split(' ')[1]));
 assert.ok(most < usual * 1.15, `a large heap takes ${most} KB with the image and ${usual} without`);
 // something else at its address
