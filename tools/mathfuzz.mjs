@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The functions of Math, `**`, `%` and numbers as text: bode and Node have to give the same for random numbers, to the last bit.
+// The functions of Math and those of SQL, `**`, `%` and numbers as text: bode and Node have to give the same for random numbers, to the last bit.
 //
 //   node tools/mathfuzz.mjs [names...] [--count N] [--seed N] [--bin PATH] [--node PATH] [--jobs N] [--show N]
 //
@@ -10,6 +10,7 @@
 // A third of the numbers is any at all, by their bits. The others are next to multiples of pi/2, next to 1 and to where the functions go another way,
 // subnormal or huge, integers and halves, and those that every function treats on its own. Some are also calculated by a callback, and as constants.
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -25,6 +26,13 @@ const TEXTS = {
   String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),
   Number: (x, y, i) => String(Number(x.toExponential(i % 21))), Date: (x) => { const d = new Date(x % 1e13); return d.getTime() + ' ' + (x === x && Math.abs(x) < 1 / 0 ? d.toISOString() : ''); },
 };
+// SQL has functions of the same names, which are others: in Node those of the C library, so the machine's own are right.
+let db;
+for (const name of ['acos', 'acosh', 'asin', 'asinh', 'atan', 'atanh', 'atan2', 'cos', 'cosh', 'exp', 'ln', 'log10', 'log2', 'mod', 'pow', 'sin', 'sinh', 'sqrt', 'tan', 'tanh']) {
+  const two = ['atan2', 'mod', 'pow'].includes(name);
+  let q;
+  TEXTS[`sql-${name}`] = (x, y) => { q ??= (db ??= new DatabaseSync(':memory:')).prepare(`select ${name}(?${two ? ', ?' : ''}) r`); return String((two ? q.get(x, y) : q.get(x)).r); };
+}
 
 // ---------------------------------------------------------------- the numbers
 

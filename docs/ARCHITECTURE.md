@@ -281,7 +281,7 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 
 `b_math.blood` has the functions that are no single instruction. Their results are those of V8 to the last bit, so they follow fdlibm operation by operation, and none may be
 put in another order, however equal it looks: that changes the last digit of some results. There is one of each. The interpreter, machine code and callbacks all come to
-`native_math`, and nothing of Math is calculated while compiling. SQLite's functions and WebAssembly have nothing to do with them.
+`native_math`, and nothing of Math is calculated while compiling. SQL's functions of the same names are those of the C library, as in Node.
 
 `x ** y` and `Math.pow` are both `js_pow`: Node takes these from the C library, and so do we, except for squares and roots, which are one instruction. Constants are put together
 by `exact_pow` while compiling only if they are integers and the result is exact, so that it does not matter which library the machine has.
