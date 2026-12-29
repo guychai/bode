@@ -74,6 +74,7 @@ node tools/lint_src.mjs                                   # what the compiler le
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
 node tools/jitfuzz.mjs --lists --count 300                # the same, mostly with arrays made of others; after any change of lists.blood or jit_lists.blood
+node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
@@ -92,7 +93,7 @@ node tools/gen_warm.mjs ./bode                            # not a test: what an 
 - A change in the engine (`src/`, except `node_*.blood`) needs all of test262 and Node's tests before it is
   pushed. A change in one module needs its own tests and those of what depends on it.
 - A change of the JIT also needs `jitfuzz` and `packagetest`: they find what the suites do not. `tools/jitbisect.mjs`
-  finds the piece of machine code that is wrong. These tools and `test262.mjs` stop when the JIT of the binary has turned itself off
+  finds the piece of machine code that is wrong, and `BODE_JIT=check`, with any program or suite, often the belief that is. These tools and `test262.mjs` stop when the JIT of the binary has turned itself off
   (`BODE_JIT=log` says why), as they would test nothing then.
 - Tests that time out on a busy machine: repeat them alone before calling them failures, or passes.
 - Refresh a baseline (`--save`) only from a full run without regressions.

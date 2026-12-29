@@ -163,7 +163,7 @@ const differ = (a, b) => {
   return `  line ${i + 1}\n    ${p.slice(k, k + 240)}\n    ${q.slice(k, k + 240)}`;
 };
 
-const MODES = [['always', { BODE_JIT: 'always' }], ['jit', {}], ['off', { BODE_JIT: 'off' }]];
+const MODES = [['always', { BODE_JIT: 'always' }], ['check', { BODE_JIT: 'always,check' }], ['jit', {}], ['off', { BODE_JIT: 'off' }]];
 if (args.includes('--show')) { console.log(new Program(first).make()); process.exit(0); }
 if (fs.existsSync(bode) && bode.startsWith(root)) expectSource();
 const dir = option('--keep', fs.mkdtempSync(path.join(os.tmpdir(), 'promisefuzz-')));
