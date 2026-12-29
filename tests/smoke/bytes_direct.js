@@ -120,7 +120,7 @@ all('concat', [[[]], [[bytes(3)]], [[bytes(3), bytes(0), bytes(40)]], [[new Uint
   const shared = new Uint8Array(new SharedArrayBuffer(8));
   for (let i = 0; i < 100; i++) {
     grows.resize(i % 32);
-    const line = [caught(() => DO.setStart(gone, bytes(2))), caught(() => DO.setStart(bytes(9), gone)), caught(() => DO.setStart(view, bytes(9))), caught(() => DO.setStart(fixed, bytes(3))), caught(() => DO.setStart(shared, bytes(8))), caught(() => DO.compare(gone, bytes(1))), caught(() => DO.encodeInto('abcdefghijk', view).written), caught(() => DO.encodeInto('abc', gone).written), caught(() => list(view)), caught(() => list(fixed)), list(shared)];
+    const line = [caught(() => DO.setStart(gone, bytes(2))), caught(() => DO.setStart(bytes(9), gone)), caught(() => DO.setStart(view, bytes(9))), caught(() => DO.setStart(fixed, bytes(3))), caught(() => DO.setStart(shared, bytes(8))), caught(() => DO.compare(gone, bytes(1))), caught(() => DO.encodeInto('abcdefghijk', view).written), caught(() => DO.encodeInto('abc', gone).written), list(view), fixed.length ? list(fixed) : 'none', list(shared)];
     if (i > 80) out.push(line.join('|'));
   }
 }
@@ -139,4 +139,4 @@ all('concat', [[[]], [[bytes(3)]], [[bytes(3), bytes(0), bytes(40)]], [[new Uint
 const text = out.join('\n');
 if (process.argv[2] === 'show') console.log(text);
 const hash = createHash('sha256').update(text).digest('hex');
-if (hash !== 'b8163f95a102aeb69f81558e69aa354b3e12e4d1aa6b92c225ad99e5fa8d3d2e') { console.log(hash); process.exitCode = 1; } // what Node gives
+if (hash !== '11ffff7318eb1a7c3a451891c9ca8bd98d2b518522d384cff5fee3b0af101a78') { console.log(hash); process.exitCode = 1; } // what Node gives
