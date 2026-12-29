@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists] [--every] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints] [--every] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -11,7 +11,7 @@
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. Programs that Node cannot finish either, as they never end or need
@@ -25,7 +25,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--every'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--every'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -33,7 +33,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), EVERY = args.includes('--every') ? 'check:2' : 'check';
+const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), EVERY = args.includes('--every') ? 'check:2' : 'check';
 
 // ---------------------------------------------------------------- the generator
 
@@ -143,6 +143,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
+    if (r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(4) : r.int(d > 2 ? 15 : 150);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
@@ -477,6 +478,32 @@ class Maker {
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
+  }
+  /** BigInts in a loop: small ones, ones at the border of 64 bits and long ones, now and then with something else in between. */
+  bigints(d, pad) {
+    const r = this.r, names = ['m', 'n', 'k'];
+    const small = () => r.of(['0n', '1n', '2n', '-1n', '3n', '7n', '63n', '64n', '-5n', '1000003n']);
+    const wide = () => r.of(['0xffffffffn', '-0x80000000n', '0x7fffffffffffffffn', '-0x8000000000000000n', '0x8000000000000000n', '0xffffffffffffffffn', '-0xffffffffffffffffn', '0x123456789abcdefn', '(2n ** 100n)']);
+    const odd = () => r.of(['MIXED[j % 11]', 'j', '1.5', '"3"', 'undefined', 'x']);
+    const atom = () => { const w = r.int(20); return w < 10 ? r.of(names) : w < 14 ? small() : w < 17 ? wide() : w < 19 ? r.of(['BigInt(j)', 'BigInt(c | 0)', 'BigInt(-j)', 'BIGS[j % 7]', 'BIGS[j & 1]']) : odd(); };
+    const value = (e = 0) => {
+      if (e > 2 || r.chance(0.25)) return atom();
+      switch (r.int(12)) {
+        case 0: case 1: case 2: return `(${value(e + 1)} ${r.of(['+', '-', '+', '-', '*'])} ${value(e + 1)})`;
+        case 3: case 4: return `(${value(e + 1)} ${r.of(['&', '|', '^'])} ${value(e + 1)})`;
+        case 5: case 6: return `(${value(e + 1)} ${r.of(['<<', '>>'])} ${r.of(['1n', '7n', '31n', '63n', '64n', '65n', '-1n', '-3n', '0n', 'BigInt(j & 63)', '(n & 31n)'])})`;
+        case 7: case 8: return `BigInt.${r.of(['asIntN', 'asUintN'])}(${r.of(['64', '64', '32', '63', '1', '8', '0', '65', 'j & 63'])}, ${value(e + 1)})`;
+        case 9: return `${r.of(['(-(#))', '(~(#))']).replace('#', () => value(e + 1))}`;
+        case 10: return `(${value(e + 1)} ${r.of(['/', '%'])} ${r.of(['3n', '10n', '-7n', '0x100000000n', atom()])})`;
+        default: return `(${ask(e + 1)} ? ${value(e + 1)} : ${value(e + 1)})`;
+      }
+    };
+    const ask = (e = 0) => `(${value(e + 1)} ${r.of(['<', '>', '<=', '>=', '===', '!==', '==', '!='])} ${r.chance(0.2) ? odd() : value(e + 1)})`;
+    // they stay below a size, or each round would take twice as long as the last one
+    const step = () => { const v = r.of(names); return r.of([() => `${v} = BigInt.as${r.of(['Int', 'Uint'])}N(${r.of(['64', '64', '32', '100'])}, ${value()})`, () => `${v}${r.of(['++', '--'])}`, () => `if (${ask()}) ${v} = ${small()}`,
+      () => `{ const t = ${value()}; if (t) c++; log(typeof t === "bigint" ? t & 0xffffffffffffffffn : t); }`, () => `log(${ask()})`, () => `log(!${value()})`, () => `BIGS[j % 7] = BigInt.asIntN(${r.of(['64', '70'])}, ${value()})`, () => `log(Number(BigInt.asIntN(64, ${value()})))`])(); };
+    const all = Array.from({ length: 1 + r.int(4) }, step);
+    return `${pad}{ let m = ${small()}, n = ${wide()}, k = ${small()}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name ?? e); } } log(BigInt.asIntN(200, m)); log(BigInt.asIntN(200, n)); log(k & 0xffffn); }\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;
@@ -1005,6 +1032,7 @@ const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new Array
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
 const TEXTS = ["", "b", "ab", " ab ", "aab", "abab", "\\u00a0x", "caf\\u00e9", "x".repeat(300) + "ab", "ab" + "y".repeat(100), "\\ttab\\n", "a" + "b".repeat(20)];
+const BIGS = [0n, 1n, -1n, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 64n, 12345678901234567890123n];
 const MIXED = [1, 2.5, "7", "text", null, undefined, true, 3n, { valueOf() { return 4; } }, [5], NaN], KEYED = [0, "1", "n", Symbol.iterator, null, 1.5];
 function work() { let s = "" + (this && this.k); for (let i = 0; i < arguments.length; i++) s += arguments[i]; return s; }
 const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i), ["a", 2.5, null], { length: 2, 0: 5, 1: 6 }, [1, 2, 3, 4, 5, 6, 7, 8, 9], 7].map((args, i) => ({ run: [work, work, (...a) => a.length, work, work.bind({ k: 9 }), work, work, Math.max, work][i], k: i, args,

@@ -77,6 +77,7 @@ node tools/lint_src.mjs                                   # what the compiler le
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
 node tools/jitfuzz.mjs --lists --count 300                # the same, mostly with arrays made of others; after any change of lists.blood or jit_lists.blood
+node tools/jitfuzz.mjs --bigints --count 300              # the same, mostly with BigInts; after any change of bigint.blood or jit_big.blood
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
