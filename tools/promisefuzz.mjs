@@ -135,14 +135,21 @@ process.removeAllListeners();\n`;
 /** What a program that died says, without the lines that show the library's own source: each has its own there. The error itself stays. */
 const own = (text) => text.replace(/^node:internal\/.*:\d+\n.*\n *\^+\n/gm, '').replace(/^ {4}at .*node:internal\/.*$/gm, '').replace(/\n+/g, '\n');
 
-/** Runs a file: what it says and how it ends. */
+/**
+ * Runs a file: what it says and how it ends. What it says goes to a file: a program that dies loses in Node what a pipe has not taken yet, which is all after the
+ * first 64 KB or so.
+ */
 const run = (bin, file, env) => new Promise((done) => {
-  const child = spawn(bin, [file], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-  let out = '';
-  child.stdout.on('data', (d) => { out += d; });
-  child.stderr.on('data', (d) => { out += d; });
+  const to = `${file}.out`, fd = fs.openSync(to, 'a');
+  const child = spawn(bin, [file], { env: { ...process.env, ...env }, stdio: ['ignore', fd, fd] });
+  fs.closeSync(fd);
   const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
-  child.on('close', (code, signal) => { clearTimeout(timer); done(`${code ? own(out) : out}\nend ${signal ?? code}`); });
+  child.on('close', (code, signal) => {
+    clearTimeout(timer);
+    const out = fs.readFileSync(to, 'utf8');
+    fs.rmSync(to);
+    done(`${code ? own(out) : out}\nend ${signal ?? code}`);
+  });
 });
 
 /** The first line in which two texts differ. */
