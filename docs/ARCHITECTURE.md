@@ -1529,7 +1529,10 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
+floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
+Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
+the two share a register, and what is known of the one is known of the other.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
@@ -1741,6 +1744,12 @@ turn makes machine code for half a millisecond (`TURN_BUDGET`), and after that o
 next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each piece was made and how long that took; `heat:N`, `serve:N`, `budget:N` and `long:N` change these limits
 (heat is four times the calls; the last two are in µs).
 
+**Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
+and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
+(`vm.jit.raws`) know nothing of objects: they get addresses and lengths, which the caller has compared, and one that meets something else says so before the program could see anything of
+it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
+does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
+
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
 of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
@@ -1753,7 +1762,8 @@ A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way thr
 Whether that is so is a comparison of two shapes: `rx_pin` pins the methods and getters of `RegExp.prototype` once all are as they were made, and what changes one of them changes a shape.
 `test`, `exec` and `match` of such a RegExp do not leave machine code at all (`jit_rx`): the shared code looks up the program in a table (`RxRoom.table`), enters its machine code with the
 same block of words, and makes the array of captures. It writes nothing that a program could see until all that it needs is there, so it can give up at any moment before that, and
-the call is then done by `b_regexp.blood` from the start. All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
+the call is then done by `b_regexp.blood` from the start. `groups` is made like the first one that Blood made for that program: its shape, and which capture goes where, are in the row of the table
+(`rx_tell_groups`). `for…of` over `matchAll` asks the same code for each match (`jit_match_step`). All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
 `replace` with a text and `split` have shared code of the same kind (`jit_found`), for strings and for RegExps as the thing to look for. `$1` and its kin in a replacement are taken apart once
 (`template_of`), and what they stand for is copied from the subject without strings of its own.
 `new RegExp(text)` with the constructor as it was made goes the way of literals, and finds its program in the same table.

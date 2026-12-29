@@ -458,6 +458,7 @@ pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.sweep = 0
     vm.jit.next_group = 0
+    vm.jit.let_go = 0
     if l.packed == 0 { return }
     vm.jit_make_blocks()
     if vm.jit.late.len() == 0 { vm.jit.late = Vec.filled(LATE_ROOM, 0u64) }
@@ -632,6 +633,107 @@ pub fn Vm.jit_shared_sweep(mut vm: Vm, mut a: Asm) needs { Io } {
     a.mov(RAX, R12)
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
+    vm.jit_shared_let_go(mut a, late_at, classes, blocks)
+}
+
+/// The memory of an ArrayBuffer is asked for so many objects ahead: nobody has read or written it since it died, or long before.
+const LOOK_AHEAD: i32 = 6
+
+/// let_go(words, n): does for the ordinary ArrayBuffers among the n dead objects in `vm.jit.late` what `Vm.free_late` does, and moves the others to its start. How
+/// many these are.
+priv fn Vm.jit_shared_let_go(mut vm: Vm, mut a: Asm, late_at: i64, classes: i64, blocks: i64) {
+    let l = vm.jit.layout
+    let size = l.obj_size.to_i32()
+    let bytes = std.mem.size_of<Vec<u8>>().to_i32()
+    vm.jit.let_go = a.here()
+    let saved = [RBX, RBP, R12, R13, R15]
+    for r in saved { a.push(r) }
+    a.mov(R15, RDI)
+    a.imm(R10, late_at)
+    a.load64(R13, mem(R15, l.v_objs))
+    a.load64(R12, mem(R15, l.v_bufs))
+    a.imm(RBP, 0)
+    a.imm(RCX, 0)
+    let on = a.label()
+    let near = a.label()
+    let other = a.label()
+    let done = a.label()
+    a.bind(on)
+    a.cmp(RCX, RSI)
+    a.jcc(CC_AE, done)
+    a.lea(R8, mem(RCX, LOOK_AHEAD))
+    a.cmp(R8, RSI)
+    a.jcc(CC_AE, near)
+    a.load64(R8, mem_x(R10, R8, 3, 0))
+    a.imul_i(R8, R8, size)
+    a.add(R8, R13)
+    a.cmp8_mi(mem(R8, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    a.jcc(CC_NE, near)
+    a.load32(R8, mem(R8, l.buffer_slot.to_i32()))
+    a.imul_i(R8, R8, bytes)
+    a.load64(R8, mem_x(R12, R8, 0, 0))
+    a.prefetch_w(mem(R8, 0))
+    a.bind(near)
+    a.load64(RBX, mem_x(R10, RCX, 3, 0))
+    a.add_i(RCX, 1)
+    a.imul_i(R8, RBX, size)
+    a.add(R8, R13)
+    a.cmp8_mi(mem(R8, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    a.jcc(CC_NE, other)
+    a.cmp64_mi(mem(R8, l.o_elems.to_i32() + 16), 0)
+    a.jcc(CC_NE, other)
+    a.load32(R9, mem(R8, l.buffer_slot.to_i32()))
+    a.imul_i(R11, R9, bytes)
+    a.add(R11, R12)
+    // the list for its memory, in rax
+    a.load64(RAX, mem(R11, 16))
+    a.cmp_i(RAX, (BLOCK_CAPS * 8).to_i32())
+    a.jcc(CC_A, other)
+    a.mov32(RDI, RAX)
+    a.and32_i(RDI, 7)
+    a.jcc(CC_NE, other)
+    a.shr_i(RAX, 3)
+    a.imm(RDI, classes)
+    a.load8(RAX, mem_x(RDI, RAX, 0, 0))
+    a.test32(RAX, RAX)
+    a.jcc(CC_E, other)
+    a.cmp32_i(RAX, BLOCK_ODD.to_i32())
+    a.jcc(CC_E, other)
+    // its place in the table of bytes is free
+    a.load64(RDI, mem(R15, l.v_free_bufs + 8))
+    a.cmp_m(RDI, mem(R15, l.v_free_bufs + 16))
+    a.jcc(CC_AE, other)
+    a.load64(RDX, mem(R15, l.v_free_bufs))
+    a.store32(mem_x(RDX, RDI, 2, 0), R9)
+    a.add64_mi(mem(R15, l.v_free_bufs + 8), 1)
+    a.shl_i(RAX, 5)
+    a.imm(RDI, blocks)
+    a.add(RAX, RDI)
+    a.load64(RDI, mem(R11, 0))
+    a.load64(RDX, mem(RAX, 0))
+    a.store64(mem(RDI, 0), RDX)
+    a.store64(mem(RAX, 0), RDI)
+    a.add64_mi(mem(RAX, BLOCK_COUNT * 8), 1)
+    a.store64_i(mem(R11, 8), 0)
+    a.store64_i(mem(R11, 16), 0)
+    a.store8_i(mem(R8, l.o_kind.to_i32()), l.k_free.to_u8())
+    a.store8_i(mem(R8, l.o_class.to_i32()), 0)
+    a.jmp(on)
+    a.bind(other)
+    a.store64(mem_x(R10, RBP, 3, 0), RBX)
+    a.add_i(RBP, 1)
+    a.jmp(on)
+    a.bind(done)
+    a.mov(RAX, RBP)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// Lets go of the ArrayBuffers among the dead in `vm.jit.late`. The others stay there.
+pub fn Vm.jit_free_bytes(mut vm: Vm) needs { Units } {
+    let n = vm.jit.words[WORDS_LATE]
+    if n == 0 || vm.jit.let_go == 0 || vm.bufs.aliases.len() + vm.bufs.shared.len() + vm.bufs.foreign.len() + vm.waiters.len() > 0 { return }
+    vm.jit.words[WORDS_LATE] = Native.call2(vm.jit.let_go, Native.words_at(mut vm.jit.words, 0, 0), n)
 }
 
 /// Strings have at most this many units if their memory goes to a list.
