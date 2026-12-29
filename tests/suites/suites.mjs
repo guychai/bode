@@ -101,8 +101,8 @@ export const SUITES = {
   // (its build takes half an hour of one processor)
   lodash: { version: '4.18.1', repo: 'lodash/lodash', commit: 'cb0b9b9212521c08e3eafe7c8cb0af1b42b6649e', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/test'], ['plain', 'node', 'test/test-fp']] },
   tar: { version: '8.2.3', repo: 'isaacs/node-tar', commit: '25e6983ca08a87a91b7500945848e73a97128073', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  glob: { version: '15.0.19', repo: 'isaacs/node-glob', commit: '1bc9621a3a57a60df0d97ece96008e5e64d5ddab', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  rimraf: { version: '6.1.7', repo: 'isaacs/rimraf', commit: '404974893c31d14b97141eada199cfdd3eae797c', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
+  glob: { version: '15.0.17', repo: 'isaacs/node-glob', commit: 'b4b017d9ed67a61884794fe45606bc123ccb927d', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
+  rimraf: { version: '6.1.6', repo: 'isaacs/rimraf', commit: '45d2881b9c95e1da6dc9f44a3a564168feea5b25', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
   'lru-cache': { version: '11.6.8', repo: 'isaacs/node-lru-cache', commit: '0bfa1566b2b6720b7e02049f1a8d7b56de849725', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
   ejs: { version: '7.0.2', repo: 'mde/ejs', commit: '539f1587df73a859af15e4c5757c76491ce03b3c', run: [['mocha', 'test/*.js']] },
   formidable: { version: '3.5.4', repo: 'node-formidable/formidable', commit: 'd0fbec13edc8add54a1afb9ce1a8d3db803f8d47', prepare: [['mkdir', '-p', 'test/tmp']], run: [['test', 'test-node/**/*.test.js'], ['jest', '--testPathPattern=test/']], env: { NODE_OPTIONS: '--experimental-vm-modules' } },
