@@ -304,6 +304,11 @@ pub struct JitState {
     room: u64 = 0
     size: u64 = 0
     used: u64 = 0
+    /// How much memory there may be, and whether it is little (for tests).
+    whole: u64 = JIT_REGION
+    small: bool = false
+    /// A piece did not fit into what is left.
+    full: bool = false
     /// Addresses of the shared pieces of code.
     enter: u64 = 0
     leave: u64 = 0
@@ -421,7 +426,8 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
+/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `keyless` does without keys for
+/// memory, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
 /// (jit_check.blood), and after each marking whether nothing was missed; `check:0` only does the last. With
 /// `check:tell` as well, nothing that is found ends the process, and up to 100 places are told;  with `check:tell:FILE` they are added to that file.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
@@ -432,6 +438,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
         else if w == "ops" { vm.jit.map = true; vm.jit.ops = true }
+        else if w == "small" { vm.jit.small = true; vm.jit.whole = LARGE_PAGE }
         else if w == "keyless" { vm.jit.keyless = true }
         else if w == "eager" { vm.jit.eager = true }
         else if w == "time" { vm.jit.timed = true }
@@ -529,7 +536,7 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     for i in 0..GROWERS { vm.jit.words[WORDS_GROW + i] = vm.jit.grow_calls }
     // no access; private, anonymous, and no memory set aside
     // (and less of the addresses when there is a limit on them)
-    let size = if address_room(8) < 8 { JIT_REGION / 2 } else { JIT_REGION }
+    let size = if address_room(8) < 8 && !vm.jit.small { vm.jit.whole / 2 } else { vm.jit.whole }
     let at = Libc.mmap_at(0, size + LARGE_PAGE, 0, 0x4022, -1, 0)
     if at == 0xFFFFFFFFFFFFFFFF { vm.jit.on = false; return }
     vm.jit.room = (at + LARGE_PAGE - 1) & ~(LARGE_PAGE - 1)
@@ -580,7 +587,30 @@ priv fn Vm.jit_take_key(mut vm: Vm) needs { Io } {
 }
 
 /// Writes over code at `at`, with a key only.
-pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } { let _ = Native.call3(vm.jit.writer, at, Native.place_of(mut code, 0, 0), code.len()) }
+pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } {
+    // (the key opens all that has it, and what lies behind may be anybody's)
+    if at < vm.jit.room || at + code.len() > vm.jit.room + vm.jit.size { code_does_not_fit() }
+    let _ = Native.call3(vm.jit.writer, at, Native.place_of(mut code, 0, 0), code.len())
+}
+
+/// Nothing can go on: something would be written outside of the memory for code, or code that is in use cannot be run any more.
+@cold
+pub fn code_does_not_fit() needs { Io } {
+    let text = c"bode: the memory for machine code is not as it should be\n"
+    let _ = Native.write_text(2, text, text.len())
+    Native.abort()
+}
+
+/// Copies code to `at`, in the `len` bytes of pages from `from` on, which are writable meanwhile and cannot be run. False if the system refuses that; then what was
+/// there before can still be run, as functions may return into it.
+pub fn put_code(from: u64, len: u64, at: u64, code: [u8]) -> bool needs { Io } {
+    if Native.mprotect(from, len, 3) == 0 {
+        let _ = Native.copy_in(at, code, code.len())
+        if Native.mprotect(from, len, 5) == 0 { return true }
+    }
+    if Native.mprotect(from, len, 5) != 0 && at > from { code_does_not_fit() }
+    false
+}
 
 /// Writes code to the end of the used memory. Memory is never writable and executable at the same time, or has a key. False when that is refused.
 pub fn Vm.jit_install(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
@@ -595,6 +625,7 @@ pub fn Vm.jit_install(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
 
 priv fn Vm.jit_write_code(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     let at = vm.jit.room + vm.jit.used
+    if code.len() > vm.jit_space() { return false }
     if vm.jit.writer != 0 {
         vm.jit_overwrite(at, mut code)
         vm.jit.used += (code.len() + 15) & ~15
@@ -606,9 +637,7 @@ priv fn Vm.jit_write_code(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     let from = at & ~((if at < first { JIT_PAGE } else { LARGE_PAGE }) - 1)
     let last = (if end <= first { JIT_PAGE } else { LARGE_PAGE }) - 1
     let len = ((end + last) & ~last) - from
-    if Native.mprotect(from, len, 3) != 0 { vm.jit.on = false; return false }
-    let _ = Native.copy_in(at, code.view_of(), code.len())
-    if Native.mprotect(from, len, 5) != 0 { vm.jit.on = false; return false }
+    if !put_code(from, len, at, code.view_of()) { vm.jit.on = false; return false }
     vm.jit.used += (code.len() + 15) & ~15
     true
 }
@@ -635,6 +664,7 @@ pub fn Vm.jit_space(vm: Vm) -> u64 { vm.jit.size - vm.jit.used }
 pub fn Vm.jit_outdate(mut vm: Vm) {
     if vm.jit.room == 0 { return }
     vm.jit.outdated = true
+    vm.jit.full = false
     vm.jit.turn += 1
     for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
     for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = 0 }
@@ -1584,7 +1614,7 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
     }
     if !vm.jit.ready { vm.jit_setup() }
     if !vm.jit.on { return 0 }
-    if vm.jit.outdated || vm.jit_space() < 0x100000 { let t = vm.jit_clock(); vm.jit_drop(); vm.jit_made(t, 0, 0, 4) }
+    if vm.jit.outdated || vm.jit.full || vm.jit_space() < 0x100000 { let t = vm.jit_clock(); vm.jit_drop(); vm.jit_made(t, 0, 0, 4) }
     let t = vm.jit_clock()
     let proto = vm.frames[fi].proto
     let at = vm.jit_compile(fi, pc, begins)
