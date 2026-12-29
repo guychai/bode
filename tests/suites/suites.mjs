@@ -18,6 +18,9 @@ const MOCHA_11 = [['npm', 'install'], ['npm', 'install', '--no-save', 'mocha@11.
 /** Vitest wants its peer dependency, which is not installed by itself here. */
 const VITE = [['npm', 'install'], ['npm', 'install', '--no-save', 'vite']];
 
+/** Names only what failed, and how many passed; in an order that `--seed` keeps. */
+const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|fail:|(?<pass>pass:)) (?<id>.*)$/gm;
+
 export const SUITES = {
   async: { version: '3.2.6', repo: 'caolan/async', commit: '85fb18f3d319d14d893ec24648929ff0eb908768', run: [['mocha', '--opts', 'test/mocha.opts', 'test/*.js']] },
   bluebird: { version: '3.7.2', repo: 'petkaantonov/bluebird', commit: 'df70847b651c7fdc46f774dc6ab5e709d7e005f3', run: [['marks', 'sh', '-c', 'for t in test/mocha/*.js; do node --expose-gc tools/test.js --run=$(basename $t); done']], marks: /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*)$/gm },
@@ -99,17 +102,17 @@ export const SUITES = {
   hapi: { version: '21.4.15', repo: 'hapijs/hapi', commit: '8272e317ec86ca6ce46b2527855a719355d9f1f8', run: [['printed', 'node', 'node_modules/@hapi/lab/bin/lab', '-a', '@hapi/code', '-r', 'tap', '-m', '5000']] },
   'better-sqlite3': { version: '13.2.0', repo: 'WiseLibs/better-sqlite3', commit: 'e6f92bfec30f843d9b48f6e68dba9ab170361e7f', run: [['gyp', 'rebuild', '--release', '--force_build=1'], ['mocha', '--exit', '--timeout=5000']], limit: 900 },
   // (its build takes half an hour of one processor)
-  lodash: { version: '4.18.1', repo: 'lodash/lodash', commit: 'cb0b9b9212521c08e3eafe7c8cb0af1b42b6649e', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'test/test'], ['plain', 'node', 'test/test-fp']] },
-  tar: { version: '8.2.3', repo: 'isaacs/node-tar', commit: '25e6983ca08a87a91b7500945848e73a97128073', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  glob: { version: '15.0.17', repo: 'isaacs/node-glob', commit: 'b4b017d9ed67a61884794fe45606bc123ccb927d', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  rimraf: { version: '6.1.6', repo: 'isaacs/rimraf', commit: '45d2881b9c95e1da6dc9f44a3a564168feea5b25', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  'lru-cache': { version: '11.6.8', repo: 'isaacs/node-lru-cache', commit: '0bfa1566b2b6720b7e02049f1a8d7b56de849725', prepare: [['npm', 'run', 'prepare']], run: [['plain', 'npx', 'ubq']] },
-  ejs: { version: '7.0.2', repo: 'mde/ejs', commit: '539f1587df73a859af15e4c5757c76491ce03b3c', run: [['mocha', 'test/*.js']] },
+  lodash: { version: '4.18.1', repo: 'lodash/lodash', commit: 'cb0b9b9212521c08e3eafe7c8cb0af1b42b6649e', prepare: [['npm', 'run', 'build']], run: [['marks', 'node', 'test/test'], ['marks', 'node', 'test/test-fp']], marks: /^ *(?<mark>FAIL -|(?<pass>PASS:)) (?<id>.*)$/gm },
+  tar: { version: '8.2.3', repo: 'isaacs/node-tar', commit: '25e6983ca08a87a91b7500945848e73a97128073', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
+  glob: { version: '15.0.17', repo: 'isaacs/node-glob', commit: 'b4b017d9ed67a61884794fe45606bc123ccb927d', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
+  rimraf: { version: '6.1.6', repo: 'isaacs/rimraf', commit: '45d2881b9c95e1da6dc9f44a3a564168feea5b25', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
+  'lru-cache': { version: '11.6.8', repo: 'isaacs/node-lru-cache', commit: '0bfa1566b2b6720b7e02049f1a8d7b56de849725', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
+  ejs: { version: '7.0.2', repo: 'mde/ejs', commit: '539f1587df73a859af15e4c5757c76491ce03b3c', run: [['mocha', '--ui', 'tdd', '--check-leaks', 'test/*.js']] },
   formidable: { version: '3.5.4', repo: 'node-formidable/formidable', commit: 'd0fbec13edc8add54a1afb9ce1a8d3db803f8d47', prepare: [['mkdir', '-p', 'test/tmp']], run: [['test', 'test-node/**/*.test.js'], ['jest', '--testPathPattern=test/']], env: { NODE_OPTIONS: '--experimental-vm-modules' } },
   superagent: { version: '10.4.2', repo: 'ladjs/superagent', commit: 'd26bf6ae1a181a00dc71b756d03e8120b92207c4', prepare: [['npm', 'run', 'build:lib']], run: [['mocha', '--require', 'should', '--exit', '--timeout', '5000', 'test/*.js', 'test/node/*.js']], env: { NODE_ENV: 'test' } },
-  jose: { version: '6.3.1', repo: 'panva/jose', commit: 'c7c6a996b2eb16f4c9a0ee51ebc50509a25f00eb', prepare: [['npm', 'run', 'build']], run: [['plain', 'node', 'tools/test.js']], limit: 600 },
+  jose: { version: '6.3.1', repo: 'panva/jose', commit: 'c7c6a996b2eb16f4c9a0ee51ebc50509a25f00eb', prepare: [['npm', 'run', 'build']], run: [['test', 'test/**/*.test.ts']], env: { NODE_OPTIONS: '--enable-source-maps --import=ts-blank-space/register' }, limit: 600 },
   bcrypt: { version: '6.0.0', repo: 'kelektiv/node.bcrypt.js', commit: '17894bd434f2466a1dd1b1384c904a1aa1de9a32', run: [['gyp', 'rebuild'], ['jest']] },
-  'classic-level': { version: '3.0.0', repo: 'Level/classic-level', commit: '557f81222164471a83b39648dd793a36ae210dad', prepare: [['gyp', 'rebuild']], run: [['tape', 'test/*-test.js'], ['plain', 'node', '--expose-gc', 'test/gc.js']], limit: 600 },
+  'classic-level': { version: '3.0.0', repo: 'Level/classic-level', commit: '557f81222164471a83b39648dd793a36ae210dad', submodules: ['deps/snappy/snappy'], prepare: [['gyp', 'rebuild']], run: [['tape', 'test/*-test.js'], ['plain', 'node', '--expose-gc', 'test/gc.js']], limit: 600 },
   'better-sqlite3': { version: '13.2.0', repo: 'WiseLibs/better-sqlite3', commit: 'e6f92bfec30f843d9b48f6e68dba9ab170361e7f', prepare: [['gyp', 'rebuild', '--release']], run: [['mocha', '--exit', '--slow=75', '--timeout=5000']], limit: 600 },
   'node-addon-api': { off: true, version: '8.9.2', repo: 'nodejs/node-addon-api', commit: '2faf3294972dfcb3707fd5e28d451485f19e3dad', prepare: [['gyp', 'rebuild', '-C', 'test', '-j', '4']], run: [['plain', 'node', 'test']], limit: 1200 },
   nan: { version: '2.30.0', repo: 'nodejs/nan', commit: 'd56d82f4a03e8f0fc7dff91abf2e4ffa2ad69c03', run: [['gyp', 'rebuild', '--directory', 'test'], ['tap', '-R', 'tap', '--gc', 'test/js/*-test.js']], limit: 900 },
