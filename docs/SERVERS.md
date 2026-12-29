@@ -232,7 +232,7 @@ programs in turns on a machine that was busy. The window begins earlier than in 
 | JSON in and out, 4,000 a second | 0.58, 5.4 | 0.80, 13.3 | 0.41, 1.3 | 0.24, 1.0 |
 | Express, 1,500 a second | 0.57, 2.0 | 0.60, 2.0 | 0.59, 1.9 | 0.38, 1.0 |
 
-What is left are the stops of the collector: in Express one of 1.7 to 2 ms every 820 requests, with whatever is compiled. No piece of code took more than 0.93 ms in these servers:
+What was left were the stops of the collector, see below. No piece of code took more than 0.93 ms in these servers:
 
 | | code, streams | code, now | compiling, ms | longest piece, ms |
 |---|---|---|---|---|
@@ -244,3 +244,17 @@ What is left are the stops of the collector: in Express one of 1.7 to 2 ms every
 
 The times are of single runs, and a piece is sometimes interrupted by another program. `Transform` and `pipeline` are as fast as before or faster (54 and 155 ns for each piece of 64 bytes; 58 and 186 without
 the change, in the same rounds). `tsc` takes 15 MB more memory, 336 rather than 322, for the state that such branches begin with; webpack takes less. Small programs start as fast as before.
+
+## The collector's stops
+
+Taken on 2026-12-29 with values of 8 bytes in objects (`feat/merge-3`), without and with `feat/pauses`, as above; medians of three fresh processes, all in turns on a machine that was busy:
+
+| 99th percentile, longest, in ms | without | with | Node |
+|---|---|---|---|
+| `hello` | 3.54, 14.7 | 0.13, 1.1 | 0.18, 0.7 |
+| JSON in and out | 2.60, 17.8 | 0.19, 1.1 | 0.27, 0.9 |
+| Express | 0.58, 1.8 | 0.33, 1.6 | 0.28, 0.7 |
+
+What the dead leave to be done is spread over stops, now every 4,000 allocations rather than every 20,000. In Express a stop took up to 0.7 ms at one request in a hundred, which was the 99th percentile;
+now it is 0.15 ms at most. The work of all of them together is the same. A collection takes 1.2 ms rather than 1.45, as the keys of shapes that share a table are visited once. 1.1 ms of that is marking 21,000 objects,
+every 820 requests: that could only be cut up with a write barrier. `tsc` takes 283 MB with the branches and 266 without, for the same time.
