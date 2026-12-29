@@ -133,6 +133,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 ## What makes it fast
 
+**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did the smoke tests, the benchmarks and the
+programs of npm packages. Hot code lies together then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it.
+`tools/profile.sh` makes the file anew, in some minutes. That is worth it after large changes: a function that has changed since is built without a profile, which is never wrong, only slower.
+Compare speeds only between builds made the same way.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns). Measure before and after a change to anything below.
 
@@ -1484,11 +1489,14 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
-**Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
+**Numbers of objects** (`CA_NUM`, and `CA_DBL` in a register for doubles). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
 time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
-any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
+any other object ends that (it may be the same object), and so does whatever goes through shared code or a call. A loop begins without
+any, but what its body leaves in registers is there for the next round (`goto`), so `this.sum += x` goes through memory only in the first one. Where paths meet, two such numbers never
+share a register (`part_held`), as they may differ on another path. Every store into a
 property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
 only what is known of the same number ends.
+Variables of scopes have the same two facts, `CA_VAR_NUM` and `CA_VAR_DBL` (`store_var`): one scope may be known by several names, so a store ends what is known of all variables with that number.
 
 **Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
 identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.
@@ -1601,6 +1609,9 @@ machine code is made for that scope: it compares the scope's number where it beg
 flags are numbers in the code and functions of the module are called without a look at which they are. A function that turns up in a second outermost scope starts over and
 does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
 calls `jit_outdate`.
+
+Where the closure that runs is known by its number, which is so for most methods and functions that were taken into the code of a caller, all scopes around it are known, not just
+the outermost one (`jit_closed_over`): constants of a factory or a class are constants in the code then, and so are the names of private members.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
