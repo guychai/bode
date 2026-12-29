@@ -50,10 +50,12 @@ right();
 
 // Memory does not grow with the strings that were made beside many that live: they take the places of those that have died
 if (!process.env.BODE_GC && !process.env.BODE_JIT) {
-  const more = []; for (let i = 0; i < 500000; i++) more.push(text(i));
+  const start = process.memoryUsage.rss(), more = []; for (let i = 0; i < 1e6; i++) more.push(text(i));
   let keep; const make = (n) => { for (let i = 0; i < n; i++) keep = long.slice(i % 1000, i % 1000 + 20); };
   make(1e6); const before = process.memoryUsage.rss(); make(2e7);
   const grown = (process.memoryUsage.rss() - before) / 1e6;
   assert(grown < 20, `memory grew by ${grown.toFixed()} MB beside ${more.length} live strings, ${keep}`);
+  const all = (process.memoryUsage.rss() - start) / 1e6;
+  assert(all < 100, `${more.length} live strings and the places of dead ones take ${all.toFixed()} MB`);
 }
 console.log('ok');
