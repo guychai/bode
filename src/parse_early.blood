@@ -3,28 +3,46 @@
 /// function declarations as loop bodies.
 namespace bode
 
+/// Whether statement `n` declares what another declaration of the same statement list may clash with.
+@inline
+pub fn Parser.may_clash(p: Parser, n: u32, top: bool) -> bool {
+    if n == NONE { return false }
+    match p.node(n) {
+        .VarDecl { kind, .. } => kind != DECL_VAR,
+        .ClassDecl(_) | .ExportDecl(_) => true,
+        .FuncDecl(_) | .Labeled { .. } => !top,
+        _ => false,
+    }
+}
+
+/// What `stamps` tells of a name, added to `stamp`: declared by a plain function in a block, by something else, by `var`.
+priv const SEEN_FN: u32 = 1
+priv const SEEN_LEX: u32 = 2
+priv const SEEN_VAR: u32 = 4
+
 /// Checks a statement list. `top`: function/script/static-block level, where function
-/// declarations are var-scoped.
-pub fn Parser.check_redeclarations(p: Parser, items: Vec<u32>, top: bool) fails { SyntaxError } {
+/// declarations are var-scoped. `vars`: there may be a `var` in it.
+pub fn Parser.check_redeclarations(mut p: Parser, items: Vec<u32>, top: bool, vars: bool) fails { SyntaxError } {
     let lex: Vec<u32> = []
     // 1 when the name comes from a plain (non-async, non-generator) function declaration
     let lex_fn: Vec<bool> = []
-    let vars: Vec<u32> = []
     for s in items { p.early_lex_names(s, top, mut lex, mut lex_fn) }
-    for s in items { p.early_var_names(s, top, mut vars) }
-    let n = lex.len()
+    let other: Vec<u32> = []
+    for s in items { if vars || top && !p.may_clash(s, true) { if vars || p.node(s) is .FuncDecl(_) || p.node(s) is .Labeled { .. } { p.early_var_names(s, top, mut other) } } }
+    // (what is exported may be a function)
+    if !vars { for s in items { if s != NONE && p.node(s) is .ExportDecl(_) { p.early_var_names(s, top, mut other) } } }
+    if lex.len() == 1 && other.len() == 0 { return }
+    while p.stamps.len() < p.l.pool.count() { p.stamps.push(0) }
+    p.stamp += 8
+    let now = p.stamp
+    for v in other { p.stamps[v.to_u64()] = now + SEEN_VAR }
     let bad = NONE
-    for i in 0..n {
-        for j in 0..i {
-            if lex[i] == lex[j] {
-                // Annex B: duplicate plain function declarations in sloppy blocks
-                if !(lex_fn[i] && lex_fn[j] && !p.strict) {
-                    bad = lex[i]
-                }
-            }
-        }
-        if vars.contains(lex[i]) { bad = lex[i] }
-        if bad != NONE { break }
+    for i in 0..lex.len() {
+        let at = lex[i].to_u64()
+        let seen = if p.stamps[at] > now { p.stamps[at] - now } else { 0 }
+        // Annex B: duplicate plain function declarations in sloppy blocks
+        if seen != 0 && !(seen == SEEN_FN && lex_fn[i] && !p.strict) { bad = lex[i]; break }
+        p.stamps[at] = now + (if lex_fn[i] { SEEN_FN } else { SEEN_LEX })
     }
     if bad == NONE { return }
     // the error belongs to the second declaration
@@ -89,6 +107,9 @@ priv fn Parser.early_lex_names(p: Parser, s: u32, top: bool, mut out: Vec<u32>, 
 
 /// VarDeclaredNames (does not enter functions); at top level includes function declarations.
 pub fn Parser.early_var_names(p: Parser, s: u32, top: bool, mut out: Vec<u32>) {
+    // (most statements have none in them)
+    if s == NONE { return }
+    match p.node(s) { .ExprStmt(_) | .Return(_) | .Throw(_) | .Break(_) | .Continue(_) | .Empty | .Directive(_) | .ClassDecl(_) => return, _ => {} }
     let work: Vec<u32> = [s]
     let first = true
     while work.len() > 0 {
@@ -108,9 +129,9 @@ pub fn Parser.early_var_names(p: Parser, s: u32, top: bool, mut out: Vec<u32>) {
             .Block(l) => { for i in 0..l.len { work.push(p.list_item(l, i)) } },
             .If { cons, alt, .. } => { work.push(cons); work.push(alt) },
             .For { init, body, .. } => { work.push(init); work.push(body) },
-            .ForIn { left, body, .. } | .ForOf { left, body, .. } => { work.push(left); work.push(body) },
+            .ForIn { left, body, .. } | .ForOf { left, body, .. } | .ForAwait { left, body, .. } => { work.push(left); work.push(body) },
             .While { body, .. } | .DoWhile { body, .. } => work.push(body),
-            .Try { block, handler, finalizer, .. } => { work.push(block); work.push(handler); work.push(finalizer) },
+            .Try { block, handler, ends } => { work.push(block); work.push(handler); work.push(p.lists[ends.to_u64() + 1]) },
             .Switch { cases, .. } => { for i in 0..cases.len { work.push(p.list_item(cases, i)) } },
             .Case { body, .. } => { for i in 0..body.len { work.push(p.list_item(body, i)) } },
             .Labeled { body, .. } => {
@@ -128,20 +149,24 @@ priv fn Parser.early_label_fn(p: Parser, b: u32, mut out: Vec<u32>) {
 }
 
 /// Case clauses of a switch, flattened.
-pub fn Parser.check_switch_redeclarations(p: Parser, cases: List) fails { SyntaxError } {
+pub fn Parser.check_switch_redeclarations(mut p: Parser, cases: List, vars: bool) fails { SyntaxError } {
     let items: Vec<u32> = []
+    let may = false
     for i in 0..cases.len {
         if p.node(p.list_item(cases, i)) is .Case { body, .. } {
-            for j in 0..body.len { items.push(p.list_item(body, j)) }
+            for j in 0..body.len { let s = p.list_item(body, j); if p.may_clash(s, false) { may = true }; items.push(s) }
         }
     }
-    p.check_redeclarations(items, false)?
+    if may { p.check_redeclarations(items, false, vars)? }
 }
 
-pub fn Parser.check_list_redeclarations(p: Parser, l: List, top: bool) fails { SyntaxError } {
+pub fn Parser.check_list_redeclarations(mut p: Parser, l: List, top: bool, vars: bool) fails { SyntaxError } {
+    let may = false
+    for i in 0..l.len { if p.may_clash(p.list_item(l, i), top) { may = true; break } }
+    if !may { return }
     let items: Vec<u32> = []
     for i in 0..l.len { items.push(p.list_item(l, i)) }
-    p.check_redeclarations(items, top)?
+    p.check_redeclarations(items, top, vars)?
 }
 
 /// IsLabelledFunction: loop bodies may not be labelled function declarations.
@@ -157,7 +182,7 @@ pub fn Parser.check_not_labelled_fn(p: Parser, s: u32) fails { SyntaxError } {
 }
 
 /// Loop heads: a lexical declaration's names may not be redeclared by `var` in the body or bound twice.
-pub fn Parser.check_for_head(p: Parser, head: u32, body: u32) fails { SyntaxError } {
+pub fn Parser.check_for_head(p: Parser, head: u32, body: u32, has_vars: bool) fails { SyntaxError } {
     if head == NONE { return }
     let N.VarDecl { kind, decls } = p.node(head) else { return }
     if kind == DECL_VAR { return }
@@ -166,7 +191,7 @@ pub fn Parser.check_for_head(p: Parser, head: u32, body: u32) fails { SyntaxErro
         if p.node(p.list_item(decls, i)) is .Declarator { target, .. } { p.collect_bound_names(target, mut names) }
     }
     let vars: Vec<u32> = []
-    p.early_var_names(body, false, mut vars)
+    if has_vars { p.early_var_names(body, false, mut vars) }
     let pos = p.nodes[head.to_u64()].pos
     for i in 0..names.len() {
         if vars.contains(names[i]) { fail p.redeclared(names[i], p.name_after(p.nodes[body.to_u64()].pos, names[i], 1)) }
@@ -176,7 +201,7 @@ pub fn Parser.check_for_head(p: Parser, head: u32, body: u32) fails { SyntaxErro
 
 /// Catch parameters may not be repeated or clash with the block's declarations. A simple
 /// identifier parameter may be redeclared by `var`, except in a for-of head.
-pub fn Parser.check_catch_param(p: Parser, param: u32, block: u32) fails { SyntaxError } {
+pub fn Parser.check_catch_param(p: Parser, param: u32, block: u32, has_vars: bool) fails { SyntaxError } {
     if param == NONE { return }
     let names: Vec<u32> = []
     p.collect_bound_names(param, mut names)
@@ -184,11 +209,12 @@ pub fn Parser.check_catch_param(p: Parser, param: u32, block: u32) fails { Synta
     let lex: Vec<u32> = []
     let is_fn: Vec<bool> = []
     let vars: Vec<u32> = []
-    for i in 0..l.len {
-        p.early_lex_names(p.list_item(l, i), false, mut lex, mut is_fn)
-        p.early_var_names(p.list_item(l, i), false, mut vars)
-    }
     let simple = p.node(param) is .Ident(_)
+    for i in 0..l.len {
+        let s = p.list_item(l, i)
+        if p.may_clash(s, false) { p.early_lex_names(s, false, mut lex, mut is_fn) }
+        if has_vars && !simple { p.early_var_names(s, false, mut vars) }
+    }
     let pos = p.nodes[param.to_u64()].pos
     for i in 0..names.len() {
         if lex.contains(names[i]) || (!simple && vars.contains(names[i])) {

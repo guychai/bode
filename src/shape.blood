@@ -70,6 +70,8 @@ pub struct KeyTable {
     index: Vec<u32>
     /// There may be symbols among the keys.
     symbols: bool = false
+    /// How many of the keys are SYM_GONE.
+    gaps: u32 = 0
 }
 
 priv fn no_keys() -> KeyTable { KeyTable { keys: [], flags: [], index: [] } }
@@ -158,6 +160,8 @@ pub struct ShapeInfo {
 
 /// Entries in all tables together that are thought of as too many: they are what branching shapes with many properties cost.
 const MAX_TABLED: u64 = 4000000
+/// And as so many that dead dictionaries may be worth a look: each of these takes some 20 bytes.
+const DICTS_TABLED: u64 = 200000
 
 pub struct Shapes {
     /// By shape. The first two are no shapes.
@@ -173,6 +177,8 @@ pub struct Shapes {
     /// So many shapes, or entries, are when the next look for unused ones is due.
     trim_at: u64 = 200000
     trim_tabled: u64 = MAX_TABLED
+    /// So many entries are when the next look for dead dictionaries is due.
+    trim_dicts: u64 = DICTS_TABLED
     /// The next shape after adding a property.
     steps: Map<ShapeStep, u32> = Map.new()
     /// Shapes without properties by prototype and behaviour.
@@ -368,6 +374,9 @@ pub fn Vm.shape_adds(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
     vm.shapes.tables[t.to_u64()].add(key, flags)
     vm.shapes.tabled += 1
     vm.shapes.info[at].count += 1
+    // key, flags, value and place in the hash table of so many properties again
+    let n = vm.shapes.info[at].count.to_u64()
+    if n >= BIG_LIST && n & (n - 1) == 0 { vm.allocs += n / 4 }
 }
 
 /// The first shape of `o`, which has no properties.
@@ -409,8 +418,54 @@ pub fn Vm.shape_removes(mut vm: Vm, o: u32, i: u64) {
     vm.shapes.info[at].count -= 1
 }
 
+/// Takes property `i` of an object with many away without moving those after it, which would make deleting one by one quadratic. False if it has too few for that.
+/// What goes through all properties finds the key SYM_GONE there, with no flags and the value undefined.
+pub fn Vm.leave_gap(mut vm: Vm, o: u32, i: u64) -> bool {
+    let n = vm.prop_count(o.to_u64())
+    if n <= PROPS_LINEAR { return false }
+    vm.own_shape(o, true)
+    let t = vm.shapes.info[place(vm.objs[o.to_u64()].shape)].table.to_u64()
+    vm.shapes.tables[t].keys[i] = .Sym(SYM_GONE)
+    vm.shapes.tables[t].flags[i] = 0
+    vm.shapes.tables[t].gaps += 1
+    vm.set_prop_value(o.to_u64(), i, .Undef)
+    if vm.shapes.tables[t].gaps.to_u64() * 2 > n { vm.close_gaps(o) }
+    true
+}
+
+/// Moves the properties of `o` up to where deleted ones were.
+pub fn Vm.close_gaps(mut vm: Vm, o: u32) {
+    let oi = o.to_u64()
+    let f = vm.shapes.info[place(vm.objs[oi].shape)]
+    if !f.own || f.table == NONE || vm.shapes.tables[f.table.to_u64()].gaps == 0 { return }
+    // places in it may be known
+    vm.renumber(o)
+    let at = place(vm.objs[oi].shape)
+    let t = f.table.to_u64()
+    let n = vm.prop_count(oi)
+    let to: u64 = 0
+    for i in 0..n {
+        let k = vm.shapes.tables[t].keys[i]
+        if k == PropKey.Sym(SYM_GONE) { continue }
+        if i != to {
+            vm.shapes.tables[t].keys[to] = k
+            vm.shapes.tables[t].flags[to] = vm.shapes.tables[t].flags[i]
+            vm.set_prop_value(oi, to, vm.prop_value(oi, i))
+        }
+        to += 1
+    }
+    for _ in to..n { vm.drop_last_value(oi) }
+    vm.shapes.tables[t].keys.truncate(to)
+    vm.shapes.tables[t].flags.truncate(to)
+    vm.shapes.tables[t].gaps = 0
+    vm.shapes.tables[t].build_index()
+    vm.shapes.tabled -= n - to
+    vm.shapes.info[at].count = to.to_u32()
+}
+
 /// Works out the shape of `o` anew: it got another prototype or kind.
 pub fn Vm.shape_again(mut vm: Vm, o: u32) {
+    vm.close_gaps(o)
     let oi = o.to_u64()
     let was = vm.objs[oi].shape
     if was > DICT_SHAPE && vm.shapes.info[place(was)].own { vm.renumber(o); return }
@@ -588,22 +643,30 @@ pub fn Vm.cache_get(mut vm: Vm, ic: u64, v: Value, a: u32) needs { Units } {
 }
 
 /// Assigns `a` of `v`, remembering in cache `ic` where a plain store went.
-pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, strict: bool) needs { Io } fails { Throw } {
+/// When that takes a setter written in JavaScript and `calls` is true, nothing is done, and the setter is returned, else NONE.
+pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, strict: bool, calls: bool) -> u32 needs { Io } fails { Throw } {
     let k = vm.key_of_atom(a)
-    let .Obj(o) = target else { vm.put_value(target, k, v, strict)?; return }
+    let .Obj(o) = target else { vm.put_value(target, k, v, strict)?; return NONE }
     let oi = o.to_u64()
     let before = vm.shape_of(o)
-    if before == DICT_SHAPE || k is .Idx(_) || !vm.plain_key(o, a) { vm.put_value(target, k, v, strict)?; return }
+    if before == DICT_SHAPE || k is .Idx(_) || !vm.plain_key(o, a) { vm.put_value(target, k, v, strict)?; return NONE }
     let pi = vm.find_prop(o, k)
     if pi != NONE {
         if vm.prop_flags(oi, pi.to_u64()) & F_STORE == F_WRITABLE {
             vm.ics[ic] = Ic { shape: before, holder: NONE, idx: pi, epoch: 0 }
+        } else if calls {
+            let f = vm.written_setter(oi, pi.to_u64())
+            if f != NONE { return f }
         }
         vm.put_value(target, k, v, strict)?
-        return
+        return NONE
     }
     // an added property: nothing on the prototypes may intercept it
     let found = vm.locate(o, a)
+    if calls && found is .Some((h, idx)) && h != NONE && idx != IC_ABSENT && idx & IC_ACCESSOR != 0 {
+        let f = vm.written_setter(h.to_u64(), (idx & ~IC_ACCESSOR).to_u64())
+        if f != NONE { return f }
+    }
     let free = match found {
         .Some((h, idx)) => idx == IC_ABSENT || (idx & IC_ACCESSOR == 0 && vm.prop_flags(h.to_u64(), idx.to_u64()) & F_WRITABLE != 0),
         .None => false,
@@ -614,6 +677,14 @@ pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, stric
     if free && after > DICT_SHAPE && n > 0 && after == vm.next_shape(before, k, F_DEFAULT) {
         vm.ics[ic] = Ic { shape: before, holder: after, idx: (n - 1).to_u32(), epoch: vm.epoch }
     }
+    NONE
+}
+
+/// The setter of property `i` of object `o` if it is a function written in JavaScript, else NONE.
+priv fn Vm.written_setter(vm: Vm, o: u64, i: u64) -> u32 {
+    if vm.prop_flags(o, i) & F_ACCESSOR == 0 { return NONE }
+    let f = vm.prop_setter(o, i)
+    if f != NONE && vm.objs[f.to_u64()].kind is .Closure { .. } { f } else { NONE }
 }
 
 /// Fills cache `ic` for global name `a`.
@@ -716,7 +787,10 @@ priv fn Vm.trim_dicts(mut vm: Vm) {
 
 /// Lets go of the shapes that no object has any more, and that none of these came from, when there are very many. Their numbers are used again.
 pub fn Vm.trim_shapes(mut vm: Vm) {
-    if vm.shapes.dicts > 20000 && vm.shapes.dicts > vm.objs.len() / 16 { vm.trim_dicts() }
+    if (vm.shapes.dicts > 20000 && vm.shapes.dicts > vm.objs.len() / 16) || vm.shapes.tabled > vm.shapes.trim_dicts {
+        vm.trim_dicts()
+        vm.shapes.trim_dicts = std.num.max(DICTS_TABLED, vm.shapes.tabled * 2)
+    }
     let used = vm.shapes.last.to_u64() - vm.shapes.free.len()
     if used < vm.shapes.trim_at && vm.shapes.tabled < vm.shapes.trim_tabled { return }
     let live: Vec<bool> = Vec.filled(vm.shapes.info.len(), false)

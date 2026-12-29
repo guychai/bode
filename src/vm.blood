@@ -96,6 +96,8 @@ pub const SYM_SPLIT: u32 = 12
 pub const SYM_DISPOSE: u32 = 13
 pub const SYM_ASYNC_DISPOSE: u32 = 14
 pub const SYM_COUNT: u32 = 15
+/// Stands where the key of a deleted property was, until the gaps are closed (`leave_gap`). A private symbol, which no program ever sees.
+pub const SYM_GONE: u32 = 15
 
 pub fn well_known_symbol_names() -> Vec<str> {
     ["Symbol.iterator", "Symbol.asyncIterator", "Symbol.hasInstance", "Symbol.toPrimitive",
@@ -234,6 +236,8 @@ pub struct Vm {
     str_links: Vec<u32> = []
     /// How many units were put together since `count_flat`.
     flat_units: Vec<u64> = [0]
+    /// How many links looks into very long texts went down since one was put together (`Vm.look_inside`).
+    looked: u64 = 0
     atoms: NameIndex
     syms: Vec<Sym>
     sym_registry: Map<u32, u32>
@@ -261,7 +265,10 @@ pub struct Vm {
     /// Free places in the tables above, and what decides when to look for more (tidy.blood).
     tidy: Tidy
     pages: Pages
-    /// protos_index_free was true for objects with this prototype at that epoch.
+    /// What protos_index_free answered for objects with this prototype at that epoch.
+    index_free: bool = true
+    /// The array among the prototypes behind that one, whose elements say nothing to the epoch, or NONE.
+    index_free_array: u32 = 4294967295
     index_free_proto: u32
     index_free_epoch: u32
     /// By realm: which values are gone through without an iterator (raw_iter.blood).
@@ -372,6 +379,7 @@ pub fn Vm.new() -> Vm {
         let d = vm.intern_str(s)
         vm.syms.push(Sym { desc: .Str(d), registered: NONE, keep: true })
     }
+    vm.syms.push(Sym { desc: .Undef, registered: NONE, is_private: true, keep: true })
     for _ in 0..I_COUNT { vm.intr.push(NONE) }
     vm
 }
@@ -753,7 +761,8 @@ pub fn Vm.get_own_desc(mut vm: Vm, o: u32, key: PropKey) -> Option<Desc> needs {
             if pv is .Str(s) {
                 if key is .Idx(i) {
                     if i.to_u64() < vm.str_len(s) {
-                        let c = vm.new_char(vm.chars(s)[i.to_u64()])
+                        let (piece, at) = vm.near(s, i.to_u64(), i.to_u64() + 1)
+                        let c = vm.new_char(vm.chars(piece)[at])
                         return .Some(data_desc(c, F_ENUMERABLE))
                     }
                 } else if key == PropKey.Atom(A_LENGTH) {
@@ -1141,7 +1150,8 @@ pub fn Vm.get_v(mut vm: Vm, v: Value, key: PropKey) -> Value needs { Io } fails 
         .Str(s) => {
             if key is .Idx(i) {
                 if i.to_u64() < vm.str_len(s) {
-                    return vm.new_char(vm.chars(s)[i.to_u64()])
+                    let (piece, at) = vm.near(s, i.to_u64(), i.to_u64() + 1)
+                    return vm.new_char(vm.chars(piece)[at])
                 }
             }
             if key == PropKey.Atom(A_LENGTH) { return .Num(vm.str_len(s).to_f64()) }
@@ -1199,7 +1209,7 @@ pub fn Vm.set_with(mut vm: Vm, o: u32, key: PropKey, v: Value, receiver: Value) 
                             return true
                         }
                         // appending to a plain extensible array whose protos have no index props
-                        if iu == n && iu == len.to_u64() && len_writable && vm.objs[oi].extensible && vm.prop_count(oi) == 0 && vm.adds_elems(o) {
+                        if iu == n && iu == len.to_u64() && len_writable && vm.objs[oi].extensible && vm.prop_count(oi) == 0 && (vm.adds_elems(o) || vm.protos_lack(oi, key)) {
                             vm.array_push(o, v)
                             return true
                         }
@@ -1302,15 +1312,29 @@ pub fn Vm.in_library(vm: Vm) -> bool {
     n > 0 && vm.scripts[vm.protos[vm.frames[n - 1].proto.to_u64()].script.to_u64()].library
 }
 
+/// Whether the prototypes of `o` are ordinary objects and arrays without a property `key`, an index.
+priv fn Vm.protos_lack(vm: Vm, o: u64, key: PropKey) -> bool {
+    let at = vm.proto_at(o)
+    loop {
+        let .Obj(p) = at else { return true }
+        match vm.objs[p.to_u64()].kind { .Ordinary => {}, .Array { .. } => { if vm.objs[p.to_u64()].elems.len() > 0 { return false } }, _ => return false }
+        if vm.find_prop(p, key) != NONE { return false }
+        at = vm.proto_at(p.to_u64())
+    }
+}
+
 /// True when no object on o's prototype chain has index-keyed properties or is exotic.
 pub fn Vm.protos_index_free(mut vm: Vm, o: u32) -> bool {
     let cur = vm.proto_at(o.to_u64())
     if cur is .Obj(p) {
         // the answer of last time holds until one of the prototypes changes
-        if vm.index_free_proto == p && vm.index_free_epoch == vm.epoch { return vm.dense_len(p) == 0 }
+        if vm.index_free_proto == p && vm.index_free_epoch == vm.epoch {
+            return vm.index_free && vm.dense_len(p) == 0 && (vm.index_free_array == NONE || vm.dense_len(vm.index_free_array) == 0)
+        }
     }
     let first = cur.obj_id()
     let simple = true
+    let array = NONE
     loop {
         let .Obj(c) = cur else { break }
         let ci = c.to_u64()
@@ -1319,14 +1343,23 @@ pub fn Vm.protos_index_free(mut vm: Vm, o: u32) -> bool {
             .Ordinary => {},
             .Array { .. } => {
                 if vm.objs[ci].elems.len() > 0 { return false }
-                if c != first { simple = false }
+                if c != first { if array != NONE { simple = false }; array = c }
             },
             _ => return false,
         }
-        for k_ in 0..vm.prop_count(ci) { let p = vm.prop_at(ci, k_); if p.key is .Idx(_) { return false } }
+        for k_ in 0..vm.prop_count(ci) {
+            if vm.prop_at(ci, k_).key is .Idx(_) {
+                vm.index_free = false
+                vm.index_free_proto = first
+                vm.index_free_epoch = vm.epoch
+                return false
+            }
+        }
         cur = vm.proto_at(ci)
     }
     if simple {
+        vm.index_free = true
+        vm.index_free_array = array
         vm.index_free_proto = first
         vm.index_free_epoch = vm.epoch
     }

@@ -116,6 +116,8 @@ pub struct FnState {
     return_end: u32 = 0
     outer: u32 = 4294967295
     outer_pc: u32 = 0
+    /// See `is_once`.
+    once: bool = false
 }
 
 pub struct Compiler {
@@ -156,6 +158,8 @@ pub struct Compiler {
     shortest: u32 = 0
     /// A function that is compiled at once when it is met, or NONE.
     now: u32 = 4294967295
+    /// The function being started was that one.
+    runs_now: bool = false
     /// Names that the program assigns to, and whether it may do so in the text of an `eval`.
     assigned: Set<u32> = Set.new()
     evals: bool = false
@@ -198,6 +202,9 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
         marks: vm.coverage_marks(script), debug: vm.dbg.enters || !vm.scripts[script.to_u64()].library, wrapped: vm.scripts[script.to_u64()].prefix > 0,
         floor: vm.stack_floor,
     }
+    // (coverage looks at the text)
+    if c.marks.on && c.ast.src.len() == 0 { c.ast.src = vm.scripts[script.to_u64()].src.clone() }
+    c.atoms = vm.keywords(c.ast.pool)
     c.add_atoms(mut vm, 0, keep)
     if !keep { c.note_assigned() }
     c
@@ -213,7 +220,8 @@ pub fn Compiler.add_atoms(mut c: Compiler, mut vm: Vm, from: u64, keep: bool) {
     for i in from..c.ast.nodes.len() {
         let .Prop { key, .. } = c.ast.nodes[i].n else { continue }
         if key == NONE { continue }
-        if c.ast.nodes[key.to_u64()].n is .Num(v) {
+        if c.ast.nodes[key.to_u64()].n is .Num { hi, lo } {
+            let v = number_of_halves(hi, lo)
             let a = if keep { vm.intern_kept(number_to_units(v)) } else { vm.intern(number_to_units(v)) }
             c.num_atoms.insert(std.f64.to_bits(v), a)
         }
@@ -318,7 +326,7 @@ pub fn Compiler.set_pos(mut c: Compiler, n: u32) {
 pub fn Compiler.children(c: Compiler, n: u32, mut out: Vec<u32>) {
     if n == NONE { return }
     match c.node(n) {
-        .Template { quasis, exprs } => { c.push_list(quasis, mut out); c.push_list(exprs, mut out) },
+        .Template { quasis, exprs } => { c.push_list(quasis, mut out); c.push_list(between(quasis, exprs), mut out) },
         .TaggedTemplate { tag, quasi } => { out.push(tag); out.push(quasi) },
         .Array(l) | .Object(l) | .Seq(l) | .Block(l) => c.push_list(l, mut out),
         .Prop { key, value, .. } => { out.push(key); out.push(value) },
@@ -326,7 +334,8 @@ pub fn Compiler.children(c: Compiler, n: u32, mut out: Vec<u32>) {
         .Binary { l, r, .. } | .Logical { l, r, .. } => { out.push(l); out.push(r) },
         .Assign { target, value, .. } => { out.push(target); out.push(value) },
         .Cond { cond, cons, alt } | .If { cond, cons, alt } => { out.push(cond); out.push(cons); out.push(alt) },
-        .Call { callee, args, .. } | .New { callee, args } => { out.push(callee); c.push_list(args, mut out) },
+        .Call { callee, args } => { out.push(callee); c.push_list(args.list(), mut out) },
+        .New { callee, args } => { out.push(callee); c.push_list(args, mut out) },
         .Member { obj, .. } | .PrivateMember { obj, .. } => out.push(obj),
         .Index { obj, prop, .. } => { out.push(obj); out.push(prop) },
         .OptChain(e) | .Spread(e) | .Await(e) | .Paren(e) | .ExprStmt(e) | .Return(e) | .Throw(e) => out.push(e),
@@ -334,10 +343,10 @@ pub fn Compiler.children(c: Compiler, n: u32, mut out: Vec<u32>) {
         .ImportCall { spec, options, .. } => { out.push(spec); out.push(options) },
         .VarDecl { decls, .. } => c.push_list(decls, mut out),
         .Declarator { target, init } => { out.push(target); out.push(init) },
-        .For { init, cond, update, body } => { out.push(init); out.push(cond); out.push(update); out.push(body) },
-        .ForIn { left, right, body } | .ForOf { left, right, body, .. } => { out.push(left); out.push(right); out.push(body) },
+        .For { init, body, ends } => { let (cond, update) = c.ast.two(ends); out.push(init); out.push(cond); out.push(update); out.push(body) },
+        .ForIn { left, right, body } | .ForOf { left, right, body } | .ForAwait { left, right, body } => { out.push(left); out.push(right); out.push(body) },
         .While { cond, body } | .DoWhile { body, cond } => { out.push(cond); out.push(body) },
-        .Try { block, param, handler, finalizer } => { out.push(block); out.push(param); out.push(handler); out.push(finalizer) },
+        .Try { block, handler, ends } => { let (param, finalizer) = c.ast.two(ends); out.push(block); out.push(param); out.push(handler); out.push(finalizer) },
         .Switch { disc, cases } => { out.push(disc); c.push_list(cases, mut out) },
         .Case { cond, body } => { out.push(cond); c.push_list(body, mut out) },
         .Labeled { body, .. } => out.push(body),
@@ -388,9 +397,9 @@ pub fn Compiler.collect_var_names(c: Compiler, l: List, mut out: Vec<u32>) {
             .Block(b) => c.push_list(b, mut work),
             .If { cons, alt, .. } => { work.push(cons); work.push(alt) },
             .For { init, body, .. } => { work.push(init); work.push(body) },
-            .ForIn { left, body, .. } | .ForOf { left, body, .. } => { work.push(left); work.push(body) },
+            .ForIn { left, body, .. } | .ForOf { left, body, .. } | .ForAwait { left, body, .. } => { work.push(left); work.push(body) },
             .While { body, .. } | .DoWhile { body, .. } => work.push(body),
-            .Try { block, handler, finalizer, .. } => { work.push(block); work.push(handler); work.push(finalizer) },
+            .Try { block, handler, ends } => { let (_, finalizer) = c.ast.two(ends); work.push(block); work.push(handler); work.push(finalizer) },
             .Switch { cases, .. } => c.push_list(cases, mut work),
             .Case { body, .. } => c.push_list(body, mut work),
             .Labeled { body, .. } => work.push(body),
@@ -477,19 +486,10 @@ priv fn Compiler.is_fixed(c: Compiler, name: u32) -> bool { c.is_library || (!c.
 
 /// Notes the names that the program assigns to.
 priv fn Compiler.note_assigned(mut c: Compiler) {
-    let names: Vec<u32> = []
-    for i in 0..c.ast.nodes.len() {
-        match c.ast.nodes[i].n {
-            .Assign { target, .. } | .ForIn { left: target, .. } | .ForOf { left: target, .. } | .Update { arg: target, .. } => {
-                let to = target
-                while to != NONE && c.node(to) is .Paren(inner) { to = inner }
-                c.pattern_names(to, mut names)
-            },
-            .Ident(id) => { if id == KW_EVAL { c.evals = true } },
-            _ => {},
-        }
+    c.evals = c.says_eval()
+    for i in 0..c.ast.pool.marks.len() {
+        if c.ast.pool.marks[i] & MARK_ASSIGNED != 0 { let _ = c.assigned.insert(c.atoms[i]) }
     }
-    for n in names { let _ = c.assigned.insert(n) }
 }
 
 /// Like emit_get_name, ignoring dynamic scopes in between.
@@ -657,13 +657,14 @@ pub fn Compiler.hoist_functions(mut c: Compiler, funcs: Vec<u32>) needs { Stack 
 
 pub fn Compiler.new_fn(mut c: Compiler, fnode: u32, proto_idx: u32) {
     let f = c.ast.funcs[fnode.to_u64()]
-    let captured = c.captured_names(fnode)
+    let once = c.is_once(fnode)
+    let captured = if once { c.names_below(f.depth) } else { c.captured_names(fnode) }
     let has_eval = captured.contains(NONE)
     c.fns.push(FnState {
         code: [], pos: [], nlocals: 0, scope_base: c.scopes.len(), captured, ctl: [], finallies: [],
         patches: [], labels: [], pending_labels: [], fnode, proto_idx, strict: f.strict,
         is_arrow: f.kind == FK_ARROW, kind: f.kind, cur_pos: f.start, is_script_top: false,
-        has_eval, cv: NONE,
+        has_eval, cv: NONE, once,
     })
 }
 
@@ -673,7 +674,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 needs { Stack } fails { Synt
     c.protos.push(placeholder_proto())
     c.new_fn(top, idx)
     let fi = c.f()
-    c.count_entry(0, c.ast.src.len().to_u32(), COUNT_FUNCTION)
+    c.count_entry(0, c.ast.size, COUNT_FUNCTION)
     c.mute_last(c.ast.funcs[top.to_u64()].body)
     c.fns[fi].is_script_top = true
     c.push_scope(true)
@@ -734,7 +735,7 @@ pub fn Compiler.compile_top(mut c: Compiler) -> u32 needs { Stack } fails { Synt
     } else {
         let _ = c.emit(Op.GetLocal(c.fns[fi].cv))
     }
-    c.stop_at(c.ast.src.len().to_u32(), true)
+    c.stop_at(c.ast.size, true)
     let _ = c.emit(Op.Return)
     c.finish_fn(top, idx, false)
     if c.ast.funcs[top.to_u64()].is_async { c.returns_promise(idx.to_u64()) }
@@ -812,8 +813,9 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     if f.is_async && f.kind == FK_ARROW { c.check_async_arrow_params(f.params)? }
     let sloppy = !f.strict
     let pexpr = !f.simple_params && c.params_have_exprs(fi)
-    let params_eval = sloppy && c.params_have_eval(fi)
-    let body_eval = sloppy && c.body_has_eval(fi)
+    let evals = sloppy && c.says_eval()
+    let params_eval = evals && c.params_have_eval(fi)
+    let body_eval = evals && c.body_has_eval(fi)
     let callee_name = if f.is_named_expr { c.atom(f.name) } else { NONE }
     if callee_name != NONE && (params_eval || body_eval) {
         // eval may declare a variable shadowing the function's name: keep it in an outer scope
@@ -1126,11 +1128,11 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             c.pop_breakable(bi, NONE)
             c.count_after(s)
         },
-        .For { init, cond, update, body } => { c.compile_for(labels, init, cond, update, body)?; c.count_after(s) },
+        .For { init, body, ends } => { let (cond, update) = c.ast.two(ends); c.compile_for(labels, init, cond, update, body)?; c.count_after(s) },
         .ForIn { left, right, body } => { c.compile_for_in(labels, left, right, body)?; c.count_after(s) },
-        .ForOf { left, right, body, is_await } => {
-            if is_await { c.compile_for_await_of(labels, left, right, body)? }
-            else { c.compile_for_of(labels, left, right, body)? }
+        .ForAwait { left, right, body } => { c.compile_for_await_of(labels, left, right, body)?; c.count_after(s) },
+        .ForOf { left, right, body } => {
+            c.compile_for_of(labels, left, right, body)?
             c.count_after(s)
         },
         .Break(label) => {
@@ -1150,7 +1152,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
             let ls = labels
             ls.push(c.atom(label))
             match c.node(body) {
-                .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .Labeled { .. } => {
+                .While { .. } | .DoWhile { .. } | .For { .. } | .ForIn { .. } | .ForOf { .. } | .ForAwait { .. } | .Labeled { .. } => {
                     c.fns[fi].pending_labels = ls
                     c.compile_stmt(body)?
                 },
@@ -1162,7 +1164,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
                 },
             }
         },
-        .Try { block, param, handler, finalizer } => { c.compile_try(block, param, handler, finalizer)?; c.count_after(s) },
+        .Try { block, handler, ends } => { let (param, finalizer) = c.ast.two(ends); c.compile_try(block, param, handler, finalizer)?; c.count_after(s) },
         .Switch { disc, cases } => { c.compile_switch(labels, disc, cases)?; c.count_after(s) },
         .With { obj, body } => c.compile_with(obj, body)?,
         .Import { .. } | .ExportNamed { .. } | .ExportAll { .. } | .ExportDecl(_) | .ExportDefault(_) => {
@@ -1256,7 +1258,8 @@ pub fn Compiler.static_key_atom(c: Compiler, key: u32) -> u32 fails { SyntaxErro
     match c.node(key) {
         .Ident(id) => c.atom(id),
         .Str(id) => c.atom(id),
-        .Num(v) => {
+        .Num { hi, lo } => {
+            let v = number_of_halves(hi, lo)
             let Option.Some(a) = c.num_atoms.lookup(std.f64.to_bits(v)) else { fail c.err(key, "numeric key not interned") }
             a
         },
@@ -1744,7 +1747,7 @@ pub fn Compiler.at_statement(mut c: Compiler) {
 priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
     if c.compile_class_expr(e)? { return }
     match c.node(e) {
-        .Num(v) => { let _ = c.emit(Op.Num(v)) },
+        .Num { hi, lo } => { let _ = c.emit(Op.Num(number_of_halves(hi, lo))) },
         .Str(id) => { let _ = c.emit(Op.Str(c.atom(id))) },
         .BigInt(id) => { let _ = c.emit(Op.BigInt(c.atom(id))) },
         .True => { let _ = c.emit(Op.True) },
@@ -1759,6 +1762,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         .Paren(inner) => c.compile_expr(inner)?,
         .Regex { body, flags } => { let _ = c.emit(Op.Regex { body: c.atom(body), flags: c.atom(flags) }) },
         .Template { quasis, exprs } => {
+            let exprs = between(quasis, exprs)
             let q0 = c.item(quasis, 0)
             let N.TemplateElem { cooked, .. } = c.node(q0) else { return }
             let _ = c.emit(Op.Str(c.atom(cooked)))
@@ -1841,7 +1845,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             let _ = c.emit(Op.GetElem)
         },
         .OptChain(inner) => c.compile_opt_chain(inner)?,
-        .Call { callee, args, .. } => c.compile_call(callee, args, false, List {})?,
+        .Call { callee, args } => c.compile_call(callee, args.list(), false, List {})?,
         .New { callee, args } => {
             c.compile_expr(callee)?
             let _ = c.emit(Op.Undef)
@@ -1874,7 +1878,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
 @inline(never)
 priv fn Compiler.number_of(c: Compiler, e: u32, depth: u32) -> Option<f64> {
     match c.node(e) {
-        .Num(x) => .Some(x),
+        .Num { hi, lo } => .Some(number_of_halves(hi, lo)),
         .Paren(inner) if inner != NONE && depth > 0 => c.number_of(inner, depth - 1),
         .Binary { op, l, r } if depth > 0 => {
             let what = binary_op(op)
@@ -2266,7 +2270,7 @@ priv fn Compiler.compile_call(mut c: Compiler, callee: u32, args: List, in_chain
         }
         if c.atom(id) == c.part_name {
             if args.len == 2 { c.compile_expr(c.item(args, 1))? }
-            let _ = c.emit(Op.PromisePart(if args.len == 1 { 0 } else if c.node(c.item(args, 0)) is .Num(k) && k == 1.0 { 1 } else { 2 }))
+            let _ = c.emit(Op.PromisePart(if args.len == 1 { 0 } else if c.node(c.item(args, 0)) is .Num { hi, lo } && number_of_halves(hi, lo) == 1.0 { 1 } else { 2 }))
             return
         }
     }
@@ -2420,7 +2424,8 @@ priv fn Compiler.compile_chain_part(mut c: Compiler, e: u32, mut exits: Vec<u32>
             c.emit_private(name, e)?
             let _ = c.emit(Op.PrivateGet)
         },
-        .Call { callee, args, optional } => {
+        .Call { callee, args: given } => {
+            let (args, optional) = (given.list(), given.optional())
             c.compile_chain_callee(callee, mut exits, mut exits2)?
             c.set_pos(e)
             if optional {
@@ -2496,7 +2501,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
         let numeric = !computed && c.is_numeric_key(key)
         if kind == PROP_INIT && !computed && !(numeric && c.is_anonymous_fn(value)) {
             let k = c.static_key_atom(key)?
-            if k == A_PROTO && !(c.node(key) is .Num(_)) {
+            if k == A_PROTO && !(c.node(key) is .Num { .. }) {
                 if has_proto { fail c.err(p, "Duplicate __proto__ fields are not allowed in object literals") }
                 has_proto = true
                 c.compile_expr(value)?
@@ -2540,7 +2545,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
     }
 }
 
-pub fn Compiler.is_numeric_key(c: Compiler, key: u32) -> bool { c.node(key) is .Num(_) || c.node(key) is .BigInt(_) }
+pub fn Compiler.is_numeric_key(c: Compiler, key: u32) -> bool { c.node(key) is .Num { .. } || c.node(key) is .BigInt(_) }
 
 priv fn Compiler.is_plain_method(c: Compiler, v: u32) -> bool {
     if c.node(v) is .Func(fi) { !c.ast.funcs[fi.to_u64()].uses_super } else { false }
