@@ -143,10 +143,18 @@ class Maker {
     for (let i = 0; i < n; i++) out += this.statement(d);
     return out;
   }
+  /** What a search finds in lists that were filled from places where values of several types were, one after the other. */
+  searched(d, pad) {
+    const r = this.r, none = () => r.of(['null', 'null', 'undefined', 'undefined', 'true', 'false', 'k > 2', 'NaN', '-0', 'x']), thing = () => r.of(['{ k }', '"s" + k', 'k', 'k / 2', '[k]', 'o', 's', 'box.nothing', '3n']);
+    const what = r.of([() => `k % ${r.of([2, 3])} ? ${thing()} : ${none()}`, () => `k % 3 ? ${none()} : ${thing()}`, () => `k & 1 ? ${thing()} : n & 1 ? ${none()} : ${none()}`, () => `(k + n) % 3 === 0 ? ${none()} : k & 1 ? ${thing()} : ${thing()}`, () => `[${none()}, ${thing()}, ${none()}][(k + n) % 3]`])();
+    const fill = r.of([`l.push(${what})`, `l.push(${what})`, `l[k] = ${what}`, `l[k * 2] = ${what}`, `l.push(k, ${what})`, `{ const w = ${what}; l.push(w) }`, `l = [${what}, ...l]`, `l.unshift(${what})`]), find = () => `l.${r.of(['indexOf', 'indexOf', 'includes', 'includes', 'lastIndexOf'])}(${r.chance(0.3) ? `l[${r.int(3)}]` : none().replaceAll('k', 'j')}${r.of(['', '', '', ', 1', ', -2'])})`;
+    return `${pad}{ const fill = function (n) { let l = []; for (let k = 0; k < n; k++) { ${fill}; } return l; }; let h = 0; for (let j = 0; j < ${r.of([12, 40, 200])}; j++) { const l = fill(j % ${r.of([4, 6])} + 1); h = (h * 7 + Number(${find()})) | 0; h = (h * 7 + Number(${find()})) | 0; if (j < 6) log(${find()}); } log(h); }\n`;
+  }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
     if (r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
+    if (r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
     const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
