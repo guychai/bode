@@ -1,0 +1,171 @@
+/// Large BigInts: division, texts and parsing by halves, on top of the multiplication of `std.bigint`, which is faster than
+/// quadratic. The division is that of Burnikel and Ziegler ("Fast Recursive Division", 1998). Small numbers go to `std.bigint`.
+namespace bode
+
+/// Divisors, and quotients, of so many bits or fewer are left to the division digit by digit.
+const DIV_BITS: u64 = 8192
+/// So many digits are written at once, digit by digit, and so many read.
+const TEXT_DIGITS: u64 = 256
+const READ_DIGITS: u64 = 4096
+
+/// high * 2^bits + low
+fn big_join(high: std.bigint.BigInt, low: std.bigint.BigInt, bits: u64) -> std.bigint.BigInt { high.shl(bits).add(low) }
+
+/// The low bits of a number that is not negative.
+fn big_low(x: std.bigint.BigInt, bits: u64) -> std.bigint.BigInt {
+    if x.bit_len() <= bits { return x.clone() }
+    x.bit_and(big_pow2(bits).sub(std.bigint.BigInt.one()))
+}
+
+/// Quotient and remainder digit by digit, both rounded towards zero. The caller has looked for a divisor of zero.
+fn div_plain(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let r = try a.div_rem(b)
+    match r { .Ok(v) => v, .Err(_) => (std.bigint.BigInt.zero(), std.bigint.BigInt.zero()) }
+}
+
+/// a / b, where b has exactly `n` bits and a < b * 2^n.
+fn div_two_by_one(a: std.bigint.BigInt, b: std.bigint.BigInt, n: u64) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    if n <= DIV_BITS || (n & 1) != 0 || a.bit_len() <= n + 64 { return div_plain(a, b) }
+    let h = n / 2
+    let b1 = b.shr(h)
+    let b2 = big_low(b, h)
+    let low = big_low(a, n)
+    let (q1, r1) = div_three_by_two(a.shr(n), low.shr(h), b, b1, b2, h)
+    let (q2, r2) = div_three_by_two(r1, big_low(low, h), b, b1, b2, h)
+    (big_join(q1, q2, h), r2)
+}
+
+/// (a12 * 2^h + a3) / b, where b = b1 * 2^h + b2, both halves have `h` bits, and a12 < b.
+fn div_three_by_two(a12: std.bigint.BigInt, a3: std.bigint.BigInt, b: std.bigint.BigInt, b1: std.bigint.BigInt, b2: std.bigint.BigInt, h: u64) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let one = std.bigint.BigInt.one()
+    let (q, c) = if big_cmp(a12.shr(h), b1) >= 0 { (big_pow2(h).sub(one), a12.sub(b1.shl(h)).add(b1)) } else { div_two_by_one(a12, b1, h) }
+    let r = big_join(c, a3, h).sub(q.mul(b2))
+    // the quotient of the high halves is too large by two at most
+    while r.is_neg() {
+        q = q.sub(one)
+        r = r.add(b)
+    }
+    (q, r)
+}
+
+/// (high * 2^(n * blocks) + a) / b, where b has exactly `n` bits, high < b, and a has `blocks` blocks of `n` bits.
+fn div_blocks(high: std.bigint.BigInt, a: std.bigint.BigInt, blocks: u64, b: std.bigint.BigInt, n: u64) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    if blocks <= 1 { return div_two_by_one(big_join(high, a, n), b, n) }
+    let below = blocks / 2
+    let (q1, r1) = div_blocks(high, a.shr(below * n), blocks - below, b, n)
+    let (q2, r2) = div_blocks(r1, big_low(a, below * n), below, b, n)
+    (big_join(q1, q2, below * n), r2)
+}
+
+/// Quotient and remainder of numbers that are not negative.
+fn div_positive(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let an = a.bit_len()
+    let bn = b.bit_len()
+    if bn <= DIV_BITS || an <= bn + DIV_BITS { return div_plain(a, b) }
+    let more = an - bn
+    if more + 128 < bn {
+        // a short quotient follows from the high bits, but for one too many
+        let cut = bn - more - 64
+        let (q, _) = div_positive(a.shr(cut), b.shr(cut))
+        let r = a.sub(q.mul(b))
+        while r.is_neg() {
+            q = q.sub(std.bigint.BigInt.one())
+            r = r.add(b)
+        }
+        return (q, r)
+    }
+    // a divisor that can be halved until it is small, its highest bit set
+    let unit: u64 = 64
+    while unit * (DIV_BITS / 64) < bn { unit *= 2 }
+    let n = (bn + unit - 1) / unit * unit
+    let up = n - bn
+    let (q, r) = div_blocks(std.bigint.BigInt.zero(), a.shl(up), (an + up + n - 1) / n, b.shl(up), n)
+    (q, r.shr(up))
+}
+
+/// a / b and a % b as JavaScript has them, rounded towards zero. b is not zero.
+pub fn big_div_rem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) {
+    let bn = b.bit_len()
+    if bn <= DIV_BITS || a.bit_len() <= bn + DIV_BITS { return div_plain(a, b) }
+    let (q, r) = div_positive(a.abs(), b.abs())
+    (if a.is_neg() != b.is_neg() { q.neg() } else { q }, if a.is_neg() { r.neg() } else { r })
+}
+
+/// The powers of a radix by which numbers are cut: the odd part of radix^(digits * 2^i), and how far the rest shifts.
+struct RadixPowers { radix: u32, digits: u64, odd: Vec<std.bigint.BigInt>, twos: u64 }
+
+fn RadixPowers.new(radix: u32, digits: u64) -> RadixPowers {
+    let odd = radix.to_u64()
+    let twos: u64 = 0
+    while (odd & 1) == 0 { odd >>= 1; twos += 1 }
+    let x = std.bigint.BigInt.from_u64(odd).pow(digits.to_u32())
+    RadixPowers { radix, digits, odd: [x], twos }
+}
+fn RadixPowers.shift(p: RadixPowers, level: u64) -> u64 { (p.digits * p.twos) << level }
+fn RadixPowers.grow(mut p: RadixPowers) {
+    let x = p.odd[p.odd.len() - 1].clone()
+    p.odd.push(x.mul(x))
+}
+
+/// Appends the digits of a number below radix^(TEXT_DIGITS * 2^level): all of them with zeros in front, or as many as it has.
+fn put_digits(x: std.bigint.BigInt, p: RadixPowers, level: u64, whole: bool, mut out: Vec<u16>) {
+    if level == 0 || (!whole && x.bit_len() <= TEXT_DIGITS * 3) {
+        let s = x.to_str_radix(p.radix)
+        if whole { for _ in s.len()..TEXT_DIGITS << level { out.push(48) } }
+        push_ascii(mut out, s)
+        return
+    }
+    let shift = p.shift(level - 1)
+    let (q, r) = div_positive(x.shr(shift), p.odd[level - 1])
+    let low = big_join(r, big_low(x, shift), shift)
+    if whole || !q.is_zero() {
+        put_digits(q, p, level - 1, whole, mut out)
+        put_digits(low, p, level - 1, true, mut out)
+    } else { put_digits(low, p, level - 1, false, mut out) }
+}
+
+/// The text of a number, in code units.
+pub fn big_units(x: std.bigint.BigInt, radix: u32) -> Vec<u16> {
+    // two digits have at least two bits, so these are few, or the radix is a power of two, which is quick
+    if x.bit_len() <= TEXT_DIGITS * 6 || (radix & (radix - 1)) == 0 { return utf16_of(x.to_str_radix(radix)) }
+    let p = RadixPowers.new(radix, TEXT_DIGITS)
+    let level: u64 = 1
+    // until the square of the last power is larger than x
+    while (p.odd[level - 1].bit_len() - 1 + p.shift(level - 1)) * 2 < x.bit_len() { p.grow(); level += 1 }
+    let out: Vec<u16> = []
+    if x.is_neg() { out.push(45) }
+    put_digits(x.abs(), p, level, false, mut out)
+    out
+}
+
+fn digits_value(s: str, from: u64, to: u64, p: RadixPowers) -> std.bigint.BigInt {
+    let n = to - from
+    if n <= READ_DIGITS {
+        let r = try std.bigint.BigInt.parse_radix(s[from..to], p.radix)
+        return match r { .Ok(v) => v, .Err(_) => std.bigint.BigInt.zero() }
+    }
+    let level: u64 = 0
+    while (READ_DIGITS << (level + 1)) < n { level += 1 }
+    let mid = to - (READ_DIGITS << level)
+    big_join(digits_value(s, from, mid, p).mul(p.odd[level]), digits_value(s, mid, to, p), p.shift(level))
+}
+
+/// The number that a text of digits of a radix stands for.
+pub fn big_of_digits(s: str, radix: u32) -> std.bigint.BigInt {
+    let n = s.len()
+    if n <= READ_DIGITS * 2 || (radix & (radix - 1)) == 0 {
+        let r = try std.bigint.BigInt.parse_radix(s, radix)
+        return match r { .Ok(v) => v, .Err(_) => std.bigint.BigInt.zero() }
+    }
+    let p = RadixPowers.new(radix, READ_DIGITS)
+    while (READ_DIGITS << p.odd.len()) < n { p.grow() }
+    digits_value(s, 0, n, p)
+}
+
+/// The number of a literal without its `n`: digits, or a prefix and digits of a radix that is a power of two.
+pub fn big_of_literal(s: str) -> std.bigint.BigInt {
+    let b: [u8] = s
+    if b.len < 3 || b[0] != 48 { return big_of_digits(s, 10) }
+    let r = try std.bigint.BigInt.parse(s)
+    match r { .Ok(v) => v, .Err(_) => std.bigint.BigInt.zero() }
+}
