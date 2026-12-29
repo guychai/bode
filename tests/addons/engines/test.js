@@ -35,7 +35,7 @@ const ways = {
   throwsInWork() { for (let i = 0; i < 4; i++) addon.work(0, () => { throw new Error('wanted'); }); sleep(20); },
   /** So are those that were taken back. */
   exitsAfterCancel() { addon.cancels(12); process.exit(4); },
-  cancels() { if (addon.cancels(12) < 4) throw new Error('none was taken back'); setTimeout(ways.cancels, 10); },
+  cancels() { if (addon.cancels(12) < 8) throw new Error('none was taken back'); setTimeout(ways.cancels, 10); },
   throws() { addon.work(2, () => {}); addon.hooks(); addon.busy(() => { throw new Error('wanted'); }, 10); },
   throwsLater() { addon.hooks(); addon.calls(() => { throw new Error('wanted'); }, 2, 0, 1); },
 };

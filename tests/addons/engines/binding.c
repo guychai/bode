@@ -84,7 +84,7 @@ static napi_value buffer(napi_env env, napi_callback_info info) {
   return v;
 }
 
-typedef struct Work { Thing *t; napi_async_work work; napi_ref done; int ms, result; } Work;
+typedef struct Work { Thing *t; napi_async_work work; napi_ref done; int ms, result; struct Held *held; } Work;
 static void work_runs(napi_env env, void *data) { Work *w = data; usleep(w->ms * 1000); w->result = w->ms * 2; }
 static void work_done(napi_env env, napi_status status, void *data) {
   Work *w = data;
@@ -116,21 +116,34 @@ static napi_value work(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+/** A work that ends only once `cancels` has gone through all of them, however slow the machine is: so each thread of the pool has one at most. */
+typedef struct Held { atomic_int open, uses; } Held;
+static void held_runs(napi_env env, void *data) {
+  Held *h = ((Work *)data)->held;
+  while (!atomic_load(&h->open)) usleep(200);
+  if (atomic_fetch_sub(&h->uses, 1) == 1) free(h);
+  work_runs(env, data);
+}
 /** Queues so many works and takes back what no thread has begun with: gives how many. */
 static napi_value cancels(napi_env env, napi_callback_info info) {
   ARGS(1);
   int n = int_of(env, argv[0]), back = 0;
   Work **all = malloc(n * sizeof *all);
+  Held *h = calloc(1, sizeof *h);
+  atomic_store(&h->uses, n + 1);
   for (int i = 0; i < n; i++) {
     Work *w = all[i] = calloc(1, sizeof *w);
     w->t = thing(env, WORK);
-    w->ms = 5;
+    w->ms = 1;
+    w->held = h;
     napi_value name;
     napi_create_string_utf8(env, "engines", NAPI_AUTO_LENGTH, &name);
-    napi_create_async_work(env, NULL, name, work_runs, work_cancelled, w, &w->work);
+    napi_create_async_work(env, NULL, name, held_runs, work_cancelled, w, &w->work);
     napi_queue_async_work(env, w->work);
   }
   for (int i = n - 1; i >= 0; i--) if (napi_cancel_async_work(env, all[i]->work) == napi_ok) { all[i]->result = -1; back++; }
+  atomic_store(&h->open, 1);
+  if (atomic_fetch_sub(&h->uses, back + 1) == back + 1) free(h);
   free(all);
   return number(env, back);
 }
