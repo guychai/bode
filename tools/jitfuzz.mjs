@@ -78,6 +78,10 @@ class Maker {
       return r.of(['o.p', 'o.q', 'o.r', 'arr.length', 'ta.length', 's.length', 'q.w', 'inst.v', 'inst.dbl']);
     }
     const e = () => this.num(d + 1);
+    if (r.chance(0.03)) {
+      const n = r.of([0, 1, 5, 8, 16, 25, 31, 32]), v = () => r.of(['a', 'b', 'c', 'x', 'y']), x = v(), y = r.chance(0.6) ? x : v(), [p, q] = r.of([['<<', '>>>'], ['>>>', '<<'], ['<<', '>>']]);
+      return r.chance(0.4) ? `turned(${e()}, ${n})` : `((${x} ${p} ${n}) ${r.of(['|', '|', '^', '+'])} (${y} ${q} ${r.chance(0.9) ? 32 - n : r.int(33)}))`;
+    }
     switch (r.int(21)) {
       case 0: case 1: case 2: case 3: case 4: case 5: return `(${e()} ${r.of(ARITH)} ${e()})`;
       case 6: return `(${e()} ${r.of(ARITH)} ${r.of(SMALL)})`;
@@ -1028,6 +1032,7 @@ let hidden = 1; Object.defineProperty(globalThis, "getter", { get() { if (hidden
 class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
 function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }
 function helper(n, d) { return d > 0 && d < 9 ? helper(n + 1, d - 1) + 1 : n; }
+const turned = (x, n) => (x << n) | (x >>> (32 - n));
 function few() { return arguments.length + (arguments[1] === undefined ? 0 : 10); }
 function more(a, b, c, d, e) { return [a, b, c, d, e, arguments.length]; }
 const mp = new Map([[1, "one"], ["p", 2]]), st = new Set(["k1", 0]), wm = new WeakMap(), ws = new WeakSet();
