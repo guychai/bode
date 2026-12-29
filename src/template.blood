@@ -34,13 +34,13 @@
 ///     new in vm.node: kind_names kit mont bases ready chunk last_read: made again when needed
 ///     new in vm.node: stopped thread thrown alarm alarm_hook sigint sigint_hook watchdog stop_word stop_hook gc_watch gc_log full_hook preparing generated
 ///     new in vm.node: rejections hook_parent finalized settling reacting: of what runs
-///     new in vm.node: tls tty wasm sqlite napi v8 ffi h2 pool snapshot cached coverage own: of one engine; `snapshot_obstacle`
+///     new in vm.node: tls tty wasm sqlite napi v8 ffi h2 pool snapshot slow cached coverage own: of one engine; `snapshot_obstacle`
 ///
 /// `BODE_TEMPLATE=check` compares the tables of each copy with those of the engine that the template is of; `log` tells sizes and times.
 namespace bode
 
 /// Addresses for the block. Only what is used takes memory.
-priv const BLOCK_ROOM: u64 = 0x10000000
+const BLOCK_ROOM: u64 = 0x10000000
 /// How many there can be at once, those included whose place another one has taken.
 priv const BLOCKS: u64 = 16
 /// MADV_REMOVE: these pages of a file go back to the system.
@@ -58,7 +58,7 @@ struct Block { base: u64, used: u64 = 0,
     copier: u64 = 0 }
 
 /// A table in the block: where it begins, how many items it has, and how many a list for it has room for.
-@derive(Copy)
+@derive(Copy, bind.Pack)
 struct Sheet { at: u64 = 0, len: u64 = 0, room: u64 = 0 }
 
 // ---------------------------------------------------------------- lists as three words
@@ -70,7 +70,7 @@ priv fn ListWords.at<T: std.Storable>(mut l: ListWords<T>) -> u64 needs { Native
 
 /// Address, length and capacity.
 @inline(never)
-priv fn words_of<T: std.Storable>(mut v: Vec<T>) -> [u64; 3] needs { Native, std.Unsafe } {
+fn words_of<T: std.Storable>(mut v: Vec<T>) -> [u64; 3] needs { Native, std.Unsafe } {
     let l: ListWords<T> = ListWords { words: [0, 0], v: std.mem.take(mut v) }
     let w = l.at()
     let r = [peek64(w), peek64(w + 8), peek64(w + 16)]
@@ -80,7 +80,7 @@ priv fn words_of<T: std.Storable>(mut v: Vec<T>) -> [u64; 3] needs { Native, std
 
 /// A list over memory that is not its own. With a capacity of 0 it is a constant, else it has to end in `forget`.
 @inline(never)
-priv fn list_over<T: std.Storable>(at: u64, len: u64, cap: u64) -> Vec<T> needs { Native, std.Unsafe } {
+fn list_over<T: std.Storable>(at: u64, len: u64, cap: u64) -> Vec<T> needs { Native, std.Unsafe } {
     let l: ListWords<T> = ListWords { words: [0, 0], v: [] }
     if len == 0 { return [] }
     let w = l.at()
@@ -104,7 +104,7 @@ priv fn forget<T: std.Storable>(move v: Vec<T>) needs { Native, std.Unsafe } {
 
 /// A constant with the items of `v`, which stays as it is. Items that hold lists have to be made constants themselves, in the copy.
 @inline(never)
-priv fn Block.constant<T: std.Storable>(mut b: Block, mut v: Vec<T>) -> Vec<T> needs { Native, std.Unsafe } {
+fn Block.constant<T: std.Storable>(mut b: Block, mut v: Vec<T>) -> Vec<T> needs { Native, std.Unsafe } {
     let w = words_of(mut v)
     if w[1] == 0 { return [] }
     let bytes = w[1] * std.mem.size_of<T>()
@@ -112,7 +112,7 @@ priv fn Block.constant<T: std.Storable>(mut b: Block, mut v: Vec<T>) -> Vec<T> n
 }
 
 /// Copies bytes into the block. Where they are there.
-priv fn Block.keep(mut b: Block, from: u64, bytes: u64) -> u64 needs { Native, std.Unsafe } {
+fn Block.keep(mut b: Block, from: u64, bytes: u64) -> u64 needs { Native, std.Unsafe } {
     let step: u64 = if bytes < 64 { 16 } else { 64 }
     let at = (b.base + b.used + step - 1) & ~(step - 1)
     b.used = at + bytes - b.base
@@ -280,13 +280,11 @@ struct Template {
     state: Vec<u8> = []
 }
 
-/// Takes the state of this engine, which goes on afterwards. None if there is something in it that cannot be copied.
-priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { Io } {
-    if vm.snapshot_obstacle() != "" || vm.jobs.len() > 0 || vm.node.rejections.len() > 0 || vm.node.finalized.len() > 0 { return .None }
-    if vm.dbg.on || vm.dbg.enters || vm.node.coverage.on || vm.profiling() { return .None }
-    let began = std.perf.now_ns()
+/// Before the state is taken: a collection. Whether everything there can be copied.
+fn Vm.settle_for_copies(mut vm: Vm) -> bool needs { Io } {
+    if vm.snapshot_obstacle() != "" || vm.jobs.len() > 0 || vm.node.rejections.len() > 0 || vm.node.finalized.len() > 0 { return false }
+    if vm.dbg.on || vm.dbg.enters || vm.node.coverage.on || vm.profiling() { return false }
     // only what is in use, and nothing that waits to be freed
-    let thrown = std.mem.take(mut vm.node.thrown)
     vm.tidy.off = true
     vm.gc()
     vm.tidy.off = false
@@ -294,7 +292,15 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
     // elements that lie inside of objects would be shared by the copies
     vm.all_elems_out()
     // (these have lists of their own; the library makes none)
-    for i in 0..vm.objs.len() { if vm.objs[i].kind is .MappedArgs { .. } | .ModuleNs { .. } { vm.node.thrown = thrown; return .None } }
+    for i in 0..vm.objs.len() { if vm.objs[i].kind is .MappedArgs { .. } | .ModuleNs { .. } { return false } }
+    true
+}
+
+/// Takes the state of this engine, which goes on afterwards. None if there is something in it that cannot be copied.
+priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { Io } {
+    let began = std.perf.now_ns()
+    let thrown = std.mem.take(mut vm.node.thrown)
+    if !vm.settle_for_copies() { vm.node.thrown = thrown; return .None }
     let p = vm.node.own.process
     let .Some((fd, at)) = take_block(p) else { vm.node.thrown = thrown; return .None }
     // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE
@@ -302,8 +308,20 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
     if base == 0xFFFFFFFFFFFFFFFF { close_file(p, fd); give_block(p, at); vm.node.thrown = thrown; return .None }
     let collected = std.perf.now_ns()
     let b = Block { base, fd, at, copier: Native.dlsym(0, c"memcpy") }
-    let t = Template { base, at, start }
+    let t = vm.fill_template(mut b, start)
+    t.size = (b.used + 4095) & ~4095
+    close_file(p, fd)
+    let _ = Libc.munmap_at(base + t.size, BLOCK_ROOM - t.size)
+    let _ = Native.mprotect(base, t.size, 1)
+    vm.node.thrown = thrown
+    if vm.env_var("BODE_TEMPLATE") is .Some("check") { t.state = vm.state_with(start) }
+    if vm.env_var("BODE_TEMPLATE") is .Some("log") { write_stderr("template: collection ${(collected - began) / 1000} us, copy ${(std.perf.now_ns() - collected) / 1000} us\n${t.describe()}") }
+    .Some(t)
+}
 
+/// Lays the tables of this engine into a block.
+fn Vm.fill_template(mut vm: Vm, mut b: Block, start: Value) -> Template needs { Io } {
+    let t = Template { base: b.base, at: b.at, start }
     t.objs = b.lay(mut vm.objs, vm.objs.cap())
     let objs: Vec<Obj> = t.objs.open()
     for i in 0..objs.len() { if objs[i].elems.len() > 0 { t.listed.push(i.to_u32()); b.freeze(mut objs[i].elems) } else { forget(std.mem.take(mut objs[i].elems)) } }
@@ -401,18 +419,11 @@ priv fn Vm.make_template(mut vm: Vm, start: Value) -> Option<Template> needs { I
     t.crypts = n.crypts.len()
     t.heap_sizes = [vm.heap.text_bytes, vm.heap.values, vm.heap.long]
 
-    t.size = (b.used + 4095) & ~4095
-    close_file(p, fd)
-    let _ = Libc.munmap_at(base + t.size, BLOCK_ROOM - t.size)
-    let _ = Native.mprotect(base, t.size, 1)
-    vm.node.thrown = thrown
-    if vm.env_var("BODE_TEMPLATE") is .Some("check") { t.state = vm.state_with(start) }
-    if vm.env_var("BODE_TEMPLATE") is .Some("log") { write_stderr("template: collection ${(collected - began) / 1000} us, copy ${(std.perf.now_ns() - collected) / 1000} us\n${t.describe()}") }
-    .Some(t)
+    t
 }
 
 /// An engine in the state of the template.
-priv fn Template.engine(t: Template, fd: i32, narrow: bool) -> Vm needs { Io } {
+fn Template.engine(t: Template, fd: i32, narrow: bool) -> Vm needs { Io } {
     let vm = Vm.new()
     vm.objs = t.objs.spread(t, fd, narrow)
     // (the lists that lie in the block are constants until here)
@@ -509,7 +520,7 @@ priv fn Template.engine(t: Template, fd: i32, narrow: bool) -> Vm needs { Io } {
     vm
 }
 
-priv fn Vm.state_with(mut vm: Vm, start: Value) -> Vec<u8> {
+fn Vm.state_with(mut vm: Vm, start: Value) -> Vec<u8> {
     let was = std.mem.replace(mut vm.node.start, start)
     let out: buf<u8> = std.buf.new()
     vm.pack_state(mut out)

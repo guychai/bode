@@ -1,0 +1,356 @@
+/// The library's image: an engine that has loaded lib/, in a segment of the executable, as the start of every program.
+///
+/// It is a template (template.blood) whose block lies in a file and at an address that is the same in every process, as its lists name others by
+/// address. `BODE_IMAGE=write:FILE` makes one: bode starts as always, but instead of running a program it loads what programs need, forgets what it
+/// knows of the machine and the moment (lib/internal/moment.js), and writes the block with the rest of the template behind it, packed. `tools/gen_image.mjs`
+/// adds the file to the binary, in a segment of a type of its own. A program then maps the block and has an engine of its own, whose tables share
+/// their pages with the file until they are written to; `lib/internal/image.js` tells it what the machine and the moment are.
+///
+/// Whatever the image is not made for starts the slow way, with the same result: an image of another binary or library, options that change what the
+/// library loads or compiles (`fits` in lib/internal/image.js), worker processes, BODE_DEV_LIB, no /proc, or something else at that address.
+/// `BODE_IMAGE=off` does without, `need` ends the program when the image is not used, and `check` compares the tables with those that were written.
+namespace bode
+
+priv const IMAGE_MAGIC: u64 = 0x31206567616D6962
+/// The type of the segment, from the numbers that are free for a system.
+priv const IMAGE_SEGMENT: u32 = 0x65646F62
+/// Where the block lies: far from what the system hands out itself, and where sanitizers allow memory.
+priv const IMAGE_BASE: u64 = 0x7000000000
+
+// The first page, in words of 8 bytes: the magic, numbers for the code, the library and the types, the size, where the packed part is and its size, a sum of the tables.
+priv const IM_KEY: u64 = 8
+priv const IM_SUM: u64 = 16
+priv const IM_TYPES: u64 = 24
+priv const IM_SIZE: u64 = 32
+priv const IM_REST: u64 = 40
+priv const IM_REST_SIZE: u64 = 48
+priv const IM_STATE: u64 = 56
+priv const IM_HEAD: u64 = 64
+
+/// A number for the types whose items are in an image or a snapshot as they are in memory, or as `bind.Pack` writes them.
+fn types_sum() -> u64 {
+    let sum: u64 = 0xCBF29CE484222325
+    for n in [std.mem.size_of<Obj>(), std.mem.size_of<Value>(), std.mem.size_of<JsStr>(), std.mem.size_of<FuncProto>(), std.mem.size_of<Op>(), std.mem.size_of<ShapeInfo>(), std.mem.size_of<KeyTable>(),
+        std.mem.size_of<Ic>(), std.mem.size_of<Script>(), std.mem.size_of<Sym>(), std.mem.size_of<Realm>(), std.mem.size_of<Template>(), std.mem.size_of<Vm>()] { sum = mul_wrap(sum ^ n, 0x100000001B3) }
+    sum
+}
+
+/// A number for the machine code of this binary, from a small sample: the image is added to the very binary that made it.
+priv fn image_key() -> u64 needs { Io } {
+    let (at, count) = (Native.getauxval(3), Native.getauxval(5))
+    let bias: u64 = 0
+    for i in 0..count { if peek32(at + i * 56) == 6 { bias = at.wrapping_sub(peek64(at + i * 56 + 16)) } }
+    let sum: u64 = 0xCBF29CE484222325
+    for i in 0..count {
+        let h = at + i * 56
+        if peek32(h) != 1 || peek32(h + 4) & 1 == 0 { continue }
+        let size = peek64(h + 32)
+        sum = mul_wrap(sum ^ size, 0x100000001B3)
+        let from = bias.wrapping_add(peek64(h + 16))
+        let step = (size / 64) & ~7
+        for k in 0..64u64 { sum = mul_wrap(sum ^ peek64(from + k * step), 0x100000001B3) }
+    }
+    sum
+}
+
+// ---------------------------------------------------------------- the part that is packed
+
+/// Items without lists of their own, as they are in memory.
+priv fn put_items<T: std.Storable>(mut b: Block, mut v: Vec<T>, mut out: buf<u8>) needs { Native, std.Unsafe } {
+    let fixed = b.constant(mut v)
+    let w = words_of(mut fixed)
+    w[0].pack(mut out)
+    w[1].pack(mut out)
+}
+/// A constant.
+priv fn take_fixed<T: std.Storable>(bytes: [u8], mut r: bind.Reader) -> Vec<T> needs { Native, std.Unsafe } fails { std.Malformed } {
+    let at: u64 = bind.Pack.unpack(bytes, mut r)?
+    let n: u64 = bind.Pack.unpack(bytes, mut r)?
+    list_over(at, n, 0)
+}
+/// A list of its own.
+priv fn take_items<T: Copy>(bytes: [u8], mut r: bind.Reader) -> Vec<T> needs { Native, std.Unsafe } fails { std.Malformed } {
+    let v: Vec<T> = take_fixed(bytes, mut r)?
+    v.view_of().to_vec()
+}
+priv fn take<T: bind.Pack>(bytes: [u8], mut r: bind.Reader) -> T fails { std.Malformed } { bind.Pack.unpack(bytes, mut r)? }
+
+/// All of the template that is not in the block already. `Vm.read_rest` reads it in the same order.
+priv fn Template.write_rest(mut t: Template, mut b: Block, mut vm: Vm) -> buf<u8> needs { Native, std.Unsafe } {
+    let out: buf<u8> = std.buf.new()
+    for s in [t.objs, t.strs, t.atoms, t.protos, t.code, t.shape_info, t.ics] { s.pack(mut out) }
+    put_items(mut b, mut t.listed, mut out)
+    put_items(mut b, mut t.marks, mut out)
+    put_items(mut b, mut t.watched, mut out)
+    put_items(mut b, mut t.retired, mut out)
+    t.retired_at.pack(mut out)
+    put_items(mut b, mut t.free_strs, mut out)
+    t.str_bufs.pack(mut out)
+    put_items(mut b, mut t.free_str_bufs, mut out)
+    put_items(mut b, mut t.str_links, mut out)
+    t.atoms_count.pack(mut out)
+    t.atoms_used.pack(mut out)
+    t.syms.pack(mut out)
+    t.sym_registry.pack(mut out)
+    t.former.pack(mut out)
+    put_items(mut b, mut t.fused, mut out)
+    t.joined.pack(mut out)
+    // (the lists in these are constants)
+    put_items(mut b, mut t.shapes.tables, mut out)
+    t.shapes.tabled.pack(mut out)
+    t.shapes.free.pack(mut out)
+    t.shapes.free_tables.pack(mut out)
+    let steps: Vec<(ShapeStep, u32)> = []
+    for (step, to) in t.shapes.steps.entries() { steps.push((step, to)) }
+    put_items(mut b, mut steps, mut out)
+    t.shapes.roots.pack(mut out)
+    t.shapes.last.pack(mut out)
+    t.epoch.pack(mut out)
+    t.spare.pack(mut out)
+    t.code_live.pack(mut out)
+    t.names_live.pack(mut out)
+    t.scripts.pack(mut out)
+    t.realm.pack(mut out)
+    t.realms.pack(mut out)
+    t.global.pack(mut out)
+    t.global_lex_names.pack(mut out)
+    t.global_lex.pack(mut out)
+    t.global_lex_const.pack(mut out)
+    put_items(mut b, mut t.intr, mut out)
+    put_items(mut b, mut t.ascii, mut out)
+    t.templates.pack(mut out)
+    t.template_count.pack(mut out)
+    t.bigints.vals.pack(mut out)
+    t.bigints.free.pack(mut out)
+    t.bigints.bytes.pack(mut out)
+    t.rx_tables.loaded.pack(mut out)
+    put_items(mut b, mut vm.rx.tables.upper_map, mut out)
+    put_items(mut b, mut vm.rx.tables.upper_from, mut out)
+    put_items(mut b, mut vm.rx.tables.upper_to, mut out)
+    put_items(mut b, mut vm.rx.tables.fold_bmp, mut out)
+    put_items(mut b, mut vm.rx.tables.fold_from, mut out)
+    put_items(mut b, mut vm.rx.tables.fold_to, mut out)
+    t.rx_progs.pack(mut out)
+    t.rx_cache.pack(mut out)
+    t.lang.pack(mut out)
+    t.bufs.len().pack(mut out)
+    for i in 0..t.bufs.len() { put_items(mut b, mut t.bufs[i], mut out) }
+    t.bufs_free.pack(mut out)
+    t.maps.pack(mut out)
+    t.gens.pack(mut out)
+    t.mods.pack(mut out)
+    t.zones.zones.pack(mut out)
+    t.temporal_locale.pack(mut out)
+    t.stand.script.pack(mut out)
+    t.stand.sample.pack(mut out)
+    t.stand.funs.pack(mut out)
+    t.stand.natives.pack(mut out)
+    t.stand.calls.pack(mut out)
+    t.stand.joined.pack(mut out)
+    t.stand.own.pack(mut out)
+    t.values.pack(mut out)
+    t.flags.pack(mut out)
+    t.ids.pack(mut out)
+    t.promise_hooks.pack(mut out)
+    t.floor.pack(mut out)
+    t.wrappers.pack(mut out)
+    t.zstreams.pack(mut out)
+    t.crypts.pack(mut out)
+    for n in t.heap_sizes { n.pack(mut out) }
+    t.start.pack(mut out)
+    out
+}
+
+priv fn read_rest(bytes: [u8], file_at: u64) -> Template needs { Native, std.Unsafe } fails { std.Malformed } {
+    let r = bind.reader_with_budget(0, std.u64.MAX, std.u64.MAX)
+    let t = Template { base: IMAGE_BASE, at: file_at }
+    t.objs = take(bytes, mut r)?
+    t.strs = take(bytes, mut r)?
+    t.atoms = take(bytes, mut r)?
+    t.protos = take(bytes, mut r)?
+    t.code = take(bytes, mut r)?
+    t.shape_info = take(bytes, mut r)?
+    t.ics = take(bytes, mut r)?
+    t.listed = take_fixed(bytes, mut r)?
+    t.marks = take_items(bytes, mut r)?
+    t.watched = take_items(bytes, mut r)?
+    t.retired = take_items(bytes, mut r)?
+    t.retired_at = take(bytes, mut r)?
+    t.free_strs = take_items(bytes, mut r)?
+    t.str_bufs = take(bytes, mut r)?
+    t.free_str_bufs = take_items(bytes, mut r)?
+    t.str_links = take_items(bytes, mut r)?
+    t.atoms_count = take(bytes, mut r)?
+    t.atoms_used = take(bytes, mut r)?
+    t.syms = take(bytes, mut r)?
+    t.sym_registry = take(bytes, mut r)?
+    t.former = take(bytes, mut r)?
+    t.fused = take_fixed(bytes, mut r)?
+    t.joined = take(bytes, mut r)?
+    t.shapes.info = []
+    t.shapes.tables = take_fixed(bytes, mut r)?
+    t.shapes.tabled = take(bytes, mut r)?
+    t.shapes.free = take(bytes, mut r)?
+    t.shapes.free_tables = take(bytes, mut r)?
+    let steps: Vec<(ShapeStep, u32)> = take_fixed(bytes, mut r)?
+    for (step, to) in steps { t.shapes.steps.insert(step, to) }
+    t.shapes.roots = take(bytes, mut r)?
+    t.shapes.last = take(bytes, mut r)?
+    t.epoch = take(bytes, mut r)?
+    t.spare = take(bytes, mut r)?
+    t.code_live = take(bytes, mut r)?
+    t.names_live = take(bytes, mut r)?
+    t.scripts = take(bytes, mut r)?
+    for i in 0..t.scripts.len() { if t.scripts[i].library { t.scripts[i].src = std.bytes.of_str(lib_source(module_of(t.scripts[i].name))) } }
+    t.realm = take(bytes, mut r)?
+    t.realms = take(bytes, mut r)?
+    t.global = take(bytes, mut r)?
+    t.global_lex_names = take(bytes, mut r)?
+    t.global_lex = take(bytes, mut r)?
+    t.global_lex_const = take(bytes, mut r)?
+    t.intr = take_items(bytes, mut r)?
+    t.ascii = take_items(bytes, mut r)?
+    t.templates = take(bytes, mut r)?
+    t.template_count = take(bytes, mut r)?
+    t.bigints.vals = take(bytes, mut r)?
+    t.bigints.free = take(bytes, mut r)?
+    t.bigints.bytes = take(bytes, mut r)?
+    t.rx_tables.loaded = take(bytes, mut r)?
+    t.rx_tables.upper_map = take_fixed(bytes, mut r)?
+    t.rx_tables.upper_from = take_fixed(bytes, mut r)?
+    t.rx_tables.upper_to = take_fixed(bytes, mut r)?
+    t.rx_tables.fold_bmp = take_fixed(bytes, mut r)?
+    t.rx_tables.fold_from = take_fixed(bytes, mut r)?
+    t.rx_tables.fold_to = take_fixed(bytes, mut r)?
+    t.rx_progs = take(bytes, mut r)?
+    t.rx_cache = take(bytes, mut r)?
+    t.lang = take(bytes, mut r)?
+    let bufs: u64 = take(bytes, mut r)?
+    for _ in 0..bufs { t.bufs.push(take_items(bytes, mut r)?) }
+    t.bufs_free = take(bytes, mut r)?
+    t.maps = take(bytes, mut r)?
+    t.gens = take(bytes, mut r)?
+    t.mods = take(bytes, mut r)?
+    t.zones.zones = take(bytes, mut r)?
+    t.temporal_locale = take(bytes, mut r)?
+    t.stand.script = take(bytes, mut r)?
+    t.stand.sample = take(bytes, mut r)?
+    t.stand.funs = take(bytes, mut r)?
+    t.stand.natives = take(bytes, mut r)?
+    t.stand.calls = take(bytes, mut r)?
+    t.stand.joined = take(bytes, mut r)?
+    t.stand.own = take(bytes, mut r)?
+    t.values = take(bytes, mut r)?
+    t.flags = take(bytes, mut r)?
+    t.ids = take(bytes, mut r)?
+    t.promise_hooks = take(bytes, mut r)?
+    t.floor = take(bytes, mut r)?
+    t.wrappers = take(bytes, mut r)?
+    t.zstreams = take(bytes, mut r)?
+    t.crypts = take(bytes, mut r)?
+    for i in 0..3u64 { t.heap_sizes[i] = take(bytes, mut r)? }
+    t.start = take(bytes, mut r)?
+    bind.finished(bytes, r)?
+    t
+}
+
+/// `node:x` without the scheme.
+priv fn module_of(name: str) -> str { if name.starts_with("node:") { name[5..name.len()] } else { "" } }
+
+// ---------------------------------------------------------------- making it
+
+/// Writes the image of this engine, whose copies begin with a call of `start`. What went wrong, or "".
+fn Vm.write_image(mut vm: Vm, start: Value, file: str) -> str needs { Io } fails { Throw } {
+    // the functions that nobody called yet are with their compilers, which are not in an image
+    let _ = vm.compile_waiting(NONE, true)?
+    vm.library = []
+    vm.tidy.spare.units.clear()
+    for i in 0..vm.scripts.len() { vm.scripts[i].unit = NONE }
+    vm.node.thrown = []
+    vm.exc = .Undef
+    if !vm.settle_for_copies() { return "something in this heap cannot be copied" }
+    for s in vm.scripts { if !s.dead && s.library && lib_source(module_of(s.name)) == "" { return "${s.name} is not embedded" } }
+    // O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC
+    let fd = errno_of(try Libc.open_at(std.bytes.of_str("$file\0").view_of(), 0x80242, 0x1A4)).to_i32()
+    if fd < 0 || !((try Libc.ftruncate(fd, BLOCK_ROOM.to_i64())) is .Ok(_)) { return "the file cannot be written" }
+    // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED_NOREPLACE
+    let at = Libc.mmap_at(IMAGE_BASE, BLOCK_ROOM, 3, 0x100001, fd, 0)
+    if at != IMAGE_BASE { return "the address is taken" }
+    // the sum is of the tables as they are now; making constants of them does not change it
+    let state = crc32_of(0, vm.state_with(start).view_of()).to_u64()
+    let b = Block { base: at, used: 4096, fd, at: 0, copier: Native.dlsym(0, c"memcpy") }
+    let t = vm.fill_template(mut b, start)
+    for i in 0..t.scripts.len() { if t.scripts[i].library { t.scripts[i].src = [] } }
+    let packed = t.write_rest(mut b, mut vm)
+    let rest: Vec<u8> = []
+    rest.append_copy(packed.view_of())
+    let size = rest.len()
+    let rest_at = b.keep(words_of(mut rest)[0], size)
+    let words = [IMAGE_MAGIC, image_key(), LIB_SUM, types_sum(), b.used, rest_at, size, state]
+    for i in 0..words.len() { poke64(at + i * 8, words[i]) }
+    let _ = Libc.munmap_at(at, BLOCK_ROOM)
+    let _ = try Libc.ftruncate(fd, b.used.to_i64())
+    let _ = try Libc.close(fd)
+    write_stderr("image: ${b.used / 1024} KB, of these packed ${size / 1024} KB\n${t.describe()}")
+    ""
+}
+
+// ---------------------------------------------------------------- using it
+
+/// Where the image is in the executable, and its size; or 0.
+priv fn image_segment() -> (u64, u64) needs { Io } {
+    let (at, count) = (Native.getauxval(3), Native.getauxval(5))
+    for i in 0..count { let h = at + i * 56; if peek32(h) == IMAGE_SEGMENT { return (peek64(h + 8), peek64(h + 32)) } }
+    (0, 0)
+}
+
+/// An engine that has loaded the library, for a program with these arguments, or none.
+fn engine_from_image(args: Vec<std.bytes.Bytes>) -> Option<Vm> needs { Io } {
+    let how = std.sys.Env.var("BODE_IMAGE") ?? ""
+    if how == "off" || how.starts_with("write:") || (std.sys.Env.var("BODE_DEV_LIB") ?? "") != "" { return .None }
+    // processes of workers
+    if args.len() > 0 && (args[0].to_str() ?? "").starts_with("--bode-") { return .None }
+    let (vm, why) = map_image(how == "check")
+    if vm is .None && (how == "need" || how == "check") { write_stderr("bode: the library's image cannot be used: $why\n"); Native.exit_now(1) }
+    vm
+}
+
+/// writeImage(start, file): what went wrong, or undefined. leaveImage(why): this engine ends, and the program starts without an image.
+pub fn Vm.sys_image(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    if k == 545 {
+        let why = vm.write_image(vm.arg(base, argc, 0), vm.text_of(vm.arg(base, argc, 1)))?
+        return if why == "" { .Undef } else { vm.str_value(why) }
+    }
+    if std.sys.Env.var("BODE_IMAGE") is .Some("need") { write_stderr("bode: the library's image is not used: ${vm.text_of(vm.arg(base, argc, 0))}\n"); Native.exit_now(1) }
+    vm.node.slow = true
+    vm.terminating = true
+    vm.exc = .Undef
+    fail Throw {}
+}
+
+priv fn map_image(check: bool) -> (Option<Vm>, str) needs { Io } {
+    let (from, size) = image_segment()
+    if from == 0 { return (.None, "there is none") }
+    // O_RDONLY | O_CLOEXEC
+    let fd = errno_of(try Libc.open_at(b"/proc/self/exe\0", 0x80000, 0)).to_i32()
+    if fd < 0 { return (.None, "the executable cannot be read") }
+    defer { let _ = try Libc.close(fd) }
+    // PROT_READ, MAP_PRIVATE | MAP_FIXED_NOREPLACE
+    let at = Libc.mmap_at(IMAGE_BASE, size, 1, 0x100002, fd, from.to_i64())
+    if at != IMAGE_BASE {
+        if at < 0xFFFFFFFFFFFFF000 { let _ = Libc.munmap_at(at, size) }
+        return (.None, "its address is taken")
+    }
+    let why = if size < 4096 || peek64(at) != IMAGE_MAGIC || peek64(at + IM_SIZE) != size { "it is damaged or of another version" }
+        else if peek64(at + IM_SUM) != LIB_SUM || peek64(at + IM_TYPES) != types_sum() || peek64(at + IM_KEY) != image_key() { "it is of another binary" }
+        else { "" }
+    let read: Option<Template> = .None
+    if why == "" {
+        let rest: Vec<u8> = list_over(peek64(at + IM_REST), peek64(at + IM_REST_SIZE), 0)
+        match try read_rest(rest.view_of(), from) { .Ok(t) => read = .Some(t), .Err(_) => why = "it is damaged" }
+    }
+    let .Some(t) = move read else { let _ = Libc.munmap_at(at, size); return (.None, why) }
+    let vm = t.engine(fd, sys_space_limit() != std.u64.MAX)
+    if check && crc32_of(0, vm.state_with(vm.node.start).view_of()).to_u64() != peek64(at + IM_STATE) { return (.None, "its tables differ from those that were written") }
+    (.Some(vm), "")
+}
