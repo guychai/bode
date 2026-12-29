@@ -3,7 +3,7 @@
 //
 //   node tools/imagetest.mjs [BINARY]
 //
-// - Programs start with it, and with BODE_IMAGE=check its tables are those that were written. Without it they say the same.
+// - Programs and worker threads start with it, and with BODE_IMAGE=check its tables are those that were written. Without it they say the same.
 // - What is not made for it starts without.
 // - Where it cannot be used (no room for addresses, its address taken, a file that was cut off or changed), nobody notices. Copies, applications and snapshots work.
 // - It has nothing of the machine that made it: two images made in different surroundings are the same byte for byte, and no value of the environment, no
@@ -32,16 +32,46 @@ for (const args of programs) {
 }
 // what the environment and the options change is that of the program and not of the image
 const state = file('state.cjs', 'const m = require("node:module"); console.log(m.globalPaths, String(new Date(0)), Object.getOwnPropertyNames(globalThis).sort().join(), m.builtinModules.length, process.features, process.title, ' +
-  'process.traceDeprecation, process.noDeprecation, Error.stackTraceLimit, Intl.DateTimeFormat().resolvedOptions(), typeof WebSocket, "__proto__" in {}); require("node:util").debuglog("x")("seen"); new Buffer(1); process.emitWarning("w"); ' +
+  'typeof EventSource, typeof navigator, typeof Storage, typeof Worker, typeof ShadowRealm, Object.keys(globalThis).join(), (function() { return this === undefined; })(), module.parent, process.traceDeprecation, process.noDeprecation, Error.stackTraceLimit, Intl.DateTimeFormat().resolvedOptions(), typeof WebSocket, "__proto__" in {}); require("node:util").debuglog("x")("seen"); new Buffer(1); process.emitWarning("w"); ' +
   'console.log(new Error("e").stack.replace(/\\(.*\\//g, "("), process.execArgv, process.env.NODE_OPTIONS, require("node:v8").getHeapStatistics().heap_size_limit); queueMicrotask(() => { throw new TypeError("last"); });');
 const states = [[[], {}], [[], { LANG: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', HOME: dir, NODE_PATH: `${dir}:/x`, NODE_DEBUG: 'x,module_timer' }], [[], { NO_COLOR: '1', NODE_PENDING_DEPRECATION: '1' }], [[], { FORCE_COLOR: '3', NODE_OPTIONS: '--trace-warnings --title=t' }],
   [['--no-experimental-websocket', '--no-experimental-global-navigator'], {}], [['--experimental-eventsource', '--no-webstorage', '--experimental-shadow-realm'], {}], [['--disable-proto=delete'], {}], [['--no-experimental-sqlite', '--experimental-vfs'], {}],
   [['--stack-trace-limit=2', '--no-deprecation'], {}], [['--trace-deprecation', '--unhandled-rejections=warn'], {}], [['--throw-deprecation'], {}], [['--max-old-space-size=99', '--enable-source-maps'], {}], [['--use-strict', '--no-warnings'], {}], [['--expose-internals'], {}],
-  [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
+  [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--pending-deprecation'], {}], [['--use-strict'], {}], [[`--localstorage-file=${dir}/storage`], {}], [['--experimental-web-worker'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
 const plainly = (r) => ({ ...r, stderr: r.stderr.replace(/(\[?node:|\[|[xX] |MODULE_TIMER |process |\()\d+(?=\)|:|\]| )/g, '$1N').replace(/[\d.]+ ?ms/g, 'T') });
 for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, state], env)), plainly(run([...args, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify([args, env]));
+// these are common, or cost little to be told of later, so programs with them are to start as fast as others
+for (const args of [['--max-old-space-size=99'], ['--stack-size=900'], ['--expose-gc'], ['--enable-source-maps'], ['--permission'], ['--conditions=x'], ['--no-deprecation'], ['--pending-deprecation'], ['--use-strict'], ['--experimental-eventsource'],
+  ['--no-experimental-websocket'], ['--no-webstorage'], ['--experimental-web-worker'], ['--no-experimental-global-navigator'], ['--experimental-shadow-realm']]) assert.strictEqual(run([...args, '-e', '0'], { BODE_IMAGE: 'need' }).status, 0, `${args} is to start with the image`);
 const piped = { input: 'console.log(__filename)' };
 assert.deepStrictEqual(run([], { BODE_IMAGE: 'need' }, piped), run([], { BODE_IMAGE: 'off' }, piped));
+
+// ---- the same for worker threads
+const inWorker = file('worker.cjs', 'const { Worker } = require("node:worker_threads"); new Worker(process.argv[2]).on("exit", (code) => { process.exitCode = code; }).on("error", (e) => console.log("ended by", e));');
+for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, '--allow-worker', inWorker, state], env)), plainly(run([...args, '--allow-worker', inWorker, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify(['in a worker', args, env]));
+const told = 'image: a thread has the tables that were written\n', idle = file('idle.cjs', '');
+assert.deepStrictEqual(run([inWorker, idle], { BODE_IMAGE: 'check' }), { status: 0, signal: null, stdout: '', stderr: told });
+// one with options of its own, for which it is not made, starts without it
+const own = file('own.cjs', 'const { Worker } = require("node:worker_threads"); for (const execArgv of [[], ["--no-experimental-websocket"], ["--frozen-intrinsics"]]) ' +
+  'new Worker("console.log(typeof WebSocket, Object.isFrozen(Array.prototype), process.execArgv.join())", { eval: true, execArgv });');
+const inOrder = (r) => ({ ...plainly(r), stdout: r.stdout.split('\n').sort().join('\n') });
+assert.deepStrictEqual(inOrder(run([own], {})), inOrder(run([own], { BODE_IMAGE: 'off' })));
+assert.strictEqual(inOrder(run([own], {})).stdout, '\nfunction false \nfunction true --frozen-intrinsics\nundefined false --no-experimental-websocket');
+
+// ---- options of security are never those that the image was made with: in a program and in a worker each makes a difference, and the one that it makes without the image
+const guards = file('guards.cjs', 'const { isMainThread, Worker } = require("node:worker_threads"), attempt = (f) => { try { return String(f()); } catch (err) { return err.code ?? err.name; } }, tls = require("node:tls");' +
+  'console.log(isMainThread, tls.DEFAULT_MIN_VERSION, tls.DEFAULT_MAX_VERSION, tls.DEFAULT_CIPHERS.length, attempt(() => typeof ({}).__proto__), "__proto__" in {}, attempt(() => (0, eval)("1")), attempt(() => new Function("return 1")()), Object.isFrozen(Array.prototype), ' +
+  'attempt(() => require("node:fs").readdirSync("/").length > 0), attempt(() => require("node:child_process").execFileSync("/bin/true").length), attempt(() => process.dlopen({ exports: {} }, "/nonexistent")), attempt(() => process.permission?.has("fs.read")), ' +
+  'require("node:http").maxHeaderSize, attempt(() => require("node:crypto").getFips()), attempt(() => require("node:inspector").url()), typeof WebSocket); if (isMainThread) new Worker(__filename);');
+const said = new Map();
+for (const option of ['', '--permission', '--tls-min-v1.3', '--tls-max-v1.2', '--tls-cipher-list=ECDHE-RSA-AES128-GCM-SHA256', '--disable-proto=delete', '--disable-proto=throw', '--disallow-code-generation-from-strings', '--frozen-intrinsics',
+  '--no-addons', '--max-http-header-size=99', '--no-experimental-websocket']) {
+  const args = [...(option ? [option] : []), ...(option === '--permission' ? [`--allow-fs-read=${dir}`, '--allow-worker'] : []), guards], [got, wanted] = ['', 'off'].map((how) => run(args, { BODE_IMAGE: how }));
+  assert.deepStrictEqual(plainly(got), plainly(wanted), `with ${option}`);
+  const lines = wanted.stdout.trim().split('\n');
+  assert.ok(wanted.status === 0 && lines.length === 2, JSON.stringify(wanted));
+  for (const line of lines) { assert.ok(!said.has(line), `${option} makes no difference to ${said.get(line)}: ${line}`); said.set(line, option || 'none'); }
+}
 
 // ---- it is refused, and the program runs all the same
 for (const args of [['--jitless', '-p', '1'], ['--disable-proto=delete', '-p', '({}).__proto__ === undefined']]) {
