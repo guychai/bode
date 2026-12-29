@@ -827,6 +827,7 @@ priv fn Vm.jit_value_now(vm: Vm, s: Slot, i: u64, fi: u64) -> Value {
             let at = WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2
             vm.jit_unpacked(vm.jit.words[at], vm.jit.words[at + 1])
         },
+        AT_ASIDE => .Num(vm.jit.words[WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2].cast_signed().to_f64()),
         AT_PACK => Cell { bits: vm.jit.words[WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2] }.get(),
         AT_CONST => s.k,
         _ => .Empty,
@@ -1305,13 +1306,15 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
             }
             if is_loop || c.slots[i].bits < bits { c.slots[i].bits = bits }
         }
+        // (a loop begins with as much as possible where it is used)
+        if is_loop && c.slots[i].at == AT_ASIDE && c.free_count() > 0 { c.load(i) }
         // each value in a register of its own
         let r = c.register(i)
         if r != NO_REG && c.rc[r.to_u64()] > 1 {
             c.pin(r)
             if r >= 16 {
                 let d = c.take_x()
-                if c.slots[i].at == AT_XMM {
+                if c.slots[i].at == AT_XMM || c.slots[i].at == AT_ASIDE {
                     c.a.fmov(d, r - 16)
                     c.release(i); c.hold(d + 16)
                     c.slots[i].reg = d
@@ -1347,9 +1350,9 @@ pub fn Jc.within(mut c: Jc, r: u8, bits: u8) {
     c.a.jcc(CC_NE, out)
 }
 
-/// A value to get into a register: from another one, or if `src` is NO_REG from slot `i`.
+/// A value to get into a register: from another one, or if `src` is NO_REG from slot `i`. Those of doubles count from 16; `turns` if an integer becomes a double.
 @derive(Copy)
-priv struct Shift { dst: u8, src: u8, i: u32 }
+priv struct Shift { dst: u8, src: u8, i: u32 = 0, turns: bool = false }
 
 /// Brings everything where version `v` expects it, and jumps there.
 priv fn Jc.conform(mut c: Jc, v: u64) {
@@ -1387,19 +1390,15 @@ priv fn Jc.conform(mut c: Jc, v: u64) {
         if s.dirty && (t.at == AT_HOME || !t.dirty) { c.save(i, s) }
     }
     // registers
-    let xs: Vec<Shift> = []
-    let turns: Vec<Shift> = []
-    let rs: Vec<Shift> = []
+    let shifts: Vec<Shift> = []
     let loads: Vec<Shift> = []
     for i in moving {
         let t = c.f.versions[v].slots[i]
         let s = c.slots[i]
-        if t.at == AT_REG {
-            if s.at == AT_REG { rs.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) } else { loads.push(Shift { dst: t.reg, src: NO_REG, i: i.to_u32() }) }
-        } else if t.at == AT_XMM {
-            if s.at == AT_XMM { xs.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
-            else if s.at == AT_REG { turns.push(Shift { dst: t.reg, src: s.reg, i: i.to_u32() }) }
-            else { loads.push(Shift { dst: t.reg, src: NO_REG, i: i.to_u32() }) }
+        if t.at == AT_REG || t.at == AT_XMM || t.at == AT_ASIDE {
+            let dst = if t.at == AT_REG { t.reg } else { t.reg + 16 }
+            if s.at == AT_REG || s.at == AT_XMM || s.at == AT_ASIDE { shifts.push(Shift { dst, src: c.register(i), turns: t.at == AT_XMM && s.at != AT_XMM }) }
+            else { loads.push(Shift { dst, src: NO_REG, i: i.to_u32() }) }
         } else if t.at != AT_HOME && t.at != AT_CONST { c.give_up(5); return }
     }
     for i in 0..c.f.versions[v].facts.len() {
@@ -1407,14 +1406,16 @@ priv fn Jc.conform(mut c: Jc, v: u64) {
         let at = c.fact_like(g)
         if at == NONE.to_u64() { c.give_up(6); return }
         let f = c.facts[at]
-        if g.r1 != NO_REG && g.r1 >= 16 { xs.push(Shift { dst: g.r1 - 16, src: f.r1 - 16, i: 0 }); continue }
-        if g.r1 != NO_REG { rs.push(Shift { dst: g.r1, src: f.r1, i: 0 }) }
-        if g.r2 != NO_REG { rs.push(Shift { dst: g.r2, src: f.r2, i: 0 }) }
+        if g.r1 != NO_REG { shifts.push(Shift { dst: g.r1, src: f.r1 }) }
+        if g.r2 != NO_REG { shifts.push(Shift { dst: g.r2, src: f.r2 }) }
     }
-    c.shuffle(xs, true)
-    for m in turns { c.a.from_int(m.dst, m.src) }
-    c.shuffle(rs, false)
-    for m in loads { c.fetch(m.dst, m.i.to_u64(), c.f.versions[v].slots[m.i.to_u64()].ty) }
+    c.shuffle(shifts)
+    for m in loads {
+        let ty = c.f.versions[v].slots[m.i.to_u64()].ty
+        if m.dst < 16 { c.fetch(m.dst, m.i.to_u64(), ty) }
+        else if ty == TY_INT { c.fetch(RCX, m.i.to_u64(), ty); c.a.from_bits(m.dst - 16, RCX) }
+        else { c.fetch(m.dst - 16, m.i.to_u64(), ty) }
+    }
     let to = c.f.versions[v].address
     c.check_from()
     if to != 0 { c.a.jmp_to(to) } else { c.a.jmp(c.f.versions[v].label) }
@@ -1444,26 +1445,37 @@ priv fn Jc.fetch(mut c: Jc, d: u8, i: u64, ty: u8) {
     }
 }
 
-/// Moves between registers as if all happened at once.
-priv fn Jc.shuffle(mut c: Jc, all: Vec<Shift>, doubles: bool) {
+/// Moves between registers as if all happened at once. Uses rax, rcx and xmm0.
+priv fn Jc.shuffle(mut c: Jc, all: Vec<Shift>) {
     let left: Vec<Shift> = []
-    for m in all { if m.dst != m.src { left.push(m) } }
+    for m in all { if m.dst != m.src || m.turns { left.push(m) } }
     while left.len() > 0 {
         let k = left.len()
         for j in 0..left.len() {
             let free = true
-            for m in left { if m.src == left[j].dst { free = false } }
+            for i in 0..left.len() { if i != j && left[i].src == left[j].dst { free = false } }
             if free { k = j; break }
         }
         if k < left.len() {
-            if doubles { c.a.fmov(left[k].dst, left[k].src) } else { c.a.mov(left[k].dst, left[k].src) }
+            c.shift(left[k])
             let _ = try left.swap_remove(k)
             continue
         }
         // a circle: one of them waits in a register between
         let s = left[0].src
-        let spare: u8 = if doubles { 0 } else { RAX }
-        if doubles { c.a.fmov(spare, s) } else { c.a.mov(spare, s) }
+        let spare: u8 = if s >= 16 { 16 } else { RAX }
+        c.shift(Shift { dst: spare, src: s })
         for j in 0..left.len() { if left[j].src == s { left[j].src = spare } }
     }
+}
+
+/// One such move.
+priv fn Jc.shift(mut c: Jc, m: Shift) {
+    if m.dst < 16 { if m.src < 16 { c.a.mov(m.dst, m.src) } else { c.a.fbits(m.dst, m.src - 16) }; return }
+    let x = m.dst - 16
+    if m.turns {
+        let r = m.src
+        if r >= 16 { c.a.fbits(RCX, r - 16); r = RCX }
+        c.a.from_int(x, r)
+    } else if m.src < 16 { c.a.from_bits(x, m.src) } else { c.a.fmov(x, m.src - 16) }
 }

@@ -1524,7 +1524,8 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
+floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
