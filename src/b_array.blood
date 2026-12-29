@@ -260,6 +260,34 @@ priv fn Vm.has_plain_species(mut vm: Vm, o: u32) -> bool needs { Units } {
     p == vm.intr[I_ARRAY_PROTO] && (vm.raw_kinds().kinds & RAW_SPECIES != 0 || vm.in_library())
 }
 
+/// Whether array `o` is one of `n` elements that are all in its list, and holes among them would not show anything of its prototypes.
+priv fn Vm.has_all(vm: Vm, o: u32, n: u64) -> bool { vm.dense_len(o) == n && vm.array_len(o).to_u64() == n }
+
+/// `o.concat(...)` of arrays as they are made and values that are no objects, or NONE.
+priv fn Vm.concat_plain(mut vm: Vm, o: u32, base: u64, argc: u64) -> u32 needs { Units } {
+    if vm.raw_kinds().kinds & RAW_CONCAT == 0 || !vm.has_plain_species(o) { return NONE }
+    let all: u64 = 0
+    for j in 0..argc + 1 {
+        let e = if j == 0 { Value.Obj(o) } else { vm.arg(base, argc, j - 1) }
+        let .Obj(p) = e else { all += 1; continue }
+        if !vm.is_array(p) || vm.prop_count(p.to_u64()) > 0 || vm.proto_at(p.to_u64()).obj_id() != vm.intr[I_ARRAY_PROTO] { return NONE }
+        let n = vm.objs[p.to_u64()].elems.len()
+        if n != vm.array_len(p).to_u64() { return NONE }
+        all += n
+    }
+    if all > 4000000000 { return NONE }
+    let a = vm.array_of(all)
+    let at: u64 = 0
+    for j in 0..argc + 1 {
+        let e = if j == 0 { Value.Obj(o) } else { vm.arg(base, argc, j - 1) }
+        let .Obj(p) = e else { vm.fill(a.to_u64(), at, e); at += 1; continue }
+        let n = vm.objs[p.to_u64()].elems.len()
+        if !vm.copy_elems(a.to_u64(), at, p.to_u64(), 0, n) { vm.set_array_len_raw(a, 0); return NONE }
+        at += n
+    }
+    a
+}
+
 /// Looks for `v` in what array `o` has in its dense storage from `from` on, as indexOf does or, with `nan`, includes. Gives the place and true, or false and
 /// where a search has to go on that looks at the prototypes too.
 priv fn Vm.dense_find(vm: Vm, o: u32, from: u64, v: Value, nan: bool) -> (u64, bool) needs { Units } {
@@ -273,18 +301,32 @@ priv fn Vm.dense_find(vm: Vm, o: u32, from: u64, v: Value, nan: bool) -> (u64, b
                 }
                 return (std.num.max(n, from), false)
             }
+            if x != 0.0 { return vm.cell_find(oi, from, n, cell_of(v)) }
             for i in from..n {
                 match vm.objs[oi].elems[i].get() { .Num(y) => if x == y { return (i, true) }, .Empty => return (i, false), _ => {} }
             }
         },
-        .Obj(x) => for i in from..n {
-            match vm.objs[oi].elems[i].get() { .Obj(y) => if x == y { return (i, true) }, .Empty => return (i, false), _ => {} }
-        },
+        .Obj(_) | .Undef | .Null | .Bool(_) => return vm.cell_find(oi, from, n, cell_of(v)),
         _ => for i in from..n {
             let w = vm.objs[oi].elems[i].get()
             if w is .Empty { return (i, false) }
             if vm.strict_equals(w, v) { return (i, true) }
         },
+    }
+    (std.num.max(n, from), false)
+}
+
+/// The same for a value that only equals itself: `cell`, in the first `n` elements of object `oi`.
+@inline
+priv fn Vm.cell_find(vm: Vm, oi: u64, from: u64, n: u64, cell: Cell) -> (u64, bool) {
+    let hole = cell_of(.Empty).bits
+    let cells = vm.objs[oi].elems[0..n]
+    let i = from
+    while i < n {
+        let b = cells[i].bits
+        if b == cell.bits { return (i, true) }
+        if b == hole { return (i, false) }
+        i += 1
     }
     (std.num.max(n, from), false)
 }
@@ -355,7 +397,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         0 => {
             // Array(...)
             let target = if nt is .Undef { Value.Obj(f) } else { nt }
-            let proto = vm.get_prototype_from_ctor(target, I_ARRAY_PROTO)?
+            let proto = if target is .Obj(x) && x == f { vm.proto_of(I_ARRAY_PROTO) } else { vm.get_prototype_from_ctor(target, I_ARRAY_PROTO)? }
             let a = vm.new_array([])
             vm.change_proto(a, proto)
             if argc == 1 {
@@ -367,12 +409,18 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     vm.array_push(a, a0)
                 }
             } else {
-                for i in 0..argc { vm.array_push(a, vm.arg(base, argc, i)) }
+                vm.lengthen(a, argc)
+                for i in 0..argc { vm.fill(a.to_u64(), i, vm.arg(base, argc, i)) }
             }
             return .Obj(a)
         },
         1 => return .Bool(vm.is_array_value(a0)?),
         2 => {
+            if this is .Obj(c) && c == vm.intr[I_ARRAY] {
+                let a = vm.array_of(argc)
+                for i in 0..argc { vm.fill(a.to_u64(), i, vm.arg(base, argc, i)) }
+                return .Obj(a)
+            }
             let a = if vm.is_constructor(this) {
                 let r = vm.construct(this, [.Num(argc.to_f64())], this)?
                 let .Obj(ro) = r else { fail vm.throw_type("not an object") }
@@ -434,10 +482,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 let n = vm.objs[o.to_u64()].elems.len()
                 let from = vm.relative_index(a0, n, 0)?
                 let to = std.num.max(vm.relative_index(a1, n, n)?, from)
-                let part = vm.objs[o.to_u64()].elems[from..to].to_vec()
-                let whole = true
-                for x in part { if x.get() is .Empty { whole = false; break } }
-                if whole { return .Obj(vm.new_array_cells(move part)) }
+                let part = vm.part_of_list(o, from, to)
+                if part != NONE { return .Obj(part) }
             }
             let len = vm.length_of(o)?
             let start = vm.relative_index(a0, len, 0)?
@@ -446,11 +492,10 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let a = vm.array_species_create(o, count)?
             vm.handles.push(.Obj(a))
             if vm.is_array(o) && end <= vm.dense_len(o) && vm.is_simple_array_of(a, count) {
-                let part: Vec<Cell> = if end > start { vm.objs[o.to_u64()].elems.slice(start, end) } else { [] }
-                if !part.view_of().any({ x => x.get() is .Empty }) {
-                    vm.objs[a.to_u64()].elems = part
-                    return .Obj(a)
-                }
+                vm.lengthen(a, count)
+                if vm.copy_elems(a.to_u64(), 0, o.to_u64(), start, count) { return .Obj(a) }
+                vm.set_array_len_raw(a, 0)
+                vm.set_array_len_raw(a, count.to_u32())
             }
             let n: u64 = 0
             for i in start..end {
@@ -578,6 +623,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             if k == 25 || k == 27 { .Undef } else { .Num(-1.0) }
         },
         29 => {
+            let plain = vm.concat_plain(o, base, argc)
+            if plain != NONE { return .Obj(plain) }
             let a = vm.array_species_create(o, 0)?
             vm.handles.push(.Obj(a))
             let n: u64 = 0
@@ -593,12 +640,9 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     let len = vm.length_of(eo)?
                     if n + len > 9007199254740991 { fail vm.throw_type("array too long") }
                     if len == vm.dense_len(eo) && n == vm.dense_len(a) && n + len < 4000000000 && vm.is_simple_array(a) && vm.adds_elems(a) {
-                        let part = vm.elems_copy(eo.to_u64())
-                        if !part.view_of().any({ x => x is .Empty }) {
-                            vm.array_append(a, move part)
-                            n += len
-                            continue
-                        }
+                        vm.lengthen(a, len)
+                        if vm.copy_elems(a.to_u64(), n, eo.to_u64(), 0, len) { n += len; continue }
+                        vm.set_array_len_raw(a, n.to_u32())
                     }
                     for i in 0..len {
                         if vm.has_index(eo, i)? {
@@ -618,6 +662,11 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         },
         30 => {
             let len = vm.length_of(o)?
+            if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
+                let i = o.to_u64()
+                for k in 0..len / 2 { let c = vm.objs[i].elems[k]; vm.objs[i].elems[k] = vm.objs[i].elems[len - 1 - k]; vm.objs[i].elems[len - 1 - k] = c }
+                return .Obj(o)
+            }
             let lower: u64 = 0
             while lower < len / 2 {
                 let upper = len - 1 - lower
@@ -650,7 +699,11 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if argc > 0 {
                 if len + argc > 9007199254740991 { fail vm.throw_type("array too long") }
-                let i = if vm.shift_elems(o, len, 0, 0, argc) { 0 } else { len }
+                if vm.shift_elems(o, len, 0, 0, argc) {
+                    for j in 0..argc { vm.fill(o.to_u64(), j, vm.arg(base, argc, j)) }
+                    return .Num((len + argc).to_f64())
+                }
+                let i = len
                 while i > 0 {
                     let from = i - 1
                     let to = i + argc - 1
@@ -674,6 +727,13 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             }
             let items = if argc > 2 { argc - 2 } else { 0 }
             if len + items - del > 9007199254740991 { fail vm.throw_type("array too long") }
+            if vm.has_all(o, len) && vm.has_plain_species(o) {
+                let part = vm.part_of_list(o, start, start + del)
+                if part != NONE && vm.shift_elems(o, len, start, del, items) {
+                    for j in 0..items { vm.fill(o.to_u64(), start + j, vm.arg(base, argc, j + 2)) }
+                    return .Obj(part)
+                }
+            }
             let a = vm.array_species_create(o, del)?
             vm.handles.push(.Obj(a))
             for j in 0..del {
@@ -720,15 +780,23 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             if len < 2 { return .Obj(o) }
             let items: Vec<Value> = []
-            for i in 0..len {
+            if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
+                items = vm.elems_copy(o.to_u64())
+                for v in items { vm.handles.push(v) }
+            } else { for i in 0..len {
                 if vm.has_index(o, i)? {
                     let v = vm.get_index(o, i)?
                     vm.handles.push(v)
                     items.push(v)
                 }
-            }
+            } }
             let sorted = vm.sort_values(move items, a0)?
             let n = sorted.len()
+            // (comparing may have changed it)
+            if n == len && vm.is_simple_array(o) && vm.dense_len(o) == n && no_holes(vm.objs[o.to_u64()].elems) {
+                vm.fill_all(o.to_u64(), 0, sorted)
+                return .Obj(o)
+            }
             for i in 0..n { vm.set_index(o, i, sorted[i])? }
             for i in n..len { vm.delete_index(o, i)? }
             .Obj(o)
@@ -755,9 +823,11 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 if !vm.is_callable(a0) { fail vm.throw_type("flatMap mapper function is not callable") }
                 mapper = a0
             }
-            let a = vm.array_species_create(o, 0)?
+            // (nobody else sees a plain one before it is done)
+            let own = vm.has_plain_species(o)
+            let a = if own { vm.new_array([]) } else { vm.array_species_create(o, 0)? }
             vm.handles.push(.Obj(a))
-            let n = vm.flatten_into(a, o, len, 0, depth, mapper, a1)?
+            let n = vm.flatten_into(a, own, o, len, 0, depth, mapper, a1)?
             let _ = n
             .Obj(a)
         },
@@ -788,6 +858,12 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
         },
         44 => {
             let len = vm.length_of(o)?
+            let whole = if vm.has_all(o, len) { vm.part_of_list(o, 0, len) } else { NONE }
+            if whole != NONE {
+                let i = whole.to_u64()
+                for k in 0..len / 2 { let c = vm.objs[i].elems[k]; vm.objs[i].elems[k] = vm.objs[i].elems[len - 1 - k]; vm.objs[i].elems[len - 1 - k] = c }
+                return .Obj(whole)
+            }
             let a = vm.array_for_copy(len)?
             for i in 0..len { vm.array_push(a, vm.get_index(o, len - 1 - i)?) }
             .Obj(a)
@@ -797,11 +873,14 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             let _ = vm.array_for_copy(len)?
             let items: Vec<Value> = []
-            for i in 0..len {
+            if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
+                items = vm.elems_copy(o.to_u64())
+                for v in items { vm.handles.push(v) }
+            } else { for i in 0..len {
                 let v = vm.get_index(o, i)?
                 vm.handles.push(v)
                 items.push(v)
-            }
+            } }
             .Obj(vm.new_array(vm.sort_values(move items, a0)?))
         },
         46 => {
@@ -815,6 +894,15 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let items = if argc > 2 { argc - 2 } else { 0 }
             let new_len = len + items - skip
             if new_len > 9007199254740991 { fail vm.throw_type("array too long") }
+            if new_len <= 4294967295 && vm.has_all(o, len) {
+                let a = vm.array_of(new_len)
+                let ai = a.to_u64()
+                if vm.copy_elems(ai, 0, o.to_u64(), 0, start) && vm.copy_elems(ai, start + items, o.to_u64(), start + skip, len - start - skip) {
+                    for j in 0..items { vm.fill(ai, start + j, vm.arg(base, argc, j + 2)) }
+                    return .Obj(a)
+                }
+                vm.set_array_len_raw(a, 0)
+            }
             let a = vm.array_for_copy(new_len)?
             for i in 0..start { vm.array_push(a, vm.get_index(o, i)?) }
             for j in 0..items { vm.array_push(a, vm.arg(base, argc, j + 2)) }
@@ -825,8 +913,10 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let len = vm.length_of(o)?
             let r = vm.to_integer(a0)?
             let kf = if r >= 0.0 { r } else { len.to_f64() + r }
-            if kf < 0.0 || kf >= len.to_f64() { fail vm.throw_range("Invalid index : $r") }
+            if kf < 0.0 || kf >= len.to_f64() { fail vm.throw_range("Invalid index : ${vm.describe(if a0 is .Num(_) { a0 } else { Value.Num(r) })}") }
             let at = kf.to_u64()
+            let whole = if vm.has_all(o, len) { vm.part_of_list(o, 0, len) } else { NONE }
+            if whole != NONE { vm.fill(whole.to_u64(), at, a1); return .Obj(whole) }
             let a = vm.array_for_copy(len)?
             for i in 0..len { vm.array_push(a, if i == at { a1 } else { vm.get_index(o, i)? }) }
             .Obj(a)
@@ -836,9 +926,14 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
 }
 
 /// FlattenIntoArray; returns the next target index.
-priv fn Vm.flatten_into(mut vm: Vm, target: u32, src: u32, len: u64, start: u64, depth: f64, mapper: Value, this_arg: Value) -> u64 needs { Io } fails { Throw } {
+priv fn Vm.flatten_into(mut vm: Vm, target: u32, own: bool, src: u32, len: u64, start: u64, depth: f64, mapper: Value, this_arg: Value) -> u64 needs { Io } fails { Throw } {
     vm.stack_check()?
     let ti = start
+    if own && mapper is .Undef && depth <= 0.0 && vm.has_all(src, len) {
+        vm.lengthen(target, len)
+        if vm.copy_elems(target.to_u64(), start, src.to_u64(), 0, len) { return start + len }
+        vm.set_array_len_raw(target, start.to_u32())
+    }
     for i in 0..len {
         if !vm.has_index(src, i)? { continue }
         let e = vm.get_index(src, i)?
@@ -846,8 +941,8 @@ priv fn Vm.flatten_into(mut vm: Vm, target: u32, src: u32, len: u64, start: u64,
         if depth > 0.0 && vm.is_array_value(e)? {
             let .Obj(eo) = e else { continue }
             let el = vm.length_of(eo)?
-            ti = vm.flatten_into(target, eo, el, ti, depth - 1.0, .Undef, .Undef)?
-        } else {
+            ti = vm.flatten_into(target, own, eo, el, ti, depth - 1.0, .Undef, .Undef)?
+        } else if own { vm.array_push(target, e); ti += 1 } else {
             vm.create_data_prop_or_throw(target, vm.index_key(ti), e)?
             ti += 1
         }
@@ -896,7 +991,8 @@ pub fn Vm.array_from(mut vm: Vm, c: Value, items: Value, mapfn: Value, this_arg:
     // (nobody else has the new array before it is done)
     let own = c is .Obj(co) && co == vm.intr[I_ARRAY]
     if !mapping && own {
-        if vm.plain_values(items) is .Some(all) { return .Obj(vm.new_array(move all)) }
+        let a = vm.plain_list(items)
+        if a != NONE { return .Obj(a) }
     }
     if mapping && !vm.is_callable(mapfn) { fail vm.throw_not_function(mapfn) }
     if items.is_nullish() { fail vm.throw_type("${vm.describe_typed(items)} is not iterable (cannot read property Symbol(Symbol.iterator))") }
@@ -912,7 +1008,7 @@ pub fn Vm.array_from(mut vm: Vm, c: Value, items: Value, mapfn: Value, this_arg:
         // (a string stays what it is, whatever `mapfn` does)
         if items is .Str(_) && vm.plain_values(items) is .Some(all) {
             let n = all.len()
-            let list = vm.new_array(move all)
+            let list = vm.new_array(all)
             vm.handles.push(.Obj(list))
             for k in 0..n {
                 let c = vm.dense_get(list, k)

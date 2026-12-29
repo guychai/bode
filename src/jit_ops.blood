@@ -233,10 +233,12 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .NewArray(room) => vm.jit_new_array(mut c, room),
         .ArrayPush => c.array_push(),
         .PromisePart(k) => vm.jit_promise_part(mut c, k),
+        .ArrayRoom => vm.jit_array_room(mut c),
         .ArraySpread => vm.jit_spread(mut c),
         .GetIter => vm.jit_get_iter(mut c),
         .IterStep(_) => vm.jit_iter_step(mut c),
         .IterRegsNext(s) => vm.jit_regs_next(mut c, s),
+        .IterRegsRest(s) => vm.jit_regs_rest(mut c, s),
         .IterRegsClose(s) => vm.jit_iter_close(mut c, c.local(s), 0),
         .IterClose => vm.jit_iter_close(mut c, n - 2, 2),
         .TryStart(t) => c.try_start(t, 0),
@@ -1330,7 +1332,21 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs 
     let holder = NONE
     let place = NONE
     let from = NONE
-    if t == TY_OBJ {
+    if t == TY_OBJ && a != A_LENGTH && vm.jit_is_bare(c, i) {
+        // an array without properties of its own, which mostly has no shape yet
+        let p = vm.intr[I_ARRAY_PROTO]
+        vm.watch(p)
+        let .Some((h, idx)) = vm.locate(p, a) else { return c.step() }
+        if (idx != IC_ABSENT && idx & IC_ACCESSOR != 0) || !c.need(i, TY_OBJ) { return c.step() }
+        let d = c.object_at(i)
+        c.need_kind(i, d, l.k_array, CA_ARRAY)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp64_mi(mem(d, l.o_proto.to_i32()), p.to_i32())
+        c.a.jcc(CC_NE, out)
+        if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
+        holder = if h == NONE { p } else { h }
+        place = idx
+    } else if t == TY_OBJ {
         let o = c.object(i)
         let shape = if o == NONE { NO_SHAPE } else { vm.shape_of(o) }
         let changed = c.fact(CA_SHAPE, c.identity(i)) is .Some(f) && f.v != shape
@@ -1379,6 +1395,15 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs 
     if !keep { c.pop() }
     c.push_cell(TY_SOME, from.base, from.disp, vm.prop_value(holder.to_u64(), place.to_u64()))
     c.pc + 1
+}
+
+/// Whether slot `i` held an array with the usual prototype and nothing but elements when this was compiled, or holds an array that was made here.
+priv fn Vm.jit_is_bare(vm: Vm, c: Jc, i: u64) -> bool {
+    let p = vm.intr[I_ARRAY_PROTO]
+    if p >= 0x80000000 { return false }
+    let o = c.object(i)
+    if o == NONE { return c.fact(CA_ARRAY, c.identity(i)) is .Some(_) && c.fact(CA_SHAPE, c.identity(i)) is .None }
+    vm.is_array(o) && vm.prop_count(o.to_u64()) == 0 && vm.proto_at(o.to_u64()).obj_id() == p
 }
 
 /// Reads property `a` of object `o` itself, which is on top each time and has too many properties for a shape.
@@ -2397,6 +2422,15 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
             if c.noted(JR_COLD) < 2 && ((id >= N_STRING + 13 && id <= N_STRING + 28) || (argc > 0 && (id == N_STRING || id == N_BOOLEAN || id == N_NUMBER || id == N_GLOBAL + 2 || id == N_GLOBAL + 4 || id == N_NODE + 46))) {
                 for i in (if id > N_STRING && id <= N_STRING + 28 { base + 1 } else { base + 2 })..c.slots.len() { if c.guess(i) == TY_UNKNOWN { return c.unknown() } }
             }
+            // and what is in the array, for its other methods
+            if c.noted(JR_COLD) < 2 && id > N_ARRAY + 3 && id < N_ARRAY + 60 && id != N_ARRAY + 10 && id != N_ARRAY + 14 && id != N_ARRAY + 29 && c.guess(base + 1) == TY_OBJ && c.object(base + 1) == NONE { return c.unknown() }
+            // and the arrays that jit_lists.blood takes parts of
+            if c.noted(JR_COLD) < 2 && argc > 0 && argc < 3 && (id == N_ARRAY + 14 || id == N_ARRAY + 29) {
+                for i in base + 1..c.slots.len() {
+                    let g = c.guess(i)
+                    if g == TY_UNKNOWN || (g == TY_OBJ && c.object(i) == NONE && c.fact(CA_ARRAY, c.identity(i)) is .None) { return c.unknown() }
+                }
+            }
             let r = vm.jit_native(mut c, base, argc.to_u64(), f, id)
             if r != NONE || c.failed { return r }
             r = vm.jit_stand_in(mut c, base, argc.to_u64(), f, id)
@@ -3047,6 +3081,9 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         if r != NONE { return r }
     }
     if id == N_ARRAY + 10 && argc > 0 && argc <= 8 { return vm.jit_push(mut c, base, id, argc) }
+    if id == N_ARRAY + 14 { return vm.jit_part(mut c, base, argc, id) }
+    if id == N_ARRAY + 29 { return vm.jit_concat(mut c, base, argc, id) }
+    if id == N_ARRAY + 3 && argc == 1 { return vm.jit_from(mut c, base, id) }
     if id == N_ARRAY + 11 && argc == 0 { return vm.jit_take_last(mut c, base, id) }
     if id == N_ARRAY + 31 && argc == 0 { return vm.jit_take_first(mut c, base, id) }
     if (id == N_OBJECT + 28 || id == N_OBJECT + 29) && argc == 1 { return vm.jit_keys(mut c, base, id) }
