@@ -37,3 +37,14 @@ known.forEach((f, k) => {
   }
   assert(Object.is(f(-0.5), k === 5 ? NaN : -0.5));
 });
+// integers of more than 32 bits that the compiler knows as such
+for (const c of [7, 8, 1000003, 2147483647, 4294967291, 4294967311]) {
+  const f = new Function('n', 'm', `let s = 0; for (let i = 0; i < n; i++) s = (s + i * m) % ${c}; return s;`);
+  const g = (n, m, c) => { let s = 0; for (let i = 0; i < n; i++) s = (s + i * m) % c; return s; };
+  for (const m of [7, 1000000007, -3]) {
+    let want = 0n;
+    for (let i = 0n; i < 20000n; i++) want = (want + i * BigInt(m)) % BigInt(c);
+    assert.strictEqual(f(20000, m) + 0, Number(want));
+    assert.strictEqual(g(20000, m, c) + 0, Number(want));
+  }
+}
