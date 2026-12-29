@@ -2,7 +2,7 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5824 / 5882 passed.** 155 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5825 / 5882 passed.** 155 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
@@ -19,7 +19,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | child | 117 | 117 | 2 | 3 |
 | module-hooks | 113 | 113 | 0 | 0 |
 | test-runner | 110 | 110 | 1 | 0 |
-| repl | 103 | 104 | 2 | 3 |
+| repl | 104 | 104 | 2 | 3 |
 | vm | 104 | 104 | 0 | 0 |
 | process | 102 | 103 | 2 | 0 |
 | zlib | 99 | 99 | 0 | 1 |
