@@ -1,238 +1,311 @@
-/// The iterators that `entries()`, `keys()` and `values()` of arrays, sets and maps give, in machine code.
+/// The JIT: typed arrays made anew.
 ///
-/// Unlike what `for...of` goes through by itself (raw_iter.blood), these are objects that a program can hold: the position is in them.
+/// `new Uint8Array(n)` and its kin, `subarray`, and what lib/buffer.js makes its Buffers with (sys.newBytes, viewBytes and sliceBytes) are done without leaving
+/// machine code as long as they are of the ordinary kind: few bytes, whole numbers, a prototype that is known, and a buffer that has what is asked for. Anything
+/// else is for the functions of b_typed.blood and node_fast.blood.
 namespace bode
 
-/// Whether iterators like these are gone through as the library does it, and are closed by doing nothing, as long as `vm.epoch` stays.
-/// `src` is that of Kind.BuiltinIter: 0 for arrays, 2 for maps, 3 for sets.
-priv fn Vm.views_stay(mut vm: Vm, src: u8) -> bool needs { Units } {
-    let (slot, id): (u64, u32) = match src { 0 => (I_ARRAY_ITER_PROTO, N_ARRAY_ITER_NEXT), 2 => (I_MAP_ITER_PROTO, N_MAP_ITER_NEXT), 3 => (I_SET_ITER_PROTO, N_SET_ITER_NEXT), _ => return false }
-    let (p, root) = (vm.intr[slot], vm.intr[I_ITERATOR_PROTO])
-    if p == NONE || root == NONE || vm.proto_at(p.to_u64()).obj_id() != root { return false }
-    if !vm.stays_native(p, .Atom(A_NEXT), id) || !vm.stays_native(root, .Sym(SYM_ITERATOR), N_ARRAY + 50) { return false }
-    if vm.find_prop(p, .Sym(SYM_ITERATOR)) != NONE { return false }
-    vm.locate(p, A_RETURN) is .Some((_, at)) && at == IC_ABSENT
-}
+/// For the array that is being made: the number of its buffer, and its offset and length.
+const WORDS_VIEW: i32 = 460
+/// More bytes than this are not taken from the lists of blocks.
+const BYTES_MOST: u64 = 1024
 
-/// Leaves unless the object in slot `i`, at address `d`, is an iterator that the library made for this kind of thing.
-priv fn Jc.need_view(mut c: Jc, i: u64, d: u8, src: u8, kind: u8) {
-    let id = c.identity(i)
-    let v = 16 | (src.to_u32() << 2) | kind.to_u32()
-    if c.fact(CA_COLL, id) is .Some(f) && f.v == v { return }
-    let l = c.l
-    let out = c.side(JR_SHAPE)
-    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_iter.to_u8())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.iter_src.to_i32()), src)
-    c.a.jcc(CC_NE, out)
-    c.a.cmp8_mi(mem(d, l.iter_kind.to_i32()), kind)
-    c.a.jcc(CC_NE, out)
-    c.add_fact(Fact { kind: CA_COLL, slot: id, v, r1: NO_REG, r2: NO_REG })
-}
-
-/// Call of such a method, whose number is `id`: `this` is in slot `base` + 1. NONE, with nothing done but checks, if it is to be called.
-pub fn Vm.jit_make_view(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
-    let o = c.object(base + 1)
-    if o == NONE || c.guess(base + 1) != TY_OBJ || c.alloc == 0 || c.l.packed == 0 { return NONE }
-    let (src, kind): (u8, u8) = match id {
-        337 => (0, 0), 338 => (0, 2), N_ARRAY_VALUES => (0, 1),
-        1207 => (2, 0), 1208 => (2, 1), N_MAP_ENTRIES => (2, 2),
-        N_SET_VALUES => (3, 1), 1227 => (3, 2),
-        _ => return NONE,
+/// Makes an ArrayBuffer of rax zero bytes: eax is its number and rdx its address, and its prototype and its shape are still to be set. eax is -1 if that cannot be done.
+/// Changes only rax, rcx and rdx.
+pub fn Vm.jit_shared_bytes(mut vm: Vm, mut a: Asm) {
+    vm.jit.bytes = 0
+    let l = vm.jit.layout
+    if l.packed == 0 || vm.jit.alloc == 0 { return }
+    vm.jit.bytes = a.here()
+    let saved = [RBX, RBP, RSI, RDI]
+    let fail = a.label()
+    let sized = a.label()
+    let fresh = a.label()
+    let have = a.label()
+    let out = a.label()
+    for r in saved { a.push(r) }
+    let bytes: u64 = 64
+    while bytes <= BYTES_MOST {
+        let next = a.label()
+        a.cmp_i(RAX, bytes.to_i32())
+        a.jcc(CC_A, next)
+        a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64())
+        a.imm(RDX, (bytes + GUARD_BYTES).to_i64())
+        a.jmp(sized)
+        a.bind(next)
+        bytes = room_for(bytes + 1)
     }
-    let p = vm.intr[match src { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
-    let fits = match vm.objs[o.to_u64()].kind { .Array { .. } => src == 0, .MapData { is_set, weak, .. } => !weak && src == (if is_set { 3 } else { 2 }), _ => false }
-    if p == NONE || !fits { return NONE }
-    c.settle()
-    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) { return NONE }
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(sized)
+    // a place in the table of bytes there has to be
+    let place = a.label()
+    a.cmp64_mi(mem(R15, l.v_free_bufs + 8), 0)
+    a.jcc(CC_NE, place)
+    a.load64(RCX, mem(R15, l.v_bufs + 8))
+    a.cmp_m(RCX, mem(R15, l.v_bufs + 16))
+    a.jcc(CC_AE, fail)
+    a.bind(place)
+    a.push(RAX)
+    a.push(RDX)
+    a.call_to(vm.jit.alloc)
+    a.pop(RDX)
+    a.pop(RDI)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    // rdi: how many bytes; rbp: the memory
+    let zero = a.label()
+    let next = a.label()
+    a.fzero(0)
+    a.mov(RCX, RDI)
+    a.bind(next)
+    a.sub_i(RCX, 16)
+    a.jcc(CC_LE, zero)
+    a.store128(mem_x(RBP, RCX, 0, 0), 0)
+    a.jmp(next)
+    a.bind(zero)
+    a.store128(mem(RBP, 0), 0)
+    // its place in the table
+    a.load64(RCX, mem(R15, l.v_free_bufs + 8))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, fresh)
+    a.sub_i(RCX, 1)
+    a.store64(mem(R15, l.v_free_bufs + 8), RCX)
+    a.load64(RSI, mem(R15, l.v_free_bufs))
+    a.load32(RSI, mem_x(RSI, RCX, 2, 0))
+    a.jmp(have)
+    a.bind(fresh)
+    a.load64(RSI, mem(R15, l.v_bufs + 8))
+    a.add64_mi(mem(R15, l.v_bufs + 8), 1)
+    a.bind(have)
+    a.imul_i(RCX, RSI, std.mem.size_of<Vec<u8>>().to_i32())
+    a.add_m(RCX, mem(R15, l.v_bufs))
+    a.store64(mem(RCX, 0), RBP)
+    a.store64(mem(RCX, 8), RDI)
+    a.sub_i(RDX, GUARD_BYTES.to_i32())
+    a.store64(mem(RCX, 16), RDX)
+    a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_buffer.to_i32())
+    a.store32(mem(RBX, l.buffer_slot.to_i32()), RSI)
+    a.store8_i(mem(RBX, l.buffer_detached.to_i32()), 0)
+    a.store8_i(mem(RBX, l.buffer_resizable.to_i32()), 0)
+    a.store64(mem(RBX, l.buffer_max.to_i32()), RDI)
+    // as `buf_new` counts it
+    a.shr_i(RDI, 6)
+    a.add_to(mem(R15, l.v_allocs), RDI)
+    a.mov(RDX, RBX)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+priv fn view_word(i: i32) -> Mem { mem(R15, (WORDS_VIEW + i) * 8) }
+
+/// The word with shape, class and flags of an ordinary object.
+@overflow(wrap)
+priv fn plain_stamp(l: JitLayout, shape: u32) -> i64 {
+    (shape.to_u64() | (1u64 << ((l.o_extensible - l.o_shape) * 8)) | (CLASS_OBJECT.to_u64() << ((l.o_class - l.o_shape) * 8))).cast_signed()
+}
+
+/// The shape of typed arrays with prototype `p`, or NONE.
+priv fn Vm.view_shape(mut vm: Vm, p: u32) -> u32 {
+    if p == NONE { return NONE }
+    let s = vm.root_shape(.Obj(p), 2)
+    if s <= DICT_SHAPE { NONE } else { s }
+}
+
+/// Makes the typed array that WORDS_VIEW describes, and pushes it in place of the top `pops` values.
+priv fn Jc.push_view(mut c: Jc, p: u32, shape: u32, kind: u8, pops: u64) -> u32 {
     let l = c.l
-    let d = c.object_at(base + 1)
-    if src == 0 { c.need_kind(base + 1, d, l.k_array, CA_ARRAY) } else { c.need_coll(base + 1, d, src == 3) }
     c.allocate(0)
-    if src != 0 {
-        let d = c.object_at(base + 1)
-        c.store_at(RCX, d)
-        c.a.add32_mi(mem(RCX, l.m_iters.to_i32()), 1)
-    }
-    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_iter.to_i32())
-    c.a.store64_i(mem(RBX, l.iter_pos.to_i32()), 0)
-    c.a.store8_i(mem(RBX, l.iter_kind.to_i32()), kind)
-    c.a.store8_i(mem(RBX, l.iter_src.to_i32()), src)
-    c.a.store8_i(mem(RBX, l.iter_done.to_i32()), 0)
-    c.a.store8_i(mem(RBX, l.iter_text.to_i32()), 0)
-    c.object_number(base + 1, RAX)
-    c.a.store32(mem(RBX, l.iter_target.to_i32()), RAX)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_typed.to_i32())
+    c.a.load64(RAX, view_word(0))
+    c.a.store32(mem(RBX, l.typed_buffer.to_i32()), RAX)
+    c.a.load64(RAX, view_word(1))
+    c.a.store64(mem(RBX, l.typed_offset.to_i32()), RAX)
+    c.a.load64(RAX, view_word(2))
+    c.a.store64(mem(RBX, l.typed_len.to_i32()), RAX)
+    c.a.store8_i(mem(RBX, l.typed_kind.to_i32()), kind)
+    c.a.store8_i(mem(RBX, l.typed_tracks.to_i32()), 0)
     c.set_proto(p, 0)
-    c.stamp(NO_SHAPE, CLASS_OBJECT)
-    c.pops(2)
-    c.push_reg(TY_OBJ, RSI)
-    let made = c.name_made_here(c.top())
-    c.add_fact(Fact { kind: CA_ADDR, slot: made, v: 0, r1: RBX, r2: NO_REG })
-    c.pc + 1
-}
-
-/// GetIter for one of them, `o`, in the top slot: [iterator] -> [iterator next]. NONE, with nothing done but checks, for others.
-pub fn Vm.jit_view_iter(mut vm: Vm, mut c: Jc, o: u32) -> u32 needs { Units } {
-    let i = c.top()
-    let Kind.BuiltinIter { kind, src, .. } = vm.objs[o.to_u64()].kind else { return NONE }
-    if src == 1 || !vm.views_stay(src) || vm.prop_count(o.to_u64()) > 0 { return NONE }
-    let p = vm.intr[match src { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
-    let next = vm.intr[match src { 0 => I_ARRAY_ITER_NEXT, 2 => I_MAP_ITER_NEXT, _ => I_SET_ITER_NEXT }]
-    if next == NONE || vm.proto_at(o.to_u64()).obj_id() != p || !c.need(i, TY_OBJ) { return NONE }
-    c.need_epoch()
-    let d = c.object_at(i)
-    c.need_view(i, d, src, kind)
-    vm.jit_need_bare(mut c, d, p)
-    c.push_k(.Obj(next))
-    c.pc + 1
-}
-
-/// Leaves unless the object at address `d` has prototype `p` and no properties.
-pub fn Vm.jit_need_bare(vm: Vm, mut c: Jc, d: u8, p: u32) {
-    let _ = vm
-    let out = c.side(JR_SHAPE)
-    c.a.cmp32_mi(mem(d, c.l.o_proto.to_i32()), p.to_i32())
-    c.a.jcc(CC_NE, out)
-    c.a.cmp32_mi(mem(d, c.l.o_count.to_i32()), 0)
-    c.a.jcc(CC_NE, out)
-}
-
-/// IterClose for one of them, in slot `at`. NONE, with nothing done but checks, for others.
-pub fn Vm.jit_view_close(mut vm: Vm, mut c: Jc, at: u64, pops: u64) -> u32 needs { Units } {
-    let o = c.object(at)
-    if o == NONE || c.noted(JR_SHAPE) >= 2 || c.noted(JR_TYPE) >= 2 { return NONE }
-    let Kind.BuiltinIter { kind, src, .. } = vm.objs[o.to_u64()].kind else { return NONE }
-    if src == 1 || !vm.views_stay(src) || vm.prop_count(o.to_u64()) > 0 { return NONE }
-    let p = vm.intr[match src { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
-    if vm.proto_at(o.to_u64()).obj_id() != p || !c.need(at, TY_OBJ) { return NONE }
-    c.need_epoch()
-    let d = c.object_at(at)
-    c.need_view(at, d, src, kind)
-    vm.jit_need_bare(mut c, d, p)
+    c.stamp(shape, CLASS_OBJECT)
     c.pops(pops)
-    c.pc + 1
-}
-
-/// The next value of the iterator in slot `at`, whose `next` is in the slot after. At the end the path goes on at instruction `to`, if that is not
-/// NONE. NONE, with nothing done but checks, for other iterators.
-pub fn Vm.jit_view_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
-    let l = c.l
-    let o = c.object(at)
-    if o == NONE || c.guess(at) != TY_OBJ || c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 4 { return NONE }
-    let Kind.BuiltinIter { target: t, pos, kind, src, done, .. } = vm.objs[o.to_u64()].kind else { return NONE }
-    if t == NONE || src == 1 { return NONE }
-    let ap = vm.intr[I_ARRAY_PROTO]
-    let next = vm.intr[match src { 0 => I_ARRAY_ITER_NEXT, 2 => I_MAP_ITER_NEXT, 3 => I_SET_ITER_NEXT, _ => return NONE }]
-    if done || next == NONE || c.object(at + 1) != next || ap == NONE || c.alloc == 0 || l.packed == 0 { return NONE }
-    if src == 0 && !vm.is_array(t) { return NONE }
-    // the method is the library's: a constant, or the same object as now
-    if !c.need(at, TY_OBJ) || !c.need(at + 1, TY_OBJ) { return NONE }
-    if c.slots[at + 1].at != AT_CONST {
-        let r = c.reg(at + 1)
-        let out = c.side(JR_SHAPE)
-        c.a.cmp32_i(r, next.to_i32())
-        c.a.jcc(CC_NE, out)
-    }
-    c.settle()
-    // what comes now
-    let k = pos
-    let n = if src == 0 { vm.array_len(t).to_u64() } else { vm.coll_len(t) }
-    if src != 0 { while k < n && vm.coll_key(t, k) is .Empty { k += 1 } }
-    let sample = if k >= n { Value.Empty } else if src == 0 { vm.dense_get(t, k) } else if src == 2 && kind != 0 { vm.coll_val(t, k) } else { vm.coll_key(t, k) }
-    if k < n && sample is .Empty && kind != 0 { return NONE }
-    let d = c.object_at(at)
-    c.need_view(at, d, src, kind)
-    let q = c.take()
-    let s = c.take()
-    let p = c.take()
-    let out = c.side(JR_HOLE)
-    c.a.cmp8_mi(mem(d, l.iter_done.to_i32()), 0)
-    c.a.jcc(CC_NE, out)
-    c.a.load32(s, mem(d, l.iter_target.to_i32()))
-    c.a.times(s, s, l.obj_size.to_i32())
-    c.a.add(s, R13)
-    if src != 0 {
-        c.a.load32(s, mem(s, l.map_slot.to_i32()))
-        c.a.imul_i(s, s, l.store_size.to_i32())
-        c.a.add_m(s, mem(R15, l.v_maps))
-    } else {
-        c.a.cmp8_mi(mem(s, l.o_kind.to_i32()), l.k_array.to_u8())
-        c.a.jcc(CC_NE, out)
-    }
-    c.a.load64(q, mem(d, l.iter_pos.to_i32()))
-    let there = c.a.label()
-    let look = c.a.label()
-    c.a.bind(look)
-    if src == 0 { c.a.load32(RAX, mem(s, l.array_len.to_i32())); c.a.cmp(q, RAX) } else { c.a.cmp_m(q, mem(s, l.m_keys.to_i32() + 8)) }
-    if to == NONE && k < n { c.a.jcc(CC_AE, out) } else {
-        // the end: such an iterator stays there, and lets a set or map go
-        c.a.jcc(CC_B, if k >= n { out } else { there })
-        c.a.store8_i(mem(d, l.iter_done.to_i32()), 1)
-        if src != 0 {
-            c.a.add32_mi(mem(s, l.m_iters.to_i32()), -1)
-            c.a.store32_i(mem(d, l.iter_target.to_i32()), -1)
-        }
-        if k >= n { return c.iterated(at, to) }
-        let end = c.a.label()
-        c.way(end, to, 2)
-        c.a.jmp(end)
-        c.a.bind(there)
-    }
-    if src != 0 {
-        let found = c.a.label()
-        c.a.load64(p, mem(s, l.m_keys.to_i32()))
-        c.a.lea(RAX, mem_x(q, q, 0, 0))
-        c.a.cmp8_mi(mem_x(p, RAX, 3, 0), l.empty.to_u8())
-        c.a.jcc(CC_NE, found)
-        c.a.add_i(q, 1)
-        c.a.jmp(look)
-        c.a.bind(found)
-        if src == 2 && kind == 1 { c.a.load64(p, mem(s, l.m_vals.to_i32())) }
-    } else if kind != 0 {
-        c.a.cmp_m(q, mem(s, l.o_elems.to_i32() + 8))
-        c.a.jcc(CC_AE, out)
-        c.a.load64(p, mem(s, l.o_elems.to_i32()))
-    }
-    if src == 0 && kind == 0 {
-        c.a.add64_mi(mem(d, l.iter_pos.to_i32()), 1)
-        c.push_int(q, 32)
-        return c.pc + 1
-    }
-    if kind != 2 {
-        let r = if src == 0 { vm.jit_take_elem(mut c, p, q, 0, sample, 0) } else { vm.jit_take_entry(mut c, p, q, sample) }
-        c.a.add_i(q, 1)
-        c.a.store64(mem(d, l.iter_pos.to_i32()), q)
-        return r
-    }
-    if src == 0 {
-        c.cell_is(mem_x(p, q, 3, 0), TY_EMPTY)
-        c.a.jcc(CC_E, out)
-    } else { c.a.store64(mem(d, l.iter_pos.to_i32()), q) }
-    // a pair; if there is no memory for it, the interpreter goes on from this entry
-    let room = c.make_array(ap, 2, 2)
-    d = c.object_at(at)
-    c.a.load32(RCX, mem(d, l.iter_target.to_i32()))
-    c.a.times(RCX, RCX, l.obj_size.to_i32())
-    c.a.add(RCX, R13)
-    c.a.load64(RAX, mem(d, l.iter_pos.to_i32()))
-    c.a.add64_mi(mem(d, l.iter_pos.to_i32()), 1)
-    if src == 0 {
-        c.a.from_int(0, RAX)
-        c.a.fstore(mem(RBP, 0), 0)
-        c.a.load64(RDX, mem(RCX, l.o_elems.to_i32()))
-        c.a.fload(0, mem_x(RDX, RAX, 3, 0))
-        c.a.fstore(mem(RBP, 8), 0)
-    } else {
-        c.a.load32(RCX, mem(RCX, l.map_slot.to_i32()))
-        c.a.imul_i(RCX, RCX, l.store_size.to_i32())
-        c.a.add_m(RCX, mem(R15, l.v_maps))
-        c.pack_pair(src == 2)
-    }
-    let like: Vec<Value> = [if src == 0 { Value.Num(k.to_f64()) } else { vm.coll_key(t, k) }, sample]
     c.push_reg(TY_OBJ, RSI)
     let id = c.name_made_here(c.top())
     c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
-    c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
-    c.know_list(id, move like, room)
+    c.add_fact(Fact { kind: CA_SHAPE, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
     c.pc + 1
+}
+
+/// A typed array of its own with as many zeros as integer slot `n` says, for the top `pops` values.
+priv fn Vm.jit_zeros(mut vm: Vm, mut c: Jc, n: u64, p: u32, kind: u8, pops: u64) -> u32 {
+    let bp = vm.intr[I_ARRAY_BUFFER_PROTO]
+    let shape = vm.view_shape(p)
+    let own = vm.root_shape(.Obj(bp), 0)
+    if shape == NONE || own <= DICT_SHAPE { return c.step() }
+    let size = ta_elem_size(kind)
+    let l = c.l
+    let r = c.reg(n)
+    let slow = c.other_way()
+    c.a.cmp_i(r, (BYTES_MOST / size).to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.store64(view_word(2), r)
+    c.a.store64_i(view_word(1), 0)
+    c.a.mov(RAX, r)
+    if size > 1 { c.a.shl_i(RAX, match size { 2 => 1, 4 => 2, _ => 3 }) }
+    c.a.call_to(c.bytes)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.store64(view_word(0), RAX)
+    c.a.imm(RAX, bp.to_i64())
+    c.a.store64(mem(RDX, l.o_proto.to_i32()), RAX)
+    c.a.imm(RAX, plain_stamp(l, own))
+    c.a.store64(mem(RDX, l.o_shape.to_i32()), RAX)
+    // (if there is no room for this one, nobody knows of the other)
+    c.push_view(p, shape, kind, pops)
+}
+
+/// `new Uint8Array(n)` and its kin, where `f` is the constructor.
+pub fn Vm.jit_new_typed(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, kind: u8) -> u32 {
+    let n = base + 2
+    if c.bytes == 0 || argc != 1 || c.extra > 0 || f != vm.intr[I_TA_CTORS + kind.to_u64()] || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return c.step() }
+    if c.guess(n) == TY_UNKNOWN { return c.unknown() }
+    if !is_num(c.guess(n)) || !c.need(base, TY_OBJ) || !c.need_int(n) { return c.step() }
+    vm.jit_need_same(mut c, base, f)
+    vm.jit_zeros(mut c, n, vm.intr[I_TA_PROTOS + kind.to_u64()], kind, 3)
+}
+
+/// sys.newBytes(proto, size). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_new_bytes(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, n) = (base + 2, base + 3)
+    let p = c.object(x)
+    if c.bytes == 0 || p == NONE || !is_num(c.guess(n)) || c.noted(JR_RANGE) >= 2 { return NONE }
+    if vm.view_shape(p) == NONE || vm.root_shape(.Obj(vm.intr[I_ARRAY_BUFFER_PROTO]), 0) <= DICT_SHAPE { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need_int(n) { return NONE }
+    vm.jit_need_same(mut c, x, p)
+    vm.jit_zeros(mut c, n, p, TA_UINT8, 4)
+}
+
+/// sys.viewBytes(proto, buffer, at, size). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_view_bytes(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, b, at, n) = (base + 2, base + 3, base + 4, base + 5)
+    let p = c.object(x)
+    if c.bytes == 0 || p == NONE || c.guess(b) != TY_OBJ || !is_num(c.guess(at)) || !is_num(c.guess(n)) || c.noted(JR_RANGE) >= 2 { return NONE }
+    let shape = vm.view_shape(p)
+    if shape == NONE { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(b, TY_OBJ) || !c.need_int(at) || !c.need_int(n) { return NONE }
+    vm.jit_need_same(mut c, x, p)
+    let l = c.l
+    let d = c.object_at(b)
+    let o = c.reg(b)
+    let i = c.reg(at)
+    let m = c.reg(n)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.mov(RAX, i)
+    c.a.or64(RAX, m)
+    c.a.jcc(CC_S, slow)
+    c.a.lea(RAX, mem_x(i, m, 0, 0))
+    c.a.cmp_m(RAX, mem(d, l.buffer_max.to_i32()))
+    c.a.jcc(CC_A, slow)
+    c.a.load32(RCX, mem(d, l.buffer_slot.to_i32()))
+    c.a.imul_i(RCX, RCX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RCX, mem(R15, l.v_bufs))
+    c.a.cmp_m(RAX, mem(RCX, 8))
+    c.a.jcc(CC_A, slow)
+    c.a.mov32(RAX, o)
+    c.a.store64(view_word(0), RAX)
+    c.a.store64(view_word(1), i)
+    c.a.store64(view_word(2), m)
+    c.push_view(p, shape, TA_UINT8, 6)
+}
+
+/// Whether slot `i` can be the end of a part: an integer or undefined.
+priv fn Jc.is_end(c: Jc, i: u64) -> bool { let t = c.guess(i); is_num(t) || t == TY_UNDEF }
+
+/// `subarray` of typed arrays whose class has not been touched, and sys.sliceBytes(proto, view, start, end). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_part_view(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let sys = id == N_NODE + 224
+    let v = if sys { base + 3 } else { base + 1 }
+    let o = c.object(v)
+    if c.bytes == 0 || o == NONE || c.guess(v) != TY_OBJ || c.noted(JR_RANGE) >= 2 { return NONE }
+    let t = vm.ta_view(o)
+    if t.oob || t.tracks || (sys && (t.kind != TA_UINT8 || argc != 4)) || argc > 4 { return NONE }
+    let all = base + 2 + argc
+    for i in v + 1..all { if (sys || i < base + 4) && !c.is_end(i) { return NONE } }
+    let p = if sys { c.object(base + 2) } else { vm.intr[I_TA_PROTOS + t.kind.to_u64()] }
+    if p == NONE || !(vm.proto_at(o.to_u64()) is .Obj(q) && q == p) { return NONE }
+    let shape = vm.view_shape(p)
+    if shape == NONE || vm.shape_of(o) != shape { return NONE }
+    if !sys && !vm.jit_keeps_species(t.kind, p) { return NONE }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) { return NONE }
+    let has = [false, false]
+    for k in 0..2u64 {
+        let i = v + 1 + k
+        if i >= all { continue }
+        if c.guess(i) == TY_UNDEF { if !c.need(i, TY_UNDEF) { return NONE } } else { if !c.need_int(i) { return NONE }; has[k] = true }
+    }
+    if sys { if !c.need(base + 2, TY_OBJ) { return NONE }; vm.jit_need_same(mut c, base + 2, p) } else { c.need_epoch() }
+    let l = c.l
+    let d = c.object_at(v)
+    let x = if has[0] { c.reg(v + 1) } else { NO_REG }
+    let y = if has[1] { c.reg(v + 2) } else { NO_REG }
+    let r = c.take()
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_typed.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp32_mi(mem(d, l.o_shape.to_i32()), shape.cast_signed())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), t.kind)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    // it still has all of its bytes
+    let shift: u8 = match ta_elem_size(t.kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+    c.a.load32(RCX, mem(d, l.typed_buffer.to_i32()))
+    c.a.store64(view_word(0), RCX)
+    c.a.times(RCX, RCX, l.obj_size.to_i32())
+    c.a.add(RCX, R13)
+    c.a.cmp8_mi(mem(RCX, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(RCX, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RCX, mem(RCX, l.buffer_slot.to_i32()))
+    c.a.imul_i(RCX, RCX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RCX, mem(R15, l.v_bufs))
+    c.a.load64(RAX, mem(d, l.typed_len.to_i32()))
+    c.a.load64(RDX, mem(d, l.typed_offset.to_i32()))
+    c.a.lea(RDX, mem_x(RDX, RAX, shift, 0))
+    c.a.cmp_m(RDX, mem(RCX, 8))
+    c.a.jcc(CC_A, slow)
+    // rdx: the first element, rcx: how many
+    if has[0] { relative(mut c.a, RDX, x, r) } else { c.a.imm(RDX, 0) }
+    if has[1] { relative(mut c.a, RCX, y, r) } else { c.a.mov(RCX, RAX) }
+    c.a.imm(r, 0)
+    c.a.sub(RCX, RDX)
+    c.a.cmov(CC_B, RCX, r)
+    c.a.store64(view_word(2), RCX)
+    if shift > 0 { c.a.shl_i(RDX, shift) }
+    c.a.add_m(RDX, mem(d, l.typed_offset.to_i32()))
+    c.a.store64(view_word(1), RDX)
+    c.push_view(p, shape, t.kind, argc + 2)
+}
+
+/// Whether what `subarray` makes of a typed array with prototype `p` is one of the same class, as long as `vm.epoch` stays.
+priv fn Vm.jit_keeps_species(mut vm: Vm, kind: u8, p: u32) -> bool {
+    let f = vm.intr[I_TA_CTORS + kind.to_u64()]
+    let above = vm.intr[I_TYPED]
+    if f == NONE || above == NONE { return false }
+    vm.watch(p)
+    vm.watch(f)
+    vm.watch(above)
+    let at = vm.find_prop(p, .Atom(A_CONSTRUCTOR))
+    if at == NONE || !(vm.prop_value(p.to_u64(), at.to_u64()) is .Obj(g) && g == f) { return false }
+    let sp = vm.find_prop(above, .Sym(SYM_SPECIES))
+    if sp == NONE || vm.find_prop(f, .Sym(SYM_SPECIES)) != NONE || !(vm.proto_at(f.to_u64()) is .Obj(g) && g == above) { return false }
+    if vm.builtin_id(vm.prop_getter(above.to_u64(), sp.to_u64())) != N_TYPED + 15 { return false }
+    vm.jit_pin(p, at) && vm.jit_pin(above, sp)
 }
