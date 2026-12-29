@@ -156,6 +156,21 @@ CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` w
 | a table of 120,000 rows from CSV, changed and written | 214 MB | 166 MB | 162 MB |
 | answers kept by the paths of parsed JSON | 170 MB | 108 MB | 115 MB |
 
+## The test suite of immutable
+
+Its tests run in contexts of `node:vm`, one for each file, and a third of them in child processes that build the library with rollup and TypeScript. Machine code for programs in contexts made the
+difference here. Elapsed seconds for the whole suite in one process of jest (`-i`), all three programs in turns on one machine, twice where there are two figures. Measured on GitHub on 2026-12-29
+(run 52625244119); *before* is build 22fc4ac8, *now* ae6900f4.
+
+| Machine | Node | before | now |
+|---|---|---|---|
+| EPYC 9V45 | 35 | 158 | 82 to 88 |
+| EPYC 9V74 | 44 | 204 to 207 | 107 |
+| another EPYC 9V74 | 45 | 199 to 209 | 106 to 109 |
+| EPYC 7763 | 56 | 261 to 267 | 133 |
+
+On the first of them 46 of the 53 seconds that are left are in the five files that start rollup, where TypeScript checks the types of 1253 files.
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
