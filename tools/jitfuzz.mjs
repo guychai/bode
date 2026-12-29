@@ -11,7 +11,7 @@
 // One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
 // each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
-// With --jit WORDS these are added to BODE_JIT each time, for example `keyless` or `twinless,small` (src/jit_run.blood).
+// With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).

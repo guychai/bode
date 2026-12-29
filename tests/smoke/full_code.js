@@ -5,9 +5,9 @@ const assert = require('node:assert');
 const { Worker, isMainThread } = require('node:worker_threads');
 if (process.argv[2] !== 'child' && isMainThread) {
   const { spawnSync } = require('node:child_process');
-  const modes = [['small,heat:20', ''], ['small,heat:20,keyless', ''], ['small,heat:20,twinless', ''], ['small,always', ''], ['small,always,keyless', ''], ['small,always,twinless', ''], ['small,heat:20', 'always,3000'], ['small,heat:20,keyless', 'always,3000'], ['small,heat:20,twinless', 'always,3000']];
+  const modes = [['small,heat:20', ''], ['small,heat:20,twinless', ''], ['small,always', ''], ['small,always,twinless', ''], ['small,heat:20', 'always,3000'], ['small,heat:20,twinless', 'always,3000']];
   // (when all of these run with a mode for collections, that is the one)
-  for (const [BODE_JIT, BODE_GC] of process.env.BODE_GC ? modes.slice(0, 3) : modes) {
+  for (const [BODE_JIT, BODE_GC] of process.env.BODE_GC ? modes.slice(0, 2) : modes) {
     const env = { ...process.env, BODE_JIT };
     if (BODE_GC) env.BODE_GC = BODE_GC;
     const r = spawnSync(process.execPath, [__filename, 'child'], { env, encoding: 'utf8' });

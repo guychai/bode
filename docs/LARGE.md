@@ -22,7 +22,7 @@ takes half as long again from one minute to the next.
 
 ## What was done
 
-- **Exits, branches and fallbacks of machine code are made when they are first taken** (see "The JIT" in `ARCHITECTURE.md`). It needs memory keys of the processor.
+- **Exits, branches and fallbacks of machine code are made when they are first taken** (see "The JIT" in `ARCHITECTURE.md`). It needs memory for code that is mapped twice (at first: memory keys of the processor).
 - **Machine code stays when the collector frees a function or scope that it knows.** Each collection used to throw all of it away.
 - **Functions that the interpreter called return to it** without a step.
 - **The parser** reads names, strings, comments and spaces in one go, and a token it looked ahead at only once.

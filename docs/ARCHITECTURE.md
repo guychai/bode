@@ -1517,8 +1517,8 @@ instruction: it writes the values it has in registers to their places (their *ho
 to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
 `late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
-return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
-(see "Memory"); without them everything is made at once, as before.
+return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs its second
+address (see "Memory"); without one everything is made at once, as before.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
@@ -1730,13 +1730,11 @@ survive `jit_outdate`; the interpreter goes on then.
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 
-**Memory** for code is one reserved region of 64 MB. Where processor and system have memory keys, the region has one (`jit_take_key`): its pages are mapped as writable and
-executable, but the key forbids every thread to write there, except between two instructions of `writer`.
+**Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
-Many machines in the cloud have no keys. There the region is a file in memory that is mapped twice (`jit_take_twin`):
-
-- No address is ever writable and executable. The region can be read and run, and `vm.jit.twin` can be read and written; neither changes. The system chooses where the second one lies, so
-  that the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there, but native addons can read all memory of the process.
+- No address is ever writable and executable. The region can be read and run, and `vm.jit.twin` can be read and written; neither changes. The system would put the two side by side, so the
+  second gets an address by chance (26 bits of it), and the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there,
+  but native addons can read all memory of the process.
 - The file is made with `MFD_CLOEXEC` and, where the system knows it (Linux 6.3), `MFD_EXEC`. Once the writable mapping is there it gets the seals `SHRINK`, `GROW`, `FUTURE_WRITE` and `SEAL`:
   no other writable mapping of it can be made, and that of the region cannot become one. Then it is closed. A child that starts a program inherits neither the file nor the mappings.
   Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
@@ -1744,9 +1742,21 @@ Many machines in the cloud have no keys. There the region is a file in memory th
 - Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
 - `--jitless` and `BODE_JIT=off` make none of this.
 
-Where the system refuses that too (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
+Where the system refuses that (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
 system calls for each piece of code, and no code is changed later: ways that are rarely taken are all made at once, which takes three times the memory, and nothing waits for values
-(`look_later`), so large programs are slower. `BODE_JIT=keyless` and `twinless` choose the second and the third way on any machine.
+(`look_later`), so large programs are slower. `BODE_JIT=twinless` chooses this way on any machine.
+
+*What this does not protect from.* Until December 2026 bode used the memory keys of processors that have them (`pkey_mprotect`), and most machines in the cloud do not. For somebody who has found
+a mistake in bode that lets a program write to any address, the difference is this:
+
+| | Two mappings | Memory keys |
+|---|---|---|
+| Writes only, without reading memory first | has to guess the address: code is not found | writing to code is refused at any address |
+| Writes and reads anywhere | finds the address in `vm.jit` and can write code of their own | has to misuse `writer`, or what is there of code, by false return addresses; or to change code before it is written |
+| Without any such mistake | nothing | nothing |
+
+So with keys the last step of such an attack is harder, and not impossible: neither way protects return addresses, function pointers or what the compiler has in hand. We gave that up for one way that is
+the same on all machines, and so is tested everywhere. Whoever runs code they do not trust needs a sandbox around the process, as with Node, and may use `--jitless` too.
 
 When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
 fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
