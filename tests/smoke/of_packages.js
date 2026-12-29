@@ -244,5 +244,75 @@ const checks = {
     URL.revokeObjectURL(`${url}#a`);
     assert.strictEqual(resolveObjectURL(url), undefined);
   },
+  /** execa: messages between processes say what cannot be sent. */
+  'what cannot be cloned'() {
+    const v8 = require('v8'), text = new Intl.Segmenter().segment('ab');
+    class Mine extends WeakMap {}
+    const all = [
+      [new Intl.Collator(), '#<Collator>'], [new Intl.DateTimeFormat(), '#<DateTimeFormat>'], [new Intl.Locale('en'), '[object Intl.Locale]'], [text, '#<Object>'],
+      [text[Symbol.iterator](), '[object Segmenter String Iterator]'], [Object.setPrototypeOf(new Intl.NumberFormat(), null), '[object Object]'],
+      [new DisposableStack(), '#<DisposableStack>'], [Iterator.from({ next() {} }), '[object Object]'], [[1].values().map((x) => x), '[object Iterator Helper]'],
+      [[1].values(), '[object Array Iterator]'], [(function* () {})(), '[object Generator]'], [(async function* () {})(), '[object AsyncGenerator]'],
+      [new Mine(), '#<Mine>'], [Object.setPrototypeOf(new WeakMap(), null), '[object WeakMap]'], [Object.assign(new WeakMap(), { toString() { return 'x'; } }), '[object WeakMap]'],
+      [new Proxy(new Mine(), {}), '#<Mine>'], [new Proxy(function a() { return 1; }, {}), 'function a() { return 1; }'], [new Proxy([], {}), '[object Array]'],
+    ];
+    for (const [value, name] of all) {
+      for (const [copy, kind] of [[structuredClone, 'DataCloneError'], [v8.serialize, 'Error']]) {
+        for (const v of [value, { a: [value] }]) assert.throws(() => copy(v), { name: kind, message: `${name} could not be cloned.` });
+      }
+    }
+    assert.deepStrictEqual(structuredClone(Object.create(DisposableStack.prototype)), {});
+  },
+  /** execa: what spawnSync() takes and gives. */
+  'the limits of spawnSync'() {
+    const { spawnSync, spawn } = require('child_process'), { Readable } = require('stream');
+    const run = (code, options) => { const r = spawnSync('sh', ['-c', code], options); return [r.error?.code, ...r.output.map((o) => o && o.length)]; };
+    const both = 'printf abcdef; printf abcdef >&2';
+    assert.deepStrictEqual(run(both, { maxBuffer: 11 }), ['ENOBUFS', null, 6, 6]);
+    assert.deepStrictEqual(run(both, { maxBuffer: 12 }), [undefined, null, 6, 6]);
+    assert.deepStrictEqual(run(both, { maxBuffer: 0 }), [undefined, null, 6, 6]);
+    assert.throws(() => spawnSync('true', { stdio: ['pipe', new Readable()] }), { code: 'ERR_INVALID_ARG_VALUE', message: /^The argument 'stdio' is invalid\. Received Readable \{\n {2}_events: \{/ });
+    assert.throws(() => spawn('true', { stdio: ['pipe', 'text'] }), { code: 'ERR_INVALID_SYNC_FORK_INPUT' });
+    assert.deepStrictEqual(run('true', { stdio: ['pipe', 'text', 'pipe'] }), [undefined, null, 0]);
+  },
+  /** execa: the streams of a child that could not start are there, and the other side of them is closed. */
+  async 'a child that does not start'() {
+    await new Promise((done) => setTimeout(done, 1));
+    const start = () => require('child_process').spawn('true', { cwd: '/there/is/no/such/folder' }), child = start(), told = [], names = ['stdin', 'stdout', 'stderr'];
+    for (const n of names) for (const e of ['end', 'finish', 'close']) child[n].on(e, () => told.push(`${n} ${e}`));
+    child.stdout.resume(); child.stderr.resume();
+    child.on('error', (e) => told.push(e.code));
+    await Promise.all(names.map((n) => new Promise((done) => child[n].on('close', done))));
+    assert.deepStrictEqual(told, ['ENOENT', 'stdout end', 'stdout finish', 'stderr end', 'stderr finish', 'stderr close', 'stdout close', 'stdin close']);
+    const other = start().on('error', () => {});
+    assert.strictEqual(await new Promise((done) => other.stdin.on('error', () => {}).write('abc', (e) => done(e.code))), 'EPIPE');
+  },
+  /** execa: the channel to a child closes with it, even if a child of that one goes on. */
+  async 'the channel of a child is not for its children'() {
+    const { spawn } = require('child_process'), { once } = require('events');
+    const child = spawn(process.execPath, ['-e', "const c = require('child_process').spawn('sleep', ['60'], { stdio: 'ignore' }); process.send(c.pid);"], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const [pid] = await once(child, 'message');
+    child.kill('SIGKILL');
+    const gone = await Promise.race([once(child, 'close').then(() => true), new Promise((done) => setTimeout(done, 20000, false).unref())]);
+    process.kill(pid, 'SIGKILL');
+    assert.strictEqual(gone, true);
+  },
+  /** What one turn of the loop closes is told in the opposite order, as in Node. */
+  async 'the order in which sockets close'() {
+    const net = require('net'), { once } = require('events'), server = net.createServer((c) => c.resume().on('error', () => {})), told = [], all = [];
+    await once(server.listen(0), 'listening');
+    for (let i = 0; i < 4; i++) { const c = net.connect(server.address().port); await once(c, 'connect'); c.on('close', () => told.push(i)); all.push(c); }
+    for (const c of all) c.destroy();
+    await once(all[0], 'close');
+    assert.deepStrictEqual(told, [3, 2, 1, 0]);
+    server.close();
+  },
+  /** lodash's isNative and core-js look for it. */
+  'the text of functions that are built in'() {
+    const { get } = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, 'format');
+    for (const [f, name] of [[Intl.Collator, 'Collator'], [Intl.Locale.prototype.toString, 'toString'], [get, 'get format'], [new Intl.NumberFormat().format, ''], [''.localeCompare, 'localeCompare'],
+      [WebAssembly.compile, 'compile'], [WebAssembly.Memory, 'Memory'], [DisposableStack, 'DisposableStack'], [DisposableStack.prototype.use, 'use']]) assert.strictEqual(`${f}`, `function ${name}() { [native code] }`);
+    assert.strictEqual(require('util').inspect(Intl.Collator), '[Function: Collator]');
+  },
 };
 (async () => { for (const [name, check] of Object.entries(checks)) { try { await check(); } catch (e) { process.exitCode = 1; console.log(`${name}: ${e.stack}`); } } })();
