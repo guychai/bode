@@ -728,7 +728,8 @@ there are templates of engines, below. Processes stay the default until threads 
   it (`FILE_COMES`). ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
 
   `blood build --tsan` makes a binary with ThreadSanitizer, which works, with `BODE_JIT=off` for the most part of it. `tools/threadstress.mjs` finds nothing with it but the bytes of descriptors and the pins, whose order it cannot see
-  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`).
+  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`). It also tells of programs that
+  use a buffer while a file is read into it, as `tests/smoke/lent_reads.js` does: they may, as in Node, and the bytes are held until then.
 - **Out of memory.** A worker that reaches its limit ends by unwinding, whatever it filled its memory with, and `Worker` tells `ERR_WORKER_OUT_OF_MEMORY`. In Node that depends on what was being made: one array that
   grows, for example, ends the whole program there.
 - **Not contained,** in Node neither: what ends the process in one engine ends all, that is a crash, a failed check of Blood's, and memory that the system does not give. (`exit(70)` belongs to modes for tests.)
