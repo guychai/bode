@@ -444,6 +444,7 @@ pub fn Vm.close_gaps(mut vm: Vm, o: u32) {
     if !f.own || f.table == NONE || vm.shapes.tables[f.table.to_u64()].gaps == 0 { return }
     // places in it may be known
     vm.renumber(o)
+    vm.was_changed(o)
     let at = place(vm.objs[oi].shape)
     let t = f.table.to_u64()
     let n = vm.prop_count(oi)
@@ -563,7 +564,6 @@ pub fn Vm.undo_shape(mut vm: Vm, o: u32) -> bool {
     if f.own { return false }
     vm.drop_last_value(oi)
     vm.objs[oi].shape = f.from
-    vm.was_changed(o)
     true
 }
 
@@ -583,7 +583,43 @@ pub fn Vm.shape_without(mut vm: Vm, o: u32, i: u64) -> bool {
 
 /// To be called when properties, flags or the prototype of `o` changed: caches may have come by it on their way.
 @inline
-pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched { vm.epoch = vm.epoch.wrapping_add(1); vm.jit.changes += 1; if vm.jit.log { vm.jit.changed.push(o) } } }
+pub fn Vm.was_changed(mut vm: Vm, o: u32) { if vm.objs[o.to_u64()].watched { vm.outdate(o) } }
+
+priv fn Vm.outdate(mut vm: Vm, o: u32) {
+    vm.epoch = vm.epoch.wrapping_add(1)
+    vm.jit.changes += 1
+    if vm.jit.log { vm.jit.changed.push(o) }
+}
+
+/// The same when `o` only got property `key`, with these flags, behind the others.
+@inline
+pub fn Vm.was_given(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
+    if !vm.objs[o.to_u64()].watched { return }
+    // (what is below can be given a property all the same if this is an ordinary one)
+    let matters = if flags & F_STORE == F_WRITABLE { ASKED_READ } else { ASKED_READ | ASKED_ADD }
+    if vm.objs[o.to_u64()].whole || vm.asked_for(key) & matters != 0 { vm.outdate(o) }
+}
+
+/// The same when `o` only lost property `key`, which had these flags, and all others are where they were.
+@inline
+pub fn Vm.was_robbed(mut vm: Vm, o: u32, key: PropKey, flags: u8) {
+    if !vm.objs[o.to_u64()].watched { return }
+    let asked = vm.asked_for(key)
+    if vm.objs[o.to_u64()].whole || asked & ASKED_READ != 0 || (asked != 0 && !(flags & F_STORE == F_WRITABLE && vm.open_above(o, key))) { vm.outdate(o) }
+}
+
+/// Whether what is above `o` also lets objects below be given property `key`: that comes to light when `o` loses it.
+priv fn Vm.open_above(mut vm: Vm, o: u32, key: PropKey) -> bool {
+    let cur = o
+    loop {
+        let .Obj(next) = vm.proto_at(cur.to_u64()) else { return true }
+        if !(vm.objs[next.to_u64()].kind is .Ordinary) { return false }
+        vm.watch_for(next, key, true)
+        let i = vm.find_prop(next, key)
+        if i != NONE { return vm.prop_flags(next.to_u64(), i.to_u64()) & F_STORE == F_WRITABLE }
+        cur = next
+    }
+}
 
 pub fn Vm.change_proto(mut vm: Vm, o: u32, p: Value) {
     let oi = o.to_u64()
@@ -607,7 +643,17 @@ pub fn Vm.change_proto(mut vm: Vm, o: u32, p: Value) {
 pub fn Vm.locate(mut vm: Vm, o: u32, a: u32) -> Option<(u32, u32)> needs { Units } { vm.locate_key(o, .Atom(a)) }
 
 /// The same for a name or a symbol.
-pub fn Vm.locate_key(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> needs { Units } {
+pub fn Vm.locate_key(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> needs { Units } { vm.locate_for(o, key, false) }
+
+/// The same for who only wants to know whether `o` can be given a property `key`.
+pub fn Vm.locate_to_add(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> needs { Units } {
+    let found = vm.locate_for(o, key, true)
+    // any change of what stands in the way counts
+    if found is .Some((_, at)) && at != IC_ABSENT && at & IC_ACCESSOR != 0 { vm.note_asked(key, ASKED_READ) }
+    found
+}
+
+priv fn Vm.locate_for(mut vm: Vm, o: u32, key: PropKey, adds: bool) -> Option<(u32, u32)> needs { Units } {
     let cur = o
     loop {
         if !(match key { .Atom(a) => vm.plain_key(cur, a), .Sym(_) => kind_class(vm.objs[cur.to_u64()].kind) != NONE, _ => false }) { return .None }
@@ -618,7 +664,7 @@ pub fn Vm.locate_key(mut vm: Vm, o: u32, key: PropKey) -> Option<(u32, u32)> nee
             return .Some((if cur == o { NONE } else { cur }, at))
         }
         let .Obj(next) = vm.proto_at(cur.to_u64()) else { return .Some((NONE, IC_ABSENT)) }
-        vm.watch(next)
+        vm.watch_for(next, key, adds)
         cur = next
     }
 }
@@ -651,7 +697,7 @@ pub fn Vm.cache_get(mut vm: Vm, ic: u64, v: Value, a: u32) needs { Units } {
         shape = s
         from = vm.intr[slot]
         if from == NONE { return }
-        vm.watch(from)
+        vm.watch_for(from, .Atom(a), false)
     }
     if shape == DICT_SHAPE || vm.key_of_atom(a) is .Idx(_) { return }
     let .Some((holder, idx)) = vm.locate(from, a) else { return }
@@ -679,7 +725,7 @@ pub fn Vm.set_cached(mut vm: Vm, ic: u64, target: Value, a: u32, v: Value, stric
         return NONE
     }
     // an added property: nothing on the prototypes may intercept it
-    let found = vm.locate(o, a)
+    let found = vm.locate_to_add(o, k)
     if calls && found is .Some((h, idx)) && h != NONE && idx != IC_ABSENT && idx & IC_ACCESSOR != 0 {
         let f = vm.written_setter(h.to_u64(), (idx & ~IC_ACCESSOR).to_u64())
         if f != NONE { return f }
