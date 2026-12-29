@@ -1,0 +1,227 @@
+/// Memory for the lists of arrays that Blood code makes.
+///
+/// Such a list is a `Vec` like all others, which anybody may grow and free. Its memory comes from where machine code takes that of its arrays: the object itself for
+/// up to NEAR elements (`Vm.elems_out`), or the lists of blocks that the sweep fills (jit_mark.blood), which have it in the cache more often than the C library.
+namespace bode
+
+
+/// A new array with `n` elements. **What they are is random:** the caller writes all of them before anything else is done with the array.
+pub fn Vm.array_of(mut vm: Vm, n: u64) -> u32 needs { Units } {
+    vm.allocs += 1 + big_list_cost(n)
+    if vm.jit.words[WORDS_OPEN] == 0 { vm.next_places() }
+    let i = vm.take_place()
+    vm.objs[i].shape = NO_SHAPE
+    vm.objs[i].extensible = true
+    vm.objs[i].watched = false
+    vm.objs[i].class = CLASS_ARRAY
+    vm.objs[i].proto = proto_word(vm.proto_of(I_ARRAY_PROTO))
+    vm.objs[i].count = 0
+    vm.objs[i].kind = Kind.Array { len: n.to_u32(), len_writable: true }
+    vm.objs[i].elems = []
+    if n > 0 { vm.room_of_list(i, n) }
+    i.to_u32()
+}
+
+/// The address of object `i`; 0 if the places of its fields are not known.
+@inline
+priv fn Vm.place_of_obj(mut vm: Vm, i: u64) -> u64 needs { Units } {
+    let l = vm.jit.layout
+    if l.packed == 0 { return 0 }
+    peek64((Native.words_at(mut vm.jit.words, 0, 0).cast_signed() + l.v_objs.to_i64()).cast_unsigned()) + i * OBJ_BYTES
+}
+
+/// The first list of object `i`, `n` elements, with random values.
+@inline(never)
+priv fn Vm.room_of_list(mut vm: Vm, i: u64, n: u64) needs { Units } {
+    let o = vm.place_of_obj(i)
+    if o == 0 { vm.objs[i].elems = Vec.filled(n, Cell.of(.Undef)); return }
+    let at = o + vm.jit.layout.o_elems.to_u64()
+    if n <= NEAR {
+        poke64(at, o + vm.jit.layout.o_vals.to_u64())
+        poke64(at + 8, n)
+        poke64(at + 16, 0)
+        return
+    }
+    if n > BLOCK_CAPS { vm.objs[i].elems = Vec.with_capacity(n) } else {
+        let (p, cap) = vm.take_room(n)
+        poke64(at, p)
+        poke64(at + 16, cap)
+    }
+    poke64(at + 8, n)
+}
+
+/// Memory for a list of `n` elements, at most BLOCK_CAPS: where it is, and how many it has room for. (Blood finds out from that how to free it, so the size has to be one of its own.)
+priv fn Vm.take_room(mut vm: Vm, n: u64) -> (u64, u64) needs { Units } {
+    let bytes = room_for(n * 8)
+    let p = vm.take_block(bytes)
+    if p == 0 { p = Native.malloc(bytes + GUARD_BYTES) }
+    if p == 0 { Native.abort() }
+    (p, bytes / 8)
+}
+
+/// Makes array `o`, whose list has all its elements, `n` longer. **What the new ones are is random,** as in `array_of`.
+@inline(never)
+pub fn Vm.lengthen(mut vm: Vm, o: u32, n: u64) needs { Units } {
+    let i = o.to_u64()
+    if n == 0 { return }
+    let have = vm.objs[i].elems.len()
+    vm.add_room(i, have, have + n)
+    vm.objs[i].kind = Kind.Array { len: (have + n).to_u32(), len_writable: true }
+}
+
+/// Gives the list of object `i`, which has `have` elements, `all` of them.
+priv fn Vm.add_room(mut vm: Vm, i: u64, have: u64, all: u64) needs { Units } {
+    let o = vm.place_of_obj(i)
+    let l = vm.jit.layout
+    let at = o + l.o_elems.to_u64()
+    let (was, cap) = if o == 0 { (0u64, 0u64) } else { (peek64(at), peek64(at + 16)) }
+    if have == 0 && cap == 0 { vm.allocs += big_list_cost(all); vm.objs[i].elems = []; vm.room_of_list(i, all); return }
+    if o == 0 || (all > BLOCK_CAPS && all > cap) {
+        vm.allocs += big_list_cost(all - have)
+        vm.elems_out(i, all - have)
+        vm.objs[i].elems.reserve(all - have)
+        if o != 0 { poke64(vm.place_of_obj(i) + l.o_elems.to_u64() + 8, all) } else { for _ in have..all { vm.objs[i].elems.push(Cell.of(.Undef)) } }
+        return
+    }
+    if all <= cap || (all <= NEAR && have > 0 && was == o + l.o_vals.to_u64()) { poke64(at + 8, all); return }
+    // (one that grows often gets more than it asks for)
+    let want = std.num.min(std.num.max(all, cap + cap / 2), BLOCK_CAPS)
+    vm.allocs += big_list_cost(want)
+    let (p, room) = vm.take_room(want)
+    let _ = Native.move_bytes(p, was, have * 8)
+    let class = if cap >= 8 && cap <= BLOCK_CAPS && room_for(cap * 8) == cap * 8 { block_class(cap * 8) } else { 0 }
+    if class == 0 || vm.jit.blocks.len() == 0 { vm.objs[i].elems = [] } else {
+        let b = class * BLOCK_WORDS
+        poke64(was, vm.jit.blocks[b])
+        vm.jit.blocks[b] = was
+        vm.jit.blocks[b + BLOCK_COUNT.to_u64()] += 1
+    }
+    let now = vm.place_of_obj(i) + l.o_elems.to_u64()
+    poke64(now, p)
+    poke64(now + 8, all)
+    poke64(now + 16, room)
+}
+
+/// Appends all that going through `v` gives to array `a`, whose list has all its elements and which nobody else has. False with nothing done if that could run code of the
+/// program (`plain_values`).
+pub fn Vm.append_plain(mut vm: Vm, a: u32, v: Value) -> bool needs { Units } {
+    let kind = vm.raw_kind(v)
+    if kind == RAW_ARRAY && (vm.raw_kinds().kinds & kind != 0 || vm.library_iterates(v)) {
+        let o = v.obj_id()
+        let n = vm.objs[o.to_u64()].elems.len()
+        if n != vm.array_len(o).to_u64() { return false }
+        let have = vm.objs[a.to_u64()].elems.len()
+        vm.lengthen(a, n)
+        // (a hole shows what the prototype has)
+        if vm.copy_elems(a.to_u64(), have, o.to_u64(), 0, n) { return true }
+        vm.objs[a.to_u64()].elems.truncate(have)
+        vm.objs[a.to_u64()].kind = Kind.Array { len: have.to_u32(), len_writable: true }
+        return false
+    }
+    let .Some((m, from, which)) = vm.plain_entries(v, kind) else {
+        let .Some(all) = vm.plain_values(v) else { return false }
+        let have = vm.objs[a.to_u64()].elems.len()
+        vm.lengthen(a, all.len())
+        for i in 0..all.len() { vm.store_elem(a.to_u64(), have + i, all[i]) }
+        return true
+    }
+    // the entries of a map or set
+    let single = kind == RAW_SET || (vm.objs[m.to_u64()].kind is .MapData { is_set, .. } && is_set)
+    let ai = a.to_u64()
+    let si = vm.map_slot(m)
+    let n = vm.maps.data[si].keys.len()
+    let at = vm.objs[ai].elems.len()
+    let all: u64 = 0
+    for k in vm.maps.data[si].keys[std.num.min(from, n)..n] { if !(k is .Empty) { all += 1 } }
+    vm.lengthen(a, all)
+    if which == 0 || (single && which == 1) {
+        for k in vm.maps.data[si].keys[std.num.min(from, n)..n] { if !(k is .Empty) { vm.objs[ai].elems[at] = Cell.of(k); at += 1 } }
+        return true
+    }
+    for e in from..n {
+        let k = vm.maps.data[si].keys[e]
+        if k is .Empty { continue }
+        let x = if single { k } else { vm.maps.data[si].vals[e] }
+        if which == 2 { x = .Obj(vm.new_array([k, x])) }
+        vm.store_elem(ai, at, x)
+        at += 1
+    }
+    true
+}
+
+/// An array of all that going through `v` gives, or NONE as `append_plain` tells it.
+pub fn Vm.plain_list(mut vm: Vm, v: Value) -> u32 needs { Units } {
+    let a = vm.array_of(0)
+    if vm.append_plain(a, v) { a } else { NONE }
+}
+
+/// Where the list of object `o` lies; 0 if that is not known.
+@inline(never)
+priv fn Vm.list_at(mut vm: Vm, o: u64) -> u64 needs { Units } {
+    let p = vm.place_of_obj(o)
+    if p == 0 { 0 } else { peek64(p + vm.jit.layout.o_elems.to_u64()) }
+}
+
+/// Element `place` of object `to` and the ones behind it become the `n` from element `at` of object `from` on; both lists reach that far. False if a hole is among them,
+/// which is copied like the others.
+pub fn Vm.copy_elems(mut vm: Vm, to: u64, place: u64, from: u64, at: u64, n: u64) -> bool needs { Units } {
+    if n == 0 { return true }
+    assert(at + n <= vm.objs[from].elems.len() && place + n <= vm.objs[to].elems.len())
+    let (p, q) = (vm.list_at(from), vm.list_at(to))
+    if p == 0 || q == 0 {
+        let whole = true
+        for i in 0..n { let c = vm.objs[from].elems[at + i]; if c.get() is .Empty { whole = false }; vm.objs[to].elems[place + i] = c }
+        return whole
+    }
+    let _ = Native.move_bytes(q + place * 8, p + at * 8, n * 8)
+    no_holes(vm.objs[from].elems[at..at + n])
+}
+
+/// Whether there is no hole among these cells.
+pub fn no_holes(cells: [Cell]) -> bool {
+    let hole = (Cell.of(.Empty).bits >> 32).to_u32()
+    let n: u32 = 0
+    for c in cells { n = n.wrapping_add(if (c.bits >> 32).to_u32() == hole { 1u32 } else { 0u32 }) }
+    n == 0
+}
+
+/// An array of the elements `from` to `to` of object `o`, which has so many. NONE if there are holes.
+pub fn Vm.part_of_list(mut vm: Vm, o: u32, from: u64, to: u64) -> u32 needs { Units } {
+    let a = vm.array_of(to - from)
+    if vm.copy_elems(a.to_u64(), 0, o.to_u64(), from, to - from) { a } else { NONE }
+}
+
+/// A block of `bytes`, a result of `room_for`, that a dead object had; 0 if there is none.
+@inline
+priv fn Vm.take_block(mut vm: Vm, bytes: u64) -> u64 needs { Units } {
+    let at = block_class(bytes) * BLOCK_WORDS
+    if at == 0 || vm.jit.blocks.len() == 0 { return 0 }
+    vm.jit.blocks[at + BLOCK_TAKEN.to_u64()] += 1
+    let p = vm.jit.blocks[at]
+    if p == 0 { return 0 }
+    vm.jit.blocks[at] = peek64(p)
+    vm.jit.blocks[at + BLOCK_COUNT.to_u64()] -= 1
+    p
+}
+
+/// Opens the next group of places with what machine code has for it, so that the lists of the dead there become blocks. Nothing is done where that is not to be had,
+/// or the table has to grow: then `take_place` does it.
+@inline(never)
+priv fn Vm.next_places(mut vm: Vm) needs { Units } {
+    if vm.jit.sweep == 0 { return }
+    let at = vm.jit.words[WORDS_GROUP]
+    loop {
+        at = at.wrapping_add(GROUP)
+        if at >= vm.objs.len() { return }
+        let g = at / GROUP
+        if ~vm.heap.marks[g] != 0 {
+            if vm.jit_sweep(g, g + 1) == g { return }
+            let free = ~vm.heap.marks[g] & vm.heap.clean[g]
+            vm.jit.words[WORDS_GROUP] = at
+            vm.heap.clean[g] = 0
+            if free != 0 { vm.jit.words[WORDS_OPEN] = free; return }
+            continue
+        }
+        vm.jit.words[WORDS_GROUP] = at
+    }
+}
