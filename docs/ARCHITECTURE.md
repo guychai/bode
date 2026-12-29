@@ -72,10 +72,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   `vm.intern` go when nothing refers to them any more (see "GC").
 - `PropKey = Atom(u32) | Sym(u32) | Idx(u32)`. A canonical array index always uses `Idx`. Use
   `vm.key_of_str` and `vm.to_property_key` to canonicalize.
-- `Obj { shape, extensible, mark, watched, class, proto, count, vals: [Value; 3], kind, elems }` takes 128 bytes, two lines of cache. `proto` is a number
+- `Obj { shape, extensible, mark, watched, class, proto, count, vals: [Cell; 3], kind, elems }` takes 96 bytes. `proto` is a number
   (`vm.proto_at` gives the value). **Properties** are in two places: the *values* in the object, the first three (`NEAR`) in `vals` and the others in `elems`; the
   *keys and flags* in the table of its shape. Reach them by place, through the functions of `object.blood`: `prop_value(o, i)`, `prop_key`, `prop_flags`, `prop_at` (a whole `Prop`),
-  `set_prop_value`, `push_prop`, `remove_prop`. `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`.
+  `set_prop_value`, `push_prop`, `remove_prop`. A **`Cell`** is a value in 8 bytes, only for `vals` and `elems`: `Cell.of(v)` and `c.get()`, `cells_of` and `values_of` for lists; everywhere
+  else a `Value` takes 16. `Prop.flags` uses `F_WRITABLE|F_ENUMERABLE|F_CONFIGURABLE|F_ACCESSOR`.
 - Kinds that use `elems` for something else (`keeps_list`: arrays, bound functions, promises, …) have an object of kind `Values` in the third value once they have more than three
   named properties. It holds that value and all after it as if they were its own (`value_home`), and the object is then always a dictionary, so machine code never meets this.
 - The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
@@ -1556,11 +1557,15 @@ flags are numbers in the code and functions of the module are called without a l
 does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
 calls `jit_outdate`.
 
-**Integers beside their doubles.** A number is a double, and the word of its tag has room for 32 bits more. Machine code that stores an integer writes it there as well (`store_slot`), and code that needs
-an integer takes it from there and compares it with the double (`need_int`), which is faster than turning the double into one. Nobody else has to write it: if the two do not agree, code out of
-the way finds the integer as before (`write_mends`).
+**Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
+could only be NaN. The tag of numbers stands for an integer of 32 bits in the lower half: machine code writes integers so, and reads them without turning a double into one (`Jc.int_at`). Blood writes all
+numbers as doubles, and `Cell.get` takes both. So never compare the bits of two cells that may be numbers. A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
+bits in a floating point register; `store_cell` writes one, `unpack_value` and `pack_value` turn one into 16 bytes and back.
 
-**Values in memory** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
+**One NaN.** Other bits of a NaN would be a reference in a cell. What comes from memory that a program can write bytes to, or from another language, goes through `double_of` or `single_of` in Blood
+(typed arrays, `DataView`, messages, addons, `node:ffi`, WebAssembly) and through `Jc.one_nan` in machine code. A new source of doubles has to do the same: without it a program can make up references.
+
+**Values on the stack** are 16 bytes and often written in two halves. A load of all 16 right after that waits until both have left the store buffer, so a value that was probably just made is
 fetched in halves (`box_halves`).
 
 **`arguments`** is made in machine code for up to five of them, or as many as there were (`jit_arguments`); the shape depends on their number. `super.x` starts
