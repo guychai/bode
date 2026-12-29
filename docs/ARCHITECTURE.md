@@ -1450,6 +1450,8 @@ What such a piece is made of decides how fast it is, more than anything within i
   function inside the first, 24 calls deep. Not more: what calls itself would fill the room.
 - *Notes for each place* (`JitState.inner`): that an instruction has met several shapes or functions is noted for the function, and once more for where it is a part of what has grown. In
   a pipeline each place meets only one, though the function as such meets many.
+- *Two versions where paths meet* (`NESTED_VERSIONS`), not three, within a function that is a part of another one, as long as one of them will do. Each version has its own copy of whatever
+  is called after it, so the copies are the product of all versions on the way: in `pipeline`, `onwrite` was in one piece nine times, for two streams.
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
   run as often as a function has to be called to grow, the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
