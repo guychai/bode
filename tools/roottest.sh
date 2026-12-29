@@ -24,5 +24,7 @@ done
 export BODE_THREADS=0; flags=
 run open bode stopped.js > bode.txt; cat bode.txt
 printf 'uid 1 stopped one ended true others Uid: 1 1 1 1\nterminated\nexit 0\n' | diff - bode.txt || { echo "DIFFERENT: a worker that does not answer"; bad=1; }
+run open bode stopped_late.js > bode.txt; cat bode.txt
+printf 'uid 1 stopped one ended true others Uid: 1 1 1 1\nterminated\nexit 0\n' > node.txt; grep -v '^#' bode.txt | diff node.txt - || { echo "DIFFERENT: a worker that stops answering during the change"; bad=1; }
 rm -f node.txt bode.txt diff.txt
 exit $bad
