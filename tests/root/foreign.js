@@ -1,6 +1,5 @@
 // Flags: --experimental-ffi
 // The same as ids.js, but C changes the user, without the runtime knowing: first in a worker, then in the main thread. All threads follow.
-// (Workers as processes do not: see "Where processes are still better" in docs/ARCHITECTURE.md.)
 'use strict';
 const fs = require('fs'), path = require('path'), { Worker, isMainThread, parentPort, workerData } = require('worker_threads');
 const { functions: C } = require('node:ffi').dlopen('libc.so.6', {

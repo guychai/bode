@@ -406,7 +406,7 @@ class Maker {
         return `${pad}for (let j = 0; j < ${r.of([12, 40])}; j++) { try { ${e()}; ${e()}; ${e()}; } catch (e) { log(e.name ?? e); } }\n`;
       }
       case 105: case 106: case 107: { // async functions: what they say comes at the end of the program
-        const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'new Promise((f) => setTimeout(f, 1, "t"))', 'gate', 'o']);
+        const w = () => r.of(['x', 'j', 'null', 'Promise.resolve(j)', 'Promise.reject(new RangeError("no"))', '(async () => j * 2)()', '(async () => { await 0; return s; })()', '(async () => { throw j; })()', '{ then(f) { f(j); } }', '{ then(f, g) { g(j); } }', '{ get then() { throw 5; } }', 'Promise.all([j, Promise.resolve(2)])', 'new Promise((f) => f(j))', 'timed("t")', 'gate', 'o']);
         const step = () => r.of([() => `note(await ${w()});`, () => `a += await ${w()};`, () => `if (j === ${r.int(4)}) ${r.of(['break', 'continue', 'throw j', 'return a', 'await null'])};`, () => `for await (const v of ${r.of(['[1, Promise.resolve(2)]', 'ticks(3)', 'gen(3)'])}) { note(v); ${r.of(['', 'if (v === 1) break;', 'await v;'])} }`, () => `try { await ${w()}; } finally { note(j); }`, () => `if (j === 1) gc();`, () => `a = small(a, await ${w()});`])();
         const run = r.of([() => `job(x).then(note, note)`, () => `job(1); job("a").catch(note)`, () => `Promise.${r.of(['all', 'allSettled', 'race', 'any'])}([job(1), job(2), x]).then(note, note)`, () => `job(0).finally(() => note("last")).catch(note).then((v) => note(v)).then(null, note)`])();
         return `${pad}if (jobs++ < 25) { const job = ${r.of(['async (n) =>', 'async function (n)'])} { let a = n; try { for (let j = 0; j < ${r.of([2, 3, 12])}; j++) { ${step()} ${step()} } } ${r.of(['catch (e) { note(e); a = 3; }', 'finally { note(a); }', 'catch (e) { note(await e); throw 1; }'])} return ${r.of(['a', '[a, n]', 'Promise.resolve(a)', 'await a'])}; }; ${run}.catch(note); }\n`;
@@ -415,7 +415,7 @@ class Maker {
         const body = r.of(['let t = 0; for (let i = 0; i < 40; i++) t += a * i + N; return t;', 'const o = { a, b: N }; for (let i = 0; i < 30; i++) o.a += i; return o;', 'return [a, N].map((v) => v + 1);', 'return a > 0 ? small(a, N) : N;']);
         const slow = r.of(['let t = 0; for (let i = 0; i < 20; i++) { t += i; if (i % 6 === N % 6) t += await a; } note(t);', 'for (let i = 0; i < 4; i++) { try { note(await a); await null; } catch (e) { note(e); } }', 'for await (const v of ticks(4)) note(v + N);']);
         return r.chance(0.5) ? `${pad}for (let j = 0; j < ${r.of([3, 12])}; j++) { const f = new Function('small', 'a', ${JSON.stringify(body)}.replaceAll('N', j)); for (let k = 0; k < 12; k++) z = f(small, k); log(z); if (j % 3 === 2) gc(); }\n`
-          : `${pad}if (jobs++ < 25) { for (let j = 0; j < 3; j++) { const f = (0, eval)('(async (a) => { ' + ${JSON.stringify(slow)}.replaceAll('N', j) + ' })'); f(${r.of(['j', 'Promise.resolve(x)', 'new Promise((f) => setTimeout(f, 1, 5))', 'gate'])}).catch(note); } ${r.of(['gc();', 'setTimeout(gc);', 'queueMicrotask(gc);'])} }\n`;
+          : `${pad}if (jobs++ < 25) { for (let j = 0; j < 3; j++) { const f = (0, eval)('(async (a) => { ' + ${JSON.stringify(slow)}.replaceAll('N', j) + ' })'); f(${r.of(['j', 'Promise.resolve(x)', 'timed(5)', 'gate'])}).catch(note); } ${r.of(['gc();', 'setTimeout(gc);', 'queueMicrotask(gc);'])} }\n`;
       }
       case 139: case 140: case 141: case 142: { // long strings that are joined in all orders, and read now and then
         const a = () => `t[${r.of(['j & 3', '(j + 1) & 3', 'j % 5', 'j % 6', '0', '1', '2', 'j & 1'])}]`, k = () => r.of(['j', 'j * 7', 'j * 41 % 900', '511', '-1', '0', '1024 - j']);
@@ -533,7 +533,7 @@ let spent = 0, told = 0, sum = 0; const heard = [], kept = [], settled = Promise
 function say(v) { const t = text(v, 0); told++; for (let i = 0; i < t.length; i++) sum = (sum * 33 + t.charCodeAt(i)) >>> 0; if (heard.length < 1500) heard.push(t); }
 function spend() { if (++spent > 3000) throw "spent"; }
 function mix(a, b, c) { return typeof a === "number" ? a + (b | 0) : [a, b, c]; }
-const tick = (v) => new Promise((f) => process.nextTick(f, v)), micro = (v) => new Promise((f) => queueMicrotask(() => f(v))), later = (v) => new Promise((f) => setImmediate(f, v));
+const tick = (v) => new Promise((f) => process.nextTick(f, v)), micro = (v) => new Promise((f) => queueMicrotask(() => f(v))), later = (v) => inLine(false, v);
 function closing(n) { let i = 0; return { [Symbol.iterator]() { return this; }, next(v) { return { value: i++, done: i > n }; }, return(v) { say("closed"); return { value: v, done: true }; } }; }
 function byHand(g, how) { for (const [m, v] of how) { try { say(g[m](v)); } catch (e) { say(e); } } }
 const WAYS = [[["next", 1], ["next", 2], ["next", 3], ["next", 4]], [["next"], ["return", 5], ["next"]], [["next"], ["throw", 6], ["next"], ["next"]], [["return", 1], ["next"]], [["next"], ["next"], ["next"], ["throw", 7], ["return", 8]]];
@@ -797,7 +797,22 @@ const notes = []; let jobs = 0, works = 0;
 function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
 globalThis.ticks = async function* (n) { try { for (let i = 0; i < n; i++) { if (i & 1) await i; yield i; } } finally { note("ticks"); } };
-const gate = new Promise((f) => setImmediate(f, "gate"));
+// A timer of a millisecond and an immediate that are both under way race each other, and Node itself says one thing or the other. So they never are: those of one kind run
+// together, and one of the other kind waits until they are through. (A list by hand, as programs change arrays.)
+let lineFirst = null, lineLast = null, lineTimed = false, underWay = 0;
+function inLine(timed, value) {
+  return new Promise((done) => { const one = { timed, value, done, next: null }; if (lineLast) lineLast.next = one; else lineFirst = one; lineLast = one; moveOn(); });
+}
+function moveOn() {
+  while (lineFirst && (underWay === 0 || lineFirst.timed === lineTimed)) {
+    const { timed, value, done } = lineFirst; lineFirst = lineFirst.next; if (!lineFirst) lineLast = null;
+    lineTimed = timed; underWay++;
+    if (timed) setTimeout(arrive, 1, done, value); else setImmediate(arrive, done, value);
+  }
+}
+function arrive(done, value) { underWay--; done(value); moveOn(); }
+globalThis.timed = (value) => inLine(true, value);
+const gate = inLine(false, "gate");
 process.on('exit', () => { tidy(); for (let i = 0; i < notes.length; i += 20) print(notes.slice(i, i + 20).join(' ')); });
 process.on('unhandledRejection', (e) => note(e));
 function* gen(n) { for (let i = 0; i < n; i++) yield i * 1.5; }
