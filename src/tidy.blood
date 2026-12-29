@@ -61,6 +61,8 @@ pub struct Tidy {
     progs: Vec<bool> = []
     /// While a collection begins: one bit for each number that was on the native stack.
     held: Vec<u64> = []
+    /// And the numbers of symbols, which are others.
+    held_syms: Vec<u64> = []
     /// A module was freed since the last time.
     lost_module: bool = false
     /// DEFER_*, or 0 (defer.blood).
@@ -173,15 +175,12 @@ pub fn Vm.drop_script(mut vm: Vm, i: u32) {
 
 priv fn dead_script() -> Script { Script { src: [], name: "", dead: true } }
 
-/// Symbols have no numbers that are multiples of eight: sizes and offsets are such numbers, the native stack is full of them, and `pin_stack`
-/// would take them for symbols that are in use.
 pub fn Vm.add_sym(mut vm: Vm, move s: Sym) -> u32 {
     vm.tidy.names_new += 1
     vm.allocs += 1
-    if vm.tidy.spare.syms.try_pop() is .Some(i) { vm.syms[i.to_u64()] = s; return i }
-    if vm.syms.len() & 7 == 0 { vm.syms.push(Sym { desc: .Undef, registered: NONE }) }
+    if vm.tidy.spare.syms.try_pop() is .Some(i) { vm.syms[sym_at(i)] = s; return i }
     vm.syms.push(s)
-    (vm.syms.len() - 1).to_u32()
+    SYM_BASE + (vm.syms.len() - 1).to_u32()
 }
 
 /// Places for the import cells of a module, all in a row.
@@ -352,9 +351,11 @@ pub fn Vm.tidy_trace(mut vm: Vm, mut work: Vec<Value>) -> bool {
 @inline(never)
 pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
     let most = vm.objs.len()
-    for n in [vm.strs.len(), vm.bigints.vals.len(), vm.syms.len(), vm.protos.len(), vm.rx.progs.len()] { most = std.num.max(most, n) }
+    for n in [vm.strs.len(), vm.bigints.vals.len(), vm.protos.len(), vm.rx.progs.len()] { most = std.num.max(most, n) }
     let held = Vec.filled(most / 64 + 1, 0u64)
     let limit = held.len() * 64
+    let (first, n_syms) = (SYM_BASE.to_u64(), vm.syms.len())
+    let syms = Vec.filled(n_syms / 64 + 1, 0u64)
     // (a ucontext_t; registers that callers rely on are in it or below on the stack)
     let words: Vec<u64> = Vec.filled(1024, 0u64)
     let to = Native.words_at(mut words, 0, 0)
@@ -367,6 +368,7 @@ pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
             let (low, high) = (w & 0xFFFFFFFF, w >> 32)
             if low < limit { held[low / 64] |= 1u64 << (low % 64).to_u32() }
             if high < limit { held[high / 64] |= 1u64 << (high % 64).to_u32() }
+            for x in [low, high] { if x >= first && x - first < n_syms { syms[(x - first) / 64] |= 1u64 << ((x - first) % 64).to_u32() } }
         }
         if p >= vm.stack_top { break }
         n = std.num.min((vm.stack_top - p + 7) / 8, 1024)
@@ -374,6 +376,7 @@ pub fn Vm.stack_numbers(mut vm: Vm) needs { Io } {
         p += n * 8
     }
     vm.tidy.held = move held
+    vm.tidy.held_syms = move syms
 }
 
 /// Marks what the numbers of `stack_numbers` may mean, but for objects. In a collection that is not tidy these are strings and BigInts only: an operator or built-in
@@ -385,6 +388,11 @@ pub fn Vm.pin_stack(mut vm: Vm) {
             vm.pin(at * 64 + std.u64.trailing_zeros(bits))
             bits &= bits - 1
         }
+    }
+    if !vm.tidy.on { return }
+    for at in 0..vm.tidy.held_syms.len() {
+        let bits = vm.tidy.held_syms[at]
+        while bits != 0 { vm.syms[at * 64 + std.u64.trailing_zeros(bits)].mark = true; bits &= bits - 1 }
     }
 }
 
@@ -408,7 +416,6 @@ priv fn Vm.pin(mut vm: Vm, i: u64) {
     if i < vm.strs.len() { if !vm.strs[i].free { vm.strs[i].mark = true } }
     if i < vm.bigints.vals.len() { vm.bigints.vals[i].mark = true }
     if !vm.tidy.on { return }
-    if i < vm.syms.len() { vm.syms[i].mark = true }
     if i < vm.protos.len() { vm.keep_script(vm.protos[i].script) }
     if i < vm.tidy.progs.len() { vm.tidy.progs[i] = true }
 }
@@ -437,7 +444,7 @@ priv fn Vm.mark_op(mut vm: Vm, op: Op) {
         .GetPropIc { atom, .. } | .GetLengthIc { atom, .. } | .GetPropKeepIc { atom, .. } | .GetMethodIc { atom, .. } | .SetPropIc { atom, .. } | .DefinePropIc { atom, .. }
             | .GetGlobalIc { atom, .. } => vm.mark_name(atom),
         .Regex { body, flags } => { vm.mark_name(body); vm.mark_name(flags) },
-        .DefineField { name, .. } => if name & SYM_NAME != 0 { vm.syms[(name & ~SYM_NAME).to_u64()].mark = true } else { vm.mark_name(name) },
+        .DefineField { name, .. } => if name & SYM_NAME != 0 { vm.syms[sym_at(name & ~SYM_NAME)].mark = true } else { vm.mark_name(name) },
         .NewPrivateName(name, class) => { vm.mark_name(name); if class != NONE { vm.mark_name(class / 2) } },
         _ => {},
     }
@@ -489,10 +496,10 @@ pub fn Vm.tidy_names(mut vm: Vm) {
 
 /// Whether a string or symbol is in use, for those who refer to one without keeping it. After marking.
 pub fn Vm.str_lives(vm: Vm, s: u32) -> bool { vm.strs[s.to_u64()].mark || (vm.strs[s.to_u64()].atom && (!vm.tidy.on || vm.strs[s.to_u64()].keep)) }
-pub fn Vm.sym_lives(vm: Vm, s: u32) -> bool { vm.syms[s.to_u64()].mark || vm.syms[s.to_u64()].keep || (vm.syms[s.to_u64()].registered != NONE && !vm.tidy.on) }
+pub fn Vm.sym_lives(vm: Vm, s: u32) -> bool { vm.syms[sym_at(s)].mark || vm.syms[sym_at(s)].keep || (vm.syms[sym_at(s)].registered != NONE && !vm.tidy.on) }
 
 /// Whether `v` comes from `Symbol.for`: such a symbol can be asked for again, so nobody may see it go, and even weak references keep it.
-pub fn Vm.is_registered(vm: Vm, v: Value) -> bool { if v is .Sym(s) { vm.syms[s.to_u64()].registered != NONE } else { false } }
+pub fn Vm.is_registered(vm: Vm, v: Value) -> bool { if v is .Sym(s) { vm.syms[sym_at(s)].registered != NONE } else { false } }
 
 // ---------------------------------------------------------------- freeing
 
@@ -613,7 +620,7 @@ priv fn Vm.sweep_syms(mut vm: Vm) {
         let name = vm.syms[i].registered
         if name != NONE { let _ = vm.sym_registry.remove(name) }
         vm.syms[i] = Sym { desc: .Undef, registered: NONE }
-        if i & 7 != 0 { vm.tidy.spare.syms.push(i.to_u32()) }
+        vm.tidy.spare.syms.push(SYM_BASE + i.to_u32())
     }
 }
 
