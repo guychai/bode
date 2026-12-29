@@ -732,19 +732,19 @@ there are templates of engines, below. Processes stay the default until threads 
   - A crash of bode in a worker ends the program and not only the worker, as in Node.
   - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
-  Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star
-  of nine or more rounds without Node in between, as six did not tell the two apart. Messages in bulk were compared like that, too, and are level.
+  Everything else that was measured is level or better with threads. Medians of 3 to 15 rounds in turn on four cores with little other work, on 2026-12-28. Against Node, threads take less processor time and less memory
+  from 32 workers on, and leave less behind; Node starts the first workers of a program much sooner, as its library comes compiled, and has messages there in less time.
 
   | | Processes | Threads | Node 26 |
   |---|---|---|---|
-  | First worker of a program, ms | 62 | 50 | 19 |
-  | Processor time of a later one: text / file / ES module, ms | 19.9 / 19.9 / 22.2 | 11.3 / 10.8 / 15.2 | 16.8 / 14.7 / 18.6 |
-  | Until it is online / until its end, for a file, ms | 9.1 / 16.3 | 6.7 / 10.2 | 12.6 / 14.1 |
-  | 8 at once until all answer, ms * | 82 | 78 | 91 |
-  | 32 at once, ms * | 225 | 208 | 293 |
-  | Memory of each of 1 / 2 / 8 / 32, MB | 30.4 / 18.2 / 9.9 / 6.5 | 19.7 / 16.8 / 7.7 / 4.6 | 10.1 / 8.2 / 6.6 / 6.2 |
-  | Memory that stays after 1 / 8 / 32, MB | 20 / 22 / 40 | 9 / 26 / 34 | 11 / 41 / 147 |
-  | Round trip of a message, us | 37.5 | 38.3 | 27 |
+  | First worker of a program, ms | 47 | 40 | 15 |
+  | Processor time of a later one: text / file / ES module, ms | 15.1 / 16.0 / 14.4 | 8.6 / 9.2 / 9.9 | 13.9 / 13.3 / 14.5 |
+  | Until it is online / until its end, for a file, ms | 9.1 / 15.2 | 7.2 / 11.2 | 15.7 / 17.6 |
+  | 4 / 8 at once until all answer, ms | 63 / 90 | 62 / 85 | 25 / 51 |
+  | 16 / 32 at once, ms | 134 / 181 | 115 / 168 | 94 / 166 |
+  | Memory of each of 1 / 8 / 32, MB | 24.6 / 8.1 / 5.7 | 14.7 / 7.0 / 4.4 | 7.2 / 6.4 / 6.2 |
+  | Memory that stays after 1 / 8 / 32, MB | 15 / 17 / 32 | 5 / 22 / 28 | 5 / 37 / 145 |
+  | Round trip of a message, us | 34.6 | 35.3 | 20.9 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent`, `ignoreSignal` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
