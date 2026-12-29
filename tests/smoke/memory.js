@@ -37,6 +37,15 @@ for (const name in work) run(name, 60000);
 const grown = mb() - before;
 assert(grown < 60, `memory grew by ${grown.toFixed()} MB`);
 
+// A few long ones are as much as many short ones.
+const long = 'long'.repeat(12500);
+for (const [name, make] of [['keys', (i) => o[long + i]], ['symbols', (i) => Symbol(long + i)]]) {
+  const before = mb();
+  for (let i = 0; i < 3000; i++) make(i);
+  const grown = mb() - before;
+  assert(grown < 120, `memory grew by ${grown.toFixed()} MB with long ${name}`);
+}
+
 kept.forEach((k, i) => {
   const { tag, ...rest } = k.f(1);
   assert.deepStrictEqual(rest, { ['own' + i]: 37 });
