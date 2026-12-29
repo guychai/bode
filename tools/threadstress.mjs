@@ -1,4 +1,4 @@
-// Starts and ends workers of many kinds all the time, and looks whether anything is left of them. With threads, and with processes for comparison:
+// Starts and ends workers of many kinds all the time, and looks whether anything is left of them.
 //
 //   ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons | starts]
 //
