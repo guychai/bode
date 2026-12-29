@@ -1369,15 +1369,17 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.
 - **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
-  surroundings, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
+  surroundings, by binaries in two places, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
   and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
 - **The fixed address and address randomisation.** The block is at the same address in every process, so whoever can make a program read a chosen
   address can read it, without first finding out where something is. What they get is in every copy of the binary anyway: tables of the library's
   code and texts. It is mapped read-only and without the right to execute, holds no address (of code, of the stack or of other memory: two images made in processes with
   different addresses are the same, which the test compares), and nothing that belongs to a program is ever written to it. The tables an engine writes to are
   private mappings elsewhere, at random addresses like the code, the stacks and other memory.
-- **A new module in the list**, or a new value that a module in it keeps from the process while it loads (a time, an option, `process.env`), needs
-  steps in `internal/moment`.
+- **What modules ask for while they load** is noted when the image is made. An option among it becomes a part of the image: a program that gives it another
+  value starts the slow way. A variable of the environment among it ends the build with an error. The exceptions are in `renewed` in `image.js`: what is
+  asked for again in each process, by a step in `internal/moment` or before the program begins. Files, times and the path of the executable are not noted; the images from two
+  surroundings show those, and the comparison of programs with and without the image does.
 
 ## ShadowRealm
 

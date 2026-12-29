@@ -30,6 +30,16 @@ for (const args of programs) {
   const wanted = run(args, { BODE_IMAGE: 'off', CANARY: 'c1' });
   for (const how of ['need', 'check']) assert.deepStrictEqual(run(args, { BODE_IMAGE: how, CANARY: 'c1' }), wanted, `${how}: ${args.join(' ')}`);
 }
+// what the environment and the options change is that of the program and not of the image
+const state = file('state.cjs', 'const m = require("node:module"); console.log(m.globalPaths, String(new Date(0)), Object.getOwnPropertyNames(globalThis).sort().join(), m.builtinModules.length, process.features, process.title, ' +
+  'process.traceDeprecation, process.noDeprecation, Error.stackTraceLimit, Intl.DateTimeFormat().resolvedOptions(), typeof WebSocket, "__proto__" in {}); require("node:util").debuglog("x")("seen"); new Buffer(1); process.emitWarning("w"); ' +
+  'console.log(new Error("e").stack.replace(/\\(.*\\//g, "("), process.execArgv, process.env.NODE_OPTIONS, require("node:v8").getHeapStatistics().heap_size_limit); queueMicrotask(() => { throw new TypeError("last"); });');
+const states = [[[], {}], [[], { LANG: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', HOME: dir, NODE_PATH: `${dir}:/x`, NODE_DEBUG: 'x,module_timer' }], [[], { NO_COLOR: '1', NODE_PENDING_DEPRECATION: '1' }], [[], { FORCE_COLOR: '3', NODE_OPTIONS: '--trace-warnings --title=t' }],
+  [['--no-experimental-websocket', '--no-experimental-global-navigator'], {}], [['--experimental-eventsource', '--no-webstorage', '--experimental-shadow-realm'], {}], [['--disable-proto=delete'], {}], [['--no-experimental-sqlite', '--experimental-vfs'], {}],
+  [['--stack-trace-limit=2', '--no-deprecation'], {}], [['--trace-deprecation', '--unhandled-rejections=warn'], {}], [['--throw-deprecation'], {}], [['--max-old-space-size=99', '--enable-source-maps'], {}], [['--use-strict', '--no-warnings'], {}], [['--expose-internals'], {}],
+  [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
+const plainly = (r) => ({ ...r, stderr: r.stderr.replace(/(\[?node:|\[|[xX] |MODULE_TIMER |process |\()\d+(?=\)|:|\]| )/g, '$1N').replace(/[\d.]+ ?ms/g, 'T') });
+for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, state], env)), plainly(run([...args, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify([args, env]));
 const piped = { input: 'console.log(__filename)' };
 assert.deepStrictEqual(run([], { BODE_IMAGE: 'need' }, piped), run([], { BODE_IMAGE: 'off' }, piped));
 
@@ -85,21 +95,25 @@ for (const [build, start] of [['need', 'off'], ['off', 'need'], ['need', 'need']
 // ---- it is of no machine and no moment (nor has it an address of this process, as those are others each time)
 const strange = fs.mkdtempSync(path.join(dir, 'strange-'));
 const canary = { CANARY_NAME: 'canary-value-of-the-environment', HOME: strange, USER: 'canary-user', LOGNAME: 'canary-user', LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', NO_COLOR: '1', COLUMNS: '77' };
+const elsewhere = path.join(strange, 'canary-binary');
+fs.copyFileSync(bin, elsewhere);
 const make = (name, env, options) => {
   const out = path.join(dir, name), r = run([], { ...env, BODE_IMAGE: `write:${out}` }, options);
   assert.strictEqual(r.status, 0, r.stderr);
   return fs.readFileSync(out);
 };
 const here = make('here', { ...process.env });
-const there = make('there', canary, { cwd: strange });
+const there = make('there', canary, { cwd: strange, program: elsewhere });
 if (!here.equals(there)) {
   let at = 0;
   while (here[at] === there[at]) at++;
   assert.fail(`the images made in two surroundings differ from byte ${at} of ${here.length} and ${there.length} on: ${here.subarray(at - 32, at + 32).toString('latin1')} | ${there.subarray(at - 32, at + 32).toString('latin1')}`);
 }
-const secret = new Set([os.hostname(), os.userInfo().username, os.homedir(), process.cwd(), path.dirname(bin), dir, ...Object.keys(canary).filter((n) => n.startsWith('CANARY')), ...Object.values(canary), ...Object.values(process.env)]);
+const secret = { 'the name of the host': os.hostname(), 'the name of the user': os.userInfo().username, 'the home directory': os.homedir(), 'the directory': process.cwd(), 'the directory of the binary': path.dirname(bin), 'the directory for the image': dir };
+for (const name in canary) { if (name.startsWith('CANARY')) secret[`the name of ${name}`] = name; secret[`${name} of the second one`] = canary[name]; }
+for (const name in process.env) secret[`the variable ${name}`] = process.env[name];
 const texts = [here.toString('latin1'), here.toString('utf16le'), here.subarray(1).toString('utf16le')];
 // (what is a word of the library, too, tells nothing; that is so for short values such as a number, and for some names)
 const lib = path.resolve(import.meta.dirname, '../lib'), words = fs.readdirSync(lib, { recursive: true }).filter((f) => f.endsWith('.js')).map((f) => fs.readFileSync(path.join(lib, f), 'utf8')).join('\n');
-for (const value of secret) if (value.length >= 4 && !words.includes(value)) for (const text of texts) assert.ok(!text.includes(value), `the image has something of this machine: a value of ${value.length} characters`);
+for (const name in secret) if (secret[name].length >= 4 && !words.includes(secret[name])) assert.ok(!texts.some((t) => t.includes(secret[name])), `the image has something of this machine: ${name}`);
 console.log(`the image is used, refused where it has to be, and has nothing of this machine: ${programs.length} programs, ${here.length >> 10} KB`);
