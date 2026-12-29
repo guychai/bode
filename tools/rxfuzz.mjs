@@ -25,7 +25,9 @@ const METHODS = 12;
 function random(seed) {
   let s = (seed * 2654435761 + 12345) >>> 0;
   const next = () => { s = (s + 0x6D2B79F5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return (t ^ (t >>> 14)) >>> 0; };
-  const below = (n) => next() % n;
+  // (as small integers: with the same number kept as a double, in `lastIndex` or as a limit, V8 takes another way through `split`, which steps over
+  // surrogate pairs where the usual one stops in between)
+  const below = (n) => next() % n | 0;
   return { below, pick: (a) => a[below(a.length)], chance: (p) => below(1000) < p * 1000 };
 }
 
