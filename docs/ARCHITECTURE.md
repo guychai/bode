@@ -125,7 +125,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
   memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
   A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
-- What lies on the native stack is taken for texts in use (`pin_texts`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
+- What lies on the native stack is taken for texts in use (`pin_stack`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
   live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
@@ -222,6 +222,9 @@ take very different amounts:
   which `throw_syntax` turns into a `RangeError`.
 - Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
   limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- A built-in function that calls JavaScript takes 3 to 10 KB of the native stack a level, in V8 1.3. Such calls end at `vm.call_floor`, where 32 MB are in
+  use (`Vm.call_check` in `invoke`): deeper than in Node by any way, but a program that calls itself without end through `push`, a getter or `toString` is not
+  twenty times as deep. The parser and what goes through nested values have the whole stack.
 - V8 has the arguments of a call on its stack, so that `f(...list)`, `apply` and their like fail with more than 125,952 (`Vm.args_check`; it goes by `--stack-size`, too). bode
   has room for more but does the same: programs count on the error, and `lib/` must not spread lists of any length either.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
@@ -282,11 +285,13 @@ Marking runs only at safepoints (calls, backward jumps, closure creation) once
 `vm.allocs >= vm.gc_threshold`. Roots: the stack, frames, handlers, `vm.intr`, the global,
 global lexicals, jobs, templates, generator saves, `vm.handles`, and what a native has in its
 local variables: numbers on the native stack and in the registers that are those of living
-objects, strings or BigInts keep them (`pin_objects`, `pin_stack`). **What is in a `Vec` is not found: a native that holds a list
+objects, strings or BigInts keep them (`stack_numbers` goes over the stack once and notes each number in a bitmap, from which
+`pin_objects` and `pin_stack` take theirs). Deep recursion makes that stack tens of megabytes long, so its size counts for when the next
+collection comes, like the living objects do. **What is in a `Vec` is not found: a native that holds a list
 of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
 stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
-handles after the native returns.
+handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
 
 ### The dead
 
