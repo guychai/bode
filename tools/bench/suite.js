@@ -132,6 +132,16 @@ bench('async/await', async (n) => { let s = 0; for (let i = 0; i < n; i++) s += 
 bench('async/function', async (n) => { const f = async (x) => x; let s = 0; for (let i = 0; i < n; i++) s += await f(i); return s; });
 bench('promise/then', async (n) => { let p = Promise.resolve(0); for (let i = 0; i < n; i++) p = p.then((v) => v + 1); return p; });
 
+// ---- Math
+for (const [name, step] of [['sin', 0.1], ['cos', 0.1], ['tan', 0.1], ['asin', 1e-9], ['acos', 1e-9], ['atan', 0.01], ['sinh', 1e-6], ['cosh', 1e-6], ['tanh', 1e-6], ['asinh', 0.1], ['acosh', 1.1],
+  ['atanh', 1e-9], ['exp', 1e-6], ['expm1', 1e-6], ['log', 0.1], ['log2', 0.1], ['log10', 0.1], ['log1p', 0.1], ['cbrt', 0.1]])
+  bench(`math/${name}`, new Function('n', `let s = 0; for (let i = 1; i <= n; i++) s += Math.${name}(i * ${step}); return s;`));
+bench('math/sin, large', (n) => { let s = 0; for (let i = 1; i <= n; i++) s += Math.sin(i * 1e12); return s; });
+bench('math/atan2', (n) => { let s = 0; for (let i = 1; i <= n; i++) s += Math.atan2(i, 1000.5); return s; });
+bench('math/hypot', (n) => { let s = 0; for (let i = 1; i <= n; i++) s += Math.hypot(i, 1000.5); return s; });
+bench('math/pow', (n) => { let s = 0; for (let i = 1; i <= n; i++) s += (i * 0.1) ** 1.3; return s; });
+bench('math/square', (n) => { let s = 0; for (let i = 1; i <= n; i++) s += (i * 0.1) ** 2; return s; });
+
 // ---- memory
 bench('gc/tree', (n) => {
   const make = (d) => (d === 0 ? { l: null, r: null } : { l: make(d - 1), r: make(d - 1) });

@@ -47,6 +47,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
 | `bigint.blood` | BigInt heap (`vm.bigints`, cells of `std.bigint.BigInt`) and BigInt abstract ops |
+| `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
 | `regexp_parse.blood` | RegExp pattern parser (all modes, early errors) and range-set helpers |
@@ -275,6 +276,17 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `create_data_prop_or_throw`, `length_of`, `get_index`/`set_index`, `get_method`, `call`/`construct`,
 `get_iterator`/`iter_step`/`iter_close`, `iter_result`, `get_prototype_from_ctor`,
 `array_species_create`, `to_*` conversions.
+
+### Math
+
+`b_math.blood` has the functions that are no single instruction. Their results are those of V8 to the last bit, so they follow fdlibm operation by operation, and none may be
+put in another order, however equal it looks: that changes the last digit of some results. There is one of each. The interpreter, machine code and callbacks all come to
+`native_math`, and nothing of Math is calculated while compiling. SQLite's functions and WebAssembly have nothing to do with them.
+
+`x ** y` and `Math.pow` are both `js_pow`: Node takes these from the C library, and so do we, except for squares and roots, which are one instruction. Constants are put together
+by `exact_pow` while compiling only if they are integers and the result is exact, so that it does not matter which library the machine has.
+
+`node tools/mathfuzz.mjs` compares all of it with Node, also `String`, `toFixed`, `toString(radix)` and the like.
 
 ## GC
 
