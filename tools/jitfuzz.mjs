@@ -139,7 +139,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : r.int(d > 2 ? 15 : 143);
+    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : r.int(d > 2 ? 15 : 145);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -399,6 +399,13 @@ class Maker {
           () => `z = new Array(${m()}.size).length`, () => `z = ${m()}.text.${r.of(['trim', 'trimStart', 'trimEnd', 'toLowerCase'])}()`, () => `z = ${m()}.size * ${r.of(['0', '-3', '7'])}`, () => `z = ${m()}.text.indexOf(${m()}.find)`,
           () => `z = String(${m()}.text)`, () => `z = ${m()}.list[${m()}.size & 3]`, () => `${m()}.list[${m()}.size & 7] = j`, () => `z = ${m()}.text[${m()}.size]`])();
         return `${pad}if (works++ < 300) { let k = 1, p = 2.5, t = "t", g = w0; for (let j = 0; j < ${r.of([30, 80])}; j++) { const at = j < ${r.of([10, 25, 60])} ? j % ${few} : j % 9, w = WORKS[at]; try { ${e()}; log(z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } ${some.map((v) => ({ k: 'k = (k + 3) & 15;', p: 'p += 0.5;', t: 't = w.text;', g: 'g = w;' })[v]).join(' ')} if (j % 9 === 8) log(${some.map((v) => (v === 'g' ? 'g.k' : v)).join(' + "," + ')}); } }\n`;
+      }
+      case 143: case 144: { // lists that grow by copies in a loop, from beginnings and to lengths that change
+        const list = (n) => `[${Array.from({ length: n }, () => r.of(['m', 'i', 'x', 's', '1.5', 'null', 'own[0]'])).join(', ')}]`, i = this.names++;
+        const from = () => r.of([() => list(r.int(5)).replaceAll('i', 'm'), () => list(r.int(4)).replaceAll('i', 'm'), () => 'own', () => '[...own]']);
+        const more = () => r.of([() => '[...l, i]', () => '[...l, own[i]]', () => '[...l, arguments[i]]', () => '[i, ...l]', () => `[...l, ${list(1 + r.int(3)).slice(1, -1)}]`, () => '[...l, ...own]', () => '[...l]'])();
+        const start = r.chance(0.5) ? from()() : `m ${r.of(['> 3', '& 1', '% 3 === 0'])} ? ${from()()} : ${from()()}`, step = r.chance(0.7) ? `l = ${more()};` : `if (i ${r.of(['& 1', '> 2', '=== n - 1'])}) l = ${more()}; else l = ${more()};`;
+        return `${pad}{ const grow${i} = function (n, m, ...own) { let l = ${start}; for (let i = ${r.int(4)}; i < n; i++) { ${step} if (l.length > 40) break; } return l; }, all = []; for (let j = 0; j < ${r.of([30, 90])}; j++) { const l = grow${i}(j < ${r.of([10, 40])} ? ${r.int(6)} : j % ${2 + r.int(6)}, j ${r.of(['', '& 3', '>> 4'])}, ${r.of(['x', 'x, j', 'j, s, null', '1, 2, 3, j', '...LISTS[1]'])}); all.push(l.map((v) => typeof v === "object" ? 0 : String(v)).join()); } log(all.join(" ")); }\n`;
       }
       case 133: case 134: { // constants of scopes that nothing is around
         const o = () => r.of(['OWNS[j % 5]', 'OWNS[j % 5]', 'OWNS[1]', 'OWNS[j & 1]', 'OWN(j)']), m = () => r.of(['get', 'text', 'call', 'late', 'turn', 'loop', 'inner', 'count', 'make', 'name', 'tick']);
