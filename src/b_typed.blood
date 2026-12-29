@@ -13,23 +13,29 @@ pub const TA_NOT_NUMERIC: u64 = 0xFFFFFFFFFFFFFFFF
 /// `ta_key_index` result for numeric keys that are never valid indices ("-0", "1.5", ...).
 pub const TA_BAD_INDEX: u64 = 0xFFFFFFFFFFFFFFFE
 
-/// Live view of a typed array. `len` is in elements (0 when out of bounds).
+/// Live view of a typed array. `len` is in elements (0 when out of bounds). Nobody may write to an `immutable` one.
 @derive(Copy)
-pub struct TaView { buffer: u32, slot: u32, kind: u8, offset: u64, len: u64, tracks: bool, oob: bool }
+pub struct TaView { buffer: u32, slot: u32, kind: u8, offset: u64, len: u64, tracks: bool, oob: bool, immutable: bool }
 
 // ---------------------------------------------------------------- object model
 
 pub fn Vm.is_typed_array(vm: Vm, o: u32) -> bool { vm.objs[o.to_u64()].kind is .TypedArray { .. } }
 
 pub fn Vm.ta_view(vm: Vm, o: u32) -> TaView {
-    let none = TaView { buffer: NONE, slot: 0, kind: 0, offset: 0, len: 0, tracks: false, oob: true }
+    let none = TaView { buffer: NONE, slot: 0, kind: 0, offset: 0, len: 0, tracks: false, oob: true, immutable: false }
     let .TypedArray { buffer, kind, offset, len, tracks } = vm.objs[o.to_u64()].kind else { return none }
     let .ArrayBuffer { slot, detached, .. } = vm.objs[buffer.to_u64()].kind else { return none }
     let bl = vm.bufs.data[slot.to_u64()].len()
     let size = ta_elem_size(kind)
-    let oob = detached || offset > bl || (!tracks && offset + len * size > bl)
+    let immutable = detached && vm.is_immutable_buffer(buffer)
+    let oob = (detached && !immutable) || offset > bl || (!tracks && offset + len * size > bl)
     let n = if oob { 0 } else if tracks { (bl - offset) / size } else { len }
-    TaView { buffer, slot, kind, offset, len: n, tracks, oob }
+    TaView { buffer, slot, kind, offset, len: n, tracks, oob, immutable }
+}
+
+/// Whether typed array `o` is one of those that nobody may write to.
+pub fn Vm.ta_is_immutable(vm: Vm, o: u32) -> bool {
+    if vm.objs[o.to_u64()].kind is .TypedArray { buffer, .. } { vm.is_immutable_buffer(buffer) } else { false }
 }
 
 /// What the getters `buffer`, `byteLength`, `byteOffset` and `length` would give for typed array `o`, without calling them.
@@ -91,17 +97,20 @@ pub fn Vm.ta_set(mut vm: Vm, o: u32, i: u64, v: Value) needs { Io } fails { Thro
 /// Stores raw element bits; ignored when the index is out of range.
 priv fn Vm.ta_store(mut vm: Vm, o: u32, i: u64, bits: u64) {
     let t = vm.ta_view(o)
-    if i >= t.len { return }
+    if i >= t.len || t.immutable { return }
     let size = ta_elem_size(t.kind)
     vm.raw_store(t.slot, t.offset + i * size, size, bits, true)
 }
 
 /// [[DefineOwnProperty]] for a numeric key.
 pub fn Vm.ta_define(mut vm: Vm, o: u32, i: u64, d: Desc) -> bool needs { Io } fails { Throw } {
-    if i >= vm.ta_view(o).len { return false }
-    if d.has_configurable && !d.configurable { return false }
+    let t = vm.ta_view(o)
+    if i >= t.len { return false }
     if d.has_enumerable && !d.enumerable { return false }
     if d.is_accessor() { return false }
+    // what cannot change can only be defined as it is
+    if t.immutable { return !(d.has_configurable && d.configurable) && !(d.has_writable && d.writable) && (!d.has_value || vm.same_value(d.value, vm.ta_get(o, i))) }
+    if d.has_configurable && !d.configurable { return false }
     if d.has_writable && !d.writable { return false }
     if d.has_value { vm.ta_set(o, i, d.value)? }
     true
@@ -116,12 +125,41 @@ pub fn Vm.ta_is_fixed(vm: Vm, o: u32) -> bool {
 }
 
 /// ValidateTypedArray: throws unless `v` is an in-bounds typed array.
-pub fn Vm.ta_validate(mut vm: Vm, v: Value) -> TaView needs { Io } fails { Throw } {
+pub fn Vm.ta_validate(mut vm: Vm, v: Value) -> TaView needs { Io } fails { Throw } { vm.ta_validate_for(v, TW_ANY, false)? }
+
+// Who asks for a typed array, for messages: a method by its number in `ta_method`, or
+const TW_OF: u32 = 100
+const TW_FROM: u32 = 101
+const TW_CONSTRUCT: u32 = 102
+const TW_ANY: u32 = 103
+/// and an operation of Atomics from here on.
+pub const TW_ATOMICS: u32 = 200
+
+/// The same for `who`; `writes` says that it is going to change elements.
+pub fn Vm.ta_validate_for(mut vm: Vm, v: Value, who: u32, writes: bool) -> TaView needs { Io } fails { Throw } {
     let .Obj(o) = v else { fail vm.throw_type("this is not a typed array") }
     if !vm.is_typed_array(o) { fail vm.throw_type("this is not a typed array") }
     let t = vm.ta_view(o)
-    if t.oob { fail vm.throw_type("Cannot perform the operation on a detached or out-of-bounds typed array") }
+    if t.oob || (writes && t.immutable) { fail vm.ta_refused(who, writes) }
     t
+}
+
+/// Why `who` cannot work on a typed array.
+priv fn Vm.ta_refused(mut vm: Vm, who: u32, writes: bool) -> Throw needs { Units } {
+    let name = match who {
+        TW_OF => "%TypedArray%.of",
+        TW_FROM => "%TypedArray%.from",
+        TW_CONSTRUCT => "Construct",
+        TW_ANY => "the operation",
+        _ => if who >= TW_ATOMICS { "Atomics.${atomics_name(who - TW_ATOMICS)}" } else { typed_method_name(who) },
+    }
+    vm.throw_type("Cannot perform $name on a detached or out-of-bounds${if writes && vm.immutables { " or immutable" } else { "" }} ArrayBuffer")
+}
+
+/// The name of method `m` of %TypedArray%.prototype for messages.
+priv fn typed_method_name(m: u32) -> str {
+    for (name, _, id) in TYPED_METHODS { if id == m + 30 { return "%TypedArray%.prototype.$name" } }
+    ""
 }
 
 // ---------------------------------------------------------------- creation
@@ -145,18 +183,18 @@ pub fn Vm.ta_same_type(mut vm: Vm, kind: u8, len: u64) -> u32 needs { Io } fails
 }
 
 /// TypedArrayCreateFromCtor. `need` is the minimum length (0 when args are not a single length).
-priv fn Vm.ta_from_ctor(mut vm: Vm, ctor: Value, move args: Vec<Value>, need: u64) -> u32 needs { Io } fails { Throw } {
+priv fn Vm.ta_from_ctor(mut vm: Vm, ctor: Value, move args: Vec<Value>, need: u64, who: u32, writes: bool) -> u32 needs { Io } fails { Throw } {
     let r = vm.construct(ctor, args, ctor)?
-    let t = vm.ta_validate(r)?
+    let t = vm.ta_validate_for(r, who, writes)?
     if t.len < need { fail vm.throw_type("Derived typed array constructor created an array which was too small") }
     r.obj_id()
 }
 
-/// TypedArraySpeciesCreate
-priv fn Vm.ta_species(mut vm: Vm, o: u32, kind: u8, move args: Vec<Value>, need: u64) -> u32 needs { Io } fails { Throw } {
+/// TypedArraySpeciesCreate for method `m`; only `subarray` does not write to what it makes.
+priv fn Vm.ta_species(mut vm: Vm, o: u32, kind: u8, move args: Vec<Value>, need: u64, m: u32) -> u32 needs { Io } fails { Throw } {
     let dflt = vm.proto_of(I_TA_CTORS + kind.to_u64())
     let ctor = vm.species_ctor(o, dflt)?
-    let r = vm.ta_from_ctor(ctor, args, need)?
+    let r = vm.ta_from_ctor(ctor, args, need, m, m != 24)?
     if ta_is_big(vm.ta_view(r).kind) != ta_is_big(kind) {
         fail vm.throw_type("Content type of species result does not match")
     }
@@ -196,7 +234,7 @@ priv fn Vm.ta_construct(mut vm: Vm, kind: u8, a0: Value, a1: Value, a2: Value, n
     let size = ta_elem_size(kind)
     if vm.is_typed_array(src) {
         let s = vm.ta_view(src)
-        if s.oob { fail vm.throw_type("Cannot construct from a detached or out-of-bounds typed array") }
+        if s.oob { fail vm.ta_refused(TW_CONSTRUCT, false) }
         let r = vm.ta_alloc(kind, s.len, proto)?
         if ta_is_big(kind) != ta_is_big(s.kind) { fail vm.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
         vm.ta_copy_elems(vm.ta_view(r), 0, s)
@@ -207,7 +245,7 @@ priv fn Vm.ta_construct(mut vm: Vm, kind: u8, a0: Value, a1: Value, a2: Value, n
         if offset % size != 0 { fail vm.throw_range("start offset of ${ta_name(kind)} should be a multiple of $size") }
         let len = if a2 is .Undef { 0 } else { vm.to_index(a2)? }
         let .Some(b) = vm.buffer_info(a0) else { return .Undef }
-        if b.detached { fail vm.throw_type("Cannot construct a typed array on a detached ArrayBuffer") }
+        if b.detached { fail vm.throw_type("Cannot perform Construct on a detached ArrayBuffer") }
         let tracks = false
         if a2 is .Undef {
             if b.resizable {
@@ -425,7 +463,7 @@ pub fn Vm.native_typed(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
     if k == 13 { return vm.ta_static_from(this, a0, a1, a2)? }
     if k == 14 {
         if !vm.is_constructor(this) { fail vm.throw_type("TypedArray.of: this is not a constructor") }
-        let r = vm.ta_from_ctor(this, [.Num(argc.to_f64())], argc)?
+        let r = vm.ta_from_ctor(this, [.Num(argc.to_f64())], argc, TW_OF, true)?
         vm.handles.push(.Obj(r))
         for i in 0..argc { vm.ta_set(r, i, vm.arg(base, argc, i))? }
         return .Obj(r)
@@ -458,7 +496,7 @@ priv fn Vm.ta_static_from(mut vm: Vm, c: Value, source: Value, mapfn: Value, thi
         vm.handles.push(.Obj(src))
         len = vm.length_of(src)?
     }
-    let r = vm.ta_from_ctor(c, [.Num(len.to_f64())], len)?
+    let r = vm.ta_from_ctor(c, [.Num(len.to_f64())], len, TW_FROM, true)?
     vm.handles.push(.Obj(r))
     for i in 0..len {
         let v = if iterable { vals[i] } else { vm.get_index(src, i)? }
@@ -470,13 +508,14 @@ priv fn Vm.ta_static_from(mut vm: Vm, c: Value, source: Value, mapfn: Value, thi
 
 /// %TypedArray%.prototype.set
 priv fn Vm.ta_method_set(mut vm: Vm, o: u32, source: Value, offset_v: Value) needs { Io } fails { Throw } {
+    if vm.ta_is_immutable(o) { fail vm.ta_refused(20, true) }
     let offset = vm.to_integer(offset_v)?
     if offset < 0.0 { fail vm.throw_range("offset is out of bounds") }
     let t = vm.ta_view(o)
-    if t.oob { fail vm.throw_type("Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer") }
+    if t.oob { fail vm.ta_refused(20, true) }
     if source is .Obj(so) && vm.is_typed_array(so) {
         let s = vm.ta_view(so)
-        if s.oob { fail vm.throw_type("Cannot perform %TypedArray%.prototype.set on a detached or out-of-bounds ArrayBuffer") }
+        if s.oob { fail vm.ta_refused(20, true) }
         if ta_is_big(s.kind) != ta_is_big(t.kind) { fail vm.throw_type("Cannot mix BigInt and other types, use explicit conversions") }
         if s.len.to_f64() + offset > t.len.to_f64() { fail vm.throw_range("offset is out of bounds") }
         vm.ta_copy_elems(t, offset.to_u64(), s)
@@ -514,12 +553,13 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let fin = vm.relative_index(a1, t.len, t.len)?
             args.push(.Num((if fin > first { fin - first } else { 0 }).to_f64()))
         }
-        return .Obj(vm.ta_species(o, t.kind, args, 0)?)
+        return .Obj(vm.ta_species(o, t.kind, args, 0, m)?)
     }
     if m == 23 || m == 27 {
         if !(a0 is .Undef) && !vm.is_callable(a0) { fail vm.throw_type("The comparison function must be either a function or undefined: ${vm.describe(a0)}") }
     }
-    let t = vm.ta_validate(this)?
+    // copyWithin, fill, reverse and sort write
+    let t = vm.ta_validate_for(this, m, m == 1 || m == 4 || m == 19 || m == 23)?
     let len = t.len
     let size = ta_elem_size(t.kind)
     // callback methods
@@ -540,7 +580,7 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let fin = vm.relative_index(a2, len, len)?
             let count = std.num.min(if fin > from { fin - from } else { 0 }, len - to)
             if count > 0 {
-                let n = vm.ta_validate(this)?
+                let n = vm.ta_validate_for(this, m, true)?
                 let hi = std.num.max(from, to)
                 if hi < n.len {
                     count = std.num.min(count, n.len - hi)
@@ -569,7 +609,7 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let bits = vm.value_to_raw(t.kind, a0)?
             let first = vm.relative_index(a1, len, 0)?
             let fin = vm.relative_index(a2, len, len)?
-            let n = vm.ta_validate(this)?
+            let n = vm.ta_validate_for(this, m, true)?
             fin = std.num.min(fin, n.len)
             if fin > first { fill_elems(mut vm.bufs.data[n.slot.to_u64()][n.offset + first * size..n.offset + fin * size], size, bits) }
             this
@@ -586,7 +626,7 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
                 if vm.to_boolean(r) { kept.push(v) } else { vm.handles.truncate(h) }
             }
             let n = kept.len()
-            let r = vm.ta_species(o, t.kind, [.Num(n.to_f64())], n)?
+            let r = vm.ta_species(o, t.kind, [.Num(n.to_f64())], n, m)?
             vm.handles.push(.Obj(r))
             for i in 0..n { vm.ta_set(r, i, kept[i])? }
             .Obj(r)
@@ -660,7 +700,7 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
         },
         // map
         16 => {
-            let r = vm.ta_species(o, t.kind, [.Num(len.to_f64())], len)?
+            let r = vm.ta_species(o, t.kind, [.Num(len.to_f64())], len, m)?
             vm.handles.push(.Obj(r))
             for i in 0..len {
                 let v = vm.ta_get(o, i)
@@ -702,10 +742,10 @@ priv fn Vm.ta_method(mut vm: Vm, m: u32, this: Value, a0: Value, a1: Value, a2: 
             let first = vm.relative_index(a0, len, 0)?
             let fin = vm.relative_index(a1, len, len)?
             let count = if fin > first { fin - first } else { 0 }
-            let r = vm.ta_species(o, t.kind, [.Num(count.to_f64())], count)?
+            let r = vm.ta_species(o, t.kind, [.Num(count.to_f64())], count, m)?
             if count == 0 { return .Obj(r) }
             vm.handles.push(.Obj(r))
-            let s = vm.ta_validate(this)?
+            let s = vm.ta_validate_for(this, m, false)?
             fin = std.num.min(fin, s.len)
             let d = vm.ta_view(r)
             if d.kind == s.kind {
