@@ -1741,6 +1741,7 @@ Many machines in the cloud have no keys. There the region is a file in memory th
   no other writable mapping of it can be made, and that of the region cannot become one. Then it is closed. A child that starts a program inherits neither the file nor the mappings.
   Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
 - `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
+- Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
 - `--jitless` and `BODE_JIT=off` make none of this.
 
 Where the system refuses that too (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
