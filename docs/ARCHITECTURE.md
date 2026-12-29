@@ -168,7 +168,9 @@ several runs, taking turns). Measure before and after a change to anything below
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+  code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
+  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
