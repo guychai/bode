@@ -75,6 +75,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
+node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 node tools/gen_warm.mjs ./bode                            # not a test: what an engine made from a template has compiled ahead; after large changes of what `lib/` runs at a worker's start

@@ -17,14 +17,20 @@ const walk = (program) => new Map(JSON.parse(execFileSync(program, [resolve(root
 const node = walk(process.execPath), bode = walk(bin);
 
 const found = [];
-// what is missing or too much is told once, without what is in it
-const told = (set, what) => { for (let i = what.length; (i = Math.max(what.lastIndexOf('.', i - 1), what.lastIndexOf('[', i - 1), what.lastIndexOf(' ', i - 1))) > 0;) if (set.has(what.slice(0, i))) return true; return false; };
+// what is missing, too much or of another kind is told once, without what is in it
 const missing = new Set(), extra = new Set();
+const told = (set, what) => { for (let i = what.length; (i = Math.max(what.lastIndexOf('.', i - 1), what.lastIndexOf('[', i - 1), what.lastIndexOf(' ', i - 1))) > 0;) if (set.has(what.slice(0, i))) return true; return false; };
+const note = (set, what) => set.add(what).add(what.replace(/ itself$/, ''));
 for (const [what, text] of node) {
   if (typeof text !== 'string') continue;
-  if (!bode.has(what)) { if (!told(missing, what)) found.push(`missing ${what}`); missing.add(what); } else if (bode.get(what) !== text) found.push(`differs ${what}: ${text} | ${bode.get(what)}`);
+  const ours = bode.get(what);
+  if (ours === undefined) { if (!told(missing, what)) found.push(`missing ${what}`); note(missing, what); } else if (ours !== text) {
+    found.push(`differs ${what}: ${text} | ${ours}`);
+    const inner = what.endsWith(' itself') ? what.replace(/ itself$/, '.__proto__') : what;
+    missing.add(inner); extra.add(inner);
+  }
 }
-for (const what of bode.keys()) if (!node.has(what)) { if (!told(extra, what) && !what.endsWith(' order')) found.push(`extra ${what}`); extra.add(what); }
+for (const what of bode.keys()) if (!node.has(what)) { if (!told(extra, what) && !what.endsWith(' order')) found.push(`extra ${what}`); note(extra, what); }
 for (const [what, keys] of node) {
   if (typeof keys === 'string' || !bode.has(what)) continue;
   const theirs = keys.filter((k) => bode.get(what).includes(k)), ours = bode.get(what).filter((k) => keys.includes(k));
