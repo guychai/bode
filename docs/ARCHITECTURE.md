@@ -655,6 +655,11 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   with its engine. Closing one of another thread gives `EBADF`, and `BODE_THREADS=log` prints a line for it: such a line without
   a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
+- **No engine ends before the threads that it started.** A thread tells of its end by writing to a descriptor of its parent, which frees the thread's block (`EN_*`) then. If the parent were gone,
+  that number could be another worker's socket or end by now: messages would be garbled, and blocks freed while a thread starts with them. `terminate()` can stop the parent's JavaScript
+  after any call, also the one that has just started or joined a thread, and with a full heap no JavaScript runs at all. So the engine itself has the list (`children`), and `end_threads` stops
+  them and waits, on all ways. `EN_STOP` tells them, and their socket is shut down if they wait for something. `tests/smoke/worker_parents.js` and `tools/threadstress.mjs` look for threads
+  and descriptors that are left.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
   then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Free memory of the C library goes back to the system when half of
