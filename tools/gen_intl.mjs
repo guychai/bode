@@ -87,13 +87,20 @@ function lettersOf(parts, name, h24, options, loose, n) {
   }).join("");
 }
 
+const ZONE_NAMES = ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"];
+/** Those with a zone's name: lists of hour, minutes and seconds for both cycles, and which list is for which name, first with minutes of "2-digit", then "numeric". */
+function zonedClocks(cycles, of) {
+  const lists = ["2-digit", "numeric"].flatMap((minute) => ZONE_NAMES.map((timeZoneName) => cycles.flatMap((cycle) => [{}, { minute }, { minute, second: minute }].map((o) => of({ hour: "numeric", ...o, ...cycle, timeZoneName }))).join("|")));
+  const zoned = uniq(lists);
+  return { zoned: zoned.map((l) => l.split("|")), zonedBy: lists.map((l) => zoned.indexOf(l).toString(36)).join("") };
+}
 /** The patterns for times of the day. */
 function clocks(L, n, calendar = "gregory") {
   const cycles = [{ hour12: true }, { hourCycle: "h23" }], smaller = [{}, { minute: "2-digit" }, { minute: "2-digit", second: "2-digit" }], of = (o) => pattern(L, n, { calendar, ...o });
   return {
     times: [...[...cycles, { hour12: true, dayPeriod: "short" }].flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle }))), of({ minute: "numeric", second: "numeric" })],
     timeStyles: cycles.map((cycle) => ["full", "long", "medium", "short"].map((timeStyle) => of({ timeStyle, ...cycle }))),
-    zoned: cycles.flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle, timeZoneName: "short" }))),
+    ...zonedClocks(cycles, of),
     // minutes asked for as "numeric" may come with hours of two digits
     numericTimes: cycles.flatMap((cycle) => [{ minute: "numeric" }, { minute: "numeric", second: "numeric" }].map((o) => of({ hour: "numeric", ...o, ...cycle }))),
   };
@@ -111,7 +118,7 @@ function dates(L, n) {
     components.push(pattern(L, n, o));
   }
   const styles = ["full", "long", "medium", "short"], dateStyles = styles.map((dateStyle) => pattern(L, n, { dateStyle })), h12 = new Intl.DateTimeFormat(L, { hour: "numeric" }).resolvedOptions().hour12 ? 1 : 0;
-  const { times, timeStyles, zoned, numericTimes } = clocks(L, n);
+  const { times, timeStyles, zoned, zonedBy, numericTimes } = clocks(L, n);
   const glue = (whole, d, t) => { const g = whole.replace(/HH/g, "H").replace(d, "{1}").replace(t.replace(/HH/g, "H"), "{0}"); return g.includes("{1}") && g.includes("{0}") ? g : "{1} {0}"; }; // or a pattern made for just these fields
   const time = times[h12 ? 1 : 4], hm = { hour: "numeric", minute: "2-digit", hour12: !!h12 };
   if (h12 === 0) { delete hm.hour12; hm.hourCycle = "h23"; }
@@ -124,7 +131,7 @@ function dates(L, n) {
     const { month, day, ...rest } = dayAndTime, whole = new Intl.DateTimeFormat(L, { ...base, ...dayAndTime }).formatRange(date, late), t = new Intl.DateTimeFormat(L, { ...base, ...rest }).formatRange(date, late);
     return `{1}${/[\s,،]*$/.exec(whole.slice(0, whole.indexOf(t)))[0]}{0}`;
   })();
-  return { components, times, dateStyles, timeStyles, zoned, styleGlue, partGlue, h12, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numericTimes, range, rangeGlue, ranges: ranges(L, n) };
+  return { components, times, dateStyles, timeStyles, zoned, zonedBy, styleGlue, partGlue, h12, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numericTimes, range, rangeGlue, ranges: ranges(L, n) };
 }
 
 /**
@@ -277,7 +284,7 @@ const january = Date.UTC(2026, 0, 15, 12), july = Date.UTC(2026, 6, 15, 12);
 const zoneName = (L, timeZone, timeZoneName, t) => new Intl.DateTimeFormat(L, { timeZone, timeZoneName, hour: "numeric" }).formatToParts(t).find((p) => p.type === "timeZoneName").value;
 const offsetOf = (zone, t) => { const m = /GMT(?:([+-])(\d+):(\d+))?/.exec(zoneName("en", zone, "longOffset", t)); return m[1] ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + +m[3]) : 0; };
 function zones(L) {
-  const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace("5", "{0}")), zoneName(L, "Asia/Kolkata", "longOffset", 0).includes(":") ? ":" : "."], table = {};
+  const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), zoneName(L, "Asia/Kolkata", "longOffset", 0).includes(":") ? ":" : "."], table = {};
   for (const [group, zone] of Object.entries(ZONES)) {
     const winter = offsetOf(zone, january) < offsetOf(zone, july) ? january : july, times = offsetOf(zone, january) === offsetOf(zone, july) ? [january] : [winter, winter === january ? july : january];
     const own = (style) => times.map((t) => { const v = zoneName(L, zone, style, t); return v === zoneName(L, zone, "shortOffset", t) || v === zoneName(L, zone, "longOffset", t) ? 0 : v; });
@@ -517,7 +524,8 @@ function calendarData(L, cal, n) {
   Object.assign(out, { components, ranges, dateStyles, styleGlue, partGlue });
   // the times of day, where they are not as in the Gregorian calendar
   const clock1 = clocks(L, n, cal), clock0 = (n.clocks ??= clocks(L, n));
-  for (const k of Object.keys(clock1)) if (clock1[k].join() !== clock0[k].join()) out[k] = clock1[k];
+  for (const k of Object.keys(clock1)) if (String(clock1[k]) !== String(clock0[k])) out[k] = clock1[k];
+  if (out.zoned || out.zonedBy) { out.zoned = clock1.zoned; out.zonedBy = clock1.zonedBy; }
   // numbers in the digits of a script of their own
   const eleventh = partsAt({ dateStyle: "long" }, timeOf(cal, year, 2, 11)).find((p) => p.type === "day")?.value;
   const between = format({ dateStyle: "short" }).formatRange(start, ends[0]), [a, b] = [start, ends[0]].map((t) => format({ dateStyle: "short" }).format(t));
