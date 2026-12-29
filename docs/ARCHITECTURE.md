@@ -680,12 +680,14 @@ there are templates of engines, below. Processes stay the default until threads 
     anew; an old one costs time and nothing else.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
 - **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
-  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
+  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`). With `ulimit -v 3000000`
+  16 threads fit; Node starts one, and the second ends the program.
 - **Native addons and `node:ffi`** know their engine by a word that each thread has for itself: see "Several engines" under "Native addons".
-- **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+- **Out of memory.** A worker that reaches its limit ends by unwinding, whatever it filled its memory with, and `Worker` tells `ERR_WORKER_OUT_OF_MEMORY`. In Node that depends on what was being made: one array that
+  grows, for example, ends the whole program there.
+- **Not contained,** in Node neither: what ends the process in one engine ends all, that is a crash, a failed check of Blood's, and memory that the system does not give. (`exit(70)` belongs to modes for tests.)
 - **Where processes are still better.** When this list is empty the switch and the processes can go.
-  - A crash of bode in a worker, or a full table, ends the program and not only the worker.
-  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`, where 40 processes do.
+  - A crash of bode in a worker ends the program and not only the worker, as in Node.
   - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
   Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star

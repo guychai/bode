@@ -28,6 +28,10 @@ pub const HOST_END: u64 = 16
 pub const WORK_IDLE: u8 = 0
 /// Queued or running.
 pub const WORK_QUEUED: u8 = 1
+/// Done, or taken back before a thread began with it, and the addon has not been told: the program may be stopped in between, so this
+/// is what the end of the environment goes by.
+pub const WORK_DONE: u8 = 2
+pub const WORK_CANCELLED: u8 = 3
 
 /// napi_async_work, or a uv_queue_work when `env` is NONE.
 pub struct NapiWork {
@@ -43,7 +47,7 @@ pub struct NapiWork {
 }
 
 /// The main thread's part of a thread-safe function; `at` is the block that all threads use.
-pub struct NapiTsfn { at: u64, env: u32, used: bool, func: Value, call_js: u64, finalize: u64, data: u64, wrap: Value, closing: bool, taken: u64 }
+pub struct NapiTsfn { at: u64, env: u32, used: bool, func: Value, call_js: u64, finalize: u64, data: u64, wrap: Value, closing: bool, has_taken: bool, taken: u64 }
 
 /// kind: 0 napi_add_env_cleanup_hook, 1 napi_add_async_cleanup_hook, 2 a thread-safe function, 3 the end of an environment,
 /// 4 node::AddEnvironmentCleanupHook with a function to call when it is done
@@ -144,7 +148,9 @@ pub fn Vm.napi_free_work(mut vm: Vm, i: u32) {
     vm.node.napi.async.works[w].used = false
     vm.node.napi.async.works[w].wrap = .Undef
     // one that still runs is freed when it is done
-    if vm.node.napi.async.works[w].state == WORK_IDLE { vm.node.napi.async.works_free.push(i) }
+    if vm.node.napi.async.works[w].state == WORK_QUEUED { return }
+    vm.node.napi.async.works[w].state = WORK_IDLE
+    vm.node.napi.async.works_free.push(i)
 }
 
 pub fn Vm.napi_queue_work(mut vm: Vm, i: u32) needs { Io } fails { Bad, Throw } {
@@ -160,7 +166,7 @@ pub fn Vm.napi_queue_work(mut vm: Vm, i: u32) needs { Io } fails { Bad, Throw } 
 /// Takes work back that no thread has begun with.
 priv fn Vm.napi_unqueue(mut vm: Vm, i: u64) -> bool needs { Io } {
     if vm.node.napi.async.works[i].state != WORK_QUEUED || !vm.pool_cancel(i) { return false }
-    vm.node.napi.async.works[i].state = WORK_IDLE
+    vm.node.napi.async.works[i].state = WORK_CANCELLED
     true
 }
 
@@ -181,14 +187,24 @@ pub fn start_quiet_thread(start: u64, arg: u64, attr: u64) -> bool needs { Io } 
 }
 /// A thread is done with work `i`: its number for addonWorkComplete(), or -1 if it was deleted meanwhile.
 pub fn Vm.napi_work_over(mut vm: Vm, i: u64) -> Value {
+    if vm.node.napi.async.works[i].used { vm.node.napi.async.works[i].state = WORK_DONE; return .Num(i.to_f64()) }
     vm.node.napi.async.works[i].state = WORK_IDLE
-    if vm.node.napi.async.works[i].used { return .Num(i.to_f64()) }
     vm.node.napi.async.works_free.push(i.to_u32())
     .Num(-1.0)
 }
 
-/// Tells the addon that its work is done, or was cancelled.
-pub fn Vm.napi_complete(mut vm: Vm, i: u64, cancelled: bool) needs { Io } fails { Throw } {
+/// The works that the addon has not been told of.
+pub fn Vm.napi_untold(vm: Vm) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for i in 0..vm.node.napi.async.works.len() { if vm.node.napi.async.works[i].state >= WORK_DONE { out.push(.Num(i.to_f64())) } }
+    out
+}
+
+/// Tells the addon that its work is done, or was cancelled, once.
+pub fn Vm.napi_complete(mut vm: Vm, i: u64) needs { Io } fails { Throw } {
+    if i >= vm.node.napi.async.works.len() || vm.node.napi.async.works[i].state < WORK_DONE { return }
+    let cancelled = vm.node.napi.async.works[i].state == WORK_CANCELLED
+    vm.node.napi.async.works[i].state = WORK_IDLE
     let (env, complete, data) = (vm.node.napi.async.works[i].env, vm.node.napi.async.works[i].complete, vm.node.napi.async.works[i].data)
     if env == NONE {
         vm.napi_free_work(i.to_u32())
@@ -216,6 +232,7 @@ pub fn Vm.napi_tsfn_next(mut vm: Vm, i: u64) -> f64 needs { Io } {
         let count = peek64(f + TF_COUNT * 8)
         if count > 0 {
             let head = peek64(f + TF_HEAD * 8)
+            vm.node.napi.async.tsfns[i].has_taken = true
             vm.node.napi.async.tsfns[i].taken = peek64(peek64(f + TF_RING * 8) + head * 8)
             poke64(f + TF_HEAD * 8, (head + 1) % peek64(f + TF_CAPACITY * 8))
             poke64(f + TF_COUNT * 8, count - 1)
@@ -260,6 +277,7 @@ pub fn Vm.napi_tsfn_call(mut vm: Vm, i: u64) needs { Io } fails { Throw } {
     let env = vm.node.napi.async.tsfns[i].env
     let func = vm.node.napi.async.tsfns[i].func
     let call = vm.node.napi.async.tsfns[i].call_js
+    vm.node.napi.async.tsfns[i].has_taken = false
     if call == 0 {
         if func is .Obj(_) && !vm.node.napi.ending { let r = try vm.call(func, .Undef, []); vm.napi_uncaught(env, r)? }
         return
@@ -277,7 +295,8 @@ pub fn Vm.napi_tsfn_finalize(mut vm: Vm, i: u64) needs { Io } fails { Throw } {
     let f = vm.node.napi.async.tsfns[i].at
     let context = peek64(f + TF_CONTEXT * 8)
     let (env, call, finalize, data) = (vm.node.napi.async.tsfns[i].env, vm.node.napi.async.tsfns[i].call_js, vm.node.napi.async.tsfns[i].finalize, vm.node.napi.async.tsfns[i].data)
-    let left: Vec<u64> = []
+    // the program was stopped before the value could be passed on
+    let left: Vec<u64> = if vm.node.napi.async.tsfns[i].has_taken { [vm.node.napi.async.tsfns[i].taken] } else { [] }
     let _ = Native.mutex_lock(f)
     let head = peek64(f + TF_HEAD * 8)
     for k in 0..peek64(f + TF_COUNT * 8) { left.push(peek64(peek64(f + TF_RING * 8) + (head + k) % peek64(f + TF_CAPACITY * 8) * 8)) }
@@ -311,8 +330,13 @@ pub fn Vm.napi_awake(mut vm: Vm) -> Vec<Value> needs { Io } {
         let _ = Native.mutex_unlock(f)
     }
     out.push(.Undef)
-    for h in vm.node.napi.async.asyncs { if peek32(h + UV_PENDING) != 0 { poke32(h + UV_PENDING, 0); out.push(.Num(h.to_f64())) } }
+    for h in vm.node.napi.async.asyncs { if peek32(h + UV_PENDING) == UV_SENT { poke32(h + UV_PENDING, UV_NOTED); out.push(.Num(h.to_f64())) } }
     out
+}
+
+/// The program was stopped between napi_awake() and the calls of handles: they are sent again.
+pub fn Vm.napi_awake_again(vm: Vm) needs { Io } {
+    for h in vm.node.napi.async.asyncs { if peek32(h + UV_PENDING) == UV_NOTED { poke32(h + UV_PENDING, UV_SENT); wake_loop(peek64(vm.node.napi.async.uv_loop + UV_EVENT)) } }
 }
 
 // ---------------------------------------------------------------- cleanup hooks
@@ -487,8 +511,9 @@ pub fn Vm.napi_later(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad,
             let i = vm.napi_work_of(a.at(1))?
             let w = vm.node.napi.async.works[i.to_u64()].wrap
             let _ = vm.napi_handle(w)
-            if vm.napi_unqueue(i.to_u64()) { let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(-1.0)])? }
+            let back = vm.napi_unqueue(i.to_u64())
             vm.napi_free_work(i)
+            if back { let _ = vm.napi_host(HOST_WORK_CANCELLED, [.Num(-1.0)])? }
             let _ = vm.napi_host(HOST_ASYNC_DESTROY, [w])?
         },
         156 => {
@@ -534,7 +559,7 @@ pub fn Vm.napi_later(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Bad,
             poke64(at + TF_EVENT * 8, peek64(uv + UV_EVENT))
             let i: u64 = 0
             while i < vm.node.napi.async.tsfns.len() && vm.node.napi.async.tsfns[i].used { i += 1 }
-            let t = NapiTsfn { at, env: vm.node.napi.env, used: true, func: f, call_js: a.at(9), finalize: a.at(7), data: a.at(6), wrap: .Undef, closing: false, taken: 0 }
+            let t = NapiTsfn { at, env: vm.node.napi.env, used: true, func: f, call_js: a.at(9), finalize: a.at(7), data: a.at(6), wrap: .Undef, closing: false, has_taken: false, taken: 0 }
             if i == vm.node.napi.async.tsfns.len() { vm.node.napi.async.tsfns.push(t) } else { vm.node.napi.async.tsfns[i] = t }
             let _ = vm.napi_add_hook(2, 0, i)
             let w = vm.napi_host(HOST_TSFN_NEW, [.Num(i.to_f64()), r, s])?

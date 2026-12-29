@@ -6,6 +6,8 @@ const { Worker, isMainThread, workerData, parentPort } = require('worker_threads
 const own = workerData?.n ?? 0, addon = require('./build/binding.node');
 const [rounds = 6, many = 8, seed = 1] = process.argv.slice(2).map(Number);
 
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 const ways = {
   /** Everything a little, and the results are right. */
   use(done) {
@@ -28,10 +30,16 @@ const ways = {
   spin() { addon.hooks(); addon.work(5, () => {}); addon.busy(() => { for (;;); }, 10); },
   finalizers() { for (;;) { addon.finalizer({}); addon.wrap([]); addon.buffer(1); } },
   exits() { addon.work(2, () => {}); addon.calls(() => {}, 2, 0, 1); addon.hooks(); addon.busy(() => { process.exit(4); }, 10); },
+  /** Several works are done at once, and the first of them ends the thread: the others are told all the same. */
+  exitsInWork() { for (let i = 0; i < 4; i++) addon.work(0, () => { process.exit(4); }); addon.hooks(); sleep(20); },
+  throwsInWork() { for (let i = 0; i < 4; i++) addon.work(0, () => { throw new Error('wanted'); }); sleep(20); },
+  /** So are those that were taken back. */
+  exitsAfterCancel() { addon.cancels(12); process.exit(4); },
+  cancels() { if (addon.cancels(12) < 4) throw new Error('none was taken back'); setTimeout(ways.cancels, 10); },
   throws() { addon.work(2, () => {}); addon.hooks(); addon.busy(() => { throw new Error('wanted'); }, 10); },
   throwsLater() { addon.hooks(); addon.calls(() => { throw new Error('wanted'); }, 2, 0, 1); },
 };
-const ends = { use: 0, exits: 4, throws: 1, throwsLater: 1 }; // the others are stopped
+const ends = { use: 0, exits: 4, exitsInWork: 4, exitsAfterCancel: 4, throwsInWork: 1, throws: 1, throwsLater: 1 }; // the others are stopped
 
 let mistakes = 0;
 const wrong = (...what) => { mistakes++; console.log(...what); };
