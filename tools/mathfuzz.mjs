@@ -17,10 +17,15 @@ import path from 'node:path';
 const BLOCK = 1000;
 const ONE = ['abs', 'acos', 'acosh', 'asin', 'asinh', 'atan', 'atanh', 'cbrt', 'ceil', 'clz32', 'cos', 'cosh', 'exp', 'expm1', 'f16round', 'floor', 'fround', 'log', 'log10', 'log1p', 'log2', 'round', 'sign', 'sin', 'sinh', 'sqrt', 'tan', 'tanh', 'trunc'];
 const TWO = ['atan2', 'hypot', 'imul', 'max', 'min', 'pow'];
+/** A whole number of any size up to 2 ** 63, from the bits of `x`. Also -0. */
+const double = new Float64Array(1), halves = new Int32Array(double.buffer);
+const whole = (x, k) => { double[0] = x === x ? x : 0; return Math.trunc((halves[1] * 4294967296 + (halves[0] >>> 0)) / 2 ** (k % 64)); };
 const FUNCTIONS = {
   ...Object.fromEntries([...ONE, ...TWO].map((name) => [name, Math[name]])),
   hypot1: (x) => Math.hypot(x), hypot3: (x, y) => Math.hypot(x, y, x / 3), hypot5: (x, y) => Math.hypot(y, x, 0.3, y / 7, x),
-  '**': (x, y) => x ** y, '**=': (x, y) => { x **= y; return x; }, '**2': (x) => x ** 2, '**0.5': (x) => x ** 0.5, '**-1': (x) => x ** -1, '10**': (x, y) => 10 ** (Math.trunc(y) % 330), '%': (x, y) => x % y,
+  '**': (x, y) => x ** y, '**=': (x, y) => { x **= y; return x; }, '**2': (x) => x ** 2, '**0.5': (x) => x ** 0.5, '**-1': (x) => x ** -1, '10**': (x, y) => 10 ** (Math.trunc(y) % 330), '%': (x, y) => x % y, '%=': (x, y) => { x %= y; return x; },
+  'whole%': (x, y, i) => whole(x, i) % whole(y, i * 7), 'whole%=': (x, y, i) => { let r = whole(x, i); r %= whole(y, i * 7); return r; },
+  '%7': (x, y, i) => whole(x, i) % 7, '%-7': (x, y, i) => whole(x, i) % -7, '%8': (x, y, i) => whole(x, i) % 8, '%1': (x) => x % 1, '%2**32': (x, y, i) => whole(x, i) % 4294967296, '%2**53': (x, y, i) => whole(x, i) % 9007199254740992,
 };
 const TEXTS = {
   String: (x) => String(x), toString: (x, y, i) => x.toString(2 + i % 35), toFixed: (x, y, i) => x.toFixed(i % 101), toPrecision: (x, y, i) => x.toPrecision(1 + i % 100), toExponential: (x, y, i) => x.toExponential(i % 101),
@@ -91,7 +96,7 @@ function child(names, seed, count, one) {
         let h = 2;
         const twice = TWO.includes(name) || !Object.hasOwn(Math, name);
         for (const r of twice ? Array.from(xs, (x, i) => f(x, ys[i], i)) : Array.from(xs).map(Math[name])) h = mixed(h, r);
-        if (Object.hasOwn(Math, name) || name === '**') for (let i = 0; i < 20; i++) h = mixed(h, new Function(name === '**' ? `return (${literal(xs[i])}) ** ${literal(ys[i])}` : `return Math.${name}(${literal(xs[i])}, ${literal(ys[i])})`)());
+        if (Object.hasOwn(Math, name) || name === '**' || name === '%') for (let i = 0; i < 20; i++) h = mixed(h, new Function(name === '**' || name === '%' ? `return (${literal(xs[i])}) ${name} ${literal(ys[i])}` : `return Math.${name}(${literal(xs[i])}, ${literal(ys[i])})`)());
         sums.push(h >>> 0);
       }
       sums.push((text ? all(f, mixedText, xs, ys) : all(f, mixed, xs, ys)) >>> 0);
