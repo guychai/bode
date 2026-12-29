@@ -216,4 +216,48 @@ The largest share of Express is the machine code of the functions themselves, 26
 | the same from the 7,900th on | 0.59, 2.0 | 0.64, 1.9 | 0.44, 0.8 |
 
 What is longer now is that functions grow, once each, after 100,000 calls that were refused before: a piece of 60 to 90 KB takes 3 to 6 ms, and a `hello` server has four such functions, 10 ms together. Smaller
-limits did not make that clearly shorter, and `pipeline` needs the room. In runs of 8 seconds one more such stop of 4 ms came after that. Node compiles in another thread.
+limits did not make that clearly shorter, and `pipeline` needs the room. In runs of 8 seconds one more such stop of 4 ms came after that. Node compiles in another thread. The next section is about what became of these stops.
+
+# After the work on pauses
+
+Taken on 2026-12-28 at the head of `feat/pauses`. Branches within functions that are part of a larger piece of machine code are made when they are first taken ("Calls without a call" in
+[ARCHITECTURE.md](ARCHITECTURE.md)). "Streams" is the state of the section before, "before" that of `main` before both (648c308).
+
+99th percentile and longest answer in ms with all of the warm-up in which functions grow, worked out from the processor time of each request, medians of four fresh processes (Express: three), all four
+programs in turns on a machine that was busy. The window begins earlier than in the table above, at the 10,000th request (JSON the 8,000th, Express the 3,000th), as functions grow earlier in some runs:
+
+| | before | streams | now | Node |
+|---|---|---|---|---|
+| `hello`, 5,000 a second | 0.23, 3.8 | 0.52, 12.2 | 0.11, 1.0 | 0.25, 0.9 |
+| JSON in and out, 4,000 a second | 0.58, 5.4 | 0.80, 13.3 | 0.41, 1.3 | 0.24, 1.0 |
+| Express, 1,500 a second | 0.57, 2.0 | 0.60, 2.0 | 0.59, 1.9 | 0.38, 1.0 |
+
+What was left were the stops of the collector, see below. No piece of code took more than 0.93 ms in these servers:
+
+| | code, streams | code, now | compiling, ms | longest piece, ms |
+|---|---|---|---|---|
+| `hello` | 754 KB | 597 KB | 34, now 25 | 2.5, now 0.6 |
+| JSON | 1,123 KB | 685 KB | 52, now 32 | 16.3, now 0.5 |
+| Express | 1,642 KB | 1,354 KB | 52, now 55 | 0.9, now 0.9 |
+| `tsc` | 5,729 KB | 3,775 KB | 176, now 139 | 8.5, now 2.8 |
+| webpack | 28,799 KB | 15,715 KB | 969, now 601 | 18.7, now 11.0 |
+
+The times are of single runs, and a piece is sometimes interrupted by another program. `Transform` and `pipeline` are as fast as before or faster (54 and 155 ns for each piece of 64 bytes; 58 and 186 without
+the change, in the same rounds). `tsc` takes 15 MB more memory, 336 rather than 322, for the state that such branches begin with; webpack takes less. Small programs start as fast as before.
+
+## The collector's stops
+
+Taken on 2026-12-29 with values of 8 bytes in objects (`feat/merge-3`), without and with `feat/pauses`, as above; medians of three fresh processes, all in turns on a machine that was busy:
+
+| 99th percentile, longest, in ms | without | with | Node |
+|---|---|---|---|
+| `hello` | 3.54, 14.7 | 0.13, 1.1 | 0.18, 0.7 |
+| JSON in and out | 2.60, 17.8 | 0.19, 1.1 | 0.27, 0.9 |
+| Express | 0.58, 1.8 | 0.33, 1.6 | 0.28, 0.7 |
+
+What the dead leave to be done is spread over stops, now every 4,000 allocations rather than every 20,000. In Express a stop took up to 0.7 ms at one request in a hundred, which was the 99th percentile;
+now it is 0.15 ms at most. The work of all of them together is the same. A collection takes 1.2 ms rather than 1.45, as the keys of shapes that share a table are visited once. 1.1 ms of that is marking 21,000 objects,
+every 820 requests: that could only be cut up with a write barrier. `tsc` takes 283 MB with the branches and 266 without, for the same time.
+
+A later idea for those 17 MB: they are the state that branches not yet taken begin with (`Later`, `Inner`, copies of `Level`) and that of the functions in each piece (`JitFun.bodies`), in many small vectors. Exits
+are packed to 20 bytes (`jit_exits.blood`), and these could be likewise. Putting off branches only in pieces of more than 4 KB was tried: it saved nothing, and the code of webpack grew from 15 to 22 MB.
