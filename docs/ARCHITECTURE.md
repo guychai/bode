@@ -1532,6 +1532,10 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
+A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have one version more than the loop has
+(`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
+the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`).
+
 **Numbers of objects** (`CA_NUM`, and `CA_DBL` in a register for doubles). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
 time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
 any other object ends that (it may be the same object), and so does whatever goes through shared code or a call. A loop begins without
