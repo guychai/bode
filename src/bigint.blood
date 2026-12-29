@@ -2,28 +2,58 @@
 /// needs (literals, StringToBigInt, comparisons, arithmetic, ToString).
 namespace bode
 
-/// One BigInt heap cell.
-pub struct BigVal { v: std.bigint.BigInt, mark: bool, free: bool }
+/// One BigInt heap cell. `small`: its value of less than 64 bits is `n`, and `v` is zero, which takes no memory of its own. Others are in `v`.
+pub struct BigVal { v: std.bigint.BigInt, n: i64 = 0, small: bool = false, mark: bool = false, free: bool = false }
+
+/// A cell with value `v`.
+pub fn BigVal.of(move v: std.bigint.BigInt) -> BigVal {
+    if v.bit_len() < 64 { BigVal { v: std.bigint.BigInt.zero(), n: v.to_i64_wrapping(), small: true } } else { BigVal { v } }
+}
+
+/// Its value.
+pub fn BigVal.get(b: BigVal) -> std.bigint.BigInt { if b.small { std.bigint.BigInt.from_i64(b.n) } else { b.v.clone() } }
+
+/// Literals of the program that ran lately, by their text, until the next collection.
+priv const LITERALS: u64 = 256
+priv const LEAST: i64 = -9223372036854775807 - 1
 
 /// The BigInt table with a free list (swept by the GC), and how many bytes those take that the last sweep left.
-pub struct BigHeap { vals: Vec<BigVal>, free: Vec<u32>, bytes: u64 = 0 }
+pub struct BigHeap { vals: Vec<BigVal>, free: Vec<u32>, bytes: u64 = 0, literals: Vec<(u32, u32)> = [] }
 
 pub fn BigHeap.new() -> BigHeap { BigHeap { vals: [], free: [] } }
 
 /// Largest BigInt we allow, in bits: what `std.bigint` takes (V8 allows 2^30).
 pub const BIGINT_MAX_BITS: u64 = 536870912
 
-pub fn Vm.big(vm: Vm, b: u32) -> std.bigint.BigInt { vm.bigints.vals[b.to_u64()].v.clone() }
+pub fn Vm.big(vm: Vm, b: u32) -> std.bigint.BigInt { vm.bigints.vals[b.to_u64()].get() }
 
 /// Allocates a BigInt cell.
 pub fn Vm.new_bigint(mut vm: Vm, move v: std.bigint.BigInt) -> u32 {
+    if v.bit_len() < 64 { return vm.small_bigint(v.to_i64_wrapping()) }
     vm.allocs += 1 + v.bit_len() / 2048
     if vm.bigints.free.len() > 0 {
         let i = vm.bigints.free.pop() ?? 0
-        vm.bigints.vals[i.to_u64()] = BigVal { v, mark: false, free: false }
+        vm.bigints.vals[i.to_u64()] = BigVal { v }
         return i
     }
-    vm.bigints.vals.push(BigVal { v, mark: false, free: false })
+    vm.bigints.vals.push(BigVal { v })
+    (vm.bigints.vals.len() - 1).to_u32()
+}
+
+/// The same for a number that is not the least one of 64 bits.
+pub fn Vm.small_bigint(mut vm: Vm, n: i64) -> u32 {
+    vm.allocs += 1
+    if vm.bigints.free.len() > 0 {
+        let i = vm.bigints.free.pop() ?? 0
+        // (`v` of a free cell is zero)
+        let k = i.to_u64()
+        vm.bigints.vals[k].n = n
+        vm.bigints.vals[k].small = true
+        vm.bigints.vals[k].mark = false
+        vm.bigints.vals[k].free = false
+        return i
+    }
+    vm.bigints.vals.push(BigVal { v: std.bigint.BigInt.zero(), n, small: true })
     (vm.bigints.vals.len() - 1).to_u32()
 }
 
@@ -35,27 +65,35 @@ pub fn Vm.bigint_mark(mut vm: Vm, b: u32) { vm.bigints.vals[b.to_u64()].mark = t
 pub fn Vm.bigint_sweep(mut vm: Vm) {
     let n = vm.bigints.vals.len()
     vm.bigints.bytes = 0
+    vm.bigints.literals.clear()
     for i in 0..n {
         if vm.bigints.vals[i].mark {
             vm.bigints.vals[i].mark = false
             vm.bigints.bytes += 40 + vm.bigints.vals[i].v.bit_len() / 8
         } else if !vm.bigints.vals[i].free {
-            vm.bigints.vals[i] = BigVal { v: std.bigint.BigInt.zero(), mark: false, free: true }
+            if !vm.bigints.vals[i].small { vm.bigints.vals[i].v = std.bigint.BigInt.zero() }
+            vm.bigints.vals[i].free = true
             vm.bigints.free.push(i.to_u32())
         }
     }
 }
 
-pub fn Vm.bigint_is_zero(vm: Vm, b: u32) -> bool { vm.bigints.vals[b.to_u64()].v.is_zero() }
+pub fn Vm.bigint_is_zero(vm: Vm, b: u32) -> bool { let k = b.to_u64(); vm.bigints.vals[k].small && vm.bigints.vals[k].n == 0 }
 
 pub fn Vm.bigint_from_literal(mut vm: Vm, a: u32) -> u32 needs { Units } {
+    let at = a.to_u64() % LITERALS
+    if vm.bigints.literals.len() == 0 { vm.bigints.literals = Vec.filled(LITERALS, (NONE, NONE)) }
+    let (text, known) = vm.bigints.literals[at]
+    if text == a { return known }
     let s = vm.str_to_utf8(a)
-    vm.new_bigint(big_of_literal(s))
+    let b = vm.new_bigint(big_of_literal(s))
+    vm.bigints.literals[at] = (a, b)
+    b
 }
 
 pub fn Vm.bigint_to_units(vm: Vm, b: u32, radix: u32) -> Vec<u16> {
     let r = if radix < 2 || radix > 36 { 10u32 } else { radix }
-    big_units(vm.bigints.vals[b.to_u64()].v, r)
+    big_units(vm.big(b), r)
 }
 
 pub fn big_cmp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> i32 {
@@ -64,7 +102,14 @@ pub fn big_cmp(a: std.bigint.BigInt, b: std.bigint.BigInt) -> i32 {
 
 pub fn Vm.bigint_cmp(vm: Vm, a: u32, b: u32) -> i32 {
     if a == b { return 0 }
-    big_cmp(vm.bigints.vals[a.to_u64()].v, vm.bigints.vals[b.to_u64()].v)
+    let (i, j) = (a.to_u64(), b.to_u64())
+    match (vm.bigints.vals[i].small, vm.bigints.vals[j].small) {
+        (true, true) => { let (x, y) = (vm.bigints.vals[i].n, vm.bigints.vals[j].n); if x < y { -1 } else if x > y { 1 } else { 0 } },
+        // one of 64 bits or more is further from zero
+        (true, false) => if vm.bigints.vals[j].v.is_neg() { 1 } else { -1 },
+        (false, true) => if vm.bigints.vals[i].v.is_neg() { -1 } else { 1 },
+        _ => big_cmp(vm.bigints.vals[i].v, vm.bigints.vals[j].v),
+    }
 }
 
 /// Exact conversion of an integral finite f64 to a BigInt.
@@ -88,12 +133,12 @@ pub fn Vm.bigint_cmp_num(vm: Vm, a: u32, n: f64) -> i32 {
     if n == std.f64.INFINITY { return -1 }
     if n == std.f64.NEG_INFINITY { return 1 }
     let f = std.f64.trunc(n)
-    let c = big_cmp(vm.bigints.vals[a.to_u64()].v, f64_int_to_big(f))
+    let c = big_cmp(vm.big(a), f64_int_to_big(f))
     if c != 0 { return c }
     if n > f { -1 } else if n < f { 1 } else { 0 }
 }
 
-pub fn Vm.bigint_to_f64(vm: Vm, b: u32) -> f64 { vm.bigints.vals[b.to_u64()].v.to_f64() }
+pub fn Vm.bigint_to_f64(vm: Vm, b: u32) -> f64 { let k = b.to_u64(); if vm.bigints.vals[k].small { vm.bigints.vals[k].n.to_f64() } else { vm.bigints.vals[k].v.to_f64() } }
 
 /// StringToBigInt on code units; None when not a valid StringIntegerLiteral.
 pub fn units_to_big(u: [u16]) -> Option<std.bigint.BigInt> {
@@ -137,24 +182,50 @@ pub fn Vm.string_to_bigint(mut vm: Vm, s: u32) -> u32 needs { Units } {
     }
 }
 
+/// Whether that is so, and the value of cell `b`.
+@inline
+pub fn Vm.small_value(vm: Vm, b: u32) -> Option<i64> { let k = b.to_u64(); if vm.bigints.vals[k].small { .Some(vm.bigints.vals[k].n) } else { .None } }
+
+/// The lowest 64 bits of cell `b`, as two's complement.
+pub fn Vm.bigint_low(vm: Vm, b: u32) -> u64 { let k = b.to_u64(); if vm.bigints.vals[k].small { vm.bigints.vals[k].n.cast_unsigned() } else { vm.bigints.vals[k].v.to_u64_wrapping() } }
+
 pub fn Vm.bigint_neg(mut vm: Vm, b: u32) -> u32 {
+    if vm.small_value(b) is .Some(n) { return vm.small_bigint(-n) }
     let x = vm.bigints.vals[b.to_u64()].v.neg()
     vm.new_bigint(x)
 }
 
 pub fn Vm.bigint_not(mut vm: Vm, b: u32) -> u32 {
-    let x = vm.bigints.vals[b.to_u64()].v.bit_not()
+    let x = vm.big(b).bit_not()
     vm.new_bigint(x)
 }
 
 pub fn Vm.bigint_add(mut vm: Vm, a: u32, b: u32) -> u32 {
-    let x = vm.bigints.vals[a.to_u64()].v.add(vm.bigints.vals[b.to_u64()].v)
+    if vm.small_value(a) is .Some(x) { if vm.small_value(b) is .Some(y) { let n = x.checked_add(y) ?? LEAST; if n != LEAST { return vm.small_bigint(n) } } }
+    let x = vm.big_apply(.Add, a, b)
     vm.new_bigint(x)
 }
 
 pub fn Vm.bigint_add_small(mut vm: Vm, a: u32, d: i64) -> u32 {
-    let x = vm.bigints.vals[a.to_u64()].v.add(std.bigint.BigInt.from_i64(d))
+    if vm.small_value(a) is .Some(x) { let n = x.checked_add(d) ?? LEAST; if n != LEAST { return vm.small_bigint(n) } }
+    let x = vm.big(a).add(std.bigint.BigInt.from_i64(d))
     vm.new_bigint(x)
+}
+
+/// One of the operations that cannot fail, without a copy of a large operand.
+priv fn Vm.big_apply(vm: Vm, op: Op, a: u32, b: u32) -> std.bigint.BigInt {
+    let (i, j) = (a.to_u64(), b.to_u64())
+    if vm.bigints.vals[i].small {
+        let x = std.bigint.BigInt.from_i64(vm.bigints.vals[i].n)
+        if vm.bigints.vals[j].small { return apply(op, x, std.bigint.BigInt.from_i64(vm.bigints.vals[j].n)) }
+        return apply(op, x, vm.bigints.vals[j].v)
+    }
+    if vm.bigints.vals[j].small { return apply(op, vm.bigints.vals[i].v, std.bigint.BigInt.from_i64(vm.bigints.vals[j].n)) }
+    apply(op, vm.bigints.vals[i].v, vm.bigints.vals[j].v)
+}
+
+priv fn apply(op: Op, x: std.bigint.BigInt, y: std.bigint.BigInt) -> std.bigint.BigInt {
+    match op { .Add => x.add(y), .Sub => x.sub(y), .BitAnd => x.bit_and(y), .BitOr => x.bit_or(y), _ => x.bit_xor(y) }
 }
 
 /// x << n for a signed shift count (negative shifts right, flooring).
@@ -177,45 +248,43 @@ pub fn big_pow2(bits: u64) -> std.bigint.BigInt { std.bigint.BigInt.one().shl(bi
 
 /// The same as `bigint_arith` for two numbers of less than 64 bits whose result has less too, or .None.
 @overflow(wrap)
-priv fn small_arith(op: Op, p: std.bigint.BigInt, q: std.bigint.BigInt) -> Option<i64> {
-    let (n, m) = (p.bit_len(), q.bit_len())
-    if n > 63 || m > 63 { return .None }
-    let (x, y) = (p.to_i64_wrapping(), q.to_i64_wrapping())
-    match op {
-        .Add => if n < 63 && m < 63 { .Some(x + y) } else { .None },
-        .Sub => if n < 63 && m < 63 { .Some(x - y) } else { .None },
-        .Mul => if n + m <= 63 { .Some(x * y) } else { .None },
-        .Div => if y != 0 { .Some(x / y) } else { .None },
-        .Mod => if y != 0 { .Some(x % y) } else { .None },
-        .BitAnd => .Some(x & y),
-        .BitOr => .Some(x | y),
-        .BitXor => .Some(x ^ y),
-        .Shl => if y >= 0 && y < 63 && n + y.to_u64() <= 63 { .Some(x << y) } else { .None },
-        .Sar => if y >= 0 { .Some(x >> std.num.min(y, 63)) } else { .None },
-        _ => .None,
+priv fn small_arith(op: Op, x: i64, y: i64) -> Option<i64> {
+    // (LEAST for all that is too large)
+    let n = match op {
+        .Add => x.checked_add(y) ?? LEAST,
+        .Sub => x.checked_sub(y) ?? LEAST,
+        .Mul => x.checked_mul(y) ?? LEAST,
+        .Div => if y != 0 { x / y } else { LEAST },
+        .Mod => if y != 0 { x % y } else { LEAST },
+        .BitAnd => x & y,
+        .BitOr => x | y,
+        .BitXor => x ^ y,
+        .Shl => if y >= 0 && y < 63 && (x << y) >> y == x { x << y } else { LEAST },
+        .Sar => if y >= 0 { x >> std.num.min(y, 63) } else { LEAST },
+        _ => LEAST,
     }
+    if n == LEAST { .None } else { .Some(n) }
 }
 
 pub fn Vm.bigint_arith(mut vm: Vm, op: Op, a: u32, b: u32) -> Value needs { Io } fails { Throw } {
-    let (i, j) = (a.to_u64(), b.to_u64())
-    if small_arith(op, vm.bigints.vals[i].v, vm.bigints.vals[j].v) is .Some(n) { return vm.bigint_value(std.bigint.BigInt.from_i64(n)) }
+    let (p, q) = (vm.small_value(a), vm.small_value(b))
+    if p is .Some(x) { if q is .Some(y) { if small_arith(op, x, y) is .Some(n) { return .BigInt(vm.small_bigint(n)) } } }
     // the frequent ones without copies of the two
-    let r: Option<std.bigint.BigInt> = match op {
-        .Add => .Some(vm.bigints.vals[i].v.add(vm.bigints.vals[j].v)),
-        .Sub => .Some(vm.bigints.vals[i].v.sub(vm.bigints.vals[j].v)),
-        .BitAnd => .Some(vm.bigints.vals[i].v.bit_and(vm.bigints.vals[j].v)),
-        .BitOr => .Some(vm.bigints.vals[i].v.bit_or(vm.bigints.vals[j].v)),
-        .BitXor => .Some(vm.bigints.vals[i].v.bit_xor(vm.bigints.vals[j].v)),
-        .Shl | .Sar => {
+    match op {
+        .Add | .Sub | .BitAnd | .BitOr | .BitXor => { let r = vm.big_apply(op, a, b); return vm.bigint_value(r) },
+        .Shl | .Sar => if q is .Some(by) {
             // (by less than 2^20 bits, and not past the limit)
-            let by = vm.bigints.vals[j].v.to_i64_wrapping()
-            if vm.bigints.vals[j].v.bit_len() > 20 || vm.bigints.vals[i].v.bit_len() > BIGINT_MAX_BITS / 2 { .None }
-            else if (op == .Shl) == (by >= 0) { .Some(vm.bigints.vals[i].v.shl(by.abs().to_u64())) }
-            else { .Some(vm.bigints.vals[i].v.shr(by.abs().to_u64())) }
+            let i = a.to_u64()
+            if by.abs() < 0x100000 && vm.bigints.vals[i].v.bit_len() <= BIGINT_MAX_BITS / 2 {
+                let left = (op == .Shl) == (by >= 0)
+                let n = by.abs().to_u64()
+                let r = if p is .Some(x) { let x = std.bigint.BigInt.from_i64(x); if left { x.shl(n) } else { x.shr(n) } }
+                    else if left { vm.bigints.vals[i].v.shl(n) } else { vm.bigints.vals[i].v.shr(n) }
+                return vm.bigint_value(r)
+            }
         },
-        _ => .None,
+        _ => {},
     }
-    if r is .Some(v) { return vm.bigint_value(v) }
     let x = vm.big(a)
     let y = vm.big(b)
     let r = match op {
@@ -261,9 +330,19 @@ pub fn Vm.bigint_arith(mut vm: Vm, op: Op, a: u32, b: u32) -> Value needs { Io }
 }
 
 /// BigInt.asUintN / asIntN core.
+@overflow(wrap)
 pub fn Vm.bigint_as_n(mut vm: Vm, bits: u64, b: u32, signed: bool) -> Value needs { Io } fails { Throw } {
+    if bits == 0 { return .BigInt(vm.small_bigint(0)) }
+    if bits <= 64 {
+        let (low, off) = (vm.bigint_low(b), (64 - bits).to_u32())
+        if signed {
+            let n = (low << off).cast_signed() >> off.to_i64()
+            return if vm.small_value(b) is .Some(k) && k == n { .BigInt(b) } else { vm.bigint_value(std.bigint.BigInt.from_i64(n)) }
+        }
+        let n = (low << off) >> off
+        return if vm.small_value(b) is .Some(k) && k >= 0 && k.cast_unsigned() == n { .BigInt(b) } else { vm.bigint_value(std.bigint.BigInt.from_u64(n)) }
+    }
     let x = vm.big(b)
-    if bits == 0 { return vm.bigint_value(std.bigint.BigInt.zero()) }
     // values that already fit are returned unchanged
     if !x.is_neg() && x.bit_len() < bits { return .BigInt(b) }
     if x.is_neg() && signed && x.bit_len() < bits { return .BigInt(b) }
