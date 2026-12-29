@@ -1445,7 +1445,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
 to `lazy_way` in the shared code, and a note in `vm.jit.stubs` and `saves` of what it has to write home. The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
-`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Not so in code that became a part of another function. A
+`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
 (see "Memory"); without them everything is made at once, as before.
 
@@ -1523,6 +1523,14 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
   run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
+
+Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
+functions in the piece stays with its owner (`JitFun.bodies`), so that the way's code joins the versions that exist. Three things differ from a way in the function itself. The frames to be made are
+known by their place in `JitState.builds`, since labels end with the piece (`Build.kept`). Scope and `this` are read from the live closure, as what was noted when compiling may be gone. And no
+function can be left out of the piece any more, so `Level.sure` is off. A jump that is known to be taken always the same way does not end in a stub that is left at once: `JitState.went` has the
+jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`). `BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown.
+
+This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
 prints for each instruction where its code is, of which function it is and how many facts there were, for a profiler that wants to tell by source line.
