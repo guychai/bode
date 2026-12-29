@@ -654,6 +654,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   threads of that process.
   - The main thread first has all of them answer, and ends the nurseries; then it changes itself, publishes the ids that the system says it has, and waits until all have them. No worker starts meanwhile, and one
     that is starting is waited for. So whoever answers has the ids of the main thread, whatever it had before.
+  - A worker that does not answer for ten seconds is ended. It may also stop between the first answer and the change (stopped by a signal, no processor time, a disk that hangs), when the main thread has no right to end it any more. So before it
+    changes it sets up a socket for each worker with `F_SETOWN` and `F_SETSIG`: the system sends `SIGKILL` with the rights that it had then.
   - It fails closed. A worker that cannot take the ids ends itself; one that does not answer within ten seconds is killed while the program still may; if that fails, too, the call throws.
   - A place in the table is taken by the parent before the start and freed by it afterwards. `lives()` tells a process from a later one with its number by the start time, and in doubt it lives.
   - After a change the system lets nobody look into the process any more, so `chdir()` leaves the directory in the table, and new workers are started from `/proc/self/exe`, as the path may be closed to the new user.
@@ -746,7 +748,7 @@ there are templates of engines, below. Processes stay the default until threads 
   | Memory that stays after 1 / 8 / 32, MB | 15 / 17 / 32 | 5 / 22 / 28 | 5 / 37 / 145 |
   | Round trip of a message, us | 34.6 | 35.3 | 20.9 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
-  the natives `fork`, `dieWithParent`, `ignoreSignal` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
+  the natives `fork`, `dieWithParent`, `ignoreSignal`, `endWithData` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
 
