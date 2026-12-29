@@ -1089,9 +1089,13 @@ const SEEK_MOST: u64 = 256
 const SEEK_ALL: i64 = 0
 const SEEK_START: i64 = 1
 const SEEK_END: i64 = 2
+/// Anywhere, but from the end backwards.
+const SEEK_LAST: i64 = 3
+/// A place behind the end of every text.
+const SEEK_NOWHERE: i64 = 0x7FFFFFFF
 
-/// Looks for string edx in string eax where rcx says: rax is where it begins, -1 if it is not there, and -2 if the text is long. Changes rcx and rdx as
-/// well, nothing else.
+/// Looks for string edx in string eax where the lowest two bits of rcx say: rax is where it begins, -1 if it is not there, and -2 if the text is long.
+/// SEEK_ALL and SEEK_LAST begin at the place that the other bits tell. Changes rcx and rdx as well, nothing else.
 priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
     let saved = [RBX, RSI, RDI, R8, R9, R10, R11]
@@ -1102,8 +1106,13 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     let many = a.label()
     // the start or the end of a link may do (`Vm.near`)
     let whole = a.label()
+    a.mov(R11, RCX)
+    a.shr_i(R11, 2)
+    a.and_i(RCX, 3)
     a.cmp_i(RCX, SEEK_START.to_i32())
     a.jcc(CC_L, whole)
+    a.cmp_i(RCX, SEEK_LAST.to_i32())
+    a.jcc(CC_E, whole)
     a.cmp32_mi(mem(RAX, l.s_buf.to_i32()), -1)
     a.jcc(CC_E, whole)
     a.cmp32_mi(mem(RAX, l.s_next.to_i32()), 0)
@@ -1117,9 +1126,12 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     a.mov(R10, R8)
     a.sub(R10, R9)
     a.jcc(CC_L, none)
-    a.imm(RAX, 0)
     let ready = a.label()
     let all = a.label()
+    let last = a.label()
+    a.cmp_i(RCX, SEEK_LAST.to_i32())
+    a.jcc(CC_E, last)
+    a.imm(RAX, 0)
     a.cmp_i(RCX, SEEK_START.to_i32())
     a.jcc(CC_L, all)
     let end = a.label()
@@ -1130,15 +1142,32 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     a.mov(RAX, R10)
     a.jmp(ready)
     a.bind(all)
+    a.mov(RAX, R11)
+    a.cmp(RAX, R8)
+    a.cmov(CC_G, RAX, R8)
+    a.sub(R8, RAX)
     a.cmp_i(R8, SEEK_MOST.to_i32())
     a.jcc(CC_A, many)
+    a.jmp(ready)
+    a.bind(last)
+    a.mov(RAX, R11)
+    a.cmp(RAX, R10)
+    a.cmov(CC_G, RAX, R10)
+    a.cmp_i(RAX, SEEK_MOST.to_i32())
+    a.jcc(CC_A, many)
     a.bind(ready)
+    // r8: the way to the next place
+    a.imm(R8, 1)
+    a.imm(RDX, -1)
+    a.cmp_i(RCX, SEEK_LAST.to_i32())
+    a.cmov(CC_E, R8, RDX)
     let next = a.label()
     let unit = a.label()
     let other = a.label()
     a.bind(next)
+    // (without a sign: before the start is far behind the end)
     a.cmp(RAX, R10)
-    a.jcc(CC_G, none)
+    a.jcc(CC_A, none)
     a.imm(RCX, 0)
     a.bind(unit)
     a.cmp(RCX, R9)
@@ -1151,7 +1180,7 @@ priv fn Vm.jit_shared_seek(vm: Vm, mut a: Asm) {
     a.add_i(RCX, 1)
     a.jmp(unit)
     a.bind(other)
-    a.add_i(RAX, 1)
+    a.add(RAX, R8)
     a.jmp(next)
     a.bind(many)
     a.imm(RAX, -2)
@@ -1266,27 +1295,38 @@ pub fn Jc.text_case(mut c: Jc, base: u64, id: u32, upper: bool) -> u32 {
     c.pc + 1
 }
 
-/// indexOf, includes, startsWith and endsWith of a string, for one that is a string too. NONE, with nothing done but checks, if it is to be called.
-pub fn Jc.seek_text(mut c: Jc, base: u64, id: u32) -> u32 {
+/// indexOf, lastIndexOf, includes, startsWith and endsWith of a string, for one that is a string too, and the first three also with the place to begin at. NONE,
+/// with nothing done but checks, if it is to be called.
+pub fn Jc.seek_text(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
     let x = base + 2
-    if c.guess(base + 1) != TY_STR || c.guess(x) != TY_STR || !c.need_native(base, id) || !c.need(base + 1, TY_STR) || !c.need(x, TY_STR) { return NONE }
+    let last = id == N_STRING + 16
+    if c.guess(base + 1) != TY_STR || c.guess(x) != TY_STR || (argc == 2 && !c.has_index(x + 1)) { return NONE }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_STR) || !c.need(x, TY_STR) || (argc == 2 && !c.need_int(x + 1)) { return NONE }
     let s = c.reg(base + 1)
     let t = c.reg(x)
+    let from = if argc == 2 { c.reg(x + 1) } else { NO_REG }
     let d = c.take()
     let slow = c.other_way()
     c.a.mov32(RAX, s)
     c.a.mov32(RDX, t)
-    c.a.imm(RCX, match id - N_STRING { 18 => SEEK_START, 19 => SEEK_END, _ => SEEK_ALL })
+    if argc == 2 {
+        // (what is before the start is the start)
+        c.a.imm(RCX, 0)
+        c.a.test(from, from)
+        c.a.cmov(CC_NS, RCX, from)
+        c.a.shl_i(RCX, 2)
+        if last { c.a.add_i(RCX, SEEK_LAST.to_i32()) }
+    } else { c.a.imm(RCX, match id - N_STRING { 18 => SEEK_START, 19 => SEEK_END, 16 => SEEK_LAST | (SEEK_NOWHERE << 2), _ => SEEK_ALL }) }
     c.a.call_to(c.seek)
     c.a.cmp_i(RAX, -2)
     c.a.jcc(CC_E, slow)
-    if id == N_STRING + 15 {
+    if id == N_STRING + 15 || last {
         c.a.mov(d, RAX)
-        return c.done_int(3, d, 31)
+        return c.done_int(argc + 2, d, 31)
     }
     c.a.cmp_i(RAX, 0)
     c.a.setcc(CC_GE, d)
-    c.pops(3)
+    c.pops(argc + 2)
     c.push_reg(TY_BOOL, d)
     c.pc + 1
 }
