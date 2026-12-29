@@ -451,7 +451,7 @@ function tags(all) {
   }
   // names of subdivisions have up to three letters or digits after the region
   const units = [...letters, ..."0123456789"], ends = units.flatMap((a) => ["", ...units].flatMap((b) => (b === "" ? [a] : ["", ...units].map((c) => a + b + c)))), subdivisions = {};
-  for (const r of REGIONS.filter((r) => /^[A-Z]{2}$/.test(r)).map((r) => r.toLowerCase())) for (const e of ends) { const t = `en-u-rg-${r}${e}`, c = Intl.getCanonicalLocales(t)[0]; if (c !== t) subdivisions[r + e] = c.slice(8); }
+  for (const r of REGIONS.filter((r) => /^[A-Z]{2}$/.test(r)).map((r) => r.toLowerCase())) for (const e of ends) { const t = `en-u-rg-${r}${e}`, c = Intl.getCanonicalLocales(t)[0]; if (c !== t && r + e !== "yes") subdivisions[r + e] = c.slice(8); }
 
   // regions: hours, first day of the week and weekend, with the languages that differ
   const tagsOf = Object.entries(all).flatMap(([l, more]) => [l, ...more]), grouped = (entries) => { const by = {}; for (const [k, v] of entries) (by[v] ??= []).push(k); return by; };
