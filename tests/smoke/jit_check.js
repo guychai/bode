@@ -14,6 +14,22 @@ const programs = {
     for (let i = 0; i < 400; i++) { const o = kinds[i % 2].of(i); o.add(i & 7).add(1); t += o.twice; Sub.prototype.mark = i; t += o.mark ?? 1; }
     return t;
   },
+  // a function that begins with a loop: later rounds come to its first instruction, too, where its variables were taken to be undefined
+  begins() {
+    let begun = 0;
+    const f = (n) => { var x; for (;;) { if (x === undefined) { x = 0; begun++; } x++; if (x > n) return x; } };
+    const g = (n) => { let last; do { if (!last) { begun++; last = { n: 0 }; } last.n++; } while (last.n < n); return last.n; };
+    let t = f(9000) + g(9000);
+    for (let i = 0; i < 300; i++) t += f(3) + g(3);
+    return [t + f(9000) + g(9000), begun];
+  },
+  // a pattern that takes more than there is: its iterator is gone then
+  pattern() {
+    const of = (...all) => all;
+    let t = 0;
+    for (let i = 0; i < 300; i++) { const [a, b = i, c = b] = [i]; const [d, e = 1] = of(...[a, 2].slice(i & 1)).values(); t += a + b + c + d + e; }
+    return t;
+  },
   // a list that grows by a copy
   lists() {
     const f = (m, x) => { let l = m > 3 ? [x, 1, x] : []; for (let i = 0; i < m; i++) l = [...l, i]; return l.length; };
