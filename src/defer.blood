@@ -22,9 +22,10 @@ pub const NOT_COMPILED: u32 = 4294967295
 priv const SHORT_FUNCTION: u32 = 120
 priv const SHORT_PROGRAM: u64 = 1500
 
-/// For tests, BODE_DEFER: `always` lets each function of a program wait, `never` none.
+/// For tests, BODE_DEFER: `always` lets each function of a program wait, `never` none, and `keep` keeps their trees.
 pub const DEFER_ALWAYS: u8 = 1
 pub const DEFER_NEVER: u8 = 2
+pub const DEFER_KEEP: u8 = 3
 
 @derive(Copy)
 priv struct Deferred { proto: u32, fnode: u32, place: u32 }
@@ -53,6 +54,9 @@ pub struct LibraryUnit {
     asleep: Vec<u32> = []
     /// In a worker thread: the compiler is that of the template (template.blood), until a function is compiled.
     lent: bool = false
+    /// How many nodes the tree had when it was last let go, and the collections it saw before that.
+    kept: u64 = 0
+    age: u8 = 0
 }
 
 /// Whether functions of `script`, a program, may wait: not while something looks at all code.
@@ -65,6 +69,8 @@ pub fn Vm.let_defer(vm: Vm, mut c: Compiler) {
     let always = vm.tidy.defer == DEFER_ALWAYS
     c.defers = !c.is_library && vm.tidy.defer != DEFER_NEVER && vm.may_defer(c.script, always)
     c.shortest = if always { 0 } else { SHORT_FUNCTION }
+    // (the text of TypeScript is changed after it was parsed, and scripts of the engine have none)
+    c.lets_go = c.defers && c.ast.can_reparse && vm.scripts[c.script.to_u64()].src.len() == c.ast.size.to_u64() && vm.tidy.defer != DEFER_KEEP
 }
 
 /// `callee` is called where it stands: if it is a function (or `call` or `apply` of one), that does not wait.
@@ -131,6 +137,7 @@ pub fn Compiler.defer_function(mut c: Compiler, fi: u32) -> u32 {
         let f = c.ast.funcs[fi.to_u64()]
         // (what initializes a class runs with it)
         if f.kind == FK_CLASS_FIELD_INIT || f.end < f.start + c.shortest || c.ast.is_risky(f.start, f.end) { return NONE }
+        if c.lets_go && (f.body_pos == 0 || !f.simple_params && !c.can_copy(f.params)) { return NONE }
     }
     let idx = c.protos.len().to_u32()
     let p = c.described_proto(fi, c.ast.funcs[fi.to_u64()].kind)
@@ -184,6 +191,100 @@ priv fn Vm.bodies_to_skip(vm: Vm, script: u32) -> Vec<u32> {
     out
 }
 
+/// Whether parameters have nothing in them that `copy_node` leaves out.
+priv fn Compiler.can_copy(c: Compiler, params: List) -> bool {
+    let work: Vec<u32> = []
+    c.push_list(params, mut work)
+    while work.len() > 0 {
+        let n = work.pop() ?? NONE
+        if n == NONE { continue }
+        match c.node(n) {
+            .Ident(_) | .Num { .. } | .Str(_) | .BigInt(_) | .This | .Null | .True | .False => {},
+            .Array(_) | .Object(_) | .Prop { .. } | .Spread(_) | .Assign { .. } | .Member { .. } | .Index { .. } | .Unary { .. } | .Binary { .. } | .Logical { .. }
+            | .Cond { .. } | .Call { .. } | .New { .. } | .Paren(_) => c.children(n, mut work),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Copies node `n` of `a` with all below it to the end of `out`.
+priv fn copy_node(a: Ast, n: u32, mut out: Tree) -> u32 {
+    if n == NONE { return NONE }
+    let from = a.nodes[n.to_u64()]
+    let made = match from.n {
+        .Array(l) => N.Array(copy_items(a, l, mut out)),
+        .Object(l) => N.Object(copy_items(a, l, mut out)),
+        .Prop { kind, computed, is_static, key, value } => N.Prop { kind, computed, is_static, key: copy_node(a, key, mut out), value: copy_node(a, value, mut out) },
+        .Spread(e) => N.Spread(copy_node(a, e, mut out)),
+        .Assign { op, target, value } => N.Assign { op, target: copy_node(a, target, mut out), value: copy_node(a, value, mut out) },
+        .Member { obj, name, optional } => N.Member { obj: copy_node(a, obj, mut out), name, optional },
+        .Index { obj, prop, optional } => N.Index { obj: copy_node(a, obj, mut out), prop: copy_node(a, prop, mut out), optional },
+        .Unary { op, arg } => N.Unary { op, arg: copy_node(a, arg, mut out) },
+        .Binary { op, l, r } => N.Binary { op, l: copy_node(a, l, mut out), r: copy_node(a, r, mut out) },
+        .Logical { op, l, r } => N.Logical { op, l: copy_node(a, l, mut out), r: copy_node(a, r, mut out) },
+        .Cond { cond, cons, alt } => N.Cond { cond: copy_node(a, cond, mut out), cons: copy_node(a, cons, mut out), alt: copy_node(a, alt, mut out) },
+        .Call { callee, args } => N.Call { callee: copy_node(a, callee, mut out), args: args_of(copy_items(a, args.list(), mut out), args.optional()) },
+        .New { callee, args } => N.New { callee: copy_node(a, callee, mut out), args: copy_items(a, args, mut out) },
+        .Paren(e) => N.Paren(copy_node(a, e, mut out)),
+        other => other,
+    }
+    out.nodes.push(Node { n: made, pos: from.pos, end: from.end })
+    (out.nodes.len() - 1).to_u32()
+}
+
+priv fn copy_items(a: Ast, l: List, mut out: Tree) -> List {
+    let items: Vec<u32> = []
+    for i in 0..l.len { items.push(copy_node(a, a.item(l, i), mut out)) }
+    let start = out.lists.len().to_u32()
+    out.lists.append_copy(items)
+    List { start, len: l.len }
+}
+
+/// What is kept of a tree.
+priv struct Tree { nodes: Vec<Node>, lists: Vec<u32>, funcs: Vec<FuncNode> }
+
+/// Lets go of the syntax tree: of the functions that wait the parameters are kept, and their bodies are parsed again at the first call. That is cheaper than
+/// it sounds, since most are never called, while the trees of a large program take tens of MB.
+priv fn Compiler.let_go(mut c: Compiler) {
+    let out = Tree { nodes: [], lists: [], funcs: [] }
+    for i in 0..c.deferred.fns.len() {
+        let was = c.deferred.fns[i].fnode
+        if was == NONE { continue }
+        let f = c.ast.funcs[was.to_u64()]
+        let params = copy_items(c.ast, f.params, mut out)
+        let around = List { start: out.lists.len().to_u32(), len: f.around.len }
+        for j in 0..f.around.len { out.lists.push(c.ast.item(f.around, j)) }
+        c.deferred.fns[i].fnode = out.funcs.len().to_u32()
+        out.funcs.push(FuncNode { params, around, body: List {}, expr_body: NONE, body_at: f.body_pos, ..f })
+    }
+    let Tree { nodes, lists, funcs } = move out
+    c.ast.nodes = nodes
+    c.ast.lists = lists
+    c.ast.funcs = funcs
+    c.ast.classes = []
+    // what was known by number
+    c.ast.top = NONE
+    c.names.fns = []
+    c.annexb.clear()
+}
+
+/// Collections that the tree of a program outlives. What was parsed again goes with the next one.
+priv const TREE_AGE: u8 = 1
+
+/// At the end of a collection: lets go of the trees that have been there for a while. What a program calls while it is loaded finds its tree.
+pub fn Vm.let_go_trees(mut vm: Vm) {
+    for u in 0..vm.library.len() {
+        if vm.library[u].compiler.len() == 0 || !vm.library[u].compiler[0].lets_go { continue }
+        // (nothing was parsed since the last time)
+        let nodes = vm.library[u].compiler[0].ast.nodes.len()
+        if nodes == vm.library[u].kept { continue }
+        if vm.library[u].kept == 0 && vm.library[u].age < TREE_AGE { vm.library[u].age += 1; continue }
+        vm.library[u].compiler[0].let_go()
+        vm.library[u].kept = vm.library[u].compiler[0].ast.nodes.len()
+    }
+}
+
 /// Gives back the room that a list was not grown into. (Of a large one, that memory was never touched.)
 priv fn fit_tree<T: Copy>(mut v: Vec<T>) {
     let n = v.len() * std.mem.size_of<T>()
@@ -199,7 +300,7 @@ pub fn Vm.keep_compiler(mut vm: Vm, move c: Compiler) {
     c.ast.src = []
     fit_tree(mut c.ast.nodes)
     fit_tree(mut c.ast.lists)
-    if !c.is_library { c.ast.pool.no_more() }
+    if !c.is_library && !c.lets_go { c.ast.pool.no_more() }
     if !c.is_library { vm.count_code(c.ast.nodes.len() * std.mem.size_of<Node>()) }
     vm.add_unit(LibraryUnit { script, compiler: [c], left })
 }
@@ -253,7 +354,7 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
             vm.library[unit].compiler = [c]
             fail vm.throw_library(e)
         }
-        c.add_atoms(mut vm, nodes, true)
+        c.add_atoms(mut vm, nodes, is_library)
         c.forget_names(d.fnode)
     }
     let r = try c.compile_function(d.fnode)
@@ -266,6 +367,7 @@ pub fn Vm.compile_deferred(mut vm: Vm, proto: u32) needs { Io } fails { Throw } 
         vm.library[unit].compiler = [c]
         fail vm.throw_library(e)
     }
+    c.deferred.fns[vm.protos[proto.to_u64()].nlocals.to_u64()].fnode = NONE
     vm.library[unit].left += (c.deferred.fns.len() - before).to_u32()
     vm.library[unit].left -= 1
     let count = c.protos.len()
