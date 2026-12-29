@@ -59,6 +59,13 @@ const checks = {
     server.close();
     server.closeAllConnections();
   },
+  async 'a worker has nothing of the channel to a parent process'() {
+    const { Worker } = require('node:worker_threads');
+    const code = "require('worker_threads').parentPort.postMessage(['channel', 'connected', 'send', 'disconnect'].filter((k) => k in process));";
+    const seen = (options) => new Promise((done, fail) => { new Worker(code, { eval: true, ...options }).on('message', done).on('error', fail); });
+    assert.deepStrictEqual(await seen(), []);
+    assert.deepStrictEqual(await seen({ env: { NODE_CHANNEL_FD: '3' } }), ['channel', 'connected', 'send', 'disconnect']);
+  },
   async 'toArray and map of a stream read from it at once'() {
     const { Readable } = require('node:stream');
     for (const read of [(r) => r.toArray(), (r) => r.map((x) => x).toArray(), (r) => r.reduce((a, x) => a + x, '').then((x) => [x])]) {
