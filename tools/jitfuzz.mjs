@@ -589,12 +589,12 @@ class ObjectMaker {
       case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
       case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
       case 18: {
-        // (V8 takes a typed array for sealed when it is only not extensible)
+        // (V8 takes a typed array for sealed when it is only not extensible, and an array without elements for frozen, whose length then stays writable)
         const way = r.of(['freeze', 'seal', 'preventExtensions']);
-        return `if (i % 9 === ${r.int(9)}${way === 'seal' ? ` && !ArrayBuffer.isView(${o})` : ''}) Object.${way}(${o});`;
+        return `if (i % 9 === ${r.int(9)}${way === 'seal' ? ` && !ArrayBuffer.isView(${o})` : way === 'freeze' ? ` && !(Array.isArray(${o}) && !Object.isExtensible(${o}))` : ''}) Object.${way}(${o});`;
       }
       case 19: return `if (i % 5 === ${r.int(5)}) Object.setPrototypeOf(${o}, ${r.of(['p', 'null', 'Shared', 'Object.prototype', 'q'])});`;
-      case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `Object.isFrozen(${o})`, `!ArrayBuffer.isView(${o}) && Object.isSealed(${o})`])});`; // V8 takes a view for sealed as soon as it takes no more properties
+      case 20: return `told.push(${r.of([`${key} in ${o}`, `Object.hasOwn(${o}, ${key})`, `Object.keys(${o}).length`, `(Array.isArray(${o}) && !Object.isExtensible(${o})) || Object.isFrozen(${o})`, `!ArrayBuffer.isView(${o}) && Object.isSealed(${o})`])});`; // V8 takes a view for sealed as soon as it takes no more properties
       case 21: return `for (const k in walkable(${o})) { told.push(k); if (told.length % 3 === 0) ${r.of([`delete ${o}[k]`, `${o}.late = 1`, `${o}[k] = i`])}; if (told.length > 900) break; }`;
       case 22: return `{ const { ${this.name()}: u, ...rest } = ${o}; told.push(text(u, 2), text(rest, 1)); }`;
       case 23: return `os[i % os.length] = ${this.made()};`;
