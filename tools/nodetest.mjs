@@ -106,6 +106,15 @@ const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p
 // (of addresses, of which each worker thread takes some 800 MB)
 const MEM = process.env.BODE_TEST_MEM || 60000000000;
 const PTY = ['python3', path.join(NODE_DIR, 'tools/pseudo-tty.py')]; // runs a program on a terminal
+/** bode under the name `node`, as the tests expect of `process.execPath`: messages to the user name the program as it was called. */
+const BIN_DIR = path.join(TEST, `.tmp.${process.pid}-bin`), NODE = path.join(BIN_DIR, 'node');
+function nameIt() {
+  fs.mkdirSync(BIN_DIR, { recursive: true });
+  const from = fs.realpathSync(o.bin), tool = path.join(path.dirname(o.bin), 'openssl-cli');
+  try { fs.linkSync(from, NODE); } catch { fs.copyFileSync(from, NODE); }
+  if (fs.existsSync(tool)) fs.symlinkSync(fs.realpathSync(tool), path.join(BIN_DIR, 'openssl-cli'));
+  process.on('exit', () => { try { fs.rmSync(BIN_DIR, { recursive: true, force: true }); } catch {} });
+}
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
 function killGroup(child) { try { process.kill(-child.pid, 'SIGKILL'); } catch {} }
@@ -129,7 +138,7 @@ function run(file, slot) {
   if (na) return Promise.resolve({ file, status: 'na', why: na });
   return new Promise((resolve) => {
     const args = [...flags, path.join(TEST, file)], expected = outputOf(file), terminal = file.startsWith('pseudo-tty/');
-    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, ...(terminal ? PTY : []), o.bin, ...args]] : terminal ? [PTY[0], [PTY[1], o.bin, ...args]] : [o.bin, args];
+    const [cmd, argv] = PRLIMIT ? [PRLIMIT, [`--as=${MEM}`, ...(terminal ? PTY : []), NODE, ...args]] : terminal ? [PTY[0], [PTY[1], NODE, ...args]] : [NODE, args];
     const input = path.join(TEST, file.replace(/\.js$/, '.in')), stdin = terminal && fs.existsSync(input) ? fs.openSync(input) : 'ignore';
     const start = Date.now();
     const base = { ...process.env, ...env, TEST_SERIAL_ID: `${process.pid * 100 + slot}`, TEST_THREAD_ID: `${slot}` };
@@ -184,6 +193,7 @@ if (o.merge.length > 0) {
   for (const f of o.merge) results.push(...JSON.parse(fs.readFileSync(f, 'utf8')));
 } else {
   let tests = collect();
+  nameIt();
   const earlier = o.rerun ? new Map(JSON.parse(fs.readFileSync(o.rerun, 'utf8')).map((r) => [r.file, r])) : null;
   if (earlier) tests = tests.filter((t) => earlier.get(t)?.status === 'fail');
   if (o.shard) tests = tests.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);

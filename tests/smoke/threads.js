@@ -12,9 +12,10 @@ const net = require('net');
 const inThread = {};
 inThread.descriptors = () => {
   const { fd } = workerData, own = fs.openSync(__filename), code = (f) => { try { f(); return 'closed'; } catch (e) { return e.code; } };
-  const refused = [code(() => fs.closeSync(fd)), code(() => fs.closeSync(1))];
+  const warned = []; process.on('warning', (w) => warned.push(w.message));
+  const closed = [code(() => fs.closeSync(fd)), code(() => fs.closeSync(own)), code(() => fs.closeSync(own))];
   fs.close(fd, (e) => {
-    parentPort.postMessage({ refused: [...refused, e?.code], own, readable: fs.readSync(fd, Buffer.alloc(4), 0, 4, 0), twice: [code(() => fs.closeSync(own))] });
+    parentPort.postMessage({ closed: [...closed, e?.code], warned: warned.map((w) => /^File descriptor \d+ closed but not opened in unmanaged mode$/.test(w)) });
     const kept = fs.openSync(__filename);
     parentPort.postMessage({ kept });
     parentPort.once('message', () => process.exit());
@@ -83,8 +84,8 @@ if (!isMainThread) { inThread[workerData?.what]?.(); return; }
 if (process.env.KEEP !== 'main') {
   const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: 'log', KEEP: 'main', TZ: 'Asia/Tokyo' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
   process.stderr.write(r.stderr);
-  // the only descriptors that the wrong side tried to close are those of the test below
-  assert.strictEqual(r.stderr.split('\n').filter((l) => /not this thread's to close/.test(l)).length, 4);
+  // nobody but the program below closes what is not its own
+  assert.doesNotMatch(r.stderr, /not this thread's to close/);
   process.exitCode = r.status ?? 1;
   return;
 }
@@ -94,19 +95,18 @@ if (process.env.KEEP !== 'main') {
   const first = new Worker('', { eval: true }); await new Promise((r) => first.on('exit', r));
   const before = open(), fd = fs.openSync(__filename);
 
-  // nobody closes a descriptor of another thread, and each closes its own at the end
+  // a thread may close a descriptor of another one, but is warned; what it has left at the end is closed; and the thread pool, which is first needed
+  // for a number that is free by then, is not hurt when that number has become its own
   let kept;
   const d = await run('descriptors', { fd }, {}, (w, x) => {
     if (x.kept === undefined) return;
     kept = x.kept;
-    assert.throws(() => fs.closeSync(kept), { code: 'EBADF' });
+    fs.fstatSync(kept);
     w.postMessage('end');
   });
-  assert.deepStrictEqual(d.got[0].refused, ['EBADF', 'EBADF', 'EBADF']);
-  assert.strictEqual(d.got[0].readable, 4);
-  assert.deepStrictEqual(d.got[0].twice, ['closed']);
+  assert.deepStrictEqual(d.got[0], { closed: ['closed', 'closed', 'EBADF', 'EBADF'], warned: [true, true, true] });
   assert.throws(() => fs.fstatSync(kept), { code: 'EBADF' });
-  fs.closeSync(fd);
+  assert.throws(() => fs.closeSync(fd), { code: 'EBADF' });
 
   // each has an environment of its own, but the time zone is that of the process
   const e = await run('environment', {}, { env: { A: '1', GONE: 'y', TZ: 'UTC' } });

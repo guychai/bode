@@ -470,11 +470,13 @@ pub fn Vm.sample_closure(vm: Vm, p: u32) -> u32 {
     match vm.objs[o.to_u64()].kind { .Closure { proto, .. } => if proto == p { o } else { NONE }, _ => NONE }
 }
 
-/// The unmapped arguments object for the current frame.
-priv fn Vm.make_arguments(mut vm: Vm) -> Value {
-    let fi = vm.frames.len() - 1
+/// The unmapped arguments object for frame `fi`.
+priv fn Vm.make_arguments(mut vm: Vm, fi: u64) -> Value {
     let base = vm.frames[fi].base.to_u64()
     let argc = vm.frames[fi].argc.to_u64()
+    // where others would be are variables now
+    let placed = vm.protos[vm.frames[fi].proto.to_u64()].args_in_place.to_u64()
+    if placed > 0 { argc = std.num.min(argc, placed) }
     let op = vm.proto_of(I_OBJECT_PROTO)
     let o = vm.alloc(Kind.Arguments, op, CLASS_ARGUMENTS)
     vm.room_for_props(o.to_u64(), argc + 3)
@@ -494,11 +496,35 @@ priv fn Vm.make_arguments(mut vm: Vm) -> Value {
     .Obj(o)
 }
 
+/// What `f.caller` and `f.arguments` are for a sloppy function `o`, or .None if `getter` is another one. Both have the getter that throws for
+/// others, which the specification wants to be one and the same function: it cannot tell them apart by itself.
+pub fn Vm.call_property(mut vm: Vm, getter: Value, o: Value, a: u32) -> Option<Value> {
+    if (a != A_CALLER && a != A_ARGUMENTS) || vm.builtin_id(getter) != N_GLOBAL + 99 { return .None }
+    let .Obj(f) = o else { return .None }
+    let .Closure { proto, .. } = vm.objs[f.to_u64()].kind else { return .None }
+    if vm.protos[proto.to_u64()].strict || !vm.is_constructor(o) { return .None }
+    let at = vm.frames.len()
+    while at > 0 && vm.frames[at - 1].func.obj_id() != f { at -= 1 }
+    // not running
+    if at == 0 { return .Some(.Null) }
+    at -= 1
+    if a == A_ARGUMENTS { return .Some(vm.make_arguments(at)) }
+    // called by native code
+    if vm.frames[at].entry { return .Some(.Null) }
+    // the function around code of eval counts
+    while at > 0 {
+        at -= 1
+        let c = vm.frames[at]
+        if c.func is .Obj(_) && vm.scripts[vm.protos[c.proto.to_u64()].script.to_u64()].eval_top != c.proto { return .Some(if vm.protos[c.proto.to_u64()].strict { Value.Null } else { c.func }) }
+    }
+    .Some(.Null)
+}
+
 /// Arguments object whose indices alias the parameter bindings of the current environment.
 priv fn Vm.make_mapped_arguments(mut vm: Vm, id: u32) -> Value {
-    let a = vm.make_arguments()
-    let .Obj(o) = a else { return a }
     let fi = vm.frames.len() - 1
+    let a = vm.make_arguments(fi)
+    let .Obj(o) = a else { return a }
     let argc = vm.frames[fi].argc.to_u64()
     let map: Vec<u32> = [vm.frames[fi].env]
     for s in vm.lang.arg_maps[id.to_u64()] { if map.len() <= argc { map.push(s) } }
@@ -1248,7 +1274,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         },
         .LoadCallee => vm.stack.push(vm.frames[fi].func),
         .LoadNewTarget => vm.stack.push(vm.frames[fi].new_target),
-        .LoadArguments => { let a = vm.make_arguments(); vm.stack.push(a) },
+        .LoadArguments => { let a = vm.make_arguments(fi); vm.stack.push(a) },
         .ArgCount => vm.stack.push(.Num(vm.frames[fi].argc.to_f64())),
         .ArgAt => {
             if vm.top() is .Num(x) {
@@ -1259,7 +1285,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                     return false
                 }
             }
-            let a = vm.make_arguments()
+            let a = vm.make_arguments(fi)
             let key = vm.pop()
             vm.stack.push(a)
             let v = vm.get_elem(a, key)?
@@ -1654,7 +1680,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 argc = vm.frames[fi].argc.to_u64()
                 for i in from..from + argc { vm.stack.push(vm.stack[i]) }
             } else {
-                let a = vm.make_arguments()
+                let a = vm.make_arguments(fi)
                 vm.stack.push(a)
             }
             vm.call_op(base, argc, false, .Undef)?
@@ -1882,8 +1908,11 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             if r is .Obj(_) {
                 vm.stack.push(r)
             } else if !(r is .Undef) {
+                // these errors belong to the caller
+                if fi > 0 { vm.enter_realm(vm.frames[fi - 1].realm) }
                 fail vm.throw_type("Derived constructors may only return object or undefined")
             } else if t is .Empty {
+                if fi > 0 { vm.enter_realm(vm.frames[fi - 1].realm) }
                 fail vm.throw_reference("Must call super constructor in derived class before accessing 'this' or returning from derived constructor")
             } else {
                 vm.stack.push(t)
@@ -2203,6 +2232,7 @@ priv fn Vm.op_get_prop(mut vm: Vm, ic: u32, a: u32) needs { Io } fails { Throw }
             let getter = vm.prop_getter(h.to_u64(), (c.idx & ~IC_ACCESSOR).to_u64())
             if getter is .Obj(_) {
                 if vm.view_property(getter, o) is .Some(x) { vm.stack[n] = x; return }
+                if vm.call_property(getter, o, a) is .Some(x) { vm.stack[n] = x; return }
                 vm.stack[n] = getter
                 vm.stack.push(o)
                 vm.call_op(n, 0, false, .Undef)?

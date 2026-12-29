@@ -486,6 +486,9 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
   `import()` links and evaluates in a later job.
 - `import()` in a script resolves against `vm.mods.referrers[script]`; eval code inherits its
   caller's referrer.
+- **Names of scripts:** the lexer notes where `//# sourceURL=` and `//# sourceMappingURL=` stand (`Ast.url_at`, `map_at`), so
+  a text that only looks like one, in a string say, is none. A script has the name it was compiled with and, if it gives
+  itself one, a `url`: traces show that, without the offsets that `vm.Script` was given.
 
 ## Web APIs and newer library modules
 
@@ -940,6 +943,9 @@ the classes of the main realm.
   in base64 (English is a plain object), and each regional variant is only what differs from the base or from another
   variant. `shared.js` has what is the same everywhere. `node tools/gen_intl.mjs de fr shared` makes some of the
   files anew. V8 crashes on a few patterns that lose the year; the generator avoids those.
+- **Which locales there are**, their likely scripts and regions, week and hour rules and collations are in `tags.js`
+  (`node tools/gen_intl.mjs tags`). The classes do not have the same locales: `resolveLocale` and `supportedLocalesOf` are
+  told which class asks.
 - **Numbers** are decimal digit strings with an exponent, never doubles, so big decimals and BigInts stay exact.
   Plural rules (`plurals.js`) are written by hand from CLDR, a function for each set of languages that share them.
 - **Dates:** patterns in CLDR's letters, taken from the locale by which fields are wanted, as ICU matches skeletons.

@@ -6,7 +6,10 @@ pub struct CallSite {
     func: Value
     this_val: Value
     name: str
+    /// Its script, "" for code of eval and Function.
     file: str
+    /// What a comment in the script calls it, else "".
+    url: str = ""
     line: i64
     col: i64
     construct: bool
@@ -31,13 +34,17 @@ pub struct CallSite {
 pub fn Vm.top_proto(vm: Vm) -> u32 { if vm.frames.len() == 0 { NONE } else { vm.frames[vm.frames.len() - 1].proto } }
 pub fn Vm.top_pc(vm: Vm) -> u32 { if vm.frames.len() == 0 { 0 } else { std.num.max(vm.frames[vm.frames.len() - 1].pc, 1) - 1 } }
 
-/// "eval at f (file:1:2)" for a script made by eval or Function.
+/// "eval at f (file:1:2)" for a script made by eval or Function, or what a comment calls it.
 priv fn Vm.origin_text(mut vm: Vm, script: u32) -> str needs { Units } {
     let out = ""
     // from the outermost script inwards
     let chain: Vec<u32> = []
     let at = script
-    while vm.scripts[at.to_u64()].origin_proto != NONE { chain.push(at); at = vm.protos[vm.scripts[at.to_u64()].origin_proto.to_u64()].script }
+    while vm.scripts[at.to_u64()].origin_proto != NONE {
+        if vm.scripts[at.to_u64()].url != "" { out = vm.scripts[at.to_u64()].url.clone(); break }
+        chain.push(at)
+        at = vm.protos[vm.scripts[at.to_u64()].origin_proto.to_u64()].script
+    }
     while chain.len() > 0 {
         let si = (chain.pop() ?? script).to_u64()
         let pi = vm.scripts[si].origin_proto.to_u64()
@@ -47,8 +54,7 @@ priv fn Vm.origin_text(mut vm: Vm, script: u32) -> str needs { Units } {
         let (line, col) = vm.source_position(up, pos)
         let name = vm.str_to_utf8(vm.protos[pi].name)
         if name == "" { name = "<anonymous>" }
-        let place = if out == "" { vm.scripts[up.to_u64()].name.clone() } else { "$out, <anonymous>" }
-        out = "eval at $name ($place:$line:$col)"
+        out = if out == "" { "eval at $name (${vm.scripts[up.to_u64()].name}:$line:$col)" } else { "eval at $name ($out)" }
     }
     out
 }
@@ -345,11 +351,13 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
         let pi = proto.to_u64()
         let script = vm.protos[pi].script
         let pos = if pc < vm.protos[pi].pos.len() { vm.protos[pi].pos[pc] } else { 0 }
-        let (line, col) = vm.source_position(script, pos)
+        let url = vm.scripts[script.to_u64()].url.clone()
+        // (one that is named has its own lines, wherever it is said to start)
+        let (line, col) = if url == "" { vm.source_position(script, pos) } else { let (l, c) = vm.text_position(script, pos); (l.to_i64(), c.to_i64()) }
         let origin = vm.origin_text(script)
         out.push(CallSite {
             func: raw[i], this_val: raw[i + 1], name: if vm.protos[pi].kind == FK_CLASS_FIELD_INIT { init_label(raw[i + 1] is .Obj(t) && vm.objs[t.to_u64()].class == CLASS_FUNCTION) } else { vm.function_label(raw[i], proto) },
-            file: if origin == "" { vm.scripts[script.to_u64()].name.clone() } else { "" }, line, col, construct,
+            file: if origin == "" { vm.scripts[script.to_u64()].name.clone() } else { "" }, url: move url, line, col, construct,
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
             arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
             origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated,
@@ -511,8 +519,8 @@ pub fn Vm.line_at(mut vm: Vm, script: u32, pos: u32) -> Value needs { Units } {
     let from = if line == 1 { vm.scripts[si].prefix.to_u64() } else { lines[line.to_u64() - 1].to_u64() }
     let to = if line.to_u64() < lines.len() { lines[line.to_u64()].to_u64() - 1 } else { vm.scripts[si].src.len() }
     let text = decode_utf8(vm.scripts[si].src[from..std.num.max(from, to)])
-    let named = vm.origin_text(script) == ""
-    let name = vm.scripts[si].name.clone()
+    let named = vm.scripts[si].url != "" || vm.scripts[si].origin_proto == NONE
+    let name = vm.shown_name(script)
     let out: Vec<Value> = [if named { vm.str_value(name) } else { Value.Undef }]
     vm.handles.push(out[0])
     out.push(.Num(shown.to_f64()))
@@ -523,7 +531,7 @@ pub fn Vm.line_at(mut vm: Vm, script: u32, pos: u32) -> Value needs { Units } {
     .Obj(vm.new_array(out))
 }
 
-/// The name a `//# sourceURL=` comment gives to code of eval and Function, "" without one.
+/// The name a `//# sourceURL=` comment gives to a text that could not be parsed, "" without one.
 pub fn name_in_source(src: [u8]) -> str {
     let mark = std.bytes.of_str("//# sourceURL=")
     let i = std.bytes.rfind(src, mark) ?? { return "" }
@@ -533,13 +541,14 @@ pub fn name_in_source(src: [u8]) -> str {
     std.bytes.to_str(src[from..to]) ?? ""
 }
 
-/// Keeps evaluated code named `named` that has a source map, when traces use those.
-pub fn Vm.note_generated(mut vm: Vm, src: [u8], named: str) {
-    if named == "" || !vm.node.map_stacks { return }
-    if std.bytes.rfind(src, std.bytes.of_str("sourceMappingURL=")) is .Some(_) { vm.node.generated.push(src.to_vec()) }
+/// Keeps evaluated code with a name and a source map, when traces use those.
+pub fn Vm.note_generated(mut vm: Vm, script: u32) {
+    let s = script.to_u64()
+    if vm.scripts[s].url != "" && vm.node.map_stacks && vm.scripts[s].map_at != NONE { vm.node.generated.push(vm.scripts[s].src.clone()) }
 }
 
-/// Call sites as JavaScript sees them: groups of [function, this, name, file, line, column, flags, text].
+/// Call sites as JavaScript sees them: groups of ten, [function, this, name, file, line, column, flags, text, name by a
+/// comment, origin of evaluated code].
 pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value needs { Units } {
     let out = vm.new_array([])
     vm.handles.push(.Obj(out))
@@ -553,9 +562,11 @@ pub fn Vm.sites_array(mut vm: Vm, sites: Vec<CallSite>) -> Value needs { Units }
         vm.array_push(out, vm.str_value(s.file))
         vm.array_push(out, .Num(s.line.to_f64()))
         vm.array_push(out, .Num(s.col.to_f64()))
-        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 })
+        let fl: u32 = (if s.construct { 1u32 } else { 0 }) | (if s.top_level { 2u32 } else { 0 }) | (if s.strict { 4u32 } else { 0 }) | (if s.is_async { 8u32 } else { 0 }) | (if s.native { 16u32 } else { 0 }) | (if s.evaluated { 32u32 } else { 0 })
         vm.array_push(out, .Num(fl.to_f64()))
         vm.array_push(out, vm.str_value(vm.site_text(s)))
+        vm.array_push(out, vm.str_value(s.url))
+        vm.array_push(out, vm.str_value(s.origin))
     }
     .Obj(out)
 }
@@ -727,9 +738,8 @@ pub fn Vm.site_text(mut vm: Vm, s: CallSite) -> str needs { Units } {
     let lead = if s.is_async { "async " } else { "" }
     if s.index != NONE { return "$lead$label (index ${s.index})" }
     if s.native { return if label == "" { "<anonymous>" } else { "$label (<anonymous>)" } }
-    if s.origin != "" { return "$lead$label (${s.origin}, <anonymous>:${s.line}:${s.col})" }
-    if s.file == "" { return if label == "" { "$lead<anonymous>:${s.line}:${s.col}" } else { "$lead$label (<anonymous>:${s.line}:${s.col})" } }
-    if label == "" { "$lead${s.file}:${s.line}:${s.col}" } else { "$lead$label (${s.file}:${s.line}:${s.col})" }
+    let file = if s.url != "" { s.url } else if s.origin != "" { "${s.origin}, <anonymous>" } else if s.file != "" { s.file } else { "<anonymous>" }
+    if label == "" { "$lead$file:${s.line}:${s.col}" } else { "$lead$label ($file:${s.line}:${s.col})" }
 }
 
 /// Error.stackTraceLimit as a frame count.
