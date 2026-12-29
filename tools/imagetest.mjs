@@ -145,6 +145,13 @@ if (!here.equals(there)) {
   while (here[at] === there[at]) at++;
   assert.fail(`the images made in two surroundings differ from byte ${at} of ${here.length} and ${there.length} on: ${here.subarray(at - 32, at + 32).toString('latin1')} | ${there.subarray(at - 32, at + 32).toString('latin1')}`);
 }
+// nor does it show how long the name of the binary was
+for (let n = 0; n < 16; n++) {
+  const named = path.join(strange, 'b'.repeat(n + 1));
+  fs.linkSync(elsewhere, named);
+  assert.ok(here.equals(make('named', canary, { cwd: strange, program: named })), `an image made by a binary whose path has ${named.length} characters differs`);
+  fs.unlinkSync(named);
+}
 const secret = { 'the name of the host': os.hostname(), 'the name of the user': os.userInfo().username, 'the home directory': os.homedir(), 'the directory': process.cwd(), 'the directory of the binary': path.dirname(bin), 'the directory for the image': dir };
 for (const name in canary) { if (name.startsWith('CANARY')) secret[`the name of ${name}`] = name; secret[`${name} of the second one`] = canary[name]; }
 for (const name in process.env) secret[`the variable ${name}`] = process.env[name];
