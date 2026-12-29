@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names] [--every] [--keyless] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --hashes] [--every] [--keyless] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -27,7 +27,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--hashes', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -35,7 +35,8 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
+const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'),
+  HASHES = args.includes('--hashes'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
 
 // ---------------------------------------------------------------- the generator
 
@@ -78,7 +79,7 @@ class Maker {
       return r.of(['o.p', 'o.q', 'o.r', 'arr.length', 'ta.length', 's.length', 'q.w', 'inst.v', 'inst.dbl']);
     }
     const e = () => this.num(d + 1);
-    if (r.chance(0.07)) {
+    if (r.chance(0.02)) {
       const n = r.of([0, 1, 5, 8, 16, 25, 31, 32]), v = () => r.of(['a', 'b', 'c', 'x', 'y']), x = v(), y = r.chance(0.6) ? x : v(), [p, q] = r.of([['<<', '>>>'], ['>>>', '<<'], ['<<', '>>']]);
       return r.chance(0.4) ? `turned(${e()}, ${n})` : `((${x} ${p} ${n}) ${r.of(['|', '|', '^', '+'])} (${y} ${q} ${r.chance(0.9) ? 32 - n : r.int(33)}))`;
     }
@@ -177,6 +178,7 @@ class Maker {
     if (r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
     if (r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
     if (r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
+    if (r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
     const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
@@ -569,6 +571,17 @@ class Maker {
       () => `if (j % ${r.of(['5', '9', '40'])} === 4) LONGER.resize(${r.of(['8', '20', '64', '(j * 7) & 63'])})`, () => `if (at + 4 <= v.byteLength) n = v.getInt32(at) + n | 0`, () => `for (let q = 0; q < 16; q += ${r.of(['1', '2', '4'])}) n = (n + ${r.of(['v', 'w'])}.get${r.of(kinds.slice(0, 6))}(q${le()})) | 0`])();
     const all = Array.from({ length: 2 + r.int(4) }, step);
     return `${pad}{ let v = DATAS[${r.int(4)}], w = DATAS[${r.int(8)}], n = 1, at = 0, le = ${r.of(['true', 'false'])}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name + ': ' + e.message); } } log(n); log(new Uint8Array(DATAS[0].buffer).join()); LONGER.resize(32); }\n`;
+  }
+  /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
+  hashing(d, pad) {
+    const r = this.r, n = r.of([6, 12, 20, 26]), v = () => `h${r.int(n)}`, view = () => r.of(['p', 'p', 'q', 'q', 'w', 'WORDS[2]']);
+    const at = () => r.of(['0', '1', '2', '3', '7', '12', '15', r.int(16), r.int(16), 'j & 15', 'j', `${v()} & 15`, '16', '31', '-1']), read = () => `${view()}[${at()}]`;
+    const turn = () => { const n = r.of([1, 7, 8, 13, 16, 25, 31, r.int(33)]), x = v(), y = r.chance(0.7) ? x : v(); return r.of([`turned(${v()}, ${n})`, `((${x} << ${n}) | (${y} >>> ${32 - n}))`, `((${x} >>> ${n}) | (${y} << ${32 - n}))`, `((${x} << ${n}) ^ (${y} >>> ${32 - n}))`, `turned(${v()} ^ ${read()}, ${n})`]); };
+    const mixed = () => r.of([turn, turn, () => `(${v()} + ${v()}) | 0`, () => `(${v()} + ${read()} + ${v()}) | 0`, () => `${v()} ^ ${v()} ^ ${read()}`, () => `${v()} ^ (~${v()} & ${v()})`, () => `(${v()} & ${v()}) ^ (${v()} & ${v()})`, read, () => `${read()} | 0`, () => `Math.imul(${v()}, ${v()})`, () => `${v()} >>> ${r.int(32)}`])();
+    const step = (deep = 0) => r.of([...Array(7).fill(() => `${v()} = ${mixed()}`), ...Array(4).fill(() => `${view()}[${at()}] = ${r.of([v(), v(), mixed()])}`), () => `{ const t = (${v()} + ${v()}) | 0; ${v()} ^= turned(t, ${r.int(33)}); ${v()} ^= (t << 9) | (t >>> 23); }`,
+      () => `if (${v()} & 1) { ${v()} = ${mixed()}; ${view()}[${at()}] = ${v()} } else ${v()} ^= ${read()}`, () => deep < 1 ? `for (let z = 0; z < ${r.of([2, 4, 8])}; z++) { ${Array.from({ length: 2 + r.int(6) }, () => step(1)).join('; ')} }` : `${v()} ^= z`, () => `${view()}.fill(${r.of(['0', v(), 'j'])}${r.of(['', `, ${at()}`, `, 1, ${at()}`])})`,
+      () => `{ const other = p; p = q; q = other; }`, () => `log(${v()})`, () => `if (j === ${r.of([3, 10, 40])}) { SHORTER.resize(${r.of([8, 40, 64])}); w = WORDS[${r.int(5)}]; }`])();
+    return `${pad}{ let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()}); log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); }\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;
@@ -1102,6 +1115,7 @@ function ShapeMaker(i) { this.p1 = i; if (i & 1) this.p2 = i; if (i & 2) this.p3
 const SHAPE = (i) => { const o = i % 9 === 8 ? { 5: 1, 1: 2 } : i % 7 === 6 ? Object.create(null) : {}; for (let k = 0; k < i % 5; k++) o["p" + (i * 3 + k) % 7] = k; o["s" + i] = i; return o; }, ALIKE = Array.from({ length: 24 }, (_, i) => SHAPE(i)), HAS = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
 const NATIVES = [Object.prototype.hasOwnProperty, Object.prototype.toString, String.prototype.charCodeAt, Array.prototype.slice, Array.prototype.indexOf, Math.max, Object.is];
 const BOUND = [...NATIVES.map((f) => Function.prototype.call.bind(f)), Function.prototype.call.bind(function (a) { return typeof this + typeof a; }), Function.prototype.call.bind(work), Math.max.bind(null, 3), Object.is.bind(null), Object.keys.bind(Object), Function.prototype.call.bind(Function.prototype.call), Function.prototype.apply.bind(Math.min, null)];
+const SHORTER = new ArrayBuffer(64, { maxByteLength: 64 }), WORDS = [new Int32Array(16), new Uint32Array(16), new Uint8Array(16), new Int32Array(new ArrayBuffer(80), 8, 16), new Int32Array(SHORTER, 0, 16), new Float64Array(16)];
 const noNaN = (x) => { x = Number(x); return x === x ? x : 0; };
 // (the last four may be gone or too short)
 const BYTES = new Uint8Array(16), LONGER = new ArrayBuffer(32, { maxByteLength: 64 }), DATAS = [new DataView(new ArrayBuffer(32)), new DataView(new ArrayBuffer(48), 5, 32), new DataView(new SharedArrayBuffer(40), 8), new DataView(new ArrayBuffer(9), 1),
