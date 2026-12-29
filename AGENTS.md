@@ -80,6 +80,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
+node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
