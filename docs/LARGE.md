@@ -111,7 +111,7 @@ whole numbers 28 % more. `for...of` over `entries()` went from 17.8 to 9.7 ns (N
 - **Names in stacks**: which function made a prototype without a `constructor` is remembered (`Vm.owner_of`), instead of looking through all functions for each error.
 - **Tried and dropped**: a collector that runs at 100 or 150 % growth (10 to 15 % less memory for 5 to 17 % more CPU time), and overwriting what functions that are over left on the stack before
   a collection: up to three long texts that nobody holds stay alive as before (`make` 119 MB against 121).
-- **css and rollup**: reading files is waiting for the disk, not CPU time. The rest is flat: half of rollup is the parser and the bytecode compiler, with no function over 6 %.
+- **css and rollup**: reading files is waiting for the disk, not CPU time. The rest is flat: half of rollup is the parser and the bytecode compiler, with nothing in it over 8 %.
 
 ## What is left
 
