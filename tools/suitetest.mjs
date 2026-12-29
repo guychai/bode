@@ -107,10 +107,10 @@ async function prepare(name) {
   if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === wanted) return { tree, at };
   fs.rmSync(at, { recursive: true, force: true });
   fs.mkdirSync(tree, { recursive: true });
-  const step = async (command, network, env) => {
-    let code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
+  const step = async (command, network, env, limit = 600) => {
+    let code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, limit);
     // (a server that did not answer)
-    if (code !== 0 && network) code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
+    if (code !== 0 && network) code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, limit);
     if (code !== 0) throw new Error(`${command.join(' ')}: ${code}\n${fs.readFileSync(log, 'utf8').slice(-3000)}`);
   };
   const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', ...a], true);
@@ -121,7 +121,7 @@ async function prepare(name) {
   for (const c of s.install ?? [['npm', 'install']]) {
     await step(c[0] === 'npm' ? [...c, '--ignore-scripts', '--no-audit', '--no-fund', '--no-package-lock', '--legacy-peer-deps', '--loglevel=error', `--before=${BEFORE}`] : c, true, s.env);
   }
-  for (const c of s.prepare ?? []) await step(c, false, s.env);
+  for (const c of s.prepare ?? []) await step(c[0] === 'gyp' ? commandOf('gyp', c.slice(1), tree) : c, false, s.env, c[0] === 'gyp' ? 3600 : undefined);
   fs.writeFileSync(stamp, wanted);
   return { tree, at };
 }
@@ -177,7 +177,7 @@ async function results(name, exe, who, { tree, at }) {
     const add = (id, r) => { let n = 1, as = id; while (found.has(as)) as = `${id} #${++n}`; found.set(as, r); };
     if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
     else if (kind === 'marks') {
-      for (const { groups: { id, mark } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
+      for (const { groups: { id, mark, pass } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: pass !== undefined || /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
     } else if (fs.existsSync(file)) for (const l of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) { const [id, state, error] = JSON.parse(l); add(id, { state, error }); }
     const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
     add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${ended}`, error: text.slice(-3000) });

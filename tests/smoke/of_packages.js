@@ -244,5 +244,132 @@ const checks = {
     URL.revokeObjectURL(`${url}#a`);
     assert.strictEqual(resolveObjectURL(url), undefined);
   },
+  /** execa: messages between processes say what cannot be sent. */
+  'what cannot be cloned'() {
+    const v8 = require('v8'), text = new Intl.Segmenter().segment('ab');
+    class Mine extends WeakMap {}
+    const all = [
+      [new Intl.Collator(), '#<Collator>'], [new Intl.DateTimeFormat(), '#<DateTimeFormat>'], [new Intl.Locale('en'), '[object Intl.Locale]'], [text, '#<Object>'],
+      [text[Symbol.iterator](), '[object Segmenter String Iterator]'],
+      [new DisposableStack(), '#<DisposableStack>'], [globalThis, '#<Object>'], [Iterator.from({ next() {} }), '[object Object]'], [[1].values().map((x) => x), '[object Iterator Helper]'],
+      [[1].values(), '[object Array Iterator]'], [(function* () {})(), '[object Generator]'], [(async function* () {})(), '[object AsyncGenerator]'],
+      [new Mine(), '#<Mine>'], [Object.setPrototypeOf(new WeakMap(), null), '[object WeakMap]'], [Object.assign(new WeakMap(), { toString() { return 'x'; } }), '[object WeakMap]'],
+      [new Proxy(new Mine(), {}), '#<Mine>'], [new Proxy(function a() { return 1; }, {}), 'function a() { return 1; }'], [new Proxy([], {}), '[object Array]'],
+    ];
+    for (const [value, name] of all) {
+      for (const [copy, kind] of [[structuredClone, 'DataCloneError'], [v8.serialize, 'Error']]) {
+        for (const v of [value, { a: [value] }]) assert.throws(() => copy(v), { name: kind, message: `${name} could not be cloned.` });
+      }
+    }
+    assert.deepStrictEqual(structuredClone(Object.create(DisposableStack.prototype)), {});
+  },
+  /** execa: what spawnSync() takes and gives. */
+  'the limits of spawnSync'() {
+    const { spawnSync, spawn } = require('child_process'), { Readable } = require('stream');
+    const run = (code, options) => { const r = spawnSync('sh', ['-c', code], options); return [r.error?.code, ...r.output.map((o) => o && o.length)]; };
+    const both = 'printf abcdef; printf abcdef >&2';
+    assert.deepStrictEqual(run(both, { maxBuffer: 11 }), ['ENOBUFS', null, 6, 6]);
+    assert.deepStrictEqual(run(both, { maxBuffer: 12 }), [undefined, null, 6, 6]);
+    assert.deepStrictEqual(run(both, { maxBuffer: 0 }), [undefined, null, 6, 6]);
+    assert.throws(() => spawnSync('true', { stdio: ['pipe', new Readable()] }), { code: 'ERR_INVALID_ARG_VALUE', message: /^The argument 'stdio' is invalid\. Received Readable \{\n {2}_events: \{/ });
+    assert.throws(() => spawn('true', { stdio: ['pipe', 'text'] }), { code: 'ERR_INVALID_SYNC_FORK_INPUT' });
+    assert.deepStrictEqual(run('true', { stdio: ['pipe', 'text', 'pipe'] }), [undefined, null, 0]);
+  },
+  /** execa: the streams of a child that could not start are there, and the other side of them is closed. */
+  async 'a child that does not start'() {
+    await new Promise((done) => setTimeout(done, 1));
+    const start = () => require('child_process').spawn('true', { cwd: '/there/is/no/such/folder' }), child = start(), told = [], names = ['stdin', 'stdout', 'stderr'];
+    for (const n of names) for (const e of ['end', 'finish', 'close']) child[n].on(e, () => told.push(`${n} ${e}`));
+    child.stdout.resume(); child.stderr.resume();
+    child.on('error', (e) => told.push(e.code));
+    await Promise.all(names.map((n) => new Promise((done) => child[n].on('close', done))));
+    assert.deepStrictEqual(told, ['ENOENT', 'stdout end', 'stdout finish', 'stderr end', 'stderr finish', 'stderr close', 'stdout close', 'stdin close']);
+    const other = start().on('error', () => {});
+    assert.strictEqual(await new Promise((done) => other.stdin.on('error', () => {}).write('abc', (e) => done(e.code))), 'EPIPE');
+  },
+  /** execa: the channel to a child closes with it, even if a child of that one goes on. */
+  async 'the channel of a child is not for its children'() {
+    const { spawn } = require('child_process'), { once } = require('events');
+    const child = spawn(process.execPath, ['-e', "const c = require('child_process').spawn('sleep', ['60'], { stdio: 'ignore' }); process.send(c.pid);"], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
+    const [pid] = await once(child, 'message');
+    child.kill('SIGKILL');
+    const gone = await Promise.race([once(child, 'close').then(() => true), new Promise((done) => setTimeout(done, 20000, false).unref())]);
+    process.kill(pid, 'SIGKILL');
+    assert.strictEqual(gone, true);
+  },
+  /** What one turn of the loop closes is told in the opposite order, as in Node. */
+  async 'the order in which sockets close'() {
+    const net = require('net'), { once } = require('events'), server = net.createServer((c) => c.resume().on('error', () => {})), told = [], all = [];
+    await once(server.listen(0), 'listening');
+    for (let i = 0; i < 4; i++) { const c = net.connect(server.address().port); await once(c, 'connect'); c.on('close', () => told.push(i)); all.push(c); }
+    for (const c of all) c.destroy();
+    await once(all[0], 'close');
+    assert.deepStrictEqual(told, [3, 2, 1, 0]);
+    server.close();
+  },
+  /** lodash: who called a getter, a setter or a conversion. */
+  'the caller of a function that an instruction runs'() {
+    const sloppy = new Function(`
+      const o = {}, got = [], name = (f) => f.caller && f.caller.name;
+      Object.defineProperty(o, 'x', { get: function get() { return name(get); }, set: function set(v) { got.push(name(set)); } });
+      const text = { toString: function convert() { return name(convert); } };
+      (function reads() { got.push(o.x); const { x } = o; got.push(x); })();
+      (function writes() { o.x = 1; })();
+      (function joins() { got.push('' + text); })();
+      (function inside(q) { got.push(q.x); })(o);
+      (function maps() { got.push([1].map(function called() { return name(called); })[0]); })();
+      (function strict() { 'use strict'; got.push(o.x); })();
+      return got;`);
+    assert.deepStrictEqual(sloppy(), ['reads', 'reads', 'writes', 'joins', 'inside', null, null]);
+  },
+  /** hapi: the message names the object that has the getter. */
+  'functions in parentheses of TypeScript that are no parameters after all'() {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bode-ts-')), 'x.ts');
+    fs.writeFileSync(file, `let p: any, q: any;
+      const z = (p = function () { return class {}; }, q = class { a = () => 1 }, p);
+      module.exports = [p.name, q.name, z.name, (q = () => class {}, () => 2).name];`);
+    assert.deepStrictEqual(require(file), ['p', 'q', 'p', '']);
+    fs.rmSync(path.dirname(file), { recursive: true });
+  },
+  /** fastify: an empty text as the body of a request whose method has none as a rule. */
+  async 'the length of an empty body in fetch'() {
+    const server = require('node:http').createServer((q, r) => r.end(String(q.headers['content-length'] ?? q.headers['transfer-encoding']))).listen(0, '127.0.0.1');
+    await require('node:events').once(server, 'listening');
+    const said = [];
+    for (const [method, body] of [['REPORT', ''], ['DELETE', ''], ['DELETE', 'ab'], ['POST', ''], ['PROPFIND', '']]) said.push(await (await fetch(`http://127.0.0.1:${server.address().port}`, { method, body })).text());
+    assert.deepStrictEqual(said, ['undefined', 'undefined', '2', '0', '0']);
+    server.close();
+    server.closeAllConnections();
+  },
+  'assignments to what has only a getter'() {
+    class A { get x() { return 1; } }
+    class B extends A {}
+    const Unnamed = (() => class { get x() { return 1; } })();
+    class C extends Unnamed {}
+    for (const [o, key, name] of [[new B(), 'x', '#<A>'], [new C(), 'x', '[object Object]'], [new Uint8Array(1), 'length', '[object Object]'], [/a/, 'flags', '[object Object]'], [Symbol('s'), 'description', '[object Symbol]'], [new Map(), 'size', '#<Map>']]) {
+      assert.throws(() => { o[key] = 1; }, { name: 'TypeError', message: `Cannot set property ${key} of ${name} which has only a getter` });
+    }
+    assert.throws(() => { 'abc'.length = 1; }, { message: "Cannot assign to read only property 'length' of string 'abc'" });
+    assert.throws(() => { 'abc'.concat = 1; }, { message: "Cannot create property 'concat' on string 'abc'" });
+  },
+  /** jest: a module that another one asked for stays, while the others that it asked for are awaited. */
+  'modules that are linked while the collector runs'() {
+    const program = `const vm = require('vm'), wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+      const make = (name) => new vm.SyntheticModule([name], function () { this.setExport(name, name); });
+      (async () => {
+        const m = new vm.SourceTextModule("import { a } from 'a'; import { b } from 'b'; import { c } from 'c'; globalThis.sum = a + b + c;");
+        await m.link(async (name) => { if (name !== 'a') { await wait(1); gc(); await wait(name === 'c' ? 20 : 5); gc(); } return make(name); });
+        await m.evaluate();
+        console.log(sum);
+      })();`;
+    assert.strictEqual(require('child_process').execFileSync(process.execPath, ['--expose-gc', '--no-warnings', '--experimental-vm-modules', '-e', program], { encoding: 'utf8' }), 'abc\n');
+  },
+  /** lodash's isNative and core-js look for it. */
+  'the text of functions that are built in'() {
+    const { get } = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, 'format');
+    for (const [f, name] of [[Intl.Collator, 'Collator'], [Intl.Locale.prototype.toString, 'toString'], [get, 'get format'], [new Intl.NumberFormat().format, ''], [''.localeCompare, 'localeCompare'],
+      [WebAssembly.compile, 'compile'], [WebAssembly.Memory, 'Memory'], [DisposableStack, 'DisposableStack'], [DisposableStack.prototype.use, 'use']]) assert.strictEqual(`${f}`, `function ${name}() { [native code] }`);
+    assert.strictEqual(require('util').inspect(Intl.Collator), '[Function: Collator]');
+  },
 };
 (async () => { for (const [name, check] of Object.entries(checks)) { try { await check(); } catch (e) { process.exitCode = 1; console.log(`${name}: ${e.stack}`); } } })();

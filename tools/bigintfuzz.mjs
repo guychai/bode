@@ -43,6 +43,22 @@ function* results() {
     const got = { '/': a / b, '%': a % b, '*': a * b, '+': a + b, '-': a - b, '&': a & b, '|': a | b, '^': a ^ b, '<<': a << BigInt(n % 5000), '>>': a >> BigInt(n), 'toString': text, [`toString(${radix})`]: a.toString(radix), 'BigInt': BigInt(text), 'literal': i % 10 === 0 ? (0, eval)(`${text}n`) : 0n, 'asIntN': BigInt.asIntN(n, a), 'asUintN': BigInt.asUintN(n, a), 'Number': Number(a), '**': (a % 1000003n) ** BigInt(n % 300), '<': `${a < b} ${a == b}` };
     for (const [name, x] of Object.entries(got)) yield `${i} ${name} of ${a.toString(2).length} and ${b.toString(2).length} bits: ${short(x)}`;
   }
+  // around the sizes that are kept in another way
+  const cells = new BigInt64Array(2), unsigned = new BigUint64Array(cells.buffer);
+  const edge = () => { const x = (1n << BigInt(below(5) ? 58 + below(12) : below(130))) + BigInt(below(7) - 3); return below(2) ? -x : below(4) ? x : BigInt(below(9)); };
+  for (let i = 0; i < count * 4; i++) {
+    const a = edge(), b = edge(), n = below(132), by = BigInt(below(140) - 70);
+    cells[0] = a;
+    unsigned[1] = b;
+    let up = a, down = a;
+    up++;
+    down--;
+    const tried = (f) => { try { return f(); } catch (e) { return `${e.name}: ${e.message}`; } };
+    const got = { '+': a + b, '-': a - b, '*': a * b, '/': tried(() => a / b), '%': tried(() => a % b), '&': a & b, '|': a | b, '^': a ^ b, '<<': a << by, '>>': a >> by, '**': a ** BigInt(below(4)),
+      'neg': -a, '~': ~a, '++': up, '--': down, '<': a < b, '<=': a <= b, '==': a === b, '== +0n': a === BigInt(a.toString()), 'as double': Number(a), '< number': a < Number(b), '== number': a == Number(a),
+      'truth': !a, 'key': new Map([[a, 1]]).get(BigInt(a.toString())), 'asIntN': BigInt.asIntN(n, a), 'asUintN': BigInt.asUintN(n, a), 'cells': `${cells} ${unsigned}`, 'text': a.toString(16) };
+    for (const [name, x] of Object.entries(got)) yield `edge ${i} ${name} of ${a} and ${b}, ${n} bits, ${by}: ${short(x)}`;
+  }
 }
 
 if (args.includes('--results')) {
