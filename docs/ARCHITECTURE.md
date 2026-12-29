@@ -683,6 +683,26 @@ there are templates of engines, below. Processes stay the default until threads 
   is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`). With `ulimit -v 3000000`
   16 threads fit; Node starts one, and the second ends the program.
 - **Native addons and `node:ffi`** know their engine by a word that each thread has for itself: see "Several engines" under "Native addons".
+- **What threads share, all of it.** Blood has no global variables, so an engine can only reach another one through an address that was handed over. `nm` on the binary shows what is left:
+  1.2 KB that can be written to and are not of one thread, all of them Blood's own (the arguments of the program, an empty buffer, whether the processor has certain instructions: written with the same value by whoever is
+  first). The rest is in memory that these know:
+
+  | What | Why it is right |
+  |---|---|
+  | Block of the process, idle threads, their next engine, pools, templates and the file that has them (`thread.blood`, `pool.blood`, `template.blood`) | Under its mutex; a template is read without it, and is write-protected and counted |
+  | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
+  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
+  | Loaded addons, the tables that C calls, pins of a `BackingStore` | See the head of `napi_process.blood` and "Several engines"; pins change hands with one `xchg` |
+  | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
+  | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
+
+  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
+  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
+
+  `blood build --tsan` makes a binary with ThreadSanitizer, which works, with `BODE_JIT=off` for the most part of it. `tools/threadstress.mjs` finds nothing with it but the bytes of descriptors and the pins, whose order it cannot see
+  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`).
 - **Out of memory.** A worker that reaches its limit ends by unwinding, whatever it filled its memory with, and `Worker` tells `ERR_WORKER_OUT_OF_MEMORY`. In Node that depends on what was being made: one array that
   grows, for example, ends the whole program there.
 - **Not contained,** in Node neither: what ends the process in one engine ends all, that is a crash, a failed check of Blood's, and memory that the system does not give. (`exit(70)` belongs to modes for tests.)

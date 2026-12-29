@@ -34,10 +34,12 @@ inThread.refused = () => {
 };
 inThread.process = () => {
   const title = process.title; process.title = 'other';
-  const a = process.threadCpuUsage(), until = Date.now() + 60;
-  while (Date.now() < until);
-  const b = process.threadCpuUsage(a);
-  parentPort.postMessage({ title, after: process.title, umask: process.umask(), pid: process.pid, cwd: process.cwd(), busy: b.user + b.system });
+  // (on a busy machine 30 ms of work take longer than that)
+  const a = process.threadCpuUsage(), all = process.cpuUsage(), from = Date.now();
+  let b;
+  do b = process.threadCpuUsage(a); while (b.user + b.system < 30000 && Date.now() - from < 10000);
+  const whole = process.cpuUsage(all);
+  parentPort.postMessage({ title, after: process.title, umask: process.umask(), pid: process.pid, cwd: process.cwd(), busy: b.user + b.system, whole: whole.user + whole.system });
 };
 inThread.exits = () => {
   const how = workerData.how;
@@ -121,7 +123,7 @@ if (process.env.KEEP !== 'main') {
   const { got: [p] } = await run('process');
   assert.strictEqual(p.title, process.title); assert.strictEqual(p.after, 'other'); assert.notStrictEqual(process.title, 'other');
   assert.strictEqual(p.umask, process.umask()); assert.strictEqual(p.pid, process.pid); assert.strictEqual(p.cwd, process.cwd());
-  assert.ok(p.busy > 20000 && p.busy < 200000, `${p.busy}`);
+  assert.ok(p.busy >= 30000 && p.busy <= p.whole + 5000, `${p.busy} ${p.whole}`);
 
   // all ways out
   const stop = (w) => setTimeout(() => w.terminate(), 30);
