@@ -1454,8 +1454,9 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
-| `jit_rx` | `test`, `exec`, `match` and literals of regular expressions: entering that code directly, the result |
-| `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others |
+| `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
+| `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
+| `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
 
@@ -1719,6 +1720,9 @@ Whether that is so is a comparison of two shapes: `rx_pin` pins the methods and 
 `test`, `exec` and `match` of such a RegExp do not leave machine code at all (`jit_rx`): the shared code looks up the program in a table (`RxRoom.table`), enters its machine code with the
 same block of words, and makes the array of captures. It writes nothing that a program could see until all that it needs is there, so it can give up at any moment before that, and
 the call is then done by `b_regexp.blood` from the start. All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
+`replace` with a text and `split` have shared code of the same kind (`jit_found`), for strings and for RegExps as the thing to look for. `$1` and its kin in a replacement are taken apart once
+(`template_of`), and what they stand for is copied from the subject without strings of its own.
+`new RegExp(text)` with the constructor as it was made goes the way of literals, and finds its program in the same table.
 What `RegExp.$1` shows is kept as places in the last string (`RxState.legacy`), and becomes text when somebody asks.
 Library code never looks at what a program put on `RegExp.prototype`.
 
