@@ -268,11 +268,14 @@ pub struct JitState {
     inners: Vec<Inner> = []
     outers: Vec<Vec<Level>> = []
     tails: Vec<KeptTail> = []
-    /// Machine code that copies code to its place, where the memory has a key; 0 where it has none. How much of the memory that takes.
+    /// Machine code that copies code to its place, 0 if there is none (`jit_take_key`, `jit_take_twin`). How much of the memory that takes.
     writer: u64 = 0
     floor: u64 = 0
-    /// Do without a key.
+    /// The same memory at another address, where it can be written to and not run; 0 if there is none.
+    twin: u64 = 0
+    /// Do without a key, and without the other address.
     keyless: bool = false
+    twinless: bool = false
     /// How often a watched object changed, for the log.
     changes: u32 = 0
     changed: Vec<u32> = []
@@ -426,7 +429,7 @@ pub struct JitState {
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
 /// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `keyless` does without keys for
-/// memory, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
+/// memory, as on many machines in the cloud, `twinless` without the second address of the code as well, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
 /// (jit_check.blood), and after each marking whether nothing was missed; `check:0` only does the last. With
 /// `check:tell` as well, nothing that is found ends the process, and up to 100 places are told;  with `check:tell:FILE` they are added to that file.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
@@ -439,6 +442,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "ops" { vm.jit.map = true; vm.jit.ops = true }
         else if w == "small" { vm.jit.small = true; vm.jit.whole = LARGE_PAGE }
         else if w == "keyless" { vm.jit.keyless = true }
+        else if w == "twinless" { vm.jit.keyless = true; vm.jit.twinless = true }
         else if w == "eager" { vm.jit.eager = true }
         else if w == "time" { vm.jit.timed = true }
         else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
@@ -545,6 +549,7 @@ pub fn Vm.jit_setup(mut vm: Vm) needs { Io } {
     // (the first megabytes are in small pages: most programs have no more)
     let _ = Native.madvise(vm.jit.room + LARGE_PAGE, size - LARGE_PAGE, 14)
     vm.jit_take_key()
+    if vm.jit.writer == 0 && !vm.jit.twinless && address_room(8) == 8 { vm.jit_take_twin() }
     vm.jit.words[2] = JIT_ROUNDS
     vm.jit.words[WORDS_UNDEF.to_u64()] = l.undef.to_u64()
     vm.jit.words[WORDS_MATH.to_u64()] = std.ffi.CFn.raw(Libc.math_function())
@@ -585,9 +590,59 @@ priv fn Vm.jit_take_key(mut vm: Vm) needs { Io } {
     if Native.pkey_mprotect(SYS_PKEY_MPROTECT, vm.jit.room, vm.jit.size, 7, key.cast_unsigned()) == 0 { vm.jit.writer = vm.jit.room }
 }
 
-/// Writes over code at `at`, with a key only.
+/// Without keys, the memory for code gets a second address where it can be written to, somewhere else: there it cannot be run, and here not written
+/// to. Not where the system refuses files in memory that can be run, or has a limit on addresses or on the size of files.
+priv fn Vm.jit_take_twin(mut vm: Vm) needs { Io } {
+    let (room, size) = (vm.jit.room, vm.jit.size)
+    if sys_file_limit() < size { return }
+    let name = c_copy("bode-code")
+    // (close on exec, 2: it takes seals, and 16: it may be run. Before Linux 6.3 there is no 16, and no need to say so)
+    let made = try Libc.memfd_create(name, 0x13)
+    if made is .Err(_) { made = try Libc.memfd_create(name, 3) }
+    Native.free(name)
+    let .Ok(fd) = made else { return }
+    if (try Libc.ftruncate(fd, size.to_i64())) is .Ok(_) { vm.jit_map_twin(fd) }
+    let _ = try Libc.close(fd)
+    if vm.jit.twin == 0 { return }
+    for at in [room, vm.jit.twin] { let _ = Native.madvise(at + LARGE_PAGE, size - LARGE_PAGE, 14) }
+    let a = Asm.at(room)
+    // writer(to, from, length)
+    a.imm(RAX, vm.jit.twin.wrapping_sub(room).cast_signed())
+    a.add(RDI, RAX)
+    a.mov(RCX, RDX)
+    a.copy_bytes()
+    // (by its other address the processor may not notice that code has changed)
+    a.read_anew()
+    a.ret()
+    if !a.finish() { return }
+    let _ = Native.copy_in(vm.jit.twin, a.code.view_of(), a.code.len())
+    vm.jit.used = (a.code.len() + 15) & ~15
+    vm.jit.floor = vm.jit.used
+    vm.jit.writer = room
+}
+
+/// Maps file `fd` where code is run, and once more where the system likes, at a multiple of large pages as well.
+priv fn Vm.jit_map_twin(mut vm: Vm, fd: i32) needs { Io } {
+    let (room, size) = (vm.jit.room, vm.jit.size)
+    let at = Libc.mmap_at(0, size + LARGE_PAGE, 0, 0x4022, -1, 0)
+    if at == 0xFFFFFFFFFFFFFFFF { return }
+    let twin = (at + LARGE_PAGE - 1) & ~(LARGE_PAGE - 1)
+    let _ = Libc.munmap_at(twin + size, at + LARGE_PAGE - twin)
+    if twin != at { let _ = Libc.munmap_at(at, twin - at) }
+    // (shared, and no memory set aside)
+    if Libc.mmap_at(twin, size, 3, 0x4011, fd, 0) == twin {
+        // from here on nobody can map it to write, nor make this mapping writable (F_ADD_SEALS: SEAL, SHRINK, GROW, FUTURE_WRITE). Not before Linux 5.1
+        let _ = try Libc.fcntl(fd, 1033, 0x17)
+        if Libc.mmap_at(room, size, 5, 0x4011, fd, 0) == room { vm.jit.twin = twin; return }
+        // (what was here may be gone: as before)
+        let _ = Libc.mmap_at(room, size, 0, 0x4032, -1, 0)
+    }
+    let _ = Libc.munmap_at(twin, size)
+}
+
+/// Writes over code at `at`, with a `writer` only.
 pub fn Vm.jit_overwrite(mut vm: Vm, at: u64, mut code: Vec<u8>) needs { Io } {
-    // (the key opens all that has it, and what lies behind may be anybody's)
+    // (what lies behind may be anybody's)
     if at < vm.jit.room || at + code.len() > vm.jit.room + vm.jit.size { code_does_not_fit() }
     let _ = Native.call3(vm.jit.writer, at, Native.place_of(mut code, 0, 0), code.len())
 }
@@ -611,7 +666,7 @@ pub fn put_code(from: u64, len: u64, at: u64, code: [u8]) -> bool needs { Io } {
     false
 }
 
-/// Writes code to the end of the used memory. Memory is never writable and executable at the same time, or has a key. False when that is refused.
+/// Writes code to the end of the used memory. Memory is never writable and executable at the same time and address, or has a key. False when that is refused.
 pub fn Vm.jit_install(mut vm: Vm, mut code: Vec<u8>) -> bool needs { Io } {
     if vm.jit.timed {
         let t = thread_ns()

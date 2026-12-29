@@ -1731,9 +1731,24 @@ A `for…of` over a generator does not start the interpreter for each value. The
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
 
 **Memory** for code is one reserved region of 64 MB. Where processor and system have memory keys, the region has one (`jit_take_key`): its pages are mapped as writable and
-executable, but the key forbids every thread to write there, except between two instructions of `writer`. Without keys a page is writable or executable, never both, which costs two
-system calls for each piece of code. When it is full all code is dropped and `vm.jit.turn`
-goes up, which tells everybody with an address in hand.
+executable, but the key forbids every thread to write there, except between two instructions of `writer`.
+
+Many machines in the cloud have no keys. There the region is a file in memory that is mapped twice (`jit_take_twin`):
+
+- No address is ever writable and executable. The region can be read and run, and `vm.jit.twin` can be read and written; neither changes. The system chooses where the second one lies, so
+  that the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there, but native addons can read all memory of the process.
+- The file is made with `MFD_CLOEXEC` and, where the system knows it (Linux 6.3), `MFD_EXEC`. Once the writable mapping is there it gets the seals `SHRINK`, `GROW`, `FUTURE_WRITE` and `SEAL`:
+  no other writable mapping of it can be made, and that of the region cannot become one. Then it is closed. A child that starts a program inherits neither the file nor the mappings.
+  Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
+- `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
+- `--jitless` and `BODE_JIT=off` make none of this.
+
+Where the system refuses that too (`vm.memfd_noexec`, filters for system calls, limits on addresses or the size of files), a page is writable or executable, never both. This costs two
+system calls for each piece of code, and no code is changed later: ways that are rarely taken are all made at once, which takes three times the memory, and nothing waits for values
+(`look_later`), so large programs are slower. `BODE_JIT=keyless` and `twinless` choose the second and the third way on any machine.
+
+When the region is full all code is dropped and `vm.jit.turn` goes up, which tells everybody with an address in hand. This is so with less than 1 MB left, or when a piece did not
+fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size of a piece. `BODE_JIT=small` has 2 MB only, for tests.
 
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
