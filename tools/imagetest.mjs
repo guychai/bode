@@ -61,14 +61,15 @@ refused(bin, 'its address is taken', { LD_PRELOAD: library });
 
 // ---- other files with it
 const exe = fs.readFileSync(bin), number = (at) => Number(exe.readBigUInt64LE(at));
-const entry = Array.from({ length: exe.readUInt16LE(56) }, (_, i) => number(32) + i * 56).find((at) => exe.readUInt32LE(at) === 0x65646f62), from = number(entry + 8), size = number(entry + 32);
+const entry = Array.from({ length: exe.readUInt16LE(60) }, (_, i) => number(40) + i * 64).find((at) => exe.readUInt32LE(at + 4) === 0x80646f62), from = number(entry + 24), size = number(entry + 32);
 const write = (to, at, text) => { const fd = fs.openSync(to, 'r+'); fs.writeSync(fd, text, at); fs.closeSync(fd); };
 same('a copy with another name', runs(copy('another name'), { BODE_IMAGE: 'check' }));
-refused(copy('cut', (to) => fs.truncateSync(to, from + size - 5000)), 'it has been cut off');
+refused(copy('cut', (to) => fs.truncateSync(to, from + size - 5000)), 'there is none');
+refused(copy('too long', (to) => write(to, entry + 39, '\x01')), 'it has been cut off');
 refused(copy('damaged', (to) => write(to, from, 'xxxx')), 'it is damaged');
 refused(copy('other', (to) => write(to, from + 16, 'xxxx')), 'it is of another binary');
 const stripped = copy('stripped', (to) => assert.strictEqual(spawnSync('strip', [to], { stdio: 'inherit' }).status, 0));
-same('stripped', runs(stripped));
+same('stripped', runs(stripped, { BODE_IMAGE: 'check' }));
 // a single executable application and a startup snapshot
 const script = file('app.js', 'console.log(require("node:sea").isSea(), process.argv.length, typeof process.env.PATH)'), app = path.join(dir, 'app');
 const made = run(['--build-sea', file('sea.json', JSON.stringify({ main: script, output: app, disableExperimentalSEAWarning: true }))], { BODE_IMAGE: 'need' });

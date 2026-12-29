@@ -1403,7 +1403,7 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
 - **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
-  lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary in a segment with a type of its own. A binary without
+  lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
   one works the same and starts slower.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
