@@ -2,10 +2,13 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists] [--every] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
-// lists and objects.
+// lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot.
+//
+// One of the ways to run a program is BODE_JIT=always,check, in which machine code looks after what it believes (src/jit_check.blood); with --every it does so before
+// each instruction. What it finds says more than a difference in what is printed, and mostly comes long before that.
 //
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
@@ -21,7 +24,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--every'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -29,7 +32,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists');
+const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), EVERY = args.includes('--every') ? 'check:2' : 'check';
 
 // ---------------------------------------------------------------- the generator
 
@@ -714,6 +717,75 @@ ${Array.from({ length: 12 + r.int(20) }, () => this.site()).join('')}    if (i %
   }
 }
 
+/** Values that grow by copies in loops, closures made there, and small functions whose arguments get another length, kind or shape after they are hot: what ordinary programs do all day. */
+class GrowMaker {
+  constructor(seed, k) { this.r = new Random(seed * 1000 + 900 + k); this.k = k; this.n = 0; }
+  item() { return this.r.of(['i', 'i', 'i', 'i', 'i * 0.5', '"s" + i', '[i]', '{ k: i }', 'null', 'undefined', 'i & 1 ? i : "t"', 'a', 'v', 'i | 0', '-i', '() => i']); }
+  /** One round of growth of `v`, by kind. */
+  step(kind) {
+    const r = this.r, e = () => this.item();
+    if (kind === 'list') return r.of([() => `v = [...v, ${e()}]`, () => `v = [...v, ${e()}]`, () => `v = [${e()}, ...v]`, () => `v = [...v, ${e()}, ${e()}]`, () => `v = [...v, ...[${e()}, ${e()}]]`, () => `v = v.concat(${e()})`, () => `v = v.concat([${e()}])`, () => `v = [...v]; v.push(${e()})`,
+      () => `v = v.slice(); v[v.length] = ${e()}`, () => `v = [...v.slice(0, -1), ${e()}, ${e()}]`, () => `{ const w = [...v]; w.push(${e()}); v = w; }`, () => `{ const [h, ...t] = v; v = [${e()}, h, ...t]; }`, () => `{ const w = v; v = [${e()}]; for (const q of w) v.push(q); }`,
+      () => `v = i % 5 ? [...v, ${e()}] : [${e()}]`, () => `v = add(v, ${e()})`, () => `v = v.length > ${r.of([3, 9, 20])} ? [] : [...v, ${e()}]`, () => `v = [v.length, ...v.slice(-${r.of([1, 3, 7])})]`, () => `[v, w0] = [[...v, ${e()}], v]`, () => `v = [...v, v.length]; v[0] = ${e()}`,
+      () => `v = Array.from(v); v.unshift(${e()})`, () => `v = merge(v, [${e()}])`])();
+    if (kind === 'text') return r.of([() => `v = v + i`, () => `v += ${r.of(['i', '"ab"', 's0', 'i % 7', '"\\u1234"', 'v.length'])}`, () => `v = \`\${v}${r.of(['', ','])}\${i}\``, () => `v = i + v`, () => `v = v.slice(${r.of([0, 1, 3])}) + "x"`, () => `v = [v, i].join("")`, () => `v = v.concat(i)`, () => `v = v.length > ${r.of([40, 300, 700])} ? "" : v + v + "k"`,
+      () => `v = v.replace("1", "") + i`, () => `v = add(v, "" + i)`, () => `v = (i & 1 ? v : s0 + v) + "."`, () => `v += v.charAt(i % 9) + (v[i % 5] ?? "n")`, () => `v = v.toUpperCase() + i`, () => `v = v.substring(v.length - 30) + i`])();
+    if (kind === 'object') return r.of([() => `v = { ...v, ["k" + i % ${r.of([3, 7, 40])}]: ${e()} }`, () => `v = { ...v, a: ${e()} }`, () => `v = { b: ${e()}, ...v }`, () => `v = Object.assign({}, v, { a: ${e()} })`, () => `v = { ...v }; v["k" + i % ${r.of([2, 9])}] = ${e()}`, () => `{ const { a, ...t } = v; v = { ...t, a: ${e()} }; }`,
+      () => `v = { prev: i % 4 ? v : null, a: ${e()} }`, () => `v = { ...v, n: (v.n | 0) + 1 }`, () => `{ const w = { ...v }; delete w.a; w.a = ${e()}; v = w; }`, () => `v = merge(v, { ["k" + i % 5]: ${e()} })`, () => `v = Object.fromEntries([...Object.entries(v), ["k" + i % 4, ${e()}]])`, () => `v = { ...v, a: { ...v.a, z: i } }`])();
+    return r.of([() => `v = new Map([...v, [i % ${r.of([4, 30])}, ${e()}]])`, () => `v = new Map(v).set("k" + i % 5, ${e()})`, () => `{ const w = new Map(); for (const [k, q] of v) w.set(k, q); w.set(i % 6, ${e()}); v = w; }`, () => `v = new Map([...v].filter(([k]) => k !== i % 3).concat([[i, ${e()}]]))`, () => `v.set(i % 9, ${e()}); if (v.size > 6) v = new Map([...v].slice(1))`,
+      () => `v = new Map([...v].map(([k, q]) => [k, i & 1 ? q : ${e()}])).set(i % 7, i)`])();
+  }
+  /** What a loop also does with the value: reads it, keeps it, or lets a closure have it. */
+  beside(kind) {
+    const r = this.r;
+    return r.of(['', '', '', 'n += size(v);', 'fs.push(() => size(v));', 'fs.push(() => v);', 'if (i % 6 === 2) fs.push((x) => { v = x ?? v; return size(v); });', 'if (i % 11 === 10) w0 = v;', 'if (i % 7 === 6) { n += fs.length; continue; }', 'n += size(w0);', `if (i === ${r.of([5, 19, 33])}) v = ${this.start(kind)};`,
+      'try { n += take(v, i, a); } catch (e) { n--; }', 'if (i % 13 === 12) gc();', ...(kind === 'list' ? ['n += v[0] | 0;', 'n += v[v.length - 1] === i ? 1 : 0;', 'for (const q of v) if (q === i) n++;', 'n += v.indexOf(i);', 'const [h, t = 2] = v; n += (h | 0) + (t | 0);', 'if (v.length > 30) v.length = 2;'] : kind === 'text' ? ['n += v.charCodeAt(i % 5) | 0;', 'if (v === w0) n++;', 'n += v.indexOf("3");', 'for (const q of v.slice(0, 4)) if (q === "1") n++;']
+        : kind === 'object' ? ['n += v.a | 0;', 'for (const k in v) n += k.length;', 'n += Object.keys(v).length;', 'if ("k1" in v) n++;', 'v.a = i;', 'const { a: q = 1 } = v; n += q | 0;'] : ['n += v.get(1) | 0;', 'for (const [k] of v) n += k | 0;', 'if (v.has("k1")) n++;'])]);
+  }
+  start(kind) { const r = this.r; return r.of({ list: ['[]', '[]', '[0]', '[a]', '[1, 2, 3]', '[a, b, 1, "x"]', '[0, 1, 2, 3, 4, 5, 6, 7, 8]', '[1, , 3]'], text: ['""', '""', '"a"', '"" + a', '"abc".repeat(b & 3)', '"0123456789".repeat(60)'], object: ['{}', '{}', '{ a: 1 }', '{ a, b }', '{ x: 1, y: { z: 2 } }'], map: ['new Map()', 'new Map([[1, 2]])', 'new Map([["a", a], ["b", b]])'] }[kind]); }
+  loop() {
+    const r = this.r, kind = r.of(['list', 'list', 'list', 'object', 'object', 'text', 'text', 'map']), rounds = r.of([1, 4, 9, 30, 60]), n = this.n++, twice = r.chance(0.35);
+    const head = r.of([`for (let i = 0; i < ${rounds}; i++)`, `for (let i = 0; i < ${rounds}; i++)`, `for (let i = ${rounds}; i--;)`, `for (const i of Array(${rounds}).keys())`, `for (let i = 0, m = ${rounds}; i < m; i += ${r.of([1, 1, 2])})`]);
+    const body = `${this.beside(kind)} ${this.step(kind)}; ${twice ? `${this.step(kind)}; ` : ''}${this.beside(kind)}`.replace(/\bconst ([[{][^;]*) = v; ([^;]*;)/g, '{ const $1 = v; $2 }');
+    return `  { let v = ${this.start(kind)}; w0 = v; ${r.chance(0.5) ? `${head} { ${body} }` : `const grow${n} = (v, m) => { ${r.chance(0.6) ? head.replace(`${rounds}`, 'm') : head} { ${body} } return v; }; for (const m of [${r.of(['1, 2, 3', '1, 1, 1, 5', '0, 40, 2'])}]) v = grow${n}(${r.of(['v', 'v', `${this.start(kind)}`])}, m);`} note(v); for (const f of fs.splice(0).slice(-9)) note(f(${r.of(['', '', 'v'])})); }\n`;
+  }
+  /** A small function that is hot with arguments of one sort before it gets others. */
+  hot() {
+    const r = this.r, n = this.n++, first = () => r.of(['[i]', '[1, 2]', '[i, i, i]', 'i', '{ x: i }', '{ x: i, y: 1 }', '"t" + i', 'i * 0.5', '[]', 'i % 2 === 0', 'new Point(i, 2)', '(q) => q', 'new Early(i)', 'i & 1 ? new Early(i) : new Base(i)', 'new Uint8Array(i & 7)']);
+    const body = r.of(['return [...p, q];', 'return { ...p, q };', 'return p.length + q;', 'let t = 0; for (const e of p) t += e; return t + q;', 'return p.x + q;', 'p.x = q; return p;', 'return p + q;', 'let t = []; for (let j = 0; j < p.length; j++) t = [...t, p[j]]; return t;', 'const [u, w = q] = p; return [w, u];', 'return p === q ? 1 : p > q;',
+      'return typeof p === "object" ? p?.length ?? q : p;', 'let t = p; for (let j = 0; j < 3; j++) t = [q, ...t]; return t.length;', 'p[1] = q; return p;', 'return few(...p);', 'return p?.x?.y ?? q;', 'const t = {}; for (const k in p) t[k] = p[k]; return t;', 'return [p, q].map((e) => e);', 'return q ? hot_(p, q - 1 | 0) : p;', 'switch (p) { case 1: return q; case "t1": return 2; default: return p; }', 'return p.push?.(q);', 'let t = 0; for (let j = 0; j < arguments.length; j++) t += arguments[j] | 0; return t;', 'return arguments.length > 2 ? [p, q, ...arguments] : q;', 'return Object.hasOwn(p, "length") ? q : [q];', 'return p.add ? p.add(q) + p.v : q;', 'const { x = q, ...own } = p; return [x, own];', 'const [u, v, w] = [q, ...p]; return [u, v, w];']).replace('hot_', `hot${n}`);
+    const sorts = Array.from({ length: 1 + r.int(4) }, first), q = () => r.of(['i', 'i', '1', '"q"', '[i]', 'i / 3', 'undefined']);
+    return `  { const hot${n} = function hot${n}(p, q) { ${body} };\n${sorts.map((e) => `    for (let i = 0; i < ${r.of([3, 30, 90])}; i++) try { ${r.of(['last = ', 'last = ', 'fs.push(() => last); last = ', 'note(', ''])}`.replace(/note\($/, 'last = ') + `hot${n}(${e}, ${r.chance(0.8) ? 'i' : q()}${r.chance(0.15) ? `, ${q()}, ${q()}` : ''}); } catch (e) { last = e.name; }\n    note(last);\n`).join('')}    fs.length = 0;\n  }\n`;
+  }
+  /** Properties and numbers from this way or that, which are used at once or in a loop: what is known on one way must not count on the other. */
+  met() {
+    const r = this.r, n = this.n++, key = () => r.of(['x', 'x', 'y', 'z']), value = () => r.of([() => `o.${key()}`, () => `o.${key()}`, () => `o.${key()}`, () => 'k', () => `${r.of([0, 1, 7, 2147483647, -2147483648, 0.5])}`, () => 'u', () => 'o.in.x', () => 'null', () => 'undefined', () => '"s"', () => 't'])();
+    const either = () => r.of([() => `(k ? ${value()} : ${value()})`, () => `(k & 1 ? ${value()} : k & 2 ? ${value()} : ${value()})`, () => `(${value()} ?? ${value()})`, () => `(${value()} || ${value()})`, () => `(k > 2 && ${value()})`])();
+    const use = () => { const e = either(); return r.of([`(${e} | 0)`, `(${e} | 0)`, `(${e} | 0) * 1000`, `${e}?.x`, `${e} + 1`, `${e} * 3`, `-${e}`, `(${e} & 255)`, `[${e}]`, `typeof ${e}`, `(${e} === ${value()})`, `\`\${${e}}\``, `o.in[${e}]`, `(${e} >>> 1)`, `Math.max(${e}, 1)`]); };
+    const twice = () => { const [v, w] = [key(), key()]; return `m.push((${r.of(['k', 'k & 1', 'k > 1'])} ? o.${v} : o.${w})${r.of([' | 0', ' | 0', '?.x', ' + 1'])}, o.${v}, o.${w});`; };
+    const line = () => r.of([twice, twice, () => `t = ${use()};`, () => `m.push(${use()}, ${value()});`, () => `m.push(${use()}, o.${key()});`, () => `if (k & ${r.of([1, 2, 4])}) u = ${r.of(['2147483640', 'k', '-1', '1 << 30', '3'])};`, () => `for (let j = 0; j < ${r.of([1, 3, 9])}; j++) { ${r.of([`t = (u + ${r.of([1, 9, 100])}) | 0;`, 't = u * 3 + j;', `m[j] = ${use()};`, `t = u = (u * 5 + j) | 0;`, `o.${key()} = j;`])} }`,
+      () => `o.${key()} = ${use()};`, () => 'JSON.stringify(u);', () => `switch (k) { case 0: u = 1; break; case 1: u = 2; break; case 2: u = 2147483600; break; default: u = k; }`])();
+    const rounds = r.of([3, 200, 3000]), body = r.chance(0.25)
+      ? `var t${r.of(['', ', u'])}; ${r.of(['for (;;)', 'while (true)'])} { if (t === undefined) { t = 0; n++; } ${r.of(['t++;', 't += 1 + (t & 1);', 'const w = t; t = w + 1;'])} if (t > (k & 1 ? ${rounds} : 3)) return [t, o.x]; }`
+      : `const m = []; let t = 0, u = 1; ${Array.from({ length: 2 + r.int(5) }, line).join(' ')} m.push(t, u, o.x, o.y); return m;`;
+    const held = () => r.of(['i % 100', 'i % 100', 'i % 100', '200', '{ x: i }', 'i * 0.5', 'i & 4 ? undefined : i', 'null', '"t" + (i & 3)']);
+    return `  { let h = 0; const met${n} = ${r.of([`function (o, k) { ${body} }`, `(o, k) => { ${body} }`])};
+    for (let i = 0; i < ${r.of([40, 300, 900])}; i++) { try { h = hashed(h, met${n}({ x: ${held()}, y: ${held()}, z: ${held()}, in: { x: i } }, i < ${r.of([0, 30, 250])} ? ${r.of([0, 1])} : ${r.of(['i & 1', 'i % 3', 'i % 8', '1', '0'])})); } catch (e) { h = hashed(h, e.name); } }
+    log(h); }\n`;
+  }
+  make() {
+    const r = this.r;
+    return `function f${this.k}(a, b, c) {
+  let n = 0, w0 = [], s0 = "" + a, fs = [], last, said = 0;
+  const size = (v) => v?.size ?? v?.length ?? Object.keys(v ?? {}).length, note = (v) => { if (said++ < 60) log(typeof v === "object" ? told2(v).slice(0, 300) : typeof v === "function" ? "f" : typeof v === "string" ? v.slice(0, 200) + v.length : v); };
+  const add = (l, e) => ${r.of(['typeof l === "string" ? l + e : [...l, e]', 'l.concat(e)'])}, merge = (l, m) => Array.isArray(l) ? [...l, ...m] : { ...l, ...m }, take = (v, ...more) => (v.length ?? 1) + more.length;
+${Array.from({ length: 4 + r.int(6) }, () => { const x = r.int(20); return x < 10 ? this.loop() : x < 15 ? this.hot() : this.met(); }).join('')}  log(n);
+  return n;
+}
+`;
+  }
+}
+
 const PRELUDE = `'use sloppy';
 // (not by console.log: Node's own moves its arguments along a list, and loses one to a setter that the program gave Object.prototype at that index)
 const print = (line) => { process.stdout.write(line + '\\n'); };
@@ -732,6 +804,9 @@ class Sub extends Base { constructor(v) { super(v); this.extra = 1; } over(n) { 
 class Deep extends Base { constructor(v, w) { super(w === undefined ? v : v + 1); if (v > 5) this.deep = new.target.name; } get half() { return this.v / 2; } set half(n) { this.v = n * 2; } }
 class Deeper extends Deep { f = this.v; constructor(...a) { super(...a); if (a[1] === null) return { half: a }; } get half() { return super.half + 1; } }
 class Rested extends Deep { get half() { if (this.v > 1000) throw new RangeError('big'); return rest(this.v, 1); } }
+class Early extends Base { constructor(v) { const own = () => this, next = () => v + 1; let t = 0; if (v & 1) try { own(); } catch { t = next(); } super(v + t); this.x = own() === this; } }
+/** A number that depends on all of a value. */
+const hashed = (h, v) => { const s = String(JSON.stringify(v)); for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0; return h; };
 function who(a, b) { return [typeof this, this === globalThis, a, b, arguments.length]; }
 function Tested() {} Tested.prototype = Array.prototype;
 const many = {}; for (let i = 0; i < 200; i++) many["k" + i] = i;
@@ -874,16 +949,16 @@ function run(name, f, ...a) {
 
 const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647, 7', '1, 2', '"4", null, undefined', 'NaN, 1e300, -7.25', '3, 2, 1', '1000000, 3, 0'];
 
-/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one over copies. */
-const PLAIN = 8, COPIES = PLAIN + 3, FUNCTIONS = COPIES + 1;
+/** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, one over copies and one over what grows by them. */
+const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, FUNCTIONS = GROWS + 1;
 
 function program(seed, keepOnly) {
-  const plain = [...Array(PLAIN).keys(), COPIES], kept = (k) => !keepOnly || keepOnly.has(k);
+  const plain = [...Array(PLAIN).keys(), COPIES, GROWS], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
-  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : CopyMaker)(seed, k).make();
-  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333);
+  for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : GrowMaker)(seed, k).make();
+  const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777);
   for (let round = 0; round < 4; round++) for (const k of plain) {
-    const from = k < PLAIN ? r : others, a = from.of(ARGS), b = from.of(ARGS);
+    const from = k < PLAIN ? r : k === COPIES ? others : grows, a = from.of(ARGS), b = from.of(ARGS);
     if (kept(k)) text += `run('f${k}', f${k}, ${a});\nrun('f${k}', f${k}, ${b});\n`;
   }
   for (const k of plain) if (!kept(k)) text += `function f${k}() { return ${k}; }\n`;
@@ -929,10 +1004,10 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', 'always,check', 'check'];
-  const once = (i, time) => i < 3 ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
+  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'], n = modes.length;
+  const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
-  const theirs = node ? [await once(3, Math.min(limit, 10000))] : [];
+  const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];
   if (theirs[0]?.why) { if (!reducing) note(theirs[0].why === 'time' || theirs[0].why === 'memory' ? left : lost, `${theirs[0].why}, in Node`, seed); return null; }
   // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
   if (theirs[0]?.end && theirs[0].err.startsWith('node:')) { if (!reducing) broken++; theirs.pop(); }
@@ -940,11 +1015,13 @@ async function check(text, file, seed, reducing = false) {
     if (!reducing) { console.log(`Node cannot run ${seed}: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`); note(lost, 'Node cannot run it', seed); }
     return null;
   }
-  const results = [...await Promise.all(modes.map((m, i) => once(i))), ...theirs];
+  const results = [];
+  for (let i = 0; i < n; i += 2) results.push(...await Promise.all([once(i), once(i + 1)]));
+  results.push(...theirs);
   const names = [...modes, 'node'];
   if (reducing && results.some((r) => r.why)) return null;
   // the machine may just have been busy or full: once more, one at a time
-  for (let i = 0; i < 3; i++) if (results[i].why && results[i].why !== 'memory') {
+  for (let i = 0; i < n; i++) if (results[i].why && results[i].why !== 'memory') {
     console.log(`${seed}, ${names[i]}: ${results[i].why === 'time' ? `more than ${limit / 1000} s, once more with five times that` : `${results[i].why}, once more`}`);
     results[i] = await once(i, limit * 5);
   }
@@ -956,10 +1033,10 @@ async function check(text, file, seed, reducing = false) {
     return null;
   }
   // (a program may set `length` on Uint8Array.prototype. Node then writes that many bytes of a line when its output is a file, and all of it to a pipe)
-  const own = results[3];
+  const own = results[n];
   if (own && (own.out !== results[0].out || own.end !== results[0].end)) {
     const through = await run(node, ['--expose-gc', file], '', limit * 5, true);
-    if (through.out === results[0].out && through.end === results[0].end) { if (!reducing) cut++; results[3] = through; }
+    if (through.out === results[0].out && through.end === results[0].end) { if (!reducing) cut++; results[n] = through; }
   }
   for (let i = 1; i < results.length; i++) {
     const [a, b] = [results[0], results[i]];
@@ -969,7 +1046,7 @@ async function check(text, file, seed, reducing = false) {
     let from = 0;
     while (la[at]?.[from] !== undefined && la[at][from] === lb[at]?.[from]) from++;
     from = Math.max(0, from - 30);
-    return { kind: names[i], text: `off against ${names[i]}, line ${at + 1}:\n    ${la[at]?.slice(from, from + 130)} (${a.end})\n    ${lb[at]?.slice(from, from + 130)} (${b.end}) ${b.err.slice(0, 200)}` };
+    return { kind: names[i], text: `off against ${names[i]}, line ${at + 1}:\n    ${la[at]?.slice(from, from + 130)} (${a.end})\n    ${lb[at]?.slice(from, from + 130)} (${b.end}) ${(/^jit: check: [^]*?\n.*$/m.exec(b.err)?.[0] ?? b.err).slice(0, 700)}` };
   }
   return null;
 }
@@ -986,7 +1063,7 @@ async function test(seed, dir) {
     less.delete(k);
     if (less.size === 0) break;
     const still = await check(program(seed, less), file, seed, true);
-    if (still && still.kind === bad.kind) { set = less; bad = still; }
+    if (still && still.kind === bad.kind && !still.text.includes('jit: check:') === !bad.text.includes('jit: check:')) { set = less; bad = still; }
   }
   mkdirSync(keep, { recursive: true });
   const kept = join(keep, `${seed}.js`);

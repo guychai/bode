@@ -6,14 +6,15 @@
 // addons' accounts of what they made and freed have to come out even.
 //
 // With `starts` it starts programs of its own instead, one after the other, which only make a few workers at the same moment, with one to three different
-// environments, and end: what the first ones make for all is made once in a program, so a long run says nothing about it. Copies of templates are checked.
+// environments, and end: what the first ones make for all is made once in a program, so a long run says nothing about it. The tables that
+// they begin with are checked, if the binary has the library's image.
 //
 // Prints the number of workers, results that were wrong, and memory, address space, mappings, threads and descriptors as it goes. Fails when a
 // result was wrong or a worker did not end.
 import { Worker } from 'node:worker_threads';
 import { fstatSync, openSync, readFileSync, readdirSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const [seconds = 30, jobs = 4, seed = 1] = process.argv.slice(2, 5).map(Number);
@@ -64,10 +65,11 @@ function one(environment = 0) {
 
 if (process.argv[5] === 'starts') {
   let programs = 0;
+  const image = spawnSync(process.execPath, ['-e', '0'], { env: { ...process.env, BODE_IMAGE: 'need' } }).status === 0 ? 'check' : '';
   await Promise.all(Array.from({ length: jobs }, async () => {
     while (Date.now() < end) {
       const number = Math.floor(random() * 1e9), args = [...process.execArgv, process.argv[1], '20', '1', `${number}`, 'start'];
-      const child = spawn(process.execPath, args, { env: { ...process.env, BODE_TEMPLATE: 'check' }, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, args, { env: { ...process.env, BODE_IMAGE: image }, stdio: ['ignore', 'pipe', 'pipe'] });
       let text = '';
       for (const s of [child.stdout, child.stderr]) s.on('data', (b) => { text += b; });
       const [code, signal] = await new Promise((r) => child.on('close', (...a) => r(a)));
@@ -80,7 +82,7 @@ if (process.argv[5] === 'starts') {
 }
 setTimeout(() => { for (const o of open) console.log('STUCK', o.k, Date.now() - o.since, 'ms'); console.log(state()); process.reallyExit(2); }, seconds * 1000 + 15000).unref();
 if (process.argv[5] === 'start') {
-  const environments = 1 + Math.floor(random() * 3), spread = random() < 0.7 ? 0 : 30; // (from three with the same one on there are templates)
+  const environments = 1 + Math.floor(random() * 3), spread = random() < 0.7 ? 0 : 30;
   await Promise.all(Array.from({ length: environments * (2 + Math.floor(random() * 3)) }, async (_, i) => { await sleep(random() * spread); await one(i % environments); }));
   process.exit(bad > 0 ? 1 : 0);
 }

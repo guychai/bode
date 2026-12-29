@@ -1,0 +1,496 @@
+/// The tables of an engine as they lie in the library's image (library_image.blood), and how an engine begins with them.
+///
+/// The image is a block of memory. Large tables lie in it as *sheets*: an engine gets a list of its own, into whose
+/// memory the pages of the sheet are mapped privately, as after a fork. Such a list is like any other, but a page only takes memory once it is written to.
+/// Machine code need not know of it. Lists that never change once they are made (texts, positions, keys) are *constants* in the block: in Blood that is a
+/// list with the capacity 0, which nobody frees, whose copies share the memory, and which is copied before the first write. The block is
+/// write-protected, so a mistake there ends in a fault and not in another engine's data. **A constant may only hold constants**, as the
+/// copy before a write is a flat one. All the rest is read for each engine.
+///
+/// What is in it is what a startup snapshot has (node_snapshot.blood). `tools/lint_src.mjs` demands that each field of `Vm` is either set in
+/// `Tables.engine` or named here, and that no item of a sheet has a list that is not made constant:
+///
+///     new in vm: library: compilers, as all functions are compiled
+///     new in vm: flat_units looked weak_holders kept jobs prom out exit_code result exc stack frames handlers handles joins job_floor natives waiters: of what runs
+///     new in vm: deadline ticks terminating sigint allocs gc_threshold heap_limit heap_full rng stack_top stack_size stack_floor max_frames: of one engine
+///     new in vm: jit pages key_lists index_free index_free_proto index_free_epoch index_free_array raw json sites bound text: made again when needed
+///     new in vm: dbg prof: nothing is copied while these are at work
+///     new in vm.heap: clean late ahead text_at text_end text_sum bufs rounds stops longest: of a collection; `heap_copied`
+///     new in vm.heap: exact overwrite log: options
+///     new in vm.tidy: on wanted code_new names_new scripts progs lost_module pace off: of a collection
+///     new in vm.tidy: defer always mixed: options
+///     new in vm.tidy: keywords: made again when needed
+///     new in vm.rx: m room hot literals held seen_proto as_seen seen leg_input leg_caps: made again when needed, or of a program
+///     new in vm.bufs: shared aliases stale stale_maps foreign dropped: memory of the system; `snapshot_obstacle`
+///     new in vm.node: kind_names kit mont bases ready chunk last_read: made again when needed
+///     new in vm.node: stopped thread thrown alarm alarm_hook sigint sigint_hook watchdog stop_word stop_hook gc_watch gc_log full_hook preparing generated
+///     new in vm.node: rejections owners hook_parent finalized settling reacting: of what runs
+///     new in vm.node: tls tty wasm sqlite napi v8 ffi h2 pool snapshot slow image cached coverage own: of one engine; `snapshot_obstacle`
+namespace bode
+
+/// Addresses for the block. Only what is used takes memory.
+const BLOCK_ROOM: u64 = 0x10000000
+/// From this size on a list has a mapping of its own, whatever malloc's limits are now (`malloc_limits`).
+priv const SHEET_ROOM: u64 = 0x2800000
+/// Smaller tables are copied: that is as fast as to map them.
+priv const SHEET_LEAST: u64 = 0x8000
+
+/// The block while it is being filled.
+struct Block { base: u64, used: u64 = 0,
+    /// The file that it is.
+    fd: i32,
+    /// memcpy(), looked up once.
+    copier: u64 = 0 }
+
+/// A table in the block: where it begins, how many items it has, and how many a list for it has room for.
+@derive(Copy, bind.Pack)
+struct Sheet { at: u64 = 0, len: u64 = 0, room: u64 = 0 }
+
+// ---------------------------------------------------------------- lists as three words
+
+@repr(C) priv struct ListWords<T: std.Storable> { words: [u64; 2], v: Vec<T> }
+
+@inline(never)
+priv fn ListWords.at<T: std.Storable>(mut l: ListWords<T>) -> u64 needs { Native } { Native.words_at(mut l.words, 0, 0) + 16 }
+
+/// Address, length and capacity.
+@inline(never)
+fn words_of<T: std.Storable>(mut v: Vec<T>) -> [u64; 3] needs { Native, std.Unsafe } {
+    let l: ListWords<T> = ListWords { words: [0, 0], v: std.mem.take(mut v) }
+    let w = l.at()
+    let r = [peek64(w), peek64(w + 8), peek64(w + 16)]
+    v = std.mem.replace(mut l.v, [])
+    r
+}
+
+/// A list over memory that is not its own. With a capacity of 0 it is a constant, else it has to end in `forget`.
+@inline(never)
+fn list_over<T: std.Storable>(at: u64, len: u64, cap: u64) -> Vec<T> needs { Native, std.Unsafe } {
+    let l: ListWords<T> = ListWords { words: [0, 0], v: [] }
+    if len == 0 { return [] }
+    let w = l.at()
+    poke64(w, at)
+    poke64(w + 8, len)
+    poke64(w + 16, cap)
+    std.mem.replace(mut l.v, [])
+}
+
+/// A constant with the bytes of a text that is a part of the binary.
+fn embedded_text(text: str) -> Vec<u8> needs { Native, std.Unsafe } { list_over(Native.place_of_text(text, text.len(), 0, 0), text.len(), 0) }
+
+/// Drops a list without giving anything back.
+@inline(never)
+fn forget<T: std.Storable>(move v: Vec<T>) needs { Native, std.Unsafe } {
+    let l: ListWords<T> = ListWords { words: [0, 0], v: move v }
+    let w = l.at()
+    for i in 0..3u64 { poke64(w + i * 8, 0) }
+    // (used once more, as a value is dropped after its last use, which would be before these writes)
+    let _ = std.mem.replace(mut l.v, [])
+}
+
+// ---------------------------------------------------------------- filling the block
+
+/// A constant with the items of `v`, which stays as it is. Items that hold lists have to be made constants themselves, in the copy.
+@inline(never)
+fn Block.constant<T: std.Storable>(mut b: Block, mut v: Vec<T>) -> Vec<T> needs { Native, std.Unsafe } {
+    let w = words_of(mut v)
+    if w[1] == 0 { return [] }
+    let bytes = w[1] * std.mem.size_of<T>()
+    list_over(b.keep(w[0], bytes), w[1], 0)
+}
+
+/// Copies bytes into the block. Where they are there.
+fn Block.keep(mut b: Block, from: u64, bytes: u64) -> u64 needs { Native, std.Unsafe } {
+    let step: u64 = if bytes < 64 { 16 } else { 64 }
+    let at = (b.base + b.used + step - 1) & ~(step - 1)
+    b.used = at + bytes - b.base
+    // (what is behind the last item is nobody's business)
+    if bytes <= 32 { let i: u64 = 0; while i + 8 <= bytes { poke64(at + i, peek64(from + i)); i += 8 }; if i < bytes { poke64(at + i, peek64(from + i) & ((1 << ((bytes - i) * 8)) - 1)) } } else { let _ = Native.call3(b.copier, at, from, bytes) }
+    at
+}
+
+/// Makes a list constant that each item of a sheet has, as `freeze` does for one, in much less time. `size` is that of such an item, `each` that
+/// of what is in the lists. `known` are the words of the list of item `i`, which tell where in an item they are.
+@inline(never)
+priv fn Block.freeze_all(mut b: Block, s: Sheet, size: u64, each: u64, i: u64, known: [u64; 3]) needs { Native, std.Unsafe } {
+    if known[1] == 0 { return }
+    let place: u64 = 0
+    while place + 24 <= size && !(peek64(s.at + i * size + place) == known[0] && peek64(s.at + i * size + place + 8) == known[1]) { place += 8 }
+    for k in 0..s.len {
+        let w = s.at + k * size + place
+        let n = peek64(w + 8)
+        if n > 0 { poke64(w, b.keep(peek64(w), n * each)) } else { poke64(w, 0) }
+        poke64(w + 16, 0)
+    }
+}
+
+/// Makes a list in a copy a constant. The copy shares its memory with the original, to which it is left.
+@inline(never)
+priv fn Block.freeze<T: std.Storable>(mut b: Block, mut v: Vec<T>) needs { Native, std.Unsafe } {
+    let fixed = b.constant(mut v)
+    forget(std.mem.replace(mut v, fixed))
+}
+
+/// The same for one that nobody else has.
+@inline(never)
+priv fn Block.settle<T: std.Storable>(mut b: Block, mut v: Vec<T>) needs { Native, std.Unsafe } { let fixed = b.constant(mut v); v = fixed }
+
+/// Lays a table into the block, at the place of its page where lists of this type begin when they have a mapping of their own.
+@inline(never)
+priv fn Block.lay<T: std.Storable>(mut b: Block, mut v: Vec<T>, room: u64) -> Sheet needs { Native, Libc, std.Unsafe } {
+    let n = v.len()
+    let size = std.mem.size_of<T>()
+    let wide = std.num.max(room, SHEET_ROOM / size + 1)
+    let sample: Vec<T> = Vec.with_capacity(wide)
+    let lead = words_of(mut sample)[0] & 4095
+    b.used = (b.used + 4095) & ~4095
+    let at = b.base + b.used + lead
+    // (into the file with one call: the system takes longest to come up with the pages, and more so when they are asked for one by one)
+    let from = words_of(mut v)[0]
+    let r = try Libc.pwrite_at(b.fd, from, n * size, (at - b.base).to_i64())
+    if !(r is .Ok(done) && done == (n * size).to_i64()) { let _ = copy_memory(at, from, n * size) }
+    b.used = (b.used + lead + n * size + 4095) & ~4095
+    Sheet { at, len: n, room: wide }
+}
+
+/// The bytes of the pages after the first, for items of `size` bytes.
+priv fn Sheet.pages(s: Sheet, size: u64) -> u64 { let all = (s.at & 4095) + s.len * size; if all <= 4096 { 0 } else { (all - 1) & ~4095 } }
+
+/// The items of a sheet that is being filled, to be changed there. The list has to end in `forget`.
+fn Sheet.open<T: std.Storable>(s: Sheet) -> Vec<T> needs { Native, std.Unsafe } { list_over(s.at, s.len, s.len) }
+
+/// A list with the items of a sheet whose pages are shared until they are written to. `narrow`: addresses are few, so it gets no more room than it needs and a copy.
+@inline(never)
+priv fn Sheet.spread<T: std.Storable>(s: Sheet, t: Tables, fd: i32, narrow: bool) -> Vec<T> needs { Native, Libc, std.Unsafe } {
+    let size = std.mem.size_of<T>()
+    let bytes = s.len * size
+    let v: Vec<T> = Vec.with_capacity(if narrow { s.len + s.len / 4 + 64 } else { s.room })
+    let to = words_of(mut v)[0]
+    let lead = s.at & 4095
+    let done: u64 = bytes
+    if !narrow && bytes >= SHEET_LEAST && to & 4095 == lead {
+        // the first page has malloc's words in front
+        done = 4096 - lead
+        let pages = s.pages(size)
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED
+        if Libc.mmap_at(to + done, pages, 3, 0x12, fd, (t.at + s.at + done - t.base).to_i64()) != to + done { done = bytes }
+    }
+    let _ = copy_memory(to, s.at, done)
+    let l: ListWords<T> = ListWords { words: [0, 0], v: move v }
+    poke64(l.at() + 8, s.len)
+    std.mem.replace(mut l.v, [])
+}
+
+// ---------------------------------------------------------------- the tables
+
+/// What an engine begins with. The names are those of `Vm` and its parts.
+struct Tables {
+    /// The block, and where it begins in its file.
+    base: u64 = 0
+    at: u64 = 0
+    objs: Sheet = Sheet {}
+    /// The objects that have lists, which each engine needs for itself: machine code writes to them.
+    listed: Vec<u32> = []
+    marks: Vec<u64> = []
+    watched: Vec<u32> = []
+    retired: Vec<u32> = []
+    retired_at: u32 = 0
+    strs: Sheet = Sheet {}
+    free_strs: Vec<u32> = []
+    str_bufs: Vec<StrBuf> = []
+    free_str_bufs: Vec<u32> = []
+    str_links: Vec<u32> = []
+    atoms: Sheet = Sheet {}
+    atoms_count: u64 = 0
+    atoms_used: u64 = 0
+    syms: Vec<Sym> = []
+    sym_registry: Map<u32, u32> = Map.new()
+    protos: Sheet = Sheet {}
+    former: Map<u32, u32> = Map.new()
+    code: Sheet = Sheet {}
+    fused: Vec<Fused> = []
+    joined: Map<u32, Op> = Map.new()
+    shapes: Shapes = Shapes {}
+    shape_info: Sheet = Sheet {}
+    ics: Sheet = Sheet {}
+    epoch: u32 = 0
+    spare: Spare = Spare {}
+    code_live: u64 = 0
+    names_live: u64 = 0
+    scripts: Vec<Script> = []
+    realm: u32 = 0
+    realms: Vec<Realm> = []
+    global: u32 = 0
+    global_lex_names: Map<u32, u32> = Map.new()
+    global_lex: Vec<Value> = []
+    global_lex_const: Vec<bool> = []
+    intr: Vec<u32> = []
+    ascii: Vec<u32> = []
+    templates: Map<u64, u32> = Map.new()
+    template_count: u32 = 0
+    bigints: BigHeap = BigHeap.new()
+    rx_tables: RxTables = RxTables {}
+    rx_progs: Vec<RxProg> = []
+    rx_cache: Map<u64, u32> = Map.new()
+    lang: LangTables = LangTables {}
+    bufs: Vec<Vec<u8>> = []
+    bufs_free: Vec<u32> = []
+    maps: MapHeap = MapHeap {}
+    gens: GenHeap = GenHeap {}
+    mods: ModState = ModState.new()
+    zones: Zones = Zones {}
+    temporal_locale: Value = .Undef
+    stand: StandIns = StandIns {}
+    // of `vm.node`
+    values: Vec<Value> = []
+    flags: Vec<bool> = []
+    ids: Vec<u32> = []
+    promise_hooks: Vec<Value> = []
+    floor: Vec<Value> = []
+    wrappers: Map<str, u32> = Map.new()
+    zstreams: u64 = 0
+    crypts: u64 = 0
+    heap_sizes: [u64; 3] = [0; 3]
+    /// What the engine runs.
+    start: Value = .Undef
+}
+
+/// Before the state is taken: a collection. Whether everything there can be copied.
+fn Vm.settle_for_copies(mut vm: Vm) -> bool needs { Io } {
+    if vm.snapshot_obstacle() != "" || vm.jobs.len() > 0 || vm.node.rejections.len() > 0 || vm.node.finalized.len() > 0 { return false }
+    if vm.dbg.on || vm.dbg.enters || vm.node.coverage.on || vm.profiling() { return false }
+    // only what is in use, and nothing that waits to be freed
+    vm.tidy.off = true
+    vm.gc()
+    vm.tidy.off = false
+    vm.heap_forget_dead()
+    // elements that lie inside of objects would be shared by the copies
+    vm.all_elems_out()
+    vm.shapes.settle_steps()
+    // (these have lists of their own; the library makes none)
+    for i in 0..vm.objs.len() { if vm.objs[i].kind is .MappedArgs { .. } | .ModuleNs { .. } { return false } }
+    true
+}
+
+/// Lays the tables of this engine into a block.
+fn Vm.fill_tables(mut vm: Vm, mut b: Block, start: Value) -> Tables needs { Io } {
+    let t = Tables { base: b.base, start }
+    t.objs = b.lay(mut vm.objs, vm.objs.cap())
+    let objs: Vec<Obj> = t.objs.open()
+    for i in 0..objs.len() { if objs[i].elems.len() > 0 { t.listed.push(i.to_u32()); b.freeze(mut objs[i].elems) } else { forget(std.mem.take(mut objs[i].elems)) } }
+    forget(move objs)
+    t.marks = vm.heap.marks.clone()
+    t.watched = vm.heap.watched.clone()
+    t.retired = vm.heap.retired.clone()
+    t.retired_at = vm.heap.retired_at
+
+    t.strs = b.lay(mut vm.strs, vm.strs.cap())
+    let i: u64 = 0
+    while i + 1 < vm.strs.len() && vm.strs[i].own.len() == 0 { i += 1 }
+    b.freeze_all(t.strs, std.mem.size_of<JsStr>(), 2, i, words_of(mut vm.strs[i].own))
+    t.free_strs = vm.free_strs.clone()
+    t.str_bufs = vm.str_bufs.clone()
+    t.free_str_bufs = vm.free_str_bufs.clone()
+    t.str_links = vm.str_links.clone()
+    t.atoms = b.lay(mut vm.atoms.slots, 0)
+    t.atoms_count = vm.atoms.count
+    t.atoms_used = vm.atoms.used
+    t.syms = vm.syms.clone()
+    t.sym_registry = vm.sym_registry.clone()
+
+    t.protos = b.lay(mut vm.protos, 0)
+    i = 0
+    while i + 1 < vm.protos.len() && vm.protos[i].pos.len() == 0 { i += 1 }
+    b.freeze_all(t.protos, std.mem.size_of<FuncProto>(), 4, i, words_of(mut vm.protos[i].pos))
+    let protos: Vec<FuncProto> = t.protos.open()
+    for i in 0..protos.len() {
+        b.freeze(mut protos[i].code)
+        b.freeze(mut protos[i].stops)
+        b.freeze(mut protos[i].scopes)
+        b.freeze(mut protos[i].scope_vars)
+    }
+    forget(move protos)
+    t.code = b.lay(mut vm.code, 0)
+    t.ics = b.lay(mut vm.ics, 0)
+    t.fused = b.constant(mut vm.fused)
+    t.joined = vm.joined.clone()
+    t.spare = vm.tidy.spare.clone()
+    t.code_live = vm.tidy.code_live + vm.tidy.code_new
+    t.names_live = vm.tidy.names_live + vm.tidy.names_new
+    t.epoch = vm.epoch
+    t.scripts = vm.scripts.clone()
+    for i in 0..t.scripts.len() { b.settle(mut t.scripts[i].lines) }
+
+    t.shape_info = b.lay(mut vm.shapes.info, 0)
+    t.shapes = vm.shapes.clone()
+    t.shapes.info = []
+    for i in 0..t.shapes.tables.len() {
+        b.settle(mut t.shapes.tables[i].keys)
+        b.settle(mut t.shapes.tables[i].flags)
+        b.settle(mut t.shapes.tables[i].index)
+    }
+    b.settle(mut t.shapes.known)
+
+    t.former = vm.former.clone()
+    t.realm = vm.realm
+    t.realms = vm.realms.clone()
+    t.global = vm.global
+    t.global_lex_names = vm.global_lex_names.clone()
+    t.global_lex = vm.global_lex.clone()
+    t.global_lex_const = vm.global_lex_const.clone()
+    t.intr = vm.intr.clone()
+    t.ascii = vm.ascii.clone()
+    t.templates = vm.templates.clone()
+    t.template_count = vm.template_count
+    t.bigints = vm.bigints.clone()
+    t.rx_tables.loaded = vm.rx.tables.loaded
+    t.rx_progs = vm.rx.progs.clone()
+    t.rx_cache = vm.rx.cache.clone()
+    t.lang = vm.lang.clone()
+    t.bufs = vm.bufs.data.clone()
+    t.bufs_free = vm.bufs.free.clone()
+    t.maps = vm.maps.clone()
+    t.gens = vm.gens.clone()
+    t.mods = vm.mods.clone()
+    t.zones = vm.zones.clone()
+    t.temporal_locale = vm.temporal_locale
+    t.stand = vm.stand.clone()
+    let n = vm.node
+    t.values = [n.resolve, n.load, n.meta, n.dynamic, n.prepare, n.default_prepare, n.stack_get, n.stack_set, n.zone_name, n.shadow]
+    t.flags = [n.trace_throws, n.natives, n.map_stacks, n.promise_hooked, n.zone_name_always, n.strict]
+    t.ids = [n.stack_slot, n.error_name, n.limit_name, n.node_error, n.cell]
+    t.promise_hooks = n.promise_hooks.clone()
+    t.floor = n.floor.clone()
+    t.wrappers = n.wrappers.clone()
+    t.zstreams = n.zstreams.len()
+    t.crypts = n.crypts.len()
+    t.heap_sizes = [vm.heap.text_bytes, vm.heap.values, vm.heap.long]
+
+    t
+}
+
+/// Whether addresses are few: the system limits them, or the memory that a program may write to, where all counts that is mapped, used or not.
+fn memory_is_limited() -> bool needs { Libc } { std.num.min(sys_space_limit(), sys_data_limit()) != std.u64.MAX }
+
+/// An engine that begins with these tables, which are of no use afterwards.
+fn Tables.engine(mut t: Tables, fd: i32, narrow: bool) -> Vm needs { Io } {
+    let vm = Vm.new()
+    vm.objs = t.objs.spread(t, fd, narrow)
+    vm.pages.lent = if narrow { 0 } else { t.objs.pages(std.mem.size_of<Obj>()) }
+    // (the lists that lie in the block are constants until here)
+    for o in t.listed { let own = vm.objs[o.to_u64()].elems.view_of().to_vec(); vm.objs[o.to_u64()].elems = own }
+    vm.heap.marks = std.mem.take(mut t.marks)
+    vm.heap.watched = std.mem.take(mut t.watched)
+    vm.heap.retired = std.mem.take(mut t.retired)
+    vm.heap.retired_at = t.retired_at
+    vm.strs = t.strs.spread(t, fd, narrow)
+    vm.free_strs = std.mem.take(mut t.free_strs)
+    vm.str_bufs = std.mem.take(mut t.str_bufs)
+    vm.free_str_bufs = std.mem.take(mut t.free_str_bufs)
+    vm.str_links = std.mem.take(mut t.str_links)
+    vm.atoms = NameIndex { slots: t.atoms.spread(t, fd, narrow), count: t.atoms_count, used: t.atoms_used }
+    vm.syms = std.mem.take(mut t.syms)
+    vm.sym_registry = std.mem.take(mut t.sym_registry)
+    vm.protos = t.protos.spread(t, fd, narrow)
+    vm.former = std.mem.take(mut t.former)
+    vm.code = t.code.spread(t, fd, narrow)
+    vm.fused = std.mem.take(mut t.fused)
+    vm.joined = std.mem.take(mut t.joined)
+    vm.shapes = std.mem.replace(mut t.shapes, Shapes {})
+    vm.shapes.info = t.shape_info.spread(t, fd, narrow)
+    vm.ics = t.ics.spread(t, fd, narrow)
+    vm.epoch = t.epoch
+    vm.tidy.spare = std.mem.replace(mut t.spare, Spare {})
+    vm.tidy.code_live = t.code_live
+    vm.tidy.names_live = t.names_live
+    vm.scripts = std.mem.take(mut t.scripts)
+    vm.realm = t.realm
+    vm.realms = std.mem.take(mut t.realms)
+    vm.global = t.global
+    vm.global_lex_names = std.mem.take(mut t.global_lex_names)
+    vm.global_lex = std.mem.take(mut t.global_lex)
+    vm.global_lex_const = std.mem.take(mut t.global_lex_const)
+    vm.intr = std.mem.take(mut t.intr)
+    vm.ascii = std.mem.take(mut t.ascii)
+    vm.templates = std.mem.take(mut t.templates)
+    vm.template_count = t.template_count
+    vm.bigints = std.mem.replace(mut t.bigints, BigHeap.new())
+    vm.rx.tables = std.mem.replace(mut t.rx_tables, RxTables {})
+    vm.rx.progs = std.mem.take(mut t.rx_progs)
+    vm.rx.cache = std.mem.take(mut t.rx_cache)
+    vm.lang = std.mem.replace(mut t.lang, LangTables {})
+    vm.bufs.data = std.mem.take(mut t.bufs)
+    vm.bufs.free = std.mem.take(mut t.bufs_free)
+    vm.maps = std.mem.replace(mut t.maps, MapHeap {})
+    vm.gens = std.mem.replace(mut t.gens, GenHeap {})
+    vm.mods = std.mem.replace(mut t.mods, ModState.new())
+    vm.zones = std.mem.replace(mut t.zones, Zones {})
+    vm.temporal_locale = t.temporal_locale
+    vm.stand = std.mem.replace(mut t.stand, StandIns {})
+    vm.node.on = true
+    vm.node.resolve = t.values[0]
+    vm.node.load = t.values[1]
+    vm.node.meta = t.values[2]
+    vm.node.dynamic = t.values[3]
+    vm.node.prepare = t.values[4]
+    vm.node.default_prepare = t.values[5]
+    vm.node.stack_get = t.values[6]
+    vm.node.stack_set = t.values[7]
+    vm.node.zone_name = t.values[8]
+    vm.node.shadow = t.values[9]
+    vm.node.trace_throws = t.flags[0]
+    vm.node.natives = t.flags[1]
+    vm.node.map_stacks = t.flags[2]
+    vm.node.promise_hooked = t.flags[3]
+    vm.jit.words[WORDS_HOOKED.to_u64()] = if vm.node.promise_hooked { 1 } else { 0 }
+    vm.node.zone_name_always = t.flags[4]
+    vm.node.strict = t.flags[5]
+    vm.node.stack_slot = t.ids[0]
+    vm.node.error_name = t.ids[1]
+    vm.node.limit_name = t.ids[2]
+    vm.node.node_error = t.ids[3]
+    vm.node.cell = t.ids[4]
+    vm.node.promise_hooks = std.mem.take(mut t.promise_hooks)
+    vm.node.floor = std.mem.take(mut t.floor)
+    vm.node.wrappers = std.mem.take(mut t.wrappers)
+    for _ in 0..t.zstreams { vm.node.zstreams.push(ZStream {}) }
+    for i in 0..t.crypts { vm.node.crypts.push(.Free); vm.node.crypts_free.push(i) }
+    vm.node.start = t.start
+    vm.heap.text_bytes = t.heap_sizes[0]
+    vm.heap.values = t.heap_sizes[1]
+    vm.heap.long = t.heap_sizes[2]
+    vm.heap_copied()
+    vm
+}
+
+fn Vm.state_with(mut vm: Vm, start: Value) -> Vec<u8> {
+    let was = std.mem.replace(mut vm.node.start, start)
+    let out: buf<u8> = std.buf.new()
+    vm.pack_state(mut out)
+    vm.node.start = was
+    bind.derive.vec_from_buf(out)
+}
+
+priv fn kb(n: u64) -> u64 { n / 1024 }
+
+/// What is in it.
+fn Tables.describe(t: Tables) -> str needs { Io } {
+    let elems: u64 = 0
+    let pages: u64 = 0
+    let last: u64 = 0xFFFFFFFFFFFFFFFF
+    let objs: Vec<Obj> = t.objs.open()
+    for o in t.listed {
+        elems += objs[o.to_u64()].elems.len()
+        let page = o.to_u64() * std.mem.size_of<Obj>() / 4096
+        if page != last { pages += 1; last = page }
+    }
+    forget(move objs)
+    let bytes: u64 = 0
+    for b in t.bufs { bytes += b.len() }
+    let maps: u64 = 0
+    for m in t.maps.data { maps += m.keys.len() + m.vals.len() }
+    let out = ""
+    out.push("  sheets: objects ${t.objs.len} (${kb(t.objs.len * std.mem.size_of<Obj>())} KB), strings ${t.strs.len} (${kb(t.strs.len * std.mem.size_of<JsStr>())}), atoms ${kb(t.atoms.len * 8)} KB, functions ${t.protos.len} (${kb(t.protos.len * std.mem.size_of<FuncProto>())}), code ${kb(t.code.len * 16)} KB, caches ${kb(t.ics.len * 16)} KB, shapes ${t.shape_info.len} (${kb(t.shape_info.len * std.mem.size_of<ShapeInfo>())})\n")
+    out.push("  copied: lists ${t.listed.len()} with $elems values on $pages pages, buffers ${t.bufs.len()} ($bytes bytes), maps ${t.maps.data.len()} with $maps values, steps ${t.shapes.known.len()}, tables of keys ${t.shapes.tables.len()}, scripts ${t.scripts.len()}, programs ${t.rx_progs.len()}, modules ${t.mods.recs.len()}\n")
+    out
+}

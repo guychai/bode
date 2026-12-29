@@ -1,6 +1,6 @@
 'use strict';
-// Every worker thread has to see what is its own, however it came about: the first one, those made later from a
-// template, and those with other options, variables or directories. Runs in Node too.
+// Every worker thread has to see what is its own, however it came about: from the library's image, or without it, as with
+// some options, and with other variables or directories. Runs in Node too.
 //
 //   ./bode tests/smoke/worker_state.js
 const { Worker, isMainThread, parentPort, workerData, threadId, threadName, resourceLimits, getEnvironmentData, setEnvironmentData } = require('worker_threads');

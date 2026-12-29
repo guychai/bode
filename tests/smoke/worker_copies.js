@@ -1,13 +1,13 @@
 'use strict';
-// Worker threads made from a template of an engine (src/template.blood): copies equal what they are copies of, know what they are
-// themselves, and see nothing of each other. Starts itself again with the switch on, also where the system gives little.
+// Worker threads begin with the library's image (src/library_image.blood): each has the tables that were written, knows what it is
+// itself, and sees nothing of the others. Starts itself again with the switch on, also where the system gives little.
 //
-//   ./bode tests/smoke/templates.js
+//   ./bode tests/smoke/worker_copies.js
 const { Worker, isMainThread, parentPort, workerData, threadId, getEnvironmentData, setEnvironmentData } = require('worker_threads');
 const assert = require('assert');
 const { spawnSync } = require('child_process');
 
-const kKeys = 6, kAtOnce = 4; // more keys than there are places for templates
+const kKeys = 6, kAtOnce = 4;
 
 if (!isMainThread) {
   const { randomUUID } = require('crypto'), fs = require('fs'), changed = [];
@@ -21,7 +21,7 @@ if (!isMainThread) {
   const big = Array.from({ length: 3000 }, (_, i) => ({ i, text: `${threadId}:${i}`, list: [i] })), map = new Map(big.map((o) => [o.text, o]));
   delete Object.prototype.__lookupGetter__;
   for (let i = 0; i < 3; i++) globalThis.gc?.();
-  // functions that are compiled only now, from syntax trees that the template has
+  // modules that nothing has asked for yet
   const late = [require('util').format('%s %d %j', 'a', 1, { b: 2 }), require('url').format({ host: 'h', pathname: '/p' }), require('path').win32.join('a', 'b'), require('querystring').stringify({ a: [1, 2] }), new Intl.NumberFormat('en').format(12345.5)];
   parentPort.once('message', (back) => {
     parentPort.postMessage({ threadId, workerData, env: process.env.NODE_KEY, own: process.env.OWN, changed, uuid: randomUUID(), random: Math.random(), late, back, data: getEnvironmentData('d'), extra: Array.prototype.extra, argv: process.argv.slice(2),
@@ -52,14 +52,14 @@ if (!isMainThread) {
     console.log('done');
   })();
 } else {
-  const env = { ...process.env, BODE_TEMPLATE: 'check' };
-  // a limit of addresses, where tables are copied instead of mapped, and of the size of files, where there can be no template
-  for (const [limit, copies] of [['', true], ['ulimit -v 16000000; ', true], ['ulimit -f 1000; ', false]]) {
+  // (`blood build` alone makes a binary without the image, which works the same)
+  const there = spawnSync(process.execPath, ['-e', '0'], { env: { ...process.env, BODE_IMAGE: 'need' } }).status === 0;
+  const env = { ...process.env, BODE_IMAGE: there ? 'check' : '' };
+  // a limit of addresses, where tables are copied instead of mapped, and of the size of files
+  for (const limit of ['', 'ulimit -v 16000000; ', 'ulimit -f 1000; ']) {
     const r = spawnSync('/bin/sh', ['-c', `${limit}exec "$0" "$@"`, process.execPath, '--expose-gc', __filename, 'on'], { env, encoding: 'utf8' });
     assert.deepStrictEqual([r.status, r.signal, r.stdout], [0, null, 'done\n'], `${limit}\n${r.stderr}`);
-    const same = r.stderr.match(/a copy is the same/g)?.length ?? 0;
-    // of those at once two never are copies, and a third one is not if the first was ready before it was asked for
-    assert.ok(copies ? same >= kKeys * (kAtOnce - 3) * 2 : same === 0, `${limit}${same} copies`);
+    assert.strictEqual(r.stderr.match(/a thread has the tables that were written/g)?.length ?? 0, there ? kKeys * kAtOnce * 2 : 0, limit);
   }
-  console.log('templates ok');
+  console.log('worker copies ok');
 }
