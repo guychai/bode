@@ -661,6 +661,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   threads of that process.
   - The main thread first has all of them answer, and ends the nurseries; then it changes itself, publishes the ids that the system says it has, and waits until all have them. No worker starts meanwhile, and one
     that is starting is waited for. So whoever answers has the ids of the main thread, whatever it had before.
+  - A worker that does not answer for ten seconds is ended. It may also stop between the first answer and the change (stopped by a signal, no processor time, a disk that hangs), when the main thread has no right to end it any more. So before it
+    changes it sets up a socket for each worker with `F_SETOWN` and `F_SETSIG`: the system sends `SIGKILL` with the rights that it had then.
   - It fails closed. A worker that cannot take the ids ends itself; one that does not answer within ten seconds is killed while the program still may; if that fails, too, the call throws.
   - A place in the table is taken by the parent before the start and freed by it afterwards. `lives()` tells a process from a later one with its number by the start time, and in doubt it lives.
   - After a change the system lets nobody look into the process any more, so `chdir()` leaves the directory in the table, and new workers are started from `/proc/self/exe`, as the path may be closed to the new user.
@@ -731,7 +733,8 @@ there are templates of engines, below. Processes stay the default until threads 
   it (`FILE_COMES`). ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
 
   `blood build --tsan` makes a binary with ThreadSanitizer, which works, with `BODE_JIT=off` for the most part of it. `tools/threadstress.mjs` finds nothing with it but the bytes of descriptors and the pins, whose order it cannot see
-  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`).
+  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`). It also tells of programs that
+  use a buffer while a file is read into it, as `tests/smoke/lent_reads.js` does: they may, as in Node, and the bytes are held until then.
 - **Out of memory.** A worker that reaches its limit ends by unwinding, whatever it filled its memory with, and `Worker` tells `ERR_WORKER_OUT_OF_MEMORY`. In Node that depends on what was being made: one array that
   grows, for example, ends the whole program there.
 - **Not contained,** in Node neither: what ends the process in one engine ends all, that is a crash, a failed check of Blood's, and memory that the system does not give. (`exit(70)` belongs to modes for tests.)
@@ -739,21 +742,21 @@ there are templates of engines, below. Processes stay the default until threads 
   - A crash of bode in a worker ends the program and not only the worker, as in Node.
   - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
-  Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star
-  of nine or more rounds without Node in between, as six did not tell the two apart. Messages in bulk were compared like that, too, and are level.
+  Everything else that was measured is level or better with threads. Medians of 3 to 15 rounds in turn on four cores with little other work, on 2026-12-28. Against Node, threads take less processor time and less memory
+  from 32 workers on, and leave less behind; Node starts the first workers of a program much sooner, as its library comes compiled, and has messages there in less time.
 
   | | Processes | Threads | Node 26 |
   |---|---|---|---|
-  | First worker of a program, ms | 62 | 50 | 19 |
-  | Processor time of a later one: text / file / ES module, ms | 19.9 / 19.9 / 22.2 | 11.3 / 10.8 / 15.2 | 16.8 / 14.7 / 18.6 |
-  | Until it is online / until its end, for a file, ms | 9.1 / 16.3 | 6.7 / 10.2 | 12.6 / 14.1 |
-  | 8 at once until all answer, ms * | 82 | 78 | 91 |
-  | 32 at once, ms * | 225 | 208 | 293 |
-  | Memory of each of 1 / 2 / 8 / 32, MB | 30.4 / 18.2 / 9.9 / 6.5 | 19.7 / 16.8 / 7.7 / 4.6 | 10.1 / 8.2 / 6.6 / 6.2 |
-  | Memory that stays after 1 / 8 / 32, MB | 20 / 22 / 40 | 9 / 26 / 34 | 11 / 41 / 147 |
-  | Round trip of a message, us | 37.5 | 38.3 | 27 |
+  | First worker of a program, ms | 47 | 40 | 15 |
+  | Processor time of a later one: text / file / ES module, ms | 15.1 / 16.0 / 14.4 | 8.6 / 9.2 / 9.9 | 13.9 / 13.3 / 14.5 |
+  | Until it is online / until its end, for a file, ms | 9.1 / 15.2 | 7.2 / 11.2 | 15.7 / 17.6 |
+  | 4 / 8 at once until all answer, ms | 63 / 90 | 62 / 85 | 25 / 51 |
+  | 16 / 32 at once, ms | 134 / 181 | 115 / 168 | 94 / 166 |
+  | Memory of each of 1 / 8 / 32, MB | 24.6 / 8.1 / 5.7 | 14.7 / 7.0 / 4.4 | 7.2 / 6.4 / 6.2 |
+  | Memory that stays after 1 / 8 / 32, MB | 15 / 17 / 32 | 5 / 22 / 28 | 5 / 37 / 145 |
+  | Round trip of a message, us | 34.6 | 35.3 | 20.9 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
-  the natives `fork`, `dieWithParent`, `ignoreSignal` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
+  the natives `fork`, `dieWithParent`, `ignoreSignal`, `endWithData` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
 
