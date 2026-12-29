@@ -450,7 +450,7 @@ class Maker {
           () => `${r.of(['"a,b,,c"', 's', '"h\\u00e9\\u4e00llo"', 'A.join()'])}.split(${r.of(['","', '""', '"l"', '", "', '"\\u4e00"'])})`])();
         const odd = r.chance(0.2) ? r.of(['A.name = 1', 'A.length = 2', 'delete A[1]', 'A.constructor = { [Symbol.species]: function () { return { length: 0 }; } }', 'A[Symbol.isConcatSpreadable] = false', 'B[Symbol.iterator] = function* () { yield 1; yield 2; }', 'A = new L(1, 2, 3, 4)', 'A = Object.freeze([1, 2, 3, 4, 5])', 'S.delete(0)', 'P.clear()']) : '';
         const use = r.of(['t.push(j)', 't[0] = "w"', 't.length = 1', 't.push(1, 2, 3)', 't.pop()', 't.name = j', 'B = t', 'keep = t', '']);
-        return `${pad}{ class L extends Array {} let A = Array.from({ length: ${n()} }, (_, i) => ${r.of(['i', 'i % 5 ? i : x', 'i & 1 ? "k" + i : { i }', 'i / 4'])}), B = Array.from({ length: ${n()} }, (_, i) => i * 2), t = [1, 2]; const S = new Set(A), P = new Map(B.map((v) => [v, "v" + v])); for (let j = 0; j < ${r.of([6, 12, 12, 40, 150])}; j++) { ${odd ? `if (j === ${r.of([3, 9, 30])}) { ${odd}; } ` : ''}try { t = ${make()}; ${use}; if (t.length > 400) t = []; ${r.chance(0.3) ? `t = ${make()}; ` : ''}if (j % 7 === 5) log([t.length, t.at(-1), t[0], t.slice(1, 6), A.length, A[0], B.length, B.at(-1)]); } catch (e) { log(e); } } log(t.slice(0, 40)); }\n`;
+        return `${pad}if (lists++ < 40) { class L extends Array {} let A = Array.from({ length: ${n()} }, (_, i) => ${r.of(['i', 'i % 5 ? i : x', 'i & 1 ? "k" + i : { i }', 'i / 4'])}), B = Array.from({ length: ${n()} }, (_, i) => i * 2), t = [1, 2]; const S = new Set(A), P = new Map(B.map((v) => [v, "v" + v])); for (let j = 0; j < ${r.of([6, 12, 12, 40, 150])}; j++) { ${odd ? `if (j === ${r.of([3, 9, 30])}) { ${odd}; } ` : ''}try { t = ${make()}; ${use}; if (t.length > 400) t = []; ${r.chance(0.3) ? `t = ${make()}; ` : ''}if (j % 7 === 5) log([t.length, t.at(-1), t[0], t.slice(1, 6), A.length, A[0], B.length, B.at(-1)]); } catch (e) { log(e); } } log(t.slice(0, 40)); }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }
@@ -813,7 +813,7 @@ const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i
   size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
-const notes = []; let jobs = 0, works = 0;
+const notes = []; let jobs = 0, works = 0, lists = 0;
 // (elements left on these prototypes get in the way of Node's own library as soon as something is written or waits)
 function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
