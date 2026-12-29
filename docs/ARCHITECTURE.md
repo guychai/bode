@@ -633,8 +633,8 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   - A nursery serves threads with the same options, the same variables that count while bode starts, and the same limits, ids, directory, umask and standard
     streams (`surroundings`). Otherwise the next thread brings a new one.
   - A fork starts over with everything that must not be common: `sys.fork` seeds the generator behind `Math.random()` from the
-    system, `forget()` drops the pool of random bytes, `forked()` sets the environment and process ids, and `renew()` the clocks. A module that has such state must be
-    added to `begin()`.
+    system, and `copied` in `internal/moment` goes through the modules that hold such state: the pool of random bytes, the environment and ids of the process, the clocks. A module with
+    more of it adds itself there.
   - Whatever the nursery loads is loaded before the thread knows who it is. A module that copies the state of the thread when it loads takes it from
     `settledState()` of `internal/worker.js`, which throws there. Without that a thread would take itself for the program, run the program's part and start threads without end.
     `tests/smoke/worker_state.js` checks what a thread knows of itself, whichever way it came about.
@@ -750,7 +750,7 @@ there are templates of engines, below. Processes stay the default until threads 
   | Memory of each of 1 / 8 / 32, MB | 24.6 / 8.1 / 5.7 | 14.7 / 7.0 / 4.4 | 7.2 / 6.4 / 6.2 |
   | Memory that stays after 1 / 8 / 32, MB | 15 / 17 / 32 | 5 / 22 / 28 | 5 / 37 / 145 |
   | Round trip of a message, us | 34.6 | 35.3 | 20.9 |
-- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
+- **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `copied` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
   the natives `fork`, `dieWithParent`, `ignoreSignal`, `endWithData` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
@@ -1382,9 +1382,9 @@ before and after.
   read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
-  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget,
-  renew }` under `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in
-  `lib/internal/options.js`). `forget` runs before writing, so that neither the arguments nor the values of the
+  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing
+  says in `internal/moment` how it is given up and found out again. That is the one place for it: snapshots use it, and so do threads
+  that begin as a copy (`copied`). `forget` runs before writing, so that neither the arguments nor the values of the
   environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
