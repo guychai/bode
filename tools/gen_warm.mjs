@@ -27,7 +27,7 @@ await go('require("worker_threads").parentPort.postMessage(1)', { eval: true });
 const text = readFileSync(file, 'utf8'), from = text.indexOf('module.exports');
 const write = (lists) => writeFileSync(file, `${text.slice(0, from)}module.exports = [\n${lists.map((l) => `  '${l}',\n`).join('')}];\n`);
 write([]); // so that all of them are missed
-const r = spawnSync(resolve(process.argv[2] ?? 'bode'), [join(dir, 'main.mjs')], { encoding: 'utf8', env: { PATH: process.env.PATH, BODE_THREADS: '1', BODE_TEMPLATE: 'learn', BODE_DEV_LIB: resolve('lib') } });
+const r = spawnSync(resolve(process.argv[2] ?? 'bode'), [join(dir, 'main.mjs')], { encoding: 'utf8', env: { PATH: process.env.PATH, BODE_TEMPLATE: 'learn', BODE_DEV_LIB: resolve('lib') } });
 rmSync(dir, { recursive: true });
 if (r.status !== 0) { writeFileSync(file, text); console.error(r.stdout, r.stderr); process.exit(1); }
 const modules = new Map();
