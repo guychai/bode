@@ -1413,6 +1413,11 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
 - **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
   surroundings, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
   and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
+- **The fixed address and address randomisation.** The block is at the same address in every process, so whoever can make a program read a chosen
+  address can read it, without first finding out where something is. What they get is in every copy of the binary anyway: tables of the library's
+  code and texts. It is mapped read-only and without the right to execute, holds no address (of code, of the stack or of other memory: two images made in processes with
+  different addresses are the same, which the test compares), and nothing that belongs to a program is ever written to it. The tables an engine writes to are
+  private mappings elsewhere, at random addresses like the code, the stacks and other memory.
 - **A new module in the list**, or a new value that a module in it keeps from the process while it loads (a time, an option, `process.env`), needs
   steps in `internal/moment`.
 

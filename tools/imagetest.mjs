@@ -5,6 +5,7 @@
 //
 // - Programs start with it, and with BODE_IMAGE=check its tables are those that were written. Without it they say the same.
 // - What is not made for it starts without.
+// - Where it cannot be used (no room for addresses, its address taken, a file that was cut off or changed), nobody notices. Copies, applications and snapshots work.
 // - It has nothing of the machine that made it: two images made in different surroundings are the same byte for byte, and no value of the environment, no
 //   path, and no name of the user or the machine is in it. Binaries are public.
 import assert from 'node:assert';
@@ -16,7 +17,7 @@ import path from 'node:path';
 const bin = path.resolve(process.argv[2] ?? 'bode');
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-imagetest-'));
 process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
-const run = (args, env, options) => { const { status, signal, stdout, stderr } = spawnSync(bin, args, { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, ...env }, ...options }); return { status, signal, stdout, stderr }; };
+const run = (args, env, { program = bin, ...options } = {}) => { const { status, signal, stdout, stderr } = spawnSync(program, args, { encoding: 'utf8', timeout: 60000, env: { PATH: process.env.PATH, ...env }, ...options }); return { status, signal, stdout, stderr }; };
 const file = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
 
 // ---- it is used
@@ -38,7 +39,49 @@ for (const args of [['--jitless', '-p', '1'], ['--disable-proto=delete', '-p', '
   assert.strictEqual(run(args, { BODE_IMAGE: 'need' }).status, 1, `${args.join(' ')} is to start without the image`);
 }
 
-// ---- it is of no machine and no moment
+// ---- it cannot be used, and nobody notices
+const plain = ['-p', 'require("node:zlib").gunzipSync(require("node:zlib").gzipSync("x".repeat(9))) + [process.execArgv, new Error("y").stack.split("\\n").length]'];
+const same = (name, how, wanted = run(plain, { BODE_IMAGE: 'off' })) => assert.deepStrictEqual(how, wanted, name);
+const copy = (name, change) => { const to = path.join(dir, name); fs.copyFileSync(bin, to); change?.(to); return to; };
+const runs = (program, env, args = plain) => run(args, env, { program });
+const refused = (program, why, env) => {
+  same(why, runs(program, env));
+  const r = runs(program, { ...env, BODE_IMAGE: 'need' });
+  assert.ok(r.status === 1 && r.stderr.includes(why), `${why}: ${JSON.stringify(r)}`);
+};
+// little memory for addresses
+for (const most of [3e6, 8e6, 30e6]) {
+  const under = (how) => run(['-c', 'ulimit -v "$0" && exec "$@"', String(most), bin, ...plain], { BODE_IMAGE: how }, { program: '/bin/sh' });
+  same(`ulimit -v ${most}`, under(''), under('off'));
+}
+// something else at its address
+const c = file('there.c', '#include <sys/mman.h>\n__attribute__((constructor)) static void take(void) { mmap((void *)0x7000000000, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); }\n'), library = path.join(dir, 'there.so');
+assert.strictEqual(spawnSync('cc', ['-shared', '-fPIC', '-o', library, c], { stdio: 'inherit' }).status, 0);
+refused(bin, 'its address is taken', { LD_PRELOAD: library });
+
+// ---- other files with it
+const exe = fs.readFileSync(bin), number = (at) => Number(exe.readBigUInt64LE(at));
+const entry = Array.from({ length: exe.readUInt16LE(56) }, (_, i) => number(32) + i * 56).find((at) => exe.readUInt32LE(at) === 0x65646f62), from = number(entry + 8), size = number(entry + 32);
+const write = (to, at, text) => { const fd = fs.openSync(to, 'r+'); fs.writeSync(fd, text, at); fs.closeSync(fd); };
+same('a copy with another name', runs(copy('another name'), { BODE_IMAGE: 'check' }));
+refused(copy('cut', (to) => fs.truncateSync(to, from + size - 5000)), 'it has been cut off');
+refused(copy('damaged', (to) => write(to, from, 'xxxx')), 'it is damaged');
+refused(copy('other', (to) => write(to, from + 16, 'xxxx')), 'it is of another binary');
+const stripped = copy('stripped', (to) => assert.strictEqual(spawnSync('strip', [to], { stdio: 'inherit' }).status, 0));
+same('stripped', runs(stripped));
+// a single executable application and a startup snapshot
+const script = file('app.js', 'console.log(require("node:sea").isSea(), process.argv.length, typeof process.env.PATH)'), app = path.join(dir, 'app');
+const made = run(['--build-sea', file('sea.json', JSON.stringify({ main: script, output: app, disableExperimentalSEAWarning: true }))], { BODE_IMAGE: 'need' });
+assert.strictEqual(made.status, 0, made.stderr);
+for (const how of ['off', '', 'check']) assert.deepStrictEqual(runs(app, { BODE_IMAGE: how }, ['a', 'b']), { status: 0, signal: null, stdout: 'true 4 string\n', stderr: '' }, `an application, ${how}`);
+const blob = path.join(dir, 'blob'), builder = file('build.js', 'globalThis.kept = [process.env.CANARY]; require("node:v8").startupSnapshot.setDeserializeMainFunction(() => console.log(kept, process.env.CANARY, process.argv.length))');
+for (const [build, start] of [['need', 'off'], ['off', 'need'], ['need', 'need']]) {
+  const b = run(['--snapshot-blob', blob, '--build-snapshot', builder], { BODE_IMAGE: build, CANARY: '1' });
+  assert.strictEqual(b.status, 0, b.stderr);
+  assert.strictEqual(run(['--snapshot-blob', blob, 'x'], { BODE_IMAGE: start, CANARY: '2' }).stdout, "[ '1' ] 2 2\n", `a snapshot, ${build}, ${start}`);
+}
+
+// ---- it is of no machine and no moment (nor has it an address of this process, as those are others each time)
 const strange = fs.mkdtempSync(path.join(dir, 'strange-'));
 const canary = { CANARY_NAME: 'canary-value-of-the-environment', HOME: strange, USER: 'canary-user', LOGNAME: 'canary-user', LANG: 'de_DE.UTF-8', LC_ALL: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', NO_COLOR: '1', COLUMNS: '77' };
 const make = (name, env, options) => {
