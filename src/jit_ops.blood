@@ -206,6 +206,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .PrivateSet => vm.jit_private(mut c, true, false),
         .SuperCtor => vm.jit_super_ctor(mut c),
         .SuperCall(argc) => vm.jit_new(mut c, argc),
+        .NewSpread | .SuperCallSpread => vm.jit_new_spread(mut c),
         .SuperCallArgs => vm.jit_super_args(mut c),
         .DerivedRet => {
             if c.guess(n - 1) == TY_UNKNOWN || c.guess(n - 2) == TY_UNKNOWN { return c.unknown() }
@@ -1328,9 +1329,27 @@ pub const WRITES_GLOBAL: u32 = 0x100000
 
 // ---------------------------------------------------------------- properties
 
+/// In the place of a value: it is that in the list of `Vm.value_home`, which an object that has something else in its `elems` has beside it.
+pub const AT_LISTED: u32 = 0x40000000
+
+/// Place `at` of a property of `o`, and of all with its shape, for `Jc.value_in`.
+pub fn Vm.jit_place_of(vm: Vm, o: u32, at: u32) -> u32 {
+    if at == NONE || at == IC_ABSENT { return at }
+    let (h, k) = vm.value_home(o.to_u64(), at.to_u64())
+    if h == o.to_u64() { at } else { k.to_u32() | AT_LISTED }
+}
+
 /// Where value `at` of the object at address `d` is, which keeps no list beside its properties: so do all whose shape tells of more than NEAR. `p` is a register
 /// for the way there, and may be `d`.
 pub fn Jc.value_in(mut c: Jc, d: u8, at: u32, p: u8) -> Mem {
+    if at & AT_LISTED != 0 {
+        // in the object that has the place of the last one in this
+        let k = at & ~AT_LISTED
+        c.a.load32(p, mem(d, (c.l.o_vals + (NEAR.to_u32() - 1) * 8).to_i32()))
+        c.a.times(p, p, c.l.obj_size.to_i32())
+        c.a.add(p, R13)
+        return c.value_in(p, k, p)
+    }
     if at.to_u64() < NEAR { return mem(d, (c.l.o_vals + at * 8).to_i32()) }
     c.a.load64(p, mem(d, c.l.o_elems.to_i32()))
     mem(p, ((at - NEAR.to_u32()) * 8).to_i32())
@@ -1406,6 +1425,7 @@ pub fn Jc.need_epoch(mut c: Jc) {
     let out = c.side(JR_SHAPE)
     c.a.cmp32_mi(mem(R15, c.l.v_epoch), c.epoch.cast_signed())
     c.a.jcc(CC_NE, out)
+    c.relies = true
     c.add_fact(Fact { kind: CA_EPOCH, slot: 0, v: c.epoch, r1: NO_REG, r2: NO_REG })
 }
 
@@ -1457,7 +1477,7 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs 
         if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 { return vm.jit_getter(mut c, d, if h == NONE { o } else { h }, h == NONE, idx & ~IC_ACCESSOR, keep) }
         if idx == IC_ABSENT { c.need_epoch(); if !keep { c.pop() }; c.push_k(.Undef); return c.pc + 1 }
         if h == NONE {
-            let from = c.value_at(d, idx)
+            let from = c.value_at(d, vm.jit_place_of(o, idx))
             let id = c.identity(i)
             if !keep { c.pop() }
             c.push_prop(id, idx, from, vm.prop_value(o.to_u64(), idx.to_u64()))
@@ -1508,7 +1528,7 @@ priv fn Vm.jit_get_placed(mut vm: Vm, mut c: Jc, o: u32, a: u32, keep: bool) -> 
     let e = vm.jit_need_placed(mut c, i, o, a, at, F_ACCESSOR, 0)
     if e == NO_REG { return c.step() }
     let d = c.object_at(i)
-    let from = c.value_in(d, at, e)
+    let from = c.value_in(d, vm.jit_place_of(o, at), e)
     if !keep { c.pop() }
     c.push_cell(TY_SOME, from.base, from.disp, vm.prop_value(o.to_u64(), at.to_u64()))
     c.pc + 1
@@ -1561,7 +1581,7 @@ priv fn Vm.jit_getter(mut vm: Vm, mut c: Jc, d: u8, holder: u32, own: bool, at: 
     }
     let p = c.take()
     let out = c.side(JR_SHAPE)
-    let from = if own { c.value_in(d, at, p) } else { vm.jit_value_of(mut c, holder, at, p) }
+    let from = if own { c.value_in(d, vm.jit_place_of(holder, at), p) } else { vm.jit_value_of(mut c, holder, at, p) }
     c.cell_is(from, TY_OBJ)
     c.a.jcc(CC_NE, out)
     if size != NONE {
@@ -1821,7 +1841,7 @@ priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
         if e == NO_REG { return if c.failed || !(vm.objs[o.to_u64()].kind is .Ordinary) { c.step() } else { vm.jit_set_any(mut c, a) } }
         let dropped = vm.jit_then_pop(c)
         let d = c.object_at(i)
-        let to = c.value_in(d, idx, e)
+        let to = c.value_in(d, vm.jit_place_of(o, idx), e)
         c.store_prop(c.identity(i), idx, to, v)
         return c.assigned(1, dropped)
     }
@@ -1833,7 +1853,7 @@ priv fn Vm.jit_set_prop(mut vm: Vm, mut c: Jc, a: u32) -> u32 needs { Units } {
     if !c.need(i, TY_OBJ) { return c.step() }
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
-    let to = c.value_at(d, idx)
+    let to = c.value_at(d, vm.jit_place_of(o, idx))
     c.store_prop(c.identity(i), idx, to, v)
     c.assigned(1, dropped)
 }
@@ -1885,7 +1905,7 @@ priv fn Vm.jit_setter(mut vm: Vm, mut c: Jc, i: u64, o: u32, shape: u32, a: u32)
     } else {
         let p = c.take()
         let out = c.side(JR_SHAPE)
-        let from = if h == NONE { c.value_in(d, at, p) } else { vm.jit_value_of(mut c, holder, at, p) }
+        let from = if h == NONE { c.value_in(d, vm.jit_place_of(o, at), p) } else { vm.jit_value_of(mut c, holder, at, p) }
         c.cell_is(from, TY_OBJ)
         c.a.jcc(CC_NE, out)
         c.a.load32(p, from)
@@ -2259,7 +2279,7 @@ priv fn Vm.jit_get_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64, o: u32, keep: b
     vm.jit_need_look(mut c, i, d, shape)
     if holder != NONE || place == IC_ABSENT { c.need_epoch() }
     if place == IC_ABSENT { c.pops(gone); c.push_k(.Undef); return c.pc + 1 }
-    let from = if holder == NONE { c.value_at(d, place) } else { let p = c.take(); vm.jit_value_of(mut c, holder, place, p) }
+    let from = if holder == NONE { c.value_at(d, if o == NONE { place } else { vm.jit_place_of(o, place) }) } else { let p = c.take(); vm.jit_value_of(mut c, holder, place, p) }
     c.pops(gone)
     c.push_cell(TY_SOME, from.base, from.disp, sample)
     c.pc + 1
@@ -2317,7 +2337,7 @@ priv fn Vm.jit_set_symbol(mut vm: Vm, mut c: Jc, i: u64, k: u64) -> u32 needs { 
     c.settle()
     let d = c.object_at(i)
     c.need_shape(i, d, shape)
-    let to = c.value_at(d, place)
+    let to = c.value_at(d, if o == NONE || kn != NONE { place } else { vm.jit_place_of(o, place) })
     c.store_prop(c.identity(i), place, to, k + 1)
     c.assigned(2, dropped)
 }
@@ -2503,7 +2523,7 @@ priv fn Vm.jit_private(mut vm: Vm, mut c: Jc, sets: bool, asks: bool) -> u32 {
     let d = c.object_at(i)
     if sets { c.need_shape(i, d, shape) } else { vm.jit_need_look(mut c, i, d, shape) }
     if asks { c.pops(2); c.push_k(.Bool(at != NONE)); return c.pc + 1 }
-    let from = c.value_at(d, at)
+    let from = c.value_at(d, vm.jit_place_of(o, at))
     let id = c.identity(i)
     if sets {
         let dropped = vm.jit_then_pop(c)
@@ -3192,7 +3212,7 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
         c.a.bind(done)
         return c.done_int(all, d, 21)
     }
-    if id == N_STRING + 20 || id == N_STRING + 21 { return c.part_of_text(base, argc, id) }
+    if id >= N_STRING + 20 && id <= N_STRING + 22 { return c.part_of_text(base, argc, id) }
     if (id == N_STRING + 23 || id == N_STRING + 24) && argc == 0 { return c.text_case(base, id, id == N_STRING + 23) }
     if id >= N_STRING + 15 && id < N_STRING + 20 && (argc == 1 || (argc == 2 && id < N_STRING + 19)) { return c.seek_text(base, argc, id) }
     if id >= N_STRING + 25 && id < N_STRING + 28 && argc == 0 { return c.trim_text(base, id) }

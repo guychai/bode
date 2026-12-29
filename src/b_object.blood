@@ -59,6 +59,7 @@ pub fn Vm.is_extensible(mut vm: Vm, o: u32) -> bool needs { Io } fails { Throw }
 /// SetIntegrityLevel(o, sealed|frozen)
 pub fn Vm.set_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } fails { Throw } {
     if !vm.prevent_extensions(o)? { return false }
+    if vm.objs[o.to_u64()].kind is .Ordinary && vm.shape_fixed(o, frozen) { return true }
     let keys = vm.own_property_keys(o)?
     // elements of typed arrays stay as they are; V8 tells so after it has done the other properties
     let (typed, stay) = (vm.is_typed_array(o), false)
@@ -81,6 +82,17 @@ pub fn Vm.set_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } f
 
 pub fn Vm.test_integrity(mut vm: Vm, o: u32, frozen: bool) -> bool needs { Io } fails { Throw } {
     if vm.is_extensible(o)? { return false }
+    if vm.objs[o.to_u64()].kind is .Ordinary {
+        // (a deleted one left no flags)
+        let plain = true
+        for i in 0..vm.prop_count(o.to_u64()) {
+            if vm.is_private_key(vm.prop_key(o.to_u64(), i)) { continue }
+            let flags = vm.prop_flags(o.to_u64(), i)
+            if flags & F_CONFIGURABLE != 0 || (frozen && flags & (F_ACCESSOR | F_WRITABLE) == F_WRITABLE) { return false }
+            if flags & ~(F_DEFAULT | F_ACCESSOR) != 0 { plain = false }
+        }
+        if plain { return true }
+    }
     // V8 never says so of elements in a buffer, not even of those that nobody can change
     if frozen && vm.is_typed_array(o) && vm.ta_view(o).len > 0 { return false }
     let keys = vm.own_property_keys(o)?
@@ -171,17 +183,13 @@ pub fn Vm.to_property_descriptor(mut vm: Vm, v: Value) -> Desc needs { Io } fail
 
 /// FromPropertyDescriptor
 pub fn Vm.from_property_descriptor(mut vm: Vm, d: Desc) -> Value needs { Io } fails { Throw } {
-    let o = vm.new_object()
-    let root = vm.objs[o.to_u64()].shape
-    if d.has_value && d.has_writable && d.has_enumerable && d.has_configurable && !d.has_get && !d.has_set && root > DICT_SHAPE {
-        let shape = vm.descriptor_shape(root)
-        if shape > DICT_SHAPE {
-            let oi = o.to_u64()
-            for v in [d.value, .Bool(d.writable), .Bool(d.enumerable), .Bool(d.configurable)] { vm.append_value(oi, v) }
-            vm.objs[oi].shape = shape
-            return .Obj(o)
-        }
+    if d.has_enumerable && d.has_configurable {
+        let a = Cell.of(.Bool(d.enumerable))
+        let b: Vec<Cell> = [Cell.of(.Bool(d.configurable))]
+        if d.has_value && d.has_writable && !d.has_get && !d.has_set { return .Obj(vm.new_known(KNOWN_DATA, [Cell.of(d.value), Cell.of(.Bool(d.writable)), a], move b)) }
+        if d.has_get && d.has_set && !d.has_value && !d.has_writable { return .Obj(vm.new_known(KNOWN_ACCESSOR, [Cell.of(d.get), Cell.of(d.set), a], move b)) }
     }
+    let o = vm.new_object()
     if d.has_value { vm.push_field(o, A_VALUE, d.value) }
     if d.has_writable { vm.push_field(o, A_WRITABLE, .Bool(d.writable)) }
     if d.has_get { vm.push_field(o, A_GET, d.get) }
@@ -578,19 +586,17 @@ pub fn Vm.native_function(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, a
         4 => {
             let .Obj(target) = this else { fail vm.throw_type("Bind must be called on a function") }
             if !vm.is_callable(this) { fail vm.throw_type("Bind must be called on a function") }
-            let args: Vec<Value> = []
-            for i in 1..argc { args.push(vm.arg(base, argc, i)) }
-            let nargs = args.len()
+            let nargs = std.num.max(argc, 1) - 1
+            let args: Vec<Cell> = []
+            for i in 0..nargs { args.push(Cell.of(vm.arg(base, argc, i + 1))) }
+            let this_val = vm.arg(base, argc, 0)
             let proto = vm.get_proto(target)?
-            let b = vm.alloc_with(Kind.Bound { target, this_val: vm.arg(base, argc, 0) }, proto, CLASS_FUNCTION, move args)
-            vm.handles.push(.Obj(b))
             if vm.plain_own(target, A_LENGTH) is .Num(n) && vm.plain_own(target, A_NAME) is .Str(name) && n >= 0.0 && n < 4294967295.0 && vm.str_len(name) < 200 {
                 let of = vm.short_bound_name(name)
-                vm.room_for_props(b.to_u64(), 2)
-                vm.push_prop(b, Prop { key: .Atom(A_LENGTH), value: .Num(std.f64.max(0.0, std.f64.trunc(n) - nargs.to_f64())), setter: NONE, flags: F_CONFIGURABLE })
-                vm.push_prop(b, Prop { key: .Atom(A_NAME), value: .Str(of), setter: NONE, flags: F_CONFIGURABLE })
-                return .Obj(b)
+                return .Obj(vm.new_bound(target, this_val, proto, move args, .Num(std.f64.max(0.0, std.f64.trunc(n) - nargs.to_f64())), .Str(of)))
             }
+            let b = vm.alloc_cells(Kind.Bound { target, this_val }, proto, CLASS_FUNCTION, move args)
+            vm.handles.push(.Obj(b))
             // length
             let len: f64 = 0.0
             if vm.has_own(target, .Atom(A_LENGTH))? {
