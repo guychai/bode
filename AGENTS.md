@@ -78,6 +78,7 @@ node tools/jitfuzz.mjs --count 300                        # random programs with
 node tools/jitfuzz.mjs --texts --count 300                # the same, mostly with joined and cut strings; after any change of strings
 node tools/jitfuzz.mjs --lists --count 300                # the same, mostly with arrays made of others; after any change of lists.blood or jit_lists.blood
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
+node tools/jitfuzz.mjs --jit keyless --count 100          # the same on a machine without memory keys, `twinless` where the code is not mapped twice either; `small` with little memory for code
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
