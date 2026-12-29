@@ -171,6 +171,25 @@ difference here. Elapsed seconds for the whole suite in one process of jest (`-i
 
 On the first of them 46 of the 53 seconds that are left are in the five files that start rollup, where TypeScript checks the types of 1253 files.
 
+## How far the heap may grow: measured, and left as it is
+
+A collection is due after as many new objects as two times what lives (`Vm.gc`). TypeScript checking the types of immutable (`tsc -p` on 1253 files) takes 1.9 GB with that and Node 0.7, so
+less was tried from 700,000 living objects on. Change of CPU time and of the most memory, means of three runs in turns on each of three machines of GitHub (2026-12-29, run 52635302609, build
+417e2de0 with the trial):
+
+| Next collection after | Xeon 8370C | EPYC 9V74 | Xeon 8573C |
+|---|---|---|---|
+| 2 times what lives, as it is | 15.3 s, 1.93 GB | 16.0 s, 1.93 GB | 13.7 s, 1.95 GB |
+| 1.5 | +1 %, -143 MB | +1 %, -141 MB | +2 %, -166 MB |
+| 1 | +2 %, -349 MB | +6 %, -342 MB | +6 %, -290 MB |
+| 0.7 | +7 %, -444 MB | +14 %, -386 MB | +7 %, -468 MB |
+| 0.5 | +14 %, -483 MB | +19 %, -437 MB | +14 %, -537 MB |
+| Node | 12.3 s, 0.72 GB | 12.6 s, 0.73 GB | 11.3 s, 0.71 GB |
+
+Even the last step leaves 1.4 GB: most of the memory is not garbage, and more collections cost more than they save in misses of the cache. What helps is that less lives, or that it takes less room.
+An object takes 96 bytes here, whatever it has, with room for three properties, and a list outside for more or for elements; in V8 it is 24 and 8 for each property. With 3.3 million living objects
+of 9.5 million places that is 914 MB. The notes about machine code are another 270 MB.
+
 ## What is left
 
 - **Elapsed time**: Node compiles and collects on other threads, so what counts for whoever waits is 1.1 to 2 times Node's. Making machine code reads the heap everywhere and
