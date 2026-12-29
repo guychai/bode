@@ -93,7 +93,8 @@ async function* results() {
       await end;
       return short(Buffer.concat(got));
     })();
-    yield `${i} ${type} of ${bytes.length} ${tell(o)} in pieces ${steps.join(' ').slice(0, 200)}: ${await Promise.race([whole, failed])}`;
+    const end = await Promise.race([whole, failed]);
+    yield `${i} ${type} of ${bytes.length} ${tell(o)} in pieces ${steps.join(' ').slice(0, 200)}: ${end}`;
   }
 }
 

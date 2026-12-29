@@ -892,8 +892,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
-  - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
-    are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
+  - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
+    dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
+    of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
+    `node_inflate.blood` is the way back. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
