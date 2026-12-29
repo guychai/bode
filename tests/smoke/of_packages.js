@@ -323,6 +323,14 @@ const checks = {
     assert.deepStrictEqual(sloppy(), ['reads', 'reads', 'writes', 'joins', 'inside', null, null]);
   },
   /** hapi: the message names the object that has the getter. */
+  'functions in parentheses of TypeScript that are no parameters after all'() {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bode-ts-')), 'x.ts');
+    fs.writeFileSync(file, `let p: any, q: any;
+      const z = (p = function () { return class {}; }, q = class { a = () => 1 }, p);
+      module.exports = [p.name, q.name, z.name, (q = () => class {}, () => 2).name];`);
+    assert.deepStrictEqual(require(file), ['p', 'q', 'p', '']);
+    fs.rmSync(path.dirname(file), { recursive: true });
+  },
   'assignments to what has only a getter'() {
     class A { get x() { return 1; } }
     class B extends A {}
