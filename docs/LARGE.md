@@ -109,8 +109,8 @@ and beside it what `main` differs from itself by.
 | jsdom | 192 | 181 | 157 | | |
 | misc | 145 | 143 | 126 | | |
 
-So it costs no CPU time that can be measured. Small programs that allocate gain most: `push` takes 32 % less, sorting numbers 24 %, `new` of three doubles 10 %. Products of matrices, n-body, FFT and the like take as long as before; adding up a
-Float64Array up to 28 % longer, as each load looks for a NaN. `for...of` over `entries()` went from 17.8 to 9.7 ns (Node 7.6).
+So it costs no CPU time that can be measured. Small programs that allocate gain most: `push` takes 32 % less, sorting numbers 24 %, `new` of three doubles 10 %. Products of matrices, n-body, FFT and the like take as long as before; following
+a chain of objects takes 8 % longer (0.15 ns for each) and adding up a Float64Array 4 %. `for...of` over `entries()` went from 17.8 to 9.7 ns (Node 7.6).
 
 - **Integers are doubles**: machine code first wrote them in a form of their own, and loaded an element as an integer if the last one was. With whole and other numbers in one list both mispredict a branch
   each time, and a product of matrices took 3.2 times as long. Programs that only count did not show it, and no suite did.
