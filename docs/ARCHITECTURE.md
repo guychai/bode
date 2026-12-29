@@ -1270,8 +1270,8 @@ Addons written for `v8.h`, `node.h`, `node_buffer.h`, `node_object_wrap.h` or NA
 Node 26 as they are. The first addon that imports a mangled name (`_ZN2v8…`, `_ZN4node…`) causes a second library to be made
 in the same way as the one for Node-API, with a stub for each function that V8's and Node's public headers declare. The names
 are in `tools/v8_symbols.txt`, of which `tools/gen_v8_symbols.mjs` makes `src/v8_table.blood`. A function that no module
-has a match arm for (`V_NAME =>`) is there as well: it ends the process with its name. A symbol that no library has makes
-loading fail, also with its name.
+has a match arm for (`V_NAME =>`) is there as well: it ends the process with its name. An addon with a
+symbol that no library has loads as in Node, and ends the process if it calls it.
 
 **The headers look into V8's heap themselves.** They compare a word with that of `undefined`, read an object's type in its
 map, load internal fields and count handles up. So the layout that they expect is made, but only where they look:
