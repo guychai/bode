@@ -6,7 +6,7 @@
 //
 // The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
 // --reuse takes the results that Node had the last time; --prepare only fetches, installs and builds; --again runs what differs once
-// more, and counts only what differs both times; --show prints what the tests said that differ.
+// more, and counts only what differs both times; --show prints what the tests said that differ, and what a suite printed of which nothing ran.
 //
 // All of this is the code of others, so it runs in bubblewrap, which shows it neither the home folder nor the environment of whoever
 // runs this. The network is there only while packages are installed, and then no code of theirs runs (`--ignore-scripts`). Their builds
@@ -242,6 +242,8 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
     const empty = count(node, 'pass') === 0 && !node.tests.some((t) => t[1] === 'exit 0' && /: plain /.test(t[0]));
     if (found.length === 0 && !empty) same++; else process.exitCode = 1;
     console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
+    // (then all there is to go by is what the commands printed)
+    if (empty && o.show) for (const [who, r] of [['Node', node], ['bode', bode]]) for (const [id, state, error] of r.tests) console.log(`  with ${who}, ${state}  ${id}\n${(error ?? '').replace(/^/gm, '      ')}`);
     for (const [id, x, y, error] of found.slice(0, o.show ? Infinity : 40)) {
       console.log(`  ${x} | ${y}  ${id}`);
       if (o.show && error) console.log(error.replace(/^/gm, '      '));
