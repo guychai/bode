@@ -17,6 +17,8 @@ import { expectJit } from './jit_check.mjs';
 const self = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(self), '..');
 const BATCH = 100;
+/** How many results `run` notes for each input. */
+const METHODS = 12;
 
 // ---------------------------------------------------------------- making them
 
@@ -94,7 +96,9 @@ function run(cases) {
     const out = [];
     const note = (f) => { try { out.push(f()); } catch (e) { out.push(e.name); } };
     let re;
-    try { re = new RegExp(c.source, c.flags); } catch (e) { console.log(JSON.stringify([e.name])); continue; }
+    // the same as a literal, which machine code makes itself, and used as programs do: by one function for all inputs
+    let literal;
+    try { re = new RegExp(c.source, c.flags); literal = new Function('s', 'at', `const re = /${re.source}/${c.flags}; re.lastIndex = at; const was = re.lastIndex, a = re.exec(s), b = re.lastIndex, ok = re.test(s), m = s.match(re); return [was, a, b, ok, m, re.lastIndex];`); } catch (e) { console.log(JSON.stringify([e.name])); continue; }
     for (const s of c.inputs) {
       note(() => plain(re.exec(s)));
       note(() => [RegExp.$1, RegExp.lastMatch, RegExp['$+'], RegExp.leftContext.length]);
@@ -106,6 +110,7 @@ function run(cases) {
       note(() => s.split(re, c.limit));
       note(() => { re.lastIndex = 0; return re.global ? s.match(re) : s.search(re); });
       note(() => (re.global ? [...s.matchAll(re)].map(plain) : re.lastIndex));
+      for (const at of [0, c.at]) note(() => { const [was, a, b, ok, m, last] = literal(s, at); return [was, plain(a), b, ok, m && [...m, m.index, m.input], last, RegExp.$1, RegExp.lastMatch, RegExp['$+'], RegExp.rightContext]; });
     }
     console.log(JSON.stringify(out));
   }
@@ -153,7 +158,7 @@ if (o.one) {
   for (const [name, r] of all) {
     if (r.end) { console.log(`${name}: ${r.end}`); continue; }
     const mine = JSON.parse(r.lines[0]);
-    mine.forEach((v, i) => { if (JSON.stringify(v) !== JSON.stringify(first[i])) console.log(`${name}: input ${JSON.stringify(c.inputs[i / 10 | 0])}, method ${i % 10}\n   ${JSON.stringify(v)}\n   node: ${JSON.stringify(first[i])}`); });
+    mine.forEach((v, i) => { if (JSON.stringify(v) !== JSON.stringify(first[i])) console.log(`${name}: input ${JSON.stringify(c.inputs[i / METHODS | 0])}, method ${i % METHODS}\n   ${JSON.stringify(v)}\n   node: ${JSON.stringify(first[i])}`); });
   }
   process.exit(0);
 }
