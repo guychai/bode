@@ -77,7 +77,7 @@ pub const JR_COUNT: u8 = 5
 /// The function was made again, in another scope (Vm.jit_in_root).
 pub const JR_ROOT: u8 = 6
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct JitExit {
     /// Index in `vm.jit.funs`, and that of the function whose code it is in.
     fun: u32
@@ -102,6 +102,8 @@ pub struct JitExit {
     fills: bool
     /// The code after it counts for the growth of its owner (`Vm.jit_grow`).
     grows: bool
+    /// It has code of its own, or will have (`Stub`).
+    coded: bool = false
     /// For the log: it was taken.
     seen: bool = false
 }
@@ -222,10 +224,8 @@ pub struct JitState {
     table: Vec<u64> = []
     /// By exit: where its machine code goes on instead of leaving, or 0.
     links: Vec<u64> = []
-    exits: Vec<JitExit> = []
-    /// By exit: what its code will be (`jit_write_exit`), with the place of what there is now in `label`, counted from `room`; and what they refer to.
-    stubs: Vec<Stub> = []
-    saves: Vec<Saved> = []
+    /// And all the rest, with what its code will be (`jit_write_exit`); and what they refer to.
+    exits: ExitTable = ExitTable {}
     saved_k: Vec<Value> = []
     builds: Vec<KeptBuild> = []
     tails: Vec<KeptTail> = []
@@ -549,8 +549,6 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     }
     vm.jit.links.clear()
     vm.jit.exits.clear()
-    vm.jit.stubs.clear()
-    vm.jit.saves.clear()
     vm.jit.saved_k.clear()
     vm.jit.builds.clear()
     vm.jit.tails.clear()
@@ -1436,9 +1434,11 @@ priv fn Vm.jit_settle(mut vm: Vm, id: u64) -> u64 needs { Io } {
     while r >= JIT_LAZY && r < JIT_HOME {
         let n = r & ~JIT_LAZY
         let t = vm.jit_clock()
-        let to = if vm.jit.exits[n].kind == JX_WAY { vm.jit_go_way(n) } else { vm.jit_write_exit(n, 0) }
-        vm.jit_made(t, 0, vm.jit.exits[n].pc, if vm.jit.exits[n].kind == JX_WAY { 6 } else { 5 })
-        if vm.jit.log { vm.jit.exits[n].seen = true }
+        let x = vm.jit_exit(n)
+        let (kind, pc) = (vm.jit.exits.ready[x].kind, vm.jit.exits.ready[x].pc)
+        if vm.jit.log { vm.jit.exits.ready[x].seen = true }
+        let to = if kind == JX_WAY { vm.jit_go_way(n) } else { vm.jit_write_exit(n, 0) }
+        vm.jit_made(t, 0, pc, if kind == JX_WAY { 6 } else { 5 })
         let at = Native.words_at(mut vm.jit.words, 0, 0)
         r = Native.call2(vm.jit.back, at, to)
     }
@@ -1500,9 +1500,10 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
         // the function that a batch of jobs had called is over, and this is about another job
         if id >= JIT_NOT || vm.jit_job_now() != job { vm.jit.went_on = id; return true }
         if id == JIT_HOME { return false }
-        let e = vm.jit.exits[id]
+        let x = vm.jit_exit(id)
+        let e = vm.jit.exits.ready[x]
         let fi = vm.frames.len() - 1
-        if vm.jit.log { vm.jit_note(e); vm.jit.exits[id].seen = true }
+        if vm.jit.log { vm.jit_note(e); vm.jit.exits.ready[x].seen = true }
         if e.kind == JX_STEP {
             let op = if e.fresh { vm.code[(vm.frames[fi].code + e.pc).to_u64()] } else { e.op }
             // how many arguments a list had is seen from the stack
@@ -1521,7 +1522,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             let resume = vm.jit.place(e.resume)
             let back = vm.frames[fi].ret
             let turn = vm.jit.turn
-            if e.fills { vm.jit_note_place(id, op) }
+            if e.fills { vm.jit_note_place(x, op) }
             let hmark = vm.handles.len()
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
@@ -1564,7 +1565,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             return false
         }
         if e.kind == JX_GROW { vm.jit_grow(e.owner); return false }
-        vm.jit.exits[id].count = e.count + 1
+        vm.jit.exits.ready[x].count = e.count + 1
         // the first times the interpreter goes on, which also fills the caches
         if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
         at = vm.jit_extend(id, fi)
@@ -1574,7 +1575,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
 
 /// Enters the property that the instruction is about to read or assign in the table, as long as that is good for something.
 @inline(never)
-priv fn Vm.jit_note_place(mut vm: Vm, id: u64, op: Op) needs { Units } {
+priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) needs { Units } {
     let n = vm.stack.len()
     let done = match op {
         .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } | .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } =>
@@ -1587,9 +1588,9 @@ priv fn Vm.jit_note_place(mut vm: Vm, id: u64, op: Op) needs { Units } {
         _ => false,
     }
     // each success makes up for two failures
-    if done { vm.jit.exits[id].count -= std.num.min(vm.jit.exits[id].count, 2); return }
-    vm.jit.exits[id].count += 1
-    if vm.jit.exits[id].count > 100 { vm.jit.exits[id].fills = false }
+    if done { vm.jit.exits.ready[x].count -= std.num.min(vm.jit.exits.ready[x].count, 2); return }
+    vm.jit.exits.ready[x].count += 1
+    if vm.jit.exits.ready[x].count > 100 { vm.jit.exits.ready[x].fills = false }
 }
 
 /// Does one instruction. Calls of most native functions take the shortest way.
@@ -1629,11 +1630,12 @@ priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.heap_full || vm.jit_space() < 0x100000 || !vm.jit_may() { return 0 }
     let t = vm.jit_clock()
     let at = vm.jit_side(id, fi)
-    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits[id]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits[id].done = true } else {
+    let x = vm.jit_exit(id)
+    if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits.ready[x]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits.ready[x].done = true } else {
         vm.jit.links[id] = at
-        if vm.jit.writer != 0 && vm.jit.stubs[id].label != 0 && vm.jit_space() > 0x80000 { let _ = vm.jit_write_exit(id, at) }
+        if vm.jit.writer != 0 && vm.jit.exits.ready[x].coded && vm.jit_space() > 0x80000 { let _ = vm.jit_write_exit(id, at) }
     }
-    vm.jit_made(t, vm.frames[fi].proto, vm.jit.exits[id].pc, 2)
+    vm.jit_made(t, vm.frames[fi].proto, vm.jit.exits.ready[x].pc, 2)
     at
 }
 
@@ -1688,9 +1690,10 @@ pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
     }
     for i in 0..std.num.min(all.len(), 400) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
     // exits that were made and those that were taken
+    let kinds = vm.jit.exits.kinds()
     for kind in [JX_STEP, JX_SIDE, JX_WAY] {
-        let (made, seen) = (0u64, 0u64)
-        for e in vm.jit.exits { if e.kind == kind { made += 1; if e.seen { seen += 1 } } }
+        let (made, seen) = (kinds[kind.to_u64()], 0u64)
+        for e in vm.jit.exits.ready { if e.kind == kind && e.seen { seen += 1 } }
         vm.write_err("jit: ${if kind == JX_STEP { "steps" } else if kind == JX_WAY { "ways" } else { "side exits" }}: $made made, $seen taken\n")
     }
     // the same by instruction

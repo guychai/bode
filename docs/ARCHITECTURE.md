@@ -1377,6 +1377,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_asm` | The encoder: instructions as methods, labels. It knows nothing of JavaScript. Its tests compare with what GNU as makes |
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
+| `jit_exits` | The exits of machine code that exists, packed |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
@@ -1401,7 +1402,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 - `JX_WAY`: a branch or a fallback that nobody has taken yet (next paragraph).
 
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
-to `lazy_way` in the shared code, and a note in `vm.jit.stubs` and `saves` of what it has to write home. The first time it is taken, `jit_write_exit` writes its code and
+to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
 `late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Not so in code that became a part of another function. A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
