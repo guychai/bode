@@ -31,7 +31,7 @@ const PROGRAMS = {
   folding: (r) => [r.hidden === 'true', 'black_box() has a constant read from the program as it is now: sea_fuse'],
   vectors: (r) => [r.same === 'true' && fast(r.fixed_us, r.any_length_us, 1.2), 'loops over arrays of a fixed length are faster: base64_digits'],
   early_drop: (r) => [r.without === 'true' && r.with_defer === 'false', 'a vector is dropped after its last use, not at the end of the block: `defer keep(v)`'],
-  popping: (r) => [fast(r.handed_index_us, r.handed_us, 4), 'try_pop() is slow where the vector is lent to who gets the value: Vm.jit_mark'],
+  popping: (r) => [!fast(r.handed_index_us, r.handed_us, 2), 'try_pop() is quick where the vector is lent to who gets the value: Vm.jit_mark; 0.0.25 took 17 times as long'],
   halves: (r) => [fast(r.parts_us, r.whole_us, 1.5), 'a value that was just written in two parts is slow to read as one (issue 3179 of Blood): Value.in_parts'],
   own_symbols: (r) => [r.found === 'false', 'a loaded library does not see the functions of the program: napi_shim.blood'],
 };
