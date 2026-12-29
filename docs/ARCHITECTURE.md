@@ -472,6 +472,17 @@ vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled
 `ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain. Buffers may be larger than 4 GB; indices from
 4294967295 on are then strings on their way through `PropKey`, so they are slower.
 
+An **immutable ArrayBuffer** (`--js-immutable-arraybuffer`, off as in Node; `--harmony` and `--js-staging` turn it on, too) has the class
+`CLASS_IMMUTABLE_BUFFER` and `detached` set, though its bytes are there. So all machine code, which looks at that byte before it touches any, leaves it to
+the slow paths without knowing of it, and costs nothing for ordinary buffers. The slow paths never look at the raw field but ask `buffer_info`, `ta_view` or
+`dv_view`, which say `immutable` and not `detached`. Whoever writes elements for a program must ask for that, before it converts any argument; `ta_store`
+ignores such writes in any case. Reading one is slower than reading an ordinary buffer, as machine code does not do it.
+What is native code in Node writes to them all the same, there and here: `buf.write()`, `fill()` with a text or bytes, `swap16()` and the like of more
+than some 32 bytes, `encodeInto()`, `fs.read()`, zlib, and addons, which get the address. `crypto.randomFill()`, `getRandomValues()` and
+`http.websocketMask()` refuse, and `copy()` copies nothing. Unlike V8, `setFromHex()` and `setFromBase64()` refuse, and so do assignments to elements
+that are not there, as test262 has it. The flag is of the process: contexts and workers made later follow it. `v8.serialize()` has a tag of its own
+for them, `C`.
+
 ## Modules
 
 - Records live in `vm.mods.recs` (`ModuleRec`). They follow the spec's Link and Evaluate algorithms,

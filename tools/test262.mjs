@@ -35,9 +35,12 @@ const SKIP_FEATURES = new Set([
   "Intl.Locale-info",
   "source-phase-imports-module-source", "decorators",
   "import-text", "import-bytes", "legacy-regexp", "Math.sumPrecise",
-  "immutable-arraybuffer", "nonextensible-applies-to-private",
+  "nonextensible-applies-to-private",
   "joint-iteration", "await-dictionary",
 ]);
+
+// Features that are there with a flag only, as in Node.
+const FEATURE_FLAGS = { __proto__: null, "immutable-arraybuffer": ["--js-immutable-arraybuffer"] };
 
 // What intl402 is about.
 const INTL_FEATURES = new Set(["Intl", "Intl.Locale-info"]);
@@ -198,6 +201,7 @@ async function main() {
       else if (meta.flags.includes("onlyStrict")) variants.push(true);
       else if (meta.flags.includes("noStrict")) variants.push(false);
       else variants.push(false, true);
+      const proposals = meta.features.flatMap((f) => FEATURE_FLAGS[f] ?? []);
       let verdict = { ok: true };
       const t0 = performance.now();
       for (const strict of variants) {
@@ -208,11 +212,11 @@ async function main() {
           // The harness runs as a script; the test itself loads from its real path, so relative
           // imports (including self-imports) resolve to the original files.
           fs.writeFileSync(file, prelude);
-          r = await runOne(o.bin, orig, ["--module", "--prelude", file], o.timeout);
+          r = await runOne(o.bin, orig, [...proposals, "--module", "--prelude", file], o.timeout);
         } else {
           fs.writeFileSync(file, (strict ? '"use strict";\n' : "") + prelude + src);
           // Scripts using import() resolve specifiers against the test's real path.
-          r = await runOne(o.bin, file, intl ? [HOST] : src.includes("import") ? ["--script-path", orig] : [], o.timeout);
+          r = await runOne(o.bin, file, intl ? [HOST] : src.includes("import") ? [...proposals, "--script-path", orig] : proposals, o.timeout);
         }
         const v = judge(meta, r);
         if (!v.ok) { verdict = { ok: false, why: (variants.length > 1 ? (strict ? "[strict] " : "[sloppy] ") : "") + v.why }; break; }
