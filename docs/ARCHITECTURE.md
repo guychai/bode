@@ -1365,6 +1365,8 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
   one works the same and starts slower.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
   `leaveImage` and start the slow way.
+- **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
 - **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
   compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
   `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.

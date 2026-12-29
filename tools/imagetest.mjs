@@ -64,6 +64,12 @@ for (const most of [3e6, 8e6, 30e6]) {
   const under = (how) => run(['-c', 'ulimit -v "$0" && exec "$@"', String(most), bin, ...plain], { BODE_IMAGE: how }, { program: '/bin/sh' });
   same(`ulimit -v ${most}`, under(''), under('off'));
 }
+// little for data, of which a program that has a limit on it needs no more than without the image; and a large heap takes no more memory
+const many = file('many.cjs', 'const all = []; for (let i = 0; i < 700000; i++) all.push({ i }); console.log(all.length, process.resourceUsage().maxRSS)');
+const under = (how) => run(['-c', 'ulimit -d 600000 && exec "$@"', 'sh', bin, many], { BODE_IMAGE: how }, { program: '/bin/sh' });
+for (const how of ['off', 'need']) { const r = under(how); assert.ok(r.status === 0 && r.stdout.startsWith('700000 '), `ulimit -d 600000, ${how}: ${JSON.stringify(r)}`); }
+const [most, usual] = ['need', 'off'].map((how) => Number(run([many], { BODE_IMAGE: how }).stdout.split(' ')[1]));
+assert.ok(most < usual * 1.15, `a large heap takes ${most} KB with the image and ${usual} without`);
 // something else at its address
 const c = file('there.c', '#include <sys/mman.h>\n__attribute__((constructor)) static void take(void) { mmap((void *)0x7000000000, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0); }\n'), library = path.join(dir, 'there.so');
 assert.strictEqual(spawnSync('cc', ['-shared', '-fPIC', '-o', library, c], { stdio: 'inherit' }).status, 0);
