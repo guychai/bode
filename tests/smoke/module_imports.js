@@ -50,7 +50,12 @@ const made = (text) => import('data:text/javascript,' + encodeURIComponent(text)
   assert.strictEqual(spaces.either(0), 'Moduleundefined');
   assert.strictEqual(await spaces.local(), 2021000);
   assert.strictEqual(warm(spaces.list), 'abc' + Object.keys(await import(`${dir}values.mjs`)).length);
-  for (let i = 0; i < 2000; i++) assert.throws(spaces.set, TypeError);
+  for (let i = 0; i < 2000; i++) assert.throws(spaces.set, { name: 'TypeError', message: "Cannot assign to property 'count' of [object Module]" });
+
+  // a member that has no value yet, below other values on the stack
+  const early = await made(`import * as own from '${dir}early.mjs'; export const seen = own.seen, ask = own.ask;`);
+  assert.deepStrictEqual(early.seen, ['a', 'ReferenceError', 'a', 'ReferenceError']);
+  assert.deepStrictEqual(warm(early.ask), ['a', 1, 'a', 2]);
 
   // all ways to give a name another value
   const names = 'nested, byPattern, byRest, byFor, byIn, byCount, byLogic, byDefault, byParen, ByClass, shown, again';

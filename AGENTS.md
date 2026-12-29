@@ -79,6 +79,7 @@ node tools/jitfuzz.mjs --texts --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --lists --count 300                # the same, mostly with arrays made of others; after any change of lists.blood or jit_lists.blood
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
+node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
