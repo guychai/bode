@@ -9,9 +9,11 @@ const set = (value) => Object.defineProperty(Object.prototype, 'constructor', { 
 const seen = [asked.call({})];
 set(Array); seen.push(asked.call({}));
 set({ k1: function() {} }.k1); seen.push(asked.call({}));
+set(Object.defineProperty(class k1 {}, 'name', { value: 'other' })); seen.push(asked.call({}));
+set(asked.bind()); seen.push(asked.call({}));
 set(5); seen.push(asked.call({}));
 set(own); seen.push(asked.call({}));
 module.exports[Symbol.toStringTag] = 'Tagged'; seen.push(asked.call({}));
 assert.deepStrictEqual(seen, [
-  'Object.asked Object.<anonymous>', 'Array.asked Array.<anonymous>', 'k1.asked k1.<anonymous>', 'Object.asked Object.<anonymous>', 'Object.asked Object.<anonymous>', 'Object.asked Tagged.<anonymous>',
+  'Object.asked Object.<anonymous>', 'Array.asked Array.<anonymous>', 'k1.asked k1.<anonymous>', 'k1.asked k1.<anonymous>', 'Object.asked Object.<anonymous>', 'Object.asked Object.<anonymous>', 'Object.asked Object.<anonymous>', 'Object.asked Tagged.<anonymous>',
 ]);
