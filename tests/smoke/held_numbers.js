@@ -71,3 +71,8 @@ for (let round = 0; round < 40; round++) {
   assert.strictEqual(mapped(1, 2), 49301);
   assert.strictEqual(early(false), 7.5); assert.strictEqual(early(true), 'ReferenceError');
 }
+// a variable that held a number is `this` of a function that is not strict: undefined becomes the global object there
+const caller = new Function('who', 'let n = 3; const f = () => 1; let s = 0; for (let i = 0; i < 300; i++) { n = i % 3 ? i & 7 : undefined; s += who.call(n, f); } return s;');
+const who = new Function('f', 'return (this === globalThis ? 100 : +this) + f();');
+let sum = 300; for (let i = 0; i < 300; i++) sum += i % 3 ? i & 7 : 100;
+for (let i = 0; i < 20; i++) assert.strictEqual(caller(who), sum);

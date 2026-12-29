@@ -26,6 +26,8 @@ blood check                              # type check only
 tools/build.sh                           # ./bode: `blood build`, and then the library's image, without which it starts slower
 ```
 
+`tools/build.sh` builds by a profile (`tools/bode.profdata`); `tools/profile.sh` makes it anew, after large changes of `src/`.
+
 `lib/` is embedded in the binary. After any change to it:
 
 ```sh

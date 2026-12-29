@@ -7,5 +7,7 @@ cd "$(dirname "$0")/.."
 out=bode
 case "${1:-}" in '' | -*) ;; *) out=$1; shift ;; esac
 case "$out" in */*) ;; *) out=./$out ;; esac
+# built by what it does most (tools/profile.sh), unless told otherwise
+case " $* " in *' --pgo'* | *' --dev '*) ;; *) set -- --pgo "use=$PWD/tools/bode.profdata" "$@" ;; esac
 blood build -o "$out" "$@"
 "$out" tools/gen_image.mjs "$out"
