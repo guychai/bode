@@ -48,3 +48,26 @@ for (let round = 0; round < 30; round++) {
   assert.strictEqual(reads(new (round % 2 ? A : B)(), 50), (round % 2 ? round : round + 0.5) * 150);
   if (round % 10 === 9) globalThis.gc?.();
 }
+// variables that closures share, read and written in one function while others have them too
+function scanner(text) {
+  let pos = 0, line = 1, weight = 0.5;
+  const peek = () => (pos < text.length ? text.charCodeAt(pos) : -1);
+  const skip = (n) => { pos += n; };
+  return {
+    words() { let n = 0; while (pos < text.length) { while (peek() === 32 || text.charCodeAt(pos) === 10) { if (peek() === 10) line++; pos++; } const start = pos; while (pos < text.length && peek() !== 32 && peek() !== 10) { pos++; weight += 0.25; } if (pos > start) n++; if (n % 5 === 4) skip(1); } return n; },
+    state: () => [pos, line, weight],
+  };
+}
+function counts(n) { let count = 0, half = 0; const inc = () => { count++; half += 0.5; }; for (let i = 0; i < n; i++) { inc(); if (i % 3 === 0) count++; } return [count, half]; }
+function rounds(n) { const all = []; for (let i = 0, j = 0.5; i < n; i++, j += i) { if (i % 4 === 0) all.push(() => { i += 10; return i + j; }); if (i % 8 === 1) i++; } let s = 0; for (const f of all) s += f() + f(); return s; }
+// (not strict, so that `arguments` are the parameters)
+const mapped = new Function('a', 'b', `const read = () => a + b; let s = 0; for (let i = 0; i < 50; i++) { a += 1; arguments[0] = a * 2 % 1000; b = 0.5; s += a + read(); } return s;`);
+function early(k) { let s = 0; const f = () => { for (let i = 0; i < 3; i++) s += late; return s; }; if (k) { try { f(); } catch (e) { s = e.name; } } let late = 2; late += 0.5; return k ? s : f(); }
+for (let round = 0; round < 40; round++) {
+  const t = scanner('some words of a text\nthat go on and on '.repeat(20)), n = t.words();
+  assert.deepStrictEqual([n, ...t.state()], [200, 780, 21, 145.5]);
+  assert.deepStrictEqual(counts(300), [400, 150]);
+  assert.strictEqual(rounds(64), 19280); assert.strictEqual(rounds(8), 86);
+  assert.strictEqual(mapped(1, 2), 49301);
+  assert.strictEqual(early(false), 7.5); assert.strictEqual(early(true), 'ReferenceError');
+}
