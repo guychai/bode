@@ -1736,6 +1736,8 @@ the call is then done by `b_regexp.blood` from the start. All matches of a globa
 `new RegExp(text)` with the constructor as it was made goes the way of literals, and finds its program in the same table.
 What `RegExp.$1` shows is kept as places in the last string (`RxState.legacy`), and becomes text when somebody asks.
 Library code never looks at what a program put on `RegExp.prototype`.
+With the flags u and v, V8 also tries a pattern between the halves of a pair, where no character can be read, so that only assertions can hold there: `'ab𐐨c'.split(/\B/u)` cuts the pair. bode does
+the same for patterns that look around and can match nothing (`RxProg.halves`). `split` with u and y goes from character to character and never stops in between (`rx_steps`), with v it does.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
