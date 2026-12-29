@@ -35,6 +35,9 @@ pub struct Heap {
     late: Vec<u32> = []
     /// The objects that are `watched`.
     watched: Vec<u32> = []
+    /// For each name, two bits: whether caches know that prototypes have it where they have it, or not at all (ASKED_READ), and whether they know that
+    /// it can be added to what is below (ASKED_ADD).
+    asked: Vec<u64> = []
     /// The places of those that died since epoch `retired_at` (`Vm.watched_dead`).
     retired: Vec<u32> = []
     retired_at: u32 = 0
@@ -127,7 +130,7 @@ priv fn Vm.open_group(mut vm: Vm) {
 }
 
 priv fn no_object() -> Obj {
-    Obj { shape: NO_SHAPE, extensible: false, watched: false, class: 0, proto: NONE, count: 0, vals: NO_VALS, kind: Kind.Free, elems: [] }
+    Obj { shape: NO_SHAPE, extensible: false, watched: false, class: 0, whole: false, proto: NONE, count: 0, vals: NO_VALS, kind: Kind.Free, elems: [] }
 }
 
 /// The table always has whole groups.
@@ -163,23 +166,36 @@ priv fn Vm.release_group(mut vm: Vm, at: u64, dead: u64) -> u64 {
 
 /// Object `i` is not reachable any more.
 priv fn Vm.free_obj(mut vm: Vm, i: u64) needs { Io } {
+    vm.free_beside(i)
+    vm.objs[i] = no_object()
+}
+
+/// Frees what object `i` has beside itself and its list.
+priv fn Vm.free_beside(mut vm: Vm, i: u64) needs { Io } {
     match vm.objs[i].kind {
-        .ArrayBuffer { slot, .. } => vm.buf_release(slot),
+        .ArrayBuffer { slot, .. } => vm.buf_died(slot),
         .MapData { slot, .. } => vm.map_release(slot),
         .Generator { slot, .. } => vm.gen_release(slot),
         .Wasm { kind, slot } => vm.wasm_release(kind, slot),
         _ => {},
     }
-    vm.objs[i] = no_object()
 }
 
 /// Frees the dead that were noted.
 priv fn Vm.free_late(mut vm: Vm) needs { Io } {
+    vm.jit_free_bytes()
     for k in 0..vm.jit.words[WORDS_LATE] { vm.heap.late.push(vm.jit.late[k].to_u32()) }
     vm.jit.words[WORDS_LATE] = 0
     if vm.heap.late.len() == 0 { return }
     let list = std.mem.take(mut vm.heap.late)
-    for i in list { vm.free_obj(i.to_u64()) }
+    for o in list {
+        let i = o.to_u64()
+        vm.free_beside(i)
+        // (the rest means nothing any more)
+        if vm.objs[i].elems.cap() > 0 { vm.objs[i].elems = [] }
+        vm.objs[i].kind = Kind.Free
+        vm.objs[i].class = 0
+    }
     list.clear()
     vm.heap.late = move list
 }
@@ -225,9 +241,40 @@ pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
 
 /// From now on a change of object `o` outdates what caches and machine code know (shape.blood).
 pub fn Vm.watch(mut vm: Vm, o: u32) {
+    if vm.objs[o.to_u64()].whole { return }
+    vm.watch_names(o)
+    vm.objs[o.to_u64()].whole = true
+}
+
+/// The same for a change of its prototype, or of a property whose name was `asked` for.
+priv fn Vm.watch_names(mut vm: Vm, o: u32) {
     if vm.objs[o.to_u64()].watched { return }
     vm.objs[o.to_u64()].watched = true
     vm.heap.watched.push(o)
+}
+
+/// The same for what prototype `o` says about `key` alone, for those who read it, or (`adds`) add it to something below. A name that nobody asked for
+/// may come and go: test runners, for one, put the current test on an object that is the prototype of others.
+pub fn Vm.watch_for(mut vm: Vm, o: u32, key: PropKey, adds: bool) {
+    vm.watch_names(o)
+    vm.note_asked(key, if adds { ASKED_ADD } else { ASKED_READ })
+}
+
+pub const ASKED_READ: u64 = 1
+pub const ASKED_ADD: u64 = 2
+
+pub fn Vm.note_asked(mut vm: Vm, key: PropKey, bit: u64) {
+    let .Atom(a) = key else { return }
+    let at = a.to_u64() / 32
+    while vm.heap.asked.len() <= at { vm.heap.asked.push(0) }
+    vm.heap.asked[at] |= bit << ((a & 31) * 2)
+}
+
+/// What was asked about `key`. (Of numbers and symbols that is not known.)
+pub fn Vm.asked_for(vm: Vm, key: PropKey) -> u64 {
+    let .Atom(a) = key else { return ASKED_READ }
+    let at = a.to_u64() / 32
+    if at < vm.heap.asked.len() { vm.heap.asked[at] >> ((a & 31) * 2) & 3 } else { 0 }
 }
 
 /// After marking, before anything is freed. Caches and machine code know watched objects by their number, so the places of dead ones are not taken again
@@ -391,7 +438,7 @@ pub fn Vm.heap_loaded(mut vm: Vm) needs { Io } {
     vm.heap.marks = []
     vm.heap.clean = []
     vm.fit_tables()
-    for i in 0..vm.objs.len() { if vm.objs[i].watched { vm.heap.watched.push(i.to_u32()) } }
+    for i in 0..vm.objs.len() { if vm.objs[i].watched { vm.objs[i].whole = true; vm.heap.watched.push(i.to_u32()) } }
     for i in 0..vm.objs.len() { if !(vm.objs[i].kind is .Free) { vm.heap.marks[i / GROUP] |= 1u64 << (i % GROUP).to_u32() } }
     vm.heap.ahead = 0
     vm.heap.text_end = 0

@@ -99,9 +99,49 @@ pub fn Vm.define_own_or_throw(mut vm: Vm, o: u32, k: PropKey, d: Desc) -> bool n
     true
 }
 
+/// ToPropertyDescriptor of an ordinary object, by one look at its properties. None if that may run code of the program, or if something is wrong with it.
+priv fn Vm.plain_descriptor(mut vm: Vm, o: u32) -> Option<Desc> {
+    let oi = o.to_u64()
+    if !(vm.objs[oi].kind is .Ordinary) || vm.prop_count(oi) > 8 { return .None }
+    let d = Desc {}
+    for i in 0..vm.prop_count(oi) {
+        let (key, flags) = vm.shape_entry(vm.objs[oi].shape, i)
+        let .Atom(a) = key else { continue }
+        if flags & F_ACCESSOR != 0 { return .None }
+        let v = vm.prop_value(oi, i)
+        if a == A_VALUE { d.value = v; d.has_value = true }
+        else if a == A_WRITABLE { d.writable = vm.to_boolean(v); d.has_writable = true }
+        else if a == A_ENUMERABLE { d.enumerable = vm.to_boolean(v); d.has_enumerable = true }
+        else if a == A_CONFIGURABLE { d.configurable = vm.to_boolean(v); d.has_configurable = true }
+        else if a == A_GET { d.get = v; d.has_get = true }
+        else if a == A_SET { d.set = v; d.has_set = true }
+    }
+    if d.has_get || d.has_set {
+        if d.has_value || d.has_writable { return .None }
+        if d.has_get && !(d.get is .Undef) && !vm.is_callable(d.get) { return .None }
+        if d.has_set && !(d.set is .Undef) && !vm.is_callable(d.set) { return .None }
+    }
+    // what is not there may be inherited
+    let up = vm.proto_at(oi)
+    while up is .Obj(q) {
+        if !(vm.objs[q.to_u64()].kind is .Ordinary) { return .None }
+        for (a, own) in [(A_VALUE, d.has_value), (A_WRITABLE, d.has_writable), (A_GET, d.has_get), (A_SET, d.has_set), (A_ENUMERABLE, d.has_enumerable), (A_CONFIGURABLE, d.has_configurable)] {
+            if !own && vm.find_prop(q, .Atom(a)) != NONE { return .None }
+        }
+        up = vm.proto_at(q.to_u64())
+    }
+    .Some(d)
+}
+
 /// ToPropertyDescriptor
 pub fn Vm.to_property_descriptor(mut vm: Vm, v: Value) -> Desc needs { Io } fails { Throw } {
     let .Obj(o) = v else { fail vm.throw_type("Property description must be an object: ${vm.describe(v)}") }
+    if vm.plain_descriptor(o) is .Some(p) {
+        if p.has_value { vm.handles.push(p.value) }
+        if p.has_get { vm.handles.push(p.get) }
+        if p.has_set { vm.handles.push(p.set) }
+        return p
+    }
     let d = Desc {}
     if vm.has_property(o, .Atom(A_ENUMERABLE))? { d.enumerable = vm.to_boolean(vm.get(o, .Atom(A_ENUMERABLE))?); d.has_enumerable = true }
     if vm.has_property(o, .Atom(A_CONFIGURABLE))? { d.configurable = vm.to_boolean(vm.get(o, .Atom(A_CONFIGURABLE))?); d.has_configurable = true }
@@ -130,14 +170,28 @@ pub fn Vm.to_property_descriptor(mut vm: Vm, v: Value) -> Desc needs { Io } fail
 /// FromPropertyDescriptor
 pub fn Vm.from_property_descriptor(mut vm: Vm, d: Desc) -> Value needs { Io } fails { Throw } {
     let o = vm.new_object()
-    if d.has_value { vm.put(o, .Atom(A_VALUE), d.value, F_DEFAULT) }
-    if d.has_writable { vm.put(o, .Atom(A_WRITABLE), .Bool(d.writable), F_DEFAULT) }
-    if d.has_get { vm.put(o, .Atom(A_GET), d.get, F_DEFAULT) }
-    if d.has_set { vm.put(o, .Atom(A_SET), d.set, F_DEFAULT) }
-    if d.has_enumerable { vm.put(o, .Atom(A_ENUMERABLE), .Bool(d.enumerable), F_DEFAULT) }
-    if d.has_configurable { vm.put(o, .Atom(A_CONFIGURABLE), .Bool(d.configurable), F_DEFAULT) }
+    let root = vm.objs[o.to_u64()].shape
+    if d.has_value && d.has_writable && d.has_enumerable && d.has_configurable && !d.has_get && !d.has_set && root > DICT_SHAPE {
+        let shape = vm.descriptor_shape(root)
+        if shape > DICT_SHAPE {
+            let oi = o.to_u64()
+            for v in [d.value, .Bool(d.writable), .Bool(d.enumerable), .Bool(d.configurable)] { vm.append_value(oi, v) }
+            vm.objs[oi].shape = shape
+            return .Obj(o)
+        }
+    }
+    if d.has_value { vm.push_field(o, A_VALUE, d.value) }
+    if d.has_writable { vm.push_field(o, A_WRITABLE, .Bool(d.writable)) }
+    if d.has_get { vm.push_field(o, A_GET, d.get) }
+    if d.has_set { vm.push_field(o, A_SET, d.set) }
+    if d.has_enumerable { vm.push_field(o, A_ENUMERABLE, .Bool(d.enumerable)) }
+    if d.has_configurable { vm.push_field(o, A_CONFIGURABLE, .Bool(d.configurable)) }
     .Obj(o)
 }
+
+/// Adds a property that `o` does not have.
+@inline
+priv fn Vm.push_field(mut vm: Vm, o: u32, a: u32, v: Value) { vm.push_prop(o, Prop { key: .Atom(a), value: v, setter: NONE, flags: F_DEFAULT }) }
 
 /// Array of property keys as values.
 pub fn Vm.keys_to_array(mut vm: Vm, keys: Vec<PropKey>) -> Value needs { Units } {
@@ -631,6 +685,14 @@ priv fn Vm.bound_name(mut vm: Vm, b: u32) -> Value needs { Io } fails { Throw } 
     vm.new_str(move u)
 }
 
+/// Whether a function of the library is one that V8 has built in, so that nothing shows how it is made here.
+pub fn Vm.is_built_in(vm: Vm, proto: u32) -> bool {
+    let i = vm.protos[proto.to_u64()].script.to_u64()
+    if i >= vm.scripts.len() || !vm.scripts[i].library { return false }
+    let name = vm.scripts[i].name
+    name.starts_with("node:internal/intl/") || name == "node:internal/wasm"
+}
+
 /// Source text of a function, or its "[native code]" form, without running user code.
 pub fn Vm.function_text(mut vm: Vm, o: u32) -> Vec<u16> needs { Units } {
     if vm.objs[o.to_u64()].kind is .Closure { proto, .. } {
@@ -638,7 +700,7 @@ pub fn Vm.function_text(mut vm: Vm, o: u32) -> Vec<u16> needs { Units } {
         let src = vm.scripts[p.script.to_u64()].src.view_of()
         let a = p.src_start.to_u64()
         let b = p.src_end.to_u64()
-        if b > a && b <= src.len() { return utf16_of(std.text.from_utf8_slice(src[a..b]) ?? "") }
+        if b > a && b <= src.len() && !vm.is_built_in(proto) { return utf16_of(std.text.from_utf8_slice(src[a..b]) ?? "") }
     }
     let name = if vm.objs[o.to_u64()].kind is .Bound { .. } { "" } else if vm.peek_data(o, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
     utf16_of("function $name() { [native code] }")
@@ -650,7 +712,7 @@ pub fn Vm.function_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fail
         .Closure { proto, .. } => {
             let p = vm.protos[proto.to_u64()]
             let si = p.script.to_u64()
-            if si < vm.scripts.len() {
+            if si < vm.scripts.len() && !vm.is_built_in(proto) {
                 let src = vm.scripts[si].src.view_of()
                 let a = p.src_start.to_u64()
                 let b = p.src_end.to_u64()
@@ -664,7 +726,8 @@ pub fn Vm.function_to_string(mut vm: Vm, this: Value) -> Value needs { Io } fail
                     return vm.str_value(txt)
                 }
             }
-            vm.str_value("function () { [native code] }")
+            let name = if vm.peek_data(o, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
+            vm.str_value("function $name() { [native code] }")
         },
         .Bound { .. } => vm.str_value("function () { [native code] }"),
         .Native { .. } => {

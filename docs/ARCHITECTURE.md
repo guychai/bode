@@ -46,7 +46,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `builtins.blood` | Realm setup, native dispatch, global functions, helpers for defining built-ins |
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
-| `bigint.blood` | BigInt heap (`vm.bigints`, cells of `std.bigint.BigInt`) and BigInt abstract ops |
+| `bigint.blood` | BigInt heap (`vm.bigints`; less than 64 bits lie in the cell itself, others in a `std.bigint.BigInt`: `vm.small_value`, `vm.big`) and BigInt abstract ops |
 | `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `std.bigint`; `tools/bigintfuzz.mjs` compares them with Node |
 | `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
@@ -339,6 +339,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **Objects that caches know by number** are made `watched` with `vm.watch(o)`, never by the field: the place of one that has died is not used again until `vm.epoch` advances, so what caches and
   machine code know about its number stays harmless (`watched_dead`, `vm.heap.retired`). The epoch only advances for them when 8192 such places wait. Advancing it for each dead one made
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
+- **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do: then a property whose name nobody
+  asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
+  all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
+  makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 
 ### The limit of the heap
@@ -896,8 +900,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   `node_zlib.blood` the native streams in `vm.node.zstreams`, addressed by number. A write takes a flush
   operation, input and room for output, and answers with what is left of both. Asynchronous writes are
   jobs of the thread pool, one at a time for each stream.
-  - `node_deflate.blood` and `node_inflate.blood` follow zlib's matching rules and block choices, so sizes
-    are close to zlib's, but the bytes are not promised to be equal. `node_brotli.blood` has a resumable
+  - `node_deflate.blood` gives the same bytes as Node's zlib, at all levels, strategies and sizes of window, with
+    dictionaries, flushes and changes of level in between; `node tools/zlibfuzz.mjs` compares them. So one write is one call
+    of `deflate()`, with the room for output that Node has: with level 0 and after flushes it decides about the bytes.
+    `node_inflate.blood` is the way back. `node_brotli.blood` has a resumable
     decoder and an LZ77 encoder; its tables and dictionary are in `brotli_tables.blood`.
   - **Zstandard.** The encoder is our own, in `src/zstd/` (`namespace bode.zstd`), and follows the reference encoder
     (zstd 1.6) so closely that real Node's output is its test: levels, parameters, streams, flushes and checksums give the
@@ -1265,8 +1271,8 @@ Addons written for `v8.h`, `node.h`, `node_buffer.h`, `node_object_wrap.h` or NA
 Node 26 as they are. The first addon that imports a mangled name (`_ZN2v8…`, `_ZN4node…`) causes a second library to be made
 in the same way as the one for Node-API, with a stub for each function that V8's and Node's public headers declare. The names
 are in `tools/v8_symbols.txt`, of which `tools/gen_v8_symbols.mjs` makes `src/v8_table.blood`. A function that no module
-has a match arm for (`V_NAME =>`) is there as well: it ends the process with its name. A symbol that no library has makes
-loading fail, also with its name.
+has a match arm for (`V_NAME =>`) is there as well: it ends the process with its name. An addon with a
+symbol that no library has loads as in Node, and ends the process if it calls it.
 
 **The headers look into V8's heap themselves.** They compare a word with that of `undefined`, read an object's type in its
 map, load internal fields and count handles up. So the layout that they expect is made, but only where they look:
@@ -1524,7 +1530,10 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
+floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
+Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
+the two share a register, and what is known of the one is known of the other.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
@@ -1736,6 +1745,12 @@ turn makes machine code for half a millisecond (`TURN_BUDGET`), and after that o
 next call (`jit_turn`, `jit_may`, `jit_cold`). `BODE_JIT=time` tells when each piece was made and how long that took; `heat:N`, `serve:N`, `budget:N` and `long:N` change these limits
 (heat is four times the calls; the last two are in µs).
 
+**Bytes** (`jit_bytes.blood`, `jit_buffers.blood`). Making a Buffer or a typed array, of zeros, of a text or of an array of numbers, `set`, `write`, `toString`, `byteLength`, `equals`, `compare`, `copy`
+and TextEncoder and TextDecoder do not leave machine code while the texts are ASCII (or hex or base64 without anything odd in it), the bytes not too many and the views ordinary. The shared routines
+(`vm.jit.raws`) know nothing of objects: they get addresses and lengths, which the caller has compared, and one that meets something else says so before the program could see anything of
+it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
+does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
+
 **Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
 of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
@@ -1748,7 +1763,8 @@ A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way thr
 Whether that is so is a comparison of two shapes: `rx_pin` pins the methods and getters of `RegExp.prototype` once all are as they were made, and what changes one of them changes a shape.
 `test`, `exec` and `match` of such a RegExp do not leave machine code at all (`jit_rx`): the shared code looks up the program in a table (`RxRoom.table`), enters its machine code with the
 same block of words, and makes the array of captures. It writes nothing that a program could see until all that it needs is there, so it can give up at any moment before that, and
-the call is then done by `b_regexp.blood` from the start. All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
+the call is then done by `b_regexp.blood` from the start. `groups` is made like the first one that Blood made for that program: its shape, and which capture goes where, are in the row of the table
+(`rx_tell_groups`). `for…of` over `matchAll` asks the same code for each match (`jit_match_step`). All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
 `replace` with a text and `split` have shared code of the same kind (`jit_found`), for strings and for RegExps as the thing to look for. `$1` and its kin in a replacement are taken apart once
 (`template_of`), and what they stand for is copied from the subject without strings of its own.
 `new RegExp(text)` with the constructor as it was made goes the way of literals, and finds its program in the same table.

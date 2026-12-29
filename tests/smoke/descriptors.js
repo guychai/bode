@@ -1,0 +1,27 @@
+// Descriptors are read from their own properties at once, but inherited ones, getters, proxies and mistakes still count.
+const { equal, deepEqual, throws } = require('assert');
+const def = (d) => Object.getOwnPropertyDescriptor(Object.defineProperty({}, 'x', d), 'x');
+const all = { value: 1, writable: true, enumerable: true, configurable: true };
+deepEqual(def(all), all); deepEqual(Object.keys(def(all)), Object.keys(all));
+deepEqual(def({}), { value: undefined, writable: false, enumerable: false, configurable: false });
+deepEqual(def({ value: 2, enumerable: 'yes', other: 1, writable: 0 }), { value: 2, writable: false, enumerable: true, configurable: false });
+const get = () => 5, set = () => {};
+deepEqual(def({ get, set, configurable: 1 }), { get, set, enumerable: false, configurable: true });
+deepEqual(Object.keys(def({ set })), ['get', 'set', 'enumerable', 'configurable']);
+deepEqual(def(Object.create({ value: 3, enumerable: true })), { value: 3, writable: false, enumerable: true, configurable: false });
+deepEqual(def(Object.create(Object.create({ get })), {}).get, get);
+deepEqual(def(Object.assign(Object.create(null), { value: 4 })).value, 4);
+const order = []; def({ get value() { order.push('value'); return 1; }, get enumerable() { order.push('enumerable'); return true; }, get configurable() { order.push('configurable'); } });
+deepEqual(order, ['enumerable', 'configurable', 'value']);
+const asked = []; def(new Proxy({ value: 1 }, { has(t, k) { asked.push(k); return k in t; } }));
+deepEqual(asked, ['enumerable', 'configurable', 'value', 'writable', 'get', 'set']);
+def(Object.setPrototypeOf({ value: 1 }, new Proxy({}, { has(t, k) { asked.push(k); return false; } }))); equal(asked.length, 11);
+deepEqual(def(Object.assign([], { value: 7 })).value, 7); deepEqual(def(Object.assign(() => {}, { value: 8 })).value, 8);
+for (const [d, m] of [[{ get: 5 }, /Getter must be a function: 5/], [{ set: null }, /Setter must be a function: null/], [{ get, value: 1 }, /Invalid property descriptor/], [{ set, writable: false }, /Invalid property descriptor/], [5, /must be an object: 5/]]) throws(() => def(d), m);
+Object.prototype.enumerable = true;
+equal(def({ value: 1 }).enumerable, true); equal(def({ value: 1, enumerable: false }).enumerable, false);
+Object.defineProperty(Object.prototype, 'enumerable', { get() { return false; }, configurable: true, enumerable: false });
+equal(def({ value: 1 }).enumerable, false);
+delete Object.prototype.enumerable;
+Object.prototype.get = get; throws(() => def({ value: 1 }), /Invalid property descriptor/); delete Object.prototype.get;
+equal(def({ value: 1 }).enumerable, false);

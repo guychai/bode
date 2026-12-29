@@ -16,6 +16,10 @@ const record = JSON.stringify({ a: [1, 2, { b: 'text' }], c: null, d: { e: 1.5 }
 class Base { constructor() { this.a = 1; this.b = 'x'; } get c() { return this.a; } }
 class More extends Base { #own = 2; constructor(...all) { super(); this.all = all; this.d = this.e = this.f = this.g = 1; } own() { return this.#own; } }
 let n = 0;
+const kept = [];
+let seed = 7;
+/** Numbers below `most`, the same ones each time. */
+const any = (most) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % most;
 const kinds = {
   // lists, short, and long enough to have memory of their own
   literal: () => [1, 2, 3, 4, 5, 6, 7, 8, 9], spread: () => [...[1, 2, 3, 4, 5, 6, 7, 8, 9]], spreadLong: () => [...many], joined: () => [0, ...five, ...five],
@@ -60,7 +64,11 @@ const kinds = {
   url: () => new URL('https://example.com/a?b=' + n++).searchParams.get('b'), stream: async () => { const { Readable } = await import('node:stream'); const all = []; for await (const v of Readable.from([1, 2])) all.push(v); return all; }, webStream: async () => { const all = []; for await (const v of ReadableStream.from([1, 2])) all.push(v); return all; },
   hash: () => process.getBuiltinModule('crypto').createHash('sha256').update('x' + n++).digest('hex'), random: () => process.getBuiltinModule('crypto').randomBytes(16), inspected: () => process.getBuiltinModule('util').inspect({ a: five, b: new Map([[1, 2]]) }), formatted: () => process.getBuiltinModule('util').format('%s %d %j', 'a', 1, {}),
   path: () => process.getBuiltinModule('path').join('/a', String(n++), '../b'), read: () => process.getBuiltinModule('fs').readFileSync(import.meta.filename, 'utf8').length, stat: () => process.getBuiltinModule('fs').statSync(import.meta.filename), listed: () => process.getBuiltinModule('fs').readdirSync(import.meta.dirname), readLater: () => process.getBuiltinModule('fs').promises.readFile(import.meta.filename),
-  zipped: () => { const z = process.getBuiltinModule('zlib'); return z.gunzipSync(z.gzipSync(text)); }, script: () => process.getBuiltinModule('vm').runInNewContext('a + 1', { a: 1 }), compiled: () => new (process.getBuiltinModule('vm').Script)('var a' + n++ % 9), stored: () => new (process.getBuiltinModule('async_hooks').AsyncLocalStorage)().run({}, () => 1),
+  zipped: () => { const z = process.getBuiltinModule('zlib'); return z.gunzipSync(z.gzipSync(text)); }, 
+  // functions of all sizes that are used for a while, as compiled templates are: new ones have to find the places of the old
+  functionsKept: () => { const some = kept[any(1000)] = new Function('a', `a += ${n++};${'a = a * 3 + 1;'.repeat(any(4) ? any(5) : 100 + any(300))}return a;`); return some(1); },
+  weakLists: () => new WeakRef(Array.from({ length: 300 }, (_, i) => i)),
+  script: () => process.getBuiltinModule('vm').runInNewContext('a + 1', { a: 1 }), compiled: () => new (process.getBuiltinModule('vm').Script)('var a' + n++ % 9), stored: () => new (process.getBuiltinModule('async_hooks').AsyncLocalStorage)().run({}, () => 1),
 };
 
 const args = process.argv.slice(2), file = fileURLToPath(import.meta.url);
