@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --kinds 92,150] [--every] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --kinds 92,150] [--every] [--keyless] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -14,6 +14,8 @@
 // With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, and with --kinds about the statements of these numbers
 // (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
+//
+// With --keyless machine code is written as on processors without memory protection keys, which most machines of GitHub are.
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
 // is reserved at the start, which counts, and the machine code of the checks takes up to 350 MB besides what the program needs. Programs that Node cannot finish either, as they never end or need
@@ -27,7 +29,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--every', '--kinds'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--every', '--kinds', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -35,7 +37,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), EVERY = args.includes('--every') ? 'check:2' : 'check';
+const KEYLESS = args.includes('--keyless'), KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), EVERY = args.includes('--every') ? 'check:2' : 'check';
 
 // ---------------------------------------------------------------- the generator
 
@@ -1153,7 +1155,7 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'], n = modes.length;
+  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'].map((m) => KEYLESS && m !== 'off' ? `${m},keyless` : m), n = modes.length;
   const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
   const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];
