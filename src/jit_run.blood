@@ -57,6 +57,8 @@ pub const JX_PAUSE: u8 = 2
 pub const JX_WAY: u8 = 3
 /// Its owner has made enough calls to be compiled again, larger.
 pub const JX_GROW: u8 = 4
+/// Its owner has gone on by way of this exit's piece so often that it had better be compiled again (`Vm.jit_mend`).
+pub const JX_MEND: u8 = 5
 /// Backward jumps and calls in machine code between two looks at it.
 priv const JIT_ROUNDS: u64 = 4000
 
@@ -82,6 +84,8 @@ pub struct JitExit {
     /// Index in `vm.jit.funs`, and that of the function whose code it is in.
     fun: u32
     owner: u32
+    /// How many calls without a frame lead from there to the function.
+    deep: u32
     pc: u32
     kind: u8
     why: u8
@@ -155,8 +159,8 @@ pub const WORDS_CLEAN: u64 = 97
 pub const WORDS_LATE: u64 = 98
 /// How many calls are still to be counted before functions grow: GROWERS words (jit_inline.blood).
 pub const WORDS_GROW: u64 = 328
-/// The scopes of functions that have no frame, by how many calls lead there: 16 words.
-pub const WORDS_SCOPES: u64 = 392
+/// The scopes of functions that have no frame, by how many calls lead there: INLINE_DEEPEST + 2 words.
+pub const WORDS_SCOPES: u64 = 411
 /// The registers of an exit whose code is still to be written: `POOL`, and then xmm2 and up with two words each.
 const WORDS_KEPT: i32 = 100
 
@@ -180,7 +184,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 411] = [0; 411]
+    words: [u64; 437] = [0; 437]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -192,6 +196,8 @@ pub struct JitState {
     log: bool = false
     /// Tell where the machine code of each function is.
     map: bool = false
+    /// `map` also tells which instruction each part of a piece is for.
+    ops: bool = false
     /// Tell when each piece was made, and how long that took.
     timed: bool = false
     /// Such pieces, and what all `mprotect` took so far.
@@ -207,7 +213,15 @@ pub struct JitState {
     most_deep: u64 = INLINE_DEEPEST
     most_ops: u64 = GROWN_OPS
     most_all: u64 = GROWN_ALL
+    most_whole: u64 = GROWN_WHOLE
+    patience_mend: u32 = MEND_PATIENCE
     grown: Set<u32> = Set.new()
+    regrown: Set<u32> = Set.new()
+    /// How often functions that have grown were compiled again for what they turned out to do, in the upper half, and how often that was put off since.
+    mended: Map<u32, u32> = Map.new()
+    mends: u32 = MENDS
+    /// `JitFun.notes` of functions that are a part of one that has grown, by `inner_key`. What one place calls, or finds in an object, says nothing about the others.
+    inner: Map<u64, Vec<u16>> = Map.new()
     grow_calls: u64 = GROW_CALLS
     /// The event loop goes round: how often it did, when this turn began, and how long machine code was made in it.
     turns: u32 = 0
@@ -331,6 +345,7 @@ pub struct JitState {
     /// Where the functions that a batch calls, and the async ones that it wakes, come back to; and with what the batch was left after one that Blood had gone on with (jit_after_jobs).
     after_call: u64 = 0
     after_wake: u64 = 0
+    /// One more than the exit by which a batch was left for the next job, or 0. (0 is an exit too, the first after all code was dropped.)
     went_on: u64 = 0
     async_out: u64 = 0
     ended: u64 = 0
@@ -344,7 +359,7 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` makes sure after each marking that nothing was missed.
+/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `check` makes sure after each marking that nothing was missed.
 pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
     let .Some(v) = vm.env_var("BODE_JIT") else { return }
     for w in v.split(",") {
@@ -352,6 +367,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "always" { vm.jit.always = true; vm.jit.grow_calls = 20 }
         else if w == "log" { vm.jit.log = true }
         else if w == "map" { vm.jit.map = true }
+        else if w == "ops" { vm.jit.map = true; vm.jit.ops = true }
         else if w == "keyless" { vm.jit.keyless = true }
         else if w == "eager" { vm.jit.eager = true }
         else if w == "time" { vm.jit.timed = true }
@@ -360,10 +376,13 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w.starts_with("long:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.long = n.to_u64() * 1000 } }
         else if w == "check" { vm.jit.checked = true }
         else if w == "count" { vm.jit.counted = true }
+        else if w.starts_with("whole:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.most_whole = n.to_u64() } }
+        else if w.starts_with("wait:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.patience_mend = n.to_u32() } }
         else if w.starts_with("deep:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.most_deep = std.num.min(n.to_u64(), INLINE_DEEPEST) } }
         else if w.starts_with("ops:") { if (try std.num.parse_f64(w[4..w.len()])) is .Ok(n) { vm.jit.most_ops = n.to_u64() } }
         else if w.starts_with("all:") { if (try std.num.parse_f64(w[4..w.len()])) is .Ok(n) { vm.jit.most_all = n.to_u64() } }
         else if w.starts_with("grow:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.grow_calls = n.to_u64() } }
+        else if w.starts_with("mend:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.mends = n.to_u32() } }
         else if w.starts_with("heat:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.heat = n.to_u64() } }
         else if w.starts_with("side:") { if (try std.num.parse_f64(w[5..w.len()])) is .Ok(n) { vm.jit.patience = n.to_u32() } }
         else if (try std.num.parse_f64(w)) is .Ok(n) { vm.jit.pieces = n.to_u64() }
@@ -393,11 +412,14 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) {
 /// has one of the numbers in it (`known`), all is given up.
 pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) {
     let known = false
+    if dead.len() > 0 && vm.jit.inner.len() > 0 { vm.jit.inner = Map.new() }
     for p in dead {
         let t = p.to_u64() * JT_WORDS
         if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
         let _ = vm.jit.fun_of.remove(p)
         let _ = vm.jit.grown.remove(p)
+        let _ = vm.jit.regrown.remove(p)
+        let _ = vm.jit.mended.remove(p)
         if vm.jit.known.len() > 0 && vm.jit.known.contains(p) { known = true }
     }
     if known { vm.jit_outdate() }
@@ -723,7 +745,7 @@ priv const JC_NEW: u8 = 1
 const JC_IN: u8 = 2
 
 /// Room on the stack that the temporaries of a function may take, which is not checked for each.
-pub const JIT_SPARE: u64 = 256
+pub const JIT_SPARE: u64 = 320
 /// The number of arguments of a call whose code does not know it.
 pub const MANY_ARGS: u32 = 0xFFFFFFFF
 /// A list with more elements than this is spread by the interpreter.
@@ -739,7 +761,7 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     a.cmp8_mi(mem(RDX, 0), l.obj.to_u8())
     a.jcc(CC_NE, slow)
     a.load32(RDI, mem(RDX, 8))
-    a.imul_i(RDI, RDI, l.obj_size.to_i32())
+    a.times(RDI, RDI, l.obj_size.to_i32())
     a.add(RDI, R13)
     let other = a.label()
     a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_closure.to_u8())
@@ -1113,7 +1135,7 @@ priv fn Vm.jit_shared_alloc(mut vm: Vm, mut a: Asm) needs { Io } {
     a.add64_mi(mem(R15, l.v_allocs), 1)
     a.add_m(RBX, mem(R15, WORDS_GROUP.to_i32() * 8))
     a.mov(RAX, RBX)
-    a.imul_i(RBX, RBX, l.obj_size.to_i32())
+    a.times(RBX, RBX, l.obj_size.to_i32())
     a.add(RBX, R13)
     let at = l.o_elems.to_i32()
     a.store64_i(mem(RBX, at), l.none.to_i32())
@@ -1466,6 +1488,7 @@ pub fn Vm.jit_run(mut vm: Vm, to: u64) -> bool needs { Io } fails { Throw } {
     vm.jit_room()
     let job = vm.jit_job_now()
     let id = vm.jit_enter(to)
+    if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
     vm.jit_handle_in(id, job)?
 }
 
@@ -1488,7 +1511,7 @@ pub fn Vm.jit_handle(mut vm: Vm, id: u64) -> bool needs { Io } fails { Throw } {
     vm.jit_handle_in(id, job)?
 }
 
-/// The same, where the exit may belong to a later job than `job`, which was the one at work before machine code was entered: that is for `jit_after_jobs`.
+/// The same for an exit from job `job`. Where one belongs to a later job, as the function that a batch of jobs had called is over, it is for `jit_after_jobs`.
 priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } fails { Throw } {
     let id = first
     let at: u64 = 0
@@ -1496,9 +1519,9 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
         if at != 0 {
             vm.jit_room()
             id = vm.jit_enter(at)
+            if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
         }
-        // the function that a batch of jobs had called is over, and this is about another job
-        if id >= JIT_NOT || vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
+        if id >= JIT_NOT { vm.jit.went_on = id + 1; return true }
         if id == JIT_HOME { return false }
         let x = vm.jit_exit(id)
         let e = vm.jit.exits.ready[x]
@@ -1565,6 +1588,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             return false
         }
         if e.kind == JX_GROW { vm.jit_grow(e.owner); return false }
+        if e.kind == JX_MEND { vm.jit_mend(e); return false }
         vm.jit.exits.ready[x].count = e.count + 1
         // the first times the interpreter goes on, which also fills the caches
         if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
@@ -1645,6 +1669,7 @@ priv fn exit_text(e: JitExit) -> str {
     if e.kind == JX_STEP { return "step" }
     if e.kind == JX_PAUSE { return "pause" }
     if e.kind == JX_GROW { return "grow" }
+    if e.kind == JX_MEND { return "mend" }
     if e.kind == JX_WAY { return "way" }
     match e.why { JR_TYPE => "type", JR_COLD => "cold", JR_RANGE => "range", JR_SHAPE => "shape", JR_SLOW => "slow", JR_ROOT => "root", _ => "hole" }
 }
@@ -1688,7 +1713,7 @@ pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
         let what = match vm.objs[o.to_u64()].kind { .Closure { proto, .. } => "function ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}", .Ordinary => "object", .Env { .. } => "scope", .Native { .. } => "native function", _ => "other object" }
         vm.write_err("jit: $what $o changed, with ${vm.prop_count(o.to_u64())} properties\n")
     }
-    for i in 0..std.num.min(all.len(), 400) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
+    for i in 0..std.num.min(all.len(), 4000) { vm.write_err("  ${all[i].0} ${all[i].1}\n") }
     // exits that were made and those that were taken
     let kinds = vm.jit.exits.kinds()
     for kind in [JX_STEP, JX_SIDE, JX_WAY] {

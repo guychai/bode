@@ -239,7 +239,7 @@ priv fn PoolJob.run(mut j: PoolJob, stop: bool) -> bool needs { Native, Libc, st
         },
         .File(x) => {
             let f = x
-            over = f.run(j.input.view_of(), stop)
+            over = f.run(mut j.input, stop)
             j.got = std.mem.replace(mut f.got, .Nothing)
             // it goes on, in the pool or when the main thread says so
             if !over || j.got is .Paused { j.work = .File(move f) }
@@ -495,6 +495,8 @@ pub fn Vm.got_value(mut vm: Vm, move got: Got, target: Value, offset: u64, raw: 
 
 /// Input shorter than this is copied, which takes no longer than what it saves.
 priv const LEND_FROM: u64 = 262144
+/// The same for reading and writing files, where the copy is most of what there is to do.
+priv const LEND_FILES: u64 = 16384
 
 /// The bytes a view covers, for a job: a copy, or for much of it the bytes themselves and one more than the number of the pin.
 ///
@@ -503,18 +505,27 @@ priv const LEND_FROM: u64 = 262144
 /// collecting the buffer drops it without freeing anything (`Vm.drop_bytes`). A buffer that can grow or shrink, memory of
 /// WebAssembly, shared memory and memory of an addon are never lent. The program may write to the bytes meanwhile, as in Node; a job
 /// must therefore not rely on reading the same twice.
-priv fn Vm.lend(mut vm: Vm, v: Value, from: u64, n: u64) -> (Vec<u8>, u64) needs { Io } {
+priv fn Vm.lend(mut vm: Vm, v: Value, from: u64, n: u64, least: u64) -> (Vec<u8>, u64) needs { Io } {
+    let (bytes, pin) = vm.pin_bytes(v, from, n, least)
+    if pin != 0 { return (move bytes, pin) }
     let .Some((slot, off, len)) = vm.view_span(v) else { return (vm.bytes_arg(v), 0) }
     let start = off + std.num.min(from, len)
+    (vm.bufs.data[slot.to_u64()].slice(start, start + std.num.min(n, off + len - start)), 0)
+}
+
+/// The bytes themselves and one more than the number of the pin, or nothing and 0 if they cannot be lent or are fewer than `least`.
+priv fn Vm.pin_bytes(mut vm: Vm, v: Value, from: u64, n: u64, least: u64) -> (Vec<u8>, u64) needs { Io } {
+    let .Some((slot, off, len)) = vm.view_span(v) else { return ([], 0) }
+    let start = off + std.num.min(from, len)
     let size = std.num.min(n, off + len - start)
-    if size < LEND_FROM || !vm.can_lend(v, slot) { return (vm.bufs.data[slot.to_u64()].slice(start, start + size), 0) }
+    if size < least || !vm.can_lend(v, slot) { return ([], 0) }
     let at = Libc.address_of(mut vm.bufs.data[slot.to_u64()], 0, 0)
     let p: u64 = vm.node.pool.pins.len()
     for i in 0..vm.node.pool.pins.len() {
         if vm.node.pool.pins[i].uses > 0 && vm.node.pool.pins[i].at == at { vm.node.pool.pins[i].uses += 1; return (foreign_bytes(at + start, size), i + 1) }
         if vm.node.pool.pins[i].uses == 0 { p = i }
     }
-    if vm.bufs.foreign.contains(slot) { return (vm.bufs.data[slot.to_u64()].slice(start, start + size), 0) }
+    if vm.bufs.foreign.contains(slot) { return ([], 0) }
     let twin = foreign_bytes(at, vm.bufs.data[slot.to_u64()].len())
     let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], move twin)
     vm.bufs.foreign.insert(slot, NONE)
@@ -576,7 +587,7 @@ priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, 
     if k == 242 && i0 == 1 || k == 244 && (i0 == 9 || i0 == 1) {
         s.stream = i1.to_u64()
         if s.stream >= vm.node.crypts.len() { return .None }
-        let (input, pin) = vm.lend(vm.arg(base, argc, 2), 0, std.u64.MAX)
+        let (input, pin) = vm.lend(vm.arg(base, argc, 2), 0, std.u64.MAX, LEND_FROM)
         s.pin = pin
         let state = std.mem.replace(mut vm.node.crypts[s.stream], CryptState.Free)
         return .Some((PoolJob { work: .Feed(move state), input: move input, lent: pin != 0 }, move s))
@@ -590,7 +601,7 @@ priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, 
         s.target = vm.arg(base, argc, 5)
         s.offset = std.num.min(vm.int_arg(base, argc, 6).to_u64(), olen)
         let room = std.num.min(vm.int_arg(base, argc, 7).to_u64(), olen - s.offset)
-        let (input, pin) = vm.lend(vm.arg(base, argc, 2), vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4).to_u64())
+        let (input, pin) = vm.lend(vm.arg(base, argc, 2), vm.int_arg(base, argc, 3).to_u64(), vm.int_arg(base, argc, 4).to_u64(), LEND_FROM)
         s.pin = pin
         let z = std.mem.replace(mut vm.node.zstreams[s.stream], ZStream { mode: -1 })
         return .Some((PoolJob { work: .Zlib(move z, i1, room), input: move input, lent: pin != 0 }, move s))
@@ -610,13 +621,20 @@ priv fn Vm.job_of(mut vm: Vm, k: u32, base: u64, argc: u64) -> Option<(PoolJob, 
         if k == 7 && f.n[0] == SF_CLOSE.to_i64() && !vm.fd_closing(f.n[1]) { f.n[1] = -1 }
         let job = PoolJob { work: .File(move f) }
         // read(fd, view, offset, …), readv(fd, views, …)
-        if k == 2 { s.target = vm.arg(base, argc, 1); s.offset = std.num.max(vm.int_arg(base, argc, 2), 0).to_u64() }
+        if k == 2 {
+            s.target = vm.arg(base, argc, 1)
+            s.offset = std.num.max(vm.int_arg(base, argc, 2), 0).to_u64()
+            let (room, pin) = vm.pin_bytes(s.target, s.offset, std.num.max(vm.int_arg(base, argc, 3), 0).to_u64(), LEND_FILES)
+            s.pin = pin
+            job.input = move room
+            job.lent = pin != 0
+        }
         if k == 600 { s.target = vm.arg(base, argc, 1) }
         if k == 9 { s.raw = vm.to_boolean(vm.arg(base, argc, 1)) }
         if k == 3 || k == 596 {
             if k == 3 { vm.flush_out() }
             let whole = k == 596
-            let (input, pin) = vm.lend(vm.arg(base, argc, 1), if whole { 0 } else { vm.int_arg(base, argc, 2).to_u64() }, if whole { std.u64.MAX } else { vm.int_arg(base, argc, 3).to_u64() })
+            let (input, pin) = vm.lend(vm.arg(base, argc, 1), if whole { 0 } else { vm.int_arg(base, argc, 2).to_u64() }, if whole { std.u64.MAX } else { vm.int_arg(base, argc, 3).to_u64() }, LEND_FILES)
             s.pin = pin
             s.target = vm.arg(base, argc, 1)
             job.input = move input

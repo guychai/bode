@@ -11,7 +11,9 @@
 // Machine code is tried several ways: when functions got warm, for every function at once, and in addition leaving it after a few instructions
 // all the time, with loops that look at a time limit (BODE_JIT=always,count). A last time there is so little memory for code that it is
 // dropped all the time. The bits of a NaN are the processor's affair, so one half of the
-// modules makes all NaNs the same; the other half is only compared among bode's own.
+// modules makes all NaNs the same; the other half is only compared among bode's own, bit by bit but for one thing: the sign of a NaN that arithmetic
+// gives. The specification leaves it open there (it may be that of either operand, and the interpreter may add them the other way round), so it is taken
+// away right after such an instruction. Where the specification fixes it, as for neg, abs, copysign, reinterpret, pmin, pmax, loads and lanes, it stays and is compared.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -57,6 +59,8 @@ const SIMD1 = [77, 94, 95, 96, 97, 98, ...span(103, 106), 116, 117, 122, ...span
 const SIMD2 = [14, ...span(35, 76), ...span(78, 81), 101, 102, ...span(110, 115), ...span(118, 121), 123, 130, 133, 134, ...span(142, 147), ...span(149, 153), ...span(155, 159), 174, 177, ...span(181, 186), ...span(188, 191), 206, 209, ...span(213, 223), ...span(228, 235), ...span(240, 247)];
 const SHIFTS = [...span(107, 109), ...span(139, 141), ...span(171, 173), ...span(203, 205)], TESTS = [83, 99, 100, 131, 132, 163, 164, 195, 196];
 const SINGLES = new Set([94, ...span(103, 106), 224, 225, 227, ...span(228, 235), 250, 251]), DOUBLES = new Set([95, 116, 117, 122, 148, 236, 237, 239, ...span(240, 247), 254, 255]);
+// abs, neg, pmin and pmax, whose results have fixed bits
+const FIXED = new Set([224, 225, 234, 235, 236, 237, 246, 247]);
 
 const PAGE = 65536;
 
@@ -87,16 +91,18 @@ function make(seed) {
     const ofType = (t) => { const a = []; for (let i = 0; i < mine; i++) if (locals[i] === t) a.push(i); return a; };
     let budget = 60 + r.below(200);
 
-    /** All NaNs become the usual one. */
-    const settle = (t) => {
-      if (!same) return [];
+    /** All NaNs become the usual one, or, where only bode's own are compared, one without a sign after `arithmetic`. */
+    const settle = (t, arithmetic = false) => {
+      if (!same && !arithmetic) return [];
       const x = temp(t), get = [0x20, ...uns(x)], tee = [0x22, ...uns(x)];
+      if (!same) return [...tee, ...get, t === F32 ? 0x8b : 0x99, ...get, ...get, t === F32 ? 0x5b : 0x61, 0x1b];
       if (t === F32) return [...tee, 0x43, ...bits(0x7fc00000, 4), ...get, ...get, 0x5b, 0x1b].flat();
       return [...tee, 0x44, ...bits(0x7ff8000000000000n, 8), ...get, ...get, 0x61, 0x1b].flat();
     };
     const settleLanes = (op) => {
-      if (!same || !SINGLES.has(op) && !DOUBLES.has(op)) return [];
+      if (!SINGLES.has(op) && !DOUBLES.has(op) || !same && FIXED.has(op)) return [];
       const x = temp(V128), get = [0x20, ...uns(x)], one = SINGLES.has(op);
+      if (!same) return [0x22, ...uns(x), ...get, 0xfd, ...uns(one ? 224 : 236), ...get, ...get, 0xfd, one ? 65 : 71, 0xfd, 82];
       return [0x22, ...uns(x), 0xfd, 12, ...bits(one ? 0x7fc000007fc000007fc000007fc00000n : 0x7ff80000000000007ff8000000000000n, 16), ...get, ...get, 0xfd, one ? 65 : 71, 0xfd, 82];
     };
     // (the operands of bitselect are taken where the mask has ones, then zeros)
@@ -259,11 +265,11 @@ function make(seed) {
         case F32: case F64: {
           const s = t === F32;
           switch (r.below(vectors ? 9 : 8)) {
-            case 0: case 1: case 2: return [...v(t), ...(r.chance(0.2) ? constant(t) : v(t)), (s ? 0x92 : 0xa0) + r.below(7), ...settle(t)];
-            case 3: return [...v(t), (s ? 0x8b : 0x99) + r.below(7), ...settle(t)];
+            case 0: case 1: case 2: { const a = v(t), b = r.chance(0.2) ? constant(t) : v(t), k = r.below(7); return [...a, ...b, (s ? 0x92 : 0xa0) + k, ...settle(t, k < 6)]; }
+            case 3: { const a = v(t), k = r.below(7); return [...a, (s ? 0x8b : 0x99) + k, ...settle(t, k > 1)]; }
             case 4: return [...v(I32), (s ? 0xb2 : 0xb7) + r.below(2)];
             case 5: return [...v(I64), (s ? 0xb4 : 0xb9) + r.below(2)];
-            case 6: return [...v(s ? F64 : F32), s ? 0xb6 : 0xbb, ...settle(t)];
+            case 6: return [...v(s ? F64 : F32), s ? 0xb6 : 0xbb, ...settle(t, true)];
             case 7: return [...v(s ? I32 : I64), s ? 0xbe : 0xbf, ...settle(t)];
             default: return [...v(V128), 0xfd, s ? 31 : 33, r.below(s ? 4 : 2), ...settle(t)];
           }
