@@ -1552,6 +1552,8 @@ none of them can tell. `RunFields` calls it, so constructor and fields become on
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
+A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
+length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
 
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
 

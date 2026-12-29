@@ -139,7 +139,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(2) : r.int(d > 2 ? 15 : 145);
+    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(4) : r.int(d > 2 ? 15 : 147);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -400,6 +400,13 @@ class Maker {
           () => `z = String(${m()}.text)`, () => `z = ${m()}.list[${m()}.size & 3]`, () => `${m()}.list[${m()}.size & 7] = j`, () => `z = ${m()}.text[${m()}.size]`])();
         return `${pad}if (works++ < 300) { let k = 1, p = 2.5, t = "t", g = w0; for (let j = 0; j < ${r.of([30, 80])}; j++) { const at = j < ${r.of([10, 25, 60])} ? j % ${few} : j % 9, w = WORKS[at]; try { ${e()}; log(z); ${e()}; log(z); } catch (e) { log(e.name ?? e); } ${some.map((v) => ({ k: 'k = (k + 3) & 15;', p: 'p += 0.5;', t: 't = w.text;', g: 'g = w;' })[v]).join(' ')} if (j % 9 === 8) log(${some.map((v) => (v === 'g' ? 'g.k' : v)).join(' + "," + ')}); } }\n`;
       }
+      case 143: case 144: { // lists that grow by copies in a loop, from beginnings and to lengths that change
+        const list = (n) => `[${Array.from({ length: n }, () => r.of(['m', 'i', 'x', 's', '1.5', 'null', 'own[0]'])).join(', ')}]`, i = this.names++;
+        const from = () => r.of([() => list(r.int(5)).replaceAll('i', 'm'), () => list(r.int(4)).replaceAll('i', 'm'), () => 'own', () => '[...own]']);
+        const more = () => r.of([() => '[...l, i]', () => '[...l, own[i]]', () => '[...l, arguments[i]]', () => '[i, ...l]', () => `[...l, ${list(1 + r.int(3)).slice(1, -1)}]`, () => '[...l, ...own]', () => '[...l]'])();
+        const start = r.chance(0.5) ? from()() : `m ${r.of(['> 3', '& 1', '% 3 === 0'])} ? ${from()()} : ${from()()}`, step = r.chance(0.7) ? `l = ${more()};` : `if (i ${r.of(['& 1', '> 2', '=== n - 1'])}) l = ${more()}; else l = ${more()};`;
+        return `${pad}{ const grow${i} = function (n, m, ...own) { let l = ${start}; for (let i = ${r.int(4)}; i < n; i++) { ${step} if (l.length > 40) break; } return l; }, all = []; for (let j = 0; j < ${r.of([30, 90])}; j++) { const l = grow${i}(j < ${r.of([10, 40])} ? ${r.int(6)} : j % ${2 + r.int(6)}, j ${r.of(['', '& 3', '>> 4'])}, ${r.of(['x', 'x, j', 'j, s, null', '1, 2, 3, j', '...LISTS[1]'])}); all.push(l.map((v) => typeof v === "object" ? 0 : String(v)).join()); } log(all.join(" ")); }\n`;
+      }
       case 133: case 134: { // constants of scopes that nothing is around
         const o = () => r.of(['OWNS[j % 5]', 'OWNS[j % 5]', 'OWNS[1]', 'OWNS[j & 1]', 'OWN(j)']), m = () => r.of(['get', 'text', 'call', 'late', 'turn', 'loop', 'inner', 'count', 'make', 'name', 'tick']);
         const e = () => r.chance(0.2) ? `log(adders[${r.of(['j % 9', '1', 'j & 3'])}](${r.of(['j', 'x', 's'])}))` : `log(${o()}.${m()}(${r.of(['j', 'j', 'x', '7'])}))`;
@@ -431,7 +438,7 @@ class Maker {
         const some = () => (r.chance(0.6) ? join() : read());
         return `${pad}{ const t = [${[0, 1, 2, 3, 4, 5].map(() => r.of(['""', '"ab"', 'piece(500, 1)', 'piece(511, 2)', 'piece(512, 3)', 'piece(1024, 4)', 'piece(1025, 5)', 'piece(4096, 6)', 'piece(4097, 7)', 'piece(300, 0) + piece(300, 1)', '"a".repeat(700)'])).join(', ')}], held = {}, bag = {}, m = new Map(); for (let j = 0; j < ${r.of([8, 8, 12, 20, 60])}; j++) { try { ${some()}; ${some()}; ${some()}; ${some()}; } catch (e) { log(e); } for (let n = 0; n < 6; n++) if (t[n].length > 5000) t[n] = t[n].slice(n, 600); if (held.v?.length > 5000) held.v = ""; } log(t); log(held); log(Object.keys(bag)); }\n`;
       }
-      case 143: case 144: { // lists made of others, of all lengths; what is done to the new one must not show in the old ones
+      case 145: case 146: { // lists made of others, of all lengths; what is done to the new one must not show in the old ones
         const n = () => r.of([0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 20, 60, 126, 127, 128, 129, 300]), at = () => r.of(['0', '1', '-1', '-3', 'j', '-j', '3', '2.5', 'undefined', 'x', '1e9', 'A.length - 1']);
         const l = () => r.of(['A', 'A', 'A', 'B', 'B', 't', 't', 'arr', '[]', '[1]', '[x, , 2]', '[y, "b", null]']);
         const any = () => r.of([l, l, l, () => 'st', () => 'mp', () => 'S', () => 'S', () => 'P', () => 'S.values()', () => 'S.entries()', () => 'P.keys()', () => 'P.values()', () => 'P', () => 'A.entries()', () => 'A.keys()', () => 's', () => 'ta', () => 'gen(3)', () => 'new L([1, j, 3])'])();
