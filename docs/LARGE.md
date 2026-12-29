@@ -150,9 +150,10 @@ CPU time in seconds, the least of 4 runs taken in turns, *before* being `main` w
 
 | Programs with many strings | before | now | Node |
 |---|---|---|---|
-| a million live, `slice`, `split`, `exec` beside them: ns | 109, 417, 376 | 55, 193, 195 | 14, 53, 125 |
-| the same: memory | 416 MB | 205 MB | 171 MB |
-| a table of 120,000 rows from CSV, changed and written | 208 MB | 158 MB | 159 MB |
+| beside a million live: `slice`, `split`, `exec`, ns | 136, 596, 479 | 81, 296, 309 | 14, 47, 86 |
+| the same: memory | 416 MB | 207 MB | 172 MB |
+| the same: a collection, and the longest stop between two, ms | 4.0, 4.9 | 3.5, 0.2 | |
+| a table of 120,000 rows from CSV, changed and written | 214 MB | 166 MB | 162 MB |
 | answers kept by the paths of parsed JSON | 170 MB | 108 MB | 115 MB |
 
 ## What is left
