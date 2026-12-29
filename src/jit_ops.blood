@@ -220,6 +220,7 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetEnv { hops, slot } => vm.jit_get_env(mut c, hops, slot, false),
         .GetEnvChecked { hops, slot, .. } => vm.jit_get_env(mut c, hops, slot, true),
         .GetEnvConst { hops, slot, .. } => vm.jit_get_const(mut c, hops, slot),
+        .GetImport { cell, .. } => vm.jit_get_import(mut c, cell),
         .SetEnv { hops, slot } => { c.set_env(hops, slot, false); next },
         .SetEnvChecked { hops, slot, .. } => { c.set_env(hops, slot, true); next },
         .PutEnv { hops, slot } => { c.set_env(hops, slot, false); c.pop(); next },
@@ -1089,6 +1090,49 @@ priv fn Vm.jit_get_const(mut vm: Vm, mut c: Jc, hops: u32, slot: u32) -> u32 {
     vm.jit_get_env(mut c, hops, slot, true)
 }
 
+/// What a module imports is a variable of another module, in a scope that lives as long as this code.
+priv fn Vm.jit_get_import(mut vm: Vm, mut c: Jc, cell: u32) -> u32 {
+    let from = vm.mods.cells[cell.to_u64()]
+    if from.env == NONE { return c.step() }
+    vm.jit_get_exported(mut c, from)
+}
+
+/// Property `a` of the namespace object `o` of a module, on top: its names and where their values are stay as they are.
+priv fn Vm.jit_get_member(mut vm: Vm, mut c: Jc, o: u32, a: u32, keep: bool) -> u32 {
+    let i = c.top()
+    let at = vm.find_prop(o, .Atom(a))
+    let Kind.ModuleNs { cells } = vm.objs[o.to_u64()].kind else { return c.step() }
+    // (one whose module does not run before somebody asks for a name)
+    if cells.len() > 0 && cells[cells.len() - 1].slot == NS_DEFERRED { return c.step() }
+    let from = if at == NONE { ImportCell { env: NONE, slot: 0 } } else { cells[at.to_u64()] }
+    if !c.need(i, TY_OBJ) { return c.step() }
+    vm.jit_need_same(mut c, i, o)
+    if !keep { c.pop() }
+    if at == NONE { c.push_k(.Undef); return c.pc + 1 }
+    vm.jit_get_exported(mut c, from)
+}
+
+/// The scope of a module is made with all its variables, before anything can refer to them, so there is a slot for each.
+priv fn Vm.jit_get_exported(mut vm: Vm, mut c: Jc, from: ImportCell) -> u32 {
+    let v = vm.env_get(from.env, from.slot)
+    let unset = v is .Empty
+    if unset && c.noted(JR_HOLE) >= 2 { return c.step() }
+    // the number says which scope it is as long as that is alive
+    vm.watch(from.env)
+    c.need_epoch()
+    if from.fixed && !(v is .Empty | .Undef | .Sym(_) | .BigInt(_)) { c.push_k(v); return c.pc + 1 }
+    let d = c.take()
+    let place = vm.jit_value_of(mut c, from.env, from.slot, d)
+    // a variable that got a value has one from then on
+    if unset {
+        let out = c.side(JR_HOLE)
+        c.cell_is(place, TY_EMPTY)
+        c.a.jcc(CC_E, out)
+    }
+    c.push_cell(TY_SOME, place.base, place.disp, v)
+    c.pc + 1
+}
+
 /// What variable `slot` of the scope `hops` levels up holds in the closure that this code is for, if that is a certain one; otherwise Empty.
 priv fn Vm.jit_closed_over(vm: Vm, c: Jc, hops: u32, slot: u32) -> Value {
     let made = c.at.scopes.len().to_u32()
@@ -1396,6 +1440,7 @@ priv fn Vm.jit_get_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs 
         place = idx
     } else if t == TY_OBJ {
         let o = c.object(i)
+        if o != NONE && vm.objs[o.to_u64()].kind is .ModuleNs { .. } { return vm.jit_get_member(mut c, o, a, keep) }
         let shape = if o == NONE { NO_SHAPE } else { vm.shape_of(o) }
         let changed = c.fact(CA_SHAPE, c.identity(i)) is .Some(f) && f.v != shape
         if o == NONE || changed {
