@@ -1607,6 +1607,23 @@ what is there, says which one is wrong and where, and ends the process. It also 
 suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
 what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
 
+| What is believed | What has to be so |
+|---|---|
+| A slot has a place | There is a value of a possible kind, and the object, string or symbol that it names exists |
+| Its type, `bits` | The value is of that type; an integer has no fraction, is not -0 and is at most 2^`bits` |
+| It is not `dirty` | Its home has the same value |
+| `from`, `AT_SLOT` | It is the same value as in the local, constant object or property of that name, and as in all others of that name |
+| A local is dead | Nobody reads it: its home is spoiled |
+| `seen` | What is on top is what that property holds |
+| ADDR, ELEMS, BYTES, UNITS, ENV | The registers have the address and the length; ELEMS is an array, BYTES a typed array of that kind and with a fixed length |
+| SHAPE, SAME, FUN, ARRAY, PLAIN, COLL | The object has this shape, is this object, a closure of this function and realm, an array, an ordinary object, a map or set or iterator of this kind |
+| WHOLE, LIST | The array is as long as it has elements; for LIST just so many, none missing, with the room that is promised |
+| OPEN | The object is extensible, no prototype that something depends on, and has the room |
+| NUM, HAS | The property is that integer, also in the register; it is that object |
+| ROOT, GLOBAL, EPOCH, ROOM | The outermost scope is this one; the global name is that property (and can be written); nothing changed `vm.epoch`; there is room for frames |
+
+`WAS` says what was, so there is nothing to compare. What is *not* looked at: the values that a piece holds in registers of its own in the middle of an instruction, and shared code (`vm.jit.list`, barriers).
+
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
 
 **Generators and async functions** keep in `Frame.ret` where machine code goes on, and `run` enters there. The address does not
