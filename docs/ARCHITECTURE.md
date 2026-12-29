@@ -1666,7 +1666,7 @@ What an ES module imports is a variable of another module, found when the module
 variable at its place, or has the value as a constant where nothing gives the name another one (`ImportCell.fixed`: `const`, and what `Compiler.is_unassigned` says of functions,
 classes and `let`). A member of a namespace object that is known is the same variable (`jit_get_member`). `tools/modulefuzz.mjs` looks after both.
 
-**A known difference: circles that failed after an `await`.** `a.mjs` is `import './b.mjs'; await 0; throw new Error('of a')`, and `b.mjs` is `import './a.mjs'`. After
+**A difference on purpose: circles that failed after an `await`.** `a.mjs` is `import './b.mjs'; await 0; throw new Error('of a')`, and `b.mjs` is `import './a.mjs'`. After
 `import('./a.mjs')` was rejected, `import('./b.mjs')` is rejected with the same error in bode and fulfilled in Node 26, whose V8 only looks at `b`, which had come to its end. The standard
 has `Evaluate` go on with `module.[[CycleRoot]]`, that is `a`, and give its error; test262 asks for that in
 `language/expressions/dynamic-import/import-fulfilled-member-of-errored-cycle.js`, which Node does not pass. Without the `await` both reject. `tools/modulefuzz.mjs` makes no modules that fail
