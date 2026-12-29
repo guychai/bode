@@ -38,7 +38,9 @@ const PR_LIVE: u64 = 208
 const PR_PLACES: u64 = 216
 /// The block of native addons (napi_process.blood), 0 until an engine needs it.
 priv const PR_NATIVE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
-priv const PR_SIZE: u64 = PR_NATIVE + 8
+/// Where the library's image is in the executable, if the main program began with it, or 0.
+priv const PR_IMAGE: u64 = PR_NATIVE + 8
+priv const PR_SIZE: u64 = PR_IMAGE + 8
 
 // A thread: the condition it waits at, its next engine, the block above, the size of its stack.
 priv const TH_COND: u64 = 0
@@ -256,28 +258,33 @@ priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
 }
 
 /// Runs the engine to its end, made from template `from` if that is not 0. The template that it still holds, or 0.
-@inline(never)
 priv fn run_thread(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 needs { Io } {
-    let vm = if from != 0 { engine_from(p, from) } else { Vm.new() }
-    vm.node.thread = true
-    vm.node.own.process = p
-    vm.node.own.job = job
-    vm.node.own.top = top
-    for a in zero_ended(peek64(job + EN_ARGS), peek64(job + EN_ARGS_LEN)) { vm.node.own.args.push(a.to_str() ?? "") }
-    for e in zero_ended(peek64(job + EN_ENV), peek64(job + EN_ENV_LEN)) {
-        let n: u64 = 0
-        while n < e.len() && e[n] != 61 { n += 1 }
-        if n < e.len() { vm.node.own.env.push((e.slice(0, n), e.slice(n + 1, e.len()))) }
+    if from == 0 && peek64(p + PR_IMAGE) != 0 {
+        if run_image(p, job, top, size) is .Some(held) { return held }
     }
+    run_thread_slowly(p, job, top, size, from)
+}
+
+/// The same with the library's image. None if the thread has to start without it, as its options are others.
+@inline(never)
+priv fn run_image(p: u64, job: u64, top: u64, size: u64) -> Option<u64> needs { Io } {
+    let .Some(vm) = engine_from_image_again(peek64(p + PR_IMAGE)) else { return .None }
+    vm.begin_thread(p, job, top, size)
+    let code = vm.run_restored()
+    if vm.node.slow {
+        // its socket is for the next one
+        let _ = vm.fd_closing(peek64(job + EN_CONTROL).to_i64())
+        vm.release()
+        return .None
+    }
+    .Some(vm.end_thread(code))
+}
+
+@inline(never)
+priv fn run_thread_slowly(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 needs { Io } {
+    let vm = if from != 0 { engine_from(p, from) } else { Vm.new() }
     vm.node.own.template = from
-    vm.thread_options()
-    vm.fd_opened(peek64(job + EN_CONTROL).to_i64())
-    vm.jit_options()
-    vm.tidy_options()
-    vm.rng = random_seed(job >> 4)
-    // all of the stack is there
-    vm.stack_size = size - STACK_EDGE
-    vm.limit_stack(V8_STACK_KB)
+    vm.begin_thread(p, job, top, size)
     let code: u8 = 0
     if from != 0 {
         let learns = vm.env_var("BODE_TEMPLATE") is .Some("learn")
@@ -289,7 +296,34 @@ priv fn run_thread(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 need
         let _ = try vm.install_js_builtins()
         code = vm.run_node()
     }
-    if !vm.node.own.over { poke64(job + EN_CODE, code.to_u64()) }
+    vm.end_thread(code)
+}
+
+/// What the engine of a thread is told before it runs.
+priv fn Vm.begin_thread(mut vm: Vm, p: u64, job: u64, top: u64, size: u64) needs { Io } {
+    vm.node.thread = true
+    vm.node.own.process = p
+    vm.node.own.job = job
+    vm.node.own.top = top
+    for a in zero_ended(peek64(job + EN_ARGS), peek64(job + EN_ARGS_LEN)) { vm.node.own.args.push(a.to_str() ?? "") }
+    for e in zero_ended(peek64(job + EN_ENV), peek64(job + EN_ENV_LEN)) {
+        let n: u64 = 0
+        while n < e.len() && e[n] != 61 { n += 1 }
+        if n < e.len() { vm.node.own.env.push((e.slice(0, n), e.slice(n + 1, e.len()))) }
+    }
+    vm.thread_options()
+    vm.fd_opened(peek64(job + EN_CONTROL).to_i64())
+    vm.jit_options()
+    vm.tidy_options()
+    vm.rng = random_seed(job >> 4)
+    // all of the stack is there
+    vm.stack_size = size - STACK_EDGE
+    vm.limit_stack(V8_STACK_KB)
+}
+
+/// After its program. The template that it still holds, or 0.
+priv fn Vm.end_thread(mut vm: Vm, code: u8) -> u64 needs { Io } {
+    if !vm.node.own.over { poke64(vm.node.own.job + EN_CODE, code.to_u64()) }
     vm.last_calls()
     vm.release()
     vm.node.own.template
@@ -382,6 +416,7 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         let list = Native.calloc(len, 1)
         if list != 0 { poke64(p + PR_FDS, list); poke64(p + PR_FDS_LEN, len) }
         poke64(p + PR_NATIVE, vm.node.napi.process)
+        poke64(p + PR_IMAGE, vm.node.image)
         vm.node.own.process = p
         // M_ARENA_MAX: each heap of the C library keeps some memory for good, and engines take little from it
         let option = Native.dlsym(0, c"mallopt")
