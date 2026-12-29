@@ -36,7 +36,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
-| `key_lists.blood` | `Object.keys`, `values`, `entries` and `for…in` for ordinary objects, by shape |
+| `key_lists.blood` | `Object.keys`, `values`, `entries`, `assign` and `for…in` for ordinary objects, by shape |
+| `lists.blood` | Memory for the lists of new arrays, and copying from one to another |
 | `raw_iter.blood` | Going through arrays, typed arrays, sets, maps and strings without an iterator object |
 | `b_sort.blood` | The sorts of arrays and typed arrays; they call the comparator in the same order as V8 |
 | `pages.blood` | Short stops between collections, room for the tables, large pages for programs with a large heap |
@@ -84,8 +85,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
   lie like the values of properties, but it has no shape.
-- Arrays that machine code makes with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
-  `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`.
+- New arrays with up to three elements have them in `vals`: `elems` points there, with a capacity of 0. Before such a list grows, call
+  `vm.elems_out`; before `vm.objs` may move, `vm.room_for_objs`. Blood takes such a list for a constant: `store_elem` gives it memory of its own first, so
+  those who fill a new array use `fill`.
+- A native that knows how many elements its result has makes it with `vm.array_of(n)` and writes them with `fill`, `fill_all` or `copy_elems` (`lists.blood`): the memory
+  is what a dead list left. `vm.new_array` does that for a list of values. Never collect them in a `Vec` first.
 - Intrinsics live in `vm.intr[I_*]`. Use `vm.proto_of(I_X)` to get one as a `Value`.
 
 ### Strings
@@ -661,7 +665,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     If none was made, the next worker with the same options makes it. There are places for four kinds of options (`fresh.keyOf` in `lib/internal/worker/fresh.js`);
     a template goes when another takes its place or when no worker has run for ten seconds. Whatever the library does before the program begins must not depend
     on anything outside that key.
-  - *What a copy must not share.* `begin()` in `fresh.js` renews what is of one thread: random bytes, the environment, times. A module with such state must be added there.
+  - *What a copy must not share.* `copied` in `internal/moment` renews what is of one thread: random bytes, the environment, times. A module with such state adds itself there.
     What the maker loads is loaded before it knows who it is: a module that copies the state of the thread when it loads takes it from `settledState()` of `internal/worker.js`,
     which throws there. Without that a thread would take itself for the program and start threads without end. `tests/smoke/worker_state.js` checks what a thread knows of itself.
   - *The file.* Templates lie in one file without a name. Its descriptor belongs to a thread that shares no descriptors with the others (`keep_file`), since programs
@@ -1341,17 +1345,51 @@ before and after.
   read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
-  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget,
-  renew }` under `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in
-  `lib/internal/options.js`). `forget` runs before writing, so that neither the arguments nor the values of the
+  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing
+  says in `internal/moment` how it is given up and found out again. That is the one place for it: snapshots use it, and so do threads
+  that begin as a copy (`copied`). `forget` runs before writing, so that neither the arguments nor the values of the
   environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
-- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a
+- **Order of a start**: the runtime starts with the library's image (below) and reads its options, because only they say whether there is a
   snapshot. Then the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary
   start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
   the configuration says `withoutCodeCache`.
+
+## The library's image
+
+Programs do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format,
+`lib/internal/image.js` the list of modules in it and what the first function does.
+
+- **It is a template** ("Workers as threads") whose block lies in a file, at an address that is the same in every process (`IMAGE_BASE`), since its
+  lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
+  only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
+- **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
+  lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
+  one works the same and starts slower.
+- **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
+  `leaveImage` and start the slow way.
+- **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+- **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
+  compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
+  `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.
+- **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
+  surroundings, by binaries in two places, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
+  and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
+- **The fixed address and address randomisation.** The block is at the same address in every process, so whoever can make a program read a chosen
+  address can read it, without first finding out where something is. What they get is in every copy of the binary anyway: tables of the library's
+  code and texts. It is mapped read-only and without the right to execute, holds no address (of code, of the stack or of other memory: two images made in processes with
+  different addresses are the same, which the test compares), and nothing that belongs to a program is ever written to it. The tables an engine writes to are
+  private mappings elsewhere, at random addresses like the code, the stacks and other memory.
+- **What modules ask for while they load** is noted when the image is made. An option among it becomes a part of the image: a program that gives it another
+  value starts the slow way. A variable of the environment among it ends the build with an error. The exceptions are in `renewed` in `image.js`: what is
+  asked for again in each process, by a step in `internal/moment` or before the program begins. Files, times and the path of the executable are not noted; the images from two
+  surroundings show those, and the comparison of programs with and without the image does.
+- **A module that decides something by an option while it loads** has decided it for every heap that goes on elsewhere, a user's snapshot included. So a check of
+  security is made at each call (`guardedCall` in `lib/fs.js`), and defaults such as those of TLS are read again in `renew`. `tests/smoke/late_permission.js` and
+  `late_options.js` start applications from snapshots with options that their snapshots were made without.
 
 ## ShadowRealm
 
@@ -1386,6 +1424,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
+| `jit_lists` | Arrays made of parts of others: spread, `slice`, `concat`, `Array.from`, the rest in a pattern |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
@@ -1575,6 +1614,10 @@ goes up, which tells everybody with an address in hand.
 **New objects and strings** get blocks that machine code took from dead ones (`vm.jit.blocks`, a list by size), and ask `malloc` when a list is empty. What a list has too much of goes back at the stops.
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
 What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
+
+**Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
+prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
+translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. With more than one realm, or without a layout, all of it is done in Blood, and so it must stay complete there:

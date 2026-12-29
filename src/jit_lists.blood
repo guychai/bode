@@ -1,0 +1,492 @@
+/// The JIT: arrays made of parts of others.
+///
+/// Spread, `slice`, `concat`, `Array.from` and the rest in a pattern take a run of elements to a new array, or append it to one that is just being made. Both are
+/// shared code, with memory from the lists of blocks (jit_mark.blood). A hole on the way ends it, as what it shows depends on prototypes: then the interpreter
+/// does the instruction, and what was made so far is nobody's.
+namespace bode
+
+/// Notes for each number of elements which block they get: its class in bytes of `vm.jit.blocks` in the upper half, and what it takes in the lower one.
+priv fn Vm.jit_make_rooms(mut vm: Vm) {
+    if vm.jit.rooms.len() > 0 { return }
+    for n in 0..BLOCK_CAPS + 1 {
+        let bytes = room_for(n * 8)
+        vm.jit.rooms.push(if n <= NEAR { 0 } else { ((block_class(bytes) * BLOCK_WORDS * 8) << 32) | (bytes + GUARD_BYTES) })
+    }
+}
+
+/// Copies rcx cells, at least one, from rdx to rdi, and goes to `hole` at the first hole. Changes rcx, rdx, rdi and rsi.
+priv fn copy_run(mut a: Asm, l: JitLayout, hole: u32) {
+    let next = a.label()
+    a.lea(RDX, mem_x(RDX, RCX, 3, 0))
+    a.lea(RDI, mem_x(RDI, RCX, 3, 0))
+    a.neg(RCX)
+    a.bind(next)
+    a.load64(RSI, mem_x(RDX, RCX, 3, 0))
+    a.cmp32_mi(mem_x(RDX, RCX, 3, 4), (CELL_TAGS + l.empty).cast_signed())
+    a.jcc(CC_E, hole)
+    a.store64(mem_x(RDI, RCX, 3, 0), RSI)
+    a.add_i(RCX, 1)
+    a.jcc(CC_NE, next)
+}
+
+/// Counts rsi elements for the pace of collections, about as `big_list_cost` does. Changes rsi.
+priv fn count_big(mut a: Asm, l: JitLayout) {
+    let few = a.label()
+    a.cmp_i(RSI, BIG_LIST.to_i32())
+    a.jcc(CC_B, few)
+    a.imul_i(RSI, RSI, 13)
+    a.shr_i(RSI, 8)
+    a.add_to(mem(R15, l.v_allocs), RSI)
+    a.bind(few)
+}
+
+/// Shared code:
+/// - list: a new array of the rcx elements at rdx, with room for rax more. eax is its number and rdx its address, and its prototype is still to be set; eax is -1 if
+///   that cannot be done. Changes rcx too.
+/// - extend: appends the rcx elements at rdx to the array at address rax, whose list has all its elements. eax is 1, or 0 if nothing was done.
+///   Changes rcx and rdx too.
+/// - room: more room for the list at address rbx: for rdi elements, at most BLOCK_CAPS. eax is 1, or 0 if nothing was done. Changes only rax.
+pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
+    let l = vm.jit.layout
+    vm.jit.list = 0
+    vm.jit.extend = 0
+    vm.jit.more_room = 0
+    if l.packed == 0 || vm.jit.alloc == 0 || vm.jit.fetch == 0 { return }
+    vm.jit_make_rooms()
+    let rooms = Native.words_at(mut vm.jit.rooms, 0, 0).cast_signed()
+    let blocks = Native.words_at(mut vm.jit.blocks, 0, 0).cast_signed()
+    let classes = Native.words_at(mut vm.jit.classes, 0, 0).cast_signed()
+    let elems = l.o_elems.to_i32()
+
+    vm.jit.more_room = a.here()
+    let saved = [RCX, RDX, RSI, RDI, RBP]
+    for r in saved { a.push(r) }
+    let no = a.label()
+    let out = a.label()
+    // the list that the memory it has goes to, in rdx
+    let none = a.label()
+    let known = a.label()
+    a.load64(RCX, mem(RBX, elems + 16))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, none)
+    a.cmp_i(RCX, BLOCK_CAPS.to_i32())
+    a.jcc(CC_A, no)
+    a.imm(RDX, classes)
+    a.load8(RDX, mem_x(RDX, RCX, 0, 0))
+    a.cmp32_i(RDX, BLOCK_ODD.to_i32())
+    a.jcc(CC_E, no)
+    a.jmp(known)
+    a.bind(none)
+    a.imm(RDX, 0)
+    a.load64(RCX, mem(RBX, elems + 8))
+    a.bind(known)
+    a.push(RCX)
+    a.push(RDX)
+    // new memory, in rax
+    let malloc = a.label()
+    let got = a.label()
+    a.imm(RSI, (NEAR + 1).to_i64())
+    a.cmp(RDI, RSI)
+    a.cmov(CC_B, RDI, RSI)
+    a.imm(RAX, rooms)
+    a.load64(RDX, mem_x(RAX, RDI, 3, 0))
+    a.mov(RSI, RDX)
+    a.shr_i(RSI, 32)
+    a.mov32(RDX, RDX)
+    a.lea(RBP, mem(RDX, -(GUARD_BYTES.to_i32())))
+    a.shr_i(RBP, 3)
+    a.imm(RAX, blocks)
+    a.add(RSI, RAX)
+    a.add64_mi(mem(RSI, BLOCK_TAKEN * 8), 1)
+    a.load64(RAX, mem(RSI, 0))
+    a.test(RAX, RAX)
+    a.jcc(CC_E, malloc)
+    a.load64(RDX, mem(RAX, 0))
+    a.store64(mem(RSI, 0), RDX)
+    a.add64_mi(mem(RSI, BLOCK_COUNT * 8), -1)
+    a.bind(got)
+    a.pop(RDX)
+    a.pop(RCX)
+    // rax: new memory, rbp: how many it has room for, rcx: how many to copy, rdx: the class of the old memory
+    let copied = a.label()
+    let next = a.label()
+    a.load64(RSI, mem(RBX, elems))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, copied)
+    a.bind(next)
+    a.load64(RDI, mem_x(RSI, RCX, 3, -8))
+    a.store64(mem_x(RAX, RCX, 3, -8), RDI)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_NE, next)
+    a.bind(copied)
+    a.store64(mem(RBX, elems), RAX)
+    a.store64(mem(RBX, elems + 16), RBP)
+    let done = a.label()
+    a.shl_i(RDX, 5)
+    a.jcc(CC_E, done)
+    a.imm(RAX, blocks)
+    a.add(RDX, RAX)
+    a.load64(RAX, mem(RDX, 0))
+    a.store64(mem(RSI, 0), RAX)
+    a.store64(mem(RDX, 0), RSI)
+    a.add64_mi(mem(RDX, BLOCK_COUNT * 8), 1)
+    a.bind(done)
+    a.lea(RSI, mem(RBP, 0))
+    count_big(mut a, l)
+    a.imm(RAX, 1)
+    a.jmp(out)
+    a.bind(malloc)
+    a.call_to(vm.jit.fetch)
+    a.test(RAX, RAX)
+    a.jcc(CC_NE, got)
+    a.pop(RDX)
+    a.pop(RCX)
+    a.bind(no)
+    a.imm(RAX, 0)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+
+    vm.jit.extend = a.here()
+    let others = [RBX, RBP, RSI, RDI]
+    for r in others { a.push(r) }
+    let fail = a.label()
+    let fits = a.label()
+    let end = a.label()
+    let grown = a.label()
+    a.mov(RBX, RAX)
+    a.load64(RBP, mem(RBX, elems + 8))
+    a.cmp32_m(RBP, mem(RBX, l.array_len.to_i32()))
+    a.jcc(CC_NE, fail)
+    a.lea(RDI, mem_x(RBP, RCX, 0, 0))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, grown)
+    a.cmp_m(RDI, mem(RBX, elems + 16))
+    a.jcc(CC_BE, fits)
+    let far = a.label()
+    a.cmp_i(RDI, NEAR.to_i32())
+    a.jcc(CC_A, far)
+    a.lea(RAX, mem(RBX, l.o_vals.to_i32()))
+    a.cmp_m(RAX, mem(RBX, elems))
+    a.jcc(CC_E, fits)
+    // (an empty one made by Blood does not begin there yet)
+    a.load64(RSI, mem(RBX, elems + 16))
+    a.or64(RSI, RBP)
+    a.jcc(CC_NE, far)
+    a.store64(mem(RBX, elems), RAX)
+    a.jmp(fits)
+    a.bind(far)
+    a.cmp_i(RDI, BLOCK_CAPS.to_i32())
+    a.jcc(CC_A, fail)
+    a.call_to(vm.jit.more_room)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, fail)
+    a.bind(fits)
+    a.push(RDI)
+    a.load64(RDI, mem(RBX, elems))
+    a.lea(RDI, mem_x(RDI, RBP, 3, 0))
+    let hole = a.label()
+    copy_run(mut a, l, hole)
+    a.pop(RDI)
+    a.store64(mem(RBX, elems + 8), RDI)
+    a.store32(mem(RBX, l.array_len.to_i32()), RDI)
+    a.bind(grown)
+    a.imm(RAX, 1)
+    a.jmp(end)
+    a.bind(hole)
+    a.pop(RDI)
+    a.bind(fail)
+    a.imm(RAX, 0)
+    a.bind(end)
+    for i in 0..others.len() { a.pop(others[others.len() - 1 - i]) }
+    a.ret()
+
+    vm.jit.list = a.here()
+    for r in others { a.push(r) }
+    let cannot = a.label()
+    let last = a.label()
+    let ready = a.label()
+    a.lea(RDI, mem_x(RAX, RCX, 0, 0))
+    a.imm(RAX, -1)
+    a.cmp_i(RDI, BLOCK_CAPS.to_i32())
+    a.jcc(CC_A, last)
+    a.push(RCX)
+    a.push(RDX)
+    a.imm(RAX, rooms)
+    a.load64(RDX, mem_x(RAX, RDI, 3, 0))
+    a.mov(RSI, RDX)
+    a.shr_i(RSI, 32)
+    a.mov32(RDX, RDX)
+    a.push(RDX)
+    a.call_to(vm.jit.alloc)
+    a.pop(RSI)
+    a.pop(RDX)
+    a.pop(RCX)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, last)
+    a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_array.to_i32())
+    a.store32(mem(RBX, l.array_len.to_i32()), RCX)
+    a.store8_i(mem(RBX, l.array_writable.to_i32()), 1)
+    stamp_array(mut a, l)
+    a.shr_i(RSI, 3)
+    let beside = a.label()
+    a.jcc(CC_NE, beside)
+    a.lea(RBP, mem(RBX, l.o_vals.to_i32()))
+    a.imm(RSI, 1)
+    a.bind(beside)
+    // (a block takes one word more than it has room for)
+    a.sub_i(RSI, 1)
+    a.store64(mem(RBX, elems), RBP)
+    a.store64(mem(RBX, elems + 8), RCX)
+    a.store64(mem(RBX, elems + 16), RSI)
+    count_big(mut a, l)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, ready)
+    a.mov(RDI, RBP)
+    copy_run(mut a, l, cannot)
+    a.bind(ready)
+    a.mov(RDX, RBX)
+    a.bind(last)
+    for i in 0..others.len() { a.pop(others[others.len() - 1 - i]) }
+    a.ret()
+    a.bind(cannot)
+    a.store64_i(mem(RBX, elems + 8), 0)
+    a.store32_i(mem(RBX, l.array_len.to_i32()), 0)
+    a.store32_i(mem(RBX, l.o_proto.to_i32()), -1)
+    a.store32_i(mem(RBX, l.o_count.to_i32()), 0)
+    a.imm(RAX, -1)
+    a.jmp(last)
+}
+
+/// What an array that was just made at address rbx has besides its elements and its prototype. Changes rdi.
+@overflow(wrap)
+priv fn stamp_array(mut a: Asm, l: JitLayout) {
+    let word = NO_SHAPE.to_u64() | (1u64 << ((l.o_extensible - l.o_shape) * 8)) | (CLASS_ARRAY.to_u64() << ((l.o_class - l.o_shape) * 8))
+    a.imm(RDI, word.cast_signed())
+    a.store64(mem(RBX, l.o_shape.to_i32()), RDI)
+}
+
+/// Leaves unless the array in slot `i`, at address `d`, has prototype `p`, no properties, and all its elements in its list.
+priv fn Jc.need_simple(mut c: Jc, i: u64, d: u8, p: u32) {
+    let l = c.l
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_mi(mem(d, l.o_proto.to_i32()), p.to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.o_count.to_i32()), 0)
+    c.a.jcc(CC_NE, out)
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32() + 8))
+    c.a.cmp32_m(RAX, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, out)
+}
+
+/// Whether the object that slot `i` held when this was compiled is such an array, or it is one that was made here.
+priv fn Vm.jit_is_simple(vm: Vm, c: Jc, i: u64) -> bool {
+    let o = c.object(i)
+    if o == NONE && c.fact(CA_ARRAY, c.identity(i)) is .Some(_) { return vm.intr[I_ARRAY_PROTO] != NONE }
+    let p = vm.intr[I_ARRAY_PROTO]
+    c.guess(i) == TY_OBJ && o != NONE && p != NONE && vm.is_simple_array(o) && vm.proto_at(o.to_u64()).obj_id() == p
+}
+
+/// Calls the shared code `list` with what is in rax, rcx and rdx: the new array takes the place of the top `pops` values. Registers `d` and `e` are for it, and at
+/// `slow` nothing has changed.
+priv fn Jc.made_list(mut c: Jc, d: u8, e: u8, p: u32, pops: u64, slow: u32) {
+    c.a.call_to(c.list)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(d, RAX)
+    c.a.mov(e, RDX)
+    c.a.store32_i(mem(e, c.l.o_proto.to_i32()), p.to_i32())
+    c.a.store32_i(mem(e, c.l.o_count.to_i32()), 0)
+    c.pops(pops)
+    c.push_reg(TY_OBJ, d)
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: e, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+}
+
+/// Puts what integer `from` means as a place in a list of rax elements into `to`. Changes `t`.
+priv fn relative(mut a: Asm, to: u8, from: u8, t: u8) {
+    a.lea(t, mem_x(from, RAX, 0, 0))
+    a.mov(to, from)
+    a.test(from, from)
+    a.cmov(CC_S, to, t)
+    a.imm(t, 0)
+    a.test(to, to)
+    a.cmov(CC_S, to, t)
+    a.cmp(to, RAX)
+    a.cmov(CC_A, to, RAX)
+}
+
+/// Array.prototype.slice. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_part(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 needs { Units } {
+    let i = base + 1
+    if c.list == 0 || argc > 2 || vm.raw_kinds().kinds & RAW_SPECIES == 0 || !vm.jit_is_simple(c, i) { return NONE }
+    for k in 0..argc { let t = c.guess(base + 2 + k); if t != TY_INT && !(t == TY_UNDEF && c.slots[base + 2 + k].ty == TY_UNDEF) { return NONE } }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    for k in 0..argc { if c.guess(base + 2 + k) == TY_INT && !c.need_int(base + 2 + k) { return NONE } }
+    c.need_epoch()
+    let p = vm.intr[I_ARRAY_PROTO]
+    let l = c.l
+    let d = c.object_at(i)
+    c.need_simple(i, d, p)
+    let has_from = argc > 0 && c.slots[base + 2].ty == TY_INT
+    let has_to = argc > 1 && c.slots[base + 3].ty == TY_INT
+    let x = if has_from { c.reg(base + 2) } else { NO_REG }
+    let y = if has_to { c.reg(base + 3) } else { NO_REG }
+    let (r, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.load64(RAX, mem(d, l.o_elems.to_i32() + 8))
+    if has_to { relative(mut c.a, RCX, y, r) } else { c.a.mov(RCX, RAX) }
+    if has_from {
+        relative(mut c.a, RDX, x, r)
+        c.a.imm(r, 0)
+        c.a.sub(RCX, RDX)
+        c.a.cmov(CC_B, RCX, r)
+        c.a.shl_i(RDX, 3)
+        c.a.add_m(RDX, mem(d, l.o_elems.to_i32()))
+    } else { c.a.load64(RDX, mem(d, l.o_elems.to_i32())) }
+    c.a.imm(RAX, 0)
+    c.made_list(r, e, p, argc + 2, slow)
+    c.pc + 1
+}
+
+/// Array.from of one array. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_from(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 needs { Units } {
+    let i = base + 2
+    let ctor = vm.intr[I_ARRAY]
+    if c.list == 0 || c.object(base + 1) != ctor || vm.raw_kinds().kinds & RAW_ARRAY == 0 || !vm.jit_is_simple(c, i) { return NONE }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || !c.need(i, TY_OBJ) { return NONE }
+    c.need_epoch()
+    if c.slots[base + 1].at != AT_CONST {
+        let r = c.reg(base + 1)
+        let out = c.side(JR_SHAPE)
+        c.a.cmp32_i(r, ctor.cast_signed())
+        c.a.jcc(CC_NE, out)
+    }
+    let p = vm.intr[I_ARRAY_PROTO]
+    let d = c.object_at(i)
+    c.need_simple(i, d, p)
+    let (r, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.load64(RCX, mem(d, c.l.o_elems.to_i32() + 8))
+    c.a.load64(RDX, mem(d, c.l.o_elems.to_i32()))
+    c.a.imm(RAX, 0)
+    c.made_list(r, e, p, 3, slow)
+    c.pc + 1
+}
+
+/// Array.prototype.concat with one or two arguments. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_concat(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 needs { Units } {
+    let kinds = vm.raw_kinds().kinds
+    if c.list == 0 || argc == 0 || argc > 2 || kinds & RAW_SPECIES == 0 || kinds & RAW_CONCAT == 0 || !vm.jit_is_simple(c, base + 1) { return NONE }
+    for i in base + 2..base + 2 + argc {
+        let t = c.guess(i)
+        if t == TY_UNKNOWN || t <= TY_SOME || (t == TY_OBJ && !vm.jit_is_simple(c, i)) { return NONE }
+    }
+    if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) { return NONE }
+    for i in base + 2..base + 2 + argc { let t = c.guess(i); if !c.need(i, if t == TY_INT { TY_NUM } else { t }) { return NONE } }
+    c.need_epoch()
+    let p = vm.intr[I_ARRAY_PROTO]
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    for i in base + 1..base + 2 + argc { if c.guess(i) == TY_OBJ { let d = c.object_at(i); c.need_simple(i, d, p); c.pins = 0 } }
+    // how many come after the first array
+    let d = c.object_at(base + 1)
+    let lists: Vec<u8> = []
+    for i in base + 2..base + 2 + argc { if c.guess(i) == TY_OBJ { lists.push(c.object_at(i)) } }
+    let (r, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.imm(RAX, (argc - lists.len()).to_i64())
+    for q in lists { c.a.add_m(RAX, mem(q, elems + 8)) }
+    c.a.load64(RCX, mem(d, elems + 8))
+    c.a.load64(RDX, mem(d, elems))
+    c.a.call_to(c.list)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(r, RAX)
+    c.a.mov(e, RDX)
+    c.a.store32_i(mem(e, l.o_proto.to_i32()), p.to_i32())
+    c.a.store32_i(mem(e, l.o_count.to_i32()), 0)
+    let k: u64 = 0
+    for i in base + 2..base + 2 + argc {
+        if c.guess(i) == TY_OBJ {
+            c.a.mov(RAX, e)
+            c.a.load64(RCX, mem(lists[k], elems + 8))
+            c.a.load64(RDX, mem(lists[k], elems))
+            c.a.call_to(c.extend)
+            c.a.test(RAX, RAX)
+            c.a.jcc(CC_E, slow)
+            k += 1
+        } else {
+            // (there is room for it)
+            c.a.load64(RCX, mem(e, elems + 8))
+            c.a.shl_i(RCX, 3)
+            c.a.add_m(RCX, mem(e, elems))
+            c.store_beside(mem(RCX, 0), i)
+            c.a.add64_mi(mem(e, elems + 8), 1)
+            c.a.add32_mi(mem(e, l.array_len.to_i32()), 1)
+        }
+    }
+    c.pops(argc + 2)
+    c.push_reg(TY_OBJ, r)
+    let made = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: made, v: 0, r1: e, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ARRAY, slot: made, v: 0, r1: NO_REG, r2: NO_REG })
+    c.pc + 1
+}
+
+/// The rest of an array in a pattern, whose pair is in slots `s` and the next.
+pub fn Vm.jit_regs_rest(mut vm: Vm, mut c: Jc, s: u32) -> u32 {
+    let at = c.local(s)
+    let i = at + 1
+    let p = vm.intr[I_ARRAY_PROTO]
+    if c.list == 0 || i >= c.fixed() || p == NONE { return c.step() }
+    let (t, g) = (c.guess(at), c.guess(i))
+    if t == TY_UNKNOWN || g == TY_UNKNOWN || (g == TY_OBJ && c.object(i) == NONE && c.fact(CA_ARRAY, c.identity(i)) is .None && c.noted(JR_COLD) < 2) { return c.unknown() }
+    let o = c.object(i)
+    if t != TY_INT || g != TY_OBJ || (o != NONE && !vm.is_array(o)) || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || !c.need_int(at) || !c.need(i, TY_OBJ) { return c.step() }
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    let d = c.object_at(i)
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let r = c.reg(at)
+    let (q, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.load64(RAX, mem(d, elems + 8))
+    c.a.cmp32_m(RAX, mem(d, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    c.a.mov(RCX, RAX)
+    c.a.imm(RDX, 0)
+    c.a.sub(RCX, r)
+    c.a.cmov(CC_B, RCX, RDX)
+    c.a.mov(RDX, r)
+    c.a.shl_i(RDX, 3)
+    c.a.add_m(RDX, mem(d, elems))
+    c.a.imm(RAX, 0)
+    c.made_list(q, e, p, 0, slow)
+    c.unlink(at)
+    c.release(at)
+    c.slots[at] = const_slot(.Undef)
+    c.moves += 1
+    c.pc + 1
+}
+
+/// An empty array with room for as many elements as the integer on top says, but at most BLOCK_CAPS at first.
+pub fn Vm.jit_array_room(mut vm: Vm, mut c: Jc) -> u32 {
+    let i = c.top()
+    let p = vm.intr[I_ARRAY_PROTO]
+    if c.list == 0 || p == NONE || c.noted(JR_TYPE) >= 3 { return c.step() }
+    if c.guess(i) == TY_UNKNOWN { return c.unknown() }
+    if c.guess(i) != TY_INT || !c.need_int(i) { return c.step() }
+    let n = c.reg(i)
+    let (r, e) = (c.take(), c.take())
+    let slow = c.other_way()
+    c.a.mov(RAX, n)
+    c.a.imm(RCX, BLOCK_CAPS.to_i64())
+    c.a.cmp(RAX, RCX)
+    c.a.cmov(CC_A, RAX, RCX)
+    c.a.imm(RCX, 0)
+    c.made_list(r, e, p, 1, slow)
+    c.pc + 1
+}
