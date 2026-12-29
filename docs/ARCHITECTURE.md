@@ -133,6 +133,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 ## What makes it fast
 
+**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did the smoke tests, the benchmarks and the
+programs of npm packages. Hot code lies together then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it.
+`tools/profile.sh` makes the file anew, in some minutes. That is worth it after large changes: a function that has changed since is built without a profile, which is never wrong, only slower.
+Compare speeds only between builds made the same way.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns). Measure before and after a change to anything below.
 
@@ -284,6 +289,10 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `create_data_prop_or_throw`, `length_of`, `get_index`/`set_index`, `get_method`, `call`/`construct`,
 `get_iterator`/`iter_step`/`iter_close`, `iter_result`, `get_prototype_from_ctor`,
 `array_species_create`, `to_*` conversions.
+
+**Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+**The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
+knows objects that natives made without a look at them first.
 
 ### Math
 
@@ -1450,6 +1459,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_lists` | Arrays made of parts of others: spread, `slice`, `concat`, `Array.from`, the rest in a pattern |
+| `jit_small` | Small natives: `at`, `unshift` of one, `typeof` of anything, `Math.sign`, `clz32`, `max` and `min` of up to three |
 | `jit_math` | Calls of the functions of Math that are calculated in steps, and `**` |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
@@ -1486,11 +1496,14 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
-**Numbers of objects** (`CA_NUM`). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
+**Numbers of objects** (`CA_NUM`, and `CA_DBL` in a register for doubles). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
 time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
-any other object ends that (it may be the same object), and so does whatever goes through shared code, a call or the head of a loop. Every store into a
+any other object ends that (it may be the same object), and so does whatever goes through shared code or a call. A loop begins without
+any, but what its body leaves in registers is there for the next round (`goto`), so `this.sum += x` goes through memory only in the first one. Where paths meet, two such numbers never
+share a register (`part_held`), as they may differ on another path. Every store into a
 property has to go through `store_prop` or `store_heap`, which see to it. A store to one property number says nothing about the others, as two objects never share a place, so
 only what is known of the same number ends.
+Variables of scopes have the same two facts, `CA_VAR_NUM` and `CA_VAR_DBL` (`store_var`): one scope may be known by several names, so a store ends what is known of all variables with that number.
 
 **Objects in properties** (`CA_HAS`). `this._writableState` is read again in each function that a chunk goes through. That property number `v` of an object is the object with
 identity `is` stays known like an integer does, and what is known of that object (its shape, its integers) holds for the property without another look. Where paths meet, such names are lost last.
@@ -1581,6 +1594,12 @@ whoever writes compares the shape. A way that is made while its frame waits, and
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 
+`sort` and `toSorted` share their text there (`SORT_SRC`).
+
+**Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and enters `jit_handle_in` with
+`JIT_CALL`. `calls_only` tells which natives may be called so: not those that make a call of another function. That code is reached by a jump. Reached by a machine `call` that no `ret` belongs to, it
+would spoil the processor's prediction of all returns above it, which costs 20 ns a call. The trip takes some 30 ns, so what programs ask most is done in place: see `jit_native`.
+
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
 a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
@@ -1597,6 +1616,9 @@ machine code is made for that scope: it compares the scope's number where it beg
 flags are numbers in the code and functions of the module are called without a look at which they are. A function that turns up in a second outermost scope starts over and
 does without (`vm.jit.roams`). The scope is `watched`, so its number cannot come to mean another one while `vm.epoch` stays. Whoever changes a variable from outside, as a debugger does,
 calls `jit_outdate`.
+
+Where the closure that runs is known by its number, which is so for most methods and functions that were taken into the code of a caller, all scopes around it are known, not just
+the outermost one (`jit_closed_over`): constants of a factory or a class are constants in the code then, and so are the names of private members.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
@@ -1708,7 +1730,8 @@ entered again where it was. `study` finds out first which characters can come at
 leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
-A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
+A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.
+That is asked once for an epoch: the methods are pinned, as `watch` alone tells of a new shape but not of another value. Library code never looks at what a program put on `RegExp.prototype`.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.

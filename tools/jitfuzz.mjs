@@ -143,7 +143,7 @@ class Maker {
   }
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
-    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(4) : r.int(d > 2 ? 15 : 147);
+    const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? 143 + r.int(4) : r.int(d > 2 ? 15 : 150);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
       case 3: case 4: return `${pad}${r.of(['x', 'y', 'c', 'g', 'up', 'o.p', 'o.q', 'q.w', 'inst.v'])} ${r.of(ARITH)}= ${this.num(1)};\n`;
@@ -457,6 +457,23 @@ class Maker {
         const odd = r.chance(0.2) ? r.of(['A.name = 1', 'A.length = 2', 'delete A[1]', 'A.constructor = { [Symbol.species]: function () { return { length: 0 }; } }', 'A[Symbol.isConcatSpreadable] = false', 'B[Symbol.iterator] = function* () { yield 1; yield 2; }', 'A = new L(1, 2, 3, 4)', 'A = Object.freeze([1, 2, 3, 4, 5])', 'S.delete(0)', 'P.clear()']) : '';
         const use = r.of(['t.push(j)', 't[0] = "w"', 't.length = 1', 't.push(1, 2, 3)', 't.pop()', 't.name = j', 'B = t', 'keep = t', '']);
         return `${pad}if (lists++ < 40) { class L extends Array {} let A = Array.from({ length: ${n()} }, (_, i) => ${r.of(['i', 'i % 5 ? i : x', 'i & 1 ? "k" + i : { i }', 'i / 4'])}), B = Array.from({ length: ${n()} }, (_, i) => i * 2), t = [1, 2]; const S = new Set(A), P = new Map(B.map((v) => [v, "v" + v])); for (let j = 0; j < ${r.of([6, 12, 12, 40, 150])}; j++) { ${odd ? `if (j === ${r.of([3, 9, 30])}) { ${odd}; } ` : ''}try { t = ${make()}; ${use}; if (t.length > 400) t = []; ${r.chance(0.3) ? `t = ${make()}; ` : ''}if (j % 7 === 5) log([t.length, t.at(-1), t[0], t.slice(1, 6), A.length, A[0], B.length, B.at(-1)]); } catch (e) { log(e); } } log(t.slice(0, 40)); }\n`;
+      }
+      case 147: case 148: case 149: { // small built-in functions with what they mostly get and what is odd, now and then after one of them became another
+        const n = () => r.of(['0', '1', '-1', '2', '-2', 'j', '-j', '9', '-9', '1.5', 'x', 'y', 'undefined', '"1"', 'NaN', '2 ** 32', '-0', 'null']);
+        const v = () => r.of(['x', 'y', 'z', 's', 'o', 'arr', 'ta', 'j', 'j / 2', '"k" + j', 'null', 'undefined', 'true', '3n', 'inst', 'inc', 'KS[j & 3]', 'j & 1 ? j : "t"', 'j % 3 ? o : j']);
+        const w = () => r.of(['w', 'w', 'w', 'arr', '[1, , 3]', '[]', '[x, "b", 2.5, y]', 'Object.freeze([1, 2])', 'ta', 'new Array(5)']);
+        const t = () => r.of(['s', '"hello world"', '"ab/cd/ef/"', '"a\\ud83d\\ude00b"', '("K" + j)', '("x".repeat(j * 7) + "end")', '("-" + "abcdefghij".repeat(9)).slice(1, 80)', '""']), f = () => r.of(['"o"', '"/"', '"ab"', '""', '"end"', '"zz"', '"\\ude00"', 's', 'x', '"k"']);
+        const x = () => r.of(['/o/', '/[a-f]+/g', '/(\\w)(x)?/g', '/^h(?<rest>.*)$/', '/\\//y', '/x*/g', '/(?:)/gu', 'kx']), of = r.of(['Map', 'Map', 'WeakMap']), key = () => r.of(['"a"', '"k" + j', 'j', 'x', 'o', '-0', 'NaN', 'KS[1]', 'undefined']);
+        const e = () => r.of([() => `${w()}.at(${n()})`, () => `${w()}.at(${n()})`, () => `${t()}.at(${n()})`, () => `${t()}.${r.of(['indexOf', 'lastIndexOf', 'includes', 'startsWith', 'endsWith'])}(${f()}${r.of(['', `, ${n()}`, `, ${n()}`])})`, () => `${t()}.${r.of(['charCodeAt', 'codePointAt', 'charAt'])}(${n()})`,
+          () => `typeof ${v()}`, () => `Math.${r.of(['max', 'min'])}(${r.of([v, n])()}, ${n()}${r.of(['', ', j', `, ${n()}`, ', j, 3'])})`, () => `Math.${r.of(['sign', 'clz32', 'cbrt', 'trunc'])}(${r.of([v, n])()})`, () => `(() => { const u = [...${w()}], k = u.unshift(${v()}); return [k, u.length, u[0], u[1]]; })()`, () => `(w.length > 60 ? w.splice(9) : w).unshift(${v()})`,
+          () => `(() => { const m = new ${of}(); m.set(${key()}, j); return [m.get(${key()}), m.has(${key()}), m.size]; })()`, () => `(() => { const m = new Set(); m.add(${key()}).add(${key()}); return [m.size, m.has(${key()}), m.delete(${key()}), ...m]; })()`,
+          () => `(globalThis.shared${r.int(3)} = ${v()})`, () => `(globalThis.shared${r.int(3)}++, globalThis.shared${r.int(3)})`, () => `(w2[${key()}] = ${v()}, w2[${key()}])`, () => `(${t()}.${r.of(['none', 'length', 'p'])} ?? ${r.of(['(5)', 'true', 's'])}.none)`, () => `parseFloat(${r.of(['"12.5px"', '" -.5e3"', '"1e"', '"Infinityx"', '"" + x / 4', '"0x1f"', '"123456789012345678.5"', t()])})`, () => `Number(${r.of(['"12.25"', '"-0"', '"."', '"5."', '"1_0"', '" 7 "', '"0.000001"', '"" + j / 8'])})`,
+          () => `${x()}.test(${t()})`, () => `${x()}.exec(${t()})`, () => `${t()}.match(${x()})`, () => `[...${t()}.matchAll(${x()})].map((m) => [m.index, ...m])`, () => `${t()}.replace(${x()}, ${r.of(['"<$&$1>"', '(m, a) => a + m.length', 'j'])})`, () => `${t()}.split(${x()})`, () => `${t()}.search(${x()})`,
+          () => `${r.of(['Object', 'Map'])}.groupBy(${w()}, ${r.of(['(v, i) => i & 1', '(v) => typeof v', '(v) => v', '(v, i) => { if (i === 2) throw x; return "g"; }'])})`, () => `${w()}.${r.of(['toSorted', 'slice().sort'])}(${r.of(['(a, b) => a - b', '(a, b) => a > b', '(a, b) => { if (b === 3) throw y; return b - a; }', '', '(a, b) => (a & 1) - (b & 1)'])})`, () => `[${v()}, ${w()}, [${w()}, x / 4]].join(${r.of(['', '"-"', '""', 'j'])})`.replace(/KS\[[^\]]*\]/g, '1')])();
+        const other = r.chance(0.25) ? r.of(['Array.prototype.at', 'Array.prototype.unshift', 'String.prototype.indexOf', 'Math.max', 'Map.prototype.get', 'Set.prototype.add', 'RegExp.prototype.exec', 'Array.prototype.toSorted']) : '';
+        const [head, tail] = other ? [`const was = ${other}; `, ` finally { ${other} = was; }`] : ['', ''];
+        const change = other ? `if (j === ${r.of([5, 12, 40])}) ${other} = ${r.of(['function (...all) { c++; return was.apply(this, all); }', '() => null'])}; ` : '';
+        return `${pad}{ const w = [1, 2, "c", x], w2 = {}, kx = /${r.of(['o', 'a(b)?', '[^a-z]'])}/${r.of(['', 'g', 'y'])}; ${head}try { for (let j = 0; j < ${r.of([3, 12, 60])}; j++) { ${change}try { log(${e()}); z = ${e()}; if (${e()}) c++; log(z); } catch (e) { log(e); } } }${tail || ' finally { log(w, w2); }'} }\n`;
       }
       default: return `${pad}switch (${this.num(2)}) { case 1: x = 1; case 2: y = 2; break; case "a": z = 3; break; default: c = ${this.num(2)}; }\n`;
     }

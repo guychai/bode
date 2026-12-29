@@ -1,0 +1,218 @@
+/// The JIT: small built-in functions that real programs call most.
+///
+/// Those that need no more than a few instructions are done here in place of a trip to Blood code. What is unusual (a hole, an array that is longer than its
+/// elements, a text that is long) is left to the function itself.
+namespace bode
+
+/// Register `d` = the index that `at` means by the integer in register `r`, among `n`; one that is out of range is not below `n` without a sign.
+priv fn Jc.index_from_end(mut c: Jc, d: u8, r: u8, n: u8) {
+    c.a.mov(d, r)
+    c.a.lea(RAX, mem_x(r, n, 0, 0))
+    c.a.test(d, d)
+    c.a.cmov(CC_S, d, RAX)
+}
+
+/// Array.prototype.at. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_at(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (i, x) = (base + 1, base + 2)
+    let o = c.object(i)
+    if o == NONE || c.guess(i) != TY_OBJ || !(vm.objs[o.to_u64()].kind is .Array { .. }) || !c.has_index(x) || c.noted(JR_RANGE) >= 2 { return NONE }
+    let have = vm.objs[o.to_u64()].elems.len()
+    let sample = Value.Undef
+    let key = if c.slots[x].at == AT_CONST { c.slots[x].k } else { c.slots[x].hint }
+    if key is .Num(v) {
+        let at = if v < 0.0 { v + have.to_f64() } else { v }
+        if at >= 0.0 && at < have.to_f64() { sample = vm.objs[o.to_u64()].elems[at.to_u64()].get() }
+    }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) || !c.need_int(x) { return NONE }
+    let (p, n) = c.elements(i)
+    let l = c.l
+    let o_at = c.object_at(i)
+    let r = c.reg(x)
+    let d = c.take()
+    let v = c.take_x()
+    let slow = c.other_way()
+    // (elements at the end that were never written are not in the list)
+    c.a.cmp32_m(n, mem(o_at, l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    c.index_from_end(d, r, n)
+    let (none, done) = (c.a.label(), c.a.label())
+    c.a.cmp(d, n)
+    c.a.jcc(CC_AE, none)
+    c.cell_is(mem_x(p, d, 3, 0), TY_EMPTY)
+    c.a.jcc(CC_E, slow)
+    c.a.fload(v, mem_x(p, d, 3, 0))
+    c.a.jmp(done)
+    c.a.bind(none)
+    c.a.fload(v, mem(R15, WORDS_NOTHING * 8))
+    c.a.bind(done)
+    c.pops(3)
+    c.push_pack(v, sample)
+    c.pc + 1
+}
+
+/// String.prototype.at of a unit that is there. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.unit_from_end(mut c: Jc, base: u64, id: u32) -> u32 {
+    let (i, x) = (base + 1, base + 2)
+    if c.guess(i) != TY_STR || !c.has_index(x) || !c.need_native(base, id) || !c.need(i, TY_STR) || !c.need_int(x) { return NONE }
+    let (p, n) = c.units(i)
+    let r = c.reg(x)
+    let d = c.take()
+    let slow = c.other_way()
+    c.index_from_end(d, r, n)
+    c.a.cmp(d, n)
+    c.a.jcc(CC_AE, slow)
+    c.a.load16(d, mem_x(p, d, 1, 0))
+    c.char_of(d, false, slow, slow)
+    c.pops(3)
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// Array.prototype.unshift with one argument. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_put_first(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 1
+    let o = c.object(i)
+    let made = o == NONE && c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
+    if c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.is_simple_array(o))) { return NONE }
+    let p = if made { vm.intr[I_ARRAY_PROTO] } else { vm.proto_at(o.to_u64()).obj_id() }
+    if p == NONE || !vm.chain_index_free(.Obj(p)) { return NONE }
+    c.settle()
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    let l = c.l
+    let elems = l.o_elems.to_i32()
+    c.need_epoch()
+    let d = c.object_at(i)
+    c.need_kind(i, d, l.k_array, CA_ARRAY)
+    let n = c.take()
+    let slow = c.other_way()
+    vm.jit_need_growing(mut c, d, p, slow)
+    c.a.cmp64_mi(mem(d, elems + 8), SHIFT_MOST)
+    c.a.jcc(CC_A, slow)
+    // room for it is at the end, and the others move up
+    c.append(d, n, base + 2, slow)
+    let (more, done) = (c.a.label(), c.a.label())
+    c.a.load64(RCX, mem(d, elems))
+    c.a.mov(RAX, n)
+    c.a.shl_i(RAX, 3)
+    c.a.jcc(CC_E, done)
+    c.a.add(RAX, RCX)
+    c.a.bind(more)
+    c.a.fload(0, mem(RAX, -8))
+    c.a.fstore(mem(RAX, 0), 0)
+    c.a.sub_i(RAX, 8)
+    c.a.cmp(RAX, RCX)
+    c.a.jcc(CC_A, more)
+    c.store_beside(mem(RCX, 0), base + 2)
+    c.a.bind(done)
+    c.a.add_i(n, 1)
+    c.pops(3)
+    c.push_int(n, 32)
+    c.pc + 1
+}
+
+/// `typeof` of a value of which nothing is certain. Objects of rare kinds are for the interpreter.
+pub fn Jc.type_of_any(mut c: Jc) -> u32 {
+    let i = c.top()
+    if c.slots[i].ty > TY_SOME || c.slots[i].at == AT_CONST { return c.step() }
+    let l = c.l
+    let d = c.take()
+    let slow = c.other_way()
+    let done = c.a.label()
+    for (ty, name) in [(TY_STR, A_STRING), (TY_NUM, A_NUMBER), (TY_UNDEF, A_UNDEFINED), (TY_BOOL, A_BOOLEAN), (TY_NULL, A_OBJECT)] {
+        let next = c.a.label()
+        c.compare_tag(i, c.tag(ty))
+        c.a.jcc(CC_NE, next)
+        c.a.imm(d, name.to_i64())
+        c.a.jmp(done)
+        c.a.bind(next)
+    }
+    c.compare_tag(i, c.tag(TY_OBJ))
+    c.a.jcc(CC_NE, slow)
+    c.object_number(i, RAX)
+    c.a.times(RAX, RAX, l.obj_size.to_i32())
+    c.a.load8(RAX, mem_x(R13, RAX, 0, l.o_kind.to_i32()))
+    c.a.imm(d, A_OBJECT.to_i64())
+    for kind in [l.k_ordinary, l.k_array] { c.a.cmp32_i(RAX, kind.to_i32()); c.a.jcc(CC_E, done) }
+    c.a.imm(d, A_FUNCTION.to_i64())
+    c.a.cmp32_i(RAX, l.k_closure.to_i32())
+    c.a.jcc(CC_E, done)
+    c.a.cmp32_i(RAX, l.k_native.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(done)
+    c.pop()
+    c.push_reg(TY_STR, d)
+    c.pc + 1
+}
+
+/// Math.sign and Math.clz32 of an integer. NONE, with nothing done but checks, if they are to be called.
+pub fn Jc.sign_or_zeros(mut c: Jc, base: u64, id: u32) -> u32 {
+    let x = base + 2
+    if id == N_MATH + 20 {
+        if !c.prefers_int(x) || !c.need_native(base, id) || !c.need_int(x) { return NONE }
+        let r = c.reg(x)
+        let d = c.take()
+        c.a.mov(d, r)
+        c.a.neg(d)
+        c.a.shr_i(d, 63)
+        c.a.mov(RAX, r)
+        c.a.sar_i(RAX, 63)
+        c.a.add(d, RAX)
+        return c.done_int(3, d, 2)
+    }
+    if !c.has_int32(x) || !c.need_native(base, id) { return NONE }
+    let r = c.int32(x)
+    let d = c.take()
+    // one bit below the 32, so that there always is one
+    c.a.mov32(RAX, r)
+    c.a.lea(RAX, mem_x(RAX, RAX, 0, 1))
+    c.a.highest_bit64(d, RAX)
+    c.a.neg(d)
+    c.a.add_i(d, 32)
+    c.done_int(3, d, 6)
+}
+
+/// The least or the greatest of any number of numbers. NONE, with nothing done but checks, if the function is to be called.
+pub fn Jc.least_or_most(mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let x = base + 2
+    let most = id == N_MATH + 43
+    let whole = true
+    for i in x..x + argc { if !is_num(c.guess(i)) { return NONE }; if !c.prefers_int(i) { whole = false } }
+    if argc < 1 || argc > 3 || !c.need_native(base, id) { return NONE }
+    if whole {
+        for i in x..x + argc { if !c.need_int(i) { return NONE } }
+        let d = c.take()
+        let bits = c.slots[x].bits
+        let first = c.reg(x)
+        c.a.mov(d, first)
+        for i in x + 1..x + argc {
+            let s = c.reg(i)
+            bits = std.num.max(bits, c.slots[i].bits)
+            c.a.cmp(s, d)
+            c.a.cmov(if most { CC_G } else { CC_L }, d, s)
+        }
+        return c.done_int(argc + 2, d, bits)
+    }
+    for i in x..x + argc { if !c.need(i, TY_NUM) { return NONE } }
+    let d = c.take_x()
+    let first = c.xmm(x)
+    c.a.fmov(d, first)
+    for i in x + 1..x + argc {
+        let s = c.xmm(i)
+        let (done, equal, nan) = (c.a.label(), c.a.label(), c.a.label())
+        c.a.fcmp(d, s)
+        c.a.jcc(CC_P, nan)
+        c.a.jcc(CC_E, equal)
+        c.a.jcc(if most { CC_A } else { CC_B }, done)
+        c.a.fmov(d, s)
+        c.a.jmp(done)
+        c.a.bind(nan)
+        c.a.fadd(d, s)
+        c.a.jmp(done)
+        c.a.bind(equal)
+        // 0 and -0
+        if most { c.a.fand(d, s) } else { c.a.for_bits(d, s) }
+        c.a.bind(done)
+    }
+    c.done_x(argc + 2, d)
+}
