@@ -307,6 +307,33 @@ const checks = {
     assert.deepStrictEqual(told, [3, 2, 1, 0]);
     server.close();
   },
+  /** lodash: who called a getter, a setter or a conversion. */
+  'the caller of a function that an instruction runs'() {
+    const sloppy = new Function(`
+      const o = {}, got = [], name = (f) => f.caller && f.caller.name;
+      Object.defineProperty(o, 'x', { get: function get() { return name(get); }, set: function set(v) { got.push(name(set)); } });
+      const text = { toString: function convert() { return name(convert); } };
+      (function reads() { got.push(o.x); const { x } = o; got.push(x); })();
+      (function writes() { o.x = 1; })();
+      (function joins() { got.push('' + text); })();
+      (function inside(q) { got.push(q.x); })(o);
+      (function maps() { got.push([1].map(function called() { return name(called); })[0]); })();
+      (function strict() { 'use strict'; got.push(o.x); })();
+      return got;`);
+    assert.deepStrictEqual(sloppy(), ['reads', 'reads', 'writes', 'joins', 'inside', null, null]);
+  },
+  /** jest: a module that another one asked for stays, while the others that it asked for are awaited. */
+  'modules that are linked while the collector runs'() {
+    const program = `const vm = require('vm'), wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+      const make = (name) => new vm.SyntheticModule([name], function () { this.setExport(name, name); });
+      (async () => {
+        const m = new vm.SourceTextModule("import { a } from 'a'; import { b } from 'b'; import { c } from 'c'; globalThis.sum = a + b + c;");
+        await m.link(async (name) => { if (name !== 'a') { await wait(1); gc(); await wait(name === 'c' ? 20 : 5); gc(); } return make(name); });
+        await m.evaluate();
+        console.log(sum);
+      })();`;
+    assert.strictEqual(require('child_process').execFileSync(process.execPath, ['--expose-gc', '--no-warnings', '--experimental-vm-modules', '-e', program], { encoding: 'utf8' }), 'abc\n');
+  },
   /** lodash's isNative and core-js look for it. */
   'the text of functions that are built in'() {
     const { get } = Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype, 'format');
