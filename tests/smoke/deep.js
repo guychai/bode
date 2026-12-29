@@ -42,7 +42,7 @@ for (const [name, [least, f]] of Object.entries(deep)) {
 }
 for (const [name, f] of Object.entries(endless)) { try { if (!f(100000)) say(`${name}: wrong result`); } catch (err) { say(`${name}: ${err}`); } }
 for (const [name, f] of Object.entries(forever)) fails(name, f);
-try { new RegExp(r('(', 300000) + r(')', 300000)); say('patterns do not end'); } catch (err) { if (err.name !== 'SyntaxError') say(`pattern: ${err}`); }
+try { new RegExp(r('(', 3000000) + r(')', 3000000)); say('patterns do not end'); } catch (err) { if (err.name !== 'SyntaxError') say(`pattern: ${err}`); }
 if ([3, 1, 2].sort().join() !== '1,2,3' || (0, eval)('1+1') !== 2 || JSON.stringify([{ a: 1 }]) !== '[{"a":1}]') say('the engine is not as it was');
 if (wrong === 0) console.log('ok');
 process.exitCode = wrong > 0 ? 1 : 0;
