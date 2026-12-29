@@ -1,0 +1,273 @@
+/// The exits of machine code, as they are kept.
+///
+/// A large program has 400,000 of them, and 4 in 100 are ever taken. As structs they took more memory than the machine code: 100 bytes each, and 8 for each
+/// value that one has to write home, five on average. So they are packed to about 20 bytes, one after the other, and those that are taken are unpacked for good
+/// (`ExitTable.ready`). Fields are written as the difference to what they are likely to be, in as few bytes as that needs. To find one, those before it in its
+/// group of `GROUP_EXITS` are read.
+namespace bode
+
+/// How many exits begin at a place that is known.
+priv const GROUP_EXITS: u64 = 8
+
+pub struct ExitTable {
+    /// By exit: its place in `ready`, or NONE.
+    places: Vec<u32> = []
+    ready: Vec<JitExit> = []
+    packed: Vec<u8> = []
+    /// Where groups begin in `packed`.
+    starts: Vec<u32> = []
+    /// The instructions of exits that are not those of the function.
+    odd: Vec<Op> = []
+    /// What the next exit is likely to be like.
+    last: ExitBefore = ExitBefore {}
+}
+
+/// The exit before, for the differences.
+priv struct ExitBefore {
+    fun: u32 = 0, owner: u32 = 0, deep: u32 = 0, pc: u32 = 0, depth: u32 = 0, label: u32 = 0, stub_depth: u32 = 0, k: i32 = 0
+    /// What it writes home.
+    saves: Vec<Saved> = []
+}
+
+// the first byte is `kind` + 8 * `why`, the next two are these bits
+priv const E_FUN: u32 = 1
+priv const E_FRESH: u32 = 2
+priv const E_FILLS: u32 = 4
+priv const E_GROWS: u32 = 8
+priv const E_ODD: u32 = 16
+priv const E_RESUME: u32 = 32
+priv const E_ALT: u32 = 64
+priv const E_STUB: u32 = 128
+priv const E_SITE: u32 = 256
+priv const E_SAVES: u32 = 512
+priv const E_BUILD: u32 = 1024
+priv const E_TAIL: u32 = 2048
+
+/// Writes `x` in groups of 7 bits, the lowest first.
+priv fn put_num(mut out: Vec<u8>, x: u32) {
+    let v = x
+    while v >= 128 { out.push((v & 127 | 128).to_u8()); v = v >> 7 }
+    out.push(v.to_u8())
+}
+/// The difference between two numbers, small whichever is larger.
+@overflow(wrap)
+priv fn put_diff(mut out: Vec<u8>, x: u32, before: u32) { let d = (x - before).cast_signed(); put_num(mut out, ((d << 1) ^ (d >> 31)).cast_unsigned()) }
+
+@inline
+priv fn read_num(b: Vec<u8>, mut at: u64) -> u32 {
+    let v: u32 = 0
+    let shift: u32 = 0
+    loop {
+        let x = b[at].to_u32()
+        at += 1
+        v = v | ((x & 127) << shift)
+        if x < 128 { return v }
+        shift += 7
+    }
+    v
+}
+@overflow(wrap)
+priv fn read_diff(b: Vec<u8>, mut at: u64, before: u32) -> u32 { let z = read_num(b, mut at); before + ((z >> 1) ^ (0 - (z & 1))) }
+
+/// Which parts of a value to write home say something: the register, and `disp`.
+priv fn has_reg(at: u8) -> bool { at == AT_REG || at == AT_XMM || at == AT_BOX || at == AT_MEM }
+priv fn has_disp(at: u8) -> bool { at == AT_MEM || at == AT_SLOT || at == AT_CONST }
+
+pub fn ExitTable.count(t: ExitTable) -> u64 { t.places.len() }
+
+/// Adds an exit; `odd` if its instruction is not the one that the function has there. `s` is the code that it will have, whose values to write home are `saves`,
+/// or with `again` those of the exit before.
+pub fn ExitTable.add(mut t: ExitTable, e: JitExit, odd: bool, s: Stub, saves: [Saved], again: bool) {
+    let id = t.places.len()
+    t.places.push(NONE)
+    let first = id % GROUP_EXITS == 0
+    if first {
+        t.starts.push(t.packed.len().to_u32())
+        t.last = ExitBefore {}
+    }
+    let bits: u32 = 0
+    if e.fun != t.last.fun || e.owner != t.last.owner || e.deep != t.last.deep { bits = bits | E_FUN }
+    if e.fresh { bits = bits | E_FRESH }
+    if e.fills { bits = bits | E_FILLS }
+    if e.grows { bits = bits | E_GROWS }
+    if odd { bits = bits | E_ODD }
+    if e.resume != 0 { bits = bits | E_RESUME }
+    if e.alt_pc != NONE || e.alt != 0 || e.alt_depth != 0 { bits = bits | E_ALT }
+    if s.label != 0 {
+        bits = bits | E_STUB
+        if s.id != 0 { bits = bits | E_SITE }
+        if first || !again { bits = bits | E_SAVES }
+        if s.build != NONE { bits = bits | E_BUILD }
+        if s.tail != NONE { bits = bits | E_TAIL }
+    }
+    t.packed.push(e.kind + e.why * 8)
+    t.packed.push((bits & 255).to_u8())
+    t.packed.push((bits >> 8).to_u8())
+    if bits & E_FUN != 0 { put_num(mut t.packed, e.fun); put_diff(mut t.packed, e.owner, e.fun); put_num(mut t.packed, e.deep) }
+    put_diff(mut t.packed, e.pc, t.last.pc)
+    put_diff(mut t.packed, e.depth, t.last.depth)
+    if odd { put_num(mut t.packed, t.odd.len().to_u32()); t.odd.push(e.op) }
+    if bits & E_STUB != 0 {
+        put_diff(mut t.packed, s.label, t.last.label)
+        t.last.label = s.label
+        put_diff(mut t.packed, s.depth, t.last.stub_depth)
+        t.last.stub_depth = s.depth
+        if bits & E_SITE != 0 { put_diff(mut t.packed, s.id, s.label) }
+        if bits & E_BUILD != 0 { put_num(mut t.packed, s.build) }
+        if bits & E_TAIL != 0 { put_num(mut t.packed, s.tail) }
+        if e.kind == JX_WAY { put_num(mut t.packed, s.from) } else if bits & E_SAVES != 0 {
+            put_num(mut t.packed, saves.len().to_u32())
+            let slot: u32 = 0
+            for i in 0..saves.len() {
+                let v = saves[i]
+                let at = v.how / 16
+                t.packed.push(v.how)
+                put_diff(mut t.packed, v.slot.to_u32(), slot)
+                slot = v.slot.to_u32() + 1
+                if has_reg(at) { t.packed.push(v.reg) }
+                if has_disp(at) {
+                    put_diff(mut t.packed, v.disp.cast_unsigned(), if at == AT_CONST { t.last.k.cast_unsigned() } else { 0 })
+                    if at == AT_CONST { t.last.k = v.disp }
+                }
+            }
+        }
+    }
+    if bits & E_RESUME != 0 { put_diff(mut t.packed, e.resume, t.last.label) }
+    if bits & E_ALT != 0 { put_diff(mut t.packed, e.alt_pc, e.pc); put_diff(mut t.packed, e.alt, t.last.label); put_num(mut t.packed, e.alt_depth) }
+    t.last.fun = e.fun
+    t.last.owner = e.owner
+    t.last.deep = e.deep
+    t.last.pc = e.pc
+    t.last.depth = e.depth
+}
+
+/// Exit `id`, whether its instruction is left out, and the code that it will have, whose values to write home are put in `saves`.
+priv fn ExitTable.unpack(t: ExitTable, id: u64, mut saves: Vec<Saved>) -> (JitExit, bool, Stub) {
+    let at = t.starts[id / GROUP_EXITS].to_u64()
+    let p = ExitBefore {}
+    let e = JitExit { fun: 0, owner: 0, deep: 0, pc: 0, kind: 0, why: 0, fresh: false, count: 0, op: .Nop, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false, grows: false }
+    let s = Stub { label: 0, id: 0, from: 0, to: 0, depth: 0, build: NONE, tail: NONE }
+    let plain = true
+    for _ in 0..id % GROUP_EXITS + 1 {
+        let kind = t.packed[at]
+        let bits = t.packed[at + 1].to_u32() | (t.packed[at + 2].to_u32() << 8)
+        at += 3
+        e = JitExit { kind: kind % 8, why: kind / 8, fresh: bits & E_FRESH != 0, fills: bits & E_FILLS != 0, grows: bits & E_GROWS != 0, op: .Nop, resume: 0, alt_pc: NONE, alt: 0, alt_depth: 0, ..e }
+        s = Stub { label: 0, id: 0, from: 0, to: 0, depth: 0, build: NONE, tail: NONE }
+        if bits & E_FUN != 0 { e.fun = read_num(t.packed, mut at); e.owner = read_diff(t.packed, mut at, e.fun); e.deep = read_num(t.packed, mut at) }
+        e.pc = read_diff(t.packed, mut at, e.pc)
+        e.depth = read_diff(t.packed, mut at, e.depth)
+        plain = bits & E_ODD == 0
+        if !plain { e.op = t.odd[read_num(t.packed, mut at).to_u64()] }
+        if bits & E_STUB != 0 {
+            p.label = read_diff(t.packed, mut at, p.label)
+            s.label = p.label
+            p.stub_depth = read_diff(t.packed, mut at, p.stub_depth)
+            s.depth = p.stub_depth
+            if bits & E_SITE != 0 { s.id = read_diff(t.packed, mut at, s.label) }
+            if bits & E_BUILD != 0 { s.build = read_num(t.packed, mut at) }
+            if bits & E_TAIL != 0 { s.tail = read_num(t.packed, mut at) }
+            if e.kind == JX_WAY { s.from = read_num(t.packed, mut at) } else if bits & E_SAVES != 0 {
+                saves.clear()
+                let slot: u32 = 0
+                for _ in 0..read_num(t.packed, mut at) {
+                    let how = t.packed[at]
+                    at += 1
+                    let place = how / 16
+                    let v = Saved { disp: 0, slot: 0, how, reg: 0 }
+                    slot = read_diff(t.packed, mut at, slot)
+                    v.slot = slot.to_u16()
+                    slot += 1
+                    if has_reg(place) { v.reg = t.packed[at]; at += 1 }
+                    if has_disp(place) {
+                        v.disp = read_diff(t.packed, mut at, if place == AT_CONST { p.k.cast_unsigned() } else { 0 }).cast_signed()
+                        if place == AT_CONST { p.k = v.disp }
+                    }
+                    saves.push(v)
+                }
+            }
+        }
+        if bits & E_RESUME != 0 { e.resume = read_diff(t.packed, mut at, p.label) }
+        if bits & E_ALT != 0 { e.alt_pc = read_diff(t.packed, mut at, e.pc); e.alt = read_diff(t.packed, mut at, p.label); e.alt_depth = read_num(t.packed, mut at) }
+    }
+    if e.kind != JX_WAY && s.label != 0 { s.to = saves.len().to_u32() }
+    (e, plain, s)
+}
+
+/// The place of exit `id` in `ready`.
+@inline
+pub fn Vm.jit_exit(mut vm: Vm, id: u64) -> u64 {
+    let k = vm.jit.exits.places[id]
+    if k != NONE { return k.to_u64() }
+    vm.jit_unpack_exit(id)
+}
+
+@inline(never)
+priv fn Vm.jit_unpack_exit(mut vm: Vm, id: u64) -> u64 {
+    let saves: Vec<Saved> = []
+    let (e, plain, s) = vm.jit.exits.unpack(id, mut saves)
+    e.coded = s.label != 0
+    if plain && e.kind == JX_STEP { e.op = vm.jit_op_at(vm.protos[vm.jit.funs[e.fun.to_u64()].proto.to_u64()].code_at.to_u64() + e.pc.to_u64()) }
+    let k = vm.jit.exits.ready.len()
+    vm.jit.exits.ready.push(e)
+    vm.jit.exits.places[id] = k.to_u32()
+    k
+}
+
+/// The code that exit `id` will have. The values that it writes home are put in `saves`.
+pub fn ExitTable.stub(t: ExitTable, id: u64, mut saves: Vec<Saved>) -> Stub { let (_, _, s) = t.unpack(id, mut saves); s }
+
+/// How many exits of each kind there are.
+pub fn ExitTable.kinds(t: ExitTable) -> [u64; 8] {
+    let n: [u64; 8] = [0; 8]
+    let saves: Vec<Saved> = []
+    for id in 0..t.count() { let (e, _, _) = t.unpack(id, mut saves); n[e.kind.to_u64()] += 1 }
+    n
+}
+
+pub fn ExitTable.clear(mut t: ExitTable) {
+    t.places.clear()
+    t.ready.clear()
+    t.packed.clear()
+    t.starts.clear()
+    t.odd.clear()
+    t.last = ExitBefore {}
+}
+
+test "exits come out of the table as they went in" {
+    let t = ExitTable {}
+    let plain = JitExit { fun: 3, owner: 3, deep: 0, pc: 10, kind: JX_STEP, why: JR_COLD, fresh: false, count: 0, op: .Nop, resume: 0, alt_pc: NONE, alt: 0, depth: 0, alt_depth: 0, done: false, fills: false, grows: false }
+    let none = Stub { label: 0, id: 0, from: 0, to: 0, depth: 0, build: NONE, tail: NONE }
+    let saves: Vec<Saved> = [
+        Saved { disp: 0, slot: 1, how: AT_REG * 16 + TY_OBJ, reg: 11 }, Saved { disp: -24, slot: 700, how: AT_MEM * 16 + TY_SOME, reg: 3 }, Saved { disp: -1, slot: 2, how: AT_CONST * 16 + TY_UNDEF, reg: 0 },
+        Saved { disp: 70000, slot: 3, how: AT_CONST * 16 + TY_STR, reg: 0 }, Saved { disp: 5, slot: 65535, how: AT_SLOT * 16, reg: 0 },
+    ]
+    let made: Vec<(JitExit, Stub, u64)> = []
+    for i in 0..40 {
+        let n = i.to_u32()
+        let e = JitExit { fun: if i % 5 == 0 { 70000 } else { 3 }, owner: 3 + n % 2, deep: n % 3, pc: 1000 - n * 20, kind: (n % 5).to_u8(), why: (n % 7).to_u8(), fresh: i % 2 == 0, fills: i % 3 == 0, grows: i % 4 == 0,
+            resume: if i % 3 == 1 { 4000000 + n } else { 0 }, alt_pc: if i % 6 == 0 { n } else { NONE }, alt: if i % 6 == 0 { 9000000 } else { 0 }, alt_depth: if i % 6 == 0 { 300 } else { 0 }, depth: n * n, ..plain }
+        let count: u64 = if i % 4 == 3 { 0 } else { 5 }
+        let s = if i % 7 == 0 { none } else { Stub { label: 5000000 - n * 100, id: if i % 2 == 0 { 4999000 } else { 0 }, from: 0, to: count.to_u32(), depth: n * 3, build: if i % 9 == 0 { 0 } else { NONE }, tail: if i % 9 == 1 { 200 } else { NONE } } }
+        if e.kind == JX_WAY && s.label != 0 { s.from = n * 1000; s.to = 0; count = 0 }
+        t.add(e, i % 11 == 0, s, saves.view_of()[0..count], false)
+        made.push((e, s, count))
+    }
+    // some more with the values of the one before
+    t.add(plain, false, Stub { label: 7, ..none }, saves.view_of(), false)
+    for _ in 0..12 { t.add(plain, false, Stub { label: 7, ..none }, saves.view_of(), true) }
+    let out: Vec<Saved> = []
+    for id in 0..40 {
+        let (e, is_plain, s) = t.unpack(id, mut out)
+        let (was, code, count) = made[id]
+        assert is_plain == (id % 11 != 0)
+        assert e == was
+        if code.label == 0 { code = none }
+        assert s == code
+        if s.label != 0 && e.kind != JX_WAY { assert out.len() == count; for i in 0..count { assert out[i] == saves[i] } }
+    }
+    for id in 40..53 {
+        let (_, _, s) = t.unpack(id, mut out)
+        assert s.to == 5 && out.len() == 5 && out[4].slot == 65535 && out[3].disp == 70000
+    }
+}

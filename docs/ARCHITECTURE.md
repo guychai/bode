@@ -150,8 +150,7 @@ several runs, taking turns). Measure before and after a change to anything below
   environments everywhere, and a new one in each round of a loop. The parser notes for each name in how many functions and classes the deepest variable
   of that name stands, and if one is assigned to (`StrPool.marks`): most functions then need no look at their insides (`names_below`, `is_once`).
 - **Parsing** is a large part of every program that loads much, so a token costs a few comparisons: names, spaces and comments are read in one go, and keywords are the first
-  names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`), as trees stay until the functions in
-  them have been compiled.
+  names of the pool, so that they are told by number. A node takes 24 bytes (`ast.blood`).
 - **Iteration** of built-in iterators takes values without result objects (`iter_step`). Where only the library's iterators can be met, there is no iterator
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
@@ -167,6 +166,11 @@ several runs, taking turns). Measure before and after a change to anything below
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
   those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
   wait, `never` none; the suites have to pass with both.
+  The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
+  parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
+  still finds its tree. What the
+  body needs from around it has to be in `FuncNode` (`note_body`). A function whose parameters hold functions or classes does not wait, and neither
+  does one that takes names for traces from around it. Programs in TypeScript, whose text changes after parsing, keep their trees; `BODE_DEFER=keep` does it for all.
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
@@ -1376,6 +1380,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_asm` | The encoder: instructions as methods, labels. It knows nothing of JavaScript. Its tests compare with what GNU as makes |
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
+| `jit_exits` | The exits of machine code that exists, packed |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
@@ -1400,7 +1405,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 - `JX_WAY`: a branch or a fallback that nobody has taken yet (next paragraph).
 
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
-to `lazy_way` in the shared code, and a note in `vm.jit.stubs` and `saves` of what it has to write home. The first time it is taken, `jit_write_exit` writes its code and
+to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
 `late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Not so in code that became a part of another function. A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
@@ -1614,6 +1619,7 @@ of children come last in a turn either way.
 
 - **`--prof`** (`lib/internal/profile_log.js`) writes the samples of the profiler as a log in V8's format while the program runs, and
   `--prof-process` (`lib/internal/main/prof_process.js`) reports on such logs. Functions of bode have no address, so each gets a range that no code is in.
+- **`BODE_HEAP=census`** (`heap_census.blood`) tells what lives at the end, before and after a full collection: objects by kind, their values, texts and code.
 - **`BODE_HEAP=parts`** (`heap_report.blood`) says at the end what the memory of the process went to: objects, properties, texts, tables of keys, syntax trees, records of
   machine code. *Room* is what the tables have beyond that, most of which was never touched.
 - **`--trace-promises`** is `lib/internal/trace_promises.js`, on top of the hooks for promises.
