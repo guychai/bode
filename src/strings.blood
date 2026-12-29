@@ -47,6 +47,8 @@ pub struct StrBuf {
     units: Vec<u16>
     /// Length of the longest living string in it, counted by the collector. (An array so that it has an address: `units` is right before it.)
     live: [u32; 1] = [0]
+    /// How many units the living ones needed at the collection before.
+    before: u32 = 0
 }
 
 impl bind.Pack for StrBuf {
@@ -372,10 +374,7 @@ pub fn Vm.concat(mut vm: Vm, a: u32, b: u32) -> Value needs { Io } fails { Throw
     // what grows, or is put together over and over, needs room for that
     if vm.ends_buffer(a) {
         let buf = vm.strs[a.to_u64()].at[0].to_u64()
-        if vm.str_bufs[buf].units.cap() < la + lb {
-            vm.allocs += la / 256
-            vm.str_bufs[buf].units.reserve(std.num.max(lb, la / 2))
-        }
+        vm.reserve_buf(buf, lb)
     }
     if vm.strs[a.to_u64()].at == [NONE, WAS_LINKED] { let _ = vm.to_buffer(a, la + lb) }
     vm.link(a, b)
@@ -419,7 +418,7 @@ priv fn Vm.grow(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
     if vm.ends_buffer(a) { return vm.append(vm.strs[i].at[0], b) }
     if !vm.is_link(a) {
         if vm.strs[i].at[0] == NONE && (vm.strs[i].len.to_u64() <= BUFFER_AT_ONCE || vm.strs[i].at[1] == WAS_LINKED) {
-            let buf = vm.to_buffer(a, 0)
+            let buf = vm.to_buffer(a, vm.str_len(a) + vm.str_len(b))
             return vm.append(buf, b)
         }
         if vm.strs[i].at[1] & PART_OF != 0 && vm.strs[i].len.to_u64() <= BUFFER_AT_ONCE {
@@ -455,22 +454,55 @@ priv fn Vm.grow(mut vm: Vm, a: u32, b: u32) -> Value needs { Units } {
     made
 }
 
+/// Buffers get their room back from this many units on.
+const ROOM_FROM: u64 = 1024
+
+/// Makes room in a buffer for `n` more units. A buffer that is full gets twice its room, so that a text which grows is not copied often. It counts as allocated, also
+/// what nobody uses yet: many texts with much room are not to wait for a collection until the memory is full.
+priv fn Vm.reserve_buf(mut vm: Vm, buf: u64, n: u64) {
+    let had = vm.str_bufs[buf].units.cap()
+    if vm.str_bufs[buf].units.len() + n <= had { return }
+    vm.str_bufs[buf].units.reserve(n)
+    vm.allocs += (vm.str_bufs[buf].units.cap() - had) / 128
+}
+
+/// After a collection, when `live` units of a buffer are still used: gives back what is more than that much again, and all of the room if nothing came since the one before.
+pub fn Vm.trim_buf(mut vm: Vm, buf: u64, live: u64) needs { Io } {
+    let room = if live == vm.str_bufs[buf].before.to_u64() { 0 } else { live }
+    vm.str_bufs[buf].before = live.to_u32()
+    let cap = (live + room + ROOM_FROM - 1) & ~(ROOM_FROM - 1)
+    if vm.str_bufs[buf].units.cap() < cap + ROOM_FROM || vm.jit.layout.packed == 0 { return }
+    // (`realloc` makes less of a block where it is. A vector is its address, its length and its room, and Blood has GUARD_BYTES behind it)
+    let realloc = Native.dlsym(0, c"realloc")
+    if realloc == 0 { return }
+    let at = Native.place_of_numbers(vm.str_bufs[buf].live[0..1], 1, 0, 0) - 24
+    let p = Native.call2(realloc, peek64(at), cap * 2 + GUARD_BYTES)
+    if p != 0 { poke64(p + cap * 2, 0); poke64(at, p); poke64(at + 16, cap) }
+}
+
 /// The string of all that is in buffer `buf` and of `b`, which is put there.
 priv fn Vm.append(mut vm: Vm, buf: u32, b: u32) -> Value needs { Units } {
     let len = vm.str_bufs[buf.to_u64()].units.len().to_u32() + vm.strs[b.to_u64()].len
     // (possibly of the same buffer)
     let more = vm.units(b)
     vm.allocs += more.len() / 128
+    vm.reserve_buf(buf.to_u64(), more.len())
     vm.str_bufs[buf.to_u64()].units.append_copy(more)
     vm.add_str(JsStr { own: [], len, at: [buf, 0], atom: false, free: false })
 }
 
-/// Makes the units that `a` has for itself the start of a buffer, with room for `n` units and more if `n` is not 0.
+/// Makes the units that `a` has for itself the start of a buffer, with room for `n` units and an eighth more: many texts get something short at their end once, and
+/// nothing after that. One that does grow gets more room the next time (`reserve_buf`).
 priv fn Vm.to_buffer(mut vm: Vm, a: u32, n: u64) -> u32 {
     let i = a.to_u64()
     // (atoms are looked up by the units they have for themselves)
-    let u = if vm.strs[i].atom { vm.allocs += vm.str_len(a) / 128; vm.strs[i].own.view_of().to_vec() } else { std.mem.take(mut vm.strs[i].own) }
-    if n > 0 { let want = std.num.max(n, u.len() + u.len() / 2); u.reserve(want - u.len()); vm.allocs += want / 128 }
+    let u = if vm.strs[i].atom { vm.strs[i].own.view_of().to_vec() } else { std.mem.take(mut vm.strs[i].own) }
+    if u.cap() < n {
+        let more: Vec<u16> = Vec.with_capacity(n + n / 8)
+        more.append_copy(u)
+        vm.allocs += more.cap() / 128
+        u = more
+    }
     let buf = vm.new_str_buf(move u)
     if !vm.strs[i].atom { vm.strs[i].at = [buf, 0] }
     buf

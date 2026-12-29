@@ -117,6 +117,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **The collector** follows links and parts after all other marking, in one pass over `vm.str_links` from the newest to the oldest (`mark_links`). That suffices since what
   a string refers to is always older than the string. A new way to make links must push them there, in this order. When a text is only kept by parts of less than a
   quarter of its length, these get copies and the text goes.
+- **The room of a buffer** is there so that a text can grow without being copied each time: a full buffer gets twice its room (`reserve_buf`). But most texts get something short at
+  their end once and never again, so a text that becomes a buffer only gets an eighth more (`to_buffer`), and collections give room back (`trim_buf`): what is more than the living text
+  again, and all of it once the text has not changed from one collection to the next. Room counts towards the next collection and for the limit of the heap like text does.
+  `tests/smoke/joined_memory.js` bounds what such texts take. What such a change does to memory shows in the mean over texts from one length up to twice that, not in one length:
+  each way of growing suits some lengths.
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
   no such code yet (`vm.jit.flat == 0`), no links and parts are made.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
