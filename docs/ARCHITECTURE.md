@@ -261,6 +261,11 @@ take very different amounts:
 
 ## Built-ins
 
+- **The library's globals:** Node's own code does not notice when a program replaces `Promise`, `setTimeout` or `Map`. Once the library is loaded, `sys.keepGlobals()` lets the global names
+  in its functions mean the values of that time (`Vm.keep_globals`). That is for names only: a method that a program replaces on a prototype, or a property that it puts on `Object.prototype`, does
+  reach the library. Tables that are asked with a program's keys, and objects of options, therefore have `__proto__: null`.
+- **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
+
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
 `N_ARRAY=300`, …, see builtins.blood). `call_native` routes each range to that module's
 `native_*` function, which matches on the id. To add a module:
@@ -639,7 +644,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
   and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
-- **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex.
+- **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex. `Atomics.waitAsync` (`src/waits.blood`): the process has one list of all who
+  wait so, by the number of the buffer, which stands in its memory, since each engine has it at another address. `notify` takes them from there and wakes their loops.
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
   relies on that gives up the rights of root. `tools/roottest.sh`, which needs root, compares it with Node.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
@@ -1700,6 +1706,10 @@ of children come last in a turn either way.
   using `import()` get their real path through `--script-path`.
 - `tests/test262/passing.txt` is the committed baseline. Run `--compare` before committing an
   engine change, and refresh the baseline with `--save` when the pass count goes up.
+- `node tools/suitetest.mjs [names]` runs the test suites of npm packages, as their authors run them, first with Node and then with bode, and prints each test whose result
+  is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
+  the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
+  with both programs.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong

@@ -40,7 +40,7 @@ export const SUITES = {
   chokidar: { version: '6.0.1', repo: 'paulmillr/chokidar', commit: '21f5a565bf7311bc6b1ab094c968ebceecc6f94b', prepare: [['npm', 'run', 'build']], run: [['marks', 'node', 'index.test.js']], marks: /^(?<id>chokidar.*?) (?<mark>[✓✗☓×✖])/gm },
   minimist: { version: '1.2.8', repo: 'minimistjs/minimist', commit: '6901ee286bc4c16da6830b48b46ce1574703cea1', run: [['tape', 'test/**/*.js']] },
   underscore: { version: '1.13.9', repo: 'jashkenas/underscore', commit: '5c1e5f686f8500af9c9d15614ed60289d6d35d6b', prepare: [['npm', 'run', 'prepare-tests']], run: [['printed', 'node', 'node_modules/qunit/bin/qunit.js', 'test/']] },
-  ramda: { version: '0.33.0', repo: 'ramda/ramda', commit: '6269c51c4d20cd7639ee08ea9d7ea152c23b6e99', prepare: [['npm', 'run', 'build']], run: [['mocha', '--require', '@babel/register', 'test/**/*.js']] },
+  ramda: { version: '0.33.0', repo: 'ramda/ramda', commit: '6269c51c4d20cd7639ee08ea9d7ea152c23b6e99', prepare: [['npm', 'run', 'build']], run: [['mocha', '--require', '@babel/register', 'test/*.js']], env: { BABEL_ENV: 'cjs' } },
   rxjs: { version: '7.8.2', repo: 'reactivex/rxjs', commit: 'e5351d02e225e275ac0e497c7b66eaa5f0c88791', install: MOCHA_11, run: [['mocha', '--config', 'spec/support/.mocharc.js', 'spec/**/*-spec.ts']], env: { TS_NODE_PROJECT: 'tsconfig.mocha.json' }, limit: 600 },
   marked: { version: '18.4.5', repo: 'markedjs/marked', commit: '3ce271c1048aa788e3c7225f9e523c9932e7db89', prepare: [['npm', 'run', 'build:esbuild']], run: [['test', 'test/unit/*.test.js'], ['test', 'test/run-spec-tests.js']] },
   dayjs: { version: '1.11.23', repo: 'iamkun/dayjs', commit: '4549b8d03307891143e8a50d39fcdab1f16f77cf', run: [['jest']] },

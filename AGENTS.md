@@ -69,6 +69,7 @@ node tools/smoketest.mjs                                  # tests/smoke, also wi
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
+node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node

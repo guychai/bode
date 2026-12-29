@@ -86,7 +86,7 @@ function run(command, options, file, limit) {
   });
 }
 /** A command may have patterns for files, which are looked up in the tree. */
-const expand = (command, tree) => command.flatMap((a) => (/[*{]/.test(a) && a[0] !== '-' ? fs.globSync(a, { cwd: tree }).sort() : [a]));
+const expand = (command, tree) => command.flatMap((a) => (/^[^- ][^ ]*[*{]|^[*{]/.test(a) && !a.includes(' ') ? fs.globSync(a, { cwd: tree }).sort() : [a]));
 
 /** The tree of a package, installed and built. Made again only when its entry changes. */
 async function prepare(name) {
