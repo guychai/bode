@@ -48,6 +48,9 @@ write('hosts', '127.0.0.1 localhost test\n::1 localhost ip6-localhost\n');
 write('nsswitch.conf', 'passwd: files\ngroup: files\nhosts: files dns\n');
 write('resolv.conf', fs.readFileSync('/etc/resolv.conf', 'utf8'));
 
+/** Older versions of bubblewrap have no overlays: a run then gets a copy of the tree. */
+const OVERLAYS = String(spawnSync('bwrap', ['--help']).stdout).includes('--tmp-overlay');
+
 /** The arguments of bubblewrap: `exe` becomes `node` in PATH, `tree` the folder at work. */
 function sandbox({ exe, tree, keep, network, env = {}, out }) {
   // (bluebird wants to be in a folder of its name)
@@ -63,7 +66,8 @@ function sandbox({ exe, tree, keep, network, env = {}, out }) {
     '--symlink', '../lib/node_modules/npm/bin/npm-cli.js', '/opt/node/bin/npm', '--symlink', '../lib/node_modules/npm/bin/npx-cli.js', '/opt/node/bin/npx',
     '--ro-bind', HERE, '/suites', '--dir', '/home/test');
   if (keep) a.push('--bind', tree, work, '--bind', path.join(o.dir, 'npm'), '/home/test/.npm');
-  else a.push('--overlay-src', tree, '--tmp-overlay', work);
+  else if (OVERLAYS) a.push('--overlay-src', tree, '--tmp-overlay', work);
+  else a.push('--bind', tree, work);
   if (out) a.push('--bind', out, '/out');
   if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
   const all = { PATH: `${work}/node_modules/.bin:/opt/node/bin:/usr/bin:/bin`, HOME: '/home/test', USER: 'test', LANG: 'C.UTF-8', TZ: 'UTC', CI: '1', NO_COLOR: '1', SHELL: '/bin/sh',
@@ -73,7 +77,15 @@ function sandbox({ exe, tree, keep, network, env = {}, out }) {
   return a;
 }
 /** Runs a command, which gets `limit` seconds. What it prints goes to `file`. */
-function run(command, options, file, limit) {
+async function run(command, options, file, limit) {
+  if (options.keep || OVERLAYS) return start(command, options, file, limit);
+  const copy = `${options.tree}-${path.basename(options.out)}`, tree = path.join(copy, path.basename(path.dirname(options.tree)), 'tree');
+  fs.rmSync(copy, { recursive: true, force: true });
+  fs.mkdirSync(path.dirname(tree), { recursive: true });
+  spawnSync('cp', ['-a', '--reflink=auto', options.tree, tree], { stdio: 'inherit' });
+  try { return await start(command, { ...options, tree }, file, limit); } finally { fs.rmSync(copy, { recursive: true, force: true }); }
+}
+function start(command, options, file, limit) {
   return new Promise((resolve) => {
     fs.appendFileSync(file, `$ ${command.join(' ')}\n`);
     const fd = fs.openSync(file, 'a');
@@ -96,7 +108,9 @@ async function prepare(name) {
   fs.rmSync(at, { recursive: true, force: true });
   fs.mkdirSync(tree, { recursive: true });
   const step = async (command, network, env) => {
-    const code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
+    let code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
+    // (a server that did not answer)
+    if (code !== 0 && network) code = await run(command, { exe: NODE, tree, keep: true, network, env }, log, 600);
     if (code !== 0) throw new Error(`${command.join(' ')}: ${code}\n${fs.readFileSync(log, 'utf8').slice(-3000)}`);
   };
   const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', ...a], true);
@@ -192,6 +206,7 @@ function differences(name, node, bode) {
 }
 
 if (o.in) {
+  if (!OVERLAYS) { console.error('--in needs a bubblewrap with overlays, 0.11 or later'); process.exit(2); }
   const { tree } = await prepare(o.in);
   for (const [who, exe] of [['node', NODE], ['bode', o.bin]]) {
     console.log(`--- ${who}`);
