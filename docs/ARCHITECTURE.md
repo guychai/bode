@@ -309,8 +309,8 @@ and the next look at `check_deadline` ends the program with V8's message and SIG
 If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may take half of what is left of it, and no more room is asked for in the table of objects
 (`Vm.pace_to_memory`).
 
-- **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of more
-  than `BIG_LIST` elements, tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
+- **What grows has to be counted.** Collections, and with them the limit, only come when `vm.allocs` grows. An object is one; lists of 16 elements
+  and more (`BIG_LIST`), tables of Maps and Sets, long strings and buffers add to it by their size (`big_list_cost`, `count_growth`). A new
   kind of storage that a program can make large without making objects must do the same, or the machine runs out of memory first.
 - There is no way to recover when `malloc` itself fails: that is a trap in Blood's library.
 - `Vm.collect` (`node_memory.blood`) notes time, sizes and cause of each collection while somebody listens; `lib/internal/gc_events.js` turns the
