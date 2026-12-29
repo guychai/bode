@@ -6,7 +6,7 @@
 //
 // The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
 // --reuse takes the results that Node had the last time; --prepare only fetches, installs and builds; --again runs what differs once
-// more, and counts only what differs both times; --show prints what the tests said that differ, and what a suite printed of which nothing ran.
+// more, or up to three times if Node's own runs differ, and counts only what differs each time; --show prints what the tests said that differ, and what a suite printed of which nothing ran.
 //
 // All of this is the code of others, so it runs in bubblewrap, which shows it neither the home folder nor the environment of whoever
 // runs this. The network is there only while packages are installed, and then no code of theirs runs (`--ignore-scripts`). Their builds
@@ -231,11 +231,15 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
     const before = path.join(place.at, 'node.json');
     let node = o.reuse && fs.existsSync(before) ? JSON.parse(fs.readFileSync(before, 'utf8')) : await results(name, NODE, 'node', place);
     let bode = await results(name, o.bin, 'bode', place), found = differences(name, node, bode);
-    if (found.length > 0 && o.again) {
-      const first = new Set(found.map((d) => d[0]));
+    // (up to three times more while Node's own runs do not agree: a suite may end early on a busy machine)
+    for (let times = 0; found.length > 0 && o.again && times < 3; times++) {
+      const first = new Set(found.map((d) => d[0])), old = node;
       node = await results(name, NODE, 'node', place);
       bode = await results(name, o.bin, 'bode', place);
       found = differences(name, node, bode).filter((d) => first.has(d[0]));
+      const unlike = differences(name, old, node);
+      if (unlike.length === 0) break;
+      if (o.show) for (const [id, x, y] of unlike.slice(0, 20)) console.log(`  ${name}, Node's own runs: ${x} | ${y}  ${id}${[old, node].map((r) => r.tests.find((t) => t[0] === id && t[1] === 'fail')?.[2]).filter(Boolean).map((e) => `\n${e.replace(/^/gm, '      ')}`).join('')}`);
     }
     const count = (r, s) => r.tests.filter((t) => t[1] === s).length;
     // (nothing that passes with Node: then the entry in the list is wrong, and says nothing about bode)
