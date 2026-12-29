@@ -11,3 +11,39 @@ for (const name in cases) { const [f, wanted] = cases[name]; for (let i = 0; i <
 // one place that gets functions of both, in turns and late
 const list = (f) => f(o);
 for (let i = 0; i < 6000; i++) { const inner = i > 3000 ? i % 3 === 0 : i > 2900; strictEqual(getPrototypeOf(list(inner ? I.keys : Object.keys)) === (inner ? I.List : Array).prototype, true, `round ${i}`); }
+
+const assert = require('assert');
+// functions bound with the `bind` of either context, called, called by way of `call`, and used with `new`: hot, and with functions of both contexts in turn
+const N = 3000;
+const there = vm.runInContext(`({ bind: Function.prototype.bind, call: Function.prototype.call, proto: Function.prototype, Object, Array,
+  f: function (a, b) { return [this, a, b]; }, C: class { constructor(a, b) { this.a = a; this.b = b; this.t = new.target; } }, has: Object.prototype.hasOwnProperty, slice: Array.prototype.slice, keys: Object.keys })`, vm.createContext({}));
+const here = { bind: Function.prototype.bind, call: Function.prototype.call, proto: Function.prototype, Object, Array,
+  f: function (a, b) { return [this, a, b]; }, C: class { constructor(a, b) { this.a = a; this.b = b; this.t = new.target; } }, has: Object.prototype.hasOwnProperty, slice: Array.prototype.slice, keys: Object.keys };
+const realms = [here, there];
+function made(bind, f, self, x) { return bind.call(f, self, x); }
+function direct(f, self, x) { return f.bind(self, x); }
+for (const own of realms) for (const by of realms) {
+  for (let i = 0; i < N; i++) {
+    const self = { i }, b = made(by.bind, own.f, self, i), d = direct(own.f, self, i);
+    assert.strictEqual(Object.getPrototypeOf(b), own.proto); assert.strictEqual(Object.getPrototypeOf(d), own.proto);
+    assert.strictEqual(b.name, 'bound f'); assert.strictEqual(b.length, 1);
+    const r = b(7), q = by.call.call(d, null, 8);
+    assert(r[0] === self && r[1] === i && r[2] === 7 && q[0] === self && q[2] === 8);
+    assert.strictEqual(Object.getPrototypeOf(r), own.Array.prototype);
+    const K = made(by.bind, own.C, null, i), o = new K(5), twice = new (direct(K, null, 6))(9);
+    assert(o.a === i && o.b === 5 && o.t === own.C && o instanceof own.C && o instanceof K && !('prototype' in K));
+    assert(twice.a === i && twice.b === 6 && twice.t === own.C && Object.getPrototypeOf(twice) === own.C.prototype);
+  }
+}
+// native functions of both, bound to `call`, in the same places
+const uncurry = (own, by, f) => by.bind.call(own.call, f);
+for (const by of realms) {
+  const has = realms.map((o) => uncurry(o, by, o.has)), slice = realms.map((o) => uncurry(o, by, o.slice)), keys = realms.map((o) => by.bind.call(o.keys, null));
+  for (let i = 0; i < N; i++) {
+    const k = i & 1;
+    assert(has[k]({ a: 1 }, 'a') && !has[k]({ a: 1 }, 'b'));
+    assert.strictEqual(slice[k]([1, 2, 3], 1).length, 2);
+    assert.strictEqual(Object.getPrototypeOf(keys[k]({ a: 1 })), realms[k].Array.prototype);
+  }
+  for (const k of [0, 1]) for (let i = 0; i < N; i++) assert.strictEqual(Object.getPrototypeOf(keys[k]({ a: i })), realms[k].Array.prototype);
+}
