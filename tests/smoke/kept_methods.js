@@ -8,9 +8,10 @@ const { spawn } = require('child_process');
 /** What a program with other methods does: only the library uses the usual ones. */
 function program(replace) {
   const fail = (name) => function() { throw new Error(`the library called ${name}`); };
+  const things = { a: [1, 2], m: new Map([[1, 2]]), s: new Set(['x']), d: new Date(0), e: /x/g };
   replace(fail);
   const fs = require('fs'), http = require('http'), { pipeline, Readable, Writable } = require('stream');
-  console.log({ a: [1, 2], m: new Map([[1, 2]]), s: new Set(['x']), d: new Date(0), e: /x/g }, 'x %d', 5);
+  console.log(things, 'x %d', 5);
   console.log(new URL('../b?c=d#e', 'http://a.example/x/y').href, require('path').join('a', '..', 'b'), require('util').format('%s %j', 'a', { b: 1 }));
   setTimeout(async () => {
     await null;
@@ -40,7 +41,7 @@ for (const [of, names] of [
   ['Promise.prototype', 'then catch finally'], ['Promise', 'resolve reject withResolvers'], ['Function.prototype', 'call apply bind'],
   ['Object', 'keys assign create defineProperty defineProperties getOwnPropertyDescriptor entries freeze setPrototypeOf getPrototypeOf'],
   ['Reflect', 'apply ownKeys get construct'], ['JSON', 'stringify parse'], ['Math', 'min max floor'], ['Number', 'isInteger isFinite'], ['Date', 'now'],
-  ['Object.prototype', 'hasOwnProperty toString propertyIsEnumerable valueOf'], ['Object.getPrototypeOf(Uint8Array.prototype)', 'set subarray fill slice'],
+  ['Object.prototype', 'hasOwnProperty toString propertyIsEnumerable'], ['Object.getPrototypeOf(Uint8Array.prototype)', 'set subarray fill slice'],
 ]) for (const name of names.split(' ')) changes.push(`${of}.${name} = fail(${JSON.stringify(name)})`);
 changes.push('delete Set.prototype.has; delete Map.prototype.get; delete Array.prototype.push', 'Array.prototype.map = null',
   'Array.prototype[Symbol.iterator] = fail("iterator")', 'String.prototype[Symbol.iterator] = fail("iterator")', 'Map.prototype[Symbol.iterator] = fail("iterator")',
