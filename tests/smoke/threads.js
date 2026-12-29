@@ -1,5 +1,5 @@
 'use strict';
-// Workers as threads of the process (BODE_THREADS=1, src/thread.blood): what threads could take from each other, and what is refused.
+// Workers as threads of the process (src/thread.blood): what threads could take from each other, and what is refused.
 // Starts itself again with the switch on.
 //
 //   ./bode tests/smoke/threads.js
@@ -81,7 +81,7 @@ const open = () => fs.readdirSync('/proc/self/fd').length;
 
 if (!isMainThread) { inThread[workerData?.what]?.(); return; }
 if (process.env.KEEP !== 'main') {
-  const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: '1,log', KEEP: 'main', TZ: 'Asia/Tokyo' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
+  const r = require('child_process').spawnSync(process.execPath, ['--expose-gc', '--experimental-ffi', '--no-warnings', __filename], { env: { ...process.env, BODE_THREADS: 'log', KEEP: 'main', TZ: 'Asia/Tokyo' }, stdio: ['ignore', 'inherit', 'pipe'], encoding: 'utf8' });
   process.stderr.write(r.stderr);
   // the only descriptors that the wrong side tried to close are those of the test below
   assert.strictEqual(r.stderr.split('\n').filter((l) => /not this thread's to close/.test(l)).length, 4);
