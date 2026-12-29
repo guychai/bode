@@ -125,7 +125,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 - **Very long texts**: two of about one length are linked without room for more behind the first, and the link counts for the collector when it is made. Put together it takes much
   memory at once, and what is dead has to be gone before that. `repeat` makes a long text of such links.
   A few looks into the middle of one go down to the piece that has the characters (`Vm.look_inside`); only who looks often has it put together.
-- What lies on the native stack is taken for texts in use (`pin_texts`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
+- What lies on the native stack is taken for texts in use (`pin_stack`), also what an instruction left there that ended long ago. So a text or two that nobody has any more can
   live on until such an instruction runs again: with texts of 100 MB that shows.
 - `tools/jitfuzz.mjs --texts` makes programs that mostly join, cut and read strings.
 - `tests/smoke/strings.js` compares strings that are links with the same ones put together, and both ways to take things apart.
@@ -222,6 +222,9 @@ take very different amounts:
   which `throw_syntax` turns into a `RangeError`.
 - Calls between JavaScript functions take no native stack; `vm.max_frames` limits them. `--stack-size` moves both
   limits, and each worker has its own. With a limit on address space the default stack takes a small part of that.
+- A built-in function that calls JavaScript takes 3 to 10 KB of the native stack a level, in V8 1.3. Such calls end at `vm.call_floor`, where 32 MB are in
+  use (`Vm.call_check` in `invoke`): deeper than in Node by any way, but a program that calls itself without end through `push`, a getter or `toString` is not
+  twenty times as deep. The parser and what goes through nested values have the whole stack.
 - V8 has the arguments of a call on its stack, so that `f(...list)`, `apply` and their like fail with more than 125,952 (`Vm.args_check`; it goes by `--stack-size`, too). bode
   has room for more but does the same: programs count on the error, and `lib/` must not spread lists of any length either.
 - Where V8 has no limit, there is a loop with a list of its own instead: sums and `&&` of any length (`1+1+…`),
@@ -287,11 +290,13 @@ Marking runs only at safepoints (calls, backward jumps, closure creation) once
 `vm.allocs >= vm.gc_threshold`. Roots: the stack, frames, handlers, `vm.intr`, the global,
 global lexicals, jobs, templates, generator saves, `vm.handles`, and what a native has in its
 local variables: numbers on the native stack and in the registers that are those of living
-objects, strings or BigInts keep them (`pin_objects`, `pin_stack`). **What is in a `Vec` is not found: a native that holds a list
+objects, strings or BigInts keep them (`stack_numbers` goes over the stack once and notes each number in a bitmap, from which
+`pin_objects` and `pin_stack` take theirs). Deep recursion makes that stack tens of megabytes long, so its size counts for when the next
+collection comes, like the living objects do. **What is in a `Vec` is not found: a native that holds a list
 of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
 stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
-handles after the native returns.
+handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
 
 ### The dead
 
@@ -661,6 +666,11 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   with its engine. Closing one of another thread gives `EBADF`, and `BODE_THREADS=log` prints a line for it: such a line without
   a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
+- **No engine ends before the threads that it started.** A thread tells of its end by writing to a descriptor of its parent, which frees the thread's block (`EN_*`) then. If the parent were gone,
+  that number could be another worker's socket or end by now: messages would be garbled, and blocks freed while a thread starts with them. `terminate()` can stop the parent's JavaScript
+  after any call, also the one that has just started or joined a thread, and with a full heap no JavaScript runs at all. So the engine itself has the list (`children`), and `end_threads` stops
+  them and waits, on all ways. `EN_STOP` tells them, and their socket is shut down if they wait for something. `tests/smoke/worker_parents.js` and `tools/threadstress.mjs` look for threads
+  and descriptors that are left.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
   own (`Vm.release`; a new kind of memory known by its address alone has to be added there). The thread ends with its engine, as only
   then what Blood's allocator keeps for it goes back; the last one waits ten seconds for another engine first. Free memory of the C library goes back to the system when half of
@@ -1600,6 +1610,23 @@ way begins, on every way into a version, and after each instruction that wrote i
 what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
 suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
 what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
+
+| What is believed | What has to be so |
+|---|---|
+| A slot has a place | There is a value of a possible kind, and the object, string or symbol that it names exists |
+| Its type, `bits` | The value is of that type; an integer has no fraction, is not -0 and is at most 2^`bits` |
+| It is not `dirty` | Its home has the same value |
+| `from`, `AT_SLOT` | It is the same value as in the local, constant object or property of that name, and as in all others of that name |
+| A local is dead | Nobody reads it: its home is spoiled |
+| `seen` | What is on top is what that property holds |
+| ADDR, ELEMS, BYTES, UNITS, ENV | The registers have the address and the length; ELEMS is an array, BYTES a typed array of that kind and with a fixed length |
+| SHAPE, SAME, FUN, ARRAY, PLAIN, COLL | The object has this shape, is this object, a closure of this function and realm, an array, an ordinary object, a map or set or iterator of this kind |
+| WHOLE, LIST | The array is as long as it has elements; for LIST just so many, none missing, with the room that is promised |
+| OPEN | The object is extensible, no prototype that something depends on, and has the room |
+| NUM, HAS | The property is that integer, also in the register; it is that object |
+| ROOT, GLOBAL, EPOCH, ROOM | The outermost scope is this one; the global name is that property (and can be written); nothing changed `vm.epoch`; there is room for frames |
+
+`WAS` says what was, so there is nothing to compare. What is *not* looked at: the values that a piece holds in registers of its own in the middle of an instruction, and shared code (`vm.jit.list`, barriers).
 
 **Handlers.** The start of a `try` is only noted (`c.tries`); it goes to `vm.handlers` before something that can throw or leave.
 
