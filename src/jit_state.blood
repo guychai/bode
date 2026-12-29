@@ -78,7 +78,7 @@ pub const CA_ADDR: u8 = 0
 pub const CA_SHAPE: u8 = 1
 /// It is an array: `r1` the address of its elements, `r2` how many there are.
 pub const CA_ELEMS: u8 = 2
-/// It is a typed array of elements of kind `v`: `r1` the address of the first, `r2` how many there are.
+/// It is a typed array of elements of kind `v`: `r1` the address of the first, `r2` how many there are, or NO_REG when only CA_BESIDE has that.
 pub const CA_BYTES: u8 = 3
 /// `r1` is the address of the variables in the scope `slot` levels up.
 pub const CA_ENV: u8 = 4
@@ -114,17 +114,27 @@ pub const CA_PLAIN: u8 = 17
 /// The outermost scope of the function `slot` >> 16 levels down is `v`.
 pub const CA_ROOT: u8 = 18
 
+/// The two numbers of CA_BYTES are also in memory, in pair `v` & 7 of WORDS_BESIDE; `v` >> 3 is the kind. To find them takes a dozen checks, so they are put there when their
+/// registers are needed for something else. It holds as long as CA_BYTES would.
+pub const CA_BESIDE: u8 = 19
+/// It is a typed array with at least `v` elements, and what CA_BYTES says is so, wherever that is noted.
+pub const CA_LEAST: u8 = 20
+
 /// The object's property number `v` is an integer of 31 bits (`Slot.bits`: 2^31 itself is one), which is also in `r1`.
-pub const CA_NUM: u8 = 19
+pub const CA_NUM: u8 = 21
 /// The object's property number `v` is the object known as `is`. What is known of that one holds for the property then, without reading it again.
-pub const CA_HAS: u8 = 20
+pub const CA_HAS: u8 = 22
 /// The object's property number `v` is a number, which is also in `r1`, a register for doubles.
-pub const CA_DBL: u8 = 21
+pub const CA_DBL: u8 = 23
 /// The same two for a variable: number `v` in the scope that `slot` names as for CA_ENV.
-pub const CA_VAR_NUM: u8 = 22
-pub const CA_VAR_DBL: u8 = 23
+pub const CA_VAR_NUM: u8 = 24
+pub const CA_VAR_DBL: u8 = 25
 /// Among the facts of ways that are still to be made (`late_facts`): this one is not so any more.
 pub const CA_GONE: u8 = 255
+
+/// For CA_BESIDE: pairs of an address and a number, which belong to the piece of code that runs, until it calls something.
+pub const WORDS_BESIDE: i32 = 468
+pub const BESIDE_PAIRS: u32 = 8
 
 /// A property that was read: the slot of the value, the object's, and the number of the property.
 @derive(Copy)
@@ -521,17 +531,15 @@ pub fn Jc.pin(mut c: Jc, r: u8) {
 }
 
 /// What it costs to take each of the first 16 registers away, two bits for each. A number that goes home and comes back is slow, more so if each round of a
-/// loop waits for the last one's; one that only steps aside costs little. An address is found again without anybody waiting for it, but where the bytes of a view are
-/// takes a dozen checks.
+/// loop waits for the last one's; one that only steps aside costs little. An address is found again without anybody waiting for it. (Where the bytes of a view are
+/// takes a dozen checks to find out, but `put_beside` keeps that.)
 priv fn Jc.prices(c: Jc) -> u32 {
     // (a register that only facts use; what was used just now will be needed again)
     let all: u32 = 0
-    let most: u32 = 0
     for f in c.facts {
         for r in [f.r1, f.r2] {
             if r >= 16 { continue }
             let bits = r.to_u32() * 2
-            if f.kind == CA_BYTES { most = most | (3u32 << bits) }
             all = all | ((if c.used[r.to_u64()] + 3 > c.clock { 2u32 } else { 1u32 }) << bits)
         }
     }
@@ -544,7 +552,7 @@ priv fn Jc.prices(c: Jc) -> u32 {
     }
     // slots count for more than facts
     let by_slots = (held | (held >> 1)) & 0x55555555
-    (all & ~(by_slots * 3)) | held | most
+    (all & ~(by_slots * 3)) | held
 }
 
 /// Notes that this cannot be translated, and which check said so for the log.
@@ -601,7 +609,8 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
-        if f.r1 == r || f.r2 == r { c.drop_fact(i) } else { i += 1 }
+        if f.r1 != r && f.r2 != r { i += 1; continue }
+        if f.kind == CA_BYTES && c.put_beside(f) && f.r2 == r { c.let_go(r); c.facts[i].r2 = NO_REG; i += 1 } else { c.drop_fact(i) }
     }
     let x = if r < 16 { c.idle_x() } else { NO_REG }
     let aside = false
@@ -616,6 +625,74 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         c.slots[i].at = AT_ASIDE
         c.slots[i].reg = x
     }
+}
+
+/// Puts what CA_BYTES says into memory too, unless it is there. False if there is no room for that.
+priv fn Jc.put_beside(mut c: Jc, f: Fact) -> bool {
+    if c.fact(CA_BESIDE, f.slot) is .Some(_) { return true }
+    let taken: u32 = 0
+    for g in c.facts { if g.kind == CA_BESIDE { taken = taken | (1u32 << (g.v & 7)) } }
+    let k: u32 = 0
+    while k < BESIDE_PAIRS && taken & (1u32 << k) != 0 { k += 1 }
+    if k == BESIDE_PAIRS || f.r2 == NO_REG || f.slot == NONE { return false }
+    let at = mem(R15, (WORDS_BESIDE + k.to_i32() * 2) * 8)
+    c.a.store64(at, f.r1)
+    c.a.store64(at.plus(8), f.r2)
+    c.add_fact(Fact { kind: CA_BESIDE, slot: f.slot, v: (f.v << 3) | k, r1: NO_REG, r2: NO_REG })
+    true
+}
+
+/// Where the number of elements is that CA_BESIDE says something about; the address is before it.
+@inline
+pub fn beside(f: Fact) -> Mem { mem(R15, (WORDS_BESIDE + (f.v & 7).to_i32() * 2) * 8 + 8) }
+
+/// What is known of the bytes of the object with this name, a typed array of this kind: the address of the first one, in a register, and the number of elements,
+/// in another one if `all`, else perhaps NO_REG.
+pub fn Jc.known_bytes(mut c: Jc, id: u32, kind: u32, all: bool) -> Option<(u8, u8)> {
+    let at = NONE.to_u64()
+    for i in 0..c.facts.len() { if c.facts[i].kind == CA_BYTES && c.facts[i].slot == id { at = i; break } }
+    if at != NONE.to_u64() {
+        let f = c.facts[at]
+        if f.v != kind { return .None }
+        c.pin(f.r1)
+        if f.r2 != NO_REG { c.pin(f.r2) }
+        if f.r2 != NO_REG || !all { return .Some((f.r1, f.r2)) }
+    }
+    let .Some(g) = c.fact(CA_BESIDE, id) else { return .None }
+    if g.v >> 3 != kind { return .None }
+    let p = NO_REG
+    if at == NONE.to_u64() { p = c.take(); c.a.load64(p, beside(g).plus(-8)) } else { p = c.facts[at].r1 }
+    let n = NO_REG
+    if all { n = c.take(); c.a.load64(n, beside(g)) }
+    // (taking registers may have moved it)
+    for i in 0..c.facts.len() { if c.facts[i].kind == CA_BYTES && c.facts[i].slot == id { c.drop_fact(i); break } }
+    c.add_fact(Fact { kind: CA_BYTES, slot: id, v: kind, r1: p, r2: n })
+    .Some((p, n))
+}
+
+/// Notes what was found out about them, in place of what was known.
+pub fn Jc.note_bytes(mut c: Jc, id: u32, kind: u32, p: u8, n: u8) {
+    let i: u64 = 0
+    while i < c.facts.len() { let f = c.facts[i]; if f.slot == id && (f.kind == CA_BYTES || f.kind == CA_BESIDE || f.kind == CA_LEAST) { c.drop_fact(i) } else { i += 1 } }
+    c.add_fact(Fact { kind: CA_BYTES, slot: id, v: kind, r1: p, r2: n })
+}
+
+/// Leaves unless the typed array with this name has element `k`, where `n` is how many it has, or NO_REG. After `known_bytes`.
+pub fn Jc.need_element(mut c: Jc, id: u32, n: u8, k: u32) {
+    let at = NONE.to_u64()
+    for i in 0..c.facts.len() { if c.facts[i].kind == CA_LEAST && c.facts[i].slot == id { at = i; break } }
+    if at != NONE.to_u64() && c.facts[at].v > k { return }
+    let out = c.side(JR_HOLE)
+    if n != NO_REG { c.a.cmp_i(n, k.to_i32() + 1) } else { c.a.cmp64_mi(c.length_beside(id), k.to_i32() + 1) }
+    c.a.jcc(CC_B, out)
+    if at != NONE.to_u64() { c.facts[at].v = k + 1 } else { c.add_fact(Fact { kind: CA_LEAST, slot: id, v: k + 1, r1: NO_REG, r2: NO_REG }) }
+}
+
+/// Where the number of elements is while no register has it.
+pub fn Jc.length_beside(mut c: Jc, id: u32) -> Mem {
+    if c.fact(CA_BESIDE, id) is .Some(g) { return beside(g) }
+    c.give_up(14)
+    mem(R15, WORDS_BESIDE * 8)
 }
 
 /// A floating point register that nobody uses, or NO_REG. Those that `take_x` gives last come first.
