@@ -69,7 +69,7 @@ pub struct Prop {
     flags: u8
 }
 
-/// Object-kind specific state. Keep it small (40 bytes): every object carries one, and changing a
+/// Object-kind specific state. Keep it small (32 bytes, which leaves 24 for a payload with 64-bit numbers and 28 for others): every object carries one, and changing a
 /// payload means replacing it. Lists of values go in `Obj.elems`, larger state in tables of `Vm`: a kind that has to free something is one in `owns_more` (heap.blood).
 @derive(bind.Pack)
 pub enum Kind {
@@ -79,11 +79,11 @@ pub enum Kind {
     /// The dense elements are in `Obj.elems`; `Empty` marks holes. `len` may exceed `elems.len()`
     /// (trailing holes).
     Array { len: u32, len_writable: bool },
-    /// Bytecode function, see `closure`. `this_tag` and `this_bits` are the two halves of a Value (`Value.halves`): as a whole it would not
+    /// Bytecode function, see `closure`. `this_tag` and `this_bits` are the two parts of a Value (`Value.parts`): as a whole it would not
     /// leave room for the rest. `realm` indexes `vm.realms` (realm.blood).
-    Closure { proto: u32, realm: u32, env: u32, home: u32, extra: u32, this_tag: u8, is_class_ctor: bool, derived: bool, this_bits: u64 },
+    Closure { realm: u16, this_tag: u8, is_class_ctor: bool, this_bits: Halves, proto: u32, env: u32, home: u32, extra: u32 },
     /// Built-in function implemented in Blood; dispatched by `id`.
-    Native { id: u32, realm: u32, ctor: bool, data: Value },
+    Native { id: u32, realm: u16, ctor: bool, data: Value },
     /// The bound arguments are in `Obj.elems`.
     Bound { target: u32, this_val: Value },
     /// Scope environment record: the captured bindings are in `Obj.elems`.
@@ -109,9 +109,10 @@ pub enum Kind {
     /// Map/Set; the entries are in `vm.maps.data[slot]` (b_collections.blood).
     MapData { slot: u32, is_set: bool, weak: bool },
     /// Iterator over a Map/Set/Array/String. kind: 0 keys, 1 values, 2 entries.
-    BuiltinIter { target: Value, pos: u64, kind: u8, src: u8, done: bool },
+    /// `target` is the number of a string if `text`, else of an object, or NONE.
+    BuiltinIter { target: u32, kind: u8, src: u8, done: bool, text: bool, pos: u64 },
     /// The waiting reactions are in `Obj.elems`, four values for each (b_promise.blood).
-    Promise { state: u8, result: Value, handled: bool },
+    Promise { state: u8, handled: bool, result: Value },
     /// Generator / async function / async generator coroutine; its state is in `vm.gens.data[slot]`
     /// (generator.blood). `kind`: 0 generator, 1 async function, 2 async generator,
     /// 3 async-from-sync iterator.
@@ -119,34 +120,107 @@ pub enum Kind {
     /// Target and handler are object ids, NONE once revoked.
     Proxy { target: u32, handler: u32, callable: bool, ctor: bool },
     /// The bytes live in `vm.bufs.data[slot]` (see b_buffer.blood).
-    ArrayBuffer { slot: u32, detached: bool, max_len: u64, resizable: bool },
+    ArrayBuffer { slot: u32, detached: bool, resizable: bool, max_len: u64 },
     /// `kind`: element type TA_*; `tracks`: length-tracking view (then `len` is unused).
-    TypedArray { buffer: u32, kind: u8, offset: u64, len: u64, tracks: bool },
-    DataView { buffer: u32, offset: u64, len: u64, tracks: bool },
+    TypedArray { buffer: u32, kind: u8, tracks: bool, offset: u64, len: u64 },
+    DataView { buffer: u32, tracks: bool, offset: u64, len: u64 },
     WeakRef(Value),
     // --- proxy/bigint/iterator ---
     /// Iterator helper / %WrapForValidIteratorPrototype% object. kind: IH_*; state: IHS_*;
     /// `Obj.elems`: [iterator, next, fn, inner iterator, inner next].
     IterHelper { kind: u8, state: u8, count: f64, limit: f64 },
     // --- language gaps ---
-    /// Mapped arguments object: index i aliases slot map[i] (NONE = unmapped) of `env`.
-    MappedArgs { env: u32, map: Vec<u32> },
+    /// Mapped arguments object: index i aliases slot map[i + 1] (NONE = unmapped) of the scope map[0].
+    MappedArgs { map: Vec<u32> },
     // --- modules ---
     /// Module namespace exotic object. The first props are the exports in sorted order; the live
-    /// value of prop i is the binding `cells[i]`.
-    ModuleNs { cells: Vec<ImportCell>, deferred: u32 },
+    /// value of prop i is the binding `cells[i]`. One more, with NS_DEFERRED as its slot, tells the module of a deferred namespace that is not evaluated.
+    ModuleNs { cells: Vec<ImportCell> },
     // --- realms ---
     /// Keeps realm `id` alive while reachable.
     RealmRef { id: u32 },
     /// Global object of a `vm.createContext` realm: `sandbox` is consulted first.
     CtxGlobal { sandbox: u32 },
     // --- native addons ---
-    /// A pointer of an addon (napi_create_external), or what a function of one calls (napi_objects.blood). `a` and
-    /// `b` are its type tag when `tagged`.
-    External { ptr: u64, a: u64, b: u64, env: u32, tagged: bool },
+    /// A pointer of an addon (napi_create_external), or what a function of one calls (napi_objects.blood); `b` says what. A type tag is `ptr` and `a`.
+    External { ptr: u64, a: u64, b: u32, env: u32 },
     // --- WebAssembly ---
     /// Owns entity `slot` of the given kind (WK_*) in `vm.node.wasm` (wasm_store.blood).
     Wasm { kind: u8, slot: u32 },
+}
+
+/// 8 bytes that need not begin at a multiple of 8.
+@derive(Copy, bind.Pack)
+@repr(C)
+pub struct Halves { lo: u32, hi: u32 }
+
+@inline
+pub fn Halves.whole(h: Halves) -> u64 { h.lo.to_u64() | (h.hi.to_u64() << 32) }
+
+/// `Value.halves` for a Closure, and back.
+@inline
+pub fn Value.parts(v: Value) -> (u8, Halves) { let (t, b) = v.halves(); (t, Halves { lo: (b & 0xFFFFFFFF).to_u32(), hi: (b >> 32).to_u32() }) }
+@inline
+pub fn Halves.value(h: Halves, tag: u8) -> Value { value_of(tag, h.whole()) }
+
+/// A value as objects keep it, in 8 bytes: a number is the bits of the double. Anything else has CELL_TAGS and the tag of `Value.halves` in the upper half,
+/// where doubles have only NaN, and there is one NaN here (`Cell.of`). The tag of numbers is never
+/// used: with a second form for integers, code that reads now one and now the other mispredicts a branch each time.
+@derive(Copy)
+@repr(C)
+pub struct Cell { bits: u64 }
+
+/// The upper halves of cells that are no doubles begin here.
+pub const CELL_TAGS: u32 = 0xFFF90000
+pub const CELL_NAN: u64 = 0x7FF8000000000000
+pub const NO_VALS: [Cell; 3] = [Cell { bits: 0xFFF9000000000000 }, Cell { bits: 0xFFF9000000000000 }, Cell { bits: 0xFFF9000000000000 }]
+
+@inline
+pub fn Cell.of(v: Value) -> Cell {
+    let (tag, low) = match v {
+        .Num(x) => { let bits = std.f64.to_bits(x); return Cell { bits: if (bits >> 32).to_u32() >= CELL_TAGS { CELL_NAN } else { bits } } },
+        .Obj(o) => (6u64, o), .Str(s) => (4u64, s), .Undef => (0u64, 0u32), .Null => (1u64, 0u32), .Bool(b) => (2u64, if b { 1u32 } else { 0u32 }),
+        .Sym(s) => (5u64, s), .BigInt(b) => (7u64, b), .Empty => (8u64, 0u32),
+    }
+    Cell { bits: ((CELL_TAGS.to_u64() | tag) << 32) | low.to_u64() }
+}
+
+@inline
+pub fn Cell.get(c: Cell) -> Value {
+    let hi = (c.bits >> 32).to_u32()
+    let low = (c.bits & 0xFFFFFFFF).to_u32()
+    if hi < CELL_TAGS { return .Num(std.f64.from_bits(c.bits)) }
+    match hi - CELL_TAGS {
+        6 => .Obj(low), 4 => .Str(low), 0 => .Undef, 1 => .Null, 2 => .Bool(low & 0xFF != 0),
+        5 => .Sym(low), 7 => .BigInt(low), _ => .Empty,
+    }
+}
+
+/// The double with these bits, from memory that a program can write bytes to, or from another language. All its NaNs become one, as cells need it: other bits
+/// of a NaN would be a reference there, and machine code does not look again.
+@inline
+pub fn double_of(bits: u64) -> f64 { one_nan_of(std.f64.from_bits(bits)) }
+@inline
+pub fn single_of(bits: u32) -> f64 { one_nan_of(std.f32.from_bits(bits).to_f64()) }
+@inline
+pub fn one_nan_of(x: f64) -> f64 { if x != x { std.f64.from_bits(CELL_NAN) } else { x } }
+
+/// Values as a list keeps them.
+pub fn cells_of(vals: [Value]) -> Vec<Cell> {
+    let all: Vec<Cell> = Vec.with_capacity(vals.len())
+    for v in vals { all.push(Cell.of(v)) }
+    all
+}
+pub fn values_of(cells: [Cell]) -> Vec<Value> {
+    let all: Vec<Value> = Vec.with_capacity(cells.len())
+    for c in cells { all.push(c.get()) }
+    all
+}
+
+/// An iterator over `target`, an object or a string, from `pos` on.
+pub fn iterator_over(target: Value, pos: u64, kind: u8, src: u8) -> Kind {
+    let (id, text) = match target { .Str(s) => (s, true), v => (v.obj_id(), false) }
+    Kind.BuiltinIter { target: id, kind, src, done: false, text, pos }
 }
 
 /// So many of its values are in an object itself.
@@ -154,9 +228,9 @@ pub const NEAR: u64 = 3
 /// `Obj.proto` of the arrays that hold a raw stack trace (trace.blood).
 pub const RAW_PROTO: u32 = 0xFFFFFFFE
 
-/// An object: two lines of the cache, and the first has all that a small one needs. What its properties are called, and their flags, is in its shape
+/// An object: 96 bytes, in one or two lines of the cache. What its properties are called, and their flags, is in its shape
 /// (shape.blood); where their values are is told by object.blood.
-@align(64)
+@align(32)
 @repr(C)
 pub struct Obj {
     /// Number for its prototype and property layout (shape.blood).
@@ -171,11 +245,11 @@ pub struct Obj {
     /// How many named properties it has.
     count: u32
     /// The values of the first ones. What is behind `count` means nothing.
-    vals: [Value; 3]
+    vals: [Cell; 3]
     kind: Kind
     /// Dense array elements, scope slots and other lists of values, see `Kind`. Kept outside of
     /// `kind` so that they can be written in place. For all other kinds, the values of the properties from the fourth on.
-    elems: Vec<Value>
+    elems: Vec<Cell>
 }
 
 pub const CLASS_OBJECT: u8 = 0
@@ -280,8 +354,8 @@ pub fn value_of(tag: u8, bits: u64) -> Value {
 /// A closure over scope `env` that is no class constructor. `this_val`, `new_target` and `home` are those of the function around an arrow function;
 /// a method has a home object, too. `extra` is `new_target` here, and the list of fields for a class constructor: none is both. All are object ids or NONE.
 pub fn closure(proto: u32, realm: u32, env: u32, this_val: Value, new_target: u32, home: u32) -> Kind {
-    let (this_tag, this_bits) = this_val.halves()
-    Kind.Closure { proto, realm, env, home, extra: new_target, this_tag, is_class_ctor: false, derived: false, this_bits }
+    let (this_tag, this_bits) = this_val.parts()
+    Kind.Closure { realm: realm.to_u16(), this_tag, is_class_ctor: false, this_bits, proto, env, home, extra: new_target }
 }
 
 pub fn Value.obj_id(v: Value) -> u32 {

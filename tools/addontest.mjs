@@ -38,7 +38,10 @@ for (const name of tests) {
     const r = spawnSync(bin, [...flags, path.join('tests/addons', name, 'test.js'), ...(o.rounds ? [o.rounds] : [])], { cwd: ROOT, encoding: 'utf8', timeout: o.timeout, killSignal: 'SIGKILL' });
     return `${r.stdout}${r.stderr.replace(/^\(node:\d+\)/gm, '(node:PID)')}${r.error ? r.error.message : r.signal ?? `exit ${r.status}`}`;
   };
-  const wanted = run(process.execPath), got = run(o.bin);
+  // (Node itself crashes about once in a hundred runs of `objects`, which says nothing about bode, for which there is no second try)
+  let wanted = run(process.execPath);
+  for (let i = 0; i < 3 && /SIG(SEGV|ABRT|ILL|TRAP|BUS)$/.test(wanted); i++) { console.log(`     Node crashed in ${name}, once more`); wanted = run(process.execPath); }
+  const got = run(o.bin);
   if (wanted === got) { console.log(`ok   ${name}`); continue; }
   bad++;
   console.log(`FAIL ${name}\n--- Node\n${wanted}\n--- bode\n${got}`);

@@ -19,7 +19,7 @@ for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   else if (a[i] === '--gc') o.gc = a[++i];
   else names.push(a[i].replace(/\.js$/, ''));
 }
-const NOT_WITH_GC = /^(deep.*|memory|basic)$/;
+const NOT_WITH_GC = /^(deep.*|memory.*|basic)$/;
 const tests = fs.readdirSync(DIR).filter((f) => f.endsWith('.js')).map((f) => f.slice(0, -3))
   .filter((n) => (names.length === 0 || names.includes(n)) && !(o.gc && NOT_WITH_GC.test(n)));
 if (tests.length === 0) { console.error('no such test'); process.exit(2); }
