@@ -31,6 +31,13 @@ for (const [text, f, want] of forms) {
   for (const x of NUMBERS) for (const y of NUMBERS) assert.strictEqual(f(x, y), want(x, y), `${text}: ${x}, ${y}`);
   for (const x of ODD) for (const y of [1, ...ODD]) { const [a, b] = [f(x, y), want(x, y)]; if (typeof b === 'number') assert.strictEqual(a, b, `${text}: ${String(x)}, ${String(y)}`); }
 }
+// a variable that has no value yet
+const early = new Function('x', 'k', 'const f = () => (x << 3) | (late >>> 29); if (k) f(); let late = x; return f();');
+for (let i = 0; i < 1000; i++) assert.strictEqual(early(i - 500, 0), rotl(i - 500, 3));
+assert.throws(() => early(1, 1), ReferenceError);
+const inside = new Function('x', 'k', 'for (let i = 0; i < 2; i++) { if (k === i) x = (x << 3) | (late >>> 29); let late = x; x = (late << 3) | (late >>> 29); } return x;');
+for (let i = 0; i < 1000; i++) assert.strictEqual(inside(i - 500, 5), rotl(i - 500, 6));
+assert.throws(() => inside(1, 1), ReferenceError);
 // how often and in which order valueOf is asked
 let asked = '';
 const tell = (name, v) => ({ valueOf() { asked += name; return v; } });
