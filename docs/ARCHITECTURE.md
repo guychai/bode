@@ -502,7 +502,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
-  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`, or
+  through the dispatcher that a program that uses the package undici gives, for one request or for all (`dispatcher.js`).
   `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
