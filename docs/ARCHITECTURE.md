@@ -290,7 +290,7 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
-- **The rest is freed in slices** at the stops, every 20,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
+- **The rest is freed in slices** at the stops, every 4,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
   No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
@@ -321,7 +321,7 @@ If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may 
 
 A program with a large heap spends much of its time on pages: the system makes each of 4 KB when it is first used, and the processor looks them up. `pages.blood` asks Linux
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
-so every 20,000 allocations there is a short stop (`stop_only`), and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
+so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
 
 ### Code and names
@@ -1408,7 +1408,7 @@ instruction: it writes the values it has in registers to their places (their *ho
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
 to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
 turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
-`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Not so in code that became a part of another function. A
+`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs memory keys
 (see "Memory"); without them everything is made at once, as before.
 
@@ -1486,6 +1486,15 @@ What such a piece is made of decides how fast it is, more than anything within i
 - *A wrong guess* leads out of the piece at the same place each time, and what follows there is made of calls. A piece that goes on after such an exit counts (`jit_count_mend`); when it has
   run eight times as often as a function has to be called to grow (`MEND_PATIENCE`: before that, compiling again costs more than the exits do), the function starts over and does not guess there again. Each time takes twice as many exits, up to `MENDS` times, and half as often for calls that were
   refused. `log` tells which were, and why.
+
+Branches within a function that is a part of another one are put off too. `Later.inner` leads to the levels of calls that the way is in (`JitState.inners`, `outers`), and the state of the
+functions in the piece stays with its owner (`JitFun.bodies`), so that the way's code joins the versions that exist. Three things differ from a way in the function itself. The frames to be made are
+known by their place in `JitState.builds`, since labels end with the piece (`Build.kept`). Scope and `this` are read from the live closure, as what was noted when compiling may be gone. And no
+function can be left out of the piece any more, so `Level.sure` is off. A jump that is known to be taken always the same way does not end in a stub that is left at once: `JitState.went` has the
+jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`).
+`BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown.
+
+This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
 A line more or less in one function can move all this. When a program gets slower for no reason to be seen, `BODE_JIT=log` says which exits are taken all the time, and `BODE_JIT=ops`
 prints for each instruction where its code is, of which function it is and how many facts there were, for a profiler that wants to tell by source line.
