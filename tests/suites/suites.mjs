@@ -19,6 +19,8 @@ const MOCHA_11 = [['npm', 'install'], ['npm', 'install', '--no-save', 'mocha@11.
 const VITE = [['npm', 'install'], ['npm', 'install', '--no-save', 'vite']];
 
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
+// Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
+const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
 const UBQ = [['marks', 'npx', 'ubq', '--seed', '1']], UBQ_MARKS = /^(?<mark>FAIL|skip|(?<pass>pass:|fail:)) (?<id>.*)$/gm;
 
 export const SUITES = {
@@ -123,8 +125,11 @@ export const SUITES = {
   espree: { version: '10.1.0', repo: 'eslint/espree', commit: 'c7584e4da6dbb8e8a9ee5cae8994094144100f1d', install: MOCHA_11, prepare: [['npm', 'run', 'build']], run: [['mocha', '--timeout', '30000', 'tests/lib/**/*.js'], ['mocha', '--timeout', '30000', 'tests/lib/commonjs.cjs']] },
   mathjs: { version: '15.3.0', repo: 'josdejong/mathjs', commit: '0f5c9095c38db71180a175990c73407db4a0db70', run: [['mocha', 'test/unit-tests']], limit: 600 },
   minimatch: { version: '11.0.25', repo: 'isaacs/minimatch', commit: '055bd26ce7b7492db6f2280928607100df60e3df', prepare: [['npm', 'run', 'prepare']], run: UBQ, marks: UBQ_MARKS },
-  'noble-curves': { version: '2.5.2', repo: 'paulmillr/noble-curves', commit: '99b0e0b82119e95641183a5c2350571eb66fbf77', prepare: [['npm', 'run', 'build']], run: [['printed', 'node', '--no-warnings', 'test/index.ts']], limit: 900 },
-  parse5: { version: '8.1.1', repo: 'inikulin/parse5', commit: '8eea616557e806822fea140df955f269fb0c51a1', submodules: ['test/data/html5lib-tests'], install: [['npm', 'install'], ['npm', 'install', '--no-save', '@types/node@22']], prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  'noble-curves': { version: '2.5.2', repo: 'paulmillr/noble-curves', commit: '99b0e0b82119e95641183a5c2350571eb66fbf77', submodules: ['test/vectors/acvp-vectors'], prepare: [['npm', 'run', 'build']], env: { JSBT_BAIL: '0', JSBT_WORKERS: '1' }, run: NOBLE.map((f) => ['marks', 'node', '--no-warnings', `test/${f}.test.ts`]), marks: /(?<mark>[✓✕]) (?<id>.*)$/gm, limit: 900 },
+  'noble-hashes': { off: true, version: '2.5.1', repo: 'paulmillr/noble-hashes', commit: '46049eca89d373665b062ff5f28801736aa0d29c', submodules: ['test/vectors/acvp-vectors'], prepare: [['npm', 'run', 'build']], env: { JSBT_BAIL: '0', JSBT_WORKERS: '2' }, run: [['marks', 'node', '--no-warnings', 'test/index.ts']], marks: /^(?<mark>[✓✕]) (?<id>.*)$/gm, limit: 900 },
+  piscina: { off: true, version: '5.4.0', repo: 'piscinajs/piscina', commit: '59ae7f3c7afe529dd97571ecaa4be690742b486d', prepare: [['npm', 'run', 'build']], run: [['test', '--import=tsx', '--test-concurrency=2', 'test/**/*test.ts']] },
+  'graphql-js': { off: true, version: '17.2.0', repo: 'graphql/graphql-js', commit: 'c26e00088bdc4d048566da6d7015e985d0817ffc', run: [['test', '--throw-deprecation', '--experimental-test-isolation=none', '--test-concurrency=1', 'src/**/__tests__/**/*-test.ts']] },
+  parse5: { version: '8.1.1', repo: 'inikulin/parse5', commit: '8eea616557e806822fea140df955f269fb0c51a1', submodules: ['test/data/html5lib-tests'], install: [['npm', 'install'], ['npm', 'install', '--no-save', '@types/node@22', 'vite']], prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   'utf-8-validate': { version: '6.2.0', repo: 'websockets/utf-8-validate', commit: '743e538c8d109a854c65986e29f9d9dc8e378d46', run: [['gyp', 'rebuild'], ['mocha']] },
   lmdb: { version: '3.5.12', repo: 'kriszyp/lmdb-js', commit: '0c726b78c3119c96097d39f9deaa94ec8a3fa2e3', prepare: [['gyp', 'rebuild'], ['npm', 'run', 'build-js']], run: [['mocha', 'test/**.test.js', '--expose-gc', '--recursive']], limit: 600 },
 };

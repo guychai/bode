@@ -17,14 +17,14 @@ Node 26 (pinned in `mise.toml`).
 
 Pre-alpha: do not run anything important on it.
 
-- **Engine:** 51,880 of the 51,901 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
-  them. Another 604 are skipped by feature (a few proposals).
-- **Runtime:** 5,825 of the 5,882 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
+- **Engine:** 51,947 of the 51,968 [test262](tests/test262/summary.md) tests it runs pass, those of Intl among
+  them. Another 537 are skipped by feature (a few proposals).
+- **Runtime:** 5,830 of the 5,885 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
   Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb and swc.
-  `tools/suitetest.mjs` runs the test suites of 98 packages themselves. They end as with Node, except that of lmdb, which crashes; those of parse5 and noble-curves are
-  not set up right yet, and what else differs for a reason is in `tests/suites/stays.txt`.
+  `tools/suitetest.mjs` runs the test suites of 94 packages themselves, of noble-curves only the quick part, as large BigInts are slower than in Node.
+  They end as with Node, except that one test of parse5 is too slow for its limit; what differs for a reason is in `tests/suites/stays.txt`.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
   child processes, cluster, worker threads, zlib with brotli and zstd, readline, the REPL, vm, the permission model,
   web streams, the test runner with coverage, Intl with every calendar of Node, Temporal, sqlite, Web Storage, crypto and WebCrypto,
