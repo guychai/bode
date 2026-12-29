@@ -103,7 +103,8 @@ function notApplicable(src, flags) {
 }
 
 const PRLIMIT = ['/usr/bin/prlimit', '/bin/prlimit'].find((p) => fs.existsSync(p));
-const MEM = process.env.BODE_TEST_MEM || 3000000000;
+// (of addresses, of which each worker thread takes some 800 MB)
+const MEM = process.env.BODE_TEST_MEM || (process.env.BODE_THREADS === '0' ? 3000000000 : 60000000000);
 const PTY = ['python3', path.join(NODE_DIR, 'tools/pseudo-tty.py')]; // runs a program on a terminal
 const running = new Set();
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const c of running) killGroup(c); process.exit(130); });
@@ -220,11 +221,7 @@ console.log(`${pass.length} / ${count} passed (${by('selfskip').length} skipped 
 const passingFile = path.join(OUT_DIR, 'passing.txt');
 if (o.compare && fs.existsSync(passingFile)) {
   const status = new Map(results.map((r) => [r.file, r]));
-  // what workers that are threads cannot do yet, with the reason
-  const refused = process.env.BODE_THREADS ? listOf('threads.txt') : new Map();
-  const lost = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && !refused.has(f) && status.has(f) && status.get(f).status === 'fail');
-  const better = [...refused.keys()].filter((f) => status.get(f)?.status === 'pass');
-  if (better.length > 0) { console.log(`${better.length} of threads.txt pass:\n  ${better.join('\n  ')}`); process.exitCode = 1; }
+  const lost = fs.readFileSync(passingFile, 'utf8').split('\n').filter((f) => f && status.has(f) && status.get(f).status === 'fail');
   console.log(lost.length === 0 ? 'no regressions' : `${lost.length} regressions:`);
   for (const f of lost) console.log(`  ${f}: ${status.get(f).why}`);
   if (lost.length > 0) process.exitCode = 1;
