@@ -35,7 +35,8 @@ Pre-alpha: do not run anything important on it.
   TypeScript's checker, ESLint, webpack and Jest take 0.7 to 1.15 times Node's CPU time, but up to twice its elapsed time, as bode does on one
   thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Servers take 1.3 to 2.1 times Node's CPU
   time for a request ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
-  and the median takes 1.8 times as long; furthest behind are typed arrays, `Buffer.alloc`, comparing strings, regular expressions and private fields.
+  and the median takes 1.8 times as long; furthest behind are typed arrays, `Buffer.alloc`, comparing strings, regular expressions and
+  private fields. Objects of classes that are made anew each time, as by a factory, take three to five times Node's time.
 - **Not secure:** the cryptography is a new implementation that nobody has audited. Do not protect anything
   that matters with it.
 
