@@ -26,9 +26,10 @@ priv const FT_F64: u32 = 10
 priv const FT_POINTER: u32 = 11
 
 /// Callbacks have a stub each, of 16 bytes: it loads its number and jumps to the start of the region, and from there
-/// to `ffi_callback`.
+/// to `ffi_callback`. The last 16 bytes are the state block of the engine that the region belongs to, by which a wrong thread is
+/// known, and the address of `ffi_callback`. A region is written before anyone knows of it, and never again.
 priv const FFI_REGION: u64 = 0x100000
-priv const FFI_STUBS: u32 = 65535
+priv const FFI_STUBS: u32 = 65534
 
 priv struct FfiCallback { f: Value, result: u32, args: Vec<u32>, live: bool }
 
@@ -44,8 +45,8 @@ pub struct FfiState {
     /// By the numbers of their stubs, also those that were let go.
     callbacks: Map<u32, FfiCallback> = Map.new()
     used: u32 = 0
-    /// How many libraries were loaded from memory.
-    images: u64 = 0
+    /// Handles of the libraries that are open.
+    open: Vec<u64> = []
     /// Numbers to use again, the one that was let go first in front.
     released: std.VecDeque<u32> = std.VecDeque.new()
 }
@@ -237,8 +238,8 @@ priv fn Vm.ffi_types(mut vm: Vm, v: Value) -> Vec<Value> needs { Io } fails { Th
 
 // ---------------------------------------------------------------- callbacks
 
-/// Where the first region goes. Threads are processes here: they use the same addresses as the main thread, so that a
-/// callback of another thread is known for what it is.
+/// Where the first region goes. Workers that are processes use the same addresses as the main thread, so that a
+/// callback of another one is known for what it is.
 priv fn Vm.ffi_region(mut vm: Vm) -> u64 needs { Io } {
     if vm.node.ffi.at == 0 {
         let r: Vec<u8> = [0, 0, 0]
@@ -260,8 +261,11 @@ priv fn Vm.ffi_new_region(mut vm: Vm) -> u64 needs { Io } {
         if at == 0xFFFFFFFFFFFFFFFF { return 1 }
     }
     let number = vm.node.ffi.regions.len() * FFI_STUBS.to_u64()
-    poke64(at, 0x00000000000225FF) // jmp [rip+2]
-    poke64(at + 8, vm.node.ffi.entry)
+    // mov r10, [rip+a]; jmp [rip+b]
+    poke64(at, 0xFF00000000158B4C | ((FFI_REGION - 16 - 7) << 24))
+    poke64(at + 8, 0x25 | ((FFI_REGION - 8 - 13) << 8))
+    poke64(at + FFI_REGION - 16, vm.node.napi.block)
+    poke64(at + FFI_REGION - 8, vm.node.ffi.entry)
     for i in 0..FFI_STUBS.to_u64() {
         let p = at + 16 + i * 16
         let k = number + i
@@ -299,7 +303,7 @@ priv fn Vm.ffi_register(mut vm: Vm, f: Value, result: u32, move args: Vec<u32>) 
 priv fn Vm.ffi_release(mut vm: Vm, at: u64) {
     for r in 0..vm.node.ffi.regions.len() {
         let start = vm.node.ffi.regions[r]
-        if at < start + 16 || at >= start + FFI_REGION { continue }
+        if at < start + 16 || at >= start + FFI_REGION - 16 { continue }
         let k = (r * FFI_STUBS.to_u64() + (at - start - 16) / 16).to_u32()
         vm.node.ffi.callbacks.insert(k, FfiCallback { f: .Undef, result: FT_VOID, args: [], live: false })
         vm.node.ffi.released.push_back(k)
@@ -335,6 +339,7 @@ pub fn Vm.ffi_serve(mut vm: Vm, k: u32, frame: u64) -> u64 needs { Io } {
         args.push(vm.ffi_value(peek64(frame + at * 8), ty))
     }
     let v = Value.Undef
+    if vm.terminating || (try vm.check_stop()) is .Err(_) { return 0 }
     match try vm.call(f, .Undef, args) {
         .Ok(x) => v = x,
         .Err(_) => {
@@ -402,11 +407,18 @@ priv fn Vm.ffi_access(mut vm: Vm, what: u32, base: u64, argc: u64) -> Value need
 
 /// Loads the machine code that calls and callbacks go through.
 priv fn Vm.ffi_ready(mut vm: Vm) needs { Io } fails { Throw } {
-    if vm.in_thread() { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_CALL_FAILED", NO_C_CALLS) }
     if !vm.napi_prepare() { fail vm.ffi_fail(I_ERROR_PROTO, "ERR_FFI_CALL_FAILED", "bode could not prepare the calls of C functions") }
     // a callback of the main thread that C calls from here must find its stub, to be told that this is the wrong thread
     if vm.node.ffi.start != 0 && vm.node.ffi.regions.len() == 0 { let _ = vm.ffi_new_region() }
 }
+
+priv fn Vm.ffi_close(mut vm: Vm, handle: u64) needs { Io } fails { Throw } {
+    for i in 0..vm.node.ffi.open.len() { if vm.node.ffi.open[i] == handle { let _ = try vm.node.ffi.open.remove(i); break } }
+    let _ = vm.napi_run(NONE, Native.dlsym(0, c"dlclose"), handle, 0, 0, 0)?
+}
+
+/// The engine ends: libraries that the program left open are closed, the newest first.
+pub fn Vm.ffi_close_all(mut vm: Vm) needs { Io } { while vm.node.ffi.open.len() > 0 { let _ = try vm.ffi_close(vm.node.ffi.open[vm.node.ffi.open.len() - 1]) } }
 
 /// Loads the library at a path, or from `image`: a file in memory that has no path once it is loaded.
 priv fn Vm.ffi_open(mut vm: Vm, path: Value, image: Value) -> Value needs { Io } fails { Throw } {
@@ -425,13 +437,7 @@ priv fn Vm.ffi_open(mut vm: Vm, path: Value, image: Value) -> Value needs { Io }
             let .Ok(n) = try Libc.write(fd, all[done..]) else { let _ = try Libc.close(fd); return vm.str_value("cannot write a file in memory") }
             done += n.to_u64()
         }
-        // the loader knows libraries by their path, and the next one gets the same descriptor
-        // (the first was the library of machine code)
-        vm.node.ffi.images += 1
-        let turn = vm.node.ffi.images
-        let way = "/proc/self/fd/"
-        while turn > 0 { way = if turn % 2 == 0 { "$way./" } else { "$way.//" }; turn = turn / 2 }
-        name = std.bytes.of_str("$way$fd")
+        name = std.bytes.of_str(vm.native_image_path(fd))
     }
     let at: u64 = 0
     if !(path is .Null) {
@@ -446,6 +452,7 @@ priv fn Vm.ffi_open(mut vm: Vm, path: Value, image: Value) -> Value needs { Io }
     if fd >= 0 { let _ = try Libc.close(fd) }
     let handle = r?
     if handle == 0 { return vm.str_value(text_at(text)) }
+    vm.node.ffi.open.push(handle)
     .Obj(vm.alloc(Kind.External { ptr: handle, a: 0, b: 0, env: NONE, tagged: false }, .Null, CLASS_OBJECT))
 }
 
@@ -460,7 +467,7 @@ pub fn Vm.sys_ffi(mut vm: Vm, k: u32, f: u32, base: u64, argc: u64) -> Value nee
             let handle = vm.ffi_handle(a0)
             if handle != 0 {
                 if a0 is .Obj(o) { vm.store_kind(o.to_u64(), move Kind.External { ptr: 0, a: 0, b: 0, env: NONE, tagged: false }) }
-                let _ = vm.napi_run(NONE, Native.dlsym(0, c"dlclose"), handle, 0, 0, 0)?
+                vm.ffi_close(handle)?
             }
             .Undef
         },
@@ -501,7 +508,7 @@ pub fn Vm.sys_ffi(mut vm: Vm, k: u32, f: u32, base: u64, argc: u64) -> Value nee
             .Obj(o)
         },
         508 => { if a0 is .BigInt(b) { vm.ffi_release(vm.big_unsigned(b) ?? 0) } ; .Undef },
-        // ffiRegion(address, first number): where callbacks go, set by a thread to what the main one has
+        // ffiRegion(address, first number): where callbacks go, set by a worker that is a process to what the main one has
         509 => {
             if argc > 0 { vm.node.ffi.at = vm.int_arg(base, argc, 0).cast_unsigned(); vm.node.ffi.start = vm.int_arg(base, argc, 1).to_u32() % FFI_STUBS }
             .Num(vm.ffi_region().to_f64())

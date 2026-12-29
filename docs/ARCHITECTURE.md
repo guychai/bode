@@ -699,14 +699,37 @@ there are templates of engines, below. Processes stay the default until threads 
     anew; an old one costs time and nothing else.
 - **Shared memory** is a plain mapping and not a block of malloc (`shared_pages`), in the main thread as well.
 - **Address space.** Without a limit a thread takes some 800 MB of it, 516 of them for the stack; only what is used takes memory. With `ulimit -v` a stack
-  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`).
-- **Refused in worker threads**, with an error that says so: native addons and `node:ffi`, as there is one block for calls of C functions in the process
-  (`src/napi_shim.blood`). In the main thread both work as always.
-- **Not contained:** what ends the process in one engine ends all: a failed check of Blood's, `exit(70)` when a table is full, a crash.
+  is 1 % of the limit (17 MB at least) and other regions are smaller, too. A thread that does not fit any more ends with `ERR_WORKER_INIT_FAILED` (`thread_fits`). With `ulimit -v 3000000`
+  16 threads fit; Node starts one, and the second ends the program.
+- **Native addons and `node:ffi`** know their engine by a word that each thread has for itself: see "Several engines" under "Native addons".
+- **What threads share, all of it.** Blood has no global variables, so an engine can only reach another one through an address that was handed over. `nm` on the binary shows what is left:
+  1.2 KB that can be written to and are not of one thread, all of them Blood's own (the arguments of the program, an empty buffer, whether the processor has certain instructions: written with the same value by whoever is
+  first). The rest is in memory that these know:
+
+  | What | Why it is right |
+  |---|---|
+  | Block of the process, idle threads, their next engine, pools, templates and the file that has them (`thread.blood`, `pool.blood`, `template.blood`) | Under its mutex; a template is read without it, and is write-protected and counted |
+  | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
+  | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
+  | Loaded addons, the tables that C calls, pins of a `BackingStore` | See the head of `napi_process.blood` and "Several engines"; pins change hands with one `xchg` |
+  | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
+  | The event counter in `mirror` and `ids`, the word of `terminate()` | Shared memory with one writer, or `Atomics` |
+
+  Of the C library's functions that work on the whole process: `setenv`, `unsetenv`, `tzset`, `chdir`, `umask` with a value, `signal`, `sigaction`, `setrlimit`, `mallopt` and `sbrk` are called in the main thread only. A worker never calls
+  `getenv`, nor anything that does (`strftime`; `localtime_r` does not). `sigprocmask` is about the calling thread, `dlerror` and `errno` are of each thread, `strerror` too since glibc 2.32, and `setuid` and its like change all threads. `process.umask()`
+  without a value sets the mask for a moment, in the main thread, as Node does; a worker reads it from `/proc`. Locks of SQLite are those of an open file (`F_OFD_SETLK`) and not of the process, and so hold between threads.
+
+  What is made for all at first use (the file of the templates, the block and the libraries of addons) is made with the lock held from the look to the end, or, if that takes a wait, which gives the lock up, noted as begun before
+  it (`FILE_COMES`). ThreadSanitizer cannot find a mistake there, as every access has the lock, and neither can a long run of one program: `tools/threadstress.mjs` with `starts` runs many short ones.
+
+  `blood build --tsan` makes a binary with ThreadSanitizer, which works, with `BODE_JIT=off` for the most part of it. `tools/threadstress.mjs` finds nothing with it but the bytes of descriptors and the pins, whose order it cannot see
+  (`TSAN_OPTIONS=suppressions=` a file with `race:fd_note` and `race:v8_leave_pins`).
+- **Out of memory.** A worker that reaches its limit ends by unwinding, whatever it filled its memory with, and `Worker` tells `ERR_WORKER_OUT_OF_MEMORY`. In Node that depends on what was being made: one array that
+  grows, for example, ends the whole program there.
+- **Not contained,** in Node neither: what ends the process in one engine ends all, that is a crash, a failed check of Blood's, and memory that the system does not give. (`exit(70)` belongs to modes for tests.)
 - **Where processes are still better.** When this list is empty the switch and the processes can go.
-  - Native addons and `node:ffi` in workers: threads refuse them (the tests in `tests/node/threads.txt`).
-  - A crash of bode in a worker, or a full table, ends the program and not only the worker.
-  - With a limit on address space fewer fit: 16 with `ulimit -v 3000000`, where 40 processes do.
+  - A crash of bode in a worker ends the program and not only the worker, as in Node.
   - Memory that stays after 4 to 16 workers have ended: some 5 MB more, those of the template, which goes after ten seconds.
 
   Everything else that was measured is level or better with threads. Medians of six rounds on four cores that had other work too, on 2026-12-28; for the pools marked with a star
@@ -723,7 +746,7 @@ there are templates of engines, below. Processes stay the default until threads 
   | Memory that stays after 1 / 8 / 32, MB | 20 / 22 / 40 | 9 / 26 / 34 | 11 / 41 / 147 |
   | Round trip of a message, us | 37.5 | 38.3 | 27 |
 - **If processes go one day**, these go with them: `processes.js`, `nursery.js`, `followers.js`, `src/node_follow.blood`, `change` and `setup.forked` in `lib/internal/process.js`, `renew()` in `lib/internal/loop.js`,
-  the natives `fork`, `dieWithParent` and `ignoreSignal`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
+  the natives `fork`, `dieWithParent`, `ignoreSignal` and `ffiRegion`, `single` and `taken` in `lib/internal/addons.js`, `own_pages`, and `own.on`, the switch, which only `src/node_share.blood` asks. `Vm.in_thread()` is not the switch: it
   tells a worker from the main thread.
 - `tests/smoke/threads.js` checks all of this, and `tools/threadstress.mjs` starts and ends thousands of threads that work with files, memory, machine code and the pool.
 
@@ -1175,6 +1198,7 @@ of the library is all that depends on the processor (`Shim.x64`); the rest of th
 | `napi_state.blood` | Environments, handles, references, finalizers: the roots for the collector |
 | `napi_values`, `napi_objects`, `napi_buffers` | The functions, checking in the order Node does |
 | `napi_async.blood` | Asynchronous work, thread-safe functions, cleanup hooks: the main thread's side |
+| `napi_process.blood` | What the process has once for all engines, who owns the rest, and the end of an engine |
 | `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex |
 | `napi_sys.blood` | The functions of libc used, reading and writing at addresses |
 
@@ -1190,7 +1214,7 @@ Rules:
   which hands it to `forget_bytes`; `foreign_bytes_work` checks the layout at the start.
 - **Finalizers** run from the event loop. Only those of addons with experimental features run right after a collection,
   where calls that touch the heap end the process, as in Node.
-- **Threads.** The stubs compare the thread pointer: on another thread they answer `napi_generic_failure`. Work runs in
+- **Threads.** The stubs look up the engine of their thread: on a thread that has none they answer `napi_generic_failure`. Work runs in
   the thread pool, in one queue with everything else; thread-safe functions wake the loop through an eventfd.
   Signals that hit a thread of an addon are passed on to the main one (`bode_forward`).
 
@@ -1199,8 +1223,28 @@ What does not work:
 - libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
   like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
-- A worker thread is a process of its own. It loads the addon again, so the addon's static variables are not shared.
+- A worker thread that is a process loads the addon again, so the addon's static variables are not shared. With `BODE_THREADS=1` they are.
 - External strings are copied, which the API allows and reports.
+
+### Several engines
+
+With `BODE_THREADS=1` addons run in several threads at the same time, as in Node. Who owns what C can point at, who frees it and when stands in the head of
+`src/napi_process.blood`; whoever adds something that an addon keeps has to find its place in one of the lists there. In short:
+
+- Each engine has a *state block* with its stacks and its isolate, and its thread has the address of that in a thread-local word, which the machine code
+  of the shims reads. There is one copy of the shims, which nobody writes to once it is loaded. When the engine ends the word becomes 0, and calls answer with an error.
+- What the process has once is behind one lock (`native_lock`): the shims, vtables, numbers of cppgc's types, and which module a library registered. That decides who may
+  use an addon again as in Node: a library runs its constructors only when the system really loads it, so an addon that registers there and does not say that it knows about
+  contexts is refused in a second engine with `ERR_DLOPEN_FAILED`, until the last engine that has it has ended.
+- **The end of a worker** (`Vm.last_calls`, then `cleanup` in `lib/internal/addons.js`). It begins when the program has ended and all its functions of C have returned, also after
+  `terminate()`. Work in the pool is waited for and its callbacks run, then cleanup hooks and finalizers, with a small event loop of its own (`turn`) that
+  has nothing of the program in it. Then libraries are closed, and last the memory goes.
+- A thread may be stopped while a function of C runs, which goes on until it returns. What the library notes down for it meanwhile must be complete, so these calls
+  of JavaScript (`books` in `Vm.napi_host`) are not cut short by the stop.
+- The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
+
+`tools/addontest.mjs` runs our own addons in `tests/addons` and compares with Node: one of them counts what it makes and frees in many workers that end in all possible ways.
+`tools/threadstress.mjs` uses it, too.
 
 `tools/build_addons.mjs` builds the addons of Node's tests with the system's compiler; `tools/nodetest.mjs js-native-api
 node-api` does so by itself.
@@ -1257,11 +1301,11 @@ bode, and uses each one. It needs the network and a C++ compiler.
 
 Not the same as in Node:
 
-- There is one isolate. A context or an environment that an addon makes is another realm in the same heap. An addon that
+- There is one isolate for each thread with an engine. A context or an environment that an addon makes is another realm in the same heap. An addon that
   makes isolates of its own (`isolated-vm`) does not work.
 - Missing: `v8::Module`, `ValueSerializer`, `SnapshotCreator`, streamed compilation, the nodes of a heap snapshot, and what
   V8's own inspector needs. `gen_v8_symbols.mjs --missing` lists them.
-- V8's functions work only on the thread of the program, with the exceptions that V8's documentation makes.
+- V8's functions work only on the thread of their engine, with the exceptions that V8's documentation makes.
 - zlib without its functions for files (`gz…`) and for parts of streams.
 
 ## node:ffi
@@ -1276,15 +1320,15 @@ stack of the addons, and `ffi_call`, one routine for all signatures, loads the r
 copies of strings lie below that block. No code is made for a signature, so calls work where memory may not be
 executable.
 
-**Callbacks** need an address each, so there is a region with 65535 stubs of 16 bytes: each loads its number and jumps to
+**Callbacks** need an address each, so there is a region with 65534 stubs of 16 bytes: each loads its number and jumps to
 `ffi_callback`, which leaves to Blood like a call of `napi_*` does (`Vm.ffi_serve`). The region is written, then made
 executable, and never both. A stub that was let go returns zero to C until it is used again, and the one that was let go
 first is used first.
 
-**Threads.** The stubs compare the thread pointer, and end the process when C calls from another thread. Workers are
-processes here, where the address of a callback of the main thread would mean nothing: so all threads put their region at
-the same address, which the main one picks at random, and begin with different numbers. A number that a thread never
-gave out belongs to another one. A worker that dies of a signal such as SIGABRT takes the whole program with it.
+**Threads.** The last bytes of a region name the engine that it belongs to. A stub that is called on another thread ends the process with Node's text; one whose engine is
+ending returns 0. Workers that are processes have to tell the same without seeing each other: all of them put their region at the same address, which the
+main one picks at random, and begin with different numbers (`sys.ffiRegion`). A number that a worker never gave out belongs to another one, and a worker
+that dies of a signal such as SIGABRT takes the whole program with it.
 
 **What keeps what alive.** A function holds its library, a library holds its functions weakly. A callback holds its library
 until it is unregistered; `unrefCallback` lets go of the JavaScript function only. A library nobody can reach is closed

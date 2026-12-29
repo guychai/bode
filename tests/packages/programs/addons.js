@@ -35,7 +35,9 @@ const uses = {
     m.subscribe(dir, (err, events) => resolve(events.map((e) => e.type))).then((s) => { fs.writeFileSync(path.join(dir, 'a'), '1'); setTimeout(() => s.unsubscribe(), 500); });
   }),
 };
-(async () => {
+const clean = () => fs.rmSync(temp, { recursive: true });
+if (require.main !== module) module.exports = { uses, clean };
+else (async () => {
   for (const [name, use] of Object.entries(uses)) console.log(name, await use(require(name)));
-  fs.rmSync(temp, { recursive: true });
+  clean();
 })();
