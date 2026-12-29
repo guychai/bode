@@ -341,7 +341,8 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   large programs compile the same functions again after every collection. A number of a retired object must never go to another one before that.
 - **What is watched of a prototype:** `vm.watch(o)` tells of any change. Whoever only asked for one name uses `vm.watch_for(o, key, adds)`, as `locate_key` and `locate_to_add` do: then a property whose name nobody
   asked for (`vm.heap.asked`, two bits for each name) comes and goes without a new epoch. Test runners put the current test on an object that is the prototype of others and take it away again; when each time outdated
-  all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`.
+  all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
+  makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
 
 ### The limit of the heap
