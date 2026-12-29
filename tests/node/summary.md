@@ -2,26 +2,26 @@
 
 Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events, module-hooks, client-proxy, report, wasi, wasm-allocation, wpt, ffi, sea, abort, message, pseudo-tty, pummel, test426, js-native-api, node-api, addons of Node v26.15.1. Written by `tools/nodetest.mjs --save`.
 
-**5804 / 5877 passed.** 160 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
+**5824 / 5882 passed.** 155 tests skipped themselves (mostly for lack of OpenSSL or Intl) and 469 test Node's internals, V8 flags or modules bode does not aim for; neither is counted.
 
 | Area | Passed | Run | Skipped themselves | Not applicable |
 | --- | ---: | ---: | ---: | ---: |
-| http | 433 | 436 | 1 | 2 |
-| fs | 366 | 367 | 12 | 22 |
+| http | 435 | 436 | 1 | 2 |
+| fs | 368 | 368 | 11 | 22 |
 | http2 | 327 | 327 | 1 | 1 |
-| tls | 251 | 258 | 3 | 6 |
+| tls | 252 | 258 | 3 | 6 |
 | es-module | 243 | 245 | 1 | 5 |
 | stream | 236 | 236 | 0 | 4 |
 | net | 175 | 178 | 0 | 3 |
 | crypto | 162 | 166 | 12 | 6 |
-| worker | 147 | 148 | 0 | 7 |
+| worker | 148 | 148 | 0 | 7 |
 | vfs | 124 | 124 | 0 | 3 |
-| child | 116 | 117 | 2 | 3 |
+| child | 117 | 117 | 2 | 3 |
 | module-hooks | 113 | 113 | 0 | 0 |
 | test-runner | 110 | 110 | 1 | 0 |
 | repl | 103 | 104 | 2 | 3 |
 | vm | 104 | 104 | 0 | 0 |
-| process | 101 | 103 | 2 | 0 |
+| process | 102 | 103 | 2 | 0 |
 | zlib | 99 | 99 | 0 | 1 |
 | async-hooks | 89 | 89 | 1 | 4 |
 | cluster | 86 | 86 | 0 | 2 |
@@ -33,23 +33,23 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | https | 76 | 76 | 0 | 0 |
 | inspector | 75 | 76 | 2 | 2 |
 | client-proxy | 75 | 75 | 0 | 0 |
-| addons | 69 | 71 | 1 | 11 |
+| buffer | 72 | 72 | 3 | 3 |
+| addons | 71 | 71 | 1 | 11 |
 | diagnostics | 71 | 71 | 1 | 0 |
 | whatwg | 71 | 71 | 0 | 11 |
-| buffer | 70 | 70 | 5 | 3 |
-| pummel | 52 | 67 | 5 | 1 |
+| pummel | 55 | 69 | 3 | 1 |
 | timers | 58 | 58 | 0 | 3 |
 | js-native-api | 56 | 56 | 0 | 0 |
 | async | 54 | 54 | 0 | 3 |
 | domain | 50 | 50 | 0 | 0 |
-| node-api | 47 | 49 | 0 | 0 |
+| node-api | 49 | 49 | 0 | 0 |
 | sea | 44 | 44 | 0 | 0 |
 | util | 35 | 35 | 1 | 3 |
 | pseudo-tty | 35 | 35 | 0 | 5 |
 | module | 34 | 34 | 2 | 2 |
 | dns | 32 | 32 | 0 | 0 |
 | perf | 30 | 32 | 0 | 2 |
-| snapshot | 28 | 29 | 0 | 0 |
+| snapshot | 29 | 29 | 0 | 0 |
 | stream2 | 29 | 29 | 0 | 0 |
 | bench | 28 | 28 | 0 | 0 |
 | event | 28 | 28 | 0 | 0 |
@@ -62,7 +62,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | v8 | 24 | 24 | 0 | 0 |
 | cli | 23 | 23 | 0 | 0 |
 | console | 22 | 22 | 0 | 0 |
-| report | 20 | 21 | 0 | 0 |
+| report | 21 | 21 | 0 | 0 |
 | promise | 20 | 20 | 0 | 0 |
 | readline | 20 | 20 | 0 | 2 |
 | fastutf8stream | 17 | 17 | 0 | 0 |
@@ -93,7 +93,7 @@ Suites: parallel, sequential, es-module, test-runner, async-hooks, trace_events,
 | webworker | 8 | 8 | 0 | 0 |
 | stdout | 7 | 7 | 0 | 0 |
 | gc | 6 | 6 | 0 | 0 |
-| node | 3 | 6 | 0 | 0 |
+| node | 4 | 6 | 0 | 0 |
 | error | 5 | 5 | 0 | 1 |
 | eventtarget | 5 | 5 | 0 | 0 |
 | heapdump | 4 | 5 | 0 | 0 |
