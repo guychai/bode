@@ -9,6 +9,10 @@
 //
 // Machine code is tried twice: compiled at the first use, and in addition with a pause after every few failed paths and a small stack
 // (BODE_JIT=count), so that leaving it and going on is tried as well. Batches with a pattern that takes too long are left out and counted.
+//
+// One difference is a mistake of V8, and is counted apart. With the flag `u`, `$` at the end and a match of few characters, as in /[^a]$/u, it begins the search
+// that many units before the end, although a character may be two of them: in 'b😀' it finds nothing. There is no such shortcut for the same thing written as `(?=$)`. So
+// Node is asked again with that, and only where it then says in all results what bode says, it is this mistake.
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -90,11 +94,17 @@ function batch(seed) {
   return cases;
 }
 
+/** The source of a pattern with `$` spelled so that V8 has no shortcut for it; undefined where it takes none anyway. */
+function respelt({ source, flags }) {
+  return flags.includes('u') && source.includes('$') && !/\\\$|\[[^\]]*\$/.test(source) ? source.replaceAll('$', '(?=$)') : undefined;
+}
+
 // ---------------------------------------------------------------- running them, in each engine
 
 function run(cases) {
   const plain = (m) => m && [[...m], m.index, m.groups && { ...m.groups }, m.indices && [[...m.indices], m.indices.groups && { ...m.indices.groups }]];
   for (const c of cases) {
+    /^/.exec(''); // or `RegExp.$1` and its like still show the pattern before, and with it what differed there
     const out = [];
     const note = (f) => { try { out.push(f()); } catch (e) { out.push(e.name); } };
     let re;
@@ -121,6 +131,7 @@ function run(cases) {
 if (process.argv[2] === '--run') {
   const [seed, only] = process.argv[3].split(':').map(Number);
   const cases = batch(seed);
+  if (process.argv[3].endsWith(':respelt')) cases[only].source = respelt(cases[only]);
   run(only === undefined || Number.isNaN(only) ? cases : [cases[only]]);
   await new Promise((written) => process.stdout.write('', written)); // or Node loses the end of a long line
   process.exit(0);
@@ -165,7 +176,7 @@ if (o.one) {
   process.exit(0);
 }
 
-let done = 0, late = 0;
+let done = 0, late = 0, known = 0;
 const slow = [];
 const end = Date.now() + o.seconds * 1000;
 const bad = { bode: [], node: [] };
@@ -183,13 +194,16 @@ async function worker() {
       const [plain, ...fast] = mine.map((r) => r.lines[i]);
       const what = `${seed}:${i} /${cases[i].source}/${cases[i].flags}`;
       if (fast.some((l) => l !== undefined && plain !== undefined && l !== plain)) bad.bode.push(what);
-      else if (plain !== undefined && plain !== node.lines[i]) bad.node.push(what);
+      else if (plain !== undefined && plain !== node.lines[i]) {
+        if (respelt(cases[i]) !== undefined && (await ask(engines[0], `${seed}:${i}:respelt`)).lines[0] === plain) known++;
+        else bad.node.push(what);
+      }
     }
     done += BATCH;
   }
 }
 await Promise.all(Array.from({ length: o.jobs }, worker));
-console.log(`${done} patterns from seed ${o.seed}: ${bad.bode.length} where machine code and interpreter differ, ${bad.node.length} where both differ from Node; ${late} batches left out`);
+console.log(`${done} patterns from seed ${o.seed}: ${bad.bode.length} where machine code and interpreter differ, ${bad.node.length} where both differ from Node, ${known} more by V8's mistake with $; ${late} batches left out`);
 if (slow.length) console.log(`  too slow: ${slow.slice(0, o.show).join(', ')}`);
 for (const b of [...bad.bode, ...bad.node].slice(0, o.show)) console.log('  ' + b);
 process.exitCode = bad.bode.length ? 1 : 0;

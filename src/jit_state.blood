@@ -37,6 +37,9 @@ pub const AT_BOX: u8 = 6
 pub const AT_CELL: u8 = 7
 /// The 8 bytes of such a cell in the lower half of a floating point register.
 pub const AT_PACK: u8 = 8
+/// An integer as its 64 bits, in the lower half of floating point register `reg`: it had to make room for another value (`Jc.evict`). To write it home as
+/// a double and to turn it back takes several times as long, and all rounds of a loop would wait for that.
+pub const AT_ASIDE: u8 = 9
 
 /// Of cells with an object, a string, a boolean or an int32: what the payload is put into. One word each of `vm.jit.words`.
 pub const WORDS_CELL_OBJ: i32 = 437
@@ -165,7 +168,8 @@ pub struct Version {
     general: bool = false
 }
 
-/// What a version expects of a slot, as in `Slot`; `k` is the place of a constant in `Version.ks`. Large programs have millions of these.
+/// What a version expects of a slot, as in `Slot`; `k` is the place of a constant in `Version.ks`, or for others the local whose value it has, or NONE. Large programs
+/// have millions of these.
 @derive(Copy)
 pub struct Expected { k: u32, ty: u8, bits: u8, at: u8, reg: u8, dirty: bool }
 
@@ -442,11 +446,12 @@ pub struct Jc {
     alike: u64
     concat: u64
     slice: u64
-    rx: [u64; 9]
+    rx: [u64; 10]
     trim: u64
     bytes: u64
     decode: u64
     encode: u64
+    raws: [u64; 10]
     cases: [u64; 2]
     substring: u64
     char_text: u64
@@ -508,22 +513,30 @@ pub fn Jc.pin(mut c: Jc, r: u8) {
 }
 
 /// What it costs to take each of the first 16 registers away, two bits for each. A number that goes home and comes back is slow, more so if each round of a
-/// loop waits for the last one's; an address is found again without anybody waiting for it.
+/// loop waits for the last one's; one that only steps aside costs little. An address is found again without anybody waiting for it, but where the bytes of a view are
+/// takes a dozen checks.
 priv fn Jc.prices(c: Jc) -> u32 {
     // (a register that only facts use; what was used just now will be needed again)
     let all: u32 = 0
+    let most: u32 = 0
     for f in c.facts {
-        for r in [f.r1, f.r2] { if r < 16 { all = all | ((if c.used[r.to_u64()] + 3 > c.clock { 2u32 } else { 1u32 }) << (r.to_u32() * 2)) } }
+        for r in [f.r1, f.r2] {
+            if r >= 16 { continue }
+            let bits = r.to_u32() * 2
+            if f.kind == CA_BYTES { most = most | (3u32 << bits) }
+            all = all | ((if c.used[r.to_u64()] + 3 > c.clock { 2u32 } else { 1u32 }) << bits)
+        }
     }
+    let number: u32 = if c.idle_x() == NO_REG { 3 } else { 2 }
     let held: u32 = 0
     for i in 0..c.slots.len() {
         let r = c.register(i)
         if r >= 16 || !c.is_live(c.pc, i) { continue }
-        held = held | ((if c.slots[i].ty == TY_INT && c.slots[i].dirty { 3u32 } else { 2u32 }) << (r.to_u32() * 2))
+        held = held | ((if c.slots[i].ty == TY_INT && c.slots[i].dirty { number } else { 2u32 }) << (r.to_u32() * 2))
     }
     // slots count for more than facts
     let by_slots = (held | (held >> 1)) & 0x55555555
-    (all & ~(by_slots * 3)) | held
+    (all & ~(by_slots * 3)) | held | most
 }
 
 /// Notes that this cannot be translated, and which check said so for the log.
@@ -582,17 +595,33 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         let f = c.facts[i]
         if f.r1 == r || f.r2 == r { c.drop_fact(i) } else { i += 1 }
     }
+    let x = if r < 16 { c.idle_x() } else { NO_REG }
+    let aside = false
     for i in 0..c.slots.len() {
         if c.register(i) != r { continue }
-        c.send_home(i)
+        // (nobody reads it any more)
+        if !c.is_live(c.pc, i) { c.unlink(i); c.forget(i.to_u32()); c.release(i); c.slots[i] = Slot { hint: c.slots[i].hint }; continue }
+        if x == NO_REG || c.slots[i].ty != TY_INT || c.slots[i].at != AT_REG { c.send_home(i); continue }
+        if !aside { c.a.from_bits(x, r); aside = true }
+        c.let_go(r)
+        c.hold(x + 16)
+        c.slots[i].at = AT_ASIDE
+        c.slots[i].reg = x
     }
+}
+
+/// A floating point register that nobody uses, or NO_REG. Those that `take_x` gives last come first.
+priv fn Jc.idle_x(c: Jc) -> u8 {
+    let r: u8 = 16
+    while r > FIRST_XMM { r -= 1; if c.rc[r.to_u64() + 16] == 0 && c.pins & reg_bit(r + 16) == 0 { return r } }
+    NO_REG
 }
 
 /// The register that slot `i` uses, or NO_REG.
 @inline
 pub fn Jc.register(c: Jc, i: u64) -> u8 {
     let s = c.slots[i]
-    if s.at == AT_REG || s.at == AT_MEM || s.at == AT_CELL { s.reg } else if s.at == AT_XMM || s.at == AT_BOX || s.at == AT_PACK { s.reg + 16 } else { NO_REG }
+    if s.at == AT_REG || s.at == AT_MEM || s.at == AT_CELL { s.reg } else if s.at == AT_XMM || s.at == AT_BOX || s.at == AT_PACK || s.at == AT_ASIDE { s.reg + 16 } else { NO_REG }
 }
 
 /// Takes slot `i` out of its register, or wherever it is, and makes its home hold the value.
@@ -737,6 +766,7 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
         },
         AT_XMM => { c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), s.reg) },
         AT_BOX => c.a.store128(to, s.reg),
+        AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
         AT_REG => match s.ty {
             TY_INT => { c.a.from_int(0, s.reg); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
             // all 8 bytes at once: the CPU stalls when it reads more than was just written
@@ -827,6 +857,7 @@ pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
     match s.at {
         AT_CONST => c.cell_const(to, s.k),
         AT_XMM => c.a.fstore(to, s.reg),
+        AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
         AT_REG => {
             if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
             c.pack_reg(s.reg, s.ty)
@@ -1116,6 +1147,7 @@ pub fn Jc.load(mut c: Jc, i: u64) {
     let s = c.slots[i]
     if s.at == AT_REG || s.at == AT_XMM { let r = c.register(i); c.pin(r); return }
     if s.at == AT_BOX || s.at == AT_PACK { c.unbox(i); return }
+    if s.at == AT_ASIDE { c.take_back(i); return }
     // a base register in use must survive until the load is done
     if s.at == AT_MEM || s.at == AT_CELL { c.pin(s.reg) }
     let into: u8 = if s.ty == TY_NUM { c.take_x() } else { c.take() }
@@ -1168,6 +1200,21 @@ pub fn Jc.load(mut c: Jc, i: u64) {
     c.slots[i].dirty = s.dirty && s.at != AT_HOME
 }
 
+/// Slot `i`, an integer that was put aside, gets a general register again, and with it all copies.
+priv fn Jc.take_back(mut c: Jc, i: u64) {
+    let x = c.slots[i].reg
+    c.pin(x + 16)
+    let into = c.take()
+    c.a.fbits(into, x)
+    for k in 0..c.slots.len() {
+        if c.slots[k].at != AT_ASIDE || c.slots[k].reg != x { continue }
+        c.release(k)
+        c.hold(into)
+        c.slots[k].at = AT_REG
+        c.slots[k].reg = into
+    }
+}
+
 /// Slot `i`, of known type and in a floating point register with its tag, gets the register for its type.
 pub fn Jc.unbox(mut c: Jc, i: u64) {
     c.pin(c.slots[i].reg + 16)
@@ -1206,6 +1253,7 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
         }
         return x
     }
+    if c.slots[i].at == AT_ASIDE { let x = c.take_x(); if c.slots[i].at == AT_ASIDE { c.a.fbits(RAX, c.slots[i].reg); c.a.from_int(x, RAX); return x } }
     let r = c.reg(i)
     let x = c.take_x()
     c.a.from_int(x, r)

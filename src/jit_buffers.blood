@@ -1,0 +1,821 @@
+/// The JIT: work on the bytes of Buffers and typed arrays.
+///
+/// What programs do with a few bytes at a time - `write`, `byteLength`, `equals`, `compare`, `copy` and `concat`, `set`, hex and Base64, arrays of numbers that become
+/// bytes, TextEncoder - is over sooner than a call of a function in Blood begins. So it is shared code here, for texts of ASCII, plain numbers, and arrays and views of
+/// the ordinary kind; anything else is for node_encoding.blood, node_fast.blood and b_typed.blood, which do it from the start.
+namespace bode
+
+// Which of `vm.jit.raws`.
+const BW_COUNT: u64 = 0
+const BW_MOVE: u64 = 1
+const BW_ORDER: u64 = 2
+pub const BW_DIGITS: u64 = 3
+pub const BW_BYTES: u64 = 4
+/// For elements that are integers of 1, 2 and 4 bytes, and for floats of 4 and 8.
+const BW_FILL: u64 = 5
+pub const BW_ALL: u64 = 10
+
+const BASE64_CODE: [u8; 62] = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
+    108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
+/// In the tables of digits: none.
+const NO_DIGIT: u8 = 255
+
+pub fn Vm.jit_shared_buffers(mut vm: Vm, mut a: Asm) {
+    vm.jit.raws = [0; 10]
+    if vm.jit.layout.packed == 0 || vm.jit.encode == 0 { return }
+    a.align(); vm.jit.raws[BW_COUNT] = a.here(); vm.jit_shared_count(mut a)
+    a.align(); vm.jit.raws[BW_MOVE] = a.here(); jit_shared_move(mut a)
+    a.align(); vm.jit.raws[BW_ORDER] = a.here(); jit_shared_differ(mut a)
+    let (plain, url, hex, base64) = (a.label(), a.label(), a.label(), a.label())
+    a.align(); let at = a.here(); vm.jit_shared_to_digits(mut a, plain, url); vm.jit.raws[BW_DIGITS] = at
+    a.align(); at = a.here(); vm.jit_shared_from_digits(mut a, hex, base64); vm.jit.raws[BW_BYTES] = at
+    for k in 0..5u64 { a.align(); vm.jit.raws[BW_FILL + k] = a.here(); jit_shared_fill(mut a, k) }
+    a.bind(plain)
+    for c in BASE64_CODE { a.data(c) }
+    a.data(43); a.data(47)
+    a.bind(url)
+    for c in BASE64_CODE { a.data(c) }
+    a.data(45); a.data(95)
+    a.bind(hex)
+    for c in 0..128u8 { a.data(if c >= 48 && c < 58 { c - 48 } else if c >= 97 && c < 103 { c - 87 } else if c >= 65 && c < 71 { c - 55 } else { NO_DIGIT }) }
+    a.bind(base64)
+    for c in 0..128u8 {
+        let d = NO_DIGIT
+        for i in 0..62u8 { if BASE64_CODE[i.to_u64()] == c { d = i } }
+        a.data(if c == 43 || c == 45 { 62 } else if c == 47 || c == 95 { 63 } else { d })
+    }
+}
+
+/// How many units string eax has if they are ASCII: in rax, or -1. Changes rcx and rdx.
+priv fn Vm.jit_shared_count(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let (four, few, next, no, good, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.push(RSI)
+    a.push(RDI)
+    a.times(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RAX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    a.mov(RAX, RCX)
+    a.imm(RDX, 0xFF80FF80FF80FF80u64.cast_signed())
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_B, few)
+    a.bind(four)
+    a.load64(RDI, mem_x(RSI, RCX, 1, -8))
+    a.test(RDI, RDX)
+    a.jcc(CC_NE, no)
+    a.sub_i(RCX, 4)
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_AE, four)
+    a.load64(RDI, mem(RSI, 0))
+    a.test(RDI, RDX)
+    a.jcc(CC_E, good)
+    a.bind(no)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(few)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_S, good)
+    a.bind(next)
+    a.load16(RDI, mem_x(RSI, RCX, 1, 0))
+    a.cmp32_i(RDI, 128)
+    a.jcc(CC_AE, no)
+    a.jmp(few)
+    a.bind(good)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// Copies rcx bytes from rdx to rax, which may be a part of the same. Changes rax, rcx, rdx, xmm0 and xmm1.
+fn jit_shared_move(mut a: Asm) {
+    let (big, long, four, eight, done, none, back, ahead, less) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_AE, big)
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_AE, eight)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, none)
+    a.push(RSI)
+    a.push(RDI)
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_AE, four)
+    // one to three: the first, the last, and the one between
+    a.load8(RSI, mem(RDX, 0))
+    a.load8(RDI, mem_x(RDX, RCX, 0, -1))
+    a.push(RCX)
+    a.shr_i(RCX, 1)
+    a.load8(RDX, mem_x(RDX, RCX, 0, 0))
+    a.store8(mem_x(RAX, RCX, 0, 0), RDX)
+    a.pop(RCX)
+    a.store8(mem(RAX, 0), RSI)
+    a.store8(mem_x(RAX, RCX, 0, -1), RDI)
+    a.jmp(done)
+    a.bind(four)
+    a.load32(RSI, mem(RDX, 0))
+    a.load32(RDI, mem_x(RDX, RCX, 0, -4))
+    a.store32(mem(RAX, 0), RSI)
+    a.store32(mem_x(RAX, RCX, 0, -4), RDI)
+    a.bind(done)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.bind(none)
+    a.ret()
+    a.bind(eight)
+    a.fload(0, mem(RDX, 0))
+    a.fload(1, mem_x(RDX, RCX, 0, -8))
+    a.fstore(mem(RAX, 0), 0)
+    a.fstore(mem_x(RAX, RCX, 0, -8), 1)
+    a.ret()
+    a.bind(big)
+    a.cmp_i(RCX, 32)
+    a.jcc(CC_A, long)
+    a.load128(0, mem(RDX, 0))
+    a.load128(1, mem_x(RDX, RCX, 0, -16))
+    a.store128(mem(RAX, 0), 0)
+    a.store128(mem_x(RAX, RCX, 0, -16), 1)
+    a.ret()
+    a.bind(long)
+    a.push(RSI)
+    a.push(RDI)
+    a.mov(RSI, RAX)
+    a.sub(RSI, RDX)
+    a.cmp(RSI, RCX)
+    a.jcc(CC_B, back)
+    // from the start; the end was read before anything could be written over it
+    a.load128(1, mem_x(RDX, RCX, 0, -16))
+    a.lea(RDI, mem_x(RAX, RCX, 0, -16))
+    a.sub_i(RCX, 16)
+    a.imm(RSI, 0)
+    a.bind(ahead)
+    a.load128(0, mem_x(RDX, RSI, 0, 0))
+    a.store128(mem_x(RAX, RSI, 0, 0), 0)
+    a.add_i(RSI, 16)
+    a.cmp(RSI, RCX)
+    a.jcc(CC_B, ahead)
+    a.store128(mem(RDI, 0), 1)
+    a.jmp(done)
+    a.bind(back)
+    a.load128(1, mem(RDX, 0))
+    a.bind(less)
+    a.load128(0, mem_x(RDX, RCX, 0, -16))
+    a.store128(mem_x(RAX, RCX, 0, -16), 0)
+    a.sub_i(RCX, 16)
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_A, less)
+    a.store128(mem(RAX, 0), 1)
+    a.jmp(done)
+}
+
+/// Compares the rcx bytes at rax with those at rdx: eax is 0, 1 or -1. Changes rcx and rdx.
+fn jit_shared_differ(mut a: Asm) {
+    let (eight, rest, one, found, unlike, same, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.push(RSI)
+    a.push(RDI)
+    a.imm(RSI, 0)
+    a.bind(eight)
+    a.lea(RDI, mem(RSI, 8))
+    a.cmp(RDI, RCX)
+    a.jcc(CC_A, rest)
+    a.load64(RDI, mem_x(RAX, RSI, 0, 0))
+    a.cmp_m(RDI, mem_x(RDX, RSI, 0, 0))
+    a.jcc(CC_NE, found)
+    a.add_i(RSI, 8)
+    a.jmp(eight)
+    a.bind(rest)
+    a.cmp(RSI, RCX)
+    a.jcc(CC_AE, same)
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_B, one)
+    // the last eight, of which some were equal already
+    a.lea(RSI, mem(RCX, -8))
+    a.load64(RDI, mem_x(RAX, RSI, 0, 0))
+    a.cmp_m(RDI, mem_x(RDX, RSI, 0, 0))
+    a.jcc(CC_E, same)
+    a.bind(found)
+    a.load64(RCX, mem_x(RDX, RSI, 0, 0))
+    a.xor64(RDI, RCX)
+    a.lowest_bit64(RDI, RDI)
+    a.shr_i(RDI, 3)
+    a.add(RSI, RDI)
+    a.load8(RDI, mem_x(RAX, RSI, 0, 0))
+    a.cmp_byte(RDI, mem_x(RDX, RSI, 0, 0))
+    a.bind(unlike)
+    a.imm(RAX, -1)
+    a.jcc(CC_B, out)
+    a.imm(RAX, 1)
+    a.jmp(out)
+    a.bind(one)
+    a.load8(RDI, mem_x(RAX, RSI, 0, 0))
+    a.cmp_byte(RDI, mem_x(RDX, RSI, 0, 0))
+    a.jcc(CC_NE, unlike)
+    a.add_i(RSI, 1)
+    a.cmp(RSI, RCX)
+    a.jcc(CC_B, one)
+    a.bind(same)
+    a.imm(RAX, 0)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+}
+
+/// The rdx bytes at rax, at least one, as text in encoding ecx, which is ENC_HEX or one of those of Base64, whose digits are at `plain` and `url`: the number of the
+/// string in rax, or -1. Changes rcx, rdx, xmm0 and xmm1.
+priv fn Vm.jit_shared_to_digits(vm: Vm, mut a: Asm, plain: u32, url: u32) {
+    let saved = [RBX, RSI, RDI, R8, R9]
+    let (fail, base, next, out, sized) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    for r in saved { a.push(r) }
+    a.mov(RSI, RAX)
+    a.mov(R8, RDX)
+    a.cmp_i(RDX, (TEXT_MOST / 2).to_i32())
+    a.jcc(CC_A, fail)
+    a.cmp32_i(RCX, ENC_HEX.to_i32())
+    a.jcc(CC_NE, base)
+    a.shl_i(RDX, 1)
+    a.call_to(vm.jit.new_text)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov(R9, RAX)
+    a.imm(RBX, 0)
+    a.bind(next)
+    // both digits at once, each in 16 bits: the letters are 39 above what would follow 9
+    a.load8(RAX, mem_x(RSI, RBX, 0, 0))
+    a.mov32(RCX, RAX)
+    a.shr32_i(RAX, 4)
+    a.and32_i(RCX, 15)
+    a.shl32_i(RCX, 16)
+    a.or32(RAX, RCX)
+    a.lea(RCX, mem(RAX, 0x00060006))
+    a.shr32_i(RCX, 4)
+    a.and32_i(RCX, 0x00010001)
+    a.imul32_i(RCX, RCX, 39)
+    a.lea(RAX, mem_x(RAX, RCX, 0, 0x00300030))
+    a.store32(mem_x(RDI, RBX, 2, 0), RAX)
+    a.add_i(RBX, 1)
+    a.cmp(RBX, R8)
+    a.jcc(CC_B, next)
+    a.mov(RAX, R9)
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+
+    a.bind(base)
+    let (three, tail, short, whole, bare) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    // four units for each three bytes, and without padding only as many for the rest as say something: (4 n + 2) / 3
+    a.lea_label(RBX, plain)
+    a.cmp32_i(RCX, ENC_BASE64URL.to_i32())
+    a.jcc(CC_E, bare)
+    a.lea(RAX, mem(R8, 2))
+    a.imm(RCX, 3)
+    a.imm(RDX, 0)
+    a.divide64u(RCX)
+    a.lea(RDX, mem_x(RAX, RAX, 0, 0))
+    a.shl_i(RDX, 1)
+    a.imm(R9, 0)
+    a.jmp(sized)
+    a.bind(bare)
+    a.lea_label(RBX, url)
+    a.lea(RAX, mem_x(R8, R8, 0, 0))
+    a.lea(RAX, mem_x(RAX, RAX, 0, 2))
+    a.imm(RCX, 3)
+    a.imm(RDX, 0)
+    a.divide64u(RCX)
+    a.mov(RDX, RAX)
+    a.imm(R9, 1)
+    a.bind(sized)
+    a.call_to(vm.jit.new_text)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.push(RAX)
+    a.bind(three)
+    a.sub_i(R8, 3)
+    a.jcc(CC_B, tail)
+    a.load8(RDX, mem(RSI, 0))
+    a.shl32_i(RDX, 16)
+    a.load8(RAX, mem(RSI, 1))
+    a.shl32_i(RAX, 8)
+    a.or32(RDX, RAX)
+    a.load8(RAX, mem(RSI, 2))
+    a.or32(RDX, RAX)
+    for k in 0..4i32 { digit_of(mut a, k) }
+    a.add_i(RSI, 3)
+    a.add_i(RDI, 8)
+    a.jmp(three)
+    a.bind(tail)
+    a.add_i(R8, 3)
+    a.jcc(CC_E, whole)
+    a.load8(RDX, mem(RSI, 0))
+    a.shl32_i(RDX, 16)
+    a.cmp_i(R8, 1)
+    a.jcc(CC_E, short)
+    a.load8(RAX, mem(RSI, 1))
+    a.shl32_i(RAX, 8)
+    a.or32(RDX, RAX)
+    a.bind(short)
+    digit_of(mut a, 0)
+    digit_of(mut a, 1)
+    let (mark, pad) = (a.label(), a.label())
+    a.cmp_i(R8, 1)
+    a.jcc(CC_E, mark)
+    digit_of(mut a, 2)
+    a.bind(mark)
+    a.test(R9, R9)
+    a.jcc(CC_NE, whole)
+    a.imm(RAX, 61)
+    a.cmp_i(R8, 1)
+    a.jcc(CC_NE, pad)
+    a.store16(mem(RDI, 4), RAX)
+    a.bind(pad)
+    a.store16(mem(RDI, 6), RAX)
+    a.bind(whole)
+    a.pop(RAX)
+    a.jmp(out)
+}
+
+/// Digit `k` of the 24 bits in edx, by the table at rbx, to unit `k` at rdi. Changes rax.
+priv fn digit_of(mut a: Asm, k: i32) {
+    a.mov32(RAX, RDX)
+    if k < 3 { a.shr32_i(RAX, (18 - k * 6).to_u8()) }
+    a.and32_i(RAX, 63)
+    a.load8(RAX, mem_x(RBX, RAX, 0, 0))
+    a.store16(mem(RDI, k * 2), RAX)
+}
+
+/// The bytes that string eax means in encoding ecx, one of those, to rdx, where there is room for as many as it has units: how many in rax, or -1 if there is anything
+/// in it but digits. Changes rcx and rdx.
+priv fn Vm.jit_shared_from_digits(vm: Vm, mut a: Asm, hex: u32, base64: u32) {
+    let l = vm.jit.layout
+    let saved = [RBX, RSI, RDI, R8, R9]
+    let (fail, base, next, out, done) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    for r in saved { a.push(r) }
+    a.mov(RDI, RDX)
+    a.mov32(R9, RCX)
+    a.times(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.load32(R8, mem(RAX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    a.push(RDI)
+    a.cmp32_i(R9, ENC_HEX.to_i32())
+    a.jcc(CC_NE, base)
+    a.lea_label(RBX, hex)
+    a.shr32_i(R8, 1)
+    a.bind(next)
+    a.sub_i(R8, 1)
+    a.jcc(CC_B, done)
+    a.load16(RAX, mem(RSI, 0))
+    a.load16(RCX, mem(RSI, 2))
+    a.mov32(RDX, RAX)
+    a.or32(RDX, RCX)
+    a.cmp32_i(RDX, 128)
+    a.jcc(CC_AE, fail)
+    a.load8(RAX, mem_x(RBX, RAX, 0, 0))
+    a.load8(RCX, mem_x(RBX, RCX, 0, 0))
+    a.mov32(RDX, RAX)
+    a.or32(RDX, RCX)
+    a.cmp32_i(RDX, 16)
+    a.jcc(CC_AE, fail)
+    a.shl32_i(RAX, 4)
+    a.or32(RAX, RCX)
+    a.store8(mem(RDI, 0), RAX)
+    a.add_i(RSI, 4)
+    a.add_i(RDI, 1)
+    a.jmp(next)
+    a.bind(done)
+    a.mov(RAX, RDI)
+    a.pop(RCX)
+    a.sub(RAX, RCX)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    a.bind(fail)
+    a.pop(RCX)
+    a.imm(RAX, -1)
+    a.jmp(out)
+
+    a.bind(base)
+    a.lea_label(RBX, base64)
+    let (four, rest, bare) = (a.label(), a.label(), a.label())
+    // the padding
+    for _ in 0..2 {
+        a.test(R8, R8)
+        a.jcc(CC_E, done)
+        a.cmp16_mi(mem_x(RSI, R8, 1, -2), 61)
+        a.jcc(CC_NE, bare)
+        a.sub_i(R8, 1)
+    }
+    a.bind(bare)
+    a.bind(four)
+    a.sub_i(R8, 4)
+    a.jcc(CC_B, rest)
+    a.imm(RDX, 0)
+    for k in 0..4i32 { more_bits(mut a, k, fail) }
+    a.mov32(RAX, RDX)
+    a.shr32_i(RAX, 16)
+    a.store8(mem(RDI, 0), RAX)
+    a.mov32(RAX, RDX)
+    a.shr32_i(RAX, 8)
+    a.store8(mem(RDI, 1), RAX)
+    a.store8(mem(RDI, 2), RDX)
+    a.add_i(RSI, 8)
+    a.add_i(RDI, 3)
+    a.jmp(four)
+    a.bind(rest)
+    a.add_i(R8, 4)
+    a.jcc(CC_E, done)
+    a.cmp_i(R8, 1)
+    a.jcc(CC_E, fail)
+    a.imm(RDX, 0)
+    let two = a.label()
+    more_bits(mut a, 0, fail)
+    more_bits(mut a, 1, fail)
+    a.cmp_i(R8, 2)
+    a.jcc(CC_E, two)
+    more_bits(mut a, 2, fail)
+    a.mov32(RAX, RDX)
+    a.shr32_i(RAX, 10)
+    a.store8(mem(RDI, 0), RAX)
+    a.shr32_i(RDX, 2)
+    a.store8(mem(RDI, 1), RDX)
+    a.add_i(RDI, 2)
+    a.jmp(done)
+    a.bind(two)
+    a.shr32_i(RDX, 4)
+    a.store8(mem(RDI, 0), RDX)
+    a.add_i(RDI, 1)
+    a.jmp(done)
+}
+
+/// Six more bits in edx, from the digit that is unit `k` at rsi, by the table at rbx. Changes rax.
+priv fn more_bits(mut a: Asm, k: i32, fail: u32) {
+    a.load16(RAX, mem(RSI, k * 2))
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, fail)
+    a.load8(RAX, mem_x(RBX, RAX, 0, 0))
+    a.cmp32_i(RAX, 64)
+    a.jcc(CC_AE, fail)
+    a.shl32_i(RDX, 6)
+    a.or32(RDX, RAX)
+}
+
+/// The rcx numbers in the cells at rdx become elements of kind `which` (see BW_FILL) from rax on: eax is 1, or 0 if there is anything else among them, where it stops.
+/// Changes rcx, rdx, xmm0 and xmm1.
+fn jit_shared_fill(mut a: Asm, which: u64) {
+    let (next, fail, done, out) = (a.label(), a.label(), a.label(), a.label())
+    let shift: u8 = match which { 0 => 0, 1 => 1, 2 | 3 => 2, _ => 3 }
+    a.push(RSI)
+    a.push(RDI)
+    a.imm(RSI, 0)
+    a.bind(next)
+    a.cmp(RSI, RCX)
+    a.jcc(CC_AE, done)
+    a.cmp32_mi(mem_x(RDX, RSI, 3, 4), CELL_TAGS.cast_signed())
+    a.jcc(CC_AE, fail)
+    let to = mem_x(RAX, RSI, shift, 0)
+    a.fload(0, mem_x(RDX, RSI, 3, 0))
+    if which < 3 {
+        // what is far out has an even number for its last eight bits, or 0, and is no number at all here
+        a.to_int(RDI, 0)
+        if which > 0 { a.cmp_i(RDI, 1); a.jcc(CC_O, fail) }
+        match which { 0 => a.store8(to, RDI), 1 => a.store16(to, RDI), _ => a.store32(to, RDI) }
+    } else if which == 3 { a.fnarrow(0, 0); a.fstore_single(to, 0) } else { a.fstore(to, 0) }
+    a.add_i(RSI, 1)
+    a.jmp(next)
+    a.bind(done)
+    a.imm(RAX, 1)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(fail)
+    a.imm(RAX, 0)
+    a.jmp(out)
+}
+
+/// Which code fills typed arrays of this kind, or NONE.
+priv fn filler_of(kind: u8) -> u64 {
+    match kind {
+        TA_INT8 | TA_UINT8 => BW_FILL, TA_INT16 | TA_UINT16 => BW_FILL + 1, TA_INT32 | TA_UINT32 => BW_FILL + 2, TA_FLOAT32 => BW_FILL + 3, TA_FLOAT64 => BW_FILL + 4,
+        _ => NONE.to_u64(),
+    }
+}
+
+// ---------------------------------------------------------------- instructions
+
+pub fn shift_of(kind: u8) -> u8 { match ta_elem_size(kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 } }
+
+/// Goes to `slow` unless the object at address `d` is a typed array of this kind with a length of its own.
+pub fn Jc.typed_or(mut c: Jc, d: u8, kind: u8, slow: u32) {
+    let l = c.l
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_typed.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), kind)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+}
+
+/// rdx = where the bytes are of the typed array at address `d`, and rax how many elements it has. Goes to `slow` as `view_bytes`, and changes rcx.
+priv fn Jc.view_place(mut c: Jc, d: u8, shift: u8, slow: u32) {
+    c.view_bytes(d, shift, slow)
+    c.a.load64(RDX, mem(RCX, 0))
+    c.a.add_m(RDX, mem(d, c.l.typed_offset.to_i32()))
+}
+
+/// The address of the object in slot `i`. Its number needs no register for this instruction any more.
+priv fn Jc.only_address(mut c: Jc, i: u64) -> u8 {
+    let pins = c.pins
+    let d = c.object_at(i)
+    c.pins = pins | reg_bit(d)
+    d
+}
+
+/// Whether what slot `i` held was a typed array: of which kind, or TA_KINDS.
+priv fn Vm.jit_typed_kind(vm: Vm, c: Jc, i: u64) -> u8 {
+    let o = c.object(i)
+    if o == NONE || c.guess(i) != TY_OBJ || !vm.is_typed_array(o) { return TA_KINDS }
+    vm.ta_view(o).kind
+}
+
+/// The natives of this file, NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_on_bytes(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    if c.raws[0] == 0 || c.noted(JR_RANGE) >= 2 { return NONE }
+    let k = if id > N_NODE { id - N_NODE } else { 0 }
+    if k == 82 && argc == 2 { return c.count_bytes(base, id) }
+    if k == 81 && argc == 5 { return vm.jit_write_text(mut c, base, id) }
+    if k == 84 && argc == 2 { return vm.jit_order_bytes(mut c, base, id) }
+    if k == 225 && argc >= 2 && argc <= 5 { return vm.jit_copy_bytes(mut c, base, argc, id) }
+    if k == 219 && argc == 3 { return vm.jit_set_view(mut c, base, base + 2, base + 3, base + 4, 5, true, id) }
+    if k == 97 && argc == 2 { return vm.jit_encode_new(mut c, base, id) }
+    if k == 98 && argc == 3 { return vm.jit_encode_some(mut c, base, id) }
+    if id == N_TYPED + 50 && (argc == 1 || argc == 2) { return vm.jit_set_view(mut c, base, base + 1, base + 2, if argc == 2 { base + 3 } else { 0 }, argc + 2, false, id) }
+    NONE
+}
+
+/// sys.byteLength(string, encoding).
+priv fn Jc.count_bytes(mut c: Jc, base: u64, id: u32) -> u32 {
+    let (s, e) = (base + 2, base + 3)
+    if c.guess(s) != TY_STR || !is_num(c.guess(e)) || !(c.slots[e].hint is .Num(x) && x == 0.0) || !c.need_native(base, id) || !c.need(s, TY_STR) || !c.need_int(e) { return NONE }
+    let x = c.reg(s)
+    let y = c.reg(e)
+    let d = c.take()
+    let slow = c.other_way()
+    c.a.cmp_i(y, ENC_UTF8.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.mov32(RAX, x)
+    c.a.call_to(c.raws[BW_COUNT])
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov(d, RAX)
+    c.done_int(4, d, 31)
+}
+
+/// sys.encodeInto(view, string, encoding, offset, length).
+priv fn Vm.jit_write_text(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (v, s, e, at, n) = (base + 2, base + 3, base + 4, base + 5, base + 6)
+    if vm.jit_typed_kind(c, v) != TA_UINT8 || c.guess(s) != TY_STR { return NONE }
+    for i in [e, at, n] { if !is_num(c.guess(i)) { return NONE } }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) || !c.need(s, TY_STR) { return NONE }
+    for i in [e, at, n] { if !c.need_int(i) { return NONE } }
+    c.settle()
+    let d = c.only_address(v)
+    let x = c.reg(s)
+    let k = c.reg(e)
+    let i = c.reg(at)
+    let m = c.reg(n)
+    let r = c.take()
+    let slow = c.other_way()
+    c.typed_or(d, TA_UINT8, slow)
+    c.need_ascii_kind(k, slow)
+    c.view_place(d, 0, slow)
+    // (negative ones are large)
+    c.a.cmp(i, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.sub(RAX, i)
+    c.a.cmp(m, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.add(RDX, i)
+    c.a.store64(view_word(1), RDX)
+    // nothing is written before it is known that all of it can be
+    c.a.mov32(RAX, x)
+    c.a.call_to(c.raws[BW_COUNT])
+    c.a.cmp(RAX, m)
+    c.a.jcc(CC_A, slow)
+    c.a.mov(r, RAX)
+    c.a.mov32(RAX, x)
+    c.a.load64(RDX, view_word(1))
+    c.a.call_to(c.encode)
+    c.wrote = true
+    c.done_int(7, r, 31)
+}
+
+/// sys.compare(a, b) of two Uint8Arrays.
+priv fn Vm.jit_order_bytes(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, y) = (base + 2, base + 3)
+    if vm.jit_typed_kind(c, x) != TA_UINT8 || vm.jit_typed_kind(c, y) != TA_UINT8 || !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(y, TY_OBJ) { return NONE }
+    let a = c.only_address(x)
+    let b = c.only_address(y)
+    let d = c.take()
+    let r = c.take()
+    let slow = c.other_way()
+    c.typed_or(a, TA_UINT8, slow)
+    c.typed_or(b, TA_UINT8, slow)
+    c.view_place(a, 0, slow)
+    c.a.store64(view_word(1), RDX)
+    c.a.mov(d, RAX)
+    c.view_place(b, 0, slow)
+    c.a.mov(r, RAX)
+    c.a.mov(RCX, RAX)
+    c.a.cmp(d, RCX)
+    c.a.cmov(CC_B, RCX, d)
+    c.a.load64(RAX, view_word(1))
+    c.a.call_to(c.raws[BW_ORDER])
+    // the shorter one comes first
+    let done = c.a.label()
+    c.a.extend32(RAX, RAX)
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_NE, done)
+    c.a.cmp(d, r)
+    c.a.jcc(CC_E, done)
+    c.a.imm(RAX, -1)
+    c.a.jcc(CC_B, done)
+    c.a.imm(RAX, 1)
+    c.a.bind(done)
+    c.a.mov(d, RAX)
+    c.done_int(4, d, 1)
+}
+
+/// sys.copyBytes(source, target, targetStart, sourceStart, sourceEnd) of Uint8Arrays, where there is something to be copied.
+priv fn Vm.jit_copy_bytes(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let (x, y) = (base + 2, base + 3)
+    if vm.jit_typed_kind(c, x) != TA_UINT8 || vm.jit_typed_kind(c, y) != TA_UINT8 { return NONE }
+    for i in base + 4..base + 2 + argc { if !c.is_end(i) { return NONE } }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(y, TY_OBJ) { return NONE }
+    let has = [false, false, false]
+    for i in base + 4..base + 2 + argc {
+        if c.guess(i) == TY_UNDEF { if !c.need(i, TY_UNDEF) { return NONE } } else { if !c.need_int(i) { return NONE }; has[i - base - 4] = true }
+    }
+    c.settle()
+    let a = c.only_address(x)
+    let b = c.only_address(y)
+    let regs = [NO_REG, NO_REG, NO_REG]
+    for k in 0..3u64 { if has[k] { regs[k] = c.reg(base + 4 + k) } }
+    let (at, from, end) = (regs[0], regs[1], regs[2])
+    let d = c.take()
+    let slow = c.other_way()
+    c.typed_or(a, TA_UINT8, slow)
+    c.typed_or(b, TA_UINT8, slow)
+    c.view_place(a, 0, slow)
+    if from != NO_REG { c.a.cmp(from, RAX); c.a.jcc(CC_A, slow); c.a.add(RDX, from) }
+    if end != NO_REG { c.a.test(end, end); c.a.jcc(CC_S, slow); c.a.cmp(end, RAX); c.a.cmov(CC_B, RAX, end) }
+    if from != NO_REG { c.a.sub(RAX, from) }
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_LE, slow)
+    c.a.store64(view_word(1), RDX)
+    c.a.mov(d, RAX)
+    c.view_place(b, 0, slow)
+    if at != NO_REG { c.a.cmp(at, RAX); c.a.jcc(CC_AE, slow); c.a.sub(RAX, at); c.a.add(RDX, at) } else { c.a.test(RAX, RAX); c.a.jcc(CC_E, slow) }
+    c.a.cmp(d, RAX)
+    c.a.cmov(CC_A, d, RAX)
+    c.a.mov(RCX, d)
+    c.a.mov(RAX, RDX)
+    c.a.load64(RDX, view_word(1))
+    c.a.call_to(c.raws[BW_MOVE])
+    c.wrote = true
+    c.done_int(argc + 2, d, 52)
+}
+
+/// `set` of the typed array in slot `v`, with the typed array of the same kind or the array of numbers in slot `s`, at the element that slot `at` says, 0 for none. As a function of `sys`
+/// (sys.setBytes) it gives true.
+priv fn Vm.jit_set_view(mut vm: Vm, mut c: Jc, base: u64, v: u64, s: u64, at: u64, pops: u64, sys: bool, id: u32) -> u32 {
+    let kind = vm.jit_typed_kind(c, v)
+    let o = c.object(s)
+    let made = c.fact(CA_LIST, c.identity(s)) is .Some(_)
+    if kind == TA_KINDS || (o == NONE && !made) || c.guess(s) != TY_OBJ || (at != 0 && !c.is_end(at)) { return NONE }
+    let other = vm.jit_typed_kind(c, s)
+    let list = other == TA_KINDS
+    if list { if !(made || vm.is_simple_array(o)) || filler_of(kind) == NONE.to_u64() { return NONE } } else if other != kind { return NONE }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) || !c.need(s, TY_OBJ) { return NONE }
+    let has = false
+    if at != 0 { if c.guess(at) == TY_UNDEF { if !c.need(at, TY_UNDEF) { return NONE } } else { if !c.need_int(at) { return NONE }; has = true } }
+    c.settle()
+    let l = c.l
+    let d = c.only_address(v)
+    let e = c.only_address(s)
+    let i = if has { c.reg(at) } else { NO_REG }
+    let r = c.take()
+    let slow = c.other_way()
+    let shift = shift_of(kind)
+    c.typed_or(d, kind, slow)
+    if list {
+        c.a.cmp8_mi(mem(e, l.o_kind.to_i32()), l.k_array.to_u8())
+        c.a.jcc(CC_NE, slow)
+        c.a.load64(r, mem(e, l.o_elems.to_i32() + 8))
+        c.a.cmp32_m(r, mem(e, l.array_len.to_i32()))
+        c.a.jcc(CC_NE, slow)
+    } else {
+        c.typed_or(e, kind, slow)
+        c.view_place(e, shift, slow)
+        c.a.mov(r, RAX)
+        c.a.store64(view_word(1), RDX)
+    }
+    c.view_place(d, shift, slow)
+    if has {
+        c.a.cmp(i, RAX)
+        c.a.jcc(CC_A, slow)
+        c.a.sub(RAX, i)
+    }
+    c.a.cmp(r, RAX)
+    c.a.jcc(CC_A, slow)
+    if has { c.a.lea(RAX, mem_x(RDX, i, shift, 0)) } else { c.a.mov(RAX, RDX) }
+    c.a.mov(RCX, r)
+    if list {
+        c.a.load64(RDX, mem(e, l.o_elems.to_i32()))
+        c.a.call_to(c.raws[filler_of(kind)])
+        c.a.test32(RAX, RAX)
+        c.a.jcc(CC_E, slow)
+    } else {
+        if shift > 0 { c.a.shl_i(RCX, shift) }
+        c.a.load64(RDX, view_word(1))
+        c.a.call_to(c.raws[BW_MOVE])
+    }
+    c.wrote = true
+    c.pops(pops)
+    c.push_k(if sys { .Bool(true) } else { .Undef })
+    c.pc + 1
+}
+
+/// Fills the bytes that `new_bytes` made with the numbers of the array at address `e`, r of them, or goes to `slow`.
+pub fn Jc.fill_from(mut c: Jc, e: u8, r: u8, kind: u8, slow: u32) {
+    c.a.mov(RAX, RDX)
+    c.a.mov(RCX, r)
+    c.a.load64(RDX, mem(e, c.l.o_elems.to_i32()))
+    c.a.call_to(c.raws[filler_of(kind)])
+    c.a.test32(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+}
+pub fn can_fill(c: Jc, kind: u8) -> bool { c.raws[0] != 0 && filler_of(kind) != NONE.to_u64() }
+
+/// sys.encodeNew(proto, string), of a few bytes.
+priv fn Vm.jit_encode_new(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, s) = (base + 2, base + 3)
+    let p = c.object(x)
+    if c.bytes == 0 || p == NONE || c.guess(s) != TY_STR { return NONE }
+    let shape = vm.view_shape(p)
+    if shape == NONE || !vm.jit_has_bytes() { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(s, TY_STR) { return NONE }
+    vm.jit_need_same(mut c, x, p)
+    let t = c.reg(s)
+    let r = c.take()
+    let slow = c.other_way()
+    c.a.mov32(RAX, t)
+    c.a.call_to(c.raws[BW_COUNT])
+    // (neither nothing nor -1)
+    c.a.lea(RCX, mem(RAX, -1))
+    c.a.cmp_i(RCX, BYTES_MOST.to_i32())
+    c.a.jcc(CC_AE, slow)
+    c.a.mov(r, RAX)
+    vm.jit_buffer_of(mut c, r, 0, slow)
+    c.a.mov32(RAX, t)
+    c.a.call_to(c.encode)
+    c.push_view(p, shape, TA_UINT8, 4)
+}
+
+/// sys.encodeSome(view, string, counts), where there is room for all of it.
+priv fn Vm.jit_encode_some(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (v, s, count) = (base + 2, base + 3, base + 4)
+    if vm.jit_typed_kind(c, v) != TA_UINT8 || vm.jit_typed_kind(c, count) != TA_UINT32 || c.guess(s) != TY_STR { return NONE }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) || !c.need(s, TY_STR) || !c.need(count, TY_OBJ) { return NONE }
+    c.settle()
+    let l = c.l
+    let d = c.only_address(v)
+    let q = c.only_address(count)
+    let t = c.reg(s)
+    let r = c.take()
+    let slow = c.other_way()
+    c.typed_or(d, TA_UINT8, slow)
+    c.typed_or(q, TA_UINT32, slow)
+    c.a.cmp64_mi(mem(q, l.typed_len.to_i32()), 2)
+    c.a.jcc(CC_NE, slow)
+    c.view_place(q, 2, slow)
+    c.a.store64(view_word(1), RDX)
+    c.a.mov32(RAX, t)
+    c.a.call_to(c.raws[BW_COUNT])
+    c.a.mov(r, RAX)
+    c.view_place(d, 0, slow)
+    c.a.cmp(r, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.mov32(RAX, t)
+    c.a.call_to(c.encode)
+    c.a.load64(RDX, view_word(1))
+    c.a.store32(mem(RDX, 0), r)
+    c.a.store32(mem(RDX, 4), r)
+    c.wrote = true
+    c.pops(5)
+    c.push_k(.Bool(true))
+    c.pc + 1
+}
