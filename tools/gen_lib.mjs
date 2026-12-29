@@ -2,6 +2,7 @@
 // Embeds lib/**/*.js in src/node_lib*.blood. Run it after editing anything in lib/.
 //
 // Usage: node tools/gen_lib.mjs [--check]
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -15,6 +16,14 @@ const quote = (s) => '"' + s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace
 const names = files.map((f) => f.slice(0, -3).split(path.sep).join('/'));
 const PARTS = 8; // the compiler rebuilds only the parts that changed
 const partOf = (name) => { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % PARTS; };
+
+/** Each module is embedded as the function that it is run as, so that nothing has to be copied around it. */
+const PARAMETERS = { __proto__: null, 'internal/bootstrap/realm': 'sys', 'internal/shadow_realm': 'sys, main, process' };
+const texts = files.map((f, i) => {
+  const text = fs.readFileSync(path.join(lib, f), 'utf8');
+  return `(function (${PARAMETERS[names[i]] ?? 'exports, require, module, process, sys'}) {${text}\n})`;
+});
+const sum = crypto.createHash('sha256').update(JSON.stringify([names, texts])).digest().readBigUInt64LE();
 
 const parses = (text) => { try { new vm.Script(text); return true; } catch { return false; } };
 /**
@@ -70,7 +79,9 @@ const outputs = new Map([['src/node_lib.blood', [
   'pub fn lib_names() -> Vec<str> {',
   '    [' + names.map(quote).join(', ') + ']',
   '}', '',
-  '/// Source of a library module, or "" when there is none.',
+  '/// A number for the names and texts of all modules.',
+  `pub const LIB_SUM: u64 = 0x${sum.toString(16)}`, '',
+  '/// A library module as the function that it is run as, or "" when there is none.',
   'pub fn lib_source(name: str) -> str {',
   '    let h: u32 = 0',
   '    for i in 0..name.len() { h = h.wrapping_mul(31).wrapping_add(name.byte(i).to_u32()) }',
@@ -88,7 +99,7 @@ for (let p = 0; p < PARTS; p++) {
     ...header,
     `pub fn lib_source_${p}(name: str) -> str {`,
     '    match name {',
-    ...files.flatMap((f, i) => (partOf(names[i]) === p ? [`        ${quote(names[i])} => ${quote(fs.readFileSync(path.join(lib, f), 'utf8'))},`] : [])),
+    ...files.flatMap((f, i) => (partOf(names[i]) === p ? [`        ${quote(names[i])} => ${quote(texts[i])},`] : [])),
     '        _ => "",', '    }', '}', '',
   ].join('\n'));
 }

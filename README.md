@@ -44,7 +44,7 @@ Pre-alpha: do not run anything important on it.
 
 ```sh
 mise trust && mise install && eval "$(mise env -s bash)"
-blood build          # produces ./bode
+tools/build.sh       # produces ./bode
 ./bode file.js
 ```
 

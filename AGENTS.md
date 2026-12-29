@@ -23,13 +23,13 @@ mise trust && mise install && eval "$(mise env -s bash)"   # Blood and Node in t
 git submodule update --init --depth 1    # test262
 tools/fetch_node_tests.sh                # Node's tests, into third_party/node (not committed)
 blood check                              # type check only
-blood build                              # ./bode
+tools/build.sh                           # ./bode: `blood build`, and then the library's image, without which it starts slower
 ```
 
 `lib/` is embedded in the binary. After any change to it:
 
 ```sh
-node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
+node tools/lint_lib.mjs && node tools/gen_lib.mjs && tools/build.sh
 ```
 
 To try a change in `lib/` without a build, run with `BODE_DEV_LIB=$PWD/lib`: library modules then come from that
@@ -46,6 +46,7 @@ a new version of Blood is a change of its own, with all test suites, and is trie
 | `src/node_sys.blood` | libc calls. New symbols also go in `package.blood` under `ffi.symbols` |
 | `lib/` | Node's modules in JavaScript, wrapped as `(exports, require, module, process, sys)` |
 | `lib/internal/loop.js` | The event loop |
+| `lib/internal/moment.js` | What a module keeps of the process or the moment, for heaps that go on elsewhere: images, snapshots, copied workers |
 | `tools/` | Test runners and generators |
 | `tests/` | Baselines of both test suites, and smoke tests |
 
@@ -63,6 +64,7 @@ node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
+node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood

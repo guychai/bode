@@ -661,7 +661,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
     If none was made, the next worker with the same options makes it. There are places for four kinds of options (`fresh.keyOf` in `lib/internal/worker/fresh.js`);
     a template goes when another takes its place or when no worker has run for ten seconds. Whatever the library does before the program begins must not depend
     on anything outside that key.
-  - *What a copy must not share.* `begin()` in `fresh.js` renews what is of one thread: random bytes, the environment, times. A module with such state must be added there.
+  - *What a copy must not share.* `copied` in `internal/moment` renews what is of one thread: random bytes, the environment, times. A module with such state adds itself there.
     What the maker loads is loaded before it knows who it is: a module that copies the state of the thread when it loads takes it from `settledState()` of `internal/worker.js`,
     which throws there. Without that a thread would take itself for the program and start threads without end. `tests/smoke/worker_state.js` checks what a thread knows of itself.
   - *The file.* Templates lie in one file without a name. Its descriptor belongs to a thread that shares no descriptors with the others (`keep_file`), since programs
@@ -1341,17 +1341,51 @@ before and after.
   read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
-  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing puts `{ forget,
-  renew }` under `kSnapshot` in its exports, or in `snapshotHooks` if the user sees its exports (both in
-  `lib/internal/options.js`). `forget` runs before writing, so that neither the arguments nor the values of the
+  ahead, signal handlers, NODE_DEBUG, what /etc/resolv.conf says. A module that keeps such a thing
+  says in `internal/moment` how it is given up and found out again. That is the one place for it: snapshots use it, and so do threads
+  that begin as a copy (`copied`). `forget` runs before writing, so that neither the arguments nor the values of the
   environment of the building process end in the file; `renew` runs in the new process.
 - **Order of a build**: the script, its event loop, `beforeExit` and `exit`, the serialize callbacks, `forget`, a full
   collection, writing. Serialize callbacks see a loop that has ended, as in Node.
-- **Order of a start**: the runtime starts as always and reads its options, because only they say whether there is a
+- **Order of a start**: the runtime starts with the library's image (below) and reads its options, because only they say whether there is a
   snapshot. Then the native half drops its `Vm`, reads the other one and calls `resume` in it. That costs one ordinary
   start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
   the configuration says `withoutCodeCache`.
+
+## The library's image
+
+Programs do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format,
+`lib/internal/image.js` the list of modules in it and what the first function does.
+
+- **It is a template** ("Workers as threads") whose block lies in a file, at an address that is the same in every process (`IMAGE_BASE`), since its
+  lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
+  only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
+- **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
+  lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary as a section with a type of its own: nothing loads it but bode, `strip` keeps it, and no segment changes. A binary without
+  one works the same and starts slower.
+- **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or
+  `leaveImage` and start the slow way.
+- **Tables that grow**: the system does not move a list that lies in two mappings, and `realloc` would copy it, so before the table of objects grows its pages
+  of the file become ordinary memory (`own_pages`). With a limit on addresses or data (`memory_is_limited`) tables are copied, with little room.
+- **When it is not used**: it is of another binary, library or layout (compared before anything else is read); options change what the library
+  compiles or loads (`misfit`); `BODE_DEV_LIB`; no `/proc`; the address is taken. `BODE_IMAGE=off` does without,
+  `need` ends the program if the image is not used, `check` compares the tables with a sum of those that were written.
+- **What must not be in it**: anything of the machine or the moment, as binaries are public. `node tools/imagetest.mjs` makes images in two different
+  surroundings, by binaries in two places, which have to be the same byte for byte, and looks for values of the environment, paths and names. It holds no machine code
+  and none of the words that machine code uses (`vm.jit.words`): those belong to one engine.
+- **The fixed address and address randomisation.** The block is at the same address in every process, so whoever can make a program read a chosen
+  address can read it, without first finding out where something is. What they get is in every copy of the binary anyway: tables of the library's
+  code and texts. It is mapped read-only and without the right to execute, holds no address (of code, of the stack or of other memory: two images made in processes with
+  different addresses are the same, which the test compares), and nothing that belongs to a program is ever written to it. The tables an engine writes to are
+  private mappings elsewhere, at random addresses like the code, the stacks and other memory.
+- **What modules ask for while they load** is noted when the image is made. An option among it becomes a part of the image: a program that gives it another
+  value starts the slow way. A variable of the environment among it ends the build with an error. The exceptions are in `renewed` in `image.js`: what is
+  asked for again in each process, by a step in `internal/moment` or before the program begins. Files, times and the path of the executable are not noted; the images from two
+  surroundings show those, and the comparison of programs with and without the image does.
+- **A module that decides something by an option while it loads** has decided it for every heap that goes on elsewhere, a user's snapshot included. So a check of
+  security is made at each call (`guardedCall` in `lib/fs.js`), and defaults such as those of TLS are read again in `renew`. `tests/smoke/late_permission.js` and
+  `late_options.js` start applications from snapshots with options that their snapshots were made without.
 
 ## ShadowRealm
 
