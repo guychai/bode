@@ -1,0 +1,11 @@
+#!/bin/sh
+# Builds bode: `blood build`, and then the binary adds the library to itself, loaded and compiled (docs/ARCHITECTURE.md, "The library's image").
+#
+#   tools/build.sh [OUT] [options of blood build]      ./bode
+set -e
+cd "$(dirname "$0")/.."
+out=bode
+case "${1:-}" in '' | -*) ;; *) out=$1; shift ;; esac
+case "$out" in */*) ;; *) out=./$out ;; esac
+blood build -o "$out" "$@"
+"$out" tools/gen_image.mjs "$out"

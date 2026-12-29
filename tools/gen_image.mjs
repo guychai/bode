@@ -2,6 +2,8 @@
 // Adds the library compiled ahead (src/library_image.blood) to a binary, after `blood build`. The binary makes the image itself, from its own library and
 // with its own compiler. Without one it works the same, but starts slower.
 //
+// tools/build.sh does this after `blood build`.
+//
 //   node tools/gen_image.mjs [BINARY]            ./bode
 //   node tools/gen_image.mjs --check [BINARY]    whether the binary has an image, and the one that it would make now
 import { spawnSync } from 'node:child_process';

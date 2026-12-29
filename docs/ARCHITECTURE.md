@@ -509,9 +509,8 @@ In `lib/internal`, on top of the records above:
 
 - **Loading is synchronous** up to evaluation. Native code that the loader needs is in
   `src/node_module.blood` (`sys` ids 200 to 219).
-- **Asynchronous hooks** run in a process of their own, or with `BODE_THREADS=1` in a thread, as bode's worker threads do. The program sends
-  one request at a time and blocks for the answer. Seen from outside: `process.pid` differs in the
-  hooks, and what `register()` passes has to survive structured cloning.
+- **Asynchronous hooks** run in a thread of their own, or with `BODE_THREADS=0` in a process, as bode's worker threads do. The program sends
+  one request at a time and blocks for the answer. Seen from outside: what `register()` passes has to survive structured cloning.
 - **The compile cache holds no byte code.** An entry has what the loader works out from a file before
   running it: whether a file that does not say so is an ES module, the names a CommonJS module
   exports, and TypeScript without its types. It is used only while the source is unchanged. The
@@ -620,8 +619,9 @@ it does what nghttp2 does as Node uses it, down to the texts in GOAWAY frames, b
 
 ## Workers
 
-A worker thread is a process of its own, because the engine has one heap per process. `lib/internal/worker.js` gives it a socket as
-descriptor 3, which carries control messages: the script, standard streams, errors, requests, the exit code. It dies with its parent.
+A worker thread has an engine of its own, in a thread of the process ("Workers as threads", below) or with `BODE_THREADS=0` in a process of its own, which is what the
+parts of this section about processes, the nursery and followers are about. `lib/internal/worker.js` gives it a socket (descriptor 3 in a process),
+which carries control messages: the script, standard streams, errors, requests, the exit code. It dies with its parent.
 
 - **The nursery** (`lib/internal/worker/nursery.js`). Only the first thread of a program is started like a program (`bode --bode-nursery`). Before it
   hears what it is to do, it forks a process that loads what every thread needs and then waits: each further thread is a fork of that one, which costs a few
@@ -663,7 +663,7 @@ descriptor 3, which carries control messages: the script, standard streams, erro
   - After a change the system lets nobody look into the process any more, so `chdir()` leaves the directory in the table, and new workers are started from `/proc/self/exe`, as the path may be closed to the new user.
   - Not followed: an addon that calls the C functions by itself, and capabilities that are given up without a change of ids.
   - `tools/roottest.sh`, which needs root, compares all of this with Node.
-- **What differs from Node:** descriptors, `process.umask()` and native state are not shared, and the first thread costs a
+- **What differs from Node** with processes: descriptors, `process.umask()` and native state are not shared, and the first thread costs a
   process start.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
   word where it looks at deadlines (`sys.stopWhen`), so a loop ends as well; then the thread ends its own threads, runs the clean-up hooks of
@@ -673,16 +673,17 @@ descriptor 3, which carries control messages: the script, standard streams, erro
 
 ### Workers as threads
 
-An experiment, off unless `BODE_THREADS=1` is set for the program: workers are threads of the process (`src/thread.blood`). Each has an engine and an event
+Workers are threads of the process (`src/thread.blood`). With `BODE_THREADS=0` each is a process instead: that was the only way until 2026-12-28, stays for a while in case
+something is wrong with threads, and then goes, with `processes.js`, `nursery.js`, `followers.js` and their natives. Each has an engine and an event
 loop of its own and shares nothing with the others by itself, so all of the section above holds, sockets and `memfd` memory included; only what a worker
 is to the system differs. `lib/internal/worker/threads.js` says that for threads and `lib/internal/worker/processes.js` for processes, with the same functions, and `worker.js` picks one. In place of the nursery
-there are templates of engines, below. Processes stay the default until threads are better in all of it.
+there are templates of engines, below.
 
 - **What the system has once per process** and an engine wants for itself is in `Vm.node.own`: arguments and a copy of the environment (`Vm.env_var`; never read
   that of the C library in a thread, as the main thread may be changing it), the place of the stack, and the descriptors it opened.
 - **Descriptors.** An engine closes those it opened and no others, as a number that is closed twice may be a file of another engine by then. Every descriptor
   that a native opens for JavaScript goes through `Vm.fd_num` or `fd_opened`, and every one that it closes through `fd_close` or `fd_closing`; a worker's are closed
-  with its engine. Closing one of another thread gives `EBADF`, as with processes, and `BODE_THREADS=1,log` prints a line for it: such a line without
+  with its engine. Closing one of another thread gives `EBADF`, as with processes, and `BODE_THREADS=log` prints a line for it: such a line without
   a mistake in the program is one in bode. Reading and writing them works, as in Node. The limit of descriptors is that of all threads together; a
   message whose descriptors do not fit any more is a `messageerror`, and a thread that cannot even get its first one ends with `ERR_WORKER_INIT_FAILED`.
 - **The end.** `sys.exit` in a thread is an exception that nothing catches (`end_engine`): it goes through all frames, and `run_engine` gives back what `Vm` does not
@@ -1228,12 +1229,11 @@ What does not work:
 - libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
   like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
-- A worker thread that is a process loads the addon again, so the addon's static variables are not shared. With `BODE_THREADS=1` they are.
 - External strings are copied, which the API allows and reports.
 
 ### Several engines
 
-With `BODE_THREADS=1` addons run in several threads at the same time, as in Node. Who owns what C can point at, who frees it and when stands in the head of
+Addons run in several threads at the same time, as in Node. Who owns what C can point at, who frees it and when stands in the head of
 `src/napi_process.blood`; whoever adds something that an addon keeps has to find its place in one of the lists there. In short:
 
 - Each engine has a *state block* with its stacks and its isolate, and its thread has the address of that in a thread-local word, which the machine code
@@ -1402,7 +1402,7 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
 - **It is a template** ("Workers as threads") whose block lies in a file, at an address that is the same in every process (`IMAGE_BASE`), since its
   lists name others by address. So nothing is relocated: large tables are mapped privately from the executable, and a page takes memory of its own
   only when it is written to. What a template copies for each engine is packed behind the block. All functions of the modules in it are compiled.
-- **Making it**: `node tools/gen_image.mjs` after `blood build`. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
+- **Making it**: `tools/build.sh` is `blood build` and then `tools/gen_image.mjs`, which bode runs itself. The binary writes the image itself (`BODE_IMAGE=write:FILE`): it loads the modules,
   lets them forget the process (`internal/moment`), and writes. The tool adds it to the binary in a segment with a type of its own. A binary without
   one works the same and starts slower.
 - **Order of a start**: map the image, make an engine of it, `renew` (options first, then `process`, then the others), and either run the program or

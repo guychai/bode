@@ -23,14 +23,13 @@ mise trust && mise install && eval "$(mise env -s bash)"   # Blood and Node in t
 git submodule update --init --depth 1    # test262
 tools/fetch_node_tests.sh                # Node's tests, into third_party/node (not committed)
 blood check                              # type check only
-blood build                              # ./bode
-node tools/gen_image.mjs                 # adds the library, loaded and compiled, to ./bode: without it, it works the same but starts slower
+tools/build.sh                           # ./bode: `blood build`, and then the library's image, without which it starts slower
 ```
 
 `lib/` is embedded in the binary. After any change to it:
 
 ```sh
-node tools/lint_lib.mjs && node tools/gen_lib.mjs && blood build
+node tools/lint_lib.mjs && node tools/gen_lib.mjs && tools/build.sh
 ```
 
 To try a change in `lib/` without a build, run with `BODE_DEV_LIB=$PWD/lib`: library modules then come from that
@@ -60,7 +59,7 @@ either side and run `node tools/gen_lib.mjs`.
 
 ```sh
 node tools/nodetest.mjs http stream --jobs 2 --failures   # areas, suites, or prefixes of test names
-node tools/nodetest.mjs --compare                         # against tests/node/passing.txt; with BODE_THREADS=1 less those in tests/node/threads.txt
+node tools/nodetest.mjs --compare                         # against tests/node/passing.txt
 node tools/test262.mjs built-ins/Array --failures
 node tools/test262.mjs --compare                          # against tests/test262/passing.txt
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
@@ -68,7 +67,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
-node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood, also with BODE_THREADS=1
+node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood, also with BODE_THREADS=0
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
@@ -78,7 +77,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
-BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs   # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
+./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 node tools/gen_warm.mjs ./bode                            # not a test: what an engine made from a template has compiled ahead; after large changes of what `lib/` runs at a worker's start
 ```
 
