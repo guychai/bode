@@ -272,8 +272,11 @@ take very different amounts:
 ## Built-ins
 
 - **The library's globals:** Node's own code does not notice when a program replaces `Promise`, `setTimeout` or `Map`. Once the library is loaded, `sys.keepGlobals()` lets the global names
-  in its functions mean the values of that time (`Vm.keep_globals`). That is for names only: a method that a program replaces on a prototype, or a property that it puts on `Object.prototype`, does
-  reach the library. Tables that are asked with a program's keys, and objects of options, therefore have `__proto__: null`.
+  in its functions mean the values of that time (`Vm.keep_globals`).
+- **The library's methods** (`kept.blood`): neither does it notice when a program replaces or removes a built-in method, such as `Map.prototype.get` or `Object.keys`. All of them are pinned at
+  the same moment, as those are that machine code relies on; the first change of one puts what was there aside, and from then on the library's functions, and built-in functions that they
+  call (`get_here`), ask for that name there first. Until a program does that, it costs nothing. What a program *adds* to `Object.prototype` does reach the library: tables that are
+  asked with a program's keys, and objects of options, therefore have `__proto__: null`. Classes that are written in JavaScript are not protected, as programs patch those of Node, too.
 - **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
 
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
