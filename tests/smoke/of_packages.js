@@ -13,6 +13,21 @@ const checks = {
     assert.strictEqual(run('new Error("x").stack'), 'the program');
     delete Error.prepareStackTrace;
   },
+  async 'a promise keeps more than three properties of its own, added where other objects get them too'() {
+    const names = ['on', 'once', 'off', 'json', 'buffer', 'text'];
+    const kinds = [() => ({}), () => new Map(), () => class {}, () => [], () => ({ a: 1 }), () => ({ b: 1 }), () => ({ c: 1 }), () => ({ d: 1, e: 2 }), () => function () {}.bind()];
+    const dress = (o) => { o.on = 'on'; o.once = 'once'; o.off = 'off'; o.json = 'json'; o.buffer = 'buffer'; o.text = 'text'; return o; };
+    for (let i = 0; i < 3000; i++) {
+      for (const make of kinds) dress(make());
+      let done;
+      const p = dress(new Promise((resolve) => { done = resolve; })), seen = [];
+      p.then(() => seen.push(1));
+      p.then(() => seen.push(2));
+      done();
+      await p;
+      assert.deepStrictEqual([...names.map((name) => p[name]), ...seen], [...names, 1, 2]);
+    }
+  },
   'process.versions takes more names, as programs do that pass for Electron'() {
     process.versions.electron = '1.2.3';
     assert.strictEqual(process.versions.electron, '1.2.3');
