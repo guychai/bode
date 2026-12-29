@@ -63,6 +63,10 @@ bench('private/field', (n) => { const o = new Secret(); let s = 0; for (let i = 
 bench('object/literal', (n) => { let o; for (let i = 0; i < n; i++) o = { a: i, b: 2, c: 'x' }; return o; });
 bench('object/new', (n) => { let o; for (let i = 0; i < n; i++) o = new Base(i); return o; });
 bench('object/new-derived', (n) => { let o; for (let i = 0; i < n; i++) o = new Derived(i); return o; });
+// classes that a factory or a function makes each time it runs, with some objects of each
+const anew = (n, size, make) => { let odd = 0; for (let i = 0; i < n; i += size) { const C = make(); for (let j = 0; j < size; j++) if (!(new C(j, 1) instanceof C)) odd++; } return odd; };
+bench('class/anew', (n) => anew(n, 500, () => class { constructor(k, d) { this.k = k; this.d = d; } }));
+bench('class/anew-derived', (n) => anew(n, 500, () => { class M { constructor(k, d) { this.k = k; this.d = d; } } class N extends M { get twice() { return this.k * 2; } } return class extends N {}; }));
 bench('object/spread', (n) => { let o; for (let i = 0; i < n; i++) o = { ...point, x: i }; return o; });
 bench('object/destructure', (n) => { let s = 0; for (let i = 0; i < n; i++) { const { x, w } = point; s += x + w; } return s; });
 bench('object/keys', (n) => { let s = 0; for (let i = 0; i < n; i++) s += Object.keys(point).length; return s; });

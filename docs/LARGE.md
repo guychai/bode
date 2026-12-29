@@ -134,6 +134,8 @@ a chain of objects takes 8 % longer (0.15 ns for each) and adding up a Float64Ar
   not parsed until they are called, as is done for the library (`lib_bodies`).
 - **Memory of tsc**: 253 MB against 223. Objects are still the largest part. What else is known: the ways to compile a function again (11 MB in tsc-big) could be packed as the exits are,
   bodies of functions could be let go while the rest of a file is still being parsed, and one byte per character would save 6 MB in tsc-big.
+- **Classes made anew** by a factory, a mixin or code within a function: each has its own prototype, and with it its own shapes, and the machine code for `new` gives up after
+  three of them. The objects of a class made for every 500 of them take 146 ns (Node 49), of one that extends two others 549 (Node 101): `class/anew` in `tools/bench`.
 - **Exchanging** two variables by `[x, y] = [y, x]` makes an array (18 ns, Node 0.3, which sees that nobody keeps it).
 
 ## Parts, before
