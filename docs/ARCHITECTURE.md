@@ -1744,11 +1744,13 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
 - No address is ever writable and executable. The region can be read and run, and `vm.jit.twin` can be read and written; neither changes. The system would put the two side by side, so the
-  second gets an address by chance (26 bits of it), and the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there,
+  second gets an address by chance (26 bits of it; not in the last 64 GB, into which the stack grows), and the one does not tell the other. It is only in `vm.jit` and in the code of `writer`. No view or property of a program leads there,
   but native addons can read all memory of the process.
 - The file is made with `MFD_CLOEXEC` and, where the system knows it (Linux 6.3), `MFD_EXEC`. Once the writable mapping is there it gets the seals `SHRINK`, `GROW`, `FUTURE_WRITE` and `SEAL`:
   no other writable mapping of it can be made, and that of the region cannot become one. Then it is closed. A child that starts a program inherits neither the file nor the mappings.
   Both are shared memory, however: when an addon calls `fork` and goes on with JavaScript in both processes, they would write into each other's code. Node does not support that either.
+- Linux counts the pages of code twice in the resident memory of the process, and so in `process.memoryUsage().rss`, although they are there once: some MB for large programs. To compare the
+  memory of two versions, or with Node, take `Pss` of `/proc/PID/smaps_rollup`.
 - `writer` ends with an instruction that makes the processor read the code anew, since it may not notice a change made by another address.
 - Files in memory do not get large pages by themselves on most systems, so `writer`'s caller asks for one whenever the code reaches the next 2 MB (`jit_large_page`).
 - `--jitless` and `BODE_JIT=off` make none of this. The option may come from the environment or a file, so there is no machine code until the library has read all of them (`jit_wait`, `jit_decide`).
@@ -1765,6 +1767,9 @@ a mistake in bode that lets a program write to any address, the difference is th
 | Writes only, without reading memory first | has to guess the address: code is not found | writing to code is refused at any address |
 | Writes and reads anywhere | finds the address in `vm.jit` and can write code of their own | has to misuse `writer`, or what is there of code, by false return addresses; or to change code before it is written |
 | Without any such mistake | nothing | nothing |
+
+The address is no secret from a program that can read files: `/proc/self/maps` names both. With `/proc/self/mem` such a program can write to all of its own memory anyway, in Node too, unless
+`--permission` forbids it to read and write those files.
 
 So with keys the last step of such an attack is harder, and not impossible: neither way protects return addresses, function pointers or what the compiler has in hand. We gave that up for one way that is
 the same on all machines, and so is tested everywhere. Whoever runs code they do not trust needs a sandbox around the process, as with Node, and may use `--jitless` too.
