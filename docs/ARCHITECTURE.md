@@ -1536,7 +1536,8 @@ begin like that (`LATE_VERSIONS`).
 
 A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have one version more than the loop has
 (`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
-the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`).
+the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
+loops three deep took more than twice the time to compile without that limit, and was hardly faster for it. `BODE_JIT=extras:N` sets another one.
 
 **Loops entered from the interpreter** (`jit_begin_loop`). The interpreter keeps all numbers as doubles. Variables that a loop assigns and that are integers when its machine code is made for it are
 converted at the entry, as at the beginning of a function, unless a check of this kind has failed at that place before. Otherwise they would stay doubles until each got a new value.
