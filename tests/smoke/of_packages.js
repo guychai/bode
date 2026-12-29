@@ -250,8 +250,8 @@ const checks = {
     class Mine extends WeakMap {}
     const all = [
       [new Intl.Collator(), '#<Collator>'], [new Intl.DateTimeFormat(), '#<DateTimeFormat>'], [new Intl.Locale('en'), '[object Intl.Locale]'], [text, '#<Object>'],
-      [text[Symbol.iterator](), '[object Segmenter String Iterator]'], [Object.setPrototypeOf(new Intl.NumberFormat(), null), '[object Object]'],
-      [new DisposableStack(), '#<DisposableStack>'], [Iterator.from({ next() {} }), '[object Object]'], [[1].values().map((x) => x), '[object Iterator Helper]'],
+      [text[Symbol.iterator](), '[object Segmenter String Iterator]'],
+      [new DisposableStack(), '#<DisposableStack>'], [globalThis, '#<Object>'], [Iterator.from({ next() {} }), '[object Object]'], [[1].values().map((x) => x), '[object Iterator Helper]'],
       [[1].values(), '[object Array Iterator]'], [(function* () {})(), '[object Generator]'], [(async function* () {})(), '[object AsyncGenerator]'],
       [new Mine(), '#<Mine>'], [Object.setPrototypeOf(new WeakMap(), null), '[object WeakMap]'], [Object.assign(new WeakMap(), { toString() { return 'x'; } }), '[object WeakMap]'],
       [new Proxy(new Mine(), {}), '#<Mine>'], [new Proxy(function a() { return 1; }, {}), 'function a() { return 1; }'], [new Proxy([], {}), '[object Array]'],
