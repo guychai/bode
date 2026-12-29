@@ -56,6 +56,9 @@ for (let i = 0; i < 100; i++) for (const re of between) for (const s of ['ab\u{1
   const m = re.exec(s), v = [m && m.index, m && m[0], re.lastIndex, find(s, re), put(s, re, '-'), cut(s, re), all(s, re)];
   if (i % 99 === 0) out.push(JSON.stringify(v));
 }
+// between the halves of a pair: never with u and y, else also there
+class Own extends RegExp {}
+for (const source of ['\\B', '(?<!a)', '(\\B)|-', '', 'x*']) for (const f of ['u', 'yu', 'gyu', 'v', 'yv', 'gyv']) for (const s of ['ab𐐨c', 'a😀b😀', 'cat𐐀Ā']) for (const R of [RegExp, Own]) out.push(JSON.stringify([source, f, cut(s, new R(source, f))]));
 for (const n of [32767, 32768]) { try { new RegExp('()'.repeat(n)); out.push('fine'); } catch (e) { out.push(e.message.slice(-20)); } }
 
 // arrays that are made have what arrays have, and strings are what others are
@@ -99,5 +102,5 @@ const { createHash } = require('crypto');
 // (made with Node: with an argument it prints them)
 const got = createHash('md5').update(out.join('\n')).digest('hex');
 if (process.argv[2]) console.log(out.join('\n'));
-else if (got !== 'c432e495c3a22d76750ab8a2815f2b6c') throw new Error(`other results: ${got}`);
+else if (got !== '7d61bf645b6ced128024f0402218d4e0') throw new Error(`other results: ${got}`);
 else console.log('ok');
