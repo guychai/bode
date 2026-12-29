@@ -341,9 +341,11 @@ pub fn Vm.coll_delete(mut vm: Vm, o: u32, key: Value) -> bool needs { Units } {
 
 // ---------------------------------------------------------------- GC support
 
+/// Whether a weak reference still has what it refers to. Symbols only go in a tidy collection; in others weak references keep them.
 priv fn Vm.weak_key_live(vm: Vm, k: Value) -> bool {
     match k {
         .Obj(o) => vm.is_marked(o.to_u64()),
+        .Sym(s) => !vm.tidy.on || vm.sym_lives(s),
         .Empty => false,
         _ => true,
     }
@@ -360,11 +362,13 @@ pub fn Vm.mark_ephemerons(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
                     let keys = vm.maps.data[slot.to_u64()].keys.view_of()
                     let vals = vm.maps.data[slot.to_u64()].vals.view_of()
                     for e in 0..keys.len() {
+                        if keys[e] is .Sym(y) { if !vm.tidy.on && !vm.syms[sym_at(y)].mark { work.push(keys[e]) } }
                         // what a FinalizationRegistry holds stays, for its callback
                         if vm.weak_key_live(keys[e]) || vm.objs[h.to_u64()].class == CLASS_FINREG {
                             let v = vals[e]
                             match v {
                                 .Obj(vo) => { if !vm.is_marked(vo.to_u64()) { work.push(v) } },
+                                .Sym(y) => { if !vm.syms[sym_at(y)].mark { work.push(v) } },
                                 .Str(_) | .BigInt(_) => work.push(v),
                                 _ => {},
                             }
@@ -376,12 +380,33 @@ pub fn Vm.mark_ephemerons(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         }
         vm.mod_mark_owned(mut work)
         vm.mark_thrown(mut work)
-        // strings and bigints just get marked; only unmarked objects mean progress
+        // strings and bigints just get marked; only objects and symbols without a mark, which may be keys, mean progress
         let progress = false
-        for v in work { if v is .Obj(_) { progress = true } }
+        for v in work { if v is .Obj(_) | .Sym(_) { progress = true } }
         vm.mark_drain(mut work)
         if !progress { done = true }
     }
+}
+
+/// Whether an entry with a symbol for its key came to life after `mark_ephemerons`, by a name in code (`tidy_names`).
+pub fn Vm.weak_entry_waits(vm: Vm) -> bool {
+    for h in vm.weak_holders {
+        let .MapData { slot, .. } = vm.objs[h.to_u64()].kind else { continue }
+        let m = slot.to_u64()
+        for e in 0..vm.maps.data[m].keys.len() {
+            let .Sym(y) = vm.maps.data[m].keys[e] else { continue }
+            if !vm.sym_lives(y) { continue }
+            let seen = match vm.maps.data[m].vals[e] {
+                .Obj(o) => vm.is_marked(o.to_u64()),
+                .Sym(x) => vm.syms[sym_at(x)].mark,
+                .Str(x) => vm.strs[x.to_u64()].mark,
+                .BigInt(x) => vm.bigints.vals[x.to_u64()].mark,
+                _ => true,
+            }
+            if !seen { return true }
+        }
+    }
+    false
 }
 
 /// AddToKeptObjects: what a program got from a WeakRef does not go while the same code still runs. References that the library makes
@@ -404,7 +429,7 @@ pub fn Vm.clear_dead_weak(mut vm: Vm) needs { Units } {
     for h in holders {
         let hi = h.to_u64()
         if vm.objs[hi].kind is .WeakRef(t) {
-            if t is .Obj(to) { if !vm.is_marked(to.to_u64()) { vm.store_kind(hi, move Kind.WeakRef(.Undef)) } }
+            if !vm.weak_key_live(t) { vm.store_kind(hi, move Kind.WeakRef(.Undef)) }
             continue
         }
         let .MapData { slot, .. } = vm.objs[hi].kind else { continue }
@@ -412,8 +437,8 @@ pub fn Vm.clear_dead_weak(mut vm: Vm) needs { Units } {
         let registry = vm.objs[hi].class == CLASS_FINREG
         let changed = false
         for e in 0..vm.maps.data[si].keys.len() {
-            let .Obj(ko) = vm.maps.data[si].keys[e] else { continue }
-            if vm.is_marked(ko.to_u64()) { continue }
+            let key = vm.maps.data[si].keys[e]
+            if key is .Empty || vm.weak_key_live(key) { continue }
             if vm.node.on && registry {
                 if vm.maps.data[si].vals[e] is .Obj(cell) {
                     vm.node.finalized.push(vm.maps.data[si].vals[0])
