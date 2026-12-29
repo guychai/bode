@@ -32,14 +32,17 @@ for (const args of programs) {
 }
 // what the environment and the options change is that of the program and not of the image
 const state = file('state.cjs', 'const m = require("node:module"); console.log(m.globalPaths, String(new Date(0)), Object.getOwnPropertyNames(globalThis).sort().join(), m.builtinModules.length, process.features, process.title, ' +
-  'process.traceDeprecation, process.noDeprecation, Error.stackTraceLimit, Intl.DateTimeFormat().resolvedOptions(), typeof WebSocket, "__proto__" in {}); require("node:util").debuglog("x")("seen"); new Buffer(1); process.emitWarning("w"); ' +
+  'typeof EventSource, typeof navigator, typeof Storage, typeof Worker, typeof ShadowRealm, Object.keys(globalThis).join(), (function() { return this === undefined; })(), module.parent, process.traceDeprecation, process.noDeprecation, Error.stackTraceLimit, Intl.DateTimeFormat().resolvedOptions(), typeof WebSocket, "__proto__" in {}); require("node:util").debuglog("x")("seen"); new Buffer(1); process.emitWarning("w"); ' +
   'console.log(new Error("e").stack.replace(/\\(.*\\//g, "("), process.execArgv, process.env.NODE_OPTIONS, require("node:v8").getHeapStatistics().heap_size_limit); queueMicrotask(() => { throw new TypeError("last"); });');
 const states = [[[], {}], [[], { LANG: 'de_DE.UTF-8', TZ: 'Asia/Tokyo', HOME: dir, NODE_PATH: `${dir}:/x`, NODE_DEBUG: 'x,module_timer' }], [[], { NO_COLOR: '1', NODE_PENDING_DEPRECATION: '1' }], [[], { FORCE_COLOR: '3', NODE_OPTIONS: '--trace-warnings --title=t' }],
   [['--no-experimental-websocket', '--no-experimental-global-navigator'], {}], [['--experimental-eventsource', '--no-webstorage', '--experimental-shadow-realm'], {}], [['--disable-proto=delete'], {}], [['--no-experimental-sqlite', '--experimental-vfs'], {}],
   [['--stack-trace-limit=2', '--no-deprecation'], {}], [['--trace-deprecation', '--unhandled-rejections=warn'], {}], [['--throw-deprecation'], {}], [['--max-old-space-size=99', '--enable-source-maps'], {}], [['--use-strict', '--no-warnings'], {}], [['--expose-internals'], {}],
-  [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
+  [['--permission', `--allow-fs-read=${dir}`], {}], [['--preserve-symlinks', '--conditions=x'], {}], [['--frozen-intrinsics'], {}], [['--pending-deprecation'], {}], [['--use-strict'], {}], [[`--localstorage-file=${dir}/storage`], {}], [['--experimental-web-worker'], {}], [['--nonsense'], {}], [['--test'], { NODE_OPTIONS: '--nonsense' }]];
 const plainly = (r) => ({ ...r, stderr: r.stderr.replace(/(\[?node:|\[|[xX] |MODULE_TIMER |process |\()\d+(?=\)|:|\]| )/g, '$1N').replace(/[\d.]+ ?ms/g, 'T') });
 for (const [args, env] of states) assert.deepStrictEqual(plainly(run([...args, state], env)), plainly(run([...args, state], { ...env, BODE_IMAGE: 'off' })), JSON.stringify([args, env]));
+// these are common, or cost little to be told of later, so programs with them are to start as fast as others
+for (const args of [['--max-old-space-size=99'], ['--stack-size=900'], ['--expose-gc'], ['--enable-source-maps'], ['--permission'], ['--conditions=x'], ['--no-deprecation'], ['--pending-deprecation'], ['--use-strict'], ['--experimental-eventsource'],
+  ['--no-experimental-websocket'], ['--no-webstorage'], ['--experimental-web-worker'], ['--no-experimental-global-navigator'], ['--experimental-shadow-realm']]) assert.strictEqual(run([...args, '-e', '0'], { BODE_IMAGE: 'need' }).status, 0, `${args} is to start with the image`);
 const piped = { input: 'console.log(__filename)' };
 assert.deepStrictEqual(run([], { BODE_IMAGE: 'need' }, piped), run([], { BODE_IMAGE: 'off' }, piped));
 
