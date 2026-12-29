@@ -61,6 +61,12 @@ for (const n of [1, 2, 126, 127, 128, 129, 130, 180, 255, 256, 257, 600]) for (c
   const s = Array.from({ length: n }, (_, i) => 'a' + i % 7).join('-') + end;
   for (let i = 0; i < 3; i++) out.push([cut(s, '-'), cut(s, /-/), cut(s, /(-)/), cut(s, /-(a)?/), all(s, /\w+/g), cut(s, '-a')].map((l) => l.length + l.join('|')).join());
 }
+// from between the halves of a pair
+for (const source of ['\\B', '(?!.)', '(?<!b)', '𐐨', '.', '']) for (const f of ['yv', 'yu', 'gu', 'gyu']) for (const s of ['ab𐐨c', '😀😀']) for (let at = 0; at <= 5; at++) {
+  const re = new RegExp(source, f), row = [source, f, at];
+  for (const go of [() => re.exec(s), () => re.test(s), () => s.match(re), () => put(s, re, '|')]) { re.lastIndex = at; row.push(go(), re.lastIndex); }
+  out.push(JSON.stringify(row));
+}
 // between the halves of a pair: never with u and y, else also there
 class Own extends RegExp {}
 for (const source of ['\\b', '$', '(?!.)', '\\B', '(?<!a)', '(\\B)|-', '', 'x*']) for (const f of ['u', 'yu', 'gyu', 'v', 'yv', 'gyv']) for (const s of ['ab𐐨c', 'a😀b😀', 'cat𐐀Ā', 'abc', '--']) for (const R of [RegExp, Own]) out.push(JSON.stringify([source, f, cut(s, new R(source, f))]));
@@ -107,5 +113,5 @@ const { createHash } = require('crypto');
 // (made with Node: with an argument it prints them)
 const got = createHash('md5').update(out.join('\n')).digest('hex');
 if (process.argv[2]) console.log(out.join('\n'));
-else if (got !== '6e50e3201d524728db83a2140d169097') throw new Error(`other results: ${got}`);
+else if (got !== '71531cbc1c2c0467274c16b46e3b2d70') throw new Error(`other results: ${got}`);
 else console.log('ok');
