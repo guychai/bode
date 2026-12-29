@@ -98,7 +98,7 @@ function run(cases) {
     let re;
     // the same as a literal, which machine code makes itself, and used as programs do: by one function for all inputs
     let literal;
-    try { re = new RegExp(c.source, c.flags); literal = new Function('s', 'at', `const re = /${re.source}/${c.flags}; re.lastIndex = at; const was = re.lastIndex, a = re.exec(s), b = re.lastIndex, ok = re.test(s), m = s.match(re); return [was, a, b, ok, m, re.lastIndex];`); } catch (e) { console.log(JSON.stringify([e.name])); continue; }
+    try { re = new RegExp(c.source, c.flags); literal = new Function('s', 'at', `const re = /${re.source}/${c.flags}; re.lastIndex = at; const was = re.lastIndex, a = re.exec(s), b = re.lastIndex, ok = re.test(s), m = s.match(re), end = re.lastIndex; re.lastIndex = at; const put = s.replace(re, '<ü>'), cut = s.split(re), found = s.search(re); return [was, a, b, ok, m, end, [put, cut, found, re.lastIndex]];`); } catch (e) { console.log(JSON.stringify([e.name])); continue; }
     for (const s of c.inputs) {
       note(() => plain(re.exec(s)));
       note(() => [RegExp.$1, RegExp.lastMatch, RegExp['$+'], RegExp.leftContext.length]);
@@ -110,7 +110,7 @@ function run(cases) {
       note(() => s.split(re, c.limit));
       note(() => { re.lastIndex = 0; return re.global ? s.match(re) : s.search(re); });
       note(() => (re.global ? [...s.matchAll(re)].map(plain) : re.lastIndex));
-      for (const at of [0, c.at]) note(() => { const [was, a, b, ok, m, last] = literal(s, at); return [was, plain(a), b, ok, m && [...m, m.index, m.input], last, RegExp.$1, RegExp.lastMatch, RegExp['$+'], RegExp.rightContext]; });
+      for (const at of [0, c.at]) note(() => { const [was, a, b, ok, m, last, texts] = literal(s, at); return [was, plain(a), b, ok, m && [...m, m.index, m.input], last, texts, RegExp.$1, RegExp.lastMatch, RegExp['$+'], RegExp.rightContext]; });
     }
     console.log(JSON.stringify(out));
   }
