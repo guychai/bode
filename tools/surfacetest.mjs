@@ -1,6 +1,7 @@
 // What programs can see of the globals and the public modules, against Node: keys, attributes, prototypes, names and lengths of functions, order of keys.
-//   node tools/surfacetest.mjs [--bin PATH] [--list] [TEXT...]
+//   node tools/surfacetest.mjs [--bin PATH] [--list] [--flag FLAG]... [TEXT...]
 // tests/surface/stays.txt has the differences that stay, each under its reason. A difference that is not in there is a failure, and so is one in there that is gone.
+// Both run with each FLAG, for what is there with a flag only.
 // --list prints all differences as they stand in that file, with TEXT those that contain it.
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -9,11 +10,11 @@ import { resolve } from 'node:path';
 const root = resolve(import.meta.dirname, '..');
 const args = process.argv.slice(2);
 let bin = resolve(root, 'bode'), list = false;
-const texts = [];
-while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else texts.push(a); }
+const texts = [], flags = [];
+while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else if (a === '--flag') flags.push(args.shift()); else texts.push(a); }
 
 const env = { ...process.env, NODE_OPTIONS: '', NODE_NO_WARNINGS: '1' };
-const walk = (program) => new Map(JSON.parse(execFileSync(program, [resolve(root, 'tests/surface/walk.js')], { env, maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] })));
+const walk = (program) => new Map(JSON.parse(execFileSync(program, [...flags, resolve(root, 'tests/surface/walk.js')], { env, maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'inherit'] })));
 const node = walk(process.execPath), bode = walk(bin);
 
 const found = [];

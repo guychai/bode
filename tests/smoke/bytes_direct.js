@@ -47,6 +47,13 @@ const encoder = new TextEncoder();
 DO.encode = (s) => encoder.encode(s);
 DO.encodeInto = (s, b) => encoder.encodeInto(s, b);
 
+const plain = new TextDecoder(), fatal = new TextDecoder('utf-8', { fatal: true }), marked = new TextDecoder('utf-8', { ignoreBOM: true }), utf16 = new TextDecoder('utf-16le');
+DO.decode = (b) => plain.decode(b);
+DO.decodeFatal = (b) => fatal.decode(b);
+DO.decodeMarked = (b) => marked.decode(b);
+DO.decodeSixteen = (b) => utf16.decode(b);
+DO.decodeStream = (a, b) => plain.decode(a, { stream: true }) + '/' + plain.decode(b);
+
 /** Calls it for every list of arguments, again and again, and notes what the last time gave. */
 function all(name, cases, show = String) {
   const f = DO[name];
@@ -83,6 +90,20 @@ const letters = sizes.map((n) => bytes(n).toString('base64'));
 const oddly = ['=', '==', 'A', 'AA', 'AAA', 'AAAA=', 'AA=A', 'AA==AAAA', 'A A A A', 'AAAA\nAAAA', ' AAAA', '-_-_', '+/+/', '+_-/', 'AAA*', 'é', 'AAAAé', 'AA€A', 'YWJj\r\nZGVm\r\n', 'YWJjZGVmZ2hpamtsbW5vcA', 'YWJjZGVmZ2hpamtsbW5vcA=', 'YWJjZGVmZ2hpamtsbW5vcA===', 'AB', 'ABC', '//', '//8'];
 all('fromBase64', [...letters, ...letters.map((s) => s.replaceAll('=', '')), ...letters.map((s) => s.replaceAll('+', '-').replaceAll('/', '_')), ...letters.map((s) => s.slice(1)), ...oddly].map((s) => [s]), list);
 all('fromBase64url', [...letters, ...oddly].map((s) => [s]), list);
+
+// texts of bytes: ASCII, characters that are cut off, marks, wrong bytes, views of all kinds
+{
+  const utf8 = texts.map((s) => Buffer.from(s)), odd = ['efbbbf', 'efbbbf61', 'efbb', '61efbbbf', 'c3', 'ff61', 'eda080', 'f09f98', '6162c328', '80'].map((h) => Buffer.from(h, 'hex'));
+  const gone = new Uint8Array(5); structuredClone(gone.buffer, { transfer: [gone.buffer] });
+  const growing = new Uint8Array(new ArrayBuffer(6, { maxByteLength: 9 })).fill(66), shared = new Uint8Array(new SharedArrayBuffer(4)).fill(67);
+  const views = [...utf8, ...odd, ...utf8.slice(0, 40).map((b) => new Uint8Array([1, ...b, 2]).subarray(1, b.length + 1)), gone, gone.buffer, growing, shared, new Uint16Array([0x6161, 0x6262]), new Int8Array([97, -1]),
+    new DataView(new ArrayBuffer(9), 2, 5), new ArrayBuffer(3), new ArrayBuffer(0), undefined].map((v) => [v]);
+  for (const name of ['decode', 'decodeFatal', 'decodeMarked']) all(name, [...views, [1], ['ab'], [null]], (t) => t.length + ':' + escape(t));
+  for (const name of ['decode', 'decodeFatal']) { all(name, utf8.map((v) => [v]), escape); all(name, [[new Uint8Array(0)], [gone]], escape); }
+  all('decodeSixteen', views.slice(0, 50), escape);
+  all('decodeStream', utf8.slice(-12).map((b) => [b.subarray(0, 2), b.subarray(2)]), escape);
+  all('decode', utf8.slice(0, 30).map((v) => [v]), escape);
+}
 
 // copies between arrays of all kinds, and within one
 const kinds = [Uint8Array, Int8Array, Uint8ClampedArray, Uint16Array, Int16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
@@ -139,4 +160,4 @@ all('concat', [[[]], [[bytes(3)]], [[bytes(3), bytes(0), bytes(40)]], [[new Uint
 const text = out.join('\n');
 if (process.argv[2] === 'show') console.log(text);
 const hash = createHash('sha256').update(text).digest('hex');
-if (hash !== '11ffff7318eb1a7c3a451891c9ca8bd98d2b518522d384cff5fee3b0af101a78') { console.log(hash); process.exitCode = 1; } // what Node gives
+if (hash !== '0cdf090a564e2665d23fbacfcb4529b617ab07bfd8578d7f45907c338e69a261') { console.log(hash); process.exitCode = 1; } // what Node gives
