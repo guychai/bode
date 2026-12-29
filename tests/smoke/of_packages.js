@@ -331,6 +331,16 @@ const checks = {
     assert.deepStrictEqual(require(file), ['p', 'q', 'p', '']);
     fs.rmSync(path.dirname(file), { recursive: true });
   },
+  /** fastify: an empty text as the body of a request whose method has none as a rule. */
+  async 'the length of an empty body in fetch'() {
+    const server = require('node:http').createServer((q, r) => r.end(String(q.headers['content-length'] ?? q.headers['transfer-encoding']))).listen(0, '127.0.0.1');
+    await require('node:events').once(server, 'listening');
+    const said = [];
+    for (const [method, body] of [['REPORT', ''], ['DELETE', ''], ['DELETE', 'ab'], ['POST', ''], ['PROPFIND', '']]) said.push(await (await fetch(`http://127.0.0.1:${server.address().port}`, { method, body })).text());
+    assert.deepStrictEqual(said, ['undefined', 'undefined', '2', '0', '0']);
+    server.close();
+    server.closeAllConnections();
+  },
   'assignments to what has only a getter'() {
     class A { get x() { return 1; } }
     class B extends A {}
