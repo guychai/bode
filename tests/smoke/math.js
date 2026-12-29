@@ -59,3 +59,31 @@ const pow = (x, y) => { const a = x ** y, b = Math.pow(x, y); assert.ok(Object.i
 for (const x of [0.1, -3.3, 1e200, -1e-200, 5e-324, 7, -0, I, -I]) { assert.ok(Object.is(pow(x, 2), x * x)); assert.ok(Object.is(pow(x, 0.5), x === -I ? I : Math.sqrt(x + 0))); }
 assert.deepStrictEqual([pow(1, I), pow(-1, -I), pow(1, NaN), pow(NaN, 0), pow(NaN, -0), pow(-0, 3), pow(-0, -3), pow(-0, 4), pow(-8, 1 / 3), pow(-2, 3), pow(-I, 3), pow(-I, -3), pow(2, -1074), pow(2, 1024), pow(3, 33), pow(10, 22)], [NaN, NaN, NaN, 1, 1, -0, -I, 0, NaN, -8, -I, -0, 5e-324, I, 5559060566555523, 1e22]);
 assert.deepStrictEqual([2 ** 31, 2 ** 53, 2 ** 1023, 2 ** 1024, (-2) ** 63, 3 ** 33, 10 ** 22, 0 ** 0, 7 ** 1, 2 ** 0.5, 2 ** -1, (-0) ** 3, 4 ** 2 ** 2, 1 ** 1000, (2 ** 32) ** 2], [2147483648, 9007199254740992, 8.98846567431158e307, I, -9223372036854775808, 5559060566555523, 1e22, 1, 7, Math.SQRT2, 0.5, -0, 256, 1, 18446744073709551616]);
+
+// machine code calls these functions itself: whatever it has in registers then is still there afterwards
+function many(list, n, text) {
+  let a = 1.5, b = 2.25, c = 3.125, d = 4.5, e = 5.75, g = 6.5, h = 7.25, i = 8.5, j = 9.75, k = 10.5, l = 11.25, m = 12.5, p = 1, q = 2, r = 3, s = 4, t = 5, seen = '';
+  for (let at = 0; at < n; at++) {
+    const x = Math.sin(a) + Math.atan2(b, c) * Math.hypot(d, e) + (g ** 1.5) + Math.log(at + 1), y = list[at % list.length];
+    a += 0.5; b += a; c += 0.25; d = d * 0.5 + 1; e = e + p; g = g * 0.5 + q; h += y; i -= 0.5; j += i; k += x * 0; l = l + j * 0; m = m + 1;
+    p = (p + r) & 1023; q = (q ^ s) & 255; r = (r + 1) & 63; s = (s + t) & 511; t = Math.cbrt(27) === 3 ? t + 1 & 127 : -1;
+    if (Math.exp(0) === 1 && text.length === 4 && at % 1000 === 0) seen += text[at / 1000 & 3];
+  }
+  return [a, b, c, d, e, g, h, i, j, k, l, m, p, q, r, s, t, seen].join();
+}
+{
+  const { sin, atan2, hypot, log, cbrt, exp } = Math, want = many([1, 2.5, 3], 5000, 'abcd');
+  // the same by functions that are none of Math's
+  Object.assign(Math, { sin: (x) => sin(x), atan2: (y, x) => atan2(y, x), hypot: (x, y) => hypot(x, y), log: (x) => log(x), cbrt: (x) => cbrt(x), exp: (x) => exp(x) });
+  assert.strictEqual(many([1, 2.5, 3], 5000, 'abcd'), want);
+  Object.assign(Math, { sin, atan2, hypot, log, cbrt, exp });
+}
+// strings, objects, BigInts and too few arguments go the other way
+const any = (x, y) => [Math.sin(x), Math.pow(x, y), Math.hypot(x, y), Math.atan2(x)];
+for (let i = 0; i < 3000; i++) any(i, 0.5);
+assert.deepStrictEqual(any('0', { valueOf: () => 3 }), [0, 0, 3, NaN]);
+assert.throws(() => any(1n, 2n), TypeError);
+const power = (x, y) => x ** y;
+for (let i = 0; i < 3000; i++) power(i, 0.5);
+assert.deepStrictEqual([power(2n, 70n), power('3', 2), power(null, 0), power(undefined, 1), power(-8, 3)], [1180591620717411303424n, 9, 1, NaN, -512]);
+assert.throws(() => power(1n, 2), TypeError);
