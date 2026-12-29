@@ -607,14 +607,16 @@ class ObjectMaker {
   }
   act() {
     const r = this.r, o = this.object(), at = this.at(), key = ObjectMaker.value(at);
+    // (what is put on a prototype, perhaps that of all arrays, can be deleted again by `tidy`: Node's own library trips over a setter for element 0)
+    const removable = (attributes) => o.includes('getPrototypeOf') ? attributes.replace(/(^|, )configurable: \w+/, '') + ', configurable: true' : attributes;
     switch (r.int(28)) {
       case 0: case 1: case 2: case 3: case 4: case 5: return `${o}${at} = ${this.datum()};`;
       case 6: case 7: case 8: return `told.push(text(${o}${at}, 1));`;
       case 9: return `${o}${at} += 1;`;
       case 10: case 11: case 12: return `delete ${o}${at};`;
-      case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${this.attributes()} });`;
-      case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${this.accessor()} }); }`;
-      case 17: return `Object.defineProperty(${o}, ${key}, { ${this.attributes().slice(2) || 'enumerable: true'} });`;
+      case 13: case 14: return `Object.defineProperty(${o}, ${key}, { value: ${this.datum()}${removable(this.attributes())} });`;
+      case 15: case 16: return `{ const i0 = i; Object.defineProperty(${o}, ${key}, { ${removable(this.accessor())} }); }`;
+      case 17: return `Object.defineProperty(${o}, ${key}, { ${removable(this.attributes() || ', enumerable: true').slice(2)} });`;
       case 18: {
         // (V8 takes a typed array for sealed when it is only not extensible, and an array without elements for frozen, whose length then stays writable)
         const way = r.of(['freeze', 'seal', 'preventExtensions']);
