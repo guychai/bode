@@ -289,7 +289,7 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
-- **The rest is freed in slices** at the stops, every 20,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
+- **The rest is freed in slices** at the stops, every 4,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
   No new string gets a place that is not swept yet, and a buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
@@ -320,7 +320,7 @@ If the system limits the memory of the process (`ulimit -d`, `-v`), garbage may 
 
 A program with a large heap spends much of its time on pages: the system makes each of 4 KB when it is first used, and the processor looks them up. `pages.blood` asks Linux
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
-so every 20,000 allocations there is a short stop (`stop_only`), and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
+so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
 
 ### Code and names
