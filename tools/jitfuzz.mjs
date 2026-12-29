@@ -893,7 +893,7 @@ function run(command, argv, mode, time = limit, piped = false) {
       clearTimeout(timer); closeSync(fd);
       if (!piped) out = readFileSync(text, 'utf8');
       rmSync(text);
-      const why = failed ?? (late ? 'time' : signal === 'SIGKILL' ? 'killed' : (signal || code) && /out[ _]of[ _]memory/i.test(err) ? 'memory' : undefined);
+      const why = failed ?? (late ? 'time' : signal === 'SIGKILL' ? 'killed' : (signal || code) && /out[ _]of[ _]memory|std::bad_alloc/i.test(err) ? 'memory' : undefined);
       done({ out, err, end: signal ?? code, why });
     };
     child.on('error', (e) => end(null, null, e.message));
