@@ -26,12 +26,29 @@ pub const AT_REG: u8 = 1
 pub const AT_XMM: u8 = 2
 /// `k`.
 pub const AT_CONST: u8 = 3
-/// At an address: that in `reg`, plus `disp`. Only for temporaries, and until anything is stored or left.
+/// 16 bytes at an address: that in `reg`, plus `disp`. Only for temporaries, and until anything is stored or left. Not in objects, but on the stack, in frames and
+/// lists of maps.
 pub const AT_MEM: u8 = 4
 /// In the home of slot `disp`. Only for temporaries.
 pub const AT_SLOT: u8 = 5
 /// All 16 bytes of the value in a floating point register.
 pub const AT_BOX: u8 = 6
+/// In an object, in the 8 bytes of a Cell, at the address in `reg`, plus `disp`. As AT_MEM otherwise.
+pub const AT_CELL: u8 = 7
+/// The 8 bytes of such a cell in the lower half of a floating point register.
+pub const AT_PACK: u8 = 8
+
+/// Of cells with an object, a string, a boolean or an int32: what the payload is put into. One word each of `vm.jit.words`.
+pub const WORDS_CELL_OBJ: i32 = 437
+pub const WORDS_CELL_STR: i32 = 438
+pub const WORDS_CELL_BOOL: i32 = 439
+/// Room for a value on its way into a cell: two words.
+const WORDS_BOX: i32 = 440
+/// A cell with undefined, for properties that are not there.
+pub const WORDS_NOTHING: i32 = 442
+
+/// The upper half of a cell with something of type `ty`, which is no TY_NUM.
+priv fn Jc.mark_of(c: Jc, ty: u8) -> i32 { (CELL_TAGS + c.tag(ty).to_u32()).cast_signed() }
 
 /// Integers may take so many bits before they are kept as doubles: doubles are exact so far.
 pub const INT_BITS: u8 = 52
@@ -358,7 +375,6 @@ pub struct Jc {
     /// Handlers that are still to be entered, the innermost last. Whatever can throw or leave enters them.
     tries: Vec<Try> = []
     tails: Vec<Tail> = []
-    mends: Vec<Mend> = []
     /// The last exit made, which the same instruction can use again while nothing has moved.
     last_exit: (u32, u8, u32, u32)
     moves: u32 = 0
@@ -509,7 +525,7 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
 @inline
 pub fn Jc.register(c: Jc, i: u64) -> u8 {
     let s = c.slots[i]
-    if s.at == AT_REG || s.at == AT_MEM { s.reg } else if s.at == AT_XMM || s.at == AT_BOX { s.reg + 16 } else { NO_REG }
+    if s.at == AT_REG || s.at == AT_MEM || s.at == AT_CELL { s.reg } else if s.at == AT_XMM || s.at == AT_BOX || s.at == AT_PACK { s.reg + 16 } else { NO_REG }
 }
 
 /// Takes slot `i` out of its register, or wherever it is, and makes its home hold the value.
@@ -594,7 +610,7 @@ pub fn Jc.home(c: Jc, i: u64) -> Mem { if i == 0 { mem(R12, c.l.f_this.to_i32())
 pub fn Jc.place(c: Jc, i: u64) -> Mem {
     let s = c.slots[i]
     match s.at {
-        AT_MEM => mem(s.reg, s.disp),
+        AT_MEM | AT_CELL => mem(s.reg, s.disp),
         AT_SLOT => c.home(s.disp.to_u64()),
         _ => c.home(i),
     }
@@ -640,77 +656,149 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
             // all 8 bytes at once: the CPU stalls when it reads more than was just written
             _ => { c.a.store64_i(to, (if s.ty == TY_BOOL { l.boolean } else if s.ty == TY_STR { l.text } else { l.obj }).to_i32()); c.a.store64(to.plus(8), s.reg) },
         },
+        AT_CELL | AT_PACK => c.unpack(to, s),
         _ => { let from = mem(s.reg, s.disp); c.transfer(to, from) },
     }
 }
 
-/// Writes the value of slot `i`, wherever it is, to `to`.
+/// Writes what is in a cell as the 16 bytes of a value. Uses rax and xmm0.
+priv fn Jc.unpack(mut c: Jc, to: Mem, s: Slot) {
+    let l = c.l
+    let from = mem(s.reg, s.disp)
+    if s.ty > TY_SOME && s.ty != TY_NUM && s.ty != TY_INT {
+        c.a.store64_i(to, c.tag(s.ty).to_i32())
+        if s.at == AT_CELL { c.a.load32(RAX, from) } else { c.a.fbits(RAX, s.reg); c.a.mov32(RAX, RAX) }
+        c.a.store64(to.plus(8), RAX)
+        return
+    }
+    if s.at == AT_CELL { c.a.load64(RAX, from) } else { c.a.fbits(RAX, s.reg) }
+    unpack_value(mut c.a, l, to, RAX)
+}
+
+/// `x` came from memory that a program can write bytes to: whatever NaN it is becomes the one that cells have, as others look like references. Uses rax.
+pub fn Jc.one_nan(mut c: Jc, x: u8) {
+    let done = c.a.label()
+    c.a.fcmp(x, x)
+    c.a.jcc(CC_NP, done)
+    c.a.imm(RAX, CELL_NAN.cast_signed())
+    c.a.from_bits(x, RAX)
+    c.a.bind(done)
+}
+
+/// Compares what the cell at `at` holds with `ty`, which is no TY_NUM: equal, or not.
+pub fn Jc.cell_is(mut c: Jc, at: Mem, ty: u8) { let mark = c.mark_of(ty); c.a.cmp32_mi(at.plus(4), mark) }
+
+/// Writes the value of the cell in `r` as 16 bytes to `to`. Changes `r`.
+@overflow(wrap)
+pub fn unpack_value(mut a: Asm, l: JitLayout, to: Mem, r: u8) {
+    let done = a.label()
+    // (its lower half counts, and what is beside it means nothing)
+    a.store64(to.plus(8), r)
+    a.shr_i(r, 32)
+    a.sub32_i(r, CELL_TAGS.cast_signed())
+    a.jcc(CC_AE, done)
+    a.imm(r, l.num.to_i64())
+    a.bind(done)
+    a.store64(to, r)
+}
+
+/// Writes the value of 16 bytes at `from` as a cell to `to`. Changes rax, xmm0 and xmm1.
+@overflow(wrap)
+pub fn pack_value(mut a: Asm, l: JitLayout, to: Mem, from: Mem) {
+    let (number, done) = (a.label(), a.label())
+    a.load8(RAX, from)
+    a.cmp32_i(RAX, l.num.to_i32())
+    a.jcc(CC_E, number)
+    a.or32_i(RAX, CELL_TAGS.cast_signed())
+    a.shl_i(RAX, 32)
+    a.from_bits(1, RAX)
+    a.fload_bits32(0, from.plus(8))
+    a.for_bits(0, 1)
+    a.fstore(to, 0)
+    a.jmp(done)
+    a.bind(number)
+    a.load64(RAX, from.plus(8))
+    a.store64(to, RAX)
+    a.bind(done)
+}
+
+/// Writes a constant into a cell. Uses rax.
+pub fn Jc.cell_const(mut c: Jc, to: Mem, k: Value) {
+    c.a.imm(RAX, Cell.of(k).bits.cast_signed())
+    c.a.store64(to, RAX)
+}
+
+/// The cell for the number of an object or string, or a boolean, in `r`: in rax.
+pub fn Jc.pack_reg(mut c: Jc, r: u8, ty: u8) {
+    c.a.mov32(RAX, r)
+    let k = match ty { TY_OBJ => WORDS_CELL_OBJ, TY_STR => WORDS_CELL_STR, _ => WORDS_CELL_BOOL }
+    c.a.or64_m(RAX, mem(R15, k * 8))
+}
+
+/// Writes the value of slot `i`, wherever it is, into a cell. Uses rax, xmm0 and xmm1.
+pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
+    let s = c.slots[i]
+    match s.at {
+        AT_CONST => c.cell_const(to, s.k),
+        AT_XMM => c.a.fstore(to, s.reg),
+        AT_REG => {
+            if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
+            c.pack_reg(s.reg, s.ty)
+            c.a.store64(to, RAX)
+        },
+        AT_CELL => { c.a.load64(RAX, mem(s.reg, s.disp)); c.a.store64(to, RAX) },
+        AT_PACK => c.a.fstore(to, s.reg),
+        _ => {
+            let from = if s.at == AT_BOX { c.a.store128(mem(R15, WORDS_BOX * 8), s.reg); mem(R15, WORDS_BOX * 8) } else { c.place(i) }
+            match s.ty {
+                TY_NUM | TY_INT => { c.a.load64(RAX, from.plus(8)); c.a.store64(to, RAX) },
+                TY_OBJ | TY_STR => { c.a.load32(RAX, from.plus(8)); c.pack_reg(RAX, s.ty); c.a.store64(to, RAX) },
+                TY_BOOL => { c.a.load8(RAX, from.plus(8)); c.pack_reg(RAX, s.ty); c.a.store64(to, RAX) },
+                TY_UNDEF => c.cell_const(to, .Undef),
+                TY_NULL => c.cell_const(to, .Null),
+                TY_EMPTY => c.cell_const(to, .Empty),
+                _ => { let l = c.l; pack_value(mut c.a, l, to, from) },
+            }
+        },
+    }
+}
+
+/// Writes the value of slot `i`, wherever it is, to the 16 bytes at `to`.
 pub fn Jc.store_slot(mut c: Jc, to: Mem, i: u64) {
     let s = c.slots[i]
-    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) }
-    else if s.at == AT_REG && s.ty == TY_INT {
-        // (one that is too large is found not to match)
-        c.a.mov32(RAX, s.reg)
-        c.a.shl_i(RAX, 32)
-        c.a.add_i(RAX, c.l.num.to_i32())
-        c.a.store64(to, RAX)
-        c.a.from_int(0, s.reg)
-        c.a.fstore(to.plus(8), 0)
-    } else if s.at == AT_CONST && s.k is .Num(x) && small_int(x) {
-        c.a.imm(RAX, (x.to_i64() << 32) + c.l.num.to_i64())
-        c.a.store64(to, RAX)
-        if x == 0.0 { c.a.store64_i(to.plus(8), 0) } else { c.a.imm(RAX, std.f64.to_bits(x).cast_signed()); c.a.store64(to.plus(8), RAX) }
-    } else { c.store(to, s) }
+    if s.at == AT_HOME || s.at == AT_SLOT { let from = c.place(i); c.transfer(to, from) } else { c.store(to, s) }
 }
 
-/// An integer that is read from memory at `at` into `r`, and was not found beside the double: `out` if it is none.
-@derive(Copy)
-pub struct Mend { label: u32, back: u32, at: Mem, r: u8, out: u32 }
-
-/// r = the integer at `at`, a number, or a jump to `out` as from `exact_int`.
-///
-/// Numbers are doubles, and a counter in an object would wait for two conversions each time, about 20 cycles. So machine code writes integers a second
-/// time into the four bytes before the double, which mean nothing to anyone else and may hold anything. What is there is used at once, and whether the
-/// double is the same number is found out beside that: the CPU does not wait for a jump that it foresees.
-priv fn Jc.int_at(mut c: Jc, r: u8, at: Mem, out: u32) {
-    let (label, back) = (c.a.label(), c.a.label())
-    c.a.load32_s(r, at.plus(4))
-    c.a.from_int(0, r)
-    c.a.fbits(RAX, 0)
-    c.a.cmp_m(RAX, at.plus(8))
-    c.a.jcc(CC_NE, label)
-    c.a.bind(back)
-    c.mends.push(Mend { label, back, at, r, out })
+/// r = the integer in the cell at `at`, or a jump to `other` if that is no number, or to `out` as from `exact_int`.
+/// `r` may have been written to by then, so take it before the exits are made: what they save must not be in it any more.
+pub fn Jc.int_at(mut c: Jc, r: u8, at: Mem, other: u32, out: u32) {
+    c.double_at(1, at, other)
+    c.exact_int(r, 1, out)
 }
 
-priv fn Jc.write_mends(mut c: Jc) {
-    for k in 0..c.mends.len() {
-        let m = c.mends[k]
-        c.a.bind(m.label)
-        c.a.fload(1, m.at.plus(8))
-        c.exact_int(m.r, 1, m.out)
-        // it is there the next time
-        c.a.store32(m.at.plus(4), m.r)
-        c.a.jmp(m.back)
-    }
+/// x = the number in the cell at `at`, or a jump to `other`.
+pub fn Jc.double_at(mut c: Jc, x: u8, at: Mem, other: u32) {
+    c.a.cmp32_mi(at.plus(4), CELL_TAGS.cast_signed())
+    c.a.jcc(CC_AE, other)
+    c.a.fload(x, at)
 }
 
 /// Puts the value of slot `i` into an object that may have been there for long, where any property of any object may be. All stores of machine code
 /// into such objects are made here and in the next two; what is written into an object just made is not, and needs nothing beside.
 pub fn Jc.store_heap(mut c: Jc, to: Mem, i: u64) {
     c.drop_held(NONE)
-    c.store_slot(to, i)
+    c.store_cell(to, i)
 }
 
 /// The same for a variable of a scope or an element, which is no property of any object.
 @inline
-pub fn Jc.store_beside(mut c: Jc, to: Mem, i: u64) { c.store_slot(to, i) }
+pub fn Jc.store_beside(mut c: Jc, to: Mem, i: u64) { c.store_cell(to, i) }
 
 /// The same for property number `v` of the object `id`.
 pub fn Jc.store_prop(mut c: Jc, id: u32, v: u32, to: Mem, i: u64) {
     // other objects may be the same one
     c.drop_held(v)
-    c.store_slot(to, i)
+    c.store_cell(to, i)
     if id == NONE { return }
     let s = c.slots[i]
     if s.at == AT_REG && s.ty == TY_INT && s.bits <= 31 { c.add_fact(Fact { kind: CA_NUM, slot: id, v, r1: s.reg, r2: NO_REG }) }
@@ -734,14 +822,14 @@ pub fn Jc.push_prop(mut c: Jc, id: u32, v: u32, from: Mem, hint: Value) {
             if f.kind == CA_NUM { c.push_int(f.r1, 31); return }
             if f.kind == CA_HAS {
                 // (mostly nobody asks for more than its name)
-                c.push_mem(TY_OBJ, from.base, from.disp, hint)
+                c.push_cell(TY_OBJ, from.base, from.disp, hint)
                 let i = c.top()
                 c.slots[i].from = f.is
                 return
             }
         }
     }
-    c.push_mem(TY_SOME, from.base, from.disp, hint)
+    c.push_cell(TY_SOME, from.base, from.disp, hint)
     if id != NONE && (hint is .Obj(_) || (hint is .Num(x) && small_int(x))) { c.seen = Seen { at: c.top().to_u32(), id, v } }
 }
 
@@ -759,6 +847,10 @@ pub fn Jc.push_int(mut c: Jc, r: u8, bits: u8) { c.hold(r); c.push(Slot { ty: TY
 pub fn Jc.push_x(mut c: Jc, x: u8) { c.hold(x + 16); c.push(Slot { ty: TY_NUM, at: AT_XMM, reg: x, dirty: true }) }
 /// A value in memory at `reg` + `disp`.
 pub fn Jc.push_mem(mut c: Jc, ty: u8, r: u8, disp: i32, hint: Value) { c.hold(r); c.push(Slot { ty, at: AT_MEM, reg: r, disp, dirty: true, hint }) }
+/// The value of a cell at `reg` + `disp`.
+pub fn Jc.push_cell(mut c: Jc, ty: u8, r: u8, disp: i32, hint: Value) { c.hold(r); c.push(Slot { ty, at: AT_CELL, reg: r, disp, dirty: true, hint }) }
+/// The value of a cell that is in the lower half of `x`.
+pub fn Jc.push_pack(mut c: Jc, x: u8, hint: Value) { c.hold(x + 16); c.push(Slot { ty: TY_SOME, at: AT_PACK, reg: x, dirty: true, hint }) }
 pub fn Jc.push_k(mut c: Jc, k: Value) { c.push(const_slot(k)) }
 
 pub fn Jc.pop(mut c: Jc) {
@@ -838,22 +930,22 @@ pub fn Jc.box_halves(mut c: Jc, i: u64) { c.box_from(i, true) }
 
 priv fn Jc.box_from(mut c: Jc, i: u64, halves: bool) {
     let s = c.slots[i]
-    if s.at != AT_HOME && s.at != AT_SLOT && s.at != AT_MEM { return }
+    if s.at != AT_HOME && s.at != AT_SLOT && s.at != AT_MEM && s.at != AT_CELL { return }
     if s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL { c.load(i); return }
-    if s.at == AT_MEM { c.pin(s.reg) }
+    if s.at == AT_MEM || s.at == AT_CELL { c.pin(s.reg) }
     let x = c.take_x()
     s = c.slots[i]
     let from = c.place(i)
-    if halves { c.a.fload(x, from); c.a.load_high(x, from.plus(8)) } else { c.a.load128(x, from) }
+    if s.at == AT_CELL { c.a.fload(x, from) } else if halves { c.a.fload(x, from); c.a.load_high(x, from.plus(8)) } else { c.a.load128(x, from) }
     c.release(i)
     c.hold(x + 16)
-    c.slots[i].at = AT_BOX
+    c.slots[i].at = if s.at == AT_CELL { AT_PACK } else { AT_BOX }
     c.slots[i].reg = x
     c.slots[i].dirty = s.at != AT_HOME
 }
 
 /// Before something is stored into an object: values that were left there are read now.
-pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT_MEM { c.box_halves(i) } } }
+pub fn Jc.settle(mut c: Jc) { for i in 0..c.slots.len() { if c.slots[i].at == AT_MEM || c.slots[i].at == AT_CELL { c.box_halves(i) } } }
 
 /// Before temporaries change places: none may depend on its home, or on that of another one.
 pub fn Jc.uproot(mut c: Jc, n: u64) {
@@ -892,16 +984,15 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
     c.unlink(i)
     c.forget(i.to_u32())
     let s = c.slots[v]
-    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM {
+    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM || s.at == AT_CELL {
         if s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL { c.load(v); s = c.slots[v] }
     }
     let r = c.register(v)
-    if r != NO_REG && s.at != AT_MEM { c.hold(r) }
-    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM {
+    if r != NO_REG && s.at != AT_MEM && s.at != AT_CELL { c.hold(r) }
+    if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM || s.at == AT_CELL {
         // of unknown type: it is copied
         let to = c.home(i)
-        let from = c.place(v)
-        c.transfer(to, from)
+        c.store_slot(to, v)
         c.release(i)
         c.slots[i] = Slot { ty: s.ty, bits: s.bits, at: AT_HOME, dirty: false, hint: s.hint }
     } else {
@@ -925,9 +1016,9 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
 pub fn Jc.load(mut c: Jc, i: u64) {
     let s = c.slots[i]
     if s.at == AT_REG || s.at == AT_XMM { let r = c.register(i); c.pin(r); return }
-    if s.at == AT_BOX { c.unbox(i); return }
+    if s.at == AT_BOX || s.at == AT_PACK { c.unbox(i); return }
     // a base register in use must survive until the load is done
-    if s.at == AT_MEM { c.pin(s.reg) }
+    if s.at == AT_MEM || s.at == AT_CELL { c.pin(s.reg) }
     let into: u8 = if s.ty == TY_NUM { c.take_x() } else { c.take() }
     // taking a register may have moved the slot
     s = c.slots[i]
@@ -940,6 +1031,14 @@ pub fn Jc.load(mut c: Jc, i: u64) {
             .Bool(b) => c.a.imm(into, if b { 1 } else { 0 }),
             .Str(x) | .Obj(x) => c.a.imm(into, x.to_i64()),
             _ => { c.give_up(10) },
+        }
+    } else if s.at == AT_CELL {
+        let from = c.place(i)
+        match s.ty {
+            TY_NUM => c.a.fload(into, from),
+            TY_INT => c.give_up(12),
+            TY_BOOL => c.a.load8(into, from),
+            _ => c.a.load32(into, from),
         }
     } else {
         let from = c.place(i)
@@ -975,12 +1074,19 @@ pub fn Jc.unbox(mut c: Jc, i: u64) {
     c.pin(c.slots[i].reg + 16)
     let into: u8 = if c.slots[i].ty == TY_NUM { c.take_x() } else { c.take() }
     let x = c.slots[i].reg
-    match c.slots[i].ty {
+    if c.slots[i].at == AT_PACK {
+        match c.slots[i].ty {
+            TY_NUM => c.a.fmov(into, x),
+            TY_INT => c.give_up(12),
+            TY_BOOL => { c.a.fbits(into, x); c.a.and32_i(into, 1) },
+            _ => { c.a.fbits(into, x); c.a.mov32(into, into) },
+        }
+    } else { match c.slots[i].ty {
         TY_NUM => c.a.fhigh(into, x),
         TY_INT => { c.a.fhigh(0, x); c.a.to_int(into, 0) },
         TY_BOOL => { c.a.fhigh(0, x); c.a.fbits(into, 0); c.a.and32_i(into, 1) },
         _ => { c.a.fhigh(0, x); c.a.fbits(into, 0); c.a.mov32(into, into) },
-    }
+    } }
     let num = c.slots[i].ty == TY_NUM
     c.release(i)
     c.hold(if num { into + 16 } else { into })
@@ -1041,12 +1147,30 @@ pub fn Jc.learn(mut c: Jc, i: u64, ty: u8) {
     if j == NONE { return }
     for k in 0..c.slots.len() {
         if k.to_u32() != j && c.slots[k].from != j { continue }
-        if c.slots[k].ty <= TY_SOME && (c.slots[k].at == AT_HOME || c.slots[k].at == AT_SLOT || c.slots[k].at == AT_MEM || c.slots[k].at == AT_BOX) { c.slots[k].ty = ty }
+        if c.slots[k].ty <= TY_SOME && (c.slots[k].at == AT_HOME || c.slots[k].at == AT_SLOT || c.slots[k].at == AT_MEM || c.slots[k].at == AT_BOX || c.slots[k].at == AT_CELL || c.slots[k].at == AT_PACK) { c.slots[k].ty = ty }
     }
 }
 
-/// Compares the tag of slot `i`, of unknown type. Uses rax.
+/// Compares the upper half of a cell, in rax, with the tag: equal, or not.
+priv fn compare_mark(mut a: Asm, l: JitLayout, tag: u8) {
+    if tag.to_u32() != l.num { a.cmp32_i(RAX, (CELL_TAGS + tag.to_u32()).cast_signed()); return }
+    // a double is below all
+    a.cmp32_i(RAX, CELL_TAGS.cast_signed())
+    a.setcc(CC_B, RAX)
+    a.cmp8_i(RAX, 1)
+}
+
+/// Compares the tag of slot `i`, of unknown type: the flags say equal, or not. Uses rax.
 pub fn Jc.compare_tag(mut c: Jc, i: u64, tag: u8) {
+    if c.slots[i].at == AT_CELL || c.slots[i].at == AT_PACK {
+        let from = c.place(i)
+        let l = c.l
+        if c.slots[i].at == AT_PACK { c.a.fbits(RAX, c.slots[i].reg); c.a.shr_i(RAX, 32) }
+        else if tag.to_u32() != l.num { c.a.cmp32_mi(from.plus(4), (CELL_TAGS + tag.to_u32()).cast_signed()); return }
+        else { c.a.load32(RAX, from.plus(4)) }
+        compare_mark(mut c.a, l, tag)
+        return
+    }
     if c.slots[i].at == AT_BOX { c.a.fbits(RAX, c.slots[i].reg); c.a.cmp8_i(RAX, tag); return }
     let from = c.place(i)
     c.a.cmp8_mi(from, tag)
@@ -1060,6 +1184,22 @@ pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
     // (the tag only says that it is a number)
     if ty == TY_INT { return c.need_int(i) }
     if have > TY_SOME { return false }
+    if ty == TY_NUM && c.slots[i].at == AT_CELL {
+        c.pin(c.slots[i].reg)
+        let x = c.take_x()
+        // (taking a register may have moved it)
+        if c.slots[i].at == AT_CELL {
+            let out = c.side(JR_TYPE)
+            let from = c.place(i)
+            c.double_at(x, from, out)
+            c.learn(i, ty)
+            c.release(i)
+            c.hold(x + 16)
+            c.slots[i].at = AT_XMM
+            c.slots[i].reg = x
+            return true
+        }
+    }
     let out = c.side(JR_TYPE)
     c.compare_tag(i, c.tag(ty))
     c.a.jcc(CC_NE, out)
@@ -1071,16 +1211,23 @@ pub fn Jc.need(mut c: Jc, i: u64, ty: u8) -> bool {
 
 /// Turns slot `i`, a NUM, into an INT of 32 bits, or leaves.
 pub fn Jc.need_int(mut c: Jc, i: u64) -> bool {
-    if !c.need(i, TY_NUM) { return false }
     if c.slots[i].ty == TY_INT { return true }
+    if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_NUM { return false }
     let r: u8 = 0
-    if c.slots[i].at == AT_MEM && c.noted(JR_RANGE) == 0 {
+    let direct = c.slots[i].at == AT_CELL && c.noted(JR_RANGE) == 0
+    if direct {
         c.pin(c.slots[i].reg)
         r = c.take()
+        direct = c.slots[i].at == AT_CELL
+    }
+    if direct {
+        let other = c.side(JR_TYPE)
         let out = c.side(JR_RANGE)
         let at = c.place(i)
-        c.int_at(r, at, out)
+        c.int_at(r, at, other, out)
+        c.learn(i, TY_NUM)
     } else {
+        if !c.need(i, TY_NUM) { return false }
         let x = c.xmm(i)
         r = c.take()
         let out = c.side(JR_RANGE)
@@ -1192,7 +1339,6 @@ pub fn Jc.write_saves(mut c: Jc, from: u64, to: u64, saves: Vec<Saved>, saved_k:
 
 /// The code of the exits. Few are ever taken, so that most only tell which one it is: `Vm.jit_write_exit` writes the rest.
 pub fn Jc.write_stubs(mut c: Jc) {
-    c.write_mends()
     if c.lazy != 0 {
         for k in 0..c.stubs.len() {
             c.a.bind(c.stubs[k].label)

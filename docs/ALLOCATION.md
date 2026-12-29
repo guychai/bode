@@ -62,6 +62,10 @@ A program in C (`tools/heap-model` on the branch `trial/heap`) made the same rea
 - **Marks in a table beside the objects, and new objects in the gaps between them: yes.** By the model 8 to 12 ns for an object instead of 14 to 21, at any rate of survival, and pauses of a third.
 - Making, marking and sweeping objects is about 14 % of the time of an Express server ([SERVERS.md](SERVERS.md)). What else makes these slow has to be looked for outside the heap.
 
+### Since then: 96 bytes
+
+Values in objects take 8 bytes instead of 16 (`Cell`, "Values in objects" in `ARCHITECTURE.md`), so that the slot takes 96 bytes and what is beside it half of what it did. The numbers are in `LARGE.md`.
+
 ## Built: marks beside the objects, and new ones in the gaps
 
 How it works is in [ARCHITECTURE.md](ARCHITECTURE.md), "The dead". A collection marks in a table of bits and touches nothing dead. New objects take the places without a mark, 64 at a time, whose dead give back what they

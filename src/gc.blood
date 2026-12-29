@@ -48,7 +48,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.free_dead_realms()
     if vm.tidy.on { vm.tidy_sweep() }
     let live = vm.count_marked()
-    let (extra, lists) = (vm.heap.values * 16, vm.heap.long / 10)
+    let (extra, lists) = (vm.heap.values * 8, vm.heap.long / 20)
     let marked = vm.gc_clock()
     // the dead give back what they had when their places are taken. But if most of what was allocated is the size of a few large things (each object and
     // string counts as one, and there are no more of them than places), these must not take memory for one more round
@@ -61,6 +61,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.bigint_sweep()
     let since = vm.allocs
     vm.allocs = 0
+    vm.node.owners.clear()
     vm.trim_shapes()
     let tidied = vm.tidy.on
     let done = vm.gc_clock()
@@ -173,18 +174,19 @@ priv fn Vm.map_bytes(vm: Vm) -> u64 {
     n
 }
 
-/// From here on the elements of an array count as allocations of their own.
-pub const BIG_LIST: u64 = 1024
+/// From here on the elements of an array count as allocations of their own. (Two hundred thousand arrays of a thousand elements are 1.6 GB: it is not only the
+/// very large ones that matter.)
+pub const BIG_LIST: u64 = 20
 
 /// What `n` elements weigh next to objects, for the pace of collections: a program may have few objects and much memory.
 @inline
-pub fn big_list_cost(n: u64) -> u64 { if n < BIG_LIST { 0 } else { n / 10 } }
+pub fn big_list_cost(n: u64) -> u64 { if n < BIG_LIST { 0 } else { n / 20 } }
 
 /// To be called before one element is added: counts the growth of a big array when its storage is full.
 @inline
 pub fn Vm.count_growth(mut vm: Vm, oi: u64) {
     let n = vm.objs[oi].elems.len()
-    if n >= BIG_LIST && n == vm.objs[oi].elems.cap() { vm.allocs += n / 10 }
+    if n >= BIG_LIST && n == vm.objs[oi].elems.cap() { vm.allocs += big_list_cost(n) }
 }
 
 /// Marks a string or number at once and queues an object not seen yet.
@@ -214,8 +216,8 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
                 vm.set_marked(oi)
                 vm.mark_value(vm.proto_at(oi), mut work)
                 vm.mark_shape(vm.objs[oi].shape)
-                for i in 0..std.num.min(vm.prop_count(oi), NEAR) { vm.mark_value(vm.objs[oi].vals[i], mut work) }
-                for i in 0..vm.objs[oi].elems.len() { vm.mark_value(vm.objs[oi].elems[i], mut work) }
+                for i in 0..std.num.min(vm.prop_count(oi), NEAR) { vm.mark_value(vm.objs[oi].vals[i].get(), mut work) }
+                for i in 0..vm.objs[oi].elems.len() { vm.mark_value(vm.objs[oi].elems[i].get(), mut work) }
                 match vm.objs[oi].kind {
                     .Ordinary | .Array { .. } => {},
                     .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(o); vm.mark_kind(o, mut work) },
@@ -223,7 +225,7 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
                 }
                 if vm.tidy.on { vm.tidy_look(oi) }
                 if vm.realms.len() > 1 {
-                    let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm, .Native { realm, .. } => realm, .RealmRef { id } => id, _ => 0 }
+                    let r = match vm.objs[oi].kind { .Closure { realm, .. } => realm.to_u32(), .Native { realm, .. } => realm.to_u32(), .RealmRef { id } => id, _ => 0 }
                     if !vm.realms[r.to_u64()].live { vm.mark_realm(r, mut work) }
                 }
             },
@@ -232,11 +234,11 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     }
 }
 
-pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
+pub fn Vm.mark_kind(mut vm: Vm, o: u32, mut work: Vec<Value>) {
     match vm.objs[o.to_u64()].kind {
         .Closure { env, home, extra, this_tag, this_bits, .. } => {
             if env != NONE { work.push(.Obj(env)) }
-            work.push(value_of(this_tag, this_bits))
+            work.push(this_bits.value(this_tag))
             for id in [home, extra] { if id != NONE { work.push(.Obj(id)) } }
         },
         .Native { data, id, .. } => {
@@ -256,13 +258,15 @@ pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
             work.push(.Str(flags))
         },
         .MapData { slot, weak, .. } => {
+            // (what lives sets how much may be made until the next collection, so its size has to be counted as that of what is made)
+            if vm.maps.data[slot.to_u64()].keys.len() >= BIG_LIST { vm.heap.long += vm.maps.data[slot.to_u64()].bytes() / 8 }
             // weak maps: values are traced by mark_ephemerons once their keys are known live
             if !weak {
                 for v in vm.maps.data[slot.to_u64()].keys { work.push(v) }
                 for v in vm.maps.data[slot.to_u64()].vals { work.push(v) }
             }
         },
-        .BuiltinIter { target, .. } => work.push(target),
+        .BuiltinIter { target, text, .. } => work.push(if text { .Str(target) } else { obj_or_undef(target) }),
         .Promise { result, .. } => work.push(result),
         .Proxy { target, handler, .. } => { for id in [target, handler] { if id != NONE { work.push(.Obj(id)) } } },
         .Generator { slot, .. } => {
@@ -279,8 +283,8 @@ pub fn Vm.mark_kind(vm: Vm, o: u32, mut work: Vec<Value>) {
         },
         .TypedArray { buffer, .. } => work.push(.Obj(buffer)),
         .DataView { buffer, .. } => work.push(.Obj(buffer)),
-        .MappedArgs { env, .. } => work.push(.Obj(env)),
-        .ModuleNs { cells, .. } => { for c in cells { work.push(.Obj(c.env)) } },
+        .MappedArgs { map } => work.push(.Obj(map[0])),
+        .ModuleNs { cells } => { for c in cells { if c.slot != NS_DEFERRED { work.push(.Obj(c.env)) } } },
         .CtxGlobal { sandbox } => work.push(.Obj(sandbox)),
         .Wasm { kind, slot } => vm.wasm_mark(kind, slot, mut work),
         .WeakRef(v) => { if !(v is .Obj(_)) { work.push(v) } },
