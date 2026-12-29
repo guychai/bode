@@ -14,20 +14,27 @@ namespace bode
 /// How many calls in a row may be without a frame, and the most that there is room for. Here and below, the first number is for functions that are not
 /// known to be worth more, and the second for those that have grown (`Vm.jit_grow`).
 pub const INLINE_DEPTH: u64 = 5
-pub const INLINE_DEEPEST: u64 = 14
+pub const INLINE_DEEPEST: u64 = 24
 /// Most slots, above those of the function itself, that such calls may take. Nobody checks for room when their frames are made.
 pub const INLINE_SLOTS: u64 = 72
-pub const GROWN_SLOTS: u64 = 144
+pub const GROWN_SLOTS: u64 = 224
 /// Most temporaries of a function that has a frame.
-pub const TEMPS_MOST: u64 = 168
+pub const TEMPS_MOST: u64 = 240
 /// Most instructions of a function that becomes a part of others, and of all of them in one piece of code.
 pub const INLINE_OPS: u64 = 130
 pub const GROWN_OPS: u64 = 600
 pub const INLINE_ALL: u64 = 900
-pub const GROWN_ALL: u64 = 6000
+pub const GROWN_ALL: u64 = 12000
+/// Most of them in all pieces for a function, before each may only have INLINE_ALL more: a large `switch` goes on after its exits in dozens of ways.
+pub const GROWN_WHOLE: u64 = 36000
 /// So many calls that were only made because of the smaller limits let a function grow. Functions with the same rest by GROWERS share the counting.
 pub const GROW_CALLS: u64 = 100000
 pub const GROWERS: u64 = 64
+/// How often a function that has grown may start over since it goes on somewhere else than where it was thought to. Each time takes twice as many exits
+/// as the one before: what a program does while it starts must not use up what is there for the rest of its life.
+pub const MENDS: u32 = 4
+/// So many times GROW_CALLS exits are what starting over costs.
+pub const MEND_PATIENCE: u32 = 8
 
 /// Frames to be made, with the handlers noted for them and for the one there is: `label` leads to the code, which goes to the exit in rax afterwards.
 pub struct Build { label: u32, sites: Vec<Site>, tries: Vec<Try> }
@@ -56,15 +63,22 @@ pub fn Jc.turn_to(mut c: Jc, k: u32) {
 
 /// The function in `vm.jit.funs` whose code can take the place of a call of closure `f`, NONE if there is none.
 pub fn Vm.jit_callee(mut vm: Vm, mut c: Jc, f: u32, news: bool) -> u32 {
-    if f == NONE || vm.prof.cpu || c.outer.len() >= vm.jit.most_deep || c.taken > vm.jit.most_all || c.rare { return NONE }
+    if f == NONE { return vm.jit_refuse(c, 0, "nobody knows which") }
+    if vm.prof.cpu { return NONE }
     let Kind.Closure { proto, realm, is_class_ctor, derived, .. } = vm.objs[f.to_u64()].kind else { return NONE }
     let pi = proto.to_u64()
+    if c.rare { return vm.jit_refuse(c, proto, "on a rare way") }
+    if c.outer.len() >= vm.jit.most_deep { return vm.jit_refuse(c, proto, "too deep") }
+    if c.taken > vm.jit.most_all { return vm.jit_refuse(c, proto, "no room for more") }
+    if c.big && c.taken > INLINE_ALL && c.taken + c.spent > vm.jit.most_whole { return vm.jit_refuse(c, proto, "no room in the function") }
     if realm != vm.realm || vm.protos[pi].code_at == NOT_COMPILED || (!news && (is_class_ctor || derived)) { return NONE }
     if vm.protos[pi].is_async || vm.protos[pi].is_generator || vm.protos[pi].pos.len() > vm.jit.most_ops { return NONE }
     let fun = vm.jit.fun_of.lookup(proto) ?? NONE
-    // not one that is being translated: it has no end then
-    if proto == c.f.proto { return NONE }
-    for i in 0..c.outer.len() { if c.bodies[c.outer[i].body.to_u64()].proto == proto { return NONE } }
+    // Not one that is being translated: it has no end then. But what has grown may have a second one within the first, as streams have that are piped into each
+    // other: each calls the same functions for the next one. (Not the function itself, whose entry is empty now.)
+    let within: u64 = if proto == c.f.proto { 1 } else { 0 }
+    for i in 0..c.outer.len() { if c.bodies[c.outer[i].body.to_u64()].proto == proto { within += 1 } }
+    if within > 0 && (!c.big || within > 1 || proto == (if c.outer.len() == 0 { c.f.proto } else { c.bodies[c.outer[0].body.to_u64()].proto })) { return vm.jit_refuse(c, proto, "within itself") }
     if fun == NONE {
         let .Some(g) = vm.jit_scan(proto) else { return NONE }
         fun = vm.jit.funs.len().to_u32()
@@ -72,14 +86,63 @@ pub fn Vm.jit_callee(mut vm: Vm, mut c: Jc, f: u32, news: bool) -> u32 {
         vm.jit.fun_of.insert(proto, fun)
     }
     let fi = fun.to_u64()
-    if vm.jit.funs[fi].realm != vm.realm || vm.jit.funs[fi].proto != proto || vm.jit.funs[fi].fits == 1 { return NONE }
+    if vm.jit.funs[fi].realm != vm.realm || vm.jit.funs[fi].proto != proto || vm.jit.funs[fi].fits == 1 { return vm.jit_refuse(c, proto, "unfit") }
     let most = c.slots.len() + vm.jit.funs[fi].fixed + 8
-    if most > c.own + GROWN_SLOTS { return NONE }
-    if !c.big && (c.outer.len() >= INLINE_DEPTH || c.taken > INLINE_ALL || vm.protos[pi].pos.len() > INLINE_OPS || most > c.own + INLINE_SLOTS || vm.jit.funs[fi].fits == 3) {
+    if most > c.own + GROWN_SLOTS { return vm.jit_refuse(c, proto, "too many values") }
+    if !c.big && (c.outer.len() >= INLINE_DEPTH || c.taken > INLINE_ALL || vm.protos[pi].pos.len() > INLINE_OPS || most > c.own + INLINE_SLOTS || vm.jit.funs[fi].fits >= 3) {
         c.grows = c.owner
         return NONE
     }
+    // what is large has to be called often itself: the ways on which it hardly ever is would use up the room for the others
+    let rare = vm.protos[pi].pos.len() > INLINE_OPS && vm.jit_seldom(proto)
+    if c.big && (rare || vm.jit.funs[fi].fits == 4) {
+        let again = vm.jit_grew_twice(c)
+        if !again { c.grows = c.owner }
+        if rare { return vm.jit_refuse(c, proto, "seldom called") }
+        if !again { return vm.jit_refuse(c, proto, "unfit until it grows again") }
+    }
+    if c.big { vm.jit.funs[fi].part = true }
     fun
+}
+
+/// Says no, and notes why for BODE_JIT=log.
+priv fn Vm.jit_refuse(mut vm: Vm, c: Jc, proto: u32, why: str) -> u32 {
+    if vm.jit.log && c.big {
+        let owner = if c.outer.len() == 0 { c.f.proto } else { c.bodies[c.outer[0].body.to_u64()].proto }
+        let key = "refused in #$owner: #$proto from ${c.pc} of #${c.f.proto}, ${c.outer.len()} deep, ${c.taken} taken: $why"
+        let n = vm.jit.tally.lookup(key) ?? 0
+        vm.jit.tally.insert(key, n + 1)
+    }
+    NONE
+}
+
+/// Whether the function whose code this is has grown for the last time.
+priv fn Vm.jit_grew_twice(vm: Vm, c: Jc) -> bool {
+    vm.jit.grow_calls == 0 || vm.jit.regrown.contains(if c.outer.len() == 0 { c.f.proto } else { c.bodies[c.outer[0].body.to_u64()].proto })
+}
+
+/// `JitFun.fits` for a function that was just found to need a frame here. (Each piece is made again after that: the same must not come out twice.)
+pub fn Vm.jit_fits_where(vm: Vm, c: Jc) -> u8 { if c.grows == NONE || (c.big && vm.jit_grew_twice(c)) { 1 } else if c.big { 4 } else { 3 } }
+
+pub fn Vm.jit_found_unfit(mut vm: Vm, fun: u64, fits: u8) {
+    if vm.jit.funs[fun].fits != fits && vm.jit.funs[fun].unfit == 0 { vm.jit.funs[fun].fitted = vm.jit.funs[fun].fits }
+    if fits == 1 { vm.jit.funs[fun].unfit += 1 }
+    vm.jit.funs[fun].fits = fits
+}
+
+/// Functions may have been found unfit for others when hardly anything was known of what they do. That gets another chance or two.
+priv fn Vm.jit_fit_again(mut vm: Vm) {
+    for i in 0..vm.jit.funs.len() {
+        let n = vm.jit.funs[i].unfit
+        if vm.jit.funs[i].fits == 1 && n > 0 && n < 3 { vm.jit.funs[i].fits = vm.jit.funs[i].fitted }
+    }
+}
+
+/// Whether function `proto` neither has machine code of its own nor is about to get some, nor was a part of what has grown: such a one never gets any.
+priv fn Vm.jit_seldom(vm: Vm, proto: u32) -> bool {
+    if vm.jit.fun_of.lookup(proto) is .Some(fun) { if vm.jit.funs[fun.to_u64()].part { return false } }
+    let t = proto.to_u64() * JT_WORDS
+    !vm.jit.always && t < vm.jit.table.len() && vm.jit.table[t + JT_BEGIN] == 0 && vm.jit.table[t + JT_HEAT] < HEAT_LIMIT / 2
 }
 
 pub fn Vm.jit_is_grown(vm: Vm, proto: u32) -> bool { vm.jit.grow_calls == 0 || (vm.jit.grown.len() > 0 && vm.jit.grown.contains(proto)) }
@@ -99,11 +162,83 @@ pub fn Vm.jit_count_growth(mut vm: Vm, mut c: Jc, fun: u32) {
 pub fn Vm.jit_grow(mut vm: Vm, fun: u32) needs { Io } {
     vm.jit.words[WORDS_GROW + fun.to_u64() % GROWERS] = vm.jit.grow_calls
     let proto = vm.jit.funs[fun.to_u64()].proto
-    if (vm.jit.fun_of.lookup(proto) ?? NONE) != fun || !vm.jit.grown.insert(proto) { return }
+    if (vm.jit.fun_of.lookup(proto) ?? NONE) != fun { return }
+    // a second time for what was called too seldom at the first
+    if !vm.jit.grown.insert(proto) && !vm.jit.regrown.insert(proto) { return }
     if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto grows\n") }
-    let t = proto.to_u64() * JT_WORDS
+    vm.jit_start_over(fun)
+}
+
+/// Where the notes are of function `proto` that is `deep` calls within the grown function `owner`.
+fn inner_key(owner: u32, proto: u32, deep: u32) -> u64 { (owner.to_u64() << 34) ^ (proto.to_u64() << 5) ^ deep.to_u64() }
+
+priv fn once_more(n: u16, shift: u32) -> u16 { if ((n.to_u32() >> shift) & 7) < 7 { (n.to_u32() + (1u32 << shift)).to_u16() } else { n } }
+
+/// Notes that exit `e` was taken often, for the function it is in, and for this place of it in what has grown.
+pub fn Vm.jit_note_exit(mut vm: Vm, e: JitExit) {
+    if e.why >= JR_COUNT { return }
+    let (fun, pc, shift) = (e.fun.to_u64(), e.pc.to_u64(), std.num.min(e.why.to_u32(), JR_HOLE.to_u32()) * 3)
+    vm.jit.funs[fun].notes[pc] = once_more(vm.jit.funs[fun].notes[pc], shift)
+    let owner = vm.jit.funs[e.owner.to_u64()].proto
+    if e.deep == 0 || !vm.jit_is_grown(owner) { return }
+    let key = inner_key(owner, vm.jit.funs[fun].proto, e.deep)
+    let notes = vm.jit.inner.remove(key) ?? []
+    if notes.len() != vm.jit.funs[fun].notes.len() { notes = Vec.filled(vm.jit.funs[fun].notes.len(), 0u16) }
+    notes[pc] = once_more(notes[pc], shift)
+    vm.jit.inner.insert(key, move notes)
+}
+
+/// The notes to begin with for function `g` that becomes a part here.
+priv fn Vm.jit_inner_notes(vm: Vm, c: Jc, g: JitFun) -> Vec<u16> {
+    if !c.big { return g.notes.clone() }
+    let owner = if c.outer.len() == 0 { c.f.proto } else { c.bodies[c.outer[0].body.to_u64()].proto }
+    if vm.jit.inner.get_view(inner_key(owner, g.proto, c.outer.len().to_u32() + 1)) is .Some(n) { if n.len() == g.notes.len() { return n.to_owned() } }
+    Vec.filled(g.notes.len(), 0u16)
+}
+
+/// For the beginning of the piece that goes on after side exit `e` of a function that has grown: counts how often it runs. The piece knows little of what
+/// was known where the exit is, and calls all that would have been a part of the code. That is right for what is rare. But what was guessed wrong is taken each time.
+pub fn Vm.jit_count_mend(mut vm: Vm, mut c: Jc, e: JitExit) {
+    let owner = vm.jit.funs[e.owner.to_u64()].proto
+    // (what goes on in the owner itself has the larger limits anyway)
+    if e.fun == e.owner || vm.jit.grow_calls == 0 || !vm.jit_is_grown(owner) || ((vm.jit.mended.lookup(owner) ?? 0) >> 16) >= vm.jit_mends(e.why) { return }
+    let was = c.pc
+    c.pc = e.pc
+    c.op = e.op
+    let label = c.a.label()
+    let id = c.new_exit(JX_MEND, e.why)
+    c.exits[c.exits.len() - 1].owner = e.owner
+    c.stub(label, id)
+    c.a.add64_mi(mem(R15, (WORDS_GROW + e.owner.to_u64() % GROWERS).to_i32() * 8), -1)
+    c.a.jcc(CC_S, label)
+    c.pc = was
+}
+
+/// How often a function may start over for an exit of this kind. A call that was not made a part of it, for want of room or since it needs a frame, most often
+/// stays one, and what is tried instead may be worse than what there is.
+priv fn Vm.jit_mends(vm: Vm, why: u8) -> u32 { if why == JR_SLOW { vm.jit.mends / 2 } else { vm.jit.mends } }
+
+/// The function whose code exit `e` belongs to starts over at once. What the exit is about is not guessed at again.
+pub fn Vm.jit_mend(mut vm: Vm, e: JitExit) needs { Io } {
+    vm.jit.words[WORDS_GROW + e.owner.to_u64() % GROWERS] = vm.jit.grow_calls
+    let proto = vm.jit.funs[e.owner.to_u64()].proto
+    if (vm.jit.fun_of.lookup(proto) ?? NONE) != e.owner { return }
+    let known = vm.jit.mended.lookup(proto) ?? 0
+    let (times, waited) = (known >> 16, (known & 0xFFFF) + 1)
+    if times >= vm.jit_mends(e.why) { return }
+    if waited < (vm.jit.patience_mend << times) { vm.jit.mended.insert(proto, times << 16 | waited); return }
+    vm.jit.mended.insert(proto, (times + 1) << 16)
+    vm.jit_note_exit(e)
+    if vm.jit.log { vm.write_err("jit: ${vm.str_to_utf8(vm.protos[proto.to_u64()].name)}#$proto starts over for ${op_name(e.op)} at ${e.pc} of #${vm.jit.funs[e.fun.to_u64()].proto}\n") }
+    vm.jit_start_over(e.owner)
+}
+
+/// Function `fun` is compiled again the next time it is called.
+priv fn Vm.jit_start_over(mut vm: Vm, fun: u32) {
+    let t = vm.jit.funs[fun.to_u64()].proto.to_u64() * JT_WORDS
     let again = vm.jit.table[t + JT_AGAIN]
     vm.jit_forget(fun)
+    vm.jit_fit_again()
     vm.jit.table[t + JT_AGAIN] = again
     vm.jit.table[t + JT_HEAT] = std.num.max(vm.jit.heat, HEAT_LIMIT)
 }
@@ -125,7 +260,7 @@ pub fn Vm.jit_need_proto(mut vm: Vm, mut c: Jc, r: u8, proto: u32) {
     let _ = vm.jit.known.insert(proto)
     let d = c.take()
     let out = c.side(JR_SHAPE)
-    c.a.imul_i(d, r, l.obj_size.to_i32())
+    c.a.times(d, r, l.obj_size.to_i32())
     c.a.add(d, R13)
     c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_closure.to_u8())
     c.a.jcc(CC_NE, out)
@@ -207,7 +342,9 @@ pub fn Vm.jit_may_enter(mut vm: Vm, mut c: Jc, f: u32, r: u8) -> u32 {
 pub fn Vm.jit_call_closure(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let base = c.slots.len() - argc.to_u64() - 2
     let f = c.object(base)
-    let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ { NONE } else { vm.jit_callee(mut c, f, false) }
+    let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ {
+        vm.jit_refuse(c, 0, if c.guess(base) == TY_UNKNOWN { "nothing is known of it" } else if c.guess(base) != TY_OBJ { "no function" } else { "has met others" })
+    } else { vm.jit_callee(mut c, f, false) }
     if fun == NONE || !c.need(base, TY_OBJ) || !vm.jit_this_fits(mut c, base + 1, fun) { return c.call_out(argc, c.call) }
     let id = c.identity(base)
     if c.slots[base].at != AT_CONST && !(c.fact(CA_FUN, id) is .Some(g) && g.v == fun) {
@@ -271,13 +408,14 @@ pub fn Vm.jit_go_in(mut vm: Vm, mut c: Jc, fun: u32, f: u32, argc: u32, news: bo
     // over there
     let body = c.bodies.len().to_u32()
     c.bodies.push(JitFun {
-        ways: g.ways.clone(), seams: g.seams.clone(), loops: g.loops.clone(), live: g.live.clone(), heads: Vec.filled(g.heads.len(), NONE), versions: [], entries: [], notes: g.notes.clone(), ..g
+        ways: g.ways.clone(), seams: g.seams.clone(), loops: g.loops.clone(), live: g.live.clone(), heads: Vec.filled(g.heads.len(), NONE), versions: [], entries: [], notes: vm.jit_inner_notes(c, g), ..g
     })
     c.at.next = next
     c.outer.push(c.at.duplicate())
     c.turn_to(body)
     c.at = Level { body, fun, start: site.code.to_u64(), env, argc, low, this_at: at, high, base, news, target, build, this_id: if arrow { UNNAMED + c.unnamed } else { NONE }, own_this }
-    c.taken += g.heads.len()
+    // (in what has grown those count that are translated: much of a function may be for errors only)
+    if !c.big { c.taken += g.heads.len() }
     c.moves += 1
     c.pins = 0
     placed * 2
@@ -323,7 +461,7 @@ pub fn Jc.load_env(mut c: Jc, d: u8) {
     if c.at.scoped { c.a.load32(d, scope_word(c.outer.len())); return }
     if c.fact(CA_ADDR, c.identity(b)) is .Some(f) { c.a.load32(d, mem(f.r1, l.closure_env.to_i32())); return }
     c.object_number(b, d)
-    c.a.imul_i(d, d, l.obj_size.to_i32())
+    c.a.times(d, d, l.obj_size.to_i32())
     c.a.load32(d, mem_x(R13, d, 0, l.closure_env.to_i32()))
 }
 
@@ -418,6 +556,10 @@ pub fn Jc.return_here(mut c: Jc) -> u32 {
     let i: u64 = 0
     while i < c.facts.len() {
         let f = c.facts[i]
+        if f.kind == CA_HAS && f.is < UNNAMED && f.is.to_u64() >= base {
+            if !named || f.is != old { c.drop_fact(i); continue }
+            c.facts[i].is = s.from
+        }
         if f.kind == CA_ENV || f.kind == CA_ROOT { if f.slot >> 16 == key { c.drop_fact(i); continue } }
         else if f.kind != CA_EPOCH && f.kind != CA_GLOBAL && f.kind != CA_ROOM && f.slot < UNNAMED && f.slot.to_u64() >= base {
             if !named || f.slot != old { c.drop_fact(i); continue }
@@ -457,7 +599,7 @@ pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
         c.a.load32(RDI, f.plus(8))
         c.a.store64_i(mem(R12, l.f_func.to_i32()), l.obj.to_i32())
         c.a.store64(mem(R12, l.f_func.to_i32() + 8), RDI)
-        c.a.imul_i(RDI, RDI, l.obj_size.to_i32())
+        c.a.times(RDI, RDI, l.obj_size.to_i32())
         c.a.add(RDI, R13)
         c.a.load32(RSI, if s.scoped { scope_word(j + 1) } else { mem(RDI, l.closure_env.to_i32()) })
         c.a.store32(mem(R12, l.f_env.to_i32()), RSI)
