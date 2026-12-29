@@ -733,7 +733,7 @@ class GrowMaker {
     const r = this.r, kind = r.of(['list', 'list', 'list', 'object', 'object', 'text', 'text', 'map']), rounds = r.of([1, 4, 9, 30, 60]), n = this.n++, twice = r.chance(0.35);
     const head = r.of([`for (let i = 0; i < ${rounds}; i++)`, `for (let i = 0; i < ${rounds}; i++)`, `for (let i = ${rounds}; i--;)`, `for (const i of Array(${rounds}).keys())`, `for (let i = 0, m = ${rounds}; i < m; i += ${r.of([1, 1, 2])})`]);
     const body = `${this.beside(kind)} ${this.step(kind)}; ${twice ? `${this.step(kind)}; ` : ''}${this.beside(kind)}`.replace(/\bconst ([[{][^;]*) = v; ([^;]*;)/g, '{ const $1 = v; $2 }');
-    return `  { let v = ${this.start(kind)}; w0 = v; ${r.chance(0.5) ? `${head} { ${body} }` : `const grow${n} = (v, m) => { ${head} { ${body} } return v; }; for (const m of [${r.of(['1, 2, 3', '1, 1, 1, 5', '0, 40, 2'])}]) v = grow${n}(${r.of(['v', 'v', `${this.start(kind)}`])}, m);`} note(v); for (const f of fs.splice(0).slice(-9)) note(f(${r.of(['', '', 'v'])})); }\n`;
+    return `  { let v = ${this.start(kind)}; w0 = v; ${r.chance(0.5) ? `${head} { ${body} }` : `const grow${n} = (v, m) => { ${r.chance(0.6) ? head.replace(`${rounds}`, 'm') : head} { ${body} } return v; }; for (const m of [${r.of(['1, 2, 3', '1, 1, 1, 5', '0, 40, 2'])}]) v = grow${n}(${r.of(['v', 'v', `${this.start(kind)}`])}, m);`} note(v); for (const f of fs.splice(0).slice(-9)) note(f(${r.of(['', '', 'v'])})); }\n`;
   }
   /** A small function that is hot with arguments of one sort before it gets others. */
   hot() {
@@ -971,10 +971,10 @@ const note = (list, why, seed) => { (list[why] ??= []).push(seed); };
 /** The first difference between the ways to run a program, or null. */
 async function check(text, file, seed, reducing = false) {
   writeFileSync(file, text);
-  const modes = ['off', 'always,check', 'check'];
-  const once = (i, time) => i < 3 ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
+  const modes = ['off', `always,${EVERY}`, 'always', 'check:0'], n = modes.length;
+  const once = (i, time) => i < n ? run(bode, ['--expose-gc', file], modes[i], time) : run(node, ['--expose-gc', file], '', time);
   // (first, since some programs are too much for anyone)
-  const theirs = node ? [await once(3, Math.min(limit, 10000))] : [];
+  const theirs = node ? [await once(n, Math.min(limit, 10000))] : [];
   if (theirs[0]?.why) { if (!reducing) note(theirs[0].why === 'time' || theirs[0].why === 'memory' ? left : lost, `${theirs[0].why}, in Node`, seed); return null; }
   // (a program may set read-only elements on Array.prototype, on which Node's own library fails; bode's ways to run it are then compared with each other)
   if (theirs[0]?.end && theirs[0].err.startsWith('node:')) { if (!reducing) broken++; theirs.pop(); }
@@ -982,11 +982,13 @@ async function check(text, file, seed, reducing = false) {
     if (!reducing) { console.log(`Node cannot run ${seed}: ${theirs[0].err.split('\n').find((l) => /Error/.test(l))}`); note(lost, 'Node cannot run it', seed); }
     return null;
   }
-  const results = [...await Promise.all(modes.map((m, i) => once(i))), ...theirs];
+  const results = [];
+  for (let i = 0; i < n; i += 2) results.push(...await Promise.all([once(i), once(i + 1)]));
+  results.push(...theirs);
   const names = [...modes, 'node'];
   if (reducing && results.some((r) => r.why)) return null;
   // the machine may just have been busy or full: once more, one at a time
-  for (let i = 0; i < 3; i++) if (results[i].why && results[i].why !== 'memory') {
+  for (let i = 0; i < n; i++) if (results[i].why && results[i].why !== 'memory') {
     console.log(`${seed}, ${names[i]}: ${results[i].why === 'time' ? `more than ${limit / 1000} s, once more with five times that` : `${results[i].why}, once more`}`);
     results[i] = await once(i, limit * 5);
   }
@@ -998,10 +1000,10 @@ async function check(text, file, seed, reducing = false) {
     return null;
   }
   // (a program may set `length` on Uint8Array.prototype. Node then writes that many bytes of a line when its output is a file, and all of it to a pipe)
-  const own = results[3];
+  const own = results[n];
   if (own && (own.out !== results[0].out || own.end !== results[0].end)) {
     const through = await run(node, ['--expose-gc', file], '', limit * 5, true);
-    if (through.out === results[0].out && through.end === results[0].end) { if (!reducing) cut++; results[3] = through; }
+    if (through.out === results[0].out && through.end === results[0].end) { if (!reducing) cut++; results[n] = through; }
   }
   for (let i = 1; i < results.length; i++) {
     const [a, b] = [results[0], results[i]];
@@ -1011,7 +1013,7 @@ async function check(text, file, seed, reducing = false) {
     let from = 0;
     while (la[at]?.[from] !== undefined && la[at][from] === lb[at]?.[from]) from++;
     from = Math.max(0, from - 30);
-    return { kind: names[i], text: `off against ${names[i]}, line ${at + 1}:\n    ${la[at]?.slice(from, from + 130)} (${a.end})\n    ${lb[at]?.slice(from, from + 130)} (${b.end}) ${b.err.slice(0, 200)}` };
+    return { kind: names[i], text: `off against ${names[i]}, line ${at + 1}:\n    ${la[at]?.slice(from, from + 130)} (${a.end})\n    ${lb[at]?.slice(from, from + 130)} (${b.end}) ${(/^jit: check: [^]*?\n.*$/m.exec(b.err)?.[0] ?? b.err).slice(0, 700)}` };
   }
   return null;
 }
@@ -1028,7 +1030,7 @@ async function test(seed, dir) {
     less.delete(k);
     if (less.size === 0) break;
     const still = await check(program(seed, less), file, seed, true);
-    if (still && still.kind === bad.kind) { set = less; bad = still; }
+    if (still && still.kind === bad.kind && !still.text.includes('jit: check:') === !bad.text.includes('jit: check:')) { set = less; bad = still; }
   }
   mkdirSync(keep, { recursive: true });
   const kept = join(keep, `${seed}.js`);
