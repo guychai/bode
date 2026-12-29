@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --hashes] [--every] [--keyless] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --hashes | --entries] [--every] [--keyless] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -13,7 +13,7 @@
 //
 // --keyless: machine code is made as on machines whose memory has no protection keys (`grep pku /proc/cpuinfo`), where it is changed in another way.
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --entries about variables that change their type after the loop they are in got hot. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. Programs that Node cannot finish either, as they never end or need
@@ -27,7 +27,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--hashes', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--hashes', '--entries', '--every', '--keyless'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -36,7 +36,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'),
-  HASHES = args.includes('--hashes'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
+  HASHES = args.includes('--hashes'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', KEYLESS = args.includes('--keyless') ? ',keyless' : '';
 
 // ---------------------------------------------------------------- the generator
 
@@ -179,6 +179,7 @@ class Maker {
     if (r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
     if (r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
     if (r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
+    if (r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
     const pick = TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
@@ -571,6 +572,17 @@ class Maker {
       () => `if (j % ${r.of(['5', '9', '40'])} === 4) LONGER.resize(${r.of(['8', '20', '64', '(j * 7) & 63'])})`, () => `if (at + 4 <= v.byteLength) n = v.getInt32(at) + n | 0`, () => `for (let q = 0; q < 16; q += ${r.of(['1', '2', '4'])}) n = (n + ${r.of(['v', 'w'])}.get${r.of(kinds.slice(0, 6))}(q${le()})) | 0`])();
     const all = Array.from({ length: 2 + r.int(4) }, step);
     return `${pad}{ let v = DATAS[${r.int(4)}], w = DATAS[${r.int(8)}], n = 1, at = 0, le = ${r.of(['true', 'false'])}; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { ${all.join('; ')}; } catch (e) { log(e.name + ': ' + e.message); } } log(n); log(new Uint8Array(DATAS[0].buffer).join()); LONGER.resize(32); }\n`;
+  }
+  /** A function that gets hot in its loop, whose variables are integers then, and at some round or at the next call something else. */
+  entering(d, pad) {
+    const r = this.r, n = r.of([2, 4, 7, 12]), v = () => `e${r.int(n)}`, some = () => r.of([v, v, v, () => 'put', () => 'by', () => 'i', () => '1', () => 'i & 7'])();
+    const mixed = () => r.of([() => `(${v()} + ${some()}) | 0`, () => `${v()} + by`, () => `${v()} - ${some()}`, () => `${v()} ^ ${some()}`, () => `${v()} * ${r.of(['by', '0.5', '1', '-1'])}`, () => `${v()} >>> ${r.int(3)}`, some, () => `${v()} / 2`, () => `(${v()} + ${some()}) % 1000`])();
+    const step = (deep = 0) => r.of([() => `${v()} = ${mixed()}`, () => `${v()} = ${mixed()}`, () => `{ const t = ${v()}; ${v()} = ${v()}; ${v()} = t; }`, () => `if (i === at) ${v()} = put`, () => `if (${v()} > 1e9 || ${v()} < -1e9) ${v()} = ${r.int(9)}`,
+      () => deep < 1 ? `for (let z = 0; z < ${r.of([3, 12])}; z++) { ${step(1)}; ${step(1)}; if (z * i > 90000) break; }` : `${v()} = ${v()}`])();
+    const names = Array.from({ length: n }, (_, i) => `e${i}`).join(), what = () => r.of(['1', '7', '0.5', '-0', 'NaN', '2147483647', '4294967296', '-2147483648', '1e300']);
+    const body = `let ${names.split(',').map((e) => `${e} = ${r.of(['0', '1', '3', 'by', 'put', '-1', '0.25', '2147483600'])}`).join()}; for (let i = 0; i < n; i++) { ${Array.from({ length: 2 + r.int(7) }, () => step()).join('; ')};`;
+    const gen = r.chance(0.2), calls = Array.from({ length: 1 + r.int(3) }, () => `[${r.of([300, 900, 2500])}, ${r.of([0, 5, 200, 1400, 3900, 9999])}, ${what()}, ${what()}]`).join();
+    return `${pad}{ const run = function${gen ? '*' : ''} (n, at, by, put) { ${body} ${gen ? `if (i % 500 === 3) { const got = yield i; if (got !== undefined) ${v()} = got; }` : ''} } return [${names}]; }; for (const a of [${calls}]) for (let j = 0; j < ${r.of([1, 2, 3])}; j++) log(...${gen ? '((g) => { let s = g.next(); while (!s.done) s = g.next(j & 1 ? a[2] : undefined); return s.value; })(run(...a))' : 'run(...a)'}.map((x) => (Object.is(x, -0) ? "-0" : x))); }\n`;
   }
   /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
   hashing(d, pad) {
