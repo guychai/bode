@@ -1,0 +1,595 @@
+/// The JIT: typed arrays made anew.
+///
+/// `new Uint8Array(n)` and its kin, `subarray`, and what lib/buffer.js makes its Buffers with (sys.newBytes, viewBytes and sliceBytes) are done without leaving
+/// machine code as long as they are of the ordinary kind: few bytes, whole numbers, a prototype that is known, and a buffer that has what is asked for. Anything
+/// else is for the functions of b_typed.blood and node_fast.blood.
+namespace bode
+
+/// For the array that is being made: the number of its buffer, and its offset and length.
+const WORDS_VIEW: i32 = 460
+const WORDS_VIEW_OF: i32 = 466
+/// More bytes than this are not taken from the lists of blocks.
+const BYTES_MOST: u64 = 1024
+
+/// Makes an ArrayBuffer of rax zero bytes: eax is its number and rdx its address, and its prototype and its shape are still to be set. eax is -1 if that cannot be done.
+/// Changes only rax, rcx and rdx.
+pub fn Vm.jit_shared_bytes(mut vm: Vm, mut a: Asm) {
+    vm.jit.bytes = 0
+    let l = vm.jit.layout
+    if l.packed == 0 || vm.jit.alloc == 0 { return }
+    vm.jit.bytes = a.here()
+    let saved = [RBX, RBP, RSI, RDI]
+    let fail = a.label()
+    let sized = a.label()
+    let fresh = a.label()
+    let have = a.label()
+    let out = a.label()
+    for r in saved { a.push(r) }
+    let bytes: u64 = 64
+    while bytes <= BYTES_MOST {
+        let next = a.label()
+        a.cmp_i(RAX, bytes.to_i32())
+        a.jcc(CC_A, next)
+        a.imm(RSI, (block_class(bytes) * BLOCK_WORDS * 8).to_i64())
+        a.imm(RDX, (bytes + GUARD_BYTES).to_i64())
+        a.jmp(sized)
+        a.bind(next)
+        bytes = room_for(bytes + 1)
+    }
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(sized)
+    // a place in the table of bytes there has to be
+    let place = a.label()
+    a.cmp64_mi(mem(R15, l.v_free_bufs + 8), 0)
+    a.jcc(CC_NE, place)
+    a.load64(RCX, mem(R15, l.v_bufs + 8))
+    a.cmp_m(RCX, mem(R15, l.v_bufs + 16))
+    a.jcc(CC_AE, fail)
+    a.bind(place)
+    a.push(RAX)
+    a.push(RDX)
+    a.call_to(vm.jit.alloc)
+    a.pop(RDX)
+    a.pop(RDI)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    // rdi: how many bytes; rbp: the memory
+    let zero = a.label()
+    let next = a.label()
+    a.fzero(0)
+    a.mov(RCX, RDI)
+    a.bind(next)
+    a.sub_i(RCX, 16)
+    a.jcc(CC_LE, zero)
+    a.store128(mem_x(RBP, RCX, 0, 0), 0)
+    a.jmp(next)
+    a.bind(zero)
+    a.store128(mem(RBP, 0), 0)
+    // its place in the table
+    a.load64(RCX, mem(R15, l.v_free_bufs + 8))
+    a.test(RCX, RCX)
+    a.jcc(CC_E, fresh)
+    a.sub_i(RCX, 1)
+    a.store64(mem(R15, l.v_free_bufs + 8), RCX)
+    a.load64(RSI, mem(R15, l.v_free_bufs))
+    a.load32(RSI, mem_x(RSI, RCX, 2, 0))
+    a.jmp(have)
+    a.bind(fresh)
+    a.load64(RSI, mem(R15, l.v_bufs + 8))
+    a.add64_mi(mem(R15, l.v_bufs + 8), 1)
+    a.bind(have)
+    a.imul_i(RCX, RSI, std.mem.size_of<Vec<u8>>().to_i32())
+    a.add_m(RCX, mem(R15, l.v_bufs))
+    a.store64(mem(RCX, 0), RBP)
+    a.store64(mem(RCX, 8), RDI)
+    a.sub_i(RDX, GUARD_BYTES.to_i32())
+    a.store64(mem(RCX, 16), RDX)
+    a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_buffer.to_i32())
+    a.store32(mem(RBX, l.buffer_slot.to_i32()), RSI)
+    a.store8_i(mem(RBX, l.buffer_detached.to_i32()), 0)
+    a.store8_i(mem(RBX, l.buffer_resizable.to_i32()), 0)
+    a.store64(mem(RBX, l.buffer_max.to_i32()), RDI)
+    // as `buf_new` counts it
+    a.shr_i(RDI, 6)
+    a.add_to(mem(R15, l.v_allocs), RDI)
+    a.mov(RDX, RBX)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+priv fn view_word(i: i32) -> Mem { mem(R15, (WORDS_VIEW + i) * 8) }
+
+/// The word with shape, class and flags of an ordinary object.
+@overflow(wrap)
+priv fn plain_stamp(l: JitLayout, shape: u32) -> i64 {
+    (shape.to_u64() | (1u64 << ((l.o_extensible - l.o_shape) * 8)) | (CLASS_OBJECT.to_u64() << ((l.o_class - l.o_shape) * 8))).cast_signed()
+}
+
+/// The shape of typed arrays with prototype `p`, or NONE.
+priv fn Vm.view_shape(mut vm: Vm, p: u32) -> u32 {
+    if p == NONE { return NONE }
+    let s = vm.root_shape(.Obj(p), 2)
+    if s <= DICT_SHAPE { NONE } else { s }
+}
+
+/// Makes the typed array that WORDS_VIEW describes, and pushes it in place of the top `pops` values.
+priv fn Jc.push_view(mut c: Jc, p: u32, shape: u32, kind: u8, pops: u64) -> u32 {
+    let l = c.l
+    c.allocate(0)
+    c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_typed.to_i32())
+    c.a.load64(RAX, view_word(0))
+    c.a.store32(mem(RBX, l.typed_buffer.to_i32()), RAX)
+    c.a.load64(RAX, view_word(1))
+    c.a.store64(mem(RBX, l.typed_offset.to_i32()), RAX)
+    c.a.load64(RAX, view_word(2))
+    c.a.store64(mem(RBX, l.typed_len.to_i32()), RAX)
+    c.a.store8_i(mem(RBX, l.typed_kind.to_i32()), kind)
+    c.a.store8_i(mem(RBX, l.typed_tracks.to_i32()), 0)
+    c.set_proto(p, 0)
+    c.stamp(shape, CLASS_OBJECT)
+    c.pops(pops)
+    c.push_reg(TY_OBJ, RSI)
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_SHAPE, slot: id, v: shape, r1: NO_REG, r2: NO_REG })
+    c.pc + 1
+}
+
+/// A typed array of its own with as many zeros as integer slot `n` says, for the top `pops` values.
+priv fn Vm.jit_zeros(mut vm: Vm, mut c: Jc, n: u64, p: u32, kind: u8, pops: u64) -> u32 {
+    let bp = vm.intr[I_ARRAY_BUFFER_PROTO]
+    let shape = vm.view_shape(p)
+    let own = vm.root_shape(.Obj(bp), 0)
+    if shape == NONE || own <= DICT_SHAPE { return c.step() }
+    let size = ta_elem_size(kind)
+    let l = c.l
+    let r = c.reg(n)
+    let slow = c.other_way()
+    c.a.cmp_i(r, (BYTES_MOST / size).to_i32())
+    c.a.jcc(CC_A, slow)
+    c.a.store64(view_word(2), r)
+    c.a.store64_i(view_word(1), 0)
+    c.a.mov(RAX, r)
+    if size > 1 { c.a.shl_i(RAX, match size { 2 => 1, 4 => 2, _ => 3 }) }
+    c.a.call_to(c.bytes)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.store64(view_word(0), RAX)
+    c.a.imm(RAX, bp.to_i64())
+    c.a.store64(mem(RDX, l.o_proto.to_i32()), RAX)
+    c.a.imm(RAX, plain_stamp(l, own))
+    c.a.store64(mem(RDX, l.o_shape.to_i32()), RAX)
+    // (if there is no room for this one, nobody knows of the other)
+    c.push_view(p, shape, kind, pops)
+}
+
+/// `new Uint8Array(n)` and its kin, where `f` is the constructor.
+pub fn Vm.jit_new_typed(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, kind: u8) -> u32 {
+    let n = base + 2
+    if c.bytes == 0 || argc != 1 || c.extra > 0 || f != vm.intr[I_TA_CTORS + kind.to_u64()] || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return c.step() }
+    if c.guess(n) == TY_UNKNOWN { return c.unknown() }
+    if !is_num(c.guess(n)) || !c.need(base, TY_OBJ) || !c.need_int(n) { return c.step() }
+    vm.jit_need_same(mut c, base, f)
+    vm.jit_zeros(mut c, n, vm.intr[I_TA_PROTOS + kind.to_u64()], kind, 3)
+}
+
+/// sys.newBytes(proto, size). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_new_bytes(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, n) = (base + 2, base + 3)
+    let p = c.object(x)
+    if c.bytes == 0 || p == NONE || !is_num(c.guess(n)) || c.noted(JR_RANGE) >= 2 { return NONE }
+    if vm.view_shape(p) == NONE || vm.root_shape(.Obj(vm.intr[I_ARRAY_BUFFER_PROTO]), 0) <= DICT_SHAPE { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need_int(n) { return NONE }
+    vm.jit_need_same(mut c, x, p)
+    vm.jit_zeros(mut c, n, p, TA_UINT8, 4)
+}
+
+/// sys.viewBytes(proto, buffer, at, size). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_view_bytes(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, b, at, n) = (base + 2, base + 3, base + 4, base + 5)
+    let p = c.object(x)
+    if c.bytes == 0 || p == NONE || c.guess(b) != TY_OBJ || !is_num(c.guess(at)) || !is_num(c.guess(n)) || c.noted(JR_RANGE) >= 2 { return NONE }
+    let shape = vm.view_shape(p)
+    if shape == NONE { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(b, TY_OBJ) || !c.need_int(at) || !c.need_int(n) { return NONE }
+    vm.jit_need_same(mut c, x, p)
+    let l = c.l
+    let d = c.object_at(b)
+    let o = c.reg(b)
+    let i = c.reg(at)
+    let m = c.reg(n)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.mov(RAX, i)
+    c.a.or64(RAX, m)
+    c.a.jcc(CC_S, slow)
+    c.a.lea(RAX, mem_x(i, m, 0, 0))
+    c.a.cmp_m(RAX, mem(d, l.buffer_max.to_i32()))
+    c.a.jcc(CC_A, slow)
+    c.a.load32(RCX, mem(d, l.buffer_slot.to_i32()))
+    c.a.imul_i(RCX, RCX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RCX, mem(R15, l.v_bufs))
+    c.a.cmp_m(RAX, mem(RCX, 8))
+    c.a.jcc(CC_A, slow)
+    c.a.mov32(RAX, o)
+    c.a.store64(view_word(0), RAX)
+    c.a.store64(view_word(1), i)
+    c.a.store64(view_word(2), m)
+    c.push_view(p, shape, TA_UINT8, 6)
+}
+
+/// For the typed array at address `d`, whose elements have 1 << `shift` bytes: goes to `slow` unless its buffer has all of its bytes. rcx is then the place of the
+/// vector with the bytes of the buffer, rax how many elements there are, and the first word of WORDS_VIEW the number of the buffer. Changes rdx.
+priv fn Jc.view_bytes(mut c: Jc, d: u8, shift: u8, slow: u32) {
+    let l = c.l
+    c.a.load32(RCX, mem(d, l.typed_buffer.to_i32()))
+    c.a.store64(view_word(0), RCX)
+    c.a.times(RCX, RCX, l.obj_size.to_i32())
+    c.a.add(RCX, R13)
+    c.a.cmp8_mi(mem(RCX, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(RCX, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.a.load32(RCX, mem(RCX, l.buffer_slot.to_i32()))
+    c.a.imul_i(RCX, RCX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RCX, mem(R15, l.v_bufs))
+    c.a.load64(RAX, mem(d, l.typed_len.to_i32()))
+    c.a.load64(RDX, mem(d, l.typed_offset.to_i32()))
+    c.a.lea(RDX, mem_x(RDX, RAX, shift, 0))
+    c.a.cmp_m(RDX, mem(RCX, 8))
+    c.a.jcc(CC_A, slow)
+}
+
+/// Whether slot `i` can be the end of a part: an integer or undefined.
+priv fn Jc.is_end(c: Jc, i: u64) -> bool { let t = c.guess(i); is_num(t) || t == TY_UNDEF }
+
+/// `subarray` of typed arrays whose class has not been touched, and sys.sliceBytes(proto, view, start, end). NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_part_view(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let sys = id == N_NODE + 224
+    let v = if sys { base + 3 } else { base + 1 }
+    let o = c.object(v)
+    if c.bytes == 0 || o == NONE || c.guess(v) != TY_OBJ || c.noted(JR_RANGE) >= 2 { return NONE }
+    let t = vm.ta_view(o)
+    if t.oob || t.tracks || (sys && (t.kind != TA_UINT8 || argc != 4)) || argc > 4 { return NONE }
+    let all = base + 2 + argc
+    for i in v + 1..all { if (sys || i < base + 4) && !c.is_end(i) { return NONE } }
+    let p = if sys { c.object(base + 2) } else { vm.intr[I_TA_PROTOS + t.kind.to_u64()] }
+    if p == NONE || !(vm.proto_at(o.to_u64()) is .Obj(q) && q == p) { return NONE }
+    let shape = vm.view_shape(p)
+    if shape == NONE || vm.shape_of(o) != shape { return NONE }
+    if !sys && !vm.jit_keeps_species(t.kind, p) { return NONE }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) { return NONE }
+    let has = [false, false]
+    for k in 0..2u64 {
+        let i = v + 1 + k
+        if i >= all { continue }
+        if c.guess(i) == TY_UNDEF { if !c.need(i, TY_UNDEF) { return NONE } } else { if !c.need_int(i) { return NONE }; has[k] = true }
+    }
+    if sys { if !c.need(base + 2, TY_OBJ) { return NONE }; vm.jit_need_same(mut c, base + 2, p) } else { c.need_epoch() }
+    let l = c.l
+    let d = c.object_at(v)
+    let x = if has[0] { c.reg(v + 1) } else { NO_REG }
+    let y = if has[1] { c.reg(v + 2) } else { NO_REG }
+    let r = c.take()
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_typed.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp32_mi(mem(d, l.o_shape.to_i32()), shape.cast_signed())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), t.kind)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    let shift: u8 = match ta_elem_size(t.kind) { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+    c.view_bytes(d, shift, slow)
+    // rdx: the first element, rcx: how many
+    if has[0] { relative(mut c.a, RDX, x, r) } else { c.a.imm(RDX, 0) }
+    if has[1] { relative(mut c.a, RCX, y, r) } else { c.a.mov(RCX, RAX) }
+    c.a.imm(r, 0)
+    c.a.sub(RCX, RDX)
+    c.a.cmov(CC_B, RCX, r)
+    c.a.store64(view_word(2), RCX)
+    if shift > 0 { c.a.shl_i(RDX, shift) }
+    c.a.add_m(RDX, mem(d, l.typed_offset.to_i32()))
+    c.a.store64(view_word(1), RDX)
+    c.push_view(p, shape, t.kind, argc + 2)
+}
+
+/// Whether what `subarray` makes of a typed array with prototype `p` is one of the same class, as long as `vm.epoch` stays.
+priv fn Vm.jit_keeps_species(mut vm: Vm, kind: u8, p: u32) -> bool {
+    let f = vm.intr[I_TA_CTORS + kind.to_u64()]
+    let above = vm.intr[I_TYPED]
+    if f == NONE || above == NONE { return false }
+    vm.watch(p)
+    vm.watch(f)
+    vm.watch(above)
+    let at = vm.find_prop(p, .Atom(A_CONSTRUCTOR))
+    if at == NONE || !(vm.prop_value(p.to_u64(), at.to_u64()) is .Obj(g) && g == f) { return false }
+    let sp = vm.find_prop(above, .Sym(SYM_SPECIES))
+    if sp == NONE || vm.find_prop(f, .Sym(SYM_SPECIES)) != NONE || !(vm.proto_at(f.to_u64()) is .Obj(g) && g == above) { return false }
+    if vm.builtin_id(vm.prop_getter(above.to_u64(), sp.to_u64())) != N_TYPED + 15 { return false }
+    vm.jit_pin(p, at) && vm.jit_pin(above, sp)
+}
+
+// ---------------------------------------------------------------- texts
+
+/// Shared code:
+/// - decode: a string of the rdx bytes at rax, at least one, if they are ASCII: its number in rax, or -1. Changes rcx, rdx, xmm0 and xmm1.
+/// - encode: puts the units of string eax at rdx, as bytes, if they are ASCII: how many in rax, or -1. Changes rcx, rdx, xmm0 and xmm1.
+pub fn Vm.jit_shared_ascii(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    vm.jit.decode = 0
+    vm.jit.encode = 0
+    if l.packed == 0 || vm.jit.slice == 0 { return }
+    a.align()
+    vm.jit.decode = a.here()
+    let fail = a.label()
+    let one = a.label()
+    let out = a.label()
+    a.push(RSI)
+    a.push(RDI)
+    a.push(R8)
+    a.push(R9)
+    a.mov(RSI, RAX)
+    a.mov(R8, RDX)
+    a.cmp_i(RDX, 1)
+    a.jcc(CC_E, one)
+    a.cmp_i(RDX, TEXT_MOST.to_i32())
+    a.jcc(CC_A, fail)
+    // whether they are, from the end
+    let few = a.label()
+    let good = a.label()
+    let eight = a.label()
+    let some = a.label()
+    a.imm(R9, 0x8080808080808080u64.cast_signed())
+    a.mov(RCX, RDX)
+    a.cmp_i(RDX, 8)
+    a.jcc(CC_B, few)
+    a.bind(eight)
+    a.load64(RAX, mem_x(RSI, RCX, 0, -8))
+    a.and64(RAX, R9)
+    a.jcc(CC_NE, fail)
+    a.sub_i(RCX, 8)
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_AE, eight)
+    a.load64(RAX, mem(RSI, 0))
+    a.and64(RAX, R9)
+    a.jcc(CC_NE, fail)
+    a.jmp(good)
+    a.bind(few)
+    a.load8(RAX, mem_x(RSI, RCX, 0, -1))
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, fail)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_NE, few)
+    a.bind(good)
+    a.call_to(vm.jit.new_text)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, fail)
+    a.mov(RCX, R8)
+    a.mov(R9, RAX)
+    let last = a.label()
+    let more = a.label()
+    let done = a.label()
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_B, some)
+    a.fzero(1)
+    a.bind(more)
+    a.fload(0, mem_x(RSI, RCX, 0, -8))
+    a.vec(UNPACK_BYTES, 0, 1)
+    a.store128(mem_x(RDI, RCX, 1, -16), 0)
+    a.sub_i(RCX, 8)
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_AE, more)
+    a.bind(last)
+    a.fload(0, mem(RSI, 0))
+    a.vec(UNPACK_BYTES, 0, 1)
+    a.store128(mem(RDI, 0), 0)
+    a.jmp(done)
+    a.bind(some)
+    a.load8(RAX, mem_x(RSI, RCX, 0, -1))
+    a.store16(mem_x(RDI, RCX, 1, -2), RAX)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_NE, some)
+    a.bind(done)
+    a.mov(RAX, R9)
+    a.bind(out)
+    a.pop(R9)
+    a.pop(R8)
+    a.pop(RDI)
+    a.pop(RSI)
+    a.ret()
+    a.bind(one)
+    a.load8(RAX, mem(RSI, 0))
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, fail)
+    a.load32(RAX, mem_x(R15, RAX, 2, (WORDS_CHARS * 8).to_i32()))
+    a.jmp(out)
+    a.bind(fail)
+    a.imm(RAX, -1)
+    a.jmp(out)
+
+    a.align()
+    vm.jit.encode = a.here()
+    let no = a.label()
+    let end = a.label()
+    let short = a.label()
+    let units = a.label()
+    let ready = a.label()
+    a.push(RSI)
+    a.push(R9)
+    a.times(RAX, RAX, l.str_size.to_i32())
+    a.add_m(RAX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RAX, l.s_len.to_i32()))
+    text_units(mut a, l, vm.jit.flat, RSI, RAX)
+    a.push(RCX)
+    a.imm(R9, 0xFF80FF80FF80FF80u64.cast_signed())
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_B, short)
+    // four at a time, from the end
+    a.bind(units)
+    a.load64(RAX, mem_x(RSI, RCX, 1, -8))
+    a.test(RAX, R9)
+    a.jcc(CC_NE, no)
+    a.from_bits(0, RAX)
+    a.vec(PACK_BYTES, 0, 0)
+    a.rm(0x66, false, 0x0F7E, 0, mem_x(RDX, RCX, 0, -4))
+    a.sub_i(RCX, 4)
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_AE, units)
+    a.load64(RAX, mem(RSI, 0))
+    a.test(RAX, R9)
+    a.jcc(CC_NE, no)
+    a.from_bits(0, RAX)
+    a.vec(PACK_BYTES, 0, 0)
+    a.rm(0x66, false, 0x0F7E, 0, mem(RDX, 0))
+    a.jmp(ready)
+    a.bind(short)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_S, ready)
+    a.load16(RAX, mem_x(RSI, RCX, 1, 0))
+    a.cmp32_i(RAX, 128)
+    a.jcc(CC_AE, no)
+    a.store8(mem_x(RDX, RCX, 0, 0), RAX)
+    a.jmp(short)
+    a.bind(ready)
+    a.pop(RAX)
+    a.bind(end)
+    a.pop(R9)
+    a.pop(RSI)
+    a.ret()
+    a.bind(no)
+    a.pop(RCX)
+    a.imm(RAX, -1)
+    a.jmp(end)
+}
+
+/// punpcklbw and packuswb.
+const UNPACK_BYTES: u32 = 0x0F60
+const PACK_BYTES: u32 = 0x0F67
+
+/// Goes to `slow` unless the encoding in register `e` is one in which ASCII is what it is.
+priv fn Jc.need_ascii_kind(mut c: Jc, e: u8, slow: u32) {
+    // utf8, latin1 and ascii
+    let good = c.a.label()
+    for k in [ENC_UTF8, ENC_LATIN1] { c.a.cmp_i(e, k.to_i32()); c.a.jcc(CC_E, good) }
+    c.a.cmp_i(e, ENC_ASCII.to_i32())
+    c.a.jcc(CC_NE, slow)
+    c.a.bind(good)
+}
+
+/// sys.decode(bytes, encoding, from, to) of a Uint8Array. NONE, with nothing done but checks, if it is to be called.
+pub fn Jc.decode_bytes(mut c: Jc, base: u64, id: u32) -> u32 {
+    let v = base + 2
+    if c.decode == 0 || c.guess(v) != TY_OBJ || c.noted(JR_RANGE) >= 2 { return NONE }
+    for i in v + 1..v + 4 { if !is_num(c.guess(i)) { return NONE } }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) { return NONE }
+    for i in v + 1..v + 4 { if !c.need_int(i) { return NONE } }
+    let l = c.l
+    let d = c.object_at(v)
+    let e = c.reg(v + 1)
+    let x = c.reg(v + 2)
+    let y = c.reg(v + 3)
+    let r = c.take()
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_typed.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_kind.to_i32()), TA_UINT8)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.typed_tracks.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.need_ascii_kind(e, slow)
+    c.view_bytes(d, 0, slow)
+    // (negative ones are large)
+    c.a.cmp(y, RAX)
+    c.a.jcc(CC_A, slow)
+    c.a.cmp(x, y)
+    c.a.jcc(CC_AE, slow)
+    c.a.load64(RAX, mem(RCX, 0))
+    c.a.add_m(RAX, mem(d, l.typed_offset.to_i32()))
+    c.a.add(RAX, x)
+    c.a.mov(RDX, y)
+    c.a.sub(RDX, x)
+    c.a.call_to(c.decode)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov32(r, RAX)
+    c.pops(6)
+    c.push_reg(TY_STR, r)
+    c.pc + 1
+}
+
+/// sys.encodeAt(proto, string, encoding, buffer, at, limit, count), see node_fast.blood. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_encode_at(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (x, s, e, b, at, limit, count) = (base + 2, base + 3, base + 4, base + 5, base + 6, base + 7, base + 8)
+    let p = c.object(x)
+    if c.encode == 0 || p == NONE || c.guess(s) != TY_STR || c.guess(b) != TY_OBJ || c.guess(count) != TY_OBJ || c.noted(JR_RANGE) >= 2 { return NONE }
+    for i in [e, at, limit] { if !is_num(c.guess(i)) { return NONE } }
+    let shape = vm.view_shape(p)
+    if shape == NONE { return NONE }
+    if !c.need_native(base, id) || !c.need(x, TY_OBJ) || !c.need(s, TY_STR) || !c.need(b, TY_OBJ) || !c.need(count, TY_OBJ) { return NONE }
+    for i in [e, at, limit] { if !c.need_int(i) { return NONE } }
+    vm.jit_need_same(mut c, x, p)
+    let l = c.l
+    // many values, few registers: the number of the buffer waits elsewhere
+    let o = c.reg(b)
+    c.a.mov32(RAX, o)
+    c.a.store64(mem(R15, WORDS_VIEW_OF * 8), RAX)
+    let d = c.object_at(b)
+    let q = c.object_at(count)
+    c.pins = reg_bit(d) | reg_bit(q)
+    let t = c.reg(s)
+    let k = c.reg(e)
+    let i = c.reg(at)
+    let m = c.reg(limit)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(q, l.o_kind.to_i32()), l.k_typed.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(q, l.typed_kind.to_i32()), TA_UINT32)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp64_mi(mem(q, l.typed_len.to_i32()), 1)
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    c.a.cmp8_mi(mem(d, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    c.need_ascii_kind(k, slow)
+    // how many, from 1 on
+    c.a.times(RAX, t, l.str_size.to_i32())
+    c.a.add_m(RAX, mem(R15, l.v_strs))
+    c.a.load32(RCX, mem(RAX, l.s_len.to_i32()))
+    c.a.test32(RCX, RCX)
+    c.a.jcc(CC_E, slow)
+    c.a.cmp(RCX, m)
+    c.a.jcc(CC_GE, slow)
+    c.a.test(i, i)
+    c.a.jcc(CC_S, slow)
+    c.a.store64(view_word(2), RCX)
+    c.a.add(RCX, i)
+    c.a.load32(RDX, mem(d, l.buffer_slot.to_i32()))
+    c.a.imul_i(RDX, RDX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RDX, mem(R15, l.v_bufs))
+    c.a.cmp_m(RCX, mem(RDX, 8))
+    c.a.jcc(CC_A, slow)
+    c.a.load64(RDX, mem(RDX, 0))
+    c.a.add(RDX, i)
+    c.a.mov32(RAX, t)
+    c.a.call_to(c.encode)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.view_bytes(q, 2, slow)
+    c.a.load64(RCX, mem(RCX, 0))
+    c.a.add_m(RCX, mem(q, l.typed_offset.to_i32()))
+    c.a.load64(RAX, view_word(2))
+    c.a.store32(mem(RCX, 0), RAX)
+    c.a.load64(RAX, mem(R15, WORDS_VIEW_OF * 8))
+    c.a.store64(view_word(0), RAX)
+    c.a.store64(view_word(1), i)
+    c.push_view(p, shape, TA_UINT8, 9)
+}

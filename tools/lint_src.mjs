@@ -13,7 +13,7 @@ const RULES = [
 ];
 
 // `vm.jit.words` is shared by all of the JIT, and each file names its places in it. These take more than one.
-const WORDS = { THIS: 2, UNDEF: 2, CHARS: 128, LENGTH: 2, KEY: 2, VALUE: 2, ARROW: 2, REACTION: 6, THENLESS: 32, GROW: 64, SCOPES: 26 };
+const WORDS = { THIS: 2, UNDEF: 2, CHARS: 128, LENGTH: 2, KEY: 2, VALUE: 2, ARROW: 2, REACTION: 6, THENLESS: 32, GROW: 64, SCOPES: 26, VIEW: 3 };
 
 /** The fields of a struct of the engine, as [name, type]. */
 function fieldsOf(text, name) {
