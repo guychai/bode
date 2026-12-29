@@ -23,7 +23,7 @@ const file = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(
 // ---- it is used
 const report = 'console.log(JSON.stringify([process.argv.slice(2), process.execArgv, process.env.CANARY, process.title, typeof process.pid, process.cwd(), Error.stackTraceLimit, ' +
   'Math.max.toString(), process.uptime() < 5, Math.abs(performance.timeOrigin - Date.now()) < 5000, new Error("x").stack.split("\\n").length]))';
-const programs = [['-e', report], [file('a.cjs', report), 'one', 'two'], [file('a.mjs', `import 'node:path'; ${report}`), 'x'], ['--stack-trace-limit=3', '-p', '1 + 1'], ['--expose-gc', '-e', 'gc(); console.log(typeof gc)'],
+const programs = [['-e', report], [file('a.cjs', report), 'one', 'two'], [file('a.mjs', `import 'node:path'; ${report}`), 'x'], ['--stack-trace-limit=3', '-p', '1 + 1'], ['--permission', '-p', 'process.permission.has("fs.read")'], ['--expose-gc', '-e', 'gc(); console.log(typeof gc)'],
   [file('b.cjs', 'require("node:http").createServer((q, r) => r.end("hello")).listen(0, function() { fetch(`http://127.0.0.1:${this.address().port}`).then((r) => r.text()).then((t) => { console.log(t); this.close(); }); })')],
   [file('c.cjs', 'null.x')], ['-e', 'process.exitCode = 7; setTimeout(() => console.log("late"), 5)']];
 for (const args of programs) {

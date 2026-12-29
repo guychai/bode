@@ -1380,6 +1380,9 @@ Programs do not load `lib/`: they start with an engine that has loaded it, from 
   value starts the slow way. A variable of the environment among it ends the build with an error. The exceptions are in `renewed` in `image.js`: what is
   asked for again in each process, by a step in `internal/moment` or before the program begins. Files, times and the path of the executable are not noted; the images from two
   surroundings show those, and the comparison of programs with and without the image does.
+- **A module that decides something by an option while it loads** has decided it for every heap that goes on elsewhere, a user's snapshot included. So a check of
+  security is made at each call (`guardedCall` in `lib/fs.js`), and defaults such as those of TLS are read again in `renew`. `tests/smoke/late_permission.js` and
+  `late_options.js` start applications from snapshots with options that their snapshots were made without.
 
 ## ShadowRealm
 
