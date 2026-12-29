@@ -7,7 +7,8 @@
 ///
 /// `vm.jit.marking`: address and room of the list of objects still to look at (numbers of 32 bits); address, room and
 /// length of the list of what is left to `Vm.jit_mark` (a tag of Value in the upper half, or SHAPE_TAG); address of `vm.shapes.seen`;
-/// the object there was no room for; address of the marks; how many values the lists of the objects have, and how many of them the long ones.
+/// the object there was no room for; address of the marks; how many values the lists of the objects have, and how many of them the long ones;
+/// address of `vm.jit.realms_met`: a byte for each realm, which is not 0 once a function of that was seen.
 namespace bode
 
 /// How many objects wait in each ring; a power of two.
@@ -16,6 +17,8 @@ const MARK_RING: i32 = 8
 const MARK_SPARE: i32 = 40
 /// Stands for a tag of Value where the number is that of a shape with names to mark.
 const SHAPE_TAG: u32 = 0x100
+/// The same for the number of a realm that lives, as it turned out.
+const REALM_TAG: u32 = 0x101
 /// Objects with more properties and elements than this are followed here, as the lists would need room for all of them.
 const MARK_LARGE: u64 = 0x10000
 
@@ -25,7 +28,9 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
     if vm.jit.grey.len() == 0 { vm.jit.grey = Vec.filled(16384, 0u64) }
     if vm.jit.odd.len() == 0 { vm.jit.odd = Vec.filled(4096, 0u64) }
     let l = vm.jit.layout
-    let state: Vec<u64> = Vec.filled(10, 0u64)
+    let state: Vec<u64> = Vec.filled(11, 0u64)
+    vm.jit.realms_met = Vec.filled(vm.realms.len() / 8 + 1, 0u64)
+    for r in 0..vm.realms.len() { if vm.realms[r].live { vm.jit.realms_met[r / 8] |= 1u64 << (r % 8 * 8).to_u32() } }
     let n: u64 = 0
     while true {
         while work.try_pop() is .Some(v) {
@@ -43,6 +48,7 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
         state[4] = 0
         state[5] = vm.jit_seen_at()
         state[7] = vm.jit.words[WORDS_MARKS]
+        state[10] = Native.words_at(mut vm.jit.realms_met, 0, 0)
         n = vm.jit_mark_some(mut state, n)
         let odd = state[4]
         for i in 0..odd {
@@ -52,7 +58,9 @@ pub fn Vm.jit_mark(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
             if tag == l.sym { vm.syms[sym_at(id)].mark = true }
             else if tag == SHAPE_TAG { vm.mark_keys(id) }
             else if tag == l.big { vm.bigint_mark(id) }
+            else if tag == REALM_TAG { vm.mark_realm(id, mut work) }
             else {
+                vm.mark_realm_of(id.to_u64(), mut work)
                 match vm.objs[id.to_u64()].kind { .MapData { weak: true, .. } | .WeakRef(_) => vm.weak_holders.push(id), _ => {} }
                 vm.mark_kind(id, mut work)
             }
@@ -96,6 +104,7 @@ priv fn Vm.jit_mark_large(mut vm: Vm, i: u64, n: u64, mut work: Vec<Value>) -> u
         .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(i.to_u32()); vm.mark_kind(i.to_u32(), mut work) },
         _ => vm.mark_kind(i.to_u32(), mut work),
     }
+    vm.mark_realm_of(i, mut work)
     count
 }
 
@@ -112,6 +121,7 @@ priv fn Vm.jit_check_marks(mut vm: Vm) needs { Io } {
         if vm.objs[i].shape != NO_SHAPE { for k in 0..vm.prop_count(i) { if vm.prop_key(i, k) is .Sym(s) { refs.push(.Sym(s)) } } }
         for v in vm.objs[i].elems { let v = v.get(); refs.push(v) }
         vm.mark_kind(i.to_u32(), mut refs)
+        if !vm.realms[vm.realm_of_object(i).to_u64()].live { lost = i.to_u32() }
         while refs.try_pop() is .Some(v) {
             let seen = match v { .Obj(o) => vm.is_marked(o.to_u64()), .Str(s) => vm.strs[s.to_u64()].mark, .Sym(s) => vm.syms[sym_at(s)].mark, _ => true }
             if !seen { lost = i.to_u32() }
@@ -274,6 +284,14 @@ pub fn Vm.jit_shared_mark(mut vm: Vm, mut a: Asm) {
     for at in [l.closure_env, l.closure_nt, l.closure_home] { mark_number(mut a, mem(RBX, at.to_i32())) }
     a.load8(RAX, mem(RBX, l.closure_this.to_i32()))
     mark_halves(mut a, l, mem(RBX, l.closure_bits.to_i32()), 0)
+    // its realm
+    a.load16(RDX, mem(RBX, l.closure_realm.to_i32()))
+    a.load64(R14, mem(R8, 80))
+    a.cmp8_mi(mem_x(R14, RDX, 0, 0), 0)
+    a.jcc(CC_NE, next)
+    a.store8_i(mem_x(R14, RDX, 0, 0), 1)
+    a.imm(RAX, REALM_TAG.to_i64())
+    mark_odd(mut a)
     a.jmp(next)
     a.bind(env)
     mark_number(mut a, mem(RBX, l.env_parent.to_i32()))
