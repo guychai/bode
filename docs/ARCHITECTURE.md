@@ -1699,6 +1699,8 @@ way begins, on every way into a version, and after each instruction that wrote i
 what is there, says which one is wrong and where, and ends the process. It also spoils the homes of locals that count as dead, so whoever still reads one is found. Results stay the same, so all test
 suites can run with it; a place that is come to very often is looked at only now and then (`CHECK_EACH`). `check:tell` as well goes on after what it finds, and `check:tell:FILE` adds that to a file. Whoever adds a kind of fact says in `jit_verify_fact` what it means, and whoever changes
 what one means does it there first. `check:0` only looks after each marking whether something was missed, as `check` does too.
+Memory is less exact with these switches: the smoke test `memory`, which allows 60 MB, grows by 33 MB as it is, by 58 with `always`, where all code is compiled that runs once, and by about 8 more
+with `always,check`, since the checks are code as well. So it can fail there without a leak. `jitfuzz --every` gives each process more memory than the other modes.
 
 | What is believed | What has to be so |
 |---|---|
