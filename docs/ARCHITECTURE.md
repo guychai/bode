@@ -280,6 +280,10 @@ Spec helpers worth reusing: `get`/`set_with`/`define_own`/`delete_prop`/`has_pro
 `get_iterator`/`iter_step`/`iter_close`, `iter_result`, `get_prototype_from_ctor`,
 `array_species_create`, `to_*` conversions.
 
+**Small maps and sets** keep their memory when they die, up to 8 entries, for the next ones (`MapHeap.warm`): most live for one function. A collection lets go of what was not used (`cool_maps`).
+**The first shape** of an object is given to it when it is made, if its prototype is among the last ones that got objects (`recent_root`), so that machine code
+knows objects that natives made without a look at them first.
+
 ### Math
 
 `b_math.blood` has the functions that are no single instruction. Their results are those of V8 to the last bit, so they follow fdlibm operation by operation, and none may be
@@ -1443,6 +1447,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
 | `jit_maps`, `jit_text` | Map, Set, and comparisons of any values; parts, sums and order of strings |
 | `jit_lists` | Arrays made of parts of others: spread, `slice`, `concat`, `Array.from`, the rest in a pattern |
+| `jit_small` | Small natives: `at`, `unshift` of one, `typeof` of anything, `Math.sign`, `clz32`, `max` and `min` of up to three |
 | `jit_math` | Calls of the functions of Math that are calculated in steps, and `**` |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
@@ -1576,6 +1581,12 @@ whoever writes compares the shape. A way that is made while its frame waits, and
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 
+`sort` and `toSorted` share their text there (`SORT_SRC`).
+
+**Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and enters `jit_handle_in` with
+`JIT_CALL`. `calls_only` tells which natives may be called so: not those that make a call of another function. That code is reached by a jump. Reached by a machine `call` that no `ret` belongs to, it
+would spoil the processor's prediction of all returns above it, which costs 20 ns a call. The trip takes some 30 ns, so what programs ask most is done in place: see `jit_native`.
+
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
 a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
@@ -1703,12 +1714,13 @@ entered again where it was. `study` finds out first which characters can come at
 leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
 compiler refuses (very large patterns or sets) stays with the interpreter. The code belongs to its program and is forgotten with it (`rx_forget`), and lies in a region of
 2 MB, or 32 MB once these were full, that is emptied as a whole. `node tools/rxfuzz.mjs` compares random patterns and inputs in the interpreter, in machine code, with pauses, and in Node.
-A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match` and `search`: no result objects, no properties looked up.
+A RegExp whose methods nobody has replaced (`rx_as_made`) goes the short way through `replace`, `split`, `match`, `matchAll` and `search`: no result objects, no properties looked up.
 Whether that is so is a comparison of two shapes: `rx_pin` pins the methods and getters of `RegExp.prototype` once all are as they were made, and what changes one of them changes a shape.
 `test`, `exec` and `match` of such a RegExp do not leave machine code at all (`jit_rx`): the shared code looks up the program in a table (`RxRoom.table`), enters its machine code with the
 same block of words, and makes the array of captures. It writes nothing that a program could see until all that it needs is there, so it can give up at any moment before that, and
 the call is then done by `b_regexp.blood` from the start. All matches of a global search are found by one call (`RxRoom.every`), which writes their places to a list.
 What `RegExp.$1` shows is kept as places in the last string (`RxState.legacy`), and becomes text when somebody asks.
+Library code never looks at what a program put on `RegExp.prototype`.
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.

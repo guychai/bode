@@ -305,6 +305,7 @@ pub struct JitState {
     call: u64 = 0
     /// Where a call goes that the interpreter has to do, and a return whose address is not on the machine's stack.
     missed: u64 = 0
+    native: u64 = 0
     far: u64 = 0
     /// For calls from native functions.
     call_in: u64 = 0
@@ -730,6 +731,27 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.shr_i(RBX, 32)
     a.mov(RDX, RBX)
     a.jmp_to(vm.jit.leave)
+    // native: what is at rdx is a native function that Blood has to call, with ecx arguments. (Where a getter is called the exit is for the whole instruction, and
+    // tells of fewer values on the stack.)
+    vm.jit.native = a.here()
+    a.mov(RSI, RBX)
+    a.shr_i(RSI, 32)
+    a.load32(RAX, mem(R12, l.f_locals.to_i32()))
+    a.add(RSI, RAX)
+    a.mov(RAX, RSI)
+    a.shl_i(RAX, 4)
+    a.add_m(RAX, mem(R15, l.v_stack))
+    a.shl_i(RCX, 4)
+    a.lea(RDX, mem_x(RDX, RCX, 0, 32))
+    a.cmp(RAX, RDX)
+    a.jcc_to(CC_NE, vm.jit.missed)
+    a.store64(mem(R15, l.v_stack + 8), RSI)
+    a.mov32(RAX, RBX)
+    a.shl_i(RCX, JIT_CALL_SHIFT - 4)
+    a.or64(RAX, RCX)
+    a.imm(RCX, JIT_CALL.to_i64())
+    a.or64(RAX, RCX)
+    jit_epilogue(mut a)
     vm.jit.far = a.here()
     a.jmp_reg(RDX)
     vm.jit.call = a.here()
@@ -806,6 +828,9 @@ pub const JIT_DONE: u64 = 0xFFFFFFFF
 pub const JIT_NOT: u64 = 0xFFFFFFFE
 /// A function that the interpreter called has returned to it.
 pub const JIT_HOME: u64 = 0xFFFFFFFD
+/// Added to the number of an exit: its instruction calls what is likely a native function, with as many arguments as the bits from JIT_CALL_SHIFT on say.
+const JIT_CALL: u64 = 0x100000000
+priv const JIT_CALL_SHIFT: u8 = 33
 
 priv const JC_CALL: u8 = 0
 priv const JC_NEW: u8 = 1
@@ -1597,7 +1622,7 @@ pub fn Vm.jit_call_in(mut vm: Vm, base: u64, argc: u64) -> u64 needs { Io } {
     let id = Native.call3(vm.jit.call_in, at, base, argc)
     if id >= JIT_LAZY && id < JIT_HOME { id = vm.jit_settle(id) }
     // from here on it returns like any function that the interpreter was called for
-    if id < JIT_NOT { vm.frames[entry].ret = 0 }
+    if id < JIT_NOT || id >= JIT_CALL { vm.frames[entry].ret = 0 }
     id
 }
 
@@ -1611,11 +1636,33 @@ pub fn Vm.jit_handle(mut vm: Vm, id: u64) -> bool needs { Io } fails { Throw } {
 priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } fails { Throw } {
     let id = first
     let at: u64 = 0
+    let roomy = false
     loop {
         if at != 0 {
-            vm.jit_room()
+            if roomy { roomy = false } else { vm.jit_room() }
             id = vm.jit_enter(at)
             if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
+        }
+        if id >= JIT_CALL {
+            let argc = id >> JIT_CALL_SHIFT.to_u32()
+            id &= 0xFFFFFFFF
+            let base = vm.stack.len() - argc - 2
+            if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id: native, .. } && calls_only(native) && !vm.jit.log {
+                // the short way: nothing but this function decides how it goes on. (The frame knows its place in the program already.)
+                let resume = vm.jit.place(vm.jit.exits.ready[vm.jit_exit(id)].resume)
+                let (turn, hmark) = (vm.jit.turn, vm.handles.len())
+                let done = try vm.jit_invoke(base, argc)
+                vm.handles.truncate(hmark)
+                done?
+                vm.count_flat()
+                vm.maybe_gc()
+                vm.jit.ends = false
+                if resume == 0 || vm.heap_full || turn != vm.jit.turn { return false }
+                at = resume
+                // (it was there before the call, and what has grown meanwhile stays)
+                roomy = true
+                continue
+            }
         }
         if id >= JIT_NOT { vm.jit.went_on = id + 1; return true }
         if id == JIT_HOME { return false }
@@ -1713,12 +1760,16 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) needs { Units } {
     if vm.jit.exits.ready[x].count > 100 { vm.jit.exits.ready[x].fills = false }
 }
 
+/// Whether a call of native function `id` is no more than that: others make a call of another function out of it.
+@inline
+pub fn calls_only(id: u32) -> bool { id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT && stand_place(id) == 255 }
+
 /// Does one instruction. Calls of most native functions take the shortest way.
 @inline
 priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fails { Throw } {
     if op is .Call(argc) {
         let base = vm.stack.len() - argc.to_u64() - 2
-        if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT && stand_place(id) == 255 {
+        if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && calls_only(id) {
             vm.jit_invoke(base, argc.to_u64())?
             return false
         }

@@ -61,6 +61,9 @@ pub struct RxProg {
     names: Vec<Vec<u16>> = []
     has_named: bool = false
     unicode: bool = false
+    /// Attempts begin between the halves of a pair, too, where no character can be read: only assertions can hold there. V8 does it so. False if it makes no
+    /// difference.
+    halves: bool = false
     flags: u32 = 0
     /// First-unit prefilter: NONE or a code unit every match must start with.
     first: u32 = 4294967295
@@ -161,10 +164,38 @@ pub fn rx_compile(src: [u16], flags: u32, t: RxTables, floor: u64) -> RxProg nee
     c.emit(p, t, root, false)
     c.push(RxIns { op: RO_MATCH })
     c.prog.nregs = c.nloops * 2
+    c.prog.halves = p.u && looks_around(c.prog) && takes_nothing(c.prog, 0, c.prog.code.len() - 1)
     c.compute_first()
     if c.prog.first == NONE { c.compute_starts(t) }
     let RxComp { prog, .. } = move c
     prog
+}
+
+priv fn looks_around(p: RxProg) -> bool {
+    for ins in p.code { if ins.op == RO_WORDB || ins.op == RO_LOOK { return true } }
+    false
+}
+
+/// Whether there is a way from one instruction to another one that takes nothing.
+pub fn takes_nothing(p: RxProg, from: u64, end: u64) -> bool {
+    if from > end { return false }
+    let seen: Vec<bool> = Vec.filled(end - from + 1, false)
+    let work: Vec<u64> = [from]
+    while work.try_pop() is .Some(w) {
+        if w == end { return true }
+        if w < from || w > end || seen[w - from] { continue }
+        seen[w - from] = true
+        let ins = p.code[w]
+        match ins.op {
+            RO_CHAR | RO_SET => {},
+            RO_STAR => if ins.min == 0 { work.push(w + 1) },
+            RO_JMP | RO_LOOK => work.push(ins.a.to_u64()),
+            RO_SPLIT => { work.push(ins.a.to_u64()); work.push(ins.b.to_u64()) },
+            RO_REP_LOOP => { work.push(ins.b.to_u64()); if ins.min == 0 { work.push(ins.c.to_u64()) } },
+            _ => work.push(w + 1),
+        }
+    }
+    false
 }
 
 /// Early-error check for regex literals: returns an error message or "".
@@ -461,6 +492,8 @@ priv fn rx_is_word(c: u32, ext: bool) -> bool {
 priv fn rx_read_fwd(input: [u16], pos: u64, unicode: bool) -> (u32, u64) {
     if pos >= input.len() { return (0, 0) }
     let c = input[pos].to_u32()
+    // (between the halves of a pair there is none)
+    if unicode && is_rx_trail(c) && pos > 0 && is_rx_lead(input[pos - 1].to_u32()) { return (0, 0) }
     if unicode && is_rx_lead(c) && pos + 1 < input.len() {
         let d = input[pos + 1].to_u32()
         if is_rx_trail(d) { return (0x10000 + ((c - 0xD800) << 10) + (d - 0xDC00), 2) }
@@ -472,6 +505,7 @@ priv fn rx_read_fwd(input: [u16], pos: u64, unicode: bool) -> (u32, u64) {
 priv fn rx_read_back(input: [u16], pos: u64, unicode: bool) -> (u32, u64) {
     if pos == 0 { return (0, 0) }
     let c = input[pos - 1].to_u32()
+    if unicode && is_rx_lead(c) && pos < input.len() && is_rx_trail(input[pos].to_u32()) { return (0, 0) }
     if unicode && is_rx_trail(c) && pos >= 2 {
         let d = input[pos - 2].to_u32()
         if is_rx_lead(d) { return (0x10000 + ((d - 0xD800) << 10) + (c - 0xDC00), 2) }
@@ -509,6 +543,11 @@ priv fn RxMatcher.set_reg(mut m: RxMatcher, r: u64, v: i64) {
     m.regs[r] = v
 }
 
+@inline
+priv fn next_start(prog: RxProg, input: [u16], s: u64) -> u64 {
+    if prog.unicode && !prog.halves && s + 1 < input.len() && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { s + 2 } else { s + 1 }
+}
+
 /// Searches for a match starting at or after `start` (only at `start` when sticky).
 /// On success returns true and leaves the capture slots in `m.caps`. With `m.paused` the answer is still open.
 pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bool, mut m: RxMatcher) -> bool {
@@ -524,7 +563,7 @@ pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bo
             let (pc, pos) = (m.pc, m.pos)
             if rx_run(prog, t, input, s, pc, pos, mut m) { return true }
             if m.paused || sticky { return false }
-            s += if prog.unicode && s + 1 < n && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { 2 } else { 1 }
+            s = next_start(prog, input, s)
         }
     }
     while s <= n {
@@ -540,7 +579,7 @@ pub fn rx_search(prog: RxProg, t: RxTables, input: [u16], start: u64, sticky: bo
         m.stack.clear()
         if rx_run(prog, t, input, s, 0, s, mut m) { return true }
         if m.paused || sticky { return false }
-        if prog.unicode && s + 1 < n && is_rx_lead(input[s].to_u32()) && is_rx_trail(input[s + 1].to_u32()) { s += 2 } else { s += 1 }
+        s = next_start(prog, input, s)
         if m.burn(1) { m.paused = true; m.at = s; m.pc = NONE.to_u64(); return false }
     }
     false
@@ -759,7 +798,7 @@ priv fn rx_range_eq(prog: RxProg, t: RxTables, input: [u16], a: u64, b: u64, len
     while i < len {
         let (c1, w1) = rx_read_fwd(input, a + i, prog.unicode)
         let (c2, w2) = rx_read_fwd(input, b + i, prog.unicode)
-        if w1 != w2 { return false }
+        if w1 != w2 || w1 == 0 { return false }
         if t.canon(c1, prog.unicode) != t.canon(c2, prog.unicode) { return false }
         i += w1
     }

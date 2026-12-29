@@ -49,6 +49,15 @@ for (let k = 0; k < 40; k++) { let l = ''; for (let c = 0; c < 0x3100; c += c < 
 for (const x of ['\u1680', '\u2000', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff', '\u200b', '\u180e']) out.push(trims(` ${x} a b ${x} `).map((t) => t.length).join());
 for (let i = 0; i < 200; i++) if (i % 199 === 0) out.push(flags(/a\/b/gimsuy), flags(new RegExp('/\n', 'yg')), flags(/x/), flags(new RegExp('', 'v')));
 
+// assertions hold between the halves of a pair, where no character begins
+const between = [/\B/u, /\B/gu, /\B/yu, /(?!a|b|c|^)/u, /(?<!^)(?!c)(?!b)/u, /(?<=b)(?=.)/u, /(?!\u{10428}|a|b)/u, /(?<=[^b])(?<!a)(?<!^)/u, /\B./u, /(?<![ab]|^)/u, /\B.*/v, /\B[^a]*?(?=b|$)/gu, /(?<!^)\B(.|)/gu, /(?<=(.)|a)\B(?!\1)/giu, /(?<!^)(?:[\ud800-\udfff]|)/gu, /\b|\B(?<!^)/gv];
+for (let i = 0; i < 100; i++) for (const re of between) for (const s of ['ab\u{10428}c', '\u{10428}\u{10428}', '\udc28\ud801\ud801\udc28a b', '\u{1F600}\udc28']) {
+  re.lastIndex = 0;
+  const m = re.exec(s), v = [m && m.index, m && m[0], re.lastIndex, find(s, re), put(s, re, '-'), cut(s, re), all(s, re)];
+  if (i % 99 === 0) out.push(JSON.stringify(v));
+}
+for (const n of [32767, 32768]) { try { new RegExp('()'.repeat(n)); out.push('fine'); } catch (e) { out.push(e.message.slice(-20)); } }
+
 // arrays that are made have what arrays have, and strings are what others are
 for (let i = 0; i < 300; i++) {
   const a = cut('a-b-c', '-'), b = cut('a-b-c', /-/), c = all('a-b', /\w/g);
@@ -90,5 +99,5 @@ const { createHash } = require('crypto');
 // (made with Node: with an argument it prints them)
 const got = createHash('md5').update(out.join('\n')).digest('hex');
 if (process.argv[2]) console.log(out.join('\n'));
-else if (got !== '3893710b65a2b24054806848f5df578e') throw new Error(`other results: ${got}`);
+else if (got !== '') throw new Error(`other results: ${got}`);
 else console.log('ok');
