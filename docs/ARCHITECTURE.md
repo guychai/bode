@@ -1490,7 +1490,9 @@ Branches within a function that is a part of another one are put off too. `Later
 functions in the piece stays with its owner (`JitFun.bodies`), so that the way's code joins the versions that exist. Three things differ from a way in the function itself. The frames to be made are
 known by their place in `JitState.builds`, since labels end with the piece (`Build.kept`). Scope and `this` are read from the live closure, as what was noted when compiling may be gone. And no
 function can be left out of the piece any more, so `Level.sure` is off. A jump that is known to be taken always the same way does not end in a stub that is left at once: `JitState.went` has the
-jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`). `BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown.
+jumps that were taken at least once, and in what has grown those are followed first (`jit_is_used`). In functions that have not grown this begins when the piece has 4 KB:
+in smaller ones the state kept for each way is more than the code that is saved. `BODE_JIT=late:0` puts nothing off within other functions, `late:1` only in what has grown, `late:2` everything, and
+larger numbers are the size in bytes.
 
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 
