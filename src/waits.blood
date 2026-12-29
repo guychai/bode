@@ -1,0 +1,221 @@
+/// `Atomics.waitAsync` and `Atomics.notify`, also between threads.
+///
+/// Who waits in an engine is in `vm.waiters`. A buffer that threads share lies at another address in each engine, so those who wait at one are in a list of the whole
+/// process as well, by the buffer's number, which is in the shared memory itself (`lock_place`), and by the byte. Who notifies takes the first of them, whatever their
+/// thread, and writes to the eventfd of their engine, whose loop then ends the waits (lib/internal/atomics.js). The mutex of the list is held from the look at the value
+/// until the wait is in it: a thread that writes and then notifies finds the wait, or the wait sees what was written.
+///
+///     onWaits(fn): fn(promise, ms) is called when a wait begins, and fn() when a wait of this thread was ended by itself
+///     waitsEvent(): the descriptor that is readable once another thread has ended waits
+///     takeWoken(): settles the promises of those
+///     waitTimeout(promise): its time is over
+namespace bode
+
+/// The list: a mutex, the last number of a buffer and that of a wait, then how many waits there are, the room for them, and where they are.
+const WL_BUFFER: u64 = 64
+priv const WL_TICKET: u64 = 72
+priv const WL_LEN: u64 = 80
+priv const WL_CAP: u64 = 88
+priv const WL_AT: u64 = 96
+const WL_SIZE: u64 = 104
+
+/// A wait: number of the buffer, byte, number of the wait, eventfd and one more, and whether it was ended.
+priv const WA_BUFFER: u64 = 0
+priv const WA_BYTE: u64 = 8
+priv const WA_TICKET: u64 = 16
+priv const WA_EVENT: u64 = 24
+priv const WA_WOKEN: u64 = 32
+priv const WA_SIZE: u64 = 40
+
+/// Someone who waits for a notification. `ticket` is 0 where only this engine has the buffer.
+@derive(Copy)
+pub struct Waiter { slot: u32, at: u64, promise: u32, ticket: u64 }
+
+priv fn waits_unlock(w: u64) needs { Native } { let _ = Native.mutex_unlock(w) }
+
+/// The process's list and the number of a buffer in it, or zeros if no other engine has it.
+priv fn Vm.waits_of(vm: Vm, slot: u32) -> (u64, u64) needs { Io } {
+    if vm.bufs.shared.len() == 0 { return (0, 0) }
+    let .Some(s) = vm.shared_slot(slot) else { return (0, 0) }
+    (vm.waits_list(), peek64(s.lock + WAITS_NUMBER))
+}
+
+/// Adds a wait, with the mutex held: its number.
+priv fn Vm.waits_add(mut vm: Vm, w: u64, buffer: u64, at: u64) -> u64 needs { Io } {
+    let n = peek64(w + WL_LEN)
+    if n == peek64(w + WL_CAP) {
+        let cap = std.num.max(n * 2, 16)
+        let more = Native.calloc(cap, WA_SIZE)
+        let old = peek64(w + WL_AT)
+        for i in 0..n * WA_SIZE / 8 { poke64(more + i * 8, peek64(old + i * 8)) }
+        if old != 0 { Native.free(old) }
+        poke64(w + WL_AT, more)
+        poke64(w + WL_CAP, cap)
+    }
+    let e = peek64(w + WL_AT) + n * WA_SIZE
+    let ticket = peek64(w + WL_TICKET) + 1
+    poke64(w + WL_TICKET, ticket)
+    poke64(e + WA_BUFFER, buffer)
+    poke64(e + WA_BYTE, at)
+    poke64(e + WA_TICKET, ticket)
+    poke64(e + WA_EVENT, (vm.node.waits_event + 1).to_u64())
+    poke64(e + WA_WOKEN, 0)
+    poke64(w + WL_LEN, n + 1)
+    ticket
+}
+
+/// Takes wait `i` out of the list.
+priv fn waits_remove(w: u64, i: u64) needs { Native, std.Unsafe } {
+    let (at, n) = (peek64(w + WL_AT), peek64(w + WL_LEN) - 1)
+    for k in i * WA_SIZE / 8..n * WA_SIZE / 8 { poke64(at + k * 8, peek64(at + k * 8 + WA_SIZE)) }
+    poke64(w + WL_LEN, n)
+}
+
+/// Begins a wait at byte `at` of a shared buffer, which has to hold `v` still. False if it does not.
+pub fn Vm.begin_wait(mut vm: Vm, slot: u32, at: u64, size: u64, v: u64, promise: u32) -> bool needs { Io } {
+    // (also where nobody else has the buffer yet: the library asks for the descriptor when a wait begins, and it may be shared later)
+    if vm.node.waits_event < 0 {
+        vm.node.waits_event = Native.eventfd(0, 0x80800)
+        vm.fd_opened(vm.node.waits_event.to_i64())
+    }
+    let (w, buffer) = vm.waits_of(slot)
+    let ticket: u64 = 0
+    if w != 0 {
+        let _ = Native.mutex_lock(w)
+        let same = vm.raw_load(slot, at, size, true) == v
+        if same { ticket = vm.waits_add(w, buffer, at) }
+        waits_unlock(w)
+        if !same { return false }
+    }
+    vm.waiters.push(Waiter { slot, at, promise, ticket })
+    true
+}
+
+/// Wakes up to `count` of those who wait at byte `at` of a shared buffer: how many.
+pub fn Vm.notify_waiters(mut vm: Vm, slot: u32, at: u64, count: f64) -> f64 needs { Io } {
+    let n: f64 = 0.0
+    let (w, buffer) = vm.waits_of(slot)
+    if w != 0 {
+        let _ = Native.mutex_lock(w)
+        let list = peek64(w + WL_AT)
+        for i in 0..peek64(w + WL_LEN) {
+            if n >= count { break }
+            let e = list + i * WA_SIZE
+            if peek64(e + WA_BUFFER) != buffer || peek64(e + WA_BYTE) != at || peek64(e + WA_WOKEN) != 0 { continue }
+            poke64(e + WA_WOKEN, 1)
+            wake_loop(peek64(e + WA_EVENT))
+            n += 1.0
+        }
+        waits_unlock(w)
+        if n < count && vm.shared_slot(slot) is .Some(s) { n += std.num.max(futex_wake(s.base + at, count - n), 0).to_f64() }
+        return n
+    }
+    let ended: Vec<u32> = []
+    let j: u64 = 0
+    while j < vm.waiters.len() && n < count {
+        if vm.waiters[j].slot == slot && vm.waiters[j].at == at && vm.waiters[j].ticket == 0 {
+            ended.push(vm.waiters[j].promise)
+            let _ = try vm.waiters.remove(j)
+            n += 1.0
+        } else { j += 1 }
+    }
+    if ended.len() == 0 { return n }
+    let tell = vm.node.waits
+    if vm.is_callable(tell) {
+        for p in ended { vm.node.woken.push(p) }
+        let _ = try vm.call(tell, .Undef, [])
+    } else { for p in ended { vm.end_wait(p, "ok") } }
+    n
+}
+
+/// A buffer of this engine gets into the hands of others, and is number `lock + WAITS_NUMBER` from now on.
+pub fn Vm.waits_shared(mut vm: Vm, slot: u32, lock: u64) needs { Io } {
+    vm.waits_begin()
+    let w = vm.waits_list()
+    let _ = Native.mutex_lock(w)
+    let buffer = peek64(w + WL_BUFFER) + 1
+    poke64(w + WL_BUFFER, buffer)
+    poke64(lock + WAITS_NUMBER, buffer)
+    for i in 0..vm.waiters.len() { if vm.waiters[i].slot == slot { vm.waiters[i].ticket = vm.waits_add(w, buffer, vm.waiters[i].at) } }
+    waits_unlock(w)
+}
+
+/// Slot `slot` is free for another buffer: only other threads can still end waits at the one it had.
+pub fn Vm.waits_forget(mut vm: Vm, slot: u32) { for i in 0..vm.waiters.len() { if vm.waiters[i].slot == slot { vm.waiters[i].slot = NONE } } }
+
+/// The engine ends.
+pub fn Vm.release_waits(mut vm: Vm) needs { Io } {
+    let w = vm.waits_list()
+    if w == 0 || vm.node.waits_event < 0 { return }
+    let _ = Native.mutex_lock(w)
+    let i: u64 = 0
+    while i < peek64(w + WL_LEN) { if peek64(peek64(w + WL_AT) + i * WA_SIZE + WA_EVENT) == (vm.node.waits_event + 1).to_u64() { waits_remove(w, i) } else { i += 1 } }
+    waits_unlock(w)
+}
+
+priv fn Vm.end_wait(mut vm: Vm, p: u32, how: str) needs { Io } {
+    let v = vm.str_value(how)
+    vm.handles.push(.Obj(p))
+    vm.resolve_promise(p, v)
+    vm.handles.truncate(vm.handles.len() - 1)
+}
+
+/// The time of a wait is over. One that was ended by a notification before is not ended by this.
+pub fn Vm.waiter_timeout(mut vm: Vm, p: u32) needs { Io } {
+    for j in 0..vm.waiters.len() {
+        if vm.waiters[j].promise != p { continue }
+        let ticket = vm.waiters[j].ticket
+        if ticket != 0 {
+            let w = vm.waits_list()
+            let woken = false
+            let _ = Native.mutex_lock(w)
+            for i in 0..peek64(w + WL_LEN) {
+                let e = peek64(w + WL_AT) + i * WA_SIZE
+                if peek64(e + WA_TICKET) != ticket { continue }
+                woken = peek64(e + WA_WOKEN) != 0
+                if !woken { waits_remove(w, i) }
+                break
+            }
+            waits_unlock(w)
+            if woken { return }
+        }
+        let _ = try vm.waiters.remove(j)
+        vm.end_wait(p, "timed-out")
+        return
+    }
+}
+
+/// Settles the promises of the waits that were ended.
+priv fn Vm.take_woken(mut vm: Vm) needs { Io } {
+    let ended = std.mem.take(mut vm.node.woken)
+    // (no list: nothing is shared, and only this thread can have ended waits)
+    let w = vm.waits_list()
+    if w != 0 && vm.node.waits_event >= 0 {
+        let count: Vec<u8> = Vec.filled(8, 0u8)
+        let _ = sys_read(vm.node.waits_event, mut count, -1)
+        let _ = Native.mutex_lock(w)
+        let i: u64 = 0
+        while i < peek64(w + WL_LEN) {
+            let e = peek64(w + WL_AT) + i * WA_SIZE
+            if peek64(e + WA_WOKEN) == 0 || peek64(e + WA_EVENT) != (vm.node.waits_event + 1).to_u64() { i += 1; continue }
+            let ticket = peek64(e + WA_TICKET)
+            waits_remove(w, i)
+            for j in 0..vm.waiters.len() { if vm.waiters[j].ticket == ticket { ended.push(vm.waiters[j].promise); let _ = try vm.waiters.remove(j); break } }
+        }
+        waits_unlock(w)
+    }
+    let hmark = vm.handles.len()
+    for p in ended { vm.handles.push(.Obj(p)) }
+    for p in ended { vm.end_wait(p, "ok") }
+    vm.handles.truncate(hmark)
+}
+
+pub fn Vm.sys_waits(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } {
+    match k {
+        394 => vm.node.waits = vm.arg(base, argc, 0),
+        395 => return .Num(vm.node.waits_event.to_f64()),
+        396 => vm.take_woken(),
+        _ => if vm.arg(base, argc, 0) is .Obj(p) { vm.waiter_timeout(p) },
+    }
+    .Undef
+}
