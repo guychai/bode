@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Writes lib/internal/intl/locales/*.js: names and patterns of the locales bode's Intl knows, read
 // from the CLDR data in the Node.js that runs this script (see NOTICE for its license).
-// Usage: node tools/gen_intl.mjs [language... | shared | calendars [language...]]
+// Usage: node tools/gen_intl.mjs [language... | shared | likely | tags | calendars [language...]]
 import { deflateRawSync } from "node:zlib";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,13 +87,20 @@ function lettersOf(parts, name, h24, options, loose, n) {
   }).join("");
 }
 
+const ZONE_NAMES = ["short", "long", "shortOffset", "longOffset", "shortGeneric", "longGeneric"];
+/** Those with a zone's name: lists of hour, minutes and seconds for both cycles, and which list is for which name, first with minutes of "2-digit", then "numeric". */
+function zonedClocks(cycles, of) {
+  const lists = ["2-digit", "numeric"].flatMap((minute) => ZONE_NAMES.map((timeZoneName) => cycles.flatMap((cycle) => [{}, { minute }, { minute, second: minute }].map((o) => of({ hour: "numeric", ...o, ...cycle, timeZoneName }))).join("|")));
+  const zoned = uniq(lists);
+  return { zoned: zoned.map((l) => l.split("|")), zonedBy: lists.map((l) => zoned.indexOf(l).toString(36)).join("") };
+}
 /** The patterns for times of the day. */
 function clocks(L, n, calendar = "gregory") {
   const cycles = [{ hour12: true }, { hourCycle: "h23" }], smaller = [{}, { minute: "2-digit" }, { minute: "2-digit", second: "2-digit" }], of = (o) => pattern(L, n, { calendar, ...o });
   return {
     times: [...[...cycles, { hour12: true, dayPeriod: "short" }].flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle }))), of({ minute: "numeric", second: "numeric" })],
     timeStyles: cycles.map((cycle) => ["full", "long", "medium", "short"].map((timeStyle) => of({ timeStyle, ...cycle }))),
-    zoned: cycles.flatMap((cycle) => smaller.map((o) => of({ hour: "numeric", ...o, ...cycle, timeZoneName: "short" }))),
+    ...zonedClocks(cycles, of),
     // minutes asked for as "numeric" may come with hours of two digits
     numericTimes: cycles.flatMap((cycle) => [{ minute: "numeric" }, { minute: "numeric", second: "numeric" }].map((o) => of({ hour: "numeric", ...o, ...cycle }))),
   };
@@ -111,7 +118,7 @@ function dates(L, n) {
     components.push(pattern(L, n, o));
   }
   const styles = ["full", "long", "medium", "short"], dateStyles = styles.map((dateStyle) => pattern(L, n, { dateStyle })), h12 = new Intl.DateTimeFormat(L, { hour: "numeric" }).resolvedOptions().hour12 ? 1 : 0;
-  const { times, timeStyles, zoned, numericTimes } = clocks(L, n);
+  const { times, timeStyles, zoned, zonedBy, numericTimes } = clocks(L, n);
   const glue = (whole, d, t) => { const g = whole.replace(/HH/g, "H").replace(d, "{1}").replace(t.replace(/HH/g, "H"), "{0}"); return g.includes("{1}") && g.includes("{0}") ? g : "{1} {0}"; }; // or a pattern made for just these fields
   const time = times[h12 ? 1 : 4], hm = { hour: "numeric", minute: "2-digit", hour12: !!h12 };
   if (h12 === 0) { delete hm.hour12; hm.hourCycle = "h23"; }
@@ -124,7 +131,7 @@ function dates(L, n) {
     const { month, day, ...rest } = dayAndTime, whole = new Intl.DateTimeFormat(L, { ...base, ...dayAndTime }).formatRange(date, late), t = new Intl.DateTimeFormat(L, { ...base, ...rest }).formatRange(date, late);
     return `{1}${/[\s,،]*$/.exec(whole.slice(0, whole.indexOf(t)))[0]}{0}`;
   })();
-  return { components, times, dateStyles, timeStyles, zoned, styleGlue, partGlue, h12, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numericTimes, range, rangeGlue, ranges: ranges(L, n) };
+  return { components, times, dateStyles, timeStyles, zoned, zonedBy, styleGlue, partGlue, h12, colon: new Intl.DurationFormat(L, { style: "digital", numberingSystem: "latn" }).formatToParts({ hours: 1 }).find((p) => p.type === "literal").value, numericTimes, range, rangeGlue, ranges: ranges(L, n) };
 }
 
 /**
@@ -222,26 +229,30 @@ function numbers(L, found) {
   return { symbols, grouping, percent, money, compact, units, per, range, about };
 }
 
-const CURRENCIES = Intl.supportedValuesOf("currency").filter((c) => { const n = new Intl.DisplayNames("en", { type: "currency" }).of(c); return !/\(\d{4}|^X/.test(`${n}`) || c === "XAF" || c === "XOF" || c === "XCD" || c === "XPF"; });
-const LANGUAGES = "aa ab af am ar as az be bg bn bo br bs ca ceb co cs cy da de el en eo es et eu fa ff fi fil fo fr fy ga gd gl gu gv ha haw he hi hmn hr ht hu hy ia id ig is it iu ja jv ka kk km kn ko ku kw ky la lb ln lo lt lv mg mi mk ml mn mr ms mt my nb ne nl nn no ny om or pa pl ps pt qu rm ro ru rw sa sd se si sk sl sm sn so sq sr st su sv sw ta te tg th ti tk tn to tr tt tw ug uk ur uz vi vo wo xh yi yo yue za zh zu zxx und en-US en-GB en-AU en-CA es-ES es-MX es-419 fr-CA fr-CH de-AT de-CH pt-BR pt-PT zh-Hans zh-Hant nl-BE".split(" ");
-const SCRIPTS = "Arab Armn Beng Bopo Brai Cher Copt Cyrl Deva Ethi Geor Goth Grek Gujr Guru Hang Hani Hans Hant Hebr Hira Jpan Kana Khmr Knda Kore Laoo Latn Mlym Mong Mymr Orya Phnx Runr Sinh Syrc Taml Telu Thaa Thai Tibt Zxxx Zyyy Zzzz".split(" ");
-const REGIONS = [];
-for (let a = 65; a < 91; a++) for (let b = 65; b < 91; b++) { const code = String.fromCharCode(a, b), name = new Intl.DisplayNames("en", { type: "region", fallback: "none" }).of(code); if (name) REGIONS.push(code); }
-REGIONS.push("001", "150", "419");
+const CURRENCIES = Intl.supportedValuesOf("currency");
+/** The codes that have a name in English, of those that `codes` lists. */
+const named = (type, codes) => { const d = new Intl.DisplayNames("en", { type, fallback: "none" }); return codes.filter((c) => { try { return d.of(c) !== undefined; } catch { return false; } }); };
+const LETTERS = [..."abcdefghijklmnopqrstuvwxyz"], PAIRS = LETTERS.flatMap((a) => LETTERS.map((b) => a + b)), TRIPLES = PAIRS.flatMap((x) => LETTERS.map((c) => x + c));
+const SCRIPTS = named("script", TRIPLES.flatMap((x) => LETTERS.map((c) => x[0].toUpperCase() + x.slice(1) + c)));
+const REGIONS = named("region", [...PAIRS.map((x) => x.toUpperCase()), ...Array.from({ length: 1000 }, (_, i) => String(i).padStart(3, "0"))]);
+/** Languages, and those of a region or in a script whose name is not made of the names of the two in every language. */
+const LANGUAGES = [...named("language", [...PAIRS, ...TRIPLES]), ..."en-US en-GB en-AU en-CA es-ES es-MX es-419 fr-CA fr-CH de-AT de-CH pt-BR pt-PT zh-Hans zh-Hant nl-BE fa-AF ro-MD sw-CD ar-001 nds-NL hi-Latn sr-ME az-Arab".split(" ")];
+const OLD_CURRENCIES = named("currency", TRIPLES.map((x) => x.toUpperCase())).filter((c) => !CURRENCIES.includes(c)), ALL_CURRENCIES = [...CURRENCIES, ...OLD_CURRENCIES];
 
 function display(L, found) {
   const list = (type, codes, more = {}) => { const d = new Intl.DisplayNames(L, { type, fallback: "none", ...more }); return codes.map((c) => { const v = d.of(c); return v === undefined ? "" : `${c}:${v}`; }).filter(Boolean).join("|"); };
   const shorter = (type, codes) => { const d = new Intl.DisplayNames(L, { type }), s = new Intl.DisplayNames(L, { type, style: "short" }); return list(type, codes.filter((c) => d.of(c) !== s.of(c)), { style: "short" }); };
   const symbols = {};
-  for (const currencyDisplay of ["symbol", "narrowSymbol"]) symbols[currencyDisplay] = CURRENCIES.map((currency) => { const s = new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay, numberingSystem: "latn" }).formatToParts(1).find((p) => p.type === "currency").value; return s === currency ? "" : `${currency}:${s}`; }).filter(Boolean).join("|");
-  const plural = {};
-  for (const currency of CURRENCIES) plural[currency] = perCategory(found, (n) => new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay: "name", numberingSystem: "latn" }).formatToParts(n).find((p) => p.type === "currency").value);
+  for (const currencyDisplay of ["symbol", "narrowSymbol"]) symbols[currencyDisplay] = ALL_CURRENCIES.map((currency) => { const s = new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay, numberingSystem: "latn" }).formatToParts(1).find((p) => p.type === "currency").value; return s === currency ? "" : `${currency}:${s}`; }).filter(Boolean).join("|");
+  // (only those that differ from the name)
+  const plural = {}, plain = new Intl.DisplayNames(L, { type: "currency" });
+  for (const currency of ALL_CURRENCIES) { const p = perCategory(found, (n) => new Intl.NumberFormat(L, { style: "currency", currency, currencyDisplay: "name", numberingSystem: "latn" }).formatToParts(n).find((p) => p.type === "currency").value); if (p !== plain.of(currency)) plural[currency] = p; }
   const wide = around(new Intl.NumberFormat(L, { style: "currency", currency: "EUR", currencyDisplay: "name" }).formatToParts(5).map((p) => (p.type === "currency" ? { type: "literal", value: "¤" } : p)));
   const fields = {}, name = (type, code) => new Intl.DisplayNames(L, { type }).of(code), whole = name("language", "tr-Cyrl-FJ"), pieces = [["language", "tr"], ["script", "Cyrl"], ["region", "FJ"]].map(([t, c]) => name(t, c));
   // what stands between and after the names of language, script and region
   const compose = [whole.slice(pieces[0].length, whole.indexOf(pieces[1])), whole.slice(whole.indexOf(pieces[1]) + pieces[1].length, whole.indexOf(pieces[2])), whole.slice(whole.indexOf(pieces[2]) + pieces[2].length)];
   for (const style of ["long", "short", "narrow"]) fields[style] = Object.fromEntries(["era", "year", "quarter", "month", "weekOfYear", "weekday", "day", "dayPeriod", "hour", "minute", "second", "timeZoneName"].map((c) => [c, new Intl.DisplayNames(L, { type: "dateTimeField", style }).of(c)]));
-  return { regions: list("region", REGIONS), shortRegions: shorter("region", REGIONS), shortLanguages: shorter("language", LANGUAGES), languages: list("language", LANGUAGES), standardLanguages: list("language", LANGUAGES.filter((l) => l.includes("-")), { languageDisplay: "standard" }), scripts: list("script", SCRIPTS), currencies: list("currency", CURRENCIES), symbols, plural, wide, fields, compose, calendars: list("calendar", Intl.supportedValuesOf("calendar")) };
+  return { regions: list("region", REGIONS), shortRegions: shorter("region", REGIONS), shortLanguages: shorter("language", LANGUAGES), languages: list("language", LANGUAGES), standardLanguages: list("language", LANGUAGES.filter((l) => l.includes("-")), { languageDisplay: "standard" }), scripts: list("script", SCRIPTS), currencies: list("currency", ALL_CURRENCIES), symbols, plural, wide, fields, compose, calendars: list("calendar", Intl.supportedValuesOf("calendar")) };
 }
 
 function lists(L) {
@@ -277,7 +288,7 @@ const january = Date.UTC(2026, 0, 15, 12), july = Date.UTC(2026, 6, 15, 12);
 const zoneName = (L, timeZone, timeZoneName, t) => new Intl.DateTimeFormat(L, { timeZone, timeZoneName, hour: "numeric" }).formatToParts(t).find((p) => p.type === "timeZoneName").value;
 const offsetOf = (zone, t) => { const m = /GMT(?:([+-])(\d+):(\d+))?/.exec(zoneName("en", zone, "longOffset", t)); return m[1] ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + +m[3]) : 0; };
 function zones(L) {
-  const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace("5", "{0}")), zoneName(L, "Asia/Kolkata", "longOffset", 0).includes(":") ? ":" : "."], table = {};
+  const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), zoneName(L, "Asia/Kolkata", "longOffset", 0).includes(":") ? ":" : "."], table = {};
   for (const [group, zone] of Object.entries(ZONES)) {
     const winter = offsetOf(zone, january) < offsetOf(zone, july) ? january : july, times = offsetOf(zone, january) === offsetOf(zone, july) ? [january] : [winter, winter === january ? july : january];
     const own = (style) => times.map((t) => { const v = zoneName(L, zone, style, t); return v === zoneName(L, zone, "shortOffset", t) || v === zoneName(L, zone, "longOffset", t) ? 0 : v; });
@@ -354,12 +365,21 @@ function pluralRule(L, type) {
 
 function dataOf(L) {
   const n = names(L), found = samples(L), numbering = new Intl.NumberFormat(L).resolvedOptions().numberingSystem;
+  // the letters of other ways to sort, but for those of ideographs and what is the same everywhere
+  const ways = Object.fromEntries(new Intl.Locale(L).getCollations().filter((c) => !["emoji", "eor", "phonebk", "pinyin", "stroke", "zhuyin", "unihan", "searchjl"].includes(c)).map((c) => [c, sorting(`${L}-u-co-${c}`)]));
   return { language: L === "pt-PT" ? L : L.split("-")[0], numberingSystem: numbering, names: n, dates: dates(L, n), numbers: numbers(L, found), display: display(L, found), lists: lists(L), relative: relative(L, found), zones: zones(L),
-    plurals: [categories(L, "cardinal"), categories(L, "ordinal"), pluralRule(L, "cardinal"), pluralRule(L, "ordinal")], sorting: sorting(L) };
+    plurals: [categories(L, "cardinal"), categories(L, "ordinal"), pluralRule(L, "cardinal"), pluralRule(L, "ordinal")], sorting: sorting(L), ...(Object.keys(ways).length > 0 && { ways }) };
 }
-/** What of `b` differs from `a`; undefined if nothing does. Lists are taken as a whole, and what is gone is null. */
+/** Lists such as "de:German|fr:French". */
+const isList = (text) => typeof text === "string" && text.split("|").every((p) => /^[\w-]+:/.test(p));
+/** What of `b` differs from `a`; undefined if nothing does. What is gone is null. Of a list as above it is \x02 and the entries that differ, empty ones for what is gone; other lists are taken as a whole. */
 function difference(a, b) {
   if (JSON.stringify(a) === JSON.stringify(b)) return undefined;
+  if (isList(a) && isList(b)) {
+    const [x, y] = [a, b].map((l) => new Map(l.split("|").map((p) => [p.slice(0, p.indexOf(":")), p]))), out = [...y].filter(([k, p]) => x.get(k) !== p).map(([, p]) => p);
+    for (const k of x.keys()) if (!y.has(k)) out.push(`${k}:`);
+    return `\x02${out.join("|")}`;
+  }
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null || Array.isArray(a) || Array.isArray(b)) return b;
   const out = {};
   for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) { const d = k in b ? difference(a[k], b[k]) : null; if (d !== undefined) out[k] = d; }
@@ -375,13 +395,13 @@ const print = (L) => {
 
 /** The locales there is data for, by language. */
 function locales() {
-  const has = (t) => Intl.NumberFormat.supportedLocalesOf([t]).length > 0 && new Intl.NumberFormat(t).resolvedOptions().locale === t, letters = [..."abcdefghijklmnopqrstuvwxyz"], out = {};
-  const regions = [...letters.flatMap((a) => letters.map((b) => (a + b).toUpperCase())), "001", "150", "419"], scripts = SCRIPTS.concat(["Tfng", "Vaii", "Adlm", "Olck", "Mtei"]);
+  const has = (t) => ["NumberFormat", "Segmenter"].some((name) => resolves(name, t)), letters = [..."abcdefghijklmnopqrstuvwxyz"], out = {};
+  const regions = REGIONS;
   for (const a of letters) for (const b of letters) for (const c of ["", ...letters]) {
     const l = a + b + c;
     if (!has(l)) continue;
     out[l] = regions.map((r) => `${l}-${r}`).filter(has);
-    for (const s of scripts) if (has(`${l}-${s}`)) out[l].push(`${l}-${s}`, ...regions.map((r) => `${l}-${s}-${r}`).filter(has));
+    for (const s of SCRIPTS) if (has(`${l}-${s}`)) out[l].push(`${l}-${s}`, ...regions.map((r) => `${l}-${s}-${r}`).filter(has));
   }
   return out;
 }
@@ -394,7 +414,7 @@ function likely() {
   const letters = [..."abcdefghijklmnopqrstuvwxyz"], max = (t) => new Intl.Locale(t).maximize().toString(), same = (t) => new Intl.Locale(t).toString() === t;
   const languages = letters.flatMap((a) => letters.flatMap((b) => ["", ...letters].map((c) => a + b + c))).filter((l) => l !== "und" && same(l) && max(l) !== l);
   const regions = letters.flatMap((a) => letters.map((b) => (a + b).toUpperCase())).concat(["001", "003", "005", "013", "150", "419"]).filter((r) => same(`und-${r}`) && r !== "ZZ");
-  const scripts = letters.flatMap((a) => letters.flatMap((b) => letters.flatMap((c) => letters.map((d) => a.toUpperCase() + b + c + d)))).filter((s) => s !== "Zzzz" && same(`und-${s}`) && (max(`und-${s}`) !== `en-${s}-US`));
+  const scripts = letters.flatMap((a) => letters.flatMap((b) => letters.flatMap((c) => letters.map((d) => a.toUpperCase() + b + c + d)))).filter((s) => s !== "Zzzz" && same(`und-${s}`) && (s === "Latn" || max(`und-${s}`) !== `en-${s}-US`));
   const groups = {}, more = {};
   for (const l of languages) (groups[max(l).slice(l.length + 1)] ??= []).push(l);
   for (const r of regions) { const m = max(`und-${r}`); if (m !== `en-Latn-${r}`) more[`und-${r}`] = m; }
@@ -409,6 +429,60 @@ function likely() {
   }
   return pack([Object.entries(groups).map(([k, v]) => `${k}:${v.join(" ")}`).join(";"), more]);
 }
+
+/**
+ * What is known of tags, regions and scripts, and which class of Intl knows which locales. Lists of "from:to" are joined by spaces.
+ */
+function tags(all) {
+  const letters = [..."abcdefghijklmnopqrstuvwxyz"], two = letters.flatMap((a) => letters.map((b) => a + b)), three = two.flatMap((x) => letters.map((c) => x + c)), codes = [...two, ...three];
+  // (canonical forms by Intl.Locale: getCanonicalLocales() leaves two letters alone, even "tw", which is "ak")
+  const canon = (t) => new Intl.Locale(t).toString(), max = (t) => new Intl.Locale(t).maximize(), text = (o) => Object.entries(o).map(([a, b]) => `${a}:${b}`).join(" ").toLowerCase();
+  const languages = Object.fromEntries(codes.map((l) => [l, canon(l)]).filter(([l, c]) => l !== c));
+  const upper = two.map((x) => x.toUpperCase()), all999 = Array.from({ length: 1000 }, (_, i) => String(i).padStart(3, "0")), regions = {}, several = {}, signs = {};
+  const known = codes.filter((l) => !(l in languages) && max(l).toString() !== l), scripts = SCRIPTS;
+  for (const r of [...upper, ...all999]) {
+    const c = canon(`und-${r}`).slice(4), sign = canon(`sgn-${r}`);
+    if (!sign.startsWith("sgn")) signs[r] = sign;
+    if (c === r) continue;
+    regions[r] = c;
+    // some fell apart: the likely region of the language decides, if it is one of the parts
+    const parts = new Set([c, ...known.map((l) => canon(`${l}-${r}`).slice(l.length + 1)), ...scripts.map((x) => canon(`und-${x}-${r}`).slice(9))]);
+    if (parts.size > 1) several[r] = [...parts].join("+");
+  }
+  // names of subdivisions have up to three letters or digits after the region
+  const units = [...letters, ..."0123456789"], ends = units.flatMap((a) => ["", ...units].flatMap((b) => (b === "" ? [a] : ["", ...units].map((c) => a + b + c)))), subdivisions = {};
+  for (const r of REGIONS.filter((r) => /^[A-Z]{2}$/.test(r)).map((r) => r.toLowerCase())) for (const e of ends) { const t = `en-u-rg-${r}${e}`, c = Intl.getCanonicalLocales(t)[0]; if (c !== t && r + e !== "yes") subdivisions[r + e] = c.slice(8); }
+
+  // regions: hours, first day of the week and weekend, with the languages that differ
+  const tagsOf = Object.entries(all).flatMap(([l, more]) => [l, ...more]), grouped = (entries) => { const by = {}; for (const [k, v] of entries) (by[v] ??= []).push(k); return by; };
+  const current = [...upper, ...all999].filter((r) => !(r in regions) && r !== "ZZ");
+  const hourOf = (t) => new Intl.Locale(t).getHourCycles().join("+"), weekOf = (t) => { const w = new Intl.Locale(t).getWeekInfo(); return `${w.firstDay}/${w.weekend.join("+")}`; };
+  // what most have is left out
+  const usual = (by) => { const [most] = Object.entries(by).sort(([, a], [, b]) => b.length - a.length)[0]; delete by[most]; return { "": most, ...Object.fromEntries(Object.entries(by).map(([k, v]) => [k, v.join(" ")])) }; };
+  const hours = usual(grouped(current.map((r) => [r, hourOf(`zxx-${r}`)]))), weeks = usual(grouped(current.map((r) => [r, weekOf(`und-${r}`)])));
+  const hoursOwn = {};
+  for (const t of new Set([...tagsOf.map((t) => { const { language, region } = max(t); return `${language}-${region}`; }), ...Object.keys(all).map((l) => `${l}-001`)])) { const own = hourOf(t); if (own !== hourOf(`zxx-${t.split("-")[1]}`)) hoursOwn[t] = own; }
+  const rightToLeft = scripts.filter((x) => new Intl.Locale(`und-${x}`).getTextInfo().direction === "rtl").join(" ");
+  const collationsOf = (t) => new Intl.Locale(t).getCollations().join("+"), root = collationsOf("en"), collations = {};
+  for (const t of [...tagsOf, ...known]) { const own = collationsOf(t), up = t.includes("-") ? collations[t.replace(/-[^-]*$/, "")] ?? collations[t.split("-")[0]] ?? root : root; if (own !== up) collations[t] = own; }
+
+  // each class: the languages and tags that it does not know
+  const missing = {};
+  for (const name of ["Collator", "NumberFormat", "DateTimeFormat", "PluralRules", "ListFormat", "RelativeTimeFormat", "Segmenter", "DisplayNames", "DurationFormat"]) {
+    const has = new Set(Intl[name].supportedLocalesOf(tagsOf)), out = [];
+    // (a tag is supported if what it begins with is, but only a tag of its own shows in resolvedOptions())
+    const own = (t) => has.has(t) && resolves(name, t);
+    for (const [l, more] of Object.entries(all)) { const gone = [l, ...more].filter((t) => !own(t)); if (gone.length === more.length + 1) out.push(`${l}*`); else out.push(...gone); }
+    missing[name] = out.join(" ");
+  }
+  // languages of which nothing but the rules for plurals is known
+  const only = {};
+  for (const l of codes) if (!(l in all) && resolves("PluralRules", l)) only[l] = [categories(l, "cardinal"), categories(l, "ordinal"), pluralRule(l, "cardinal"), pluralRule(l, "ordinal")];
+  const punctuation = tagsOf.filter((t) => new Intl.Collator(t).resolvedOptions().ignorePunctuation).join(" ");
+  return { languages: text(languages), regions: text(regions), several: text(several), signs: text(signs), subdivisions: text(subdivisions), hours, hoursOwn: text(hoursOwn), weeks, rightToLeft: rightToLeft.toLowerCase(), collations, rootCollations: root, missing, plurals: only, punctuation,
+    worldZones: new Intl.Locale("en-001").getTimeZones().join(" ") };
+}
+const resolves = (name, t) => new Intl[name](t, name === "DisplayNames" ? { type: "region" } : {}).resolvedOptions().locale === t;
 
 // ---- calendars other than the Gregorian one: lib/internal/intl/calendars/*.js holds, for each, what differs from it
 
@@ -517,7 +591,8 @@ function calendarData(L, cal, n) {
   Object.assign(out, { components, ranges, dateStyles, styleGlue, partGlue });
   // the times of day, where they are not as in the Gregorian calendar
   const clock1 = clocks(L, n, cal), clock0 = (n.clocks ??= clocks(L, n));
-  for (const k of Object.keys(clock1)) if (clock1[k].join() !== clock0[k].join()) out[k] = clock1[k];
+  for (const k of Object.keys(clock1)) if (String(clock1[k]) !== String(clock0[k])) out[k] = clock1[k];
+  if (out.zoned || out.zonedBy) { out.zoned = clock1.zoned; out.zonedBy = clock1.zonedBy; }
   // numbers in the digits of a script of their own
   const eleventh = partsAt({ dateStyle: "long" }, timeOf(cal, year, 2, 11)).find((p) => p.type === "day")?.value;
   const between = format({ dateStyle: "short" }).formatRange(start, ends[0]), [a, b] = [start, ends[0]].map((t) => format({ dateStyle: "short" }).format(t));
@@ -606,11 +681,12 @@ for (const [language, tags] of Object.entries(all)) {
   writeFileSync(`${out}${language}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${text};\n`);
 }
 const module = (name, value) => writeFileSync(`${out}../${name}.js`, `'use strict';\n// Written by tools/gen_intl.mjs from CLDR ${process.versions.cldr}. Do not edit.\nmodule.exports = ${JSON.stringify(value)};\n`);
+if (wanted.length === 0 || wanted.includes("tags")) module("tags", tags(all)); // likewise
 if (wanted.length === 0 || wanted.includes("likely")) module("likely", likely()); // takes some minutes
 if (wanted.length === 0 || wanted.includes("shared")) {
   module("order_root", { order: rootOrder(), expansions });
   // Japanese: the characters of JIS X 0208 in its order; the others follow by code point
-  for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
+  for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["zhuyin", "zh-u-co-zhuyin"], ["unihan", "zh-u-co-unihan"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
   const digits = Object.fromEntries(Intl.supportedValuesOf("currency").map((currency) => [currency, new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits]).filter(([, d]) => d !== 2));
   module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits, zoneGroups: groups });
 }

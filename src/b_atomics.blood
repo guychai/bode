@@ -1,7 +1,6 @@
 /// SharedArrayBuffer and Atomics. A SharedArrayBuffer is a buffer object of class
 /// CLASS_SHARED_BUFFER: its bytes live in `vm.bufs` like any other, but it cannot be detached or
-/// shrunk. One JavaScript thread runs per process, so loads and stores are atomic by themselves, except
-/// on a buffer shared with another process, where a lock serializes them (node_share.blood).
+/// shrunk. Loads and stores of a buffer that other threads have are instructions with `lock` (node_share.blood); waits are in waits.blood.
 namespace bode
 
 pub const CLASS_SHARED_BUFFER: u8 = 21
@@ -9,9 +8,6 @@ pub const CLASS_SHARED_BUFFER: u8 = 21
 pub const CLASS_LOCKED_BUFFER: u8 = 22
 pub const I_SHARED_BUFFER_PROTO: u64 = 90
 pub const I_SHARED_BUFFER: u64 = 89
-
-/// An Atomics.waitAsync call waiting for a notification.
-pub struct Waiter { slot: u32, at: u64, promise: u32 }
 
 pub fn Vm.is_shared_buffer(vm: Vm, o: u32) -> bool { vm.objs[o.to_u64()].class == CLASS_SHARED_BUFFER }
 
@@ -126,23 +122,6 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
     }
 }
 
-/// Wakes up to `count` of those who wait at byte `at` of a shared buffer: how many.
-pub fn Vm.notify_waiters(mut vm: Vm, slot: u32, at: u64, count: f64) -> f64 needs { Io } {
-    let n: f64 = 0.0
-    let j: u64 = 0
-    while j < vm.waiters.len() && n < count {
-        if vm.waiters[j].slot == slot && vm.waiters[j].at == at {
-            let p = vm.waiters[j].promise
-            let _ = try vm.waiters.remove(j)
-            let r = vm.str_value("ok")
-            vm.settle_waiter(p, r)
-            n += 1.0
-        } else { j += 1 }
-    }
-    if n < count && vm.shared_slot(slot) is .Some(s) { n += std.num.max(futex_wake(s.base + at, count - n), 0).to_f64() }
-    n
-}
-
 /// Stops this thread until it is woken at byte `at` of a shared buffer, which holds `v`, or `ms` are over:
 /// 0 woken, 1 it holds something else by now, 2 timed out.
 pub fn Vm.block_on(mut vm: Vm, slot: u32, at: u64, v: u64, ms: f64) -> u32 needs { Io } {
@@ -167,12 +146,6 @@ pub fn Vm.block_on(mut vm: Vm, slot: u32, at: u64, v: u64, ms: f64) -> u32 needs
         left -= step
     }
     2
-}
-
-priv fn Vm.settle_waiter(mut vm: Vm, p: u32, v: Value) needs { Io } {
-    vm.handles.push(.Obj(p))
-    vm.resolve_promise(p, v)
-    vm.handles.truncate(vm.handles.len() - 1)
 }
 
 /// ValidateIntegerTypedArray and ValidateAtomicAccess.
@@ -232,16 +205,19 @@ priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeo
     }
     let r = vm.new_object()
     vm.handles.push(.Obj(r))
-    let now = differs || ms == 0.0
-    vm.def_value(r, "async", .Bool(!now), F_DEFAULT)
-    if now {
+    let p = if differs || ms == 0.0 { NONE } else { vm.new_promise() }
+    if p != NONE { vm.handles.push(.Obj(p)); differs = !vm.begin_wait(t.slot, at, size, v, p) }
+    let waits = p != NONE && !differs
+    vm.def_value(r, "async", .Bool(waits), F_DEFAULT)
+    if !waits {
         let s = vm.str_value(if differs { "not-equal" } else { "timed-out" })
         vm.def_value(r, "value", s, F_DEFAULT)
         return .Obj(r)
     }
-    let p = vm.new_promise()
     vm.def_value(r, "value", .Obj(p), F_DEFAULT)
-    vm.waiters.push(Waiter { slot: t.slot, at, promise: p })
+    let tell = vm.node.waits
+    if vm.is_callable(tell) { let _ = vm.call(tell, .Undef, [.Obj(p), .Num(ms)])?; return .Obj(r) }
+    // without Node's library
     let g = vm.global
     let timer = vm.own_data(g, "setTimeout")
     if ms < std.f64.INFINITY && vm.is_callable(timer) {
@@ -249,18 +225,6 @@ priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeo
         let _ = vm.call(timer, .Undef, [.Obj(cb), .Num(ms)])?
     }
     .Obj(r)
-}
-
-/// The timer of a waitAsync ran out.
-pub fn Vm.waiter_timeout(mut vm: Vm, p: u32) needs { Io } {
-    for j in 0..vm.waiters.len() {
-        if vm.waiters[j].promise == p {
-            let _ = try vm.waiters.remove(j)
-            let r = vm.str_value("timed-out")
-            vm.settle_waiter(p, r)
-            return
-        }
-    }
 }
 
 // ---------------------------------------------------------------- SharedArrayBuffer

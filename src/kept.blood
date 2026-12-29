@@ -1,0 +1,146 @@
+/// The library goes by the built-in methods as they were when it was ready, whatever a program makes of them, as Node's library goes by its
+/// primordials. Nothing costs anything until a program replaces or removes such a method:
+///
+/// - `keep_methods` pins them (F_PINNED), so that a change comes by `keep_original`, and lists the objects that they belong to (I_KEPT_OWNERS).
+/// - `keep_original` puts what was there into a stand-in for that object, which only `kept_method` looks at. I_KEPT_CHANGED is a list of such objects, each
+///   followed by its stand-in.
+/// - Code of the library asks `kept_method` first for the names of such methods. No cache is filled for them there, and no machine code made.
+///
+/// What a program adds is not hidden, nor what it does to classes that are written in JavaScript: those are there to be patched, in Node too.
+namespace bode
+
+/// From here on the library's own code sees the methods that all built-in objects have now.
+pub fn Vm.keep_methods(mut vm: Vm) needs { Units } {
+    let owners: Vec<u32> = []
+    for o in vm.intr { if o != NONE { owners.push(o) } }
+    let g = vm.global.to_u64()
+    for name in ["Math", "JSON", "Reflect", "Atomics"] {
+        let at = vm.find_prop(vm.global, vm.key_of_atom(vm.intern_str(name)))
+        if at != NONE && vm.prop_value(g, at.to_u64()) is .Obj(o) { owners.push(o) }
+    }
+    for i in 0..vm.prop_count(g) {
+        let p = vm.prop_at(g, i)
+        if p.flags & F_ACCESSOR == 0 && p.value is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { .. } { owners.push(f) }
+    }
+    let list = vm.new_array([])
+    vm.intr[I_KEPT_OWNERS] = list
+    let seen: Set<u32> = Set.new()
+    let i: u64 = 0
+    while i < owners.len() {
+        let o = owners[i]
+        i += 1
+        // (the global object has names, which `keep_globals` is for)
+        if o == vm.global || !seen.insert(o) { continue }
+        let any = false
+        for k in 0..vm.prop_count(o.to_u64()) {
+            let p = vm.prop_at(o.to_u64(), k)
+            if p.flags & (F_ACCESSOR | F_LAZY) == 0 && p.key == PropKey.Atom(A_PROTOTYPE) && p.value is .Obj(q) { owners.push(q) }
+            if p.flags & F_LAZY != 0 || !vm.is_builtin(p) { continue }
+            any = true
+            if p.flags & F_PINNED == 0 { vm.pin_flags(o, k, p.flags | F_PINNED) }
+        }
+        if any { vm.array_push(list, .Obj(o)) }
+    }
+    vm.intr[I_KEPT_CHANGED] = vm.new_array([])
+}
+
+/// Whether the property is a method or an accessor of the engine, also one that is written in JavaScript.
+priv fn Vm.is_builtin(vm: Vm, p: Prop) -> bool {
+    let f = if p.value is .Obj(f) { f } else { p.setter }
+    if f == NONE || (p.key is .Atom(a) && a == A_CONSTRUCTOR) { return false }
+    match vm.objs[f.to_u64()].kind {
+        .Native { .. } => true,
+        .Closure { proto, .. } => vm.is_library(proto),
+        _ => false,
+    }
+}
+
+/// Before the pinned property at `i` of `o` is replaced by `new`, or removed: the library keeps it.
+@inline(never)
+pub fn Vm.keep_original(mut vm: Vm, o: u32, i: u32, new: Option<Prop>) {
+    let owners = vm.intr_in(0, I_KEPT_OWNERS)
+    if owners == NONE { return }
+    let was = vm.prop_at(o.to_u64(), i.to_u64())
+    if !vm.is_builtin(was) || (new is .Some(p) && p.value.obj_id() == was.value.obj_id() && p.setter == was.setter) { return }
+    let known = false
+    for x in vm.objs[owners.to_u64()].elems { if x.get() is .Obj(q) && q == o { known = true; break } }
+    if !known { return }
+    let s = vm.stand_in_of(o)
+    if s == NONE {
+        s = vm.new_plain(.Null)
+        let changed = vm.intr_in(0, I_KEPT_CHANGED)
+        vm.array_push(changed, .Obj(o))
+        vm.array_push(changed, .Obj(s))
+    }
+    if vm.find_prop(s, was.key) != NONE { return }
+    vm.push_prop(s, Prop { key: was.key, value: was.value, setter: was.setter, flags: was.flags & F_ACCESSOR })
+    // machine code of the library that looks for it by its name goes the usual way
+    vm.jit_outdate()
+}
+
+/// The object with what the library keeps of `o`, or NONE.
+priv fn Vm.stand_in_of(vm: Vm, o: u32) -> u32 {
+    let changed = vm.objs[vm.intr_in(0, I_KEPT_CHANGED).to_u64()].elems.view_of()
+    let i: u64 = 0
+    while i + 1 < changed.len() {
+        if changed[i].get() is .Obj(q) && q == o && changed[i + 1].get() is .Obj(s) { return s }
+        i += 2
+    }
+    NONE
+}
+
+/// Whether function `proto` is the library's, and a program has replaced or removed a method with this name.
+pub fn Vm.is_kept(vm: Vm, proto: u32, key: PropKey) -> bool {
+    let list = vm.intr_in(0, I_KEPT_CHANGED)
+    if list == NONE { return false }
+    let changed = vm.objs[list.to_u64()].elems.view_of()
+    if changed.len() == 0 || !vm.is_library(proto) || vm.stands_in(proto) { return false }
+    let i: u64 = 1
+    while i < changed.len() {
+        if changed[i].get() is .Obj(s) && vm.find_prop(s, key) != NONE { return true }
+        i += 2
+    }
+    false
+}
+
+/// What the library finds for `key` of `v` instead of what a program has put there. None where nothing was changed on the way.
+/// To be asked when `is_kept`.
+pub fn Vm.kept_method(mut vm: Vm, v: Value, key: PropKey, receiver: Value) -> Option<Value> needs { Io } fails { Throw } {
+    let cur = match v {
+        .Obj(o) => o,
+        _ => { let (s, slot) = vm.prim_shape(v); if s == NO_SHAPE { return .None }; vm.intr[slot] },
+    }
+    while cur != NONE {
+        if !(match key { .Atom(a) => vm.plain_key(cur, a), .Sym(_) => kind_class(vm.objs[cur.to_u64()].kind) != NONE, _ => false }) { return .None }
+        let s = vm.stand_in_of(cur)
+        if s != NONE {
+            let at = vm.find_prop(s, key)
+            if at != NONE {
+                let p = vm.prop_at(s.to_u64(), at.to_u64())
+                if p.flags & F_ACCESSOR == 0 { return .Some(p.value) }
+                return .Some(if p.value is .Obj(_) { vm.call(p.value, receiver, [])? } else { Value.Undef })
+            }
+        }
+        if vm.find_prop(cur, key) != NONE { return .None }
+        cur = vm.proto_at(cur.to_u64()).obj_id()
+    }
+    .None
+}
+
+/// `v[key]` for the code that runs, if that is the library's and a program has changed such a method.
+pub fn Vm.own_method(mut vm: Vm, v: Value, key: PropKey) -> Option<Value> needs { Io } fails { Throw } { vm.own_method_for(v, key, v)? }
+
+/// The same, where an accessor is called for `receiver`.
+pub fn Vm.own_method_for(mut vm: Vm, v: Value, key: PropKey, receiver: Value) -> Option<Value> needs { Io } fails { Throw } {
+    if v.is_nullish() || vm.frames.len() == 0 || !vm.is_kept(vm.frames[vm.frames.len() - 1].proto, key) { return .None }
+    // a built-in function that another one calls, as a job of a promise does, is not called by the library
+    let (n, at) = (vm.natives.len(), vm.frames.len().to_u32())
+    if n > 1 && vm.natives[n - 1].at == at && vm.natives[n - 2].at == at && calls_only(vm.natives[n - 2].id) { return .None }
+    vm.kept_method(v, key, receiver)?
+}
+
+/// GetV for what a built-in function looks for by itself, for the code that called it.
+pub fn Vm.get_here(mut vm: Vm, v: Value, key: PropKey) -> Value needs { Io } fails { Throw } {
+    if vm.own_method(v, key)? is .Some(m) { return m }
+    vm.get_v(v, key)?
+}

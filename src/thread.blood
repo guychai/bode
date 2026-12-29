@@ -35,7 +35,9 @@ priv const PR_IMAGE: u64 = 128
 priv const PR_TRIMMED: u64 = 136
 /// The most engines that ran at once since then.
 priv const PR_MOST: u64 = 144
-priv const PR_SIZE: u64 = 152
+/// Who waits at shared memory (waits.blood).
+priv const PR_WAITS: u64 = 152
+priv const PR_SIZE: u64 = 160
 
 // A thread: the condition it waits at, its next engine, the block above, the size of its stack.
 priv const TH_COND: u64 = 0
@@ -182,8 +184,23 @@ pub fn Vm.fd_closing(mut vm: Vm, fd: i64) -> bool needs { Io } {
         if i == peek64(vm.node.own.job + EN_CONTROL) { vm.hears_no_more() }
         vm.fd_forget(i)
     }
-    true
+    // (a number that was free until the pool took it)
+    vm.node.pool.block == 0 || i != peek64(vm.node.pool.block + PB_EVENT)
 }
+
+/// A program may close what another engine opened: `mine` makes the descriptor this engine's, before it is closed. Without, it is left open when the
+/// thread ends.
+pub fn Vm.fd_own(mut vm: Vm, fd: i64, mine: bool) needs { Io } {
+    let p = vm.node.own.process
+    if p == 0 || fd < 0 || fd.to_u64() >= FDS_MOST { return }
+    let i = fd.to_u64()
+    if vm.node.own.job == 0 { if mine { vm.fd_mark(i, 0) } }
+    else if mine { vm.fd_opened(fd) }
+    else if i / 64 < vm.node.own.fds.len() && vm.node.own.fds[i / 64] & (1u64 << (i % 64).to_u32()) != 0 { vm.fd_forget(i) }
+}
+
+/// Whether some thread has the descriptor. The one that opened it may have it in its own list still when another one has closed it.
+priv fn fd_noted(p: u64, i: u64) -> bool needs { Native, std.Unsafe } { i >= peek64(p + PR_FDS_LEN) || peek8(peek64(p + PR_FDS) + i) != 0 }
 
 /// The descriptor is not this thread's any more.
 priv fn Vm.fd_forget(mut vm: Vm, i: u64) needs { Native, std.Unsafe } {
@@ -357,6 +374,7 @@ priv fn Vm.release(mut vm: Vm) needs { Io } {
     for (slot, _) in vm.bufs.foreign.entries() { slots.push(slot) }
     for s in slots { vm.drop_bytes(s) }
     vm.napi_forget()
+    vm.release_waits()
     vm.release_shared()
     vm.release_addons()
     if !vm.node.slow { vm.hears_no_more() }
@@ -364,7 +382,7 @@ priv fn Vm.release(mut vm: Vm) needs { Io } {
         let w = vm.node.own.fds[i]
         let k: u64 = 0
         while w != 0 {
-            if w & 1 != 0 { vm.fd_mark(i * 64 + k, 0); let _ = try Libc.close((i * 64 + k).to_i32()) }
+            if w & 1 != 0 && fd_noted(vm.node.own.process, i * 64 + k) { vm.fd_mark(i * 64 + k, 0); let _ = try Libc.close((i * 64 + k).to_i32()) }
             w = w >> 1
             k += 1
         }
@@ -446,6 +464,21 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         vm.zone_changed()
     }
     vm.node.own.process
+}
+
+/// The list of those who wait at shared memory, 0 if nothing was shared yet.
+@inline
+pub fn Vm.waits_list(vm: Vm) -> u64 needs { Io } { if vm.node.own.process == 0 { 0 } else { peek64(vm.node.own.process + PR_WAITS) } }
+/// Makes that list.
+pub fn Vm.waits_begin(mut vm: Vm) needs { Io } {
+    let p = vm.process_block()
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    if peek64(p + PR_WAITS) == 0 {
+        let w = Native.calloc(1, WL_SIZE)
+        let _ = Native.mutex_init(w, 0)
+        poke64(p + PR_WAITS, w)
+    }
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
 }
 
 /// The block of native addons, which is made here if no engine has one.
