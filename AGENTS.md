@@ -79,7 +79,6 @@ node tools/wasmfuzz.mjs                                   # random WebAssembly m
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
-node tools/gen_warm.mjs ./bode                            # not a test: what an engine made from a template has compiled ahead; after large changes of what `lib/` runs at a worker's start
 ```
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
