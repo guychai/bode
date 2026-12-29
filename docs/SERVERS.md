@@ -258,3 +258,6 @@ Taken on 2026-12-29 with values of 8 bytes in objects (`feat/merge-3`), without 
 What the dead leave to be done is spread over stops, now every 4,000 allocations rather than every 20,000. In Express a stop took up to 0.7 ms at one request in a hundred, which was the 99th percentile;
 now it is 0.15 ms at most. The work of all of them together is the same. A collection takes 1.2 ms rather than 1.45, as the keys of shapes that share a table are visited once. 1.1 ms of that is marking 21,000 objects,
 every 820 requests: that could only be cut up with a write barrier. `tsc` takes 283 MB with the branches and 266 without, for the same time.
+
+A later idea for those 17 MB: they are the state that branches not yet taken begin with (`Later`, `Inner`, copies of `Level`) and that of the functions in each piece (`JitFun.bodies`), in many small vectors. Exits
+are packed to 20 bytes (`jit_exits.blood`), and these could be likewise. Putting off branches only in pieces of more than 4 KB was tried: it saved nothing, and the code of webpack grew from 15 to 22 MB.
