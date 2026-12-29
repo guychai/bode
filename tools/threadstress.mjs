@@ -1,6 +1,6 @@
 // Starts and ends workers of many kinds all the time, and looks whether anything is left of them. With threads, and with processes for comparison:
 //
-//   BODE_THREADS=1 ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons | starts]
+//   ./bode --expose-gc tools/threadstress.mjs [seconds] [how many at once] [seed] [addons | starts]
 //
 // With `addons` half of them use the native addons of tests/addons, which `node tools/addontest.mjs` builds, and node:ffi with --experimental-ffi. The
 // addons' accounts of what they made and freed have to come out even.
