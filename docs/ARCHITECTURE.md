@@ -47,6 +47,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `b_*.blood` | Built-in modules (object+function, array+error, string, number+boolean+symbol+math) |
 | `proxy.blood` | Proxy exotic objects: the 13 traps with invariant checks, `Proxy`, `Proxy.revocable` |
 | `bigint.blood` | BigInt heap (`vm.bigints`, cells of `std.bigint.BigInt`) and BigInt abstract ops |
+| `bigint_halves.blood` | Division, texts and parsing of large BigInts by halves, on top of the multiplication of `std.bigint`; `tools/bigintfuzz.mjs` compares them with Node |
 | `b_math.blood` | `Math.sin`, `log`, `cbrt`, `hypot` and the others that are calculated in steps, after fdlibm |
 | `b_bigint.blood` | `BigInt` constructor and prototype |
 | `b_iterator.blood` | `Iterator` global, iterator helpers (native state machines, `Kind.IterHelper`) |
@@ -269,6 +270,11 @@ take very different amounts:
   Use `TryStartBelow` when the value on top is consumed inside the protected code.
 
 ## Built-ins
+
+- **The library's globals:** Node's own code does not notice when a program replaces `Promise`, `setTimeout` or `Map`. Once the library is loaded, `sys.keepGlobals()` lets the global names
+  in its functions mean the values of that time (`Vm.keep_globals`). That is for names only: a method that a program replaces on a prototype, or a property that it puts on `Object.prototype`, does
+  reach the library. Tables that are asked with a program's keys, and objects of options, therefore have `__proto__: null`.
+- **Texts of dates** (`date_text.blood`): `Date.parse` tries the format of the standard first, and then reads everything else after the rules of V8's old parser.
 
 A native function is `Kind.Native { id }`. Ids are grouped in ranges of 100 (`N_OBJECT=100`,
 `N_ARRAY=300`, …, see builtins.blood). `call_native` routes each range to that module's
@@ -509,7 +515,8 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
-  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`.
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`, or
+  through the dispatcher that a program that uses the package undici gives, for one request or for all (`dispatcher.js`).
   `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
@@ -668,7 +675,8 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
   them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
   and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
-- **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex.
+- **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex. `Atomics.waitAsync` (`src/waits.blood`): the process has one list of all who
+  wait so, by the number of the buffer, which stands in its memory, since each engine has it at another address. `notify` takes them from there and wakes their loops.
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
   relies on that gives up the rights of root. `tools/roottest.sh`, which needs root, compares it with Node.
 - **`terminate()`** sets a word in shared memory, and sends a message in case the thread waits for something to do. The engine looks at that
@@ -1776,6 +1784,10 @@ of children come last in a turn either way.
   using `import()` get their real path through `--script-path`.
 - `tests/test262/passing.txt` is the committed baseline. Run `--compare` before committing an
   engine change, and refresh the baseline with `--save` when the pass count goes up.
+- `node tools/suitetest.mjs [names]` runs the test suites of npm packages, as their authors run them, first with Node and then with bode, and prints each test whose result
+  is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
+  the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
+  with both programs.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong

@@ -1,0 +1,304 @@
+/// Dates in texts of all kinds, as V8 reads them: what is not in the format of the standard goes through rules that take most of what people write, and much that nobody does.
+/// The order of the rules decides what a text means, and programs depend on it (`Date.parse('1/2/3 4:5:6:7 pm')`), so it is that of V8 (dateparser.h, dateparser-inl.h; NOTICE).
+namespace bode
+
+/// Kinds of pieces: the end, a number, a sign or another character of its own, a word, white space, and all else.
+priv const DT_END: u32 = 0
+priv const DT_NUMBER: u32 = 1
+priv const DT_SIGN: u32 = 2
+priv const DT_WORD: u32 = 3
+priv const DT_SPACE: u32 = 4
+priv const DT_OTHER: u32 = 5
+/// A text of the standard's format with something wrong in its time: no date at all.
+priv const DT_WRONG: u32 = 6
+
+/// What a word can mean.
+priv const DW_NOTHING: u32 = 0
+priv const DW_MONTH: u32 = 1
+priv const DW_HALF: u32 = 2
+priv const DW_ZONE: u32 = 3
+priv const DW_TIME: u32 = 4
+
+const DATE_WORDS: [(str, u32, i64); 27] = [
+    ("jan", DW_MONTH, 1), ("feb", DW_MONTH, 2), ("mar", DW_MONTH, 3), ("apr", DW_MONTH, 4), ("may", DW_MONTH, 5), ("jun", DW_MONTH, 6),
+    ("jul", DW_MONTH, 7), ("aug", DW_MONTH, 8), ("sep", DW_MONTH, 9), ("oct", DW_MONTH, 10), ("nov", DW_MONTH, 11), ("dec", DW_MONTH, 12),
+    ("am", DW_HALF, 0), ("pm", DW_HALF, 12), ("ut", DW_ZONE, 0), ("utc", DW_ZONE, 0), ("z", DW_ZONE, 0), ("gmt", DW_ZONE, 0),
+    ("cdt", DW_ZONE, -5), ("cst", DW_ZONE, -6), ("edt", DW_ZONE, -4), ("est", DW_ZONE, -5), ("mdt", DW_ZONE, -6), ("mst", DW_ZONE, -7),
+    ("pdt", DW_ZONE, -7), ("pst", DW_ZONE, -8), ("t", DW_TIME, 0),
+]
+
+/// A piece. `n`: of a number its value, of a sign its character, of a word what goes with `word`. `len`: how many characters.
+@derive(Copy)
+priv struct DatePiece { kind: u32 = DT_END, n: i64 = 0, len: u64 = 0, word: u32 = DW_NOTHING }
+
+priv fn DatePiece.is_sign(p: DatePiece, c: i64) -> bool { p.kind == DT_SIGN && p.n == c }
+priv fn DatePiece.plus_or_minus(p: DatePiece) -> bool { p.is_sign(43) || p.is_sign(45) }
+priv fn DatePiece.digits(p: DatePiece, n: u64) -> bool { p.kind == DT_NUMBER && p.len == n }
+priv fn DatePiece.is_z(p: DatePiece) -> bool { p.kind == DT_WORD && p.word == DW_ZONE && p.len == 1 }
+/// Thousandths of a second from the digits after the point.
+priv fn DatePiece.thousandths(p: DatePiece) -> i64 {
+    let v = p.n
+    if p.len == 1 { return v * 100 }
+    if p.len == 2 { return v * 10 }
+    for _ in 3..std.num.min(p.len, 9) { v = v / 10 }
+    v
+}
+
+/// The numbers found so far, and what the words said about them. -1 is for nothing.
+priv struct DateText {
+    text: [u16]
+    at: u64 = 0
+    /// The piece that comes next.
+    peek: DatePiece = DatePiece {}
+    day: [i64; 3] = [1; 3]
+    days: u64 = 0
+    month: i64 = -1
+    iso: bool = false
+    time: [i64; 4] = [0; 4]
+    times: u64 = 0
+    /// 0 or 12, of am and pm.
+    half: i64 = -1
+    /// Of the offset from UTC.
+    sign: i64 = 0
+    hour: i64 = -1
+    minute: i64 = -1
+}
+
+/// 0 behind the end.
+priv fn DateText.char(d: DateText) -> u16 { if d.at < d.text.len() { d.text[d.at] } else { 0 } }
+
+priv fn in_word(c: u16) -> bool { c >= 65 && !is_js_whitespace(c) }
+
+/// Reads the piece at `at`.
+priv fn DateText.scan(mut d: DateText) -> DatePiece {
+    if d.at >= d.text.len() { return DatePiece {} }
+    let from = d.at
+    let c = d.char()
+    if is_digit16(c) {
+        while d.char() == 48 { d.at += 1 }
+        let (v, k): (i64, u64) = (0, 0)
+        while is_digit16(d.char()) {
+            if k < 9 { v = v * 10 + (d.char() - 48).to_i64() }
+            k += 1
+            d.at += 1
+        }
+        return DatePiece { kind: DT_NUMBER, n: v, len: d.at - from }
+    }
+    if c == 58 || c == 45 || c == 43 || c == 46 || c == 41 {
+        d.at += 1
+        return DatePiece { kind: DT_SIGN, n: c.to_i64(), len: 1 }
+    }
+    if in_word(c) {
+        while in_word(d.char()) { d.at += 1 }
+        let (word, n) = date_word(d.text[from..d.at])
+        return DatePiece { kind: DT_WORD, n, len: d.at - from, word }
+    }
+    if is_js_whitespace(c) {
+        d.at += 1
+        return DatePiece { kind: DT_SPACE, len: 1 }
+    }
+    // what is in parentheses does not count
+    let depth: i64 = 0
+    loop {
+        let x = d.char()
+        if x == 40 { depth += 1 } else if x == 41 { depth -= 1 }
+        d.at += 1
+        if depth <= 0 || d.char() == 0 { break }
+    }
+    DatePiece { kind: DT_OTHER, len: 1 }
+}
+
+/// Only months may go on after their first three letters.
+priv fn date_word(u: [u16]) -> (u32, i64) {
+    for (name, word, n) in DATE_WORDS {
+        let w: [u8] = name
+        if u.len() < w.len() || (u.len() > w.len() && word != DW_MONTH) { continue }
+        let same = true
+        for k in 0..w.len() { if (u[k] | 32) != w[k].to_u16() { same = false } }
+        if same { return (word, n) }
+    }
+    (DW_NOTHING, 0)
+}
+
+priv fn DateText.next(mut d: DateText) -> DatePiece {
+    let p = d.peek
+    d.peek = d.scan()
+    p
+}
+
+priv fn DateText.skip(mut d: DateText, c: i64) -> bool {
+    if !d.peek.is_sign(c) { return false }
+    let _ = d.next()
+    true
+}
+
+priv fn DateText.add_day(mut d: DateText, n: i64) -> bool {
+    if d.days == 3 { return false }
+    d.day[d.days] = n
+    d.days += 1
+    true
+}
+
+priv fn DateText.add_time(mut d: DateText, n: i64) -> bool {
+    if d.times == 4 { return false }
+    d.time[d.times] = n
+    d.times += 1
+    true
+}
+
+/// The last part of a time: all after it are 0.
+priv fn DateText.end_time(mut d: DateText, n: i64) { let _ = d.add_time(n); d.times = 4 }
+
+/// Whether `n` can be the next part of a time that has begun.
+priv fn DateText.wants_time(d: DateText, n: i64) -> bool { (d.times == 1 && n < 60) || (d.times == 2 && n < 60) || (d.times == 3 && n < 1000) }
+
+priv fn DateText.set_zone(mut d: DateText, hours: i64) {
+    d.sign = if hours < 0 { -1 } else { 1 }
+    d.hour = hours * d.sign
+    d.minute = 0
+}
+
+/// The format of the standard, as far as the text goes along with it. Gives the first piece that is left for the other rules: the end if all is done.
+priv fn DateText.standard(mut d: DateText) -> DatePiece {
+    let wrong = DatePiece { kind: DT_WRONG }
+    if d.peek.plus_or_minus() {
+        let sign = d.next()
+        if !d.peek.digits(6) { return sign }
+        let year = d.next().n
+        if sign.n == 45 && year == 0 { return sign }
+        let _ = d.add_day(if sign.n == 45 { -year } else { year })
+    } else if d.peek.digits(4) { let _ = d.add_day(d.next().n) } else { return d.next() }
+    if d.skip(45) {
+        if !d.peek.digits(2) || d.peek.n < 1 || d.peek.n > 12 { return d.next() }
+        let _ = d.add_day(d.next().n)
+        if d.skip(45) {
+            if !d.peek.digits(2) || d.peek.n < 1 || d.peek.n > 31 { return d.next() }
+            let _ = d.add_day(d.next().n)
+        }
+    }
+    if d.peek.kind == DT_WORD && d.peek.word == DW_TIME {
+        let _ = d.next()
+        if !d.peek.digits(2) || d.peek.n > 24 { return wrong }
+        // (24:00 is the end of the day)
+        let most: i64 = if d.peek.n == 24 { 0 } else { 59 }
+        let _ = d.add_time(d.next().n)
+        if !d.skip(58) || !d.peek.digits(2) || d.peek.n > most { return wrong }
+        let _ = d.add_time(d.next().n)
+        if d.skip(58) {
+            if !d.peek.digits(2) || d.peek.n > most { return wrong }
+            let _ = d.add_time(d.next().n)
+            if d.skip(46) {
+                if d.peek.kind != DT_NUMBER || (most == 0 && d.peek.n > 0) { return wrong }
+                let _ = d.add_time(d.next().thousandths())
+            }
+        }
+        if d.peek.is_z() { let _ = d.next(); d.set_zone(0) } else if d.peek.plus_or_minus() {
+            d.sign = if d.next().n == 45 { -1 } else { 1 }
+            if d.peek.digits(4) {
+                let n = d.next().n
+                d.hour = n / 100
+                d.minute = n % 100
+            } else {
+                if !d.peek.digits(2) { return wrong }
+                d.hour = d.next().n
+                if !d.skip(58) || !d.peek.digits(2) { return wrong }
+                d.minute = d.next().n
+            }
+            if d.hour > 23 || d.minute > 59 { return wrong }
+        }
+        if d.peek.kind != DT_END { return wrong }
+    } else if d.peek.kind != DT_END { return d.next() }
+    // a day alone is one of UTC, one with a time is local
+    if d.hour < 0 && d.times == 0 { d.set_zone(0) }
+    d.iso = true
+    DatePiece {}
+}
+
+/// All pieces from `first` on. False if this is no date.
+priv fn DateText.others(mut d: DateText, first: DatePiece) -> bool {
+    let p = first
+    let numbers = d.days > 0
+    while p.kind != DT_END {
+        if p.kind == DT_NUMBER {
+            numbers = true
+            let n = p.n
+            if d.skip(58) {
+                if d.skip(58) {
+                    if d.times > 0 { return false }
+                    let _ = d.add_time(n)
+                    let _ = d.add_time(0)
+                } else {
+                    if !d.add_time(n) { return false }
+                    let _ = d.skip(46)
+                }
+            } else if d.skip(46) && d.wants_time(n) {
+                let _ = d.add_time(n)
+                if d.peek.kind != DT_NUMBER { return false }
+                d.end_time(d.next().thousandths())
+            } else if d.hour >= 0 && d.minute < 0 && n < 60 { d.minute = n } else if d.wants_time(n) {
+                d.end_time(n)
+                if !(d.peek.kind == DT_END || d.peek.kind == DT_SPACE || d.peek.is_z() || d.peek.plus_or_minus()) { return false }
+            } else {
+                if !d.add_day(n) { return false }
+                let _ = d.skip(45)
+            }
+        } else if p.kind == DT_WORD {
+            if p.word == DW_HALF && d.times > 0 { d.half = p.n } else if p.word == DW_MONTH {
+                d.month = p.n
+                let _ = d.skip(45)
+            } else if p.word == DW_ZONE && numbers { d.set_zone(p.n) } else if numbers || d.peek.kind == DT_NUMBER { return false }
+        } else if p.plus_or_minus() && ((d.hour == 0 && d.minute == 0) || d.times > 0) {
+            d.sign = if p.n == 45 { -1 } else { 1 }
+            let by = if d.peek.kind == DT_NUMBER { d.next() } else { DatePiece {} }
+            numbers = true
+            if d.peek.is_sign(58) {
+                d.hour = by.n
+                d.minute = -1
+            } else if by.len == 1 || by.len == 2 {
+                d.hour = by.n
+                d.minute = 0
+            } else if by.len == 3 || by.len == 4 {
+                d.hour = by.n / 100
+                d.minute = by.n % 100
+            } else { return false }
+        } else if (p.plus_or_minus() || p.is_sign(41)) && numbers { return false }
+        p = d.next()
+    }
+    true
+}
+
+/// The time value of what was found, or NaN.
+priv fn DateText.value(d: DateText) -> f64 needs { Io } {
+    let nan = std.f64.NAN
+    if d.days == 0 { return nan }
+    let is_day = d.day[0] >= 1 && d.day[0] <= 31
+    let (year, month, day) = if d.month < 0 {
+        if d.iso || !is_day { (d.day[0], d.day[1], d.day[2]) } else { (d.day[2], d.day[0], d.day[1]) }
+    } else if !is_day { (d.day[0], d.month, d.day[1]) } else { (d.day[1], d.month, d.day[0]) }
+    if !d.iso { if year >= 0 && year < 50 { year += 2000 } else if year >= 50 && year < 100 { year += 1900 } }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return nan }
+    let (hour, minute, second, ms) = (d.time[0], d.time[1], d.time[2], d.time[3])
+    if d.half >= 0 {
+        if hour > 12 { return nan }
+        hour = hour % 12 + d.half
+    }
+    if (hour > 23 || minute > 59 || second > 59 || ms > 999) && (hour != 24 || minute > 0 || second > 0 || ms > 0) { return nan }
+    let t = make_date(make_day(year.to_f64(), (month - 1).to_f64(), day.to_f64()), make_time(hour.to_f64(), minute.to_f64(), second.to_f64(), ms.to_f64()))
+    if d.sign == 0 { return utc_of_local(t) }
+    let off = std.num.max(d.hour, 0) * 3600 + std.num.max(d.minute, 0) * 60
+    // (32 bits, as there)
+    off = off & 0xFFFFFFFF
+    if off > 0x7FFFFFFF { return nan }
+    t - (off * d.sign * 1000).to_f64()
+}
+
+/// What `Date.parse` gives for a text.
+pub fn parse_date(u: [u16]) -> f64 needs { Io } {
+    let t = parse_iso_date(u)
+    if !std.f64.is_nan(t) { return time_clip(t) }
+    let d = DateText { text: u }
+    d.peek = d.scan()
+    let first = d.standard()
+    if first.kind == DT_WRONG || !d.others(first) { return std.f64.NAN }
+    time_clip(d.value())
+}

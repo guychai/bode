@@ -326,7 +326,8 @@ pub fn Vm.unwind(mut vm: Vm, entry: u64) -> bool needs { Io } {
             vm.frames[fi].pc = h.pc
             vm.frames[fi].env = h.env
             vm.stack.truncate(h.sp.to_u64())
-            vm.stack.push(vm.exc)
+            // (caught: what it refers to must not stay for its sake)
+            vm.stack.push(std.mem.replace(mut vm.exc, .Undef))
             vm.enter_realm(vm.frames[fi].realm)
             return true
         }
@@ -926,6 +927,9 @@ pub fn Vm.exec(mut vm: Vm, entry: u64) -> Value needs { Io } fails { Throw } {
                 if c.shape == vm.realm && c.epoch.to_u64() == vm.global_lex.len() {
                     if c.holder == 1 {
                         if !(vm.global_lex[c.idx.to_u64()] is .Empty) { vm.stack.push(vm.global_lex[c.idx.to_u64()]); continue }
+                    } else if c.holder == 2 {
+                        vm.stack.push(vm.prop_value(vm.intr[I_KEPT_GLOBALS].to_u64(), c.idx.to_u64()))
+                        continue
                     } else {
                         let g = vm.global.to_u64()
                         if c.idx.to_u64() < vm.prop_count(g) {
@@ -1235,21 +1239,23 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .GetGlobalSeen(a) => {
             let ic = vm.new_ic()
             vm.recode(fi, pc, .GetGlobalIc { atom: a, ic })
-            let v = vm.get_global(a, false)?
-            vm.cache_global(ic.to_u64(), a)
+            let own = vm.is_library(pi.to_u32())
+            let v = if own { vm.get_kept(a, false)? } else { vm.get_global(a, false)? }
+            vm.cache_global(ic.to_u64(), a, own)
             vm.stack.push(v)
         },
         .GetGlobalIc { atom, ic } => {
-            let v = vm.get_global(atom, false)?
-            vm.cache_global(ic.to_u64(), atom)
+            let own = vm.is_library(pi.to_u32())
+            let v = if own { vm.get_kept(atom, false)? } else { vm.get_global(atom, false)? }
+            vm.cache_global(ic.to_u64(), atom, own)
             vm.stack.push(v)
         },
         .GetGlobal(a) => {
             vm.recode(fi, pc, .GetGlobalSeen(a))
-            let v = vm.get_global(a, false)?
+            let v = if vm.is_library(pi.to_u32()) { vm.get_kept(a, false)? } else { vm.get_global(a, false)? }
             vm.stack.push(v)
         },
-        .GetGlobalTypeof(a) => { let v = vm.get_global(a, true)?; vm.stack.push(v) },
+        .GetGlobalTypeof(a) => { let v = if vm.is_library(pi.to_u32()) { vm.get_kept(a, true)? } else { vm.get_global(a, true)? }; vm.stack.push(v) },
         .SetGlobal(a) => {
             let v = vm.top()
             let strict = vm.protos[pi].strict
@@ -2650,6 +2656,40 @@ pub fn Vm.iter_close(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
     if !vm.is_callable(ret) { fail vm.throw_type("iterator.return is not a function") }
     let r = vm.call(ret, it, [])?
     if !(r is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
+}
+
+/// Puts aside what the global names mean now, for the library's own code: a program may replace `setTimeout`, `Promise` or `Map` for itself, as
+/// Node's library works with what it took at the start, too. Names that are not there yet are looked up as everywhere.
+pub fn Vm.keep_globals(mut vm: Vm) {
+    let kept = vm.new_object()
+    vm.handles.push(.Obj(kept))
+    let g = vm.global.to_u64()
+    for i in 0..vm.prop_count(g) {
+        let p = vm.prop_at(g, i)
+        if !(p.key is .Atom(_)) { continue }
+        // (getters of the engine put the value on the object they are for)
+        if p.flags & F_ACCESSOR != 0 && !(p.value is .Obj(f) && vm.objs[f.to_u64()].kind is .Closure { .. }) { continue }
+        vm.push_prop(kept, Prop { key: p.key, value: p.value, setter: NONE, flags: p.flags & (F_ACCESSOR | F_LAZY) })
+    }
+    vm.intr[I_KEPT_GLOBALS] = kept
+}
+
+/// `get_global` for code of the library.
+priv fn Vm.get_kept(mut vm: Vm, a: u32, for_typeof: bool) -> Value needs { Io } fails { Throw } {
+    let kept = vm.intr[I_KEPT_GLOBALS]
+    if kept != NONE {
+        let k = vm.key_of_atom(a)
+        let pi = vm.find_prop(kept, k)
+        if pi != NONE {
+            let p = vm.prop_at(kept.to_u64(), pi.to_u64())
+            if p.flags & F_ACCESSOR == 0 { return p.value }
+            let v = vm.call(p.value, .Obj(vm.global), [])?
+            // made only once; it may have been made meanwhile
+            if p.flags & F_LAZY != 0 { vm.put(kept, k, v, 0) }
+            return v
+        }
+    }
+    vm.get_global(a, for_typeof)?
 }
 
 priv fn Vm.get_global(mut vm: Vm, a: u32, for_typeof: bool) -> Value needs { Io } fails { Throw } {

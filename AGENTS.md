@@ -71,6 +71,7 @@ node tools/smoketest.mjs                                  # tests/smoke, also wi
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node
+node tools/suitetest.mjs semver ws                        # the test suites of npm packages themselves, with Node and with bode (tests/suites); needs bubblewrap
 node tools/bloodtest.mjs                                  # what src/ works around in Blood: is it still so? For a new version of Blood
 node tools/lint_src.mjs                                   # what the compiler lets pass in src/, but goes wrong, and places in `vm.jit.words` used twice; the runners above check it first
 node tools/jitfuzz.mjs --count 300                        # random programs with and without the JIT, against Node
@@ -81,6 +82,7 @@ node tools/promisefuzz.mjs --count 100                    # random programs of p
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
 node tools/wasmfuzz.mjs                                   # random WebAssembly modules, likewise
 node tools/mathfuzz.mjs                                   # the functions of Math, powers, and numbers as texts, against Node bit for bit: 300,000 numbers each
+node tools/bigintfuzz.mjs                                 # random BigInts of all sizes, likewise
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser

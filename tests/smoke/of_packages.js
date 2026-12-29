@@ -1,0 +1,248 @@
+// What the test suites of packages found (tools/suitetest.mjs), each in a few lines.
+'use strict';
+const assert = require('node:assert'), fs = require('node:fs'), os = require('node:os'), path = require('node:path'), vm = require('node:vm'), zlib = require('node:zlib');
+const checks = {
+  'a context has its own Error.prepareStackTrace, and else that of the program'() {
+    const context = vm.createContext({}), run = (code) => vm.runInContext(code, context);
+    assert.strictEqual(run('Error.prepareStackTrace = (e, sites) => sites; Array.isArray(new Error("x").stack)'), true);
+    assert.strictEqual(run('{ const o = {}; Error.captureStackTrace(o); Array.isArray(o.stack); }'), true);
+    assert.ok(Array.isArray(run('new Error("read outside")').stack));
+    assert.strictEqual(typeof new Error('of the program').stack, 'string');
+    run('delete Error.prepareStackTrace');
+    Error.prepareStackTrace = () => 'the program';
+    assert.strictEqual(run('new Error("x").stack'), 'the program');
+    delete Error.prepareStackTrace;
+  },
+  async 'a promise keeps more than three properties of its own, added where other objects get them too'() {
+    const names = ['on', 'once', 'off', 'json', 'buffer', 'text'];
+    const kinds = [() => ({}), () => new Map(), () => class {}, () => [], () => ({ a: 1 }), () => ({ b: 1 }), () => ({ c: 1 }), () => ({ d: 1, e: 2 }), () => function () {}.bind()];
+    const dress = (o) => { o.on = 'on'; o.once = 'once'; o.off = 'off'; o.json = 'json'; o.buffer = 'buffer'; o.text = 'text'; return o; };
+    for (let i = 0; i < 3000; i++) {
+      for (const make of kinds) dress(make());
+      let done;
+      const p = dress(new Promise((resolve) => { done = resolve; })), seen = [];
+      p.then(() => seen.push(1));
+      p.then(() => seen.push(2));
+      done();
+      await p;
+      assert.deepStrictEqual([...names.map((name) => p[name]), ...seen], [...names, 1, 2]);
+    }
+  },
+  'process.versions takes more names, as programs do that pass for Electron'() {
+    process.versions.electron = '1.2.3';
+    assert.strictEqual(process.versions.electron, '1.2.3');
+    assert.ok(delete process.versions.electron);
+    assert.throws(() => { process.versions.node = '1'; }, TypeError);
+    assert.throws(() => { process.release.name = 'other'; }, TypeError);
+  },
+  'the ends of texts in UTF-16, and a byte order mark that is none'() {
+    const ends = (encoding, bytes) => { const d = new TextDecoder(encoding); return [d.decode(Uint8Array.from(bytes), { stream: true }), d.decode()]; };
+    assert.deepStrictEqual(ends('utf-16le', [0x3e, 0xd9, 0x3d]), ['', '\ufffd']);
+    assert.deepStrictEqual(ends('utf-16le', [0x41, 0, 0x3d]), ['A', '\ufffd']);
+    assert.deepStrictEqual(ends('gb18030', [0x84, 0x31, 0x95, 0x33, 0x41]), ['\ufeffA', '']);
+  },
+  'clocks go on changing in the far future'() {
+    const { execFileSync } = require('node:child_process');
+    const code = 'for (const y of [1800, 2030, 2095, 2100, 2285, 2300, 6001, 99213]) { console.log(y, new Date(y, 0, 1).getTimezoneOffset(), new Date(y, 6, 1).getTimezoneOffset()); }';
+    const run = (TZ) => `${execFileSync(process.execPath, ['-e', code], { env: { ...process.env, TZ } })}`.trim().split('\n').map((l) => l.split(' ').slice(1).join());
+    assert.deepStrictEqual(run('America/New_York'), ['296,296', ...Array(7).fill('300,240')]);
+    assert.deepStrictEqual(run('Australia/Sydney').slice(1), Array(7).fill('-660,-600'));
+  },
+  async 'fetch sends what a socket takes, and leaves empty parts out'() {
+    const http = require('node:http'), server = http.createServer((q, r) => { let t = ''; q.setEncoding('latin1').on('data', (d) => { t += d; }).on('end', () => r.end(t)); });
+    await new Promise((done) => server.listen(0, done));
+    const post = async (body) => (await fetch(`http://localhost:${server.address().port}/`, { method: 'POST', body, duplex: 'half' })).text();
+    const parts = ['a', '', new Uint8Array(0), new Uint16Array([0x4142]), 'b'];
+    assert.strictEqual(await post(new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } })), 'aBAb');
+    assert.strictEqual(await post((async function* () { yield* ['a', '', new Uint8Array(0), 'b']; })()), 'ab');
+    await assert.rejects(post((async function* () { yield null; })()), (e) => e.cause instanceof TypeError);
+    server.close();
+    server.closeAllConnections();
+  },
+  async 'a worker has nothing of the channel to a parent process'() {
+    const { Worker } = require('node:worker_threads');
+    const code = "require('worker_threads').parentPort.postMessage(['channel', 'connected', 'send', 'disconnect'].filter((k) => k in process));";
+    const seen = (options) => new Promise((done, fail) => { new Worker(code, { eval: true, ...options }).on('message', done).on('error', fail); });
+    assert.deepStrictEqual(await seen(), []);
+    assert.deepStrictEqual(await seen({ env: { NODE_CHANNEL_FD: '3' } }), ['channel', 'connected', 'send', 'disconnect']);
+  },
+  'a Map of many large numbers, and -0n'() {
+    const m = new Map(Array.from({ length: 100000 }, (_, i) => [2n ** 62n + BigInt(i), i]));
+    assert.strictEqual(m.get(2n ** 62n + 77n), 77);
+    assert.ok(new Set([0n]).has(-0n) && !new Set([1n]).has(-1n) && !new Set([1n]).has(1));
+  },
+  async 'a library can stand in for the network at the handle of a socket'() {
+    const net = require('node:net'), socket = new net.Socket(), seen = [];
+    socket.once('connectionAttempt', (...args) => {
+      seen.push(args);
+      const handle = socket._handle;
+      handle.connect = (req, address, port) => { seen.push([address, port]); process.nextTick(() => req.oncomplete(0, handle, req, true, true)); return 0; };
+      handle.readStart = () => 0;
+      handle.getpeername = (out) => { Object.assign(out, { address: '192.0.2.1', port: 7, family: 'IPv4' }); return 0; };
+      handle.shutdown = () => 1;
+    });
+    socket.connect(7, '127.0.0.1');
+    await new Promise((done) => { socket.on('connect', done); });
+    seen.push(socket.remoteAddress);
+    const closed = new Promise((done) => { socket.on('close', done); });
+    socket.resume();
+    socket.push(null);
+    socket.end();
+    await closed;
+    assert.deepStrictEqual(seen, [['127.0.0.1', 7, 4], ['127.0.0.1', 7], '192.0.2.1']);
+  },
+  async 'toArray and map of a stream read from it at once'() {
+    const { Readable } = require('node:stream');
+    for (const read of [(r) => r.toArray(), (r) => r.map((x) => x).toArray(), (r) => r.reduce((a, x) => a + x, '').then((x) => [x])]) {
+      const r = new Readable({ read() {}, encoding: 'utf8' });
+      r.resume();
+      const all = read(r);
+      r.push('x');
+      r.push(null);
+      assert.deepStrictEqual(await all, ['x']);
+    }
+  },
+  'util.getCallSites gives ten'() {
+    const deep = (n) => (n ? deep(n - 1) : require('node:util').getCallSites().length);
+    assert.strictEqual(deep(20), 10);
+  },
+  'dates that people write'() {
+    const same = (text, ...parts) => assert.strictEqual(Date.parse(text), parts.length ? new Date(...parts).getTime() : NaN, text);
+    same('2018-4-1 1:1:1:223', 2018, 3, 1, 1, 1, 1, 223);
+    same('1/2/3 4:5 pm', 2003, 0, 2, 16, 5);
+    same('2020-01-02 ', 2020, 0, 2);
+    same('Sept 5 99, 10:11:12.5', 1999, 8, 5, 10, 11, 12, 500);
+    same('12 (of (the)) March 2001 24:00', 2001, 2, 13);
+    same('2020-01-02T25:00');
+    same('1 2 3 4');
+    same('April 32 2000');
+    assert.strictEqual(Date.parse('Mar 1 2000 EST'), Date.UTC(2000, 2, 1, 5));
+    assert.strictEqual(Date.parse('Mar 1 2000 10:00 GMT+0130'), Date.UTC(2000, 2, 1, 8, 30));
+    for (const text of ['1/1/2000 1:1:1.123456789012345678901234567890', ')2000', '9'.repeat(400), 'a:99999999999:9 +99999999999']) Date.parse(text);
+  },
+  'times with seconds and the name of the zone, as each language has them'() {
+    const at = (locale, more) => new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: 'numeric', second: 'numeric', timeZone: 'UTC', ...more }).format(new Date(Date.UTC(1982, 4, 25, 9, 23, 4)));
+    assert.strictEqual(at('fr', { timeZoneName: 'short' }), '9:23:04 UTC');
+    assert.strictEqual(at('es', { timeZoneName: 'long' }), '9:23:04 (tiempo universal coordinado)');
+  },
+  async 'the library does not take what a program adds to Object.prototype for its own'() {
+    const http = require('node:http'), server = http.createServer((req, res) => { let n = 0; req.on('data', (d) => { n += d.length; }); req.on('end', () => res.end(`${n} ${req.headers.b}`)); });
+    await new Promise((done) => { server.listen(0, '127.0.0.1', done); });
+    const url = `http://127.0.0.1:${server.address().port}/`, warnings = [], warned = (w) => { warnings.push(w); };
+    process.on('warning', warned);
+    Object.defineProperty(Object.prototype, 'added', { value: { by: 'program' }, enumerable: true, configurable: true });
+    try {
+      assert.strictEqual(await (await fetch(url, { headers: { b: 'c' } })).text(), '0 c');
+      const agent = new http.Agent({ keepAlive: true });
+      for (let i = 0; i < 2; i++) assert.strictEqual(await new Promise((done, failed) => { http.get(url, { agent }, (res) => { res.setEncoding('utf8').on('data', done); }).on('error', failed); }), '0 undefined');
+      agent.destroy();
+      new TextDecoder('gbk').decode(new Uint8Array(2));
+      new CloseEvent('close');
+      require('node:tls');
+    } finally { delete Object.prototype.added; }
+    // a body that waits for the other side many times
+    let left = 100;
+    const body = new ReadableStream({ async pull(c) { if (left-- === 0) c.close(); else { await new Promise(setImmediate); c.enqueue(new Uint8Array(200000)); } } });
+    assert.strictEqual(await (await fetch(url, { method: 'POST', body, duplex: 'half' })).text(), '20000000 undefined');
+    await new Promise(setImmediate);
+    process.off('warning', warned);
+    assert.deepStrictEqual(warnings.filter((w) => w.name === 'MaxListenersExceededWarning'), []);
+    server.closeAllConnections();
+    server.close();
+  },
+  'patterns that begin with ^ in all alternatives look only at the start'() {
+    const long = 'ab'.repeat(200000);
+    for (const [re, found] of [[/^x|^y/, false], [/^(?:x|ab)/, true], [/(?:^x|^ {0,3}ab)/, true], [/^x|b/, true], [/(?:^x)?b/, true], [/(?=^)x|^y/, false], [/(?:^|b)a/, true]]) assert.strictEqual(re.test(long), found, `${re}`);
+    assert.deepStrictEqual('a\nb'.match(/^a|^b/gm), ['a', 'b']);
+    assert.deepStrictEqual('aab'.replace(/^a|^b/g, '-'), '-ab');
+    assert.strictEqual(/(?m:^)b|^x/.test('a\nb'), true);
+    const start = performance.now();
+    for (let i = 0; i < 2000; i++) /^x|^\d+/.test(long);
+    assert.ok(performance.now() - start < 2000, 'takes too long');
+  },
+  'split with a limit'() {
+    const tries = [['a,b,c', ','], ['a,b,c', ''], ['', ','], ['', ''], ['a--b--c--', '--'], ['abc', 'x'], [',,', ',']];
+    for (const [text, by] of tries) for (const most of [0, 1, 2, 3, 4, 1.9, -1, 2 ** 32 + 1, undefined]) {
+      assert.deepStrictEqual(text.split(by, most), text.split(by).slice(0, most === undefined ? undefined : most >>> 0), `${text} ${by} ${most}`);
+    }
+    assert.strictEqual(Array.from({ length: 100 }, (_, i) => i).join().split(',', 70).length, 70);
+  },
+  async 'zlib: a write of nothing between two flushes makes the second one count'() {
+    const z = zlib.createDeflateRaw(), out = [], { Z_SYNC_FLUSH } = zlib.constants;
+    z.on('data', (d) => out.push(d));
+    for (const step of [(f) => z.write('data', f), (f) => z.flush(Z_SYNC_FLUSH, f), (f) => z.write(Buffer.alloc(0), f), (f) => z.flush(Z_SYNC_FLUSH, f), (f) => z.flush(Z_SYNC_FLUSH, f)]) await new Promise(step);
+    assert.strictEqual(Buffer.concat(out).toString('hex'), '4a492c4904000000ffff000000ffff');
+  },
+  async 'a blob over a file is read later than it is asked for'() {
+    const file = path.join(os.tmpdir(), `bode-blob-${process.pid}`);
+    fs.writeFileSync(file, Buffer.alloc(200000, 1));
+    try {
+      assert.strictEqual((await (await fs.openAsBlob(file)).arrayBuffer()).byteLength, 200000);
+      const read = (await fs.openAsBlob(file)).arrayBuffer();
+      fs.writeFileSync(file, 'other');
+      await assert.rejects(read, { name: 'NotReadableError' });
+    } finally { fs.unlinkSync(file); }
+  },
+  'names of a pattern in catch cannot be read before they are bound'() {
+    const early = { name: 'ReferenceError', message: "Cannot access 'a' before initialization" };
+    assert.throws(() => { try { throw 42; } catch ({ [a]: a }) { return a; } }, early);
+    assert.throws(() => { try { throw { b: 1 }; } catch ({ x = a, a }) { return x; } }, early);
+    assert.throws(() => { try { throw {}; } catch ({ x = eval('a'), a }) { return x; } }, early);
+    assert.throws(() => { try { throw {}; } catch ({ x = (a = 3), a }) { return x; } }, early);
+    const read = (e) => { try { throw e; } catch ([x = () => a, a = 5, b = a]) { return [x(), a, b]; } };
+    for (let i = 0; i < 300; i++) assert.deepStrictEqual(read([undefined, i]), [i, i, i]);
+  },
+  async 'the library goes on when a program replaces global functions and classes'() {
+    const names = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'queueMicrotask', 'Promise', 'Map', 'Set', 'WeakMap', 'Array', 'Object', 'Symbol', 'Date', 'Error', 'Reflect', 'Number', 'Math', 'Uint8Array', 'Function'];
+    const real = Object.fromEntries(names.map((n) => [n, globalThis[n]])), { defineProperty, getOwnPropertyDescriptor } = Object;
+    const old = names.map((n) => getOwnPropertyDescriptor(globalThis, n));
+    const http = require('node:http'), { execFile } = require('node:child_process'), later = real.setTimeout;
+    const work = (done, fail) => {
+      const server = http.createServer((q, r) => { r.setTimeout(1000); r.end('hello'); }).listen(0, () => {
+        http.get({ port: server.address().port, timeout: 1000 }, (r) => {
+          let text = '';
+          r.on('data', (d) => { text += d; }).on('end', () => { server.close(); execFile(process.execPath, ['-p', '1+1'], { timeout: 60000 }, (e, out) => { if (e) fail(e); else done([text, `${out}`.trim()]); }); });
+        }).on('error', fail);
+      });
+    };
+    const result = await new Promise((done, fail) => {
+      names.forEach((n) => defineProperty(globalThis, n, { __proto__: null, configurable: true, writable: true, value() { throw new real.Error(`${n} of the program`); } }));
+      const back = (f) => (x) => { names.forEach((n, i) => defineProperty(globalThis, n, old[i])); f(x); };
+      later(() => { work(back(done), back(fail)); }, 1);
+    });
+    assert.deepStrictEqual(result, ['hello', '2']);
+  },
+  /** undici: an answer that refuses a request early ends before the other side can object to the body that never came. */
+  async 'an early answer over HTTP/2'() {
+    // made for this test alone
+    const key = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMJmg+eXuWBvmFv/f\nrYsGndwaWPWcmUlfAq4xwvUDHQuhRANCAAQUVus/0DTGjUMFw78fvMrRyv1thPtF\nclQPj7KPfo7cO6/JaK9FTEegYY9+ap8KR+DI145j7UY56V1vbSpZ+0+h\n-----END PRIVATE KEY-----', cert = '-----BEGIN CERTIFICATE-----\nMIIBfjCCASWgAwIBAgIUM0hgqtqoMmrayTkf1iH4ylaVh8owCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyOTExNTIyOVoYDzIxMjYxMjA1\nMTE1MjI5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQUVus/0DTGjUMFw78fvMrRyv1thPtFclQPj7KPfo7cO6/JaK9FTEeg\nYY9+ap8KR+DI145j7UY56V1vbSpZ+0+ho1MwUTAdBgNVHQ4EFgQUXXTP2mJdD2Qp\nGn6J7K5wRNvOAhkwHwYDVR0jBBgwFoAUXXTP2mJdD2QpGn6J7K5wRNvOAhkwDwYD\nVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBUt9j0jn0PqzdjbCqCCTW2\nj7HZEDMGdIcIfi+opE/zTwIgEtq6W2loZKYm3tYtgcUgPM62DSowe2+GBGha8u1z\ndsU=\n-----END CERTIFICATE-----';
+    const http2 = require('http2'), { once } = require('events');
+    const server = http2.createSecureServer({ key, cert }, () => {});
+    server.on('checkContinue', (request, response) => { response.writeHead(401); response.end('denied'); });
+    await once(server.listen(0), 'listening');
+    const client = http2.connect(`https://localhost:${server.address().port}`, { rejectUnauthorized: false });
+    const stream = client.request({ ':method': 'POST', 'content-length': '1024', 'expect': '100-continue' }, { endStream: false });
+    let text = '';
+    stream.on('response', () => stream.end());
+    stream.setEncoding('utf8').on('data', (d) => { text += d; });
+    await once(stream, 'close');
+    assert.deepStrictEqual([text, stream.rstCode], ['denied', 0]);
+    client.destroy();
+    server.close();
+  },
+  /** undici: a table with wide signs. */
+  'the width of signs'() {
+    const { Console } = require('console'), { Writable } = require('stream');
+    let out = '';
+    new Console(new Writable({ write(c, e, done) { out += c; done(); } })).table(['\u274c', '\u00a9', 'e\u0301', '\u{1f600}', '\u6f22']);
+    assert.deepStrictEqual(out.split('\n').slice(3, 8).map((l) => l.slice(l.lastIndexOf("'") + 1)), ['   \u2502', '    \u2502', '    \u2502', '   \u2502', '   \u2502']);
+  },
+  /** undici: the URL of a blob with a fragment. */
+  'URLs of blobs'() {
+    const { resolveObjectURL, Blob } = require('buffer'), url = URL.createObjectURL(new Blob(['abc']));
+    assert.deepStrictEqual([url, `${url}#a`, `${url}?b`, `${url}/c`, 'blob:x', 'no'].map((u) => resolveObjectURL(u)?.size), [3, 3, 3, undefined, undefined, undefined]);
+    URL.revokeObjectURL(`${url}#a`);
+    assert.strictEqual(resolveObjectURL(url), undefined);
+  },
+};
+(async () => { for (const [name, check] of Object.entries(checks)) { try { await check(); } catch (e) { process.exitCode = 1; console.log(`${name}: ${e.stack}`); } } })();
