@@ -212,5 +212,37 @@ const checks = {
     });
     assert.deepStrictEqual(result, ['hello', '2']);
   },
+  /** undici: an answer that refuses a request early ends before the other side can object to the body that never came. */
+  async 'an early answer over HTTP/2'() {
+    // made for this test alone
+    const key = '-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgMJmg+eXuWBvmFv/f\nrYsGndwaWPWcmUlfAq4xwvUDHQuhRANCAAQUVus/0DTGjUMFw78fvMrRyv1thPtF\nclQPj7KPfo7cO6/JaK9FTEegYY9+ap8KR+DI145j7UY56V1vbSpZ+0+h\n-----END PRIVATE KEY-----', cert = '-----BEGIN CERTIFICATE-----\nMIIBfjCCASWgAwIBAgIUM0hgqtqoMmrayTkf1iH4ylaVh8owCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyOTExNTIyOVoYDzIxMjYxMjA1\nMTE1MjI5WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQUVus/0DTGjUMFw78fvMrRyv1thPtFclQPj7KPfo7cO6/JaK9FTEeg\nYY9+ap8KR+DI145j7UY56V1vbSpZ+0+ho1MwUTAdBgNVHQ4EFgQUXXTP2mJdD2Qp\nGn6J7K5wRNvOAhkwHwYDVR0jBBgwFoAUXXTP2mJdD2QpGn6J7K5wRNvOAhkwDwYD\nVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiBUt9j0jn0PqzdjbCqCCTW2\nj7HZEDMGdIcIfi+opE/zTwIgEtq6W2loZKYm3tYtgcUgPM62DSowe2+GBGha8u1z\ndsU=\n-----END CERTIFICATE-----';
+    const http2 = require('http2'), { once } = require('events');
+    const server = http2.createSecureServer({ key, cert }, () => {});
+    server.on('checkContinue', (request, response) => { response.writeHead(401); response.end('denied'); });
+    await once(server.listen(0), 'listening');
+    const client = http2.connect(`https://localhost:${server.address().port}`, { rejectUnauthorized: false });
+    const stream = client.request({ ':method': 'POST', 'content-length': '1024', 'expect': '100-continue' }, { endStream: false });
+    let text = '';
+    stream.on('response', () => stream.end());
+    stream.setEncoding('utf8').on('data', (d) => { text += d; });
+    await once(stream, 'close');
+    assert.deepStrictEqual([text, stream.rstCode], ['denied', 0]);
+    client.destroy();
+    server.close();
+  },
+  /** undici: a table with wide signs. */
+  'the width of signs'() {
+    const { Console } = require('console'), { Writable } = require('stream');
+    let out = '';
+    new Console(new Writable({ write(c, e, done) { out += c; done(); } })).table(['\u274c', '\u00a9', 'e\u0301', '\u{1f600}', '\u6f22']);
+    assert.deepStrictEqual(out.split('\n').slice(3, 8).map((l) => l.slice(l.lastIndexOf("'") + 1)), ['   \u2502', '    \u2502', '    \u2502', '   \u2502', '   \u2502']);
+  },
+  /** undici: the URL of a blob with a fragment. */
+  'URLs of blobs'() {
+    const { resolveObjectURL, Blob } = require('buffer'), url = URL.createObjectURL(new Blob(['abc']));
+    assert.deepStrictEqual([url, `${url}#a`, `${url}?b`, `${url}/c`, 'blob:x', 'no'].map((u) => resolveObjectURL(u)?.size), [3, 3, 3, undefined, undefined, undefined]);
+    URL.revokeObjectURL(`${url}#a`);
+    assert.strictEqual(resolveObjectURL(url), undefined);
+  },
 };
 (async () => { for (const [name, check] of Object.entries(checks)) { try { await check(); } catch (e) { process.exitCode = 1; console.log(`${name}: ${e.stack}`); } } })();
