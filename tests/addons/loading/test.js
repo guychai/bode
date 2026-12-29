@@ -7,7 +7,8 @@ const addon = require('./build/binding.node'), plain = require('./build/plain.no
 
 if (!isMainThread) {
   const { way, shared } = workerData;
-  (way === 'plain' ? plain : addon).busy(shared);
+  const { busy } = way.startsWith('plain') ? plain : addon;
+  if (way.endsWith('throws')) busy(shared, true); else busy(shared);
   fs.writeSync(1, 'WENT ON\n');
 } else if (process.argv[2] === 'call') {
   addon.missing(process.argv[3] === 'c', process.argv[3] === 'c++');
@@ -22,9 +23,10 @@ if (!isMainThread) {
     console.log(kind, r.status, r.stdout, /undefined symbol: \S+/.exec(r.stderr)?.[0]);
   }
   (async () => {
-    for (const way of ['plain', 'v8']) {
+    for (const way of ['plain', 'v8', 'plain throws', 'v8 throws']) {
       const shared = new Int32Array(new SharedArrayBuffer(4));
       const w = new Worker(__filename, { workerData: { way, shared } });
+      w.on('error', (e) => console.log('ERROR', e));
       const end = new Promise((resolve) => w.on('exit', resolve));
       while (Atomics.load(shared, 0) !== 1) await new Promise((resolve) => setTimeout(resolve, 5));
       const over = w.terminate();

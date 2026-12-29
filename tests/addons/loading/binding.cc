@@ -45,6 +45,7 @@ void Busy(const FunctionCallbackInfo<Value>& a) {
   *at = 1;
   while (*at != 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  if (a.Length() > 1) a.GetIsolate()->ThrowException(String::NewFromUtf8Literal(a.GetIsolate(), "thrown too late"));
 }
 }  // namespace
 
