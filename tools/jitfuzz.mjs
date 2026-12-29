@@ -630,7 +630,7 @@ class ObjectMaker {
   datum() { const r = this.r; return r.of(['i', 'i', 'i + 0.5', 'a', 'b', '"s" + i', 'null', 'undefined', 'p', '[i]', '{ k1: i }', '() => i', String(r.int(100))]); }
   attributes() { const r = this.r; let t = ''; for (const n of ['writable', 'enumerable', 'configurable']) if (r.chance(0.7)) t += `, ${n}: ${r.chance(n === 'configurable' ? 0.85 : 0.6)}`; return t; }
   accessor() {
-    const r = this.r, get = r.of(['get() { return this === undefined ? 0 : i0; }', 'get() { return i0 + 1; }', 'get: undefined']), set = r.of(['set(v) { told.push(text(v, 2)); }', 'set: undefined']), x = r.int(3);
+    const r = this.r, get = r.of(['get() { return this === undefined ? 0 : i0; }', 'get() { return i0 + 1; }', 'get: undefined']), set = r.of(['set(v) { if (busy) return; busy = true; try { told.push(text(v, 2)); } finally { busy = false; } }', 'set: undefined']), x = r.int(3);
     return (x === 0 ? get : x === 1 ? set : `${get}, ${set}`) + this.attributes().replace(/, writable: \w+/, '');
   }
   made() {
@@ -962,6 +962,7 @@ function Tested() {} Tested.prototype = Array.prototype;
 const many = {}; for (let i = 0; i < 200; i++) many["k" + i] = i;
 many.count = function (n) { return this.k1 + n; }; many.p = 1; Object.defineProperty(many, "half", { get() { return this.k7 / 2; }, configurable: true });
 const bare = Object.create(null); bare.p = 1; bare.v = 2;
+let busy = false; // (a setter of Object.prototype[4] that pushes would call itself from every push after it: programs that did nothing but overflow the stack, which is deeper in bode)
 let hidden = 1; Object.defineProperty(globalThis, "getter", { get() { if (hidden > 1e6) throw new RangeError("hidden"); return hidden + 1; }, set(v) { hidden = v; }, configurable: true });
 class Own { #n; #m() { return 1; } constructor(n) { this.#n = n; } bump(k) { this.#n += k; return this.#n + this.#m(); } get v() { return this.#n; } static peek(o) { return #n in Object(o) ? o.#n : o.#n; } }
 function rest(a, ...r) { r.push(a); return r.length * 100 + (r[0] | 0) + (r.pop() | 0); }

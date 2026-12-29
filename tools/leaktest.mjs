@@ -54,7 +54,8 @@ const kinds = {
   bigints: () => { let s = BigInt(n++); for (let i = 0; i < 2000; i++) s = (s * 3n + 77n) & 0xffffffffffffn; return s; }, bigint: () => (1n << 200n) + BigInt(n++), number: () => (n++ / 3).toFixed(5), date: () => new Date(n++).toISOString(), localized: () => (1234.5 + n++).toLocaleString('en'), collated: () => 'a'.localeCompare('b'),
   // bytes
   typed: () => new Float64Array(20), typedLong: () => new Uint8Array(5000), buffer: () => Buffer.from('some text'), bufferLong: () => Buffer.alloc(20000), subarray: () => Buffer.from(text).subarray(5, 50).toString(), hex: () => Buffer.from(text).toString('hex'), view: () => new DataView(new ArrayBuffer(16)).getInt8(1),
-  arrayBuffer: () => new ArrayBuffer(100).slice(5), resized: () => { const b = new ArrayBuffer(10, { maxByteLength: 1000 }); b.resize(900); return b; }, moved: () => new ArrayBuffer(100).transfer(200), encoded: () => new TextDecoder().decode(new TextEncoder().encode('some text')),
+  arrayBuffer: () => new ArrayBuffer(100).slice(5), resized: () => { const b = new ArrayBuffer(10, { maxByteLength: 1000 }); b.resize(900); return b; }, moved: () => new ArrayBuffer(100).transfer(200),
+  immutable: () => new Uint8Array(new ArrayBuffer(5000).transferToImmutable()), immutableCopy: () => new ArrayBuffer(200).sliceToImmutable(5), immutableClone: () => structuredClone(new ArrayBuffer(3000).transferToImmutable()), encoded: () => new TextDecoder().decode(new TextEncoder().encode('some text')),
   // what comes later; each gives a promise
   promise: async () => { await null; return [1, 2, 3, 4, 5]; }, promises: () => Promise.all(five.map((v) => Promise.resolve(v))), rejected: () => Promise.reject(new Error('x')).catch((e) => e), chained: () => Promise.resolve(1).then((v) => [v]).then((v) => v).finally(() => {}),
   asyncGenerator: async () => { const all = []; for await (const v of (async function* () { yield 1; yield {}; })()) all.push(v); return all; }, asyncCaught: async () => { try { await Promise.reject(1); } catch { return []; } }, race: () => Promise.race([Promise.resolve(1), new Promise(() => {})]),
@@ -91,7 +92,7 @@ if (args[0] === '--one') {
   for (const a of args) if (!(a in kinds)) { console.error(`no such thing: ${a}`); process.exit(2); }
   const names = args.length ? args : Object.keys(kinds);
   const one = (name, ms) => new Promise((done) => {
-    const child = spawn('/bin/sh', ['-c', 'ulimit -d 3000000 && exec "$@"', 'sh', bin, file, '--one', name, String(ms)], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', 'ulimit -d 3000000 && exec "$@"', 'sh', bin, '--js-immutable-arraybuffer', file, '--one', name, String(ms)], { stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err = (err + d).slice(-300); });
