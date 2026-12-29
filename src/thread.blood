@@ -37,7 +37,9 @@ const PR_BLOCKS: u64 = 192
 const PR_KEEPER: u64 = 200
 const PR_LIVE: u64 = 208
 const PR_PLACES: u64 = 216
-priv const PR_SIZE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
+/// The block of native addons (napi_process.blood), 0 until an engine needs it.
+priv const PR_NATIVE: u64 = PR_PLACES + TEMPLATES * PL_SIZE
+priv const PR_SIZE: u64 = PR_NATIVE + 8
 
 // A thread: the condition it waits at, its next engine, the block above, the size of its stack.
 priv const TH_COND: u64 = 0
@@ -85,6 +87,8 @@ pub struct ThreadState {
     log: bool = false
     /// It ended: nothing of the program runs any more.
     over: bool = false
+    /// How it ended is written down: only addons and the library have something left to do.
+    ended: bool = false
     /// The block of all engines, 0 while there is but one.
     process: u64 = 0
     /// The block of this engine, 0 for the main one.
@@ -112,9 +116,6 @@ pub fn Vm.thread_options(mut vm: Vm) needs { Io } {
 /// Whether this engine is a worker in a thread.
 @inline
 pub fn Vm.in_thread(vm: Vm) -> bool { vm.node.own.job != 0 }
-
-/// What a thread may not do as long as there is one block for calls of C functions in the process (napi_shim.blood).
-pub const NO_C_CALLS: str = "Native addons and node:ffi are not available in worker threads with BODE_THREADS"
 
 /// A variable of the environment. A thread has a copy of its own: the main thread may be changing that of the C library.
 pub fn Vm.env_var(vm: Vm, name: str) -> Option<str> needs { Io } {
@@ -296,8 +297,25 @@ priv fn run_thread(p: u64, job: u64, top: u64, size: u64, from: u64) -> u64 need
         code = vm.run_node()
     }
     if !vm.node.own.over { poke64(job + EN_CODE, code.to_u64()) }
+    vm.last_calls()
     vm.release()
     vm.node.own.template
+}
+
+/// The program has ended, on whichever way, and nothing is left on the stack: addons do what they do at the end of their environment.
+priv fn Vm.last_calls(mut vm: Vm) needs { Io } {
+    if vm.node.napi.enter == 0 { return }
+    vm.node.own.ended = true
+    vm.node.own.over = false
+    vm.terminating = false
+    vm.exc = .Undef
+    vm.deadline = 0.0
+    vm.node.alarm = 0.0
+    vm.node.stop_word = 0
+    vm.heap_full = false
+    vm.heap_limit = 0
+    vm.end_addons()
+    vm.node.own.over = true
 }
 
 /// Gives back what is not freed with the `Vm`: threads, descriptors, mappings, memory known by address only. A new kind of these has to be
@@ -310,11 +328,13 @@ priv fn Vm.release(mut vm: Vm) needs { Io } {
     vm.pool_end()
     vm.sq_close_all()
     vm.pool_give_back()
+    vm.v8_leave_pins()
     let slots: Vec<u32> = []
     for (slot, _) in vm.bufs.foreign.entries() { slots.push(slot) }
     for s in slots { vm.drop_bytes(s) }
     vm.napi_forget()
     vm.release_shared()
+    vm.release_addons()
     for i in 0..vm.node.own.fds.len() {
         let w = vm.node.own.fds[i]
         let k: u64 = 0
@@ -341,11 +361,11 @@ priv fn Vm.release(mut vm: Vm) needs { Io } {
 
 /// The engine ends here: nothing of the program runs any more, handlers and `finally` included.
 pub fn Vm.end_engine(mut vm: Vm, code: i64, signal: u64) -> Throw needs { Io } {
-    if !vm.node.own.over {
+    if !vm.node.own.over && !vm.node.own.ended {
         poke64(vm.node.own.job + EN_CODE, (code & 255).to_u64())
         poke64(vm.node.own.job + EN_SIGNAL, signal)
-        vm.node.own.over = true
     }
+    vm.node.own.over = true
     vm.stop_all()
 }
 
@@ -368,6 +388,7 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         let len = std.num.min(sys_fd_limit(), FDS_MOST)
         let list = Native.calloc(len, 1)
         if list != 0 { poke64(p + PR_FDS, list); poke64(p + PR_FDS_LEN, len) }
+        poke64(p + PR_NATIVE, vm.node.napi.process)
         vm.node.own.process = p
         // M_ARENA_MAX: each heap of the C library keeps some memory for good, and engines take little from it
         let option = Native.dlsym(0, c"mallopt")
@@ -377,6 +398,17 @@ priv fn Vm.process_block(mut vm: Vm) -> u64 needs { Io } {
         vm.zone_changed()
     }
     vm.node.own.process
+}
+
+/// The block of native addons, which is made here if no engine has one.
+pub fn Vm.native_block(vm: Vm) -> u64 needs { Io } {
+    let p = vm.node.own.process
+    if p == 0 { return new_native_process() }
+    let _ = Native.mutex_lock(p + PR_MUTEX)
+    if peek64(p + PR_NATIVE) == 0 { poke64(p + PR_NATIVE, new_native_process()) }
+    let np = peek64(p + PR_NATIVE)
+    let _ = Native.mutex_unlock(p + PR_MUTEX)
+    np
 }
 
 fn put_texts(list: Vec<Vec<u8>>, to: u64) needs { Native, std.Unsafe } {

@@ -12,21 +12,29 @@
 /// - `forward` is a signal handler that hands a signal which hit another thread to the main one.
 /// - `ffi_call` calls a C function with any arguments, for node:ffi, and `ffi_callback` is where the callbacks that
 ///   node:ffi makes come in (node_ffi.blood). They leave as the calls of `napi_*` functions do; `ffi_resume` answers.
+///
+/// There is one library for all engines of the process. What belongs to one of them is in its state block, whose address is in a
+/// thread-local word: `set_state` puts it there for the thread that it is called on, and 0 is for threads that no engine runs on. The word is at a fixed
+/// distance from the thread pointer (the loader's "static TLS"), so finding it takes two loads.
 namespace bode
 
-// The state block of the library, in words.
+// The state block of an engine, in words: the two stacks, the frame of the call to Blood, and what the C function returned.
 pub const ST_MAIN_SP: u64 = 0
 pub const ST_CO_SP: u64 = 1
 pub const ST_FRAME: u64 = 2
 pub const ST_RESULT: u64 = 3
-pub const ST_THREAD: u64 = 4
-pub const ST_TID: u64 = 5
-/// 1 when a fatal error on another thread has to wait for a report, 2 when there was one; then the eventfd plus one.
-pub const ST_FATAL: u64 = 6
-pub const ST_EVENT: u64 = 7
-/// Addresses of the exported functions, in the order of `direct`; the first is napi_fatal_error for threads.
-pub const ST_DIRECT: u64 = 8
-priv const ST_WORDS: u64 = 256
+/// Its v8::Isolate, or 0.
+pub const ST_ISOLATE: u64 = 4
+/// 1 when the process ends: destructors may still call functions of the program.
+pub const ST_STOPPED: u64 = 5
+pub const ST_WORDS: u64 = 8
+
+// Data of the library, in words: the distance of the thread-local word from the thread pointer, which the loader fills in; the block
+// of the process (napi_process.blood); addresses of the exported functions, in the order of `direct`. The first is napi_fatal_error for threads.
+pub const SH_TLS: u64 = 0
+pub const SH_PROCESS: u64 = 1
+pub const SH_DIRECT: u64 = 2
+priv const SH_WORDS: u64 = 256
 
 /// What `enter` and `resume` return when the C function has returned.
 pub const NAPI_RETURNED: u64 = 0xFFFFFFFF
@@ -81,12 +89,21 @@ pub fn Shim.word32(mut s: Shim, v: u64) {
     for i in 0..4u32 { s.code.push_byte(((v >> (i * 8)) & 255).to_u8()) }
 }
 
-/// The last operand, relative to the next instruction, of an instruction about word `w` of the state block.
-priv fn Shim.state(mut s: Shim, op: [u8], w: u64) {
+/// The last operand, relative to the next instruction, of an instruction about word `w` of the library's data.
+priv fn Shim.shared(mut s: Shim, op: [u8], w: u64) {
     s.put(op)
     let next = SHIM_CODE + s.code.len() + 4
     s.word32(SHIM_DATA + SHIM_STATE_AT + w * 8 - next)
 }
+
+/// Loads r11 with the address of the thread's state block.
+priv fn Shim.load_state(mut s: Shim) {
+    s.shared([0x4c, 0x8b, 0x1d], SH_TLS)             // mov r11, [tls]
+    s.put([0x64, 0x4d, 0x8b, 0x1b])                  // mov r11, fs:[r11]
+}
+
+/// An instruction with a register and word `w` of the state block: `mov [r11+w], reg` or, if `load`, the other way round.
+priv fn Shim.state(mut s: Shim, load: bool, reg: u8, w: u64) { s.put([0x49, if load { 0x8b } else { 0x89 }, 0x43 | (reg << 3), (w * 8).to_u8()]) }
 
 /// A jump or call to code already written.
 pub fn Shim.back_to(mut s: Shim, op: [u8], target: u64) {
@@ -96,7 +113,7 @@ pub fn Shim.back_to(mut s: Shim, op: [u8], target: u64) {
 }
 
 priv const SHIM_CODE: u64 = 0x10000
-/// The state block follows the dynamic section.
+/// The data follow the dynamic section.
 pub const SHIM_STATE_AT: u64 = 0x100
 
 /// push rbp, rbx, r12 to r15
@@ -108,23 +125,27 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
     // enter(fn, a, b, c, d)
     s.define("bode_enter")
     s.put(x64_save())
-    s.state([0x48, 0x89, 0x25], ST_MAIN_SP)          // mov [main_sp], rsp
-    s.state([0x48, 0x8b, 0x25], ST_CO_SP)            // mov rsp, [co_sp]
+    s.load_state()
+    s.state(false, RSP, ST_MAIN_SP)
+    s.state(true, RSP, ST_CO_SP)
     s.put([0x48, 0x89, 0xf8])                        // mov rax, rdi
     s.put([0x48, 0x89, 0xf7])                        // mov rdi, rsi
     s.put([0x48, 0x89, 0xd6])                        // mov rsi, rdx
     s.put([0x48, 0x89, 0xca])                        // mov rdx, rcx
     s.put([0x4c, 0x89, 0xc1])                        // mov rcx, r8
     s.put([0xff, 0xd0])                              // call rax
-    s.state([0x48, 0x89, 0x05], ST_RESULT)           // mov [result], rax
+    s.load_state()
+    s.state(false, RAX, ST_RESULT)
     s.put([0xb8, 0xff, 0xff, 0xff, 0xff])            // mov eax, NAPI_RETURNED
+    // back to Blood; r11 is the state block
     let leave = s.code.len()
-    s.state([0x48, 0x8b, 0x25], ST_MAIN_SP)          // mov rsp, [main_sp]
+    s.state(true, RSP, ST_MAIN_SP)
     s.put(x64_restore())
     // resume(frame, status)
     s.define("bode_resume")
     s.put(x64_save())
-    s.state([0x48, 0x89, 0x25], ST_MAIN_SP)
+    s.load_state()
+    s.state(false, RSP, ST_MAIN_SP)
     s.put([0x48, 0x89, 0xfc])                        // mov rsp, rdi
     s.put([0x48, 0x89, 0xf0])                        // mov rax, rsi
     s.put([0x48, 0x83, 0xc4, 0x40])                  // add rsp, 64
@@ -134,26 +155,26 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
     let wrong = s.code.len()
     s.put([0xb8, 0x09, 0x00, 0x00, 0x00, 0xc3])      // mov eax, napi_generic_failure; ret
     let common = s.code.len()
-    s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0]) // mov r11, fs:0
-    s.state([0x4c, 0x3b, 0x1d], ST_THREAD)           // cmp r11, [thread]
-    s.back_to([0x0f, 0x85], wrong)                   // jne wrong
+    s.load_state()
+    s.put([0x4d, 0x85, 0xdb])                        // test r11, r11
+    s.back_to([0x0f, 0x84], wrong)                   // jz wrong
     s.put(x64_save())
     s.put([0x48, 0x83, 0xec, 0x10])                  // sub rsp, 16
     s.put([0xf2, 0x0f, 0x11, 0x04, 0x24])            // movsd [rsp], xmm0
     s.put([0x41, 0x51, 0x41, 0x50, 0x51, 0x52, 0x56, 0x57]) // push r9, r8, rcx, rdx, rsi, rdi
-    s.state([0x48, 0x89, 0x25], ST_FRAME)            // mov [frame], rsp
+    s.state(false, RSP, ST_FRAME)
     s.put([0x48, 0x8d, 0x4c, 0x24, 0xc0])            // lea rcx, [rsp-64]
     s.put([0x48, 0x83, 0xe1, 0xf0])                  // and rcx, -16
-    s.state([0x48, 0x89, 0x0d], ST_CO_SP)            // mov [co_sp], rcx
+    s.state(false, RCX, ST_CO_SP)
     s.back_to([0xe9], leave)
-    // thread(): the thread pointer, which tells threads apart
-    s.define("bode_thread")
-    s.put([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, 0xc3])                   // mov rax, fs:0; ret
-    // forward(signal): tkill(tid, signal)
+    // set_state(block), for this thread
+    s.define("bode_set_state")
+    s.shared([0x48, 0x8b, 0x05], SH_TLS)                                      // mov rax, [tls]
+    s.put([0x64, 0x48, 0x89, 0x38, 0xc3])                                     // mov fs:[rax], rdi; ret
+    // forward(signal): tkill(getpid(), signal); the main thread has the number of the process
     s.define("bode_forward")
-    s.put([0x89, 0xfe])                                                       // mov esi, edi
-    s.state([0x8b, 0x3d], ST_TID)                                             // mov edi, [tid]
-    s.put([0xb8, 0xc8, 0, 0, 0, 0x0f, 0x05, 0xc3])                            // mov eax, 200; syscall; ret
+    s.put([0x89, 0xfe, 0xb8, 0x27, 0, 0, 0, 0x0f, 0x05])                      // mov esi, edi; mov eax, 39; syscall
+    s.put([0x89, 0xc7, 0xb8, 0xc8, 0, 0, 0, 0x0f, 0x05, 0xc3])                // mov edi, eax; mov eax, 200; syscall; ret
     // uv_buf_init(base, length): the struct in two registers
     s.define("uv_buf_init")
     s.put([0x48, 0x89, 0xf8, 0x89, 0xf2, 0xc3])                               // mov rax, rdi; mov edx, esi; ret
@@ -162,10 +183,10 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
         if wanted[i] != "" { s.define(wanted[i]) }
         // any thread may end the process
         if wanted[i] == "napi_fatal_error" {
-            s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0])                 // mov r11, fs:0
-            s.state([0x4c, 0x3b, 0x1d], ST_THREAD)                            // cmp r11, [thread]
-            s.put([0x74, 0x06])                                               // je +6
-            s.state([0xff, 0x25], ST_DIRECT)                                  // jmp [table]
+            s.load_state()
+            s.put([0x4d, 0x85, 0xdb, 0x75, 0x0d])                             // test r11, r11; jnz +13
+            s.shared([0x4c, 0x8b, 0x05], SH_PROCESS)                          // mov r8, [process]
+            s.shared([0xff, 0x25], SH_DIRECT)                                 // jmp [table]
         }
         s.put([0xf3, 0x0f, 0x1e, 0xfa, 0xb8])                                 // endbr64; mov eax, i
         s.word32(i)
@@ -174,7 +195,7 @@ priv fn Shim.x64(mut s: Shim, wanted: [str], direct: [str]) {
     for i in 0..direct.len() {
         if direct[i] != "" { s.define(direct[i]) }
         s.put([0xf3, 0x0f, 0x1e, 0xfa])
-        s.state([0xff, 0x25], ST_DIRECT + i)                                  // jmp [table + i]
+        s.shared([0xff, 0x25], SH_DIRECT + i)                                 // jmp [table + i]
     }
 }
 
@@ -196,25 +217,25 @@ priv fn Shim.x64_ffi(mut s: Shim, leave: u64, direct: [str]) {
     s.put([0xb8, 8, 0, 0, 0, 0xff, 0x13])                                     // mov eax, 8; call [rbx]
     s.put([0xf2, 0x0f, 0x11, 0x83, 0x80, 0, 0, 0])                            // movsd [rbx+128], xmm0
     s.put([0x48, 0x8d, 0x65, 0xf8, 0x5b, 0x5d, 0xc3])                         // lea rsp, [rbp-8]; pop rbx; pop rbp; ret
-    // ffi_callback: eax is the number of the callback
+    // ffi_callback: eax is the number of the callback, r10 the state block of the engine it belongs to
     s.define("bode_ffi_callback")
-    s.put([0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0])                         // mov r11, fs:0
-    s.state([0x4c, 0x3b, 0x1d], ST_THREAD)                                    // cmp r11, [thread]
-    s.put([0x74, 0x06])                                                       // je +6
-    for i in 0..direct.len() { if direct[i] == "bode_ffi_other_thread" { s.state([0xff, 0x25], ST_DIRECT + i) } } // jmp [table + i]
+    s.load_state()
+    s.put([0x4d, 0x39, 0xd3, 0x74, 0x09, 0x4c, 0x89, 0xd7])                   // cmp r11, r10; je +9; mov rdi, r10
+    for i in 0..direct.len() { if direct[i] == "bode_ffi_other_thread" { s.shared([0xff, 0x25], SH_DIRECT + i) } } // jmp [table + i]
     s.put(x64_save())
     s.put([0x48, 0x83, 0xec, 0x40])                                           // sub rsp, 64
     for i in 0..8u8 { s.put([0xf2, 0x0f, 0x11, 0x44 | (i << 3), 0x24, i * 8]) } // movsd [rsp+8i], xmm(i)
     s.put([0x41, 0x51, 0x41, 0x50, 0x51, 0x52, 0x56, 0x57])                   // push r9, r8, rcx, rdx, rsi, rdi
-    s.state([0x48, 0x89, 0x25], ST_FRAME)                                     // mov [frame], rsp
+    s.state(false, RSP, ST_FRAME)
     s.put([0x48, 0x8d, 0x4c, 0x24, 0xc0, 0x48, 0x83, 0xe1, 0xf0])             // lea rcx, [rsp-64]; and rcx, -16
-    s.state([0x48, 0x89, 0x0d], ST_CO_SP)                                     // mov [co_sp], rcx
+    s.state(false, RCX, ST_CO_SP)
     s.put([0x0d, 0, 0, 0, 0x40])                                              // or eax, FFI_CALLBACK
     s.back_to([0xe9], leave)
     // ffi_resume(frame, result)
     s.define("bode_ffi_resume")
     s.put(x64_save())
-    s.state([0x48, 0x89, 0x25], ST_MAIN_SP)
+    s.load_state()
+    s.state(false, RSP, ST_MAIN_SP)
     s.put([0x48, 0x89, 0xfc, 0x48, 0x89, 0xf0, 0x66, 0x48, 0x0f, 0x6e, 0xc6]) // mov rsp, rdi; mov rax, rsi; movq xmm0, rsi
     s.put([0x48, 0x83, 0xc4, 0x70])                                           // add rsp, 112
     s.put(x64_restore())
@@ -242,38 +263,43 @@ priv fn elf_hash(name: [u8]) -> u64 {
 pub fn napi_library(wanted: [str], direct: [str]) -> std.bytes.Bytes {
     let s = new_shim()
     s.x64(wanted, direct)
-    s.define_data("bode_state", SHIM_STATE_AT, 8)
-    s.library("libbode-napi.so", SHIM_CODE, SHIM_DATA, SHIM_STATE_AT + ST_WORDS * 8)
+    s.define_data("bode_shared", SHIM_STATE_AT, 8)
+    s.library("libbode-napi.so", SHIM_CODE, SHIM_DATA, SHIM_STATE_AT + SH_WORDS * 8, true)
 }
 
-/// The shared object: headers and symbol tables, then code at `code_at`, then the dynamic section with `data_size` bytes of data.
-pub fn Shim.library(mut s: Shim, soname: str, code_at: u64, data_at: u64, data_size: u64) -> std.bytes.Bytes {
+/// The shared object: headers and symbol tables, then code at `code_at`, then the dynamic section with `data_size` bytes of data. With `local`
+/// it has a thread-local word, whose distance from the thread pointer the loader writes into the first word of the data.
+pub fn Shim.library(mut s: Shim, soname: str, code_at: u64, data_at: u64, data_size: u64, local: bool) -> std.bytes.Bytes {
     let soname_at = s.names.len()
     s.names.push_str(soname)
     s.names.push_byte(0)
 
     let b = std.bytes.Bytes.new()
     let n = s.symbols.len()
-    let sym_at: u64 = 64 + 56 * 5
+    let sym_at: u64 = 64 + 56 * 6
     let hash_at = sym_at + (n + 1) * 24
     let buckets = std.num.max(n / 4, 64)
     let str_at = hash_at + (2 + buckets + n + 1) * 4
+    let rela_at = (str_at + s.names.len() + 7) & ~7u64
+    let end = rela_at + 24
     b.push_bytes([0x7f, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     push_word(mut b, 3 | (62 << 16) | (1 << 32), 8) // ET_DYN, EM_X86_64, EV_CURRENT
     push_word(mut b, 0, 8)
     push_word(mut b, 64, 8)
     push_word(mut b, 0, 8)
     push_word(mut b, 0, 4)
-    push_word(mut b, 64 | (56 << 16) | (5 << 32) | (64 << 48), 8)
+    push_word(mut b, 64 | (56 << 16) | (6 << 32) | (64 << 48), 8)
     push_word(mut b, 0, 4)
     // type and flags, offset, address, physical address, size in the file, size in memory, alignment
     let segments: Vec<[u64; 5]> = [
-        [1 | (4 << 32), 0, str_at + s.names.len(), str_at + s.names.len(), SHIM_PAGE],
+        [1 | (4 << 32), 0, end, end, SHIM_PAGE],
         [1 | (5 << 32), code_at, s.code.len(), s.code.len(), SHIM_PAGE],
         [1 | (6 << 32), data_at, data_size, data_size, SHIM_PAGE],
-        [2 | (6 << 32), data_at, 7 * 16, 7 * 16, 8],
+        [2 | (6 << 32), data_at, 11 * 16, 11 * 16, 8],
         // PT_GNU_STACK: without it the loader wants the stack to be executable
         [0x6474e551 | (6 << 32), 0, 0, 0, 16],
+        // PT_TLS, or PT_NULL
+        [if local { 7u64 | (4 << 32) } else { 0u64 }, data_at, 0, 8, 8],
     ]
     for g in segments {
         push_word(mut b, g[0], 8)
@@ -295,9 +321,9 @@ pub fn Shim.library(mut s: Shim, soname: str, code_at: u64, data_at: u64, data_s
         push_word(mut b, y.name_at | ((if is_data { 0x11u64 } else { 0x12u64 }) << 32) | (1 << 48), 8)
         push_word(mut b, if is_data { data_at + y.value } else { code_at + y.value }, 8)
         push_word(mut b, if is_data { y.size } else { 8 }, 8)
-        let end = y.name_at
-        while names[end] != 0 { end += 1 }
-        let h = elf_hash(names[y.name_at..end]) % buckets
+        let stop = y.name_at
+        while names[stop] != 0 { stop += 1 }
+        let h = elf_hash(names[y.name_at..stop]) % buckets
         chains[i + 1] = heads[h]
         heads[h] = i + 1
     }
@@ -306,11 +332,17 @@ pub fn Shim.library(mut s: Shim, soname: str, code_at: u64, data_at: u64, data_s
     for h in heads { push_word(mut b, h, 4) }
     for c in chains { push_word(mut b, c, 4) }
     b.push_bytes(names)
+    // R_X86_64_TPOFF64 for the start of our thread-local memory, or R_X86_64_NONE
+    pad_to(mut b, rela_at)
+    push_word(mut b, data_at + SHIM_STATE_AT, 8)
+    push_word(mut b, if local { 18 } else { 0 }, 8)
+    push_word(mut b, 0, 8)
     pad_to(mut b, code_at)
     b.push_bytes(s.code.view_of())
     pad_to(mut b, data_at)
-    // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_SONAME, DT_NULL
-    for (tag, value) in [(4u64, hash_at), (5u64, str_at), (6u64, sym_at), (10u64, s.names.len()), (11u64, 24u64), (14u64, soname_at), (0u64, 0u64)] {
+    // DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ, DT_SYMENT, DT_SONAME, DT_RELA, DT_RELASZ, DT_RELAENT, DT_FLAGS with DF_STATIC_TLS, DT_NULL
+    let flags: u64 = if local { 16 } else { 0 }
+    for (tag, value) in [(4u64, hash_at), (5u64, str_at), (6u64, sym_at), (10u64, s.names.len()), (11u64, 24u64), (14u64, soname_at), (7u64, rela_at), (8u64, 24u64), (9u64, 24u64), (30u64, flags), (0u64, 0u64)] {
         push_word(mut b, tag, 8)
         push_word(mut b, value, 8)
     }

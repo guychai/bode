@@ -36,6 +36,8 @@ pub const CELL_FIELDS: u64 = 32
 pub const CELL_EMBEDDER: u64 = 48
 priv const CELL_SIZE: u64 = 64
 priv const CELL_ROOM: u64 = 4
+priv const CELLS_IN_SLAB: u64 = 512
+priv const GLOBALS_IN_SLAB: u64 = 256
 
 pub const VC_USED: u8 = 1
 /// A persistent handle or an internal field holds it.
@@ -85,7 +87,7 @@ pub struct V8State {
     share: u64 = 0
     release: u64 = 0
     mark: u64 = 0
-    nothing: u64 = 0
+    leave_pin: u64 = 0
     /// The library, for its vtables.
     library: u64 = 0
     /// The napi_env that finalizers of buffers and the like belong to.
@@ -134,8 +136,16 @@ pub struct V8State {
     oilpan: V8Oilpan = V8Oilpan {}
 }
 
-/// `value` is a SharedArrayBuffer that lives as long as the store.
+/// `word` is a block of PIN_*. `value` is a SharedArrayBuffer, or a buffer over memory of an addon, that lives as long as the store.
 pub struct V8Pin { bytes: Vec<u8>, word: u64, value: Value = .Undef }
+
+// In that block: 1 when the store is gone and 2 when the engine is, which machine code writes (`bode_v8_mark`); then for whoever comes
+// second what to free: 0 nothing, 1 bytes of Blood, 2 a mapping; its address and size.
+pub const PIN_STATE: u64 = 0
+pub const PIN_KIND: u64 = 8
+pub const PIN_AT: u64 = 16
+pub const PIN_SIZE: u64 = 24
+pub const PIN_BLOCK: u64 = 32
 
 /// `env` of a Kind.External that is something of the API and no value of JavaScript; `b` says what.
 pub const V8_DATA: u32 = 0xFFFFFFFE
@@ -177,27 +187,26 @@ pub fn Vm.v8_elem(vm: Vm, o: u32, i: u64) -> Value { let e = vm.objs[o.to_u64()]
 priv const HANDLE_ROOM: u64 = 0x10000000
 priv const FRAME_ROOM: u64 = 0x4000000
 
-/// Makes the isolate and the library. The one with Node-API is there already.
+/// Makes the isolate, and gets the library. The one with Node-API is there already.
 pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
     if vm.node.v8.isolate != 0 { return true }
-    let iso = Native.calloc(1, ISO_SIZE)
-    let _ = Native.mutex_init(iso + ISO_MUTEX, 0)
+    let lib = vm.native_v8()
+    if lib == 0 { return false }
     // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
     let handles = address_room(HANDLE_ROOM)
     let frames = address_room(FRAME_ROOM)
     let room = Libc.mmap_at(0, handles + frames, 3, 0x4022, -1, 0)
     if room == 0xFFFFFFFFFFFFFFFF { return false }
-    let addresses: Vec<u64> = [std.ffi.CFn.raw(Native.at_store_end()), std.ffi.CFn.raw(Native.at_interrupt()), std.ffi.CFn.raw(Native.at_interrupt_node()), std.ffi.CFn.raw(Native.at_terminate()), Native.dlsym(0, c"abort"), Native.dlsym(0, c"calloc"), Native.dlsym(0, c"malloc"), Native.dlsym(0, c"free")]
-    let image = v8_library(vm.node.napi.block, iso, addresses)
-    let lib = load_image("bode-v8", "/proc/self/./fd/", image)
-    if lib == 0 { return false }
+    let iso = Native.calloc(1, ISO_SIZE)
+    let _ = Native.mutex_init(iso + ISO_MUTEX, 0)
     vm.node.v8.library = lib
     vm.node.v8.resume = Native.dlsym(lib, c"bode_v8_resume")
     vm.node.v8.share = Native.dlsym(lib, c"bode_v8_share")
     vm.node.v8.release = Native.dlsym(lib, c"bode_v8_release")
     vm.node.v8.mark = Native.dlsym(lib, c"bode_v8_mark")
-    vm.node.v8.nothing = Native.dlsym(lib, c"bode_v8_nothing")
+    vm.node.v8.leave_pin = Native.dlsym(lib, c"bode_v8_leave_pin")
     vm.node.v8.isolate = iso
+    poke64(vm.node.napi.block + ST_ISOLATE * 8, iso)
     vm.node.v8.handles = room
     vm.node.v8.handles_end = room + handles
     vm.node.v8.frame_top = room + handles
@@ -230,7 +239,9 @@ pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
     // its finalizers run at the end, after the hooks that addons add
     let _ = vm.napi_add_hook(3, 0, vm.node.v8.env.to_u64())
     let _ = vm.v8_level_open()
-    vm.v8_fill_tables()
+    let e = Native.calloc(1, 256)
+    poke64(e, iso)
+    vm.node.v8.more.environment = e
     // makes the interpreter look for interrupts now and then
     if vm.deadline <= 0.0 { vm.deadline = 1e300 }
     true
@@ -241,13 +252,13 @@ pub fn Vm.v8_prepare(mut vm: Vm) -> bool needs { Io } {
 priv fn Vm.v8_new_cell(mut vm: Vm, v: Value, map: u64) -> u32 needs { Io } {
     vm.allocs += 1
     if vm.node.v8.cells_free.len() == 0 {
-        let slab = Native.calloc(512, CELL_SIZE)
+        let slab = Native.calloc(CELLS_IN_SLAB, CELL_SIZE)
         let first = vm.node.v8.cells.len()
-        for i in 0..512u64 {
+        for i in 0..CELLS_IN_SLAB {
             let at = slab + i * CELL_SIZE
             poke32(at + CELL_INDEX, (first + i).to_u32())
             vm.node.v8.cells.push(V8Cell { at, home: at, value: .Undef, flags: 0, fields: 0 })
-            vm.node.v8.cells_free.push((first + 511 - i).to_u32())
+            vm.node.v8.cells_free.push((first + CELLS_IN_SLAB - 1 - i).to_u32())
         }
     }
     let i = vm.node.v8.cells_free.try_pop() ?? 0
@@ -511,12 +522,12 @@ pub fn Vm.v8_in(mut vm: Vm, slot: u64) needs { Io } {
 /// The slot of a new strong handle to a word.
 pub fn Vm.v8_global_new(mut vm: Vm, w: u64) -> u64 needs { Io } {
     if vm.node.v8.globals_free.len() == 0 {
-        let slab = Native.calloc(256, 16)
+        let slab = Native.calloc(GLOBALS_IN_SLAB, 16)
         let first = vm.node.v8.globals.len()
-        for i in 0..256u64 {
+        for i in 0..GLOBALS_IN_SLAB {
             poke32(slab + i * 16 + 12, (first + i).to_u32())
             vm.node.v8.globals.push(V8Global { at: slab + i * 16, state: G_FREE, call: 0, param: 0, fields: false, owner: 0 })
-            vm.node.v8.globals_free.push((first + 255 - i).to_u32())
+            vm.node.v8.globals_free.push((first + GLOBALS_IN_SLAB - 1 - i).to_u32())
         }
     }
     let i = (vm.node.v8.globals_free.try_pop() ?? 0).to_u64()
@@ -760,4 +771,44 @@ pub fn Vm.v8_interrupts(mut vm: Vm) needs { Io } {
         Native.free(e)
         e = next
     }
+}
+
+// ---------------------------------------------------------------- the end
+
+/// The engine ends: strings that are in memory of an addon give it back.
+pub fn Vm.v8_dispose_strings(mut vm: Vm) needs { Io } {
+    for i in 0..vm.node.v8.cells.len() {
+        let c = vm.node.v8.cells[i]
+        if c.flags & VC_STATE == 0 || !(c.value is .Str(_)) { continue }
+        let r = peek64(c.at + CELL_RESOURCE)
+        poke64(c.at + CELL_RESOURCE, 0)
+        if r != 0 { vm.node.v8.due.push(V8Due { global: NONE, call: 0, param: r, a: 0, b: 0 }) }
+    }
+    for d in std.mem.take(mut vm.node.v8.due) { if d.global == NONE { let _ = try vm.v8_into(peek64(peek64(d.param) + 48), d.param, 0, 0, 0) } }
+}
+
+/// Frees all memory of this file and the others that only we know of.
+pub fn Vm.v8_release(mut vm: Vm) needs { Io } {
+    let iso = vm.node.v8.isolate
+    for c in vm.node.v8.contexts {
+        let i = vm.node.v8.of_obj[c.object.to_u64()]
+        if i != NONE { Native.free(peek64(vm.node.v8.cells[i.to_u64()].at + CELL_EMBEDDER) - 1) }
+        Native.free(c.slot)
+    }
+    for c in vm.node.v8.cells { if c.at != c.home { Native.free(c.at) } }
+    let i: u64 = 0
+    while i < vm.node.v8.cells.len() { Native.free(vm.node.v8.cells[i].home); i += CELLS_IN_SLAB }
+    i = 0
+    while i < vm.node.v8.globals.len() { Native.free(vm.node.v8.globals[i].at); i += GLOBALS_IN_SLAB }
+    for t in vm.node.v8.templates { if t.used { Native.free(t.named); Native.free(t.indexed) } }
+    for e in vm.node.v8.more.environments { Native.free(e) }
+    for s in vm.node.v8.more.snapshots { Native.free(s) }
+    Native.free(vm.node.v8.more.environment)
+    Native.free(vm.node.v8.more.allocator)
+    vm.v8_oilpan_release()
+    let _ = Libc.munmap_at(vm.node.v8.handles, vm.node.v8.frame_end - vm.node.v8.handles)
+    let e = peek64(iso + ISO_INTERRUPTS)
+    while e != 0 { let next = peek64(e); Native.free(e); e = next }
+    let _ = Native.mutex_destroy(iso + ISO_MUTEX)
+    Native.free(iso)
 }
