@@ -103,6 +103,9 @@ const same = (a, b, what) => { if (!Object.is(a, b)) assert.fail(`${String(a)} i
     const r = Reflect.construct(makers[k], [x]); assert(right(r, k, x)); same(makers[k].call({}, 5), k % 2 ? 'text' : 5.5);
   }
   // with another new.target, for a constructor that starts a generator, and where frames are left by an error or finished by the interpreter
+  // where the interpreter does the `new` of a function with machine code, for one with machine code
+  const once = Array.from({ length: 12 }, (_, k) => new Function('U', `for (let x = 0; x < ${300 + k * 450}; x++) { const o = new U(x); if (o.x !== x) throw new Error('' + x); const p = new U(...[x]), q = Reflect.construct(U, [x]); if (p.x !== x || q.x !== x) throw new Error('' + x); }`));
+  for (const f of once) f(new Function('x', 'this.x = x; return;'));
   class Target {} const steps = function* (o) { yield o; return 7; };
   function Caller(x) { const g = steps(this); this.x = x; this.g = g.next().value; if (x % 4 === 1) return g.next().value; if (x % 4 === 2) return g; if (x % 4 === 3) { try { new Caller(-1 - x); throw x; } catch (e) { return e; } } if (x < 0) throw this; }
   const caller = (x) => new Caller(x);
