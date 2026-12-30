@@ -11,8 +11,10 @@ const uses = {
   'x >>> 0': (x) => (x < 0 ? x + 2 ** 32 : x), 'x + a + b': (x, a, b) => x + a + b, 'x < 3e9': () => true, 'x - 0.5': (x) => x - 0.5, 'id(x)': (x) => x, 'big[x & 15]': (x) => (((x % 16) + 16) % 16) * 3,
   '(big[x] ?? -1)': (x) => (x >= 0 && x < 16 ? x * 3 : -1), '(words[x] ?? -1)': (x) => (x >= 0 && x < 16 ? x * 5 : -1), '(o.p = x, o.p + 1)': (x) => x + 1, '[x, x][1]': (x) => x, '(() => x)()': (x) => x,
   '`${x}`': (x) => String(x), 'Math.max(x, a)': (x, a) => Math.max(x, a), 'Math.abs(x)': (x) => Math.abs(x), 'x === 0 ? 1 : -x': (x) => (x === 0 ? 1 : -x), 'x % 10 | 0': (x) => x % 10 | 0,
+  'o.ints.fill(x)[2]': (x) => x, 'o.bytes.fill(x)[5]': (x) => ((x % 256) + 256) % 256, 'o.doubles.fill(x)[1]': (x) => x, 'o.ints.fill(7, x & 3)[3]': () => 7, 'Math.clz32(x)': (x) => Math.clz32(x),
+  '(o.view.setInt32(4, x), o.view.getInt32(4))': (x) => x, '(o.view.setFloat64(8, x), o.view.getFloat64(8))': (x) => x, '(o.view.setInt16(x & 7, x, true), o.view.getInt16(x & 7, true))': (x) => (x << 16) >> 16,
 };
-const id = (x) => x, big = Array.from({ length: 16 }, (_, i) => i * 3), words = new Int32Array(big.map((_, i) => i * 5)), o = { p: 0 };
+const id = (x) => x, big = Array.from({ length: 16 }, (_, i) => i * 3), words = new Int32Array(big.map((_, i) => i * 5)), o = { p: 0, ints: new Int32Array(4), bytes: new Uint8Array(9), doubles: new Float64Array(3), view: new DataView(new ArrayBuffer(16)) };
 for (const [k, of32] of Object.entries(text)) {
   for (const [use, want] of Object.entries(uses)) {
     const f = new Function('id', 'big', 'words', 'o', `return function (a, b) { const x = ${of32}; return ${use}; }`)(id, big, words, o);
