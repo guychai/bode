@@ -18,7 +18,7 @@ const PARTS = 8; // the compiler rebuilds only the parts that changed
 const partOf = (name) => { let h = 0; for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h % PARTS; };
 
 /** Each module is embedded as the function that it is run as, so that nothing has to be copied around it. */
-const PARAMETERS = { __proto__: null, 'internal/bootstrap/realm': 'sys', 'internal/shadow_realm': 'sys, main, process' };
+const PARAMETERS = { __proto__: null, 'internal/bootstrap/realm': 'sys', 'internal/shadow_realm': 'sys, main, process', 'internal/context_library': 'main, compile, makeSys, process' };
 const texts = files.map((f, i) => {
   const text = fs.readFileSync(path.join(lib, f), 'utf8');
   return `(function (${PARAMETERS[names[i]] ?? 'exports, require, module, process, sys'}) {${text}\n})`;

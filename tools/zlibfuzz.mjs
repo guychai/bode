@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// What deflate, gzip and raw streams give, byte for byte: bode and Node compress many texts and numbers, with all settings, at once and in pieces.
+// What deflate, gzip and raw streams give, byte for byte: bode and Node compress many texts and numbers, with all settings, at once and in pieces,
+// and take them apart again step by step.
 //
 //   node tools/zlibfuzz.mjs [--count N] [--seed N] [--size N] [--only N] [--bin PATH] [--node PATH] [--show N]
 //
@@ -50,6 +51,27 @@ function data({ bits, below, pick }, size) {
 const short = (b) => (b.length < 24 ? b.toString('hex') : `${b.length}:${createHash('sha1').update(b).digest('hex')}`);
 const attempt = (f) => { try { return short(f()); } catch (e) { return `${e.code} ${e.message}`; } };
 
+/** What the handle of a decompressor gives for each piece, and what it leaves of the input and of the room: programs that work with it by themselves (pngjs) rely on that. */
+function steps({ below, pick }, name, packed, dictionary) {
+  if (name === 'gzip' && below(4) === 0) packed = Buffer.concat([packed, zlib.gzipSync(packed.subarray(0, below(30)))]);
+  if (below(4) === 0) packed = Buffer.concat([packed, Buffer.from('and more')]);
+  if (below(6) === 0) packed[below(packed.length)] ^= 1 << below(8);
+  const kind = { deflate: 'Inflate', deflateRaw: 'InflateRaw', gzip: 'Gunzip' }[name], z = new zlib[name !== 'deflateRaw' && below(3) === 0 ? 'Unzip' : kind]({ dictionary });
+  const told = [], state = z._writeState, most = pick([4, 80, 9000]), all = below(2) === 0;
+  let at = 0, error;
+  z.on('error', () => {});
+  z._handle.onerror = (message, errno, code) => { error = `${code} ${errno} ${message}`; };
+  while (told.length < 400) {
+    const room = 1 + below(most), out = Buffer.alloc(room), give = all ? packed.length - at : Math.min(packed.length - at, below(200));
+    z._handle.writeSync(0, packed, at, give, out, 0, room);
+    if (error) break;
+    at += give - state[1];
+    told.push(`${give} ${room}: ${state[1]} ${state[0]} ${out.toString('latin1', 0, room - state[0])}`);
+    if (state[0] === room && at === packed.length || state[0] > 0 && all) break;
+  }
+  return `${told.join('\n')} ${error}`;
+}
+
 async function* results() {
   const { Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH, Z_FINISH, Z_BLOCK } = zlib.constants;
   for (let i = 0; i < count; i++) {
@@ -71,9 +93,10 @@ async function* results() {
       const o = options();
       if (name === 'gzip') delete o.dictionary;
       yield `${i} ${name} of ${bytes.length} ${tell(o)}: ${attempt(() => zlib[`${name}Sync`](bytes, o))}`;
+      yield `${i} back from ${name}, step by step: ${attempt(() => Buffer.from(steps(dice(1e6 + i), name, zlib[`${name}Sync`](bytes.subarray(0, 20000), o), o.dictionary)))}`;
     }
     // in pieces, with flushes and other settings between them
-    const o = options(), type = pick(['Deflate', 'DeflateRaw', 'Gzip']), steps = [];
+    const o = options(), type = pick(['Deflate', 'DeflateRaw', 'Gzip']), done = [];
     if (type === 'Gzip') delete o.dictionary;
     const z = new zlib[type](o), got = [];
     z.on('data', (b) => got.push(b));
@@ -81,12 +104,12 @@ async function* results() {
     const whole = (async () => {
       for (let at = 0; at < bytes.length;) {
         const n = Math.min(bytes.length - at, 1 + below(pick([10, 300, 40000, 100000])));
-        steps.push(n);
+        done.push(n);
         await new Promise((resolve) => { z.write(bytes.subarray(at, at + n), resolve); });
         at += n;
-        if (below(3) === 0) { const kind = pick([Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH, Z_BLOCK]); steps.push(`f${kind}`); await new Promise((resolve) => { z.flush(kind, resolve); }); }
-        if (below(4) === 0) { const to = [below(11) - 1, below(5)]; steps.push(`p${to}`); await new Promise((resolve) => { z.params(...to, resolve); }); }
-        if (steps.length > 60) { steps.push('…'); z.write(bytes.subarray(at)); break; }
+        if (below(3) === 0) { const kind = pick([Z_NO_FLUSH, Z_PARTIAL_FLUSH, Z_SYNC_FLUSH, Z_FULL_FLUSH, Z_BLOCK]); done.push(`f${kind}`); await new Promise((resolve) => { z.flush(kind, resolve); }); }
+        if (below(4) === 0) { const to = [below(11) - 1, below(5)]; done.push(`p${to}`); await new Promise((resolve) => { z.params(...to, resolve); }); }
+        if (done.length > 60) { done.push('…'); z.write(bytes.subarray(at)); break; }
       }
       const end = new Promise((resolve) => { z.on('end', resolve); });
       z.end();
@@ -94,7 +117,7 @@ async function* results() {
       return short(Buffer.concat(got));
     })();
     const end = await Promise.race([whole, failed]);
-    yield `${i} ${type} of ${bytes.length} ${tell(o)} in pieces ${steps.join(' ').slice(0, 200)}: ${end}`;
+    yield `${i} ${type} of ${bytes.length} ${tell(o)} in pieces ${done.join(' ').slice(0, 200)}: ${end}`;
   }
 }
 

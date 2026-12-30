@@ -31,6 +31,9 @@ function differs(have, want) {
   return i < 0 ? `prints more than ${b.length} lines` : `line ${i + 1} is not that of Node:\n  ${b[i]}\n  ${a[i]}`;
 }
 function run(name) {
+  // what Node printed here is for everybody to read
+  const kept = path.join(DIR, `${name}.txt`);
+  if (fs.existsSync(kept) && [ROOT, os.homedir()].some((p) => p.length > 1 && fs.readFileSync(kept, 'utf8').includes(p))) return { why: `${name}.txt has a path of this machine in it` };
   return new Promise((resolve) => {
     // basic.js is about the engine alone
     const args = [...(name === 'basic' ? ['--engine'] : []), path.join('tests/smoke', `${name}.js`)];
@@ -40,17 +43,30 @@ function run(name) {
     const stop = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} };
     const timer = setTimeout(() => { late = true; stop(); }, o.timeout);
     if (prints) child.stdout.setEncoding('utf8').on('data', (d) => { printed += d; });
-    for (const s of [child.stdout, child.stderr]) s.on('data', (d) => { text = (text + d).slice(-4000); });
-    child.on('error', (e) => { clearTimeout(timer); resolve(e.message); });
-    child.on('close', (code, signal) => { clearTimeout(timer); stop(); resolve(late ? 'timeout' : code === 0 ? prints && differs(printed, fs.readFileSync(wanted, 'utf8')) || undefined : `${signal ?? `exit ${code}`}\n${text}`); });
+    for (const s of [child.stdout, child.stderr]) s.on('data', (d) => { text = (text + d).slice(-20000); });
+    child.on('error', (e) => { clearTimeout(timer); resolve({ why: e.message }); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      stop();
+      if (code === 0 && !late) return resolve({ why: prints && differs(printed, fs.readFileSync(wanted, 'utf8')) || undefined });
+      resolve({ why: `${late ? 'timeout' : signal ?? `exit ${code}`}\n${text.slice(-4000)}`, stack: nativeStack(text) });
+    });
   });
 }
-let next = 0, bad = 0;
+/** The first lines of the stack that a crash of the engine leaves, and what is said before it. */
+function nativeStack(text) {
+  const lines = text.split('\n'), at = lines.findIndex((l) => /^ *#0 +0x/.test(l));
+  return at < 0 ? undefined : lines.slice(Math.max(0, at - 3), at + 40).join('\n');
+}
+let next = 0;
+const failed = [];
 await Promise.all(Array.from({ length: o.jobs }, async () => {
   while (next < tests.length) {
-    const name = tests[next++], why = await run(name);
-    if (why !== undefined) { bad++; console.log(`${name}: ${why}`); }
+    const name = tests[next++], { why, stack } = await run(name);
+    if (why !== undefined) { failed.push({ name, how: why.split('\n', 1)[0].replace(/:$/, ''), stack }); console.log(`${name}: ${why}`); }
   }
 }));
-console.log(`${tests.length} run${o.gc ? ` with BODE_GC=${o.gc}` : ''}, ${bad} failed`);
-if (bad > 0) process.exitCode = 1;
+// (once more at the end, where nobody cuts it off who looks at the last lines only)
+for (const { name, stack } of failed) if (stack) console.log(`${name}:\n${stack}`);
+console.log(`${tests.length} run${o.gc ? ` with BODE_GC=${o.gc}` : ''}, ${failed.length} failed${failed.length > 0 ? `: ${failed.map((f) => `${f.name} (${f.how})`).join(', ')}` : ''}`);
+if (failed.length > 0) process.exitCode = 1;
