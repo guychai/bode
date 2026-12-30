@@ -255,6 +255,14 @@ priv fn send_fds(fd: i32, addr: u64, len: u64, fds: [i32]) -> i64 needs { Libc }
     r
 }
 
+/// The same with a single byte, which stands for nothing.
+pub fn send_byte(fd: i32, fds: [i32]) -> i64 needs { Libc } {
+    let one: Vec<u8> = [0]
+    let r = send_fds(fd, Libc.address_of(mut one, 0, 0), 1, fds)
+    keep(one)
+    r
+}
+
 priv fn message_header(mut iov: Vec<u8>, mut control: Vec<u8>, has_control: bool) -> Vec<u8> needs { Libc } {
     let msg: Vec<u8> = []
     put_word(mut msg, 0)
@@ -267,9 +275,8 @@ priv fn message_header(mut iov: Vec<u8>, mut control: Vec<u8>, has_control: bool
     msg
 }
 
-priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Value needs { Io } {
-    let s = slot.to_u64()
-    let bytes = std.mem.replace(mut vm.bufs.data[s], [])
+/// Reads from a socket without waiting: the count or a negated errno, the descriptors that came along, and whether some were lost.
+pub fn receive_fds(fd: i32, mut bytes: Vec<u8>, off: u64, len: u64) -> (i64, Vec<i64>, bool) needs { Libc } {
     let iov: Vec<u8> = []
     put_word(mut iov, Libc.address_of(mut bytes, 0, 0) + off)
     put_word(mut iov, len)
@@ -278,8 +285,7 @@ priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Va
     // MSG_DONTWAIT | MSG_CMSG_CLOEXEC
     let r = errno_of64(try Libc.recvmsg(fd, mut msg, 0x40000040))
     keep(iov)
-    vm.bufs.data[s] = bytes
-    let out: Vec<Value> = [.Num(r.to_f64())]
+    let fds: Vec<i64> = []
     if r >= 0 {
         let used = word_at(msg.view_of(), 40)
         let at: u64 = 0
@@ -287,12 +293,22 @@ priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Va
             let size = word_at(control.view_of(), at)
             if size < 16 { break }
             let p = at + 16
-            while p + 4 <= at + size { out.push(vm.fd_num((word_at(control.view_of(), p) & 0xFFFFFFFF).to_i64())); p += 4 }
+            while p + 4 <= at + size { fds.push((word_at(control.view_of(), p) & 0xFFFFFFFF).to_i64()); p += 4 }
             at = (at + size + 7) & ~7
         }
-        // MSG_CTRUNC: this process may have no more
-        if word_at(msg.view_of(), 48) & 8 != 0 { out.push(.Num(-1.0)) }
     }
+    // MSG_CTRUNC: this process may have no more
+    (r, move fds, r >= 0 && word_at(msg.view_of(), 48) & 8 != 0)
+}
+
+priv fn Vm.sys_recvmsg(mut vm: Vm, fd: i32, slot: u32, off: u64, len: u64) -> Value needs { Io } {
+    let s = slot.to_u64()
+    let bytes = std.mem.replace(mut vm.bufs.data[s], [])
+    let (r, fds, lost) = receive_fds(fd, mut bytes, off, len)
+    vm.bufs.data[s] = bytes
+    let out: Vec<Value> = [.Num(r.to_f64())]
+    for f in fds { let v = vm.fd_num(f); out.push(v) }
+    if lost { out.push(.Num(-1.0)) }
     .Obj(vm.new_array(out))
 }
 
@@ -373,29 +389,6 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
         187 => {
             let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
             vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
-        },
-        // sealBytes(view, fd): a descriptor of memory that holds the bytes, or a negated errno. With `fd`, one that sealBytes() gave before,
-        // that memory is used again: -11 when the last contents were not read yet. In front are 16 bytes: 1 until they are read, and the length.
-        189 => {
-            let .Some((slot, off, len)) = vm.view_span(a0) else { return vm.num(-22) }
-            let old = if a1 is .Undef { -1i64 } else { vm.int_arg(base, argc, 1) }
-            let fd = old
-            let head: Vec<u8> = Vec.filled(16, 0u8)
-            if old < 0 { fd = new_memory().to_i64() } else if sys_read(old.to_i32(), mut head, 0) != 16 || head[0] != 0 { return vm.num(-11) }
-            if fd < 0 { return vm.num(fd) }
-            head[0] = 1
-            for i in 0..8 { head[8 + i] = ((len >> (i * 8).to_u32()) & 0xFF).to_u8() }
-            let r = sys_write(fd.to_i32(), head.view_of(), 0)
-            let at: u64 = 0
-            while r == 16 && at < len {
-                r = sys_write(fd.to_i32(), vm.bufs.data[slot.to_u64()].view_of()[off + at..off + len], (16 + at).to_i64())
-                if r <= 0 { break }
-                at += r.to_u64()
-                r = 16
-            }
-            if at == len { return if old < 0 { vm.fd_num(fd) } else { vm.num(fd) } }
-            if old < 0 { let _ = try Libc.close(fd.to_i32()) }
-            vm.num(if r < 0 { r } else { -28 })
         },
         // setHeapLimit(bytes, thread); a thread may be over it already, a program gets its first collection before it is told so
         192 => {
