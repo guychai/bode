@@ -1679,6 +1679,8 @@ What such a piece is made of decides how fast it is, more than anything within i
   function inside the first, 24 calls deep. Not more: what calls itself would fill the room.
 - *Notes for each place* (`JitState.inner`): that an instruction has met several shapes or functions is noted for the function, and once more for where it is a part of what has grown. In
   a pipeline each place meets only one, though the function as such meets many.
+- *Paths meet again after a call* only if they parted in the function that was called, or in one that it called (`Level.alone`). What comes back there a second time without that is the next round
+  of a loop, and to unite it with the first costs all that is only known within a version: SHA-256, with ten small functions in each round, took a quarter longer.
 - *Two versions where paths meet* (`NESTED_VERSIONS`), not three, within a function that is a part of another one, as long as one of them will do. Each version has its own copy of whatever
   is called after it, so the copies are the product of all versions on the way: in `pipeline`, `onwrite` was in one piece nine times, for two streams.
 - *A budget for the whole function* too (`GROWN_WHOLE`, `JitFun.spent`): what goes on after an exit is a piece of its own, with room of its own. A large `switch` that is left in dozens of ways
