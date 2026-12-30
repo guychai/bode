@@ -31,3 +31,5 @@ for (const name in ways) for (const h of highs) for (const l of [0, 1, 7, 100, 0
   if (l === 7) gc();
 }
 console.log([...bad].slice(0, 20), sum);
+// memory that an addon lends is marked, so that nobody transfers it
+{ const { isMarkedAsUntransferable } = require('node:worker_threads'), lent = a.outside(1, 2); console.log('lent', isMarkedAsUntransferable(lent), isMarkedAsUntransferable(new Uint8Array(lent)), isMarkedAsUntransferable(new ArrayBuffer(8))); }

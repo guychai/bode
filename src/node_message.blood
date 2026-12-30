@@ -34,6 +34,19 @@ struct MessageWriter {
     moved: u64
     /// Library function that tells whether an object with an unusual prototype is one of the library's.
     is_host: Value
+    /// The system has no room for more.
+    full: bool = false
+}
+
+/// Whether there is room for `n` more bytes. An allocation that fails would end the process, so the system is asked first when it is a large one.
+fn MessageWriter.room(mut w: MessageWriter, n: u64) -> bool needs { Io } {
+    let had = w.out.len()
+    if had + n <= w.out.cap() { return true }
+    if w.full { return false }
+    if std.num.max(had + n, w.out.cap() * 2) < 1u64 << 24 { return true }
+    if !grow_bytes(mut w.out, had + std.num.max(n, 1u64 << 20), std.u64.MAX) { w.full = true; return false }
+    w.out.truncate(had)
+    true
 }
 
 fn MessageWriter.byte(mut w: MessageWriter, b: u8) { w.out.push(b) }
@@ -78,8 +91,9 @@ fn MessageWriter.note(mut w: MessageWriter, o: u32) {
     w.from.push(o)
 }
 
-fn Vm.write_text(vm: Vm, mut w: MessageWriter, s: u32) needs { Units } {
+fn Vm.write_text(vm: Vm, mut w: MessageWriter, s: u32) needs { Io } {
     let u = vm.chars(s)
+    if !w.room(u.len() * 2 + 16) { return }
     let all: u16 = 0
     for c in u { all |= c }
     let n = u.len()
@@ -116,8 +130,8 @@ fn Vm.write_bigint(vm: Vm, mut w: MessageWriter, b: u32) -> bool {
     true
 }
 
-fn Vm.write_bytes(vm: Vm, mut w: MessageWriter, slot: u32, at: u64, n: u64) {
-    if n == 0 { return }
+fn Vm.write_bytes(vm: Vm, mut w: MessageWriter, slot: u32, at: u64, n: u64) needs { Io } {
+    if n == 0 || !w.room(n) { return }
     let len = w.out.len()
     w.out.resize_u8(len + n, 0u8)
     w.out.copy_from_slice(len, vm.bufs.data[slot.to_u64()].view_of(), at, n)
@@ -128,6 +142,7 @@ fn Vm.write_asks(vm: Vm, proto: Value) -> bool needs { Units } { !vm.same_value(
 
 /// Writes a value; false when it is not for here.
 fn Vm.write_value(mut vm: Vm, mut w: MessageWriter, v: Value, depth: u64) -> bool needs { Io } fails { Throw } {
+    if w.full || w.out.len() + 64 > w.out.cap() && !w.room(64) { return false }
     let o = match v {
         .Num(n) => { w.number(n); return true },
         .Str(s) => { vm.write_text(mut w, s); return true },
@@ -356,7 +371,7 @@ fn Vm.made_view(mut vm: Vm, mut r: MessageReader, tag: u8, buffer: u32, offset: 
     .Undef
 }
 
-fn Vm.read_value(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs { Units } {
+fn Vm.read_value(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs { Io } {
     let v = vm.read_tagged(mut r, depth)
     if !r.ok || r.at >= r.end { return v }
     // a view follows the buffer it looks at
@@ -373,7 +388,7 @@ fn Vm.read_value(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs { 
     view
 }
 
-fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs { Units } {
+fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs { Io } {
     if depth > MESSAGE_DEPTH { r.ok = false; return .Undef }
     let tag = vm.next_tag(mut r)
     match tag {
@@ -432,7 +447,7 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
         },
         0x41 => {
             let n = vm.next_varint(mut r)
-            if n > r.end - r.at { r.ok = false; return .Undef }
+            if n > r.end - r.at || !can_allocate(n * 16) { r.ok = false; return .Undef }
             let a = vm.new_array([])
             r.objects.push(.Obj(a))
             let elems: Vec<Value> = Vec.with_capacity(n)
@@ -477,6 +492,8 @@ fn Vm.read_tagged(mut vm: Vm, mut r: MessageReader, depth: u64) -> Value needs {
         0x42 | IMMUTABLE_TAG => {
             let n = vm.next_varint(mut r)
             if !r.ok || r.at + n > r.end { r.ok = false; return .Undef }
+            // (the library finds the same, and says so)
+            if !can_allocate(n + (1u64 << 20)) { r.ok = false; return .Undef }
             let bytes = vm.bufs.data[r.slot.to_u64()].slice(r.at, r.at + n)
             r.at += n
             let b: Value = if tag == IMMUTABLE_TAG { .Obj(vm.new_immutable(move bytes)) } else { vm.buffer_from(move bytes) }
@@ -523,7 +540,7 @@ pub fn Vm.sys_message(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
     vm.close_stale()
     let a0 = vm.arg(base, argc, 0)
     match k {
-        // serialize(value, room, bufferProto, isHost, moved, loose): the bytes as an ArrayBuffer, or undefined when the library has to do it.
+        // serialize(value, room, bufferProto, isHost, moved, loose): the bytes as an ArrayBuffer, or undefined when the library has to do it, or null if there is not enough memory.
         // With `room` they begin after the head of a frame: length, number of large buffers, 0, 1. `bufferProto` stands for views as
         // v8.serialize() writes them. `moved` lists buffers that travel on their own. With `loose` large ones do as well and are added there.
         230 => {
@@ -540,7 +557,9 @@ pub fn Vm.sys_message(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs {
             for _ in 0..room { w.out.push(0) }
             w.byte(0xFF)
             w.byte(15)
-            if !vm.write_value(mut w, a0, 0)? { return .Undef }
+            let whole = vm.write_value(mut w, a0, 0)?
+            if w.full { return .Null }
+            if !whole { return .Undef }
             if room >= 16 {
                 let n = w.out.len() - room
                 if n > 0xFFFFFFFF { return .Undef }
