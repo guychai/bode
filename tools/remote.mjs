@@ -17,9 +17,7 @@ async function out(cmd, args, again = true) {
   for (let times = 1; ; times++) {
     const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
     if (r.status === 0) return r.stdout.trim();
-    // GitHub's limit for an hour, which all who work with one account share
-    if (again && times < 16 && /rate limit/.test(r.stderr)) { await sleep(300000); continue; }
-    if (!again || times >= 5) { console.error(`${cmd} ${args.slice(0, 3).join(' ')}: ${r.stderr}`); process.exit(2); }
+    if (!again || times === 5) { console.error(`${cmd} ${args.slice(0, 3).join(' ')}: ${r.stderr}`); process.exit(2); }
     await sleep(5000 * times);
   }
 }
@@ -35,14 +33,16 @@ if (!run) {
   const id = `${Date.now().toString(36)}-${process.pid}`;
   await out('gh', ['workflow', 'run', 'try.yml', '--ref', branch, '-f', `id=${id}`, '-f', `commands=${JSON.stringify(commands)}`, '-f', `binary=${o.bin}`, '-f', `base=${o.base}`, '-f', `needs=${o.needs}`], false);
   for (let i = 0; !run && i < 30; i++) {
-    await sleep(3000);
+    await sleep(5000);
     run = JSON.parse(await out('gh', ['run', 'list', '-w', 'try.yml', '-L', '40', '--json', 'databaseId,displayTitle'])).find((r) => r.displayTitle === `try ${id}`)?.databaseId;
   }
   if (!run) { console.error('the run did not start'); process.exit(2); }
   console.log(`run ${run}`);
 }
-let state;
-do { await sleep(60000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
+// (one short question a minute: GitHub lets an account ask 5000 an hour, and others wait too. An answer that does not come is asked for again)
+const status = () => spawnSync('gh', ['api', `repos/{owner}/{repo}/actions/runs/${run}`, '-q', '.status'], { encoding: 'utf8' }).stdout.trim();
+do await sleep(55000 + Math.random() * 15000); while (status() !== 'completed');
+const state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs']));
 const repo = await out('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']);
 for (const job of state.jobs) {
   if (job.conclusion === 'skipped' || (job.name === 'build' && job.conclusion === 'success')) continue;
