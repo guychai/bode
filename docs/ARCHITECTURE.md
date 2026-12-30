@@ -2015,6 +2015,8 @@ Rules for changes elsewhere:
 - Whoever changes what machine code relies on advances `vm.epoch` (prototypes: see shape.blood) or calls `vm.jit_outdate`. Values of properties may change freely, so
   code checks those it was compiled for.
 - `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
+- Array methods in `b_array.blood` go by indexes, as the standard says, and at a hole ask `Vm.holes` how far they may go on at once. That looks at all
+  properties the array has, so it does so only after as many holes as there are properties; nothing is kept that a callback could make wrong.
 - A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
   before it uses rax, rcx, rdx or the flags.
 
