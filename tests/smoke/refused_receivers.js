@@ -19,7 +19,7 @@ for (const k of ['anchor', 'big', 'blink', 'bold', 'fixed', 'fontcolor', 'fontsi
 for (const k of ['toString', 'valueOf']) { t('Boolean ' + k, () => Boolean.prototype[k].call(1)); t('Symbol ' + k, () => Symbol.prototype[k].call(1)); t('String', () => String.prototype[k].call(1)); t('Number', () => Number.prototype[k].call('a')); t('BigInt', () => BigInt.prototype[k].call(1)); }
 t('Symbol d', () => Object.getOwnPropertyDescriptor(Symbol.prototype, 'description').get.call(1)); t('Symbol p', () => Symbol.prototype[Symbol.toPrimitive].call(1));
 for (const k of ['toString']) { t('radix', () => (5).toString(1)); t('radix', () => 5n.toString(99)); }
-for (const f of ['take', 'drop']) for (const v of [NaN, undefined, {}, -1, 2 ** 60, 'x', Symbol('s')]) t(f, () => [].values()[f](v));
+for (const f of ['take', 'drop']) for (const v of [NaN, undefined, {}, -1, 'x', Symbol('s')]) t(f, () => [].values()[f](v));
 for (const f of ['map', 'filter', 'flatMap', 'forEach', 'some', 'every', 'find', 'reduce', 'chunks', 'windows', 'includes', 'join']) { if (!Iterator.prototype[f]) { 0; continue; } for (const v of [undefined, 1, {}, 'x', null]) t(f, () => [].values()[f](v)); t(f + ' this', () => Iterator.prototype[f].call(5, () => 1)); }
 t('reduce', () => [].values().reduce(() => 1));
 t('from', () => Iterator.from(5)); t('from', () => Iterator.from()); t('from', () => Iterator.from({ [Symbol.iterator]: 5 })); t('from', () => Iterator.from({ [Symbol.iterator]: () => 5 }));

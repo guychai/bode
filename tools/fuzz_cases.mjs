@@ -144,7 +144,8 @@ const plainText = (t) => t.replace(/<.*>$/, '<>');
 const textOnly = (x, y) => x.length === y.length && x.every((t, i) => t === y[i] || (/^("!"|"!!"|\w*Error<)/.test(t) && plainText(t) === plainText(y[i])));
 const mask = (t) => t.replace(/-?\d+(\.\d+)?(e[+-]?\d+)?n?/g, '0').replace(/"(?:[^"\\]|\\.)*"(?!!)/g, (q) => (q === '"!"' || q === '"!!"' ? q : '""')).slice(0, 220);
 const groups = new Map();
-let different = 0, ended = 0, done = 0, texts = 0, broken = 0;
+const ended = [];
+let different = 0, done = 0, texts = 0, broken = 0;
 const work = async (seed) => {
   const list = sources(seed), file = path.join(dir, `${seed}.json`);
   fs.writeFileSync(file, JSON.stringify(list));
@@ -156,7 +157,7 @@ const work = async (seed) => {
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
     const end = b[i]?.startsWith('ENDED'), mild = !end && textOnly(x, y);
-    if (end) ended++;
+    if (end) ended.push(`${seed}:${i}`);
     if (mild) texts++;
     const name = end ? `ends ${mask(b[i]).slice(0, 200)}` : `${mask(x[k] ?? 'nothing')}\n    ${mask(y[k] ?? 'nothing')}`, group = groups.get(name) ?? { mild, end, times: 0, list: [] };
     group.times++;
@@ -176,7 +177,7 @@ for (const [name, g] of sorted) {
   if (shown++ === most) break;
   console.log(`\n=== ${g.times} times: ${name}\n${g.list.slice(0, each).join('\n')}`);
 }
-console.log(`${done} cases${about}, ${different} differ in ${groups.size} ways: ${ended} end the process, ${texts} only in the texts of errors`);
+console.log(`${done} cases${about}, ${different} differ in ${groups.size} ways: ${ended.length} end the process, ${texts} only in the texts of errors${ended.length ? `; ended by ${ended.slice(0, 20).join(' ')}` : ''}`);
 if (broken > done / 10) console.log(`${broken} cases do nothing in Node, as names in them mean nothing: this run says little`);
 process.exitCode = different > 0 || broken > done / 10 ? 1 : 0;
 }

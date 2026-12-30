@@ -101,6 +101,7 @@ node tools/h2fuzz.mjs --count 20                          # frames of HTTP/2 as 
 node tools/tlsfuzz.mjs --count 5 --cases 100              # a man in the middle who damages TLS connections, likewise; "WRONG" must never be there; after changes of lib/internal/tls/ or src/tls_record.blood
 node tools/apifuzz.mjs --count 20                         # built-in functions with hostile arguments, which detach, shrink, freeze and throw while a function works, likewise
 node tools/syntaxfuzz.mjs --count 20                      # texts of programs, sound and broken: accepted or refused as by Node, with the same error; after changes of the lexer or the parser
+node tools/semfuzz.mjs --count 4                          # generators, iterator helpers, classes, `with` and eval scopes in random programs, also with a collection at every turn, likewise; after changes of the compiler or generators
 node tools/damagefuzz.mjs --count 20                      # damaged input for all that reads bytes or texts from outside: v8.deserialize, wasm, zlib, JSON, URLs, dates and more, likewise
 node tools/cryptofuzz.mjs --count 20                      # all algorithms of node:crypto and WebCrypto with random and wrong input, damaged keys and certificates, likewise
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
