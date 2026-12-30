@@ -40,3 +40,9 @@ assert.match(held.stack, /^Error\n {4}at Object\.<anonymous> /);
 Error.prepareStackTrace = () => { throw new Error('no'); };
 const again = new Error('again');
 for (let i = 0; i < 2; i++) assert.throws(() => again.stack, /^Error: no/);
+// fields are initialized at the parenthesis of the constructor
+Error.prepareStackTrace = (e, s) => s.slice(1, 3).map((x) => [x.getFunctionName(), x.getColumnNumber()]);
+class Field { at = new Error('x').stack; constructor(first, second = 1) { this.b = first ?? second; } }
+class Later { at = (() => new Error('x').stack)(); constructor(first) { this.b = first; } }
+assert.deepStrictEqual(new Later(1).at, [['<instance_members_initializer>', 48], ['Later', 63]]);
+assert.deepStrictEqual(new Field(1).at[0], ['Field', 53]);

@@ -18,6 +18,7 @@ typedef struct State {
   napi_async_cleanup_hook_handle hook;
   uv_work_t work;
   uv_check_t check;
+  napi_threadsafe_function function;
   int ticks;
 } State;
 static void note(State *s, const char *what) { strncat(s->log, what, sizeof s->log - strlen(s->log) - 2); strcat(s->log, " "); }
@@ -62,6 +63,12 @@ static void async_hook(napi_async_cleanup_hook_handle handle, void *data) {
   uv_thread_create(&s->thread, thread_main, s);
 }
 static void hook(void *data) { State *s = data; note(s, "hook"); }
+/** Threadsafe functions are closed when all hooks have run, as those may still use them. */
+static void called(napi_env env, napi_value f, void *context, void *data) {}
+static void function_gone(napi_env env, void *data, void *hint) { State *s = data; note(s, "function"); }
+static void calls_it(void *data) { State *s = data; note(s, napi_acquire_threadsafe_function(s->function) == napi_ok ? "acquired" : "closing"); }
+/** Memory of a thread is new for each worker. */
+static _Thread_local int loaded;
 static void second(void *data) {
   State *s = data;
   note(s, "second");
@@ -109,6 +116,12 @@ NAPI_MODULE_INIT() {
   uv_unref((uv_handle_t *)s->async);
   napi_add_env_cleanup_hook(env, hook, s);
   napi_add_async_cleanup_hook(env, async_hook, s, &s->hook);
+  napi_value name;
+  napi_create_string_utf8(env, "function", NAPI_AUTO_LENGTH, &name);
+  napi_add_env_cleanup_hook(env, calls_it, s);
+  napi_create_threadsafe_function(env, NULL, NULL, name, 0, 1, s, function_gone, s, called, &s->function);
+  napi_unref_threadsafe_function(env, s->function);
+  if (loaded++ > 0) note(s, "OLD-THREAD");
   napi_add_env_cleanup_hook(env, second, s);
   napi_value fn;
   napi_create_function(env, "number", NAPI_AUTO_LENGTH, number, NULL, &fn);

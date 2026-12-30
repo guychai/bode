@@ -1296,7 +1296,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
   contexts is refused in a second engine with `ERR_DLOPEN_FAILED`, until the last engine that has it has ended.
 - **The end of a worker** (`Vm.last_calls`, then `cleanup` in `lib/internal/addons.js`). It begins when the program has ended and all its functions of C have returned, also after
   `terminate()`. Work in the pool is waited for and its callbacks run, then cleanup hooks and finalizers, with a small event loop of its own (`turn`) that
-  has nothing of the program in it. Then libraries are closed, and last the memory goes.
+  has nothing of the program in it. Then libraries are closed, and last the memory goes. A thread-safe function that a hook closes ends only after all hooks, as others may still
+  call it, and the thread of an engine that loaded addons takes no other worker: what the addon keeps in thread-local variables has to be new in each, as in Node.
 - A thread may be stopped while a function of C runs, which goes on until it returns. What the library notes down for it meanwhile must be complete, so these calls
   of JavaScript (`books` in `Vm.napi_host`) are not cut short by the stop.
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
