@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --spreads | --kinds 92,150 | --hashes | --entries] [--every] [--jit WORDS] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --spreads | --kinds 92,150 | --hashes | --lasts | --entries] [--every] [--jit WORDS] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -13,7 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--lasts', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +37,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -195,6 +195,7 @@ class Maker {
     if (!KINDS && r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
     if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
+    if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
     const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 161);
     switch (pick) {
@@ -711,6 +712,22 @@ class Maker {
     // (half of the time a function of its own: which variables are read later is only known of the first 63 of a function)
     const [head, tail] = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
     return `${pad}${head} let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); ${tail}\n`;
+  }
+  /** Variables that are read for the last time as an operand that has to live on: over what the interpreter does, over calls, and while registers are short. */
+  lastReads(d, pad) {
+    const r = this.r, id = this.names++, n = 2 + r.int(7), ps = Array.from({ length: n }, (_, i) => `a${i}`), left = [...ps].sort(() => r.int(3) - 1);
+    // mostly each is taken once, and never again
+    const num = () => r.chance(0.5) ? r.of(['i', '1', '2.5', 'c']) : (r.chance(0.8) ? left.pop() : r.of(ps)) ?? 'i', obj = () => `${(r.chance(0.85) ? left.pop() : r.of(ps)) ?? 'made'}`;
+    const arg = () => r.of([() => `() => ${r.of(ps.concat('i', 'c'))}`, () => `{ k: ${num()}, l: ${num()}, m: ${num()} }`, () => `[${num()}, ${num()}]`, () => `function (z) { return z + ${r.of(['1', 'c', 'i'])}; }`, num, () => '`t${i & 7}`', () => `new K${id}(${num()})`])();
+    const name = () => r.of(['f', 'f', 'g', 'h', 'own', '["f", "g", "h", "f"][i & 3]']), dot = (k) => k[0] === '[' ? `[${k}]` : `.${k}`;
+    const call = () => `${obj()}${dot(name())}(${Array.from({ length: 1 + r.int(4) }, arg).join(', ')})`;
+    const e = (deep = 0) => deep > 2 ? num() : r.of([call, call, call, () => `(${e(deep + 1)} + ${e(deep + 1)})`, () => `[${e(deep + 1)}, ${e(deep + 1)}, ${call()}].length`, () => `${obj()}.${r.of(['n', 'late', 'miss'])}`, () => `(${obj()}[${r.of(['"n"', 'i & 1 ? "n" : "miss"', '"late"'])}] ${r.of(['+=', '-=', '??=', '='])} ${e(deep + 1)})`, () => `(${num()} + ${e(deep + 1)})`, () => `(${r.of(ps)} = ${r.of(['made', 'new K' + id + '(i)'])}, ${call()})`])();
+    const lines = Array.from({ length: 1 + r.int(4) }, () => { left.push(...(r.chance(0.3) ? [r.of(ps)] : [])); return r.of([() => `t += show(${e()});`, () => `const v${this.names++} = ${e()}; t += show(${e()});`, () => `if (${r.of(['i & 1', 'i % 7 === 3', 'i > 4'])}) t += show(${e()});`, () => `for (let j = 0; j < 2; j++) t += show(${e()});`])(); });
+    return `${pad}{ let out = 0; const show = (v) => (typeof v === "number" ? v | 0 : typeof v === "string" ? v.length : v ? 3 : 1), take = (g, v) => typeof g === "function" ? show(g(1)) : show(g?.k ?? g?.n ?? g) + (v ? 1 : 0);\n`
+      + `${pad}  class K${id} { constructor(n) { this.n = n; this.own = function (g, v) { return this.n + take(g, v); }; } g(g, v) { return (this.n | 0) - take(g, v); } get late() { return this.n; } }\n`
+      + `${pad}  Object.setPrototypeOf(K${id}.prototype, { get f() { return function (g, v) { return (this.n | 0) + take(g, v); }; }, h: ${r.of(['function (g, v) { return (this.n | 0) ^ take(g, v); }', 'new Proxy(function (g) { return take(g); }, {})', '(g, v) => take(v, g)'])} });\n`
+      + `${pad}  const made = new K${id}(7); let last${id} = function (i, ${ps.join(', ')}) { let t = 0; ${lines.join(' ')} return t; };\n`
+      + `${pad}  try { for (let i = 0; i < ${r.of([8, 30, 60])}; i++) out = (out * 3 + last${id}(i, ${ps.map(() => r.of([`new K${id}(i)`, `new K${id}(c)`, 'made', `Object.assign(new K${id}(1), { x: i })`])).join(', ')})) | 0; } catch (e) { log(String(e)); }\n${pad}  log(out, made.n); }\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;
