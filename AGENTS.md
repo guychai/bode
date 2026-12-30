@@ -67,6 +67,7 @@ node tools/test262.mjs --compare                          # against tests/test26
 node tools/wasmtest.mjs                                   # WebAssembly's core suite, a clone of
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
+node tools/cachetest.mjs                                  # byte code in the compile cache: used, refused when damaged; after changes of the byte code, the compiler or src/code_cache.blood
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
 BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
@@ -87,7 +88,7 @@ node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly wit
 node tools/jitfuzz.mjs --entries --count 300             # the same, mostly with loops whose variables change their type once they are hot; after any change of how machine code is entered
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
-node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets and accesses that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
+node tools/proxyfuzz.mjs --count 100                      # random proxies: handlers, targets, accesses and calls that change while machine code is at work, likewise; after any change of proxy.blood, jit_proxy.blood or how properties are read and assigned
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`
 node tools/modulefuzz.mjs --count 100                     # random programs of several modules, likewise; after any change of imports, namespaces or what is known of variables
 node tools/rxfuzz.mjs                                     # random regular expressions, likewise
@@ -98,6 +99,8 @@ node tools/zlibfuzz.mjs                                   # what deflate and gzi
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
+node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```
 

@@ -7,6 +7,7 @@
 //   node tools/gen_image.mjs [BINARY]            ./bode
 //   node tools/gen_image.mjs --check [BINARY]    whether the binary has an image, and the one that it would make now
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import path from 'node:path';
 const args = process.argv.slice(2), check = args[0] === '--check';
 if (check) args.shift();
 const bin = path.resolve(args[0] ?? 'bode');
+const MARK = 64; // where the image has the number of the whole binary (IM_MARK)
 const TYPE = 0x80646f62, PAGE = 4096, SIZE = 64; // (a type of those that are free for applications)
 const up = (n, to) => Math.ceil(n / to) * to;
 const fail = (text) => { console.error(`gen_image: ${text}`); process.exit(1); };
@@ -35,12 +37,17 @@ const sections = Array.from({ length: count }, (_, i) => Buffer.from(exe.subarra
 
 const there = sections.find((s) => s.readUInt32LE(4) === TYPE);
 if (there) {
-  const from = word(there, 24), same = image.equals(exe.subarray(from, from + word(there, 32)));
+  const from = word(there, 24), old = Buffer.from(exe.subarray(from, from + word(there, 32)));
+  if (old.length > MARK + 8) old.fill(0, MARK, MARK + 8);
+  const same = image.equals(old);
   if (!same) fail(`${bin} has an image that is not the one it makes now: build it again`);
   console.log('the image is up to date');
   process.exit(0);
 }
 if (check) fail(`${bin} has no image`);
+
+// What tells this binary from every other, for snapshots and code in the compile cache: two builds of the same source need not agree about what is in there.
+crypto.createHash('sha256').update(exe).update(image).digest().copy(image, MARK, 0, 8);
 
 // Behind everything else, as a section of its own, which nothing loads and `strip` keeps; then the names of all sections with that of the new one, and their table.
 const strings = sections[named], names = Buffer.concat([exe.subarray(word(strings, 24), word(strings, 24) + word(strings, 32)), Buffer.from('.bode_image\0')]);
