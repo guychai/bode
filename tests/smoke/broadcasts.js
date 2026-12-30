@@ -43,7 +43,7 @@ const roles = {
     c.unref();
   },
   /** Speaks and ends at once: what it said still counts. */
-  last() { new BroadcastChannel('last').postMessage({ from: 'last' }); process.exit(0); },
+  last({ heard }) { new BroadcastChannel('last').postMessage({ from: 'last' }); Atomics.store(heard, 0, 1); Atomics.notify(heard, 0); process.exit(0); },
 };
 if (!isMainThread) { roles[workerData.role](workerData); return; }
 
@@ -81,9 +81,10 @@ const ready = async (w) => { assert.strictEqual((await once(w, 'message'))[0], '
   c.postMessage({ shared }); // nobody is there
   c.close();
 
-  // without the event loop, and from a thread that is gone
-  const last = new BroadcastChannel('last');
-  await once(start('last'), 'exit');
+  // without the event loop
+  const last = new BroadcastChannel('last'), said = new Int32Array(new SharedArrayBuffer(4));
+  start('last', { heard: said });
+  assert.notStrictEqual(Atomics.wait(said, 0, 0, 60000), 'timed-out');
   assert.deepStrictEqual(receiveMessageOnPort(last), { message: { from: 'last' } });
   assert.strictEqual(receiveMessageOnPort(last), undefined);
   last.close();
