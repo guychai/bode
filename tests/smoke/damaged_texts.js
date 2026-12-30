@@ -17,6 +17,8 @@ for (const [p, ...names] of [
   for (const windows of [false, true]) t(`glob${windows ? ' windows' : ''} ${JSON.stringify(p)}`, names, () => names.map((n) => path[windows ? 'win32' : 'posix'].matchesGlob(n, p)));
 for (const p of ['{a,b}'.repeat(8), `${'{'.repeat(3000)}a,b${'}'.repeat(3000)}`, `${'**/a/'.repeat(30)}b`]) console.log(p.slice(0, 20), path.posix.matchesGlob('a/'.repeat(60), p));
 t('glob', 'too long', () => path.matchesGlob('a', 'a'.repeat(70000)));
+t('blocked', 'range', () => new net.BlockList().addRange('ffff::', '::ffff:0:0', 'ipv6'));
+t('blocked', '::/96', () => new net.SocketAddress({ address: '::102:304', family: 'ipv6' }).address);
 for (const address of ['fe80::1%eth0', '::1%', '::1%%', '::1\0x', '1.2.3.4\0', '1.2.3.4%lo', '1.2.3', '::ffff:1.2.3.4%x', '1::2::3']) for (const family of ['ipv4', 'ipv6']) {
   t(`address ${family}`, address, () => new net.SocketAddress({ address, family, port: 1 }));
   t(`blocked ${family}`, address, () => { const b = new net.BlockList(); b.addSubnet('fe80::', 10, 'ipv6'); b.addAddress('::1', 'ipv6'); b.addAddress('1.2.3.4'); return b.check(address, family); });

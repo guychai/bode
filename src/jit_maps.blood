@@ -28,6 +28,7 @@ pub fn Vm.jit_shared_maps(mut vm: Vm, mut a: Asm) {
     let strict = a.label()
     a.bind(strict)
     vm.jit_shared_equal(mut a)
+    vm.jit_shared_search_list(mut a)
     // for `==`: also undefined and null, which equal nothing else
     vm.jit.alike = a.here()
     let l = vm.jit.layout
@@ -473,6 +474,127 @@ pub fn Jc.address_of(mut c: Jc, r: u8, i: u64, spare: i32) {
     let m = mem(R15, spare * 8)
     c.store_slot(m, i)
     c.a.lea(r, m)
+}
+
+/// The upper half of a cell for a value with tag `tag`.
+priv fn upper_half(tag: u32) -> i32 { (CELL_TAGS + tag).cast_signed() }
+
+/// Looks for the value whose cell is in WORDS_KEY among the rcx cells at rdx, by `===`: its index in rax, or -1, or -2 if the interpreter has to look, as for a hole on the
+/// way there, NaN and 0. Changes only rax, rcx and rdx.
+priv fn Vm.jit_shared_search_list(mut vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    vm.jit.search_list = a.here()
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    let (slow, none, found, out, plain, text) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.load64(RSI, mem(R15, WORDS_KEY * 8))
+    a.imm(R8, 0)
+    a.mov(RAX, RSI)
+    a.shr_i(RAX, 32)
+    a.cmp32_i(RAX, upper_half(l.text))
+    a.jcc(CC_E, text)
+    a.cmp32_i(RAX, upper_half(l.obj))
+    a.jcc(CC_E, plain)
+    a.cmp32_i(RAX, CELL_TAGS.cast_signed())
+    a.jcc(CC_AE, slow)
+    a.lea(RAX, mem_x(RSI, RSI, 0, 0))
+    a.test(RAX, RAX)
+    a.jcc(CC_E, slow)
+    a.from_bits(0, RSI)
+    a.fcmp(0, 0)
+    a.jcc(CC_P, slow)
+    // the same bits, or nothing
+    a.bind(plain)
+    a.cmp(R8, RCX)
+    a.jcc(CC_AE, none)
+    a.load64(RAX, mem_x(RDX, R8, 3, 0))
+    a.cmp(RAX, RSI)
+    a.jcc(CC_E, found)
+    a.shr_i(RAX, 32)
+    a.cmp32_i(RAX, upper_half(l.empty))
+    a.jcc(CC_E, slow)
+    a.add_i(R8, 1)
+    a.jmp(plain)
+    // the same string, or another one with the same text, which two atoms never have
+    a.bind(text)
+    a.mov32(R9, RSI)
+    a.imul_i(R9, R9, l.str_size.to_i32())
+    a.add_m(R9, mem(R15, l.v_strs))
+    a.mov(RDI, RDX)
+    a.mov(RBX, RCX)
+    let (next, on, read) = (a.label(), a.label(), a.label())
+    a.bind(next)
+    a.cmp(R8, RBX)
+    a.jcc(CC_AE, none)
+    a.load64(RAX, mem_x(RDI, R8, 3, 0))
+    a.cmp(RAX, RSI)
+    a.jcc(CC_E, found)
+    a.mov(RCX, RAX)
+    a.shr_i(RCX, 32)
+    a.cmp32_i(RCX, upper_half(l.empty))
+    a.jcc(CC_E, slow)
+    a.cmp32_i(RCX, upper_half(l.text))
+    a.jcc(CC_NE, on)
+    a.mov32(RDX, RAX)
+    a.imul_i(RDX, RDX, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    a.load32(RCX, mem(RDX, l.s_len.to_i32()))
+    a.cmp32_m(RCX, mem(R9, l.s_len.to_i32()))
+    a.jcc(CC_NE, on)
+    a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
+    a.jcc(CC_E, read)
+    a.cmp8_mi(mem(R9, l.s_atom.to_i32()), 0)
+    a.jcc(CC_NE, on)
+    a.bind(read)
+    a.mov(RAX, R9)
+    a.call_to(vm.jit.same)
+    a.jcc(CC_E, found)
+    a.bind(on)
+    a.add_i(R8, 1)
+    a.jmp(next)
+    a.bind(slow)
+    a.imm(RAX, -2)
+    a.jmp(out)
+    a.bind(none)
+    a.imm(RAX, -1)
+    a.jmp(out)
+    a.bind(found)
+    a.mov(RAX, R8)
+    a.bind(out)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+}
+
+/// Array.prototype.indexOf and includes of one argument. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_search(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let (i, x) = (base + 1, base + 2)
+    let o = c.object(i)
+    let made = c.fact(CA_ARRAY, c.identity(i)) is .Some(_)
+    let t = c.guess(x)
+    if c.guess(i) != TY_OBJ || !(made || (o != NONE && vm.objs[o.to_u64()].kind is .Array { .. })) || !(t == TY_OBJ || t == TY_STR || t == TY_NUM || t == TY_INT) { return NONE }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    let (p, n) = c.elements(i)
+    let at = c.object_at(i)
+    let d = c.take()
+    let slow = c.other_way()
+    // (elements at the end that were never written are not in the list)
+    c.a.cmp32_m(n, mem(at, c.l.array_len.to_i32()))
+    c.a.jcc(CC_NE, slow)
+    c.store_cell(mem(R15, WORDS_KEY * 8), x)
+    c.a.mov(RDX, p)
+    c.a.mov(RCX, n)
+    c.a.call_to(c.search_list)
+    c.a.cmp_i(RAX, -2)
+    c.a.jcc(CC_E, slow)
+    if id == N_ARRAY + 15 {
+        c.a.mov(d, RAX)
+        return c.done_int(3, d, 32)
+    }
+    c.a.cmp_i(RAX, 0)
+    c.a.setcc(CC_GE, d)
+    c.pops(3)
+    c.push_reg(TY_BOOL, d)
+    c.pc + 1
 }
 
 /// Whether slots `a` and `b` are equal by `===`, or `==` if `loose`, whatever they are: the flags then say so. The interpreter tells what

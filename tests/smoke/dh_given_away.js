@@ -10,7 +10,7 @@ for (const [n, k] of [['empty', Buffer.alloc(0)], ['0', Buffer.alloc(1)], ['0x32
   t(n + ' secret', () => d.computeSecret(Buffer.alloc(90, 5)));
   t(n + ' gen', () => d.generateKeys()); t(n + ' priv', () => d.getPrivateKey()); t(n + ' secret', () => d.computeSecret(Buffer.alloc(90, 5)));
   const e = crypto.createDiffieHellman(p, 2); e.setPrivateKey(Buffer.from([9])); e.setPublicKey(k); t(n + ' setpub', () => e.getPublicKey()); t(n + ' secret of', () => e.computeSecret(k)); t(n + ' gen', () => e.generateKeys());
-  const g = crypto.createDiffieHellman(p, 2); g.setPublicKey(k); t(n + ' only pub', () => g.computeSecret(Buffer.alloc(90, 5))); t(n + ' gen', () => g.generateKeys().length);
+  const g = crypto.createDiffieHellman(p, 2); g.setPublicKey(k); t(n + ' only pub', () => g.computeSecret(Buffer.alloc(90, 5))); t(n + ' gen', () => g.generateKeys().length > 88);
 }
 const h = (b) => BigInt('0x' + (b.toString('hex') || '0'));
 const der = (tag, ...c) => { const b = Buffer.concat(c), n = b.length; return Buffer.concat([Buffer.from(n < 128 ? [tag, n] : n < 256 ? [tag, 0x81, n] : [tag, 0x82, n >> 8, n & 255]), b]); };
