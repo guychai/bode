@@ -148,9 +148,12 @@ class Program {
       case 20: return `(${a()} instanceof Object)`;
       case 21: return `((s) => { for (let k = 0; k < 5; k++) { s = s + ${a()}; } return s; })(${r.of(['0', '""'])})`;
       case 22: return `((s) => { for (let k = 0; k < 4; k++) { if (k === x) move${m.i}(k); s.push(${a()}); } return s; })([])`;
-      default: return r.chance(0.3) ? `(${a().replaceAll('?.', '.')} = i)` : `Object.is(${a()}, ${a()})`;
+      default: return r.chance(0.3) ? this.assign(m, a().replaceAll('?.', '.')) : `Object.is(${a()}, ${a()})`;
     }
   }
+
+  /** An assignment. A `const` is asked for first: before its declaration has run, Node has another error for `x = i` alone. See "A difference on purpose" in docs/ARCHITECTURE.md. */
+  assign(m, to) { return m.own.some((o) => o.name === to && o.kind === 'const') ? `(typeof ${to}, ${to} = i)` : `(${to} = i)`; }
 
   /** Statements that give `name` another value. */
   change(name) {
