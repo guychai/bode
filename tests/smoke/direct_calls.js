@@ -153,3 +153,26 @@ const make = (args, what) => new Function('k', `return function f(${args}) ${bod
     for (let i = 0; i < 3; i++) new Worker(__filename, { execArgv: [] }).on('error', (e) => { throw e; }).on('exit', (c) => { assert.strictEqual(c, 0); if (--left === 0) console.log('workers done'); });
   }
 }
+
+// ... and after a startup snapshot, where the closure that was the only one is there, and one that had died
+if (require('worker_threads').isMainThread) {
+  const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'direct-'));
+  const program = `const make = new Function('n', ${JSON.stringify(`let own = n; function small() { return own; } function big() ${body('return own * 2 + s * 0')} return { small, big };`)});
+    const one = make(1); let dead = make(9);
+    const use = (o, n) => { let t = 0; for (let i = 0; i < n; i++) t += o.small() + o.big(); return t; };
+    if (use(one, 5000) !== 15000 || use(dead, 5000) !== 135000) throw new Error('before');
+    dead = null;
+    require('v8').startupSnapshot.setDeserializeMainFunction(() => {
+      const out = [use(one, 5000)], more = [];
+      for (let k = 2; k < 30; k++) more.push(make(k));
+      for (let r = 0; r < 200; r++) for (const [i, o] of more.entries()) if (use(o, 5) !== (i + 2) * 15) throw new Error('wrong ' + i);
+      console.log([...out, use(one, 10)].join());
+    });`;
+  fs.writeFileSync(path.join(dir, 'a.js'), program);
+  const run = (...args) => { const r = spawnSync(process.execPath, args, { cwd: dir, encoding: 'utf8' }); assert.strictEqual(r.status, 0, r.stderr); return r.stdout; };
+  try {
+    run('--snapshot-blob', 's.blob', '--build-snapshot', 'a.js');
+    assert.strictEqual(run('--snapshot-blob', 's.blob'), '15000,30\n');
+  } finally { fs.rmSync(dir, { recursive: true }); }
+}
