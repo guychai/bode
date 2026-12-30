@@ -188,7 +188,7 @@ less was tried from 700,000 living objects on. Change of CPU time and of the mos
 
 Even the last step leaves 1.4 GB: most of the memory is not garbage, and more collections cost more than they save in misses of the cache. What helps is that less lives, or that it takes less room.
 An object takes 96 bytes here, whatever it has, with room for three properties, and a list outside for more or for elements; in V8 it is 24 and 8 for each property. With 3.3 million living objects
-of 9.5 million places that is 914 MB. The notes about machine code are another 270 MB.
+of 9.5 million places that is 914 MB. The notes about machine code are another 130 MB, for 53 MB of code; before they were packed (`jit_pack.blood`) it was 367 MB.
 
 ## What is left
 
