@@ -154,6 +154,14 @@ the benchmarks. Each of them counts the same, however long it runs. Otherwise th
 Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
 Compare speeds only between builds made the same way.
 
+**Old systems.** The binary starts wherever Node's does, with glibc 2.28 and newer, whatever it was built with. A linker takes the newest version of each
+C function that it finds, so a build on a new system asks for that system's: `fmod` of 2.38, `pthread_create` of 2.34. `tools/glibc.sh` therefore gives it libraries
+that have nothing but names, those of `tools/glibc/symbols.txt` in their oldest version, and a start of our own (`start.s`), as that of new systems needs glibc 2.34: it runs the
+initialisers itself, and has `fstat`, `lstat`, `atexit` and `pthread_atfork`, which old systems have only in a part that is linked in. The functions behind the names are still the system's, so nothing is
+slower, and a function that is not in the list is an error of the linker. What glibc has only since 2.29 is asked of the kernel (`getdents64`, `pidfd_open`), or looked
+for while bode runs: without `posix_spawn_file_actions_addchdir_np` a child that starts in a folder is made with `fork`. `tools/oldtest.sh` starts the binary in containers of old
+systems, with the smoke tests and the addons, and looks at the versions that it asks for. The processor has to know AVX2 (`x86-64-v3`), which Node does not ask for.
+
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
 several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
