@@ -1069,7 +1069,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
 | `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
-| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()`, whose steps only count pages: the last one reads them all, so it ends whoever writes meanwhile (Node's begins again when another connection does) |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
 - **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
