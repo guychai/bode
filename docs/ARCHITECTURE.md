@@ -560,9 +560,13 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **URLPattern** (`internal/urlpattern.js`): tokens, then parts, then a regular expression and the
   normalized pattern. Each component is made canonical by running the URL parser from a chosen state.
 - **Fetch** (`lib/internal/fetch/`): `headers.js`, `formdata.js`, `body.js` (a body is a stream, and its
-  source while it can be sent again), `request.js`, `response.js`; `fetch.js` sends over `node:http`, or
-  through the dispatcher that a program that uses the package undici gives, for one request or for all (`dispatcher.js`).
-  `eventsource.js` and `websocket.js` sit on top. Integrity metadata and `Sec-WebSocket-Accept` are
+  source while it can be sent again), `request.js`, `response.js`; `fetch.js` follows the steps of the standard (redirects, cookies,
+  integrity, decoding), and `eventsource.js` and `websocket.js` make their requests through it.
+  Requests go to a dispatcher, an object with `dispatch(options, handler)` as in the package undici: that of a request, or the one for
+  all under `Symbol.for('undici.globalDispatcher.2')`, which programs may replace. Ours is in `agent.js`: an `Agent` has a `Pool` for each
+  origin, and that a `Client` for each connection, over `connection.js` (HTTP/1.1 with the parser of `node:http`) or
+  `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
+  the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
@@ -671,7 +675,6 @@ come: asynchronous `node:fs`, `node:crypto`, WebCrypto, `node:zlib`, and the wor
 - `lib/_http_*.js` hold the messages, server, client and agent. `lib/internal/http.js` has what they
   share: dates, proxies from the environment, options.
 - `lib/https.js` is the same over `node:tls`: a server, an agent that keeps sessions, and tunnels through a proxy (`CONNECT`).
-  `fetch` and `WebSocket` use it for `https:` and `wss:`.
 - To compare the parser with Node's, feed both the same random input split at random places, and
   compare the callbacks and errors.
 
