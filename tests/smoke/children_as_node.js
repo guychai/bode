@@ -1,7 +1,8 @@
 'use strict';
 // spawnSync() with limits: what is read before the child is killed, and what is not waited for.
 const assert = require('node:assert');
-const { spawnSync } = require('node:child_process');
+const child = require('node:child_process');
+const { spawnSync } = child;
 
 const sh = (code, options) => {
   const { error, status, signal, output } = spawnSync('sh', ['-c', code], options);
@@ -17,4 +18,18 @@ assert.deepStrictEqual(sh('cat', { input: 'x'.repeat(300000) }), [undefined, 0, 
 assert.deepStrictEqual(sh('echo a; sleep 3 & exit 3', { timeout: 300 }), ['ETIMEDOUT', 3, null, 2, 0]);
 // a child that does not read its input
 assert.deepStrictEqual(sh('exit 0', { input: 'x'.repeat(3e6) }), ['EPIPE', 0, null, 0, 0]);
+
+// arguments are given back as they were, an empty folder is none for spawnSync(), no input is no input, and a short list of streams is filled up
+const started = child.spawn('true', [1, null]);
+assert.deepStrictEqual(started.spawnargs, ['true', 1, null]);
+assert.throws(() => child.spawnSync('true', [Symbol('a')]), { message: 'Cannot convert a Symbol value to a string' });
+assert.strictEqual(child.spawnSync('true', { cwd: '' }).error.code, 'ENOENT');
+for (const input of [0, NaN, '']) assert.strictEqual(child.spawnSync('cat', { input }).status, 0);
+const streams = ['pipe'];
+child.spawnSync('true', { stdio: streams });
+assert.deepStrictEqual(streams, ['pipe', undefined, undefined]);
+// what the system refuses is said of the program, whoever it was to run for
+assert.strictEqual(child.spawnSync('true', { uid: -1 }).error.code, 'EINVAL');
+if (process.getuid() !== 0) for (const id of ['uid', 'gid']) assert.strictEqual(child.spawnSync('true', { [id]: 0 }).error.code, 'EPERM');
+assert.strictEqual(child.spawnSync('id', ['-u'], { uid: process.getuid(), encoding: 'utf8' }).stdout, `${process.getuid()}\n`);
 console.log('ok');

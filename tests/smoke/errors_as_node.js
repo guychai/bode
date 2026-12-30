@@ -56,6 +56,25 @@ const cases = [
   [on(1, Date.prototype.toLocaleDateString), 'Method Date.prototype.toLocaleDateString called on incompatible receiver 1'],
   [on([], Date.prototype.toTemporalInstant), 'Method Date.prototype.toTemporalInstant called on incompatible receiver [object Array]'],
   [on(1, Date.prototype[Symbol.toPrimitive]), 'Method Date.prototype [ @@toPrimitive ] called on incompatible receiver 1'],
+  [on(null, Array.prototype.every), 'Array.prototype.every called on null or undefined'],
+  [on(undefined, Array.prototype.concat), 'Array.prototype.concat called on null or undefined'],
+  [on([1], Array.prototype.flatMap), 'undefined is not a function'],
+  [on(null, String.prototype.fontsize), 'String.prototype.fontsize called on null or undefined'],
+  [on(null, String.prototype.trimEnd), 'String.prototype.trimRight called on null or undefined'],
+  [on(null, Object.prototype.toLocaleString), 'Object.prototype.toLocaleString called on null or undefined'],
+  [on({}, Object.prototype.__defineGetter__), 'Object.prototype.__defineGetter__: Expecting function'],
+  [on([], Map.prototype.keys), 'Method Map.prototype.keys called on incompatible receiver [object Array]'],
+  [on(1, Set.prototype.entries), 'Method Set.prototype.entries called on incompatible receiver 1'],
+  [on(new Map(), Map.prototype.getOrInsertComputed), 'Map.prototype.getOrInsertComputed is not a function'],
+  [on([].values(), Iterator.prototype.map), 'undefined is not a function'],
+  [on([].values(), Iterator.prototype.flatMap), 'Iterator.prototype.flatMap is not a function'],
+  [on(1, Object.getOwnPropertyDescriptor(Iterator.prototype, Symbol.toStringTag).set), 'set Iterator.prototype[Symbol.toStringTag] called on non-object'],
+  [on(1, DisposableStack.prototype.use), 'Method DisposableStack.prototype.use called on incompatible receiver 1'],
+  [on(new DisposableStack(), AsyncDisposableStack.prototype.move), 'Method AsyncDisposableStack.prototype.move called on incompatible receiver #<DisposableStack>'],
+  [on(null, Object.getOwnPropertyDescriptor(DisposableStack.prototype, 'disposed').get), 'Method get DisposableStack.prototype.disposed called on incompatible receiver null'],
+  [on([], Intl.PluralRules.prototype.select), 'Method Intl.PluralRules.prototype.select called on incompatible receiver [object Array]'],
+  [on([], Intl.DateTimeFormat.prototype.resolvedOptions), 'Method UnwrapDateTimeFormat called on incompatible receiver [object Array]'],
+  [on([], Object.getOwnPropertyDescriptor(Intl.Collator.prototype, 'compare').get), 'Method get Intl.Collator.prototype.compare called on incompatible receiver [object Array]'],
   [on({}, Date.prototype.setHours), 'Method Date.prototype.setHours called on incompatible receiver #<Object>'],
   [on({}, Date.prototype.getTime), 'this is not a Date object.'],
   [on({}, Symbol.prototype.toString), "Symbol.prototype.toString requires that 'this' be a Symbol"],
@@ -84,6 +103,22 @@ assert.strictEqual(frameOf(() => { class A { static a = null.x; } }), '<static_i
 assert.strictEqual(frameOf(() => { class A { a = null.x; } new A(); }), '<instance_members_initializer>');
 assert.throws(() => { null[Symbol.iterator]; }, { message: 'object null is not iterable (cannot read property Symbol(Symbol.iterator))' });
 assert.throws(() => { let a; a[Symbol.iterator](); }, { message: 'undefined is not iterable (cannot read property Symbol(Symbol.iterator))' });
+
+assert.throws(() => new RegExp('a', 'gg'), { name: 'SyntaxError', message: "Invalid flags supplied to RegExp constructor 'gg'" });
+assert.throws(() => [1].with({ valueOf: () => 9 }, 1), { name: 'RangeError', message: 'Invalid index : #<Object>' });
+assert.throws(() => [].values().take(NaN), { name: 'RangeError', message: 'NaN must be positive' });
+assert.throws(() => new Date(NaN).toTemporalInstant(), { name: 'RangeError', message: 'The number NaN cannot be converted to a BigInt because it is not an integer' });
+assert.throws(() => DisposableStack(), { name: 'TypeError', message: "Constructor DisposableStack requires 'new'" });
+try { new DisposableStack().use(1); } catch (e) { assert.match(e.stack, /\n {4}at DisposableStack\.use \(<anonymous>\)\n {4}at .*errors_as_node/); }
+
+// words that are no names, by the place where they stand
+const refusal = (code) => { try { (0, eval)(code); } catch (e) { return e.message; } };
+for (const code of ['async function f(await) {}', 'async () => { var { await } = {}; }', 'class A { static { await; } }', 'var { enum } = {}']) assert.strictEqual(refusal(code), 'Unexpected reserved word', code);
+assert.strictEqual(refusal('var { if } = {}'), "Unexpected token 'if'");
+assert.strictEqual(refusal("'use strict'; var { let } = {}"), 'Unexpected strict mode reserved word');
+assert.strictEqual(refusal('for (;;) break class'), "Unexpected token 'class'");
+assert.strictEqual(refusal('try {} catch (let) {}'), undefined);
+for (const code of ["import { await } from 'fs'", "import { a as await } from 'fs'", 'export { await }', 'export { if }']) assert.match(run('--input-type=module', '-e', code).stderr, /SyntaxError: Unexpected reserved word/, code);
 
 // functions made of texts: the constructor is in the stack, and the parameters are a text of their own
 const second = (f) => { try { f(); } catch (e) { return e.stack.split('\n').slice(0, 2).join('\n'); } };
