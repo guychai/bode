@@ -40,6 +40,9 @@ pub const AT_PACK: u8 = 8
 /// An integer as its 64 bits, in the lower half of floating point register `reg`: it had to make room for another value (`Jc.evict`). To write it home as
 /// a double and to turn it back takes several times as long, and all rounds of a loop would wait for that.
 pub const AT_ASIDE: u8 = 9
+/// An integer as its 64 bits in memory, where no floating point register was free either: in the word of WORDS_RAW that slot `disp` has for itself, which is this one.
+/// Two slots never share such a word, so a slot that gets the value of another one takes it from a register.
+pub const AT_RAW: u8 = 10
 
 /// Of cells with an object, a string, a boolean or an int32: what the payload is put into. One word each of `vm.jit.words`.
 pub const WORDS_CELL_OBJ: i32 = 437
@@ -135,6 +138,9 @@ pub const CA_GONE: u8 = 255
 /// For CA_BESIDE: pairs of an address and a number, which belong to the piece of code that runs, until it calls something.
 pub const WORDS_BESIDE: i32 = 470
 pub const BESIDE_PAIRS: u32 = 8
+/// For AT_RAW: a word for each of the first slots, for as long as WORDS_BESIDE.
+pub const WORDS_RAW: i32 = 487
+const RAW_SLOTS: u64 = 96
 
 /// A property that was read: the slot of the value, the object's, and the number of the property.
 @derive(Copy)
@@ -572,12 +578,11 @@ priv fn Jc.prices(c: Jc) -> u32 {
             all = all | ((if c.used[r.to_u64()] + 3 > c.clock || (f.kind == CA_BYTES && r == f.r1) { 2u32 } else { 1u32 }) << bits)
         }
     }
-    let number: u32 = if c.idle_x() == NO_REG { 3 } else { 2 }
     let held: u32 = 0
     for i in 0..c.slots.len() {
         let r = c.register(i)
         if r >= 16 || !c.is_live(c.pc, i) { continue }
-        held = held | ((if c.slots[i].ty == TY_INT && c.slots[i].dirty { number } else { 2u32 }) << (r.to_u32() * 2))
+        held = held | ((if c.slots[i].ty == TY_INT && c.slots[i].dirty && i >= RAW_SLOTS && c.idle_x() == NO_REG { 3u32 } else { 2u32 }) << (r.to_u32() * 2))
     }
     // slots count for more than facts
     let by_slots = (held | (held >> 1)) & 0x55555555
@@ -647,12 +652,35 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         if c.register(i) != r { continue }
         // (nobody reads it any more)
         if !c.is_live(c.pc, i) { c.unlink(i); c.forget(i.to_u32()); c.release(i); c.slots[i] = Slot { hint: c.slots[i].hint }; continue }
+        if x == NO_REG && c.slots[i].ty == TY_INT && (c.slots[i].at == AT_REG || c.slots[i].at == AT_ASIDE) && i < RAW_SLOTS {
+            c.put_raw(i)
+            c.let_go(r)
+            c.slots[i].at = AT_RAW
+            c.slots[i].disp = i.to_i32()
+            continue
+        }
         if x == NO_REG || c.slots[i].ty != TY_INT || c.slots[i].at != AT_REG { c.send_home(i); continue }
         if !aside { c.a.from_bits(x, r); aside = true }
         c.let_go(r)
         c.hold(x + 16)
         c.slots[i].at = AT_ASIDE
         c.slots[i].reg = x
+    }
+}
+
+/// The word of slot `i` for AT_RAW.
+@inline
+pub fn raw(i: u64) -> Mem { mem(R15, (WORDS_RAW + i.to_i32()) * 8) }
+
+/// Writes slot `i`, an integer, into its word. Uses rax.
+pub fn Jc.put_raw(mut c: Jc, i: u64) {
+    let s = c.slots[i]
+    match s.at {
+        AT_REG => c.a.store64(raw(i), s.reg),
+        AT_ASIDE => c.a.fstore(raw(i), s.reg),
+        AT_RAW => {},
+        AT_CONST => { if s.k is .Num(x) { c.a.imm(RAX, x.to_i64()); c.a.store64(raw(i), RAX) } },
+        _ => { let from = c.place(i); c.a.to_int_m(RAX, from.plus(8)); c.a.store64(raw(i), RAX) },
     }
 }
 
@@ -892,6 +920,7 @@ pub fn Jc.store(mut c: Jc, to: Mem, s: Slot) {
         AT_XMM => { c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), s.reg) },
         AT_BOX => c.a.store128(to, s.reg),
         AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
+        AT_RAW => { c.a.load64(RAX, raw(s.disp.to_u64())); c.a.from_int(0, RAX); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
         AT_REG => match s.ty {
             TY_INT => { c.a.from_int(0, s.reg); c.a.store64_i(to, l.num.to_i32()); c.a.fstore(to.plus(8), 0) },
             // all 8 bytes at once: the CPU stalls when it reads more than was just written
@@ -983,6 +1012,7 @@ pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
         AT_CONST => c.cell_const(to, s.k),
         AT_XMM => c.a.fstore(to, s.reg),
         AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
+        AT_RAW => { c.a.load64(RAX, raw(i)); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
         AT_REG => {
             if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
             c.pack_reg(s.reg, s.ty)
@@ -1159,6 +1189,7 @@ pub fn Jc.identity(c: Jc, i: u64) -> u32 {
 
 /// Copies slot `i` for a push.
 pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
+    if c.slots[i].at == AT_RAW { c.load(i) }
     let s = c.slots[i]
     let id = c.identity(i)
     if id == NONE && s.at != AT_CONST && (s.ty == TY_OBJ || s.ty <= TY_SOME) { id = c.name_it(i) }
@@ -1218,6 +1249,14 @@ pub fn Jc.uproot(mut c: Jc, n: u64) {
             c.slots[i].reg = x
         } else if c.slots[i].at == AT_HOME { c.box_up(i); c.slots[i].dirty = true }
         else if c.slots[i].at == AT_SLOT && c.slots[i].disp.to_u64() >= c.fixed() { c.box_up(i) }
+        else if c.slots[i].at == AT_RAW {
+            // (it has a word of its own only where it is now)
+            let x = c.take_x()
+            c.a.fload(x, raw(i))
+            c.hold(x + 16)
+            c.slots[i].at = AT_ASIDE
+            c.slots[i].reg = x
+        }
         c.slots[i].dirty = true
     }
 }
@@ -1238,6 +1277,7 @@ pub fn Jc.assign(mut c: Jc, i: u64, v: u64) {
     if old == i.to_u32() { return }
     c.unlink(i)
     c.forget(i.to_u32())
+    if c.slots[v].at == AT_RAW { c.load(v) }
     let s = c.slots[v]
     if s.at == AT_HOME || s.at == AT_SLOT || s.at == AT_MEM || s.at == AT_CELL {
         if s.ty == TY_NUM || s.ty == TY_INT || s.ty == TY_OBJ || s.ty == TY_STR || s.ty == TY_BOOL { c.load(v); s = c.slots[v] }
@@ -1273,6 +1313,14 @@ pub fn Jc.load(mut c: Jc, i: u64) {
     if s.at == AT_REG || s.at == AT_XMM { let r = c.register(i); c.pin(r); return }
     if s.at == AT_BOX || s.at == AT_PACK { c.unbox(i); return }
     if s.at == AT_ASIDE { c.take_back(i); return }
+    if s.at == AT_RAW {
+        let into = c.take()
+        c.a.load64(into, raw(i))
+        c.hold(into)
+        c.slots[i].at = AT_REG
+        c.slots[i].reg = into
+        return
+    }
     // a base register in use must survive until the load is done
     if s.at == AT_MEM || s.at == AT_CELL { c.pin(s.reg) }
     let into: u8 = if s.ty == TY_NUM { c.take_x() } else { c.take() }
@@ -1379,6 +1427,7 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
         return x
     }
     if c.slots[i].at == AT_ASIDE { let x = c.take_x(); if c.slots[i].at == AT_ASIDE { c.a.fbits(RAX, c.slots[i].reg); c.a.from_int(x, RAX); return x } }
+    if c.slots[i].at == AT_RAW { let x = c.take_x(); c.a.load64(RAX, raw(i)); c.a.from_int(x, RAX); return x }
     let r = c.reg(i)
     let x = c.take_x()
     c.a.from_int(x, r)

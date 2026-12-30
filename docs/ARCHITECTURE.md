@@ -1583,6 +1583,8 @@ identity `is` stays known like an integer does, and what is known of that object
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
 2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
 floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
+Where none of those is free either, it goes to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`, so that values never have to change places
+there. Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
 Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
 the two share a register, and what is known of the one is known of the other.
 
