@@ -1262,6 +1262,9 @@ Rules:
 
 - **Nothing an addon holds is an address of ours.** A `napi_value` is a place in the table of handles, a `napi_ref` a place
   with a generation. A wrong one gets `napi_invalid_arg`. (An address that should be the addon's own is believed.)
+- **What addons read behind the API.** koffi looks into the `napi_callback_info` for V8's arguments, and finds the arguments of a call from the first one. So the
+  information is a place in a block that can be read and leads to zeros (`napi_info`), and `napi_get_cb_info` puts all arguments side by side, whatever they
+  are and however many were asked for (`napi_place`).
 - **Handles** of a closed scope stay readable until the next collection. Some addons return a value of a scope they
   closed; it works in V8, so it has to work here.
 - **The bytes of a buffer never move while it lives**, as addons keep their addresses. A resizable buffer gets all its room
@@ -1991,8 +1994,9 @@ index of `Array.prototype`. The same holds for all that runs without being asked
 `lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
 kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
 has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
-A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. Callbacks for signals and the ends
-of children come last in a turn either way.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. The order within a turn is the same either
+way: first streams and sockets, then messages of other processes (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
+children and threads (`last` 2).
 
 ## Programs that hang
 
@@ -2026,6 +2030,10 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/suites/programs` holds programs of our own for the same runner: package managers, addons with binaries and from their sources, test tools, bundlers and runners of TypeScript,
+  databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
+  without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
+- What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong

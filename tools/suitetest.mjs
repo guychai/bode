@@ -63,6 +63,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   for (const d of ['bin', 'sbin', 'lib', 'lib64']) if (fs.existsSync(`/${d}`)) a.push('--symlink', `usr/${d}`, `/${d}`);
   for (const f of fs.readdirSync(ETC)) if (f !== 'resolv.conf' || network) a.push('--ro-bind', path.join(ETC, f), `/etc/${f}`);
   for (const f of ['alternatives', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'mime.types', 'protocols', 'services', 'ssl/certs', 'ssl/openssl.cnf']) a.push('--ro-bind-try', `/etc/${f}`, `/etc/${f}`);
+  a.push('--ro-bind-try', '/opt/google', '/opt/google'); // a browser, on GitHub's machines
   if (network) a.push('--share-net');
   a.push('--ro-bind', exe, '/opt/node/bin/node', '--ro-bind', path.join(PREFIX, 'include'), '/opt/node/include',
     '--ro-bind', path.join(PREFIX, 'lib/node_modules'), '/opt/node/lib/node_modules',
