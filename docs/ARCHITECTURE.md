@@ -1580,6 +1580,17 @@ Where versions begin none of this counts, as other paths may not have written th
 Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
 Slots above the first 96, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes 79 ns a round with
 words in memory and 100 with these registers first, where Node takes 45.
+
+**Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
+half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
+function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
+share it. Who reads just 32 bits asks `Jc.low` or `Jc.int32` instead, and must not use the result for addresses, comparisons or arithmetic of 64 bits, for calls, or for what others read later. A new place that
+matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers. The words
+of `AT_RAW` follow the same rule by their type: of a value of up to 31 bits the lower half counts alone (`Slot.is_wide`). A value of 31 bits always fits 32 bits with its sign; a result that can be 2^31
+has 32 of them (`up_to`). The assembler
+looks at this too: it knows which registers hold halves (`Asm.halves`), and one that is used as a whole or in an address makes the code unfit (`Asm.misused`), whether that path is ever
+taken or not. Such code never runs: the instruction stays with the interpreter, and with `BODE_JIT=check` the program ends and says where. In checked code every half also gets rubbish above it where it
+is made. That alone would not do: an index with rubbish is above every length, so that the program leaves machine code, is right, and only slow.
 Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
 the two share a register, and what is known of the one is known of the other.
 
