@@ -241,6 +241,8 @@ function that can run JS has the signature `needs { Io } fails { Throw }`. Creat
 read makes the text, its first line included, so a name or message set in between shows, as in V8. The runtime's
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
+What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
 
 ### The end of the stack
 
@@ -996,6 +998,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     proxies. There are no previews of results: they need evaluation free of side effects.
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
+- **os**. `node_host.blood` asks libc for the addresses of the interfaces (`getifaddrs`) and for a user (`getpwuid_r`, for those that
+  `/etc/passwd` does not list); the rest is read from `/proc`. How many processors and how much memory the process may use, by its
+  affinity and its control group, is in `lib/internal/memory_limits.js`.
 
 ## Intl
 
@@ -1081,7 +1086,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
 | `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
-| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()`, whose steps only count pages: the last one reads them all, so it ends whoever writes meanwhile (Node's begins again when another connection does) |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
 - **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
@@ -2078,6 +2083,7 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong
