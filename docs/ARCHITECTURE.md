@@ -480,6 +480,9 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- A context made with `microtaskMode: 'afterEvaluate'` has a queue of its own (`Realm.own_jobs`), drained after each of its scripts. A job goes where its function belongs to, bound functions
+  and proxies followed to the end (`realm_behind`); without a function for the outcome to that of the other handler, else to the realm at work, which is therefore set before each job (`drain_jobs`).
+  `WORDS_APART` says that there is such a realm; without one nothing of this is asked. `tests/smoke/contexts_own_jobs.js` compares with Node.
 - Jobs that run one after another in machine code never come by the places where the interpreter collects: `drain_jobs` asks between two of them (`maybe_gc`).
 
 Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
