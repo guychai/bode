@@ -297,6 +297,10 @@ pub struct JitState {
     twin: u64 = 0
     /// Do without it.
     twinless: bool = false
+    /// The object literals whose objects are made (jit_unmade.blood), by `Unmade.key`; and whether all are.
+    makes: Set<u64> = Set.new()
+    makes_all: bool = false
+    backs: Map<u32, WentBack> = Map.new()
     /// How often a watched object changed, for the log.
     changes: u32 = 0
     changed: Vec<u32> = []
@@ -492,7 +496,7 @@ pub struct JitState {
 /// BODE_JIT=off, always, count or log, separated by commas. For tests: `count` makes code that pauses to look at the clock, `always` compiles functions at their first call and loops
 /// when they first go round, `log` tells what is compiled and at the end why machine code was left. A number is how many pieces of code
 /// may be made: `tools/jitbisect.mjs` finds the one that is wrong with it, and with `log` the last one is described. `map` prints
-/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `twinless` does
+/// address and length of each piece, for those who take samples, `ops` as well where the code of each instruction begins, by function and place in the source, and how many facts were known there, and `time` at the end when each was made and how long that took. deep:N, ops:N and all:N change the limits of what becomes a part of the code of functions that have grown, which they do after so many calls as grow:N says. heat:N, serve:N, budget:N and long:N change HEAT_LIMIT, HEAT_SERVING, TURN_BUDGET and TURN_LONG (the last two in µs). `makes` makes the objects that could do without (jit_unmade.blood). `twinless` does
 /// without the second address of the code, as where the system refuses it, and `small` makes the memory for code so small that it is full all the time, that of regular expressions and WebAssembly too. `check` looks after what machine code believes, at each version and where pieces begin, `check:2` before each instruction
 /// (jit_check.blood), and after each marking whether nothing was missed; `check:0` only does the last. With
 /// `check:tell` as well, nothing that is found ends the process, and up to 100 places are told;  with `check:tell:FILE` they are added to that file.
@@ -506,6 +510,7 @@ pub fn Vm.jit_options(mut vm: Vm) needs { Io } {
         else if w == "ops" { vm.jit.map = true; vm.jit.ops = true }
         else if w == "small" { vm.jit.small = true; vm.jit.whole = LARGE_PAGE }
         else if w == "twinless" { vm.jit.twinless = true }
+        else if w == "makes" { vm.jit.makes_all = true }
         else if w == "eager" { vm.jit.eager = true }
         else if w == "time" { vm.jit.timed = true }
         else if w.starts_with("serve:") { if (try std.num.parse_f64(w[6..w.len()])) is .Ok(n) { vm.jit.serve = n.to_u64() } }
@@ -566,6 +571,7 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
     if dead.len() > 0 && vm.jit.inner.len() > 0 { vm.jit.inner = Map.new() }
     if dead.len() > 0 && vm.jit.went.len() > 0 { vm.jit.went = Set.new() }
     if dead.len() > 0 && vm.jit.looks.len() > 0 { vm.jit.looks = Map.new() }
+    if dead.len() > 0 && vm.jit.makes.len() > 0 { vm.jit.makes = Set.new() }
     for p in dead {
         let t = p.to_u64() * JT_WORDS
         if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
@@ -795,6 +801,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.links.clear()
     vm.jit.checks.clear()
     vm.jit.exits.clear()
+    vm.jit.backs = Map.new()
     vm.jit.saved_k.clear()
     vm.jit.builds.clear()
     vm.jit.tails.clear()
@@ -1949,6 +1956,14 @@ pub fn Vm.jit_handle(mut vm: Vm, id: u64) -> bool needs { Io } fails { Throw } {
     vm.jit_handle_in(id, job)?
 }
 
+/// Whether what goes on at `back` after a call is at `at` then, which the exit of that call tells. A call whose function was replaced since it was compiled takes a
+/// detour (`Jc.others`) and comes back to that, where nothing is but a jump to `at`.
+priv fn Vm.jit_leads_to(vm: Vm, back: u64, at: u64) -> bool needs { Io } {
+    if back == at { return true }
+    if at == 0 || back < vm.jit.room || back - vm.jit.room > vm.jit.size - 5 { return false }
+    peek8(back) == 0xE9 && back.wrapping_add(5).wrapping_add(peek32(back + 1).cast_signed().to_i64().cast_unsigned()) == at
+}
+
 /// Runs machine code at `to`, or goes on where that was left by exit `first` if `to` is 0, and calls the native functions that it is left for, until something
 /// else is wanted: the number of the exit, or JIT_HOME where the interpreter takes over with the last frame. Nothing here but what each such call needs, as many
 /// native functions take less time than the way to them.
@@ -1969,11 +1984,10 @@ priv fn Vm.jit_through(mut vm: Vm, to: u64, first: u64, job: u64) -> u64 needs {
         let .Obj(f) = vm.stack[base] else { return id }
         let Kind.Native { id: native, realm, ctor, .. } = vm.objs[f.to_u64()].kind else { return id }
         if !calls_only(native) || (news && (!ctor || f == vm.intr[I_PROMISE])) { return id }
-        let back = if own && vm.jit.checking == 0 { vm.jit.words[WORDS_AFTER.to_u64()] } else {
-            let x = vm.jit_exit(id & 0xFFFFFFFF)
-            let at = vm.jit.place(vm.jit.exits.ready[x].resume)
-            if own && at != vm.jit.words[WORDS_AFTER.to_u64()] { vm.write_err("jit: machine code says that it goes on at another place after a native function than its exit does\n"); Native.abort() }
-            at
+        let back = if own { vm.jit.words[WORDS_AFTER.to_u64()] } else { vm.jit.place(vm.jit.exits.ready[vm.jit_exit(id & 0xFFFFFFFF)].resume) }
+        if own && vm.jit.checking != 0 && !vm.jit_leads_to(back, vm.jit.place(vm.jit.exits.ready[vm.jit_exit(id & 0xFFFFFFFF)].resume)) {
+            vm.write_err("jit: machine code says that it goes on at another place after a native function than its exit does\n")
+            Native.abort()
         }
         // nothing but this function decides how it goes on. (The frame knows its place in the program already.)
         let turn = vm.jit.turn

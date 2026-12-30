@@ -1,0 +1,196 @@
+/// The JIT: objects that are never made.
+///
+///     function add(ah, al, bh, bl) { const l = (al >>> 0) + (bl >>> 0); return { h: (ah + bh + ((l / 2 ** 32) | 0)) | 0, l: l | 0 }; }
+///     ({ h, l } = add(h, l, x, y));
+///
+/// Whoever wants to return two numbers in JavaScript makes an object for them, and hash functions do so all the time. Where `add` is a part of its caller, all
+/// that ever happens to the object is in one piece of code. Then the values stay on the stack as they are, above a place for the object that nobody reads, and a read of a property is a copy of one of them.
+///
+/// `Level.un` tells of the object, of which there is one at a time. An exit cannot give the interpreter an object that does not exist. So it goes back to
+/// where the object literal begins, as if nothing had happened since, and nothing has: up to the end of the literal, only instructions are let through
+/// that others cannot see (`jit_in_unmade`). From there on the values are only read, and nothing may leave (`Unmade.done`) until the object is gone. When something else
+/// happens to it the piece of code is made again, with an object there (`Jc.refused`, `JitState.makes`); so it is where several exits went back to.
+/// The notes of an exit are for the instruction that it is about, too (`JitState.backs`), so that this is not guessed wrong again.
+namespace bode
+
+/// The most properties. They may all be in registers when the function returns.
+priv const UNMADE_MOST: u32 = 6
+/// So many exits may go back to the beginning of a literal before the object is made there.
+priv const UNMADE_TRIES: u32 = 4
+
+pub fn Jc.has_unmade(c: Jc) -> bool { c.at.un.deep != NONE }
+
+/// Whether the object belongs to the present function, and not to one that called it.
+pub fn Jc.has_own_unmade(c: Jc) -> bool { c.at.un.deep == c.outer.len().to_u32() }
+
+/// The object has to be made: the piece starts over.
+pub fn Jc.refuse_unmade(mut c: Jc) {
+    if c.refused == 0 { c.refused = c.at.un.key }
+    c.failed = true
+}
+
+/// After the code of a piece was tried: whether to do it again for that, without what did not work.
+pub fn Vm.jit_unmade_again(mut vm: Vm, c: Jc) -> bool needs { Io } {
+    if c.refused == 0 { return false }
+    if vm.jit.log { vm.write_err("jit: an object of #${c.bodies[c.at.body.to_u64()].proto} has to be made, for ${op_name(c.op)} at ${c.pc} there\n") }
+    vm.jit.makes.insert(c.refused)
+}
+
+/// By what the literal at `c.pc` is known in `JitState.makes`: the function whose code this is, the calls that lead there, and the place.
+priv fn Jc.unmade_key(c: Jc) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for l in c.outer { h = (h ^ (c.bodies[l.body.to_u64()].proto.to_u64() << 32 | l.next.to_u64())).wrapping_mul(0x100000001B3) }
+    h = (h ^ (c.bodies[c.at.body.to_u64()].proto.to_u64() << 32 | c.pc.to_u64())).wrapping_mul(0x100000001B3)
+    h | 1
+}
+
+/// Whether what comes after the literal at `c.pc` takes it apart at once: here, or in the caller when it is returned.
+priv fn Vm.jit_is_taken_apart(vm: Vm, c: Jc) -> bool {
+    let depth: i64 = 1
+    let at = c.at.start + c.pc.to_u64() + 1
+    for _ in 0..200 {
+        if at >= vm.code.len() { return false }
+        let op = vm.jit_op_at(at)
+        if depth == 1 {
+            match op {
+                .RequireObjectCoercible => { return true },
+                .Return => {
+                    if c.at.base == 0 || c.at.news { return false }
+                    let up = c.outer[c.outer.len() - 1]
+                    let then = vm.jit_op_at(up.start + up.next.to_u64())
+                    return then is .RequireObjectCoercible | .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. }
+                },
+                _ => {},
+            }
+        }
+        if ends_path(op) { return false }
+        let (pops, pushes) = match op {
+            .Dup | .Over | .Pick(_) => (0u64, 1u64), .Swap | .Rot3 => (0u64, 0u64),
+            _ => { let .Some(e) = stack_effect(op) else { return false }; e },
+        }
+        depth += pushes.to_i64() - pops.to_i64()
+        if depth < 1 { return false }
+        at += 1
+    }
+    false
+}
+
+/// `{`, where the object may do without being made. The next `pc`, or NONE if it is made.
+pub fn Vm.jit_begin_unmade(mut vm: Vm, mut c: Jc) -> u32 {
+    if vm.jit.makes_all || c.has_unmade() || c.tries.len() > 0 { return NONE }
+    // where exits went back to: once more with what is known now, but not for ever
+    let left: u32 = 0
+    for why in 0..JR_COUNT { left += c.noted(why) }
+    if left >= UNMADE_TRIES { return NONE }
+    if !vm.jit_is_taken_apart(c) { return NONE }
+    let key = c.unmade_key()
+    if vm.jit.makes.contains(key) { return NONE }
+    c.at.un = Unmade { at: c.slots.len(), pc: c.pc, op: c.op, n: 0, names: c.unmade_names.len().to_u32(), deep: c.outer.len().to_u32(), done: false, key }
+    c.unmade_names.push([])
+    c.push_k(.Undef)
+    c.moves += 1
+    c.pc + 1
+}
+
+/// The slot of the value of property `a`, 0 if there is none.
+priv fn Jc.unmade_value(c: Jc, a: u32) -> u64 {
+    let un = c.at.un
+    for i in 0..un.n.to_u64() { if c.unmade_names[un.names.to_u64()][i] == a { return un.at + 1 + i } }
+    0
+}
+
+priv fn Jc.end_unmade(mut c: Jc) { c.at.un = Unmade {}; c.moves += 1 }
+
+/// How many values instruction `op` looks at, if nobody else can see what it does; NONE otherwise.
+priv fn seen_by_none(op: Op) -> u32 {
+    match op {
+        .Nop | .Undef | .Null | .True | .False | .Num(_) | .Str(_) | .Empty | .GetLocal(_) | .GetLocalChecked { .. } | .GetEnv { .. } | .GetEnvChecked { .. } | .GetEnvConst { .. } | .GetImport { .. }
+        | .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } | .LoadThis | .Jmp(_) => 0,
+        .Pop | .Dup | .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. }
+        | .Neg | .Plus | .Not | .BitNot | .TypeOf | .Inc | .Dec | .ToNumeric | .JmpIfFalse(_) | .JmpIfTrue(_) | .JmpIfFalseKeep(_) | .JmpIfTrueKeep(_) | .JmpIfNotNullishKeep(_)
+        | .JmpIfNullishUndef(_) | .JmpIfNullish(_) | .SetLocal(_) | .SetLocalChecked { .. } | .PutLocal(_) | .Return => 1,
+        .Dup2 | .Over | .Swap | .GetElem | .Add | .Sub | .Mul | .Div | .Mod | .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .Eq | .Ne | .StrictEq | .StrictNe | .Lt | .Gt | .Le | .Ge => 2,
+        .Rot3 => 3,
+        .Pick(k) => k + 1,
+        .Call(n) => n + 2,
+        _ => NONE,
+    }
+}
+
+/// The last moment for an exit: the variables that the instructions from `at` on assign the values to have to be there already. `low` is as `Level.low`.
+priv fn Vm.jit_expect_targets(mut vm: Vm, mut c: Jc, at: u64, low: u64) {
+    for k in 0..64u64 {
+        if at + k >= vm.code.len() { return }
+        match vm.jit_op_at(at + k) {
+            .SetLocalChecked { slot, .. } => { let _ = c.not_empty(low + 1 + slot.to_u64()) },
+            .SetLocal(_) | .PutLocal(_) | .Dup | .Pick(_) | .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .RequireObjectCoercible | .Pop => {},
+            _ => { return },
+        }
+    }
+}
+
+/// `jit_op` while there is an object that is not made.
+pub fn Vm.jit_in_unmade(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+    let un = c.at.un
+    let own = c.has_own_unmade()
+    // values above those of the object
+    let above = if own { (c.slots.len() - un.at - 1).to_u32() - un.n } else { NONE }
+    let next = c.pc + 1
+    if above == 0 {
+        match c.op {
+            .RequireObjectCoercible => { return next },
+            .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } => {
+                let i = c.unmade_value(a)
+                if i == 0 { c.refuse_unmade(); return NONE }
+                c.push_copy_of(i)
+                return next
+            },
+            .Dup | .Pick(0) => {
+                // (`Pick`, `GetProp`)
+                if c.f.ways[next.to_u64()] < 2 && vm.jit_op_at(c.at.start + next.to_u64()) is .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } {
+                    let i = c.unmade_value(a)
+                    if i != 0 { c.push_copy_of(i); return next + 1 }
+                }
+                c.refuse_unmade()
+                return NONE
+            },
+            .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } => {
+                let i = c.unmade_value(a)
+                if i == 0 { c.refuse_unmade(); return NONE }
+                c.push_copy_of(i)
+                c.drop_under(un.n.to_u64() + 1)
+                c.end_unmade()
+                return next
+            },
+            .Pop => { c.pops(un.n.to_u64() + 1); c.end_unmade(); return next },
+            .Return => {
+                if c.at.base == 0 || c.at.news { c.refuse_unmade(); return NONE }
+                let up = c.outer[c.outer.len() - 1]
+                vm.jit_expect_targets(mut c, up.start + up.next.to_u64(), up.low)
+                return c.return_here()
+            },
+            _ => {},
+        }
+    }
+    if above == 1 && c.op is .DefineProp(a) | .DefinePropSeen(a) | .DefinePropIc { atom: a, .. } {
+        let k = un.names.to_u64()
+        if un.done || un.n >= UNMADE_MOST || c.unmade_value(a) != 0 || !(vm.key_of_atom(a) is .Atom(_)) { c.refuse_unmade(); return NONE }
+        if c.unmade_names[k].len() == un.n.to_u64() { c.unmade_names[k].push(a) }
+        c.settle_type(c.top())
+        c.at.un.n += 1
+        c.moves += 1
+        return next
+    }
+    let looks_at = seen_by_none(c.op)
+    if looks_at == NONE || looks_at > above { c.refuse_unmade(); return NONE }
+    // from here on, going back to the beginning would do this twice
+    if own && !un.done && c.op is .SetLocal(_) | .SetLocalChecked { .. } | .PutLocal(_) {
+        vm.jit_expect_targets(mut c, c.at.start + c.pc.to_u64(), c.at.low)
+        c.at.un.done = true
+    }
+    let (is_call, deep) = (c.op is .Call(_), c.outer.len())
+    let to = vm.jit_op(mut c)
+    // a real call, or one of a built-in function
+    if is_call && c.outer.len() == deep && !c.failed { c.refuse_unmade(); return NONE }
+    to
+}
