@@ -7,9 +7,10 @@ fs.writeFileSync(secret, 'x', { mode: 0o600 });
 const look = 'grep -E "^(Uid|Gid|Groups|CapEff|SigBlk|SigIgn)" /proc/self/status | tr -s "\\t " " "; cat "$1" 2>/dev/null || echo closed; ps -o sid= -p $$ | grep -qw $$ && echo own session; pwd';
 const args = ['-c', look, 'sh', secret];
 const shown = (r) => JSON.stringify([r.status, r.signal, r.error && [r.error.code, r.error.message], r.stdout && String(r.stdout), r.stderr && String(r.stderr)]);
-const all = [{ uid: 1 }, { gid: 1 }, { uid: 1, gid: 1 }, { uid: 0 }, { uid: 0, gid: 0 }, { uid: 1, gid: 2, detached: true }, { uid: 1, cwd: '/usr' }, { uid: 1, shell: true }, { uid: -1 }, { gid: -1 }, { uid: 1, cwd: '/none' }, {}];
+const all = [{ uid: 1 }, { gid: 1 }, { uid: 1, gid: 1 }, { uid: 0 }, { uid: 0, gid: 0 }, { uid: 1, gid: 2, detached: true }, { uid: 1, cwd: '/usr' }, { uid: -1 }, { gid: -1 }, { uid: 1, cwd: '/none' }, {}];
 process.setgroups([5, 6]);
-for (const o of all) console.log(JSON.stringify(o), shown(cp.spawnSync('sh', o.shell ? ['-c', 'id'] : args, { cwd: '/', ...o })));
+for (const o of all) console.log(JSON.stringify(o), shown(cp.spawnSync('sh', args, { cwd: '/', ...o })));
+console.log(shown(cp.spawnSync('id; pwd', { uid: 1, cwd: '/', shell: true })));
 console.log(shown(cp.spawnSync('cat', [], { uid: 1, input: 'over standard input' })));
 const script = path.join(dir, 'script'); fs.writeFileSync(script, 'echo "$1 $(id -u)"'); fs.chmodSync(script, 0o755);
 console.log(cp.execFileSync(script, ['a script without a first line'], { uid: 1, encoding: 'utf8' }));
@@ -17,7 +18,8 @@ fs.chmodSync(script, 0o700);
 console.log(shown(cp.spawnSync(script, { uid: 1 })).replaceAll(dir, 'DIR'));
 (async () => {
   for (const o of all) {
-    const child = cp.spawn('sh', o.shell ? ['-c', 'id'] : args, { cwd: '/', ...o, stdio: ['ignore', 'pipe', 'inherit', 'pipe'] });
+    let child;
+    try { child = cp.spawn('sh', args, { cwd: '/', ...o, stdio: ['ignore', 'pipe', 'inherit', 'pipe'] }); } catch (e) { console.log(JSON.stringify(o), e.code, e.message); continue; }
     let text = '';
     child.stdout?.on('data', (d) => { text += d; });
     const how = await new Promise((f) => { child.on('error', (e) => f([e.code, e.message])); child.on('close', (...a) => f(a)); });
