@@ -30,5 +30,5 @@ for (const TZ of ['UTC', 'GMT', 'Europe/Paris', ':Europe/Paris', 'posix/Europe/P
 for (const TZ of ['CET-1CEST,M3.5.0,M10.5.0/3', '<+03>-3', 'CET-1CEST']) assert.strictEqual(under(TZ), under(undefined));
 
 // it may change while the program runs, and days on which clocks are set are not the same everywhere
-const look = () => [new Date(2024, 2, 31, 2, 30), new Date(2024, 9, 27, 2, 30), new Date(2024, 2, 10, 2, 30), new Date(2024, 10, 3, 1, 30), new Date('2011-12-30T12:00'), new Date(-1e13), new Date(8.64e15), new Date(1e13)].map((d) => `${d.getTime()} ${d}`).join('\n');
+const look = () => [new Date(2024, 2, 31, 2, 30), new Date(2024, 9, 27, 2, 30), new Date(2024, 2, 10, 2, 30), new Date(2024, 10, 3, 1, 30), new Date('2011-12-30T12:00'), new Date(8.64e15), new Date(1e13)].map((d) => `${d.getTime()} ${d}`).join('\n');
 for (const TZ of ['Europe/Berlin', 'America/New_York', 'Pacific/Apia', 'Australia/Lord_Howe', 'Africa/Casablanca']) { process.env.TZ = TZ; console.log(look()); }

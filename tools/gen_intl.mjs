@@ -327,6 +327,7 @@ const titled = (() => {
   }
 
   // (some are only what a Date says in English, as ICU has them for no time)
+  for (const [n, [zone, t]] of found) { const name = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "long" }).formatToParts(t).find((p) => p.type === "timeZoneName").value; if (name !== titles[n]) throw new Error(`${zone} at ${t}: ${name} is not ${titles[n]}`); }
   return [...found].sort((a, b) => a[0] - b[0]);
 })();
 function zones(L) {

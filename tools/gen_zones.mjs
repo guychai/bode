@@ -84,7 +84,7 @@ function eventsOf(zone, { first, changes }) {
   if (dateNames.size > 2 || (dateNames.size === 2 && summer === undefined)) throw new Error(`${zone}: ${[...dateNames]}`);
   // (before 1970 it calls times by the seasons of later years: there, what is ahead of the standard time of 1970 is summer time)
   const offsetAt = (t) => changes.findLast(([s]) => s <= t)?.[1] ?? first, normal = offsetAt([0, ...changes.map(([t]) => t)].find((t) => t >= 0 && dateName(t) !== summer) ?? 0);
-  const stateAt = (t) => named(format.formatToParts(t * 1000).find((p) => p.type === "timeZoneName").value) * 2 + ((t < 0 && t >= changes[0]?.[0] ? offsetAt(t) > normal : dateName(t < 0 ? start : t) === summer) ? 1 : 0);
+  const stateAt = (t) => named(format.formatToParts(t * 1000).find((p) => p.type === "timeZoneName").value) * 2 + ((t < 0 ? t >= changes[0]?.[0] && offsetAt(t) > normal : dateName(t) === summer) ? 1 : 0);
   const events = [];
   let offset = first, state = stateAt(start), before = start;
   const firstState = state;
