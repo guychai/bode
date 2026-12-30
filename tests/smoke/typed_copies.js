@@ -116,6 +116,14 @@ attempt('without new', () => DataView(buffer));
 attempt('symbols', () => new DataView(buffer, Symbol('here')));
 attempt('at', () => hot((i) => { const v = new DataView(buffer, i & 31, 8); v.setUint32(0, i); return `${v.getUint32(0)} ${new Uint8Array(buffer, i & 31, 4)}`; }));
 
+// every kind into every other one in code that is hot and knows both
+for (const A of KINDS) attempt(`${A.name}, hot`, () => KINDS.map((B) => {
+  const a = big(A) ? new A([1n, -2n, 1n << 62n]) : new A([1.5, -2, 4e9]), work = new Function('K', 'a', 'd', 'd.set(a); return [d, new K(a), K.from(a)];');
+  let r; for (let i = 0; i < 200; i++) try { r = work(B, a, new B(4)).map(String).join(' '); } catch (e) { r = e.message.slice(0, 10); }
+  return r;
+}).join('; '));
+attempt('lengths that do not fit', () => [1.5, '2', '1.5', 2 ** 32 + 0.5, { valueOf() { return 7.5; } }, [3], true].map((n) => { try { return new Int32Array(new ArrayBuffer(40), 40, n).length; } catch (e) { return e.message; } }).join('; '));
+
 // memory that is shared, by several views, by the pool of Buffer, or between threads
 attempt('set over itself', () => {
   const out = [];
