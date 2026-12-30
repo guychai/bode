@@ -202,6 +202,10 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
   those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
   wait, `never` none; the suites have to pass with both.
+  The tree of a file goes at its second collection; functions called later are parsed again. That costs 15 to 50 ms in large programs, but to keep the trees while
+  functions are still compiled from them costs as much: 5 % more memory, and no time saved.
+- The names of a file are looked up sixteen at a time (`Vm.names_ahead`), so that the processor fetches them from memory together.
+- A parser that only skips functions would win little: V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours that builds the whole tree, and in some files less.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
   still finds its tree. What the
