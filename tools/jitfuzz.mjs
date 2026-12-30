@@ -188,6 +188,7 @@ class Maker {
   statement(d) {
     const r = this.r, pad = '  '.repeat(d + 1);
     if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
+    if (!KINDS && r.chance(VIEWED && d < 2 ? 0.25 : 0.01)) return this.madeViews(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
     if (!KINDS && r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
     if (!KINDS && r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
@@ -649,6 +650,16 @@ class Maker {
     return `${pad}{ const run = function${gen ? '*' : ''} (n, at, by, put) { ${body} ${gen ? `if (i % 500 === 3) { const got = yield i; if (got !== undefined) ${v()} = got; }` : ''} } return [${names}]; }; for (const a of [${calls}]) for (let j = 0; j < ${r.of([1, 2, 3])}; j++) log(...${gen ? '((g) => { let s = g.next(); while (!s.done) s = g.next(j & 1 ? a[2] : undefined); return s.value; })(run(...a))' : 'run(...a)'}.map((x) => (Object.is(x, -0) ? "-0" : x))); }\n`;
   }
   /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
+  /** Typed arrays and DataViews made of others and on buffers, by code that gets hot with one kind of them and may then meet another. */
+  madeViews(d, pad) {
+    const r = this.r, kind = () => r.of(['Uint8Array', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+    const k = kind(), n = r.of([0, 1, 5, 16, 40, 200, 1100]), end = () => r.of(['0', '1', '-1', '3', '8', '-3', 'j', 'j & 7', '-j', 'undefined', '1.5', 'x', 'n', '"2"', '8 * (j & 1)', '40000']);
+    const ends = () => r.of(['', end(), `${end()}, ${end()}`, `${end()}, ${end()}`]), K = () => r.of(['K', 'K', 'K', 'w.constructor', kind()]);
+    const make = r.of([() => `w.slice(${ends()})`, () => `w.slice(${ends()})`, () => `w.subarray(${ends()})`, () => `new ${K()}(w)`, () => `${K()}.from(w)`, () => `new ${K()}(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`, () => `new DataView(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`,
+      () => `(u => (u.set(w${r.of(['', `, ${end()}`])}), u))(new ${K()}(n + 2))`, () => `w.toSorted()`, () => `${K()}.from([j, x, 3])`, () => `${K()}.of(j, 2)`, () => `w.map((v) => v)`, () => `w.slice(${ends()}).sort()`]);
+    const odd = r.of(['', '', `if (j === ${r.of([20, 45])}) w = new ${kind()}(n);`, `if (j === 30) w = new (class Mine extends K {})(w);`, `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }));`, 'if (j === 33) w.buffer.transfer();', 'if (j === 33) w.constructor = { [Symbol.species]: K };', 'if (j === 33) w = Buffer.from("abcdefgh");', 'if (j === 33) w.x = 1;', `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }), 8, 1); if (j === 40) w.buffer.resize(4);`]);
+    return `${pad}if (views++ < 25) { const K = ${k}, n = ${n}; let w = new K(n), sum = 0; for (let i = 0; i < n; i++) w[i] = K.name[0] === "B" ? BigInt(i * 77 - 9) : i * 77 - 9.5; for (let j = 0; j < ${r.of([10, 60, 150])}; j++) { ${odd} let t = "", e = 0; try { const m = ${make()}; e = m.byteLength; t = m.constructor.name + m.length + "," + m.byteOffset + "," + m.buffer.byteLength + (m.buffer === w.buffer); if (m.length > 0) { t += m[0] + "," + m[m.length - 1] + m.length; m[0] = m[m.length >> 1]; t += w[0]; } } catch (err) { t = err.message; } for (let i = 0; i < t.length; i++) sum = (Math.imul(sum, 31) + t.charCodeAt(i) + e) | 0; if (${r.of(['j < 3', 'j === 59', 'false'])}) log(t); } log(sum); c += sum & 1; }\n`;
+  }
   hashing(d, pad) {
     const r = this.r, n = r.of([6, 12, 20, 26]), v = () => `h${r.int(n)}`, view = () => r.of(['p', 'p', 'q', 'q', 'w', 'WORDS[2]']);
     const at = () => r.of(['0', '1', '2', '3', '7', '12', '15', r.int(16), r.int(16), 'j & 15', 'j', `${v()} & 15`, '16', '31', '-1']), read = () => `${view()}[${at()}]`;
@@ -1213,7 +1224,7 @@ const WORKS = [[1], [1, 2], [], [1, , 3], Array.from({ length: 40 }, (_, i) => i
   size: [1, 3, 2, 4, 300, -1, 1.5, 0, 7][i], text: ["abc", "word", "", " x", "y ", "\\u00a0z", "Plain Text", "caf\\u00e9", "ab ab ab"][i], find: ["b", "d", "", "x", "zz", "z", "Text", "\\u00e9", "ab"][i], list: [1, 2, 3, 4, i] })), w0 = WORKS[0];
 const SEEN = Array.from({ length: 9 }, (_, i) => seen(i));
 // What asynchronous code says, told when the program ends.
-const notes = []; let jobs = 0, works = 0, lists = 0;
+const notes = []; let jobs = 0, works = 0, lists = 0, views = 0;
 // (elements left on these prototypes get in the way of Node's own library as soon as something is written or waits)
 function tidy() { for (const o of [Array.prototype, Object.prototype]) for (const k of Object.getOwnPropertyNames(o)) if (/^\\d+$/.test(k)) try { delete o[k]; } catch {} }
 globalThis.note = (v) => { if (notes.length < 3000) notes.push(text(v, 0)); }; globalThis.small = small;
