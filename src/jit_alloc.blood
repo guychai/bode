@@ -306,6 +306,11 @@ priv fn Vm.jit_can_add(mut vm: Vm, c: Jc, k: u32, name: u32) -> bool needs { Uni
 /// Adds property `name` with the value in the top slot to the object in slot `i`, which has shape `k`. Everything about the operands must
 /// have been checked, except for the shape. False if it cannot be done, with no code made.
 pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define: bool, flags: u8) -> bool needs { Units } {
+    vm.jit_add_value(mut c, i, k, name, define, flags, .Empty)
+}
+
+/// The same with value `always` if that is not `.Empty`.
+priv fn Vm.jit_add_value(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define: bool, flags: u8, always: Value) -> bool needs { Units } {
     let e = c.known[k.to_u64()]
     let at = e.count
     if at.to_u64() >= PROPS_PLAIN || c.noted(JR_SHAPE) >= 3 || c.l.packed == 0 { return false }
@@ -344,7 +349,7 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
     }
     let to = c.value_in(d, at, p)
     // no other object has this property yet
-    c.store_beside(to, v)
+    if always is .Empty { c.store_beside(to, v) } else { c.wrote = true; c.cell_const(to, always) }
     if far { c.a.store64_i(mem(d, l.o_elems.to_i32() + 8), at.to_i32() + 1 - NEAR.to_i32()) }
     c.a.store32_i(mem(d, l.o_count.to_i32()), at.to_i32() + 1)
     c.a.store32_i(mem(d, l.o_shape.to_i32()), after.cast_signed())
@@ -353,7 +358,7 @@ pub fn Vm.jit_add_prop(mut vm: Vm, mut c: Jc, i: u64, k: u32, name: u32, define:
     for x in c.known { if x.shape == after { there = true } }
     if !there {
         let s = c.slots[v]
-        let sample = if s.at == AT_CONST { s.k } else { s.hint }
+        let sample = if !(always is .Empty) { always } else if s.at == AT_CONST { s.k } else { s.hint }
         c.known.push(Known { shape: after, before: k, name, flags: flags, count: at + 1, sample, proto: e.proto })
     }
     true
@@ -368,7 +373,7 @@ priv fn Jc.need_class(mut c: Jc, d: u8, out: u32) {
 }
 
 /// RunFields: [object class] -> [object init object], or [object] at `t` for a class without fields.
-pub fn Vm.jit_run_fields(mut vm: Vm, mut c: Jc, t: u32) -> u32 {
+pub fn Vm.jit_run_fields(mut vm: Vm, mut c: Jc, t: u32) -> u32 needs { Units } {
     let i = c.top()
     let f = c.object(i)
     if f == NONE || c.noted(JR_SHAPE) > 1 { return c.step() }
@@ -388,8 +393,16 @@ pub fn Vm.jit_run_fields(mut vm: Vm, mut c: Jc, t: u32) -> u32 {
     // the function that does it all comes after the records (Vm.run_fields)
     let len = vm.array_len(fields).to_u64()
     let init = if len % 2 == 1 { vm.dense_get(fields, len - 1) } else { Value.Undef }
-    if !(init is .Obj(_)) { if init is .Num(_) && c.noted(JR_COLD) < 2 { return c.unknown() }; return c.step() }
-    for j in 0..len / 4 { if vm.dense_get(fields, j * 4) is .Num(cv) && cv.to_u32() != CE_REC_FIELD { return c.step() } }
+    let brand = vm.brand_of(fields)
+    let bare = brand != NONE && len / 4 == 1
+    if !(init is .Obj(_)) && !bare { if init is .Num(_) && c.noted(JR_COLD) < 2 { return c.unknown() }; return c.step() }
+    let k = NONE
+    if brand != NONE {
+        if c.guess(i - 1) != TY_OBJ { return c.step() }
+        k = vm.jit_known(mut c, i - 1)
+        let o = c.object(i - 1)
+        if k == NONE || c.find_known(k, SYM_NAME | brand) != NONE || (o != NONE && !(vm.objs[o.to_u64()].kind is .Ordinary)) || !c.need(i - 1, TY_OBJ) { return c.step() }
+    }
     if !c.need(i, TY_OBJ) { return c.step() }
     let d = c.object_at(i)
     let p = c.take()
@@ -399,16 +412,45 @@ pub fn Vm.jit_run_fields(mut vm: Vm, mut c: Jc, t: u32) -> u32 {
     c.a.cmp32_i(p, -1)
     c.a.jcc(CC_E, out)
     c.a.times(p, p, l.obj_size.to_i32())
-    c.a.cmp64_mi(mem_x(R13, p, 0, l.o_elems.to_i32() + 8), len.to_i32())
-    c.a.jcc(CC_NE, out)
+    if !bare {
+        c.a.cmp64_mi(mem_x(R13, p, 0, l.o_elems.to_i32() + 8), len.to_i32())
+        c.a.jcc(CC_NE, out)
+    }
     c.a.load64(p, mem_x(R13, p, 0, l.o_elems.to_i32()))
     let at = ((len - 1) * 8).to_i32()
+    if brand != NONE {
+        // a brand is only in the records of its class, which always give the same methods with it
+        vm.jit.brands.insert(brand)
+        c.a.cmp32_mi(mem(p, 12), (CELL_TAGS + l.sym).cast_signed())
+        c.a.jcc(CC_NE, out)
+        c.a.cmp32_mi(mem(p, 8), brand.cast_signed())
+        c.a.jcc(CC_NE, out)
+        if !bare { c.cell_is(mem(p, at), TY_OBJ); c.a.jcc(CC_NE, out) }
+        c.need_ordinary(i - 1)
+        if !vm.jit_add_value(mut c, i - 1, k, SYM_NAME | brand, true, 0, vm.dense_get(fields, 2)) { return c.step() }
+        c.pop()
+        if bare { return t }
+        c.push_cell(TY_OBJ, p, at, init)
+        c.push_copy_of(i - 1)
+        return c.pc + 1
+    }
     c.cell_is(mem(p, at), TY_OBJ)
     c.a.jcc(CC_NE, out)
     c.pop()
     c.push_cell(TY_OBJ, p, at, init)
     c.push_copy_of(i - 1)
     c.pc + 1
+}
+
+/// Leaves unless the object in slot `i` is an ordinary one, which has nothing else in its list than properties.
+priv fn Jc.need_ordinary(mut c: Jc, i: u64) {
+    let id = c.identity(i)
+    if c.fact(CA_PLAIN, id) is .Some(_) { return }
+    let d = c.object_at(i)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_ordinary.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.add_fact(Fact { kind: CA_PLAIN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
 }
 
 /// DefineField: [object value] -> [object], for a name or a symbol with SYM_NAME.
@@ -419,14 +461,7 @@ pub fn Vm.jit_define_field(mut vm: Vm, mut c: Jc, name: u32) -> u32 needs { Unit
     if k == NONE || c.find_known(k, name) != NONE || !c.need(i, TY_OBJ) { return c.step() }
     let o = c.object(i)
     if o != NONE && !(vm.objs[o.to_u64()].kind is .Ordinary) { return c.step() }
-    let id = c.identity(i)
-    if c.fact(CA_PLAIN, id) is .None {
-        let d = c.object_at(i)
-        let out = c.side(JR_SHAPE)
-        c.a.cmp8_mi(mem(d, c.l.o_kind.to_i32()), c.l.k_ordinary.to_u8())
-        c.a.jcc(CC_NE, out)
-        c.add_fact(Fact { kind: CA_PLAIN, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
-    }
+    c.need_ordinary(i)
     let private = name & SYM_NAME != 0 && vm.is_private_key(name_key(name))
     if !vm.jit_add_prop(mut c, i, k, name, true, if private { F_WRITABLE } else { F_DEFAULT }) { return c.step() }
     c.pop()
