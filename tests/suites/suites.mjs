@@ -25,6 +25,9 @@ const EACH = (files, first = '') => [['marks', 'sh', '-c', `${first}for t in ${f
 /** What Mocha's reporter `spec` prints, for packages of a repository with several, where the kind `mocha` does not reach. Without how long a slow test took. */
 const SPEC_MARKS = /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*?)(?: \(\d+ms\))?$/gm;
 
+/** What Vitest's reporter `verbose` prints, for versions and packages where the kind `vitest` does not reach. */
+const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?$/gm;
+
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
 // Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
 const NOBLE = ['basic', 'ed', 'ed25519', 'info', 'misc', 'montgomery', 'options', 'poseidon', 'property', 'rfc9380-hash-to-curve', 'rfc9496-ristretto-decaf'];
@@ -331,7 +334,7 @@ export const SUITES = {
   'magic-string': { version: '1.5.4', repo: 'made-in-common/magic-string', commit: '19a78d58644d6c5969586550af3d80fe4f76f63f', install: VITE, prepare: [['sh', '-c', 'npm run build || true']], run: [['vitest']] },
   pathe: { version: '2.0.3', repo: 'unjs/pathe', commit: '614844ba1f7f34f051959f3d1a953c54eaeaf3b2', install: VITE, run: [['vitest']] },
   'std-env': { version: '4.3.0', repo: 'unjs/std-env', commit: '55f056ef2ea475d3536cbb16891c0f77ae164a86', install: VITE, run: [['vitest']] },
-  cosmiconfig: { version: '10.0.1', repo: 'cosmiconfig/cosmiconfig', commit: '219805f445a26a6190d3a46ad43c8b5c3f0a172e', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--coverage.enabled=false']] },
+  cosmiconfig: { version: '10.0.1', repo: 'cosmiconfig/cosmiconfig', commit: '219805f445a26a6190d3a46ad43c8b5c3f0a172e', install: VITE, prepare: [['npm', 'run', 'build']], run: [['marks', 'npx', 'vitest', 'run', '--reporter=verbose', '--coverage.enabled=false']], marks: VITEST_MARKS },
   'content-type': { version: '3.1.1', repo: 'jshttp/content-type', commit: 'd005d8bfd9846bb9eb73a9aad0944536e1a5cf39', install: VITE, run: [['vitest']] },
   statuses: { version: '3.0.0', repo: 'jshttp/statuses', commit: '46db24af66051764255f2f698182e5a407d71916', install: VITE, run: [['vitest']] },
   'type-is': { version: '3.0.0', repo: 'jshttp/type-is', commit: 'f61fd0318c775d8e4a9590143eb92487c23afe58', install: VITE, run: [['vitest']] },
@@ -369,6 +372,25 @@ export const SUITES = {
   'estree-walker': { version: '3.0.3', repo: 'Rich-Harris/estree-walker', commit: 'baab849875bee41211bd60493eaad88cfaee1620', run: [['plain', 'node', 'node_modules/uvu/bin.js', 'test']] },
   'fast-xml-parser': { version: '5.12.2', repo: 'NaturalIntelligence/fast-xml-parser', commit: 'dc3217395312da9b4707f96f9b43d73f4b8e4fd1', run: [['plain', 'npx', 'jasmine', 'spec/*spec.js']] },
   // programs of our own, which use tools and packages from npm
+  // Tools that people run all day, by their own tests.
+  sharp: { off: true, version: '0.35.6', repo: 'lovell/sharp', commit: '7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7', prepare: [['npm', 'run', 'build:dist']], run: [['test', 'test/unit/*']] },
+  nest: { off: true, version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  // (its part in Rust is the one that npm has)
+  rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
+    prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:ast-converters && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']] },
+  // (the program in Go is the one that npm has)
+  esbuild: { off: true, version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
+    prepare: [['sh', '-c', 'cp .of-npm/node_modules/@esbuild/linux-x64/bin/esbuild esbuild && echo "exports.buildBinary = () => require(\'path\').join(__dirname, \'../esbuild\')" >> scripts/esbuild.js']],
+    run: [['plain', 'node', 'scripts/js-api-tests.js'], ['plain', 'node', 'scripts/plugin-tests.js']] },
+  vite: { off: true, version: '8.4.6', repo: 'vitejs/vite', commit: 'b7d48ab6fa701064221b49f1fb1c4bd653b5af9b', install: [['npx', '-y', 'pnpm@12.30.1', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.30.1', 'run', 'build']], run: [['vitest']] },
+  vitest: { off: true, version: '5.1.2', repo: 'vitest-dev/vitest', commit: 'a718e12109d7b98bac10c9f376dfeb6fe1ec309f', install: [['npx', '-y', 'pnpm@11.28.6', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@11.28.6', 'run', 'build']],
+    run: [['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project threads'], ['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project forks']], marks: VITEST_MARKS },
+  typeorm: { off: true, version: '1.1.4', repo: 'typeorm/typeorm', commit: 'a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5', install: [['npx', '-y', 'pnpm@12.22.0', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.22.0', '--filter', 'typeorm', 'run', 'compile']],
+    prepare: [['sh', '-c', 'echo \'[{ "name": "sqljs", "type": "sqljs", "logging": false }]\' > packages/typeorm/ormconfig.json']], run: [['marks', 'sh', '-c', 'cd packages/typeorm && npx mocha --exit --reporter spec']], marks: SPEC_MARKS },
+  // (the runner itself: a runner of an older version starts it)
+  playwright: { off: true, version: '1.66.1', repo: 'microsoft/playwright', commit: '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'tests/playwright-test/stable-test-runner']], prepare: [['npm', 'run', 'build']],
+    run: [['marks', 'node', './tests/playwright-test/stable-test-runner/node_modules/@playwright/test/cli', 'test', '--config=tests/playwright-test/playwright.config.ts', '--reporter=list', '--workers=4', 'basic.spec', 'runner.spec', 'fixtures.spec', 'worker-index', 'retry.spec', 'hooks.spec', 'expect.spec', 'loader.spec', 'shard.spec', 'exit-code']],
+    marks: /^ *(?<mark>[✓✘]) +\d+ (?<id>.*?)(?: \([\d.]+m?s\))?$/gm },
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
   'addons-more': { version: 'profilers, Neon, WebRTC ...', files: 'addons-more', run: [['program', 'run.sh']] },
