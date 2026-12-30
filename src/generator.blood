@@ -154,7 +154,13 @@ pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) needs {
 priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } fails { SyntaxError } {
     c.compile_expr(arg)?
     let is_ag = c.cur_is_async_gen()
-    if is_ag { let _ = c.emit(Op.GetAsyncIter) } else { c.emit_get_iter() }
+    if is_ag { let _ = c.emit(Op.GetAsyncIter) } else {
+        let fi = c.fns.len() - 1
+        let pos = c.fns[fi].cur_pos
+        if c.ast.has_place(arg) { c.set_pos(c.unparen(arg)) }
+        c.emit_get_iter()
+        c.fns[fi].cur_pos = pos
+    }
     let (jcalls, jafter): (u32, u32) = (0, 0)
     if !is_ag {
         // what goes by position: only `throw` and `return` need an iterator
@@ -175,7 +181,7 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     let _ = c.emit(Op.Undef)
     let _ = c.emit(Op.Num(0.0))
     let top = c.here()
-    let (jstep, jstar, jcheck): (u32, u32, u32) = (0, 0, 0)
+    let (jstep, jstar, jover): (u32, u32, u32) = (0, 0, 0)
     if !is_ag {
         jstep = c.emit(Op.StarStep { call: 0, done: 0 })
         let _ = c.emit(Op.Yield(SUSP_YIELD_STAR))
@@ -183,15 +189,24 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
         jstar = c.here()
         if !c.of_library {
             let own = c.emit(Op.StarOwn(0))
+            // [iter next 0 result]; the mode is that of `next`
             let _ = c.emit(Op.Call(1))
-            jcheck = c.emit(Op.Jmp(0))
+            let _ = c.emit(Op.IterResult(1))
+            let _ = c.emit(Op.GetPropKeep(A_DONE))
+            let over = c.emit(Op.JmpIfTrue(0))
+            let _ = c.emit(Op.YieldRaw)
+            let _ = c.emit(Op.Jmp(top))
+            c.patch_here(over)
+            let _ = c.emit(Op.GetProp(A_VALUE))
+            let _ = c.emit(Op.Swap)
+            let _ = c.emit(Op.Pop)
+            jover = c.emit(Op.Jmp(0))
             c.patch_here(own)
         }
         c.patch_here(jcalls)
     }
     let jcall = c.emit(Op.YieldStarCall { ret: 0, nothrow: 0 })
     if is_ag { c.emit_await() }
-    if jcheck != 0 { c.patch_here(jcheck) }
     let jdone = c.emit(Op.YieldStarCheck { done: 0, ret: 0, is_async: is_ag })
     let _ = c.emit(if is_ag { Op.Yield(SUSP_YIELD) } else { Op.YieldRaw })
     if is_ag {
@@ -227,6 +242,7 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     c.emit_gen_return_path()?
     // done: [iter next value] -> [value]
     let l_done = c.here()
+    if jover != 0 { c.patch_here(jover) }
     let _ = c.emit(Op.Rot3)
     let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
@@ -578,7 +594,9 @@ priv fn Vm.gen_attach(mut vm: Vm, slot: u64, mode: u8, v: Value) {
 // is like a return. Such a frame is *stepped*.
 
 /// In `GenState.ended`: `next` was called by hand, and gives a result object.
-pub const AS_RESULT: u64 = 2 << 32
+pub const AS_RESULT: u64 = 4 << 32
+/// There too: it was a `yield*`, which hands result objects on as they are.
+pub const AS_STAR: u64 = 2 << 32
 
 /// Whether generator `it` can go on that way for a loop which has `next`, and need not be called.
 pub fn Vm.gen_ready(vm: Vm, it: Value, next: Value) -> bool {
@@ -1194,12 +1212,15 @@ pub fn Vm.ag_resume(mut vm: Vm, g: u32, mode: u8, v: Value) needs { Io } {
     vm.coroutine_continue(g, r)
 }
 
+/// The method that goes on with a generator in this mode.
+priv fn resume_name(mode: u8) -> str { if mode == 0 { "next" } else if mode == 1 { "throw" } else { "return" } }
+
 /// AsyncGenerator.prototype.next/return/throw (mode 0/2/1).
 pub fn Vm.async_generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) -> Value needs { Io } {
     let p = vm.new_hooked_promise(.Undef)
     vm.handles.push(.Obj(p))
     if vm.gen_kind(this) != GK_ASYNC_GEN {
-        let e = vm.make_error(I_TYPE_ERROR_PROTO, "AsyncGenerator method called on incompatible receiver")
+        let e = vm.make_error(I_TYPE_ERROR_PROTO, "Method [AsyncGenerator].prototype.${resume_name(mode)} called on incompatible receiver ${vm.describe(this)}")
         vm.reject_promise(p, e)
         return .Obj(p)
     }
@@ -1240,7 +1261,7 @@ pub fn Vm.async_generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) ->
 
 /// %GeneratorPrototype%.next/return/throw (mode 0/2/1).
 pub fn Vm.generator_method(mut vm: Vm, this: Value, mode: u8, v: Value) -> Value needs { Io } fails { Throw } {
-    if vm.gen_kind(this) != GK_GEN { fail vm.throw_type("Generator method called on incompatible receiver ${vm.describe(this)}") }
+    if vm.gen_kind(this) != GK_GEN { fail vm.throw_receiver("[Generator].prototype.${resume_name(mode)}", this) }
     let g = this.obj_id()
     let state = vm.gen_state(g)
     if state == GS_EXEC { fail vm.throw_type("Generator is already running") }
