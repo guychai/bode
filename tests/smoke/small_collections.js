@@ -111,6 +111,20 @@ const values = [undefined, null, true, false, 0, -0, 1, -1.5, NaN, Infinity, 'a'
   for (const [l, r] of [[[3, 4], 5], [[2, 3, 6], 7], [[1, 1, 1, 1], 2], [[], 0], [[-0], 0], [[NaN, Infinity], Infinity], [[NaN, 1, 2], NaN], [Array(9).fill(1), 3], [Array(8).fill(0), 0], [[1, '2', 2], 3]]) assert(Object.is(hot((x) => Math.hypot(...x), l), r), `${l}`);
 }
 
+// Reflect.get with a receiver, as traps call it
+{
+  const get = (t, k, r) => Reflect.get(t, k, r), hidden = Symbol('hidden');
+  class Up { get who() { return this.name; } } class Low extends Up { name = 'low'; plain = 1; }
+  const o = new Low(), other = { name: 'other', plain: 2 }, list = [5, 6]; o[hidden] = 'h';
+  for (const [t, k, r, want] of [[o, 'plain', other, 1], [o, 'who', other, 'other'], [o, 'who', o, 'low'], [o, 'none', other, undefined], [o, hidden, other, 'h'], [list, 1, other, 6], [list, '0', other, 5], [list, 'length', other, 2], [o, 'who', 'text', undefined], [o, 'toString', null, Object.prototype.toString], [Object.create(o), 'who', other, 'other']])
+    assert.strictEqual(hot(get, t, k, r), want);
+  assert.throws(() => hot(get, 'text', 'length', other), { name: 'TypeError', message: 'Reflect.get called on non-object' });
+  const seen = [], p = new Proxy(o, { get(t, k, r) { if (k === 'who') seen.push(r); return Reflect.get(t, k, r); } }), read = (x) => `${x.plain} ${x.who} ${x.none}`;
+  assert.strictEqual(hot(read, p), '1 low undefined'); assert(seen.length === 3000 && seen.every((r) => r === p));
+  assert.strictEqual(hot(get, p, 'plain', other), 1); assert.strictEqual(hot(get, p, 'who', other), 'other');
+  let keyed = 0; assert.strictEqual(get(o, { toString() { keyed++; return 'plain'; } }, other), 1); assert.strictEqual(keyed, 1);
+}
+
 // descriptors
 {
   const describe = (o, k) => Object.getOwnPropertyDescriptor(o, k), reflect = (o, k) => Reflect.getOwnPropertyDescriptor(o, k);
