@@ -210,6 +210,11 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
+  Tried, and not worth it: keeping the trees until functions are no longer compiled from them (to parse functions again costs 15 to 50 ms in large programs, the trees 5 % more memory
+  and as much time); a parser that only skips functions (V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours, which builds the whole tree); looking up the names of a
+  file sixteen at a time, so that the processor fetches them together (0.1 %).
+- **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
+  the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
