@@ -139,6 +139,11 @@ way('many-kinds', (i) => { const p = [{ a: 1 }, new Proxy({ a: 2 }, {}), new Pro
   way('refused-delete', () => { const h = { deleteProperty() { delete h.deleteProperty; return 0; } }; drop(new Proxy({ a: 1 }, h)); }); way('refused-delete-sealed', () => drop(new Proxy(Object.seal({ a: 1 }), {}))); way('refused-prevent', () => { const h = { preventExtensions() { delete h.preventExtensions; return 0; } }; Object.preventExtensions(new Proxy({}, h)); });
   way('refused-defined', () => { const h = { defineProperty() { delete h.defineProperty; return 0; } }; Object.defineProperty(new Proxy({}, h), 'a', {}); }); way('refused-defined-closed', () => Object.defineProperty(new Proxy(Object.preventExtensions({}), {}), 'a', {})); }
 
+// the length of typed arrays, which its getter tells for the array alone
+{ const u = new Uint8Array(4), p = new Proxy(u, {}), q = new Proxy(p, {}), o = { __proto__: u, get l() { return super.length; } }, l = new Proxy([1, 2], {});
+  way('typed-length', () => p.length); way('typed-length-two', () => q.length); way('typed-length-keys', (i) => p[['length', 'x', 1][i % 3]], 60); way('typed-length-mixed', (i) => (i & 1 ? p : u).length, 60); way('typed-length-list', (i) => [l, [1], p][i % 3].length, 60);
+  way('typed-length-super', () => o.l); way('typed-length-under', () => o.length); way('typed-length-receivers', (i) => Reflect.get(u, 'length', [u, p, new Uint8Array(7), o, 5][i % 5]), 60); way('typed-length-trap', (i) => new Proxy(u, { get: (t, k, r) => Reflect.get(t, k, i & 1 ? t : r) }).length, 60); }
+
 // a trap that is no part of the function that has the access, which is one of another
 { const seen = [], q = new Proxy({ a: 1 }, { set: function () { return Reflect.set(...arguments); }, get: function () { return Reflect.get(...arguments); } }), f = (q) => { 'use strict'; let n = 0; try { q.b = null; } catch (e) { seen.push(e.message); } n += q.a; return n; }, g = (...all) => f(...all); way('not-inlined', () => [g(q), seen.length]); }
 
