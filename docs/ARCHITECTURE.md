@@ -1612,7 +1612,7 @@ for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_an
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
 frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
-as well when it does the `Return`. `jit_step` has a short way to native functions. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
+as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
 
@@ -1681,9 +1681,11 @@ a function in JavaScript for it, if the array and the callback leave nothing to 
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
 `tests/smoke/contexts_apart.js` looks for that. A new list with an entry for each realm also has to grow in `new_realm` and where a snapshot is read (`node_snapshot.blood`).
 
-**Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and enters `jit_handle_in` with
-`JIT_CALL`. `calls_only` tells which natives may be called so: not those that make a call of another function. That code is reached by a jump. Reached by a machine `call` that no `ret` belongs to, it
-would spoil the processor's prediction of all returns above it, which costs 20 ns a call. The trip takes some 30 ns, so what programs ask most is done in place: see `jit_native`.
+**Calls of other natives** leave machine code by code that all share (`vm.jit.native`), which puts away what the call needs and where to go on (`WORDS_AFTER`), and tell the rest in the number of the
+exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, back into machine code, next native, with nothing between them that one of them does not need. The table of exits is not asked,
+except with `BODE_JIT=check`, which compares both. `calls_only` tells which natives may be called so: not those that make a call of another function. Machine code is left with calls open that never return,
+so nothing on this way may be a `ret` whose `call` the processor does not remember: it foresees the wrong place then, for all returns above it too. That code is reached by a jump therefore, and
+`jit_epilogue` goes back by a jump. (C cannot be handed the Vm, so that machine code cannot call a native itself.) A call takes some 45 ns, so what programs ask most is done in place: see `jit_native`.
 
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
