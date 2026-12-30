@@ -1492,6 +1492,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_exits` | The exits of machine code that exists, packed |
+| `jit_pack`, `jit_notes` | What later pieces of code need, packed: ways nobody has taken yet, versions, functions that are part of others; how much memory all notes take, for the log |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
@@ -1526,10 +1527,18 @@ instruction: it writes the values it has in registers to their places (their *ho
 
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
 to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
-turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
-`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
+turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.ways`
+keeps the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs its second
 address (see "Memory"); without one everything is made at once, as before.
+
+**Notes are packed** (`jit_pack.blood`). A large program has several times as much of them as machine code: for TypeScript on a large project 367 MB beside 53 MB. So what a piece leaves for those that may
+follow is written as bytes when it is done (`jit_end`), about 90 for a way, and only what the next piece needs is unpacked: its way (`WayTable.read`), the functions around that one (`jit_open_body`,
+which stay unpacked until there is a piece for another function, `jit_turn_of`), and of a version what it expects, when a path comes to its instruction (`JitFun.open`). Code that translates only ever sees the unpacked form; `Jc.bodies` has all functions of the
+code, `Jc.opened` those that are unpacked. Do not keep places in one of the packed lists beyond a piece, except for the number of a way.
+
+**When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
+it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
@@ -1695,6 +1704,10 @@ classes and `let`). A member of a namespace object that is known is the same var
 has `Evaluate` go on with `module.[[CycleRoot]]`, that is `a`, and give its error; test262 asks for that in
 `language/expressions/dynamic-import/import-fulfilled-member-of-errored-cycle.js`, which Node does not pass. Without the `await` both reject. `tools/modulefuzz.mjs` makes no modules that fail
 so.
+
+**A difference on purpose: an exported `const` that is assigned too early.** `x = 1`, or a pattern with `x` in it, before `export const x = 0` has run is a `ReferenceError` in bode, as the standard has it
+(`SetMutableBinding` looks first whether the binding has a value), and in Node 26 the `TypeError` that comes after the declaration. `x += 1`, `x++` and reads are a `ReferenceError` in both, and so is `x = 1` where the module
+does not export `x`. `tools/modulefuzz.mjs` reads a `const` before it assigns to it.
 
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list

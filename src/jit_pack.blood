@@ -1,0 +1,467 @@
+/// What is kept about machine code for the pieces that may follow it, packed: ways that are still to be made, versions, and copies of functions that are part of others.
+///
+/// TypeScript's compiler has 53 MB of machine code after a large project, and of 200,000 ways 1 in 10 is ever taken. As structs, ways and copies took 270 MB: a slot 24
+/// bytes, a fact 20, a copy of a function 16 for each instruction. Here a slot takes about 5 bytes and a fact 6. Only what the present piece needs is unpacked:
+/// - a way when it is made (`WayTable.read`),
+/// - the functions around that way (`Vm.jit_open_body`), until there is a piece for another function (`Vm.jit_turn_of`),
+/// - of a version what it expects, when a path comes to its instruction (`JitFun.open`).
+/// Numbers are written as in jit_exits.blood. What is known of objects by name is not kept, as it may be gone by then: scopes, and `this` of arrow functions.
+namespace bode
+
+// ---------------------------------------------------------------- slots, facts, handlers and levels
+
+/// The number of a slot or value. The upper four bits only say of which kind it is.
+priv fn put_id(mut out: Vec<u8>, id: u32) { put_num(mut out, (id << 4) | (id >> 28)) }
+priv fn read_id(b: Vec<u8>, mut at: u64) -> u32 { let x = read_num(b, mut at); (x >> 4) | (x << 28) }
+
+priv const S_DIRTY: u8 = 1
+priv const S_FROM: u8 = 2
+priv const S_K: u8 = 4
+priv const S_BITS: u8 = 8
+priv const S_DISP: u8 = 16
+priv const S_REG: u8 = 32
+/// There are slots without a word about them before it.
+priv const S_GAP: u8 = 64
+
+/// `next` is the slot after the one before, `k` the constant before.
+priv fn put_slot(mut out: Vec<u8>, s: LateSlot, mut next: u32, mut k: u32) {
+    let bits: u8 = 0
+    if s.dirty { bits = bits | S_DIRTY }
+    if s.from != NONE { bits = bits | S_FROM }
+    if s.k != NONE { bits = bits | S_K }
+    if s.bits != 0 { bits = bits | S_BITS }
+    if s.disp != 0 { bits = bits | S_DISP }
+    if s.reg != 0 { bits = bits | S_REG }
+    if s.slot != next { bits = bits | S_GAP }
+    out.push(s.at * 16 + s.ty)
+    out.push(bits)
+    if bits & S_GAP != 0 { put_num(mut out, s.slot - next) }
+    if bits & S_REG != 0 { out.push(s.reg) }
+    if bits & S_BITS != 0 { out.push(s.bits) }
+    if bits & S_DISP != 0 { put_diff(mut out, s.disp.cast_unsigned(), 0) }
+    if bits & S_FROM != 0 { put_id(mut out, s.from) }
+    if bits & S_K != 0 { put_diff(mut out, s.k, k); k = s.k }
+    next = s.slot + 1
+}
+
+priv fn read_slot(b: Vec<u8>, mut at: u64, mut next: u32, mut k: u32) -> LateSlot {
+    let (how, bits) = (b[at], b[at + 1])
+    at += 2
+    let s = LateSlot { slot: next, from: NONE, disp: 0, k: NONE, ty: how % 16, bits: 0, at: how / 16, reg: 0, dirty: bits & S_DIRTY != 0 }
+    if bits & S_GAP != 0 { s.slot += read_num(b, mut at) }
+    if bits & S_REG != 0 { s.reg = b[at]; at += 1 }
+    if bits & S_BITS != 0 { s.bits = b[at]; at += 1 }
+    if bits & S_DISP != 0 { s.disp = read_diff(b, mut at, 0).cast_signed() }
+    if bits & S_FROM != 0 { s.from = read_id(b, mut at) }
+    if bits & S_K != 0 { k = read_diff(b, mut at, k); s.k = k }
+    next = s.slot + 1
+    s
+}
+
+priv const F_R1: u8 = 1
+priv const F_R2: u8 = 2
+priv const F_IS: u8 = 4
+priv const F_V: u8 = 8
+priv const F_SLOT: u8 = 16
+
+/// The first byte is its kind, which may change later (`WayTable.mark`).
+priv fn put_fact(mut out: Vec<u8>, f: Fact) {
+    let bits: u8 = 0
+    if f.r1 != NO_REG { bits = bits | F_R1 }
+    if f.r2 != NO_REG { bits = bits | F_R2 }
+    if f.is != NONE { bits = bits | F_IS }
+    if f.v != 0 { bits = bits | F_V }
+    if f.slot != NONE { bits = bits | F_SLOT }
+    out.push(f.kind)
+    out.push(bits)
+    if bits & F_R1 != 0 { out.push(f.r1) }
+    if bits & F_R2 != 0 { out.push(f.r2) }
+    if bits & F_SLOT != 0 { put_id(mut out, f.slot) }
+    if bits & F_V != 0 { put_num(mut out, f.v) }
+    if bits & F_IS != 0 { put_id(mut out, f.is) }
+}
+
+priv fn read_fact(b: Vec<u8>, mut at: u64) -> Fact {
+    let bits = b[at + 1]
+    let f = Fact { kind: b[at], slot: NONE, v: 0, r1: NO_REG, r2: NO_REG }
+    at += 2
+    if bits & F_R1 != 0 { f.r1 = b[at]; at += 1 }
+    if bits & F_R2 != 0 { f.r2 = b[at]; at += 1 }
+    if bits & F_SLOT != 0 { f.slot = read_id(b, mut at) }
+    if bits & F_V != 0 { f.v = read_num(b, mut at) }
+    if bits & F_IS != 0 { f.is = read_id(b, mut at) }
+    f
+}
+
+priv fn put_tries(mut out: Vec<u8>, tries: Vec<Try>) {
+    put_num(mut out, tries.len().to_u32())
+    for t in tries { put_num(mut out, t.to); put_num(mut out, t.top); put_num(mut out, t.level) }
+}
+priv fn read_tries(b: Vec<u8>, mut at: u64) -> Vec<Try> {
+    let n = read_num(b, mut at)
+    let all: Vec<Try> = []
+    for _ in 0..n { let to = read_num(b, mut at); let top = read_num(b, mut at); all.push(Try { to, top, level: read_num(b, mut at) }) }
+    all
+}
+
+priv const L_SCOPED: u8 = 1
+priv const L_NEWS: u8 = 2
+priv const L_THIS: u8 = 4
+priv const L_BUILD: u8 = 8
+priv const L_SCOPES: u8 = 16
+priv const L_TARGET: u8 = 32
+
+/// `build` is where the code for its frames is kept.
+priv fn put_level(mut out: Vec<u8>, l: Level, build: u32) {
+    let bits: u8 = 0
+    if l.scoped { bits = bits | L_SCOPED }
+    if l.news { bits = bits | L_NEWS }
+    if l.this_id != NONE { bits = bits | L_THIS }
+    if build != NONE { bits = bits | L_BUILD }
+    if l.scopes.len() > 0 { bits = bits | L_SCOPES }
+    if l.target != 0 { bits = bits | L_TARGET }
+    out.push(bits)
+    put_num(mut out, l.body)
+    put_num(mut out, l.fun)
+    put_num(mut out, l.start.to_u32())
+    put_num(mut out, l.argc)
+    put_num(mut out, l.base.to_u32())
+    put_diff(mut out, l.this_at.to_u32(), l.base.to_u32())
+    put_diff(mut out, l.low.to_u32(), l.base.to_u32())
+    put_diff(mut out, l.high.to_u32(), l.low.to_u32())
+    put_num(mut out, l.next)
+    if bits & L_TARGET != 0 { put_num(mut out, l.target.to_u32()) }
+    if bits & L_THIS != 0 { put_id(mut out, l.this_id) }
+    if bits & L_BUILD != 0 { put_num(mut out, build) }
+    if bits & L_SCOPES != 0 { put_num(mut out, l.scopes.len().to_u32()); for s in l.scopes { put_num(mut out, s) } }
+}
+
+priv fn read_level(b: Vec<u8>, mut at: u64) -> Level {
+    let bits = b[at]
+    at += 1
+    let l = Level { scoped: bits & L_SCOPED != 0, news: bits & L_NEWS != 0, sure: false }
+    l.body = read_num(b, mut at)
+    l.fun = read_num(b, mut at)
+    l.start = read_num(b, mut at).to_u64()
+    l.argc = read_num(b, mut at)
+    let base = read_num(b, mut at)
+    l.base = base.to_u64()
+    l.this_at = read_diff(b, mut at, base).to_u64()
+    let low = read_diff(b, mut at, base)
+    l.low = low.to_u64()
+    l.high = read_diff(b, mut at, low).to_u64()
+    l.next = read_num(b, mut at)
+    if bits & L_TARGET != 0 { l.target = read_num(b, mut at).to_u64() }
+    if bits & L_THIS != 0 { l.this_id = read_id(b, mut at) }
+    if bits & L_BUILD != 0 { l.build = read_num(b, mut at) }
+    if bits & L_SCOPES != 0 { let n = read_num(b, mut at); for _ in 0..n { l.scopes.push(read_num(b, mut at)) } }
+    l
+}
+
+// ---------------------------------------------------------------- ways
+
+/// The ways whose code is only made when they are first taken (`Vm.jit_go_way`).
+pub struct WayTable {
+    packed: Vec<u8> = []
+    /// By way: where it begins in `packed`.
+    places: Vec<u32> = []
+    /// Constants of slots.
+    ks: Vec<Value> = []
+}
+
+/// One of them. `outer` are the callers of `at`, if it is in a function that is part of another one's code. `Level.build` is a place in `JitState.builds` here.
+/// `Later.slots` and the like say nothing.
+pub struct OpenWay { way: Later, slots: Vec<LateSlot>, facts: Vec<Fact>, at: Level, outer: Vec<Level>, places: Vec<u64> }
+
+priv const W_STEP: u8 = 1
+priv const W_FILLS: u8 = 2
+priv const W_RARE: u8 = 4
+priv const W_UNDEF: u8 = 8
+priv const W_TRIES: u8 = 16
+priv const W_INNER: u8 = 32
+priv const W_TO: u8 = 64
+
+/// Adds the ways of a piece. `kept` says by label where the code for frames is kept.
+pub fn WayTable.add_all(mut t: WayTable, c: Jc, kept: Vec<u32>) {
+    let first = t.ks.len().to_u32()
+    for k in c.late_k { t.ks.push(k) }
+    let outers: Vec<u64> = Vec.with_capacity(c.outers.len())
+    for all in c.outers {
+        outers.push(t.packed.len())
+        put_num(mut t.packed, all.len().to_u32())
+        for l in all { put_level(mut t.packed, l, if l.build == NONE { NONE } else { kept[l.build.to_u64()] }) }
+    }
+    for l in c.later {
+        let from = t.packed.len()
+        t.places.push(from.to_u32())
+        let bits: u8 = 0
+        if l.step { bits = bits | W_STEP }
+        if l.fills { bits = bits | W_FILLS }
+        if l.rare { bits = bits | W_RARE }
+        if l.undef { bits = bits | W_UNDEF }
+        if l.tries.len() > 0 { bits = bits | W_TRIES }
+        if l.inner != NONE { bits = bits | W_INNER }
+        if l.to != NONE { bits = bits | W_TO }
+        t.packed.push(bits)
+        t.packed.push(l.how)
+        t.packed.push(l.pops)
+        put_num(mut t.packed, l.owner)
+        put_num(mut t.packed, l.proto)
+        put_num(mut t.packed, l.pc)
+        put_num(mut t.packed, l.count)
+        if bits & W_TO != 0 { put_diff(mut t.packed, l.to, l.pc) }
+        if l.how == WAY_LOOK { put_num(mut t.packed, l.loops_from); put_num(mut t.packed, l.loops_to); put_num(mut t.packed, l.around) }
+        if bits & W_INNER != 0 {
+            let i = l.inner.to_u64()
+            let build = c.inners[i].at.build
+            put_num(mut t.packed, (from - outers[c.inners[i].outer.to_u64()]).to_u32())
+            put_level(mut t.packed, c.inners[i].at, if build == NONE { NONE } else { kept[build.to_u64()] })
+        }
+        if bits & W_TRIES != 0 { put_tries(mut t.packed, l.tries) }
+        let (next, k) = (0u32, 0u32)
+        put_num(mut t.packed, l.slots_end - l.slots)
+        for j in l.slots.to_u64()..l.slots_end.to_u64() {
+            let s = c.late_slots[j]
+            put_slot(mut t.packed, if s.k == NONE { s } else { LateSlot { k: s.k + first, ..s } }, mut next, mut k)
+        }
+        put_num(mut t.packed, l.facts_end - l.facts)
+        for j in l.facts.to_u64()..l.facts_end.to_u64() { put_fact(mut t.packed, c.late_facts[j]) }
+    }
+}
+
+pub fn WayTable.read(t: WayTable, k: u64) -> OpenWay {
+    let from = t.places[k].to_u64()
+    let at = from + 3
+    let bits = t.packed[from]
+    let owner = read_num(t.packed, mut at)
+    let proto = read_num(t.packed, mut at)
+    let pc = read_num(t.packed, mut at)
+    let count = read_num(t.packed, mut at)
+    let w = OpenWay {
+        way: Later {
+            label: 0, owner, inner: if bits & W_INNER != 0 { 0 } else { NONE }, proto, pc, to: NONE, count, slots: 0, slots_end: 0, facts: 0, facts_end: 0, step: bits & W_STEP != 0, fills: bits & W_FILLS != 0,
+            how: t.packed[from + 1], rare: bits & W_RARE != 0, pops: t.packed[from + 2], undef: bits & W_UNDEF != 0, tries: [],
+        }, slots: [], facts: [], at: Level {}, outer: [], places: [],
+    }
+    if bits & W_TO != 0 { w.way.to = read_diff(t.packed, mut at, pc) }
+    if w.way.how == WAY_LOOK { w.way.loops_from = read_num(t.packed, mut at); w.way.loops_to = read_num(t.packed, mut at); w.way.around = read_num(t.packed, mut at) }
+    if bits & W_INNER != 0 {
+        let o = from - read_num(t.packed, mut at).to_u64()
+        w.at = read_level(t.packed, mut at)
+        let n = read_num(t.packed, mut o)
+        for _ in 0..n { w.outer.push(read_level(t.packed, mut o)) }
+    }
+    if bits & W_TRIES != 0 { w.way.tries = read_tries(t.packed, mut at) }
+    let (next, k) = (0u32, 0u32)
+    let n = read_num(t.packed, mut at)
+    for _ in 0..n { w.slots.push(read_slot(t.packed, mut at, mut next, mut k)) }
+    let n = read_num(t.packed, mut at)
+    for _ in 0..n { w.places.push(at); w.facts.push(read_fact(t.packed, mut at)) }
+    w
+}
+
+/// Fact number `i` of the way is of another kind from now on: it is no longer so.
+pub fn WayTable.mark(mut t: WayTable, w: OpenWay, i: u64, kind: u8) { t.packed[w.places[i]] = kind }
+
+pub fn WayTable.clear(mut t: WayTable) { t.packed.clear(); t.places.clear(); t.ks.clear() }
+
+// ---------------------------------------------------------------- versions
+
+/// What a version expects. `k` of a constant is its place in `JitFun.ks`.
+pub struct State { version: u32, slots: Vec<Expected>, facts: Vec<Fact>, tries: Vec<Try> }
+
+/// The place in `states` of what version `v` expects.
+pub fn JitFun.open(mut f: JitFun, v: u64) -> u64 {
+    if f.versions[v].open != NONE { return f.versions[v].open.to_u64() }
+    let at = f.versions[v].at.to_u64()
+    let count = read_num(f.packed, mut at).to_u64()
+    let s = State { version: v.to_u32(), slots: Vec.filled(count, Expected { k: NONE, ty: TY_ANY, bits: 0, at: AT_HOME, reg: 0, dirty: false }), facts: [], tries: [] }
+    let (next, k) = (0u32, 0u32)
+    let n = read_num(f.packed, mut at)
+    for _ in 0..n {
+        let x = read_slot(f.packed, mut at, mut next, mut k)
+        s.slots[x.slot.to_u64()] = Expected { k: if x.at == AT_CONST { x.k } else { x.from }, ty: x.ty, bits: x.bits, at: x.at, reg: x.reg, dirty: x.dirty }
+    }
+    let n = read_num(f.packed, mut at)
+    for _ in 0..n { s.facts.push(read_fact(f.packed, mut at)) }
+    s.tries = read_tries(f.packed, mut at)
+    let i = f.states.len()
+    f.versions[v].open = i.to_u32()
+    f.states.push(s)
+    i
+}
+
+/// Packs what is new, and forgets what was unpacked.
+pub fn JitFun.close(mut f: JitFun) {
+    for j in 0..f.states.len() {
+        let v = f.states[j].version.to_u64()
+        // (versions of a piece that never came to be are gone, and others may have their numbers)
+        if v >= f.versions.len() || f.versions[v].open != j.to_u32() { continue }
+        let s = std.mem.replace(mut f.states[j], State { version: 0, slots: [], facts: [], tries: [] })
+        f.versions[v].open = NONE
+        if f.versions[v].at != NONE { continue }
+        f.versions[v].at = f.packed.len().to_u32()
+        let slots: Vec<u8> = []
+        let n: u32 = 0
+        let (next, k) = (0u32, 0u32)
+        for i in 0..s.slots.len() {
+            let x = s.slots[i]
+            if x.at == AT_HOME && x.ty == TY_ANY && x.k == NONE && x.bits == 0 && x.reg == 0 && !x.dirty { continue }
+            let is_const = x.at == AT_CONST
+            put_slot(mut slots, LateSlot { slot: i.to_u32(), from: if is_const { NONE } else { x.k }, disp: 0, k: if is_const { x.k } else { NONE }, ty: x.ty, bits: x.bits, at: x.at, reg: x.reg, dirty: x.dirty }, mut next, mut k)
+            n += 1
+        }
+        put_num(mut f.packed, s.slots.len().to_u32())
+        put_num(mut f.packed, n)
+        for b in slots { f.packed.push(b) }
+        put_num(mut f.packed, s.facts.len().to_u32())
+        for x in s.facts { put_fact(mut f.packed, x) }
+        put_tries(mut f.packed, s.tries)
+    }
+    f.states = []
+}
+
+/// The place of constant `k` in `ks`, where it is put unless it is among the last ones: the same come again and again.
+pub fn place_of_const(mut ks: Vec<Value>, k: Value) -> u32 {
+    let n = ks.len()
+    for i in 0..std.num.min(n, 32) { if same_const(ks[n - 1 - i], k) { return (n - 1 - i).to_u32() } }
+    ks.push(k)
+    n.to_u32()
+}
+
+// ---------------------------------------------------------------- functions that are part of others
+
+/// A function that is part of another one's code. Once a piece is made in which it plays a part it is unpacked, at `open` in `Jc.opened`. The first of `Jc.bodies` is the function itself.
+pub struct Body {
+    proto: u32 = 0
+    /// Where the original is in `JitState.funs`. All that is not kept here is as it is there.
+    fun: u32 = 0
+    open: u32 = NONE
+    /// `JitFun.ways`, `seams` and `notes`, also while it is unpacked.
+    marks: Vec<u8> = []
+    versions: Vec<Version> = []
+    packed: Vec<u8> = []
+    ks: Vec<Value> = []
+    /// `JitFun.extras`: each copy has its own.
+    extras: u32 = 0
+}
+
+priv fn place_mark(f: JitFun, i: u64) -> u32 { f.ways[i].to_u32() | (if i < f.seams.len() && f.seams[i] { 4 } else { 0 }) }
+
+/// As many of the same `ways` and `seams` as follow each other are one number, and only those `notes` are written that there are.
+priv fn pack_marks(f: JitFun) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < f.ways.len() {
+        let x = place_mark(f, i)
+        let n: u32 = 0
+        while i < f.ways.len() && place_mark(f, i) == x { i += 1; n += 1 }
+        put_num(mut out, n * 8 + x)
+    }
+    let last: u64 = 0
+    for i in 0..f.notes.len() {
+        if f.notes[i] == 0 { continue }
+        put_num(mut out, (i + 1 - last).to_u32())
+        put_num(mut out, f.notes[i].to_u32())
+        last = i
+    }
+    out.push(0)
+    out
+}
+
+/// Unpacks function `k` of the piece, unless that was done.
+pub fn Vm.jit_open_body(vm: Vm, mut c: Jc, k: u32) {
+    let k = k.to_u64()
+    if k == 0 || c.bodies[k].open != NONE { return }
+    let fun = c.bodies[k].fun.to_u64()
+    let n = vm.jit.funs[fun].heads.len()
+    let ways: Vec<u8> = Vec.with_capacity(vm.jit.funs[fun].ways.len())
+    let seams: Vec<bool> = Vec.filled(vm.jit.funs[fun].seams.len(), false)
+    let at: u64 = 0
+    while ways.len() < vm.jit.funs[fun].ways.len() {
+        let x = read_num(c.bodies[k].marks, mut at)
+        for _ in 0..x / 8 { if x & 4 != 0 { seams[ways.len()] = true }; ways.push((x & 3).to_u8()) }
+    }
+    let notes: Vec<u16> = Vec.filled(n, 0u16)
+    let i: u64 = 0
+    loop {
+        let gap = read_num(c.bodies[k].marks, mut at).to_u64()
+        if gap == 0 { break }
+        i = i + gap - 1
+        notes[i] = read_num(c.bodies[k].marks, mut at).to_u16()
+    }
+    let versions = std.mem.take(mut c.bodies[k].versions)
+    let heads: Vec<u32> = Vec.filled(n, NONE)
+    for v in 0..versions.len() { heads[versions[v].pc.to_u64()] = v.to_u32() }
+    c.bodies[k].open = c.opened.len().to_u32()
+    c.opened.push(JitFun {
+        ways, seams, notes, heads, versions, packed: std.mem.take(mut c.bodies[k].packed), ks: std.mem.take(mut c.bodies[k].ks), states: [], entries: [], bodies: [], opened: [], changed: false, extras: c.bodies[k].extras,
+        loops: vm.jit.funs[fun].loops.clone(), live: vm.jit.funs[fun].live.clone(), ..vm.jit.funs[fun]
+    })
+}
+
+/// Packs all that is unpacked of a function and of those that are part of its code.
+priv fn JitFun.close_all(mut f: JitFun) {
+    for k in 0..f.bodies.len() {
+        if f.bodies[k].open == NONE { continue }
+        let i = std.mem.replace(mut f.bodies[k].open, NONE).to_u64()
+        // (the first is the function itself)
+        if k == 0 { continue }
+        let b = std.mem.replace(mut f.opened[i], empty_fun())
+        b.close()
+        if b.changed || f.bodies[k].marks.len() == 0 { f.bodies[k].marks = pack_marks(b) }
+        f.bodies[k].versions = b.versions
+        f.bodies[k].packed = b.packed
+        f.bodies[k].ks = b.ks
+        f.bodies[k].extras = b.extras
+    }
+    f.opened = []
+    f.close()
+}
+
+/// The next piece is for function `fun`. Every second one is for the same function as the one before: what is unpacked stays so until it is another one's turn.
+pub fn Vm.jit_turn_of(mut vm: Vm, fun: u32) {
+    let was = vm.jit.unpacked
+    if was == fun && vm.jit.funs[fun.to_u64()].opened.len() < OPENED_MOST { return }
+    if was != NONE {
+        // (called right where it is in the list, this makes Blood 0.0.26 refuse `Vm.collect`)
+        let f = std.mem.replace(mut vm.jit.funs[was.to_u64()], empty_fun())
+        f.close_all()
+        vm.jit.funs[was.to_u64()] = f
+    }
+    vm.jit.unpacked = fun
+}
+
+/// So many functions stay unpacked at most.
+const OPENED_MOST: u64 = 64
+
+test "slots, facts and levels come out as they went in" {
+    let slots: [LateSlot; 5] = [
+        LateSlot { slot: 0, from: NONE, disp: 0, k: NONE, ty: TY_OBJ, bits: 0, at: AT_HOME, reg: 0, dirty: false }, LateSlot { slot: 1, from: UNNAMED + 70000, disp: -24, k: NONE, ty: TY_INT, bits: 31, at: AT_MEM, reg: 11, dirty: true },
+        LateSlot { slot: 900, from: 3, disp: 0, k: 70000, ty: TY_STR, bits: 0, at: AT_CONST, reg: 0, dirty: true }, LateSlot { slot: 901, from: UNNAMED | PLACED | 5, disp: 2147483647, k: 0, ty: TY_NUM, bits: 53, at: AT_ASIDE, reg: 255, dirty: false },
+        LateSlot { slot: 903, from: 0x80000001, disp: 0, k: 1, ty: TY_EMPTY, bits: 0, at: AT_SLOT, reg: 1, dirty: true },
+    ]
+    let facts: [Fact; 4] = [
+        Fact { kind: CA_ADDR, slot: 0, v: 0, r1: 3, r2: NO_REG }, Fact { kind: CA_HAS, slot: UNNAMED + 9, v: 4000000000, r1: NO_REG, r2: 31, is: UNNAMED + 10 },
+        Fact { kind: CA_EPOCH, slot: NONE, v: 7, r1: NO_REG, r2: NO_REG }, Fact { kind: CA_GONE, slot: 0x80000003, v: 1, r1: 0, r2: 0, is: 0 },
+    ]
+    let out: Vec<u8> = []
+    let (next, k) = (0u32, 0u32)
+    for s in slots { put_slot(mut out, s, mut next, mut k) }
+    for f in facts { put_fact(mut out, f) }
+    put_level(mut out, Level { body: 3, fun: 500, start: 9000000, scopes: [1, 300], argc: 2, low: 20, this_at: 19, this_id: UNNAMED + 4, high: 31, base: 18, scoped: true, news: true, target: 17, next: 65 }, 70)
+    put_tries(mut out, [Try { to: 1, top: 2, level: 300 }, Try { to: 4, top: 5, level: 0 }])
+    let at: u64 = 0
+    next = 0
+    k = 0
+    for s in slots {
+        let t = read_slot(out, mut at, mut next, mut k)
+        assert t.slot == s.slot && t.from == s.from && t.disp == s.disp && t.k == s.k && t.ty == s.ty && t.bits == s.bits && t.at == s.at && t.reg == s.reg && t.dirty == s.dirty
+    }
+    for f in facts { assert read_fact(out, mut at) == f }
+    let l = read_level(out, mut at)
+    assert l.body == 3 && l.fun == 500 && l.start == 9000000 && l.scopes == [1, 300] && l.argc == 2 && l.low == 20 && l.this_at == 19 && l.this_id == UNNAMED + 4 && l.high == 31 && l.base == 18
+    assert l.scoped && l.news && l.target == 17 && l.next == 65 && l.build == 70 && !l.sure
+    assert read_tries(out, mut at) == [Try { to: 1, top: 2, level: 300 }, Try { to: 4, top: 5, level: 0 }]
+    assert at == out.len()
+}
