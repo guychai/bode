@@ -65,6 +65,10 @@ assert.strictEqual(decorated("decodeURIComponent('%')", 'q.js'), "q.js:1\ndecode
 assert.strictEqual(decorated('const e = new Error("m");\n throw e', 'q.js'), 'q.js:2\n throw e\n ^\n\nError: m');
 assert.strictEqual(run('-e', "process.on('uncaughtException', (e) => console.log(e.stack.split('\\n').slice(0, 3).join('|')));\n  null.x").stdout, '[eval]:2|  null.x|       ^\n');
 assert.match(run('-e', 'foo(').stderr, /^\[eval\]:1\nfoo\(\n    \n[^\n]+\n\nSyntaxError: Unexpected end of input\n/); // no line of the library before it
+assert.match(run('-e', 'throw { a: 1 }').stderr, /^\[eval\]:1\nthrow \{ a: 1 \}\n\^\n\n\{ a: 1 \}\n/);
+assert.match(run('-e', 'await 0;\n  null.x').stderr, /^file:\/\/.*\/\[eval1\]:2\n  null\.x\n       \^\n\nTypeError/);
+assert.strictEqual(top(script("queueMicrotask(() => { throw new Error('m') })")), "p.js:1\nqueueMicrotask(() => { throw new Error('m') })\n                             ^"); // where it was made
+assert.strictEqual(run('-p', "try { process.exitCode = '1.5' } catch (e) { e.message }").stdout, 'The value of "code" is out of range. It must be an integer. Received 1.5\n');
 new Worker('null.x', { eval: true }).on('error', (e) => {
   assert.ok(e.stack.startsWith('[worker eval]:1\nnull.x\n     ^\n\nTypeError: '), e.stack);
   assert.deepStrictEqual(Object.getOwnPropertyNames(e).slice(0, 3).sort(), ['message', 'name', 'stack']);
