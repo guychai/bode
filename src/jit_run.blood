@@ -193,6 +193,10 @@ pub struct KeptTail { address: u64, tries: Vec<Try> }
 pub fn JitState.place(j: JitState, at: u32) -> u64 { if at == 0 { 0 } else { j.room + at.to_u64() } }
 
 pub struct JitState {
+    why: Vec<u64> = []
+    sites: Map<(u32, u32, u32), u32> = Map.new()
+    site: Vec<WhySite> = []
+    steps: Map<str, u64> = Map.new()
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
@@ -1722,8 +1726,13 @@ priv fn Vm.jit_shared_truth(mut vm: Vm, mut a: Asm) {
 // ---------------------------------------------------------------- when
 
 /// Machine code for frame `fi`, which is at the start of its function. 0 as long as the interpreter shall run it.
-@inline
 pub fn Vm.jit_start(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    let r = vm.jit_start_in(fi)
+    if r == 0 { let w = vm.why_not(fi); vm.note_why(fi, w, 0, false) }
+    r
+}
+
+fn Vm.jit_start_in(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     if !vm.jit.on || vm.heap_full { return 0 }
     let t = vm.frames[fi].proto.to_u64() * JT_WORDS
     if t < vm.jit.table.len() {
@@ -1799,8 +1808,14 @@ pub fn Vm.jit_resume(mut vm: Vm, fi: u64) -> u64 needs { Io } {
 }
 
 /// The same for a frame at the header of a loop, or wherever else it goes on.
-@inline(never)
 pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
+    let r = vm.jit_loop_in(fi)
+    if r == 0 { let w = vm.why_not(fi); vm.note_why(fi, 10 + w, vm.frames[fi].pc, true) }
+    r
+}
+
+@inline(never)
+fn Vm.jit_loop_in(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     if !vm.jit.on || vm.heap_full { return 0 }
     let t = vm.frames[fi].proto.to_u64() * JT_WORDS
     let pc = vm.frames[fi].pc
@@ -1996,10 +2011,11 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
         if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
         if id >= JIT_CALL { id &= 0xFFFFFFFF }
         if id >= JIT_NOT { vm.jit.went_on = id + 1; return true }
-        if id == JIT_HOME { return false }
+        if id == JIT_HOME { vm.note_exit(30, 0, .Undef, true); return false }
         let x = vm.jit_exit(id)
         let e = vm.jit.exits.ready[x]
         let fi = vm.frames.len() - 1
+        vm.count_exit(e)
         if vm.jit.log { vm.jit_note(e); vm.jit.exits.ready[x].seen = true }
         if e.kind == JX_STEP {
             let op = if e.fresh { vm.code[(vm.frames[fi].code + e.pc).to_u64()] } else { e.op }
@@ -2026,7 +2042,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
                 let entered = vm.jit_note_place(x, op)
                 if entered && elem && resume != 0 && vm.jit_use_place(op is .SetElem) {
                     vm.maybe_gc()
-                    if vm.heap_full || turn != vm.jit.turn { return false }
+                    if vm.heap_full || turn != vm.jit.turn { vm.note_exit(31, e.pc, op, false); return false }
                     at = resume
                     continue
                 }
@@ -2042,7 +2058,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             vm.count_flat()
             vm.maybe_gc()
             if vm.jit.ends { back = vm.jit.ended; vm.jit.ends = false }
-            if vm.heap_full || turn != vm.jit.turn || remade { return false }
+            if vm.heap_full || turn != vm.jit.turn || remade { vm.note_exit(if remade { 32u32 } else { 31 }, e.pc, op, true); return false }
             let n = vm.frames.len()
             if n == fi + 1 {
                 let pc = vm.frames[fi].pc
@@ -2050,7 +2066,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
                 at = if pc == e.pc + 1 && depth == e.depth.to_u64() { resume } else if pc == e.alt_pc && depth == e.alt_depth.to_u64() { vm.jit.place(e.alt) } else { 0 }
             } else if n == fi + 2 {
                 // a frame of another realm is left by the interpreter
-                if vm.frames[fi + 1].realm != vm.frames[fi].realm { return false }
+                if vm.frames[fi + 1].realm != vm.frames[fi].realm { vm.note_exit(33, e.pc, op, false); return false }
                 // (code after an instruction that does not say `new` takes what it gets as it is)
                 let to = if vm.frames[fi + 1].construct && !makes_new(op) { vm.jit.home } else { resume }
                 vm.frames[fi + 1].ret = to
@@ -2064,7 +2080,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
                 if resume != 0 { if op is .Yield(_) | .YieldRaw { vm.gen_goes_on(gen, e.pc, resume) } else if op is .Await | .GenStart { vm.gen_goes_on(.Obj(vm.gens.last), e.pc, resume) } }
                 at = back
             } else { at = 0 }
-            if at == 0 { return false }
+            if at == 0 { vm.note_exit(if n == fi + 1 { 34u32 } else if n == fi { 35 } else { 36 }, e.pc, op, n != fi + 1); return false }
             continue
         }
         vm.frames[fi].pc = e.pc
@@ -2073,15 +2089,16 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             vm.ticks = 512
             vm.jit.words[2] = JIT_ROUNDS
             if vm.prof.cpu { vm.sample_soon() }
+            vm.note_exit(37, e.pc, e.op, false)
             return false
         }
-        if e.kind == JX_GROW { vm.jit_grow(e.owner); return false }
-        if e.kind == JX_MEND { vm.jit_mend(e); return false }
+        if e.kind == JX_GROW { vm.jit_grow(e.owner); vm.note_exit(38, e.pc, e.op, false); return false }
+        if e.kind == JX_MEND { vm.jit_mend(e); vm.note_exit(39, e.pc, e.op, false); return false }
         vm.jit.exits.ready[x].count = e.count + 1
         // the first times the interpreter goes on, which also fills the caches
-        if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { return false }
+        if e.done || e.count < (if vm.jit.always { 1u32 } else { vm.jit.patience }) { vm.note_exit((if e.done { 50u32 } else { 40 }) + e.why.to_u32(), e.pc, e.op, false); return false }
         at = vm.jit_extend(id, fi)
-        if at == 0 { return false }
+        if at == 0 { vm.note_exit(60 + e.why.to_u32(), e.pc, e.op, false); return false }
     }
 }
 
@@ -2234,6 +2251,7 @@ priv fn Vm.jit_note(mut vm: Vm, e: JitExit) needs { Units } {
 
 /// Prints the exits that were taken most often.
 pub fn Vm.jit_report(mut vm: Vm) needs { Io } {
+    vm.tell_why()
     for i in 0..vm.jit.made.len() {
         let m = vm.jit.made[i]
         let name = if m.kind < 3 && m.proto.to_u64() < vm.protos.len() { vm.str_to_utf8(vm.protos[m.proto.to_u64()].name) } else { "" }
