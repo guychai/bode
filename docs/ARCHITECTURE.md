@@ -122,6 +122,10 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   again, and all of it once the text has not changed from one collection to the next. Room counts towards the next collection and for the limit of the heap like text does.
   `tests/smoke/joined_memory.js` bounds what such texts take. What such a change does to memory shows in the mean over texts from one length up to twice that, not in one length:
   each way of growing suits some lengths.
+- **Sums go on in place.** Nobody but the next `+` has the text of `a + b` in `a + b + c` or in a template, so machine code writes `c` right behind it instead of making a string for
+  each part. The compiler marks such additions (`Op.AddPart`: `SUM_OURS` for one whose left operand is a sum itself, `SUM_GOES_ON` for one whose result is), and
+  `WORDS_LAST_JOIN` names the string that such a join made last, if only the one who asked for it has it. A string that somebody else may get (a remembered join, an operand that is the result as
+  the other one is empty) must never be noted there. `tests/smoke/join_chains.js` holds on to what goes between in all ways there are.
 - Machine code makes, reads and puts together all of these itself (`jit_text.blood`: `text_units`, `jit_shared_flat`, `jit_shared_concat`, `jit_shared_slice`). While there is
   no such code yet (`vm.jit.flat == 0`), no links and parts are made.
 - A block of units made in machine code has to have one of the sizes that Blood uses (`room_for`), since Blood finds out from the capacity how to free it.
@@ -182,6 +186,10 @@ several runs, taking turns). Measure before and after a change to anything below
   from 64 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
   the next collection (`Vm.forget_joins`), and a string that was used as a key its name: so `o['k' + i]` finds the same string and the same name again. `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
+- **What a new string costs** is memory that is not in the cache: 4 to 5 ns for each 64 bytes that it takes, its entry of 40 bytes included, as the heap goes through all its memory between two
+  collections. So a string that is not made at all saves the most. Collections that come sooner cost more than the cache gives back.
+- **Arrays with names of their own** (`list.count = 3`) read and take elements like others. Only what is kept as a property, as the elements of a frozen array are, has to be looked for:
+  `KeyTable.numbers` says whether there may be any, and every way to add a key must keep it.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
