@@ -157,8 +157,8 @@ pub struct Parser {
     depth: u8 = 1
     /// Where the token before the current one starts (`prev_end` is where it ends).
     prev_start: u32 = 0
-    /// In a text made of the arguments of `Function(...)`: where the `)` after the parameters must be, else 0.
-    params_end: u32 = 0
+    /// See `Wrap`.
+    wrap: Wrap = Wrap {}
     /// The `{a = 1}` that are wrong unless they become part of a pattern, from the name to the end of the value.
     covers: Vec<(u32, u32)> = []
     /// How many classes are open.
@@ -191,13 +191,25 @@ pub fn parse_program(move src: Vec<u8>, is_module: bool, force_strict: bool, flo
     p.finish_program()?
 }
 
+/// For a text in which a program's own is only a part, with a function around it: where that is. Nothing in the program's part may end the parameters or the
+/// body early, and errors name no place outside of it.
+pub struct Wrap {
+    /// Where the parameters begin and the `)` after them is, or 0.
+    params_from: u32 = 0
+    params_end: u32 = 0
+    /// Where the body begins, or 0: it goes on to the end of the text.
+    body_from: u32 = 0
+    /// What comes after the body: the parser gets to see it only when that is complete.
+    tail: str = ""
+}
+
 /// Parses the text that `Function(...)` and its like make of their arguments, `(function anonymous(…) {…})`. That is all it may be: nothing in the
 /// arguments ends the parameters or the function early, or begins another expression.
-pub fn parse_dynamic(move src: Vec<u8>, force_strict: bool, params_end: u32, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+pub fn parse_dynamic(move src: Vec<u8>, force_strict: bool, wrap: Wrap, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
     let size = src.len().to_u32()
     let p = Parser.new(move src, false, floor)
     if force_strict { p.strict = true }
-    p.params_end = params_end
+    p.wrap = wrap.clone()
     let ast = p.finish_program()?
     let whole = ast.body.len == 1 && ast.funcs.len() > 1 && ast.funcs[1].start == 1 && ast.funcs[1].end + 1 == size
     if !whole { fail SyntaxError { pos: 0, msg: "Single function literal required" } }
@@ -299,10 +311,12 @@ pub fn parse_script(move src: Vec<u8>, natives: bool, strict: bool, floor: u64) 
 }
 
 /// Like `parse_program`, for a text that is needed afterwards: `src` is the same again then, and the tree has none.
-pub fn parse_text(mut src: Vec<u8>, is_module: bool, natives: bool, strict: bool, floor: u64) -> Ast needs { Stack } fails { SyntaxError } {
+pub fn parse_text(mut src: Vec<u8>, is_module: bool, natives: bool, strict: bool, floor: u64, wrap: Wrap) -> Ast needs { Stack } fails { SyntaxError } {
     let p = Parser.new(std.mem.take(mut src), is_module, floor)
     p.natives = natives
     if strict { p.strict = true }
+    p.l.fresh_at = wrap.body_from.to_u64()
+    p.wrap = wrap.clone()
     let r = try p.parse_all()
     src = std.mem.take(mut p.l.src)
     let body = r?
@@ -578,14 +592,14 @@ priv fn Parser.use_private(mut p: Parser, id: u32, at: u32) fails { SyntaxError 
 
 /// At the end of a class: private names it declares are resolved, others are left to the class around it.
 priv fn Parser.settle_private(mut p: Parser, members: List, from: u64) {
-    let own: Vec<u32> = []
+    let own: Set<u32> = Set.new()
     for i in 0..members.len {
         let N.Prop { key, .. } = p.node(p.list_item(members, i)) else { continue }
         if key == NONE { continue }
         if p.node(key) is .PrivateName(id) {
             // (a getter and a setter may share a name: the compiler knows)
             if own.contains(id) { p.risk(p.nodes[key.to_u64()].pos) }
-            own.push(id)
+            let _ = own.insert(id)
         }
     }
     if p.private_uses.len() == from { return }
@@ -707,7 +721,7 @@ pub fn Parser.parse_body(mut p: Parser, directives: bool, end: u8) -> List needs
             in_prologue = false
         }
         let s = if p.is_module && end == P_EOF_SENTINEL { p.parse_module_item()? } else { p.parse_statement_list_item()? }
-        if end == P_EOF_SENTINEL && !p.is_module && p.node(s) is .VarDecl { kind, decls } {
+        if end == P_EOF_SENTINEL && !p.is_module && p.cur_func == 0 && p.node(s) is .VarDecl { kind, decls } {
             if kind >= DECL_USING {
                 let N.Declarator { target, .. } = p.node(p.list_item(decls, 0)) else { fail p.err("internal") }
                 let what = if p.node(target) is .Ident(id) { "identifier '${p.name_text(id)}'" } else { "token" }
@@ -754,8 +768,11 @@ priv fn Parser.using_decl(mut p: Parser) -> u8 fails { SyntaxError } {
         return if p.names_resource(nt) { DECL_USING } else { DECL_VAR }
     }
     if p.tok.sval == KW_AWAIT && p.in_async {
-        let (a, b) = p.peek2()?
-        if a.kind == TK_NAME && a.sval == KW_USING && !a.escaped && !a.nl_before && p.names_resource(b) { return DECL_AWAIT_USING }
+        // (only behind the word: after another a regular expression may begin, which is not to be read as tokens)
+        let a = p.peek()?
+        if a.kind != TK_NAME || a.sval != KW_USING || a.escaped || a.nl_before { return DECL_VAR }
+        let (_, b) = p.peek2()?
+        if p.names_resource(b) { return DECL_AWAIT_USING }
     }
     DECL_VAR
 }
@@ -768,7 +785,7 @@ priv fn Parser.names_resource(p: Parser, nt: Token) -> bool {
 /// `let` begins a lexical declaration when followed by an identifier, `[` or `{`.
 priv fn Parser.let_starts_decl(mut p: Parser) -> bool fails { SyntaxError } {
     let nt = p.peek()?
-    if nt.kind == TK_NAME { return !is_reserved_word(nt.sval, false) }
+    if nt.kind == TK_NAME { return !is_reserved_word(nt.sval, p.strict) || nt.sval == KW_LET || nt.sval == KW_STATIC || nt.sval == KW_YIELD }
     nt.kind == TK_PUNCT && (nt.op == P_LBRACK || nt.op == P_LBRACE)
 }
 
@@ -1132,6 +1149,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             if p.is_punct(P_LBRACK) || p.is_punct(P_LBRACE) { let _ = p.parse_binding_target(lexical)?; fail p.err_since(named, "`...` must be followed by an identifier in declaration contexts") }
             let id = p.parse_ident_name_checked()?
             p.check_binding_name(id, named)?
+            if lexical && id == KW_LET { fail SyntaxError { pos: named, msg: "let is disallowed as a lexically bound name" } }
             p.note_variable(id)
             let t = p.add(N.Ident(id), ps)
             let r = p.add(N.Prop { kind: PROP_SPREAD, key: NONE, computed: false, value: t, is_static: false }, ps)
@@ -1154,6 +1172,7 @@ priv fn Parser.parse_object_binding(mut p: Parser, lexical: bool) -> u32 needs {
             // shorthand: {a} / {a = 1}
             if !p.ident_ok(name_id) { fail SyntaxError { pos: ps, msg: p.unexpected(name_tok) } }
             p.check_binding_name(name_id, ps)?
+            if lexical && name_id == KW_LET { fail SyntaxError { pos: ps, msg: "let is disallowed as a lexically bound name" } }
             p.note_variable(name_id)
             let target = p.add(N.Ident(name_id), ps)
             let value = target
@@ -1314,7 +1333,8 @@ priv fn Parser.parse_try(mut p: Parser) -> u32 needs { Stack } fails { SyntaxErr
     let finalizer: u32 = NONE
     if p.eat_kw(KW_CATCH)? {
         if p.eat(P_LPAREN)? {
-            param = p.parse_binding_target(true)?
+            // (a name alone may be `let` here)
+            param = p.parse_binding_target(p.tok.kind != TK_NAME)?
             p.ts_annotation(false)?
             p.expect(P_RPAREN)?
         }
@@ -1375,7 +1395,7 @@ pub fn Parser.parse_function_decl(mut p: Parser, is_async: bool, start: u32) -> 
     p.expect_kw(KW_FUNCTION)?
     let is_gen = p.eat(P_STAR)?
     let npos = p.tok.start
-    if p.is_punct(P_LPAREN) && !p.ts { fail p.err("Function statements require a function name") }
+    if p.is_punct(P_LPAREN) && !p.ts { fail p.err_last("Function statements require a function name") }
     // The name is bound in the enclosing scope: check it with the outer context's rules.
     let name = p.parse_ident_name_checked()?
     p.check_binding_name(name, npos)?
@@ -1432,8 +1452,15 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     let body = List {}
     if p.later.len() > 0 && saved_func == 1 && p.skip_body(fi) { p.advance()? }
     else if !bodyless {
+        let wrapped = p.wrap.body_from != 0 && p.is_punct(P_LBRACE) && p.tok.end == p.wrap.body_from
         p.expect(P_LBRACE)?
-        body = p.parse_body(true, P_RBRACE)?
+        body = p.parse_body(true, if wrapped { P_EOF_SENTINEL } else { P_RBRACE })?
+        if wrapped {
+            // the text is complete: now comes what ends the function
+            p.l.pos = p.l.src.len()
+            p.l.src.append_copy(std.bytes.of_str(p.wrap.tail))
+            p.advance()?
+        }
     }
     p.funcs[fi.to_u64()].body = body
     p.funcs[fi.to_u64()].end = p.tok.end
@@ -1442,6 +1469,7 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
     if p.strict && (name == KW_EVAL || name == KW_ARGUMENTS) && kind == FK_NORMAL {
         fail SyntaxError { pos: start, msg: "Unexpected eval or arguments in strict mode" }
     }
+    if p.strict && kind == FK_NORMAL && name != NONE && is_reserved_word(name, true) { fail SyntaxError { pos: p.name_after(start, name, 1), msg: "Unexpected strict mode reserved word" } }
     // (one that gets its name from around this function would not when parsed again)
     if names.depth == NONE && p.fni.waiting.len() > waiting { p.funcs[fi.to_u64()].body_pos = 0 }
     p.names_leave(move names)
@@ -1467,6 +1495,7 @@ pub fn Parser.parse_function_rest(mut p: Parser, name: u32, kind: u8, is_async: 
 pub fn Parser.parse_formal_params(mut p: Parser) -> List needs { Stack } fails { SyntaxError } {
     let mark = p.scratch.len()
     let fi = p.cur_func.to_u64()
+    let whose = p.wrap.params_from != 0 && p.prev_end == p.wrap.params_from
     while !p.is_punct(P_RPAREN) {
         if p.ts_param_start()? { continue }
         if p.is_punct(P_ELLIPSIS) {
@@ -1487,8 +1516,8 @@ pub fn Parser.parse_formal_params(mut p: Parser) -> List needs { Stack } fails {
         if !p.is_punct(P_COMMA) { break }
         p.advance()?
     }
-    if p.params_end != 0 && fi == 1 && p.tok.start != p.params_end {
-        fail p.err(if p.tok.start < p.params_end { "Arg string terminates parameters early" } else { "Unexpected end of arg string" })
+    if whose && p.tok.start != p.wrap.params_end {
+        fail p.err(if p.tok.start < p.wrap.params_end { "Arg string terminates parameters early" } else { "Unexpected end of arg string" })
     }
     p.expect(P_RPAREN)?
     p.finish_list(mark)
@@ -1510,7 +1539,8 @@ priv fn Parser.validate_params(p: Parser, fi: u32) fails { SyntaxError } {
         f.kind == FK_GETTER || f.kind == FK_SETTER || f.kind == FK_CTOR || f.kind == FK_DERIVED_CTOR
     for i in 0..names.len() {
         let n = names[i]
-        if strict && (n == KW_EVAL || n == KW_ARGUMENTS || is_reserved_word(n, true)) {
+        if strict && is_reserved_word(n, true) { fail SyntaxError { pos: p.name_after(start, n, 1), msg: "Unexpected strict mode reserved word" } }
+        if strict && (n == KW_EVAL || n == KW_ARGUMENTS) {
             fail SyntaxError { pos: start, msg: "Unexpected eval or arguments in strict mode" }
         }
         if no_dups {
@@ -1835,6 +1865,10 @@ priv fn Parser.parse_method_like(mut p: Parser, in_class: bool, is_static: bool,
         p.consume_semi()?
         return p.add(N.Prop { kind: PROP_FIELD, key, computed, value, is_static }, ms)
     }
+    // (V8 blames what follows, but where a name could end there, the key that is none, or its last bracket)
+    let could_end = p.is_punct(P_COMMA) || p.is_punct(P_RBRACE) || p.is_punct(P_ASSIGN)
+    if !in_class && (key_tok.kind == TK_NAME || !could_end) { fail p.err_token() }
+    if computed { fail SyntaxError { pos: p.prev_start, msg: "Unexpected token '['" } }
     fail SyntaxError { pos: key_tok.start, msg: p.unexpected(key_tok) }
 }
 
@@ -2160,7 +2194,6 @@ priv fn Parser.to_param(mut p: Parser, n: u32) needs { Stack } fails { SyntaxErr
         .Spread(t) => p.to_assign_target(t, false)?,
         .Member { .. } | .Index { .. } | .PrivateMember { .. } => fail p.err_node(n, BAD_TARGET),
         .Await(_) => fail SyntaxError { pos: p.nodes[n.to_u64()].pos, msg: "Illegal await-expression in formal parameters of async function" },
-        .Yield { .. } => fail SyntaxError { pos: p.nodes[n.to_u64()].pos, msg: "Yield expression not allowed in formal parameter" },
         _ => p.to_assign_target(n, false)?,
     }
     p.check_no_member_in_param(n)?
@@ -2206,7 +2239,7 @@ pub fn Parser.to_assign_target(mut p: Parser, n: u32, allow_member: bool) needs 
     let pos = p.nodes[n.to_u64()].pos
     match p.node(n) {
         .Ident(id) => {
-            if p.strict && (id == KW_EVAL || id == KW_ARGUMENTS) { fail SyntaxError { pos, msg: "Unexpected eval or arguments in strict mode" } }
+            if p.strict && (id == KW_EVAL || id == KW_ARGUMENTS) { fail SyntaxError { pos, msg: if allow_member { BAD_TARGET } else { "Unexpected eval or arguments in strict mode" } } }
             p.note_assigned(id)
         },
         .Member { .. } | .Index { .. } | .PrivateMember { .. } => { if !allow_member { fail p.err_node(n, "Illegal property in declaration context") } },
@@ -2749,7 +2782,7 @@ priv fn Parser.parse_primary(mut p: Parser) -> u32 needs { Stack } fails { Synta
         if t.op == P_SLASH || t.op == P_SLASH_ASSIGN {
             let r = p.l.rescan_regex(t)?
             let rx_msg = rx_validate(p.l.pool.get(r.sval), p.l.pool.get(r.sval2), p.floor)
-            if rx_msg.len() > 0 { fail SyntaxError { pos: start, end: r.end, msg: rx_msg } }
+            if rx_msg.len() > 0 { fail SyntaxError { pos: start, end: if rx_msg == "Invalid regular expression flags" { start + 1 } else { r.end }, msg: rx_msg } }
             p.tok = r
             p.advance()?
             return p.add(N.Regex { body: r.sval, flags: r.sval2 }, start)
@@ -2972,7 +3005,7 @@ priv fn Parser.parse_object_literal(mut p: Parser) -> u32 needs { Stack } fails 
                     let pr = p.add(N.Prop { kind: PROP_INIT, key, computed: true, value, is_static: false }, ps)
                     p.scratch.push(pr)
                 } else {
-                    if !p.is_punct(P_LPAREN) && !p.ts { fail SyntaxError { pos: ps, msg: "Unexpected token '['" } }
+                    if !p.is_punct(P_LPAREN) && !p.ts { fail if p.is_punct(P_COMMA) || p.is_punct(P_RBRACE) || p.is_punct(P_ASSIGN) { SyntaxError { pos: p.prev_start, msg: "Unexpected token '['" } } else { p.err_token() } }
                     // rewind and parse as method
                     p.l.pos = save_pos
                     p.tok = save_tok

@@ -25,6 +25,13 @@ const crypto = require('node:crypto'), { subtle } = crypto;
 const RSA = ${JSON.stringify(RSA)}, CERTIFICATE = '${CERTIFICATE}';
 /** n bytes that look random, for a seed. */
 const b = (n, seed) => { const out = Buffer.alloc(n); let s = seed >>> 0; for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; out[i] = s >>> 24; } return out; };
+/** The same bytes in something else: a view that looks behind the end of its buffer since that shrank, one that follows the length of a buffer, one of shared memory, others. */
+const odd = (n, seed, how) => {
+  const from = b(n, seed), ab = how === 2 ? new SharedArrayBuffer(n + 8) : new ArrayBuffer(n + 8, { maxByteLength: n + 64 }), all = new Uint8Array(ab, 8);
+  all.set(from);
+  if (how === 0) { const v = new Uint8Array(ab, 8, n); ab.resize(4); return v; }
+  return how === 1 || how === 2 ? all : how === 3 ? new DataView(ab, 8) : how === 4 ? new Uint16Array(ab, 8, n >> 1) : ab;
+};
 const hex = (x) => Buffer.from(x).toString('hex'), un = (t) => Buffer.from(t, 'hex');
 /** The same bytes with some of them changed. */
 const hurt = (x, ...at) => { const out = Buffer.from(x); for (const [i, v] of at) out[i % out.length] ^= v; return out; };
@@ -43,7 +50,7 @@ const raw = (type, format, key, more) => crypto.createPrivateKey({ key, format, 
 
 const only = option('--only', '');
 const EDGES = [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 55, 56, 57, 63, 64, 65, 71, 72, 73, 79, 80, 81, 95, 96, 103, 104, 105, 111, 112, 113, 119, 120, 127, 128, 129, 135, 136, 137, 143, 144, 145, 167, 168, 169, 199, 200, 201, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 8191, 8192, 8193];
-const hashes = crypto.getHashes(), ciphers = crypto.getCiphers(), curves = crypto.getCurves(), HASH = ['sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512-256', 'sha3-256', 'sha3-512', 'md5', 'ripemd160', 'sm3', 'blake2b512', 'shake128'];
+const hashes = crypto.getHashes(), ciphers = crypto.getCiphers().filter((name) => !/des.*wrap/i.test(name)) /* (that begins with random bytes) */, curves = crypto.getCurves(), HASH = ['sha1', 'sha224', 'sha256', 'sha384', 'sha512', 'sha512-256', 'sha3-256', 'sha3-512', 'md5', 'ripemd160', 'sm3', 'blake2b512', 'shake128'];
 const RAW = [['ed25519', 'raw-private', 32], ['ed448', 'raw-private', 57], ['x25519', 'raw-private', 32], ['x448', 'raw-private', 56]], PQ_SIGN = ['ml-dsa-44', 'ml-dsa-65', 'ml-dsa-87'], KEMS = [['ml-kem-512', 768, 800], ['ml-kem-768', 1088, 1184], ['ml-kem-1024', 1568, 1568]];
 const own = (n, seed) => { const o = Buffer.alloc(n); let s = seed >>> 0; for (let i = 0; i < n; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; o[i] = s >>> 24; } return o; };
 
@@ -52,7 +59,7 @@ class Case {
   n() { const r = this.r; return r.chance(0.7) ? r.of(EDGES) : r.int(700); }
   short() { const r = this.r; return r.chance(0.6) ? r.of(EDGES.slice(0, 40)) : r.int(130); }
   seed() { return this.r.int(1e9); }
-  b(n = this.n()) { return `b(${n}, ${this.seed()})`; }
+  b(n = this.n()) { return this.r.chance(0.04) ? `odd(${n}, ${this.seed()}, ${this.r.int(6)})` : `b(${n}, ${this.seed()})`; }
   cuts() { const r = this.r; return JSON.stringify(Array.from({ length: r.int(6) }, () => r.of([0, 1, 3, 8, 15, 16, 17, 32, 64, 65, 100, 128, 136, 200, 1000]))); }
   damage() { const r = this.r; return Array.from({ length: 1 + r.int(2) }, () => `[${r.int(5000)}, ${r.of([1, 2, 4, 8, 16, 32, 64, 128, 255])}]`).join(', '); }
   /** Bytes that are damaged somehow, most of them near the start, where the structure is. */

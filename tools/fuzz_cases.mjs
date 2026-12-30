@@ -33,6 +33,8 @@ const typedLength = Function.prototype.call.bind(getOwnPropertyDescriptor(getPro
 const reSource = (r) => { try { return String(Object.getOwnPropertyDescriptor(RegExp.prototype, 'source').get.call(r)); } catch { return '?'; } };
 const bytes = Function.prototype.call.bind(getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get);
 let budget = 0;
+/** The name of the kind of error: that of the nearest prototype with one. */
+const errorName = (v) => { for (let p = getPrototypeOf(v), i = 0; p && i < 9 && !types.isProxy(p); p = getPrototypeOf(p), i++) { const d = getOwnPropertyDescriptor(p, 'name'); if (d) return '' + show(d.value).replaceAll('"', ''); } return '?'; };
 globalThis.show = (v, depth = 0) => {
   if (budget-- < 0) return '…';
   switch (typeof v) {
@@ -48,7 +50,7 @@ globalThis.show = (v, depth = 0) => {
   if (types.isProxy(v)) return 'proxy';
   if (depth > 3) return '{…}';
   const go = (x) => show(x, depth + 1);
-  if (types.isNativeError(v)) return (getOwnPropertyDescriptor(getPrototypeOf(v) ?? {}, 'name')?.value ?? '?') + '<' + String(getOwnPropertyDescriptor(v, 'message')?.value) + '>';
+  if (types.isNativeError(v)) return errorName(v) + '<' + String(getOwnPropertyDescriptor(v, 'message')?.value) + '>';
   const own = (skip) => { let t = '', n = 0; for (const k of ownKeys(v)) { if (skip && typeof k === 'string' && (k === 'length' || skip === 1 && /^\d+$/.test(k))) continue; if (n++ > 12) { t += ' …'; break; } const d = getOwnPropertyDescriptor(v, k); t += ' ' + String(k) + (d.enumerable ? '' : '~') + (d.configurable ? '' : '!') + ('value' in d ? (d.writable ? '=' : ':') + go(d.value) : ' accessor'); } return t; };
   const p = getPrototypeOf(v), kind = p === null ? 'null' : getOwnPropertyDescriptor(p, 'constructor')?.value?.name ?? (typeof getOwnPropertyDescriptor(p, Symbol.toStringTag)?.value === 'string' ? getOwnPropertyDescriptor(p, Symbol.toStringTag).value : '-');
   const more = Object.isExtensible(v) ? '' : '|';
