@@ -70,11 +70,18 @@ priv fn place_key(name: u32) -> PropKey {
     if name & NAME_INDEX != 0 { .Idx(name & ~(NAME_INDEX | NAME_SET)) } else if name & NAME_SYMBOL != 0 { .Sym(name & ~(NAME_SYMBOL | NAME_SET)) } else { .Atom(name & ~NAME_SET) }
 }
 
-/// The name in the table for a key as a program has it; NONE if it cannot be there.
-pub fn Vm.jit_place_name(vm: Vm, k: Value) -> u32 needs { Units } {
+priv fn is_power(n: u32) -> bool { n > 0 && n & (n - 1) == 0 }
+
+/// The name in the table for key `k` of `of`, as a program has it; NONE if it cannot be there.
+pub fn Vm.jit_place_name(vm: Vm, k: Value, of: Value) -> u32 needs { Units } {
     match k {
         .Str(s) => {
             let a = s
+            // (among names it only finds the numbers of elements)
+            if !vm.strs[s.to_u64()].atom || (of is .Obj(o) && vm.objs[o.to_u64()].kind is .Array { .. }) {
+                let i = units_array_index(vm.chars(s))
+                if i < 100000000 { return i | NAME_INDEX }
+            }
             if !vm.strs[s.to_u64()].atom {
                 let units = vm.chars(s)
                 if units.len() > NAME_UNITS || units.len() == 0 { return NONE }
@@ -134,7 +141,7 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     let oi = o.to_u64()
     if vm.objs[oi].kind is .Proxy { .. } {
         // machine code asks for the target when there is no trap (jit_proxy.blood); what was found out is not about the proxy
-        let t = vm.behind_proxies(o)
+        let t = vm.behind_proxies(o, if sets { A_SET } else { A_GET })
         let entered = t != NONE && vm.jit_enter_place(.Obj(t), a, sets)
         vm.jit.last_place = LastPlace {}
         return entered
@@ -260,22 +267,26 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     a.push(RSI)
     vm.jit_shared_search(mut a, LOOK_GET)
     vm.jit.get_any = a.here()
-    vm.jit_shared_place(mut a, table, false, false)
+    vm.jit_shared_place(mut a, table, false, .None)
     vm.jit.set_any = a.here()
-    vm.jit_shared_place(mut a, table, true, false)
+    vm.jit_shared_place(mut a, table, true, .None)
+    let digits = a.here()
+    jit_shared_index(mut a)
     let find = a.here()
-    vm.jit_shared_find(mut a)
+    vm.jit_shared_find(mut a, digits)
     for sets in [false, true] {
         let named = a.here()
-        vm.jit_shared_place(mut a, table, sets, true)
+        let array = a.label()
+        vm.jit_shared_place(mut a, table, sets, .Some((digits, array)))
         if sets { vm.jit.set_key = a.here() } else { vm.jit.get_key = a.here() }
-        vm.jit_shared_key(mut a, named, find, sets, false)
+        vm.jit_shared_key(mut a, named, find, array, sets, false)
     }
     let named = a.here()
     vm.jit.own_name = named
     vm.jit_shared_own(mut a)
     vm.jit.own_key = a.here()
-    vm.jit_shared_key(mut a, named, find, false, true)
+    let array = a.label()
+    vm.jit_shared_key(mut a, named, find, array, false, true)
 }
 
 /// Whether the object with number eax itself has a property of the name in ecx: rax is then something else than 0, that of WORDS_NOTHING for no. 0 if the interpreter has to
@@ -309,8 +320,49 @@ priv fn Vm.jit_shared_own(vm: Vm, mut a: Asm) {
     a.ret()
 }
 
-/// The same for a key at address rdx: also elements of arrays. With `own` only whether the object itself has it, as `Vm.jit_shared_own` says.
-priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool, own: bool) {
+/// What index the text of ecx units at rsi is, in ecx: -1 for none, or for one of more than eight digits. Changes only that and rsi.
+priv fn jit_shared_index(mut a: Asm) {
+    let none = a.label()
+    let out = a.label()
+    let next = a.label()
+    a.push(RDX)
+    a.push(RDI)
+    a.lea(RDX, mem(RCX, -1))
+    a.cmp32_i(RDX, 8)
+    a.jcc(CC_AE, none)
+    a.lea(RDI, mem_x(RSI, RCX, 1, 0))
+    a.load16(RCX, mem(RSI, 0))
+    a.sub_i(RCX, 48)
+    a.cmp32_i(RCX, 9)
+    a.jcc(CC_A, none)
+    // (one that begins with 0 is nothing but that)
+    a.test32(RCX, RCX)
+    a.jcc(CC_NE, next)
+    a.test32(RDX, RDX)
+    a.jcc(CC_E, out)
+    a.jmp(none)
+    a.bind(next)
+    a.add_i(RSI, 2)
+    a.cmp(RSI, RDI)
+    a.jcc(CC_E, out)
+    a.load16(RDX, mem(RSI, 0))
+    a.sub_i(RDX, 48)
+    a.cmp32_i(RDX, 9)
+    a.jcc(CC_A, none)
+    a.lea(RCX, mem_x(RCX, RCX, 2, 0))
+    a.lea(RCX, mem_x(RDX, RCX, 1, 0))
+    a.jmp(next)
+    a.bind(none)
+    a.imm(RCX, 0xFFFFFFFF)
+    a.bind(out)
+    a.pop(RDI)
+    a.pop(RDX)
+    a.ret()
+}
+
+/// The same for a key at address rdx: also elements of arrays, by numbers and by texts of these. With `own` only whether the object itself has it, as
+/// `Vm.jit_shared_own` says. `array` becomes the place for element ecx of the array with the number eax at address rdx.
+priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, array: u32, sets: bool, own: bool) {
     let l = vm.jit.layout
     let zero = a.label()
     let text = a.label()
@@ -329,10 +381,11 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool,
     a.jcc(CC_NE, zero)
     a.cmp_i(RCX, 0x1FFFFFFF)
     a.jcc(CC_A, zero)
+    let index = a.label()
+    a.bind(index)
     a.mov32(RDX, RAX)
     a.times(RDX, RDX, l.obj_size.to_i32())
     a.add(RDX, R13)
-    let array = a.label()
     a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_array.to_u8())
     a.jcc(CC_E, array)
     let plain = a.label()
@@ -357,12 +410,18 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool,
     a.cmp8_mi(mem(RDX, l.s_atom.to_i32()), 0)
     a.jcc(CC_NE, atom)
     a.call_to(find)
-    a.cmp32_i(RCX, -1)
-    a.jcc(CC_E, zero)
+    let number = a.label()
+    a.cmp32_i(RCX, NAME_INDEX.to_i32())
+    a.jcc(CC_AE, number)
     if sets { a.cmp32_i(RCX, NAME_NOWHERE.to_i32()); a.jcc(CC_E, zero) }
     a.bind(atom)
     if sets { a.or32_i(RCX, NAME_SET.cast_signed()) }
     a.jmp_to(named)
+    a.bind(number)
+    a.cmp32_i(RCX, -1)
+    a.jcc(CC_E, zero)
+    a.and32_i(RCX, 0x1FFFFFFF)
+    a.jmp(index)
     a.bind(array)
     let absent = a.label()
     let behind = a.label()
@@ -457,9 +516,9 @@ priv fn Vm.jit_shared_key(vm: Vm, mut a: Asm, named: u64, find: u64, sets: bool,
     a.ret()
 }
 
-/// The name whose text is that of the string at address rdx: its number in ecx, NAME_NOWHERE if there is none, or NONE if that cannot be told. Changes nothing else but
-/// rdx.
-priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
+/// The name whose text is that of the string at address rdx: its number in ecx, with NAME_INDEX if that is an index; NAME_NOWHERE if there is none, or NONE if that cannot
+/// be told. Changes nothing else but rdx.
+priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm, digits: u64) {
     let l = vm.jit.layout
     let saved = [RAX, RBX, RSI, RDI, R8, R9, R10, R11]
     for r in saved { a.push(r) }
@@ -548,10 +607,16 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
     a.imm(RCX, NAME_NOWHERE.to_i64())
     // what begins with a digit may be a number, by which properties are not kept as names
     text_units(mut a, l, vm.jit.flat, RSI, R11)
-    a.load16(RSI, mem(RSI, 0))
-    a.sub_i(RSI, 48)
-    a.cmp32_i(RSI, 10)
+    a.load16(RDI, mem(RSI, 0))
+    a.sub_i(RDI, 48)
+    a.cmp32_i(RDI, 10)
     a.jcc(CC_AE, out)
+    a.load32(RCX, mem(R11, l.s_len.to_i32()))
+    a.call_to(digits)
+    a.cmp32_i(RCX, -1)
+    a.jcc(CC_E, out)
+    a.or32_i(RCX, NAME_INDEX.cast_signed())
+    a.jmp(out)
     a.bind(long)
     a.imm(RCX, 0xFFFFFFFF)
     a.bind(out)
@@ -560,7 +625,7 @@ priv fn Vm.jit_shared_find(vm: Vm, mut a: Asm) {
 }
 
 /// With `keys`, the object's own properties are looked through when the table does not tell; objects without a shape have theirs looked through anyway.
-priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bool) {
+priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Option<(u64, u32)>) {
     let l = vm.jit.layout
     let other = a.label()
     let miss = a.label()
@@ -794,13 +859,40 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     a.shr_i(RCX, 32)
     a.jmp(again)
     a.bind(shaped)
-    if !keys {
+    let special = if keys is .Some(_) { a.label() } else { miss }
+    if !(keys is .Some(_)) {
         a.cmp32_mi(mem(RAX, l.o_shape.to_i32()), DICT_BIT.to_i32())
         a.jcc(CC_B, miss)
     }
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
-    a.jcc(CC_NE, miss)
+    a.jcc(CC_NE, special)
     if sets { vm.jit_shared_search(mut a, LOOK_SET) } else { a.pop(RSI); a.jmp_to(vm.jit.look_up) }
+    if keys is .Some((digits, array)) {
+        a.bind(special)
+        // (a name may be an index of an array)
+        if is_power(l.obj_size) {
+            a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_array.to_u8())
+            a.jcc(CC_NE, miss)
+            a.shr_i(RCX, 32)
+            if sets { a.and32_i(RCX, (~NAME_SET).cast_signed()) }
+            a.cmp32_i(RCX, NAME_SYMBOL.to_i32())
+            a.jcc(CC_AE, miss)
+            a.imul_i(RCX, RCX, l.str_size.to_i32())
+            a.add_m(RCX, mem(R15, l.v_strs))
+            a.load64(RSI, mem(RCX, l.s_own.to_i32()))
+            a.load32(RCX, mem(RCX, l.s_len.to_i32()))
+            a.call_to(digits)
+            a.cmp32_i(RCX, -1)
+            a.jcc(CC_E, miss)
+            a.mov(RDX, RAX)
+            a.sub(RAX, R13)
+            let n: u8 = 0
+            while (1u32 << n.to_u32()) < l.obj_size { n += 1 }
+            a.shr_i(RAX, n)
+            a.pop(RSI)
+            a.jmp(array)
+        }
+    }
     a.bind(miss)
     if !sets { a.store64_i(mem(R15, WORDS_GETTER * 8), 0) }
     a.imm(RAX, 0)
