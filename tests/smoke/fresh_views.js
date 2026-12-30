@@ -35,6 +35,27 @@ for (const K of KINDS) {
   assert.throws(() => mix(other), TypeError);
 }
 
+// views on the buffers of other views, asked for at once
+{
+  const again = (a) => new DataView(a.buffer, a.byteOffset, a.byteLength);
+  const bytes = (v) => new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  const whole = (n) => new DataView(new Uint8Array(n).buffer);
+  const a = new Uint8Array([1, 2, 3, 4]), part = new Uint16Array(new ArrayBuffer(16), 4, 3), shared = new Uint8Array(new SharedArrayBuffer(8), 1, 4), tracking = new Uint8Array(new ArrayBuffer(8, { maxByteLength: 16 }), 2);
+  for (let i = 0; i < 3000; i++) {
+    const x = i < 1500 ? a : [a, part, shared, tracking, Buffer.from('abcdef')][i % 5];
+    const v = again(x), b = bytes(v);
+    assert.strictEqual(`${v.byteOffset} ${v.byteLength} ${b.length} ${v.buffer === x.buffer} ${b.buffer === x.buffer}`, `${x.byteOffset} ${x.byteLength} ${x.byteLength} true true`);
+    if (x === a) assert.strictEqual(v.getUint8(3) + b[0], 5);
+    assert.strictEqual(whole(i & 63).byteLength, i & 63);
+  }
+  tracking.buffer.resize(1);
+  assert.strictEqual(tracking.byteLength, 0);
+  assert.strictEqual(again(tracking).byteLength, 0);
+  const gone = new Uint8Array(4);
+  gone.buffer.transfer();
+  assert.throws(() => again(gone), { name: 'TypeError' });
+}
+
 // BigInt(number)
 {
   const make = (x) => BigInt(x);
