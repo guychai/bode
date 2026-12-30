@@ -79,6 +79,9 @@ node tools/jitfuzz.mjs --texts --count 300                # the same, mostly wit
 node tools/jitfuzz.mjs --lists --count 300                # the same, mostly with arrays made of others; after any change of lists.blood or jit_lists.blood
 node tools/jitfuzz.mjs --bigints --count 300              # the same, mostly with BigInts; after any change of bigint.blood or jit_big.blood
 node tools/jitfuzz.mjs --views --count 300                # the same, mostly with numbers in the bytes of DataViews; after any change of jit_dataview.blood
+node tools/jitfuzz.mjs --bound --count 300                # the same, mostly with bound functions and `f.call(...)`; after any change of calls
+node tools/jitfuzz.mjs --names --count 300                # the same, mostly with `for…in`; after any change of key_lists.blood
+node tools/jitfuzz.mjs --spreads --count 300              # the same, mostly with objects made of others: spreads, `Object.assign`, the rest in a pattern; after any change of how objects are made
 node tools/jitfuzz.mjs --every --count 100                # the same, where machine code compares what it believes with what is so before each instruction (BODE_JIT=check:2)
 node tools/jitfuzz.mjs --jit twinless --count 100         # the same where the system does not let code be mapped twice; `small` with little memory for code; --kinds 92,150 takes only these patterns
 node tools/promisefuzz.mjs --count 100                    # random programs of promises and async functions, likewise; after any change of jobs or `await`

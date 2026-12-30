@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --kinds 92,150] [--every] [--jit WORDS] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --spreads | --kinds 92,150] [--every] [--jit WORDS] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -13,7 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--kinds', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -36,7 +36,7 @@ const only = args.includes('--only') ? new Set(option('--only').split(',').map(N
 const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
-const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -144,6 +144,35 @@ class Maker {
     for (let i = 0; i < n; i++) out += this.statement(d);
     return out;
   }
+  /** Loops over the names of objects of many shapes and kinds, which get and lose some meanwhile, as do their prototypes. */
+  forNames(d, pad) {
+    const r = this.r, over = () => r.of(['w', 'w', 'w', 'ALIKE[j % 24]', 'ALIKE[j % 24]', 'ALIKE[j & 3]', 'o', 'arr', 'MIXED[j % 11]', 'inst', '{ a: j, b: x, ["c" + (j & 7)]: 1 }', 'new ShapeMaker(j)', 'Object.create(w)']), key = () => r.of(['k', 'k', 'k', '"p1"', '"p2"', '"late"', '"n" + (j & 7)', 'j & 3']);
+    const step = () => r.of([() => `n += k.length`, () => `t += k`, () => `t += typeof ${over()}?.[k]`, () => `if (HAS(w, k)) n++`, () => `if (Object.hasOwn(w, k)) n += 2`, () => `if (k in w) n += 3`, () => `n = (n * 3 + (v[k] | 0)) | 0`, () => `if (n++ % ${r.of(['5', '17'])} === 2) delete w[${key()}]`, () => `if (n++ % 7 === 2) w[${key()}] = ${r.of(['j', '"text"', 'undefined', '{}'])}`,
+      () => `if (n++ % 9 === 1) break`, () => `if (n++ % 6 === 1) continue`, () => `for (const q in ${over()}) { t += q; ${r.of(['', 'if (q === k) break;', 'n++;'])} }`, () => `to[k] = v[k]`, () => `if (n++ === 40) ${r.of(['Object.defineProperty(w, k, { enumerable: false, configurable: true })', 'ShapeMaker.prototype.above = 1', 'delete ShapeMaker.prototype.above', 'Object.setPrototypeOf(w, { p1: 1, up: 2 })', 'Object.freeze(w)'])}`])();
+    const all = Array.from({ length: 1 + r.int(3) }, step);
+    return `${pad}{ let n = 0; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { try { const w = ${r.of(['SHAPE(j % 24)', 'SHAPE(j % 24)', 'SHAPE(j & 1)', 'new ShapeMaker(j)', '{ p1: 1, p2: 2, p3: 3 }', 'ALIKE[j % 24]'])}, v = ${over()}, to = {}; let t = ""; for (const k in v) { ${all.join('; ')}; } if (j % 10 === 0 || j < 5) log(t + Object.keys(to).join()); } catch (e) { log(e.name ?? e); } } log(n); delete ShapeMaker.prototype.above; }\n`;
+  }
+  /** Objects made of others: spreads before, between and after properties of the same names, `Object.assign` and the rest in a pattern, and what is in them right after. */
+  spreads(d, pad) {
+    const r = this.r, name = () => r.of(['p', 'p', 'q', 'u']), v = () => r.of(['j', 'j * 1.5', '-0', '(j + 1) | 0', 'x', 'undefined', 'null', '{ a: j, b: 1 }', '{ b: j, a: 2, z: 3 }', 'one', 'two', '"t"', 'j & 1 ? one : j']);
+    const from = () => r.of(['one', 'one', 'two', 'two', 'j & 1 ? one : two', 'few[j % 4]', 'o', 'null', '{ p: j }', `{ ${name()}: ${v()}, ${name()}: ${v()} }`, 'a']);
+    const part = () => r.of([() => `...${from()}`, () => `...${from()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `${name()}: ${v()}`, () => `[${r.of(['"p"', 'key', 'j & 1 ? "q" : "u"'])}]: ${v()}`, () => `get w() { return j; }`])();
+    const made = () => `{ ${Array.from({ length: 2 + r.int(4) }, part).join(', ')} }`, read = () => `a.${name()}`;
+    const make = () => r.of([made, made, made, () => `Object.assign(${made()}, ${from()})`, () => `Object.assign(${made()}, ${from()}, ${made()})`, () => `(({ ${name()}, ...rest }) => rest)(${made()})`, () => `(({ p, q, ...rest }) => ({ p: ${v()}, ...rest, q, ...${from()} }))(${made()})`,
+      () => `Object.defineProperty(${made()}, "p", { value: ${v()} })`, () => `new (class extends Made { p = ${v()}; ${r.of(['q', 'u', 'p'])} = ${v()}; constructor(...l) { super(...l); this.${name()} = ${v()}; } })(${v()})`])();
+    const use = () => r.of([() => `n += Number(${read()}) || 1`, () => `n += ${read()}?.a | 0`, () => `n += ${read()}?.b | 0`, () => `t += typeof ${read()} + ${read()}`, () => `if (Object.is(${read()}, -0)) n += 7`, () => `a.${name()} = ${v()}`, () => `t += ${read()}?.z`, () => `Object.assign(a, ${from()})`, () => `delete a.${name()}`])();
+    const all = Array.from({ length: 2 + r.int(5) }, use).map((u) => `${u};`).join(' ');
+    return `${pad}{ class Made { p = 1; constructor(q) { this.q = q; } } const few = [{ p: 1 }, { q: 2, p: 0.5 }, {}, { u: { b: 5 }, p: { z: 1, a: 9 } }], one = { p: ${v().replaceAll('j', '3').replace(/one|two/, '4')}, q: { b: 8, a: 6 } }, two = { u: -0, p: { b: 7, a: 5 }, q: 2.5 }; let n = 0, key = "q";
+      for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { let t = ""; try { const a = ${make()}; ${all} if (j < 5 || j % 20 === 0) log(t, a); } catch (e) { log(e.name ?? e); } } log(n); }\n`;
+  }
+  /** Functions bound to others and to `call`, called with all sorts of values; some are another one in each round. */
+  bound(d, pad) {
+    const r = this.r, v = () => r.of(['o', 'o', 's', 'arr', 'j', 'x', 'null', 'undefined', '"p"', '"q"', '1', 'j & 1 ? "p" : "z"', 'MIXED[j % 11]', '[j, 2]', 'inst']), args = () => Array.from({ length: r.int(4) }, v).join(', ');
+    const f = () => r.of(['b', 'b', 'b', 'BOUND[j % 14]', 'BOUND[j & 1]', `BOUND[${r.int(14)}]`]), use = () => r.of([() => `${f()}(${args()})`, () => `${f()}(${args()})`, () => `${f()}(${v()}, ${v()})`, () => `NATIVES[${r.of(['j % 7', String(r.int(7)), String(r.int(7))])}].call(${args()})`, () => `f(${args()})`])();
+    const step = () => r.of([() => `log(${use()})`, () => `z = ${use()}`, () => `if (${use()}) c++`, () => `log(typeof ${use()}, ${use()})`, () => `b = BOUND[${r.of(['j % 14', String(r.int(14))])}]`, () => `const w = Function.prototype.call.bind(NATIVES[${r.int(7)}]); log(w(${args()}))`])();
+    const all = Array.from({ length: 1 + r.int(3) }, () => `try { ${step()}; } catch (e) { log(e.name ?? e); }`);
+    return `${pad}{ let b = BOUND[${r.int(14)}]; const f = ${r.of(['BOUND', 'NATIVES'])}[${r.int(7)}]; for (let j = 0; j < ${r.of([12, 50, 200])}; j++) { ${all.join(' ')} } }\n`;
+  }
   /** What a search finds in lists that were filled from places where values of several types were, one after the other. */
   searched(d, pad) {
     const r = this.r, none = () => r.of(['null', 'null', 'undefined', 'undefined', 'true', 'false', 'k > 2', 'NaN', '-0', 'x']), thing = () => r.of(['{ k }', '"s" + k', 'k', 'k / 2', '[k]', 'o', 's', 'box.nothing', '3n']);
@@ -156,6 +185,9 @@ class Maker {
     if (!KINDS && r.chance(BIGINTS && d < 2 ? 0.6 : 0.02)) return this.bigints(d, pad);
     if (!KINDS && r.chance(VIEWED && d < 2 ? 0.6 : 0.02)) return this.dataViews(d, pad);
     if (!KINDS && r.chance(LISTS && d < 2 ? 0.25 : 0.02)) return this.searched(d, pad);
+    if (!KINDS && r.chance(BOUND && d < 2 ? 0.6 : 0.02)) return this.bound(d, pad);
+    if (!KINDS && r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
+    if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
     const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? 139 + r.int(4) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 154);
     switch (pick) {
       case 0: case 1: case 2: return `${pad}${r.of(['x', 'y', 'c'])} = ${this.num()};\n`;
@@ -1083,6 +1115,10 @@ require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { co
 const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
+function ShapeMaker(i) { this.p1 = i; if (i & 1) this.p2 = i; if (i & 2) this.p3 = i; this["q" + i % 5] = i; } ShapeMaker.prototype.method = function () {}; Object.defineProperty(ShapeMaker.prototype, "method", { enumerable: false });
+const SHAPE = (i) => { const o = i % 9 === 8 ? { 5: 1, 1: 2 } : i % 7 === 6 ? Object.create(null) : {}; for (let k = 0; k < i % 5; k++) o["p" + (i * 3 + k) % 7] = k; o["s" + i] = i; return o; }, ALIKE = Array.from({ length: 24 }, (_, i) => SHAPE(i)), HAS = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+const NATIVES = [Object.prototype.hasOwnProperty, Object.prototype.toString, String.prototype.charCodeAt, Array.prototype.slice, Array.prototype.indexOf, Math.max, Object.is];
+const BOUND = [...NATIVES.map((f) => Function.prototype.call.bind(f)), Function.prototype.call.bind(function (a) { return typeof this + typeof a; }), Function.prototype.call.bind(work), Math.max.bind(null, 3), Object.is.bind(null), Object.keys.bind(Object), Function.prototype.call.bind(Function.prototype.call), Function.prototype.apply.bind(Math.min, null)];
 const noNaN = (x) => { x = Number(x); return x === x ? x : 0; };
 // (the last four may be gone or too short)
 const LONGER = new ArrayBuffer(32, { maxByteLength: 64 }), DATAS = [new DataView(new ArrayBuffer(32)), new DataView(new ArrayBuffer(48), 5, 32), new DataView(new SharedArrayBuffer(40), 8), new DataView(new ArrayBuffer(9), 1),

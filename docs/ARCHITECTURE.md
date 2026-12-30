@@ -173,7 +173,9 @@ several runs, taking turns). Measure before and after a change to anything below
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+  code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
+  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -1490,6 +1492,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_layout` | Finds out at start-up where Blood puts the fields that machine code touches |
 | `jit_state` | What is known while translating: slots, types, registers, facts, exits |
 | `jit_exits` | The exits of machine code that exists, packed |
+| `jit_pack`, `jit_notes` | What later pieces of code need, packed: ways nobody has taken yet, versions, functions that are part of others; how much memory all notes take, for the log |
 | `jit_compile` | Walking the code, versions of it, where paths meet |
 | `jit_ops`, `jit_alloc`, `jit_iter` | The instructions: arithmetic, properties, elements, calls; making objects, functions, scopes and arrays; iteration and handlers |
 | `jit_table` | Properties of objects of many shapes, and keys that are worked out: one table that all code shares |
@@ -1524,10 +1527,18 @@ instruction: it writes the values it has in registers to their places (their *ho
 
 **Code that is only made when it is needed** (`Jc.lazy`). Most exits are never taken, and used to be more than half of all machine code. An exit is therefore only a jump
 to `lazy_way` in the shared code, and a note in `vm.jit.exits` of what it has to write home, packed to about 20 bytes (`jit_exits.blood`). The first time it is taken, `jit_write_exit` writes its code and
-turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.later`,
-`late_slots` and `late_facts` keep the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
+turns the jump there. In the same way the code of a branch, or of the way of an instruction (see "Ways"), is made when it is first taken (`jit_go_way`): `JitState.ways`
+keeps the state it begins with, so the code is as good as if it had been made with the rest. Most of a function is never run, and most of a function that became a part of another one even less so: for these, see "Calls without a call". A
 return to a function that the interpreter had called goes to `home`, which needs no step either. All of this writes into code that exists, and so needs its second
 address (see "Memory"); without one everything is made at once, as before.
+
+**Notes are packed** (`jit_pack.blood`). A large program has several times as much of them as machine code: for TypeScript on a large project 367 MB beside 53 MB. So what a piece leaves for those that may
+follow is written as bytes when it is done (`jit_end`), about 90 for a way, and only what the next piece needs is unpacked: its way (`WayTable.read`), the functions around that one (`jit_open_body`,
+which stay unpacked until there is a piece for another function, `jit_turn_of`), and of a version what it expects, when a path comes to its instruction (`JitFun.open`). Code that translates only ever sees the unpacked form; `Jc.bodies` has all functions of the
+code, `Jc.opened` those that are unpacked. Do not keep places in one of the packed lists beyond a piece, except for the number of a way.
+
+**When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
+it smaller by a step each time: less of other functions gets into one, and it takes more calls until a function grows. When filling it takes its time, that goes back by a step.
 
 **Versions.** A path is compiled with what is known on it: types and places of all slots, and facts (`CA_*`) such as "local 3 has
 shape 41" or "its elements are at r9, r10 of them". Types that are not known are guessed from the values the frame holds at that
@@ -1710,7 +1721,8 @@ are made in one go; the parts that are constants are copied, and plain methods a
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
 
-**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
+**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
