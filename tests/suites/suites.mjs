@@ -139,4 +139,6 @@ export const SUITES = {
   built: { off: true, version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh']], limit: 900 },
   testers: { off: true, version: 'ava, tap, jest, vitest ...', files: 'testers', run: [['program', 'run.sh']], limit: 600 },
   runners: { off: true, version: 'TypeScript, bundlers, watchers', files: 'runners', run: [['program', 'run.sh']], limit: 600 },
+  data: { off: true, version: 'libraries for databases', files: 'data', run: [['program', 'run.sh']], limit: 600 },
+  net: { off: true, version: 'servers and clients of many protocols', files: 'net', run: [['program', 'run.sh']], limit: 600 },
 };

@@ -1,0 +1,1 @@
+import { sqliteTable, integer, text, index } from "drizzle-orm/sqlite-core"; export const u = sqliteTable("u", { id: integer().primaryKey(), name: text().notNull().default("x") }, (t) => [index("i").on(t.name)]);
