@@ -16,6 +16,18 @@ refused(['--input-type=x', '-e', '1'], '--input-type');
 assert.ok(run(['--dns-result-order=x', '-e', '1']).stderr.includes("The argument '--dns-result-order' must be one of: 'verbatim', 'ipv4first', 'ipv6first'. Received 'x'"));
 refused(['--experimental-default-type=module', '-e', '1'], 'bad option');
 assert.strictEqual(run(['--disable-proto=x', '-e', '1']).status, 12);
+refused(['--no-no-addons', '-e', '1'], 'bad option: --no-no-addons');
+refused(['--expose-gc=1', '-e', '1'], 'illegal value for flag --expose-gc=1 of type bool');
+// a switch with nothing behind its `=` is on
+assert.strictEqual(run(['--permission=', '--allow-fs-read=*', '-p', 'process.permission.has("fs.write")']).stdout, 'false\n');
+assert.strictEqual(run(['-p', 'process.permission?.has("fs.write")'], { NODE_OPTIONS: '--permission= --allow-fs-read=*' }).stdout, 'false\n');
+
+// arguments that are no UTF-8, and an empty HOME
+{
+  const r = spawnSync('/bin/sh', ['-c', `"$0" -p 'process.argv[1]' "$(printf 'a\\377\\376b')"`, process.execPath], { encoding: 'utf8', env });
+  assert.strictEqual(r.stdout, 'a\ufffd\ufffdb\n', r.stderr);
+  assert.strictEqual(run(['-p', 'JSON.stringify(os.homedir())'], { HOME: '' }).stdout, '""\n');
+}
 assert.strictEqual(run(['--title=named', '-p', 'process.title']).stdout, 'named\n');
 
 // the exit code is a number for listeners, however it was set
