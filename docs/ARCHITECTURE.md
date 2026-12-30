@@ -540,6 +540,9 @@ for them, `C`.
 - **Names of scripts:** the lexer notes where `//# sourceURL=` and `//# sourceMappingURL=` stand (`Ast.url_at`, `map_at`), so
   a text that only looks like one, in a string say, is none. A script has the name it was compiled with and, if it gives
   itself one, a `url`: traces show that, without the offsets that `vm.Script` was given.
+- **Our JavaScript for what is C++ or V8 in Node** (SQLite, WebAssembly, addons, messages, Intl) is not in traces, or only as `new NumberFormat (<anonymous>)`:
+  `veil_of` in `node_bind.blood` says which modules. So an uncaught error of theirs shows the program's line. Single functions that only make errors are
+  hidden with `hideStackFrames`. Errors for callbacks are made with `lateException`, without frames, as the event loop has none that say anything.
 
 ## Web APIs and newer library modules
 
