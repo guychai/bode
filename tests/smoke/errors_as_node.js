@@ -82,6 +82,22 @@ assert.strictEqual(frameOf(() => { class A { a = null.x; } new A(); }), '<instan
 assert.throws(() => { null[Symbol.iterator]; }, { message: 'object null is not iterable (cannot read property Symbol(Symbol.iterator))' });
 assert.throws(() => { let a; a[Symbol.iterator](); }, { message: 'undefined is not iterable (cannot read property Symbol(Symbol.iterator))' });
 
+// functions made of texts: the constructor is in the stack, and the parameters are a text of their own
+const second = (f) => { try { f(); } catch (e) { return e.stack.split('\n').slice(0, 2).join('\n'); } };
+const AsyncFunction = (async () => {}).constructor, GeneratorFunction = (function* () {}).constructor;
+assert.strictEqual(second(() => new Function('a', '}{')), "SyntaxError: Unexpected token '{'\n    at new Function (<anonymous>)");
+assert.strictEqual(second(() => Function('(')), "SyntaxError: Unexpected token '}'\n    at Function (<anonymous>)");
+assert.strictEqual(second(() => new AsyncFunction('}{')), "SyntaxError: Unexpected token '{'\n    at new AsyncFunction (<anonymous>)");
+assert.strictEqual(second(() => (0, eval)('}{')), "SyntaxError: Unexpected token '}'\n    at eval (<anonymous>)");
+assert.strictEqual(second(() => Function.prototype.toString.call(1)), "TypeError: Function.prototype.toString requires that 'this' be a Function\n    at Number.toString (<anonymous>)");
+for (const F of [Function, AsyncFunction, GeneratorFunction]) {
+  for (const params of ['a b', ') {', 'a) { return 1 } function b(']) assert.throws(() => new F(params, '1'), { name: 'SyntaxError', message: 'Arg string terminates parameters early' });
+  assert.throws(() => new F('/*', '*/){'), { name: 'SyntaxError', message: 'Unexpected end of arg string' });
+  assert.strictEqual(new F('a = ")", b //', 'c = /\\)/', 'return a').length, 0);
+}
+const refused = "for (const f of [async () => {}, function* () {}, async function* () {}, () => {}]) try { f.constructor('1'); console.log('made'); } catch (e) { console.log(e.name); }";
+assert.strictEqual(run('--disallow-code-generation-from-strings', '-e', refused).stdout, 'EvalError\n'.repeat(4));
+
 // a worker's error keeps what it was
 const { Worker } = require('node:worker_threads');
 new Worker(path.join(dir, file('w.cjs', 'throw new RangeError("q")'))).on('error', (e) => {

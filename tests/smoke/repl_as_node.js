@@ -25,5 +25,18 @@ const { setTimeout: wait } = require('node:timers/promises');
   assert.ok(!last.includes('\x1b[90m'), JSON.stringify(last));
   has(await typed('\r'), number(2));
   r.close();
+
+  // errors: the frame of the input itself is left out, but where it was awaited
+  const lines = async (text) => {
+    const input = new PassThrough(), output = new PassThrough().setEncoding('utf8');
+    const r = repl.start({ prompt: '', input, output, terminal: false });
+    input.write(`${text}\n`);
+    await wait(100);
+    r.close();
+    return output.read().trimEnd().split('\n').map((l) => l.replace(/REPL\d+:\d+:\d+/, 'REPL'));
+  };
+  assert.deepStrictEqual(await lines("Promise.reject(new Error('r')); 0"), ['0', 'Uncaught Error: r']);
+  assert.deepStrictEqual(await lines("await Promise.reject(new Error('w'))"), ['Uncaught Error: w', '    at REPL']);
+  assert.deepStrictEqual(await lines("function f() { throw new Error('f'); } f()"), ['Uncaught Error: f', '    at f (REPL)']);
   console.log('ok');
 })();
