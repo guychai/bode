@@ -143,6 +143,34 @@ async function details() {
   server.close();
 }
 
+/** Whoever writes a context, a socket or a server to a log writes no key and no secret with it. */
+async function logs() {
+  const crypto = require('crypto'), { inspect } = require('util');
+  const ticketKeys = crypto.randomBytes(48), secrets = [Buffer.from(crypto.createPrivateKey(key).export({ format: 'jwk' }).d, 'base64url')];
+  const ways = [(b) => b.toString('hex'), (b) => b.toString('base64'), (b) => `${[...b]}`, (b) => [...b.subarray(0, 16)].map((x) => x.toString(16).padStart(2, '0')).join(' ')];
+  const quiet = (what, thing, more = []) => {
+    const plain = (k, v) => (typeof v === 'bigint' || k === 'server' || k === '_server' ? undefined : v);
+    const shown = [JSON.stringify(thing, plain), inspect(thing), ...[false, true].map((all) => inspect(thing, { depth: 12, showHidden: all, getters: all, maxArrayLength: Infinity }))];
+    for (const secret of [...secrets, ...more]) for (const way of ways) shown.forEach((text, i) => assert.ok(!text.includes(way(secret)), `${what} ${i}`));
+  };
+  quiet('context', tls.createSecureContext({ key, cert: read('sha256.pem'), ticketKeys }), [ticketKeys.subarray(16), ticketKeys.subarray(16, 32)]);
+  const server = tls.createServer({ key, cert: read('sha256.pem') }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const accepted = once(server, 'secureConnection');
+  const socket = tls.connect({ port: server.address().port, host: '127.0.0.1', servername: 'a.test', ca });
+  socket.on('keylog', (line) => secrets.push(Buffer.from(`${line}`.trim().split(' ')[2], 'hex')));
+  await once(socket, 'secureConnect');
+  const [other] = await accepted;
+  assert.ok(secrets.length > 4);
+  quiet('client', socket);
+  quiet('accepted', other);
+  quiet('server', server);
+  other.end();
+  socket.end().resume();
+  server.close();
+  for (const own of [crypto.createECDH('prime256v1'), crypto.getDiffieHellman('modp14')]) { own.generateKeys(); quiet('exchange', own, [own.getPrivateKey()]); }
+}
+
 (async () => {
   await details();
   await comingBack();
@@ -150,5 +178,6 @@ async function details() {
   await lists();
   await messages();
   await keysFromElsewhere();
+  await logs();
   console.log('ok');
 })();

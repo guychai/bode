@@ -573,6 +573,9 @@ buffer marked with it, which protects the pools that short Buffers and strings s
 - **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
   over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
   blobs and temporary folders), which `Math.random()` gives away.
+- **What logs show**: programs log sockets, contexts and handles whole. Keys and secrets are therefore in private fields, to which
+  no getter of the object leads (`SecureContext`, `TLSWrap`, ECDH and DH), and a handle leads back to its socket by the symbol
+  `kOwner` only, or `JSON.stringify(socket)` would go round in circles.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with

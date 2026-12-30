@@ -162,6 +162,47 @@ async function longNames() {
   udp.close();
 }
 
+/** A NUL in the value of a header does not make other headers of its rest: such a message is refused. */
+async function nulls() {
+  const http2 = require('http2'), seen = [];
+  const values = ['a\0b', 'a\0\0x-admin\0yes\0\0', ['a', 'b\u0100c'], '\0', 'a\0', 'a\0\u0100\u0100'];
+  const server = http2.createServer((q, r) => {
+    seen.push(q.headers['x-n']);
+    assert.ok(!('x-admin' in q.headers));
+    r.stream.on('error', () => {});
+    if (q.url !== '/') r.setHeader('x-a', values[q.url.slice(1)]);
+    r.setHeader('x-last', 'z');
+    r.end();
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`);
+  const ask = async (headers) => { const q = client.request(headers).resume(); return (await once(q, 'response'))[0]; };
+  const refused = { code: 'ERR_HTTP2_STREAM_ERROR', message: /NGHTTP2_PROTOCOL_ERROR/ };
+  for (const [i, value] of values.entries()) {
+    await assert.rejects(ask({ ':path': '/', 'x-n': 'bad', 'x-a': value, 'x-b': 'z' }), refused);
+    // Node takes a NUL at the end of a sensitive value for the mark that it is one, and loses the header after it
+    if (process.versions.bode || !`${value}`.endsWith('\0')) await assert.rejects(ask({ ':path': '/', 'x-a': value, 'x-n': 'bad', [http2.sensitiveHeaders]: ['x-a'] }), refused);
+    await assert.rejects(ask({ ':path': `/${i}`, 'x-n': `${i}` }), refused);
+  }
+  assert.strictEqual((await ask({ ':path': '/', 'x-n': 'end' }))['x-last'], 'z');
+  assert.deepStrictEqual(seen, [...values.map((_, i) => `${i}`), 'end']);
+  client.close();
+  server.close();
+}
+
+/** Handles do not lead back to whoever has them, but by symbols: programs write their sockets and servers to logs as JSON. */
+async function asJson() {
+  const net = require('net'), server = net.createServer().listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const accepted = once(server, 'connection'), socket = net.connect(server.address().port, '127.0.0.1');
+  const [other] = await accepted;
+  for (const one of [server, socket, other]) assert.strictEqual(JSON.parse(JSON.stringify(one)).allowHalfOpen, false);
+  assert.strictEqual(process._getActiveHandles().filter((x) => x === server || x === socket || x === other).length, 3);
+  socket.destroy();
+  other.destroy();
+  server.close();
+}
+
 (async () => {
   debugLines();
   manySpaces();
@@ -169,6 +210,8 @@ async function longNames() {
   await groups();
   await unforeseen();
   await longNames();
+  await nulls();
+  await asJson();
   await schemes();
   console.log('ok');
 })();
