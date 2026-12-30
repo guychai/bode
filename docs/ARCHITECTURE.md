@@ -864,7 +864,8 @@ Node's tests find out whether there is cryptography.
 - **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
   (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
-  secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
+  secret, only on lengths. After a change compare random input with Node, with and without `--jitless` (`tests/smoke/long_numbers.js`).
+  From 16 words on (RSA, Diffie-Hellman) products are made in blocks of eight by eight words, whose sums stay in registers, and squares have code of their own.
 - **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
   of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a
   window for each digit and starts from a point with random coordinates, like the general method.
@@ -946,6 +947,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   on a system without such a file nothing is trusted until `ca` is given.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
+- **Certificates are read once** (`certOf()`, and `Recent` for the texts of `ca`): the same ones come with every connection, and in a short program
+  reading them again costs more than all arithmetic. Only what follows from their bytes alone is kept with them: their parts, names in the form in which they are compared, and
+  that the signature is that of a certain key. Times, revocation, purpose, level, blocked keys and trust are looked at for each connection.
+  So nothing of a `Cert` may ever be given to a program but copies (`tests/smoke/tls_kept_certs.js`).
 - **What stays with a connection or a session is a copy of its own** (`copyOf`): a small `Buffer` is a piece of a pool of
   64 KB and keeps all of it (`tests/smoke/tls_memory.js`).
 - **Handshakes run on the main thread**, as in Node, so those with large RSA keys hold up other connections.
@@ -1828,6 +1833,10 @@ interpreter, as a call of the getter that the table told, or by the shared code 
 a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
+A function has room for 60 pieces behind side exits, large ones for some more. One that is a part of many others would use that up for all of them, so that a piece which begins in a frame that was
+made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Where there is no piece, the
+interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
+
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
 Only usual ways get small functions as a part of the code (`Jc.rare`), as there is a limit to that. A loop that begins anew on an unusual way counts as a
@@ -1891,6 +1900,14 @@ turns into its target right on the stack (`jit_unbind`): the instruction stays t
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
 A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
 length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
+
+**Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
+- *Objects that are never made*, as nothing outside the function sees them: at most 2 % of the objects made in babel and eslint, 6 % in tsc and webpack, 17 % in prettier; at 11 ns each that is 0.3 % of the
+  time at best. Node without its own escape analysis allocates 3 to 20 % more in these programs and takes the same time.
+- *Closures that are never stored*: 14 ns each (Node 9 to 11), 0.4 to 0.7 % of the time.
+- *Property access where many shapes arrive*: 64 to 93 % of the looks into `vm.jit.places` come from places that met more than 8 shapes, and 99.6 to 99.9 % of them find their entry. A loop that reads one
+  property of 2 to 32 shapes takes 2.0 ns a round, of one shape 1.7 (Node 0.9 to 3.9, and 0.7). All instructions of properties together are roughly 13 % of the time in eslint, babel and prettier and 6 %
+  in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
 
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
@@ -2085,6 +2102,7 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 
