@@ -203,14 +203,6 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
   those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
   wait, `never` none; the suites have to pass with both.
-  The tree of a file goes at its second collection; functions called later are parsed again. That costs 15 to 50 ms in large programs, but to keep the trees while
-  functions are still compiled from them costs as much: 5 % more memory, and no time saved.
-- **Files are parsed ahead** (`ahead.blood`). The parser notes what a text asks for (`Ast.wants`), and one thread for the whole process finds and parses these files in the order in
-  which the program will come to them, up to 2 MB of source ahead. It is a guess and never changes what happens: the engine finds and reads each file as always, and takes
-  a tree only for the very same text, wrapper included. **Nothing the parser does may depend on the engine**, therefore, but for what `parse_text` is given. The thread is started by the first
-  file that asks for another one, and not at all where there is only one processor, under the permission model, and in workers.
-- The names of a file are looked up sixteen at a time (`Vm.names_ahead`), so that the processor fetches them from memory together.
-- A parser that only skips functions would win little: V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours that builds the whole tree, and in some files less.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
   still finds its tree. What the
@@ -219,6 +211,15 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   The bodies of most library functions are not even parsed before that: `tools/gen_lib.mjs` notes where they are (`lib_bodies`), as far as Node's
   parser agrees that they are whole. That works for functions in unindented lines and methods of classes and objects that start in one. With
   `BODE_DEV_LIB` all is parsed. An error in a library function therefore only shows when it is called.
+  Tried, and not worth it: keeping the trees until functions are no longer compiled from them (to parse functions again costs 15 to 50 ms in large programs, the trees 5 % more memory
+  and as much time); a parser that only skips functions (V8's reads 100 to 180 MB/s, at most 1.6 times as much as ours, which builds the whole tree); looking up the names of a
+  file sixteen at a time, so that the processor fetches them together (0.1 %).
+- **Loading files** costs more in the loader's own JavaScript than in the system: `node_paths.blood` normalizes paths and turns them into file URLs, and what is there is asked once while
+  the outermost `require` runs (`known` in `cjs/loader.js`), as in Node. All system calls of loading jsdom's 1100 files take 2 % of its time.
+- **Files are parsed ahead** (`ahead.blood`). The parser notes what a text asks for (`Ast.wants`), and one thread for the whole process finds and parses these files in the order in
+  which the program will come to them, up to 2 MB of source ahead. It is a guess and never changes what happens: the engine finds and reads each file as always, and takes
+  a tree only for the very same text, wrapper included. **Nothing the parser does may depend on the engine**, therefore, but for what `parse_text` is given. The thread is started by the first
+  file that asks for another one, and not at all where there is only one processor, under the permission model, and in workers.
 - **Natives for the library**: `node_fast.blood` reads and writes numbers and short strings in buffers, makes and
   slices them, takes chunks from descriptors, and sends text without a Buffer for it (`writeText`, and `writeParts` for several texts and
   Buffers in one system call). Each does the usual case and otherwise says that it did not: the
