@@ -49,6 +49,7 @@ const text = (s) => {
 const other = (x, r) => (r % 50 === 0 ? [x, { x }][1].x + 1 : x + 1);
 const mix = (x, y) => { x = (x + y) | 0; y ^= x; x = (x << 7) | (x >>> 25); return (x - y) | 0; };
 const own = range(40, (i) => 'w' + i), busy = new Function(`return function (x) { let ${own.map((n, i) => `${n} = x ^ ${i * 77}`).join()}; for (let i = 0; i < 2; i++) { ${own.map((n, i) => `${n} = (${n} + ${own[(i + 3) % 40]}) | 0;`).join(' ')} } return (${own.join(' ^ ')}) | 0; }`)();
+const check = (n, ...more) => (more.every((x, i) => x === (n ^ i)) ? '' : ' wrong ' + more);
 const fail = (v) => { throw Object.assign(new Error('x'), { v }); };
 function expected(lines, vars, rounds) {
   const v = range(vars, (i) => Math.imul(i + 1, 0x9e3779b1)); let h = 0.5;
@@ -76,8 +77,10 @@ function expected(lines, vars, rounds) {
 }
 for (let t = 0; t < 60; t++) {
   const vars = 8 + int(53), lines = plan(vars, 20 + int(60)), names = range(vars, (i) => 'v' + i);
-  const begin = `let ${names.map((n, i) => `${n} = ${Math.imul(i + 1, 0x9e3779b1)}`).join()}, h = 0.5;`, all = `[${names.join()}, h].join()`, body = lines.map(text).join('\n');
-  const plain = new Function('other', 'fail', 'mix', 'busy', `return function (n) { ${begin} for (let r = 0; r < n; r++) { ${body} } return ${all}; }`)(other, fail, mix, busy);
+  // Only the first 96 variables and temporaries of a function have a word. With as many others behind them, all temporaries and the functions that become a part of this one have none.
+  const more = t % 3 === 2 ? range(80 + int(40), (i) => 'm' + i) : [];
+  const begin = `let ${names.map((n, i) => `${n} = ${Math.imul(i + 1, 0x9e3779b1)}`).join()}, h = 0.5${more.map((n, i) => `, ${n} = n ^ ${i}`).join('')};`, all = `[${names.join()}, h].join()${more.length ? ` + check(n, ${more.join()})` : ''}`, body = lines.map(text).join('\n');
+  const plain = new Function('other', 'fail', 'mix', 'busy', 'check', `return function (n) { ${begin} for (let r = 0; r < n; r++) { ${body} } return ${all}; }`)(other, fail, mix, busy, check);
   const rounds = 300, want = expected(lines, vars, rounds);
   for (let k = 0; k < 4; k++) assert.strictEqual(plain(rounds), want, `program ${t}`);
   // pauses in the middle, where all has to be in the frame
