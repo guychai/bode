@@ -86,6 +86,15 @@ for (const apply of [(t, self, l) => Reflect.apply(t, self, l), (t, self, l) => 
 }
 // asynchronous functions and generators behind proxies
 {
+  // what is behind a proxy that has been revoked is null in messages
+  const { proxy, revoke } = Proxy.revocable({}, {}), text = (f) => { try { f(); } catch (e) { return e.message; } };
+  revoke();
+  for (const p of [proxy, new Proxy(proxy, {})]) {
+    assert.strictEqual(text(() => Reflect.apply(Function.prototype.apply, p, [])), 'Function.prototype.apply was called on null, which is an object and not a function');
+    assert.strictEqual(text(() => Map.prototype.get.call(p)), 'Method Map.prototype.get called on incompatible receiver null');
+  }
+}
+{
   const p = new Proxy(async (x) => x + 1, {}), g = new Proxy(function* (n) { yield n; yield* [1]; }, { apply: (t, _, l) => t(...l) });
   many((i) => same([...g(i)], [i, 1]));
   (async () => { let n = 0; for (let i = 0; i < 300; i++) n += await p(i); assert.strictEqual(n, 45150); console.log('ok'); })();
