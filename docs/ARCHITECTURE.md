@@ -852,6 +852,7 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_p256.blood` | P-256 by itself, as nearly every certificate and handshake uses it: numbers of four words, multiples of the base point from tables. Only verification (`vt_…`), which knows no secret, takes time that depends on its numbers |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
 | `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
 | `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
@@ -879,7 +880,8 @@ Node's tests find out whether there is cryptography.
   (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
   secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
-- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`). `mul_base` reads every entry of a
+- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
+  of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a
   window for each digit and starts from a point with random coordinates, like the general method.
 - **Not constant time**:
   - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
@@ -926,7 +928,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 | File | Contents |
 |---|---|
-| `src/tls_record.blood` | Protection of records: AES-GCM, ChaCha20-Poly1305, AES-CBC with HMAC; the PRF of TLS 1.2 and `HKDF-Expand-Label` |
+| `src/tls_record.blood` | Protection of records: AES-GCM (`GcmKey` of `crypto_cipher.blood`: what follows from a key is computed once for a connection), ChaCha20-Poly1305, AES-CBC with HMAC; the PRF of TLS 1.2 and `HKDF-Expand-Label` |
 | `src/node_tls.blood` | The binding (`sys` ids 400 to 439). One call seals or opens as much as there is; keys of a direction are kept by number, with their record counter |
 | `lib/internal/tls/engine.js` | `Connection`: one side as a machine that is given bytes and gives bytes. Records, alerts, key changes, renegotiation |
 | `lib/internal/tls/client.js`, `server.js` | The handshakes, as generators that ask for one message at a time |
@@ -963,11 +965,13 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   on a system without such a file nothing is trusted until `ca` is given.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
+- **What stays with a connection or a session is a copy of its own** (`copyOf`): a small `Buffer` is a piece of a pool of
+  64 KB and keeps all of it (`tests/smoke/tls_memory.js`).
 - **Handshakes run on the main thread**, as in Node, so those with large RSA keys hold up other connections.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
-- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, certificates with DSA, engines,
+- **Missing**: SRP, anonymous and NULL suites, ARIA and Camellia, certificates with DSA, engines,
   `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
 - To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
   the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
@@ -1300,13 +1304,17 @@ of the library is all that depends on the processor (`Shim.x64`); the rest of th
 | `napi_values`, `napi_objects`, `napi_buffers` | The functions, checking in the order Node does |
 | `napi_async.blood` | Asynchronous work, thread-safe functions, cleanup hooks: the main thread's side |
 | `napi_process.blood` | What the process has once for all engines, who owns the rest, and the end of an engine |
-| `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex |
+| `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex. References counted there (WebRTC does it) are noted, and the engine takes the notes over before it looks at a count or collects |
 | `napi_sys.blood` | The functions of libc used, reading and writing at addresses |
 
 Rules:
 
 - **Nothing an addon holds is an address of ours.** A `napi_value` is a place in the table of handles, a `napi_ref` a place
   with a generation. A wrong one gets `napi_invalid_arg`. (An address that should be the addon's own is believed.)
+- **What addons read behind the API.** koffi looks into the `napi_callback_info` for V8's arguments, and finds the arguments of a call from the first one. So the
+  information is a place in a block that can be read and leads to zeros (`napi_info`), and `napi_get_cb_info` puts all arguments side by side, whatever they
+  are and however many were asked for (`napi_place`). Addons made with napi-rs 1 name their asynchronous work by the address of a text instead of a value, which V8 takes for a
+  small integer (`Vm.napi_resource`).
 - **Handles** of a closed scope stay readable until the next collection. Some addons return a value of a scope they
   closed; it works in V8, so it has to work here.
 - **The bytes of a buffer never move while it lives**, as addons keep their addresses. A resizable buffer gets all its room
@@ -1321,8 +1329,8 @@ Rules:
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
-  like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll and signal, `uv_queue_work`, threads, mutexes and the
+  like, and what it says of the system (`lib/internal/addons_uv.js`). Files, streams, processes and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
 - External strings are copied, which the API allows and reports.
 
@@ -1338,7 +1346,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
   contexts is refused in a second engine with `ERR_DLOPEN_FAILED`, until the last engine that has it has ended.
 - **The end of a worker** (`Vm.last_calls`, then `cleanup` in `lib/internal/addons.js`). It begins when the program has ended and all its functions of C have returned, also after
   `terminate()`. Work in the pool is waited for and its callbacks run, then cleanup hooks and finalizers, with a small event loop of its own (`turn`) that
-  has nothing of the program in it. Then libraries are closed, and last the memory goes.
+  has nothing of the program in it. Then libraries are closed, and last the memory goes. A thread-safe function that a hook closes ends only after all hooks, as others may still
+  call it, and the thread of an engine that loaded addons takes no other worker: what the addon keeps in thread-local variables has to be new in each, as in Node.
 - A thread may be stopped while a function of C runs, which goes on until it returns. What the library notes down for it meanwhile must be complete, so these calls
   of JavaScript (`books` in `Vm.napi_host`) are not cut short by the stop.
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
@@ -1671,6 +1680,10 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
+of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
+nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
+
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
@@ -1998,7 +2011,7 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
 of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
 
@@ -2054,6 +2067,7 @@ What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Sl
 **Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
 it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
 Blood's (b_typed.blood), which copies from memory to memory as soon as no code of the program can run between two elements.
+One that machine code has just made has no object to look at while compiling: its shape says of which kind it is (`jit_typed_kind`).
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 
@@ -2096,8 +2110,9 @@ index of `Array.prototype`. The same holds for all that runs without being asked
 `lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
 kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
 has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
-A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. Callbacks for signals and the ends
-of children come last in a turn either way.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. The order within a turn is the same either
+way: first streams and sockets, then messages of other processes (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
+children and threads (`last` 2).
 
 ## Programs that hang
 
@@ -2131,6 +2146,10 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/suites/programs` holds programs of our own for the same runner: package managers, addons with binaries and from their sources, test tools, bundlers and runners of TypeScript,
+  databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
+  without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
+- What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
 - `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 

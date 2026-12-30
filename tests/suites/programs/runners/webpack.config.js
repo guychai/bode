@@ -1,0 +1,1 @@
+module.exports = { mode: 'production', target: 'node', devtool: 'source-map', entry: './src/main.ts', output: { path: '/tmp/webpack' }, resolve: { extensions: ['.ts', '.js'] }, module: { rules: [{ test: /ts$/, use: { loader: 'ts-loader', options: { transpileOnly: true } } }] } };

@@ -1,0 +1,1 @@
+module.exports = (g) => { g.registerTask('hi', function () { const done = this.async(); setTimeout(() => { g.log.writeln('hi there'); done(); }, 5); }); g.registerTask('bad', () => g.fail.warn('bad')); g.registerTask('default', ['hi']); };

@@ -803,6 +803,15 @@ priv fn Cipher.ctr_run(mut c: Cipher, mut b: [u8], wide: bool) needs { Native } 
     let i: u64 = 12
     while i > 0 { i = i - 1; b[i] = b[i] + 1; if b[i] != 0 { break } }
 }
+priv fn Cipher.raise(mut c: Cipher) {
+    c.raised = true
+    let g = Ghash { h0: c.gh.h0, h1: c.gh.h1, r0: c.gh.r0, r1: c.gh.r1, y0: c.gh.h0, y1: c.gh.h1 }
+    for i in 0..8u64 {
+        let p = g.finish()
+        for k in 0..16 { c.powers[i * 16 + k] = p[k ^ 15] }
+        g.block(0, 0)
+    }
+}
 /// The same as `gcm_auth`; `d` only has to be mutable to have an address.
 priv fn Cipher.gcm_run(mut c: Cipher, mut d: [u8]) needs { Native } {
     let at: u64 = 0
@@ -813,15 +822,7 @@ priv fn Cipher.gcm_run(mut c: Cipher, mut d: [u8]) needs { Native } {
         c.pend.clear()
     }
     let e = at + (d.len - at) / 16 * 16
-    if !c.raised {
-        c.raised = true
-        let g = Ghash { h0: c.gh.h0, h1: c.gh.h1, r0: c.gh.r0, r1: c.gh.r1, y0: c.gh.h0, y1: c.gh.h1 }
-        for i in 0..8u64 {
-            let p = g.finish()
-            for k in 0..16 { c.powers[i * 16 + k] = p[k ^ 15] }
-            g.block(0, 0)
-        }
-    }
+    if !c.raised { c.raise() }
     let y = c.gh.finish()
     aes_run(c.kit.ghash, mut c.hk, c.k.a.rounds, mut d[at..e], mut y, mut c.powers)
     c.gh.y1 = std.bytes.load_u64_be(y, 0)
@@ -839,6 +840,75 @@ pub fn Cipher.wipe(mut c: Cipher) {
     std.mem.volatile_zero_slice(mut c.j0)
     std.mem.volatile_zero(mut c.pend)
     c.poly = Poly1305 { r: [0; 5], h: [0; 5], s: [0; 16], buf: [0; 16], n: 0 }
+}
+
+/// What GCM needs of a key, for many messages of moderate length that are there as a whole, as the records of TLS are:
+/// what a `Cipher` works out for each of them costs more than a short message itself.
+pub struct GcmKey { kit: AesKit, rounds: u64, hk: [u8; 240], powers: [u8; 128] }
+/// None where the processor lacks the instructions.
+pub fn GcmKey.new(key: [u8], kit: AesKit) -> std.Option<GcmKey> {
+    if !kit.ready { return .None }
+    let zero: [u8; 12] = [0; 12]
+    let .Some(x) = Cipher.new(M_GCM, K_AES, true, key, zero, 16, 0) else { return .None }
+    let c = x
+    c.use_kit(kit)
+    c.raise()
+    let g = GcmKey { kit, rounds: c.k.a.rounds, hk: c.hk, powers: c.powers }
+    c.wipe()
+    .Some(g)
+}
+pub fn GcmKey.wipe(mut g: GcmKey) { std.mem.volatile_zero_slice(mut g.hk); std.mem.volatile_zero_slice(mut g.powers) }
+priv fn GcmKey.hash(mut g: GcmKey, mut d: [u8], mut y: [u8; 16]) needs { Native } {
+    let whole = d.len / 16 * 16
+    aes_run(g.kit.ghash, mut g.hk, g.rounds, mut d[0..whole], mut y, mut g.powers)
+    if whole == d.len { return }
+    let last: [u8; 16] = [0; 16]
+    for i in whole..d.len { last[i - whole] = d[i] }
+    aes_run(g.kit.ghash, mut g.hk, g.rounds, mut last, mut y, mut g.powers)
+}
+/// The tag of the ciphertext d, whose additional data are at most 16 bytes
+priv fn GcmKey.tag(mut g: GcmKey, nonce: [u8; 12], aad: [u8], mut d: [u8]) -> [u8; 16] needs { Native } {
+    let y: [u8; 16] = [0; 16]
+    let b: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(aad.len, 16) { b[i] = aad[i] }
+    g.hash(mut b, mut y)
+    g.hash(mut d, mut y)
+    std.bytes.store_u64_be_slice(mut b, 0, aad.len * 8)
+    std.bytes.store_u64_be_slice(mut b, 8, d.len * 8)
+    g.hash(mut b, mut y)
+    let mask: [u8; 16] = [0; 16]
+    let at = counter(nonce, 1)
+    aes_run(g.kit.ctr, mut g.hk, g.rounds, mut mask, mut at, mut g.powers)
+    xor16(mut y, mask)
+    y
+}
+priv fn counter(nonce: [u8; 12], n: u8) -> [u8; 16] {
+    let c: [u8; 16] = [0; 16]
+    for i in 0..12 { c[i] = nonce[i] }
+    c[15] = n
+    c
+}
+/// The key stream over d, which is far from the 2^36 bytes that GCM can take
+priv fn GcmKey.stream(mut g: GcmKey, nonce: [u8; 12], mut d: [u8]) needs { Native } {
+    let at = counter(nonce, 2)
+    let whole = d.len / 16 * 16
+    aes_run(g.kit.ctr, mut g.hk, g.rounds, mut d[0..whole], mut at, mut g.powers)
+    if whole == d.len { return }
+    let k: [u8; 16] = [0; 16]
+    aes_run(g.kit.ctr, mut g.hk, g.rounds, mut k, mut at, mut g.powers)
+    for i in whole..d.len { d[i] = d[i] ^ k[i - whole] }
+}
+/// Encrypts d where it lies, and answers with the tag.
+pub fn GcmKey.seal(mut g: GcmKey, nonce: [u8; 12], aad: [u8], mut d: [u8]) -> [u8; 16] needs { Native } requires aad.len <= 16 {
+    g.stream(nonce, mut d)
+    g.tag(nonce, aad, mut d)
+}
+/// Decrypts d where it lies; false, and d as it was, when the tag is wrong.
+pub fn GcmKey.open(mut g: GcmKey, nonce: [u8; 12], aad: [u8], mut d: [u8], tag: [u8]) -> bool needs { Native } requires aad.len <= 16 {
+    let want = g.tag(nonce, aad, mut d)
+    if tag.len != 16 || !std.crypto.ct_eq(want, tag) { return false }
+    g.stream(nonce, mut d)
+    true
 }
 
 // ---- key streams
