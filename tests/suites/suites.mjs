@@ -8,6 +8,7 @@
 //                  report each test; `tape` and `tap`, whose output is TAP, and `printed`, any other command that prints it; `gyp`, node-gyp; `marks`, a command that marks tests with ✓ or ×, found by the
 //                  pattern `marks` with the groups `id` and `mark`, or `pass`, which is there when it passed; `program`, a script of tests/suites/programs, of which all that it prints is compared; and `plain`, a command that only counts by how it ends
 //   off            only run when it is named: what differs has not been looked into yet, or the suite takes too long
+//   random         what is random in the names of tests, for which `*` is put
 //   env, limit     more of the environment; seconds for the whole suite (300)
 
 /** Dependencies are taken as they were on this day. */
@@ -378,7 +379,7 @@ export const SUITES = {
   nest: { off: true, version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (its part in Rust is the one that npm has)
   rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
-    prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']] },
+    prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']], random: /(?<=> generates )\w+(?= from the cache)/ },
   // (the program in Go is the one that npm has)
   esbuild: { off: true, version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
     prepare: [['sh', '-c', 'cp .of-npm/node_modules/@esbuild/linux-x64/bin/esbuild esbuild && echo "exports.buildBinary = () => require(\'path\').join(__dirname, \'../esbuild\')" >> scripts/esbuild.js']],
@@ -391,7 +392,7 @@ export const SUITES = {
   // (the runner itself: a runner of an older version starts it)
   playwright: { off: true, version: '1.66.1', repo: 'microsoft/playwright', commit: '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'tests/playwright-test/stable-test-runner'], ['sh', '-c', 'npm run build']],
     run: [['marks', 'node', './tests/playwright-test/stable-test-runner/node_modules/@playwright/test/cli', 'test', '--config=tests/playwright-test/playwright.config.ts', '--reporter=list', '--workers=4', 'basic.spec', 'runner.spec', 'fixtures.spec', 'worker-index', 'retry.spec', 'hooks.spec', 'expect.spec', 'loader.spec', 'shard.spec', 'exit-code']],
-    marks: /^ *(?<mark>[✓✘]) +\d+ (?<id>.*?)(?: \([\d.]+m?s\))?$/gm },
+    marks: /^ *(?<mark>[✓✘]) +\d+ (?<id>.*?)(?: \([\d.]+m?s\))?·*$/gm },
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
   'addons-more': { version: 'profilers, Neon, WebRTC ...', files: 'addons-more', run: [['program', 'run.sh']] },
