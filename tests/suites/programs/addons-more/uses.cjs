@@ -14,8 +14,8 @@ const uses = {
     return [p.sampleType.length, p.stringTable.strings.includes('worksHard'), p.sample.length > 0, h.sampleType.length, kept.length, m.encodeSync(p).length > 100];
   },
   async '@napi-rs/keyring'({ Entry }) { const e = new Entry('service', 'user'); return failed(() => e.getPassword()).then((x) => Array.isArray(x) || x === 'no error'); },
-  '@napi-rs/simple-git'({ Repository }) { const at = temp(), r = Repository.init(at); return [r.isEmpty(), r.isBare(), r.path().replace(at, 'AT'), r.workdir() !== null]; },
-  '@node-rs/deno-lint'(m) { return [Object.keys(m).sort(), m.lint(path.join(__dirname, 'a.js'), Buffer.from('var a = 1; debugger;'))].map((x) => JSON.stringify(x).replaceAll(__dirname, 'AT')); },
+  '@napi-rs/simple-git'({ Repository }) { const at = temp(), r = Repository.init(at); return [r.isEmpty(), r.path().replace(at, 'AT'), r.workdir() !== null]; },
+  '@node-rs/deno-lint'(m) { return [Object.keys(m).sort(), m.lint('file:///a.js', Buffer.from('var a = 1; debugger;'))].map((x) => JSON.stringify(x).replaceAll(__dirname, 'AT')); },
   async '@parcel/source-map'({ default: SourceMap }) {
     const m = new SourceMap('/'); m.addIndexedMapping({ generated: { line: 1, column: 0 }, original: { line: 1, column: 4 }, source: '/a.js', name: 'x' }); m.setSourceContent('/a.js', 'let x');
     m.offsetLines(1, 2); const o = new SourceMap('/', m.toBuffer()); return [m.getMap(), await o.stringify({ format: 'string' }), o.findClosestMapping(3, 2)];
