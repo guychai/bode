@@ -112,6 +112,7 @@ node tools/cryptofuzz.mjs --count 20                      # all algorithms of no
 node tools/wycheproof.mjs                                 # the published vectors of attacks on cryptography (Wycheproof: 70,000), against Node; parts of names choose files, as `ecdh rsa_oaep`; after changes there
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
+node tools/bench/servers.mjs --bin ./old --bin ./bode --bin node   # what a request costs a server, by kinds, Express and Fastify included (docs/SERVERS.md)
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```

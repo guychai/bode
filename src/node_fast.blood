@@ -230,11 +230,18 @@ pub fn Vm.send_text(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc, Nat
     vm.num(if r < 0 || r.to_u64() == bytes.len() { r } else { WROTE_SOME - r })
 }
 
+/// Bytes of this size go to the system from where they are, others are put together.
+const LARGE_PART: u64 = 4096
+/// (The system takes 1,024 parts at most.)
+const MOST_PARTS: u64 = 1000
+
 /// writeParts(fd, [text or bytes, encoding, …]): the same for several, which go out together.
 pub fn Vm.send_parts(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc, Native, std.Unsafe } {
     let .Obj(list) = vm.arg(base, argc, 1) else { return vm.num(-22) }
     let n = vm.dense_len(list)
     let out: Vec<u8> = []
+    // what comes from elsewhere: how much of `out` goes before it, where it is, its size
+    let large: Vec<(u64, u64, u64, u64)> = []
     let i: u64 = 0
     while i + 1 < n {
         let part = vm.dense_get(list, i)
@@ -244,46 +251,142 @@ pub fn Vm.send_parts(mut vm: Vm, base: u64, argc: u64) -> Value needs { Libc, Na
             if i == 0 { out = bytes } else { out.append_copy(bytes) }
         } else {
             let .Some((slot, off, len)) = vm.view_span(part) else { return vm.num(-22) }
-            let more: Vec<u8> = Vec.filled(len, 0u8)
-            more.copy_from_slice(0, vm.bufs.data[slot.to_u64()].view_of(), off, len)
-            out.append_copy(more)
+            if len >= LARGE_PART && large.len() < MOST_PARTS / 2 { large.push((out.len(), slot.to_u64(), off, len)) } else {
+                let at = out.len()
+                out.append_copy(Vec.filled(len, 0u8))
+                out.copy_from_slice(at, vm.bufs.data[slot.to_u64()].view_of(), off, len)
+            }
         }
         i += 2
     }
-    let r = sys_write(vm.int_arg(base, argc, 0).to_i32(), out.view_of(), -1)
-    vm.num(if r < 0 || r.to_u64() == out.len() { r } else { WROTE_SOME - r })
+    let fd = vm.int_arg(base, argc, 0).to_i32()
+    let all = out.len()
+    let r: i64 = 0
+    if large.len() == 0 { r = sys_write(fd, out.view_of(), -1) } else {
+        let parts: Vec<u8> = []
+        let from: u64 = 0
+        let count: i32 = 0
+        for (before, slot, off, len) in large {
+            if before > from { put_word(mut parts, Libc.address_of(mut out, 0, 0) + from); put_word(mut parts, before - from); count += 1; from = before }
+            put_word(mut parts, Libc.address_of(mut vm.bufs.data[slot], 0, 0) + off)
+            put_word(mut parts, len)
+            count += 1
+            all += len
+        }
+        if out.len() > from { put_word(mut parts, Libc.address_of(mut out, 0, 0) + from); put_word(mut parts, out.len() - from); count += 1 }
+        r = errno_of64(try Libc.writev(fd, mut parts, count))
+        keep_bytes(out)
+    }
+    vm.num(if r < 0 || r.to_u64() == all { r } else { WROTE_SOME - r })
 }
 
-/// headText(line, headers): the first line of a message and a line for each header, in an object of [name, value] pairs by name. Undefined
-/// if one of the values is neither text nor an integer.
+/// The headers that say something about the message itself, as `kTelling` in lib/_http_outgoing.js.
+const TELLING: [str; 7] = ["connection", "transfer-encoding", "content-length", "keep-alive", "date", "expect", "trailer"]
+
+/// Whether `u` is `want`, which is in lower case, but for the case of its letters.
+priv fn same_name(u: [u16], want: str) -> bool {
+    let w: [u8] = want
+    if w.len() != u.len() { return false }
+    for i in 0..u.len() { if (if u[i] >= 65 && u[i] <= 90 { u[i] + 32 } else { u[i] }) != w[i].to_u16() { return false } }
+    true
+}
+priv fn is_name(u: [u16]) -> bool {
+    for c in u { if c >= 128 || !is_token(c.to_u8()) { return false } }
+    u.len() > 0
+}
+/// What a header may have as its value where nobody is lenient: tabs, and all of Latin-1 but the control characters.
+priv fn is_header_text(u: [u16]) -> bool {
+    for c in u { if c < 32 && c != 9 || c == 127 || c > 255 { return false } }
+    true
+}
+
+priv fn digits_of(x: u64) -> u64 {
+    let n: u64 = 1
+    let rest = x / 10
+    while rest > 0 { n += 1; rest /= 10 }
+    n
+}
+/// Puts text where there is room for it. Where it ends.
+@inline
+priv fn put_units(mut to: Vec<u16>, at: u64, text: [u16]) -> u64 {
+    for i in 0..text.len() { to[at + i] = text[i] }
+    at + text.len()
+}
+
+/// headText(line, headers, told, plain): the first line of a message and a line for each header, in an object of [name, value] pairs by name; if it is
+/// `plain`, one of values by name, nobody has looked yet whether they are allowed. Undefined if there is anything that the library has to look at:
+/// a value that is neither text nor an integer, something not allowed, content-disposition. In `told` come the values of the headers in TELLING, and how many there are.
 pub fn Vm.head_text(mut vm: Vm, base: u64, argc: u64) -> Value needs { Units } {
     let (.Str(first), .Obj(headers)) = (vm.arg(base, argc, 0), vm.arg(base, argc, 1)) else { return .Undef }
+    let .Obj(told) = vm.arg(base, argc, 2) else { return .Undef }
+    let plain = vm.arg(base, argc, 3) is .Bool(true)
     let h = headers.to_u64()
     if !(vm.objs[h].kind is .Ordinary) { return .Undef }
-    let out: Vec<u16> = Vec.with_capacity(512)
-    append_units(mut out, vm.chars(first))
+    let tells: [Value; 7] = [.Undef; 7]
+    let count: f64 = 0.0
+    // first what there is and how long it is, so that the text gets the room that it needs
+    let lines: Vec<(u32, Value)> = Vec.with_capacity(vm.prop_count(h))
+    let size = vm.chars(first).len()
     for i in 0..vm.prop_count(h) {
         // Names that are numbers come first, whatever their places are.
-        if vm.prop_key(h, i) is .Idx(_) { return .Undef }
-        let .Obj(pair) = vm.data_value(h, i) else { return .Undef }
-        let .Str(name) = vm.dense_get(pair, 0) else { return .Undef }
-        append_units(mut out, vm.chars(name))
-        out.push(58)
-        out.push(32)
-        match vm.dense_get(pair, 1) {
-            .Str(s) => append_units(mut out, vm.chars(s)),
-            .Num(x) => {
-                if x < 0.0 || x > 1e15 || std.f64.floor(x) != x { return .Undef }
-                let n = x.to_u64()
-                let ten: u64 = 1
-                while n / ten > 9 { ten *= 10 }
-                while ten > 0 { out.push((48 + n / ten % 10).to_u16()); ten /= 10 }
+        let key = vm.prop_key(h, i)
+        if key is .Idx(_) { return .Undef }
+        let name: u32 = NONE
+        let value: Value = .Undef
+        if plain {
+            let .Atom(a) = key else { continue }
+            let flags = vm.prop_flags(h, i)
+            if flags & F_ACCESSOR != 0 { return .Undef }
+            if flags & F_ENUMERABLE == 0 { continue }
+            if !is_name(vm.chars(a)) { return .Undef }
+            name = a
+            value = vm.prop_value(h, i)
+        } else {
+            let .Obj(pair) = vm.data_value(h, i) else { return .Undef }
+            let .Str(n) = vm.dense_get(pair, 0) else { return .Undef }
+            name = n
+            value = vm.dense_get(pair, 1)
+        }
+        let units = vm.chars(name)
+        match units.len() {
+            4 | 6 | 7 | 10 | 14 | 17 => for k in 0..TELLING.len() {
+                if same_name(units, TELLING[k]) {
+                    if !(tells[k] is .Undef) { return .Undef }
+                    tells[k] = value
+                    count += 1.0
+                }
             },
+            19 => { if same_name(units, "content-disposition") { return .Undef } },
+            _ => {},
+        }
+        size += units.len() + 4
+        match value {
+            .Str(s) => { if plain && !is_header_text(vm.chars(s)) { return .Undef }; size += vm.chars(s).len() },
+            .Num(x) => { if x < 0.0 || x > 1e15 || std.f64.floor(x) != x { return .Undef }; size += digits_of(x.to_u64()) },
             _ => return .Undef,
         }
-        out.push(13)
-        out.push(10)
+        lines.push((name, value))
     }
+    let out: Vec<u16> = Vec.filled(size, 0u16)
+    let at = put_units(mut out, 0, vm.chars(first))
+    for (name, value) in lines {
+        at = put_units(mut out, at, vm.chars(name))
+        out[at] = 58
+        out[at + 1] = 32
+        at += 2
+        if value is .Str(s) { at = put_units(mut out, at, vm.chars(s)) }
+        else if value is .Num(x) {
+            let rest = x.to_u64()
+            let n = digits_of(rest)
+            for k in 0..n { out[at + n - 1 - k] = (48 + rest % 10).to_u16(); rest /= 10 }
+            at += n
+        }
+        out[at] = 13
+        out[at + 1] = 10
+        at += 2
+    }
+    for k in 0..tells.len() { vm.dense_set(told, k, tells[k]) }
+    vm.dense_set(told, tells.len(), .Num(count))
     vm.new_str(out)
 }
 
