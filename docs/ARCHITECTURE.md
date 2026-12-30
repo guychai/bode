@@ -84,6 +84,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   named properties. It holds that value and all after it as if they were its own (`value_home`). Its shape is shared like any other; machine code
   finds the value through the list (`AT_LISTED`, and `LISTED` in the table of properties).
 - The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
+  Such a pair keeps both in its own `vals` and has neither names nor a shape. It belongs to one property and is never changed: a new getter or setter means a new pair (`new_pair`). What goes
+  through all objects has to pass over it before it asks for properties.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
@@ -214,6 +216,10 @@ several runs, taking turns). Measure before and after a change to anything below
   program (no accessor, `toJSON` or proxy) in one go and takes it back when it meets something else.
 - **Fields of classes** that are constants, `[]` or `{}` have no function (`plain_field`). When all fields of a class are,
   the first instance leaves its shapes before and after in the record of the class, and later ones get all fields at once (`add_fields`).
+- **Methods and accessors of classes** with plain names are made in one go (`ClassRun`, `class_run`): the prototype gets a shape of its own with room for all of them, getter and setter of one
+  name are a pair from the start, and no code of the program can run in between. Computed names, static elements and private methods are done one after the other. The shape is not shared, as
+  most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
+  Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
 - **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
 - **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
@@ -1512,7 +1518,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_math` | Calls of the functions of Math that are calculated in steps, and `**` |
 | `jit_mark` | The collector's marking and sweeping |
 | `jit_inline` | Small functions as a part of the code that calls them |
-| `jit_gen` | Loops over generators |
+| `jit_gen` | Generators that loops go through, from the call to the end |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
 | `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
@@ -1596,7 +1602,9 @@ Where paths meet, a slot that has the same value as a local below it on every pa
 the two share a register, and what is known of the one is known of the other.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
-property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
+property, a prototype's, none, a getter or setter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
+A getter or setter that the table tells is called by the code itself (`call_getter`); a setter only if the next instruction drops the value of the assignment, as what the
+call gives would stand in its place.
 It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
@@ -1819,6 +1827,11 @@ with `always,check`, since the checks are code as well. So it can fail there wit
 survive `jit_outdate`; the interpreter goes on then.
 A `for…of` over a generator does not start the interpreter for each value. The frame of the generator lies on that of the loop, without being an `entry` (it is *stepped*), and `yield` hands
 its value over like a return; `raw_sites` adds the `next` that traces show. Whoever takes frames away has to tell such a generator (`gen_left`).
+Many loops want one value or a few, so what comes before and after costs more than the steps. All of it is shared code in `jit_gen.blood`: the call of a generator function, which
+makes the object and takes the frame away again (`gen_out`), the loop's `[Symbol.iterator]` and `next`, which are pinned (`jit_self_iter`), the first step, the end
+(`gen_end`, which goes back to a jump that every such loop has `AFTER_LAST` bytes behind the place for a value) and the `return()` of a loop that is left (`gen_close`). That one runs
+nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's.
+A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
