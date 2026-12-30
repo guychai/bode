@@ -146,9 +146,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 ## What makes it fast
 
-**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did the smoke tests, the benchmarks and the
-programs of npm packages. Hot code lies together then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it.
-`tools/profile.sh` makes the file anew, in some minutes. That is worth it after large changes: a function that has changed since is built without a profile, which is never wrong, only slower.
+**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did what programs do. Hot code lies together
+then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it. `tools/profile.sh` makes the file anew, in about ten
+minutes: seven for a bode with counters, three for what it runs, which is the programs and tools of `tests/packages`, larger ones and servers (`tools/profile/large.mjs`), the smoke tests and
+the benchmarks. Each of them counts the same, however long it runs. Otherwise the few longest loops decide what is hot, and what every program does once, being loaded, passes for cold.
+Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
 Compare speeds only between builds made the same way.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
