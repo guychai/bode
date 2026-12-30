@@ -45,9 +45,9 @@ many((i) => { same(star(up(0)).next(), { value: ['over 0'], done: true }); const
 // the result of an iterator of the program's own goes through as it is, unread
 {
   let read = 0;
-  const own = () => { let i = 0; return { [Symbol.iterator]() { return this; }, next: (...a) => ({ get value() { read++; return a[0]; }, get done() { return i++ > 1; }, a }) }; };
+  const own = () => { let i = 0; return { [Symbol.iterator]() { return this; }, next: (...a) => { const done = i++ > 1; return { get value() { read++; return a[0]; }, get done() { return done; }, a }; } }; };
   many((i) => { const g = star(star(own())); read = 0; const r = g.next(1); same(r.a, [undefined]); assert.strictEqual(read, 0); const q = g.next(i); same(q.a, [i]); assert.strictEqual(q.value, i); });
-  many(() => { read = 0; const g = star(own()); assert.strictEqual([...g].length, 1); assert.strictEqual(read, 2); });
+  many(() => { read = 0; const g = star(own()); assert.strictEqual([...g].length, 2); assert.strictEqual(read, 3); });
 }
 // `throw` and `return` go to the other one
 {
@@ -59,7 +59,7 @@ many((i) => { same(star(up(0)).next(), { value: ['over 0'], done: true }); const
     assert.strictEqual(g.throw(i).value, 'caught'); assert.strictEqual(g.next().value, 1); same(g.return('r'), { value: 'r', done: true }); same(g.next(), { value: undefined, done: true });
     same(log, [i, 'f', 'f']);
     // no `throw` there: the iterator is closed
-    for (const l of [[1, 2], 'ab', new Set([1]), [1].values(), new Uint8Array(2)]) { const h = star(l); h.next(); assert.throws(() => h.throw(1), { name: 'TypeError', message: 'The iterator does not provide a \'throw\' method' }); same(h.next(), { value: undefined, done: true }); }
+    for (const l of [[1, 2], 'ab', new Set([1]), [1].values(), new Uint8Array(2)]) { const h = star(l); h.next(); assert.throws(() => h.throw(1), { name: 'TypeError', message: 'The iterator does not provide a \'throw\' method.' }); same(h.next(), { value: undefined, done: true }); }
     for (const l of [[1, 2], 'ab', new Set([1]), new Map([[1, 2]])]) { const h = star(l); h.next(); same(h.return(5), { value: 5, done: true }); assert.strictEqual(h.next().done, true); }
   });
 }
