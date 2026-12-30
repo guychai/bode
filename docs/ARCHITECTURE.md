@@ -979,6 +979,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     proxies. There are no previews of results: they need evaluation free of side effects.
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
+- **os**. `node_host.blood` asks libc for the addresses of the interfaces (`getifaddrs`) and for a user (`getpwuid_r`, for those that
+  `/etc/passwd` does not list); the rest is read from `/proc`. How many processors and how much memory the process may use, by its
+  affinity and its control group, is in `lib/internal/memory_limits.js`.
 
 ## Intl
 
