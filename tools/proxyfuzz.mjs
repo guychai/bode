@@ -183,7 +183,7 @@ const run = (bin, file, env) => new Promise((done) => {
   child.on('close', (code, signal) => {
     clearTimeout(timer);
     // (a program that dies of an error shows places in Node's library, whose lines are not ours)
-    const out = fs.readFileSync(to, 'utf8').replace(/\((node:[\w\/]+):\d+:\d+\)$/gm, '($1)');
+    const out = fs.readFileSync(to, 'utf8').replace(/(node:[\w/]+):\d+(?::\d+)?/g, '$1');
     fs.rmSync(to);
     done({ out: `${out}end ${signal ?? code}\n`, lost: late || signal !== null });
   });
