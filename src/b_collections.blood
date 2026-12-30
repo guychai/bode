@@ -3,8 +3,9 @@
 /// All four collections use `Kind.MapData`, whose state is a `MapStore`: entries live in insertion order in `keys`/`vals`;
 /// a deleted entry becomes an `Empty` key (a tombstone) so iterators, which hold a position,
 /// stay valid. `table` is an open-addressing hash index (linear probing) of entry positions,
-/// with `NONE` for a free slot and `TOMB` for a removed one. Entries are compacted only while no
-/// iterator is active (`iters == 0`).
+/// with `NONE` for a free slot and `TOMB` for a removed one. Entries are packed only while nothing goes through them by
+/// position (`iters == 0`). Iterator objects (`views`) do not hinder that, as programs leave them behind all the time
+/// (`map.keys().next().value`): their positions are corrected (`move_views`).
 ///
 /// Weak collections (`weak: true`) do not trace their keys: the GC marks a value only once its
 /// key is known to be live (ephemerons) and clears entries whose key died. A
@@ -23,6 +24,10 @@ pub struct MapStore {
     /// Occupied slots of `table`, removed ones included.
     used: u64 = 0
     iters: u32 = 0
+    /// Iterator objects that are not at their end, those that are garbage included.
+    views: u32 = 0
+    /// All entries before this one are deleted.
+    first: u64 = 0
 }
 
 /// What the entries take.
@@ -68,6 +73,8 @@ priv fn Vm.map_wipe(mut vm: Vm, si: u64) { vm.maps.data[si].wipe() }
 priv fn MapStore.wipe(mut m: MapStore) {
     let n = m.table.len()
     // (never used)
+    m.views = 0
+    m.first = 0
     if n == 0 && m.keys.cap() == 0 { m.iters = 0; return }
     if n == 0 || n > FEW_ENTRIES * 4 || m.keys.cap() > FEW_ENTRIES || m.vals.cap() > FEW_ENTRIES { m = MapStore {}; return }
     m.keys.clear()
@@ -324,8 +331,9 @@ priv fn Vm.coll_append_by(mut vm: Vm, si: u64, key: Value, val: Value, hashed: b
 }
 
 priv fn Vm.rehash(mut vm: Vm, si: u64) needs { Units } {
+    // (all entries are visited, so there must be room for a share of them until the next time)
     let live = vm.maps.data[si].live
-    let table = vm.build_table(vm.maps.data[si].keys.view_of(), live)
+    let table = vm.build_table(vm.maps.data[si].keys.view_of(), std.num.max(live, vm.maps.data[si].keys.len() / 4))
     vm.maps.data[si].table = table
     vm.maps.data[si].used = live
 }
@@ -335,8 +343,32 @@ pub fn Vm.coll_set_val(mut vm: Vm, o: u32, e: u64, val: Value) {
     if si != NOT_FOUND { vm.store_entry(si, e, val) }
 }
 
+/// Whether many entries are deleted and may be dropped now. With iterator objects all of the heap has to be looked at, which many deleted entries must be worth.
+priv fn Vm.may_pack(vm: Vm, si: u64) -> bool {
+    let n = vm.maps.data[si].keys.len()
+    let live = vm.maps.data[si].live
+    n >= 16 && live * 2 < n && vm.maps.data[si].iters == 0 && (vm.maps.data[si].views == 0 || (n - live) * 8 >= vm.objs.len())
+}
+
+/// Before deleted entries are dropped: iterators over store `si` get the positions that their next entries will have.
+priv fn Vm.move_views(mut vm: Vm, si: u64) {
+    let left: Vec<u32> = Vec.with_capacity(vm.maps.data[si].keys.len())
+    let n: u32 = 0
+    for k in vm.maps.data[si].keys { left.push(n); if !(k is .Empty) { n += 1 } }
+    let views: u32 = 0
+    for i in 0..vm.objs.len() {
+        let Kind.BuiltinIter { target, pos, kind, src, done: false, .. } = vm.objs[i].kind else { continue }
+        if (src != 2 && src != 3) || target == NONE || vm.map_slot(target) != si { continue }
+        vm.store_kind(i, move Kind.BuiltinIter { target, kind, src, done: false, text: false, pos: (if pos < left.len() { left[pos] } else { n }).to_u64() })
+        views += 1
+    }
+    vm.maps.data[si].views = views
+}
+
 /// Drops the deleted entries after the first `keep`.
 priv fn Vm.compact(mut vm: Vm, si: u64, keep: u64) needs { Units } {
+    if vm.maps.data[si].views > 0 { vm.move_views(si) }
+    vm.maps.data[si].first = 0
     let to = keep
     for j in keep..vm.maps.data[si].keys.len() {
         let k = vm.maps.data[si].keys[j]
@@ -418,26 +450,44 @@ pub fn Vm.coll_remove(mut vm: Vm, o: u32, e: u64) needs { Units } {
             i = (i + 1) & mask
         }
     }
-    let n = vm.maps.data[si].keys.len()
-    if vm.maps.data[si].iters == 0 && n >= 16 && vm.maps.data[si].live * 2 < n { vm.compact(si, 0) }
+    if vm.may_pack(si) { vm.compact(si, 0) }
 }
 
-pub fn Vm.coll_clear(mut vm: Vm, o: u32) {
+pub fn Vm.coll_clear(mut vm: Vm, o: u32) needs { Native, std.Unsafe } {
     let si = vm.map_slot(o)
     if si == NOT_FOUND { return }
-    if vm.maps.data[si].iters == 0 { vm.map_wipe(si); return }
+    if vm.maps.data[si].iters == 0 && vm.maps.data[si].views == 0 { vm.map_wipe(si); return }
     for j in 0..vm.maps.data[si].keys.len() { vm.maps.data[si].keys[j] = .Empty; vm.maps.data[si].vals[j] = .Undef }
     vm.maps.data[si].table = []
     vm.maps.data[si].used = 0
     vm.maps.data[si].live = 0
+    vm.maps.data[si].first = vm.maps.data[si].keys.len()
+    if vm.may_pack(si) { vm.compact(si, 0) }
 }
 
-/// Adjusts the active-iterator count of collection `o`.
+/// Adjusts how often collection `o` is gone through by position at the moment.
 pub fn Vm.coll_hold(mut vm: Vm, o: u32, delta: i32) {
     let si = vm.map_slot(o)
     if si == NOT_FOUND { return }
     let n = vm.maps.data[si].iters
     vm.maps.data[si].iters = if delta > 0 { n + 1 } else if n > 0 { n - 1 } else { 0 }
+}
+
+/// A new iterator object over collection `o`: the position where it begins.
+priv fn Vm.coll_view(mut vm: Vm, o: u32) -> u64 {
+    let si = vm.map_slot(o)
+    if si == NOT_FOUND { return 0 }
+    let at = vm.maps.data[si].first
+    while at < vm.maps.data[si].keys.len() && vm.maps.data[si].keys[at] is .Empty { at += 1 }
+    vm.maps.data[si].first = at
+    vm.maps.data[si].views += 1
+    at
+}
+
+/// An iterator object over collection `o` is at its end.
+pub fn Vm.coll_view_ends(mut vm: Vm, o: u32) {
+    let si = vm.map_slot(o)
+    if si != NOT_FOUND && vm.maps.data[si].views > 0 { vm.maps.data[si].views -= 1 }
 }
 
 pub fn Vm.new_coll(mut vm: Vm, proto: Value, is_set: bool, weak: bool) -> u32 {
@@ -711,6 +761,8 @@ priv fn Vm.iter_close_quiet(mut vm: Vm, it: Value) needs { Io } fails { Throw } 
 
 /// The same where no code of the program can run and nothing can fail; false, with nothing done, if that is not certain.
 priv fn Vm.fill_at_once(mut vm: Vm, target: u32, iterable: Value, pairs: bool) -> bool needs { Units } {
+    // (looking for `set` or `add` of a subclass may have run its code, which has `this` already)
+    if vm.coll_len(target) > 0 { return false }
     if vm.objs[target.to_u64()].kind is .MapData { weak, .. } && weak { return false }
     if pairs {
         // the pairs of an array or a map: arrays with two elements
@@ -780,10 +832,10 @@ priv fn Vm.fill_from_iterable(mut vm: Vm, target: u32, iterable: Value, adder_na
 }
 
 pub fn Vm.coll_iter(mut vm: Vm, o: u32, kind: u8, is_set: bool) -> Value {
-    vm.coll_hold(o, 1)
+    let at = vm.coll_view(o)
     let p = vm.proto_of(if is_set { I_SET_ITER_PROTO } else { I_MAP_ITER_PROTO })
     let src: u8 = if is_set { 3 } else { 2 }
-    .Obj(vm.alloc(iterator_over(.Obj(o), 0, kind, src), p, CLASS_OBJECT))
+    .Obj(vm.alloc(iterator_over(.Obj(o), at, kind, src), p, CLASS_OBJECT))
 }
 
 priv fn Vm.coll_iter_next(mut vm: Vm, this: Value, is_set: bool) -> Value needs { Io } fails { Throw } {
@@ -795,11 +847,11 @@ priv fn Vm.coll_iter_next(mut vm: Vm, this: Value, is_set: bool) -> Value needs 
 pub fn Vm.coll_iter_value(mut vm: Vm, this: Value, is_set: bool) -> Value needs { Io } fails { Throw } {
     let want: u8 = if is_set { 3 } else { 2 }
     let name = if is_set { "Set Iterator" } else { "Map Iterator" }
-    let .Obj(it) = this else { fail vm.throw_type("%$name%.next called on incompatible receiver") }
+    let .Obj(it) = this else { fail vm.throw_receiver("$name.prototype.next", this) }
     let Kind.BuiltinIter { target: m, pos, kind, src, done, .. } = vm.objs[it.to_u64()].kind else {
-        fail vm.throw_type("%$name%.next called on incompatible receiver")
+        fail vm.throw_receiver("$name.prototype.next", this)
     }
-    if src != want { fail vm.throw_type("%$name%.next called on incompatible receiver") }
+    if src != want { fail vm.throw_receiver("$name.prototype.next", this) }
     if done { return .Empty }
     if m == NONE { return .Empty }
     let n = vm.coll_len(m)
@@ -807,7 +859,7 @@ pub fn Vm.coll_iter_value(mut vm: Vm, this: Value, is_set: bool) -> Value needs 
     while p < n && vm.coll_key(m, p) is .Empty { p += 1 }
     if p >= n {
         vm.store_kind(it.to_u64(), move Kind.BuiltinIter { target: NONE, kind, src, done: true, text: false, pos: p })
-        vm.coll_hold(m, -1)
+        vm.coll_view_ends(m)
         return .Empty
     }
     vm.store_kind(it.to_u64(), move Kind.BuiltinIter { target: m, kind, src, done, text: false, pos: p + 1 })
@@ -856,24 +908,24 @@ priv fn Vm.coll_for_each_inner(mut vm: Vm, o: u32, cb: Value, this_arg: Value, i
 }
 
 /// GetSetRecord(other): (size, has, keys)
-priv fn Vm.get_set_record(mut vm: Vm, other: Value) -> (f64, Value, Value) needs { Io } fails { Throw } {
-    let .Obj(oo) = other else { fail vm.throw_type("${vm.describe(other)} is not an object") }
+priv fn Vm.get_set_record(mut vm: Vm, other: Value, method: str) -> (f64, Value, Value) needs { Io } fails { Throw } {
+    let .Obj(oo) = other else { fail vm.throw_type("Set.prototype.$method argument must be an object") }
     let raw = vm.get(oo, .Atom(vm.intern_str("size")))?
     let num = vm.to_number(raw)?
-    if std.f64.is_nan(num) { fail vm.throw_type("The 'size' property must be a number") }
+    if std.f64.is_nan(num) { fail vm.throw_type("The .size property is NaN") }
     let size = std.f64.trunc(num)
-    if size < 0.0 { fail vm.throw_range("'size' must not be negative") }
+    if size < 0.0 { fail vm.throw_range("'${vm.describe(.Num(size))}' is an invalid size") }
     let has = vm.get(oo, .Atom(A_HAS))?
-    if !vm.is_callable(has) { fail vm.throw_type("The 'has' property must be a function") }
+    if !vm.is_callable(has) { fail vm.throw_type("string \"has\" is not a function") }
     let keys = vm.get(oo, .Atom(vm.intern_str("keys")))?
-    if !vm.is_callable(keys) { fail vm.throw_type("The 'keys' property must be a function") }
+    if !vm.is_callable(keys) { fail vm.throw_type("string \"keys\" is not a function") }
     (size, has, keys)
 }
 
 /// GetIteratorFromMethod(other, keys) for set methods: (iterator, next)
 priv fn Vm.set_keys_iter(mut vm: Vm, other: Value, keys: Value) -> (Value, Value) needs { Io } fails { Throw } {
     let it = vm.call(keys, other, [])?
-    let .Obj(io) = it else { fail vm.throw_type("keys() result is not an object") }
+    let .Obj(io) = it else { fail vm.throw_type("Result of the keys method is not an object") }
     let next = vm.get(io, .Atom(A_NEXT))?
     vm.handles.push(it)
     vm.handles.push(next)
@@ -900,7 +952,7 @@ priv fn Vm.copy_set(mut vm: Vm, o: u32) -> u32 needs { Units } {
 priv fn Vm.set_method(mut vm: Vm, k: u32, this: Value, other: Value) -> Value needs { Io } fails { Throw } {
     let names = ["union", "intersection", "difference", "symmetricDifference", "isSubsetOf", "isSupersetOf", "isDisjointFrom"]
     let o = vm.this_coll(this, 1, "Set.prototype.${names[(k - 30).to_u64()]}")?
-    let (osize, has, keys) = vm.get_set_record(other)?
+    let (osize, has, keys) = vm.get_set_record(other, names[(k - 30).to_u64()])?
     vm.handles.push(has)
     vm.handles.push(keys)
     let this_size = vm.coll_live(o).to_f64()
@@ -933,7 +985,10 @@ priv fn Vm.set_method_inner(mut vm: Vm, k: u32, o: u32, other: Value, osize: f64
                     let e = vm.coll_key(o, i)
                     i += 1
                     if e is .Empty { continue }
+                    // (it may be deleted from the set meanwhile)
+                    vm.handles.push(e)
                     let inr = vm.call(has, other, [e])?
+                    vm.handles.truncate(vm.handles.len() - 1)
                     if vm.to_boolean(inr) {
                         if vm.coll_find(r, e) == NOT_FOUND { vm.coll_append(r, e, e, true) }
                     }
@@ -1121,8 +1176,8 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
             .Undef
         },
         7 | 8 | 9 => {
-            let o = vm.this_coll(this, 0, "Map.prototype.entries")?
             let kind: u8 = if k == 7 { 0 } else if k == 8 { 1 } else { 2 }
+            let o = vm.this_coll(this, 0, "Map.prototype.${["keys", "values", "entries"][kind.to_u64()]}")?
             vm.coll_iter(o, kind, false)
         },
         10 => { let o = vm.this_coll(this, 0, "get Map.prototype.size")?; .Num(vm.coll_live(o).to_f64()) },
@@ -1134,8 +1189,8 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
             let computed = k == 14 || k == 46
             let name = "${if weak { "WeakMap" } else { "Map" }}.prototype.${if computed { "getOrInsertComputed" } else { "getOrInsert" }}"
             let o = vm.this_coll(this, if weak { 2 } else { 0 }, name)?
+            if computed && !vm.is_callable(a1) { fail vm.throw_type("$name is not a function") }
             if weak && !vm.can_be_held_weakly(a0) { fail vm.throw_type("Invalid value used as weak map key") }
-            if computed && !vm.is_callable(a1) { fail vm.throw_not_function(a1) }
             let key = if a0 is .Num(n) && n == 0.0 { Value.Num(0.0) } else { a0 }
             let e = vm.coll_find(o, key)
             if e != NOT_FOUND { return vm.coll_val(o, e) }
@@ -1162,7 +1217,7 @@ pub fn Vm.native_collection(mut vm: Vm, id: u32, f: u32, this: Value, base: u64,
             .Undef
         },
         26 | 27 => {
-            let o = vm.this_coll(this, 1, "Set.prototype.values")?
+            let o = vm.this_coll(this, 1, "Set.prototype.${if k == 26 { "values" } else { "entries" }}")?
             vm.coll_iter(o, if k == 26 { 1 } else { 2 }, true)
         },
         28 => { let o = vm.this_coll(this, 1, "get Set.prototype.size")?; .Num(vm.coll_live(o).to_f64()) },

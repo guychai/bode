@@ -36,6 +36,8 @@ pub const BUFFER_MAX: u64 = 1u64 << 43
 
 pub struct BufHeap {
     data: Vec<Vec<u8>>, free: Vec<u32>, shared: Vec<SharedSlot>, aliases: Vec<u32>, stale: Vec<i32>
+    /// So many of `shared` can grow.
+    growing: u32
     /// Mappings of shared memory that no slot uses any more, with threads: address and size.
     stale_maps: Vec<(u64, u64)>
     /// Slots whose bytes are memory of a native addon, with the reference that holds its finalizer (or NONE).
@@ -44,7 +46,7 @@ pub struct BufHeap {
     dropped: Vec<Vec<u8>>
 }
 
-pub fn BufHeap.new() -> BufHeap { BufHeap { data: [], free: [], shared: [], aliases: [], stale: [], stale_maps: [], foreign: Map.new(), dropped: [] } }
+pub fn BufHeap.new() -> BufHeap { BufHeap { data: [], free: [], shared: [], aliases: [], stale: [], growing: 0, stale_maps: [], foreign: Map.new(), dropped: [] } }
 
 pub fn ta_elem_size(kind: u8) -> u64 {
     if kind <= TA_UINT8C { 1 }
@@ -254,6 +256,20 @@ pub fn Vm.create_byte_block(mut vm: Vm, len: u64) -> Vec<u8> needs { Io } fails 
     Vec.filled(len, 0u8)
 }
 
+/// Gives `bytes` the length `n`, what is new being zero; false, with nothing done, if the system has no room. A large new part is not written, so that it
+/// only takes memory once it is used. `most` is how long they can ever get.
+pub fn grow_bytes(mut bytes: Vec<u8>, n: u64, most: u64) -> bool needs { Io } {
+    let had = bytes.len()
+    if n <= bytes.cap() || n - had < 1u64 << 20 { bytes.resize_u8(n, 0u8); return true }
+    let cap = std.num.max(n, std.num.min(had * 2, most))
+    if cap >= 1u64 << 28 && !can_allocate(cap + (1u64 << 20)) { cap = n; if !can_allocate(n + (1u64 << 20)) { return false } }
+    let to: Vec<u8> = Vec.filled(cap, 0u8)
+    if had > 0 { to.copy_from_slice(0, bytes.view_of(), 0, had) }
+    to.truncate(n)
+    bytes = to
+    true
+}
+
 /// A fixed-length ArrayBuffer with the intrinsic prototype.
 pub fn Vm.new_buffer(mut vm: Vm, len: u64) -> u32 needs { Io } fails { Throw } {
     let bytes = vm.create_byte_block(len)?
@@ -329,7 +345,7 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         if a1 is .Obj(oo) {
             let mk = vm.intern_str("maxByteLength")
             let m = vm.get(oo, .Atom(mk))?
-            if !(m is .Undef) { max_len = vm.to_index(m)?; resizable = true }
+            if !(m is .Undef) { max_len = vm.to_index_or(m, "Invalid array buffer max length")?; resizable = true }
         }
         if len > max_len { fail vm.throw_range("Invalid array buffer max length") }
         let proto = vm.get_prototype_from_ctor(nt, I_ARRAY_BUFFER_PROTO)?
@@ -372,7 +388,7 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         },
         15 => {
             if !b.resizable { fail vm.throw_receiver(buffer_method(k), this) }
-            let n = vm.to_index_or(a0, "Invalid array buffer length")?
+            let n = vm.to_index_or(a0, "ArrayBuffer.prototype.resize: Invalid length parameter")?
             let .Some(cur) = vm.buffer_info(this) else { return .Undef }
             if cur.detached { fail vm.throw_type("Cannot perform ArrayBuffer.prototype.resize on a detached ArrayBuffer") }
             if n > cur.max_len { fail vm.throw_range("ArrayBuffer.prototype.resize: Invalid length parameter") }
@@ -380,8 +396,8 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
                 if !done { fail vm.throw_range("ArrayBuffer.prototype.resize: Invalid length parameter") }
                 return .Undef
             }
+            if !grow_bytes(mut vm.bufs.data[cur.slot.to_u64()], n, cur.max_len) { fail vm.throw_range("ArrayBuffer.prototype.resize: Out of memory") }
             if n > cur.len { vm.allocs += (n - cur.len) / 64 }
-            vm.bufs.data[cur.slot.to_u64()].resize_u8(n, 0u8)
             .Undef
         },
         18 => .Bool(b.immutable),
@@ -403,7 +419,8 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
             if cur.detached || cur.immutable { fail vm.throw_type("Cannot perform ${buffer_method(k)} on ${if cur.detached { "a detached" } else { "an immutable" }} ArrayBuffer") }
             if vm.objs[o.to_u64()].class == CLASS_LOCKED_BUFFER { fail vm.throw_type("ArrayBuffer is not detachable and could not be cloned.") }
             let resizable = k == 16 && cur.resizable
-            if (resizable && n > cur.max_len) || n > BUFFER_MAX { fail vm.throw_range("${buffer_method(k)}: Invalid length parameter") }
+            if resizable && n > cur.max_len { fail vm.throw_range("Invalid array buffer length") }
+            if n > BUFFER_MAX || (n > cur.len && n >= 1u64 << 28 && !can_allocate(n + (1u64 << 20))) { fail vm.throw_range("Array buffer allocation failed") }
             // move the bytes instead of copying them; those of an addon keep their size
             let foreign = NONE
             let is_foreign = vm.bufs.foreign.len() > 0 && vm.bufs.foreign.contains(cur.slot)
@@ -413,7 +430,10 @@ pub fn Vm.native_buffer(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
                 vm.bufs.foreign.remove(cur.slot)
             }
             let bytes = std.mem.replace(mut vm.bufs.data[cur.slot.to_u64()], [])
-            if !is_foreign { bytes.resize_u8(n, 0u8) }
+            if !is_foreign {
+                if n > cur.len { vm.allocs += (n - cur.len) / 64 }
+                if !grow_bytes(mut bytes, n, n) { vm.bufs.data[cur.slot.to_u64()] = bytes; fail vm.throw_range("Array buffer allocation failed") }
+            }
             vm.detach_buffer(o)
             let slot = vm.buf_new(move bytes)
             if is_foreign { vm.bufs.foreign.insert(slot, foreign) }

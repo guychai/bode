@@ -1,4 +1,4 @@
-/// Symmetric ciphers: AES, triple DES and ChaCha20, their modes of operation, and the MACs made from them.
+/// Symmetric ciphers: AES, triple DES and ChaCha20 (others are in crypto_blocks.blood), their modes of operation, and the MACs made from them.
 ///
 /// AES is the "vector permute" construction (Hamburg, CHES 2009): the inversion in GF(2^8) is done in the tower
 /// field GF((2^4)^2), where every lookup has sixteen entries and is one byte shuffle in a register. Neither the
@@ -146,8 +146,11 @@ pub struct Aes { ek: [u8; 480], dk: [u8; 480], rounds: u64 }
 /// the two table indices of the inverse of x in the tower field
 @inline(always) priv fn nib32(lo: [u8; 32], hi: [u8; 32], x: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
     let m = std.simd.u8x32.splat(15)
-    let y = t32(lo, x & m) ^ t32(hi, x >> 4)
-    let (i, k) = (y >> 4, y & m)
+    tower_inverse(t32(lo, x & m) ^ t32(hi, x >> 4))
+}
+/// the same for y in the tower field already
+@inline(always) priv fn tower_inverse(y: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let (i, k) = (y >> 4, y & std.simd.u8x32.splat(15))
     let ak = t32(T_INVA, k)
     let j = i ^ k
     (t32(T_INV, t32(T_INV, i) ^ ak) ^ j, t32(T_INV, t32(T_INV, j) ^ ak) ^ i)
@@ -397,21 +400,39 @@ pub fn Des.block(d: Des, enc: bool, mut b: [u8]) requires b.len == 8 {
 
 // ---------------------------------------------------------------- a block cipher of either kind
 
-pub struct Blk { bs: u64, a: Aes, d: Des }
-pub fn Blk.none() -> Blk { Blk { bs: 0, a: Aes { ek: [0; 480], dk: [0; 480], rounds: 0 }, d: Des { k: [0; 392] } } }
-pub fn Blk.aes(key: [u8]) -> Blk requires key.len == 16 || key.len == 24 || key.len == 32 { Blk { bs: 16, a: Aes.new(key), d: Des { k: [0; 392] } } }
-pub fn Blk.des(key: [u8]) -> Blk requires key.len == 16 || key.len == 24 { Blk { bs: 8, a: Aes { ek: [0; 480], dk: [0; 480], rounds: 0 }, d: Des.new(key) } }
+/// `kind` is one of the K_* of crypto_blocks.blood
+pub struct Blk { kind: u8, bs: u64, a: Aes, d: Des, o: Alt }
+pub fn Blk.none() -> Blk { Blk { kind: K_AES, bs: 0, a: Aes { ek: [0; 480], dk: [0; 480], rounds: 0 }, d: Des { k: [0; 392] }, o: Alt.none() } }
+pub fn Blk.aes(key: [u8]) -> Blk requires key.len == 16 || key.len == 24 || key.len == 32 { let b = Blk.none(); b.bs = 16; b.a = Aes.new(key); b }
+/// whether a cipher of that kind takes keys of n bytes
+pub fn Blk.takes(kind: u8, n: u64) -> bool { n == 16 || (n == 24 && kind != K_SM4) || (n == 32 && kind != K_SM4 && kind != K_DES) }
+pub fn Blk.new(kind: u8, key: [u8]) -> Blk requires key.len == 16 || key.len == 24 || key.len == 32 {
+    if kind == K_AES { return Blk.aes(key) }
+    let b = Blk.none()
+    b.kind = kind
+    b.bs = if kind == K_DES { 8 } else { 16 }
+    if kind != K_DES { b.o = Alt.new(kind, key) } else if key.len != 32 { b.d = Des.new(key) }
+    b
+}
+/// encrypts one block of 16 bytes
+@inline(always) priv fn Blk.enc16(k: Blk, x: simd<u8, 16>) -> simd<u8, 16> {
+    if k.kind == K_AES { return k.a.enc16(x) }
+    let b = std.simd.u8x16.to_array(x)
+    k.o.blocks(true, mut b)
+    std.simd.u8x16.from_array(b)
+}
 /// whole blocks in place, each on its own
 pub fn Blk.many(k: Blk, enc: bool, mut b: [u8]) {
-    if k.bs == 16 { k.a.blocks(enc, mut b); return }
+    if k.kind == K_AES { k.a.blocks(enc, mut b); return }
+    if k.kind != K_DES { k.o.blocks(enc, mut b); return }
     let at: u64 = 0
     while at + 8 <= b.len { k.d.block(enc, mut b[at..at + 8]); at = at + 8 }
 }
 /// encrypts one block, of 16 bytes with room for a DES block in the first eight
 priv fn Blk.one(k: Blk, mut b: [u8; 16]) {
-    if k.bs == 16 { std.simd.u8x16.store(k.a.enc16(std.simd.u8x16.load(b, 0)), mut b, 0) } else { k.d.block(true, mut b[0..8]) }
+    if k.kind != K_DES { std.simd.u8x16.store(k.enc16(std.simd.u8x16.load(b, 0)), mut b, 0) } else { k.d.block(true, mut b[0..8]) }
 }
-pub fn Blk.wipe(mut k: Blk) { k.a.wipe(); k.d.wipe() }
+pub fn Blk.wipe(mut k: Blk) { k.a.wipe(); k.d.wipe(); k.o.wipe() }
 
 /// dst ^= src
 @inline priv fn xor_into(mut dst: [u8], src: [u8]) requires src.len >= dst.len {
@@ -579,7 +600,7 @@ pub fn Poly1305.finish(mut p: Poly1305) -> [u8; 16] {
 
 // ---------------------------------------------------------------- CMAC
 
-/// NIST SP 800-38B over AES or triple DES
+/// NIST SP 800-38B over a block cipher
 pub struct Cmac { k: Blk, x: [u8; 16], buf: [u8; 16], n: u64 }
 pub fn Cmac.new(move k: Blk) -> Cmac { Cmac { k: k, x: [0; 16], buf: [0; 16], n: 0 } }
 pub fn Cmac.update(mut c: Cmac, d: [u8]) {
@@ -593,7 +614,7 @@ pub fn Cmac.update(mut c: Cmac, d: [u8]) {
             c.n = 0
             if bs == 16 && d.len - at > 16 {
                 let v = std.simd.u8x16.load(c.x, 0)
-                while d.len - at > 16 { v = c.k.a.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
+                while d.len - at > 16 { v = c.k.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
                 std.simd.u8x16.store(v, mut c.x, 0)
             }
         }
@@ -676,9 +697,9 @@ pub struct Cipher {
 /// Whether the mode takes its whole input in one call of update
 priv fn one_shot(m: u8) -> bool { m == M_CTS || m == M_CCM || (m >= M_XTS && m <= M_GCM_SIV) || m == M_DES_WRAP }
 
-/// A cipher ready for use, or none if the key or iv has a length the mode cannot take. `des` picks triple DES
-/// over AES for the modes both have. `tag_len` matters for the authenticated modes; `cts` is 1 to 3.
-pub fn Cipher.new(mode: u8, des: bool, enc: bool, key: [u8], iv: [u8], tag_len: u64, cts: u8) -> std.Option<Cipher> {
+/// A cipher ready for use, or none if the key or iv has a length the mode cannot take. `kind` is the block
+/// cipher, one of K_*. `tag_len` matters for the authenticated modes; `cts` is 1 to 3, and with XTS 4 for the tweaks of GB/T 17964.
+pub fn Cipher.new(mode: u8, kind: u8, enc: bool, key: [u8], iv: [u8], tag_len: u64, cts: u8) -> std.Option<Cipher> {
     let zero = Ghash { h0: 0, h1: 0, r0: 0, r1: 0, y0: 0, y1: 0 }
     let c = Cipher {
         mode: mode, enc: enc, k: Blk.none(), k2: Blk.none(), reg: [0; 16], ks: [0; 64], pos: 64, pend: [], pad: true, cts: cts,
@@ -708,12 +729,14 @@ pub fn Cipher.new(mode: u8, des: bool, enc: bool, key: [u8], iv: [u8], tag_len: 
     let double = mode == M_XTS || mode == M_SIV
     let kl = if double { key.len / 2 } else { key.len }
     if double && key.len % 2 != 0 { return .None }
-    if des { if kl != 16 && kl != 24 { return .None } } else if kl != 16 && kl != 24 && kl != 32 { return .None }
+    let des = kind == K_DES
+    if !Blk.takes(kind, kl) { return .None }
     let bs: u64 = if des { 8 } else { 16 }
     if des && mode != M_ECB && mode != M_CBC && !(mode >= M_CFB && mode <= M_OFB) && mode != M_DES_WRAP { return .None }
     // SIV authenticates with the first half of its key
-    c.k = if des { Blk.des(key) } else if mode == M_SIV { Blk.aes(key[kl..key.len]) } else { Blk.aes(key[0..kl]) }
-    if mode == M_XTS { c.k2 = Blk.aes(key[kl..key.len]) } else if mode == M_SIV { c.k2 = Blk.aes(key[0..kl]) }
+    if kind != K_AES && (mode == M_GCM_SIV || mode == M_SIV) { return .None }
+    c.k = Blk.new(kind, if mode == M_SIV { key[kl..key.len] } else { key[0..kl] })
+    if mode == M_XTS { c.k2 = Blk.new(kind, key[kl..key.len]) } else if mode == M_SIV { c.k2 = Blk.aes(key[0..kl]) }
     if mode == M_GCM {
         if iv.len == 0 { return .None }
         let h: [u8; 16] = [0; 16]
@@ -741,7 +764,7 @@ pub fn Cipher.new(mode: u8, des: bool, enc: bool, key: [u8], iv: [u8], tag_len: 
 }
 /// Lets the machine code of crypto_code.blood do what it can of this cipher.
 pub fn Cipher.use_kit(mut c: Cipher, kit: AesKit) {
-    if !kit.ready || c.k.bs != 16 || !(c.mode == M_ECB || c.mode == M_CBC || c.mode == M_CTR || c.mode == M_GCM) { return }
+    if !kit.ready || c.k.kind != K_AES || !(c.mode == M_ECB || c.mode == M_CBC || c.mode == M_CTR || c.mode == M_GCM) { return }
     c.kit = kit
     let back = !c.enc && (c.mode == M_ECB || c.mode == M_CBC)
     let last = c.k.a.rounds
@@ -898,7 +921,7 @@ priv fn Cipher.cbc(mut c: Cipher, mut b: [u8]) {
     if c.enc && bs == 16 {
         let x = std.simd.u8x16.load(c.reg, 0)
         while at < b.len {
-            x = c.k.a.enc16(x ^ std.simd.u8x16.load_slice(b, at))
+            x = c.k.enc16(x ^ std.simd.u8x16.load_slice(b, at))
             std.simd.u8x16.store_slice(x, mut b, at)
             at = at + 16
         }
@@ -934,7 +957,7 @@ priv fn Cipher.cfb(mut c: Cipher, mut b: [u8]) {
         let x = std.simd.u8x16.load(c.reg, 0)
         while from + 16 <= b.len {
             let p = std.simd.u8x16.load_slice(b, from)
-            let y = c.k.a.enc16(x) ^ p
+            let y = c.k.enc16(x) ^ p
             std.simd.u8x16.store_slice(y, mut b, from)
             x = if c.enc { y } else { p }
             from = from + 16
@@ -1109,7 +1132,7 @@ priv fn Cipher.ccm_tag(c: Cipher, p: [u8]) -> [u8; 16] {
 priv fn cbc_mac(k: Blk, mut x: [u8; 16], d: [u8]) {
     let at: u64 = 0
     let v = std.simd.u8x16.load(x, 0)
-    while at + 16 <= d.len { v = k.a.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
+    while at + 16 <= d.len { v = k.enc16(v ^ std.simd.u8x16.load_slice(d, at)); at = at + 16 }
     std.simd.u8x16.store(v, mut x, 0)
     if at < d.len { for i in at..d.len { x[i - at] = x[i - at] ^ d[i] }; k.one(mut x) }
 }
@@ -1198,7 +1221,7 @@ priv fn Cipher.xts(mut c: Cipher, mut b: [u8]) {
     while at < end {
         let n = std.num.min(end - at, 512)
         let i: u64 = 0
-        while i < n { std.simd.u8x16.store(std.simd.u8x16.load(c.reg, 0), mut t, i); xts_next(mut c.reg); i = i + 16 }
+        while i < n { std.simd.u8x16.store(std.simd.u8x16.load(c.reg, 0), mut t, i); xts_next(c.cts == 4, mut c.reg); i = i + 16 }
         xor_into(mut b[at..at + n], t[0..n])
         c.k.many(c.enc, mut b[at..at + n])
         xor_into(mut b[at..at + n], t[0..n])
@@ -1206,13 +1229,19 @@ priv fn Cipher.xts(mut c: Cipher, mut b: [u8]) {
     }
     if rest == 0 { return }
     let one = c.reg
-    if !c.enc { xts_next(mut one); xts_one(c.k, false, one, mut b[whole - 16..whole]) }
+    if !c.enc { xts_next(c.cts == 4, mut one); xts_one(c.k, false, one, mut b[whole - 16..whole]) }
     for i in 0..rest { let u = b[whole - 16 + i]; b[whole - 16 + i] = b[whole + i]; b[whole + i] = u }
     xts_one(c.k, c.enc, c.reg, mut b[whole - 16..whole])
 }
 priv fn xts_one(k: Blk, enc: bool, t: [u8; 16], mut b: [u8]) { xor_into(mut b, t); k.many(enc, mut b); xor_into(mut b, t) }
 @overflow(wrap)
-priv fn xts_next(mut t: [u8; 16]) {
+priv fn xts_next(gb: bool, mut t: [u8; 16]) {
+    if gb {
+        let (hi, lo) = (std.bytes.load_u64_be(t, 0), std.bytes.load_u64_be(t, 8))
+        std.bytes.store_u64_be_slice(mut t, 0, (hi >> 1) ^ ((0 - (lo & 1)) & 0xe100000000000000))
+        std.bytes.store_u64_be_slice(mut t, 8, (lo >> 1) | (hi << 63))
+        return
+    }
     let (lo, hi) = (std.bytes.load_u64_le(t, 0), std.bytes.load_u64_le(t, 8))
     std.bytes.store_u64_le_slice(mut t, 0, (lo << 1) ^ ((0 - (hi >> 63)) & 0x87))
     std.bytes.store_u64_le_slice(mut t, 8, (hi << 1) | (lo >> 63))
