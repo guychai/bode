@@ -1569,9 +1569,17 @@ the two share a register, and what is known of the one is known of the other.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
-It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Dictionaries have the keys of
-their own table looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
+It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
+dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
+
+**Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
+it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
+code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
+ajv's compiler a third faster. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
+
+**Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
+After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
 
 **Setters** written in JavaScript that the interpreter meets as a statement run in the same loop as it (`op_set_prop`), so recursion through them takes no native stack.
 Assignments to global variables, those that scripts share and those that are properties of the global object, are in machine code too (`jit_set_global`).

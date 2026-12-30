@@ -188,6 +188,24 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     true
 }
 
+/// How many keys machine code has put into tables since `Shapes.tabled` was told.
+pub const WORDS_TABLED: i32 = 468
+/// Objects with so many properties may become dictionaries by an assignment to a computed name.
+const KEYED_MANY: u64 = 12
+/// So many additions to them that the table does not have may be between two collections.
+pub const KEYED_MISSES: u32 = 512
+
+/// Before the interpreter has `o[k] = v` add property `a`, a name for the table: objects that get many names, each time in another order, have so many shapes that the
+/// table forgets one before it is met again. Once that happened often, such an object becomes a dictionary, to which machine code can add without it.
+pub fn Vm.jit_may_spread(mut vm: Vm, v: Value, a: u32) {
+    let .Obj(o) = v else { return }
+    let oi = o.to_u64()
+    if a == NONE || (a & NAME_SYMBOL != 0 && a & NAME_INDEX == 0) || vm.prop_count(oi) < KEYED_MANY || vm.is_dict(oi) || !(vm.objs[oi].kind is .Ordinary) || vm.objs[oi].watched { return }
+    if !vm.is_shared(vm.shape_of(o)) || vm.find_prop(o, place_key(a)) != NONE { return }
+    if vm.shapes.keyed > 0 { vm.shapes.keyed -= 1; return }
+    vm.own_shape(o, true)
+}
+
 /// What `jit_enter_place` found out last, or PL_LENGTH if that is of no use here: `at` is the number of the property.
 @derive(Copy)
 pub struct LastPlace { kind: u32 = PL_LENGTH, holder: u32 = 0, at: u32 = 0, after: u32 = 0 }
@@ -231,6 +249,9 @@ pub fn Vm.jit_enter_class(mut vm: Vm, v: Value) -> bool needs { Units } {
 pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
     vm.jit_clear_places()
     let table = Native.words_at(mut vm.jit.places, 0, 0)
+    vm.jit.look_up = a.here()
+    a.push(RSI)
+    vm.jit_shared_search(mut a, LOOK_GET)
     vm.jit.get_any = a.here()
     vm.jit_shared_place(mut a, table, false, false)
     vm.jit.set_any = a.here()
@@ -244,6 +265,7 @@ pub fn Vm.jit_shared_places(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit_shared_key(mut a, named, find, sets, false)
     }
     let named = a.here()
+    vm.jit.own_name = named
     vm.jit_shared_own(mut a)
     vm.jit.own_key = a.here()
     vm.jit_shared_key(mut a, named, find, false, true)
@@ -733,7 +755,7 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: bo
     }
     a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
     a.jcc(CC_NE, miss)
-    vm.jit_shared_search(mut a, if sets { LOOK_SET } else { LOOK_GET })
+    if sets { vm.jit_shared_search(mut a, LOOK_SET) } else { a.pop(RSI); a.jmp_to(vm.jit.look_up) }
     a.bind(miss)
     if !sets { a.store64_i(mem(R15, WORDS_GETTER * 8), 0) }
     a.imm(RAX, 0)
@@ -880,7 +902,8 @@ const LOOK_GET: u8 = 0
 const LOOK_SET: u8 = 1
 const LOOK_OWN: u8 = 2
 
-/// Looks for the name in the upper half of rcx among the properties of the ordinary object at rax.
+/// Looks for the name in the upper half of rcx among the properties of the ordinary object at rax. To read, it goes on with the prototypes as long as these are ordinary
+/// objects, too. If an assignment finds nothing there either, a dictionary gets the property.
 priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     let l = vm.jit.layout
     let sets = how == LOOK_SET
@@ -891,6 +914,7 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     let none = a.label()
     let out = a.label()
     let atom = a.label()
+    let zero = a.label()
     // rsi: its number; bl: the tag of the key
     a.mov(RSI, RCX)
     a.shr_i(RSI, 32)
@@ -912,6 +936,9 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     a.imm(RDX, 0x9E3779B9)
     a.lea(RDI, mem_x(RSI, RDX, 0, 0))
     a.bind(atom)
+    if how != LOOK_OWN { a.push(RDI) }
+    let above = a.label()
+    a.bind(above)
     // r10: the table of keys that its shape has; r11: the keys; rdx: a place among them
     a.load32(RCX, mem(RAX, l.o_count.to_i32()))
     a.test(RCX, RCX)
@@ -942,6 +969,7 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     a.jmp(none)
     // by the hash table, as `Vm.find_indexed` does
     a.bind(hashed)
+    if how != LOOK_OWN { a.load64(RDI, mem(RSP, 0)) }
     a.imm(RDX, 0x9E3779B97F4A7C15u64.cast_signed())
     a.imul(RDI, RDX)
     a.mov(RDX, RDI)
@@ -990,9 +1018,22 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
         // without a prototype, or if that does not count, there is no such property, unless a string is an index
         let some = a.label()
         let sure = a.label()
-        if how == LOOK_GET { a.cmp32_mi(mem(RAX, l.o_proto.to_i32()), -1) }
+        if how == LOOK_GET {
+            let last = a.label()
+            a.load32(RAX, mem(RAX, l.o_proto.to_i32()))
+            a.cmp32_i(RAX, RAW_PROTO.cast_signed())
+            a.jcc(CC_A, last)
+            a.jcc(CC_E, zero)
+            a.times(RAX, RAX, l.obj_size.to_i32())
+            a.add(RAX, R13)
+            a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
+            a.jcc(CC_E, above)
+            a.bind(zero)
+            a.imm(RAX, 0)
+            a.jmp(some)
+            a.bind(last)
+        }
         a.imm(RAX, 0)
-        if how == LOOK_GET { a.jcc(CC_NE, some) }
         a.cmp32_i(RBX, l.key_atom.to_i32())
         a.jcc(CC_NE, sure)
         a.imul_i(RSI, RSI, l.str_size.to_i32())
@@ -1007,8 +1048,14 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
         a.bind(sure)
         a.lea(RAX, mem(R15, WORDS_NOTHING * 8))
         a.bind(some)
-    } else { a.imm(RAX, 0) }
+    } else {
+        vm.jit_shared_add(mut a, zero)
+        a.jmp(out)
+        a.bind(zero)
+        a.imm(RAX, 0)
+    }
     a.bind(out)
+    if how != LOOK_OWN { a.pop(RDX) }
     if how == LOOK_GET {
         // whoever gets 0 calls the getter that is noted: that of an earlier look must not stay
         let told = a.label()
@@ -1020,6 +1067,122 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.pop(RSI)
     a.ret()
+}
+
+/// A part of `Vm.jit_shared_search`: the object at rax has no property with the number in rsi and the tag in bl, and if it is a dictionary it gets one at the end. r10 is its table, r8
+/// and rdi where the number of the place goes if it has a hash table, and r9 the size of that less one. rax is then the address for the value. Goes to `zero`, with nothing done, if
+/// it is for the interpreter: also whenever something has to grow.
+priv fn Vm.jit_shared_add(vm: Vm, mut a: Asm, zero: u32) {
+    let l = vm.jit.layout
+    let own = a.label()
+    a.cmp32_mi(mem(RAX, l.o_shape.to_i32()), DICT_BIT.to_i32())
+    a.jcc(CC_B, zero)
+    a.cmp8_mi(mem(RAX, l.o_extensible.to_i32()), 1)
+    a.jcc(CC_NE, zero)
+    a.cmp8_mi(mem(RAX, l.o_watched.to_i32()), 0)
+    a.jcc(CC_NE, zero)
+    a.cmp32_i(RBX, l.key_sym.to_i32())
+    a.jcc(CC_E, zero)
+    a.cmp32_mi(mem(RAX, l.o_count.to_i32()), 0)
+    a.jcc(CC_E, zero)
+    // what is above it may have a setter, or not let it be assigned
+    a.push(RAX)
+    a.mov(RCX, RSI)
+    let named = a.label()
+    a.cmp32_i(RBX, l.key_index.to_i32())
+    a.jcc(CC_NE, named)
+    a.or32_i(RCX, NAME_INDEX.cast_signed())
+    a.bind(named)
+    a.shl_i(RCX, 32)
+    a.load32(RAX, mem(RAX, l.o_proto.to_i32()))
+    a.cmp32_i(RAX, RAW_PROTO.cast_signed())
+    let fail = a.label()
+    let above = a.label()
+    a.jcc(CC_E, fail)
+    a.jcc(CC_B, above)
+    // nothing is. (What begins with a digit may be a number, by which properties are not kept as names. `look_up` sees to that otherwise.)
+    a.cmp32_i(RBX, l.key_index.to_i32())
+    a.jcc(CC_E, own)
+    a.imul_i(RDX, RSI, l.str_size.to_i32())
+    a.add_m(RDX, mem(R15, l.v_strs))
+    a.cmp32_mi(mem(RDX, l.s_len.to_i32()), 0)
+    a.jcc(CC_E, own)
+    a.load64(RDX, mem(RDX, l.s_own.to_i32()))
+    a.load16(RDX, mem(RDX, 0))
+    a.sub_i(RDX, 48)
+    a.cmp32_i(RDX, 9)
+    a.jcc(CC_BE, fail)
+    a.jmp(own)
+    a.bind(above)
+    a.times(RAX, RAX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.cmp8_mi(mem(RAX, l.o_kind.to_i32()), l.k_ordinary.to_u8())
+    a.jcc(CC_NE, fail)
+    a.call_to(vm.jit.look_up)
+    a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    a.cmp(RAX, RDX)
+    a.jcc(CC_E, own)
+    a.bind(fail)
+    a.pop(RAX)
+    a.jmp(zero)
+    a.bind(own)
+    a.pop(RAX)
+    // rcx: how many it has. (At powers of two the interpreter also tells the collector that it grows.)
+    a.load32(RCX, mem(RAX, l.o_count.to_i32()))
+    a.lea(RDX, mem(RCX, 1))
+    a.test(RDX, RCX)
+    a.jcc(CC_E, zero)
+    for list in [0i32, 24] {
+        a.cmp_m(RCX, mem(R10, list + 8))
+        a.jcc(CC_NE, zero)
+        a.cmp_m(RCX, mem(R10, list + 16))
+        a.jcc(CC_AE, zero)
+    }
+    let near = a.label()
+    a.lea(RDX, mem(RCX, -(NEAR.to_i32())))
+    a.cmp_i(RCX, NEAR.to_i32())
+    a.jcc(CC_B, near)
+    a.cmp_m(RDX, mem(RAX, l.o_elems.to_i32() + 16))
+    a.jcc(CC_AE, zero)
+    a.bind(near)
+    let few = a.label()
+    a.cmp_i(RCX, PROPS_LINEAR.to_i32())
+    a.jcc(CC_B, few)
+    a.jcc(CC_E, zero)
+    // (a list of the library's image, which nobody may write to, has the capacity 0)
+    a.cmp64_mi(mem(R10, 64), 0)
+    a.jcc(CC_E, zero)
+    a.lea(RDX, mem_x(RCX, RCX, 0, 1))
+    a.cmp(RDX, R9)
+    a.jcc(CC_AE, zero)
+    a.store32(mem_x(R8, RDI, 2, 0), RCX)
+    a.bind(few)
+    a.load64(RDX, mem(R10, 0))
+    a.store32(mem_x(RDX, RCX, 3, 0), RBX)
+    a.store32(mem_x(RDX, RCX, 3, 4), RSI)
+    a.load64(RDX, mem(R10, 24))
+    a.imm(RSI, F_DEFAULT.to_i64())
+    a.store8(mem_x(RDX, RCX, 0, 0), RSI)
+    a.add64_mi(mem(R10, 8), 1)
+    a.add64_mi(mem(R10, 32), 1)
+    a.load32(RDX, mem(RAX, l.o_shape.to_i32()))
+    a.and32_i(RDX, (~DICT_BIT).cast_signed())
+    a.shl_i(RDX, 4)
+    a.add_m(RDX, mem(R15, l.v_shapes))
+    a.add32_mi(mem(RDX, 4), 1)
+    a.add64_mi(mem(R15, WORDS_TABLED * 8), 1)
+    a.add32_mi(mem(RAX, l.o_count.to_i32()), 1)
+    let beside = a.label()
+    a.sub_i(RCX, NEAR.to_i32())
+    a.jcc(CC_AE, beside)
+    a.lea(RAX, mem_x(RAX, RCX, 3, (l.o_vals + NEAR.to_u32() * 8).to_i32()))
+    let done = a.label()
+    a.jmp(done)
+    a.bind(beside)
+    a.add64_mi(mem(RAX, l.o_elems.to_i32() + 8), 1)
+    a.load64(RAX, mem(RAX, l.o_elems.to_i32()))
+    a.lea(RAX, mem_x(RAX, RCX, 3, 0))
+    a.bind(done)
 }
 
 /// Whether the present instruction, on the object in slot `i`, had better ask the table.
