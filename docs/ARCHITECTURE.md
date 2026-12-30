@@ -409,7 +409,8 @@ everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which 
 
 Most collections free objects and strings only. When much has been compiled (8 MB, or half of what there is) or many names and symbols are new (20,000,
 or half), the next one is *tidy* (`tidy.blood`): it also frees compiled code with all that belongs to it (functions, inline caches, side tables,
-positions, source), atoms, symbols, programs of RegExps and records of modules. It marks in Blood and takes several times as long as others. A program that loads much has all in use
+positions, source), atoms, symbols, programs of RegExps and records of modules. Which code the living objects are of is found in a pass over
+the marked ones (`tidy_look_at_marked`), so that machine code marks as always; looking through all code for names still makes such a collection longer than others. A program that loads much has all in use
 that is new, so after one that freed less than an eighth twice as much has to be new, and twice as much again, until one was worth it (`tidy.patience`).
 
 - Code goes by whole scripts. A script lives while there is a closure, frame, suspended generator, unread stack trace, `vm.Script` or module of it, or a
