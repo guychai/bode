@@ -12,6 +12,7 @@ assert.deepStrictEqual(Object.keys(new url.Url()), ['protocol', 'slashes', 'auth
 
 // every colon of the credentials stays, and half a character is replaced or refused
 assert.strictEqual(url.format({ host: 'h', auth: 'a:b:c%3Ad' }), 'a:b:c%253Ad@h');
+assert.strictEqual(url.parse('http://[é]_[::1]/x').hostname, 'é]_[::1');
 assert.throws(() => url.format({ host: 'h', auth: '\ud800' }), { code: 'ERR_INVALID_URI' });
 
 // a function that encodes sees empty texts and what has none
@@ -23,6 +24,9 @@ assert.strictEqual(querystring.parse('a=%zz+%').a, '%zz %');
 // labels that say xn-- without being packed stay
 for (const host of ['xn--', 'xn--a', 'xn--xn--', 'xn--.b']) assert.strictEqual(url.domainToUnicode(host), url.domainToASCII(host));
 assert.strictEqual(url.domainToUnicode('xn--bcher-kva.xn--p1ai'), 'bücher.рф');
+// (and all of them, where one from right to left may not stand beside the others)
+assert.strictEqual(url.domainToUnicode('9.xn--4gbrim.xn--bcher-kva'), '9.xn--4gbrim.xn--bcher-kva');
+assert.strictEqual(url.domainToUnicode('a.xn--4gbrim'), 'a.موقع');
 assert.strictEqual(url.domainToASCII('BÜCHER。РФ'), 'xn--bcher-kva.xn--p1ai');
 assert.strictEqual(url.domainToASCII('e\u0301.fr'), url.domainToASCII('é.fr'));
 assert.strictEqual(url.domainToASCII('אa'), '');
