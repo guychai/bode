@@ -11,3 +11,6 @@ const more = (n) => { const out = []; for (let i = 0; i < 300; i++) { const v = 
 for (const n of [1, -1, 1000, -1000, 4095, -4095, 2 ** 22, 0.25, 2 ** 40]) { let r; for (let k = 0; k < 40; k++) r = more(n); console.log(n, r); }
 try { by2(1n); } catch (e) { console.log(e.name); }
 console.log(by2({ valueOf: () => 9 }), by32(Symbol.iterator in [] ? 2 ** 34 : 0));
+// as fractions, which are exact
+const halves = [(x) => x / 2, (x) => x / -4, (x) => x / 0.5, (x) => x / 2 ** 40, (x) => x / 2 ** 1000, (x) => x / 2 ** -1022, (x) => x / 2 ** 1023, (x) => x / 2 ** -1074, (x) => x / 3, (x) => Math.floor(x / 2), (x) => (x / 8) % 1];
+for (const f of halves) { let r; for (let k = 0; k < 300; k++) r = edges.map(f); console.log(r.map((x) => Object.is(x, -0) ? '-0' : x).join(), [5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 3e-308].map(f).join()); }
