@@ -48,11 +48,13 @@ write('hosts', '127.0.0.1 localhost test\n::1 localhost ip6-localhost\n');
 write('nsswitch.conf', 'passwd: files\ngroup: files\nhosts: files dns\n');
 write('resolv.conf', fs.readFileSync('/etc/resolv.conf', 'utf8'));
 
-/** Older versions of bubblewrap have no overlays: a run then gets a copy of the tree. */
+/** What a suite writes goes to memory: a slow disk would count against its own time limits. Older versions of bubblewrap have no overlays: a run then
+ * gets a copy of the tree, in memory too if it has no more than so many MB. */
+const COPY_MB = 400;
 const OVERLAYS = String(spawnSync('bwrap', ['--help']).stdout).includes('--tmp-overlay');
 
 /** The arguments of bubblewrap: `exe` becomes `node` in PATH, `tree` the folder at work. */
-function sandbox({ exe, tree, keep, network, env = {}, out }) {
+function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   // (bluebird wants to be in a folder of its name)
   const work = `/work/${path.basename(path.dirname(tree))}`;
   const a = ['--unshare-all', '--die-with-parent', '--new-session', '--uid', '1000', '--gid', '1000', '--hostname', 'test', '--clearenv',
@@ -67,6 +69,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out }) {
     '--ro-bind', HERE, '/suites', '--dir', '/home/test');
   if (keep) a.push('--bind', tree, work, '--bind', path.join(o.dir, 'npm'), '/home/test/.npm');
   else if (OVERLAYS) a.push('--overlay-src', tree, '--tmp-overlay', work);
+  else if (copies) a.push('--ro-bind', tree, '/tree', '--tmpfs', work);
   else a.push('--bind', tree, work);
   if (out) a.push('--bind', out, '/out');
   if (exe !== NODE && process.env.BODE_DEV_LIB) { a.push('--ro-bind', process.env.BODE_DEV_LIB, '/lib-of-bode'); env = { ...env, BODE_DEV_LIB: '/lib-of-bode' }; }
@@ -79,6 +82,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out }) {
 /** Runs a command, which gets `limit` seconds. What it prints goes to `file`. */
 async function run(command, options, file, limit) {
   if (options.keep || OVERLAYS) return start(command, options, file, limit);
+  if (parseInt(spawnSync('du', ['-sm', options.tree]).stdout) <= COPY_MB) return start(command, { ...options, copies: true }, file, limit);
   const copy = `${options.tree}-${path.basename(options.out)}`, tree = path.join(copy, path.basename(path.dirname(options.tree)), 'tree');
   fs.rmSync(copy, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(tree), { recursive: true });
@@ -89,7 +93,8 @@ function start(command, options, file, limit) {
   return new Promise((resolve) => {
     fs.appendFileSync(file, `$ ${command.join(' ')}\n`);
     const fd = fs.openSync(file, 'a');
-    const child = spawn('bwrap', [...sandbox(options), '--', ...command], { stdio: ['ignore', fd, fd], env: { PATH: process.env.PATH }, detached: true });
+    const first = options.copies ? ['/bin/sh', '-c', 'cp -a /tree/. . && exec "$@"', 'sh'] : [];
+    const child = spawn('bwrap', [...sandbox(options), '--', ...first, ...command], { stdio: ['ignore', fd, fd], env: { PATH: process.env.PATH }, detached: true });
     fs.closeSync(fd);
     let late = false;
     const timer = setTimeout(() => { late = true; child.kill('SIGKILL'); }, limit * 1000);
