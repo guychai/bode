@@ -43,6 +43,26 @@ for (const bytes of [[], [1, 2], [255], [255, 16, 48], [255, 143]]) {
 }
 assert.throws(() => process.on('SIGKILL', () => {}), { code: 'EINVAL', syscall: 'uv_signal_start', message: 'uv_signal_start EINVAL' });
 
+// methods of a class with another `this`
+const on = (o, f, ...a) => head(() => Reflect.apply(f, o, a));
+const getter = (o, k) => Object.getOwnPropertyDescriptor(o, k).get;
+const cases = [
+  [on({}, RegExp.prototype.exec), 'Method RegExp.prototype.exec called on incompatible receiver #<Object>'],
+  [on(1, RegExp.prototype[Symbol.match]), 'Method RegExp.prototype.@@match called on incompatible receiver 1'],
+  [on({}, getter(RegExp.prototype, 'global')), 'RegExp.prototype.global getter called on non-RegExp object'],
+  [on({}, getter(DataView.prototype, 'buffer')), 'Method get DataView.prototype.buffer called on incompatible receiver #<Object>'],
+  [on([], DataView.prototype.getInt8), 'Method DataView.prototype.getInt8 called on incompatible receiver [object Array]'],
+  [on({}, Date.prototype.toISOString), 'Method Date.prototype.toISOString called on incompatible receiver #<Object>'],
+  [on({}, Date.prototype.setHours), 'Method Date.prototype.setHours called on incompatible receiver #<Object>'],
+  [on({}, Date.prototype.getTime), 'this is not a Date object.'],
+  [on({}, Symbol.prototype.toString), "Symbol.prototype.toString requires that 'this' be a Symbol"],
+  [on({}, Boolean.prototype.valueOf), "Boolean.prototype.valueOf requires that 'this' be a Boolean"],
+  [on({}, [].values().next), 'Method Array Iterator.prototype.next called on incompatible receiver #<Object>'],
+  [on({}, new Map().keys().next), 'Method Map Iterator.prototype.next called on incompatible receiver #<Object>'],
+  [on({}, (function* () {})().return), 'Method [Generator].prototype.return called on incompatible receiver #<Object>'],
+];
+for (const [said, message] of cases) assert.strictEqual(said, `TypeError: ${message}`);
+
 // an error of bytes that are no zstd comes with the first ones
 assert.throws(() => require('node:zlib').zstdDecompressSync(Buffer.from('ab')), { code: 'ZSTD_error_prefix_unknown', message: 'Unknown frame descriptor' });
 
