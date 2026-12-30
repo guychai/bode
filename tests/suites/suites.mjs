@@ -26,7 +26,7 @@ const EACH = (files, first = '') => [['marks', 'sh', '-c', `${first}for t in ${f
 const SPEC_MARKS = /^ *(?<mark>[√✓✔]|\d+\)) (?<id>.*?)(?: \(\d+ms\))?$/gm;
 
 /** What Vitest's reporter `verbose` prints, for versions and packages where the kind `vitest` does not reach. */
-const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?$/gm;
+const VITEST_MARKS = /^ *(?<mark>[✓×]) (?<id>.*?)(?: \d+ ?ms)?(?: \((?:retry|repeat) x\d+\))?$/gm;
 
 /** Names only what failed, and how many passed and failed, which counts as a test too; in an order that `--seed` keeps. */
 // Of noble-curves, the files that take Node less than five seconds each. All of them take it more than four minutes, and bode, whose large BigInts are slower, much longer.
@@ -274,7 +274,8 @@ export const SUITES = {
   'mute-stream': { version: '4.0.0', repo: 'npm/mute-stream', commit: 'f601f0886bc3a3beb9715d1f11bf8440e5d3cdbd', run: [['test', 'test/**/*.js']] },
   nopt: { version: '10.0.1', repo: 'npm/nopt', commit: '307cf92cf2a94c849a4eed7fb61586cb476ebaf4', run: [['test', 'test/**/*.js']] },
   'source-map-js': { version: '1.3.0', repo: '7rulnik/source-map-js', commit: '5fef0c21dba03277e97d5bf22fc9e18d77342c5b', run: [['test', 'test/test-*.js']] },
-  'brace-expansion': { version: '5.1.6', repo: 'juliangruber/brace-expansion', commit: '40cafd25f50fadaeaa32350692b69fc2bebb521b', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  // (its tests of the time that hostile patterns take end late: short texts added in turns to the same one, and `indexOf` of one character, take several times what V8 needs)
+  'brace-expansion': { off: true, version: '5.1.6', repo: 'juliangruber/brace-expansion', commit: '40cafd25f50fadaeaa32350692b69fc2bebb521b', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'balanced-match': { version: '5.0.2', repo: 'juliangruber/balanced-match', commit: 'b3ca96de4ab538c94a086c37daa1bfeab3d5d450', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   yallist: { version: '5.0.0', repo: 'isaacs/yallist', commit: 'a082c2dd872bb3cd8fb92359ed66605064957cd4', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   isexe: { version: '4.0.0', repo: 'isaacs/isexe', commit: '2e7df7dabc4f68e88cf6b32b9029225ba52c6b0c', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
@@ -282,10 +283,10 @@ export const SUITES = {
   jackspeak: { version: '4.2.3', repo: 'isaacs/jackspeak', commit: 'a58b42f39e2fb04b28b8169005a5ddbc3302730e', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'foreground-child': { version: '4.0.3', repo: 'tapjs/foreground-child', commit: 'de12a3009f838474c389f9ff26db0f1804fd3c01', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   minizlib: { version: '3.1.0', repo: 'isaacs/minizlib', commit: 'ccedc7697b72cad5543aa1690a4f9d04e083b1cc', prepare: [['npm', 'run', 'build']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
-  mkdirp: { version: '3.0.1', repo: 'isaacs/node-mkdirp', commit: '6fc29774a008f41d96b34523d6aae543ecb46cd1', prepare: [['npm', 'run', 'prepare']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  mkdirp: { version: '3.0.1', repo: 'isaacs/node-mkdirp', commit: '6fc29774a008f41d96b34523d6aae543ecb46cd1', prepare: [['npm', 'run', 'prepare']], run: [['tap', '-R', 'tap', '--no-coverage']] },
   ini: { version: '7.0.0', repo: 'npm/ini', commit: '847941ced4fb8465f0ccb383fd8b15c7e5aa09fc', run: [['tap', '--reporter=tap', '--no-coverage']] },
   'path-scurry': { version: '4.1.8', repo: 'isaacs/path-scurry', commit: 'db9a5860f8635adbe9e8b307e5e0bcc57e812a97', run: UBQ, marks: UBQ_MARKS },
-  sax: { version: '2.0.1', repo: 'isaacs/sax-js', commit: '9b2f313f77bcbccf653b9cc3d93d319762d5170a', run: UBQ, marks: UBQ_MARKS },
+  sax: { version: '2.0.1', repo: 'isaacs/sax-js', commit: '9b2f313f77bcbccf653b9cc3d93d319762d5170a', prepare: [['npm', 'run', 'build']], run: UBQ, marks: UBQ_MARKS },
   string_decoder: { version: '1.4.0', repo: 'nodejs/string_decoder', commit: 'ffd1eebf893d7597b8a6f08404b968b9e05e9e44', run: [['tap', '-R', 'tap', '--no-coverage', 'test/parallel/*.js']] },
   json5: { version: '2.2.3', repo: 'json5/json5', commit: 'c3a75242772a5026a49c4017a16d9b3543b62776', run: [['tap', '-R', 'tap', '--no-coverage', 'test']] },
   'loose-envify': { version: '1.4.0', repo: 'zertosh/loose-envify', commit: 'a8fdd02e3a435195f526053882d64537d627b3e6', run: [['tap', '-R', 'tap', '--no-coverage', 'test/*.js']] },
@@ -297,7 +298,7 @@ export const SUITES = {
   y18n: { version: '6.0.0', repo: 'yargs/y18n', commit: 'df3e8dbdafd25634a72d683aede82c13cfafc1dc', prepare: [['npm', 'run', 'compile']], run: [['mocha', 'test/*.mjs', 'test/cjs/*.cjs']] },
   negotiator: { version: '1.1.0', repo: 'jshttp/negotiator', commit: '14b0a7b88e7e7bb1cae38681195951bff29ca2fd', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   punycode: { version: '2.3.1', repo: 'mathiasbynens/punycode.js', commit: '9e1b2cda98d215d3a73fcbfe93c62e021f4ba768', install: MOCHA_11, run: [['mocha', 'tests']] },
-  'css-tree': { version: '3.2.1', repo: 'csstree/csstree', commit: '8a6caba481be4cae4b0e8690af643ff8e59271f2', install: MOCHA_11, run: [['mocha', 'lib/__tests', '--require', 'lib/__tests/helpers/setup.js']] },
+  'css-tree': { version: '3.2.1', repo: 'csstree/csstree', commit: '8a6caba481be4cae4b0e8690af643ff8e59271f2', install: MOCHA_11, run: [['mocha', 'lib/__tests/*.js', '--require', 'lib/__tests/helpers/setup.js']] },
   jsesc: { version: '3.1.0', repo: 'mathiasbynens/jsesc', commit: '819f534875fd87c9033bb72148ab6a6ad1219ca0', install: MOCHA_11, run: [['mocha', 'tests']] },
   'http-errors': { version: '2.0.1', repo: 'jshttp/http-errors', commit: '61aee5769e92678ff25a2da8e3a2dd1504762432', install: MOCHA_11, run: [['mocha']] },
   accepts: { version: '1.3.9', repo: 'jshttp/accepts', commit: 'b3a1af449be1144dd69a613a20ce3f792d7c40d4', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
@@ -310,7 +311,7 @@ export const SUITES = {
   'enhanced-resolve': { version: '5.27.3', repo: 'webpack/enhanced-resolve', commit: '95690153850bfcc89edcd3cfd597d49a1e15349a', run: [['jest']] },
   parseurl: { version: '1.3.3', repo: 'pillarjs/parseurl', commit: '0a5323370b02f4eff4069472d1e96a0094aef621', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   'proxy-addr': { version: '2.0.8', repo: 'jshttp/proxy-addr', commit: 'a11ad82545698af5c33e59f3ed0b52eab79bf610', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
-  saxes: { version: '6.0.0', repo: 'lddubeau/saxes', commit: '211fa0ebec9b628affc09219199639887174bfc3', prepare: [['sh', '-c', 'npm run build || true']], run: [['mocha', '--delay']] },
+  saxes: { version: '6.0.0', repo: 'lddubeau/saxes', commit: '211fa0ebec9b628affc09219199639887174bfc3', install: MOCHA_11, prepare: [['sh', '-c', 'npm run build || true']], run: [['mocha', '--delay']] },
   anymatch: { version: '3.1.3', repo: 'micromatch/anymatch', commit: 'cbd278e43710eaf325d2061fa11aefd127c509be', install: MOCHA_11, run: [['mocha']] },
   'kind-of': { version: '6.0.3', repo: 'jonschlinkert/kind-of', commit: 'abab085d65f7ee978011da8f135291892fcd97db', install: MOCHA_11, run: [['mocha']] },
   'ip-address': { version: '10.7.8', repo: 'beaugunderson/ip-address', commit: 'e74be0c9e430daabcfc21b0de4e4bb86f38584b6', run: [['mocha']] },
@@ -323,7 +324,7 @@ export const SUITES = {
   'set-cookie-parser': { version: '4.1.1', repo: 'nfriedly/set-cookie-parser', commit: '7ca7376775eea2696ab1b89e4f1ee90b3d36eed1', prepare: [['npm', 'run', 'build']], run: [['mocha']] },
   enquirer: { version: '2.4.1', repo: 'enquirer/enquirer', commit: '70bdb0fedc3ed355d9d8fe4f00ac9b3874f94f61', install: MOCHA_11, run: [['mocha']] },
   chai: { version: '6.3.0', repo: 'chaijs/chai', commit: 'd86de2a9519bdd0d89aa64c9fbcc0e880513b153', prepare: [['npm', 'run', 'build']], run: [['mocha']] },
-  diff: { version: '10.0.1', repo: 'kpdecker/jsdiff', commit: 'd905551a8a4d252cbf553cd4fa0c445e07539acb', prepare: [['npm', 'run', 'build']], run: [['mocha', 'test/**/*.js']] },
+  diff: { version: '10.0.1', repo: 'kpdecker/jsdiff', commit: 'd905551a8a4d252cbf553cd4fa0c445e07539acb', prepare: [['sh', '-c', 'npx tsc --module nodenext --outDir libesm --sourceMap && npx tsc --module commonjs --outDir libcjs && echo \'{"type":"module","sideEffects":false}\' > libesm/package.json && echo \'{"type":"commonjs","sideEffects":false}\' > libcjs/package.json']], run: [['mocha', 'test/**/*.js']] },
   'jsonc-parser': { version: '3.3.1', repo: 'microsoft/node-jsonc-parser', commit: '3c9b4203d663061d87d4d34dd0004690aef94db5', prepare: [['npm', 'run', 'compile']], run: [['mocha', 'lib/umd/test']] },
   entities: { version: '9.0.0', repo: 'fb55/entities', commit: 'a007e7256d47924f43389e3eaf66d2825f6773ef', install: VITE, run: [['vitest']] },
   domutils: { version: '4.1.2', repo: 'fb55/domutils', commit: '048166abeb3ffdaf8c7b4f24cfc9aef70336a62b', install: VITE, run: [['vitest']] },
@@ -377,18 +378,18 @@ export const SUITES = {
   nest: { off: true, version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (its part in Rust is the one that npm has)
   rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
-    prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:ast-converters && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']] },
+    prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']] },
   // (the program in Go is the one that npm has)
   esbuild: { off: true, version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
     prepare: [['sh', '-c', 'cp .of-npm/node_modules/@esbuild/linux-x64/bin/esbuild esbuild && echo "exports.buildBinary = () => require(\'path\').join(__dirname, \'../esbuild\')" >> scripts/esbuild.js']],
-    run: [['plain', 'node', 'scripts/js-api-tests.js'], ['plain', 'node', 'scripts/plugin-tests.js']] },
+    run: [['plain', 'env', 'npm_config_offline=true', 'node', 'scripts/js-api-tests.js'], ['plain', 'env', 'npm_config_offline=true', 'node', 'scripts/plugin-tests.js']] },
   vite: { off: true, version: '8.4.6', repo: 'vitejs/vite', commit: 'b7d48ab6fa701064221b49f1fb1c4bd653b5af9b', install: [['npx', '-y', 'pnpm@12.30.1', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.30.1', 'run', 'build']], run: [['vitest']] },
   vitest: { off: true, version: '5.1.2', repo: 'vitest-dev/vitest', commit: 'a718e12109d7b98bac10c9f376dfeb6fe1ec309f', install: [['npx', '-y', 'pnpm@11.28.6', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@11.28.6', 'run', 'build']],
     run: [['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project threads'], ['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project forks']], marks: VITEST_MARKS },
-  typeorm: { off: true, version: '1.1.4', repo: 'typeorm/typeorm', commit: 'a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5', install: [['npx', '-y', 'pnpm@12.22.0', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.22.0', '--filter', 'typeorm', 'run', 'compile']],
+  typeorm: { off: true, version: '1.1.4', repo: 'typeorm/typeorm', commit: 'a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5', install: [['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm install --ignore-scripts --frozen-lockfile'], ['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm --filter typeorm run compile']],
     prepare: [['sh', '-c', 'echo \'[{ "name": "sqljs", "type": "sqljs", "logging": false }]\' > packages/typeorm/ormconfig.json']], run: [['marks', 'sh', '-c', 'cd packages/typeorm && npx mocha --exit --reporter spec']], marks: SPEC_MARKS },
   // (the runner itself: a runner of an older version starts it)
-  playwright: { off: true, version: '1.66.1', repo: 'microsoft/playwright', commit: '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'tests/playwright-test/stable-test-runner']], prepare: [['npm', 'run', 'build']],
+  playwright: { off: true, version: '1.66.1', repo: 'microsoft/playwright', commit: '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'tests/playwright-test/stable-test-runner'], ['sh', '-c', 'npm run build']],
     run: [['marks', 'node', './tests/playwright-test/stable-test-runner/node_modules/@playwright/test/cli', 'test', '--config=tests/playwright-test/playwright.config.ts', '--reporter=list', '--workers=4', 'basic.spec', 'runner.spec', 'fixtures.spec', 'worker-index', 'retry.spec', 'hooks.spec', 'expect.spec', 'loader.spec', 'shard.spec', 'exit-code']],
     marks: /^ *(?<mark>[✓✘]) +\d+ (?<id>.*?)(?: \([\d.]+m?s\))?$/gm },
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },

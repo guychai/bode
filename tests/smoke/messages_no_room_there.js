@@ -2,7 +2,9 @@
 'use strict';
 const assert = require('node:assert'), { MessageChannel, Worker } = require('node:worker_threads'), { spawnSync } = require('node:child_process'), fs = require('node:fs');
 const MB = 1 << 20, big = new Uint8Array(200 * MB);
+require('node:v8').setFlagsFromString('--expose-gc'); const gc = require('node:vm').runInNewContext('gc');
 function limit(more) {
+  gc();
   spawnSync('true'); // the first child makes room for machine code, which is not to be counted
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   assert.strictEqual(spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${more === Infinity ? 'unlimited' : now + more}:unlimited`]).status, 0);
@@ -10,8 +12,8 @@ function limit(more) {
 async function main() {
   const descriptors = () => fs.readdirSync('/proc/self/fd').map((f) => { try { return fs.readlinkSync(`/proc/self/fd/${f}`); } catch { return ''; } }).filter((f) => f.startsWith('socket')).length;
   const wait = new Int32Array(new SharedArrayBuffer(4));
-  const worker = new Worker(`const { parentPort: p, workerData: w } = require('worker_threads');
-    p.on('messageerror', (e) => p.postMessage(String(e))); p.on('message', (m) => { if (m === 'wait') { p.postMessage('waits'); Atomics.wait(w, 0, 0); Atomics.store(w, 0, 0); } else p.postMessage(m.big?.length ?? m.length ?? 'port ' + (m.port !== undefined)); });`, { eval: true, workerData: wait });
+  const worker = new Worker(`const { parentPort: p, workerData: w } = require('worker_threads'); require('v8').setFlagsFromString('--expose-gc'); const gc = require('vm').runInNewContext('gc'); let held; /* (or a collection makes room) */
+    p.on('messageerror', (e) => p.postMessage(String(e))); p.on('message', (m) => { if (m === 'wait') { m = held = undefined; setImmediate(() => { gc(); p.postMessage('waits'); Atomics.wait(w, 0, 0); Atomics.store(w, 0, 0); }); } else { held ??= m.buffer && m; p.postMessage(typeof m === 'object' && m.big ? m.big.length : m.length ?? 'port ' + (m.port !== undefined)); } });`, { eval: true, workerData: wait });
   const answers = [], waiting = [];
   worker.on('message', (m) => { if (waiting.length > 0) waiting.shift()(m); else answers.push(m); });
   const answer = () => (answers.length > 0 ? answers.shift() : new Promise((r) => { waiting.push(r); }));
