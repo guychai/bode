@@ -570,6 +570,9 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   `connection_h2.js` (over `node:http2`), as the server chose by ALPN. `proxy.js` has the agents for proxies: forwarding, tunnels, SOCKS5, and what
   the environment says. `node:http` is not involved. `channels.js` holds the diagnostics channels. Integrity metadata and `Sec-WebSocket-Accept` are
   verified with the hashes of `node:crypto`.
+- **What strangers send or could foresee**: `trimOf()` of `internal/util.js` trims texts in linear time, where `/[ ]+$/` starts
+  over at each space. `randomBelow()` is for numbers that others must not guess (boundaries of forms, DNS queries, names of
+  blobs and temporary folders), which `Math.random()` gives away.
 - **Web Locks** (`internal/locks.js`): the main thread holds the queues of all threads. Requests and
   answers travel over the control channels of workers, and a thread that ends loses its locks.
 - **`node:stream/iter`** and **`node:zlib/iter`** (`lib/internal/streams/iter/`, only with
@@ -910,14 +913,19 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **Always checked**: CertificateVerify or the signed key exchange, Finished and PSK binders (compared in constant
   time), the marks of a downgrade in the server's random, TLS_FALLBACK_SCSV, extensions nobody asked for, shares
   that are not on the curve or lead to a secret of zero. A client insists on secure renegotiation.
-  Limits exist for the size of messages and chains, and for empty records, warnings and key updates in a row.
+  Limits exist for the size of chains, for empty records, warnings and key updates in a row, and for each type of message
+  (`kMostMessage`, as in OpenSSL). Type and size are looked at before the rest of a message is there, and one that comes in
+  many pieces costs no more than in one.
 - **CBC and RSA key transport** exist because Node has them. The MAC and padding of CBC are checked without
   branches on either, over a number of hash blocks that does not depend on them. A premaster secret that does not
   decrypt is replaced by a random one, so that it only shows in Finished. RSA key transport passes through
   JavaScript, where nothing promises constant time: prefer the defaults, which are ECDHE with an AEAD.
 - **Verification follows OpenSSL**, in the order of its checks and in which error is reported when there are
   several. As in Node the engine finishes a handshake with a certificate it does not trust, and notes why;
-  `socket.js` then ends the connection unless `rejectUnauthorized` is false.
+  `socket.js` then ends the connection unless `rejectUnauthorized` is false. How strong a signature is comes from
+  `signedBits()`, which knows the hash inside RSA-PSS; what it does not know has no strength. A revocation list counts only
+  for certificates that it covers (`Crl.covers()`: issuer, key, kind, place), and one that is limited in ways not known here for none.
+- **A name of a key agreed on elsewhere is a text.** Tickets come in the same field; bytes that are no text never reach `pskCallback`.
 - **bode has no list of root certificates.** Node carries Mozilla's; bode reads the system's: the file of
   `SSL_CERT_FILE` and the folders of `SSL_CERT_DIR`, else `/etc/ssl/certs/ca-certificates.crt` and the other usual places, plus
   `NODE_EXTRA_CA_CERTS`. So `tls.rootCertificates` and the lists `bundled` and `system` are the same here, and
@@ -928,8 +936,8 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
-- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, engines, `openssl.cnf`, Node's
-  blocklist of public keys, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
+- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, certificates with DSA, engines,
+  `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
 - To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
   the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
   message dropped, doubled, swapped, renamed, cut and with bits flipped, once with and once without a transcript that
