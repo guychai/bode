@@ -13,6 +13,52 @@ assert.strictEqual(bytes(new URL('file:///C:/a%20b'), { windows: true }), 'C:\\a
 says(() => bytes(5), 'The "path" argument must be of type string or an instance of URL. Received type number (5)', kType);
 assert.throws(() => bytes('http://a'), { code: 'ERR_INVALID_URL_SCHEME' });
 
+// hosts end where one in a URL would, and are only shown in other letters if these are allowed
+const hosts = { 'a/b': 'a', 'a?b': 'a', 'a\tb': 'ab', 'ß#x': 'xn--zca', '/a': '', 'a:80': '' };
+for (const [text, host] of Object.entries(hosts)) assert.strictEqual(url.domainToASCII(text), host, text);
+for (const h of ['xn--a', 'xn--', 'xn--a-', 'xn--example', 'xn--a-ecp.ru', 'xn--1ug', 'xn--0ca24w']) assert.strictEqual(url.domainToUnicode(h), h);
+assert.strictEqual(url.domainToUnicode('xn--4ca.xn--a'), 'ä.xn--a');
+assert.strictEqual(url.format(new URL('http://xn--a-/'), { unicode: true }), 'http://xn--a-/');
+assert.deepStrictEqual(['blob:/a', 'blob:https://a/b', 'blob:///x'].map((u) => new URL(u).origin), ['null', 'https://a', 'null']);
+assert.strictEqual(url.parse('/a{b}?c|d').href, '/a{b}?c|d');
+assert.strictEqual(url.format({ auth: 'a:b:c', host: 'h' }), 'a:b:c@h');
+assert.throws(() => url.format({ auth: '\ud800', host: 'h' }), { code: 'ERR_INVALID_URI' });
+
+assert.strictEqual(path.win32.relative('\\a\\b', '/'), '..\\..');
+assert.strictEqual(path.win32.relative('/', 'C:\\'), 'C:');
+assert.strictEqual(path.win32.relative('/', '\\a\\b'), 'a\\b');
+assert.strictEqual(path.posix.basename('//', '.b'), '//');
+assert.ok(path.win32.resolve('').includes('\\'));
+
+// variables of .env files are sorted by name
+const env = (text) => JSON.stringify(util.parseEnv(text));
+assert.strictEqual(env('b=1\né=2\nA=3\r\n2=x\n1=y'), '{"1":"y","2":"x","A":"3","b":"1","é":"2"}');
+assert.strictEqual(env('=\n=x\n = y\nA= \u00a0z '), '{"":"","A":"\u00a0z"}');
+
+// what is kept from the bytes before comes out as soon as it is whole
+const utf16 = new (require('string_decoder').StringDecoder)('utf16le');
+assert.deepStrictEqual(['3d', 'd8', '4dde3dd8', '4d', 'de'].map((b) => utf16.write(Buffer.from(b, 'hex'))), ['', '\ud83d', '\ude4d', '', '\ud83d\ude4d']);
+assert.throws(() => Buffer.alloc(2).writeUIntBE(256, undefined, 1), { code: kType });
+assert.strictEqual(util.inspect(new ArrayBuffer(1), { colors: true }).includes('byteLength'), true);
+
+// glob patterns: a backslash separates, a slash at the end asks for a folder, and sets take any character
+const globs = {
+  'a\\b': ['a/b'], 'a/': ['a/'], '[&!\\-]': [], '[a&!]': ['a', '&', '!'], '[!a]': ['b', '&'], '[z-a]': [], '[[:digit:]x]': ['7', 'x'], '[]a]': [']', 'a'], '?': ['a', '&'],
+  '!(a|b)': ['ab', '&'], '+(a|b)': ['a', 'ab'], '*(a)': ['', 'aa'], '**/b': ['b', 'a/b', 'a/c/b'], 'a/**': ['a/', 'a/b'], 'x/../a': ['a'], '{01..5..2}': ['01', '03', '05'], '${a,b}': ['${a,b}'], '\\': ['/'],
+};
+const names = ['a', 'b', '&', '!', '-', ']', 'x', '7', '😀', '.a', '', 'aa', 'ab', 'a/', 'a/b', 'a/c/b', 'a/.c/b', '01', '03', '05', '2', '${a,b}', '/', '\\'];
+for (const [pattern, some] of Object.entries(globs)) {
+  for (const name of some) assert.ok(path.matchesGlob(name, pattern), `${name} ${pattern}`);
+  const all = names.filter((n) => path.matchesGlob(n, pattern));
+  if (some.length < 1) assert.deepStrictEqual(all, [], pattern);
+  assert.ok(!all.includes('.a') && !all.includes('a/.c/b'), `${pattern} ${all}`);
+}
+assert.ok(!path.matchesGlob('a', 'a/') && !path.matchesGlob('a', 'a/**') && !path.matchesGlob('x', '{,a}'));
+assert.ok(path.win32.matchesGlob('C:\\a\\b.js', 'c:/*/*.js'));
+assert.ok(!path.matchesGlob('😀', '?') && path.matchesGlob('😀', '??')); // units, not characters
+// (many stars take no more time than few)
+assert.strictEqual(path.matchesGlob('a/'.repeat(60), '**/a/'.repeat(25) + 'b'), false);
+
 assert.strictEqual(typeof util.debuglog(undefined), 'function');
 assert.throws(() => util.formatWithOptions(() => {}, '%s', 1), { code: kType });
 assert.throws(() => new util.MIMEType('a'), { message: 'The MIME syntax for a type in "a" is invalid' });
@@ -69,6 +115,13 @@ assert.deepStrictEqual({ ...told[0], line: 0, column: 0 }, { source: 'console-ap
   process.chdir(dir);
   for (const p of ['', '.', './', './.', '..', 'd/..', '*/..']) assert.deepStrictEqual(fs.globSync(p), [], p);
   assert.deepStrictEqual(fs.globSync(['', 'd', '{.,d/f}', '../.']).sort(), ['..', 'd', 'd/f']);
+  // what an excluded folder holds is not found, though the folder may be; links to folders are not followed
+  fs.symlinkSync('d', 'l');
+  assert.deepStrictEqual(fs.globSync('**', { exclude: ['d/**'] }).sort(), ['.', 'l']);
+  assert.deepStrictEqual(fs.globSync('*', { exclude: ['d/**'] }).sort(), ['d', 'l']);
+  assert.deepStrictEqual(fs.globSync(['*/f', 'd/f/**', '*/', '**/.']).sort(), ['d', 'd/f']);
+  assert.deepStrictEqual(fs.globSync('l/*'), ['l/f']);
+  fs.unlinkSync('l');
   assert.deepStrictEqual(fs.globSync('/'), ['/']);
   const places = (list) => list.map((e) => `${e.parentPath}|${e.name}`);
   assert.deepStrictEqual(places(fs.globSync('**', { withFileTypes: true })), ['.|.', '.|d', 'd|f']);
