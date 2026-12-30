@@ -96,16 +96,17 @@ const values = [undefined, null, true, false, 0, -0, 1, -1.5, NaN, Infinity, 'a'
 
 // the greatest and the least of a list
 {
-  const most = (x) => Math.max(...x), least = (x) => Math.min(...x), more = (x) => Math.max(1, ...x, 2), applied = (x) => Math.max.apply(null, x);
+  const most = (x) => Math.max(...x), least = (x) => Math.min(...x), more = (x) => Math.max(1, ...x, 2), applied = (x) => Math.max.apply(null, x), reflected = (x) => Reflect.apply(Math.max, null, x);
   hot(most, [1, 2]); hot(least, [1, 2]);
   for (const list of [[1], [3, 1, 2], [-1, -5], [0, -0], [-0, 0], [-0, -0], [1.5, 2, -3e300], [Infinity, 1], [-Infinity], [1, NaN, 2], [NaN], [], ['4', 3], [null, -1], [true, 0], [undefined], [1, , 3], [{ valueOf: () => 9 }, 1], Array.from({ length: 500 }, (_, i) => (i * 7919) % 501)]) {
     let a = -Infinity, b = Infinity;
     for (const v of Array.from(list, Number)) { a = Math.max(a, v); b = Math.min(b, v); }
     for (let i = 0; i < 3; i++) {
-      assert(Object.is(hot(most, list), a), `${list}`); assert(Object.is(hot(least, list), b), `${list}`); assert(Object.is(hot(applied, list), a)); assert(Object.is(hot(more, list), Math.max(a, 2)));
+      assert(Object.is(hot(most, list), a), `${list}`); assert(Object.is(hot(least, list), b), `${list}`); assert(Object.is(hot(applied, list), a)); assert(Object.is(hot(reflected, list), a)); assert(Object.is(hot(more, list), Math.max(a, 2)));
     }
   }
   assert.throws(() => hot(most, [1n]), TypeError); assert.throws(() => most(5), TypeError);
+  assert.throws(() => applied(5), TypeError); assert.strictEqual(applied(), -Infinity); assert.strictEqual(applied({ length: 2, 0: 4, 1: 5 }), 5); assert.throws(() => reflected(), TypeError);
   const max = Math.max; Math.max = () => 'mine'; assert.strictEqual(most([1]), 'mine'); Math.max = max; assert.strictEqual(most([1]), 1);
   for (const [l, r] of [[[3, 4], 5], [[2, 3, 6], 7], [[1, 1, 1, 1], 2], [[], 0], [[-0], 0], [[NaN, Infinity], Infinity], [[NaN, 1, 2], NaN], [Array(9).fill(1), 3], [Array(8).fill(0), 0], [[1, '2', 2], 3]]) assert(Object.is(hot((x) => Math.hypot(...x), l), r), `${l}`);
 }
