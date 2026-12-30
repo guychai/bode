@@ -21,4 +21,7 @@ try {
   const coloured = run('colour.js', 'console.log({ a: 1 })', { FORCE_COLOR: '1', NO_COLOR: '1' });
   assert.strictEqual(coloured.stdout, '{ a: \u001b[33m1\u001b[39m }\n');
   assert.match(coloured.stderr, /Warning: The 'NO_COLOR' env is ignored due to the 'FORCE_COLOR' env being set\./);
+  // which some modules say as soon as they are loaded
+  for (const [text, says] of [["require('assert')", true], ["import('node:test')", true], ["require('util').styleText('red', 'a')", true], ["require('util')", false], ["require('worker_threads')", false]])
+    assert.strictEqual(run('quiet.js', text, { FORCE_COLOR: '1', NO_COLOR: '1' }).stderr.includes("'NO_COLOR' env is ignored"), says, text);
 } finally { fs.rmSync(dir, { recursive: true }); }

@@ -161,7 +161,7 @@ function fromTap(text) {
 
 /** What two runs of the same program never have in common: times, numbers of processes and ports, places in the library, sizes of memory, random names. */
 const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').replace(/\b\d+(\.\d+)? ?([mµμn]?s|seconds?|minutes?)\b/g, 'TIME').replace(/\b\d+m TIME/g, 'TIME').replace(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.,\d]*Z?/g, 'TIME')
-  .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/\bCompleted in TIME( TIME)?/g, 'Completed').replace(/\b(duration_ms:? |"(?:\w*Time|start|end|runtime|\w*[dD]uration)": ?)\d+(\.\d+)?/g, '$1TIME')
+  .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/\bCompleted in TIME( TIME)?/g, 'Completed').replace(/(\bduration_ms:? |"(?:\w*Time|start|end|startAt|runtime|\w*[dD]uration)": ?)\d+(\.\d+)?/g, '$1TIME')
   .replace(/(?<=Duration +TIME) \([\w %,]+\)/g, '').replace(/\d+ MB heap/g, 'MB heap').replace(/(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):\d{4,5}/g, '$1:PORT').replace(/(?<=\/dlx\/)[\da-f]+\/[\w-]+/g, 'RANDOM').replace(/(?<=original state \()[\da-f]+/g, 'HASH')
   .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
   .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '')
