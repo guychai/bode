@@ -9,7 +9,7 @@
 /// trees. It only opens what stat() says is a file, so it waits for nobody.
 ///
 /// One thread for the whole process, for the engine of the main thread, and none where there is one processor, or where a program may not read all files
-/// (lib/internal/modules/cjs/loader.js). It stops when it is AHEAD_ROOM ahead. What nobody asked for goes with the second collection.
+/// (lib/internal/modules/cjs/loader.js). It stops when it is AHEAD_ROOM ahead. What nobody asked for goes when the program has stopped loading.
 ///
 /// V8 has the like for scripts that a browser streams; the rest is our own.
 namespace bode
@@ -28,6 +28,8 @@ priv const AH_SIZE: u64 = 232
 priv const AHEAD_ROOM: u64 = 0x200000
 /// Larger files take longer than the program needs to come to them, or are data.
 priv const AHEAD_LARGEST: u64 = 0x1000000
+/// See `forget_ahead`.
+priv const AHEAD_QUIET: u32 = 8
 priv const AHEAD_STACK: u64 = 0x800000
 /// A program that loads more files than this makes them itself, over and over.
 priv const AHEAD_MOST: u64 = 20000
@@ -39,7 +41,7 @@ priv const CJS_TAIL: str = "\n})"
 /// A file that is asked for, by the name in the text, from folder `dir`.
 pub struct Wish { dir: str, name: str, imported: bool }
 
-priv struct AheadFile { path: str, sum: u32, is_module: bool, src: Vec<u8>, ast: Vec<Ast>, age: u8 = 0 }
+priv struct AheadFile { path: str, sum: u32, is_module: bool, src: Vec<u8>, ast: Vec<Ast> }
 
 priv struct Board {
     /// What CommonJS modules ask for, the next one last: they load one file with all it needs, and then the next.
@@ -53,6 +55,8 @@ priv struct Board {
     at: str = ""
     done: Vec<AheadFile> = []
     size: u64 = 0
+    /// Collections since the engine took a file.
+    quiet: u32 = 0
 }
 
 /// In the engine: the block, or 0; what waits until the library has decided whether there is to be a thread; and whether it has.
@@ -119,7 +123,7 @@ priv fn folder_of(path: str) -> str {
 pub fn ahead_thread(b: u64) -> u64 {
     provide { std.Unsafe } { provide { Native, Libc, Stack } {
         let floor = stack_here() - AHEAD_STACK / 8 * 7
-        let finder = Finder { types: Map.new(), real: Map.new() }
+        let finder = Finder { asked: Set.new(), types: Map.new(), real: Map.new() }
         let _ = Native.mutex_lock(b + AH_MUTEX)
         let on = true
         while on {
@@ -134,7 +138,7 @@ pub fn ahead_thread(b: u64) -> u64 {
             }
             let _ = Native.mutex_unlock(b + AH_MUTEX)
             let t1 = thread_ns()
-            let found = finder.find(w)
+            let found = if finder.asked.insert("${w.dir}//${w.name}") { finder.find(w) } else { .None }
             say_ahead("found ${thread_ns() - t1} ${w.name}")
             let _ = Native.mutex_lock(b + AH_MUTEX)
             let .Some((path, is_module)) = move found else { continue }
@@ -200,6 +204,8 @@ priv fn file_bytes(path: str) -> Option<Vec<u8>> needs { Libc } {
 
 /// Finds the usual cases of what lib/internal/modules/ finds.
 priv struct Finder {
+    /// What was looked for already: many files of a folder ask for the same ones.
+    asked: Set<str>
     /// For each folder: whether `.js` files in it are modules, as the next package.json says.
     types: Map<str, bool>
     /// Folders without links in their paths.
@@ -442,6 +448,7 @@ priv fn Vm.parsed_ahead(mut vm: Vm, path: str, mut src: Vec<u8>, is_module: bool
         if v[0].done[i].sum != sum || v[0].done[i].path != path { continue }
         let .Ok(f) = try v[0].done.remove(i) else { break }
         v[0].size -= f.src.len()
+        v[0].quiet = 0
         got = .Some(f)
         break
     }
@@ -490,26 +497,23 @@ pub fn Vm.sys_parse_ahead(mut vm: Vm, may: Value) -> Value needs { Io } {
     .Bool(true)
 }
 
-/// At the end of a collection: what nobody has asked for since the one before goes.
+/// At the end of a collection: once the program has not taken a file for so many collections it has loaded what it needs, and the rest goes.
 pub fn Vm.forget_ahead(mut vm: Vm) needs { Io } {
     let b = vm.node.ahead.block
     if b == 0 { return }
     let _ = Native.mutex_lock(b + AH_MUTEX)
     let v = take_board(b)
-    let i: u64 = 0
-    let gone = false
-    while i < v[0].done.len() {
-        v[0].done[i].age += 1
-        if v[0].done[i].age < 2 { i += 1; continue }
-        v[0].size -= v[0].done[i].src.len()
-        say_ahead("forgot 0 ${v[0].done[i].src.len()} ${v[0].done[i].path}")
-        let _ = try v[0].done.remove(i)
-        gone = true
+    v[0].quiet += 1
+    if v[0].quiet >= AHEAD_QUIET {
+        for f in v[0].done { say_ahead("forgot 0 ${f.src.len()} ${f.path}") }
+        v[0].done = []
+        v[0].deep = []
+        v[0].wide = []
+        v[0].next = 0
+        v[0].size = 0
     }
     put_board(b, move v)
-    let idle = gone && peek64(b + AH_IDLE) != 0
     let _ = Native.mutex_unlock(b + AH_MUTEX)
-    if idle { let _ = Native.cond_signal(b + AH_WORK) }
 }
 
 priv fn v_size(v: Vec<u8>) -> u64 { v.len() }
