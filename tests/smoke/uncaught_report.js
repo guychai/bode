@@ -15,6 +15,8 @@ try {
   assert.strictEqual(run('tabs.js', '\t\tlet let').stderr.split('SyntaxError').length, 2);
   // nothing between the place and the error if an export is missing
   assert.match(run('missing.mjs', "import { nope } from 'node:fs';").stderr, /^file:.*missing\.mjs:1\nimport \{ nope \} from 'node:fs';\n         \^\^\^\^\nSyntaxError: The requested module 'node:fs' does not provide an export named 'nope'\n/);
+  // an error of TypeScript shows the lines around it, and no code of the runtime
+  for (const name of ['enum.ts', 'enum.mts', 'enum.cts']) assert.match(run(name, 'let a = 1;\nlet b = 2;\nenum A { B }\nlet c = 3;\n').stderr, /^file:.*enum\.[mc]?ts:3\nlet b = 2;\nenum A \{ B \}\n\^{12}\nlet c = 3;\n\nSyntaxError \[ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX\]: /);
   // FORCE_COLOR counts for the console too, whatever it writes to
   const coloured = run('colour.js', 'console.log({ a: 1 })', { FORCE_COLOR: '1', NO_COLOR: '1' });
   assert.strictEqual(coloured.stdout, '{ a: \u001b[33m1\u001b[39m }\n');

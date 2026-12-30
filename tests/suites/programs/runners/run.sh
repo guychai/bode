@@ -12,7 +12,7 @@ typescript() {
 bundlers() {
   t esbuild node $B/esbuild/bin/esbuild src/main.ts --bundle --platform=node --outfile=/tmp/esbuild.js --sourcemap && t esbuild-run node /tmp/esbuild.js
   t esbuild-api node -e 'const e=require("esbuild");(async()=>{const c=await e.context({entryPoints:["src/main.ts"],bundle:true,platform:"node",write:false,plugins:[{name:"p",setup(b){b.onLoad({filter:/lib/},()=>({contents:"export const Level=[,,`L`],Shapes={sides(){}},Thing=class{hello(){}},fail=1",loader:"js"}))}}]});console.log((await c.rebuild()).outputFiles[0].text);await c.dispose();console.log(e.transformSync("let a:number=1",{loader:"ts"}).code);await e.build({stdin:{contents:"let let"},logLevel:"silent"}).catch(x=>console.log(x.message))})()'
-  SORTED=1 run tsup tsup:tsup src/main.ts src/lib.ts --format cjs,esm --dts --out-dir /tmp/tsup; t tsup-out bash -c 'cd /tmp/tsup && wc -c *'; run tsdown tsdown:tsdown src/lib.ts --format cjs,esm --out-dir /tmp/tsdown
+  SORTED=1 run tsup tsup:tsup src/main.ts src/lib.ts --format cjs,esm --dts --out-dir /tmp/tsup; t tsup-out bash -c 'cd /tmp/tsup && wc -c *'; SORTED=1 run tsdown tsdown:tsdown src/lib.ts --format cjs,esm --out-dir /tmp/tsdown
   run webpack webpack-cli:webpack-cli; t webpack-run node /tmp/webpack/main.js; run swc-cli @swc/cli:swc src -d /tmp/swc; run babel @babel/cli:babel --presets @babel/preset-env server.js
   LIMIT=100 run parcel parcel:parcel build src/main.ts --no-cache --dist-dir /tmp/parcel; run rollup rollup:rollup server.js -f cjs
 }

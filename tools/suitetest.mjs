@@ -164,7 +164,9 @@ const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').
   .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/\bCompleted in TIME( TIME)?/g, 'Completed').replace(/\b(duration_ms:? |"(?:\w*Time|start|end|runtime|\w*[dD]uration)": ?)\d+(\.\d+)?/g, '$1TIME')
   .replace(/(?<=Duration +TIME) \([\w %,]+\)/g, '').replace(/\d+ MB heap/g, 'MB heap').replace(/(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):\d{4,5}/g, '$1:PORT').replace(/(?<=\/dlx\/)[\da-f]+\/[\w-]+/g, 'RANDOM').replace(/(?<=original state \()[\da-f]+/g, 'HASH')
   .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
-  .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '').trim();
+  .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '')
+  // (what pnpm says on the way, by the clock; its last line ends with "done")
+  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '').trim();
 
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
