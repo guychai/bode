@@ -1,0 +1,1 @@
+module.exports = { rootDir: ".", testMatch: ["<rootDir>/jest/**/*.test.[jt]s"], transform: { "\\.ts$": ["ts-jest", { diagnostics: false, tsconfig: { module: "commonjs", esModuleInterop: true, isolatedModules: true } }] }, collectCoverageFrom: ["src/*.{ts,cjs}"] };

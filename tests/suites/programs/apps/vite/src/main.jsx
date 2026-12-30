@@ -1,0 +1,14 @@
+import { createRoot } from 'react-dom/client';
+import { createApp, h } from 'vue';
+import { mount } from 'svelte';
+import './style.scss';
+import One from './One.vue';
+import Two from './Two.svelte';
+import logo from './logo.svg';
+import raw from './text.txt?raw';
+const root = document.getElementById('app');
+createRoot(root).render(<img src={logo} alt={raw} />);
+createApp({ render: () => h(One, { n: 1 }) }).mount(root);
+mount(Two, { target: root, props: { n: 2 } });
+import('./late.js').then((m) => m.default(import.meta.env.MODE));
+if (import.meta.hot) import.meta.hot.accept();

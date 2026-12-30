@@ -68,7 +68,9 @@ priv const EN_ENV_LEN: u64 = 56
 priv const EN_STOP: u64 = 64
 /// 1 while its end of the socket is open. Changes under the mutex of all engines.
 priv const EN_HEARS: u64 = 72
-priv const EN_SIZE: u64 = 80
+/// The engine loaded libraries that may keep something in the memory of the thread.
+priv const EN_FOREIGN: u64 = 80
+priv const EN_SIZE: u64 = 88
 
 /// Address space for a stack: what `limit_stack` gives at most, and some more. Only what is used takes memory.
 priv const THREAD_STACK: u64 = 0x20400000
@@ -225,12 +227,13 @@ pub fn Vm.fd_close(mut vm: Vm, fd: i64) -> i64 needs { Io } {
 /// The whole program of a thread: an engine, and if no other runs then, the next one that comes within a while.
 ///
 /// What Blood's allocator keeps for a thread, up to some megabytes, goes back when the thread ends and not before. So only one thread ever waits.
+/// None does that has run an engine with addons: each worker is a new thread to them in Node, with thread-local variables as they were at first.
 @export("bode_worker_thread")
 pub fn worker_thread(t: u64) -> u64 {
     provide { std.Unsafe } { provide { std.sys.Host, Libc, Native, Stack, bode.sql.Os } {
         let (p, size) = (peek64(t + TH_PROCESS), peek64(t + TH_STACK))
         while peek64(t + TH_JOB) != 0 {
-            run_engine(p, peek64(t + TH_JOB), stack_here(), size)
+            let foreign = run_engine(p, peek64(t + TH_JOB), stack_here(), size)
             let _ = Native.mutex_lock(p + PR_MUTEX)
             poke64(t + TH_JOB, 0)
             poke64(p + PR_LIVE, peek64(p + PR_LIVE) - 1)
@@ -244,7 +247,7 @@ pub fn worker_thread(t: u64) -> u64 {
                 let _ = std.mem.trim_heap()
                 let _ = Native.mutex_lock(p + PR_MUTEX)
             }
-            if peek64(p + PR_LIVE) == 0 && peek64(p + PR_IDLE) == 0 { wait_for_job(p, t, size) }
+            if peek64(p + PR_LIVE) == 0 && peek64(p + PR_IDLE) == 0 && !foreign { wait_for_job(p, t, size) }
             if peek64(t + TH_JOB) == 0 { poke64(p + PR_THREADS, peek64(p + PR_THREADS) - 1) }
             let _ = Native.mutex_unlock(p + PR_MUTEX)
         }
@@ -276,12 +279,14 @@ priv fn zero_ended(at: u64, len: u64) -> Vec<Vec<u8>> needs { Native } {
     out
 }
 
-/// As `run_program` in main.blood, for one worker. `top` is an address on the stack above everything here, `size` that of the stack.
+/// As `run_program` in main.blood, for one worker. Whether it loaded libraries. `top` is an address on the stack above everything here, `size` that of the stack.
 @inline(never)
-priv fn run_engine(p: u64, job: u64, top: u64, size: u64) needs { Io } {
+priv fn run_engine(p: u64, job: u64, top: u64, size: u64) -> bool needs { Io } {
     if peek64(p + PR_IMAGE) == 0 || !run_image(p, job, top, size) { run_slowly(p, job, top, size) }
+    let foreign = peek64(job + EN_FOREIGN) != 0
     // whoever waits may go on; `job` is theirs from here on
     wake_loop(peek64(job + EN_EVENT) + 1)
+    foreign
 }
 
 /// Runs the engine to its end, made from the library's image. False if it has to start without that, as its options are others.
@@ -347,6 +352,7 @@ priv fn Vm.end_thread(mut vm: Vm, code: u8) needs { Io } {
 /// The program has ended, on whichever way, and nothing is left on the stack: addons do what they do at the end of their environment.
 priv fn Vm.last_calls(mut vm: Vm) needs { Io } {
     if vm.node.napi.enter == 0 { return }
+    if vm.node.own.job != 0 { poke64(vm.node.own.job + EN_FOREIGN, 1) }
     vm.node.own.ended = true
     vm.node.own.over = false
     vm.terminating = false

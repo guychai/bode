@@ -1,0 +1,2 @@
+import react from '@vitejs/plugin-react'; import vue from '@vitejs/plugin-vue'; import { svelte } from '@sveltejs/vite-plugin-svelte'; import autoprefixer from 'autoprefixer';
+export default { root: import.meta.dirname, cacheDir: '/tmp/vite-cache', plugins: [react(), vue(), svelte({ configFile: false })], css: { postcss: { plugins: [autoprefixer({ overrideBrowserslist: ['safari 14'] })] } }, build: { outDir: '/tmp/vite', emptyOutDir: true, sourcemap: true, assetsInlineLimit: 0 } };
