@@ -51,6 +51,10 @@ pub struct Heap {
     text_end: u64 = 0
     text_sum: u64 = 0
     text_bytes: u64 = 0
+    /// So many free places for strings each stop sees to; how many there were after the last one, and how many strings the table had.
+    text_need: u64 = 1024
+    text_had: u64 = 0
+    text_len: u64 = 0
     /// A byte for each string, 1 if the last collection found it. They lie beside the strings, so that marking one that lives need not fetch it.
     /// Those of strings that were swept mean nothing any more.
     text_marks: Vec<u64> = []
@@ -259,6 +263,8 @@ pub fn Vm.heap_stop(mut vm: Vm) needs { Io } {
     }
     let texts = vm.heap.text_end - vm.heap.text_at
     if texts > 0 {
+        let taken = vm.heap.text_had.saturating_sub(vm.free_strs.len()) + vm.strs.len().saturating_sub(vm.heap.text_len)
+        vm.heap.text_need = std.num.min(std.num.max(taken + taken / 4, vm.heap.text_need - vm.heap.text_need / 8), STOP_EVERY)
         let stops = if vm.pages.due > vm.allocs { (vm.pages.due - vm.allocs) / STOP_EVERY } else { 0 }
         vm.sweep_texts(if stops < 2 { texts } else { texts / stops })
         vm.find_texts()
@@ -351,6 +357,7 @@ priv fn Vm.watched_dead(mut vm: Vm) needs { Io } {
 
 /// Before marking.
 pub fn Vm.heap_begin(mut vm: Vm) needs { Io } {
+    if vm.jit.joins.len() > 0 { vm.forget_joins() }
     vm.free_late()
     vm.sweep_texts(ALL_TEXTS)
     vm.forget_quick_lists()
@@ -433,19 +440,43 @@ pub fn Vm.sweep_texts_begin(mut vm: Vm) {
 
 /// So many strings are looked at for free places at once: about 0.1 ms if all of them live.
 const FIND_MOST: u64 = 0x10000
+/// Steps in which they are.
+const FIND_ROW: u64 = 256
 pub const ALL_TEXTS: u64 = 0xFFFFFFFFFFFFFFFF
 
-/// Sweeps at the end of the table until there are numbers for all strings that may be made before the next stop. Where many live there are none for long, and new strings
-/// would make the table longer in every collection. What a program keeps from its beginning on is at the front, and where there were no places left, new strings came to the
-/// end: the dead are found there. If `FIND_MOST` do not have enough the table does grow a little, so that nobody waits for a large one.
-/// No more than that are swept here: what the dead had is in the cache when it is used again soon.
+/// At a stop: sweeps at the end of the table until there are numbers for as many strings as were made between the last two stops, and some more. Where many live there are
+/// none for long, and new strings would make the table longer in every collection. What a program keeps from its beginning on is at the front, and where there were no places
+/// left, new strings came to the end: the dead are found there.
+/// No more than that are swept here: nobody waits for more, and what the dead had is in the cache when it is used again soon.
 priv fn Vm.find_texts(mut vm: Vm) needs { Io } {
     let least = std.num.max(vm.heap.text_end.saturating_sub(FIND_MOST), vm.heap.text_at)
-    while vm.free_strs.len() < STOP_EVERY && vm.heap.text_end > least {
+    while vm.free_strs.len() < vm.heap.text_need && vm.heap.text_end > least {
         let end = vm.heap.text_end
-        vm.heap.text_end = std.num.max(end.saturating_sub(STOP_EVERY), least)
+        vm.heap.text_end = std.num.max(end.saturating_sub(FIND_ROW), least)
         vm.sweep_row(vm.heap.text_end, end)
     }
+    vm.texts_ready()
+}
+
+/// Until the next stop.
+priv fn Vm.texts_ready(mut vm: Vm) {
+    vm.heap.text_had = vm.free_strs.len()
+    vm.heap.text_len = vm.strs.len()
+    vm.jit.words[WORDS_SHUT] = if vm.heap.text_at < vm.heap.text_end { 1 } else { 0 }
+}
+
+/// There is no number for a new string, but strings that were not swept yet: looks for some. If `FIND_MOST` have none the table does grow until the next stop, so that nobody waits for a large one.
+@inline(never)
+pub fn Vm.text_places(mut vm: Vm) {
+    // (the last one is left to a stop: what follows the end of a sweep, `texts_swept`, may call the system)
+    let least = std.num.max(vm.heap.text_end.saturating_sub(FIND_MOST), vm.heap.text_at + 1)
+    while vm.free_strs.len() == 0 && vm.heap.text_end > least {
+        let end = vm.heap.text_end
+        vm.heap.text_end = std.num.max(end.saturating_sub(FIND_ROW), least)
+        for i in vm.heap.text_end..end { vm.sweep_str(i) }
+    }
+    vm.heap.text_had += vm.free_strs.len()
+    if vm.free_strs.len() == 0 { vm.jit.words[WORDS_SHUT] = 0 }
 }
 
 /// Sweeps the next `n` strings, from the front of the table on.
@@ -457,16 +488,21 @@ pub fn Vm.sweep_texts(mut vm: Vm, n: u64) needs { Io } {
     vm.sweep_row(from, to)
 }
 
-/// Sweeps these strings, and after the last ones the buffers.
+/// Sweeps these strings.
 priv fn Vm.sweep_row(mut vm: Vm, from: u64, to: u64) needs { Io } {
     if vm.tidy.on || !vm.jit_sweep_texts(from, to) { for i in from..to { vm.sweep_str(i) } }
-    if vm.heap.text_at < vm.heap.text_end { return }
+    if vm.heap.text_at == vm.heap.text_end { vm.texts_swept() }
+}
+
+/// All strings are swept: now it is known how much of the buffers is in use.
+priv fn Vm.texts_swept(mut vm: Vm) needs { Io } {
+    vm.jit.words[WORDS_SHUT] = 0
     let units = vm.heap.text_sum
     for (b, had) in vm.heap.bufs {
         let i = b.to_u64()
         let live = vm.str_bufs[i].live[0].to_u64()
         if live == 0 {
-            vm.str_bufs[i].units = []
+            if !vm.keep_text_block(i) { vm.str_bufs[i].units = [] }
             vm.free_str_bufs.push(b)
             continue
         }
@@ -527,6 +563,7 @@ pub fn Vm.heap_loaded(mut vm: Vm) needs { Io } {
     vm.heap.ahead = 0
     vm.heap.text_at = 0
     vm.heap.text_end = 0
+    vm.jit.words[WORDS_SHUT] = 0
 }
 
 /// The table comes from the library's image, with its marks (image_tables.blood). New objects begin at its end: what lies in pages that are shared stays as it is until a collection.
@@ -538,6 +575,7 @@ pub fn Vm.heap_copied(mut vm: Vm) needs { Io } {
     vm.heap.ahead = 0
     vm.heap.text_at = 0
     vm.heap.text_end = 0
+    vm.jit.words[WORDS_SHUT] = 0
 }
 
 // ---------------------------------------------------------------- for tests

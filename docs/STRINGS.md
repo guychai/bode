@@ -31,6 +31,12 @@ that is well below 1 µs of 110.
   where these functions run often (regular expressions, `JSON.parse`, the lexer).
 - In machine code `text_units`, `copy_units`, comparing, hashing, searching, `charCodeAt`, case, order, joining and the whole of `jit_regexp.blood` for both widths; for all with two operands, four.
 
+## Text memory in the order of its addresses
+
+Tried on 2026-12-29 and dropped. Dead strings of up to 32 units kept their block, so that new ones next to each other lie next to each other: cutting pieces beside a million live
+strings went from 70 to 43 ns each. Programs gained nothing (median without and with it): csv 1210 and 1342 ms, a cache 1184 and 1286, an index 706 and 718, short texts 295 and 274,
+tsc 1.60 and 1.56 s. Free blocks in the order of their addresses would need an allocator of our own, as each block is a piece of `malloc` that lists of objects use as well.
+
 ## What would be worth more
 
 1. Strings of up to 8 or 12 units inside `JsStr`: no block of 64 bytes and no `malloc` for most strings.
