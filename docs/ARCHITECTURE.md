@@ -1764,6 +1764,10 @@ it is met again. Once `o[k] = v` has missed often on objects with 12 or more pro
 code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
 ajv's compiler about a quarter faster, and its whole test suite takes half the time. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
 
+**Arrays filled by index.** `list[i] = x` for one element more than there are asks a lot: whether the array may grow, whether its length may change, whether a prototype has elements, whether there is
+room. The shared code answers all of it for each element (`jit_shared_key`). Where a place adds elements, the code for it asks once (`jit_append_at`, the fact `CA_GROWS`), and after that only
+whether the index is the number of elements and whether there is room, until something is called.
+
 **Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
 After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
 
