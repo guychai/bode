@@ -42,6 +42,29 @@ say('constant', hot(() => constant([])));
 const sums = (n) => { const b = []; for (let i = 0; i < n; i++) b[i * 2 + 1 - i - 1] = b[i - 1] === undefined ? 1 : b[i - 1] + b.length; return b; };
 say('sums', hot(sums, 12));
 
+// arrays that grow in a loop, under two names, while others look at them, take away from them or stop them
+const same = (n) => { const b = [], c = b, d = []; let s = 0; for (let i = 0; i < n; i++) { b[i] = i; c[i + 1] = -i; d[i] = c.length; s += b[i] + c[i + 1] + b.length; b.length = i + 1; } return [s, b.length, d.join()]; };
+say('two names', hot(same, 12));
+const fall = (n) => { const b = []; let s = 0; for (let i = 0; i < n; i++) { b[b.length] = i; if (i % 3 === 2) s += b.pop(); if (i % 5 === 4) b.shift(); if (i === 17) b.push('x'); s += b.length; } return [s, b.join()]; };
+say('taken away', hot(fall, 40));
+const kinds = (n) => { const b = new Array(n); for (let i = 0; i < n; i++) b[i] = i % 5 === 0 ? 'a' + i : i % 5 === 1 ? { i } : i % 5 === 2 ? i / 4 : i % 5 === 3 ? undefined : i > 6; return b; };
+say('kinds', hot(kinds, 24));
+const stopped = (n, stop) => { const b = []; let e = ''; try { for (let i = 0; i < n; i++) { if (i === 9) stop(b); b[i] = i; } } catch (x) { e = x.message; } return [b.length, e, Object.keys(b).join()]; };
+say('frozen in the loop', hot(stopped, 14, Object.freeze));
+say('closed in the loop', hot(stopped, 14, Object.preventExtensions));
+say('length fixed', hot(stopped, 14, (b) => Object.defineProperty(b, 'length', { writable: false })));
+say('another prototype', hot(stopped, 14, (b) => Object.setPrototypeOf(b, { get 10() { return 1; } })));
+say('a number as a property', hot(stopped, 14, (b) => Object.defineProperty(b, 11, { value: 5, writable: false, configurable: true })));
+say('far', hot(stopped, 14, (b) => { b[4000] = 1; b.length = 4000; }));
+const copy = (a, n) => { const b = new Array(n); for (let i = 0; i < n; i++) b[i] = a[i]; return b; };
+say('copy', hot(copy, [1, , 3, 'x', 0.5, null], 8)); say('holes of a copy', 1 in copy([1, , 3], 3));
+const grid = (n) => { const g = new Array(n); for (let i = 0; i < n; i++) { g[i] = new Array(n); for (let k = 0; k < n; k++) g[i][k] = i * k; } return g; };
+say('grid', hot(grid, 5));
+const self = (n) => { const b = [1]; for (let i = 1; i < n; i++) b[i] = b[i - 1] + b.length; return b; };
+say('of itself', hot(self, 20));
+const inner = (b, x) => { b[b.length] = x; return b.length; }, outer = (n) => { const b = []; let s = 0; for (let i = 0; i < n; i++) s += inner(b, i) + b[i]; return [s, b.length]; };
+say('in a call', hot(outer, 30));
+
 // elements in the prototype
 const plain = (n) => { const b = []; for (let i = 0; i < n; i++) b[i] = i; return b.length + ' ' + b[2] + ' ' + b[n]; };
 say('plain', hot(plain, 6));
