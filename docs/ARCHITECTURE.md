@@ -84,6 +84,8 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
   named properties. It holds that value and all after it as if they were its own (`value_home`). Its shape is shared like any other; machine code
   finds the value through the list (`AT_LISTED`, and `LISTED` in the table of properties).
 - The value of an accessor is its getter, or an object of kind `Accessor` with getter and setter when there is a setter. `prop_at` and `prop_getter` take it apart; `prop_value` does not.
+  Such a pair keeps both in its own `vals` and has neither names nor a shape. It belongs to one property and is never changed: a new getter or setter means a new pair (`new_pair`). What goes
+  through all objects has to pass over it before it asks for properties.
 - `Kind` carries per-object state (Array `len`, Closure, Native{id}, Bound, Env,
   Primitive wrapper, Error, Map data, iterators, Promise, Generator, Proxy, buffers, …).
   Arrays keep dense elements in `Obj.elems`. Sparse elements, or elements with non-default flags, are properties. The variables of an environment
@@ -214,6 +216,10 @@ several runs, taking turns). Measure before and after a change to anything below
   program (no accessor, `toJSON` or proxy) in one go and takes it back when it meets something else.
 - **Fields of classes** that are constants, `[]` or `{}` have no function (`plain_field`). When all fields of a class are,
   the first instance leaves its shapes before and after in the record of the class, and later ones get all fields at once (`add_fields`).
+- **Methods and accessors of classes** with plain names are made in one go (`ClassRun`, `class_run`): the prototype gets a shape of its own with room for all of them, getter and setter of one
+  name are a pair from the start, and no code of the program can run in between. Computed names, static elements and private methods are done one after the other. The shape is not shared, as
+  most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
+  Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
 - **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
 - **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
