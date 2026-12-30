@@ -23,3 +23,15 @@ const early = (k) => { let n = 0; for (let i = 0; i < 100; i++) { if (i === k) x
 console.log(hot(early, -1)); try { early(50); } catch (e) { console.log(e.name); }
 const nested = (n) => { let c = 0; for (let i = 0; i < n; i++) for (let j = i; j < n; j++) { if (j % 3 === 0) { c = c + Math.max(i, j); continue; } if (j > 40) break; c = c - 1; } return c; };
 console.log(hot(nested, 60), nested(61.5));
+// `x++` whose value nobody wants, and where somebody does
+{
+  const said = [], p = new Proxy({ n: 5, m: '7' }, { get: (t, k) => (said.push('get ' + String(k)), t[k]), set: (t, k, v) => { said.push(`set ${String(k)} ${typeof v} ${v}`); t[k] = v; return true; } });
+  p.n++; p['m']--; p.n++, p.n--; for (p.n++; p.n < 8; p.n++); const q = (p.n++, p.n--); console.log(said.join(), q);
+  let i = 1, s = '5', b = 3n, u, o = { valueOf() { said.push('valueOf'); return 9; } }; i++; (s++); b++; u--; o++; console.log(i, s, b, u, o, said.length);
+  console.log(eval('i++'), eval('i++; '), eval('for (var z = 0; z < 3; z++) z; '), eval('if (i) { i-- }'), eval('(i++, i--)'), i, (i++, i++), i, [i++, i], (() => i--)());
+  class A { #x = 1; static y = 1; #get = 0; get w() { this.#get++; return 3; } set w(v) { this.#x += v; } go() { this.#x++; A.y--; this.w++; super.v++; return [this.#x, A.y, this.#get, this.v]; } }
+  console.log(new A().go().join());
+  const c = 1; try { c++; } catch (e) { console.log(e.message); } try { t++; let t = 1; } catch (e) { console.log(e.name); } try { Symbol.iterator++; void 0; } catch (e) { console.log(e.name); } try { null.x++; } catch (e) { console.log(e.message); }
+  'use strict'; const f = Object.freeze({ a: 1 }); f.a++; console.log(f.a); (function () { arguments[0]++; console.log(arguments[0]); })(4);
+  const g = function* () { let k = 0; (yield k)[k++]++; yield k; }, h = g(); h.next(); console.log(h.next([1]).value);
+}
