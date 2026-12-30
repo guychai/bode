@@ -264,24 +264,23 @@ were packed to 20 bytes before (`jit_exits.blood`), and these are since 2026-12-
 
 # After the work on networking
 
-Taken on 2026-12-30 with `tools/bench/servers.mjs` on one of GitHub's machines (run 52847232526), three binaries in turns, each with a folder for temporary files and compiled code of its own. Processor time of a request
-in µs, the least of eight rounds. "Before" has all of the sections above, but not what is told below.
+Taken on 2026-12-30 with `tools/bench/servers.mjs` on two of GitHub's machines (run 52850754287), three binaries in turns, each with a folder for temporary files and compiled code of its own. Processor time of a
+request in µs, the least of eight rounds. "Before" is before what is told below.
 
-| | before | now | Node | now / Node |
-|---|---|---|---|---|
-| `hello` | 14.4 | 14.4 | 10.1 | 1.4 |
-| `head`: `setHeader`, `writeHead`, a `Buffer` | 19.2 | 18.2 | 14.5 | 1.25 |
-| `json`: in and out, 20 rows | 27.5 | 27.4 | 21.7 | 1.25 |
-| `parts`: four `write`s, chunked | 18.0 | 20.1 | 14.3 | 1.4 |
-| `page`: 64 KB from a `Buffer` | 29.4 | 27.8 | 23.8 | 1.15 |
-| `file`: 64 KB through a stream | 177 | 190 | 195 | 1.0 |
-| `proxy`: `http.request` for each request | 77.7 | 81.5 | 49.7 | 1.65 |
-| `fetch` for each request | 103 | 112 | 122 | 0.9 |
-| Express | 46.2 | 42.5 | 32.0 | 1.35 |
-| Fastify | 28.0 | 26.6 | 15.5 | 1.7 |
+| | before | now | Node | now / Node | the second machine, before / now / Node |
+|---|---|---|---|---|---|
+| `hello` | 14.4 | 15.3 | 10.5 | 1.45 | 18.9 / 18.7 / 14.5 |
+| `head`: `setHeader`, `writeHead`, a `Buffer` | 19.1 | 18.4 | 15.1 | 1.2 | 24.5 / 24.2 / 19.0 |
+| `json`: in and out, 20 rows | 30.9 | 27.4 | 21.6 | 1.25 | 35.6 / 33.8 / 26.7 |
+| `parts`: four `write`s, chunked | 20.3 | 17.8 | 14.9 | 1.2 | |
+| `page`: 64 KB from a `Buffer` | 30.5 | 27.3 | 24.8 | 1.1 | 44.7 / 39.0 / 32.7 |
+| `file`: 64 KB through a stream | 178 | 171 | 169 | 1.0 | |
+| `proxy`: `http.request` for each request | 83.5 | 77.3 | 51.9 | 1.5 | 113 / 112 / 75 |
+| `fetch` for each request | 107 | 104 | 133 | 0.8 | |
+| Express | 39.0 | 39.0 | 34.2 | 1.15 | |
+| Fastify | 25.9 | 24.0 | 15.7 | 1.55 | |
 
-A second pass in the same run gave 13.8, 14.7 and 10.1 for `hello`, 28.2, 26.1 and 21.3 for `json`, 76.4, 72.2 and 50.2 for `proxy`. So 5 to 10 % is what two passes differ by, and of the changes only those of `json`, `page`, `head`
-and Express are likely to be more than chance. The machines differ, too: on others `hello` had 1.2 to 1.3 times Node's time and `proxy` 1.2. All binaries together took 170 to 180 MB at the end, Node 280.
+Two passes on one machine differ by up to 10 %, in an earlier run `parts` and `proxy` came out worse than before. What is sure is the gain of `page` and `json`, some 5 to 13 %; `hello` has none. bode took 165 MB at the end of all, Node 220.
 
 What was changed, measured alone (ns, on a busy machine):
 
