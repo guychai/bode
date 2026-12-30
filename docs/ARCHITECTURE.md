@@ -835,6 +835,7 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
 | `src/crypto_rsa.blood` | RSA with its paddings, finite-field Diffie-Hellman, DSA |
 | `src/crypto_ec.blood` | Prime curves in short form, ECDSA, ECDH, SM2 signatures, X448, Ed448, Ed25519 with contexts |
+| `src/crypto_p256.blood` | P-256 by itself, as nearly every certificate and handshake uses it: numbers of four words, multiples of the base point from tables. Only verification (`vt_…`), which knows no secret, takes time that depends on its numbers |
 | `src/crypto_ec2.blood` | Curves over binary fields: field arithmetic on carry-less products, a Montgomery ladder, ECDSA, ECDH |
 | `lib/internal/crypto/curves.js` | The table of curves, and the call into the two files above |
 | `src/crypto_pq.blood`, `crypto_slh.blood` | ML-KEM and ML-DSA; SLH-DSA |
@@ -861,7 +862,8 @@ Node's tests find out whether there is cryptography.
   (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
   secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
-- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`). `mul_base` reads every entry of a
+- **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
+  of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a
   window for each digit and starts from a point with random coordinates, like the general method.
 - **Not constant time**:
   - functions named `vt_*`. They are for public numbers, or for ones masked with a random factor.
@@ -904,7 +906,7 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 | File | Contents |
 |---|---|
-| `src/tls_record.blood` | Protection of records: AES-GCM, ChaCha20-Poly1305, AES-CBC with HMAC; the PRF of TLS 1.2 and `HKDF-Expand-Label` |
+| `src/tls_record.blood` | Protection of records: AES-GCM (`GcmKey` of `crypto_cipher.blood`: what follows from a key is computed once for a connection), ChaCha20-Poly1305, AES-CBC with HMAC; the PRF of TLS 1.2 and `HKDF-Expand-Label` |
 | `src/node_tls.blood` | The binding (`sys` ids 400 to 439). One call seals or opens as much as there is; keys of a direction are kept by number, with their record counter |
 | `lib/internal/tls/engine.js` | `Connection`: one side as a machine that is given bytes and gives bytes. Records, alerts, key changes, renegotiation |
 | `lib/internal/tls/client.js`, `server.js` | The handshakes, as generators that ask for one message at a time |
@@ -941,11 +943,13 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   on a system without such a file nothing is trusted until `ca` is given.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
+- **What stays with a connection or a session is a copy of its own** (`copyOf`): a small `Buffer` is a piece of a pool of
+  64 KB and keeps all of it (`tests/smoke/tls_memory.js`).
 - **Handshakes run on the main thread**, as in Node, so those with large RSA keys hold up other connections.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
-- **Missing**: SRP, anonymous and NULL suites, CCM before TLS 1.3, ARIA and Camellia, certificates with DSA, engines,
+- **Missing**: SRP, anonymous and NULL suites, ARIA and Camellia, certificates with DSA, engines,
   `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
 - To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
   the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
