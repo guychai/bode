@@ -101,7 +101,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 | `at` | The units |
 |---|---|
-| `[NONE, _]` | its own, in `own` |
+| `[NONE, _]` | its own, in `own`. The second word notes how they came about (`WAS_LINKED`, `WAS_JOINED` to `WAS_GROWN`), or the name with this text (`NAMED_FROM`) |
 | `[b, 0]` | the first `len` of buffer `b` (`vm.str_bufs`), which other strings may share and extend |
 | `[s, t]` | a *link*: those of string `s`, then those of `t`. Nobody has read it yet |
 | `[s, PART_OF + i]` | a *part*: `len` units of string `s`, from number `i` on. `s` is neither a link nor a part |
@@ -179,7 +179,8 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
-  (see "Strings"). `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
+  from 64 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
+  the next collection (`Vm.forget_joins`), and a string that was used as a key its name: so `o['k' + i]` finds the same string and the same name again. `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
   hears of all its syntax errors at once: the parser finds nearly all, and notes the places of what the compiler may refuse (`Ast.risks`); functions around
@@ -339,9 +340,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
 - **New objects go through the gaps.** Places are taken in groups of 64, which are one word of marks. When a group is used up, the dead of the next one give back the memory they own, and the word
   with the places that are then free is all that the next allocations look at, in Blood (`take_place`) as in machine code (`jit_shared_alloc`, `next_group`).
 - **The rest is freed in slices** at the stops, every 4,000 allocations: objects that allocation will not get to before the next collection, from the end of the table down (`heap_stop`), and strings (`sweep_texts`).
-  No new string gets a place that is not swept yet. So a stop sweeps on until there are places for all that may be made before the next one (`find_texts`): where many strings live, few places are found,
-  and new ones at the end of the table would make it longer with every collection. It looks for them at the end of the table, and at 65,536 strings at most, about 0.1 ms, after which the table grows a little instead. The even share of each stop is taken from the front, where a program has what it keeps
-  from its beginning on. Taking all from the end freed the dead long before their memory was used again, when it was no longer in the cache. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
+  No new string gets a place that is not swept yet. So a stop sweeps on until there are places for as many as were made between the last two (`find_texts`), and a string that finds none nevertheless
+  sweeps a small row itself (`text_places`): where many strings live, few places are found, and new ones at the end of the table would make it longer with every collection. Places are looked for at the end of the table, among
+  65,536 strings at most, about 0.1 ms, after which the table grows a little instead. The even share of each stop is taken from the front, where a program has what it keeps from its beginning on. No more than needed is swept:
+  what is freed long before its memory is used again is no longer in the cache then. A buffer that strings share is only cut after the last slice, and only if nothing was appended to it meanwhile. Links and parts have marked what they need before (`mark_links`).
   Only a collection that somebody asked for (`gc()`) frees all at once, and those of programs with WebAssembly or with few but large strings, lists and buffers, which would take up to half as much memory again otherwise.
 - **So the dead still look alive for a while.** Whoever goes through all objects, or finds one by a number that it did not keep alive, must ask `vm.in_use(o)`. Finalizers and weak references see the marks and need not wait.
 - **A kind of object that owns more than its list** (a buffer, a map, a coroutine) goes into `owns_more`, `k_owners` in `jit_layout.blood` and `free_obj`. Those are freed at a stop, and their places
@@ -1569,9 +1571,17 @@ the two share a register, and what is known of the one is known of the other.
 
 **Properties.** An instruction that has met few shapes checks for each. After that it asks `vm.jit.places` (jit_table.blood) by shape and name: the object's own
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
-It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. Dictionaries have the keys of
-their own table looked through. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
+It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
+dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
 are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
+
+**Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
+it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
+code adds without help (`jit_shared_add`) unless a list has to grow. Rows of a table with the same columns keep their shapes. V8 does it with each such object from the same size on. It made
+ajv's compiler a third faster. `for…in` over a dictionary asks for each name whether it is still there, in machine code too.
+
+**Names that come and go** on a prototype (`is_restless`), such as `currentTest` on the contexts of mocha: each time one is taken away machine code that knows of it is outdated.
+After a few times it is looked up through the prototypes each time instead, and nobody relies on it.
 
 **Setters** written in JavaScript that the interpreter meets as a statement run in the same loop as it (`op_set_prop`), so recursion through them takes no native stack.
 Assignments to global variables, those that scripts share and those that are properties of the global object, are in machine code too (`jit_set_global`).

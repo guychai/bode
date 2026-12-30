@@ -42,7 +42,8 @@ const show = (v, d = 0) => {
   if (typeof v === 'string') return v.length > 60 ? v.length + v.slice(0, 60) : v;
   if (typeof v === 'function') return v.prototype && 'get' in v.prototype ? 'class' : 'function';
   if (typeof v !== 'object' || v === null) return Object.is(v, -0) ? '-0' : String(v) + typeof v;
-  if (v instanceof Error || typeof v.stack === 'string') return v.name + ':' + v.message;
+  // (of a name of a namespace without a value Node says one thing at first and another once the function is hot, bode always the first)
+  if (v instanceof Error || typeof v.stack === 'string') return v.name + ':' + (process.env.MODULEFUZZ_NODE ? v.message.replace(/^(\\S+) is not defined$/, "Cannot access '$1' before initialization") : v.message);
   if (d > 1) return 'deep';
   if (Array.isArray(v)) return '[' + v.slice(0, 8).map((x) => show(x, d + 1)).join() + ']' + v.length;
   // (a namespace refuses that as long as one of its names has no value)
@@ -261,7 +262,7 @@ await Promise.all(Array.from({ length: jobs }, async () => {
     fs.mkdirSync(at, { recursive: true });
     for (const [name, text] of Object.entries(program.files)) fs.writeFileSync(path.join(at, name), text);
     const flags = program.vm ? ['--experimental-vm-modules', '--expose-gc'] : [], results = [];
-    if (node) results.push(['node', await run(node, at, flags, {})]);
+    if (node) results.push(['node', await run(node, at, flags, { MODULEFUZZ_NODE: '1' })]);
     for (const [name, env] of MODES) results.push([name, await run(bode, at, flags, env)]);
     const odd = results.slice(1).filter(([, text]) => text !== results[0][1]);
     if (odd.length) { bad++; console.log(`seed ${seed}: ${odd.map(([n]) => n).join(', ')} not as ${results[0][0]}\n${differ(results[0][1], odd[0][1])}`); } else fs.rmSync(at, { recursive: true });

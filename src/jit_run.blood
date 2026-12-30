@@ -160,6 +160,8 @@ pub const WORDS_MARKS: u64 = 96
 pub const WORDS_CLEAN: u64 = 97
 /// How many numbers there are in `JitState.late`.
 pub const WORDS_LATE: u64 = 98
+/// Not 0 while there may be places of dead strings that were not looked for yet: the table does not grow meanwhile (`Vm.text_places`).
+pub const WORDS_SHUT: u64 = 99
 /// How many calls are still to be counted before functions grow: GROWERS words (jit_inline.blood).
 pub const WORDS_GROW: u64 = 328
 /// The scopes of functions that have no frame, by how many calls lead there: INLINE_DEEPEST + 2 words.
@@ -185,7 +187,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 468] = [0; 468]
+    words: [u64; 469] = [0; 469]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -285,6 +287,7 @@ pub struct JitState {
     home: u64 = 0
     /// Where ways do that are to be made, and those there are.
     lazy_way: u64 = 0
+    last_place: LastPlace = LastPlace {}
     ways: WayTable = WayTable {}
     /// The function of which something is unpacked, or NONE.
     unpacked: u32 = NONE
@@ -329,12 +332,16 @@ pub struct JitState {
     set_any: u64 = 0
     /// Whether an object itself has a property (`jit_shared_own`).
     own_key: u64 = 0
+    own_name: u64 = 0
+    look_up: u64 = 0
     /// `new` where the class is another one each time (`jit_shared_new`).
     make_any: u64 = 0
     make_from: u64 = 0
     get_key: u64 = 0
     set_key: u64 = 0
     places: Vec<u64> = []
+    /// Short texts made since the last collection: `Vm.forget_joins`.
+    joins: Vec<u64> = []
     /// The collector's marking and its lists (jit_mark.blood); 0 if there is no machine code for it.
     mark: u64 = 0
     grey: Vec<u64> = []
@@ -1857,7 +1864,16 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             let resume = vm.jit.place(e.resume)
             let back = vm.frames[fi].ret
             let turn = vm.jit.turn
-            if e.fills { vm.jit_note_place(x, op) }
+            if e.fills {
+                let elem = op is .GetElem | .SetElem
+                if elem { vm.jit.last_place = LastPlace {} }
+                if vm.jit_note_place(x, op) && elem && resume != 0 && vm.jit_use_place(op is .SetElem) {
+                    vm.maybe_gc()
+                    if vm.heap_full || turn != vm.jit.turn { return false }
+                    at = resume
+                    continue
+                }
+            }
             let hmark = vm.handles.len()
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
@@ -1911,9 +1927,16 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
     }
 }
 
-/// Enters the property that the instruction is about to read or assign in the table, as long as that is good for something.
+/// After so many failures more than twice the successes an instruction enters nothing but each so many times.
+priv const PLACE_FAILS: u32 = 100
+priv const PLACE_AGAIN: u32 = 16
+
+/// Enters the property that the instruction is about to read or assign in the table, as long as that is good for something. Whether it could be.
 @inline(never)
-priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) needs { Units } {
+priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) -> bool needs { Units } {
+    // (what failed often may be the few large objects at the beginning: it is tried now and then)
+    let failed = vm.jit.exits.ready[x].count
+    if failed >= PLACE_FAILS && failed % PLACE_AGAIN != 0 { vm.jit.exits.ready[x].count = failed + 1; return false }
     let n = vm.stack.len()
     let done = match op {
         .GetProp(a) | .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } | .GetPropKeep(a) | .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } =>
@@ -1926,15 +1949,21 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) needs { Units } {
         .SuperCallSpread => vm.jit_enter_class(vm.stack[n - 2]),
         .SuperCallArgs => vm.jit_enter_class(vm.stack[vm.frames[vm.frames.len() - 1].locals.to_u64() + 1]),
         .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
-        .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2]); k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
+        .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
         .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
         .In => { let k = vm.jit_place_name(vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 1], k, false) },
+        // Reflect.get and Reflect.has of an object and a key
+        .Call(2) => {
+            let id = vm.builtin_id(vm.stack[n - 4])
+            let k = vm.jit_place_name(vm.stack[n - 1])
+            (id == N_REFLECT + 4 || id == N_REFLECT + 7) && k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 2], k, false)
+        },
         _ => false,
     }
     // each success makes up for two failures
-    if done { vm.jit.exits.ready[x].count -= std.num.min(vm.jit.exits.ready[x].count, 2); return }
-    vm.jit.exits.ready[x].count += 1
-    if vm.jit.exits.ready[x].count > 100 { vm.jit.exits.ready[x].fills = false }
+    if done { vm.jit.exits.ready[x].count = if failed >= PLACE_FAILS { PLACE_FAILS / 2 } else { failed - std.num.min(failed, 2) }; return true }
+    vm.jit.exits.ready[x].count = if failed >= PLACE_FAILS * 100 { PLACE_FAILS + 1 } else { failed + 1 }
+    false
 }
 
 /// Whether a call of native function `id` is no more than that: others make a call of another function out of it.

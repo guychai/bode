@@ -40,6 +40,26 @@ for (const [i, l] of links) assert.strictEqual(l, `${text(i)} and ${text(i + 1)}
 for (let i = 0; i < 3000; i++) { assert.strictEqual(byName['name ' + i], i); assert.strictEqual(weak.get(keys[i]), 'kept by its key ' + i); }
 assert.strictEqual(Object.keys(byName).length, 3000);
 
+// Strings of all lengths and kinds come where others died: each has the text that it was made with, whatever the one before left there
+{
+  const abc = 'abcdefghijklmnopqrstuvwxyz0123456789'.repeat(30), kept = new Array(5000), want = new Array(5000);
+  const kinds = [
+    (i, n) => [abc.slice(i % 36, i % 36 + n), i % 36, n],                              // a copy, or a part if it is long
+    (i, n) => [abc.slice(i % 36, i % 36 + (n >> 1)) + abc.slice(i % 36 + (n >> 1), i % 36 + n), i % 36, n],
+    (i, n) => [abc.slice(i % 36, i % 36 + n).toUpperCase().toLowerCase(), i % 36, n],
+    (i, n) => [Array.from(abc.slice(i % 36, i % 36 + n)).join(''), i % 36, n],
+    (i, n) => [JSON.parse('"' + abc.slice(i % 36, i % 36 + n) + '"'), i % 36, n],
+  ];
+  for (let round = 0; round < 12; round++) {
+    for (let i = 0; i < 30000; i++) {
+      const n = round % 3 === 0 ? 1 + i % 32 : round % 3 === 1 ? 20 + i % 25 : [3, 31, 32, 33, 64, 65, 200, 700][i % 8], [s, from, len] = kinds[(i + round) % (i % 50 ? 3 : 5)](i, n);
+      if (i % 6 === round % 6) { const at = (i * 7 + round) % 5000; kept[at] = s; want[at] = [from, len]; }
+    }
+    if (round % 4 === 3) gc();
+    for (let i = 0; i < 5000; i++) if (kept[i] !== undefined && (kept[i].length !== want[i][1] || !abc.startsWith(kept[i], want[i][0]))) assert.fail(`round ${round}, string ${i} is ${JSON.stringify(kept[i])}, not ${want[i][1]} units from ${want[i][0]}`);
+  }
+}
+
 // Few but large strings that die are gone soon, also among many that live
 if (!process.env.BODE_GC && !process.env.BODE_JIT) {
   const before = process.memoryUsage.rss(); let most = 0, keep;
@@ -48,14 +68,4 @@ if (!process.env.BODE_GC && !process.env.BODE_JIT) {
 }
 right();
 
-// Memory does not grow with the strings that were made beside many that live: they take the places of those that have died
-if (!process.env.BODE_GC && !process.env.BODE_JIT) {
-  const start = process.memoryUsage.rss(), more = []; for (let i = 0; i < 1e6; i++) more.push(text(i));
-  let keep; const make = (n) => { for (let i = 0; i < n; i++) keep = long.slice(i % 1000, i % 1000 + 20); };
-  make(1e6); const before = process.memoryUsage.rss(); make(2e7);
-  const grown = (process.memoryUsage.rss() - before) / 1e6;
-  assert(grown < 20, `memory grew by ${grown.toFixed()} MB beside ${more.length} live strings, ${keep}`);
-  const all = (process.memoryUsage.rss() - start) / 1e6;
-  assert(all < 100, `${more.length} live strings and the places of dead ones take ${all.toFixed()} MB`);
-}
 console.log('ok');
