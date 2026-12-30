@@ -33,24 +33,26 @@ for (const n of ['eslint', 'prettier', 'babel', 'tsc', 'serve']) PROGRAMS[`large
 const wanted = Object.keys(PROGRAMS).filter((n) => names.length === 0 || names.some((x) => n.startsWith(x)));
 
 const all = new Map();
-const one = (bin, name, tries = 0) => {
-  const [exe, ...vars] = bin.split(','), env = { ...process.env, TMPDIR: temp }, times = path.join(temp, 'times');
-  for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1); }
+const one = (at, name, tries = 0) => {
+  // (a folder for each: tsc and webpack use the compile cache in there, and builds that share one throw out each other's entries, which costs 20 %)
+  const bin = bins[at], [exe, ...vars] = bin.split(','), env = { ...process.env, TMPDIR: path.join(temp, `${at}`) }, times = path.join(temp, 'times');
+  fs.mkdirSync(env.TMPDIR, { recursive: true });
+  for (const v of vars) { const eq = v.indexOf('='); env[v.slice(0, eq)] = v.slice(eq + 1); }
   const command = [exe.includes('/') ? path.resolve(exe) : exe, ...PROGRAMS[name]];
   const r = spawnSync('bash', ['-c', `TIMEFORMAT='%U %S %R'; { time "$@" > /dev/null 2>&1; } 2> ${times}`, 'x', ...command], { cwd: DIR, env });
   const said = fs.readFileSync(times, 'utf8').trim().split('\n').at(-1), [u, s, wall] = said.split(' ').map(Number);
   // (it has happened that one was no number; that would spoil the median)
   if (Number.isNaN(u + s + wall)) {
     console.error(`${bin} ${name}: '${said}' instead of three times`);
-    if (tries < 3) return one(bin, name, tries + 1);
+    if (tries < 3) return one(at, name, tries + 1);
     process.exit(1);
   }
-  const list = all.get(`${bin} ${name}`) ?? [];
-  all.set(`${bin} ${name}`, list);
+  const list = all.get(`${at} ${name}`) ?? [];
+  all.set(`${at} ${name}`, list);
   list.push({ cpu: u + s, wall });
   if (r.status !== (name === 'jest' ? 1 : 0)) console.error(`${bin} ${name}: exit ${r.status}`);
 };
-for (let k = 0; k < rounds; k++) for (const n of wanted) for (let b = 0; b < bins.length; b++) one(bins[(b + k) % bins.length], n);
+for (let k = 0; k < rounds; k++) for (const n of wanted) for (let b = 0; b < bins.length; b++) one((b + k) % bins.length, n);
 fs.rmSync(temp, { recursive: true });
 
 const median = (a) => a.sort((x, y) => x - y)[a.length >> 1], short = (b) => b.replace(/^.*\/(?=[^/,]*\/[^/,]*(,|$))/, '').slice(-22);
@@ -59,7 +61,7 @@ const sums = bins.map(() => 0);
 for (const n of wanted) {
   let line = n.padEnd(18), base;
   bins.forEach((b, i) => {
-    const l = all.get(`${b} ${n}`), m = median(l.map((x) => x.cpu));
+    const l = all.get(`${i} ${n}`), m = median(l.map((x) => x.cpu));
     base ??= m;
     sums[i] += Math.log(m / base);
     line += `${Math.min(...l.map((x) => x.cpu)).toFixed(2)} /${Math.min(...l.map((x) => x.wall)).toFixed(2).padStart(6)} ${`${m >= base ? '+' : ''}${((m / base - 1) * 100).toFixed(1)}%`.padStart(7)}`.padStart(24);

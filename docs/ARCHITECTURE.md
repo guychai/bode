@@ -347,8 +347,12 @@ objects, strings or BigInts keep them (`stack_numbers` goes over the stack once 
 `pin_objects` and `pin_stack` take theirs). Symbols are numbered from `SYM_BASE` on, as small numbers are
 all over that stack and would keep some of them for no reason. Deep recursion makes that stack tens of megabytes long, so its size counts for when the next
 collection comes, like the living objects do. **What is in a `Vec` is not found: a native that holds a list
-of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), objects on the
-stack are not kept, as it may want to see one die that was in use just now: natives that keep an object for long still push it.
+of fresh values across a call into JS must push them onto `vm.handles`.** When the program itself asks for a collection (`gc()`), it may
+want to see something die that was in use just now, and is still on the stack. Then only the frames of built-in functions that wait for a callback are
+looked at: `NativeCall.from` says where such a function begins on the stack, and `run_in` notes where JavaScript begins to run for it, in the interpreter or in
+machine code. So **operators, which are no built-in functions, must keep what they hold on `vm.handles` or `vm.stack`**: what an assignment brings to a
+proxy, or the prototypes that `for…in` goes through. `holds_nothing` is for the function that runs the jobs. `tools/holdtest.mjs` calls all built-in functions
+with arguments that nothing else holds, and collects in each callback.
 `tests/smoke/convert.js` with `BODE_GC=100` finds who forgot. `invoke` truncates the
 handles after the native returns. A native that makes much without calling JavaScript, as `join` does with nested lists, has to ask itself (`vm.maybe_gc()`).
 
@@ -496,6 +500,14 @@ therefore add the element to the list itself and ask no prototype (`Vm.adds_elem
 "x.y is not a function" needs the source of the expression. `messages.blood` parses the function at work for it, or the whole file where that does
 not do, and notes the text by script and position in a small table (`SiteText`), so a place that fails again and again is parsed once.
 
+An error of syntax is the one that V8 finds first, which is not always the first that this parser meets. Private names are resolved when the outermost class
+ends, so the error of a name that nobody declares is weighed against the one that ended the class: the earlier place wins. Texts of a program that are only a part of
+what is parsed, as for `Function(...)`, `vm.compileFunction()` and CommonJS files, come with a `Wrap`, which says where the program's own part is: nothing in
+there can end the parameters or the body early, and errors name no place outside of it. `tools/syntaxfuzz.mjs` and `tools/semfuzz.mjs` compare with Node.
+
+**Lengths** that a program can choose are checked before memory is taken: `Vm.fits` refuses a text that is too long before its pieces are put together, and not at the
+end, when all memory may be gone.
+
 ## Buffers and typed arrays
 
 `Kind.ArrayBuffer` holds a slot into `vm.bufs.data`; the GC frees the slot with the object. Always
@@ -504,6 +516,10 @@ they recompute length and out-of-bounds state from the live buffer. The object m
 vm.blood ask `ta_key_index(key)` first; anything but `TA_NOT_NUMERIC` is handled by `ta_get`,
 `ta_set` or `ta_define` and never reaches ordinary properties or the prototype chain. Buffers may be larger than 4 GB; indices from
 4294967295 on are then strings on their way through `PropKey`, so they are slower.
+
+A **growable SharedArrayBuffer** may be made longer by any thread. Its length is beside the mutex of the block, and each engine has the length that it saw
+last; `see_growth` looks again, without touching bytes behind the old end. Numbers and offsets that a program gives are converted
+first, and the length asked for afterwards, as a conversion can shrink, detach or grow what it is for.
 
 An **immutable ArrayBuffer** (`--js-immutable-arraybuffer`, off as in Node; `--harmony` and `--js-staging` turn it on, too) has the class
 `CLASS_IMMUTABLE_BUFFER` and `detached` set, though its bytes are there. So all machine code, which looks at that byte before it touches any, leaves it to
@@ -830,6 +846,7 @@ Node's tests find out whether there is cryptography.
 | `src/crypto_hash.blood` | Hashes and extendable outputs behind one `Digest`, HMAC, PBKDF2, HKDF, KMAC, cSHAKE, KangarooTwelve |
 | `src/crypto_mac.blood` | Keyed BLAKE2, SipHash |
 | `src/crypto_cipher.blood` | AES, triple DES, ChaCha20, all modes, key wrapping, CMAC, GMAC, Poly1305 |
+| `src/crypto_blocks.blood` | ARIA, Camellia and SM4, for the same modes |
 | `src/crypto_code.blood` | AES and GHASH in machine code, with the processor's instructions for them |
 | `src/crypto_bn.blood` | Montgomery arithmetic for any length, primes |
 | `src/crypto_mont.blood` | Montgomery multiplication in machine code, for the usual lengths |
@@ -855,7 +872,8 @@ Node's tests find out whether there is cryptography.
   multiplication on all curves (complete or exception-free formulas; the same window method, or a ladder of fixed
   length over binary fields, whose word products are `std.u64.clmul`'s), private RSA
   operations (blinded besides, and checked before the result leaves), ML-KEM, and the arithmetic of
-  ML-DSA. PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
+  ML-DSA. ARIA, Camellia and SM4 (`crypto_blocks.blood`) make their S-boxes from the inversion that AES uses, with byte shuffles as well.
+  PKCS#1 v1.5 decryption answers wrong padding with a random-looking message, as OpenSSL 3.2 and
   later do. The masks behind this are plain integer operations. Nobody has looked at the machine code for
   all of them, or measured it, so a compiler may have made a branch of one.
 - **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
@@ -891,9 +909,13 @@ Node's tests find out whether there is cryptography.
   order are refused (as WebCrypto asks), so are ECDSA keys outside of the group of the base point, curves given by
   explicit parameters that are none of those in the table, the point at infinity, a private EC key of 0, RSA keys whose
   parts do not belong together, certificates in BER with open-ended lengths, OCB without a tag, and
-  finishing a ChaCha20-Poly1305 decipher that was given no tag.
+  finishing a ChaCha20-Poly1305 decipher that was given no tag. A GCM-SIV decipher gives out no text before it knows the tag.
+- **DER is read strictly** (`der.js`): `seq(least, most)` refuses what is left over in a sequence, `int()` and `oid()` refuse padding. `big()` is for the numbers of
+  RSA, DSA and Diffie-Hellman, where OpenSSL lets leading zeros pass. Signatures must be the only encoding of their numbers.
+- **Nothing is handed out after a failure**: a Diffie-Hellman secret of 0, 1 or p - 1 is an error, and a CCM cipher that refused an update has no tag.
 - **Missing**: encryption and key exchange of SM2, engines, FIPS mode (`setFips(true)` throws),
   ciphers of OpenSSL's legacy provider, and keys behind URLs other than `file:`.
+- `tools/cryptofuzz.mjs` compares with Node on random and damaged input, `tools/wycheproof.mjs` on the published vectors of known attacks (Project Wycheproof).
 - To test a primitive, compare with Node on random input in both directions, with every bit of a signature or
   tag flipped somewhere, and with lengths around the block size. Error texts are compared the same way;
   most of the code in `lib/internal/crypto` that looks odd is there for one of those.
@@ -1825,6 +1847,10 @@ interpreter, as a call of the getter that the table told, or by the shared code 
 a way comes back. Use it where both cases will go on happening. An instruction whose operands nobody knows anything about is a side exit twice, then takes them
 for the type they most likely have (`presume`), with a way for others. **What the interpreter may replace on the stack has to be in `stack_effect` as taken and put**, or
 the code after the way believes what it knew before.
+A function has room for 60 pieces behind side exits, large ones for some more. One that is a part of many others would use that up for all of them, so that a piece which begins in a frame that was
+made late serves all (`JitFun.onward`): it knows the frame, whose values are all in their places, and nothing of the function that this one was a part of. Where there is no piece, the
+interpreter goes on, and looks at the next four backward jumps whether there is code for them (`JitState.left`). It makes none there: when that is done is up to `jit_loop`.
+
 Both `other_way` and `side` note where every value is at that moment. Registers for the instruction (`take`, `reg`, `object_at`) are therefore asked for before them: a
 register that is written between the label and the jump to it may be one that the noted state still counts on.
 Only usual ways get small functions as a part of the code (`Jc.rare`), as there is a limit to that. A loop that begins anew on an unusual way counts as a
@@ -2066,9 +2092,9 @@ as for the halves of 64 bits, it is one as well.
 for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
 calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
 
-**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
+**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long or keeps many choices (`RxMatcher.most`), is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
-of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
+of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. Both stacks have a limit (`RX_DEEPEST`), behind which V8's RangeError comes. It leaves
 to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
 entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
 leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the
