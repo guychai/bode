@@ -3,7 +3,7 @@
 // what they print. The packages of tests/packages/package.json are installed, without their install scripts,
 // into third_party/packages (not committed).
 //
-//   node tools/packagetest.mjs [NAME...] [--bin PATH] [--jobs N] [--show]
+//   node tools/packagetest.mjs [NAME...] [--bin PATH] [--jobs N] [--show]      (--list prints the names)
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,7 +15,7 @@ const names = [], o = { bin: path.join(ROOT, 'bode'), jobs: 2, show: false };
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (a[i] === '--bin') o.bin = path.resolve(a[++i]);
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
-  else if (a[i] === '--show') o.show = true;
+  else if (a[i] === '--show' || a[i] === '--list') o[a[i].slice(2)] = true;
   else names.push(a[i]);
 }
 
@@ -24,8 +24,8 @@ fs.mkdirSync(DIR, { recursive: true });
 const wanted = fs.readFileSync(path.join(FROM, 'package.json'), 'utf8'), stamp = path.join(DIR, '.installed');
 fs.cpSync(FROM, DIR, { recursive: true });
 if (!fs.existsSync(stamp) || fs.readFileSync(stamp, 'utf8') !== wanted) {
-  console.log('installing the packages');
-  const r = spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', '--legacy-peer-deps'], { cwd: DIR, stdio: 'inherit' });
+  console.error('installing the packages');
+  const r = spawnSync('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--loglevel=error', '--legacy-peer-deps'], { cwd: DIR, stdio: ['ignore', 2, 2] });
   if (r.status !== 0) process.exit(1);
   fs.writeFileSync(stamp, wanted);
 }
@@ -46,6 +46,8 @@ const TESTS = {
   yarn: packageManager(bin('yarn/bin/yarn.js'), 'install', '--ignore-scripts', '--cache-folder', 'TEMP/.cache'),
 };
 for (const f of fs.readdirSync(path.join(FROM, 'programs'))) TESTS[path.parse(f).name] = { args: [`programs/${f}`] };
+
+if (o.list) { console.log(Object.keys(TESTS).join('\n')); process.exit(0); }
 
 /** What differs between any two runs: times, places in the library, temporary directories. */
 // (Jest leaves out the time of a test that took less than a millisecond)
