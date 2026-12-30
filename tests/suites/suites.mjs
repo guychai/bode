@@ -169,7 +169,8 @@ export const SUITES = {
   workerpool: { off: true, version: '10.0.3', repo: 'josdejong/workerpool', commit: '601124cf86602c1ac88c273a8f99e9c40bea0f16', install: MOCHA_11, prepare: [['npx', 'rollup', '-c', 'rollup.config.mjs']], run: [['mocha', 'test']] },
   'source-map-support': { off: true, version: '0.5.21', repo: 'evanw/node-source-map-support', commit: '888339343236f0912ddc2f635e356e4ed9c0ddf3', install: MOCHA_11, run: [['mocha']] },
   pirates: { off: true, version: '4.0.7', repo: 'danez/pirates', commit: 'ecd5f6cd8491c4f0e496f98ed18fb073257a0444', run: [['plain', 'node', 'node_modules/ava/cli.js']] },
-  concurrently: { off: true, version: '10.1.0', repo: 'open-cli-tools/concurrently', commit: '9ff595070014927c2e7f30e97f740ee96b85430f', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'unit'], ['vitest', '--project', 'smoke']] },
+  // the tests in bin/ want pnpm, and end the whole run before the others are done, in Node too
+  concurrently: { off: true, version: '10.1.0', repo: 'open-cli-tools/concurrently', commit: '9ff595070014927c2e7f30e97f740ee96b85430f', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest', '--project', 'unit', 'lib/']] },
   sirv: { version: '3.0.2', repo: 'lukeed/sirv', commit: '1135207e92c40354543cbd15c763c7a61d79d432', run: [['plain', 'node', 'node_modules/uvu/bin.js', 'tests', '-i', 'public', '-i', 'helpers']] },
   '@fastify/busboy': { version: '3.2.7', repo: 'fastify/busboy', commit: '3063f51834894cbdfc5fb083fe3487eaadc5a591', run: [['test']] },
   'fast-json-stringify': { off: true, version: '8.0.5', repo: 'fastify/fast-json-stringify', commit: 'def05eab717bd1031392a53dbdafc970dd1570be', run: [['test']] },
