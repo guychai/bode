@@ -38,11 +38,24 @@ async function processes(serialization) {
   await once(child, 'exit');
   assert.strictEqual(next, count + 2);
 }
+/** What waits in line costs nothing more the longer the line is. */
+async function lines(count) {
+  let n = 0;
+  for await (const line of require('node:readline').createInterface({ input: require('node:stream').Readable.from(['ab\n'.repeat(count)]) })) n += line.length;
+  assert.strictEqual(n, count * 2);
+  const { port1, port2 } = new MessageChannel();
+  n = 0;
+  const all = new Promise((resolve) => port2.on('message', (i) => { assert.strictEqual(i, n++); if (n === count) resolve(); }));
+  for (let i = 0; i < count; i++) port1.postMessage(i);
+  await all;
+  port1.close();
+}
 (async () => {
   await flood(30000);
   await flood(30000);
   await busy();
   const start = performance.now();
+  await lines(300000);
   await Promise.all([processes('json'), processes('advanced')]);
   assert.ok(performance.now() - start < 60000);
   console.log('ok');
