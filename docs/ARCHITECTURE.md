@@ -173,7 +173,9 @@ several runs, taking turns). Measure before and after a change to anything below
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
-- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names, the next ones copy it (`key_lists.blood`).
+- **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
+  code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
+  those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
@@ -1710,7 +1712,8 @@ are made in one go; the parts that are constants are copied, and plain methods a
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
 
-**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
+**Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.

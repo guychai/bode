@@ -2638,7 +2638,9 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
     let base = c.slots.len() - argc.to_u64() - 2
     let f = c.object(base)
     if f != NONE {
-        if vm.objs[f.to_u64()].kind is .Native { id, .. } {
+        if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } {
+            // (one of another realm makes things with the prototypes of that one, and `need_native` lets none of those through: it is called)
+            if realm.to_u32() != vm.realm { return if c.extra > 0 || !calls_only(id) { c.step() } else { c.call_out(argc, c.native) } }
             // how many there are in a list just made is seen when it runs
             let list = if id == N_FUNCTION_APPLY && argc == 2 { base + 3 } else if id == N_REFLECT && argc == 3 { base + 4 } else { 0 }
             if list != 0 && c.guess(list) == TY_OBJ && c.object(list) == NONE && c.fact(CA_LIST, c.identity(list)) is .None && c.noted(JR_COLD) < 2 { return c.unknown() }
@@ -2668,11 +2670,33 @@ priv fn Vm.jit_call(mut vm: Vm, mut c: Jc, argc: u32) -> u32 needs { Units } {
             return if list != 0 { vm.jit_apply_any(mut c, base, list - 2, id) } else if c.extra > 0 || !calls_only(id) { c.step() } else { c.call_out(argc, c.native) }
         }
         if vm.objs[f.to_u64()].kind is .Bound { .. } {
+            if vm.jit_unbind(mut c, base, f) { return vm.jit_call(mut c, argc) }
+            if c.failed { return NONE }
             let r = vm.jit_call_bound(mut c, base, argc.to_u64(), f)
             return if r != NONE || c.failed { r } else { c.step() }
         }
     }
     vm.jit_call_closure(mut c, argc)
+}
+
+/// A call of bound function `f` that is made of a native one and has no arguments of its own, as `Function.prototype.call.bind(g)`: the same instruction calls
+/// that one with the `this` it has, wherever the instruction begins again. False, with nothing done, for others.
+priv fn Vm.jit_unbind(mut vm: Vm, mut c: Jc, base: u64, f: u32) -> bool {
+    let Kind.Bound { target, this_val } = vm.objs[f.to_u64()].kind else { return false }
+    if vm.objs[f.to_u64()].elems.len() > 0 || !(vm.objs[target.to_u64()].kind is .Native { .. }) || !(this_val is .Obj(_) | .Undef | .Null) { return false }
+    if c.noted(JR_SHAPE) >= 3 || c.guess(base) != TY_OBJ || !c.need(base, TY_OBJ) { return false }
+    // (as long as that is so nobody has to keep what it is made of)
+    vm.jit_need_same(mut c, base, f)
+    c.seen = Seen {}
+    for (i, v) in [(base, Value.Obj(target)), (base + 1, this_val)] {
+        c.unlink(i)
+        c.release(i)
+        c.forget(i.to_u32())
+        c.slots[i] = const_slot(v)
+    }
+    c.moves += 1
+    c.pins = 0
+    true
 }
 
 /// A call of bound function `f`: the function it is made of takes its place, with the `this` and the first arguments that it has. NONE, with nothing done but
@@ -2927,6 +2951,22 @@ priv fn Vm.jit_call_through(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 
     vm.jit_go_on(mut c, fun, f, argc - 1)
 }
 
+/// The same of a native function. (Not in the ways of `jit_native`: what leaves those begins this instruction again, with the values as they were.)
+priv fn Vm.jit_call_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 {
+    let f = c.object(base + 1)
+    if f == NONE || c.at.base != 0 || c.extra > 0 || c.guess(base + 1) != TY_OBJ { return NONE }
+    let Kind.Native { id, realm, .. } = vm.objs[f.to_u64()].kind else { return NONE }
+    if realm.to_u32() != vm.realm || !calls_only(id) || !c.need_native(base, N_FUNCTION_CALL) || !c.need(base + 1, TY_OBJ) || !c.need_native(base + 1, id) { return NONE }
+    c.uproot(argc + 1)
+    c.release(base)
+    let _ = try c.slots.remove(base)
+    c.seen = Seen {}
+    c.moves += 1
+    c.op = .Call((argc - 1).to_u32())
+    c.pins = 0
+    c.call_out((argc - 1).to_u32(), c.native)
+}
+
 /// The same where it is another function each time. What is no closure is for the interpreter.
 priv fn Vm.jit_call_loose(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 {
     let f = c.object(base + 1)
@@ -3168,7 +3208,7 @@ priv fn Jc.call_moved(mut c: Jc, base: u64, argc: u64) -> u32 {
     c.call_out(argc.to_u32(), c.call)
 }
 
-/// Leaves unless the value called is this native function.
+/// Leaves unless the value called is this native function, of the realm at work. (That a constant is, `jit_call` has seen.)
 pub fn Jc.need_native(mut c: Jc, base: u64, id: u32) -> bool {
     if c.slots[base].at == AT_CONST { return c.object(base) != NONE }
     if !c.need(base, TY_OBJ) { return false }
@@ -3422,7 +3462,10 @@ priv fn Vm.jit_native(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, id: u
     if id == N_OBJECT + 1 && argc == 1 { return vm.jit_has_own(mut c, base, NONE, base + 1) }
     if id == N_OBJECT + 41 && argc == 2 { return vm.jit_has_own(mut c, base, NONE, base + 2) }
     if id == N_FUNCTION_CALL && argc == 2 && c.object(base + 1) != NONE && vm.builtin_id(.Obj(c.object(base + 1))) == N_OBJECT + 1 { return vm.jit_has_own(mut c, base, N_OBJECT + 1, base + 2) }
-    if id == N_FUNCTION_CALL && argc > 0 { return vm.jit_call_through(mut c, base, argc) }
+    if id == N_FUNCTION_CALL && argc > 0 {
+        let r = vm.jit_call_through(mut c, base, argc)
+        return if r != NONE || c.failed { r } else { vm.jit_call_native(mut c, base, argc) }
+    }
     if id == N_FUNCTION_BIND && argc <= BOUND_MOST + 1 { return vm.jit_bind(mut c, base, argc) }
     if id == N_FUNCTION_APPLY && argc == 2 { return vm.jit_apply(mut c, base, base + 1, id, c.pc) }
     if id == N_REFLECT && argc == 3 { return vm.jit_apply(mut c, base, base + 2, id, c.pc) }
