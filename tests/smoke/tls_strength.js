@@ -108,8 +108,25 @@ async function keysFromElsewhere() {
   }
   assert.deepStrictEqual([...new Set(names)], ['me']);
 }
+/** A client that takes up a session is sent no certificate again, and shows none. */
+async function comingBack() {
+  for (const maxVersion of ['TLSv1.2', 'TLSv1.3']) {
+    const server = tls.createServer({ key, cert: read('sha256.pem'), maxVersion }, (s) => s.on('error', () => {}).end('x')).listen(0, '127.0.0.1'), seen = [];
+    await once(server, 'listening');
+    for (let session, i = 0; i < 2; i++) {
+      const s = tls.connect({ port: server.address().port, host: '127.0.0.1', servername: 'a.test', ca, session });
+      s.on('session', (x) => { session = x; }).on('secureConnect', () => seen.push(s.isSessionReused(), s.authorized, s.getPeerCertificate().serialNumber, s.getPeerX509Certificate()?.serialNumber)).resume();
+      await once(s, 'close');
+    }
+    assert.deepStrictEqual(seen, [false, true, '02', '02', true, true, undefined, undefined]);
+    assert.throws(() => server.setTicketKeys(Buffer.alloc(47)), { code: 'ERR_INTERNAL_ASSERTION' });
+    server.close();
+  }
+  assert.throws(() => new tls.TLSSocket().setSession(5), { name: 'TypeError', code: 'ERR_INVALID_ARG_TYPE', message: 'Session must be a buffer' });
+}
 
 (async () => {
+  await comingBack();
   await signatures();
   await lists();
   await messages();
