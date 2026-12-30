@@ -13,9 +13,10 @@ priv const IN_SLOT: u8 = 0
 priv const IN_LOCAL: u8 = 1
 priv const IS_CONST: u8 = 2
 
-/// An operand: `v` is the local's slot or the constant; `at` and `op` tell where it came from.
+/// An operand: `v` is the local's slot or the constant; `at` and `op` tell where it came from. `next` is the place, plus one, of the operand below that
+/// stands for the same local.
 @derive(Copy)
-struct WasmOpd { ty: u32, pos: u32, loc: u8, v: u64, at: u32, op: u16 }
+struct WasmOpd { ty: u32, pos: u32, loc: u8, v: u64, at: u32, op: u16, next: u32 = 0 }
 
 /// A jump whose target is not known yet: the word that gets the distance from `base`; `wide` if
 /// the whole word is for it, otherwise its upper half.
@@ -50,6 +51,9 @@ struct WasmBlock {
     start: u64
     inits: u64
     catches: Vec<WasmHandler>
+    /// Which `br_table` named the block last, and where it jumps for it: 0 not known yet, 1 straight to the block, else a word of the code.
+    named_by: u64 = 0
+    route: u64 = 0
 }
 
 /// What to do about exceptions thrown by the words `from..to` of a function's code. `kind`: 0 those of
@@ -78,8 +82,11 @@ struct WasmFn {
     local_at: Vec<u32>
     inited: Vec<bool>
     init_log: Vec<u32>
-    /// Operands that still stand for a local.
+    /// Operands that still stand for a local, and for each slot of a local the place, plus one, of the topmost: a function with many of both
+    /// must not take the time of their product.
     pending: u64
+    uses: Vec<u32> = []
+    br_tables: u64 = 0
     /// The last instruction with a result, and where it ends; only if nothing jumps to that place.
     last: u64
     last_end: u64
@@ -190,26 +197,57 @@ priv fn WasmFn.src(mut c: WasmFn, o: WasmOpd) -> u32 {
 
 /// Writes the operands that stand for local slot `x` (or for any, if NONE) to their own slots.
 priv fn WasmFn.settle_locals(mut c: WasmFn, x: u32) {
+    if x != NONE {
+        if x.to_u64() >= c.uses.len() { return }
+        let at = std.mem.replace(mut c.uses[x.to_u64()], 0)
+        while at != 0 {
+            let o = c.opds[at.to_u64() - 1]
+            c.put(o.pos, o)
+            c.opds[at.to_u64() - 1] = WasmOpd { loc: IN_SLOT, ..o }
+            c.pending -= 1
+            at = o.next
+        }
+        return
+    }
     let i = c.opds.len()
     while c.pending > 0 && i > 0 {
         i -= 1
         let o = c.opds[i]
-        if o.loc != IN_LOCAL || x != NONE && o.v != x.to_u64() { continue }
+        if o.loc != IN_LOCAL { continue }
         c.put(o.pos, o)
         c.opds[i] = WasmOpd { loc: IN_SLOT, ..o }
+        c.uses[o.v] = 0
         c.pending -= 1
-        if x != NONE && c.pending == 0 { return }
     }
+}
+
+/// Another operand on top.
+@inline
+priv fn WasmFn.stack(mut c: WasmFn, o: WasmOpd) {
+    if o.loc == IN_LOCAL {
+        while c.uses.len() <= o.v { c.uses.push(0) }
+        c.opds.push(WasmOpd { next: c.uses[o.v], ..o })
+        c.uses[o.v] = c.opds.len().to_u32()
+        c.pending += 1
+    } else { c.opds.push(o) }
+    c.sp += wt_slots(o.ty)
+    if c.sp > c.max_sp { c.max_sp = c.sp }
+}
+/// The topmost operand is gone.
+@inline
+priv fn WasmFn.unstack(mut c: WasmFn) -> WasmOpd {
+    let n = c.opds.len() - 1
+    let o = c.opds[n]
+    c.opds.truncate(n)
+    if o.loc == IN_LOCAL { c.uses[o.v] = o.next; c.pending -= 1 }
+    o
 }
 
 // ---------------------------------------------------------------- the operand stack
 
 @inline
 priv fn WasmFn.push_opd(mut c: WasmFn, ty: u32, loc: u8, v: u64) {
-    c.opds.push(WasmOpd { ty, pos: c.sp, loc, v, at: c.at.to_u32(), op: c.op.to_u16() })
-    if loc == IN_LOCAL { c.pending += 1 }
-    c.sp += wt_slots(ty)
-    if c.sp > c.max_sp { c.max_sp = c.sp }
+    c.stack(WasmOpd { ty, pos: c.sp, loc, v, at: c.at.to_u32(), op: c.op.to_u16() })
 }
 
 /// The slot of a new result.
@@ -217,10 +255,7 @@ priv fn WasmFn.push_opd(mut c: WasmFn, ty: u32, loc: u8, v: u64) {
 priv fn WasmFn.push(mut c: WasmFn, ty: u32) -> u32 { let p = c.sp; c.push_opd(ty, IN_SLOT, 0); p }
 
 priv fn WasmFn.push_again(mut c: WasmFn, o: WasmOpd, ty: u32) {
-    c.opds.push(WasmOpd { ty, pos: c.sp, ..o })
-    if o.loc == IN_LOCAL { c.pending += 1 }
-    c.sp += wt_slots(ty)
-    if c.sp > c.max_sp { c.max_sp = c.sp }
+    c.stack(WasmOpd { ty, pos: c.sp, ..o })
 }
 
 /// The top operand, argument `i` of the instruction, of any type; WT_BOT if the place is not reached.
@@ -231,10 +266,8 @@ priv fn WasmFn.pop_any(mut c: WasmFn, i: u32) -> WasmOpd fails { WasmErr } {
         if c.poly { return WasmOpd { ty: WT_BOT, pos: c.sp, loc: IN_SLOT, v: 0, at: c.at.to_u32(), op: 0 } }
         fail c.too_few(i)
     }
-    let o = c.opds[n - 1]
-    c.opds.truncate(n - 1)
+    let o = c.unstack()
     c.sp = o.pos
-    if o.loc == IN_LOCAL { c.pending -= 1 }
     o
 }
 
@@ -314,19 +347,11 @@ priv fn WasmFn.enter(mut c: WasmFn, kind: u8, types: Vec<WasmType>, m: WasmModul
 
 /// The rest of the block is not reached.
 priv fn WasmFn.unreachable(mut c: WasmFn) {
-    c.opds.truncate(c.floor)
-    c.sp = c.ctls[c.ctls.len() - 1].sp
+    while c.opds.len() > c.floor { let _ = c.unstack() }
     // the hidden slot of a `try` comes first
-    c.count_pending()
+    c.sp = c.ctls[c.ctls.len() - 1].sp
     c.poly = true
     c.off = true
-}
-
-priv fn WasmFn.count_pending(mut c: WasmFn) {
-    if c.pending == 0 { return }
-    let n: u64 = 0
-    for o in c.opds { if o.loc == IN_LOCAL { n += 1 } }
-    c.pending = n
 }
 
 priv fn WasmFn.ctl_at(c: WasmFn, depth: u32) -> u64 fails { WasmErr } {
@@ -485,8 +510,8 @@ priv fn WasmFn.branch_if(mut c: WasmFn, o: WasmOpd, os: Vec<WasmOpd>, k: u64, ta
     c.label()
 }
 
-/// The operands that go to a label or the end of a block.
-priv fn WasmFn.pop_merge(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, ts: Vec<u32>, what: str) -> Vec<WasmOpd> fails { WasmErr } {
+/// Whether the operands suit a label or the end of a block.
+priv fn WasmFn.suits(c: WasmFn, types: Vec<WasmType>, m: WasmModule, ts: Vec<u32>, what: str) fails { WasmErr } {
     let have = c.opds.len() - c.floor
     let n = ts.len()
     for i in 0..n {
@@ -496,8 +521,13 @@ priv fn WasmFn.pop_merge(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, ts:
         if c.poly { fail c.bad_type(m, i.to_u32(), wt_name(m.types, ts[i]), o) }
         fail wasm_err(c.at, "type error in $what[$i] (expected ${wt_name(m.types, ts[i])}, got ${wt_name(m.types, o.ty)})")
     }
+}
+
+/// The operands that go to a label or the end of a block.
+priv fn WasmFn.pop_merge(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, ts: Vec<u32>, what: str) -> Vec<WasmOpd> fails { WasmErr } {
+    c.suits(types, m, ts, what)?
     let out: Vec<WasmOpd> = []
-    for _ in 0..n { out.push(c.pop_any(0)?) }
+    for _ in 0..ts.len() { out.push(c.pop_any(0)?) }
     out.reverse()
     out
 }
@@ -790,7 +820,7 @@ priv fn WasmFn.memory_op(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, op:
 
 // ---------------------------------------------------------------- calls
 
-priv fn WasmFn.call_type(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, t: u32, op: u16, tail: bool, index: u32, b: u32, d: u32, extra: bool) fails { WasmErr } {
+priv fn WasmFn.call_type(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, t: u32, op: u16, tail: bool, index: u64, s: u32, extra: bool) fails { WasmErr } {
     let ti = t.to_u64()
     if tail {
         let rs = c.ctls[0].results.clone()
@@ -799,7 +829,7 @@ priv fn WasmFn.call_type(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, t: 
         if !same { fail wasm_err(c.at, "${wasm_op_name(c.op)}: tail call return types mismatch") }
     }
     let base = c.pop_args(types, m, types[ti].params)?
-    if extra { c.ins(op, base, b, d); c.word(index.to_u64()) } else { c.ins(op, base, index & 0xFFFF, index >> 16) }
+    if extra { c.ins(op, base, s, 0); c.word(index) } else { c.ins(op, base, (index & 0xFFFF).to_u32(), (index >> 16).to_u32()) }
     // for calls: the address of machine code that goes on after it
     c.word(if tail { c.frame.to_u64() | (types[ti].in_slots.to_u64() << 32) } else { 0 })
     c.label()
@@ -810,7 +840,7 @@ priv fn WasmFn.call(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, tail: bo
     let f = c.r.u32("function index")?
     if f.to_u64() >= m.funcs.len() { fail wasm_err(c.at + 1, "function index #$f is out of bounds") }
     let op = if f < m.imported_funcs { if tail { WO_TAIL_IMPORT } else { WO_CALL_IMPORT } } else if tail { WO_TAIL } else { WO_CALL }
-    c.call_type(types, m, m.funcs[f.to_u64()], op, tail, f, 0, 0, false)?
+    c.call_type(types, m, m.funcs[f.to_u64()], op, tail, f.to_u64(), 0, false)?
 }
 
 priv fn WasmFn.call_indirect(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, tail: bool) fails { WasmErr } {
@@ -821,14 +851,14 @@ priv fn WasmFn.call_indirect(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule,
     // it lies above the arguments; a local is read where it is
     let s = c.src(i)
     // nor may the arguments, written to their slots, touch it
-    c.call_type(types, m, t, if tail { WO_TAIL_INDIRECT } else { WO_CALL_INDIRECT }, tail, t, table, s, true)?
+    c.call_type(types, m, t, if tail { WO_TAIL_INDIRECT } else { WO_CALL_INDIRECT }, tail, t.to_u64() | (table.to_u64() << 32), s, true)?
 }
 
 priv fn WasmFn.call_ref(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule, tail: bool) fails { WasmErr } {
     let t = c.type_index(types, m, CK_FUNC)?
     let f = c.pop(types, m, wt_ref(t, true), 0)?
     let s = c.src(f)
-    c.call_type(types, m, t, if tail { WO_TAIL_REF } else { WO_CALL_REF }, tail, t, s, 0, true)?
+    c.call_type(types, m, t, if tail { WO_TAIL_REF } else { WO_CALL_REF }, tail, t.to_u64(), s, true)?
 }
 
 // ---------------------------------------------------------------- exceptions
@@ -1170,33 +1200,31 @@ priv fn WasmFn.br_table(mut c: WasmFn, types: Vec<WasmType>, m: WasmModule) fail
         targets.push(k)
         if !c.off { c.out.push(0) }
     }
-    let seen: Vec<u64> = []
-    // the operands must suit every target, so none may leave its types on them
-    let before = if arity > 0 { c.opds.clone() } else { [] }
-    let (sp, pending) = (c.sp, c.pending)
+    // the operands must suit every target, so none leaves its types on them
+    c.br_tables += 1
+    let have = c.opds.len() - c.floor
     for k in targets {
-        if seen.contains(k) { continue }
-        seen.push(k)
-        let _ = c.peek_label(types, m, k)?
-        if arity > 0 { c.opds = before.clone(); c.sp = sp; c.pending = pending }
+        if c.ctls[k].named_by == c.br_tables { continue }
+        c.ctls[k].named_by = c.br_tables
+        c.ctls[k].route = 0
+        if arity == 0 { continue }
+        if !c.poly && have < arity { fail wasm_err(c.at, "expected $arity elements on the stack for branch, found $have") }
+        c.suits(types, m, c.ctls[k].label_types(), "branch")?
     }
     if !c.off {
         // targets that need their values moved first go through a stub, one for each block
-        let stubs: Vec<(u64, u64)> = []
+        let os: Vec<WasmOpd> = []
+        for j in c.opds.len() - std.num.min(arity, have)..c.opds.len() { os.push(c.opds[j]) }
         for i in 0..targets.len() {
             let k = targets[i]
             let f = WasmFix { word: at + 1 + i, base: at, wide: true }
-            let os: Vec<WasmOpd> = []
-            for j in c.opds.len() - std.num.min(arity, c.opds.len() - c.floor)..c.opds.len() { os.push(c.opds[j]) }
-            if k > 0 && !moves_needed(os, c.ctls[k].label_slot()) { c.bind(f, k); continue }
-            let to: u64 = 0
-            for (b, w) in stubs { if b == k { to = w } }
-            if to == 0 {
-                to = c.out.len()
-                stubs.push((k, to))
-                c.leave(os, k)
+            if c.ctls[k].route == 0 {
+                let straight = k > 0 && !moves_needed(os, c.ctls[k].label_slot())
+                c.ctls[k].route = if straight { 1 } else { c.out.len() }
+                if !straight { c.leave(os, k) }
             }
-            c.patch(f, to)
+            let to = c.ctls[k].route
+            if to == 1 { c.bind(f, k) } else { c.patch(f, to) }
         }
     }
     c.unreachable()
