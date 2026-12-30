@@ -93,3 +93,42 @@ const told = (log, steps, more = {}) => ({
   function* inner(n) { for (const x of new Upto(n)) { const back = yield x; if (back) return back; } } many((i) => { const g = inner(3); same([g.next(), g.next(), i & 1 ? g.next('x') : g.return(5)], [{ value: 0, done: false }, { value: 1, done: false }, { value: i & 1 ? 'x' : 5, done: true }]); });
   (async () => { let n = 0; for (let i = 0; i < 200; i++) for (const x of closures(3)) n += await x; assert.strictEqual(n, 600); for (let i = 0; i < 50; i++) for await (const x of new Upto(3)) n += x; assert.strictEqual(n, 750); console.log('ok'); })();
 }
+// yield* hands on the result objects themselves; a loop reads `done` twice of them, and `value` once
+{
+  const give = (l) => { let i = 0; return { [Symbol.iterator]() { return this; }, next(v) { this.got = v; return l[i++] ?? { done: true, value: 'last' }; }, return(v) { this.left = v; return { value: 'left', done: true }; } }; };
+  function* g(o) { return yield* o; } function* gg(o) { return yield* g(o); }
+  many((i) => {
+    const made = [{ value: 1, done: false, more: i }, { done: 0, value: 2 }, { value: 3 }], f = i & 1 ? g : gg, by = f(give(made));
+    assert(by.next() === made[0] && by.next() === made[1] && by.next() === made[2]);
+    same(by.next(), { value: 'last', done: true });
+    let sum = 0; for (const v of f(give(made))) sum += v;
+    assert.strictEqual(sum, 6);
+    same([...f(give(made))], [1, 2, 3]);
+  });
+  many(() => {
+    const log = [], one = (n) => ({ get done() { log.push('d' + n); return n > 1; }, get value() { log.push('v' + n); return n; } });
+    let n = 0; for (const v of g({ [Symbol.iterator]() { return this; }, next: () => one(n++) })) log.push(v);
+    assert.strictEqual(log.join(), 'd0,d0,v0,0,d1,d1,v1,1,d2,v2');
+  });
+  // the first values by a loop, the next by hand
+  many((i) => {
+    const made = [{ value: 1, done: false }, { value: 2, done: false }, { value: 3, done: false }], o = give(made), it = g(o), keep = { [Symbol.iterator]: () => ({ next: () => it.next() }) };
+    for (const v of keep) { assert.strictEqual(v, 1); break; }
+    assert.strictEqual(it.next(i), made[1]); assert.strictEqual(o.got, i);
+    same(it.return('r'), { value: 'left', done: true }); assert.strictEqual(o.left, 'r');
+  });
+  for (const bad of [1, undefined, null, 'text']) many(() => assert.throws(() => { for (const v of g({ [Symbol.iterator]: () => ({ next: () => bad }) })); }, { message: `Iterator result ${bad} is not an object` }));
+}
+// texts
+{
+  const text = (f) => { try { f(); } catch (e) { return e.message; } }, x = 5, o = { x }, cannot = 'is not iterable (cannot read property Symbol(Symbol.iterator))';
+  const P = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})()));
+  function* c() { yield 1; } c.prototype = { __proto__: null, [Symbol.iterator]() { return this; } }; const made = c();
+  for (const [f, t] of [
+    [function* () { yield* x; }, `number 5 ${cannot}`], [function* () { yield* o; }, `object ${cannot}`], [function* () { yield* null; }, `object null ${cannot}`], [function* () { yield* !x; }, `boolean false ${cannot}`],
+    [function* () { yield* o.x; }, 'yield* (intermediate value) is not iterable'], [function* () { yield* (x + 1); }, 'yield* (intermediate value) is not iterable'], [function* () { yield* c(); }, 'yield* (intermediate value) is not iterable'], [function* () { yield* made; }, 'undefined is not a function'],
+  ]) assert.strictEqual(text(() => f().next()), t);
+  for (const m of ['next', 'return', 'throw']) assert.strictEqual(text(() => P[m].call({})), `Method [Generator].prototype.${m} called on incompatible receiver #<Object>`);
+  assert.strictEqual(text(() => [...c()]), 'c is not a function or its return value is not iterable');
+  assert.strictEqual(text(() => [...made]), 'made is not iterable');
+}
