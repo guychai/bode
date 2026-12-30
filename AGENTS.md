@@ -138,7 +138,7 @@ node tools/holdtest.mjs --seconds 600                     # do built-in function
 that cost the most:
 
 - A native that holds objects while it calls JavaScript must push them on `vm.handles`, or the collector may
-  free them.
+  free them. So must operators in the interpreter and what machine code calls, where nothing looks on the native stack during `gc()`.
 - A function that runs user code needs `needs { Io } fails { Throw }`, and its calls need `?`.
 
 ## Git
