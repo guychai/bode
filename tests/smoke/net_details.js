@@ -1,6 +1,6 @@
 'use strict';
 // Small things of the network modules that programs can see: what NODE_DEBUG prints, when ticks run in http2, the groups a socket of
-// UDP is in, and what a TLS socket says of its connection. Node runs this file the same.
+// UDP is in, what a TLS socket says of its connection, and long text of strangers. Node runs this file the same.
 const assert = require('assert');
 const { spawnSync } = require('child_process');
 const { once } = require('events');
@@ -88,8 +88,21 @@ async function schemes() {
   }
 }
 
+/** Text of strangers with very many spaces inside: what trims it must not start over at each. */
+function manySpaces() {
+  const spaces = ' '.repeat(200000), start = process.cpuUsage();
+  assert.strictEqual(new Headers({ a: ` \r\nx${spaces}y\t` }).get('a'), `x${spaces}y`);
+  assert.strictEqual(new URL(`\0 http://a/${spaces}x \x1f`).pathname, `/${'%20'.repeat(200000)}x`);
+  assert.strictEqual(require('url').parse(`\ufeff http://a/${spaces}x\xa0`).path, `/${'%20'.repeat(200000)}x`);
+  assert.strictEqual(new (require('util').MIMEType)(`text/html; a=b${spaces}c`).params.get('a'), `b${spaces}c`);
+  assert.throws(() => new TextDecoder(`utf-8${spaces}x`), { code: 'ERR_ENCODING_NOT_SUPPORTED' });
+  const { user } = process.cpuUsage(start);
+  if (!process.env.BODE_GC) assert.ok(user < 3e6, `${user} µs`);
+}
+
 (async () => {
   debugLines();
+  manySpaces();
   await ticksOfHttp2();
   await groups();
   await schemes();

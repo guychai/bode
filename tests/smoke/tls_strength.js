@@ -1,0 +1,74 @@
+'use strict';
+// How strong certificates have to be, how long the messages of a handshake may be, and what they cost when they come in very many pieces.
+// The certificates in the folder certs are made for this test and good for nothing else. Node runs this file the same.
+const assert = require('assert');
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const tls = require('tls');
+const { once } = require('events');
+
+const read = (name) => fs.readFileSync(path.join(__dirname, 'certs', name));
+const ca = read('root.pem'), key = read('leaf.key');
+
+/** What both sides think of a certificate: the client of that of the server, and the server of that of the client. */
+async function verdicts(own, client = {}) {
+  const r = [];
+  let server = tls.createServer(own, (s) => s.on('error', () => {}).end()).on('tlsClientError', () => {}).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await new Promise((resolve) => {
+    const s = tls.connect({ port: server.address().port, host: '127.0.0.1', servername: 'a.test', ca, ...client });
+    s.on('secureConnect', () => { r.push('fine'); s.destroy(); }).on('error', (e) => r.push(e.message)).on('close', resolve);
+  });
+  server.close();
+  server = tls.createServer({ key, cert: read('sha256.pem'), ca, requestCert: true, rejectUnauthorized: false }, (s) => { r.push(s.authorized); s.on('error', () => {}).destroy(); }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const s = tls.connect({ port: server.address().port, host: '127.0.0.1', rejectUnauthorized: false, ...own });
+  s.on('error', () => {});
+  await once(s, 'close').catch(() => {});
+  server.close();
+  return r;
+}
+async function signatures() {
+  const weak = 'CA signature digest algorithm too weak';
+  assert.deepStrictEqual(await verdicts({ key, cert: read('sha256.pem') }), ['fine', true]);
+  assert.deepStrictEqual(await verdicts({ key, cert: read('pss_sha256.pem') }), ['fine', true]);
+  // Such certificates can be shown; whether that is enough is for the other side to say. The hash of RSA-PSS is in its parameters.
+  for (const name of ['sha1', 'pss_sha1', 'ripemd160']) assert.deepStrictEqual([name, ...await verdicts({ key, cert: read(`${name}.pem`) })], [name, weak, false]);
+  assert.deepStrictEqual(await verdicts({ key, cert: read('pss_sha1.pem') }, { ciphers: `${tls.DEFAULT_CIPHERS}:@SECLEVEL=0` }), ['fine', false]);
+  assert.throws(() => tls.createSecureContext({ key, cert: Buffer.concat([read('sha256.pem'), read('small.pem')]) }), { code: 'ERR_SSL_CA_KEY_TOO_SMALL' });
+  assert.deepStrictEqual(await verdicts({ key: read('brainpool.key'), cert: read('brainpool.pem') }), ['fine', true]);
+}
+
+/** Sends the bytes to a server and gives what it says of them. */
+async function refusal(bytes) {
+  const server = tls.createServer({ key, cert: read('sha256.pem') }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const s = net.connect(server.address().port, '127.0.0.1').on('error', () => {});
+  s.write(bytes);
+  const [err] = await once(server, 'tlsClientError');
+  s.destroy();
+  server.close();
+  return err.code;
+}
+const head = (type, n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); b[0] = type; return b; };
+const record = (data) => Buffer.concat([Buffer.from([22, 3, 1, data.length >> 8, data.length & 255]), data]);
+async function messages() {
+  // what cannot be right is refused at once, not when all of it is there
+  assert.strictEqual(await refusal(record(head(1, 140000))), 'ERR_SSL_EXCESSIVE_MESSAGE_SIZE');
+  assert.strictEqual(await refusal(record(head(16, 1000))), 'ERR_SSL_UNEXPECTED_MESSAGE');
+  // a hello of 128 KB, each byte in a record of its own
+  const hello = Buffer.concat([head(1, 131000), Buffer.alloc(131000)]), pieces = Buffer.alloc(6 * hello.length);
+  for (let i = 0; i < hello.length; i++) pieces.set([22, 3, 1, 0, 1, hello[i]], 6 * i);
+  const before = process.cpuUsage();
+  assert.strictEqual(await refusal(pieces), 'ERR_SSL_LENGTH_MISMATCH');
+  const { user, system } = process.cpuUsage(before);
+  // it took 1.4 seconds once, and takes a twentieth of that now
+  if (!process.env.BODE_GC) assert.ok(user + system < 700e3, `${user + system} µs`);
+}
+
+(async () => {
+  await signatures();
+  await messages();
+  console.log('ok');
+})();
