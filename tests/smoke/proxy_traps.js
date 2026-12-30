@@ -132,6 +132,13 @@ way('many-kinds', (i) => { const p = [{ a: 1 }, new Proxy({ a: 2 }, {}), new Pro
   way('getter-applied', () => [Reflect.get.call(null, a, 'x', under), Reflect.get.apply(null, [a, 'x', under]), Reflect.get(...[a, 'x', under])]); way('getter-more', () => Reflect.get(a, 'x', under, 1, 2)); way('getter-late', (i) => { if (i === 300) Object.defineProperty(A.prototype, 'x', { get() { return 'new'; }, configurable: true }); return Reflect.get(a, 'x', a); });
   const h = { get(t, k, r) { return Reflect.get(t, k, r); } }, p = new Proxy(new (class { v = 1; get twice() { return this.v * 2; } })(), h); way('getter-behind', () => [p.twice, p.v]); way('getter-behind-none', () => new Proxy(a, {}).deep); }
 
+// which trap refused, also if the handler looks different afterwards
+{ const put = (p, v) => { 'use strict'; p.a = v; }, drop = (p) => { 'use strict'; delete p.a; };
+  way('refused-gone', () => { const h = { set() { delete h.set; return ''; } }; put(new Proxy({ a: 1 }, h), 1); }); way('refused-define', () => put(new Proxy({ a: 1 }, { defineProperty: () => false }), 1)); way('refused-null', () => put(new Proxy({ a: 1 }, Object.create({ set: () => true, defineProperty: () => false }, { set: { value: null } })), 1));
+  way('refused-frozen', () => put(new Proxy(Object.freeze({ a: 1 }), new Proxy({}, { has: () => true })), 1)); way('refused-below', () => put(Object.create(new Proxy({ a: 1 }, { set: () => 0 })), 1)); way('refused-two', () => put(new Proxy(new Proxy({ a: 1 }, { set: () => 0 }), {}), 1)); way('refused-closed', () => put(new Proxy(Object.preventExtensions({}), {}), 1));
+  way('refused-delete', () => { const h = { deleteProperty() { delete h.deleteProperty; return 0; } }; drop(new Proxy({ a: 1 }, h)); }); way('refused-delete-sealed', () => drop(new Proxy(Object.seal({ a: 1 }), {}))); way('refused-prevent', () => { const h = { preventExtensions() { delete h.preventExtensions; return 0; } }; Object.preventExtensions(new Proxy({}, h)); });
+  way('refused-defined', () => { const h = { defineProperty() { delete h.defineProperty; return 0; } }; Object.defineProperty(new Proxy({}, h), 'a', {}); }); way('refused-defined-closed', () => Object.defineProperty(new Proxy(Object.preventExtensions({}), {}), 'a', {})); }
+
 // a trap that is no part of the function that has the access, which is one of another
 { const seen = [], q = new Proxy({ a: 1 }, { set: function () { return Reflect.set(...arguments); }, get: function () { return Reflect.get(...arguments); } }), f = (q) => { 'use strict'; let n = 0; try { q.b = null; } catch (e) { seen.push(e.message); } n += q.a; return n; }, g = (...all) => f(...all); way('not-inlined', () => [g(q), seen.length]); }
 
