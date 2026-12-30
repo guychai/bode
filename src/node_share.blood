@@ -6,7 +6,7 @@ namespace bode
 /// A buffer slot whose memory other engines map. `cap` is the capacity its Vec was made with,
 /// `lock` the address of the mutex that serializes Atomics operations on it.
 @derive(Copy)
-pub struct SharedSlot { slot: u32, fd: i32, cap: u64, base: u64, lock: u64 }
+pub struct SharedSlot { slot: u32, fd: i32, cap: u64, base: u64, lock: u64, grows: bool }
 
 priv const PAGE: u64 = 4096
 /// Bytes kept past a shared buffer's contents: alignment and a pthread_mutex_t.
@@ -71,7 +71,7 @@ priv fn put_word(mut b: Vec<u8>, w: u64) {
     for _ in 0..8 { b.push((x & 0xFF).to_u8()); x = x >> 8 }
 }
 
-/// Where the mutex of a shared block is; 48 bytes after it is the length, if it is a WebAssembly memory.
+/// Where the mutex of a shared block is; 48 bytes after it is the length, if it is a WebAssembly memory or can grow.
 priv fn lock_place(base: u64, cap: u64) -> u64 { (base + 16 + (cap - LOCK_ROOM) + 63) & ~63 }
 
 /// The descriptor of a buffer that only has its place so far (`pin_shared`).
@@ -143,7 +143,9 @@ pub fn Vm.pin_shared(mut vm: Vm, v: Value) needs { Io } fails { Throw } {
     let _ = Libc.mutexattr_setpshared(mut attr, 1)
     let _ = Libc.mutexattr_setrobust(mut attr, 1)
     let _ = Libc.mutex_init(lock, mut attr)
-    vm.bufs.shared.push(SharedSlot { slot: b.slot, fd: FD_LATER, cap, base: base + 16, lock })
+    let grows = b.resizable && room == 0
+    if grows { wr64(lock + 48, used); vm.bufs.growing += 1 }
+    vm.bufs.shared.push(SharedSlot { slot: b.slot, fd: FD_LATER, cap, base: base + 16, lock, grows })
     vm.waits_shared(b.slot, lock)
     if room > 0 { wr64(lock + 48, used); vm.wasm_slot_shared(b.slot, lock + 48) }
 }
@@ -175,9 +177,37 @@ priv fn Vm.attach_shared(mut vm: Vm, fd: i32, cap: u64, len: u64, max_len: u64, 
     // each keeps a descriptor until it is collected, of which there are few
     vm.allocs += 1000
     let lock = lock_place(base, cap)
-    vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock })
+    let grows = growable && room == 0
+    vm.bufs.shared.push(SharedSlot { slot, fd, cap, base: base + 16, lock, grows })
+    if grows { vm.bufs.growing += 1; vm.see_growth() }
     let p = vm.proto_of(I_SHARED_BUFFER_PROTO)
     .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable: growable }, p, CLASS_SHARED_BUFFER))
+}
+
+/// Makes shared memory `n` bytes long for all threads that have it: false if it is longer already, None if no other thread can have it.
+pub fn Vm.grow_shared(mut vm: Vm, slot: u32, n: u64) -> Option<bool> needs { Io } {
+    let .Some(s) = vm.shared_slot(slot) else { return .None }
+    if !s.grows { return .None }
+    let _ = vm.lock_slot(slot)
+    let ok = n >= rd64(s.lock + 48)
+    if ok { wr64(s.lock + 48, n) }
+    unlock_slot(s.lock)
+    vm.see_growth()
+    .Some(ok)
+}
+
+/// Looks how long shared memory that can grow is by now. Its bytes are not touched: those behind the old end may have been written by other threads.
+pub fn Vm.see_growth(mut vm: Vm) needs { std.Unsafe, Native } {
+    if vm.bufs.growing == 0 { return }
+    for s in vm.bufs.shared {
+        if !s.grows { continue }
+        let i = s.slot.to_u64()
+        let n = rd64(s.lock + 48)
+        if n <= vm.bufs.data[i].len() { continue }
+        let bytes = foreign_bytes(s.base, s.cap)
+        bytes.truncate(n)
+        forget_bytes(std.mem.replace(mut vm.bufs.data[i], move bytes))
+    }
 }
 
 /// Another SharedArrayBuffer object over the same bytes, for messages that stay in this process.
@@ -201,6 +231,7 @@ priv fn Vm.last_user(mut vm: Vm, slot: u32) -> bool {
     }
     for i in 0..vm.bufs.shared.len() {
         if vm.bufs.shared[i].slot == slot {
+            if vm.bufs.shared[i].grows { vm.bufs.growing -= 1 }
             vm.bufs.stale.push(vm.bufs.shared[i].fd) // closed by the next call of a function for messages
             vm.bufs.stale_maps.push((vm.bufs.shared[i].base - 16, mapped_size(vm.bufs.shared[i].cap)))
             let _ = try vm.bufs.shared.swap_remove(i)
@@ -372,7 +403,9 @@ pub fn Vm.sys_share(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { I
         // recvmsg(fd, view): [length, fds...], with -1 at the end if there were more, which are lost
         187 => {
             let .Some((slot, off, len)) = vm.view_span(a1) else { return vm.num(-22) }
-            vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
+            let r = vm.sys_recvmsg(vm.int_arg(base, argc, 0).to_i32(), slot, off, len)
+            vm.see_growth()
+            r
         },
         // sealBytes(view, fd): a descriptor of memory that holds the bytes, or a negated errno. With `fd`, one that sealBytes() gave before,
         // that memory is used again: -11 when the last contents were not read yet. In front are 16 bytes: 1 until they are read, and the length.
