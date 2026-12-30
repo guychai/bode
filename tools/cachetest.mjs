@@ -182,6 +182,7 @@ exe.writeUInt16LE(exe.readUInt16LE(60) - 1, 60);
 const other = path.join(dir, 'other');
 for (const change of ['U', 'u']) {
   exe.write(change, letter);
+  fs.rmSync(other, { force: true }); // a new file: the system may still hold the one that ran a moment ago (ETXTBSY)
   fs.writeFileSync(other, exe, { mode: 0o755 });
   const made = spawnSync(other, [path.join(import.meta.dirname, 'gen_image.mjs'), other], { encoding: 'utf8' });
   assert.strictEqual(made.status, 0, made.stderr);
