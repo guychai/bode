@@ -137,6 +137,22 @@ assert.deepStrictEqual({ ...told[0], line: 0, column: 0 }, { source: 'console-ap
   clearInterval(count);
   assert.ok(turns > atFirst, `${atFirst} ${turns}`);
 
+  // a mock that has answered all its calls can be told anew what to do; what is wrong with a time
+  const { mock } = require('node:test');
+  const f = mock.fn(() => 1, () => 2, { times: 1 });
+  const answers = [f(), f()];
+  f.mock.mockImplementation(() => 3);
+  assert.deepStrictEqual([...answers, f(), f()], [2, 1, 3, 3]);
+  assert.throws(() => mock.timers.enable({ now: -1 }), { code: 'ERR_INVALID_ARG_VALUE', message: "The argument 'time' -1. Received 'positive integer'" });
+
+  // each decoder names what it is given in its own way
+  const isWrong = (encoding, options, message) => assert.throws(() => new TextDecoder(encoding).decode(5, options), { code: 'ERR_INVALID_ARG_TYPE', message });
+  isWrong('utf-8', undefined, 'The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
+  isWrong('utf-8', { stream: true }, 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView. Received type number (5)');
+  isWrong('latin1', undefined, 'The "input" argument must be an instance of ArrayBuffer or ArrayBufferView. Received type number (5)');
+  isWrong('utf-16le', undefined, 'The "input" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.');
+  assert.throws(() => new MessageChannel().port1.postMessage(), { code: 'ERR_MISSING_ARGS', message: 'Not enough arguments to MessagePort.postMessage' });
+
   // zlib: params() calls back without an argument
   const z = require('zlib').createDeflate();
   z.write('x');
