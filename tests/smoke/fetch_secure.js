@@ -1,6 +1,6 @@
 'use strict';
 // fetch() over TLS: one HTTP/2 session for many requests where the server speaks it, HTTP/1.1 where not, streams that a server resets,
-// servers that go away, and certificates that do not fit. Node runs this file the same.
+// servers that go away, and certificates that do not fit; WebSocket as a stream of HTTP/2. Node runs this file the same.
 const assert = require('assert');
 const fs = require('fs');
 const http2 = require('http2');
@@ -24,6 +24,30 @@ async function serve(make, answer) {
 }
 const fails = async (p) => { try { await (await p).text(); } catch (e) { return [e.message, e.cause?.code, e.cause?.http2ErrorCode]; } return undefined; };
 const echo = (q, r) => { let n = 0; q.on('data', (d) => { n += d.length; }).on('end', () => { r.setHeader('x-version', q.httpVersion); r.end(`${q.method} ${q.url} ${n}`); }); };
+
+/** The first thing on a new connection is a WebSocket: it has to wait until the server has said that it takes such streams. */
+async function sockets() {
+  const make = (options) => http2.createSecureServer({ ...own, allowHTTP1: true, ...options });
+  for (const enableConnectProtocol of [true, false]) {
+    const [url, server] = await serve(() => make({ settings: { enableConnectProtocol } }), () => {}), seen = [], dispatcher = new Agent({ connect });
+    server.on('stream', (stream, h) => {
+      seen.push(`${h[':method']} ${h[':protocol']}`);
+      stream.respond({ ':status': 200 });
+      stream.write(Buffer.from('\x81\x02hi', 'latin1'));
+      stream.on('error', () => {}).on('data', () => stream.end(Buffer.from([0x88, 0])));
+    });
+    server.on('upgrade', (q, s) => { seen.push(`${q.method} ${q.headers.upgrade}`); s.destroy(); });
+    await new Promise((resolve) => {
+      const w = new WebSocket(url, { dispatcher });
+      w.onmessage = (e) => { seen.push(e.data); w.close(); };
+      w.onclose = (e) => { seen.push(e.code); resolve(); };
+    });
+    // a server that does not is asked in the old way
+    assert.deepStrictEqual(seen, enableConnectProtocol ? ['CONNECT websocket', 'hi', 1005] : ['GET websocket', 1006]);
+    await dispatcher.destroy();
+    server.close();
+  }
+}
 
 (async () => {
   const dispatcher = new Agent({ connect, connections: 1 });
@@ -49,6 +73,14 @@ const echo = (q, r) => { let n = 0; q.on('data', (d) => { n += d.length; }).on('
   assert.strictEqual((await ask(`${url}/away`))[3], 'last');
   assert.strictEqual((await ask(`${url}/again`))[3], 'GET /again 0');
   assert.strictEqual(server.sessions, 2);
+
+  // refused streams are tried once more, and no oftener
+  let tries = 0;
+  const [no, refusing] = await serve(http2.createSecureServer, (q, r) => { tries++; r.stream.close(http2.constants.NGHTTP2_REFUSED_STREAM); });
+  assert.deepStrictEqual(await fails(fetch(no, { dispatcher })), ['fetch failed', 'ERR_HTTP2_STREAM_ERROR', 7]);
+  assert.strictEqual(tries, 2);
+  refusing.close();
+  await sockets();
 
   const [old, plain] = await serve(https.createServer, echo);
   assert.deepStrictEqual(await ask(`${old}/c`, { method: 'PUT', body: 'abc' }), [200, 'OK', '1.1', 'PUT /c 3']);
