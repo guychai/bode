@@ -271,6 +271,7 @@ priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc needs { Io } {
     let c = vm.jit_blank(move f)
     c.owner = fun
     c.big = vm.jit_is_grown(c.f.proto)
+    c.extras = vm.jit.extras
     c.lates = vm.jit.late_in >= 2 || (vm.jit.late_in == 1 && c.big)
     c.own = own
     c.old = old
@@ -522,6 +523,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
         let begin = c.a.label()
         c.a.bind(begin)
         vm.jit_find_root(mut c, pc)
+        if loops && !at_start { vm.jit_begin_loop(mut c, pc) }
         vm.jit_translate(mut c, pc)
         let solid = c.solid
         let fits = vm.jit_fits_where(c)
@@ -547,6 +549,21 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
         if arrive != 0 { vm.jit.table[t + JT_ENTRY] = at; vm.jit.table[t + JT_ARRIVE] = arrive }
     }
     at
+}
+
+/// The interpreter is in a loop, and has all numbers as doubles. Variables that the loop assigns and that are integers now are taken as such, as those are that a function
+/// begins with. Otherwise they stay doubles until each got a new value, and whoever comes to the loop later, by way of the function's beginning, goes on in that code.
+priv fn Vm.jit_begin_loop(mut vm: Vm, mut c: Jc, pc: u32) needs { Units } {
+    let sets: u64 = 0
+    for l in c.f.loops { if l.head == pc { sets = l.sets } }
+    c.pc = pc
+    c.op = vm.jit_op_at(c.at.start + pc.to_u64())
+    for i in 1..std.num.min(c.fixed(), 64) {
+        if sets & local_bit(i.to_u32() - 1) == 0 || !c.is_live(pc, i) || !(c.slots[i].hint is .Num(x) && small_int(x)) || c.noted(JR_RANGE) > 0 || c.noted(JR_TYPE) > 0 { continue }
+        c.pins = 0
+        let _ = c.need_int(i)
+    }
+    c.pins = 0
 }
 
 priv fn Vm.jit_is_outdated(vm: Vm, fun: u32) -> bool { vm.jit.funs[fun.to_u64()].relies && vm.jit.funs[fun.to_u64()].epoch != vm.epoch }
@@ -766,6 +783,7 @@ priv fn Vm.jit_begin_way(mut vm: Vm, k: u64) -> Jc needs { Io } {
     let c = vm.jit_blank(std.mem.replace(mut vm.jit.funs[owner.to_u64()], empty_fun()))
     c.owner = owner
     c.big = vm.jit_is_grown(c.f.proto)
+    c.extras = vm.jit.extras
     c.lates = vm.jit.late_in >= 2 || (vm.jit.late_in == 1 && c.big)
     c.own = c.f.fixed
     c.old = c.f.versions.len()
@@ -1205,8 +1223,36 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
             for g in c.f.states[v].facts { if g.says(f) { there = true } }
             if !there { k += 2 }
         }
+    } else if c.in_loop(c.pc) {
+        // (to look at a typed array again takes four loads, each of which waits for the one before)
+        for f in c.facts { if f.is_place() && !c.knows_place(c.f.states[v].facts, f) { k += 4 } }
     }
     k
+}
+
+/// Whether `facts` say where the elements of the typed array of `f` are.
+priv fn Jc.knows_place(c: Jc, facts: [Fact], f: Fact) -> bool {
+    for g in facts { if g.is_place() && g.slot == f.slot { return true } }
+    false
+}
+
+/// How many versions the innermost loop around instruction `pc` has, 0 if it is in none. As many as a loop can get at most, so a place never has more than one version
+/// above `LOOP_VERSIONS + LATE_VERSIONS`, however deep the loops lie: those further out do not count, as the versions of an inner loop have a limit of their own.
+priv fn Jc.versions_around(c: Jc, pc: u32) -> u32 {
+    let head = NONE
+    let size = NONE
+    for l in c.f.loops { if l.head <= pc && pc <= l.end && l.end - l.head < size { head = l.head; size = l.end - l.head } }
+    if head == NONE { return 0 }
+    let n: u32 = 0
+    let v = c.f.heads[head.to_u64()]
+    while v != NONE { n += 1; v = c.f.versions[v.to_u64()].next }
+    std.num.min(n, LOOP_VERSIONS + LATE_VERSIONS)
+}
+
+/// Whether instruction `pc` is within a loop of its function.
+priv fn Jc.in_loop(c: Jc, pc: u32) -> bool {
+    for l in c.f.loops { if l.head <= pc && pc <= l.end { return true } }
+    false
 }
 
 /// Whether slot `i` is at home and of the same type here and in state `v`: the most frequent case by far, in which there is nothing to do.
@@ -1220,9 +1266,11 @@ priv fn Jc.rests(c: Jc, v: u64, i: u64) -> bool {
 @inline
 priv fn Jc.copy_of(c: Jc, i: u64) -> u32 { let id = c.slots[i].from; if id.to_u64() < i { id } else { NONE } }
 
-/// Index of the fact that says the same, whatever the registers, or NONE.
+/// Index of the fact that says the same or more, whatever the registers, or NONE. For CA_BYTES that can be CA_BESIDE.
 priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
-    for i in 0..c.facts.len() { let g = c.facts[i]; if g.says(f) { return i } }
+    for i in 0..c.facts.len() { let g = c.facts[i]; if g.says(f) && (f.r2 == NO_REG || g.r2 != NO_REG) { return i } }
+    if f.kind == CA_LEAST { for i in 0..c.facts.len() { let g = c.facts[i]; if g.kind == CA_LEAST && g.slot == f.slot && g.v >= f.v { return i } } }
+    if f.kind == CA_BYTES { for i in 0..c.facts.len() { let g = c.facts[i]; if g.kind == CA_BESIDE && g.slot == f.slot && g.v >> 3 == f.v { return i } } }
     NONE.to_u64()
 }
 
@@ -1269,15 +1317,19 @@ priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
         v = c.f.versions[v.to_u64()].next
     }
     let last: u32 = if is_loop { LOOP_VERSIONS } else { MEET_VERSIONS }
+    // Each version of a loop comes to the places within it with what it knows. If those that were made first could take up all versions of such a place, the code of a later one,
+    // which may be the one that runs, would keep everything in memory from there on. (Unusual ways have to do with fewer: where all of them are made at once, they are most of the code.)
+    if !is_loop && !c.rare && c.f.extras < c.extras { let around = c.versions_around(pc); if around >= last { last = around + 1 } }
     // Unusual ways each know something else and may have taken all versions of a loop: a usual one that comes later still gets its own, rather
     // than one that keeps everything in memory. That one is the last to be made, or made when an unusual way needs it: what gets into it stays there.
     let most = if is_loop && !c.rare { last + LATE_VERSIONS } else { last }
     let nested = c.big && c.at.base != 0
-    let full = n >= most && (general || !is_loop)
+    let full = n >= most && (general || (!is_loop && best != NONE))
     let round = is_loop && rounds >= ROUNDS && best != NONE && !c.f.versions[best.to_u64()].general
     if best != NONE && (cost < (if is_loop { 2u32 } else { 4 }) || full || round || (nested && n >= NESTED_VERSIONS)) { c.conform(best.to_u64()); return false }
     if full { c.give_up(2); return false }
     let last_one = !general && n + 1 >= (if is_loop { most } else { last })
+    if !is_loop && !last_one && n + 1 >= MEET_VERSIONS { c.f.extras += 1 }
     c.pins = 0
     c.normalise(pc, is_loop, n, last_one)
     c.check_from()
@@ -1304,7 +1356,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
     let wide: u64 = 0
     if is_loop { for l in c.f.loops { if l.head == pc { sets = l.sets; wide = l.wide } } }
     if generic || (!is_loop && n > 0) {
-        c.drop_facts()
+        if generic || !c.in_loop(pc) { c.drop_facts() } else { c.drop_all_but_places() }
         while generic && c.facts.len() > 0 { c.drop_fact(0) }
         if generic && c.at.base == 0 { c.enter_tries(0) }
     }
@@ -1449,10 +1501,19 @@ priv fn Jc.conform(mut c: Jc, version: u64) {
         let at = c.fact_like(g)
         if at == NONE.to_u64() { c.give_up(6); return }
         let f = c.facts[at]
+        // (from memory, after the registers)
+        if f.kind == CA_BESIDE && g.kind == CA_BYTES { continue }
         if g.r1 != NO_REG { shifts.push(Shift { dst: g.r1, src: f.r1 }) }
         if g.r2 != NO_REG { shifts.push(Shift { dst: g.r2, src: f.r2 }) }
     }
     c.shuffle(shifts)
+    for g in c.f.states[v].facts {
+        if g.kind != CA_BYTES { continue }
+        let f = c.facts[c.fact_like(g)]
+        if f.kind != CA_BESIDE { continue }
+        c.a.load64(g.r1, beside(f).plus(-8))
+        if g.r2 != NO_REG { c.a.load64(g.r2, beside(f)) }
+    }
     for m in loads {
         let ty = c.f.states[v].slots[m.i.to_u64()].ty
         if m.dst < 16 { c.fetch(m.dst, m.i.to_u64(), ty) }

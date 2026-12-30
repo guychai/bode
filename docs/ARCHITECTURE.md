@@ -1550,6 +1550,14 @@ instruction (`seams`), for otherwise each would get the rest of the function for
 hold, and that is the loop that runs. Such paths can take up all versions of a loop, as each knows something else; four more are therefore kept for paths that did not
 begin like that (`LATE_VERSIONS`).
 
+A place within a loop, such as the end of an `if`, is reached by each version of the loop with what that one knows. It may therefore have one version more than the loop has
+(`versions_around`), on usual ways: with a fixed number, the versions of the loop that were made first took all of them, and the loop that runs kept everything in memory from there on. Where
+the elements of a typed array are is dear to find out, so a version that has forgotten it costs more to go to (`fit`). Each function has 32 such versions in all (`EXTRA_VERSIONS`): one with 60 branches in
+loops three deep took more than twice the time to compile without that limit, and was 10 to 15 % faster once it was compiled. `BODE_JIT=extras:N` sets another one.
+
+**Loops entered from the interpreter** (`jit_begin_loop`). The interpreter keeps all numbers as doubles. Variables that a loop assigns and that are integers when its machine code is made for it are
+converted at the entry, as at the beginning of a function, unless a check of this kind has failed at that place before. Otherwise they would stay doubles until each got a new value.
+
 **Numbers of objects** (`CA_NUM`, and `CA_DBL` in a register for doubles). A number is stored as a double, so `state.bits |= A; if (state.bits & B)` would turn it into an integer and back each
 time. Machine code that has read or written an integer property keeps it in a register as long as nobody can have changed it: a store to the same place of
 any other object ends that (it may be the same object), and so does whatever goes through shared code or a call. A loop begins without
@@ -1819,7 +1827,7 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
 reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
 of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
-`vm.bigints.baked`, as the numbers stand in the code.
+`vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
 
 **The collector.** `Vm.jit_mark` follows ordinary objects, arrays, closures and scopes in machine code, and asks for the memory of what comes next while it looks at
 the present one; other kinds it hands to `mark_kind`. Without a layout, or in a
@@ -1863,6 +1871,13 @@ and TextEncoder and TextDecoder do not leave machine code while the texts are AS
 it. What it wrote until then is written again: the call is done anew by Blood. The memory of a small dead buffer goes to the lists of blocks, like that of objects: machine code
 does that at each stop (`jit_free_bytes`), and `keep_block` for what it leaves, as when some memory is shared, borrowed or an addon's.
 A native whose argument was a parameter with a default (`decode(input = undefined)`) must look at its type itself: the compiler has no guess of it after the default.
+
+**Places in typed arrays.** To find where the elements of a typed array are takes a dozen checks. What they gave is a fact, `CA_BYTES`, in two registers, and hash functions have more numbers
+than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
+compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
+is shared code that writes 16 bytes at a time.
+`x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
+as for the halves of 64 bits, it is one as well.
 
 **DataView** (`jit_dataview.blood`). `getUint32` and its kin stand where the call would. The address and the length of a view are a fact like those of a typed array (`CA_BYTES`, with `DATA_VIEW`
 for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are

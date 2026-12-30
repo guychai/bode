@@ -13,7 +13,9 @@ pub const BW_DIGITS: u64 = 3
 pub const BW_BYTES: u64 = 4
 /// For elements that are integers of 1, 2 and 4 bytes, and for floats of 4 and 8.
 const BW_FILL: u64 = 5
-pub const BW_ALL: u64 = 10
+/// 16 bytes over and over.
+const BW_SAME: u64 = 10
+pub const BW_ALL: u64 = 11
 
 const BASE64_CODE: [u8; 62] = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107,
     108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]
@@ -21,7 +23,7 @@ const BASE64_CODE: [u8; 62] = [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 7
 const NO_DIGIT: u8 = 255
 
 pub fn Vm.jit_shared_buffers(mut vm: Vm, mut a: Asm) {
-    vm.jit.raws = [0; 10]
+    vm.jit.raws = [0; 11]
     if vm.jit.layout.packed == 0 || vm.jit.encode == 0 { return }
     a.align(); vm.jit.raws[BW_COUNT] = a.here(); vm.jit_shared_count(mut a)
     a.align(); vm.jit.raws[BW_MOVE] = a.here(); jit_shared_move(mut a)
@@ -30,6 +32,7 @@ pub fn Vm.jit_shared_buffers(mut vm: Vm, mut a: Asm) {
     a.align(); let at = a.here(); vm.jit_shared_to_digits(mut a, plain, url); vm.jit.raws[BW_DIGITS] = at
     a.align(); at = a.here(); vm.jit_shared_from_digits(mut a, hex, base64); vm.jit.raws[BW_BYTES] = at
     for k in 0..5u64 { a.align(); vm.jit.raws[BW_FILL + k] = a.here(); jit_shared_fill(mut a, k) }
+    a.align(); vm.jit.raws[BW_SAME] = a.here(); jit_shared_same(mut a)
     a.bind(plain)
     for c in BASE64_CODE { a.data(c) }
     a.data(43); a.data(47)
@@ -496,6 +499,47 @@ fn jit_shared_fill(mut a: Asm, which: u64) {
     a.jmp(out)
 }
 
+/// The rcx bytes at rdx become what xmm0 has, over and over: elements of 1, 2, 4 or 8 bytes, so that it does not matter if some are written twice.
+/// Changes rax and rdx.
+fn jit_shared_same(mut a: Asm) {
+    let (next, eight, four, two, one, out) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
+    a.cmp_i(RCX, 16)
+    a.jcc(CC_B, eight)
+    a.lea(RAX, mem_x(RDX, RCX, 0, -16))
+    a.bind(next)
+    a.store128(mem(RDX, 0), 0)
+    a.add_i(RDX, 16)
+    a.cmp(RDX, RAX)
+    a.jcc(CC_B, next)
+    a.store128(mem(RAX, 0), 0)
+    a.ret()
+    a.bind(eight)
+    a.cmp_i(RCX, 8)
+    a.jcc(CC_B, four)
+    a.fstore(mem(RDX, 0), 0)
+    a.fstore(mem_x(RDX, RCX, 0, -8), 0)
+    a.ret()
+    a.bind(four)
+    a.cmp_i(RCX, 4)
+    a.jcc(CC_B, two)
+    a.fstore_single(mem(RDX, 0), 0)
+    a.fstore_single(mem_x(RDX, RCX, 0, -4), 0)
+    a.ret()
+    a.bind(two)
+    a.fbits(RAX, 0)
+    a.cmp_i(RCX, 2)
+    a.jcc(CC_B, one)
+    a.store16(mem(RDX, 0), RAX)
+    a.store16(mem_x(RDX, RCX, 0, -2), RAX)
+    a.ret()
+    a.bind(one)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, out)
+    a.store8(mem(RDX, 0), RAX)
+    a.bind(out)
+    a.ret()
+}
+
 /// Which code fills typed arrays of this kind, or NONE.
 priv fn filler_of(kind: u8) -> u64 {
     match kind {
@@ -553,6 +597,7 @@ pub fn Vm.jit_on_bytes(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> 
     if k == 97 && argc == 2 { return vm.jit_encode_new(mut c, base, id) }
     if k == 98 && argc == 3 { return vm.jit_encode_some(mut c, base, id) }
     if id == N_TYPED + 50 && (argc == 1 || argc == 2) { return vm.jit_set_view(mut c, base, base + 1, base + 2, if argc == 2 { base + 3 } else { 0 }, argc + 2, false, id) }
+    if id == N_TYPED + 34 && argc >= 1 && argc <= 3 { return vm.jit_fill_view(mut c, base, argc, id) }
     NONE
 }
 
@@ -746,6 +791,59 @@ priv fn Vm.jit_set_view(mut vm: Vm, mut c: Jc, base: u64, v: u64, s: u64, at: u6
     c.wrote = true
     c.pops(pops)
     c.push_k(if sys { .Bool(true) } else { .Undef })
+    c.pc + 1
+}
+
+/// `fill` of typed arrays with a number, from a start to an end that are not counted from the back.
+priv fn Vm.jit_fill_view(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let (v, x) = (base + 1, base + 2)
+    let (from, to) = (if argc > 1 { base + 3 } else { 0 }, if argc > 2 { base + 4 } else { 0 })
+    let o = c.object(v)
+    let kind = vm.jit_typed_kind(c, v)
+    if kind == TA_KINDS || !vm.jit_can_view(o) || !is_num(c.guess(x)) || (from != 0 && !c.is_end(from)) || (to != 0 && !c.is_end(to)) { return NONE }
+    let float = kind == TA_FLOAT32 || kind == TA_FLOAT64
+    if !float && !c.has_int32(x) { return NONE }
+    // (these take the nearest number from 0 to 255)
+    if kind == TA_UINT8C && !(c.slots[x].at == AT_CONST && c.slots[x].k is .Num(n) && n >= 0.0 && n <= 255.0 && c.slots[x].ty == TY_INT) { return NONE }
+    if !c.need_native(base, id) || !c.need(v, TY_OBJ) || !c.need(x, TY_NUM) { return NONE }
+    if from != 0 { if c.guess(from) == TY_UNDEF { if !c.need(from, TY_UNDEF) { return NONE }; from = 0 } else if !c.need_int(from) { return NONE } }
+    if to != 0 { if c.guess(to) == TY_UNDEF { if !c.need(to, TY_UNDEF) { return NONE }; to = 0 } else if !c.need_int(to) { return NONE } }
+    let l = c.l
+    let r = c.reg(v)
+    let d = c.object_at(v)
+    let s = if float { c.xmm(x) } else { c.int32(x) }
+    let i = if from != 0 { c.reg(from) } else { NO_REG }
+    let j = if to != 0 { c.reg(to) } else { NO_REG }
+    let slow = c.other_way()
+    let shift = shift_of(kind)
+    for k in [i, j] { if k != NO_REG { c.a.test(k, k); c.a.jcc(CC_S, slow) } }
+    c.typed_or(d, kind, slow)
+    c.view_place(d, shift, slow)
+    let done = c.a.label()
+    if j != NO_REG { c.a.cmp(j, RAX); c.a.cmov(CC_B, RAX, j) }
+    c.a.mov(RCX, RAX)
+    if i != NO_REG {
+        c.a.sub(RCX, i)
+        c.a.jcc(CC_BE, done)
+        c.a.lea(RDX, mem_x(RDX, i, shift, 0))
+    }
+    if shift > 0 { c.a.shl_i(RCX, shift) }
+    if kind == TA_FLOAT64 {
+        c.a.fmov(0, s)
+        c.a.vec(0x0F6C, 0, 0)
+    } else {
+        if kind == TA_FLOAT32 { c.a.fnarrow(0, s) } else { c.a.from_bits(0, s) }
+        if shift == 0 { c.a.vec(0x0F60, 0, 0) }
+        if shift < 2 { c.a.vec(0x0F61, 0, 0) }
+        c.a.vec_n(0x0F70, 0, 0, 0)
+    }
+    c.a.call_to(c.raws[BW_SAME])
+    c.a.bind(done)
+    c.wrote = true
+    c.pops(argc + 2)
+    c.push_reg(TY_OBJ, r)
+    let top = c.top()
+    c.slots[top].hint = .Obj(o)
     c.pc + 1
 }
 
