@@ -1176,12 +1176,9 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
     c.set_pos(s)
     let labels = std.mem.take(mut c.fns[c.f()].pending_labels)
     let fi = c.f()
-    c.fns[fi].first_pos = c.fns[fi].cur_pos
-    c.fns[fi].first_at = match c.node(s) {
-        .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } => c.here(),
-        _ => NONE,
-    }
+    c.fns[fi].first_at = NONE
     if c.debug { c.stop_at_stmt(s) }
+    if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(c.fns[fi].cur_pos) }
     match c.node(s) {
         .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
@@ -1873,10 +1870,25 @@ pub fn Compiler.compile_expr(mut c: Compiler, e: u32) needs { Stack } fails { Sy
     c.fns[c.fns.len() - 1].cur_pos = saved
 }
 
+/// What comes next begins a statement, or an expression that counts as one, which is reported at `pos`.
+pub fn Compiler.begins_statement(mut c: Compiler, pos: u32) {
+    let fi = c.fns.len() - 1
+    c.fns[fi].first_pos = pos
+    c.fns[fi].first_at = c.here()
+}
+
+/// What we have done so far for an expression V8 does later: `was_first` tells whether that began a statement, as what comes next then does.
+priv fn Compiler.still_first(mut c: Compiler, was_first: bool) {
+    if was_first { let h = c.here(); c.fns[c.fns.len() - 1].first_at = h }
+}
+
+/// Does the next instruction begin a statement?
+priv fn Compiler.is_first(c: Compiler) -> bool { let fi = c.fns.len() - 1; c.fns[fi].first_at.to_u64() == c.fns[fi].code.len() }
+
 /// A name that a statement begins with is reported at the statement, as V8 does.
 pub fn Compiler.at_statement(mut c: Compiler) {
     let fi = c.fns.len() - 1
-    if c.fns[fi].first_at.to_u64() == c.fns[fi].code.len() { c.fns[fi].cur_pos = c.fns[fi].first_pos }
+    if c.is_first() { c.fns[fi].cur_pos = c.fns[fi].first_pos }
 }
 
 priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
@@ -1900,7 +1912,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             let exprs = between(quasis, exprs)
             let q0 = c.item(quasis, 0)
             let N.TemplateElem { cooked, .. } = c.node(q0) else { return }
+            let first = c.is_first() && c.atom(cooked) == A_EMPTY
             let _ = c.emit(Op.Str(c.atom(cooked)))
+            c.still_first(first)
             for i in 0..exprs.len {
                 c.compile_expr(c.item(exprs, i))?
                 c.set_pos(c.item(exprs, i))
@@ -1919,7 +1933,9 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
             }
         },
         .Array(l) => {
+            let first = c.is_first() && l.len > 0 && c.item(l, 0) != NONE && c.node(c.item(l, 0)) is .Spread(_)
             let _ = c.emit(Op.NewArray(l.len))
+            c.still_first(first)
             for i in 0..l.len {
                 let el = c.item(l, i)
                 if el == NONE { let _ = c.emit(Op.ArrayHole); continue }
@@ -2016,13 +2032,14 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .TaggedTemplate { tag, quasi } => c.compile_tagged_template(tag, quasi)?,
         .NewTarget => {
-            if c.at_script_top() { fail c.err(e, "new.target expression is not allowed here") }
+            if c.at_script_top() { fail SyntaxError { pos: c.ast.nodes[e.to_u64()].end - 6, msg: "new.target expression is not allowed here" } }
             let _ = c.emit(Op.LoadNewTarget) },
         .Spread(_) => fail c.err(e, "unexpected spread"),
         .Yield { arg, delegate } => { c.compile_yield(arg, delegate)?; c.count_resumed(e) },
         .Await(arg) => { c.compile_expr(arg)?; c.emit_await(); c.count_resumed(e) },
         .ImportMeta => { let _ = c.emit(Op.ImportMeta) },
         .ImportCall { spec, options, phase } => {
+            c.fns[c.fns.len() - 1].first_at = NONE
             c.compile_expr(spec)?
             if options == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(options)? }
             let _ = c.emit(Op.ImportCall(phase))
@@ -2655,7 +2672,10 @@ priv fn Compiler.compile_chain_callee(mut c: Compiler, callee: u32, mut exits: V
 }
 
 priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails { SyntaxError } {
+    let first = false
+    if l.len > 0 && c.is_first() { if c.node(c.item(l, 0)) is .Prop { kind, .. } { first = kind == PROP_SPREAD } }
     let _ = c.emit(Op.NewObject)
+    c.still_first(first)
     let has_proto = false
     for i in 0..l.len {
         let p = c.item(l, i)
@@ -2667,7 +2687,7 @@ priv fn Compiler.compile_object(mut c: Compiler, l: List) needs { Stack } fails 
             continue
         }
         if kind == PROP_SHORTHAND {
-            if c.node(value) is .Assign { .. } { fail c.err(p, "Invalid shorthand property initializer") }
+            if c.node(value) is .Assign { .. } { fail SyntaxError { pos: c.ast.nodes[p.to_u64()].pos, msg: "Invalid shorthand property initializer", end: c.ast.nodes[p.to_u64()].end } }
             c.compile_expr(value)?
             let _ = c.emit(Op.DefineProp(c.static_key_atom(key)?))
             continue

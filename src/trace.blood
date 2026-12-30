@@ -161,7 +161,7 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
         if k > 0 && vm.natives[k - 1].at.to_u64() >= i {
             k -= 1
             let c = vm.natives[k]
-            if skipping || !native_shown(c.id, c.construct) { continue }
+            if skipping || !native_shown(c.id, c.construct) || i > 0 && vm.veil(vm.frames[i - 1].proto) != VEIL_NONE { continue }
             // the RegExp half of a String method
             if c.id >= N_REGEXP && c.id < N_DATE && k > 0 && vm.natives[k - 1].at == c.at { continue }
             n += 1
@@ -204,7 +204,14 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
         if vm.is_floor(f.func) { break }
         // library code standing in for native functions
         if vm.protos[f.proto.to_u64()].hidden || vm.scripts[vm.protos[f.proto.to_u64()].script.to_u64()].hidden { continue }
-        let native = if vm.stands_in(f.proto) { vm.stood_for(f.proto) } else { Value.Empty }
+        let veil = vm.veil(f.proto)
+        // (functions without a name are those that `format` gives, which V8 leaves out)
+        if veil == VEIL_ALL || veil == VEIL_BUILTIN && (vm.protos[f.proto.to_u64()].name == A_EMPTY || i > 0 && vm.veil(vm.frames[i - 1].proto) == VEIL_BUILTIN) {
+            steps = 0
+            continue
+        }
+        if vm.protos[f.proto.to_u64()].kind == FK_ARROW && vm.scripts[vm.protos[f.proto.to_u64()].script.to_u64()].builtin { continue }
+        let native = if veil == VEIL_BUILTIN { f.func } else if vm.stands_in(f.proto) { vm.stood_for(f.proto) } else { Value.Empty }
         // a part of the one that called it
         if native is .Undef { continue }
         n += 1
@@ -213,7 +220,7 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
             out.push(f.this_val)
             out.push(.Num(0.0))
             out.push(.Num(0.0))
-            out.push(.Num((RF_NATIVE | (if native.obj_id() == vm.intr[I_PROMISE] { RF_CONSTRUCT } else { 0 })).to_f64()))
+            out.push(.Num((RF_NATIVE | (if f.construct && veil != VEIL_NONE || native.obj_id() == vm.intr[I_PROMISE] { RF_CONSTRUCT } else { 0 })).to_f64()))
             continue
         }
         out.push(f.func)
@@ -226,6 +233,9 @@ pub fn Vm.raw_sites(mut vm: Vm, limit: u64, until: Value, mut out: Vec<Value>) n
     }
     if (vm.node.reacting is .Obj(_) || vm.node.settling is .Obj(_)) && n < limit { vm.async_sites(limit - n, mut out) }
 }
+
+/// How traces show the functions of the script that `proto` belongs to.
+priv fn Vm.veil(vm: Vm, proto: u32) -> u8 { vm.scripts[vm.protos[proto.to_u64()].script.to_u64()].veil }
 
 priv fn Vm.is_floor(vm: Vm, f: Value) -> bool needs { Units } {
     for x in vm.node.floor { if vm.same_value(x, f) { return true } }
@@ -251,13 +261,15 @@ priv fn Vm.async_sites(vm: Vm, limit: u64, mut out: Vec<Value>) {
             let Kind.Generator { slot, .. } = vm.objs[g.to_u64()].kind else { return }
             let frame = vm.gens.data[slot.to_u64()].frame
             let stack = vm.gens.data[slot.to_u64()].stack.view_of()
-            out.push(frame.func)
-            let b = frame.base.to_u64()
-            out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
-            out.push(.Num(frame.proto.to_f64()))
-            out.push(.Num((if frame.pc > 0 { frame.pc - 1 } else { 0 }).to_f64()))
-            out.push(.Num(RF_ASYNC.to_f64()))
-            n += 1
+            if vm.veil(frame.proto) == VEIL_NONE {
+                out.push(frame.func)
+                let b = frame.base.to_u64()
+                out.push(if b > 0 && b <= stack.len() && vm.protos[frame.proto.to_u64()].kind == FK_ARROW { stack[b - 1] } else { frame.this_val })
+                out.push(.Num(frame.proto.to_f64()))
+                out.push(.Num((if frame.pc > 0 { frame.pc - 1 } else { 0 }).to_f64()))
+                out.push(.Num(RF_ASYNC.to_f64()))
+                n += 1
+            }
         } else if vm.waiting_record(h) is .Some(r) {
             if vm.native_id(vm.rec_get(r, 3)) != N_PROMISE + 6 {
                 out.push(vm.rec_get(r, 3))
@@ -365,7 +377,7 @@ priv fn Vm.resolve_sites(mut vm: Vm, raw: Vec<Value>, from: u64) -> Vec<CallSite
             file: if origin == "" { vm.scripts[script.to_u64()].name.clone() } else { "" }, url: move url, line, col, construct,
             top_level: vm.scripts[script.to_u64()].wrapper == proto,
             arrow: vm.protos[pi].kind == FK_ARROW, strict: vm.protos[pi].strict, is_async: fl & RF_ASYNC != 0,
-            origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated,
+            origin: origin.clone(), evaluated: vm.scripts[script.to_u64()].evaluated, native: vm.scripts[script.to_u64()].builtin,
         })
         i += RAW
     }
@@ -455,10 +467,17 @@ pub fn Vm.throw_sites(mut vm: Vm, v: Value) -> Vec<CallSite> needs { Units } {
     vm.resolve_sites(raw, 1)
 }
 
-/// [file, line, text of the line, column] of the `throw` of `v`, if it was the last value noted.
-/// The file is undefined for code of eval and Function.
+/// [file, line, text of the line, column] of the `throw` of `v`, if it was the last value noted, else where that was made, as long
+/// as nobody asked for its stack. The file is undefined for code of eval and Function.
 pub fn Vm.throw_line(mut vm: Vm, v: Value) -> Value needs { Units } {
-    if vm.node.thrown.len() < 1 + RAW || !vm.same_value(vm.node.thrown[0], v) { return vm.syntax_line(v) }
+    if vm.node.thrown.len() < 1 + RAW || !vm.same_value(vm.node.thrown[0], v) {
+        let l = vm.syntax_line(v)
+        if !(l is .Undef) { return l }
+        let holder = vm.stack_holder(v)
+        if holder == NONE { return .Undef }
+        let (script, pos) = vm.made_place(holder)
+        return if script == NONE { .Undef } else { vm.line_at(script, pos) }
+    }
     vm.raw_line(vm.node.thrown[1], vm.node.thrown[5], vm.node.thrown[3], vm.node.thrown[4])
 }
 
@@ -503,6 +522,19 @@ pub fn Vm.thrown_place(mut vm: Vm, v: Value) -> (u32, u32) needs { Units } {
     let i: u64 = 1
     while i + RAW <= raw.len() {
         let (script, pos) = vm.raw_place(raw[i + 4], raw[i + 2], raw[i + 3])
+        if script != NONE { return (script, pos) }
+        i += RAW
+    }
+    (NONE, 0)
+}
+
+/// Where the error `o` was made, from the frames that it still has.
+priv fn Vm.made_place(vm: Vm, o: u32) -> (u32, u32) {
+    let .Obj(t) = vm.peek_data(o, .Sym(vm.node.stack_slot)) else { return (NONE, 0) }
+    if !vm.is_trace(t) { return (NONE, 0) }
+    let i: u64 = 1
+    while i + RAW <= vm.array_len(t).to_u64() {
+        let (script, pos) = vm.raw_place(vm.dense_get(t, i + 4), vm.dense_get(t, i + 2), vm.dense_get(t, i + 3))
         if script != NONE { return (script, pos) }
         i += RAW
     }
