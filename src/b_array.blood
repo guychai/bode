@@ -191,6 +191,7 @@ pub fn Vm.get_index(mut vm: Vm, o: u32, i: u64) -> Value needs { Io } fails { Th
     if vm.objs[o.to_u64()].kind is .Array { .. } {
         let v = vm.dense_get(o, i)
         if !(v is .Empty) { return v }
+        if vm.is_hole(o, i) { return .Undef }
     }
     let k = vm.index_key(i)
     vm.get_with(o, k, .Obj(o))?
@@ -199,9 +200,49 @@ pub fn Vm.get_index(mut vm: Vm, o: u32, i: u64) -> Value needs { Io } fails { Th
 pub fn Vm.has_index(mut vm: Vm, o: u32, i: u64) -> bool needs { Io } fails { Throw } {
     if vm.objs[o.to_u64()].kind is .Array { .. } {
         if !(vm.dense_get(o, i) is .Empty) { return true }
+        if vm.is_hole(o, i) { return false }
     }
     let k = vm.index_key(i)
     vm.has_property(o, k)?
+}
+
+/// Whether array `o`, which has nothing at `i` in its dense storage, has nothing there at all, and its prototypes have no elements either.
+priv fn Vm.is_hole(mut vm: Vm, o: u32, i: u64) -> bool { i < 4294967295 && vm.protos_index_free(o) && vm.find_prop(o, .Idx(i.to_u32())) == NONE }
+
+/// `o` was found to have nothing at `at`: how many positions from there on, or down from there with `back`, at most `left`, have nothing for sure, so that a loop may
+/// go past them. At least 1, also if nobody knows. An array that is long and almost empty is gone through by what it has this way. That takes a look at all its
+/// properties, and so happens only after as many steps (`met` counts them): one with many of them loses nothing.
+pub fn Vm.holes(mut vm: Vm, o: u32, at: u64, back: bool, left: u64, mut met: u64) -> u64 { vm.holes_of_two(o, at, back, at, back, left, mut met) }
+
+/// The same for a loop that goes along two places at once.
+pub fn Vm.holes_of_two(mut vm: Vm, o: u32, a: u64, a_back: bool, b: u64, b_back: bool, left: u64, mut met: u64) -> u64 {
+    if left < 2 || !vm.is_array(o) { return 1 }
+    met += 1
+    if met <= vm.prop_count(o.to_u64()) || !vm.protos_index_free(o) { return 1 }
+    met = 0
+    let n = vm.holes_from(o, a, a_back, left)
+    if b != a || b_back != a_back { n = std.num.min(n, vm.holes_from(o, b, b_back, left)) }
+    std.num.max(n, 1)
+}
+
+priv fn Vm.holes_from(vm: Vm, o: u32, at: u64, back: bool, left: u64) -> u64 {
+    let oi = o.to_u64()
+    // (from there on they are names like any other)
+    if at >= 4294967295 { return 0 }
+    let far = if back { std.num.min(left, at + 1) } else { std.num.min(left, 4294967295 - at) }
+    for i in 0..vm.prop_count(oi) {
+        if vm.prop_key(oi, i) is .Idx(k) {
+            let k = k.to_u64()
+            if back { if k <= at && at - k < far { far = at - k } } else if k >= at && k - at < far { far = k - at }
+        }
+    }
+    let n = vm.dense_len(o)
+    if back {
+        for d in (if at >= n { at + 1 - n } else { 0 })..far { if !(vm.objs[oi].elems[at - d].get() is .Empty) { return d } }
+    } else if at < n {
+        for d in 0..std.num.min(far, n - at) { if !(vm.objs[oi].elems[at + d].get() is .Empty) { return d } }
+    }
+    far
 }
 
 pub fn Vm.set_index(mut vm: Vm, o: u32, i: u64, v: Value) needs { Io } fails { Throw } {
@@ -261,6 +302,15 @@ priv fn Vm.has_plain_species(mut vm: Vm, o: u32) -> bool needs { Units } {
     p == vm.intr[I_ARRAY_PROTO] && (vm.raw_kinds().kinds & RAW_SPECIES != 0 || vm.in_library())
 }
 
+/// Whether a hole in the list of `o` is one in a copy too: nothing else has that element.
+priv fn Vm.holes_stay(mut vm: Vm, o: u32) -> bool { vm.is_array(o) && vm.prop_count(o.to_u64()) == 0 && vm.protos_index_free(o) }
+
+/// `part_of_list` with holes, if they stay such.
+priv fn Vm.part_with_holes(mut vm: Vm, o: u32, from: u64, to: u64) -> u32 needs { Units } {
+    let a = vm.array_of(to - from)
+    if vm.copy_elems(a.to_u64(), 0, o.to_u64(), from, to - from) || vm.holes_stay(o) { a } else { NONE }
+}
+
 /// Whether array `o` is one of `n` elements that are all in its list, and holes among them would not show anything of its prototypes.
 priv fn Vm.has_all(vm: Vm, o: u32, n: u64) -> bool { vm.dense_len(o) == n && vm.array_len(o).to_u64() == n }
 
@@ -283,7 +333,7 @@ priv fn Vm.concat_plain(mut vm: Vm, o: u32, base: u64, argc: u64) -> u32 needs {
         let e = if j == 0 { Value.Obj(o) } else { vm.arg(base, argc, j - 1) }
         let .Obj(p) = e else { vm.fill(a.to_u64(), at, e); at += 1; continue }
         let n = vm.objs[p.to_u64()].elems.len()
-        if !vm.copy_elems(a.to_u64(), at, p.to_u64(), 0, n) { vm.set_array_len_raw(a, 0); return NONE }
+        if !vm.copy_elems(a.to_u64(), at, p.to_u64(), 0, n) && !vm.holes_stay(p) { vm.set_array_len_raw(a, 0); return NONE }
         at += n
     }
     a
@@ -396,6 +446,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
     let a0 = vm.arg(base, argc, 0)
     let a1 = vm.arg(base, argc, 1)
     let k = id - N_ARRAY
+    let met: u64 = 0
     match k {
         0 => {
             // Array(...)
@@ -485,7 +536,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 let n = vm.objs[o.to_u64()].elems.len()
                 let from = vm.relative_index(a0, n, 0)?
                 let to = std.num.max(vm.relative_index(a1, n, n)?, from)
-                let part = vm.part_of_list(o, from, to)
+                let part = vm.part_with_holes(o, from, to)
                 if part != NONE { return .Obj(part) }
             }
             let len = vm.length_of(o)?
@@ -496,19 +547,19 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             vm.handles.push(.Obj(a))
             if vm.is_array(o) && end <= vm.dense_len(o) && vm.is_simple_array_of(a, count) {
                 vm.lengthen(a, count)
-                if vm.copy_elems(a.to_u64(), 0, o.to_u64(), start, count) { return .Obj(a) }
+                if vm.copy_elems(a.to_u64(), 0, o.to_u64(), start, count) || vm.holes_stay(o) { return .Obj(a) }
                 vm.set_array_len_raw(a, 0)
                 vm.set_array_len_raw(a, count.to_u32())
             }
-            let n: u64 = 0
-            for i in start..end {
+            let i = start
+            while i < end {
                 if vm.has_index(o, i)? {
                     let v = vm.get_index(o, i)?
-                    vm.create_data_prop_or_throw(a, vm.index_key(n), v)?
-                }
-                n += 1
+                    vm.create_data_prop_or_throw(a, vm.index_key(i - start), v)?
+                    i += 1
+                } else { i += vm.holes(o, i, false, end - i, mut met) }
             }
-            vm.set_length(a, n)?
+            vm.set_length(a, count)?
             .Obj(a)
         },
         15 => {
@@ -517,11 +568,13 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let start = vm.relative_index(a1, len, 0)?
             let (at, found) = vm.dense_find(o, start, a0, false)
             if found { return if at < len { .Num(at.to_f64()) } else { .Num(-1.0) } }
-            for i in at..len {
+            let i = at
+            while i < len {
                 if vm.has_index(o, i)? {
                     let v = vm.get_index(o, i)?
                     if vm.strict_equals(v, a0) { return .Num(i.to_f64()) }
-                }
+                    i += 1
+                } else { i += vm.holes(o, i, false, len - i, mut met) }
             }
             .Num(-1.0)
         },
@@ -540,8 +593,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 if vm.has_index(o, iu)? {
                     let v = vm.get_index(o, iu)?
                     if vm.strict_equals(v, a0) { return .Num(iu.to_f64()) }
-                }
-                i -= 1
+                    i -= 1
+                } else { i -= vm.holes(o, iu, true, iu + 1, mut met).to_i64() }
             }
             .Num(-1.0)
         },
@@ -551,9 +604,11 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let start = vm.relative_index(a1, len, 0)?
             let (at, found) = vm.dense_find(o, start, a0, true)
             if found { return .Bool(at < len) }
-            for i in at..len {
+            let i = at
+            while i < len {
                 let v = vm.get_index(o, i)?
                 if vm.same_value_zero(v, a0) { return .Bool(true) }
+                i += if v is .Undef { vm.holes(o, i, false, len - i, mut met) } else { 1 }
             }
             .Bool(false)
         },
@@ -564,8 +619,11 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             if k == 19 { out = vm.array_species_create(o, len)?; vm.handles.push(.Obj(out)) }
             if k == 20 { out = vm.array_species_create(o, 0)?; vm.handles.push(.Obj(out)) }
             let n: u64 = 0
-            for i in 0..len {
-                if !vm.has_index(o, i)? { continue }
+            let next: u64 = 0
+            while next < len {
+                let i = next
+                if !vm.has_index(o, i)? { next += vm.holes(o, i, false, len - i, mut met); continue }
+                next += 1
                 let v = vm.get_index(o, i)?
                 let r = vm.cb3(a0, a1, v, i, o)?
                 match k {
@@ -596,8 +654,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 loop {
                     if idx < 0 || idx >= len.to_i64() { fail vm.throw_type("Reduce of empty array with no initial value") }
                     let iu = idx.to_u64()
-                    idx += step
-                    if vm.has_index(o, iu)? { acc = vm.get_index(o, iu)?; break }
+                    if vm.has_index(o, iu)? { acc = vm.get_index(o, iu)?; idx += step; break }
+                    idx += step * vm.holes(o, iu, right, if right { iu + 1 } else { len - iu }, mut met).to_i64()
                 }
             }
             while idx >= 0 && idx < len.to_i64() {
@@ -606,8 +664,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     let v = vm.get_index(o, iu)?
                     vm.handles.push(acc)
                     acc = vm.call(a0, .Undef, [acc, v, .Num(iu.to_f64()), .Obj(o)])?
-                }
-                idx += step
+                    idx += step
+                } else { idx += step * vm.holes(o, iu, right, if right { iu + 1 } else { len - iu }, mut met).to_i64() }
             }
             acc
         },
@@ -644,16 +702,18 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     if n + len > 9007199254740991 { fail vm.throw_type("array too long") }
                     if len == vm.dense_len(eo) && n == vm.dense_len(a) && n + len < 4000000000 && vm.is_simple_array(a) && vm.adds_elems(a) {
                         vm.lengthen(a, len)
-                        if vm.copy_elems(a.to_u64(), n, eo.to_u64(), 0, len) { n += len; continue }
+                        if vm.copy_elems(a.to_u64(), n, eo.to_u64(), 0, len) || vm.holes_stay(eo) { n += len; continue }
                         vm.set_array_len_raw(a, n.to_u32())
                     }
-                    for i in 0..len {
+                    let i: u64 = 0
+                    while i < len {
                         if vm.has_index(eo, i)? {
                             let v = vm.get_index(eo, i)?
-                            vm.create_data_prop_or_throw(a, vm.index_key(n), v)?
-                        }
-                        n += 1
+                            vm.create_data_prop_or_throw(a, vm.index_key(n + i), v)?
+                            i += 1
+                        } else { i += vm.holes(eo, i, false, len - i, mut met) }
                     }
+                    n += len
                 } else {
                     if n >= 9007199254740991 { fail vm.throw_type("array too long") }
                     vm.create_data_prop_or_throw(a, vm.index_key(n), e)?
@@ -680,6 +740,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 if le && ue { vm.set_index(o, lower, uv)?; vm.set_index(o, upper, lv)? }
                 else if ue { vm.set_index(o, lower, uv)?; vm.delete_index(o, upper)? }
                 else if le { vm.delete_index(o, lower)?; vm.set_index(o, upper, lv)? }
+                else { lower += vm.holes_of_two(o, lower, false, upper, true, len / 2 - lower, mut met); continue }
                 lower += 1
             }
             .Obj(o)
@@ -690,10 +751,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let first = vm.get_index(o, 0)?
             vm.handles.push(first)
             if vm.shift_elems(o, len, 0, 1, 0) { return first }
-            for i in 1..len {
-                if vm.has_index(o, i)? { let v = vm.get_index(o, i)?; vm.set_index(o, i - 1, v)? }
-                else { vm.delete_index(o, i - 1)? }
-            }
+            let i: u64 = 1
+            while i < len { i += vm.move_index(o, i, i - 1, false, len - i, mut met)? }
             vm.delete_index(o, len - 1)?
             vm.set_length(o, len - 1)?
             first
@@ -707,13 +766,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                     return .Num((len + argc).to_f64())
                 }
                 let i = len
-                while i > 0 {
-                    let from = i - 1
-                    let to = i + argc - 1
-                    if vm.has_index(o, from)? { let v = vm.get_index(o, from)?; vm.set_index(o, to, v)? }
-                    else { vm.delete_index(o, to)? }
-                    i -= 1
-                }
+                while i > 0 { i -= vm.move_index(o, i - 1, i + argc - 1, true, i, mut met)? }
                 for j in 0..argc { vm.set_index(o, j, vm.arg(base, argc, j))? }
             }
             vm.set_length(o, len + argc)?
@@ -731,7 +784,7 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let items = if argc > 2 { argc - 2 } else { 0 }
             if len + items - del > 9007199254740991 { fail vm.throw_type("array too long") }
             if vm.has_all(o, len) && vm.has_plain_species(o) {
-                let part = vm.part_of_list(o, start, start + del)
+                let part = vm.part_with_holes(o, start, start + del)
                 if part != NONE && vm.shift_elems(o, len, start, del, items) {
                     for j in 0..items { vm.fill(o.to_u64(), start + j, vm.arg(base, argc, j + 2)) }
                     return .Obj(part)
@@ -739,33 +792,26 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             }
             let a = vm.array_species_create(o, del)?
             vm.handles.push(.Obj(a))
-            for j in 0..del {
+            let j: u64 = 0
+            while j < del {
                 if vm.has_index(o, start + j)? {
                     let v = vm.get_index(o, start + j)?
                     vm.create_data_prop_or_throw(a, vm.index_key(j), v)?
-                }
+                    j += 1
+                } else { j += vm.holes(o, start + j, false, del - j, mut met) }
             }
             vm.set_length(a, del)?
             if vm.shift_elems(o, len, start, del, items) {
                 // the rest of the elements has moved
             } else if items < del {
-                for j in start..(len - del) {
-                    let from = j + del
-                    let to = j + items
-                    if vm.has_index(o, from)? { let v = vm.get_index(o, from)?; vm.set_index(o, to, v)? }
-                    else { vm.delete_index(o, to)? }
-                }
-                let j = len
-                while j > len - del + items { vm.delete_index(o, j - 1)?; j -= 1 }
+                let i = start
+                while i < len - del { i += vm.move_index(o, i + del, i + items, false, len - del - i, mut met)? }
+                let end = len - del + items
+                i = len
+                while i > end { vm.delete_index(o, i - 1)?; i -= vm.holes(o, i - 1, true, i - end, mut met) }
             } else if items > del {
                 let j = len - del
-                while j > start {
-                    let from = j + del - 1
-                    let to = j + items - 1
-                    if vm.has_index(o, from)? { let v = vm.get_index(o, from)?; vm.set_index(o, to, v)? }
-                    else { vm.delete_index(o, to)? }
-                    j -= 1
-                }
+                while j > start { j -= vm.move_index(o, j + del - 1, j + items - 1, true, j - start, mut met)? }
             }
             for j in 0..items { vm.set_index(o, start + j, vm.arg(base, argc, j + 2))? }
             vm.set_length(o, len - del + items)?
@@ -786,13 +832,17 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             if vm.is_simple_array(o) && no_holes(vm.objs[o.to_u64()].elems) {
                 items = vm.elems_copy(o.to_u64())
                 for v in items { vm.handles.push(v) }
-            } else { for i in 0..len {
-                if vm.has_index(o, i)? {
-                    let v = vm.get_index(o, i)?
-                    vm.handles.push(v)
-                    items.push(v)
+            } else {
+                let i: u64 = 0
+                while i < len {
+                    if vm.has_index(o, i)? {
+                        let v = vm.get_index(o, i)?
+                        vm.handles.push(v)
+                        items.push(v)
+                        i += 1
+                    } else { i += vm.holes(o, i, false, len - i, mut met) }
                 }
-            } }
+            }
             let sorted = vm.sort_values(move items, a0, SORT_SHORT)?
             let n = sorted.len()
             // (comparing may have changed it)
@@ -801,7 +851,8 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
                 return .Obj(o)
             }
             for i in 0..n { vm.set_index(o, i, sorted[i])? }
-            for i in n..len { vm.delete_index(o, i)? }
+            let i = n
+            while i < len { vm.delete_index(o, i)?; i += vm.holes(o, i, false, len - i, mut met) }
             .Obj(o)
         },
         36 => {
@@ -842,16 +893,10 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
             let count = std.num.min(if fin > from { fin - from } else { 0 }, len - to)
             if from < to && to < from + count {
                 let i = count
-                while i > 0 {
-                    i -= 1
-                    if vm.has_index(o, from + i)? { let v = vm.get_index(o, from + i)?; vm.set_index(o, to + i, v)? }
-                    else { vm.delete_index(o, to + i)? }
-                }
+                while i > 0 { i -= vm.move_index(o, from + i - 1, to + i - 1, true, i, mut met)? }
             } else {
-                for i in 0..count {
-                    if vm.has_index(o, from + i)? { let v = vm.get_index(o, from + i)?; vm.set_index(o, to + i, v)? }
-                    else { vm.delete_index(o, to + i)? }
-                }
+                let i: u64 = 0
+                while i < count { i += vm.move_index(o, from + i, to + i, false, count - i, mut met)? }
             }
             .Obj(o)
         },
@@ -928,6 +973,14 @@ pub fn Vm.native_array(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc
     }
 }
 
+/// Moves what is at `from` to `to`, or takes away what is there if nothing is at `from`. How many steps of such a loop, which goes on in this direction for `left`
+/// steps, are done with that (see `holes`).
+priv fn Vm.move_index(mut vm: Vm, o: u32, from: u64, to: u64, back: bool, left: u64, mut met: u64) -> u64 needs { Io } fails { Throw } {
+    if vm.has_index(o, from)? { let v = vm.get_index(o, from)?; vm.set_index(o, to, v)?; return 1 }
+    vm.delete_index(o, to)?
+    vm.holes_of_two(o, from, back, to, back, left, mut met)
+}
+
 /// FlattenIntoArray; returns the next target index.
 priv fn Vm.flatten_into(mut vm: Vm, target: u32, own: bool, src: u32, len: u64, start: u64, depth: f64, mapper: Value, this_arg: Value) -> u64 needs { Io } fails { Throw } {
     vm.stack_check()?
@@ -937,8 +990,12 @@ priv fn Vm.flatten_into(mut vm: Vm, target: u32, own: bool, src: u32, len: u64, 
         if vm.copy_elems(target.to_u64(), start, src.to_u64(), 0, len) { return start + len }
         vm.set_array_len_raw(target, start.to_u32())
     }
-    for i in 0..len {
-        if !vm.has_index(src, i)? { continue }
+    let met: u64 = 0
+    let next: u64 = 0
+    while next < len {
+        let i = next
+        if !vm.has_index(src, i)? { next += vm.holes(src, i, false, len - i, mut met); continue }
+        next += 1
         let e = vm.get_index(src, i)?
         if !(mapper is .Undef) { e = vm.call(mapper, this_arg, [e, .Num(i.to_f64()), .Obj(src)])? }
         if depth > 0.0 && vm.is_array_value(e)? {
@@ -1020,7 +1077,7 @@ pub fn Vm.array_from(mut vm: Vm, c: Value, items: Value, mapfn: Value, this_arg:
             return .Obj(a)
         }
         let it = vm.call(using, items, [])?
-        if !(it is .Obj(_)) { fail vm.throw_type("iterator is not an object") }
+        if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.iterator method is not an object") }
         vm.handles.push(it)
         let next = vm.get_here(it, .Atom(A_NEXT))?
         let k: u64 = 0
@@ -1093,14 +1150,24 @@ priv fn Vm.join_elements(mut vm: Vm, o: u32, len: u64, sep: Vec<u16>, local: Opt
     let at = vm.handles.len()
     vm.handles.push(.Undef)
     let out: Vec<u16> = Vec.with_capacity(std.num.min(len, 1000) * (sep.len() + 2))
-    for i in 0..len {
+    let met: u64 = 0
+    let next: u64 = 0
+    while next < len {
+        let i = next
+        next += 1
         if vm.str_len(head) + out.len() + sep.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
         if i > 0 { if sep.len() == 1 { out.push(sep[0]) } else { out.append_copy(sep) } }
         let s = if dense && i < vm.objs[o.to_u64()].elems.len() && vm.objs[o.to_u64()].elems[i].get() is .Str(s) { s } else {
             // (what the elements before it left may be a lot by now)
             vm.maybe_gc()
             let e = vm.get_index(o, i)?
-            if e.is_nullish() { continue }
+            if e.is_nullish() {
+                let more = if e is .Undef { vm.holes(o, i, false, len - i, mut met) - 1 } else { 0 }
+                if vm.str_len(head) + out.len() + more * sep.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
+                if sep.len() > 0 { for _ in 0..more { out.append_copy(sep) } }
+                next += more
+                continue
+            }
             if e is .Num(x) && len > 1 && local is .None { push_decimal(mut out, x); continue }
             if local is .Some((x, y)) {
                 let f = vm.get_v(e, .Atom(vm.intern_str("toLocaleString")))?

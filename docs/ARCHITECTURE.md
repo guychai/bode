@@ -379,6 +379,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
+- **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
+  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`).
+- **One thread marks.** Helpers were counted before they were built: on GitHub's machines (two cores with two threads each) three processes that mark at once get through 2.3 times as much as one, four
+  through 2.4 times. Marking is 5 % of the time of a large program of tsc and 7 % of prettier's, so that less than 3 % of tsc's was to be had, without what sharing the work costs.
 
 ### The limit of the heap
 
@@ -402,6 +406,7 @@ A program with a large heap spends much of its time on pages: the system makes e
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+A thread that has the next pages of the tables and the heap ready (`MADV_POPULATE_WRITE`) was tried: with large pages it saved nothing (-0.1 % of the time) and took 6 % more memory.
 The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
 everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
 
@@ -409,7 +414,9 @@ everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which 
 
 Most collections free objects and strings only. When much has been compiled (8 MB, or half of what there is) or many names and symbols are new (20,000,
 or half), the next one is *tidy* (`tidy.blood`): it also frees compiled code with all that belongs to it (functions, inline caches, side tables,
-positions, source), atoms, symbols, programs of RegExps and records of modules.
+positions, source), atoms, symbols, programs of RegExps and records of modules. Which code the living objects are of is found in a pass over
+the marked ones (`tidy_look_at_marked`), so that machine code marks as always; looking through all code for names still makes such a collection longer than others. A program that loads much has all in use
+that is new, so after one that freed less than an eighth twice as much has to be new, and twice as much again, until one was worth it (`tidy.patience`).
 
 - Code goes by whole scripts. A script lives while there is a closure, frame, suspended generator, unread stack trace, `vm.Script` or module of it, or a
   living script that it compiled. While a debugger, profile or coverage is on, code stays, because they know it by number.
@@ -1627,6 +1634,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
 | `jit_bytes` | Typed arrays and Buffers made anew, with bytes of their own or over a part of others; short ASCII texts from bytes and to bytes |
 | `jit_big` | BigInts of less than 64 bits: operators, comparisons, `asIntN`, `asUintN`, literals |
+| `jit_unmade` | Objects that are taken apart where they are made, and so never are |
 | `jit_dataview` | The methods of DataView that read and write a number, and its length, offset and buffer |
 | `jit_check` | `BODE_JIT=check`: whether all is so that machine code believes; the exact meaning of each kind of fact |
 | `jit_run` | When to compile, the code all functions share, memory, going in and out |
@@ -1923,12 +1931,25 @@ machine code knows stay in use while there is such code (`vm.jit.brands`), or a 
 are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
-turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
+symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there. For
+another shape or key the code goes on in a piece that knows all that was known before (`jit_look_again`), a few times: after an ordinary exit nobody would know any more that the object to be filled is new.
+
+**Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
+the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
 A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
 length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
+
+**Objects that are never made** (jit_unmade.blood). A function that returns two numbers in an object, for a caller that takes it apart at once, is how libraries for hashes write their rounds. Where the function is
+a part of its caller the values stay on the stack, above a slot that stands for the object (`Level.un`). An exit goes back to where the literal begins, since nothing that anybody could see has happened up to the end of the literal:
+only instructions of `seen_by_none` are let through. After that nothing may leave until the object is gone. Whatever else wants the object makes the piece start over, with one there (`JitState.makes`). `BODE_JIT=makes` turns it off.
+
+**Words without a sign.** What is read from a `Uint32Array` stays an integer of 32 bits without a sign (`Slot.under` = `WIDE_BITS`) in variables that a loop assigns from such an array only (`JitLoop.read`). As a number with a sign it would not fit half of
+the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). `x / 2 ** n` is a shift where the next instruction
+takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_half_quotient`), and otherwise a multiplication.
 
 **Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
 - *Objects that are never made*, as nothing outside the function sees them: at most 2 % of the objects made in babel and eslint, 6 % in tsc and webpack, 17 % in prettier; at 11 ns each that is 0.3 % of the
@@ -1987,7 +2008,7 @@ Iterators that a program writes itself are not stepped, but their methods are ca
 that walk through something (`GetIter`, `IterStep`, `IterClose`, `IterRegsNext`, `IterRegsClose`, `SpreadSteps`, `StarOwn`) name a place `own`. When the method they need is a closure they put it and
 its receiver on the stack and go there, where an ordinary `Call` follows, then `IterResult` (throws unless that is an object) and the reads of `done` and, if there is more, `value`. So
 machine code can make `next` a part of the loop, and the result object needs no memory then. `next` is read once, at the start; `return` when the loop is left, and not after an error in `next`,
-`done` or `value`. When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
+`done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
 
@@ -2069,6 +2090,8 @@ Rules for changes elsewhere:
 - Whoever changes what machine code relies on advances `vm.epoch` (prototypes: see shape.blood) or calls `vm.jit_outdate`. Values of properties may change freely, so
   code checks those it was compiled for.
 - `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
+- Array methods in `b_array.blood` go by indexes, as the standard says, and at a hole ask `Vm.holes` how far they may go on at once. That looks at all
+  properties the array has, so it does so only after as many holes as there are properties; nothing is kept that a callback could make wrong.
 - A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
   before it uses rax, rcx, rdx or the flags.
 

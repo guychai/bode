@@ -41,7 +41,7 @@ pub fn Jc.guess(c: Jc, i: u64) -> u8 {
 }
 
 /// Before slot `i`, read from memory just now, goes to a local: its type is looked at once here, instead of copying it and looking at each use.
-priv fn Jc.settle_type(mut c: Jc, i: u64) {
+pub fn Jc.settle_type(mut c: Jc, i: u64) {
     if (c.slots[i].at != AT_MEM && c.slots[i].at != AT_CELL) || c.slots[i].ty > TY_SOME || c.noted(JR_TYPE) > 0 { return }
     let t = c.guess(i)
     if t == TY_INT && c.noted(JR_RANGE) == 0 { let _ = c.need_int(i) }
@@ -302,8 +302,10 @@ pub fn Vm.jit_op(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         .GetElem => vm.jit_get_elem(mut c, false),
         .GetElemKeep => vm.jit_get_elem(mut c, true),
         .SetElem => vm.jit_set_elem(mut c),
+        .DefineElem => vm.jit_define_elem(mut c),
         .Add | .Sub => { let r = vm.jit_sum_of_32(mut c); if r != NONE { r } else { c.arith() } },
-        .Mul | .Div | .Mod => c.arith(),
+        .Div => { let r = vm.jit_half_quotient(mut c); if r != NONE { r } else { c.arith() } },
+        .Mul | .Mod => c.arith(),
         .Exp => c.power(),
         .Shl | .Shr => { let r = vm.jit_rotated(mut c); if r != NONE { r } else { c.bits() } },
         .BitAnd | .BitOr | .BitXor | .Sar => c.bits(),
@@ -548,6 +550,14 @@ priv fn Jc.arith(mut c: Jc) -> u32 {
         if bits <= INT_BITS { return c.whole_arith(op, a, b, up_to(bits)) }
     }
     if !c.need(a, TY_NUM) || !c.need(b, TY_NUM) { return c.step() }
+    if op is .Div && c.slots[b].at == AT_CONST {
+        // a power of two has an exact reciprocal, and to multiply takes a third of the time
+        if c.slots[b].k is .Num(by) {
+            let bits = std.f64.to_bits(by)
+            let power = (bits >> 52) & 2047
+            if bits & 0xFFFFFFFFFFFFF == 0 && power > 1 && power < 2045 { c.slots[b] = const_slot(.Num(1.0 / by)); op = Op.Mul }
+        }
+    }
     let x = c.xmm(a)
     let y = c.xmm(b)
     let same = x == y
@@ -595,6 +605,40 @@ priv fn Vm.jit_sum_of_32(vm: Vm, mut c: Jc) -> u32 {
     if adds { c.a.add32(d, y) } else { c.a.sub32(d, y) }
     let _ = c.done_half(2, d, 31)
     c.pc + 3
+}
+
+/// `x / 2 ** n` of an integer where the next instruction takes only the lower 32 bits of its whole part, as in `x / 2 | 0`, `~~(x / 2)` and `x / 2 ** 32 >>> 0`:
+/// a shift. NONE, with nothing done, if it is something else. What the interpreter gets from here at an exit is that whole part, which gives the same.
+priv fn Vm.jit_half_quotient(vm: Vm, mut c: Jc) -> u32 {
+    let b = c.top()
+    let a = b - 1
+    if c.slots[b].at != AT_CONST || c.const_int(a) is .Some(_) { return NONE }
+    let .Num(by) = c.slots[b].k else { return NONE }
+    if !(by >= 2.0 && by <= 4294967296.0) || std.f64.trunc(by) != by { return NONE }
+    let k = by.to_i64()
+    if k & (k - 1) != 0 { return NONE }
+    let at = c.pc.to_u64() + 1
+    if at + 2 >= c.f.ways.len() || c.f.ways[at] >= 2 { return NONE }
+    match vm.jit_op_at(c.at.start + at) {
+        .BitNot => {},
+        .Num(_) => { if c.f.ways[at + 1] >= 2 || !(vm.jit_op_at(c.at.start + at + 1) is .BitOr | .BitAnd | .BitXor | .Shl | .Sar | .Shr) { return NONE } },
+        _ => return NONE,
+    }
+    if c.slots[a].ty != TY_INT && (c.guess(a) != TY_INT || c.noted(JR_RANGE) > 0 || c.noted(JR_TYPE) > 0) { return NONE }
+    if !c.need_int(a) { return c.step() }
+    let n = bits_for(k)
+    let r = c.reg(a)
+    let d = c.result(a, r)
+    // towards 0: a negative one gets 2 ** n - 1 more before the shift
+    if c.slots[a].under == 0 {
+        c.a.mov(RAX, r)
+        c.a.sar_i(RAX, 63)
+        c.a.shr_i(RAX, 64 - n)
+        c.a.add(RAX, r)
+        c.a.mov(d, RAX)
+    } else { c.a.mov(d, r) }
+    c.a.sar_i(d, n)
+    c.done_half(2, d, 31)
 }
 
 /// Adds, subtracts or multiplies integers whose result has at most `bits` bits.
@@ -1060,7 +1104,7 @@ priv fn Vm.jit_equal(mut vm: Vm, mut c: Jc, a: u64, b: u64, loose: bool) -> Cond
         if c.slots[i].ty > TY_SOME { return known(false) }
         if !c.in_memory(i) { break }
         let done = c.a.label()
-        c.compare_symbol(i, s, done)
+        c.compare_symbol(i, c.l.sym, s, done)
         c.a.bind(done)
         return flags(CC_E)
     }
@@ -1747,6 +1791,11 @@ pub fn Jc.need_shape(mut c: Jc, i: u64, d: u8, shape: u32) {
     let id = c.identity(i)
     if c.fact(CA_SHAPE, id) is .Some(f) { if f.v == shape { return } }
     let out = c.side(JR_SHAPE)
+    c.compare_shape(id, d, shape, out)
+}
+
+/// Goes to `out` unless the object `id`, at address `d`, has this shape.
+pub fn Jc.compare_shape(mut c: Jc, id: u32, d: u8, shape: u32, out: u32) {
     c.a.cmp32_mi(mem(d, c.l.o_shape.to_i32()), shape.cast_signed())
     c.a.jcc(CC_NE, out)
     for k in 0..c.facts.len() { if c.facts[k].kind == CA_SHAPE && c.facts[k].slot == id { c.drop_fact(k); break } }
@@ -2599,16 +2648,15 @@ pub fn Jc.symbol(c: Jc, i: u64) -> u32 {
 }
 
 /// Brings what is in a floating point register home. Whether slot `i` is in memory then.
-priv fn Jc.in_memory(mut c: Jc, i: u64) -> bool {
+pub fn Jc.in_memory(mut c: Jc, i: u64) -> bool {
     if c.slots[i].at == AT_BOX || c.slots[i].at == AT_PACK { c.send_home(i) }
     let at = c.slots[i].at
     at == AT_MEM || at == AT_CELL || at == AT_HOME || at == AT_SLOT
 }
 
-/// Compares slot `i`, which is in memory, with symbol `s`: the flags say equal, or not, and that also at `other`, where it goes if it is something else.
-priv fn Jc.compare_symbol(mut c: Jc, i: u64, s: u32, other: u32) {
+/// Compares slot `i`, which is in memory, with symbol `s`, or with text `s` if `tag` is that of texts: the flags say equal, or not, and that also at `other`, where it goes if it is something else.
+priv fn Jc.compare_symbol(mut c: Jc, i: u64, tag: u32, s: u32, other: u32) {
     let at = c.place(i)
-    let tag = c.l.sym
     if c.slots[i].at == AT_CELL { c.a.cmp32_mi(at.plus(4), (CELL_TAGS + tag).cast_signed()) } else { c.a.cmp8_mi(at, tag.to_u8()) }
     c.a.jcc(CC_NE, other)
     c.a.cmp32_mi(if c.slots[i].at == AT_CELL { at } else { at.plus(8) }, s.cast_signed())
@@ -2619,7 +2667,13 @@ pub fn Jc.need_symbol(mut c: Jc, k: u64, s: u32) {
     if c.slots[k].at == AT_CONST { return }
     let _ = c.in_memory(k)
     let out = c.side(JR_SHAPE)
-    c.compare_symbol(k, s, out)
+    c.compare_symbol(k, c.l.sym, s, out)
+    c.a.jcc(CC_NE, out)
+}
+
+/// Goes to `out` unless slot `k`, which is in memory and a property key, holds the one with this name (see `name_key`).
+pub fn Jc.compare_key(mut c: Jc, k: u64, name: u32, out: u32) {
+    c.compare_symbol(k, if name & SYM_NAME != 0 { c.l.sym } else { c.l.text }, name & ~SYM_NAME, out)
     c.a.jcc(CC_NE, out)
 }
 
