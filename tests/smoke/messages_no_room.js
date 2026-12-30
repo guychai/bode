@@ -4,6 +4,7 @@ const { MessageChannel, Worker, receiveMessageOnPort } = require('node:worker_th
 const MB = 1 << 20, SIZE = 200 * MB;
 /** From now on the process gets so many bytes more. */
 function limit(more) {
+  spawnSync('true'); // the first child makes room for machine code, which is not to be counted
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   const r = spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${more === Infinity ? 'unlimited' : now + more}:unlimited`]);
   if (r.status !== 0) throw new Error(`prlimit: ${r.error ?? r.stderr}`);

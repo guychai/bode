@@ -22,14 +22,25 @@ priv const LINK_OPEN: u64 = 0
 priv const LINK_MOVES: u64 = 1
 priv const LINK_CLOSED: u64 = 2
 
-// A message, in words: the next one, how many parts it has, their lengths; then the bytes of all parts. The first part is the frame, others are buffers.
+// A message, in words: the next one, how many parts it has; for each part its address, its length and its capacity; then the bytes of the small parts.
+// The first part is the frame, others are buffers. A large part is a list of its own, which changes hands without a copy; others have a capacity of 0.
+priv const PART_WORDS: u64 = 3
+/// Parts of this size or more are lists of their own. (Blood takes the memory of those from malloc, so that any thread can free it.)
+priv const PART_ALONE: u64 = 65536
+
+priv fn link_part(m: u64, i: u64) -> u64 { m + (2 + i * PART_WORDS) * 8 }
+priv fn drop_part(at: u64, len: u64, cap: u64) needs { Native, std.Unsafe } { if cap != 0 { let _: Vec<u8> = list_over(at, len, cap) } }
 
 priv fn pair_of(at: u64) -> u64 { at & ~1u64 }
 priv fn side_of(at: u64) -> u64 { pair_of(at) + (LK_SIDES + (at & 1) * 4) * 8 }
 
+priv fn free_message(m: u64) needs { Native, std.Unsafe } {
+    for i in 0..peek64(m + 8) { let w = link_part(m, i); drop_part(peek64(w), peek64(w + 8), peek64(w + 16)) }
+    Native.free(m)
+}
 priv fn free_messages(first: u64) needs { Native, std.Unsafe } {
     let m = first
-    while m != 0 { let next = peek64(m); Native.free(m); m = next }
+    while m != 0 { let next = peek64(m); free_message(m); m = next }
 }
 
 /// Ends a side. `alone` says that the socket of the other side is gone: one that moved is then lost.
@@ -53,7 +64,7 @@ priv fn close_side(at: u64, alone: bool) needs { Native, std.Unsafe } {
 pub fn Vm.release_links(mut vm: Vm) needs { Io } {
     let all = std.mem.replace(mut vm.node.links, [])
     for at in all { close_side(at, false) }
-    for m in std.mem.replace(mut vm.node.unsent, []) { Native.free(m) }
+    for m in std.mem.replace(mut vm.node.unsent, []) { free_message(m) }
 }
 
 priv fn Vm.link_lost(mut vm: Vm, at: u64) {
@@ -62,26 +73,57 @@ priv fn Vm.link_lost(mut vm: Vm, at: u64) {
     if i < vm.node.links.len() { let _ = try vm.node.links.swap_remove(i) }
 }
 
-/// A message with these parts, or 0 if there is not enough memory.
-priv fn Vm.link_make(mut vm: Vm, parts: [Value]) -> u64 needs { Io } {
-    let size: u64 = (2 + parts.len()) * 8
-    for p in parts { if vm.view_span(p) is .Some((_, _, len)) { size += len } }
-    let m = Native.malloc(size)
-    if m == 0 { return 0 }
+/// A message with these parts, or 0 if there is not enough memory. The first `given` of them are not needed here any more: their memory goes
+/// along, which leaves them empty.
+priv fn Vm.link_make(mut vm: Vm, parts: [Value], given: u64) -> u64 needs { Io } {
+    let size: u64 = (2 + parts.len() * PART_WORDS) * 8
+    let own: Vec<[u64; 3]> = []
+    let enough = true
+    // copies come first, as there may be no room for them
+    for i in 0..parts.len() {
+        let (slot, off, len) = vm.view_span(parts[i]) ?? (0, 0, 0)
+        if len < PART_ALONE { size += len; own.push([0, 0, 0]); continue }
+        if i < given && vm.can_give(slot, off, len) { own.push([0, 0, 0]); continue }
+        if !can_allocate(len + (1u64 << 20)) { enough = false; break }
+        let copy = vm.bufs.data[slot.to_u64()].slice(off, off + len)
+        own.push(words_of(mut copy))
+        forget(move copy)
+    }
+    let m = if enough { Native.malloc(size) } else { 0 }
+    if m == 0 { for w in own { drop_part(w[0], w[1], w[2]) }; return 0 }
     poke64(m, 0)
     poke64(m + 8, parts.len())
-    let to = m + (2 + parts.len()) * 8
+    let to = m + (2 + parts.len() * PART_WORDS) * 8
     for i in 0..parts.len() {
-        let p = parts[i]
-        let (slot, off, len) = vm.view_span(p) ?? (0, 0, 0)
-        poke64(m + (2 + i) * 8, len)
-        if len == 0 { continue }
-        let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
-        let _ = Libc.copy_at(to, Libc.address_of(mut bytes, 0, 0) + off, len)
-        vm.bufs.data[slot.to_u64()] = bytes
-        to += len
+        let (slot, off, len) = vm.view_span(parts[i]) ?? (0, 0, 0)
+        let at = to
+        let cap: u64 = 0
+        if len >= PART_ALONE {
+            if own[i][2] == 0 {
+                let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
+                own[i] = words_of(mut bytes)
+                forget(move bytes)
+            }
+            at = own[i][0]
+            cap = own[i][2]
+        } else if len > 0 {
+            let bytes = std.mem.replace(mut vm.bufs.data[slot.to_u64()], [])
+            let _ = Libc.copy_at(to, Libc.address_of(mut bytes, 0, 0) + off, len)
+            vm.bufs.data[slot.to_u64()] = bytes
+            to += len
+        }
+        let w = link_part(m, i)
+        poke64(w, at)
+        poke64(w + 8, len)
+        poke64(w + 16, cap)
     }
     m
+}
+
+/// Whether all of the memory of a slot can go to another engine: not that of addons or what is lent to a job, and no constant of the library's image.
+priv fn Vm.can_give(mut vm: Vm, slot: u32, off: u64, len: u64) -> bool needs { Io } {
+    if off != 0 || len != vm.bufs.data[slot.to_u64()].len() || vm.bufs.foreign.contains(slot) { return false }
+    words_of(mut vm.bufs.data[slot.to_u64()])[2] >= len
 }
 
 /// Queues a message for the other side and wakes it, unless it knows already.
@@ -96,7 +138,7 @@ priv fn Vm.link_put(mut vm: Vm, at: u64, fd: i32, m: u64) needs { Io } {
         poke64(side + LK_TOLD * 8, 1)
     }
     let _ = Native.mutex_unlock(pair_of(at))
-    if gone { Native.free(m); return }
+    if gone { free_message(m); return }
     // (if the socket is full, the other side has enough to wake it)
     if !told { let _ = send_byte(fd, []) }
 }
@@ -124,17 +166,24 @@ priv fn Vm.link_take(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } 
     let _ = Native.mutex_unlock(pair_of(at))
     if m == 0 { return .Undef }
     let n = peek64(m + 8)
-    let from = m + (2 + n) * 8
     let mark = vm.handles.len()
     let out: Vec<Value> = []
     for i in 0..n {
-        let len = peek64(m + (2 + i) * 8)
+        let w = link_part(m, i)
+        let (from, len, cap) = (peek64(w), peek64(w + 8), peek64(w + 16))
+        if cap != 0 {
+            poke64(w + 16, 0)
+            let whole = vm.buffer_from(list_over(from, len, cap))
+            vm.handles.push(whole)
+            out.push(whole)
+            continue
+        }
         let made = try { vm.new_buffer(len)? } catch { _ => {
             vm.handles.truncate(mark)
             // (the head of a frame: how many descriptors at 4, its kind at 12)
-            let head = m + (2 + n) * 8
+            let head = peek64(link_part(m, 0))
             let fds = if peek64(head + 8) >> 32 == 0 { peek64(head) >> 32 } else { 0 }
-            Native.free(m)
+            free_message(m)
             return .Num(fds.to_f64())
         } }
         vm.handles.push(.Obj(made))
@@ -142,7 +191,6 @@ priv fn Vm.link_take(mut vm: Vm, at: u64) -> Value needs { Io } fails { Throw } 
         if len == 0 { continue }
         let slot = (vm.view_span(.Obj(made)) ?? (0, 0, 0)).0.to_u64()
         let _ = Native.copy_out(mut vm.bufs.data[slot], from, len)
-        from += len
     }
     Native.free(m)
     let r = if n == 1 { out[0] } else { Value.Obj(vm.new_array(out)) }
@@ -192,25 +240,25 @@ pub fn Vm.sys_link(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io
             vm.node.links.push(pair + 1)
             vm.num_array([a.to_f64(), pair.to_f64(), b.to_f64(), (pair + 1).to_f64()])
         },
-        // linkPut(side, descriptor, frame, buffers), or with what linkMake() gave: false if there is not enough memory
+        // linkPut(side, descriptor, frame, buffers, given), or with what linkMake() gave: false if there is not enough memory
         610 => {
             let what = vm.arg(base, argc, 2)
             let m: u64 = 0
             if what is .Num(made) {
                 m = made.to_u64()
                 if !vm.link_unsent(m) { return .Bool(true) }
-            } else { m = vm.link_make(vm.parts_of(what, vm.arg(base, argc, 3))) }
+            } else { m = vm.link_make(vm.parts_of(what, vm.arg(base, argc, 3)), vm.int_arg(base, argc, 4).to_u64()) }
             if m == 0 { return .Bool(false) }
             vm.link_put(at, vm.int_arg(base, argc, 1).to_i32(), m)
             .Bool(true)
         },
-        // linkMake(frame, buffers): a message for linkPut() or linkDrop() later on, or 0 if there is not enough memory
+        // linkMake(frame, buffers, given): a message for linkPut() or linkDrop() later on, or 0 if there is not enough memory
         617 => {
-            let m = vm.link_make(vm.parts_of(vm.arg(base, argc, 0), vm.arg(base, argc, 1)))
+            let m = vm.link_make(vm.parts_of(vm.arg(base, argc, 0), vm.arg(base, argc, 1)), vm.int_arg(base, argc, 2).to_u64())
             if m != 0 { vm.node.unsent.push(m) }
             .Num(m.to_f64())
         },
-        618 => { if vm.link_unsent(at) { Native.free(at) }; .Undef },
+        618 => { if vm.link_unsent(at) { free_message(at) }; .Undef },
         // hasRoom(bytes): whether the process can have so many more
         619 => .Bool(can_allocate(at)),
         611 => vm.link_take(at)?,

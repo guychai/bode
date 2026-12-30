@@ -3,6 +3,7 @@
 const assert = require('node:assert'), { MessageChannel, Worker } = require('node:worker_threads'), { spawnSync } = require('node:child_process'), fs = require('node:fs');
 const MB = 1 << 20, big = new Uint8Array(200 * MB);
 function limit(more) {
+  spawnSync('true'); // the first child makes room for machine code, which is not to be counted
   const now = Number(/^VmSize:\s*(\d+)/m.exec(fs.readFileSync('/proc/self/status', 'latin1'))[1]) * 1024;
   assert.strictEqual(spawnSync('prlimit', ['--pid', `${process.pid}`, `--as=${more === Infinity ? 'unlimited' : now + more}:unlimited`]).status, 0);
 }
@@ -23,9 +24,9 @@ async function main() {
     const { port1, port2 } = new MessageChannel(), more = new MessageChannel();
     worker.postMessage({ big, port: port2 }, [port2]); worker.postMessage({ port: more.port2 }, [more.port2]);
     worker.postMessage('wait');
-    limit(150 * MB);
+    limit(100 * MB);
     go();
-    assert.strictEqual(await answer(), 'Error: Unable to deserialize cloned data.');
+    assert.strictEqual(await answer(), big.length); // (its memory goes along)
     assert.strictEqual(await answer(), 3);
     assert.strictEqual(await answer(), 'Error: Unable to deserialize cloned data.');
     assert.strictEqual(await answer(), 'port true');
