@@ -1,0 +1,240 @@
+/// Files and names of hosts for native addons: the functions uv_fs_* that published addons use, and uv_getaddrinfo().
+///
+/// Any thread may call them, mostly the ones that run an addon's work, and without a callback they do what they say before they return. So
+/// they are among the functions that need no engine (napi_threads.blood). With a callback the request goes to the thread pool as work does.
+namespace bode
+
+// Fields of a uv_fs_t, 440 bytes.
+priv const FS_TYPE: u64 = 64
+priv const FS_LOOP: u64 = 72
+priv const FS_CALLBACK: u64 = 80
+priv const FS_RESULT: u64 = 88
+priv const FS_PATH: u64 = 104
+/// The fields that only libuv itself reads: a descriptor, flags, a mode, a number of buffers, where they are, a position.
+priv const FS_FILE: u64 = 280
+priv const FS_FLAGS: u64 = 284
+priv const FS_MODE: u64 = 288
+priv const FS_COUNT: u64 = 292
+priv const FS_BUFFERS: u64 = 296
+priv const FS_AT: u64 = 304
+
+// uv_fs_type
+priv const FS_OPEN: u32 = 1
+priv const FS_CLOSE: u32 = 2
+priv const FS_READ: u32 = 3
+priv const FS_WRITE: u32 = 4
+priv const FS_UNLINK: u32 = 17
+priv const FS_MKDIR: u32 = 19
+
+// Fields of a uv_getaddrinfo_t, 160 bytes.
+priv const AI_LOOP: u64 = 64
+priv const AI_CALLBACK: u64 = 112
+priv const AI_HINTS: u64 = 120
+priv const AI_HOST: u64 = 128
+priv const AI_SERVICE: u64 = 136
+priv const AI_FOUND: u64 = 144
+priv const AI_CODE: u64 = 152
+
+priv const FS_EINVAL: i64 = -22
+/// The most buffers that one call of the system takes.
+priv const FS_MOST: u64 = 1024
+
+priv fn fs_begin(loop_at: u64, req: u64, kind: u32, callback: u64) needs { std.Unsafe } {
+    poke32(req + 8, 6)
+    poke32(req + FS_TYPE, kind)
+    poke64(req + FS_LOOP, loop_at)
+    poke64(req + FS_CALLBACK, callback)
+    for at in [FS_RESULT, 96, FS_PATH, 272, FS_BUFFERS] { poke64(req + at, 0) }
+}
+
+/// A copy that uv_fs_req_cleanup() frees, if the call does not wait for the end.
+priv fn fs_keep(from: u64, size: u64, callback: u64) -> u64 needs { Native, std.Unsafe } {
+    if callback == 0 { return from }
+    let to = Native.malloc(size)
+    let _ = Native.move_bytes(to, from, size)
+    to
+}
+
+/// Has the pool call `work`, and then the event loop `after`, both with the request: uv_queue_work() of the library.
+priv fn go_later(req: u64, work: u64, after: u64) -> i64 needs { Native, std.Unsafe } {
+    Native.call4(Native.dlsym(0, c"uv_queue_work"), peek64(req + if peek32(req + 8) == 6 { FS_LOOP } else { AI_LOOP }), req, work, after).cast_signed()
+}
+
+priv fn fs_finish(req: u64) -> i64 needs { Native, std.Unsafe } {
+    if peek64(req + FS_CALLBACK) == 0 { fs_do(req); return peek64(req + FS_RESULT).cast_signed() }
+    // (what stays if the work is taken back before it began: UV_ECANCELED)
+    poke64(req + FS_RESULT, (-125i64).cast_unsigned())
+    go_later(req, std.ffi.CFn.raw(Native.at_fs_run()), peek64(req + FS_CALLBACK))
+}
+
+/// Writes all bytes of a request of uv_fs_write(); an errno if there was none. As in libuv a part that was written is taken off the buffers.
+priv fn fs_write_all(file: i32, buffers: u64, count: u64, from: i64) -> i64 needs { Native, std.Unsafe } {
+    let (total, at, i) = (0i64, from, 0u64)
+    while i < count {
+        let n = std.num.min(count - i, FS_MOST).to_i32()
+        let r = errno_of64(if at < 0 { try Native.fs_writev(file, buffers + i * 16, n) } else { try Native.fs_pwritev(file, buffers + i * 16, n, at) })
+        if r == -4 { continue }
+        if r <= 0 { return if total > 0 { total } else { r } }
+        total += r
+        if at >= 0 { at += r }
+        let left = r.to_u64()
+        while i < count && left >= peek64(buffers + i * 16 + 8) { left -= peek64(buffers + i * 16 + 8); i += 1 }
+        if left > 0 {
+            poke64(buffers + i * 16, peek64(buffers + i * 16) + left)
+            poke64(buffers + i * 16 + 8, peek64(buffers + i * 16 + 8) - left)
+        }
+    }
+    total
+}
+
+/// Does what a request asks for, on the thread that calls or on one of the pool.
+priv fn fs_do(req: u64) needs { Native, std.Unsafe } {
+    let kind = peek32(req + FS_TYPE)
+    let file = peek32(req + FS_FILE).cast_signed()
+    let (path, mode) = (peek64(req + FS_PATH), peek32(req + FS_MODE))
+    let (buffers, count, at) = (peek64(req + FS_BUFFERS), std.num.min(peek32(req + FS_COUNT).to_u64(), FS_MOST), peek64(req + FS_AT).cast_signed())
+    let r: i64 = 0
+    loop {
+        r = if kind == FS_OPEN { errno_of(try Native.fs_open(path, peek32(req + FS_FLAGS).cast_signed() | 0x80000, mode)) }
+            else if kind == FS_CLOSE { errno_of(try Native.fs_close(file)) }
+            else if kind == FS_READ { errno_of64(if at < 0 { try Native.fs_readv(file, buffers, count.to_i32()) } else { try Native.fs_preadv(file, buffers, count.to_i32(), at) }) }
+            else if kind == FS_WRITE { fs_write_all(file, buffers, peek32(req + FS_COUNT).to_u64(), at) }
+            else if kind == FS_MKDIR { errno_of(try Native.fs_mkdir(path, mode)) }
+            else { errno_of(try Native.fs_unlink(path)) }
+        if r != -4 || kind == FS_CLOSE || kind == FS_READ { break }
+    }
+    // the descriptor is gone all the same
+    if kind == FS_CLOSE && r == -4 { r = 0 }
+    poke64(req + FS_RESULT, r.cast_unsigned())
+    if kind == FS_READ || kind == FS_WRITE {
+        if peek64(req + FS_CALLBACK) != 0 { Native.free(buffers) }
+        poke64(req + FS_BUFFERS, 0)
+    }
+}
+
+@export("bode_napi_fs_run")
+pub fn fs_run(req: u64) { provide { std.Unsafe } { provide { Native } { fs_do(req) } } }
+
+@export("bode_napi_fs_open")
+pub fn uv_fs_open(loop_at: u64, req: u64, path: u64, flags: u32, mode: u32, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 { return FS_EINVAL }
+        fs_begin(loop_at, req, FS_OPEN, callback)
+        poke64(req + FS_PATH, fs_keep(path, Native.strlen(path) + 1, callback))
+        poke32(req + FS_FLAGS, flags)
+        poke32(req + FS_MODE, mode)
+        fs_finish(req)
+    } }
+}
+
+@export("bode_napi_fs_close")
+pub fn uv_fs_close(loop_at: u64, req: u64, file: u32, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 { return FS_EINVAL }
+        fs_begin(loop_at, req, FS_CLOSE, callback)
+        poke32(req + FS_FILE, file)
+        fs_finish(req)
+    } }
+}
+
+priv fn fs_move(loop_at: u64, req: u64, kind: u32, file: u32, buffers: u64, count: u32, at: i64, callback: u64) -> i64 needs { Native, std.Unsafe } {
+    if req == 0 { return FS_EINVAL }
+    fs_begin(loop_at, req, kind, callback)
+    if buffers == 0 || count == 0 { return FS_EINVAL }
+    poke32(req + FS_FILE, file)
+    poke64(req + FS_BUFFERS, fs_keep(buffers, count.to_u64() * 16, callback))
+    poke32(req + FS_COUNT, count)
+    poke64(req + FS_AT, at.cast_unsigned())
+    fs_finish(req)
+}
+
+@export("bode_napi_fs_read")
+pub fn uv_fs_read(loop_at: u64, req: u64, file: u32, buffers: u64, count: u32, at: i64, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } { fs_move(loop_at, req, FS_READ, file, buffers, count, at, callback) } }
+}
+
+@export("bode_napi_fs_write")
+pub fn uv_fs_write(loop_at: u64, req: u64, file: u32, buffers: u64, count: u32, at: i64, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } { fs_move(loop_at, req, FS_WRITE, file, buffers, count, at, callback) } }
+}
+
+@export("bode_napi_fs_mkdir")
+pub fn uv_fs_mkdir(loop_at: u64, req: u64, path: u64, mode: u32, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 { return FS_EINVAL }
+        fs_begin(loop_at, req, FS_MKDIR, callback)
+        poke64(req + FS_PATH, fs_keep(path, Native.strlen(path) + 1, callback))
+        poke32(req + FS_MODE, mode)
+        fs_finish(req)
+    } }
+}
+
+@export("bode_napi_fs_unlink")
+pub fn uv_fs_unlink(loop_at: u64, req: u64, path: u64, callback: u64) -> i64 {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 { return FS_EINVAL }
+        fs_begin(loop_at, req, FS_UNLINK, callback)
+        poke64(req + FS_PATH, fs_keep(path, Native.strlen(path) + 1, callback))
+        fs_finish(req)
+    } }
+}
+
+@export("bode_napi_fs_cleanup")
+pub fn uv_fs_req_cleanup(req: u64) {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 { return }
+        if peek64(req + FS_CALLBACK) != 0 { Native.free(peek64(req + FS_PATH)); Native.free(peek64(req + FS_BUFFERS)) }
+        poke64(req + FS_PATH, 0)
+        poke64(req + FS_BUFFERS, 0)
+    } }
+}
+
+// ---------------------------------------------------------------- names of hosts
+
+/// libuv's number for an error of getaddrinfo().
+priv fn lookup_error(n: i32) -> i32 needs { Native, std.Unsafe } {
+    match n {
+        0 => 0, -9 => -3000, -3 => -3001, -1 => -3002, -101 => -3003, -4 => -3004, -6 => -3005, -10 => -3006, -5 => -3007, -2 => -3008, -12 => -3009, -8 => -3010, -7 => -3011,
+        // EAI_SYSTEM
+        -11 => -(peek32(Native.errno_at()).cast_signed()),
+        _ => -3004,
+    }
+}
+
+priv fn look_up(req: u64) needs { Native, std.Unsafe } {
+    let r = Native.getaddrinfo(peek64(req + AI_HOST), peek64(req + AI_SERVICE), peek64(req + AI_HINTS), req + AI_FOUND)
+    poke32(req + AI_CODE, lookup_error(r).cast_unsigned())
+}
+
+@export("bode_napi_lookup_run")
+pub fn lookup_run(req: u64) { provide { std.Unsafe } { provide { Native } { look_up(req) } } }
+
+@export("bode_napi_lookup_over")
+pub fn lookup_over(req: u64) {
+    provide { std.Unsafe } { provide { Native } {
+        for at in [AI_HINTS, AI_HOST, AI_SERVICE] { Native.free(peek64(req + at)); poke64(req + at, 0) }
+        let _ = Native.call3(peek64(req + AI_CALLBACK), req, peek32(req + AI_CODE).cast_signed().to_i64().cast_unsigned(), peek64(req + AI_FOUND))
+    } }
+}
+
+@export("bode_napi_lookup")
+pub fn uv_getaddrinfo(loop_at: u64, req: u64, callback: u64, host: u64, service: u64, hints: u64) -> i32 {
+    provide { std.Unsafe } { provide { Native } {
+        if req == 0 || host == 0 && service == 0 || loop_at == 0 && callback != 0 { return -22 }
+        poke32(req + 8, 8)
+        poke64(req + AI_LOOP, loop_at)
+        poke64(req + AI_CALLBACK, callback)
+        poke64(req + AI_FOUND, 0)
+        poke64(req + AI_HINTS, if hints == 0 { 0 } else { fs_keep(hints, 48, callback) })
+        poke64(req + AI_HOST, if host == 0 { 0 } else { fs_keep(host, Native.strlen(host) + 1, callback) })
+        poke64(req + AI_SERVICE, if service == 0 { 0 } else { fs_keep(service, Native.strlen(service) + 1, callback) })
+        if callback == 0 {
+            look_up(req)
+            for at in [AI_HINTS, AI_HOST, AI_SERVICE] { poke64(req + at, 0) }
+            return peek32(req + AI_CODE).cast_signed()
+        }
+        // UV_EAI_CANCELED, if it is taken back before it began
+        poke32(req + AI_CODE, (-3003i32).cast_unsigned())
+        (go_later(req, std.ffi.CFn.raw(Native.at_lookup_run()), std.ffi.CFn.raw(Native.at_lookup_over())) & 0xFFFFFFFF).cast_unsigned().to_u32().cast_signed()
+    } }
+}

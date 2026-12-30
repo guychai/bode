@@ -244,6 +244,8 @@ export const SUITES = {
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
   'addons-more': { version: 'profilers, Neon, WebRTC ...', files: 'addons-more', run: [['program', 'run.sh']] },
+  // (a gigabyte of binaries)
+  'addons-large': { off: true, version: 'onnxruntime, LanceDB, polars, Temporal ...', files: 'addons-large', run: [['program', 'run.sh']], limit: 900 },
   built: { version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh', 'a']] },
   // (the rest of them, which takes the compiler two minutes and more)
   'built-more': { off: true, version: 'node-gyp', files: 'built', run: [['program', 'run.sh', 'b', 'c', 'sqlites', 'regexps']], limit: 1500 },
