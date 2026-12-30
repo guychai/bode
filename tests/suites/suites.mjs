@@ -1,11 +1,12 @@
 // The packages whose own test suites tools/suitetest.mjs runs.
 //
 //   repo, commit   where the source is (tests are mostly not in what npm has), at the tag of `version`
+//   files          or, instead of both, a folder of tests/suites/programs: `package.json`, whose dependencies are the newest of that day, and a script for the kind `program`
 //   install        commands with the network, but without any code of packages; `npm install` when left out
 //   prepare        builds that are the same for Node and bode, done once, by Node, without the network
 //   run            what is compared: [kind, ...arguments]. Kinds are the test tools mocha, jest, vitest and `test` (node --test), which
 //                  report each test; `tape` and `tap`, whose output is TAP, and `printed`, any other command that prints it; `gyp`, node-gyp; `marks`, a command that marks tests with ✓ or ×, found by the
-//                  pattern `marks` with the groups `id` and `mark`, or `pass`, which is there when it passed; and `plain`, a command that only counts by how it ends
+//                  pattern `marks` with the groups `id` and `mark`, or `pass`, which is there when it passed; `program`, a script of tests/suites/programs, of which all that it prints is compared; and `plain`, a command that only counts by how it ends
 //   off            only run when it is named: what differs has not been looked into yet, or the suite takes too long
 //   env, limit     more of the environment; seconds for the whole suite (300)
 
@@ -132,4 +133,6 @@ export const SUITES = {
   parse5: { version: '8.1.1', repo: 'inikulin/parse5', commit: '8eea616557e806822fea140df955f269fb0c51a1', submodules: ['test/data/html5lib-tests'], install: [['npm', 'install'], ['npm', 'install', '--no-save', '@types/node@22', 'vite']], prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   'utf-8-validate': { version: '6.2.0', repo: 'websockets/utf-8-validate', commit: '743e538c8d109a854c65986e29f9d9dc8e378d46', run: [['gyp', 'rebuild'], ['mocha']] },
   lmdb: { version: '3.5.12', repo: 'kriszyp/lmdb-js', commit: '0c726b78c3119c96097d39f9deaa94ec8a3fa2e3', prepare: [['gyp', 'rebuild'], ['npm', 'run', 'build-js']], run: [['mocha', 'test/**.test.js', '--expose-gc', '--recursive']], limit: 600 },
+  // programs of our own, which use tools and packages from npm
+  managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
 };
