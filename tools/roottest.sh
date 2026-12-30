@@ -10,7 +10,7 @@ mkdir "$top/open" "$top/locked" "$top/tests"; cp -r "$(dirname "$0")/../tests/ro
 for p in open locked; do cp -L "$1" "$top/$p/node"; cp -L "$2" "$top/$p/bode"; chmod 755 "$top/$p/node" "$top/$p/bode"; done
 # run PLACE PROGRAM TEST: what it prints, without the name of its own directory
 run() { dir=$(mktemp -d); chmod 777 "$dir"; status=0; (cd /; timeout 300 "$top/$1/$2" $flags "$top/tests/$3" "$dir" 2>&1) || status=$?; echo "exit $status"; rm -rf "$dir"; }
-for test in ids followers locked foreign; do
+for test in ids followers locked foreign children; do
   place=open; [ $test != locked ] || place=locked
   flags=; [ $test != foreign ] || flags="--no-warnings --experimental-ffi"
   run $place node $test.js > node.txt; echo "== $test"; cut -c1-300 node.txt

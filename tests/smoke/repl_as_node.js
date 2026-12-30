@@ -19,6 +19,11 @@ const { setTimeout: wait } = require('node:timers/promises');
   has(await typed('\r'), `\r\n${number(2)}\n`);
   has(await typed('let s = `a${1}b`'), `${green('`')}${green('a')}\${${number(1)}}${green('b')}${green('`')}`);
   await typed('\r');
+  // what no program can have ends the colors
+  for (const [text, shown] of [['1 + /[/', `${number(1)} + /[/`], ['1 + 0x1g', `${number(1)} + 0x1g`], ['1 + /* 2', `${number(1)} + /* 2`], ['1 + @a 1', `${number(1)} + @a 1`]]) {
+    has(await typed(text), `> ${shown}`);
+    r.write(null, { ctrl: true, name: 'u' });
+  }
   await typed('[1,\r');
   const last = await typed('2].length');
   has(last, `> [${number(1)},\n| ${number(2)}].length`);
@@ -36,6 +41,8 @@ const { setTimeout: wait } = require('node:timers/promises');
     return output.read().trimEnd().split('\n').map((l) => l.replace(/REPL\d+:\d+:\d+/, 'REPL'));
   };
   assert.deepStrictEqual(await lines("Promise.reject(new Error('r')); 0"), ['0', 'Uncaught Error: r']);
+  // lines that all come at once, while the first of them is waited for
+  assert.deepStrictEqual(await lines('await 1\nawait 2\nawait 3'), ['1', '2', '3']);
   assert.deepStrictEqual(await lines("await Promise.reject(new Error('w'))"), ['Uncaught Error: w', '    at REPL']);
   assert.deepStrictEqual(await lines("function f() { throw new Error('f'); } f()"), ['Uncaught Error: f', '    at f (REPL)']);
   console.log('ok');

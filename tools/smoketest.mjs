@@ -31,6 +31,9 @@ function differs(have, want) {
   return i < 0 ? `prints more than ${b.length} lines` : `line ${i + 1} is not that of Node:\n  ${b[i]}\n  ${a[i]}`;
 }
 function run(name) {
+  // what Node printed here is for everybody to read
+  const kept = path.join(DIR, `${name}.txt`);
+  if (fs.existsSync(kept) && [ROOT, os.homedir()].some((p) => p.length > 1 && fs.readFileSync(kept, 'utf8').includes(p))) return `${name}.txt has a path of this machine in it`;
   return new Promise((resolve) => {
     // basic.js is about the engine alone
     const args = [...(name === 'basic' ? ['--engine'] : []), path.join('tests/smoke', `${name}.js`)];

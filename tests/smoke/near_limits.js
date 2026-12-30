@@ -1,0 +1,24 @@
+// Lengths near what a string, a list or the memory can have: an error at once, and not the time or the memory first.
+const crypto = require('crypto'), { StringDecoder } = require('string_decoder');
+const show = (name, f) => { let r; try { r = f(); } catch (e) { r = `${e.constructor.name} ${e.code}: ${e.message}`; } console.log(name, r); };
+const holes = (n) => { const a = new Array(n); a[5] = 7; a[n - 3] = 9; return a; };
+show('concat', () => { const a = holes(2 ** 30).concat([1], holes(2 ** 31)); return [a.length, Object.keys(a)]; });
+show('concat, too long', () => holes(2 ** 32 - 1).concat(1));
+show('concat, getter', () => { const a = holes(30000); Object.defineProperty(a, 9, { get() { delete a[29997]; return 8; }, enumerable: true }); return Object.entries([].concat(a)); });
+show('join', () => new Array(2 ** 32 - 1).join('').length);
+show('join, too long', () => new Array(2 ** 32 - 1).join('ab').length);
+const most = { length: 2 ** 53 - 1 };
+show('push', () => [].push.call(most, 1, 2));
+for (const [k, args] of [['splice', [0, 0, 1]], ['unshift', [1]], ['toSpliced', [0, 0, 1]], ['toReversed', []], ['with', [0, 0]], ['map', [String]]]) show(k, () => [][k].apply(most, args));
+show('concat, sum', () => [1].concat({ ...most, [Symbol.isConcatSpreadable]: true }));
+const bytes = new Uint8Array(2 ** 29);
+show('apply', () => String.fromCharCode.apply(null, bytes));
+show('Reflect.apply', () => Reflect.apply(Math.max, null, bytes));
+show('Reflect.construct', () => Reflect.construct(Array, bytes));
+show('TextDecoder', () => new TextDecoder().decode(bytes));
+show('TextDecoder, latin1', () => new TextDecoder('latin1').decode(bytes));
+show('StringDecoder', () => new StringDecoder('hex').write(bytes.subarray(2 ** 28)));
+show('StringDecoder, base64', () => new StringDecoder('base64').write(bytes));
+for (const n of [511, 10001, 2 ** 31 - 1]) show(`DH ${n}`, () => crypto.createDiffieHellman(n));
+show('prime', () => crypto.generatePrimeSync(2 ** 31 - 1));
+show('concat, prototype', () => { Array.prototype[2] = 'p'; try { return Object.entries([].concat(new Array(20000))); } finally { delete Array.prototype[2]; } });
