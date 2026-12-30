@@ -64,6 +64,7 @@ assert.strictEqual(decorated('\n\tnull.x', { filename: 'q.js', lineOffset: 5 }),
 assert.strictEqual(decorated("decodeURIComponent('%')", 'q.js'), "q.js:1\ndecodeURIComponent('%')\n^\n\nURIError: URI malformed");
 assert.strictEqual(decorated('const e = new Error("m");\n throw e', 'q.js'), 'q.js:2\n throw e\n ^\n\nError: m');
 assert.strictEqual(run('-e', "process.on('uncaughtException', (e) => console.log(e.stack.split('\\n').slice(0, 3).join('|')));\n  null.x").stdout, '[eval]:2|  null.x|       ^\n');
+assert.match(run('-e', 'foo(').stderr, /^\[eval\]:1\nfoo\(\n    \n[^\n]+\n\nSyntaxError: Unexpected end of input\n/); // no line of the library before it
 new Worker('null.x', { eval: true }).on('error', (e) => {
   assert.ok(e.stack.startsWith('[worker eval]:1\nnull.x\n     ^\n\nTypeError: '), e.stack);
   assert.deepStrictEqual(Object.getOwnPropertyNames(e).slice(0, 3).sort(), ['message', 'name', 'stack']);

@@ -578,6 +578,9 @@ buffer marked with it, which protects the pools that short Buffers and strings s
   lookups of the module loaders, so nothing is paid until something is mounted.
 - **Standard streams** (`internal/stdio.js`): the kind of the descriptor decides the class, as in Node: a
   terminal, a socket for pipes and sockets, a file stream. Writes to files and terminals wait until all is written.
+  Those to pipes do not, so that a reader who does nothing cannot stop the program. The descriptor stays as it is, as others share it: `write_now`
+  asks for each write that it must not wait. What is left at the end of the process goes out then (`settle`), and a turn of the loop that writes more than
+  a megabyte waits for a reader who is at work, or else long output would pile up in memory.
 - **`fs.glob()`** (`internal/glob.js`): one generator walks the tree and asks for directories; the synchronous
   and the asynchronous form only differ in how they answer it.
 - **`perf_hooks`**: `internal/perf_observe.js` keeps entries and observers. Other modules ask
