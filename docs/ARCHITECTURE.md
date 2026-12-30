@@ -1587,7 +1587,9 @@ would wait until that is written, read and turned back. Instructions of integers
 word is good (`Slot.filed`), so that a value is written once, however often it has to go, and copies of a local use the local's word until that gets another value.
 Where versions begin none of this counts, as other paths may not have written the word.
 Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
-Slots above the first 96, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes 79 ns a round with
+Slots above the first 96 never do, not even in the word of a local that they are a copy of: they would need one of their own once that changes. `one_word` ends the program if machine code is
+to be made with a word that does not exist, as it would write over something else.
+Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes 79 ns a round with
 words in memory and 100 with these registers first, where Node takes 45.
 
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
