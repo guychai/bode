@@ -78,6 +78,23 @@ pub fn sub_from(mut a: [u64], b: [u64]) -> u64 {
 }
 /// a = b where the mask is all ones
 pub fn take_if(mut a: [u64], mask: u64, b: [u64]) requires b.len >= a.len { for i in 0..a.len { a[i] = std.crypto.ct_pick_u64(mask, b[i], a[i]) } }
+/// The row of a table whose mask is all ones, where the others are zero. All of the table is read.
+priv fn pick_row(table: [u64], masks: [u64], mut out: [u64]) requires table.len >= masks.len * out.len {
+    let l = out.len
+    let j: u64 = 0
+    while j + 4 <= l {
+        let v = std.simd.u64x4.splat(0)
+        for k in 0..masks.len { v = v | (std.simd.u64x4.load_slice(table, k * l + j) & std.simd.u64x4.splat(masks[k])) }
+        v.store_slice(mut out, j)
+        j += 4
+    }
+    while j < l {
+        let w: u64 = 0
+        for k in 0..masks.len { w = w | (table[k * l + j] & masks[k]) }
+        out[j] = w
+        j += 1
+    }
+}
 /// the whole product
 pub fn mul_full(a: [u64], b: [u64]) -> Vec<u64> {
     let r: Vec<u64> = Vec.filled(a.len + b.len, 0u64)
@@ -127,26 +144,160 @@ pub fn div_small(mut a: [u64], d: u64) -> u64 requires d > 0 && d < 0x100000000 
     }
     r
 }
-/// the inverse of a modulo the odd m (binary extended Euclid), or none
+/// The inverse of a modulo the odd m, or none: Bernstein and Yang's division steps, 62 at a time on the lowest words only, as in libsecp256k1.
+/// Numbers are signed, in words of 62 bits: f and g go from m and a to 1 (or -1) and 0, and stay d * a and e * a modulo m.
 pub fn vt_inverse(a: [u64], m: [u64]) -> std.Option<Vec<u64>> {
-    let n = m.len
-    let u = vt_mod(a, m)
-    let v = m.to_vec()
-    let x: Vec<u64> = Vec.filled(n, 0u64)
-    let y: Vec<u64> = Vec.filled(n, 0u64)
-    x[0] = 1
-    if zero_mask(u) != 0 { return .None }
-    // invariant: x * a = u and y * a = v modulo m
-    while true {
-        while u[0] & 1 == 0 { shr1(mut u, 0); let c: u64 = 0; if x[0] & 1 == 1 { c = add_to(mut x, m) }; shr1(mut x, c) }
-        while v[0] & 1 == 0 { shr1(mut v, 0); let c: u64 = 0; if y[0] & 1 == 1 { c = add_to(mut y, m) }; shr1(mut y, c) }
-        let o = vt_cmp(u, v)
-        if o == 0 { break }
-        if o > 0 { let _ = sub_from(mut u, v); if sub_from(mut x, y) == 1 { let _ = add_to(mut x, m) } }
-        else { let _ = sub_from(mut v, u); if sub_from(mut y, x) == 1 { let _ = add_to(mut y, m) } }
+    let n = (vt_bits(m) + 2) / 62 + 1
+    let mm = by_62(m, n)
+    let f = mm.clone()
+    let g = by_62(vt_mod(a, m), n)
+    let d: Vec<i64> = Vec.filled(n, 0i64)
+    let e: Vec<i64> = Vec.filled(n, 0i64)
+    e[0] = 1
+    let low = inverse_64(m[0])
+    let eta: i64 = -1
+    let len = n
+    loop {
+        let (next, t) = steps_62(eta, f[0], g[0])
+        eta = next
+        turn_mod(mut d, mut e, t, mm, low)
+        turn_62(mut f, mut g, t, len)
+        let left: i64 = 0
+        for i in 0..len { left = left | g[i] }
+        if left == 0 { break }
+        // the highest words go once they say nothing but the sign
+        while len > 1 && (f[len - 1] == 0 || f[len - 1] == -1) && (g[len - 1] == 0 || g[len - 1] == -1) {
+            f[len - 2] = f[len - 2] | (f[len - 1] << 62)
+            g[len - 2] = g[len - 2] | (g[len - 1] << 62)
+            len -= 1
+        }
     }
-    let one: [u64; 1] = [1]
-    if vt_cmp(u, one) == 0 { .Some(x) } else { .None }
+    let minus = f[0] == -1
+    for i in 1..len { if f[i] != (if minus { -1 } else { 0 }) { return .None } }
+    if !minus && f[0] != 1 { return .None }
+    // from between -2m and m to between 0 and m
+    if d[n - 1] < 0 { plus_62(mut d, mm, 1) }
+    if minus { let zero: Vec<i64> = Vec.filled(n, 0i64); let was = d; d = zero; plus_62(mut d, was, -1) }
+    if d[n - 1] < 0 { plus_62(mut d, mm, 1) }
+    if d[n - 1] < 0 { plus_62(mut d, mm, 1) }
+    let r: Vec<u64> = Vec.filled(m.len, 0u64)
+    for i in 0..n {
+        let (at, by) = (i * 62 / 64, i * 62 % 64)
+        let w = d[i].cast_unsigned()
+        if at < m.len { r[at] = r[at] | (w << by) }
+        if by > 2 && at + 1 < m.len { r[at + 1] = r[at + 1] | (w >> (64 - by)) }
+    }
+    .Some(r)
+}
+priv const LOW_62: i64 = 0x3fffffffffffffff
+priv fn by_62(a: [u64], n: u64) -> Vec<i64> {
+    let r: Vec<i64> = Vec.filled(n, 0i64)
+    for i in 0..n {
+        let (at, by) = (i * 62 / 64, i * 62 % 64)
+        let w = if at < a.len { a[at] >> by } else { 0 }
+        if by > 2 && at + 1 < a.len { w = w | (a[at + 1] << (64 - by)) }
+        r[i] = w.cast_signed() & LOW_62
+    }
+    r
+}
+/// a += b or a -= b, where the highest word has the sign
+priv fn plus_62(mut a: [i64], b: [i64], sign: i64) requires b.len >= a.len && a.len > 0 {
+    let c: i64 = 0
+    for i in 0..a.len { c = c + a[i] + sign * b[i]; if i + 1 < a.len { a[i] = c & LOW_62; c = c >> 62 } else { a[i] = c } }
+}
+/// 1 / n modulo 2^64
+@overflow(wrap)
+priv fn inverse_64(n: u64) -> u64 { 0 - mont_n0(n) }
+/// 62 division steps, as the matrix that does them all to (f, g), times 2^62
+@overflow(wrap)
+priv fn steps_62(start: i64, f0: i64, g0: i64) -> (i64, [i64; 4]) {
+    let eta = start
+    let (f, g) = (f0.cast_unsigned(), g0.cast_unsigned())
+    let (u, v, q, r): (u64, u64, u64, u64) = (1, 0, 0, 1)
+    let i: u64 = 62
+    loop {
+        let zeros = (g | (0xffffffffffffffffu64 << i)).trailing_zeros()
+        g = g >> zeros
+        u = u << zeros
+        v = v << zeros
+        eta = eta - zeros.to_i64()
+        i = i - zeros
+        if i == 0 { break }
+        // both are odd now: so much of f is added to g that as many zeros come as may be taken at once
+        let w: u64 = 0
+        if eta < 0 {
+            eta = -eta
+            let (x, y, z) = (f, u, v)
+            f = g; g = 0 - x
+            u = q; q = 0 - y
+            v = r; r = 0 - z
+            let most = std.num.min(eta.to_u64() + 1, i)
+            w = (f * g * (f * f - 2)) & (0xffffffffffffffffu64 >> (64 - most)) & 63
+        } else {
+            let most = std.num.min(eta.to_u64() + 1, i)
+            w = f + (((f + 1) & 4) << 1)
+            w = ((0 - w) * g) & (0xffffffffffffffffu64 >> (64 - most)) & 15
+        }
+        g = g + f * w
+        q = q + u * w
+        r = r + v * w
+    }
+    (eta, [u.cast_signed(), v.cast_signed(), q.cast_signed(), r.cast_signed()])
+}
+/// A signed number of 128 bits, for sums of products.
+@derive(Copy)
+priv struct Sum { lo: u64 = 0, hi: u64 = 0 }
+/// s + a * b
+@inline(always) @overflow(wrap)
+priv fn Sum.add(s: Sum, a: i64, b: i64) -> Sum {
+    let (x, y) = (a.cast_unsigned(), b.cast_unsigned())
+    let w = std.u64.mul_wide(x, y)
+    let lo = s.lo + w.lo
+    let carry: u64 = if lo < w.lo { 1 } else { 0 }
+    Sum { lo, hi: s.hi + w.hi + carry - ((a >> 63).cast_unsigned() & y) - ((b >> 63).cast_unsigned() & x) }
+}
+/// s / 2^62, downwards
+@inline(always)
+priv fn Sum.next(s: Sum) -> Sum { Sum { lo: (s.lo >> 62) | (s.hi << 2), hi: (s.hi.cast_signed() >> 62).cast_unsigned() } }
+@inline(always)
+priv fn Sum.word(s: Sum) -> i64 { s.lo.cast_signed() & LOW_62 }
+/// (f, g) = t * (f, g) / 2^62, which leaves no remainder
+priv fn turn_62(mut f: [i64], mut g: [i64], t: [i64; 4], len: u64) requires f.len >= len && g.len >= len && len > 0 {
+    let (c, d) = (Sum {}, Sum {})
+    for i in 0..len {
+        let (x, y) = (f[i], g[i])
+        c = c.add(t[0], x).add(t[1], y)
+        d = d.add(t[2], x).add(t[3], y)
+        if i > 0 { f[i - 1] = c.word(); g[i - 1] = d.word() }
+        c = c.next()
+        d = d.next()
+    }
+    f[len - 1] = c.lo.cast_signed()
+    g[len - 1] = d.lo.cast_signed()
+}
+/// The same modulo m, where that multiple of m is added that leaves no remainder. `low` is 1 / m modulo 2^64.
+@overflow(wrap)
+priv fn turn_mod(mut d: [i64], mut e: [i64], t: [i64; 4], m: [i64], low: u64) requires d.len > 0 && e.len >= d.len && m.len >= d.len {
+    let n = d.len
+    let (sd, se) = (d[n - 1] >> 63, e[n - 1] >> 63)
+    let (md, me) = ((t[0] & sd) + (t[1] & se), (t[2] & sd) + (t[3] & se))
+    let (c, k) = (Sum {}, Sum {})
+    for i in 0..n {
+        let (x, y) = (d[i], e[i])
+        c = c.add(t[0], x).add(t[1], y)
+        k = k.add(t[2], x).add(t[3], y)
+        if i == 0 {
+            md = md - (((low * c.lo).cast_signed() + md) & LOW_62)
+            me = me - (((low * k.lo).cast_signed() + me) & LOW_62)
+        }
+        c = c.add(m[i], md)
+        k = k.add(m[i], me)
+        if i > 0 { d[i - 1] = c.word(); e[i - 1] = k.word() }
+        c = c.next()
+        k = k.next()
+    }
+    d[n - 1] = c.lo.cast_signed()
+    e[n - 1] = k.lo.cast_signed()
 }
 
 // ---------------------------------------------------------------- Montgomery arithmetic
@@ -195,7 +346,7 @@ pub fn mod_double(mut a: [u64], n: [u64]) {
 
 /// An odd modulus with what multiplication needs
 /// `code`: machine code that multiplies numbers of this length, or zero
-pub struct Mont { n: Vec<u64>, n0: u64, rr: Vec<u64>, one: Vec<u64>, code: u64 }
+pub struct Mont { n: Vec<u64>, n0: u64, rr: Vec<u64>, one: Vec<u64>, code: u64, square: u64 }
 /// n is odd, above 1, and its highest word is not zero
 pub fn Mont.new(n: [u64], kit: MontKit) -> Mont needs { Native } {
     let l = n.len
@@ -203,11 +354,13 @@ pub fn Mont.new(n: [u64], kit: MontKit) -> Mont needs { Native } {
     let x: Vec<u64> = Vec.filled(l, 0u64)
     x[(bits - 1) / 64] = 1u64 << ((bits - 1) % 64)
     for _ in 0..l * 64 - bits + 1 { mod_double(mut x, n) }
-    let m = Mont { n: n.to_vec(), n0: mont_n0(n[0]), rr: x.clone(), one: x, code: kit.code(l) }
-    // the square of R = 2^(64 l) is 2^(64 l) in Montgomery form, by squaring and doubling from 1
+    let m = Mont { n: n.to_vec(), n0: mont_n0(n[0]), rr: x.clone(), one: x, code: kit.code(l), square: kit.square(l) }
+    // the square of R = 2^(64 l) is 2^(64 l) in Montgomery form: 1 doubled a few times, and then squared and doubled
     let e = l * 64
-    let i: u64 = 64 - e.leading_zeros()
+    let i: u64 = 0
+    while e >> i >= 32 { i = i + 1 }
     let v = m.one.clone()
+    for _ in 0..e >> i { mod_double(mut v, m.n) }
     while i > 0 {
         i = i - 1
         v = m.mul(v, v)
@@ -226,6 +379,11 @@ pub fn Mont.mul(m: Mont, a: [u64], b: [u64]) -> Vec<u64> needs { Native } {
 /// out = a * b; t is room for two more words
 priv fn Mont.times(m: Mont, a: [u64], b: [u64], mut t: [u64], mut out: [u64]) needs { Native } requires a.len == m.n.len() && b.len == m.n.len() && t.len == m.n.len() + 2 && out.len == m.n.len() {
     if m.code != 0 { mont_run(m.code, m.n, m.n0, a, b, mut out) } else { mont_mul(m.n, m.n0, a, b, mut t, mut out) }
+}
+/// a = a^(2^times); t and x are room
+priv fn Mont.squares(m: Mont, mut a: Vec<u64>, times: u64, mut t: [u64], mut x: Vec<u64>) needs { Native } requires a.len() == m.n.len() && t.len == m.n.len() + 2 && x.len() == m.n.len() && times > 0 {
+    if m.square != 0 { mont_squares(m.square, m.n, m.n0, times, mut a); return }
+    for _ in 0..times { m.times(a, a, mut t, mut x); std.mem.swap(mut x, mut a) }
 }
 /// a mod n in Montgomery form, for an a of any length
 pub fn Mont.enter(m: Mont, a: [u64]) -> Vec<u64> needs { Native } {
@@ -276,35 +434,44 @@ pub fn Mont.pow(m: Mont, base: [u64], e: [u64]) -> Vec<u64> needs { Native } {
         std.mem.swap(mut x, mut r)
     }
     r = m.one.clone()
+    let y: Vec<u64> = Vec.filled(l, 0u64)
+    let masks: [u64; 32] = [0; 32]
     let i = (e.len * 64 + w - 1) / w
     while i > 0 {
         i = i - 1
-        for _ in 0..w { m.times(r, r, mut t, mut x); std.mem.swap(mut x, mut r) }
+        m.squares(mut r, w, mut t, mut x)
         let at = i * w
         let d = e[at / 64] >> (at % 64)
         if at % 64 + w > 64 && at / 64 + 1 < e.len { d = d | (e[at / 64 + 1] << (64 - at % 64)) }
         d = d & (size - 1)
-        for j in 0..l { x[j] = 0 }
-        for k in 0..size {
-            let mask = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(k ^ d))
-            for j in 0..l { x[j] = x[j] | (table[k * l + j] & mask) }
-        }
-        let y: Vec<u64> = Vec.filled(l, 0u64)
+        for k in 0..size { masks[k] = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(k ^ d)) }
+        pick_row(table, masks[0..size], mut x)
         m.times(r, x, mut t, mut y)
-        r = y
+        std.mem.swap(mut r, mut y)
     }
     wipe_limbs(mut table)
     r
 }
 /// base^e for a public exponent
 pub fn Mont.vt_pow(m: Mont, base: [u64], e: [u64]) -> Vec<u64> needs { Native } {
-    let r = m.one.clone()
     let i = vt_bits(e)
+    if i == 0 { return m.one.clone() }
+    let r = base.to_vec()
+    let t: Vec<u64> = Vec.filled(m.n.len() + 2, 0u64)
+    let x: Vec<u64> = Vec.filled(m.n.len(), 0u64)
+    let times: u64 = 0
+    i = i - 1
     while i > 0 {
         i = i - 1
-        r = m.mul(r, r)
-        if (e[i / 64] >> (i % 64)) & 1 == 1 { r = m.mul(r, base) }
+        times = times + 1
+        if (e[i / 64] >> (i % 64)) & 1 == 1 {
+            m.squares(mut r, times, mut t, mut x)
+            times = 0
+            m.times(r, base, mut t, mut x)
+            std.mem.swap(mut x, mut r)
+        }
     }
+    if times > 0 { m.squares(mut r, times, mut t, mut x) }
     r
 }
 /// base^e mod n in plain numbers of any length; n is odd and above 1

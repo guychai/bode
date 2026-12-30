@@ -81,5 +81,15 @@ async function suites() {
   assert.strictEqual(await answer({}, '18030300' + '0101'), 'ERR_SSL_UNEXPECTED_MESSAGE 1503030002020a');
   for (const version of ['TLSv1.2', 'TLSv1.3']) assert.strictEqual(await answer({ ciphers: 'TLS_AES_128_GCM_SHA256', maxVersion: 'TLSv1.2' }, { minVersion: version }), 'ERR_SSL_NO_CIPHERS_AVAILABLE ');
   assert.strictEqual(await answer({ ciphers: 'PSK', maxVersion: 'TLSv1.2' }, { minVersion: 'TLSv1.2' }), 'ERR_SSL_NO_SHARED_CIPHER ');
+  // of the groups a client names, those that its level lets it use count: the first of them for TLS 1.3, and before it no suite that needs one goes out without
+  const server = tls.createServer({ key, cert, ciphers: 'DEFAULT:@SECLEVEL=0' }, (s) => ignore(s).end()).on('tlsClientError', () => {}), port = await listening(server);
+  for (const [ecdhCurve, level, maxVersion, want] of [['P-256:P-521', 3, 'TLSv1.3', 'fine'], ['auto', 5, 'TLSv1.3', 'ERR_SSL_NO_SUITABLE_KEY_SHARE'], ['P-256', 4, 'TLSv1.3', 'ERR_SSL_NO_SUITABLE_GROUPS'],
+    ['P-256:P-521', 4, 'TLSv1.3', 'fine'], ['P-256', 4, 'TLSv1.2', 'ERR_SSL_SSL/TLS_ALERT_HANDSHAKE_FAILURE']]) {
+    const s = tls.connect({ port, host: '127.0.0.1', ecdhCurve, maxVersion, ciphers: `DEFAULT:@SECLEVEL=${level}`, rejectUnauthorized: false });
+    const got = await new Promise((resolve) => { s.on('secureConnect', () => resolve('fine')).on('error', (e) => resolve(e.code)); });
+    s.destroy();
+    assert.deepStrictEqual([ecdhCurve, level, maxVersion, got], [ecdhCurve, level, maxVersion, want]);
+  }
+  server.close();
 }
 (async () => { infinity(); await attempts(); await descriptors(); await suites(); console.log('ok'); })();

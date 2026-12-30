@@ -861,7 +861,8 @@ Node's tests find out whether there is cryptography.
 - **Machine code** for what costs most: AES in ECB, CBC, CTR and GCM (`aes_kit`), and the multiplication under RSA, Diffie-Hellman and the prime curves
   (`mont_kit`). It is written once when first needed, if the processor has the instructions (`Vm.cpu_features`), and replaces a loop of
   the Blood code, which stays for other processors and `--jitless`; both must give the same bytes. It has no branch and no address that depends on a
-  secret, only on lengths. After a change compare random input with Node, with and without `--jitless`.
+  secret, only on lengths. After a change compare random input with Node, with and without `--jitless` (`tests/smoke/long_numbers.js`).
+  From 16 words on (RSA, Diffie-Hellman) products are made in blocks of eight by eight words, whose sums stay in registers, and squares have code of their own.
 - **Multiples of the base point**: from the fourth use of a curve on there is a table of them (`Curve.make_base`), found by all numbers
   of the curve, since one given by its parameters may share its base point with another. `mul_base` reads every entry of a
   window for each digit and starts from a point with random coordinates, like the general method.
@@ -943,6 +944,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
   on a system without such a file nothing is trusted until `ca` is given.
 - **Sessions** are bound to the name of the server on the client's side, and to the name and
   `sessionIdContext` on the server's. Early data (0-RTT) is neither offered nor taken.
+- **Certificates are read once** (`certOf()`, and `Recent` for the texts of `ca`): the same ones come with every connection, and in a short program
+  reading them again costs more than all arithmetic. Only what follows from their bytes alone is kept with them: their parts, names in the form in which they are compared, and
+  that the signature is that of a certain key. Times, revocation, purpose, level, blocked keys and trust are looked at for each connection.
+  So nothing of a `Cert` may ever be given to a program but copies (`tests/smoke/tls_kept_certs.js`).
 - **What stays with a connection or a session is a copy of its own** (`copyOf`): a small `Buffer` is a piece of a pool of
   64 KB and keeps all of it (`tests/smoke/tls_memory.js`).
 - **Handshakes run on the main thread**, as in Node, so those with large RSA keys hold up other connections.
