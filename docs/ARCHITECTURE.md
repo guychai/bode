@@ -1698,7 +1698,7 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
-**Variables of loops.** Behind `i < n` with two integers, `i + 1` fits 32 bits without a test (`Slot.room`, set by `Jc.compared`); no path that joins relies on it. A result that goes to a local
+**Variables of loops.** Behind `i < n` with two integers, `i + 1` fits 32 bits without a test (`Slot.room`, set by `Jc.compared`). Where the paths of an `if` in the loop meet, the first one says whether that is still known; others that do not know it make sure. A result that goes to a local
 at once is calculated in the register that this local has (`Jc.takes_over`): the old value is gone from there on, and the local counts as undefined until it is assigned, within one
 instruction. The compiler of bytecode writes `i++` as `++i` where nobody wants the value (`compile_unused`), or a copy would hold on to the register. Where a version begins, numbers in registers that a loop
 around it assigns count as not at home (`Jc.leave_homes`), even if they are: the first round comes with what was read there, and all later ones would write it home only to go on the same way.
