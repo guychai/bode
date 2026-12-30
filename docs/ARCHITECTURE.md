@@ -1514,6 +1514,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1683,6 +1684,13 @@ whoever writes compares the shape. A way that is made while its frame waits, and
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
+
+**Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
+`Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
+part of the caller. Traces and profiles leave these stand-ins out, and so does `f.caller`. Each access compares the shape of the handler, which with `vm.epoch` tells whether there is a trap and where; a
+handler with a getter for it, or one that is something special itself, is for the interpreter. Without a trap the instruction goes on with the target, for data properties only, as getters see the proxy.
+An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
+`target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that

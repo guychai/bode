@@ -13,7 +13,7 @@ const way = (name, f, n = 600) => {
     if (r !== last) text += ` ${i}=${r}`;
     last = r;
   }
-  lines.push(text.length > 700 ? `${text.slice(0, 700)}… ${text.length}` : text);
+  lines.push(text.length > 700 ? `${text.slice(0, 700)}… ${text.length} ${require('node:crypto').createHash('sha256').update(text).digest('hex').slice(0, 12)}` : text);
 };
 const strict = { set(p, v) { 'use strict'; return p.a = v; }, setKey(p, k, v) { 'use strict'; return p[k] = v; } };
 const S = Symbol('s');
@@ -98,6 +98,34 @@ way('many-kinds', (i) => { const p = [{ a: 1 }, new Proxy({ a: 2 }, {}), new Pro
 { const f = function (t, k) { return [f.caller === null || typeof f.caller, f.arguments === null || typeof f.arguments]; }; const p = new Proxy({}, { get: f }); way('caller', () => p.a); }
 { let sum = 0; const p = new Proxy({ a: 1 }, { get(t, k) { const all = []; for (let i = 0; i < 20; i++) all.push({ i, k: `${k}${i}` }); return { made: all.length, k: `${k}!` }; }, set(t, k, v) { t[k] = { v, more: [k] }; return `${k}` + v; } });
   way('garbage', (i) => { p[`n${i % 5}`] = { i }; const r = p[`r${i % 9}`]; sum += r.made; return r.k.length + r.made; }, 3000); }
+
+// proxies made where the code is hot, of targets of all kinds
+{ class C { x = 5; } const make = (t, h) => new Proxy(t, h), tell = (p) => [typeof p, Array.isArray(p), Object.prototype.toString.call(p), p.x, Object.getPrototypeOf(p) === null];
+  const kinds = { plain: () => ({ x: 1 }), array: () => [1, 2], fn: () => function () { return 7; }, cls: () => class { static x = 3; }, map: () => new Map([[1, 2]]), made: () => new C(), proxy: () => new Proxy({ x: 9 }, {}), date: () => new Date(0), none: () => Object.create(null), callable: () => new Proxy(() => 8, {}) };
+  for (const [name, kind] of Object.entries(kinds)) { way(`make-${name}`, () => tell(make(kind(), {}))); way(`make-here-${name}`, () => { const t = kind(); return tell(new Proxy(t, { get: (o, k, r) => (k === 'x' ? 'trap' : Reflect.get(o, k, o)) })); }); }
+  const all = Object.values(kinds); way('make-mixed', (i) => { const p = make(all[i % all.length](), {}); return [typeof p, i % all.length === 2 ? p() : 0]; });
+  way('make-literal', (i) => { const p = new Proxy({ a: i & 1 }, { get(t, k) { return t[k] + 1; } }); return p.a + p.a; });
+  way('make-array', (i) => { const p = new Proxy([i & 1, 2, 3], {}); p.push(4); return [p.length, p[0], p[3], p.map((x) => x + 1)]; });
+  way('make-wrong', (i) => make(i & 1 ? 1 : {}, i & 2 ? {} : null)); way('make-uncalled', () => Proxy({}, {})); way('make-more', () => new Proxy({ x: 2 }, {}, 5).x); way('make-less', () => new Proxy({}));
+  class D extends Proxy.revocable({}, {}).proxy.constructor { constructor(t) { super(); return new Proxy(this, { get: (o, k) => (k === 'me' ? o === t : o[k]) }); } v = 4; } way('make-from-constructor', () => { const d = new D(1); return [d.v, d.me]; }); }
+
+// Reflect.set with all kinds of receivers
+{ const set = (o, k, v, r) => { 'use strict'; return Reflect.set(o, k, v, r); }, set3 = (o, k, v) => Reflect.set(o, k, v);
+  const targets = { plain: () => ({ a: 1 }), empty: () => ({}), frozen: () => Object.freeze({ a: 1 }), closed: () => Object.preventExtensions({ b: 1 }), fixed: () => Object.defineProperty({}, 'a', { value: 1 }), setter: () => ({ set a(v) { this.b = v; } }), under: () => Object.create({ a: 1 }), underFixed: () => Object.create(Object.freeze({ a: 1 })), array: () => [1, 2], typed: () => new Uint8Array(2) };
+  const handlers = { none: () => ({}), define: () => ({ defineProperty(t, k, d) { t.seen = Object.keys(d).join('-'); return Reflect.defineProperty(t, k, d); } }), own: () => ({ getOwnPropertyDescriptor: () => undefined }), under: () => Object.create({ defineProperty: () => false }) };
+  const show = (o) => JSON.stringify(Object.getOwnPropertyDescriptors(o)).length + JSON.stringify(o);
+  for (const [name, make] of Object.entries(targets)) {
+    const k = name === 'array' || name === 'typed' ? 1 : 'a';
+    way(`set3-${name}`, (i) => { const o = make(); return [set3(o, k, i & 3), show(o)]; }); way(`set-same-${name}`, (i) => { const o = make(); return [set(o, k, i & 3, o), show(o)]; });
+    way(`set-other-${name}`, (i) => { const o = make(), r = { c: 1 }; return [set(o, k, i & 3, r), show(o), show(r)]; }); way(`set-primitive-${name}`, () => set(make(), k, 1, 5));
+    for (const [hn, h] of Object.entries(handlers)) way(`set-${name}-${hn}`, (i) => { const o = make(), p = new Proxy(o, h()); return [set(o, k, i & 3, p), show(o)]; });
+  }
+  way('set-revoked', () => { const o = { a: 1 }, { proxy, revoke } = Proxy.revocable(o, {}); revoke(); return set(o, 'a', 2, proxy); }); way('set-proxy-of-other', () => { const o = { a: 1 }, x = { a: 5 }; return [set(o, 'a', 2, new Proxy(x, {})), o.a, x.a]; });
+  const o = { a: 1 }, h = { set: (t, k, v, r) => Reflect.set(t, k, v, r) }, p = new Proxy(o, h); way('set-late-define', (i) => { if (i === 400) h.defineProperty = (t, k, d) => Reflect.defineProperty(t, k, { value: d.value + 1 }); p.a = i & 7; return o.a - (i & 7); });
+  const list = [], q = new Proxy(list, { get: (t, k, r) => Reflect.get(t, k, r), set: (t, k, v, r) => Reflect.set(t, k, v, r) }); way('set-list', (i) => { q[i % 50] = i & 3; q.push(1); q.length = Math.min(q.length, 60); return [q.length === list.length, q[i % 50] === (i & 3)]; }); }
+
+// a trap that is no part of the function that has the access, which is one of another
+{ const seen = [], q = new Proxy({ a: 1 }, { set: function () { return Reflect.set(...arguments); }, get: function () { return Reflect.get(...arguments); } }), f = (q) => { 'use strict'; let n = 0; try { q.b = null; } catch (e) { seen.push(e.message); } n += q.a; return n; }, g = (...all) => f(...all); way('not-inlined', () => [g(q), seen.length]); }
 
 (async () => {
   const p = new Proxy({ a: 1 }, { get: (t, k) => (k === 'later' ? Promise.resolve(7) : t[k]) });
