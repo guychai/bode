@@ -28,6 +28,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
 | `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
+| `kept_code.blood` | Compiled code that is found again by its text |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
 | `shape.blood` | Object shapes with their tables of keys, and inline caches |
@@ -1485,6 +1486,12 @@ CPU time, one large file loads in half of the time, and what then runs for long 
 - **Tests**: `node tools/cachetest.mjs` (the same output with and without, damaged and exchanged entries, many at a time). `BODE_DEFER=again` packs and loads all code right after it was compiled, `always,again` also lets
   each function wait: the suites have to pass with both.
 
+**The same text again, in one process** (`kept_code.blood`). `vm.compileFunction`, the CommonJS loader, `vm.Script`, `new Function` and indirect `eval` first look whether the same text was compiled in the
+same way: name, parameters, offsets, realm, the place of the call, and what `import()` is resolved against, all compared as they are, not by a sum. If so, its outermost code runs again: new
+functions and classes, but with inline caches and machine code that are warm. ajv's test suite loads 19,425 generated modules of which 4,285 are different. A template engine that makes a function of the same text
+again pays for the search only. The table holds no text of its own and keeps nothing alive but what was of use since the last tidy collection. V8 goes further in three things, which are left as the
+standard has them: there functions of equal texts share the objects of tagged templates, are said to come from where the first was made, and `import()` in them loads what the first one's module would.
+
 ## The library's image
 
 Programs and worker threads do not load `lib/`: they start with an engine that has loaded it, from the executable. `src/library_image.blood` has the format, `src/image_tables.blood`
@@ -1645,6 +1652,10 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
+of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
+nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
+
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
@@ -1698,7 +1709,17 @@ for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_an
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
-frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
+frame (`jit_arrive`), as everything about the function is known there.
+
+What a call costs in a large program is waiting for memory, not work: the closure, its place in the table of functions, and the target of one jump that all calls share are each somewhere else, and
+rarely in the processor's caches. So code that calls a function it knows goes straight to the *door* of its code (`jit_door`), and the check before that needs no memory
+either. Of most functions there is only ever one closure (`FuncProto.closures`, `jit_is_only`), and the number of that one says all: no other object gets it while there is code that
+compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
+functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
+door; a function without code has a door that leads to the interpreter.
+The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
+
+The interpreter honours `Frame.ret`
 as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
@@ -1892,14 +1913,23 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
 Many loops want one value or a few, so what comes before and after costs more than the steps. All of it is shared code in `jit_gen.blood`: the call of a generator function, which
 makes the object and takes the frame away again (`gen_out`), the loop's `[Symbol.iterator]` and `next`, which are pinned (`jit_self_iter`), the first step, the end
 (`gen_end`, which goes back to a jump that every such loop has `AFTER_LAST` bytes behind the place for a value) and the `return()` of a loop that is left (`gen_close`). That one runs
-nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's.
+nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's. `yield*` has none: a generator that waits in one is marked (`SUSP_YIELD_STAR`), which is the interpreter's too.
 `step_in` and `step_out` take the handlers along, so a generator may `yield` within `try` or `for…of`.
 Others step generators in the same way. `[...x]` has a loop of its own for them (`SpreadSteps`, `Collect`); machine code leaves that loop out, as if it were not there, until the function has met a generator
 (`jit_met_spread`), or every function with a spread would be one with a loop, which is not made a part of its callers. `yield*` goes through arrays, strings, maps and sets as `for…of` does
-(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and only calls what a program made itself, whose result objects it hands on unread. `next` called by hand is a
+(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and calls the `next` of what a program made itself. The result objects of that it hands on as they are; but a loop
+that waits for the value gets `value` at once, if the object is an ordinary one with `done` and `value` of its own (`jit_yield_raw`). `next` called by hand is a
 step whose caller wants a result object: `GenState.ended` has `AS_RESULT` then, and `yield` and `return` make the object before they do anything else, so that they can still leave it to the interpreter.
 In the interpreter it is the instruction of the caller that tells what becomes of a value (`gen_give`, `steps_end`). Not stepped are `Array.from`, `new Set` and other natives, and patterns.
 A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
+
+Iterators that a program writes itself are not stepped, but their methods are called like any other function, instead of by a nested run of the interpreter for each `next()`. The instructions
+that walk through something (`GetIter`, `IterStep`, `IterClose`, `IterRegsNext`, `IterRegsClose`, `SpreadSteps`, `StarOwn`) name a place `own`. When the method they need is a closure they put it and
+its receiver on the stack and go there, where an ordinary `Call` follows, then `IterResult` (throws unless that is an object) and the reads of `done` and, if there is more, `value`. So
+machine code can make `next` a part of the loop, and the result object needs no memory then. `next` is read once, at the start; `return` when the loop is left, and not after an error in `next`,
+`done` or `value`. When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
+generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
+objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
@@ -1953,7 +1983,7 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
 of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
 
@@ -2009,6 +2039,7 @@ What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Sl
 **Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
 it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
 Blood's (b_typed.blood), which copies from memory to memory as soon as no code of the program can run between two elements.
+One that machine code has just made has no object to look at while compiling: its shape says of which kind it is (`jit_typed_kind`).
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 

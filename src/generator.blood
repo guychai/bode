@@ -154,13 +154,19 @@ pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) needs {
 priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } fails { SyntaxError } {
     c.compile_expr(arg)?
     let is_ag = c.cur_is_async_gen()
-    let _ = c.emit(if is_ag { Op.GetAsyncIter } else { Op.GetIter })
+    if is_ag { let _ = c.emit(Op.GetAsyncIter) } else {
+        let fi = c.fns.len() - 1
+        let pos = c.fns[fi].cur_pos
+        if c.ast.has_place(arg) { c.set_pos(c.ast.place_of(arg)) }
+        c.emit_get_iter()
+        c.fns[fi].cur_pos = pos
+    }
     let (jcalls, jafter): (u32, u32) = (0, 0)
     if !is_ag {
         // what goes by position: only `throw` and `return` need an iterator
         let jiter = c.emit(Op.Pairs(0))
         let next = c.here()
-        let jend = c.emit(Op.IterStep(0))
+        let jend = c.emit_iter_step()
         let _ = c.emit(Op.Yield(SUSP_YIELD_STAR))
         let _ = c.emit(Op.Dup)
         jcalls = c.emit(Op.JmpIfTrue(0))
@@ -175,16 +181,31 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     let _ = c.emit(Op.Undef)
     let _ = c.emit(Op.Num(0.0))
     let top = c.here()
-    let jstep: u32 = 0
+    let (jstep, jstar, jover): (u32, u32, u32) = (0, 0, 0)
     if !is_ag {
         jstep = c.emit(Op.StarStep { call: 0, done: 0 })
         let _ = c.emit(Op.Yield(SUSP_YIELD_STAR))
         let _ = c.emit(Op.Jmp(top))
+        jstar = c.here()
+        if !c.of_library {
+            let own = c.emit(Op.StarOwn(0))
+            // [iter next result]
+            let _ = c.emit(Op.Call(1))
+            let _ = c.emit(Op.IterResult(1))
+            let _ = c.emit(Op.GetPropKeep(A_DONE))
+            let over = c.emit(Op.JmpIfTrue(0))
+            let _ = c.emit(Op.YieldRaw)
+            let _ = c.emit(Op.Jmp(top))
+            c.patch_here(over)
+            let _ = c.emit(Op.GetProp(A_VALUE))
+            jover = c.emit(Op.Jmp(0))
+            c.patch_here(own)
+        }
         c.patch_here(jcalls)
     }
     let jcall = c.emit(Op.YieldStarCall { ret: 0, nothrow: 0 })
     if is_ag { c.emit_await() }
-    let jcheck = c.emit(Op.YieldStarCheck { done: 0, ret: 0, is_async: is_ag })
+    let jdone = c.emit(Op.YieldStarCheck { done: 0, ret: 0, is_async: is_ag })
     let _ = c.emit(if is_ag { Op.Yield(SUSP_YIELD) } else { Op.YieldRaw })
     if is_ag {
         // AsyncGeneratorUnwrapYieldResumption: a return completion awaits its value first; a
@@ -207,7 +228,7 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     let _ = c.emit(Op.Jmp(top))
     // no throw method: [iter next] -> close the inner iterator, TypeError
     let l_nothrow = c.here()
-    if is_ag { c.emit_async_iter_close() } else { let _ = c.emit(Op.IterClose) }
+    if is_ag { c.emit_async_iter_close() } else { c.emit_iter_close() }
     let _ = c.emit(Op.ThrowIterNoThrow)
     // return completion: [iter next value]; the inner iterator has waited for a value of its own
     let l_ret = c.here()
@@ -219,14 +240,15 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     c.emit_gen_return_path()?
     // done: [iter next value] -> [value]
     let l_done = c.here()
+    if jover != 0 { c.patch_here(jover) }
     let _ = c.emit(Op.Rot3)
     let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
     if !is_ag { c.patch_here(jafter) }
     let fi = c.fns.len() - 1
-    if !is_ag { c.fns[fi].code[jstep.to_u64()] = Op.StarStep { call: jcall, done: l_done } }
+    if !is_ag { c.fns[fi].code[jstep.to_u64()] = Op.StarStep { call: jstar, done: l_done } }
     c.fns[fi].code[jcall.to_u64()] = Op.YieldStarCall { ret: l_ret, nothrow: l_nothrow }
-    c.fns[fi].code[jcheck.to_u64()] = Op.YieldStarCheck { done: l_done, ret: l_returned, is_async: is_ag }
+    c.fns[fi].code[jdone.to_u64()] = Op.YieldStarCheck { done: l_done, ret: l_returned, is_async: is_ag }
 }
 
 /// [iter next] -> []: AsyncIteratorClose for a normal completion.
@@ -570,7 +592,9 @@ priv fn Vm.gen_attach(mut vm: Vm, slot: u64, mode: u8, v: Value) {
 // is like a return. Such a frame is *stepped*.
 
 /// In `GenState.ended`: `next` was called by hand, and gives a result object.
-pub const AS_RESULT: u64 = 2 << 32
+pub const AS_RESULT: u64 = 4 << 32
+/// There too: it was a `yield*`, which hands result objects on as they are.
+pub const AS_STAR: u64 = 2 << 32
 
 /// Whether generator `it` can go on that way for a loop which has `next`, and need not be called.
 pub fn Vm.gen_ready(vm: Vm, it: Value, next: Value) -> bool {
@@ -580,14 +604,14 @@ pub fn Vm.gen_ready(vm: Vm, it: Value, next: Value) -> bool {
     (state == GS_START || state == GS_YIELD) && vm.gens.data[slot].frame.realm == vm.realm
 }
 
-/// Goes on with generator `it`, which is `gen_ready` and gets `v`. With `as_result` it was called by hand, and the caller wants result objects.
-pub fn Vm.gen_enter(mut vm: Vm, it: Value, v: Value, as_result: bool) {
+/// Goes on with generator `it`, which is `gen_ready` and gets `v`. `wants` is AS_RESULT, AS_STAR or, for a loop, 0.
+pub fn Vm.gen_enter(mut vm: Vm, it: Value, v: Value, wants: u64) {
     let slot = vm.gen_slot(it.obj_id())
     vm.gen_attach(slot, 0, v)
     let fi = vm.frames.len() - 1
     vm.frames[fi].entry = false
     vm.frames[fi].ret = 0
-    vm.gens.data[slot].ended = if as_result { AS_RESULT } else { 0 }
+    vm.gens.data[slot].ended = wants
 }
 
 /// `next` of generator `g`, if that and its `[Symbol.iterator]` are the library's: Empty if not.
@@ -626,7 +650,9 @@ pub fn Vm.gen_give(mut vm: Vm, fi: u64, v: Value, susp: u8) needs { Io } fails {
                 // which another `yield*` hands on as it is, after a look at it
                 vm.stack.push(.Num(0.0))
                 vm.stack.push(v)
-                vm.frames[on].pc = call + 1
+                // (behind the call that it would have been)
+                let at = vm.frames[on].code + call
+                vm.frames[on].pc = (if vm.plain_op(at) is .StarOwn(t) { t } else { call }) + 1
                 vm.jit.ended = 0
                 vm.jit.ends = true
                 return
@@ -676,7 +702,7 @@ pub fn Vm.steps_end(mut vm: Vm, g: Value, v: Value) {
     if e != 0 && e <= vm.jit.links.len() { let x = vm.jit_exit(e - 1); vm.jit.ended = vm.jit.place(vm.jit.exits.ready[x].alt) }
     vm.jit.ends = true
     if op is .StarStep { done, .. } { vm.frames[fi].pc = done; vm.stack.push(v); return }
-    if op is .IterStep(t) { vm.frames[fi].pc = t }
+    if op is .IterStep { done: t, .. } { vm.frames[fi].pc = t }
     let n = vm.stack.len()
     vm.stack.truncate(n - 2)
 }
@@ -697,6 +723,7 @@ pub fn Vm.op_yield_star_call(mut vm: Vm, fi: u64, ret: u32, nothrow: u32) needs 
     let next = vm.stack[n - 1]
     let mode = match mode_v { .Num(x) => x, _ => 0.0 }
     if mode == 0.0 {
+        if !vm.is_callable(next) { fail vm.throw_spread_next(it, next) }
         let r = vm.call(next, it, [recv])?
         vm.stack.push(mode_v)
         vm.stack.push(r)
@@ -1291,7 +1318,7 @@ pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, pc: u32, at: u64) {
 /// Notes which exit tells where the loop that steps `g` goes on after the last value.
 pub fn Vm.gen_ends_at(mut vm: Vm, g: u32, at: u64) {
     let slot = vm.gen_slot(g)
-    vm.gens.data[slot].ended = at | (vm.gens.data[slot].ended & AS_RESULT)
+    vm.gens.data[slot].ended = at | (vm.gens.data[slot].ended & (AS_RESULT | AS_STAR))
 }
 
 // ---------------------------------------------------------------- async-from-sync iterator
