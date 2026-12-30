@@ -7,4 +7,5 @@ const server = net.createServer().listen(0, '127.0.0.1', () => {
   console.log(a.look(file, server._handle.fd, 9999), a.work());
   console.log(os.networkInterfaces(), os.availableParallelism(), os.cpus().map((c) => [c.model, c.speed, Object.keys(c.times)]));
   server.close();
+  a.ring((said) => console.log(said));
 });

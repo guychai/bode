@@ -1286,7 +1286,8 @@ Rules:
   with a generation. A wrong one gets `napi_invalid_arg`. (An address that should be the addon's own is believed.)
 - **What addons read behind the API.** koffi looks into the `napi_callback_info` for V8's arguments, and finds the arguments of a call from the first one. So the
   information is a place in a block that can be read and leads to zeros (`napi_info`), and `napi_get_cb_info` puts all arguments side by side, whatever they
-  are and however many were asked for (`napi_place`).
+  are and however many were asked for (`napi_place`). Addons made with napi-rs 1 name their asynchronous work by the address of a text instead of a value, which V8 takes for a
+  small integer (`Vm.napi_resource`).
 - **Handles** of a closed scope stay readable until the next collection. Some addons return a value of a scope they
   closed; it works in V8, so it has to work here.
 - **The bytes of a buffer never move while it lives**, as addons keep their addresses. A resizable buffer gets all its room
@@ -1301,8 +1302,8 @@ Rules:
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
-  like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll and signal, `uv_queue_work`, threads, mutexes and the
+  like, and what it says of the system (`lib/internal/addons_uv.js`). Files, streams, processes and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
 - External strings are copied, which the API allows and reports.
 

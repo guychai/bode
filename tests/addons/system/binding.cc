@@ -36,6 +36,21 @@ static napi_value look(napi_env env, napi_callback_info info) {
   for (size_t i = 0; i < argc; i++) { int fd; napi_get_value_int32(env, a[i], &fd); s += " " + num(uv_guess_handle(fd)); }
   return text(env, s + "\nparallel " + num(uv_available_parallelism()));
 }
+// A thread that asks about the handle before it wakes the loop, as WebRTC does.
+static uv_async_t bell; static uv_thread_t other; static napi_ref heard; static napi_env home; static std::string seen;
+static void closed(uv_handle_t *h) {
+  napi_handle_scope scope; napi_open_handle_scope(home, &scope); napi_value f, u, a; seen += " closed " + num(uv_is_closing(h) != 0);
+  napi_get_reference_value(home, heard, &f); napi_get_undefined(home, &u); a = text(home, seen); napi_call_function(home, u, f, 1, &a, NULL); napi_delete_reference(home, heard); napi_close_handle_scope(home, scope);
+}
+static void rang(uv_async_t *h) { uv_thread_join(&other); seen += " rang " + num(uv_is_closing((uv_handle_t *)h) != 0); uv_close((uv_handle_t *)h, closed); seen += " " + num(uv_is_closing((uv_handle_t *)h) != 0); }
+static void asks(void *) {
+  uv_handle_t *h = (uv_handle_t *)&bell; seen = "closing " + num(uv_is_closing(h) != 0) + " data " + num(uv_handle_get_data(h) == &seen) + " kind " + num(uv_handle_get_type(h)) + " loop " + num(uv_handle_get_loop(h) == bell.loop);
+  if (!uv_is_closing(h)) uv_async_send(&bell);
+}
+static napi_value ring(napi_env env, napi_callback_info info) {
+  size_t n = 1; napi_value f; napi_get_cb_info(env, info, &n, &f, NULL, NULL); napi_create_reference(env, f, 1, &heard); home = env;
+  uv_loop_t *loop; napi_get_uv_event_loop(env, &loop); uv_async_init(loop, &bell, rang); uv_handle_set_data((uv_handle_t *)&bell, &seen); uv_thread_create(&other, asks, NULL); return NULL;
+}
 static void nothing(napi_env, void *) {}
 static void done(napi_env env, napi_status, void *work) { napi_delete_async_work(env, *(napi_async_work *)work); free(work); }
 static napi_value work(napi_env env, napi_callback_info) {
@@ -44,6 +59,6 @@ static napi_value work(napi_env env, napi_callback_info) {
   napi_create_uint32(env, s, &r); return r;
 }
 NAPI_MODULE_INIT() {
-  napi_property_descriptor p[] = { { "look", 0, look, 0, 0, 0, napi_default, 0 }, { "work", 0, work, 0, 0, 0, napi_default, 0 } };
-  napi_define_properties(env, exports, 2, p); return exports;
+  napi_property_descriptor p[] = { { "look", 0, look, 0, 0, 0, napi_default, 0 }, { "work", 0, work, 0, 0, 0, napi_default, 0 }, { "ring", 0, ring, 0, 0, 0, napi_default, 0 } };
+  napi_define_properties(env, exports, 3, p); return exports;
 }
