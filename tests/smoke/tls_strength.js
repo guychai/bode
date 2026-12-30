@@ -51,6 +51,28 @@ async function refusal(bytes) {
   server.close();
   return err.code;
 }
+/** Which of several revocation lists counts, for whom, and which count for nobody. With the space the root is one that may not sign lists. */
+async function lists() {
+  const all = JSON.parse(read('lists.json')), own = { key, cert: read('sha256.pem') };
+  const server = tls.createServer(own, (s) => s.on('error', () => {}).end()).on('tlsClientError', () => {}).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const none = 'UNABLE_TO_GET_CRL', gone = 'CERT_REVOKED';
+  for (const [names, want] of [
+    ['none', 'fine'], ['none ', 'UNSPECIFIED'], ['revoked', gone], ['removed', 'fine'],
+    // the newest counts, or the first of two from the same time, but one that has expired only when there is no other
+    ['none newerRevoked', gone], ['newerRevoked none', gone], ['revoked newerNone', 'fine'], ['none revoked', 'fine'], ['revoked none', gone], ['pastRevoked none', 'fine'], ['pastRevoked', gone],
+    // lists for one kind of certificate, from one place, for some reasons, or signed with another key under the same name
+    ['usersNone', 'fine'], ['usersRevoked', gone], ['authoritiesRevoked', none], ['pointNone', none], ['reasonsNone', none], ['otherKey', none], ['otherKey revoked', gone], ['authoritiesRevoked none', 'fine'],
+    // one with something critical in it that is not understood comes last; what the root says of itself is not asked
+    ['odd', 'UNSPECIFIED'], ['odd revoked', gone], ['rootRevoked', 'fine'],
+  ]) {
+    const s = tls.connect({ port: server.address().port, host: '127.0.0.1', servername: 'a.test', ca: names === 'none ' ? ca : all.signer, crl: names.trim().split(' ').map((x) => all[x]) });
+    const got = await new Promise((resolve) => { s.on('secureConnect', () => resolve('fine')).on('error', (e) => resolve(e.code)); });
+    s.destroy();
+    assert.deepStrictEqual([names, got], [names, want]);
+  }
+  server.close();
+}
 const head = (type, n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); b[0] = type; return b; };
 const record = (data) => Buffer.concat([Buffer.from([22, 3, 1, data.length >> 8, data.length & 255]), data]);
 async function messages() {
@@ -89,6 +111,7 @@ async function keysFromElsewhere() {
 
 (async () => {
   await signatures();
+  await lists();
   await messages();
   await keysFromElsewhere();
   console.log('ok');
