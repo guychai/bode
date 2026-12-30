@@ -196,7 +196,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 583] = [0; 583]
+    words: [u64; 585] = [0; 585]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -316,8 +316,15 @@ pub struct JitState {
     fun_of: Map<u32, u32> = Map.new()
     /// Functions that were made in more than one outermost scope.
     roams: Set<u32> = Set.new()
+    /// Functions that spread generators into arrays.
+    spreads: Set<u32> = Set.new()
     /// Functions whose numbers are in machine code of others, which compares them. Whoever writes such a number adds it here.
     known: Set<u32> = Set.new()
+    /// By function: where machine code goes that calls it, and whether there is such code (`Vm.jit_door`).
+    doors: Map<u32, (u64, bool)> = Map.new()
+    /// Room for doors of functions that have no code yet: from here up to there.
+    next_door: u64 = 0
+    last_door: u64 = 0
     /// By the number of its code: the class that was met last where machine code was made, and in the upper half how many others were before (`Vm.jit_made_anew`).
     anew: Map<u32, u64> = Map.new()
     room: u64 = 0
@@ -334,6 +341,9 @@ pub struct JitState {
     /// Addresses of the shared pieces of code.
     enter: u64 = 0
     leave: u64 = 0
+    /// The same for exits that lead nowhere else, as those of instructions that the interpreter does. `leave` has to look that up in a table so large that each
+    /// time means to wait for memory.
+    out: u64 = 0
     call: u64 = 0
     /// Where a call goes that the interpreter has to do, and a return whose address is not on the machine's stack.
     missed: u64 = 0
@@ -396,6 +406,7 @@ pub struct JitState {
     equal: u64 = 0
     int32: u64 = 0
     alike: u64 = 0
+    search_list: u64 = 0
     /// BigInts (jit_big.blood).
     big_ops: [u64; 10] = [0; 10]
     /// Strings (jit_text.blood).
@@ -442,7 +453,14 @@ pub struct JitState {
     ends: bool = false
     /// Shared code: a generator goes on, and it waits again (jit_gen.blood).
     step_in: u64 = 0
+    /// The same for `yield*`, and for `next` called by hand.
+    step_star: u64 = 0
+    step_call: u64 = 0
     step_out: u64 = 0
+    star_out: u64 = 0
+    raw_out: u64 = 0
+    /// Makes result objects.
+    result: u64 = 0
     /// Likewise: a generator function gives its generator, a generator is done, and one is not wanted any more.
     gen_out: u64 = 0
     gen_end: u64 = 0
@@ -521,11 +539,12 @@ pub fn Vm.jit_decide(mut vm: Vm, may: bool) {
 }
 
 /// Realm `id` is gone, and its number may be given to another one: code for it, which knows its objects, must not be entered again.
-pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) {
+pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) needs { Io } {
     for i in 0..vm.jit.funs.len() {
         let proto = vm.jit.funs[i].proto
         if vm.jit.funs[i].realm != id || (vm.jit.fun_of.lookup(proto) ?? NONE) != i.to_u32() { continue }
         vm.jit.fun_of.remove(proto)
+        vm.jit_shut_door(proto)
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ENTRY] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_ARRIVE] = 0
         vm.jit.table[proto.to_u64() * JT_WORDS + JT_BEGIN] = 0
@@ -535,7 +554,7 @@ pub fn Vm.jit_forget_realm(mut vm: Vm, id: u32) {
 
 /// Functions were freed, and their numbers may be given to others. Their own machine code is not entered again; if that of another function
 /// has one of the numbers in it (`known`), all is given up.
-pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) {
+pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) needs { Io } {
     let known = false
     if dead.len() > 0 && vm.jit.inner.len() > 0 { vm.jit.inner = Map.new() }
     if dead.len() > 0 && vm.jit.went.len() > 0 { vm.jit.went = Set.new() }
@@ -544,6 +563,8 @@ pub fn Vm.jit_forget_protos(mut vm: Vm, dead: Vec<u32>) {
         let t = p.to_u64() * JT_WORDS
         if t < vm.jit.table.len() { for i in 0..JT_WORDS { vm.jit.table[t + i] = 0 } }
         let _ = vm.jit.fun_of.remove(p)
+        vm.jit_shut_door(p)
+        let _ = vm.jit.doors.remove(p)
         let _ = vm.jit.grown.remove(p)
         let _ = vm.jit.regrown.remove(p)
         let _ = vm.jit.mended.remove(p)
@@ -755,7 +776,7 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.full = false
     vm.jit.turn += 1
     for i in 0..vm.frames.len() { vm.frames[i].ret = 0 }
-    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = 0 }
+    for i in 0..vm.gens.data.len() { vm.gens.data[i].frame.ret = 0; vm.gens.data[i].ended = vm.gens.data[i].ended & (AS_RESULT | AS_STAR) }
     let i = JT_ENTRY
     while i < vm.jit.table.len() {
         vm.jit.table[i] = 0
@@ -776,6 +797,9 @@ pub fn Vm.jit_outdate(mut vm: Vm) {
     vm.jit.fun_of = Map.new()
     vm.jit.known.clear()
     vm.jit.anew.clear()
+    vm.jit.doors = Map.new()
+    vm.jit.next_door = 0
+    vm.jit.last_door = 0
 }
 
 /// The same, and uses its memory again.
@@ -810,7 +834,64 @@ priv fn Vm.jit_drop(mut vm: Vm) needs { Io } {
     vm.jit.used = vm.jit.floor
     vm.jit.names = []
     vm.jit.brands = Set.new()
+    vm.forget_called()
     vm.jit_shared_code()
+}
+
+// ---------------------------------------------------------------- doors
+
+// A call of a function that is not known goes by way of shared code, which waits for memory three times in a large program: for the closure, for its place in the
+// table of functions, and for the processor, which has to guess where one jump goes that all calls share. Machine code that has seen which closure is called
+// goes straight to the code of the function instead, to its door, once it has compared the closure's number. When the function gets other code, or none, a jump
+// is written over the door, so callers need not know.
+
+/// Bytes of a door before there is code: a jump.
+priv const DOOR_BYTES: u64 = 8
+/// So many are made at a time, and that many has a piece of code at least.
+priv const DOORS_MADE: u64 = 256
+priv const DOORS_LEAST: u64 = 64
+
+/// Before a piece of code is begun, as that has to know where it will be.
+pub fn Vm.jit_more_doors(mut vm: Vm) needs { Io } {
+    if vm.jit.writer == 0 || vm.jit.last_door - vm.jit.next_door >= DOORS_LEAST * DOOR_BYTES || vm.jit_space() < 0x100000 { return }
+    let at = vm.jit.room + vm.jit.used
+    let a = Asm.at(at)
+    for _ in 0..DOORS_MADE { a.jmp_to(vm.jit.missed); while a.code.len() % DOOR_BYTES != 0 { a.code.push(0xCC) } }
+    if vm.jit_install(mut a.code) { vm.jit.next_door = at; vm.jit.last_door = at + DOORS_MADE * DOOR_BYTES }
+}
+
+/// Where a call of function `proto` may go, with the closure's address in rdi, the number of its scope in r8, and all else as for `jit_arrive`. 0 if there is no such place.
+pub fn Vm.jit_door(mut vm: Vm, proto: u32) -> u64 {
+    if vm.jit.writer == 0 { return 0 }
+    if vm.jit.doors.lookup(proto) is .Some((at, used)) {
+        if !used { let _ = vm.jit.doors.insert(proto, (at, true)) }
+        return at
+    }
+    let at = vm.jit.next_door
+    if at == vm.jit.last_door { return 0 }
+    vm.jit.next_door = at + DOOR_BYTES
+    let _ = vm.jit.doors.insert(proto, (at, true))
+    at
+}
+
+/// The function has got code, which calls may enter at `to`.
+pub fn Vm.jit_open_door(mut vm: Vm, proto: u32, to: u64) needs { Io } {
+    if vm.jit.writer == 0 { return }
+    let was = false
+    if vm.jit.doors.lookup(proto) is .Some((at, used)) { was = used; if used { vm.jit_turn_door(at, to) } }
+    let _ = vm.jit.doors.insert(proto, (to, was))
+}
+
+/// The code of the function must not be entered any more. Calls are for the interpreter until there is other code.
+pub fn Vm.jit_shut_door(mut vm: Vm, proto: u32) needs { Io } {
+    let .Some((at, used)) = vm.jit.doors.lookup(proto) else { return }
+    if used { vm.jit_turn_door(at, vm.jit.missed) } else { let _ = vm.jit.doors.remove(proto) }
+}
+
+priv fn Vm.jit_turn_door(mut vm: Vm, at: u64, to: u64) needs { Io } {
+    let a = Asm.at(at)
+    a.jmp_to(to)
+    vm.jit_overwrite(at, mut a.code)
 }
 
 // ---------------------------------------------------------------- shared code
@@ -851,6 +932,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.jcc(CC_E, out)
     a.jmp_reg(RCX)
     a.bind(out)
+    vm.jit.out = a.here()
     a.load32(RCX, mem(R12, l.f_locals.to_i32()))
     a.add(RCX, RDX)
     a.store64(mem(R15, l.v_stack + 8), RCX)
@@ -897,7 +979,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.mov32(RAX, RBX)
     a.shr_i(RBX, 32)
     a.mov(RDX, RBX)
-    a.jmp_to(vm.jit.leave)
+    a.jmp_to(vm.jit.out)
     // native: what is at rdx is a native function that Blood has to call, with ecx arguments. (Where a getter is called the exit is for the whole instruction, and
     // tells of fewer values on the stack.) Whoever jumps here has put where it goes on in rsi, and whether this is `new` in rax: 1 or 0.
     vm.jit.native_called = a.here()
@@ -1210,24 +1292,27 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
 
 /// Writes what a call of function `proto` begins with: the frame is made, with all that is known of the function in the code. rdx is the address of
 /// the function on the stack, rdi that of the object, ecx the number of arguments, rbx as in `jit_shared_call`. The code of the function has to follow.
-pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
+/// Gives the address for callers that know the closure (`jit_door`); there are 5 bytes or more in one instruction.
+pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) -> u64 {
     let l = vm.jit.layout
     let p = proto.to_u64()
     let slow = vm.jit.missed
-    if vm.protos[p].is_async {
-        // promise hooks hear of its promise before it begins
-        a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
-        a.jcc_to(CC_NE, slow)
-    }
     let (placed, locals) = (vm.protos[p].args_in_place, vm.protos[p].nlocals)
     let arrow = vm.protos[p].kind == FK_ARROW
     a.cmp16_mi(mem(RDI, l.closure_realm.to_i32()), vm.realm.to_u16())
     a.jcc_to(CC_NE, slow)
     a.cmp32_mi(mem(R15, l.v_realm), vm.realm.to_i32())
     a.jcc_to(CC_NE, slow)
+    a.load32(R8, mem(RDI, l.closure_env.to_i32()))
+    let door = a.here()
     a.load64(RSI, mem(R15, l.v_frames + 8))
     a.cmp_m(RSI, mem(R15, 8))
     a.jcc_to(CC_AE, slow)
+    if vm.protos[p].is_async {
+        // promise hooks hear of its promise before it begins
+        a.cmp64_mi(mem(R15, WORDS_HOOKED * 8), 0)
+        a.jcc_to(CC_NE, slow)
+    }
     // r10: the first local, after the arguments or beginning with them
     if placed > 0 { a.lea(R10, mem(RDX, 32)) } else { a.mov32(R10, RCX); a.shl_i(R10, 4); a.lea(R10, mem_x(RDX, R10, 0, 32)) }
     a.lea(RAX, mem(R10, (locals * 16).to_i32()))
@@ -1265,8 +1350,7 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
     a.load64(RSI, mem(RSP, 0))
     a.store64(mem(R12, l.f_ret.to_i32()), RSI)
     a.store32_i(mem(R12, l.f_proto.to_i32()), proto.to_i32())
-    a.load32(RAX, mem(RDI, l.closure_env.to_i32()))
-    a.store32(mem(R12, l.f_env.to_i32()), RAX)
+    a.store32(mem(R12, l.f_env.to_i32()), R8)
     a.store32_i(mem(R12, l.f_gen.to_i32()), l.undef.to_i32())
     a.store8_i(mem(R12, l.f_construct.to_i32()), 0)
     a.store8_i(mem(R12, l.f_entry.to_i32()), 0)
@@ -1336,6 +1420,7 @@ pub fn Vm.jit_arrive(vm: Vm, mut a: Asm, proto: u32) {
         a.cmp(RCX, RAX)
         a.jcc(CC_B, more)
     }
+    door
 }
 
 /// Room on the machine's stack for the values in registers, in units of 16 bytes.
@@ -1951,7 +2036,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             let leaves = try vm.jit_step(op, fi, e.pc)
             vm.handles.truncate(hmark)
             if leaves? {
-                if resume != 0 && turn == vm.jit.turn && op is .Yield | .YieldRaw | .Await | .GenStart { vm.gen_goes_on(if op is .GenStart { .Obj(vm.gens.last) } else { gen }, e.pc, resume) }
+                if resume != 0 && turn == vm.jit.turn && op is .Yield(_) | .YieldRaw | .Await | .GenStart { vm.gen_goes_on(if op is .GenStart { .Obj(vm.gens.last) } else { gen }, e.pc, resume) }
                 return true
             }
             vm.count_flat()
@@ -1976,7 +2061,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
                 // the code may just have been dropped
                 if turn != vm.jit.turn && vm.frames[fi + 1].ret == to { vm.frames[fi + 1].ret = 0 }
             } else if n == fi {
-                if resume != 0 { if op is .Yield | .YieldRaw { vm.gen_goes_on(gen, e.pc, resume) } else if op is .Await | .GenStart { vm.gen_goes_on(.Obj(vm.gens.last), e.pc, resume) } }
+                if resume != 0 { if op is .Yield(_) | .YieldRaw { vm.gen_goes_on(gen, e.pc, resume) } else if op is .Await | .GenStart { vm.gen_goes_on(.Obj(vm.gens.last), e.pc, resume) } }
                 at = back
             } else { at = 0 }
             if at == 0 { return false }
@@ -2090,7 +2175,10 @@ priv fn Vm.jit_extend(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     let x = vm.jit_exit(id)
     if at == 0 { if vm.jit.log { vm.jit_describe(vm.jit.exits.ready[x]); vm.write_err("jit: nothing for it\n") }; vm.jit.exits.ready[x].done = true } else {
         vm.jit.links[id] = at
-        if vm.jit.writer != 0 && vm.jit.exits.ready[x].coded && vm.jit_space() > 0x80000 { let _ = vm.jit_write_exit(id, at) }
+        let e = vm.jit.exits.ready[x]
+        if vm.jit.writer == 0 {} else if e.coded { if vm.jit_space() > 0x80000 { let _ = vm.jit_write_exit(id, at) } }
+        // a return to a function whose frame was made late
+        else if e.kind == JX_SIDE && e.resume != 0 { vm.jit_turn_door(vm.jit.place(e.resume), at) }
     }
     vm.jit_made(t, vm.frames[fi].proto, vm.jit.exits.ready[x].pc, 2)
     at
@@ -2120,7 +2208,24 @@ priv fn Vm.jit_note(mut vm: Vm, e: JitExit) needs { Units } {
     let op = op_name(e.op)
     if e.kind == JX_STEP && e.op is .Call(argc) && argc != MANY_ARGS {
         // which function of the library
-        if vm.stack[vm.stack.len() - argc.to_u64() - 2] is .Obj(f) { if vm.objs[f.to_u64()].kind is .Native { id, .. } { op = "Call of $id" } }
+        if vm.stack[vm.stack.len() - argc.to_u64() - 2] is .Obj(f) {
+            match vm.objs[f.to_u64()].kind {
+                .Native { id, .. } => op = "Call of $id",
+                .Closure { proto: p, .. } => {
+                    // or which other one, and what it has that machine code could go on with
+                    let q = p.to_u64()
+                    let has = if q * JT_WORDS + JT_ENTRY >= vm.jit.table.len() { "unknown" } else if vm.jit.table[q * JT_WORDS + JT_ENTRY] != 0 { "code" } else { "no code" }
+                    op = "Call to ${vm.str_to_utf8(vm.protos[q].name)}#$q with $has"
+                },
+                _ => {},
+            }
+        }
+    }
+    let fi = vm.frames.len() - 1
+    if e.kind == JX_STEP && e.op is .Return && fi > 0 {
+        // the interpreter goes on there, or a native function that was called there
+        let q = vm.frames[fi - 1].proto.to_u64()
+        op = "Return to ${vm.str_to_utf8(vm.protos[q].name)}#$q at ${vm.frames[fi - 1].pc}"
     }
     let key = "${exit_text(e)} $op in ${vm.str_to_utf8(vm.protos[proto].name)}#$proto at ${e.pc}"
     let n = vm.jit.tally.lookup(key) ?? 0

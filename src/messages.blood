@@ -21,9 +21,9 @@ pub fn Vm.describe(mut vm: Vm, v: Value) -> str needs { Units } {
 
 priv fn Vm.describe_object(mut vm: Vm, from: u32) -> str needs { Units } {
     let o = from
-    // a proxy reads as what is behind it
+    // a proxy reads as what is behind it, and behind one that has been revoked is null
     while vm.objs[o.to_u64()].kind is .Proxy { target, .. } {
-        if target == NONE { return "[object Object]" }
+        if target == NONE { return "null" }
         o = target
     }
     if vm.is_callable(.Obj(o)) {
@@ -78,6 +78,13 @@ pub fn Vm.throw_not_function(mut vm: Vm, v: Value) -> Throw needs { Units } {
     vm.throw_type("$d is not a function")
 }
 
+/// Who reads the property `key` of undefined or null.
+pub fn Vm.throw_unread(mut vm: Vm, v: Value, key: str) -> Throw needs { Units } {
+    if key == "Symbol(Symbol.iterator)" { return vm.throw_not_iterable(v) }
+    let d = vm.describe(v)
+    vm.throw_type("Cannot read properties of $d (reading '$key')")
+}
+
 pub fn Vm.throw_not_iterable(mut vm: Vm, v: Value) -> Throw needs { Units } {
     let d = vm.describe_typed(v)
     vm.throw_type("$d is not iterable (cannot read property Symbol(Symbol.iterator))")
@@ -94,6 +101,12 @@ pub fn Vm.throw_tdz(mut vm: Vm, name: u32) -> Throw needs { Units } {
 pub fn Vm.throw_receiver(mut vm: Vm, method: str, this: Value) -> Throw needs { Units } {
     let d = vm.describe(this)
     vm.throw_type("Method $method called on incompatible receiver $d")
+}
+
+/// The same for the native function `f` of what `owner` names: it knows its own name.
+pub fn Vm.throw_receiver_of(mut vm: Vm, owner: str, f: u32, this: Value) -> Throw needs { Units } {
+    let n = if f != NONE && vm.own_data_at(f, .Atom(A_NAME)) is .Str(s) { vm.str_to_utf8(s) } else { "" }
+    if n.starts_with("get ") { vm.throw_receiver("get $owner.${n[4..n.len()]}", this) } else { vm.throw_receiver("$owner.$n", this) }
 }
 
 /// "[object Array]" for arrays, "object '#<Foo>'" and "string 'abc'" for a failed assignment.
@@ -329,7 +342,7 @@ priv fn Vm.read_site(vm: Vm, mut site: SiteText) needs { Stack } {
         _ => {
             // an array pattern in a pattern has the position of the outer one
             let from = vm.protos[pi].code_at.to_u64()
-            for i in 0..site.pc.to_u64() { if vm.protos[pi].pos[i] == pos && vm.code[from + i] is .GetIter { return } }
+            for i in 0..site.pc.to_u64() { if vm.protos[pi].pos[i] == pos && vm.code[from + i] is .GetIter(_) { return } }
             a.read_iterated(at, mut site)
         },
     }
@@ -381,6 +394,24 @@ priv fn Ast.read_callee(a: Ast, at: u32, mut site: SiteText) {
     }
 }
 
+/// Whether V8 notes a place for expression `e` itself: then an error of `yield* e` speaks of that, otherwise of the value.
+pub fn Ast.has_place(a: Ast, e: u32) -> bool {
+    match a.node(e) {
+        .Paren(x) => a.has_place(x),
+        .Unary { op, .. } => op == P_MINUS || op == P_PLUS || op == P_TILDE,
+        n => n is .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Call { .. } | .New { .. } | .TaggedTemplate { .. } | .Binary { .. } | .Assign { .. } | .Update { .. } | .Seq(_) | .Yield { .. },
+    }
+}
+
+/// The part of `e` whose place V8 notes.
+pub fn Ast.place_of(a: Ast, e: u32) -> u32 {
+    match a.node(e) {
+        .Paren(x) => a.place_of(x),
+        .Seq(l) => a.place_of(a.item(l, l.len - 1)),
+        _ => e,
+    }
+}
+
 /// `e` if there is an item `...e` in the list.
 priv fn Ast.spread_item(a: Ast, l: List, e: u32) -> u32 {
     for i in 0..l.len {
@@ -407,9 +438,9 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
             },
             .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
             .Yield { arg, delegate: true } => {
-                if a.pos(arg) != at && a.nodes[i].pos != at { continue }
+                if a.pos(a.place_of(arg)) != at && a.nodes[i].pos != at { continue }
                 site.text = "yield* $PART"
-                site.form = 1
+                site.form = if site.what == SITE_ITERATED && !a.has_place(arg) { 0 } else { 1 }
                 return
             },
             .Call { .. } | .New { .. } => {
@@ -428,8 +459,9 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
         if e == NONE || a.pos(e) != at { continue }
         // of `a?.b` V8 finds no text, and then none for the loop or the pattern either
         if a.node(e) is .OptChain(_) && a.nodes[i].n is .ForOf { .. } | .Declarator { .. } { return }
-        if a.node(e) is .Call { callee, .. } {
-            if !result { return }
+        if a.node(e) is .Call { callee, .. } | .New { callee, .. } {
+            // (of a pattern V8 names what is behind `new`, but not what is called)
+            if !result && a.node(e) is .Call { .. } { return }
             site.form = 2
             site.text = expr_text(a, if site.what == SITE_ASYNC_ITERATED { e } else { callee })
             return
@@ -490,6 +522,26 @@ pub fn Vm.throw_callee(mut vm: Vm, f: Value, construct: bool) -> Throw needs { S
     }
 }
 
+/// What a proxy that is called has as its trap `v`, and is no function: Node names what is called at this place, or if a native calls it, the type of the trap.
+pub fn Vm.throw_wrong_trap(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
+    let n = vm.frames.len()
+    if n == 0 || vm.frames[n - 1].pc == 0 { return vm.throw_not_function(v) }
+    let k = vm.natives.len()
+    if k > 0 && vm.natives[k - 1].at.to_u64() == n {
+        let id = vm.natives[k - 1].id
+        if id != N_FUNCTION_CALL && id != N_FUNCTION_APPLY && id != N_REFLECT && id != N_REFLECT + 1 { return vm.throw_not_function(v) }
+    }
+    let news = match vm.code[vm.protos[vm.frames[n - 1].proto.to_u64()].code_at.to_u64() + vm.frames[n - 1].pc.to_u64() - 1] {
+        .Call(_) | .CallSpread => false,
+        .New(_) | .NewSpread => true,
+        _ => return vm.throw_not_function(v),
+    }
+    let at = vm.source_site(if news { SITE_NEW } else { SITE_CALLEE })
+    if vm.sites[at].form != 1 { return vm.throw_not_function(v) }
+    let text = vm.sites[at].text
+    vm.throw_type("$text is not a function")
+}
+
 /// "xs is not iterable" for the expression being iterated.
 pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let at = vm.source_site(SITE_ITERATED)
@@ -501,6 +553,21 @@ pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, s
         _ => if v.is_nullish() {
             vm.throw_type("$text is not iterable (cannot read property ${if v is .Null { "null" } else { "undefined" }})")
         } else { vm.throw_type("Spread syntax requires ...iterable[Symbol.iterator] to be a function") },
+    }
+}
+
+/// An iterable `v` is spread, or gone through by `yield*`, whose iterator has no function `next`, but `next`.
+pub fn Vm.throw_spread_next(mut vm: Vm, v: Value, next: Value) -> Throw needs { Stack, Native, std.Unsafe } {
+    let at = vm.source_site(SITE_ITERATED)
+    if vm.sites[at].form is 1 | 2 { vm.throw_iterated(v) } else { vm.throw_not_function(next) }
+}
+
+/// Whether the `IterStep` that frame `fi` has just begun is that of a spread in a list.
+pub fn Vm.is_spread_step(vm: Vm, fi: u64) -> bool {
+    let at = vm.frames[fi].code + vm.frames[fi].pc
+    match vm.plain_op(at) {
+        .Jmp(t) => vm.plain_op(vm.frames[fi].code + t) is .Collect,
+        op => op is .Collect,
     }
 }
 

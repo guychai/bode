@@ -462,7 +462,7 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     let env = vm.frames[fi].env
     vm.keep_env(env)
     let o = vm.new_function(closure(p, vm.realm, env, this_val, nt, home), fp, .Num(vm.protos[pi].length.to_f64()), .Str(vm.protos[pi].name))
-    vm.protos[pi].made = o
+    vm.note_closure(pi, o)
     if kind == FK_NORMAL && !vm.protos[pi].is_async && !vm.protos[pi].is_generator {
         let proto_obj = vm.new_object()
         vm.push_prop(proto_obj, Prop { key: .Atom(A_CONSTRUCTOR), value: .Obj(o), setter: NONE, flags: F_HIDDEN })
@@ -470,6 +470,13 @@ pub fn Vm.make_closure(mut vm: Vm, p: u32) -> u32 {
     }
     if vm.protos[pi].is_generator { vm.add_generator_prototype(o, p) }
     o
+}
+
+/// Closure `o` of function `pi` was just made.
+@inline
+pub fn Vm.note_closure(mut vm: Vm, pi: u64, o: u32) {
+    vm.protos[pi].made = o
+    if vm.protos[pi].closures < 2 { vm.protos[pi].closures += 1 }
 }
 
 /// Some living closure of function `p`, or NONE: what the next one will look like.
@@ -1415,7 +1422,42 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .ArraySpread => {
             let src = vm.pop()
             let .Obj(a) = vm.top() else { return false }
+            // (machine code made before this function had met one)
+            if vm.gen_kind(src) == GK_GEN && pc > 0 && vm.plain_op(vm.frames[fi].code + pc - 1) is .Jmp(_) { vm.jit_met_spread() }
             vm.spread_into(a, src)?
+        },
+        .SpreadSteps { plain: t, own } => {
+            let plain = if vm.top() is .Obj(o) { vm.objs[o.to_u64()].kind is .Ordinary } else { false }
+            let m = if plain && own != vm.frames[fi].pc { vm.closure_method(vm.top(), .Sym(SYM_ITERATOR)) } else { NONE }
+            if m != NONE {
+                vm.jit_met_spread()
+                let n = vm.stack.len()
+                vm.stack.push(vm.stack[n - 1])
+                vm.stack[n - 1] = .Obj(m)
+                vm.frames[fi].pc = own
+                return false
+            }
+            let next = if vm.gen_kind(vm.top()) == GK_GEN && !vm.dbg.on && !vm.prof.cpu { vm.gen_next_of(vm.top().obj_id()) } else { Value.Empty }
+            if next is .Empty { vm.frames[fi].pc = t } else {
+                vm.jit_met_spread()
+                vm.stack.push(next)
+            }
+        },
+        .Pairs(t) => { if !(vm.stack[vm.stack.len() - 2] is .Num(_)) { vm.frames[fi].pc = t } },
+        .StarStep { call, .. } => {
+            let n = vm.stack.len()
+            let (it, v) = (vm.stack[n - 4], vm.stack[n - 2])
+            if vm.stack[n - 1] is .Num(mode) && mode == 0.0 && vm.gen_ready(it, vm.stack[n - 3]) {
+                vm.stack.truncate(n - 2)
+                vm.gen_enter(it, v, AS_STAR)
+            } else { vm.frames[fi].pc = call }
+        },
+        .Collect => {
+            let v = vm.pop()
+            let n = vm.stack.len()
+            let .Obj(a) = vm.stack[n - 3] else { return false }
+            vm.array_push(a, v)
+            vm.maybe_gc()
         },
         .DefineProp(at) => {
             vm.recode(fi, pc, .DefinePropSeen(at))
@@ -1718,6 +1760,12 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 if vm.objs[f.to_u64()].kind is .Native { id, .. } && stand_place(id) != 255 {
                     let g = vm.stand_in(f, id, base, argc.to_u64())
                     if g != NONE { vm.stack[base] = .Obj(g) }
+                } else if vm.objs[f.to_u64()].kind is .Native { id, realm, .. } && id == N_GENERATOR && realm.to_u32() == vm.realm && vm.gen_ready(vm.stack[base + 1], .Obj(f)) {
+                    let v = if argc > 0 { vm.stack[base + 2] } else { Value.Undef }
+                    let it = vm.stack[base + 1]
+                    vm.stack.truncate(base + 2)
+                    vm.gen_enter(it, v, AS_RESULT)
+                    return false
                 }
             }
             vm.call_op(base, argc.to_u64(), false, .Undef)?
@@ -1760,7 +1808,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let g = vm.frames[fi].gen
             let result = vm.do_return(r)?
             if is_entry { vm.result = result; return true }
-            if g is .Obj(_) { vm.steps_end(g); vm.gen_left(g); return false }
+            if g is .Obj(_) { vm.steps_end(g, result); vm.gen_left(g); return false }
             vm.stack.push(result)
         },
         .ReturnAsync => {
@@ -1802,10 +1850,10 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 vm.stack.push(k)
             }
         },
-        .GetIter | .GetIterObject => {
+        .GetIter(_) | .GetIterObject => {
             let o = vm.pop()
             if o.is_nullish() { fail vm.throw_iterated(o) }
-            if op is .GetIter && vm.raw_start(o) {
+            if op is .GetIter(_) && vm.raw_start(o) {
                 vm.stack.push(.Num(0.0))
                 vm.stack.push(o)
                 return false
@@ -1813,16 +1861,25 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let (it, next) = if vm.library_iterates(o) { vm.own_iterator(o)? } else {
                 let m = vm.get_here(o, .Sym(SYM_ITERATOR))?
                 if !vm.is_callable(m) { fail vm.throw_iterated(o) }
+                if op is .GetIter(own) && own != vm.frames[fi].pc && vm.is_closure(m) {
+                    vm.jit_met_spread()
+                    vm.stack.push(m)
+                    vm.stack.push(o)
+                    vm.frames[fi].pc = own
+                    return false
+                }
                 vm.iterator_from(o, m)?
             }
             vm.stack.push(it)
             vm.stack.push(next)
         },
-        .IterStep(t) => {
+        .IterStep { done: t, own } => {
             let n = vm.stack.len()
             let it = vm.stack[n - 2]
             let next = vm.stack[n - 1]
-            if vm.gen_enter(it, next) { return false }
+            if vm.gen_ready(it, next) { vm.gen_enter(it, .Undef, 0); return false }
+            if own != vm.frames[fi].pc && vm.is_closure(next) && it is .Obj(_) { vm.jit_met_spread(); vm.frames[fi].pc = own; return false }
+            if !(it is .Num(_)) && !vm.is_callable(next) && vm.is_spread_step(fi) { fail vm.throw_spread_next(it, next) }
             let r = if it is .Num(_) { vm.raw_step(n - 2)? } else { vm.iter_step(it, next)? }
             if r is .Empty {
                 let _ = vm.pop()
@@ -1832,10 +1889,14 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
                 vm.stack.push(r)
             }
         },
-        .IterClose => {
+        .IterResult(k) => if !(vm.top() is .Obj(_)) {
+            if k == 0 { fail vm.throw_type("Result of the Symbol.iterator method is not an object") }
+            fail vm.throw_type("Iterator result ${vm.describe(vm.top())} is not an object")
+        },
+        .IterClose(own) => {
             let next = vm.pop()
             let it = vm.pop()
-            vm.pair_close(it, next)?
+            if vm.op_iter_close(it, next, own != vm.frames[fi].pc)? { vm.frames[fi].pc = own }
         },
         .IterCloseQuiet => {
             let next = vm.pop()
@@ -1961,7 +2022,7 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             if was_entry { vm.result = g; return true }
             vm.stack.push(g)
         },
-        .Yield => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD); vm.result = .Empty; return true },
+        .Yield(susp) => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, susp)?; return false }; vm.gen_suspend(fi, v, susp); vm.result = .Empty; return true },
         .YieldRaw => { let v = vm.pop(); if vm.is_stepped(fi) { vm.gen_give(fi, v, SUSP_YIELD_RAW)?; return false }; vm.gen_suspend(fi, v, SUSP_YIELD_RAW); vm.result = .Empty; return true },
         .Await => { let v = vm.pop(); if vm.await_passes(fi, v) { return false }; if !vm.frames[fi].entry && !vm.protos[pi].is_generator { vm.await_first(fi, v); return false }; vm.gen_suspend(fi, v, SUSP_AWAIT); vm.result = .Empty; return true },
         .ResumeMode(t) => {
@@ -1975,6 +2036,16 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
             let v = vm.pop()
             let target = vm.frames[fi].locals.to_u64() + vm.protos[pi].nlocals.to_u64() + n.to_u64()
             if vm.stack.len() > target { vm.stack.truncate(target) }
+            vm.stack.push(v)
+        },
+        .StarOwn(t) => {
+            let n = vm.stack.len()
+            let next = vm.stack[n - 3]
+            if !(vm.stack[n - 1] is .Num(mode) && mode == 0.0) || !vm.is_closure(next) { vm.frames[fi].pc = t; return false }
+            vm.jit_met_spread()
+            let (it, v) = (vm.stack[n - 4], vm.stack[n - 2])
+            vm.stack[n - 2] = next
+            vm.stack[n - 1] = it
             vm.stack.push(v)
         },
         .YieldStarCall { ret, nothrow } => vm.op_yield_star_call(fi, ret, nothrow)?,
@@ -2050,11 +2121,14 @@ pub fn Vm.exec_op(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } fai
         .TryStartBelow(t) => {
             vm.handlers.push(Handler { frame: fi.to_u32(), pc: t, sp: (vm.stack.len() - 1).to_u32(), env: vm.frames[fi].env })
         },
-        .IterRegsNext(s) => vm.op_iter_regs_next(vm.frames[fi].locals.to_u64() + s.to_u64())?,
+        .IterRegsNext { slot, own } => {
+            let at = vm.frames[fi].locals.to_u64() + slot.to_u64()
+            if own != vm.frames[fi].pc && vm.op_iter_regs_own(at) { vm.frames[fi].pc = own } else { vm.op_iter_regs_next(at)? }
+        },
         .IterRegsRest(s) => vm.op_iter_regs_rest(vm.frames[fi].locals.to_u64() + s.to_u64())?,
-        .IterRegsClose(s) => {
-            let at = vm.frames[fi].locals.to_u64() + s.to_u64()
-            vm.pair_close(vm.stack[at], vm.stack[at + 1])?
+        .IterRegsClose { slot, own } => {
+            let at = vm.frames[fi].locals.to_u64() + slot.to_u64()
+            if vm.op_iter_close(vm.stack[at], vm.stack[at + 1], own != vm.frames[fi].pc)? { vm.frames[fi].pc = own }
         },
         .IterRegsCloseQuiet(s) => {
             let at = vm.frames[fi].locals.to_u64() + s.to_u64()
@@ -2133,10 +2207,10 @@ priv fn Vm.call_direct(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Th
     vm.stack.push(r)
 }
 
-/// Function.prototype.call and apply, Reflect.apply and bound functions: puts the function they call and its
+/// Function.prototype.call and apply, Reflect.apply, bound functions and proxies: puts the function they call and its
 /// arguments on the stack instead, so that it runs as if called directly. Gives the number of
 /// arguments; None, with nothing changed, for other functions and unusual arguments.
-priv fn Vm.unwrap_call(mut vm: Vm, base: u64, argc: u64) -> Option<u64> {
+priv fn Vm.unwrap_call(mut vm: Vm, base: u64, argc: u64) -> Option<u64> needs { Units } {
     let .Obj(fo) = vm.stack[base] else { return .None }
     let this = vm.stack[base + 1]
     match vm.objs[fo.to_u64()].kind {
@@ -2180,6 +2254,16 @@ priv fn Vm.unwrap_call(mut vm: Vm, base: u64, argc: u64) -> Option<u64> {
             vm.push_list(fo)
             vm.stack.append_copy(args)
             .Some(vm.stack.len() - base - 2)
+        },
+        .Proxy { callable: true, target, handler, .. } => {
+            // (`trap_known` lets nothing through that a program would notice)
+            if target == NONE || handler == NONE { return .None }
+            let .Some((trap, _, _)) = vm.trap_known(handler, A_APPLY) else { return .None }
+            if trap == NONE { vm.stack[base] = .Obj(target); return .Some(argc) }
+            let list = vm.new_array(vm.stack.slice(base + 2, base + 2 + argc))
+            vm.stack.truncate(base)
+            for v in [Value.Obj(trap), .Obj(handler), .Obj(target), this, .Obj(list)] { vm.stack.push(v) }
+            .Some(3)
         },
         _ => .None,
     }
@@ -2385,7 +2469,7 @@ pub fn Vm.get_elem(mut vm: Vm, o: Value, key: Value) -> Value needs { Io } fails
     }
     if o.is_nullish() {
         let kd = vm.describe(key)
-        fail vm.throw_type("Cannot read properties of ${vm.describe(o)} (reading '$kd')")
+        fail vm.throw_unread(o, kd)
     }
     let k = vm.to_property_key_beside(key, o, .Undef)?
     vm.get_v(o, k)?
@@ -2582,6 +2666,7 @@ pub fn Vm.spread_into(mut vm: Vm, a: u32, src: Value) needs { Io } fails { Throw
         if !vm.is_callable(m) { fail vm.throw_iterated(src) }
         vm.iterator_from(src, m)?
     }
+    if !vm.is_callable(next) { fail vm.throw_spread_next(src, next) }
     vm.handles.push(it)
     vm.handles.push(next)
     loop {
@@ -2650,6 +2735,19 @@ pub fn Vm.get_iterator(mut vm: Vm, o: Value) -> (Value, Value) needs { Io } fail
     vm.iterator_from(o, m)?
 }
 
+/// Whether `v` is a function that a program wrote.
+@inline
+pub fn Vm.is_closure(vm: Vm, v: Value) -> bool { v is .Obj(o) && vm.objs[o.to_u64()].kind is .Closure { .. } }
+
+/// Method `k` of `o` if that is a function that a program wrote and reading it does nothing that would be noticed, otherwise NONE.
+pub fn Vm.closure_method(mut vm: Vm, v: Value, k: PropKey) -> u32 needs { Units } {
+    let .Obj(o) = v else { return NONE }
+    let .Some((h, at)) = vm.locate_key(o, k) else { return NONE }
+    if at == IC_ABSENT || at & IC_ACCESSOR != 0 { return NONE }
+    let m = vm.prop_value((if h == NONE { o } else { h }).to_u64(), at.to_u64())
+    if vm.is_closure(m) { m.obj_id() } else { NONE }
+}
+
 /// GetIteratorFromMethod.
 pub fn Vm.iterator_from(mut vm: Vm, o: Value, m: Value) -> (Value, Value) needs { Io } fails { Throw } {
     let it = vm.call(m, o, [])?
@@ -2696,7 +2794,25 @@ pub fn Vm.iter_close(mut vm: Vm, it: Value) needs { Io } fails { Throw } {
     if it is .Undef { return }
     let ret = vm.get_v(it, .Atom(A_RETURN))?
     if ret.is_nullish() { return }
-    if !vm.is_callable(ret) { fail vm.throw_type("iterator.return is not a function") }
+    vm.iter_close_by(it, ret)?
+}
+
+/// Ends a loop or a pattern: true if [return iter] is on the stack now for a call, as a program wrote that method and the code has a place for it (`own`).
+@inline(never)
+priv fn Vm.op_iter_close(mut vm: Vm, it: Value, next: Value, own: bool) -> bool needs { Io } fails { Throw } {
+    if !(it is .Obj(_)) || vm.gen_kind(it) == GK_GEN { vm.pair_close(it, next)?; return false }
+    let ret = vm.get_v(it, .Atom(A_RETURN))?
+    if ret.is_nullish() { return false }
+    if !own || !vm.is_closure(ret) { vm.iter_close_by(it, ret)?; return false }
+    vm.jit_met_spread()
+    vm.stack.push(ret)
+    vm.stack.push(it)
+    true
+}
+
+/// The same with the method `return`.
+priv fn Vm.iter_close_by(mut vm: Vm, it: Value, ret: Value) needs { Io } fails { Throw } {
+    if !vm.is_callable(ret) { fail vm.throw_not_function(ret) }
     let r = vm.call(ret, it, [])?
     if !(r is .Obj(_)) { fail vm.throw_type("Iterator result ${vm.describe(r)} is not an object") }
 }

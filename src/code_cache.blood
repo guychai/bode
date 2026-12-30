@@ -1,0 +1,775 @@
+/// Compiled code as bytes, for the compile cache (lib/internal/compile_cache.js) and `cachedData` of `vm.Script`.
+///
+/// What a script has compiled so far is packed: its functions with their instructions, those that nobody has called yet with their description only, and, for
+/// these, what the compiler kept of the script (defer.blood). Names, functions, side tables and import cells are numbers in the tables of the Vm, which are others in
+/// each process, so they are written as numbers within the packed code, and put into the tables anew when it is loaded. The compiler is made again only when a
+/// function is called that had not been compiled: in a program that does the same as the last time, there is none.
+///
+/// The instructions are those that the compiler made, without what the interpreter found out about them.
+///
+/// Packed code is only for the build that made it, for the same text and the same options. Its head says which, and has a sum of all that follows, so that damage
+/// is found before anything is believed. That is no protection against malice: whoever may write such a file can make the program do anything, as in Node.
+namespace bode
+
+const CODE_MAGIC: u64 = 0x31454F4345444F42
+/// The magic, the build, a sum of the text, and one of all that follows.
+priv const CODE_HEAD: u64 = 32
+
+/// What `code_fits` finds.
+pub const CODE_FITS: u8 = 0
+pub const CODE_OTHER_BUILD: u8 = 1
+pub const CODE_OTHER_TEXT: u8 = 2
+pub const CODE_DAMAGED: u8 = 3
+
+/// A sum of bytes, by eight at a time.
+@overflow(wrap)
+pub fn code_sum(b: [u8]) -> u64 {
+    let sum: u64 = 0xCBF29CE484222325 ^ b.len()
+    let n = b.len() & ~7
+    let i: u64 = 0
+    while i < n {
+        let w = b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24)
+            | (b[i + 4].to_u64() << 32) | (b[i + 5].to_u64() << 40) | (b[i + 6].to_u64() << 48) | (b[i + 7].to_u64() << 56)
+        sum = (sum ^ w) * 0x9E3779B97F4A7C15
+        sum = sum ^ (sum >> 32)
+        i += 8
+    }
+    while i < b.len() { sum = (sum ^ b[i].to_u64()) * 0x100000001B3; i += 1 }
+    sum ^ (sum >> 29)
+}
+
+/// A checksum of the units of a text, to see whether a file has changed: without making its bytes, and four units at a time.
+@overflow(wrap)
+pub fn units_sum(t: [u16]) -> u32 {
+    let sum: u64 = 0xCBF29CE484222325 ^ t.len()
+    let n = t.len() & ~3
+    let i: u64 = 0
+    while i < n {
+        sum = (sum ^ (t[i].to_u64() | (t[i + 1].to_u64() << 16) | (t[i + 2].to_u64() << 32) | (t[i + 3].to_u64() << 48))) * 0x9E3779B97F4A7C15
+        sum = sum ^ (sum >> 32)
+        i += 4
+    }
+    while i < t.len() { sum = (sum ^ t[i].to_u64()) * 0x100000001B3; i += 1 }
+    ((sum ^ (sum >> 29) ^ (sum >> 32)) & 0xFFFFFFFF).to_u32()
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// Writes packed code: numbers in the tables of the Vm become numbers within it.
+priv struct Packer {
+    out: Vec<u8> = []
+    /// Atoms, in the order in which they were met, and where each is.
+    atoms: Vec<u32> = []
+    atom_at: Map<u32, u32> = Map.new()
+    protos: Vec<u32> = []
+    proto_at: Map<u32, u32> = Map.new()
+    lang: LangTables = LangTables {}
+    /// The first import cell of a module.
+    cells: u32 = 0
+}
+
+/// Reads it: `atoms` are those of this Vm, and functions start at `protos`.
+priv struct Unpacker { at: u64, atoms: Vec<u32> = [], protos: u32 = 0, cells: u32 = 0 }
+
+@inline
+priv fn Packer.num(mut p: Packer, x: u32) { put_num(mut p.out, x) }
+/// A number that may be NONE.
+@inline @overflow(wrap)
+priv fn Packer.maybe(mut p: Packer, x: u32) { put_num(mut p.out, x + 1) }
+priv fn Packer.flags(mut p: Packer, all: [bool]) {
+    let x: u32 = 0
+    for i in 0..all.len() { if all[i] { x = x | (1u32 << i.to_u32()) } }
+    p.num(x)
+}
+priv fn Packer.bytes(mut p: Packer, b: Vec<u8>) { p.num(b.len().to_u32()); p.out.append_copy(b) }
+priv fn Packer.nums(mut p: Packer, all: Vec<u32>) { p.num(all.len().to_u32()); for x in all { p.maybe(x) } }
+/// Numbers that go up, or nearly.
+priv fn Packer.steps(mut p: Packer, all: Vec<u32>) {
+    p.num(all.len().to_u32())
+    let before: u32 = 0
+    for x in all { put_diff(mut p.out, x, before); before = x }
+}
+
+/// The number of atom `a` in the packed code. The names of private bindings stay marked as such (`priv_binding`).
+priv fn Packer.atom_id(mut p: Packer, a: u32) -> u32 {
+    if a == NONE { return NONE }
+    if a >= priv_binding(0) { return priv_binding(p.atom_id(a - priv_binding(0))) }
+    if p.atom_at.lookup(a) is .Some(i) { return i }
+    let i = p.atoms.len().to_u32()
+    p.atoms.push(a)
+    p.atom_at.insert(a, i)
+    i
+}
+priv fn Packer.atom(mut p: Packer, a: u32) { let i = p.atom_id(a); p.maybe(i) }
+priv fn Packer.atom_list(mut p: Packer, all: Vec<u32>) { p.num(all.len().to_u32()); for a in all { p.atom(a) } }
+priv fn Packer.proto_id(p: Packer, i: u32) -> u32 { if i == NONE { NONE } else { p.proto_at.lookup(i) ?? NONE } }
+
+@inline
+priv fn Unpacker.num(mut u: Unpacker, b: Vec<u8>) -> u32 { read_num(b, mut u.at) }
+@inline @overflow(wrap)
+priv fn Unpacker.maybe(mut u: Unpacker, b: Vec<u8>) -> u32 { read_num(b, mut u.at) - 1 }
+priv fn Unpacker.bytes(mut u: Unpacker, b: Vec<u8>) -> Vec<u8> {
+    let n = u.num(b).to_u64()
+    u.at += n
+    b[u.at - n..u.at].to_vec()
+}
+priv fn Unpacker.nums(mut u: Unpacker, b: Vec<u8>) -> Vec<u32> {
+    let n = u.num(b).to_u64()
+    if n == 0 { return [] }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(u.maybe(b)) }
+    out
+}
+priv fn Unpacker.steps(mut u: Unpacker, b: Vec<u8>) -> Vec<u32> {
+    let n = u.num(b).to_u64()
+    if n == 0 { return [] }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let before: u32 = 0
+    for _ in 0..n { before = read_diff(b, mut u.at, before); out.push(before) }
+    out
+}
+/// The atom that has number `i` in the packed code.
+@inline
+priv fn Unpacker.atom_of(u: Unpacker, i: u32) -> u32 {
+    if i == NONE { NONE } else if i >= priv_binding(0) { priv_binding(u.atoms[(i - priv_binding(0)).to_u64()]) } else { u.atoms[i.to_u64()] }
+}
+@inline
+priv fn Unpacker.atom(mut u: Unpacker, b: Vec<u8>) -> u32 { let i = u.maybe(b); u.atom_of(i) }
+priv fn Unpacker.atom_list(mut u: Unpacker, b: Vec<u8>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for _ in 0..u.num(b) { out.push(u.atom(b)) }
+    out
+}
+
+/// Texts of names: twice the length, and one more if it has characters of two bytes.
+priv fn Packer.text(mut p: Packer, t: [u16]) {
+    let wide = false
+    for c in t { if c > 255 { wide = true; break } }
+    p.num(t.len().to_u32() * 2 + (if wide { 1 } else { 0 }))
+    if wide { for c in t { p.out.push((c & 255).to_u8()); p.out.push((c >> 8).to_u8()) } } else { for c in t { p.out.push(c.to_u8()) } }
+}
+priv fn Unpacker.text(mut u: Unpacker, b: Vec<u8>, mut into: Vec<u16>) {
+    into.clear()
+    let n = u.num(b)
+    let len = (n / 2).to_u64()
+    if n & 1 == 0 {
+        for i in u.at..u.at + len { into.push(b[i].to_u16()) }
+        u.at += len
+    } else {
+        for i in 0..len { into.push(b[u.at + i * 2].to_u16() | (b[u.at + i * 2 + 1].to_u16() << 8)) }
+        u.at += len * 2
+    }
+}
+
+// ---------------------------------------------------------------- instructions
+
+/// The atoms that an instruction names, up to two. An instruction that is not of the compiler has none, and `is_compiled` says no to it.
+/// (All are listed, so that a new one is not forgotten.)
+priv fn atoms_of(op: Op) -> (u32, u32) {
+    match op {
+        .Str(a) | .BigInt(a) | .GetGlobal(a) | .GetGlobalTypeof(a) | .SetGlobal(a) | .InitGlobalLex(a) | .DeclareGlobalFunc(a) | .GetProp(a) | .GetPropKeep(a) | .SetProp(a)
+            | .DeleteProp(a) | .DefineProp(a) | .ThrowRef(a) | .ThrowConst(a) | .ThrowTypeMsg(a) | .DeclareEvalFunc(a) | .AnnexBSetGlobal(a) | .DeleteGlobalName(a) | .GlobalProbe(a)
+            | .SetGlobalProbed(a) => (a, NONE),
+        .GetLocalChecked { name, .. } | .SetLocalChecked { name, .. } | .GetEnvChecked { name, .. } | .GetEnvConst { name, .. } | .SetEnvChecked { name, .. } | .DynProbe { name, .. }
+            | .DynGet { name, .. } | .DynCallee { name, .. } | .DynSet { name, .. } | .DynDelete { name, .. } | .EvalVarDecl { name, .. } | .EvalVarPut { name, .. }
+            | .GetImport { name, .. } => (name, NONE),
+        .Regex { body, flags } => (body, flags),
+        // (the second is twice an atom, and one more for a static one)
+        .NewPrivateName(a, owner) => (a, if owner == NONE { NONE } else { owner / 2 }),
+        _ => (NONE, NONE),
+    }
+}
+
+/// `op` with the atoms `a` and `b` in the places of its own.
+priv fn with_atoms(op: Op, a: u32, b: u32) -> Op {
+    match op {
+        .Str(_) => .Str(a), .BigInt(_) => .BigInt(a),
+        .GetGlobal(_) => .GetGlobal(a), .GetGlobalTypeof(_) => .GetGlobalTypeof(a), .SetGlobal(_) => .SetGlobal(a), .InitGlobalLex(_) => .InitGlobalLex(a),
+        .DeclareGlobalFunc(_) => .DeclareGlobalFunc(a), .GetProp(_) => .GetProp(a), .GetPropKeep(_) => .GetPropKeep(a), .SetProp(_) => .SetProp(a),
+        .DeleteProp(_) => .DeleteProp(a), .DefineProp(_) => .DefineProp(a), .ThrowRef(_) => .ThrowRef(a), .ThrowConst(_) => .ThrowConst(a), .ThrowTypeMsg(_) => .ThrowTypeMsg(a),
+        .DeclareEvalFunc(_) => .DeclareEvalFunc(a), .AnnexBSetGlobal(_) => .AnnexBSetGlobal(a), .DeleteGlobalName(_) => .DeleteGlobalName(a), .GlobalProbe(_) => .GlobalProbe(a),
+        .SetGlobalProbed(_) => .SetGlobalProbed(a),
+        .GetLocalChecked { slot, .. } => .GetLocalChecked { slot, name: a }, .SetLocalChecked { slot, .. } => .SetLocalChecked { slot, name: a },
+        .GetEnvChecked { hops, slot, .. } => .GetEnvChecked { hops, slot, name: a }, .GetEnvConst { hops, slot, .. } => .GetEnvConst { hops, slot, name: a },
+        .SetEnvChecked { hops, slot, .. } => .SetEnvChecked { hops, slot, name: a }, .DynProbe { hops, .. } => .DynProbe { hops, name: a },
+        .DynGet { target, .. } => .DynGet { name: a, target }, .DynCallee { target, .. } => .DynCallee { name: a, target }, .DynSet { target, .. } => .DynSet { name: a, target },
+        .DynDelete { target, .. } => .DynDelete { name: a, target }, .EvalVarDecl { hops, .. } => .EvalVarDecl { hops, name: a }, .EvalVarPut { hops, .. } => .EvalVarPut { hops, name: a },
+        .GetImport { cell, .. } => .GetImport { cell, name: a },
+        .Regex { .. } => .Regex { body: a, flags: b },
+        .NewPrivateName(_, owner) => .NewPrivateName(a, if b == NONE { NONE } else { b * 2 + owner % 2 }),
+        other => other,
+    }
+}
+
+/// The instruction at `at` in `vm.code` as the compiler made it.
+priv fn Vm.compiled_op(vm: Vm, at: u32) -> Op {
+    let op = vm.plain_op(at)
+    // (what a read of a property was joined with may have been a fused one)
+    if op is .GetLocals { .. } | .LocalsCmpJump { .. } | .LocalNumCmpJump { .. } | .IncLocal { .. } { op = vm.fused_original(at) }
+    match op {
+        .GetPropSeen(a) | .GetPropIc { atom: a, .. } | .GetLengthIc { atom: a, .. } => .GetProp(a),
+        .GetPropKeepSeen(a) | .GetPropKeepIc { atom: a, .. } | .GetMethodIc { atom: a, .. } => .GetPropKeep(a),
+        .SetPropSeen(a) | .SetPropIc { atom: a, .. } => .SetProp(a),
+        .DefinePropSeen(a) | .DefinePropIc { atom: a, .. } => .DefineProp(a),
+        .GetGlobalSeen(a) | .GetGlobalIc { atom: a, .. } => .GetGlobal(a),
+        other => other,
+    }
+}
+
+/// Whether the compiler makes such an instruction, for a program that nothing looks into.
+priv fn is_compiled(op: Op) -> bool {
+    match op {
+        .LocalPropIc { .. } | .ThisPropIc(_) | .ArgToLocal { .. } | .EmptyLocal(_) | .ReturnUndef | .IncLocal { .. } | .GetLocals { .. } | .StoreLocal(_) | .LocalsCmpJump { .. }
+            | .LocalNumCmpJump { .. } | .CmpJump { .. } | .NullishJump { .. } | .NotJump(_) | .AddNum(_) | .Count(_) | .Trap => false,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------- scopes and side tables
+
+priv fn Packer.binding(mut p: Packer, b: Binding) {
+    p.atom(b.name)
+    p.num(b.kind.to_u32() * 2 + (if b.is_env { 1 } else { 0 }))
+    p.maybe(if b.kind == BK_IMPORT { b.slot - p.cells } else { b.slot })
+}
+priv fn Unpacker.binding(mut u: Unpacker, b: Vec<u8>) -> Binding {
+    let name = u.atom(b)
+    let k = u.num(b)
+    let slot = u.maybe(b)
+    let kind = (k / 2).to_u8()
+    Binding { name, kind, is_env: k & 1 != 0, slot: if kind == BK_IMPORT { slot + u.cells } else { slot } }
+}
+
+priv fn Packer.scope(mut p: Packer, s: Scope) {
+    p.num(s.bindings.len().to_u32())
+    for b in s.bindings { p.binding(b) }
+    p.flags([s.has_env, s.is_func, s.is_var])
+    p.num(s.env_size)
+    p.maybe(s.fn_index)
+    p.num(s.dyn.to_u32())
+    p.num(s.start)
+}
+priv fn Unpacker.scope(mut u: Unpacker, b: Vec<u8>) -> Scope {
+    let n = u.num(b)
+    let bindings: Vec<Binding> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n { bindings.push(u.binding(b)) }
+    let f = u.num(b)
+    let env_size = u.num(b)
+    let fn_index = u.maybe(b)
+    let dyn = u.num(b).to_u8()
+    Scope { bindings, has_env: f & 1 != 0, is_func: f & 2 != 0, is_var: f & 4 != 0, env_size, fn_index, dyn, start: u.num(b) }
+}
+
+priv fn Packer.lang_tables(mut p: Packer) {
+    let t = std.mem.replace(mut p.lang, LangTables {})
+    p.num(t.sites.len().to_u32())
+    for s in t.sites {
+        p.num(s.scopes.len().to_u32())
+        for x in s.scopes { p.scope(x) }
+        p.num(s.this_kind.to_u32())
+        p.flags([s.at_top, s.strict])
+    }
+    p.num(t.decls.len().to_u32())
+    for d in t.decls {
+        p.atom_list(d.lex)
+        for c in d.lex_const { p.flags([c]) }
+        p.atom_list(d.vars)
+        p.atom_list(d.funcs)
+        p.atom_list(d.annexb)
+        p.flags([d.is_eval, d.is_repl])
+    }
+    p.num(t.templates.len().to_u32())
+    for x in t.templates { p.atom_list(x.cooked); p.atom_list(x.raw) }
+    p.num(t.arg_maps.len().to_u32())
+    for m in t.arg_maps { p.nums(m) }
+}
+priv fn Unpacker.lang_tables(mut u: Unpacker, b: Vec<u8>, script: u32) -> LangTables {
+    let t = LangTables {}
+    for _ in 0..u.num(b) {
+        let scopes: Vec<Scope> = []
+        for _ in 0..u.num(b) { scopes.push(u.scope(b)) }
+        let this_kind = u.num(b).to_u8()
+        let f = u.num(b)
+        t.sites.push(EvalSite { scopes, this_kind, at_top: f & 1 != 0, strict: f & 2 != 0 })
+    }
+    for _ in 0..u.num(b) {
+        let d = GlobalDecls { lex: u.atom_list(b) }
+        for _ in 0..d.lex.len() { d.lex_const.push(u.num(b) != 0) }
+        d.vars = u.atom_list(b)
+        d.funcs = u.atom_list(b)
+        d.annexb = u.atom_list(b)
+        let f = u.num(b)
+        d.is_eval = f & 1 != 0
+        d.is_repl = f & 2 != 0
+        t.decls.push(move d)
+    }
+    for _ in 0..u.num(b) { let cooked = u.atom_list(b); t.templates.push(TemplateSite { script, cooked, raw: u.atom_list(b) }) }
+    for _ in 0..u.num(b) { t.arg_maps.push(u.nums(b)) }
+    t
+}
+
+/// `op` with numbers within the packed code instead of those of the Vm; what it refers to in the side tables is copied.
+priv fn Vm.packed_op(vm: Vm, op: Op, mut p: Packer) -> Op {
+    match op {
+        .MakeClosure(i) => return .MakeClosure(p.proto_id(i)),
+        .MakeClass { proto, has_super } => return .MakeClass { proto: p.proto_id(proto), has_super },
+        .DirectEval { argc, site } => { p.lang.sites.push(vm.lang.sites[site.to_u64()].clone()); return .DirectEval { argc, site: p.lang.sites.len().to_u32() - 1 } },
+        .DirectEvalSpread(site) => { p.lang.sites.push(vm.lang.sites[site.to_u64()].clone()); return .DirectEvalSpread(p.lang.sites.len().to_u32() - 1) },
+        // (the two of a script share one)
+        .GlobalCheck(i) => { p.lang.decls.push(vm.lang.decls[i.to_u64()].clone()); return .GlobalCheck(p.lang.decls.len().to_u32() - 1) },
+        .GlobalVars(i) => { p.lang.decls.push(vm.lang.decls[i.to_u64()].clone()); return .GlobalVars(p.lang.decls.len().to_u32() - 1) },
+        .TemplateObject(i) => { p.lang.templates.push(vm.lang.templates[i.to_u64()].clone()); return .TemplateObject(p.lang.templates.len().to_u32() - 1) },
+        .LoadMappedArguments(i) => { p.lang.arg_maps.push(vm.lang.arg_maps[i.to_u64()].clone()); return .LoadMappedArguments(p.lang.arg_maps.len().to_u32() - 1) },
+        .GetImport { cell, name } => return .GetImport { cell: cell - p.cells, name: p.atom_id(name) },
+        _ => {},
+    }
+    let (a, b) = atoms_of(op)
+    if a == NONE && b == NONE { return op }
+    let a = p.atom_id(a)
+    with_atoms(op, a, p.atom_id(b))
+}
+
+/// The other way round, but for functions and side tables, which `add_protos` moves.
+priv fn Unpacker.op(u: Unpacker, op: Op) -> Op {
+    if op is .GetImport { cell, name } { return .GetImport { cell: cell + u.cells, name: u.atom_of(name) } }
+    let (a, b) = atoms_of(op)
+    if a == NONE && b == NONE { return op }
+    with_atoms(op, u.atom_of(a), u.atom_of(b))
+}
+
+// ---------------------------------------------------------------- modules
+
+/// The import cells of a module are in a row: the first one, and how many there are.
+priv fn ModuleCode.first_cell(m: ModuleCode) -> u32 { let first = NONE; for x in m.imports { if x.name != NONE { first = std.num.min(first, x.target) } }; if first == NONE { 0 } else { first } }
+priv fn ModuleCode.cell_count(m: ModuleCode) -> u32 { let n: u32 = 0; for x in m.imports { if x.name != NONE { n += 1 } }; n }
+
+priv fn Packer.module(mut p: Packer, m: ModuleCode) {
+    p.num(m.requests.len().to_u32())
+    for r in m.requests { p.atom(r.spec); p.atom_list(r.attrs); p.num(r.phase.to_u32()) }
+    p.num(m.imports.len().to_u32())
+    for x in m.imports { p.num(x.req); p.atom(x.name); p.num(if x.name == NONE { x.target } else { x.target - p.cells }); p.num(x.pos) }
+    p.num(m.exports.len().to_u32())
+    for x in m.exports {
+        p.atom(x.exported)
+        p.num(x.kind.to_u32() * 2 + (if x.fixed { 1 } else { 0 }))
+        p.maybe(x.slot)
+        p.maybe(x.req)
+        p.atom(x.name)
+        p.num(x.pos)
+        p.num(x.phase.to_u32())
+    }
+    p.nums(m.stars)
+    p.num(m.env_size)
+    p.nums(m.tdz)
+    p.maybe(p.proto_id(m.body))
+    p.maybe(p.proto_id(m.init))
+    p.flags([m.has_tla])
+    p.steps(m.awaits)
+}
+/// `body` and `init` are still numbers in the packed code.
+priv fn Unpacker.module(mut u: Unpacker, b: Vec<u8>) -> ModuleCode {
+    let m = ModuleCode { requests: [], imports: [], exports: [], stars: [], env_size: 0, tdz: [], body: 0, init: 0, has_tla: false, awaits: [] }
+    for _ in 0..u.num(b) { let spec = u.atom(b); let attrs = u.atom_list(b); m.requests.push(ModRequest { spec, attrs, phase: u.num(b).to_u8() }) }
+    for _ in 0..u.num(b) {
+        let req = u.num(b)
+        let name = u.atom(b)
+        let target = u.num(b) + (if name == NONE { 0 } else { u.cells })
+        m.imports.push(ModImport { req, name, target, pos: u.num(b) })
+    }
+    for _ in 0..u.num(b) {
+        let exported = u.atom(b)
+        let k = u.num(b)
+        let slot = u.maybe(b)
+        let req = u.maybe(b)
+        let name = u.atom(b)
+        let pos = u.num(b)
+        m.exports.push(ModExport { exported, kind: (k / 2).to_u8(), slot, req, name, pos, phase: u.num(b).to_u8(), fixed: k & 1 != 0 })
+    }
+    m.stars = u.nums(b)
+    m.env_size = u.num(b)
+    m.tdz = u.nums(b)
+    m.body = u.maybe(b)
+    m.init = u.maybe(b)
+    m.has_tla = u.num(b) != 0
+    m.awaits = u.steps(b)
+    m
+}
+
+// ---------------------------------------------------------------- the compiler of functions that wait
+
+/// What is needed to compile the functions of `main` that nobody has called yet. It has names of its own, those of the whole text: a program that calls no such function never reads them.
+priv fn Vm.pack_compiler(vm: Vm, c: Compiler, main: Packer) -> Vec<u8> {
+    let p = Packer { cells: main.cells }
+    let names = c.ast.pool.count()
+    for i in 0..names { p.atoms.push(c.atoms[i]); p.atom_at.insert(c.atoms[i], i.to_u32()) }
+    // places and scopes that are still needed, in the order of the functions
+    let places: Vec<u32> = []
+    let place_at: Map<u32, u32> = Map.new()
+    let scopes: Vec<u32> = []
+    let scope_at: Map<u32, u32> = Map.new()
+    let n: u32 = 0
+    for x in main.protos {
+        if vm.protos[x.to_u64()].code_at != NOT_COMPILED { continue }
+        n += 1
+        let d = c.deferred.fns[vm.protos[x.to_u64()].nlocals.to_u64()]
+        p.num(d.fnode)
+        let at = place_at.lookup(d.place) ?? NONE
+        if at == NONE {
+            at = places.len().to_u32()
+            places.push(d.place)
+            place_at.insert(d.place, at)
+            for s in c.deferred.places[d.place.to_u64()].scopes { if !scope_at.contains(s) { scope_at.insert(s, scopes.len().to_u32()); scopes.push(s) } }
+        }
+        p.num(at)
+    }
+    p.num(places.len().to_u32())
+    for w in places {
+        let w = w.to_u64()
+        p.num(c.deferred.places[w].scopes.len().to_u32())
+        for s in c.deferred.places[w].scopes { p.num(scope_at.lookup(s) ?? 0) }
+        p.num(c.deferred.places[w].fns.len().to_u32())
+        for f in c.deferred.places[w].fns { p.num(f.kind.to_u32() * 4 + (if f.strict { 1 } else { 0 }) + (if f.is_script_top { 2 } else { 0 })); p.num(f.scope_base.to_u32()); p.num(f.proto_idx) }
+    }
+    p.num(scopes.len().to_u32())
+    for s in scopes { p.scope(c.deferred.scopes[s.to_u64()]) }
+    p.flags([c.ast.is_module, c.any_dyn])
+    p.steps(c.ast.risks)
+    p.steps(c.ast.lists)
+    let tree: buf<u8> = std.buf.new()
+    c.ast.nodes.pack(mut tree)
+    c.ast.funcs.pack(mut tree)
+    p.bytes(bind.derive.vec_from_buf(tree))
+    let body = std.mem.take(mut p.out)
+    p.num(names.to_u32())
+    for i in 0..names { p.num(c.ast.pool.marks[i].to_u32()); p.text(c.ast.pool.get(i.to_u32())) }
+    p.num((p.atoms.len() - names).to_u32())
+    for i in names..p.atoms.len() { p.text(vm.strs[p.atoms[i].to_u64()].own.view_of()) }
+    p.out.append_copy(body)
+    std.mem.take(mut p.out)
+}
+
+/// Makes the compiler of a script that was loaded, before the first of its functions that wait is called.
+@inline(never)
+pub fn Vm.wake_saved(mut vm: Vm, unit: u64) {
+    if vm.library[unit].saved.len() == 0 { return }
+    let b = std.mem.take(mut vm.library[unit].saved)
+    let script = vm.library[unit].script
+    let u = Unpacker { at: 0 }
+    let names = u.num(b)
+    let pool = StrPool.for_source(names.to_u64() * 100)
+    let text: Vec<u16> = []
+    for i in 0..names {
+        let mark = u.num(b).to_u8()
+        u.text(b, mut text)
+        // (the keywords are there)
+        let _ = pool.intern(text)
+        pool.marks[i.to_u64()] = mark
+    }
+    let more: Vec<u32> = []
+    for _ in 0..u.num(b) { u.text(b, mut text); more.push(vm.intern_text(text.view_of(), text_hash(text.view_of()))) }
+    // the tree is needed for the names, and these for what comes before it
+    let from = u.at
+    let waiting = vm.library[unit].left
+    for _ in 0..waiting * 2 { let _ = u.num(b) }
+    for _ in 0..u.num(b) { for _ in 0..u.num(b) { let _ = u.num(b) }; for _ in 0..u.num(b) * 3 { let _ = u.num(b) } }
+    // (names are not looked at here)
+    u.atoms = Vec.filled(names.to_u64() + more.len(), 0u32)
+    for _ in 0..u.num(b) { let _ = u.scope(b) }
+    let f = u.num(b)
+    let risks = u.steps(b)
+    let lists = u.steps(b)
+    let _ = u.num(b)
+    let r = bind.reader_with_budget(u.at, std.u64.MAX, std.u64.MAX)
+    let nodes: Vec<Node> = []
+    let funcs: Vec<FuncNode> = []
+    // (the sum was right)
+    if (try take<Vec<Node>>(b.view_of(), mut r)) is .Ok(x) { nodes = x }
+    if (try take<Vec<FuncNode>>(b.view_of(), mut r)) is .Ok(x) { funcs = x }
+    let size = vm.scripts[script.to_u64()].src.len().to_u32()
+    let ast = Ast { nodes, lists, funcs, classes: [], pool, body: List {}, top: NONE, is_module: f & 1 != 0, src: [], size, risks, can_reparse: true }
+    let c = new_compiler(mut vm, move ast, script)
+    c.any_dyn = f & 2 != 0
+    vm.let_defer(mut c)
+    u.at = from
+    u.cells = vm.cells_of(script)
+    u.atoms = c.atoms.clone()
+    for a in more { u.atoms.push(a) }
+    let first = vm.library[unit].saved_protos
+    let at = first
+    for _ in 0..waiting {
+        while vm.protos[at.to_u64()].code_at != NOT_COMPILED || vm.protos[at.to_u64()].script != script { at += 1 }
+        let fnode = u.num(b)
+        c.deferred.fns.push(Deferred { proto: at, fnode, place: u.num(b) })
+        at += 1
+    }
+    for _ in 0..u.num(b) {
+        let w = WaitPlace { scopes: [], fns: [] }
+        for _ in 0..u.num(b) { w.scopes.push(u.num(b)) }
+        for _ in 0..u.num(b) {
+            let k = u.num(b)
+            let scope_base = u.num(b).to_u64()
+            w.fns.push(OuterFn { kind: (k / 4).to_u8(), strict: k & 1 != 0, is_script_top: k & 2 != 0, scope_base, proto_idx: u.num(b) })
+        }
+        c.deferred.places.push(move w)
+    }
+    for _ in 0..u.num(b) { c.deferred.scopes.push(u.scope(b)) }
+    vm.library[unit].kept = c.ast.nodes.len()
+    vm.library[unit].compiler = [move c]
+}
+
+/// Others take the places of the functions of `script`: nobody who compiles all that wait, or looks for the places where a debugger can stop, shall find these.
+priv fn Vm.forget_functions(mut vm: Vm, script: u32) {
+    vm.drop_unit(script)
+    for i in 0..vm.protos.len() {
+        if vm.protos[i].script != script { continue }
+        if vm.protos[i].code_at == NOT_COMPILED { vm.protos[i].code_at = 0 }
+        vm.protos[i].stops = []
+    }
+}
+
+/// For tests, BODE_DEFER=again: code just compiled, which starts at `top`, is packed and put into the tables a second time, as if it came from the compile cache.
+pub fn Vm.load_again(mut vm: Vm, script: u32, top: u32) -> u32 needs { Io } {
+    if !vm.tidy.again { return top }
+    let b = vm.pack_code(script, [top], .None)
+    if b.len() == 0 || !vm.fits_here(b, vm.scripts[script.to_u64()].src) { return top }
+    vm.forget_functions(script)
+    if vm.load_code(script, b, false) is .Some(c) { c.top } else { top }
+}
+/// The same for a module.
+pub fn Vm.load_module_again(mut vm: Vm, script: u32, move code: ModuleCode) -> ModuleCode needs { Io } {
+    if !vm.tidy.again { return code }
+    let b = vm.pack_code(script, [code.body, code.init], .Some(code.clone()))
+    if b.len() == 0 { return code }
+    vm.forget_functions(script)
+    match vm.load_code(script, b, true) { .Some(c) => c.module[0].clone(), .None => code }
+}
+
+/// The first import cell of the module that script `script` is, or 0.
+priv fn Vm.cells_of(vm: Vm, script: u32) -> u32 { if vm.mods.by_script.lookup(script) is .Some(m) { vm.mods.recs[m.to_u64()].code.first_cell() } else { 0 } }
+
+// ---------------------------------------------------------------- functions
+
+/// Finds the functions that can be run, from `roots` on; false if there is an instruction that cannot be packed.
+priv fn Vm.pack_reach(vm: Vm, roots: [u32], mut p: Packer) -> bool {
+    for r in roots { p.proto_at.insert(r, p.protos.len().to_u32()); p.protos.push(r) }
+    let i: u64 = 0
+    while i < p.protos.len() {
+        let x = p.protos[i].to_u64()
+        i += 1
+        if vm.protos[x].code_at == NOT_COMPILED { continue }
+        for k in 0..vm.protos[x].pos.len() {
+            let op = vm.compiled_op(vm.protos[x].code_at + k.to_u32())
+            if !is_compiled(op) { return false }
+            let to = match op { .MakeClosure(q) => q, .MakeClass { proto, .. } => proto, _ => continue }
+            if p.proto_at.contains(to) { continue }
+            p.proto_at.insert(to, p.protos.len().to_u32())
+            p.protos.push(to)
+        }
+    }
+    true
+}
+
+priv fn Packer.proto(mut p: Packer, f: FuncProto) {
+    let waits = f.code_at == NOT_COMPILED
+    p.flags([waits, f.strict, f.is_async, f.is_generator, f.has_env, f.uses_arguments, f.hidden, f.is_class_ctor, f.derived, f.simple_params])
+    p.num(f.kind.to_u32())
+    p.atom(f.name)
+    p.atom(f.inferred)
+    p.num(f.length)
+    p.num(f.nparams)
+    p.num(f.src_start)
+    p.num(f.src_end - f.src_start)
+    p.maybe(p.proto_id(f.outer))
+    p.maybe(f.outer_pc)
+    if waits { return }
+    p.num(f.nlocals)
+    p.num(f.env_size)
+    p.num(f.fields)
+    p.steps(f.pos)
+    p.steps(f.stops)
+    p.num(f.scopes.len().to_u32())
+    for s in f.scopes {
+        p.num(s.start)
+        p.num(s.end)
+        p.num(s.kind.to_u32() * 2 + (if s.has_env { 1 } else { 0 }))
+        p.num(s.first)
+        p.num(s.count)
+    }
+    p.num(f.scope_vars.len().to_u32())
+    for b in f.scope_vars { p.binding(b) }
+}
+priv fn Unpacker.proto(mut u: Unpacker, b: Vec<u8>, script: u32) -> FuncProto {
+    let f = u.num(b)
+    let p = placeholder_proto()
+    let waits = f & 1 != 0
+    p.script = script
+    p.strict = f & 2 != 0
+    p.is_async = f & 4 != 0
+    p.is_generator = f & 8 != 0
+    p.has_env = f & 16 != 0
+    p.uses_arguments = f & 32 != 0
+    p.hidden = f & 64 != 0
+    p.is_class_ctor = f & 128 != 0
+    p.derived = f & 256 != 0
+    p.simple_params = f & 512 != 0
+    p.kind = u.num(b).to_u8()
+    p.name = u.atom(b)
+    p.inferred = u.atom(b)
+    p.length = u.num(b)
+    p.nparams = u.num(b)
+    p.src_start = u.num(b)
+    p.src_end = p.src_start + u.num(b)
+    p.outer = u.maybe(b)
+    p.outer_pc = u.maybe(b)
+    if waits { p.code_at = NOT_COMPILED; return p }
+    p.nlocals = u.num(b)
+    p.env_size = u.num(b)
+    p.fields = u.num(b)
+    p.pos = u.steps(b)
+    p.stops = u.steps(b)
+    let n = u.num(b)
+    if n > 0 { p.scopes = Vec.with_capacity(n.to_u64()) }
+    for _ in 0..n {
+        let start = u.num(b)
+        let end = u.num(b)
+        let k = u.num(b)
+        let first = u.num(b)
+        p.scopes.push(DebugScope { start, end, kind: (k / 2).to_u8(), has_env: k & 1 != 0, first, count: u.num(b) })
+    }
+    let n = u.num(b)
+    if n > 0 { p.scope_vars = Vec.with_capacity(n.to_u64()) }
+    for _ in 0..n { p.scope_vars.push(u.binding(b)) }
+    p
+}
+
+/// The code of script `script`, whose functions can be reached from `roots`; `module`: the rest of what a module is. Nothing if it cannot be packed.
+pub fn Vm.pack_code(mut vm: Vm, script: u32, roots: [u32], module: Option<ModuleCode>) -> Vec<u8> needs { Io } {
+    let s = script.to_u64()
+    if vm.dbg.enters || vm.dbg.on || vm.node.coverage.on || vm.node.natives || vm.scripts[s].library || vm.scripts[s].dead { return [] }
+    let unit = vm.scripts[s].unit
+    if unit != NONE {
+        vm.wake_saved(unit.to_u64())
+        if vm.library[unit.to_u64()].compiler.len() == 0 || !vm.library[unit.to_u64()].compiler[0].lets_go { return [] }
+        vm.library[unit.to_u64()].compiler[0].let_go()
+    }
+    let p = Packer {}
+    if module is .Some(m) { p.cells = m.first_cell() }
+    if !vm.pack_reach(roots, mut p) { return [] }
+    // functions first, as they say which names there are; these come before them in the end
+    let count = p.protos.len()
+    let compiled: u32 = 0
+    let ops: Vec<Op> = []
+    for i in 0..count {
+        let x = p.protos[i].to_u64()
+        p.proto(vm.protos[x])
+        if vm.protos[x].code_at == NOT_COMPILED { continue }
+        compiled += 1
+        for k in 0..vm.protos[x].pos.len() { let op = vm.packed_op(vm.compiled_op(vm.protos[x].code_at + k.to_u32()), mut p); ops.push(op) }
+    }
+    p.lang_tables()
+    if module is .Some(m) { p.module(m) }
+    let body = std.mem.take(mut p.out)
+    let code: buf<u8> = std.buf.new()
+    std.buf.reserve(mut code, ops.len() * 8)
+    for op in ops { op.pack(mut code) }
+    let rest: Vec<u8> = if unit == NONE { [] } else { vm.pack_compiler(vm.library[unit.to_u64()].compiler[0], p) }
+    let wrapper = p.proto_id(vm.scripts[s].wrapper)
+    p.num(compiled)
+    p.num(count.to_u32())
+    p.num(vm.scripts[s].prefix)
+    p.num(vm.scripts[s].src.len().to_u32())
+    p.flags([vm.node.strict, module is .Some(_)])
+    p.maybe(vm.scripts[s].map_at)
+    p.maybe(vm.scripts[s].url_at)
+    p.maybe(wrapper)
+    p.num(p.atoms.len().to_u32())
+    for a in p.atoms.clone() { p.text(vm.strs[a.to_u64()].own.view_of()) }
+    p.num(if module is .Some(m) { m.cell_count() } else { 0 })
+    p.out.append_copy(body)
+    p.num(ops.len().to_u32())
+    p.bytes(bind.derive.vec_from_buf(code))
+    p.bytes(rest)
+    let out: Vec<u8> = Vec.with_capacity(p.out.len() + CODE_HEAD)
+    for x in [CODE_MAGIC, vm.own_build(), code_sum(vm.scripts[s].src.view_of()), code_sum(p.out.view_of())] { for i in 0..8u32 { out.push((x >> (i * 8) & 255).to_u8()) } }
+    out.append_copy(p.out)
+    out
+}
+
+/// `build_number`, asked for once.
+priv fn Vm.own_build(mut vm: Vm) -> u64 needs { Io } {
+    if vm.node.build == 0 { vm.node.build = build_number() }
+    vm.node.build
+}
+
+priv fn head_at(b: Vec<u8>, i: u64) -> u64 {
+    let x: u64 = 0
+    for k in 0..8u64 { x = x | (b[i * 8 + k].to_u64() << (k * 8)) }
+    x
+}
+
+/// Whether `b` is code of this build for the text `src`: CODE_*.
+pub fn Vm.code_fits(mut vm: Vm, b: Vec<u8>, src: Vec<u8>) -> u8 needs { Io } {
+    if b.len() < CODE_HEAD + 8 || head_at(b, 0) != CODE_MAGIC { return CODE_DAMAGED }
+    if head_at(b, 1) != vm.own_build() { return CODE_OTHER_BUILD }
+    if head_at(b, 3) != code_sum(b[CODE_HEAD..]) { return CODE_DAMAGED }
+    if head_at(b, 2) != code_sum(src.view_of()) { return CODE_OTHER_TEXT }
+    CODE_FITS
+}
+
+/// How many functions of script `script` are compiled, and how many are in the packed code `b`, which fits.
+pub fn code_count(b: Vec<u8>) -> u32 { if b.len() <= CODE_HEAD { 0 } else { let at = CODE_HEAD; read_num(b, mut at) } }
+
+/// What `load_code` gives: the first function, and for a module what makes one of it.
+pub struct LoadedCode { top: u32, module: Vec<ModuleCode> }
+
+/// Whether `b` may be loaded instead of compiling `src`: not where something wants to see each function, or for other options than usual.
+pub fn Vm.fits_here(mut vm: Vm, b: Vec<u8>, src: Vec<u8>) -> bool needs { Io } {
+    b.len() > 0 && !vm.dbg.enters && !vm.dbg.on && !vm.node.coverage.on && !vm.node.natives && vm.code_fits(b, src) == CODE_FITS
+}
+
+/// Puts the packed code `b`, which has to fit (`code_fits`), into the tables as that of script `script`. None if it was made with other options.
+pub fn Vm.load_code(mut vm: Vm, script: u32, b: Vec<u8>, module: bool) -> Option<LoadedCode> {
+    let s = script.to_u64()
+    let u = Unpacker { at: CODE_HEAD }
+    let _ = u.num(b)
+    let count = u.num(b)
+    if u.num(b) != vm.scripts[s].prefix || u.num(b).to_u64() != vm.scripts[s].src.len() || u.num(b) != (if vm.node.strict { 1u32 } else { 0 }) + (if module { 2 } else { 0 }) { return .None }
+    let map_at = u.maybe(b)
+    let url_at = u.maybe(b)
+    let wrapper = u.maybe(b)
+    let n = u.num(b).to_u64()
+    u.atoms = Vec.with_capacity(n)
+    let text: Vec<u16> = []
+    for _ in 0..n { u.text(b, mut text); u.atoms.push(vm.intern_text(text.view_of(), text_hash(text.view_of()))) }
+    vm.note_comments(script, map_at, url_at, true)
+    let cells = u.num(b)
+    if cells > 0 { u.cells = vm.add_cells(cells) }
+    let protos: Vec<FuncProto> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count { protos.push(u.proto(b, script)) }
+    let lang = u.lang_tables(b, script)
+    let made: Vec<ModuleCode> = []
+    if module { made.push(u.module(b)) }
+    let total = u.num(b).to_u64()
+    let size = u.num(b).to_u64()
+    let end = u.at + size
+    let r = bind.reader_with_budget(u.at, std.u64.MAX, std.u64.MAX)
+    if vm.code.cap() - vm.code.len() < total { vm.code.reserve(std.num.max(total, vm.code.len() / 2)) }
+    let waiting: u32 = 0
+    for i in 0..protos.len() {
+        if protos[i].code_at == NOT_COMPILED { protos[i].nlocals = waiting; waiting += 1; continue }
+        let n = protos[i].pos.len()
+        let code: Vec<Op> = Vec.with_capacity(n)
+        for _ in 0..n {
+            // (its sum was right)
+            if (try take<Op>(b.view_of(), mut r)) is .Ok(op) { code.push(u.op(op)) } else { code.push(.Nop) }
+        }
+        protos[i].code = code
+    }
+    u.at = end
+    let to = vm.add_protos(move protos, 0, lang, script, false)
+    vm.scripts[s].wrapper = if wrapper == NONE { NONE } else { wrapper + to }
+    for i in 0..made.len() { made[i].body += to; made[i].init += to }
+    let size = u.num(b).to_u64()
+    if waiting > 0 { vm.add_unit(LibraryUnit { script, left: waiting, saved: b[u.at..u.at + size].to_vec(), saved_protos: to }) }
+    .Some(LoadedCode { top: to, module: made })
+}

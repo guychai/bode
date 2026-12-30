@@ -69,6 +69,8 @@ pub struct Tidy {
     lost_module: bool = false
     /// DEFER_*, or 0 (defer.blood).
     defer: u8 = 0
+    /// For tests: `Vm.load_again`.
+    again: bool = false
     /// For tests, BODE_GC: every collection is tidy; and how many allocations there are between two, or 0.
     always: bool = false
     mixed: bool = false
@@ -90,7 +92,10 @@ pub const NO_SCRIPT: u32 = 4294967295
 /// `dead` overwrites the dead.
 pub fn Vm.tidy_options(mut vm: Vm) needs { Io } {
     vm.pages_begin()
-    if vm.env_var("BODE_DEFER") is .Some(d) { vm.tidy.defer = if d == "always" { DEFER_ALWAYS } else if d == "never" { DEFER_NEVER } else if d == "keep" { DEFER_KEEP } else { 0 } }
+    if vm.env_var("BODE_DEFER") is .Some(d) {
+        if std.bytes.ends_with(d, "again") { vm.tidy.again = true; d = if d == "always,again" { "always" } else { "" } }
+        vm.tidy.defer = if d == "always" { DEFER_ALWAYS } else if d == "never" { DEFER_NEVER } else if d == "keep" { DEFER_KEEP } else { 0 }
+    }
     let .Some(v) = vm.env_var("BODE_GC") else { return }
     for w in v.split(",") {
         if w == "always" { vm.tidy.always = true } else if w == "mixed" { vm.tidy.mixed = true } else if w == "log" { vm.heap.log = true } else if w == "dead" { vm.heap.overwrite = true } else if (try std.num.parse_f64(w)) is .Ok(n) { vm.tidy.pace = n.to_u64(); vm.pace(vm.tidy.pace) }
@@ -98,7 +103,7 @@ pub fn Vm.tidy_options(mut vm: Vm) needs { Io } {
 }
 
 /// Debuggers, profiles and coverage know functions and scripts by number for as long as they like.
-priv fn Vm.numbers_are_known(vm: Vm) -> bool {
+pub fn Vm.numbers_are_known(vm: Vm) -> bool {
     vm.dbg.on || vm.dbg.enters || vm.prof.cpu || vm.prof.nodes.len() > 0 || vm.node.coverage.on || vm.node.coverage.slots.len() > 0
 }
 
@@ -264,15 +269,23 @@ priv fn moved_op(op: Op, by: u32, l: LangPlaces) -> Op {
 
 /// Moves what was compiled since `proto_base` was set into the VM, and `proto_base` to where it is there.
 pub fn Vm.add_compiled(mut vm: Vm, mut c: Compiler) {
-    let protos = std.mem.take(mut c.protos)
-    let count = protos.len().to_u32()
     let from = c.proto_base
+    let count = c.protos.len().to_u32()
     // (coverage has noted functions by number)
-    let to = if c.marks.on || count == 0 { NONE } else { take_gap(mut vm.tidy.spare.protos, count) }
+    let to = vm.add_protos(std.mem.take(mut c.protos), from, std.mem.replace(mut c.lang, LangTables {}), c.script, c.marks.on)
+    c.shift_deferred(from, count, to.wrapping_sub(from))
+    c.proto_base = to
+    vm.keep_marks(std.mem.replace(mut c.marks, CoverageMarks {}))
+}
+
+/// Puts functions of `script` into the VM, all in a row, and gives the place of the first. They, and `lang`, know each other by numbers from `from` on.
+pub fn Vm.add_protos(mut vm: Vm, move protos: Vec<FuncProto>, from: u32, move lang: LangTables, script: u32, at_end: bool) -> u32 {
+    let count = protos.len().to_u32()
+    let to = if at_end || count == 0 { NONE } else { take_gap(mut vm.tidy.spare.protos, count) }
     let at_end = to == NONE
     if at_end { to = vm.protos.len().to_u32() }
     let by = to.wrapping_sub(from)
-    let places = vm.place_lang_tables(std.mem.replace(mut c.lang, LangTables {}))
+    let places = vm.place_lang_tables(lang)
     let bytes: u64 = count.to_u64() * 400
     let i = to.to_u64()
     for p in move protos {
@@ -287,10 +300,8 @@ pub fn Vm.add_compiled(mut vm: Vm, mut c: Compiler) {
         if at_end { vm.protos.push(p) } else { vm.protos[i] = p }
         i += 1
     }
-    c.shift_deferred(from, count, by)
-    c.proto_base = to
-    if !vm.scripts[c.script.to_u64()].library { vm.count_code(bytes) }
-    vm.keep_marks(std.mem.replace(mut c.marks, CoverageMarks {}))
+    if !vm.scripts[script.to_u64()].library { vm.count_code(bytes) }
+    to
 }
 
 /// A place in `vm.code` for a function of `n` instructions, or NONE.
@@ -306,7 +317,8 @@ pub fn Vm.tidy_begin(mut vm: Vm) needs { Io } {
     for i in 0..vm.scripts.len() { if vm.scripts[i].lazy { vm.tidy.scripts[i] = true } }
     for i in 0..vm.frames.len() { vm.keep_proto(vm.frames[i].proto) }
     for p in vm.node.wrappers.values() { vm.keep_proto(p) }
-    if vm.dbg.syntax != NONE { vm.keep_script(vm.dbg.syntax_script) }
+    if vm.dbg.syntax != NONE && vm.dbg.syntax_script != NONE { vm.keep_script(vm.dbg.syntax_script) }
+    vm.kept_begin()
     let thrown = vm.node.thrown.clone()
     vm.keep_sites(thrown.view_of())
     for i in 0..vm.syms.len() { vm.syms[i].mark = false }
@@ -314,7 +326,7 @@ pub fn Vm.tidy_begin(mut vm: Vm) needs { Io } {
 }
 
 /// The script, and the one whose code compiled it, live on.
-priv fn Vm.keep_script(mut vm: Vm, s: u32) {
+pub fn Vm.keep_script(mut vm: Vm, s: u32) {
     let at = s
     while at.to_u64() < vm.tidy.scripts.len() && !vm.tidy.scripts[at.to_u64()] {
         vm.tidy.scripts[at.to_u64()] = true
@@ -557,6 +569,7 @@ pub fn Vm.tidy_sweep(mut vm: Vm) needs { Io } {
         vm.drop_script(s.to_u32())
         let _ = vm.mods.by_script.remove(s.to_u32())
     }
+    vm.kept_end()
     if dead.len() > 0 {
         vm.jit_forget_protos(dead)
         vm.free_code(move freed)

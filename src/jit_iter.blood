@@ -61,14 +61,14 @@ pub fn Vm.jit_call_spread(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
 }
 
 /// `for...of` and patterns over arrays and strings: the position 0 and the value itself (raw_iter.blood).
-pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
+pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc, own: u32) -> u32 needs { Units } {
     let i = c.top()
     let o = c.object(i)
     let t = c.guess(i)
     let list = c.fact(CA_LIST, c.identity(i)) is .Some(_)
     if t == TY_UNKNOWN || (t == TY_OBJ && o == NONE && !list && c.noted(JR_COLD) < 2) { return c.unknown() }
     let kind = if list { RAW_ARRAY } else if t == TY_STR { RAW_STRING } else if t == TY_OBJ && o != NONE { vm.raw_kind(.Obj(o)) } else { 0 }
-    if kind == 0 && o != NONE && c.noted(JR_SHAPE) < 3 { let r = vm.jit_view_iter(mut c, o); if r != NONE || c.failed { return r }; r = vm.jit_self_iter(mut c, i, o); if r != NONE || c.failed { return r } }
+    if kind == 0 && o != NONE && c.noted(JR_SHAPE) < 3 { let r = vm.jit_view_iter(mut c, o); if r != NONE || c.failed { return r }; r = vm.jit_self_iter(mut c, i, o); if r != NONE || c.failed { return r }; if own != c.pc + 1 && vm.jit_own_iter(mut c, i) { return own }; if c.failed { return NONE } }
     if kind & vm.raw_kinds().kinds == 0 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || !c.need(i, t) { return c.step() }
     if kind == RAW_STRING { c.need_epoch() } else if kind & (RAW_SET | RAW_MAP) != 0 {
         if vm.prop_count(o.to_u64()) > 0 { return c.step() }
@@ -99,6 +99,131 @@ pub fn Vm.jit_get_iter(mut vm: Vm, mut c: Jc) -> u32 needs { Units } {
         } else { vm.jit_need_plain(mut c, i, d) }
     }
     c.push_k(.Num(0.0))
+    c.rotate(2)
+    c.pc + 1
+}
+
+/// What comes before a spread: is `x` a generator? Both ways do the same for all values, so nothing is compared where it is taken for something else.
+pub fn Vm.jit_spread_steps(mut vm: Vm, mut c: Jc, plain: u32, own: u32) -> u32 needs { Units } {
+    if c.at.base != 0 || !vm.jit.spreads.contains(c.f.proto) { return plain }
+    let i = c.top()
+    let o = c.object(i)
+    let t = c.guess(i)
+    if (t == TY_UNKNOWN || (t == TY_OBJ && o == NONE && c.fact(CA_LIST, c.identity(i)) is .None)) && c.noted(JR_COLD) < 2 { return c.unknown() }
+    if o == NONE || t != TY_OBJ || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return plain }
+    let r = vm.jit_self_iter(mut c, i, o)
+    if r != NONE || c.failed { return r }
+    if own != c.pc + 1 && vm.objs[o.to_u64()].kind is .Ordinary && vm.jit_own_iter(mut c, i) { own } else if c.failed { NONE } else { plain }
+}
+
+// ---------------------------------------------------------------- iterators that programs write
+//
+// What makes them, takes the next result and ends them is called by instructions of its own, as any other function, and mostly becomes a part of the loop. Here is only what
+// decides that it goes that way.
+
+/// What `jit_own_method` found: nothing that can be told, the method, which is on the stack now, or that there is none.
+const OWN_UNKNOWN: u8 = 0
+const OWN_PUSHED: u8 = 1
+const OWN_ABSENT: u8 = 2
+
+/// Pushes method `key` of the object in slot `i`, if that is a function of a program and has always been found where it is now.
+priv fn Vm.jit_own_method(mut vm: Vm, mut c: Jc, i: u64, key: PropKey) -> u8 needs { Units } {
+    let o = c.object(i)
+    if o == NONE || c.guess(i) != TY_OBJ || !vm.jit.spreads.contains(c.f.proto) || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 { return OWN_UNKNOWN }
+    let shape = vm.shape_of(o)
+    if shape <= DICT_SHAPE { return OWN_UNKNOWN }
+    let .Some((h, at)) = vm.locate_key(o, key) else { return OWN_UNKNOWN }
+    if at == IC_ABSENT {
+        if !c.need(i, TY_OBJ) { return OWN_UNKNOWN }
+        let d = c.object_at(i)
+        vm.jit_need_look(mut c, i, d, shape)
+        c.need_epoch()
+        return OWN_ABSENT
+    }
+    if at & IC_ACCESSOR != 0 { return OWN_UNKNOWN }
+    let m = vm.prop_value((if h == NONE { o } else { h }).to_u64(), at.to_u64())
+    if !vm.is_closure(m) || !c.need(i, TY_OBJ) { return OWN_UNKNOWN }
+    let d = c.object_at(i)
+    vm.jit_need_look(mut c, i, d, shape)
+    c.need_epoch()
+    if h != NONE && vm.jit_pin(h, at) { c.push_k(m); return OWN_PUSHED }
+    let p = c.take()
+    let out = c.side(JR_SHAPE)
+    let from = if h == NONE { c.value_in(d, vm.jit_place_of(o, at), p) } else { vm.jit_value_of(mut c, h, at, p) }
+    c.cell_is(from, TY_OBJ)
+    c.a.jcc(CC_NE, out)
+    c.a.load32(p, from)
+    c.a.times(RAX, p, c.l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RAX, 0, c.l.o_kind.to_i32()), c.l.k_closure.to_u8())
+    c.a.jcc(CC_NE, out)
+    c.push_known(p, m.obj_id())
+    OWN_PUSHED
+}
+
+/// [obj] -> [method obj] for the call that makes its iterator. False, with nothing done but checks, if that is something else.
+priv fn Vm.jit_own_iter(mut vm: Vm, mut c: Jc, i: u64) -> bool needs { Units } {
+    if vm.jit_own_method(mut c, i, .Sym(SYM_ITERATOR)) != OWN_PUSHED { return false }
+    c.rotate(2)
+    true
+}
+
+/// Whether nothing is known yet of the iterator in slot `at` but that it is an object, or of its method in slot `i`, and it may be one of these: to be looked at then.
+pub fn Vm.jit_own_unsure(vm: Vm, c: Jc, at: u64, i: u64) -> bool {
+    if c.guess(at) != TY_OBJ || !vm.jit.spreads.contains(c.f.proto) || c.noted(JR_COLD) >= 2 { return false }
+    let t = c.guess(i)
+    t == TY_UNKNOWN || (t == TY_OBJ && c.object(i) == NONE)
+}
+
+/// Whether the iterator in slot `at` has a `next` that a program wrote.
+pub fn Vm.jit_own_next(mut vm: Vm, mut c: Jc, at: u64) -> bool {
+    let (it, next) = (c.guess(at), c.guess(at + 1))
+    if it != TY_OBJ || next != TY_OBJ || !vm.jit.spreads.contains(c.f.proto) || c.noted(JR_TYPE) >= 3 { return false }
+    let f = c.object(at + 1)
+    // (the call looks which function it is)
+    f != NONE && vm.is_closure(.Obj(f)) && c.need(at, TY_OBJ) && c.need(at + 1, TY_OBJ)
+}
+
+/// [iter next] -> [return iter] for the call that ends the loop, or [] if there is no such method. NONE, with nothing done but checks, if that is something else.
+pub fn Vm.jit_own_close(mut vm: Vm, mut c: Jc, own: u32) -> u32 needs { Units } {
+    match vm.jit_own_return(mut c, c.top() - 1) {
+        OWN_PUSHED => { c.rotate(3); c.pop(); own },
+        OWN_ABSENT => { c.pops(2); c.pc + 1 },
+        _ => NONE,
+    }
+}
+
+/// The same for a pattern, with the iterator in local `at`.
+pub fn Vm.jit_own_regs_close(mut vm: Vm, mut c: Jc, at: u64, own: u32) -> u32 needs { Units } {
+    match vm.jit_own_return(mut c, at) {
+        OWN_PUSHED => { c.push_copy_of(at); own },
+        OWN_ABSENT => c.pc + 1,
+        _ => NONE,
+    }
+}
+
+priv fn Vm.jit_own_return(mut vm: Vm, mut c: Jc, at: u64) -> u8 needs { Units } {
+    let o = c.object(at)
+    if o == NONE || !(vm.objs[o.to_u64()].kind is .Ordinary) { return OWN_UNKNOWN }
+    vm.jit_own_method(mut c, at, .Atom(A_RETURN))
+}
+
+/// `yield*` over an iterator that a program wrote: [iter next received 0] -> [iter next next iter received]. All else is for the call at `to`.
+pub fn Vm.jit_star_own(mut vm: Vm, mut c: Jc, to: u32) -> u32 {
+    let mode = c.top()
+    let at = mode - 3
+    if (c.guess(at) == TY_UNKNOWN && c.noted(JR_COLD) < 2) || vm.jit_own_unsure(c, at, at + 1) { return c.unknown() }
+    if !vm.jit_own_next(mut c, at) || !c.need_int(mode) { return if c.failed { NONE } else { to } }
+    if c.const_int(mode) is .Some(m) { if m != 0 { return to } } else {
+        let r = c.reg(mode)
+        let l = c.a.label()
+        c.way(l, to, 0)
+        c.a.test(r, r)
+        c.a.jcc(CC_NE, l)
+    }
+    c.pop()
+    c.push_copy_of(at + 1)
+    c.rotate(2)
+    c.push_copy_of(at)
     c.rotate(2)
     c.pc + 1
 }
@@ -383,6 +508,8 @@ priv fn Vm.jit_pair_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     if c.slots[at].ty == TY_UNDEF && to == NONE { c.push_k(.Undef); return c.pc + 1 }
     let t = c.guess(at)
     if t == TY_UNKNOWN { return c.unknown() }
+    // (this may be code for both ends of the step before, and was made for the one with nothing left)
+    if t == TY_UNDEF && to == NONE && c.noted(JR_TYPE) < 3 && c.need(at, TY_UNDEF) { c.push_k(.Undef); return c.pc + 1 }
     if t != TY_INT || c.noted(JR_HOLE) >= 3 || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 4 || (c.noted(JR_RANGE) >= 2 && c.guess(i) != TY_STR) { return c.step() }
     let id = c.identity(i)
     if c.slots[at].at == AT_CONST && c.slots[at].k is .Num(x) {
@@ -524,8 +651,14 @@ priv fn Vm.jit_pair_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
 }
 
 pub fn Vm.jit_iter_step(mut vm: Vm, mut c: Jc) -> u32 {
-    let to = if c.op is .IterStep(t) { t } else { NONE }
+    let to = if c.op is .IterStep { done: t, .. } { t } else { NONE }
     if to != NONE { let r = vm.jit_gen_step(mut c, c.slots.len() - 2, to); if r != NONE || c.failed { return r } }
+    if c.op is .IterStep { own, .. } && own != c.pc + 1 {
+        let at = c.slots.len() - 2
+        if vm.jit_own_unsure(c, at, at + 1) { return c.unknown() }
+        if vm.jit_own_next(mut c, at) { return own }
+        if c.failed { return NONE }
+    }
     let r = vm.jit_view_step(mut c, c.slots.len() - 2, to)
     if r != NONE || c.failed { return r }
     let m = vm.jit_match_step(mut c, c.slots.len() - 2, to)

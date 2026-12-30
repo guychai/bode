@@ -28,6 +28,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
 | `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
+| `kept_code.blood` | Compiled code that is found again by its text |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
 | `shape.blood` | Object shapes with their tables of keys, and inline caches |
@@ -154,7 +155,7 @@ Add a kind of program there rather than a larger one. A function that has change
 Compare speeds only between builds made the same way.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
-several runs, taking turns). Measure before and after a change to anything below.
+several runs, taking turns), `tools/bench/programs.mjs` does so with real programs, which mostly load code. Measure before and after a change to anything below.
 
 - **Code** of all functions is one vector, `vm.code`; `FuncProto.code_at` says where a function starts.
   `exec` handles the frequent cases of the frequent instructions itself, without calls that can fail, and
@@ -241,6 +242,8 @@ function that can run JS has the signature `needs { Io } fails { Throw }`. Creat
 read makes the text, its first line included, so a name or message set in between shows, as in V8. The runtime's
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
+What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
 
 ### The end of the stack
 
@@ -395,6 +398,8 @@ A program with a large heap spends much of its time on pages: the system makes e
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
+everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
 
 ### Code and names
 
@@ -613,11 +618,12 @@ In `lib/internal`, on top of the records above:
   `src/node_module.blood` (`sys` ids 200 to 219).
 - **Asynchronous hooks** run in a thread of their own, as in Node. The program sends
   one request at a time and blocks for the answer. Seen from outside: what `register()` passes has to survive structured cloning.
-- **The compile cache holds no byte code.** An entry has what the loader works out from a file before
+- **The compile cache** (`compile_cache.js`). An entry has what the loader works out from a file before
   running it: whether a file that does not say so is an ES module, the names a CommonJS module
-  exports, and TypeScript without its types. It is used only while the source is unchanged. The
+  exports, and TypeScript without its types; and the byte code of the functions that ran (next section). It is used only while the source is unchanged. The
   directory layout, return values and `NODE_DEBUG_NATIVE=COMPILE_CACHE` messages are as in Node, but
-  the files cannot be exchanged with Node's.
+  the files cannot be exchanged with Node's. An entry is only written again when a run called many functions that are not in it (`lacksCode`; Node never does). Tools switch
+  the cache on for themselves: tsc, webpack, eslint, prettier, vite, vitest, npm, pnpm and rolldown do.
 - **TypeScript**: the parser itself accepts types when `Parser.ts` is set, and notes what to remove.
   Every removed character leaves a space (two for one outside the BMP), so lines and columns stay.
   Then the text is parsed again as JavaScript. Where the lines around removed text would join, a `;`
@@ -997,6 +1003,9 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
     proxies. There are no previews of results: they need evaluation free of side effects.
 - **Terminals**. `node_repl.blood` also switches raw mode and reads the window size. The first mode seen
   is restored when the process exits.
+- **os**. `node_host.blood` asks libc for the addresses of the interfaces (`getifaddrs`) and for a user (`getpwuid_r`, for those that
+  `/etc/passwd` does not list); the rest is read from `/proc`. How many processors and how much memory the process may use, by its
+  affinity and its control group, is in `lib/internal/memory_limits.js`.
 
 ## Intl
 
@@ -1082,7 +1091,7 @@ It replaced `bsqlite`, the package that comes with the toolchain; no code of tha
 |---|---|
 | `sqlite.js` | Databases, statements, iterators, tag stores, limits |
 | `sqlite_functions.js` | Functions, aggregates and modules in JavaScript |
-| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()` |
+| `sqlite_session.js`, `sqlite_backup.js` | Sessions and applying changesets; `backup()`, whose steps only count pages: the last one reads them all, so it ends whoever writes meanwhile (Node's begins again when another connection does) |
 | `webstorage.js`, `sqlite_storage.js` | `Storage` in memory, and `localStorage` in a file |
 
 - **The engine never calls JavaScript.** `Conn.step` returns `ST_HOST` when it needs a function, an aggregate, a module or
@@ -1423,7 +1432,7 @@ byte and nothing else.
 - `lib/internal/sea_build.js` has `--experimental-sea-config`, which writes the note's content, and `--build-sea`, which
   writes an executable. `addNote` puts the note behind everything else, together with a longer copy of the table of
   segments, both in a segment of their own on pages of their own. Nothing that was in the file moves.
-- The code cache holds no code, like the compile cache: it says that this version of bode compiled this source. A syntax
+- The code cache of a CommonJS program is its byte code ("Code that is kept"); of a module it only says that this version of bode compiled this source. A syntax
   error is found when the program is built, and a cache that does not belong to the source gives Node's warning.
 - Only ELF executables of 64 bits can be written: there is no bode for other systems yet.
 
@@ -1444,7 +1453,7 @@ before and after.
   and the build ends with an error that names them, since a heap without them would fail later and in stranger ways.
   Workers are refused when they are created, as in Node.
 - **Only for the same build.** The numbers of natives and opcodes differ between builds, so a snapshot carries a
-  number made from the machine code (`build_number`). It, the length and a checksum are compared before anything is
+  number of the binary (`build_number`): `tools/gen_image.mjs` makes it of every byte and leaves it in the image. It, the length and a checksum are compared before anything is
   read. The flags that change what the engine compiled or installed are compared, too. A snapshot is as trusted as the
   program that is started with it: the checksum finds damage, not malice.
 - **What belongs to a process, not to the heap**: `process.argv`, `env`, `pid`, times, options, random numbers drawn
@@ -1458,6 +1467,31 @@ before and after.
   start more than needed, but keeps a single implementation of the options, NODE_OPTIONS and configuration files.
 - **Code cache.** Functions of the library are compiled when first called. A snapshot has them all compiled, unless
   the configuration says `withoutCodeCache`.
+
+## Code that is kept
+
+`src/code_cache.blood` packs the compiled code of a script or module as bytes, and puts it into the tables of another process without parsing the text. The compile cache, `cachedData` of
+`vm.Script`, `vm.compileFunction` and `vm.SourceTextModule`, and applications with a code cache use it. A program that loads many small files starts with 12 to 25 % less
+CPU time, one large file loads in half of the time, and what then runs for long gains nothing (`tools/bench/programs.mjs`).
+
+- **What is in it.** The functions that something had called when it was packed, with their instructions as the compiler made them (`compiled_op` takes back what the interpreter put there); the
+  others with their description only. For these, the state of the compiler (names, scopes, parameters, places of the bodies; "Start-up" under "What makes it fast") follows as one block with names of
+  its own. It stays packed (`LibraryUnit.saved`) until the first of these functions is called (`wake_saved`), which a program that does the same as the last time never does.
+- **Numbers.** Atoms, functions, side tables and import cells are numbers in tables of the `Vm`; within packed code they are numbers of its own. `packed_op` and `Unpacker.op` translate. **A new instruction
+  that names an atom has to be in `atoms_of` and `with_atoms`**, and one that names something else in `packed_op`; a new field of `FuncProto` or `FuncNode` that the compiler sets has to be written, too.
+- **When it fits** (`code_fits`): the very same binary (`build_number`, as for snapshots: two builds of one commit differ, too), the same text and nothing damaged, by a sum of each. The options that change what is compiled are compared by `load_code`. Everything else
+  is compiled as ever; under a debugger or coverage, too, as those look at all code.
+- **It is as trusted as the program.** Whoever can write an entry can run code in the program that reads it, as in Node; the sums find damage, not malice. So the compile cache
+  only takes files that belong to the user or to root and that nobody else may write, which is asked of the opened file, and writes them for the user alone, under another name first: processes and threads may
+  read and write the same ones at the same time.
+- **Tests**: `node tools/cachetest.mjs` (the same output with and without, damaged and exchanged entries, many at a time). `BODE_DEFER=again` packs and loads all code right after it was compiled, `always,again` also lets
+  each function wait: the suites have to pass with both.
+
+**The same text again, in one process** (`kept_code.blood`). `vm.compileFunction`, the CommonJS loader, `vm.Script`, `new Function` and indirect `eval` first look whether the same text was compiled in the
+same way: name, parameters, offsets, realm, the place of the call, and what `import()` is resolved against, all compared as they are, not by a sum. If so, its outermost code runs again: new
+functions and classes, but with inline caches and machine code that are warm. ajv's test suite loads 19,425 generated modules of which 4,285 are different. A template engine that makes a function of the same text
+again pays for the search only. The table holds no text of its own and keeps nothing alive but what was of use since the last tidy collection. V8 goes further in three things, which are left as the
+standard has them: there functions of equal texts share the objects of tagged templates, are said to come from where the first was made, and `import()` in them loads what the first one's module would.
 
 ## The library's image
 
@@ -1540,7 +1574,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Generators that loops go through, from the call to the end |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
-| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1619,6 +1653,10 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
+of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
+nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
+
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
@@ -1672,7 +1710,17 @@ for `new` takes prototype and shape when it runs, from `Shapes.recent` (`make_an
 
 **Calls** from machine code to machine code do not go through `exec`: `Frame.ret` is the address to go back to. They use the machine's `call` and `ret`, so that the processor
 foresees where a return goes; a return whose address is not on the machine's stack (`far`) jumps. The code of a function starts with what makes its
-frame (`jit_arrive`), as everything about the function is known there. The interpreter honours `Frame.ret`
+frame (`jit_arrive`), as everything about the function is known there.
+
+What a call costs in a large program is waiting for memory, not work: the closure, its place in the table of functions, and the target of one jump that all calls share are each somewhere else, and
+rarely in the processor's caches. So code that calls a function it knows goes straight to the *door* of its code (`jit_door`), and the check before that needs no memory
+either. Of most functions there is only ever one closure (`FuncProto.closures`, `jit_is_only`), and the number of that one says all: no other object gets it while there is code that
+compares it, even when the closure is dead (`note_called`, `Heap.buried`). From that check on the closure is a constant, and with it the scopes around it and what never changes there, so that
+functions called from there are known too. As soon as a second closure is made, new code compares the function as before. When a function gets other code or loses it, a jump is written over its
+door; a function without code has a door that leads to the interpreter.
+The same goes for exits: once there is code for where one leads, it goes there at once, also when it has frames to make on the way (`jit_write_exit`). So do returns to functions whose frames were made late. Looking the target up in `links` means to wait for memory too, and is left to those whose code cannot be written over.
+
+The interpreter honours `Frame.ret`
 as well when it does the `Return`. `jit_through` calls the native functions that machine code is left for. The other way round, `invoke` enters machine code directly (`jit_call_in`) when a
 native function calls one that has it: `forEach`, `sort` and listeners. Function.prototype.call and apply, Reflect.apply and spread calls move their
 operands down and become the plain call, so that there is only one state to go back to. Getters, setters and `super()` are calls as well.
@@ -1746,7 +1794,8 @@ handler with a getter for it, or one that is something special itself, is for th
 An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
 `target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
 Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
-that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`). A call of a proxy with a trap `apply` becomes a call of that trap, with a
+list of the arguments that is made in place, and without one a call of what it stands for (`jit_call_proxy`; `unwrap_call` in the interpreter). `new` on a proxy is for `proxy.blood`.
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
@@ -1758,6 +1807,8 @@ exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, bac
 except with `BODE_JIT=check`, which compares both. `calls_only` tells which natives may be called so: not those that make a call of another function. Machine code is left with calls open that never return,
 so nothing on this way may be a `ret` whose `call` the processor does not remember: it foresees the wrong place then, for all returns above it too. That code is reached by a jump therefore, and
 `jit_epilogue` goes back by a jump. (C cannot be handed the Vm, so that machine code cannot call a native itself.) A call takes some 45 ns, so what programs ask most is done in place: see `jit_native`.
+What is done in place depends on what the operands are, and a function may be compiled before it has seen them (a branch not taken yet, an empty array). Then the call waits for the next time
+(`c.unknown()`) instead of leaving for good: `done_in_place` tells for which natives that is worth it.
 
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
@@ -1863,8 +1914,23 @@ its value over like a return; `raw_sites` adds the `next` that traces show. Whoe
 Many loops want one value or a few, so what comes before and after costs more than the steps. All of it is shared code in `jit_gen.blood`: the call of a generator function, which
 makes the object and takes the frame away again (`gen_out`), the loop's `[Symbol.iterator]` and `next`, which are pinned (`jit_self_iter`), the first step, the end
 (`gen_end`, which goes back to a jump that every such loop has `AFTER_LAST` bytes behind the place for a value) and the `return()` of a loop that is left (`gen_close`). That one runs
-nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's.
+nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's. `yield*` has none: a generator that waits in one is marked (`SUSP_YIELD_STAR`), which is the interpreter's too.
+`step_in` and `step_out` take the handlers along, so a generator may `yield` within `try` or `for…of`.
+Others step generators in the same way. `[...x]` has a loop of its own for them (`SpreadSteps`, `Collect`); machine code leaves that loop out, as if it were not there, until the function has met a generator
+(`jit_met_spread`), or every function with a spread would be one with a loop, which is not made a part of its callers. `yield*` goes through arrays, strings, maps and sets as `for…of` does
+(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and calls the `next` of what a program made itself. The result objects of that it hands on as they are; but a loop
+that waits for the value gets `value` at once, if the object is an ordinary one with `done` and `value` of its own (`jit_yield_raw`). `next` called by hand is a
+step whose caller wants a result object: `GenState.ended` has `AS_RESULT` then, and `yield` and `return` make the object before they do anything else, so that they can still leave it to the interpreter.
+In the interpreter it is the instruction of the caller that tells what becomes of a value (`gen_give`, `steps_end`). Not stepped are `Array.from`, `new Set` and other natives, and patterns.
 A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
+
+Iterators that a program writes itself are not stepped, but their methods are called like any other function, instead of by a nested run of the interpreter for each `next()`. The instructions
+that walk through something (`GetIter`, `IterStep`, `IterClose`, `IterRegsNext`, `IterRegsClose`, `SpreadSteps`, `StarOwn`) name a place `own`. When the method they need is a closure they put it and
+its receiver on the stack and go there, where an ordinary `Call` follows, then `IterResult` (throws unless that is an object) and the reads of `done` and, if there is more, `value`. So
+machine code can make `next` a part of the loop, and the result object needs no memory then. `next` is read once, at the start; `return` when the loop is left, and not after an error in `next`,
+`done` or `value`. When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
+generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
+objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):
 
@@ -1918,7 +1984,7 @@ translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up
 library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
-reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
+reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result, for `BigInt(number)` too. A BigInt that is not `small`, a result
 of more than 64 bits, `/`, `%` and `**`, and the moment when no place is free or a collection is due are the interpreter's, for that one instruction. The cells of literals are kept in
 `vm.bigints.baked`, as the numbers stand in the code, until all code is dropped (`jit_drop`).
 
@@ -1969,6 +2035,12 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
+What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+**Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
+it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
+Blood's (b_typed.blood), which copies from memory to memory as soon as no code of the program can run between two elements.
+One that machine code has just made has no object to look at while compiling: its shape says of which kind it is (`jit_typed_kind`).
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 
@@ -2046,6 +2118,7 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong
