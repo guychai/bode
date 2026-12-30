@@ -100,4 +100,14 @@ for (const [f, what] of [['freeze', 'freeze'], ['seal', 'seal'], ['preventExtens
   assert.deepStrictEqual(Object.keys(root).slice(0, 3), ['id', 'hitCount', 'callFrame']);
   assert.deepStrictEqual(JSON.parse(v8.startHeapProfile().stop()).head.callFrame, { scriptId: 0, lineNumber: -1, columnNumber: -1, functionName: '(root)', url: '' });
 }
+
+// a traced function has one frame of the library above it
+{
+  const t = require('node:diagnostics_channel').tracingChannel('t');
+  t.subscribe({ start() {} });
+  const above = () => new Error('x').stack.split('\n').slice(2, 4).map((l) => l.trim().split(' ')[1]);
+  const traced = (how, ...args) => (function program() { return t[how](above, ...args); })();
+  assert.deepStrictEqual(traced('traceSync'), ['TracingChannel.traceSync', 'program']);
+  assert.deepStrictEqual(traced('traceCallback', 0, {}, null, () => {}), ['TracingChannel.traceCallback', 'program']);
+}
 process.on('exit', () => console.log('ok'));
