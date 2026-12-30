@@ -177,7 +177,7 @@ several runs, taking turns). Measure before and after a change to anything below
 - **Rounds of a loop** have a scope each when a closure may capture it, but the next round gets a new one only if a closure was made in the last
   (`keep_env`; a scope that is kept has `extensible` false).
 - **Strings**: joins from 512 units on refer to their halves, parts from 512 units on to the whole, and `s += t` costs the length of a short `t`
-  from 128 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
+  from 64 units on, once `s` is itself the result of three joins (see "Strings"). Machine code remembers the joins of up to 32 units and the digits of integers until
   the next collection (`Vm.forget_joins`), and a string that was used as a key its name: so `o['k' + i]` finds the same string and the same name again. `vm.chars(s)` in Blood and `text_units` in machine code put a link together, so ask for the units only when they are needed: the length,
   or whether there are any, is in `JsStr.len`. Make parts with `vm.part`, not by copying from `vm.chars`.
 - **Start-up**: functions of the library and of programs are compiled at their first call (`defer.blood`), since most never run. A program still
