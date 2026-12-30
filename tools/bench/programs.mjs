@@ -33,12 +33,18 @@ for (const n of ['eslint', 'prettier', 'babel', 'tsc', 'serve']) PROGRAMS[`large
 const wanted = Object.keys(PROGRAMS).filter((n) => names.length === 0 || names.some((x) => n.startsWith(x)));
 
 const all = new Map();
-const one = (bin, name) => {
+const one = (bin, name, tries = 0) => {
   const [exe, ...vars] = bin.split(','), env = { ...process.env, TMPDIR: temp }, times = path.join(temp, 'times');
   for (const v of vars) { const at = v.indexOf('='); env[v.slice(0, at)] = v.slice(at + 1); }
   const command = [exe.includes('/') ? path.resolve(exe) : exe, ...PROGRAMS[name]];
   const r = spawnSync('bash', ['-c', `TIMEFORMAT='%U %S %R'; { time "$@" > /dev/null 2>&1; } 2> ${times}`, 'x', ...command], { cwd: DIR, env });
-  const [u, s, wall] = fs.readFileSync(times, 'utf8').trim().split('\n').at(-1).split(' ').map(Number);
+  const said = fs.readFileSync(times, 'utf8').trim().split('\n').at(-1), [u, s, wall] = said.split(' ').map(Number);
+  // (it has happened that one was no number; that would spoil the median)
+  if (Number.isNaN(u + s + wall)) {
+    console.error(`${bin} ${name}: '${said}' instead of three times`);
+    if (tries < 3) return one(bin, name, tries + 1);
+    process.exit(1);
+  }
   const list = all.get(`${bin} ${name}`) ?? [];
   all.set(`${bin} ${name}`, list);
   list.push({ cpu: u + s, wall });
