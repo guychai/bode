@@ -491,7 +491,7 @@ pub fn Compiler.compile_class(mut c: Compiler, ci: u32) needs { Stack } fails { 
     c.enter_scope_runtime()
     for j in 0..pids.len() {
         let a = c.atom(pids[j])
-        let owner = if pkinds[j] & 16 != 0 { NONE } else { name_atom * 2 + (if pkinds[j] & 8 != 0 { 1 } else { 0 }) }
+        let owner = if pkinds[j] & 16 != 0 { NONE } else { (if inner == NONE { A_EMPTY } else { inner }) * 2 + (if pkinds[j] & 8 != 0 { 1 } else { 0 }) }
         let _ = c.emit(Op.NewPrivateName(a, owner))
         c.emit_init_name(priv_binding(a))
     }
@@ -789,12 +789,53 @@ pub fn Vm.class_elem(mut vm: Vm, kind: u8, is_static: bool, flag: bool) needs { 
 /// Adds a private method/accessor record's property to `o`.
 priv fn Vm.add_private_method(mut vm: Vm, o: u32, code: u32, keyv: Value, fnv: Value, extra: Value) needs { Io } fails { Throw } {
     let key = vm.to_property_key(keyv)?
-    if vm.find_prop(o, key) != NONE { fail vm.throw_type("Cannot initialize private methods of class twice on the same object") }
+    if vm.find_prop(o, key) != NONE {
+        let class = if key is .Sym(s) { vm.private_owner(vm.syms[sym_at(s)].owner) } else { "" }
+        fail vm.throw_type("Cannot initialize private methods of class $class twice on the same object")
+    }
     if code == CE_REC_PMETHOD {
         vm.push_prop(o, Prop { key, value: fnv, setter: NONE, flags: 0 })
     } else {
         vm.push_prop(o, Prop { key, value: fnv, setter: extra.obj_id(), flags: F_ACCESSOR })
     }
+}
+
+/// The private methods and accessors of instances, given as their records, get one record in their place, for one property: its key is a symbol made for
+/// this class, the brand, and its value a hidden object that has the methods, by their names. So an instance has no more to carry for ten methods than
+/// for one, and none of them can be on an object without the others.
+@inline(never)
+priv fn Vm.mark_class(mut vm: Vm, methods: Vec<Value>, mut inst: Vec<Value>) needs { Io } fails { Throw } {
+    let all = vm.alloc(Kind.Accessor, .Null, CLASS_OBJECT)
+    let brand = vm.add_sym(Sym { desc: .Undef, registered: NONE, is_private: true })
+    vm.syms[sym_at(brand)].brand = brand
+    let i: u64 = 0
+    while i + 3 < methods.len() {
+        if methods[i] is .Num(code) && methods[i + 1] is .Sym(s) {
+            vm.add_private_method(all, code.to_u32(), methods[i + 1], methods[i + 2], methods[i + 3])?
+            vm.syms[sym_at(s)].brand = brand
+            vm.syms[sym_at(brand)].owner = vm.syms[sym_at(s)].owner
+        }
+        i += 4
+    }
+    for v in [Value.Num(CE_REC_PMETHOD.to_f64()), .Sym(brand), .Obj(all), .Undef] { inst.push(v) }
+}
+
+/// The brand that the instances of a class with these records get, NONE if it has no private methods.
+pub fn Vm.brand_of(vm: Vm, records: u32) -> u32 {
+    if vm.dense_get(records, 0) is .Num(code) && code == CE_REC_PMETHOD.to_f64() && vm.dense_get(records, 1) is .Sym(s) { s } else { NONE }
+}
+
+/// Where object `o` has what private name `s` stands for: itself or the object with the methods of a class, and which of its properties.
+pub fn Vm.find_private(vm: Vm, o: u32, s: u32) -> Option<(u32, u32)> {
+    let brand = vm.syms[sym_at(s)].brand
+    let home = o
+    if brand != NONE {
+        let at = vm.find_prop(o, .Sym(brand))
+        if at == NONE { return .None }
+        home = vm.prop_value(o.to_u64(), at.to_u64()).obj_id()
+    }
+    let at = vm.find_prop(home, .Sym(s))
+    if at == NONE { .None } else { .Some((home, at)) }
 }
 
 /// Runs a field record on `o`.
@@ -868,11 +909,8 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fai
             vm.dense_set(arr, len - 1, init)
         }
         if init is .Obj(_) {
-            for i in 0..len / 4 {
-                let .Num(cv) = vm.dense_get(arr, i * 4) else { continue }
-                let code = cv.to_u32()
-                if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR { vm.add_private_method(o, code, vm.dense_get(arr, i * 4 + 1), vm.dense_get(arr, i * 4 + 2), vm.dense_get(arr, i * 4 + 3))? }
-            }
+            let brand = vm.brand_of(arr)
+            if brand != NONE { vm.add_private_method(o, CE_REC_PMETHOD, .Sym(brand), vm.dense_get(arr, 2), .Undef)? }
             return init
         }
     }
@@ -887,10 +925,8 @@ pub fn Vm.run_fields(mut vm: Vm, ov: Value, fv: Value) -> Value needs { Io } fai
         if recs[i] is .Num(cv) {
             let code = cv.to_u32()
             // (a key that is a number may be an element instead)
-            if code != CE_REC_FIELD || recs[i + 2] is .Obj(_) || !(recs[i + 1] is .Str(_) | .Sym(_)) { plain = false }
-            if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR {
-                vm.add_private_method(o, code, recs[i + 1], recs[i + 2], recs[i + 3])?
-            }
+            if code == CE_REC_PMETHOD { vm.add_private_method(o, code, recs[i + 1], recs[i + 2], recs[i + 3])? }
+            else if code != CE_REC_FIELD || recs[i + 2] is .Obj(_) || !(recs[i + 1] is .Str(_) | .Sym(_)) { plain = false }
         }
         i += 4
     }
@@ -1024,15 +1060,24 @@ pub fn Vm.finish_class(mut vm: Vm) needs { Io } fails { Throw } {
     for i in 0..len { recs.push(vm.dense_get(arr, i)) }
     let inst: Vec<Value> = []
     let stat: Vec<Value> = []
+    let methods: Vec<Value> = []
     let i: u64 = 0
     while i + 3 < recs.len() {
         let code: u32 = if recs[i] is .Num(cv) { cv.to_u32() } else { 0 }
         if code >= CE_REC_STATIC {
             for j in 0..4 { stat.push(recs[i + j]) }
+        } else if code == CE_REC_PMETHOD || code == CE_REC_PACCESSOR {
+            for j in 0..4 { methods.push(recs[i + j]) }
         } else {
             for j in 0..4 { inst.push(recs[i + j]) }
         }
         i += 4
+    }
+    if methods.len() > 0 {
+        let fields = move inst
+        inst = []
+        vm.mark_class(methods, mut inst)?
+        inst.append_copy(fields)
     }
     if inst.len() > 0 {
         let a = vm.alloc(Kind.Array { len: 0, len_writable: true }, .Null, CLASS_ARRAY)
@@ -1071,12 +1116,14 @@ pub fn Vm.finish_class(mut vm: Vm) needs { Io } fails { Throw } {
 
 priv fn Vm.private_find(mut vm: Vm, ov: Value, sv: Value, what: str) -> (u32, u32) needs { Io } fails { Throw } {
     let .Sym(s) = sv else { fail vm.throw_type("bad private name") }
-    let key = PropKey.Sym(s)
-    if ov is .Obj(o) {
-        let pi = vm.find_prop(o, key)
-        if pi != NONE { return (o, pi) }
-    }
+    if ov is .Obj(o) && vm.find_private(o, s) is .Some(at) { return at }
     fail vm.throw_type(vm.no_private_member(ov, s, what))
+}
+
+/// What V8 calls the class of a private method in its errors (`Sym.owner`).
+priv fn Vm.private_owner(vm: Vm, owner: u32) -> str needs { Units } {
+    let name = if owner == NONE { "" } else { vm.str_to_utf8(owner / 2) }
+    if name.len() > 0 { name } else if owner % 2 == 1 { "." } else { "anonymous" }
 }
 
 /// V8's words for a value without the private name asked for: they differ for fields, methods and static ones.
@@ -1084,8 +1131,7 @@ priv fn Vm.no_private_member(mut vm: Vm, ov: Value, s: u32, what: str) -> str ne
     let owner = vm.syms[sym_at(s)].owner
     let name = vm.private_desc(.Sym(s))
     if owner != NONE {
-        let text = vm.str_to_utf8(owner / 2)
-        let class = if text.len() == 0 { "." } else { text }
+        let class = vm.private_owner(owner)
         if owner % 2 == 1 { return "Receiver must be class $class" }
         if ov.is_nullish() { return "Cannot read properties of ${vm.describe(ov)} (reading '$class')" }
         return "Receiver must be an instance of class $class"
@@ -1136,9 +1182,13 @@ pub fn Vm.private_in(mut vm: Vm) needs { Io } fails { Throw } {
     let n = vm.stack.len()
     let sv = vm.stack[n - 1]
     let ov = vm.stack[n - 2]
-    let .Obj(o) = ov else { fail vm.throw_type("Cannot use 'in' operator to search for '${if sv is .Sym(sy) { vm.private_desc(.Sym(sy)) } else { "" }}' in ${vm.describe(ov)}") }
     let .Sym(s) = sv else { fail vm.throw_type("bad private name") }
-    let r = vm.find_prop(o, .Sym(s)) != NONE
+    let .Obj(o) = ov else {
+        let owner = vm.syms[sym_at(s)].owner
+        let name = if owner != NONE && owner % 2 == 0 { vm.private_owner(owner) } else { vm.private_desc(.Sym(s)) }
+        fail vm.throw_type("Cannot use 'in' operator to search for '$name' in ${vm.describe(ov)}")
+    }
+    let r = vm.find_private(o, s) is .Some(_)
     vm.stack.truncate(n - 2)
     vm.stack.push(.Bool(r))
 }
