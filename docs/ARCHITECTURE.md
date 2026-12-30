@@ -1763,6 +1763,13 @@ are made in one go; the parts that are constants are copied, and plain methods a
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
 
+**Private methods** are one property of each instance, however many the class has (`mark_class`, `compile_class.blood`). Its key is a symbol made for each evaluation of the class, the *brand*, and
+its value a hidden object with the methods and accessors under their names. The symbol of such a name knows its brand (`Sym.brand`), so `o.#m()` and `#m in o` look for the brand in the object
+(`find_private`); a name that lives keeps the brand alive, whose number would mean something else otherwise. Neither the hidden object nor what has it under the brand ever changes, so an object
+of a known shape has known methods: these are constants in machine code, and so is what `RunFields` gives an object. That holds as long as the numbers of the symbols mean the same: those that
+machine code knows stay in use while there is such code (`vm.jit.brands`), or a class made after another one was freed would be taken for that. A class without fields needs no call for it. Static private methods
+are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
+
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
 turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
 
