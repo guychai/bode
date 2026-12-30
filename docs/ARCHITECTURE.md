@@ -1925,15 +1925,16 @@ turns into its target right on the stack (`jit_unbind`): the instruction stays t
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
+A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
+length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
 
 **Objects that are never made** (jit_unmade.blood). A function that returns two numbers in an object, for a caller that takes it apart at once, is how libraries for hashes write their rounds. Where the function is
 a part of its caller the values stay on the stack, above a slot that stands for the object (`Level.un`). An exit goes back to where the literal begins, since nothing that anybody could see has happened up to the end of the literal:
 only instructions of `seen_by_none` are let through. After that nothing may leave until the object is gone. Whatever else wants the object makes the piece start over, with one there (`JitState.makes`). `BODE_JIT=makes` turns it off.
 
 **Words without a sign.** What is read from a `Uint32Array` stays an integer of 32 bits without a sign (`Slot.under` = `WIDE_BITS`) in variables that a loop assigns from such an array only (`JitLoop.read`). As a number with a sign it would not fit half of
-the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`).
-A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
-length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
+the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). `x / 2 ** n` is a shift where the next instruction
+takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_half_quotient`), and otherwise a multiplication.
 
 **Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
 - *Objects that are never made*, as nothing outside the function sees them: at most 2 % of the objects made in babel and eslint, 6 % in tsc and webpack, 17 % in prettier; at 11 ns each that is 0.3 % of the
