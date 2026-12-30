@@ -152,7 +152,7 @@ export YARN_NPM_REGISTRY_SERVER=$REG YARN_UNSAFE_HTTP_WHITELIST=127.0.0.1 YARN_E
   t berry-$linker-none $Y4 add no-such-package
   spaces; touch yarn.lock
   t berry-$linker-spaces $Y4 install
-  t berry-$linker-spaces-run bash -c "$Y4 workspaces foreach -Apt run build | sort; exit \${PIPESTATUS[0]}" # (in parallel, and so in any order)
+  t berry-$linker-spaces-run $Y4 workspaces foreach -At run build # (not in parallel, since the order of what they print is chance then)
 }
 berry_modules() { berry node-modules; }; berry_pnp() { berry pnp; }; berry_pnpm() { berry pnpm; }
 
