@@ -1531,8 +1531,8 @@ return to a function that the interpreter had called goes to `home`, which needs
 address (see "Memory"); without one everything is made at once, as before.
 
 **Notes are packed** (`jit_pack.blood`). A large program has several times as much of them as machine code: for TypeScript on a large project 367 MB beside 53 MB. So what a piece leaves for those that may
-follow is written as bytes when it is done (`jit_end`), about 90 for a way, and only what the next piece needs is unpacked: its way (`WayTable.read`), the functions around that one (`jit_open_body`, and
-`close_bodies` at the end), and of a version what it expects, when a path comes to its instruction (`JitFun.open`). Code that translates only ever sees the unpacked form; `Jc.bodies` has all functions of the
+follow is written as bytes when it is done (`jit_end`), about 90 for a way, and only what the next piece needs is unpacked: its way (`WayTable.read`), the functions around that one (`jit_open_body`,
+which stay unpacked until there is a piece for another function, `jit_turn_of`), and of a version what it expects, when a path comes to its instruction (`JitFun.open`). Code that translates only ever sees the unpacked form; `Jc.bodies` has all functions of the
 code, `Jc.opened` those that are unpacked. Do not keep places in one of the packed lists beyond a piece, except for the number of a way.
 
 **When the memory for code is full** everything is dropped and made anew as it is needed. If that happens again soon, the program needs more code at a time than there is room for, and `jit_shrink` makes
