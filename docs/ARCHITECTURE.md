@@ -1055,11 +1055,14 @@ classes and `temporal_read.blood` reads their arguments, with the order of prope
 - **Objects** are `Kind.Temporal`: a day number, the time of the day in nanoseconds, a calendar and a zone; durations are
   ten numbers. `temporal_math.blood` has the 128-bit integers for what doesn't fit 64 bits. Nothing exact is ever a double:
   `total()` divides integers and rounds once.
-- **Time zones** (`temporal_zone.blood`): a zone is a number, an offset or an index into `vm`'s list of zones, whose TZif
-  file is read once, when an offset is asked for; the rule at the end of the file serves the years after its table.
-  `temporal_zone_names.blood` has the names and links, written by `tools/gen_zone_names.mjs` from tzdata. The identifier
-  that a program gave is kept, and equality follows the links. Before 1970 a hundred or so zones can differ from Node.js:
-  some systems keep the history of zones that ICU takes for another one's (Africa/Accra, Pacific/Majuro).
+- **Time zones** (`temporal_zone.blood`) come with bode, as Node's come with ICU: what a container has below `/usr/share/zoneinfo`, if anything, does not
+  matter. `tools/gen_zones.mjs` asks Node for the names, the changes of the clocks, what each time is called and the zones of the regions, and writes
+  `zone_names.blood` and `zone_data.blood` (its head describes the format); after it, `tools/gen_intl.mjs` has to run, as the locales have the names by
+  number. A zone is a number: an offset, or an index into `vm`'s list of zones, where one is put when it is first asked for. The identifier that a program
+  gave is kept, and equality follows the links.
+- **The zone of the environment** is one for `Date`, Intl and Temporal: `vm.here_zone()`, found again after `TZ` changed. The rules for `TZ` are ICU's, not
+  those of the C library (`Zones.environment`). `Date` remembers between which two changes of the clocks it was last, and so rarely looks anything up. The C
+  library knows `TZ`, too, for addons and SQLite's `localtime`, which reads the system's files in Node as well.
 - **Calendars** (`temporal_calendar.blood`): a day number to a date and back, by rule. Three need tables
   (`tools/gen_calendar_tables.mjs`): the Chinese and Korean ones for 1900 to 2102, Umm al-Qura for 1300 to 1600 AH, and
   the years in which the Persian calendar leaves its rule. Outside of the tables Chinese and Korean years come from mean

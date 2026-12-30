@@ -24,6 +24,15 @@ const promise = W.compile(bytes), both = await W.instantiate(bytes);
 r.promises = [promise instanceof Promise, await promise instanceof W.Module, Object.getPrototypeOf(both) === Object.prototype, both.instance instanceof W.Instance, await W.compile(new Uint8Array(1)).catch((e) => e instanceof W.CompileError), await W.compile(1).catch((e) => e instanceof TypeError)];
 return JSON.stringify(r); })()`;
 
+// a class that is made for a function of another context takes that context's prototype, if the function has none
+const other = vm.runInNewContext('globalThis');
+for (const [name, ...args] of [['Collator'], ['DateTimeFormat'], ['NumberFormat'], ['PluralRules'], ['Locale', 'en'], ['DisplayNames', 'en', { type: 'region' }], ['Segmenter']]) {
+  const theirs = new other.Function(), ours = function () {};
+  theirs.prototype = ours.prototype = null;
+  assert.strictEqual(Object.getPrototypeOf(Reflect.construct(Intl[name], args, theirs)), other.Intl[name].prototype);
+  assert.strictEqual(Object.getPrototypeOf(Reflect.construct(other.Intl[name], args, ours)), Intl[name].prototype);
+}
+
 (async () => {
   for (const code of [intl, wasm]) {
     const own = await vm.runInThisContext(code), expected = Object.entries(JSON.parse(own));

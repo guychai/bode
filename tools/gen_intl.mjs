@@ -315,17 +315,18 @@ const titled = (() => {
     let at = 0;
     for (let i = 0; i < 4; i++) at += (data.charCodeAt(k * 4 + i) - 48) * 64 ** i;
     const number = () => { let v = 0; for (let unit = 1; ; unit *= 32) { const d = data.charCodeAt(at++) - 48; v += (d & 31) * unit; if (d < 32) return v; } }, signed = () => { const v = number(); return v % 2 ? -(v - 1) / 2 : v / 2; };
-    number(); number(); number(); signed();
-    let title = number(), t = 0;
-    const pairs = Array.from({ length: number() }, () => [signed(), number()][1]), count = number();
+    for (let i = 0; i < 5; i++) number();
+    signed();
+    let title = number() >> 1, t = 0;
+    const pairs = Array.from({ length: number() }, () => [signed(), number() >> 1][1]), count = number();
     for (let i = 0; i < count; i++) {
       t = i === 0 ? signed() : t + number();
       if (title > 0 && title !== 1 && (found.get(title)?.[1] ?? -Infinity) < t * 1000 && !(found.get(title)?.[1] >= today)) found.set(title, [zone, t * 1000 - 6e4]);
       title = pairs[number()];
     }
   }
-  found.set(1, ["Africa/Abidjan", today]);
-  for (const n of titles.keys()) if (n > 0 && !found.has(n)) throw new Error(`no zone has the name ${titles[n]}`);
+
+  // (some are only what a Date says in English, as ICU has them for no time)
   return [...found].sort((a, b) => a[0] - b[0]);
 })();
 function zones(L) {
