@@ -17,7 +17,9 @@ async function out(cmd, args, again = true) {
   for (let times = 1; ; times++) {
     const r = spawnSync(cmd, args, { encoding: 'utf8', maxBuffer: 1 << 28 });
     if (r.status === 0) return r.stdout.trim();
-    if (!again || times === 5) { console.error(`${cmd} ${args.slice(0, 3).join(' ')}: ${r.stderr}`); process.exit(2); }
+    // GitHub's limit for an hour, which all who work with one account share
+    if (again && times < 16 && /rate limit/.test(r.stderr)) { await sleep(300000); continue; }
+    if (!again || times >= 5) { console.error(`${cmd} ${args.slice(0, 3).join(' ')}: ${r.stderr}`); process.exit(2); }
     await sleep(5000 * times);
   }
 }
@@ -40,7 +42,7 @@ if (!run) {
   console.log(`run ${run}`);
 }
 let state;
-do { await sleep(15000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
+do { await sleep(60000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
 const repo = await out('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']);
 for (const job of state.jobs) {
   if (job.conclusion === 'skipped' || (job.name === 'build' && job.conclusion === 'success')) continue;
