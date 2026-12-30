@@ -1,6 +1,6 @@
 // Finds what leaves machine code each time and never gets better code: such a fault gives right values and only takes time, so that no other test sees it.
 //   node tools/exittest.mjs [--bin PATH] [--list] [TEXT...]
-// Small functions run many times with BODE_JIT=log, which counts how often each place is left. tests/exits/stays.txt has those that are left in at least one of ten
+// Small functions run many times with BODE_JIT=log, which counts how often each place is left and tells when a function is given up. tests/exits/stays.txt has those that are left in at least one of ten
 // rounds, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
 // --list prints them as they stand in that file, with TEXT only for the functions whose name contains it.
 import { spawn } from 'node:child_process';
@@ -35,6 +35,9 @@ for (const [m, make] of Object.entries(MAKERS)) {
 
 const MANY = 'Array.from({ length: 10 }, (_, k) => ({ ["p" + k]: 1,';
 const OTHERS = {
+  // (`g` is a part of all of them, and what it does here was not done when their code was made)
+  'part of a hundred functions': `let s = 0; const H = [${Array.from({ length: 8 }, (_, k) => `(x) => x + ${k}`)}]; function g(x) { return x >= 1000 ? H[x & 7](x) : x; } const F = [${Array.from({ length: 100 }, (_, k) => `function (x) { return g(x) + ${k}; }`)}]; for (const f of F) for (let i = 0; i < 3000; i++) f(i & 511); function a(i) { s += F[i % 100](2000); }`,
+  'values of nine objects': "const O = { t: { y: 0, z: 0 } }; for (const k of 'abcdefgh') O[k] = { z: 1 }; let s = 0; function g(a, b, c, d, e, f, h, j, t) { t.y = 1; return a; } function a(i) { s += O.a.z + O.b.z + O.c.z + O.d.z + O.e.z + O.f.z + O.g.z + O.h.z + O.t.z; return g(O.a, O.b, O.c, O.d, O.e, O.f, O.g, O.h, O.t); }",
   'write two kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
   'write four kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8), new Int32Array(8), new Uint16Array(8)]; function a(i) { A[i & 3][i & 7] = i; }',
   'read two kinds of views': 'let s = 0; const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { s += A[i & 1][i & 7]; }',
@@ -91,9 +94,10 @@ const one = (name) => new Promise((done) => {
   let log = '';
   p.stderr.setEncoding('utf8').on('data', (t) => { log += t; });
   p.on('close', (code) => {
-    if (code !== 0 || !/ exits, epoch /.test(log)) fail(`${name}: the program failed, or its JIT is off`);
+    if (code !== 0 || !/^jit: code /m.test(log)) fail(`${name}: the program failed, or its JIT is off`);
     // (which built-in function was called is told by a number that means nothing)
     const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= MOST);
+    if (/^jit: could not/m.test(log)) places.unshift(['', '', 'given', 'up']);
     out.set(name, [...new Set(places.map((m) => `${name}: ${m[2]} ${m[3].replace(/^Call of \d+$/, 'Call of a built-in').replace(/^Call to .*/, 'Call')}`))]);
     done();
   });

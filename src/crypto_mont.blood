@@ -8,11 +8,16 @@ namespace bode
 /// The lengths in words that there is code for: P-256, P-384, 512 bits, P-521, and RSA from 1024 to 4096 bits by halves and whole.
 priv const MONT_WORDS: [u64; 10] = [4, 6, 8, 9, 12, 16, 24, 32, 48, 64]
 @derive(Copy)
-pub struct MontKit { tried: bool = false, at: [u64; 10] = [0; 10] }
+pub struct MontKit { tried: bool = false, at: [u64; 10] = [0; 10], squares: [u64; 10] = [0; 10] }
 
 /// The code for numbers of `l` words, or zero.
 pub fn MontKit.code(k: MontKit, l: u64) -> u64 {
     for i in 0..10 { if MONT_WORDS[i] == l { return k.at[i] } }
+    0
+}
+/// The code that squares numbers of `l` words over and over, or zero: there is some from 16 words on.
+pub fn MontKit.square(k: MontKit, l: u64) -> u64 {
+    for i in 0..10 { if MONT_WORDS[i] == l { return k.squares[i] } }
     0
 }
 
@@ -143,10 +148,235 @@ priv fn mont_long(mut a: Asm, n: u64) {
     mont_leave(mut a)
 }
 
+// ---------------------------------------------------------------- 16 words and more, eight at a time
+//
+// The sum is on the stack, but the eight words of it that are worked on stay in registers through eight rows of a product, each of
+// which has one word less to keep in the end. The product comes first, whole, and is then divided by 2^(64 n), so that squares can have a
+// product of their own, in which what comes twice is only multiplied once.
+
+/// The stack: numbers and addresses, eight or sixteen words between steps, and the sum.
+priv const W_N0: i32 = 0
+priv const W_TOP: i32 = 8
+priv const W_A: i32 = 16
+priv const W_B: i32 = 24
+priv const W_N: i32 = 32
+priv const W_OUT: i32 = 40
+priv const W_TIMES: i32 = 48
+priv const W_PART: i32 = 64
+priv const W_SUM: i32 = 192
+/// Where the pieces are: rows of a product, after wide_take() too, those that clear, and wide_corner().
+@derive(Copy)
+priv struct MontParts { row: u32, more: u32, clear: u32, corner: u32 }
+
+/// r8 to r15 += the words at rsi times those at rcx; the lowest eight words go to rdi. With `clear` the factors are those that make the lowest
+/// words zero instead, and they are what is stored, at rcx. Changes rax, rdx, rbp.
+priv fn wide_rows(mut a: Asm, clear: bool) {
+    let t: [u8; 8] = [R8, R9, R10, R11, R12, R13, R14, R15]
+    for i in 0..8 {
+        let at = i.to_i32() * 8
+        if clear { a.mov(RDX, t[0]); a.rm(0, true, 0x0FAF, RDX, mem(RSP, 8 + W_N0)); a.store64(mem(RCX, at), RDX) } else { a.load64(RDX, mem(RCX, at)) }
+        a.xor32(RAX, RAX)
+        let low = t[0]
+        for j in 0..8 {
+            a.mulx(RBP, RAX, RSI, j.to_i32() * 8)
+            a.add_carry(t[j], RAX, false)
+            if j == 0 {
+                if !clear { a.store64(mem(RDI, at), low) }
+                // the highest word from here on
+                a.imm(low, 0)
+            }
+            a.add_carry(if j == 7 { low } else { t[j + 1] }, RBP, true)
+        }
+        a.grp(true, 2, low, 0)
+        for j in 0..7 { t[j] = t[j + 1] }
+        t[7] = low
+    }
+    a.ret()
+}
+/// Adds the products of different words among the eight at rsi to the sixteen words at rdi, and rbx, which then has the carry.
+priv fn wide_corner(mut a: Asm) {
+    let t: [u8; 8] = [R8, R9, R10, R11, R12, R13, R14, R15]
+    for i in 0..7 {
+        a.load64(RDX, mem(RSI, i.to_i32() * 8))
+        if i > 0 { a.imm(t[i], 0) }
+        a.xor32(RAX, RAX)
+        for j in i + 1..8 {
+            let p = i + j
+            if i == 0 {
+                a.mulx(t[(p + 1) % 8], if j == 1 { t[1] } else { RAX }, RSI, j.to_i32() * 8)
+                if j > 1 { a.add_carry(t[p % 8], RAX, false) }
+            } else {
+                a.mulx(RBP, RAX, RSI, j.to_i32() * 8)
+                a.add_carry(t[p % 8], RAX, false)
+                a.add_carry(t[(p + 1) % 8], RBP, true)
+            }
+        }
+        a.grp(true, 2, t[i], 0)
+        for p in 2 * i + 1..2 * i + 3 { a.store64(mem(RSP, 8 + W_PART + p.to_i32() * 8), t[p % 8]) }
+    }
+    a.add_i(RBX, -1)
+    for p in 0..16 {
+        if p == 0 || p == 15 { a.imm(RAX, 0) } else { a.load64(RAX, mem(RSP, 8 + W_PART + p.to_i32() * 8)) }
+        a.rm(0, true, 0x13, RAX, mem(RDI, p.to_i32() * 8))
+        a.store64(mem(RDI, p.to_i32() * 8), RAX)
+    }
+    a.imm(RBX, 0)
+    a.grp(true, 2, RBX, 0)
+    a.ret()
+}
+/// r8 to r15 += the words at `from` (or nothing) and rbx, which then has the carry.
+priv fn wide_take(mut a: Asm, from: std.Option<Mem>) {
+    a.add_i(RBX, -1)
+    for j in 0..8 {
+        let r = R8 + j.to_u8()
+        if from is .Some(m) { a.rm(0, true, 0x13, r, m.plus((j * 8).to_i32())) } else { a.grp(true, 2, r, 0) }
+    }
+    a.imm(RBX, 0)
+    a.grp(true, 2, RBX, 0)
+}
+priv fn wide_put(mut a: Asm, at: u64) { for j in 0..8 { a.store64(mem(RSP, W_SUM + ((at + j) * 8).to_i32()), R8 + j.to_u8()) } }
+/// One block of eight by eight words, whose product begins at word `at` of the sum; with `more`, what is there is added.
+priv fn wide_block(mut a: Asm, w: MontParts, more: bool, from: i32, block: u64, at: u64) {
+    a.load64(RSI, mem(RSP, from))
+    if block > 0 { a.add_i(RSI, (block * 64).to_i32()) }
+    a.lea(RDI, mem(RSP, W_SUM + (at * 8).to_i32()))
+    a.call(if more { w.more } else { w.row })
+}
+
+/// out = a * b, or with `squares` a multiplied by itself as many times as said in the place of b's address.
+priv fn mont_wide(mut a: Asm, w: MontParts, n: u64, squares: bool) {
+    let blocks = n / 8
+    let room = W_SUM + (n * 16).to_i32()
+    for r in [RBX, RBP, R12, R13, R14, R15] { a.push(r) }
+    a.sub_i(RSP, room)
+    for (from, to) in [(M_OUT, W_OUT), (M_A, W_A), (M_B, if squares { W_TIMES } else { W_B }), (M_N, W_N), (M_N0, W_N0)] { a.load64(RAX, mem(RDI, from)); a.store64(mem(RSP, to), RAX) }
+    let again = a.label()
+    a.bind(again)
+    a.imm(RAX, 0)
+    a.store64(mem(RSP, W_TOP), RAX)
+    // the product
+    if squares { for j in 0..8u64 { a.store64(mem(RSP, W_SUM + (j * 8).to_i32()), RAX); a.store64(mem(RSP, W_SUM + ((2 * n - 8 + j) * 8).to_i32()), RAX) } }
+    for i in 0..(if squares { blocks - 1 } else { blocks }) {
+        a.load64(RCX, mem(RSP, if squares { W_A } else { W_B }))
+        if i > 0 { a.add_i(RCX, (i * 64).to_i32()) }
+        for j in 0..8u8 { a.imm(R8 + j, 0) }
+        a.imm(RBX, 0)
+        for j in (if squares { i + 1 } else { 0 })..blocks {
+            wide_block(mut a, w, i > 0, W_A, j, (i + j) * 8)
+        }
+        if i > 0 { wide_take(mut a, .None) }
+        wide_put(mut a, (i + blocks) * 8)
+    }
+    if squares {
+        a.imm(RBX, 0)
+        a.load64(RSI, mem(RSP, W_A))
+        a.lea(RDI, mem(RSP, W_SUM))
+        for i in 0..blocks {
+            if i > 0 { a.add_i(RSI, 64); a.add_i(RDI, 128) }
+            a.call(w.corner)
+        }
+        // twice that, and the squares of the words
+        a.load64(RSI, mem(RSP, W_A))
+        a.xor32(RAX, RAX)
+        for i in 0..n {
+            a.load64(RDX, mem(RSI, (i * 8).to_i32()))
+            a.mulx(RBP, RAX, RSI, (i * 8).to_i32())
+            for k in 0..2u64 {
+                let m = mem(RSP, W_SUM + ((2 * i + k) * 8).to_i32())
+                a.load64(R8, m)
+                a.add_carry(R8, R8, false)
+                a.add_carry(R8, if k == 0 { RAX } else { RBP }, true)
+                a.store64(m, R8)
+            }
+        }
+    }
+    // multiples of the modulus that make the lower half zero
+    a.lea(RCX, mem(RSP, W_PART))
+    for i in 0..blocks {
+        for j in 0..8u64 { a.load64(R8 + j.to_u8(), mem(RSP, W_SUM + ((8 * i + j) * 8).to_i32())) }
+        a.load64(RSI, mem(RSP, W_N))
+        a.call(w.clear)
+        a.imm(RBX, 0)
+        for j in 1..blocks { wide_block(mut a, w, true, W_N, j, (i + j) * 8) }
+        wide_take(mut a, .None)
+        a.load64(RBX, mem(RSP, W_TOP))
+        wide_take(mut a, .Some(mem(RSP, W_SUM + ((i + blocks) * 64).to_i32())))
+        a.store64(mem(RSP, W_TOP), RBX)
+        wide_put(mut a, (i + blocks) * 8)
+    }
+    // less the modulus, unless that is below zero
+    let upper = W_SUM + (n * 8).to_i32()
+    a.load64(RDI, mem(RSP, W_OUT))
+    a.load64(RSI, mem(RSP, W_N))
+    a.load64(RBP, mem(RSP, W_TOP))
+    a.xor32(RAX, RAX)
+    for j in 0..n {
+        a.load64(RAX, mem(RSP, upper + (j * 8).to_i32()))
+        a.sub_borrow_m(RAX, mem(RSI, (j * 8).to_i32()))
+        a.store64(mem(RDI, (j * 8).to_i32()), RAX)
+    }
+    a.imm(RAX, 0)
+    a.sub_borrow(RBP, RAX)
+    // all ones for the sum, zero for the difference
+    a.sub_borrow(RBP, RBP)
+    for j in 0..n {
+        a.load64(RAX, mem(RDI, (j * 8).to_i32()))
+        a.load64(RDX, mem(RSP, upper + (j * 8).to_i32()))
+        a.xor64(RDX, RAX)
+        a.and64(RDX, RBP)
+        a.xor64(RAX, RDX)
+        a.store64(mem(RDI, (j * 8).to_i32()), RAX)
+    }
+    if squares {
+        a.store64(mem(RSP, W_A), RDI)
+        a.load64(RAX, mem(RSP, W_TIMES))
+        a.sub_i(RAX, 1)
+        a.store64(mem(RSP, W_TIMES), RAX)
+        a.jcc(CC_NE, again)
+    }
+    // nothing of the sum stays behind
+    a.imm(RAX, 0)
+    for j in 0..2 * n + 16 { a.store64(mem(RSP, W_PART + (j * 8).to_i32()), RAX) }
+    a.add_i(RSP, room)
+    for r in [R15, R14, R13, R12, RBP, RBX] { a.pop(r) }
+    a.ret()
+}
+
+/// All of the code, in the order of MONT_WORDS.
+priv fn mont_code(mut a: Asm, mut kit: MontKit) {
+    let w = MontParts { row: a.label(), more: a.label(), clear: a.label(), corner: a.label() }
+    a.bind(w.more)
+    wide_take(mut a, .Some(mem(RDI, 0)))
+    a.bind(w.row)
+    wide_rows(mut a, false)
+    a.bind(w.clear)
+    wide_rows(mut a, true)
+    a.bind(w.corner)
+    wide_corner(mut a)
+    for i in 0..10 {
+        let n = MONT_WORDS[i]
+        while a.code.len() % 16 != 0 { a.data(0xCC) }
+        kit.at[i] = a.here()
+        if n < 16 { if n <= 6 { mont_short(mut a, n) } else { mont_long(mut a, n) }; continue }
+        mont_wide(mut a, w, n, false)
+        while a.code.len() % 16 != 0 { a.data(0xCC) }
+        kit.squares[i] = a.here()
+        mont_wide(mut a, w, n, true)
+    }
+}
+
 /// out = a * b / 2^(64 len) mod n, by `code`. `out` may not be one of the others.
 @inline
 pub fn mont_run(code: u64, n: [u64], n0: u64, a: [u64], b: [u64], mut out: [u64]) needs { Native } requires a.len >= n.len && b.len >= n.len && out.len >= n.len {
     let w: [u64; 5] = [Native.words_at(mut out, 0, 0), Native.words_of(a, 0, 0, 0), Native.words_of(b, 0, 0, 0), Native.words_of(n, 0, 0, 0), n0]
+    let _ = Native.call2(code, Native.words_at(mut w, 0, 0), 0)
+}
+
+/// a = a squared `times` times, by the code of MontKit.square().
+@inline
+pub fn mont_squares(code: u64, n: [u64], n0: u64, times: u64, mut a: [u64]) needs { Native } requires a.len >= n.len && times > 0 {
+    let at = Native.words_at(mut a, 0, 0)
+    let w: [u64; 5] = [at, at, times, Native.words_of(n, 0, 0, 0), n0]
     let _ = Native.call2(code, Native.words_at(mut w, 0, 0), 0)
 }
 
@@ -165,11 +395,7 @@ pub fn Vm.mont_kit(mut vm: Vm) -> MontKit needs { Io } {
     let wanted: u64 = (1 << 8) | (1 << 19)
     if vm.cpu_features(base, 0, false) >= 7 && vm.cpu_features(base, 7, true) & wanted == wanted {
         let a = Asm.at(base)
-        for i in 0..10 {
-            while a.code.len() % 16 != 0 { a.data(0xCC) }
-            kit.at[i] = a.here()
-            if MONT_WORDS[i] <= 6 { mont_short(mut a, MONT_WORDS[i]) } else { mont_long(mut a, MONT_WORDS[i]) }
-        }
+        mont_code(mut a, mut kit)
         if a.finish() && a.code.len() <= size && Native.mprotect(base, size, 3) == 0 {
             let _ = Native.copy_in(base, a.code.view_of(), a.code.len())
             if Native.mprotect(base, size, 5) == 0 { vm.node.mont = kit }
