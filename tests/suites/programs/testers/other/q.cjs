@@ -1,0 +1,1 @@
+const { sum } = require('../src/sum.cjs'); QUnit.module('m', () => { QUnit.test('adds', (a) => { a.equal(sum(1, 2), 3); a.throws(() => sum('x'), TypeError); }); QUnit.test('fails', async (a) => { a.deepEqual([1], [2]); }); });

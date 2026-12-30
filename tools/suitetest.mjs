@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Runs the test suites of npm packages with Node and with bode, and names the tests that end differently.
 //
-//   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--dir PATH]
+//   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--printed] [--dir PATH]
 //   node tools/suitetest.mjs --in NAME [--bin PATH] COMMAND...      a command in the sandbox of a suite, with Node and then with bode as `node`
 //
 // The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
 // --reuse takes the results that Node had the last time; --prepare only fetches, installs and builds; --again runs what differs once
-// more, or up to three times if Node's own runs differ, and counts only what differs each time; --show prints what the tests said that differ, and what a suite printed of which nothing ran.
+// more, or up to three times if Node's own runs differ, and counts only what differs each time; --show prints what the tests said that differ, and what a suite printed of which nothing ran;
+// --printed shows all that the programs of our own printed with Node.
 //
 // All of this is the code of others, so it runs in bubblewrap, which shows it neither the home folder nor the environment of whoever
 // runs this. The network is there only while packages are installed, and then no code of theirs runs (`--ignore-scripts`). Their builds
@@ -24,7 +25,7 @@ const o = { bin: path.join(ROOT, 'bode'), jobs: 2, dir: path.join(ROOT, 'third_p
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (o.in && names.length > 0) { names.push(a[i]); continue; }
   if (a[i] === '--in') { o.in = a[++i]; continue; }
-  if (['--reuse', '--prepare', '--again', '--show'].includes(a[i])) o[a[i].slice(2)] = true;
+  if (['--reuse', '--prepare', '--again', '--show', '--printed'].includes(a[i])) o[a[i].slice(2)] = true;
   else if (a[i] === '--bin' || a[i] === '--dir') o[a[i].slice(2)] = path.resolve(a[++i]);
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
   else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
@@ -62,6 +63,7 @@ function sandbox({ exe, tree, keep, network, env = {}, out, copies }) {
   for (const d of ['bin', 'sbin', 'lib', 'lib64']) if (fs.existsSync(`/${d}`)) a.push('--symlink', `usr/${d}`, `/${d}`);
   for (const f of fs.readdirSync(ETC)) if (f !== 'resolv.conf' || network) a.push('--ro-bind', path.join(ETC, f), `/etc/${f}`);
   for (const f of ['alternatives', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'mime.types', 'protocols', 'services', 'ssl/certs', 'ssl/openssl.cnf']) a.push('--ro-bind-try', `/etc/${f}`, `/etc/${f}`);
+  a.push('--ro-bind-try', '/opt/google', '/opt/google'); // a browser, on GitHub's machines
   if (network) a.push('--share-net');
   a.push('--ro-bind', exe, '/opt/node/bin/node', '--ro-bind', path.join(PREFIX, 'include'), '/opt/node/include',
     '--ro-bind', path.join(PREFIX, 'lib/node_modules'), '/opt/node/lib/node_modules',
@@ -108,7 +110,10 @@ const expand = (command, tree) => command.flatMap((a) => (/^[^- ][^ ]*[*{]|^[*{]
 /** The tree of a package, installed and built. Made again only when its entry changes. */
 async function prepare(name) {
   const s = SUITES[name], at = path.join(o.dir, name.replace('/', '+')), tree = path.join(at, 'tree'), log = path.join(at, 'prepare.txt'), stamp = path.join(at, 'stamp');
-  const wanted = crypto.hash('sha256', JSON.stringify([BEFORE, process.version, s.repo, s.commit, s.install, s.prepare, s.submodules]));
+  // (a suite of our own is a folder in tests/suites/programs)
+  const own = s.files && path.join(HERE, 'programs', s.files);
+  const files = own && fs.readdirSync(own, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath, f.name)).sort().map((f) => [path.relative(own, f), fs.readFileSync(f, 'base64')]);
+  const wanted = crypto.hash('sha256', JSON.stringify([BEFORE, process.version, s.repo, s.commit, s.install, s.prepare, s.submodules, files]));
   if (fs.existsSync(stamp) && fs.readFileSync(stamp, 'utf8') === wanted) return { tree, at };
   fs.rmSync(at, { recursive: true, force: true });
   fs.mkdirSync(tree, { recursive: true });
@@ -119,9 +124,12 @@ async function prepare(name) {
     if (code !== 0) throw new Error(`${command.join(' ')}: ${code}\n${fs.readFileSync(log, 'utf8').slice(-3000)}`);
   };
   const git = (...a) => step(['git', '-c', 'init.defaultBranch=main', '-c', 'advice.detachedHead=false', '-c', 'url.https://github.com/.insteadOf=git@github.com:', ...a], true);
-  await git('init', '-q');
-  await git('fetch', '-q', '--depth', '1', `https://github.com/${s.repo}.git`, s.commit);
-  await git('checkout', '-q', 'FETCH_HEAD');
+  if (own) fs.cpSync(own, tree, { recursive: true });
+  else {
+    await git('init', '-q');
+    await git('fetch', '-q', '--depth', '1', `https://github.com/${s.repo}.git`, s.commit);
+    await git('checkout', '-q', 'FETCH_HEAD');
+  }
   if (s.submodules) await git('submodule', '-q', 'update', '--init', '--depth', '1', ...s.submodules);
   // (what they name may be a module that is still to come)
   const { NODE_OPTIONS, ...early } = s.env ?? {};
@@ -152,6 +160,15 @@ function fromTap(text) {
   return found;
 }
 
+/** What two runs of the same program never have in common: times, numbers of processes and ports, places in the library, sizes of memory, random names. */
+const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').replace(/\b\d+(\.\d+)? ?([mµμn]?s|seconds?|minutes?)\b/g, 'TIME').replace(/\b\d+m TIME/g, 'TIME').replace(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.,\d]*Z?/g, 'TIME')
+  .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/\bCompleted in TIME( TIME)?/g, 'Completed').replace(/(\bduration_ms:? |"(?:\w*Time|start|end|startAt|runtime|\w*[dD]uration)": ?)\d+(\.\d+)?/g, '$1TIME')
+  .replace(/ \(TIME\)$/gm, '').replace(/(?<=Duration +TIME) \([\w %,]+\)/g, '').replace(/\d+ MB heap/g, 'MB heap').replace(/(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):\d{4,5}/g, '$1:PORT').replace(/(?<=\/dlx\/)[\da-f]+\/[\w-]+/g, 'RANDOM').replace(/(?<=original state \()[\da-f]+/g, 'HASH')
+  .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
+  .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '')
+  // (what pnpm says on the way, by the clock; its last line ends with "done")
+  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '').trim();
+
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
   const bin = (tool) => {
@@ -166,6 +183,7 @@ function commandOf(kind, args, tree) {
     case 'gyp': return ['node', GYP, ...args];
     case 'tape': return ['node', bin('tape'), ...args];
     case 'tap': return ['node', bin('tap'), ...args];
+    case 'program': return ['bash', '/suites/program.sh', ...args];
     default: return args;
   }
 }
@@ -185,6 +203,8 @@ async function results(name, exe, who, { tree, at }) {
     if (/^(tap|tape|printed)$/.test(kind)) for (const [id, r] of fromTap(text)) add(id, r);
     else if (kind === 'marks') {
       for (const { groups: { id, mark, pass } } of util.stripVTControlCharacters(text).matchAll(s.marks)) add(id.trim(), { state: pass !== undefined || /[✓✔√]/.test(mark) ? 'pass' : 'fail' });
+    } else if (kind === 'program') {
+      for (const [, id, body] of text.matchAll(/^== (.*)\n([^]*?)(?=^== |$(?![^]))/gm)) { const said = normal(body); add(id, { state: `printed ${crypto.hash('sha256', said).slice(0, 8)}`, error: said }); }
     } else if (fs.existsSync(file)) for (const l of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) { const [id, state, error] = JSON.parse(l); add(id, { state, error }); }
     const ended = fs.existsSync(exit) ? Number(fs.readFileSync(exit, 'utf8')) : code === 'timeout' ? 'timeout' : `not ended (${code})`;
     add(`[${i + 1}: ${s.run[i].join(' ').slice(0, 120)}]`, { state: `exit ${ended}`, error: text.slice(-3000) });
@@ -199,6 +219,11 @@ const stays = fs.readFileSync(path.join(HERE, 'stays.txt'), 'utf8').split('\n').
   const [, how, name, test] = /^(\w+) ([^:]+): (.*)$/.exec(l);
   return { how, name, line: l, used: false, test: new RegExp(`^${test.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`, 's') };
 });
+/** The lines of two texts that are not in both, with one before them. */
+function unlike(a, b) {
+  const lines = util.diff(a.split('\n'), b.split('\n')); // (from the second to the first)
+  return lines.filter(([how], i) => how !== 0 || (lines[i + 1]?.[0] ?? 0) !== 0).map(([how, l]) => `${how === 0 ? ' ' : how > 0 ? 'node' : 'bode'}\t${l.slice(0, 1000)}`).slice(0, 80).join('\n');
+}
 /** The tests that differ and are not expected to: `[id, with Node, with bode, error]`. */
 function differences(name, node, bode) {
   const a = new Map(node.tests.map((t) => [t[0], t])), b = new Map(bode.tests.map((t) => [t[0], t])), found = [];
@@ -207,7 +232,7 @@ function differences(name, node, bode) {
     if (x?.[1] === y?.[1]) continue;
     const known = stays.filter((s) => s.name === name && s.test.test(id));
     for (const s of known) s.used = true;
-    if (known.length === 0) found.push([id, x?.[1] ?? 'missing', y?.[1] ?? 'missing', y?.[2] ?? x?.[2]]);
+    if (known.length === 0) found.push([id, x?.[1] ?? 'missing', y?.[1] ?? 'missing', x?.[1].startsWith('printed') && y ? unlike(x[2], y[2]) : y?.[2] ?? x?.[2]]);
   }
   return found;
 }
@@ -246,12 +271,13 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
       if (unlike.length === 0) break;
       if (o.show) for (const [id, x, y] of unlike.slice(0, 20)) console.log(`  ${name}, Node's own runs: ${x} | ${y}  ${id}${[old, node].map((r) => r.tests.find((t) => t[0] === id && t[1] === 'fail')?.[2]).filter(Boolean).map((e) => `\n${e.replace(/^/gm, '      ')}`).join('')}`);
     }
-    const count = (r, s) => r.tests.filter((t) => t[1] === s).length;
+    const count = (r, s) => r.tests.filter((t) => t[1] === s || (s === 'pass' && t[1].startsWith('printed'))).length;
     // (nothing that passes with Node: then the entry in the list is wrong, and says nothing about bode)
-    const empty = count(node, 'pass') === 0 && !node.tests.some((t) => t[1] === 'exit 0' && /: plain /.test(t[0]));
+    const empty = count(node, 'pass') === 0 && !node.tests.some((t) => t[1] === 'exit 0' && /: (plain|program) /.test(t[0]));
     if (found.length === 0 && !empty) same++; else process.exitCode = 1;
     console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
     // (then all there is to go by is what the commands printed)
+    if (o.printed) for (const [id, state, error] of node.tests) if (state.startsWith('printed')) console.log(`  == ${id}\n${error.replace(/^/gm, '  ').slice(0, 3000)}`);
     if (empty && o.show) for (const [who, r] of [['Node', node], ['bode', bode]]) for (const [id, state, error] of r.tests) console.log(`  with ${who}, ${state}  ${id}\n${(error ?? '').replace(/^/gm, '      ')}`);
     for (const [id, x, y, error] of found.slice(0, o.show ? Infinity : 40)) {
       console.log(`  ${x} | ${y}  ${id}`);

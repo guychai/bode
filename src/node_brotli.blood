@@ -61,9 +61,10 @@ priv fn BitSource.prefix(mut s: BitSource, size: u64) -> Prefix fails { BrStop }
         for _ in 0..n {
             let v = s.take(bits)?
             if v >= size { fail .Bad(-4) }
-            if syms.contains(v) { fail .Bad(-5) }
             syms.push(v)
         }
+        // those that are the same are told once all are there, as in Google's decoder
+        for i in 1..n { for j in 0..i { if syms[i] == syms[j] { fail .Bad(-5) } } }
         if n == 1 { return lone_prefix(syms[0]) }
         let shape: [u8; 4] = [2, 2, 2, 2]
         if n == 2 { shape = [1, 1, 0, 0] }
@@ -94,7 +95,8 @@ priv fn BitSource.prefix(mut s: BitSource, size: u64) -> Prefix fails { BrStop }
     let repeat: u64 = 0
     let repeated: u8 = 0
     let room: i64 = 32768
-    while at < size && room > 0 {
+    // too many short codes are only told at the end, too
+    while at < size && room != 0 {
         let c = s.symbol(codes)?
         if c < 16 {
             repeat = 0
@@ -194,7 +196,11 @@ pub struct BrDecoder {
     last: bool = false
     /// bytes left in the meta-block, and in the current literal run
     left: u64 = 0
+    /// a literal run that is longer than what is left of its meta-block
     over: bool = false
+    /// the size of the buffer in which Google's decoder would work. It looks at lengths when that is full or the input pauses,
+    /// so the number of an error depends on it.
+    room: u64 = 0
     run: u64 = 0
     copy: u64 = 0
     implicit: bool = false
@@ -281,6 +287,11 @@ priv fn BrDecoder.advance(mut z: BrDecoder, want: u64) fails { BrStop } {
                 z.state = .Raw
             } else { z.state = .Blocks }
             z.left = len + 1
+            if z.room != z.wsize {
+                let least = std.num.max(std.num.max(z.room, 1024), if z.room == 0 { 0 } else { z.total } + z.left)
+                z.room = z.wsize
+                while z.room >> 1 >= least { z.room = z.room >> 1 }
+            }
             z.last = last
             z.step = 0
         },
@@ -341,7 +352,7 @@ priv fn BrDecoder.advance(mut z: BrDecoder, want: u64) fails { BrStop } {
             let k = BR_CMD_COPY_BASE[cell].to_u64() + (c & 7)
             let run = BR_INSERT_OFF[i].to_u64() + z.src.take(BR_INSERT_EXTRA[i].to_u64())?
             let copy = BR_COPY_OFF[k].to_u64() + z.src.take(BR_COPY_EXTRA[k].to_u64())?
-            // a run past the end of the meta-block fails only once its literals are read
+            // a run past the end of the meta-block fails once its literals are read, or no more can be
             z.over = run > z.left
             if z.over { z.left = run }
             z.cb.count -= 1
@@ -356,9 +367,18 @@ priv fn BrDecoder.advance(mut z: BrDecoder, want: u64) fails { BrStop } {
     }
 }
 
+/// How much fits behind what has been written, in the buffer of Google's decoder
+priv fn BrDecoder.free(z: BrDecoder) -> u64 { if z.room == z.wsize { z.room - z.total % z.room } else if z.total < z.room { z.room - z.total } else { 0 } }
+
 priv fn BrDecoder.literals(mut z: BrDecoder, want: u64) fails { BrStop } {
-    if z.run > 0 && z.lb.count == 0 { z.src.next_block(mut z.lb)?; return }
+    if z.run > 0 && z.lb.count == 0 {
+        match try z.src.next_block(mut z.lb) {
+            .Ok(_) => { return },
+            .Err(e) => { if e is .Short && z.over { fail .Bad(-9) }; fail e },
+        }
+    }
     let n = std.num.min(std.num.min(z.run, z.lb.count), want + 1)
+    if z.over { n = std.num.min(n, z.free()) }
     let mode = z.modes[z.lb.now]
     let map = z.lb.now * 64
     let len = z.win.len()
@@ -379,12 +399,15 @@ priv fn BrDecoder.literals(mut z: BrDecoder, want: u64) fails { BrStop } {
         p1 = c
         done += 1
     }
+    if done < n && z.over { fail .Bad(-9) }
     if done == 0 && n > 0 { fail .Short }
+    let full = z.over && done == z.free()
     z.total += done
     z.run -= done
     z.left -= done
     z.lb.count -= done
-    if z.run == 0 && z.over { fail .Bad(-9) }
+    if full { fail .Bad(-9) }
+    if z.run == 0 && z.over { fail .Bad(-10) }
     if z.run == 0 { z.state = if z.left == 0 { .Meta } else { .Copy } }
 }
 
@@ -427,9 +450,9 @@ priv fn BrDecoder.copy_step(mut z: BrDecoder) fails { BrStop } {
             if fresh { z.ring = [dist, z.ring[0], z.ring[1], z.ring[2]] }
         } else { z.word(far - z.dict.len() - 1, n)? }
         n = z.win.len() - from
-        if n > z.left { fail .Bad(-10) }
+        if n > z.left { fail .Bad(if n >= z.free() { -9 } else { -10 }) }
     } else {
-        if n > z.left { fail .Bad(-10) }
+        if n > z.left { fail .Bad(if n >= z.free() { -9 } else { -10 }) }
         if fresh { z.ring = [dist, z.ring[0], z.ring[1], z.ring[2]] }
         copy_match(mut z.win, dist, n)
     }
