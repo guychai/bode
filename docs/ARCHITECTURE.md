@@ -1933,7 +1933,7 @@ Iterators that a program writes itself are not stepped, but their methods are ca
 that walk through something (`GetIter`, `IterStep`, `IterClose`, `IterRegsNext`, `IterRegsClose`, `SpreadSteps`, `StarOwn`) name a place `own`. When the method they need is a closure they put it and
 its receiver on the stack and go there, where an ordinary `Call` follows, then `IterResult` (throws unless that is an object) and the reads of `done` and, if there is more, `value`. So
 machine code can make `next` a part of the loop, and the result object needs no memory then. `next` is read once, at the start; `return` when the loop is left, and not after an error in `next`,
-`done` or `value`. When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
+`done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
 
