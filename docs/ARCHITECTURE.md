@@ -395,6 +395,8 @@ A program with a large heap spends much of its time on pages: the system makes e
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
+everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
 
 ### Code and names
 
