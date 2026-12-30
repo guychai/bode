@@ -111,6 +111,7 @@ node tools/wycheproof.mjs                                 # the published vector
 node tools/holdtest.mjs --seconds 600                     # do built-in functions hold what they work with? Objects that nothing else holds, and a collection before each; for each such function that is new
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
+node tools/costfuzz.mjs --shard 1/6                       # functions that get texts of strangers, with the same piece over and over: is there one whose time grows with the square of its input, and not in Node? After changes of parsers of any kind
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```
 

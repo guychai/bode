@@ -18,3 +18,12 @@ show('sort', () => { s.sort(); return s; });
 show('legacy', () => url.resolve('http://a/b/', '../'.repeat(n / 10)));
 for (const [k, t] of Object.entries({ spaces: ' '.repeat(n) + 'A=1', lines: ' \n'.repeat(n) + 'A=1', value: 'A=' + ' '.repeat(n) + 'x', after: 'A=x' + ' '.repeat(n) + 'y', quotes: 'A="\n'.repeat(n / 4), keys: 'A\n'.repeat(n), equals: '='.repeat(n), hashes: 'A=' + '#'.repeat(n) }))
   show(`env ${k}`, () => { const e = parseEnv(t); return JSON.stringify(Object.entries(e).slice(0, 3)).slice(0, 80); });
+// the old parser drops white space within a host, and a certificate may have very many names in quotes
+show('legacy lines', () => url.parse('http://' + 'a\r\n'.repeat(n / 10) + '/b').href);
+show('legacy quotes', () => url.parse('http://' + '"\n'.repeat(n)).href);
+show('names', () => require('tls').checkServerIdentity('a.b.c', { subject: { CN: 'x' }, subjectaltname: '"DNS:a", '.repeat(n) + 'DNS:a.b.c' }));
+// programs with very many names in one scope
+const many = (f, join = '') => Array.from({ length: 50000 }, (_, i) => f(i)).join(join);
+show('variables', () => new Function(many((i) => `let a${i} = ${i};`) + 'return () => a1 + a49999')()());
+show('private names', () => new Function(`class A { ${many((i) => `#a${i} = ${i};`)} static f() { return new A().#a49999; } } return A.f()`)());
+show('hidden names', () => new Function(`let k; class B {} class A extends (k = class extends B { f() { return 5; } }) { ${many((i) => `#a${i};`)} f() { return super.f() + (#a7 in this); } } return new A().f()`)());
