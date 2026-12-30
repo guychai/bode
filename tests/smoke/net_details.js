@@ -195,8 +195,11 @@ async function asJson() {
   const net = require('net'), server = net.createServer().listen(0, '127.0.0.1');
   await once(server, 'listening');
   const accepted = once(server, 'connection'), socket = net.connect(server.address().port, '127.0.0.1');
+  assert.ok(JSON.stringify(socket));
   const [other] = await accepted;
+  other.write(Buffer.alloc(3e7, 'secret'));
   for (const one of [server, socket, other]) assert.strictEqual(JSON.parse(JSON.stringify(one)).allowHalfOpen, false);
+  assert.ok(JSON.stringify(other).length < 1e4);
   assert.strictEqual(process._getActiveHandles().filter((x) => x === server || x === socket || x === other).length, 3);
   socket.destroy();
   other.destroy();
