@@ -1695,6 +1695,10 @@ has `Evaluate` go on with `module.[[CycleRoot]]`, that is `a`, and give its erro
 `language/expressions/dynamic-import/import-fulfilled-member-of-errored-cycle.js`, which Node does not pass. Without the `await` both reject. `tools/modulefuzz.mjs` makes no modules that fail
 so.
 
+**A difference on purpose: an exported `const` that is assigned too early.** `x = 1`, or a pattern with `x` in it, before `export const x = 0` has run is a `ReferenceError` in bode, as the standard has it
+(`SetMutableBinding` looks first whether the binding has a value), and in Node 26 the `TypeError` that comes after the declaration. `x += 1`, `x++` and reads are a `ReferenceError` in both, and so is `x = 1` where the module
+does not export `x`. `tools/modulefuzz.mjs` reads a `const` before it assigns to it.
+
 **Values in objects** take 8 bytes (`Cell`, value.blood). A number is the bits of its double; anything else has `CELL_TAGS` and its tag in the upper half and its payload in the lower one, where a double
 could only be NaN. Integers are doubles too. A second form for them, and loading an element as an integer when the last one was, were tried: they save conversions, but where a list
 holds integers and other numbers, each load has a branch that the CPU cannot foresee (a product of matrices took three times as long). A slot of the translator whose value is still in an object is `AT_CELL`, and `AT_PACK` with its
