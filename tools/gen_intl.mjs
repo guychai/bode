@@ -67,7 +67,7 @@ function pattern(L, n, options) {
 const namesFor = (L) => (options, type) => { const f = formatOf(L, options); return Array.from({ length: type === "month" ? 12 : 7 }, (_, i) => f.formatToParts(new Date(type === "month" ? Date.UTC(2003, i, 1, 4, 5, 6) : Date.UTC(2003, 1, 2 + i, 4, 5, 6))).find((p) => p.type === type)?.value); };
 /**
  * Which of the lists of names of width `w` a format with `options` uses, where name `i` is `value`; -1 for none. If this name is the same in several, the others
- * tell. If all names are, the narrow ones do, as patterns for short names are for those, too.
+ * tell. If all names are, those of another width do that has the same pattern.
  */
 function formOf(value, table, i, w, options, namesOf) {
   const lists = table[w] ?? [], forms = lists.flatMap((list, form) => (list[i] === value ? [form] : []));
@@ -75,7 +75,10 @@ function formOf(value, table, i, w, options, namesOf) {
   const type = lists[0].length === 7 ? "weekday" : "month";
   const fits = (options, lists, forms) => { const names = namesOf(options, type); return names && forms.find((form) => lists[form].every((v, k) => v === names[k])); };
   if (lists.length > 1) return fits(options, lists, forms) ?? forms[0];
-  return (w === "short" && options[type] === "short" && table.narrow.length > 1 && fits({ ...options, [type]: "narrow" }, table.narrow, [...table.narrow.keys()])) || 0;
+  if (w !== "short" || options[type] !== "short") return 0;
+  // (long names of days have patterns of their own only next to long names of months)
+  for (const other of type === "weekday" ? ["narrow", "long"] : ["narrow"]) if (table[other].length > 1) return fits({ ...options, [type]: other }, table[other], [...table[other].keys()]) ?? 0;
+  return 0;
 }
 /** The letters for formatted parts of `date` (or of any other time if `loose`). */
 function lettersOf(parts, name, h24, options, loose, n) {
