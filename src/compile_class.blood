@@ -456,6 +456,13 @@ priv fn Compiler.default_ctor(mut c: Compiler, derived: bool, name: u32, start: 
     idx + c.proto_base
 }
 
+/// Tells the `ClassRun` at `at` how many elements follow it, or takes it for nothing if they are not worth it.
+priv fn Compiler.close_run(mut c: Compiler, at: u32) {
+    let fi = c.f()
+    let n = (c.here() - at - 1) / 3
+    c.fns[fi].code[at.to_u64()] = if n > 1 { Op.ClassRun(n) } else { Op.Nop }
+}
+
 pub fn Compiler.compile_class(mut c: Compiler, ci: u32) needs { Stack } fails { SyntaxError } {
     let k = c.ast.classes[ci.to_u64()]
     let name_atom = if k.name == NONE { A_EMPTY } else { c.atom(k.name) }
@@ -526,10 +533,14 @@ pub fn Compiler.compile_class(mut c: Compiler, ci: u32) needs { Stack } fails { 
     if k.inferred != NONE { let li = (cp - c.proto_base).to_u64(); c.protos[li].inferred = c.atom(k.inferred) }
     let _ = c.emit(Op.MakeClass { proto: cp, has_super })
     // elements: stack [F proto]
+    let run = NONE
     for i in 0..k.members.len {
         let m = c.item(k.members, i)
         let N.Prop { kind, key, computed, value, is_static } = c.node(m) else { continue }
         c.set_pos(m)
+        // methods and accessors with plain names, one after the other, are made together
+        let plain = !is_static && !computed && kind != PROP_STATIC_BLOCK && kind != PROP_FIELD && c.node(key) is .Ident(_) | .Str(_)
+        if plain { if run == NONE { run = c.emit(Op.ClassRun(0)) } } else if run != NONE { c.close_run(run); run = NONE }
         if kind == PROP_STATIC_BLOCK {
             let N.Func(fi) = c.node(value) else { continue }
             let _ = c.emit(Op.Undef)
@@ -582,9 +593,11 @@ pub fn Compiler.compile_class(mut c: Compiler, ci: u32) needs { Stack } fails { 
         let p = c.compile_function(mfi)?
         let _ = c.emit(Op.MakeClosure(p))
         let ek = if kind == PROP_GET { CE_GETTER } else if kind == PROP_SET { CE_SETTER } else { CE_METHOD }
-        let needs_name = computed || is_priv || c.is_numeric_key(key) || kind == PROP_GET || kind == PROP_SET
+        // (the parser has named accessors, private ones too)
+        let needs_name = computed || c.is_numeric_key(key) || (is_priv && ek == CE_METHOD)
         let _ = c.emit(Op.ClassElem { kind: ek, is_static, flag: needs_name })
     }
+    if run != NONE { c.close_run(run) }
     // [F proto] -> [F]
     let _ = c.emit(Op.Pop)
     if inner != NONE {
@@ -680,6 +693,8 @@ pub fn Vm.make_class(mut vm: Vm, p: u32, has_super: bool) needs { Io } fails { T
     }
     let proto = vm.alloc(Kind.Ordinary, proto_parent, CLASS_OBJECT)
     vm.stack.push(.Obj(proto))
+    let last = vm.sample_closure(p)
+    vm.shapes.class_again = last != NONE && vm.objs[last.to_u64()].kind is .Closure { home, .. } && home != NONE && proto_word(vm.proto_at(home.to_u64())) == proto_word(proto_parent)
     let f = vm.make_closure(p)
     if vm.objs[f.to_u64()].kind is .Closure { proto: fp, realm, env, this_tag, this_bits, .. } {
         vm.store_kind(f.to_u64(), move Kind.Closure { realm, this_tag, is_class_ctor: true, this_bits, proto: fp, env, home: proto, extra: NONE })
@@ -780,10 +795,63 @@ pub fn Vm.class_elem(mut vm: Vm, kind: u8, is_static: bool, flag: bool) needs { 
     } else {
         Desc { set: fnv, has_set: true, enumerable: false, has_enumerable: true, configurable: true, has_configurable: true }
     }
+    if is_static && key == PropKey.Atom(A_PROTOTYPE) { fail vm.throw_type("Classes may not have a static property named 'prototype'") }
     if !vm.define_own(to, key, d)? {
         fail vm.define_refused(to, key)
     }
     vm.stack.truncate(n - 2)
+}
+
+/// ClassRun: [F proto] -> [F proto]. Does the `n` elements after `pc` and goes on behind them, or behind those before the first that is not as the compiler made it (a debugger
+/// puts its own instructions there), which the interpreter does then, with those after it. No code of the program runs, and nobody else knows the prototype yet.
+pub fn Vm.class_run(mut vm: Vm, fi: u64, pc: u32, n: u32) needs { Units } {
+    let .Obj(o) = vm.stack[vm.stack.len() - 1] else { return }
+    let at = (vm.frames[fi].code + pc + 1).to_u64()
+    let env = vm.frames[fi].env
+    vm.keep_env(env)
+    // (what a factory makes again and again below the same parent shares its shapes, any other prototype would get a line of them that is good for nothing else)
+    if !vm.shapes.class_again || vm.prop_count(o.to_u64()) + n.to_u64() > SHAPE_PROPS { vm.own_room(o, n.to_u64()) }
+    vm.room_for_props(o.to_u64(), vm.prop_count(o.to_u64()) + n.to_u64())
+    let i: u64 = 0
+    while i < n.to_u64() {
+        let (.Str(a), .MakeClosure(p), .ClassElem { kind, is_static: false, flag: false }) = (vm.code[at + i * 3], vm.code[at + i * 3 + 1], vm.code[at + i * 3 + 2]) else { break }
+        let key = vm.key_of_atom(a)
+        let f = vm.make_element(p, env, o)
+        i += 1
+        if kind == CE_METHOD {
+            let was = vm.find_prop(o, key)
+            let made = Prop { key, value: .Obj(f), setter: NONE, flags: F_HIDDEN }
+            if was == NONE { vm.push_prop(o, made) } else { vm.replace_prop_at(o, was, made) }
+            continue
+        }
+        let (getter, setter) = if kind == CE_GETTER { (f, NONE) } else { (NONE, f) }
+        // the other half mostly comes next
+        if i < n.to_u64() && vm.code[at + i * 3] is .Str(b) && a == b && vm.code[at + i * 3 + 1] is .MakeClosure(q) && vm.code[at + i * 3 + 2] is .ClassElem { kind: other, is_static: false, flag: false } {
+            if kind == CE_GETTER && other == CE_SETTER { setter = vm.make_element(q, env, o); i += 1 }
+            else if kind == CE_SETTER && other == CE_GETTER { getter = vm.make_element(q, env, o); i += 1 }
+        }
+        let was = vm.find_prop(o, key)
+        if was != NONE {
+            // (a method before it is gone, and of an accessor the half that is not here stays)
+            let old = vm.prop_at(o.to_u64(), was.to_u64())
+            if old.flags & F_ACCESSOR != 0 {
+                if getter == NONE { getter = old.value.obj_id() }
+                if setter == NONE { setter = old.setter }
+            }
+        }
+        let made = Prop { key, value: obj_or_undef(getter), setter, flags: F_ACCESSOR | F_CONFIGURABLE }
+        if was == NONE { vm.push_prop(o, made) } else { vm.replace_prop_at(o, was, made) }
+    }
+    vm.frames[fi].pc = pc + 1 + i.to_u32() * 3
+}
+
+/// The function `p` as a method, getter or setter of `home`, made in scope `env`, which is kept already.
+priv fn Vm.make_element(mut vm: Vm, p: u32, env: u32, home: u32) -> u32 {
+    let pi = p.to_u64()
+    let o = vm.new_function(closure(p, vm.realm, env, .Undef, NONE, home), vm.closure_proto_for(p), .Num(vm.protos[pi].length.to_f64()), .Str(vm.protos[pi].name))
+    vm.protos[pi].made = o
+    if vm.protos[pi].is_generator { vm.add_generator_prototype(o, p) }
+    o
 }
 
 /// Adds a private method/accessor record's property to `o`.
