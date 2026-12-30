@@ -491,6 +491,9 @@ nothing else could run in between, nobody can tell whether that happened, so the
 - `queueMicrotask` (`internal/process/task_queues.js`) hangs a task on the one queued before if no other job came between; both run in one job.
 - `Promise.all` and its like step lists without result objects (`Vm.combine`), and a plain value among them needs no promise. A plain list of promises as the engine makes them is gone
   through at once (`combine_quick`), and machine code counts the outcomes and settles the whole.
+- A context made with `microtaskMode: 'afterEvaluate'` has a queue of its own (`Realm.own_jobs`), drained after each of its scripts. A job goes where its function belongs to, bound functions
+  and proxies followed to the end (`realm_behind`); without a function for the outcome to that of the other handler, else to the realm at work, which is therefore set before each job (`drain_jobs`).
+  `WORDS_APART` says that there is such a realm; without one nothing of this is asked. `tests/smoke/contexts_own_jobs.js` compares with Node.
 - Jobs that run one after another in machine code never come by the places where the interpreter collects: `drain_jobs` asks between two of them (`maybe_gc`).
 
 Whatever makes something runnable has to queue a job or call `waits_again` before JavaScript gets control again. Changes here need `tools/jitfuzz.mjs --only 8,9,10`, which compares the order of events in async functions, async
@@ -750,16 +753,22 @@ it does what nghttp2 does as Node uses it, down to the texts in GOAWAY frames, b
 ## Workers
 
 Workers are threads of the process (`src/thread.blood`). Each has an engine and an event loop of its own and shares nothing with the others by itself.
-`lib/internal/worker.js` gives it a socket, which carries control messages: the script, standard streams, errors, requests, the exit code.
+`lib/internal/worker.js` gives it a `Link` (below), which carries control messages: the script, standard streams, errors, requests, the exit code.
 (Until 2026-12-28 each was a process; the last version that could do both is the merge of `feat/threads-default`.)
 
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
-  one of them travels they are joined by a socket (`Link`). Ports, files and shared memory go along as descriptors.
-  A frame has 16 bytes in front: length of the body, number of descriptors, length of a body in shared memory, kind. Plain data is written by
+  one of them travels they are joined by a `Link`: a queue for each direction in memory of C, with one mutex, and a pair of sockets (`src/node_link.blood`).
+  - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
+    As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
+  - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
+    `receiveMessageOnPort()` and a second look for more messages leave the socket alone and need no call of the system.
+  - Whoever owns a side is noted (`linkMove`), as a side that travels belongs to nobody. The last one to let go of a pair frees it (`linkClose`, and `Vm.release_links` at the end of an engine).
+
+  A frame has 16 bytes in front: length of the body, number of descriptors, 0, kind. Plain data is written by
   `src/node_message.blood`, which knows the common kinds of values and declines the others before anything of the program ran; `internal/serdes.js` then writes
-  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Bodies over 64 KiB, and large `ArrayBuffer`s, go as a `memfd`,
-  and a link uses one again when it has been read (a word at its start says so). Frames that wait because the socket is full are joined.
+  them, in the same format, that of V8. `v8.serialize()` and `deserialize()` do the same. Large `ArrayBuffer`s of plain data are parts of their own in the
+  message and are not written into the frame. A message only waits (`Link.output`) while its descriptors do not fit into the socket.
 - **SharedArrayBuffer** is `memfd` memory that each engine maps; `Atomics.wait` is a futex. `Atomics.waitAsync` (`src/waits.blood`): the process has one list of all who
   wait so, by the number of the buffer, which stands in its memory, since each engine has it at another address. `notify` takes them from there and wakes their loops.
 - **User and groups:** `process.setuid()` and its like go through the C library, which changes all threads before the call returns. This is what a program
@@ -807,6 +816,7 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
   | The library's image | Read-only, and mapped before the first thread starts |
   | Who opened a descriptor: a byte for each | Cleared before `close()`, set after `open()`, and the system gives no number twice in between |
   | TZ | Only the main thread changes it; the others get the address of a new text that is never freed |
+  | The queues between two ends of a channel (`node_link.blood`) | The mutex of each pair. Only the owner of a side takes from its queue, so it may look without the lock whether there is something: it was woken after that, or asks again |
   | A pool's queue, jobs that are done, thread-safe functions, handles of `uv_async_t` | The mutex of each; the last as in libuv: a word that is set before the loop is woken and cleared before the callback |
   | Loaded addons, the tables that C calls, pins of a `BackingStore` | See the head of `napi_process.blood` and "Several engines"; pins change hands with one `xchg` |
   | `SharedArrayBuffer` | One `memfd`, mapped by each engine; `Atomics` are instructions with `lock` |
@@ -1317,6 +1327,7 @@ of the library is all that depends on the processor (`Shim.x64`); the rest of th
 | `napi_async.blood` | Asynchronous work, thread-safe functions, cleanup hooks: the main thread's side |
 | `napi_process.blood` | What the process has once for all engines, who owns the rest, and the end of an engine |
 | `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex. References counted there (WebRTC does it) are noted, and the engine takes the notes over before it looks at a count or collects |
+| `uv_requests.blood` | Files and names of hosts through libuv: `uv_fs_open` and those others that published addons use, `uv_getaddrinfo`. Any thread may call them without a callback; with one the work goes to the pool through `uv_queue_work` |
 | `napi_sys.blood` | The functions of libc used, reading and writing at addresses |
 
 Rules:
@@ -1341,8 +1352,9 @@ Rules:
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll and signal, `uv_queue_work`, threads, mutexes and the
-  like, and what it says of the system (`lib/internal/addons_uv.js`). Files, streams, processes and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll, signal and udp (`lib/internal/addons_udp.js`), `uv_queue_work`, threads, mutexes and the
+  like, seven functions for files, names of hosts, and what it says of the system (`lib/internal/addons_uv.js`). Of 76 published addons with binaries for Linux that were looked at in December 2026 none imports anything else but
+  isolated-vm (`uv_dlopen`, and it needs V8 itself) and @datadog/pprof (`uv_loop_init` and `uv_spawn`, when the memory is full). Streams, processes, the other functions for files and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
 - External strings are copied, which the API allows and reports.
 
