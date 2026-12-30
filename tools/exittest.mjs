@@ -1,0 +1,116 @@
+// Finds what leaves machine code each time and never gets better code: such a fault gives right values and only takes time, so that no other test sees it.
+//   node tools/exittest.mjs [--bin PATH] [--list] [TEXT...]
+// Small functions run many times with BODE_JIT=log, which counts how often each place is left. tests/exits/stays.txt has those that are left in at least one of ten
+// rounds, each under its reason. One that is not in there is a failure, and so is one in there that is gone.
+// --list prints them as they stand in that file, with TEXT only for the functions whose name contains it.
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
+import { resolve } from 'node:path';
+
+const root = resolve(import.meta.dirname, '..'), args = process.argv.slice(2), texts = [];
+let bin = resolve(root, 'bode'), list = false;
+while (args.length) { const a = args.shift(); if (a === '--bin') bin = resolve(args.shift()); else if (a === '--list') list = true; else texts.push(a); }
+
+const ROUNDS = 30000, MOST = ROUNDS / 10;
+const programs = new Map();
+
+// a value out of an object or array that the same machine code has just made, and what is done with it
+const MAKERS = {
+  int: '(x) => ({ h: x, l: x | 0 })', wide: '(x) => ({ h: x, l: (x >>> 0) + 3e9 })', double: '(x) => ({ h: x, l: x * 0.5 + 0.25 })', element: '(x) => [x, x | 0]',
+  string: "(x) => ({ h: x, l: 'a' + (x & 7) })", boolean: '(x) => ({ h: x, l: x > 5 })', object: '(x) => ({ h: x, l: { q: x } })',
+};
+const KINDS = ['Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
+const USES = {
+  ...Object.fromEntries(KINDS.map((k) => [`into ${k}`, [`const T = new ${k}(8);`, 'T[i & 7] = v']])),
+  'into array': ['const A = [1, 2, 3, 4, 5, 6, 7, 8];', 'A[i & 7] = v'], '| 0': ['', 's = v | 0'], '>>> 0': ['', 's = v >>> 0'], '+ 1': ['', 's = v + 1'], '* 3': ['', 's = v * 3'], imul: ['', 's = Math.imul(v, 3)'],
+  '-': ['', 's = -v'], '<': ['', 's = v < 9 ? 1 : 2'], '===': ['', 's = v === 9 ? 1 : 2'], '!= null': ['', 's = v != null ? 1 : 2'], '!': ['', 's = !v'], 'as property': ['const O = { p: 1 };', 'O.p = v'],
+  'as index': ['const A = [1, 2, 3, 4, 5, 6, 7, 8];', 's = A[v]'], '? :': ['', 's = v ? 1 : 2'], typeof: ['', 's = typeof v'], template: ['', 's = `${v}`'], max: ['', 's = Math.max(v, 1)'], floor: ['', 's = Math.floor(v)'],
+  '++': ['', 'v++; s = v'], 'as argument': ['const id = (x) => x;', 's = id(v)'], 'as key': ['const M = {};', 'M[v] = 1'], switch: ['', 'switch (v) { case 1: s = 1; break; default: s = 2 }'], '??': ['', 's = v ?? 1'],
+  'into literal': ['', 's = [v]'], 'as variable': ['let e;', 'e = v'], '.length': ['', 's = v.length'], '?.': ['', 's = v?.q'],
+};
+for (const [m, make] of Object.entries(MAKERS)) {
+  for (const [u, [before, use]] of Object.entries(USES)) programs.set(`${m} ${u}`, `${before} const f = ${make}; let s = 0; function a(i) { let v = f(i)${m === 'element' ? '[1]' : '.l'}; ${use}; }`);
+}
+
+const MANY = 'Array.from({ length: 10 }, (_, k) => ({ ["p" + k]: 1,';
+const OTHERS = {
+  'write two kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
+  'write four kinds of views': 'const A = [new Uint8Array(8), new Float64Array(8), new Int32Array(8), new Uint16Array(8)]; function a(i) { A[i & 3][i & 7] = i; }',
+  'read two kinds of views': 'let s = 0; const A = [new Uint8Array(8), new Float64Array(8)]; function a(i) { s += A[i & 1][i & 7]; }',
+  'read four kinds of views': 'let s = 0; const A = [new Uint8Array(8), new Float64Array(8), new Int32Array(8), new Uint16Array(8)]; function a(i) { s += A[i & 3][i & 7]; }',
+  'read array or view': 'let s = 0; const A = [[1, 2, 3, 4, 5, 6, 7, 8], new Float64Array(8)]; function a(i) { s += A[i & 1][i & 7]; }',
+  'write array or view': 'const A = [[1, 2, 3, 4, 5, 6, 7, 8], new Float64Array(8)]; function a(i) { A[i & 1][i & 7] = i; }',
+  'write integer or double': 'const A = new Float64Array(8); function a(i) { A[i & 7] = i & 1 ? i : i / 3; }',
+  'write double into integers': 'const A = new Uint32Array(8); function a(i) { A[i & 7] = i & 1 ? i : i / 3; }',
+  'write large into integers': 'const A = new Uint32Array(8); function a(i) { A[i & 7] = i & 1 ? i : i + 4e9; }',
+  'write undefined into view': 'const A = new Float64Array(8); function a(i) { A[i & 7] = undefined; }',
+  'read behind view': 'let s = 0; const A = new Uint8Array(8); function a(i) { if (A[i & 15] === undefined) s++; }',
+  'write behind view': 'const A = new Uint8Array(8); function a(i) { A[i & 15] = 1; }',
+  'read behind array': 'let s = 0; const A = [1, 2, 3]; function a(i) { if (A[i & 7] === undefined) s++; }',
+  'read index -1': 'let s = 0; const A = [1, 2, 3]; function a(i) { if (A[(i & 3) - 1] === undefined) s++; }',
+  'length of many': 'let s = 0; const A = [new Uint8Array(8), new Float64Array(8), [1], new Int32Array(8), "abc"]; function a(i) { s += A[i % 5].length; }',
+  'write Float16Array': 'const A = new Float16Array(8); function a(i) { A[i & 7] = i; }',
+  'write BigInt64Array': 'const A = new BigInt64Array(8); function a(i) { A[i & 7] = 5n; }',
+  'read BigInt64Array': 'let s = 0n; const A = new BigInt64Array(8); function a(i) { s = A[i & 7]; }',
+  'text and number': 'let s = ""; function a(i) { s = "a" + i; }',
+  'text and double': 'let s = ""; function a(i) { s = "a" + i / 3; }',
+  '* of many types': 'let s = 0; const V = [1, 2.5, "3", true, null]; function a(i) { s = V[i % 5] * 2; }',
+  '| of many types': 'let s = 0; const V = [1, 2.5, "3", true, undefined]; function a(i) { s = V[i % 5] | 0; }',
+  '< of many types': 'let s = 0; const V = [1, 2.5, "3", true, undefined]; function a(i) { s = V[i % 5] < 2; }',
+  'key of two types': 'let s = 0; const O = { a: 1, 1: 2 }; function a(i) { s = O[i & 1 ? "a" : 1]; }',
+  'key is a double': 'let s = 0; const O = { "1.5": 1 }; function a(i) { s = O[1.5]; }',
+  'map of names': 'const O = {}; function a(i) { O["k" + (i & 1023)] = i; }',
+  'map of numbers': 'const O = {}; function a(i) { O[i & 1023] = i; }',
+  'for in': 'let s = 0; const O = { a: 1, b: 2 }; function a(i) { for (const k in O) s += O[k]; }',
+  'for in, own': 'let s = 0; class Q { a = 1; b = 2; } const O = new Q(); function a(i) { for (const k in O) if (O.hasOwnProperty(k)) s += O[k]; }',
+  delete: 'const O = { b: 1 }; function a(i) { O.a = i; delete O.a; }',
+  'throw and catch': 'let s = 0; function a(i) { try { if (i & 1) throw i; s++; } catch (e) { s += e; } }',
+  'spread': 'let s = 0; const x = [1, 2]; function a(i) { s = [...x, i].length; }',
+  'spread of object': 'let s = 0; const x = { a: 1 }; function a(i) { s = { ...x, i }; }',
+  'getters of many': `let s = 0; const V = ${MANY} get q() { return k; } })); function a(i) { s += V[i % 10].q; }`,
+  'setters of many': `const V = ${MANY} set q(v) { this.z = v; } })); function a(i) { V[i % 10].q = i; }`,
+  'methods of many': `let s = 0; const V = ${MANY} m() { return k; } })); function a(i) { s += V[i % 10].m(); }`,
+  'default of parameter': 'let s = 0; function g(x, y = x + 1) { return x + y; } function a(i) { s = g(i) + g(i, 2); }',
+  arguments: 'let s = 0; function g() { return arguments.length; } function a(i) { s = g(i, 1, 2); }',
+  'rest parameter': 'let s = 0; function g(...r) { return r.length; } function a(i) { s = g(i, 1, 2); }',
+  new: 'let s; class Q { constructor(x) { this.x = x; } } function a(i) { s = new Q(i); }',
+  super: 'let s; class Q { constructor(x) { this.x = x; } } class R extends Q { constructor(x) { super(x); this.y = 1; } } function a(i) { s = new R(i); }',
+  Map: 'let s = 0; const M = new Map([[1, 2]]); function a(i) { s += M.get(i & 1) ?? 0; }',
+  instanceof: 'let s = 0; class Q {} const q = new Q(); function a(i) { s += q instanceof Q ? 1 : 0; }',
+  'switch of text': 'let s = 0; const V = ["a", "b", "c"]; function a(i) { switch (V[i % 3]) { case "a": s++; break; case "b": s += 2; break; default: s += 3; } }',
+  'optional call': 'let s = 0; const O = { f() { return 1; } }; function a(i) { s += O.f?.() + (O.g?.() ?? 1); }',
+};
+for (const [name, code] of Object.entries(OTHERS)) programs.set(name, code);
+
+const found = [], names = [...programs.keys()].filter((n) => texts.every((t) => n.includes(t))), out = new Map();
+let bad = 0;
+const fail = (text) => { bad++; console.log(text); };
+const one = (name) => new Promise((done) => {
+  const p = spawn(bin, ['-e', `${programs.get(name)}\nfor (let i = 0; i < ${ROUNDS}; i++) a(i);`], { env: { ...process.env, BODE_JIT: 'log' }, stdio: ['ignore', 'inherit', 'pipe'] });
+  let log = '';
+  p.stderr.setEncoding('utf8').on('data', (t) => { log += t; });
+  p.on('close', (code) => {
+    if (code !== 0 || !/ exits, epoch /.test(log)) fail(`${name}: the program failed, or its JIT is off`);
+    // (which built-in function was called is told by a number that means nothing)
+    const places = [...log.matchAll(/^ {2}(\d+) (step|type|cold|range|shape|slow|root|hole) (.*) in .*#\d+ at \d+$/gm)].filter((m) => Number(m[1]) >= MOST);
+    out.set(name, [...new Set(places.map((m) => `${name}: ${m[2]} ${m[3].replace(/^Call of \d+$/, 'Call of a built-in').replace(/^Call to .*/, 'Call')}`))]);
+    done();
+  });
+});
+const queue = [...names];
+await Promise.all(Array.from({ length: availableParallelism() }, async () => { for (let n; (n = queue.shift());) await one(n); }));
+for (const n of names) found.push(...out.get(n));
+if (list) { for (const f of found) console.log(f); process.exit(bad ? 1 : 0); }
+
+const stays = new Set();
+let reason = '';
+for (const line of readFileSync(resolve(root, 'tests/exits/stays.txt'), 'utf8').split('\n')) {
+  if (line === '') reason = ''; else if (line.startsWith('# ')) reason += line;
+  else { if (!reason) fail(`no reason is given for: ${line}`); if (texts.every((t) => line.includes(t))) stays.add(line); }
+}
+for (const f of found) if (!stays.has(f)) fail(`new: ${f}`);
+const now = new Set(found);
+for (const f of stays) if (!now.has(f)) fail(`gone, to be taken out of tests/exits/stays.txt: ${f}`);
+console.log(`${names.length} functions, ${found.length} leave machine code all the time, ${stays.size} of them known${bad ? `; ${bad} failures` : ''}`);
+process.exit(bad ? 1 : 0);
