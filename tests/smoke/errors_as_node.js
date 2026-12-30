@@ -29,6 +29,9 @@ assert.strictEqual(head(() => vm.compileFunction('} {')), "SyntaxError: Unexpect
 
 // code of `eval` and JSON that is wrong is shown, as nothing else would tell where to look
 assert.match(run('-e', 'JSON.parse(\'{"a":1,}\')').stderr, /^<anonymous_script>:1\n\{"a":1,\}\n +\^\n/);
+// lines that end in \r, and a text that ends in one
+for (const [text, message] of [['\r', 'Unexpected end of JSON input'], ['[1,\r\n', 'Unexpected end of JSON input'], ['{\r', "Expected property name or '}' in JSON at position 2 (line 2 column 1)"],
+  ['{"a"\r:1,\r', 'Expected double-quoted property name in JSON at position 9 (line 3 column 1)']]) assert.throws(() => JSON.parse(text), { name: 'SyntaxError', message });
 assert.match(run(file('ev.cjs', 'eval("let a = ;")')).stderr, /^<anonymous_script>:1\nlet a = ;\n {8}\^\n/);
 
 // errors that Node throws natively do not name their code in the stack, though they have it
