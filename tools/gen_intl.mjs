@@ -225,7 +225,7 @@ function numbers(L, found) {
     per[unitDisplay] = { "": made("byte").replace(low("byte"), "{1}") };
     for (const unit of UNITS) if (unit !== "acre" && made(unit) !== per[unitDisplay][""].replace("{1}", low(unit))) per[unitDisplay][unit] = made(unit);
   }
-  const range = nf({}).formatRange(1, 2).replace(/^1/, "").replace(/2$/, ""), about = around(nf({}).formatRangeToParts(1, 1));
+  const range = nf({}).formatRange(1, 2).replace(/^\p{Nd}|\p{Nd}$/gu, ""), about = around(nf({}).formatRangeToParts(1, 1));
   return { symbols, grouping, percent, money, compact, units, per, range, about };
 }
 

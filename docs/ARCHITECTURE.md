@@ -1010,8 +1010,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 
 `Intl` and the locale-dependent methods of `Number`, `BigInt`, `Date`, `String` and arrays are written in JavaScript, in
 `lib/internal/intl/`; the bare engine (`--engine`) has none of it. `index.js` puts them into a global object: the
-`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` get
-the classes of the main realm.
+`Intl` object is made when it is first looked at, the methods load what they need when called. Contexts of `node:vm` have
+`Intl` and `WebAssembly` of their own: `lib/internal/context_library.js` runs in the realm of the context and loads these modules there
+again when they are first needed. Tables stay those of the main realm, and so do the objects that `internal/shared_objects.js` knows.
+Such modules may use nothing but names of the language, as `Buffer` and the timers do not exist there; `tools/lint_lib.mjs` looks.
 
 - **Data:** `tools/gen_intl.mjs` asks the `Intl` of Node.js for what CLDR says, by formatting samples and looking at the
   parts. There is a file per language, `locales/<language>.js`: `[base, variants]`, where the base is JSON, deflated and

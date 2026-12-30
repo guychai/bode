@@ -47,4 +47,12 @@ for (const [l, a, b, category] of [['en', 0, 1, 'other'], ['fr', 0, 1, 'one'], [
 assert.throws(() => new Intl.NumberFormat('en').formatRange(1), { name: 'TypeError', message: 'Invalid end : undefined' });
 assert.throws(() => new Intl.PluralRules('en').selectRange(NaN, 1), { name: 'RangeError', message: 'Invalid startRange : NaN' });
 assert.strictEqual(new Date(NaN).toLocaleString('en', { timeZone: 'No/Where' }), 'Invalid Date');
+// languages with digits of their own, and with a name for NaN
+for (const [l, range, nan] of [
+  ['ar-EG', '١١–٢٢', 'ليس\xa0رقمًا'], ['fa', '۱۱–۲۲', 'ناعدد'], ['bn', '১১–২২', 'NaN'], ['mr', '११–२२', 'NaN'],
+  ['my', '၁၁ - ၂၂', 'ဂဏန်းမဟုတ်သော'], ['ur-IN', '۱۱–۲۲', 'NaN'], ['en-u-nu-arab', '١١–٢٢', 'NaN'],
+]) {
+  const f = new Intl.NumberFormat(l);
+  assert.deepStrictEqual([f.formatRange(11, 22), f.format(NaN)], [range, nan]);
+}
 console.log('ok');
