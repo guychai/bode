@@ -29,6 +29,23 @@ priv fn copy_run(mut a: Asm, l: JitLayout, hole: u32) {
     a.jcc(CC_NE, next)
 }
 
+/// The same for the 16 bytes of values, as sets have them, where a deleted entry is a hole. Changes xmm0 and xmm1 too.
+priv fn pack_run(mut a: Asm, l: JitLayout, hole: u32) {
+    let next = a.label()
+    // (rax is somebody's)
+    a.mov(RSI, RAX)
+    a.bind(next)
+    a.load8(RAX, mem(RDX, 0))
+    a.cmp32_i(RAX, l.empty.to_i32())
+    a.jcc(CC_E, hole)
+    pack_value(mut a, l, mem(RDI, 0), mem(RDX, 0))
+    a.add_i(RDX, 16)
+    a.add_i(RDI, 8)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_NE, next)
+    a.mov(RAX, RSI)
+}
+
 /// Counts rsi elements for the pace of collections, about as `big_list_cost` does. Changes rsi.
 priv fn count_big(mut a: Asm, l: JitLayout) {
     let few = a.label()
@@ -45,11 +62,14 @@ priv fn count_big(mut a: Asm, l: JitLayout) {
 ///   that cannot be done. Changes rcx too.
 /// - extend: appends the rcx elements at rdx to the array at address rax, whose list has all its elements. eax is 1, or 0 if nothing was done.
 ///   Changes rcx and rdx too.
+/// - list_values, extend_values: the same where rdx has values of 16 bytes instead of cells.
 /// - room: more room for the list at address rbx: for rdi elements, at most BLOCK_CAPS. eax is 1, or 0 if nothing was done. Changes only rax.
 pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     let l = vm.jit.layout
     vm.jit.list = 0
     vm.jit.extend = 0
+    vm.jit.list_values = 0
+    vm.jit.extend_values = 0
     vm.jit.more_room = 0
     if l.packed == 0 || vm.jit.alloc == 0 || vm.jit.fetch == 0 { return }
     vm.jit_make_rooms()
@@ -147,7 +167,16 @@ pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
     a.ret()
 
-    vm.jit.extend = a.here()
+    vm.jit.extend = vm.jit_extend_code(mut a, l, false)
+    vm.jit.extend_values = vm.jit_extend_code(mut a, l, true)
+    vm.jit.list = vm.jit_list_code(mut a, l, false)
+    vm.jit.list_values = vm.jit_list_code(mut a, l, true)
+}
+
+/// `extend`, or `extend_values`.
+priv fn Vm.jit_extend_code(vm: Vm, mut a: Asm, l: JitLayout, values: bool) -> u64 {
+    let elems = l.o_elems.to_i32()
+    let at = a.here()
     let others = [RBX, RBP, RSI, RDI]
     for r in others { a.push(r) }
     let fail = a.label()
@@ -186,7 +215,7 @@ pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     a.load64(RDI, mem(RBX, elems))
     a.lea(RDI, mem_x(RDI, RBP, 3, 0))
     let hole = a.label()
-    copy_run(mut a, l, hole)
+    if values { pack_run(mut a, l, hole) } else { copy_run(mut a, l, hole) }
     a.pop(RDI)
     a.store64(mem(RBX, elems + 8), RDI)
     a.store32(mem(RBX, l.array_len.to_i32()), RDI)
@@ -200,8 +229,15 @@ pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     a.bind(end)
     for i in 0..others.len() { a.pop(others[others.len() - 1 - i]) }
     a.ret()
+    at
+}
 
-    vm.jit.list = a.here()
+/// `list`, or `list_values`.
+priv fn Vm.jit_list_code(mut vm: Vm, mut a: Asm, l: JitLayout, values: bool) -> u64 needs { Units } {
+    let at = a.here()
+    let elems = l.o_elems.to_i32()
+    let rooms = Native.words_at(mut vm.jit.rooms, 0, 0).cast_signed()
+    let others = [RBX, RBP, RSI, RDI]
     for r in others { a.push(r) }
     let cannot = a.label()
     let last = a.label()
@@ -243,7 +279,7 @@ pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     a.test(RCX, RCX)
     a.jcc(CC_E, ready)
     a.mov(RDI, RBP)
-    copy_run(mut a, l, cannot)
+    if values { pack_run(mut a, l, cannot) } else { copy_run(mut a, l, cannot) }
     a.bind(ready)
     a.mov(RDX, RBX)
     a.bind(last)
@@ -256,6 +292,7 @@ pub fn Vm.jit_shared_lists(mut vm: Vm, mut a: Asm) needs { Units } {
     a.store32_i(mem(RBX, l.o_count.to_i32()), 0)
     a.imm(RAX, -1)
     a.jmp(last)
+    at
 }
 
 /// What an array that was just made at address rbx has besides its elements and its prototype. Changes rdi.
@@ -288,10 +325,10 @@ priv fn Vm.jit_is_simple(vm: Vm, c: Jc, i: u64) -> bool {
     c.guess(i) == TY_OBJ && o != NONE && p != NONE && vm.is_simple_array(o) && vm.proto_at(o.to_u64()).obj_id() == p
 }
 
-/// Calls the shared code `list` with what is in rax, rcx and rdx: the new array takes the place of the top `pops` values. Registers `d` and `e` are for it, and at
+/// Calls the shared code at `code`, `list` or `list_values`, with what is in rax, rcx and rdx: the new array takes the place of the top `pops` values. Registers `d` and `e` are for it, and at
 /// `slow` nothing has changed.
-priv fn Jc.made_list(mut c: Jc, d: u8, e: u8, p: u32, pops: u64, slow: u32) {
-    c.a.call_to(c.list)
+priv fn Jc.made_list(mut c: Jc, code: u64, d: u8, e: u8, p: u32, pops: u64, slow: u32) {
+    c.a.call_to(code)
     c.a.cmp32_i(RAX, -1)
     c.a.jcc(CC_E, slow)
     c.a.mov(d, RAX)
@@ -347,15 +384,42 @@ pub fn Vm.jit_part(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 
         c.a.add_m(RDX, mem(d, l.o_elems.to_i32()))
     } else { c.a.load64(RDX, mem(d, l.o_elems.to_i32())) }
     c.a.imm(RAX, 0)
-    c.made_list(r, e, p, argc + 2, slow)
+    c.made_list(c.list, r, e, p, argc + 2, slow)
     c.pc + 1
 }
 
-/// Array.from of one array. NONE, with nothing done but checks, if it is to be called.
+/// Leaves unless the object in slot `i`, at address `d`, is a set that is gone through as they all are.
+pub fn Vm.jit_set_entries(mut vm: Vm, mut c: Jc, i: u64, d: u8) {
+    let l = c.l
+    c.need_epoch()
+    c.need_coll(i, d, true)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_mi(mem(d, l.o_proto.to_i32()), vm.intr[I_SET_PROTO].to_i32())
+    c.a.jcc(CC_NE, out)
+    c.a.cmp32_mi(mem(d, l.o_count.to_i32()), 0)
+    c.a.jcc(CC_NE, out)
+}
+
+/// Brings where the entries of the set at address `d` are to rdx and how many there are to rcx, those that were deleted included.
+pub fn Jc.set_entries(mut c: Jc, d: u8) {
+    c.store_at(RCX, d)
+    c.a.load64(RDX, mem(RCX, c.l.m_keys.to_i32()))
+    c.a.load64(RCX, mem(RCX, c.l.m_keys.to_i32() + 8))
+}
+
+/// Whether the object in slot `i` is a set that is gone through as they all are.
+pub fn Vm.jit_plain_set(mut vm: Vm, c: Jc, i: u64) -> bool needs { Units } {
+    let o = c.object(i)
+    o != NONE && c.guess(i) == TY_OBJ && vm.raw_kind(.Obj(o)) == RAW_SET && vm.prop_count(o.to_u64()) == 0 && vm.raw_kinds().kinds & RAW_SET != 0
+}
+
+/// Array.from of one array or set. NONE, with nothing done but checks, if it is to be called.
 pub fn Vm.jit_from(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 needs { Units } {
     let i = base + 2
     let ctor = vm.intr[I_ARRAY]
-    if c.list == 0 || c.object(base + 1) != ctor || vm.raw_kinds().kinds & RAW_ARRAY == 0 || !vm.jit_is_simple(c, i) { return NONE }
+    if c.list == 0 || c.object(base + 1) != ctor { return NONE }
+    let set = vm.jit_plain_set(c, i)
+    if set { if c.noted(JR_SHAPE) >= 3 || vm.intr[I_ARRAY_PROTO] == NONE { return NONE } } else if vm.raw_kinds().kinds & RAW_ARRAY == 0 || !vm.jit_is_simple(c, i) { return NONE }
     if !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) || !c.need(i, TY_OBJ) { return NONE }
     c.need_epoch()
     if c.slots[base + 1].at != AT_CONST {
@@ -366,13 +430,15 @@ pub fn Vm.jit_from(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 needs { Uni
     }
     let p = vm.intr[I_ARRAY_PROTO]
     let d = c.object_at(i)
-    c.need_simple(i, d, p)
+    if set { vm.jit_set_entries(mut c, i, d) } else { c.need_simple(i, d, p) }
     let (r, e) = (c.take(), c.take())
     let slow = c.other_way()
-    c.a.load64(RCX, mem(d, c.l.o_elems.to_i32() + 8))
-    c.a.load64(RDX, mem(d, c.l.o_elems.to_i32()))
+    if set { c.set_entries(d) } else {
+        c.a.load64(RCX, mem(d, c.l.o_elems.to_i32() + 8))
+        c.a.load64(RDX, mem(d, c.l.o_elems.to_i32()))
+    }
     c.a.imm(RAX, 0)
-    c.made_list(r, e, p, 3, slow)
+    c.made_list(if set { c.list_values } else { c.list }, r, e, p, 3, slow)
     c.pc + 1
 }
 
@@ -464,7 +530,7 @@ pub fn Vm.jit_regs_rest(mut vm: Vm, mut c: Jc, s: u32) -> u32 {
     c.a.shl_i(RDX, 3)
     c.a.add_m(RDX, mem(d, elems))
     c.a.imm(RAX, 0)
-    c.made_list(q, e, p, 0, slow)
+    c.made_list(c.list, q, e, p, 0, slow)
     c.unlink(at)
     c.release(at)
     c.slots[at] = const_slot(.Undef)
@@ -487,6 +553,6 @@ pub fn Vm.jit_array_room(mut vm: Vm, mut c: Jc) -> u32 {
     c.a.cmp(RAX, RCX)
     c.a.cmov(CC_A, RAX, RCX)
     c.a.imm(RCX, 0)
-    c.made_list(r, e, p, 1, slow)
+    c.made_list(c.list, r, e, p, 1, slow)
     c.pc + 1
 }
