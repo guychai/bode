@@ -167,7 +167,10 @@ const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').
   .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
   .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '')
   // (what pnpm says on the way, by the clock; its last line ends with "done")
-  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '').trim();
+  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '')
+  // (pnpm is a program of its own, in Rust. It names the way of the package that one of its threads happens to make first, and copies those
+  // that have scripts to run, where it links the others: with Node alone it says "copied" once in ten times)
+  .replace(/^Packages are (?:hard linked|copied|cloned) from /gm, 'Packages are MADE from ').trim();
 
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
