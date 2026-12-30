@@ -61,6 +61,7 @@ const kinds = [
   () => { const a = []; a.length = 5000; for (let i = rnd(9); i > 0; i--) a[rnd(5000)] = rnd(9); return a; },
   () => { const a = [, , 1, , , 2, , 3, , , ,]; return a; },
   () => new Array(rnd(40)),
+  () => { const a = Array.from({ length: 300 }, (_, i) => i); for (let i = rnd(9); i < 300; i += 1 + rnd(20)) delete a[i]; return a; },
   () => { const a = []; a.length = 3000; for (let i = 0; i < 100; i++) a[rnd(3000)] = i; for (let i = 0; i < 40; i++) delete a[Object.keys(a)[rnd(20)]]; return a; },
   () => { const a = [5, , 4]; a[2500] = 9; a.name = 'x'; a[-1] = 'y'; delete a[0]; return a; },
 ];
@@ -107,8 +108,12 @@ for (let round = 0; round < 60; round++) for (const name in uses) {
   assert.deepStrictEqual(c.filter(() => true), List.from(['below', 1]));
   delete List.prototype[200];
   assert.strictEqual(c.indexOf('below'), -1);
+  const d = Array.from({ length: 300 }, (_, i) => i);
+  delete d[250];
+  assert.ok(!(250 in d.slice()) && !(249 in d.slice(1)) && !(250 in d.concat([1])) && !(0 in d.splice(250, 2)));
+  d.splice(249, 0, 1); delete d[250];
   Array.prototype[250] = 'low';
-  try { assert.strictEqual(c.indexOf('low'), 250); assert.strictEqual(new Array(300).reduce((x, y) => x + y), 'low'); } finally { delete Array.prototype[250]; }
+  try { assert.deepStrictEqual([d.slice()[250], Object.hasOwn(d.slice(), 250), d.slice(249, 252), Object.hasOwn([].concat(d, 1), 250)], ['low', true, [1, 'low', 252], true]); assert.strictEqual(c.indexOf('low'), 250); assert.strictEqual(new Array(300).reduce((x, y) => x + y), 'low'); } finally { delete Array.prototype[250]; }
 }
 
 // a proxy is asked for every index
