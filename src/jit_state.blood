@@ -41,8 +41,8 @@ pub const AT_PACK: u8 = 8
 /// has no word for AT_RAW there.
 pub const AT_ASIDE: u8 = 9
 /// An integer as its 64 bits in memory, as it had to make room for another value (`Jc.evict`): in the word of WORDS_RAW that slot `disp` has for itself. To write it
-/// home as a double and to turn it back takes several times as long, and all rounds of a loop would wait for that. `disp` is this slot, or a local that it is a copy
-/// of, until that gets another value (`unlink`) and at most to the end of a version. Instructions of integers read the word where it is.
+/// home as a double and to turn it back takes several times as long, and all rounds of a loop would wait for that. `disp` is always this slot: a copy of a local that
+/// reads the local's word saves next to nothing, and has to be right whenever one of the two changes or goes. Instructions of integers read the word where it is.
 pub const AT_RAW: u8 = 10
 
 /// Of cells with an object, a string, a boolean or an int32: what the payload is put into. One word each of `vm.jit.words`.
@@ -592,6 +592,9 @@ priv fn Jc.prices(c: Jc) -> u32 {
     (all & ~(by_slots * 3)) | held
 }
 
+/// `Jc.fault` where a slot is in no register after it was loaded into one.
+pub const FAULT_LOAD: u32 = 17
+
 /// Notes that this cannot be translated, and which check said so for the log.
 @inline(never)
 pub fn Jc.give_up(mut c: Jc, why: u32) { if !c.failed { c.failed = true; c.fault = why } }
@@ -655,16 +658,13 @@ pub fn Jc.evict(mut c: Jc, r: u8) {
         if c.register(i) != r { continue }
         // (nobody reads it any more)
         if !c.is_live(c.pc, i) { c.unlink(i); c.forget(i.to_u32()); c.release(i); c.slots[i] = Slot { hint: c.slots[i].hint }; continue }
-        if c.slots[i].ty == TY_INT && (c.slots[i].at == AT_REG || c.slots[i].at == AT_ASIDE) {
-            // (one without a word cannot borrow another's either: it would need its own once that changes)
-            let k = if i < RAW_SLOTS { c.word_of(i) } else { NONE.to_u64() }
-            if k == NONE.to_u64() && i < RAW_SLOTS { c.put_raw(i); c.slots[i].filed = true; k = i }
-            if k != NONE.to_u64() {
-                c.let_go(r)
-                c.slots[i].at = AT_RAW
-                c.slots[i].disp = k.to_i32()
-                continue
-            }
+        if i < RAW_SLOTS && c.slots[i].ty == TY_INT && (c.slots[i].at == AT_REG || c.slots[i].at == AT_ASIDE) {
+            if !c.slots[i].filed { c.put_raw(i) }
+            c.let_go(r)
+            c.slots[i].filed = true
+            c.slots[i].at = AT_RAW
+            c.slots[i].disp = i.to_i32()
+            continue
         }
         if x == NO_REG || c.slots[i].ty != TY_INT || c.slots[i].at != AT_REG { c.send_home(i); continue }
         if !aside { c.a.from_bits(x, r); aside = true }
@@ -686,27 +686,13 @@ pub fn one_word(from: u64, n: u64, i: u64) -> Mem {
     mem(R15, (there[if i < n { 0 } else { i }] + i).to_i32() * 8)
 }
 
-/// The word for AT_RAW that has the value of slot `i` already, its own or that of the local it is a copy of, or NONE.
-priv fn Jc.word_of(c: Jc, i: u64) -> u64 {
-    if c.slots[i].filed { return i }
-    let j = c.slots[i].from.to_u64()
-    if j < c.slots.len() && j < RAW_SLOTS && c.is_local(j) && c.slots[j].filed && c.slots[j].ty == TY_INT { j } else { NONE.to_u64() }
-}
-
-/// Slot `i`, at AT_RAW in the word of another one, gets its own. Uses rax.
-pub fn Jc.own_raw(mut c: Jc, i: u64) {
-    if c.slots[i].at != AT_RAW || c.slots[i].disp == i.to_i32() { return }
-    c.put_raw(i)
-    c.slots[i].disp = i.to_i32()
-}
-
 /// Writes slot `i`, an integer, into its word. Uses rax.
 pub fn Jc.put_raw(mut c: Jc, i: u64) {
     let s = c.slots[i]
     match s.at {
         AT_REG => c.a.store64(raw(i), s.reg),
         AT_ASIDE => c.a.fstore(raw(i), s.reg),
-        AT_RAW => { if s.disp != i.to_i32() { c.a.load64(RAX, raw(s.disp.to_u64())); c.a.store64(raw(i), RAX) } },
+        AT_RAW => {},
         AT_CONST => { if s.k is .Num(x) { c.a.imm(RAX, x.to_i64()); c.a.store64(raw(i), RAX) } },
         _ => { let from = c.place(i); c.a.to_int_m(RAX, from.plus(8)); c.a.store64(raw(i), RAX) },
     }
@@ -1042,7 +1028,7 @@ pub fn Jc.store_cell(mut c: Jc, to: Mem, i: u64) {
         AT_CONST => c.cell_const(to, s.k),
         AT_XMM => c.a.fstore(to, s.reg),
         AT_ASIDE => { c.a.fbits(RAX, s.reg); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
-        AT_RAW => { c.a.load64(RAX, raw(s.disp.to_u64())); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
+        AT_RAW => { c.a.load64(RAX, raw(i)); c.a.from_int(0, RAX); c.a.fstore(to, 0) },
         AT_REG => {
             if s.ty == TY_INT { c.a.from_int(0, s.reg); c.a.fstore(to, 0); return }
             c.pack_reg(s.reg, s.ty)
@@ -1155,7 +1141,7 @@ pub fn Jc.top(c: Jc) -> u64 { c.slots.len() - 1 }
 
 /// Pushes a value; a register in it must have been counted.
 @inline
-pub fn Jc.push(mut c: Jc, s: Slot) { c.slots.push(s) }
+pub fn Jc.push(mut c: Jc, s: Slot) { c.slots.push(Slot { filed: false, ..s }) }
 
 pub fn Jc.push_reg(mut c: Jc, ty: u8, r: u8) { c.hold(r); c.push(Slot { ty, at: AT_REG, reg: r, dirty: true }) }
 pub fn Jc.push_int(mut c: Jc, r: u8, bits: u8) { c.hold(r); c.push(Slot { ty: TY_INT, bits, at: AT_REG, reg: r, dirty: true }) }
@@ -1219,8 +1205,7 @@ pub fn Jc.identity(c: Jc, i: u64) -> u32 {
 
 /// Copies slot `i` for a push.
 pub fn Jc.copied(mut c: Jc, i: u64) -> Slot {
-    // (the word of a local is good for copies too, until the local gets another value: `unlink`)
-    if c.slots[i].at == AT_RAW && (c.slots.len() >= RAW_SLOTS || !c.is_local(c.slots[i].disp.to_u64())) { c.load(i) }
+    if c.slots[i].at == AT_RAW { c.load(i) }
     let s = c.slots[i]
     let id = c.identity(i)
     if id == NONE && s.at != AT_CONST && (s.ty == TY_OBJ || s.ty <= TY_SOME) { id = c.name_it(i) }
@@ -1286,7 +1271,7 @@ pub fn Jc.uproot(mut c: Jc, n: u64) {
         else if c.slots[i].at == AT_RAW {
             // (it has a word of its own only where it is now)
             let x = c.take_x()
-            c.a.fload(x, raw(c.slots[i].disp.to_u64()))
+            c.a.fload(x, raw(i))
             c.hold(x + 16)
             c.slots[i].at = AT_ASIDE
             c.slots[i].reg = x
@@ -1302,7 +1287,6 @@ pub fn Jc.unlink(mut c: Jc, i: u64) {
     for j in 0..c.slots.len() {
         if j == i { continue }
         if c.slots[j].at == AT_SLOT && c.slots[j].disp == id { c.send_home(j) }
-        if c.slots[j].at == AT_RAW && c.slots[j].disp == id { c.own_raw(j) }
         if c.slots[j].from == i.to_u32() { c.slots[j].from = NONE }
     }
 }
@@ -1351,16 +1335,11 @@ pub fn Jc.load(mut c: Jc, i: u64) {
     if s.at == AT_ASIDE { c.take_back(i); return }
     if s.at == AT_RAW {
         let into = c.take()
-        let j = s.disp.to_u64()
-        c.a.load64(into, raw(j))
-        // (the local whose word it is shares the register)
-        for k in [i, j] {
-            if c.slots[k].at != AT_RAW || c.slots[k].disp != s.disp { continue }
-            c.hold(into)
-            c.slots[k].at = AT_REG
-            c.slots[k].reg = into
-            c.slots[k].filed = k == j
-        }
+        c.a.load64(into, raw(i))
+        c.hold(into)
+        c.slots[i].at = AT_REG
+        c.slots[i].reg = into
+        c.slots[i].filed = true
         return
     }
     // a base register in use must survive until the load is done
@@ -1456,7 +1435,12 @@ pub fn Jc.unbox(mut c: Jc, i: u64) {
 }
 
 /// The general register of slot `i`: INT, BOOL, OBJ or STR.
-pub fn Jc.reg(mut c: Jc, i: u64) -> u8 { c.load(i); c.slots[i].reg }
+pub fn Jc.reg(mut c: Jc, i: u64) -> u8 {
+    c.load(i)
+    // this must not happen: the number of the register would be a left over one, and the code wrong
+    if c.slots[i].at != AT_REG { c.give_up(FAULT_LOAD) }
+    c.slots[i].reg
+}
 
 /// The value of slot `i`, a NUM or INT, as a double. The register may be the slot's own: not to be changed.
 pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
@@ -1469,7 +1453,7 @@ pub fn Jc.xmm(mut c: Jc, i: u64) -> u8 {
         return x
     }
     if c.slots[i].at == AT_ASIDE { let x = c.take_x(); if c.slots[i].at == AT_ASIDE { c.a.fbits(RAX, c.slots[i].reg); c.a.from_int(x, RAX); return x } }
-    if c.slots[i].at == AT_RAW { let x = c.take_x(); c.a.load64(RAX, raw(c.slots[i].disp.to_u64())); c.a.from_int(x, RAX); return x }
+    if c.slots[i].at == AT_RAW { let x = c.take_x(); c.a.load64(RAX, raw(i)); c.a.from_int(x, RAX); return x }
     let r = c.reg(i)
     let x = c.take_x()
     c.a.from_int(x, r)
