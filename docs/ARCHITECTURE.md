@@ -1980,6 +1980,11 @@ A native whose argument was a parameter with a default (`decode(input = undefine
 than there are registers. So `put_beside` writes both into `vm.jit.words` when their registers are needed (`CA_BESIDE`), once, and `known_bytes` loads the address again; the length can be
 compared in memory. A constant index is a part of the address, and compared only if it is larger than all before it (`CA_LEAST`). These facts end together, with any call. `fill` with a number
 is shared code that writes 16 bytes at a time.
+What is less than a power of two (`i & 15`, `x >>> 28`) says so in its slot (`Slot.under`), and needs no comparison where the array is known to be that long.
+
+**Typed arrays made of others.** `new Uint8Array(buffer, at, n)`, `new DataView(buffer)`, `new Uint8Array(other)`, `slice`, `Uint8Array.from(other)` and `set` are done in place while everything is as
+it was built: the iterator, `constructor` and `Symbol.species` untouched, the buffer of a fixed length and there, the kinds of elements with the same bits (`same_bits`). All else is
+Blood's (b_typed.blood), which copies from memory to memory as soon as no code of the program can run between two elements.
 `x << n | x >>> 32 - n` is found by looking ahead from the first shift (`jit_rotated`), also in a small function that became a part of its caller: one instruction. With two variables,
 as for the halves of 64 bits, it is one as well.
 

@@ -115,10 +115,24 @@ pub fn Vm.view_shape(mut vm: Vm, p: u32) -> u32 {
     if s <= DICT_SHAPE { NONE } else { s }
 }
 
-/// Makes the typed array that WORDS_VIEW describes, and pushes it in place of the top `pops` values.
+/// In place of the kind of elements: a DataView.
+pub const VIEW_DATA: u8 = 0xFF
+
+/// Makes the typed array or DataView that WORDS_VIEW describes, and pushes it in place of the top `pops` values.
 pub fn Jc.push_view(mut c: Jc, p: u32, shape: u32, kind: u8, pops: u64) -> u32 {
     let l = c.l
     c.allocate(0)
+    if kind == VIEW_DATA {
+        c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_data.to_i32())
+        c.a.load64(RAX, view_word(0))
+        c.a.store32(mem(RBX, l.data_buffer.to_i32()), RAX)
+        c.a.load64(RAX, view_word(1))
+        c.a.store64(mem(RBX, l.data_offset.to_i32()), RAX)
+        c.a.load64(RAX, view_word(2))
+        c.a.store64(mem(RBX, l.data_len.to_i32()), RAX)
+        c.a.store8_i(mem(RBX, l.data_tracks.to_i32()), 0)
+        return c.push_view_of(p, shape, pops)
+    }
     c.a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_typed.to_i32())
     c.a.load64(RAX, view_word(0))
     c.a.store32(mem(RBX, l.typed_buffer.to_i32()), RAX)
@@ -128,6 +142,10 @@ pub fn Jc.push_view(mut c: Jc, p: u32, shape: u32, kind: u8, pops: u64) -> u32 {
     c.a.store64(mem(RBX, l.typed_len.to_i32()), RAX)
     c.a.store8_i(mem(RBX, l.typed_kind.to_i32()), kind)
     c.a.store8_i(mem(RBX, l.typed_tracks.to_i32()), 0)
+    c.push_view_of(p, shape, pops)
+}
+
+priv fn Jc.push_view_of(mut c: Jc, p: u32, shape: u32, pops: u64) -> u32 {
     c.set_proto(p, 0)
     c.stamp(shape, CLASS_OBJECT)
     c.pops(pops)
@@ -181,6 +199,7 @@ pub fn Vm.jit_buffer_of(mut vm: Vm, mut c: Jc, r: u8, shift: u8, slow: u32) {
 /// `new Uint8Array(n)` and its kin, where `f` is the constructor.
 pub fn Vm.jit_new_typed(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, kind: u8) -> u32 needs { Units } {
     let n = base + 2
+    if c.bytes > 0 && argc > 0 && c.extra == 0 && f == vm.intr[I_TA_CTORS + kind.to_u64()] && c.guess(n) == TY_OBJ && vm.jit_new_view(mut c, base, argc, f, kind) is .Some(to) { return to }
     if c.bytes == 0 || argc != 1 || c.extra > 0 || f != vm.intr[I_TA_CTORS + kind.to_u64()] || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return c.step() }
     if c.guess(n) == TY_UNKNOWN { return c.unknown() }
     if c.guess(n) == TY_OBJ { return vm.jit_typed_of(mut c, base, f, kind) }
@@ -189,10 +208,86 @@ pub fn Vm.jit_new_typed(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, kin
     vm.jit_zeros(mut c, n, vm.intr[I_TA_PROTOS + kind.to_u64()], kind, 3)
 }
 
-/// The same with an array of numbers.
+/// `new Uint8Array(buffer, at, count)` and its kin, and `new DataView(buffer, at, size)` if `kind` is VIEW_DATA, on a buffer that is there. Without a count the buffer must be
+/// one that keeps its size. None, with nothing done but checks, if it is something else.
+pub fn Vm.jit_new_view(mut vm: Vm, mut c: Jc, base: u64, argc: u64, f: u32, kind: u8) -> Option<u32> {
+    let (b, at, n) = (base + 2, base + 3, base + 4)
+    let o = c.object(b)
+    if c.bytes == 0 || c.extra > 0 || argc == 0 || argc > 3 || o == NONE || !(vm.objs[o.to_u64()].kind is .ArrayBuffer { .. }) || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.noted(JR_RANGE) >= 2 { return .None }
+    for i in at..base + 2 + argc { if !c.is_end(i) { return .None } }
+    let p = vm.intr[if kind == VIEW_DATA { I_DATAVIEW_PROTO } else { I_TA_PROTOS + kind.to_u64() }]
+    let shape = vm.view_shape(p)
+    if shape == NONE || !c.need(base, TY_OBJ) || !c.need(b, TY_OBJ) { return .None }
+    let has = [false, false]
+    for k in 0..2u64 {
+        let i = at + k
+        if i >= base + 2 + argc { continue }
+        if c.guess(i) == TY_UNDEF { if !c.need(i, TY_UNDEF) { return .None } } else { if !c.need_int(i) { return .None }; has[k] = true }
+    }
+    vm.jit_need_same(mut c, base, f)
+    let shift: u8 = if kind == VIEW_DATA { 0 } else { shift_of(kind) }
+    let l = c.l
+    let d = c.object_at(b)
+    let x = if has[0] { c.reg(at) } else { NO_REG }
+    let y = if has[1] { c.reg(n) } else { NO_REG }
+    let whole = c.reg(b)
+    let slow = c.other_way()
+    c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_buffer.to_u8())
+    c.a.jcc(CC_NE, slow)
+    // (immutable ones have this set too)
+    c.a.cmp8_mi(mem(d, l.buffer_detached.to_i32()), 0)
+    c.a.jcc(CC_NE, slow)
+    if !has[1] {
+        c.a.cmp8_mi(mem(d, l.buffer_resizable.to_i32()), 0)
+        c.a.jcc(CC_NE, slow)
+    }
+    c.a.load32(RCX, mem(d, l.buffer_slot.to_i32()))
+    c.a.imul_i(RCX, RCX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RCX, mem(R15, l.v_bufs))
+    c.a.load64(RCX, mem(RCX, 8))
+    // rcx: the bytes there are, rdx: where the view begins (one below 0 is large here)
+    if has[0] { c.a.mov(RDX, x) } else { c.a.imm(RDX, 0) }
+    if shift > 0 && has[0] {
+        c.a.mov(RAX, RDX)
+        c.a.and_i(RAX, (1i32 << shift.to_i32()) - 1)
+        c.a.jcc(CC_NE, slow)
+    }
+    c.a.store64(view_word(1), RDX)
+    c.a.sub(RCX, RDX)
+    c.a.jcc(CC_B, slow)
+    if has[1] {
+        c.a.mov(RAX, y)
+        c.a.cmp_i(RAX, 0)
+        c.a.jcc(CC_L, slow)
+        c.a.store64(view_word(2), RAX)
+        if shift > 0 { c.a.shl_i(RAX, shift) }
+        c.a.cmp(RAX, RCX)
+        c.a.jcc(CC_A, slow)
+    } else {
+        if shift > 0 {
+            c.a.mov(RAX, RCX)
+            c.a.and_i(RAX, (1i32 << shift.to_i32()) - 1)
+            c.a.jcc(CC_NE, slow)
+            c.a.shr_i(RCX, shift)
+        }
+        c.a.store64(view_word(2), RCX)
+    }
+    c.a.mov32(RAX, whole)
+    c.a.store64(view_word(0), RAX)
+    .Some(c.push_view(p, shape, kind, argc + 2))
+}
+
+/// The same with an array of numbers, or a typed array with the same bytes.
 priv fn Vm.jit_typed_of(mut vm: Vm, mut c: Jc, base: u64, f: u32, kind: u8) -> u32 needs { Units } {
     let s = base + 2
     let o = c.object(s)
+    if o != NONE && c.raws[0] != 0 && vm.is_typed_array(o) {
+        let t = vm.ta_view(o)
+        let p = vm.intr[I_TA_PROTOS + kind.to_u64()]
+        if t.oob || t.tracks || !alike(kind, t.kind) || vm.view_shape(p) == NONE || !vm.jit_has_bytes() || !c.need(base, TY_OBJ) || !c.need(s, TY_OBJ) { return c.step() }
+        vm.jit_need_same(mut c, base, f)
+        return vm.jit_copy_view(mut c, s, t.kind, NONE, [0, 0], kind, 3)
+    }
     // (one that was made here is known without having been seen)
     let made = c.fact(CA_LIST, c.identity(s)) is .Some(_)
     if o == NONE && !made && c.noted(JR_COLD) < 2 { return c.unknown() }
@@ -341,8 +436,95 @@ pub fn Vm.jit_part_view(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) ->
     c.push_view(p, shape, t.kind, argc + 2)
 }
 
+/// `slice` of typed arrays whose class has not been touched, and `Uint8Array.from(other)` and its kin. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_own_part(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 needs { Units } {
+    let from = id == N_TYPED + 13
+    let v = if from { base + 2 } else { base + 1 }
+    let o = c.object(v)
+    if c.bytes == 0 || c.raws[0] == 0 || o == NONE || c.guess(v) != TY_OBJ || c.noted(JR_RANGE) >= 2 || argc > 3 || (from && argc != 1) { return NONE }
+    let t = vm.ta_view(o)
+    if !vm.is_typed_array(o) || t.oob || t.tracks { return NONE }
+    let q = vm.intr[I_TA_PROTOS + t.kind.to_u64()]
+    let shape = vm.view_shape(q)
+    if shape == NONE || vm.shape_of(o) != shape || vm.proto_at(o.to_u64()).obj_id() != q { return NONE }
+    let kind = t.kind
+    let all = base + 2 + argc
+    if from {
+        kind = TA_KINDS
+        let f = c.object(base + 1)
+        for k in 0..TA_KINDS { if f != NONE && vm.intr[I_TA_CTORS + k.to_u64()] == f { kind = k } }
+        if kind == TA_KINDS || !alike(kind, t.kind) || c.guess(base + 1) != TY_OBJ || vm.raw_kinds().kinds & RAW_TYPED == 0 { return NONE }
+    } else {
+        for i in v + 1..all { if i < base + 4 && !c.is_end(i) { return NONE } }
+        if !vm.jit_keeps_species(kind, q) { return NONE }
+    }
+    let p = vm.intr[I_TA_PROTOS + kind.to_u64()]
+    if vm.view_shape(p) == NONE || !vm.jit_has_bytes() || !c.need_native(base, id) || !c.need(v, TY_OBJ) { return NONE }
+    let ends = [0u64, 0]
+    if from {
+        if !c.need(base + 1, TY_OBJ) { return NONE }
+        vm.jit_need_same(mut c, base + 1, vm.intr[I_TA_CTORS + kind.to_u64()])
+    } else {
+        for k in 0..2u64 {
+            let i = v + 1 + k
+            if i >= all { continue }
+            if c.guess(i) == TY_UNDEF { if !c.need(i, TY_UNDEF) { return NONE } } else { if !c.need_int(i) { return NONE }; ends[k] = i }
+        }
+    }
+    c.need_epoch()
+    vm.jit_copy_view(mut c, v, t.kind, shape, ends, kind, argc + 2)
+}
+
+/// Whether typed arrays of one kind have the same bytes as those of the other with the same values.
+fn alike(to: u8, of: u8) -> bool { ta_elem_size(to) == ta_elem_size(of) && same_bits(to, of) }
+
+/// A typed array of kind `kind` with a buffer of its own, for the top `pops` values: the elements of the one of kind `of` in slot `v`, whose shape is `shape` if that is not NONE,
+/// from the one that slot ends[0] says to before the one of ends[1], which are 0 for the first and the last.
+priv fn Vm.jit_copy_view(mut vm: Vm, mut c: Jc, v: u64, of: u8, shape: u32, ends: [u64; 2], kind: u8, pops: u64) -> u32 {
+    let l = c.l
+    let p = vm.intr[I_TA_PROTOS + kind.to_u64()]
+    let made = vm.view_shape(p)
+    let shift = shift_of(kind)
+    let d = c.object_at(v)
+    let x = if ends[0] != 0 { c.reg(ends[0]) } else { NO_REG }
+    let y = if ends[1] != 0 { c.reg(ends[1]) } else { NO_REG }
+    let r = c.take()
+    let at = c.take()
+    let slow = c.other_way()
+    c.typed_or(d, of, slow)
+    if shape != NONE {
+        c.a.cmp32_mi(mem(d, l.o_shape.to_i32()), shape.cast_signed())
+        c.a.jcc(CC_NE, slow)
+    }
+    c.view_bytes(d, shift, slow)
+    if x == NO_REG { c.a.imm(at, 0) } else { relative(mut c.a, at, x, r) }
+    if y == NO_REG { c.a.mov(RCX, RAX) } else { relative(mut c.a, RCX, y, r) }
+    c.a.imm(r, 0)
+    c.a.sub(RCX, at)
+    c.a.cmov(CC_AE, r, RCX)
+    c.a.cmp_i(r, (BYTES_MOST / ta_elem_size(kind)).to_i32())
+    c.a.jcc(CC_A, slow)
+    vm.jit_buffer_of(mut c, r, shift, slow)
+    c.a.mov(RAX, RDX)
+    // (making a buffer may have moved the table of them)
+    c.a.load32(RDX, mem(d, l.typed_buffer.to_i32()))
+    c.a.times(RDX, RDX, l.obj_size.to_i32())
+    c.a.add(RDX, R13)
+    c.a.load32(RDX, mem(RDX, l.buffer_slot.to_i32()))
+    c.a.imul_i(RDX, RDX, std.mem.size_of<Vec<u8>>().to_i32())
+    c.a.add_m(RDX, mem(R15, l.v_bufs))
+    c.a.load64(RDX, mem(RDX, 0))
+    if shift > 0 { c.a.shl_i(at, shift) }
+    c.a.add(RDX, at)
+    c.a.add_m(RDX, mem(d, l.typed_offset.to_i32()))
+    c.a.mov(RCX, r)
+    if shift > 0 { c.a.shl_i(RCX, shift) }
+    c.a.call_to(c.raws[BW_MOVE])
+    c.push_view(p, made, kind, pops)
+}
+
 /// Whether what `subarray` makes of a typed array with prototype `p` is one of the same class, as long as `vm.epoch` stays.
-priv fn Vm.jit_keeps_species(mut vm: Vm, kind: u8, p: u32) -> bool {
+pub fn Vm.jit_keeps_species(mut vm: Vm, kind: u8, p: u32) -> bool {
     let f = vm.intr[I_TA_CTORS + kind.to_u64()]
     let above = vm.intr[I_TYPED]
     if f == NONE || above == NONE { return false }
