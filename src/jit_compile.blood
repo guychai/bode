@@ -19,6 +19,8 @@ const LATE_VERSIONS: u32 = 4
 const ROUNDS: u32 = 3
 /// How many times the operands of an instruction are looked at, if what was seen is gone each time.
 const LOOKS_MOST: u32 = 3
+/// The same for `jit_look_again`.
+const SHAPES_MOST: u32 = 8
 /// Most machine code for one piece, and most later pieces for one function besides one for 16 instructions.
 const CODE_LIMIT: u64 = 0x40000
 /// Up to this length of a piece, a path that began with a step of the interpreter has the rest of the function for itself: in small loops it knows more.
@@ -69,7 +71,7 @@ pub fn op_name(op: Op) -> str {
         .Call(_) => "Call", .New(_) => "New", .Return | .ReturnAsync => "Return", .Add => "Add", .Sub => "Sub", .Mul => "Mul", .Div => "Div", .Mod => "Mod", .Exp => "Exp",
         .Lt | .Gt | .Le | .Ge => "compare", .StrictEq | .StrictNe => "StrictEq", .Eq | .Ne => "Eq", .MakeClosure(_) => "MakeClosure", .NewObject => "NewObject", .NewArray(_) => "NewArray",
         .PromisePart(_) => "PromisePart", .Trapped(_) => "Trapped", .ArrayRoom => "ArrayRoom", .ArrayPush => "ArrayPush", .PushEnv(_) => "PushEnv", .PopEnv => "PopEnv", .CopyEnv => "CopyEnv", .GetEnv { .. } | .GetEnvChecked { .. } | .GetEnvConst { .. } => "GetEnv", .SetEnv { .. } | .SetEnvChecked { .. } | .PutEnv { .. } => "SetEnv",
-        .GetLocal(_) | .GetLocalChecked { .. } => "GetLocal", .SetLocal(_) | .SetLocalChecked { .. } | .PutLocal(_) => "SetLocal", .Jmp(_) => "Jmp",
+        .GetLocal(_) | .GetLocalChecked { .. } => "GetLocal", .SetLocal(_) | .PutLocal(_) => "SetLocal", .SetLocalChecked { .. } => "SetLocalChecked", .Jmp(_) => "Jmp",
         .JmpIfFalse(_) | .JmpIfTrue(_) | .JmpIfFalseKeep(_) | .JmpIfTrueKeep(_) | .JmpIfNullish(_) | .JmpIfNullishUndef(_) | .JmpIfNotNullishKeep(_) => "branch",
         .TypeOf => "TypeOf", .InstanceOf => "InstanceOf", .IterStep { .. } => "IterStep", .SpreadSteps { .. } => "SpreadSteps", .Collect => "Collect", .Pairs(_) => "Pairs", .StarStep { .. } => "StarStep", .StarOwn(_) => "StarOwn", .GetIter(_) => "GetIter", .IterResult(_) => "IterResult", .IterClose(_) => "IterClose", .GetIterObject => "GetIterObject", .ForInNext(_) => "ForInNext", .TryStart(_) => "TryStart", .TryEnd => "TryEnd",
         .Yield(_) => "Yield", .Await => "Await", .GetArg(_) => "GetArg", .LoadThis => "LoadThis", .BitAnd | .BitOr | .BitXor | .Shl | .Sar | .Shr | .BitNot => "bits", .Inc | .Dec => "Inc", .Not => "Not", .Neg => "Neg",
@@ -90,7 +92,7 @@ pub fn op_name(op: Op) -> str {
 pub fn stack_effect(op: Op) -> Option<(u64, u64)> {
     match op {
         .PromisePart(k) => .Some((if k == 0 { 0 } else { 1 }, 1)),
-        .Nop | .Debugger | .Count(_) | .PushEnv(_) | .PopEnv | .CopyEnv | .SetGlobal(_) | .RequireObject | .RequireObjectCoercible | .ArrayHole | .CopyRest | .SetHome | .SetFnName { .. }
+        .Nop | .Debugger | .Count(_) | .PushEnv(_) | .PopEnv | .CopyEnv | .SetGlobal(_) | .RequireObject | .RequireObjectCoercible | .ArrayHole | .SetHome | .SetFnName { .. }
         | .TryStart(_) | .TryEnd | .TryStartBelow(_) | .IterRegsClose { .. } | .IterRegsCloseQuiet(_) | .SetLocal(_) | .SetLocalChecked { .. } | .SetEnv { .. } | .SetEnvChecked { .. } => .Some((0, 0)),
         .Undef | .Null | .True | .False | .Num(_) | .Str(_) | .BigInt(_) | .Empty | .GetLocal(_) | .GetLocalChecked { .. } | .GetEnv { .. } | .GetEnvChecked { .. } | .GetEnvConst { .. }
         | .GetGlobal(_) | .GetGlobalSeen(_) | .GetGlobalIc { .. } | .GetGlobalTypeof(_) | .LoadThis | .LoadCallee | .LoadNewTarget | .ArgCount | .LoadArguments | .LoadMappedArguments(_) | .LoadHome | .GetArg(_) | .RestArgs(_)
@@ -378,7 +380,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32, most: bool) -> u64 needs 
         // all of it is used anew at the next call (`jit_warm`)
         vm.jit.full = true
     }
-    if !good && vm.jit.log && c.solid == NONE { vm.write_err("jit: could not, ${c.fault} at ${c.fault_pc} of #${c.fault_in}, ${op_name(c.op)}, registers ${c.fault_pins}\n") }
+    if !good && vm.jit.log && c.solid == NONE && c.refused == 0 { vm.write_err("jit: could not, ${c.fault} at ${c.fault_pc} of #${c.fault_in}, ${op_name(c.op)}, registers ${c.fault_pins}\n") }
     let at = if good { c.a.address_of(begin) } else { 0 }
     if c.relies && !c.f.relies { c.f.relies = true; c.f.epoch = c.epoch }
     if good {
@@ -392,6 +394,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32, most: bool) -> u64 needs 
         c.drop_bodies()
         if c.checking != 0 { vm.jit_keep_checks(mut c) }
         let stubs: Vec<Stub> = if c.lazy != 0 { vm.jit_keep_stubs(mut c) } else { [] }
+        for (id, b) in c.backs { vm.jit.backs.insert(id, b) }
         // those of the exit before
         let (from, to) = (NONE, NONE)
         for i in 0..c.exits.len() {
@@ -599,7 +602,9 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
         let solid = c.solid
         let fits = vm.jit_fits_where(c)
         if solid != NONE { vm.jit_say_solid(c) }
+        let made = vm.jit_unmade_again(c)
         at = vm.jit_end(move c, begin, true)
+        if made { continue }
         if solid == NONE { break }
         vm.jit_found_unfit(solid.to_u64(), fits)
     }
@@ -675,6 +680,8 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
     if vm.jit.log && vm.jit.pieces == 0 { vm.jit_describe(e) }
     vm.jit.funs[fun].sides += 1
     vm.jit_note_exit(e)
+    // (an exit that went back to the beginning of an object is about another instruction)
+    if vm.jit.backs.lookup(id.to_u32()) is .Some(b) { vm.jit_note_exit(JitExit { fun: b.fun, pc: b.pc, deep: b.deep, ..e }) }
     loop {
         let c = vm.jit_begin(e.fun, fi)
         let begin = c.a.label()
@@ -688,7 +695,9 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
         let solid = c.solid
         let fits = vm.jit_fits_where(c)
         if solid != NONE { vm.jit_say_solid(c) }
+        let made = vm.jit_unmade_again(c)
         let at = vm.jit_end(move c, begin, true)
+        if made { continue }
         if solid == NONE {
             if at != 0 && e.deep > 0 && !counts && onward == 0 { vm.jit.funs[fun].onward.push((e.pc, depth, at)) }
             return at
@@ -799,6 +808,7 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
             let solid = c.solid
             let fits = vm.jit_fits_where(c)
             if solid != NONE { vm.jit_say_solid(c) }
+            again = vm.jit_unmade_again(c) || again
             at = vm.jit_end(move c, begin, true)
             if solid != NONE { vm.jit_found_unfit(solid.to_u64(), fits) } else if !again { break }
         }
@@ -1028,7 +1038,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
         if c.a.code.len() > CODE_LIMIT || (c.at.base != 0 && c.slots.len() > c.own + GROWN_SLOTS) { c.cold(); return }
         // (a loop is one of the function's own code)
         if c.at.base != 0 && c.f.ways[pc.to_u64()] == WAYS_LOOP { let _ = c.leave_here(); return }
-        if (c.f.ways[pc.to_u64()] >= 2 || (c.rare && c.f.seams[pc.to_u64()] && c.a.code.len() > OWN_REST)) && !c.fresh {
+        if (c.f.ways[pc.to_u64()] >= 2 || (c.rare && c.f.seams[pc.to_u64()] && c.a.code.len() > OWN_REST && !c.has_unmade())) && !c.fresh {
             if !c.goto(pc) { return }
             c.pins = 0
             // Whoever gets into a version of a loop made on an unusual way, perhaps when the heap had to grow once, stays there. So it counts as a usual
@@ -1039,7 +1049,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
         if c.marked { c.marks.push(OpMark { at: c.a.code.len().to_u32(), proto: c.f.proto, pc, op: c.op, facts: c.facts.len().to_u32() }) }
         c.looked = false
         if vm.jit.looks.len() > 0 { vm.jit_recall(mut c) }
-        pc = vm.jit_op(mut c)
+        pc = if c.has_unmade() { vm.jit_in_unmade(mut c) } else { vm.jit_op(mut c) }
         if pc == NONE { return }
     }
 }
@@ -1054,6 +1064,7 @@ pub fn Jc.noted(c: Jc, why: u8) -> u32 { (c.f.notes[c.pc.to_u64()].to_u32() >> (
 
 /// Lets the interpreter do the present instruction, and goes on after it. The next `pc`, or NONE.
 pub fn Jc.step(mut c: Jc) -> u32 {
+    if c.has_unmade() && c.at.base == 0 { c.refuse_unmade(); return NONE }
     if c.at.base != 0 { return c.leave_here() }
     if c.extra > 0 {
         // the interpreter takes these operands itself
@@ -1124,14 +1135,14 @@ priv fn Jc.after_step(mut c: Jc, op: Op, pops: u64, pushes: u64) {
 pub fn Jc.way(mut c: Jc, label: u32, to: u32, pops: u64) {
     c.at.sure = false
     c.at.alone = false
-    if c.lazy_way != 0 && (c.outer.len() == 0 || c.lates) { c.put_off(label, to, false, pops.to_u8(), c.slots.len()); return }
+    if c.lazy_way != 0 && (c.outer.len() == 0 || c.lates) && !c.has_unmade() { c.put_off(label, to, false, pops.to_u8(), c.slots.len()); return }
     c.is_late = false
     c.ways.push(Way { label, pc: c.pc, to, step: false, fills: false, how: WAY_STEP, rare: c.rare, pops, undef: false, at: c.at.duplicate(), outer: copy_levels(c.outer), slots: c.slots.clone(), facts: c.facts.clone(), tries: c.tries.clone() })
 }
 
 /// A label for the unusual case of an instruction, in which the interpreter does it and the path goes on.
 pub fn Jc.other_way(mut c: Jc) -> u32 {
-    if c.at.base != 0 { return c.side(JR_SLOW) }
+    if c.at.base != 0 || c.has_unmade() { return c.side(JR_SLOW) }
     let label = c.a.label()
     if c.lazy_way != 0 && c.outer.len() == 0 { c.put_off(label, NONE, true, 0, c.slots.len() - c.extra); return label }
     c.is_late = false
@@ -1141,6 +1152,7 @@ pub fn Jc.other_way(mut c: Jc) -> u32 {
 
 /// Notes a way for later. `n` is the number of slots.
 priv fn Jc.put_off(mut c: Jc, label: u32, to: u32, step: bool, pops: u8, n: u64) {
+    if c.has_unmade() { c.refuse_unmade() }
     let slots = c.late_slots.len().to_u32()
     let facts = c.late_facts.len().to_u32()
     for i in 0..n {
@@ -1167,19 +1179,40 @@ priv fn Jc.put_off(mut c: Jc, label: u32, to: u32, step: bool, pops: u8, n: u64)
 
 /// Ends the path, which goes on with the present instruction as soon as it is taken. False if that cannot be.
 pub fn Jc.look_later(mut c: Jc) -> bool {
-    if c.lazy_way == 0 || (c.outer.len() > 0 && !c.lates) { return false }
+    // (what comes later knows nothing of an object that was not made)
+    if c.lazy_way == 0 || (c.outer.len() > 0 && !c.lates) || c.has_unmade() { return false }
+    // (the path parts from no other: it is the only one, and only waits)
     c.at.sure = false
-    c.at.alone = false
     let label = c.a.label()
     c.a.jmp(label)
-    c.put_off(label, c.pc, false, 0, c.slots.len())
+    c.look_at(label)
     let k = c.later.len() - 1
-    c.later[k].how = WAY_LOOK
     // (loops are in the function itself, not in those that are parts of it)
     c.later[k].loops_from = c.old.to_u32()
     c.later[k].loops_to = if c.outer.len() == 0 { c.f.versions.len().to_u32() } else { c.opened[c.bodies[0].open.to_u64()].versions.len().to_u32() }
     c.later[k].around = if c.outer.len() == 0 { c.pc } else { c.outer[0].next }
     true
+}
+
+/// Where to go if a check fails that the present instruction makes before it does anything, like `side`. The code goes on there with all that is known, as `look_later` does,
+/// for the values that it meets then: what was known of an object made just before is lost otherwise. After a few times the interpreter does the instruction for all others.
+pub fn Vm.jit_look_again(vm: Vm, mut c: Jc) -> u32 {
+    if c.lazy_way == 0 || c.extra > 0 || (c.outer.len() > 0 && !c.lates) || c.has_unmade() { return c.side(JR_SHAPE) }
+    let had = try vm.jit.looks.get(went_key(c.f.proto, c.pc))
+    if had is .Ok(l) { if l.times >= SHAPES_MOST { return c.other_way() } }
+    let label = c.a.label()
+    c.at.sure = false
+    c.at.alone = false
+    c.look_at(label)
+    label
+}
+
+/// Notes a look at the present instruction that begins at `label`. A loop around it that knows all the rest goes on as it is: else each look would give it another version,
+/// in which the shapes that the others are for are new again.
+priv fn Jc.look_at(mut c: Jc, label: u32) {
+    c.put_off(label, c.pc, false, 0, c.slots.len())
+    let k = c.later.len() - 1
+    c.later[k].how = WAY_LOOK
 }
 
 /// The versions of loops that led to way `l`, a look, only know the loop up to there.
@@ -1245,15 +1278,15 @@ pub fn Vm.jit_forget_looks(mut vm: Vm) {
 
 /// The interpreter's answer in the last such case is to be entered in the table of properties.
 pub fn Jc.fills(mut c: Jc) {
-    if c.at.base != 0 { return }
+    if c.at.base != 0 || c.has_unmade() { return }
     if c.is_late { let k = c.later.len() - 1; c.later[k].fills = true } else { let k = c.ways.len() - 1; c.ways[k].fills = true }
 }
 
 /// How the last way noted does its instruction (WAY_*).
-pub fn Jc.way_does(mut c: Jc, how: u8) { if c.is_late { let k = c.later.len() - 1; c.later[k].how = how } else { let k = c.ways.len() - 1; c.ways[k].how = how } }
+pub fn Jc.way_does(mut c: Jc, how: u8) { if c.has_unmade() { return }; if c.is_late { let k = c.later.len() - 1; c.later[k].how = how } else { let k = c.ways.len() - 1; c.ways[k].how = how } }
 
 /// The last way noted begins with undefined on top.
-pub fn Jc.way_puts(mut c: Jc) { if c.is_late { let k = c.later.len() - 1; c.later[k].undef = true } else { let k = c.ways.len() - 1; c.ways[k].undef = true } }
+pub fn Jc.way_puts(mut c: Jc) { if c.has_unmade() { return }; if c.is_late { let k = c.later.len() - 1; c.later[k].undef = true } else { let k = c.ways.len() - 1; c.ways[k].undef = true } }
 
 /// Counts the users of each register again.
 priv fn Jc.recount(mut c: Jc) {
@@ -1394,6 +1427,7 @@ priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
 
 /// Goes on at `pc`, where paths meet. True if the code for that is to be made here, false if there was a jump to some.
 priv fn Jc.goto(mut c: Jc, pc: u32) -> bool {
+    if c.has_unmade() { c.refuse_unmade(); return false }
     let is_loop = c.f.ways[pc.to_u64()] == WAYS_LOOP
     c.settle()
     // (what is on top came from a property on this path only)

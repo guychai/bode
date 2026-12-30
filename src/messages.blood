@@ -207,7 +207,16 @@ fn expr_text(a: Ast, e: u32) -> str {
             }
             "$base${if optional { "?." } else { "" }}[${expr_text(a, prop)}]"
         },
-        .Call { callee, .. } => "${expr_text(a, callee)}(...)",
+        .Call { callee, .. } | .TaggedTemplate { tag: callee, .. } => "${expr_text(a, callee)}(...)",
+        .Assign { target, .. } => expr_text(a, target),
+        // V8 prints what it finds in the parameters of an arrow function, unless they are plain names
+        .Func(f) => if a.funcs[f.to_u64()].kind == FK_ARROW && !a.funcs[f.to_u64()].simple_params { "$PART$PART" } else { PART },
+        .Template { quasis, exprs } => {
+            if quasis.len == 1 { if a.node(a.item(quasis, 0)) is .TemplateElem { cooked, .. } { return "\"${pool_text(a, cooked)}\"" } }
+            let out = ""
+            for i in 0..quasis.len - 1 { out = "$out${expr_text(a, a.item(between(quasis, exprs), i))}" }
+            out
+        },
         .Array(l) => {
             let out = "["
             for i in 0..l.len {
@@ -457,18 +466,18 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
                 let spreads: u32 = 0
                 for k in 0..args.len { last = NONE; if a.node(a.item(args, k)) is .Spread(y) { last = y; spreads += 1 } }
                 if spreads == 0 { continue }
-                if spreads == 1 && last != NONE { site.text = expr_text(a, last); site.form = 4 }
+                // (of `eval(...x)` it does so never)
+                let callee = match a.nodes[i].n { .Call { callee: e, .. } | .New { callee: e, .. } => e, _ => NONE }
+                let evals = a.nodes[i].n is .Call { .. } && a.node(callee) is .Ident(id) && pool_text(a, id) == "eval"
+                if spreads == 1 && last != NONE && !evals { site.text = expr_text(a, last); site.from = if a.node(callee) is .Super { "super" } else { expr_text(a, callee) }; site.form = 4 }
                 else {
-                    // the first of them that is a call has the text of what was called
+                    // the first of them that is no array literal has a text if it is a call: that of what was called
                     for k in 0..args.len {
                         let .Spread(y) = a.node(a.item(args, k)) else { continue }
                         if a.pos(a.bare(y)) != at && a.nodes[i].pos != at { continue }
-                        match a.node(a.bare(y)) {
-                            .Call { callee, .. } | .New { callee, .. } => { site.text = expr_text(a, callee); site.form = 7 },
-                            .TaggedTemplate { tag, .. } => { site.text = expr_text(a, tag); site.form = 7 },
-                            _ => {},
-                        }
-                        break
+                        let called = match a.node(a.bare(y)) { .Call { callee, .. } | .New { callee, .. } => callee, .TaggedTemplate { tag, .. } => tag, _ => NONE }
+                        if called != NONE { site.text = expr_text(a, called); site.form = 7; break }
+                        if !(a.node(a.bare(y)) is .Array(_)) { break }
                     }
                 }
                 return
@@ -476,11 +485,13 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
             _ => NONE,
         }
         if e == NONE || a.pos(e) != at { continue }
+        // (behind the `=` of a pattern V8 finds only what begins at its own place)
+        if a.nodes[i].n is .Declarator { .. } && a.node(e) is .Paren(_) | .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Seq(_) | .Assign { .. } | .Binary { .. } | .Logical { .. } | .TaggedTemplate { .. } { return }
         // of `a?.b` V8 finds no text, and then none for the loop or the pattern either
         if a.node(e) is .OptChain(_) && a.nodes[i].n is .ForOf { .. } | .Declarator { .. } { return }
-        if a.node(e) is .Call { callee, .. } | .New { callee, .. } {
-            // (`const [a] = o.f()` gets no text)
-            if !result && a.node(e) is .Call { .. } && !(a.node(callee) is .Ident(_)) { return }
+        if a.node(e) is .Call { callee, .. } | .New { callee, .. } | .TaggedTemplate { tag: callee, .. } {
+            // (of a pattern V8 names what is behind `new`, and of calls only a plain name)
+            if !result && !(a.node(e) is .New { .. }) && !(a.node(e) is .Call { .. } && a.node(callee) is .Ident(_)) { return }
             site.form = 2
             site.text = expr_text(a, if site.what == SITE_ASYNC_ITERATED { e } else { callee })
             return
@@ -592,10 +603,15 @@ pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, s
     }
 }
 
-/// An iterable `v` is spread, or gone through by `yield*`, whose iterator has no function `next`, but `next`.
+/// An iterable `v` is spread, or gone through by `yield*`, whose iterator has no function `next`, but `next`. V8 blames what is called with a spread.
 pub fn Vm.throw_spread_next(mut vm: Vm, v: Value, next: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let at = vm.source_site(SITE_ITERATED)
-    if vm.sites[at].form is 1 | 2 { vm.throw_iterated(v) } else { vm.throw_not_function(next) }
+    let callee = vm.sites[at].from
+    match vm.sites[at].form {
+        1 | 2 => vm.throw_iterated(v),
+        4 => vm.throw_type("$callee is not a function"),
+        _ => vm.throw_not_function(next),
+    }
 }
 
 /// Whether the `IterStep` that frame `fi` has just begun is that of a spread in a list.
