@@ -144,6 +144,8 @@ if (one) {
 /** Whether two results only differ in the texts of errors. */
 const plainText = (t) => t.replace(/<.*>$/, '<>');
 const textOnly = (x, y) => x.length === y.length && x.every((t, i) => t === y[i] || (/^("!"|"!!"|\w*Error<)/.test(t) && plainText(t) === plainText(y[i])));
+/** A case says so by itself; codes like ERR_SSL_WRONG_VERSION_NUMBER do not. */
+const isWrong = (t) => /\bWRONG\b/.test(t ?? '');
 const mask = (t) => t.replace(/-?\d+(\.\d+)?(e[+-]?\d+)?n?/g, '0').replace(/"(?:[^"\\]|\\.)*"(?!!)/g, (q) => (q === '"!"' || q === '"!!"' ? q : '""')).slice(0, 220);
 const endsOnly = args.includes('--ends'), groups = new Map();
 const ended = [];
@@ -158,7 +160,7 @@ const work = async (seed) => {
     if (a[i] === b[i] || a[i]?.startsWith('ENDED')) continue;
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
-    const end = b[i]?.startsWith('ENDED') || (b[i]?.includes('WRONG') && !a[i]?.includes('WRONG')), mild = !end && textOnly(x, y);
+    const end = b[i]?.startsWith('ENDED') || (isWrong(b[i]) && !isWrong(a[i])), mild = !end && textOnly(x, y);
     if (end) ended.push(`${seed}:${i}`);
     if (mild) texts++;
     const name = end ? `ends ${mask(b[i]).slice(0, 200)}` : `${mask(x[k] ?? 'nothing')}\n    ${mask(y[k] ?? 'nothing')}`, group = groups.get(name) ?? { mild, end, times: 0, list: [] };
