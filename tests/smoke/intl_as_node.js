@@ -55,4 +55,14 @@ for (const [l, range, nan] of [
   const f = new Intl.NumberFormat(l);
   assert.deepStrictEqual([f.formatRange(11, 22), f.format(NaN)], [range, nan]);
 }
+// times of Temporal with their zone: hours have two digits there where a Date's have one, and +00:00 is called as Greenwich is
+for (const [zone, texts] of [
+  ['Europe/Berlin', ['01/01/1970, 01:00:00 CET', '1.1.1970, 01:00:00 MEZ', '01 Uhr Mitteleurop\u00e4ische Normalzeit']],
+  ['+05:30', ['01/01/1970, 05:30:00 GMT+5:30', '1.1.1970, 05:30:00 GMT+5:30', '05 Uhr GMT+05:30']],
+  ['+00:00', ['01/01/1970, 00:00:00 GMT', '1.1.1970, 00:00:00 GMT+0', '00 Uhr Mittlere Greenwich-Zeit']],
+]) {
+  const t = new Temporal.ZonedDateTime(0n, zone);
+  assert.deepStrictEqual([t.toLocaleString('en-GB'), t.toLocaleString('de'), t.toLocaleString('de', { hour: 'numeric', timeZoneName: 'long' })], texts);
+}
+assert.strictEqual(new Date(0).toLocaleString('en-GB', { timeZone: 'Europe/Berlin', timeZoneName: 'short' }), '01/01/1970, 1:00:00 CET');
 console.log('ok');
