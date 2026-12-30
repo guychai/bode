@@ -2,10 +2,11 @@
 // Random small programs of the parts of the language that have the most rules, against Node: generators that are told to return or throw at every place, iterators that break
 // their protocol, the helpers of iterators, classes with all their members, and the scopes of `with` and sloppy eval.
 //
-//   node tools/semfuzz.mjs [--seed N] [--count N] [--cases N] [--kinds gen,iter,class,scope] [--jobs N] [--bin PATH] [--node PATH] [--show N] [--no-shrink] [--case SEED:N]
+//   node tools/semfuzz.mjs [--seed N] [--count N] [--cases N] [--kinds gen,iter,class,scope] [--jobs N] [--bin PATH] [--node PATH] [--show N] [--no-shrink] [--case SEED:N] [--ends]
 //
 // Each of `count` programs has `cases` cases, which are compiled from their text one by one, so that a wrong error of syntax is found as well. It runs in Node, and in bode with
 // machine code from the start, with that of an ordinary run, and with a collection every few allocations. A case that differs is made smaller, line by line, and shown.
+// With --ends only what ends a process counts as a failure.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,7 +16,7 @@ import { expectSource } from './lint_src.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('--') && !['--seed', '--count', '--cases', '--kinds', '--jobs', '--bin', '--node', '--show', '--no-shrink', '--case'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('--') && !['--seed', '--count', '--cases', '--kinds', '--jobs', '--bin', '--node', '--show', '--no-shrink', '--case', '--ends'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, or) => (args.includes(name) ? args[args.indexOf(name) + 1] : or);
 const first = Number(option('--seed', 1)), count = Number(option('--count', 10)), cases = Number(option('--cases', 300)), jobs = Number(option('--jobs', 2)), most = Number(option('--show', 12));
 const bode = path.resolve(option('--bin', path.join(root, 'bode'))), node = option('--node', process.execPath);
@@ -411,7 +412,7 @@ if (args.includes('--case')) {
   process.exit(0);
 }
 if (fs.existsSync(bode) && bode.startsWith(root)) expectSource();
-let next = first, bad = 0, shown = 0, lost = 0;
+let next = first, bad = 0, shown = 0, lost = 0, ended = 0;
 const kinds_seen = new Map();
 await Promise.all(Array.from({ length: jobs }, async () => {
   while (next < first + count) {
@@ -422,6 +423,7 @@ await Promise.all(Array.from({ length: jobs }, async () => {
     for (const [name, env] of MODES) {
       const got = await run(bode, texts, env, 240000);
       if (got.end) {
+        ended++;
         // which case ends the process: by halves
         let part = texts.map((_, k) => k);
         while (part.length > 1) { const half = part.slice(0, part.length >> 1), r = await run(bode, half.map((k) => texts[k]), env, 240000); part = r.end ? half : part.slice(part.length >> 1); }
@@ -444,4 +446,4 @@ await Promise.all(Array.from({ length: jobs }, async () => {
 }));
 fs.rmSync(dir, { recursive: true });
 console.log(`${count * cases} cases, ${bad} differ${bad ? ` (${[...kinds_seen].map(([k, n]) => `${k} ${n}`).join(', ')})` : ''}${lost ? `, ${lost} programs left out, as Node did not finish them` : ''}`);
-process.exit(bad || lost ? 1 : 0);
+process.exit((args.includes('--ends') ? ended : bad || lost) ? 1 : 0);

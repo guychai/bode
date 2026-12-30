@@ -3,8 +3,9 @@
 // names the case at which it did, and the rest goes on in a new one.
 //
 // Options of all of them:
-//   [--seed N] [--count N] [--cases N] [--jobs N] [--bin PATH] [--node PATH] [--gc MODE] [--jit MODE] [--case SEED:N] [--texts] [--show N] [--each N] [--only TEXT]
-// --case runs a single one and prints its source and both results; --texts also shows what differs in nothing but the text of an error.
+//   [--seed N] [--count N] [--cases N] [--jobs N] [--bin PATH] [--node PATH] [--gc MODE] [--jit MODE] [--case SEED:N] [--texts] [--show N] [--each N] [--only TEXT] [--ends]
+// --case runs a single one and prints its source and both results; --texts also shows what differs in nothing but the text of an error;
+// --ends counts and shows only what ends the process, or is WRONG whatever Node does: for runs that nobody reads unless they fail, as some differences stay.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -111,7 +112,8 @@ const run = (bin, file, from) => new Promise((done) => {
     let pages = 0;
     try { pages = Number(fs.readFileSync(`/proc/${p.pid}/statm`, 'utf8').split(' ')[1]); } catch {}
     if (Date.now() - last > 10000) end ??= 'hangs';
-    if (pages * 4096 > 900e6) end ??= 'takes more than 900 MB';
+    // (a text as long as a text can be, and its pieces, are more than 1 GB)
+    if (pages * 4096 > 1600e6) end ??= 'takes more than 1.6 GB';
     if (end) p.kill('SIGKILL');
   }, 50);
   p.stdout.setEncoding('utf8').on('data', (t) => { out += t; last = Date.now(); });
@@ -143,7 +145,7 @@ if (one) {
 const plainText = (t) => t.replace(/<.*>$/, '<>');
 const textOnly = (x, y) => x.length === y.length && x.every((t, i) => t === y[i] || (/^("!"|"!!"|\w*Error<)/.test(t) && plainText(t) === plainText(y[i])));
 const mask = (t) => t.replace(/-?\d+(\.\d+)?(e[+-]?\d+)?n?/g, '0').replace(/"(?:[^"\\]|\\.)*"(?!!)/g, (q) => (q === '"!"' || q === '"!!"' ? q : '""')).slice(0, 220);
-const groups = new Map();
+const endsOnly = args.includes('--ends'), groups = new Map();
 const ended = [];
 let different = 0, done = 0, texts = 0, broken = 0;
 const work = async (seed) => {
@@ -156,7 +158,7 @@ const work = async (seed) => {
     if (a[i] === b[i] || a[i]?.startsWith('ENDED')) continue;
     different++;
     const x = (a[i] ?? '').split(' ; '), y = (b[i] ?? '').split(' ; '), at = x.findIndex((t, k) => t !== y[k]), k = at < 0 ? x.length : at;
-    const end = b[i]?.startsWith('ENDED'), mild = !end && textOnly(x, y);
+    const end = b[i]?.startsWith('ENDED') || (b[i]?.includes('WRONG') && !a[i]?.includes('WRONG')), mild = !end && textOnly(x, y);
     if (end) ended.push(`${seed}:${i}`);
     if (mild) texts++;
     const name = end ? `ends ${mask(b[i]).slice(0, 200)}` : `${mask(x[k] ?? 'nothing')}\n    ${mask(y[k] ?? 'nothing')}`, group = groups.get(name) ?? { mild, end, times: 0, list: [] };
@@ -173,11 +175,11 @@ const rank = (g) => (g.end ? 0 : g.mild ? 2 : 1);
 const sorted = [...groups].sort(([, a], [, b]) => rank(a) - rank(b) || b.times - a.times);
 let shown = 0;
 for (const [name, g] of sorted) {
-  if (g.mild && !textsToo) continue;
+  if ((g.mild && !textsToo) || (endsOnly && !g.end)) continue;
   if (shown++ === most) break;
   console.log(`\n=== ${g.times} times: ${name}\n${g.list.slice(0, each).join('\n')}`);
 }
 console.log(`${done} cases${about}, ${different} differ in ${groups.size} ways: ${ended.length} end the process, ${texts} only in the texts of errors${ended.length ? `; ended by ${ended.slice(0, 20).join(' ')}` : ''}`);
 if (broken > done / 10) console.log(`${broken} cases do nothing in Node, as names in them mean nothing: this run says little`);
-process.exitCode = different > 0 || broken > done / 10 ? 1 : 0;
+process.exitCode = (endsOnly ? ended.length : different) > 0 || broken > done / 10 ? 1 : 0;
 }
