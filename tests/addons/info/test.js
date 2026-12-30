@@ -1,3 +1,4 @@
+// Flags: --stack-size=3900
 'use strict';
 const a = require('./build/binding.node');
 console.log(a.look(), a.wrong());
