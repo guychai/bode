@@ -1514,6 +1514,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Loops over generators |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1606,7 +1607,11 @@ the two share a register, and what is known of the one is known of the other.
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
 It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
-are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
+are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
+
+**Getters of the library that are answered without a call** are `buffer`, `byteLength`, `byteOffset` and `length` of typed arrays, those of DataViews, `byteLength` of an ArrayBuffer and `size` of a Map or Set; each such way
+compares the kind of the object it reads from, and that object has to be `this`: where another one can be (`Reflect.get` with a receiver, `super`, a proxy without a trap), the one that the table of places answers,
+the length of a typed array, is left to its getter (`not_typed_length`).
 
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
@@ -1701,6 +1706,15 @@ a function in JavaScript for it, if the array and the callback leave nothing to 
 
 `sort` and `toSorted` share their text there (`SORT_SRC`).
 
+**Proxies** (`jit_proxy.blood`). An access to a proxy with a trap `get`, `has` or `set` becomes a call of a small stand-in (`trapGet` and others), which calls the trap and then runs the instruction
+`Trapped`. That looks whether the target contradicts what the trap said; it cannot if no property of it has to stay, which `ShapeInfo.fixed` tells. Both are calls like any other and mostly become a
+part of the caller. Traces and profiles leave these stand-ins out, and so does `f.caller`. Each access compares the shape of the handler, which with `vm.epoch` tells whether there is a trap and where; a
+handler with a getter for it, or one that is something special itself, is for the interpreter. Without a trap the instruction goes on with the target, for data properties only, as getters see the proxy.
+An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
+`target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
+Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
+
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
 of the new one, with the words of `vm.jit.words` that machine code looks at (`REALM_WORDS`). A new word of that sort belongs into that list, or a context believes what is so in another one;
@@ -1765,6 +1779,13 @@ are made in one go; the parts that are constants are copied, and plain methods a
 
 **Fields of classes.** The initialisers of a class, one function each, are also compiled as one (`join_fields`, `compile_class.blood`) once a class made some objects, if
 none of them can tell. `RunFields` calls it, so constructor and fields become one piece of code.
+
+**Private methods** are one property of each instance, however many the class has (`mark_class`, `compile_class.blood`). Its key is a symbol made for each evaluation of the class, the *brand*, and
+its value a hidden object with the methods and accessors under their names. The symbol of such a name knows its brand (`Sym.brand`), so `o.#m()` and `#m in o` look for the brand in the object
+(`find_private`); a name that lives keeps the brand alive, whose number would mean something else otherwise. Neither the hidden object nor what has it under the brand ever changes, so an object
+of a known shape has known methods: these are constants in machine code, and so is what `RunFields` gives an object. That holds as long as the numbers of the symbols mean the same: those that
+machine code knows stay in use while there is such code (`vm.jit.brands`), or a class made after another one was freed would be taken for that. A class without fields needs no call for it. Static private methods
+are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
 turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
