@@ -40,4 +40,19 @@ for (const app of [false, true]) {
     else assert.ok(r.stderr.includes('ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING'), `${name}: ${r.stdout}${r.stderr}`);
   }
 }
+
+// .env files are read before there is a Buffer; options whose value is missing, empty or not theirs
+const envFile = write('some.env', 'B=2\nA=1\n# note\nC="x\\ny"\n');
+assert.strictEqual(run([`--env-file=${envFile}`, '-p', 'process.env.A + process.env.B + process.env.C']).stdout, '12x\ny\n');
+for (const [args, text] of [[['-pe'], '--eval requires an argument'], [['-pe', '-x'], '--eval requires an argument'], [['--eval='], '--eval= requires an argument'], [['-p=1'], 'bad option: -p=1'], [['-r=./x.js'], 'bad option: -r=./x.js'], [['--env-file=.', '-e', '1'], ' .: invalid format'], [['--env-file=', '-e', '1'], ' : not found']]) {
+  const r = run(args);
+  assert.strictEqual(r.status, 9, args.join(' '));
+  assert.ok(r.stderr.includes(text), `${args.join(' ')}: ${r.stderr}`);
+}
+
+// a program that is a script without a #! line runs in the shell, as execvp() has it
+const script = write('no-line', 'echo "$0 $1 $#"\n');
+fs.chmodSync(script, 0o755);
+assert.strictEqual(require('child_process').execFileSync(script, ['a b', 'c'], { encoding: 'utf8' }), `${script} a b 2\n`);
+require('child_process').execFile(script, (err, out) => { assert.strictEqual(err, null); assert.strictEqual(out, `${script}  0\n`); });
 console.log('ok');
