@@ -59,9 +59,10 @@ async function run(exe, test) {
   const start = Date.now();
   let out = '';
   const code = await new Promise((resolve) => {
-    const child = spawn(exe, args, { cwd: test.inTemp ? temp : DIR, stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...process.env, NO_COLOR: '1', CI: '1', NEXT_TELEMETRY_DISABLED: '1' } });
+    // (one pipe for both, which keeps the order in which they were written; two would be read in any order)
+    const child = spawn('/bin/sh', ['-c', 'exec "$0" "$@" 2>&1', exe, ...args], { cwd: test.inTemp ? temp : DIR, stdio: ['ignore', 'pipe', 'ignore'], detached: true, env: { ...process.env, NO_COLOR: '1', CI: '1', NEXT_TELEMETRY_DISABLED: '1' } });
     const timer = setTimeout(() => { out += '\ntimeout'; try { process.kill(-child.pid, 'SIGKILL'); } catch { /* it just ended */ } }, 180_000);
-    for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (d) => { out += d; });
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d; });
     child.on('close', (c, signal) => { clearTimeout(timer); resolve(c ?? signal); });
   });
   if (test.quiet && code === 0) out = '';
