@@ -42,6 +42,7 @@ const LIMIT = 300;
 // what /etc has to have for programs to work at all
 const ETC = path.join(o.dir, 'etc');
 fs.mkdirSync(ETC, { recursive: true });
+fs.mkdirSync(path.join(o.dir, 'npm'), { recursive: true });
 const write = (name, text) => fs.writeFileSync(path.join(ETC, name), text);
 write('passwd', 'root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\n');
 write('group', 'root:x:0:\ntest:x:1000:\n');
@@ -250,7 +251,6 @@ if (o.in) {
 let list = Object.keys(SUITES).filter((n) => (names.length === 0 ? !SUITES[n].off : names.includes(n)));
 if (o.shard) list = list.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
 if (spawnSync('bwrap', ['--version']).status !== 0) { console.error('needs bubblewrap: these packages are the code of others'); process.exit(2); }
-fs.mkdirSync(path.join(o.dir, 'npm'), { recursive: true });
 const queue = [...list];
 let same = 0;
 await Promise.all(Array.from({ length: o.jobs }, async () => {
