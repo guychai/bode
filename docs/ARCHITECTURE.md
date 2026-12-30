@@ -1584,13 +1584,14 @@ xmm1 within an instruction; the others hold values. Numbers are kept as integers
 2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes
 to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`. In its home it would have to be a double, and in a loop that sums up each round
 would wait until that is written, read and turned back. Instructions of integers read such a word where it is, without a register for it. A slot that comes back to a register keeps in mind that its
-word is good (`Slot.filed`), so that a value is written once, however often it has to go, and copies of a local use the local's word until that gets another value.
+word is good (`Slot.filed`), so that a value is written once, however often it has to go.
 Where versions begin none of this counts, as other paths may not have written the word.
 Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
-Slots above the first 96 never do, not even in the word of a local that they are a copy of: they would need one of their own once that changes. `one_word` ends the program if machine code is
+No slot is ever in the word of another one, not even a copy of a local in the local's: that was tried and gained nothing that could be measured, but every place where one of
+the two changes or goes had to know of it, and two did not. `one_word` ends the program if machine code is
 to be made with a word that does not exist, as it would write over something else.
-Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes 79 ns a round with
-words in memory and 100 with these registers first, where Node takes 45.
+Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
+longer with these registers first than with words in memory.
 
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash

@@ -639,10 +639,16 @@ class Maker {
     const mixed = () => r.of([turn, turn, () => `(${v()} + ${v()}) | 0`, () => `(${v()} + ${read()} + ${v()}) | 0`, () => `${v()} ^ ${v()} ^ ${read()}`, () => `${v()} ^ (~${v()} & ${v()})`, () => `(${v()} & ${v()}) ^ (${v()} & ${v()})`, read, () => `${read()} | 0`, () => `Math.imul(${v()}, ${v()})`, () => { const x = v(); return `${x} ^ (${x} = ${v()} + ${v()} | 0, ${x} - ${v()})`; }, () => `${v()} >>> ${r.int(32)}`])();
     const step = (deep = 0) => r.of([...Array(7).fill(() => `${v()} = ${mixed()}`), ...Array(4).fill(() => `${view()}[${at()}] = ${r.of([v(), v(), mixed()])}`), () => `{ const t = (${v()} + ${v()}) | 0; ${v()} ^= turned(t, ${r.int(33)}); ${v()} ^= (t << 9) | (t >>> 23); }`,
       () => `if (${v()} & 1) { ${v()} = ${mixed()}; ${view()}[${at()}] = ${v()} } else ${v()} ^= ${read()}`, () => deep < 1 ? `for (let z = 0; z < ${r.of([2, 4, 8])}; z++) { ${Array.from({ length: 2 + r.int(6) }, () => step(1)).join('; ')} }` : `${v()} ^= z`, () => `${view()}.fill(${r.of(['0', v(), 'j'])}${r.of(['', `, ${at()}`, `, 1, ${at()}`])})`,
-      () => `{ const other = p; p = q; q = other; }`, () => `log(${v()})`, () => `if (j === ${r.of([3, 10, 40])}) { SHORTER.resize(${r.of([8, 40, 64])}); w = WORDS[${r.int(5)}]; }`])();
+      () => `{ const other = p; p = q; q = other; }`, () => `log(${v()})`, () => {
+        // variables of a block, read for the last time while what was read of them before still waits for its instruction
+        const all = Array.from({ length: 3 + r.int(12) }, (_, i) => `d${i}`);
+        return `{ const ${all.map((x) => `${x} = (${v()} ${r.of(['+', '-', '^'])} ${v()}) | 0`).join()}; ${v()} = (${all.map((x) => { const y = r.chance(0.7) ? v() : r.of(all); return r.of([`(${x} << ((${x} + ${y}) & 7))`, `(${x} >>> (${x} & 15))`, `Math.imul(${x}, (${x} - ${y}) | 0)`, `(${x} ^ ((${x} + ${y}) | 0))`, `(p[${x} & 15] - ${x})`, `(${x} * ((${x} ^ ${y}) & 3))`]); }).join(r.of([' ^ ', ' + ']))}) | 0; }`;
+      }, () => `if (j === ${r.of([3, 10, 40])}) { SHORTER.resize(${r.of([8, 40, 64])}); w = WORDS[${r.int(5)}]; }`])();
     // (with so many variables behind them that what comes on top is beyond the first 96 slots, which are the only ones that have some things)
     const more = r.chance(0.3) ? Array.from({ length: r.of([70, 90, 120]) }, (_, i) => `m${i}`) : [];
-    return `${pad}{ let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); }\n`;
+    // (half of the time a function of its own: which variables are read later is only known of the first 63 of a function)
+    const [head, tail] = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
+    return `${pad}${head} let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); ${tail}\n`;
   }
   loop(d, pad) {
     const r = this.r, v = `i${this.names++}`;

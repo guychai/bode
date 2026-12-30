@@ -9,7 +9,7 @@ const range = (n, f) => Array.from({ length: n }, (_, i) => f(i));
 function plan(vars, n) {
   const v = () => int(vars);
   return range(n, () => {
-    const k = int(30);
+    const k = int(32);
     if (k < 6) return { k: 'bits', d: v(), a: v(), b: v(), op: of(['^', '&', '|']) };
     if (k < 12) return { k: 'add', d: v(), a: v(), b: v(), op: of(['+', '-']) };
     if (k < 16) return { k: 'turn', d: v(), a: v(), n: 1 + int(31) };
@@ -22,9 +22,12 @@ function plan(vars, n) {
     if (k === 23) return { k: 'high', d: v(), a: v(), b: v() };
     if (k < 26) return { k: 'keep', d: v(), a: v(), b: v() };
     if (k < 28) return { k: 'inner', d: v(), a: v(), b: v() };
-    return { k: 'busy', d: v(), a: v(), b: v() };
+    if (k < 30) return { k: 'busy', d: v(), a: v(), b: v() };
+    return { k: 'last', d: v(), parts: range(4 + int(12), () => ({ a: v(), b: v(), c: v(), way: int(5) })) };
   });
 }
+const LAST = ['(t << ((t + c) & 7))', '(t * ((t & 3) - 1))', '(t >>> ((t ^ c) & 15))', '(t ^ ((t + c) | 0))', '(t >> (t & 3))'];
+const last = [(t, c) => t << ((t + c) & 7), (t) => t * ((t & 3) - 1), (t, c) => t >>> ((t ^ c) & 15), (t, c) => t ^ ((t + c) | 0), (t) => t >> (t & 3)];
 const text = (s) => {
   const [d, a, b] = [s.d, s.a, s.b].map((i) => 'v' + i);
   switch (s.k) {
@@ -43,6 +46,8 @@ const text = (s) => {
     case 'inner': return `${d} = (${a} + mix(${a}, ${b})) | 0;`;
     // has as many variables of its own, whose words are the same
     case 'busy': return `${d} = (${a} - busy(${b})) | 0;`;
+    // variables of a block, read for the last time while what was read of them before still waits: their registers are the first to go then
+    case 'last': return `{ const ${s.parts.map((p, i) => `t${i} = (v${p.a} - v${p.b}) | 0`).join()}; ${d} = ${s.parts.map((p, i) => LAST[p.way].replaceAll('t', `t${i}`).replace('c', `v${p.c}`)).join(' ^ ')}; }`;
     default: return `if (${a} > ${b}) h = (h + ${a}) % 1e9;`;
   }
 };
@@ -68,6 +73,7 @@ function expected(lines, vars, rounds) {
         case 'throw': if ((v[a] & 63) === 7) v[d] = (v[d] ^ v[a]) | 0; else v[d] = (v[d] + 1) | 0; break;
         case 'keep': { const x = v[a]; v[a] = (v[b] + 3) | 0; v[d] = x ^ ((v[b] - v[a]) | 0); break; }
         case 'inner': v[d] = (v[a] + mix(v[a], v[b])) | 0; break;
+        case 'last': v[d] = s.parts.map((p) => last[p.way]((v[p.a] - v[p.b]) | 0, v[p.c])).reduce((x, y) => x ^ y); break;
         case 'busy': v[d] = (v[a] - busy(v[b])) | 0; break;
         default: if (v[a] > v[b]) h = (h + v[a]) % 1e9;
       }
