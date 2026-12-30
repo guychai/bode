@@ -180,7 +180,7 @@ pub struct JsonCache {
     /// Atoms by a few of their units; whether one is still what it was must be looked at.
     names: Vec<u32> = []
     /// Room to write in.
-    out: Vec<u16> = []
+    out: JsonText = JsonText {}
 }
 
 priv const JSON_NAMES: u64 = 256
@@ -420,9 +420,9 @@ priv const POWERS_OF_TEN: [f64; 17] = [1.0, 10.0, 100.0, 1000.0, 10000.0, 100000
 priv fn plain_end(u: [u16], from: u64) -> u64 {
     let i = from
     while i + 16 <= u.len() {
-        let odd: u16 = 0
-        for k in 0..16u64 { let c = u[i + k]; odd |= if c < 32 || c == 34 || c == 92 { 1u16 } else { 0u16 } }
-        if odd != 0 { break }
+        let v = std.simd.u16x16.load_slice(u, i)
+        let odd = ((v & units16(0xFFE0)) == units16(0)).bitmask() | (v == units16(34)).bitmask() | (v == units16(92)).bitmask()
+        if odd != 0 { return i + odd.trailing_zeros().to_u64() }
         i += 16
     }
     while i < u.len() && u[i] != 34 && u[i] != 92 && u[i] >= 32 { i += 1 }
@@ -433,9 +433,8 @@ priv fn plain_end(u: [u16], from: u64) -> u64 {
 priv fn written_as_is(u: [u16], from: u64) -> u64 {
     let i = from
     while i + 16 <= u.len() {
-        let odd: u16 = 0
-        for k in 0..16u64 { let c = u[i + k]; odd |= if c < 32 || c == 34 || c == 92 || c & 0xF800 == 0xD800 { 1u16 } else { 0u16 } }
-        if odd != 0 { break }
+        let odd = odd_units(std.simd.u16x16.load_slice(u, i))
+        if odd != 0 { return i + odd.trailing_zeros().to_u64() }
         i += 16
     }
     while i < u.len() && u[i] >= 32 && u[i] != 34 && u[i] != 92 && u[i] & 0xF800 != 0xD800 { i += 1 }
@@ -698,12 +697,12 @@ priv fn Vm.json_stringify(mut vm: Vm, value: Value, replacer: Value, space0: Val
         for i in 0..m { st.gap.push(u[i]) }
     }
     if !(vm.is_callable(value)) {
-        st.out = std.mem.take(mut vm.json.out)
-        let done = vm.json_try_plain(mut st, value)
+        let t = std.mem.take(mut vm.json.out)
+        t.n = 0
+        let done = vm.json_try_plain(mut st, mut t, value)
         let text: Vec<u16> = []
-        if done && st.out.len() <= 16384 { text = st.out[..].to_vec() } else if done { text = std.mem.take(mut st.out) }
-        if st.out.cap() <= 65536 { st.out.clear(); vm.json.out = std.mem.take(mut st.out) }
-        st.out = []
+        if done && t.n <= 16384 { text = t.u[..t.n].to_vec() } else if done { text = std.mem.take(mut t.u); text.truncate(t.n) }
+        if t.u.len() <= 65536 { vm.json.out = t }
         if done && text.len() > MAX_STRING { fail vm.throw_range("Invalid string length") }
         if done { return vm.new_str(move text) }
     }
@@ -741,23 +740,159 @@ priv fn Vm.circle_text(mut vm: Vm, st: JsonOut, start: u64, key: PropKey) -> str
     "$out\n    --- ${vm.circle_step(key)} closes the circle"
 }
 
+/// Text that is being written: what there is ends at `n`, and `u` is longer, so that whole runs are stored without a look at how much room there is for each piece.
+@derive(std.Default)
+pub struct JsonText { u: Vec<u16> = [], n: u64 = 0, heads: Vec<JsonHeads> = [] }
+
+/// What comes before the values of objects of one shape, `,"key":` for each: the rows of a list are alike. Nothing for a key that is left out.
+@derive(std.Default)
+pub struct JsonHeads { shape: u32 = NONE, ready: bool = false, text: Vec<u16> = [], ends: Vec<u32> = [] }
+priv const HEADS: u64 = 8
+
+/// Makes the heads for a shape that came by for the second time, if it has nothing unusual.
+@inline(never)
+priv fn Vm.json_heads(vm: Vm, mut out: JsonText, i: u64, slot: u64) needs { Units } {
+    let shape = vm.objs[i].shape
+    if out.heads.len() == 0 { for _ in 0..HEADS { out.heads.push(JsonHeads {}) } }
+    if out.heads[slot].shape != shape { out.heads[slot].shape = shape; out.heads[slot].ready = false; return }
+    let t = JsonText { u: std.mem.take(mut out.heads[slot].text), n: 0, heads: [] }
+    let ends: Vec<u32> = []
+    let fits = true
+    for k in 0..vm.prop_count(i) {
+        let p = vm.prop_at(i, k)
+        if p.key is .Atom(name) {
+            if p.flags & F_ACCESSOR != 0 || name == A_TOJSON { fits = false; break }
+            if p.flags & F_ENUMERABLE != 0 { t.one(44); t.quote(vm.chars(name)); t.one(58) }
+        } else if !(p.key is .Sym(_)) { fits = false; break }
+        ends.push(t.n.to_u32())
+    }
+    t.room(16)
+    out.heads[slot].text = move t.u
+    if fits { out.heads[slot].ends = ends; out.heads[slot].ready = true }
+}
+/// Writes the units `from..to` of the heads at `slot`, in blocks: both texts are longer than what is asked for.
+@inline
+priv fn JsonText.head(mut t: JsonText, slot: u64, from: u64, to: u64) {
+    t.room(to - from + 16)
+    let i = from
+    while i < to {
+        std.simd.u16x16.store_slice(std.simd.u16x16.load_slice(t.heads[slot].text.view_of(), i), mut t.u, t.n + i - from)
+        i += 16
+    }
+    t.n += to - from
+}
+
+@inline
+priv fn JsonText.room(mut t: JsonText, more: u64) { if t.n + more > t.u.len() { t.grow(more) } }
+@inline(never)
+priv fn JsonText.grow(mut t: JsonText, more: u64) { t.u.append_copy(Vec.filled(std.num.max(t.u.len(), t.n + more - t.u.len() + 256), 0u16)) }
+@inline
+priv fn JsonText.one(mut t: JsonText, c: u16) { t.room(1); t.u[t.n] = c; t.n += 1 }
+priv fn JsonText.units(mut t: JsonText, more: [u16]) {
+    t.room(more.len())
+    let n = t.n
+    for i in 0..more.len() { t.u[n + i] = more[i] }
+    t.n = n + more.len()
+}
+/// `true`, `false` or `null`.
+priv fn JsonText.word(mut t: JsonText, w: [u16; 5], len: u64) {
+    t.room(5)
+    let n = t.n
+    for i in 0..5u64 { t.u[n + i] = w[i] }
+    t.n = n + len
+}
+priv const J_TRUE: [u16; 5] = [116, 114, 117, 101, 0]
+priv const J_FALSE: [u16; 5] = [102, 97, 108, 115, 101]
+priv const J_NULL: [u16; 5] = [110, 117, 108, 108, 0]
+
+priv fn JsonText.whole(mut t: JsonText, x: u32) {
+    t.room(10)
+    if x < 10 { t.u[t.n] = 48 + x.to_u16(); t.n += 1; return }
+    let size: u64 = 1
+    let most: u64 = 10
+    while x.to_u64() >= most { most = most * 10; size += 1 }
+    t.digits(x.to_u64(), size)
+}
+/// The last `size` digits of `x`.
+@inline
+priv fn JsonText.digits(mut t: JsonText, x: u64, size: u64) {
+    let rest = x
+    let i = t.n + size
+    while i > t.n { i -= 1; t.u[i] = 48 + (rest % 10).to_u16(); rest = rest / 10 }
+    t.n += size
+}
+priv fn JsonText.number(mut t: JsonText, x: f64) {
+    let n = x
+    if n < 0.0 { t.one(45); n = -n }
+    if n < 1000000000.0 {
+        let whole = n.to_u32()
+        if whole.to_f64() == n { t.whole(whole); return }
+        if few_decimals(n) is .Some((first, part, size)) {
+            t.whole(first)
+            t.room(8)
+            t.one(46)
+            t.digits(part, size)
+            return
+        }
+    }
+    if std.f64.is_finite(n) { t.units(number_to_units(n).view_of()) } else if n != n || x > 0.0 { t.word(J_NULL, 4) } else { t.n -= 1; t.word(J_NULL, 4) }
+}
+
+/// QuoteJSONString. The runs that are written as they are go in blocks: each is looked at while it is copied.
+priv fn JsonText.quote(mut t: JsonText, u: [u16]) {
+    let len = u.len()
+    t.room(len + 40)
+    t.u[t.n] = 34
+    let n = t.n + 1
+    let i: u64 = 0
+    while true {
+        while i + 16 <= len {
+            let v = std.simd.u16x16.load_slice(u, i)
+            std.simd.u16x16.store_slice(v, mut t.u, n)
+            let odd = odd_units(v)
+            if odd != 0 { let k = odd.trailing_zeros().to_u64(); i += k; n += k; break }
+            i += 16; n += 16
+        }
+        while i < len && as_it_is(u[i]) { t.u[n] = u[i]; i += 1; n += 1 }
+        if i >= len { break }
+        let c = u[i]
+        i += 1
+        t.n = n
+        t.room(len - i + 48)
+        let short: u16 = match c { 8 => 98, 9 => 116, 10 => 110, 12 => 102, 13 => 114, 34 => 34, 92 => 92, _ => 0 }
+        if short != 0 { t.u[n] = 92; t.u[n + 1] = short; n += 2 }
+        else if c & 0xFC00 == 0xD800 && i < len && u[i] & 0xFC00 == 0xDC00 { t.u[n] = c; t.u[n + 1] = u[i]; i += 1; n += 2 }
+        else {
+            t.u[n] = 92; t.u[n + 1] = 117
+            for k in 0..4u64 { let d = c.to_u32() >> (12 - 4 * k).to_u32() & 15; t.u[n + 2 + k] = (if d < 10 { 48 + d } else { 87 + d }).to_u16() }
+            n += 6
+        }
+    }
+    t.u[n] = 34
+    t.n = n + 1
+}
+@inline
+priv fn as_it_is(c: u16) -> bool { c >= 32 && c != 34 && c != 92 && c & 0xF800 != 0xD800 }
+/// A bit for each unit that a JSON string cannot have as it is, or that is half of a pair.
+@inline(always)
+priv fn units16(c: u16) -> simd<u16, 16> { std.simd.u16x16.splat(c) }
+@inline(always)
+priv fn odd_units(v: simd<u16, 16>) -> u32 {
+        ((v & units16(0xFFE0)) == units16(0)).bitmask() | (v == units16(34)).bitmask() | (v == units16(92)).bitmask() | ((v & units16(0xF800)) == units16(0xD800)).bitmask()
+}
+
 /// So deep `json_plain` goes.
 priv const PLAIN_DEPTH: u64 = 32
 
 /// Appends the text of a value if that takes no function of the program and nothing unusual. False when it does; `out` then has a part of it.
 /// `around` are the objects it lies in, `tame` prototypes known to have no toJSON.
-priv fn Vm.json_plain(vm: Vm, mut out: Vec<u16>, v: Value, gap: [u16], outside: u64, mut around: Vec<u32>, mut tame: Vec<Value>) -> bool needs { Units } {
-    if out.len() > MAX_STRING { return false }
+priv fn Vm.json_plain(vm: Vm, mut out: JsonText, v: Value, gap: [u16], outside: u64, mut around: Vec<u32>, mut tame: Vec<Value>) -> bool needs { Units } {
+    if out.n > MAX_STRING { return false }
     match v {
-        .Str(s) => { vm.json_quote_str(mut out, s); return true },
-        .Num(n) => {
-            if n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { push_whole(mut out, n.to_u32()) }
-            else if n < 0.0 && n > -1000000000.0 && (-n).to_u32().to_f64() == -n { out.push(45); push_whole(mut out, (-n).to_u32()) }
-            else if std.f64.is_finite(n) { append_units(mut out, number_to_units(n).view_of()) } else { push_ascii(mut out, "null") }
-            return true
-        },
-        .Bool(b) => { push_ascii(mut out, if b { "true" } else { "false" }); return true },
-        .Null => { push_ascii(mut out, "null"); return true },
+        .Str(s) => { out.quote(vm.chars(s)); return true },
+        .Num(n) => { out.number(n); return true },
+        .Bool(b) => { if b { out.word(J_TRUE, 4) } else { out.word(J_FALSE, 5) }; return true },
+        .Null => { out.word(J_NULL, 4); return true },
         .Obj(_) => {},
         _ => return false,
     }
@@ -781,35 +916,50 @@ priv fn Vm.json_plain(vm: Vm, mut out: Vec<u16>, v: Value, gap: [u16], outside: 
     let depth = outside + around.len()
     let any = false
     if is_array {
-        out.push(91)
+        out.one(91)
         for k in 0..vm.objs[i].elems.len() {
             let e = vm.objs[i].elems[k].get()
-            if any { out.push(44) }
+            if any { out.one(44) }
             any = true
             new_json_line(mut out, gap, depth)
-            if e is .Undef | .Sym(_) || vm.is_callable(e) { push_ascii(mut out, "null") }
-            else if e is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { push_whole(mut out, n.to_u32()) }
+            if e is .Undef | .Sym(_) || vm.is_callable(e) { out.word(J_NULL, 4) }
+            else if e is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { out.whole(n.to_u32()) }
             else if !vm.json_plain(mut out, e, gap, outside, mut around, mut tame) { return false }
         }
     } else {
-        out.push(123)
+        out.one(123)
+        let shape = vm.objs[i].shape
+        let slot = shape.to_u64() % HEADS
+        if gap.len() == 0 && (out.heads.len() == 0 || out.heads[slot].shape != shape || !out.heads[slot].ready) { vm.json_heads(mut out, i, slot) }
         for k in 0..vm.prop_count(i) {
+            // (a value may have been an object whose heads took the place of these)
+            if gap.len() == 0 && out.heads[slot].ready && out.heads[slot].shape == shape && k < out.heads[slot].ends.len() {
+                let from: u64 = if k == 0 { 0 } else { out.heads[slot].ends[k - 1].to_u64() }
+                let to = out.heads[slot].ends[k].to_u64()
+                let value = vm.prop_value(i, k)
+                if from == to || value is .Undef | .Sym(_) || vm.is_callable(value) { continue }
+                out.head(slot, if any { from } else { from + 1 }, to)
+                any = true
+                if value is .Num(n) && n >= 0.0 && n < 1000000000.0 && n.to_u32().to_f64() == n { out.whole(n.to_u32()) }
+                else if !vm.json_plain(mut out, value, gap, outside, mut around, mut tame) { return false }
+                continue
+            }
             let p = vm.prop_at(i, k)
             let .Atom(name) = p.key else { if p.key is .Sym(_) { continue } else { return false } }
             if p.flags & F_ACCESSOR != 0 || name == A_TOJSON { return false }
             if p.flags & F_ENUMERABLE == 0 || p.value is .Undef | .Sym(_) || vm.is_callable(p.value) { continue }
-            if any { out.push(44) }
+            if any { out.one(44) }
             any = true
             new_json_line(mut out, gap, depth)
-            vm.json_quote_str(mut out, name)
-            out.push(58)
-            if gap.len() > 0 { out.push(32) }
+            out.quote(vm.chars(name))
+            out.one(58)
+            if gap.len() > 0 { out.one(32) }
             if !vm.json_plain(mut out, p.value, gap, outside, mut around, mut tame) { return false }
         }
     }
     around.truncate(around.len() - 1)
     if any { new_json_line(mut out, gap, depth - 1) }
-    out.push(if is_array { 93 } else { 125 })
+    out.one(if is_array { 93 } else { 125 })
     true
 }
 
@@ -825,46 +975,23 @@ priv fn Vm.lacks_tojson(vm: Vm, proto: Value) -> bool {
 }
 
 @inline
-priv fn new_json_line(mut out: Vec<u16>, gap: [u16], depth: u64) {
+priv fn new_json_line(mut out: JsonText, gap: [u16], depth: u64) {
     if gap.len() == 0 { return }
-    out.push(10)
-    for _ in 0..depth { append_units(mut out, gap) }
+    out.one(10)
+    for _ in 0..depth { out.units(gap) }
 }
 
-priv fn push_whole(mut out: Vec<u16>, n: u32) {
-    if n < 10 { out.push(48 + n.to_u16()); return }
-    let size: u64 = 1
-    let most: u64 = 10
-    while n.to_u64() >= most { most = most * 10; size += 1 }
-    let at = out.len()
-    for _ in 0..size { out.push(48) }
-    let rest = n
-    let i = at + size
-    while i > at { i -= 1; out[i] = 48 + (rest % 10).to_u16(); rest = rest / 10 }
-}
-
-/// json_quote of a string: most go in one piece.
-priv fn Vm.json_quote_str(vm: Vm, mut out: Vec<u16>, s: u32) needs { Units } {
-    let u = vm.chars(s)
-    if written_as_is(u, 0) < u.len() { json_quote(mut out, u); return }
-    out.push(34)
-    vm.append_str(mut out, s)
-    out.push(34)
-}
-
-/// `json_plain` for all of `v`, a part of what is written. What it wrote is taken back when it does not work; that must not happen too often.
-priv fn Vm.json_try_plain(vm: Vm, mut st: JsonOut, v: Value) -> bool needs { Units } {
+/// `json_plain` for all of `v`, which is the text or a part of it. When that does not work it was in vain; that must not happen too often.
+priv fn Vm.json_try_plain(vm: Vm, mut st: JsonOut, mut t: JsonText, v: Value) -> bool needs { Units } {
     if !(st.replacer is .Undef) || st.has_list || st.wasted > st.out.len() / 2 + 4000 || st.out.len() > MAX_STRING { return false }
-    let mark = st.out.len()
     let around: Vec<u32> = []
     let tame: Vec<Value> = []
-    if vm.json_plain(mut st.out, v, st.gap.view_of(), st.levels.len(), mut around, mut tame) { return true }
-    st.wasted += st.out.len() - mark + 16
-    st.out.truncate(mark)
+    for k in 0..t.heads.len() { t.heads[k].shape = NONE; t.heads[k].ready = false } // the number of a shape may be another's by now
+    if vm.json_plain(mut t, v, st.gap.view_of(), st.levels.len(), mut around, mut tame) { return true }
+    st.wasted += t.n + 16
     false
 }
 
-/// SerializeJSONProperty: appends the serialization, of an object only the beginning. JS_NOTHING when the value is undefined.
 priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey) -> u8 needs { Io } fails { Throw } {
     let value = vm.get(holder, key)?
     let has_tojson_lookup = if value is .BigInt(_) { vm.intr[I_BIGINT_PROTO] != NONE } else { value is .Obj(_) }
@@ -907,7 +1034,12 @@ priv fn Vm.json_ser_prop(mut vm: Vm, mut st: JsonOut, holder: u32, key: PropKey)
         .BigInt(_) => fail vm.throw_type("Do not know how to serialize a BigInt"),
         .Obj(o) => {
             if vm.is_callable(value) { return JS_NOTHING }
-            if vm.json_try_plain(mut st, value) { return JS_WRITTEN }
+            let t = std.mem.take(mut vm.json.out)
+            t.n = 0
+            let done = vm.json_try_plain(mut st, mut t, value)
+            if done { append_units(mut st.out, t.u[..t.n]) }
+            if t.u.len() <= 65536 { vm.json.out = t }
+            if done { return JS_WRITTEN }
             let handles = vm.handles.len()
             vm.handles.push(value)
             for i in 0..std.num.min(st.stack.len(), JSON_NEAR) { if st.stack[i] == o { let text = vm.circle_text(st, i, key); fail vm.throw_type(text) } }
