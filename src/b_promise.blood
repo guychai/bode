@@ -379,7 +379,7 @@ pub fn Vm.settle_promise(mut vm: Vm, p: u32, st: u8, v: Value) {
     let list = values_of(cells)
     let i: u64 = 0
     while i + 4 <= list.len() {
-        vm.push_job(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: job_kind(list[i + 1], st), ctx: list[i + 3] })
+        vm.push_job_of(Job { func: vm.waiting_handler(list[i], list[i + 1], st), arg: v, arg2: list[i + 2], kind: job_kind(list[i + 1], st), ctx: list[i + 3] }, if st == 1 { list[i + 1] } else { list[i] })
         i += 4
     }
 }
@@ -451,7 +451,7 @@ priv fn Vm.add_reaction(mut vm: Vm, p: u32, onf: Value, onr: Value, to: Value) n
     if state == 2 && !handled && vm.node.on { vm.note_handled(p) }
     let ctx = vm.async_context()
     if state == 0 { vm.append_elems(i, [onf, onr, to, ctx]) }
-    else { vm.push_job(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: job_kind(onr, state), ctx }) }
+    else { vm.push_job_of(Job { func: vm.waiting_handler(onf, onr, state), arg: result, arg2: to, kind: job_kind(onr, state), ctx }, if state == 1 { onr } else { onf }) }
     if !handled { vm.store_kind(i, move Kind.Promise { state, result, handled: true }) }
 }
 
@@ -577,11 +577,14 @@ pub fn Vm.job_gives(mut vm: Vm, to: Value, ok: bool, val: Value) needs { Io } fa
 
 /// Queues a job: on the main queue, or that of the realm the job's function belongs to when the
 /// realm keeps its own.
-pub fn Vm.push_job(mut vm: Vm, move j: Job) {
+pub fn Vm.push_job(mut vm: Vm, move j: Job) { vm.push_job_of(j, .Undef) }
+
+/// Without a function for its outcome a job goes where the reaction's `other` handler belongs to, and without any to the realm at work, as in V8.
+priv fn Vm.push_job_of(mut vm: Vm, move j: Job, other: Value) {
     vm.waits_again()
     if vm.jit.words[WORDS_APART.to_u64()] != 0 {
-        let who = if vm.waiting_record(j.func) is .Some(rec) { vm.rec_get(rec, 3) } else { j.func }
-        let r = vm.function_realm(who.obj_id()).to_u64()
+        let who = if vm.waiting_record(j.func) is .Some(rec) { vm.rec_get(rec, 3) } else if j.func is .Undef { other } else { j.func }
+        let r = vm.realm_behind(who.obj_id()).to_u64()
         if vm.realms[r].own_jobs { vm.realms[r].jobs.push(j); return }
     }
     vm.jobs.push(j)
@@ -619,6 +622,8 @@ pub fn Vm.drain_jobs(mut vm: Vm, q: u64) needs { Io } fails { Throw } {
         let failed = false
         let i: u64 = 0
         while i < n {
+            // (the realm is that of whoever ran the script, and calls go back to it: a job without a function belongs to this one)
+            if q != 0 { vm.enter_realm(q.to_u32()) }
             // (without an address each is for Blood)
             let r = try { if place != 0 { vm.jit_do_jobs(place, at, i)? } else { vm.do_job(at, i, i + 1 == n && q == 0)?; i + 1 } }
             vm.handles.truncate(hmark + 1)
@@ -688,7 +693,7 @@ pub fn Vm.new_promise_capability(mut vm: Vm, c: Value) -> (Value, Value, Value) 
             }
         }
     }
-    if !vm.is_constructor(c) { fail vm.throw_type("Promise resolve or reject function is not callable") }
+    if !vm.is_constructor(c) { fail vm.throw_type("${vm.describe(c)} is not a constructor") }
     let rec = vm.rec_new([.Undef, .Undef])
     vm.handles.push(.Obj(rec))
     let ex = vm.native_closure(N_PROMISE + 82, 2, .Obj(rec))
@@ -1070,6 +1075,7 @@ pub fn Vm.native_promise(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
         5 => vm.promise_combinator(f, this, a0, 2)?,
         6 => vm.promise_combinator(f, this, a0, 3)?,
         7 => {
+            if !(this is .Obj(_)) { fail vm.throw_type("Promise.withResolvers called on non-object") }
             let (p, res, rej) = vm.new_promise_capability(this)?
             vm.handles.push(p)
             vm.handles.push(res)
@@ -1239,7 +1245,7 @@ pub fn Vm.install_promise(mut vm: Vm) needs { Units } {
 /// Array.fromAsync is a native shim around an async function written in JS (compiled on first
 /// use with captured intrinsics and helpers, then cached in the native's data slot).
 pub fn from_async_source() -> str {
-    "(function (isCtor, call, defineData, getIter, toObject, lengthOf, ArrayCtor, TypeErrorCtor) {
+    "(function (isCtor, call, defineData, getIter, toObject, lengthOf, ArrayCtor, TypeErrorCtor, refuse) {
   'use strict';
   async function closeIter(iter, err) {
     try { var ret = iter.return; if (ret !== undefined && ret !== null) { await call(ret, iter); } } catch (e) {}
@@ -1249,7 +1255,7 @@ pub fn from_async_source() -> str {
     var C = this;
     var mapping = false;
     if (mapfn !== undefined) {
-      if (typeof mapfn !== 'function') throw new TypeErrorCtor('Array.fromAsync: mapper is not a function');
+      if (typeof mapfn !== 'function') refuse('', mapfn, ' is not a function');
       mapping = true;
     }
     var rec = getIter(asyncItems);
@@ -1307,6 +1313,9 @@ priv fn Vm.from_async_impl(mut vm: Vm, f: u32) -> Value needs { Io } fails { Thr
     helpers.push(vm.proto_of(I_ARRAY))
     let g = vm.global
     helpers.push(vm.own_data(g, "TypeError"))
+    let refuse = vm.native_closure(N_LANG + 2, 0, .Undef)
+    vm.handles.push(.Obj(refuse))
+    helpers.push(.Obj(refuse))
     let impl_fn = vm.call(factory, .Undef, helpers)?
     let k = std.mem.replace(mut vm.objs[f.to_u64()].kind, Kind.Ordinary)
     match move k {
@@ -1338,7 +1347,7 @@ pub fn Vm.native_from_async(mut vm: Vm, k: u32, f: u32, this: Value, base: u64, 
             .Undef
         },
         54 => {
-            let m = vm.get_method(a0, .Sym(SYM_ASYNC_ITERATOR))?
+            let m = vm.get_method_or(a0, .Sym(SYM_ASYNC_ITERATOR), "Array.fromAsync requires that the property of the first argument, items[Symbol.asyncIterator], when exists, be a function")?
             if !(m is .Undef) {
                 let it = vm.call(m, a0, [])?
                 if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.asyncIterator method is not an object") }
@@ -1346,7 +1355,7 @@ pub fn Vm.native_from_async(mut vm: Vm, k: u32, f: u32, this: Value, base: u64, 
                 let next = vm.get_here(it, .Atom(A_NEXT))?
                 return .Obj(vm.new_array([it, next]))
             }
-            let sm = vm.get_method(a0, .Sym(SYM_ITERATOR))?
+            let sm = vm.get_method_or(a0, .Sym(SYM_ITERATOR), "Array.fromAsync requires that the property of the first argument, items[Symbol.iterator], when exists, be a function")?
             if sm is .Undef { return .Undef }
             let it = vm.call(sm, a0, [])?
             if !(it is .Obj(_)) { fail vm.throw_type("Result of the Symbol.iterator method is not an object") }
