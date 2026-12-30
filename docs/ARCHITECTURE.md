@@ -1,7 +1,7 @@
 # bode architecture
 
 bode is a JavaScript engine plus (later) a Node.js 26–compatible runtime, written entirely
-in Blood v0.0.26. This page covers how the engine fits together and the Blood details that
+in Blood v0.0.27. This page covers how the engine fits together and the Blood details that
 are easy to get wrong.
 
 ## Pipeline
