@@ -30,12 +30,13 @@ for (let i = 0; i < 50; i++) {
 const tags = kept.map((k) => k.f(1).tag);
 
 function run(name, n) { for (let i = 0; i < n; i++) work[name](i); }
-for (const name in work) run(name, 20000);
+// (as much before the measurement as in it: until then memory still rises to the level where it stays)
+for (const name in work) run(name, 40000);
 const mb = () => process.memoryUsage.rss() / 1048576;
 const before = mb();
-for (const name in work) run(name, 60000);
+for (const name in work) run(name, 40000);
 const grown = mb() - before;
-assert(grown < 60, `memory grew by ${grown.toFixed()} MB`);
+assert(grown < 40, `memory grew by ${grown.toFixed()} MB`);
 
 // A few long ones are as much as many short ones.
 const long = 'long'.repeat(12500);

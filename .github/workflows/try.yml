@@ -1,0 +1,78 @@
+# Builds a branch, and runs commands with that bode, each on a machine of its own: for work on bode, so that nobody's own machine has to.
+# `node tools/remote.mjs` starts it and brings back what the commands print. The full run is that of tests.yml.
+name: try
+run-name: 'try ${{ inputs.id }}'
+on:
+  workflow_dispatch:
+    inputs:
+      id: { description: 'A name to find the run by', default: '' }
+      commands: { description: 'JSON list of shell commands; ./bode is there', default: '[]' }
+      binary: { description: 'The run whose bode to take, instead of a build', default: '' }
+      base: { description: 'A run whose bode lies there too, as ./base/bode', default: '' }
+      needs: { description: 'Any of: node-tests test262 wasm bubblewrap', default: '' }
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    if: inputs.binary == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version-file: mise.toml }
+      - run: sed -n 's|^"github:anomalyco/blood" = "\(.*\)"|BLOOD=\1|p' mise.toml | tee -a "$GITHUB_ENV" | grep .
+      - uses: actions/cache@v6
+        with: { path: ~/.blood, key: 'blood-${{ env.BLOOD }}' }
+      - name: Install Blood
+        run: |
+          [ -x ~/.blood/bin/blood ] || curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: node tools/lint_src.mjs && node tools/lint_lib.mjs && node tools/gen_lib.mjs && git diff --exit-code --stat && tools/build.sh && ./bode -p process.version
+      - uses: actions/upload-artifact@v7
+        with: { name: bode, path: bode, retention-days: 3 }
+
+  run:
+    needs: build
+    if: ${{ !cancelled() && needs.build.result != 'failure' && inputs.commands != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: { command: '${{ fromJSON(inputs.commands) }}' }
+    name: 'run ${{ strategy.job-index }}'
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false, submodules: "${{ contains(inputs.needs, 'test262') }}" }
+      - uses: actions/setup-node@v7
+        with: { node-version-file: mise.toml }
+      - uses: actions/download-artifact@v8
+        with: { name: bode, run-id: '${{ inputs.binary || github.run_id }}', github-token: '${{ github.token }}' }
+      - if: inputs.base != ''
+        uses: actions/download-artifact@v8
+        with: { name: bode, path: base, run-id: '${{ inputs.base }}', github-token: '${{ github.token }}' }
+      - if: contains(inputs.needs, 'node-tests')
+        uses: actions/cache@v6
+        with: { path: third_party/node, key: "node-tests-${{ hashFiles('tools/fetch_node_tests.sh') }}" }
+      - if: contains(inputs.needs, 'node-tests')
+        run: ln -s "$(command -v openssl)" openssl-cli; for i in 1 2 3; do timeout 180 tools/fetch_node_tests.sh && exit 0; done; exit 1
+      - if: contains(inputs.needs, 'wasm')
+        run: |
+          git init -q third_party/wasm-testsuite
+          git -C third_party/wasm-testsuite fetch -q --depth 1 https://github.com/WebAssembly/testsuite.git 8e2554a5363cfc97c12b99604cde12bd04c4e11c
+          git -C third_party/wasm-testsuite checkout -q FETCH_HEAD
+      - if: contains(inputs.needs, 'bubblewrap')
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy bubblewrap
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Run
+        env: { COMMAND: '${{ matrix.command }}' }
+        run: chmod +x bode base/bode 2>/dev/null || true; mkdir -p out; ulimit -c 0; bash -c "$COMMAND"
+      # what a command puts into out/
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with: { name: 'out-${{ strategy.job-index }}', path: out, retention-days: 3, if-no-files-found: ignore }
