@@ -9,6 +9,14 @@ const say = (name, ...v) => console.log(`${name}: ${v.map((x) => typeof x === 's
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'same-'));
 process.on('exit', () => fs.rmSync(dir, { recursive: true }));
 
+// the same text, but the parameters end elsewhere
+for (let i = 0; i < 3; i++) {
+  say('parameters', new Function('a', '/*x\n) {\n*/ return a')(i));
+  try { new Function('a\n) {\n/*x', '*/ return a'); say('parameters', 'none'); } catch (e) { say('parameters', e.name); }
+  const Async = (async () => {}).constructor, made = [Async('a', 'return a'), Function('a', 'return a'), Async('a', 'return a')];
+  say('kinds', made.map((f) => f.constructor.name + (f === made[0])));
+}
+
 const text = `
 let count = 0;
 class Box { #v = 1; static is(x) { return #v in x; } add() { return this.#v += ++count; } }
