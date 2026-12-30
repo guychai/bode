@@ -239,6 +239,8 @@ function that can run JS has the signature `needs { Io } fails { Throw }`. Creat
 read makes the text, its first line included, so a name or message set in between shows, as in V8. The runtime's
 own errors carry the symbol `kIsNodeError`, which puts their code after the name in that line. An error made with
 `withoutStack` (`internal/errors.js`) has no frames; its stack is the first line alone, or is captured later.
+What Node throws natively (`process.dlopen`, `vm` timeouts, `cpSync`, `v8.deserialize`, a fatal `TextDecoder`) has its code as a property only: make such errors plainly, with
+`Object.assign(new Error(text), { code })`, in the order in which Node sets the keys.
 
 ### The end of the stack
 
@@ -2006,6 +2008,7 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 
 ## Blood details that are easy to get wrong
