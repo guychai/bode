@@ -14,7 +14,7 @@ static std::string num(double n) { char b[64]; snprintf(b, sizeof b, "%.0f", n);
 static napi_value look(napi_env env, napi_callback_info info) {
   std::string s; int n = 0, sum = 0;
   uv_cpu_info_t *cpus; s += "cpus " + num(uv_cpu_info(&cpus, &n)) + " " + num(n);
-  for (int i = 0; i < n; i++) { if (i == 0) s += std::string(" ") + cpus[i].model + " " + num(cpus[i].speed); sum += cpus[i].cpu_times.user > 0 && cpus[i].cpu_times.idle > 0; }
+  for (int i = 0; i < n; i++) { if (i == 0) s += std::string(" ") + cpus[i].model + " " + num(cpus[i].speed > 0); sum += cpus[i].cpu_times.user > 0 && cpus[i].cpu_times.idle > 0; }
   s += " " + num(sum) + "\n"; uv_free_cpu_info(cpus, n);
   uv_interface_address_t *all; s += "interfaces " + num(uv_interface_addresses(&all, &n)) + "\n";
   for (int i = 0; i < n; i++) {

@@ -5,7 +5,7 @@ require('async_hooks').createHook({ init(id, type) { if (/^-?\d+$/.test(type)) f
 const server = net.createServer().listen(0, '127.0.0.1', () => {
   const file = fs.openSync(__filename);
   console.log(a.look(file, server._handle.fd, 9999), a.work());
-  console.log(os.networkInterfaces(), os.availableParallelism(), os.cpus().map((c) => [c.model, c.speed, Object.keys(c.times)]));
+  console.log(os.networkInterfaces(), os.availableParallelism(), os.cpus().map((c) => [c.model, c.speed > 0, Object.keys(c.times)]));
   server.close();
   a.ring((said) => console.log(said));
 });

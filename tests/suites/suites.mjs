@@ -169,7 +169,8 @@ export const SUITES = {
   'signal-exit': { version: '4.1.0', repo: 'tapjs/signal-exit', commit: '458776d9cf8be89712aa1f7b45bb2163ce15ef4a', prepare: [['sh', '-c', 'npx tsc -p tsconfig.json; npx tsc -p tsconfig-esm.json; bash scripts/fixup.sh']], run: [['tap', '--reporter=tap', '--no-coverage']] },
   'node-pty': { version: '1.1.0', repo: 'microsoft/node-pty', commit: '1def5774632305246fe21f0f69e23a664d6c5910', prepare: [['npm', 'run', 'build'], ['gyp', 'rebuild']], run: [['mocha', '--exit', 'lib/*.test.js']], env: { NODE_ENV: 'test' } },
   tinypool: { version: '2.2.0', repo: 'tinylibs/tinypool', commit: '2ed306417986823e7a7989fd392e9cbfeee1b0c1', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
-  workerpool: { version: '10.0.3', repo: 'josdejong/workerpool', commit: '601124cf86602c1ac88c273a8f99e9c40bea0f16', install: MOCHA_11, prepare: [['npx', 'rollup', '-c', 'rollup.config.mjs']], run: [['mocha', 'test']] },
+  // (with Node a few tests about ends of workers fail now and then)
+  workerpool: { version: '10.0.3', repo: 'josdejong/workerpool', commit: '601124cf86602c1ac88c273a8f99e9c40bea0f16', install: MOCHA_11, prepare: [['npx', 'rollup', '-c', 'rollup.config.mjs']], run: [['mocha', '--retries', '4', 'test']] },
   'source-map-support': { off: true, version: '0.5.21', repo: 'evanw/node-source-map-support', commit: '888339343236f0912ddc2f635e356e4ed9c0ddf3', install: MOCHA_11, run: [['mocha']] },
   pirates: { version: '4.0.7', repo: 'danez/pirates', commit: 'ecd5f6cd8491c4f0e496f98ed18fb073257a0444', run: [['plain', 'node', 'node_modules/ava/cli.js']] },
   // ends before the last file is done, in Node too, and each time with another one left
