@@ -26,7 +26,7 @@ blood check                              # type check only
 tools/build.sh                           # ./bode: `blood build`, and then the library's image, without which it starts slower
 ```
 
-`tools/build.sh` builds by a profile (`tools/bode.profdata`); `tools/profile.sh` makes it anew, after large changes of `src/`.
+`tools/build.sh` builds by a profile (`tools/bode.profdata`); `tools/profile.sh` makes it anew in about ten minutes, after large changes of `src/`.
 
 `lib/` is embedded in the binary. After any change to it:
 
@@ -68,6 +68,7 @@ node tools/wasmtest.mjs                                   # WebAssembly's core s
                                                           # WebAssembly/testsuite in third_party/wasm-testsuite
 node tools/imagetest.mjs                                  # the library's image: used, refused where it must be, nothing of the building machine in it; after changes of lib/ that is loaded at the start
 node tools/smoketest.mjs                                  # tests/smoke, also with --gc always,3000, and with --gc dead,2000, which overwrites what a collection frees
+BODE_JIT=check node tools/smoketest.mjs                   # the same, where machine code looks whether what it believes is so; after any change of the JIT
 sudo tools/roottest.sh NODE BODE                        # what changes when a program that runs as root changes its user, against Node; on GitHub
 node tools/addontest.mjs                                  # native addons of our own in many workers, against Node; after changes of src/napi_*, src/v8_* or src/node_ffi.blood
 node tools/packagetest.mjs                                # programs and tools from npm, against the output of Node

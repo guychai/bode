@@ -69,6 +69,53 @@ pub struct Asm {
     base: u64 = 0
     labels: Vec<u32> = []
     fixups: Vec<Fixup> = []
+    /// The registers, a bit each, that hold an integer whose upper half means nothing (`AT_HALF`), until something else is written there or it is extended.
+    halves: u32 = 0
+    /// One of them was used as a whole, or in an address: this code must not run. `misuse` tells which: the opcode, and the two registers.
+    misused: bool = false
+    misuse: [u32; 3] = [0; 3]
+}
+
+/// The upper half of `d` counts from now on.
+@inline
+pub fn Asm.whole(mut a: Asm, d: u8) { a.halves = a.halves & ~(1u32 << d.to_u32()) }
+/// It means nothing.
+pub fn Asm.half(mut a: Asm, d: u8) { a.halves = a.halves | (1u32 << d.to_u32()) }
+@inline
+pub fn Asm.is_half(a: Asm, r: u8) -> bool { a.halves & (1u32 << r.to_u32()) != 0 }
+
+priv fn Asm.blame(mut a: Asm, op: u32, x: u8, y: u8) { if !a.misused { a.misused = true; a.misuse = [op, x.to_u32(), y.to_u32()] } }
+
+/// What an instruction with these registers does to halves, and whether it may.
+priv fn Asm.look_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) {
+    if prefix != 0 {
+        // moves and conversions between the two kinds of registers; in all others a number is one of those for doubles
+        if op == 0x0F7E { a.whole(rm) } else if op == 0x0F2C { a.whole(reg) } else if wide && (op == 0x0F2A || op == 0x0F6E) && a.is_half(rm) { a.blame(op, reg, rm) }
+        return
+    }
+    if op == 0x89 { if wide && a.is_half(reg) { a.blame(op, reg, rm) }; a.whole(rm); return }
+    if op == 0x0FB6 || op == 0x0FB7 { a.whole(reg); return }
+    if !wide { return }
+    match op {
+        0x63 | 0x0FBE | 0x0FBF => a.whole(reg),
+        // (`reg` is a part of the opcode)
+        0x81 | 0x83 | 0xC1 | 0xD1 | 0xD3 | 0xF7 | 0xFF | 0x0FBA => if a.is_half(rm) { a.blame(op, reg, rm) },
+        0xC7 => a.whole(rm),
+        // (these write `reg` without reading it)
+        0x69 | 0x6B | 0x0FBD | 0x0FBC => { if a.is_half(rm) { a.blame(op, reg, rm) }; a.whole(reg) },
+        _ => if a.is_half(reg) || a.is_half(rm) { a.blame(op, reg, rm) },
+    }
+}
+
+/// The same for one with a place in memory: an address is never made of a half.
+priv fn Asm.look_mem(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem) {
+    if a.is_half(m.base) || (m.index != NO_REG && a.is_half(m.index)) { a.blame(op, reg, m.base) }
+    if prefix != 0 { if op == 0x0F2C { a.whole(reg) }; return }
+    match op {
+        0x8B | 0x63 | 0x8D | 0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF => a.whole(reg),
+        0x81 | 0x83 | 0xC1 | 0xD1 | 0xD3 | 0xF7 | 0xFF | 0xC7 | 0x0FBA => {},
+        _ => if wide && a.is_half(reg) { a.blame(op, reg, m.base) },
+    }
 }
 
 pub fn Asm.at(base: u64) -> Asm { Asm { base, code: Vec.with_capacity(4096) } }
@@ -193,6 +240,7 @@ priv fn Asm.opcode(mut a: Asm, op: u32) {
 /// `prefix` (0 for none), REX, opcode and a register as second operand.
 @inline @overflow(wrap)
 priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) {
+    if a.halves != 0 { a.look_rr(prefix, wide, op, reg, rm) }
     if prefix != 0 { a.byte(prefix) }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2) | (rm >> 3)
     if rex != 0 { a.byte(0x40 | rex) }
@@ -203,6 +251,7 @@ priv fn Asm.op_rr(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, rm: u8) 
 /// The same with a place in memory. `low`: `reg` is a byte register, of which some need a REX prefix.
 @overflow(wrap)
 priv fn Asm.op_mem(mut a: Asm, prefix: u8, wide: bool, op: u32, reg: u8, m: Mem, low: bool) {
+    if a.halves != 0 { a.look_mem(prefix, wide, op, reg, m) }
     if prefix != 0 { a.byte(prefix) }
     let x: u8 = if m.index == NO_REG { 0 } else { m.index >> 3 }
     let rex = (if wide { 8u8 } else { 0u8 }) | ((reg >> 3) << 2) | (x << 1) | (m.base >> 3)
@@ -243,6 +292,7 @@ pub fn Asm.mov32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x89, s, d) }
 /// Any constant. Leaves the flags alone.
 @overflow(wrap)
 pub fn Asm.imm(mut a: Asm, d: u8, v: i64) {
+    a.whole(d)
     if v >= 0 && v <= 0xFFFFFFFF {
         if d >= 8 { a.byte(0x41) }
         a.byte(0xB8 | (d & 7))
@@ -275,6 +325,8 @@ pub fn Asm.store32(mut a: Asm, m: Mem, s: u8) { a.op_rm(0, false, 0x89, s, m) }
 pub fn Asm.store16(mut a: Asm, m: Mem, s: u8) { a.op_rm(0x66, false, 0x89, s, m) }
 pub fn Asm.store8(mut a: Asm, m: Mem, s: u8) { a.op_mem(0, false, 0x88, s, m, true) }
 /// A constant, widened with its sign.
+/// All 64 bits of a register of which only the lower half means something, for who knows that.
+pub fn Asm.store_half(mut a: Asm, m: Mem, s: u8) { let h = a.halves; a.whole(s); a.store64(m, s); a.halves = h }
 pub fn Asm.store64_i(mut a: Asm, m: Mem, v: i32) { a.op_rm(0, true, 0xC7, 0, m); a.word(v.cast_unsigned()) }
 pub fn Asm.store32_i(mut a: Asm, m: Mem, v: i32) { a.op_rm(0, false, 0xC7, 0, m); a.word(v.cast_unsigned()) }
 pub fn Asm.store8_i(mut a: Asm, m: Mem, v: u8) { a.op_rm(0, false, 0xC6, 0, m); a.byte(v) }
@@ -326,6 +378,9 @@ pub fn Asm.xor64(mut a: Asm, d: u8, s: u8) { a.op_rr(0, true, 0x31, s, d) }
 pub fn Asm.xor32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x31, s, d) }
 pub fn Asm.or32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 1, d, v) }
 pub fn Asm.sub32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 5, d, v) }
+pub fn Asm.add32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 0, d, v) }
+pub fn Asm.add32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x01, s, d) }
+pub fn Asm.sub32(mut a: Asm, d: u8, s: u8) { a.op_rr(0, false, 0x29, s, d) }
 pub fn Asm.and32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 4, d, v) }
 pub fn Asm.xor32_i(mut a: Asm, d: u8, v: i32) { a.group(false, 6, d, v) }
 /// The bytes of `d` turned around: all 8, or the lower 4 and nothing above them.
@@ -391,6 +446,8 @@ pub fn Asm.add32_mi(mut a: Asm, m: Mem, v: i32) { a.group_m(false, 0, m, v) }
 pub fn Asm.add_m(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, true, 0x03, d, m) }
 pub fn Asm.add_to(mut a: Asm, m: Mem, s: u8) { a.op_rm(0, true, 0x01, s, m) }
 pub fn Asm.sub_m(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, true, 0x2B, d, m) }
+/// d op= the 32 bits at `m`, for the opcodes of `and32`, `or32`, `xor32`, `add32` and `sub32` that read memory: 0x23, 0x0B, 0x33, 0x03, 0x2B.
+pub fn Asm.bits32_m(mut a: Asm, op: u32, d: u8, m: Mem) { a.op_rm(0, false, op, d, m) }
 pub fn Asm.xor64_m(mut a: Asm, d: u8, m: Mem) { a.op_rm(0, true, 0x33, d, m) }
 pub fn Asm.test(mut a: Asm, x: u8, y: u8) { a.op_rr(0, true, 0x85, y, x) }
 pub fn Asm.test32(mut a: Asm, x: u8, y: u8) { a.op_rr(0, false, 0x85, y, x) }
@@ -462,6 +519,8 @@ pub fn Asm.to_int_m(mut a: Asm, d: u8, m: Mem) { a.op_rm(0xF2, true, 0x0F2C, d, 
 /// The bits of a double, and back.
 pub fn Asm.fbits(mut a: Asm, d: u8, s: u8) { a.op_rr(0x66, true, 0x0F7E, s, d) }
 pub fn Asm.from_bits(mut a: Asm, d: u8, s: u8) { a.op_rr(0x66, true, 0x0F6E, d, s) }
+/// The lower 32 bits of s, and zeros above them.
+pub fn Asm.from_low_bits(mut a: Asm, d: u8, s: u8) { a.op_rr(0x66, false, 0x0F6E, d, s) }
 
 // ---------------------------------------------------------------- any instruction, for WebAssembly (wasm_jit_emit.blood)
 
