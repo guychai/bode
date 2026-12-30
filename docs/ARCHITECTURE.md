@@ -1522,7 +1522,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Generators that loops go through, from the call to the end |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
-| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1726,7 +1726,8 @@ handler with a getter for it, or one that is something special itself, is for th
 An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
 `target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
 Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
-that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`). A call of a proxy with a trap `apply` becomes a call of that trap, with a
+list of the arguments that is made in place, and without one a call of what it stands for (`jit_call_proxy`; `unwrap_call` in the interpreter). `new` on a proxy is for `proxy.blood`.
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
