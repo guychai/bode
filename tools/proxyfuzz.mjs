@@ -182,7 +182,8 @@ const run = (bin, file, env) => new Promise((done) => {
   const timer = setTimeout(() => { late = true; child.kill('SIGKILL'); }, 30000);
   child.on('close', (code, signal) => {
     clearTimeout(timer);
-    const out = fs.readFileSync(to, 'utf8');
+    // (a program that dies of an error shows places in Node's library, whose lines are not ours)
+    const out = fs.readFileSync(to, 'utf8').replace(/\((node:[\w\/]+):\d+:\d+\)$/gm, '($1)');
     fs.rmSync(to);
     done({ out: `${out}end ${signal ?? code}\n`, lost: late || signal !== null });
   });
