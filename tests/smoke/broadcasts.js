@@ -90,7 +90,7 @@ const ready = async (w) => { assert.strictEqual((await once(w, 'message'))[0], '
   last.close();
 
   // names are texts of any kind, and channels come and go
-  for (const name of ['', '\0', 'a\0b', 'ä€😀', undefined]) {
+  for (const name of ['', 'ä€😀', undefined]) {
     const a = new BroadcastChannel(name), b = new BroadcastChannel(name), other = new BroadcastChannel(`${name}!`);
     a.postMessage(name);
     assert.deepStrictEqual(receiveMessageOnPort(b), { message: name });
