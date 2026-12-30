@@ -303,9 +303,15 @@ priv fn Vm.jit_blank(mut vm: Vm, move own: JitFun) -> Jc needs { Io } {
 
 /// So much of the memory for code stays free after each piece, for exits and what else is small.
 const JIT_LEFT: u64 = 0x20000
+/// `Jc.fault` when `Asm.misused` is set.
+const FAULT_HALF: u32 = 16
 
 /// Writes the finished code to its place. Gives the address of label `begin`, 0 if it is not to be used or there is no room for it.
 priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32, most: bool) -> u64 needs { Io } {
+    // this must not happen: whoever wrote the code of that instruction forgot `Jc.reg`. An address made like that could be anywhere
+    if c.a.misused { c.give_up(FAULT_HALF) }
+    if c.fault == FAULT_HALF && vm.jit.checking != 0 { vm.write_err("jit: the upper half of a register was used that means nothing, in #${c.f.proto} at ${c.pc}, ${op_name(c.op)}: opcode ${c.a.misuse[0]}, registers ${c.a.misuse[1]} and ${c.a.misuse[2]}, halves ${c.a.halves}\n"); Native.abort() }
+    if c.fault == FAULT_LOAD && vm.jit.checking != 0 { vm.write_err("jit: a slot is in no register after it was loaded into one, in #${c.f.proto} at ${c.pc}, ${op_name(c.op)}\n"); Native.abort() }
     let main = c.a.code.len()
     c.write_stubs()
     c.turn_to(0)
@@ -874,7 +880,8 @@ priv fn Vm.jit_value_now(vm: Vm, s: Slot, i: u64, fi: u64) -> Value {
             vm.jit_unpacked(vm.jit.words[at], vm.jit.words[at + 1])
         },
         AT_ASIDE => .Num(vm.jit.words[WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2].cast_signed().to_f64()),
-        AT_RAW => .Num(vm.jit.words[WORDS_RAW.to_u64() + s.disp.to_u64()].cast_signed().to_f64()),
+        AT_HALF => .Num((vm.jit_kept(s.reg) & 0xFFFFFFFF).to_u32().cast_signed().to_f64()),
+        AT_RAW => .Num(vm.jit_word(s)),
         AT_PACK => Cell { bits: vm.jit.words[WORDS_KEPT.to_u64() + 4 + s.reg.to_u64() * 2] }.get(),
         AT_CONST => s.k,
         _ => .Empty,
@@ -908,6 +915,7 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
     loop {
         // the room that is only checked for once
         if c.slots.len() > c.own + TEMPS_MOST { c.give_up(1) }
+        if c.a.misused { c.give_up(FAULT_HALF) }
         if c.failed { return }
         c.pins = 0
         let back = c.pc >= pc
@@ -1168,6 +1176,8 @@ priv fn Jc.recount(mut c: Jc) {
         if f.r1 != NO_REG { c.hold(f.r1) }
         if f.r2 != NO_REG { c.hold(f.r2) }
     }
+    c.a.halves = 0
+    for s in c.slots { if s.at == AT_HALF { c.a.half(s.reg) } }
     c.moves += 1
 }
 
@@ -1398,10 +1408,16 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
                 let r = c.reg(i)
                 c.within(r, bits)
             }
-            if is_loop || c.slots[i].bits < bits { c.slots[i].bits = bits }
+            if is_loop || c.slots[i].bits < bits {
+                if bits > 31 && c.slots[i].at == AT_RAW { c.put_raw(i, true) }
+                if bits > 31 { c.slots[i].filed = false }
+                c.slots[i].bits = bits
+            }
         }
         // (a loop begins with as much as possible where it is used)
         if is_loop && (c.slots[i].at == AT_ASIDE || c.slots[i].at == AT_RAW) && c.free_count() > 0 { c.load(i) }
+        // (registers are whole where paths meet)
+        if c.slots[i].at == AT_HALF { c.load(i) }
         // each value in a register of its own
         let r = c.register(i)
         if r != NO_REG && c.rc[r.to_u64()] > (if linked { c.with_copies(i, r) } else { 1 }) {
@@ -1423,6 +1439,8 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
             }
         }
     }
+    // (last, as what is above can still send others to their words)
+    for i in 0..c.slots.len() { c.slots[i].filed = false }
     for i in 0..c.slots.len() { if !linked || c.slots[i].at == AT_CONST { c.slots[i].from = NONE } else { c.slots[i].from = c.copy_of(i) } }
     c.name_places()
 }
@@ -1474,6 +1492,7 @@ priv fn Jc.conform(mut c: Jc, version: u64) {
     // what has to be checked, while it is still possible to leave
     for i in moving {
         c.pins = keep
+        if c.slots[i].at == AT_HALF { c.load(i) }
         let t = c.f.states[v].slots[i]
         if t.ty <= TY_SOME { continue }
         if t.ty == TY_INT {
@@ -1492,7 +1511,7 @@ priv fn Jc.conform(mut c: Jc, version: u64) {
         let t = c.f.states[v].slots[i]
         let s = c.slots[i]
         if s.dirty && (t.at == AT_HOME || !t.dirty) { c.save(i, s) }
-        if t.at == AT_RAW { c.put_raw(i) }
+        if t.at == AT_RAW { c.put_raw(i, t.bits > 31) }
     }
     // registers
     let shifts: Vec<Shift> = []
@@ -1550,7 +1569,7 @@ priv fn Jc.fetch(mut c: Jc, d: u8, i: u64, ty: u8) {
         }
         return
     }
-    if s.at == AT_RAW { if ty == TY_INT { c.a.load64(d, raw(i)) } else { c.a.load64(RAX, raw(i)); c.a.from_int(d, RAX) }; return }
+    if s.at == AT_RAW { if ty == TY_INT { c.raw_into(d, s) } else { c.raw_into(RAX, s); c.a.from_int(d, RAX) }; return }
     let from = c.place(i)
     match ty {
         TY_NUM => c.a.fload(d, from.plus(8)),

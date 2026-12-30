@@ -146,9 +146,11 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 
 ## What makes it fast
 
-**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did the smoke tests, the benchmarks and the
-programs of npm packages. Hot code lies together then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it.
-`tools/profile.sh` makes the file anew, in some minutes. That is worth it after large changes: a function that has changed since is built without a profile, which is never wrong, only slower.
+**The build's profile.** `tools/build.sh` gives the compiler `tools/bode.profdata`: how often each block of bode's own code ran while it did what programs do. Hot code lies together
+then, and what is called most is inlined. Large programs spend about half their time in such code and are 4 to 12% faster for it. `tools/profile.sh` makes the file anew, in about ten
+minutes: seven for a bode with counters, three for what it runs, which is the programs and tools of `tests/packages`, larger ones and servers (`tools/profile/large.mjs`), the smoke tests and
+the benchmarks. Each of them counts the same, however long it runs. Otherwise the few longest loops decide what is hot, and what every program does once, being loaded, passes for cold.
+Add a kind of program there rather than a larger one. A function that has changed since is built without a profile, which is never wrong, only slower.
 Compare speeds only between builds made the same way.
 
 `node tools/bench/run.mjs [names...] --bin ./old --bin ./bode` compares binaries (CPU time, minimum of
@@ -1590,10 +1592,28 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
-floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
-Where none of those is free either, it goes to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`, so that values never have to change places
-there. Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes
+to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`. In its home it would have to be a double, and in a loop that sums up each round
+would wait until that is written, read and turned back. Instructions of integers read such a word where it is, without a register for it. A slot that comes back to a register keeps in mind that its
+word is good (`Slot.filed`), so that a value is written once, however often it has to go.
+Where versions begin none of this counts, as other paths may not have written the word.
+Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
+No slot is ever in the word of another one, not even a copy of a local in the local's: that was tried and gained nothing that could be measured, but every place where one of
+the two changes or goes had to know of it, and two did not. `one_word` ends the program if machine code is
+to be made with a word that does not exist, as it would write over something else.
+Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
+longer with these registers first than with words in memory.
+
+**Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
+half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
+function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
+share it. Who reads just 32 bits asks `Jc.low` or `Jc.int32` instead, and must not use the result for addresses, comparisons or arithmetic of 64 bits, for calls, or for what others read later. A new place that
+matches on `at` either names `AT_HALF` or treats it as a value that is not in a register yet. Facts and versions only have whole registers. The words
+of `AT_RAW` follow the same rule by their type: of a value of up to 31 bits the lower half counts alone (`Slot.is_wide`). A value of 31 bits always fits 32 bits with its sign; a result that can be 2^31
+has 32 of them (`up_to`). The assembler
+looks at this too: it knows which registers hold halves (`Asm.halves`), and one that is used as a whole or in an address makes the code unfit (`Asm.misused`), whether that path is ever
+taken or not. Such code never runs: the instruction stays with the interpreter, and with `BODE_JIT=check` the program ends and says where. In checked code every half also gets rubbish above it where it
+is made. That alone would not do: an index with rubbish is above every length, so that the program leaves machine code, is right, and only slow.
 Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
 the two share a register, and what is known of the one is known of the other.
 
