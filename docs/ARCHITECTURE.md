@@ -28,6 +28,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `gc.blood` | The collector: when, and what is reachable |
 | `heap.blood` | Places for objects, and what becomes of the dead |
 | `tidy.blood` | Collecting compiled code, atoms, symbols and what is keyed by them |
+| `kept_code.blood` | Compiled code that is found again by its text |
 | `strings.blood` | Interning, views of strings (`vm.chars`), appending without copying |
 | `object.blood` | Where the parts of an object lie: values of properties, accessors, short arrays |
 | `shape.blood` | Object shapes with their tables of keys, and inline caches |
@@ -1481,6 +1482,12 @@ CPU time, one large file loads in half of the time, and what then runs for long 
   read and write the same ones at the same time.
 - **Tests**: `node tools/cachetest.mjs` (the same output with and without, damaged and exchanged entries, many at a time). `BODE_DEFER=again` packs and loads all code right after it was compiled, `always,again` also lets
   each function wait: the suites have to pass with both.
+
+**The same text again, in one process** (`kept_code.blood`). `vm.compileFunction`, the CommonJS loader, `vm.Script`, `new Function` and indirect `eval` first look whether the same text was compiled in the
+same way: name, parameters, offsets, realm, the place of the call, and what `import()` is resolved against, all compared as they are, not by a sum. If so, its outermost code runs again: new
+functions and classes, but with inline caches and machine code that are warm. ajv's test suite loads 19,425 generated modules of which 4,285 are different. A template engine that makes a function of the same text
+again pays for the search only. The table holds no text of its own and keeps nothing alive but what was of use since the last tidy collection. V8 goes further in three things, which are left as the
+standard has them: there functions of equal texts share the objects of tagged templates, are said to come from where the first was made, and `import()` in them loads what the first one's module would.
 
 ## The library's image
 
