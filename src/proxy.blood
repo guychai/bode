@@ -95,9 +95,82 @@ priv fn Vm.proxy_root(mut vm: Vm, t: u32, h: u32) -> u64 {
 
 /// Whether nothing that a trap says of property `k` can contradict target `t`, as is nearly always so. (False also where that is not seen at once.)
 priv fn Vm.trap_is_free(vm: Vm, t: u32, k: PropKey) -> bool needs { Units } {
-    if !(vm.objs[t.to_u64()].kind is .Ordinary) { return false }
+    match vm.objs[t.to_u64()].kind {
+        .Ordinary => {},
+        // (its elements are like those of any array as long as it has no properties)
+        .Array { len_writable, .. } => return len_writable && vm.prop_count(t.to_u64()) == 0,
+        _ => return false,
+    }
+    if vm.is_loose(t.to_u64()) { return true }
     let at = vm.find_prop(t, k)
     at == NONE || vm.prop_flags(t.to_u64(), at.to_u64()) & F_CONFIGURABLE != 0
+}
+
+// What `get`, `has` and `set` may say. In functions of their own, since machine code calls traps by itself (`Vm.trapped`).
+
+/// Fails if target `t` contradicts that property `k` is `r`.
+priv fn Vm.trap_got(mut vm: Vm, t: u32, k: PropKey, r: Value) needs { Io } fails { Throw } {
+    if vm.trap_is_free(t, k) { return }
+    vm.handles.push(r)
+    let td = vm.get_own_property(t, k)?
+    let .Some(tdd) = td else { return }
+    if tdd.configurable { return }
+    if tdd.is_data() && !tdd.writable && !vm.same_value(r, tdd.value) {
+        fail vm.throw_type("'get' on proxy: property '${vm.key_display(k)}' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '${vm.describe(tdd.value)}' but got '${vm.describe(r)}')")
+    }
+    if tdd.is_accessor() && tdd.get is .Undef && !(r is .Undef) {
+        fail vm.throw_type("'get' on proxy: property '${vm.key_display(k)}' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '${vm.describe(r)}')")
+    }
+}
+
+/// The same for that there is no property `k`.
+priv fn Vm.trap_missed(mut vm: Vm, t: u32, k: PropKey) needs { Io } fails { Throw } {
+    let td = vm.get_own_property(t, k)?
+    let .Some(tdd) = td else { return }
+    if !tdd.configurable { fail vm.throw_type("'has' on proxy: trap returned falsish for property '${vm.key_display(k)}' which exists in the proxy target as non-configurable") }
+    if !vm.is_extensible(t)? { fail vm.throw_type("'has' on proxy: trap returned falsish for property '${vm.key_display(k)}' but the proxy target is not extensible") }
+}
+
+/// The same for that `v` was assigned to property `k`.
+priv fn Vm.trap_set(mut vm: Vm, t: u32, k: PropKey, v: Value) needs { Io } fails { Throw } {
+    if vm.trap_is_free(t, k) { return }
+    let td = vm.get_own_property(t, k)?
+    let .Some(tdd) = td else { return }
+    if tdd.configurable { return }
+    if tdd.is_data() && !tdd.writable && !vm.same_value(v, tdd.value) {
+        fail vm.throw_type("'set' on proxy: trap returned truish for property '${vm.key_display(k)}' which exists in the proxy target as a non-configurable and non-writable data property with a different value")
+    }
+    if tdd.is_accessor() && tdd.set is .Undef {
+        fail vm.throw_type("'set' on proxy: trap returned truish for property '${vm.key_display(k)}' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
+    }
+}
+
+/// What `Op.Trapped` asks for.
+pub const TRAP_GOT: u8 = 0
+pub const TRAP_MISSED: u8 = 1
+pub const TRAP_SET: u8 = 2
+pub const TRAP_REFUSED: u8 = 3
+
+/// The instruction `Trapped`: a trap that a function of stand_in.blood has called said something about the property with key `k` of `t`, which are on the stack
+/// above the value. That stays there.
+pub fn Vm.trapped(mut vm: Vm, how: u8) needs { Io } fails { Throw } {
+    let n = vm.stack.len()
+    let (v, t, key) = (vm.stack[n - 3], vm.stack[n - 2], vm.stack[n - 1])
+    let .Obj(o) = t else { return }
+    let hmark = vm.handles.len()
+    let r = try {
+        // (a text or a symbol)
+        let k = vm.to_property_key(key)?
+        match how {
+            TRAP_GOT => vm.trap_got(o, k, v)?,
+            TRAP_MISSED => vm.trap_missed(o, k)?,
+            TRAP_SET => vm.trap_set(o, k, v)?,
+            _ => fail vm.throw_type("'set' on proxy: trap returned falsish for property '${vm.key_display(k)}'"),
+        }
+    }
+    vm.handles.truncate(hmark)
+    r?
+    vm.stack.truncate(n - 2)
 }
 
 /// IsCompatiblePropertyDescriptor / ValidateAndApplyPropertyDescriptor without applying.
@@ -304,15 +377,10 @@ priv fn Vm.proxy_has_in(mut vm: Vm, t: u32, h: u32, k: PropKey) -> bool needs { 
     let trap = vm.proxy_trap(h, "has")?
     if trap is .Undef { return vm.has_property(t, k)? }
     let kv = vm.key_to_value(k)
+    vm.stand_in_traps()
     let r = vm.call(trap, .Obj(h), [.Obj(t), kv])?
     let b = vm.to_boolean(r)
-    if !b {
-        let td = vm.get_own_property(t, k)?
-        if td is .Some(tdd) {
-            if !tdd.configurable { fail vm.throw_type("'has' on proxy: trap returned falsish for property '${vm.key_display(k)}' which exists in the proxy target as non-configurable") }
-            if !vm.is_extensible(t)? { fail vm.throw_type("'has' on proxy: trap returned falsish for property '${vm.key_display(k)}' but the proxy target is not extensible") }
-        }
-    }
+    if !b { vm.trap_missed(t, k)? }
     b
 }
 
@@ -330,20 +398,9 @@ priv fn Vm.proxy_get_in(mut vm: Vm, t: u32, h: u32, k: PropKey, receiver: Value)
     let trap = vm.proxy_trap(h, "get")?
     if trap is .Undef { return vm.get_with(t, k, receiver)? }
     let kv = vm.key_to_value(k)
+    vm.stand_in_traps()
     let r = vm.call(trap, .Obj(h), [.Obj(t), kv, receiver])?
-    if vm.trap_is_free(t, k) { return r }
-    vm.handles.push(r)
-    let td = vm.get_own_property(t, k)?
-    if td is .Some(tdd) {
-        if !tdd.configurable {
-            if tdd.is_data() && !tdd.writable && !vm.same_value(r, tdd.value) {
-                fail vm.throw_type("'get' on proxy: property '${vm.key_display(k)}' is a read-only and non-configurable data property on the proxy target but the proxy did not return its actual value (expected '${vm.describe(tdd.value)}' but got '${vm.describe(r)}')")
-            }
-            if tdd.is_accessor() && tdd.get is .Undef && !(r is .Undef) {
-                fail vm.throw_type("'get' on proxy: property '${vm.key_display(k)}' is a non-configurable accessor property on the proxy target and does not have a getter function, but the trap did not return 'undefined' (got '${vm.describe(r)}')")
-            }
-        }
-    }
+    vm.trap_got(t, k, r)?
     r
 }
 
@@ -359,20 +416,10 @@ priv fn Vm.proxy_set_in(mut vm: Vm, t: u32, h: u32, k: PropKey, v: Value, receiv
     let trap = vm.proxy_trap(h, "set")?
     if trap is .Undef { return vm.set_with(t, k, v, receiver)? }
     let kv = vm.key_to_value(k)
+    vm.stand_in_traps()
     let r = vm.call(trap, .Obj(h), [.Obj(t), kv, v, receiver])?
     if !vm.to_boolean(r) { return false }
-    if vm.trap_is_free(t, k) { return true }
-    let td = vm.get_own_property(t, k)?
-    if td is .Some(tdd) {
-        if !tdd.configurable {
-            if tdd.is_data() && !tdd.writable && !vm.same_value(v, tdd.value) {
-                fail vm.throw_type("'set' on proxy: trap returned truish for property '${vm.key_display(k)}' which exists in the proxy target as a non-configurable and non-writable data property with a different value")
-            }
-            if tdd.is_accessor() && tdd.set is .Undef {
-                fail vm.throw_type("'set' on proxy: trap returned truish for property '${vm.key_display(k)}' which exists in the proxy target as a non-configurable and non-writable accessor property without a setter")
-            }
-        }
-    }
+    vm.trap_set(t, k, v)?
     true
 }
 
