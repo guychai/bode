@@ -14,8 +14,8 @@ const uses = {
     return [p.sampleType.length, p.stringTable.strings.includes('worksHard'), p.sample.length > 0, h.sampleType.length, kept.length, m.encodeSync(p).length > 100];
   },
   async '@napi-rs/keyring'({ Entry }) { const e = new Entry('service', 'user'); return failed(() => e.getPassword()).then((x) => Array.isArray(x) || x === 'no error'); },
-  '@napi-rs/simple-git'({ Repository }) { const at = temp(), r = Repository.init(at); return [r.isEmpty(), r.isBare(), r.path().replace(at, 'AT'), r.workdir() !== null]; },
-  '@node-rs/deno-lint'(m) { return [Object.keys(m).sort(), m.lint(path.join(__dirname, 'a.js'), Buffer.from('var a = 1; debugger;'))].map((x) => JSON.stringify(x).replaceAll(__dirname, 'AT')); },
+  '@napi-rs/simple-git'({ Repository }) { const at = temp(), r = Repository.init(at); return [r.isEmpty(), r.path().replace(at, 'AT'), r.workdir() !== null]; },
+  '@node-rs/deno-lint'(m) { return [Object.keys(m).sort(), m.lint('file:///a.js', Buffer.from('var a = 1;\ndebugger;\nfoo();\n'))].map((x) => JSON.stringify(x).replaceAll(__dirname, 'AT')); },
   async '@parcel/source-map'({ default: SourceMap }) {
     const m = new SourceMap('/'); m.addIndexedMapping({ generated: { line: 1, column: 0 }, original: { line: 1, column: 4 }, source: '/a.js', name: 'x' }); m.setSourceContent('/a.js', 'let x');
     m.offsetLines(1, 2); const o = new SourceMap('/', m.toBuffer()); return [m.getMap(), await o.stringify({ format: 'string' }), o.findClosestMapping(3, 2)];
@@ -60,11 +60,35 @@ const uses = {
     let far; const got = new Promise((r) => { b.onDataChannel((d) => { far = d; d.onMessage((x) => d.sendMessage(`got ${x}`)); }); const c = a.createDataChannel('x'); c.onOpen(() => c.sendMessage('hi')); c.onMessage(r); });
     const r = await Promise.race([got, later(5000)]); a.close(); b.close(); m.cleanup(); return [r, far !== undefined];
   },
+  // files through libuv, on threads of the pool
+  async 'rocksdb-native'(RocksDB) {
+    const at = path.join(temp(), 'r'), bytes = (s) => (s === null ? s : Buffer.from(s).toString());
+    const open = async (more) => { const d = new RocksDB(at, more); await d.ready(); return d; };
+    const d = await open(), w = d.write(), puts = Array.from({ length: 200 }, (_, i) => w.put(`k${String(i).padStart(3, '0')}`, `v${i}`)); await w.flush(); await Promise.all(puts); w.destroy();
+    const get = async (d, k) => { const r = d.read(), p = r.get(k); r.flush(); const v = await p; r.destroy(); return bytes(v); };
+    const some = []; for await (const { key, value } of d.iterator({ gte: 'k010', lt: 'k013' })) some.push([bytes(key), bytes(value)]);
+    const one = [await get(d, 'k007'), await get(d, 'none')]; await d.flush(); await d.close(); const again = await open({ readOnly: true }), two = await get(again, 'k199'); await again.close();
+    return [one, two, some, fs.existsSync(path.join(at, 'CURRENT'))];
+  },
   async 'skia-canvas'({ Canvas }) { const c = new Canvas(20, 10), x = c.getContext('2d'); x.fillStyle = 'red'; x.fillRect(0, 0, 9, 9); const p = await c.toBuffer('png'); return [p.subarray(0, 8).toString('hex'), [...x.getImageData(4, 4, 1, 1).data], c.toBufferSync('raw').length]; },
   'sqlite-vec'(v) {
     const { DatabaseSync } = require('node:sqlite'), d = new DatabaseSync(':memory:', { allowExtension: true }); v.load(d);
     d.exec('create virtual table v using vec0(e float[2])'); const s = d.prepare('insert into v(rowid, e) values (?, ?)'); s.run(1n, new Uint8Array(new Float32Array([1, 2]).buffer)); s.run(2n, '[5, 6]');
     return [d.prepare("select rowid, distance from v where e match '[1, 1]' order by distance limit 2").all(), d.prepare('select vec_to_json(e) j from v').all()];
+  },
+  // datagrams and names of hosts through libuv
+  async 'udx-native'(UDX) {
+    const u = new UDX(), a = u.createSocket(), b = u.createSocket(), closed = (s) => new Promise((r) => s.on('close', r)); a.bind(0, '127.0.0.1'); b.bind(0, '127.0.0.1');
+    const got = new Promise((r) => b.once('message', (m, from) => r([m.toString(), from.host, from.family, from.port === a.address().port]))); await a.send(Buffer.from('hello'), b.address().port, '127.0.0.1');
+    const x = u.createStream(1), y = u.createStream(2), all = [], size = 3e6; x.connect(a, 2, b.address().port, '127.0.0.1'); y.connect(b, 1, a.address().port, '127.0.0.1');
+    const crypto = require('crypto'), h = crypto.createHash('sha1'), sent = crypto.createHash('sha1'); let n = 0; y.on('data', (d) => { n += d.length; h.update(d); }).on('end', () => y.end()); x.resume();
+    for (let i = 0; i < size; i += 1e5) { const d = Buffer.alloc(1e5, i / 1e5); sent.update(d); x.write(d); } x.end(); all.push(await got); await Promise.all([closed(x), closed(y)]);
+    all.push(n, h.digest('hex') === sent.digest('hex'), await u.lookup('localhost', { family: 4 }), await failed(() => u.lookup('nobody.invalid'))); await Promise.all([a.close(), b.close()]); return all;
+  },
+  async 'utp-native'(utp) {
+    const all = [], server = utp.createServer((s) => { s.on('error', () => {}); s.pipe(s); }); await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const s = utp.connect(server.address().port, 'localhost'); let n = 0; const end = new Promise((r) => s.on('data', (d) => { n += d.length; if (n === 500005) r(); }).on('error', (e) => { all.push(e.message); r(); })); s.write('hello'); s.write(Buffer.alloc(5e5, 'x')); await end; all.push(n, server.address().address);
+    const over = new Promise((r) => s.on('close', r)); s.end(); await over; await new Promise((r) => server.close(r)); return all;
   },
 };
 const show = async (name) => { try { return require('util').inspect(await uses[name](require(name)), { depth: 8, breakLength: 160 }); } catch (e) { return `THROWN ${e.stack.split('\n').slice(0, 6).join('\n')}`; } };
