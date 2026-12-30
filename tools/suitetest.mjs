@@ -42,6 +42,7 @@ const LIMIT = 300;
 // what /etc has to have for programs to work at all
 const ETC = path.join(o.dir, 'etc');
 fs.mkdirSync(ETC, { recursive: true });
+fs.mkdirSync(path.join(o.dir, 'npm'), { recursive: true });
 const write = (name, text) => fs.writeFileSync(path.join(ETC, name), text);
 write('passwd', 'root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\n');
 write('group', 'root:x:0:\ntest:x:1000:\n');
@@ -167,7 +168,10 @@ const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').
   .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
   .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '')
   // (what pnpm says on the way, by the clock; its last line ends with "done")
-  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '').trim();
+  .replace(/^Progress: resolved [^\n]*, added \d+\n/gm, '')
+  // (pnpm is a program of its own, in Rust. It names the way of the package that one of its threads happens to make first, and copies those
+  // that have scripts to run, where it links the others: with Node alone it says "copied" once in ten times)
+  .replace(/^Packages are (?:hard linked|copied|cloned) from /gm, 'Packages are MADE from ').trim();
 
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
@@ -250,7 +254,6 @@ if (o.in) {
 let list = Object.keys(SUITES).filter((n) => (names.length === 0 ? !SUITES[n].off : names.includes(n)));
 if (o.shard) list = list.filter((_, i) => i % o.shard[1] === o.shard[0] - 1);
 if (spawnSync('bwrap', ['--version']).status !== 0) { console.error('needs bubblewrap: these packages are the code of others'); process.exit(2); }
-fs.mkdirSync(path.join(o.dir, 'npm'), { recursive: true });
 const queue = [...list];
 let same = 0;
 await Promise.all(Array.from({ length: o.jobs }, async () => {
