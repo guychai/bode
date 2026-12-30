@@ -123,7 +123,7 @@ priv fn folder_of(path: str) -> str {
 pub fn ahead_thread(b: u64) -> u64 {
     provide { std.Unsafe } { provide { Native, Libc, Stack } {
         let floor = stack_here() - AHEAD_STACK / 8 * 7
-        let finder = Finder { asked: Set.new(), types: Map.new(), real: Map.new() }
+        let finder = Finder { asked: Set.new(), types: Map.new(), real: Map.new(), roots: Map.new() }
         let _ = Native.mutex_lock(b + AH_MUTEX)
         let on = true
         while on {
@@ -138,7 +138,7 @@ pub fn ahead_thread(b: u64) -> u64 {
             }
             let _ = Native.mutex_unlock(b + AH_MUTEX)
             let t1 = thread_ns()
-            let found: Option<(str, bool)> = if finder.asked.insert("${w.dir}//${w.name}") { finder.find(w) } else { .None }
+            let found = finder.find(w)
             say_ahead("found ${thread_ns() - t1} ${w.name}")
             let _ = Native.mutex_lock(b + AH_MUTEX)
             let .Some((path, is_module)) = move found else { continue }
@@ -192,7 +192,10 @@ priv fn file_bytes(path: str) -> Option<Vec<u8>> needs { Libc } {
         let r = sys_read(fd.to_i32(), mut out[n..out.len()], -1)
         if r < 0 { ok = false }
         if r <= 0 { break }
+        // (what is less than asked for is all there is)
+        let end = r.to_u64() < out.len() - n
         n += r.to_u64()
+        if end { break }
     }
     let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
     if !ok || n != st.w[5] { return .None }
@@ -204,12 +207,14 @@ priv fn file_bytes(path: str) -> Option<Vec<u8>> needs { Libc } {
 
 /// Finds the usual cases of what lib/internal/modules/ finds.
 priv struct Finder {
-    /// What was looked for already: many files of a folder ask for the same ones.
+    /// Paths, as far as names give them, that were looked for already: many files ask for the same ones.
     asked: Set<str>
     /// For each folder: whether `.js` files in it are modules, as the next package.json says.
     types: Map<str, bool>
     /// Folders without links in their paths.
     real: Map<str, str>
+    /// Whether folders have a node_modules.
+    roots: Map<str, bool>
 }
 
 priv fn kind_of_path(path: str, link: bool) -> u64 needs { Libc } {
@@ -220,7 +225,9 @@ priv fn kind_of_path(path: str, link: bool) -> u64 needs { Libc } {
 /// The file, and whether it is a module.
 priv fn Finder.find(mut f: Finder, w: Wish) -> Option<(str, bool)> needs { Native, Libc, std.Unsafe } {
     let near = w.name.starts_with("./") || w.name.starts_with("../") || w.name == "." || w.name == ".."
-    let path = if near { find_file(joined(w.dir, w.name), !w.imported)? } else if w.name.starts_with("/") { find_file(w.name.clone(), !w.imported)? } else { find_package(w)? }
+    let base = if near { joined(w.dir, w.name) } else { "" }
+    if near && !f.asked.insert("$base ${if w.imported { "i" } else { "r" }}") { return .None }
+    let path = if near { find_file(base, !w.imported)? } else if w.name.starts_with("/") { find_file(w.name.clone(), !w.imported)? } else { f.find_package(w)? }
     if !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")) { return .None }
     // the loaders know files by their paths without links
     let dir = folder_of(path)
@@ -288,7 +295,7 @@ priv fn main_file(dir: str, named: str) -> Option<str> needs { Libc } {
 }
 
 /// A file of a package.
-priv fn find_package(w: Wish) -> Option<str> needs { Libc } {
+priv fn Finder.find_package(mut f: Finder, w: Wish) -> Option<str> needs { Libc } {
     // its name has one part, or two with a scope
     let b = std.bytes.of_str(w.name)
     let end: u64 = 0
@@ -299,19 +306,28 @@ priv fn find_package(w: Wish) -> Option<str> needs { Libc } {
     let on = true
     while on {
         if !dir.ends_with("/node_modules") {
-            let at = if dir == "/" { "/node_modules/$name" } else { "$dir/node_modules/$name" }
-            if kind_of_path(at, false) == KIND_DIR {
-                let text = file_bytes("$at/package.json") ?? []
-                if json_field(text, 0, "exports") is .Some(e) { if text[e] != 110 { return .Some(joined(at, exported(text, e, ".$rest", w.imported)?)) } }
-                if rest != "" { return find_file("$at$rest", !w.imported) }
-                let named = ""
-                if json_field(text, 0, "main") is .Some(m) { named = json_text(text, m) ?? "" }
-                return main_file(at, named)
+            let root = if dir == "/" { "/node_modules" } else { "$dir/node_modules" }
+            let there = if f.roots.get_view(root) is .Some(r) { r } else { let r = kind_of_path(root, false) == KIND_DIR; f.roots.insert(root.clone(), r); r }
+            if there {
+                let at = "$root/$name"
+                let part = "$at$rest ${if w.imported { "i" } else { "r" }}"
+                if !f.asked.contains(part) && kind_of_path(at, false) != KIND_DIR { dir = folder_of(dir); continue }
+                return if f.asked.insert(part) { file_of_package(at, rest, w.imported) } else { .None }
             }
         }
         if dir == "/" { on = false } else { dir = folder_of(dir) }
     }
     .None
+}
+
+/// What `rest` (as "/lib/x", or "") of the package in folder `at` is.
+priv fn file_of_package(at: str, rest: str, imported: bool) -> Option<str> needs { Libc } {
+    let text = file_bytes("$at/package.json") ?? []
+    if json_field(text, 0, "exports") is .Some(e) { if text[e] != 110 { return .Some(joined(at, exported(text, e, ".$rest", imported)?)) } }
+    if rest != "" { return find_file("$at$rest", !imported) }
+    let named = ""
+    if json_field(text, 0, "main") is .Some(m) { named = json_text(text, m) ?? "" }
+    main_file(at, named)
 }
 
 /// The file that "exports" (at `at`) has for `path`.
