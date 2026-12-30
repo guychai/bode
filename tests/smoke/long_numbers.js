@@ -20,9 +20,14 @@ for (const words of [8, 11, 12, 16, 17, 24, 32, 40, 48, 64]) for (let kind = 0; 
     e[0] |= 1;
     const dh = crypto.createDiffieHellman(p, 2);
     dh.setPrivateKey(e);
+    const wanted = power(base, big(e), n);
     let got;
-    try { got = dh.computeSecret(bytes(base, size)); } catch (error) { assert.strictEqual(error.code, 'ERR_CRYPTO_INVALID_KEYLEN'); continue; }
-    assert.strictEqual(big(got), power(base, big(e), n), `${words} words`);
+    try { got = dh.computeSecret(bytes(base, size)); } catch (error) {
+      // (no prime is asked for here, so that a secret can be one of those that are refused, as they tell nothing)
+      if (wanted < 2n || wanted === n - 1n) assert.strictEqual(error.code, 'ERR_CRYPTO_OPERATION_FAILED'); else assert.strictEqual(error.code, 'ERR_CRYPTO_INVALID_KEYLEN');
+      continue;
+    }
+    assert.strictEqual(big(got), wanted, `${words} words`);
   }
 }
 for (const bits of [1024, 1536, 2048, 2056, 3072, 4096]) {

@@ -261,3 +261,55 @@ every 820 requests: that could only be cut up with a write barrier. `tsc` takes 
 
 Those 17 MB were the state that branches not yet taken begin with (`Later`, `Inner`, copies of `Level`) and that of the functions in each piece (`JitFun.bodies`), in many small vectors. Exits
 were packed to 20 bytes before (`jit_exits.blood`), and these are since 2026-12-29 (`jit_pack.blood`). Putting off branches only in pieces of more than 4 KB was tried: it saved nothing, and the code of webpack grew from 15 to 22 MB.
+
+# After the work on networking
+
+Taken on 2026-12-30 with `tools/bench/servers.mjs` on two of GitHub's machines (run 52850754287), three binaries in turns, each with a folder for temporary files and compiled code of its own. Processor time of a
+request in µs, the least of eight rounds. "Before" is before what is told below.
+
+| | before | now | Node | now / Node | the second machine, before / now / Node |
+|---|---|---|---|---|---|
+| `hello` | 14.4 | 15.3 | 10.5 | 1.45 | 18.9 / 18.7 / 14.5 |
+| `head`: `setHeader`, `writeHead`, a `Buffer` | 19.1 | 18.4 | 15.1 | 1.2 | 24.5 / 24.2 / 19.0 |
+| `json`: in and out, 20 rows | 30.9 | 27.4 | 21.6 | 1.25 | 35.6 / 33.8 / 26.7 |
+| `parts`: four `write`s, chunked | 20.3 | 17.8 | 14.9 | 1.2 | |
+| `page`: 64 KB from a `Buffer` | 30.5 | 27.3 | 24.8 | 1.1 | 44.7 / 39.0 / 32.7 |
+| `file`: 64 KB through a stream | 178 | 171 | 169 | 1.0 | |
+| `proxy`: `http.request` for each request | 83.5 | 77.3 | 51.9 | 1.5 | 113 / 112 / 75 |
+| `fetch` for each request | 107 | 104 | 133 | 0.8 | |
+| Express | 39.0 | 39.0 | 34.2 | 1.15 | |
+| Fastify | 25.9 | 24.0 | 15.7 | 1.55 | |
+
+Two passes on one machine differ by up to 10 %, in an earlier run `parts` and `proxy` came out worse than before. What is sure is the gain of `page` and `json`, some 5 to 13 %; `hello` has none. bode took 165 MB at the end of all, Node 220.
+
+What was changed, measured alone (ns, on a busy machine):
+
+| | before | now | Node |
+|---|---|---|---|
+| `JSON.stringify` of 20 rows of four fields | 5,670 | 2,900 | 2,000 |
+| the same of 20 texts of 200 letters | 5,740 | 1,310 | 670 |
+| the same of 20 quarters | 1,260 | 450 | 350 |
+| `new ServerResponse` and `writeHead` with two headers | 1,700 | 850 | 230 |
+| `setHeader` | 340 | 90 | 145 |
+
+- Heads of answers are put together and checked by one native (`headText`), unless there is something unusual in them.
+- Bytes from 4 KB on go to the system from where they are, with `writev`. They were copied twice.
+- Requests and responses have places for their usual events from the start, as in Node, and keep them when a listener goes. A `delete` made each such object one with a shape of its own: 8 µs of a `proxy` request.
+- `getOption` had left machine code each time, as had a header check with `find`.
+
+A profile of `proxy` by address (`perf` with the clock of the kernel): kernel 35 %, functions 29 %, natives 17 %, shared machine code 15 %, `malloc` 3 %. No function has more than 2.2 %. Of the shared code the search for
+properties at places where many shapes come by is the largest part, some 7 %; Node's profile has the same at its top (`LoadIC_Megamorphic`). `hello`: kernel 52 %, functions 22 %, natives 16 %, shared 7 %. So nothing single is left here
+that would change much.
+
+http2, WebSocket and `fetch`, on a busy machine, in µs of processor time with Node on the other side:
+
+| | bode | Node |
+|---|---|---|
+| http2 server: a small answer / 100 KB | 20 / 140 | 25 / 105 |
+| http2 client: the same | 32 / 175 | 36 / 132 |
+| `fetch`: small / JSON / 100 KB / with a body to send | 86 / 152 / 179 / 133 | 169 / 189 / 578 / 248 |
+| `http.get` | 64 | 45 |
+| `WebSocket` client: small / 100 KB / deflate | 21 / 156 / 23 | 19 / 240 / 26 |
+| `ws` from npm as the server: the same | 26 / 142 / 87 | 22 / 94 / 67 |
+
+They take about half of Node's memory. http2 copies the bytes of an answer twice on their way, which Node does not; `ws` takes the mask off in a loop in JavaScript.

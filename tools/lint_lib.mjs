@@ -18,8 +18,12 @@ const acornFile = path.join(lib, '../third_party/node/deps/acorn/acorn/dist/acor
 const acorn = fs.existsSync(acornFile) ? createRequire(import.meta.url)(acornFile) : null;
 const globals = new Set([...Object.getOwnPropertyNames(globalThis), 'exports', 'require', 'module', 'process', 'sys', 'arguments', 'undefined', 'Temporal', 'Iterator']);
 
+/** What runs in contexts of node:vm too (internal/context_library.js), where there are the names of JavaScript only. */
+const inContexts = (f) => /^internal\/(?:wasm|intl\/\w+)\.js$/.test(f);
+const ofLanguage = new Set([...vm.runInNewContext('Object.getOwnPropertyNames(globalThis)'), 'exports', 'require', 'module', 'process', 'sys', 'arguments', 'undefined', 'Temporal']);
+
 /** Names that are used in `src` and declared nowhere in it. Scopes are not looked at. */
-function undeclared(src) {
+function undeclared(src, globals) {
   const declared = new Set(), used = new Set();
   const pattern = (p) => {
     if (!p) return;
@@ -79,7 +83,7 @@ for (const f of files) {
   const src = fs.readFileSync(path.join(lib, f), 'utf8');
   try { new vm.Script(`(function(exports, require, module${f.endsWith('bootstrap/realm.js') ? '' : ', process'}, sys) {${src}\n})`, { filename: f }); } catch (e) { problems.push(`${f}: ${e.stack.split('\n').slice(0, 5).join('\n')}`); }
   if (acorn) { try { for (const name of reassigned(src)) problems.push(`${f}: function ${name} gets another value`); } catch { /* told below */ } }
-  if (acorn) { try { for (const name of undeclared(src)) if (name !== 'main' || f !== 'internal/shadow_realm.js') problems.push(`${f}: ${name} is not declared`); } catch (e) { problems.push(`${f}: ${e.message}`); } }
+  if (acorn) { try { for (const name of undeclared(src, inContexts(f) ? ofLanguage : globals)) if (!(f === 'internal/shadow_realm.js' ? ['main'] : f === 'internal/context_library.js' ? ['main', 'compile', 'makeSys'] : []).includes(name)) problems.push(`${f}: ${name} is not declared`); } catch (e) { problems.push(`${f}: ${e.message}`); } }
   for (const [, list] of src.matchAll(/codes: \{([^}]*)\}/g)) for (const c of list.split(',').map((s) => s.trim()).filter(Boolean)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);
   for (const [, c] of src.matchAll(/codes\.(ERR_\w+)/g)) if (!defined.has(c)) problems.push(`${f}: undefined error code ${c}`);
   for (const [, m] of src.matchAll(/require\('([a-z_/-]+)'\)/g)) if (!names.has(m) && !missing.has(m)) problems.push(`${f}: no module ${m}`);
