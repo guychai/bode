@@ -7,12 +7,12 @@ typescript() {
   run ts-node ts-node:ts-node src/main.ts a fail; run ts-node-swc ts-node:ts-node --swc src/main.ts fail; run ts-node-eval ts-node:ts-node -p '((a: number) => a + 1)(2)'
   run tsx tsx:tsx src/main.ts a fail; t tsx-import node --import tsx src/main.ts b fail; t tsx-require node -r tsx/cjs src/main.ts c; run tsx-eval tsx:tsx -e 'enum A { B }; console.log(A[0])'
   t swc-node env SWC_NODE_PROJECT=tsconfig.json node -r @swc-node/register src/main.ts fail; t esbuild-register node -r esbuild-register src/main.ts fail; run jiti jiti:jiti src/main.ts
-  t node-strip node -e 'require("./src/main.ts")'; t babel-node node $B/@babel/node/bin/babel-node.js --presets @babel/preset-env -e 'const f = async () => 1; f().then(console.log)'
+  t node-strip node src/lib.ts; t node-strip-types node strip/main.mts; t node-strip-enum node strip/enum.ts; t babel-node node $B/@babel/node/bin/babel-node.js --presets @babel/preset-env -e 'const f = async () => 1; f().then(console.log)'
 }
 bundlers() {
   t esbuild node $B/esbuild/bin/esbuild src/main.ts --bundle --platform=node --outfile=/tmp/esbuild.js --sourcemap && t esbuild-run node /tmp/esbuild.js
   t esbuild-api node -e 'const e=require("esbuild");(async()=>{const c=await e.context({entryPoints:["src/main.ts"],bundle:true,platform:"node",write:false,plugins:[{name:"p",setup(b){b.onLoad({filter:/lib/},()=>({contents:"export const Level=[,,`L`],Shapes={sides(){}},Thing=class{hello(){}},fail=1",loader:"js"}))}}]});console.log((await c.rebuild()).outputFiles[0].text);await c.dispose();console.log(e.transformSync("let a:number=1",{loader:"ts"}).code);await e.build({stdin:{contents:"let let"},logLevel:"silent"}).catch(x=>console.log(x.message))})()'
-  run tsup tsup:tsup src/main.ts src/lib.ts --format cjs,esm --dts --out-dir /tmp/tsup; t tsup-out bash -c 'cd /tmp/tsup && wc -c *'; run tsdown tsdown:tsdown src/lib.ts --format cjs,esm --out-dir /tmp/tsdown
+  SORTED=1 run tsup tsup:tsup src/main.ts src/lib.ts --format cjs,esm --dts --out-dir /tmp/tsup; t tsup-out bash -c 'cd /tmp/tsup && wc -c *'; run tsdown tsdown:tsdown src/lib.ts --format cjs,esm --out-dir /tmp/tsdown
   run webpack webpack-cli:webpack-cli; t webpack-run node /tmp/webpack/main.js; run swc-cli @swc/cli:swc src -d /tmp/swc; run babel @babel/cli:babel --presets @babel/preset-env server.js
   LIMIT=100 run parcel parcel:parcel build src/main.ts --no-cache --dist-dir /tmp/parcel; run rollup rollup:rollup server.js -f cjs
 }
@@ -35,7 +35,7 @@ tasks() {
   echo '{"name":"a","version":"1.0.0","dependencies":{"b":"1.0.0"},"scripts":{"build":"echo built a > out.txt; echo a"}}' > packages/a/package.json; echo '{"name":"b","version":"1.0.0","scripts":{"build":"echo built b > out.txt; echo b"}}' > packages/b/package.json
   echo '{"tasks":{"build":{"dependsOn":["^build"],"outputs":["out.txt"]}}}' > turbo.json; echo '{"version":"1.0.0","packages":["packages/*"]}' > lerna.json; printf 'node_modules\n.turbo\nout.txt\n.nx\n' > .gitignore; echo '{"lockfileVersion":3,"name":"mono","packages":{}}' > package-lock.json; git add -A; git commit -qm x
   export PATH=$PATH:$B/.bin
-  run run-s npm-run-all2:run-s -s one two; run run-p npm-run-all2:run-p -s one two; run turbo turbo:turbo run build --ui=stream; run turbo-again turbo:turbo run build --ui=stream; run lerna lerna:lerna run build --stream; run lerna-ls lerna:lerna ls --all --json; run nx nx:nx show projects
+  run run-s npm-run-all2:run-s -s one two; SORTED=1 run run-p npm-run-all2:run-p -s one two; run turbo turbo:turbo run build --ui=stream; run turbo-again turbo:turbo run build --ui=stream; run lerna lerna:lerna run build --stream; run lerna-ls lerna:lerna ls --all --json; run nx nx:nx show projects
   run husky husky; echo '{"*.js":["prettier --write"]}' > .lintstagedrc.json; echo 'let   a=1' > x.js; git add x.js; run lint-staged lint-staged; t lint-staged-file cat x.js; cd $AT
 }
 linters() {

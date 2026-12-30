@@ -19,10 +19,10 @@ const uses = {
   },
   async '@napi-rs/image'(m) { const t = m.Transformer.fromRgbaPixels(new Uint8Array(400).fill(200), 10, 10); const p = await t.png(); return [p.length, await new m.Transformer(p).metadata()]; },
   async '@node-rs/argon2'(m) { return [await m.verify(await m.hash('p'), 'p'), m.verifySync(m.hashSync('p'), 'q'), await failed(() => m.verify('nope', 'q'))]; },
-  async '@node-rs/bcrypt'(m) { return [await m.compare('p', await m.hash('p', 4)), m.compareSync('q', m.hashSync('p', 4))]; },
+  async '@node-rs/bcrypt'(m) { return [await m.compare('p', await m.hash('p', { cost: 4 })), m.compareSync('q', m.hashSync('p', { cost: 4 }))]; },
   '@node-rs/crc32': (m) => [m.crc32('hello'), m.crc32c(Buffer.from('hello'))],
   '@node-rs/jieba'(m) { const j = new m.Jieba(); return j.cut('我们中出了一个叛徒', true); },
-  '@node-rs/xxhash'(m) { const h = new m.Xxh3(1n); h.update('abc'); return [m.xxh32('abc'), m.xxh64('abc'), m.xxh3.xxh128('abc'), h.digest()]; },
+  '@node-rs/xxhash'(m) { const h = new m.xxh3.Xxh3(1n); h.update('abc'); return [m.xxh32('abc'), m.xxh64('abc'), m.xxh3.xxh128('abc'), h.digest()]; },
   '@resvg/resvg-js'({ Resvg }) { const r = new Resvg('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="9" height="9" fill="red"/></svg>').render(); return [r.width, r.height, r.pixels.length, [...r.pixels.subarray(0, 4)]]; },
   async '@rspack/core'(m) {
     const at = temp(); fs.writeFileSync(path.join(at, 'a.js'), 'import {b} from "./b"; import t from "./t.txt"; console.log(b, t)'); fs.writeFileSync(path.join(at, 'b.js'), 'export const b = 1, c = 2'); fs.writeFileSync(path.join(at, 't.txt'), 'hey');
@@ -72,8 +72,8 @@ const uses = {
     const t = p.parse('function f(a) { return a + 1 }'), q = new Parser.Query(require('tree-sitter-javascript'), '(identifier) @id');
     return [t.rootNode.toString(), q.captures(t.rootNode).map((c) => [c.name, c.node.text, c.node.startPosition]), t.rootNode.descendantsOfType('number').length];
   },
-  async 'unrs-resolver'(m) { return path.relative(__dirname, new m.ResolverFactory({ mainFields: ['main'] }).sync(__dirname, 'koffi').path); },
-  usb: (m) => [typeof m.getDeviceList, m.usb.LIBUSB_CLASS_HID],
+  async 'unrs-resolver'(m) { return path.relative(__dirname, new m.ResolverFactory({ mainFields: ['main'] }).sync(__dirname, 'msgpackr').path); },
+  async usb(m) { return [Object.keys(m).sort(), (await m.webusb.getDevices()).length]; },
 };
 const show = async (name) => { try { return require('util').inspect(await uses[name](require(name)), { depth: 8, breakLength: 160 }); } catch (e) { return `THROWN ${e.stack.split('\n').slice(0, 6).join('\n')}`; } };
 if (!isMainThread) show(workerData).then((t) => parentPort.postMessage(t));

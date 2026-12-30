@@ -1,12 +1,13 @@
 # Runs a program of tests/suites/programs: a script of bash that calls `t NAME COMMAND...` for each thing it tries. What that prints,
-# and how it ends, is compared between Node and bode.
+# and how it ends, is compared between Node and bode. `SORTED=1 t ...` sorts the lines.
 export NO_COLOR=1 CI=1
 t() {
   local name=$1; shift
   echo "== $name"
-  timeout -k 5 "${LIMIT:-60}" "$@" 2>&1
+  # (what several processes or threads print comes in any order)
+  if [ -n "$SORTED" ]; then local out; out=$(mktemp); timeout -k 5 "${LIMIT:-60}" "$@" > "$out" 2>&1; set -- $?; sort "$out"; else timeout -k 5 "${LIMIT:-60}" "$@" 2>&1; set -- $?; fi
   echo "
-ended with $?"
+ended with $1"
 }
 # starts a server; `ready PORT`, waits for it, `stop` ends it as ctrl-c does
 serve() { setsid "$@" > /tmp/server.txt 2>&1 & SERVER=$!; }

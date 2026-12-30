@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Runs the test suites of npm packages with Node and with bode, and names the tests that end differently.
 //
-//   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--dir PATH]
+//   node tools/suitetest.mjs [NAME...] [--bin PATH] [--jobs N] [--shard I/N] [--reuse] [--prepare] [--again] [--show] [--printed] [--dir PATH]
 //   node tools/suitetest.mjs --in NAME [--bin PATH] COMMAND...      a command in the sandbox of a suite, with Node and then with bode as `node`
 //
 // The packages, with their versions and commits, are in tests/suites/suites.mjs, and what differs and stays in tests/suites/stays.txt.
 // --reuse takes the results that Node had the last time; --prepare only fetches, installs and builds; --again runs what differs once
-// more, or up to three times if Node's own runs differ, and counts only what differs each time; --show prints what the tests said that differ, and what a suite printed of which nothing ran.
+// more, or up to three times if Node's own runs differ, and counts only what differs each time; --show prints what the tests said that differ, and what a suite printed of which nothing ran;
+// --printed shows all that the programs of our own printed with Node.
 //
 // All of this is the code of others, so it runs in bubblewrap, which shows it neither the home folder nor the environment of whoever
 // runs this. The network is there only while packages are installed, and then no code of theirs runs (`--ignore-scripts`). Their builds
@@ -24,7 +25,7 @@ const o = { bin: path.join(ROOT, 'bode'), jobs: 2, dir: path.join(ROOT, 'third_p
 for (let a = process.argv.slice(2), i = 0; i < a.length; i++) {
   if (o.in && names.length > 0) { names.push(a[i]); continue; }
   if (a[i] === '--in') { o.in = a[++i]; continue; }
-  if (['--reuse', '--prepare', '--again', '--show'].includes(a[i])) o[a[i].slice(2)] = true;
+  if (['--reuse', '--prepare', '--again', '--show', '--printed'].includes(a[i])) o[a[i].slice(2)] = true;
   else if (a[i] === '--bin' || a[i] === '--dir') o[a[i].slice(2)] = path.resolve(a[++i]);
   else if (a[i] === '--jobs') o.jobs = Number(a[++i]);
   else if (a[i] === '--shard') o.shard = a[++i].split('/').map(Number);
@@ -158,10 +159,12 @@ function fromTap(text) {
   return found;
 }
 
-/** What two runs of the same program never have in common: times, numbers of processes and ports, places in the library, sizes of memory. */
+/** What two runs of the same program never have in common: times, numbers of processes and ports, places in the library, sizes of memory, random names. */
 const normal = (text) => util.stripVTControlCharacters(text).replace(/\r/g, '').replace(/\b\d+(\.\d+)? ?([mµμn]?s|seconds?|minutes?)\b/g, 'TIME').replace(/\b\d+m TIME/g, 'TIME').replace(/\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d[.,\d]*Z?/g, 'TIME')
-  .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):\d{4,5}/g, '$1:PORT').replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)')
-  .replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/^ +at (.*[( ])?(node:|\[eval\]).*\n?/gm, '').replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '').trim();
+  .replace(/\b\d\d?:\d\d:\d\d( [AP]M)?/g, 'TIME').replace(/\b\d{4}-\d\d-\d\dT\d\d_\d\d_\d\d_\d+Z/g, 'TIME').replace(/\bCompleted in TIME( TIME)?/g, 'Completed').replace(/\b(duration_ms:? |"(?:\w*Time|start|end|runtime|\w*[dD]uration)": ?)\d+(\.\d+)?/g, '$1TIME')
+  .replace(/(?<=Duration +TIME) \([\w %,]+\)/g, '').replace(/\d+ MB heap/g, 'MB heap').replace(/(127\.0\.0\.1|0\.0\.0\.0|localhost|\[::1?\]):\d{4,5}/g, '$1:PORT').replace(/(?<=\/dlx\/)[\da-f]+\/[\w-]+/g, 'RANDOM').replace(/(?<=original state \()[\da-f]+/g, 'HASH')
+  .replace(/\(node:([\w/]+):\d+:\d+\)/g, '(node:$1)').replace(/\(node:\d+\)/g, '(node:PID)').replace(/^(?:[\w !#|]*\bat [^\n]*\(<anonymous>\)\n)*[\w !#|]*\bat (?:.*[( ])?(?:node:|\[eval\]).*\n?/gm, '')
+  .replace(/^node:.*:\d+\n(.*\n)?( *\^+\n)?/gm, 'node:\n').replace(/[ \t]+$/gm, '').trim();
 
 /** The command for a suite's entry, and how its results are read. */
 function commandOf(kind, args, tree) {
@@ -271,6 +274,7 @@ await Promise.all(Array.from({ length: o.jobs }, async () => {
     if (found.length === 0 && !empty) same++; else process.exitCode = 1;
     console.log(`${empty ? 'NOTHING RUN' : found.length === 0 ? 'same' : 'DIFFERENT'} ${name} ${SUITES[name].version}: with Node ${count(node, 'pass')} pass, ${count(node, 'fail')} fail, ${node.seconds.toFixed(0)} s; with bode ${count(bode, 'pass')}, ${count(bode, 'fail')}, ${bode.seconds.toFixed(0)} s`);
     // (then all there is to go by is what the commands printed)
+    if (o.printed) for (const [id, state, error] of node.tests) if (state.startsWith('printed')) console.log(`  == ${id}\n${error.replace(/^/gm, '  ').slice(0, 3000)}`);
     if (empty && o.show) for (const [who, r] of [['Node', node], ['bode', bode]]) for (const [id, state, error] of r.tests) console.log(`  with ${who}, ${state}  ${id}\n${(error ?? '').replace(/^/gm, '      ')}`);
     for (const [id, x, y, error] of found.slice(0, o.show ? Infinity : 40)) {
       console.log(`  ${x} | ${y}  ${id}`);
