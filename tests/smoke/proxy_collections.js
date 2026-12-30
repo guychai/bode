@@ -1,0 +1,21 @@
+// Operators over proxies whose traps make new objects and ask for a collection at every turn: what is assigned, walked through or spread is still there.
+require('v8').setFlagsFromString('--expose-gc');
+const gc = require('vm').runInNewContext('gc');
+const junk = () => { for (let i = 0; i < 40; i++) ({ junk: i, a: [i], f() { return i; } }); };
+const G = (v) => { gc(); junk(); return v; };
+const key = (k) => ({ toString() { return G(k); }, valueOf() { return G(k); } });
+const it = (...v) => ({ [Symbol.iterator]() { G(); let i = 0; return { next() { G(); return i < v.length ? { value: v[i++], done: false } : { value: undefined, done: true }; }, return(x) { G(); return {}; } }; } });
+const got = (o) => { const r = {}; for (const k of Object.keys(o)) Object.defineProperty(r, k, { get() { return G({ of: o[k] }); }, enumerable: true, configurable: true }); return r; };
+const plain = {
+  get(t, k) { G(); const r = t[k]; return r === undefined ? r : typeof r === 'object' ? G({ was: 1 }) : G(r); },
+  set(t, k, v) { G(); t[k] = v; return G({ yes: 1 }); }, has(t, k) { return G(k in t ? {} : 0); }, deleteProperty(t, k) { G(); delete t[k]; return G([1]); },
+  ownKeys(t) { const r = []; let i = 0; for (const k in t) r[i++] = k; return G({ length: { valueOf() { return G(i); } }, get 0() { return G(`${r[0]}`); }, get 1() { return G(r[1]); }, get 2() { return G(r[2]); } }); },
+  getOwnPropertyDescriptor(t, k) { G(); if (!(k in t)) return undefined; return { get value() { return G({ fresh: 1 }); }, get writable() { return G({}); }, get enumerable() { return G([1]); }, get configurable() { return G('yes'); } }; },
+  defineProperty(t, k, d) { G(); t[k] = d; return G({ a: 1 }); }, getPrototypeOf(t) { return G({ proto: { z: 1 } }); }, setPrototypeOf(t, p) { t.p = p; return G({}); }, isExtensible() { return G(true); },
+  apply(t, th, a) { G(); return { th, a: G(a) }; }, construct(t, a, n) { G(); return { a, n: typeof n }; },
+};
+const every = (t) => new Proxy(t, { get get() { return G((...a) => plain.get(...a)); }, get set() { return G((...a) => plain.set(...a)); }, get has() { return G((...a) => plain.has(...a)); }, get deleteProperty() { return G((...a) => plain.deleteProperty(...a)); }, get ownKeys() { return G((...a) => plain.ownKeys(...a)); }, get getOwnPropertyDescriptor() { return G((...a) => plain.getOwnPropertyDescriptor(...a)); }, get defineProperty() { return G((...a) => plain.defineProperty(...a)); }, get getPrototypeOf() { return G((...a) => plain.getPrototypeOf(...a)); }, get setPrototypeOf() { return G((...a) => plain.setPrototypeOf(...a)); }, get isExtensible() { return G((...a) => plain.isExtensible(...a)); }, get apply() { return G((...a) => plain.apply(...a)); }, get construct() { return G((...a) => plain.construct(...a)); } });
+const F = [() => { const p = P(); p.d = { e: G(1) }; }, () => { const { a, ...r } = P(); return r; }, () => ({ ...P() }), () => 'a' in P(), () => delete P().a, () => Object.keys(P()), () => Object.entries(P()), () => JSON.stringify(P()), () => Object.getOwnPropertyDescriptors(P()), () => Object.assign({}, P()), () => P() instanceof Object, () => { for (const k in P()) G(); }, () => { P()[key('x')] = {}; }, () => { P().a.b; }, () => [...every([{ a: 1 }, 2])], () => every(function () {})(1), () => new (every(function () { this.a = {}; }))(1), () => { with (P()) { a; c = {}; } }, () => { class X extends every(class { constructor() { this.z = {}; } }) { y = {}; } new X(); }, () => { const o = { __proto__: P() }; o.a; o.q = {}; o.a = {}; 'z' in o; for (const k in o); }, () => { P().k = { v: G(1) }; }, () => { const o = Object.create(P()); o.a = { n: 1 }; o.nn = { m: 1 }; return [o.a, o.b, o.nn]; }, () => { class K extends every(function () {}) { static s = { a: 1 }; constructor() { super(); super.x = { y: 1 }; } } return [new K(), K.s]; }, () => { const p = P(); p.a += "x"; p.n ??= { u: 1 }; p.b++; return p; }, () => { const o = { __proto__: P(), m() { super.w = { r: 1 }; return super.a; } }; return [o.m(), o]; }];
+const P = () => every({ a: { b: 1 }, c: [1] });
+const { inspect } = require('util');
+F.forEach((f, n) => { let r; for (let i = 0; i < 2; i++) { try { r = f(); G(); r = inspect(r, { depth: 5, breakLength: Infinity }); } catch (e) { r = e.message; } } console.log(n, r); });
