@@ -9,8 +9,8 @@ const { spawnSync } = require('node:child_process');
 
 const jitless = process.execArgv.includes('--jitless') || process.env.NODE_OPTIONS === '--jitless';
 if (process.argv[2] === 'once') {
-  (function once(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) & 0xFFFF; return s; })(3e6);
-  if (isMainThread) new Worker(__filename, { argv: ['once'] });
+  (function loopsOnce(n) { let s = 0; for (let i = 0; i < n; i++) s = (s + i) & 0xFFFF; return s; })(3e6);
+  if (isMainThread) { fs.writeSync(2, '\nworker\n'); new Worker(__filename, { argv: ['once'] }); }
 } else if (process.argv[2] === 'child') {
   const f = (n) => { let s = 0; for (let i = 0; i < n; i++) s += /^a+b$/.test(i % 2 ? 'aab' : 'b') ? i : 1; return s; };
   for (let i = 0; i < 300; i++) f(100);
@@ -45,7 +45,9 @@ if (process.argv[2] === 'once') {
 } else {
   const BODE_JIT = `${process.env.BODE_JIT ?? 'x'},log`;
   const told = spawnSync(process.execPath, [__filename, 'once'], { env: { ...process.env, BODE_JIT }, encoding: 'utf8' }).stderr;
-  assert.strictEqual(told.match(/^jit: once#\d+ at/mg)?.length, 2, told.slice(0, 2000));
+  // (one piece in each thread, the loop itself. With BODE_JIT=always the function has code from its beginning on, and more for its ways)
+  const pieces = told.split('\nworker\n').map((part) => part.match(/^jit: loopsOnce#\d+ at/mg)?.length ?? 0);
+  assert(pieces.length === 2 && pieces.every((n) => /\balways\b/.test(BODE_JIT) ? n >= 1 : n === 1), `${pieces}\n${told.slice(0, 2000)}`);
   for (const [args, options] of [[[], ''], [['--jitless'], ''], [[], '--jitless']]) {
     const r = spawnSync(process.execPath, [...args, __filename, 'child'], { env: { ...process.env, NODE_OPTIONS: options }, encoding: 'utf8' });
     assert.deepStrictEqual([r.stderr, r.stdout, r.status], ['', 'done\n', 0], `${args} ${options}`);
