@@ -124,9 +124,15 @@ class Program {
       `delete handlers[${h}].get`, `handlers[${h}].get = ${this.trap('get', h)}`, `handlers[${h}].set = ${this.trap('set', h)}`, `handlers[${h}].has = ${this.trap('has', h)}`, `Object.setPrototypeOf(handlers[${h}], { get: ${this.trap('get', h)} })`,
       "Object.prototype.get = (t, k) => 'from above'", 'delete Object.prototype.get', "Object.prototype.has = () => true", 'delete Object.prototype.has', "Object.prototype.a = 'far up'", 'delete Object.prototype.a', "Object.prototype.defineProperty = (t, k, d) => (say('up', k), Reflect.defineProperty(t, k, d))", 'delete Object.prototype.defineProperty',
       `Object.freeze(targets[${r.int(T)}])`, `Object.defineProperty(targets[${r.int(T)}], 'a', { value: 'stays', configurable: false, writable: false })`, `targets[${r.int(T)}].a = 'new'`, `delete targets[${r.int(T)}].a`, `Object.setPrototypeOf(targets[${r.int(T)}], new Plain(8))`,
-      `handlers[${h}].get = undefined`, `handlers[${h}].set = null`, `handlers[${h}].${r.of(['get', 'set', 'has'])} = ${r.of(['{}', '[]', '5', 'class K {}', 'Math.max', '((...a) => a.length).bind(null)', 'new Proxy((...a) => a.length, {})', 'new Proxy({}, {})'])}`, 'revokes.forEach((f) => f())', `proxies[${r.int(P)}] = proxies[${r.int(P)}]`, `Object.defineProperty(handlers[${h}], 'get', { get() { return (t, k) => k; }, configurable: true })`,
+      `handlers[${h}].get = undefined`, `handlers[${h}].set = null`, 'revokes.forEach((f) => f())', `proxies[${r.int(P)}] = proxies[${r.int(P)}]`, `Object.defineProperty(handlers[${h}], 'get', { get() { return (t, k) => k; }, configurable: true })`,
     ]);
     const events = Array.from({ length: r.int(5) }, () => `if (turn === ${r.int(turns)}) try { ${odd(r.int(H))}; } catch (e) { wrong(e); }`);
+    if (r.chance(0.6)) {
+      // for a few rounds a trap is something else than a function of the program
+      const from = turns / 3 + r.int(turns / 2), trap = r.of(['get', 'set', 'has']), what = r.of(['{}', '[]', '5', 'class K {}', 'Math.max', '((...a) => a.length).bind(null)', 'new Proxy((...a) => a.length, {})', 'new Proxy({}, {})']);
+      events.push(`if (turn === ${from}) try { globalThis.changed = handlers.find((h) => typeof h.${trap} === 'function') ?? handlers[0]; globalThis.was = changed.${trap}; changed.${trap} = ${what}; } catch (e) { wrong(e); }`,
+        `if (turn === ${from + 3}) try { changed.${trap} = was; } catch (e) { wrong(e); }`);
+    }
     const calls = [];
     for (let i = 0; i < F; i++) {
       const p = r.int(P), other = r.chance(0.4) ? `turn > ${r.int(turns)} ? ${r.int(P)} : ${p}` : r.chance(0.3) ? `turn % ${P}` : `${p}`;
