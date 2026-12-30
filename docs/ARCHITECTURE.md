@@ -1572,10 +1572,14 @@ identity `is` stays known like an integer does, and what is known of that object
 
 **Registers.** r15 the address of `vm.jit.words`, r14 the first local, r13 the data of `vm.objs`, r12 the frame; rax, rcx, rdx, xmm0 and
 xmm1 within an instruction; the others hold values. Numbers are kept as integers as long as they are known to be exact (up to
-2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes to an idle
-floating point register as it is (`AT_ASIDE`). In its home it would have to be a double, and in a loop that sums up each round would wait until that is written, read and turned back.
-Where none of those is free either, it goes to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`, so that values never have to change places
-there. Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
+2^52, checked to 32 bits where paths meet, for locals of a loop that get what `>>>` gives to 32 bits without a sign) and not -0, otherwise as doubles. An integer that has to make room for another value goes
+to memory as it is (`AT_RAW`): each of the first 96 slots has a word of its own for that in `vm.jit.words`. In its home it would have to be a double, and in a loop that sums up each round
+would wait until that is written, read and turned back. Instructions of integers read such a word where it is, without a register for it. A slot that comes back to a register keeps in mind that its
+word is good (`Slot.filed`), so that a value is written once, however often it has to go, and copies of a local use the local's word until that gets another value.
+Where versions begin none of this counts, as other paths may not have written the word.
+Such a word means something only to the piece of code that runs: whatever calls writes all values home first, and exits do so on their way out.
+Slots above the first 96, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes 79 ns a round with
+words in memory and 100 with these registers first, where Node takes 45.
 Where paths meet, a slot that has the same value as a local below it on every path (`this`, which is also the variable that a method was called on) still says so (`Slot.from`, `Expected.k`). So
 the two share a register, and what is known of the one is known of the other.
 
