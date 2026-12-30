@@ -3,7 +3,10 @@
 /// `step_in` puts the frame of a generator that waits at a `yield` in machine code, or before its first instruction, back on the stack, and `step_out` takes it away again.
 /// Both do what `gen_attach` and `gen_suspend` do. `gen_out` is the call of a generator function: it makes the object and takes the frame away for the first time. After
 /// `return` it is `gen_end` that goes back to the loop, and a loop that ends early asks `gen_close`; both let go of the state as `gen_over` does, so that the next generator
-/// finds one. Handlers of exceptions and `yield*` are the interpreter's business.
+/// finds one.
+///
+/// `yield*` steps the other generator in the same way (`step_star`), and so does `next` that is called by hand (`step_call`): there `yield` and `return` make the result object,
+/// before anything else is done.
 namespace bode
 
 /// The next value of the generator in slot `at`, whose `next` is in the slot after it; the loop ends at instruction `to`. NONE with nothing done if it is something else.
@@ -39,8 +42,82 @@ pub fn Vm.jit_gen_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     c.pc + 1
 }
 
+/// Before `yield*` goes through something: it is gone through by position, or `to` is where an iterator is asked.
+pub fn Jc.jit_pairs(mut c: Jc, to: u32) -> u32 {
+    let i = c.top() - 1
+    let t = c.guess(i)
+    if t == TY_UNKNOWN { return c.unknown() }
+    let pair = t == TY_INT || t == TY_NUM
+    if !c.need(i, if pair { TY_NUM } else { t }) { return c.step() }
+    if pair { c.pc + 1 } else { to }
+}
+
+/// `yield*`: the next value of the other iterator, if that is a generator. Whatever it is not, the call can do.
+pub fn Vm.jit_star_step(mut vm: Vm, mut c: Jc, call: u32, done: u32) -> u32 {
+    if c.at.base != 0 || vm.jit.step_star == 0 { return c.step() }
+    let mode = c.top()
+    let at = mode - 3
+    let (g, next) = (c.object(at), c.object(at + 1))
+    if (c.guess(at) == TY_UNKNOWN || (c.guess(at) == TY_OBJ && (g == NONE || next == NONE))) && c.noted(JR_COLD) < 2 { return c.unknown() }
+    if g == NONE || next == NONE || vm.gen_kind(.Obj(g)) != GK_GEN || vm.builtin_id(.Obj(next)) != N_GENERATOR || c.noted(JR_SHAPE) >= 2 || c.noted(JR_TYPE) >= 2 { return call }
+    if !c.need(at, TY_OBJ) || !c.need(at + 1, TY_OBJ) || !c.need(mode, TY_NUM) { return call }
+    vm.jit_need_same(mut c, at + 1, next)
+    c.flush(c.pc)
+    let other = c.a.label()
+    c.way(other, call, 0)
+    c.a.cmp64_mi(c.home(mode).plus(8), 0)
+    c.a.jcc(CC_NE, other)
+    let id = c.new_exit(JX_STEP, 0)
+    let k = c.exits.len() - 1
+    c.a.store32_i(mem(R12, c.l.f_pc.to_i32()), (c.pc + 1).to_i32())
+    c.a.lea(RDX, c.home(at))
+    c.a.imm(RBX, id.to_i64() | (mode.to_i64() << 32))
+    c.a.call_to(vm.jit.step_star)
+    c.pops(2)
+    c.push(Slot { ty: TY_SOME })
+    let end = c.a.label()
+    c.way(end, done, 0)
+    c.exits[k].alt_pc = done
+    c.exits[k].alt_depth = c.top().to_u32()
+    c.resumes[k].1 = end
+    let (on, last, over) = (c.a.label(), c.a.label(), c.a.label())
+    c.a.bind(on)
+    c.resumes[k].0 = on
+    c.a.jmp(over)
+    // AFTER_LAST bytes behind the place to return to: what it returned is still at address rdx
+    c.a.jmp(last)
+    c.a.bind(last)
+    c.a.load128(0, mem(RDX, 0))
+    c.a.store128(c.home(c.top()), 0)
+    c.a.jmp(end)
+    c.a.bind(over)
+    c.exits[k].depth = c.top().to_u32()
+    c.pc + 1
+}
+
+/// `next` of a generator, called by hand. NONE with nothing done if it is something else.
+pub fn Vm.jit_gen_next(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 {
+    let g = c.object(base + 1)
+    if c.at.base != 0 || vm.jit.step_call == 0 || c.guess(base + 1) != TY_OBJ || g == NONE || vm.gen_kind(.Obj(g)) != GK_GEN || !c.need_native(base, id) || !c.need(base + 1, TY_OBJ) { return NONE }
+    c.flush(c.pc)
+    let exit = c.new_exit(JX_STEP, 0)
+    let k = c.exits.len() - 1
+    c.a.store32_i(mem(R12, c.l.f_pc.to_i32()), (c.pc + 1).to_i32())
+    c.a.load128(1, if argc > 0 { c.home(base + 2) } else { mem(R15, WORDS_UNDEF * 8) })
+    c.a.lea(RDX, c.home(base))
+    c.a.imm(RBX, exit.to_i64() | (c.top().to_i64() << 32))
+    c.a.call_to(vm.jit.step_call)
+    let on = c.a.label()
+    c.a.bind(on)
+    c.resumes[k].0 = on
+    c.pops(argc + 2)
+    c.push(Slot { ty: TY_SOME })
+    c.exits[k].depth = c.top().to_u32()
+    c.pc + 1
+}
+
 /// `yield` of a generator that is not async.
-pub fn Vm.jit_yield(vm: Vm, mut c: Jc) -> u32 {
+pub fn Vm.jit_yield(vm: Vm, mut c: Jc, susp: u8) -> u32 {
     if c.at.base != 0 || vm.jit.step_out == 0 || !c.f.is_generator || vm.protos[c.f.proto.to_u64()].is_async { return c.step() }
     c.flush(c.pc)
     let depth = c.slots.len() - 1
@@ -52,7 +129,7 @@ pub fn Vm.jit_yield(vm: Vm, mut c: Jc) -> u32 {
     c.a.lea(RDX, c.home(v))
     c.a.imm(RBX, id.to_i64() | (depth.to_i64() << 32))
     c.a.lea_label(RAX, on)
-    c.a.jmp_to(vm.jit.step_out)
+    c.a.jmp_to(if susp == SUSP_YIELD_STAR { vm.jit.star_out } else { vm.jit.step_out })
     c.a.bind(on)
     c.resumes[k].0 = on
     c.exits[k].depth = (depth + 1).to_u32()
@@ -86,12 +163,13 @@ pub fn Vm.jit_gen_start(vm: Vm, mut c: Jc) -> u32 {
     c.pc + 1
 }
 
-/// `return` in a generator. The loop that steps it does not look at the value.
+/// `return` in a generator.
 pub fn Vm.jit_gen_end(vm: Vm, mut c: Jc) -> u32 {
     if c.at.base != 0 || vm.jit.gen_end == 0 || vm.protos[c.f.proto.to_u64()].is_async { return c.step() }
     c.flush(c.pc)
     let id = c.new_exit(JX_STEP, 0)
-    c.a.imm(RBX, id.to_i64() | ((c.slots.len() - 1).to_i64() << 32))
+    c.a.lea(RDX, c.home(c.top()))
+    c.a.imm(RBX, id.to_i64() | (c.top().to_i64() << 32))
     c.a.jmp_to(vm.jit.gen_end)
     NONE
 }
@@ -426,27 +504,36 @@ pub fn Jc.jit_resolve(mut c: Jc, base: u64, argc: u64) -> u32 {
 
 pub fn Vm.jit_shared_generators(mut vm: Vm, mut a: Asm) {
     vm.jit.step_in = 0
+    vm.jit.step_star = 0
+    vm.jit.step_call = 0
     vm.jit.step_out = 0
+    vm.jit.star_out = 0
     vm.jit.gen_out = 0
     vm.jit.gen_end = 0
     vm.jit.gen_close = 0
-    if vm.jit.layout.packed == 0 { return }
-    vm.jit.step_in = a.here()
+    vm.jit.result = 0
+    if vm.jit.layout.packed == 0 || vm.jit.alloc == 0 { return }
+    vm.jit.result = a.here()
+    vm.jit_shared_result(mut a)
     vm.jit_shared_step_in(mut a)
     vm.jit.step_out = a.here()
-    vm.jit_shared_step_out(mut a)
+    vm.jit_shared_step_out(mut a, SUSP_YIELD)
+    vm.jit.star_out = a.here()
+    vm.jit_shared_step_out(mut a, SUSP_YIELD_STAR)
     vm.jit.gen_end = a.here()
     vm.jit_shared_gen_end(mut a)
     vm.jit.gen_close = a.here()
     vm.jit_shared_gen_close(mut a)
-    if vm.jit.alloc == 0 { return }
     vm.jit.gen_out = a.here()
     vm.jit_shared_gen_out(mut a)
 }
 
 /// How far the jump for the end of a generator is behind the place where a loop goes on with a value: the length of a jump.
 const AFTER_LAST: i32 = 5
-/// In the upper half of `GenState.ended`: the loop went on by `step_in`, so that jump is there.
+/// How things look that `next` gives: the word at `Obj.shape` and those behind it, 0 while that is not known, and the prototype with the number of properties. (Of the present realm.)
+pub const WORDS_RESULT: i32 = 583
+pub const WORDS_RESULT_PROTO: i32 = 584
+/// In the upper half of `GenState.ended`, as AS_RESULT: the loop went on by `step_in`, so that jump is there.
 const BY_MACHINE: u64 = 1 << 32
 
 /// The number of the object in `r` becomes the address of its GenState, at `slow` if it is none. `t` is lost.
@@ -484,11 +571,25 @@ fn copy_values(mut a: Asm, to: u8, from: u8) {
 
 /// Goes on with the generator at address rdx, on top of the stack but for its `next`. The caller goes on where the call instruction left the address on the machine's
 /// stack. rbx has the exit to take if this is not to be done here, as in `jit_shared_call`; after the last value the loop goes on where that exit says.
-priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
+/// `step_star`: what the generator gets comes after its `next`. `step_call`: `next` lies before it, and what it gets is in xmm1.
+priv fn Vm.jit_shared_step_in(mut vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
-    let slow = a.label()
+    let (slow, go) = (a.label(), a.label())
     let frame = mem(R8, l.g_frame.to_i32())
+    vm.jit.step_call = a.here()
+    a.load32(R8, mem(RDX, 24))
+    a.imm(RSI, (BY_MACHINE | AS_RESULT).cast_signed() + 1)
+    a.jmp(go)
+    vm.jit.step_star = a.here()
+    a.load128(1, mem(RDX, 32))
+    let star = a.label()
+    a.jmp(star)
+    vm.jit.step_in = a.here()
+    a.load128(1, mem(R15, WORDS_UNDEF * 8))
+    a.bind(star)
     a.load32(R8, mem(RDX, 8))
+    a.imm(RSI, BY_MACHINE.cast_signed() + 1)
+    a.bind(go)
     vm.jit_gen_at(mut a, R8, RDI, slow)
     // (GS_START is less)
     a.cmp8_mi(mem(R8, l.g_state.to_i32()), GS_YIELD)
@@ -496,6 +597,10 @@ priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
     a.load64(R11, frame.plus(l.f_ret.to_i32()))
     a.test(R11, R11)
     a.jcc(CC_E, slow)
+    // (the interpreter would write another one)
+    a.mov32(RAX, RBX)
+    a.add(RAX, RSI)
+    a.store64(mem(R8, l.g_ended.to_i32()), RAX)
     let count = mem(R8, l.g_handlers.to_i32() + 8)
     a.load64(RAX, count)
     a.add_m(RAX, mem(R15, l.v_handlers + 8))
@@ -518,7 +623,7 @@ priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
     a.load64(R9, mem(R8, l.g_stack.to_i32()))
     copy_values(mut a, R10, R9)
     // what `next` got, and how it goes on
-    a.store64_i(mem(RAX, -32), l.undef.to_i32())
+    a.store128(mem(RAX, -32), 1)
     a.store64_i(mem(RAX, -16), l.num.to_i32())
     a.store64_i(mem(RAX, -8), 0)
     a.add_i(RDI, 1)
@@ -559,17 +664,13 @@ priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
     a.store8_i(mem(R8, l.g_susp.to_i32()), 0)
     a.store64_i(mem(R8, l.g_stack.to_i32() + 8), 0)
     a.store64_i(mem(R8, l.g_sent.to_i32()), l.undef.to_i32())
-    a.mov32(RAX, RBX)
-    a.imm(RCX, BY_MACHINE.cast_signed() + 1)
-    a.add(RAX, RCX)
-    a.store64(mem(R8, l.g_ended.to_i32()), RAX)
     a.jmp_reg(R11)
     a.bind(slow)
     a.jmp_to(vm.jit.missed)
 }
 
 /// The generator of the present frame gives the value at address rdx, the top of the stack, and waits; it will go on at address rax. rbx as above.
-priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
+priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm, susp: u8) {
     let l = vm.jit.layout
     let slow = a.label()
     let frame = mem(R8, l.g_frame.to_i32())
@@ -591,6 +692,17 @@ priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
     a.shr_i(R11, 4)
     a.cmp_m(R11, mem(R8, l.g_stack.to_i32() + 16))
     a.jcc(CC_A, slow)
+    let result = a.label()
+    a.cmp32_mi(mem(R8, l.g_ended.to_i32() + 4), 2)
+    a.jcc(CC_B, result)
+    a.push(RAX)
+    a.imm(RAX, 0)
+    a.call_to(vm.jit.result)
+    a.store64(mem(R15, WORDS_SPARE * 8), RAX)
+    a.cmp32_i(RAX, -1)
+    a.pop(RAX)
+    a.jcc(CC_E, slow)
+    a.bind(result)
     vm.jit_handlers_out(mut a, slow)
     // nothing can fail from here on
     a.mov(RCX, R11)
@@ -606,9 +718,18 @@ priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
     a.sub(RCX, RDI)
     a.store32(frame.plus(l.f_locals.to_i32()), RCX)
     a.store8_i(mem(R8, l.g_state.to_i32()), GS_YIELD)
-    a.store8_i(mem(R8, l.g_susp.to_i32()), SUSP_YIELD)
+    a.store8_i(mem(R8, l.g_susp.to_i32()), susp)
+    let (value, over) = (a.label(), a.label())
+    a.cmp32_mi(mem(R8, l.g_ended.to_i32() + 4), 2)
+    a.jcc(CC_B, value)
+    a.load64(RCX, mem(R15, WORDS_SPARE * 8))
+    a.store64_i(mem(R10, -32), l.obj.to_i32())
+    a.store64(mem(R10, -24), RCX)
+    a.jmp(over)
+    a.bind(value)
     a.load128(0, mem(RDX, 0))
     a.store128(mem(R10, 0), 0)
+    a.bind(over)
     // back to the loop, as at the end of a function
     vm.leave_frame(mut a)
     a.bind(slow)
@@ -708,7 +829,53 @@ fn let_go_of_state(mut a: Asm, l: JitLayout, r: u8, slow: u32) {
     a.store32_i(frame.plus(l.f_env.to_i32()), NONE.cast_signed())
 }
 
-/// The generator of the present frame is done. The loop that steps it goes on where it says for that, if it went on by `step_in` last. rbx as above.
+/// A result object with the value at address rdx, and eax for `done`: its number is in eax, or -1. Changes rax, xmm0 and xmm1.
+priv fn Vm.jit_shared_result(vm: Vm, mut a: Asm) {
+    let l = vm.jit.layout
+    let (no, out) = (a.label(), a.label())
+    let vals = l.o_vals.to_i32()
+    a.cmp64_mi(mem(R15, WORDS_RESULT * 8), 0)
+    a.jcc(CC_E, no)
+    let saved = [RBX, RBP, RSI, RDI, RCX, RDX, RAX]
+    for r in saved { a.push(r) }
+    a.imm(RDX, 0)
+    a.call_to(vm.jit.alloc)
+    a.pop(RDI)
+    a.pop(RDX)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.mov(RSI, RAX)
+    a.store64_i(mem(RBX, l.o_kind.to_i32()), l.k_ordinary.to_i32())
+    a.load64(RCX, mem(R15, WORDS_RESULT_PROTO * 8))
+    a.store64(mem(RBX, l.o_proto.to_i32()), RCX)
+    a.load64(RCX, mem(R15, WORDS_RESULT * 8))
+    a.store64(mem(RBX, l.o_shape.to_i32()), RCX)
+    pack_value(mut a, l, mem(RBX, vals), mem(RDX, 0))
+    a.imm(RAX, Cell.of(.Bool(false)).bits.cast_signed())
+    a.or64(RAX, RDI)
+    a.store64(mem(RBX, vals + 8), RAX)
+    a.imm(RAX, Cell.of(.Undef).bits.cast_signed())
+    a.store64(mem(RBX, vals + 16), RAX)
+    a.mov(RAX, RSI)
+    a.bind(out)
+    for r in [RCX, RDI, RSI, RBP, RBX] { a.pop(r) }
+    a.ret()
+    a.bind(no)
+    a.imm(RAX, -1)
+    a.ret()
+}
+
+/// Tells machine code how the result object looks that was just made.
+pub fn Vm.jit_know_results(mut vm: Vm) {
+    if vm.jit.words[WORDS_RESULT.to_u64()] != 0 || vm.jit.result == 0 { return }
+    let shape = vm.known_shape(KNOWN_RESULT)
+    let .Obj(p) = vm.proto_of(I_OBJECT_PROTO) else { return }
+    if shape <= DICT_SHAPE { return }
+    vm.jit.words[WORDS_RESULT_PROTO.to_u64()] = p.to_u64() | (2u64 << 32)
+    vm.jit.words[WORDS_RESULT.to_u64()] = stamp_word(vm.jit.layout, shape, CLASS_OBJECT).cast_unsigned()
+}
+
+/// The generator of the present frame is done, with the value at address rdx. The loop that steps it goes on where it says for that, if it went on by `step_in` last. rbx as above.
 priv fn Vm.jit_shared_gen_end(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
     let slow = a.label()
@@ -722,14 +889,36 @@ priv fn Vm.jit_shared_gen_end(vm: Vm, mut a: Asm) {
     no_handler_here(mut a, l, slow)
     a.load32(R8, mem(R12, l.f_gen.to_i32() + 8))
     vm.jit_gen_at(mut a, R8, RDI, slow)
-    a.cmp32_mi(mem(R8, l.g_ended.to_i32() + 4), 0)
+    a.load32(R9, mem(R8, l.g_ended.to_i32() + 4))
+    a.cmp32_i(R9, 0)
     a.jcc(CC_E, slow)
+    let (loops, last) = (a.label(), a.label())
+    a.cmp32_i(R9, 2)
+    a.jcc(CC_E, slow)
+    a.jcc(CC_B, loops)
+    a.imm(RAX, 1)
+    a.call_to(vm.jit.result)
+    a.store64(mem(R15, WORDS_SPARE * 8), RAX)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, slow)
+    a.bind(loops)
     let_go_of_state(mut a, l, R8, slow)
+    // where its part of the stack began
+    a.load32(R10, mem(R12, l.f_base.to_i32()))
+    a.shl_i(R10, 4)
+    a.add_m(R10, mem(R15, l.v_stack))
     a.add64_mi(mem(R15, l.v_frames + 8), -1)
     a.sub_i(R12, l.frame_size.to_i32())
     a.load32(R14, mem(R12, l.f_locals.to_i32()))
     a.shl_i(R14, 4)
     a.add_m(R14, mem(R15, l.v_stack))
+    a.cmp32_i(R9, 2)
+    a.jcc(CC_B, last)
+    a.load64(RAX, mem(R15, WORDS_SPARE * 8))
+    a.store64_i(mem(R10, -64), l.obj.to_i32())
+    a.store64(mem(R10, -56), RAX)
+    a.ret()
+    a.bind(last)
     a.add64_mi(mem(RSP, 0), AFTER_LAST)
     a.ret()
     a.bind(slow)
@@ -737,7 +926,7 @@ priv fn Vm.jit_shared_gen_end(vm: Vm, mut a: Asm) {
 }
 
 /// `return()` of the generator with number eax, for whoever does not look at the result. rax is 0, with nothing done, if that is for the interpreter: whatever has to be
-/// done on the way out of a generator (the inner iterator of a loop, `finally`) has a handler of exceptions too. Changes only rax, rcx and rdx.
+/// done on the way out of a generator (the inner iterator of a loop, `finally`) has a handler of exceptions too, and `yield*` waits as SUSP_YIELD_STAR. Changes only rax, rcx and rdx.
 priv fn Vm.jit_shared_gen_close(vm: Vm, mut a: Asm) {
     let l = vm.jit.layout
     let (zero, done, able, out) = (a.label(), a.label(), a.label(), a.label())
