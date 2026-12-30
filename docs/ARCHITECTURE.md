@@ -752,6 +752,9 @@ Workers are threads of the process (`src/thread.blood`). Each has an engine and 
 - **Messages** (`lib/internal/worker/messaging.js`): `pack()` serializes a value and takes over what is
   transferred. A port is an `End`; the two ends of a channel in one process hand messages over directly, and once
   one of them travels they are joined by a `Link`: a queue for each direction in memory of C, with one mutex, and a pair of sockets (`src/node_link.blood`).
+  - Parts of 64 KB and more are lists of bytes of their own in the queue: what was moved, or serialized for this message only, changes hands without a copy, other bytes are copied once, by the sender.
+  - Without memory for a message its sender gets a `DataCloneError`, and nothing of it has been detached or sent. If only the receiver lacks it, `messageerror` comes instead of the message. Sizes
+    are asked for before they are allocated (`can_allocate`, from 16 MB on), as an allocation that fails ends the process; smaller ones still do that.
   - Messages go through the queue. The socket carries single bytes that wake the loop of the other side, and the descriptors of ports, files and shared memory, sent before the message that they belong to.
     As the kernel closes a socket with whatever it was on its way in, its end also tells that the other side is gone.
   - A byte is sent only if the reader has read the last one. So the reader first reads the socket (`linkHear`) and then asks the queue until nothing is there (`linkTake`), never the other way round.
