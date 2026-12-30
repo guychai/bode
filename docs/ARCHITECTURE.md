@@ -182,6 +182,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
+  `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
+  does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
@@ -1718,6 +1720,13 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Variables of loops.** Behind `i < n` with two integers, `i + 1` fits 32 bits without a test (`Slot.room`, set by `Jc.compared`). Where the paths of an `if` in the loop meet, the first one says whether that is still known; others that do not know it make sure. A result that goes to a local
+at once is calculated in the register that this local has (`Jc.takes_over`): the old value is gone from there on, and the local counts as undefined until it is assigned, within one
+instruction. The compiler of bytecode writes `i++` as `++i` where nobody wants the value (`compile_unused`), or a copy would hold on to the register. Where a version begins, numbers in registers that a loop
+around it assigns count as not at home (`Jc.leave_homes`), even if they are: the first round comes with what was read there, and all later ones would write it home only to go on the same way.
+The jump back to a loop that begins with a test does the test itself (`Jc.turned`): its code is written again if nothing in it depends on where it lies, and then a round has one jump less. Only short rounds are ended like that.
+Processors take one or two jumps in a cycle, so that decides about loops of a few instructions.
+
 **Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
 of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
 nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
@@ -1834,7 +1843,7 @@ that gets one of these ends the path with a way of its own kind (`WAY_LOOK`): wh
 known. What was seen is kept for each instruction (`JitState.looks`), so that pieces made later need not stop there (`jit_recall`); the collector takes dead examples out. The versions of a loop
 that led to such a place only know the loop up to there and are *partial*: later pieces do not go on in them, but make a version that has all of it. So `const a = f(); for (…) a[i]` has the whole
 loop in registers from the second round on. A piece makes three versions of a loop at most, each knowing a bit more, and goes on in the best of them (`ROUNDS`); the version that keeps everything in memory is
-the last that a loop gets, or made when an unusual way needs it, as whoever gets into that one stays there.
+only made once a loop has no room for more and for a path that fits none of its versions, as whoever gets into that one stays there.
 
 This is what keeps the stops short: machine code takes some 40 ns a byte to make, in small pieces as in large ones, and a server's functions grew into pieces of 60 to 190 KB of which a twentieth ran.
 

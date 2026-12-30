@@ -125,6 +125,8 @@ pub struct FnState {
 
 pub struct Compiler {
     ast: Ast
+    /// Nobody wants the value of the expression that comes next.
+    drops: bool = false
     /// Pool id -> VM atom.
     atoms: Vec<u32>
     protos: Vec<FuncProto>
@@ -386,6 +388,7 @@ pub fn Compiler.patch(mut c: Compiler, at: u32, target: u32) {
         .StarOwn(_) => Op.StarOwn(target),
         .SpreadSteps { own, .. } => Op.SpreadSteps { plain: target, own },
         .Pairs(_) => Op.Pairs(target),
+        .TakeApart(_) => Op.TakeApart(target),
         .TextOf(_) => Op.TextOf(target),
         .RunFields(_) => Op.RunFields(target),
         .DynGet { name, .. } => Op.DynGet { name, target },
@@ -1180,7 +1183,7 @@ pub fn Compiler.compile_stmt(mut c: Compiler, s: u32) needs { Stack } fails { Sy
     if c.debug { c.stop_at_stmt(s) }
     if c.node(s) is .ExprStmt(_) | .Return(_) | .If { .. } | .Switch { .. } | .Throw(_) | .With { .. } { c.begins_statement(c.fns[fi].cur_pos) }
     match c.node(s) {
-        .ExprStmt(e) => { c.compile_expr(e)?; c.cv_store() },
+        .ExprStmt(e) => { if c.fns[c.f()].cv == NONE { c.compile_unused(e)? } else { c.compile_expr(e)?; c.cv_store() } },
         .Directive(e) => { if c.fns[c.f()].cv != NONE { c.compile_expr(e)?; c.cv_store() } },
         .Empty => {},
         .Debugger => { let _ = c.emit(Op.Debugger) },
@@ -1326,6 +1329,7 @@ pub fn Compiler.compile_var_decl(mut c: Compiler, kind: u8, decls: List) needs {
             let _ = c.emit(Op.Pop)
             continue
         }
+        if (kind == DECL_VAR || kind == DECL_LET || kind == DECL_CONST) && c.compile_taken_apart(target, init, kind != DECL_VAR)? { continue }
         c.compile_expr(init)?
         if kind == DECL_USING || kind == DECL_AWAIT_USING { c.emit_dispose_add(kind) }
         if c.node(target) is .Array(_) { c.set_pos(init) }
@@ -1542,7 +1546,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
         c.compile_var_decl(kind, decls)?
     } else if init != NONE {
         if c.node(init) is .VarDecl { kind, decls } { c.compile_var_decl(kind, decls)? }
-        else { c.stop_at_expr(init); c.compile_expr(init)?; let _ = c.emit(Op.Pop) }
+        else { c.stop_at_expr(init); c.compile_unused(init)? }
     }
     let per_iter = lexical && c.scopes[c.scopes.len() - 1].has_env
     if per_iter { let _ = c.emit(Op.CopyEnv) }
@@ -1561,8 +1565,7 @@ priv fn Compiler.compile_for(mut c: Compiler, move labels: Vec<u32>, init: u32, 
     if per_iter { let _ = c.emit(Op.CopyEnv) }
     if update != NONE {
         c.stop_at_expr(update)
-        c.compile_expr(update)?
-        let _ = c.emit(Op.Pop)
+        c.compile_unused(update)?
     }
     let _ = c.emit(Op.Jmp(top))
     c.patch_all(no)
@@ -1975,7 +1978,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .Class(ci) => c.compile_class(ci)?,
         .Unary { op, arg } => c.compile_unary(op, if op == OP_DELETE { c.unparen(arg) } else { arg })?,
-        .Update { op, prefix, arg } => c.compile_update(op, prefix, c.unparen(arg))?,
+        .Update { op, prefix, arg } => { let drops = c.drops; c.drops = false; c.compile_update(op, prefix || drops, c.unparen(arg))? },
         .Binary { .. } | .Logical { .. } => c.compile_operators(e)?,
         .Cond { .. } => {
             // the end of `a ? b : c ? d : ...` can be far away
@@ -1997,10 +2000,7 @@ priv fn Compiler.compile_expr_at(mut c: Compiler, e: u32) needs { Stack } fails 
         },
         .Assign { op, target, value } => c.compile_assign(op, target, value)?,
         .Seq(l) => {
-            for i in 0..l.len {
-                c.compile_expr(c.item(l, i))?
-                if i + 1 < l.len { let _ = c.emit(Op.Pop) }
-            }
+            for i in 0..l.len { if i + 1 < l.len { c.compile_unused(c.item(l, i))? } else { c.compile_expr(c.item(l, i))? } }
         },
         .Member { obj, name, .. } => {
             if c.fns[c.fns.len() - 1].args_direct && c.is_args_read(e) { let _ = c.emit(Op.ArgCount); return }
@@ -2239,6 +2239,17 @@ priv fn Compiler.at_member(mut c: Compiler, obj: u32) {
         .Member { .. } | .Index { .. } => c.set_pos(obj),
         _ => {},
     }
+}
+
+/// An expression whose value nobody wants. `i++` is `++i` there: no copy of the old value is kept for it.
+priv fn Compiler.compile_unused(mut c: Compiler, e: u32) needs { Stack } fails { SyntaxError } {
+    if c.node(c.unparen(e)) is .Assign { op: P_ASSIGN, target, value } {
+        c.set_pos(e)
+        if c.compile_taken_apart(target, value, false)? { return }
+    }
+    c.drops = c.node(c.unparen(e)) is .Update { .. }
+    c.compile_expr(e)?
+    let _ = c.emit(Op.Pop)
 }
 
 priv fn Compiler.compile_update(mut c: Compiler, op: u8, prefix: bool, arg: u32) needs { Stack } fails { SyntaxError } {
