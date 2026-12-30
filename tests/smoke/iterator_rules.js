@@ -75,7 +75,7 @@ for (const r of [1, undefined, null, 'a']) {
     [() => Array.from(four), 'TypeError: %Array%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function'],
     [() => new Uint8Array(four), "TypeError: TypedArray's constructor requires that the property of the first argument, items[Symbol.iterator], when exists, be a function"],
     [() => Uint8Array.from(four), 'TypeError: %TypedArray%.from requires that the property of the first argument, items[Symbol.iterator], when exists, be a function'],
-    [() => Object.fromEntries(undefined), 'TypeError: undefined is not iterable'],
+    [() => Object.fromEntries(undefined), 'TypeError: undefined is not iterable'], [() => Object.fromEntries(null), 'TypeError: undefined is not iterable'],
     [() => Object.fromEntries([0]), 'TypeError: Iterator value 0 is not an entry object'], [() => Object.fromEntries('é'), 'TypeError: Iterator value é is not an entry object'],
     [() => Object.fromEntries([Symbol('a')]), 'TypeError: Iterator value Symbol(a) is not an entry object'],
   ]) assert.strictEqual(text(f), t);
