@@ -1928,7 +1928,12 @@ machine code knows stay in use while there is such code (`vm.jit.brands`), or a 
 are properties of the class itself, as it has them only once. Debuggers and heap snapshots are told of the methods as if each object had them (`private_props`, `heap_prop`).
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
-turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** with fixed names (`CopyRestBut`) and spread copy by shape.
+turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
+symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there. For
+another shape or key the code goes on in a piece that knows all that was known before (`jit_look_again`), a few times: after an ordinary exit nobody would know any more that the object to be filled is new.
+
+**Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
+the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
 
 **What is known of new objects.** An object made in this piece of code has a name of its own in the facts (`UNNAMED`, `MADE`): a store to one cannot change what is known of
 another. Arrays made here have their elements followed (`CA_LIST`), so a literal that is spread or taken apart at once costs little more than its values.
@@ -2000,7 +2005,7 @@ Iterators that a program writes itself are not stepped, but their methods are ca
 that walk through something (`GetIter`, `IterStep`, `IterClose`, `IterRegsNext`, `IterRegsClose`, `SpreadSteps`, `StarOwn`) name a place `own`. When the method they need is a closure they put it and
 its receiver on the stack and go there, where an ordinary `Call` follows, then `IterResult` (throws unless that is an object) and the reads of `done` and, if there is more, `value`. So
 machine code can make `next` a part of the loop, and the result object needs no memory then. `next` is read once, at the start; `return` when the loop is left, and not after an error in `next`,
-`done` or `value`. When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
+`done` or `value`. An element that a pattern leaves out (`[a, , b]`) is stepped over without a read of `value` (`skips_element`). When a loop is left by a throw, `IterCloseQuiet` still calls from within. Machine code leaves the code at `own` out until the function has met such an object (`jit_met_spread`, as with
 generators), so that loops over arrays do not get larger. In Node's library there is no such code at all, and `own` is the next instruction: it would make the binary 180 KB larger for
 objects that the library hardly ever walks through. Still called from within are what natives walk through (`Array.from`, `new Set`), the rest of a pattern, and spreads in calls.
 
@@ -2082,6 +2087,8 @@ Rules for changes elsewhere:
 - Whoever changes what machine code relies on advances `vm.epoch` (prototypes: see shape.blood) or calls `vm.jit_outdate`. Values of properties may change freely, so
   code checks those it was compiled for.
 - `Obj.elems` of an array has no meaning beyond its length; `Empty` is a hole. Vectors take their memory from `malloc`.
+- Array methods in `b_array.blood` go by indexes, as the standard says, and at a hole ask `Vm.holes` how far they may go on at once. That looks at all
+  properties the array has, so it does so only after as many holes as there are properties; nothing is kept that a callback could make wrong.
 - A translation first makes all checks that can leave (`side`), while the operands are on the stack, then does the work, then pops and pushes. It asks for registers
   before it uses rax, rcx, rdx or the flags.
 
