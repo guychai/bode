@@ -8,21 +8,29 @@ if (process.argv[2] === undefined) {
   assert.strictEqual(r.stdout, 'pbkdf2 32\nreadFile EMFILE\nstat true\nstream EMFILE\nwriteFile EMFILE\nspawn EMFILE\nlisten EMFILE\nafter true\ninput text\n');
   assert.strictEqual(r.status, 0);
   // a server closes the connections that it cannot take, hears of no error, and goes on when it can
-  const { stdout, stderr } = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" "$1" server', process.execPath, __filename], { encoding: 'utf8', timeout: 60000 });
-  assert.deepStrictEqual([stdout, stderr], ['turned away 3\nserved\n', '']);
+  for (const [role, answer] of [['server', 'served'], ['inspector', 'HTTP/1.0 200 OK']]) {
+    const { stdout } = spawnSync('/bin/sh', ['-c', 'ulimit -n 60; exec "$0" "$1" "$2"', process.execPath, __filename, role], { encoding: 'utf8', timeout: 20000 });
+    assert.strictEqual(stdout, `turned away 3\n${answer}\n`);
+  }
   console.log('ok');
-} else if (process.argv[2] === 'server') {
+} else if (process.argv[2] !== 'child') {
   const net = require('node:net'), held = [], open = () => { try { for (;;) held.push(fs.openSync('/dev/null')); } catch { /* now there are none */ } };
-  const code = `const ask = (port, then) => { let s = ''; require('net').connect(port, '127.0.0.1', function() { this.write('x'); })
+  const code = `const ask = (port, then) => { let s = ''; require('net').connect(port, '127.0.0.1', function() { this.write('GET /json/version HTTP/1.1\\r\\n\\r\\n'); })
     .on('data', function(d) { s += d; this.end(); }).on('error', () => {}).on('close', () => then(s)); };
     process.on('message', ([port, n]) => { const all = []; for (let i = 0; i < n; i++) ask(port, (s) => { if (all.push(s) === n) process.send(all); }); });`;
   const client = require('node:child_process').spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
-  const server = net.createServer((c) => { c.on('error', () => {}).on('data', () => c.end('served')); }).listen(0, '127.0.0.1', () => { open(); client.send([server.address().port, 3]); });
+  const inspector = process.argv[2] === 'inspector' ? require('node:inspector') : undefined;
+  const server = net.createServer((c) => { c.on('error', () => {}).on('data', () => c.end('served')); }).listen(0, '127.0.0.1', () => {
+    if (inspector !== undefined) { inspector.open(0); port = Number(new URL(inspector.url()).port); server.close(); } else ({ port } = server.address());
+    open();
+    client.send([port, 3]);
+  });
+  let port;
   client.on('message', (all) => {
-    if (all.length === 1) { console.log(all[0]); server.close(); client.disconnect(); return; }
+    if (all.length === 1) { console.log(all[0].split('\r\n', 1)[0]); server.close(); inspector?.close(); client.disconnect(); return; }
     console.log('turned away', all.filter((s) => s === '').length);
     for (const fd of held) fs.closeSync(fd);
-    client.send([server.address().port, 1]);
+    client.send([port, 1]);
   });
 } else {
   const held = [];
