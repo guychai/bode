@@ -37,6 +37,8 @@ const PL_LENGTH: u32 = 4
 const PL_GETTER: u32 = 5
 /// It is the length of a typed array, as the engine's own getter tells it.
 const PL_TYPED: u32 = 6
+/// Assigning calls a setter of `holder`, or of the object itself for NONE: what holds it is where the value would be.
+const PL_SETTER: u32 = 8
 /// More than any distance within an object.
 const BESIDE: u64 = 0x1000
 /// Added for a value in the list that an object with something else in its `elems` has (`Vm.value_home`): the distance is that from the start of the list.
@@ -58,7 +60,8 @@ const WORDS_PLAIN: i32 = 80
 const WORDS_ARRAY: i32 = 81
 /// In its place: no such prototype is known. It is no number of an object (0 is one), nor what `Obj.proto` has for null or a raw list.
 const NO_ARRAY: u64 = 0xFFFFFFF0
-/// The address of the getter that the last look for a name found, 0 if it was none: every path of the shared code that answers 0 sets it.
+/// The address of the getter, or for an assignment the setter, that the last look for a name found, 0 if it was none: every path of the shared code that answers 0
+/// sets it.
 pub const WORDS_GETTER: i32 = 86
 
 /// Reading and assigning the same property have different places.
@@ -72,6 +75,8 @@ priv fn place_key(name: u32) -> PropKey {
 
 /// Whether the place entered last is that of a getter.
 pub fn Vm.jit_placed_getter(vm: Vm) -> bool { vm.jit.last_place.kind == PL_GETTER }
+/// The same for a setter.
+pub fn Vm.jit_placed_setter(vm: Vm) -> bool { vm.jit.last_place.kind == PL_SETTER }
 
 /// How a multiple of `n` is divided by it: shifted to the right by the first, and then multiplied by the second.
 priv fn divides_by(n: u64) -> (u8, u64) {
@@ -153,7 +158,8 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     if vm.objs[oi].kind is .Proxy { .. } {
         // machine code asks for the target when there is no trap (jit_proxy.blood); what was found out is not about the proxy
         let t = vm.behind_proxies(o, if sets { A_SET } else { A_GET })
-        let entered = t != NONE && vm.jit_enter_place(.Obj(t), a, sets)
+        // (its setters get the proxy as `this`, which is for the interpreter)
+        let entered = t != NONE && vm.jit_enter_place(.Obj(t), a, sets) && !vm.jit_placed_setter()
         vm.jit.last_place = LastPlace {}
         return entered
     }
@@ -176,11 +182,15 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
         let .Some((h, idx)) = (if a == NAME_TEXT { vm.text_place(o) } else if a & NAME_INDEX != 0 { vm.locate_index(o, place_key(a)) } else if sets { vm.locate_to_add(o, place_key(a)) } else { vm.locate_key(o, place_key(a)) }) else { return false }
         if sets {
             let own = h == NONE && idx != IC_ABSENT
-            if own {
-                if idx & IC_ACCESSOR != 0 || vm.prop_flags(oi, idx.to_u64()) & F_STORE != F_WRITABLE { return false }
+            if idx != IC_ABSENT && idx & IC_ACCESSOR != 0 {
+                let (g, at) = (if own { oi } else { h.to_u64() }, idx & ~IC_ACCESSOR)
+                if vm.prop_setter(g, at.to_u64()) == NONE || (own && vm.value_home(oi, at.to_u64()).0 != oi) { return false }
+                (PL_SETTER, h, at, 0)
+            } else if own {
+                if vm.prop_flags(oi, idx.to_u64()) & F_STORE != F_WRITABLE { return false }
                 (PL_OWN, 0, idx, 0)
             } else {
-                if idx != IC_ABSENT && (idx & IC_ACCESSOR != 0 || vm.prop_flags(h.to_u64(), idx.to_u64()) & F_WRITABLE == 0) { return false }
+                if idx != IC_ABSENT && vm.prop_flags(h.to_u64(), idx.to_u64()) & F_WRITABLE == 0 { return false }
                 let n = vm.prop_count(oi)
                 let next = vm.next_shape(shape, place_key(a), F_DEFAULT)
                 // numbers and symbols are added by the interpreter: the shared code writes names only
@@ -202,8 +212,8 @@ pub fn Vm.jit_enter_place(mut vm: Vm, v: Value, a: u32, sets: bool) -> bool need
     }
     vm.jit.last_place = LastPlace { kind, holder, at, after }
     // where the value is: from the object on, or as BESIDE from its `elems` on
-    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if kind == PL_OWN && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
-    if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER) { holder = home.to_u32() }
+    let (home, own_at) = if kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER { vm.value_home((if holder == NONE { o } else { holder }).to_u64(), at.to_u64()) } else if kind == PL_OWN && at.to_u64() + 1 >= NEAR { let (h, k) = vm.value_home(oi, at.to_u64()); (if h == oi { 0u64 } else { LISTED }, k) } else if kind == PL_LIST { (LISTED, at.to_u64()) } else { (0u64, at.to_u64()) }
+    if holder != NONE && (kind == PL_HOLDER || kind == PL_GETTER || kind == PL_SETTER) { holder = home.to_u32() }
     let place = (if own_at < NEAR { l.o_vals.to_u64() + own_at * 8 } else { BESIDE + (own_at - NEAR) * 8 }) + (if kind == PL_OWN || kind == PL_LIST { home } else { 0 })
     let i = place_of(shape, name)
     vm.jit.places[i] = shape.to_u64() | (name.to_u64() << 32)
@@ -673,6 +683,9 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
         a.load32(RCX, mem(RDX, 20))
         a.cmp32_m(RCX, mem(R15, l.v_epoch))
         a.jcc(CC_NE, miss)
+        let setter = a.label()
+        a.cmp32_mi(mem(RDX, 12), PL_SETTER.to_i32())
+        a.jcc(CC_E, setter)
         a.cmp8_mi(mem(RAX, l.o_extensible.to_i32()), 1)
         a.jcc(CC_NE, miss)
         a.cmp8_mi(mem(RAX, l.o_watched.to_i32()), 0)
@@ -764,6 +777,17 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
         a.lea(RAX, mem_x(RAX, RDX, 0, -(LISTED.to_i32())))
         a.pop(RSI)
         a.ret()
+        a.bind(setter)
+        accessor_at(mut a, l, miss)
+        a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_accessor.to_u8())
+        a.jcc(CC_NE, miss)
+        a.lea(RAX, mem(RDX, l.o_vals.to_i32() + 8))
+        is_cell(mut a, mem(RAX, 0), l.obj)
+        a.jcc(CC_NE, miss)
+        a.store64(mem(R15, WORDS_GETTER * 8), RAX)
+        a.imm(RAX, 0)
+        a.pop(RSI)
+        a.ret()
     } else {
         let absent = a.label()
         let length = a.label()
@@ -821,22 +845,9 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
         a.ret()
         a.bind(getter)
         // there is no value yet, but who asks may call it
-        let own = a.label()
-        a.load32(RCX, mem(RDX, 8))
-        a.cmp32_i(RCX, -1)
-        a.jcc(CC_E, own)
-        a.times(RAX, RCX, l.obj_size.to_i32())
-        a.add(RAX, R13)
-        a.bind(own)
-        a.load32(RDX, mem(RDX, 16))
-        to_value(mut a, l)
-        is_cell(mut a, mem(RAX, 0), l.obj)
-        a.jcc(CC_NE, miss)
+        accessor_at(mut a, l, miss)
         // with a setter, it is in an object of its own
         let alone = a.label()
-        a.load32(RDX, mem(RAX, 0))
-        a.times(RDX, RDX, l.obj_size.to_i32())
-        a.add(RDX, R13)
         a.cmp8_mi(mem(RDX, l.o_kind.to_i32()), l.k_accessor.to_u8())
         a.jcc(CC_NE, alone)
         a.lea(RAX, mem(RDX, l.o_vals.to_i32()))
@@ -906,10 +917,29 @@ priv fn Vm.jit_shared_place(vm: Vm, mut a: Asm, table: u64, sets: bool, keys: Op
         a.jmp(array)
     }
     a.bind(miss)
-    if !sets { a.store64_i(mem(R15, WORDS_GETTER * 8), 0) }
+    a.store64_i(mem(R15, WORDS_GETTER * 8), 0)
     a.imm(RAX, 0)
     a.pop(RSI)
     a.ret()
+}
+
+/// rax is the address of an object, and rdx that of an entry in the table for an accessor: rax becomes the address of what holds it, and rdx that of the object there; to
+/// `miss` if there is none.
+priv fn accessor_at(mut a: Asm, l: JitLayout, miss: u32) {
+    let own = a.label()
+    a.load32(RCX, mem(RDX, 8))
+    a.cmp32_i(RCX, -1)
+    a.jcc(CC_E, own)
+    a.times(RAX, RCX, l.obj_size.to_i32())
+    a.add(RAX, R13)
+    a.bind(own)
+    a.load32(RDX, mem(RDX, 16))
+    to_value(mut a, l)
+    is_cell(mut a, mem(RAX, 0), l.obj)
+    a.jcc(CC_NE, miss)
+    a.load32(RDX, mem(RAX, 0))
+    a.times(RDX, RDX, l.obj_size.to_i32())
+    a.add(RDX, R13)
 }
 
 /// `new` for classes that nobody knows when the code is made, as they are made anew again and again.
@@ -928,25 +958,7 @@ pub fn Vm.jit_shared_new(mut vm: Vm, mut a: Asm) {
     let none = a.label()
     a.push(RSI)
     a.push(RDX)
-    a.imm(RCX, A_PROTOTYPE.to_i64())
-    a.call_to(vm.jit.get_any)
-    a.test(RAX, RAX)
-    a.jcc(CC_E, none)
-    is_cell(mut a, mem(RAX, 0), l.obj)
-    a.jcc(CC_NE, none)
-    a.load32(RDI, mem(RAX, 0))
-    // `Shapes.recent`, by the prototype and the class 0
-    a.mov(RCX, RDI)
-    a.and32_i(RCX, (RECENT_ROOTS - 1).to_i32())
-    a.shl_i(RCX, 4)
-    a.add_m(RCX, mem(R15, l.v_roots))
-    a.cmp_m(RDI, mem(RCX, 0))
-    a.jcc(CC_NE, none)
-    a.load64(RAX, mem(RCX, 8))
-    a.cmp32_i(RAX, DICT_SHAPE.to_i32())
-    a.jcc(CC_BE, none)
-    a.shl_i(RAX, 32)
-    a.or64(RDI, RAX)
+    vm.root_for_new(mut a, none)
     a.pop(RDX)
     a.pop(RSI)
     a.push(RDI)
@@ -1005,6 +1017,31 @@ pub fn Vm.jit_shared_new(mut vm: Vm, mut a: Asm) {
     a.bind(zero)
     a.imm(RAX, 0)
     a.ret()
+}
+
+/// What the function with number eax makes begins with the prototype whose number is in the lower half of rdi then, and the shape in the upper one. To `none` if that is not
+/// known. Changes rax, rcx and rdx.
+fn Vm.root_for_new(vm: Vm, mut a: Asm, none: u32) {
+    let l = vm.jit.layout
+    a.imm(RCX, A_PROTOTYPE.to_i64())
+    a.call_to(vm.jit.get_any)
+    a.test(RAX, RAX)
+    a.jcc(CC_E, none)
+    is_cell(mut a, mem(RAX, 0), l.obj)
+    a.jcc(CC_NE, none)
+    a.load32(RDI, mem(RAX, 0))
+    // `Shapes.recent`, by the prototype and the class 0
+    a.mov(RCX, RDI)
+    a.and32_i(RCX, (RECENT_ROOTS - 1).to_i32())
+    a.shl_i(RCX, 4)
+    a.add_m(RCX, mem(R15, l.v_roots))
+    a.cmp_m(RDI, mem(RCX, 0))
+    a.jcc(CC_NE, none)
+    a.load64(RAX, mem(RCX, 8))
+    a.cmp32_i(RAX, DICT_SHAPE.to_i32())
+    a.jcc(CC_BE, none)
+    a.shl_i(RAX, 32)
+    a.or64(RDI, RAX)
 }
 
 /// Compares the tag of the cell at `at`, which is none of a number: equal, or not.
@@ -1225,8 +1262,8 @@ priv fn Vm.jit_shared_search(vm: Vm, mut a: Asm, how: u8) {
     }
     a.bind(out)
     if how != LOOK_OWN { a.pop(RDX) }
-    if how == LOOK_GET {
-        // whoever gets 0 calls the getter that is noted: that of an earlier look must not stay
+    if how != LOOK_OWN {
+        // whoever gets 0 calls the getter or setter that is noted: that of an earlier look must not stay
         let told = a.label()
         a.test(RAX, RAX)
         a.jcc(CC_NE, told)
@@ -1430,7 +1467,6 @@ pub fn Vm.jit_sample(vm: Vm, o: u32, key: PropKey) -> Value needs { Units } {
 
 /// Assigns the top value to property `a` of the object under it, whatever its shape.
 pub fn Vm.jit_set_any(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
-    let _ = vm
     let v = c.top()
     let i = v - 1
     if c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ { return c.step() }
@@ -1441,9 +1477,12 @@ pub fn Vm.jit_set_any(mut vm: Vm, mut c: Jc, a: u32) -> u32 {
     c.fills()
     c.any_object(i, slow)
     c.a.imm(RCX, (a | NAME_SET).to_i64())
+    // (as for getters. The result of the setter takes the place of the value, so the next instruction has to drop it)
+    let none = if vm.jit_drops(c) && c.at.base == 0 { c.other_way() } else { slow }
+    if none != slow { c.way_does(WAY_GETTER) }
     c.a.call_to(c.set_any)
     c.a.test(RAX, RAX)
-    c.a.jcc(CC_E, slow)
+    c.a.jcc(CC_E, none)
     c.a.mov(p, RAX)
     // storing may use rax
     c.store_heap(mem(p, 0), v)
