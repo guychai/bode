@@ -1,0 +1,57 @@
+'use strict';
+// Texts and stacks of errors as programs print them: where a text went wrong, which errors name their code in the stack, what goes with them.
+const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const v8 = require('node:v8');
+const vm = require('node:vm');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bode-errors-'));
+process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
+const run = (...args) => spawnSync(process.execPath, args, { cwd: dir, encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' } });
+const file = (name, text) => { fs.writeFileSync(path.join(dir, name), text); return name; };
+const head = (f) => { try { f(); } catch (e) { return e.stack.split('\n    at ')[0].split('\n').at(-1); } return undefined; };
+
+// a file that ends too soon says so at its own end, and names no line of the wrapper around it
+for (const [i, [text, line]] of [['function f() {\n  return 1;\n', 3], ['foo(1,\n2', 2], ['const a = {', 1], ['if (1) {\n}\nx = [1,', 3]].entries()) {
+  const r = run(file(`short${i}.cjs`, text));
+  assert.strictEqual(r.status, 1);
+  assert.match(r.stderr, new RegExp(`short${i}\\.cjs:${line}\n`), r.stderr);
+  assert.ok(/SyntaxError: (Unexpected end of input|missing \) after argument list)/.test(r.stderr), r.stderr);
+}
+assert.strictEqual(head(() => vm.compileFunction('if (1) {')), 'SyntaxError: Unexpected end of input');
+
+// code of `eval` and JSON that is wrong is shown, as nothing else would tell where to look
+assert.match(run('-e', 'JSON.parse(\'{"a":1,}\')').stderr, /^<anonymous_script>:1\n\{"a":1,\}\n +\^\n/);
+assert.match(run(file('ev.cjs', 'eval("let a = ;")')).stderr, /^<anonymous_script>:1\nlet a = ;\n {8}\^\n/);
+
+// errors that Node throws natively do not name their code in the stack, though they have it
+assert.strictEqual(head(() => new vm.Script('for (;;);').runInThisContext({ timeout: 5 })), 'Error: Script execution timed out after 5ms');
+assert.strictEqual(head(() => process.dlopen({})), 'TypeError: process.dlopen needs at least 2 arguments');
+assert.strictEqual(head(() => new TextDecoder('utf-8', { fatal: true }).decode(Buffer.from([255]))), 'TypeError: The encoded data was not valid for encoding utf-8');
+for (const bytes of [[], [1, 2], [255], [255, 16, 48], [255, 143]]) {
+  assert.strictEqual(head(() => v8.deserialize(Buffer.from(bytes))), 'Error: Unable to deserialize cloned data due to invalid or unsupported version.');
+}
+assert.throws(() => process.on('SIGKILL', () => {}), { code: 'EINVAL', syscall: 'uv_signal_start', message: 'uv_signal_start EINVAL' });
+
+// an error of bytes that are no zstd comes with the first ones
+assert.throws(() => require('node:zlib').zstdDecompressSync(Buffer.from('ab')), { code: 'ZSTD_error_prefix_unknown', message: 'Unknown frame descriptor' });
+
+// several addresses that all refuse: the stack names the code
+const { stderr } = run('-e', `
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => {
+    net.connect({ port, host: 'x', autoSelectFamily: true, lookup: (h, o, done) => done(null, [{ address: '127.0.0.1', family: 4 }, { address: '127.0.0.2', family: 4 }]) })
+      .on('error', (e) => console.error(e.stack.split('\\n')[0]));
+  }); });`);
+assert.strictEqual(stderr, 'AggregateError [ECONNREFUSED]: \n');
+
+// a worker's error keeps what it was
+const { Worker } = require('node:worker_threads');
+new Worker(path.join(dir, file('w.cjs', 'throw new RangeError("q")'))).on('error', (e) => {
+  assert.ok(e instanceof RangeError);
+  assert.strictEqual(e.message, 'q');
+  assert.match(require('node:util').inspect(e), /^(.*\n.*\n.*\n\n)?RangeError \[Error\]: q\n/);
+  console.log('ok');
+});

@@ -1,0 +1,29 @@
+'use strict';
+// The REPL in a terminal: how what is typed is coloured, and that code of several lines is not tried out while it is written.
+const assert = require('node:assert');
+const repl = require('node:repl');
+const { PassThrough } = require('node:stream');
+const { setTimeout: wait } = require('node:timers/promises');
+
+(async () => {
+  const input = new PassThrough(), output = new PassThrough();
+  Object.assign(output, { isTTY: true, columns: 80, rows: 24, getColorDepth: () => 8, hasColors: () => true });
+  let shown = '';
+  output.on('data', (d) => { shown += d; });
+  const r = repl.start({ prompt: '> ', input, output, terminal: true, useColors: true, preview: true });
+  await wait(50);
+  const typed = async (text) => { shown = ''; for (const c of text) { input.write(c); await wait(5); } await wait(50); return shown; };
+  const has = (text, part) => assert.ok(text.includes(part), `${JSON.stringify(text)} lacks ${JSON.stringify(part)}`);
+  const number = (n) => `\x1b[33m${n}\x1b[39m`, green = (t) => `\x1b[32m${t}\x1b[39m`;
+  has(await typed('1 + 1'), `${number(1)} + ${number(1)}\x1b[8G\n\x1b[90m2\x1b[39m`); // with the result ahead of time
+  has(await typed('\r'), `\r\n${number(2)}\n`);
+  has(await typed('let s = `a${1}b`'), `${green('`')}${green('a')}\${${number(1)}}${green('b')}${green('`')}`);
+  await typed('\r');
+  await typed('[1,\r');
+  const last = await typed('2].length');
+  has(last, `> [${number(1)},\n| ${number(2)}].length`);
+  assert.ok(!last.includes('\x1b[90m'), JSON.stringify(last));
+  has(await typed('\r'), number(2));
+  r.close();
+  console.log('ok');
+})();
