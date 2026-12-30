@@ -1649,6 +1649,10 @@ to be made with a word that does not exist, as it would write over something els
 Those slots, and values that change their slot, use an idle floating point register (`AT_ASIDE`). For the first ones that is no better: a kernel like that of Keccak takes a quarter
 longer with these registers first than with words in memory.
 
+**Which register is given up** when all are in use: the one whose value costs least to have again (`Jc.take`), and among equals the one that is read last (`last_wanted`). `JitFun.reads` says
+of each instruction which local it reads and where the path goes on; the next 100 are looked at, on into the caller where the function is a part of one. After three conditions
+nobody knows what comes, and then it is the register that was used longest ago. SHA-1 takes about a tenth less this way.
+
 **Upper halves.** The upper half of a register with an integer means nothing unless its slot says that the register counts as a whole: `AT_REG` says so, `AT_HALF` says that the value is the lower
 half with its sign. Results of 32 bits are left as halves, since most of them only go into the next instruction of 32 bits, and to extend each took a sixth of all instructions of a hash
 function. An address made of a half would be one outside of the array, so there is one way only from half to whole: `Jc.load`, through which every `Jc.reg` goes, extends the register in place, for all slots that
