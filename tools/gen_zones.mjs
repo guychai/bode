@@ -6,10 +6,11 @@
 // leaves out. Candidates come from the system's tzdata.zi and from Intl.
 //
 // Data: numbers in digits of six bits, the character of a digit being its value + 48. Four digits for each zone, in the order of the names, say where its
-// part begins. Others are written five bits at a time, the lowest first, plus 32 if more follow. A part has: the numbers of its names in English for the
-// smaller and the larger of the offsets that change for ever, the number of the rule for that (0 for none), the offset and the name before the first change,
-// how many pairs of offset and name there are, these, how many changes, and for each the seconds since the one before and the number of its pair. What may
-// be negative is doubled, plus 1 if it is. Names change without the offset, too. The first name is none: such a time is called by its offset.
+// part begins. Others are written five bits at a time, the lowest first, plus 32 if more follow; what may be negative is doubled, plus 1 if it is. What a
+// time is called is the number of its name in English, doubled, plus 1 in summer time. The first name is none: such a time is called by its offset. A part has:
+// what the smaller and the larger of the offsets that change for ever are called; the names that a Date gives standard and summer time, whenever it is; the
+// number of the rule for after the last change; the offset and what it is called before the first change; how many such pairs there are, these; how many
+// changes; and for each the seconds since the one before and the number of its pair. What a time is called may change without the offset, too.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const candidates = new Set(Intl.supportedValuesOf("timeZone"));
@@ -67,46 +68,60 @@ function ruleOf(names) {
   }
   throw new Error(`no file of the system for ${names[0]}`);
 }
-const rules = [""], titles = ["", "Greenwich Mean Time"]; // (src/temporal_zone.blood counts on the first two)
-/** What Node says of a zone from the first until the last time: [second, offset, number of the name] for each change of one of the two, and the names by offset in the years to come. */
+// (src/temporal_zone.blood counts on the first two names; the others are in order, as the locales of lib/internal/intl have them by their numbers: when there
+// are new ones, tools/gen_intl.mjs has to run, too)
+const rules = [""], titles = ["", "Greenwich Mean Time"];
+const named = (name) => indexIn(titles, /^GMT[-+]/.test(name) ? "" : name);
+/** What Node says of a zone from the first until the last time: [second, offset, number of the name, doubled, plus 1 in summer time] for each change of one of them, the same for each offset in the years to come, and the two names of Date. */
 function eventsOf(zone, { first, changes }) {
   const format = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "long" });
-  const titleAt = (t) => { const name = format.formatToParts(t * 1000).find((p) => p.type === "timeZoneName").value; return indexIn(titles, /^GMT[-+]/.test(name) ? "" : name); };
-  const start = -5e9, now = Date.UTC(2040, 0) / 1000, times = new Set(changes.flatMap(([t]) => [t - 1, t])), offsets = new Map(changes), later = new Map();
+  process.env.TZ = zone;
+  const dateName = (t) => /\((.*)\)/.exec(new Date(t * 1000).toString())[1], start = -5e9, now = Date.UTC(2036, 0) / 1000; // (from 2038 on, ICU names some zones' summer time in winter)
+  const times = new Set(changes.flatMap(([t]) => [t - 1, t])), offsets = new Map(changes), later = new Map();
   for (let t = start; t < now + year; t += 86400 * 15) times.add(t);
+  // a Date knows two names
+  const dateNames = new Set([start, ...changes.map(([t]) => t)].map(dateName)), summer = [/(?:Summer|Daylight) Time$|^Irish Standard/, /^GMT[-+]/].map((like) => [...dateNames].find((name) => like.test(name) && (dateNames.size === 2 || !name.startsWith("GMT")))).find(Boolean), standard = [...dateNames].find((name) => name !== summer);
+  if (dateNames.size > 2 || (dateNames.size === 2 && summer === undefined)) throw new Error(`${zone}: ${[...dateNames]}`);
+  // (before 1970 it calls times by the seasons of later years: there, what is ahead of the standard time of 1970 is summer time)
+  const offsetAt = (t) => changes.findLast(([s]) => s <= t)?.[1] ?? first, normal = offsetAt([0, ...changes.map(([t]) => t)].find((t) => t >= 0 && dateName(t) !== summer) ?? 0);
+  const stateAt = (t) => named(format.formatToParts(t * 1000).find((p) => p.type === "timeZoneName").value) * 2 + ((t < 0 ? offsetAt(t) > normal : dateName(t) === summer) ? 1 : 0);
   const events = [];
-  let offset = first, title = titleAt(start), before = start;
-  const firstTitle = title;
+  let offset = first, state = stateAt(start), before = start;
+  const firstState = state;
   for (const t of [...times].sort((a, b) => a - b)) {
     if (t <= start || t >= from2110) continue;
-    const next = offsets.get(t), name = t < now + year ? titleAt(t) : later.get(next ?? offset);
+    const next = offsets.get(t), now2 = t < now + year ? stateAt(t) : later.get(next ?? offset);
     if (next !== undefined) offset = next;
-    if (next !== undefined || name !== title) {
+    if (next !== undefined || now2 !== state) {
       // a name may change between two of the times
       let since = t;
-      if (next === undefined) { let low = before; while (since - low > 1) { const mid = Math.floor((low + since) / 2); if (titleAt(mid) === title) low = mid; else since = mid; } }
-      events.push([since, offset, title = name]);
+      if (next === undefined) { let low = before; while (since - low > 1) { const mid = Math.floor((low + since) / 2); if (stateAt(mid) === state) low = mid; else since = mid; } }
+      events.push([since, offset, state = now2]);
     }
-    if (t >= now) later.set(offset, title);
+    if (t >= now) later.set(offset, state);
     before = t;
   }
-  return { first, firstTitle, events, later };
+  return { first, firstState, events, later, dateTitles: [standard ?? summer, summer ?? standard].map(named) };
 }
-const parts = [];
+const parts = [], known = new Map();
+for (const ordered of [false, true]) {
+  if (ordered) titles.splice(2, Infinity, ...titles.slice(2).sort());
+  for (const [zone] of [...common, ...others]) known.set(zone, eventsOf(zone, changesOf(zone)));
+}
 for (const names of [...common, ...others]) {
-  const zone = names[0], rule = zone === "UTC" ? "UTC0" : ruleOf(names), { standard, changes: ruled } = changesByRule(rule), { first, firstTitle, events, later } = eventsOf(zone, changesOf(zone));
+  const zone = names[0], rule = zone === "UTC" ? "UTC0" : ruleOf(names), { standard, changes: ruled } = changesByRule(rule), { first, firstState, events, later, dateTitles } = known.get(zone);
   // the changes at the end that the rule makes too need no place
   let count = events.length, i = ruled.length;
   while (count > 0 && i > 0 && events[count - 1][0] === ruled[i - 1][0] && events[count - 1][1] === ruled[i - 1][1] && events[count - 1][2] === later.get(ruled[i - 1][1])) { count--; i--; }
   // up to there, the rule has to give what holds after the last change listed
-  const stateAt = (n) => (n === 0 ? [first, firstTitle] : events[n - 1].slice(1)), byRule = (n) => { const offset = (n === 0 ? undefined : ruled.findLast(([t]) => t <= events[n - 1][0]))?.[1] ?? standard; return [offset, later.get(offset)]; };
-  const differs = (n) => `${byRule(n)}` !== `${stateAt(n)}`;
+  const stateAfter = (n) => (n === 0 ? [first, firstState] : events[n - 1].slice(1)), byRule = (n) => { const offset = (n === 0 ? undefined : ruled.findLast(([t]) => t <= events[n - 1][0]))?.[1] ?? standard; return [offset, later.get(offset)]; };
+  const differs = (n) => `${byRule(n)}` !== `${stateAfter(n)}`;
   while (count < events.length && (count === 0 || differs(count) || ruled.some(([t]) => t > events[count - 1][0] && t < events[count][0]))) count++;
+  const lasting = [...later].sort((a, b) => a[0] - b[0]).map(([, state]) => state), states = [];
   if ((ruled.length > 0 && events.length - count < 40) || differs(count)) throw new Error(`${zone}: ${rule} is not what Node says`);
-  const lasting = [...later].sort((a, b) => a[0] - b[0]).map(([, title]) => title), pairs = [];
   let times = "", before = 0;
-  for (const [t, offset, title] of events.slice(0, count)) { times += (before === 0 ? signed(t) : number(t - before)) + number(indexIn(pairs, signed(offset) + number(title))); before = t; }
-  parts.push(number(lasting[0]) + number(lasting.at(-1)) + number(indexIn(rules, rule)) + signed(first) + number(firstTitle) + number(pairs.length) + pairs.join("") + number(count) + times);
+  for (const [t, offset, state] of events.slice(0, count)) { times += (before === 0 ? signed(t) : number(t - before)) + number(indexIn(states, signed(offset) + number(state))); before = t; }
+  parts.push([lasting[0], lasting.at(-1), ...dateTitles, indexIn(rules, rule)].map(number).join("") + signed(first) + number(firstState) + number(states.length) + states.join("") + number(count) + times);
 }
 const size = (s) => s.replaceAll("\\\\", "\\").length;
 let at = parts.length * 4, index = "", data = "";

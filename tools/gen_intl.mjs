@@ -295,42 +295,47 @@ function relative(L, found) {
   return all;
 }
 
-// Time zones with names of their own, by one zone of each group.
+// Time zones that names are asked for with, if they have them.
 const ZONES = { America_Eastern: "America/New_York", America_Central: "America/Chicago", America_Mountain: "America/Denver", America_Pacific: "America/Los_Angeles", Alaska: "America/Anchorage", Hawaii: "Pacific/Honolulu", Atlantic: "America/Halifax", Newfoundland: "America/St_Johns",
   GMT: "Africa/Abidjan", Britain: "Europe/London", Ireland: "Europe/Dublin", Europe_Western: "Europe/Lisbon", Europe_Central: "Europe/Paris", Europe_Eastern: "Europe/Athens", Moscow: "Europe/Moscow", Turkey: "Europe/Istanbul", Israel: "Asia/Jerusalem", Arabian: "Asia/Riyadh", Gulf: "Asia/Dubai", Iran: "Asia/Tehran",
   Pakistan: "Asia/Karachi", India: "Asia/Kolkata", Nepal: "Asia/Kathmandu", Bangladesh: "Asia/Dhaka", Indochina: "Asia/Bangkok", Indonesia_Western: "Asia/Jakarta", China: "Asia/Shanghai", Hong_Kong: "Asia/Hong_Kong", Taipei: "Asia/Taipei", Singapore: "Asia/Singapore", Philippines: "Asia/Manila", Japan: "Asia/Tokyo", Korea: "Asia/Seoul",
   Australia_Western: "Australia/Perth", Australia_Central: "Australia/Adelaide", Australia_Eastern: "Australia/Sydney", New_Zealand: "Pacific/Auckland", Brasilia: "America/Sao_Paulo", Argentina: "America/Buenos_Aires", Chile: "America/Santiago", Colombia: "America/Bogota", Peru: "America/Lima",
   Africa_Southern: "Africa/Johannesburg", Africa_Eastern: "Africa/Nairobi", Africa_Western: "Africa/Lagos", UTC: "UTC" };
-const january = Date.UTC(2026, 0, 15, 12), july = Date.UTC(2026, 6, 15, 12);
 const zoneName = (L, timeZone, timeZoneName, t) => new Intl.DateTimeFormat(L, { timeZone, timeZoneName, hour: "numeric" }).formatToParts(t).find((p) => p.type === "timeZoneName").value;
-const offsetOf = (zone, t) => { const m = /GMT(?:([+-])(\d+):(\d+))?/.exec(zoneName("en", zone, "longOffset", t)); return m[1] ? (m[1] === "-" ? -1 : 1) * (m[2] * 60 + +m[3]) : 0; };
+/** A zone and a time for each of the names in English that src/zone_data.blood has: today if it is still in use, or else its last day. */
+const titled = (() => {
+  const text = (name) => new RegExp(`${name}: [^=]*= b?"([^"]*)"`).exec(["names", "data"].map((f) => readFileSync(new URL(`../src/zone_${f}.blood`, import.meta.url), "utf8")).join(""))[1].replaceAll("\\\\", "\\");
+  const data = text("ZONE_DATA"), titles = text("ZONE_TITLES").split("|"), names = text("ZONE_NAMES").split(/[;|]/).map((z) => z.split(" ")[0]), found = new Map(), today = Date.UTC(2026, 0, 15, 12);
+  const order = [...new Set([...Object.values(ZONES), ...names])];
+  for (const zone of order) {
+    const format = new Intl.DateTimeFormat("en", { timeZone: zone, timeZoneName: "long" }), nameAt = (t) => format.formatToParts(t).find((p) => p.type === "timeZoneName").value;
+    for (const t of [today, Date.UTC(2026, 6, 15, 12)]) { const n = titles.indexOf(nameAt(t)); if (n > 0 && !found.has(n)) found.set(n, [zone, t]); }
+  }
+  for (const [k, zone] of names.entries()) {
+    let at = 0;
+    for (let i = 0; i < 4; i++) at += (data.charCodeAt(k * 4 + i) - 48) * 64 ** i;
+    const number = () => { let v = 0; for (let unit = 1; ; unit *= 32) { const d = data.charCodeAt(at++) - 48; v += (d & 31) * unit; if (d < 32) return v; } }, signed = () => { const v = number(); return v % 2 ? -(v - 1) / 2 : v / 2; };
+    number(); number(); number(); signed();
+    let title = number(), t = 0;
+    const pairs = Array.from({ length: number() }, () => [signed(), number()][1]), count = number();
+    for (let i = 0; i < count; i++) {
+      t = i === 0 ? signed() : t + number();
+      if (title > 0 && title !== 1 && (found.get(title)?.[1] ?? -Infinity) < t * 1000 && !(found.get(title)?.[1] >= today)) found.set(title, [zone, t * 1000 - 6e4]);
+      title = pairs[number()];
+    }
+  }
+  found.set(1, ["Africa/Abidjan", today]);
+  for (const n of titles.keys()) if (n > 0 && !found.has(n)) throw new Error(`no zone has the name ${titles[n]}`);
+  return [...found].sort((a, b) => a[0] - b[0]);
+})();
 function zones(L) {
   const gmt = [zoneName(L, "UTC", "shortOffset", 0), ...["Etc/GMT+5", "Etc/GMT-5"].map((z) => zoneName(L, z, "shortOffset", 0).replace(/\p{Nd}/u, "{0}")), zoneName(L, "Asia/Kolkata", "longOffset", 0).includes(":") ? ":" : "."], table = {};
-  for (const [group, zone] of Object.entries(ZONES)) {
-    const winter = offsetOf(zone, january) < offsetOf(zone, july) ? january : july, times = offsetOf(zone, january) === offsetOf(zone, july) ? [january] : [winter, winter === january ? july : january];
-    const own = (style) => times.map((t) => { const v = zoneName(L, zone, style, t); return v === zoneName(L, zone, "shortOffset", t) || v === zoneName(L, zone, "longOffset", t) ? 0 : v; });
-    const long = own("long"), short = own("short"), generic = ["longGeneric", "shortGeneric"].map((style) => zoneName(L, zone, style, january));
-    table[group] = [long, short.some(Boolean) ? short : 0, ...generic];
+  // by the number of the name in English: long, short, and those that don't say which time of the year it is
+  for (const [n, [zone, t]] of titled) {
+    const plain = ["shortOffset", "longOffset"].map((style) => zoneName(L, zone, style, t)), own = (style) => { const v = zoneName(L, zone, style, t); return plain.includes(v) ? 0 : v; };
+    table[n] = [own("long"), own("short"), ...["longGeneric", "shortGeneric"].map((style) => zoneName(L, zone, style, t))];
   }
   return { gmt, table };
-}
-/** Names in English in winter and, if clocks change, in summer. */
-function namesInEnglish(z) {
-  const times = [january, july].sort((a, b) => offsetOf(z, a) - offsetOf(z, b)), [winter, summer] = times.map((t) => zoneName("en", z, "long", t));
-  return winter === summer ? [winter] : [winter, summer];
-}
-/** Which group each zone belongs to: those that have the same names in English as the zone the group is known by. Adds groups for zones without one. */
-function zoneGroups() {
-  const names = Object.fromEntries(Object.entries(ZONES).map(([g, z]) => [g, namesInEnglish(z)])), groups = {};
-  for (const z of Intl.supportedValuesOf("timeZone")) {
-    const own = namesInEnglish(z);
-    if (own[0].startsWith("GMT")) continue;
-    const found = Object.keys(names).filter((g) => names[g][0] === own[0] && (own.length === 1 || names[g][1] === own[1]));
-    let group = found.find((g) => names[g].length === own.length) ?? found[0];
-    if (group === undefined) { group = z.split("/")[1]; ZONES[group] = z; names[group] = own; }
-    (groups[group] ??= []).push(z);
-  }
-  return Object.fromEntries(Object.entries(groups).map(([g, z]) => [g, z.join(" ")]));
 }
 
 // Sorting. The root order is a list of characters; a line break begins a new letter, a tab one that differs by its accent, and others differ by case or width.
@@ -681,7 +686,7 @@ function writeCalendars(languages) {
 
 if (process.argv[2] === "calendars") { calendarsOfAll(process.argv.slice(3)); process.exit(); }
 if (process.argv[2] === "calendars-of") { writeCalendars(process.argv.slice(3)); process.exit(); }
-const wanted = process.argv.slice(2), all = locales(), groups = zoneGroups();
+const wanted = process.argv.slice(2), all = locales();
 for (const [language, tags] of Object.entries(all)) {
   if (wanted.length > 0 && !wanted.includes(language)) continue;
   const base = dataOf(language), looks = new Map([[print(language), 0]]), variants = {}, hubs = [["", base]];
@@ -706,5 +711,5 @@ if (wanted.length === 0 || wanted.includes("shared")) {
   // Japanese: the characters of JIS X 0208 in its order; the others follow by code point
   for (const [name, L] of [["pinyin", "zh"], ["stroke", "zh-TW"], ["zhuyin", "zh-u-co-zhuyin"], ["unihan", "zh-u-co-unihan"], ["japanese", "ja"]]) { const order = ideographs(L); module(`order_${name}`, name === "japanese" ? order.slice(0, 6400) : order); }
   const digits = Object.fromEntries(Intl.supportedValuesOf("currency").map((currency) => [currency, new Intl.NumberFormat("en", { style: "currency", currency }).resolvedOptions().maximumFractionDigits]).filter(([, d]) => d !== 2));
-  module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits, zoneGroups: groups });
+  module("shared", { locales: Object.entries(all).map(([l, tags]) => [l, ...tags.map((t) => t.slice(l.length + 1))].join(" ")).join("|"), currencies: CURRENCIES.join(" "), units: UNITS, currencyDigits: digits });
 }
