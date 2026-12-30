@@ -34,6 +34,22 @@ many((i) => { const o = { p: get(i), [K[i & 3]]: get(i), q: get(i), r: 1 }; asse
 // many properties: more than an object has room for, and more than have shapes
 many((i) => { const o = {}; let s = ''; for (let j = 0; j < 40; j++) { const x = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, ['k' + j]: j, h: 8 }; s += x['k' + j] + x.h; } assert.strictEqual(s.length, 78); }, 60);
 
+// a rest leaves out what was read by a computed key: one that is always the same, one that changes, symbols, numbers, objects; and spreads of objects with symbols
+const src = { a: 1, b: 2, [S]: 3, c: 4 }, omit = (o, k) => { const { [k]: v, ...r } = o; return [v, shown(r)]; };
+many((i) => { const { [K[0]]: v, ...r } = src; assert.strictEqual(v, 1); assert.strictEqual(shown(r), 'b:2:111 c:4:111 Symbol(s):3:111'); });
+many((i) => { const { [S]: v, ...r } = src; assert.strictEqual(v, 3); assert.strictEqual(shown(r), 'a:1:111 b:2:111 c:4:111'); });
+many((i) => { const { [K[i >> 9 & 1]]: v, b, [S]: w = 0, ...r } = src; assert.deepStrictEqual([v, b, w], [1 + (i >> 9 & 1), 2, 3]); assert.strictEqual(shown(r), i >> 9 & 1 ? 'a:1:111 c:4:111' : 'c:4:111'); });
+many((i) => assert.deepStrictEqual(omit(src, [S, 'a', 'b', 'c', 'none', T][i % 6]), [[3, 'a:1:111 b:2:111 c:4:111'], [1, 'b:2:111 c:4:111 Symbol(s):3:111'], [2, 'a:1:111 c:4:111 Symbol(s):3:111'], [4, 'a:1:111 b:2:111 Symbol(s):3:111'], [undefined, 'a:1:111 b:2:111 c:4:111 Symbol(s):3:111'], [undefined, 'a:1:111 b:2:111 c:4:111 Symbol(s):3:111']][i % 6]));
+many((i) => assert.deepStrictEqual(omit([5, 6], i & 1 ? 1 : '0'), i & 1 ? [6, '0:5:111'] : [5, '1:6:111']));
+many((i) => { say.length = 0; const { [key]: v, ...r } = src; assert.deepStrictEqual(say, ['key']); assert.strictEqual(shown(r), v === 1 ? 'b:2:111 c:4:111 Symbol(s):3:111' : 'a:1:111 c:4:111 Symbol(s):3:111'); });
+many((i) => { const { a: { [K[i & 1]]: x, ...p }, [`${'n'}${'p'}`]: y, ...q } = { a: { a: 1, b: 2 }, np: 5, z: i }; assert.deepStrictEqual([x, p, y, q], [1 + (i & 1), i & 1 ? { a: 1 } : { b: 2 }, 5, { z: i }]); });
+many((i) => { let x, r; ({ [K[i & 1]]: x, ...r } = src); assert.strictEqual(x, 1 + (i & 1)); ({ [K[i & 1]]: x = r, ...r.rest } = {}); assert.strictEqual(x, r); assert.deepStrictEqual(r.rest, {}); });
+const seen = (function* () { for (;;) { const { [yield 1]: v, ...r } = yield 2; yield shown(r) + v; } })();
+many((i) => { assert.strictEqual(seen.next().value, 2); assert.strictEqual(seen.next(src).value, 1); assert.strictEqual(seen.next(i & 1 ? S : 'a').value, i & 1 ? 'a:1:111 b:2:111 c:4:1113' : 'b:2:111 c:4:111 Symbol(s):3:1111'); }, 600);
+class Priv { #p = 1; a = 2; [S] = 3; static has(o) { return #p in o; } }
+many((i) => { const o = { ...new Priv(), [T]: i }; assert.ok(!Priv.has(o)); assert.strictEqual(shown(o), `a:2:111 Symbol(s):3:111 Symbol(t):${i}:111`); const { a, ...r } = new Priv(); assert.strictEqual(shown(r), 'Symbol(s):3:111'); assert.ok(!Priv.has(r)); });
+many((i) => { const o = { [S]: get(i), q: 1 }, p = { [T]: 1, ...o, [S]: get(i) }; assert.strictEqual(+p[S], i); assert.strictEqual(shown({ ...p, ...o }), `q:1:111 Symbol(t):1:111 Symbol(s):${i}:111`); });
+
 // Object.prototype changes once all is hot
 let called = 0;
 Object.defineProperty(Object.prototype, 'c', { set() { called++; }, configurable: true });
