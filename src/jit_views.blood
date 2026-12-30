@@ -162,6 +162,26 @@ pub fn Vm.jit_view_iter(mut vm: Vm, mut c: Jc, o: u32) -> u32 needs { Units } {
     c.pc + 1
 }
 
+/// Reads property `a` of such an iterator, in the top slot, that was made here, or of which nothing else is known. NONE, with nothing done but checks, if that is no method.
+pub fn Vm.jit_view_prop(mut vm: Vm, mut c: Jc, a: u32, keep: bool) -> u32 needs { Units } {
+    let i = c.top()
+    let .Some(f) = c.fact(CA_COLL, c.identity(i)) else { return NONE }
+    if f.v & 16 == 0 { return NONE }
+    let p = vm.intr[match (f.v >> 2) & 3 { 0 => I_ARRAY_ITER_PROTO, 2 => I_MAP_ITER_PROTO, _ => I_SET_ITER_PROTO }]
+    let key = vm.key_of_atom(a)
+    if p == NONE || p >= 0x80000000 || !(key is .Atom(_)) || vm.is_restless(key) { return NONE }
+    vm.watch_for(p, key, false)
+    let .Some((h, at)) = vm.locate(p, a) else { return NONE }
+    let holder = if h == NONE { p } else { h }
+    if at == IC_ABSENT || at & IC_ACCESSOR != 0 || !vm.jit_pin(holder, at) || !c.need(i, TY_OBJ) { return NONE }
+    let d = c.object_at(i)
+    vm.jit_need_bare(mut c, d, p)
+    c.need_epoch()
+    if !keep { c.pop() }
+    c.push_k(vm.prop_value(holder.to_u64(), at.to_u64()))
+    c.pc + 1
+}
+
 /// Leaves unless the object at address `d` has prototype `p` and no properties.
 pub fn Vm.jit_need_bare(vm: Vm, mut c: Jc, d: u8, p: u32) {
     let _ = vm
@@ -213,6 +233,11 @@ pub fn Vm.jit_view_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     let k = pos
     let n = if src == 0 { vm.array_len(t).to_u64() } else { vm.coll_len(t) }
     if src != 0 { while k < n && vm.coll_key(t, k) is .Empty { k += 1 } }
+    if k >= n && to != NONE {
+        // at its end now, which it mostly is not: one of the last that it had tells of what kind they are
+        let j = n
+        while j > 0 && n - j < 8 && k >= n { j -= 1; if !((if src == 0 { vm.dense_get(t, j) } else { vm.coll_key(t, j) }) is .Empty) { k = j } }
+    }
     let sample = if k >= n { Value.Empty } else if src == 0 { vm.dense_get(t, k) } else if src == 2 && kind != 0 { vm.coll_val(t, k) } else { vm.coll_key(t, k) }
     if k < n && sample is .Empty && kind != 0 { return NONE }
     let d = c.object_at(at)
@@ -310,4 +335,143 @@ pub fn Vm.jit_view_step(mut vm: Vm, mut c: Jc, at: u64, to: u32) -> u32 {
     c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
     c.know_list(id, move like, room)
     c.pc + 1
+}
+
+/// `next` of such an iterator of keys or values, called by hand: `map.keys().next().value`, for one. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_view_next(mut vm: Vm, mut c: Jc, base: u64, id: u32) -> u32 {
+    let i = base + 1
+    let src: u8 = match id { N_ARRAY_ITER_NEXT => 0, N_MAP_ITER_NEXT => 2, _ => 3 }
+    if vm.jit.view_next == 0 || c.guess(i) != TY_OBJ || c.noted(JR_SLOW) >= 3 { return NONE }
+    let o = c.object(i)
+    // (pairs, and what has another target, are for the library)
+    let mark = if c.fact(CA_COLL, c.identity(i)) is .Some(f) { f.v } else if o != NONE && vm.objs[o.to_u64()].kind is .BuiltinIter { kind, src, .. } { view_mark(src, kind) } else { return NONE }
+    if mark != view_mark(src, 0) && mark != view_mark(src, 1) { return NONE }
+    vm.jit_know_results()
+    c.settle()
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) { return NONE }
+    let r = c.take()
+    let slow = c.other_way()
+    c.object_number(i, RAX)
+    c.a.imm(RCX, src.to_i64())
+    c.a.call_to(vm.jit.view_next)
+    c.a.cmp32_i(RAX, -1)
+    c.a.jcc(CC_E, slow)
+    c.a.mov32(r, RAX)
+    c.pops(2)
+    c.push_reg(TY_OBJ, r)
+    c.pc + 1
+}
+
+/// The result object that `next` gives for the iterator with number eax, if that is one over ecx, the `src` of its kind: its number is in eax, or -1 with nothing done if the
+/// library has to do it. Changes rax, rcx, rdx, xmm0 and xmm1. `of_cell` makes a result of a cell.
+pub fn Vm.jit_shared_view_next(vm: Vm, mut a: Asm, of_cell: u64) {
+    let l = vm.jit.layout
+    let (no, out, coll, values, cell) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    let (ends, look, found, keys) = (a.label(), a.label(), a.label(), a.label())
+    let (pos, kind) = (mem(RDI, l.iter_pos.to_i32()), mem(RDI, l.iter_kind.to_i32()))
+    a.push(RDI)
+    a.push(RSI)
+    a.times(RDI, RAX, l.obj_size.to_i32())
+    a.add(RDI, R13)
+    a.cmp8_mi(mem(RDI, l.o_kind.to_i32()), l.k_iter.to_u8())
+    a.jcc(CC_NE, no)
+    a.load8(RDX, mem(RDI, l.iter_src.to_i32()))
+    a.cmp32(RDX, RCX)
+    a.jcc(CC_NE, no)
+    a.cmp8_mi(mem(RDI, l.iter_done.to_i32()), 0)
+    a.jcc(CC_NE, no)
+    a.cmp8_mi(kind, 1)
+    a.jcc(CC_A, no)
+    a.load32(RSI, mem(RDI, l.iter_target.to_i32()))
+    a.cmp32_i(RSI, -1)
+    a.jcc(CC_E, no)
+    a.times(RSI, RSI, l.obj_size.to_i32())
+    a.add(RSI, R13)
+    a.load64(RCX, pos)
+    a.test32(RDX, RDX)
+    a.jcc(CC_NE, coll)
+    // an array
+    a.cmp8_mi(mem(RSI, l.o_kind.to_i32()), l.k_array.to_u8())
+    a.jcc(CC_NE, no)
+    a.load32(RAX, mem(RSI, l.array_len.to_i32()))
+    a.cmp(RCX, RAX)
+    a.jcc(CC_B, look)
+    a.lea(RDX, mem(R15, WORDS_UNDEF * 8))
+    a.imm(RAX, 1)
+    a.call_to(vm.jit.result)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.store8_i(mem(RDI, l.iter_done.to_i32()), 1)
+    a.jmp(out)
+    a.bind(look)
+    a.cmp8_mi(kind, 0)
+    a.jcc(CC_NE, values)
+    a.from_int(0, RCX)
+    a.fbits(RDX, 0)
+    a.jmp(cell)
+    a.bind(values)
+    a.cmp_m(RCX, mem(RSI, l.o_elems.to_i32() + 8))
+    a.jcc(CC_AE, no)
+    a.load64(RDX, mem(RSI, l.o_elems.to_i32()))
+    a.load64(RDX, mem_x(RDX, RCX, 3, 0))
+    // (a hole)
+    a.imm(RAX, Cell.of(.Empty).bits.cast_signed())
+    a.cmp(RDX, RAX)
+    a.jcc(CC_E, no)
+    a.bind(cell)
+    a.imm(RAX, 0)
+    a.call_to(of_cell)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.add64_mi(pos, 1)
+    a.jmp(out)
+    // a map or a set: past the entries that were deleted
+    a.bind(coll)
+    a.load32(RSI, mem(RSI, l.map_slot.to_i32()))
+    a.imul_i(RSI, RSI, l.store_size.to_i32())
+    a.add_m(RSI, mem(R15, l.v_maps))
+    let next = a.label()
+    a.bind(next)
+    a.cmp_m(RCX, mem(RSI, l.m_keys.to_i32() + 8))
+    a.jcc(CC_AE, ends)
+    a.mov(RDX, RCX)
+    a.shl_i(RDX, 4)
+    a.add_m(RDX, mem(RSI, l.m_keys.to_i32()))
+    a.cmp8_mi(mem(RDX, 0), l.empty.to_u8())
+    a.jcc(CC_NE, found)
+    a.add_i(RCX, 1)
+    a.jmp(next)
+    a.bind(found)
+    a.cmp8_mi(mem(RDI, l.iter_src.to_i32()), 2)
+    a.jcc(CC_NE, keys)
+    a.cmp8_mi(kind, 1)
+    a.jcc(CC_NE, keys)
+    a.sub_m(RDX, mem(RSI, l.m_keys.to_i32()))
+    a.add_m(RDX, mem(RSI, l.m_vals.to_i32()))
+    a.bind(keys)
+    a.imm(RAX, 0)
+    a.call_to(vm.jit.result)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.add_i(RCX, 1)
+    a.store64(pos, RCX)
+    a.jmp(out)
+    // at the end it lets the map or set go
+    a.bind(ends)
+    a.lea(RDX, mem(R15, WORDS_UNDEF * 8))
+    a.imm(RAX, 1)
+    a.call_to(vm.jit.result)
+    a.cmp32_i(RAX, -1)
+    a.jcc(CC_E, out)
+    a.store64(pos, RCX)
+    a.store8_i(mem(RDI, l.iter_done.to_i32()), 1)
+    a.store32_i(mem(RDI, l.iter_target.to_i32()), -1)
+    a.add32_mi(mem(RSI, l.m_views.to_i32()), -1)
+    a.jmp(out)
+    a.bind(no)
+    a.imm(RAX, -1)
+    a.bind(out)
+    a.pop(RSI)
+    a.pop(RDI)
+    a.ret()
 }
