@@ -201,8 +201,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
   those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
   wait, `never` none; the suites have to pass with both.
-  The tree of a file goes at the second collection after which hardly anything was compiled from it; its functions are then parsed again when they are called, which
-  costs three times as much per byte.
+  The tree of a file goes at its second collection; functions called later are parsed again. That costs 15 to 50 ms in large programs, but to keep the trees while
+  functions are still compiled from them costs as much: 5 % more memory, and no time saved.
 - **Files are parsed ahead** (`ahead.blood`). The parser notes what a text asks for (`Ast.wants`), and one thread for the whole process finds and parses these files in the order in
   which the program will come to them, up to 2 MB of source ahead. It is a guess and never changes what happens: the engine finds and reads each file as always, and takes
   a tree only for the very same text, wrapper included. **Nothing the parser does may depend on the engine**, therefore, but for what `parse_text` is given. The thread is started by the first
