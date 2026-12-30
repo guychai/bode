@@ -5,6 +5,12 @@ before, want = float(sys.argv[1]), int(sys.argv[2]); log = open('/tmp/samples.lo
 p = subprocess.Popen(sys.argv[3:], stdout=subprocess.DEVNULL, stderr=log, env={**os.environ, 'BODE_JIT': 'ops'})
 time.sleep(before); pid = p.pid; regs = (ctypes.c_ulonglong * 27)(); ips = []
 if libc.ptrace(0x4206, pid, 0, 0) != 0: print('no ptrace', ctypes.get_errno()); sys.exit(1)
+maps = []
+try:
+    for l in open(f'/proc/{pid}/maps'):
+        q = l.split()
+        if len(q) > 5 and q[5].startswith('/') and 'x' in q[1]: maps.append((int(q[0].split('-')[0], 16), int(q[0].split('-')[1], 16), int(q[2], 16), q[5]))
+except FileNotFoundError: pass
 while len(ips) < want:
     if libc.ptrace(0x4207, pid, 0, 0) != 0: break
     try: _, st = os.waitpid(pid, 0x40000000)
@@ -12,12 +18,6 @@ while len(ips) < want:
     if os.WIFEXITED(st) or os.WIFSIGNALED(st): break
     if libc.ptrace(12, pid, 0, ctypes.addressof(regs)) != 0: break
     ips.append((log.tell() if False else os.path.getsize('/tmp/samples.log'), regs[16], regs[15] and regs[10])); libc.ptrace(7, pid, 0, 0); time.sleep(0.0009)
-maps = []
-try:
-    for l in open(f'/proc/{pid}/maps'):
-        q = l.split()
-        if len(q) > 5 and q[5].startswith('/') and 'x' in q[1]: maps.append((int(q[0].split('-')[0], 16), int(q[0].split('-')[1], 16), int(q[2], 16), q[5]))
-except FileNotFoundError: pass
 try: os.kill(pid, 9)
 except ProcessLookupError: pass
 # what was at an address at the time: the last piece printed before the sample
