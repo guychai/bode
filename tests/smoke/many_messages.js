@@ -9,8 +9,9 @@ if (process.argv[2] === 'child') {
   process.on('message', (m) => { process.send(m, () => { if (m === 'end') process.disconnect(); }); });
   return;
 }
-// (with a collection after every few objects each one goes through all that waits, so what waits in line costs the square of its length)
-const share = /^(?:always|dead)/.test(process.env.BODE_GC ?? '') ? 0.2 : 1;
+// Whether time grows with the square of what waits is told by the usual run: what did so took more than 80 s there, and this takes 4. A mode that collects after every
+// few objects goes through all that waits each time, which is such a square itself, and one that checks machine code takes several times as long: less waits for them.
+const share = /^(?:always|dead)/.test(process.env.BODE_GC ?? '') ? 0.1 : /check/.test(process.env.BODE_JIT ?? '') ? 0.2 : 1;
 const echo = "const { parentPort: p } = require('worker_threads'); p.on('message', (m) => { if (m === null) p.close(); else p.postMessage(m); });";
 async function flood(count) {
   const w = new Worker(echo, { eval: true });
