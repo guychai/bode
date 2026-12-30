@@ -102,6 +102,9 @@ node tools/httpfuzz.mjs                                   # random HTTP messages
 
 - GitHub runs all of this for every push to `main` and to `feat/**` (`.github/workflows/tests.yml`), on many machines and in the time
   zone UTC: `gh run list`, `gh run view ID`. That is the full run that a change of the engine needs; run by hand what you work on.
+- `node tools/remote.mjs 'COMMAND' 'COMMAND'` builds the pushed branch on GitHub's machines and runs each command on one of its own, with `./bode` there; `--bin RUN` takes
+  the bode of an earlier run instead of a build, `--base RUN` puts another beside it to compare, `--get DIR` fetches the binary. Use it for builds, fuzzers and suites
+  while other work runs on yours. It is no full run.
 - To run one test by hand, pass the flags of its `// Flags:` line.
 - 16 tests of TLS and signatures skip themselves unless a program `openssl-cli` lies beside the binary, in Node too.
   After changes there, run them with a copy of bode in a folder with a link of that name to the system's `openssl`.
