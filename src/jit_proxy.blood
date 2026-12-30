@@ -1,4 +1,4 @@
-/// Proxies in machine code: `get`, `has` and `set`.
+/// Proxies in machine code: `get`, `has` and `set`, and calls of them (`jit_call_proxy`).
 ///
 /// An access to a proxy with such a trap becomes a call of a small function (`trapGet` and the others in stand_in.blood), which calls the trap and then has
 /// `Trapped` look whether the target contradicts what that said. Both are ordinary calls, which mostly become a part of the caller, so frames, exceptions, a
@@ -18,7 +18,7 @@ priv const THROUGH_MOST: u32 = 4
 priv struct Through { trap: u32, trap_reg: u8, handler: u32, handler_reg: u8, target: u32, target_reg: u8 }
 
 /// What handler `h` has as trap `name`: a closure, NONE for nothing at all, and None if that is for the interpreter.
-priv fn Vm.trap_known(mut vm: Vm, h: u32, name: u32) -> Option<(u32, u32, u32)> needs { Units } {
+pub fn Vm.trap_known(mut vm: Vm, h: u32, name: u32) -> Option<(u32, u32, u32)> needs { Units } {
     if vm.shape_of(h) <= DICT_SHAPE { return .None }
     let .Some((from, at)) = vm.locate(h, name) else { return .None }
     if at == IC_ABSENT { return .Some((NONE, NONE, IC_ABSENT)) }
@@ -43,8 +43,8 @@ priv fn Vm.jit_go_through(mut vm: Vm, mut c: Jc, i: u64, name: u32) -> Option<Th
     let levels: Vec<(u32, u32, u32, u32, u32)> = []
     let at = c.object(i)
     loop {
-        let .Proxy { target, handler, .. } = vm.objs[at.to_u64()].kind else { break }
-        if target == NONE || handler == NONE || levels.len() == THROUGH_MOST.to_u64() { return .None }
+        let .Proxy { target, handler, callable, .. } = vm.objs[at.to_u64()].kind else { break }
+        if target == NONE || handler == NONE || (name == A_APPLY && !callable) || levels.len() == THROUGH_MOST.to_u64() { return .None }
         let .Some((f, from, place)) = vm.trap_known(handler, name) else { return .None }
         if f == NONE && name == A_SET && !vm.lets_define(handler) { return .None }
         levels.push((handler, target, f, from, place))
@@ -70,6 +70,8 @@ priv fn Vm.jit_go_through(mut vm: Vm, mut c: Jc, i: u64, name: u32) -> Option<Th
         }
         c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
         c.a.jcc(CC_NE, out)
+        // (one that can be called stands for something that can be)
+        if name == A_APPLY && k == 0 { c.a.cmp8_mi(mem(d, l.proxy_calls.to_i32()), 1); c.a.jcc(CC_NE, out) }
         // a revoked one has neither
         c.a.load32(h, mem(d, l.proxy_handler.to_i32()))
         c.a.cmp32_i(h, -1)
@@ -136,6 +138,60 @@ priv fn Vm.jit_call_trap(mut vm: Vm, mut c: Jc, x: Through, kind: u8, key: Value
 }
 
 const NO_OPERAND: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// So many arguments machine code puts into the list for a trap.
+priv const PROXY_ARGS: u64 = 4
+
+/// A call of the proxy in slot `base`: of its trap `apply`, or of what it stands for. NONE, with nothing done but checks, if that is for the interpreter.
+pub fn Vm.jit_call_proxy(mut vm: Vm, mut c: Jc, base: u64, argc: u64) -> u32 needs { Units } {
+    let p = vm.intr[I_ARRAY_PROTO]
+    if c.guess(base) != TY_OBJ || c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.extra > 0 || argc > PROXY_ARGS || p == NONE || c.alloc == 0 || c.l.packed == 0 { return NONE }
+    let .Some(x) = vm.jit_go_through(mut c, base, A_APPLY) else { return NONE }
+    if x.trap == NONE {
+        c.push_known(x.target_reg, x.target)
+        let order: Vec<u64> = [c.top()]
+        for i in base + 1..c.top() { order.push(i) }
+        c.trade(base, order)
+        // (from here on it is a call of that, wherever the instruction begins again)
+        c.pins = 0
+        return vm.jit_call(mut c, argc.to_u32())
+    }
+    for r in [x.trap_reg, x.handler_reg, x.target_reg] { if r != NO_REG { c.hold(r) } }
+    let fun = vm.jit_may_enter(mut c, x.trap, x.trap_reg)
+    for r in [x.trap_reg, x.handler_reg, x.target_reg] { if r != NO_REG { c.let_go(r); c.pin(r) } }
+    if (fun == NONE && c.at.base != 0) || c.failed { return NONE }
+    let first = c.slots.len()
+    if x.trap_reg == NO_REG { c.push_k(.Obj(x.trap)) } else { c.push_known(x.trap_reg, x.trap) }
+    c.push_known(x.handler_reg, x.handler)
+    c.push_known(x.target_reg, x.target)
+    c.pins = 0
+    c.extra = 3
+    let room = c.make_array(p, argc, argc)
+    let like: Vec<Value> = []
+    for j in 0..argc { c.store_cell(mem(RBP, (j * 8).to_i32()), base + 2 + j); like.push(c.slots[base + 2 + j].hint) }
+    c.push_reg(TY_OBJ, RSI)
+    c.extra = 0
+    let id = c.name_made_here(c.top())
+    c.add_fact(Fact { kind: CA_ADDR, slot: id, v: 0, r1: RBX, r2: NO_REG })
+    c.add_fact(Fact { kind: CA_ARRAY, slot: id, v: 0, r1: NO_REG, r2: NO_REG })
+    c.know_list(id, move like, room)
+    c.trade(base, [first, first + 1, first + 2, base + 1, first + 3])
+    c.op = .Call(3)
+    c.pins = 0
+    if fun == NONE { return c.call_out(3, c.call) }
+    vm.jit_go_in(mut c, fun, x.trap, 3, false, 0)
+}
+
+/// The slots from `base` on are those of `order` from here on. The others of them are not needed any more.
+priv fn Jc.trade(mut c: Jc, base: u64, order: Vec<u64>) {
+    c.uproot(c.slots.len() - base)
+    c.seen = Seen {}
+    let old = c.slots[base..c.slots.len()].to_vec()
+    let at = base
+    for j in order { c.slots[at] = old[j - base]; at += 1 }
+    for j in 0..old.len() { if !order.contains(base + j) { c.slots[at] = old[j]; at += 1 } }
+    for _ in order.len()..old.len() { c.pop() }
+}
 
 /// Pushes the object whose number is in `r`, and was `o` when this was compiled.
 priv fn Jc.push_known(mut c: Jc, r: u8, o: u32) {
