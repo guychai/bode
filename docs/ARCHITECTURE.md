@@ -379,6 +379,10 @@ A collection only marks, in a table of bits beside the objects (`vm.heap.marks`)
   all machine code, their programs ran as if there were none. Code that relies on more than the name it looked up (all names, the shape) needs `vm.watch`. A property that
   makes others move (the fourth of an array, see `append_beside`) is always a new epoch, as places are known.
 - **The tables do not move** in most programs: they get room for a million objects and strings at the start, of which only what is used takes memory (`pages_begin`); with a limit on address space, for as many as a small share of it holds.
+- **When the next collection comes** follows what lives: after twice as many allocations as there are objects left, 200,000 at least. If collections take more than a thirty-third of the time, and only then,
+  there may be up to three times as many, but no more than the free places of both tables have room for: the program had that memory already (`longer_step`).
+- **One thread marks.** Helpers were counted before they were built: on GitHub's machines (two cores with two threads each) three processes that mark at once get through 2.3 times as much as one, four
+  through 2.4 times. Marking is 5 % of the time of a large program of tsc and 7 % of prettier's, so that less than 3 % of tsc's was to be had, without what sharing the work costs.
 
 ### The limit of the heap
 
@@ -402,6 +406,7 @@ A program with a large heap spends much of its time on pages: the system makes e
 for pages of 2 MB (`madvise`) once the heap has grown by 32 MB, which halves the time in the kernel for some percent more memory. It has to ask before memory is used,
 so every 4,000 allocations there is a short stop (`stop_only`), 0.15 ms at most in Express, and one before a large source text is parsed. `vm.gc_threshold` is therefore where to stop next, and `vm.pages.due` is when
 the next collection is due: set both, with `Vm.pace`. Machine code is in large pages after its first 2 MB.
+A thread that has the next pages of the tables and the heap ready (`MADV_POPULATE_WRITE`) was tried: with large pages it saved nothing (-0.1 % of the time) and took 6 % more memory.
 The table of objects grows by moving its pages (`grow_table`), which the system only does for one mapping: so whatever is mapped or asked for on a part of it has to be made the same
 everywhere (`own_pages`), or 100 MB are copied, twice. `BODE_GC=log` says which of both happened.
 
