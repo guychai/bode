@@ -22,6 +22,8 @@ for (const [k, t] of Object.entries({ spaces: ' '.repeat(n) + 'A=1', lines: ' \n
 show('legacy lines', () => url.parse('http://' + 'a\r\n'.repeat(n / 10) + '/b').href);
 show('legacy quotes', () => url.parse('http://' + '"\n'.repeat(n)).href);
 show('names', () => require('tls').checkServerIdentity('a.b.c', { subject: { CN: 'x' }, subjectaltname: '"DNS:a", '.repeat(n) + 'DNS:a.b.c' }));
+// a text that would be too long is refused before there is memory for it
+for (const T of [Uint8Array, BigInt64Array]) show(T.name, () => { try { return new T(1e5).join('x'.repeat(1e6)).length; } catch (e) { return `${e}`; } });
 // programs with very many names in one scope
 const many = (f, join = '') => Array.from({ length: 50000 }, (_, i) => f(i)).join(join);
 show('variables', () => new Function(many((i) => `let a${i} = ${i};`) + 'return () => a1 + a49999')()());
