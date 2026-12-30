@@ -25,7 +25,7 @@ const ways = {
     lib.close();
     done(results);
   },
-  stopped() { const { lib, functions: { each } } = open(); each(lib.registerCallback(callback, (n) => [n].length), 3000, 10); }, // (C goes on to its end)
+  stopped() { const { lib, functions: { each } } = open(); each(lib.registerCallback(callback, (n) => [n].length), 3000, 10); setInterval(() => {}, 1000); }, // (C goes on to its end, and a stop that comes later still finds the thread)
   spins() { const { lib, functions: { each } } = open(); each(lib.registerCallback(callback, () => { for (;;); }), 1, 0); },
   registers() { const { lib } = open(); for (;;) lib.unregisterCallback(lib.registerCallback(callback, (n) => n)); },
   exits() { const { lib, functions: { each } } = open(); each(lib.registerCallback(callback, (n) => { if (n === 3) process.exit(4); return n; }), 10, 0); },
