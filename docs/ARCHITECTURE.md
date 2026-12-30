@@ -1590,7 +1590,7 @@ the two share a register, and what is known of the one is known of the other.
 property, a prototype's, none, a getter, the length of a typed array, or the shape that adding it leads to. The interpreter does what is not there and enters it.
 It is a cache of 4,096 places without chains; entries about prototypes hold for one `vm.epoch`, and `jit_outdate` empties it. The keys of
 dictionaries are looked through (`jit_shared_search`), and those of the prototypes above, as long as these are ordinary objects; no entry is needed for that. Symbols and numbers are names there too. A key that was put together from text is looked up among the atoms (`jit_shared_find`); all texts that
-are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well.
+are no atom share one name, `NAME_NOWHERE`, since no object can have such a property. Assignments behind the end of an array or into a hole go this way as well. The text of an index of up to eight digits is that number here, for arrays also if it is an atom.
 
 **Many computed names.** Objects that count names or gather them get these in another order each time, and each order has shapes of its own: the table forgets one before
 it is met again. Once `o[k] = v` has missed often on objects with 12 or more properties since the last collection (`jit_may_spread`), these become dictionaries, to which machine
@@ -1691,6 +1691,8 @@ part of the caller. Traces and profiles leave these stand-ins out, and so does `
 handler with a getter for it, or one that is something special itself, is for the interpreter. Without a trap the instruction goes on with the target, for data properties only, as getters see the proxy.
 An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
 `target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
+Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
