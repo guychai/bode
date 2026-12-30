@@ -1180,6 +1180,9 @@ function program(seed, keepOnly) {
 
 // ---------------------------------------------------------------- running
 
+// What Node says when no memory is left for the stack of the thread that watches over the `timeout` of node:vm: it checks only that the thread began.
+const NO_THREAD = /node::Watchdog::Watchdog\(.*\n.*Assertion failed: \(0\) == \(rc\)/;
+
 let runs = 0;
 /** Runs a program: what it prints, how it ends, and in `why` what kept it from its end, if something did. */
 function run(command, argv, mode, time = limit, piped = false) {
@@ -1197,7 +1200,7 @@ function run(command, argv, mode, time = limit, piped = false) {
       clearTimeout(timer); closeSync(fd);
       if (!piped) out = readFileSync(text, 'utf8');
       rmSync(text);
-      const why = failed ?? (late ? 'time' : signal === 'SIGKILL' ? 'killed' : (signal || code) && /out[ _]of[ _]memory|std::bad_alloc/i.test(err) ? 'memory' : undefined);
+      const why = failed ?? (late ? 'time' : signal === 'SIGKILL' ? 'killed' : (signal || code) && (/out[ _]of[ _]memory|std::bad_alloc/i.test(err) || NO_THREAD.test(err)) ? 'memory' : undefined);
       done({ out, err, end: signal ?? code, why });
     };
     child.on('error', (e) => end(null, null, e.message));
