@@ -41,10 +41,12 @@ const bad = (r) => { let i = 0; return { __proto__: Iterator.prototype, next() {
   const o = { m() {}, k: { f() {} } };
   class K { constructor() {} }
   class L extends K { constructor(x) { super(...x); } t(x) { super.toString(...x); } }
+  const use = () => use;
   const cases = [
     [(x) => Math.max(...x), 'Math.max'], [(x) => new Array(...x), 'Array'], [(x) => ((...a) => a)(...x), '(intermediate value)(intermediate value)'], [(x) => o.m(...x), 'o.m'],
     [(x) => o.k.f(1, ...x), 'o.k.f'], [(x) => o['m'](...x), 'o.m'], [(x) => new L(x), 'super'], [(x) => new K(...x), 'K'], [(x) => o?.m(...x), 'o?.m'], [(x) => new (class {})(...x), '(intermediate value)'],
     [(x) => L.prototype.t(x), '(intermediate value).toString'], [(x) => o.m(o.k.f(...x)), 'o.k.f'], [(x) => o.m(...o.k.f(...x)), 'o.k.f'], [(x) => 'a'.at(...x), '"a".at'],
+    [(x) => ((a) => a)(...x), '(intermediate value)'], [(x) => (({ a }) => a)(...x), '(intermediate value)(intermediate value)'], [(x) => use`a`(...x), 'use(...)'], [(x) => (o.q = use)(...x), 'o.q'], [(x) => `${1}`.at(...x), '1.at'], [(x) => `a`.at(...x), '"a".at'],
     [(x) => o.k.f(...x, ...x), 'number 3'], [(x) => o.m(...x, 2), 'number 3'], [(x) => new K(...x, 2), 'number 3'], [(x) => eval(...x), 'number 3'],
   ];
   for (const [f, t] of cases) for (let i = 0; i < 30; i++) assert.strictEqual(text(() => f(no())), `TypeError: ${t} is not a function`);
@@ -77,5 +79,16 @@ for (const r of [1, undefined, null, 'a']) {
     [() => Object.fromEntries([0]), 'TypeError: Iterator value 0 is not an entry object'], [() => Object.fromEntries('é'), 'TypeError: Iterator value é is not an entry object'],
     [() => Object.fromEntries([Symbol('a')]), 'TypeError: Iterator value Symbol(a) is not an entry object'],
   ]) assert.strictEqual(text(f), t);
+}
+// what is called, or is not iterable, where it is something else than a name
+{
+  const use = () => use, x = 1, o = {};
+  let q;
+  for (const [f, t] of [
+    [() => `abc`.zz(), '"abc".zz is not a function'], [() => `a${x}b${o.z}`.zz(), 'xo.z.zz is not a function'], [() => (q = 1)(), 'q is not a function'], [() => (o[x] = 1)(), 'o[x] is not a function'],
+    [() => ([q] = [1])(), '[q] is not a function'], [() => use`a``b`.c(), 'use(...)(...).c is not a function'], [() => String.raw`a`(), 'String.raw(...) is not a function'], [() => (async ({ a }) => a).x(), '(intermediate value)(intermediate value).x is not a function'],
+    [() => { for (const a of q = 1); }, 'q is not iterable'], [() => { for (const a of use`a`); }, 'use is not a function or its return value is not iterable'], [() => new (q = 5)(), 'q is not a constructor'],
+    [() => { const { a } = `${null}`.b; }, "Cannot destructure property 'a' of 'null.b' as it is undefined."],
+  ]) assert.strictEqual(text(f), `TypeError: ${t}`);
 }
 console.log('ok');

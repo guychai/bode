@@ -44,6 +44,14 @@ many((i) => assert.deepStrictEqual(omit([5, 6], i & 1 ? 1 : '0'), i & 1 ? [6, '0
 many((i) => { say.length = 0; const { [key]: v, ...r } = src; assert.deepStrictEqual(say, ['key']); assert.strictEqual(shown(r), v === 1 ? 'b:2:111 c:4:111 Symbol(s):3:111' : 'a:1:111 c:4:111 Symbol(s):3:111'); });
 many((i) => { const { a: { [K[i & 1]]: x, ...p }, [`${'n'}${'p'}`]: y, ...q } = { a: { a: 1, b: 2 }, np: 5, z: i }; assert.deepStrictEqual([x, p, y, q], [1 + (i & 1), i & 1 ? { a: 1 } : { b: 2 }, 5, { z: i }]); });
 many((i) => { let x, r; ({ [K[i & 1]]: x, ...r } = src); assert.strictEqual(x, 1 + (i & 1)); ({ [K[i & 1]]: x = r, ...r.rest } = {}); assert.strictEqual(x, r); assert.deepStrictEqual(r.rest, {}); });
+// options of several shapes that are spread, among them what is no plain object, and rests by several keys
+const forms = [{ a: 1 }, { b: 1, a: 2 }, { [S]: 1, a: 3 }, { c: 1, d: 2, e: 3, a: 4, f: 5, g: 6 }, Object.assign(() => 1, { a: 5 }), Object.assign([7], { a: 6 }), Object.create({ z: 1 }, { a: { value: 7, enumerable: true }, h: { value: 1 } }), { get a() { return 8; } }, new (class { a = 9; })(), null, 'x'];
+for (const m of [2, 3, 4, forms.length]) many((i) => {
+  const o = forms[i % m], n = i % m, r = { x: i, ...o, y: 2 };
+  assert.strictEqual(r.a, [1, 2, 3, 4, 5, 6, 7, 8, 9][n]); assert.strictEqual(r.x + r.y, i + 2); assert.strictEqual(r.h, undefined);
+  assert.strictEqual(shown({ ...o }), ['a:1:111', 'b:1:111 a:2:111', 'a:3:111 Symbol(s):1:111', 'c:1:111 d:2:111 e:3:111 a:4:111 f:5:111 g:6:111', 'a:5:111', '0:7:111 a:6:111', 'a:7:111', 'a:8:111', 'a:9:111', '', '0:x:111'][n]);
+  assert.strictEqual(Object.keys({ a: 0, ...o, ...forms[(i >> 3) % m] }).length >= 1, true);
+});
 const seen = (function* () { for (;;) { const { [yield 1]: v, ...r } = yield 2; yield shown(r) + v; } })();
 many((i) => { assert.strictEqual(seen.next().value, 2); assert.strictEqual(seen.next(src).value, 1); assert.strictEqual(seen.next(i & 1 ? S : 'a').value, i & 1 ? 'a:1:111 b:2:111 c:4:1113' : 'b:2:111 c:4:111 Symbol(s):3:1111'); }, 600);
 class Priv { #p = 1; a = 2; [S] = 3; static has(o) { return #p in o; } }
