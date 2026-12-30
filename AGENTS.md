@@ -98,6 +98,7 @@ node tools/bigintfuzz.mjs                                 # random BigInts of al
 node tools/zlibfuzz.mjs                                   # what deflate and gzip give with all settings, likewise; after changes of src/node_deflate.blood or src/node_zlib.blood
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
+node tools/exittest.mjs                                   # what leaves machine code each time and never gets better code, which only takes time and fails no other test; what stays so is in tests/exits/stays.txt with the reason; after changes of the JIT
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
 node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 node tools/urlfuzz.mjs                                    # random URLs, host names and query strings, likewise; after any change of lib/url.js, lib/querystring.js, lib/internal/url.js or idna.js
