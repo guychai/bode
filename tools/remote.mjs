@@ -40,7 +40,8 @@ if (!run) {
   console.log(`run ${run}`);
 }
 let state;
-do { await sleep(15000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
+// (all who wait share one limit of requests an hour)
+do { await sleep(60000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
 const repo = await out('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']);
 for (const job of state.jobs) {
   if (job.conclusion === 'skipped' || (job.name === 'build' && job.conclusion === 'success')) continue;
