@@ -45,6 +45,58 @@ pub struct Scope {
     start: u32 = 0
     /// Its entry in the notes for functions that wait (defer.blood).
     noted: u32 = 4294967295
+    /// Of a scope with many bindings: where each is in the list, plus one, by a hash of its name (`Scope.find`); and how many the list had then.
+    places: Vec<u32> = []
+    placed: u64 = 0
+}
+
+/// With fewer bindings than this a scope is looked through. TypeScript's own one has thirteen thousand.
+priv const WIDE_SCOPE: u64 = 32
+
+@inline
+priv fn scope_hash(name: u32) -> u64 { name.to_u64().wrapping_mul(0x9E3779B97F4A7C15) >> 32 }
+
+/// Where the first binding called `name` is, or NONE.
+pub fn Scope.find(s: Scope, name: u32) -> u32 {
+    let n = s.places.len()
+    // (whoever adds or renames one without `add` finds them one after the other)
+    if n == 0 || s.placed != s.bindings.len() {
+        for i in 0..s.bindings.len() { if s.bindings[i].name == name { return i.to_u32() } }
+        return NONE
+    }
+    let at = scope_hash(name) & (n - 1)
+    loop {
+        let i = s.places[at]
+        if i == 0 { return NONE }
+        if s.bindings[(i - 1).to_u64()].name == name { return i - 1 }
+        at = (at + 1) & (n - 1)
+    }
+}
+
+/// Adds a binding.
+pub fn Scope.add(mut s: Scope, b: Binding) {
+    let n = s.bindings.len()
+    s.bindings.push(b)
+    if n < WIDE_SCOPE { return }
+    if s.placed != n || (n + 1) * 2 > s.places.len() {
+        let size: u64 = 128
+        while size < (n + 1) * 4 { size *= 2 }
+        s.places = Vec.filled(size, 0u32)
+        for i in 0..n { s.put_place(i) }
+    }
+    s.put_place(n)
+    s.placed = n + 1
+}
+
+/// Notes the place of binding `i`, unless one before it has that name.
+priv fn Scope.put_place(mut s: Scope, i: u64) {
+    let (n, name) = (s.places.len(), s.bindings[i].name)
+    let at = scope_hash(name) & (n - 1)
+    while s.places[at] != 0 {
+        if s.bindings[(s.places[at] - 1).to_u64()].name == name { return }
+        at = (at + 1) & (n - 1)
+    }
+    s.places[at] = (i + 1).to_u32()
 }
 
 @derive(Copy)
@@ -220,7 +272,9 @@ pub fn new_compiler(mut vm: Vm, move ast: Ast, script: u32) -> Compiler {
 
 /// Interns the strings of the tree that have no atom yet, and the keys that are numbers in the nodes from `from` on.
 pub fn Compiler.add_atoms(mut c: Compiler, mut vm: Vm, from: u64, keep: bool) {
-    for i in c.atoms.len()..c.ast.pool.count() {
+    let (first, count) = (c.atoms.len(), c.ast.pool.count())
+    for i in first..count {
+        if (i - first) % NAMES_AHEAD == 0 { vm.names_ahead(c.ast.pool.hashes.view_of()[i..std.num.min(i + NAMES_AHEAD, count)]) }
         let a = vm.intern_text(c.ast.pool.get(i.to_u32()), c.ast.pool.hashes[i])
         if keep { vm.keep_atom(a) }
         c.atoms.push(a)
@@ -538,9 +592,8 @@ pub fn Compiler.push_scope(mut c: Compiler, is_func: bool) {
 /// Declares a binding in the innermost scope (no-op if it already exists there).
 pub fn Compiler.declare(mut c: Compiler, name: u32, kind: u8) -> Binding {
     let si = c.scopes.len() - 1
-    for b in c.scopes[si].bindings {
-        if b.name == name { return b }
-    }
+    let had = c.scopes[si].find(name)
+    if had != NONE { return c.scopes[si].bindings[had.to_u64()] }
     let fi = c.fns.len() - 1
     let captured = c.fns[fi].captured.contains(name) || c.fns[fi].captured.contains(NONE) || c.fns[fi].has_eval
     let b = Binding { name, kind, is_env: captured, slot: 0 }
@@ -552,7 +605,7 @@ pub fn Compiler.declare(mut c: Compiler, name: u32, kind: u8) -> Binding {
         b.slot = c.fns[fi].nlocals
         c.fns[fi].nlocals += 1
     }
-    c.scopes[si].bindings.push(b)
+    c.scopes[si].add(b)
     b
 }
 
@@ -569,17 +622,16 @@ pub fn Compiler.resolve(c: Compiler, name: u32) -> Loc {
     let cur_fn = (c.fns.len() - 1).to_u32()
     for k in 0..n {
         let si = n - 1 - k
-        let s = c.scopes[si]
-        for b in s.bindings {
-            if b.name == name {
-                if b.is_env { return .Env { hops, slot: b.slot, kind: b.kind } }
-                if s.fn_index == cur_fn { return .Local { slot: b.slot, kind: b.kind } }
-                // Uncaptured binding of an outer function: cannot be referenced (capture analysis
-                // is by name, so this does not happen); fall through to global.
-                return .Global
-            }
+        let i = c.scopes[si].find(name)
+        if i != NONE {
+            let b = c.scopes[si].bindings[i.to_u64()]
+            if b.is_env { return .Env { hops, slot: b.slot, kind: b.kind } }
+            if c.scopes[si].fn_index == cur_fn { return .Local { slot: b.slot, kind: b.kind } }
+            // Uncaptured binding of an outer function: cannot be referenced (capture analysis
+            // is by name, so this does not happen); fall through to global.
+            return .Global
         }
-        if s.has_env { hops += 1 }
+        if c.scopes[si].has_env { hops += 1 }
     }
     .Global
 }
@@ -675,8 +727,7 @@ pub fn Compiler.emit_init_name(mut c: Compiler, name: u32) {
 /// Top-level script let/const/class names are recorded in the outermost scope as globals.
 priv fn Compiler.is_global_lex(c: Compiler, name: u32) -> bool {
     if c.scopes.len() == 0 { return false }
-    for b in c.scopes[0].bindings { if b.name == name { return false } }
-    true
+    c.scopes[0].find(name) == NONE
 }
 
 /// Emits PushEnv for the innermost scope if it has an environment, and TDZ initialization.
@@ -985,7 +1036,7 @@ pub fn Compiler.compile_function(mut c: Compiler, fi: u32) -> u32 needs { Stack 
     // Named function expression: its own name, unless shadowed by params/vars/etc.
     if callee_name != NONE {
         let exists = false
-        for b in c.scopes[fsi].bindings { if b.name == callee_name { exists = true } }
+        if c.scopes[fsi].find(callee_name) != NONE { exists = true }
         if !exists { let _ = c.declare(callee_name, BK_CALLEE) }
     }
     c.class_fn_declare(f.kind)
