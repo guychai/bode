@@ -1906,6 +1906,14 @@ another. Arrays made here have their elements followed (`CA_LIST`), so a literal
 A number in a fact must mean the same in every piece of code of a function, since a later piece goes on in versions of earlier ones: for an array made here that is its
 length and room (`Fact.says`), and not which of `Jc.lists` it is, which ends with the piece.
 
+**Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
+- *Objects that are never made*, as nothing outside the function sees them: at most 2 % of the objects made in babel and eslint, 6 % in tsc and webpack, 17 % in prettier; at 11 ns each that is 0.3 % of the
+  time at best. Node without its own escape analysis allocates 3 to 20 % more in these programs and takes the same time.
+- *Closures that are never stored*: 14 ns each (Node 9 to 11), 0.4 to 0.7 % of the time.
+- *Property access where many shapes arrive*: 64 to 93 % of the looks into `vm.jit.places` come from places that met more than 8 shapes, and 99.6 to 99.9 % of them find their entry. A loop that reads one
+  property of 2 to 32 shapes takes 2.0 ns a round, of one shape 1.7 (Node 0.9 to 3.9, and 0.7). All instructions of properties together are roughly 13 % of the time in eslint, babel and prettier and 6 %
+  in tsc. These shares are from samples of the program counter and rough; misses of the cache were not counted.
+
 **Checking what is believed.** Most faults of the JIT are a belief that is no longer so: a fact that somebody forgot to end, a register that has something else, a local that is still
 read. They do harm only in the rare program where all comes together, and then far from the cause. With `BODE_JIT=check` machine code calls `jit_verify` (`jit_check.blood`) where a piece or a
 way begins, on every way into a version, and after each instruction that wrote into an object; with `check:2` before every instruction. It compares each slot, copy, constant and fact with
@@ -2099,6 +2107,7 @@ the same for patterns that look around and can match nothing (`RxProg.halves`). 
 
 `--jitless` turns it off, as does `BODE_JIT=off`. `BODE_JIT=always` compiles everything at its first use, `count` makes code that pauses, and `log` prints
 what is compiled and at the end which exits were taken most. `node tools/jitfuzz.mjs` runs random programs in these ways, also with `check`, and in Node, and compares.
+A place that leaves machine code each time gives right values, and only the time shows it: `node tools/exittest.mjs` counts the exits of some 280 small functions and compares them with `tests/exits/stays.txt`.
 When a program goes wrong only with the JIT, `node tools/jitbisect.mjs -- program.js` finds the piece of code to blame: a number in
 `BODE_JIT` is how many may be made. `map` prints address and length of each piece, for a profiler.
 

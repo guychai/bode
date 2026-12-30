@@ -4,6 +4,26 @@ Taken on 2026-12-28 on a virtual machine with 4 processors that others used too,
 Node is 26. `tsc` checks a small project, `tsc-big` compiles the source of rxjs, `css` is sass, postcss and others together, `misc` a
 handful of small libraries, the ones with `-big` work on the source of a large file.
 
+## Against Node, 2026-12-30
+
+`main` at 1ea59c69 against Node 26.15.1 on machines of GitHub that did nothing else (run 52823442939, `tools/bench/programs.mjs`): seconds of CPU time and of elapsed time, the least of 5 to 7 rounds
+taken in turns. bode works on one thread; V8 collects and compiles on others, so its elapsed time is shorter than its CPU time.
+
+| Program | CPU, Node | CPU, bode | | Elapsed, Node | Elapsed, bode | |
+|---|---|---|---|---|---|---|
+| ESLint on large files | 1.15 | 0.79 | 0.63 | 0.61 | 0.79 | 1.3 |
+| tsc, one file | 1.40 | 0.92 | 0.66 | 0.62 | 0.92 | 1.5 |
+| Babel on large files | 0.89 | 0.60 | 0.68 | 0.46 | 0.60 | 1.3 |
+| a server and its client | 4.22 | 3.34 | 0.79 | 2.58 | 3.13 | 1.2 |
+| Prettier on large files | 1.34 | 1.15 | 0.87 | 0.67 | 1.15 | 1.7 |
+| Jest | 0.49 | 0.43 | 0.88 | 0.39 | 0.43 | 1.1 |
+| PostCSS and others | 0.70 | 0.62 | 0.88 | 0.52 | 0.63 | 1.2 |
+| webpack | 2.08 | 1.98 | 0.95 | 1.09 | 1.89 | 1.7 |
+| tsc, large | 3.56 | 3.45 | 0.97 | 1.77 | 3.45 | 1.9 |
+| jsdom | 0.49 | 0.51 | 1.06 | 0.39 | 0.51 | 1.3 |
+
+The columns without a name are bode's time over Node's: for CPU time from the medians, so not quite what the seconds give, for elapsed time from the seconds. What follows was measured earlier.
+
 | Program | bode s | Node s | ratio | bode MB | Node MB |
 |---|---|---|---|---|---|
 | tsc | 2.14 | 1.46 | 1.47 | 349 | 222 |
