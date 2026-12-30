@@ -68,14 +68,16 @@ const ready = async (w) => { assert.strictEqual((await once(w, 'message'))[0], '
   assert.throws(() => many.postMessage(1), { name: 'InvalidStateError' });
 
   // things with descriptors and without, and somebody who never reads them
-  const [things, deaf] = await Promise.all([ready(start('things')), ready(start('deaf'))]);
-  const c = new BroadcastChannel('things'), shared = new SharedArrayBuffer(8), key = require('node:crypto').createSecretKey(Buffer.from('secret'));
+  // (Node sends keys and blobs only where a single other channel listens)
+  const things = await ready(start('things')), c = new BroadcastChannel('things'), shared = new SharedArrayBuffer(8), key = require('node:crypto').createSecretKey(Buffer.from('secret'));
   c.postMessage({ big: new Uint8Array(100000).fill(7), map: new Map([['a', 1n]]), key, blob: new Blob(['text']), shared });
   assert.deepStrictEqual((await once(things, 'message'))[0], [100000, 7, 1n, 'secret', 'text', 0]);
   assert.strictEqual(new Int32Array(shared)[0], 1);
   assert.throws(() => c.postMessage(() => {}), { name: 'DataCloneError' });
-  deaf.postMessage('end');
-  await once(deaf, 'exit');
+  const deaf = await Promise.all([1, 2].map(() => ready(start('deaf'))));
+  for (let i = 0; i < 300; i++) c.postMessage({ shared, i });
+  for (const w of deaf) w.postMessage('end');
+  await Promise.all(deaf.map((w) => once(w, 'exit')));
   c.postMessage({ shared }); // nobody is there
   c.close();
 
