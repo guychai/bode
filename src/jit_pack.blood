@@ -3,7 +3,7 @@
 /// TypeScript's compiler has 53 MB of machine code after a large project, and of 200,000 ways 1 in 10 is ever taken. As structs, ways and copies took 270 MB: a slot 24
 /// bytes, a fact 20, a copy of a function 16 for each instruction. Here a slot takes about 5 bytes and a fact 6. Only what the present piece needs is unpacked:
 /// - a way when it is made (`WayTable.read`),
-/// - the functions around that way (`Vm.jit_open_body`), until the piece ends (`Jc.close_bodies`),
+/// - the functions around that way (`Vm.jit_open_body`), until there is a piece for another function (`Vm.jit_turn_of`),
 /// - of a version what it expects, when a path comes to its instruction (`JitFun.open`).
 /// Numbers are written as in jit_exits.blood. What is known of objects by name is not kept, as it may be gone by then: scopes, and `this` of arrow functions.
 namespace bode
@@ -293,10 +293,11 @@ pub fn JitFun.open(mut f: JitFun, v: u64) -> u64 {
 
 /// Packs what is new, and forgets what was unpacked.
 pub fn JitFun.close(mut f: JitFun) {
-    for s in f.states {
-        let v = s.version.to_u64()
-        // (versions of a piece that never came to be are gone)
-        if v >= f.versions.len() { continue }
+    for j in 0..f.states.len() {
+        let v = f.states[j].version.to_u64()
+        // (versions of a piece that never came to be are gone, and others may have their numbers)
+        if v >= f.versions.len() || f.versions[v].open != j.to_u32() { continue }
+        let s = std.mem.replace(mut f.states[j], State { version: 0, slots: [], facts: [], tries: [] })
         f.versions[v].open = NONE
         if f.versions[v].at != NONE { continue }
         f.versions[v].at = f.packed.len().to_u32()
@@ -330,13 +331,13 @@ pub fn place_of_const(mut ks: Vec<Value>, k: Value) -> u32 {
 
 // ---------------------------------------------------------------- functions that are part of others
 
-/// A function that is part of another one's code. While a piece is made in which it plays a part it is unpacked, at `open` in `Jc.opened`. The first of `Jc.bodies` is the function itself.
+/// A function that is part of another one's code. Once a piece is made in which it plays a part it is unpacked, at `open` in `Jc.opened`. The first of `Jc.bodies` is the function itself.
 pub struct Body {
     proto: u32 = 0
     /// Where the original is in `JitState.funs`. All that is not kept here is as it is there.
     fun: u32 = 0
     open: u32 = NONE
-    /// `JitFun.ways`, `seams` and `notes`.
+    /// `JitFun.ways`, `seams` and `notes`, also while it is unpacked.
     marks: Vec<u8> = []
     versions: Vec<Version> = []
     packed: Vec<u8> = []
@@ -374,44 +375,57 @@ pub fn Vm.jit_open_body(vm: Vm, mut c: Jc, k: u32) {
     let n = vm.jit.funs[fun].heads.len()
     let ways: Vec<u8> = Vec.with_capacity(vm.jit.funs[fun].ways.len())
     let seams: Vec<bool> = Vec.filled(vm.jit.funs[fun].seams.len(), false)
-    let marks = std.mem.take(mut c.bodies[k].marks)
     let at: u64 = 0
     while ways.len() < vm.jit.funs[fun].ways.len() {
-        let x = read_num(marks, mut at)
+        let x = read_num(c.bodies[k].marks, mut at)
         for _ in 0..x / 8 { if x & 4 != 0 { seams[ways.len()] = true }; ways.push((x & 3).to_u8()) }
     }
     let notes: Vec<u16> = Vec.filled(n, 0u16)
     let i: u64 = 0
     loop {
-        let gap = read_num(marks, mut at).to_u64()
+        let gap = read_num(c.bodies[k].marks, mut at).to_u64()
         if gap == 0 { break }
         i = i + gap - 1
-        notes[i] = read_num(marks, mut at).to_u16()
+        notes[i] = read_num(c.bodies[k].marks, mut at).to_u16()
     }
     let versions = std.mem.take(mut c.bodies[k].versions)
     let heads: Vec<u32> = Vec.filled(n, NONE)
     for v in 0..versions.len() { heads[versions[v].pc.to_u64()] = v.to_u32() }
     c.bodies[k].open = c.opened.len().to_u32()
     c.opened.push(JitFun {
-        ways, seams, notes, heads, versions, packed: std.mem.take(mut c.bodies[k].packed), ks: std.mem.take(mut c.bodies[k].ks), states: [], entries: [], bodies: [],
+        ways, seams, notes, heads, versions, packed: std.mem.take(mut c.bodies[k].packed), ks: std.mem.take(mut c.bodies[k].ks), states: [], entries: [], bodies: [], opened: [], changed: false,
         loops: vm.jit.funs[fun].loops.clone(), live: vm.jit.funs[fun].live.clone(), ..vm.jit.funs[fun]
     })
 }
 
-/// Packs the functions again that this piece had to do with, except for itself.
-pub fn Jc.close_bodies(mut c: Jc) {
-    for k in 1..c.bodies.len() {
-        if c.bodies[k].open == NONE { continue }
-        let f = std.mem.replace(mut c.opened[c.bodies[k].open.to_u64()], empty_fun())
-        f.close()
-        c.bodies[k].open = NONE
-        c.bodies[k].marks = pack_marks(f)
-        c.bodies[k].versions = f.versions
-        c.bodies[k].packed = f.packed
-        c.bodies[k].ks = f.ks
+/// Packs all that is unpacked of a function and of those that are part of its code.
+priv fn JitFun.close_all(mut f: JitFun) {
+    for k in 0..f.bodies.len() {
+        if f.bodies[k].open == NONE { continue }
+        let i = std.mem.replace(mut f.bodies[k].open, NONE).to_u64()
+        // (the first is the function itself)
+        if k == 0 { continue }
+        let b = std.mem.replace(mut f.opened[i], empty_fun())
+        b.close()
+        if b.changed || f.bodies[k].marks.len() == 0 { f.bodies[k].marks = pack_marks(b) }
+        f.bodies[k].versions = b.versions
+        f.bodies[k].packed = b.packed
+        f.bodies[k].ks = b.ks
     }
-    c.bodies[0].open = NONE
+    f.opened = []
+    f.close()
 }
+
+/// The next piece is for function `fun`. Every second one is for the same function as the one before: what is unpacked stays so until it is another one's turn.
+pub fn Vm.jit_turn_of(mut vm: Vm, fun: u32) {
+    let was = vm.jit.unpacked
+    if was == fun && vm.jit.funs[fun.to_u64()].opened.len() < OPENED_MOST { return }
+    if was != NONE { vm.jit.funs[was.to_u64()].close_all() }
+    vm.jit.unpacked = fun
+}
+
+/// So many functions stay unpacked at most.
+const OPENED_MOST: u64 = 64
 
 test "slots, facts and levels come out as they went in" {
     let slots: [LateSlot; 5] = [
