@@ -68,8 +68,7 @@ async function changer(port, nth) {
   for (const [ciphers, maxVersion] of [['AES128-CCM', 'TLSv1.2'], ['AES256-CCM8:@SECLEVEL=0', 'TLSv1.2'], ['TLS_AES_128_CCM_SHA256', 'TLSv1.3']]) {
     const strict = await listen({ ciphers: maxVersion === 'TLSv1.3' ? ciphers : kAny }, (s) => s.on('error', () => {}).pipe(s));
     const proxy = await changer(strict.address().port, maxVersion === 'TLSv1.3' ? 1 : 2);
-    // the second is what OpenSSL says where its cipher fails before it has a look at the tag
-    assert.match(await connect(proxy.address().port, { ciphers, maxVersion }, data), /^ERR_SSL_(DECRYPTION_FAILED_OR_BAD_RECORD_MAC|CIPHER_OPERATION_FAILED)$/, ciphers);
+    assert.strictEqual(await connect(proxy.address().port, { ciphers, maxVersion }, data), 'ERR_SSL_CIPHER_OPERATION_FAILED', ciphers);
     proxy.close(); strict.close();
   }
 
