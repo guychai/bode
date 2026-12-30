@@ -12,6 +12,7 @@ pub fn Vm.maybe_gc(mut vm: Vm) needs { Io } {
 pub fn Vm.gc(mut vm: Vm) needs { Io } {
     let work: Vec<Value> = []
     let start = vm.gc_clock()
+    let (began, had) = (thread_ns(), vm.objects_in_use())
     vm.node.last_read = LastRead {}
     // (for a snapshot nothing depends on what lies on the stack, which is not the same each time)
     if !vm.tidy.off { vm.stack_numbers() }
@@ -20,6 +21,7 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     // the frequent small collections of V8 let WeakRefs keep what they refer to: programs hold things that way which they ask for again soon, such as sessions of TLS
     if vm.heap.exact || vm.tidy.wanted { vm.fresh.clear() }
     vm.heap_begin()
+    let texts = vm.strs.len() - vm.free_strs.len()
     if vm.tidy.mixed { vm.tidy.always = !vm.tidy.always }
     vm.tidy.on = vm.tidy_due()
     if vm.tidy.on { vm.tidy_begin() } else if !vm.tidy.off { vm.pin_stack() }
@@ -90,7 +92,10 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.let_go_trees()
     // grow the threshold with the live heap and the native stack, which was looked through as well, so collection stays proportional
     let t = (in_use + lists) * 2 + (vm.stack_top - std.num.min(vm.stack_top, stack_here())) / 128
-    let step = if vm.tidy.pace > 0 { vm.tidy.pace } else if t < 200000 { 200000 } else { t }
+    let least = if t < 200000 { 200000 } else { t }
+    let made = had - std.num.min(had, vm.heap.lived)
+    let step = if vm.tidy.pace > 0 { vm.tidy.pace } else { vm.longer_step(least, live, made, texts, since, began) }
+    vm.heap.lived = live
     vm.pace(step)
     if vm.heap_limit > 0 || vm.pages.limit != NO_LIMIT {
         // strings are counted while they are swept. Before that this is the most that they can be: long ones count as many allocations
@@ -109,6 +114,25 @@ pub fn Vm.gc(mut vm: Vm) needs { Io } {
     vm.heap_paced(vm.pages.due)
     vm.gc_says([start, marked, swept, read, done, vm.gc_clock()], live, tidied)
 }
+
+/// How many allocations there may be until the next collection, at least `step`. Where collections take much of the time, as when a program goes through one thing after the other
+/// and keeps little, there may be as many as fit into the places that the tables have already: a program that needed them once has that memory anyway. `live` objects are left; between this
+/// collection, which began at `began`, and the one before `made` were made with `since` allocations, and there were `texts` strings before this one.
+priv fn Vm.longer_step(mut vm: Vm, step: u64, live: u64, made: u64, texts: u64, since: u64, began: u64) -> u64 needs { Io } {
+    let now = thread_ns()
+    let (took, last) = (now - began, vm.heap.last_end)
+    vm.heap.last_end = now
+    // (a heap that was copied into another thread brings a time of the first one along)
+    if vm.heap.exact || last == 0 || last > began || took * COSTS_MUCH < began - last || made == 0 || since <= made { return step }
+    // (what is no object counts as a string)
+    let others = since - made
+    let objs = (vm.objs.len() - live) * since / made
+    let strs = std.num.min(vm.strs.len(), vm.strs.len() + others - std.num.min(texts, vm.strs.len() + others)) * since / others
+    std.num.clamp(std.num.min(objs, strs), step, step * LONGEST_STEP)
+}
+/// A collection costs much if it takes more than one part in so many of the time.
+const COSTS_MUCH: u64 = 33
+const LONGEST_STEP: u64 = 3
 
 /// A collection that frees all it can, for those who ask for one.
 pub fn Vm.full_gc(mut vm: Vm) needs { Io } {
@@ -247,8 +271,7 @@ pub fn Vm.mark_value(mut vm: Vm, v: Value, mut work: Vec<Value>) {
 }
 
 pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
-    // a tidy collection also notes which code and names are in use, which machine code does not
-    if vm.jit.mark != 0 && !vm.tidy.on { vm.jit_mark(mut work); return }
+    if vm.jit.mark != 0 { vm.jit_mark(mut work); return }
     while work.len() > 0 {
         let v = work.pop() ?? .Undef
         match v {
@@ -268,7 +291,6 @@ pub fn Vm.mark_drain(mut vm: Vm, mut work: Vec<Value>) needs { Io } {
                     .MapData { weak: true, .. } | .WeakRef(_) => { vm.weak_holders.push(o); vm.mark_kind(o, mut work) },
                     _ => vm.mark_kind(o, mut work),
                 }
-                if vm.tidy.on { vm.tidy_look(oi) }
                 if vm.realms.len() > 1 { vm.mark_realm_of(oi, mut work) }
             },
             _ => {},
