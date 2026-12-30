@@ -6,21 +6,22 @@ handful of small libraries, the ones with `-big` work on the source of a large f
 
 ## Against Node, 2026-12-30
 
-`main` at 1ea59c69 against Node 26.15.1 on machines of GitHub that did nothing else (run 52823442939, `tools/bench/programs.mjs`): seconds of CPU time and of elapsed time, the least of 5 to 7 rounds
-taken in turns. bode works on one thread; V8 collects and compiles on others, so its elapsed time is shorter than its CPU time.
+`main` at 54e8c343 against Node 26.15.1 on machines of GitHub that did nothing else (run 52854530727, `tools/bench/programs.mjs`): seconds of CPU time and of elapsed time, the least of 7 or 9 rounds
+taken in turns. bode works on one thread; V8 collects and compiles on others, so its elapsed time is shorter than its CPU time. The programs ran on several machines: compare within a row, not between rows.
 
 | Program | CPU, Node | CPU, bode | | Elapsed, Node | Elapsed, bode | |
 |---|---|---|---|---|---|---|
-| ESLint on large files | 1.15 | 0.79 | 0.63 | 0.61 | 0.79 | 1.3 |
-| tsc, one file | 1.40 | 0.92 | 0.66 | 0.62 | 0.92 | 1.5 |
-| Babel on large files | 0.89 | 0.60 | 0.68 | 0.46 | 0.60 | 1.3 |
-| a server and its client | 4.22 | 3.34 | 0.79 | 2.58 | 3.13 | 1.2 |
-| Prettier on large files | 1.34 | 1.15 | 0.87 | 0.67 | 1.15 | 1.7 |
-| Jest | 0.49 | 0.43 | 0.88 | 0.39 | 0.43 | 1.1 |
-| PostCSS and others | 0.70 | 0.62 | 0.88 | 0.52 | 0.63 | 1.2 |
-| webpack | 2.08 | 1.98 | 0.95 | 1.09 | 1.89 | 1.7 |
-| tsc, large | 3.56 | 3.45 | 0.97 | 1.77 | 3.45 | 1.9 |
-| jsdom | 0.49 | 0.51 | 1.06 | 0.39 | 0.51 | 1.3 |
+| ESLint on large files | 1.95 | 1.19 | 0.61 | 0.98 | 1.19 | 1.2 |
+| tsc, one file | 1.19 | 0.80 | 0.65 | 0.56 | 0.80 | 1.4 |
+| Babel on large files | 1.39 | 0.89 | 0.65 | 0.73 | 0.90 | 1.2 |
+| Zod, RxJS and others | 0.79 | 0.57 | 0.72 | 0.66 | 0.57 | 0.9 |
+| a server and its client | 3.52 | 2.75 | 0.78 | 2.07 | 2.52 | 1.2 |
+| Prettier on large files | 1.60 | 1.24 | 0.81 | 0.77 | 1.24 | 1.6 |
+| Jest | 0.44 | 0.37 | 0.83 | 0.36 | 0.37 | 1.0 |
+| webpack | 2.09 | 1.79 | 0.85 | 1.10 | 1.70 | 1.5 |
+| PostCSS and others | 0.72 | 0.62 | 0.86 | 0.53 | 0.62 | 1.2 |
+| jsdom | 0.76 | 0.66 | 0.88 | 0.63 | 0.66 | 1.0 |
+| tsc, large | 3.05 | 2.95 | 0.97 | 1.56 | 2.95 | 1.9 |
 
 The columns without a name are bode's time over Node's: for CPU time from the medians, so not quite what the seconds give, for elapsed time from the seconds. What follows was measured earlier.
 
