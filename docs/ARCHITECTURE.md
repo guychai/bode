@@ -1282,13 +1282,17 @@ of the library is all that depends on the processor (`Shim.x64`); the rest of th
 | `napi_values`, `napi_objects`, `napi_buffers` | The functions, checking in the order Node does |
 | `napi_async.blood` | Asynchronous work, thread-safe functions, cleanup hooks: the main thread's side |
 | `napi_process.blood` | What the process has once for all engines, who owns the rest, and the end of an engine |
-| `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex |
+| `napi_threads.blood` | What other threads may call. Exported to C, knows only blocks of C memory with a mutex. References counted there (WebRTC does it) are noted, and the engine takes the notes over before it looks at a count or collects |
 | `napi_sys.blood` | The functions of libc used, reading and writing at addresses |
 
 Rules:
 
 - **Nothing an addon holds is an address of ours.** A `napi_value` is a place in the table of handles, a `napi_ref` a place
   with a generation. A wrong one gets `napi_invalid_arg`. (An address that should be the addon's own is believed.)
+- **What addons read behind the API.** koffi looks into the `napi_callback_info` for V8's arguments, and finds the arguments of a call from the first one. So the
+  information is a place in a block that can be read and leads to zeros (`napi_info`), and `napi_get_cb_info` puts all arguments side by side, whatever they
+  are and however many were asked for (`napi_place`). Addons made with napi-rs 1 name their asynchronous work by the address of a text instead of a value, which V8 takes for a
+  small integer (`Vm.napi_resource`).
 - **Handles** of a closed scope stay readable until the next collection. Some addons return a value of a scope they
   closed; it works in V8, so it has to work here.
 - **The bytes of a buffer never move while it lives**, as addons keep their addresses. A resizable buffer gets all its room
@@ -1303,8 +1307,8 @@ Rules:
 
 What does not work:
 
-- libuv beyond handles of the kinds async, timer, idle, check, prepare and poll, `uv_queue_work`, threads, mutexes and the
-  like. The other functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
+- libuv beyond handles of the kinds async, timer, idle, check, prepare, poll and signal, `uv_queue_work`, threads, mutexes and the
+  like, and what it says of the system (`lib/internal/addons_uv.js`). Files, streams, processes and loops of an addon's own are missing. These functions exist, so that the addon loads, and end the process with a message when called. `uv_backend_fd`
   answers -1, as the loop has no descriptor to wait for.
 - External strings are copied, which the API allows and reports.
 
@@ -1320,7 +1324,8 @@ Addons run in several threads at the same time, as in Node. Who owns what C can 
   contexts is refused in a second engine with `ERR_DLOPEN_FAILED`, until the last engine that has it has ended.
 - **The end of a worker** (`Vm.last_calls`, then `cleanup` in `lib/internal/addons.js`). It begins when the program has ended and all its functions of C have returned, also after
   `terminate()`. Work in the pool is waited for and its callbacks run, then cleanup hooks and finalizers, with a small event loop of its own (`turn`) that
-  has nothing of the program in it. Then libraries are closed, and last the memory goes.
+  has nothing of the program in it. Then libraries are closed, and last the memory goes. A thread-safe function that a hook closes ends only after all hooks, as others may still
+  call it, and the thread of an engine that loaded addons takes no other worker: what the addon keeps in thread-local variables has to be new in each, as in Node.
 - A thread may be stopped while a function of C runs, which goes on until it returns. What the library notes down for it meanwhile must be complete, so these calls
   of JavaScript (`books` in `Vm.napi_host`) are not cut short by the stop.
 - The C++ library of the system is loaded before the first addon. If it came with an addon it would be bound to it, and the addon never unloaded.
@@ -2083,8 +2088,9 @@ index of `Array.prototype`. The same holds for all that runs without being asked
 `lib/internal/loop.js` has the phases of libuv in its order. It waits with `poll()` for up to `POLL_MOST` descriptors, and with more it lets the
 kernel keep the list (`epoll`), which then tells only of those that are ready: idle connections cost nothing. `watchFd` and `unwatchFd` note what
 has to change, and the kernel is told before the next wait, except of descriptors that go away: it has to hear of these before they are closed.
-A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. Callbacks for signals and the ends
-of children come last in a turn either way.
+A descriptor that epoll does not take, a file for one, sends all of them back to `poll()` as long as it is watched. The order within a turn is the same either
+way: first streams and sockets, then messages of other processes (`last` 1: what a child wrote before it sent one is told first), then signals and the ends of
+children and threads (`last` 2).
 
 ## Programs that hang
 
@@ -2118,6 +2124,10 @@ of children come last in a turn either way.
   is not the same. `tests/suites/suites.mjs` lists the packages with version, commit and commands; `tests/suites/stays.txt` what differs and stays, with the reason. This is
   the code of others: it runs in bubblewrap, without the home folder, the environment and, but for the installation, the network. `--in NAME COMMAND` runs something in the tree of a package,
   with both programs.
+- `tests/suites/programs` holds programs of our own for the same runner: package managers, addons with binaries and from their sources, test tools, bundlers and runners of TypeScript,
+  databases, servers of many protocols, whole applications. Each has a `package.json` and a `run.sh` that calls `t NAME COMMAND` for each thing it tries. What that prints is compared
+  without times, ports and frames of the runtime (`normal` in the runner). `--printed` shows it: a program that fails in Node as well tests nothing.
+- What is `off` in `suites.mjs` runs only by its name: it takes too long for each push, or ends differently from one run to the next in Node too.
 - `tests/smoke/*_as_node.js` hold what programs see where Node's own tests do not look: texts and places of errors, options, files, the REPL, Intl. They pass in Node as well.
 - `tests/smoke/*.js` holds quick hand-written checks (`servers.js` compares the short ways of servers and async code: Node prints the same line); `tests/smoke/modules/main.mjs` covers modules.
 

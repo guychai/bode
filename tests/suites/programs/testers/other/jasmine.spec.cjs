@@ -1,0 +1,1 @@
+const { sum } = require('../src/sum.cjs'); describe('sum', () => { it('adds', () => expect(sum(1, 2)).toBe(3)); it('fails', () => expect({ a: 1 }).toEqual({ a: 2 })); it('spies', async () => { const s = jasmine.createSpy('s').and.returnValue(2); expect(s()).toBe(2); await expectAsync(Promise.reject(new Error('x'))).toBeRejectedWithError('x'); }); });

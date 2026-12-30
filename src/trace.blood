@@ -655,36 +655,66 @@ priv fn Vm.receiver_type(mut vm: Vm, s: CallSite) -> str needs { Units } {
         .Str(_) => "String",
         .Num(_) => "Number",
         .Bool(_) => "Boolean",
+        .BigInt(_) => "BigInt",
         .Sym(_) => "Symbol",
         .Obj(t) => {
             if t == vm.global || vm.objs[t.to_u64()].kind is .CtxGlobal { .. } { return "" }
             for r in vm.realms { if r.global == t { return "" } }
+            if vm.objs[t.to_u64()].kind is .Proxy { .. } { return "Proxy" }
             if vm.objs[t.to_u64()].class == CLASS_FUNCTION {
                 let n = if vm.peek_data(t, .Atom(A_NAME)) is .Str(n) { vm.str_to_utf8(n) } else { "" }
-                return if n == "" { "Function" } else { n }
-            }
-            if vm.objs[t.to_u64()].kind is .Proxy { .. } { return "Proxy" }
-            let up = match vm.proto_at(t.to_u64()) { .Obj(p) => p, _ => vm.former.get(t) ?? NONE }
-            let made = if up == NONE { "" } else { vm.class_of_proto(up) }
-            if made != "" && made != "Object" { return made }
-            if vm.peek_data(t, .Sym(SYM_TO_STRING_TAG)) is .Str(g) { return vm.str_to_utf8(g) }
-            // then the nearest `constructor` above it with a name, whoever that is
-            let left: u32 = 1000
-            let some = false
-            while up != NONE && left > 0 && !(vm.objs[up.to_u64()].kind is .Proxy { .. }) {
-                if vm.own_data_at(up, .Atom(A_CONSTRUCTOR)) is .Obj(c) && vm.objs[c.to_u64()].class == CLASS_FUNCTION {
-                    some = true
-                    let n = vm.maker_label(c)
-                    if n != "" { return n }
+                if n != "" { return n }
+                // a generator without a name, which its function stands for in the frame of `next`
+                // (of any context)
+                let id = if s.native && s.func is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } { id } else { NONE }
+                if id >= N_GENERATOR && id < N_GENERATOR + 50 && vm.objs[t.to_u64()].kind is .Closure { proto, .. } {
+                    return if vm.protos[proto.to_u64()].is_async { "AsyncGenerator" } else { "Generator" }
                 }
-                up = if vm.proto_at(up.to_u64()) is .Obj(p) { p } else { NONE }
-                left -= 1
+                return "Function"
             }
-            let maker = if some { "" } else { vm.maker_name(t) }
-            if maker == "" { "Object" } else { maker }
+            vm.object_class(t)
         },
         _ => "",
     }
+}
+
+/// What V8 calls the class of an object that is no function and no proxy (JSReceiver::GetConstructorName): what made it, or else the nearest
+/// text under Symbol.toStringTag or `constructor` with a name, whoever that is.
+priv fn Vm.object_class(mut vm: Vm, t: u32) -> str needs { Units } {
+    let tag = vm.peek_data(t, .Sym(SYM_TO_STRING_TAG))
+    match vm.objs[t.to_u64()].kind {
+        .Arguments | .MappedArgs { .. } => return "Arguments",
+        .IterHelper { .. } => return "Iterator",
+        // the tag without its spaces
+        .BuiltinIter { src, .. } => if tag is .Str(g) {
+            let name = vm.str_to_utf8(g)
+            return if name == "Map Iterator" { "MapIterator" } else if name == "Set Iterator" { "SetIterator" } else if name == "String Iterator" { "StringIterator" } else if name == "RegExp String Iterator" { "RegExpStringIterator" } else { name }
+        },
+        // the function with the code
+        .Generator { slot, kind } => {
+            let f = if slot != 0 && (kind == GK_GEN || kind == GK_ASYNC_GEN) { vm.gens.data[slot.to_u64()].frame.func } else { Value.Undef }
+            if f is .Obj(f) && vm.peek_data(f, .Atom(A_NAME)) is .Str(n) && n != A_EMPTY { return vm.str_to_utf8(n) }
+        },
+        _ => if tag is .Str(g) && vm.str_to_utf8(g) == "Segmenter String Iterator" { return "Segment Iterator" },
+    }
+    let up = match vm.proto_at(t.to_u64()) { .Obj(p) => p, _ => vm.former.get(t) ?? NONE }
+    let made = if up == NONE { "" } else { vm.class_of_proto(up) }
+    if made != "" && made != "Object" { return made }
+    if vm.own_data_at(t, .Sym(SYM_TO_STRING_TAG)) is .Str(g) { return vm.str_to_utf8(g) }
+    let left: u32 = 1000
+    let some = false
+    while up != NONE && left > 0 && !(vm.objs[up.to_u64()].kind is .Proxy { .. }) {
+        if vm.own_data_at(up, .Sym(SYM_TO_STRING_TAG)) is .Str(g) { return vm.str_to_utf8(g) }
+        if vm.own_data_at(up, .Atom(A_CONSTRUCTOR)) is .Obj(c) && vm.objs[c.to_u64()].class == CLASS_FUNCTION {
+            some = true
+            let n = vm.maker_label(c)
+            if n != "" { return n }
+        }
+        up = if vm.proto_at(up.to_u64()) is .Obj(p) { p } else { NONE }
+        left -= 1
+    }
+    let maker = if some { "" } else { vm.maker_name(t) }
+    if maker == "" { "Object" } else { maker }
 }
 
 /// The name of function `c` as a class: the one it was compiled with, whatever its property `name` says.
@@ -698,8 +728,8 @@ priv fn Vm.maker_label(vm: Vm, c: u32) -> str needs { Units } {
 
 /// The name of the function that has `p` as its prototype. Looks through all functions only if `p` has a `constructor` that belongs to another one.
 priv fn Vm.class_of_proto(mut vm: Vm, p: u32) -> str needs { Units } {
-    if p == vm.intr[I_OBJECT_PROTO] { return "Object" }
-    let .Obj(c) = vm.own_data_at(p, .Atom(A_CONSTRUCTOR)) else { return "" }
+    if p == vm.intr[I_OBJECT_PROTO] || p == vm.intr[I_ITERATOR_PROTO] { return "Object" }
+    let .Obj(c) = vm.own_data_at(p, .Atom(A_CONSTRUCTOR)) else { return vm.owner_name(p) }
     if vm.objs[c.to_u64()].class != CLASS_FUNCTION || !(vm.own_data_at(c, .Atom(A_PROTOTYPE)) is .Obj(q) && q == p) { return vm.owner_name(p) }
     if vm.peek_data(c, .Atom(A_NAME)) is .Str(n) { vm.str_to_utf8(n) } else { "" }
 }
@@ -742,6 +772,10 @@ priv fn prop_has(p: Prop, f: Value) -> bool {
 /// The key under which the source of a function has it: its name there, for accessors without `get ` or `set `.
 priv fn Vm.source_name(mut vm: Vm, f: Value) -> Option<u32> needs { Units } {
     let .Obj(o) = f else { return .None }
+    if vm.objs[o.to_u64()].kind is .Native { .. } && vm.own_data_at(o, .Atom(A_NAME)) is .Str(n) && n != A_EMPTY {
+        let units = vm.chars(n).to_vec()
+        return if vm.key_of_atom(vm.intern(units)) is .Atom(a) { .Some(a) } else { .None }
+    }
     let Kind.Closure { proto, .. } = vm.objs[o.to_u64()].kind else { return .None }
     let (name, kind) = (vm.protos[proto.to_u64()].name, vm.protos[proto.to_u64()].kind)
     if name == A_EMPTY || name == NONE { return .None }
@@ -753,10 +787,8 @@ priv fn Vm.source_name(mut vm: Vm, f: Value) -> Option<u32> needs { Units } {
 /// The name of an object's constructor, read without running user code.
 pub fn Vm.peek_ctor_name(mut vm: Vm, o: u32) -> str needs { Units } {
     if vm.objs[o.to_u64()].class == CLASS_FUNCTION { return "Function" }
-    let from = if vm.proto_at(o.to_u64()) is .Null { vm.former.get(o) ?? o } else { o }
-    let .Obj(c) = vm.peek_data(from, .Atom(A_CONSTRUCTOR)) else { return vm.maker_name(from) }
-    let .Str(n) = vm.peek_data(c, .Atom(A_NAME)) else { return "" }
-    vm.str_to_utf8(n)
+    for r in 0..vm.realms.len() { if vm.realm_global(r.to_u32()) == o { return "Object" } }
+    if vm.objs[o.to_u64()].kind is .Proxy { .. } { "" } else { vm.object_class(o) }
 }
 
 /// For an object that has no `constructor`: the function that has its prototype.
@@ -766,9 +798,10 @@ priv fn Vm.maker_name(mut vm: Vm, o: u32) -> str needs { Units } {
     vm.owner_name(proto)
 }
 
-/// The name of the function whose `prototype` is `proto`.
+/// The name of the function whose `prototype` is `proto`. Generators make no objects of their own kind with `new`, and count as none.
 priv fn Vm.owner_name(mut vm: Vm, proto: u32) -> str needs { Units } {
     let f = vm.owner_of(proto)
+    if f != NONE && vm.objs[f.to_u64()].kind is .Closure { proto: p, .. } && vm.protos[p.to_u64()].is_generator { return "" }
     if f != NONE && vm.peek_data(f, .Atom(A_NAME)) is .Str(n) { vm.str_to_utf8(n) } else { "" }
 }
 
@@ -937,8 +970,7 @@ pub fn Vm.node_stack(mut vm: Vm, this: Value) -> Value needs { Io } fails { Thro
     vm.handles.push(head)
     let result = head
     if (theirs || can && vm.node.map_stacks) && vm.is_callable(vm.node.prepare) {
-        // a nested read sees the header only
-        vm.put(o, .Sym(vm.node.stack_slot), head, F_HIDDEN)
+        // (`stack` read by them is what it is without them: the slot still has the trace, and `preparing` is set)
         let list = vm.sites_array(sites)
         let given: Vec<Value> = [.Obj(o), list, if theirs { custom } else { Value.Undef }, head]
         let hook = vm.node.prepare
