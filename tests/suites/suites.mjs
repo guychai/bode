@@ -240,10 +240,17 @@ export const SUITES = {
   'csv-parse': { version: '7.0.3', repo: 'adaltas/node-csv', commit: '594c6469c4a7376c1048d13c47859c2f91674206', run: [['marks', 'sh', '-c', 'cd packages/csv-parse && npx mocha --reporter spec "test/**/*.{js,ts}"']], marks: SPEC_MARKS },
   'engine.io': { off: true, version: '6.6.13', repo: 'socketio/socket.io', commit: '563ba94b2a215fdee71e47e80be1290342dba0e3', prepare: [['sh', '-c', 'for p in engine.io-parser engine.io-client engine.io; do npm run compile --workspace=$p; done']], run: [['marks', 'sh', '-c', 'cd packages/engine.io && npx mocha --reporter spec']], marks: SPEC_MARKS },
   'socket.io': { off: true, version: '4.8.4', repo: 'socketio/socket.io', commit: 'c239eb5d8945cee40a696a26e4aca00016f9565f', prepare: [['sh', '-c', 'for p in socket.io-component-emitter engine.io-parser engine.io-client engine.io socket.io-adapter socket.io-parser socket.io-client socket.io; do npm run compile --workspace=$p; done']], run: [['marks', 'bash', '-O', 'extglob', '-c', 'cd packages/socket.io && npx mocha --reporter spec --import=tsx test/!(index|uws).ts']], marks: SPEC_MARKS },
+  // (the repository has some of its files for protocols in submodules of a gigabyte, the package has them as well)
+  'grpc-js': { version: '1.14.7', repo: 'grpc/grpc-node', commit: '5e0c170d4c3ccb7c027344663c009fde8db8bee9',
+    install: [['npm', 'install', '--prefix', 'packages/proto-loader'], ['npm', 'install', '--prefix', 'packages/grpc-js'], ['npm', 'install', '--prefix', 'packages/grpc-js', '--no-save', 'mocha@11.7.6', 'released@npm:@grpc/grpc-js@1.14.7']],
+    prepare: [['sh', '-c', 'cd packages/proto-loader && npx tsc -p . && cd ../grpc-js && cp -r node_modules/released/proto/. proto && npx tsc -p . && cp -r test/fixtures build/test/']],
+    env: { GRPC_EXPERIMENTAL_ENABLE_OUTLIER_DETECTION: 'true' }, run: [['marks', 'sh', '-c', 'cd packages/grpc-js && npx mocha --reporter spec "build/test/*.js"']], marks: SPEC_MARKS },
   // programs of our own, which use tools and packages from npm
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
   'addons-more': { version: 'profilers, Neon, WebRTC ...', files: 'addons-more', run: [['program', 'run.sh']] },
+  // (a gigabyte of binaries)
+  'addons-large': { off: true, version: 'onnxruntime, LanceDB, polars, Temporal ...', files: 'addons-large', run: [['program', 'run.sh']], limit: 900 },
   built: { version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh', 'a']] },
   // (the rest of them, which takes the compiler two minutes and more)
   'built-more': { off: true, version: 'node-gyp', files: 'built', run: [['program', 'run.sh', 'b', 'c', 'sqlites', 'regexps']], limit: 1500 },
