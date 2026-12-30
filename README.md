@@ -35,7 +35,7 @@ Pre-alpha: do not run anything important on it.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
   TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
-  thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Servers take 1.3 to 2.1 times Node's CPU
+  thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Servers take 0.9 to 1.7 times Node's CPU
   time for a request ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and
   private fields.
