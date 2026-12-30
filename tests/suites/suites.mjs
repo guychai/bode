@@ -162,7 +162,8 @@ export const SUITES = {
   morgan: { version: '1.12.1', repo: 'expressjs/morgan', commit: 'b1272e70812dbc504321eeb5a43d14b0822c150d', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/morgan.js'], ['mocha', '--check-leaks', 'test/noColor.js']] },
   router: { version: '2.3.0', repo: 'pillarjs/router', commit: 'd4f4d863778a4db895b71c55aa8c26d45f61cf03', install: MOCHA_11, run: [['mocha', '--check-leaks', 'test/']] },
   supertest: { version: '7.3.2', repo: 'forwardemail/supertest', commit: 'aff97e7c8eed2ff88d650f6b451f04a321790f88', install: MOCHA_11, run: [['mocha', '--exit', '--require', 'should', '--check-leaks']] },
-  nodemailer: { version: '11.4.1', repo: 'nodemailer/nodemailer', commit: '64c22c11db250cd3ccbe07c9c1b97cb7e2baacb4', prepare: [['npm', 'run', 'build']], run: [['test', '--import=tsx', '--test-concurrency=1', '--test-force-exit', 'test/**/*{-test,.test}.ts']] },
+  // (two and a half minutes with Node: it waits for name servers that are not there)
+  nodemailer: { off: true, version: '11.4.1', repo: 'nodemailer/nodemailer', commit: '64c22c11db250cd3ccbe07c9c1b97cb7e2baacb4', prepare: [['npm', 'run', 'build']], run: [['test', '--import=tsx', '--test-concurrency=1', '--test-force-exit', 'test/**/*{-test,.test}.ts']] },
   mqtt: { version: '5.18.1', repo: 'mqttjs/MQTT.js', commit: 'd1c8c78b307ad0f389ab7fff03f624e45252bd17', prepare: [['npm', 'run', 'build:ts']], run: [['test', '-r', 'esbuild-register', '--test-concurrency=4', 'test/node/*.ts']], limit: 600 },
   aedes: { version: '2.2.1', repo: 'moscajs/aedes', commit: '70f005ca4bc6cb258050486ca91e0e39044a39f0', run: [['test', '--test-timeout=180000', 'test/*.js', 'test/*.cjs']] },
   ssh2: { version: '2.0.0', repo: 'mscdex/ssh2', commit: '5b50c54565fd3363d7f62a00a94107b0fd234dea', run: EACH('test/test-*.js'), marks: EACH_MARKS },
@@ -375,21 +376,23 @@ export const SUITES = {
   'fast-xml-parser': { version: '5.12.2', repo: 'NaturalIntelligence/fast-xml-parser', commit: 'dc3217395312da9b4707f96f9b43d73f4b8e4fd1', run: [['plain', 'npx', 'jasmine', 'spec/*spec.js']] },
   // programs of our own, which use tools and packages from npm
   // Tools that people run all day, by their own tests.
-  sharp: { off: true, version: '0.35.6', repo: 'lovell/sharp', commit: '7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7', prepare: [['npm', 'run', 'build:dist']], run: [['test', 'test/unit/*']] },
-  nest: { off: true, version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  sharp: { version: '0.35.6', repo: 'lovell/sharp', commit: '7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7', prepare: [['npm', 'run', 'build:dist']], run: [['test', 'test/unit/*']] },
+  nest: { version: '12.8.0', repo: 'nestjs/nest', commit: '4c54628262b57b439b64f93efa6941e6eef45e20', prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   // (its part in Rust is the one that npm has)
+  // (two minutes with each)
   rollup: { off: true, version: '5.2.1', repo: 'rollup/rollup', commit: '62e3d5909dd97aa37c9ffa0e3ad0897e39dc3057', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@rollup/rollup-linux-x64-gnu@5.2.1']],
     prepare: [['sh', '-c', 'npx patch-package; cp node_modules/@rollup/rollup-linux-x64-gnu/rollup.linux-x64-gnu.node . && npm run build:cjs && npm run build:copy-native']], run: [['mocha', 'test/test.js']], random: /(?<=> generates )\w+(?= from the cache)/ },
   // (the program in Go is the one that npm has)
-  esbuild: { off: true, version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
+  esbuild: { version: '0.28.2', repo: 'evanw/esbuild', commit: '609683d892977362a0f99026cb74b96263d728a9', install: [['npm', 'install', '--prefix', 'scripts'], ['npm', 'install', '--prefix', '.of-npm', '@esbuild/linux-x64@0.28.2']],
     prepare: [['sh', '-c', 'cp .of-npm/node_modules/@esbuild/linux-x64/bin/esbuild esbuild && echo "exports.buildBinary = () => require(\'path\').join(__dirname, \'../esbuild\')" >> scripts/esbuild.js']],
     run: [['plain', 'env', 'npm_config_offline=true', 'node', 'scripts/js-api-tests.js'], ['plain', 'env', 'npm_config_offline=true', 'node', 'scripts/plugin-tests.js']] },
-  vite: { off: true, version: '8.4.6', repo: 'vitejs/vite', commit: 'b7d48ab6fa701064221b49f1fb1c4bd653b5af9b', install: [['npx', '-y', 'pnpm@12.30.1', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.30.1', 'run', 'build']], run: [['vitest']] },
-  vitest: { off: true, version: '5.1.2', repo: 'vitest-dev/vitest', commit: 'a718e12109d7b98bac10c9f376dfeb6fe1ec309f', install: [['npx', '-y', 'pnpm@11.28.6', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@11.28.6', 'run', 'build']],
+  vite: { version: '8.4.6', repo: 'vitejs/vite', commit: 'b7d48ab6fa701064221b49f1fb1c4bd653b5af9b', install: [['npx', '-y', 'pnpm@12.30.1', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@12.30.1', 'run', 'build']], run: [['vitest']] },
+  vitest: { version: '5.1.2', repo: 'vitest-dev/vitest', commit: 'a718e12109d7b98bac10c9f376dfeb6fe1ec309f', install: [['npx', '-y', 'pnpm@11.28.6', 'install', '--ignore-scripts', '--frozen-lockfile'], ['npx', '-y', 'pnpm@11.28.6', 'run', 'build']],
     run: [['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project threads'], ['marks', 'sh', '-c', 'cd test/unit && npx vitest run --reporter=verbose --project forks']], marks: VITEST_MARKS },
-  typeorm: { off: true, version: '1.1.4', repo: 'typeorm/typeorm', commit: 'a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5', install: [['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm install --ignore-scripts --frozen-lockfile'], ['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm --filter typeorm run compile']],
+  typeorm: { version: '1.1.4', repo: 'typeorm/typeorm', commit: 'a68efbacdfceca3f2b76ffcbdf7de7c1ab8b09a5', install: [['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm install --ignore-scripts --frozen-lockfile'], ['sh', '-c', 'cd /tmp && npx -y pnpm@12.22.0 --dir /work/typeorm --filter typeorm run compile']],
     prepare: [['sh', '-c', 'echo \'[{ "name": "sqljs", "type": "sqljs", "logging": false }]\' > packages/typeorm/ormconfig.json']], run: [['marks', 'sh', '-c', 'cd packages/typeorm && npx mocha --exit --reporter spec']], marks: SPEC_MARKS },
   // (the runner itself: a runner of an older version starts it)
+  // (four minutes with each)
   playwright: { off: true, version: '1.66.1', repo: 'microsoft/playwright', commit: '4222ebe7f99e30789ee65f29b14ac9f29f7ff9bd', install: [['npm', 'install'], ['npm', 'install', '--prefix', 'tests/playwright-test/stable-test-runner'], ['sh', '-c', 'npm run build']],
     run: [['marks', 'node', './tests/playwright-test/stable-test-runner/node_modules/@playwright/test/cli', 'test', '--config=tests/playwright-test/playwright.config.ts', '--reporter=list', '--workers=4', 'basic.spec', 'runner.spec', 'fixtures.spec', 'worker-index', 'retry.spec', 'hooks.spec', 'expect.spec', 'loader.spec', 'shard.spec', 'exit-code']],
     marks: /^ *(?<mark>[✓✘]) +\d+ (?<id>.*?)(?: \([\d.]+m?s\))?·*$/gm },
