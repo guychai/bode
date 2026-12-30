@@ -66,9 +66,30 @@ async function messages() {
   // it took 1.4 seconds once, and takes a twentieth of that now
   if (!process.env.BODE_GC) assert.ok(user + system < 700e3, `${user + system} µs`);
 }
+/** Keys both sides had before: names that are asked for, and tickets, which must not be taken for names. */
+async function keysFromElsewhere() {
+  const psk = Buffer.alloc(16, 7), ciphers = 'PSK+HIGH:TLS_AES_128_GCM_SHA256', names = [];
+  for (const maxVersion of ['TLSv1.2', 'TLSv1.3']) {
+    const isNew = maxVersion === 'TLSv1.3', seen = [];
+    // it has a key for every name
+    const server = tls.createServer({ ciphers, maxVersion, pskCallback: (socket, name) => { names.push(name); return psk; } }, (s) => { seen.push(s.isSessionReused(), s.getSharedSigalgs().length > 0); s.end('x'); }).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    let session, tickets = 0, asked = 0;
+    for (let i = 0; i < 2; i++) {
+      const s = tls.connect({ port: server.address().port, host: '127.0.0.1', ciphers, session, checkServerIdentity() { asked++; }, pskCallback: () => ({ identity: 'me', psk }) });
+      s.on('session', (x) => { session = x; tickets++; }).on('secureConnect', () => seen.push(s.isSessionReused())).resume();
+      await once(s, 'close');
+    }
+    assert.deepStrictEqual(seen.sort(), isNew ? [false, false, true, true, true, true] : [false, false, false, true, true, true]);
+    assert.deepStrictEqual([tickets, asked], isNew ? [1, 0] : [1, 1]);
+    server.close();
+  }
+  assert.deepStrictEqual([...new Set(names)], ['me']);
+}
 
 (async () => {
   await signatures();
   await messages();
+  await keysFromElsewhere();
   console.log('ok');
 })();
