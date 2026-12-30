@@ -5,7 +5,7 @@
 //
 // --bin   a binary to measure, with variables for its environment; `node` to see the target. The last is what the others are compared with
 // Each binary has a process and a folder for temporary files and compiled code of its own, and they take turns: 16 connections that stay open, with one request at a time on each.
-// Shown is the least of all rounds. Express and Fastify take part if tools/packagetest.mjs has installed its packages.
+// Shown is the least of all rounds, and in parentheses what of that was outside the kernel. Express and Fastify take part if tools/packagetest.mjs has installed its packages.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -66,7 +66,7 @@ async function run(s, kind, n) {
   await Promise.all(s.clients.map(async (c) => { while (left-- > 0) await c.ask(text); }));
   const after = await s.say('/_');
   s.rss = after.rss;
-  return (after.cpu - before.cpu) / n;
+  return [(after.cpu - before.cpu) / n, (after.user - before.user) / n];
 }
 const servers = [];
 for (const [i, bin] of bins.entries()) servers.push(await start(bin, i));
@@ -75,10 +75,10 @@ const scale = { file: 0.25, proxy: 0.5, fetch: 0.5, page: 0.5, express: 0.5 };
 console.log(`${'us of CPU for a request'.padEnd(26)}${bins.map((b) => path.basename(b).slice(-14).padStart(16)).join('')}   against the last`);
 for (const kind of kinds) {
   const n = Math.ceil(requests * (scale[kind] ?? 1));
-  for (const s of servers) { await run(s, kind, n * 2); s.least[kind] = Infinity; }
-  for (let r = 0; r < rounds; r++) for (const s of servers) s.least[kind] = Math.min(s.least[kind], await run(s, kind, n));
-  const last = servers.at(-1).least[kind];
-  console.log(`${kind.padEnd(26)}${servers.map((s) => s.least[kind].toFixed(1).padStart(16)).join('')}   ${servers.slice(0, -1).map((s) => (s.least[kind] / last).toFixed(2)).join(' ')}`);
+  for (const s of servers) { await run(s, kind, n * 2); s.least[kind] = [Infinity, 0]; }
+  for (let r = 0; r < rounds; r++) for (const s of servers) { const took = await run(s, kind, n); if (took[0] < s.least[kind][0]) s.least[kind] = took; }
+  const [last] = servers.at(-1).least[kind], text = ([all, user]) => `${all.toFixed(1)} (${user.toFixed(1)})`.padStart(16);
+  console.log(`${kind.padEnd(26)}${servers.map((s) => text(s.least[kind])).join('')}   ${servers.slice(0, -1).map((s) => (s.least[kind][0] / last).toFixed(2)).join(' ')}`);
 }
 console.log(`${'memory at the end, MB'.padEnd(26)}${servers.map((s) => (s.rss / 1e6).toFixed(0).padStart(16)).join('')}`);
 for (const s of servers) s.child.kill('SIGKILL');

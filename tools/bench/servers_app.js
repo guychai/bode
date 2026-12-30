@@ -63,7 +63,7 @@ const server = http.createServer((req, res) => {
   if (kind !== undefined) return kind(req, res);
   if (req.url === '/_kinds') return res.end(JSON.stringify(Object.keys(kinds)));
   const { user, system } = process.cpuUsage(), { rss } = process.memoryUsage();
-  return res.end(JSON.stringify({ cpu: user + system, rss }));
+  return res.end(JSON.stringify({ cpu: user + system, user, rss }));
 });
 server.keepAliveTimeout = 0;
 const listen = () => server.listen(0, '127.0.0.1', () => { ({ port } = server.address()); console.log(port); });
