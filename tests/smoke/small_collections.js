@@ -43,6 +43,24 @@ const values = [undefined, null, true, false, 0, -0, 1, -1.5, NaN, Infinity, 'a'
   proto.next = function() { calls++; return next.call(this); }; assert.deepStrictEqual(keys(m), [1]); assert.strictEqual(calls, 2); proto.next = next; assert.deepStrictEqual(keys(m), [1]);
 }
 
+// copies, which have nothing in common with what they were made of
+{
+  const copySet = (s) => new Set(s), copyMap = (m) => new Map(m), union = (s) => s.union(new Set());
+  for (const n of [0, 1, 4, 5, 8, 9, 31, 32, 33, 64, 200]) for (const gone of [false, true]) {
+    const s = new Set(Array.from({ length: n }, (_, i) => (i % 3 ? i : `k${i}`))), m = new Map([...s].map((v) => [v, [v]]));
+    if (gone && n > 2) { s.delete(1); m.delete(1); }
+    for (const [f, x] of [[copySet, s], [copyMap, m], [union, s]]) {
+      const y = hot(f, x); assert.notStrictEqual(y, x); assert.deepStrictEqual([...y], [...x]);
+      for (const k of x.keys()) assert(y.has(k)); assert(!y.has('no'));
+      const before = [...x]; for (let i = 0; i < 50; i++) { if (f === copyMap) y.set(`new${i}`, i); else y.add(`new${i}`); } assert.strictEqual(y.size, x.size + 50); for (let i = 0; i < 50; i++) assert(y.has(`new${i}`));
+      for (const k of x.keys()) y.delete(k); assert.strictEqual(y.size, 50); assert.deepStrictEqual([...x], before); for (const k of x.keys()) assert(x.has(k));
+    }
+  }
+  // many that live on, among others that do not
+  const kept = []; for (let i = 0; i < 30000; i++) { const s = new Set([i, i + 1, i + 2]); if (i % 100 === 0) kept.push(new Map([[i, s]]), s); }
+  for (let i = 0; i < 300; i++) { assert.deepStrictEqual([...kept[2 * i + 1]], [i * 100, i * 100 + 1, i * 100 + 2]); assert.strictEqual(kept[2 * i].get(i * 100), kept[2 * i + 1]); }
+}
+
 // the same keys twice, and pairs
 {
   const make = (x) => new Map(x);
