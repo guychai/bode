@@ -63,6 +63,12 @@ for (const [args, place, code] of [[['--no-experimental-require-module', wants],
 const awaits = write('modules/awaits.cjs', 'await 1;\n');
 assert.match(run([awaits]).stderr, /Failed to load the ES module: .*awaits\.cjs/);
 
+// `await` where a module cannot have it, also with types
+for (const [code, text, typed] of [['class A { static { await 1 } }', 'Unexpected reserved word', 'Expected ident'], ['function f() { await 1 }', 'Unexpected reserved word', "await isn't allowed in non-async function"]]) {
+  assert.ok(run(['--input-type=module', '-e', code]).stderr.includes(`SyntaxError: ${text}\n`), code);
+  assert.match(run(['--input-type=module-typescript', '-e', code]).stderr, new RegExp(`SyntaxError.*: ${typed}\\n`), code);
+}
+
 // --watch without a file runs what comes over standard input; refusals that are only reported refuse nothing
 const watching = require('child_process').spawn(process.execPath, ['--watch'], { stdio: ['pipe', 'pipe', 'inherit'] });
 let shown = '';

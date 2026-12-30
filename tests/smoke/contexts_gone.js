@@ -28,5 +28,11 @@ const kept = [], sum = vm.runInThisContext(often);
     for (let k = 0; k < 60; k++) kept.push([make(round * 100 + k), round * 100 + k]);
     for (const [functions, k] of kept) assert.deepStrictEqual(functions.map((f) => f(5)), expected(k, 5), `${round} ${k}`);
   }
+  // what all contexts share lives on when the first that asked for it is gone
+  const { runInContext, createContext } = vm, tag = () => runInContext('WebAssembly.JSTag', createContext({}));
+  tag();
+  for (let i = 0; i < 3; i++) { await new Promise((r) => setTimeout(r, 0)); gc(); kept.push(Array.from({ length: 3000 }, () => ({}))); }
+  assert.strictEqual(Object.prototype.toString.call(tag()), '[object WebAssembly.Tag]');
+  assert.notStrictEqual(new WebAssembly.Tag({ parameters: [] }), WebAssembly.JSTag);
   console.log('done');
 })();
