@@ -133,8 +133,23 @@ async function proxied() {
   proxy.close();
 }
 
+/** What some library puts on Object.prototype does not make a list of the headers of a request. */
+async function inherited() {
+  const s = await raw(() => ok('x'));
+  Object.prototype[Symbol.iterator] = function* () { yield ['x-injected', 'yes']; };
+  try {
+    await (await fetch(s.url)).text();
+    const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.2')];
+    await new Promise((resolve, reject) => dispatcher.dispatch({ origin: s.url, path: '/', method: 'GET', headers: { b: '2' } }, { onRequestStart() {}, onResponseStart() {}, onResponseData() {}, onResponseEnd: resolve, onResponseError: (c, e) => reject(e) }));
+  } finally { delete Object.prototype[Symbol.iterator]; }
+  assert.match(`${s.got[0][0]}\r\n`, /^accept: /m);
+  assert.match(`${s.got[1][0]}\r\n`, /^b: 2\r$/m);
+  assert.doesNotMatch(s.got.join(''), /injected/);
+  s.close();
+}
+
 (async () => {
-  for (const f of [wire, answers, limits, bodies, proxied]) await f();
+  for (const f of [wire, answers, limits, bodies, proxied, inherited]) await f();
   console.log('ok');
   process.exit();
 })();
