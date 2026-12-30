@@ -66,6 +66,8 @@ const kinds = {
   hash: () => process.getBuiltinModule('crypto').createHash('sha256').update('x' + n++).digest('hex'), random: () => process.getBuiltinModule('crypto').randomBytes(16), inspected: () => process.getBuiltinModule('util').inspect({ a: five, b: new Map([[1, 2]]) }), formatted: () => process.getBuiltinModule('util').format('%s %d %j', 'a', 1, {}),
   path: () => process.getBuiltinModule('path').join('/a', String(n++), '../b'), read: () => process.getBuiltinModule('fs').readFileSync(import.meta.filename, 'utf8').length, stat: () => process.getBuiltinModule('fs').statSync(import.meta.filename), listed: () => process.getBuiltinModule('fs').readdirSync(import.meta.dirname), readLater: () => process.getBuiltinModule('fs').promises.readFile(import.meta.filename),
   zipped: () => { const z = process.getBuiltinModule('zlib'); return z.gunzipSync(z.gzipSync(text)); }, 
+  // the same text again, some kept and used, and texts that never come again
+  sameText: () => { const some = kept[any(50)] = new Function('a', `let b = ${any(20)}; return () => a + b;`); return some(1)(); }, otherTexts: () => new Function('a', `return a + ${n++}; // ${text}`)(1),
   // functions of all sizes that are used for a while, as compiled templates are: new ones have to find the places of the old
   functionsKept: () => { const some = kept[any(1000)] = new Function('a', `a += ${n++};${'a = a * 3 + 1;'.repeat(any(4) ? any(5) : 100 + any(300))}return a;`); return some(1); },
   weakLists: () => new WeakRef(Array.from({ length: 300 }, (_, i) => i)),
