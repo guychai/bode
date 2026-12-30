@@ -2,13 +2,14 @@
 import ctypes, subprocess, os, sys, time, re, collections, bisect
 libc = ctypes.CDLL(None, use_errno=True); libc.ptrace.argtypes = [ctypes.c_long] * 4; libc.ptrace.restype = ctypes.c_long
 before, want = float(sys.argv[1]), int(sys.argv[2]); log = open('/tmp/samples.log', 'wb')
-p = subprocess.Popen(sys.argv[3:], stdout=subprocess.DEVNULL, stderr=log, env={**os.environ, 'BODE_JIT': 'ops'})
+p = subprocess.Popen(sys.argv[3:], stdout=subprocess.DEVNULL, stderr=log, env={**os.environ, **({} if os.environ.get('QUIET') else {'BODE_JIT': 'ops'})})
 time.sleep(before); pid = p.pid; regs = (ctypes.c_ulonglong * 27)(); ips = []
 if libc.ptrace(0x4206, pid, 0, 0) != 0: print('no ptrace', ctypes.get_errno()); sys.exit(1)
-maps = []
+maps, code = [], []
 try:
     for l in open(f'/proc/{pid}/maps'):
         q = l.split()
+        if 'bode-code' in l and 'x' in q[1]: code.append((int(q[0].split('-')[0], 16), int(q[0].split('-')[1], 16)))
         if len(q) > 5 and q[5].startswith('/') and 'x' in q[1]: maps.append((int(q[0].split('-')[0], 16), int(q[0].split('-')[1], 16), int(q[2], 16), q[5]))
 except FileNotFoundError: pass
 memory = open(f'/proc/{pid}/mem', 'rb', 0)
@@ -74,6 +75,7 @@ def group(q):
     return 'natives and the rest'
 for at, ip, st in ips:
     hit = None
+    if any(a <= ip < b for a, b in code) and os.environ.get('QUIET'): groups['machine code'] += 1; continue
     for i in reversed(bypage.get(ip >> 12, [])):
         s = starts[i]
         if s[0] <= at and s[1] <= ip < s[1] + s[2]: hit = s; break
