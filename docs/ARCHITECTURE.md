@@ -1832,9 +1832,16 @@ fit (`vm.jit.full`). Nothing is written outside of the region, whatever the size
 Properties, elements and units in blocks of less than 64 bytes come from Blood's own allocator; machine code neither makes nor frees those. Strings are swept in machine code too.
 What an allocation still costs, and what would change that, is in `docs/ALLOCATION.md`.
 
+**Dead maps and sets** with few entries (`FEW_ENTRIES`) are wiped by the sweep itself, in machine code (`sweep_map`) as in Blood (`map_release`), so that the next ones get place, entries and
+hash table while these are still in the caches. WORDS_WARM counts them: `cool_maps` gives the memory back that nobody has taken by the next collection. Kinds that need more, as `k_owners` says, are
+noted, and freed at the next stop (`free_late`).
+
 **Runs of elements** are copied by two pieces of shared code (`jit_lists.blood`): `vm.jit.list` makes a new array of a run, `vm.jit.extend` appends one. Both give up at a hole, which shows what
 prototypes have, and then the native function or the interpreter does all of it. What makes a call plain (the iterator, `Symbol.species`, `isConcatSpreadable`) is looked at while
 translating and stays true as long as `vm.epoch` does (`raw_kinds`). Lists of up to 128 elements get twice their room when they grow, from the lists of blocks (`vm.jit.more_room`).
+`list_values` and `extend_values` do the same with the entries of a set or map, which are values of 16 bytes and have a hole where one was deleted: `[...set]`, `Array.from(set)`, `[...map.keys()]` and
+`[...map.values()]`, where the iterator is an object and is left at its end. The other way round, `coll_fill` makes a set or map of a list without asking for `add` or `set`, as long as they are the
+library's (`RAW_ADDERS`). `Math.max(...list)` and `Math.min(...list)` read the list in place (`jit_most_of`).
 
 **BigInts** have no type of their own among those of slots: one is a cell like any other value of type SOME, whose hint says that it was a BigInt when the code was compiled. The code
 reads the two numbers from `vm.bigints`, and shared code (`vm.jit.big_ops`) calculates, takes a free place of the table and gives the cell of the result. A BigInt that is not `small`, a result
