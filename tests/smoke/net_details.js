@@ -106,11 +106,12 @@ async function unforeseen() {
       numbers.add(query.readUInt16BE(0));
       const end = query.indexOf(0, 12) + 5; // the header and the question
       const answer = (last) => { const m = Buffer.concat([query.subarray(0, end), Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, last])]); m.writeUInt16BE(0x8180, 2); m.writeUInt16BE(1, 4); m.writeUInt16BE(1, 6); m.fill(0, 8, 12); return m; };
-      const number = answer(1), name = answer(2), none = answer(3);
+      const number = answer(1), name = answer(2), type = answer(3), other = answer(5);
       number.writeUInt16BE((query.readUInt16BE(0) + 1) & 0xffff, 0);
       name[13] ^= 1;
-      none.writeUInt16BE(0, 4);
-      for (const m of [number, name, Buffer.concat([none.subarray(0, 12), Buffer.from([1, 97, 0]), none.subarray(end + 2)]), Buffer.alloc(5), answer(4)]) server.send(m, from.port, from.address);
+      type[end - 3] = 28;
+      other[end - 1] = 3;
+      for (const m of [number, name, type, other, answer(4)]) server.send(m, from.port, from.address);
     });
     const resolver = new (require('dns').promises.Resolver)({ timeout: 2000, tries: 1 });
     resolver.setServers([`127.0.0.1:${server.address().port}`]);
