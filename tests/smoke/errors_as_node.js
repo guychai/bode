@@ -22,6 +22,10 @@ for (const [i, [text, line]] of [['function f() {\n  return 1;\n', 3], ['foo(1,\
   assert.ok(/SyntaxError: (Unexpected end of input|missing \) after argument list)/.test(r.stderr), r.stderr);
 }
 assert.strictEqual(head(() => vm.compileFunction('if (1) {')), 'SyntaxError: Unexpected end of input');
+assert.ok(run('short0.cjs').stderr.startsWith(path.join(fs.realpathSync(dir), 'short0.cjs')), 'nothing before the place');
+// one brace too many is shown where it stands
+assert.match(run(file('brace.cjs', 'function a() { } }\nmodule.exports = {};\n')).stderr, /brace\.cjs:1\nfunction a\(\) \{ \} \}\n {17}\^\n\nSyntaxError: Unexpected token '\}'\n/);
+assert.strictEqual(head(() => vm.compileFunction('} {')), "SyntaxError: Unexpected token '}'");
 
 // code of `eval` and JSON that is wrong is shown, as nothing else would tell where to look
 assert.match(run('-e', 'JSON.parse(\'{"a":1,}\')').stderr, /^<anonymous_script>:1\n\{"a":1,\}\n +\^\n/);
