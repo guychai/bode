@@ -3,9 +3,15 @@
 /// Objects of one shape have the same properties in the same order. The first question about a shape makes the list of its
 /// enumerable names, the next ones copy it. A list has names that nothing else may refer to any more: a collection that looks
 /// for dead names drops them all.
+///
+/// `for…in` copies nothing: its names are in a list of their own (an object that no program sees), which all loops over objects of one shape go through together.
+/// Such lists are found by the shape in a small table that machine code reads (`quick`). It keeps nothing alive, so each collection begins with an empty one.
 namespace bode
 
 priv const KEY_LISTS: u64 = 256
+/// Lists of names for `for…in` that are found by the low bits of a shape. Two words for each: the shape with the epoch above it, at which nothing enumerable was
+/// on the prototypes, and the number of the list.
+pub const QUICK_LISTS: u64 = 512
 
 pub struct KeyList {
     shape: u32 = 0
@@ -23,6 +29,7 @@ pub struct KeyLists {
     bare: u32 = 4294967295
     bare_epoch: u32 = 0
     merges: Vec<Merge> = []
+    quick: Vec<u64> = []
 }
 
 priv const MERGES: u64 = 64
@@ -125,12 +132,25 @@ pub fn Vm.quick_entries(mut vm: Vm, o: u32, kind: u8) -> Option<Value> needs { U
 }
 
 /// Names of dead atoms may be used again.
-pub fn Vm.forget_key_lists(mut vm: Vm) { vm.key_lists.lists.clear(); vm.key_lists.merges.clear() }
+pub fn Vm.forget_key_lists(mut vm: Vm) { vm.key_lists.lists.clear(); vm.key_lists.merges.clear(); vm.forget_quick_lists() }
+/// Before a collection.
+pub fn Vm.forget_quick_lists(mut vm: Vm) { for i in 0..vm.key_lists.quick.len() { vm.key_lists.quick[i] = 0 } }
+
+/// The table is made when it is needed first, and stays where it is.
+pub fn Vm.quick_lists(mut vm: Vm) needs { Io } {
+    if vm.key_lists.quick.len() == 0 { vm.key_lists.quick = Vec.filled(QUICK_LISTS * 2, 0u64) }
+    vm.jit.words[WORDS_QUICK.to_u64()] = Native.words_at(mut vm.key_lists.quick, 0, 0)
+}
 
 // ---------------------------------------------------------------- for…in
 
-// The iterator is an object that no program sees. Its elements: the shape that the object had, as a number, if all names are of properties of its
-// own (they need no look at the object while it has that shape), else undefined; the object; and the names, last one first, those of indexes as numbers.
+// The iterator is an object that no program sees, with three elements: the object that is gone over, or undefined; the list of names; and where in that the next one
+// is. The list is another such object. Its first element is the shape for which all its names are of properties of the object's own (they need no look at the object
+// while it has that shape), or something that is no shape; after it come the names, those of indexes as numbers. Shape and place are written as integers into the
+// bits of a double, so that machine code need not convert them.
+
+priv fn whole_num(n: u64) -> Value { .Num(std.f64.from_bits(n)) }
+priv const NO_SUCH_SHAPE: u64 = 0x100000000
 
 /// Whether `for…in` finds nothing on `v` or the objects above it.
 pub fn Vm.shows_nothing(mut vm: Vm, v: Value) -> bool {
@@ -152,54 +172,59 @@ pub fn Vm.shows_nothing(mut vm: Vm, v: Value) -> bool {
 }
 
 pub fn Vm.for_in_start(mut vm: Vm, o: Value) -> u32 needs { Io } fails { Throw } {
-    let names: Vec<Value> = [.Undef, .Undef]
-    if !o.is_nullish() {
-        let oo = vm.to_object(o)?
-        names[1] = .Obj(oo)
-        // (what is above a proxy only its trap tells)
-        let own = !(vm.objs[oo.to_u64()].kind is .Proxy { .. }) && vm.shows_nothing(vm.proto_at(oo.to_u64()))
-        let l = if own { vm.key_list(oo) } else { NONE }
-        if l != NONE {
-            let li = l.to_u64()
-            let n = vm.key_lists.lists[li].names.len()
-            names[0] = .Num(vm.key_lists.lists[li].shape.to_f64())
-            names.reserve(n)
-            for i in 0..n { names.push(vm.key_lists.lists[li].names[n - 1 - i]) }
-        } else {
-            let keys: Vec<PropKey> = []
-            if own {
-                for k in vm.own_property_keys(oo)? { if !(k is .Sym(_)) && vm.is_own_enumerable(oo, k)? { keys.push(k) } }
-            } else {
-                let seen: Set<PropKey> = Set.new()
-                let cur = oo
-                let passed: u32 = 0
-                loop {
-                    for k in vm.own_property_keys(cur)? {
-                        if k is .Sym(_) || seen.contains(k) { continue }
-                        let _ = seen.insert(k)
-                        if vm.is_own_enumerable(cur, k)? { keys.push(k) }
-                    }
-                    // V8 looks at nothing above a proxy that is itself a prototype
-                    if cur != oo && vm.objs[cur.to_u64()].kind is .Proxy { .. } { break }
-                    let .Obj(next) = vm.proto_above(cur, mut passed)? else { break }
-                    cur = next
-                }
-            }
-            let n = keys.len()
-            for i in 0..n { match keys[n - 1 - i] { .Atom(a) => names.push(.Str(a)), .Idx(x) => names.push(.Num(x.to_f64())), _ => {} } }
+    if o.is_nullish() { let none = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, [whole_num(NO_SUCH_SHAPE)]); return vm.for_in_over(.Undef, none) }
+    let oo = vm.to_object(o)?
+    // (what is above a proxy only its trap tells)
+    let own = !(vm.objs[oo.to_u64()].kind is .Proxy { .. }) && vm.shows_nothing(vm.proto_at(oo.to_u64()))
+    let l = if own { vm.key_list(oo) } else { NONE }
+    if l != NONE {
+        let shape = vm.key_lists.lists[l.to_u64()].shape
+        vm.quick_lists()
+        let at = shape.to_u64() % QUICK_LISTS * 2
+        let known = shape.to_u64() | (vm.epoch.to_u64() << 32)
+        let list = vm.key_lists.quick[at + 1].to_u32()
+        if vm.key_lists.quick[at] & 0xFFFFFFFF != shape.to_u64() {
+            let names: Vec<Value> = [whole_num(shape.to_u64())]
+            for x in vm.key_lists.lists[l.to_u64()].names { names.push(x) }
+            list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
+            vm.key_lists.quick[at + 1] = list.to_u64()
         }
+        vm.key_lists.quick[at] = known
+        return vm.for_in_over(.Obj(oo), list)
     }
-    vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
+    let names: Vec<Value> = [whole_num(NO_SUCH_SHAPE)]
+    let seen: Set<PropKey> = Set.new()
+    let cur = oo
+    let passed: u32 = 0
+    loop {
+        for k in vm.own_property_keys(cur)? {
+            if k is .Sym(_) || (!own && seen.contains(k)) { continue }
+            if !own { let _ = seen.insert(k) }
+            if vm.is_own_enumerable(cur, k)? { names.push(match k { .Idx(x) => .Num(x.to_f64()), .Atom(a) => .Str(a), _ => .Undef }) }
+        }
+        // V8 looks at nothing above a proxy that is itself a prototype
+        if own || (cur != oo && vm.objs[cur.to_u64()].kind is .Proxy { .. }) { break }
+        let .Obj(next) = vm.proto_above(cur, mut passed)? else { break }
+        cur = next
+    }
+    let list = vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, move names)
+    vm.for_in_over(.Obj(oo), list)
 }
+
+priv fn Vm.for_in_over(mut vm: Vm, o: Value, list: u32) -> u32 { vm.alloc_with(Kind.ForInIter, .Null, CLASS_OBJECT, [o, .Obj(list), whole_num(1)]) }
 
 /// Next for-in key (string value), or Empty when done. Skips keys deleted meanwhile.
 pub fn Vm.for_in_next(mut vm: Vm, it: u32) -> Value needs { Io } fails { Throw } {
     let ii = it.to_u64()
+    let li = vm.objs[ii].elems[1].get().obj_id().to_u64()
     loop {
-        if vm.objs[ii].elems.len() <= 2 { return .Empty }
-        let v = (vm.objs[ii].elems.pop() ?? Cell.of(.Empty)).get()
-        let .Obj(o) = vm.objs[ii].elems[1].get() else { return .Empty }
-        if vm.objs[ii].elems[0].get() is .Num(s) { if vm.objs[o.to_u64()].shape.to_f64() == s { return v } }
+        let .Num(place) = vm.objs[ii].elems[2].get() else { return .Empty }
+        let at = std.f64.to_bits(place)
+        if at >= vm.objs[li].elems.len() { return .Empty }
+        vm.store_elem(ii, 2, whole_num(at + 1))
+        let v = vm.objs[li].elems[at].get()
+        let .Obj(o) = vm.objs[ii].elems[0].get() else { return .Empty }
+        if vm.objs[li].elems[0].get() is .Num(s) { if std.f64.to_bits(s) == vm.objs[o.to_u64()].shape.to_u64() { return v } }
         let k = match v { .Str(a) => vm.key_of_atom(a), .Num(x) => PropKey.Idx(x.to_u32()), _ => { return .Empty } }
         if vm.has_property(o, k)? { return vm.key_to_value(k) }
     }
