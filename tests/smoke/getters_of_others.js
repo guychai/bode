@@ -48,4 +48,26 @@ for (const [own, other, wanted] of cases) {
   }
   assert.deepStrictEqual(seen, { oTypeError: 750, v7: 1500, u4: 750 });
 }
+{
+  // found on what is above the object, asked by `super`, and for objects that only have the prototype of the one that the code has met: the getters answer for `this` alone
+  const make = (own, proto) => [own, Object.create(own), Object.create(proto), Object.setPrototypeOf(proto === Map.prototype ? new Set() : new Map(), proto)];
+  for (const [own, , wanted] of cases) {
+    if (own instanceof RegExp) continue;
+    for (const name of Object.keys(wanted)) {
+      const getter = own.__lookupGetter__(name), read = new Function('o', `return o.${name};`), keyed = new Function('o', 'k', 'return o[k];'), reflected = new Function('o', 'k', 'return Reflect.get(o, k);');
+      const fused = new Function('o', `let n = 0; for (let i = 0; i < o.${name}; i++) n++; return n;`), above = { __proto__: own, get asked() { return super[name]; }, now: new Function(`return { m() { return super.${name}; } }`)().m };
+      const lifted = Object.setPrototypeOf(new Function(`return { m() { return super.${name}; } }`)(), own), all = make(own, Object.getPrototypeOf(own));
+      for (let i = 0; i < 1500; i++) {
+        const o = all[i < 700 ? 0 : i % 4], want = outcome(() => getter.call(o));
+        assert.strictEqual(outcome(() => read(o)), want);
+        assert.strictEqual(outcome(() => keyed(o, i & 1 ? name : 'none')), i & 1 ? want : undefined);
+        assert.strictEqual(outcome(() => reflected(o, name)), want);
+        assert.strictEqual(outcome(() => fused(o)), typeof want === 'number' ? want : typeof want === 'string' ? want : 0);
+        assert.strictEqual(outcome(() => above.asked), outcome(() => getter.call(above)));
+        // (a method of an object above the array, called on the array and on what is none)
+        assert.strictEqual(outcome(() => lifted.m.call(i & 1 ? own : lifted)), outcome(() => getter.call(i & 1 ? own : lifted)));
+      }
+    }
+  }
+}
 console.log('ok');

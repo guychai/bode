@@ -1,0 +1,436 @@
+/// Proxies in machine code: `get`, `has` and `set`.
+///
+/// An access to a proxy with such a trap becomes a call of a small function (`trapGet` and the others in stand_in.blood), which calls the trap and then has
+/// `Trapped` look whether the target contradicts what that said. Both are ordinary calls, which mostly become a part of the caller, so frames, exceptions, a
+/// debugger and an exit in the middle of a trap are what they are everywhere. Without a trap the instruction goes on with the target, for data properties: getters
+/// and setters need the proxy as `this`.
+///
+/// What is looked at each time: that this is a proxy, and not a revoked one, and the shape of its handler, which with `vm.epoch` tells whether there is a trap. A
+/// handler that is something special itself, or has a getter for the trap, is for the interpreter (proxy.blood).
+namespace bode
+
+/// Proxies of proxies without a trap that are gone through.
+priv const THROUGH_MOST: u32 = 4
+
+/// What an access comes to: a trap and its handler, or if `trap` is NONE nothing but the target. The numbers of all three are in registers; that of a trap that
+/// stays the same for as long as `vm.epoch` does is a constant, with NO_REG.
+@derive(Copy)
+priv struct Through { trap: u32, trap_reg: u8, handler: u32, handler_reg: u8, target: u32, target_reg: u8 }
+
+/// What handler `h` has as trap `name`: a closure, NONE for nothing at all, and None if that is for the interpreter.
+priv fn Vm.trap_known(mut vm: Vm, h: u32, name: u32) -> Option<(u32, u32, u32)> needs { Units } {
+    if vm.shape_of(h) <= DICT_SHAPE { return .None }
+    let .Some((from, at)) = vm.locate(h, name) else { return .None }
+    if at == IC_ABSENT { return .Some((NONE, NONE, IC_ABSENT)) }
+    if at & IC_ACCESSOR != 0 { return .None }
+    let .Obj(f) = vm.prop_value((if from == NONE { h } else { from }).to_u64(), at.to_u64()) else { return .None }
+    if !(vm.objs[f.to_u64()].kind is .Closure { is_class_ctor: false, .. }) { return .None }
+    .Some((f, from, at))
+}
+
+/// Whether handler `h` lets an assignment through to the target as it is, besides that it has no trap for that.
+priv fn Vm.lets_define(mut vm: Vm, h: u32) -> bool needs { Units } {
+    for name in ["getOwnPropertyDescriptor", "defineProperty"] {
+        let a = vm.intern_str(name)
+        if !(vm.trap_known(h, a) is .Some((NONE, _, _))) { return false }
+    }
+    true
+}
+
+/// Goes from the object in slot `i`, which is a proxy now, to the first trap `name`, or to what is no proxy. Leaves if one of them is not what it was.
+/// None, with nothing done, if that is for the interpreter.
+priv fn Vm.jit_go_through(mut vm: Vm, mut c: Jc, i: u64, name: u32) -> Option<Through> needs { Units } {
+    let levels: Vec<(u32, u32, u32, u32, u32)> = []
+    let at = c.object(i)
+    loop {
+        let .Proxy { target, handler, .. } = vm.objs[at.to_u64()].kind else { break }
+        if target == NONE || handler == NONE || levels.len() == THROUGH_MOST.to_u64() { return .None }
+        let .Some((f, from, place)) = vm.trap_known(handler, name) else { return .None }
+        if f == NONE && name == A_SET && !vm.lets_define(handler) { return .None }
+        levels.push((handler, target, f, from, place))
+        at = target
+        if f != NONE { break }
+    }
+    if levels.len() == 0 || !c.need(i, TY_OBJ) { return .None }
+    let l = c.l
+    c.need_epoch()
+    let d = c.object_at(i)
+    let h = c.take()
+    let t = c.take()
+    let p = c.take()
+    let w = if levels.len() > 1 { c.take() } else { NO_REG }
+    let out = c.side(JR_SHAPE)
+    let n = levels.len()
+    for k in 0..n {
+        let (handler, target, f, from, place) = levels[k]
+        if k > 0 {
+            c.a.times(w, t, l.obj_size.to_i32())
+            c.a.add(w, R13)
+            d = w
+        }
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
+        c.a.jcc(CC_NE, out)
+        // a revoked one has neither
+        c.a.load32(h, mem(d, l.proxy_handler.to_i32()))
+        c.a.cmp32_i(h, -1)
+        c.a.jcc(CC_E, out)
+        c.a.load32(t, mem(d, l.proxy_target.to_i32()))
+        c.a.times(p, h, l.obj_size.to_i32())
+        c.a.add(p, R13)
+        c.a.cmp32_mi(mem(p, l.o_shape.to_i32()), vm.shape_of(handler).cast_signed())
+        c.a.jcc(CC_NE, out)
+        if f == NONE { continue }
+        if from != NONE && vm.jit_pin(from, place) { return .Some(Through { trap: f, trap_reg: NO_REG, handler, handler_reg: h, target, target_reg: t }) }
+        let m = if from == NONE { c.value_in(p, vm.jit_place_of(handler, place), p) } else { vm.jit_value_of(mut c, from, place, p) }
+        c.cell_is(m, TY_OBJ)
+        c.a.jcc(CC_NE, out)
+        c.a.load32(p, m)
+        // (what is no function, or not one of the program, is for the interpreter)
+        c.a.times(RAX, p, l.obj_size.to_i32())
+        c.a.cmp8_mi(mem_x(R13, RAX, 0, l.o_kind.to_i32()), l.k_closure.to_u8())
+        c.a.jcc(CC_NE, out)
+        return .Some(Through { trap: f, trap_reg: p, handler, handler_reg: h, target, target_reg: t })
+    }
+    .Some(Through { trap: NONE, trap_reg: p, handler: NONE, handler_reg: h, target: at, target_reg: t })
+}
+
+/// Calls trap `x` by way of the function for `kind`: 0 get, 1 has, 2 set. `key` is a constant, or .Empty if it is in slot `k`. `v` is the slot of the value to
+/// assign, or NO_OPERAND. The object is in slot `i`, and `first` is the first slot that the instruction takes. `keep`: it leaves the object.
+priv fn Vm.jit_call_trap(mut vm: Vm, mut c: Jc, x: Through, kind: u8, key: Value, k: u64, v: u64, i: u64, first: u64, keep: bool) -> u32 needs { Units } {
+    let vk = vm.objs[x.trap.to_u64()].kind
+    let .Closure { proto, .. } = vk else { return c.step() }
+    let numbered = key is .Empty && is_num(c.slots[k].ty)
+    let place = STAND_TRAPS + (if kind == 2 && vm.protos[c.f.proto.to_u64()].strict { 3 } else { kind }) + (if numbered { 4 } else { 0 })
+    let own = vm.stand_own(place, proto)
+    let fun = vm.jit_may_enter(mut c, own, NO_REG)
+    // (a function that is part of another one does not call out: that is known before the operands move, as the interpreter wants them as they are)
+    if fun == NONE && c.at.base != 0 { return c.step() }
+    let begin = c.slots.len()
+    c.push_k(.Obj(own))
+    c.push_k(.Undef)
+    if x.trap_reg == NO_REG { c.push_k(.Obj(x.trap)) } else { c.push_known(x.trap_reg, x.trap) }
+    c.push_known(x.handler_reg, x.handler)
+    c.push_known(x.target_reg, x.target)
+    if !(key is .Empty) { c.push_k(key) }
+    let new = c.slots.len() - begin
+    // the operands come after these, in the order that the function has them
+    let order: Vec<u64> = []
+    if key is .Empty { order.push(k) }
+    if v != NO_OPERAND { order.push(v) }
+    if kind != 1 {
+        if keep { c.push_copy_of(i); order.push(c.top()) } else { order.push(i) }
+    }
+    c.uproot(c.slots.len() - first)
+    c.seen = Seen {}
+    let old = c.slots[first..c.slots.len()].to_vec()
+    let at = first
+    for j in begin..begin + new { c.slots[at] = old[j - first]; at += 1 }
+    for j in order { c.slots[at] = old[j - first]; at += 1 }
+    // (for `in` the object itself is not handed on)
+    if kind == 1 { c.slots[at] = old[i - first]; c.pop() }
+    let argc = (c.slots.len() - first - 2).to_u32()
+    c.op = .Call(argc)
+    c.pins = 0
+    if fun == NONE { return c.call_out(argc, c.call) }
+    vm.jit_go_in(mut c, fun, own, argc, false, 0)
+}
+
+const NO_OPERAND: u64 = 0xFFFFFFFFFFFFFFFF
+
+/// Pushes the object whose number is in `r`, and was `o` when this was compiled.
+priv fn Jc.push_known(mut c: Jc, r: u8, o: u32) {
+    c.push_reg(TY_OBJ, r)
+    let i = c.top()
+    c.slots[i].hint = .Obj(o)
+}
+
+/// So many paths for proxies one access gets. After that it leaves them to the interpreter.
+priv const PROXY_PATHS: u32 = 24
+
+/// How many it has.
+priv fn Vm.jit_proxy_paths(vm: Vm, proto: u32, pc: u32) -> u32 { vm.jit.proxy_paths.lookup((proto.to_u64() << 32) | pc.to_u64()) ?? 0 }
+
+/// Begins another one. False if the functions that call traps are not there yet.
+priv fn Vm.jit_proxy_path(mut vm: Vm, c: Jc) -> bool {
+    if !vm.jit_traps_ready() { return false }
+    vm.jit.proxy_paths.insert((c.f.proto.to_u64() << 32) | c.pc.to_u64(), vm.jit_proxy_paths(c.f.proto, c.pc) + 1)
+    true
+}
+
+/// Whether slot `i` was a proxy when this was compiled, for an access whose guesses did not fail often yet.
+pub fn Vm.jit_is_proxy(vm: Vm, c: Jc, i: u64) -> bool {
+    let o = c.object(i)
+    o != NONE && c.guess(i) == TY_OBJ && vm.objs[o.to_u64()].kind is .Proxy { .. } && vm.jit_proxy_paths(c.f.proto, c.pc) < PROXY_PATHS && c.noted(JR_TYPE) < 3
+}
+
+/// Which operand of `op` may be a proxy that it reads or assigns a property of, counted from the top; 255 for none.
+priv fn proxied_operand(op: Op) -> u8 {
+    match op {
+        .GetProp(_) | .GetPropSeen(_) | .GetPropIc { .. } | .GetLengthIc { .. } | .GetPropKeep(_) | .GetPropKeepSeen(_) | .GetPropKeepIc { .. } | .GetMethodIc { .. } | .In => 0,
+        .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .GetElem | .GetElemKeep => 1,
+        .SetElem => 2,
+        _ => 255,
+    }
+}
+
+/// In the way for what the table of places does not know: leaves for good if this is a proxy, to a path made for it. Only in programs where this has happened before.
+pub fn Vm.jit_leave_proxy(vm: Vm, mut c: Jc) {
+    let under = proxied_operand(c.op).to_u64()
+    if !vm.jit.proxied || under == 255 || c.extra > 0 || c.at.base != 0 || vm.jit_proxy_paths(c.f.proto, c.pc) >= PROXY_PATHS || c.f.sides >= SIDE_LIMIT / 2 { return }
+    let i = c.top() - under
+    if c.slots[i].at == AT_CONST || (c.slots[i].ty > TY_SOME && c.slots[i].ty != TY_OBJ) { return }
+    let l = c.l
+    let on = c.a.label()
+    let out = c.side(JR_SHAPE)
+    if c.slots[i].ty <= TY_SOME {
+        c.compare_tag(i, c.tag(TY_OBJ))
+        c.a.jcc(CC_NE, on)
+    }
+    c.object_number(i, RAX)
+    c.a.times(RAX, RAX, l.obj_size.to_i32())
+    c.a.cmp8_mi(mem_x(R13, RAX, 0, l.o_kind.to_i32()), l.k_proxy.to_u8())
+    c.a.jcc(CC_E, out)
+    c.a.bind(on)
+}
+
+/// The interpreter does `op` for machine code, at exit `e`, as the table of places does not know it. If that is for a proxy, the function had better be made again,
+/// so that its ways look for them. Whether that is to be done now. `entered`: the table knows the place on the target from now on.
+pub fn Vm.jit_met_proxy(mut vm: Vm, e: JitExit, op: Op, entered: bool) -> bool needs { Io } {
+    let under = proxied_operand(op).to_u64()
+    if under == 255 { return false }
+    let .Obj(o) = vm.stack[vm.stack.len() - 1 - under] else { return false }
+    if !(vm.objs[o.to_u64()].kind is .Proxy { .. }) { return false }
+    vm.jit.proxied = true
+    // without a trap, and with a target that is for the interpreter, nothing gets better
+    if !entered && vm.behind_proxies(o, if op is .In { A_HAS } else if op is .SetProp(_) | .SetPropSeen(_) | .SetPropIc { .. } | .SetElem { A_SET } else { A_GET }) != NONE { return false }
+    if e.deep != 0 || vm.jit_proxy_paths(vm.jit.funs[e.fun.to_u64()].proto, e.pc) >= PROXY_PATHS { return false }
+    let proto = vm.jit.funs[e.owner.to_u64()].proto
+    if (vm.jit.fun_of.lookup(proto) ?? NONE) != e.owner { return false }
+    vm.jit_mend(JitExit { why: JR_SHAPE, ..e })
+    (vm.jit.fun_of.lookup(proto) ?? NONE) != e.owner
+}
+
+/// The same for a getter that Reflect.get has found, which is called from machine code once there is a function for that.
+pub fn Vm.jit_met_getter(mut vm: Vm, e: JitExit) -> bool needs { Io } {
+    if !vm.jit_placed_getter() || e.deep != 0 { return false }
+    vm.stand_in_traps()
+    let proto = vm.jit.funs[e.owner.to_u64()].proto
+    if !vm.jit_traps_ready() || (vm.jit.fun_of.lookup(proto) ?? NONE) != e.owner { return false }
+    vm.jit_mend(JitExit { why: JR_COUNT, ..e })
+    (vm.jit.fun_of.lookup(proto) ?? NONE) != e.owner
+}
+
+/// Whether the functions that call traps are there, which only the interpreter can make. (It has called some by the time this is asked, or soon will.)
+priv fn Vm.jit_traps_ready(vm: Vm) -> bool { vm.stands[vm.realm.to_u64()].funs.len() > 0 }
+
+/// Makes sure that the key in slot `k` is a text, a number or the symbol it was: nothing that runs code to become one. False if it is for the interpreter.
+priv fn Jc.need_proxy_key(mut c: Jc, k: u64) -> bool {
+    if c.slots[k].at == AT_CONST { return c.slots[k].k is .Str(_) | .Num(_) | .Sym(_) }
+    let t = c.guess(k)
+    if t == TY_STR { return c.need(k, TY_STR) }
+    if is_num(t) { return c.need(k, TY_NUM) }
+    let s = c.symbol(k)
+    if s == NONE || c.slots[k].ty > TY_SOME { return false }
+    c.need_symbol(k, s)
+    true
+}
+
+/// Reads a property of the proxy in slot `i`: `key`, or if that is .Empty the one that slot `k` above it names.
+pub fn Vm.jit_proxy_get(mut vm: Vm, mut c: Jc, i: u64, key: Value, k: u64, keep: bool) -> u32 needs { Units } {
+    if !vm.jit_proxy_path(c) { return c.not_yet() }
+    if key is .Empty && !c.need_proxy_key(k) { return c.step() }
+    let .Some(x) = vm.jit_go_through(mut c, i, A_GET) else { return c.step() }
+    if x.trap != NONE { return vm.jit_call_trap(mut c, x, 0, key, k, NO_OPERAND, i, if keep { i + 1 } else { i }, keep) }
+    let from = c.behind(x, key, k, false)
+    let sample = vm.jit_sample(x.target, vm.jit_key_of(c, key, k))
+    c.pops(c.slots.len() - (if keep { i + 1 } else { i }))
+    c.push_cell(TY_SOME, from, 0, sample)
+    let t = c.top()
+    c.box_up(t)
+    c.pc + 1
+}
+
+/// `k in o` for a proxy: the key is in slot `i` - 1.
+pub fn Vm.jit_proxy_has(mut vm: Vm, mut c: Jc, i: u64) -> u32 needs { Units } {
+    if !vm.jit_proxy_path(c) { return c.not_yet() }
+    let k = i - 1
+    if !c.need_proxy_key(k) { return c.step() }
+    let .Some(x) = vm.jit_go_through(mut c, i, A_HAS) else { return c.step() }
+    if x.trap != NONE { return vm.jit_call_trap(mut c, x, 1, .Empty, k, NO_OPERAND, i, k, false) }
+    let r = c.behind(x, .Empty, k, false)
+    c.a.lea(RDX, mem(R15, WORDS_NOTHING * 8))
+    c.a.cmp(r, RDX)
+    c.a.setcc(CC_NE, r)
+    c.pops(2)
+    c.push_reg(TY_BOOL, r)
+    c.pc + 1
+}
+
+/// Assigns the top value to a property of the proxy in slot `i`; `key` and `k` as above.
+pub fn Vm.jit_proxy_set(mut vm: Vm, mut c: Jc, i: u64, key: Value, k: u64) -> u32 needs { Units } {
+    if !vm.jit_proxy_path(c) { return c.not_yet() }
+    let v = c.top()
+    if key is .Empty && !c.need_proxy_key(k) { return c.step() }
+    c.settle()
+    let .Some(x) = vm.jit_go_through(mut c, i, A_SET) else { return c.step() }
+    if x.trap != NONE { return vm.jit_call_trap(mut c, x, 2, key, k, v, i, i, false) }
+    let dropped = vm.jit_then_pop(c)
+    let to = c.behind(x, key, k, true)
+    c.store_heap(mem(to, 0), v)
+    c.may_have_grown()
+    c.assigned(v - i, dropped)
+}
+
+/// Reflect.set of an object, a key and a value, as `o[k] = v`. What comes after these is the receiver: that object itself, or a proxy of it that lets everything
+/// through that defines a property, as in the trap of one, where it comes to the same. NONE, with nothing done but checks, if it is to be called.
+pub fn Vm.jit_reflect_set(mut vm: Vm, mut c: Jc, base: u64, argc: u64, id: u32) -> u32 needs { Units } {
+    let (i, k, v, r) = (base + 2, base + 3, base + 4, base + 5)
+    if c.guess(i) != TY_OBJ || !c.can_be_key(k) { return NONE }
+    let handler = NONE
+    if argc == 4 {
+        let (o, p) = (c.object(i), c.object(r))
+        if c.guess(r) != TY_OBJ || o == NONE || p == NONE || c.noted(JR_SHAPE) >= 3 { return NONE }
+        if p != o {
+            let .Proxy { target, handler: h, .. } = vm.objs[p.to_u64()].kind else { return NONE }
+            if target != o || !vm.lets_define(h) { return NONE }
+            handler = h
+        }
+    }
+    if !c.need_native(base, id) || !c.need(i, TY_OBJ) || (argc == 4 && !c.need(r, TY_OBJ)) { return NONE }
+    let l = c.l
+    c.settle()
+    if argc == 4 {
+        c.need_epoch()
+        let d = c.object_at(r)
+        let (o, h) = (c.take(), c.take())
+        let out = c.side(JR_SHAPE)
+        c.object_number(i, o)
+        if handler == NONE {
+            c.object_number(r, h)
+            c.a.cmp32(o, h)
+            c.a.jcc(CC_NE, out)
+        } else {
+            c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), l.k_proxy.to_u8())
+            c.a.jcc(CC_NE, out)
+            // (a revoked one has another target)
+            c.a.load32(h, mem(d, l.proxy_target.to_i32()))
+            c.a.cmp32(o, h)
+            c.a.jcc(CC_NE, out)
+            c.a.load32(h, mem(d, l.proxy_handler.to_i32()))
+            c.a.times(h, h, l.obj_size.to_i32())
+            c.a.add(h, R13)
+            c.a.cmp32_mi(mem(h, l.o_shape.to_i32()), vm.shape_of(handler).cast_signed())
+            c.a.jcc(CC_NE, out)
+        }
+        c.pins = 0
+    }
+    let p = c.take()
+    let _ = c.find_key(i, k, true)
+    c.a.mov(p, RAX)
+    c.store_heap(mem(p, 0), v)
+    c.may_have_grown()
+    c.pops(argc + 2)
+    c.push_k(.Bool(true))
+    c.pc + 1
+}
+
+/// After an assignment anywhere: an object may have got another shape, and an array a block for its elements.
+pub fn Jc.may_have_grown(mut c: Jc) {
+    c.drop_lengths()
+    let j: u64 = 0
+    while j < c.facts.len() { if c.facts[j].kind == CA_SHAPE { c.drop_fact(j) } else { j += 1 } }
+}
+
+/// The place of a property of target `x`, by the shared code, in a register. The interpreter does what that cannot, on the proxy, and enters the target.
+priv fn Jc.behind(mut c: Jc, x: Through, key: Value, k: u64, sets: bool) -> u8 {
+    let slow = c.other_way()
+    if c.at.base == 0 { c.way_does(WAY_BEHIND) }
+    c.fills()
+    if key is .Str(a) {
+        c.a.mov(RAX, x.target_reg)
+        c.a.imm(RCX, (if sets { a | NAME_SET } else { a }).to_i64())
+        c.a.call_to(if sets { c.set_any } else { c.get_any })
+    } else {
+        c.address_of(RDX, k, WORDS_KEY)
+        c.a.mov(RAX, x.target_reg)
+        c.a.call_to(if sets { c.set_key } else { c.get_key })
+    }
+    c.a.test(RAX, RAX)
+    c.a.jcc(CC_E, slow)
+    if !sets && (if key is .Str(a) { a == A_LENGTH } else { c.may_be_length(k) }) { c.not_typed_length(x.target_reg, slow) }
+    c.a.mov(x.handler_reg, RAX)
+    x.handler_reg
+}
+
+/// The key of an access, as far as it is known.
+priv fn Vm.jit_key_of(vm: Vm, c: Jc, key: Value, k: u64) -> PropKey needs { Units } {
+    let v = if !(key is .Empty) { key } else if c.slots[k].at == AT_CONST { c.slots[k].k } else { c.slots[k].hint }
+    match v {
+        .Str(a) => .Atom(a),
+        .Sym(s) => .Sym(s),
+        .Num(x) => if x >= 0.0 && x < 4294967295.0 { .Idx(x.to_u32()) } else { .Idx(0) },
+        _ => .Idx(0),
+    }
+}
+
+/// The path ends, to be made again: something is missing that the interpreter will have made soon.
+priv fn Jc.not_yet(mut c: Jc) -> u32 {
+    if c.noted(JR_COLD) >= 2 { return c.step() }
+    c.cold()
+    NONE
+}
+
+/// `Trapped`: a trap has said something about the property whose key is on top, of the target under it (`Vm.trapped`). Nothing can contradict that if no
+/// property of the target has to stay.
+pub fn Vm.jit_trapped(mut vm: Vm, mut c: Jc, how: u8) -> u32 needs { Units } {
+    let t = c.top() - 1
+    let o = c.object(t)
+    if how == TRAP_REFUSED || c.guess(t) != TY_OBJ || o == NONE { return c.step() }
+    let array = vm.objs[o.to_u64()].kind is .Array { .. }
+    // (`length` of an array has to stay)
+    if (array && how == TRAP_MISSED) || !(array || vm.objs[o.to_u64()].kind is .Ordinary) || !c.need(t, TY_OBJ) { return c.step() }
+    let l = c.l
+    // Its shape may be known already, if the trap has just looked there
+    let known = !array && how != TRAP_MISSED && c.fact(CA_SHAPE, c.identity(t)) is .Some(f) && f.v == vm.shape_of(o) && vm.is_shared(f.v) && vm.is_loose(o.to_u64())
+    if !known {
+        let d = c.object_at(t)
+        let e = c.take()
+        let slow = c.other_way()
+        c.a.cmp8_mi(mem(d, l.o_kind.to_i32()), (if array { l.k_array } else { l.k_ordinary }).to_u8())
+        c.a.jcc(CC_NE, slow)
+        if array {
+            c.a.cmp8_mi(mem(d, l.array_writable.to_i32()), 1)
+            c.a.jcc(CC_NE, slow)
+            c.a.cmp32_mi(mem(d, l.o_count.to_i32()), 0)
+            c.a.jcc(CC_NE, slow)
+        } else {
+            if how == TRAP_MISSED { c.a.cmp8_mi(mem(d, l.o_extensible.to_i32()), 1); c.a.jcc(CC_NE, slow) }
+            c.a.load32(e, mem(d, l.o_shape.to_i32()))
+            c.a.and32_i(e, (~DICT_BIT).cast_signed())
+            c.a.shl_i(e, 4)
+            c.a.add_m(e, mem(R15, l.v_shapes))
+            c.a.cmp8_mi(mem(e, l.shape_fixed.to_i32()), 0)
+            c.a.jcc(CC_NE, slow)
+        }
+    }
+    c.pops(2)
+    c.pc + 1
+}
+
+/// The object behind `v` if that is a proxy without the trap `trap`, or else `v`.
+pub fn Vm.jit_behind(mut vm: Vm, v: Value, trap: u32) -> Value needs { Units } {
+    let .Obj(o) = v else { return v }
+    let t = vm.behind_proxies(o, trap)
+    if t == NONE { v } else { .Obj(t) }
+}
+
+/// What an access to the proxy `o` would have to know of, for the table of places: the object behind it. NONE if there is the trap `trap` on the way.
+pub fn Vm.behind_proxies(mut vm: Vm, o: u32, trap: u32) -> u32 needs { Units } {
+    let at = o
+    for _ in 0..THROUGH_MOST + 1 {
+        let .Proxy { target, handler, .. } = vm.objs[at.to_u64()].kind else { return at }
+        if target == NONE || handler == NONE || !(vm.trap_known(handler, trap) is .Some((NONE, _, _))) { return NONE }
+        at = target
+    }
+    NONE
+}

@@ -250,6 +250,10 @@ pub struct JitState {
     most_all: u64 = GROWN_ALL
     most_whole: u64 = GROWN_WHOLE
     patience_mend: u32 = MEND_PATIENCE
+    /// Machine code has met proxies.
+    proxied: bool = false
+    /// How many paths for proxies the accesses have that met some, by function and place.
+    proxy_paths: Map<u64, u32> = Map.new()
     grown: Set<u32> = Set.new()
     regrown: Set<u32> = Set.new()
     /// How often functions that have grown were compiled again for what they turned out to do, in the upper half, and how often that was put off since.
@@ -786,6 +790,7 @@ priv fn Vm.jit_shrink(mut vm: Vm) needs { Io } {
     vm.jit.grown = Set.new()
     vm.jit.regrown = Set.new()
     vm.jit.mended = Map.new()
+    vm.jit.proxy_paths = Map.new()
     for i in 0..GROWERS { vm.jit.words[WORDS_GROW + i] = vm.jit_calls_to_grow() }
 }
 
@@ -1723,6 +1728,16 @@ pub fn Vm.jit_loop(mut vm: Vm, fi: u64) -> u64 needs { Io } {
     vm.jit_warm(fi, pc, false)
 }
 
+/// Room in the table for each function there is, as whatever gets machine code of its own needs. Whether that was missing.
+@inline(never)
+pub fn Vm.jit_table_grows(mut vm: Vm) -> bool {
+    let need = vm.protos.len() * JT_WORDS
+    if vm.jit.table.len() >= need { return false }
+    vm.jit.table.reserve(need + need / 2 - vm.jit.table.len())
+    while vm.jit.table.len() < need { vm.jit.table.push(0) }
+    true
+}
+
 /// Compiles the function of frame `fi` from `pc` on; `begins`: it was just called.
 @inline(never)
 priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { Io } {
@@ -1738,12 +1753,7 @@ priv fn Vm.jit_warm(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs { I
         vm.jit.table[own + JT_HEAT] = 0
         return 0
     }
-    let need = vm.protos.len() * JT_WORDS
-    if vm.jit.table.len() < need {
-        vm.jit.table.reserve(need + need / 2 - vm.jit.table.len())
-        while vm.jit.table.len() < need { vm.jit.table.push(0) }
-        if !vm.jit.always { return 0 }
-    }
+    if vm.jit_table_grows() && !vm.jit.always { return 0 }
     if !vm.jit.ready { vm.jit_setup() }
     if !vm.jit.on { return 0 }
     if vm.jit.outdated || vm.jit.full || vm.jit_space() < 0x100000 { let t = vm.jit_clock(); vm.jit_drop(); vm.jit_made(t, 0, 0, 4) }
@@ -1920,15 +1930,18 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             let resume = vm.jit.place(e.resume)
             let back = vm.frames[fi].ret
             let turn = vm.jit.turn
+            let remade = false
             if e.fills {
                 let elem = op is .GetElem | .SetElem
-                if elem { vm.jit.last_place = LastPlace {} }
-                if vm.jit_note_place(x, op) && elem && resume != 0 && vm.jit_use_place(op is .SetElem) {
+                if elem || op is .Call(_) { vm.jit.last_place = LastPlace {} }
+                let entered = vm.jit_note_place(x, op)
+                if entered && elem && resume != 0 && vm.jit_use_place(op is .SetElem) {
                     vm.maybe_gc()
                     if vm.heap_full || turn != vm.jit.turn { return false }
                     at = resume
                     continue
                 }
+                remade = if op is .Call(_) { entered && vm.jit_met_getter(e) } else { vm.jit_met_proxy(e, op, entered) }
             }
             let hmark = vm.handles.len()
             let leaves = try vm.jit_step(op, fi, e.pc)
@@ -1940,7 +1953,7 @@ priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } 
             vm.count_flat()
             vm.maybe_gc()
             if vm.jit.ends { back = vm.jit.ended; vm.jit.ends = false }
-            if vm.heap_full || turn != vm.jit.turn { return false }
+            if vm.heap_full || turn != vm.jit.turn || remade { return false }
             let n = vm.frames.len()
             if n == fi + 1 {
                 let pc = vm.frames[fi].pc
@@ -2004,15 +2017,16 @@ priv fn Vm.jit_note_place(mut vm: Vm, x: u64, op: Op) -> bool needs { Units } {
         .NewSpread => vm.jit_enter_class(vm.stack[n - 3]),
         .SuperCallSpread => vm.jit_enter_class(vm.stack[n - 2]),
         .SuperCallArgs => vm.jit_enter_class(vm.stack[vm.frames[vm.frames.len() - 1].locals.to_u64() + 1]),
-        .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
-        .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
-        .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
-        .In => { let k = vm.jit_place_name(vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 1], k, false) },
-        // Reflect.get and Reflect.has of an object and a key
-        .Call(2) => {
-            let id = vm.builtin_id(vm.stack[n - 4])
-            let k = vm.jit_place_name(vm.stack[n - 1])
-            (id == N_REFLECT + 4 || id == N_REFLECT + 7) && k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 2], k, false)
+        .GetElem | .GetElemKeep => { let k = vm.jit_place_name(vm.stack[n - 1], vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        .SetElem => { let k = vm.jit_place_name(vm.stack[n - 2], vm.stack[n - 3]); if k != NAME_NOWHERE { vm.jit_may_spread(vm.stack[n - 3], k) }; k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[n - 3], k, true) },
+        .GetSuper => { let k = vm.jit_place_name(vm.stack[n - 1], vm.stack[n - 2]); vm.jit_enter_place(vm.stack[n - 2], k, false) },
+        .In => { let k = vm.jit_place_name(vm.stack[n - 2], vm.stack[n - 1]); let o = vm.jit_behind(vm.stack[n - 1], A_HAS); vm.jit_enter_place(o, k, false) },
+        // Reflect.get, Reflect.has and Reflect.set of an object, a key and what comes after that
+        .Call(2) | .Call(3) | .Call(4) => {
+            let at = n - (match op { .Call(argc) => argc.to_u64(), _ => 0 })
+            let id = vm.builtin_id(vm.stack[at - 2])
+            let k = if id == N_REFLECT + 4 || id == N_REFLECT + 7 || id == N_REFLECT + 11 { vm.jit_place_name(vm.stack[at + 1], vm.stack[at]) } else { NAME_NOWHERE }
+            k != NAME_NOWHERE && vm.jit_enter_place(vm.stack[at], k, id == N_REFLECT + 11)
         },
         _ => false,
     }
