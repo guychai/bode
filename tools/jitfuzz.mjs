@@ -13,7 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, with --scopes about functions that share variables, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--scopes', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +37,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), SCOPES = args.includes('--scopes'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -197,6 +197,7 @@ class Maker {
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
     if (!KINDS && r.chance(PAIRS && d < 2 ? 0.6 : 0.02)) return this.pairs(d, pad);
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
+    if (!KINDS && r.chance(SCOPES && d < 2 ? 0.6 : 0.02)) return this.scopes(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
     const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153, 162]) : r.int(d > 2 ? 15 : 163);
     switch (pick) {
@@ -756,6 +757,24 @@ class Maker {
     const inside = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
     return `${pad}${inside[0]} let told = 0, kept = null, near = { p: 3, q: 2 ** 31 }, far = { p: c, x: 1 }, list = [1, 2, 3, 4]; const small = (a, b) => a > b ? a - b : (a | 0) + 1;\n${makers}${pad}  let ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1', '0.5'])}`).join()};\n`
       + `${pad}  try { for (let j = 0; j < ${r.of([6, 40, 80])}; j++) { ${Array.from({ length: 1 + r.int(6) }, step).join(' ')}${r.chance(0.5) ? ` ${v()} |= 0;` : ''} } } catch (e) { log(String(e)); }\n${pad}  delete Object.prototype.none; log(told, kept, ${Array.from({ length: n }, (_, i) => `h${i}`).join()}); ${inside[1]}\n`;
+  }
+  /** Small functions that share variables: of the function that calls them, of a scope around both, of other instances of the same function, and of the rounds of a loop. */
+  scopes(d, pad) {
+    const r = this.r, id = this.names++, vars = ['u', 'v', 'w'], fs = ['f', 'g', 'h', 'k'];
+    const e = (own, deep = 0) => { const a = () => deep > 1 || r.chance(0.5) ? r.of(own) : e(own, deep + 1); return r.of([a, a, a, () => `(${a()} + ${a()})`, () => `(${a()} + ${a()} | 0)`, () => `(${a()} - ${a()})`, () => `(${a()} * 3 % 1000)`, () => `(${a()} & 255)`, () => r.of(['1', '7', '0.5', '-1', '2 ** 30', 'text.length', 'text.charCodeAt(u & 7)']), () => `(${a()} > ${a()} ? ${a()} : 2)`])(); };
+    const calls = (own, i) => `${r.of(fs.slice(0, i))}(${e(own)})`;
+    const change = (own, i) => r.of([() => `${r.of(vars)} = ${e(own)};`, () => `${r.of(vars)} += ${e(own)};`, () => `${r.of(vars)}++;`, () => `${r.of(vars)} = ${e(own)} | 0;`, () => i > 0 ? `${r.of([...vars, 'x'])} = ${calls(own, i)};` : 'u--;', () => i > 0 ? `${calls(own, i)};` : 'v ^= 5;', () => `if (${e(own)} > ${e(own)}) ${r.of(vars)} -= ${e(own)};`,
+      () => `if (${r.of(vars)} === ${r.of([5, 40, 77])}) ${r.of(vars)} = ${r.of(['"t"', '1.5', 'undefined', '2 ** 31', '{ valueOf() { return u; } }'])};`, () => `if (other && (x & ${r.of([1, 7])}) === 1) { ${r.of(vars)} += other.${r.of(fs.slice(0, 2))}(${e(own)}); }`])();
+    const bodies = fs.map((f, i) => {
+      const own = [...vars, 'x'], inner = r.chance(0.25), head = r.chance(0.5) ? [`const ${f} = (x) => {`, '};'] : [`function ${f}(x) {`, '}'];
+      const more = inner ? `let ${r.of(['u', 'y'])} = x; const in${i} = () => { ${change([...own, 'x'], i)} }; in${i}(); ` : '';
+      return `${pad}      ${head[0]} ${more}${Array.from({ length: 1 + r.int(3) }, () => change(own, i)).join(' ')} return ${e(own)}; ${head[1]}\n`;
+    }).join('');
+    const own = [...vars, 'j'], step = () => r.of([() => change(own, 4).replace(/\bx\b/g, 'j'), () => change(own, 4).replace(/\bx\b/g, 'j'), () => `t += Number(${calls(own, 4)});`, () => `{ let u = j; const q = () => { u += 2; v += u; }; q(); ${r.of(['q();', 't += u;', ''])} }`, () => `{ const q = (x) => { ${r.of(vars)} += x; t += x; }; q(${e(own)}); }`,
+      () => `if (j % 9 === 4) kept.push(() => ${r.of(['j++', 'u += j', 'v', 't'])});`, () => `if (kept.length > 6) t += Number(kept.shift()());`, () => `list.forEach((x) => { ${r.of(vars)} += x; });`, () => `for (let m = 0; m < 3; m++) { ${change(own, 4).replace(/\bx\b/g, 'm')} }`])();
+    return `${pad}if (lists++ < 40) { const make = (text, other) => { let u = 0, v = 1, w = ${r.of(['2', '0.5', '2 ** 31 - 9', '"s"'])};\n${bodies}`
+      + `${pad}      const run = (n) => { let t = 0; const kept = [], list = [1, 2, 3]; for (let j = 0; j < n; j++) { ${Array.from({ length: 1 + r.int(4) }, step).join(' ')} if (typeof w === "string" && w.length > 90) w = 3; if (typeof v === "string" && v.length > 90) v = 4; if (typeof u === "string" && u.length > 90) u = 5; if (typeof t === "string") t = t.length; } return text + t + "," + kept.map((q) => q()); };\n`
+      + `${pad}      return { f, g, run, told: () => [u, v, w].map(String).join() }; };\n${pad}  try { const one = make("some text", null), two = make("another", one); for (let i = 0; i < ${r.of([3, 30])}; i++) { log(one.run(${r.of([5, 30])}), two.run(${r.of([4, 40])}), one.told(), two.told()); } } catch (e) { log(String(e)); } }\n`;
   }
   /** Variables that are read for the last time as an operand that has to live on: over what the interpreter does, over calls, and while registers are short. */
   lastReads(d, pad) {
