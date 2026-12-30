@@ -98,6 +98,7 @@ node tools/zlibfuzz.mjs                                   # what deflate and gzi
 node tools/leaktest.mjs                                   # does 150 small things over and over and looks whether memory comes back; after changes of the collector or of who owns memory
 node tools/surfacetest.mjs                                # keys, attributes, prototypes, names and lengths of all that is built in, against Node; what differs and stays is in tests/surface/stays.txt with the reason
 node tools/httpfuzz.mjs                                   # random HTTP messages, whole and in pieces, against Node; after any change of the parser
+node tools/bench/programs.mjs --bin ./old --bin ./bode     # how long real programs take, loading included (tools/bench/run.mjs: short pieces of code)
 ./bode --expose-gc tools/threadstress.mjs                  # thousands of workers as threads, and what is left of them; after changes of src/thread.blood or of what an engine takes from the system
 ```
 
