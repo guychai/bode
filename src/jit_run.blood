@@ -168,6 +168,8 @@ pub const WORDS_GROW: u64 = 328
 pub const WORDS_SCOPES: u64 = 411
 /// The registers of an exit whose code is still to be written: `POOL`, and then xmm2 and up with two words each.
 const WORDS_KEPT: i32 = 100
+/// Where machine code goes on after the native function that it was left for.
+const WORDS_AFTER: i32 = 469
 
 priv const JIT_REGION: u64 = 0x4000000
 priv const JIT_PAGE: u64 = 4096
@@ -187,7 +189,7 @@ pub struct JitState {
     /// For machine code: the last place on the stack where a frame may begin, how many frames there may be, how many more
     /// backward jumps and calls until it has to pause, for `new` the function it was written for and the value of `this`, and from WORDS_CHARS on the
     /// strings of one ASCII character, two in each word.
-    words: [u64; 469] = [0; 469]
+    words: [u64; 470] = [0; 470]
     /// There is a time limit or something else to look for: code is made that pauses.
     counted: bool = false
     on: bool = true
@@ -323,6 +325,7 @@ pub struct JitState {
     /// Where a call goes that the interpreter has to do, and a return whose address is not on the machine's stack.
     missed: u64 = 0
     native: u64 = 0
+    native_called: u64 = 0
     far: u64 = 0
     /// For calls from native functions.
     call_in: u64 = 0
@@ -801,7 +804,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.add_m(RDX, mem(R15, l.v_stack))
     a.call(body)
     a.imm(RAX, JIT_DONE.to_i64())
-    jit_epilogue(mut a)
+    jit_epilogue(mut a, true)
     a.bind(body)
     vm.jit_shared_call(mut a, JC_IN)
     // enter(words, address)
@@ -823,7 +826,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.load32(RCX, mem(R12, l.f_locals.to_i32()))
     a.add(RCX, RDX)
     a.store64(mem(R15, l.v_stack + 8), RCX)
-    jit_epilogue(mut a)
+    jit_epilogue(mut a, false)
     // lazy: eax is an exit whose code is not written yet. Whatever it may have to write home is kept, and back(words, address) goes to the code with it
     vm.jit.lazy_way = a.here()
     // (for a way also how many values are on the stack, as in `leave`)
@@ -834,7 +837,7 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     for i in 0..8i32 { a.store64(mem(R15, (WORDS_KEPT + i) * 8), POOL[i.to_u64()]) }
     for i in 2..16i32 { a.store128(mem(R15, (WORDS_KEPT + 4 + i * 2) * 8), i.to_u8()) }
     a.or32_i(RAX, JIT_LAZY.to_u32().cast_signed())
-    jit_epilogue(mut a)
+    jit_epilogue(mut a, false)
     vm.jit.back = a.here()
     jit_prologue(mut a, l)
     a.load32(R14, mem(R12, l.f_locals.to_i32()))
@@ -861,15 +864,20 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     for i in 0..2i32 { a.load64(RDX, mem(R12, (l.frame_size + l.f_this).to_i32() + i * 8)); a.store64(mem(RCX, i * 8 - 16), RDX) }
     a.bind(given)
     a.imm(RAX, JIT_HOME.to_i64())
-    jit_epilogue(mut a)
+    jit_epilogue(mut a, true)
     vm.jit.missed = a.here()
     a.mov32(RAX, RBX)
     a.shr_i(RBX, 32)
     a.mov(RDX, RBX)
     a.jmp_to(vm.jit.leave)
     // native: what is at rdx is a native function that Blood has to call, with ecx arguments. (Where a getter is called the exit is for the whole instruction, and
-    // tells of fewer values on the stack.)
+    // tells of fewer values on the stack.) Whoever jumps here has put where it goes on in rsi, and whether this is `new` in rax: 1 or 0.
+    vm.jit.native_called = a.here()
+    a.load64(RSI, mem(RSP, 0))
+    a.imm(RAX, 0)
     vm.jit.native = a.here()
+    a.store64(mem(R15, WORDS_AFTER * 8), RSI)
+    a.mov(R8, RAX)
     a.mov(RSI, RBX)
     a.shr_i(RSI, 32)
     a.load32(RAX, mem(R12, l.f_locals.to_i32()))
@@ -885,9 +893,10 @@ priv fn Vm.jit_shared_code(mut vm: Vm) needs { Io } {
     a.mov32(RAX, RBX)
     a.shl_i(RCX, JIT_CALL_SHIFT - 4)
     a.or64(RAX, RCX)
-    a.imm(RCX, JIT_CALL.to_i64())
+    a.lea(RCX, mem_x(R8, R8, 0, 1))
+    a.shl_i(RCX, 32)
     a.or64(RAX, RCX)
-    jit_epilogue(mut a)
+    jit_epilogue(mut a, false)
     vm.jit.far = a.here()
     a.jmp_reg(RDX)
     vm.jit.call = a.here()
@@ -952,13 +961,14 @@ fn jit_prologue(mut a: Asm, l: JitLayout) {
     a.add_m(R12, mem(R15, l.v_frames))
 }
 
-/// Whatever calls are still on the machine's stack are forgotten; `Frame.ret` has their addresses too.
-fn jit_epilogue(mut a: Asm) {
+/// Whatever calls are still on the machine's stack are forgotten; `Frame.ret` has their addresses too. The processor does not forget them: it guesses that a
+/// `ret` goes to where the last one came from, and a wrong guess costs as much as all of this. So there is one only where all calls have returned (`even`).
+fn jit_epilogue(mut a: Asm, even: bool) {
     a.load64(RSP, mem(R15, WORDS_SP * 8))
     a.pop(RCX)
     a.store64(mem(R15, WORDS_SP * 8), RCX)
     for r in [R15, R14, R13, R12, RBX, RBP] { a.pop(r) }
-    a.ret()
+    if even { a.ret() } else { a.pop(RCX); a.jmp_reg(RCX) }
 }
 
 /// What `enter` and `call_in` give besides the numbers of exits: the function has returned, with its result where it was on the stack;
@@ -969,7 +979,9 @@ pub const JIT_NOT: u64 = 0xFFFFFFFE
 pub const JIT_HOME: u64 = 0xFFFFFFFD
 /// Added to the number of an exit: its instruction calls what is likely a native function, with as many arguments as the bits from JIT_CALL_SHIFT on say.
 const JIT_CALL: u64 = 0x100000000
-priv const JIT_CALL_SHIFT: u8 = 33
+/// The same with `new`.
+priv const JIT_CALL_NEW: u64 = 0x200000000
+priv const JIT_CALL_SHIFT: u8 = 34
 
 priv const JC_CALL: u8 = 0
 priv const JC_NEW: u8 = 1
@@ -1157,7 +1169,7 @@ fn Vm.jit_shared_call(mut vm: Vm, mut a: Asm, kind: u8) {
     a.bind(slow)
     if kind == JC_IN {
         a.imm(RAX, JIT_NOT.to_i64())
-        jit_epilogue(mut a)
+        jit_epilogue(mut a, false)
     } else {
         a.jmp_to(vm.jit.missed)
     }
@@ -1806,40 +1818,65 @@ pub fn Vm.jit_handle(mut vm: Vm, id: u64) -> bool needs { Io } fails { Throw } {
     vm.jit_handle_in(id, job)?
 }
 
+/// Runs machine code at `to`, or goes on where that was left by exit `first` if `to` is 0, and calls the native functions that it is left for, until something
+/// else is wanted: the number of the exit, or JIT_HOME where the interpreter takes over with the last frame. Nothing here but what each such call needs, as many
+/// native functions take less time than the way to them.
+@inline
+priv fn Vm.jit_through(mut vm: Vm, to: u64, first: u64, job: u64) -> u64 needs { Io } fails { Throw } {
+    // (asked for once: it stays where it is, and the compiler knows from here on that calls may change all of the Vm)
+    let words = Native.words_at(mut vm.jit.words, 0, 0)
+    let id = if to == 0 { first } else { vm.jit_settled(Native.call2(vm.jit.enter, words, to)) }
+    // (others may have been called since the first exit, so that WORDS_AFTER is theirs)
+    let own = to != 0
+    if id < JIT_CALL || vm.jit.log || vm.too_deep() { return id }
+    let hmark = vm.handles.len()
+    loop {
+        if id < JIT_CALL || (own && vm.jit_job_now() != job) { return id }
+        let argc = id >> JIT_CALL_SHIFT.to_u32()
+        let news = id & JIT_CALL_NEW != 0
+        let base = vm.stack.len() - argc - 2
+        let .Obj(f) = vm.stack[base] else { return id }
+        let Kind.Native { id: native, realm, ctor, .. } = vm.objs[f.to_u64()].kind else { return id }
+        if !calls_only(native) || (news && (!ctor || f == vm.intr[I_PROMISE])) { return id }
+        let back = if own && vm.jit.checking == 0 { vm.jit.words[WORDS_AFTER.to_u64()] } else {
+            let x = vm.jit_exit(id & 0xFFFFFFFF)
+            let at = vm.jit.place(vm.jit.exits.ready[x].resume)
+            if own && at != vm.jit.words[WORDS_AFTER.to_u64()] { vm.write_err("jit: machine code says that it goes on at another place after a native function than its exit does\n"); Native.abort() }
+            at
+        }
+        // nothing but this function decides how it goes on. (The frame knows its place in the program already.)
+        let turn = vm.jit.turn
+        let calls = vm.natives.len()
+        vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id: native, construct: news })
+        let caller = vm.realm
+        vm.enter_realm(realm.to_u32())
+        let r = try vm.call_native(native, f, vm.stack[base + 1], base + 2, argc, if news { Value.Obj(f) } else { Value.Undef })
+        vm.enter_realm(caller)
+        vm.natives.truncate(calls)
+        vm.handles.truncate(hmark)
+        match r {
+            .Ok(v) => { vm.stack[base] = v.in_parts(); vm.stack.truncate(base + 1) },
+            .Err(_) => fail Throw {},
+        }
+        vm.count_flat()
+        vm.maybe_gc()
+        vm.jit.ends = false
+        if back == 0 || vm.heap_full || turn != vm.jit.turn { return JIT_HOME }
+        // (the room that it does not check for was there before the call, and what has grown meanwhile stays)
+        id = vm.jit_settled(Native.call2(vm.jit.enter, words, back))
+        own = true
+    }
+}
+
 /// The same for an exit from job `job`. Where one belongs to a later job, as the function that a batch of jobs had called is over, it is for `jit_after_jobs`.
 priv fn Vm.jit_handle_in(mut vm: Vm, first: u64, job: u64) -> bool needs { Io } fails { Throw } {
     let id = first
     let at: u64 = 0
-    let roomy = false
     loop {
-        if at != 0 {
-            if roomy { roomy = false } else { vm.jit_room() }
-            id = vm.jit_enter(at)
-            if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
-        }
-        if id >= JIT_CALL {
-            let argc = id >> JIT_CALL_SHIFT.to_u32()
-            id &= 0xFFFFFFFF
-            let base = vm.stack.len() - argc - 2
-            let x = vm.jit_exit(id)
-            let news = vm.jit.exits.ready[x].op is .New(_)
-            if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id: native, ctor, .. } && calls_only(native) && !vm.jit.log && (!news || (ctor && f != vm.intr[I_PROMISE])) {
-                // the short way: nothing but this function decides how it goes on. (The frame knows its place in the program already.)
-                let resume = vm.jit.place(vm.jit.exits.ready[x].resume)
-                let (turn, hmark) = (vm.jit.turn, vm.handles.len())
-                let done = try vm.jit_invoke(base, argc, news)
-                vm.handles.truncate(hmark)
-                done?
-                vm.count_flat()
-                vm.maybe_gc()
-                vm.jit.ends = false
-                if resume == 0 || vm.heap_full || turn != vm.jit.turn { return false }
-                at = resume
-                // (it was there before the call, and what has grown meanwhile stays)
-                roomy = true
-                continue
-            }
-        }
+        if at != 0 { vm.jit_room() }
+        id = vm.jit_through(at, id, job)?
+        if vm.jit_job_now() != job { vm.jit.went_on = id + 1; return true }
+        if id >= JIT_CALL { id &= 0xFFFFFFFF }
         if id >= JIT_NOT { vm.jit.went_on = id + 1; return true }
         if id == JIT_HOME { return false }
         let x = vm.jit_exit(id)
@@ -1976,24 +2013,24 @@ priv fn Vm.jit_step(mut vm: Vm, op: Op, fi: u64, pc: u32) -> bool needs { Io } f
     if op is .Call(argc) {
         let base = vm.stack.len() - argc.to_u64() - 2
         if vm.stack[base] is .Obj(f) && vm.objs[f.to_u64()].kind is .Native { id, .. } && calls_only(id) {
-            vm.jit_invoke(base, argc.to_u64(), false)?
+            vm.jit_invoke(base, argc.to_u64())?
             return false
         }
     }
     vm.exec_op(op, fi, pc)?
 }
 
-/// `invoke` for a call, or `new`, of a native function, whose result takes the place of the operands: written out here, as each function that hands on
+/// `invoke` for a call of a native function, whose result takes the place of the operands: written out here, as each function that hands on
 /// a result costs more than many of these functions take. The caller restores `handles`.
 @inline
-priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64, news: bool) needs { Io } fails { Throw } {
+priv fn Vm.jit_invoke(mut vm: Vm, base: u64, argc: u64) needs { Io } fails { Throw } {
     vm.stack_check()?
     let f = vm.stack[base].obj_id()
     let .Native { id, realm, .. } = vm.objs[f.to_u64()].kind else { return }
-    vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct: news })
+    vm.natives.push(NativeCall { at: vm.frames.len().to_u32(), base: base.to_u32(), id, construct: false })
     let caller = vm.realm
     vm.enter_realm(realm.to_u32())
-    let r = try vm.call_native(id, f, vm.stack[base + 1], base + 2, argc, if news { Value.Obj(f) } else { Value.Undef })
+    let r = try vm.call_native(id, f, vm.stack[base + 1], base + 2, argc, .Undef)
     vm.enter_realm(caller)
     vm.natives.truncate(vm.natives.len() - 1)
     match r {
