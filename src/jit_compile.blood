@@ -263,6 +263,7 @@ pub fn empty_fun() -> JitFun {
 
 /// A translator for function `fun`, with the state that frame `fi` is in.
 priv fn Vm.jit_begin(mut vm: Vm, fun: u32, fi: u64) -> Jc needs { Io } {
+    vm.jit_more_doors()
     if fun != NONE { vm.jit_turn_of(fun) }
     let f = if fun == NONE { empty_fun() } else { std.mem.replace(mut vm.jit.funs[fun.to_u64()], empty_fun()) }
     // (NONE: only to write an exit)
@@ -447,38 +448,42 @@ priv fn Vm.jit_code_of(vm: Vm, fun: u32, c: Jc) -> u64 {
 }
 
 /// Writes the code of exit `id`, which goes on to `target`, or with 0 to wherever `links` says; from now on the exit goes there at once. Its address. The
-/// code of frames that are still to be made always goes by way of `links`. When memory is about to end, the code only serves once.
+/// code that makes frames or handlers serves many exits, so it is called. (To go by way of `links` instead meant to wait for memory each time: it is a large
+/// table, and the exits taken lie all over it.) When memory is about to end, the code only serves once.
 pub fn Vm.jit_write_exit(mut vm: Vm, id: u64, target: u64) -> u64 needs { Io } {
     let used = vm.jit.used
     let once = vm.jit_space() < 0x80000
     let saves: Vec<Saved> = []
     let s = vm.jit.exits.stub(id, mut saves)
     let c = vm.jit_begin(NONE, 0)
-    let to = target
+    let first: u64 = 0
     if s.build != NONE {
         let k = s.build.to_u64()
-        if vm.jit.builds[k].address == 0 {
-            to = c.a.here()
-            if !once { vm.jit.builds[k].address = to }
+        first = vm.jit.builds[k].address
+        if first == 0 {
+            first = c.a.here()
+            if !once { vm.jit.builds[k].address = first }
             c.f.realm = vm.jit.builds[k].realm
             c.write_build(vm.jit.builds[k].build, vm.jit.room)
-        } else { to = vm.jit.builds[k].address }
+        }
     } else if s.tail != NONE {
         let k = s.tail.to_u64()
-        if vm.jit.tails[k].address == 0 {
-            to = c.a.here()
-            if !once { vm.jit.tails[k].address = to }
+        first = vm.jit.tails[k].address
+        if first == 0 {
+            first = c.a.here()
+            if !once { vm.jit.tails[k].address = first }
             c.write_tries(vm.jit.tails[k].tries, 0, RBX)
-            c.a.jmp_to(c.leave)
-        } else { to = vm.jit.tails[k].address }
+            c.a.ret()
+        }
     }
     let at = c.a.here()
     c.write_saves(s.from.to_u64(), s.to.to_u64(), saves, vm.jit.saved_k)
-    if to == 0 || to != target {
+    if first != 0 { c.a.call_to(first) }
+    if target == 0 {
         c.a.imm(RAX, id.to_i64())
         c.a.imm(RDX, s.depth.to_i64())
     }
-    c.a.jmp_to(if to == 0 { c.leave } else { to })
+    c.a.jmp_to(if target == 0 { c.leave } else { target })
     let _ = c.a.finish()
     if vm.jit.map {
         let x = vm.jit_exit(id)
@@ -520,7 +525,8 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
     }
     vm.jit.pieces -= 1
     let arrives = at_start && !(vm.protos[proto.to_u64()].is_generator && vm.protos[proto.to_u64()].is_async)
-    let arrive = if arrives { vm.jit.room + vm.jit.used } else { 0 }
+    let arrive: u64 = 0
+    let door: u64 = 0
     let at: u64 = 0
     loop {
         let c = vm.jit_begin(fun, fi)
@@ -530,7 +536,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
             if !c.f.derived && vm.protos[proto.to_u64()].kind != FK_ARROW { c.slots[0].ty = TY_SOME }
             for i in c.f.placed.to_u64() + 1..c.fixed() { c.slots[i] = Slot { ty: TY_UNDEF, at: AT_CONST, k: .Undef, hint: .Undef } }
         }
-        if arrives { vm.jit_arrive(mut c.a, proto) }
+        if arrives { arrive = c.a.here(); door = vm.jit_arrive(mut c.a, proto) }
         let begin = c.a.label()
         c.a.bind(begin)
         vm.jit_find_root(mut c, pc)
@@ -557,7 +563,7 @@ pub fn Vm.jit_compile(mut vm: Vm, fi: u64, pc: u32, begins: bool) -> u64 needs {
         vm.jit.table[t + JT_CODE] = p.code_at.to_u64()
         vm.jit.table[t + JT_BEGIN] = at
         // async generators are entered by the interpreter, classes not without `new`
-        if arrive != 0 { vm.jit.table[t + JT_ENTRY] = at; vm.jit.table[t + JT_ARRIVE] = arrive }
+        if arrive != 0 { vm.jit.table[t + JT_ENTRY] = at; vm.jit.table[t + JT_ARRIVE] = arrive; vm.jit_open_door(proto, door) }
     }
     at
 }
@@ -636,10 +642,11 @@ priv fn Vm.jit_say_solid(mut vm: Vm, c: Jc) needs { Io } {
 }
 
 /// Makes a function start over, with counting. Frames may still be in its code, which stays.
-pub fn Vm.jit_forget(mut vm: Vm, fun: u32) {
+pub fn Vm.jit_forget(mut vm: Vm, fun: u32) needs { Io } {
     let proto = vm.jit.funs[fun.to_u64()].proto
     if (vm.jit.fun_of.lookup(proto) ?? NONE) != fun { return }
     vm.jit.fun_of.remove(proto)
+    vm.jit_shut_door(proto)
     let t = proto.to_u64() * JT_WORDS
     vm.jit.table[t + JT_ENTRY] = 0
     vm.jit.table[t + JT_ARRIVE] = 0

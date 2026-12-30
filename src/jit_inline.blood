@@ -241,7 +241,7 @@ pub fn Vm.jit_mend(mut vm: Vm, e: JitExit) needs { Io } {
 }
 
 /// Function `fun` is compiled again the next time it is called.
-priv fn Vm.jit_start_over(mut vm: Vm, fun: u32) {
+priv fn Vm.jit_start_over(mut vm: Vm, fun: u32) needs { Io } {
     let t = vm.jit.funs[fun.to_u64()].proto.to_u64() * JT_WORDS
     let again = vm.jit.table[t + JT_AGAIN]
     vm.jit_forget(fun)
@@ -261,6 +261,21 @@ pub fn Vm.jit_this_fits(mut vm: Vm, mut c: Jc, i: u64, fun: u32) -> bool {
 
 /// Leaves unless the object with the number in `r` is a closure of function `fun`.
 pub fn Vm.jit_need_callee(mut vm: Vm, mut c: Jc, r: u8, fun: u32) { vm.jit_need_proto(mut c, r, vm.jit.funs[fun.to_u64()].proto) }
+
+/// Whether closure `f` is the only one that its function ever had. Then its number says as much as the closure itself, which code that compares it need not get from
+/// memory: in a large program most functions are like that, and fetching their closures was a third of what calls took.
+pub fn Vm.jit_is_only(vm: Vm, f: u32) -> bool {
+    f != NONE && vm.in_use(f.to_u64()) && vm.objs[f.to_u64()].kind is .Closure { proto, .. } && vm.protos[proto.to_u64()].closures < 2
+}
+
+/// Leaves unless the number in `r` is that of closure `f` (`jit_is_only`), of function `fun`.
+priv fn Vm.jit_need_only(mut vm: Vm, mut c: Jc, r: u8, f: u32, fun: u32) {
+    let _ = vm.jit.known.insert(vm.jit.funs[fun.to_u64()].proto)
+    vm.note_called(f)
+    let out = c.side(JR_SHAPE)
+    c.a.cmp32_i(r, f.cast_signed())
+    c.a.jcc(CC_NE, out)
+}
 
 pub fn Vm.jit_need_proto(mut vm: Vm, mut c: Jc, r: u8, proto: u32) {
     let l = c.l
@@ -343,7 +358,7 @@ pub fn Vm.jit_may_enter(mut vm: Vm, mut c: Jc, f: u32, r: u8) -> u32 {
     if c.noted(JR_SHAPE) >= 3 { return NONE }
     let fun = vm.jit_callee(mut c, f, false)
     if fun == NONE { return NONE }
-    if r != NO_REG { vm.jit_need_callee(mut c, r, fun) }
+    if r != NO_REG { if vm.jit_is_only(f) { vm.jit_need_only(mut c, r, f, fun) } else { vm.jit_need_callee(mut c, r, fun) } }
     c.need_room()
     fun
 }
@@ -355,11 +370,15 @@ pub fn Vm.jit_call_closure(mut vm: Vm, mut c: Jc, argc: u32) -> u32 {
     let fun = if c.noted(JR_SHAPE) >= 3 || c.noted(JR_TYPE) >= 3 || c.guess(base) != TY_OBJ {
         vm.jit_refuse(c, 0, if c.guess(base) == TY_UNKNOWN { "nothing is known of it" } else if c.guess(base) != TY_OBJ { "no function" } else { "has met others" })
     } else { vm.jit_callee(mut c, f, false) }
-    if fun == NONE || !c.need(base, TY_OBJ) || !vm.jit_this_fits(mut c, base + 1, fun) { return c.call_out(argc, c.call) }
+    if fun == NONE || !c.need(base, TY_OBJ) || !vm.jit_this_fits(mut c, base + 1, fun) { return vm.jit_call_out(mut c, argc) }
     let id = c.identity(base)
     if c.slots[base].at != AT_CONST && !(c.fact(CA_FUN, id) is .Some(g) && g.v == fun) {
         let r = c.reg(base)
-        vm.jit_need_callee(mut c, r, fun)
+        if vm.jit_is_only(f) {
+            vm.jit_need_only(mut c, r, f, fun)
+            // from here on it is a constant, and so is what it finds in the scopes around it and never changes
+            if !c.is_local(base) { c.release(base); c.slots[base] = const_slot(.Obj(f)); c.moves += 1 }
+        } else { vm.jit_need_callee(mut c, r, fun) }
         c.add_fact(Fact { kind: CA_FUN, slot: id, v: fun, r1: NO_REG, r2: NO_REG })
     }
     c.need_room()
@@ -613,7 +632,7 @@ pub fn Jc.write_builds(mut c: Jc) {
     }
 }
 
-/// One of them. In a piece of its own (`Vm.jit_write_exit`), `Site.back` counts from `room`; otherwise that is 0.
+/// One of them. In a piece of its own (`Vm.jit_write_exit`), `Site.back` counts from `room`, and it is called; otherwise that is 0, and it leaves.
 pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
     let l = c.l
     c.write_tries(b.tries, 0, RBX)
@@ -671,7 +690,7 @@ pub fn Jc.write_build(mut c: Jc, b: Build, room: u64) {
     c.write_tries(b.tries, n.to_u32(), RBX)
     c.a.add64_mi(mem(R15, l.v_frames + 8), n.to_i32())
     c.a.add_i(R14, (b.sites[n - 1].low * 16).to_i32())
-    c.a.jmp_to(c.leave)
+    if room == 0 { c.a.jmp_to(c.leave) } else { c.a.ret() }
 }
 
 pub fn Jc.write_returns(mut c: Jc) {
@@ -682,5 +701,10 @@ pub fn Jc.write_returns(mut c: Jc) {
         c.a.imm(RAX, id.to_i64())
         c.a.imm(RDX, depth.to_i64())
         c.a.jmp_to(c.leave)
+    }
+    for (label, on) in c.others {
+        c.a.bind(label)
+        c.a.call_to(c.call)
+        c.a.jmp(on)
     }
 }
