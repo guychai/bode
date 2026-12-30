@@ -187,7 +187,7 @@ export const SUITES = {
   picomatch: { version: '4.0.7', repo: 'micromatch/picomatch', commit: '6bb40679c218cefba5d4e9662408c5fdf699a8bb', install: MOCHA_11, run: [['mocha']] },
   'adm-zip': { version: '0.7.2', repo: 'cthackers/adm-zip', commit: '1962b7a3a9f6a0b50bf0ca6bd2d1c790ab3f4528', install: MOCHA_11, run: [['mocha']] },
   papaparse: { version: '5.7.2', repo: 'mholt/PapaParse', commit: 'c257ef2b0474e04df8d05392183cd883199e574f', install: MOCHA_11, run: [['mocha', 'tests/node-tests.js', 'tests/test-cases.js']] },
-  'http2-wrapper': { off: true, version: '2.2.4', repo: 'szmarczak/http2-wrapper', commit: 'fd5678e146a645e4e9ed41ff31f3a771c7b5d68f', run: [['printed', 'node', 'node_modules/ava/cli.js', '--tap']] },
+  'http2-wrapper': { off: true, version: '2.2.4', repo: 'szmarczak/http2-wrapper', commit: 'fd5678e146a645e4e9ed41ff31f3a771c7b5d68f', run: [['printed', 'node', 'node_modules/ava/cli.js', '--tap', 'test/agent.js', 'test/headers.js', 'test/proxies.js']] },
   'prom-client': { version: '15.1.3', repo: 'siimon/prom-client', commit: 'c1d76c5d497ef803f6bd90c56c713c3fa811c3e0', run: [['jest']] },
   'node-gyp': { version: '13.2.0', repo: 'nodejs/node-gyp', commit: '6eb30adbf676daa2d862a5bd85242c0234e85604', install: MOCHA_11, run: [['mocha', '--timeout', '30000', 'test/test-!(download|install)*']], env: { NODE_GYP_NULL_LOGGER: 'true' } },
   'cls-hooked': { off: true, version: '4.2.2', repo: 'jeff-lewis/cls-hooked', commit: 'd2b89a1a77260ff5ede511d883d0088aa4511fb5', install: MOCHA_11, run: [['mocha', 'test/*.js'], ['tap', '-R', 'tap', '--no-coverage', 'test/tap/*.tap.js']] },

@@ -28,3 +28,15 @@ assert.deepStrictEqual(sites(() => new (class Q { constructor() { throw new Erro
 assert.deepStrictEqual(sites(() => new (function F() { throw new Error('x'); })())[0], [null, 'F', null]);
 assert.deepStrictEqual(sites(() => [1].forEach(() => { throw new Error('x'); }))[1], ['Array', 'forEach', 'forEach']);
 assert.deepStrictEqual(sites(() => { 'use strict'; Object.defineProperty(BigInt.prototype, 'go', { configurable: true, value: function go() { throw new Error('x'); } }); 5n.go(); })[0], ['BigInt', 'go', 'go']);
+
+// what a function that prepares traces reads in `stack` is the trace without it, as vitest expects that looks for its caller there
+Error.prepareStackTrace = (e, s) => `${s.length > 1}|${e.stack}`;
+function outermost() { return new Error('m').stack; }
+assert.match(outermost(), /^true\|Error: m\n {4}at outermost \(.*trace_names\.js:\d+:\d+\)\n {4}at Object\.<anonymous> /);
+Error.prepareStackTrace = (e) => e.stack;
+const held = {};
+Error.captureStackTrace(held);
+assert.match(held.stack, /^Error\n {4}at Object\.<anonymous> /);
+Error.prepareStackTrace = () => { throw new Error('no'); };
+const again = new Error('again');
+for (let i = 0; i < 2; i++) assert.throws(() => again.stack, /^Error: no/);
