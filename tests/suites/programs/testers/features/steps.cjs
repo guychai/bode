@@ -1,0 +1,1 @@
+const { Given, When, Then } = require('@cucumber/cucumber'), assert = require('assert'); Given('the number {int}', function (n) { this.n = n; }); When('I add {int}', async function (n) { this.n += n; }); Then('I have {int}', function (n) { assert.equal(this.n, n); });

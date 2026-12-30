@@ -135,4 +135,8 @@ export const SUITES = {
   lmdb: { version: '3.5.12', repo: 'kriszyp/lmdb-js', commit: '0c726b78c3119c96097d39f9deaa94ec8a3fa2e3', prepare: [['gyp', 'rebuild'], ['npm', 'run', 'build-js']], run: [['mocha', 'test/**.test.js', '--expose-gc', '--recursive']], limit: 600 },
   // programs of our own, which use tools and packages from npm
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
+  addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
+  built: { off: true, version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh']], limit: 900 },
+  testers: { off: true, version: 'ava, tap, jest, vitest ...', files: 'testers', run: [['program', 'run.sh']], limit: 600 },
+  runners: { off: true, version: 'TypeScript, bundlers, watchers', files: 'runners', run: [['program', 'run.sh']], limit: 600 },
 };

@@ -11,11 +11,11 @@ ended with $?"
 # starts a server; `ready PORT`, waits for it, `stop` ends it as ctrl-c does
 serve() { setsid "$@" > /tmp/server.txt 2>&1 & SERVER=$!; }
 ready() { for _ in $(seq 150); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return; sleep 0.2; done; echo "nobody at port $1"; cat /tmp/server.txt; }
-stop() { kill -INT -"$SERVER"; wait "$SERVER"; echo "server ended with $?"; }
+stop() { (sleep 10; kill -KILL -"$SERVER") 2> /dev/null & local late=$!; kill -INT -"$SERVER"; wait "$SERVER"; echo "server ended with $?"; kill $late 2> /dev/null; }
 # runs functions of the script at the same time, each with a home folder of its own, and prints what they printed in this order
 parts() {
   local p
   for p in "$@"; do mkdir -p "/tmp/parts/$p"; (export HOME=/tmp/parts/$p; "$p") > "/tmp/parts/$p.txt" 2>&1 & done
   for p in "$@"; do while [ -n "$(jobs -rp | grep -vx "${SERVER:-none}")" ]; do sleep 0.1; done; cat "/tmp/parts/$p.txt"; done
 }
-. "$1"
+script=$1; shift; . "./$script" "$@"

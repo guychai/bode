@@ -1,0 +1,1 @@
+const { series, parallel, src, dest } = require('gulp'); const a = (cb) => { console.log('a'); cb(); }, b = async () => console.log('b'), copy = () => src('src/*.ts').pipe(dest('/tmp/gulp')); exports.default = series(a, parallel(b, copy)); exports.bad = async () => { throw new Error('bad task'); };
