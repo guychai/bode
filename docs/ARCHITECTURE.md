@@ -1869,7 +1869,8 @@ are properties of the class itself, as it has them only once. Debuggers and heap
 
 **Bound functions** (`jit_call_bound`) are called like their target, with `this` from the bound one. One of a native function without arguments of its own, as `Function.prototype.call.bind(Object.prototype.hasOwnProperty)`,
 turns into its target right on the stack (`jit_unbind`): the instruction stays the same call, so all that is known about `g.call(…)` applies, and leaving the code needs nothing special. **Rest in a pattern** (`CopyRestBut`) and spread copy by shape,
-symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there.
+symbols included. A computed key that the rest leaves out waits in a local of its own; the code is made for the key that it met there. For
+another shape or key the code goes on in a piece that knows all that was known before (`jit_look_again`), up to three times: after an ordinary exit nobody would know any more that the object to be filled is new.
 
 **Computed keys in literals** (`DefineElem`). A constant name or a symbol that is mostly the same becomes a property like one that is written out (`jit_define_known`). Other names, and those behind a computed one, since
 the shape is not known from there on, go by the table of places, which the interpreter fills for them (`jit_note_place`), but not where an assignment would meet a setter: a literal defines, it does not assign.
