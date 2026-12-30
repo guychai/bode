@@ -36,6 +36,7 @@ source bytes ──lexer.blood──▶ tokens ──parser.blood──▶ Ast �
 | `names.blood` | Names used by each function, for capture analysis |
 | `infer_names.blood` | What traces, profiles and coverage call functions without a name (`exports.run`), after V8's rules |
 | `defer.blood` | Functions compiled at their first call |
+| `ahead.blood` | The thread that parses files before the program comes to them |
 | `name_index.blood` | Finding texts by hash: the names of the VM, and those of a source |
 | `key_lists.blood` | `Object.keys`, `values`, `entries`, `assign` and `for…in` for ordinary objects, by shape |
 | `lists.blood` | Memory for the lists of new arrays, and copying from one to another |
@@ -200,6 +201,13 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   such a place do not wait. **A new early error in the compiler needs such a note**, and an error text must not depend on when it is found. Short functions,
   those called where they stand, and everything under a debugger or coverage do not wait either. `BODE_DEFER=always` lets every function
   wait, `never` none; the suites have to pass with both.
+  The tree of a file goes at the second collection after which hardly anything was compiled from it; its functions are then parsed again when they are called, which
+  costs three times as much per byte.
+- **Files are parsed ahead** (`ahead.blood`). The parser notes what a text asks for (`Ast.wants`), and one thread for the whole process finds and parses these files in the order in
+  which the program will come to them, up to 2 MB of source ahead. It is a guess and never changes what happens: the engine finds and reads each file as always, and takes
+  a tree only for the very same text, wrapper included. **Nothing the parser does may depend on the engine**, therefore, but for what `parse_text` is given. The thread is started by the first
+  file that asks for another one, and not at all where there is only one processor, under the permission model, and in workers.
+- **Wide scopes have an index** (`Scope.find`): TypeScript's own one has thirteen thousand names. Whoever adds a binding uses `Scope.add`.
   The syntax tree of a program is let go at its second garbage collection (`Vm.let_go_trees`): a function that waits keeps its parameters and the place of its body, which is
   parsed again at the first call (`Ast.parse_later`), as Node does it too. Trees were 30 to 50 MB of a large program, and most of it is never called; what is called while the program loads
   still finds its tree. What the

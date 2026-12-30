@@ -1,0 +1,504 @@
+/// Files that a program is about to load are parsed ahead, on a thread of their own.
+///
+/// A program of many files spends a fifth of its start in the parser, one file after the other, while the other processors do nothing. The parser notes which
+/// files a text asks for: `require('…')` outside of functions, and `import`. The thread finds these files, parses them, and goes on with what they ask for, in the
+/// order in which the program will come to them. `Vm.parsed_ahead` takes the tree over, or waits for it if the thread is at that file.
+///
+/// **It is only a guess and never changes what happens.** The engine finds and reads each file as always, and takes a tree only for the very same text. What was not
+/// found, has an error, is made by a hook or changed meanwhile, is parsed as if there were no thread. The thread knows nothing of the engine: it gets names and gives
+/// trees. It only opens what stat() says is a file, so it waits for nobody.
+///
+/// One thread for the whole process, for the engine of the main thread, and none where there is one processor, or where a program may not read all files
+/// (lib/internal/modules/cjs/loader.js). It stops when it is AHEAD_ROOM ahead. What nobody asked for goes with the second collection.
+///
+/// V8 has the like for scripts that a browser streams; the rest is our own.
+namespace bode
+
+// What both share, by its place in a block of C memory: a mutex, the conditions "there is something to do" and "a file is done", the three words of a Vec with the `Board`,
+// whether the thread sleeps, and whether the engine waits.
+priv const AH_MUTEX: u64 = 0
+priv const AH_WORK: u64 = 64
+priv const AH_DONE: u64 = 128
+priv const AH_BOARD: u64 = 192
+priv const AH_IDLE: u64 = 216
+priv const AH_WAITS: u64 = 224
+priv const AH_SIZE: u64 = 232
+
+/// So many bytes of source may lie parsed. Their trees take about three times that.
+priv const AHEAD_ROOM: u64 = 0x200000
+/// Larger files take longer than the program needs to come to them, or are data.
+priv const AHEAD_LARGEST: u64 = 0x1000000
+priv const AHEAD_STACK: u64 = 0x800000
+/// A program that loads more files than this makes them itself, over and over.
+priv const AHEAD_MOST: u64 = 20000
+
+/// How the loaders wrap a CommonJS module.
+priv const CJS_HEAD: str = "(function (exports,require,module,__filename,__dirname) {"
+priv const CJS_TAIL: str = "\n})"
+
+/// A file that is asked for, by the name in the text, from folder `dir`.
+pub struct Wish { dir: str, name: str, imported: bool }
+
+priv struct AheadFile { path: str, sum: u32, is_module: bool, src: Vec<u8>, ast: Vec<Ast>, age: u8 = 0 }
+
+priv struct Board {
+    /// What CommonJS modules ask for, the next one last: they load one file with all it needs, and then the next.
+    deep: Vec<Wish> = []
+    /// What modules ask for, first come, first served, and the next one.
+    wide: Vec<Wish> = []
+    next: u64 = 0
+    /// Files that one of both has seen.
+    known: Set<str>
+    /// The one the thread is at, or "".
+    at: str = ""
+    done: Vec<AheadFile> = []
+    size: u64 = 0
+}
+
+/// In the engine: the block, or 0; what waits until the library has decided whether there is to be a thread; and whether it has.
+pub struct AheadState { block: u64 = 0, first: Vec<Wish> = [], decided: bool = false }
+
+@repr(C) priv struct BoardLens { words: [u64; 2], v: Vec<Board> }
+@inline(never)
+priv fn BoardLens.at(mut l: BoardLens) -> u64 needs { Native } { Native.words_at(mut l.words, 0, 0) + 16 }
+
+/// Takes the board out of the block, and puts it back. The mutex is held.
+priv fn take_board(b: u64) -> Vec<Board> needs { Native, std.Unsafe } {
+    let l = BoardLens { words: [0, 0], v: [] }
+    let w = l.at()
+    for i in 0..3u64 { poke64(w + i * 8, peek64(b + AH_BOARD + i * 8)); poke64(b + AH_BOARD + i * 8, 0) }
+    std.mem.replace(mut l.v, [])
+}
+priv fn put_board(b: u64, move v: Vec<Board>) needs { Native, std.Unsafe } {
+    let l = BoardLens { words: [0, 0], v: move v }
+    let w = l.at()
+    for i in 0..3u64 { poke64(b + AH_BOARD + i * 8, peek64(w + i * 8)); poke64(w + i * 8, 0) }
+    let _ = std.mem.replace(mut l.v, [])
+}
+
+priv fn Board.wish(mut a: Board) -> Option<Wish> {
+    if a.size >= AHEAD_ROOM || a.known.len() >= AHEAD_MOST { return .None }
+    if a.deep.try_pop() is .Some(w) { return .Some(w) }
+    if a.next < a.wide.len() {
+        a.next += 1
+        return .Some(std.mem.replace(mut a.wide[a.next - 1], Wish { dir: "", name: "", imported: false }))
+    }
+    a.wide.clear()
+    a.next = 0
+    .None
+}
+
+priv fn Board.add(mut a: Board, move list: Vec<Wish>) {
+    // (the first one is to be the last)
+    let i = list.len()
+    while i > 0 { i -= 1; if !list[i].imported { a.deep.push(Wish { dir: list[i].dir.clone(), name: list[i].name.clone(), imported: false }) } }
+    for w in move list { if w.imported { a.wide.push(w) } }
+}
+
+/// What the text of `a`, a file in folder `dir`, asks for, but for modules of the library.
+priv fn Ast.wishes(a: Ast, dir: str) -> Vec<Wish> {
+    let out: Vec<Wish> = []
+    for id in a.wants {
+        let name = utf8_of(a.pool.get(id))
+        if name.len() == 0 || name.starts_with("node:") || name.starts_with("#") || lib_source(name).len() > 0 { continue }
+        out.push(Wish { dir: dir.clone(), name, imported: a.is_module })
+    }
+    out
+}
+
+priv fn folder_of(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let i = b.len()
+    while i > 1 && b[i - 1] != 47 { i -= 1 }
+    if i > 1 { path[0..i - 1] } else { "/" }
+}
+
+// ---------------------------------------------------------------- the thread
+
+@export("bode_parse_ahead")
+pub fn ahead_thread(b: u64) -> u64 {
+    provide { std.Unsafe } { provide { Native, Libc, Stack } {
+        let floor = stack_here() - AHEAD_STACK / 8 * 7
+        let finder = Finder { types: Map.new(), real: Map.new() }
+        let _ = Native.mutex_lock(b + AH_MUTEX)
+        let on = true
+        while on {
+            let v = take_board(b)
+            let next = v[0].wish()
+            put_board(b, move v)
+            let .Some(w) = move next else {
+                poke64(b + AH_IDLE, 1)
+                let _ = Native.cond_wait(b + AH_WORK, b + AH_MUTEX)
+                poke64(b + AH_IDLE, 0)
+                continue
+            }
+            let _ = Native.mutex_unlock(b + AH_MUTEX)
+            let found = finder.find(w)
+            let _ = Native.mutex_lock(b + AH_MUTEX)
+            let .Some((path, is_module)) = move found else { continue }
+            v = take_board(b)
+            let is_new = v[0].known.insert(path.clone())
+            if is_new { v[0].at = path.clone() }
+            put_board(b, move v)
+            if !is_new { continue }
+            let _ = Native.mutex_unlock(b + AH_MUTEX)
+            let made = parse_file(path, is_module, floor)
+            let more: Vec<Wish> = []
+            if made is .Some(f) { let dir = folder_of(path); more = f.ast[0].wishes(dir) }
+            let _ = Native.mutex_lock(b + AH_MUTEX)
+            v = take_board(b)
+            v[0].at = ""
+            v[0].add(move more)
+            if move made is .Some(f) { v[0].size += f.src.len(); v[0].done.push(f) }
+            put_board(b, move v)
+            if peek64(b + AH_WAITS) != 0 { let _ = Native.cond_signal(b + AH_DONE) }
+        }
+        0
+    } }
+}
+
+/// The text and the tree of a file, as the engine makes them; nothing if there is anything wrong.
+priv fn parse_file(path: str, is_module: bool, floor: u64) -> Option<AheadFile> needs { Libc, Stack } {
+    let .Some(text) = file_bytes(path) else { return .None }
+    let from: u64 = if text.len() >= 3 && text[0] == 0xEF && text[1] == 0xBB && text[2] == 0xBF { 3 } else { 0 }
+    let wrap = Wrap {}
+    let src: Vec<u8> = []
+    if is_module { src = if from == 0 { move text } else { text.view_of()[from..text.len()].to_vec() } }
+    else { let (bytes, w) = wrapped_text(text.view_of()[from..text.len()].to_vec(), "(function (", "exports,require,module,__filename,__dirname", CJS_TAIL); src = bytes; wrap = w }
+    let .Ok(ast) = try parse_text(mut src, is_module, false, false, floor, wrap) else { return .None }
+    .Some(AheadFile { sum: ascii_hash(std.bytes.of_str(path)), path: path.clone(), is_module, src, ast: [ast] })
+}
+
+/// What is in a file, if it is one.
+priv fn file_bytes(path: str) -> Option<Vec<u8>> needs { Libc } {
+    let st = StatxBuf { w: [0; 32] }
+    let p = std.bytes.of_str(path)
+    if sys_stat(0, p, 0, mut st) < 0 || file_kind(st) != KIND_FILE || st.w[5] > AHEAD_LARGEST { return .None }
+    // O_CLOEXEC | O_NONBLOCK
+    let fd = errno_of(try Libc.open_at(std.bytes.of_str("$path\0").view_of(), 0x80800, 0))
+    if fd < 0 { return .None }
+    let out: Vec<u8> = Vec.filled(st.w[5] + 1, 0u8)
+    let n: u64 = 0
+    let ok = true
+    while n < out.len() {
+        let r = sys_read(fd.to_i32(), mut out[n..out.len()], -1)
+        if r < 0 { ok = false }
+        if r <= 0 { break }
+        n += r.to_u64()
+    }
+    let _ = sys_fd(SF_CLOSE, fd.to_i32(), 0, 0)
+    if !ok || n != st.w[5] { return .None }
+    out.truncate(n)
+    .Some(out)
+}
+
+// ---------------------------------------------------------------- finding files
+
+/// Finds the usual cases of what lib/internal/modules/ finds.
+priv struct Finder {
+    /// For each folder: whether `.js` files in it are modules, as the next package.json says.
+    types: Map<str, bool>
+    /// Folders without links in their paths.
+    real: Map<str, str>
+}
+
+priv fn kind_of_path(path: str, link: bool) -> u64 needs { Libc } {
+    let st = StatxBuf { w: [0; 32] }
+    if sys_stat(if link { 1 } else { 0 }, std.bytes.of_str(path), 0, mut st) < 0 { 0 } else { file_kind(st) }
+}
+
+/// The file, and whether it is a module.
+priv fn Finder.find(mut f: Finder, w: Wish) -> Option<(str, bool)> needs { Native, Libc, std.Unsafe } {
+    let near = w.name.starts_with("./") || w.name.starts_with("../") || w.name == "." || w.name == ".."
+    let path = if near { find_file(joined(w.dir, w.name), !w.imported)? } else if w.name.starts_with("/") { find_file(w.name.clone(), !w.imported)? } else { find_package(w)? }
+    if !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")) { return .None }
+    // the loaders know files by their paths without links
+    let dir = folder_of(path)
+    if kind_of_path(path, true) != KIND_FILE { path = real_path(path)?; dir = folder_of(path) }
+    else {
+        if !(f.real.get_view(dir) is .Some(_)) { f.real.insert(dir.clone(), real_path(dir)?) }
+        let real = f.real.get_view(dir) ?? ""
+        if real != dir { path = "$real${path[dir.len()..path.len()]}"; dir = real }
+    }
+    let is_module = path.ends_with(".mjs") || path.ends_with(".js") && f.is_modules(dir)
+    .Some((path, is_module))
+}
+
+priv fn Finder.is_modules(mut f: Finder, dir: str) -> bool needs { Libc } {
+    if f.types.get_view(dir) is .Some(t) { return t }
+    let r = if dir.ends_with("/node_modules") || dir == "/" { false }
+    else if file_bytes("$dir/package.json") is .Some(text) { json_field(text, 0, "type") is .Some(at) && json_text(text, at) is .Some(t) && t == "module" }
+    else { f.is_modules(folder_of(dir)) }
+    f.types.insert(dir.clone(), r)
+    r
+}
+
+priv fn real_path(path: str) -> Option<str> needs { Native, std.Unsafe } {
+    let p = c_copy(path)
+    let r = Native.call2(Native.dlsym(0, c"realpath"), p, 0)
+    Native.free(p)
+    if r == 0 { return .None }
+    let s = text_at(r)
+    Native.free(r)
+    .Some(s)
+}
+
+/// `name`, which begins with a dot, from folder `dir`.
+priv fn joined(dir: str, name: str) -> str {
+    let parts: Vec<str> = []
+    for p in dir.split("/") { if p != "" { parts.push(p) } }
+    for p in name.split("/") {
+        if p == ".." { let _ = parts.try_pop() } else if p != "" && p != "." { parts.push(p) }
+    }
+    let out = ""
+    for p in parts { out = "$out/$p" }
+    if out == "" { "/" } else { out }
+}
+
+/// The file `base`, for require() also with an extension or as a folder.
+priv fn find_file(base: str, loose: bool) -> Option<str> needs { Libc } {
+    let kind = kind_of_path(base, false)
+    if kind == KIND_FILE { return .Some(base.clone()) }
+    if !loose { return .None }
+    if kind_of_path("$base.js", false) == KIND_FILE { return .Some("$base.js") }
+    if kind != KIND_DIR { return .None }
+    if file_bytes("$base/package.json") is .Some(text) { if json_field(text, 0, "main") is .Some(at) { if json_text(text, at) is .Some(m) { return main_file(base, m) } } }
+    main_file(base, "")
+}
+
+priv fn main_file(dir: str, named: str) -> Option<str> needs { Libc } {
+    if named != "" {
+        let base = joined(dir, named)
+        let kind = kind_of_path(base, false)
+        if kind == KIND_FILE { return .Some(base) }
+        if kind_of_path("$base.js", false) == KIND_FILE { return .Some("$base.js") }
+        if kind == KIND_DIR && kind_of_path("$base/index.js", false) == KIND_FILE { return .Some("$base/index.js") }
+    }
+    if kind_of_path("$dir/index.js", false) == KIND_FILE { .Some("$dir/index.js") } else { .None }
+}
+
+/// A file of a package.
+priv fn find_package(w: Wish) -> Option<str> needs { Libc } {
+    // its name has one part, or two with a scope
+    let b = std.bytes.of_str(w.name)
+    let end: u64 = 0
+    let slashes: u32 = if b[0] == 64 { 2 } else { 1 }
+    while end < b.len() { if b[end] == 47 { slashes -= 1; if slashes == 0 { break } }; end += 1 }
+    let (name, rest) = (w.name[0..end], w.name[end..b.len()])
+    let dir = w.dir.clone()
+    let on = true
+    while on {
+        if !dir.ends_with("/node_modules") {
+            let at = if dir == "/" { "/node_modules/$name" } else { "$dir/node_modules/$name" }
+            if kind_of_path(at, false) == KIND_DIR {
+                let text = file_bytes("$at/package.json") ?? []
+                if json_field(text, 0, "exports") is .Some(e) { if text[e] != 110 { return .Some(joined(at, exported(text, e, ".$rest", w.imported)?)) } }
+                if rest != "" { return find_file("$at$rest", !w.imported) }
+                let named = ""
+                if json_field(text, 0, "main") is .Some(m) { named = json_text(text, m) ?? "" }
+                return main_file(at, named)
+            }
+        }
+        if dir == "/" { on = false } else { dir = folder_of(dir) }
+    }
+    .None
+}
+
+/// The file that "exports" (at `at`) has for `path`.
+priv fn exported(text: Vec<u8>, at: u64, path: str, imported: bool) -> Option<str> {
+    let list = json_members(text, at)
+    if list.len() == 0 || !list[0].0.starts_with(".") { return if path == "." { export_target(text, at, "", imported) } else { .None } }
+    let (best, length, star) = (NO_PLACE, 0u64, "")
+    for (key, value) in list {
+        if key == path { return export_target(text, value, "", imported) }
+        let .Ok(i) = try key.find("*") else { continue }
+        let tail = key[i + 1..key.len()]
+        if i < length || path.len() < key.len() || !path.starts_with(key[0..i]) || !path.ends_with(tail) { continue }
+        best = value
+        length = i
+        star = path[i..path.len() - tail.len()]
+    }
+    if best == NO_PLACE { .None } else { export_target(text, best, star, imported) }
+}
+
+priv fn export_target(text: Vec<u8>, at: u64, star: str, imported: bool) -> Option<str> {
+    if text[at] == 34 { return .Some(json_text(text, at)?.replace("*", star)) }
+    for (key, value) in json_members(text, at) {
+        if key == "default" || key == "node" || key == "module-sync" || key == "node-addons" || key == (if imported { "import" } else { "require" }) {
+            if export_target(text, value, star, imported) is .Some(r) { return .Some(r) }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- as much of JSON as it takes
+
+priv const NO_PLACE: u64 = 0xFFFFFFFFFFFFFFFF
+
+priv fn json_space(b: Vec<u8>, at: u64) -> u64 { let i = at; while i < b.len() && b[i] <= 32 { i += 1 }; i }
+
+/// The place behind the value at `at`.
+priv fn json_skip(b: Vec<u8>, at: u64) -> u64 {
+    let (i, depth) = (at, 0u64)
+    while i < b.len() {
+        let c = b[i]
+        if c == 34 {
+            i += 1
+            while i < b.len() && b[i] != 34 { i += if b[i] == 92 { 2 } else { 1 } }
+        } else if c == 123 || c == 91 { depth += 1 }
+        else if c == 125 || c == 93 { if depth == 0 { return i }; depth -= 1 }
+        else if c == 44 && depth == 0 { return i }
+        i += 1
+        if depth == 0 && (c == 34 || c == 125 || c == 93) { return i }
+    }
+    b.len()
+}
+
+/// The names of the object at `at`, with the places of their values; none if it is something else.
+priv fn json_members(b: Vec<u8>, at: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let i = json_space(b, at)
+    if i >= b.len() || b[i] != 123 { return out }
+    i += 1
+    while i < b.len() {
+        i = json_space(b, i)
+        if i >= b.len() || b[i] != 34 { break }
+        let end = json_skip(b, i)
+        let name = json_text(b, i) ?? ""
+        i = json_space(b, end)
+        if i >= b.len() || b[i] != 58 { break }
+        i = json_space(b, i + 1)
+        if i >= b.len() { break }
+        out.push((name, i))
+        i = json_space(b, json_skip(b, i))
+        if i >= b.len() || b[i] != 44 { break }
+        i += 1
+    }
+    out
+}
+
+priv fn json_field(b: Vec<u8>, at: u64, name: str) -> Option<u64> {
+    for (key, value) in json_members(b, at) { if key == name { return .Some(value) } }
+    .None
+}
+
+/// The string at `at`, if it is one, and without escapes.
+priv fn json_text(b: Vec<u8>, at: u64) -> Option<str> {
+    if at >= b.len() || b[at] != 34 { return .None }
+    let i = at + 1
+    while i < b.len() && b[i] != 34 { if b[i] == 92 { return .None }; i += 1 }
+    if i >= b.len() { return .None }
+    match try std.bytes.to_str(b.view_of()[at + 1..i]) { .Ok(s) => .Some(s), .Err(_) => .None }
+}
+
+// ---------------------------------------------------------------- the engine's side
+
+/// The path that a text called `name` was read from, if the thread may know it; "" otherwise.
+priv fn ahead_path(name: str, is_module: bool) -> str {
+    if !is_module { return if name.starts_with("/") { name.clone() } else { "" } }
+    if !name.starts_with("file:///") { return "" }
+    for c in std.bytes.of_str(name) { if c == 37 || c == 63 || c == 35 { return "" } }
+    name[7..name.len()]
+}
+
+priv fn is_cjs_head(b: Vec<u8>) -> bool { b.len() > CJS_HEAD.len() && b.view_of()[0..CJS_HEAD.len()] == std.bytes.of_str(CJS_HEAD).view_of() }
+
+/// `parse_text`, for a program: takes the tree that the thread made, if it did of the same text, and tells it what the text asks for if not.
+pub fn Vm.parse_or_take(mut vm: Vm, name: str, mut src: Vec<u8>, is_module: bool, natives: bool, strict: bool, wrap: Wrap) -> Ast needs { Io } fails { SyntaxError } {
+    let on = !(vm.node.ahead.decided && vm.node.ahead.block == 0) && !natives && !strict && (is_module || wrap.tail == CJS_TAIL && is_cjs_head(src))
+    let path = if on { ahead_path(name, is_module) } else { "" }
+    if path != "" { if vm.parsed_ahead(path, mut src, is_module, wrap) is .Some(a) { return a } }
+    let a = parse_text(mut src, is_module, natives, strict, vm.stack_floor, wrap)?
+    if path != "" && a.wants.len() > 0 {
+        let list = a.wishes(folder_of(path))
+        if list.len() > 0 { vm.ask_ahead(move list) }
+    }
+    a
+}
+
+priv fn Vm.parsed_ahead(mut vm: Vm, path: str, mut src: Vec<u8>, is_module: bool, wrap: Wrap) -> Option<Ast> needs { Io } {
+    let b = vm.node.ahead.block
+    if b == 0 { return .None }
+    let _ = Native.mutex_lock(b + AH_MUTEX)
+    let v = take_board(b)
+    while v[0].at == path {
+        put_board(b, move v)
+        poke64(b + AH_WAITS, 1)
+        let _ = Native.cond_wait(b + AH_DONE, b + AH_MUTEX)
+        poke64(b + AH_WAITS, 0)
+        v = take_board(b)
+    }
+    let _ = v[0].known.insert(path.clone())
+    let got: Option<AheadFile> = .None
+    let sum = ascii_hash(std.bytes.of_str(path))
+    for i in 0..v[0].done.len() {
+        if v[0].done[i].sum != sum || v[0].done[i].path != path { continue }
+        let .Ok(f) = try v[0].done.remove(i) else { break }
+        v[0].size -= f.src.len()
+        got = .Some(f)
+        break
+    }
+    put_board(b, move v)
+    let idle = got is .Some(_) && peek64(b + AH_IDLE) != 0
+    let _ = Native.mutex_unlock(b + AH_MUTEX)
+    if idle { let _ = Native.cond_signal(b + AH_WORK) }
+    let .Some(f) = move got else { return .None }
+    let size = src.len()
+    // (the parser adds the end of the wrapper)
+    src.append_copy(std.bytes.of_str(wrap.tail))
+    if f.is_module == is_module && f.src.view_of() == src.view_of() { return f.ast.try_pop() }
+    src.truncate(size)
+    .None
+}
+
+/// Tells the thread, or keeps it until there is one.
+priv fn Vm.ask_ahead(mut vm: Vm, move list: Vec<Wish>) needs { Io } {
+    let b = vm.node.ahead.block
+    if b == 0 { for w in move list { vm.node.ahead.first.push(w) }; return }
+    let _ = Native.mutex_lock(b + AH_MUTEX)
+    let v = take_board(b)
+    v[0].add(move list)
+    put_board(b, move v)
+    let idle = peek64(b + AH_IDLE) != 0
+    let _ = Native.mutex_unlock(b + AH_MUTEX)
+    if idle { let _ = Native.cond_signal(b + AH_WORK) }
+}
+
+/// parseAhead(): whether there would be something for the thread and nobody has decided yet. parseAhead(may): there may be one, or not.
+pub fn Vm.sys_parse_ahead(mut vm: Vm, may: Value) -> Value needs { Io } {
+    if may is .Undef { return .Bool(!vm.node.ahead.decided && vm.node.ahead.first.len() > 0) }
+    vm.node.ahead.decided = true
+    let list = std.mem.take(mut vm.node.ahead.first)
+    if !vm.to_boolean(may) || vm.in_thread() { return .Bool(false) }
+    let b = Native.calloc(1, AH_SIZE)
+    let _ = Native.mutex_init(b + AH_MUTEX, 0)
+    let _ = Native.cond_init(b + AH_WORK, 0)
+    let _ = Native.cond_init(b + AH_DONE, 0)
+    let board = Board { known: Set.new() }
+    board.add(move list)
+    put_board(b, [board])
+    if !start_sized_thread(std.ffi.CFn.raw(Native.at_ahead()), b, AHEAD_STACK) { let _ = take_board(b); Native.free(b); return .Bool(false) }
+    vm.node.ahead.block = b
+    .Bool(true)
+}
+
+/// At the end of a collection: what nobody has asked for since the one before goes.
+pub fn Vm.forget_ahead(mut vm: Vm) needs { Io } {
+    let b = vm.node.ahead.block
+    if b == 0 { return }
+    let _ = Native.mutex_lock(b + AH_MUTEX)
+    let v = take_board(b)
+    let i: u64 = 0
+    let gone = false
+    while i < v[0].done.len() {
+        v[0].done[i].age += 1
+        if v[0].done[i].age < 2 { i += 1; continue }
+        v[0].size -= v[0].done[i].src.len()
+        let _ = try v[0].done.remove(i)
+        gone = true
+    }
+    put_board(b, move v)
+    let idle = gone && peek64(b + AH_IDLE) != 0
+    let _ = Native.mutex_unlock(b + AH_MUTEX)
+    if idle { let _ = Native.cond_signal(b + AH_WORK) }
+}
