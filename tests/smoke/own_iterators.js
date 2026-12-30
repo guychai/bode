@@ -131,4 +131,14 @@ const told = (log, steps, more = {}) => ({
   for (const m of ['next', 'return', 'throw']) assert.strictEqual(text(() => P[m].call({})), `Method [Generator].prototype.${m} called on incompatible receiver #<Object>`);
   assert.strictEqual(text(() => [...c()]), 'c is not a function or its return value is not iterable');
   assert.strictEqual(text(() => [...made]), 'made is not iterable');
+  const all = { N: class {}, M: class { [Symbol.iterator]() { return {}; } } }, nor = 'is not a function or its return value is not iterable';
+  assert.strictEqual(text(() => [...new all.N()]), `all.N ${nor}`);
+  assert.strictEqual(text(() => [...new all.M()]), `all.M ${nor}`);
+  assert.strictEqual(text(() => { for (const y of new all.N()); }), `all.N ${nor}`);
+  assert.strictEqual(text(() => { const [y] = new all.N(); }), `all.N ${nor}`);
+  // the steps of a pattern after one that found nothing, and after one that found something
+  const few = (n) => ({ [Symbol.iterator]() { return this; }, next() { return n-- > 0 ? { value: n, done: false } : { value: 7, done: true }; } });
+  let sum = 0, none = 0;
+  for (let i = 0; i < 4000; i++) { const [p, q, r] = few(i % 5); sum += (p ?? 0) + (q ?? 0) + (r ?? 0); none += (p === undefined) + (q === undefined) + (r === undefined); }
+  assert.deepStrictEqual([sum, none], [8000, 4800]);
 }
