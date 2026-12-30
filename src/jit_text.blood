@@ -40,6 +40,7 @@ priv fn join_place(mut a: Asm, table: u64, key: u8) {
 pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
     let l = vm.jit.layout
     vm.jit.concat = 0
+    vm.jit.concat_ways = [0; 4]
     vm.jit.slice = 0
     vm.jit.trim = 0
     vm.jit.cases = [0; 2]
@@ -62,8 +63,8 @@ pub fn Vm.jit_shared_texts(mut vm: Vm, mut a: Asm) needs { Io } {
         vm.jit_shared_case(mut a, make, false)
         vm.jit.cases[1] = a.here()
         vm.jit_shared_case(mut a, make, true)
-        vm.jit.concat = a.here()
-        vm.jit_shared_concat(mut a, make, joins + JOINS * 16)
+        vm.jit.concat_ways = vm.jit_shared_concat(mut a, make, joins + JOINS * 16)
+        vm.jit.concat = vm.jit.concat_ways[0]
         vm.jit.digits = a.here()
         vm.jit_shared_digits(mut a, make, joins, false)
         vm.jit.digits_by = a.here()
@@ -867,7 +868,7 @@ priv fn append_text(mut a: Asm, l: JitLayout, at: u8) {
 
 /// Of `jit_shared_concat`: from `begin` on, the first text (at rbx, r10 units, neither a link nor a part) and the second one (at rbp, short) are copied into a new
 /// buffer with a quarter and 16 units more room than their rdx units, and from `twice` on with twice as much, as the first one was in a buffer that is full.
-priv fn begin_buffer(mut a: Asm, l: JitLayout, make: u64, begin: u32, twice: u32, fail: u32, out: u32) {
+priv fn begin_buffer(mut a: Asm, l: JitLayout, make: u64, begin: u32, twice: u32, fail: u32, made: u32, out: u32) {
     let sized = a.label()
     a.bind(twice)
     a.mov(R9, RDX)
@@ -938,11 +939,95 @@ priv fn begin_buffer(mut a: Asm, l: JitLayout, make: u64, begin: u32, twice: u32
     a.store32(mem(RBX, l.s_buf.to_i32()), R11)
     a.store32_i(mem(RBX, l.s_next.to_i32()), 0)
     a.mov(RAX, R8)
-    a.jmp(out)
+    a.jmp(made)
 }
 
-/// Strings eax and edx after each other, as `Vm.concat` does it: the number of the result in rax, or -1. Changes only rax, rcx, rdx and xmm0.
-priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
+/// The word WORDS_LAST_JOIN.
+priv fn last_join() -> Mem { mem(R15, (WORDS_LAST_JOIN * 8).to_i32()) }
+
+/// Units that a join has room for beyond its own, if another one is known to follow.
+const ROOM_TO_GO_ON: i32 = 16
+
+/// `Vm.jit_shared_concat` where string eax comes right from a join: if it was made by that and has room, what is short is written behind it. Everything else goes to `usual`.
+priv fn jit_join_more(mut a: Asm, l: JitLayout, usual: u64) {
+    let (no, buffer, write, other) = (a.label(), a.label(), a.label(), a.label())
+    a.cmp32_m(RAX, last_join())
+    a.jcc(CC_NE, no)
+    let saved = [RBX, RSI, RDI, R8, R9]
+    for r in saved { a.push(r) }
+    a.mov32(R8, RDX)
+    a.imul_i(R8, R8, l.str_size.to_i32())
+    a.add_m(R8, mem(R15, l.v_strs))
+    a.load32(RCX, mem(R8, l.s_len.to_i32()))
+    // (0 is less than the rest by one, too: nothing is added, and the string stays with who has it)
+    a.lea(R9, mem(RCX, -1))
+    a.cmp_i(R9, LINK_SHORT.to_i32() - 1)
+    a.jcc(CC_AE, other)
+    a.mov32(RBX, RAX)
+    a.imul_i(RBX, RBX, l.str_size.to_i32())
+    a.add_m(RBX, mem(R15, l.v_strs))
+    a.load32(R9, mem(RBX, l.s_len.to_i32()))
+    a.lea(RSI, mem_x(R9, RCX, 0, 0))
+    a.load32(RDI, mem(RBX, l.s_buf.to_i32()))
+    a.cmp32_i(RDI, -1)
+    a.jcc(CC_NE, buffer)
+    a.cmp_m(RSI, mem(RBX, l.s_own.to_i32() + 16))
+    a.jcc(CC_A, other)
+    a.store64(mem(RBX, l.s_own.to_i32() + 8), RSI)
+    a.load64(RDI, mem(RBX, l.s_own.to_i32()))
+    a.bind(write)
+    a.store32(mem(RBX, l.s_len.to_i32()), RSI)
+    a.lea(RDI, mem_x(RDI, R9, 1, 0))
+    text_units(mut a, l, 0, RSI, R8)
+    a.mov32(R9, RAX)
+    copy_units(mut a)
+    a.mov(RAX, R9)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.ret()
+    // one in a buffer that ends there
+    a.bind(buffer)
+    a.cmp32_mi(mem(RBX, l.s_next.to_i32()), 0)
+    a.jcc(CC_NE, other)
+    a.imul_i(RDI, RDI, l.strbuf_size.to_i32())
+    a.add_m(RDI, mem(R15, l.v_str_bufs))
+    a.cmp_m(R9, mem(RDI, l.sb_units.to_i32() + 8))
+    a.jcc(CC_NE, other)
+    a.cmp_m(RSI, mem(RDI, l.sb_units.to_i32() + 16))
+    a.jcc(CC_A, other)
+    a.store64(mem(RDI, l.sb_units.to_i32() + 8), RSI)
+    a.load64(RDI, mem(RDI, l.sb_units.to_i32()))
+    a.jmp(write)
+    a.bind(other)
+    for i in 0..saved.len() { a.pop(saved[saved.len() - 1 - i]) }
+    a.bind(no)
+    a.jmp_to(usual)
+}
+
+/// Strings eax and edx after each other, as `Vm.concat` does it: the number of the result in rax, or -1. Changes only rax, rcx, rdx and xmm0. Gives where it is for each
+/// of the flags of `Op.AddPart`.
+priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) -> [u64; 4] {
+    let l = vm.jit.layout
+    let ways: [u64; 4] = [0; 4]
+    let whole = a.label()
+    for more in [false, true] {
+        let way = a.here()
+        ways[if more { SUM_GOES_ON.to_u64() } else { 0 }] = way
+        // (each sum that goes on does so. The others need not, as only what follows one of these looks at the word.)
+        if more { a.store32_i(last_join(), -1) }
+        vm.jit_known_join(mut a, table)
+        a.imm(RCX, if more { ROOM_TO_GO_ON.to_i64() } else { 0 })
+        if !more { a.jmp(whole) } else { vm.jit_new_join(mut a, make, table, whole) }
+    }
+    for more in [0u64, SUM_GOES_ON.to_u64()] {
+        let way = a.here()
+        jit_join_more(mut a, l, ways[more])
+        ways[more | SUM_OURS.to_u64()] = way
+    }
+    ways
+}
+
+/// Of `jit_shared_concat`: gives the string if the table has it, and goes on behind this if not. Changes nothing else but rcx.
+priv fn Vm.jit_known_join(vm: Vm, mut a: Asm, table: u64) {
     let l = vm.jit.layout
     // whoever has just been here with these two; what begins with a longer text was not noted
     let new = a.label()
@@ -962,7 +1047,13 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
     a.load32(RAX, mem(RCX, 8))
     a.ret()
     a.bind(new)
-    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11]
+}
+
+/// Of `jit_shared_concat`, from `whole` on: makes the string, with room for rcx more units if it is copied.
+priv fn Vm.jit_new_join(vm: Vm, mut a: Asm, make: u64, table: u64, whole: u32) {
+    let l = vm.jit.layout
+    a.bind(whole)
+    let saved = [RBX, RBP, RSI, RDI, R8, R9, R10, R11, RCX]
     for r in saved { a.push(r) }
     let out = a.label()
     let fail = a.label()
@@ -981,7 +1072,7 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
     a.mov(RAX, R8)
     a.test(RDX, RDX)
     a.jcc(CC_E, out)
-    let (long, copy, begin, twice, append) = (a.label(), a.label(), a.label(), a.label(), a.label())
+    let (long, copy, begin, twice, append, made) = (a.label(), a.label(), a.label(), a.label(), a.label(), a.label())
     a.add(RDX, R10)
     a.cmp_i(RDX, LINK_FROM.to_i32())
     a.jcc(CC_AE, long)
@@ -1011,6 +1102,12 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
     a.mov(R11, R8)
     a.shl_i(R11, 32)
     a.add(R11, R9)
+    // (what goes to the table is no longer only theirs who asked for it)
+    let exact = a.label()
+    a.cmp_i(RDX, REMEMBERED_MOST.to_i32())
+    a.jcc(CC_BE, exact)
+    a.add_m(RDX, mem(RSP, 0))
+    a.bind(exact)
     a.call_to(make)
     a.cmp32_i(RAX, -1)
     a.jcc(CC_E, out)
@@ -1038,13 +1135,17 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
     a.add_i(RDX, 1)
     a.bind(counted)
     a.store32(mem(R8, l.s_next.to_i32()), RDX)
-    a.cmp32_mi(mem(R8, l.s_len.to_i32()), REMEMBERED_MOST.to_i32())
-    a.jcc(CC_A, out)
+    a.load32(RDX, mem(RBP, l.s_len.to_i32()))
+    a.add(RDX, R10)
+    a.store32(mem(R8, l.s_len.to_i32()), RDX)
+    a.store64(mem(R8, l.s_own.to_i32() + 8), RDX)
+    a.cmp32_i(RDX, REMEMBERED_MOST.to_i32())
+    a.jcc(CC_A, made)
     join_place(mut a, table, R11)
     a.store64(mem(RCX, 0), R11)
     a.store64(mem(RCX, 8), RAX)
     a.jmp(out)
-    begin_buffer(mut a, l, make, begin, twice, fail, out)
+    begin_buffer(mut a, l, make, begin, twice, fail, made, out)
     // rbx and rbp are the places of the two, r8 and r9 their numbers, r10 the length of the first and rdx that of both
     a.bind(long)
     a.cmp_i(RDX, MAX_STRING.to_i32())
@@ -1087,6 +1188,10 @@ priv fn Vm.jit_shared_concat(vm: Vm, mut a: Asm, make: u64, table: u64) {
     a.load32(R8, mem(RBX, l.s_buf.to_i32()))
     a.imm(R9, 0)
     write_string(mut a, l, R8, R9, R10)
+    a.bind(made)
+    a.cmp64_mi(mem(RSP, 0), 0)
+    a.jcc(CC_E, out)
+    a.store32(last_join(), RAX)
     a.jmp(out)
     // units of its own, or a part: those that are short, or were a link before, become the start of a buffer
     a.bind(other)
@@ -1517,7 +1622,7 @@ pub fn Jc.add_texts(mut c: Jc) -> u32 {
     }
     c.a.mov32(RAX, if number == x { d } else { x })
     c.a.mov32(RDX, if number == y && number != x { d } else { y })
-    c.a.call_to(c.concat)
+    c.a.call_to(c.concat_ways[c.part.to_u64()])
     c.take_text(d, slow)
     c.pops(2)
     c.push_reg(TY_STR, d)
