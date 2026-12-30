@@ -33,15 +33,16 @@ if (!run) {
   const id = `${Date.now().toString(36)}-${process.pid}`;
   await out('gh', ['workflow', 'run', 'try.yml', '--ref', branch, '-f', `id=${id}`, '-f', `commands=${JSON.stringify(commands)}`, '-f', `binary=${o.bin}`, '-f', `base=${o.base}`, '-f', `needs=${o.needs}`], false);
   for (let i = 0; !run && i < 30; i++) {
-    await sleep(3000);
+    await sleep(5000);
     run = JSON.parse(await out('gh', ['run', 'list', '-w', 'try.yml', '-L', '40', '--json', 'databaseId,displayTitle'])).find((r) => r.displayTitle === `try ${id}`)?.databaseId;
   }
   if (!run) { console.error('the run did not start'); process.exit(2); }
   console.log(`run ${run}`);
 }
-let state;
-// (all who wait share one limit of requests an hour)
-do { await sleep(60000); state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs'])); } while (state.status !== 'completed');
+// (one short question a minute: GitHub lets an account ask 5000 an hour, and others wait too. An answer that does not come is asked for again)
+const status = () => spawnSync('gh', ['api', `repos/{owner}/{repo}/actions/runs/${run}`, '-q', '.status'], { encoding: 'utf8' }).stdout.trim();
+do await sleep(55000 + Math.random() * 15000); while (status() !== 'completed');
+const state = JSON.parse(await out('gh', ['run', 'view', String(run), '--json', 'status,conclusion,jobs']));
 const repo = await out('gh', ['repo', 'view', '--json', 'nameWithOwner', '-q', '.nameWithOwner']);
 for (const job of state.jobs) {
   if (job.conclusion === 'skipped' || (job.name === 'build' && job.conclusion === 'success')) continue;
