@@ -12,8 +12,8 @@ function limit(more) {
 async function main() {
   const descriptors = () => fs.readdirSync('/proc/self/fd').map((f) => { try { return fs.readlinkSync(`/proc/self/fd/${f}`); } catch { return ''; } }).filter((f) => f.startsWith('socket')).length;
   const wait = new Int32Array(new SharedArrayBuffer(4));
-  const worker = new Worker(`const { parentPort: p, workerData: w } = require('worker_threads'); require('v8').setFlagsFromString('--expose-gc'); const gc = require('vm').runInNewContext('gc'); let held; /* (or a collection makes room) */
-    p.on('messageerror', (e) => p.postMessage(String(e))); p.on('message', (m) => { if (m === 'wait') { m = held = undefined; setImmediate(() => { gc(); p.postMessage('waits'); Atomics.wait(w, 0, 0); Atomics.store(w, 0, 0); }); } else { held ??= m.buffer && m; p.postMessage(typeof m === 'object' && m.big ? m.big.length : m.length ?? 'port ' + (m.port !== undefined)); } });`, { eval: true, workerData: wait });
+  const worker = new Worker(`const { parentPort: p, workerData: w } = require('worker_threads'); require('v8').setFlagsFromString('--expose-gc'); const collect = require('vm').runInNewContext('gc'); let held; /* (or a collection makes room) */
+    p.on('messageerror', (e) => p.postMessage(String(e))); p.on('message', (m) => { if (m === 'wait') { m = held = undefined; setImmediate(() => { collect(); p.postMessage('waits'); Atomics.wait(w, 0, 0); Atomics.store(w, 0, 0); }); } else { held ??= m.buffer && m; p.postMessage(typeof m === 'object' && m.big ? m.big.length : m.length ?? 'port ' + (m.port !== undefined)); } });`, { eval: true, workerData: wait });
   const answers = [], waiting = [];
   worker.on('message', (m) => { if (waiting.length > 0) waiting.shift()(m); else answers.push(m); });
   const answer = () => (answers.length > 0 ? answers.shift() : new Promise((r) => { waiting.push(r); }));
