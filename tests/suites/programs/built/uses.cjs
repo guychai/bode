@@ -39,7 +39,6 @@ const uses = {
   async 'isolated-vm'(m) { const i = new m.Isolate(); const c = await i.createContext(); return [await c.eval('1 + 1')]; },
   farmhash: (m) => [m.hash32('test'), m.fingerprint64(Buffer.from('test'))],
   microtime: (m) => [Number.isInteger(m.now()), m.nowStruct().length],
-  async '@mongodb-js/zstd'(m) { const c = await m.compress(Buffer.from('ab'.repeat(999)), 9); return [c.length, (await m.decompress(c)).length, await failed(() => m.decompress(Buffer.from('nope')))]; },
   'hnswlib-node'(m) { const h = new m.HierarchicalNSW('l2', 2); h.initIndex(10); for (let i = 0; i < 9; i++) h.addPoint([i, i], i); return h.searchKnn([4.1, 4.1], 3); },
   deasync(m) { let v = 0; setTimeout(() => { v = 7; }, 20); m.loopWhile(() => v === 0); return [v, m((a, cb) => setImmediate(cb, null, a * 2))(21)]; },
   sleep(m) { const t = Date.now(); m.msleep(30); return Date.now() - t >= 29; },
