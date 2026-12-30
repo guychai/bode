@@ -242,6 +242,7 @@ export const SUITES = {
   // programs of our own, which use tools and packages from npm
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
+  'addons-more': { off: true, version: 'profilers, Neon, WebRTC ...', files: 'addons-more', run: [['program', 'run.sh']] },
   built: { version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh', 'a']] },
   // (the rest of them, which takes the compiler two minutes and more)
   'built-more': { off: true, version: 'node-gyp', files: 'built', run: [['program', 'run.sh', 'b', 'c', 'sqlites', 'regexps']], limit: 1500 },
