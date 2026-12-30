@@ -976,8 +976,10 @@ programs that name them in `ecdhCurve`, as far as the security level lets them.
 - **Events have Node's timing**, and tests depend on it: callbacks for the ClientHello and the certificate come from the
   event loop and not from within the read; a write is reported done before the next read; ticks do not run
   between two callbacks when a stream written in JavaScript is underneath (`nested()` in `wrap.js`).
-- **Missing**: SRP, anonymous and NULL suites, ARIA and Camellia, certificates with DSA, engines,
-  `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
+- **Rare suites of TLS 1.2**: ARIA and Camellia are offered last, as by Node. Certificates with DSA work with a server that has `dhparam`. Suites without
+  certificates (`ADH`, `AECDH`) only with `@SECLEVEL=0`: such a connection is never `authorized`. In TLS 1.0 an empty record goes ahead of each with data.
+- **Missing**: SRP, which nobody can use from Node either, as there is no way to give it a name and a password; suites without encryption (NULL), which are
+  refused where they are asked for; engines, `openssl.cnf`, DTLS and QUIC. `enableTrace` prints messages as bytes, without OpenSSL's explanations.
 - To test it, run the same program with Node on either side, and `openssl s_client` and `s_server`. For
   the rest take two `Connection`s in one process (`--expose-internals`) and change what passes between them: every
   message dropped, doubled, swapped, renamed, cut and with bits flipped, once with and once without a transcript that
