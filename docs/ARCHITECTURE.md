@@ -1558,7 +1558,7 @@ system refuses executable memory, there is only the interpreter. Files, all `src
 | `jit_inline` | Small functions as a part of the code that calls them |
 | `jit_gen` | Generators that loops go through, from the call to the end |
 | `jit_views` | `keys()`, `values()` and `entries()` of arrays, sets and maps: making the iterator, and going through it without its `next` |
-| `jit_proxy` | Proxies: calling the traps `get`, `has` and `set`, going on with the target where there is none, `Reflect.set` |
+| `jit_proxy` | Proxies: calling the traps `get`, `has`, `set` and `apply`, going on with the target where there is none, `Reflect.set` |
 | `jit_regexp` | Regular expressions, from the matcher's bytecode; its own memory, see below |
 | `jit_rx` | `test`, `exec`, `match`, `search` and literals of regular expressions: entering that code directly, the result |
 | `jit_found` | `replace` with a text, `split`, and `match` with a global RegExp: all matches first, then the result in one go |
@@ -1764,7 +1764,8 @@ handler with a getter for it, or one that is something special itself, is for th
 An assignment does so only if the handler has neither `getOwnPropertyDescriptor` nor `defineProperty`, which it would call. `Reflect.set(target, key, value, proxy)`, which most `set` traps end with, is
 `target[key] = value` under the same condition. `new Proxy` is made in place for targets that are no functions. All else is done by `proxy.blood`: what it knows about traps has to hold in both.
 Where proxies and other objects come by at one place, the way for what the table of places does not know looks whether this is a proxy (`jit_leave_proxy`) and goes to a path made for it. Only programs
-that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`).
+that have met proxies in machine code have that in their ways: a function whose ways are older is made again (`jit_met_proxy`). A call of a proxy with a trap `apply` becomes a call of that trap, with a
+list of the arguments that is made in place, and without one a call of what it stands for (`jit_call_proxy`; `unwrap_call` in the interpreter). `new` on a proxy is for `proxy.blood`.
 
 **Several realms** (contexts of `vm`, ShadowRealms). Shortcuts rest on what was found out about the built-in objects of one realm: that `RegExp.prototype` is as it was made, where
 `then` lies, which array a match becomes. `vm.stands` has the stand-ins of each realm. The rest is `RealmSeen`: `switch_seen` puts it away when another realm goes to work and brings back that
@@ -1776,6 +1777,8 @@ exit (`JIT_CALL`). `jit_through` is the loop that such calls run in: native, bac
 except with `BODE_JIT=check`, which compares both. `calls_only` tells which natives may be called so: not those that make a call of another function. Machine code is left with calls open that never return,
 so nothing on this way may be a `ret` whose `call` the processor does not remember: it foresees the wrong place then, for all returns above it too. That code is reached by a jump therefore, and
 `jit_epilogue` goes back by a jump. (C cannot be handed the Vm, so that machine code cannot call a native itself.) A call takes some 45 ns, so what programs ask most is done in place: see `jit_native`.
+What is done in place depends on what the operands are, and a function may be compiled before it has seen them (a branch not taken yet, an empty array). Then the call waits for the next time
+(`c.unknown()`) instead of leaving for good: `done_in_place` tells for which natives that is worth it.
 
 **Ways.** `other_way` gives a label for the rare case of an instruction: the code there is written after the path itself, and does the instruction (`Way.how`: by the
 interpreter, as a call of the getter that the table told, or by the shared code for keys), and then goes on with what follows. A *side exit* leaves for good and is compiled anew;
@@ -1882,6 +1885,12 @@ Many loops want one value or a few, so what comes before and after costs more th
 makes the object and takes the frame away again (`gen_out`), the loop's `[Symbol.iterator]` and `next`, which are pinned (`jit_self_iter`), the first step, the end
 (`gen_end`, which goes back to a jump that every such loop has `AFTER_LAST` bytes behind the place for a value) and the `return()` of a loop that is left (`gen_close`). That one runs
 nothing: whatever is to be done on the way out of a generator, `finally` or closing another iterator, has a handler of exceptions, and with a handler it is the interpreter's.
+`step_in` and `step_out` take the handlers along, so a generator may `yield` within `try` or `for…of`.
+Others step generators in the same way. `[...x]` has a loop of its own for them (`SpreadSteps`, `Collect`); machine code leaves that loop out, as if it were not there, until the function has met a generator
+(`jit_met_spread`), or every function with a spread would be one with a loop, which is not made a part of its callers. `yield*` goes through arrays, strings, maps and sets as `for…of` does
+(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and only calls what a program made itself, whose result objects it hands on unread. `next` called by hand is a
+step whose caller wants a result object: `GenState.ended` has `AS_RESULT` then, and `yield` and `return` make the object before they do anything else, so that they can still leave it to the interpreter.
+In the interpreter it is the instruction of the caller that tells what becomes of a value (`gen_give`, `steps_end`). Not stepped are `Array.from`, `new Set` and other natives, and patterns.
 A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
 
 **Memory** for code is one reserved region of 64 MB for each engine. It is a file in memory that is mapped twice (`jit_take_twin`):

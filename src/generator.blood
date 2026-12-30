@@ -14,6 +14,8 @@ namespace bode
 pub const SUSP_YIELD: u8 = 1
 pub const SUSP_AWAIT: u8 = 2
 pub const SUSP_YIELD_RAW: u8 = 3
+/// A `yield` of what `yield*` got: whoever ends the generator has to end the inner iterator first, for which there is no handler.
+pub const SUSP_YIELD_STAR: u8 = 4
 
 pub const GK_GEN: u8 = 0
 pub const GK_ASYNC: u8 = 1
@@ -141,7 +143,7 @@ pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) needs {
     if arg == NONE { let _ = c.emit(Op.Undef) } else { c.compile_expr(arg)? }
     let is_ag = c.cur_is_async_gen()
     if is_ag { c.emit_await() }
-    let _ = c.emit(Op.Yield)
+    let _ = c.emit(Op.Yield(SUSP_YIELD))
     let j = c.emit(Op.ResumeMode(0))
     if is_ag { c.emit_await() }
     c.emit_gen_return_path()?
@@ -152,14 +154,38 @@ pub fn Compiler.compile_yield(mut c: Compiler, arg: u32, delegate: bool) needs {
 priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } fails { SyntaxError } {
     c.compile_expr(arg)?
     let is_ag = c.cur_is_async_gen()
-    let _ = c.emit(if is_ag { Op.GetAsyncIter } else { Op.GetIterObject })
+    let _ = c.emit(if is_ag { Op.GetAsyncIter } else { Op.GetIter })
+    let (jcalls, jafter): (u32, u32) = (0, 0)
+    if !is_ag {
+        // what goes by position: only `throw` and `return` need an iterator
+        let jiter = c.emit(Op.Pairs(0))
+        let next = c.here()
+        let jend = c.emit(Op.IterStep(0))
+        let _ = c.emit(Op.Yield(SUSP_YIELD_STAR))
+        let _ = c.emit(Op.Dup)
+        jcalls = c.emit(Op.JmpIfTrue(0))
+        let _ = c.emit(Op.Pop)
+        let _ = c.emit(Op.Pop)
+        let _ = c.emit(Op.Jmp(next))
+        c.patch_here(jend)
+        let _ = c.emit(Op.Undef)
+        jafter = c.emit(Op.Jmp(0))
+        c.patch_here(jiter)
+    }
     let _ = c.emit(Op.Undef)
     let _ = c.emit(Op.Num(0.0))
     let top = c.here()
+    let jstep: u32 = 0
+    if !is_ag {
+        jstep = c.emit(Op.StarStep { call: 0, done: 0 })
+        let _ = c.emit(Op.Yield(SUSP_YIELD_STAR))
+        let _ = c.emit(Op.Jmp(top))
+        c.patch_here(jcalls)
+    }
     let jcall = c.emit(Op.YieldStarCall { ret: 0, nothrow: 0 })
     if is_ag { c.emit_await() }
     let jcheck = c.emit(Op.YieldStarCheck { done: 0, ret: 0, is_async: is_ag })
-    let _ = c.emit(if is_ag { Op.Yield } else { Op.YieldRaw })
+    let _ = c.emit(if is_ag { Op.Yield(SUSP_YIELD) } else { Op.YieldRaw })
     if is_ag {
         // AsyncGeneratorUnwrapYieldResumption: a return completion awaits its value first; a
         // rejection turns it into a throw completion. [iter next recv mode]
@@ -196,7 +222,9 @@ priv fn Compiler.compile_yield_star(mut c: Compiler, arg: u32) needs { Stack } f
     let _ = c.emit(Op.Rot3)
     let _ = c.emit(Op.Pop)
     let _ = c.emit(Op.Pop)
+    if !is_ag { c.patch_here(jafter) }
     let fi = c.fns.len() - 1
+    if !is_ag { c.fns[fi].code[jstep.to_u64()] = Op.StarStep { call: jcall, done: l_done } }
     c.fns[fi].code[jcall.to_u64()] = Op.YieldStarCall { ret: l_ret, nothrow: l_nothrow }
     c.fns[fi].code[jcheck.to_u64()] = Op.YieldStarCheck { done: l_done, ret: l_returned, is_async: is_ag }
 }
@@ -315,7 +343,7 @@ pub struct GenState {
     /// Requests to an async generator as (type, value, promise) triples.
     queue: Vec<Value> = []
     /// The exit whose `alt` is where the machine code of a loop that steps this generator goes on after the last value, counted from 1; 0 for none.
-    /// Above it whether the loop went on by `step_in` (jit_gen.blood).
+    /// Above it whether the loop went on by `step_in` (jit_gen.blood), and AS_RESULT.
     ended: u64 = 0
 }
 
@@ -541,23 +569,47 @@ priv fn Vm.gen_attach(mut vm: Vm, slot: u64, mode: u8, v: Value) {
 // A loop over a generator does not start the interpreter for each value: the frame of the generator, which is no `entry` then, lies on that of the loop, and `yield`
 // is like a return. Such a frame is *stepped*.
 
-/// Goes on with generator `it` that way for a loop which has `next`. False with nothing done if it has to be a call.
-pub fn Vm.gen_enter(mut vm: Vm, it: Value, next: Value) -> bool {
+/// In `GenState.ended`: `next` was called by hand, and gives a result object.
+pub const AS_RESULT: u64 = 2 << 32
+
+/// Whether generator `it` can go on that way for a loop which has `next`, and need not be called.
+pub fn Vm.gen_ready(vm: Vm, it: Value, next: Value) -> bool {
     if vm.gen_kind(it) != GK_GEN || vm.builtin_id(next) != N_GENERATOR || vm.dbg.on || vm.prof.cpu || vm.frames.len() >= vm.max_frames { return false }
     let slot = vm.gen_slot(it.obj_id())
     let state = vm.gens.data[slot].state
-    if (state != GS_START && state != GS_YIELD) || vm.gens.data[slot].frame.realm != vm.realm { return false }
-    vm.gen_attach(slot, 0, .Undef)
+    (state == GS_START || state == GS_YIELD) && vm.gens.data[slot].frame.realm == vm.realm
+}
+
+/// Goes on with generator `it`, which is `gen_ready` and gets `v`. With `as_result` it was called by hand, and the caller wants result objects.
+pub fn Vm.gen_enter(mut vm: Vm, it: Value, v: Value, as_result: bool) {
+    let slot = vm.gen_slot(it.obj_id())
+    vm.gen_attach(slot, 0, v)
     let fi = vm.frames.len() - 1
     vm.frames[fi].entry = false
     vm.frames[fi].ret = 0
-    vm.gens.data[slot].ended = 0
-    true
+    vm.gens.data[slot].ended = if as_result { AS_RESULT } else { 0 }
+}
+
+/// `next` of generator `g`, if that and its `[Symbol.iterator]` are the library's: Empty if not.
+pub fn Vm.gen_next_of(mut vm: Vm, g: u32) -> Value needs { Units } {
+    let .Some((h, at)) = vm.locate_key(g, .Sym(SYM_ITERATOR)) else { return .Empty }
+    if h == NONE || at & IC_ACCESSOR != 0 || vm.builtin_id(vm.prop_value(h.to_u64(), at.to_u64())) != N_ARRAY + 50 { return .Empty }
+    let .Some((p, place)) = vm.locate(g, A_NEXT) else { return .Empty }
+    if p == NONE || place & IC_ACCESSOR != 0 { return .Empty }
+    let next = vm.prop_value(p.to_u64(), place.to_u64())
+    if vm.builtin_id(next) == N_GENERATOR { next } else { .Empty }
 }
 
 /// Whether frame `fi` is a stepped one.
 @inline
 pub fn Vm.is_stepped(vm: Vm, fi: u64) -> bool { vm.frames[fi].gen is .Obj(_) && !vm.frames[fi].entry }
+
+/// Whether it was `next`, called by hand, that stepped frame `fi`. That lies one place further down on the stack than the `next` of a loop.
+pub fn Vm.gives_results(vm: Vm, fi: u64) -> bool {
+    let .Obj(g) = vm.frames[fi].gen else { return false }
+    let slot = vm.gen_slot(g)
+    slot != NONE.to_u64() && vm.gens.data[slot].ended & AS_RESULT != 0
+}
 
 /// `yield` in the stepped frame `fi`: the loop gets `v`.
 pub fn Vm.gen_give(mut vm: Vm, fi: u64, v: Value, susp: u8) needs { Io } fails { Throw } {
@@ -565,8 +617,39 @@ pub fn Vm.gen_give(mut vm: Vm, fi: u64, v: Value, susp: u8) needs { Io } fails {
     vm.gen_suspend(fi, v, susp)
     vm.set_gen_state(g, GS_YIELD)
     // `yield*` hands on the result of the other iterator
-    let x = if susp == SUSP_YIELD_RAW { vm.step_value(v)? } else { v }
-    if x is .Empty { vm.steps_end(.Obj(g)) } else { vm.stack.push(x) }
+    let raw = susp == SUSP_YIELD_RAW
+    let on = vm.frames.len() - 1
+    match vm.plain_op(vm.frames[on].code + vm.frames[on].pc - 1) {
+        .Call(_) => { vm.next_done(if raw { v } else { vm.shown_result(v, false) }); return },
+        .StarStep { call, .. } => {
+            if raw {
+                // which another `yield*` hands on as it is, after a look at it
+                vm.stack.push(.Num(0.0))
+                vm.stack.push(v)
+                vm.frames[on].pc = call + 1
+                vm.jit.ended = 0
+                vm.jit.ends = true
+                return
+            }
+        },
+        _ => {},
+    }
+    let x = if raw { vm.step_value(v)? } else { v }
+    if x is .Empty { vm.steps_end(.Obj(g), .Undef) } else { vm.stack.push(x) }
+}
+
+/// The call of `next` that stepped a generator gives `v`.
+priv fn Vm.next_done(mut vm: Vm, v: Value) {
+    let n = vm.stack.len()
+    vm.stack.truncate(n - 1)
+    vm.stack[n - 2] = v
+}
+
+/// The same as `iter_result`, for machine code to see how it is done.
+priv fn Vm.shown_result(mut vm: Vm, v: Value, done: bool) -> Value {
+    let r = vm.iter_result(v, done)
+    if vm.jit.on { vm.jit_know_results() }
+    r
 }
 
 /// Machine code for stepped frame `fi`, 0 if there is none.
@@ -581,16 +664,19 @@ pub fn Vm.gen_left(mut vm: Vm, g: Value) {
     if vm.gen_slot(g.obj_id()) != NONE.to_u64() { vm.gen_finish(g.obj_id()) }
 }
 
-/// The loop of the current frame, which stands after the instruction that wanted a value of `g`, gets none. (To be told before `gen_left`.)
-pub fn Vm.steps_end(mut vm: Vm, g: Value) {
+/// The loop of the current frame, which stands after the instruction that wanted a value of `g`, gets none: that returned `v`. (To be told before `gen_left`.)
+pub fn Vm.steps_end(mut vm: Vm, g: Value, v: Value) {
+    let fi = vm.frames.len() - 1
+    let op = vm.plain_op(vm.frames[fi].code + vm.frames[fi].pc - 1)
+    // (to whoever called `next` by hand it is a return like others)
+    if op is .Call(_) { vm.next_done(vm.shown_result(v, true)); return }
     let slot = vm.gen_slot(g.obj_id())
     let e = if slot == NONE.to_u64() { 0 } else { vm.gens.data[slot].ended & 0xFFFFFFFF }
     vm.jit.ended = 0
     if e != 0 && e <= vm.jit.links.len() { let x = vm.jit_exit(e - 1); vm.jit.ended = vm.jit.place(vm.jit.exits.ready[x].alt) }
     vm.jit.ends = true
-    let fi = vm.frames.len() - 1
-    let at = vm.frames[fi].code + vm.frames[fi].pc - 1
-    if vm.plain_op(at) is .IterStep(t) { vm.frames[fi].pc = t }
+    if op is .StarStep { done, .. } { vm.frames[fi].pc = done; vm.stack.push(v); return }
+    if op is .IterStep(t) { vm.frames[fi].pc = t }
     let n = vm.stack.len()
     vm.stack.truncate(n - 2)
 }
@@ -602,6 +688,12 @@ pub fn Vm.op_yield_star_call(mut vm: Vm, fi: u64, ret: u32, nothrow: u32) needs 
     let recv = vm.stack.pop() ?? .Undef
     let n = vm.stack.len()
     let it = vm.stack[n - 2]
+    if it is .Num(x) {
+        // went by position until now (raw_iter.blood)
+        it = vm.raw_iterator(x, vm.stack[n - 1])
+        vm.stack[n - 2] = it
+        vm.stack[n - 1] = vm.get_v(it, .Atom(A_NEXT))?
+    }
     let next = vm.stack[n - 1]
     let mode = match mode_v { .Num(x) => x, _ => 0.0 }
     if mode == 0.0 {
@@ -1197,7 +1289,7 @@ pub fn Vm.gen_goes_on(mut vm: Vm, gen: Value, pc: u32, at: u64) {
 /// Notes which exit tells where the loop that steps `g` goes on after the last value.
 pub fn Vm.gen_ends_at(mut vm: Vm, g: u32, at: u64) {
     let slot = vm.gen_slot(g)
-    vm.gens.data[slot].ended = at
+    vm.gens.data[slot].ended = at | (vm.gens.data[slot].ended & AS_RESULT)
 }
 
 // ---------------------------------------------------------------- async-from-sync iterator
