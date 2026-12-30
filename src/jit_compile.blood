@@ -235,17 +235,26 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
         }
         loops[k].sets = sets
         // (once more for each copy of a copy)
-        let wide: u64 = 0
+        let (wide, read) = (0u64, 0u64)
         loop {
-            let had = wide
+            let had = (wide, read)
             for i in loops[k].head.to_u64() + 1..loops[k].end.to_u64() + 1 {
                 let (.SetLocal(s) | .PutLocal(s) | .SetLocalChecked { slot: s, .. }) = ops[i] else { continue }
                 if s >= 63 || ways[i] > 1 { continue }
-                match ops[i - 1] { .Shr => wide = wide | local_bit(s), .GetLocal(t) | .GetLocalChecked { slot: t, .. } => { if t < 63 && wide & local_bit(t) != 0 { wide = wide | local_bit(s) } }, _ => {} }
+                match ops[i - 1] {
+                    .Shr => wide = wide | local_bit(s),
+                    .GetElem => read = read | local_bit(s),
+                    .GetLocal(t) | .GetLocalChecked { slot: t, .. } => {
+                        if t < 63 && wide & local_bit(t) != 0 { wide = wide | local_bit(s) }
+                        if t < 63 && read & local_bit(t) != 0 { read = read | local_bit(s) }
+                    },
+                    _ => {},
+                }
             }
-            if wide == had { break }
+            if wide == had.0 && read == had.1 { break }
         }
         loops[k].wide = wide
+        loops[k].read = read
         ways[loops[k].head.to_u64()] = WAYS_LOOP
         partly = true
     }
@@ -1305,6 +1314,8 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
                 // (`conform` can make sure of 32 bits, not of fewer: what is calculated from it there may do without a look at the range)
                 if t.bits < 31 && (s.ty != TY_INT || s.bits > t.bits) { return UNFIT }
                 if s.ty != TY_INT { k += 1 }
+                // (it would not fit half of the time)
+                if t.bits == 31 && c.is_read_wide(i, is_loop) { k += if is_loop { 2 } else { 4 } }
             },
             _ => { if guess != t.ty { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
         }
@@ -1327,6 +1338,14 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
         for f in c.facts { if f.is_place() && !c.knows_place(c.f.states[v].facts, f) { k += 4 } }
     }
     k
+}
+
+/// Whether slot `i` has an element of a Uint32Array, and gets others in the loop that begins here.
+priv fn Jc.is_read_wide(c: Jc, i: u64, is_loop: bool) -> bool {
+    if c.slots[i].ty != TY_INT || c.slots[i].under != WIDE_BITS || i <= c.at.low || i - c.at.low > 63 || i >= c.fixed() { return false }
+    if !is_loop { return true }
+    for l in c.f.loops { if l.head == c.pc { return l.read & local_bit((i - c.at.low - 1).to_u32()) != 0 } }
+    false
 }
 
 /// Whether `facts` say where the elements of the typed array of `f` are.
@@ -1463,6 +1482,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
     let linked = !is_loop && !generic && n == 0
     for i in 0..c.slots.len() {
         c.pins = 0
+        let is_read = c.is_read_wide(i, is_loop)
         c.slots[i].under = 0
         let is_temp = i >= c.fixed()
         // `x >>> 0` is above the integers of 31 bits half of the time: a loop would be left each time
@@ -1484,7 +1504,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
             if c.has_register(i) { c.load(i) } else { c.send_home(i) }
         }
         if c.slots[i].ty == TY_INT && c.slots[i].at != AT_CONST && (assigned || is_temp || !is_loop) {
-            let bits = if is_wide { WIDE_BITS } else { 31 }
+            let bits = if is_wide || is_read { WIDE_BITS } else { 31 }
             if c.slots[i].bits > bits && is_loop {
                 let r = c.reg(i)
                 c.within(r, bits)
