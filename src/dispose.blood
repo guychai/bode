@@ -238,7 +238,7 @@ pub fn Vm.run_js_builtin(mut vm: Vm, name: str, src: str, args: Vec<Value>) -> V
     let ast = try { parse_program(std.bytes.of_str(src), false, false, vm.stack_floor)? } catch {
         SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
     }
-    let script = vm.add_script(Script { src: [], name: name.clone() })
+    let script = vm.add_script(Script { src: [], name: name.clone(), builtin: true })
     let p = try { compile_script(mut vm, move ast, script)? } catch {
         SyntaxError { msg, .. } => { fail vm.throw_syntax(msg) },
     }
@@ -249,14 +249,15 @@ pub fn Vm.run_js_builtin(mut vm: Vm, name: str, src: str, args: Vec<Value>) -> V
 /// Defines the builtins written in JavaScript; the realm must be set up.
 pub fn Vm.install_js_builtins(mut vm: Vm) needs { Io } fails { Throw } {
     let g = vm.global
-    let args: Vec<Value> = [.Obj(g), .Obj(vm.native_closure(N_PROMISE + 52, 0, .Undef)), .Obj(vm.intr[I_ITERATOR_PROTO]), .Obj(vm.intr[I_ASYNC_ITERATOR_PROTO]), .Obj(vm.native_closure(N_LANG + 1, 0, .Undef))]
+    let args: Vec<Value> = [.Obj(g), .Obj(vm.native_closure(N_PROMISE + 52, 0, .Undef)), .Obj(vm.intr[I_ITERATOR_PROTO]), .Obj(vm.intr[I_ASYNC_ITERATOR_PROTO]), .Obj(vm.native_closure(N_LANG + 1, 0, .Undef)), .Obj(vm.native_closure(N_LANG + 2, 0, .Undef))]
     vm.handles.push(args[1])
     vm.handles.push(args[4])
+    vm.handles.push(args[5])
     let _ = vm.run_js_builtin("dispose", dispose_source(), args)?
 }
 
 fn dispose_source() -> str {
-    "(function (global, call, iteratorProto, asyncIteratorProto, protoFor) {
+    "(function (global, call, iteratorProto, asyncIteratorProto, protoFor, incompatible) {
   'use strict';
   const { SuppressedError, TypeError, ReferenceError, String, Object: { defineProperty, getPrototypeOf, setPrototypeOf, prototype: ObjectPrototype }, Symbol: { dispose, asyncDispose, toStringTag } } = global;
   const isObject = (v) => (typeof v === 'object' && v !== null) || typeof v === 'function';
@@ -266,7 +267,11 @@ fn dispose_source() -> str {
     if (typeof m !== 'function') throw new TypeError(call(Symbol.prototype.toString, k) + ' is not a function');
     return m;
   };
-  const check = (done, cls, name) => { if (done) throw new ReferenceError(`Cannot call $${cls}.prototype.$${name} on an already-disposed $${cls}`); };
+  // (stack, method): whether it is disposed; throws if it is no such stack. And the same for those that must not be
+  let isDisposed, isAsyncDisposed;
+  const check = (done, method) => { if (done) throw new ReferenceError(`Cannot call $${method} on an already-disposed DisposableStack`); };
+  const checkSync = (o, method) => { check(isDisposed(o, method), method); };
+  const checkAsync = (o, method) => { check(isAsyncDisposed(o, method), method); };
   const callable = (f) => { if (typeof f !== 'function') throw new TypeError(`$${String(f)} is not a function`); };
   // Resources form a linked list, newest first; hint 0 sync, 1 async, 2 async from a sync method.
   const add = (next, value, method, hint) => ({ __proto__: null, value, method, hint, next });
@@ -275,9 +280,10 @@ fn dispose_source() -> str {
   class DisposableStack {
     #list = null;
     #disposed = false;
+    static { isDisposed = (o, method) => { if (!isObject(o) || !(#disposed in o)) incompatible(method, o); return o.#disposed; }; }
     constructor() { fixProto(this, 0, new.target); }
     use(value) {
-      check(this.#disposed, 'DisposableStack', 'use');
+      checkSync(this, 'DisposableStack.prototype.use');
       if (value === null || value === undefined) return value;
       if (!isObject(value)) throw new TypeError('An object is expected with `using` declarations');
       const m = method(value, dispose);
@@ -286,7 +292,7 @@ fn dispose_source() -> str {
       return value;
     }
     dispose() {
-      if (this.#disposed) return;
+      if (isDisposed(this, 'DisposableStack.prototype.dispose')) return;
       this.#disposed = true;
       let failed = false, error;
       const list = this.#list;
@@ -300,42 +306,44 @@ fn dispose_source() -> str {
       if (failed) throw error;
     }
     adopt(value, onDispose) {
-      check(this.#disposed, 'DisposableStack', 'adopt');
+      checkSync(this, 'DisposableStack.prototype.adopt');
       callable(onDispose);
       this.#list = add(this.#list, undefined, () => call(onDispose, undefined, value), 0);
       return value;
     }
     defer(onDispose) {
-      check(this.#disposed, 'DisposableStack', 'defer');
+      checkSync(this, 'DisposableStack.prototype.defer');
       callable(onDispose);
       this.#list = add(this.#list, undefined, onDispose, 0);
     }
     move() {
-      check(this.#disposed, 'DisposableStack', 'move');
+      checkSync(this, 'DisposableStack.prototype.move');
       const to = new DisposableStack();
       to.#list = this.#list;
       this.#list = null;
       this.#disposed = true;
       return to;
     }
-    get disposed() { return this.#disposed; }
+    get disposed() { return isDisposed(this, 'get DisposableStack.prototype.disposed'); }
   }
   class AsyncDisposableStack {
     #list = null;
     #disposed = false;
+    static { isAsyncDisposed = (o, method) => { if (!isObject(o) || !(#disposed in o)) incompatible(method, o); return o.#disposed; }; }
     constructor() { fixProto(this, 1, new.target); }
     use(value) {
-      check(this.#disposed, 'AsyncDisposableStack', 'use');
+      checkAsync(this, 'AsyncDisposableStack.prototype.use');
       if (value === null || value === undefined) { this.#list = add(this.#list, undefined, undefined, 1); return value; }
       if (!isObject(value)) throw new TypeError('An object is expected with `using` declarations');
       let hint = 1, m = method(value, asyncDispose);
       if (m === undefined) { m = method(value, dispose); hint = 2; }
-      if (m === undefined) throw new TypeError('Symbol(Symbol.asyncDispose) is not a function');
+      if (m === undefined) throw new TypeError('Symbol(Symbol.dispose) is not a function');
       this.#list = add(this.#list, value, m, hint);
       return value;
     }
     disposeAsync() { return AsyncDisposableStack.#run(this); }
     static async #run(self) {
+      if (!isObject(self) || !(#disposed in self)) throw new TypeError('Receiver is not an AsyncDisposableStack');
       if (self.#disposed) return;
       self.#disposed = true;
       let failed = false, error, needsAwait = false, awaited = false;
@@ -361,25 +369,25 @@ fn dispose_source() -> str {
       if (failed) throw error;
     }
     adopt(value, onDisposeAsync) {
-      check(this.#disposed, 'AsyncDisposableStack', 'adopt');
+      checkAsync(this, 'AsyncDisposableStack.prototype.adopt');
       callable(onDisposeAsync);
       this.#list = add(this.#list, undefined, () => call(onDisposeAsync, undefined, value), 1);
       return value;
     }
     defer(onDisposeAsync) {
-      check(this.#disposed, 'AsyncDisposableStack', 'defer');
+      checkAsync(this, 'AsyncDisposableStack.prototype.defer');
       callable(onDisposeAsync);
       this.#list = add(this.#list, undefined, onDisposeAsync, 1);
     }
     move() {
-      check(this.#disposed, 'AsyncDisposableStack', 'move');
+      checkAsync(this, 'AsyncDisposableStack.prototype.move');
       const to = new AsyncDisposableStack();
       to.#list = this.#list;
       this.#list = null;
       this.#disposed = true;
       return to;
     }
-    get disposed() { return this.#disposed; }
+    get disposed() { return isAsyncDisposed(this, 'get AsyncDisposableStack.prototype.disposed'); }
   }
   const define = (o, k, value, writable) => defineProperty(o, k, { __proto__: null, value, writable, enumerable: false, configurable: true });
   define(DisposableStack.prototype, dispose, DisposableStack.prototype.dispose, true);
@@ -437,6 +445,8 @@ pub fn Vm.native_lang(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, argc:
             vm.intr[I_DISPOSABLE_PROTO + 1] = a1.obj_id()
             .Undef
         },
+        // incompatible(method, value)
+        2 => { let method = if a0 is .Str(s) { vm.str_to_utf8(s) } else { "" }; fail vm.throw_receiver(method, a1) },
         _ => fail vm.throw_type("unknown native"),
     }
 }
