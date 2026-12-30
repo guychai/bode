@@ -2061,9 +2061,9 @@ as for the halves of 64 bits, it is one as well.
 for the kind of elements), which any call ends, as it could detach or cut the buffer; the offset is compared with the length each time. When the order of the bytes is only known then, both are
 calculated and one is taken. Views whose length follows the buffer, immutable buffers, BigInts that are no small ones, and half floats are the function's, and so is everything that throws.
 
-**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long, is translated from the bytecode of
+**Regular expressions** (`jit_regexp`). A pattern that has searched 60 times, or whose search goes on for long or keeps many choices (`RxMatcher.most`), is translated from the bytecode of
 `regexp_exec`, which remains the definition: a search that has begun there begins again in machine code with the attempt it was at. The code works on one block
-of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. It leaves
+of words (captures, registers of loops, places of lookarounds) and a stack of its own for backtracking, whose entries end with the address to go on at. Both stacks have a limit (`RX_DEEPEST`), behind which V8's RangeError comes. It leaves
 to get more stack, to look at the clock (each failed path burns fuel), and for backreferences that ignore case, go backwards or have several groups, and is
 entered again where it was. `study` finds out first which characters can come at each instruction: a repetition whose characters cannot begin what follows
 leaves no choices, one that can leaves a single entry for the whole run, and a search skips to where a match can begin, 8 units at a time. What the

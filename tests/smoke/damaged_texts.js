@@ -29,3 +29,4 @@ for (const s of ['/</a', "/'?<", '/<a?b@', '/<a@', '//a<', '/a|b c', '\\a^', '/a
 for (const [a, b] of [['//', 'a'], ['c://', '/ac:'], ['a/b/', 'xb'], ['a/b/', 'b'], ['b', 'b'], ['a.b//', '.b']]) t('basename', [a, b], () => [path.posix.basename(a, b), path.win32.basename(a, b)]);
 for (const [a, b] of [['/', '/a/b'], ['/a/b', '/'], ['\\\\', '\\\\ß'], ['/İ/a', '/i/b'], ['/İ/a', '/İ/b'], ['C:\\a', 'C:\\ab'], ['C:\\', 'D:\\a'], ['C:\\a\\b', 'c:\\A\\c']]) t('relative', [a, b], () => path.win32.relative(a, b));
 t('resolve', '.', () => path.win32.resolve('.') === process.cwd().replaceAll('/', '\\'));
+for (const [n, h] of Object.entries({ 'ä': 'ä'.repeat(8192), 'ä+': 'ä'.repeat(8193), '中': '中'.repeat(5461), '中+': '中'.repeat(5462), 'a.ä+': 'a.'.repeat(8192) + 'ä', a: 'a'.repeat(20000) })) t('long name', n, () => new URL(`http://${h}/`).host.length);
