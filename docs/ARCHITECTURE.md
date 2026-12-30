@@ -1852,7 +1852,8 @@ nothing: whatever is to be done on the way out of a generator, `finally` or clos
 `step_in` and `step_out` take the handlers along, so a generator may `yield` within `try` or `for…of`.
 Others step generators in the same way. `[...x]` has a loop of its own for them (`SpreadSteps`, `Collect`); machine code leaves that loop out, as if it were not there, until the function has met a generator
 (`jit_met_spread`), or every function with a spread would be one with a loop, which is not made a part of its callers. `yield*` goes through arrays, strings, maps and sets as `for…of` does
-(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and only calls what a program made itself, whose result objects it hands on unread. `next` called by hand is a
+(`Pairs`; an iterator is made when `throw` or `return` arrives), steps generators (`StarStep`), and calls the `next` of what a program made itself. The result objects of that it hands on as they are; but a loop
+that waits for the value gets `value` at once, if the object is an ordinary one with `done` and `value` of its own (`jit_yield_raw`). `next` called by hand is a
 step whose caller wants a result object: `GenState.ended` has `AS_RESULT` then, and `yield` and `return` make the object before they do anything else, so that they can still leave it to the interpreter.
 In the interpreter it is the instruction of the caller that tells what becomes of a value (`gen_give`, `steps_end`). Not stepped are `Array.from`, `new Set` and other natives, and patterns.
 A generator that is over gives its `GenState` back at once, as async functions do, and has that in place 0 from then on. So the next one finds one with room for its stack.
