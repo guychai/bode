@@ -88,6 +88,38 @@ async function schemes() {
   }
 }
 
+/** Boundaries of forms, names of blobs and numbers of DNS queries that somebody could foresee would let them forge; and answers that are no answers. */
+async function unforeseen() {
+  const { random } = Math;
+  Math.random = () => 0.5;
+  try {
+    const boundary = (form = new FormData()) => { form.set('a', 'b'); return new Response(form).headers.get('content-type'); }, form = new FormData();
+    assert.strictEqual(boundary(form), boundary(form));
+    assert.notStrictEqual(boundary(), boundary());
+    const url = () => { const u = URL.createObjectURL(new Blob(['x'])); URL.revokeObjectURL(u); return u; };
+    assert.match(url(), /^blob:nodedata:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notStrictEqual(url(), url());
+
+    const server = require('dgram').createSocket('udp4').bind(0, '127.0.0.1'), numbers = new Set();
+    await once(server, 'listening');
+    server.on('message', (query, from) => {
+      numbers.add(query.readUInt16BE(0));
+      const end = query.indexOf(0, 12) + 5; // the header and the question
+      const answer = (last) => { const m = Buffer.concat([query.subarray(0, end), Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, last])]); m.writeUInt16BE(0x8180, 2); m.writeUInt16BE(1, 4); m.writeUInt16BE(1, 6); m.fill(0, 8, 12); return m; };
+      const number = answer(1), name = answer(2), none = answer(3);
+      number.writeUInt16BE((query.readUInt16BE(0) + 1) & 0xffff, 0);
+      name[13] ^= 1;
+      none.writeUInt16BE(0, 4);
+      for (const m of [number, name, Buffer.concat([none.subarray(0, 12), Buffer.from([1, 97, 0]), none.subarray(end + 2)]), Buffer.alloc(5), answer(4)]) server.send(m, from.port, from.address);
+    });
+    const resolver = new (require('dns').promises.Resolver)({ timeout: 2000, tries: 1 });
+    resolver.setServers([`127.0.0.1:${server.address().port}`]);
+    for (let i = 0; i < 5; i++) assert.deepStrictEqual(await resolver.resolve4('host.test'), ['10.0.0.4']);
+    assert.ok(numbers.size > 1);
+    server.close();
+  } finally { Math.random = random; }
+}
+
 /** Text of strangers with very many spaces inside: what trims it must not start over at each. */
 function manySpaces() {
   const spaces = ' '.repeat(200000), start = process.cpuUsage();
@@ -105,6 +137,7 @@ function manySpaces() {
   manySpaces();
   await ticksOfHttp2();
   await groups();
+  await unforeseen();
   await schemes();
   console.log('ok');
 })();
