@@ -50,6 +50,29 @@ for (const [args, text] of [[['-pe'], '--eval requires an argument'], [['-pe', '
   assert.ok(r.stderr.includes(text), `${args.join(' ')}: ${r.stderr}`);
 }
 
+// errors of the library that belong to a line of the program show that line
+write('modules/package.json', '{}');
+write('modules/m.mjs', 'export default 1;');
+const wants = write('modules/wants.cjs', "'use strict';\nrequire('./m.mjs');\n");
+const touches = write('modules/touches.cjs', "'use strict';\n\n({}).__proto__;\n");
+for (const [args, place, code] of [[['--no-experimental-require-module', wants], `${wants}:2\nrequire('./m.mjs');\n^\n`, 'ERR_REQUIRE_ESM'], [['--disable-proto=throw', touches], `${touches}:3\n({}).__proto__;\n`, 'ERR_PROTO_ACCESS']]) {
+  const r = run(args);
+  assert.ok(r.stderr.startsWith(place) && r.stderr.includes(code), r.stderr);
+}
+// a module that is taken for a script is said to be one, also where only its `await` shows it
+const awaits = write('modules/awaits.cjs', 'await 1;\n');
+assert.match(run([awaits]).stderr, /Failed to load the ES module: .*awaits\.cjs/);
+
+// --watch without a file runs what comes over standard input; refusals that are only reported refuse nothing
+const watching = require('child_process').spawn(process.execPath, ['--watch'], { stdio: ['pipe', 'pipe', 'inherit'] });
+let shown = '';
+watching.stdout.on('data', (d) => { shown += d; if (shown.includes('Waiting for file changes')) watching.kill(); });
+watching.on('close', () => assert.match(shown, /^from stdin\nCompleted running ''\./));
+watching.stdin.end('console.log("from stdin")');
+const there = "fs.exists(__filename, (is) => console.log(fs.existsSync('.'), is))";
+assert.strictEqual(run(['--permission-audit', write('exists.js', `const fs = require('fs'); ${there}`)]).stdout, 'true true\n');
+assert.match(run(['--permission', '--allow-fs-read=/a,/b', '-e', '1']).stderr, /Passing a comma-separated list/);
+
 // a program that is a script without a #! line runs in the shell, as execvp() has it
 const script = write('no-line', 'echo "$0 $1 $#"\n');
 fs.chmodSync(script, 0o755);

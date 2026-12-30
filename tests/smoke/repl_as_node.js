@@ -36,6 +36,8 @@ const { setTimeout: wait } = require('node:timers/promises');
     return output.read().trimEnd().split('\n').map((l) => l.replace(/REPL\d+:\d+:\d+/, 'REPL'));
   };
   assert.deepStrictEqual(await lines("Promise.reject(new Error('r')); 0"), ['0', 'Uncaught Error: r']);
+  // lines that all come at once, while the first of them is waited for
+  assert.deepStrictEqual(await lines('await 1\nawait 2\nawait 3'), ['1', '2', '3']);
   assert.deepStrictEqual(await lines("await Promise.reject(new Error('w'))"), ['Uncaught Error: w', '    at REPL']);
   assert.deepStrictEqual(await lines("function f() { throw new Error('f'); } f()"), ['Uncaught Error: f', '    at f (REPL)']);
   console.log('ok');
