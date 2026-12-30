@@ -74,3 +74,9 @@ server.listen(0, '127.0.0.1', async () => {
   server.close();
   bodies.listen(0, '127.0.0.1', async () => { await big(); bodies.close(); });
 });
+
+// Messages keep the places of the events that all have, as Node's do: programs see them.
+for (const message of [new http.OutgoingMessage(), new http.ServerResponse({ method: 'GET' }), new http.IncomingMessage(null)]) {
+  message.once('close', () => {}).emit('close');
+  console.log(message.constructor.name, Object.keys(message._events).join(), message.eventNames().length);
+}
