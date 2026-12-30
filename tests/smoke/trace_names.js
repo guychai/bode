@@ -6,8 +6,8 @@ const frame = (f) => { try { f(); } catch (e) { return e.stack.split('\n')[1].tr
 const on = (o) => frame(() => { Object.defineProperty(o, 'thrower', { value: thrower, enumerable: true, configurable: true, writable: true }); o.thrower(); });
 const tag = Symbol.toStringTag;
 const names = {
-  MapIterator: () => new Map().entries(), SetIterator: () => new Set().values(), 'Array Iterator': () => [].values(), StringIterator: () => ''[Symbol.iterator](), RegExpStringIterator: () => 'a'.matchAll(/a/g), Iterator: () => [].values().map((x) => x), 'Map Iterator': () => Object.getPrototypeOf(new Map().entries()),
-  Generator: () => (function* () {})(), named: () => (function* named() {})(), m: () => ({ *m() {} }).m(), g: () => { function* g() {} g.prototype = {}; return g(); }, AsyncGenerator: () => (async function* () {})(),
+  MapIterator: () => new Map().entries(), SetIterator: () => new Set().values(), 'Array Iterator': () => [].values(), StringIterator: () => ''[Symbol.iterator](), RegExpStringIterator: () => 'a'.matchAll(/a/g), Iterator: () => [].values().map((x) => x), 'Segment Iterator': () => new Intl.Segmenter().segment('a')[Symbol.iterator](), 'Map Iterator': () => Object.getPrototypeOf(new Map().entries()),
+  Generator: () => (function* () {})(), named: () => (function* named() {})(), m: () => ({ *m() {} }).m(), g: () => { function* g() {} g.prototype = {}; return g(); }, AsyncGenerator: () => Object.create((async function* q() {}).prototype),
   Arguments: () => (function () { return arguments; })(1), Module: () => module, Proxy: () => new Proxy(class {}, {}), T: () => ({ [tag]: 'T' }), A: () => { class A {} return Object.assign(new A(), { [tag]: 'T' }); }, B: () => { class A {} A.prototype[tag] = 'Far'; class B {} return Object.create(Object.create(Object.setPrototypeOf(B.prototype, A.prototype))); },
   Old: () => { function Old() {} Old.prototype = { a: 1 }; return new Old(); }, OldTag: () => { function OldTag() {} OldTag.prototype = { [tag]: 'T' }; return new OldTag(); }, Object: () => ({}), Error: () => new Error('a'),
 };
@@ -16,6 +16,8 @@ assert.strictEqual(on((function () { 'use strict'; return arguments; })()), 'at 
 const next = (it) => { try { it.next(); } catch (e) { return e.stack.split('\n')[2].trim(); } };
 assert.strictEqual(next((function* () { throw new Error('x'); })()), 'at Generator.next (<anonymous>)');
 assert.strictEqual(next((function* named() { throw new Error('x'); })()), 'at named.next (<anonymous>)');
+
+assert.throws(() => structuredClone(globalThis), { message: '#<Object> could not be cloned.' });
 
 Error.prepareStackTrace = (e, sites) => sites.map((s) => [s.getTypeName(), s.getFunctionName(), s.getMethodName()]);
 const sites = (f) => { try { f(); } catch (e) { return e.stack; } };
