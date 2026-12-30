@@ -133,6 +133,15 @@ async function details() {
   let s = tls.connect(o);
   await once(s, 'session');
   assert.deepStrictEqual(seen, ['connection', 'session', 'session']);
+  // also when the connection is ended as soon as it is there
+  const brief = tls.createServer({ key, cert: read('sha256.pem') }, (c) => c.on('error', () => {}).end()).listen(0, '127.0.0.1');
+  let sessions = 0;
+  brief.on('newSession', (id, session, done) => { sessions++; done(); });
+  await once(brief, 'listening');
+  await once(tls.connect({ ...o, port: brief.address().port }).resume(), 'close');
+  brief.close();
+  await once(brief, 'close');
+  assert.strictEqual(sessions, 2);
   assert.strictEqual(s.exportKeyingMaterial(4000, 'x').length, 4000);
   assert.throws(() => s.exportKeyingMaterial(70000, 'x'), { code: 'ERR_SSL_INTERNAL_ERROR' });
   s.destroy();
