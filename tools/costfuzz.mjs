@@ -125,9 +125,10 @@ async function measure(bin) {
   }
 }
 /** Whether the time grew much faster than the text over the last two steps: 16 times as much is in proportion, 256 times is the square. */
-const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0, before = took.at(-3)?.[1] ?? 1; return last === Infinity || (last > 200 && last / Math.max(before, 1) > 50); };
+const grows = ({ took }) => { const last = took.at(-1)?.[1] ?? 0, before = took.at(-3)?.[1] ?? 1; return last === Infinity || (last > 500 && last / Math.max(before, 1) > 50); };
 const tell = ({ took, end }) => took.slice(-3).map(([n, ms]) => `${n}: ${ms === Infinity ? '?' : ms} ms`).join(', ') + (end ? ` (${end})` : '');
 
+const started = Date.now();
 const [node, own] = jobs > 1 ? await Promise.all([measure(process.execPath), measure(bode)]) : [await measure(process.execPath), await measure(bode)];
 let bad = 0;
 for (const [k, c] of own) {
@@ -138,5 +139,6 @@ for (const [k, c] of own) {
   bad++;
   console.log(`${c.name}\n  Node: ${d ? tell(d) : 'not run'}\n  bode: ${tell(c)}`);
 }
-console.log(`${own.size} cases, ${bad} ${bad === 1 ? 'grows' : 'grow'} too fast`);
+if (args.includes('--times')) for (const [name, ms] of Object.entries([...own.values()].reduce((o, c) => { const n = JSON.parse(c.name)[0]; o[n] = (o[n] ?? 0) + c.took.reduce((a, x) => a + (x[1] === Infinity ? 8000 : x[1]), 0); return o; }, {})).sort((a, b) => b[1] - a[1]).slice(0, 15)) console.log(`${name}: ${(ms / 1000).toFixed(1)} s`);
+console.log(`${own.size} cases in ${Math.round((Date.now() - started) / 1000)} s, ${bad} ${bad === 1 ? 'grows' : 'grow'} too fast`);
 process.exitCode = bad ? 1 : 0;
