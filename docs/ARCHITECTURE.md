@@ -1859,6 +1859,11 @@ again. So a value may be stored in place only where `flags & F_STORE == F_WRITAB
 To pin a property gives the prototype another shape, so that stores by the old one find out. Whoever only reads from an object that is known to be a certain one may go by the epoch (`jit_need_look`);
 whoever writes compares the shape. A way that is made while its frame waits, and pins something whose shape that frame has looked at already, is made again without that fact (`jit_lost_shapes`).
 
+**Names of the library.** `Math`, `Map` or `Array` are found on the global object, which cannot be reshaped for them: names of programs come and go there. Those of its properties that are not enumerable
+and hold an object are pinned as they are met (`jit_fix_global`), and are constants from then on; whoever replaces or removes a pinned property of an object that no code watches advances `vm.epoch`
+(`Vm.outdate`), as does a script that declares a `let` of such a name. The methods on them that the library keeps are pinned already, and `prototype` of a built-in class never changes, so `Math.floor` or
+`new Map` compare nothing at all (`jit_is_fixed`).
+
 **Callbacks of built-ins** (`stand_in.blood`). `forEach`, `map`, `filter`, `some`, `every`, `reduce`, `find`, `sort` and the like are native. A program that calls one often gets
 a function in JavaScript for it, if the array and the callback leave nothing to tell the two apart, and then callback and loop are one piece of code. Traces show the native function. The same goes for `forEach` of maps and sets and for `Array.from` with a function.
 
@@ -1970,7 +1975,7 @@ a part of its caller the values stay on the stack, above a slot that stands for 
 only instructions of `seen_by_none` are let through. After that nothing may leave until the object is gone. Whatever else wants the object makes the piece start over, with one there (`JitState.makes`). `BODE_JIT=makes` turns it off.
 
 **Words without a sign.** What is read from a `Uint32Array` stays an integer of 32 bits without a sign (`Slot.under` = `WIDE_BITS`) in variables that a loop assigns from such an array only (`JitLoop.read`). As a number with a sign it would not fit half of
-the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). `x / 2 ** n` is a shift where the next instruction
+the time, and a test for that at the end of each round is wrong as often. The remainder by a constant is a multiplication by its reciprocal where the operand has few enough bits (`Jc.remainder`). So are `Math.floor(i / 3)` and `i / 3 | 0` of an integer (`jit_quotient`). `x / 2 ** n` is a shift where the next instruction
 takes only the lower 32 bits of its whole part, as in `low / 2 ** 32 | 0` (`jit_half_quotient`), and otherwise a multiplication.
 
 **Counted and not built** (December 2026, in the programs of `tools/bench/programs.mjs`: tsc, babel, eslint, prettier, webpack). Look here before starting one of these again.
