@@ -58,10 +58,24 @@ function pattern(L, n, options) {
   const widths = { long: 4, short: 3, narrow: 5 };
   // the width asked for decides when names of two widths are the same
   const name = (value, table, i, letters, want) => {
-    for (const w of [want, "long", "short", "narrow"]) { const form = table[w]?.findIndex((list) => list[i] === value) ?? -1; if (form !== -1) return letters[form].repeat(widths[w]); }
+    for (const w of [want, "long", "short", "narrow"]) { const form = formOf(value, table, i, w, options, namesFor(L)); if (form !== -1) return letters[form].repeat(widths[w]); }
     return letters[0].repeat(widths[want] ?? 4); // a form used nowhere else
   };
   return lettersOf(f.formatToParts(date), name, h24, options, false, n);
+}
+/** The names of all months or days in a format with `options`. */
+const namesFor = (L) => (options, type) => { const f = formatOf(L, options); return Array.from({ length: type === "month" ? 12 : 7 }, (_, i) => f.formatToParts(new Date(type === "month" ? Date.UTC(2003, i, 1, 4, 5, 6) : Date.UTC(2003, 1, 2 + i, 4, 5, 6))).find((p) => p.type === type)?.value); };
+/**
+ * Which of the lists of names of width `w` a format with `options` uses, where name `i` is `value`; -1 for none. If this name is the same in several, the others
+ * tell. If all names are, the narrow ones do, as patterns for short names are for those, too.
+ */
+function formOf(value, table, i, w, options, namesOf) {
+  const lists = table[w] ?? [], forms = lists.flatMap((list, form) => (list[i] === value ? [form] : []));
+  if (forms.length === 0 || (forms.length === 1 && lists.length > 1)) return forms[0] ?? -1;
+  const type = lists[0].length === 7 ? "weekday" : "month";
+  const fits = (options, lists, forms) => { const names = namesOf(options, type); return names && forms.find((form) => lists[form].every((v, k) => v === names[k])); };
+  if (lists.length > 1) return fits(options, lists, forms) ?? forms[0];
+  return (w === "short" && options[type] === "short" && table.narrow.length > 1 && fits({ ...options, [type]: "narrow" }, table.narrow, [...table.narrow.keys()])) || 0;
 }
 /** The letters for formatted parts of `date` (or of any other time if `loose`). */
 function lettersOf(parts, name, h24, options, loose, n) {
@@ -142,7 +156,7 @@ function ranges(L, n) {
   const make = (options, from, to) => {
     const f = formatOf(L, options), h24 = f.resolvedOptions().hour12 === false, parts = f.formatRangeToParts(from, to), widths = { long: 4, short: 3, narrow: 5 };
     if (parts.every((p) => p.source === "shared")) return 0;
-    const name = (at) => (value, weekday) => { const table = weekday ? n.days : n.months, i = weekday ? at.getUTCDay() : at.getUTCMonth(); for (const w of [options[weekday ? "weekday" : "month"], "long", "short", "narrow"]) { const form = table[w]?.findIndex((l) => l[i] === value) ?? -1; if (form !== -1) return (weekday ? "Ece" : "MLN")[form].repeat(widths[w]); } return (weekday ? "E" : "M").repeat(widths[options[weekday ? "weekday" : "month"]] ?? 4); };
+    const name = (at) => (value, weekday) => { const table = weekday ? n.days : n.months, i = weekday ? at.getUTCDay() : at.getUTCMonth(); for (const w of [options[weekday ? "weekday" : "month"], "long", "short", "narrow"]) { const form = formOf(value, table, i, w, options, namesFor(L)); if (form !== -1) return (weekday ? "Ece" : "MLN")[form].repeat(widths[w]); } return (weekday ? "E" : "M").repeat(widths[options[weekday ? "weekday" : "month"]] ?? 4); };
     let out = "", source = "shared";
     for (const p of parts) {
       if (p.source !== source) { if (source !== "shared") out += "}"; if (p.source !== "shared") out += "{"; source = p.source; }
@@ -534,9 +548,10 @@ function calendarData(L, cal, n) {
   }
   // what the parts of a date can look like
   const seen = (t) => { const d = Temporal.Instant.fromEpochMilliseconds(t).toZonedDateTimeISO("UTC").withCalendar(cal); return { year: cyclic ? ((d.year - 4) % 60) + 1 : d.eraYear ?? d.year, related: d.year, month: d.month, day: d.day, era: Math.max(0, eras.long.length - 1), weekday: d.dayOfWeek % 7 }; };
+  const namesOf = (o, type) => (extended(o) ? undefined : (type === "month" ? times : Array.from({ length: 7 }, (_, i) => Date.UTC(2003, 1, 2 + i))).map((t) => value(format(o), t, type)));
   const letters = (parts, at, h24, options) => parts.map(({ type, value: v }) => {
     const d = at(type), two = (n) => String(n % 100).padStart(2, "0");
-    const name = (table, i, set, want) => { for (const w of [want, "long", "short", "narrow"]) { const form = table[w]?.findIndex((l) => l[i] === v) ?? -1; if (form !== -1) return set[form].repeat(widths[w]); } return set[0].repeat(widths[want] ?? 4); };
+    const name = (table, i, set, want) => { for (const w of [want, "long", "short", "narrow"]) { const form = formOf(v, table, i, w, options, namesOf); if (form !== -1) return set[form].repeat(widths[w]); } return set[0].repeat(widths[want] ?? 4); };
     switch (type) {
       case "literal": return quote(v);
       case "relatedYear": return "r";
