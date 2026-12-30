@@ -14,7 +14,7 @@ if (process.argv[2] === 'talk') {
 }
 
 function debugLines() {
-  const lines = (NODE_DEBUG) => spawnSync(process.execPath, [__filename, 'talk'], { env: { ...process.env, NODE_DEBUG }, encoding: 'utf8' }).stderr;
+  const lines = (NODE_DEBUG) => spawnSync(process.execPath, [__filename, 'talk'], { env: { ...process.env, NODE_DEBUG, NODE_NO_WARNINGS: '' }, encoding: 'utf8' }).stderr;
   const http = lines('http');
   assert.strictEqual(http.split("environment variable to 'http' can expose").length, 2, http); // said once, though several modules print
   for (const what of ['createConnection 127.0.0.1:', 'SERVER new http connection', 'AGENT incoming response!']) assert.match(http, new RegExp(`^HTTP \\d+: .*${what}`, 'm'));
@@ -132,6 +132,35 @@ function manySpaces() {
   const { user } = process.cpuUsage(start);
   if (!process.env.BODE_GC) assert.ok(user < 3e6, `${user} µs`);
 }
+/** One long name in an answer that thousands of records point at: it is no name, and must not be read each time. */
+async function longNames() {
+  const server = require('net').createServer().listen(0, '127.0.0.1'), udp = require('dgram').createSocket('udp4');
+  await once(server, 'listening');
+  const { port } = server.address(), bound = await new Promise((resolve) => { udp.once('error', () => resolve(false)).bind(port, '127.0.0.1', () => resolve(true)); });
+  if (!bound) { server.close(); return; } // somebody else has that port
+  let labels;
+  const reply = (query, flags) => { const m = Buffer.from(query.subarray(0, query.indexOf(0, 12) + 5)); m.writeUInt16BE(flags, 2); m.fill(0, 6, 12); return m; };
+  udp.on('message', (query, from) => udp.send(reply(query, 0x8380), from.port, from.address)); // too long for a datagram: ask over TCP
+  server.on('connection', (socket) => socket.on('error', () => {}).once('data', (d) => {
+    const head = reply(d.subarray(2), 0x8180), long = Buffer.from(`${'='.concat('a'.repeat(61)).repeat(labels)}\0`, 'latin1'); // "=" is 61, the length of a label
+    const at = head.length + 12, first = Buffer.concat([Buffer.from([0xc0, 12, 0xff, 0, 0, 1, 0, 0, 0, 1, long.length >> 8, long.length & 255]), long]);
+    const record = Buffer.from([0xc0 | (at >> 8), at & 255, 0, 1, 0, 1, 0, 0, 0, 9, 0, 4, 10, 0, 0, 1]), n = 3000;
+    head.writeUInt16BE(n + 1, 6);
+    const all = Buffer.concat([Buffer.alloc(2), head, first, ...Array(n).fill(record)]);
+    all.writeUInt16BE(all.length - 2);
+    socket.write(all);
+  }));
+  const resolver = new (require('dns').promises.Resolver)({ timeout: 20000, tries: 1 });
+  resolver.setServers([`127.0.0.1:${port}`]);
+  labels = 4;
+  assert.strictEqual((await resolver.resolve4('host.test')).length, 3000);
+  labels = 250;
+  const start = process.cpuUsage();
+  await assert.rejects(resolver.resolve4('host.test'), { code: 'EBADRESP' });
+  if (!process.env.BODE_GC) assert.ok(process.cpuUsage(start).user < 700e3);
+  server.close();
+  udp.close();
+}
 
 (async () => {
   debugLines();
@@ -139,6 +168,7 @@ function manySpaces() {
   await ticksOfHttp2();
   await groups();
   await unforeseen();
+  await longNames();
   await schemes();
   console.log('ok');
 })();
