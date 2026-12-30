@@ -182,6 +182,8 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   either (`raw_iter.blood`): the two operands that `for…of` and patterns keep are a position and the array, typed array, set, map or string itself. Sets and maps
   count who goes through them (`coll_hold`), and close the gaps of deleted entries only when nobody does. Machine code does strings with characters
   of two units too, as soon as it has met one (`jit_pair_step`).
+  `[a, b] = [b, a]` as a statement and `const [a, b] = [x, y]` make no array either (`compile_taken_apart`): the values stay on the stack. `TakeApart` asks whether anybody could tell, and the code that
+  does it by the book follows for programs that have changed how arrays are gone through.
 - **Keys**: the first `Object.keys` or `for…in` of a shape makes a list of its names (`key_lists.blood`). `Object.keys` copies it; loops share one and only count where they are, and machine
   code finds it by the shape, so a loop may meet objects of any number of shapes. A list is good for an epoch, as nothing enumerable may come to the prototypes; objects with other names than
   those of their shape (indexes, proxies, typed arrays), and those whose prototypes show something, get a list of their own each time.
