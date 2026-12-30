@@ -602,7 +602,7 @@ class Maker {
     const small = () => r.of(['0n', '1n', '2n', '-1n', '3n', '7n', '63n', '64n', '-5n', '1000003n']);
     const wide = () => r.of(['0xffffffffn', '-0x80000000n', '0x7fffffffffffffffn', '-0x8000000000000000n', '0x8000000000000000n', '0xffffffffffffffffn', '-0xffffffffffffffffn', '0x123456789abcdefn', '(2n ** 100n)']);
     const odd = () => r.of(['MIXED[j % 11]', 'j', '1.5', '"3"', 'undefined', 'x']);
-    const atom = () => { const w = r.int(20); return w < 10 ? r.of(names) : w < 14 ? small() : w < 17 ? wide() : w < 19 ? r.of(['BigInt(j)', 'BigInt(c | 0)', 'BigInt(-j)', 'BIGS[j % 7]', 'BIGS[j & 1]']) : odd(); };
+    const atom = () => { const w = r.int(20); return w < 10 ? r.of(names) : w < 14 ? small() : w < 17 ? wide() : w < 19 ? r.of(['BigInt(j)', 'BigInt(c | 0)', 'BigInt(-j)', 'BigInt(j * 2 ** 42)', 'BigInt(Math.floor(x))', 'BIGS[j % 7]', 'BIGS[j & 1]']) : odd(); };
     const value = (e = 0) => {
       if (e > 2 || r.chance(0.25)) return atom();
       switch (r.int(12)) {
@@ -656,7 +656,8 @@ class Maker {
     const k = kind(), n = r.of([0, 1, 5, 16, 40, 200, 1100]), end = () => r.of(['0', '1', '-1', '3', '8', '-3', 'j', 'j & 7', '-j', 'undefined', '1.5', 'x', 'n', '"2"', '8 * (j & 1)', '40000']);
     const ends = () => r.of(['', end(), `${end()}, ${end()}`, `${end()}, ${end()}`]), K = () => r.of(['K', 'K', 'K', 'w.constructor', kind()]);
     const make = r.of([() => `w.slice(${ends()})`, () => `w.slice(${ends()})`, () => `w.subarray(${ends()})`, () => `new ${K()}(w)`, () => `${K()}.from(w)`, () => `new ${K()}(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`, () => `new DataView(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`,
-      () => `(u => (u.set(w${r.of(['', `, ${end()}`])}), u))(new ${K()}(n + 2))`, () => `w.toSorted()`, () => `${K()}.from([j, x, 3])`, () => `${K()}.of(j, 2)`, () => `w.map((v) => v)`, () => `w.slice(${ends()}).sort()`]);
+      () => `(u => (u.set(w${r.of(['', `, ${end()}`])}), u))(new ${K()}(n + 2))`, () => `w.toSorted()`, () => `${K()}.from([j, x, 3])`, () => `${K()}.of(j, 2)`, () => `w.map((v) => v)`, () => `w.slice(${ends()}).sort()`,
+      () => `w.subarray(${ends()}).${r.of(['subarray', 'slice'])}(${ends()})`, () => `w.subarray(${ends()}).fill(w[${r.of(['0', '1'])}])`, () => `(w.set(w.subarray(${ends()})${r.of(['', `, ${end()}`])}), w)`, () => `new ${K()}(w.subarray(${ends()}))`]);
     const odd = r.of(['', '', `if (j === ${r.of([20, 45])}) w = new ${kind()}(n);`, `if (j === 30) w = new (class Mine extends K {})(w);`, `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }));`, 'if (j === 33) w.buffer.transfer();', 'if (j === 33) w.constructor = { [Symbol.species]: K };', 'if (j === 33) w = Buffer.from(new ArrayBuffer(40), 8, 8).fill("abcdefgh");', 'if (j === 33) w.x = 1;', `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }), 8, 1); if (j === 40) w.buffer.resize(4);`]);
     return `${pad}if (views++ < 25) { const K = ${k}, n = ${n}; let w = new K(n), sum = 0; for (let i = 0; i < n; i++) w[i] = K.name[0] === "B" ? BigInt(i * 77 - 9) : i * 77 - 9.5; for (let j = 0; j < ${r.of([10, 60, 150])}; j++) { ${odd} let t = "", e = 0; try { const m = ${make()}; e = m.byteLength; t = m.constructor.name + m.length + "," + (m.buffer.byteLength > 60000 ? "pooled" : m.byteOffset) + "," + m.buffer.byteLength + (m.buffer === w.buffer); if (m.length > 0) { t += m[0] + "," + m[m.length - 1] + m.length; m[0] = m[m.length >> 1]; t += w[0]; } } catch (err) { t = err.message; } for (let i = 0; i < t.length; i++) sum = (Math.imul(sum, 31) + t.charCodeAt(i) + e) | 0; if (${r.of(['j < 3', 'j === 59', 'false'])}) log(t); } log(sum); c += sum & 1; }\n`;
   }
