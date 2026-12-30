@@ -309,7 +309,7 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         },
         9 | 10 => {
             let o = vm.to_object(this)?
-            if !vm.is_callable(a1) { fail vm.throw_type("accessor must be a function") }
+            if !vm.is_callable(a1) { fail vm.throw_type("Object.prototype.${if id - N_OBJECT == 9 { "__defineGetter__" } else { "__defineSetter__" }}: Expecting function") }
             let k = vm.to_property_key(a0)?
             let d = if id - N_OBJECT == 9 {
                 Desc { get: a1, has_get: true, enumerable: true, has_enumerable: true, configurable: true, has_configurable: true }
@@ -384,19 +384,19 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
         30 => { let o = vm.to_object(a0)?; vm.enumerable_own(o, 2)? },
         31 => {
             let .Obj(o) = a0 else { return a0 }
-            if !vm.set_integrity(o, true)? { fail vm.prevent_refused(o) }
+            if !vm.set_integrity(o, true)? { fail vm.prevent_refused(o, "freeze") }
             a0
         },
         32 => { let .Obj(o) = a0 else { return .Bool(true) }; .Bool(vm.test_integrity(o, true)?) },
         33 => {
             let .Obj(o) = a0 else { return a0 }
-            if !vm.set_integrity(o, false)? { fail vm.prevent_refused(o) }
+            if !vm.set_integrity(o, false)? { fail vm.prevent_refused(o, "seal") }
             a0
         },
         34 => { let .Obj(o) = a0 else { return .Bool(true) }; .Bool(vm.test_integrity(o, false)?) },
         35 => {
             let .Obj(o) = a0 else { return a0 }
-            if !vm.prevent_extensions(o)? { fail vm.prevent_refused(o) }
+            if !vm.prevent_extensions(o)? { fail vm.prevent_refused(o, "prevent extensions") }
             a0
         },
         36 => { let .Obj(o) = a0 else { return .Bool(false) }; .Bool(vm.is_extensible(o)?) },
@@ -442,7 +442,7 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
             .Obj(r)
         },
         40 => {
-            if a0.is_nullish() { fail vm.throw_type("${vm.describe(a0)} is not iterable") }
+            if a0.is_nullish() { fail vm.throw_type("undefined is not iterable") }
             let r = vm.new_object()
             vm.handles.push(.Obj(r))
             let (it, next) = vm.get_iterator(a0)?
@@ -450,11 +450,15 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
             loop {
                 let e = vm.iter_step(it, next)?
                 if e is .Empty { break }
-                let saved = vm.exc
+                // (the entry, and its key while the value is asked for)
+                let held = vm.handles.len()
+                vm.handles.push(e)
                 let res = try {
                     let .Obj(eo) = e else { fail vm.throw_type("Iterator value ${vm.describe(e)} is not an entry object") }
                     let kv = vm.get(eo, .Idx(0))?
+                    vm.handles.push(kv)
                     let vv = vm.get(eo, .Idx(1))?
+                    vm.handles.push(vv)
                     let k = vm.to_property_key(kv)?
                     let _ = vm.create_data_prop(r, k, vv)?
                 }
@@ -462,9 +466,9 @@ pub fn Vm.native_object(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, arg
                     let ex = vm.exc
                     let _ = try vm.iter_close(it)
                     vm.exc = ex
-                    let _ = saved
                     fail Throw {}
                 }
+                vm.handles.truncate(held)
             }
             .Obj(r)
         },
@@ -795,6 +799,7 @@ pub fn Vm.function_ctor(mut vm: Vm, kind: str, base: u64, argc: u64, nt: Value, 
     vm.check_codegen()?
     let bytes: Vec<u8> = Vec.with_capacity(params.len() + body.len() + 48)
     bytes.append_copy(std.bytes.of_str("($kind anonymous("))
+    let params_from = bytes.len().to_u32()
     bytes.append_copy(params)
     bytes.push(10)
     let params_end = bytes.len().to_u32()
@@ -804,14 +809,9 @@ pub fn Vm.function_ctor(mut vm: Vm, kind: str, base: u64, argc: u64, nt: Value, 
     let key = vm.script_key(bytes, ScriptKey { sum: 0, name: "anonymous", referrer: vm.referrer_here(), tail: params_end.to_u64(), origin_proto: vm.top_proto(), origin_pc: vm.top_pc() })
     let p = if key is .Some(k) { vm.find_code(k, bytes) } else { NONE }
     let found = p != NONE
-    if !found { p = vm.compile_function_text(move bytes, params_end)? }
-    let script = vm.protos[p.to_u64()].script
+    if !found { p = vm.compile_function_text(move bytes, Wrap { params_from, params_end })? }
     // The script is `(function ...)`: its completion value is the function.
     let f = vm.run_proto_value(p)?
-    let whole = if f is .Obj(fo) {
-        if vm.objs[fo.to_u64()].kind is .Closure { proto, .. } { vm.protos[proto.to_u64()].src_start == 1 && vm.protos[proto.to_u64()].src_end.to_u64() + 1 == vm.scripts[script.to_u64()].src.len() } else { false }
-    } else { false }
-    if !whole { fail vm.throw_syntax("Single function literal required") }
     if !found { if key is .Some(k) { vm.keep_code(k, p) } }
     if nt is .Obj(_) {
         if f is .Obj(fo) {
@@ -823,10 +823,10 @@ pub fn Vm.function_ctor(mut vm: Vm, kind: str, base: u64, argc: u64, nt: Value, 
     f
 }
 
-/// The code of a script that is one function in brackets, whose parameters end at `params_end`.
-priv fn Vm.compile_function_text(mut vm: Vm, move bytes: Vec<u8>, params_end: u32) -> u32 needs { Io } fails { Throw } {
+/// The code of a script that is one function in brackets.
+priv fn Vm.compile_function_text(mut vm: Vm, move bytes: Vec<u8>, wrap: Wrap) -> u32 needs { Io } fails { Throw } {
     let src_copy = bytes.clone()
-    let ast = try { parse_made_function(move bytes, params_end, vm.node.natives, vm.node.strict, vm.stack_floor)? } catch {
+    let ast = try { parse_dynamic(move bytes, vm.node.natives, vm.node.strict, wrap, vm.stack_floor)? } catch {
         SyntaxError { msg, pos, .. } => { fail vm.throw_syntax_in(src_copy.view_of(), pos, msg) },
     }
     let (map_at, url_at, tagged) = (ast.map_at, ast.url_at, ast.tagged)

@@ -22,7 +22,7 @@ Pre-alpha: do not run anything important on it.
 - **Runtime:** 5,830 of the 5,885 [Node tests](tests/node/summary.md) that apply pass. Tests of V8 or Node internals
   are not counted.
 - **Packages:** `tools/packagetest.mjs` runs programs that use some 100 packages from npm and compares them with Node:
-  Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb and swc.
+  Express, Fastify, NestJS, React, Vue, TypeScript, Babel, webpack, Vite, Next.js, ESLint, Jest, Vitest, npm and pnpm among them, and native addons such as sharp, lmdb, swc, onnxruntime and polars.
   `tools/suitetest.mjs` runs the test suites of some 180 packages themselves, of noble-curves only the quick part, as large BigInts are slower than in Node.
   They end as with Node, except that one test of parse5 is too slow for its limit; what differs for a reason is in `tests/suites/stays.txt`.
 - **There:** CommonJS and ES modules with loader hooks, type stripping, streams, fs, net, http, fetch, dgram, dns,
@@ -34,7 +34,7 @@ Pre-alpha: do not run anything important on it.
 - **Missing:** the rarer parts of V8's C++ API for addons.
 - **Different:** each worker thread has a thread pool of its own.
 - **Speed**, against Node on one x86-64 machine: bode starts in a third of the time (`-e 0`: 10 ms, Node 26). Large programs such as
-  TypeScript's checker, ESLint, webpack and Jest take 0.7 to 1.15 times Node's CPU time, but up to twice its elapsed time, as bode does on one
+  TypeScript's checker, ESLint, webpack and Jest take 0.6 to 1.1 times Node's CPU time, but up to twice its elapsed time, as bode does on one
   thread what Node spreads over several, and mostly more memory ([docs/LARGE.md](docs/LARGE.md)). Servers take 1.3 to 2.1 times Node's CPU
   time for a request ([docs/SERVERS.md](docs/SERVERS.md)). Of 69 small measurements (`tools/bench/run.mjs`) 18 are as fast as in Node or faster,
   and the median takes 1.8 times as long; furthest behind are `Buffer.alloc`, comparing strings, regular expressions and

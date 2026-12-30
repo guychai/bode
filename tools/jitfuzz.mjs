@@ -698,12 +698,15 @@ class Maker {
   /** What hash functions do: more numbers than there are registers, turned and mixed, and typed arrays at constant indexes. */
   /** Typed arrays and DataViews made of others and on buffers, by code that gets hot with one kind of them and may then meet another. */
   madeViews(d, pad) {
-    const r = this.r, kind = () => r.of(['Uint8Array', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+    const r = this.r, kind = () => r.of(['Uint8Array', 'Uint8Array', 'Int8Array', 'Uint8ClampedArray', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float16Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array']);
+    // (numbers for arrays of BigInts and the other way round, too)
+    const value = () => r.of(['w[0]', 'j', '128', '-3', '1.5', '70000', '5n', '-1n', 'NaN', '"7"', 'undefined']);
     const k = kind(), n = r.of([0, 1, 5, 16, 40, 200, 1100]), end = () => r.of(['0', '1', '-1', '3', '8', '-3', 'j', 'j & 7', '-j', 'undefined', '1.5', 'x', 'n', '"2"', '8 * (j & 1)', '40000']);
     const ends = () => r.of(['', end(), `${end()}, ${end()}`, `${end()}, ${end()}`]), K = () => r.of(['K', 'K', 'K', 'w.constructor', kind()]);
     const make = r.of([() => `w.slice(${ends()})`, () => `w.slice(${ends()})`, () => `w.subarray(${ends()})`, () => `new ${K()}(w)`, () => `${K()}.from(w)`, () => `new ${K()}(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`, () => `new DataView(w.buffer${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`,
       () => `(u => (u.set(w${r.of(['', `, ${end()}`])}), u))(new ${K()}(n + 2))`, () => `w.toSorted()`, () => `${K()}.from([j, x, 3])`, () => `${K()}.of(j, 2)`, () => `w.map((v) => v)`, () => `w.slice(${ends()}).sort()`,
-      () => `w.subarray(${ends()}).${r.of(['subarray', 'slice'])}(${ends()})`, () => `w.subarray(${ends()}).fill(w[${r.of(['0', '1'])}])`, () => `(w.set(w.subarray(${ends()})${r.of(['', `, ${end()}`])}), w)`, () => `new ${K()}(w.subarray(${ends()}))`]);
+      () => `w.subarray(${ends()}).${r.of(['subarray', 'slice'])}(${ends()})`, () => `w.subarray(${ends()}).fill(w[${r.of(['0', '1'])}])`, () => `w.${r.of(['subarray', 'slice'])}(${ends()}).fill(${value()}${r.of(['', `, ${end()}`, `, ${end()}, ${end()}`])})`, () => `FILLS[${r.int(5)}](w, ${value()})`, () => `FILLS[${r.int(5)}](w, ${r.of(['j', '128', '-3'])})`,
+      () => `(u => (u.set([${value()}, ${value()}]${r.of(['', `, ${end()}`])}), u))(new ${K()}(n + 2))`, () => `(w.set(w.subarray(${ends()})${r.of(['', `, ${end()}`])}), w)`, () => `new ${K()}(w.subarray(${ends()}))`]);
     const odd = r.of(['', '', `if (j === ${r.of([20, 45])}) w = new ${kind()}(n);`, `if (j === 30) w = new (class Mine extends K {})(w);`, `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }));`, 'if (j === 33) w.buffer.transfer();', 'if (j === 33) w.constructor = { [Symbol.species]: K };', 'if (j === 33) w = Buffer.from(new ArrayBuffer(40), 8, 8).fill("abcdefgh");', 'if (j === 33) w.x = 1;', `if (j === 30) w = new K(new ArrayBuffer(16, { maxByteLength: 64 }), 8, 1); if (j === 40) w.buffer.resize(4);`]);
     return `${pad}if (views++ < 25) { const K = ${k}, n = ${n}; let w = new K(n), sum = 0; for (let i = 0; i < n; i++) w[i] = K.name[0] === "B" ? BigInt(i * 77 - 9) : i * 77 - 9.5; for (let j = 0; j < ${r.of([10, 60, 150])}; j++) { ${odd} let t = "", e = 0; try { const m = ${make()}; e = m.byteLength; t = m.constructor.name + m.length + "," + (m.buffer.byteLength > 60000 ? "pooled" : m.byteOffset) + "," + m.buffer.byteLength + (m.buffer === w.buffer); if (m.length > 0) { t += m[0] + "," + m[m.length - 1] + m.length; m[0] = m[m.length >> 1]; t += w[0]; } } catch (err) { t = err.message; } for (let i = 0; i < t.length; i++) sum = (Math.imul(sum, 31) + t.charCodeAt(i) + e) | 0; if (${r.of(['j < 3', 'j === 59', 'false'])}) log(t); } log(sum); c += sum & 1; }\n`;
   }
@@ -1250,6 +1253,7 @@ const OWN = (0, eval)('(function (n) { const A = n, B = n > 2 ? "k" + n : n / 2,
   'count: (x) => (C.v += x & 3), make: (x) => P.make(x).twice, name: (x) => { const o = { [S]: x + A, [B]: 1 }; return o[S] + Object.keys(o)[0]; }, *ticks(x) { for (let i = 0; i < 3; i++) { yield x + A; yield fn(i); } }, tick: (x) => [...OWNS[n % 5].ticks(x)].join() }; })');
 const OWNS = [0, 1, 2, 3, 4].map(OWN);
 require('vm').runInThisContext('var adders = []; for (const y of [1, 2, 3]) { const z = y * 2; adders.push((x) => x + y + z); for (const w of [4, 5]) adders.push((x) => { let t = 0; for (let k = 0; k < 3; k++) { const v = k + x; t += v + w; } return t + z; }); }');
+const FILLS = [(a, v) => a.slice().fill(v, 1, 5), (a, v) => a.subarray(1).fill(v), (a, v) => new a.constructor(a.buffer).fill(v, 1), (a, v) => new a.constructor(6).fill(v), (a, v) => { const m = a.slice(0, 4); m.set([v, v]); return m; }];
 const VIEWS = [new Uint8Array(new ArrayBuffer(40), 8, 20), Buffer.from(new ArrayBuffer(16), 3, 10), new Float64Array(5), new Int16Array(new ArrayBuffer(32), 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 }), 2, 4), new Uint8Array(new ArrayBuffer(8, { maxByteLength: 64 })), new BigInt64Array(3),
   Object.defineProperty(new Uint8Array(6), 'byteLength', { value: 'own' }), new DataView(new ArrayBuffer(12), 4), [1, 2]];
 { const gone = new Uint32Array(8); structuredClone(gone.buffer, { transfer: [gone.buffer] }); VIEWS.push(gone); }
@@ -1335,9 +1339,21 @@ const ARGS = ['1, 2, 3', '1, 2, 3', '5, -3, 100', '0.5, 1, -0', '-1, 2147483647,
 /** So many functions has a program: six over numbers, lists and calls, two over the properties of objects, three that wait or yield, and one each over copies, over what grows by them, over older and looser code, and over calculations with many values. */
 const PLAIN = 8, COPIES = PLAIN + 3, GROWS = COPIES + 1, LOOSE = GROWS + 1, TIGHT = LOOSE + 1, FUNCTIONS = TIGHT + 1;
 
+/** Functions that work on typed arrays they just made, each hot with one kind of them and then with a second one: only that one gets code for which there is no sample of such an array. */
+function meetKinds(r) {
+  const hard = ['Float16', 'BigInt64', 'BigUint64'], all = [...hard, ...hard, 'Uint8', 'Uint8Clamped', 'Int16', 'Uint32', 'Float32', 'Float64'], many = (from, n) => Array.from({ length: n }, () => r.of(from));
+  const texts = ['a.slice().fill(v, 1, 5)', 'a.subarray(1).fill(v)', 'a.slice(1, 5).fill(v, 1)', 'a.slice(0, 3).fill(v)', 'a.subarray(2, 5).fill(v, 0, 2)', '(m => (m.set([v, v], 1), m))(a.slice())', 'a.slice().with(1, v)', 'a.subarray(1).slice(1, 3).fill(v)'];
+  return `for (const K of [${many(all, 2 + r.int(2)).map((x) => `${x}Array`).join()}]) for (const text of ${JSON.stringify(many(texts, 2 + r.int(3)))}) {
+  const way = new Function('a', 'v', 'return ' + text), a = new K(6);
+  for (const v of [${many(['128', '-3', '7', '70000', '5n', '0.5'], 3).join()}]) { const all = new Set(); for (let i = 0; i < ${r.of([1000, 2500, 4000])}; i++) { let t; try { t = way(a, v).join(); } catch (e) { t = e.message; } all.add(t); } print(K.name + ' ' + v + ' ' + text + ': ' + [...all].join(' or ')); }
+}
+`;
+}
+
 function program(seed, keepOnly) {
   const plain = [...Array(PLAIN).keys(), COPIES, GROWS, LOOSE, TIGHT], kept = (k) => !keepOnly || keepOnly.has(k);
   let text = PRELUDE.replace("'use sloppy';\n", '');
+  if (VIEWED && !KINDS) text += meetKinds(new Random(seed ^ 0xddddd));
   for (const k of plain) if (kept(k)) text += new (k < 6 ? Maker : k < PLAIN ? ObjectMaker : k === COPIES ? CopyMaker : k === GROWS ? GrowMaker : k === LOOSE ? LooseMaker : TightMaker)(seed, k).make();
   const r = new Random(seed ^ 0x55555), others = new Random(seed ^ 0x33333), grows = new Random(seed ^ 0x77777), looses = new Random(seed ^ 0x99999), tights = new Random(seed ^ 0xbbbbb);
   for (let round = 0; round < 4; round++) for (const k of plain) {

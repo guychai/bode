@@ -135,7 +135,10 @@ pub struct Token {
 
 @derive(Show)
 /// `end` is where the part to underline ends; 0 stands for the token at `pos`.
+/// `end` 0: the token at `pos` is what is wrong.
 pub struct SyntaxError { pos: u32, msg: str, end: u32 = 0 }
+/// As the end of an error: nothing is to be underlined.
+pub const NO_MARK: u32 = 0xFFFFFFFF
 
 /// Interned UTF-16 strings shared by the lexer, the parser and the AST.
 pub struct StrPool {
@@ -382,6 +385,8 @@ pub struct Lexer {
     pool: StrPool
     /// Module source: no HTML-like comments.
     is_module: bool
+    /// Where a text begins that others put into this one, as if a line did.
+    fresh_at: u64 = 0
     /// Positions of the last `//# sourceMappingURL=` and `//# sourceURL=` seen, or NONE.
     map_at: u32
     url_at: u32
@@ -418,6 +423,35 @@ priv fn Lexer.err(l: Lexer, msg: str) -> SyntaxError {
         return SyntaxError { pos: l.token_at.to_u32(), msg: msg.clone(), end: std.num.max(l.pos, l.token_at + 1).to_u32() }
     }
     SyntaxError { pos: l.pos.to_u32(), msg: msg.clone() }
+}
+
+priv fn error_at(from: u64, to: u64, msg: str) -> SyntaxError { SyntaxError { pos: from.to_u32(), end: to.to_u32(), msg: msg.clone() } }
+
+/// The first escape in the template piece `t` that has no value.
+pub fn Lexer.template_error(mut l: Lexer, t: Token) -> SyntaxError {
+    l.pos = t.start.to_u64() + 1
+    while l.pos + 1 < t.end.to_u64() {
+        if l.src[l.pos] != '\\' { l.pos += 1; continue }
+        let at = l.pos
+        let c = l.src[at + 1]
+        l.pos += 1
+        if c == 'x' && (hex_val(l.peek_at(1)) > 15 || hex_val(l.peek_at(2)) > 15) { return error_at(at, at + 4, "Invalid hexadecimal escape sequence") }
+        if c == 'u' { if (try l.read_unicode_escape()) is .Err(e) { return e }; continue }
+        if c == '8' || c == '9' { return error_at(at, at + 1, "\\8 and \\9 are not allowed in template strings.") }
+        if c >= '1' && c <= '7' || c == '0' && l.peek_at(1) >= '0' && l.peek_at(1) <= '9' {
+            return error_at(at + 1, l.octal_end(at + 1), "Octal escape sequences are not allowed in template strings.")
+        }
+        l.pos += 1
+    }
+    error_at(t.start.to_u64(), t.end.to_u64(), "Invalid or unexpected token")
+}
+
+/// Where V8 says that the octal escape whose first digit is at `at` ends: before its last digit.
+pub fn Lexer.octal_end(l: Lexer, at: u64) -> u64 {
+    let i = at + 1
+    let most = if l.src[at] <= '3' { at + 3 } else { at + 2 }
+    while i < most && i < l.src.len() && l.src[i] >= '0' && l.src[i] <= '7' { i += 1 }
+    if i == at + 1 { NO_MARK.to_u64() } else { i - 1 }
 }
 
 /// Decodes the UTF-8 code point at `pos`; returns (code point, byte length).
@@ -539,7 +573,8 @@ priv fn Lexer.skip_trivia(mut l: Lexer, line: bool, first: bool) -> bool fails {
                 l.pos += len
             }
             if !closed { l.unfinished = true; fail l.err("Invalid or unexpected token") }
-        } else if b == '<' && !l.is_module && l.peek_at(1) == '!' && l.peek_at(2) == '-' && l.peek_at(3) == '-' {
+        } else if b == '<' && l.peek_at(1) == '!' && l.peek_at(2) == '-' && l.peek_at(3) == '-' {
+            if l.is_module { fail error_at(l.pos, l.pos + 4, "HTML comments are not allowed in modules") }
             // HTML-like comment (Annex B, scripts only)
             l.pos += 4
             while l.pos < n {
@@ -547,7 +582,8 @@ priv fn Lexer.skip_trivia(mut l: Lexer, line: bool, first: bool) -> bool fails {
                 if is_line_terminator(c) { break }
                 l.pos += len
             }
-        } else if b == '-' && !l.is_module && l.peek_at(1) == '-' && l.peek_at(2) == '>' && (nl || first) {
+        } else if b == '-' && l.peek_at(1) == '-' && l.peek_at(2) == '>' && (nl || first) {
+            if l.is_module { fail error_at(l.pos, l.pos + 3, "HTML comments are not allowed in modules") }
             l.pos += 3
             while l.pos < n {
                 let (c, len) = l.cp_at(l.pos)
@@ -622,7 +658,7 @@ pub fn Lexer.scan(mut l: Lexer, mut t: Token) fails { SyntaxError } {
     }
     l.pos = at
     if at < n && (class == LX_WIDE || class == LX_PUNCT && (b == '/' || b == '<' || b == '-')) && l.may_be_trivia(b) {
-        nl = l.skip_trivia(nl, first)?
+        nl = l.skip_trivia(nl, first || l.token_at == l.fresh_at)?
         at = l.pos
         if at < n { b = l.src[at]; class = LEX[b.to_u64()] }
     }
@@ -727,6 +763,7 @@ priv fn long(op: u8, len: u32) -> u32 { op.to_u32() | (len << 8) }
 
 /// Reads `\uXXXX` or `\u{X...}` at l.pos (pointing at the `u`). Returns the code point.
 priv fn Lexer.read_unicode_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
+    let from = l.pos - 1
     l.pos += 1
     if l.peek_at(0) == '{' {
         l.pos += 1
@@ -734,20 +771,20 @@ priv fn Lexer.read_unicode_escape(mut l: Lexer) -> u32 fails { SyntaxError } {
         let digits: u64 = 0
         while l.pos < l.src.len() && l.src[l.pos] != '}' {
             let h = hex_val(l.src[l.pos])
-            if h > 15 { fail l.err("Invalid Unicode escape sequence") }
+            if h > 15 { fail error_at(l.pos, l.pos + 1, "Invalid Unicode escape sequence") }
             v = v * 16 + h
-            if v > 0x10FFFF { fail l.err("Undefined Unicode code-point") }
+            if v > 0x10FFFF { fail error_at(from, l.pos + 1, "Undefined Unicode code-point") }
             digits += 1
             l.pos += 1
         }
-        if digits == 0 || l.pos >= l.src.len() { fail l.err("Invalid Unicode escape sequence") }
+        if digits == 0 || l.pos >= l.src.len() { fail error_at(l.pos, l.pos + 1, "Invalid Unicode escape sequence") }
         l.pos += 1
         return v
     }
     let v: u32 = 0
     for _ in 0..4u64 {
         let h = hex_val(l.peek_at(0))
-        if h > 15 { fail l.err("Invalid Unicode escape sequence") }
+        if h > 15 { fail error_at(from, from + 6, "Invalid Unicode escape sequence") }
         v = v * 16 + h
         l.pos += 1
     }
@@ -762,7 +799,7 @@ priv fn Lexer.scan_ident(mut l: Lexer, mut t: Token, start: u32, nl: bool) fails
     while l.pos < l.src.len() {
         let b = l.src[l.pos]
         if b == '\\' {
-            if l.peek_at(1) != 'u' { fail l.err("Invalid or unexpected token") }
+            if l.peek_at(1) != 'u' { l.pos += 1; fail l.err("Invalid or unexpected token") }
             l.pos += 1
             let cp = l.read_unicode_escape()?
             if first { if !is_id_start(cp) { fail l.err("Invalid or unexpected token") } }
@@ -787,7 +824,8 @@ priv fn Lexer.scan_digits(mut l: Lexer, radix: u32, mut out: std.bytes.Bytes) ->
     while l.pos < l.src.len() {
         let b = l.src[l.pos]
         if b == '_' {
-            if count == 0 || last_sep { fail l.err("Only one underscore is allowed as numeric separator") }
+            if count == 0 { fail l.err("Invalid or unexpected token") }
+            if last_sep { fail error_at(l.pos, l.pos + 1, "Only one underscore is allowed as numeric separator") }
             last_sep = true
             l.pos += 1
             continue
@@ -799,7 +837,7 @@ priv fn Lexer.scan_digits(mut l: Lexer, radix: u32, mut out: std.bytes.Bytes) ->
         last_sep = false
         l.pos += 1
     }
-    if last_sep { fail l.err("Numeric separators are not allowed at the end of numeric literals") }
+    if last_sep { fail error_at(l.pos, l.pos + 1, "Numeric separators are not allowed at the end of numeric literals") }
     count
 }
 
@@ -856,6 +894,7 @@ priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
             return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v, legacy_octal: true, ..t }
         }
         // decimal with leading zero: may continue with fraction/exponent
+        if l.peek_at(0) == '_' { fail error_at(l.pos, l.pos + 1, "Invalid or unexpected token") }
         if l.peek_at(0) == '.' {
             digits.push_byte('.')
             l.pos += 1
@@ -867,7 +906,7 @@ priv fn Lexer.scan_number(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
         let v2 = std.num.parse_f64(s) ?? 0.0
         return Token { kind: TK_NUM, end: l.pos.to_u32(), num: v2, legacy_octal: true, ..t }
     }
-    if b == '0' && b1 == '_' { fail l.err("Numeric separator can not be used after leading 0.") }
+    if b == '0' && b1 == '_' { fail error_at(l.pos + 1, l.pos + 2, "Numeric separator can not be used after leading 0.") }
     let int_digits = l.scan_digits(10, mut digits)?
     let is_big = false
     if l.peek_at(0) == 'n' && int_digits > 0 {
@@ -930,7 +969,7 @@ priv fn Lexer.read_escape(mut l: Lexer, mut out: Vec<u16>, in_template: bool) ->
             let h2 = hex_val(l.peek_at(2))
             if h1 > 15 || h2 > 15 {
                 if in_template { l.pos += 1; return 2 }
-                fail l.err("Invalid hexadecimal escape sequence")
+                fail error_at(l.pos - 1, l.pos + 3, "Invalid hexadecimal escape sequence")
             }
             out.push((h1 * 16 + h2).to_u16())
             l.pos += 3
@@ -1121,7 +1160,7 @@ pub fn Lexer.rescan_regex(mut l: Lexer, t: Token) -> Token fails { SyntaxError }
     let flags: Vec<u16> = []
     while l.pos < l.src.len() {
         let (c, len) = l.cp_at(l.pos)
-        if c == '\\' { fail l.err("Invalid regular expression flags") }
+        if c == '\\' { fail error_at(t.start.to_u64(), t.start.to_u64() + 1, "Invalid regular expression flags") }
         if !is_id_part(c) { break }
         push_code_point(mut flags, c)
         l.pos += len

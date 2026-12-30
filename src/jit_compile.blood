@@ -142,12 +142,14 @@ pub fn Vm.jit_part_at(vm: Vm, at: u64) -> u8 { if vm.code[at] is .AddPart(p) { p
 // ---------------------------------------------------------------- looking a function over
 
 /// The instruction at `at` in `vm.code` as the compiler made it.
-pub fn Vm.jit_op_at(vm: Vm, at: u64) -> Op {
+pub fn Vm.jit_op_at(vm: Vm, at: u64) -> Op { let near = vm.jit.fused_near; vm.jit_op_by(at, mut near) }
+/// `near`: see `fused_near`.
+priv fn Vm.jit_op_by(vm: Vm, at: u64, mut near: u64) -> Op {
     let op = vm.code[at]
     match op {
         .ArgToLocal { .. } | .EmptyLocal(_) | .ReturnUndef | .IncLocal { .. } | .GetLocals { .. } | .StoreLocal(_) | .LocalsCmpJump { .. } | .LocalNumCmpJump { .. } | .CmpJump { .. }
         | .NullishJump { .. } | .NotJump(_) | .AddNum(_) => {
-            vm.fused_original(at.to_u32())
+            vm.fused_near(at.to_u32(), mut near)
         },
         .AddPart(_) => .Add,
         .LocalPropIc { .. } | .ThisPropIc(_) => {
@@ -235,17 +237,26 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
         }
         loops[k].sets = sets
         // (once more for each copy of a copy)
-        let wide: u64 = 0
+        let (wide, read) = (0u64, 0u64)
         loop {
-            let had = wide
+            let had = (wide, read)
             for i in loops[k].head.to_u64() + 1..loops[k].end.to_u64() + 1 {
                 let (.SetLocal(s) | .PutLocal(s) | .SetLocalChecked { slot: s, .. }) = ops[i] else { continue }
                 if s >= 63 || ways[i] > 1 { continue }
-                match ops[i - 1] { .Shr => wide = wide | local_bit(s), .GetLocal(t) | .GetLocalChecked { slot: t, .. } => { if t < 63 && wide & local_bit(t) != 0 { wide = wide | local_bit(s) } }, _ => {} }
+                match ops[i - 1] {
+                    .Shr => wide = wide | local_bit(s),
+                    .GetElem => read = read | local_bit(s),
+                    .GetLocal(t) | .GetLocalChecked { slot: t, .. } => {
+                        if t < 63 && wide & local_bit(t) != 0 { wide = wide | local_bit(s) }
+                        if t < 63 && read & local_bit(t) != 0 { read = read | local_bit(s) }
+                    },
+                    _ => {},
+                }
             }
-            if wide == had { break }
+            if wide == had.0 && read == had.1 { break }
         }
         loops[k].wide = wide
+        loops[k].read = read
         ways[loops[k].head.to_u64()] = WAYS_LOOP
         partly = true
     }
@@ -296,12 +307,12 @@ pub fn Vm.jit_scan(vm: Vm, proto: u32) -> Option<JitFun> {
     .Some(JitFun {
         proto, realm: vm.realm, placed: p, fixed: vm.protos[pi].nlocals.to_u64() + 1, strict: vm.protos[pi].strict, catches, derived: vm.protos[pi].derived, is_generator: vm.protos[pi].is_generator,
         returns, consts: consts && !vm.jit.roams.contains(proto), fits: if !whole { 1 } else if partly { 3 } else { 0 },
-        ways, seams: Vec.filled(n + 1, false), loops, live, reads, heads: Vec.filled(n, NONE), versions: [], entries: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
+        ways, seams: Vec.filled(n + 1, false), loops, live, reads, heads: Vec.filled(n, NONE), versions: [], entries: [], onward: [], notes: Vec.filled(n, 0u16), sides: 0, epoch: vm.epoch,
     })
 }
 
 pub fn empty_fun() -> JitFun {
-    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, is_generator: false, ways: [], seams: [], loops: [], live: [], heads: [], versions: [], entries: [], notes: [], sides: 0, epoch: 0 }
+    JitFun { proto: 0, realm: 0, placed: 0, fixed: 0, strict: false, catches: false, derived: false, is_generator: false, ways: [], seams: [], loops: [], live: [], heads: [], versions: [], entries: [], onward: [], notes: [], sides: 0, epoch: 0 }
 }
 
 // ---------------------------------------------------------------- one piece of code
@@ -369,7 +380,7 @@ priv fn Vm.jit_end(mut vm: Vm, move c: Jc, begin: u32, most: bool) -> u64 needs 
         // all of it is used anew at the next call (`jit_warm`)
         vm.jit.full = true
     }
-    if !good && vm.jit.log && c.solid == NONE { vm.write_err("jit: could not, ${c.fault} at ${c.pc}\n") }
+    if !good && vm.jit.log && c.solid == NONE { vm.write_err("jit: could not, ${c.fault} at ${c.fault_pc} of #${c.fault_in}, ${op_name(c.op)}, registers ${c.fault_pins}\n") }
     let at = if good { c.a.address_of(begin) } else { 0 }
     if c.relies && !c.f.relies { c.f.relies = true; c.f.epoch = c.epoch }
     if good {
@@ -653,7 +664,15 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
         if e.owner != e.fun { vm.jit_forget(e.owner) }
         return 0
     }
-    if vm.jit.funs[fun].sides >= SIDE_LIMIT + (vm.jit.funs[fun].heads.len() / 16).to_u32() || vm.jit.pieces == 0 { return 0 }
+    let depth = (vm.stack.len() - vm.frames[fi].locals.to_u64()).to_u32()
+    let much = vm.jit.funs[fun].sides >= SIDE_LIMIT + (vm.jit.funs[fun].heads.len() / 16).to_u32()
+    // whether the piece counts for the function that the frame was a part of: that serves no other
+    let counts = !much && (e.grows || vm.jit_may_mend(e))
+    let onward: u64 = 0
+    if e.deep > 0 && !counts { for o in vm.jit.funs[fun].onward { if o.0 == e.pc && o.1 == depth { onward = o.2 } } }
+    // (what leaves for its type or shape gets a piece of its own as long as there may be more)
+    if onward != 0 && (much || e.why == JR_SLOW) { return onward }
+    if (much && e.deep == 0) || vm.jit.pieces == 0 { return 0 }
     vm.jit.pieces -= 1
     if vm.jit.log && vm.jit.pieces == 0 { vm.jit_describe(e) }
     vm.jit.funs[fun].sides += 1
@@ -664,15 +683,18 @@ pub fn Vm.jit_side(mut vm: Vm, id: u64, fi: u64) -> u64 needs { Io } {
         c.a.bind(begin)
         // not by way of a version for this place: that may be the one that was just left, for ever
         c.fresh = true
-        if e.grows { c.grows = e.owner }
-        vm.jit_count_mend(mut c, e)
+        if e.grows && counts { c.grows = e.owner }
+        if counts { vm.jit_count_mend(mut c, e) }
         vm.jit_find_root(mut c, e.pc)
         vm.jit_translate(mut c, e.pc)
         let solid = c.solid
         let fits = vm.jit_fits_where(c)
         if solid != NONE { vm.jit_say_solid(c) }
         let at = vm.jit_end(move c, begin, true)
-        if solid == NONE { return at }
+        if solid == NONE {
+            if at != 0 && e.deep > 0 && !counts && onward == 0 { vm.jit.funs[fun].onward.push((e.pc, depth, at)) }
+            return at
+        }
         vm.jit_found_unfit(solid.to_u64(), fits)
     }
     0
@@ -759,7 +781,7 @@ pub fn Vm.jit_go_way(mut vm: Vm, id: u64) -> u64 needs { Io } {
     let once = vm.jit_space() < 0x80000
     let at: u64 = 0
     if vm.jit.log { let x = vm.jit_exit(id); vm.jit_describe(vm.jit.exits.ready[x]) }
-    let l = vm.jit.ways.read(k).way
+    let l = vm.jit.ways.head(k)
     if l.how == WAY_LOOK { vm.jit_loops_partial(l) }
     if !l.step && l.how != WAY_LOOK && l.to != l.pc + 1 { let _ = vm.jit.went.insert(went_key(l.proto, l.pc)) }
     if !vm.heap_full && vm.jit.pieces > 0 && vm.jit_space() >= 0x100000 {
@@ -979,7 +1001,9 @@ priv fn Vm.jit_path(mut vm: Vm, mut c: Jc, from: u32) needs { Units } {
         c.pins = 0
         let back = c.pc >= pc
         c.pc = pc
-        c.op = vm.jit_op_at(c.at.start + pc.to_u64())
+        let near = vm.jit.fused_near
+        c.op = vm.jit_op_by(c.at.start + pc.to_u64(), mut near)
+        vm.jit.fused_near = near
         c.part = vm.jit_part_at(c.at.start + pc.to_u64())
         if c.big && c.at.base != 0 { c.taken += 1 }
         c.hands = 0
@@ -1189,17 +1213,23 @@ priv fn Vm.jit_loops_partial(mut vm: Vm, l: Later) {
     }
 }
 
+/// Where slot `i` is in the frame of its function, whether that has one or is a part of another function: 0 for `this`, and then the locals and temporaries. NONE for
+/// arguments that are no locals.
+priv fn Jc.place_in_frame(c: Jc, i: u64) -> u32 { if i == c.at.this_at { 0 } else if i > c.at.low { (i - c.at.low).to_u32() } else { NONE } }
+
 /// Keeps what the values are at the instruction that `c` begins with, for those who compile it later.
 priv fn Vm.jit_note_look(mut vm: Vm, mut c: Jc) {
     let sums = vm.jit_op_at(c.at.start + c.pc.to_u64()) is .Add | .Sub | .Mul | .Div
     let key = went_key(c.f.proto, c.pc)
     let slots: Vec<(u32, Value)> = []
     for i in c.at.base..c.slots.len() {
+        let place = c.place_in_frame(i)
+        if place == NONE { continue }
         let s = c.slots[i]
         if s.at == AT_CONST || (s.ty > TY_SOME && s.ty != TY_OBJ) { continue }
         // (a number that a call gives is cheaper as a double, if it is only to be calculated with)
         if sums && i >= c.fixed() && s.from == NONE && s.hint is .Num(_) { c.slots[i].hint = .Num(0.5); s.hint = .Num(0.5) }
-        match s.hint { .Obj(_) | .Num(_) | .Str(_) | .Bool(_) | .BigInt(_) | .Undef | .Null => slots.push(((i - c.at.base).to_u32(), s.hint)), _ => {} }
+        match s.hint { .Obj(_) | .Num(_) | .Str(_) | .Bool(_) | .BigInt(_) | .Undef | .Null => slots.push((place, s.hint)), _ => {} }
     }
     let times: u32 = 0
     let had = try vm.jit.looks.get(key)
@@ -1212,7 +1242,7 @@ priv fn Vm.jit_recall(vm: Vm, mut c: Jc) {
     let .Ok(l) = try vm.jit.looks.get(went_key(c.f.proto, c.pc)) else { return }
     let all = true
     for (at, v) in l.slots {
-        let i = c.at.base + at.to_u64()
+        let i = if at == 0 { c.at.this_at } else { c.at.low + at.to_u64() }
         if v is .Empty { all = false; continue }
         if i < c.slots.len() && c.slots[i].at != AT_CONST && c.slots[i].hint is .Empty { c.slots[i].hint = v }
     }
@@ -1304,6 +1334,8 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
                 // (`conform` can make sure of 32 bits, not of fewer: what is calculated from it there may do without a look at the range)
                 if t.bits < 31 && (s.ty != TY_INT || s.bits > t.bits) { return UNFIT }
                 if s.ty != TY_INT { k += 1 }
+                // (it would not fit half of the time)
+                if t.bits == 31 && c.is_read_wide(i, is_loop) { k += if is_loop { 2 } else { 4 } }
             },
             _ => { if guess != t.ty { return UNFIT }; if s.ty <= TY_SOME { k += 1 } },
         }
@@ -1326,6 +1358,14 @@ priv fn Jc.fit(c: Jc, v: u64, is_loop: bool) -> u32 {
         for f in c.facts { if f.is_place() && !c.knows_place(c.f.states[v].facts, f) { k += 4 } }
     }
     k
+}
+
+/// Whether slot `i` has an element of a Uint32Array, and gets others in the loop that begins here.
+priv fn Jc.is_read_wide(c: Jc, i: u64, is_loop: bool) -> bool {
+    if c.slots[i].ty != TY_INT || c.slots[i].under != WIDE_BITS || i <= c.at.low || i - c.at.low > 63 || i >= c.fixed() { return false }
+    if !is_loop { return true }
+    for l in c.f.loops { if l.head == c.pc { return l.read & local_bit((i - c.at.low - 1).to_u32()) != 0 } }
+    false
 }
 
 /// Whether `facts` say where the elements of the typed array of `f` are.
@@ -1362,7 +1402,7 @@ priv fn Jc.rests(c: Jc, v: u64, i: u64) -> bool {
 
 /// The local whose value slot `i`, another one, is known to have, or NONE.
 @inline
-priv fn Jc.copy_of(c: Jc, i: u64) -> u32 { let id = c.slots[i].from; if id.to_u64() < i { id } else { NONE } }
+pub fn Jc.copy_of(c: Jc, i: u64) -> u32 { let id = c.slots[i].from; if id.to_u64() < i { id } else { NONE } }
 
 /// Index of the fact that says the same or more, whatever the registers, or NONE. For CA_BYTES that can be CA_BESIDE.
 priv fn Jc.fact_like(c: Jc, f: Fact) -> u64 {
@@ -1462,6 +1502,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
     let linked = !is_loop && !generic && n == 0
     for i in 0..c.slots.len() {
         c.pins = 0
+        let is_read = c.is_read_wide(i, is_loop)
         c.slots[i].under = 0
         let is_temp = i >= c.fixed()
         // `x >>> 0` is above the integers of 31 bits half of the time: a loop would be left each time
@@ -1483,7 +1524,7 @@ priv fn Jc.normalise(mut c: Jc, pc: u32, is_loop: bool, n: u32, generic: bool) {
             if c.has_register(i) { c.load(i) } else { c.send_home(i) }
         }
         if c.slots[i].ty == TY_INT && c.slots[i].at != AT_CONST && (assigned || is_temp || !is_loop) {
-            let bits = if is_wide { WIDE_BITS } else { 31 }
+            let bits = if is_wide || is_read { WIDE_BITS } else { 31 }
             if c.slots[i].bits > bits && is_loop {
                 let r = c.reg(i)
                 c.within(r, bits)

@@ -392,6 +392,11 @@ priv fn Ast.read_callee(a: Ast, at: u32, mut site: SiteText) {
             let e = match a.nodes[j].n {
                 .ForOf { right, .. } => right,
                 .ForAwait { right, .. } => { if right == i.to_u32() { site.form = 3 }; right },
+                .Yield { arg, delegate: true } => {
+                    let own = a.bare(arg)
+                    if own == i.to_u32() { site.text = "yield* $PART"; site.form = if site.what == SITE_NEW { 1 } else { 5 } }
+                    own
+                },
                 .Array(l) => a.spread_item(l, i.to_u32()),
                 .Assign { target, value, .. } => if a.node(target) is .Array(_) { value } else { NONE },
                 .Declarator { target, init } => if a.node(target) is .Array(_) { init } else { NONE },
@@ -449,7 +454,8 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
             .Yield { arg, delegate: true } => {
                 if a.pos(a.place_of(arg)) != at && a.nodes[i].pos != at { continue }
                 site.text = "yield* $PART"
-                site.form = if site.what == SITE_ITERATED && !a.has_place(arg) { 0 } else { 1 }
+                // (without a place V8 has no text)
+                site.form = if a.has_place(arg) || a.node(a.bare(arg)) is .Await(_) { 1 } else if site.what == SITE_ASYNC_ITERATED { 6 } else { 0 }
                 return
             },
             .Call { .. } | .New { .. } => {
@@ -460,20 +466,32 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
                 let spreads: u32 = 0
                 for k in 0..args.len { last = NONE; if a.node(a.item(args, k)) is .Spread(y) { last = y; spreads += 1 } }
                 if spreads == 0 { continue }
-                // (of `eval(...x)` it does so always)
+                // (of `eval(...x)` it does so never)
                 let callee = match a.nodes[i].n { .Call { callee: e, .. } | .New { callee: e, .. } => e, _ => NONE }
-                if a.node(callee) is .Ident(id) && pool_text(a, id) == "eval" && a.nodes[i].n is .Call { .. } { return }
-                if spreads == 1 && last != NONE { site.text = expr_text(a, last); site.from = if a.node(callee) is .Super { "super" } else { expr_text(a, callee) }; site.form = 4 }
+                let evals = a.nodes[i].n is .Call { .. } && a.node(callee) is .Ident(id) && pool_text(a, id) == "eval"
+                if spreads == 1 && last != NONE && !evals { site.text = expr_text(a, last); site.from = if a.node(callee) is .Super { "super" } else { expr_text(a, callee) }; site.form = 4 }
+                else {
+                    // the first of them that is no array literal has a text if it is a call: that of what was called
+                    for k in 0..args.len {
+                        let .Spread(y) = a.node(a.item(args, k)) else { continue }
+                        if a.pos(a.bare(y)) != at && a.nodes[i].pos != at { continue }
+                        let called = match a.node(a.bare(y)) { .Call { callee, .. } | .New { callee, .. } => callee, .TaggedTemplate { tag, .. } => tag, _ => NONE }
+                        if called != NONE { site.text = expr_text(a, called); site.form = 7; break }
+                        if !(a.node(a.bare(y)) is .Array(_)) { break }
+                    }
+                }
                 return
             },
             _ => NONE,
         }
         if e == NONE || a.pos(e) != at { continue }
+        // (behind the `=` of a pattern V8 finds only what begins at its own place)
+        if a.nodes[i].n is .Declarator { .. } && a.node(e) is .Paren(_) | .Member { .. } | .Index { .. } | .PrivateMember { .. } | .Seq(_) | .Assign { .. } | .Binary { .. } | .Logical { .. } | .TaggedTemplate { .. } { return }
         // of `a?.b` V8 finds no text, and then none for the loop or the pattern either
         if a.node(e) is .OptChain(_) && a.nodes[i].n is .ForOf { .. } | .Declarator { .. } { return }
         if a.node(e) is .Call { callee, .. } | .New { callee, .. } | .TaggedTemplate { tag: callee, .. } {
-            // (of a pattern V8 names what is behind `new`, but not what is called)
-            if !result && !(a.node(e) is .New { .. }) { return }
+            // (of a pattern V8 names what is behind `new`, and of calls only a plain name)
+            if !result && !(a.node(e) is .New { .. }) && !(a.node(e) is .Call { .. } && a.node(callee) is .Ident(_)) { return }
             site.form = 2
             site.text = expr_text(a, if site.what == SITE_ASYNC_ITERATED { e } else { callee })
             return
@@ -484,11 +502,25 @@ priv fn Ast.read_iterated(a: Ast, at: u32, mut site: SiteText) {
     }
 }
 
-/// The object pattern whose first property is at `at`: its name, and the expression that is taken apart.
+/// An expression without the parentheses around it.
+priv fn Ast.bare(a: Ast, e: u32) -> u32 {
+    let x = e
+    while x != NONE { if a.node(x) is .Paren(y) { x = y } else { break } }
+    x
+}
+
+/// Whether node `e` is a parameter with its default.
+priv fn Ast.is_parameter(a: Ast, e: u32) -> bool {
+    for f in a.funcs { for k in 0..f.params.len { if a.item(f.params, k) == e { return true } } }
+    false
+}
+
+/// The object pattern at `at`, or whose first property is there: the name of that, and the expression that is taken apart.
 priv fn Ast.read_pattern(a: Ast, at: u32, mut site: SiteText) {
     let pat: u32 = NONE
     for i in 0..a.nodes.len() {
         if a.nodes[i].n is .Object(l) {
+            if l.len == 0 && a.nodes[i].pos == at { pat = i.to_u32(); break }
             if l.len > 0 && a.pos(a.item(l, 0)) == at {
                 pat = i.to_u32()
                 if a.node(a.item(l, 0)) is .Prop { key, computed: false, kind, value, .. } {
@@ -502,17 +534,18 @@ priv fn Ast.read_pattern(a: Ast, at: u32, mut site: SiteText) {
             }
         }
     }
-    if site.text == "" { return }
-    if site.form == 2 { return }
-    site.form = 1
+    if pat == NONE || site.form == 2 { return }
+    // V8 has no name for the first property if there is none, or a computed one: forms 3 to 5 are like 1, 2 and 0 for that
+    let named = site.text != ""
+    site.form = if named { 1 } else { 3 }
     for i in 0..a.nodes.len() {
         match a.nodes[i].n {
             .Declarator { target, init } => if target == pat && init != NONE { site.from = expr_text(a, init) },
-            .Assign { target, value, .. } => if target == pat { site.from = expr_text(a, value) },
+            .Assign { target, value, .. } => if target == pat { site.from = if a.is_parameter(i.to_u32()) { "$PART$PART$PART" } else { expr_text(a, value) } },
             // of something inside another pattern
-            .Prop { value, .. } => if value == pat { site.form = 2 },
-            .Array(l) => for k in 0..l.len { if a.item(l, k) == pat { site.form = 2 } },
-            .ForOf { left, .. } | .ForAwait { left, .. } => if left == pat { site.form = 2 } else if left != NONE {
+            .Prop { value, .. } => if value == pat { site.form = if named { 2 } else { 5 } },
+            .Array(l) => for k in 0..l.len { if a.item(l, k) == pat { site.form = if named { 2 } else { 4 } } },
+            .ForOf { left, .. } | .ForAwait { left, .. } => if left == pat { site.form = if named { 2 } else { 4 } } else if left != NONE {
                 if a.node(left) is .VarDecl { decls, .. } { if decls.len > 0 { if a.node(a.item(decls, 0)) is .Declarator { target, .. } { if target == pat { site.from = ".for" } } } }
             },
             .Try { ends, .. } => if a.two(ends).0 == pat { site.from = ".catch" },
@@ -530,6 +563,7 @@ pub fn Vm.throw_callee(mut vm: Vm, f: Value, construct: bool) -> Throw needs { S
         0 => { let d = vm.describe_typed(f); vm.throw_type("$d $what") },
         1 => vm.throw_type("$text $what"),
         2 => vm.throw_type("$text is not a function or its return value is not iterable"),
+        5 => vm.throw_type("$text is not ${if vm.protos[vm.frames[vm.frames.len() - 1].proto.to_u64()].is_async { "async iterable" } else { "iterable" }}"),
         _ => vm.throw_type("$text(...) is not a function or its return value is not async iterable"),
     }
 }
@@ -562,6 +596,7 @@ pub fn Vm.throw_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, s
         0 => vm.throw_not_iterable(v),
         1 => vm.throw_type("$text is not iterable"),
         2 => vm.throw_type("$text is not a function or its return value is not iterable"),
+        7 => vm.throw_type("$text is not iterable (cannot read property Symbol(Symbol.iterator))"),
         _ => if v.is_nullish() {
             vm.throw_type("$text is not iterable (cannot read property ${if v is .Null { "null" } else { "undefined" }})")
         } else { vm.throw_type("Spread syntax requires ...iterable[Symbol.iterator] to be a function") },
@@ -588,13 +623,14 @@ pub fn Vm.is_spread_step(vm: Vm, fi: u64) -> bool {
     }
 }
 
-/// The same for `for await`.
-pub fn Vm.throw_async_iterated(mut vm: Vm, v: Value) -> Throw needs { Stack, Native, std.Unsafe } {
+/// The same for `for await`; `m` is the method that was found.
+pub fn Vm.throw_async_iterated(mut vm: Vm, v: Value, m: Value) -> Throw needs { Stack, Native, std.Unsafe } {
     let at = vm.source_site(SITE_ASYNC_ITERATED)
     let text = vm.sites[at].text
     match vm.sites[at].form {
         0 => { let d = vm.describe(v); vm.throw_type("$d is not async iterable") },
         1 => vm.throw_type("$text is not async iterable"),
+        6 => { let d = vm.describe_typed(m); vm.throw_type("$d is not a function") },
         _ => vm.throw_type("$text is not a function or its return value is not async iterable"),
     }
 }
@@ -604,10 +640,12 @@ pub fn Vm.throw_destructure(mut vm: Vm, v: Value) -> Throw needs { Stack, Native
     let d = vm.describe(v)
     let at = vm.source_site(SITE_PATTERN)
     let prop = vm.sites[at].text
+    let from = if vm.sites[at].from != "" { vm.sites[at].from } else if v is .Null { "object null" } else { "undefined" }
     match vm.sites[at].form {
-        0 => vm.throw_type("Cannot destructure '$d' as it is $d."),
+        0 | 5 => vm.throw_type("Cannot destructure '$d' as it is $d."),
+        3 => vm.throw_type("Cannot destructure '$from' as it is $d."),
+        4 => vm.throw_type("Cannot read properties of $d"),
         1 => {
-            let from = if vm.sites[at].from != "" { vm.sites[at].from } else if v is .Null { "object null" } else { "undefined" }
             vm.throw_type("Cannot destructure property '$prop' of '$from' as it is $d.")
         },
         _ => vm.throw_type("Cannot read properties of $d (reading '$prop')"),
@@ -629,24 +667,26 @@ pub fn error_width(src: [u8], pos: u64, regexp: bool) -> u64 {
     match r { .Ok(t) => std.num.max(t.end.to_u64(), 1), .Err(_) => 1 }
 }
 
-/// The message for a token the grammar does not allow here.
-pub fn Parser.unexpected(p: Parser) -> str {
-    let text = std.text.from_utf8_slice(p.l.src[p.tok.start.to_u64()..p.tok.end.to_u64()]) ?? ""
-    match p.tok.kind {
+/// The message for the token `t`, which the grammar does not allow where it is.
+pub fn Parser.unexpected(p: Parser, t: Token) -> str {
+    let text = std.text.from_utf8_slice(p.l.src[t.start.to_u64()..t.end.to_u64()]) ?? ""
+    match t.kind {
         TK_PRIVATE => "Unexpected identifier '$text'",
         TK_EOF => "Unexpected end of input",
         TK_NUM | TK_BIGINT => "Unexpected number",
         TK_STR => "Unexpected string",
         TK_TEMPLATE => "Unexpected template string",
         TK_NAME => {
-            let id = p.tok.sval
-            if id == KW_IMPORT && !p.is_module { "Cannot use import statement outside a module" }
-            else if id == KW_ENUM { "Unexpected reserved word" }
-            else if is_reserved_word(id, false) { "Unexpected token '$text'" }
+            let id = t.sval
+            let name = p.name_text(id)
+            if id == KW_AWAIT || id == KW_ENUM && !t.escaped { "Unexpected reserved word" }
+            else if t.escaped && id != KW_YIELD && (is_reserved_word(id, true) || id == KW_LET || id == KW_STATIC) { "Keyword must not contain escaped characters" }
+            else if id == KW_IMPORT && !p.is_module { "Cannot use import statement outside a module" }
+            else if is_reserved_word(id, false) || p.is_word_token(id) { "Unexpected token '$name'" }
             else if p.strict && is_reserved_word(id, true) { "Unexpected strict mode reserved word" }
-            else { "Unexpected identifier '$text'" }
+            else { "Unexpected identifier '$name'" }
         },
-        _ => if p.tok.op == P_AT || p.tok.op == P_HASH { "Invalid or unexpected token" } else { "Unexpected token '$text'" },
+        _ => if t.op == P_AT || t.op == P_HASH { "Invalid or unexpected token" } else { "Unexpected token '$text'" },
     }
 }
 
@@ -669,9 +709,9 @@ pub fn Vm.delete_refused(mut vm: Vm, o: u32, key: PropKey) -> Throw needs { Unit
 }
 
 /// Why `o` would not become an object that takes no more properties.
-pub fn Vm.prevent_refused(mut vm: Vm, o: u32) -> Throw needs { Units } {
+pub fn Vm.prevent_refused(mut vm: Vm, o: u32, what: str) -> Throw needs { Units } {
     if vm.refused_by_trap(o, REFUSED_PREVENT).0 { return vm.throw_type("'preventExtensions' on proxy: trap returned falsish") }
-    vm.throw_type("Cannot prevent extensions")
+    vm.throw_type("Cannot $what")
 }
 
 /// Why [[DefineOwnProperty]] of `o` said no.

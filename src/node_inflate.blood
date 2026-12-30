@@ -124,6 +124,9 @@ pub struct Inflater {
     total: u64 = 0
     last: bool = false
     left: u64 = 0
+    /// How far the header of gzip is read, and its flags.
+    part: u8 = 0
+    flags: u8 = 0
     lit: Prefix = Prefix {}
     dist: Prefix = Prefix {}
     /// Adler-32 of the dictionary the stream asks for
@@ -140,6 +143,7 @@ pub fn Inflater.restart(mut z: Inflater) {
     z.check = 1
     z.total = 0
     z.last = false
+    z.part = 0
 }
 
 pub fn Inflater.pending(z: Inflater) -> u64 { z.win.len() - z.taken }
@@ -218,54 +222,89 @@ priv fn Inflater.steps(mut z: Inflater, want: u64) -> ZStatus {
 /// .Full means "go on".
 priv fn Inflater.header(mut z: Inflater) -> ZStatus {
     let have = z.src.left() >> 3
+    if z.wrap == 2 { return z.gzip_header() }
     if have < 2 { return .More }
     let b0 = z.src.byte(0).to_u64()
     let b1 = z.src.byte(1).to_u64()
-    if z.wrap == 1 {
-        if ((b0 << 8) + b1) % 31 != 0 { return z.bad("incorrect header check") }
-        if (b0 & 15) != 8 { return z.bad("unknown compression method") }
-        let bits = (b0 >> 4) + 8
-        if z.wbits == 0 { z.wbits = bits }
-        if bits > 15 || bits > z.wbits { return z.bad("invalid window size") }
-        if (b1 & 32) != 0 {
-            if have < 6 { return .More }
-            z.dict_id = 0
-            for i in 2..6u64 { z.dict_id = (z.dict_id << 8) | z.src.byte(i).to_u32() }
-            z.src.at += 48
-            z.state = .DictId
-            return .Full
-        }
-        z.src.at += 16
-        z.state = .Block
+    if ((b0 << 8) + b1) % 31 != 0 { return z.bad("incorrect header check") }
+    if (b0 & 15) != 8 { return z.bad("unknown compression method") }
+    let bits = (b0 >> 4) + 8
+    if z.wbits == 0 { z.wbits = bits }
+    if bits > 15 || bits > z.wbits { return z.bad("invalid window size") }
+    if (b1 & 32) != 0 {
+        if have < 6 { return .More }
+        z.dict_id = 0
+        for i in 2..6u64 { z.dict_id = (z.dict_id << 8) | z.src.byte(i).to_u32() }
+        z.src.at += 48
+        z.state = .DictId
         return .Full
     }
-    if b0 != 31 || b1 != 139 { return z.bad("incorrect header check") }
-    if have < 4 { return .More }
-    if z.src.byte(2) != 8 { return z.bad("unknown compression method") }
-    let flags = z.src.byte(3)
-    if (flags & 0xE0) != 0 { return z.bad("unknown header flags set") }
-    let at: u64 = 10
-    if (flags & 4) != 0 {
-        if have < 12 { return .More }
-        at = 12 + (z.src.byte(10).to_u64() | (z.src.byte(11).to_u64() << 8))
-    }
-    for bit in [8u8, 16u8] {
-        if (flags & bit) == 0 { continue }
-        while at < have && z.src.byte(at) != 0 { at += 1 }
-        at += 1
-    }
-    let crc_at = at
-    if (flags & 2) != 0 { at += 2 }
-    if at > have { return .More }
-    if (flags & 2) != 0 {
-        let from = z.src.at >> 3
-        let c = crc32_of(0, z.src.bytes.view_of()[from..from + crc_at])
-        if (c & 0xFFFF) != (z.src.byte(crc_at).to_u32() | (z.src.byte(crc_at + 1).to_u32() << 8)) { return z.bad("header crc mismatch") }
-    }
-    z.src.at += at * 8
-    z.check = 0
+    z.src.at += 16
     z.state = .Block
     .Full
+}
+
+/// Reads `n` bytes of a gzip header, for whose sum `check` serves until the first block.
+priv fn Inflater.eat(mut z: Inflater, n: u64) {
+    let from = z.src.at >> 3
+    if (z.flags & 2) != 0 { z.check = crc32_of(z.check, z.src.bytes.view_of()[from..from + n]) }
+    z.src.at += n * 8
+}
+
+/// The header of gzip, part by part, as names in it have no limit.
+priv fn Inflater.gzip_header(mut z: Inflater) -> ZStatus {
+    loop {
+        let have = z.src.left() >> 3
+        match z.part {
+            0 => {
+                if have < 2 { return .More }
+                if z.src.byte(0) != 31 || z.src.byte(1) != 139 { return z.bad("incorrect header check") }
+                if have < 4 { return .More }
+                if z.src.byte(2) != 8 { return z.bad("unknown compression method") }
+                if (z.src.byte(3) & 0xE0) != 0 { return z.bad("unknown header flags set") }
+                if have < 10 { return .More }
+                z.flags = z.src.byte(3)
+                z.check = 0
+                z.eat(10)
+                z.part = if (z.flags & 4) != 0 { 1 } else { 3 }
+            },
+            1 => {
+                if have < 2 { return .More }
+                z.left = z.src.byte(0).to_u64() | (z.src.byte(1).to_u64() << 8)
+                z.eat(2)
+                z.part = 2
+            },
+            2 => {
+                let n = std.num.min(z.left, have)
+                z.eat(n)
+                z.left -= n
+                if z.left > 0 { return .More }
+                z.part = 3
+            },
+            // the name and the comment, which end with a NUL
+            3 | 4 => {
+                if (z.flags & (if z.part == 3 { 8u8 } else { 16u8 })) != 0 {
+                    let n: u64 = 0
+                    while n < have && z.src.byte(n) != 0 { n += 1 }
+                    let ended = n < have
+                    z.eat(if ended { n + 1 } else { n })
+                    if !ended { return .More }
+                }
+                z.part += 1
+            },
+            _ => {
+                if (z.flags & 2) != 0 {
+                    if have < 2 { return .More }
+                    if (z.check & 0xFFFF) != (z.src.byte(0).to_u32() | (z.src.byte(1).to_u32() << 8)) { return z.bad("header crc mismatch") }
+                    z.src.at += 16
+                }
+                z.check = 0
+                z.part = 0
+                z.state = .Block
+                return .Full
+            },
+        }
+    }
 }
 
 priv fn Inflater.trailer(mut z: Inflater) -> ZStatus {

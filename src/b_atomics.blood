@@ -45,7 +45,15 @@ pub fn Vm.native_atomics(mut vm: Vm, id: u32, f: u32, this: Value, base: u64, ar
     let k = id - N_ATOMICS
     if k == 0 { return vm.shared_buffer_ctor(a0, a1, nt)? }
     if k == 9 { if vm.native_data(f) is .Obj(p) { vm.waiter_timeout(p) }; return .Undef }
-    if k < 10 { return vm.shared_buffer_op(k, this, a0, a1)? }
+    if k < 10 { vm.see_growth(); return vm.shared_buffer_op(k, this, a0, a1)? }
+    // what another thread did before it wrote here is to be seen after this, a longer buffer too
+    vm.see_growth()
+    let r = try vm.atomics_op(k, a0, a1, a2, a3)
+    vm.see_growth()
+    r?
+}
+
+priv fn Vm.atomics_op(mut vm: Vm, k: u32, a0: Value, a1: Value, a2: Value, a3: Value) -> Value needs { Io } fails { Throw } {
     match k - 10 {
         0 => {
             let (t, i) = vm.atomic_target(a0, a1, AT_READ, 0)?
@@ -175,13 +183,14 @@ priv fn Vm.atomic_target(mut vm: Vm, ta: Value, index: Value, use: u8, which: u3
 
 priv fn Vm.atomic_view(mut vm: Vm, ta: Value, use: u8, which: u32) -> TaView needs { Io } fails { Throw } {
     let bad = if ta is .Obj(o) { !vm.is_typed_array(o) } else { true }
-    if bad { fail vm.throw_type("[object ${if ta is .Obj(x) { if vm.is_array(x) { "Array" } else { "Object" } } else { "Object" }}] is not an integer typed array.") }
-    let t = vm.ta_validate_for(ta, TW_ATOMICS + which, use == AT_WRITE)?
     let waitable = use == AT_WAIT
+    let what = if waitable { "int32 or BigInt64" } else { "integer" }
+    if bad { fail vm.throw_type("${vm.describe(ta)} is not an $what typed array.") }
+    let t = vm.ta_validate_for(ta, TW_ATOMICS + which, use == AT_WRITE)?
     let fits = if waitable { t.kind == TA_INT32 || t.kind == TA_BIGINT64 } else {
         !(t.kind == TA_UINT8C || t.kind == TA_FLOAT16 || t.kind == TA_FLOAT32 || t.kind == TA_FLOAT64)
     }
-    if !fits { fail vm.throw_type("[object Array] is not an ${if waitable { "int32 or BigInt64" } else { "integer" }} typed array.") }
+    if !fits { fail vm.throw_type("${vm.describe(ta)} is not an $what typed array.") }
     t
 }
 
@@ -199,7 +208,7 @@ priv fn Vm.atomic_operand(mut vm: Vm, kind: u8, v: Value) -> u64 needs { Io } fa
 priv fn Vm.atomics_wait(mut vm: Vm, ta: Value, index: Value, value: Value, timeout: Value, is_async: bool) -> Value needs { Io } fails { Throw } {
     let which: u32 = if is_async { 11 } else { 10 }
     let w = vm.atomic_view(ta, AT_WAIT, which)?
-    if !vm.is_shared_buffer(w.buffer) { fail vm.throw_type("[object Int32Array] is not a shared typed array.") }
+    if !vm.is_shared_buffer(w.buffer) { fail vm.throw_type("${vm.describe(ta)} is not a shared typed array.") }
     let (t, i) = vm.atomic_target(ta, index, AT_WAIT, which)?
     let v = vm.value_to_raw(t.kind, value)?
     let q = vm.to_number(timeout)?
@@ -260,7 +269,7 @@ priv fn Vm.shared_buffer_ctor(mut vm: Vm, a0: Value, a1: Value, nt: Value) -> Va
     }
     if len > max_len { fail vm.throw_range("Invalid array buffer max length") }
     let proto = vm.get_prototype_from_ctor(nt, I_SHARED_BUFFER_PROTO)?
-    if max_len > BUFFER_MAX { fail vm.throw_range("Array buffer allocation failed") }
+    if max_len > BUFFER_PROMISE_MAX || len > BUFFER_MAX { fail vm.throw_range("Array buffer allocation failed") }
     let bytes = vm.create_byte_block(len)?
     let slot = vm.buf_new(move bytes)
     .Obj(vm.alloc(Kind.ArrayBuffer { slot, detached: false, max_len, resizable }, proto, CLASS_SHARED_BUFFER))
@@ -282,7 +291,7 @@ priv fn Vm.shared_buffer_op(mut vm: Vm, k: u32, this: Value, a0: Value, a1: Valu
             let r = vm.construct(ctor, [.Num(n.to_f64())], ctor)?
             let .Some(nb) = vm.buffer_info(r) else { fail vm.throw_receiver(name, r) }
             if !nb.shared { fail vm.throw_receiver(name, r) }
-            if nb.slot == b.slot { fail vm.throw_type("ArrayBuffer subclass returned this from species constructor") }
+            if nb.slot == b.slot { fail vm.throw_type("SharedArrayBuffer subclass returned this from species constructor") }
             if nb.len < n { fail vm.throw_type("Species constructor returned a too small ArrayBuffer") }
             vm.buf_copy(nb.slot, 0, b.slot, first, n)
             r
@@ -292,12 +301,19 @@ priv fn Vm.shared_buffer_op(mut vm: Vm, k: u32, this: Value, a0: Value, a1: Valu
         _ => {
             if !b.resizable { fail vm.throw_receiver(name, this) }
             let n = vm.to_index_or(a0, "SharedArrayBuffer.prototype.grow: Invalid length parameter")?
+            // (converting it may have made it longer)
+            let .Some(b) = vm.buffer_info(this) else { return .Undef }
             if n > b.max_len || n < b.len { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
             if this is .Obj(o) && vm.wasm_buffer_resize(o, n) is .Some(done) {
                 if !done { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
                 return .Undef
             }
-            vm.bufs.data[b.slot.to_u64()].resize_u8(n, 0u8)
+            if vm.grow_shared(b.slot, n) is .Some(done) {
+                if !done { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Invalid length parameter") }
+                return .Undef
+            }
+            if !grow_bytes(mut vm.bufs.data[b.slot.to_u64()], n, b.max_len) { fail vm.throw_range("SharedArrayBuffer.prototype.grow: Out of memory") }
+            vm.allocs += (n - b.len) / 64
             .Undef
         },
     }
