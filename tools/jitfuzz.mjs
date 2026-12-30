@@ -2,7 +2,7 @@
 // Differential fuzzing of the JIT: random programs must print the same with machine code at once (BODE_JIT=always), after
 // warming up, without it (BODE_JIT=off), and in Node.
 //
-//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --spreads | --kinds 92,150 | --hashes | --lasts | --entries] [--every] [--jit WORDS] [--show] [--only 8,9,10]
+//   node tools/jitfuzz.mjs [--seed N] [--count N] [--jobs N] [--limit SECONDS] [--memory MB] [--bin PATH] [--node PATH | --no-node] [--keep DIR] [--texts | --lists | --bigints | --views | --bound | --names | --spreads | --kinds 92,150 | --hashes | --pairs | --lasts | --entries] [--every] [--jit WORDS] [--show] [--only 8,9,10]
 //
 // --only: just these functions of each program: 0 to 5 calculate, 6 and 7 change objects, 8 to 10 are an async function, an async generator and a generator, 11 copies
 // lists and objects, and 12 lets lists, texts, objects and maps grow by copies and calls functions whose arguments change once they are hot,
@@ -13,7 +13,7 @@
 //
 // With --jit WORDS these are added to BODE_JIT each time, for example `twinless` or `twinless,small` (src/jit_run.blood).
 //
-// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
+// With --texts most of the programs is about strings that are joined, with --lists about arrays made of others, with --bigints about BigInts of all sizes, with --views about numbers in the bytes of DataViews, with --bound about bound functions and `f.call(...)`, with --names about `for…in`, with --spreads about objects made of others, with --hashes about what hash functions do, with --pairs about small objects that are taken apart at once, with --lasts about variables that are read for the last time while their values live on, with --entries about variables that change their type after the loop they are in got hot, and with --kinds about the statements of these numbers (the `case`s below), for a pattern that is new. Every program is made from its seed alone. On a difference the seed and the first differing line are printed, and the smallest set of
 // the program's functions that still shows it is written to the --keep directory (default: the system's one for temporary files).
 //
 // Each process may have --memory MB (default 800), so that a program which eats memory ends alone. With --every the default is 1200: about 400 MB are address space that
@@ -28,7 +28,7 @@ import { expectJit } from './jit_check.mjs';
 import { expectSource } from './lint_src.mjs';
 
 const args = process.argv.slice(2);
-for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--lasts', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
+for (const a of args) if (a.startsWith('-') && !['--seed', '--count', '--jobs', '--limit', '--memory', '--bin', '--node', '--no-node', '--keep', '--show', '--only', '--texts', '--lists', '--bigints', '--views', '--bound', '--names', '--spreads', '--kinds', '--hashes', '--pairs', '--lasts', '--entries', '--every', '--jit'].includes(a)) throw new Error(`unknown option ${a}`);
 const option = (name, value) => { const i = args.indexOf(name); return i < 0 ? value : args[i + 1]; };
 const first = Number(option('--seed', 1)), count = Number(option('--count', 100)), jobs = Number(option('--jobs', 2)), limit = Number(option('--limit', 20)) * 1000, memory = Number(option('--memory', args.includes('--every') ? 1200 : 800));
 const bode = resolve(option('--bin', './bode')), node = args.includes('--no-node') ? null : option('--node', process.execPath);
@@ -37,7 +37,7 @@ const keep = option('--keep', join(tmpdir(), 'jitfuzz'));
 expectSource();
 expectJit(bode);
 const KINDS = args.includes('--kinds') ? option('--kinds').split(',').map(Number) : undefined, TEXTS = args.includes('--texts'), LISTS = args.includes('--lists'), BIGINTS = args.includes('--bigints'), VIEWED = args.includes('--views'), BOUND = args.includes('--bound'), NAMES = args.includes('--names'), SPREADS = args.includes('--spreads'),
-  HASHES = args.includes('--hashes'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
+  HASHES = args.includes('--hashes'), PAIRS = args.includes('--pairs'), LASTS = args.includes('--lasts'), ENTRIES = args.includes('--entries'), EVERY = args.includes('--every') ? 'check:2' : 'check', JIT = option('--jit', '');
 
 // ---------------------------------------------------------------- the generator
 
@@ -195,6 +195,7 @@ class Maker {
     if (!KINDS && r.chance(NAMES && d < 2 ? 0.6 : 0.02)) return this.forNames(d, pad);
     if (!KINDS && r.chance(SPREADS && d < 2 ? 0.6 : 0.02)) return this.spreads(d, pad);
     if (!KINDS && r.chance(HASHES && d < 2 ? 0.6 : 0.02)) return this.hashing(d, pad);
+    if (!KINDS && r.chance(PAIRS && d < 2 ? 0.6 : 0.02)) return this.pairs(d, pad);
     if (!KINDS && r.chance(LASTS && d < 2 ? 0.6 : 0.02)) return this.lastReads(d, pad);
     if (!KINDS && r.chance(ENTRIES && d < 1 ? 0.5 : d < 1 ? 0.02 : 0)) return this.entering(d, pad);
     const pick = KINDS && d < 2 && r.chance(0.6) ? r.of(KINDS) : TEXTS && d < 2 && r.chance(0.6) ? r.of([139, 140, 141, 142, 154, 154]) : LISTS && d < 2 && r.chance(0.6) ? r.of([143, 144, 145, 146, 150, 151, 152, 153]) : r.int(d > 2 ? 15 : 161);
@@ -699,7 +700,7 @@ class Maker {
     const r = this.r, n = r.of([6, 12, 20, 26]), v = () => `h${r.int(n)}`, view = () => r.of(['p', 'p', 'q', 'q', 'w', 'WORDS[2]']);
     const at = () => r.of(['0', '1', '2', '3', '7', '12', '15', r.int(16), r.int(16), 'j & 15', 'j', `${v()} & 15`, '16', '31', '-1']), read = () => `${view()}[${at()}]`;
     const turn = () => { const n = r.of([1, 7, 8, 13, 16, 25, 31, r.int(33)]), x = v(), y = r.chance(0.7) ? x : v(); return r.of([`turned(${v()}, ${n})`, `((${x} << ${n}) | (${y} >>> ${32 - n}))`, `((${x} >>> ${n}) | (${y} << ${32 - n}))`, `((${x} << ${n}) ^ (${y} >>> ${32 - n}))`, `turned(${v()} ^ ${read()}, ${n})`]); };
-    const mixed = () => r.of([turn, turn, () => `(${v()} + ${v()}) | 0`, () => `(${v()} + ${read()} + ${v()}) | 0`, () => `${v()} ^ ${v()} ^ ${read()}`, () => `${v()} ^ (~${v()} & ${v()})`, () => `(${v()} & ${v()}) ^ (${v()} & ${v()})`, read, () => `${read()} | 0`, () => `Math.imul(${v()}, ${v()})`, () => { const x = v(); return `${x} ^ (${x} = ${v()} + ${v()} | 0, ${x} - ${v()})`; }, () => `${v()} >>> ${r.int(32)}`])();
+    const mixed = () => r.of([turn, turn, () => `(${v()} + ${v()}) | 0`, () => `(${v()} + ${read()} + ${v()}) | 0`, () => `${v()} ^ ${v()} ^ ${read()}`, () => `${v()} ^ (~${v()} & ${v()})`, () => `(${v()} & ${v()}) ^ (${v()} & ${v()})`, read, () => `${read()} | 0`, () => `Math.imul(${v()}, ${v()})`, () => { const x = v(); return `${x} ^ (${x} = ${v()} + ${v()} | 0, ${x} - ${v()})`; }, () => `${v()} >>> ${r.int(32)}`, () => `(${r.of([v(), `((${v()} >>> 0) + (${v()} >>> 0))`, `(${v()} - (${v()} >>> 0))`, `(${v()} * 1.5)`])} / ${r.of(['2', '2 ** 32', '65536', '2 ** 31', '2 ** 33', '3', '1'])}) ${r.of(['| 0', '| 0', '>>> 0', `& ${v()}`, '^ -1', '<< 3'])}`])();
     const step = (deep = 0) => r.of([...Array(7).fill(() => `${v()} = ${mixed()}`), ...Array(4).fill(() => `${view()}[${at()}] = ${r.of([v(), v(), mixed()])}`), () => `{ const t = (${v()} + ${v()}) | 0; ${v()} ^= turned(t, ${r.int(33)}); ${v()} ^= (t << 9) | (t >>> 23); }`,
       () => `if (${v()} & 1) { ${v()} = ${mixed()}; ${view()}[${at()}] = ${v()} } else ${v()} ^= ${read()}`, () => deep < 1 ? `for (let z = 0; z < ${r.of([2, 4, 8])}; z++) { ${Array.from({ length: 2 + r.int(6) }, () => step(1)).join('; ')} }` : `${v()} ^= z`, () => `${view()}.fill(${r.of(['0', v(), 'j'])}${r.of(['', `, ${at()}`, `, 1, ${at()}`])})`,
       () => `{ const other = p; p = q; q = other; }`, () => `log(${v()})`, () => {
@@ -712,6 +713,33 @@ class Maker {
     // (half of the time a function of its own: which variables are read later is only known of the first 63 of a function)
     const [head, tail] = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
     return `${pad}${head} let p = WORDS[${r.int(5)}], q = WORDS[${r.int(5)}], w = WORDS[${r.int(6)}], ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1'])}`).join()}${more.map((m, i) => `, ${m} = c + ${i}`).join('')}; for (let j = 0; j < ${r.of([10, 40, 150])}; j++) { ${Array.from({ length: 6 + r.int(30) }, () => step()).join('; ')}; } log(${Array.from({ length: n }, (_, i) => `h${i}`).join()});${more.length ? ` log(${more.join()});` : ''} log(WORDS.map((a) => Object.values(a).map(noNaN).join()).join(' ')); SHORTER.resize(64); ${tail}\n`;
+  }
+  /** Functions that return small objects which are taken apart at once, and objects that never leave the function: what goes wrong on the way, and what else sees them. */
+  pairs(d, pad) {
+    const r = this.r, id = this.names++, n = r.of([4, 6, 10, 16]), v = () => `h${r.int(n)}`, many = 1 + r.int(4), sizes = Array.from({ length: many }, () => r.of([1, 2, 2, 2, 3, 4, 4, 6, 7]));
+    const name = (i) => ['h', 'l', 'a', 'b', 'c', 'd', 'e', '__proto__'][i];
+    const e = (atoms, deep = 0) => {
+      const a = () => deep > 2 || r.chance(0.4) ? r.of(atoms) : e(atoms, deep + 1);
+      return r.of([a, a, () => `((${a()} + ${a()}) | 0)`, () => `((${a()} >>> 0) + (${a()} >>> 0))`, () => `(${a()} ^ ${a()})`, () => `((${a()} / 2 ** 32) | 0)`, () => `turned(${a()}, ${r.int(33)})`, () => `(${a()} >>> 0)`, () => `(${a()} * ${a()})`, () => `(${a()} - ${a()})`,
+        () => `Math.imul(${a()}, ${a()})`, () => `(${a()} & 1 ? ${a()} : ${a()})`, () => r.of(['near.p', 'near.q', 'far.p', 'told', '(told++)', 'list[1]', 'list[c & 3]', '"t"', 'null', 'near', '1.5', '[c]', '-0']), () => `small(${a()}, ${a()})`, () => `(t = ${a()})`])();
+    };
+    const literal = (atoms, k) => `{ ${Array.from({ length: k }, (_, i) => `${r.chance(0.04) ? name(r.int(k)) : name(i)}: ${e(atoms)}`).join(', ')}${r.chance(0.04) ? ', ...near' : ''} }`;
+    const makers = sizes.map((k, i) => {
+      const own = ['a', 'b', 'c', 'd', 't'], change = () => `${r.of(own)} = ${e(own)}; `, inner = i > 0 && r.chance(0.4) ? `({ h: a, l: ${r.of(['b', 't', 'a'])} = 3 } = make${id}_${r.int(i)}(${e(own)}, ${e(own)}, c, d)); ` : '';
+      const last = r.chance(0.1) ? `const made = ${literal(own, k)}; ${r.of(['', 'kept = made; ', 'made.h++; '])}return made;` : r.chance(0.1) && i > 0 ? `return make${id}_${r.int(i)}(b, a, d, c);` : r.chance(0.3) ? `return { ${Array.from({ length: Math.min(k, 4) }, (_, j) => r.chance(0.5) ? own[j] : `${name(j)}: ${r.of(own)}`).join(', ')} };` : `return ${literal(own, k)};`;
+      return `${pad}  ${r.of([`function make${id}_${i}(a, b, c, d)`, `const make${id}_${i} = (a, b, c, d) =>`])} { let t = ${r.of(['0', 'a', 'b | 0'])}; ${r.chance(0.6) ? change() : ''}${inner}${r.chance(0.4) ? change() : ''}${r.chance(0.12) ? `if (${r.of(own)} & 1) return ${literal(own, k)}; ` : ''}${last} }\n`;
+    }).join('');
+    const target = () => r.chance(0.9) ? v() : r.of(['near.p', 'list[2]', 'told', 'h0', 'c']);
+    const step = () => {
+      const i = r.int(many), k = sizes[i], call = `make${id}_${i}(${Array.from({ length: 4 }, () => r.chance(0.8) ? v() : e([v(), v(), 'j']))})`;
+      const from = r.chance(0.2) ? literal([v(), v(), 'j'], k) : call, part = (j) => `${r.chance(0.03) ? 'none' : name(j)}: ${target()}${r.chance(0.08) ? ` = ${v()}` : ''}`;
+      return r.of([...Array(7).fill(() => `({ ${Array.from({ length: k }, (_, j) => part(j)).join(', ')}${r.chance(0.03) ? ', ...kept' : ''} } = ${from});`), () => `{ const { ${name(0)}: t, ${name(r.int(k))}: u } = ${from}; ${v()} = t; ${v()} ^= u; }`, () => `${v()} = ${call}.${name(r.int(k))};`,
+        () => `${v()} = (${from}).${name(r.int(k))};`, () => `kept = ({ ${part(0)} } = ${from});`, () => `${v()} = ${e([v(), v(), 'j'])};`, () => `log(${v()}, kept);`, () => `if (j === ${r.of([2, 7, 20, 33])}) ${v()} = ${r.of(['1.5', '"s"', 'undefined', 'null', '2 ** 31', '{ valueOf() { return told++; } }', '[4]', '1n', 'NaN'])};`,
+        () => `if (j === ${r.of([3, 9, 25])}) ${r.of(['near = { q: 1, get p() { return told++; } }', 'far = near', 'list = [1.5, "x"]', 'far = null', 'Object.prototype.none = 5', 'near = Object.create(near)'])};`, () => `try { ({ h: ${v()} } = ${call}); } catch (e) { log(String(e), told); }`])();
+    };
+    const inside = r.chance(0.5) ? ['((c) => {', '})(c);'] : ['{', '}'];
+    return `${pad}${inside[0]} let told = 0, kept = null, near = { p: 3, q: 2 ** 31 }, far = { p: c, x: 1 }, list = [1, 2, 3, 4]; const small = (a, b) => a > b ? a - b : (a | 0) + 1;\n${makers}${pad}  let ${Array.from({ length: n }, (_, i) => `h${i} = ${r.of(['c | 0', i * 77 + 1, '0x6a09e667', '-1', '0.5'])}`).join()};\n`
+      + `${pad}  try { for (let j = 0; j < ${r.of([6, 40, 80])}; j++) { ${Array.from({ length: 1 + r.int(6) }, step).join(' ')}${r.chance(0.5) ? ` ${v()} |= 0;` : ''} } } catch (e) { log(String(e)); }\n${pad}  delete Object.prototype.none; log(told, kept, ${Array.from({ length: n }, (_, i) => `h${i}`).join()}); ${inside[1]}\n`;
   }
   /** Variables that are read for the last time as an operand that has to live on: over what the interpreter does, over calls, and while registers are short. */
   lastReads(d, pad) {
