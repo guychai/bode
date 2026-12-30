@@ -133,7 +133,8 @@ node tools/urlfuzz.mjs                                    # random URLs, host na
 - Refresh a baseline (`--save`) only from a full run without regressions.
 - `tests/node/left-out.txt` names tests whose result says nothing about bode, with the reason. Only the owner of the project adds to it.
 - `jitfuzz` ends with a list of the programs that it left out, since Node did not finish them either, and of those that were lost, as bode ran out of time or
-  memory (`--memory MB` for each process). Lost ones are findings: look at them.
+  memory (`--memory MB` for each process). Lost ones are findings: look at them. One is known: `--pairs --every`, seed 30207, changes `Object.prototype` in each call, and `always` makes all code anew
+  at once each time, where bode otherwise waits longer and longer.
 - A program that leaks can take the machine down. Run builds, suites and experiments with a memory limit:
   `systemd-run --user --scope -q -p MemoryMax=4G -- <command>` on Linux.
 - Split long runs with `--shard I/N` and `--out`, then `--merge`.
