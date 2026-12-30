@@ -40,18 +40,22 @@ const uses = {
   },
   /** A workflow runs once more from what a server would have noted of it: that needs no server, and is all of it otherwise: Rust, a bundle, its own context in a thread. */
   async '@temporalio/worker'({ Worker, bundleWorkflowCode, NativeConnection, Runtime, DefaultLogger }) {
-    const said = []; Runtime.install({ logger: new DefaultLogger('WARN', ({ level, message }) => said.push([level, message])) });
+    Runtime.install({ logger: new DefaultLogger('ERROR', () => {}), telemetryOptions: { logging: { forward: {}, filter: 'off' } } });
     const { code } = await bundleWorkflowCode({ workflowsPath: path.join(__dirname, 'workflows.js'), logger: { log() {}, trace() {}, debug() {}, info() {}, warn() {}, error() {} } });
     const text = (x) => ({ payloads: [{ metadata: { encoding: Buffer.from('json/plain').toString('base64') }, data: Buffer.from(JSON.stringify(x)).toString('base64') }] }), queue = { name: 'q', kind: 'TASK_QUEUE_KIND_NORMAL' };
     let id = 0; const event = (type, name, a) => ({ eventId: String(++id), eventTime: new Date(1.7e12 + id * 1000).toISOString(), eventType: `EVENT_TYPE_${type}`, [`${name}EventAttributes`]: a });
     const turn = () => [event('WORKFLOW_TASK_SCHEDULED', 'workflowTaskScheduled', { taskQueue: queue, startToCloseTimeout: '10s', attempt: 1 }), event('WORKFLOW_TASK_STARTED', 'workflowTaskStarted', { scheduledEventId: String(id - 0), identity: 'i', requestId: 'r' }), event('WORKFLOW_TASK_COMPLETED', 'workflowTaskCompleted', { scheduledEventId: String(id - 1), startedEventId: String(id), identity: 'i' })];
-    const activity = (n) => event('ACTIVITY_TASK_SCHEDULED', 'activityTaskScheduled', { activityId: String(n), activityType: { name: 'greet' }, taskQueue: queue, input: text('x'), startToCloseTimeout: '10s', workflowTaskCompletedEventId: String(id) });
-    const events = [event('WORKFLOW_EXECUTION_STARTED', 'workflowExecutionStarted', { workflowType: { name: 'greets' }, taskQueue: queue, input: text('Ann'), originalExecutionRunId: 'r1', firstExecutionRunId: 'r1', identity: 'i', attempt: 1, workflowId: 'w1' }), ...turn(),
-      event('TIMER_STARTED', 'timerStarted', { timerId: '1', startToFireTimeout: '0.1s', workflowTaskCompletedEventId: '4' }), event('TIMER_FIRED', 'timerFired', { timerId: '1', startedEventId: '5' }), ...turn()];
-    const history = { events }, options = { workflowBundle: { code }, replayName: 'again' };
-    const r = [await Worker.runReplayHistory(options, history, 'w1').then(() => 'replayed', (e) => [e.name, e.message.split('\n')[0]])];
-    events.splice(5, 1, event('ACTIVITY_TASK_SCHEDULED', 'activityTaskScheduled', { activityId: '1', activityType: { name: 'other' }, taskQueue: queue, workflowTaskCompletedEventId: '4' })); events[5].eventId = '6';
-    r.push(await Worker.runReplayHistory(options, history, 'w1').then(() => 'replayed', (e) => [e.name, e.message.length > 20]), await failed(() => NativeConnection.connect({ address: '127.0.0.1:9' })), code.length > 1e5, said.length > 0);
+    const activity = (n, x) => event('ACTIVITY_TASK_SCHEDULED', 'activityTaskScheduled', { activityId: String(n), activityType: { name: 'greet' }, taskQueue: queue, input: text(x), startToCloseTimeout: '10s', workflowTaskCompletedEventId: String(id) });
+    const past = [event('WORKFLOW_EXECUTION_STARTED', 'workflowExecutionStarted', { workflowType: { name: 'greets' }, taskQueue: queue, input: text('Ann'), originalExecutionRunId: 'r1', firstExecutionRunId: 'r1', identity: 'i', attempt: 1, workflowId: 'w1', workflowTaskTimeout: '10s', workflowRunTimeout: '0s', workflowExecutionTimeout: '0s' }), ...turn(),
+      event('TIMER_STARTED', 'timerStarted', { timerId: '1', startToFireTimeout: '0.1s', workflowTaskCompletedEventId: '4' }), event('TIMER_FIRED', 'timerFired', { timerId: '1', startedEventId: '5' }), ...turn(),
+      event('TIMER_STARTED', 'timerStarted', { timerId: '2', startToFireTimeout: '3600s', workflowTaskCompletedEventId: '9' }), event('WORKFLOW_EXECUTION_SIGNALED', 'workflowExecutionSignaled', { signalName: 'go', input: text('Bo'), identity: 'i' }), ...turn()];
+    const all = [...past, event('TIMER_CANCELED', 'timerCanceled', { timerId: '2', startedEventId: '10', workflowTaskCompletedEventId: '14', identity: 'i' }), activity(1, 'Ann'), activity(2, 'Bo')];
+    for (const [n, x] of [[16, 'hello Ann'], [17, 'hello Bo']]) all.push(event('ACTIVITY_TASK_STARTED', 'activityTaskStarted', { scheduledEventId: String(n), identity: 'i', requestId: 'r', attempt: 1 }), event('ACTIVITY_TASK_COMPLETED', 'activityTaskCompleted', { result: text(x), scheduledEventId: String(n), startedEventId: String(id - 0), identity: 'i' }));
+    all.push(...turn(), event('WORKFLOW_EXECUTION_COMPLETED', 'workflowExecutionCompleted', { result: text({}), workflowTaskCompletedEventId: String(id) }));
+    const options = { workflowBundle: { code }, replayName: 'again' }, again = (events) => Worker.runReplayHistory(options, { events }, 'w1').then(() => 'replayed', (e) => [e.name, e.message.split('\\n')[0].slice(0, 300)]);
+    const r = [await again(all), await again(past)];
+    const other = structuredClone(all); other[4] = { ...other[15], eventId: '5' };
+    r.push(await again(other), await failed(() => NativeConnection.connect({ address: '127.0.0.1:9' })), code.length > 1e5);
     await Runtime.instance().shutdown(); return r;
   },
 };

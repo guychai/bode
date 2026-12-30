@@ -242,7 +242,7 @@ export const SUITES = {
   'socket.io': { off: true, version: '4.8.4', repo: 'socketio/socket.io', commit: 'c239eb5d8945cee40a696a26e4aca00016f9565f', prepare: [['sh', '-c', 'for p in socket.io-component-emitter engine.io-parser engine.io-client engine.io socket.io-adapter socket.io-parser socket.io-client socket.io; do npm run compile --workspace=$p; done']], run: [['marks', 'bash', '-O', 'extglob', '-c', 'cd packages/socket.io && npx mocha --reporter spec --import=tsx test/!(index|uws).ts']], marks: SPEC_MARKS },
   // (the repository has some of its files for protocols in submodules of a gigabyte, the package has them as well)
   'grpc-js': { version: '1.14.7', repo: 'grpc/grpc-node', commit: '5e0c170d4c3ccb7c027344663c009fde8db8bee9',
-    install: [['sh', '-c', 'cd packages/proto-loader && npm install'], ['sh', '-c', 'cd packages/grpc-js && npm install && npm install --no-save mocha@11.7.6 released@npm:@grpc/grpc-js@1.14.7']],
+    install: [['npm', 'install', '--prefix', 'packages/proto-loader'], ['npm', 'install', '--prefix', 'packages/grpc-js'], ['npm', 'install', '--prefix', 'packages/grpc-js', '--no-save', 'mocha@11.7.6', 'released@npm:@grpc/grpc-js@1.14.7']],
     prepare: [['sh', '-c', 'cd packages/proto-loader && npx tsc -p . && cd ../grpc-js && cp -r node_modules/released/proto/. proto && npx tsc -p . && cp -r test/fixtures build/test/']],
     env: { GRPC_EXPERIMENTAL_ENABLE_OUTLIER_DETECTION: 'true' }, run: [['marks', 'sh', '-c', 'cd packages/grpc-js && npx mocha --reporter spec "build/test/*.js"']], marks: SPEC_MARKS },
   // programs of our own, which use tools and packages from npm
