@@ -75,7 +75,7 @@ They are expected in `third_party/node/test`, a checkout of Node v26.15.1.
 
 ## License and credits
 
-bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data;
+bode is under the [MIT License](LICENSE). Its library follows that of Node.js, and it contains Unicode data and Mozilla's root certificates;
 the terms of these are in [NOTICE](NOTICE).
 
 Created in [T3 Code](https://t3.codes).
