@@ -168,7 +168,7 @@ export const SUITES = {
   'proper-lockfile': { off: true, version: '4.1.2', repo: 'moxystudio/node-proper-lockfile', commit: '9f8c303c91998e8404a911dc11c54029812bca69', run: [['jest', '--env', 'node', '--runInBand']] },
   'signal-exit': { version: '4.1.0', repo: 'tapjs/signal-exit', commit: '458776d9cf8be89712aa1f7b45bb2163ce15ef4a', prepare: [['sh', '-c', 'npx tsc -p tsconfig.json; npx tsc -p tsconfig-esm.json; bash scripts/fixup.sh']], run: [['tap', '--reporter=tap', '--no-coverage']] },
   'node-pty': { version: '1.1.0', repo: 'microsoft/node-pty', commit: '1def5774632305246fe21f0f69e23a664d6c5910', prepare: [['npm', 'run', 'build'], ['gyp', 'rebuild']], run: [['mocha', '--exit', 'lib/*.test.js']], env: { NODE_ENV: 'test' } },
-  tinypool: { off: true, version: '2.2.0', repo: 'tinylibs/tinypool', commit: '2ed306417986823e7a7989fd392e9cbfeee1b0c1', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
+  tinypool: { version: '2.2.0', repo: 'tinylibs/tinypool', commit: '2ed306417986823e7a7989fd392e9cbfeee1b0c1', install: VITE, prepare: [['npm', 'run', 'build']], run: [['vitest']] },
   workerpool: { version: '10.0.3', repo: 'josdejong/workerpool', commit: '601124cf86602c1ac88c273a8f99e9c40bea0f16', install: MOCHA_11, prepare: [['npx', 'rollup', '-c', 'rollup.config.mjs']], run: [['mocha', 'test']] },
   'source-map-support': { off: true, version: '0.5.21', repo: 'evanw/node-source-map-support', commit: '888339343236f0912ddc2f635e356e4ed9c0ddf3', install: MOCHA_11, run: [['mocha']] },
   pirates: { version: '4.0.7', repo: 'danez/pirates', commit: 'ecd5f6cd8491c4f0e496f98ed18fb073257a0444', run: [['plain', 'node', 'node_modules/ava/cli.js']] },
@@ -194,7 +194,7 @@ export const SUITES = {
   'cls-hooked': { off: true, version: '4.2.2', repo: 'jeff-lewis/cls-hooked', commit: 'd2b89a1a77260ff5ede511d883d0088aa4511fb5', install: MOCHA_11, run: [['mocha', 'test/*.js'], ['tap', '-R', 'tap', '--no-coverage', 'test/tap/*.tap.js']] },
   opossum: { version: '10.0.0', repo: 'nodeshift/opossum', commit: '6c00a87a021daae4639408e1645abb69a530a841', run: [['tape', 'test/*.js']] },
   c8: { off: true, version: '12.0.0', repo: 'bcoe/c8', commit: 'ae5a0cf4349b92cac910cf7275e724ab7a725b9d', install: MOCHA_11, run: [['mocha', '--timeout=10000', './test/*.js']], env: { TS_NODE_SKIP_PROJECT: 'true' } },
-  minipass: { version: '7.1.3', repo: 'isaacs/minipass', commit: 'ab4b3b05d0d557ac6bb178f38501b11d0c96454e', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@typescript/native-preview@7.0.0-dev.20260527.1']], prepare: [['npx', 'tshy']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
+  minipass: { version: '7.1.3', repo: 'isaacs/minipass', commit: 'ab4b3b05d0d557ac6bb178f38501b11d0c96454e', install: [['npm', 'install'], ['npm', 'install', '--no-save', '@typescript/native-preview@7.0.0-dev.20251213.1']], prepare: [['npx', 'tshy']], run: [['tap', 'run', '--reporter=tap', '--allow-empty-coverage', '--disable-coverage']] },
   'fs-minipass': { version: '3.0.3', repo: 'npm/fs-minipass', commit: '8348d32797eadf1bad05fae1d8ba2af3da53cd44', run: [['tap', '--reporter=tap', '--no-coverage']] },
   cacache: { version: '21.0.2', repo: 'npm/cacache', commit: '12f2d6e48e9e344ca90fbcd2d3ce8c4b8b1b40eb', run: [['tap', '--reporter=tap', '--no-coverage']] },
   'make-fetch-happen': { version: '16.0.2', repo: 'npm/make-fetch-happen', commit: '30a21ec64689eb88a03f839a608137c36d18cc07', run: [['tap', '--reporter=tap', '--no-coverage']] },
@@ -222,7 +222,8 @@ export const SUITES = {
   // (without the files that fill the longest string and buffer there may be: Node's own process runs out of memory)
   'get-stream': { version: '9.0.1', repo: 'sindresorhus/get-stream', commit: '83a78c0e4ff54e9b92ab73fc7008e99237a3e9d5', run: [['printed', 'npx', 'ava', '--tap', '--match=!*fetch*', ...['array', 'buffer', 'contents', 'integration', 'stream', 'web-stream'].map((f) => `test/${f}.js`)]] },
   emittery: { version: '2.2.0', repo: 'sindresorhus/emittery', commit: '01326449864d598fa13e94f14d106516332326cc', run: [['printed', 'npx', 'ava', '--tap']] },
-  pidusage: { version: '4.1.1', repo: 'soyuka/pidusage', commit: 'cb40f14b3214cba0d9734e8c416c40e8dbe9def9', run: [['plain', 'npx', 'ava']] },
+  // (without its benchmark, which takes longer than AVA waits, with Node too)
+  pidusage: { version: '4.1.1', repo: 'soyuka/pidusage', commit: 'cb40f14b3214cba0d9734e8c416c40e8dbe9def9', run: [['marks', 'npx', 'ava', '--match=!*benchmark*']], marks: /^ +(?<mark>[✔✘]) (?:\[fail\]: )?(?<id>.*? › .*?)(?: \([\d.]+m?s\))?$/gm },
   'stream-json': { version: '3.9.1', repo: 'uhop/stream-json', commit: '8d3e9849b4d476c9599f0176abfb0faf8ea29e17', run: [['marks', 'npx', 'tape6-seq', '--flags', 'F']], marks: /(?<pass>tests: )(?<id>[\d,]+, .*?), time:/g },
   eventemitter3: { version: '5.0.4', repo: 'primus/eventemitter3', commit: 'b0144e940ace8add8f335a8adfbed9284eb419f3', run: [['mocha', 'test/test.js'], ['mocha', 'test/test.mjs']] },
   eventemitter2: { version: '6.4.9', repo: 'hij1nx/EventEmitter2', commit: '39313aa1399e8c477aa7cc324676384c3757bbee', install: MOCHA_11, run: [['mocha', './test/loader.js', '--exit', '--timeout=3000']] },
@@ -241,11 +242,13 @@ export const SUITES = {
   // programs of our own, which use tools and packages from npm
   managers: { version: 'npm, pnpm, yarn, corepack', files: 'managers', run: [['program', 'run.sh']], limit: 600 },
   addons: { version: 'with binaries', files: 'addons', run: [['program', 'run.sh']] },
-  built: { off: true, version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh']], limit: 900 },
-  testers: { off: true, version: 'ava, tap, jest, vitest ...', files: 'testers', run: [['program', 'run.sh']], limit: 600 },
-  runners: { off: true, version: 'TypeScript, bundlers, watchers', files: 'runners', run: [['program', 'run.sh']], limit: 600 },
+  built: { version: 'node-gyp, cmake-js', files: 'built', run: [['program', 'run.sh', 'a']] },
+  // (the rest of them, which takes the compiler two minutes and more)
+  'built-more': { off: true, version: 'node-gyp', files: 'built', run: [['program', 'run.sh', 'b', 'c', 'sqlites', 'regexps']], limit: 1500 },
+  testers: { version: 'ava, tap, jest, vitest ...', files: 'testers', run: [['program', 'run.sh']], limit: 600 },
+  runners: { version: 'TypeScript, bundlers, watchers', files: 'runners', run: [['program', 'run.sh']], limit: 600 },
   data: { version: 'libraries for databases', files: 'data', run: [['program', 'run.sh']], limit: 600 },
   net: { version: 'servers and clients of many protocols', files: 'net', run: [['program', 'run.sh']], limit: 600 },
-  browsers: { off: true, version: 'puppeteer-core, playwright-core', files: 'browsers', run: [['program', 'run.sh']] },
+  browsers: { version: 'puppeteer-core, playwright-core', files: 'browsers', run: [['program', 'run.sh']] },
   apps: { version: 'next, astro, vite, vitepress', files: 'apps', run: [['program', 'run.sh']], limit: 600 },
 };
