@@ -74,6 +74,14 @@ const { stderr } = run('-e', `
   }); });`);
 assert.strictEqual(stderr, 'AggregateError [ECONNREFUSED]: \n');
 
+// what a class does for itself has names in stacks; a value that is none has nothing to iterate
+const frameOf = (f) => { try { f(); } catch (e) { return e.stack.split('\n').find((l) => l.startsWith('    at ')).replace(/ \(.*/s, '').slice(7); } };
+assert.strictEqual(frameOf(() => { class A { static { null.x; } } }), '<static_initializer>');
+assert.strictEqual(frameOf(() => { class A { static a = null.x; } }), '<static_initializer>');
+assert.strictEqual(frameOf(() => { class A { a = null.x; } new A(); }), '<instance_members_initializer>');
+assert.throws(() => { null[Symbol.iterator]; }, { message: 'object null is not iterable (cannot read property Symbol(Symbol.iterator))' });
+assert.throws(() => { let a; a[Symbol.iterator](); }, { message: 'undefined is not iterable (cannot read property Symbol(Symbol.iterator))' });
+
 // a worker's error keeps what it was
 const { Worker } = require('node:worker_threads');
 new Worker(path.join(dir, file('w.cjs', 'throw new RangeError("q")'))).on('error', (e) => {
