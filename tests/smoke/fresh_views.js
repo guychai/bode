@@ -1,7 +1,7 @@
 'use strict';
 // Typed arrays that machine code has just made and hands on at once, BigInts made of numbers, and the tag of typed arrays: each in a loop that gets hot, with rare cases late in it.
 const assert = require('assert');
-const KINDS = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array];
+const KINDS = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float16Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array];
 const sum = (a) => { let s = a.length; for (const x of a) s = (Math.imul(s, 31) + Number(x)) | 0; return s; };
 const plain = (K, list) => { const a = new K(list.length); for (let i = 0; i < list.length; i++) a[i] = list[i]; return a; };
 
