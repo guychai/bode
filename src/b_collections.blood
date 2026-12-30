@@ -31,13 +31,12 @@ pub fn MapStore.bytes(m: MapStore) -> u64 { m.keys.len() * 32 + m.table.len() * 
 @derive(bind.Pack)
 pub struct MapHeap {
     data: Vec<MapStore> = []
+    /// So many of the last ones as WORDS_WARM says may still have memory for a few entries. (Machine code takes from them without counting.)
     free: Vec<u32> = []
-    /// So many of the last ones in `free` may still have memory for a few entries. (Machine code takes from them without counting.)
-    warm: u64 = 0
 }
 
 /// Up to so many entries, memory is kept for the next collection of entries.
-const FEW_ENTRIES: u64 = 8
+pub const FEW_ENTRIES: u64 = 32
 
 /// Empty collections that are made beforehand at most.
 const STORES_AHEAD: u64 = 64
@@ -51,7 +50,7 @@ pub fn Vm.new_map_store(mut vm: Vm) -> u32 {
         for i in 0..more { vm.maps.data.push(MapStore {}); vm.maps.free.push((n + more - 1 - i).to_u32()) }
     }
     let slot = vm.maps.free.pop() ?? 0
-    if vm.maps.warm > 0 { vm.maps.warm -= 1 }
+    if vm.jit.words[WORDS_WARM] > 0 { vm.jit.words[WORDS_WARM] -= 1 }
     slot
 }
 
@@ -60,7 +59,7 @@ pub fn Vm.map_release(mut vm: Vm, slot: u32) {
     vm.maps.free.push(slot)
     if vm.heap.exact { vm.maps.data[slot.to_u64()] = MapStore {}; return }
     vm.map_wipe(slot.to_u64())
-    vm.maps.warm += 1
+    vm.jit.words[WORDS_WARM] += 1
 }
 
 /// No entries any more, and no memory for them either if there were many.
@@ -84,8 +83,8 @@ priv fn all_free(mut table: [u32]) { for i in 0..table.len { table[i] = NONE } }
 /// Gives back the memory of those that nobody has taken since the last collection of garbage.
 pub fn Vm.cool_maps(mut vm: Vm) {
     let n = vm.maps.free.len()
-    for i in n - std.num.min(n, vm.maps.warm)..n { vm.maps.data[vm.maps.free[i].to_u64()] = MapStore {} }
-    vm.maps.warm = 0
+    for i in n - std.num.min(n, vm.jit.words[WORDS_WARM])..n { vm.maps.data[vm.maps.free[i].to_u64()] = MapStore {} }
+    vm.jit.words[WORDS_WARM] = 0
 }
 
 /// Index into `vm.maps.data` of collection `o`.
@@ -207,26 +206,64 @@ priv fn Vm.coll_fill(mut vm: Vm, target: u32, o: u64, n: u64, pairs: bool) needs
         let k = vm.objs[o].elems[i].get()
         let v = k
         if pairs { let p = k.obj_id().to_u64(); k = vm.objs[p].elems[0].get(); v = vm.objs[p].elems[1].get() }
-        k = canon_zero(k)
+        if k is .Num(x) && x == 0.0 { k = .Num(0.0) }
         if !pairs { v = k }
-        let h = vm.hash_value(k)
-        let e = vm.find_in(m, k, h)
-        if e != NOT_FOUND { if pairs { m.vals[e] = v }; continue }
-        e = m.keys.len()
+        // where the search for it ends is its place in the table: nothing was deleted yet
+        let cap = m.table.len()
+        let (at, found): (u64, u32) = (0, NONE)
+        if cap > 0 {
+            at = vm.hash_value(k) & (cap - 1)
+            loop {
+                let e = m.table[at]
+                if e == NONE { break }
+                if vm.same_value_zero(m.keys[e.to_u64()], k) { found = e; break }
+                at = (at + 1) & (cap - 1)
+            }
+        }
+        if found != NONE { if pairs { m.vals[found.to_u64()] = v }; continue }
+        let e = m.keys.len().to_u32()
         m.keys.push(k)
         m.vals.push(v)
-        m.live += 1
-        if (m.used + 1) * 2 > m.table.len() {
-            m.table = vm.build_table(m.keys.view_of(), m.live)
-            m.used = m.live
-        } else {
-            table_insert(mut m.table, h, e.to_u32())
-            m.used += 1
-        }
+        if (m.used + 1) * 2 > cap {
+            m.table = vm.build_table(m.keys.view_of(), m.keys.len())
+        } else { m.table[at] = e }
+        m.used += 1
     }
+    m.live = m.keys.len()
     // (as in `coll_append_by`)
     if m.keys.cap() > begun && m.keys.cap() > SOME_ENTRIES { vm.allocs += m.keys.cap() / 4 }
     vm.maps.data[si] = m
+}
+
+/// Makes `target`, a collection made just now, a copy of `o`, a map if it is one, else a set: the list, and the table as it is. False, with nothing done, if entries were deleted.
+priv fn Vm.coll_copy(mut vm: Vm, target: u32, o: u32) -> bool needs { Units } {
+    let (to, si) = (vm.map_slot(target), vm.map_slot(o))
+    if to == NOT_FOUND || si == NOT_FOUND || to == si { return false }
+    let n = vm.maps.data[si].keys.len()
+    if n == 0 { return true }
+    if vm.maps.data[si].live != n || vm.maps.data[si].table.len() == 0 { return false }
+    let m = std.mem.replace(mut vm.maps.data[to], MapStore {})
+    m.copy_from(vm.maps.data[si])
+    vm.maps.data[to] = m
+    if n >= SOME_ENTRIES { vm.allocs += n / 4 }
+    true
+}
+
+/// Few entries go to the memory that `m` has.
+priv fn MapStore.copy_from(mut m: MapStore, from: MapStore) {
+    let n = from.keys.len()
+    if n <= FEW_ENTRIES {
+        m.keys.reserve(n)
+        m.vals.reserve(n)
+        for k in from.keys { m.keys.push(k) }
+        for v in from.vals { m.vals.push(v) }
+    } else {
+        m.keys = from.keys.clone()
+        m.vals = from.vals.clone()
+    }
+    if m.table.len() == from.table.len() { for i in 0..from.table.len() { m.table[i] = from.table[i] } } else { m.table = from.table.clone() }
+    m.live = n
+    m.used = from.used
 }
 
 /// Number of entry positions (including tombstones).
@@ -681,6 +718,7 @@ priv fn Vm.fill_at_once(mut vm: Vm, target: u32, iterable: Value, pairs: bool) -
         let kind = vm.raw_kind(iterable)
         if kind & (RAW_ARRAY | RAW_MAP) == 0 || vm.raw_kinds().kinds & kind == 0 { return false }
         if kind == RAW_MAP {
+            if vm.coll_copy(target, o) { return true }
             vm.coll_room(target, vm.coll_live(o))
             for e in 0..vm.coll_len(o) { let k = vm.coll_key(o, e); if !(k is .Empty) { vm.coll_put(target, k, vm.coll_val(o, e)) } }
             return true
@@ -701,6 +739,7 @@ priv fn Vm.fill_at_once(mut vm: Vm, target: u32, iterable: Value, pairs: bool) -
         vm.coll_fill(target, o.to_u64(), n, false)
         return true
     }
+    if vm.raw_kind(iterable) == RAW_SET && vm.raw_kinds().kinds & RAW_SET != 0 && vm.coll_copy(target, iterable.obj_id()) { return true }
     let .Some(all) = vm.plain_values(iterable) else { return false }
     for v in all { vm.coll_put(target, v, v) }
     true
@@ -708,9 +747,13 @@ priv fn Vm.fill_at_once(mut vm: Vm, target: u32, iterable: Value, pairs: bool) -
 
 /// AddEntriesFromIterable / the Set constructor loop. pairs: call adder(k, v) from entry objects.
 priv fn Vm.fill_from_iterable(mut vm: Vm, target: u32, iterable: Value, adder_name: u32, pairs: bool) needs { Io } fails { Throw } {
+    let t = target.to_u64()
+    // (nobody can see that the function is not looked for)
+    let tried = vm.raw_kinds().kinds & RAW_ADDERS != 0 && vm.prop_count(t) == 0 && vm.proto_at(t).obj_id() == vm.intr[if pairs { I_MAP_PROTO } else { I_SET_PROTO }]
+    if tried && vm.fill_at_once(target, iterable, pairs) { return }
     let adder = vm.get_here(.Obj(target), .Atom(adder_name))?
     if !vm.is_callable(adder) { fail vm.throw_type("'${vm.str_to_utf8(adder_name)}' is not a function") }
-    if vm.builtin_id(adder) == (if pairs { N_MAP + 2 } else { N_MAP + 21 }) && vm.fill_at_once(target, iterable, pairs) { return }
+    if vm.builtin_id(adder) == (if pairs { N_MAP + 2 } else { N_MAP + 21 }) && !tried && vm.fill_at_once(target, iterable, pairs) { return }
     vm.handles.push(adder)
     let (it, next) = vm.get_iterator(iterable)?
     vm.handles.push(it)
@@ -845,7 +888,8 @@ priv fn canon_zero(v: Value) -> Value {
 priv fn Vm.copy_set(mut vm: Vm, o: u32) -> u32 needs { Units } {
     let p = vm.proto_of(I_SET_PROTO)
     let r = vm.new_coll(p, true, false)
-    for e in 0..vm.coll_len(o) {
+    let done = vm.coll_copy(r, o)
+    for e in 0..if done { 0 } else { vm.coll_len(o) } {
         let k = vm.coll_key(o, e)
         if !(k is .Empty) { vm.coll_append(r, k, k, true) }
     }
