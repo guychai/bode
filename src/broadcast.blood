@@ -1,0 +1,241 @@
+/// `BroadcastChannel` between threads: what one sends goes straight to all other threads that have a channel of that name, whatever the threads between them are at.
+///
+/// The process has one list of who listens to which name. A name has a number as long as anybody listens to it. An engine has one inbox for all of its names, with an
+/// eventfd that wakes its loop. The sender makes a copy of the message for each inbox, and the mutex of the list is held only while they are handed out. So a channel gets
+/// what is sent after it was made, and nothing from before. Descriptors that belong to a message are duplicates of its own, and are closed with it if nobody takes it.
+///
+///     hubOpen(): makes the inbox of this engine and gives its eventfd, or a negated errno
+///     hubJoin(name): from now on this engine hears what others send to that name, which has the number that this gives
+///     hubLeave(number)
+///     hubPut(number, frame, descriptors): sends a message, false if there is not enough memory; without a frame how many other engines listen
+///     hubTake(whether the eventfd is to be read): the next message, as [number, frame, descriptors...], or only its number if it was lost, or undefined
+///     hubEnd(): gives up the inbox; the eventfd is to be closed after that
+namespace bode
+
+/// The list: a mutex, the last number of a name, then how many listeners there are, the room for them, and where they are.
+priv const HB_LAST: u64 = 64
+priv const HB_LEN: u64 = 72
+priv const HB_CAP: u64 = 80
+priv const HB_AT: u64 = 88
+const HB_SIZE: u64 = 96
+
+/// A listener: its name and the length of that, the number of the name, the inbox.
+priv const HL_NAME: u64 = 0
+priv const HL_NAME_LEN: u64 = 8
+priv const HL_NUMBER: u64 = 16
+priv const HL_INBOX: u64 = 24
+priv const HL_SIZE: u64 = 32
+
+/// An inbox: the first and the last letter, whether its engine was woken for them, and the eventfd and one more.
+priv const IN_FIRST: u64 = 0
+priv const IN_LAST: u64 = 8
+priv const IN_TOLD: u64 = 16
+priv const IN_EVENT: u64 = 24
+priv const IN_SIZE: u64 = 32
+
+/// A letter: the next one, a message (node_link.blood), the number of the name, how many descriptors come with it, and those.
+priv const LE_NEXT: u64 = 0
+priv const LE_MESSAGE: u64 = 8
+priv const LE_NUMBER: u64 = 16
+priv const LE_COUNT: u64 = 24
+priv const LE_FDS: u64 = 32
+/// Instead of a count: there was no room for the descriptors.
+priv const FDS_LOST: u64 = 0xFFFFFFFF
+
+priv fn hub_unlock(h: u64) needs { Native } { let _ = Native.mutex_unlock(h) }
+
+/// Closes descriptors that no engine has: those of a letter.
+priv fn close_letter_fds(l: u64) needs { Native, Libc, std.Unsafe } {
+    let n = peek64(l + LE_COUNT)
+    if n == FDS_LOST { return }
+    for i in 0..n { let _ = try Libc.close(peek64(l + LE_FDS + i * 8).to_i32()) }
+}
+priv fn drop_letters(first: u64) needs { Native, Libc, std.Unsafe } {
+    let l = first
+    while l != 0 {
+        let next = peek64(l + LE_NEXT)
+        close_letter_fds(l)
+        free_message(peek64(l + LE_MESSAGE))
+        Native.free(l)
+        l = next
+    }
+}
+
+/// Listener `i`.
+priv fn hub_at(h: u64, i: u64) -> u64 needs { Native, std.Unsafe } { peek64(h + HB_AT) + i * HL_SIZE }
+
+priv fn hub_remove(h: u64, i: u64) needs { Native, std.Unsafe } {
+    Native.free(peek64(hub_at(h, i) + HL_NAME))
+    let n = peek64(h + HB_LEN) - 1
+    for k in 0..HL_SIZE / 8 { poke64(hub_at(h, i) + k * 8, peek64(hub_at(h, n) + k * 8)) }
+    poke64(h + HB_LEN, n)
+}
+
+priv fn Vm.hub_open(mut vm: Vm) -> i64 needs { Io } {
+    let event = errno_of(try Libc.event_fd(0, 0x80800))
+    if event < 0 { return event }
+    vm.fd_opened(event)
+    vm.hub_begin()
+    vm.node.inbox = Native.calloc(1, IN_SIZE)
+    poke64(vm.node.inbox + IN_EVENT, (event + 1).to_u64())
+    event
+}
+
+priv fn Vm.hub_join(mut vm: Vm, name: Vec<u8>) -> u64 needs { Io } {
+    let h = vm.hub_list()
+    let _ = Native.mutex_lock(h)
+    let n = peek64(h + HB_LEN)
+    let number: u64 = 0
+    for i in 0..n {
+        let e = hub_at(h, i)
+        if peek64(e + HL_NAME_LEN) != name.len() { continue }
+        let other: Vec<u8> = Vec.filled(name.len(), 0u8)
+        if name.len() > 0 { let _ = Native.copy_out(mut other, peek64(e + HL_NAME), name.len()) }
+        if other == name { number = peek64(e + HL_NUMBER); break }
+    }
+    if number == 0 {
+        number = peek64(h + HB_LAST) + 1
+        poke64(h + HB_LAST, number)
+    }
+    if n == peek64(h + HB_CAP) {
+        let cap = std.num.max(n * 2, 16)
+        let more = Native.calloc(cap, HL_SIZE)
+        let old = peek64(h + HB_AT)
+        for i in 0..n * HL_SIZE / 8 { poke64(more + i * 8, peek64(old + i * 8)) }
+        if old != 0 { Native.free(old) }
+        poke64(h + HB_AT, more)
+        poke64(h + HB_CAP, cap)
+    }
+    let e = hub_at(h, n)
+    let text = Native.malloc(name.len() + 1)
+    for i in 0..name.len() { poke8(text + i, name[i]) }
+    poke64(e + HL_NAME, text)
+    poke64(e + HL_NAME_LEN, name.len())
+    poke64(e + HL_NUMBER, number)
+    poke64(e + HL_INBOX, vm.node.inbox)
+    poke64(h + HB_LEN, n + 1)
+    hub_unlock(h)
+    number
+}
+
+priv fn Vm.hub_leave(mut vm: Vm, number: u64) needs { Io } {
+    let h = vm.hub_list()
+    let _ = Native.mutex_lock(h)
+    for i in 0..peek64(h + HB_LEN) {
+        let e = hub_at(h, i)
+        if peek64(e + HL_NUMBER) == number && peek64(e + HL_INBOX) == vm.node.inbox { hub_remove(h, i); break }
+    }
+    hub_unlock(h)
+}
+
+/// How many other engines listen to a name.
+priv fn Vm.hub_others(vm: Vm, number: u64) -> u64 needs { Io } {
+    let h = vm.hub_list()
+    let n: u64 = 0
+    let _ = Native.mutex_lock(h)
+    for i in 0..peek64(h + HB_LEN) { if peek64(hub_at(h, i) + HL_NUMBER) == number && peek64(hub_at(h, i) + HL_INBOX) != vm.node.inbox { n += 1 } }
+    hub_unlock(h)
+    n
+}
+
+priv fn Vm.hub_put(mut vm: Vm, number: u64, frame: Value, fds: Vec<i32>) -> bool needs { Io } {
+    // (copied before the mutex is taken. Who begins to listen meanwhile gets the next message as the first one)
+    let first: u64 = 0
+    for _ in 0..vm.hub_others(number) {
+        let m = vm.link_make([frame], 0)
+        if m == 0 { drop_letters(first); return false }
+        let l = Native.malloc(LE_FDS + fds.len() * 8)
+        poke64(l + LE_NEXT, first)
+        poke64(l + LE_MESSAGE, m)
+        poke64(l + LE_NUMBER, number)
+        poke64(l + LE_COUNT, 0)
+        first = l
+        for i in 0..fds.len() {
+            let own = errno_of(try Libc.fcntl(fds[i], F_DUPFD_CLOEXEC, 3))
+            if own < 0 { close_letter_fds(l); poke64(l + LE_COUNT, FDS_LOST); break }
+            poke64(l + LE_FDS + i * 8, own.to_u64())
+            poke64(l + LE_COUNT, i + 1)
+        }
+    }
+    if first == 0 { return true }
+    let h = vm.hub_list()
+    let _ = Native.mutex_lock(h)
+    for i in 0..peek64(h + HB_LEN) {
+        let inbox = peek64(hub_at(h, i) + HL_INBOX)
+        if first == 0 || peek64(hub_at(h, i) + HL_NUMBER) != number || inbox == vm.node.inbox { continue }
+        let l = first
+        first = peek64(l + LE_NEXT)
+        poke64(l + LE_NEXT, 0)
+        if peek64(inbox + IN_LAST) == 0 { poke64(inbox + IN_FIRST, l) } else { poke64(peek64(inbox + IN_LAST) + LE_NEXT, l) }
+        poke64(inbox + IN_LAST, l)
+        // (one that reads what is there finds this too)
+        if peek64(inbox + IN_TOLD) == 0 { poke64(inbox + IN_TOLD, 1); wake_loop(peek64(inbox + IN_EVENT)) }
+    }
+    hub_unlock(h)
+    drop_letters(first)
+    true
+}
+
+priv fn Vm.hub_take(mut vm: Vm, woken: bool) -> Value needs { Io } fails { Throw } {
+    let inbox = vm.node.inbox
+    if inbox == 0 { return .Undef }
+    if woken {
+        let count: Vec<u8> = Vec.filled(8, 0u8)
+        let _ = sys_read((peek64(inbox + IN_EVENT) - 1).to_i32(), mut count, -1)
+    }
+    let h = vm.hub_list()
+    let _ = Native.mutex_lock(h)
+    if woken { poke64(inbox + IN_TOLD, 0) }
+    let l = peek64(inbox + IN_FIRST)
+    if l != 0 {
+        poke64(inbox + IN_FIRST, peek64(l + LE_NEXT))
+        if peek64(l + LE_NEXT) == 0 { poke64(inbox + IN_LAST, 0) }
+    }
+    hub_unlock(h)
+    if l == 0 { return .Undef }
+    let number: Value = .Num(peek64(l + LE_NUMBER).to_f64())
+    let frame = vm.message_value(peek64(l + LE_MESSAGE))
+    let n = peek64(l + LE_COUNT)
+    if n == FDS_LOST || frame is .Num(_) {
+        close_letter_fds(l)
+        Native.free(l)
+        return number
+    }
+    let out: Vec<Value> = [number, frame]
+    for i in 0..n { let fd = vm.fd_num(peek64(l + LE_FDS + i * 8).to_i64()); out.push(fd) }
+    Native.free(l)
+    .Obj(vm.new_array(out))
+}
+
+/// The engine ends, or has no channel left. What it sent stays for the others.
+pub fn Vm.hub_end(mut vm: Vm) needs { Io } {
+    let inbox = vm.node.inbox
+    if inbox == 0 { return }
+    vm.node.inbox = 0
+    let h = vm.hub_list()
+    let _ = Native.mutex_lock(h)
+    let i: u64 = 0
+    while i < peek64(h + HB_LEN) { if peek64(hub_at(h, i) + HL_INBOX) == inbox { hub_remove(h, i) } else { i += 1 } }
+    hub_unlock(h)
+    drop_letters(peek64(inbox + IN_FIRST))
+    Native.free(inbox)
+}
+
+pub fn Vm.sys_hub(mut vm: Vm, k: u32, base: u64, argc: u64) -> Value needs { Io } fails { Throw } {
+    let a0 = vm.arg(base, argc, 0)
+    let number = if a0 is .Num(n) { n.to_u64() } else { 0 }
+    match k {
+        567 => vm.num(vm.hub_open()),
+        568 => .Num(vm.hub_join(vm.bytes_arg(a0)).to_f64()),
+        569 => { vm.hub_leave(number); .Undef },
+        570 => {
+            let frame = vm.arg(base, argc, 1)
+            if frame is .Undef { return .Num(vm.hub_others(number).to_f64()) }
+            let fds: Vec<i32> = []
+            if vm.arg(base, argc, 2) is .Obj(list) { for i in 0..vm.array_len(list).to_u64() { if vm.dense_get(list, i) is .Num(fd) { fds.push(fd.to_i32()) } } }
+            .Bool(vm.hub_put(number, frame, fds))
+        },
+        571 => vm.hub_take(vm.to_boolean(a0))?,
+        _ => { vm.hub_end(); .Undef },
+    }
+}
