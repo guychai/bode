@@ -64,6 +64,20 @@ Object.defineProperty(Object.prototype, 'a', { set() { say('never'); }, get() { 
 say(missing(500));
 delete Object.prototype.a;
 
+// variables that are assigned to before they are there
+function early(n) {
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    try { if (i === 700 || i === 701) { ({ p: sum, q: late } = swap(i, 5)); } } catch (e) { say(e.name, e.message, sum); }
+    let late = 1, later;
+    ({ p: late, q: later } = swap(late, i));
+    ({ later, late } = { later: late, late: later });
+    sum += late * 2 + later;
+  }
+  return sum;
+}
+say(early(900));
+
 // objects that are looked at after all, some of the time
 const keep = [];
 const same = (o) => o;
