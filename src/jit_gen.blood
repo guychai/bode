@@ -496,8 +496,11 @@ priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
     a.load64(R11, frame.plus(l.f_ret.to_i32()))
     a.test(R11, R11)
     a.jcc(CC_E, slow)
-    a.cmp64_mi(mem(R8, l.g_handlers.to_i32() + 8), 0)
-    a.jcc(CC_NE, slow)
+    let count = mem(R8, l.g_handlers.to_i32() + 8)
+    a.load64(RAX, count)
+    a.add_m(RAX, mem(R15, l.v_handlers + 8))
+    a.cmp_m(RAX, mem(R15, l.v_handlers + 16))
+    a.jcc(CC_A, slow)
     a.load32(RAX, frame.plus(l.f_realm.to_i32()))
     a.cmp32_m(RAX, mem(R15, l.v_realm))
     a.jcc(CC_NE, slow)
@@ -535,6 +538,21 @@ priv fn Vm.jit_shared_step_in(vm: Vm, mut a: Asm) {
     a.load32(R14, mem(R12, l.f_locals.to_i32()))
     a.add(R14, RAX)
     a.store32(mem(R12, l.f_locals.to_i32()), R14)
+    // its handlers, whose places are counted from where its part of the stack begins
+    let (more, bare) = (a.label(), a.label())
+    a.cmp64_mi(count, 0)
+    a.jcc(CC_E, bare)
+    a.sub_i(RDI, 1)
+    a.load64(RSI, mem(R8, l.g_handlers.to_i32()))
+    a.load64(RCX, mem(R15, l.v_handlers + 8))
+    a.imul_i(RCX, RCX, l.handler_size.to_i32())
+    a.add_m(RCX, mem(R15, l.v_handlers))
+    a.bind(more)
+    move_handler(mut a, l, RCX, RSI, RDI, RAX, R10)
+    a.add64_mi(mem(R15, l.v_handlers + 8), 1)
+    a.add64_mi(count, -1)
+    a.jcc(CC_NE, more)
+    a.bind(bare)
     a.shl_i(R14, 4)
     a.add(R14, R9)
     a.store8_i(mem(R8, l.g_state.to_i32()), GS_EXEC)
@@ -559,7 +577,6 @@ priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
     a.jcc(CC_NE, slow)
     a.cmp64_mi(mem(R12, l.f_ret.to_i32()), 0)
     a.jcc(CC_E, slow)
-    no_handler_here(mut a, l, slow)
     a.load32(R8, mem(R12, l.f_gen.to_i32() + 8))
     vm.jit_gen_at(mut a, R8, RDI, slow)
     // everything from the function on, in the vector of the last time
@@ -574,7 +591,10 @@ priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
     a.shr_i(R11, 4)
     a.cmp_m(R11, mem(R8, l.g_stack.to_i32() + 16))
     a.jcc(CC_A, slow)
+    vm.jit_handlers_out(mut a, slow)
     // nothing can fail from here on
+    a.mov(RCX, R11)
+    a.shl_i(RCX, 4)
     a.load64(R9, mem(R8, l.g_stack.to_i32()))
     copy_values(mut a, R9, R10)
     a.store64(mem(R8, l.g_stack.to_i32() + 8), R11)
@@ -593,6 +613,61 @@ priv fn Vm.jit_shared_step_out(vm: Vm, mut a: Asm) {
     vm.leave_frame(mut a)
     a.bind(slow)
     a.jmp_to(vm.jit.missed)
+}
+
+/// Copies the handler at address `from` to `to`, for frame `frame`, with places on the stack that are `shift` further on; both addresses go on by one. `t` is lost.
+priv fn move_handler(mut a: Asm, l: JitLayout, to: u8, from: u8, frame: u8, shift: u8, t: u8) {
+    a.store32(mem(to, l.h_frame.to_i32()), frame)
+    for f in [l.h_pc, l.h_env, l.h_sp] {
+        a.load32(t, mem(from, f.to_i32()))
+        if f == l.h_sp { a.add(t, shift) }
+        a.store32(mem(to, f.to_i32()), t)
+    }
+    a.add_i(from, l.handler_size.to_i32())
+    a.add_i(to, l.handler_size.to_i32())
+}
+
+/// Moves the handlers of the present frame to the state at r8 of its generator, whose part of the stack begins at place rdi. To `slow`, with nothing done, if there is no
+/// room for them, as before the first time. Changes rcx, rsi and r9.
+priv fn Vm.jit_handlers_out(vm: Vm, mut a: Asm, slow: u32) {
+    let l = vm.jit.layout
+    let size = l.handler_size.to_i32()
+    let (look, seen, none, more) = (a.label(), a.label(), a.label(), a.label())
+    // rcx: how many, rsi: how many others there are, r9: the address behind the last of those
+    a.load64(RSI, mem(R15, l.v_handlers + 8))
+    a.imul_i(R9, RSI, size)
+    a.add_m(R9, mem(R15, l.v_handlers))
+    a.imm(RCX, 0)
+    a.push(RAX)
+    a.bind(look)
+    a.test(RSI, RSI)
+    a.jcc(CC_E, seen)
+    a.load32(RAX, mem(R9, l.h_frame.to_i32() - size))
+    a.add_i(RAX, 1)
+    a.cmp_m(RAX, mem(R15, l.v_frames + 8))
+    a.jcc(CC_B, seen)
+    a.add_i(RCX, 1)
+    a.sub_i(RSI, 1)
+    a.sub_i(R9, size)
+    a.jmp(look)
+    a.bind(seen)
+    a.pop(RAX)
+    a.cmp_m(RCX, mem(R8, l.g_handlers.to_i32() + 16))
+    a.jcc(CC_A, slow)
+    a.store64(mem(R8, l.g_handlers.to_i32() + 8), RCX)
+    a.test(RCX, RCX)
+    a.jcc(CC_E, none)
+    a.store64(mem(R15, l.v_handlers + 8), RSI)
+    for r in [RAX, RBX, RDX, RDI] { a.push(r) }
+    a.load64(RSI, mem(R8, l.g_handlers.to_i32()))
+    a.neg(RDI)
+    a.imm(RBX, 0)
+    a.bind(more)
+    move_handler(mut a, l, RSI, R9, RBX, RDI, RAX)
+    a.sub_i(RCX, 1)
+    a.jcc(CC_NE, more)
+    for r in [RDI, RDX, RBX, RAX] { a.pop(r) }
+    a.bind(none)
 }
 
 /// To `slow` if the present frame has handlers of exceptions. Changes rcx and rsi.
