@@ -224,7 +224,7 @@ several runs, taking turns), `tools/bench/programs.mjs` does so with real progra
   most classes are made once; one that is made again by the same code over the same prototype (in a factory) shares its shapes from the second time on (`Shapes.class_again`).
   Accessors get their names (`get x`) from the parser. `defineProperty` that only changes whether a property is listed or can be deleted changes these flags and nothing else (`define_flags`).
 - **`structuredClone`** of plain data copies the objects directly (`node_clone.blood`), when nobody could tell.
-- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read.
+- **URLs** in the form in which they would be written anyway (`asWritten` in `internal/url.js`) are only taken apart when one of their parts is read. Their paths are made by `node_url.blood` in one walk, as texts of strangers may have a hundred thousand of `../`.
 - **Copies**: assigning a `Vec`, or a struct with one, copies its contents. Taking a big value out of the VM
   needs `std.mem.replace` with a cheap stand-in and `move` on the way back; matching it out of an `Option`
   copies it.
