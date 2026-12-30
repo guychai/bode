@@ -110,6 +110,71 @@ attempt('without new', () => DataView(buffer));
 attempt('symbols', () => new DataView(buffer, Symbol('here')));
 attempt('at', () => hot((i) => { const v = new DataView(buffer, i & 31, 8); v.setUint32(0, i); return `${v.getUint32(0)} ${new Uint8Array(buffer, i & 31, 4)}`; }));
 
+// memory that is shared, by several views, by the pool of Buffer, or between threads
+attempt('set over itself', () => {
+  const out = [];
+  for (const [A, B, at, from, n, to] of [[Uint8Array, Uint8Array, 0, 1, 8, 2], [Uint8Array, Uint8Array, 3, 0, 8, 0], [Int32Array, Uint32Array, 4, 0, 5, 0], [Uint32Array, Int32Array, 0, 8, 5, 0], [Int8Array, Uint8Array, 1, 0, 9, 0], [Uint8ClampedArray, Uint8Array, 0, 2, 9, 1], [Uint8ClampedArray, Int8Array, 0, 2, 9, 1],
+    [Uint16Array, Uint8Array, 0, 3, 6, 0], [Uint8Array, Uint16Array, 5, 0, 8, 0], [Float32Array, Int32Array, 0, 4, 5, 1], [Float64Array, Float32Array, 0, 8, 3, 1], [BigInt64Array, BigUint64Array, 0, 8, 3, 0]]) {
+    const bytes = new Uint8Array(64).map((_, i) => i * 37 + 130), d = new A(bytes.buffer, at), s = new B(bytes.buffer, from, n);
+    // once cold and then hot, with bytes that are not the same each time
+    const put = new Function('d', 's', 'to', 'd.set(s, to)');
+    for (let i = 0; i < 200; i++) { put(d, s, to); bytes[i & 63] ^= i; }
+    out.push(bytes.join(''));
+  }
+  return out.join('\n');
+});
+attempt('shared buffers', () => {
+  const b = new SharedArrayBuffer(16), a = new Uint8Array(b), g = new SharedArrayBuffer(8, { maxByteLength: 16 }), t = new Uint8Array(g);
+  a.set([1, 2, 3, 4]); t.set([5, 6]);
+  const work = new Function('a', 'return [a.slice(1, 4), Uint8Array.from(a), new Uint8Array(a), new Uint8Array(a.buffer, 1, 2), new Uint8Array(a.buffer), new DataView(a.buffer, 1, 2)]');
+  const r = [hot(() => work(a)), hot(() => work(t))];
+  g.grow(12); t[9] = 9;
+  r.push(work(t));
+  return r.map((l) => l.map((x) => `${x.byteLength} ${x.byteOffset} ${x.buffer.constructor.name} ${x.buffer === b || x.buffer === g} ${x.join?.() ?? x.getUint8(0)}`).join('; ')).join('\n') + t.length;
+});
+attempt('Buffers', () => {
+  const pooled = Buffer.from('hello world'), whole = Buffer.alloc(6, 'xyz'), u = Uint8Array.prototype;
+  const work = new Function('b', 'u', 'return [u.slice.call(b, 1, 4), u.subarray.call(b, 1, 4), b.slice(1, 4), Uint8Array.from(b), new Uint8Array(b), new Uint8Array(b.buffer, b.byteOffset, b.length), u.map.call(b, (x) => x + 1), u.filter.call(b, (x) => x > 110), u.toSorted.call(b), Buffer.from(b)]');
+  return [pooled, whole].map((b) => hot(() => work(b, u)).map((x) => `${x.constructor.name} ${Buffer.isBuffer(x)} ${x.buffer === b.buffer} ${x.length} ${[...x]}`).join('; ')).join('\n');
+});
+attempt('a source that changes the target', () => {
+  const out = [];
+  for (const how of [(b) => b.resize(2), (b) => b.resize(12), (b) => b.transfer(), (b) => new Uint8Array(b).fill(9)]) for (const list of [
+    (act) => [1, 2, { valueOf() { act(); return 3; } }, 4, 5], (act) => ({ length: 5, 0: 1, get 1() { act(); return 2; }, 3: 7 }), (act) => ({ get length() { act(); return 3; }, 0: 1, 1: 2, 2: 3 })]) {
+    const b = new ArrayBuffer(8, { maxByteLength: 16 }), t = new Uint8Array(b), f = new Uint8Array(b, 1, 6), say = (g) => { try { g(); return 'ok'; } catch (e) { return e.message; } };
+    out.push(say(() => t.set(list(() => how(b)), 1)) + t + '/' + f);
+    const c = new ArrayBuffer(8, { maxByteLength: 16 }), v = new Uint8Array(c, 0, 8);
+    out.push(say(() => v.set(list(() => how(c)), { valueOf() { return 2; } })) + v);
+    const d = new ArrayBuffer(8, { maxByteLength: 16 }), w = new Uint8Array(d).fill(1), x = new Uint8Array(8).fill(2);
+    out.push(say(() => x.set(w, { valueOf() { how(d); return 1; } })) + x);
+    const e = new ArrayBuffer(8, { maxByteLength: 16 }), y = new Uint8Array(e).fill(1);
+    out.push(say(() => y.set(x, { valueOf() { how(e); return 0; } })) + y);
+  }
+  return out.join('\n');
+});
+attempt('a species that changes the source', () => {
+  const out = [];
+  for (const how of [(b) => b.resize(2), (b) => b.resize(12), (b) => b.transfer(), (b) => new Uint8Array(b).fill(9)]) for (const m of ['slice', 'map', 'filter', 'subarray']) {
+    const b = new ArrayBuffer(8, { maxByteLength: 16 }), a = new Uint8Array(b).map((_, i) => i), t = new Uint8Array(b);
+    t.set([1, 2, 3, 4, 5, 6, 7, 8]);
+    t.constructor = { [Symbol.species]: function (...l) { how(b); return new Uint8Array(...l); } };
+    try { const r = m === 'slice' ? t.slice(1) : m === 'subarray' ? t.subarray(0, 1) : t[m]((x) => x); out.push(`${m} ${r} ${t.length}`); } catch (e) { out.push(`${m} ${e.name}: ${e.message}`); }
+  }
+  return out.join('\n');
+});
+attempt('a species that gives the source itself', () => {
+  const t = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]);
+  t.constructor = { [Symbol.species]: function (n) { return new Uint8Array(t.buffer, 1, 7); } };
+  return show(t.slice(0, 5)) + [...t];
+});
+attempt('views that follow their buffer, hot', () => {
+  const b = new ArrayBuffer(8, { maxByteLength: 32 }), t = new Uint8Array(b, 2), f = new Uint8Array(b, 2, 4), out = [];
+  const work = new Function('a', 'return [a.slice(), a.slice(1, 3), a.subarray(1), Uint8Array.from(a), new Uint8Array(a)].map((x) => x.length + ":" + x.byteOffset + ":" + x).join(" ")');
+  const say = (x) => { try { return work(x); } catch (e) { return `${e.name}: ${e.message}`; } };
+  for (const n of [8, 5, 20, 1, 2, 8]) { b.resize(n); new Uint8Array(b).fill(n); for (let i = 0; i < 120; i++) { say(t); say(f); } out.push(say(t), say(f)); }
+  return out.join('\n');
+});
+
 // what is said when something is wrong
 {
   const t = (f) => attempt(f.toString().slice(6), f);
