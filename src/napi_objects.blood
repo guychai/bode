@@ -98,6 +98,24 @@ priv fn Vm.napi_define_class(mut vm: Vm, a: NapiArgs) needs { Io } fails { Bad, 
     }
 }
 
+/// The napi_callback_info of the call with number `n`, counted from 1. koffi looks into it, where V8's arguments and then a pointer to the environment
+/// and the data are, and does without when it finds others there: so it is a place in a block whose words all lead to two that are 0.
+priv fn Vm.napi_info(mut vm: Vm, n: u64) -> u64 needs { Io } {
+    if n >= INFOS { return n * 8 }
+    if vm.node.napi.infos == 0 {
+        let at = Native.calloc(INFOS + 3, 8)
+        for i in 0..INFOS + 1 { poke64(at + i * 8, at + (INFOS + 1) * 8) }
+        vm.node.napi.infos = at
+    }
+    vm.node.napi.infos + n * 8
+}
+priv const INFOS: u64 = 1024
+
+priv fn Vm.napi_info_number(vm: Vm, info: u64) -> u64 {
+    let at = vm.node.napi.infos
+    (if info >= at && info < at + INFOS * 8 { info - at } else { info }) / 8
+}
+
 /// JavaScript calls a function of an addon.
 pub fn Vm.napi_callback(mut vm: Vm, f: u32, this: Value, base: u64, argc: u64, nt: Value) -> Value needs { Io } fails { Throw } {
     let .Obj(eo) = vm.native_data(f) else { return .Undef }
@@ -118,7 +136,7 @@ pub fn Vm.napi_callback(mut vm: Vm, f: u32, this: Value, base: u64, argc: u64, n
         if !(made_by is .Obj(x) && class is .Obj(y) && x == y) { fail vm.throw_type("Illegal invocation") }
     }
     vm.node.napi.calls.push(NapiCallInfo { base, argc, this: recv, new_target: nt, data: ptr })
-    let info = vm.node.napi.calls.len() * 8
+    let info = vm.napi_info(vm.node.napi.calls.len())
     let r = try vm.napi_into(env, cb, info, 0, 0)
     vm.node.napi.calls.truncate(vm.node.napi.calls.len() - 1)
     let v = if r is .Ok(x) { x } else { Value.Undef }
@@ -322,23 +340,27 @@ pub fn Vm.napi_objects(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Ba
         },
         // napi_get_cb_info(env, info, argc, argv, this, data)
         97 => {
-            let i = a.at(1) / 8
+            let i = vm.napi_info_number(a.at(1))
             if i == 0 || i > vm.node.napi.calls.len() { fail Bad { status: NS_INVALID_ARG } }
             let c = vm.node.napi.calls[i - 1]
             let (count, argv) = (a.at(2), a.at(3))
             if argv != 0 {
                 napi_given(count)?
-                for k in 0..peek64(count) {
-                    let v = if k < c.argc { vm.stack[c.base + k] } else { Value.Undef }
-                    poke64(argv + k * 8, vm.napi_handle(v))
+                // in Node the arguments lie side by side, whatever they are and however many are wanted: koffi asks for the first and finds the others from there
+                let wanted = peek64(count)
+                let all = if wanted > 0 { c.argc } else { 0 }
+                for k in 0..all {
+                    let h = vm.napi_place(vm.stack[c.base + k])
+                    if k < wanted { poke64(argv + k * 8, h) }
                 }
+                for k in all..wanted { poke64(argv + k * 8, vm.napi_handle(.Undef)) }
             }
             if count != 0 { poke64(count, c.argc) }
             if a.at(4) != 0 { vm.napi_put(a.at(4), c.this) }
             if a.at(5) != 0 { poke64(a.at(5), c.data) }
         },
         98 => {
-            let i = a.at(1) / 8
+            let i = vm.napi_info_number(a.at(1))
             if i == 0 || i > vm.node.napi.calls.len() { fail Bad { status: NS_INVALID_ARG } }
             napi_given(a.at(2))?
             let nt = vm.node.napi.calls[i - 1].new_target
@@ -421,9 +443,10 @@ pub fn Vm.napi_objects(mut vm: Vm, id: u32, a: NapiArgs) needs { Io } fails { Ba
             let r = vm.napi_new_ref(vm.node.napi.env, v, a.uint32(2), true, 0, 0, 0)
             poke64(a.at(3), vm.napi_ref_name(r))
         },
-        109 => { napi_given(a.at(1))?; let r = vm.napi_ref_of(a.at(1))?; vm.napi_free_ref(r) },
+        109 => { napi_given(a.at(1))?; vm.napi_counts(); let r = vm.napi_ref_of(a.at(1))?; vm.napi_free_ref(r) },
         110 | 111 => {
             napi_given(a.at(1))?
+            vm.napi_counts()
             let r = vm.napi_ref_of(a.at(1))?.to_u64()
             let count = vm.node.napi.refs[r].count
             let gone = vm.node.napi.refs[r].value is .Empty

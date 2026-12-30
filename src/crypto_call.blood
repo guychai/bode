@@ -10,7 +10,7 @@ pub struct CryptoCall {
     b: Vec<Vec<u8>> = []
     mont: MontKit = MontKit {}
     aes: AesKit = AesKit {}
-    /// `Curve.base`, if it was worth its time, and one more than its place in `vm.node.bases`.
+    /// `Curve.base` or that of p256_table(), if it was worth its time, and one more than its place in `vm.node.bases`.
     base: Vec<u64> = []
     table: u64 = 0
 }
@@ -25,28 +25,37 @@ pub fn Vm.crypto_args(mut vm: Vm, k: u32, base: u64, argc: u64) -> CryptoCall ne
     for i in 1..12 { c.b.push(vm.bytes_arg(vm.arg(base, argc, i))) }
     if k >= 245 && k <= 248 { c.mont = vm.mont_kit() }
     // a table of multiples of the base point pays when that is multiplied again and again
-    if k == 247 && (c.n[0] == 1 || c.n[0] == 3) { c.table = vm.base_table(c) }
+    if k == 247 && (c.n[0] == 1 || c.n[0] == 3 || c.n[0] == 4) { c.table = vm.base_table(c) }
     c
 }
 
-/// The table for the curve of a call; zero for the first few calls, and for large curves.
+/// The table for the curve of a call; zero for the first few calls, and for large curves. That of P-256 has a part for checks
+/// of signatures, which is made at once: it pays with the second one.
 priv fn Vm.base_table(mut vm: Vm, c: CryptoCall) -> u64 needs { Io } {
-    if c.b[0].len() > 48 { return 0 }
-    for i in 0..vm.node.bases.len() {
-        if vm.node.bases[i].g != c.b[3] { continue }
-        if vm.node.bases[i].uses < 4 {
-            vm.node.bases[i].uses += 1
-            if vm.node.bases[i].uses < 4 { return 0 }
-            let .Some(x) = Curve.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return 0 }
-            let curve = x
-            curve.make_base()
-            vm.node.bases[i].words = std.mem.replace(mut curve.base, [])
-        }
-        return i + 1
+    let web = p256_is(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4])
+    if c.b[0].len() > 48 || (c.n[0] == 4 && !web) { return 0 }
+    // every part of it counts: another curve may have the same base point
+    let id: Vec<u8> = []
+    for k in 0..5 { id.push_bytes(c.b[k]) }
+    let at = 0u64
+    while at < vm.node.bases.len() && vm.node.bases[at].id != id { at = at + 1 }
+    if at == vm.node.bases.len() {
+        if at >= BASES_KEPT { let _ = try vm.node.bases.remove(0); at = at - 1 }
+        vm.node.bases.push(BaseTable { id })
     }
-    if vm.node.bases.len() >= BASES_KEPT { let _ = try vm.node.bases.remove(0) }
-    vm.node.bases.push(BaseTable { g: c.b[3].clone(), uses: 1 })
-    0
+    if c.n[0] != 4 && vm.node.bases[at].uses < 4 {
+        vm.node.bases[at].uses += 1
+        if vm.node.bases[at].uses == 4 {
+            if web { vm.node.bases[at].words = p256_table(true) } else {
+                let .Some(x) = Curve.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return 0 }
+                let curve = x
+                curve.make_base()
+                vm.node.bases[at].words = std.mem.replace(mut curve.base, [])
+            }
+        }
+    }
+    if c.n[0] == 4 && vm.node.bases[at].words.len() == 0 { vm.node.bases[at].words = p256_table(false) }
+    if vm.node.bases[at].words.len() == 0 { 0 } else { at + 1 }
 }
 
 /// The arguments for a thread, which gets a copy of the table.
@@ -171,6 +180,8 @@ priv fn CryptoCall.rsa(mut c: CryptoCall) -> Got needs { Native, Libc } {
 /// x and y are on the curve, 7: whether a number can be a private key, 8 and 9: as 3 and 4, for SM2.
 /// From 16 on the same for a curve over a binary field, whose p has the bits of the polynomial, but 24: the bit of a point.
 priv fn CryptoCall.ec(mut c: CryptoCall) -> Got needs { Native, Libc } {
+    let op = c.n[0]
+    if op != 5 && op < 8 && p256_is(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4]) { return c.p256(op) }
     let .Some(x) = Curve.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return .Num(-2) }
     let e = x
     std.mem.swap(mut c.base, mut e.base)
@@ -187,6 +198,29 @@ priv fn CryptoCall.ec(mut c: CryptoCall) -> Got needs { Native, Libc } {
         _ => return .Truth(e.scalar(c.b[5]) is .Some(_)),
     }
     bytes_or(move out, -1)
+}
+/// The operations up to 7 on P-256
+priv fn CryptoCall.p256(mut c: CryptoCall, op: i64) -> Got needs { Native, Libc } {
+    let out: Vec<u8> = []
+    match op {
+        0 => { out = random_private(c.b[4]) },
+        1 => { out = p256_public(c.b[5], random4(c.b[4]), c.base) },
+        2 => { out = p256_shared(c.b[5], c.b[6], random4(c.b[4])) },
+        // once in 2^256 a number of the moment will not do
+        3 => { for _ in 0..4 { if out.len() == 0 { out = p256_sign(c.b[5], c.b[6], random4(c.b[4]), random4(c.b[4]), random4(c.b[4]), c.base) } } },
+        4 => return .Truth(p256_verify(c.b[5], c.b[6], c.b[7], c.b[8], c.base)),
+        6 => return .Truth(p256_point(c.b[5])),
+        _ => return .Truth(p256_scalar(c.b[5])),
+    }
+    bytes_or(move out, -1)
+}
+/// A random number from 1 to below another of 32 bytes
+priv fn random4(below: [u8]) -> [u64; 4] needs { Libc } {
+    let v = random_below(limbs_of(below, 4))
+    let r: [u64; 4] = [0; 4]
+    for i in 0..std.num.min(v.len(), 4) { r[i] = v[i] }
+    wipe_limbs(mut v)
+    r
 }
 priv fn CryptoCall.ec2(mut c: CryptoCall, op: i64) -> Got needs { Native, Libc } {
     let .Some(e) = Curve2.new(c.b[0], c.b[1], c.b[2], c.b[3], c.b[4], c.mont) else { return .Num(-2) }
